@@ -53,7 +53,7 @@ extends = [
 | 文件 | 端口 | 形状 |
 |---|---|---|
 | `qwen38_27b-3090.toml` | 8137 | 单 3090 Ti / 27B AWQ-INT4 + 视觉 / DFlash2 d7 / FI+图 / **INT8 KV（30 系默认）** / 前缀缓存 / image_evict / **max_context_length 57344（a8 版全特性稳定点）** / chunk 2048 |
-| `qwen38_27b-3080_tp2.toml` | 8135 | 2×3080 20G TP2 / 27B AWQ-INT4 + 视觉 / DFlash2 d7 / **INT8 KV（30 系默认）** / 前缀缓存 / image_evict / **max_context_length 262144** / chunk 1024（20G 稳定点）/ **满池双活跃（`max_concurrency=2` · `snap_device_slots=8` · `vram_activation_reserve=1024` · `snap_session_cap=30`/`snap_tail_keep=8`）** |
+| `qwen38_27b-3080_tp2.toml` | 8135 | 2×3080 20G TP2 / 27B AWQ-INT4 + 视觉 / DFlash2 d7 / **INT8 KV（30 系默认）** / 前缀缓存 / image_evict / **max_context_length 262144** / chunk 1024（20G 稳定点）/ **满池双活跃（`max_concurrency=2` · `snap_device_slots=12` · `snap_session_device_cap=8` · `vram_activation_reserve=1024` · `snap_session_cap=30`/`snap_tail_keep=6` · `snap_host_prewarm=12`）** |
 | `qwen38_27b-3080_tp2-150k.toml` | 8135 | 150k follow-up 档：同卡同 draft，目标切回 **W4A16**，**F16 KV**（int8 长 ctx verify 慢 30%），单并发；147k/320tok 实测 78.7 t/s（主档 60.5） |
 | `qwen38_27b-gguf_3090.toml` | 8137 | 单 3090 Ti / 27B **GGUF UD-IQ4_XS**（14.3GB）+ **mmproj-F16 视觉塔** / DFlash2 d7 / fp8 KV / 前缀缓存 / **max_context_length 172032（168k）** / chunk 2048。prefill 1633–1681 t/s、decode 127–135、128k prompt 零拒发；代价 = prefill 比 a8 档(同端口)慢 ~24% |
 | `qwen38_27b-gguf-iq3_3090.toml` | 8137 | 单 3090 Ti / 27B **GGUF UD-IQ3_S**（12.0GB）+ mmproj-F16 / DFlash2 d7 / **FP8 KV（例外：3-bit 主干对 INT8 KV 的 1k needle 敏感）** / **max_context_length 229376（224k，逼近 native 262144）** / chunk 2048。prefill 1409–1509 t/s、decode 97–121；**与 8137 上的其它单卡 3090 档互斥**（同一张卡二选一），速度慢 ~13%、3bit 质量低一档 |
@@ -88,7 +88,7 @@ extends = [
 - `image_evict=true`（最终方案 = **leave-gap**：删后不转 K、保留位置洞，
   可无限次丢弃旧图片缓存；旧的 rebase/K 旋转路径已删除）；
 - 3090：`max_context_length=57344 / snap_device_slots=2 / ram_pool_size=13312`（宿主总池，KV+快照共享）；
-- 3080 TP2：`max_context_length=262144 / max_concurrency=2 / snap_device_slots=8 / vram_activation_reserve=1024M / snap_session_cap=30 / snap_tail_keep=8 / ram_pool_size=13312`（宿主总池，KV+快照共享）/ `ttft_on_expire=warn`（TTFT 超期只告警、不强停）。
+- 3080 TP2：`max_context_length=262144 / max_concurrency=2 / snap_device_slots=12 / snap_session_device_cap=8 / snap_host_prewarm=12 / vram_activation_reserve=1024M / snap_session_cap=30 / snap_tail_keep=6 / ram_pool_size=13312`（宿主总池，KV+快照共享）/ `ttft_on_expire=warn`（TTFT 超期只告警、不强停）。
 
 pi 实测工具跟进 cached 95.6% / TTFT 149ms，手动新消息 96.2% / 97ms，
 新会话 98.3% / 116ms；8135 的 `image-evict` 5/5、GUI 窗口 PASS。

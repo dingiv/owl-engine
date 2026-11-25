@@ -681,6 +681,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let last_boundary =
                 next_end == new_fed || !next_end.is_multiple_of(self.dev.pool.geom.page);
             let msg_snap = msg_snaps.binary_search(&new_fed).is_ok();
+            // **独立 prefill 边界序号**（2026-11-25）：快照/索引节奏不能借用
+            // `sel.boundaries()` —— 后者只在 coverage/select 开启时推进，3080
+            // 现役档会永远为 0，周期快照从不拍，100K 中途前缀只能退到 32。
+            self.sel.note_prefill_boundary();
+            let prefill_bnd = self.sel.prefill_boundaries();
             // **可删图锚点**（2026-11-13）：必须无条件拍 —— 删除发生时它是
             // “图前前缀”唯一的 GDN 恢复面（尾快照会落在被删页上被安全拒绝）。
             let evict_snap = evict_snaps.binary_search(&new_fed).is_ok();
@@ -696,7 +701,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             // 修法与 `index_every` 同源(那里早就用边界序号了,教训同源)。
             let every = SNAP_EVERY.max(1);
             let snap_keep = last_boundary
-                || (self.sel.boundaries() + 1).is_multiple_of(every)
+                || prefill_bnd.is_multiple_of(every)
                 || msg_snap
                 || evict_snap;
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
@@ -705,7 +710,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let index_every = self.boot.cfg.knobs.index_cadence();
             let index_now = self.boot.cfg.knobs.coverage_probe
                 || last_boundary
-                || (self.sel.boundaries() + 1).is_multiple_of(index_every);
+                || prefill_bnd.is_multiple_of(index_every);
             // GDN 快照拍摄(**唯一入口** `capture_gdn_snap`:链推进 + 增量登记 +
             // 索引采集 + 快照;内部已 TP 感知 —— peer 在场时两 rank 各拍各自的池,
             // store 的 state 账仍单份)。

@@ -2431,11 +2431,35 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             .get(sid)
             .map(|s| s.block_table.clone())
             .unwrap_or_default();
-        // ── **B-3e-2 第 2b 项:轮内增量登记**(`select_partial` 档)──
-        // 宿主层按**缓存树条目**键控 ⇒ 不登记就沉不了(refs == 1;硬沉会造自由槽)。
+        // ── **轮内增量登记**(2026-11-25:目标前缀在飞发布)──
+        //
+        // 旧行为:目标链只在 turn_end 的 `publish_turn_chain` 登记。请求
+        // prefill 完成并开始 decode 后,它的 245K 前缀仍只是 active
+        // `block_table` 的私有块,共享前缀树里没有 ChainHash ⇒ 同前缀第二个
+        // 请求在首请求 decode 期间 `match_prefix_tagged` 命中 0,整段重算。
+        //
+        // 这里在 **prefill 的每个页边界**把已写出的整块登记进树:
+        // - `fed <= prompt_len` ⇒ 只发布 prompt 段;生成段仍留给 turn_end,
+        //   避免把不稳定生成尾写进共享树;
+        // - `prefix_cache` 是消费者门(树/快照/回收都在场才发布);
+        // - `select_partial` 档继续走同一条路(宿主下沉需要在飞树条目)。
+        //
         // `parent0` = 本次推进前的链尾(= 上次登记的尾,逐块父链连续)⇒
-        // 每块一次哈希,全 turn O(n)。只登记**真槽**块(占位块本来就在树里)。
-        if self.boot.cfg.knobs.select_partial {
+        // 每块一次哈希,全 prefill O(n)。只登记**真槽**块(占位块本来就在树里)。
+        let publish_inflight = self.boot.cfg.knobs.prefix_cache
+            && self
+                .turns
+                .active()
+                .map(|a| fed <= a.prompt_ids.len() && !a.rope_gap)
+                .unwrap_or(false)
+            && self
+                .bank
+                .parts()
+                .sessions
+                .get(sid)
+                .map(|s| !s.local_chain)
+                .unwrap_or(false);
+        if publish_inflight {
             let bt = bt_now.clone();
             let mut blk_slices: Vec<(&[u32], u32)> = Vec::new();
             let mut inc_tags: Vec<owl_store::BlockTag> = Vec::new();

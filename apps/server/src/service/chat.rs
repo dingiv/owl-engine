@@ -70,7 +70,8 @@ pub(crate) async fn chat(
     // 图片删除的文本边界规范化(渲染前;plain string / 单 text 数组零变化)。
     let _ = req.normalize_multipart_text();
     for wmsg in req.warnings() {
-        owl_shared::log_warn!("chat", "收下但暂未生效(AGT-06 后仅余未知字段):{wmsg}");
+        // 未知字段是客户端兼容提示，不是每轮都值得 WARN；默认档位下不刷屏。
+        owl_shared::log_debug!("chat", "收下但暂未生效(AGT-06 后仅余未知字段):{wmsg}");
     }
     let stop = match req.stop_strings() {
         Ok(s) => s,
@@ -146,7 +147,11 @@ pub(crate) async fn chat(
     // WARN,不改生成 —— 升级成提示注入/截断是另一道裁决。
     let mut repeat = crate::repeat_guard::scan(&req.messages);
     if let Some(f) = repeat.as_ref() {
-        if f.triggered() {
+        if f.triggered()
+            && (f.trailing_same == crate::repeat_guard::REPEAT_MIN
+                || f.trailing_same.is_multiple_of(8))
+        {
+            // 同一 streak 只在触发点和 8 的倍数处留痕；否则每个 turn 一行会埋掉真信号。
             owl_shared::log_warn!(
                 "chat",
                 "跳轮重复(可见态):{} —— 客户端连续重发同一调用;本轮未做干预",

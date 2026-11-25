@@ -216,6 +216,14 @@ pub(crate) struct SelectRuntime {
     partial: PartialStats,
     /// B 轴相位账(纯计时,零语义)
     prof: BAxisProfile,
+    /// **prefill 页边界序号**(独立于 B 轴选择面)。
+    ///
+    /// 为什么单独立账:快照/索引的“每 N 个 chunk 一个锚点”节奏原先借用
+    /// `prof.boundaries`,而该计数只在 `coverage_analyze()` 里推进 ——
+    /// `select_decode=false` / `coverage_probe=false` 的档位（3080 现役档）
+    /// 永远停在 0，周期快照实际不拍；只剩首块 + 末边界 + 消息边界。
+    /// 这会让 100K 这类中途截断的 prefix 只能回退到 32 或上一个消息边界。
+    prefill_boundaries: usize,
     /// **廉价边界暂存的索引采集项**(`(内容身份, 逻辑块, 物理页)`)。
     ///
     /// `recall_every > 1` 时廉价边界不完整召回，索引也不必每次同步 D2H；
@@ -383,6 +391,16 @@ impl SelectRuntime {
     /// 走过的块边界数(召回点周期判定用)。
     pub(crate) fn boundaries(&self) -> usize {
         self.prof.boundaries
+    }
+
+    /// prefill 页边界 +1（快照/索引节奏；不依赖选择面是否开启）。
+    pub(crate) fn note_prefill_boundary(&mut self) {
+        self.prefill_boundaries += 1;
+    }
+
+    /// prefill 页边界序号（1-based；与 `note_prefill_boundary` 成对）。
+    pub(crate) fn prefill_boundaries(&self) -> usize {
+        self.prefill_boundaries
     }
 
     /// 召回档:+1(**完整** = 打分 + 按分选择;廉价 = 近期选择)。

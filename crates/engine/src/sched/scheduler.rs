@@ -558,6 +558,73 @@ impl<D: DeviceClient> RunningEngine<D> {
         }
     }
 
+    /// **排队 turn 的命中重算**（2026-11-25）。
+    ///
+    /// `submit` 在 `session_busy` 时把 `cached_hit` 冻结为 0（见
+    /// `running.rs::submit_session_checked`），这个 0 会一直被 `facts_of_queued`
+    /// 用于准入预算。对“第一个请求还在 decode、第二个同前缀请求已进入队列”
+    /// 的场景，准入会按全量 prompt 预留，池不够时直接 no_memory；即使后来
+    /// 首请求结束，也不会重算。
+    ///
+    /// 现在 prefill 页边界已把在飞前缀登记进共享树（`capture_gdn_snap_tail`），
+    /// 准入前可以按内容身份重算一次命中面。只更新**预算估值**；真正的
+    /// `cached_start` 仍由 `plan_prefix_reuse` 在起跑时落账。
+    fn refresh_queued_cached_hit(&mut self, ci: usize) -> Result<()> {
+        if !self.boot.cfg.knobs.prefix_cache || !self.dev.pool.geom.paged {
+            return Ok(());
+        }
+        let page = self.dev.pool.geom.page.max(1);
+        let (prompt_len, tags) = {
+            let t = self.turns.queue.get(ci).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!("刷新命中:队列下标 {ci} 越界"),
+                }
+            })?;
+            // 删图/leave-gap 的复用面由 `plan_image_leave_gap` 单独决策；
+            // 这里不做跨会话内容树估值（位置签名与删除计划不在同一坐标系）。
+            if t.deletion.is_some() || t.positions_gap {
+                return Ok(());
+            }
+            let tags = crate::img_evict::block_tags_pos(
+                t.prompt_ids.len(),
+                page,
+                &t.img_spans,
+                &t.positions,
+            );
+            (t.prompt_ids.len(), tags)
+        };
+        if prompt_len == 0 {
+            return Ok(());
+        }
+        let (hit, recall) = {
+            let t = self.turns.queue.get(ci).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!("刷新命中:队列下标 {ci} 消失"),
+                }
+            })?;
+            self.bank
+                .parts_mut()
+                .rel
+                .match_prefix_tagged(&t.prompt_ids, &tags)?
+        };
+        let (m, _dev) = self
+            .bank
+            .parts()
+            .rel
+            .reuse_face(&hit, &recall, prompt_len, page);
+        let hit_tokens = m.saturating_mul(page).min(prompt_len);
+        if hit_tokens == 0 {
+            return Ok(());
+        }
+        if let Some(t) = self.turns.queue.get_mut(ci) {
+            // 只升不降：提交时若已有更保守/更精确的估值，不回退。
+            if hit_tokens > t.cached {
+                t.cached = hit_tokens;
+            }
+        }
+        Ok(())
+    }
+
     /// 排队 turn → 事实（准入面）
     fn facts_of_queued(t: &crate::turn::Turn) -> crate::sched_policy::TurnFacts {
         crate::sched_policy::TurnFacts {
@@ -2593,6 +2660,9 @@ impl<D: DeviceClient> RunningEngine<D> {
             // · Reject → 出队 + `Failed{admission:<code>}`（服务面翻 429）。
             let mut start_ok = true;
             let mut planned_start: Option<owl_store::AdmissionApplied> = None;
+            if let Some(ci) = cand {
+                self.refresh_queued_cached_hit(ci)?;
+            }
             if let Some(head_facts) = cand.map(|ci| Self::facts_of_queued(&self.turns.queue[ci])) {
                 let l = self.admission_limits();
                 let s = self.store_facts();

@@ -42,7 +42,8 @@ pub struct EvictCandidate {
     /// **在链上的深度**（块数；快照 = 边界块号，KV 叶 = 从根到该块的块数）。
     ///
     /// v4 快照 Tail 按 **depth 小者先逐**（最老边界先走，最新尾最后）；
-    /// History 交给 `EvictPolicy`（LRU/LRFU）。
+    /// History 按**局部密度**（相邻边界 gap 和最小）从密集处先逐，端点保留；
+    /// 不足 3 个 History 时回退到 `EvictPolicy`。
     pub depth: usize,
 }
 

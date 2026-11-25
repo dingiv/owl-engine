@@ -739,6 +739,16 @@ impl Rel {
         self.snap_host.free_slots()
     }
 
+    /// 状态腿宿主层**已预热的空转块数**（不含预算余量）。
+    pub fn snap_host_free_buffers(&self) -> usize {
+        self.snap_host.free_buffers()
+    }
+
+    /// **预热状态腿宿主块**（boot/idle 调；返回本次新建块数）。
+    pub fn prewarm_snap_host(&mut self, target: usize) -> StoreResult<usize> {
+        self.snap_host.prewarm(target)
+    }
+
     /// 状态腿宿主层总槽数(= 预算 / 单条快照字节;0 = 关层)。
     pub fn snap_host_total_slots(&self) -> usize {
         self.snap_host

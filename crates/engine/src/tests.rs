@@ -695,6 +695,28 @@ fn boot_kvmem_check_rejects_tail_over_device_snap_slots() {
     assert!(err.to_string().contains("snap_device_slots=6"), "{err}");
 }
 
+/// **宿主预热门（2026-11-25）**：预热块数不能超过设备快照槽数。
+#[cfg(test)]
+#[test]
+fn boot_kvmem_check_rejects_prewarm_over_device_snap_slots() {
+    let cfg = EngineConfig {
+        device_ordinal: 0,
+        max_context_length_tokens: 256,
+        prefill_chunk: 32,
+        knobs: EngineKnobs {
+            snap_device_slots: 4,
+            snap_host_prewarm: 5,
+            ..Default::default()
+        },
+    };
+    let err = match crate::engine::boot_kvmem_check(&cfg) {
+        Ok(()) => panic!("snap_host_prewarm > snap_device_slots 必须拒"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("snap_host_prewarm=5"), "{err}");
+    assert!(err.to_string().contains("snap_device_slots=4"), "{err}");
+}
+
 /// **F-02 回归门**：`[runtime] admission_on_full` 坏值必须在 `from_config`
 /// 就拒（旧实现读 env 并 `process::exit(2)`）。
 #[cfg(test)]

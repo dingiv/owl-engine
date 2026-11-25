@@ -236,4 +236,178 @@ mod tests {
         assert_eq!(layout.points, pts);
         assert_eq!(layout.roles, vec![owl_store::SnapRole::Tail; 3]);
     }
+
+    /// **快照管理小剧场**（demo；`cargo test ... -- --nocapture` 看淘汰顺序）。
+    ///
+    /// 模拟 agent 每 4K token 产生一个消息边界快照，`cap=30`、`tail_keep=8`：
+    /// 1. 新点总在最后 8 个 ⇒ Tail（后端稠密）；
+    /// 2. 随着新点推进，旧的 Tail 滑出尾窗，被重分类为 History（变稀疏）；
+    /// 3. 满 30 后，`admit_snap` 优先淘汰**密集处的 History 内部点**
+    ///    （相邻 gap 和最小），而不是当前 Tail；首尾端点保留。
+    ///
+    /// 输出会明确打印每次替换的 victim；这是 store 的 v4 淘汰语义，
+    /// 不是测试专用旁路。
+    #[test]
+    fn snapshot_management_eviction_demo() {
+        use owl_store::{
+            ChainHash, SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapKey, SnapRole,
+            StateStore, Tier,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = StateStore::new(1, 1024);
+        let policy = SnapAdmitPolicy { session_cap: 30, session_device_cap: 0 };
+        let mut live: BTreeMap<usize, SnapKey> = BTreeMap::new();
+        let mut was_tail: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut victims = 0usize;
+        let mut evicted_was_tail = 0usize;
+
+        println!("\n=== snapshot management demo: cap=30, tail_keep=8, step=4096 tok ===");
+        for step in 1..=40usize {
+            let at = step * 4096;
+            let points: Vec<usize> = (1..=step).map(|i| i * 4096).collect();
+            let layout = super::plan_snap_layout(&points, 8, 30);
+            let new_key = SnapKey::at_boundary(ChainHash::new(at as u64));
+            let new_role = layout
+                .points
+                .binary_search(&at)
+                .ok()
+                .and_then(|i| layout.roles.get(i).copied())
+                .unwrap_or(SnapRole::History);
+
+            // 布局重算：仍在 layout 的点按新角色；滑出 layout 的旧尾点降为 History。
+            for (&old_at, &key) in &live {
+                let role = layout
+                    .points
+                    .binary_search(&old_at)
+                    .ok()
+                    .and_then(|i| layout.roles.get(i).copied())
+                    .unwrap_or(SnapRole::History);
+                let old_role = state.snap_role(key);
+                if old_role == Some(SnapRole::Tail) && role == SnapRole::History {
+                    was_tail.insert(old_at);
+                    println!(
+                        "step {step:02}:         {old_at:>6} Tail -> History（滑出尾窗，变稀疏）"
+                    );
+                }
+                let _ = state.reclassify_snap(key, role);
+            }
+
+            let admit = state.admit_snap(
+                7,
+                new_key,
+                SnapDurability::Durable,
+                policy,
+                &[],
+            );
+            let mut victim = None;
+            match admit {
+                SnapAdmit::Add => {}
+                SnapAdmit::Touch => {}
+                SnapAdmit::Replace(v) => {
+                    victim = Some(v);
+                }
+                SnapAdmit::Skip(reason) => {
+                    println!("step {step:02}: +{at:>6} SKIP({reason:?})");
+                    continue;
+                }
+            }
+
+            if let Some(v) = victim {
+                let (vat, _) = live
+                    .iter()
+                    .find(|(_, k)| **k == v)
+                    .map(|(a, k)| (*a, *k))
+                    .unwrap_or((0, v));
+                let role = state.snap_role(v).unwrap_or(SnapRole::History);
+                let depth = state.snap_session(v).map(|(_, d)| d).unwrap_or(0);
+                let was_tail_before = was_tail.contains(&vat);
+                if was_tail_before {
+                    evicted_was_tail += 1;
+                }
+                state.drop_snap(v).expect("demo victim 必须在账");
+                live.remove(&vat);
+                victims += 1;
+                println!(
+                    "step {step:02}: +{at:>6} role={new_role:?} -> EVICT at={vat:>6} \
+                     role={role:?} depth={depth} was_tail={was_tail_before} (live={})",
+                    live.len() + 1
+                );
+            } else {
+                println!(
+                    "step {step:02}: +{at:>6} role={new_role:?} ADD (live={})",
+                    live.len() + 1
+                );
+            }
+
+            state.register_snap_owned_role(
+                new_key,
+                1024,
+                Tier::Gpu,
+                SnapDurability::Durable,
+                7,
+                at,
+                new_role,
+            );
+            if new_role == SnapRole::Tail {
+                was_tail.insert(at);
+            }
+            live.insert(at, new_key);
+        }
+
+        let history = live
+            .values()
+            .filter(|k| state.snap_role(**k) == Some(SnapRole::History))
+            .count();
+        let tail = live
+            .values()
+            .filter(|k| state.snap_role(**k) == Some(SnapRole::Tail))
+            .count();
+        // 第二段：显式构造一个“密集簇”，验证 victim 不是最老点，而是密集处。
+        println!("\n--- dense cluster: 20K/20.4K/20.8K ---");
+        let mut dense = StateStore::new(1, 1024);
+        let dense_pts = [
+            4096usize, 8192, 12288, 16384, 20000, 20400, 20800, 40000, 80000,
+        ];
+        let mut dense_keys: Vec<SnapKey> = Vec::new();
+        for (i, &at) in dense_pts.iter().enumerate() {
+            let key = SnapKey::at_boundary(ChainHash::new(at as u64));
+            let role = if i + 1 == dense_pts.len() {
+                SnapRole::Tail
+            } else {
+                SnapRole::History
+            };
+            dense.register_snap_owned_role(
+                key,
+                1024,
+                Tier::Gpu,
+                SnapDurability::Durable,
+                8,
+                at,
+                role,
+            );
+            dense_keys.push(key);
+        }
+        let new_key = SnapKey::at_boundary(ChainHash::new(160000));
+        match dense.admit_snap(8, new_key, SnapDurability::Durable, SnapAdmitPolicy { session_cap: 9, session_device_cap: 0 }, &[]) {
+            SnapAdmit::Replace(v) => {
+                let at = dense.snap_session(v).map(|(_, d)| d).unwrap_or(0);
+                println!("dense victim at={at}（应命中 20.4K 密集簇，而不是最老 4K）");
+                assert_eq!(at, 20400, "密集簇中心应优先淘汰");
+            }
+            other => panic!("dense cluster demo 预期 Replace，得到 {other:?}"),
+        }
+
+        println!(
+            "final: live={} history={} tail={} victims={victims} evicted_was_tail={evicted_was_tail}",
+            live.len(),
+            history,
+            tail
+        );
+        assert_eq!(live.len(), 30, "cap=30 必须收敛到 30");
+        assert_eq!(tail, 8, "最近 8 张必须保留为 Tail");
+        assert_eq!(history, 22, "其余 22 张为 History");
+        assert!(victims > 0, "超过 cap 后必须发生替换");
+        assert!(evicted_was_tail > 0, "必须看到旧 Tail 降 History 后被淘汰");
+    }
 }
