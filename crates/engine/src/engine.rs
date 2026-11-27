@@ -3094,10 +3094,30 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         t_run,
     )
     .await?;
-    phase.mark_info(
-        "graphs(全部捕获图)",
-        graphs.session.face_mut().mem_info().await,
-    );
+    let graphs_mem = graphs.session.face_mut().mem_info().await;
+    phase.mark_info("graphs(全部捕获图)", graphs_mem.clone());
+    // **捕获后余量门（2026-11-27，实测案）**：捕获 slab 是**每图一份、长期持有**
+    // 的固定档（64/128MiB；4 并发档图数 ~52 ⇒ ~3GB），而开池预算只扣
+    // `vram_activation_reserve`（本档 1024MiB）⇒ 某些组合（实测 `ctx=262144 ×
+    // max_concurrency=4`）捕获完只剩 **4.5MiB**，首个请求必 OOM；更糟的是 OOM
+    // 走 cudarc `unwrap` 会把 worker 线程打死，进程变**僵尸**（端口仍听、显存
+    // 不还、客户端无回执）。这里把它变成**响亮的拒启**，并给出实测账。
+    const BOOT_FREE_FLOOR: u64 = 256 << 20;
+    if let Ok((free, _total)) = graphs_mem {
+        if free < BOOT_FREE_FLOOR {
+            return Err(ModelError::Msg(format!(
+                "捕获后显存余量 {:.1}MiB < 下限 {}MiB ⇒ 拒绝启动：\
+                 图 slab 是每图一份的固定档（本档合计 {}MiB），开池预算只按 \
+                 `vram_activation_reserve` 扣；首请求会 OOM 并打死 worker（僵尸进程）。\
+                 处置：下调 `runtime.max_context_length` / `max_concurrency`，\
+                 或把 `store.vram_activation_reserve` 提高到覆盖图 slab 的量级 \
+                 （实测 4 并发档图 slab ≈ 图数 × 64MiB ≈ 3GB）。",
+                free as f64 / 1048576.0,
+                BOOT_FREE_FLOOR >> 20,
+                graphs.slab_bytes() >> 20,
+            )));
+        }
+    }
 
     // ── 准入预算组装 + 会话/块账房(S3b;§23.3)──
     // 此刻固定面全部落位(权重 + 池 + 图 slab + 表件)⇒ 实测数字齐;

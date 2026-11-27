@@ -413,6 +413,14 @@ impl<D: DeviceClient> GraphPlan<D> {
                 sess.face.free(&warm).await?;
             }
             let metered = owl_shared::slab_hint::meter_take() as usize;
+            // **固定档的记账必须等于真分配**（2026-11-27）：固定档不设 hint ⇒
+            // `slab_bytes` 一直是 0，而每张图实际**长期持有**一份 64/128MiB 的
+            // 捕获 slab。4 并发（~52 张图）因此漏记 ~3GB，MemoryPlan 里
+            // `graph_slab=0.0MiB[measured]` 是假账 ⇒ 池按虚高额度开满 ⇒
+            // 首个请求 OOM（并因 cudarc unwrap 把 worker 打死，见 §10.23）。
+            if desc.slab_fixed {
+                sess.slab_bytes = desc.slab_mb.map(|mb| mb << 20).unwrap_or(64 << 20);
+            }
             if !desc.slab_fixed {
                 // **口径必须与捕获模式一致**(M1 实测教训):锚定回收 ⇒ 需求 =
                 // 峰值活跃集(影子高水位);plain(历史口径)⇒ 窗内块常驻 ⇒

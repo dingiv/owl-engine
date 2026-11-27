@@ -51,6 +51,16 @@ pub(crate) fn record_close(
 /// `depth` 定形，fold 图又烘焙了**本 depth verify 图**的 `r{i}` 输出块；
 /// 只补 verify 两张图而共用 propose/fold ⇒ d3 轮仍付 d7 propose 税，
 /// 且 fold 会读到另一张 verify 图的陈旧记录。
+/// **固定档 slab 的有效上限（MiB）**：`capture_slab_mb > 0` = 运维显式档；
+/// `Some(0)`/未设 = 后端 64MiB 兜底；`None` = 动态定尺（不返回 Some）。
+fn fixed_slab_mb(knobs: &crate::engine::EngineKnobs) -> Option<usize> {
+    match knobs.cuda.capture_slab_mb {
+        Some(mb) if mb > 0 => Some(mb),
+        Some(_) => Some(64),
+        None => None,
+    }
+}
+
 pub(crate) struct DepthGraphs<D: DeviceClient> {
     pub depth: usize,
     /// verify 桶形图(T = depth+1;None = eager fallback)
@@ -1224,8 +1234,8 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 直发(decode 逐步 eval,无捕获回放)—— 图内/图外行为
             // A/B 的对照臂(2026-10-01 paged decode 质量案)
             capture: !knobs.no_graph,
-            slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
-            slab_mb: None,
+            slab_fixed: fixed_slab_mb(knobs).is_some(),
+            slab_mb: fixed_slab_mb(knobs),
             debug_probe: knobs.probes.debug,
             // 锚定活性回收(2026-10-15 归因之修②;理由同族桶形图):
             // plain = 分配总和 ⇒ 开 scoped,容量降到峰值活跃集;恒等门同族。
@@ -1329,8 +1339,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                 },
             ],
             capture: true,
-            slab_fixed: boot.knobs.cuda.capture_slab_mb.is_some(),
-            slab_mb: None,
+            slab_fixed: fixed_slab_mb(boot.knobs).is_some(),
+            slab_mb: fixed_slab_mb(boot.knobs),
             debug_probe: boot.knobs.probes.debug,
             reclaim_capture: true,
             warmup: true,
@@ -1954,8 +1964,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     ],
                     outputs: fouts,
                     capture: !knobs.no_graph,
-                    slab_fixed: true,
-                    slab_mb: None,
+                    slab_fixed: fixed_slab_mb(knobs).is_some(),
+                    slab_mb: fixed_slab_mb(knobs),
                     debug_probe: knobs.probes.debug,
                     // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
                     // 锚定活性回收(2026-10-15 归因之修②):本族 plain 口径是**分配总和**
@@ -2142,8 +2152,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     o
                 },
                 capture: !knobs.no_graph,
-                slab_fixed: true,
-                slab_mb: None,
+                slab_fixed: fixed_slab_mb(knobs).is_some(),
+                slab_mb: fixed_slab_mb(knobs),
                 debug_probe: knobs.probes.debug,
                 // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
                 // 锚定活性回收(2026-10-15 归因之修②;理由同族桶形图):
@@ -2337,8 +2347,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     },
                 ],
                 capture: !knobs.no_graph,
-                slab_fixed: true,
-                slab_mb: None,
+                slab_fixed: fixed_slab_mb(knobs).is_some(),
+                slab_mb: fixed_slab_mb(knobs),
                 debug_probe: knobs.probes.debug,
                 reclaim_capture: true,
                 warmup: true,
@@ -2484,8 +2494,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                         dtype: Dtype::F32,
                     }],
                     capture: !knobs.no_graph,
-                    slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
-                    slab_mb: None,
+                    slab_fixed: fixed_slab_mb(knobs).is_some(),
+                    slab_mb: fixed_slab_mb(knobs),
                     debug_probe: knobs.probes.debug,
                     // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
                     // 锚定活性回收(2026-10-15 归因之修②):本族 plain 口径是**分配总和**

@@ -1562,6 +1562,21 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             t
         };
         mrec("spec.propose.sel.read1", t_r1.elapsed());
+        // **草稿 logits 的有限性判据**（2026-11-27）：此前 NaN 只会在 host 走格
+        // （sampling 档的 `DraftQ`）或显式自检里以"selector 输出坏"报出，而且
+        // **设备 argmax 会静默吞掉 NaN**（比较恒假 ⇒ 落 cand[0]）产出垃圾草稿。
+        // 这里在最早的、带 ring/pos 语境的位置判：draft 侧的 topk 值/候选若
+        // 非有限，真因在上游 draft 前向（tap/KV），不是 selector。
+        let peer_bad = peer.iter().filter(|v| !v.is_finite()).count();
+        if peer_bad > 0 {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "draft 收割输入非有限: ring={ring} rows={rows} 非有限 {peer_bad}/{} 个                      ⇒ 草稿前向/tap 坏（不是 selector）；pos≈{}",
+                    peer.len(),
+                    self.turns.active().map(|a| a.fed).unwrap_or(0)
+                ),
+            });
+        }
 
         // ② **图内收割**（刀3）:合并核 + selector 全在设备侧
         if self.dev.graphs.dflash_select_for(ring).is_some() {
