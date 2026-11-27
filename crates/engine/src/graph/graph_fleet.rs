@@ -2127,7 +2127,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 what: format!("dflash 需要 5 个 tap 槽，得 {}", tap_blks_in.len()),
             });
         }
-        let tap_blks: Vec<Bytes> = tap_blks_in[..5].to_vec();
+        // S3：taps 不再烘进闭包（改为本图 `tap{i}` 输入槽）——这里只保留
+        // 「调用方确实有 5 个 tap 源」的声明面校验。
+        let _ = &tap_blks_in[..5];
         let kv_leaves = pool
             .dflash_kv_leaves(ring)
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -2163,17 +2165,31 @@ impl<D: DeviceClient> GraphFleet<D> {
             env,
             tp,
             GraphPlanDesc {
-                inputs: vec![
-                    InputSlot::f32("tokens", block),
-                    InputSlot::f32("anchor", 1),
-                    InputSlot::f32("enc_pos", block),
-                    InputSlot::f32("enc_slots", block),
-                    InputSlot::f32("enc_kv_lens", block),
-                    InputSlot::f32("prop_pos", block),
-                    InputSlot::f32("prop_slots", block),
-                    InputSlot::f32("prop_kv_lens", block),
-                    InputSlot::f32("kv_len", 1),
-                ],
+                inputs: {
+                    let mut v = vec![
+                        InputSlot::f32("tokens", block),
+                        InputSlot::f32("anchor", 1),
+                        InputSlot::f32("enc_pos", block),
+                        InputSlot::f32("enc_slots", block),
+                        InputSlot::f32("enc_kv_lens", block),
+                        InputSlot::f32("prop_pos", block),
+                        InputSlot::f32("prop_slots", block),
+                        InputSlot::f32("prop_kv_lens", block),
+                        InputSlot::f32("kv_len", 1),
+                    ];
+                    // **S3（2026-11-27）**：tap 改成本图**输入槽**，由引擎在
+                    // verify 之后拷进来（批轮直接来自批图行组；单 turn 来自
+                    // 本 ring 的单 verify 图）。不再借 verify 图输出槽当中转
+                    // ⇒ 批路径可以退出 verify_ring。
+                    for i in 0..5 {
+                        v.push(
+                            InputSlot::f16(format!("tap{i}"), block * hidd)
+                                .shape(vec![block, hidd])
+                                .init(vec![0.0; block * hidd]),
+                        );
+                    }
+                    v
+                },
                 outputs: {
                     let mut o = if head_split {
                         vec![OutputSlot::f32(
@@ -2242,10 +2258,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 warmup: true,
             },
             move |sc: &PlanCtx| -> Result<()> {
-                let taps: Vec<TensorOps> = tap_blks
-                    .iter()
-                    .map(|b| TensorOps::of_block(b.id, Dtype::F16, vec![block, hidd]))
-                    .collect();
+                let taps: Vec<TensorOps> = (0..5)
+                    .map(|i| sc.input(&format!("tap{i}")))
+                    .collect::<Result<Vec<_>>>()?;
                 let tokens = sc.input("tokens")?;
                 let anchor = sc.input("anchor")?;
                 let enc_pos = sc.input("enc_pos")?;

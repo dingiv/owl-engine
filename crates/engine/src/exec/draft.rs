@@ -105,6 +105,52 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         r
     }
 
+    /// **S3：把本 ring 单 verify 图的 taps 拷进 propose 图的输入槽**
+    /// （单 turn 兜底；批轮由 `stage_batch_all` 直接把批图行组拷进去）。
+    ///
+    /// `dflash_propose_launch` 开头有全局排干 ⇒ 这里的 D2D 与 propose 的回放
+    /// 同流有序，不需要额外的 host 同步。
+    pub(crate) async fn stage_propose_taps(&mut self, ring: usize, depth: usize) -> Result<()> {
+        if self.dev.spec_rt.mode != crate::spec_runtime::SpecMode::DFlash2 {
+            return Ok(());
+        }
+        let Some(dg) = self.dev.graphs.dflash_for(ring) else {
+            return Ok(());
+        };
+        let Some(vg) = self.dev.graphs.verify_slot(depth, ring) else {
+            return Ok(());
+        };
+        let rows = depth + 1;
+        let mut copies = Vec::new();
+        for i in 0..5 {
+            let name = format!("tap{i}");
+            let (Some(src), Some(dst)) = (vg.output_block(&name), dg.input_block(&name)) else {
+                continue;
+            };
+            let ranges = vg.output_row_ranges(&name, 0, rows, rows)?;
+            let mut doff = 0usize;
+            for (so, sl) in ranges {
+                copies.push((
+                    owl_iface::contract::Bytes::new(src.id, 0, owl_iface::contract::Dtype::F32, 1),
+                    so,
+                    owl_iface::contract::Bytes::new(dst.id, 0, owl_iface::contract::Dtype::F32, 1),
+                    doff,
+                    sl,
+                ));
+                doff += sl;
+            }
+        }
+        if copies.is_empty() {
+            return Ok(());
+        }
+        self.dev
+            .graphs
+            .session
+            .face_mut()
+            .copy_batch(&copies)
+            .await
+    }
+
     /// **⑦ 的两段式（二）：收割**（读两半候选 → select → lookup 融合）。
     pub(crate) async fn dflash_propose_harvest(
         &mut self,

@@ -70,6 +70,25 @@ impl InputSlot {
         }
     }
 
+    /// **F16 输入槽**（2026-11-27 S3：propose 的 tap 输入）。
+    pub fn f16(name: impl Into<String>, len: usize) -> Self {
+        Self {
+            name: name.into(),
+            len,
+            dtype: Dtype::F16,
+            shape: vec![1, len],
+            init: Vec::new(),
+        }
+    }
+
+    /// **显式形状**（默认 `[1, len]`；S3 的 tap 槽要 `[rows, hidden]`）。
+    #[must_use]
+    pub fn shape(mut self, shape: Vec<usize>) -> Self {
+        debug_assert_eq!(shape.iter().product::<usize>(), self.len, "InputSlot::shape 与 len 不符");
+        self.shape = shape;
+        self
+    }
+
     /// **rank-1 声明**(形状 = `[len]`)。prefill 桶槽面必须用它:闭包里的
     /// 张量要与 eager 路**同形**(eager 的 `from_host(F32, vec![t], …)` 是
     /// rank-1;算子准入表按 rank 对位)。
@@ -826,6 +845,14 @@ impl<D: DeviceClient> GraphPlan<D> {
     /// 某输入槽的元素数(None = 未声明)
     pub fn input_len(&self, name: &str) -> Option<usize> {
         self.inputs.iter().find(|s| s.name == name).map(|s| s.len)
+    }
+
+    /// 某输入槽的**设备块句柄**（S3：把 tap 直接拷进 propose 输入槽）。
+    pub fn input_block(&self, name: &str) -> Option<Bytes> {
+        self.inputs
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.block.clone())
     }
 
     async fn fill_slots(&mut self, fills: &[(&str, &[f32])]) -> Result<()> {

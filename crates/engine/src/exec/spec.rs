@@ -994,6 +994,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let act = self.turns.active()?;
             act.out.len().saturating_add(toks.len()) >= act.max_new
         };
+        // **S3：单 turn 兜底** —— propose 图读自己的输入槽，把本 ring 单 verify
+        // 图的 taps 拷进去（批轮由 `stage_batch_all` 直接拷批图行组）。
+        if !batch && dflash_graph_ok {
+            self.stage_propose_taps(gdn_slot, depth).await?;
+        }
         // **⑦-a 提前发射**（2026-11-03 P1-④）：propose 只吃 verify 的 taps 与本轮
         // anchor，与 ⑥ 的 fold（写主池）无数据依赖 ⇒ 提前发射、收割推迟到 fold 之后。
         // ⚠️ 2026-11-26 实测：exec 相位整体是 **GPU 串行**的（restore 的全局排干会
@@ -1727,14 +1732,15 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // fold 用 `cu=[turn·rows_per, …]` 折本 turn 那一段 ⇒ 每轮省数百条 D2D。
         // 直折图缺席时退回"搬记录 + 本 ring fold 图"（旧路，正确性等价）。
         let direct_rec = self.dev.graphs.has_fold_batch(width);
-        // 恒搬项：hid + taps（`cand` **不在搬运表**：它的布局是
-        // `[值块 rows·K ‖ 索引块 rows·K]`，不是 `[rows, width]` 行主序 ——
-        // 按 `ti·rows_per·row_bytes` 切连续字节会跨两块（2026-11-27 实测：
-        // 第二路 AL 1.00）。`cand` 改为**直读批图 + 按行块切**（见下）。
-        let mut names: Vec<String> = vec!["hid".into()];
-        for i in 0..5 {
-            names.push(format!("tap{i}"));
-        }
+        // **批路径不再需要 verify_ring**（S3）：DFlash2 的 tap 走 propose
+        // 输入槽、records 走 `fold_batch`（直折）、logits/cand 直读批图；
+        // 只有 MTP 的 propose 还读 `hid`（它按 depth 绑 verify 图）。
+        let is_dflash2 = self.dev.spec_rt.mode == crate::spec_runtime::SpecMode::DFlash2;
+        let mut names: Vec<String> = if is_dflash2 {
+            Vec::new()
+        } else {
+            vec!["hid".into()]
+        };
         if !direct_rec {
             for i in 0..n_records {
                 names.push(format!("r{i}"));
@@ -1752,17 +1758,20 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 }
             })?;
             let mut copies = Vec::new();
+            let need_vg = !names.is_empty() || !direct_rec;
             for (ti, p) in preps.iter().enumerate() {
-                let vg = graphs.verify_slot(depth, p.gdn_slot).ok_or_else(|| {
-                    ModelError::EngineInvariant {
-                        what: format!("单 verify 图缺席(stage ring={})", p.gdn_slot),
-                    }
-                })?;
-                let mut row_names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                if want_logits[ti] {
-                    row_names.push("logits");
-                }
+                let vg = if need_vg {
+                    Some(graphs.verify_slot(depth, p.gdn_slot).ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: format!("单 verify 图缺席(stage ring={})", p.gdn_slot),
+                        }
+                    })?)
+                } else {
+                    None
+                };
+                let row_names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
                 for name in row_names {
+                    let Some(vg) = vg else { continue };
                     let (Some(src), Some(dst)) = (bg.output_block(name), vg.output_block(name))
                     else {
                         continue;
@@ -1795,6 +1804,44 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                             *do_,
                             *sl,
                         ));
+                    }
+                }
+                // **S3**：tap 直接进本 ring propose 图的**输入槽**（不再经
+                // verify_ring 中转）。批图 tap 是 Rows 布局 ⇒ 行组一段连续字节。
+                if let Some(dg) = graphs.dflash_for(p.gdn_slot) {
+                    for i in 0..5 {
+                        let name = format!("tap{i}");
+                        let (Some(src), Some(dst)) =
+                            (bg.output_block(&name), dg.input_block(&name))
+                        else {
+                            continue;
+                        };
+                        let esz = bg
+                            .output_dtype(&name)
+                            .unwrap_or(Dtype::F16)
+                            .size_bytes();
+                        let ranges =
+                            bg.output_row_ranges(&name, ti * rows_per, rows_per, total_rows)?;
+                        let total_bytes: usize = ranges.iter().map(|r| r.1).sum();
+                        let want_bytes = dg.input_len(&name).unwrap_or(0) * esz;
+                        if total_bytes != want_bytes {
+                            return Err(ModelError::EngineInvariant {
+                                what: format!(
+                                    "propose 输入槽 {name} 尺寸不符:{total_bytes}B ≠ {want_bytes}B"
+                                ),
+                            });
+                        }
+                        let mut doff = 0usize;
+                        for (so, sl) in ranges {
+                            copies.push((
+                                owl_iface::contract::Bytes::new(src.id, 0, Dtype::F32, 1),
+                                so,
+                                owl_iface::contract::Bytes::new(dst.id, 0, Dtype::F32, 1),
+                                doff,
+                                sl,
+                            ));
+                            doff += sl;
+                        }
                     }
                 }
             }
@@ -1933,6 +1980,40 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         } else {
             None
         };
+        // **整行 logits 直读**（S3）：采样档（`want_logits`，未走候选）不再把
+        // 批图 logits 拷进 verify_ring，而是**读一次批图全量**、逐 turn 按行组
+        // 切片（`Rows` 布局）。词表切档时两 rank 各自半表，切片后逐行拼接。
+        let want_logits_any = want_logits.iter().any(|&b| b);
+        let logits_pair = if want_logits_any {
+            let a = self
+                .dev
+                .graphs
+                .spec_batch_verify_mut(width)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "batch verify 图缺席(stage logits)".into(),
+                })?
+                .read_output_f32("logits")
+                .await?;
+            let b = if head_split {
+                let p = self.peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "词表切档批 verify 缺 peer（logits 拼接无对端）".into(),
+                })?;
+                Some(
+                    p.graphs
+                        .spec_batch_verify_mut(width)
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: "peer batch verify 图缺席(stage logits)".into(),
+                        })?
+                        .read_output_f32("logits")
+                        .await?,
+                )
+            } else {
+                None
+            };
+            Some((a, b))
+        } else {
+            None
+        };
         // 每 turn 从候选全量里切出**本行组**的两个块（值 ‖ 索引），拼成
         // `[2·rows_per·K]` 供 `parse_local_cands`/`merge_sample_cands` 消费。
         let t_asm = std::time::Instant::now();
@@ -1953,33 +2034,44 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 });
             }
             let ids: Vec<u32> = if want_logits[ti] {
-                // 采样档：整行分布回读 + host argmax（与单流同式）
-                let a = self
-                    .dev
-                    .graphs
-                    .verify_slot_mut(depth, ring)
-                    .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("单 verify 图缺席(stage logits ring={ring})"),
-                    })?
-                    .read_output_f32("logits")
-                    .await?;
-                // 词表切档：本 rank 半表 + peer 半表逐行拼接成全表（列序 =
-                // 全局词表序：rank0 低半 + rank1 高半）。
+                // 采样档：整行分布**从批图行组直读**（S3；不再拷 verify_ring）。
+                let (a_all, b_all) = logits_pair.as_ref().ok_or_else(|| {
+                    ModelError::EngineInvariant {
+                        what: "batch verify logits 未回读（want_logits 门/槽不一致）".into(),
+                    }
+                })?;
+                let v = half_vocab.max(1);
+                let lo = ti * rows_per * v;
+                let hi = lo + rows_per * v;
+                if a_all.len() < hi {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "batch verify logits 槽 {} < 行区间 [{lo}, {hi})",
+                            a_all.len()
+                        ),
+                    });
+                }
                 let logits = if head_split {
-                    let p = self.peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
-                        what: "词表切档批 verify 缺 peer（logits 拼接无对端）".into(),
+                    let b_all = b_all.as_ref().ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: "词表切档批 verify 缺 peer logits".into(),
+                        }
                     })?;
-                    let b = p
-                        .graphs
-                        .verify_slot_mut(depth, ring)
-                        .ok_or_else(|| ModelError::EngineInvariant {
-                            what: format!("peer 单 verify 图缺席(stage logits ring={ring})"),
-                        })?
-                        .read_output_f32("logits")
-                        .await?;
-                    crate::running::concat_head_rows(&a, &b, half_vocab)?
+                    if b_all.len() < hi {
+                        return Err(ModelError::EngineInvariant {
+                            what: format!(
+                                "peer batch verify logits 槽 {} < 行区间 [{lo}, {hi})",
+                                b_all.len()
+                            ),
+                        });
+                    }
+                    crate::running::concat_head_rows(
+                        &a_all[lo..hi],
+                        &b_all[lo..hi],
+                        v,
+                    )?
                 } else {
-                    a
+                    a_all[lo..hi].to_vec()
                 };
                 if logits.len() < rows_per * vocab {
                     return Err(ModelError::EngineInvariant {
