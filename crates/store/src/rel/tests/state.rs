@@ -61,6 +61,11 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
         slots: vec![Some(0), Some(1), Some(2), None, None],
         hashes: hashes.clone(),
     };
+    // `slot=None` 的合成格必须真的落宿主，否则会被新的载体校验判成幽灵。
+    for h in [hashes[3], hashes[4]] {
+        r.host_put(h, crate::host::HostBlock::zeroed(BLOCK_BYTES))
+            .expect("宿主驻留");
+    }
     let recall = RecallHit {
         kv_tier: Some(Tier::Gpu),
         snap_tier: None,
@@ -91,6 +96,13 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     assert_eq!(dev, 2, "裁后的设备槽数");
 
     // ③ recall 命中快照腿 + 无需重算 ⇒ 快路不裁。
+    // 快路的 recall.snap_tier 对应**尾块** hashes[4]，先补上这张快照。
+    r.state.register_snap(
+        SnapKey::at_boundary(hashes[4]),
+        BLOCK_BYTES,
+        Tier::Gpu,
+        SnapDurability::Durable,
+    );
     let recall_snap = RecallHit {
         kv_tier: Some(Tier::Gpu),
         snap_tier: Some(Tier::Gpu),
@@ -118,6 +130,54 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     };
     let (m, dev) = r.reuse_face(&empty, &recall, 5 * page + 7, page);
     assert_eq!((m, dev), (0, 0), "无快照边界 = 不可复用");
+
+    // ⑥ **幽灵宿主格**：树/快照账都在，但 slot=None 且 Host/Disk 都没有
+    // 内容（旧盘池跨重启现场）。必须按 cache miss 截到 0，不能让后续
+    // `plan_onload` 以“不在宿主层”杀掉整个 turn。
+    let ghost_hash = ChainHash::new(0xD1);
+    r.state.register_snap(
+        SnapKey::at_boundary(ghost_hash),
+        BLOCK_BYTES,
+        Tier::Gpu,
+        SnapDurability::Durable,
+    );
+    let ghost = ChainHit {
+        matched_blocks: 1,
+        slots: vec![None],
+        hashes: vec![ghost_hash],
+    };
+    let ghost_recall = RecallHit {
+        kv_tier: Some(Tier::Host),
+        snap_tier: Some(Tier::Gpu),
+        blocks: 1,
+    };
+    let (m, dev) = r.reuse_face(&ghost, &ghost_recall, page + 7, page);
+    assert_eq!((m, dev), (0, 0), "载体缺失的宿主格必须降级为 cache miss");
+
+    // ⑦ **幽灵快照**：KV 载体在宿主，但状态账说 Host、snap_host 里没有内容。
+    // 旧逻辑只看 `state.locate().is_some()` ⇒ 会误判可复用，后续
+    // `snap_ensure_resident` 再失败；这里必须同样裁到 0。
+    let gs = ChainHash::new(0xD2);
+    r.host_put(gs, crate::host::HostBlock::zeroed(BLOCK_BYTES))
+        .expect("KV 宿主驻留");
+    r.state.register_snap(
+        SnapKey::at_boundary(gs),
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+    );
+    let ghost_snap = ChainHit {
+        matched_blocks: 1,
+        slots: vec![None],
+        hashes: vec![gs],
+    };
+    let ghost_snap_recall = RecallHit {
+        kv_tier: Some(Tier::Host),
+        snap_tier: Some(Tier::Host),
+        blocks: 1,
+    };
+    let (m, _) = r.reuse_face(&ghost_snap, &ghost_snap_recall, page + 7, page);
+    assert_eq!(m, 0, "快照账在但宿主内容缺失 ⇒ 必须 cache miss");
 }
 
 /// 设备层只动账(槽是池的活);目标已在账 / 账表不平 ⇒ 拒且原样不动。

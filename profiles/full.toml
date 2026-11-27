@@ -99,7 +99,7 @@ vram_activation_reserve = 714
 ram_pool_size = 0
 disk_pool_size = 0
 # 磁盘目录：给了磁盘配额就必须给，且必须独占
-disk_dir = ""
+disk_pool_dir = ""
 # 前缀缓存（跨 turn / 跨会话复用）
 prefix_cache = true
 no_reclaim = false

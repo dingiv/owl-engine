@@ -30,6 +30,23 @@ pub(crate) const PENDING_LOAD_PLACEHOLDER: u32 = owl_store::HOST_PLACEHOLDER;
 /// 成块（它不产生快照，但会让“下一轮复用面 = 上一页边界”）。
 const MSG_SPLIT_MIN_REMAINING: usize = 1024;
 
+/// **有界小尾巴**：已有前缀的追加 ≤ 这么多页时不为页对齐多切一块
+/// （2026-11-26，agent 追问 TTFT）。上限必须小 —— 跳过的只是本轮快照，
+/// 下一轮从旧页边界复用，最多重算这么多 token；累计超过即恢复
+/// “每请求落页对齐快照”。
+const SMALL_TAIL_ALIGN_SKIP_PAGES: usize = 4;
+
+/// 尾块合并的**档位安全上限**：128 只给 1024 块档（3080 现役；1024+128
+/// 的激活工作区仍在 20G 稳定线内）。2048 档继续 0 —— 2048+512 会贴 OOM 边，
+/// 不拿 3090/大块档做未经复测的越界。
+fn prefill_tail_merge_for(chunk_cfg: usize) -> usize {
+    if chunk_cfg <= 1024 {
+        crate::engine::PREFILL_TAIL_MERGE
+    } else {
+        0
+    }
+}
+
 type Result<T> = std::result::Result<T, ModelError>;
 
 /// **合批候选**（本拍可批的一路）。
@@ -383,12 +400,28 @@ impl<D: DeviceClient> RunningEngine<D> {
         // （≤1024 tok）会让复用面永远停在旧边界、累计尾巴每轮白重算
         // （27B 实测：cached 卡 3488 六轮，重算 203→1068 tok，TTFT 157→496ms）。
         //
-        // 对齐的代价 = 本轮多一个 <page 的固定税块（≈90ms）；对“一次请求
+        // 对齐的代价 = 本轮多一个 <page 的固定税块（≈90~130ms）；对“一次请求
         // 只问一句”的纯 chat 是净亏，但对 agent 追问（每轮都会续写）是
-        // 必须的锚点。配置侧无需旋钮（2026-11-16 键已删）：末段页对齐**恒开**，
-        // 由 `prefill_align_page` 的 `prefix_cache` 门控，关缓存档不受影响。
+        // 必须的锚点。配置侧无需旋钮（2026-11-16 键已删）：末段页对齐由
+        // `prefill_align_page` 的 `prefix_cache` 门控，关缓存档不受影响。
+        //
+        // **有界小尾巴例外**（2026-11-26）：已有前缀的追加 ≤ 4 页时不再为
+        // 页对齐多切一个 <page 的残块。agent 追问的典型增量只有几十 token；
+        // `page=32` 会把 42 tok 切成 32+10 两块，每块 ~130ms 固定税，
+        // 实测 client TTFT 338–446ms。跳过对齐后本轮少一块，下一轮从
+        // 旧页边界复用，最多重算 4 页（128 tok）。增量超过 4 页时仍走
+        // 2026-11-15 的“每请求落页对齐快照”，累计尾巴有界。
+        // 硬快照点（可删图锚点）仍优先于本例外。
         let small_tail = fed > 0 && step == remaining && remaining <= MSG_SPLIT_MIN_REMAINING;
-        if page > 0 && step == remaining && !(fed + step).is_multiple_of(page) {
+        let skip_tail_align = fed > 0
+            && step == remaining
+            && page > 0
+            && remaining <= page.saturating_mul(SMALL_TAIL_ALIGN_SKIP_PAGES);
+        if page > 0
+            && step == remaining
+            && !skip_tail_align
+            && !(fed + step).is_multiple_of(page)
+        {
             let last_boundary = (fed + step) / page * page;
             if last_boundary > fed {
                 step = last_boundary - fed;
@@ -396,11 +429,13 @@ impl<D: DeviceClient> RunningEngine<D> {
         }
         // **硬快照点**（2026-11-13）：可删图锚点必须命中，即使落在小尾块里 ——
         // 这是删除发生时“图前前缀”唯一的 GDN 恢复面。比消息边界优先。
-        if !hard_snaps.is_empty() {
-            let end = fed + step;
-            if let Some(&b) = hard_snaps.iter().find(|&&b| b > fed && b < end) {
-                return Some(b - fed);
-            }
+        //
+        // 尾块守护页（旧 `prompt_end - page`）不再单独强切：页对齐已经在
+        // `prompt_end` 拍快照；有界小尾巴跳过对齐时本轮本来就不拍尾快照，
+        // 留到累计 >4 页再对齐。否则 42 tok 的 append 会被强切成 32+10。
+        let end = fed + step;
+        if let Some(&b) = hard_snaps.iter().find(|&&b| b > fed && b < end) {
+            return Some(b - fed);
         }
         // 消息边界：只在**正常步长内部**提前切，不扩大 step。
         // 取第一个 `>= fed + min_span` 且 `< fed + step` 的点；`== end`
@@ -611,6 +646,73 @@ impl<D: DeviceClient> RunningEngine<D> {
         }
     }
 
+    /// **排队 turn 的命中重算**（2026-11-25）。
+    ///
+    /// `submit` 在 `session_busy` 时把 `cached_hit` 冻结为 0（见
+    /// `running.rs::submit_session_checked`），这个 0 会一直被 `facts_of_queued`
+    /// 用于准入预算。对“第一个请求还在 decode、第二个同前缀请求已进入队列”
+    /// 的场景，准入会按全量 prompt 预留，池不够时直接 no_memory；即使后来
+    /// 首请求结束，也不会重算。
+    ///
+    /// 现在 prefill 页边界已把在飞前缀登记进共享树（`capture_gdn_snap_tail`），
+    /// 准入前可以按内容身份重算一次命中面。只更新**预算估值**；真正的
+    /// `cached_start` 仍由 `plan_prefix_reuse` 在起跑时落账。
+    fn refresh_queued_cached_hit(&mut self, ci: usize) -> Result<()> {
+        if !self.boot.cfg.knobs.prefix_cache || !self.dev.pool.geom.paged {
+            return Ok(());
+        }
+        let page = self.dev.pool.geom.page.max(1);
+        let (prompt_len, tags) = {
+            let t = self.turns.queue.get(ci).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!("刷新命中:队列下标 {ci} 越界"),
+                }
+            })?;
+            // 删图/leave-gap 的复用面由 `plan_image_leave_gap` 单独决策；
+            // 这里不做跨会话内容树估值（位置签名与删除计划不在同一坐标系）。
+            if t.deletion.is_some() || t.positions_gap {
+                return Ok(());
+            }
+            let tags = crate::img_evict::block_tags_pos(
+                t.prompt_ids.len(),
+                page,
+                &t.img_spans,
+                &t.positions,
+            );
+            (t.prompt_ids.len(), tags)
+        };
+        if prompt_len == 0 {
+            return Ok(());
+        }
+        let (hit, recall) = {
+            let t = self.turns.queue.get(ci).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!("刷新命中:队列下标 {ci} 消失"),
+                }
+            })?;
+            self.bank
+                .parts_mut()
+                .rel
+                .match_prefix_tagged(&t.prompt_ids, &tags)?
+        };
+        let (m, _dev) = self
+            .bank
+            .parts()
+            .rel
+            .reuse_face(&hit, &recall, prompt_len, page);
+        let hit_tokens = m.saturating_mul(page).min(prompt_len);
+        if hit_tokens == 0 {
+            return Ok(());
+        }
+        if let Some(t) = self.turns.queue.get_mut(ci) {
+            // 只升不降：提交时若已有更保守/更精确的估值，不回退。
+            if hit_tokens > t.cached {
+                t.cached = hit_tokens;
+            }
+        }
+        Ok(())
+    }
+
     /// 排队 turn → 事实（准入面）
     fn facts_of_queued(t: &crate::turn::Turn) -> crate::sched_policy::TurnFacts {
         crate::sched_policy::TurnFacts {
@@ -739,7 +841,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 0,
                 turn.prompt_ids.len(),
                 self.boot.cfg.prefill_chunk,
-                crate::engine::PREFILL_TAIL_MERGE,
+                prefill_tail_merge_for(self.boot.cfg.prefill_chunk),
                 Self::prefill_align_page(self.boot.cfg.knobs.prefix_cache, self.dev.pool.geom.page),
                 &turn.msg_snaps,
                 &turn.evict_snaps,
@@ -2658,6 +2760,9 @@ impl<D: DeviceClient> RunningEngine<D> {
             // · Reject → 出队 + `Failed{admission:<code>}`（服务面翻 429）。
             let mut start_ok = true;
             let mut planned_start: Option<owl_store::AdmissionApplied> = None;
+            if let Some(ci) = cand {
+                self.refresh_queued_cached_hit(ci)?;
+            }
             if let Some(head_facts) = cand.map(|ci| Self::facts_of_queued(&self.turns.queue[ci])) {
                 let l = self.admission_limits();
                 let s = self.store_facts();
@@ -3108,17 +3213,38 @@ impl<D: DeviceClient> RunningEngine<D> {
             let remaining = act.prompt_ids.len() - base;
             // 块长:配置块长 ∩ 剩余(E1 paged 核后无 256 窗钳制;
             // 全局注意力语义,长 ctx 安全)
-            let chunk = Self::prefill_step_chunk_msg(
+            let page = self.dev.pool.geom.page;
+            let mut chunk = Self::prefill_step_chunk_msg(
                 base,
                 act.prompt_ids.len(),
                 self.boot.cfg.prefill_chunk,
-                crate::engine::PREFILL_TAIL_MERGE,
-                Self::prefill_align_page(self.boot.cfg.knobs.prefix_cache, self.dev.pool.geom.page),
+                prefill_tail_merge_for(self.boot.cfg.prefill_chunk),
+                Self::prefill_align_page(self.boot.cfg.knobs.prefix_cache, page),
                 &act.msg_snaps,
                 &act.evict_snaps,
                 crate::engine::SNAP_MSG_MIN_SPAN,
             )
             .unwrap_or_else(|| remaining.max(1));
+            // **图像结束点优先成块**（2026-11-26）：默认只把 prompt 尾页对齐，
+            // 会让“图尾 + 用户问题”的尾巴把图尾 32/64 tok 切进下一轮重算，
+            // 下一轮 VLM 不得不重新 merge 上一张图。若本步内有一张图的
+            // padded end 落在页边界，提前切到图尾，让整张图进前缀缓存。
+            // 不增加块数（只是把尾块变短），也不改任何分辨率。
+            if page > 0 {
+                // 允许**向前扩一页**把图尾包进本块（默认页对齐只会切到
+                // prompt 尾的上一页，图尾常比它多 32 tok；只“缩短”会在
+                // 下一拍多出一个 32-token 块，反而更慢）。
+                let extend_cap = (base + chunk + page).min(base + remaining);
+                if let Some(end) = act
+                    .img_spans
+                    .iter()
+                    .map(|sp| sp.end)
+                    .filter(|&e| e > base && e <= extend_cap && e % page == 0)
+                    .min()
+                {
+                    chunk = end - base;
+                }
+            }
             // 片长 = 上面算出的**正常一步**（片长不再有第二处读取：相位只决定
             // 谁跑/何时插片，chunk 几何归引擎）。
             let action = StepAction::Prefill {
@@ -3294,6 +3420,14 @@ mod prefill_tail_merge_tests {
     /// (`prefill_step_chunk` 不使用 `D`;用 `owl_cpu::CpuFace` 作哑元)。
     type R = RunningEngine<owl_cpu::CpuFace>;
 
+    /// 1024 档启用 128 合并；2048 档仍 0（不越 20G 激活预算）。
+    #[test]
+    fn tail_merge_gate_is_chunk_sized() {
+        assert_eq!(super::prefill_tail_merge_for(1024), 128);
+        assert_eq!(super::prefill_tail_merge_for(512), 128);
+        assert_eq!(super::prefill_tail_merge_for(2048), 0);
+    }
+
     /// tail_merge = 0 ⇒ 旧行为(min(cfg, 剩余),永不合并)。
     #[test]
     fn tail_merge_off_is_old_behavior() {
@@ -3319,20 +3453,25 @@ mod prefill_tail_merge_tests {
         assert_eq!(R::prefill_step_chunk(0, 1, 512, 512, 0), Some(1));
     }
 
-    /// **页对齐**(page = 32;前缀复用闭环):末段一律切到最后一个整页边界。
-    ///
-    /// 2026-11-15 用户裁决：**客户端每一次请求都必须落一张页对齐快照**，
-    /// 所以“已有锚点的小尾块省一刀”（2026-11-13）只保留给消息边界切分，
-    /// 页对齐不再节流。
+    /// **页对齐**(page = 32;前缀复用闭环):末段切到最后一个整页边界；
+    /// 已有前缀的 ≤4 页追加例外（2026-11-26 有界小尾巴），避免 42 tok
+    /// append 被切成 32+10 两块。
     #[test]
-    fn page_align_runs_for_every_tail() {
+    fn page_align_runs_for_tail_except_bounded_small_append() {
         // 单块 + 尾端不对齐 ⇒ 切在最后一个整页边界(64 + 19)
         assert_eq!(R::prefill_step_chunk(0, 83, 512, 512, 32), Some(64));
+        // 已有前缀、增量 ≤4 页 ⇒ 不再切（2026-11-26 有界小尾巴）
         assert_eq!(R::prefill_step_chunk(64, 83, 512, 512, 32), Some(19));
         // 187 tok(探针 T2 形状)⇒ 160 + 27
         assert_eq!(R::prefill_step_chunk(0, 187, 512, 512, 32), Some(160));
         // 尾端**恰好对齐** ⇒ 不动(已有边界)
         assert_eq!(R::prefill_step_chunk(0, 128, 512, 512, 32), Some(128));
+        // agent 追问 42 tok：旧行为切 32+10（两块固定税）⇒ 新行为一块吃完。
+        assert_eq!(R::prefill_step_chunk(3168, 3210, 1024, 0, 32), Some(42));
+        // 增量 ≤4 页仍一块；超过 4 页恢复“每请求页对齐快照”。
+        assert_eq!(R::prefill_step_chunk(3200, 3264, 1024, 0, 32), Some(64));
+        assert_eq!(R::prefill_step_chunk(3200, 3328, 1024, 0, 32), Some(128));
+        assert_eq!(R::prefill_step_chunk(3200, 3330, 1024, 0, 32), Some(128));
         // 短于一页 ⇒ 切了也没边界可落 ⇒ 不动
         assert_eq!(R::prefill_step_chunk(0, 20, 512, 512, 32), Some(20));
         // **中途段**仍按配置(不是最后一段 ⇒ 不动)
@@ -3343,9 +3482,10 @@ mod prefill_tail_merge_tests {
         assert_eq!(R::prefill_step_chunk(3680, 3691, 2048, 0, 32), Some(11));
         assert_eq!(R::prefill_step_chunk(7680, 8244, 512, 1024, 32), Some(544));
         assert_eq!(R::prefill_step_chunk(8224, 8244, 512, 1024, 32), Some(20));
-        // tail_merge=0 ⇒ 前段 512；尾段 52 也要切 32+20（每请求一快照）
+        // tail_merge=0 ⇒ 前段 512；尾段 52 是“已有前缀 + ≤4 页增量”，
+        // 不再切出 20 tok 的固定税残块；超过 4 页仍每请求落快照。
         assert_eq!(R::prefill_step_chunk(7680, 8244, 512, 0, 32), Some(512));
-        assert_eq!(R::prefill_step_chunk(8192, 8244, 512, 0, 32), Some(32));
+        assert_eq!(R::prefill_step_chunk(8192, 8244, 512, 0, 32), Some(52));
         // 关对齐(page = 0)= 纯 L4
         assert_eq!(R::prefill_step_chunk(0, 83, 512, 512, 0), Some(83));
         // 尾块 > 1024 ⇒ 同样对齐
@@ -3386,7 +3526,7 @@ mod prefill_tail_merge_tests {
             Some(192)
         );
         // 小尾块(564 ≤ 1024)不按**消息边界**切；但**页对齐**仍切一刀
-        // （2026-11-15：每请求必须落快照）⇒ 544 + 20，不切 8192。
+        // （2026-11-15：每请求落快照）⇒ 544 + 20，不切 8192。
         assert_eq!(
             R::prefill_step_chunk_msg(7680, 8244, 512, 1024, page, &[8192], &[], 0),
             Some(544)

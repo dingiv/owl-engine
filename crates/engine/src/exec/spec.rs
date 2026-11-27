@@ -1114,6 +1114,83 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 face.free(&[replay_hidden.id]).await?;
             }
             t_rollback = ts.elapsed();
+        } else {
+            // **满接受轮的页边界快照**（2026-11-26）。
+            //
+            // 满接受时 verify 已经把 GDN 态推到 state@fed（pos+depth+1），
+            // 旧代码整段跳过，链游标因此停在上一页；turn 末 `capture_snap_at_cursor`
+            // 又把 state@fed 按旧游标键存下（见 turn_end 的硬判）⇒ 下一轮要
+            // 么少缓存、要么复原错状态。
+            //
+            // 这里补拍本轮跨过的页边界：
+            // - b == fed：当前态正好在边界，直接拍；
+            // - b < fed：先折到 b 拍，再折回 depth+1 行（verify 记录本身有
+            //   anchor + depth drafts 共 depth+1 行；fold 图按 m=depth 捕获，
+            //   所以 rows=depth+1 是合法形状）。
+            //
+            // 只在记录齐时做：eager verify 没有 fold 记录，满接受态已不可回卷。
+            let ts = std::time::Instant::now();
+            let foldable = records.len()
+                == self.dev.pool.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
+            let snap_consumer =
+                self.boot.cfg.knobs.prefix_cache && self.dev.pool.snap_capacity() > 0;
+            if foldable && snap_consumer {
+                if let Some(b) = Self::decode_boundary_in(
+                    pos,
+                    pos + m + 1,
+                    self.dev.pool.geom.page,
+                    crate::engine::DECODE_SNAP_STRIDE,
+                ) {
+                    let boundary_tail = &toks[..b - 1 - pos];
+                    if b == pos + m + 1 {
+                        // 当前态 = state@b，零折叠。
+                        self.capture_gdn_snap_tail(
+                            sid,
+                            b,
+                            boundary_tail,
+                            owl_store::SnapDurability::Transient,
+                            true,
+                            true,
+                            owl_store::SnapRole::History,
+                        )
+                        .await?;
+                    } else {
+                        self.spec_fold_to(
+                            gdn_slot,
+                            &records,
+                            b - pos,
+                            depth,
+                            eager_fold,
+                            batch,
+                            fold_lo,
+                        )
+                        .await?;
+                        self.capture_gdn_snap_tail(
+                            sid,
+                            b,
+                            boundary_tail,
+                            owl_store::SnapDurability::Transient,
+                            true,
+                            true,
+                            owl_store::SnapRole::History,
+                        )
+                        .await?;
+                        // 回到满接受态 state@(pos+depth+1)。`depth+1` 是
+                        // verify 记录的真实行数（fold 图按 m=depth 捕获）。
+                        self.spec_fold_to(
+                            gdn_slot,
+                            &records,
+                            depth + 1,
+                            depth,
+                            eager_fold,
+                            batch,
+                            fold_lo,
+                        )
+                        .await?;
+                    }
+                    mrec("spec.bnd.full", ts.elapsed());
+                }
+            }
         }
         self.tspec()?.spec_snap_valid = false;
 
@@ -2654,7 +2731,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     ///   （跨页边界： state@b 拍快照 → 再 state@fed）；
     /// - **eager 档**（无图）= 记录前缀一次 multi-root eval（零整模前向）。
     ///
-    /// 调用方保证 `records` 齐（= 8 × GDN 层数）且 `1 ≤ rows ≤ depth`。
+    /// 调用方保证 `records` 齐（= 8 × GDN 层数）且 `1 ≤ rows ≤ depth + 1`。
+    ///
+    /// `rows = depth + 1` = verify 满接受（anchor + 全部草稿）；verify 记录
+    /// 本身有 depth+1 行，fold 图也按 m=depth 捕获，故与 rows≤depth 同形。
     ///
     /// ⚠️ **TP 面现状**（对齐 `capture_gdn_snap` 的双 rank 形态看缺口）：rollback
     /// 目前只走本 rank（`self.dev`）；capture 已是 dual-rank（`snap_dev` + `join2`）。
@@ -2672,7 +2752,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // Some((宽 W, 行起点 lo)) —— 记录块属于「同宽」批 verify 图。
         rec_lo: Option<(usize, usize)>,
     ) -> Result<()> {
-        if rows == 0 || rows > depth {
+        if rows == 0 || rows > depth + 1 {
             return Err(ModelError::Msg(format!(
                 "spec fold rows={rows} 越界（active depth={depth}）"
             )));
@@ -3632,8 +3712,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if fed >= act.prompt_ids.len() {
             return owl_store::SnapRole::Tail;
         }
-        // 布局角色优先：尾块守护页也在 hard_snaps 里，但它在 msg_snaps
-        // 里被标成 Tail，不能按图锚点降成 History。
+        // 布局角色优先：消息边界点可能同时是可删图锚点，但它在
+        // msg_snaps 里被标成 Tail/History，不能按图锚点降成 History。
         if let Ok(i) = act.msg_snaps.binary_search(&fed) {
             return act
                 .msg_snap_roles
@@ -3697,6 +3777,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 快照准入只按角色优先级，不按活跃会话点名保护。
         let policy = owl_store::SnapAdmitPolicy {
             session_cap: self.boot.cfg.knobs.snap_session_cap,
+            session_device_cap: self.boot.cfg.knobs.snap_session_device_cap,
         };
         match self
             .bank
@@ -3819,6 +3900,23 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         };
         if full_blocks == 0 {
             return Ok(false);
+        }
+        // **键与 GDN 态必须同一边界**（2026-11-26）。
+        //
+        // 正常路径由页边界事件推进链游标；spec 满接受轮旧代码不拍边界，
+        // 于是 `chain.blocks()` 可能落后于 `act.fed`。此时当前 GDN 态是
+        // state@fed，把它存到 state@(blocks*page) 的键上 = 下一轮复原错状态
+        // （实测输出跑偏）。宁可少一张尾快照，也不许静默错值。
+        if let Ok(act) = self.turns.active() {
+            let fed = act.fed;
+            let at = full_blocks * self.dev.pool.geom.page.max(1);
+            if at != fed {
+                owl_shared::log_debug!(
+                    "snap",
+                    "cursor 补拍跳过:session={sid:#x} 链边界 {at} ≠ fed {fed}"
+                );
+                return Ok(false);
+            }
         }
         let captured = self
             .capture_snap_at_boundary(sid, key, full_blocks, durability, role)
@@ -4008,11 +4106,35 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             .get(sid)
             .map(|s| s.block_table.clone())
             .unwrap_or_default();
-        // ── **B-3e-2 第 2b 项:轮内增量登记**(`select_partial` 档)──
-        // 宿主层按**缓存树条目**键控 ⇒ 不登记就沉不了(refs == 1;硬沉会造自由槽)。
+        // ── **轮内增量登记**(2026-11-25:目标前缀在飞发布)──
+        //
+        // 旧行为:目标链只在 turn_end 的 `publish_turn_chain` 登记。请求
+        // prefill 完成并开始 decode 后,它的 245K 前缀仍只是 active
+        // `block_table` 的私有块,共享前缀树里没有 ChainHash ⇒ 同前缀第二个
+        // 请求在首请求 decode 期间 `match_prefix_tagged` 命中 0,整段重算。
+        //
+        // 这里在 **prefill 的每个页边界**把已写出的整块登记进树:
+        // - `fed <= prompt_len` ⇒ 只发布 prompt 段;生成段仍留给 turn_end,
+        //   避免把不稳定生成尾写进共享树;
+        // - `prefix_cache` 是消费者门(树/快照/回收都在场才发布);
+        // - `select_partial` 档继续走同一条路(宿主下沉需要在飞树条目)。
+        //
         // `parent0` = 本次推进前的链尾(= 上次登记的尾,逐块父链连续)⇒
-        // 每块一次哈希,全 turn O(n)。只登记**真槽**块(占位块本来就在树里)。
-        if self.boot.cfg.knobs.select_partial {
+        // 每块一次哈希,全 prefill O(n)。只登记**真槽**块(占位块本来就在树里)。
+        let publish_inflight = self.boot.cfg.knobs.prefix_cache
+            && self
+                .turns
+                .active()
+                .map(|a| fed <= a.prompt_ids.len() && !a.rope_gap)
+                .unwrap_or(false)
+            && self
+                .bank
+                .parts()
+                .sessions
+                .get(sid)
+                .map(|s| !s.local_chain)
+                .unwrap_or(false);
+        if publish_inflight {
             let bt = bt_now.clone();
             let mut blk_slices: Vec<(&[u32], u32)> = Vec::new();
             let mut inc_tags: Vec<owl_store::BlockTag> = Vec::new();
@@ -4630,7 +4752,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         rows: usize,
         depth: usize,
     ) -> Result<()> {
-        if rows == 0 || rows > depth {
+        if rows == 0 || rows > depth + 1 {
             return Err(ModelError::Msg(format!(
                 "fold eager rows={rows} 越界（active depth={depth}）"
             )));

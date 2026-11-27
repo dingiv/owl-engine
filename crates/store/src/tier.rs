@@ -1113,9 +1113,13 @@ impl LedgerBook {
             self.partial_moves = self.partial_moves.saturating_add(1);
             let n = self.partial_moves;
             if n == 1 || n.is_multiple_of(1024) {
-                eprintln!(
-                    "[store.ledger] 片级换层跳过(账按整块;腿自报层账为准,累计 {n}):                     id={} 片和={} 登记={} name={}",
-                    ev.id, ev.bytes, l.bytes, l.name
+                owl_shared::log_debug!(
+                    "store.ledger",
+                    "片级换层跳过(账按整块;腿自报层账为准,累计 {n}): id={} 片和={} 登记={} name={}",
+                    ev.id,
+                    ev.bytes,
+                    l.bytes,
+                    l.name
                 );
             }
             return;

@@ -274,6 +274,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "attn.v_append_int8_paged" => attn::v_append_int8_paged(ax(0), ax(1)), // aux=[T,hkv]
         "attn.int8_prefill_paged" => attn::int8_prefill_paged(ax(0), ax(1)), // aux=[T,hq]
         "attn.int8_prefill_paged_f16pv" => attn::int8_prefill_paged_f16pv(ax(0), ax(1)), // aux=[T,hq]
+        "attn.int8_prefill_split" => attn::int8_prefill_split(ax(0), ax(1), ax(2)),
+        "attn.int8_prefill_reduce" => attn::int8_prefill_reduce(ax(0), ax(1), ax(2)),
         "attn.int8_decode_paged" => attn::int8_decode_paged(ax(0), ax(1)), // aux=[B,hq]
         "attn.int8_decode_split" => attn::int8_decode_split(ax(0), ax(1), ax(2)), // aux=[B,hq,nparts]
         "attn.int8_decode_gqa_tc" => attn::int8_decode_gqa_tc_split(ax(0), ax(2), ax(3)), // aux=[B,hq,hkv,nparts]
@@ -2270,7 +2272,24 @@ pub mod attn {
         })
     }
 
-    /// int8 prefill f16-PV:P f16×256 / V f16 shadow / f16 acc。
+    /// int8 prefill split-KV:每个 q tile × head × KV 分片一个 CTA。
+    pub fn int8_prefill_split(tokens: usize, hq: usize, nparts: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::attn::Int8PrefillSplit>(Shape {
+            grid: (tokens.div_ceil(128) as u32, hq as u32, nparts as u32),
+            block: (256, 1, 1),
+            smem: (32768 + 8192 + 8192 + 4096 + 1024 + 128 + 8192) as u32,
+        })
+    }
+
+    pub fn int8_prefill_reduce(tokens: usize, hq: usize, nparts: usize) -> KernelPick {
+        let _ = nparts;
+        KernelPick::of::<crate::ops::attn::Int8PrefillReduce>(Shape {
+            grid: ((tokens * hq) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn int8_prefill_paged_f16pv(tokens: usize, hq: usize) -> KernelPick {
         KernelPick::of::<crate::ops::attn::Int8PrefillPagedF16Pv>(Shape {
             grid: (tokens.div_ceil(64) as u32, hq as u32, 1),

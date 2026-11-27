@@ -1616,7 +1616,12 @@ impl<D: DeviceClient> RunningEngine<D> {
                     Err(e) => owl_shared::log_debug!("prompt-dump", "落盘失败 {e}"),
                 }
             }
-            self.boot.tok.encode(&wrapped)
+            // **73k prompt 前缀复用**（2026-11-26）：GUI agent 每轮重发全量
+            // 历史，公共前缀通常 >69k；只 encode 新增后缀。debug 档全量对拍。
+            self.boot
+                .tok
+                .try_encode_prefix_cached(&wrapped, self.boot.probes.debug)
+                .map_err(|e| SubmitError::Engine(ModelError::Msg(format!("tokenize: {e}"))))?
         };
         // **会话身份 = 内容身份**（原始算法 §32；2026-11-16）：
         // - 显式 `session` 键 = **粘性提示**（保留兼容；客户端声明它是哪条对话）；
@@ -1647,34 +1652,12 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 边界**强制切块**才能拍出 GDN 态（见 `prefill_step_chunk_msg` 的
         // `hard_snaps`）。旧图的锚点键是内容身份，前缀命中时不会重拍。
         // 2026-11-16 键退休 = **恒开**（门 = 消费者存在）。
-        let mut evict_snaps: Vec<usize> = if self.boot.cfg.knobs.image_evict
-            && self.boot.cfg.knobs.prefix_cache
-            && self.dev.pool.geom.paged
-            && self.dev.pool.snap_capacity() > 0
-        {
-            crate::img_evict::evict_snap_points(
-                &img_spans,
-                prompt_ids.len(),
-                self.dev.pool.geom.page,
-            )
-        } else {
-            Vec::new()
-        };
-        // **尾块守护页**：小尾块规则会跳过消息边界切块，导致 prompt_end 前
-        // 一页的 Tail 快照实际没拍；下一次 assistant→user append 会重写最后
-        // 一个整块，复用面从 99% 跌到 1 块。把它放进 hard_snaps 强制切一刀。
-        if self.boot.cfg.knobs.prefix_cache
-            && self.dev.pool.geom.paged
-            && self.dev.pool.snap_capacity() > 0
-        {
-            let page = self.dev.pool.geom.page.max(1);
-            let prompt_end = prompt_ids.len() / page * page;
-            if prompt_end > page {
-                evict_snaps.push(prompt_end - page);
-                evict_snaps.sort_unstable();
-                evict_snaps.dedup();
-            }
-        }
+        // **合并 prelude+image**（2026-11-26 实测）：旧逻辑把新图起点
+        // （prelude 后）作为 hard_snap，强切出 64 tok 小 chunk；小 chunk 的
+        // host 固定税 ~137ms 是 TTFT 大头。去掉后 append 只切 960+24 两块。
+        // 删除识别/leave-gap 仍走 `img_spans`；10 轮滑窗连续删图 cache 98.7%+，
+        // 页边界快照已足够（删除时回退前一页快照，代价 <1 个 chunk）。
+        let evict_snaps: Vec<usize> = Vec::new();
         // 准入地板(S3b §23.5 / A7-bis 接线 2026-10-19):
         //
         // 非 Strict 地板 = "允许选择层按需物化" ⇒ **必须有执行面**才收:
@@ -1845,6 +1828,8 @@ impl<D: DeviceClient> RunningEngine<D> {
                 || self.turns.queue.iter().any(|t| t.session_id == id)
         });
         let cached_hit = if session_busy {
+            // 保守初值：准入前 `sched::refresh_queued_cached_hit` 会按共享
+            // 前缀树重算（在飞 prefill 已发布时，同前缀请求不再按全量预留）。
             0
         } else {
             cached_hit
@@ -1926,10 +1911,8 @@ impl<D: DeviceClient> RunningEngine<D> {
             let prompt_end = prompt_ids.len() / page * page;
             if prompt_end > 0 {
                 candidates.push(prompt_end);
-                // **尾块守护页**：下一次 append 可能改写最后一个整块的模板尾
-                // （assistant→user 的结束标记），只有 prompt_end 一张快照时
-                // `reuse_face` 会退到 1 块。保留前一页边界，确保 100 字符级
-                // append 仍能从前一页恢复。
+                // 布局候选：前一页若在预填充时拍过快照，一并纳入映射；
+                // 预填充是否拍由 scheduler 的页对齐/有界小尾巴决定。
                 if prompt_end > page {
                     candidates.push(prompt_end - page);
                 }
@@ -2447,6 +2430,11 @@ impl<D: DeviceClient> RunningEngine<D> {
                     // 5.8s ⇒ turn 76 首 token 超时）。此时直接丢**设备上的**最冷
                     // 快照：它还没进宿主，宿主里的旧复用面不受影响；当前新快照
                     // 照常拿槽。decode/宽松 prefill 仍走正常 host/disk 票。
+                    //
+                    // **2026-11-25 热块优先**：boot/idle 已预热的宿主块在 free
+                    // list 里，`acquire` 不会再分配/缺页；这时可以安全走正常
+                    // 下沉，不必丢缓存。只有“热块也用完了”才回退直接丢弃。
+                    let hot_host = self.bank.parts().rel.snap_host_free_buffers() > 0;
                     let tight_prefill = self
                         .turns
                         .active()
@@ -2458,13 +2446,13 @@ impl<D: DeviceClient> RunningEngine<D> {
                         .unwrap_or(false);
                     // 盘层不是豁免条件：首 token 前同步写盘/回灌会把
                     // 80MB×2 的冷分配/缺页直接塞进 TTFT。
-                    if tight_prefill {
+                    if tight_prefill && !hot_host {
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("store.snap.prefill_drop", 1, file!(), line!());
                         });
                         owl_shared::log_warn!(
                             "store",
-                            "TTFT 保护:prefill 首 token 预算 ≤{}ms,快照槽满 ⇒ 直接丢设备最冷 {victim:?}(不落宿主;当前 capture 继续)",
+                            "TTFT 保护:prefill 首 token 预算 ≤{}ms,快照槽满且无预热宿主块 ⇒ 直接丢设备最冷 {victim:?}(不落宿主;当前 capture 继续)",
                             crate::ttft_gate::PREFILL_SNAP_OFFLOAD_GUARD_MS
                         );
                         self.bank.parts_mut().rel.drop_snap_host(victim)?;
@@ -2478,6 +2466,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                         return Ok(slot);
                     }
                     if snap_bytes > 0 {
+                        let t_off = std::time::Instant::now();
                         let applied = self
                             .pool_housekeeping(
                                 owl_store::Need {
@@ -2490,6 +2479,19 @@ impl<D: DeviceClient> RunningEngine<D> {
                                 extra_snaps,
                             )
                             .await?;
+                        if tight_prefill {
+                            let dt = t_off.elapsed();
+                            owl_shared::metrics::with_metrics_store(|m| {
+                                m.timer_record("store.snap.prefill_offload", dt, file!(), line!());
+                            });
+                            if dt >= std::time::Duration::from_millis(500) {
+                                owl_shared::log_warn!(
+                                    "store",
+                                    "prefill 快照下沉耗时 {}ms(victim={victim:?};热宿主块仍偏慢)",
+                                    dt.as_millis()
+                                );
+                            }
+                        }
                         let progress =
                             applied.snap_offloaded + applied.snap_spilled + applied.snap_dropped;
                         if progress > 0 {
@@ -2869,11 +2871,59 @@ impl<D: DeviceClient> RunningEngine<D> {
                 }
             }
         }
+        // **宿主快照块回补**：turn 已收尾，这里没有首 token 在等；每次只补
+        // 两块，避免把 1.2 GiB 的落页成本一次塞进尾延迟。
+        if release.kind == ReleaseKind::TurnEnd {
+            self.prewarm_snap_host_step(2);
+        }
         Ok(StoreOutcome::default())
+    }
+
+    /// **宿主快照块预热回补**（idle 面）：每次只补差额，不重复分配。
+    ///
+    /// boot 已预热的块被 prefill 下沉消耗后，在空闲面补回；这样下一次
+    /// prefill 槽满时仍能从 free list 直接拿热块，而不是走大块分配/缺页。
+    fn prewarm_snap_host(&mut self) {
+        self.prewarm_snap_host_step(usize::MAX);
+    }
+
+    /// 同上，但本次最多新建 `max_new` 块（turn 收尾用，避免尾延迟一次付满）。
+    fn prewarm_snap_host_step(&mut self, max_new: usize) {
+        let target = self.boot.cfg.knobs.snap_host_prewarm;
+        if target == 0 || max_new == 0 {
+            return;
+        }
+        let have = self.bank.parts().rel.snap_host_free_buffers();
+        let want = have.saturating_add(max_new).min(target);
+        if want <= have {
+            return;
+        }
+        // 宿主层没有额外预算时不再试分配（否则每 turn 一条 WARN）。
+        if self.bank.parts().rel.snap_host_free_slots() <= have {
+            return;
+        }
+        let made = self.bank.parts_mut().rel.prewarm_snap_host(want);
+        match made {
+            Ok(0) => {}
+            Ok(n) => {
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.snap.host_prewarm", n as u64, file!(), line!());
+                });
+                owl_shared::log_debug!(
+                    "store",
+                    "宿主快照块回补:本次新建 {n} 块(目标 {want}/{target}，原有 {have})"
+                );
+            }
+            Err(e) => owl_shared::log_warn!("store", "宿主快照块回补失败(继续): {e}"),
+        }
     }
 
     /// **后场维护**：Idle 的状态腿目标由宿主余位补；Pressure 只带显式 snap_bytes。
     async fn store_maintain(&mut self, maintain: Maintain) -> Result<StoreOutcome> {
+        // Idle 面没有客户端在等，把宿主落页成本前置到这里。
+        if matches!(maintain, Maintain::Idle(_)) {
+            self.prewarm_snap_host();
+        }
         let need = match maintain {
             Maintain::Idle(slots) => {
                 // 状态腿目标 = 一条快照（宿主有位才要；宿主关/满时给 0，
@@ -3147,11 +3197,15 @@ impl<D: DeviceClient> RunningEngine<D> {
     fn pressure_need(&self, signals: &PressureSignals) -> (usize, usize, usize, usize) {
         let p = owl_store::PressurePolicy::new();
         let slots = p.relief_pool_slots(signals.pool_total_pages, signals.pool_free_pages);
-        let snap_bytes = if slots > 0
-            && signals.host_free_slots > 0
-            && self.bank.parts().rel.state_stats().snap_gpu.0 > 0
-        {
-            self.bank.parts().rel.snap_bytes()
+        // **硬预算兜底**：驱动 free 已低于 reserve 时，即使池水位看起来
+        // 健康，也必须至少腾一条 GPU 快照；否则下一次 scratch 分配会
+        // 继续撞 `vram-hard-budget`。快照优先于拒绝在飞请求。
+        let hard_driver = signals.driver_below_reserve();
+        let snap_gpu = self.bank.parts().rel.state_stats().snap_gpu.0;
+        let want_snap = snap_gpu > 0 && (hard_driver || slots > 0 && signals.host_free_slots > 0);
+        let snap_bytes = if want_snap {
+            // Need 的口径 = 一条快照的**总字节**（TP2 两平面），不是单 rank。
+            self.bank.parts().rel.snap_file_bytes()
         } else {
             0
         };
@@ -4743,6 +4797,17 @@ impl<D: DeviceClient> RunningEngine<D> {
         // store 已出账的死文件在这里统一 unlink（尤其在 submit/schedule 里
         // 经 `drop_snap_asset_for_admit` 登记、但当时不能做 I/O 的路径）。
         self.disk.flush_unlinks().await;
+        // **DFlash2 草稿 KV 延迟 encode**（2026-11-26）：首 token 的 Token
+        // 事件已在上一拍返回；本拍调度前补跑。空队列是零开销 no-op。
+        let t_dflash = std::time::Instant::now();
+        self.dev.drain_pending_dflash().await?;
+        if let Some(p) = self.peer.as_mut() {
+            p.drain_pending_dflash().await?;
+        }
+        let d_dflash = t_dflash.elapsed();
+        if !d_dflash.is_zero() {
+            crate::exec::mrec("dflash.drain", d_dflash);
+        }
         // E5-M2:spec 轮多 token 事件队列优先排空(schedule 前 —— 事件序
         // 不可与下一轮调度交织)
         if let Some(ev) = self.turns.pending_events.pop_front() {

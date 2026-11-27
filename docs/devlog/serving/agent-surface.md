@@ -24,6 +24,17 @@
 > 不在关键路径做宿主大块下沉；指标 `store.snap.prefill_drop`。decode / 宽松
 > prefill 仍走正常 host/disk 票。
 >
+> **2026-11-25 宿主热块优先**：新增 `[store.gdn] snap_host_prewarm`，boot/idle
+> 把宿主快照落脚块预落页。紧 prefill 槽满时只要 free list 有热块，就走
+> host/disk 下沉（`store.snap.prefill_offload`，实测 ~33ms），不再丢缓存；
+> 只有热块耗尽才回退 `prefill_drop`。详见
+> `2026-11-25-ttft-host-prewarm.md`。
+>
+> **2026-11-25 硬预算修复**：`VramGuard` 的可用量改为
+> `(驱动 free - reserve) + 池内 free`。单请求在飞时，池里已 free 的页
+> 可直接复用，不再被 `vram-hard-budget` 误拒（现场 10MiB 请求 / 池 free 289MiB）。
+> 详见 `2026-11-25-vram-hard-budget-pool-free.md`。
+>
 > **TTFT 超期动作（2026-11-18）**：`[runtime] ttft_on_expire =
 > "ignore" | "warn" | "stop"`；缺省 `ignore`（静默继续），3080 双卡档设
 > `warn`（告警一次、不停止），`stop` 保留旧强停行为。

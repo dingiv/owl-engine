@@ -236,15 +236,21 @@ impl MropeCfg {
         let inv: Vec<f32> = (0..half)
             .map(|j| self.theta.powf(-(2.0 * j as f32) / self.rotary_dim as f32))
             .collect();
+        // 逐行独立：70k 上下文下这是 VLM 关键路径的 host 大头（实测 ~39ms）。
+        // 数值口径不变（同一 f32 角度、同一 libm cos/sin，只是并行算行）。
+        use rayon::prelude::*;
         let mut cos = vec![0f32; pos.len() * half];
         let mut sin = vec![0f32; pos.len() * half];
-        for (t, p) in pos.iter().enumerate() {
-            for j in 0..half {
-                let ang = p[grid[j]] as f32 * inv[j];
-                cos[t * half + j] = ang.cos();
-                sin[t * half + j] = ang.sin();
-            }
-        }
+        cos.par_chunks_mut(half)
+            .zip(sin.par_chunks_mut(half))
+            .zip(pos.par_iter())
+            .for_each(|((cr, sr), p)| {
+                for j in 0..half {
+                    let ang = p[grid[j]] as f32 * inv[j];
+                    cr[j] = ang.cos();
+                    sr[j] = ang.sin();
+                }
+            });
         (cos, sin)
     }
 }

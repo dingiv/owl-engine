@@ -336,6 +336,32 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if !self.boot.cfg.knobs.prefix_cache || self.dev.pool.snap_capacity() == 0 {
             return Ok(());
         }
+        // 链游标必须和当前 GDN 态同一边界才能补拍；否则 `capture_snap_at_cursor`
+        // 只会拒绝，先在这里跳过，避免把无效 offset 塞进布局。
+        // 若链边界恰好是刚拍过的生成段 Tail，只需**重分类保护**，不重拍。
+        if at != fed {
+            let promote = act.last_snap_at == Some(at) && act.last_snap.is_some();
+            if promote {
+                self.add_active_snap_point(at)?;
+                self.reconcile_active_snap_layout()?;
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("snap.capture.abort_promote", 1, file!(), line!());
+                });
+                owl_shared::log_debug!(
+                    "snap",
+                    "中断补拍改为保护已有边界:session={sid:#x} 链边界 {at} ≠ fed {fed}"
+                );
+            } else {
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("snap.capture.abort_skip", 1, file!(), line!());
+                });
+                owl_shared::log_debug!(
+                    "snap",
+                    "中断补拍跳过:session={sid:#x} 链边界 {at} ≠ fed {fed}"
+                );
+            }
+            return Ok(());
+        }
         self.add_active_snap_point(at)?;
         let captured = self
             .capture_snap_at_cursor(
@@ -496,7 +522,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     .get(sid)
                     .map(|s| s.chain.blocks() * page)
                     .unwrap_or(0);
-                if at > 0 {
+                // 同 abort：链游标落后于 fed 时没有同边界的 GDN 态可拍。
+                // 旧代码仍会把 at 塞进布局并 reconcile，既无快照又可能淘汰
+                // 已有合法 Tail；这里只保护**确实存在**的最近生成段边界。
+                let promote = at > 0
+                    && at != act.fed
+                    && act.last_snap_at == Some(at)
+                    && act.last_snap.is_some();
+                if at > 0 && at == act.fed {
                     if let Err(e) = self.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
                     } else {
@@ -523,6 +556,25 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                             owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                         }
                     }
+                } else if promote {
+                    if let Err(e) = self.add_active_snap_point(at) {
+                        owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
+                    } else if let Err(e) = self.reconcile_active_snap_layout() {
+                        owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
+                    } else {
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
+                        });
+                    }
+                } else if at > 0 {
+                    owl_shared::metrics::with_metrics_store(|m| {
+                        m.counter_add("snap.capture.complete_skip", 1, file!(), line!());
+                    });
+                    owl_shared::log_debug!(
+                        "snap",
+                        "turn 末 Tail 补拍跳过:session={sid:#x} 链边界 {at} ≠ fed {}",
+                        act.fed
+                    );
                 }
             }
         }

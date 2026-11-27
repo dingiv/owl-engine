@@ -170,7 +170,6 @@ impl<D: DeviceClient> GraphFleet<D> {
             })
     }
 
-    /// fold 桶（rows = 1..=depth；桶下标 = rows-1）。
     /// **M2：本 ring 的 fold 图**（记录槽绑 本 ring 的 verify 图输出槽）。
     pub(crate) fn fold_ring_mut(
         &mut self,
@@ -178,7 +177,9 @@ impl<D: DeviceClient> GraphFleet<D> {
         depth: usize,
         rows: usize,
     ) -> Result<&mut GraphPlan<D>> {
-        if rows == 0 || rows > depth {
+        // 上界 = depth+1：verify 记录本身有 anchor + depth drafts（满接受轮
+        // 的边界快照要折 depth+1 行，见 §10.x/main 的 2026-11-26 修复）。
+        if rows == 0 || rows > depth + 1 {
             return Err(ModelError::EngineInvariant {
                 what: format!("fold rows={rows} 越界（active depth={depth}）"),
             });
@@ -241,14 +242,18 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
     }
 
+    /// fold 桶（rows = 1..=depth+1；桶下标 = rows-1）。
+    ///
+    /// `rows = depth+1` = verify 满接受（anchor + 全部草稿）；图按
+    /// `m=depth`（即 m1=depth+1）捕获，形状上界正好覆盖。
     pub(crate) fn fold_mut(&mut self, depth: usize, rows: usize) -> Result<&mut GraphPlan<D>> {
-        if rows == 0 || rows > depth {
+        if rows == 0 || rows > depth + 1 {
             return Err(ModelError::EngineInvariant {
                 what: format!("fold rows={rows} 越界（active depth={depth}）"),
             });
         }
         let i = self.depth_slot(depth)?;
-        // 单图(按最大 rows=depth 捕获)覆盖全部 rows;行数由 `cu` 输入在回放时给。
+        // 单图(按最大 rows=depth+1 捕获)覆盖全部 rows;行数由 `cu` 输入在回放时给。
         self.depths[i]
             .fold
             .first_mut()
@@ -2002,7 +2007,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     owl_shared::log_info!(
                         "boot",
                         "fold 单图捕获(rows≤{};m={m}) +{:.2}s",
-                        depth,
+                        depth + 1,
                         t0.elapsed().as_secs_f32()
                     );
                     fold_graphs.push(fg);

@@ -49,9 +49,11 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// **prefill 尾块合并**（tokens；0 = 不合并）。
 ///
 /// 2026-11-16：`[runtime] prefill_tail_merge` 键已删 —— 合并与否取决于
-/// **prefill 的激活工作区预算**（2048+512 = 2560 会贴 OOM 边，全档实测都是 0），
-/// 那是引擎自己的账。等工作区预算可查询后改成自算（roadmap 3.4）。
-pub const PREFILL_TAIL_MERGE: usize = 0;
+/// **prefill 的激活工作区预算**（2048+512 = 2560 会贴 OOM 边）。
+/// 2026-11-26：1024 块档（3080 现役）启用 128，让 1036/1068 这类
+/// “整块 + 十几 token”并成一块，省掉尾块固定税；2048 档仍由
+/// `scheduler::prefill_tail_merge_for` 门回 0，不做未复测的越界。
+pub const PREFILL_TAIL_MERGE: usize = 128;
 
 /// **生成相位页边界快照的页步长**（1 = 每个页边界一拍）。
 ///
@@ -265,7 +267,7 @@ pub struct EngineKnobs {
     /// (**内容不丢**)；KV 与快照共享这一层。
     pub disk_pool_size: usize,
     /// **磁盘内容目录**(空 = 关层)。
-    pub disk_dir: String,
+    pub disk_pool_dir: String,
     /// **主动 checkpoint 的内部节奏**（不是配置键）：磁盘层启用后自动运行。
     /// `step_bytes = 0` 仅供测试关路径；生产缺省见
     /// [`CheckpointPolicy::default`]。
@@ -344,8 +346,12 @@ pub struct EngineKnobs {
     pub snap_msg_delim: String,
     /// **每会话持久快照上限**（Tail + History；`[store.gdn].snap_session_cap`；必须 >= 1）
     pub snap_session_cap: usize,
+    /// **单会话 GPU 驻留快照上限**（`[store.gdn].snap_session_device_cap`；0 = 不额外限制）
+    pub snap_session_device_cap: usize,
     /// **尾部连续保留张数**（`[store.gdn].snap_tail_keep`）
     pub snap_tail_keep: usize,
+    /// **宿主快照块预热数**（`[store.gdn].snap_host_prewarm`；0 = 不预热）
+    pub snap_host_prewarm: usize,
     /// **显存治理占比**(`[store].vram_budget`;缺省 0.97;0 = 治理禁用)
     pub vram_budget: f64,
     /// **单值总预留 MiB**(缺省 714;含图执行/warmup/碎片)。
@@ -385,7 +391,7 @@ impl Default for EngineKnobs {
             ram_pool_size: 0,
             disk_pool_size: 0,
             checkpoint_policy: crate::running::CheckpointPolicy::default(),
-            disk_dir: String::new(),
+            disk_pool_dir: String::new(),
             index_probe: false,
             index_gpu: true,
             coverage_probe: false,
@@ -431,7 +437,9 @@ impl Default for EngineKnobs {
             snap_device_slots: 4,
             snap_msg_delim: String::new(),
             snap_session_cap: 30,
+            snap_session_device_cap: 0,
             snap_tail_keep: 12,
+            snap_host_prewarm: 0,
             vram_budget: 0.97,
             vram_activation_reserve: 714,
             raw_completion: false,
@@ -602,7 +610,7 @@ impl EngineKnobs {
             self.ttft_on_expire,
             self.ram_pool_size,
             self.disk_pool_size,
-            self.disk_dir,
+            self.disk_pool_dir,
             self.prefix_cache as u8,
             1, // prefill 末段页对齐（恒开；2026-11-16 键退休）
             DECODE_SNAP_STRIDE,
@@ -714,7 +722,7 @@ impl EngineKnobs {
             ram_pool_size: cfg.store.ram_pool_size,
             disk_pool_size: cfg.store.disk_pool_size,
             checkpoint_policy: crate::running::CheckpointPolicy::default(),
-            disk_dir: cfg.store.disk_dir.clone(),
+            disk_pool_dir: cfg.store.disk_pool_dir.clone(),
             // ── KVMem 选择层(B 轴):全部来自 `[kvmem]`,零 env ──
             // 生产面(`select_decode`/`select_partial`/索引/预算/节奏)与
             // 诊断面(`coverage_probe`)是**两扇门**:低显存档只开前者。
@@ -792,7 +800,9 @@ impl EngineKnobs {
             snap_device_slots: cfg.store.gdn.snap_device_slots,
             snap_msg_delim: cfg.store.gdn.snap_msg_delim.clone(),
             snap_session_cap: cfg.store.gdn.snap_session_cap,
+            snap_session_device_cap: cfg.store.gdn.snap_session_device_cap,
             snap_tail_keep: cfg.store.gdn.snap_tail_keep,
+            snap_host_prewarm: cfg.store.gdn.snap_host_prewarm,
             vram_budget: cfg.store.vram_budget,
             vram_activation_reserve: cfg.store.vram_activation_reserve,
             raw_completion: cfg.probes.raw_completion,
@@ -1484,6 +1494,28 @@ pub(crate) fn into_running<D: DeviceClient>(
                 dev.pool.snap_bytes(),
                 b.parts().rel.snap_host_budget() as f64 / 1048576.0
             );
+            // **宿主落脚块预热**：把匿名零页落实，避免 prefill 槽满时在
+            // TTFT 关键路径上首次缺页（159 MiB 冷写可放大到秒级）。
+            let prewarm = cfg.knobs.snap_host_prewarm;
+            if prewarm > 0 {
+                let per = b.parts().rel.snap_file_bytes();
+                match b.parts_mut().rel.prewarm_snap_host(prewarm) {
+                    Ok(made) => {
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("store.snap.host_prewarm", made as u64, file!(), line!());
+                        });
+                        owl_shared::log_info!(
+                            "boot",
+                            "快照宿主预热:目标 {prewarm} 块 · 本次新建 {made} 块 · {:.1}MiB/块",
+                            per as f64 / 1048576.0
+                        )
+                    }
+                    Err(e) => owl_shared::log_warn!(
+                        "boot",
+                        "快照宿主预热失败(继续;prefill 槽满将回退保护性丢弃): {e}"
+                    ),
+                }
+            }
         }
         // **磁盘层接线 + 启动回加载**(S6;用户 2026-10-19):配置给配额与目录 ⇒
         // 接盘(**一层一个总池**：KV 与快照共享)+ **扫目录回填账**(内容惰性读:
@@ -1493,7 +1525,7 @@ pub(crate) fn into_running<D: DeviceClient>(
         // 2026-11-18 用户裁决：删除 `snap_disk_mb`。盘层总池 = `disk_pool_size`，
         // 快照与 KV 竞争同一本盘账；不再预切分片，也不再因“snap_disk_mb=0”
         // 把快照盘腿静默关掉。
-        if cfg.knobs.disk_pool_size > 0 && !cfg.knobs.disk_dir.is_empty() {
+        if cfg.knobs.disk_pool_size > 0 && !cfg.knobs.disk_pool_dir.is_empty() {
             let disk_total = cfg.knobs.disk_pool_size << 20;
             // **快照盘容量提示**(只报事实,不拒启):盘上一条快照 =
             // `snap_bytes × world`,TP2 就是两倍。总池装不下一条 = 快照永远
@@ -1545,10 +1577,10 @@ pub(crate) fn into_running<D: DeviceClient>(
             // 进程 adopt,会被当 token-major 读 ⇒ 静默错值。这里给 INT8
             // 单独一个子目录命名空间(旧目录原样保留,不删数据);切回
             // f16/fp8 时仍用原路径。
-            let disk_root = if dev.pool.geom.is_int8() && !cfg.knobs.disk_dir.is_empty() {
-                format!("{}.int8-v2-token-major", cfg.knobs.disk_dir)
+            let disk_root = if dev.pool.geom.is_int8() && !cfg.knobs.disk_pool_dir.is_empty() {
+                format!("{}.int8-v2-token-major", cfg.knobs.disk_pool_dir)
             } else {
-                cfg.knobs.disk_dir.clone()
+                cfg.knobs.disk_pool_dir.clone()
             };
             let attach = b.parts_mut().rel.attach_disk(disk_root.clone())?;
             // **S6.1:按盘上链索引重建树**(跨重启复用的真身)。
@@ -1793,9 +1825,10 @@ pub(crate) fn into_running<D: DeviceClient>(
 
     owl_shared::log_info!(
         "boot",
-        "快照准入:每会话上限 {} 张(Tail {} + History;设备+宿主+盘;Transient 不计)",
+        "快照准入:每会话总上限 {} 张(Tail {} + History;设备+宿主+盘;Transient 不计) ·          单会话 GPU 上限 {} 张(0 = 不额外限制)",
         cfg.knobs.snap_session_cap,
-        cfg.knobs.snap_tail_keep
+        cfg.knobs.snap_tail_keep,
+        cfg.knobs.snap_session_device_cap
     );
 
     let disk = crate::mem::disk_runtime::DiskRuntime::new();
@@ -2659,6 +2692,43 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
             cfg.knobs.snap_session_cap, cfg.knobs.snap_tail_keep
         ))
         .into());
+    }
+    if cfg.knobs.snap_session_device_cap > 0 {
+        if cfg.knobs.snap_session_device_cap > cfg.knobs.snap_session_cap {
+            return Err(owl_iface::contract::ModelError::Msg(format!(
+                "[store.gdn] snap_session_device_cap={} > snap_session_cap={} \
+                 —— 单会话 GPU 上限不能大于该会话持久快照总上限",
+                cfg.knobs.snap_session_device_cap, cfg.knobs.snap_session_cap
+            )));
+        }
+        if cfg.knobs.snap_session_device_cap > cfg.knobs.snap_device_slots {
+            return Err(owl_iface::contract::ModelError::Msg(format!(
+                "[store.gdn] snap_session_device_cap={} > snap_device_slots={} \
+                 —— 单会话 GPU 上限不能超过全局设备槽数",
+                cfg.knobs.snap_session_device_cap, cfg.knobs.snap_device_slots
+            )));
+        }
+        if cfg.knobs.image_evict && cfg.knobs.snap_session_device_cap < cfg.knobs.snap_tail_keep {
+            return Err(owl_iface::contract::ModelError::Msg(format!(
+                "[store.gdn] snap_session_device_cap={} < snap_tail_keep={} \
+                 —— image_evict 要求连续 Tail 全部落在 GPU",
+                cfg.knobs.snap_session_device_cap, cfg.knobs.snap_tail_keep
+            )));
+        }
+    }
+    if cfg.knobs.snap_host_prewarm > cfg.knobs.snap_device_slots {
+        return Err(owl_iface::contract::ModelError::Msg(format!(
+            "[store.gdn] snap_host_prewarm={} > snap_device_slots={} \
+             —— 预热块数不能超过设备快照槽数",
+            cfg.knobs.snap_host_prewarm, cfg.knobs.snap_device_slots
+        )));
+    }
+    if cfg.knobs.snap_host_prewarm > 0 && cfg.knobs.ram_pool_size == 0 {
+        return Err(owl_iface::contract::ModelError::Msg(
+            "[store.gdn] snap_host_prewarm > 0 但 [store].ram_pool_size = 0 \
+             —— 宿主层已关，无法预热快照落脚块"
+                .into(),
+        ));
     }
     // **Tail 必须能全部落在设备槽（2026-11-23 现场门；仅 image_evict 档硬拒）**：
     // `snap_tail_keep` 是“最近连续保留”的语义；设备槽只有 `snap_device_slots` 个。

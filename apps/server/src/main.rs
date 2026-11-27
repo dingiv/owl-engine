@@ -296,6 +296,7 @@ async fn async_main(workers: usize) -> std::process::ExitCode {
     // 不允许“日志开了但其实没落盘”的静默失约。
     let request_dump_dir = config.request_dump_dir.clone();
     let vision_max_pixels = config.vision_max_pixels;
+    let vision_image_evict = config.vision_image_evict;
     if let Some(dir) = &request_dump_dir {
         if let Err(e) = std::fs::create_dir_all(dir) {
             eprintln!("[boot] request_dump_dir 创建失败 {}: {e}", dir.display());
@@ -403,6 +404,7 @@ async fn async_main(workers: usize) -> std::process::ExitCode {
                     model_name: model_name.clone(),
                     request_dump_dir: request_dump_dir.clone(),
                     vision_max_pixels,
+                    vision_image_evict,
                     tpl: tpl.clone(),
                     agent: agent.clone(),
                     trace: agent_trace.clone(),

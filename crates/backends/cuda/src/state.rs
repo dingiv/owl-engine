@@ -768,6 +768,18 @@ impl VramGuard {
         Some((free_at.saturating_sub(grown), stale))
     }
 
+    /// **可用于本次分配的字节**：驱动可动余量 + 池内已 free 页。
+    ///
+    /// `cudaMallocAsync` 先吃默认池的 free 页，不消耗驱动 free；池里已有
+    /// `reserved - used` 时，硬预算不应该把整笔请求拒掉。单请求在飞时
+    /// 正是这个窗口（2026-11-25 现场：需 10MiB / 驱动余 8MiB，但池内
+    /// 可复用 289MiB ⇒ 误拒）。
+    fn alloc_avail(free_est: u64, reserve_bytes: u64, pool_free: u64) -> u64 {
+        free_est
+            .saturating_sub(reserve_bytes)
+            .saturating_add(pool_free)
+    }
+
     /// 判据入口（见类型文档；`&mut self` 只为刷新采样缓存）。
     pub(super) fn check(
         &mut self,
@@ -799,28 +811,37 @@ impl VramGuard {
         if let Some((free_est, _)) =
             Self::estimate_free(self.sample, live, std::time::Instant::now())
         {
-            let avail = free_est.saturating_sub(reserve_bytes);
-            if n_bytes as u64 > avail {
-                // **取证**(2026-10-19,main):把当时的数打全(此前只报“要多少/还剩多少”,
-                // 剩下“谁吃掉了”无从判断)。估计路径下 free 报的是**采样时刻**的值。
+            // 快路径：驱动余量扣掉 reserve 就够 ⇒ 不读池账（池账是 4 次
+            // `cuMemPoolGetAttribute`，不能塞回每次 alloc 的热路径）。
+            let driver_avail = free_est.saturating_sub(reserve_bytes);
+            if n_bytes as u64 > driver_avail {
+                // **池内 free 页是已向驱动映射、可直接复用**的内存；它不消耗
+                // 驱动 free。只按 `free_est - reserve` 判会把单请求误拒。
                 let (pu, _puh, pr, _prh) = pool_ledger_snapshot().unwrap_or((0, 0, 0, 0));
-                eprintln!(
-                    "[vram-guard] 拒发:要 {} MiB,驱动 free(est)={} MiB,reserve={} MiB,avail={} MiB,\
-                     池 used={} MiB / reserved={} MiB ⇒ **池内可复用 {} MiB**,live 账={} MiB",
-                    n_bytes >> 20,
-                    free_est >> 20,
-                    reserve_bytes >> 20,
-                    avail >> 20,
-                    pu >> 20,
-                    pr >> 20,
-                    pr.saturating_sub(pu) >> 20,
-                    owl_shared::vram::live_bytes() >> 20,
-                );
-                return Err(ModelError::PoolExhausted {
-                    pool: "vram-hard-budget(驱动 free − reserve)".into(),
-                    needed: n_bytes as u64,
-                    available: avail,
-                });
+                let pool_free = pr.saturating_sub(pu);
+                let avail = Self::alloc_avail(free_est, reserve_bytes, pool_free);
+                if n_bytes as u64 > avail {
+                    // **取证**(2026-10-19,main):把当时的数打全(此前只报“要多少/还剩多少”,
+                    // 剩下“谁吃掉了”无从判断)。估计路径下 free 报的是**采样时刻**的值。
+                    eprintln!(
+                        "[vram-guard] 拒发:要 {} MiB,驱动 free(est)={} MiB,reserve={} MiB,池 free={} MiB,avail={} MiB,\
+                         池 used={} MiB / reserved={} MiB ⇒ **池内可复用 {} MiB**,live 账={} MiB",
+                        n_bytes >> 20,
+                        free_est >> 20,
+                        reserve_bytes >> 20,
+                        pool_free >> 20,
+                        avail >> 20,
+                        pu >> 20,
+                        pr >> 20,
+                        pool_free >> 20,
+                        owl_shared::vram::live_bytes() >> 20,
+                    );
+                    return Err(ModelError::PoolExhausted {
+                        pool: "vram-hard-budget(驱动 free − reserve + 池 free)".into(),
+                        needed: n_bytes as u64,
+                        available: avail,
+                    });
+                }
             }
         }
         Ok(())
@@ -3420,6 +3441,20 @@ mod tests {
             VramGuard::estimate_free(sample, 10 << 20, t0 + std::time::Duration::from_millis(100))
                 .expect("采样在场");
         assert_eq!(est2, 1u64 << 30);
+    }
+
+    /// 池内已 free 页可以独立满足分配，不应被驱动 reserve 误拒。
+    #[test]
+    fn vram_guard_counts_pool_free_pages() {
+        // 2026-11-25 现场：驱动余 8MiB、reserve 20MiB、池 free 289MiB。
+        assert_eq!(VramGuard::alloc_avail(8 << 20, 20 << 20, 289 << 20), 289 << 20);
+        // 没有池 free 时仍是原来的严格口径。
+        assert_eq!(VramGuard::alloc_avail(8 << 20, 20 << 20, 0), 0);
+        // 驱动余量高于 reserve 时，超出部分与池 free 相加。
+        assert_eq!(
+            VramGuard::alloc_avail(30 << 20, 20 << 20, 5 << 20),
+            (10 << 20) + (5 << 20)
+        );
     }
 
     /// 无采样 = 必须真采;超 TTL = 必须真采(防外部进程漂移)。

@@ -931,3 +931,124 @@ fn int8_prefill_chunk_tail_rows_match_host() {
     assert!(cos > 0.9999, "cos {cos}");
     assert!(mx < 2e-2, "max|d| {mx}");
 }
+
+/// split-KV 预填核的 nparts 微基准：只测单层（T=960 / L=70304 / Hq=12）。
+/// 不经过引擎，不依赖模型权重。
+/// 用法：`OWL_TEST_DEVICE=0000:01:00.0 cargo test -p owl-kernels --release \
+///        --features device --test int8_prefill_probe split_bench_nparts -- --nocapture`
+#[test]
+fn split_bench_nparts() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    const T: usize = 960;
+    const L: usize = 70304;
+    const HQ: usize = 12;
+    const HKV: usize = 2;
+    const PAGE: usize = 32;
+    const ENTRY_SPLIT: &str = "owl_int8_prefill_paged_split";
+    const SRC_SPLIT: &str = "cu/attn/int8_prefill_split.cu";
+    const ENTRY_RED: &str = "owl_int8_prefill_reduce";
+    const SRC_RED: &str = SRC_SPLIT;
+    const SMEM_SPLIT: u32 = 32768 + 8192 + 8192 + 4096 + 1024 + 128 + 8192;
+
+    let mut res = fi_support::TestRes::new(dev);
+    let mut exec = Exec::new();
+    let mut r = Runner {
+        res: &mut res,
+        exec: &mut exec,
+        registry: None,
+    };
+
+    let q = lcg_u8(T * HQ * D, 0x1111);
+    let qs = lcg_f32(T * HQ * 8, 0x2222, 0.004, 0.004);
+    let k = lcg_u8(L * HKV * D, 0x3333);
+    let ks = lcg_f32(L * HKV * 8, 0x4444, 0.004, 0.004);
+    let v = lcg_u8(L * HKV * D, 0x5555);
+    let vs = lcg_f32(L * HKV, 0x6666, 0.005, 0.005);
+    let nblocks = L / PAGE;
+    let bt: Vec<f32> = (0..nblocks as u32).map(|x| x as f32).collect();
+    let btb: Vec<u8> = bt.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let qsb: Vec<u8> = qs.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let ksb: Vec<u8> = ks.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let vsb: Vec<u8> = vs.iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    let dq = r.alloc(q.len(), "split.q").unwrap();
+    let dqs = r.alloc(qsb.len(), "split.qs").unwrap();
+    let dk = r.alloc(k.len(), "split.k").unwrap();
+    let dks = r.alloc(ksb.len(), "split.ks").unwrap();
+    let dv = r.alloc(v.len(), "split.v").unwrap();
+    let dvs = r.alloc(vsb.len(), "split.vs").unwrap();
+    let dbt = r.alloc(btb.len(), "split.bt").unwrap();
+    let dout = r.alloc(T * HQ * D * 2, "split.out").unwrap();
+    let max_parts = 16usize;
+    let dpartial = r.alloc(max_parts * T * HQ * (D + 2) * 4, "split.partial").unwrap();
+    r.upload(dq, &q).unwrap();
+    r.upload(dqs, &qsb).unwrap();
+    r.upload(dk, &k).unwrap();
+    r.upload(dks, &ksb).unwrap();
+    r.upload(dv, &v).unwrap();
+    r.upload(dvs, &vsb).unwrap();
+    r.upload(dbt, &btb).unwrap();
+
+    let base = (L - T) as i32;
+    for &nparts in &[4usize, 8, 16] {
+        let vals = [
+            LaunchVal::Ptr(dq.ptr),
+            LaunchVal::Ptr(dqs.ptr),
+            LaunchVal::Ptr(dk.ptr),
+            LaunchVal::Ptr(dks.ptr),
+            LaunchVal::Ptr(dv.ptr),
+            LaunchVal::Ptr(dvs.ptr),
+            LaunchVal::Ptr(dbt.ptr),
+            LaunchVal::Ptr(dpartial.ptr),
+            LaunchVal::I32(T as i32),
+            LaunchVal::I32(L as i32),
+            LaunchVal::I32(HQ as i32),
+            LaunchVal::I32(HKV as i32),
+            LaunchVal::I32(PAGE as i32),
+            LaunchVal::I32(base),
+            LaunchVal::I32(nparts as i32),
+            LaunchVal::Ptr(dout.ptr),
+            LaunchVal::Ptr(dout.ptr),
+        ];
+        let grid = (((T + 127) / 128) as u32, HQ as u32, nparts as u32);
+        for _ in 0..2 {
+            r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (256, 1, 1), SMEM_SPLIT, &vals)
+                .unwrap();
+        }
+        r.sync().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (256, 1, 1), SMEM_SPLIT, &vals)
+                .unwrap();
+        }
+        r.sync().unwrap();
+        let split_ms = t0.elapsed().as_secs_f64() * 1e3 / 3.0;
+        let red_vals = [
+            LaunchVal::Ptr(dpartial.ptr),
+            LaunchVal::Ptr(dout.ptr),
+            LaunchVal::I32(T as i32),
+            LaunchVal::I32(HQ as i32),
+            LaunchVal::I32(nparts as i32),
+        ];
+        let t1 = Instant::now();
+        for _ in 0..3 {
+            r.launch_aot(
+                ENTRY_RED,
+                SRC_RED,
+                ((T * HQ) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &red_vals,
+            )
+            .unwrap();
+        }
+        r.sync().unwrap();
+        let red_ms = t1.elapsed().as_secs_f64() * 1e3 / 3.0;
+        println!(
+            "[split-bench] T={T} L={L} Hq={HQ} nparts={nparts} split={split_ms:.3}ms reduce={red_ms:.3}ms"
+        );
+    }
+}

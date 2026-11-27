@@ -1523,24 +1523,67 @@ impl Attention {
             .fi_plan_ctx
             .map(|v| v.saturating_sub(tokens))
             .unwrap_or(ctx.ctx_base);
-        let y = TensorOps::call(ctx.env.kv.prefill_paged_attn_op())
-            .aux(&[tokens, self.hq])
-            .arg(&q8)
-            .arg(&q_scale)
-            .arg(&kv.k_cache)
-            .arg(&planes.k_scale)
-            .arg(&kv.v_cache)
-            .arg(&planes.v_scale)
-            .arg(&kv.block_tables)
-            .arg(&wr)
-            .arg(&vw)
-            .arg_i32(tokens as i32)
-            .arg_i32(attn_len as i32)
-            .arg_i32(self.hq as i32)
-            .arg_i32(self.hkv as i32)
-            .arg_i32(pol.page as i32)
-            .arg_i32(attn_base as i32)
-            .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd]);
+        let split_scratch = ctx
+            .prefill_split
+            .as_ref()
+            .filter(|s| tokens <= s.max_t && s.nparts > 1);
+        let y = if let Some(ss) = split_scratch {
+            let nparts = ss.nparts;
+            let plen = nparts * tokens * self.hq * (self.hd + 2);
+            let cap: usize = ss.partial.shape().iter().product();
+            if cap < plen {
+                return poisoned(&format!(
+                    "prefill split scratch 太小:{} < nparts={nparts} T={tokens} Hq={} D={}",
+                    cap, self.hq, self.hd
+                ));
+            }
+            // 写 persistent partial（CallDst：dest=scratch，不新分配）。
+            let split = TensorOps::call_dst(&ss.partial, SemanticKernel::Int8PrefillSplit)
+                .aux(&[tokens, self.hq, nparts])
+                .arg(&q8)
+                .arg(&q_scale)
+                .arg(&kv.k_cache)
+                .arg(&planes.k_scale)
+                .arg(&kv.v_cache)
+                .arg(&planes.v_scale)
+                .arg(&kv.block_tables)
+                .arg(&wr)
+                .arg(&vw)
+                .arg_i32(tokens as i32)
+                .arg_i32(attn_len as i32)
+                .arg_i32(self.hq as i32)
+                .arg_i32(self.hkv as i32)
+                .arg_i32(pol.page as i32)
+                .arg_i32(attn_base as i32)
+                .arg_i32(nparts as i32)
+                .with_shape(Dtype::F32, vec![plen]);
+            TensorOps::call(SemanticKernel::Int8PrefillReduce)
+                .aux(&[tokens, self.hq, nparts])
+                .arg(&split)
+                .arg_i32(tokens as i32)
+                .arg_i32(self.hq as i32)
+                .arg_i32(nparts as i32)
+                .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd])
+        } else {
+            TensorOps::call(ctx.env.kv.prefill_paged_attn_op())
+                .aux(&[tokens, self.hq])
+                .arg(&q8)
+                .arg(&q_scale)
+                .arg(&kv.k_cache)
+                .arg(&planes.k_scale)
+                .arg(&kv.v_cache)
+                .arg(&planes.v_scale)
+                .arg(&kv.block_tables)
+                .arg(&wr)
+                .arg(&vw)
+                .arg_i32(tokens as i32)
+                .arg_i32(attn_len as i32)
+                .arg_i32(self.hq as i32)
+                .arg_i32(self.hkv as i32)
+                .arg_i32(pol.page as i32)
+                .arg_i32(attn_base as i32)
+                .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd])
+        };
         let n = tokens * self.hq * self.hd;
         let y = TensorOps::call(SemanticKernel::GateMul)
             .arg(gate)

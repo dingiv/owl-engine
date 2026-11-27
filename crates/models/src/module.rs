@@ -211,6 +211,8 @@ pub struct ForwardCtx<'a> {
     /// v2 分页 decode scratch(None = v1 既有路径;engine 预分配注入,
     /// per-layer 子 ctx 透传 —— 同 ts_buf 形态)
     pub attn_v2: Option<AttnV2Scratch>,
+    /// INT8 prefill（T≤1024）的 split-KV scratch；None = 走原核。
+    pub prefill_split: Option<PrefillSplitScratch>,
     /// 序列 cu_seqlens/query_start_len 注入(E5-M4 verify 图:捕获期禁
     /// Htod,层内 from_host 的 [0,T] 表由图输入槽供给 —— GDN cu 与
     /// attention qsl 同值语义双消费;None = 层内自建,eager 路不变)
@@ -281,6 +283,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -315,6 +318,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -349,6 +353,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -387,6 +392,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -428,6 +434,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -469,6 +476,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -518,6 +526,7 @@ impl<'a> ForwardCtx<'a> {
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
+            prefill_split: None,
             seq_cu: None,
             v2_bt8: None,
             xqa: None,
@@ -623,6 +632,15 @@ pub struct KvInt8Planes {
 /// - `tmp_out`:[1, hq·nparts·hd] f16(v2 节点输出写同布局,reduce 读;
 ///   核内 stride = max_nparts = 声明 nparts);
 /// - `nparts` = ceil(nb·page/512),launch grid z = nparts(核从 gridDim.z 读)。
+/// prefill split-KV scratch：`partial` 布局
+/// `[nparts, max_t, Hq, D+2]`（f32，末尾 m/l）；multi-layer 串行复用同一块。
+#[derive(Clone)]
+pub struct PrefillSplitScratch {
+    pub partial: TensorOps,
+    pub nparts: usize,
+    pub max_t: usize,
+}
+
 #[derive(Clone)]
 pub struct AttnV2Scratch {
     pub exp_sums: TensorOps,

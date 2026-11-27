@@ -95,6 +95,22 @@ impl HostBlock {
         }
     }
 
+    /// **预触碰页**：把匿名零页真正落到物理页（首次写会分配页）。
+    ///
+    /// `vec![0; len]` 只拿到零页映射；第一次 D2H/宿主拷贝才逐页缺页。
+    /// 159 MiB 的 4 KiB 冷写实测约 80 ms，内存压力下会放大到秒级；
+    /// 在 boot/idle 先把页落实，prefill 关键路径就只剩拷贝。
+    ///
+    /// 返回触碰的页数（诊断面；不承诺 4 KiB 是系统页大小，仅按常见粒度）。
+    pub fn prefault(&mut self) -> usize {
+        let mut pages = 0usize;
+        for page in self.bytes.chunks_mut(4096) {
+            page[0] = 0;
+            pages += 1;
+        }
+        pages
+    }
+
     /// **绑定共享预算并预留本块字节**（新分配 / 从外部字节装入时用）。
     ///
     /// 已经计过账的块再绑 = 不变量违反（会双算）。
@@ -339,6 +355,14 @@ impl<K: HostKey> HostTier<K> {
             self.outstanding += 1;
             return Ok(b);
         }
+        self.alloc_new()
+    }
+
+    /// **新分配一块**（不碰空转表；`prewarm` 专用）。
+    ///
+    /// 与 `acquire` 的空转分支分离：预取必须“新增”缓冲，不能把刚预取的空转块
+    /// 又借出来（否则 `prewarm` 循环永远填不满）。预算检查与 `acquire` 同源。
+    fn alloc_new(&mut self) -> StoreResult<HostBlock> {
         if self.is_disabled() {
             return Err(StoreError::Exhausted("宿主层已关闭(host_bytes = 0)".into()));
         }
@@ -381,6 +405,34 @@ impl<K: HostKey> HostTier<K> {
         }
         self.outstanding += 1;
         Ok(b)
+    }
+
+    /// **预热空转块**：保证小块池里有 `target` 块已触碰页的缓冲。
+    ///
+    /// 代价前置到 boot / idle；prefill 槽满时 `acquire` 只从 free list 取，
+    /// 不再在 TTFT 关键路径上分配/缺页。返回本次新建的块数。
+    pub fn prewarm(&mut self, target: usize) -> StoreResult<usize> {
+        if self.is_disabled() || target == 0 {
+            return Ok(0);
+        }
+        // free_cap 是“空转表最多留几块”；预热目标必须能留存。
+        self.free_cap = self.free_cap.max(target);
+        let mut made = 0usize;
+        while self.free.len() < target {
+            let mut b = self.alloc_new()?;
+            b.prefault();
+            self.recycle_many(vec![b]);
+            made += 1;
+        }
+        Ok(made)
+    }
+
+    /// **空转表中已落页的块数**（不等于容量余量）。
+    ///
+    /// `free_slots` 把共享预算余量也算成可借槽，但那会触发新分配；
+    /// TTFT 保护只认这个数：>0 才是真正“拿了就能用”的热块。
+    pub fn free_buffers(&self) -> usize {
+        self.free.len()
     }
 
     /// 宿主层剩余可借槽（共享档 = 共享余量 + 本层空转缓冲）。
@@ -919,6 +971,29 @@ mod tests {
             t.resident_blocks(),
             vec![ChainHash::new(2), ChainHash::new(3)]
         );
+    }
+
+    #[test]
+    fn prewarm_makes_hot_free_buffers() {
+        let mut t: HostTier = HostTier::new(1024, 8 * 1024).expect("构造");
+        let made = t.prewarm(3).expect("预热");
+        assert_eq!(made, 3);
+        assert_eq!(t.free_buffers(), 3, "预热块必须留在 free list");
+        assert_eq!(t.used_bytes(), 0, "预热不是驻留");
+        assert_eq!(t.outstanding_bytes(), 0, "预取必须结算在飞计数");
+        let b = t.acquire().expect("直接拿热块");
+        assert_eq!(t.free_buffers(), 2);
+        t.put(ChainHash::new(1), b).expect("落账");
+        assert_eq!(t.used_bytes(), 1024);
+    }
+
+    #[test]
+    fn prewarm_is_capped_by_budget() {
+        let mut t: HostTier = HostTier::new(1024, 2 * 1024).expect("构造");
+        let err = t.prewarm(3).expect_err("预算只装 2 块");
+        assert!(matches!(err, StoreError::Exhausted(_)), "得 {err:?}");
+        assert_eq!(t.free_buffers(), 2, "失败前已预热的块仍可用");
+        assert_eq!(t.outstanding_bytes(), 0, "失败路径不得泄漏借台");
     }
 
     #[test]

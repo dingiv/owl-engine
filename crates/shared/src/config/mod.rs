@@ -68,7 +68,7 @@
 //! | model | mtp_dir | Option<String> / None(MTP 头覆盖;None = 检查点自带 / 同 GGUF 文件) |
 //! | model | head_quant | HeadQuant 枚举("off"\|"rtn-int4-g32"\|"rtn-int8-row")/ off |
 //! | store.kv | kv_dtype | KvDtype 枚举 `f16\|fp8\|int8` / f16(主 KV 池存储格式;2026-11-04 由两个布尔合成单键) |
-//! | store.gdn | snap_device_slots / snap_session_cap / snap_tail_keep | usize / 4、30、12 |
+//! | store.gdn | snap_device_slots / snap_session_cap / snap_tail_keep / snap_session_device_cap / snap_host_prewarm | usize / 4、30、12、0、0 |
 //! | store | vram_budget / vram_activation_reserve | f64、u64 / 0.97、714 |
 //! | store | prefix_cache | bool / true(缓存可占整池;逐出到 host/disk) |
 //! | vision | enabled | bool / false(视觉塔开关;GGUF 档另有 `path` 指向 `mmproj-*.gguf`) |
@@ -79,7 +79,7 @@
 //! | ~~store.gdn~~ | *(snap_decode_stride / snap_msg_min_gap / snap_msg_min_span 2026-11-17 退役；snap_msg_recent / snap_structural_reserve 2026-11-18 v4 退役 —— 统一为 `snap_session_cap` + `snap_tail_keep`)* |
 //! | store | ram_pool_size | usize / 0(**宿主总池**,KV 与快照共享;0 = 关层) |
 //! | store | disk_pool_size | usize / 0(**磁盘总池**,KV 与快照共享;0 = 关层) |
-//! | store | disk_dir | String / ""(磁盘内容目录;**重启扫目录回填账**;空 = 关层) |
+//! | store | disk_pool_dir | String / ""(磁盘内容目录;**重启扫目录回填账**;空 = 关层) |
 //! | spec | depth / draft / dumb | usize 0(off)、SpecDraft auto/mtp/dflash2、flag |
 //! | store.kv | draft_kv_dtype | DraftKvDtype `bf16\|fp8` / bf16（2026-11-16 由 `[spec]` 迁入） |
 //! | ~~spec~~ | *(dflash_walk 2026-11-17 迁 `[probes] dflash_walk`：AL 消融量具，不是生产配置)* |
@@ -851,6 +851,20 @@ pub struct StoreGdnCfg {
     /// TTFT；更早的点按 token 位置均匀选 `snap_session_cap - snap_tail_keep` 张。
     /// `snap_tail_keep > snap_session_cap` 时 Tail 只保留最后 `snap_session_cap` 张。
     pub snap_tail_keep: usize,
+    /// **单会话 GPU 驻留快照上限**（Tail + History；0 = 不额外限制）。
+    ///
+    /// 这是 `snap_session_cap` 的“设备子集”护栏：单会话可以有 30 张持久快照，
+    /// 但只允许其中 N 张同时留在 GPU；超出时先淘汰该会话最密的 History
+    /// 内部点，History 空后才动最老 Tail。`Transient` 不计入（它随 decode
+    /// 页边界产生、逐出即丢）。必须 <= `snap_device_slots` 与 `snap_session_cap`。
+    pub snap_session_device_cap: usize,
+    /// **宿主快照块预热数**（0 = 不预热；必须 <= `snap_device_slots`）。
+    ///
+    /// 每块 = 一条快照的宿主落脚面（TP2 27B 约 159 MiB）。boot/idle 先把
+    /// 匿名零页真正落页，prefill 槽满时就只做 D2H + 拷贝，不再在 TTFT
+    /// 关键路径上分配宿主大块/逐页缺页。它不是容量上限；宿主层仍按
+    /// `ram_pool_size` 记账。
+    pub snap_host_prewarm: usize,
 }
 
 impl Default for StoreGdnCfg {
@@ -861,6 +875,8 @@ impl Default for StoreGdnCfg {
             snap_msg_delim: String::new(),
             snap_session_cap: 30,
             snap_tail_keep: 12,
+            snap_session_device_cap: 0,
+            snap_host_prewarm: 0,
         }
     }
 }
@@ -882,13 +898,13 @@ pub struct StoreCfg {
     /// **磁盘总池**(MiB;0 = 关层;S6)。KV 与快照共享这一层，宿主装不下时的
     /// 第二落点(内容不丢)。
     ///
-    /// 目录由 `disk_dir` 指定;进程重启后**扫目录回填账**(内容惰性读回)。
+    /// 目录由 `disk_pool_dir` 指定;进程重启后**扫目录回填账**(内容惰性读回)。
     pub disk_pool_size: usize,
     /// **磁盘内容目录**(空 = 关层;两腿子目录 `kv/` 与 `snap/` 自动分)。
     ///
     /// 目录必须**独占**(同一目录给两个引擎用会互相扫到对方的块);
     /// 不存在时 boot 自动创建。
-    pub disk_dir: String,
+    pub disk_pool_dir: String,
     /// **显存治理占比**(0..1;0 = 治理禁用,1.0 = 吃满驱动 free)。
     ///
     /// `target_total = 驱动 total × vram_budget`。2026-11-13 由 `vram_target`
@@ -913,7 +929,7 @@ impl Default for StoreCfg {
             prefix_cache: true,
             ram_pool_size: 0,
             disk_pool_size: 0,
-            disk_dir: String::new(),
+            disk_pool_dir: String::new(),
             vram_budget: 0.97,
             vram_activation_reserve: 714,
             no_reclaim: false,
@@ -2517,6 +2533,14 @@ fn reject_retired_keys(v: &toml::Value) -> Result<(), String> {
             return Err(format!("[{module}] {key} 退役键:{hint}"));
         }
     }
+    // **2026-11-24 磁盘目录键重命名**：`disk_dir` → `disk_pool_dir`，旧名不保留兼容。
+    if let Some(store) = v.get("store") {
+        if store.get("disk_dir").is_some() {
+            return Err(
+                "[store] disk_dir 已改名为 disk_pool_dir；旧键不再兼容，请更新配置".into(),
+            );
+        }
+    }
     // **2026-11-23 快照键重命名**：旧名不保留兼容，直接拒并点名新名。
     if let Some(gdn) = v.get("store").and_then(|s| s.get("gdn")) {
         for (old, new) in [
@@ -3295,9 +3319,9 @@ impl OwlConfig {
         // 给了目录但没配额 = 空目录守着不用(允许,但 boot 日志会显示关层)。
         // 目录给多个引擎共用 = 互相扫到对方的块 ⇒ 拒(独占是硬约束)。
         let disk_bytes = self.store.disk_pool_size;
-        if disk_bytes > 0 && self.store.disk_dir.trim().is_empty() {
+        if disk_bytes > 0 && self.store.disk_pool_dir.trim().is_empty() {
             return Err(format!(
-                "[store] 给了磁盘配额({} MiB)却没给 disk_dir —— 要么补目录,要么把配额清零\
+                "[store] 给了磁盘配额({} MiB)却没给 disk_pool_dir —— 要么补目录,要么把配额清零\
                  (静默关层会让「别急着丢」的承诺失效)",
                 disk_bytes
             ));
@@ -3318,6 +3342,29 @@ impl OwlConfig {
                  长会话可吃光缓存池。必须显式给 >= 1 的每会话上限"
                     .to_string(),
             );
+        }
+        if self.store.gdn.snap_session_device_cap > 0 {
+            if self.store.gdn.snap_session_device_cap > self.store.gdn.snap_session_cap {
+                return Err(format!(
+                    "[store.gdn] snap_session_device_cap={} > snap_session_cap={} \
+                     —— 单会话 GPU 上限不能大于该会话的持久快照总上限",
+                    self.store.gdn.snap_session_device_cap, self.store.gdn.snap_session_cap
+                ));
+            }
+            if self.store.gdn.snap_session_device_cap > self.store.gdn.snap_device_slots {
+                return Err(format!(
+                    "[store.gdn] snap_session_device_cap={} > snap_device_slots={} \
+                     —— 单会话 GPU 上限不能超过全局设备槽数",
+                    self.store.gdn.snap_session_device_cap, self.store.gdn.snap_device_slots
+                ));
+            }
+            if self.vision.image_evict && self.store.gdn.snap_session_device_cap < self.store.gdn.snap_tail_keep {
+                return Err(format!(
+                    "[store.gdn] snap_session_device_cap={} < snap_tail_keep={} \
+                     —— image_evict 要求连续 Tail 全部落在 GPU；请提高单会话 GPU 上限或降低 tail",
+                    self.store.gdn.snap_session_device_cap, self.store.gdn.snap_tail_keep
+                ));
+            }
         }
         // **合批上限的自洽门**(B5.1;2026-10-20):批 = 每会话一行 GDN 状态,
         // 且 M1 的页表按行铺(无选择层视图)。任一不成立 ⇒ 拒启(不许"配了
@@ -3866,6 +3913,35 @@ mod retired_pool_keys {
         let d = OwlConfig::from_toml_str("[store.gdn]\nsnap_device_slots = 4\n").expect("默认档");
         assert_eq!(d.store.gdn.snap_session_cap, 30);
         assert_eq!(d.store.gdn.snap_tail_keep, 12);
+        assert_eq!(d.store.gdn.snap_session_device_cap, 0);
+    }
+
+    /// 单会话 GPU 快照上限：可解析，且 > 全局槽 / > 会话总上限 /
+    /// image_evict 下 < tail 都必须响亮拒。
+    #[test]
+    fn snap_session_device_cap_is_validated() {
+        let ok = OwlConfig::from_toml_str(
+            "[store.gdn]\nsnap_device_slots = 8\nsnap_session_cap = 30\n             snap_tail_keep = 6\nsnap_session_device_cap = 8\n",
+        )
+        .expect("8 <= 8/30/6 ⇒ 合法");
+        assert_eq!(ok.store.gdn.snap_session_device_cap, 8);
+
+        for (extra, want) in [
+            ("snap_device_slots = 8\nsnap_session_device_cap = 9\n", "snap_device_slots"),
+            ("snap_device_slots = 32\nsnap_session_device_cap = 31\n", "snap_session_cap"),
+        ] {
+            let src = format!(
+                "[store.gdn]\nsnap_session_cap = 30\nsnap_tail_keep = 6\n{extra}"
+            );
+            let e = OwlConfig::from_toml_str(&src).expect_err("非法上限必须拒");
+            assert!(e.contains(want), "拒语应点名 {want}: {e}");
+        }
+
+        let e = OwlConfig::from_toml_str(
+            "[store.gdn]\nsnap_device_slots = 8\nsnap_session_cap = 30\n             snap_tail_keep = 6\nsnap_session_device_cap = 4\n             [vision]\nimage_evict = true\n",
+        )
+        .expect_err("image_evict 下 GPU 上限 < tail 必须拒");
+        assert!(e.contains("snap_session_device_cap") && e.contains("snap_tail_keep"), "{e}");
     }
 
     /// **2026-11-23 重命名**：旧键不保留兼容，直接拒并点名新名。
@@ -3879,6 +3955,17 @@ mod retired_pool_keys {
             let e = OwlConfig::from_toml_str(&src).expect_err("旧键必须拒");
             assert!(e.contains(old) && e.contains(new), "{old} 拒语: {e}");
         }
+    }
+
+    /// **2026-11-24 重命名**：`[store] disk_dir` 旧键必须拒并点名新键。
+    #[test]
+    fn old_disk_dir_key_is_rejected() {
+        let e = OwlConfig::from_toml_str("[store]\ndisk_dir = \"/tmp/owl\"\n")
+            .expect_err("旧键必须拒");
+        assert!(
+            e.contains("disk_dir") && e.contains("disk_pool_dir"),
+            "拒语应点名旧/新键: {e}"
+        );
     }
 
     #[test]

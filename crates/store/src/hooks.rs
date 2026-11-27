@@ -1126,12 +1126,63 @@ fn order_snap_role_group(
                 // Tail：只从最老的边界开始，最新尾锚点最后。
                 g.sort_by_key(|c| (c.depth, c.last_use));
             } else {
-                policy.order(&mut g);
+                // History：局部密度优先（与 `StateStore::admit_snap` 同一口径）。
+                order_uniform_history(policy, &mut g);
             }
             out.extend(g);
         }
     }
     out
+}
+
+/// **History 快照的均匀性出序**：反复删“左右相邻 gap 之和最小”的内部点。
+///
+/// 与 `StateStore::admit_snap` 的单次 victim 选择同一口径：从密集处先削，
+/// 端点保留；少于 3 个点时回退到 `EvictPolicy`（通常是 LRU）。
+fn order_uniform_history(policy: &dyn EvictPolicy, group: &mut Vec<EvictCandidate>) {
+    if group.len() < 3 {
+        policy.order(group);
+        return;
+    }
+    let mut remaining: Vec<EvictCandidate> = group.clone();
+    let mut out = Vec::with_capacity(group.len());
+    while remaining.len() >= 3 {
+        let mut best: Option<(u128, u128, u64, usize, usize)> = None;
+        for i in 1..remaining.len() - 1 {
+            let left = remaining[i]
+                .depth
+                .saturating_sub(remaining[i - 1].depth) as u128;
+            let right = remaining[i + 1]
+                .depth
+                .saturating_sub(remaining[i].depth) as u128;
+            let key = (
+                left + right,
+                left.max(right),
+                remaining[i].last_use,
+                remaining[i].depth,
+                i,
+            );
+            let better = match best {
+                None => true,
+                Some((sum, max_side, last_use, depth, _)) => {
+                    key.0 < sum
+                        || (key.0 == sum
+                            && (key.1 < max_side
+                                || (key.1 == max_side
+                                    && (key.2 < last_use
+                                        || (key.2 == last_use && key.3 < depth)))))
+                }
+            };
+            if better {
+                best = Some(key);
+            }
+        }
+        let idx = best.expect("len>=3 ⇒ 必有内部点").4;
+        out.push(remaining.remove(idx));
+    }
+    policy.order(&mut remaining);
+    out.extend(remaining);
+    *group = out;
 }
 
 /// **快照槽位出序**(专用;2026-10-23 —— 与 KV 块的"末端先削"脱钩)。
@@ -1145,7 +1196,7 @@ fn order_snap_role_group(
 ///
 /// v4 语义 = **Transient → History → Tail**:
 /// 1. `Transient`(生成段快照,逐出零代价)最前;
-/// 2. `History` 先走（会话冷度 + `EvictPolicy`）；
+/// 2. `History` 先走（会话冷度；同会话内按局部密度，从密集处先逐）；
 /// 3. `Tail` 最后走，且从最老边界开始（最新尾锚点最后）。
 pub(crate) fn order_snap_victims(
     policy: &dyn EvictPolicy,

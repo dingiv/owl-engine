@@ -425,6 +425,8 @@ pub(crate) struct KvBank {
     /// **多路 spec verify v2 scratch**(M2;seqs=max_batch*(depth+1)，各宽取
     /// `prefix(rows)` 视图 ⇒ 一份分配服务全部批宽)
     batch_verify_attn_v2: Option<owl_models::module::AttnV2Scratch>,
+    /// **INT8 prefill split-KV scratch**（T≤1024；每层串行复用）
+    prefill_split: Option<owl_models::module::PrefillSplitScratch>,
     /// XQA 资源面(verify 与裸 decode **共用**)
     xqa: Option<owl_models::module::XqaVerifyCtx>,
     /// **GDN 序列表持久槽**(P-6b):`gdn_chunked` 六核的三张 FLA 表,
@@ -1224,6 +1226,11 @@ impl StatePool {
     /// v2 scratch 叶子(None = legacy;引擎按步注入 ctx.attn_v2)
     pub(crate) fn attn_v2_scratch(&self) -> Option<owl_models::module::AttnV2Scratch> {
         self.kv.attn_v2.clone()
+    }
+
+    /// INT8 prefill split-KV scratch（None = 非 INT8/未分配）
+    pub(crate) fn prefill_split_scratch(&self) -> Option<owl_models::module::PrefillSplitScratch> {
+        self.kv.prefill_split.clone()
     }
 
     /// verify v2 scratch(seqs=depth1;§三十一)
@@ -2492,6 +2499,7 @@ impl KvBank {
         let (bt, bt_view, gdn_tables, fi_tables) = Self::alloc_tables(face, ctx).await?;
         let (attn_v2, verify_attn_v2, batch_attn_v2, batch_verify_attn_v2, bt_batch) =
             Self::alloc_scratch(face, ctx).await?;
+        let prefill_split = Self::alloc_prefill_split(face, ctx).await?;
         let xqa = Self::alloc_xqa(face, ctx).await?;
         Ok(KvBank {
             kvs,
@@ -2502,6 +2510,7 @@ impl KvBank {
             verify_attn_v2,
             batch_attn_v2,
             batch_verify_attn_v2,
+            prefill_split,
             xqa,
             gdn_tables,
             fi_tables,
@@ -2713,6 +2722,27 @@ impl KvBank {
             batch_verify_attn_v2,
             bt_batch,
         ))
+    }
+
+    /// **prefill split-KV scratch**：INT8 档固定 8 片 × 1024 行 × Hq × (D+2)。
+    /// 每层注意力串行复用同一块；不参与图捕获（eager 专用）。
+    async fn alloc_prefill_split<D: DeviceClient>(
+        face: &mut D,
+        ctx: &AllocCtx<'_>,
+    ) -> Result<Option<owl_models::module::PrefillSplitScratch>> {
+        if !ctx.geom.is_int8() {
+            return Ok(None);
+        }
+        const NPARTS: usize = 8;
+        const MAX_T: usize = 1024;
+        let dims = ctx.geom.dims;
+        let n = NPARTS * MAX_T * dims.hq * (dims.hd + 2);
+        let b = zero_block_dt(face, n, Dtype::F32, "prefill.split").await?;
+        Ok(Some(owl_models::module::PrefillSplitScratch {
+            partial: block_leaf_dt(&b.0, vec![n], Dtype::F32),
+            nparts: NPARTS,
+            max_t: MAX_T,
+        }))
     }
 
     /// XQA 资源面(常量页表/掩码/semaphores/scratch;verify 与裸 decode 共用)。

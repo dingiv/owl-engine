@@ -48,7 +48,7 @@ pub fn from_image(img: DynamicImage, max_pixels: usize) -> Result<VlmImage, Stri
     let resized = resize_pil(&rgb, w_bar, h_bar);
     let (pixel_values, grid_h, grid_w) = patchify(&resized);
     Ok(VlmImage {
-        pixel_values,
+        pixel_values: pixel_values.into(),
         grid: (1, grid_h, grid_w),
     })
 }
@@ -99,41 +99,54 @@ fn resize_pil(src: &RgbImage, out_w: usize, out_h: usize) -> RgbImage {
         return src.clone();
     }
     // 横趟:in_h × out_w
+    // **权重只算一次**（2026-11-26）：原实现把 `weights(in_w, out_w)` 放在
+    // `for y` 内层，1280×720 图要重复算 720 次（每次 ~1280 个 f64 权重向量），
+    // 单张服务面预处理实测 192–241ms；权重与 y 无关，提到趟外语义逐位不变。
+    // **行并行**（2026-11-26）：单张 1280×720 服务面预处理仍占 ~50ms；
+    // 横/纵两趟的每个输出行互不依赖，rayon 按行切。逐像素公式与串行版
+    // 完全相同（f64 累加 + 每趟 clamp/round 到 u8），像素指纹不变。
+    use rayon::prelude::*;
+    let (idx_x, ws_x) = weights(in_w, out_w);
+    let src_raw = src.as_raw();
     let mut tmp = vec![0u8; in_h * out_w * 3];
-    for y in 0..in_h {
-        let (idx, ws) = weights(in_w, out_w);
-        for (x, (lo, w)) in idx.iter().zip(ws.iter()).enumerate() {
-            let mut acc = [0.0f64; 3];
-            for (k, &w) in w.iter().enumerate() {
-                let p = src.get_pixel((lo + k) as u32, y as u32);
+    tmp.par_chunks_mut(out_w * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let y_base = y * in_w * 3;
+            for (x, (lo, w)) in idx_x.iter().zip(ws_x.iter()).enumerate() {
+                let mut acc = [0.0f64; 3];
+                for (k, &w) in w.iter().enumerate() {
+                    let base = y_base + (lo + k) * 3;
+                    for c in 0..3 {
+                        acc[c] += src_raw[base + c] as f64 * w;
+                    }
+                }
                 for c in 0..3 {
-                    acc[c] += p[c] as f64 * w;
+                    row[x * 3 + c] = clamp_u8(acc[c]);
                 }
             }
-            for c in 0..3 {
-                tmp[(y * out_w + x) * 3 + c] = clamp_u8(acc[c]);
-            }
-        }
-    }
-    // 纵趟:out_h × out_w
+        });
+    // 纵趟:out_h × out_w，按输出行并行。
+    let (idx_y, ws_y) = weights(in_h, out_h);
     let mut out = RgbImage::new(out_w as u32, out_h as u32);
-    for x in 0..out_w {
-        let (idx, ws) = weights(in_h, out_h);
-        for (y, (lo, w)) in idx.iter().zip(ws.iter()).enumerate() {
-            let mut acc = [0.0f64; 3];
-            for (k, &w) in w.iter().enumerate() {
-                let base = ((lo + k) * out_w + x) * 3;
+    out.as_mut()
+        .par_chunks_mut(out_w * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let (lo, w) = (&idx_y[y], &ws_y[y]);
+            for x in 0..out_w {
+                let mut acc = [0.0f64; 3];
+                for (k, &w) in w.iter().enumerate() {
+                    let base = ((lo + k) * out_w + x) * 3;
+                    for c in 0..3 {
+                        acc[c] += tmp[base + c] as f64 * w;
+                    }
+                }
                 for c in 0..3 {
-                    acc[c] += tmp[base + c] as f64 * w;
+                    row[x * 3 + c] = clamp_u8(acc[c]);
                 }
             }
-            out.put_pixel(
-                x as u32,
-                y as u32,
-                image::Rgb([clamp_u8(acc[0]), clamp_u8(acc[1]), clamp_u8(acc[2])]),
-            );
-        }
-    }
+        });
     out
 }
 
@@ -200,34 +213,45 @@ fn clamp_u8(v: f64) -> u8 {
 /// patchify(`Qwen2VLImageProcessorPil::patchify` 逐式):
 /// 输出序 = `(grid_h, grid_w, merge_h, merge_w, C, temporal, p, p)`。
 fn patchify(img: &RgbImage) -> (Vec<f32>, usize, usize) {
+    use rayon::prelude::*;
     let (h, w) = (img.height() as usize, img.width() as usize);
     let grid_h = h / PATCH;
     let grid_w = w / PATCH;
-    let blocks_h = grid_h / MERGE;
     let blocks_w = grid_w / MERGE;
+    debug_assert_eq!(grid_h % MERGE, 0);
     let patch_dim = 3 * TEMPORAL * PATCH * PATCH;
-    let mut out = Vec::with_capacity(grid_h * grid_w * patch_dim);
+    // 输出按 `(grid_h, grid_w, merge_h, merge_w, C, temporal, py, px)` 排列：
+    // 一个 2×2 merge 块 = 连续 6144 个 f32，块间互不依赖。按块并行写,
+    // 每块内部仍保持原逐元素顺序 ⇒ 像素指纹逐位不变。
+    let block_len = MERGE * MERGE * 3 * TEMPORAL * PATCH * PATCH;
+    let mut out = vec![0f32; grid_h * grid_w * patch_dim];
+    let raw = img.as_raw();
+    let width = w;
     let norm = |v: u8| (v as f32 / 255.0 - 0.5) / 0.5;
-    for bh in 0..blocks_h {
-        for bw in 0..blocks_w {
+    out.par_chunks_mut(block_len)
+        .enumerate()
+        .for_each(|(bi, dst)| {
+            let bh = bi / blocks_w;
+            let bw = bi % blocks_w;
+            let mut o = 0usize;
             for mh in 0..MERGE {
                 for mw in 0..MERGE {
                     for c in 0..3 {
                         for _t in 0..TEMPORAL {
                             for py in 0..PATCH {
+                                let y = (bh * MERGE + mh) * PATCH + py;
+                                let row = y * width * 3;
                                 for px in 0..PATCH {
-                                    let y = (bh * MERGE + mh) * PATCH + py;
                                     let x = (bw * MERGE + mw) * PATCH + px;
-                                    let p = img.get_pixel(x as u32, y as u32);
-                                    out.push(norm(p[c]));
+                                    dst[o] = norm(raw[row + x * 3 + c]);
+                                    o += 1;
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    }
+        });
     (out, grid_h, grid_w)
 }
 

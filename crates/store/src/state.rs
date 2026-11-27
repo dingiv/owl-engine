@@ -93,11 +93,18 @@ pub struct SnapAdmitPolicy {
     /// 每会话持久快照上限（Tail + History；只数**非 Transient** 条目；
     /// 0 = 不限 = 旧行为）。
     pub session_cap: usize,
+    /// **单会话 GPU 驻留持久快照上限**（Tail + History；只数非 Transient；
+    /// 0 = 不额外限制）。超出时优先淘汰该会话 GPU 上最密的 History 内部点，
+    /// History 空后才动最老 Tail。
+    pub session_device_cap: usize,
 }
 
 impl Default for SnapAdmitPolicy {
     fn default() -> Self {
-        Self { session_cap: 0 }
+        Self {
+            session_cap: 0,
+            session_device_cap: 0,
+        }
     }
 }
 
@@ -119,6 +126,8 @@ pub enum SnapAdmit {
 pub enum SnapSkip {
     /// 会话已满，且没有未保护的 victim 可替换。
     SessionFull,
+    /// 单会话 GPU 上限已满，且没有未保护的 GPU victim 可替换。
+    SessionDeviceFull,
 }
 
 /// GDN 状态账。
@@ -365,7 +374,9 @@ impl StateStore {
     /// 3. `session_cap = 0` ⇒ `Add`（旧行为，不启用 per-session 上限）；
     /// 4. 还有空位 ⇒ `Add`；
     /// 5. 满了 ⇒ 先选 `History` victim，History 空后才动 `Tail`；
-    ///    同角色内 History 按 LRU，Tail 按边界深度（最老先走）。
+    ///    History 内部按**局部密度**（相邻边界 gap 之和最小）从密集处淘汰，
+    ///    首尾端点保留；少于 3 个 History 时回退到最老 History；
+    ///    Tail 仍按边界深度（最老先走）。
     ///
     /// ⚠️ **不是 pin**：Tail 只是最晚被选；受保护 key 不选。
     pub fn admit_snap(
@@ -385,28 +396,137 @@ impl StateStore {
         {
             return SnapAdmit::Add;
         }
+        // **单会话 GPU 子集护栏**：先于总上限检查。新快照从 GPU 起拍；
+        // 若该会话持久快照在 GPU 上已达上限，必须在 GPU 内腾一格。
+        if policy.session_device_cap > 0
+            && self.session_live_in_tier(session, Tier::Gpu) >= policy.session_device_cap
+        {
+            let victim = self
+                .uniform_history_victim(session, protect, Some(Tier::Gpu))
+                .or_else(|| {
+                    self.oldest_role_victim(
+                        session,
+                        SnapRole::History,
+                        protect,
+                        Some(Tier::Gpu),
+                    )
+                })
+                .or_else(|| {
+                    self.oldest_role_victim(
+                        session,
+                        SnapRole::Tail,
+                        protect,
+                        Some(Tier::Gpu),
+                    )
+                });
+            return match victim {
+                Some(k) => SnapAdmit::Replace(k),
+                None => SnapAdmit::Skip(SnapSkip::SessionDeviceFull),
+            };
+        }
         if self.session_live(session) < policy.session_cap {
             return SnapAdmit::Add;
         }
-        // 需要替换：本会话、非 Transient、未被保护。History 先走；Tail 只在
-        // History 空后动，且从最老的边界开始（最新尾锚点最后）。
+        // 需要替换：本会话、非 Transient、未被保护。
+        //
+        // **History 的淘汰顺序 = 局部密度优先**（2026-11-25 用户口径）：
+        // 把 History 按 token 边界排序，优先删“左右邻居间隔之和最小”的内部点
+        // ⇒ 从密集处削，尽量让剩余历史点保持均匀；首尾端点保留（它们是
+        // 均匀布局的锚点）。History 为空后才动 Tail，Tail 仍从最老 depth 开始。
         let victim = self
-            .snaps
-            .iter()
-            .filter(|(k, e)| {
-                e.session == session
-                    && e.durability != SnapDurability::Transient
-                    && !protect.contains(k)
-            })
-            .min_by_key(|(_, e)| match e.role {
-                SnapRole::History => (0u8, e.last_use, 0usize),
-                SnapRole::Tail => (1u8, 0, e.depth),
-            })
-            .map(|(k, _)| *k);
+            .uniform_history_victim(session, protect, None)
+            .or_else(|| self.oldest_role_victim(session, SnapRole::History, protect, None))
+            .or_else(|| self.oldest_role_victim(session, SnapRole::Tail, protect, None));
         match victim {
             Some(k) => SnapAdmit::Replace(k),
             None => SnapAdmit::Skip(SnapSkip::SessionFull),
         }
+    }
+
+    /// 本会话在指定层的非 Transient 持久快照数。
+    fn session_live_in_tier(&self, session: u64, tier: Tier) -> usize {
+        self.snaps
+            .values()
+            .filter(|e| {
+                e.session == session
+                    && e.tier == tier
+                    && e.durability != SnapDurability::Transient
+            })
+            .count()
+    }
+
+    /// 同角色/同层的回退 victim（History 按最老 last_use；Tail 按最老 depth）。
+    fn oldest_role_victim(
+        &self,
+        session: u64,
+        role: SnapRole,
+        protect: &[SnapKey],
+        tier: Option<Tier>,
+    ) -> Option<SnapKey> {
+        self.snaps
+            .iter()
+            .filter(|(k, e)| {
+                e.session == session
+                    && e.role == role
+                    && e.durability != SnapDurability::Transient
+                    && tier.map_or(true, |t| e.tier == t)
+                    && !protect.contains(k)
+            })
+            .min_by_key(|(_, e)| match role {
+                SnapRole::History => (e.last_use, e.depth as u64),
+                SnapRole::Tail => (e.depth as u64, e.last_use),
+            })
+            .map(|(k, _)| *k)
+    }
+
+    /// **History 的均匀性 victim**：在内部点中选左右间隔和最小者。
+    ///
+    /// 端点不参与（保留前缀/尾段的锚）；少于 3 个 History 时返回 `None`，
+    /// 由调用方回退到最老 History。`depth` = token 边界偏移，同会话内可比。
+    fn uniform_history_victim(
+        &self,
+        session: u64,
+        protect: &[SnapKey],
+        tier: Option<Tier>,
+    ) -> Option<SnapKey> {
+        let mut hist: Vec<(SnapKey, usize, u64)> = self
+            .snaps
+            .iter()
+            .filter(|(k, e)| {
+                e.session == session
+                    && e.role == SnapRole::History
+                    && e.durability != SnapDurability::Transient
+                    && tier.map_or(true, |t| e.tier == t)
+                    && !protect.contains(k)
+            })
+            .map(|(k, e)| (*k, e.depth, e.last_use))
+            .collect();
+        if hist.len() < 3 {
+            return None;
+        }
+        hist.sort_unstable_by_key(|(_, depth, _)| *depth);
+        let mut best: Option<(u128, u128, u64, usize, SnapKey)> = None;
+        for i in 1..hist.len() - 1 {
+            let left = hist[i].1.saturating_sub(hist[i - 1].1) as u128;
+            let right = hist[i + 1].1.saturating_sub(hist[i].1) as u128;
+            let key = (left + right, left.max(right), hist[i].2, hist[i].1, hist[i].0);
+            let better = match best {
+                None => true,
+                // 和最小 = 最密集；平手取单侧最大 gap 较小者，再取更老 last_use。
+                Some((sum, max_side, last_use, depth, _)) => {
+                    key.0 < sum
+                        || (key.0 == sum
+                            && (key.1 < max_side
+                                || (key.1 == max_side
+                                    && (key.2 < last_use
+                                        || (key.2 == last_use && key.3 < depth)))))
+                }
+            };
+            if better {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, _, _, k)| k)
     }
 
     /// **只重分类，不搬内容**：布局重算后把同键条目从 Tail 降为 History
@@ -734,7 +854,17 @@ mod tests {
     }
 
     fn policy(cap: usize) -> SnapAdmitPolicy {
-        SnapAdmitPolicy { session_cap: cap }
+        SnapAdmitPolicy {
+            session_cap: cap,
+            session_device_cap: 0,
+        }
+    }
+
+    fn policy_device(cap: usize, device_cap: usize) -> SnapAdmitPolicy {
+        SnapAdmitPolicy {
+            session_cap: cap,
+            session_device_cap: device_cap,
+        }
     }
 
     /// 同键重拍：角色以最新布局为准（Tail → History 可降级）；
@@ -877,14 +1007,14 @@ mod tests {
         let new_tail = SnapKey::at_boundary(ChainHash::new(500));
         assert_eq!(
             s.admit_snap(9, new_tail, SnapDurability::Durable, p, &[]),
-            SnapAdmit::Replace(hist[0]),
-            "先替换最冷 History，不碰 Tail"
+            SnapAdmit::Replace(hist[1]),
+            "先替换局部最密的内部 History（300/301/302 的中间点），不碰 Tail"
         );
         let new_hist = SnapKey::at_boundary(ChainHash::new(501));
         assert_eq!(
             s.admit_snap(9, new_hist, SnapDurability::Durable, p, &[]),
-            SnapAdmit::Replace(hist[0]),
-            "新 History 也只替换最冷 History"
+            SnapAdmit::Replace(hist[1]),
+            "新 History 也只替换内部 History（端点保留）"
         );
 
         // History 空后：Tail 从最老（depth 小）开始，最新尾最后。
@@ -935,6 +1065,39 @@ mod tests {
     }
 
     /// 保护面（active turn / capture 目标）不能被选成 admission victim。
+    /// 单会话 GPU 上限：只在 GPU 内腾格，优先削 GPU History 的密集内部点；
+    /// 不碰宿主副本；全部 GPU victim 被保护时响亮 Skip。
+    #[test]
+    fn admit_respects_session_device_cap() {
+        let mut s = StateStore::new(1, 1024);
+        let a = put(&mut s, 23, 100, SnapRole::History);
+        let b = put(&mut s, 23, 200, SnapRole::History);
+        let c = put(&mut s, 23, 300, SnapRole::History);
+        // 宿主副本：GPU 上限满时绝不能被选为 victim。
+        let host = SnapKey::at_boundary(ChainHash::new(50));
+        s.register_snap_owned_role(
+            host,
+            1024,
+            Tier::Host,
+            SnapDurability::Durable,
+            23,
+            50,
+            SnapRole::History,
+        );
+        let p = policy_device(10, 2);
+        let new = SnapKey::at_boundary(ChainHash::new(400));
+        assert_eq!(
+            s.admit_snap(23, new, SnapDurability::Durable, p, &[]),
+            SnapAdmit::Replace(b),
+            "GPU 有 3 张、上限 2 ⇒ 削 GPU History 的密集内部点，不碰宿主"
+        );
+        assert_eq!(
+            s.admit_snap(23, new, SnapDurability::Durable, p, &[a, b, c]),
+            SnapAdmit::Skip(SnapSkip::SessionDeviceFull),
+            "GPU victim 全被保护 ⇒ 响亮 Skip"
+        );
+    }
+
     #[test]
     fn admit_never_picks_protected_victim() {
         let mut s = StateStore::new(1, 1024);

@@ -19,14 +19,20 @@ extern "C" __global__ void owl_rope_half_partial_f32(
     unsigned int p = (unsigned int)pos[t];
     const float* c = cos_t + (unsigned long long)p * half;
     const float* s = sin_t + (unsigned long long)p * half;
+    // 每对 (head, i) 只算一次；旧实现让 128 个线程各自跑完整 heads×half
+    // 循环并写同一地址，视觉塔 13 层因此白付 ~27ms。
+    for (unsigned int idx = threadIdx.x; idx < heads * half; idx += blockDim.x) {
+        const unsigned int h = idx / half;
+        const unsigned int i = idx % half;
+        const float* xs = x + ((unsigned long long)t * heads + h) * head_dim;
+        float* od = out + ((unsigned long long)t * heads + h) * head_dim;
+        float a = xs[i], b = xs[i + half];
+        od[i]        = a * c[i] - b * s[i];
+        od[i + half] = b * c[i] + a * s[i];
+    }
     for (unsigned int h = 0; h < heads; ++h) {
         const float* xs = x + ((unsigned long long)t * heads + h) * head_dim;
         float* od = out + ((unsigned long long)t * heads + h) * head_dim;
-        for (unsigned int i = 0; i < half; ++i) {
-            float a = xs[i], b = xs[i + half];
-            od[i]       = a * c[i] - b * s[i];
-            od[i + half] = b * c[i] + a * s[i];
-        }
         for (unsigned int d = 2 * half + threadIdx.x; d < head_dim; d += blockDim.x) {
             od[d] = xs[d];   // partial:旋转维之外直通
         }
@@ -46,15 +52,20 @@ extern "C" __global__ void owl_rope_half_partial_f16(
     unsigned int p = (unsigned int)pos[t];
     const __half* c = cos_t + (unsigned long long)p * half;
     const __half* s = sin_t + (unsigned long long)p * half;
+    // 每对 (head, i) 只算一次（旧实现 128 线程重复同一 heads×half 循环）。
+    for (unsigned int idx = threadIdx.x; idx < heads * half; idx += blockDim.x) {
+        const unsigned int h = idx / half;
+        const unsigned int i = idx % half;
+        const __half* xs = x + ((unsigned long long)t * heads + h) * head_dim;
+        __half* od = out + ((unsigned long long)t * heads + h) * head_dim;
+        float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
+        float cf = __half2float(c[i]), sf = __half2float(s[i]);
+        od[i]        = __float2half(a * cf - b * sf);
+        od[i + half] = __float2half(b * cf + a * sf);
+    }
     for (unsigned int h = 0; h < heads; ++h) {
         const __half* xs = x + ((unsigned long long)t * heads + h) * head_dim;
         __half* od = out + ((unsigned long long)t * heads + h) * head_dim;
-        for (unsigned int i = 0; i < half; ++i) {
-            float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
-            float cf = __half2float(c[i]), sf = __half2float(s[i]);
-            od[i]       = __float2half(a * cf - b * sf);
-            od[i + half] = __float2half(b * cf + a * sf);
-        }
         for (unsigned int d = 2 * half + threadIdx.x; d < head_dim; d += blockDim.x) {
             od[d] = xs[d];   // partial:旋转维之外直通
         }
@@ -78,14 +89,19 @@ extern "C" __global__ void owl_derope_half_partial_f32(
     unsigned int p = (unsigned int)pos[t];
     const float* c = cos_t + (unsigned long long)p * half;
     const float* s = sin_t + (unsigned long long)p * half;
+    // 每对 (head, i) 只算一次（与正向 rope 同修）。
+    for (unsigned int idx = threadIdx.x; idx < heads * half; idx += blockDim.x) {
+        const unsigned int h = idx / half;
+        const unsigned int i = idx % half;
+        const float* xs = x + ((unsigned long long)t * heads + h) * head_dim;
+        float* od = out + ((unsigned long long)t * heads + h) * head_dim;
+        float a = xs[i], b = xs[i + half];
+        od[i]        = a * c[i] + b * s[i];
+        od[i + half] = b * c[i] - a * s[i];
+    }
     for (unsigned int h = 0; h < heads; ++h) {
         const float* xs = x + ((unsigned long long)t * heads + h) * head_dim;
         float* od = out + ((unsigned long long)t * heads + h) * head_dim;
-        for (unsigned int i = 0; i < half; ++i) {
-            float a = xs[i], b = xs[i + half];
-            od[i]        = a * c[i] + b * s[i];
-            od[i + half] = b * c[i] - a * s[i];
-        }
         for (unsigned int d = 2 * half + threadIdx.x; d < head_dim; d += blockDim.x) {
             od[d] = xs[d];   // partial:旋转维之外直通
         }
@@ -103,15 +119,20 @@ extern "C" __global__ void owl_derope_half_partial_f16(
     unsigned int p = (unsigned int)pos[t];
     const __half* c = cos_t + (unsigned long long)p * half;
     const __half* s = sin_t + (unsigned long long)p * half;
+    // 每对 (head, i) 只算一次（与正向 rope 同修）。
+    for (unsigned int idx = threadIdx.x; idx < heads * half; idx += blockDim.x) {
+        const unsigned int h = idx / half;
+        const unsigned int i = idx % half;
+        const __half* xs = x + ((unsigned long long)t * heads + h) * head_dim;
+        __half* od = out + ((unsigned long long)t * heads + h) * head_dim;
+        float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
+        float cf = __half2float(c[i]), sf = __half2float(s[i]);
+        od[i]        = __float2half(a * cf + b * sf);
+        od[i + half] = __float2half(b * cf - a * sf);
+    }
     for (unsigned int h = 0; h < heads; ++h) {
         const __half* xs = x + ((unsigned long long)t * heads + h) * head_dim;
         __half* od = out + ((unsigned long long)t * heads + h) * head_dim;
-        for (unsigned int i = 0; i < half; ++i) {
-            float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
-            float cf = __half2float(c[i]), sf = __half2float(s[i]);
-            od[i]        = __float2half(a * cf + b * sf);
-            od[i + half] = __float2half(b * cf - a * sf);
-        }
         for (unsigned int d = 2 * half + threadIdx.x; d < head_dim; d += blockDim.x) {
             od[d] = xs[d];
         }
