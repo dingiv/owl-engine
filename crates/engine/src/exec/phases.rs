@@ -434,7 +434,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     pub(crate) async fn execute_begin(&mut self, mut b: BeginPlan) -> Result<()> {
         // schedule 里出账的死文件必须在任何盘上重挂/回灌之前删掉
         // （同名路径可能马上被复用；旧文件残留还会让盘账/物理对不上）。
-        self.disk.flush_unlinks().await;
+        self.disk.flush().await;
         // **上一 turn 的池缓存**(§23.9):turn 收尾之后才 free 的大额临时块
         // (`RELEASE_THRESHOLD=∞` 下不主动清就永远占着)在新 turn 起点一并回收。
         // 放在 begin 之前:此时设备已空闲,连同步一起做代价最小(ms 级)。
@@ -457,8 +457,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     "vlm-dbg",
                     "restore key={:?} tier={:?} owner={:?} reset_gdn={}",
                     k,
-                    self.bank.parts().rel.state_locate(k),
-                    self.bank.parts().rel.snap_session_info(k),
+                    self.bank.rel().state_locate(k),
+                    self.bank.rel().snap_session_info(k),
                     b.reset_gdn
                 ),
                 None => owl_shared::log_info!(
@@ -506,7 +506,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if let Some(ex) = b.image_exec.as_ref() {
             let mut released = 0usize;
             for h in &ex.release_chains {
-                if self.bank.parts_mut().rel.drop_chain(*h)? {
+                if self.bank.rel_mut().drop_chain(*h)? {
                     released += 1;
                 }
             }
@@ -527,8 +527,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let table = self
             .bank
-            .parts()
-            .sessions
+            .sessions()
             .session(b.session_id)?
             .block_table
             .clone();
@@ -719,24 +718,19 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             if self.pending_out.is_some() {
                 let page = self.dev.pool.geom.page.max(1);
                 let grow = chunk_ids.len().div_ceil(page).max(1);
-                if self.bank.parts().rel.leg_stats().slots_free < grow {
+                if self.bank.rel().leg_stats().slots_free < grow {
                     owl_shared::counter_inc!("select.rec.drain_for_slots");
                     self.drain_pending_out().await?;
                 }
             }
             let grant = self.grant_of_session(sid)?;
-            let bank = self.bank.parts_mut();
-            let s = bank
-                .sessions
-                .get_mut(sid)
-                .ok_or_else(|| ModelError::Msg("prefill 块表增长:会话账不在场".into()))?;
-            // **P0-4**：消费本 turn 的准入 Grant。
-            bank.rel.ensure_for_len(grant, &mut s.block_table, need)?;
+            // **P0-4**：消费本 turn 的准入 Grant（sessions+rel 的复合口在 Store）。
+            self.bank.ensure_for_len(sid, grant, need)?;
         }
         // ── 主机侧事实(唯一取值点;两 rank 共用)────────────────────────
         let (bt_chain, gdn_slot) = {
             let act = self.turns.active()?;
-            let s = self.bank.parts().sessions.session(act.session_id)?;
+            let s = self.bank.sessions().session(act.session_id)?;
             (s.block_table.clone(), act.gdn_slot)
         };
         // **KVMem 最终 query replay**:末 chunk 前拍 GDN 快照。最终召回
@@ -954,7 +948,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 pool.restore_replay_snap(graphs.session.face_mut(), gdn_slot)
                     .await?;
             }
-            let replay_bt = self.bank.parts().sessions.session(sid)?.block_table.clone();
+            let replay_bt = self.bank.sessions().session(sid)?.block_table.clone();
             let replay_past = self.past_view_of(base, chunk_ids.len())?;
             let mut replay_knobs = self.boot.cfg.knobs.clone();
             replay_knobs.select_decode = false;
@@ -1116,7 +1110,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             // 四件套:真值(与承载无关 —— 图内/窗外都读同一批槽)
             let page = self.dev.pool.geom.page;
             let bt_chain = {
-                let s = self.bank.parts().sessions.session(sid)?;
+                let s = self.bank.sessions().session(sid)?;
                 s.block_table.clone()
             };
             // ⚠️ **响亮拒(2026-10-19 审查)**:`.min(bt_chain.len())` 只防"链过长",
@@ -1206,7 +1200,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 设备半(每 rank 各自写)在 `decode_dev` 里;这里只算出表内容。
         let grow_bt =
             if grew && !self.sel.has_view() {
-                let s = self.bank.parts().sessions.get(sid).ok_or_else(|| {
+                let s = self.bank.sessions().get(sid).ok_or_else(|| {
                     ModelError::EngineInvariant {
                         what: format!("decode: 会话 {sid:#x} 不在账"),
                     }
@@ -1664,8 +1658,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         for r in &rows {
             tables.push(
                 self.bank
-                    .parts()
-                    .sessions
+                    .sessions()
                     .session(r.session_id)?
                     .block_table
                     .clone(),
@@ -2070,7 +2063,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         };
         let row_bytes = hkv * hd * esize;
         let blk = {
-            let s = self.bank.parts().sessions.session(sid)?;
+            let s = self.bank.sessions().session(sid)?;
             let p = (kv_slot as usize) / page;
             s.block_table.get(p).copied().unwrap_or(0)
         };

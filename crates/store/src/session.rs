@@ -278,7 +278,7 @@ impl AgentSession {
     }
 
     /// 账本重置(链面):只清 `tokens/positions/chain` 等账面；块表由
-    /// `SessionBank::reset_session_for_rebuild` / `reopen_session_chain`
+    /// `Store::reset_session_for_rebuild` / `reopen_session_chain`
     /// 在归还旧链后替换（本函数不碰设备表，避免账/链两处各清一半）。
     ///
     /// **不清 L1 资产**(`tail_snap` / `msg_snaps` / `msg_snap_keys`):
@@ -418,6 +418,80 @@ impl AgentSession {
             .unwrap_or(0);
         Ok(())
     }
+
+    /// **会话 LRU 选中后的尾删**（2026-11-27 用户裁决）。
+    ///
+    /// KV 过期必须是“先按 session LRU 选冷会话，再在**该会话内从链尾
+    /// 向内**删块”；删完剩下来的头前缀仍可复用。只有整条链都被删空时
+    /// 才由调用方 close 会话，避免留下无主垃圾。
+    ///
+    /// `keep_tokens` 必须页对齐；本函数只改**会话账**，树上的尾块由调用方
+    /// 先 `prune_branch` 掉。L1 快照/消息边界属于被删尾部 ⇒ 一并清空，
+    /// 下次按 KV 前缀重新拍（GDN 快照算法独立，不复用这里的规则）。
+    pub fn truncate_prefix(&mut self, keep_tokens: usize, page: usize) -> Result<()> {
+        if page == 0 || !keep_tokens.is_multiple_of(page) {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "truncate_prefix: keep_tokens {keep_tokens} 非页对齐(page={page}, session={})",
+                    self.id
+                ),
+            });
+        }
+        if keep_tokens > self.tokens.len() || keep_tokens > self.positions.len() {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "truncate_prefix: keep_tokens {keep_tokens} 超出账 len(tokens)={} len(pos)={}（session={}）",
+                    self.tokens.len(),
+                    self.positions.len(),
+                    self.id
+                ),
+            });
+        }
+        let keep_blocks = keep_tokens / page;
+        let tail = if keep_blocks == 0 {
+            None
+        } else {
+            self.block_hashes.get(keep_blocks - 1).copied()
+        };
+        self.tokens.truncate(keep_tokens);
+        self.positions.truncate(keep_tokens);
+        self.block_hashes.truncate(keep_blocks);
+        match tail {
+            Some(h) => self.chain.seed(keep_blocks, h),
+            None => self.chain.reset(),
+        }
+        self.prompt_boundary = self.prompt_boundary.min(keep_tokens);
+        self.img_spans.retain(|sp| sp.end <= keep_tokens);
+        self.pads.retain(|(_, hi)| *hi <= keep_tokens);
+        // 被砍掉的尾部边界不再可信；快照归属由 store 的 GDN 策略另行回收。
+        self.tail_snap = None;
+        self.tail_at = None;
+        self.msg_snaps.clear();
+        self.msg_snap_roles.clear();
+        self.msg_snap_keys.clear();
+        self.local_chain = false;
+        self.position_epoch = self.position_epoch.wrapping_add(1);
+        self.max_pos = self
+            .positions
+            .iter()
+            .flat_map(|p| p.iter())
+            .copied()
+            .max()
+            .unwrap_or(0);
+        Ok(())
+    }
+}
+
+impl AgentSession {
+    /// **本会话最后一个持久快照边界**（配对协调器用）。
+    pub fn persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
+        self.msg_snaps
+            .iter()
+            .zip(self.msg_snap_keys.iter())
+            .rev()
+            .find_map(|(at, key)| key.map(|k| (*at, k)))
+            .or_else(|| self.tail_at.zip(self.tail_snap))
+    }
 }
 
 /// **L1 快照键沿用**(纯;2026-11-12 二刀)。
@@ -493,6 +567,57 @@ impl SessionTable {
             .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
                 what: format!("会话账缺失(会话 {id} 不在账)"),
             })
+    }
+
+    /// **最近触达会话的逐块身份**（保护面；不持槽）。
+    ///
+    /// `release_turn_table` 保留 `block_hashes` 后，维护/准入的 housekeeping
+    /// 用它把“刚用过的大前缀”列为不可下沉，避免链级 offload 把整段前缀
+    /// 搬到 host、下一轮再整段回灌。
+    pub fn latest_block_hashes(&self) -> Vec<crate::ChainHash> {
+        self.sessions
+            .values()
+            .max_by_key(|s| s.last_use)
+            .map(|s| s.block_hashes.clone())
+            .unwrap_or_default()
+    }
+
+    /// **最近会话的尾锚点快照**（保护面；2026-11-27 244k 重启只命中 4k 的根因）。
+    ///
+    /// GDN 快照是独立算法；Tail 不是 pin，压力下会被逐。关停/空闲维护必须
+    /// 把当前会话的尾锚点列为保护，否则 KV 全在盘上也没有可组合的 GDN 边界。
+    pub fn latest_tail_snap(&self) -> Option<crate::SnapKey> {
+        self.sessions
+            .values()
+            .max_by_key(|s| s.last_use)
+            .and_then(|s| s.tail_snap)
+    }
+
+    /// **最近会话最后一个持久布局快照**（Tail/History 中最新一个非空键）。
+    ///
+    /// `tail_snap` 可能是生成段 `Transient`（不可落盘）；真正能支撑重启
+    /// 召回的是 `msg_snap_keys` 里最后一个 Durable 边界。保护/刷盘都要用它。
+    pub fn latest_persistent_snap(&self) -> Option<crate::SnapKey> {
+        self.sessions
+            .values()
+            .max_by_key(|s| s.last_use)
+            .and_then(|s| s.msg_snap_keys.iter().rev().find_map(|k| *k))
+    }
+
+    /// **最近会话最后一个持久快照的 (token offset, key)**。
+    ///
+    /// 关停刷盘用：KV 只能刷到这张快照的边界；超出部分的 KV 没有 GDN
+    /// 状态可组合，刷了也是不可复用的垃圾。
+    pub fn latest_persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
+        self.sessions
+            .values()
+            .max_by_key(|s| s.last_use)
+            .and_then(|s| s.persistent_snap_at())
+    }
+
+    /// 指定会话的最后一个持久快照 `(token offset, key)`。
+    pub fn persistent_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
+        self.sessions.get(&id)?.persistent_snap_at()
     }
 
     /// 同上(可变)。
@@ -702,7 +827,7 @@ impl SessionTable {
 }
 
 // ===========================================================================
-// SessionBank(2026-10-14 拆分自 running.rs:RunningEngine 万能结构体
+// Store(2026-10-14 拆分自 running.rs:RunningEngine 万能结构体
 // 按状态域拆解 —— 本节收编**会话账 + 双块账房**及其复合操作)
 // ===========================================================================
 
@@ -742,7 +867,7 @@ pub struct BankPlan {
 /// **S3b(2026-10-17)**:target 链从裸 `BlockLeg` 升为 **`Rel` 门面**
 /// (块腿 + 状态账 + 预算 + 准入账;设计卷 §23.1)—— engine 经门面走,
 /// 准入判决也从这里出。MTP 链仍为裸腿(独立页池,裁决④推后 S5)。
-pub struct SessionBank {
+pub struct Store {
     /// 会话账(GDN 格分配/LRU 逐出/前缀守卫)
     sessions: SessionTable,
     /// target 链门面(块腿 = `rel.leg`;预算/准入账同屋)
@@ -753,57 +878,159 @@ pub struct SessionBank {
     mtp_ring: bool,
 }
 
-/// `SessionBank` 的一次性 split-borrow 视图。
-///
-/// **为什么不是逐字段访问器**：`sessions` 与 `rel` 的复合操作需要同时可变
-/// 借用两个不相交字段；`&mut self` 方法会整借 bank，调用点会退化成把
-/// 一个字段临时 `take` 出来或再引入一套旁路。这里一次性拆开四个字段，
-/// 借用关系在类型上显式可见，调用点不能再绕过 bank 的复合语义口。
-///
-/// 单字段只读路径用 [`SessionBank::parts`]；需要写任一分量时用
-/// [`SessionBank::parts_mut`]，并把绑定限制在真正需要同时访问的作用域内。
-pub struct SessionBankParts<'a> {
-    /// 会话账。
-    pub sessions: &'a mut SessionTable,
-    /// target 链门面。
-    pub rel: &'a mut Rel,
-    /// MTP 链块腿。
-    pub leg_mtp: &'a mut BlockLeg,
-    /// MTP 环模式（标量快照，拆借后仍可读）。
-    pub mtp_ring: bool,
-}
-
-/// `SessionBank` 的只读 split-borrow 视图（供诊断/查询路径使用）。
-pub struct SessionBankRef<'a> {
-    /// 会话账。
-    pub sessions: &'a SessionTable,
-    /// target 链门面。
-    pub rel: &'a Rel,
-    /// MTP 链块腿。
-    pub leg_mtp: &'a BlockLeg,
-    /// MTP 环模式。
-    pub mtp_ring: bool,
-}
-
-impl SessionBank {
-    /// 只读拆借（四个分量一次借出；不暴露字段本身）。
-    pub fn parts(&self) -> SessionBankRef<'_> {
-        SessionBankRef {
-            sessions: &self.sessions,
-            rel: &self.rel,
-            leg_mtp: &self.leg_mtp,
-            mtp_ring: self.mtp_ring,
-        }
+impl Store {
+    /// 只读：会话账。
+    pub fn sessions(&self) -> &SessionTable {
+        &self.sessions
+    }
+    /// 只读：KV/GDN 关系门面。
+    pub fn rel(&self) -> &Rel {
+        &self.rel
+    }
+    /// 只读：MTP 块腿。
+    pub fn leg_mtp(&self) -> &BlockLeg {
+        &self.leg_mtp
+    }
+    /// 可变：会话账。
+    pub fn sessions_mut(&mut self) -> &mut SessionTable {
+        &mut self.sessions
+    }
+    /// 可变：KV/GDN 关系门面。
+    pub fn rel_mut(&mut self) -> &mut Rel {
+        &mut self.rel
+    }
+    /// 可变：MTP 块腿。
+    pub fn leg_mtp_mut(&mut self) -> &mut BlockLeg {
+        &mut self.leg_mtp
     }
 
-    /// 可变拆借（sessions/rel/leg_mtp 三路不相交）。
-    pub fn parts_mut(&mut self) -> SessionBankParts<'_> {
-        SessionBankParts {
-            sessions: &mut self.sessions,
-            rel: &mut self.rel,
-            leg_mtp: &mut self.leg_mtp,
-            mtp_ring: self.mtp_ring,
+    /// **发布会话链到共享树**（sessions + rel 复合口）。
+    /// 位置账与 token 账不齐 = 拒绝发布（返回 None），由调用方决定日志。
+    pub fn publish_session_chain(
+        &mut self,
+        session: u64,
+        tags: &[crate::BlockTag],
+    ) -> Result<Option<crate::kv::CacheUpdate>> {
+        let Some(s) = self.sessions.get(session) else {
+            return Ok(None);
+        };
+        if s.positions.len() != s.tokens.len() {
+            return Ok(None);
         }
+        let up = self
+            .rel
+            .register_chain_owned_tagged(&s.tokens, &s.block_table, session, tags)?;
+        Ok(Some(up))
+    }
+
+    /// **会话 + Rel 的受控 split-borrow**（引擎复杂前缀/删除逻辑的迁移口）。
+    pub fn with_session_rel<T>(
+        &mut self,
+        sid: u64,
+        f: impl FnOnce(&mut AgentSession, &mut Rel) -> Result<T>,
+    ) -> Result<T> {
+        let s = self.sessions.session_mut(sid)?;
+        f(s, &mut self.rel)
+    }
+
+    /// **会话 + Rel + MTP 腿的受控 split-borrow**（三段同时可变）。
+    pub fn with_session_rel_mtp<T>(
+        &mut self,
+        sid: u64,
+        f: impl FnOnce(&mut AgentSession, &mut Rel, &mut BlockLeg, bool) -> Result<T>,
+    ) -> Result<T> {
+        let s = self.sessions.session_mut(sid)?;
+        f(s, &mut self.rel, &mut self.leg_mtp, self.mtp_ring)
+    }
+
+    /// **会话 + MTP 腿的受控 split-borrow**。
+    pub fn with_session_mtp<T>(
+        &mut self,
+        sid: u64,
+        f: impl FnOnce(&mut AgentSession, &mut BlockLeg, bool) -> Result<T>,
+    ) -> Result<T> {
+        let s = self.sessions.session_mut(sid)?;
+        f(s, &mut self.leg_mtp, self.mtp_ring)
+    }
+
+    /// **用会话自己的 token 账 + 调用方给的块指纹做前缀命中**。
+    pub fn match_session_prefix_tagged(
+        &mut self,
+        sid: u64,
+        tags: &[crate::BlockTag],
+    ) -> Result<(crate::ChainHit, crate::RecallHit)> {
+        let s = self.sessions.get(sid).ok_or_else(|| {
+            owl_iface::contract::ModelError::EngineInvariant {
+                what: format!("match_session_prefix_tagged: 会话 {sid} 不在账"),
+            }
+        })?;
+        self.rel
+            .match_prefix_tagged(&s.tokens, tags)
+            .map_err(Into::into)
+    }
+
+    /// **准入 dry-run**（store 唯一产地；engine 不拆 `rel`）。
+    pub fn plan_admission(
+        &self,
+        turn: u64,
+        floor: crate::TurnFloor,
+        ctx_tokens: usize,
+        reserved_slots: usize,
+        alloc_slots: usize,
+    ) -> crate::AdmissionPlan {
+        self.rel
+            .plan_admission(turn, floor, ctx_tokens, reserved_slots, alloc_slots)
+    }
+
+    /// **准入提交**：只收 engine 实际完成的地板/槽数。
+    pub fn commit_admission(
+        &mut self,
+        turn: u64,
+        floor_bytes: usize,
+        reserved_slots: usize,
+        alloc_slots: usize,
+    ) -> crate::StoreResult<crate::AdmissionApplied> {
+        self.rel
+            .commit_admission(turn, floor_bytes, reserved_slots, alloc_slots)
+    }
+
+    /// **turn 终局归还**（Grant + 准入账 + GDN 行一次收口）。
+    pub fn finish_turn(&mut self, turn: u64) -> crate::StoreResult<crate::TurnRelease> {
+        self.rel.finish_turn(turn)
+    }
+
+    /// **准入快照票**：为 active turn 预留一条快照槽（复合账口）。
+    pub fn reserve_snap_for_turn(&mut self, turn: u64) -> Result<()> {
+        let grant = self.rel.reserve_snap(turn)?;
+        let bytes = self.rel.snap_file_bytes();
+        self.rel.consume_capacity(grant.id, 1, bytes)?;
+        Ok(())
+    }
+
+    /// **消费本 turn 的 Grant 增长会话块表**（sessions + rel 同屋借用）。
+    /// 返回增长后的块表长度。
+    pub fn ensure_for_len(
+        &mut self,
+        sid: u64,
+        grant: crate::ReservationId,
+        target: usize,
+    ) -> Result<usize> {
+        let s = self.sessions.session_mut(sid)?;
+        self.rel.ensure_for_len(grant, &mut s.block_table, target)?;
+        Ok(s.block_table.len())
+    }
+
+    /// **MTP 腿增长**（sessions + leg_mtp 同屋借用）。
+    pub fn ensure_mtp_for_len(&mut self, sid: u64, cover: usize) -> Result<Vec<u32>> {
+        let s = self.sessions.session_mut(sid)?;
+        self.leg_mtp.ensure_for_len(&mut s.mtp_block_table, cover)?;
+        Ok(s.mtp_block_table.clone())
+    }
+
+    /// 写入 MTP ring 映射表。
+    pub fn set_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
+        self.sessions.session_mut(sid)?.mtp_block_table = table;
+        Ok(())
     }
 
     /// MTP 是否走物理环（不领 `leg_mtp` 页）。
@@ -1022,7 +1249,9 @@ impl SessionBank {
         let mut table = Vec::new();
         if let Some(s) = self.sessions.get_mut(session_id) {
             table = std::mem::take(&mut s.block_table);
-            s.block_hashes.clear();
+            // `block_hashes` 保留到下一次复用：它不持有设备槽，但给
+            // `pool_housekeeping` 一个“最近会话前缀”保护面，避免为腾出
+            // 几十页就把整条 160k 前缀链下沉到 host（下一轮再回灌）。
             s.chain.reset();
             s.local_chain = false;
         }
@@ -1054,7 +1283,12 @@ impl SessionBank {
     pub fn reset_session_for_rebuild(&mut self, id: u64) -> Result<()> {
         self.release_session_chains(id)?;
         let old = self.sessions.take(id)?;
-        self.sessions.put(old.rebase())
+        self.sessions.put(old.rebase())?;
+        // 旧 KV 链已归零 ⇒ 旧 GDN 快照不能继续挂在本会话名下（否则新一轮
+        // 会带着旧边界的“孤儿快照”进入布局）。内容不在这里删，降级为
+        // 无主 History 由 GDN 自己的策略回收。
+        self.detach_session_snaps(id);
+        Ok(())
     }
 
     /// **前缀命中后的链重开**：旧账清执行态（保留 L1），写入本次复用的
@@ -1199,7 +1433,7 @@ mod bank_tests {
     }
 
     /// 测试用装配:布局 = 单片段(只跑账,不跑搬运)
-    fn bank_of(p: BankPlan) -> SessionBank {
+    fn bank_of(p: BankPlan) -> Store {
         let target = PoolLayout {
             class: BlockClass::KvPage,
             epoch: 0,
@@ -1234,7 +1468,7 @@ mod bank_tests {
             host_bytes: inputs.host_bytes,
             disk_bytes: inputs.disk_bytes,
         });
-        SessionBank::new(p, inputs, policy, target, mtp, cell).expect("装配块腿")
+        Store::new(p, inputs, policy, target, mtp, cell).expect("装配块腿")
     }
 
     /// **release_turn_table 不得清历史**：turn 末释放设备表后，guard 仍能

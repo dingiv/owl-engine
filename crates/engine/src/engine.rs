@@ -1421,10 +1421,10 @@ pub(crate) fn into_running<D: DeviceClient>(
     let host_bytes = cfg.knobs.ram_pool_size << 20;
     // **S2:状态腿三层化**(§25.2)—— 注册快照池布局(快照 = 「槽 × 片」),
     // 并把 store 的状态腿宿主层挂上(KV 腿宿主分片之外的部分)。
-    // 放在 `SessionBank::new` 之前:布局进 store 后 `Rel` 才知道快照的
+    // 放在 `Store::new` 之前:布局进 store 后 `Rel` 才知道快照的
     // 单条字节(宿主层的块粒度)。
     let mut bank = {
-        let mut b = crate::session::SessionBank::new(
+        let mut b = crate::session::Store::new(
             crate::session::BankPlan {
                 nb: dev.pool.geom.nb,
                 page: dev.pool.geom.page,
@@ -1450,20 +1450,18 @@ pub(crate) fn into_running<D: DeviceClient>(
         // **TP:peer 平面布局**(2026-10-20 双卡 KVMem)。两 rank 的池句柄 id
         // 是两套 ⇒ 每个平面必须用**自己那套** `PieceSpec` 组片(靠偏移平移不行)。
         if let Some(pr) = peer.as_ref() {
-            b.parts_mut().rel.attach_pool_peer(pr.pool.pool_layout(0))?;
+            b.rel_mut().attach_pool_peer(pr.pool.pool_layout(0))?;
         }
         // **B-4 驱逐策略装配**(boot 一次;缺省 LRU ⇒ 与历史逐字一致)
-        b.parts_mut()
-            .rel
+        b.rel_mut()
             .set_evict_policy(cfg.knobs.evict_policy.build());
         // 整枝塌缩(2026-10-23):宿主/磁盘**装不下整链**时允许一张票丢整段
-        b.parts_mut()
-            .rel
+        b.rel_mut()
             .set_bulk_drop_when_tier_full(cfg.knobs.bulk_drop_when_tier_full);
-        owl_shared::log_info!("store", "驱逐策略 = {}", b.parts().rel.evict_policy_name());
+        owl_shared::log_info!("store", "驱逐策略 = {}", b.rel().evict_policy_name());
         if cfg.knobs.index_probe {
             // B 轴索引几何:层 = 全注意力层数,头 = KV 头数,dim = head_dim
-            b.parts_mut().rel.attach_index(
+            b.rel_mut().attach_index(
                 dev.pool.geom.dims.hd,
                 dev.pool.kvs().len(),
                 dev.pool.geom.dims.hkv,
@@ -1474,17 +1472,15 @@ pub(crate) fn into_running<D: DeviceClient>(
                 dev.pool.geom.dims.hd,
                 dev.pool.kvs().len(),
                 dev.pool.geom.dims.hkv,
-                b.parts().rel.index().map(|i| i.block_bytes()).unwrap_or(0)
+                b.rel().index().map(|i| i.block_bytes()).unwrap_or(0)
             );
         }
         if dev.pool.geom.paged && dev.pool.snap_capacity() > 0 {
             let epoch = b
-                .parts_mut()
-                .rel
+                .rel_mut()
                 .attach_snap_layout(dev.pool.snap_pool_layout(0))?;
             if let Some(pr) = peer.as_ref() {
-                b.parts_mut()
-                    .rel
+                b.rel_mut()
                     .attach_snap_layout_peer(pr.pool.snap_pool_layout(0))?;
             }
             owl_shared::log_info!(
@@ -1492,14 +1488,14 @@ pub(crate) fn into_running<D: DeviceClient>(
                 "状态腿三层化:快照 {} 槽 × {}B/条(布局 epoch {epoch})· 共享宿主总池 {:.1}MiB",
                 dev.pool.snap_capacity(),
                 dev.pool.snap_bytes(),
-                b.parts().rel.snap_host_budget() as f64 / 1048576.0
+                b.rel().snap_host_budget() as f64 / 1048576.0
             );
             // **宿主落脚块预热**：把匿名零页落实，避免 prefill 槽满时在
             // TTFT 关键路径上首次缺页（159 MiB 冷写可放大到秒级）。
             let prewarm = cfg.knobs.snap_host_prewarm;
             if prewarm > 0 {
-                let per = b.parts().rel.snap_file_bytes();
-                match b.parts_mut().rel.prewarm_snap_host(prewarm) {
+                let per = b.rel().snap_file_bytes();
+                match b.rel_mut().prewarm_snap_host(prewarm) {
                     Ok(made) => {
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("store.snap.host_prewarm", made as u64, file!(), line!());
@@ -1531,7 +1527,7 @@ pub(crate) fn into_running<D: DeviceClient>(
             // `snap_bytes × world`,TP2 就是两倍。总池装不下一条 = 快照永远
             // 落不了盘(仍可落宿主/设备)，必须响亮告知。
             if dev.pool.geom.paged && dev.pool.snap_capacity() > 0 {
-                let per_file = dev.pool.snap_bytes().saturating_mul(b.parts().rel.world());
+                let per_file = dev.pool.snap_bytes().saturating_mul(b.rel().world());
                 let cap = dev.pool.snap_capacity();
                 let fit = per_file.max(1);
                 let n_fit = disk_total / fit;
@@ -1543,7 +1539,7 @@ pub(crate) fn into_running<D: DeviceClient>(
                         cfg.knobs.disk_pool_size,
                         per_file,
                         dev.pool.snap_bytes(),
-                        b.parts().rel.world(),
+                        b.rel().world(),
                         need_mb.max(1)
                     );
                 } else if n_fit < cap {
@@ -1555,7 +1551,7 @@ pub(crate) fn into_running<D: DeviceClient>(
                         cap,
                         per_file >> 20,
                         dev.pool.snap_bytes(),
-                        b.parts().rel.world(),
+                        b.rel().world(),
                         need_mb.max(1)
                     );
                 } else {
@@ -1567,7 +1563,7 @@ pub(crate) fn into_running<D: DeviceClient>(
                         cap,
                         per_file >> 20,
                         dev.pool.snap_bytes(),
-                        b.parts().rel.world()
+                        b.rel().world()
                     );
                 }
             }
@@ -1582,7 +1578,7 @@ pub(crate) fn into_running<D: DeviceClient>(
             } else {
                 cfg.knobs.disk_pool_dir.clone()
             };
-            let attach = b.parts_mut().rel.attach_disk(disk_root.clone())?;
+            let attach = b.rel_mut().attach_disk(disk_root.clone())?;
             // **S6.1:按盘上链索引重建树**(跨重启复用的真身)。
             //
             // 顺序:①内容入账(`adopt_disk`)②索引解码(每条链 ≈32 KB,同步读一次)
@@ -1595,7 +1591,7 @@ pub(crate) fn into_running<D: DeviceClient>(
             let (n_kv, n_snap) = (kv_entries.len(), snap_entries.len());
             // boot 档:**不按预算裁**(预算交给索引重建之后的带保护集对账,
             // 否则按扫描序裁会砍掉链根 ⇒ 整链重建不出来)
-            let (ra, rb) = b.parts_mut().rel.adopt_disk_boot(kv_entries, snap_entries);
+            let (ra, rb) = b.rel_mut().adopt_disk_boot(kv_entries, snap_entries);
             owl_shared::log_info!(
                     "store",
                     "磁盘层:总池 {}MiB(KV 与快照共享)· 目录 {} · 回填内容 KV {}/{} 快照 {}/{} 条 · 隔离 {}+{} 条(内容惰性读回)",
@@ -1631,22 +1627,21 @@ pub(crate) fn into_running<D: DeviceClient>(
                     }
                 }
             }
-            let rep = b.parts_mut().rel.adopt_disk_chains(&idxs)?;
+            let rep = b.rel_mut().adopt_disk_chains(&idxs)?;
             // **树容量对账**(2026-11-01 P1 收尾):adopt 之后树里到底留了几条、上限多少。
             // 少了 = `cache_cap` 把链根裁掉(树只能从根连续匹配 ⇒ 复用面归零),
             // 这是"盘上 3072 块却只匹到 184"这类问题的第一现场。
             owl_shared::log_info!(
                 "store",
                 "树对账:adopt 后 entries={} cap={}(设备池 {} 槽 × 份额 + 宿主槽)",
-                b.parts().rel.tree_len(),
-                b.parts().rel.tree_cap(),
-                b.parts().rel.slots_total(),
+                b.rel().tree_len(),
+                b.rel().tree_cap(),
+                b.rel().slots_total(),
             );
             {
                 let kept: std::collections::HashSet<_> = rep.kept.iter().copied().collect();
                 let orphans: Vec<owl_store::ChainHash> = b
-                    .parts()
-                    .rel
+                    .rel()
                     .kv_disk_resident_keys()
                     .into_iter()
                     .filter(|k| !kept.contains(k))
@@ -1662,7 +1657,7 @@ pub(crate) fn into_running<D: DeviceClient>(
                     // 想主动清就删目录(运维动作),引擎不代劳。
                     let paths: Vec<std::path::PathBuf> = orphans
                         .iter()
-                        .filter_map(|k| b.parts().rel.kv_disk_path_of(*k).map(|p| p.to_path_buf()))
+                        .filter_map(|k| b.rel().kv_disk_path_of(*k).map(|p| p.to_path_buf()))
                         .collect();
                     let _ = &paths; // 只报不删(见上)
                     owl_shared::log_warn!(
@@ -1705,18 +1700,17 @@ pub(crate) fn into_running<D: DeviceClient>(
                  快照 物理 {:.0} MiB / 账上 {:.0} MiB / 共享总池 {} MiB \
                  (超配额不在此删;下次写盘腾位时按 LRU + 未入账先清)",
                 kv_p as f64 / 1048576.0,
-                b.parts().rel.disk_used_bytes() as f64 / 1048576.0,
+                b.rel().disk_used_bytes() as f64 / 1048576.0,
                 (cfg.knobs.disk_pool_size << 20) >> 20,
                 snap_p as f64 / 1048576.0,
-                b.parts().rel.snap_disk_used_bytes() as f64 / 1048576.0,
+                b.rel().snap_disk_used_bytes() as f64 / 1048576.0,
                 cfg.knobs.disk_pool_size,
             );
         }
         b
     };
     // **V0/V1:计划与准入账交叉校验**（plan 投影必须与 Rel::open 的入参逐字一致）。
-    bank.parts_mut()
-        .rel
+    bank.rel_mut()
         .attach_memory_plan(memory_plan.clone())?;
 
     // **前缀无感删除的 boot 门**(2026-10-23;2026-10-26 只保留 leave-gap):
@@ -1831,7 +1825,7 @@ pub(crate) fn into_running<D: DeviceClient>(
         cfg.knobs.snap_session_device_cap
     );
 
-    let disk = crate::mem::disk_runtime::DiskRuntime::new();
+    let disk = crate::mem::disk_runtime::PendingUnlinks::new();
     let boot = crate::running::BootCtx {
         probes: cfg.knobs.probes,
         tok: tokenizer,

@@ -63,8 +63,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let Some(key) = new_keys[i] else { continue };
             if self
                 .bank
-                .parts_mut()
-                .rel
+                .rel_mut()
                 .reclassify_snap(key, layout.roles[i])
             {
                 reclassified += 1;
@@ -88,7 +87,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let mut dropped = 0usize;
         for key in drop_keys {
-            if self.bank.parts().rel.state_locate(key).is_none() {
+            if self.bank.rel().state_locate(key).is_none() {
                 continue;
             }
             self.drop_snap_asset_for_admit(key)?;
@@ -161,7 +160,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 条目只可能来自启动半态，收掉它是幂等且安全的（在册 turn 不被动）；
         // 恒开 = 任何没被本函数归属到的半态都能自愈，而不是等下一次巧合同形。
         let live: Vec<u64> = self.turns.active.iter().map(|a| a.id).collect();
-        match self.bank.parts_mut().rel.finish_orphan_turns(&live) {
+        match self.bank.rel_mut().finish_orphan_turns(&live) {
             Ok(reps) if !reps.is_empty() => {
                 for (t, r) in reps {
                     owl_shared::log_warn!(
@@ -323,8 +322,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let page = self.dev.pool.geom.page.max(1);
         let at = self
             .bank
-            .parts()
-            .sessions
+            .sessions()
             .get(sid)
             .map(|s| s.chain.blocks() * page)
             .unwrap_or(0);
@@ -417,7 +415,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             return Ok(());
         }
         let generated = act.fed.saturating_sub(act.prompt_ids.len());
-        let s = self.bank.parts_mut().sessions.session_mut(act.session_id)?;
+        let s = self.bank.sessions_mut().session_mut(act.session_id)?;
         s.tokens.clear();
         s.tokens.extend_from_slice(&act.prompt_ids[..written]);
         // 内容身份的参考边界 = 已写入的 prompt 段（中断时 generation 尚未落账）
@@ -481,7 +479,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         self.turns.admission.note_finished(turn_id);
         // **store 单一围栏**：Grant + 准入账 + GDN 行一次归还（幂等）。
         // 不在这里逐项手还 —— 三本账同源，拆开就必然有半态（2026-11-06 真机）。
-        match self.bank.parts_mut().rel.finish_turn(turn_id) {
+        match self.bank.finish_turn(turn_id) {
             Ok(r) => {
                 if r.admission || r.grants > 0 || r.row.is_some() {
                     owl_shared::log_debug!(
@@ -515,8 +513,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let page = self.dev.pool.geom.page.max(1);
                 let at = self
                     .bank
-                    .parts()
-                    .sessions
+                    .sessions()
                     .get(sid)
                     .map(|s| s.chain.blocks() * page)
                     .unwrap_or(0);
@@ -620,7 +617,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 结构性消失(2026-10-10 生命周期收口;原手动 spec_drafts_host 清)
         // 会话账落地(S1 收口):KV 此刻 = prompt 全量 + 生成段;GDN 状态
         // 跨 turn 连续。临时会话终了即焚(表不随 turn 数无界增长)
-        if let Some(s) = self.bank.parts_mut().sessions.get_mut(act.session_id) {
+        if let Some(s) = self.bank.sessions_mut().get_mut(act.session_id) {
             s.commit_turn(&act.prompt_ids, &act.out, &act.positions)?;
             // **图像段账写回**(前缀无感删除;2026-10-23):与 `tokens` 同一次
             // 收口 —— 两处各写一份 = 下一轮删除识别拿错坐标。

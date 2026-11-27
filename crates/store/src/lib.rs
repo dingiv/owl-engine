@@ -104,7 +104,7 @@ pub use pressure::{PressurePolicy, PressureSignals};
 pub use rel::{
     AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
     KvCheckpointPlan, KvConfig, OpenLoan, Protected, RecallHit, RecallMode, Rel, SnapEvictPreview,
-    StoreReport,
+    StoreReport, TurnRelease,
 };
 pub use reservations::{Grant, GrantReport, ReservationId, ReservationKind, ReservationLedger};
 pub use select::{
@@ -113,6 +113,7 @@ pub use select::{
     MeanKEntry, MeanKIndex, PosAction, PosFrame, QueryFace, ScoreMode, ScoreTuning, SelectBudget,
     ViewPlan,
 };
+pub use session::{AgentSession, SessionAssets, SessionTable, Store};
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
 pub use state::{SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapRole, SnapSkip, StateStore};
 pub use tier::{

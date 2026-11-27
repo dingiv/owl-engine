@@ -398,7 +398,7 @@ impl Rel {
         &self.admission
     }
 
-    /// 活跃 turn 在飞账（可变；仅限 `SessionBank` 的复合账口）。
+    /// 活跃 turn 在飞账（可变；仅限 `Store` 的复合账口）。
     pub fn admission_mut(&mut self) -> &mut Admission {
         &mut self.admission
     }

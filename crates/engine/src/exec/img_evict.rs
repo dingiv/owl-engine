@@ -23,7 +23,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if ops.is_empty() {
             return Ok(());
         }
-        if !self.bank.parts().rel.snap_disk_enabled() {
+        if !self.bank.rel().snap_disk_enabled() {
             return Err(ModelError::EngineInvariant {
                 what: format!("盘层快照收尾:未接盘层却有 {} 张票", ops.len()),
             });
@@ -38,7 +38,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     // `身份未登记:盘层重挂 ... 不在账`。old 已不在账但 new
                     // 已在账/已在盘 = 已落，跳过（不是丢票）。
                     let (old_state, new_state, disk_old, disk_new) = {
-                        let rel = self.bank.parts().rel;
+                        let rel = self.bank.rel();
                         (
                             rel.state_locate(*old),
                             rel.state_locate(*new),
@@ -65,12 +65,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         );
                         continue;
                     }
-                    let (from, to) = self.bank.parts().rel.plan_rekey_snap_disk(*old, *new)?;
+                    let (from, to) = self.bank.rel().plan_rekey_snap_disk(*old, *new)?;
                     match crate::disk_io::rename_block(from, to).await {
                         Ok(()) => {
                             self.bank
-                                .parts_mut()
-                                .rel
+                                .rel_mut()
                                 .commit_rekey_snap_disk(*old, *new)?;
                             rekeyed += 1;
                         }

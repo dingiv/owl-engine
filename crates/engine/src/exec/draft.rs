@@ -29,30 +29,20 @@ pub(crate) struct PendingPropose {
 /// `bt[p/page] * page + p%page` 取 slot，所以写核/读核不需要第二套
 /// 地址语义。ring 档不再调用 `ensure_for_len`，也不向 leg_mtp 归还。
 fn mtp_table_for_session(
-    bank: &mut crate::session::SessionBank,
+    bank: &mut crate::session::Store,
     ring: Option<MtpRingPlan>,
     page: usize,
     sid: u64,
     cover: usize,
 ) -> Result<Vec<u32>> {
-    let parts = bank.parts_mut();
-    let s = parts
-        .sessions
-        .get_mut(sid)
-        .ok_or_else(|| ModelError::EngineInvariant {
-            what: format!("MTP 链页表: 会话 {sid:#x} 不在账"),
-        })?;
     if let Some(ring) = ring {
         let pages = cover.div_ceil(page.max(1));
         let table = ring.table(pages);
-        s.mtp_block_table = table.clone();
+        bank.set_mtp_table(sid, table.clone())?;
         Ok(table)
     } else {
         // MTP 腿 cache=Off ⇒ 纯分配；长度由 generation_target 配对覆盖。
-        parts
-            .leg_mtp
-            .ensure_for_len(&mut s.mtp_block_table, cover)?;
-        Ok(s.mtp_block_table.clone())
+        bank.ensure_mtp_for_len(sid, cover)
     }
 }
 
@@ -129,13 +119,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (sid, grew) = {
             let act = self.turns.active()?;
             let (sid, grant) = (act.session_id, act.grant);
-            let bank = self.bank.parts_mut();
-            let s = bank.sessions.session_mut(sid)?;
-            let before = s.block_table.len();
+            let before = self.bank.sessions().session(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
-            bank.rel
-                .ensure_for_len(grant, &mut s.block_table, fp + block)?;
-            (sid, s.block_table.len() != before)
+            let len = self.bank.ensure_for_len(sid, grant, fp + block)?;
+            (sid, len != before)
         };
         if grew {
             self.write_bt(sid).await?;
@@ -471,7 +458,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let bt = self.dev.pool.bt_leaf_flat();
         let (_bt_chain, _) = {
             let act = self.turns.active()?;
-            let s = self.bank.parts().sessions.session(act.session_id)?;
+            let s = self.bank.sessions().session(act.session_id)?;
             // GDN 行 = turn 域资源(§28)
             (s.block_table.clone(), act.gdn_slot)
         };
@@ -484,20 +471,17 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (sid, grew) = {
             let act = self.turns.active()?;
             let (sid, grant) = (act.session_id, act.grant);
-            let bank = self.bank.parts_mut();
-            let s = bank.sessions.session_mut(sid)?;
-            let before = s.block_table.len();
+            let before = self.bank.sessions().session(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
-            bank.rel
-                .ensure_for_len(grant, &mut s.block_table, pos + block)?;
-            (sid, s.block_table.len() != before)
+            let len = self.bank.ensure_for_len(sid, grant, pos + block)?;
+            (sid, len != before)
         };
         if grew {
             self.write_bt(sid).await?;
         }
         let (bt_chain, _) = {
             let act = self.turns.active()?;
-            let s = self.bank.parts().sessions.session(act.session_id)?;
+            let s = self.bank.sessions().session(act.session_id)?;
             // GDN 行 = turn 域资源(§28)
             (s.block_table.clone(), act.gdn_slot)
         };
@@ -1843,8 +1827,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let act = self.turns.active()?;
             let s = self
                 .bank
-                .parts()
-                .sessions
+                .sessions()
                 .get(act.session_id)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("verify_forward: 会话 {:#x} 不在账", act.session_id),
@@ -1942,7 +1925,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     // ====================================================================
 }
 
-use crate::session::SessionBank;
+use crate::session::Store;
 
 impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// **DFlash2 encode 的延迟上限**（token；2026-11-13）。
@@ -2128,7 +2111,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
 
     pub(crate) async fn prefill_extend(
         &mut self,
-        bank: &mut SessionBank,
+        bank: &mut Store,
         sid: u64,
         hid: &Bytes,
         t_rows: usize,

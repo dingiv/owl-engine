@@ -2,7 +2,7 @@
 use super::*;
 use crate::engine::EngineKnobs;
 use crate::running::StepProbes;
-use crate::session::SessionBank;
+use crate::session::Store;
 use crate::spec_runtime::DraftHead as _;
 use owl_iface::contract::ModelError;
 
@@ -286,7 +286,7 @@ pub(crate) struct ChunkHost<'a> {
     pub(crate) positions: &'a [[i32; 3]],
     pub(crate) gdn_slot: usize,
     /// host 账房(草稿臂;peer 路 None)
-    pub(crate) bank: Option<&'a mut SessionBank>,
+    pub(crate) bank: Option<&'a mut Store>,
     /// **B 轴运行态**(host 单份;peer 路 None —— 覆盖率探针只在主 rank 采集)。
     /// 探针要的 `(prof, cov)` 通过 `analysis_pair()` 一次借出。
     pub(crate) sel: Option<&'a mut crate::select::SelectRuntime>,
@@ -301,7 +301,7 @@ pub(crate) struct ChunkHost<'a> {
 
 impl ChunkHost<'_> {
     /// 草稿臂取账房(peer 镜像路无 ⇒ 响亮拒 —— TP v1 本就拒 depth > 0)
-    fn bank_mut(&mut self) -> Result<&mut SessionBank> {
+    fn bank_mut(&mut self) -> Result<&mut Store> {
         self.bank
             .as_deref_mut()
             .ok_or_else(|| ModelError::Msg("草稿臂需要 host 账房(peer 镜像路不支持草稿)".into()))

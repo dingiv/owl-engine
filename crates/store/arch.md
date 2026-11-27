@@ -52,7 +52,7 @@ Rel   = 关系层门面(S3b 已接线):双腿关联 / 准入 / 搬运计划;组�
 
 ## 谁在用(2026-10-17,S3-3 全刀之后;交互契约全文见设计卷 §10、钩子 §14、需求驱动 §17)
 
-`owl-engine` 的 `SessionBank` 持 target 链 `Rel` + MTP 块腿(`BlockLeg`);`KvStore` 是 `Rel` 内部件。
+`owl-engine` 的 `Store` 持 target 链 `Rel` + MTP 块腿(`BlockLeg`);`KvStore` 是 `Rel` 内部件。
 engine 侧原来的 `blocks.rs` / `prefix_cache.rs` **已整文件删除**(§9.5)。
 
 已经通的:
@@ -149,22 +149,23 @@ Rel::commit_admission(实际 floor/槽数)          // Grant + admission + GDN �
     新增存储能力一律先给 store 加方法；禁止在 engine 侧重新拼内部账或直接替换组合件。
     2026-11-16 第一刀已落:engine 的 `spill_kv` / `spill_snap` / `fill_kv` /
     `fill_kv_window` / `fill_snap` / `write_chain_index` / `ensure_host_resident`
-    已抽到 `engine::mem::disk_runtime::DiskRuntime`(无本地配额副本，接收 `&mut Rel`)；
+    已抽到 `engine::mem::disk_runtime` 的无状态自由函数(接收 `&mut Rel`；唯一跨调用状态 = `PendingUnlinks`)；
     store 继续只出计划/记账。盘层淘汰已接 session 感知：
     `Rel::kv_disk_plan_evict_sessions` / `snap_disk_plan_evict_sessions`
     先避开活跃 session，不够才回落到活跃面；`StoreReport.disk_sessions` 给出
     逐 session 的盘上 KV/快照账。三级级联（GPU → Host → Disk → Drop）的候选
     出序也统一带会话档：`order_candidates`（KV/状态）与 `order_snap_victims`
     （快照）都是“冷会话先、会话内再按角色（Transient → History → Tail）与 LRU/LRFU”。
-    2026-11-16 第二刀已落:`SessionBank` 的 `sessions`/`rel`/`leg_mtp`/`mtp_ring`
-    已私有化；engine 统一走 `SessionBank::parts()` / `parts_mut()` split-borrow
-    或 `reset_session_for_rebuild` / `reopen_session_chain` 这类复合语义口。
+    2026-11-16 第二刀已落:`Store` 的 `sessions`/`rel`/`leg_mtp`/`mtp_ring`
+    已私有化；2026-11-27 再收口：`parts()`/`parts_mut()` 已删除（353 处归零），
+    engine 走 `Store::with_session_rel*` 受控闭包、
+    `plan_admission`/`commit_admission`/`finish_turn` 等复合语义口。
     `AgentSession::rebase` / `reopen_chain` 都是消费式（销毁旧账 → 新账放回），
     `reset` 已收为私有。
     2026-11-16 第三刀：报告面拆 `disk_blocks`（`KvStats`/`LegStats`），
     `Rel::report`/`leg_stats` 从 DiskTier 扣除盘上-only；checkpoint 的 store
     侧计划收为 `Rel::plan_checkpoint_kv`（连续前缀 + 真实 carrier + 配额），
     engine 只执行 D2H/宿主 clone/spill；写盘循环再收进
-    `DiskRuntime::{spill_host_blocks,spill_device_table}`；死代码
+    `disk_runtime::{spill_host_blocks,spill_device_table}`；死代码
     `checkpoint_tail_snap` 已删。运行期盘满 = 内容留宿主，下一拍压力决定 Drop
     （指标 `store.disk.*_full`）。下一步：配置段收口。
