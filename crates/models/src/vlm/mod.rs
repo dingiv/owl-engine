@@ -48,8 +48,95 @@ use crate::TensorOps;
 /// 引擎只消费这个契约。
 #[derive(Clone, Debug, PartialEq)]
 pub struct VlmImage {
-    pub pixel_values: Vec<f32>,
+    pub pixel_values: Pixels,
     pub grid: GridThw,
+}
+
+/// 预处理像素的**廉价可克隆**容器（`Arc<Vec<f32>>`）。
+///
+/// GUI agent 每轮请求都会把历史截图逐字节重发；服务面按 data URL 缓存
+/// `VlmImage`，但 `VlmImage::clone()` 仍会复制 20MiB 级像素（4 张图实测
+/// ~33ms 进 TTFT）。改成 Arc 后 clone 只加引用计数，数据只读共享。
+/// `Deref<Target=[f32]>` 保住既有 `&pixel_values` / `.len()` / 切片用法。
+#[derive(Clone, Debug)]
+pub struct Pixels {
+    values: Arc<Vec<f32>>,
+    hash: Arc<std::sync::OnceLock<(u64, u64)>>,
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl Pixels {
+    pub fn new(values: Vec<f32>) -> Self {
+        Self {
+            values: Arc::new(values),
+            hash: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        self.values.as_slice()
+    }
+
+    /// 双 64 位内容指纹（逐 `f32.to_bits()`；首次调用算，之后随图复用）。
+    ///
+    /// 服务面每轮都会对**全部历史图**做删除识别/塔缓存查键；4 张 1280×704
+    /// 图 = 86MiB 像素，逐轮重算会把 ~36ms 塞进 handler。像素不可变 ⇒
+    /// 结果用 `Arc<OnceLock>` 跨 clone 缓存（新图仍只算一次，~9ms）。
+    pub fn content_hash(&self) -> (u64, u64) {
+        *self.hash.get_or_init(|| {
+            let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+            let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+            for &v in self.values.iter() {
+                let bits = v.to_bits() as u64;
+                h1 = (h1 ^ bits).wrapping_mul(0x0000_0100_0000_01b3);
+                h2 ^= bits
+                    .wrapping_add(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(h2 << 6)
+                    .wrapping_add(h2 >> 2);
+            }
+            (h1, h2)
+        })
+    }
+}
+
+impl std::ops::Deref for Pixels {
+    type Target = [f32];
+
+    fn deref(&self) -> &Self::Target {
+        self.values.as_slice()
+    }
+}
+
+impl AsRef<[f32]> for Pixels {
+    fn as_ref(&self) -> &[f32] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<f32>> for Pixels {
+    fn from(values: Vec<f32>) -> Self {
+        Self::new(values)
+    }
+}
+
+impl FromIterator<f32> for Pixels {
+    fn from_iter<I: IntoIterator<Item = f32>>(iter: I) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
+
+impl<'a> IntoIterator for &'a Pixels {
+    type Item = &'a f32;
+    type IntoIter = std::slice::Iter<'a, f32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
 }
 
 /// VLM 超参(`config.json` 单源;文本 + 塔 + 占位 token 三族)
@@ -294,6 +381,7 @@ impl VlmCfg {
 }
 
 /// VLM 一步的 host 表(一次 `build` 出齐;`prefill` 原样消费)
+#[derive(Clone)]
 pub struct VlmInputs {
     /// 位置表 [L, 1] f32 = arange(L)(m-RoPE 表按行号直取)
     pub pos: TensorOps,

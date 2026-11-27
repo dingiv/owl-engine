@@ -29,8 +29,12 @@ const VLM_MERGED_CACHE_CAP_BYTES: usize = 256 << 20;
 pub(crate) struct VlmPrepared {
     /// 位置号/行号/ m-RoPE 表(host 副本 + 设备张量;chunk 切片用)
     pub(crate) ins: VlmInputs,
-    /// 塔输出 `merged [N,D]` 的设备叶块(所有权 = turn;叶子只借 id)
+    /// 塔输出 `merged [N,D]` 的设备叶块(所有权 = turn;叶子只借 id)。
+    /// **只含本轮需要的新图**，行号是紧凑的；`chunk_tables` 的全局行号
+    /// 必须经 `merged_row_map` 映射后才可索引。
     pub(crate) merged: Option<(Bytes, Vec<u64>, TensorOps)>,
+    /// 全图行号 → 紧凑 merged 行号；`-1` = 该图已被前缀覆盖、未拼入。
+    pub(crate) merged_row_map: Option<Vec<i32>>,
 }
 
 /// 一张图的缓存键(内容 + 形状)。
@@ -47,16 +51,7 @@ pub(crate) struct VlmImageKey {
 
 impl VlmImageKey {
     pub(crate) fn of(image: &VlmImage) -> Self {
-        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
-        let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-        for &v in &image.pixel_values {
-            let bits = v.to_bits() as u64;
-            h1 = (h1 ^ bits).wrapping_mul(0x0000_0100_0000_01b3);
-            h2 ^= bits
-                .wrapping_add(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add(h2 << 6)
-                .wrapping_add(h2 >> 2);
-        }
+        let (h1, h2) = image.pixel_values.content_hash();
         Self {
             h1,
             h2,
@@ -119,11 +114,11 @@ impl VlmMergedCache {
         self.used_bytes
     }
 
-    /// 命中:把条目移到 LRU 尾部,返回 `(leaf, rows)`。
-    pub(crate) fn get(&mut self, key: VlmImageKey) -> Option<(TensorOps, usize)> {
+    /// 命中:把条目移到 LRU 尾部,返回 `(leaf, block, rows)`。
+    pub(crate) fn get(&mut self, key: VlmImageKey) -> Option<(TensorOps, Bytes, usize)> {
         let pos = self.entries.iter().position(|e| e.key == key)?;
         let e = self.entries.remove(pos);
-        let out = (e.leaf.clone(), e.rows);
+        let out = (e.leaf.clone(), e.block.clone(), e.rows);
         self.entries.push(e);
         self.hits += 1;
         Some(out)
