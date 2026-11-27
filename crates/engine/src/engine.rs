@@ -2603,6 +2603,66 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
     Ok((dims, env, fi_quant, spec))
 }
 
+/// **开池前的图 slab 上界**（MiB）——与 `GraphFleet::assemble` 的图族计数同源。
+///
+/// 图 slab 是**长期持有**的捕获缓冲（每图一份），而 KV 池在捕获**之前**就开
+/// ⇒ 旧实现只在捕获后看余量：好档靠运气，坏档「起得来、首请求 OOM」。这里把
+/// **确定的图族计数**扣进 `vram_activation_reserve`（上界：捕获失败只会多留，
+/// 不会少留）；捕获后的 `free ≥ 256MiB` 门仍作为兜底。
+///
+/// 计数（每 rank；DFlash2 的 select 仅 rank0，这里按两 rank 取上界）：
+/// - session 1；
+/// - 每 depth：verify 1 + fold 1 + fold_ring(1 + verify_ring) + verify_ring；
+///   仅 MTP 另有 propose(depth+1)；
+/// - 主 depth 的 M2：verify_ring = max_batch−1；批 verify/fold_batch 各按
+///   「捕获宽 {2, max}」计数；
+/// - DFlash2：propose + select = 2 × max_batch；
+/// - 合批 decode 1（max_batch>1）。
+///
+/// 单图档 = 64MiB（`capture_slab_mb = 0`/None 的兜底）；批 verify 图固定 128MiB
+/// （`plan_verify` 的 `batch_mode` 显式档）。
+fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRuntime) -> u64 {
+    if cfg.knobs.no_graph {
+        return 2; // 无捕获：只剩 session/warmup 的极小余量
+    }
+    let slots = cfg.knobs.max_batch.max(1);
+    let mut n = 1usize; // session
+    let mut batch_verify = 0usize;
+    if spec.depth > 0 {
+        for d in spec.depth_candidates() {
+            let rings = if d == spec.depth && crate::state::M2_BATCH_VERIFY && slots > 1 {
+                slots - 1
+            } else {
+                0
+            };
+            n += 1; // verify
+            n += 1; // fold（单图覆盖全部 rows）
+            n += 1 + rings; // fold_ring（slot 0..=rings 各一张）
+            n += rings; // verify_ring
+            if spec.mode == SpecMode::Mtp {
+                n += d + 1; // propose 族
+            }
+        }
+        if crate::state::M2_BATCH_VERIFY && slots > 1 {
+            let n_widths = if slots > 2 { 2 } else { 1 };
+            n += 2 * n_widths; // 批 verify + 直折 fold_batch
+            batch_verify = n_widths;
+        }
+    }
+    if spec.mode == SpecMode::DFlash2 {
+        n += 2 * slots; // propose + select（select 只 rank0；取两 rank 上界）
+    }
+    if slots > 1 {
+        n += 1; // 合批 decode
+    }
+    let unit = match cfg.knobs.cuda.capture_slab_mb {
+        Some(mb) if mb > 0 => mb as u64,
+        _ => 64,
+    };
+    let n_plain = n.saturating_sub(batch_verify) as u64;
+    n_plain * unit + batch_verify as u64 * 128
+}
+
 /// **PoolPlan 构造**(S6a):把配置/spec/几何折成池的分配需求。
 // 结构性豁免(2026-11-02 clippy 清理):派发/契约 ABI:参数表就是调用面,拆结构体会把每个调用点变成二次装箱
 #[allow(clippy::too_many_arguments)]
@@ -2621,6 +2681,15 @@ fn boot_pool_plan(
     // (None/0 = 自动;>0 = 小池门)。
     let pool_auto = cfg.knobs.pool_tokens.is_none_or(|n| n == 0);
     let pool_tokens = cfg.knobs.pool_tokens.filter(|n| *n > 0).unwrap_or(s);
+    // **图 slab 开池前扣除**（2026-11-27）：图族计数上界 × 单图档；旧实现只在
+    // 捕获后看 free ⇒ 过卖档能起但首请求 OOM。并入 reserve（warmup/碎片同池）。
+    let planned_graph_mb = planned_graph_slab_mb(cfg, spec);
+    owl_shared::log_info!(
+        "boot",
+        "开池前图 slab 预留:{}MiB（图族计数上界；capture_slab_mb={:?}）",
+        planned_graph_mb,
+        cfg.knobs.cuda.capture_slab_mb
+    );
     let plan = crate::state::PoolPlan {
         seq_tokens: s,
         pool_tokens,
@@ -2665,7 +2734,11 @@ fn boot_pool_plan(
         max_batch: cfg.knobs.max_batch,
         snap_device_slots: cfg.knobs.snap_device_slots,
         vram_budget: cfg.knobs.vram_budget,
-        vram_activation_reserve: cfg.knobs.vram_activation_reserve,
+        // 图 slab 预留并入单值预留（warmup/碎片/图长期持有同池）。
+        vram_activation_reserve: cfg
+            .knobs
+            .vram_activation_reserve
+            .saturating_add(planned_graph_mb),
         // prefill 瞬态 = 代码派生;旧档显式值仅作兼容覆盖。
         // prefill 瞬态 = 代码派生(不配置):chunk × 11/32 + 192。
         prefill_transient_mb: crate::state::prefill_transient_mb(cfg.prefill_chunk),
