@@ -1313,11 +1313,13 @@ impl<D: DeviceClient> GraphFleet<D> {
                     shape: vec![batch, vocab],
                     dtype: dims.dtype,
                 },
-                // Concat 核固定 8 槽(verify 图同款)⇒ token 输出恒 [8,1];
-                // 执行器只取前 batch 行(batch ≤ 8 由配置门保证)
+                // **`rows` 行 = 本图批宽**(2026-11-27 修正):逐行 argmax 合一发
+                // 只产出 `batch` 个元素;旧声明 `[8,1]` 是 Concat-8 槽时代的遗留
+                // ⇒ `eval_current` 的"归约 N 元素 ≠ 声明 8"让本图**从未捕获成功**
+                // (只打 WARN 回 eager,降级裸 decode 因此逐会话串行)。
                 OutputSlot {
                     name: "token".into(),
-                    shape: vec![8, 1],
+                    shape: vec![batch, 1],
                     dtype: Dtype::F32,
                 },
             ],
