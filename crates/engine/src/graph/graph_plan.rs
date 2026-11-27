@@ -98,6 +98,58 @@ impl InputSlot {
     }
 }
 
+/// **输出槽的行布局契约**（2026-11-27，§执行模型重构 S2）。
+///
+/// 批图的行组收割必须知道「行组在槽里占哪一段」；旧实现让调用方按
+/// `ti·rows·row_bytes` 手推，`cand` 的块主序（值块 ‖ 索引块）因此被当行主序
+/// 切错（M2 采样 P0）。布局是**声明面事实**，不是拷贝点的猜测。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RowLayout {
+    /// `[total_rows, row_width]` 行主序。
+    #[default]
+    Rows,
+    /// `[blocks][total_rows][block_width]` 块主序（如 `cand` = 值块 ‖ 索引块）。
+    BlockMajor { blocks: usize },
+}
+
+/// **行组字节区间的纯函数**（S2；`output_row_ranges` 的唯一算术源）。
+///
+/// `elems` = 输出槽声明元素数；`esz` = 元素字节；`total_rows` = 本图总行数。
+/// `Rows` ⇒ 一段；`BlockMajor { blocks }` ⇒ 每块一段。
+pub(crate) fn row_ranges_of(
+    layout: RowLayout,
+    elems: usize,
+    esz: usize,
+    lo: usize,
+    rows: usize,
+    total_rows: usize,
+) -> crate::Result<Vec<(usize, usize)>> {
+    if elems == 0 || esz == 0 || total_rows == 0 || rows == 0 || lo + rows > total_rows {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "行组非法:elems={elems} esz={esz} lo={lo} rows={rows} total_rows={total_rows}"
+            ),
+        });
+    }
+    let blocks = match layout {
+        RowLayout::Rows => 1,
+        RowLayout::BlockMajor { blocks } => blocks.max(1),
+    };
+    if !elems.is_multiple_of(total_rows * blocks) {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "元素数 {elems} 不被 {total_rows}×{blocks} 整除（布局契约不符）"
+            ),
+        });
+    }
+    let row_elems = elems / (total_rows * blocks);
+    let row_bytes = row_elems * esz;
+    let block_stride = total_rows * row_bytes;
+    Ok((0..blocks)
+        .map(|b| (b * block_stride + lo * row_bytes, rows * row_bytes))
+        .collect())
+}
+
 /// 输出槽:闭包登记的声明树,解释器归约后按名收割
 #[derive(Clone, Debug)]
 pub struct OutputSlot {
@@ -106,6 +158,8 @@ pub struct OutputSlot {
     pub shape: Vec<usize>,
     /// 收割 dtype(f16 基线:logits f16;read_output_f32 按此解码)
     pub dtype: Dtype,
+    /// 行布局契约（批图行组切片用；默认行主序）
+    pub layout: RowLayout,
 }
 
 impl OutputSlot {
@@ -114,6 +168,7 @@ impl OutputSlot {
             name: name.to_string(),
             shape: shape.to_vec(),
             dtype: Dtype::F32,
+            layout: RowLayout::Rows,
         }
     }
 
@@ -123,7 +178,14 @@ impl OutputSlot {
             name: name.to_string(),
             shape: shape.to_vec(),
             dtype: Dtype::F16,
+            layout: RowLayout::Rows,
         }
+    }
+
+    /// 标记块主序（`blocks` 个块，每块 `total_rows` 行）。
+    pub fn block_major(mut self, blocks: usize) -> Self {
+        self.layout = RowLayout::BlockMajor { blocks };
+        self
     }
 }
 
@@ -266,6 +328,7 @@ pub struct GraphPlan<D: DeviceClient> {
     inputs: Vec<InSlotDev>,
     out_specs: HashMap<String, usize>, // name → 元素数
     out_dt: HashMap<String, Dtype>,    // name → 收割 dtype(F5 logits f16)
+    out_layout: HashMap<String, RowLayout>, // name → 行布局契约(S2)
     last: HashMap<String, OutVal>,
     mode: Mode,
     #[allow(clippy::type_complexity)] // 捕获闭包(crate 内部契约)
@@ -352,6 +415,11 @@ impl<D: DeviceClient> GraphPlan<D> {
                 .outputs
                 .iter()
                 .map(|o| (o.name.clone(), o.dtype))
+                .collect(),
+            out_layout: desc
+                .outputs
+                .iter()
+                .map(|o| (o.name.clone(), o.layout))
                 .collect(),
             last: HashMap::new(),
             mode: Mode::Eager,
@@ -553,6 +621,42 @@ impl<D: DeviceClient> GraphPlan<D> {
     /// 输出声明 dtype。
     pub fn output_dtype(&self, name: &str) -> Option<Dtype> {
         self.out_dt.get(name).copied()
+    }
+
+    /// 输出行布局契约。
+    pub fn output_layout(&self, name: &str) -> Option<RowLayout> {
+        self.out_layout.get(name).copied()
+    }
+
+    /// **行组 `[lo, hi)` 在输出槽里的字节区间**（S2 的唯一出口）。
+    ///
+    /// - `total_rows` = 本图声明的总行数（批宽 × 每 turn 行数）；
+    /// - `Rows` ⇒ 一段 `(lo·row_bytes, rows·row_bytes)`；
+    /// - `BlockMajor { blocks }` ⇒ 每块一段（块内仍是行主序）。
+    ///
+    /// 调用方**禁止**再手推 `ti·rows·row_bytes`：布局是声明面事实，
+    /// 块主序（`cand`）按行主序切会跨块（2026-11-27 M2 采样 P0）。
+    pub fn output_row_ranges(
+        &self,
+        name: &str,
+        lo: usize,
+        rows: usize,
+        total_rows: usize,
+    ) -> Result<Vec<(usize, usize)>> {
+        let elems = self.output_elems(name).ok_or_else(|| ModelError::EngineInvariant {
+            what: format!("输出槽 {name} 无声明元素数（行组切片）"),
+        })?;
+        let dtype = self.output_dtype(name).ok_or_else(|| ModelError::EngineInvariant {
+            what: format!("输出槽 {name} 无声明 dtype（行组切片）"),
+        })?;
+        let layout = self.output_layout(name).unwrap_or_default();
+        row_ranges_of(layout, elems, dtype.size_bytes(), lo, rows, total_rows)
+            .map_err(|e| match e {
+                ModelError::EngineInvariant { what } => ModelError::EngineInvariant {
+                    what: format!("输出槽 {name}: {what}"),
+                },
+                other => other,
+            })
     }
 
     /// **交还 eager 档的瞬态输出**(2026-10-28)。
@@ -1396,5 +1500,39 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod row_layout_tests {
+    use super::*;
+
+    /// 行主序：行组 = 一段连续字节。
+    #[test]
+    fn rows_layout_selects_row_group() {
+        let r = row_ranges_of(RowLayout::Rows, 16 * 100, 2, 8, 8, 16).expect("ranges");
+        assert_eq!(r, vec![(8 * 100 * 2, 8 * 100 * 2)]);
+    }
+
+    /// 块主序（`cand` = 值块 ‖ 索引块）：行组 = **每块一段**，不是连续一段。
+    /// 回归 2026-11-27 M2 采样 P0（按行主序切会跨块）。
+    #[test]
+    fn block_major_layout_selects_per_block_ranges() {
+        // cand: 2 块 × 16 行 × 4 元素 × 4B = 512B
+        let r = row_ranges_of(RowLayout::BlockMajor { blocks: 2 }, 2 * 16 * 4, 4, 8, 8, 16)
+            .expect("ranges");
+        let row = 4 * 4; // 16B
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], (0 * 16 * row + 8 * row, 8 * row));
+        assert_eq!(r[1], (1 * 16 * row + 8 * row, 8 * row));
+        // 两段之和 = 本行组的全部元素（16 行组 × 2 块 × 4 × 4B）
+        assert_eq!(r.iter().map(|(_, l)| l).sum::<usize>(), 8 * row * 2);
+    }
+
+    #[test]
+    fn row_ranges_reject_bad_inputs() {
+        assert!(row_ranges_of(RowLayout::Rows, 100, 2, 1, 2, 2).is_err(), "越界");
+        assert!(row_ranges_of(RowLayout::Rows, 0, 2, 0, 1, 2).is_err(), "空槽");
+        assert!(row_ranges_of(RowLayout::Rows, 11, 2, 0, 1, 2).is_err(), "不整除");
     }
 }

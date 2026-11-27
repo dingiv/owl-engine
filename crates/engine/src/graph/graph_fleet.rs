@@ -21,7 +21,7 @@ use owl_models::ops::PlanNode; // `TensorOps::op()`(槽叶 → 块 id)
 use owl_models::tensor::TensorOps;
 
 use crate::engine::EngineKnobs;
-use crate::graph_plan::{GraphPlan, GraphPlanDesc, InputSlot, OutputSlot, PlanCtx, PlanOutcome};
+use crate::graph_plan::{GraphPlan, GraphPlanDesc, InputSlot, OutputSlot, PlanCtx, PlanOutcome, RowLayout};
 use crate::sampler::{REP_HISTORY_SENTINEL, REP_HISTORY_WINDOW};
 use crate::spec_runtime::DraftHead as _;
 use crate::spec_runtime::SpecRuntime;
@@ -1272,19 +1272,22 @@ impl<D: DeviceClient> GraphFleet<D> {
                         name: "logits".into(),
                         shape: vec![1, vocab],
                         dtype: dims.dtype,
-                    },
+                        layout: RowLayout::Rows,
+                },
                     OutputSlot {
                         name: "token".into(),
                         shape: vec![1],
                         dtype: Dtype::F32,
-                    },
+                        layout: RowLayout::Rows,
+                },
                 ];
                 if cand_on {
                     o.push(OutputSlot {
                         name: "cand".into(),
                         shape: vec![64],
                         dtype: Dtype::F32,
-                    });
+                        layout: RowLayout::BlockMajor { blocks: 2 },
+                });
                 }
                 if decode_taps {
                     for i in 0..5 {
@@ -1292,6 +1295,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                             name: format!("tap{i}"),
                             shape: vec![1, dims.hidden],
                             dtype: dims.dtype,
+                            layout: RowLayout::Rows,
                         });
                     }
                 }
@@ -1394,6 +1398,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     name: "logits".into(),
                     shape: vec![batch, vocab],
                     dtype: dims.dtype,
+                    layout: RowLayout::Rows,
                 },
                 // **`rows` 行 = 本图批宽**(2026-11-27 修正):逐行 argmax 合一发
                 // 只产出 `batch` 个元素;旧声明 `[8,1]` 是 Concat-8 槽时代的遗留
@@ -1403,6 +1408,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     name: "token".into(),
                     shape: vec![batch, 1],
                     dtype: Dtype::F32,
+                    layout: RowLayout::Rows,
                 },
             ],
             capture: true,
@@ -1568,12 +1574,14 @@ impl<D: DeviceClient> GraphFleet<D> {
                 name: "tok".into(),
                 shape: vec![rows, 1],
                 dtype: Dtype::F32,
-            },
+                layout: RowLayout::Rows,
+                },
             OutputSlot {
                 name: "hid".into(),
                 shape: vec![rows, dims.hidden],
                 dtype: dims.dtype,
-            },
+                layout: RowLayout::Rows,
+                },
             // A11(2026-10-14):per-row logits 出槽 —— 投机轮的**采样接受**
             // 需要各行目标分布(原先只有 argmax ⇒ spec 臂不采样 =
             // 请求温度失效;A7/A8 根因,见 agent 专项 §7.11)。
@@ -1582,7 +1590,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                 name: "logits".into(),
                 shape: vec![rows, model_v.logits_vocab()],
                 dtype: Dtype::F16,
-            },
+                layout: RowLayout::Rows,
+                },
         ];
         // **词表切面**(2026-10-26):只有 `logits_vocab < vocab` 才需要
         // "两半表合并"的分布式通路(tokv / cand)。未切档(单卡 / 关
@@ -1598,7 +1607,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                 name: "tokv".into(),
                 shape: vec![rows, 2],
                 dtype: Dtype::F32,
-            });
+                layout: RowLayout::Rows,
+                });
         }
         // **候选槽**(2026-10-26;2026-10-31 扩到单卡见 session 图注释):
         // 词表切档恒捕获;单卡只在采样档捕获(单卡 greedy 付那 50µs 没意义)。
@@ -1608,7 +1618,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                 name: "cand".into(),
                 shape: vec![2 * rows * 32],
                 dtype: Dtype::F32,
-            });
+                layout: RowLayout::BlockMajor { blocks: 2 },
+                });
         }
         // DFlash2 target taps(E5-DF2;层输出残差流,sglang capture 同语义)
         // —— DFlash2 模式的主路径(子路径二分开关已于 2026-10-27 退役)
@@ -1620,6 +1631,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     name: format!("tap{i}"),
                     shape: vec![rows, dims.hidden],
                     dtype: dims.dtype,
+                    layout: RowLayout::Rows,
                 });
             }
         }
@@ -1639,6 +1651,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 name: format!("r{i}"),
                 shape,
                 dtype: dims.dtype,
+                layout: RowLayout::Rows,
             });
         }
         let desc = GraphPlanDesc {
@@ -2006,6 +2019,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     name: format!("f{i}"),
                     shape,
                     dtype: Dtype::F16,
+                    layout: RowLayout::Rows,
                 });
             }
             let Some(fface) = extra_faces.pop() else {
@@ -2181,33 +2195,39 @@ impl<D: DeviceClient> GraphFleet<D> {
                             name: "sel_proj".into(),
                             shape: vec![depth, sel_rank],
                             dtype: d2g.dtype(),
-                        });
+                            layout: RowLayout::Rows,
+                });
                     }
                     o.push(OutputSlot {
                         name: "e0".into(),
                         shape: vec![1],
                         dtype: Dtype::BF16,
-                    });
+                        layout: RowLayout::Rows,
+                });
                     o.push(OutputSlot {
                         name: "e1".into(),
                         shape: vec![1],
                         dtype: Dtype::BF16,
-                    });
+                        layout: RowLayout::Rows,
+                });
                     o.push(OutputSlot {
                         name: "e2".into(),
                         shape: vec![1],
                         dtype: Dtype::BF16,
-                    });
+                        layout: RowLayout::Rows,
+                });
                     o.push(OutputSlot {
                         name: "e3".into(),
                         shape: vec![1],
                         dtype: Dtype::BF16,
-                    });
+                        layout: RowLayout::Rows,
+                });
                     o.push(OutputSlot {
                         name: "e4".into(),
                         shape: vec![1],
                         dtype: Dtype::BF16,
-                    });
+                        layout: RowLayout::Rows,
+                });
                     o
                 },
                 capture: !knobs.no_graph,
@@ -2396,14 +2416,16 @@ impl<D: DeviceClient> GraphFleet<D> {
                         name: "sel".into(),
                         shape: vec![rows * (k * k + 1)],
                         dtype: Dtype::F32,
-                    },
+                        layout: RowLayout::Rows,
+                },
                     // 合并后的 值‖id 两半（全表域）：`[probes] dflash_walk` 消融臂
                     // 的 host 重走格读面（conditional 臂不读，零回归）。
                     OutputSlot {
                         name: "mcand".into(),
                         shape: vec![2 * rows * k],
                         dtype: Dtype::F32,
-                    },
+                        layout: RowLayout::Rows,
+                },
                 ],
                 capture: !knobs.no_graph,
                 slab_fixed: fixed_slab_mb(knobs).is_some(),
@@ -2551,7 +2573,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                         name: "drafts".into(),
                         shape: vec![spec_depth, 1],
                         dtype: Dtype::F32,
-                    }],
+                        layout: RowLayout::Rows,
+                }],
                     capture: !knobs.no_graph,
                     slab_fixed: fixed_slab_mb(knobs).is_some(),
                     slab_mb: fixed_slab_mb(knobs),

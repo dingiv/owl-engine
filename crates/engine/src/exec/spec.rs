@@ -1767,41 +1767,35 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     else {
                         continue;
                     };
-                    let src_elems = bg.output_elems(name).ok_or_else(|| {
-                        ModelError::EngineInvariant {
-                            what: format!("batch verify 输出 {name} 无声明元素数"),
-                        }
-                    })?;
-                    let dst_elems = vg.output_elems(name).ok_or_else(|| {
-                        ModelError::EngineInvariant {
-                            what: format!("单 verify 输出 {name} 无声明元素数"),
-                        }
-                    })?;
-                    if src_elems % total_rows != 0 || dst_elems % rows_per != 0 {
+                    // **行组布局契约**（S2）：区间由声明面给出，禁止手推
+                    // `ti·rows·row_bytes`（cand 块主序会跨块）。
+                    let src_ranges = bg.output_row_ranges(name, ti * rows_per, rows_per, total_rows)?;
+                    let dst_ranges = vg.output_row_ranges(name, 0, rows_per, rows_per)?;
+                    if src_ranges.len() != dst_ranges.len() {
                         return Err(ModelError::EngineInvariant {
                             what: format!(
-                                "batch verify 输出 {name} 行宽不整除:src {src_elems} / {total_rows}, dst {dst_elems} / {rows_per}"
+                                "batch verify 输出 {name} 布局不一致:src {} 段 / dst {} 段",
+                                src_ranges.len(),
+                                dst_ranges.len()
                             ),
                         });
                     }
-                    let src_row_elems = src_elems / total_rows;
-                    let dst_row_elems = dst_elems / rows_per;
-                    if src_row_elems != dst_row_elems {
-                        return Err(ModelError::EngineInvariant {
-                            what: format!(
-                                "batch verify 输出 {name} 行宽不一致:src {src_row_elems} dst {dst_row_elems}"
-                            ),
-                        });
+                    for ((so, sl), (do_, dl)) in src_ranges.iter().zip(dst_ranges.iter()) {
+                        if sl != dl {
+                            return Err(ModelError::EngineInvariant {
+                                what: format!(
+                                    "batch verify 输出 {name} 段长不一致:src {sl} / dst {dl}"
+                                ),
+                            });
+                        }
+                        copies.push((
+                            owl_iface::contract::Bytes::new(src.id, 0, Dtype::F32, 1),
+                            *so,
+                            owl_iface::contract::Bytes::new(dst.id, 0, Dtype::F32, 1),
+                            *do_,
+                            *sl,
+                        ));
                     }
-                    let esz = bg.output_dtype(name).unwrap_or(src.dtype).size_bytes();
-                    let row_bytes = src_row_elems * esz;
-                    copies.push((
-                        owl_iface::contract::Bytes::new(src.id, 0, Dtype::F32, 1),
-                        ti * rows_per * row_bytes,
-                        owl_iface::contract::Bytes::new(dst.id, 0, Dtype::F32, 1),
-                        0usize,
-                        rows_per * row_bytes,
-                    ));
                 }
             }
             Ok(copies)
