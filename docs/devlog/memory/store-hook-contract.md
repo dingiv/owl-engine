@@ -41,7 +41,7 @@
 
 | # | Node | 位置 | store 调用 | 搬运 |
 |---|---|---|---|---|
-| 1 | `Need`（Admit/Grow） | `pump()` | `step_need` + `admission_gate` → `pool_housekeeping` → `plan_need` → `apply_verdict` | 三层 |
+| 1 | `Need`（Admit/Grow） | `pump()` | `step_need` → `pool_housekeeping` → `plan_need` → `apply_verdict`；准入判决在 `schedule::plan_admission_start` | 三层 |
 | 2 | `Pressure` | `pump()` | 同上，`Need::kv(k, Pressure)` | 三层；`snap_bytes=0` |
 | 3 | `Pressure` | `relieve_pressure()` | 同上，`PoolExhausted` 后的补救 | 三层；`snap_bytes=0` |
 | 4 | `Idle` | `pump()` Idle 分支 | `pool_housekeeping`，带 `snap_bytes` | 三层 |
@@ -50,9 +50,10 @@
 
 要点：
 
-- `Need` 一个调用点承担 **H1 Admit + H2 Grow**；H1 现行分工：
-  `admission_gate` 做地板预检，`scheduler` 调 `decide_slots`（槽位/会话/退避）
-  + store `plan_admission → commit_admission`（容量/腾位/票）。
+- `Need` 一个调用点承担 **H1 Admit + H2 Grow**；H1 现行分工（2026-11-27 单入口）：
+  `scheduler::plan_admission_start` 一次判完地板/工作集、`decide_slots`
+  （槽位/会话/退避）与 store `plan_admission → commit_admission`
+  （容量/腾位/票）；pump 循环头只提供保洁需求，不再另做准入判决。
 - `Pressure` 有两个调用点，且只带 KV 槽目标（`Need::kv`），**不搬快照**。
 - `TurnEnd` 不是容量钩子；H3 的链登记在它之前由 `register_chain_owned` 完成。
 
@@ -84,15 +85,15 @@
 
 ```text
 pump()
-├─ step_need()                         # H1/H2 需求（Admit/Grow）
-├─ admission_gate()                    # H1: Rel::check
+├─ step_need()                         # H1/H2 保洁需求（Admit/Grow）
 ├─ node(Node::Need)                    # 正式 ①
 │  └─ pool_housekeeping
 │     ├─ Rel::plan_need
 │     └─ apply_verdict                 # host/disk/drop + onload
 ├─ pressure_probe()
 │  └─ node(Node::Pressure)             # 正式 ②
-├─ schedule()                          # 同步、零 await
+├─ schedule()                          # 准入唯一判决 + 启动
+│  ├─ plan_admission_start             # H1: floor/workset + store plan/commit
 │  ├─ start_one → ensure_for_len       # 旁路 ①
 │  ├─ decode_row_of → ensure_for_len   # 旁路 ②
 │  └─ decode → ensure_for_len          # 旁路 ③
@@ -119,7 +120,7 @@ spec
 
 | 文档钩子 | 代码现状 | 问题 |
 |---|---|---|
-| H1 Admit | `step_need` + `admission_gate` + `Node::Need` | 与 H2 共用 Node；admission 有两套判决 |
+| H1 Admit | `schedule::plan_admission_start` + `step_need`/`Node::Need` | 2026-11-27 已收成单判决；pump 只出保洁需求 |
 | H2 Grow | `Node::Need` + 9 个 `ensure_for_len` | 一半走策略，一半走同步兜底 |
 | H3 TurnEnd | `register_chain_owned` + `Node::TurnEnd` | 链登记不在 Node；Node 只做 N4 |
 | H4 PrefixHit | `execute_begin` 直接 `pool_housekeeping` + `plan_onload` | 不是 Node；回灌绕过 `apply_verdict` |
@@ -671,7 +672,9 @@ ctx 上限被高估。现在 `pool_cap` 与 `snapshot_pool_bytes` 都按真分�
 - `scheduler::Admission::decide_slots` = 槽位/同会话/退避；
 - store `plan_admission` = 容量/腾位计划（纯 dry-run）；
 - store `commit_admission` = 按实际值落 Grant + admission + GDN 行；
-- `admission_gate` 的 `Rel::check` 仍做 pump 循环头的单 turn 地板预检；
+- **2026-11-27 收口**：`admission_gate` 已删除。地板/工作集校验、冷会话淘
+  汰、同会话零复用兜底与 Queue 超时全部收进 `scheduler::plan_admission_start`；
+  pump 循环头只保留 `step_need → pool_housekeeping` 的保洁需求。
 - `Admission::capacity` / `decide` 只保留为 `/debug` 诊断与测试对照，不再进入
   生产决策。`StoreHook::Capacity` 不再发 Grant。
 - 原 H1 的两个 `FIXME(store-hook)` 已删除；`FIXME(store-hook)` 全局归零。
@@ -733,3 +736,80 @@ cargo check -p server                                   passed
 
 `FIXME(store-hook)` 仍为 0；生产面直呼 `plan_need` / `plan_onload` / `snap_*`
 已收口到 `store_hook`，`coverage.rs` 的 `plan_*` 保持显式 diag-only。
+
+
+---
+
+## 11. 2026-11-27 收尾：单入口 / Disk I/O 去结构 / 跨腿腾位
+
+### 11.1 准入单入口
+
+- 删除 `RunningEngine::admission_gate`；`scheduler::plan_admission_start` 成为
+  唯一准入判决入口。
+- 顺序改为 **先下沉、再驱逐**：`EvictThen` 先走 `store_hook` 搬块；搬完仍不足
+  才按 session LRU 淘汰冷会话。旧顺序会把本可下沉的整条前缀直接丢掉。
+- 同会话零复用（210k 换任务）与 Queue 超时仍在这一处判；`Reject { code, reason }`
+  把稳定错误码（`no_memory` / `evict_timeout` / `queue_timeout`）交给调度器。
+- `admit_wait` 只用于计时/超时，不再作为“跳过准入重判”的闸（旧 `admit_blocked`
+  在删除 gate 后会让 Queue 的 turn 永远不再被重判）。
+- 准入 `ctx_tokens` 只算 `prompt 新增 + min(max_new, 2048) + depth`；完整
+  `max_new` 仍由 `reserved_slots` 单独校验，避免 160k 会话把整链下沉。
+
+### 11.2 Disk I/O 去结构
+
+- `DiskIo { pending_unlinks }` 已删除；待删文件队列独立为
+  `disk_runtime::PendingUnlinks`。
+- `spill_kv` / `spill_snap` / `fill_*` / `write_chain_index` 全部改为无状态
+  自由函数，调用方显式传 `&mut Rel`（`spill_snap` 还显式传 `&mut PendingUnlinks`）。
+- `owl-store` 仍只出计划/记账；引擎是唯一执行面。
+
+### 11.3 盘池跨腿腾位（P3 第一刀）
+
+- 共享盘池被 KV 占满时，KV 溢写先逐冷 KV；仍不够则按 session 感知策略逐冷
+  GDN 快照（`store.disk.cross_evict.snap`）。
+- 快照溢写对称：先逐冷快照，仍不够则逐冷 KV（`store.disk.cross_evict.kv`）。
+- 新门 `disk_cross_leg_evicts_kv_to_fit_snapshot`：24MiB 共享盘池先用 KV 填满，
+  再写 0x5AAA 大快照，验证快照腿能逐冷 KV 让路且文件/账同步。
+- 当前保护面 = 活跃 session；未实现“最近会话 tail/persistent 快照”跨腿点名
+  保护（仍挂账）。
+- **2026-11-27 ABA 收口**：`StateStore::session_persistent_snap_at` 按状态账
+  取最深 Durable 快照（含 History），`reconcile_idle_session_pairs` 优先用它；
+  `displace_snap_for_admit` 在快照准入/槽位兜底时先 `snap_offload` 到宿主，
+  失败才真丢；`idle_session_snap_anchors` 保护每个空闲会话最后一个 Durable
+  快照（上限 `snap_capacity - 1`）。
+- **3×200K 过度删除修复**：`evict_cold_sessions_for_admission` 的
+  `want_free` 旧口径 `free + need_pages` 把 free 算了两遍，导致最早会话被
+  尾删到只剩 1 块；改为 `need_pages.min(total)`（绝对空闲目标）。
+  `evict_session_pair` 同时改为有持久锚点时只丢 `at` 之后的部分。
+  另外 `evict_cold_sessions` 只削**设备尾**（宿主块尾删不增加 slots_free，
+  链尾在宿主则跳过）。修复后 3×200K A3 `cached=199040/199101`（HIT，3.50s），
+  不再 32。242K ABA（A→A 追问→B→A 追问）已从 A3 MISS 修到
+  **A3 cached=242272 / 3.15s**。真机探针 =
+  `apps/server/tests/aba_prefix_probe.py`。
+
+### 11.4 回归
+
+```text
+cargo check -p owl-engine --tests                         PASS
+cargo test -p owl-engine --lib evict                      23/23 PASS
+cargo test -p owl-engine --lib prefix                     14/14 PASS
+cargo test -p owl-engine --lib graceful_shutdown           1/1 PASS
+cargo test -p owl-engine --lib disk                        9/9 PASS
+OWL_CPU_MOCK=1 cargo test -p owl-engine --test store_admission_gate  7/7 PASS
+python3 apps/server/tests/aba_prefix_probe.py --prompt-words 140000  # 242K A3 HIT 242272
+```
+
+`disk_chain_index_enables_cross_restart_reuse` 与两条 admission 门已按
+“最近会话前缀保护 / 先下沉后驱逐”的新语义更新：
+- 单会话整链被 `latest_block_hashes` 保护时不再下沉 ⇒ 测试先切到无整块历史的
+  第二会话；
+- admission 会先把冷会话可动块下沉宿主，池不必等到满；门改为验“无不可动面 +
+  新 turn 准入 + 同步驱逐 canary 0”。
+
+### 11.5 剩余
+
+- `Store` 对 engine 仍暴露 `sessions()/rel()/leg_mtp()` 与三个 `with_session_*`
+  过渡闭包；`plan_prefix_reuse`、image leave-gap 重绑尚未搬进 Store。
+- `store_state_slot` 的 TTFT 保护仍可直接丢设备快照（预填首 token 预算紧且无
+  预热宿主块时）；这是显式取舍，不是静默旁路。
+- 盘池跨腿未做最近会话 tail/persistent 快照点名保护。
