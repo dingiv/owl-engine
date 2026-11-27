@@ -661,12 +661,15 @@ impl<D: DeviceClient> GraphFleet<D> {
         // （`tp_vocab_split = true`）的 M2 静默失效（只剩单 turn spec）。
         if crate::state::M2_BATCH_VERIFY && boot.spec.depth > 0 && boot.knobs.max_batch >= 2 {
             spec_batch_verify = (0..=boot.knobs.max_batch).map(|_| None).collect();
-            // 只捕 **2 与最大宽**（中间宽由调度落回 2 或 MAX）：每张批图各持一份
-            // 捕获 slab（图数 × 64MiB 的显存债），三张以上不划算。
-            let mut widths = vec![2usize];
+            // 捕 **1 / 2 / 最大宽**（中间宽由调度落回 2 或 MAX）：W=1 让**单 turn
+            // spec 也走同一条批路径**（统一执行模型：不再有 solo/batch 两套
+            // 收割），2 与 MAX 让并发档有桶。每张批图一份捕获 slab。
+            let mut widths = vec![1usize, 2usize];
             if boot.knobs.max_batch > 2 {
                 widths.push(boot.knobs.max_batch);
             }
+            widths.sort_unstable();
+            widths.dedup();
             for w in widths {
                 spec_batch_verify[w] =
                     Self::plan_batch_verify(&mut extra_faces, &boot, t0, boot.spec.depth, w)

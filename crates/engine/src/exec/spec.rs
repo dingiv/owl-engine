@@ -1465,7 +1465,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         depth: usize,
     ) -> Result<std::time::Duration> {
         let width = preps.len();
-        if width < 2
+        if width < 1
             || self
                 .dev
                 .graphs
@@ -2138,7 +2138,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         rows: Vec<crate::scheduler::SpecRow>,
     ) -> Result<TurnEvent> {
         let width = rows.len();
-        if width < 2 || self.dev.graphs.spec_batch_verify(width).is_none() {
+        if width < 1 || self.dev.graphs.spec_batch_verify(width).is_none() {
             return Err(ModelError::EngineInvariant {
                 what: format!("execute_batch_spec_round: 宽度 {width} 无图（调度门应拦住）"),
             });

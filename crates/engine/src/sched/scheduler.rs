@@ -3109,6 +3109,12 @@ impl<D: DeviceClient> RunningEngine<D> {
             && prod_depth > 0
             && tp_spec_batch_ready
             && !self.sel.has_view()
+            // **begin 与批同拍互斥**（2026-11-27）：`execute_begin` 是单 turn
+            // 调用点（要 `turns.active()` 选中），而批动作 `select(None)`。
+            // 旧实现只在 ready≥2 时批，那时槽位已满、不可能同拍起新 turn；
+            // W=1 统一后必须显式互斥 —— 起 turn 的这一拍先走单 turn 路，
+            // 下一拍再批（代价 1 步）。
+            && begin.is_none()
         {
             for (i, a) in self.turns.active.iter().enumerate() {
                 if a.fed < a.prompt_ids.len()
@@ -3143,7 +3149,9 @@ impl<D: DeviceClient> RunningEngine<D> {
             ready.sort_by_key(|r| (r.fed, r.turn));
         }
         if matches!(plan.kind, crate::sched_policy::Kind::Decode) {
-            let width = if ready.len() >= 2 {
+            // **W=1 也走批路径**（统一执行模型）：只要有 1 个就绪 turn 且 W=1
+            // 图在场，就用 BatchSpec；solo 收割只留给降级/洞/深度不符的兜底。
+            let width = if !ready.is_empty() {
                 self.dev
                     .graphs
                     .spec_batch_widths()
