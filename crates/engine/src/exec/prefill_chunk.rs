@@ -559,23 +559,50 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             nt: g.nt,
         });
         ctx.gdn_tables = gdn_tables;
+        // **INT8 split-KV**：原核 grid = ceil(T/64)×Hq；70k 上下文下
+        // q tile 数不足以填满 68 SM 时，靠 KV 分片补并行度。
+        // 只接单 chunk 上限（scratch max_t）；超限走原核。
+        if t <= 1024 {
+            ctx.prefill_split = self.pool.prefill_split_scratch();
+        }
         // ── **VLM:本 chunk 的 m-RoPE / 图像注入**(2026-10-20)──
         // 行号表/余弦表按 chunk 行号切;`has_image=false` 的块只装 rope
         // (image_scatter 不必跑全 -1 表)。塔输出 `merged` 是 turn 域设备叶。
-        let (vlm_cos, vlm_sin, vlm_idx, vlm_pos);
+        let (vlm_cos, vlm_sin, mut vlm_idx, vlm_pos);
         if let Some(v) = host.vlm {
             let (cos, sin, idx, pos, has_image) = v.ins.chunk_tables(base, t);
             vlm_cos = cos;
             vlm_sin = sin;
             vlm_idx = idx;
             vlm_pos = pos;
+            // 紧凑 merged：全局行号 → 紧凑行号；-1 = 该图已被前缀覆盖。
+            // `chunk_tables` 返回的是设备叶，不能就地改；用 host 侧
+            // `idx_host` 重新铸一张本 chunk 的映射表。
+            if let Some(map) = v.merged_row_map.as_ref() {
+                let lo = base.min(v.ins.tokens);
+                let hi = base.saturating_add(t).min(v.ins.tokens);
+                let n = hi.saturating_sub(lo);
+                let mut bytes = Vec::with_capacity(n * 4);
+                for &x in &v.ins.idx_host[lo..hi] {
+                    let y = if x >= 0.0 {
+                        map.get(x as usize).copied().unwrap_or(-1) as f32
+                    } else {
+                        -1.0
+                    };
+                    bytes.extend_from_slice(&y.to_le_bytes());
+                }
+                vlm_idx = TensorOps::from_host(Dtype::F32, vec![n], &bytes);
+            }
             ctx = ctx.with_vlm_rope(&vlm_cos, &vlm_sin);
             // cos/sin 是本 chunk 的行表 ⇒ rope 的行号也必须是本 chunk 局部号
             ctx.pos = Some(&vlm_pos);
             if has_image {
-                if let Some((_, _, merged)) = &v.merged {
-                    ctx = ctx.with_vlm_image(merged, &vlm_idx);
-                }
+                let (_, _, merged) = v.merged.as_ref().ok_or_else(|| {
+                    ModelError::Msg(
+                        "prefill VLM:chunk 含图像但紧凑 merged 为空(缓存覆盖判定错)".into(),
+                    )
+                })?;
+                ctx = ctx.with_vlm_image(merged, &vlm_idx);
             }
         }
         // ── B 轴覆盖率探针(Q-2 第一段):Q 槽接入(ctx 建完即挂)──

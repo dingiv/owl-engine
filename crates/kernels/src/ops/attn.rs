@@ -356,6 +356,68 @@ impl KernelSpec for Int8PrefillPagedF16Pv {
     };
 }
 
+
+/// **INT8 prefill attention 的 KV 分片**（Br=128 / 8 warp；T≤1024）。
+/// 输出 f32 partial `[nparts,T,Hq,D+2]`；`D+2` 末尾是 online-softmax 的 m/l。
+/// 大 q tile 把每层 KV 读量减半，KV 分片补足 SM 并行度。
+pub struct Int8PrefillSplit;
+
+#[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]
+impl KernelSpec for Int8PrefillSplit {
+    const ENTRY: &'static str = "owl_int8_prefill_paged_split";
+    const SRC: &'static str = "cu/attn/int8_prefill_split.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::I8, 2),
+        Param::t_in("qscale", Dtype::F32, 1),
+        Param::t_in("k", Dtype::I8, 1),
+        Param::t_in("kscale", Dtype::F16, 1),
+        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("vscale", Dtype::F16, 1),
+        Param::t_in("block_table", Dtype::F32, 2),
+        Param::t_out("partial", Dtype::F32, 1),
+        Param::i32("T"),
+        Param::i32("L"),
+        Param::i32("Hq"),
+        Param::i32("Hkv"),
+        Param::i32("page"),
+        Param::i32("base_pos"),
+        Param::i32("nparts"),
+        Param::t_in("dep_k", Dtype::F16, 0),
+        Param::t_in("dep_v", Dtype::F16, 0),
+    ];
+    const POOL: &'static [PoolAccess] =
+        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::I8),
+        head_dim: &[256],
+        page: &[32],
+        grp: None,
+        tile: None,
+    };
+}
+
+/// 分片 partial 归并（f32 m/l + f32 acc → f16 out）。
+pub struct Int8PrefillReduce;
+
+#[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]
+impl KernelSpec for Int8PrefillReduce {
+    const ENTRY: &'static str = "owl_int8_prefill_reduce";
+    const SRC: &'static str = "cu/attn/int8_prefill_split.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("partial", Dtype::F32, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("T"),
+        Param::i32("Hq"),
+        Param::i32("nparts"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 /// `owl_reshape_and_cache_int8_k_only_knhd` —— 只写 K 的 int8 writer。
 ///
 /// int8 PV 的 V 走 per-page pack(见 `VPackInt8Prefill`/`VAppendInt8Paged`),
@@ -1161,6 +1223,8 @@ pub static INT8_DECODE_PTH4_PC_SPLIT: KernelMeta = meta_of::<Int8DecodePth4PcSpl
 pub static INT8_DECODE_REDUCE: KernelMeta = meta_of::<Int8DecodeReduce>();
 pub static OWL_INT8_PREFILL_PAGED: KernelMeta = meta_of::<Int8PrefillPaged>();
 pub static OWL_INT8_PREFILL_PAGED_F16PV: KernelMeta = meta_of::<Int8PrefillPagedF16Pv>();
+pub static OWL_INT8_PREFILL_SPLIT: KernelMeta = meta_of::<Int8PrefillSplit>();
+pub static OWL_INT8_PREFILL_REDUCE: KernelMeta = meta_of::<Int8PrefillReduce>();
 pub static CHUNKED_PREFILL_FP8_KNHD_HD256: KernelMeta = meta_of::<ChunkedPrefillFp8KnhdHd256>();
 pub static K0_WRITE_FP8_CLASSIC: KernelMeta = meta_of::<K0WriteFp8Classic>();
 pub static K0_WRITE_BF16: KernelMeta = meta_of::<K0WriteBf16>();

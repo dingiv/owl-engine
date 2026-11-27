@@ -303,6 +303,7 @@ impl Model {
             gdn_tables: ctx.gdn_tables,
             ts_buf: ctx.ts_buf.clone(),
             attn_v2: ctx.attn_v2.clone(),
+            prefill_split: ctx.prefill_split.clone(),
             v2_bt8: ctx.v2_bt8,
             xqa: ctx.xqa.clone(),
             vlm_image: ctx.vlm_image,
