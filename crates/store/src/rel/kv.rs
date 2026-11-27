@@ -388,6 +388,11 @@ impl Rel {
         self.leg.prune_branch(tail, max_blocks)
     }
 
+    /// **从链尾向内连续可丢的设备块数**（不含宿主块；设备压力目标只认它）。
+    pub fn droppable_tail_span(&self, tail: ChainHash) -> usize {
+        self.leg.droppable_tail_span(tail)
+    }
+
     /// **废弃链身份**(前缀无感删除的"改写即失效";见 `KvStore::drop_chain`)。
     pub fn drop_chain(&mut self, chain: ChainHash) -> StoreResult<bool> {
         self.leg.drop_chain(chain)

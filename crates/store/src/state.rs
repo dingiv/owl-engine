@@ -404,20 +404,10 @@ impl StateStore {
             let victim = self
                 .uniform_history_victim(session, protect, Some(Tier::Gpu))
                 .or_else(|| {
-                    self.oldest_role_victim(
-                        session,
-                        SnapRole::History,
-                        protect,
-                        Some(Tier::Gpu),
-                    )
+                    self.oldest_role_victim(session, SnapRole::History, protect, Some(Tier::Gpu))
                 })
                 .or_else(|| {
-                    self.oldest_role_victim(
-                        session,
-                        SnapRole::Tail,
-                        protect,
-                        Some(Tier::Gpu),
-                    )
+                    self.oldest_role_victim(session, SnapRole::Tail, protect, Some(Tier::Gpu))
                 });
             return match victim {
                 Some(k) => SnapAdmit::Replace(k),
@@ -448,9 +438,7 @@ impl StateStore {
         self.snaps
             .values()
             .filter(|e| {
-                e.session == session
-                    && e.tier == tier
-                    && e.durability != SnapDurability::Transient
+                e.session == session && e.tier == tier && e.durability != SnapDurability::Transient
             })
             .count()
     }
@@ -509,7 +497,13 @@ impl StateStore {
         for i in 1..hist.len() - 1 {
             let left = hist[i].1.saturating_sub(hist[i - 1].1) as u128;
             let right = hist[i + 1].1.saturating_sub(hist[i].1) as u128;
-            let key = (left + right, left.max(right), hist[i].2, hist[i].1, hist[i].0);
+            let key = (
+                left + right,
+                left.max(right),
+                hist[i].2,
+                hist[i].1,
+                hist[i].0,
+            );
             let better = match best {
                 None => true,
                 // 和最小 = 最密集；平手取单侧最大 gap 较小者，再取更老 last_use。
@@ -518,8 +512,7 @@ impl StateStore {
                         || (key.0 == sum
                             && (key.1 < max_side
                                 || (key.1 == max_side
-                                    && (key.2 < last_use
-                                        || (key.2 == last_use && key.3 < depth)))))
+                                    && (key.2 < last_use || (key.2 == last_use && key.3 < depth)))))
                 }
             };
             if better {
@@ -566,6 +559,34 @@ impl StateStore {
     /// **会话归属与边界深度**(不在账 = `None`;诊断/门用)。
     pub fn snap_session(&self, key: SnapKey) -> Option<(u64, usize)> {
         self.snaps.get(&key).map(|s| (s.session, s.depth))
+    }
+
+    /// **某会话最深的持久快照边界**（token offset 由调用方按 page 折算）。
+    ///
+    /// 与 `AgentSession::persistent_snap_at` 的区别：后者只看**布局键**
+    /// (`msg_snap_keys`/tail)，生成段/turn 末布局重算会丢掉未入布局的 Tail；
+    /// 但状态账里仍可能有可组合的 History 快照。ABA 场景中 B 进场时，
+    /// A 的 Tail 已被布局重算丢弃，若这里也报 None，配对协调器会把 A 的
+    /// KV 整条删掉 —— 实际 History 快照还在，A 本可复用。
+    pub fn session_persistent_snap_at(&self, session: u64) -> Option<(usize, SnapKey)> {
+        self.snaps
+            .iter()
+            .filter(|(k, s)| {
+                s.session == session
+                    && s.durability != SnapDurability::Transient
+                    && self.locate(**k).is_some()
+            })
+            .max_by_key(|(_, s)| s.depth)
+            .map(|(k, s)| (s.depth, *k))
+    }
+
+    /// **某会话的全部快照键**（配对淘汰用；含 GPU/Host/Disk 三层）。
+    pub fn session_snap_keys(&self, session: u64) -> Vec<SnapKey> {
+        self.snaps
+            .iter()
+            .filter(|(_, s)| s.session == session)
+            .map(|(k, _)| *k)
+            .collect()
     }
 
     /// 一条快照的字节(不在账 = `None`)。

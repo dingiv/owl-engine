@@ -38,6 +38,11 @@ impl Rel {
         self.state.snap_session(key)
     }
 
+    /// 某会话的全部快照键（配对淘汰用）。
+    pub fn session_snap_keys(&self, session: u64) -> Vec<SnapKey> {
+        self.state.session_snap_keys(session)
+    }
+
     /// 状态腿淘汰候选（按策略序；保护集不入序）。
     pub fn snap_evict_candidates(&self, protect: &[SnapKey]) -> Vec<EvictCandidate> {
         self.state.evict_candidates(protect)
@@ -704,6 +709,17 @@ impl Rel {
     /// 返回 `false` = 键已不在账(正常逐出)。
     pub fn reclassify_snap(&mut self, key: SnapKey, role: crate::state::SnapRole) -> bool {
         self.state.reclassify_snap(key, role)
+    }
+
+    /// **状态账里某会话最深的持久快照**（边界块号 → token offset）。
+    ///
+    /// ABA 修复：布局键丢失不等于快照全丢；配对协调器必须看状态账的
+    /// History 锚点，否则 B 一进场就会把 A 的 KV + 快照整对删掉。
+    pub fn session_persistent_snap_at(&self, session: u64) -> Option<(usize, SnapKey)> {
+        let page = self.leg.block_tokens().max(1);
+        self.state
+            .session_persistent_snap_at(session)
+            .map(|(depth, key)| (depth.saturating_mul(page), key))
     }
 
     /// **会话关闭:释放该会话的快照归属**(不丢内容;2026-11-12 二刀)。

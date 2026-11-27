@@ -1315,8 +1315,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let empty: &[u32] = &[];
         let table = self
             .bank
-            .parts()
-            .sessions
+            .sessions()
             .get(sid)
             .map(|s| s.block_table.as_slice())
             .unwrap_or(empty);
@@ -1347,7 +1346,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         nb: usize,
     ) -> Result<Option<VerifyViewTables>> {
         let page = page.max(1);
-        let chain = self.bank.parts().sessions.session(sid)?.block_table.clone();
+        let chain = self.bank.sessions().session(sid)?.block_table.clone();
         let need_pages = pos.saturating_add(rows).div_ceil(page);
         if chain.len() < need_pages {
             return Err(ModelError::Msg(format!(
@@ -1544,7 +1543,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let vg = self.dev.graphs.verify_mut(depth)?;
             let ts = std::time::Instant::now();
             let bt_chain = {
-                let s = self.bank.parts().sessions.session(sid)?;
+                let s = self.bank.sessions().session(sid)?;
                 s.block_table.clone()
             };
             let ids_f: Vec<f32> = block.iter().map(|&v| v as f32).collect();
@@ -2031,7 +2030,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if self.sel.has_view() && self.dev.graphs.session.has_input("sel_pt") {
             return Ok(());
         }
-        let table = self.bank.parts().sessions.session(sid)?.block_table.clone();
+        let table = self.bank.sessions().session(sid)?.block_table.clone();
         // ★ **双 rank 镜像**(P2.1-c,2026-10-19):页表是**每 rank 各自**的设备块 ⇒
         // TP 档必须两边都写(否则 peer 的寻址停代)。单卡档 = 原路(零分支)。
         match self.peer.as_mut() {
@@ -2139,10 +2138,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// store 只持账,不持设备句柄 ⇒ 设备槽的清理留在引擎(两 rank 镜像)。
     /// 账在设备层但池内无槽 = 账/槽不平,响亮拒(不静默丢)。
     pub(crate) fn drop_snap_asset_for_admit(&mut self, key: owl_store::SnapKey) -> Result<()> {
-        let drop = self.bank.parts_mut().rel.drop_snap_asset(key)?;
+        let drop = self.bank.rel_mut().drop_snap_asset(key)?;
         if let Some(path) = drop.disk_path {
             // store 已出账；文件删除归磁盘 I/O 面，下个安全点统一 unlink。
-            self.disk.enqueue_unlink(path);
+            self.disk.enqueue(path);
         }
         let tier = drop.tier;
         let bytes = drop.bytes;
@@ -2157,6 +2156,71 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         owl_shared::log_debug!("snap", "准入替换:淘汰 {key:?}(tier={tier:?}, {bytes} B)");
         Ok(())
+    }
+
+    /// **准入替换时优先保内容**（2026-11-27 ABA 修复）。
+    ///
+    /// `admit_snap` 的 `Replace` 只描述“设备槽要腾一个”，不代表内容该丢。
+    /// Durable 快照必须先去宿主/磁盘；只有 offload 失败才回退到真丢。
+    /// 旧实现直接 `drop_snap_asset_for_admit`，B 进场时会把 A 的 tail 快照
+    /// 逐掉 ⇒ A 的 KV 单独留在设备/宿主也无法复用，ABA 回到 A 必然 miss。
+    pub(crate) async fn displace_snap_for_admit(&mut self, key: owl_store::SnapKey) -> Result<()> {
+        let durable =
+            self.bank.rel().snap_durability(key) == Some(owl_store::SnapDurability::Durable);
+        if durable {
+            if let Some(slot) = self.dev.pool.snap_slot_of(key) {
+                // **账说 Host/Disk、池里却还绑着设备槽 = 镜像残留**。
+                // 内容已经在更冷层，直接释放设备槽即可；再调 `snap_offload`
+                // 会报“已在宿主层”，旧兜底随后把这条快照真的丢了，下一轮
+                // restore 就撞 `身份未登记`（ABAB 实测）。
+                match self.bank.rel().state_locate(key) {
+                    Some(owl_store::Tier::Host) | Some(owl_store::Tier::Disk) => {
+                        self.clear_snap_slot(key, slot);
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("store.snap.admit.stale_slot", 1, file!(), line!());
+                        });
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                match self.snap_offload(key, slot).await {
+                    Ok(()) => {
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("store.snap.admit.offloaded", 1, file!(), line!());
+                        });
+                        owl_shared::log_debug!(
+                            "snap",
+                            "准入替换:快照 {key:?} 先下沉宿主(不丢内容;ABA/长前缀复用面)"
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        // 已经落到 Host 的镜像残留：清槽保留内容，不许 drop。
+                        if format!("{e}").contains("已在宿主层") {
+                            self.clear_snap_slot(key, slot);
+                            return Ok(());
+                        }
+                        owl_shared::log_warn!(
+                            "snap",
+                            "准入替换:快照 {key:?} 下沉失败（回退丢弃）: {e}"
+                        );
+                    }
+                }
+            }
+        }
+        self.drop_snap_asset_for_admit(key)
+    }
+
+    /// 释放一条快照在设备池里的镜像槽（不碰 store 内容账）。
+    fn clear_snap_slot(&mut self, key: owl_store::SnapKey, slot: u32) {
+        if self.dev.pool.snap_slot_of(key).is_some() {
+            self.dev.pool.snap_clear_slot(slot);
+        }
+        if let Some(pr) = self.peer.as_mut() {
+            if pr.pool.snap_slot_of(key).is_some() {
+                pr.pool.snap_clear_slot(slot);
+            }
+        }
     }
 
     /// **在指定边界拍一张快照**(单一产地:正常 prefill/decode 边界与"中断补拍"
@@ -2188,8 +2252,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         };
         match self
             .bank
-            .parts()
-            .rel
+            .rel()
             .admit_snap(sid, key, durability, policy, &[])
         {
             owl_store::SnapAdmit::Add => {
@@ -2216,7 +2279,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.replace", 1, file!(), line!());
                 });
-                self.drop_snap_asset_for_admit(victim)?;
+                self.displace_snap_for_admit(victim).await?;
             }
         }
         let slot = self.snap_ensure_slot(key).await?;
@@ -2246,14 +2309,19 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 与盘上文件/宿主块/下沉检查同一口径 —— 按单 rank 记会让 TP2 的
         // `plan_snap_offload` 报「账 79MB ≠ 布局 159MB」而弃置整个 turn。
         let (ghosts, disk_ghost) = {
-            let bank = self.bank.parts_mut();
-            let snap_bytes = bank.rel.snap_file_bytes();
-            bank.rel
-                .register_snap_captured(key, snap_bytes, durability, sid, full_blocks, role)?
+            let snap_bytes = self.bank.rel().snap_file_bytes();
+            self.bank.rel_mut().register_snap_captured(
+                key,
+                snap_bytes,
+                durability,
+                sid,
+                full_blocks,
+                role,
+            )?
         };
         if let Some(path) = disk_ghost {
             // 同键重拍：旧盘文件已出账，但文件必须删；否则盘上留尸。
-            self.disk.enqueue_unlink(path);
+            self.disk.enqueue(path);
         }
         if ghosts > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
@@ -2296,8 +2364,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (full_blocks, key) = {
             let s = self
                 .bank
-                .parts()
-                .sessions
+                .sessions()
                 .get(sid)
                 .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 不在账")))?;
             (
@@ -2381,8 +2448,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 1) 纯读游标位置(借用即散)
         let start = self
             .bank
-            .parts()
-            .sessions
+            .sessions()
             .get(sid)
             .map(|s| s.chain.blocks())
             .unwrap_or(0);
@@ -2415,8 +2481,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (key, per_block, parent0) = {
             let s = self
                 .bank
-                .parts_mut()
-                .sessions
+                .sessions_mut()
                 .get_mut(sid)
                 .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 不在账")))?;
             let parent0 = s.chain.tail();
@@ -2508,8 +2573,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 会话块表快照(两个块共用:增量登记要真槽、索引采集要物理页)
         let bt_now: Vec<u32> = self
             .bank
-            .parts()
-            .sessions
+            .sessions()
             .get(sid)
             .map(|s| s.block_table.clone())
             .unwrap_or_default();
@@ -2536,8 +2600,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 .unwrap_or(false)
             && self
                 .bank
-                .parts()
-                .sessions
+                .sessions()
                 .get(sid)
                 .map(|s| !s.local_chain)
                 .unwrap_or(false);
@@ -2556,12 +2619,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 inc_tags.push(tags.get(*blk).copied().unwrap_or(0));
             }
             if !blk_slices.is_empty() {
-                let up = self.bank.parts_mut().rel.register_chain_inc_tagged(
+                let up = self.bank.rel_mut().register_chain_inc_tagged(
                     parent0,
                     &blk_slices,
                     &inc_tags,
                 )?;
-                self.bank.parts_mut().rel.set_chain_owner(sid, &up.inserted);
+                self.bank.rel_mut().set_chain_owner(sid, &up.inserted);
                 mcnt("store.chain.inc.blocks", up.inserted.len() as u64);
                 mcnt("store.chain.inc.evicted", up.evicted.len() as u64);
             }
@@ -2785,7 +2848,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            self.bank.parts_mut().rel.index_register_flat(*hash, flat)?;
+            self.bank.rel_mut().index_register_flat(*hash, flat)?;
             off = end;
         }
         let el = t_index.elapsed().as_secs_f64() * 1000.0;
@@ -2811,7 +2874,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if items.is_empty() {
             return Ok(());
         }
-        let Some(ix_geom) = self.bank.parts().rel.index().map(|i| i.geometry()) else {
+        let Some(ix_geom) = self.bank.rel().index().map(|i| i.geometry()) else {
             return Ok(()); // 索引未注册(未开采集)
         };
         let (dim, layers, kv_heads) = ix_geom;
@@ -2832,8 +2895,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             .filter(|(h, _, _)| {
                 !self
                     .bank
-                    .parts()
-                    .rel
+                    .rel()
                     .index()
                     .is_some_and(|i| i.contains(*h))
             })
@@ -2975,7 +3037,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         for (i, entries) in by_idx.into_iter().enumerate() {
             let (hash, _, _) = todo[i];
-            self.bank.parts_mut().rel.index_register(
+            self.bank.rel_mut().index_register(
                 *hash,
                 entries.ok_or_else(|| {
                     owl_iface::contract::ModelError::Msg(format!("索引采集漏块:第 {i} 块无条目"))
@@ -2992,23 +3054,22 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// ⚠️ 宿主梯满时由 **store 政策**先逐最冷条目(见 `plan_snap_offload`)——
     /// 逐出量在此上报(store 零日志依赖:`evicted_bytes` 差分)。
     pub(crate) async fn snap_offload(&mut self, key: owl_store::SnapKey, slot: u32) -> Result<()> {
-        let ev0 = self.bank.parts().rel.snap_host_evicted_bytes();
-        let (pieces, table) = self.bank.parts_mut().rel.plan_snap_offload(key, slot)?;
+        let ev0 = self.bank.rel().snap_host_evicted_bytes();
+        let (pieces, table) = self.bank.rel_mut().plan_snap_offload(key, slot)?;
         let table = match self
             .swap_all_ranks(owl_iface::contract::SwapDir::Out, &pieces, table)
             .await
         {
             Ok(t) => t,
             Err(e) => {
-                self.bank.parts_mut().rel.abort_snap_offload(key);
+                self.bank.rel_mut().abort_snap_offload(key);
                 return Err(e);
             }
         };
-        self.bank.parts_mut().rel.commit_snap_offload(key, table)?;
+        self.bank.rel_mut().commit_snap_offload(key, table)?;
         let ev = self
             .bank
-            .parts()
-            .rel
+            .rel()
             .snap_host_evicted_bytes()
             .saturating_sub(ev0);
         if ev > 0 {
@@ -3024,14 +3085,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             m.counter_add("store.snap.out", 1, file!(), line!());
             m.counter_add(
                 "store.snap.out.bytes",
-                self.bank.parts().rel.snap_bytes() as u64,
+                self.bank.rel().snap_bytes() as u64,
                 file!(),
                 line!(),
             );
         });
         // **大页提示可观测面**(2026-10-19):宿主块若未拿到大页,冷写回到 4KiB
         // 缺页速度(159 MiB 约 80ms vs 12ms)⇒ 不许静默(指标 + 首次点名)。
-        let hint_fail = self.bank.parts().rel.snap_host_hint_failures();
+        let hint_fail = self.bank.rel().snap_host_hint_failures();
         if hint_fail > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.host.hint_fail", hint_fail as u64, file!(), line!());
@@ -3046,7 +3107,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
 
     /// **快照回灌**(宿主 → 设备槽;一条 swap 搬 N 片)。
     pub(crate) async fn snap_onload(&mut self, key: owl_store::SnapKey, slot: u32) -> Result<()> {
-        let (pieces, table) = self.bank.parts_mut().rel.plan_snap_onload(key, slot)?;
+        let (pieces, table) = self.bank.rel_mut().plan_snap_onload(key, slot)?;
         let table = match self
             .swap_all_ranks(owl_iface::contract::SwapDir::In, &pieces, table)
             .await
@@ -3054,11 +3115,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             Ok(t) => t,
             Err(e) => {
                 // 台子随失败的 connector 消失 ⇒ 内容已丢 ⇒ 条目一并删
-                self.bank.parts_mut().rel.abort_snap_onload(key);
+                self.bank.rel_mut().abort_snap_onload(key);
                 return Err(e);
             }
         };
-        self.bank.parts_mut().rel.commit_snap_onload(key, table)?;
+        self.bank.rel_mut().commit_snap_onload(key, table)?;
         self.dev.pool.snap_place(slot, key);
         // **TP:peer 的池槽索引同刻对齐**(物理槽由 swap 两 rank 同步写入;
         // 索引不镜像 ⇒ 后续逐出/复用判据在两侧漂移)
@@ -3067,12 +3128,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         // **触达入 store 账**(§30.6-②):store 的 `last_use` 是出序输入;
         // 池的 `last_use` 只是物理面。两处同刻更新 ⇒ 判据与池不再漂。
-        self.bank.parts_mut().rel.touch_snap(key);
+        self.bank.rel_mut().touch_snap(key);
         owl_shared::metrics::with_metrics_store(|m| {
             m.counter_add("store.snap.in", 1, file!(), line!());
             m.counter_add(
                 "store.snap.in.bytes",
-                self.bank.parts().rel.snap_bytes() as u64,
+                self.bank.rel().snap_bytes() as u64,
                 file!(),
                 line!(),
             );
@@ -3174,11 +3235,6 @@ mod adaptive_tests {
 
     const W: u32 = SPEC_ADAPTIVE_WARMUP_ROUNDS;
     const DMIN: usize = 3;
-
-    /// 一个观察窗:`tokens` 总产出、`full` 吃满 dmin 的轮数。
-    fn win(tokens: u32, full: u32) -> (u32, u32, u32) {
-        (W, tokens, full)
-    }
 
     /// 降档:连 2 个低窗才切;warmup 前双路都不动。
     #[test]

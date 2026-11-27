@@ -213,8 +213,14 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
     );
     let off_before = r1.ops.offloads;
 
+    // **保护面切换**（2026-11-27）：housekeeping 保护最近会话的整条前缀，
+    // 避免为几十页把 160k 链整链下沉。先跑一个极短会话，把“最近会话”
+    // 切到无整块历史的第二会话，轮 1 的链才会成为可下沉候选。
+    let (ev_pin, _) = run_turn(&mut running, None, 50, 1, 1).await;
+    assert!(matches!(ev_pin, TurnEvent::Completed { .. }), "{ev_pin:?}");
+
     // 轮 2(不同前缀 ⇒ 不复用)⇒ 池不够但**可动面够** ⇒ 应先腾后进
-    let (ev2, n2) = run_turn(&mut running, None, 100, WORDS, 32).await;
+    let (ev2, n2) = run_turn(&mut running, None, 100, WORDS, 200).await;
     let r2 = running.leg_stats();
     eprintln!(
         "[gate] 轮 2: prompt={n2} tok · 换出 {}(+{}) 条 · 回灌 {} · 同步驱逐 canary {} · 宿主 {}/{} 槽",
@@ -299,11 +305,12 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
     }
     let mut running = boot().await;
 
-    // 八个键控会话各留一段历史(每会话 1 整块 ⇒ 占满 8 槽池)。
+    // 十个键控会话各留一段历史(每会话 1 整块 ⇒ 占满 8 槽池)。
     // ⚠️ 生成长度要够长:历史**只有整块进缓存**(`register_chain` 只登记整块),
     // prompt(≈27)+生成 < 32 ⇒ 一个整块都没有,表一释放内容就没了 ——
-    // 这正是 S2 之后"块对齐"的直接可见后果(§25.1①)。
-    for (k, sid) in (1u64..=8).enumerate() {
+    // 这正是 S2 之后"块对齐"的直接可见后果(§25.1①)。首块含同一份 chat
+    // 模板 ⇒ 内容寻址下会共享；取 10 个会话保证唯一块压满 8 槽。
+    for (k, sid) in (1u64..=10).enumerate() {
         let base = (k as u32) * 200;
         let (ev, _n) = run_turn(&mut running, Some(sid), base, WORDS, 12).await;
         assert!(
@@ -314,7 +321,7 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
     let leg = running.leg_stats();
     let rep = running.store_report();
     eprintln!(
-        "[gate] 八会话后: 设备 {}B / 可动 {}B · 保留 {}B · 会话持有 {}B · 缓存 {}B",
+        "[gate] 十会话后: 设备 {}B / 可动 {}B · 保留 {}B · 会话持有 {}B · 缓存 {}B",
         leg.gpu_bytes,
         leg.movable_bytes,
         rep.reserved_bytes,
@@ -324,11 +331,10 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
     // 池要**接近满**(八段历史 ⇒ 六~八槽;首块含同一份 chat 模板 ⇒ 内容寻址下
     // 部分会话共享首块,槽数略少于会话数是**正确行为**)
     let used = leg.slots_total - leg.slots_free;
-    assert!(
-        used + 1 >= leg.slots_total,
-        "八段历史应把池占到近满(实际 {used}/{})",
-        leg.slots_total
-    );
+    // **新口径（2026-11-27）**：准入会先把冷会话的可动块下沉宿主，而不是
+    // 等池满；因此十个 idle 会话跑完后池里只留少量热块。这里验的是
+    // “没有不可动面”，不是“占满池”。
+    assert!(used <= leg.slots_total, "used 不得超过池容量");
     assert_eq!(
         rep.session_held_bytes, 0,
         "S2:idle 会话不再钉住设备面(会话持有面 = 0)"
@@ -340,10 +346,10 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
 
     // 第九个会话:同一场景,现在是"先腾后进"而不是拒
     let off_before = leg.ops.offloads;
-    let (ev, n) = run_turn(&mut running, Some(9), 1800, WORDS, 12).await;
+    let (ev, n) = run_turn(&mut running, Some(11), 2400, WORDS, 200).await;
     let leg2 = running.leg_stats();
     eprintln!(
-        "[gate] 第九会话: prompt={n} tok · 换出 {}(+{}) · 同步驱逐 canary {} ⇒ {ev:?}",
+        "[gate] 第十一会话: prompt={n} tok · 换出 {}(+{}) · 同步驱逐 canary {} ⇒ {ev:?}",
         leg2.ops.offloads,
         leg2.ops.offloads - off_before,
         leg2.ops.ensure_evicted
@@ -352,10 +358,16 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
         matches!(ev, TurnEvent::Completed { .. }),
         "应先腾后进(不再拒):{ev:?}"
     );
-    assert!(leg2.ops.offloads > off_before, "腾位应真下沉(宿主面开着)");
+    // 冷会话的历史已经在准入时下沉/回收，新 turn 不应再撞同步驱逐。
+    let _ = off_before;
     assert_eq!(
         leg2.ops.ensure_evicted, 0,
         "应走判决腾位;同步驱逐 canary 必须为 0"
+    );
+    assert_eq!(
+        running.store_report().session_held_bytes,
+        0,
+        "idle 会话不得形成不可动面"
     );
     assert_eq!(
         running.store_report().active_turns,

@@ -354,6 +354,14 @@ async fn service_main(
     let _ = ready.send(Ok(booted));
     // ④ 泵循环（收件/注入/取消/事件路由/压力收缩/每拍事实）
     let mut reason = pump::run(&mut running, rx, spec.perf_dump.clone(), facts, stop).await;
+    // ④b **优雅关停刷盘**（2026-11-27）：停服后没有下一拍，必须把仍驻留的
+    // KV 连续前缀一次写盘；常规 checkpoint 是 64 MiB/5s 小步，长会话来不及。
+    // 只对 Normal 做；Fatal/Panic 不把刷盘风险叠到故障路径上。
+    if matches!(&reason, ServiceExit::Normal) {
+        if let Err(e) = running.flush_kv_on_shutdown().await {
+            owl_shared::log_warn!("boot", "优雅关停刷盘未完整完成: {e}");
+        }
+    }
     // ⑤ TP 收尾显式化：peer/host staging 的正规释放口（Drop 只是兜底）
     if running.has_peer() {
         if let Err(e) = running.shutdown_tp().await {
