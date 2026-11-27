@@ -20,9 +20,18 @@ use std::pin::Pin;
 use super::observe::{BlockRef, BlockStats, NodeEvent, Tap, Want};
 use super::planner::BlockPool;
 
-/// AR-2 小包上限:verify m=8 × hidden 5120 × f16 = 80KiB;
-/// 256KiB 覆盖 verify/propose,且远小于 prefill chunk(1.3MB)。
+/// AR-2 小包上限(**按相位两档**,2026-11-27):
+/// - 基线 256KiB:verify m=8 × hidden 5120 × f16 = 80KiB;
+/// - **decode/spec 档抬到 384KiB**:批宽 4 的 verify 是 32 行 × 5120 × f16 =
+///   **320KiB**,原 256KiB 门槛让它掉进 fp8 两核腿(`ar_stage_f8`+`ar_reduce_f8`):
+///   实测 82µs/发 vs ar2@80KiB 的 23µs,且 fp8 腿会把残差流降成 fp8
+///   ⇒ 宽 4 的 verify 省 ~4ms/轮、数值还更准。
+/// - **prefill 保持 256KiB**:预填的 26~37 token 报文(如页边界快照切出来的
+///   32-token chunk)在旧门里走 fp8;若一并放宽会**改预填数值口径**
+///   (实测足以翻转模型思考前缀的分支)。判据 = `ctx.env.phase`。
 const TP_AR2_MAX_BYTES: usize = 256 * 1024;
+/// decode/spec 相位的 AR-2 上限(见上)。
+const TP_AR2_MAX_BYTES_DECODE: usize = 384 * 1024;
 
 /// host 小包快路上限:CE 的 3 节点(拷贝+signal+reduce)对 10KB 级包
 /// 节点税 > 带宽收益;这段直接走 barrier-only fused 单核(SM 写 peer host,
@@ -1444,12 +1453,24 @@ where
                     }
                     // **融合档**(§11.2;缺省关 —— 配置显式开):一核做完两段。
                     // 只非 fp8 载荷(fp8 腿仍两核 —— 阈值与 `ar_f8` 同源)。
-                    let f8_leg = tp.ar_f8 && n_bytes >= 262_144;
+                    // **AR-2 窗口按相位取**(见常量注):decode/spec 覆盖宽 4 的
+                    // verify(320KiB),prefill 维持旧口径(不动预填数值面)。
+                    let decode_like = matches!(
+                        ctx.env.phase,
+                        crate::env::EvalPhase::Decode | crate::env::EvalPhase::Spec
+                    );
+                    let ar2_cap = if decode_like {
+                        TP_AR2_MAX_BYTES_DECODE
+                    } else {
+                        TP_AR2_MAX_BYTES
+                    };
+                    // fp8 腿的门与 ar2 上限**同源**(2026-11-27):两个各自的硬编码
+                    // 262_144 会让「宽 4 的 decode verify(320KiB)」永远先被 f8 吃掉。
+                    let f8_leg = tp.ar_f8 && n_bytes > ar2_cap;
                     // **AR-2(2026-10-23)**:小包 graph 专用 barrier-only。
-                    // 只走非 fp8、≤256KiB;verify m=8 = 80KB 必须覆盖;大包/预填充仍走 fused 或两核。
                     // 10KB decode 实测 SGLang 一阶段 9.3µs vs owl fused+push 26.3µs;
                     // 目标 = 去掉 produced/consumed 信用/尾部 rendezvous/全线程 fence。
-                    let ar2_leg = tp.ar2 && !f8_leg && n_bytes <= TP_AR2_MAX_BYTES;
+                    let ar2_leg = tp.ar2 && !f8_leg && n_bytes <= ar2_cap;
                     if ar2_leg {
                         owl_shared::metrics::with_metrics_store(|s| {
                             s.counter_add("tp.ar.ar2", 1, file!(), line!())

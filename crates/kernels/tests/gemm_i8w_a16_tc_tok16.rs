@@ -24,7 +24,7 @@ use owl_kernels::contract::{Arg, Dtype, KernelSource, LaunchMsg};
 use owl_kernels::device::Exec;
 
 const ROWS: usize = 256; // 64 行/块 ⇒ 4 块
-const COLS: usize = 256; // 16 对齐
+const COLS: usize = 272; // 16 对齐且非 128 整倍 ⇒ 覆盖最后一片的残 k 与零填充
 
 fn lcg_u8(n: usize, seed: u32) -> Vec<u8> {
     (0..n)

@@ -924,3 +924,47 @@ fn marlin_w4a8_m_split_tail_parity() {
         assert_eq!(d_small, 0, "m=1040 的前 64 行与 m=64 单发不逐位一致");
     }
 }
+
+/// **decode 形状逐核带宽(2026-11-27)**:TP2 每 rank 的真实 n/k,m=8/16。
+/// 判据:若单核能跑 ~800GB/s,则 verify 慢在图内空隙;若只有 ~300GB/s,
+/// 则核本体就是瓶颈。
+#[ignore = "bench: marlin A8 decode 形状带宽"]
+#[test]
+fn marlin_a8_decode_shapes_bandwidth() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(dev).expect("ctx");
+    ctx.bind_to_thread().unwrap();
+    let stream = ctx.default_stream();
+    println!(
+        "\n{:>14} {:>3} {:>10} {:>9} {:>10} {:>9}",
+        "shape(n,k)", "m", "a8 µs", "GB/s", "%peak", "a16 µs"
+    );
+    let shapes: &[(usize, usize, &str)] = &[
+        (17408, 5120, "mlp gate+up/rank"),
+        (5120, 8704, "mlp down/rank"),
+        (4096, 5120, "attn qkv/rank"),
+        (5120, 3072, "attn o/rank"),
+        (8192, 5120, "gdn in/rank"),
+        (5120, 6144, "gdn out/rank"),
+        (248320, 5120, "lm head(full)"),
+    ];
+    for &(n, k, tag) in shapes {
+        for m in [8usize, 16, 32] {
+            let (us8, gbs8, _tf8) = bench_shape_a8(&ctx, &stream, n, k, m, false);
+            let (us16, _gbs16) = bench_shape(&ctx, &stream, n, k, m);
+            println!(
+                "{:>14} {:>3} {:>10.1} {:>9.1} {:>9.1}% {:>9.1}  {}",
+                format!("{n}x{k}"),
+                m,
+                us8,
+                gbs8,
+                gbs8 / PEAK_GBS * 100.0,
+                us16,
+                tag
+            );
+        }
+    }
+}
