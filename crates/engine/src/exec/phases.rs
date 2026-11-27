@@ -2221,6 +2221,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         fence: bool,
         // **M2：ring（= gdn_slot）**；`fold_ring` 存在时用它选图（记录槽绑本 ring 缓冲）。
         ring: usize,
+        // **M2 批记录直折**（2026-11-27）：Some=折批图 `r{i}` 的第 `lo` 行起的一段
+        // （turn0 = 0，turn1 = rows_per）；None = 折本 ring 单 verify 图的记录（旧路）。
+        // 批 verify 已证同一核能吃 varlen 段（`cu=[0,8,16]`）⇒ 段起点非 0 只是同一语义。
+        rec_lo: Option<usize>,
     ) -> Result<()> {
         owl_shared::log_debug!("spec-round", "fold:快照恢复起 rows={rows} slot={gdn_slot}");
         {
@@ -2237,14 +2241,26 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         }
         owl_shared::log_debug!("spec-round", "fold:图入队起 rows={rows}");
         let t_step = std::time::Instant::now();
-        let fg = if self.graphs.has_fold_ring(ring) {
+        // 批轮且直折图在场 ⇒ 直接折批图的记录（stage 已不必搬 384 条记录）
+        let direct = rec_lo.is_some() && self.graphs.has_fold_batch();
+        let fg = if direct {
+            self.graphs.fold_batch_mut(depth).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: "批记录直折图缺席（has_fold_batch=true 但取不到）".into(),
+                }
+            })?
+        } else if self.graphs.has_fold_ring(ring) {
             self.graphs.fold_ring_mut(ring, depth, rows)?
         } else {
             self.graphs.fold_mut(depth, rows)?
         };
-        // `cu` 必须每回复写:单图按最大 rows 捕获,核按 cu=[0,rows] 截断。
+        // `cu` 必须每回复写:单图按最大 rows 捕获,核按 `cu=[lo, lo+rows]` 截断。
+        let lo = rec_lo.filter(|_| direct).unwrap_or(0) as f32;
         let r = fg
-            .step(&[("slots", &[gdn_slot as f32]), ("cu", &[0.0, rows as f32])])
+            .step(&[
+                ("slots", &[gdn_slot as f32]),
+                ("cu", &[lo, lo + rows as f32]),
+            ])
             .await;
         if fence && r.is_ok() {
             fg.face_mut().sync().await?;

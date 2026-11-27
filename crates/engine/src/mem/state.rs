@@ -617,8 +617,6 @@ pub(crate) struct DraftBank {
     /// 那是**生命周期没绑到槽位**的典型（用户在 2026-11-27 指出）。
     /// 现按 `max_concurrency` 开槽：每个请求只用自己槽里的快照，互不覆盖。
     spec_snap: Vec<SpecSnapBuf>,
-    /// **双 turn spec verify 的每 turn 快照**（M2；2 份）。
-    spec_snap_batch: Option<Vec<SpecSnapBuf>>,
     /// **最终 query replay** 的 GDN 回滚缓冲(`[kvmem].query_replay`)。
     replay_snap: Option<SpecSnapBuf>,
     /// MTP 草稿链 KV 池(E5-M2b;独立页池,1 层)
@@ -679,7 +677,7 @@ pub(crate) struct FiTableBlocks {
 
 /// **M2 双 turn batch verify 原型开关**（当前关闭；开启前先修第二路状态漂移）。
 /// 图/scratch/快照三件都由此门控，避免生产档为 WIP 预留显存。
-pub(crate) const M2_BATCH_VERIFY: bool = false;
+pub(crate) const M2_BATCH_VERIFY: bool = true;
 
 /// DFlash2 草稿池几何(**state.rs 内单源**;数值来源 = z-lab 检查点家族定形
 /// = 5 层 × 8 KV 头 × hd128)。预算项与分配项都必须从这里派生 ——
@@ -924,8 +922,7 @@ impl StatePool {
 
     /// **投机回滚专用快照字节**(独立于前缀快照池)。按槽位求和。
     pub(crate) fn spec_snapshot_bytes(&self) -> usize {
-        let one = self
-            .draft
+        self.draft
             .spec_snap
             .iter()
             .map(|s| {
@@ -934,23 +931,7 @@ impl StatePool {
                     .map(|b| b.1 * elem_bytes(b.0.dtype))
                     .sum::<usize>()
             })
-            .sum::<usize>();
-        let batch: usize = self
-            .draft
-            .spec_snap_batch
-            .as_ref()
-            .map(|v| {
-                v.iter()
-                    .map(|s| {
-                        s.bufs
-                            .iter()
-                            .map(|b| b.1 * elem_bytes(b.0.dtype))
-                            .sum::<usize>()
-                    })
-                    .sum()
-            })
-            .unwrap_or(0);
-        one + batch
+            .sum()
     }
 
     /// **query replay 回滚缓冲字节**。
@@ -1918,56 +1899,6 @@ impl StatePool {
         crate::mem_mrec("spec.snap.send", t_send.elapsed());
         let _ = n;
         Ok(())
-    }
-
-    /// 单 turn spec 快照 → 批 verify 槽（M2）。
-    pub(crate) async fn store_spec_snap_to_batch<D: DeviceClient>(
-        &self,
-        face: &mut D,
-        ring: usize,
-        slot: usize,
-    ) -> Result<()> {
-        let src = self.draft.spec_snap.get(ring).ok_or_else(|| {
-            ModelError::Msg(format!("spec 快照槽 {ring} 未分配（槽位数 = max_batch）"))
-        })?;
-        let dst = self
-            .draft
-            .spec_snap_batch
-            .as_ref()
-            .and_then(|v| v.get(slot))
-            .ok_or_else(|| ModelError::Msg(format!("批 spec 快照槽 {slot} 未分配")))?;
-        let copies: Vec<_> = src
-            .bufs
-            .iter()
-            .zip(dst.bufs.iter())
-            .map(|(s, d)| (s.0.clone(), 0usize, d.0.clone(), 0usize, s.1 * 4))
-            .collect();
-        face.copy_batch(copies.as_slice()).await
-    }
-
-    /// 批 verify 槽 → 单 turn spec 快照（M2；逐 turn finish 前恢复）。
-    pub(crate) async fn load_spec_snap_from_batch<D: DeviceClient>(
-        &self,
-        face: &mut D,
-        ring: usize,
-        slot: usize,
-    ) -> Result<()> {
-        let dst = self.draft.spec_snap.get(ring).ok_or_else(|| {
-            ModelError::Msg(format!("spec 快照槽 {ring} 未分配（槽位数 = max_batch）"))
-        })?;
-        let src = self
-            .draft
-            .spec_snap_batch
-            .as_ref()
-            .and_then(|v| v.get(slot))
-            .ok_or_else(|| ModelError::Msg(format!("批 spec 快照槽 {slot} 未分配")))?;
-        let copies: Vec<_> = src
-            .bufs
-            .iter()
-            .zip(dst.bufs.iter())
-            .map(|(s, d)| (s.0.clone(), 0usize, d.0.clone(), 0usize, s.1 * 4))
-            .collect();
-        face.copy_batch(copies.as_slice()).await
     }
 
     /// spec 快照恢复(E5-M2;部分接受后):专用缓冲 → 会话格(反向 D2D)。
@@ -3002,16 +2933,6 @@ impl DraftBank {
         } else {
             Vec::new()
         };
-        let spec_snap_batch = if M2_BATCH_VERIFY && spec && paged && plan.max_batch > 1 {
-            let mut v = Vec::with_capacity(2);
-            for i in 0..2 {
-                v.push(alloc_spec_snap(face, &dims, n_gdn, &format!("specb{i}")).await?);
-            }
-            Some(v)
-        } else {
-            None
-        };
-        // 最终 query replay 的 GDN 回滚缓冲(当前仅 spec off 档启用)
         let replay_snap = if plan.query_replay && paged {
             let mut bufs = Vec::new();
             for _ in 0..n_gdn {
@@ -3026,7 +2947,6 @@ impl DraftBank {
         };
         Ok(DraftBank {
             spec_snap,
-            spec_snap_batch,
             replay_snap,
             mtp_kvs,
             mtp_pages,

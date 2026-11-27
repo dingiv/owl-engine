@@ -1,7 +1,7 @@
 //! spec 轮机器(execute_spec_round)+ 块表写 + GDN 快照
 use super::*;
 use crate::spec_runtime::DraftHead as _;
-use crate::GraphPlan;
+
 use owl_models::ModelError;
 
 /// **采样惩罚的历史窗**(tok):只回看最近这么多已发 token。
@@ -170,12 +170,12 @@ pub(crate) struct SpecPrepared {
     hist: Vec<u32>,
     seed_base: u64,
     xqa_pt_v: Vec<f32>,
-    /// 批 verify 的 GDN 快照槽位（None = 单 turn，使用 DraftBank.spec_snap）
-    snap_slot: Option<usize>,
     /// 批 verify 预计算结果（None = 本函数自己跑 verify_round）
     verify: Option<SpecVerify>,
     /// 本 turn 属于双 turn 合批轮（finish 走两 rank 对称的 eager fold）
     batch: bool,
+    /// 合批轮里本 turn 的行组号（0/1）：fold 从批图记录的 `turn_idx·rows_per` 行起折。
+    turn_idx: Option<usize>,
 }
 
 pub(crate) struct SpecVerify {
@@ -338,9 +338,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             hist,
             seed_base,
             xqa_pt_v,
-            snap_slot: None,
             verify: None,
             batch: false,
+            turn_idx: None,
         })
     }
 
@@ -387,17 +387,16 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             mut hist,
             seed_base,
             xqa_pt_v,
-            snap_slot,
             verify,
             batch,
+            turn_idx,
         } = p;
         let prof = self.boot.probes.step_profile;
         let mut t_rollback = std::time::Duration::ZERO;
         let mut t_propose = t_drafts;
-        if let Some(slot) = snap_slot {
-            // 源/目标是**本 turn 的槽**（`gdn_slot`）与批槽（turn 索引）
-            self.copy_batch_spec_snap_to_single(gdn_slot, slot).await?;
-        }
+        // ★ **快照天然按槽位（2026-11-27）**：`DraftBank.spec_snap` 以 `gdn_slot`
+        // 索引 ⇒ 本 turn 的 prep 拍的那份就是自己的那份，finish 前**不需要**任何
+        // "批槽 ↔ 槽 ring" 往返搬运（旧 M2 的 store/load 两级 D2D 已删）。
         let (ids, hidden, records, hidden_owned, row_logits, cand_rows, t_v) =
             if let Some(v) = verify {
                 (
@@ -990,6 +989,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 而 fold 图在 TP2 双流下正确。⇒ 让 M2 重新走 fold 图（同时省 ~20ms/轮）。
         let eager_fold =
             self.boot.probes.force_eager_fold || self.dev.spec_rt.force_eager_fold;
+        // **批记录直折**（2026-11-27）：合批轮里 `records` 直接就是批 verify 图的
+        // 2×rows_per 行记录块（stage 不再搬）⇒ fold 用 `cu=[lo, lo+rows]` 折本 turn 那一段。
+        let fold_lo = turn_idx.map(|t| t * (depth + 1));
         if m < depth {
             let ts = std::time::Instant::now();
             // 记录齐 = 可折(图态桶 / eager fold_tree 两路都吃记录);
@@ -1018,8 +1020,16 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     .flatten()
                 {
                     let t_b = std::time::Instant::now();
-                    self.spec_fold_to(gdn_slot, &records, b - pos, depth, eager_fold, batch)
-                        .await?;
+                    self.spec_fold_to(
+                        gdn_slot,
+                        &records,
+                        b - pos,
+                        depth,
+                        eager_fold,
+                        batch,
+                        fold_lo,
+                    )
+                    .await?;
                     let t_fold1 = t_b.elapsed();
                     // 尾 token = 本轮已提交、尚未进 `act.out` 的那几枚
                     let tail = &toks[..b - 1 - pos];
@@ -1051,7 +1061,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     }
                 }
                 owl_shared::log_debug!("spec-round", "非边界:fold(m+1={}) 起", m + 1);
-                self.spec_fold_to(gdn_slot, &records, m + 1, depth, eager_fold, batch).await?;
+                self.spec_fold_to(gdn_slot, &records, m + 1, depth, eager_fold, batch, fold_lo)
+                    .await?;
                 owl_shared::log_debug!("spec-round", "非边界:fold 完");
             } else {
                 // eager fallback:旧路 —— 前缀重放(整模前向,已接受行
@@ -1635,330 +1646,299 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         Ok(())
     }
 
-    /// 把 batch verify 的某一路输出行拷进**单 verify 图**输出槽，读回
-    /// ids/logits/cand，构造与 `verify_round` 同形的结果。
-    async fn stage_batch_turn(
+    /// **批 verify → 逐路单 verify 图槽（一次搬完两路）**，返回逐路 `SpecVerify`。
+    ///
+    /// 合并的理由（2026-11-27 实测）：单路 stage 实测 1.7ms，其中字节数只占零头
+    /// （hid+5 taps+128 记录 ≈ 1.5MB），大头是**每条 `copy_batch` 之后的跨 face
+    /// 排干**（旧实现每路 2 次 sync × 2 rank = 4 次，两路 8 次全串行）。两路合并 ⇒
+    /// 每 rank 一条 `copy_batch`、一次 session 排干、一次逐 ring 的 verify 面排干
+    /// （两 rank 用 `join2` 并发），`tok` 槽也只读一次。
+    ///
+    /// **不搬 `logits`（贪心档）**：8 行 × 词表 = 2.4MB/路 的 D2D 纯属白搬 ——
+    /// 贪心档的 id 由批图 `tok` 槽（16 行 argmax）给出；采样档（且不走候选面）
+    /// 才需要完整分布，这时才把 `logits` 列进搬运表。
+    async fn stage_batch_all(
         &mut self,
-        prep: &SpecPrepared,
-        turn_idx: usize,
+        preps: &[&SpecPrepared],
         depth: usize,
         elapsed: std::time::Duration,
-    ) -> Result<SpecVerify> {
+    ) -> Result<Vec<SpecVerify>> {
         let rows_per = depth + 1;
-        let total_rows = rows_per * 2;
+        let total_rows = rows_per * preps.len();
         let n_records = self.dev.pool.gdn_count()
             * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
-        // 注意：batch verify 的 `tok` 槽走 Concat 固定 8 槽，T=16 时后半行
-        // 不可用；ids 统一从 logits 行 argmax 派生，`tok` 不参与。
-        let mut names: Vec<String> = vec!["hid".into(), "logits".into(), "cand".into()];
+        // **记录不搬**（2026-11-27）：直折图把记录槽直接绑在批图 `r{i}` 上，
+        // fold 用 `cu=[turn·rows_per, …]` 折本 turn 那一段 ⇒ 每轮省 384×2 条 D2D。
+        // 直折图缺席时退回"搬记录 + 本 ring fold 图"（旧路，正确性等价）。
+        let direct_rec = self.dev.graphs.has_fold_batch();
+        // 恒搬项：hid + taps + cand（`cand` 只在采样图里存在，缺则跳）
+        let mut names: Vec<String> = vec!["hid".into(), "cand".into()];
         for i in 0..5 {
             names.push(format!("tap{i}"));
         }
-        for i in 0..n_records {
-            names.push(format!("r{i}"));
-        }
-        let ring = prep.gdn_slot;
-        // **是否需要全行 logits**（唯一判据，与下方 `row_logits` 同源）：
-        // 采样档(且不走候选面)才需要完整分布；贪心档只要各行 argmax。
-        // 贪心档改从**图内 `tok` 槽**取 id（16 行槽本来就够）⇒ 省掉每路
-        // 4MB D2D + 4MB D2H + 2M 元素的主机 argmax（实测 stage 10.4ms → ~1ms）。
-        let need_logits = prep.sampler_on && !prep.use_cand;
-        // **按 rank 的 dst 表**：块 id 嵌 ledger（rank 维），跨 rank 复用会
-        // `[copyb-dst-arg] 跨账本块`（本轮踩过）。
-        // **M2：dst = 本槽自己的 verify 图输出槽**（slot 0 = `verify`，其余 = `verify_ring`），
-        // 所以不再需要任何 per-ring 结果缓冲 —— 图自带槽，天然隔离。
-        let m2_of = |graphs: &crate::graph::graph_fleet::GraphFleet<D>| {
-            let mut m: std::collections::HashMap<String, (owl_iface::contract::Bytes, usize)> =
-                std::collections::HashMap::new();
-            if let Some(vg_slot) = graphs.verify_slot(depth, ring) {
-                for n in &names {
-                    if let (Some(b), Some(k)) = (vg_slot.output_block(n), vg_slot.output_elems(n)) {
-                        m.insert(n.clone(), (b, k));
-                    }
-                }
+        if !direct_rec {
+            for i in 0..n_records {
+                names.push(format!("r{i}"));
             }
-            m
-        };
-        let m2_blocks = m2_of(&self.dev.graphs);
-        let m2_blocks_peer = self.peer.as_ref().map(|p| m2_of(&p.graphs));
-        let copies_for = |m2b: &std::collections::HashMap<String, (owl_iface::contract::Bytes, usize)>,
-                          bg: &GraphPlan<D>,
-                          vg: &GraphPlan<D>|
-         -> Result<Vec<_>> {
+        }
+        let want_logits: Vec<bool> =
+            preps.iter().map(|p| p.sampler_on && !p.use_cand).collect();
+        // **按 rank 建搬运表**：块 id 嵌 ledger（rank 维），跨 rank 复用会
+        // `[copyb-dst-arg] 跨账本块`。dst = 本 ring 自己的 verify 图输出槽
+        //（slot 0 = `verify`，其余 = `verify_ring`）⇒ 天然隔离，无需结果缓冲。
+        let build = |graphs: &crate::graph::graph_fleet::GraphFleet<D>| -> Result<Vec<_>> {
+            let bg = graphs.spec_batch_verify().ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: "batch verify 图缺席(stage)".into(),
+                }
+            })?;
             let mut copies = Vec::new();
-            for name in &names {
-                let (Some(src), Some(dst)) = (
-                    bg.output_block(name),
-                    m2b.get(name).map(|(b, _)| b.clone()).or_else(|| vg.output_block(name)),
-                ) else {
-                    continue;
-                };
-                let src_elems = bg.output_elems(name).ok_or_else(|| {
+            for (ti, p) in preps.iter().enumerate() {
+                let vg = graphs.verify_slot(depth, p.gdn_slot).ok_or_else(|| {
                     ModelError::EngineInvariant {
-                        what: format!("batch verify 输出 {name} 无声明元素数"),
+                        what: format!("单 verify 图缺席(stage ring={})", p.gdn_slot),
                     }
                 })?;
-                let dst_elems = match m2b.get(name) {
-                    Some((_, n)) => *n,
-                    None => vg.output_elems(name).ok_or_else(|| {
+                let mut row_names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                if want_logits[ti] {
+                    row_names.push("logits");
+                }
+                for name in row_names {
+                    let (Some(src), Some(dst)) = (bg.output_block(name), vg.output_block(name))
+                    else {
+                        continue;
+                    };
+                    let src_elems = bg.output_elems(name).ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: format!("batch verify 输出 {name} 无声明元素数"),
+                        }
+                    })?;
+                    let dst_elems = vg.output_elems(name).ok_or_else(|| {
                         ModelError::EngineInvariant {
                             what: format!("单 verify 输出 {name} 无声明元素数"),
                         }
-                    })?,
-                };
-                if src_elems % total_rows != 0 || dst_elems % rows_per != 0 {
-                    return Err(ModelError::EngineInvariant {
-                        what: format!(
-                            "batch verify 输出 {name} 行宽不整除:src {src_elems} / {total_rows}, dst {dst_elems} / {rows_per}"
-                        ),
-                    });
+                    })?;
+                    if src_elems % total_rows != 0 || dst_elems % rows_per != 0 {
+                        return Err(ModelError::EngineInvariant {
+                            what: format!(
+                                "batch verify 输出 {name} 行宽不整除:src {src_elems} / {total_rows}, dst {dst_elems} / {rows_per}"
+                            ),
+                        });
+                    }
+                    let src_row_elems = src_elems / total_rows;
+                    let dst_row_elems = dst_elems / rows_per;
+                    if src_row_elems != dst_row_elems {
+                        return Err(ModelError::EngineInvariant {
+                            what: format!(
+                                "batch verify 输出 {name} 行宽不一致:src {src_row_elems} dst {dst_row_elems}"
+                            ),
+                        });
+                    }
+                    let esz = bg.output_dtype(name).unwrap_or(src.dtype).size_bytes();
+                    let row_bytes = src_row_elems * esz;
+                    copies.push((
+                        owl_iface::contract::Bytes::new(src.id, 0, Dtype::F32, 1),
+                        ti * rows_per * row_bytes,
+                        owl_iface::contract::Bytes::new(dst.id, 0, Dtype::F32, 1),
+                        0usize,
+                        rows_per * row_bytes,
+                    ));
                 }
-                let src_row_elems = src_elems / total_rows;
-                let dst_row_elems = dst_elems / rows_per;
-                if src_row_elems != dst_row_elems {
-                    return Err(ModelError::EngineInvariant {
-                        what: format!(
-                            "batch verify 输出 {name} 行宽不一致:src {src_row_elems} dst {dst_row_elems}"
-                        ),
-                    });
-                }
-                let esz = bg.output_dtype(name).unwrap_or(src.dtype).size_bytes();
-                let row_bytes = src_row_elems * esz;
-                copies.push((
-                    src.id,
-                    turn_idx * rows_per * row_bytes,
-                    dst.id,
-                    0usize,
-                    rows_per * row_bytes,
-                ));
             }
             Ok(copies)
         };
-        {
-            let bg = self
-                .dev
-                .graphs
-                .spec_batch_verify()
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "batch verify 图缺席(stage)".into(),
-                })?;
-            let vg = self
-                .dev
-                .graphs
-                .verify_of(depth)
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "单 verify 图缺席(stage)".into(),
-                })?;
-            let copies = copies_for(&m2_blocks, bg, vg)?;
-            // **拷贝发在 verify 图自己的 face 上**（2026-11-26 TP2 heisenbug）：
-            // 目的地是 verify 图的输出块，消费它的是 fold/propose 图（同一 face 族）。
-            // 原先发在 session face 上，再靠 `sync()` 跨 face 交接 —— 实测在 TP2
-            // 合批档不可靠（关掉诊断即复现乱码）。同 face 发 ⇒ FIFO 保序，无需跨面栅栏。
-            let copies: Vec<_> = copies
-                .into_iter()
-                .map(|(sid, so, did, dof, n)| {
-                    (
-                        owl_iface::contract::Bytes::new(sid, 0, Dtype::F32, 1),
-                        so,
-                        owl_iface::contract::Bytes::new(did, 0, Dtype::F32, 1),
-                        dof,
-                        n,
-                    )
-                })
-                .collect();
-            // copy_batch 只用 id/偏移/字节数；dtype/len 不参与实际搬运。
-            self.dev.graphs.session.face_mut().copy_batch(&copies).await?;
-        }
-        if let Some(p) = self.peer.as_mut() {
-            let bg = p
-                .graphs
-                .spec_batch_verify()
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "peer batch verify 图缺席(stage)".into(),
-                })?;
-            let vg = p
-                .graphs
-                .verify_of(depth)
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "peer 单 verify 图缺席(stage)".into(),
-                })?;
-            let copies = copies_for(m2_blocks_peer.as_ref().unwrap_or(&m2_blocks), bg, vg)?;
-            let copies: Vec<_> = copies
-                .into_iter()
-                .map(|(sid, so, did, dof, n)| {
-                    (
-                        owl_iface::contract::Bytes::new(sid, 0, Dtype::F32, 1),
-                        so,
-                        owl_iface::contract::Bytes::new(did, 0, Dtype::F32, 1),
-                        dof,
-                        n,
-                    )
-                })
-                .collect();
-            p.graphs.session.face_mut().copy_batch(&copies).await?;
-        }
-        // 拷贝在 session face 的 COMPUTE 流上；verify/fold/propose 图读输出走
-        // **各自的 face/流**，必须先把拷贝排干再读（否则读旧输出 = 两路 target 分叉）。
-        //
-        // ⚠️ **2026-11-26 TP2 heisenbug 修复**：只 sync session face 不够 ——
-        // 批路径下 tap/记录是由 `copy_batch` 写在 **session face** 上、而消费它们的是
-        // fold 图与 propose 图（各有自己的 face）。加了 `draft_trace` 的额外 D2H
-        // 同步后文本就正常、关掉就乱，正是这条缺口的指纹。这里把两侧的
-        // verify 图 face 也一并排干（单卡走同一分支，零语义变化）。
-        self.dev.graphs.session.face_mut().sync().await?;
-        if let Ok(vg) = self.dev.graphs.verify_mut(depth) {
-            vg.face_mut().sync().await?;
-        }
-        if let Some(p) = self.peer.as_mut() {
-            p.graphs.session.face_mut().sync().await?;
-            if let Ok(vg) = p.graphs.verify_mut(depth) {
-                vg.face_mut().sync().await?;
+        let t_build = std::time::Instant::now();
+        let c0 = build(&self.dev.graphs)?;
+        let c1 = match self.peer.as_ref() {
+            Some(p) => Some(build(&p.graphs)?),
+            None => None,
+        };
+        let d_build = t_build.elapsed();
+        let t_copy = std::time::Instant::now();
+        // 需要排干的 verify 面 = 本轮用到的每个 ring（+ 主 verify 面，ring0 已在其中）
+        let mut rings: Vec<usize> = preps.iter().map(|p| p.gdn_slot).collect();
+        rings.sort_unstable();
+        rings.dedup();
+        let (dev, peer) = (&mut self.dev, self.peer.as_mut());
+        match peer {
+            None => {
+                dev.graphs.session.face_mut().copy_batch(&c0).await?;
+                dev.graphs.session.face_mut().sync().await?;
+                for r in &rings {
+                    if let Some(vg) = dev.graphs.verify_slot_mut(depth, *r) {
+                        vg.face_mut().sync().await?;
+                    }
+                }
             }
-            if self.boot.probes.m2_diag_stage {
-                let r0 = p
-                    .graphs
-                    .verify_mut(depth)?
-                    .read_output_f32("r0")
-                    .await?;
-                let sum = r0.iter().take(64).map(|x| x.abs()).sum::<f32>();
-                owl_shared::log_info!(
-                    "spec-diag",
-                    "peer staged r0 turn={turn_idx} head={:?} sum0={sum:.3}",
-                    &r0[..4.min(r0.len())]
-                );
+            Some(p) => {
+                let c1 = c1.unwrap_or_default();
+                let (rings0, rings1) = (rings.clone(), rings.clone());
+                let (r0, r1) = crate::exec::join2(
+                    async {
+                        dev.graphs.session.face_mut().copy_batch(&c0).await?;
+                        dev.graphs.session.face_mut().sync().await?;
+                        for r in &rings0 {
+                            if let Some(vg) = dev.graphs.verify_slot_mut(depth, *r) {
+                                vg.face_mut().sync().await?;
+                            }
+                        }
+                        Ok::<(), ModelError>(())
+                    },
+                    async {
+                        p.graphs.session.face_mut().copy_batch(&c1).await?;
+                        p.graphs.session.face_mut().sync().await?;
+                        for r in &rings1 {
+                            if let Some(vg) = p.graphs.verify_slot_mut(depth, *r) {
+                                vg.face_mut().sync().await?;
+                            }
+                        }
+                        Ok::<(), ModelError>(())
+                    },
+                )
+                .await;
+                r1?;
+                r0?;
             }
         }
-        // ── 贪心档:图内 argmax 槽(16 行)直接取本路 8 个 id ──
-        let tok_ids: Option<Vec<u32>> = if need_logits {
-            None
-        } else {
-            let bg = self
-                .dev
-                .graphs
-                .spec_batch_verify_mut()
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "batch verify 图缺席(stage tok)".into(),
-                })?;
-            let all = bg.read_output_f32("tok").await?;
-            let lo = turn_idx * rows_per;
-            if all.len() < lo + rows_per {
+        let d_copy = t_copy.elapsed();
+        let t_tok = std::time::Instant::now();
+        // ── 贪心档：批图 `tok` 槽（16 行 argmax）一次读完，逐路切片 ──
+        let toks = self
+            .dev
+            .graphs
+            .spec_batch_verify_mut()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "batch verify 图缺席(stage tok)".into(),
+            })?
+            .read_output_f32("tok")
+            .await?;
+        let d_tok = t_tok.elapsed();
+        let t_asm = std::time::Instant::now();
+        let vocab = self.dev.boot.model.vocab_size();
+        let mut out = Vec::with_capacity(preps.len());
+        // 采样档的整行分布（每路一份，逐路取用）
+        let mut pending_logits: Option<Vec<f32>> = None;
+        for (ti, p) in preps.iter().enumerate() {
+            let ring = p.gdn_slot;
+            let lo = ti * rows_per;
+            if toks.len() < lo + rows_per {
                 return Err(ModelError::EngineInvariant {
                     what: format!(
                         "batch verify tok 槽 {} < 行区间 [{lo}, {})",
-                        all.len(),
+                        toks.len(),
                         lo + rows_per
                     ),
                 });
             }
-            Some(all[lo..lo + rows_per].iter().map(|x| *x as u32).collect())
-        };
-        let logits: Vec<f32> = if !need_logits {
-            // 贪心档：不搬也不读（4MB/路 D2H 与 2M 元素主机 argmax 全省）
-            Vec::new()
-        } else {
-            match m2_blocks.get("logits") {
-                Some((b, n)) => {
-                    let mut buf = vec![0u8; n * 2]; // F16
-                    self.dev.graphs.session.face_mut().dtoh(b, &mut buf).await?;
-                    buf.chunks_exact(2)
-                        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                        .collect::<Vec<f32>>()
-                }
-                None => {
-                    let vg = self.dev.graphs.verify_mut(depth)?;
-                    vg.read_output_f32("logits").await?
-                }
-            }
-        };
-        let vocab = self.dev.boot.model.vocab_size();
-        if let Some(ids) = tok_ids.clone() {
-            // 贪心档:tokens 由设备 argmax 给出(与单流 `tok` 槽同源同算子)
-            debug_assert_eq!(ids.len(), rows_per);
-        }
-        if logits.is_empty() {
-            // 贪心档不读 logits ⇒ 跳过尺寸自检，ids 走 tok（见下）
-        } else if logits.len() < rows_per * vocab {
-            return Err(ModelError::EngineInvariant {
-                what: format!(
-                    "batch verify logits 槽 {} < {}×{}",
-                    logits.len(),
-                    rows_per,
-                    vocab
-                ),
-            });
-        }
-        let ids: Vec<u32> = match tok_ids {
-            Some(v) => v,
-            None => (0..rows_per)
-                .map(|r| {
-                    logits[r * vocab..(r + 1) * vocab]
-                        .iter()
-                        .enumerate()
-                        .fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| {
-                            if x > a.1 { (i, x) } else { a }
-                        })
-                        .0 as u32
-                })
-                .collect(),
-        };
-        let row_logits = if prep.sampler_on && !prep.use_cand {
-            Some(logits)
-        } else {
-            None
-        };
-        let cand_rows = if prep.use_cand {
-            let cv = match m2_blocks.get("cand") {
-                Some((b, n)) => {
-                    let mut buf = vec![0u8; n * 4];
-                    self.dev.graphs.session.face_mut().dtoh(b, &mut buf).await?;
-                    buf.chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect::<Vec<f32>>()
-                }
-                None => {
-                    let vg = self.dev.graphs.verify_mut(depth)?;
-                    vg.read_output_f32("cand").await?
-                }
-            };
-            Some(crate::exec::parse_local_cands(&cv))
-        } else {
-            None
-        };
-        let hidden = match m2_blocks.get("hid") {
-            Some((b, _)) => b.clone(),
-            None => self
-                .dev
-                .graphs
-                .verify_mut(depth)?
-                .output_block("hid")
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "verify 图输出槽 hid 缺席(stage)".into(),
-                })?,
-        };
-        let mut records = Vec::with_capacity(n_records);
-        for i in 0..n_records {
-            let b = match m2_blocks.get(&format!("r{i}")) {
-                Some((b, _)) => b.clone(),
-                None => self
+            let ids: Vec<u32> = if want_logits[ti] {
+                // 采样档：整行分布回读 + host argmax（与单流同式）
+                let logits = self
                     .dev
                     .graphs
-                    .verify_mut(depth)?
-                    .output_block(&format!("r{i}"))
+                    .verify_slot_mut(depth, ring)
                     .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("verify 图输出槽 r{i} 缺席(stage)"),
-                    })?,
+                        what: format!("单 verify 图缺席(stage logits ring={ring})"),
+                    })?
+                    .read_output_f32("logits")
+                    .await?;
+                if logits.len() < rows_per * vocab {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "batch verify logits 槽 {} < {}×{}",
+                            logits.len(),
+                            rows_per,
+                            vocab
+                        ),
+                    });
+                }
+                let ids: Vec<u32> = (0..rows_per)
+                    .map(|r| {
+                        logits[r * vocab..(r + 1) * vocab]
+                            .iter()
+                            .enumerate()
+                            .fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| {
+                                if x > a.1 { (i, x) } else { a }
+                            })
+                            .0 as u32
+                    })
+                    .collect();
+                pending_logits = Some(logits);
+                ids
+            } else {
+                toks[lo..lo + rows_per].iter().map(|x| *x as u32).collect()
             };
-            records.push(b);
+            let cand_rows = if p.use_cand {
+                let cv = self
+                    .dev
+                    .graphs
+                    .verify_slot_mut(depth, ring)
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: format!("单 verify 图缺席(stage cand ring={ring})"),
+                    })?
+                    .read_output_f32("cand")
+                    .await?;
+                Some(crate::exec::parse_local_cands(&cv))
+            } else {
+                None
+            };
+            let vg = self
+                .dev
+                .graphs
+                .verify_slot(depth, ring)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("单 verify 图缺席(stage hid/r* ring={ring})"),
+                })?;
+            let hidden = vg.output_block("hid").ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: "verify 图输出槽 hid 缺席(stage)".into(),
+                }
+            })?;
+            let mut records = Vec::with_capacity(n_records);
+            if direct_rec {
+                // 直折档：records 只作"记录齐"的事实位（fold 图自己绑了这批块，
+                // 逐行视图由 `cu` 选段）；块取自**批图**，与 fold 图烘的指针同源。
+                let bg = self
+                    .dev
+                    .graphs
+                    .spec_batch_verify()
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "batch verify 图缺席(stage records)".into(),
+                    })?;
+                for i in 0..n_records {
+                    records.push(bg.output_block(&format!("r{i}")).ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: format!("batch verify 图输出槽 r{i} 缺席(stage)"),
+                        }
+                    })?);
+                }
+            } else {
+                for i in 0..n_records {
+                    records.push(vg.output_block(&format!("r{i}")).ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: format!("verify 图输出槽 r{i} 缺席(stage)"),
+                        }
+                    })?);
+                }
+            }
+            out.push(SpecVerify {
+                ids,
+                hidden,
+                records,
+                hidden_owned: false,
+                row_logits: pending_logits.take(),
+                cand_rows,
+                elapsed,
+            });
         }
-        Ok(SpecVerify {
-            ids,
-            hidden,
-            records,
-            hidden_owned: false,
-            row_logits,
-            cand_rows,
-            elapsed,
-        })
+        if self.boot.probes.step_profile {
+            owl_shared::log_info!(
+                "stage-prof",
+                "build={d_build:?} copy+sync={d_copy:?} tok={d_tok:?} asm={:?} n_copies={}",
+                t_asm.elapsed(),
+                c0.len()
+            );
+        }
+        Ok(out)
     }
 
     /// **双 turn spec 轮**（M2）：准备两路 → 一次 batch verify → 逐 turn finish。
@@ -1983,22 +1963,18 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let mut t_exec = std::time::Duration::ZERO;
         let mut preps: Vec<(u64, SpecPrepared)> = Vec::with_capacity(2);
         let t_prep0 = std::time::Instant::now();
-        for (i, r) in rows.iter().enumerate() {
+        for r in rows.iter() {
             self.turns.select(Some(r.turn));
-            // ★ **批路径必须逐路重拍快照（2026-11-26 定谳）**：
-            // spec 快照只有**一份共享单缓冲**，而 `ensure_spec_snap` 在
-            // `spec_snap_valid` 为真时短路复用。批路径把它当"每路一份"用：
-            // 第一路拍完（valid=true）后，第二路的 prep 会**直接复用第一路的
-            // 快照** ⇒ 第二路的 fold 从别人的 GDN 态起卷 ⇒ target 与草稿分叉
-            // （实测 AL≈1.00、文本乱码；两路进度不同时差异最大）。
-            // 显式作废后，`ensure_spec_snap` 会重拍并顺带 `invalidate_spec_snaps_except`。
+            // ★ **逐路必拍快照**（2026-11-26 定谳；2026-11-27 槽位化后语义更硬）：
+            // 快照缓冲按 `gdn_slot` 一槽一份，两路不互相覆盖；但 `spec_snap_valid`
+            // 是**每 turn 的上轮残留标记**，本轮的成对 verify 仍必须从本轮的
+            // 轮首态起算 ⇒ 每次 prep 前显式作废，强制重拍。
             self.tspec()?.spec_snap_valid = false;
             let mut p = self
                 .prepare_spec_round(r.token, r.pos, r.gdn_slot, r.grew, r.depth)
                 .await?;
-            self.store_single_spec_snap_to_batch(r.gdn_slot, i).await?;
-            p.snap_slot = Some(i);
             p.batch = true;
+            p.turn_idx = Some(preps.len());
             preps.push((r.turn, p));
         }
         t_prep = t_prep0.elapsed();
@@ -2082,8 +2058,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 // ★ **先回到本 turn 的正确起点**：批 verify 已把 GDN 池推到
                 // `pos+rows`，而 solo 要复现"从 pos 起算"。不恢复就比 ⇒ 起点不同
                 // ⇒ 假差异（本轮踩过：那 15~30% 大半是这么来的）。
-                // 恢复后 `execute_spec_round` 开头还会再 copy+restore 一次，安全。
-                self.copy_batch_spec_snap_to_single(p0.gdn_slot, 0).await?;
+                // 快照按 `gdn_slot` 存 ⇒ 直接恢复本 turn 的那份，无需批槽中转
+                //（solo 起点恢复后，`execute_spec_round` 开头还会再 restore 一次，安全）。
                 {
                     let (dev, peer) = (&mut self.dev, self.peer.as_mut());
                     crate::exec::mirror2!(dev, peer,
@@ -2091,7 +2067,6 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         p => p.pool.restore_spec_snap(p.graphs.session.face_mut(), p0.gdn_slot))?;
                 }
                 // 再取批图行组 0 的 tap0（solo verify 会覆盖单图槽，但不动批图）
-                let rows_per = depth + 1;
                 let batch_tap = self
                     .dev
                     .graphs
@@ -2600,12 +2575,21 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
         }
         t_gate = t_gate0.elapsed();
-        // 第一路：stage → finish；第二路同样。batch 输出槽在两路 finish 之间保持不变。
+        // ── stage：**两路一次搬完**（每 rank 一条 copy_batch + 一次排干）──
+        // 旧形态是"stage0 → exec0 → stage1 → exec1"，每路各自 4 次跨 face 排干、
+        // 全串行 ⇒ 3.4ms/轮。两路合并后只剩一次搬运 + 一次排干（两 rank 并发）。
         let t_stage0 = std::time::Instant::now();
+        let mut staged = if batch_verify_ok {
+            let refs: Vec<&SpecPrepared> = preps.iter().map(|(_, p)| p).collect();
+            self.stage_batch_all(&refs, depth, t_v).await?
+        } else {
+            Vec::new()
+        };
+        t_stage = t_stage0.elapsed();
         let (turn0, mut p0) = preps.remove(0);
         self.turns.select(Some(turn0));
         if batch_verify_ok {
-            let v0 = self.stage_batch_turn(&p0, 0, depth, t_v).await?;
+            let v0 = staged.remove(0);
             if self.boot.probes.draft_trace {
                 owl_shared::log_info!(
                     "spec-diag",
@@ -2636,8 +2620,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         first_q.append(&mut self.turns.pending_events);
         let (turn1, mut p1) = preps.remove(0);
         self.turns.select(Some(turn1));
+        // 第二路已在 stage 合并时搬完 ⇒ 这里只取结果（零设备动作）
         let v1_opt = if batch_verify_ok {
-            Some(self.stage_batch_turn(&p1, 1, depth, t_v).await?)
+            Some(staged.remove(0))
         } else {
             None
         };
@@ -2753,6 +2738,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         eager: bool,
         // 批轮栅栏（见 `fold_step_dev`）：只有 M2 批路径需要，单流恒 false。
         fence_after: bool,
+        // 批记录直折的行起点（None = 旧路：折本 ring 单 verify 图的记录）
+        rec_lo: Option<usize>,
     ) -> Result<()> {
         if rows == 0 || rows > depth {
             return Err(ModelError::Msg(format!(
@@ -2765,7 +2752,16 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // **合批 finish 走双 rank 对称的 eager fold**（2026-11-25）：
         // fold 图在 rows<depth 的双流路径上实测会把状态写坏（第二路 target
         // 归零）；eager 快照+记录重放在单流已验证，且此处对两 rank 同跑。
-        if eager {
+        // 批轮：记录块是批图的 2×rows_per 行大块 ⇒ eager 重放（按本 turn 行数切视图）
+        // 结构上不适用；且 eager fold 在 TP2 本就算术错误（2026-11-26 定谳）——
+        // 显式忽略 `eager` 反而更安全（响亮记一行，不静默走错路）。
+        if eager && rec_lo.is_some() {
+            owl_shared::log_warn!(
+                "spec-fold",
+                "合批轮忽略 force_eager_fold（记录 = 批图 2×rows_per 行块，eager 视图不适用；TP2 下 eager fold 本就错）"
+            );
+        }
+        if eager && rec_lo.is_none() {
             let (dev, peer) = (&mut self.dev, self.peer.as_mut());
             crate::exec::mirror2!(dev, peer,
                 d => d.fold_step_eager(gdn_slot, rows, depth),
@@ -2775,8 +2771,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if self.dev.graphs.has_fold(depth) {
             let (dev, peer) = (&mut self.dev, self.peer.as_mut());
             crate::exec::mirror2!(dev, peer,
-                d => d.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot),
-                p => p.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot))?;
+                d => d.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo),
+                p => p.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo))?;
             return Ok(());
         }
         {
@@ -3537,36 +3533,6 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         self.tspec()?.spec_snap_valid = true;
         Ok(ts.elapsed())
-    }
-
-    /// 单 turn 缓冲（**槽 ring**）→ 批 verify 槽（M2 准备半）。
-    ///
-    /// `ring` = `gdn_slot`（并发槽位，缓冲按它索引）；`slot` = 批槽（按 turn 索引）。
-    async fn store_single_spec_snap_to_batch(&mut self, ring: usize, slot: usize) -> Result<()> {
-        let (dev, peer) = (&mut self.dev, self.peer.as_mut());
-        crate::exec::mirror2!(dev, peer,
-            d => d.pool.store_spec_snap_to_batch(d.graphs.session.face_mut(), ring, slot),
-            p => p.pool.store_spec_snap_to_batch(p.graphs.session.face_mut(), ring, slot))?;
-        Ok(())
-    }
-
-    /// 批 verify 槽 → **槽 ring** 的快照缓冲（M2；逐 turn finish 前调用）。
-    async fn copy_batch_spec_snap_to_single(&mut self, ring: usize, slot: usize) -> Result<()> {
-        let (dev, peer) = (&mut self.dev, self.peer.as_mut());
-        crate::exec::mirror2!(dev, peer,
-            d => d.pool.load_spec_snap_from_batch(d.graphs.session.face_mut(), ring, slot),
-            p => p.pool.load_spec_snap_from_batch(p.graphs.session.face_mut(), ring, slot))?;
-        Ok(())
-    }
-
-    /// 批快照 → 单缓冲 → 真正恢复到 GDN 槽（诊断/回滚用）。
-    async fn restore_batch_spec_snap_to_gdn(&mut self, slot: usize, gdn_slot: usize) -> Result<()> {
-        self.copy_batch_spec_snap_to_single(gdn_slot, slot).await?;
-        let (dev, peer) = (&mut self.dev, self.peer.as_mut());
-        crate::exec::mirror2!(dev, peer,
-            d => d.pool.restore_spec_snap(d.graphs.session.face_mut(), gdn_slot),
-            p => p.pool.restore_spec_snap(p.graphs.session.face_mut(), gdn_slot))?;
-        Ok(())
     }
 
     /// **② 取本轮草稿**(S6d):轮末 propose 的产物优先;首轮走 eager propose;

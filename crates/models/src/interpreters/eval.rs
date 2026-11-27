@@ -1497,7 +1497,17 @@ where
                     }
                     // **两核档的路径判据**(融合档已在上分支 return ⇒ 到这里必是两核)
                     owl_shared::metrics::with_metrics_store(|s| {
-                        s.counter_add("tp.ar.v1", 1, file!(), line!())
+                        s.counter_add("tp.ar.v1", 1, file!(), line!());
+                        // 取证(2026-11-27):v1 大包的**尺寸分布**(64KiB 分档 + dtype)
+                        // —— CUPTI 账显示 1024 发 stage ≈500KB/发,但 `tp_vocab_split`
+                        // 开关不影响它 ⇒ 必须按尺寸把「谁在发」钉出来。
+                        let kb = (n_bytes as u64).div_ceil(64 * 1024);
+                        s.counter_add(
+                            &format!("tp.ar.v1.kb{kb}.{:?}.{:?}", dtype, ctx.env.phase),
+                            1,
+                            file!(),
+                            line!(),
+                        );
                     });
                     // 两段(私有 payload ⇒ 先 stage 到 staging,再归约对端/本端 slot)。
                     // host CE-push 的 stage 数据已由 CopyBlock 搬完;这里只发
