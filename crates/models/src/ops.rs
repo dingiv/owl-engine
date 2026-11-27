@@ -248,6 +248,8 @@ pub enum SemanticKernel {
     ArgmaxVal,
     /// **逐行** argmax(2026-11-26;rows 行进 grid.y ⇒ rows 发压成 1 发)
     ArgmaxRows,
+    /// **逐行** (max 值, 索引)(2026-11-27;输出 [rows,2];M2 批 verify 的 tokv)
+    ArgmaxValRows,
     /// 逐行 top-16(值半区 + 索引半区双 f32;aux = [rows])
     Topk16,
     /// 逐行 top-16 split-K 段一(2026-10-14 D2;aux = [rows, nparts];
@@ -455,6 +457,7 @@ impl SemanticKernel {
             SemanticKernel::Argmax => "ops.argmax",
             SemanticKernel::ArgmaxVal => "ops.argmax_val",
             SemanticKernel::ArgmaxRows => "ops.argmax_rows",
+            SemanticKernel::ArgmaxValRows => "ops.argmax_val_rows",
             SemanticKernel::Topk16 => "ops.topk16",
             SemanticKernel::Topk16Split => "ops.topk16_split",
             SemanticKernel::Topk16Merge => "ops.topk16_merge",
@@ -959,6 +962,25 @@ pub fn argmax_validx(
         .arg_i32(n as i32)
         .arg_i32(offset as i32)
         .with_shape(Dtype::F32, vec![2])
+}
+
+/// **逐行 (max 值, 索引)**（2026-11-27）：一次发射算完 `rows` 行，输出
+/// `[rows,2]`（值在前）。语义与逐行各调一次 [`argmax_validx`] 逐位相同；
+/// 用于 M2 批 verify 的 `tokv`（rows = W·(depth+1) 可 > 16，旧 `Concat`
+/// 只有 16 个输入槽）。
+pub fn argmax_validx_rows(
+    x: &crate::tensor::TensorOps,
+    n: usize,
+    rows: usize,
+    stride: usize,
+) -> crate::tensor::TensorOps {
+    use crate::contract::Dtype;
+    crate::tensor::TensorOps::call(SemanticKernel::ArgmaxValRows)
+        .aux(&[rows])
+        .arg(x)
+        .arg_i32(n as i32)
+        .arg_i32(stride as i32)
+        .with_shape(Dtype::F32, vec![rows, 2])
 }
 
 /// **逐行 argmax**（2026-11-26）：一次发射算完 `rows` 行。

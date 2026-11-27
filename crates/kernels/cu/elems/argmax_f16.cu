@@ -146,3 +146,22 @@ extern "C" __global__ void owl_argmax_validx_f16(
     owl_argmax_reduce(x, n, offset, &v, &i);
     if (threadIdx.x == 0) { out[0] = v; out[1] = (float)i; }
 }
+
+// **逐行 (值,索引) 版**(2026-11-27):out[row*2]=max 值,out[row*2+1]=索引。
+// 一行一块(grid.y = rows),归约体与单行版逐位同源。
+// 用途:M2 批 verify 的 `tokv` 槽(rows = W·(depth+1),可 >16)——
+// 旧的 `Concat` 装配只有 16 个输入槽,rows>16 时会越界读。
+extern "C" __global__ void owl_argmax_validx_rows_f16(
+    const __half* __restrict__ x,   // [rows, stride]
+    int n,                          // 本行扫描宽度
+    int stride,                     // 行步长(元素)
+    float* __restrict__ out) {      // [rows, 2] = [max 值, argmax 索引]
+    const int row = blockIdx.y;
+    float v = 0.0f;
+    int i = -1;
+    owl_argmax_reduce(x, n, row * stride, &v, &i);
+    if (threadIdx.x == 0) {
+        out[row * 2] = v;
+        out[row * 2 + 1] = (float)i;
+    }
+}

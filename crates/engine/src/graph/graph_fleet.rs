@@ -1865,20 +1865,12 @@ impl<D: DeviceClient> GraphFleet<D> {
             // **分布式 argmax(2026-10-26)**:每行同时出 (max 值, 索引)
             // ⇒ TP 词表切时两 rank 只需交换 8B/行(而非 4MB 半表 logits)。
             // 只在贪心档消费(`spec.rs`);采样档仍读 `logits`。
+            // **2026-11-27**:改用逐行核（grid.y = rows）—— 旧的 `Concat`
+            // 只有 16 个输入槽，批 verify 的 rows=W·(depth+1) 在 W≥3 时
+            // 会按 `[rows,2]` 声明写越界（抓具表现为 capture 后 ILLEGAL_ADDRESS）。
             if head_split {
-                let tokv_rows: Vec<TensorOps> = (0..rows)
-                    .map(|r| owl_models::ops::argmax_validx(&logits, vocab, r * vocab))
-                    .collect();
-                let mut troot = TensorOps::call(owl_models::ops::SemanticKernel::Concat);
-                for i in 0..owl_models::kernel::CONCAT_ROWS_SLOTS {
-                    troot = troot.arg(tokv_rows.get(i).unwrap_or(&tokv_rows[0]));
-                }
-                let troot = troot
-                    .arg_usize(rows)
-                    .arg_usize(1)
-                    .arg_usize(2)
-                    .with_shape(Dtype::F32, vec![rows, 2]);
-                sc.output("tokv", &troot)?;
+                let tokv = owl_models::ops::argmax_validx_rows(&logits, vocab, rows, vocab);
+                sc.output("tokv", &tokv)?;
             }
             if cand_on {
                 let hist = sc.input("rep_hist")?;

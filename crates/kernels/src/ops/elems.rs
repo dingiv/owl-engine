@@ -332,6 +332,26 @@ impl KernelSpec for ArgmaxRowsF32IdxF16 {
 /// 不再把 4MB 半表 logits 拉回主机)。归约体与索引版同一份算术序。
 pub struct ArgmaxValIdxF16;
 
+/// `owl_argmax_validx_rows_f16` —— **逐行** (max 值, 索引)（2026-11-27）。
+/// 一行一块（grid.y = rows），输出 `[rows,2]`；rows 可 > 16（旧 `Concat`
+/// 只有 16 个输入槽，M2 批 verify 的 `tokv` 在 W≥3 时会越界）。
+pub struct ArgmaxValIdxRowsF16;
+
+#[kernel_tags("dom.elem", "role.sample", "phase.decode")]
+impl KernelSpec for ArgmaxValIdxRowsF16 {
+    const ENTRY: &'static str = "owl_argmax_validx_rows_f16";
+    const SRC: &'static str = "cu/elems/argmax_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("stride"),
+        Param::t_out("out", Dtype::F32, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 #[kernel_tags("dom.elem", "role.sample", "phase.decode")]
 impl KernelSpec for ArgmaxValIdxF16 {
     const ENTRY: &'static str = "owl_argmax_validx_f16";
@@ -727,6 +747,7 @@ pub static EMBED_F16: KernelMeta = meta_of::<EmbedF16>();
 pub static EMBED_I8_F16: KernelMeta = meta_of::<EmbedI8F16>();
 pub static ARGMAX_F32IDX_F16: KernelMeta = meta_of::<ArgmaxF32IdxF16>();
 pub static ARGMAX_VALIDX_F16: KernelMeta = meta_of::<ArgmaxValIdxF16>();
+pub static ARGMAX_VALIDX_ROWS_F16: KernelMeta = meta_of::<ArgmaxValIdxRowsF16>();
 pub static ARGMAX_ROWS_F32IDX_F16: KernelMeta = meta_of::<ArgmaxRowsF32IdxF16>();
 pub static TOPK16_F16: KernelMeta = meta_of::<Topk16F16>();
 

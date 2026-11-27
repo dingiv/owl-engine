@@ -380,6 +380,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "ops.argmax" => ops::argmax(),
         "ops.argmax_val" => ops::argmax_validx(),
         "ops.argmax_rows" => ops::argmax_rows(ax(0)), // aux = [rows]
+        "ops.argmax_val_rows" => ops::argmax_validx_rows(ax(0)), // aux = [rows]
         "ops.topk16" => ops::topk16(ax(0)),
         "ops.topk16_split" => ops::topk16_split(ax(0), ax(1)), // aux = [rows, nparts]
         "ops.topk16_merge" => ops::topk16_merge(ax(0)),        // aux = [rows]
@@ -1272,6 +1273,15 @@ pub mod ops {
     pub fn argmax_validx() -> KernelPick {
         KernelPick::of::<crate::ops::elems::ArgmaxValIdxF16>(Shape {
             grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **逐行 (max 值, 索引)**(2026-11-27;一行一块,grid.y = rows)
+    pub fn argmax_validx_rows(rows: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::ArgmaxValIdxRowsF16>(Shape {
+            grid: (1, rows.max(1) as u32, 1),
             block: (256, 1, 1),
             smem: 0,
         })
