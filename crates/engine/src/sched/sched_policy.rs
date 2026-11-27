@@ -697,6 +697,26 @@ impl PhaseSched {
     /// P4:round-robin（跳过上一拍挑中的；单元素时直接返回其 turn id）。
     ///
     /// 返回 **turn id** 而不是引用:调用方紧接着要改自己的游标(借用不可交叠)。
+    /// **全 gen 但本拍不能批**（spec 未就绪/有洞/降级）⇒ 取单 turn。
+    ///
+    /// 与 `next` 的 Decode 臂**同一套轮转律**（`pick_gen` + `decodes_since_slice`），
+    /// 只是入口事实是「全 gen」（`next` 在 `batch_ok` 时直接返回 BatchDecode，
+    /// 不带 turn）。S4：批/单的决策统一在 scheduler，本方法只服务「批不成」的
+    /// 单 turn 回退。
+    pub fn pick_decode_turn(&mut self, actives: &[TurnFacts]) -> Option<u64> {
+        let gen: Vec<&TurnFacts> = actives
+            .iter()
+            .filter(|t| t.phase != PhaseSz::Prefill)
+            .collect();
+        if gen.is_empty() {
+            return None;
+        }
+        let tid = self.pick_gen(&gen);
+        self.decodes_since_slice = self.decodes_since_slice.saturating_add(1);
+        self.last = tid;
+        Some(tid)
+    }
+
     fn pick_gen(&mut self, gen: &[&TurnFacts]) -> u64 {
         debug_assert!(!gen.is_empty(), "pick_gen: 空集不许进来（调用方已判）");
         if gen.len() == 1 {
@@ -2023,5 +2043,41 @@ mod p0_tests {
             a.decide(&l, &s, &[], &gen(1, 10, 1000, 64), 0),
             Verdict::Admit
         );
+    }
+}
+
+#[cfg(test)]
+mod pick_decode_tests {
+    use super::*;
+
+    fn f(turn: u64, phase: PhaseSz) -> TurnFacts {
+        TurnFacts {
+            turn,
+            session: turn,
+            prompt_tokens: 100,
+            cached_tokens: 0,
+            max_new: 64,
+            fed: if phase == PhaseSz::Prefill { 32 } else { 100 },
+            out_len: 0,
+            phase,
+            spec: true,
+        }
+    }
+
+    /// S4：全 gen 批不成时的单 turn 回退必须**跳过 prefill**，并在 gen 间轮转。
+    #[test]
+    fn pick_decode_turn_skips_prefill_and_rotates() {
+        let facts = [f(1, PhaseSz::Prefill), f(2, PhaseSz::Gen), f(3, PhaseSz::Spec)];
+        let mut s = PhaseSched::default();
+        assert_eq!(s.pick_decode_turn(&facts), Some(2));
+        assert_eq!(s.pick_decode_turn(&facts), Some(3));
+        assert_eq!(s.pick_decode_turn(&facts), Some(2));
+    }
+
+    #[test]
+    fn pick_decode_turn_none_when_all_prefill() {
+        let facts = [f(1, PhaseSz::Prefill), f(2, PhaseSz::Prefill)];
+        let mut s = PhaseSched::default();
+        assert_eq!(s.pick_decode_turn(&facts), None);
     }
 }

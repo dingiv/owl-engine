@@ -3033,7 +3033,6 @@ impl<D: DeviceClient> RunningEngine<D> {
                 // embd/replay 面只在 prefill 用，图像轮进入 gen 后同样可批。
                 a.fed >= a.prompt_ids.len()
             })
-            && self.dev.spec_rt.depth == 0
             && tp_batch_ready
             && !self.sel.has_view();
 
@@ -3064,7 +3063,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 }
             })
             .collect();
-        let plan =
+        let mut plan =
             self.turns
                 .phase
                 .next(&facts, batch_ok)
@@ -3151,7 +3150,12 @@ impl<D: DeviceClient> RunningEngine<D> {
             // 自然轮到别人，不会把某几路饿死。
             ready.sort_by_key(|r| (r.fed, r.turn));
         }
-        if matches!(plan.kind, crate::sched_policy::Kind::Decode) {
+        if prod_depth > 0
+            && matches!(
+                plan.kind,
+                crate::sched_policy::Kind::Decode | crate::sched_policy::Kind::BatchDecode
+            )
+        {
             // **W=1 也走批路径**（统一执行模型）：只要有 1 个就绪 turn 且 W=1
             // 图在场，就用 BatchSpec；solo 收割只留给降级/洞/深度不符的兜底。
             let width = if !ready.is_empty() {
@@ -3181,18 +3185,29 @@ impl<D: DeviceClient> RunningEngine<D> {
             }
         }
 
-        // P3 批：行数（几何闸）仍由引擎定，策略只说"该批"。
+        // P3 批：全 gen ⇒ 批。S4：**一个决策点** —— spec（depth>0）优先，
+        // 裸 decode（depth==0）其次；spec 不就绪则回退单 turn（策略轮转律）。
         if matches!(plan.kind, crate::sched_policy::Kind::BatchDecode) {
-            let n = self.turns.active.len().min(self.boot.cfg.knobs.max_batch);
-            let mut rows = Vec::with_capacity(n);
-            for i in 0..n {
-                rows.push(self.decode_row_of(i)?);
+            if prod_depth == 0 {
+                let n = self.turns.active.len().min(self.boot.cfg.knobs.max_batch);
+                let mut rows = Vec::with_capacity(n);
+                for i in 0..n {
+                    rows.push(self.decode_row_of(i)?);
+                }
+                self.turns.select(None);
+                return Ok(SchedulerOutput::Step {
+                    begin,
+                    action: StepAction::BatchDecode { rows },
+                });
             }
-            self.turns.select(None);
-            return Ok(SchedulerOutput::Step {
-                begin,
-                action: StepAction::BatchDecode { rows },
-            });
+            // spec 就绪集为空（洞/降级/深度不符/begin 同拍）⇒ 单 turn 回退。
+            let Some(tid) = self.turns.phase.pick_decode_turn(&facts) else {
+                return Err(ModelError::EngineInvariant {
+                    what: "全 gen 批步无就绪 turn 且无单 turn 可回退".into(),
+                });
+            };
+            plan.kind = crate::sched_policy::Kind::Decode;
+            plan.turn = tid;
         }
 
         let pick_idx = self
