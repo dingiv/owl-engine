@@ -2227,6 +2227,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         rec_lo: Option<usize>,
     ) -> Result<()> {
         owl_shared::log_debug!("spec-round", "fold:快照恢复起 rows={rows} slot={gdn_slot}");
+        // **三段分账（2026-11-26）**：`spec.fold.step` 4.6ms/发 里到底是谁？
+        // `restore`（64 条 D2D + 跨 face 排干）/ `replay`（host 入队）/
+        // `fence`（批轮栅栏 = 等 GPU）。不分账就只能靠猜。
+        let t_restore = std::time::Instant::now();
         {
             let face = self.graphs.session.face_mut();
             self.pool.restore_spec_snap(face, gdn_slot).await?;
@@ -2239,6 +2243,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // 必须先 sync"是同一类洞,同一个修法。
             face.sync().await?;
         }
+        crate::exec::mrec("spec.fold.restore", t_restore.elapsed());
         owl_shared::log_debug!("spec-round", "fold:图入队起 rows={rows}");
         let t_step = std::time::Instant::now();
         // 批轮且直折图在场 ⇒ 直接折批图的记录（stage 已不必搬 384 条记录）
@@ -2256,14 +2261,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         };
         // `cu` 必须每回复写:单图按最大 rows 捕获,核按 `cu=[lo, lo+rows]` 截断。
         let lo = rec_lo.filter(|_| direct).unwrap_or(0) as f32;
+        let t_replay = std::time::Instant::now();
         let r = fg
             .step(&[
                 ("slots", &[gdn_slot as f32]),
                 ("cu", &[lo, lo + rows as f32]),
             ])
             .await;
+        crate::exec::mrec("spec.fold.replay", t_replay.elapsed());
         if fence && r.is_ok() {
+            let t_fence = std::time::Instant::now();
             fg.face_mut().sync().await?;
+            crate::exec::mrec("spec.fold.fence", t_fence.elapsed());
         }
         crate::exec::mrec("spec.fold.step", t_step.elapsed());
         owl_shared::log_debug!("spec-round", "fold:图入队完 rows={rows} ok={}", r.is_ok());

@@ -73,13 +73,36 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// —— anchor（`bonus`）与 m 在 accept 之后就已确定，猜 m 的乐观路
     /// （vLLM `next_num_draft_tokens` 同构）在这台机器上期望值为负
     /// （数学档 `P(m=m_prev) ≈ 0.19`，猜错要重发整图 4.8 ms）。
+    /// **发射前必须有这一道全局排干**（`Command::Sync` 排四条流）。它是**载荷**，
+    /// 不是测量：verify / fold 跑在各自的 face，propose 图在第三个 face，跨 face
+    /// 无隐式顺序 ⇒ 没有它就读到旧 taps / 旧草稿池状态（实测单流 `al` 3.59 → 1.27、
+    /// `deg` 140/255）。
+    ///
+    /// 2026-11-26 试过"合批轮免掉这道"（理由：`verify_round_batch` + `stage_batch_all`
+    /// 已各排干一次）：批轮 37.0 → 35.9ms、双流 173.6 → 171.2 —— **都在噪声内**，
+    /// 不值得为 1ms 冒跨 face 顺序的险，故**两路一律保留**。
+    ///
+    /// 顺带撤掉了 prof 档原来的"排水 + 发射后两次 sync"三拆：它把上一轮残余算进
+    /// propose，还让"提前发射与 fold 重叠"失效（prof 档因此比生产档慢）。现只计时
+    /// 不排水 ⇒ prof 档 ≡ 生产档，`spec.propose.launch`/`.harvest` 分开记账。
     pub(crate) async fn dflash_propose_launch(
         &mut self,
         m: usize,
         pos: usize,
         bonus: u32,
     ) -> Result<PendingPropose> {
-        self.dflash_graph_round_launch(m, pos, bonus).await
+        let t = std::time::Instant::now();
+        {
+            let face = self.dev.graphs.session.face_mut();
+            face.sync().await?;
+        }
+        let r = self.dflash_graph_round_launch(m, pos, bonus).await;
+        let d = t.elapsed();
+        crate::exec::mrec("spec.propose.launch", d);
+        if self.boot.probes.step_profile {
+            owl_shared::log_info!("propose-prof", "launch pos={pos} m={m} ={d:?}");
+        }
+        r
     }
 
     /// **⑦ 的两段式（二）：收割**（读两半候选 → select → lookup 融合）。
@@ -88,7 +111,18 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         p: PendingPropose,
         lookup: Option<&LookupProposal>,
     ) -> Result<Vec<u32>> {
-        self.dflash_graph_round_harvest(p, lookup).await
+        let t = std::time::Instant::now();
+        let r = self.dflash_graph_round_harvest(p, lookup).await;
+        let d = t.elapsed();
+        crate::exec::mrec("spec.propose.harvest", d);
+        if self.boot.probes.step_profile {
+            owl_shared::log_info!(
+                "propose-prof",
+                "harvest ={d:?} drafts={}",
+                r.as_ref().map(|v| v.len()).unwrap_or(0)
+            );
+        }
+        r
     }
 
     pub(crate) async fn dflash_graph_round(
@@ -236,20 +270,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
             });
         }
-        let prof = self.boot.probes.step_profile;
-        // **归因探针(2026-10-18 propose 立案;仅 prof 档)**:发射前先把 COMPUTE 流
-        // 排干 ⇒ 把"本相位墙钟"拆成三块,互不污染:
-        //   ① `drain`  = 排水耗时(上一相/回滚/fold 的残余 GPU 工作 —— 首读一直在吸收它,
-        //                而它**不是 propose 的成本**);
-        //   ② `first`  = 排水后**首次**发射+读 = 本图真实首执行 GPU 时间;
-        //   ③ `pure`   = 再发一次+读 = 二次执行(判"首执行是否被冷态/工作集拖慢")。
-        // 无排水 ⇒ 三块混在一起,读数会系统性高估 propose(实测:相位 21 ms 而二次执行 9.4 ms)。
-        let t_drain0 = prof.then(std::time::Instant::now);
-        if prof {
-            let face = self.dev.graphs.session.face_mut();
-            face.sync().await?;
-        }
-        let t0 = prof.then(std::time::Instant::now);
+        // 归因口径（2026-11-26 修）：原先本函数在 prof 档下**先排水一次、发射后再
+        // 排水两次**（"drain/first/pure"三拆）。那套**改变了时序** —— 把上一轮残余
+        // 算进 propose，且让"提前发射、与 fold 重叠"的设计失效（prof 档因此不代表
+        // 生产档）。现只计时不排水：屏障由调用方按需给（`barrier` 形参），本函数的
+        // 耗时拆成 `spec.propose.launch`（host 入队）/ `.harvest`（等 GPU + 读回）。
         // ★ **双 rank 镜像**(P2.1-c,2026-10-19):草稿 propose **捕获图里烘焙着 AR**
         // ⇒ 两 rank 必须各自回放(否则 AR 失步)。单卡档 = 原路(零分支)。
         // 读数(`drafts`)只由主 rank 消费;两半都校验。
@@ -298,42 +323,6 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
         }
         mrec("spec.propose.launch", t_launch.elapsed());
-        // 纯 GPU 判别（`[probes] step_profile`；2026-11-03 随两段式搬进发射段）：
-        // drain = 排水（吸收上一相的残余，不算 propose 成本）/
-        // first = 首读（含本图首次执行）/ pure = 同步后再 replay（图独占 GPU）。
-        if let (Some(t_drain), Some(t0v)) = (t_drain0, t0) {
-            let pg =
-                self.dev
-                    .graphs
-                    .dflash_mut(ring)
-                    .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
-                    })?;
-            // **同步点不要读输出槽**（2026-11-26）：`read_output_f32` 只认 `last`
-            // （= `step()` 登记的输出），而本函数走 `replay()`（不登记）或首次
-            // 尚未 step ⇒ 旧写法报 "无输出 sel(先 step)" 并弃置 turn（M2 批轮 +
-            // step_profile 实测）。prof 想要的只是"排水/首读/纯图"三个时间点，
-            // 用 face 排干表达更准确。
-            //
-            // replay 在这里是**合法**的(与 verify 不同):propose 图只写草稿池的
-            // K/V(同输入 ⇒ 幂等),没有 GDN 状态的读改写 ⇒ 重放不改语义。
-            // (verify 图的重放已因同一理由撤除 —— 见 `exec/spec.rs` 的 verify-prof。)
-            //
-            // ⚠️ **但本函数是单 rank 的**:propose 图里有 AR ⇒ 只 replay 一边
-            // 会让对端 allreduce 空转(实测:timeout 级卡顿 + 状态颉坏,整轮
-            // 从 30ms 变 1.3s、输出乱码)。所以 prof 面只量"排水 / 首读",
-            // **不重放** —— 观察力必须零副作用。
-            pg.face_mut().sync().await?;
-            let t1 = std::time::Instant::now();
-            pg.face_mut().sync().await?;
-            let pure = t1.elapsed();
-            owl_shared::log_info!(
-                "dflash-prof",
-                "drain={:?} first_gpu={:?} pure_gpu={pure:?}",
-                t0v - t_drain,
-                t1 - t0v
-            );
-        }
         Ok(PendingPropose {
             bonus,
             depth,

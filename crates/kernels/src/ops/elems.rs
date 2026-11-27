@@ -309,6 +309,24 @@ impl KernelSpec for ArgmaxF32IdxF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_argmax_rows_f32idx_f16` —— **逐行** argmax(一行一块,行号进 grid.y)
+pub struct ArgmaxRowsF32IdxF16;
+
+#[kernel_tags("dom.elem", "role.sample", "phase.decode")]
+impl KernelSpec for ArgmaxRowsF32IdxF16 {
+    const ENTRY: &'static str = "owl_argmax_rows_f32idx_f16";
+    const SRC: &'static str = "cu/elems/argmax_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("stride"),
+        Param::t_out("out", Dtype::F32, 1),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 /// `owl_argmax_validx_f16` —— 设备侧 argmax 的 (max 值, 索引) 双输出
 /// (2026-10-26 分布式 argmax:TP 词表切下合并两半表的贪心结果,
 /// 不再把 4MB 半表 logits 拉回主机)。归约体与索引版同一份算术序。
@@ -709,6 +727,7 @@ pub static EMBED_F16: KernelMeta = meta_of::<EmbedF16>();
 pub static EMBED_I8_F16: KernelMeta = meta_of::<EmbedI8F16>();
 pub static ARGMAX_F32IDX_F16: KernelMeta = meta_of::<ArgmaxF32IdxF16>();
 pub static ARGMAX_VALIDX_F16: KernelMeta = meta_of::<ArgmaxValIdxF16>();
+pub static ARGMAX_ROWS_F32IDX_F16: KernelMeta = meta_of::<ArgmaxRowsF32IdxF16>();
 pub static TOPK16_F16: KernelMeta = meta_of::<Topk16F16>();
 
 /// `owl_topk16_split_f16` —— split-K 段一(grid = rows×nparts):

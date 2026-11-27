@@ -1435,19 +1435,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             let hidden = model.last_hidden(&ids, &ctx);
             let logits = model.embed.lm_head_matmul(&hidden, &ctx.env.gguf);
             sc.output("logits", &logits)?;
-            let rows: Vec<TensorOps> = (0..batch)
-                .map(|r| owl_models::ops::argmax_f32idx(&logits, vocab, r * vocab))
-                .collect();
-            let mut root = TensorOps::call(owl_models::ops::SemanticKernel::Concat);
-            for i in 0..owl_models::kernel::CONCAT_ROWS_SLOTS {
-                root = root.arg(rows.get(i).unwrap_or(&rows[0]));
-            }
-            let root = root
-                .arg_usize(8)
-                .arg_usize(1)
-                .arg_usize(1)
-                .with_shape(Dtype::F32, vec![8, 1]);
-            sc.output("token", &root)?;
+            // 逐行 argmax ⇒ **一发**(rows 行进 grid.y;语义与逐行逐位相同)
+            let tok = owl_models::ops::argmax_f32idx_rows(&logits, vocab, batch, vocab);
+            sc.output("token", &tok)?;
             Ok(())
         };
         let (g, o) = GraphPlan::plan(face, env, tp, desc, forward).await?;
@@ -1854,19 +1844,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             // docs/arch/agent-服务面-设计与施工.md §7.11)。
             // 仅采样档回读(贪心档零额外 D2H)。
             sc.output("logits", &logits)?;
-            let tok_rows: Vec<TensorOps> = (0..rows)
-                .map(|r| owl_models::ops::argmax_f32idx(&logits, vocab, r * vocab))
-                .collect();
-            let mut root = TensorOps::call(owl_models::ops::SemanticKernel::Concat);
-            for i in 0..owl_models::kernel::CONCAT_ROWS_SLOTS {
-                root = root.arg(tok_rows.get(i).unwrap_or(&tok_rows[0]));
-            }
-            let root = root
-                .arg_usize(rows)
-                .arg_usize(1)
-                .arg_usize(1)
-                .with_shape(Dtype::F32, vec![rows, 1]);
-            sc.output("tok", &root)?;
+            // 逐行 argmax ⇒ **一发**（rows 行进 grid.y；与逐行逐位相同）
+            let tok = owl_models::ops::argmax_f32idx_rows(&logits, vocab, rows, vocab);
+            sc.output("tok", &tok)?;
             // **分布式 argmax(2026-10-26)**:每行同时出 (max 值, 索引)
             // ⇒ TP 词表切时两 rank 只需交换 8B/行(而非 4MB 半表 logits)。
             // 只在贪心档消费(`spec.rs`);采样档仍读 `logits`。

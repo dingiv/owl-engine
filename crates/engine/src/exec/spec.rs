@@ -938,6 +938,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let act = self.turns.active()?;
             act.out.len().saturating_add(toks.len()) >= act.max_new
         };
+        // **⑦-a 提前发射**（2026-11-03 P1-④）：propose 只吃 verify 的 taps 与本轮
+        // anchor，与 ⑥ 的 fold（写主池）无数据依赖 ⇒ 提前发射、收割推迟到 fold 之后。
+        // ⚠️ 2026-11-26 实测：exec 相位整体是 **GPU 串行**的（restore 的全局排干会
+        // 吸收 propose 的在飞工作），所以"重叠"并不省时间 —— 此开关只是**语义上的
+        // 正确分层**（一次 launch 只做一件事），关掉它耗时相同（35.3 vs 35.0ms）。
         let early_propose = if !round_done_early
             && !degraded_now
             && dflash_graph_ok

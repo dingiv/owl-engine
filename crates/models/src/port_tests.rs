@@ -840,6 +840,63 @@ async fn gpu_prefill_paged_attn_f16_smoke() {
     gpu.close().await.expect("关机");
 }
 
+/// **逐行 argmax 恒等门**（2026-11-26）：`argmax_f32idx_rows` 一发 rows 行
+/// 必须与"逐行各调一次 `argmax_f32idx`"**逐位相同**（含平局取小索引）。
+/// 这是 graph 里把 8~16 发合成 1 发的**唯一**正确性判据。
+#[owl_test(gpu)]
+async fn gpu_argmax_rows_equals_per_row() {
+    use crate::ops::{argmax_f32idx, argmax_f32idx_rows};
+    let mut gpu = crate::testkit::gpu_client().await;
+
+    // 16 行，行宽取词表量级；每行随机 + 人造平局（首见者胜）
+    let rows = 16usize;
+    let n = 151_936usize;
+    let mut vals: Vec<f32> = (0..rows * n)
+        .map(|i| ((i as f64 * 0.618_033_988_7).fract() * 2.0 - 1.0) as f32)
+        .collect();
+    for r in 0..rows {
+        let tie = r * 1111 + 1000;
+        vals[r * n + tie] = 0.9875;
+        vals[r * n + tie + 777] = 0.9875; // 同值 ⇒ 首见（tie）胜
+    }
+    let bytes: Vec<u8> = vals
+        .iter()
+        .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+        .collect();
+    let logits = TensorOps::from_host(Dtype::F16, vec![rows, n], &bytes);
+
+    // 逐行参照
+    let mut want: Vec<u32> = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let b = crate::interpreters::eval_ops(
+            argmax_f32idx(&logits, n, r * n).step(),
+            &mut gpu,
+        )
+        .await
+        .expect("eval 单行");
+        let mut buf = [0u8; 4];
+        gpu.dtoh(&b, &mut buf).await.expect("dtoh 单行");
+        want.push(f32::from_le_bytes(buf) as u32);
+    }
+
+    // 一发逐行
+    let b = crate::interpreters::eval_ops(argmax_f32idx_rows(&logits, n, rows, n).step(), &mut gpu)
+        .await
+        .expect("eval 逐行");
+    let mut buf = vec![0u8; rows * 4];
+    gpu.dtoh(&b, &mut buf).await.expect("dtoh 逐行");
+    let got: Vec<u32> = buf
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+        .collect();
+
+    assert_eq!(got, want, "逐行 argmax 与逐行各一发不一致（发射合并改变了结果）");
+    for r in 0..rows {
+        assert_eq!(got[r] as usize, r * 1111 + 1000, "第 {r} 行平局未取小索引");
+    }
+    gpu.close().await.expect("关机");
+}
+
 /// 设备 argmax 对拍 host(E3 采样器哨兵):随机 + 平局 + 偏移三用例
 #[owl_test(gpu)]
 async fn gpu_argmax_f32idx_matches_host() {
