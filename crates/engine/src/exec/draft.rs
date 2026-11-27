@@ -56,20 +56,6 @@ fn mtp_table_for_session(
     }
 }
 
-/// 草稿 ring 覆盖区间的**唯一扩区间规则**（§10.18）：只有与前一区间相邻（或
-/// 首次）的写才扩；跳开的写**不扩** —— 那是洞，洞里是别的 turn 的残留。
-/// `lo > upto` = 空集。纯 host，零设备 I/O。
-fn draft_cover_extend(lo: &mut usize, upto: &mut usize, start: usize, len: usize) {
-    let end = start + len;
-    if *lo > *upto {
-        *lo = start;
-        *upto = end;
-    } else if start <= *upto && end >= *lo {
-        *lo = (*lo).min(start);
-        *upto = (*upto).max(end);
-    }
-}
-
 impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// DFlash2 propose 单图一轮(E5-DF4):输入槽装填(tokens/anchor/
     /// enc_pos/enc_slots/prop_pos/prop_slots/kv_len)→ replay → drafts
@@ -1991,9 +1977,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
 use crate::session::SessionBank;
 
 impl<D: DeviceClient> crate::engine::RankDev<D> {
-    /// 覆盖区间记账（§10.18；规则见 `draft_cover_extend`）。
+    /// 覆盖区间记账（§10.18；规则见 [`crate::running::draft_cover_extend`]）。
     fn note_draft_covered(&mut self, start: usize, len: usize) {
-        draft_cover_extend(
+        crate::running::draft_cover_extend(
             &mut self.draft_ring_lo,
             &mut self.draft_ring_upto,
             start,

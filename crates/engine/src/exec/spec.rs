@@ -297,7 +297,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 .graphs
                 .verify_slot(depth, gdn_slot)
                 .is_some_and(|g| g.has_output("cand"));
-        let mut hist: Vec<u32> = {
+        let hist: Vec<u32> = {
             let act = self.turns.active()?;
             let tail = act.prompt_ids.len().saturating_sub(SPEC_HIST_KEEP);
             act.prompt_ids[tail..]
@@ -370,14 +370,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             gdn_slot,
             sid,
             dflash_graph_ok,
-            vlm_delta,
+            vlm_delta: _,
             rope_delta,
             t0,
             t_round,
             t_snap,
             t_drafts,
             drafts,
-            mut proposal_q,
+            proposal_q,
             live,
             block,
             rows_n,
@@ -1559,103 +1559,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         Ok(t_v.elapsed())
     }
 
-    /// **M2：单 verify 图输出槽 → 本 ring 的 `spec_rows`**（单流路径）。
-    ///
-    /// ⚠️ **两 rank 必须各算各的 copies**：块 id 里嵌 ledger 号（rank 维度），
-    /// 把 rank0 的 id 交给 rank1 会 `[copyb-src-arg] 跨账本块`（本轮踩过）。
-    async fn copy_verify_slot_to_ring(&mut self, depth: usize, ring: usize) -> Result<()> {
-        fn build<D: DeviceClient>(
-            graphs: &crate::graph::graph_fleet::GraphFleet<D>,
-            n_gdn: usize,
-            depth: usize,
-            ring: usize,
-        ) -> Vec<(u64, usize, u64, usize, usize)> {
-            let n_rec = n_gdn * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
-            let mut names: Vec<String> = vec!["hid".into(), "logits".into(), "cand".into()];
-            for i in 0..5 {
-                names.push(format!("tap{i}"));
-            }
-            for i in 0..n_rec {
-                names.push(format!("r{i}"));
-            }
-            let mut copies = Vec::new();
-            for name in &names {
-                let dst = graphs
-                    .spec_row(depth, ring)
-                    .and_then(|rb| rb.block(name))
-                    .map(|(b, n)| (b.clone(), *n));
-                let src = graphs.verify_of(depth).and_then(|vg| vg.output_block(name));
-                let (Some((dst_b, dst_n)), Some(src_b)) = (dst, src) else {
-                    continue;
-                };
-                let src_n = graphs
-                    .verify_of(depth)
-                    .and_then(|vg| vg.output_elems(name))
-                    .unwrap_or(dst_n);
-                let n = src_n.min(dst_n);
-                if n == 0 {
-                    continue;
-                }
-                copies.push((src_b.id, 0, dst_b.id, 0, n * dst_b.dtype.size_bytes()));
-            }
-            copies
-        }
-        let mk = |c: &[(u64, usize, u64, usize, usize)]| -> Vec<_> {
-            c.iter()
-                .map(|(sid, so, did, dof, n)| {
-                    (
-                        owl_iface::contract::Bytes::new(*sid, 0, Dtype::F32, 1),
-                        *so,
-                        owl_iface::contract::Bytes::new(*did, 0, Dtype::F32, 1),
-                        *dof,
-                        *n,
-                    )
-                })
-                .collect()
-        };
-        let n_gdn = self.dev.pool.gdn_count();
-        let c0 = build(&self.dev.graphs, n_gdn, depth, ring);
-        let c1 = self
-            .peer
-            .as_ref()
-            .map(|p| build(&p.graphs, n_gdn, depth, ring));
-        // ★ **两 rank 并发 copy + 排干**（`mirror2` 纪律）：单边先行会让对端等不到
-        // 参与而撞自旋超时（实测：串行版直接把服务卡死）。
-        // 拷贝在 session face 的流上，紧随的 fold/dflash 图在**各自 face** 读这些
-        // 缓冲 ⇒ 跨 face 无依赖，必须排干，否则读到旧值（M2 build 的单流 AL=0 的成因）。
-        let (dev, peer) = (&mut self.dev, self.peer.as_mut());
-        match peer {
-            None => {
-                if !c0.is_empty() {
-                    dev.graphs.session.face_mut().copy_batch(&mk(&c0)).await?;
-                }
-                dev.graphs.session.face_mut().sync().await?;
-            }
-            Some(p) => {
-                let c1 = c1.unwrap_or_default();
-                let (r0, r1) = crate::exec::join2(
-                    async {
-                        if !c0.is_empty() {
-                            dev.graphs.session.face_mut().copy_batch(&mk(&c0)).await?;
-                        }
-                        dev.graphs.session.face_mut().sync().await
-                    },
-                    async {
-                        if !c1.is_empty() {
-                            p.graphs.session.face_mut().copy_batch(&mk(&c1)).await?;
-                        }
-                        p.graphs.session.face_mut().sync().await
-                    },
-                )
-                .await;
-                r1?;
-                r0?;
-            }
-        }
-        Ok(())
-    }
-
-    /// **批 verify → 逐路单 verify 图槽（一次搬完两路）**，返回逐路 `SpecVerify`。
+/// **批 verify → 逐路单 verify 图槽（一次搬完两路）**，返回逐路 `SpecVerify`。
     ///
     /// 合并的理由（2026-11-27 实测）：单路 stage 实测 1.7ms，其中字节数只占零头
     /// （hid+5 taps+128 记录 ≈ 1.5MB），大头是**每条 `copy_batch` 之后的跨 face

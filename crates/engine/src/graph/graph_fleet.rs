@@ -45,83 +45,6 @@ pub(crate) fn record_close(
 
 /// **per-ring spec 结果缓冲（M2；2026-11-27 第 3 版）**。
 ///
-/// owl 的块 id 里嵌 **ledger 号**（`pack_block_id(ledger, local)`），而每个 face 只
-/// 能操作**自己 ledger** 的块（`assert_ledger`）。`stage_batch_turn` 的 copy_batch
-/// 由 **session face** 发起，所以源/目标的块必须都是 session 的 ledger（旧路径成立
-/// 正是因为图槽在 session ledger 上）。
-///
-/// ⇒ 本缓冲**必须在 `session.face_mut()` 上分配**（不是 verify 图的 face、也不是池）。
-pub(crate) struct SpecRowBufs {
-    pub hid: crate::state::BlockN,
-    pub logits: crate::state::BlockN,
-    pub cand: Option<crate::state::BlockN>,
-    pub taps: Vec<crate::state::BlockN>,
-    pub records: Vec<crate::state::BlockN>,
-}
-
-impl SpecRowBufs {
-    pub(crate) fn block(&self, name: &str) -> Option<&crate::state::BlockN> {
-        match name {
-            "hid" => Some(&self.hid),
-            "logits" => Some(&self.logits),
-            "cand" => self.cand.as_ref(),
-            _ => {
-                if let Some(i) = name.strip_prefix("tap").and_then(|s| s.parse::<usize>().ok()) {
-                    self.taps.get(i)
-                } else if let Some(i) = name.strip_prefix('r').and_then(|s| s.parse::<usize>().ok())
-                {
-                    self.records.get(i)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-}
-
-async fn alloc_spec_rows<D: DeviceClient>(
-    face: &mut D,
-    dims: &ModelDims,
-    n_gdn: usize,
-    rows: usize,
-    n_ring: usize,
-    logits_vocab: usize,
-    tag: &str,
-) -> Result<Vec<SpecRowBufs>> {
-    async fn mk<D: DeviceClient>(face: &mut D, dt: Dtype, n: usize, name: &str) -> Result<crate::state::BlockN> {
-        let b = face.alloc(dt, n, name).await?;
-        let esz = if matches!(dt, Dtype::F16 | Dtype::BF16) { 2 } else { 4 };
-        face.memset_zero(&b, n * esz).await?;
-        Ok((b, n))
-    }
-    let hidden = dims.hidden;
-    let key_dim = dims.nk * dims.hk;
-    let value_dim = dims.nv * dims.hv;
-    let n_rec = n_gdn * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
-    let mut out = Vec::with_capacity(n_ring);
-    for ring in 0..n_ring {
-        let t = format!("{tag}{ring}");
-        let hid = mk(face, dims.dtype, rows * hidden, &format!("{t}.hid")).await?;
-        let logits = mk(face, Dtype::F16, rows * logits_vocab, &format!("{t}.logits")).await?;
-        let cand = Some(mk(face, Dtype::F32, 2 * rows * 32, &format!("{t}.cand")).await?);
-        let mut taps = Vec::with_capacity(5);
-        for i in 0..5 {
-            taps.push(mk(face, Dtype::F16, rows * hidden, &format!("{t}.tap{i}")).await?);
-        }
-        let mut records = Vec::with_capacity(n_rec);
-        for i in 0..n_rec {
-            let n = match i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
-                0 | 1 | 3 | 4 => rows * key_dim,
-                2 | 5 => rows * value_dim,
-                _ => rows * dims.nv,
-            };
-            records.push(mk(face, dims.dtype, n, &format!("{t}.r{i}")).await?);
-        }
-        out.push(SpecRowBufs { hid, logits, cand, taps, records });
-    }
-    Ok(out)
-}
-
 /// **一个 active depth 的完整图族**（自适应 depth 的容器单元）。
 ///
 /// 为什么 fold/propose 也要按 depth 分：propose 图的链步数/输出宽度由
@@ -139,7 +62,6 @@ pub(crate) struct DepthGraphs<D: DeviceClient> {
     /// **M2：按 ring 的 fold 图族**（空 = M2 未启用，走 `fold`）
     pub fold_ring: Vec<Vec<GraphPlan<D>>>,
     /// **M2：per-ring 结果缓冲**（在 **session ledger** 上分配；空 = 未启用）
-    pub spec_rows: Vec<SpecRowBufs>,
     /// **M2：slot >= 1 的额外 verify 图**（slot 0 = `verify` 本体）。
     /// 每张图自带独立输出槽 ⇒ 两个并发槽不需要任何拷贝、也不共享 taps/records。
     pub verify_ring: Vec<GraphPlan<D>>,
@@ -244,7 +166,7 @@ impl<D: DeviceClient> GraphFleet<D> {
     }
 
     /// fold 桶（rows = 1..=depth；桶下标 = rows-1）。
-    /// **M2：本 ring 的 fold 图**（记录槽绑 `spec_rows[ring]`）。
+    /// **M2：本 ring 的 fold 图**（记录槽绑 本 ring 的 verify 图输出槽）。
     pub(crate) fn fold_ring_mut(
         &mut self,
         ring: usize,
@@ -308,14 +230,6 @@ impl<D: DeviceClient> GraphFleet<D> {
         } else {
             d.verify_ring.get_mut(slot - 1)
         }
-    }
-
-    /// **M2：本 depth 本 ring 的结果缓冲**（None = 未启用）。
-    pub(crate) fn spec_row(&self, depth: usize, ring: usize) -> Option<&SpecRowBufs> {
-        self.depths
-            .iter()
-            .find(|d| d.depth == depth)
-            .and_then(|d| d.spec_rows.get(ring))
     }
 
     pub(crate) fn fold_mut(&mut self, depth: usize, rows: usize) -> Result<&mut GraphPlan<D>> {
@@ -534,27 +448,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 let vface = faces.next().ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("verify face 缺席（depth={depth}）"),
                 })?;
-                let (mut verify, fi_node) = Self::plan_verify(vface, &boot, t0, depth, 1).await?;
-                // **M2：per-ring 结果缓冲，必须分配在 session 的 ledger 上**
-                // （块 id 嵌 ledger；`stage` 的 copy 由 session face 发起）。
-                let spec_rows: Vec<SpecRowBufs> = if crate::state::M2_BATCH_VERIFY
-                    && boot.spec.depth == depth
-                    && boot.knobs.max_batch > 1
-                    && verify.is_some()
-                {
-                    alloc_spec_rows(
-                        session.face_mut(),
-                        &boot.dims,
-                        boot.pool.gdn_count(),
-                        depth + 1,
-                        boot.knobs.max_batch.min(2),
-                        boot.model.logits_vocab(),
-                        "specrow",
-                    )
-                    .await?
-                } else {
-                    Vec::new()
-                };
+                let (verify, fi_node) = Self::plan_verify(vface, &boot, t0, depth, 1).await?;
                 phase.mark_info(
                     &format!("graph:verify(depth={depth})"),
                     session.face_mut().mem_info().await,
@@ -573,7 +467,6 @@ impl<D: DeviceClient> GraphFleet<D> {
                         fold: Vec::new(),
                         propose: Vec::new(),
                         fold_ring: Vec::new(),
-                        spec_rows: Vec::new(),
                         verify_ring: Vec::new(),
                         fold_batch: None,
                     });
@@ -638,7 +531,6 @@ impl<D: DeviceClient> GraphFleet<D> {
                     fold,
                     propose,
                     fold_ring,
-                    spec_rows,
                     verify_ring,
                     fold_batch: None,
                 });
@@ -669,11 +561,6 @@ impl<D: DeviceClient> GraphFleet<D> {
         };
         let mut dflash = Vec::with_capacity(dflash_rings);
         let mut dflash_select = Vec::with_capacity(dflash_rings);
-        let spec_rows_all: &[SpecRowBufs] = depth_graphs
-            .iter()
-            .find(|g| g.depth == boot.spec.depth)
-            .map(|g| g.spec_rows.as_slice())
-            .unwrap_or(&[]);
         let verify_ring_all: &[GraphPlan<D>] = depth_graphs
             .iter()
             .find(|g| g.depth == boot.spec.depth)

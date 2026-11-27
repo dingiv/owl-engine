@@ -207,6 +207,21 @@ pub struct RunningEngine<D: DeviceClient> {
     pub(crate) draft_ring: DraftRingLedger,
 }
 
+/// 草稿 ring 覆盖区间的**唯一扩区间规则**（§10.18）：只有与前一区间相邻
+/// （或首次）的写才扩；**跳开的写不扩** —— 那是洞，洞里是别的 turn 的残留
+/// （降级档 `decode.sync` 8 步一跳就靠这条把洞挡在区间之外）。
+/// `lo > upto` = 空集。纯 host，零设备 I/O。
+pub(crate) fn draft_cover_extend(lo: &mut usize, upto: &mut usize, start: usize, len: usize) {
+    let end = start + len;
+    if *lo > *upto {
+        *lo = start;
+        *upto = end;
+    } else if start <= *upto && end >= *lo {
+        *lo = (*lo).min(start);
+        *upto = (*upto).max(end);
+    }
+}
+
 /// 一行草稿 ring 的「内容标签」：**这段草稿 KV 覆盖的是哪段 token**。
 #[derive(Clone)]
 struct DraftRingTag {
@@ -280,10 +295,10 @@ impl DraftRingLedger {
             let why = match tag {
                 None => "无标签".to_string(),
                 Some(t) if t.gen != gen => format!("写权代号不符(tag={} 现={gen})", t.gen),
-                Some(t) if cached == 0 => "cached=0".to_string(),
+                Some(_) if cached == 0 => "cached=0".to_string(),
                 Some(t) if cached < t.lo => format!("cached={cached} < lo={}", t.lo),
                 Some(t) if cached > t.upto => format!("cached={cached} > 覆盖={}", t.upto),
-                Some(t) if prompt.len() < cached => "prompt 太短".to_string(),
+                Some(_) if prompt.len() < cached => "prompt 太短".to_string(),
                 Some(t) => format!(
                     "token 不符(lo={} 长度={})", t.lo, t.toks.len()
                 ),
@@ -5203,5 +5218,127 @@ mod generation_target_tests {
                 "depth=0 时 alloc 面 = 旧式（{p}+{m}）"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod draft_ring_tests {
+    use super::*;
+
+    /// 一次「冷 turn → 收尾」的便捷封装：prompt = ids[..n_prompt]，其余是生成。
+    fn seal_after_cold(
+        led: &mut DraftRingLedger,
+        row: usize,
+        ids: &[u32],
+        n_prompt: usize,
+        lo: usize,
+        upto: usize,
+        ring_slots: usize,
+    ) {
+        led.claim_cold(row);
+        led.seal(row, &ids[..n_prompt], &ids[n_prompt..], lo, upto, ring_slots);
+    }
+
+    /// 覆盖区间规则：相邻才扩，跳开的写（降级档同步的洞）**不许**算进区间。
+    #[test]
+    fn cover_interval_never_spans_holes() {
+        let (mut lo, mut upto) = (usize::MAX, 0usize);
+        draft_cover_extend(&mut lo, &mut upto, 0, 72); // prefill 全段
+        assert_eq!((lo, upto), (0, 72));
+        // 正常 spec 轮：紧接其后 ⇒ 扩
+        draft_cover_extend(&mut lo, &mut upto, 72, 8);
+        assert_eq!((lo, upto), (0, 80));
+        // 降级档 8 步一跳：pos=88 与前段 [..80) 之间有洞 ⇒ 不扩
+        draft_cover_extend(&mut lo, &mut upto, 88, 1);
+        assert_eq!((lo, upto), (0, 80), "洞里的行不属于本 turn，绝不能算已覆盖");
+        // 洞被后续连续写补上 ⇒ 才可继续扩
+        draft_cover_extend(&mut lo, &mut upto, 80, 8);
+        assert_eq!((lo, upto), (0, 88));
+    }
+
+    /// 首次写可以**不从 0 起**（清零档只 encode 了 `[cached, prompt)`）。
+    #[test]
+    fn cover_interval_starts_at_first_write() {
+        let (mut lo, mut upto) = (usize::MAX, 0usize);
+        draft_cover_extend(&mut lo, &mut upto, 64, 8);
+        assert_eq!((lo, upto), (64, 72));
+        // 往回邻接 ⇒ 下界跟着降
+        draft_cover_extend(&mut lo, &mut upto, 32, 32);
+        assert_eq!((lo, upto), (32, 72));
+    }
+
+    /// 命中的正路：同源 token + `cached <= upto` ⇒ 沿用，并返回区间。
+    #[test]
+    fn claim_reuses_when_prefix_matches() {
+        let mut led = DraftRingLedger::new(2);
+        let ids: Vec<u32> = (0..100).collect();
+        // prompt 72 位 + 生成 28 位 = fed 100；连续覆盖到 100
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        assert_eq!(led.claim(0, &ids[..72], 64, false), Some((0, 100)), "同源 ⇒ 沿用");
+        // 标签被这一次 claim 消费掉（同一行同一 turn 只判一次）
+        assert_eq!(led.claim(0, &ids[..72], 64, false), None);
+    }
+
+    /// 判据的否定面：token 不同 / cached 超出覆盖 / 被别的 turn 动过 / 弃置。
+    ///
+    /// ⚠️ `cached` 永远 ≤ prompt 长度（引擎不变量）；这里只造**可能出现的**输入。
+    #[test]
+    fn claim_rejects_mismatch_and_foreign_write() {
+        let mut led = DraftRingLedger::new(2);
+        let ids: Vec<u32> = (0..100).collect();
+
+        // ① token 不同（第 63 位不一致）
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        let mut bad = ids[..72].to_vec();
+        bad[63] = 999;
+        assert_eq!(led.claim(0, &bad, 64, false), None, "内容不同必须清零");
+
+        // ② cached 超出覆盖上界（覆盖只到 60）
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 60, 2080);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            None,
+            "cached>upto 必须清零"
+        );
+
+        // ③ cached == upto 是边界正例
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 64, 2080);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            Some((0, 64)),
+            "cached==upto 可用"
+        );
+
+        // ④ 期间别的 turn 用过这一行（写权代号变了）
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        led.claim_cold(0);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            None,
+            "写权代号不符必须清零"
+        );
+
+        // ⑤ 异常收尾（弃置）后不可沿用
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        led.invalidate(0);
+        assert_eq!(led.claim(0, &ids[..72], 64, false), None, "弃置过的行必须清零");
+    }
+
+    /// 区间被 ring 容量截尾：只保留装得下的尾段，且不被 `fed` 撑破。
+    #[test]
+    fn seal_clips_to_ring_and_fed() {
+        let mut led = DraftRingLedger::new(1);
+        let ids: Vec<u32> = (0..300).collect();
+        // prompt 300 位、无生成；ring 只装 128 位、区间声明到 500（> fed=300）
+        // ⇒ 应落 [172, 300)（头 172 位被环回挤掉，它们也在草稿窗口之外）
+        seal_after_cold(&mut led, 0, &ids, 300, 0, 500, 128);
+        assert_eq!(
+            led.claim(0, &ids, 299, false),
+            Some((172, 300)),
+            "upto 截到 fed，lo 按 ring 容量截头"
+        );
+        // cached 落在被截掉的头部（< lo）⇒ 不可沿用
+        seal_after_cold(&mut led, 0, &ids, 300, 0, 300, 128);
+        assert_eq!(led.claim(0, &ids, 100, false), None, "lo 以下无内容可用");
     }
 }

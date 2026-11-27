@@ -640,6 +640,11 @@ pub(crate) struct DraftBank {
     /// 由 `PoolPlan::pool_sessions`（= `max_batch`）决定；实际块存于
     /// `dflash_kvs[0..rings][layer]`。
     rings: usize,
+    /// **草稿池几何**（(层数, hkv, hd)，**分片后**）—— 池分配与叶子注解的
+    /// 唯一真源。2026-11-27 之前叶子注解写死 `(8,128)`，而本档分片后 hkv=4
+    /// ⇒ 注解元素数是真块的 2 倍（任何按形状 `dtoh`/`slice_view` 的消费方会
+    /// 越界读）。现在两处同源。
+    geom: DraftPoolGeom,
 }
 
 /// GDN 序列表持久槽(P-6b;见 [`StatePool::gdn_tables`])
@@ -1150,13 +1155,9 @@ impl StatePool {
         }
         let rings = self.draft.dflash_kvs.as_ref()?;
         let ks = rings.get(ring)?;
-        // FIXME(2026-11-27 §10.5 取证时发现)：**几何写死 (8,128)**，而本档
-        // 草稿**分片后 hkv=4**（`[tp-shape] draft shard hkv=4`；池分配用的是
-        // `plan.draft_geom`）⇒ 下面注解的元素数是**真块的 2 倍**（叶子只会被
-        // 当成「整块视图」用，内核按自己的 env 寻址，所以至今没炸；但任何
-        // `dtoh`/`slice_view` 走叶子形状的消费方都会越界读）。真源应当是
-        // `plan.draft_geom`（池里当前没有存，需随 `StatePool` 一并带上）。
-        let (dkv, dhd) = (8usize, 128usize);
+        // 几何**单源** = 池自己存的那份（`plan.draft_geom`，分片后的 (l,hkv,hd)）；
+        // 写死过 (8,128) ⇒ 分片档（hkv=4）注解元素数是真块的 2 倍（2026-11-27 修）。
+        let (dkv, dhd) = (self.draft.geom.hkv, self.draft.geom.hd);
         let page = self.geom.page.max(1);
         // ring_slots = 0 = 线性全池（非生产档）；此时视图 = 整池。
         let ring_nb = if self.draft.ring_slots > 0 {
@@ -2909,12 +2910,15 @@ impl DraftBank {
         } else {
             0
         };
+        // **草稿几何单源**（分片后的 (层数,hkv,hd)）：池分配、叶子注解、预算
+        // 三处都读这一份。非 DFlash2 档没有草稿池（`dflash_kvs=None` ⇒
+        // `dflash_kv_leaves` 直接 None），这里的值不参与任何寻址。
+        let draft_geom = plan
+            .draft_geom
+            .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
+            .unwrap_or(DRAFT_POOL);
         let dflash_kvs = if dflash && paged {
-            // 几何单源 = [`DRAFT_POOL`](原此处另写 `(8,128,5)`,与预算项两处各一遍)
-            let geom = plan
-                .draft_geom
-                .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
-                .unwrap_or(DRAFT_POOL);
+            let geom = draft_geom;
             let dlayers = geom.layers;
             // B6 偷显存:草稿池 e4m3(OWL_DFLASH_KV_FP8;1B/elem,U32 字节承载)
             // 分配项与预算项共用 `KvQuant::size_bytes` + 几何单源 ⇒ 两处不会再漂
@@ -2998,6 +3002,7 @@ impl DraftBank {
             dt: plan.draft_dt,
             ring_slots,
             rings,
+            geom: draft_geom,
         })
     }
 

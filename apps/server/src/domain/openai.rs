@@ -50,6 +50,14 @@ pub struct ChatRequest {
     /// 模板变量(pi `/thinking` 档走这里:`enable_thinking`/`preserve_thinking`)
     #[serde(default)]
     pub chat_template_kwargs: Option<Map<String, Value>>,
+    /// **思考开关的便捷别名**（= `chat_template_kwargs.enable_thinking`）。
+    ///
+    /// 这个字段一直出现在本项目的运行手册/测速脚本里，但 2026-11-27 之前
+    /// **被静默忽略**（进了 `extra` 却没人读）—— 现按别名生效，优先级：
+    /// `chat_template_kwargs.enable_thinking` > `think` > `reasoning_effort` 派生
+    /// > 模板文件缺省。
+    #[serde(default)]
+    pub think: Option<bool>,
     #[serde(default)]
     pub tool_choice: Option<Value>,
     // ── 采样参数(AGT-06:逐请求生效,接引擎 per-turn 采样面)──
@@ -461,11 +469,18 @@ impl ChatRequest {
             .chat_template_kwargs
             .as_ref()
             .and_then(|k| k.get("enable_thinking"));
+        // 顶层 `think` 是 `enable_thinking` 的**别名**（比档位派生更直接，但不如
+        // `chat_template_kwargs.enable_thinking` 明确）。
+        if let Some(t) = self.think {
+            if req_enable.is_none() {
+                kw.insert("enable_thinking".into(), json!(t));
+            }
+        }
         if let Some(e) = &self.reasoning_effort {
             kw.insert("reasoning_effort".into(), json!(e));
-            // 请求显式 `enable_thinking` 优先；否则由请求档位派生
+            // 请求显式 `enable_thinking` / 顶层 `think` 优先；否则由请求档位派生
             // （覆盖文件里的缺省 —— 请求 > 文件 > 模板自带）。
-            if req_enable.is_none() {
+            if req_enable.is_none() && self.think.is_none() {
                 kw.insert("enable_thinking".into(), json!(!reasoning_off(e)));
             }
         }

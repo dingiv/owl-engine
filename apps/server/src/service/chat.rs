@@ -1284,6 +1284,37 @@ mod tests {
             "显式 enable_thinking=true 应优先"
         );
 
+        // **顶层 `think` 是别名**（2026-11-27：以前被静默忽略，进了 extra 没人读）
+        for (body, want, why) in [
+            (json!({"think": false}), false, "think=false 必须关思考"),
+            (json!({"think": true}), true, "think=true 必须开思考"),
+            (
+                json!({"think": false, "reasoning_effort": "high"}),
+                false,
+                "think 优先于 reasoning_effort 派生",
+            ),
+            (
+                json!({"think": false, "chat_template_kwargs": {"enable_thinking": true}}),
+                true,
+                "显式 kwargs 优先于 think 别名",
+            ),
+        ] {
+            let mut v = json!({"messages":[{"role":"user","content":"x"}]});
+            for (k, x) in body.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            let r: ChatRequest = serde_json::from_value(v).expect("parse");
+            assert_eq!(r.enable_thinking(&none, false), want, "{why}");
+        }
+        // 文件缺省（defaults）**不能**压过请求的 think
+        let mut d = serde_json::Map::new();
+        d.insert("enable_thinking".into(), json!(true));
+        let r: ChatRequest = serde_json::from_value(
+            json!({"messages":[{"role":"user","content":"x"}], "think": false}),
+        )
+        .expect("parse");
+        assert!(!r.enable_thinking(&d, false), "请求 think 覆盖文件缺省");
+
         // **模板变量文件**（2026-11-16）：文件缺省 < 请求
         let mut defaults = serde_json::Map::new();
         defaults.insert("auto_disable_thinking_with_tools".into(), json!(true));
@@ -1352,10 +1383,15 @@ mod tests {
             "messages":[{"role":"user","content":"x"}], "max_tokens": 40000}))
         .expect("parse");
         assert_eq!(r.max_new(&agent), (32768, true));
+        // 请求**没给** max_tokens ⇒ 就用本档上限（不是某个历史常量），且不算夹紧
         let r: ChatRequest = serde_json::from_value(json!({
             "messages":[{"role":"user","content":"x"}]}))
         .expect("parse");
-        assert_eq!(r.max_new(&agent), (2048, false));
+        assert_eq!(
+            r.max_new(&agent),
+            (agent.max_generation_length, false),
+            "缺省 = 上限定档；旧断言写死 2048（历史缺省）已过期"
+        );
     }
 
     /// **上下文溢出归一化**(wire 契约;设计 §3.6 挂账项)。
