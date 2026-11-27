@@ -368,7 +368,7 @@ pub enum RecallMode {
 
 pub struct StoreConfig {
     pub host_budget_bytes: usize,   // RAM 上限(0 = 关闭本层)——REQ C4「预算显式配置」
-    pub disk_dir: Option<PathBuf>,  // 二期;None = 无磁盘层
+    pub disk_pool_dir: Option<PathBuf>,  // 二期;None = 无磁盘层
     pub policy: EvictPolicy,        // LRU / 命中优先(策略对象,非硬编码)
 }
 
@@ -2570,7 +2570,7 @@ ram_pool_size = 2048   # 宿主 KV 分片(MiB;0 = 关层)
 snap_host_mb  = 1024   # 宿主状态腿分片
 disk_pool_size = 4096   # 磁盘 KV 分片(S6;0 = 关层)
 snap_disk_mb  = 2048   # 磁盘状态腿分片
-disk_dir      = "/var/lib/owl/kv"   # 内容目录(空 = 关层;两腿子目录 kv/ 与 snap/)
+disk_pool_dir      = "/var/lib/owl/kv"   # 内容目录(空 = 关层;两腿子目录 kv/ 与 snap/)
 ```
 
 **唯一算式仍在 store**(`tier_budget_of(host_mb, snap_host_mb, disk_mb, snap_disk_mb)`)——
@@ -2627,7 +2627,7 @@ adopt(entries)         启动扫描后**回填账**(大小不符/超预算/重�
 ### 31.4 启动回加载(账先回来,内容惰性读)
 
 ```text
-boot: attach_disk(disk_dir, kv_bytes, snap_bytes)   ← 两腿分片(超总账 = 拒)
+boot: attach_disk(disk_pool_dir, kv_bytes, snap_bytes)   ← 两腿分片(超总账 = 拒)
       scan_dir_sync::<ChainHash>(kv/) + ::<SnapKey>(snap/)
       adopt_disk(kv_entries, snap_entries)          ← 回填账(不搬内容)
       状态腿:set_tier(key, Tier::Disk)(层账精确到盘)
@@ -2757,7 +2757,7 @@ engine **59**(+ `disk_chain_index_enables_cross_restart_reuse`:turn 写索引 �
 
 ```toml
 [store]
-disk_dir            = "/var/lib/owl/kv"   # 盘层目录(空 = 关层)
+disk_pool_dir            = "/var/lib/owl/kv"   # 盘层目录(空 = 关层)
 disk_pool_size       = 2048                 # KV 盘分片(S6;0 = 关层)
 snap_disk_mb        = 1024                 # 状态腿盘分片(锚点快照要它)
 # 主动 checkpoint 自动运行；单次 64 MiB / 最小间隔 5s 是引擎内部策略。
@@ -2828,7 +2828,7 @@ turn 收口(release_turn_table 之前;会话 tokens 还在)
 2. **多会话**:只 checkpoint 当前 turn 的会话,并发多会话按 turn 轮转逐一轮到
    (每会话至少跑过一轮,盘上才可能有它的内容);
 3. **快照搬家占用 `snap_max` 一格**(实测 `snap_max=2` 搬走 1 张);
-4. **换档必须换 `disk_dir`**:块字节/页宽变了 `adopt` 会隔离(已有),但隔离是"内容在、
+4. **换档必须换 `disk_pool_dir`**:块字节/页宽变了 `adopt` 会隔离(已有),但隔离是"内容在、
    用不上",看起来像 bug。
 
 ### 31.9 验证方法论(用户 2026-10-19):单卡小模型 + 硬预算,快速触发回收

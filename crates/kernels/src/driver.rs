@@ -2921,13 +2921,16 @@ pub mod elems {
     const GEMM_I8W_A16_TC_ROWS_PER_BLOCK: usize = 64;
 
     pub fn gemm_i8w_a16_tc_eligible(_rows: usize, cols: usize, tokens: usize) -> bool {
-        cols.is_multiple_of(16) && (2..=8).contains(&tokens)
+        // **2..=16**:MMA 是 m16n8k16,M 的 16 行全在累加器里(核已落 row 8..15)。
+        // 上限原来是 8(旧核只落 row 0..7)⇒ 批 verify 的 T=16 掉到 GEMV 多头臂
+        // (6.0ms/发 vs 本核 1.5ms),把双流合批的收益全吃掉(2026-11-27 CUPTI 定谳)。
+        cols.is_multiple_of(16) && (2..=16).contains(&tokens)
     }
 
     pub fn gemm_i8w_a16_tc_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
         assert!(
             gemm_i8w_a16_tc_eligible(rows, cols, tokens),
-            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 8（得 cols={cols}, tokens={tokens}）"
+            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 16（得 cols={cols}, tokens={tokens}）"
         );
         KernelPick::of::<crate::ops::elems::GemmI8wA16TcF16>(Shape {
             grid: (rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32, 1, 1),
@@ -2939,7 +2942,7 @@ pub mod elems {
     pub fn gemm_i8w_a16_tc_bf16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
         assert!(
             gemm_i8w_a16_tc_eligible(rows, cols, tokens),
-            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 8（得 cols={cols}, tokens={tokens}）"
+            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 16（得 cols={cols}, tokens={tokens}）"
         );
         KernelPick::of::<crate::ops::elems::GemmI8wA16TcBf16>(Shape {
             grid: (rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32, 1, 1),

@@ -100,6 +100,12 @@ pub struct StepProbes {
     pub dflash_probe: bool,
     /// 草稿逐位追踪（只打已在关键路径读回的 draft/accept 账；TP2 可用）
     pub draft_trace: bool,
+    /// **M2 合批竞态二分**（见 `ProbesCfg`；只加 dtoh/sync）
+    pub m2_diag_verify: bool,
+    pub m2_diag_stage: bool,
+    pub m2_diag_rows: bool,
+    /// **强制 eager fold**（fold 路径恒等门用；生产恒 false）
+    pub force_eager_fold: bool,
     /// 渲染后 prompt 落盘诊断(原 OWL_PROMPT_DUMP;2026-10-15 收编)
     pub prompt_dump: bool,
     /// KV 页差分落点(原 OWL_KV_DUMP,同上收编)
@@ -126,6 +132,10 @@ impl StepProbes {
             trace_gate: p.trace_gate,
             dflash_probe: p.dflash_probe,
             draft_trace: p.draft_trace,
+            m2_diag_verify: p.m2_diag_verify,
+            m2_diag_stage: p.m2_diag_stage,
+            m2_diag_rows: p.m2_diag_rows,
+            force_eager_fold: p.force_eager_fold,
             prompt_dump: p.prompt_dump,
             // ⚠️ `0` = 关(与 full.toml 的文档口径一致):`Option` 会把 toml 的
             // `kv_dump_at = 0` 解析成 **Some(0)** —— 那意味着"每个请求 pos 0
@@ -4775,6 +4785,15 @@ impl<D: DeviceClient> RunningEngine<D> {
                         }
                         r
                     }
+                    StepAction::BatchSpec { rows } => {
+                        let saved = self.dev.phase();
+                        self.set_phase(owl_models::env::EvalPhase::Spec);
+                        owl_shared::timer_start!("engine.phase.spec.batch");
+                        let r = self.execute_batch_spec_round(rows).await;
+                        owl_shared::timer_end!("engine.phase.spec.batch");
+                        self.set_phase(saved);
+                        r
+                    }
                     StepAction::SpecRound {
                         token,
                         pos,
@@ -4787,7 +4806,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                         self.set_phase(owl_models::env::EvalPhase::Spec);
                         owl_shared::timer_start!("engine.phase.spec");
                         let r = self
-                            .execute_spec_round(token, pos, kv_slots, gdn_slot, grew, depth)
+                            .execute_spec_round(token, pos, kv_slots, gdn_slot, grew, depth, None)
                             .await;
                         owl_shared::timer_end!("engine.phase.spec");
                         self.set_phase(saved);

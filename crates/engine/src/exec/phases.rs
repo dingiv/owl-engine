@@ -814,7 +814,17 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // **逐 chunk 显存轨迹**(`OWL_VRAM_DBG=1`;262k 冲刺的取证面):
         // live/free 测在**边界之后** —— 判“中间件是否归还”。计时已改走 metrics。
         self.turns.active_mut()?.fed += chunk_ids.len();
+        // **多会话边界屏障（2026-11-24）**：prefill 的非末 chunk 以前不入队回读，
+        // GPU 可能仍在跑；调度切到另一 turn 的 decode/verify 时会重用共享
+        // scratch / graph 输入槽（session 图 / FI int_ws），造成两个 active turn
+        // 的 greedy 结果分叉。prefill 是低频段（chunk=1024），在边界对两个 rank
+        // 做一次显式同步，代价 ≪ 一 chunk 的计算。末 chunk 本来就要读 logits
+        //（天然同步），这里只覆盖 `!is_last` 的返回路径。
         if !is_last {
+            self.dev.graphs.session.face_mut().sync().await?;
+            if let Some(p) = self.peer.as_mut() {
+                p.graphs.session.face_mut().sync().await?;
+            }
             // 块落定,无文本产出 —— 不谎报 Idle
             let act = self.turns.active()?;
             return Ok(TurnEvent::Prefill {
@@ -1025,8 +1035,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let fi_bake = self.boot.cfg.knobs.fi_plan_bake;
         let (dev, peer) = (&mut self.dev, self.peer.as_mut());
         crate::exec::mirror2!(dev, peer,
-            d => d.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos),
-            p => p.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos))?;
+            d => d.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof),
+            p => p.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof))?;
         if kv_dump_at == Some(pos) {
             self.dump_kv_page(sid, kv_slot, "after").await?;
         }
@@ -2204,22 +2214,63 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         gdn_slot: usize,
         rows: usize,
         depth: usize,
+        // **批轮栅栏（M2）**：批路径两路共享同一份单 verify 图输出槽（`stage`
+        // 交替覆盖），而 fold 图烘死了这块的指针 ⇒ 本路 fold 必须**真正跑完**
+        // 才允许下一路 `stage` 覆盖。M2 off（单流）无第二个 stage ⇒ 传 false，
+        // 保持零成本（实测：无条件加会让 M2 off 从 108 掉到 17.9 t/s）。
+        fence: bool,
+        // **M2：ring（= gdn_slot）**；`fold_ring` 存在时用它选图（记录槽绑本 ring 缓冲）。
+        ring: usize,
     ) -> Result<()> {
         owl_shared::log_debug!("spec-round", "fold:快照恢复起 rows={rows} slot={gdn_slot}");
         {
             let face = self.graphs.session.face_mut();
             self.pool.restore_spec_snap(face, gdn_slot).await?;
+            // **跨 face 栅栏(2026-11-25 定谳)**:快照恢复跑在 **session face** 的
+            // COMPUTE 流上，而 fold 图有自己的 face/流 —— 不排干就回放 ⇒ fold 读到
+            // 旧的 GDN 态。单 turn 档队列短，碰巧总能赶上；双 turn 合批档 session
+            // face 上还压着两次 `stage_batch_turn` 的大批 D2D，竞态必现
+            // (实测: fold 图走后文本立刻退化成乱码)。
+            // 与 `stage_batch_turn` 里"拷贝在 session 流、verify 图读自己的流，
+            // 必须先 sync"是同一类洞,同一个修法。
+            face.sync().await?;
         }
         owl_shared::log_debug!("spec-round", "fold:图入队起 rows={rows}");
         let t_step = std::time::Instant::now();
-        let fg = self.graphs.fold_mut(depth, rows)?;
+        let fg = if self.graphs.has_fold_ring(ring) {
+            self.graphs.fold_ring_mut(ring, depth, rows)?
+        } else {
+            self.graphs.fold_mut(depth, rows)?
+        };
         // `cu` 必须每回复写:单图按最大 rows 捕获,核按 cu=[0,rows] 截断。
         let r = fg
             .step(&[("slots", &[gdn_slot as f32]), ("cu", &[0.0, rows as f32])])
             .await;
+        if fence && r.is_ok() {
+            fg.face_mut().sync().await?;
+        }
         crate::exec::mrec("spec.fold.step", t_step.elapsed());
         owl_shared::log_debug!("spec-round", "fold:图入队完 rows={rows} ok={}", r.is_ok());
         r
+    }
+
+    /// **批 verify 的 FI 表刷新**(M2b,2026-11-27):与 [`Self::verify_dev`] 的 fi 腿
+    /// 同律(同一个虚拟算子 + 同一本哑输出缓存),只换图句柄。
+    ///
+    /// 为什么必须是独立面:批图与单 turn 图是**两张图两本账**,哑输出块按 face 缓存
+    /// (`fi_plan_out_on`),拿单 turn 图的块去刷批图 = 跨账本块(实测踩过)。
+    pub(crate) async fn batch_verify_plan_sync(
+        &mut self,
+        spec: owl_iface::contract::FiPlanSpec,
+    ) -> Result<()> {
+        let vg = self.graphs.spec_batch_verify_mut().ok_or_else(|| {
+            ModelError::EngineInvariant {
+                what: "spec batch verify 图缺席（FI 表刷新无图可刷）".into(),
+            }
+        })?;
+        let face = vg.face_mut();
+        let out = crate::engine::fi_plan_out_on(&mut self.fi_plan_out, face).await?;
+        crate::engine::launch_fi_plan_sync(face, out, spec).await
     }
 
     /// **verify 设备半**(P2.1-c,2026-10-19):FI plan 表同步 + verify 图入队 + 回读
@@ -2310,8 +2361,25 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         bt: Option<&[u32]>,
         fi_bake: Option<usize>,
         ctx_pos: usize,
+        sid_for_log: u64,
+        prof: bool,
     ) -> Result<()> {
         if let Some(table) = bt {
+            // **跨会话页别名取证**(2026-11-26 立案:并发 + 前缀缓存 ⇒ 第二路崩):
+            // 两路会话的链尾若落到**同一物理页**,后写者就会互踩。此探针只在本轮
+            // 链增长(跨页)时打一行,带会话 id + 尾 4 页 —— 对照两路即见分晓。
+            // 门 = `step_profile`(探针零副作用,见 `exec/spec.rs` 同名注)。
+            if prof {
+                let n = table.len();
+                let tail: Vec<u32> = table[n.saturating_sub(4)..].to_vec();
+                owl_shared::log_info!(
+                    "bt-grow",
+                    "sid={:#x} len={} tail={:?}",
+                    sid_for_log,
+                    n,
+                    tail
+                );
+            }
             let face = self.graphs.session.face_mut();
             self.pool.write_bt(face, table).await?;
         }

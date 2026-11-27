@@ -1868,6 +1868,20 @@ pub struct ProbesCfg {
     /// 每 N 个检查点停一次(缺省 1 = 每点都停)
     #[serde(default = "default_step_gate_every")]
     pub step_gate_every: u64,
+    /// **强制 eager fold**（M2 fold 路径恒等门用；生产恒 false）。
+    /// `true` = 绕开 fold 图，用 `fold_tree` 的 ops 树逐根重放（慢 ~10×）。
+    #[serde(default)]
+    pub force_eager_fold: bool,
+    /// **M2 合批竞态二分**：三键各自只加 dtoh/sync，不改变计算语义；生产恒 false。
+    /// - `m2_diag_verify`：批 verify 图后读两 rank `hid`（TP2 一致性）
+    /// - `m2_diag_stage`：`stage_batch_turn` 后读 peer `r0` + 本 rank staged `tap0`/`r0`
+    /// - `m2_diag_rows`：批图原始输出全量读（logits/tap0..4/hid/r0..r7）
+    #[serde(default)]
+    pub m2_diag_verify: bool,
+    #[serde(default)]
+    pub m2_diag_stage: bool,
+    #[serde(default)]
+    pub m2_diag_rows: bool,
 }
 
 fn default_step_gate_ms() -> u64 {

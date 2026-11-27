@@ -98,7 +98,7 @@ apps/server/src/main.rs::main()
   - GDN 快照 `SnapKey` + 索引；
   - boot 时 `adopt_disk` / `adopt_disk_chains` 可从目录回填账。
 - 但磁盘层当前只持久化**被卸载的** KV/快照；不会自动把“所有活跃链”落盘。
-- `disk_dir` 当前是单目录；多模型必须改成按模型隔离的目录。
+- `disk_pool_dir` 当前是单目录；多模型必须改成按模型隔离的目录。
 - `prefix_cache`、`disk_pool_size`、`snap_disk_mb` 都是 profile 级配置；262k-vlm 档当前
   `prefix_cache = false`、磁盘层关闭。
 
@@ -802,7 +802,7 @@ KV 休眠：~4–7G/模型（可选）
 | 7 | 权重缓存是否在正常 SIGTERM 时 dump？ | **是**（`mode=auto`）；异常崩溃不保证 |
 | 8 | 缓存指纹是否默认含全量内容哈希？ | **否**；默认元数据指纹，`verify=hash` 可选 |
 | 9 | 多模型配置是否允许每模型不同 TP 卡位？ | **允许**；同一时刻只有一个 worker 占卡 |
-| 10 | `prefix_cache`/`disk_dir` 是否由 registry 统一覆盖？ | **是**；每模型独立 state_dir，避免串链 |
+| 10 | `prefix_cache`/`disk_pool_dir` 是否由 registry 统一覆盖？ | **是**；每模型独立 state_dir，避免串链 |
 
 ---
 
@@ -834,7 +834,7 @@ KV 休眠：~4–7G/模型（可选）
 | `crates/engine/src/running.rs` | `RunningEngine` 无热卸载 | 由 worker 进程退出承担；P5 才做进程内 |
 | `crates/engine/src/parallel/tp.rs` | `shutdown_tp` / `retire_rank` | 进程退出路径复用；不要绕开 |
 | `crates/store/src/rel.rs` | disk tier / adopt | `hibernate/resume`；每模型目录 |
-| `crates/engine/src/engine.rs` | `disk_dir` 单目录 | 按模型 state_dir 覆盖 |
+| `crates/engine/src/engine.rs` | `disk_pool_dir` 单目录 | 按模型 state_dir 覆盖 |
 | `crates/engine/src/serve/session.rs` | 内存 session bank | P1 session manifest |
 | `crates/backends/cuda/src/gpu_client.rs` | `spawn_with` GPU server 线程 | worker 生命周期由进程边界收口 |
 | `crates/backends/cuda/src/state.rs` | `GpuCtx` drop / block ledger | dump 前 sync + 块在场检查 |

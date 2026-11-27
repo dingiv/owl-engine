@@ -1159,6 +1159,37 @@ where
                 l.lap("interp.host.seg.resolve");
             }
             class = pick.name; // 类名 = 核名(报告里与图材料单同词表)
+            // **几何取证**(2026-11-25)：`gdn.conv_fwd` 的 grid.z 必须 == batch。
+            // 病理：`driver::gdn::conv_fwd` 用 `req.scalars.first().unwrap_or(1)` 取
+            // batch —— 一旦 scalars 缺失就**静默 `gz=1`**（只有 seq 0 跑，第二序列
+            // 的输出留成 slab 垃圾/NaN）。这里把它变成响亮证据（每进程只喊一次）。
+            if op.op_id().0 == "gdn.conv_fwd" {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static ONCE1: AtomicBool = AtomicBool::new(false);
+                static ONCE2: AtomicBool = AtomicBool::new(false);
+                let want_batch = scalars.first().copied().unwrap_or(-1);
+                let gz = pick.shape.grid.2 as i64;
+                let first_seen = if want_batch >= 2 {
+                    !ONCE2.swap(true, Ordering::Relaxed)
+                } else {
+                    !ONCE1.swap(true, Ordering::Relaxed)
+                };
+                if first_seen || gz != want_batch {
+                    owl_shared::log_info!(
+                        "conv-geom",
+                        "gdn.conv_fwd rows={:?} scalars={:?} grid={:?} (batch_from_scalar={want_batch}, gz={gz})",
+                        shapes.first().map(|s| s.first().copied()),
+                        scalars,
+                        pick.shape.grid
+                    );
+                    if gz != want_batch {
+                        owl_shared::log_error!(
+                            "conv-geom",
+                            "gdn.conv_fwd grid.z={gz} != batch={want_batch} —— 第二序列不会被执行(scalars 缺失?)"
+                        );
+                    }
+                }
+            }
             if ctx.env.diag.resolve_trace {
                 owl_shared::log_debug!(
                     "interp-call",

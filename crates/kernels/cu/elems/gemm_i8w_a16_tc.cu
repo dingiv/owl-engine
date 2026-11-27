@@ -15,14 +15,14 @@
 // int8 权重在线展开。
 //
 // # Tile
-//   M=16(7/8 token 补零);N=8 权重行/warp;CTA 8 warp = 64 行;
+//   M=16(1..16 token,不足补零);N=8 权重行/warp;CTA 8 warp = 64 行;
 //   K_TILE=256;A shared `16×264`(f16/bf16);B shared `64×272`(int8);
 //   out shared `8×64`;静态 shared ≈ 26.3 KB ⇒ 3 block/SM。
 //   B 的 global 读 16B/row 连续;A 也按 16B 搬。
 //
 // 契约:`w [rows,cols] I8` / `sw [rows] f32` / `x [tokens,cols] T` /
 //       i32 rows, cols, tokens / `y [tokens,rows] T`。
-// 约束:`cols % 16 == 0`;`2 <= tokens <= 8`;`rows > 0`。
+// 约束:`cols % 16 == 0`;`2 <= tokens <= 16`;`rows > 0`。
 // ============================================================================
 
 #include <cuda_fp16.h>
@@ -72,7 +72,7 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_body(
     T* __restrict__ y) {                // [tokens, rows]
     __shared__ T as[OWL_A16TC_TOK_PAD][OWL_A16TC_A_STRIDE];
     __shared__ signed char bs[OWL_A16TC_ROWS_PER_BLOCK][OWL_A16TC_B_STRIDE];
-    __shared__ T os[8][OWL_A16TC_ROWS_PER_BLOCK];
+    __shared__ T os[OWL_A16TC_TOK_PAD][OWL_A16TC_ROWS_PER_BLOCK];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -146,16 +146,24 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_body(
         __syncthreads();
     }
 
-    // 只消费 row 0..7(c0/c1);row 8..15 对 tokens<=8 全补零。
+    // MMA 是 m16n8k16 ⇒ **M 的 16 行全在寄存器里**:
+    //   c[0],c[1] = row g;c[2],c[3] = row g+8(同一列对)。
+    // 2026-11-27:旧码只落 row 0..7(把 tokens 硬限在 8),批 verify 的 T=16
+    // 因此掉到 GEMV 多头臂(实测 6.0ms/发 vs 本核 1.5ms)⇒ 两路都落盘。
     if (g < tokens) {
         const int n = warp_n + t4 * 2;
         const float s0 = (n < rows) ? sw[n] : 0.0f;
         const float s1 = (n + 1 < rows) ? sw[n + 1] : 0.0f;
         os[g][warp * 8 + t4 * 2] = owl_a16tc_from_f<T>(c[0] * s0);
         os[g][warp * 8 + t4 * 2 + 1] = owl_a16tc_from_f<T>(c[1] * s1);
+        if (g + 8 < tokens) {
+            os[g + 8][warp * 8 + t4 * 2] = owl_a16tc_from_f<T>(c[2] * s0);
+            os[g + 8][warp * 8 + t4 * 2 + 1] = owl_a16tc_from_f<T>(c[3] * s1);
+        }
     }
     __syncthreads();
-    for (int idx = tid; idx < 8 * OWL_A16TC_ROWS_PER_BLOCK; idx += (int)blockDim.x) {
+    for (int idx = tid; idx < OWL_A16TC_TOK_PAD * OWL_A16TC_ROWS_PER_BLOCK;
+         idx += (int)blockDim.x) {
         const int t = idx / OWL_A16TC_ROWS_PER_BLOCK;
         const int col = idx % OWL_A16TC_ROWS_PER_BLOCK;
         const int n = block_n + col;

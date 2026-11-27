@@ -238,6 +238,20 @@ pub(crate) enum StepAction {
     /// **跨会话合批 decode**(B5.1 M1;spec off):每行 = 一个会话的一步。
     /// 执行器一次 T=B 前向 + 逐行采样/事件(每行各自 `TurnEvent`)。
     BatchDecode { rows: Vec<RowSpec> },
+    /// **双 turn spec verify 合批**(M2):一轮 target verify 覆盖两路，
+    /// 之后逐 turn accept/fold/propose。仅无词表切、两路均未降级时发。
+    BatchSpec { rows: Vec<SpecRow> },
+}
+
+/// 合批 spec 的一路准备量（target verify 前）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpecRow {
+    pub turn: u64,
+    pub token: u32,
+    pub pos: usize,
+    pub gdn_slot: usize,
+    pub grew: bool,
+    pub depth: usize,
 }
 
 /// 合批 decode 的一行(host 派生量已备齐;与单行 `Decode` 同语义)。
@@ -454,6 +468,33 @@ impl<D: DeviceClient> RunningEngine<D> {
             kv_len: pos + 1,
             gdn_slot,
             grew,
+        })
+    }
+
+    /// **合批 spec 行派生**：刷新块链到本 verify 块尾，返回 grew。
+    fn spec_row_of(&mut self, idx: usize, depth: usize) -> Result<SpecRow> {
+        let (turn, sid, gdn_slot, pos, token, grant) = {
+            let a = &self.turns.active[idx];
+            let token = *a.out.last().ok_or_else(|| ModelError::EngineInvariant {
+                what: "合批 spec:行 out 为空(相位判定漂移)".into(),
+            })?;
+            (a.id, a.session_id, a.gdn_slot, a.fed, token, a.grant)
+        };
+        let need = pos + depth + 1;
+        let grew = {
+            let bank = self.bank.parts_mut();
+            let s = bank.sessions.session_mut(sid)?;
+            let before = s.block_table.len();
+            bank.rel.ensure_for_len(grant, &mut s.block_table, need)?;
+            s.block_table.len() != before
+        };
+        Ok(SpecRow {
+            turn,
+            token,
+            pos,
+            gdn_slot,
+            grew,
+            depth,
         })
     }
 
@@ -900,13 +941,25 @@ impl<D: DeviceClient> RunningEngine<D> {
         let ttft_budget_ms = crate::ttft_gate::budget_ms(ttft_prompt_tokens, cached_len);
         owl_shared::log_info!(
             "ttft",
-            "turn {} 起跑: prompt={} cached={} new={} ⇒ 首 token 预算 {}ms",
+            "turn {} 起跑: prompt={} cached={} new={} gdn_row={} ⇒ 首 token 预算 {}ms",
             turn.id,
             ttft_prompt_tokens,
             cached_len,
             ttft_new_tokens,
+            gdn_row,
             ttft_budget_ms
         );
+        // **GDN 行唯一性硬门**：草稿 ring / spec 快照 / 目标 GDN 都按此号分区。
+        // 两个活跃 turn 拿同一行 = 静默互相覆盖（并发实测候选：同 prompt 两路
+        // greedy 输出首 token 后即分叉）。store 的借还账若漂移，这里响亮拒。
+        if let Some(other) = self.turns.active.iter().find(|a| a.gdn_slot == gdn_row) {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "GDN 行 {} 重复借出：turn {} 与在跑 turn {} 冲突",
+                    gdn_row, turn.id, other.id
+                ),
+            });
+        }
         self.turns.active.push(crate::turn::ActiveTurn {
             id: turn.id,
             session_id: turn.session_id,
@@ -2859,11 +2912,9 @@ impl<D: DeviceClient> RunningEngine<D> {
         let batch_ok = self.boot.cfg.knobs.max_batch > 1
             && self.turns.active.len() >= 2
             && self.turns.active.iter().all(|a| {
+                // 只要 prefill 已喂完，decode 行只吃 KV/GDN；VLM 的
+                // embd/replay 面只在 prefill 用，图像轮进入 gen 后同样可批。
                 a.fed >= a.prompt_ids.len()
-                        // 带图 turn 不进批：batch 前向没有 VLM embd/replay 面
-                        // （图像走单 turn 路径；文本轮仍可批）。
-                        && a.vlm.is_none()
-                        && a.vlm_peer.is_none()
             })
             && self.dev.spec_rt.depth == 0
             && tp_batch_ready
@@ -2903,6 +2954,77 @@ impl<D: DeviceClient> RunningEngine<D> {
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "相位计划为空（活跃席位却在册）".into(),
                 })?;
+
+        // ── **双 turn spec verify 合批**（M2；先于单 turn spec 分派）──
+        //
+        // 判据：两路都在 gen、都未降级、同一 active depth；批 verify 图在
+        // 两 rank 都捕获；无词表切（切档的逐行半表合并留 M2b）；无选择层
+        // 视图。满足后本拍只做一次 target verify，随后逐 turn accept/fold。
+        let tp_spec_batch_ready = match self.peer.as_ref() {
+            None => true,
+            Some(p) => p.graphs.spec_batch_verify().is_some(),
+        };
+        let mut spec_depths: Vec<usize> = Vec::with_capacity(self.turns.active.len());
+        for a in &self.turns.active {
+            let d = if self.dev.spec_rt.adaptive_depth && a.spec.adaptive_downshift {
+                self.dev.spec_rt.depth_min
+            } else {
+                self.dev.spec_rt.depth_for_pos(a.fed)
+            };
+            spec_depths.push(d);
+        }
+        let page = self.dev.pool.geom.page.max(1);
+        let no_host_holes = self
+            .turns
+            .active
+            .iter()
+            .zip(spec_depths.iter())
+            .all(|(a, &d)| {
+                let need = (a.fed + d + 1).div_ceil(page).max(1);
+                self.bank
+                    .parts()
+                    .sessions
+                    .session(a.session_id)
+                    .is_ok_and(|s| {
+                        !s.block_table
+                            .iter()
+                            .take(need)
+                            .any(|b| *b == PENDING_LOAD_PLACEHOLDER)
+                    })
+            });
+        // M2 批 verify 原型（2026-11-24）：首路正常，第二路在长输出下目标/草稿
+        // 状态仍会漂移；默认关，保留代码与图族供后续修复。生产走单 turn spec。
+        // 运行期开关(初值 = 编译期 `M2_BATCH_VERIFY`;门可翻转做单 boot A/B)
+        let batch_spec_wip = self.dev.spec_rt.batch_spec_enabled;
+        let spec_batch_ok = batch_spec_wip
+            && !self.dev.spec_rt.batch_verify_disabled
+            && self.boot.cfg.knobs.max_batch >= 2
+            && self.dev.spec_rt.depth > 0
+            && self.turns.active.len() >= 2
+            && self.turns.active.iter().all(|a| {
+                a.fed >= a.prompt_ids.len()
+                    && !a.spec.spec_degraded
+                    && a.spec.adaptive_downshift == false
+            })
+            && spec_depths.iter().all(|&d| d > 0 && d == spec_depths[0])
+            && no_host_holes
+            && self.dev.graphs.spec_batch_verify().is_some()
+            && tp_spec_batch_ready
+            && !self.head_split_active()
+            && !self.sel.has_view();
+        if spec_batch_ok && matches!(plan.kind, crate::sched_policy::Kind::Decode) {
+            let depth = spec_depths[0];
+            let n = self.turns.active.len().min(2);
+            let mut rows = Vec::with_capacity(n);
+            for i in 0..n {
+                rows.push(self.spec_row_of(i, depth)?);
+            }
+            self.turns.select(None);
+            return Ok(SchedulerOutput::Step {
+                begin,
+                action: StepAction::BatchSpec { rows },
+            });
+        }
 
         // P3 批：行数（几何闸）仍由引擎定，策略只说"该批"。
         if matches!(plan.kind, crate::sched_policy::Kind::BatchDecode) {

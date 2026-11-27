@@ -683,6 +683,25 @@ impl TurnLedger {
         self.active.iter().find(|a| a.id == id)
     }
 
+    /// **并发 spec 的快照失效**：`DraftBank` 只有一份 spec GDN 回滚缓冲，
+    /// 任一 turn 重新拍摄都会覆盖它。多 turn 交错时，其他 turn 原先的
+    /// `spec_snap_valid=true` 会指向别人的 GDN 态 —— 部分接受后的回滚
+    /// 恢复出错值，后续 verify 与草稿错位（实测两路 115k：一路 AL 1.63，
+    /// 一路全 mask、AL 1.00）。拍摄前把其他活跃 turn 标脏，强制它们下轮
+    /// 重新拍摄；单 turn 路径零变化。
+    ///
+    /// 返回被标脏的 turn 数（诊断/测试可断言）。
+    pub(crate) fn invalidate_spec_snaps_except(&mut self, keep: u64) -> usize {
+        let mut n = 0;
+        for a in &mut self.active {
+            if a.id != keep && a.spec.spec_snap_valid {
+                a.spec.spec_snap_valid = false;
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// **移除活跃 turn**(终局;执行选择器一并清理)。
     pub(crate) fn take_active(&mut self, id: u64) -> Option<ActiveTurn> {
         let pos = self.active.iter().position(|a| a.id == id)?;

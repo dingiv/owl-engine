@@ -1604,6 +1604,68 @@ mod tests {
         crate::testkit::harvest_f16(gpu, &logits).await
     }
 
+    /// 与 [`model_prefill_step`] 同参，但返回 **taps**（DFlash2 memory 面）。
+    ///
+    /// 为什么单独立这个 helper：`gpu_model_batch_prefill_matches_serial` 只比
+    /// **logits**，而 logits 过 final RMSNorm（尺度不变）—— 第二序列组的
+    /// **未归一化残差**若被多加一份加性向量，logits 完全看不出来，但 DFlash2
+    /// 的 `project_memory` 直接崩（2026-11-25 双 3090 实测：tap0 量级 30×、
+    /// 第二路 AL 掉到 1.00，而 target ids 全"正常"）。tap 对拍才是那个盲区的门。
+    #[allow(clippy::too_many_arguments)]
+    async fn model_prefill_step_tapped(
+        gpu: &mut owl_cuda::GpuClient,
+        model: &Model,
+        rp: &Rope,
+        kvs: &[KvBuffers],
+        gdns: &[GdnBuffers],
+        tokens: &[f32],
+        pos: &[f32],
+        slots: &[f32],
+        lens: &[f32],
+        gslots: &[f32],
+        seq_cu: &[f32],
+        tap_ids: &[usize],
+    ) -> Vec<Vec<f32>> {
+        let t = tokens.len();
+        let ids = TensorOps::from_host(Dtype::F32, vec![t], &f32b(tokens));
+        let pos_t = TensorOps::from_host(Dtype::F32, vec![1, t], &f32b(pos));
+        let slots_t = TensorOps::from_host(Dtype::F32, vec![t], &f32b(slots));
+        let lens_t = TensorOps::from_host(Dtype::F32, vec![t], &f32b(lens));
+        let gslot_t = TensorOps::from_host(Dtype::F32, vec![gslots.len()], &f32b(gslots));
+        let cu = TensorOps::from_host(Dtype::F32, vec![seq_cu.len()], &f32b(seq_cu));
+        let kvs_step: Vec<KvBuffers> = kvs
+            .iter()
+            .map(|kv| KvBuffers {
+                k_cache: kv.k_cache.clone(),
+                v_cache: kv.v_cache.clone(),
+                slots: slots_t.clone(),
+                kv_lens: lens_t.clone(),
+                block_tables: kv.block_tables.clone(),
+                int8: None,
+            })
+            .collect();
+        let gdns_step: Vec<GdnBuffers> = gdns
+            .iter()
+            .map(|g| GdnBuffers {
+                conv_q: g.conv_q.clone(),
+                conv_k: g.conv_k.clone(),
+                conv_v: g.conv_v.clone(),
+                rec: g.rec.clone(),
+                slots: gslot_t.clone(),
+            })
+            .collect();
+        let mut ctx = ForwardCtx::model_prefill(
+            t, &pos_t, &kvs_step, rp, &gdns_step, &slots_t, &lens_t, &gslot_t, None, 0, None,
+        );
+        ctx.seq_cu = Some(&cu);
+        let (_h, taps) = model.tapped_hidden(&ids, &ctx, tap_ids);
+        let mut out = Vec::with_capacity(taps.len());
+        for tap in taps {
+            out.push(crate::testkit::harvest_f16(gpu, &tap).await);
+        }
+        out
+    }
+
     /// F16 KV 缓冲套(KV 池 = F16,GDN 状态恒 F32)
     async fn model_bufs_f16(
         gpu: &mut owl_cuda::GpuClient,
@@ -1870,6 +1932,208 @@ mod tests {
     /// T ≤ MAX_SLOTS = GDN 槽位约束;真模型 T=8 见 qwen35 spec 测试)。
     /// ⚠️ 重放律(testkit harvest 注):带状态树一次 eval 只收一个根 ——
     /// last_hidden 与 logits 各走独立缓冲套,禁止同树双根。
+    /// **批 prefill taps 二分**（诊断门，2026-11-25）：定位「第二序列行组」
+    /// 的 layer0 输出为何与串行不一致。打印四组对照，人工读表：
+    ///   ref  = 串行 A(2 行) + 串行 B(1 行)
+    ///   sAB  = 合批 [A2, B1]     cu=[0,2,3]
+    ///   sBA  = 合批 [B1, A2]     cu=[0,1,3]
+    ///   sAA  = 合批 [A2, A2]     cu=[0,2,4]（两条完全相同 ⇒ 行 0..1 与 2..3 必须逐位相等）
+    #[tokio::test]
+    async fn gpu_model_batch_taps_bisect() {
+        if !gpu_enabled() {
+            skip_note();
+            return;
+        }
+        let model = Model::new(
+            &spec(),
+            LlamaFamily::new("model.language_model"),
+            QuantPlan::F16,
+            QuantPlan::F16,
+        )
+        .expect("模型构造");
+        let src = checkpoint_src();
+        let mut gpu = gpu_client().await;
+        let lctx = crate::module::LoaderCtx {
+            dtype: Dtype::F16,
+            ..Default::default()
+        };
+        crate::interpreters::eval_load(&model, &mut gpu, &src, &lctx)
+            .await
+            .expect("eval_load");
+        let rp = Rope::new(64, HD, HD, 10_000.0).expect("rope");
+        crate::interpreters::eval_load(&rp, &mut gpu, &rp.tables(), &lctx)
+            .await
+            .expect("rope 表");
+        let tap_ids: Vec<usize> = (0..model.layers.len().min(1)).collect();
+        // **历史依赖开关**：同进程先跑两次「纯 logits」前向（= 另一个门的形状）
+        // 再测合批臂 —— 用于复现「先跑 matches 门、taps 门才红」的现象。
+        if std::env::var("OWL_BISECT_WARM").is_ok_and(|v| v == "1") {
+            let (kw, gw) = model_bufs_f16(&mut gpu, 1, 3).await;
+            let _ = model_prefill_step(
+                &mut gpu, &model, &rp, &kw, &gw,
+                &[5.0, 9.0], &[0.0, 1.0], &[0.0, 1.0], &[1.0, 2.0], &[0.0], &[0.0, 2.0],
+            ).await;
+            let _ = model_prefill_step(
+                &mut gpu, &model, &rp, &kw, &gw,
+                &[3.0], &[0.0], &[4.0], &[1.0], &[1.0], &[0.0, 1.0],
+            ).await;
+            eprintln!("[bisect] 已预热(2 次纯 logits 前向)");
+        }
+        let a2 = |bufs: &'static str| bufs;
+
+        // ref
+        let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
+        let ref_a = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs, &gdns,
+            &[5.0, 9.0], &[0.0, 1.0], &[0.0, 1.0], &[1.0, 2.0], &[0.0], &[0.0, 2.0], &tap_ids,
+        ).await;
+        let ref_b = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs, &gdns,
+            &[3.0], &[0.0], &[4.0], &[1.0], &[1.0], &[0.0, 1.0], &tap_ids,
+        ).await;
+        let _ = a2("ref");
+
+        // sAB
+        let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
+        let s_ab = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs, &gdns,
+            &[5.0, 9.0, 3.0], &[0.0, 1.0, 0.0], &[0.0, 1.0, 4.0],
+            &[1.0, 2.0, 1.0], &[0.0, 1.0], &[0.0, 2.0, 3.0], &tap_ids,
+        ).await;
+        // sBA
+        let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
+        let s_ba = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs, &gdns,
+            &[3.0, 5.0, 9.0], &[0.0, 0.0, 1.0], &[4.0, 0.0, 1.0],
+            &[1.0, 1.0, 2.0], &[1.0, 0.0], &[0.0, 1.0, 3.0], &tap_ids,
+        ).await;
+        // sAA（两条相同序列）
+        let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
+        let s_aa = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs, &gdns,
+            &[5.0, 9.0, 5.0, 9.0], &[0.0, 1.0, 0.0, 1.0], &[0.0, 1.0, 4.0, 5.0],
+            &[1.0, 2.0, 1.0, 2.0], &[0.0, 1.0], &[0.0, 2.0, 4.0], &tap_ids,
+        ).await;
+
+        let nh = ref_a[0].len() / 2;
+        for (ti, _) in tap_ids.iter().enumerate() {
+            eprintln!("[bisect] tap{ti} nh={nh}");
+            eprintln!("  ref A0={:?} A1={:?}", &ref_a[ti][..nh], &ref_a[ti][nh..2 * nh]);
+            eprintln!("  ref B0={:?}", &ref_b[ti][..nh]);
+            eprintln!("  sAB  r0={:?} r1={:?}", &s_ab[ti][..nh], &s_ab[ti][nh..2 * nh]);
+            eprintln!("  sAB  r2(B)={:?}", &s_ab[ti][2 * nh..3 * nh]);
+            eprintln!("  sBA  r0(B)={:?}", &s_ba[ti][..nh]);
+            eprintln!("  sBA  r1={:?} r2={:?}", &s_ba[ti][nh..2 * nh], &s_ba[ti][2 * nh..3 * nh]);
+            eprintln!(
+                "  sAA  r0={:?} r1={:?} r2={:?} r3={:?}",
+                &s_aa[ti][..nh],
+                &s_aa[ti][nh..2 * nh],
+                &s_aa[ti][2 * nh..3 * nh],
+                &s_aa[ti][3 * nh..4 * nh]
+            );
+        }
+        // 硬判据：两条相同序列 ⇒ 逐位相等
+        for (ti, _) in tap_ids.iter().enumerate() {
+            assert_eq!(
+                &s_aa[ti][..2 * nh],
+                &s_aa[ti][2 * nh..],
+                "tap{ti}: 两条相同序列的同位置输出必须逐位相等"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gpu_model_batch_prefill_taps_match_serial() {
+        if !gpu_enabled() {
+            skip_note();
+            return;
+        }
+        // 与 `gpu_model_batch_prefill_matches_serial` 同形，但比 **taps**：
+        // logits 过 final RMSNorm（尺度不变）⇒ 第二序列组残差被加性污染时
+        // logits 仍"正常"，只有未归一化的 taps 会暴露（2026-11-25 27B 实测）。
+        let model = Model::new(
+            &spec(),
+            LlamaFamily::new("model.language_model"),
+            QuantPlan::F16,
+            QuantPlan::F16,
+        )
+        .expect("模型构造");
+        let src = checkpoint_src();
+        let mut gpu = gpu_client().await;
+        let lctx = crate::module::LoaderCtx {
+            dtype: Dtype::F16,
+            ..Default::default()
+        };
+        crate::interpreters::eval_load(&model, &mut gpu, &src, &lctx)
+            .await
+            .expect("model.eval_load(F16)");
+        let rp = Rope::new(64, HD, HD, 10_000.0).expect("rope");
+        crate::interpreters::eval_load(&rp, &mut gpu, &rp.tables(), &lctx)
+            .await
+            .expect("rope 表(F16)");
+        let n_layers = model.layers.len();
+        assert!(n_layers >= 1, "fixture 无层");
+        let tap_ids: Vec<usize> = (0..n_layers.min(3)).collect();
+
+        // 串行臂：A 2 行(GDN 0)，B 1 行(GDN 1)
+        let (kvs_s, gdns_s) = model_bufs_f16(&mut gpu, 1, 3).await;
+        let s_a = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs_s, &gdns_s,
+            &[5.0, 9.0], &[0.0, 1.0], &[0.0, 1.0], &[1.0, 2.0],
+            &[0.0], &[0.0, 2.0], &tap_ids,
+        )
+        .await;
+        let s_b = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs_s, &gdns_s,
+            &[3.0], &[0.0], &[4.0], &[1.0],
+            &[1.0], &[0.0, 1.0], &tap_ids,
+        )
+        .await;
+
+        // 合批臂：一次 T=3，seq_cu=[0,2,3]
+        let (kvs_b, gdns_b) = model_bufs_f16(&mut gpu, 1, 3).await;
+        let b_t = model_prefill_step_tapped(
+            &mut gpu, &model, &rp, &kvs_b, &gdns_b,
+            &[5.0, 9.0, 3.0], &[0.0, 1.0, 0.0], &[0.0, 1.0, 4.0],
+            &[1.0, 2.0, 1.0], &[0.0, 1.0], &[0.0, 2.0, 3.0], &tap_ids,
+        )
+        .await;
+
+        eprintln!(
+            "[taps] n_layers={n_layers} tap_ids={tap_ids:?} len(s_a[0])={} len(b_t[0])={}",
+            s_a[0].len(),
+            b_t[0].len()
+        );
+        for (ti, li) in tap_ids.iter().enumerate() {
+            let nh = s_a[ti].len() / 2;
+            eprintln!(
+                "[taps] layer{li}: A s={:?} b={:?} | B s={:?} b={:?}",
+                &s_a[ti][..3.min(nh)],
+                &b_t[ti][..3.min(nh)],
+                &s_b[ti][..3.min(nh)],
+                &b_t[ti][2 * nh..2 * nh + 3.min(nh)]
+            );
+        }
+        assert_eq!(b_t.len(), tap_ids.len(), "tap 个数");
+        let n_hidden = s_a[0].len() / 2;
+        assert_eq!(s_b[0].len(), n_hidden, "串行 B 单行宽度");
+        assert_eq!(b_t[0].len(), 3 * n_hidden, "批 3 行宽度");
+        for (ti, li) in tap_ids.iter().enumerate() {
+            assert_close(
+                &b_t[ti][..2 * n_hidden],
+                &s_a[ti],
+                2e-3,
+                &format!("tap{ti}(layer{li})-A"),
+            );
+            assert_close(
+                &b_t[ti][2 * n_hidden..],
+                &s_b[ti],
+                2e-3,
+                &format!("tap{ti}(layer{li})-B"),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn gpu_model_prefill_block_matches_host_loop() {
         if !gpu_enabled() {

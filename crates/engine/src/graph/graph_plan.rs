@@ -523,6 +523,17 @@ impl<D: DeviceClient> GraphPlan<D> {
         self.last.get(name).map(|o| o.block.clone())
     }
 
+    /// 输出**声明元素数**(`Bytes.len` 是分配标注，未必等于图声明；跨图拷贝
+    /// 必须用本值推行宽)。
+    pub fn output_elems(&self, name: &str) -> Option<usize> {
+        self.out_specs.get(name).copied()
+    }
+
+    /// 输出声明 dtype。
+    pub fn output_dtype(&self, name: &str) -> Option<Dtype> {
+        self.out_dt.get(name).copied()
+    }
+
     /// **交还 eager 档的瞬态输出**(2026-10-28)。
     ///
     /// 背景:`eval_current` 在**下一步开头**才释放上一步的 `last` 块。捕获档无妨

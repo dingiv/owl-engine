@@ -188,6 +188,15 @@ pub(crate) struct SpecRuntime {
     /// spec 接受账(M2b 恒等门覆盖断言:三路 m 分布 + 账目闭合)
     pub stats: SpecStats,
     /// taps/memory 探针落盘一次性门(OWL_DFLASH_PROBE;AL=0 排查)
+    /// **批 verify 已被防呆门否决**（2026-11-25）：一旦实测两行组 taps 量级失衡，
+    /// 本进程内永久放弃双 turn 合批（调度门据此不再发 `BatchSpec`）。
+    /// 理由：缺陷是**结构性**的（第二行组残差污染），重试只会每轮多付一次 verify。
+    pub batch_verify_disabled: bool,
+    /// **强制 eager fold**（fold 路径恒等门用；运行期可翻，便于单 boot A/B）。
+    pub force_eager_fold: bool,
+    /// **双 turn 合批 spec 是否可用**（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
+    /// 单 boot A/B 让门能在一个进程里跑「合批开/关」四臂，不必重编。
+    pub batch_spec_enabled: bool,
     pub mem_dumped: bool,
     /// concat 父块落盘一次性门(同上)
     pub mem_dumped2: bool,
@@ -992,6 +1001,9 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         q_host: inp.q_host,
         q_dump: inp.q_dump,
         stats: SpecStats::default(),
+        batch_verify_disabled: false,
+        force_eager_fold: false,
+        batch_spec_enabled: crate::state::M2_BATCH_VERIFY,
         mem_dumped: false,
         mem_dumped2: false,
         hid_dumped: false,

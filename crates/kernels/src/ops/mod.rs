@@ -1142,11 +1142,19 @@ mod tests {
                 ],
             ),
             // FI plan 表同步(2026-11-01 收编成虚拟算子;槽 =
-            // [O out(1 元素哑输出), sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page])
+            // [O out(1 元素哑输出), sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page,
+            //  sz b, sz seq0..seq7])
+            // 2026-11-27 M2b 批化:`seq<i>` = `(页数 << 32) | 行数`,定长 8 槽。
             (
                 crate::family::flashinfer::PLAN_SYNC_FI,
-                &["out", "t", "ctx_total", "hq", "hkv", "hd", "page"],
-                &["F16x1", "U64", "U64", "U64", "U64", "U64", "U64"],
+                &[
+                    "out", "t", "ctx_total", "hq", "hkv", "hd", "page", "b", "seq0", "seq1",
+                    "seq2", "seq3", "seq4", "seq5", "seq6", "seq7",
+                ],
+                &[
+                    "F16x1", "U64", "U64", "U64", "U64", "U64", "U64", "U64", "U64", "U64",
+                    "U64", "U64", "U64", "U64", "U64", "U64",
+                ],
             ),
             (
                 crate::family::xqa::VERIFY_XQA,

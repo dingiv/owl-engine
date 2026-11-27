@@ -266,6 +266,10 @@ tag_wildcard = false
 # ---------------------------------------------------------------------------
 
 [probes]
+force_eager_fold = false
+m2_diag_verify = false
+m2_diag_stage = false
+m2_diag_rows = false
 step_profile = false
 perf_level = "host"
 gdn_dump = false

@@ -268,6 +268,19 @@ impl KernelSpec for FiPlanSync {
         Param::sz("hkv"),
         Param::sz("hd"),
         Param::sz("page"),
+        // ── **批化**(2026-11-27 M2b)──
+        // `b` = 序列数;`seq<i>` = `(页数 << 32) | 行数`(逐序列 q 行数 / KV 页数)。
+        // 定长 8 槽而不是变长:槽数恒定 ⇒ 拓扑恒常、两档(单/批)同一张声明表;
+        // 尾部未用项必须为 0(`run_plan_sync` 响亮拒脏尾)。
+        Param::sz("b"),
+        Param::sz("seq0"),
+        Param::sz("seq1"),
+        Param::sz("seq2"),
+        Param::sz("seq3"),
+        Param::sz("seq4"),
+        Param::sz("seq5"),
+        Param::sz("seq6"),
+        Param::sz("seq7"),
     ];
     // 无核、无论值产物 ⇒ 有限性律不适用(输出块不写)
     const LAWS: &'static [Law] = &[];

@@ -1996,6 +1996,7 @@ impl GpuServer {
     fn handle_sync(&mut self, ack: Ack<Result<(), ModelError>>) {
         // 排空点:三条流全部 synchronize(阻塞 actor 至全部完成;语义栅栏)。
         // host 回调的 finish 由派发线程独立送达,与本栅栏互不依赖。
+        let t0 = std::time::Instant::now();
         let result = (|| {
             for sid in [STREAM_H2D, STREAM_COMPUTE, STREAM_COMPUTE_AUX, STREAM_D2H] {
                 self.ctx()
@@ -2005,6 +2006,15 @@ impl GpuServer {
             }
             Ok(())
         })();
+        // **诊断（2026-11-26）**：判定 `Command::Sync` 是否真的等到 GPU 工作完成。
+        // 若这里的耗时接近 0 而 host 侧随后仍读到半成品 ⇒ 同步没覆盖到真正的负载源。
+        if self.diag.srv_timing {
+            self.sink.logf(
+                owl_shared::log::LVL_INFO,
+                "sync-prof",
+                format_args!("Command::Sync 四流排干耗时={:?}", t0.elapsed()),
+            );
+        }
         ack.send(result);
     }
 

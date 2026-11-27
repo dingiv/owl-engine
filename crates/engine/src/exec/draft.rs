@@ -112,7 +112,71 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let fp = pos + m + 1;
         let depth = self.dev.spec_rt.depth;
         let block = depth + 1;
+        // 本 turn 的草稿 ring（并发档 = GDN 行号；每 ring 一张 propose 图）。
+        let ring = self.turns.active()?.gdn_slot;
+        if self.boot.probes.draft_trace {
+            owl_shared::log_info!(
+                "spec-diag",
+                "propose launch turn={} ring={ring} pos={pos} m={m} anchor={bonus}",
+                self.turns.active()?.id
+            );
+        }
         self.tspec()?.spec_q_host = None;
+        // **propose 输入 tap 数值面探针**(2026-11-25)：batch 与单 turn 同点取数，
+        // 用于判定「后加入者」的草稿 memory 源是否量级异常（target 被 final norm 掩盖）。
+        if self.boot.probes.draft_trace {
+            if let Some(vg) = self.dev.graphs.verify_of(depth) {
+                let mut acc: Vec<String> = Vec::new();
+                // 先取 5 个字节句柄（释放 `vg` 的不可变借用），再逐个读。
+                let handles: Vec<Option<owl_iface::contract::Bytes>> = (0..5)
+                    .map(|ti| vg.output_block(&format!("tap{ti}")).map(|b| b.clone()))
+                    .collect();
+                for b in handles.into_iter().flatten() {
+                    let n = 64usize;
+                    let esz = b.dtype.size_bytes();
+                    let mut buf = vec![0u8; n * esz];
+                    let bb = owl_iface::contract::Bytes::new(b.id, n, b.dtype, 1);
+                    let face = self.dev.graphs.session.face_mut();
+                    face.dtoh(&bb, &mut buf).await?;
+                    let f16 = |h: u16| -> f32 {
+                        let sg = (h >> 15) & 1;
+                        let e = (h >> 10) & 0x1f;
+                        let m = h & 0x3ff;
+                        let v = if e == 0 {
+                            (m as f32) * (2.0f32).powi(-24)
+                        } else if e == 31 {
+                            f32::NAN
+                        } else {
+                            (1.0 + m as f32 / 1024.0) * (2.0f32).powi(e as i32 - 15)
+                        };
+                        if sg == 1 { -v } else { v }
+                    };
+                    let sum: f32 = if esz == 2 {
+                        buf.chunks_exact(2)
+                            .map(|c| f16(u16::from_le_bytes([c[0], c[1]])).abs())
+                            .sum()
+                    } else {
+                        f32::NAN
+                    };
+                    let head: Vec<f32> = if esz == 2 {
+                        buf.chunks_exact(2)
+                            .take(3)
+                            .map(|c| f16(u16::from_le_bytes([c[0], c[1]])))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = (&head, esz);
+                    acc.push(format!("?={sum:.1}"));
+                }
+                owl_shared::log_info!(
+                    "spec-diag",
+                    "propose taps turn={} ring={ring} pos={pos} {}",
+                    self.turns.active()?.id,
+                    acc.join(" ")
+                );
+            }
+        }
         let sampler_on = self.turns.active()?.sampler_on;
         // q 走**请求的采样变换**(C2):top-k/top-p 与 p 同源,免得抽出必被拒的草稿
         let (q_cfg, q_seed) = if sampler_on {
@@ -167,9 +231,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let kv_len = vec![(fp + block) as f32];
         let anchor = vec![bonus as f32];
         // 档位门(实际图在下面按需再借;此处只判在场,故不持绑定)
-        if self.dev.graphs.dflash.is_none() {
+        if self.dev.graphs.dflash_for(ring).is_none() {
             return Err(ModelError::EngineInvariant {
-                what: "dflash_graph 缺席(档位不一致)".into(),
+                what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
             });
         }
         let prof = self.boot.probes.step_profile;
@@ -207,10 +271,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             match peer {
                 None => {
                     dev.graphs
-                        .dflash
-                        .as_mut()
+                        .dflash_mut(ring)
                         .ok_or_else(|| ModelError::EngineInvariant {
-                            what: "dflash_graph 缺席(档位不一致)".into(),
+                            what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
                         })?
                         .step(&ins)
                         .await?;
@@ -218,17 +281,15 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 Some(p) => {
                     let g0 =
                         dev.graphs
-                            .dflash
-                            .as_mut()
+                            .dflash_mut(ring)
                             .ok_or_else(|| ModelError::EngineInvariant {
-                                what: "dflash_graph 缺席(档位不一致)".into(),
+                                what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
                             })?;
                     let g1 =
                         p.graphs
-                            .dflash
-                            .as_mut()
+                            .dflash_mut(ring)
                             .ok_or_else(|| ModelError::EngineInvariant {
-                                what: "peer dflash_graph 缺席".into(),
+                                what: format!("peer dflash_graph 缺席(ring={ring})"),
                             })?;
                     let (r0, r1) = crate::exec::join2(g0.step(&ins), g1.step(&ins)).await;
                     r1?;
@@ -244,16 +305,27 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let pg =
                 self.dev
                     .graphs
-                    .dflash
-                    .as_mut()
+                    .dflash_mut(ring)
                     .ok_or_else(|| ModelError::EngineInvariant {
-                        what: "dflash_graph 缺席(档位不一致)".into(),
+                        what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
                     })?;
-            let _ = pg.read_output_f32("sel").await?;
+            // **同步点不要读输出槽**（2026-11-26）：`read_output_f32` 只认 `last`
+            // （= `step()` 登记的输出），而本函数走 `replay()`（不登记）或首次
+            // 尚未 step ⇒ 旧写法报 "无输出 sel(先 step)" 并弃置 turn（M2 批轮 +
+            // step_profile 实测）。prof 想要的只是"排水/首读/纯图"三个时间点，
+            // 用 face 排干表达更准确。
+            //
+            // replay 在这里是**合法**的(与 verify 不同):propose 图只写草稿池的
+            // K/V(同输入 ⇒ 幂等),没有 GDN 状态的读改写 ⇒ 重放不改语义。
+            // (verify 图的重放已因同一理由撤除 —— 见 `exec/spec.rs` 的 verify-prof。)
+            //
+            // ⚠️ **但本函数是单 rank 的**:propose 图里有 AR ⇒ 只 replay 一边
+            // 会让对端 allreduce 空转(实测:timeout 级卡顿 + 状态颉坏,整轮
+            // 从 30ms 变 1.3s、输出乱码)。所以 prof 面只量"排水 / 首读",
+            // **不重放** —— 观察力必须零副作用。
+            pg.face_mut().sync().await?;
             let t1 = std::time::Instant::now();
-            pg.replay().await?;
-            // 失败已 `?` 上报;成功值此处不需要(仅为同步点)
-            let _ = pg.read_output_f32("sel").await?;
+            pg.face_mut().sync().await?;
             let pure = t1.elapsed();
             owl_shared::log_info!(
                 "dflash-prof",
@@ -298,16 +370,24 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
             return Ok(d);
         }
+        let ring = self.turns.active()?.gdn_slot;
         let pg = self
             .dev
             .graphs
-            .dflash
-            .as_mut()
+            .dflash_mut(ring)
             .ok_or_else(|| ModelError::EngineInvariant {
-                what: "dflash_graph 缺席(档位不一致)".into(),
+                what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
             })?;
         let sel = pg.read_output_f32("sel").await?;
         let out = &sel[..depth];
+        if self.boot.probes.draft_trace {
+            owl_shared::log_info!(
+                "spec-diag",
+                "propose graph harvest turn={} ring={ring} fp={fp} anchor={bonus} drafts={:?}",
+                self.turns.active()?.id,
+                &out[..depth.min(out.len())]
+            );
+        }
         // proposal_q（采样档）：`sel` 后段是 scores；`topk_all` 是选择器
         // 候选（值区‖索引区）。两槽都由 dflash 图同轮产出。
         let q_slots = if self.dev.spec_rt.q_host
@@ -887,6 +967,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         self.tspec()?.spec_q_host = None;
         if self.boot.probes.dflash_probe || self.boot.probes.draft_trace {
             owl_shared::log_debug!("dflash-probe", "pos={pos} anchor={anchor} drafts={out:?}");
+            owl_shared::log_info!(
+                "spec-diag",
+                "propose eager turn={} ring={} pos={pos} anchor={anchor} drafts={out:?}",
+                self.turns.active()?.id,
+                self.turns.active()?.gdn_slot
+            );
         }
         Ok(out)
     }
@@ -1499,6 +1585,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let walk = self.dev.spec_rt.dflash_walk;
         let k = TOP_K;
         let half = self.dev.boot.model.logits_vocab();
+        // 收割图也按草稿 ring 分族（propose 图的输出块/草稿池叶都绑 ring）。
+        let ring = self.turns.active()?.gdn_slot;
         let t_r1 = std::time::Instant::now();
         // ① peer 同槽（候选；半表域）。这一次 dtoh = **peer 图完成同步点**
         //    （本 rank 的图不必单独等:收割图与它同流,回放天然有序）
@@ -1511,10 +1599,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 })?;
             let pg1 = p
                 .graphs
-                .dflash
-                .as_mut()
+                .dflash_mut(ring)
                 .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "peer dflash_graph 缺席".into(),
+                    what: format!("peer dflash_graph 缺席(ring={ring})"),
                 })?;
             let t = pg1.read_output_f32("topk").await?;
             if t.len() != 2 * rows * k {
@@ -1531,22 +1618,22 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         mrec("spec.propose.sel.read1", t_r1.elapsed());
 
         // ② **图内收割**（刀3）:合并核 + selector 全在设备侧
-        if self.dev.graphs.dflash_select.is_some() {
+        if self.dev.graphs.dflash_select_for(ring).is_some() {
             let anchor = [bonus as f32];
             let t_step = std::time::Instant::now();
             {
-                let pg = self.dev.graphs.dflash_select.as_mut().ok_or_else(|| {
+                let pg = self.dev.graphs.dflash_select_mut(ring).ok_or_else(|| {
                     ModelError::EngineInvariant {
-                        what: "select 图并发态自毁(不应发生)".into(),
+                        what: format!("select 图并发态自毁(ring={ring})"),
                     }
                 })?;
                 pg.step(&[("peercand", &peer), ("anchor", &anchor)]).await?;
             }
             mrec("spec.propose.sel.step", t_step.elapsed());
             let t_read = std::time::Instant::now();
-            let pg = self.dev.graphs.dflash_select.as_mut().ok_or_else(|| {
+            let pg = self.dev.graphs.dflash_select_mut(ring).ok_or_else(|| {
                 ModelError::EngineInvariant {
-                    what: "select 图并发态自毁(不应发生)".into(),
+                    what: format!("select 图并发态自毁(ring={ring})"),
                 }
             })?;
             let sel = pg.read_output_f32("sel").await?;
@@ -1661,10 +1748,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let pg =
                 self.dev
                     .graphs
-                    .dflash
-                    .as_mut()
+                    .dflash_mut(ring)
                     .ok_or_else(|| ModelError::EngineInvariant {
-                        what: "dflash_graph 缺席(档位不一致)".into(),
+                        what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
                     })?;
             let t = pg.read_output_f32("topk").await?;
             let p = pg
@@ -2064,6 +2150,14 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 前缀读同样按 ring 映射(窗口 2048 + 自块)。bt 物理槽仅首 session
         // 重合 —— slot≥1 案修,2026-10-10。
         let _page = self.pool.geom.page;
+        // **encode 覆盖面探针**(2026-11-25)：纯 host 计数，不碰设备。
+        // 目的：确认每个 ring 到底被写入了多少 token 的草稿 KV。
+        if probes.draft_trace {
+            owl_shared::log_info!(
+                "spec-diag",
+                "draft encode ring={ring} base={base} t={t}"
+            );
+        }
         let leaves = self.pool.dflash_kv_leaves(ring).expect("dflash 池");
         let bt = self.pool.bt_leaf_flat();
         // **逐层表必须共享 Htod**（2026-11-13）：DFlash2 的 5 层 encode 用

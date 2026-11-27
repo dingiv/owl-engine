@@ -589,6 +589,14 @@ pub struct PhaseSched {
     rr: usize,
     /// 上一拍挑中的 turn（同优先级时轮转用；0 = 无）
     last: u64,
+    /// **prefill 独占 owner**（并发档）：一个 turn 的 prefill 从首片到末片
+    /// 连续跑完，才允许另一个 pending turn 开始 prefill。
+    ///
+    /// 为什么不是"谁欠得多谁先"：多个 prefill 共用一个 session 图的输入槽 /
+    /// FI 表 / 末块 logits 面；逐片交替会让两个 turn 的 prefill 状态串台
+    /// （实测：同 prompt 两路 greedy 首 token 后即分叉，AL 3.23→2.1）。
+    /// decode 仍可并发；只有 prefill 串行化，单 turn 路径零变化。
+    prefill_owner: Option<u64>,
 }
 
 impl PhaseSched {
@@ -603,6 +611,7 @@ impl PhaseSched {
     /// 含块长/页对齐规则）。本机只决定**谁跑**与**何时插片** —— 一处口径。
     pub fn next(&mut self, actives: &[TurnFacts], batch_ok: bool) -> Option<Plan> {
         if actives.is_empty() {
+            self.prefill_owner = None;
             return None;
         }
         // 相位分类
@@ -614,6 +623,9 @@ impl PhaseSched {
             .iter()
             .filter(|t| t.phase == PhaseSz::Prefill)
             .collect();
+        if pending.is_empty() {
+            self.prefill_owner = None;
+        }
 
         // P3:全 gen ⇒ 批（批本身就是"人人前进"，不受时间片约束）。
         // 行数（min(活跃, max_batch)）由引擎按自己的几何闸——本机只说"该批"。
@@ -639,7 +651,7 @@ impl PhaseSched {
         // 判据：切片只为"保护在位者"；没有在位者时切片只会白拉长自己的 TTFT
         // （真机实测 106→638ms，2026-10-20）。
         if gen.is_empty() {
-            let t = pick_prefill(&pending);
+            let t = self.pick_prefill_owned(&pending);
             self.decodes_since_slice = 0;
             self.last = t.turn;
             return Some(Plan {
@@ -650,7 +662,7 @@ impl PhaseSched {
 
         // P1：每 `SLICE_EVERY` 拍 decode 之后插一片（常数；不是配置）。
         if self.decodes_since_slice >= SLICE_EVERY {
-            let t = pick_prefill(&pending);
+            let t = self.pick_prefill_owned(&pending);
             self.decodes_since_slice = 0;
             self.last = t.turn;
             return Some(Plan {
@@ -667,6 +679,19 @@ impl PhaseSched {
             kind: Kind::Decode,
             turn: tid,
         })
+    }
+
+    /// prefill owner 选择：owner 仍在 pending 就继续；否则按欠账挑新 owner。
+    fn pick_prefill_owned<'a>(&mut self, pending: &[&'a TurnFacts]) -> &'a TurnFacts {
+        debug_assert!(!pending.is_empty(), "pick_prefill_owned: 空集不许进来");
+        if let Some(id) = self.prefill_owner {
+            if let Some(t) = pending.iter().find(|t| t.turn == id) {
+                return *t;
+            }
+        }
+        let t = pick_prefill(pending);
+        self.prefill_owner = Some(t.turn);
+        t
     }
 
     /// P4:round-robin（跳过上一拍挑中的；单元素时直接返回其 turn id）。
@@ -1679,6 +1704,25 @@ mod edge_tests {
             (Kind::Decode, 1),
             "Spec 应能先跑 decode"
         );
+    }
+
+    /// **prefill owner 粘住**：第一个 owner 未离开 pending 前，不换人；
+    /// owner 完成（离开 pending）后才让下一个 pending turn 开始。
+    #[test]
+    fn phase_prefill_owner_sticks_until_done() {
+        let mut p = PhaseSched::new();
+        let a = pre(3, 10, 1000, 50, 64);
+        let b = pre(5, 11, 1000, 200, 64);
+        assert_eq!(p.next(&[a, b], true).expect("plan").turn, 3);
+        // a 仍欠 prefill（fed 前进但未完成）⇒ 继续 a，即使 b 欠得更多
+        let mut a2 = a;
+        a2.fed = 500;
+        assert_eq!(p.next(&[a2, b], true).expect("plan").turn, 3);
+        // a 完成（离开 pending）⇒ owner 才切到 b
+        let mut a3 = a2;
+        a3.phase = PhaseSz::Gen;
+        assert_eq!(p.next(&[a3, b], true).expect("plan").turn, 3);
+        assert_eq!(p.next(&[b], true).expect("plan").turn, 5);
     }
 
     /// prefill 挑选：欠账最多优先；同欠账按 turn id 定序（确定性）。

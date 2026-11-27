@@ -332,9 +332,16 @@ pub(crate) fn conv_fwd(
     silu: bool,
 ) -> TensorOps {
     // batch = cu_seqlens.len − 1(单序列 = 1;多序列 prefill/verify 合批用)
+    //
+    // ⚠️ **必须取 `last()` 而不是 `first()`**(2026-11-25 定谳):图输入槽
+    // `InputSlot::f32` 的默认形状是 `[1, len]`（rank2），而 eager 路是
+    // `from_host(F32, vec![len])`（rank1）。取 `first()` 时图档恒得 1 ⇒
+    // `batch=1` ⇒ grid.z=1 ⇒ **只有 seq 0 被执行**，第二序列的输出行留成
+    // slab 垃圾/NaN（实测 r3 全 NaN、r5 爆到 1e5）。单序列档因 `[1,2]`→1
+    // 而"碰巧正确"，所以这个洞只在合批时现形。
     let batch = cu_seqlens
         .shape()
-        .first()
+        .last()
         .map(|n| n.saturating_sub(1).max(1))
         .unwrap_or(1);
     TensorOps::call(SemanticKernel::GdnConvFwd)
@@ -471,9 +478,10 @@ pub(crate) fn recurrence_varlen(
     q_scale: f32,
 ) -> TensorOps {
     // batch = cu_seqlens.len − 1(单序列 = 1;B5.1 M2 多序列 verify 用)
+    // ⚠️ 同 `conv_fwd`:必须 `last()`（图槽形状是 `[1, len]`，取 first 恒得 1）。
     let batch = cu_seqlens
         .shape()
-        .first()
+        .last()
         .map(|n| n.saturating_sub(1).max(1))
         .unwrap_or(1);
     TensorOps::call(SemanticKernel::GdnRecurrence)

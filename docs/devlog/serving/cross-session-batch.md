@@ -372,3 +372,48 @@ pub(crate) enum StepAction {
    再等回执（否则 actor 察觉不到断流，会把 turn 跑完 —— 实测 4.88s → 0.089s）；
 3. **`/debug/vram → batch{max_batch,steps,graph}`**：判"是否真在合批"的唯一现场
    （`max_batch>1` 而 `steps` 不涨 = 批门从未成立）。
+
+### 7.6 双 spec 并发（M1.5）落地 —— 2026-11-24
+
+M2（spec 回合合批）尚未开工；本轮先把 **两个 spec turn 的串行轮转**做到
+“不互相污染、聚合吞吐≈单流”，作为 M2 前的可用形态。
+
+实现：
+
+1. **草稿池每 ring 独立块**：`DraftBank.dflash_kvs` 从
+   `Vec<KvBlocks>` 改为 `Vec<Vec<KvBlocks>>`（ring × layer）。此前是单块
+   `slice_view(ring*per_ring)`，第二会话在 eager 路径会整段草稿 KV 读空
+   （115k 实测 drafts 全是 mask `124160`、AL=1.00）。
+2. **DFlash2 propose / select 图按 ring 各捕一张**：`GraphFleet.dflash` /
+   `dflash_select` 改为 `Vec<Option<GraphPlan>>`，执行期按
+   `active.gdn_slot` 选图。ring1 不再落 eager；启动日志应出现
+   `dflash propose 图捕获(ring=1,...)`。
+3. **prefill owner 粘住**：`PhaseSched.prefill_owner` 让一个 turn 的
+   prefill 连续跑到完成，再让下一个 pending turn 开始；避免两个 prefill
+   共用 session 图输入槽/FI 表。decode 仍按 `SLICE_EVERY` 切片，不冻结在位者。
+4. **prefill 非末 chunk 边界同步**：`face.sync()`（TP2 双 rank）后再让出
+   执行权，避免共享 scratch / FI `int_ws` 被下一 turn 覆盖。
+5. **GDN 行唯一性硬门**：起跑时若 `gdn_slot` 与在跑 turn 重号，结构化拒启
+   （草稿 ring / spec 快照 / 目标 GDN 都按此号分区）。
+6. **共享 spec 快照防御**：拍摄前把其他活跃 turn 的 `spec_snap_valid` 标脏。
+
+实测（2×3090 Ti，TP2，DFlash2 d7，greedy，ignore_eos）：
+
+| 场景 | 单流 | 双流（每流） | 聚合 |
+|---|---:|---:|---:|
+| 19.5k prompt / 4096 tok（cache hit 后） | **79.6 t/s** | 40.4 / 41.5 | **81.9 t/s（≈1.03× 单流）** |
+| 98k prompt / 4096 tok（20% cache） | **68.6 t/s** | 29.3 / 39.1 | **68.4 t/s（≈1.00× 单流）** |
+| 19.5k prompt / 4096 tok（full prefill） | — | 39.6 / 42.5 | **82.1 t/s** |
+
+对照旧形态（3090 115k 双图流）：28.0 + 23.2 = **51.2 t/s**，聚合只有单流的
+0.54×；本轮把双流聚合拉回 **≈1.0× 单流**（串行 spec 轮的理论上限；要 2×
+必须 M2 `BatchSpec`）。
+
+**残余边界**：
+
+- 100% prefix-cache hit 且草稿 ring 从未做过全量 prefill 时，该 ring 的草稿
+  KV 前缀为空 → drafts 全 mask、B4 降级到裸 decode。后续要在 prefix hit 时
+  恢复/补编草稿 KV，或按 ring 记录 `draft_ready_until` 并提前降级。
+- 两流 greedy 输出不保证逐 token 相同（TP2 AR/融合核的数值顺序非严格
+  deterministic）；AL 会随各自生成文本变化。正确性门仍是同路径 spec-off
+  逐位；跨调度不承诺 bitwise。

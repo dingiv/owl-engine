@@ -965,6 +965,10 @@ pub(super) struct GpuCtx {
     graph_refs: std::cell::RefCell<GraphRefs>,
     /// 图注册表:id → 实例化图(重放用)
     graphs: HashMap<GraphId, GraphHolder>,
+    /// **图流指纹去重集(诊断,2026-11-26)**:每个图首次回放时打印一次
+    /// 「回放流 vs STREAM_COMPUTE」的指针是否相同 —— 若不同，所有 face 级
+    /// `sync()` 都在同步错的流，可一次性解释 TP2 合批"同步在等却无效"。
+    logged_graph_streams: std::collections::HashSet<GraphId>,
     next_graph: GraphId,
     /// 块账房:id → 块条目(账长/账本身份/dtype/shape)
     blocks: HashMap<u64, BlockEntry>,
@@ -1348,6 +1352,7 @@ impl GpuCtx {
             capture: None,
             graph_refs: Default::default(),
             graphs: HashMap::new(),
+            logged_graph_streams: std::collections::HashSet::new(),
             next_graph: 1,
             blocks: HashMap::new(),
             next_block: 1,
@@ -2135,6 +2140,21 @@ impl GpuCtx {
         };
         unsafe { crate::ffi::graph_launch(exec, cu_stream) }
             .map_err(|e| ModelError::Msg(format!("graph_launch({gid}): {e:?}")))?;
+        // **流指纹(诊断)**:每个图首次回放打印一次。`same=false` ⇒ 该图不在
+        // COMPUTE 流上回放 ⇒ 任何"排干 COMPUTE"的等待都落空（TP2 合批乱码的候选根因）。
+        if self.srv_timing && self.logged_graph_streams.insert(gid) {
+            let compute = stream.cu_stream();
+            self.sink.logf(
+                owl_shared::log::LVL_INFO,
+                "graph-stream",
+                format_args!(
+                    "gid={gid} replay={:p} compute={:p} same={}",
+                    cu_stream,
+                    compute,
+                    std::ptr::eq(cu_stream, compute)
+                ),
+            );
+        }
         if prof {
             self.sink.logf(
                 owl_shared::log::LVL_DEBUG,

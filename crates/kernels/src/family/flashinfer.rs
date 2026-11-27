@@ -104,13 +104,16 @@ pub fn is_foreign(name: &str) -> bool {
 // 由准入面统一拒(原来靠 `Command::FiPlanSync` 的守卫表硬编码一条)。
 
 /// 虚拟算子名(FI plan 表同步;槽序 = `[O out, sz t, sz ctx_total,
-/// sz hq, sz hkv, sz hd, sz page]`)
+/// sz hq, sz hkv, sz hd, sz page, sz b, sz seq0..seq7]`)
 pub const PLAN_SYNC_FI: &str = "flashinfer_fi_plan_sync";
 
 /// **构造 plan 表同步的发射消息**(转发面唯一入口;引擎侧不手摩槽序)。
 ///
-/// `t` = 本轮 q 行数(decode = 1;prefill 桶 = 桶 t);`ctx_total` = 本轮 KV
-/// 总长(**必须给真值** —— plan 键的 ctx 维)。`out` = 调用方备的 1 元素哑输出块。
+/// `t` = 本轮 q 行数(全部序列之和;decode = 1;prefill 桶 = 桶 t);
+/// `ctx_total` = 本轮 KV 总长(**必须给真值** —— plan 键的 ctx 维);
+/// `seqs` = 逐序列 `(q 行数, KV 页数)`,`len` 必须 = `b` 且 ≤ [`FI_PLAN_MAX_BATCH`]
+/// (不整齐 = 响亮拒,不静默截断)。
+#[allow(clippy::too_many_arguments)]
 pub fn plan_sync_msg(
     out: crate::contract::Bytes,
     t: usize,
@@ -119,22 +122,32 @@ pub fn plan_sync_msg(
     hkv: usize,
     hd: usize,
     page: usize,
+    seqs: &[(u32, u32)],
 ) -> crate::contract::LaunchMsg {
     use crate::contract::{Arg, Dtype, KernelSource, LaunchMsg};
+    debug_assert!(!seqs.is_empty() && seqs.len() <= crate::contract::FI_PLAN_MAX_BATCH);
+    let mut args = vec![
+        Arg::block(out.id, Dtype::F16, 1),
+        Arg::U64(t as u64),
+        Arg::U64(ctx_total as u64),
+        Arg::U64(hq as u64),
+        Arg::U64(hkv as u64),
+        Arg::U64(hd as u64),
+        Arg::U64(page as u64),
+        Arg::U64(seqs.len() as u64),
+    ];
+    // 定长槽(不随 b 变):拓扑恒常 + 槽数恒定 ⇒ 缺省位为 0,
+    // 接收侧按 `b` 只读前 b 项(尾部必须是 0,由 `run_plan_sync` 校验)。
+    for i in 0..crate::contract::FI_PLAN_MAX_BATCH {
+        let (rows, pages) = seqs.get(i).copied().unwrap_or((0, 0));
+        args.push(Arg::U64(((pages as u64) << 32) | rows as u64));
+    }
     LaunchMsg {
         kernel: KernelSource {
             name: PLAN_SYNC_FI.to_string(),
             source: String::new(),
         },
-        args: vec![
-            Arg::block(out.id, Dtype::F16, 1),
-            Arg::U64(t as u64),
-            Arg::U64(ctx_total as u64),
-            Arg::U64(hq as u64),
-            Arg::U64(hkv as u64),
-            Arg::U64(hd as u64),
-            Arg::U64(page as u64),
-        ],
+        args,
         // 无核入队(纯 host 调用);几何给"非零最小"避免自持哨兵语义
         grid: (1, 1, 1),
         block: (1, 1, 1),

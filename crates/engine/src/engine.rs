@@ -1829,11 +1829,15 @@ pub(crate) fn into_running<D: DeviceClient>(
 /// 每个 active depth 需要 fold(depth 张)+ propose(depth+1 张) + verify(1 张)；
 /// 自适应档两档 = 各自的 fold/propose + 两张 verify。另加 DFlash2 单图 1 张。
 /// 第一张 verify 用 `vface`，其余从本预算里领 ⇒ 预算只算**额外** verify。
-fn fleet_faces(depths: &[usize]) -> usize {
-    // DFlash2 propose 单图 + 切档 propose 收割图(刀3;非 DFlash2/未切档留空)
-    let mut n = 2;
+fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize {
+    // DFlash2 propose + 切档收割图(刀3;非 DFlash2/未切档 = 0)
+    // + M2：**每并发槽一套 verify + fold**（槽 0 复用 `vface`/`verify` 本体）。
+    let slots = m2_slots.max(1);
+    let mut n = dflash_rings.saturating_mul(2) + 1;
     for (i, &d) in depths.iter().enumerate() {
         n += d.max(1) + (d + 1);
+        // 槽 >= 1：额外一张 verify + 该槽的 fold 族（fold 单图 ⨯ d 个桶）
+        n += (slots - 1) * (1 + d.max(1));
         if i > 0 {
             n += 1; // 额外 depth 的 verify face
         }
@@ -1981,6 +1985,7 @@ pub(crate) async fn launch_fi_plan_sync<D: DeviceClient>(
         spec.hkv,
         spec.hd,
         spec.page,
+        spec.seq_slice(),
     );
     let got = face.launch(msg).await?;
     if got.id != want_id {
@@ -2285,7 +2290,7 @@ fn boot_post_check<D: DeviceClient>(
     if matches!(spec.mode, SpecMode::DFlash2 | SpecMode::Mtp)
         && model.logits_vocab() != model.vocab_size()
     {
-        let dflash_graph_ok = spec.mode == SpecMode::DFlash2 && graphs.dflash.is_some();
+        let dflash_graph_ok = spec.mode == SpecMode::DFlash2 && graphs.has_dflash();
         if !dflash_graph_ok {
             return Err(owl_iface::contract::ModelError::Msg(
                 "词表切(runtime.tp_vocab_split)与**本草稿档**不兼容：".to_string()
@@ -2986,7 +2991,18 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     let vface = face.face_clone();
     // E5-M5:fold/propose 桶形图族的 face 句柄(depth × 2)
     let depth_candidates = spec.depth_candidates();
-    let extra_faces: Vec<DeviceHandle<D>> = (0..fleet_faces(&depth_candidates))
+    let dflash_rings = if spec.mode == SpecMode::DFlash2 {
+        cfg.knobs.max_batch.max(1)
+    } else {
+        0
+    };
+    let m2_slots = if crate::state::M2_BATCH_VERIFY {
+        cfg.knobs.max_batch.max(1)
+    } else {
+        1
+    };
+    let extra_faces: Vec<DeviceHandle<D>> =
+        (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots))
         .filter_map(|_| face.face_clone())
         .collect();
     let mut graphs = GraphFleet::assemble(

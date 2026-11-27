@@ -74,6 +74,14 @@ struct PlanKey {
     page: usize,
     /// **plan 的 KV 元素字节**(1=fp8 / 2=f16;分键,避免两臂互相复用)
     kv_bytes: usize,
+    /// **批化**(2026-11-27 M2b):序列数与逐序列 `(q 行数, KV 页数)`。
+    ///
+    /// 为什么页数必须进键:`int_ws` 里的调度表(每序列的 `num_chunks_kv`、
+    /// `o_indptr`、`merge_indptr`)由逐序列页数决定 ⇒ 同 `ctx_total` 不同切分
+    /// 是**两张不同的表**。图档(`fi_cuda_graph`)只保证 **plan15/表长度**
+    /// 对切分不变(实测:R1 探针),表内容仍必须逐轮重算。
+    b: usize,
+    seqs: [(u32, u32); crate::contract::FI_PLAN_MAX_BATCH],
 }
 
 /// **本文件不持有任何开关状态**(2026-11-01 分层修正):族装配参数住在零门的
@@ -111,7 +119,11 @@ fn plan_key(
     page: usize,
     graph: bool,
     kv_bytes: usize,
+    seqs: &[(u32, u32)],
 ) -> PlanKey {
+    let b = seqs.len();
+    let mut key_seqs = [(0u32, 0u32); crate::contract::FI_PLAN_MAX_BATCH];
+    key_seqs[..b].copy_from_slice(seqs);
     PlanKey {
         total_rows,
         ctx_total,
@@ -122,6 +134,8 @@ fn plan_key(
         page,
         graph,
         kv_bytes,
+        b,
+        seqs: key_seqs,
     }
 }
 
@@ -399,39 +413,6 @@ impl KernelFamily for FiRuntime {
         Ok(FamilyGuard::boxed(me))
     }
 
-    /// **FI plan 表同步**(W3):把契约层的 [`owl_iface::contract::FiPlanSpec`]
-    /// 映射成本族的 [`FiPlanGeom`] 后走 [`FiRuntime::plan_sync`]。
-    /// 几何非页对齐/零值等非法输入 = 结构化拒(不静默算错的表)。
-    #[allow(clippy::too_many_arguments)]
-    fn plan_sync(
-        &mut self,
-        t: usize,
-        ctx_total: usize,
-        hq: usize,
-        hkv: usize,
-        hd: usize,
-        page: usize,
-        res: &mut dyn crate::device::DeviceRes,
-    ) -> Result<(), OpError> {
-        if t == 0 || ctx_total == 0 || page == 0 || hkv == 0 || hd == 0 || hq == 0 {
-            return Err(OpError::Contract {
-                op: PREFILL_FI.into(),
-                field: "plan_sync",
-                expect: "t/ctx_total/page/hkv/hd/hq 均 > 0".into(),
-                got: format!("t={t} ctx={ctx_total} hq={hq} hkv={hkv} hd={hd} page={page}"),
-            });
-        }
-        let geom = FiPlanGeom {
-            total_rows: t,
-            t,
-            hq,
-            hkv,
-            hd,
-            page,
-        };
-        self.plan_sync(&geom, ctx_total, res)
-    }
-
     fn run(
         &mut self,
         msg: &LaunchMsg,
@@ -492,6 +473,73 @@ impl KernelFamily for FiRuntime {
 
         // plan(host,每形状一次;键 = 形状七元组 + **桶化 ctx**)
         let kv_bytes = if shadow || !call.fp8kv { 2 } else { 1 };
+        // **批化(2026-11-27 M2b)**:`q_cu` 的长度就是 `b+1`(varlen 契约,
+        // 块账长权威)⇒ batch 不必新增槽。这里只解出 `b`,逐序列的行数/页数
+        // 对 run 路径**不可读**(在设备上)
+        // ⇒ `run` 侧建的 plan 是**形状档**(每序列按 `ceil(ctx/b)` 均分上界),
+        // 它只在捕获 warmup 时生效;当步精确表恒由 `plan_sync` 窗外刷入。
+        // 该拆分能成立的前提 = 图不烘 table restore(宿主权威档) —— 否则
+        // 回放会读到一张"均分 fake 页数"的表 ⇒ 静默错值。故此立硬门。
+        let b = {
+            let bytes = res.resolve_len(call.q_cu.id)?;
+            if bytes == 0 || bytes % 4 != 0 {
+                return Err(OpError::Contract {
+                    op: PREFILL_FI.into(),
+                    field: "q_cu.bytes",
+                    expect: ">0 且 4 字节对齐(u32 varlen 端点)".into(),
+                    got: format!("{bytes}"),
+                });
+            }
+            bytes / 4 - 1
+        };
+        if b == 0 {
+            return Err(OpError::Contract {
+                op: PREFILL_FI.into(),
+                field: "q_cu",
+                expect: "至少 [0, rows](b+1 ≥ 2 项)".into(),
+                got: "1 项".into(),
+            });
+        }
+        if b > 1 {
+            // 逐序列页数在设备上 ⇒ 本侧只能均分上界;表内容必须由宿主刷。
+            if plan_restore() {
+                return Err(OpError::Contract {
+                    op: PREFILL_FI.into(),
+                    field: "plan.batch",
+                    expect: "b>1 需要宿主权威档(图不烘 table restore):\
+                             否则回放用均分上界表 ⇒ 静默错值(置 [kernel] fi_plan 非 baked)"
+                        .into(),
+                    got: format!("b={b} plan_restore=true"),
+                });
+            }
+            let seqs_b = res.resolve_len(call.indptr.id)? / 4;
+            let seqs_ll = res.resolve_len(call.last_len.id)? / 4;
+            if seqs_b != b + 1 || seqs_ll != b {
+                return Err(OpError::Contract {
+                    op: PREFILL_FI.into(),
+                    field: "q_cu/indptr/last_len",
+                    expect: format!("b+1={} / b+1={} / b={} 项", b + 1, b + 1, b),
+                    got: format!("{} / {seqs_b} / {seqs_ll} 项", b + 1),
+                });
+            }
+        }
+        // 均分上界(仅 `b>1` 且仅作 plan 形状;`b=1` 恒真值)
+        let base_pages = (call.ctx_total.div_ceil(call.page.max(1)) / b).max(1) as u32;
+        let base_rows = (call.total_rows / b).max(1) as u32;
+        let mut plan_seqs = [(0u32, 0u32); crate::contract::FI_PLAN_MAX_BATCH];
+        for i in 0..b.min(crate::contract::FI_PLAN_MAX_BATCH) {
+            plan_seqs[i] = (base_rows, base_pages);
+        }
+        let geom = FiPlanGeom {
+            total_rows: call.total_rows,
+            t: call.t,
+            hq: call.hq,
+            hkv: call.hkv,
+            hd: call.hd,
+            page: call.page,
+            seqs: plan_seqs,
+            b,
+        };
         let key = plan_key(
             call.total_rows,
             call.ctx_total,
@@ -502,6 +550,7 @@ impl KernelFamily for FiRuntime {
             call.page,
             fi_cuda_graph(),
             kv_bytes,
+            geom.seq_slice(),
         );
         // ⚠️ **plan 必须在捕获窗之外算**(2026-10-14 实测 + 结构性守卫;自
         // `feat/prefill-graph` 合入)。
@@ -522,14 +571,7 @@ impl KernelFamily for FiRuntime {
         // (更强做法:每形状一份独立 staging 缓冲 ⇒ 节点源恒定;待有需求再上。)
         // **计划块**(抽出成 `ensure_plan` —— 单一事实源;`plan_sync` 同用)
         self.ensure_plan(
-            &FiPlanGeom {
-                total_rows: call.total_rows,
-                t: call.t,
-                hq: call.hq,
-                hkv: call.hkv,
-                hd: call.hd,
-                page: call.page,
-            },
+            &geom,
             call.ctx_total,
             res,
             (float_ws_ptr, float_ws_bytes),
@@ -656,7 +698,7 @@ impl KernelFamily for FiRuntime {
                 int_ws_bytes,
                 float_ws_ptr as *mut std::ffi::c_void,
                 float_ws_bytes,
-                1, // batch
+                b as i32, // batch(varlen 段数;b=1 = 历史单序列)
                 call.hq as i32,
                 call.hkv as i32,
                 call.hd as i32,
@@ -878,7 +920,8 @@ mod plan_key_tests {
     #[test]
     fn ctx_always_enters_key_before_bucketing() {
         let k = |rows: usize, ctx: usize, graph: bool| {
-            plan_key(rows, ctx, rows, 24, 4, 256, 32, graph, 1)
+            let seqs = [(rows as u32, ctx.div_ceil(32) as u32)];
+            plan_key(rows, ctx, rows, 24, 4, 256, 32, graph, 1, &seqs)
         };
         assert_ne!(
             k(512, 512, true),
@@ -889,14 +932,30 @@ mod plan_key_tests {
         assert_ne!(k(512, 0, false), k(512, 0, true));
         // 形状位:行数/页 仍分键
         assert_ne!(k(512, 0, true), k(511, 0, true));
+        // **批化(2026-11-27 M2b)**:同 `ctx_total`、不同逐序列切分 = 两张表
+        // (每序列 num_chunks_kv / o_indptr / merge_indptr 都不同)⇒ 必须分键
+        let b1 = [(8u32, 4u32)];
+        let b2 = [(8u32, 4u32), (8u32, 6u32)];
+        let b2_alt = [(8u32, 3u32), (8u32, 7u32)];
         assert_ne!(
-            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1),
-            plan_key(512, 0, 512, 24, 4, 256, 64, true, 1),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b1),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2),
+            "序列数必须分键"
+        );
+        assert_ne!(
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2_alt),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2),
+            "逐序列页数必须分键(同和不同切分)"
+        );
+        let one = [(512u32, 1u32)];
+        assert_ne!(
+            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1, &one),
+            plan_key(512, 0, 512, 24, 4, 256, 64, true, 1, &one),
             "page 必须分键"
         );
         assert_ne!(
-            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1),
-            plan_key(512, 0, 512, 24, 4, 256, 32, true, 2),
+            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1, &one),
+            plan_key(512, 0, 512, 24, 4, 256, 32, true, 2, &one),
             "KV 元素字节必须分键(fp8/f16 plan 不可互吃)"
         );
     }
@@ -915,6 +974,18 @@ pub struct FiPlanGeom {
     pub hkv: usize,
     pub hd: usize,
     pub page: usize,
+    /// **逐序列 `(q 行数, KV 页数)`**;`seqs[..b]` 有效,其余必须为 0。
+    /// 单序列路径只写 `[(t, ceil(ctx/page))]`(与历史口径逐字同源)。
+    pub seqs: [(u32, u32); crate::contract::FI_PLAN_MAX_BATCH],
+    /// 序列数(≥ 1)
+    pub b: usize,
+}
+
+impl FiPlanGeom {
+    /// 有效序列切片
+    fn seq_slice(&self) -> &[(u32, u32)] {
+        &self.seqs[..self.b.min(crate::contract::FI_PLAN_MAX_BATCH)]
+    }
 }
 
 impl FiRuntime {
@@ -948,6 +1019,7 @@ impl FiRuntime {
             geom.page,
             fi_cuda_graph(),
             kv_bytes,
+            geom.seq_slice(),
         );
         if self.plans.contains_key(&key) {
             return Ok(());
@@ -961,7 +1033,6 @@ impl FiRuntime {
                     .to_string(),
             });
         }
-        let qo_indptr = [0i32, geom.t as i32];
         // ⚠️ **kv_indptr 是 page 级**(2026-10-15 V1 定谳)—— plan 这套数组
         // (`kv_len_arr` → `effective_kv_len_arr` → `num_chunks_kv` → 二分搜索的
         // `min_kv_chunk_size = 128/page`)整体按 **页** 计量;而核侧的
@@ -970,18 +1041,48 @@ impl FiRuntime {
         // 行的 `o_stride_n` 缩放与 `merge_indptr` 口径打架 ⇒ 除第 0 行全零
         // (实测 T=8/ctx=3072:零值 43008/49152)。split 关时该数组不参与任何
         // 决策(plan 与 ctx 无关),所以这个单位错一直隐身。
-        let nb_pages = ctx_total.div_ceil(geom.page.max(1)) as i32;
+        //
+        // **批化(2026-11-27 M2b)**:两数组都变成 `b+1` 项的前缀和 —— 行数与
+        // 页数**逐序列**给(plan 的 `num_chunks_kv` 是每序列各自的,不是均值)。
+        let seqs = geom.seq_slice();
+        let b = seqs.len();
+        let rows_sum: usize = seqs.iter().map(|&(r, _)| r as usize).sum();
+        if b == 0 || rows_sum != geom.total_rows {
+            return Err(OpError::Contract {
+                op: PREFILL_FI.into(),
+                field: "plan.seqs",
+                expect: format!("b ≥ 1 且 Σrows = total_rows({})", geom.total_rows),
+                got: format!("{:?}", seqs),
+            });
+        }
+        if seqs.iter().any(|&(r, p)| r == 0 || p == 0) {
+            return Err(OpError::Contract {
+                op: PREFILL_FI.into(),
+                field: "plan.seqs",
+                expect: "每序列 rows ≥ 1 且 pages ≥ 1(零项 = zombie 序列)".into(),
+                got: format!("{:?}", seqs),
+            });
+        }
+        let mut qo_indptr = Vec::with_capacity(b + 1);
+        let mut kv_indptr = Vec::with_capacity(b + 1);
+        qo_indptr.push(0i32);
+        kv_indptr.push(0i32);
+        for (i, &(rows, pages)) in seqs.iter().enumerate() {
+            qo_indptr.push(qo_indptr[i] + rows as i32);
+            kv_indptr.push(kv_indptr[i] + pages as i32);
+        }
         // ⚙ 诊断(level=debug 或 tag `owl-fi`):plan 重算时的**本轮** ctx_total
         // (宿主标量槽是否真按步送到 —— piecewise 断点面取证)。
         // 2026-10-21:原 `[probes] fi_debug` 纯打印开关退役 → 可见性交给日志门。
         owl_shared::log_debug!(
             "owl-fi",
-            "[fi-plan] ctx_total={} nb_pages={nb_pages} T={} page={}",
+            "[fi-plan] ctx_total={} nb_pages={} T={} page={} b={}",
             ctx_total,
+            kv_indptr[b],
             geom.total_rows,
-            geom.page
+            geom.page,
+            b
         );
-        let kv_indptr = [0i32, nb_pages];
         let (mut plan15, mut cta_tile_q, mut split_kv) = ([0i64; 15], 0i32, 0i32);
         let mut int_bytes: usize = 0;
         let rc = unsafe {
@@ -1000,7 +1101,7 @@ impl FiRuntime {
                     qo_indptr.as_ptr(),
                     kv_indptr.as_ptr(),
                     geom.total_rows as i32,
-                    1,
+                    b as i32,
                     geom.hq as i32,
                     geom.hkv as i32,
                     geom.hd as i32,
@@ -1025,7 +1126,7 @@ impl FiRuntime {
                         qo_indptr.as_ptr(),
                         kv_indptr.as_ptr(),
                         geom.total_rows as i32,
-                        1,
+                        b as i32,
                         geom.hq as i32,
                         geom.hkv as i32,
                         geom.hd as i32,
@@ -1052,7 +1153,7 @@ impl FiRuntime {
                     qo_indptr.as_ptr(),
                     kv_indptr.as_ptr(),
                     geom.total_rows as i32,
-                    1,
+                    b as i32,
                     geom.hq as i32,
                     geom.hkv as i32,
                     geom.hd as i32,
@@ -1079,9 +1180,12 @@ impl FiRuntime {
         // 静默);掩码后核侧 `if (!mask[bx]) return;` 立即退。
         //
         // 内容 `i < tiles` 由**本侧**算(唯一事实源 = plan15):
-        //   tiles = ceil_div(packed_qo_len, cta_tile_q),packed = t·gqa
-        // (`batch=1`;多请求时须逐请求求和 —— 本仓 FI 调用恒 batch=1,
-        //  非 1 在此结构化拒,不给"算错了但看着对"的余地)
+        //   tiles = Σ_i ceil_div(rows_i·gqa, cta_tile_q)(**逐序列求和**,与上游
+        //   eager 档的 `total_num_tiles_q` 同式)。`b=1` 时退化成
+        //   `ceil(total_rows·gqa/cta_tile_q)`(历史口径逐字不变)。
+        // ⚠️ graph 档下本掩码**不被核消费**:`split_kv` 在 graph 档恒真,
+        //   C++ 适配器会把 `block_valid_mask` 改成 `int_ws` 里 plan 自己那份
+        //   (`i < new_batch_size`,随逐轮刷表更新)—— 本块只为 eager 非 split 档服务。
         let gqa = geom.hq / geom.hkv.max(1);
         let (padded, cta_tile_q) = (plan15[0].max(0) as usize, plan15[3].max(0) as usize);
         if gqa == 0 || cta_tile_q == 0 {
@@ -1092,7 +1196,11 @@ impl FiRuntime {
                 got: format!("gqa={gqa} cta_tile_q={cta_tile_q}"),
             });
         }
-        let tiles = (geom.total_rows * gqa).div_ceil(cta_tile_q).max(1);
+        let tiles: usize = seqs
+            .iter()
+            .map(|&(rows, _)| (rows as usize * gqa).div_ceil(cta_tile_q))
+            .sum::<usize>()
+            .max(1);
         // **掩码按需分配**(2026-10-18):`padded > tiles` 才需要(split 档 /
         // 图档真会派超出真 tile 数的 CTA);`padded == tiles` 时 mask 内容
         // 恒全 1 = 空操作 ⇒ 传 null(核侧契约:null = 不用掩码)。
@@ -1343,6 +1451,7 @@ impl FiRuntime {
             geom.page,
             fi_cuda_graph(),
             1,
+            geom.seq_slice(),
         );
         self.activate(key, res)
     }
@@ -1350,9 +1459,12 @@ impl FiRuntime {
     /// **虚拟算子 `flashinfer_fi_plan_sync` 的 run**:解析槽序 → 调
     /// [`Self::plan_sync`] → 回执哑输出块句柄。
     ///
-    /// 槽序 = `[O out, sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page]`
-    /// (权威 = `ops::flashinfer::FiPlanSync` 的 `PARAMS`;客户端构造器 =
-    /// `family::flashinfer::plan_sync_msg`)。
+    /// 槽序 = `[O out, sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page,
+    /// sz b, sz seq0..seq7]`(权威 = `ops::flashinfer::FiPlanSync` 的 `PARAMS`;
+    /// 客户端构造器 = `family::flashinfer::plan_sync_msg`)。
+    ///
+    /// `seq<i>` = `(页数 << 32) | 行数`。**尾部未用项必须为 0**:脏尾 = 声明
+    /// 了却不用 = 两张尺子,直接结构化拒。
     fn run_plan_sync(
         &mut self,
         msg: &LaunchMsg,
@@ -1362,6 +1474,29 @@ impl FiRuntime {
         let out = s.out_block("out", msg.out_elems)?;
         let t = s.u64("t")? as usize;
         let ctx_total = s.u64("ctx_total")? as usize;
+        let b = s.u64("b")? as usize;
+        if b == 0 || b > crate::contract::FI_PLAN_MAX_BATCH {
+            return Err(OpError::Contract {
+                op: crate::family::flashinfer::PLAN_SYNC_FI.into(),
+                field: "b",
+                expect: format!("1..={}", crate::contract::FI_PLAN_MAX_BATCH),
+                got: format!("{b}"),
+            });
+        }
+        let mut seqs = [(0u32, 0u32); crate::contract::FI_PLAN_MAX_BATCH];
+        for (i, slot) in seqs.iter_mut().enumerate() {
+            let packed = s.u64(&format!("seq{i}"))?;
+            let (rows, pages) = ((packed & 0xFFFF_FFFF) as u32, (packed >> 32) as u32);
+            if i >= b && packed != 0 {
+                return Err(OpError::Contract {
+                    op: crate::family::flashinfer::PLAN_SYNC_FI.into(),
+                    field: "seqs",
+                    expect: format!("b={b} 之后的 seq{i} 必须为 0(脏尾)"),
+                    got: format!("rows={rows} pages={pages}"),
+                });
+            }
+            *slot = (rows, pages);
+        }
         let geom = FiPlanGeom {
             total_rows: t,
             t,
@@ -1369,6 +1504,8 @@ impl FiRuntime {
             hkv: s.u64("hkv")? as usize,
             hd: s.u64("hd")? as usize,
             page: s.u64("page")? as usize,
+            seqs,
+            b,
         };
         self.plan_sync(&geom, ctx_total, res)?;
         Ok(out)
