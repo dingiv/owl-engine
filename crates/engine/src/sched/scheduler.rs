@@ -3107,6 +3107,9 @@ impl<D: DeviceClient> RunningEngine<D> {
             && !self.dev.spec_rt.batch_verify_disabled
             && self.boot.cfg.knobs.max_batch >= 2
             && prod_depth > 0
+            // M2 批路径只服务 DFlash2：MTP 的 propose 族按 depth 绑 hid（批内
+            // 逐 turn 不同）⇒ MTP 走单 turn 兜底（不静默批错）。
+            && self.dev.spec_rt.mode == crate::spec_runtime::SpecMode::DFlash2
             && tp_spec_batch_ready
             && !self.sel.has_view()
             // **begin 与批同拍互斥**（2026-11-27）：`execute_begin` 是单 turn

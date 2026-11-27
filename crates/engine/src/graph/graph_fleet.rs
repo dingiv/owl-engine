@@ -69,12 +69,6 @@ pub(crate) struct DepthGraphs<D: DeviceClient> {
     pub fold: Vec<GraphPlan<D>>,
     /// propose 桶形图族(index = m,0..=depth)
     pub propose: Vec<GraphPlan<D>>,
-    /// **M2：按 ring 的 fold 图族**（空 = M2 未启用，走 `fold`）
-    pub fold_ring: Vec<Vec<GraphPlan<D>>>,
-    /// **M2：per-ring 结果缓冲**（在 **session ledger** 上分配；空 = 未启用）
-    /// **M2：slot >= 1 的额外 verify 图**（slot 0 = `verify` 本体）。
-    /// 每张图自带独立输出槽 ⇒ 两个并发槽不需要任何拷贝、也不共享 taps/records。
-    pub verify_ring: Vec<GraphPlan<D>>,
     /// **M2：批记录直折图**（2026-11-27），**按批宽索引**（index = 批宽 W；
     /// 0/1 = 不适用）。记录槽**直接绑「同宽」批 verify 图**的 `r{i}`
     /// （W×rows_per 行），回放时用输入槽 `cu` 指定折哪一段
@@ -180,37 +174,6 @@ impl<D: DeviceClient> GraphFleet<D> {
             })
     }
 
-    /// **M2：本 ring 的 fold 图**（记录槽绑 本 ring 的 verify 图输出槽）。
-    pub(crate) fn fold_ring_mut(
-        &mut self,
-        ring: usize,
-        depth: usize,
-        rows: usize,
-    ) -> Result<&mut GraphPlan<D>> {
-        // 上界 = depth+1：verify 记录本身有 anchor + depth drafts（满接受轮
-        // 的边界快照要折 depth+1 行，见 §10.x/main 的 2026-11-26 修复）。
-        if rows == 0 || rows > depth + 1 {
-            return Err(ModelError::EngineInvariant {
-                what: format!("fold rows={rows} 越界（active depth={depth}）"),
-            });
-        }
-        let i = self.depth_slot(depth)?;
-        self.depths[i]
-            .fold_ring
-            .get_mut(ring)
-            .and_then(|f| f.first_mut())
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: format!("spec depth {depth} ring {ring} 的 fold 图缺席"),
-            })
-    }
-
-    /// 本 ring 是否有 per-ring fold 图。
-    pub(crate) fn has_fold_ring(&self, ring: usize) -> bool {
-        self.depths
-            .iter()
-            .any(|d| d.fold_ring.get(ring).is_some_and(|f| !f.is_empty()))
-    }
-
     /// **M2：批记录直折图**（记录 = 同宽批 verify 图 `r{i}`，`cu` 选段）。
     pub(crate) fn has_fold_batch(&self, width: usize) -> bool {
         self.depths
@@ -228,14 +191,19 @@ impl<D: DeviceClient> GraphFleet<D> {
         self.depths[i].fold_batch.get_mut(width)?.as_mut()
     }
 
-    /// **M2：本槽的 verify 图**（slot 0 = `verify` 本体，其余 = `verify_ring`）。
+    /// **本档的 verify 图**（S3 清理后只有 slot 0；per-ring 图已删）。
+    ///
+    /// `slot` 保留在签名里是为了让调用点显式表达「这是第几路」；非 0 返回
+    /// None ⇒ 调用方响亮失败（不再有 per-ring verify 图可借）。
     pub(crate) fn verify_slot(&self, depth: usize, slot: usize) -> Option<&GraphPlan<D>> {
-        let d = self.depths.iter().find(|d| d.depth == depth)?;
-        if slot == 0 {
-            d.verify.as_ref()
-        } else {
-            d.verify_ring.get(slot - 1)
+        if slot != 0 {
+            return None;
         }
+        self.depths
+            .iter()
+            .find(|d| d.depth == depth)?
+            .verify
+            .as_ref()
     }
 
     /// 同上，可变（stage 读输出槽用）。
@@ -244,12 +212,14 @@ impl<D: DeviceClient> GraphFleet<D> {
         depth: usize,
         slot: usize,
     ) -> Option<&mut GraphPlan<D>> {
-        let d = self.depths.iter_mut().find(|d| d.depth == depth)?;
-        if slot == 0 {
-            d.verify.as_mut()
-        } else {
-            d.verify_ring.get_mut(slot - 1)
+        if slot != 0 {
+            return None;
         }
+        self.depths
+            .iter_mut()
+            .find(|d| d.depth == depth)?
+            .verify
+            .as_mut()
     }
 
     /// fold 桶（rows = 1..=depth+1；桶下标 = rows-1）。
@@ -503,46 +473,15 @@ impl<D: DeviceClient> GraphFleet<D> {
                         verify: None,
                         fold: Vec::new(),
                         propose: Vec::new(),
-                        fold_ring: Vec::new(),
-                        verify_ring: Vec::new(),
                         fold_batch: Vec::new(),
                     });
                     continue;
                 };
+                // **单 fold**（S3 清理）：solo 兜底也走 slot-0 verify + 这张 fold；
+                // 批路径用 `fold_batch`（绑批图记录 + `cu` 选段）。per-ring 的
+                // `verify_ring`/`fold_ring` 已删除 —— propose 的 tap 走输入槽，
+                // verify 图本身与 ring 无关（GDN 行/页表都是输入）。
                 let fold = Self::plan_fold_family(vg, &mut extra_faces, &boot, t0, depth).await?;
-                // **M2：为 slot >= 1 各捕一张 verify 图**（自带输出槽 ⇒ 零拷贝、零共享）。
-                let mut verify_ring: Vec<GraphPlan<D>> = Vec::new();
-                if crate::state::M2_BATCH_VERIFY && boot.spec.depth == depth {
-                    let n_slots = boot.knobs.max_batch.max(1);
-                    for _slot in 1..n_slots {
-                        let f = extra_faces.pop().ok_or_else(|| {
-                            ModelError::EngineInvariant {
-                                what: format!(
-                                    "M2 需要每并发槽一张 verify 图，face 不足（fleet_faces 预算）"
-                                ),
-                            }
-                        })?;
-                        let (vr, _fi) = Self::plan_verify(f, &boot, t0, depth, 1).await?;
-                        let Some(vr) = vr else {
-                            return Err(ModelError::Msg(format!(
-                                "M2 slot {_slot} 的 verify 图捕获失败（显存预算？）"
-                            )));
-                        };
-                        verify_ring.push(vr);
-                    }
-                }
-                // **M2：按 ring 各捕一套 fold**，绑**该槽自己的 verify 图**的记录槽。
-                let mut fold_ring: Vec<Vec<GraphPlan<D>>> = Vec::new();
-                for slot in 0..(1 + verify_ring.len()) {
-                    let vg_slot: &GraphPlan<D> = if slot == 0 {
-                        vg
-                    } else {
-                        &verify_ring[slot - 1]
-                    };
-                    fold_ring.push(
-                        Self::plan_fold_family(vg_slot, &mut extra_faces, &boot, t0, depth).await?,
-                    );
-                }
                 let propose =
                     Self::plan_propose_family(vg, &mut extra_faces, &boot, t0, depth).await?;
                 phase.mark_info(
@@ -567,8 +506,6 @@ impl<D: DeviceClient> GraphFleet<D> {
                     verify,
                     fold,
                     propose,
-                    fold_ring,
-                    verify_ring,
                     fold_batch: Vec::new(),
                 });
             }
@@ -598,31 +535,17 @@ impl<D: DeviceClient> GraphFleet<D> {
         };
         let mut dflash = Vec::with_capacity(dflash_rings);
         let mut dflash_select = Vec::with_capacity(dflash_rings);
-        let verify_ring_all: &[GraphPlan<D>] = depth_graphs
-            .iter()
-            .find(|g| g.depth == boot.spec.depth)
-            .map(|g| g.verify_ring.as_slice())
-            .unwrap_or(&[]);
         if let Some(vg) = depth_graphs
             .iter()
             .find(|g| g.depth == boot.spec.depth)
             .and_then(|g| g.verify.as_ref())
         {
             for ring in 0..dflash_rings {
-                // **M2：taps 来自该槽自己的 verify 图**（slot 0 = `vg`，其余 = verify_ring）
-                // M2 未启用（`verify_ring` 为空）⇒ 所有 ring 都读 `vg` 的 taps（旧行为）。
-                let vg_slot: &GraphPlan<D> = if ring == 0 || verify_ring_all.is_empty() {
-                    vg
-                } else {
-                    verify_ring_all
-                        .get(ring - 1)
-                        .ok_or_else(|| ModelError::EngineInvariant {
-                            what: format!("M2 slot {ring} 的 verify 图缺席(dflash 绑定)"),
-                        })?
-                };
+                // S3 清理：tap 已是 propose 图的输入槽，这里只用 slot-0 verify
+                // 做「5 个 tap 声明在场」的校验（不再烘块指针）。
                 let taps: Vec<Bytes> = (0..5)
                     .map(|i| {
-                        vg_slot
+                        vg
                             .output_block(&format!("tap{i}"))
                             .ok_or_else(|| ModelError::EngineInvariant {
                                 what: format!("tap{i} 输出槽缺席(草稿档位不一致)"),
@@ -787,19 +710,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 .filter_map(|g| g.verify.as_ref())
                 .map(|g| g.slab_bytes())
                 .sum();
-            let vr: usize = depth_graphs
-                .iter()
-                .flat_map(|g| g.verify_ring.iter())
-                .map(|g| g.slab_bytes())
-                .sum();
             let fo: usize = depth_graphs
                 .iter()
                 .flat_map(|g| g.fold.iter())
-                .map(|g| g.slab_bytes())
-                .sum();
-            let fr: usize = depth_graphs
-                .iter()
-                .flat_map(|g| g.fold_ring.iter().flatten())
                 .map(|g| g.slab_bytes())
                 .sum();
             let fb: usize = fold_batch
@@ -822,24 +735,17 @@ impl<D: DeviceClient> GraphFleet<D> {
                 .map(|g| g.slab_bytes())
                 .sum();
             let n_fold: usize = depth_graphs.iter().map(|g| g.fold.len()).sum();
-            let n_fold_ring: usize = depth_graphs
-                .iter()
-                .map(|g| g.fold_ring.iter().map(|r| r.len()).sum::<usize>())
-                .sum();
             let n_propose: usize = depth_graphs.iter().map(|g| g.propose.len()).sum();
             let df: usize = dflash.iter().flatten().map(|g| g.slab_bytes()).sum();
             let dfs: usize = dflash_select.iter().flatten().map(|g| g.slab_bytes()).sum();
-            let total = s + v + vr + fo + fr + fb + pr + bv + df + dfs;
+            let total = s + v + fo + fb + pr + bv + df + dfs;
             owl_shared::log_info!(
                 "boot",
-                "slab 总账:session {}MiB + verify {}MiB(+ring {}MiB) + fold {}MiB({})(+ring {}MiB/{} 张 +batch {}MiB) + propose {}MiB({}) + batch-verify {}MiB + dflash {}MiB = {}MiB(Σ 已捕获图)‖ 引擎账 vram::live={}MiB(含池/权重/全部真分配)",
+                "slab 总账:session {}MiB + verify {}MiB + fold {}MiB({}) + batch-fold {}MiB + propose {}MiB({}) + batch-verify {}MiB + dflash {}MiB = {}MiB(Σ 已捕获图)‖ 引擎账 vram::live={}MiB(含池/权重/全部真分配)",
                 mb(s),
                 mb(v),
-                mb(vr),
                 mb(fo),
                 n_fold,
-                mb(fr),
-                n_fold_ring,
                 mb(fb),
                 mb(pr),
                 n_propose,
@@ -905,9 +811,10 @@ impl<D: DeviceClient> GraphFleet<D> {
     ///
     /// 与 boot 日志“slab 总账”同口径 —— `MemoryPlan` 的 GraphSlab 项
     /// 在捕获后用它回填，不再只报 `GRAPH_SLAB_BUDGET` 保守上界。
-    /// **M2 图族必须全算**（2026-11-27）：`verify_ring` / `fold_ring` /
-    /// `fold_batch` 都是**长期持有**的捕获 slab（并发档每个槽各一套），
-    /// 旧实现漏掉它们 ⇒ 4 并发档漏记 GB 级、池按虚假额度开满 ⇒ 首请求 OOM。
+    /// **M2 图族必须全算**（2026-11-27）：`fold_batch` / `spec_batch_verify`
+    /// 都是**长期持有**的捕获 slab；旧实现漏掉它们 ⇒ 4 并发档漏记 GB 级、
+    /// 池按虚假额度开满 ⇒ 首请求 OOM。（per-ring `verify_ring`/`fold_ring`
+    /// 已在 S3 清理中删除。）
     pub(crate) fn slab_bytes(&self) -> usize {
         let session = self.session.slab_bytes();
         let verify: usize = self
@@ -916,22 +823,10 @@ impl<D: DeviceClient> GraphFleet<D> {
             .filter_map(|g| g.verify.as_ref())
             .map(|g| g.slab_bytes())
             .sum();
-        let verify_ring: usize = self
-            .depths
-            .iter()
-            .flat_map(|g| g.verify_ring.iter())
-            .map(|g| g.slab_bytes())
-            .sum();
         let fold: usize = self
             .depths
             .iter()
             .flat_map(|g| g.fold.iter())
-            .map(|g| g.slab_bytes())
-            .sum();
-        let fold_ring: usize = self
-            .depths
-            .iter()
-            .flat_map(|g| g.fold_ring.iter().flatten())
             .map(|g| g.slab_bytes())
             .sum();
         let fold_batch: usize = self
@@ -966,9 +861,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             .sum();
         session
             + verify
-            + verify_ring
             + fold
-            + fold_ring
             + fold_batch
             + propose
             + batch_verify

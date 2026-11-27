@@ -2490,8 +2490,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 才允许下一路 `stage` 覆盖。M2 off（单流）无第二个 stage ⇒ 传 false，
         // 保持零成本（实测：无条件加会让 M2 off 从 108 掉到 17.9 t/s）。
         fence: bool,
-        // **M2：ring（= gdn_slot）**；`fold_ring` 存在时用它选图（记录槽绑本 ring 缓冲）。
-        ring: usize,
+        // **M2：ring（= gdn_slot）**；S3 清理后 per-ring fold 已删（参数保留给
+        // 调用点表达语义，fold 图本身与 ring 无关：GDN 行是输入）。
+        _ring: usize,
         // **M2 批记录直折**（2026-11-27）：Some((W, lo)) = 折「宽 W」批图 `r{i}`
         // 的第 `lo` 行起的一段（turn t = t·rows_per）；None = 折本 ring 单 verify
         // 图的记录（旧路）。批 verify 已证同一核能吃 varlen 段（`cu=[0,8,16]`）
@@ -2526,8 +2527,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     what: format!("批记录直折图缺席（width={w}）"),
                 }
             })?
-        } else if self.graphs.has_fold_ring(ring) {
-            self.graphs.fold_ring_mut(ring, depth, rows)?
         } else {
             self.graphs.fold_mut(depth, rows)?
         };
@@ -2604,7 +2603,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 图重捕还会换 face ⇒ 旧"按 face 地址缓存"会在图搬动后串账本
         // (2026-11-26 定谳:`flashinfer_fi_plan_sync` 准入硬错 + turn 弃置)
         // ⇒ 哑输出块改由**图自己持有**(`GraphPlan::fi_plan_out`,块 id 跨搬动稳定)。
-        let vg = self.graphs.verify_slot_mut(depth, ring).ok_or_else(|| {
+        let vg = self.graphs.verify_slot_mut(depth, 0).ok_or_else(|| {
             ModelError::EngineInvariant {
                 what: format!("verify 图缺席(depth={depth}, ring={ring})"),
             }

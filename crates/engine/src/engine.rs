@@ -1867,21 +1867,19 @@ pub(crate) fn into_running<D: DeviceClient>(
 /// 第一张 verify 用 `vface`，其余从本预算里领 ⇒ 预算只算**额外** verify。
 fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize {
     // DFlash2 propose + 切档收割图(刀3;非 DFlash2/未切档 = 0)
-    // + M2：**每并发槽一套 verify + fold**（槽 0 复用 `vface`/`verify` 本体）
     // + M2 合批族：**每个批宽各一张批 verify 图 + 一张同宽直折图**
-    //   （宽度 2..=slots ⇒ slots-1 个宽度，每个 2 张）。
+    //   （S3 清理后 per-ring verify/fold 已删；宽度 = {1, 2, max}）。
     let slots = m2_slots.max(1);
     let mut n = dflash_rings.saturating_mul(2) + 1;
     for (i, &d) in depths.iter().enumerate() {
         n += d.max(1) + (d + 1);
-        // 槽 >= 1：额外一张 verify + 该槽的 fold 族（fold 单图 ⨯ d 个桶）
-        n += (slots - 1) * (1 + d.max(1));
         if i > 0 {
             n += 1; // 额外 depth 的 verify face
         }
     }
-    // 批宽族：2..=slots 各 2 张（verify + 直折 fold）
-    n += (slots.saturating_sub(1)) * 2;
+    // 批宽族：{1,2,max} 各 2 张（verify + 直折 fold）
+    let n_widths = if slots > 2 { 3 } else { 2 };
+    n += n_widths * 2;
     n
 }
 
@@ -2612,10 +2610,9 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
 ///
 /// 计数（每 rank；DFlash2 的 select 仅 rank0，这里按两 rank 取上界）：
 /// - session 1；
-/// - 每 depth：verify 1 + fold 1 + fold_ring(1 + verify_ring) + verify_ring；
-///   仅 MTP 另有 propose(depth+1)；
-/// - 主 depth 的 M2：verify_ring = max_batch−1；批 verify/fold_batch 各按
-///   「捕获宽 {2, max}」计数；
+/// - 每 depth：verify 1 + fold 1；仅 MTP 另有 propose(depth+1)；
+/// - M2：批 verify/fold_batch 各按「捕获宽 {1, 2, max}」计数
+///   （S3 清理后 per-ring verify/fold 已删）；
 /// - DFlash2：propose + select = 2 × max_batch；
 /// - 合批 decode 1（max_batch>1）。
 ///
@@ -2630,21 +2627,14 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRun
     let mut batch_verify = 0usize;
     if spec.depth > 0 {
         for d in spec.depth_candidates() {
-            let rings = if d == spec.depth && crate::state::M2_BATCH_VERIFY && slots > 1 {
-                slots - 1
-            } else {
-                0
-            };
             n += 1; // verify
             n += 1; // fold（单图覆盖全部 rows）
-            n += 1 + rings; // fold_ring（slot 0..=rings 各一张）
-            n += rings; // verify_ring
             if spec.mode == SpecMode::Mtp {
                 n += d + 1; // propose 族
             }
         }
         if crate::state::M2_BATCH_VERIFY && slots > 1 {
-            let n_widths = if slots > 2 { 2 } else { 1 };
+            let n_widths = if slots > 2 { 3 } else { 2 }; // {1,2} / {1,2,max}
             n += 2 * n_widths; // 批 verify + 直折 fold_batch
             batch_verify = n_widths;
         }

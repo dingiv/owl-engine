@@ -340,7 +340,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             && self
                 .dev
                 .graphs
-                .verify_slot(depth, gdn_slot)
+                .verify_slot(depth, 0)
                 .is_some_and(|g| g.has_output("cand"));
         let hist: Vec<u32> = {
             let act = self.turns.active()?;
@@ -1312,7 +1312,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                                 .map(|i| {
                                     self.dev
                                         .graphs
-                                        .verify_slot(depth, gdn_slot)
+                                        .verify_slot(depth, 0)
                                         .ok_or_else(|| ModelError::EngineInvariant {
                                             what: format!(
                                                 "dflash 模式要求 verify 图(taps 输出; ring={gdn_slot})"
@@ -1748,6 +1748,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let want_logits: Vec<bool> =
             preps.iter().map(|p| p.sampler_on && !p.use_cand).collect();
+        // 是否仍需要 slot-0 verify 面（只有 MTP 的 hid 拷贝；DFlash2 为 false）。
+        let need_vg = !names.is_empty() || !direct_rec;
         // **按 rank 建搬运表**：块 id 嵌 ledger（rank 维），跨 rank 复用会
         // `[copyb-dst-arg] 跨账本块`。dst = 本 ring 自己的 verify 图输出槽
         //（slot 0 = `verify`，其余 = `verify_ring`）⇒ 天然隔离，无需结果缓冲。
@@ -1758,12 +1760,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 }
             })?;
             let mut copies = Vec::new();
-            let need_vg = !names.is_empty() || !direct_rec;
             for (ti, p) in preps.iter().enumerate() {
                 let vg = if need_vg {
-                    Some(graphs.verify_slot(depth, p.gdn_slot).ok_or_else(|| {
+                    Some(graphs.verify_slot(depth, 0).ok_or_else(|| {
                         ModelError::EngineInvariant {
-                            what: format!("单 verify 图缺席(stage ring={})", p.gdn_slot),
+                            what: "单 verify 图缺席(stage)".to_string(),
                         }
                     })?)
                 } else {
@@ -1855,30 +1856,27 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         };
         let d_build = t_build.elapsed();
         let t_copy = std::time::Instant::now();
-        // 需要排干的 verify 面 = 本轮用到的每个 ring（+ 主 verify 面，ring0 已在其中）
-        let mut rings: Vec<usize> = preps.iter().map(|p| p.gdn_slot).collect();
-        rings.sort_unstable();
-        rings.dedup();
+        // S3 清理：per-ring verify 图已删；只有 MTP 的 hid 拷贝需要排干 slot-0
+        // verify 面（DFlash2 的 tap 目标已是 propose 输入槽，propose 前有全局排干）。
         let (dev, peer) = (&mut self.dev, self.peer.as_mut());
         match peer {
             None => {
                 dev.graphs.session.face_mut().copy_batch(&c0).await?;
                 dev.graphs.session.face_mut().sync().await?;
-                for r in &rings {
-                    if let Some(vg) = dev.graphs.verify_slot_mut(depth, *r) {
+                if need_vg {
+                    if let Some(vg) = dev.graphs.verify_slot_mut(depth, 0) {
                         vg.face_mut().sync().await?;
                     }
                 }
             }
             Some(p) => {
                 let c1 = c1.unwrap_or_default();
-                let (rings0, rings1) = (rings.clone(), rings.clone());
                 let (r0, r1) = crate::exec::join2(
                     async {
                         dev.graphs.session.face_mut().copy_batch(&c0).await?;
                         dev.graphs.session.face_mut().sync().await?;
-                        for r in &rings0 {
-                            if let Some(vg) = dev.graphs.verify_slot_mut(depth, *r) {
+                        if need_vg {
+                            if let Some(vg) = dev.graphs.verify_slot_mut(depth, 0) {
                                 vg.face_mut().sync().await?;
                             }
                         }
@@ -1887,8 +1885,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     async {
                         p.graphs.session.face_mut().copy_batch(&c1).await?;
                         p.graphs.session.face_mut().sync().await?;
-                        for r in &rings1 {
-                            if let Some(vg) = p.graphs.verify_slot_mut(depth, *r) {
+                        if need_vg {
+                            if let Some(vg) = p.graphs.verify_slot_mut(depth, 0) {
                                 vg.face_mut().sync().await?;
                             }
                         }
@@ -2022,7 +2020,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 采样档的整行分布（每路一份，逐路取用）
         let mut pending_logits: Option<Vec<f32>> = None;
         for (ti, p) in preps.iter().enumerate() {
-            let ring = p.gdn_slot;
+            let _ring = p.gdn_slot;
             let lo = ti * rows_per;
             if toks.len() < lo + rows_per {
                 return Err(ModelError::EngineInvariant {
@@ -2158,29 +2156,24 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     }
                 }
             }
-            let vg = self
+            // S3 清理：per-ring verify 图已删。批路径的 hid 取批图（DFlash2 不用；
+            // MTP 已由调度门排除在批路径外），records 只走直折（`fold_batch`）。
+            let bg = self
                 .dev
                 .graphs
-                .verify_slot(depth, ring)
+                .spec_batch_verify(width)
                 .ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!("单 verify 图缺席(stage hid/r* ring={ring})"),
+                    what: format!("batch verify 图缺席(stage, width={width})"),
                 })?;
-            let hidden = vg.output_block("hid").ok_or_else(|| {
+            let hidden = bg.output_block("hid").ok_or_else(|| {
                 ModelError::EngineInvariant {
-                    what: "verify 图输出槽 hid 缺席(stage)".into(),
+                    what: "batch verify 输出槽 hid 缺席(stage)".into(),
                 }
             })?;
             let mut records = Vec::with_capacity(n_records);
             if direct_rec {
                 // 直折档：records 只作"记录齐"的事实位（fold 图自己绑了这批块，
                 // 逐行视图由 `cu` 选段）；块取自**批图**，与 fold 图烘的指针同源。
-                let bg = self
-                    .dev
-                    .graphs
-                    .spec_batch_verify(width)
-                    .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("batch verify 图缺席(stage records, width={width})"),
-                    })?;
                 for i in 0..n_records {
                     records.push(bg.output_block(&format!("r{i}")).ok_or_else(|| {
                         ModelError::EngineInvariant {
@@ -2189,13 +2182,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     })?);
                 }
             } else {
-                for i in 0..n_records {
-                    records.push(vg.output_block(&format!("r{i}")).ok_or_else(|| {
-                        ModelError::EngineInvariant {
-                            what: format!("verify 图输出槽 r{i} 缺席(stage)"),
-                        }
-                    })?);
-                }
+                // S3 清理后没有 per-ring verify 记录可回退（旧路已删）⇒ 响亮拒，
+                // 由上层降级到单 turn（调度门会因 `has_fold_batch` 缺失避免走到这里）。
+                return Err(ModelError::EngineInvariant {
+                    what: format!("批路径缺 fold_batch(width={width})，无记录直折面"),
+                });
             }
             out.push(SpecVerify {
                 ids,
@@ -3349,7 +3340,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let target_rows = block.len();
         // 图形状是 `depth+1` 行；块行数不符时**响亮拒**，不许带错形状复用图
         // （否则又回到 2026-10-25 P0 的 FI 尾 CTA 自旋）。
-        if self.dev.graphs.verify_slot(depth, gdn_slot).is_some() && block.len() != depth + 1 {
+        if self.dev.graphs.verify_slot(depth, 0).is_some() && block.len() != depth + 1 {
             return Err(ModelError::EngineInvariant {
                 what: format!(
                     "verify 块行数 {} != 图 depth+1 {}（预算裁剪只许改提交面）",
@@ -3373,7 +3364,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (ids, hidden, records, hidden_owned, row_logits, cand_rows) = if self
             .dev
             .graphs
-            .verify_slot(depth, gdn_slot)
+            .verify_slot(depth, 0)
             .is_some()
         {
             let vg = self.dev.graphs.verify_mut(depth)?;
@@ -3682,7 +3673,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let vg = self
                 .dev
                 .graphs
-                .verify_slot_mut(depth, gdn_slot)
+                .verify_slot_mut(depth, 0)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("verify 图缺席(depth={depth}, ring={gdn_slot})"),
                 })?;
@@ -5033,7 +5024,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let n_rec = self.pool.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
         let vg = self
             .graphs
-            .verify_slot(depth, gdn_slot)
+            .verify_slot(depth, 0)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("fold eager: 单 verify 图缺席(depth={depth}, ring={gdn_slot})"),
             })?;

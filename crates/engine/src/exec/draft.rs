@@ -117,7 +117,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let Some(dg) = self.dev.graphs.dflash_for(ring) else {
             return Ok(());
         };
-        let Some(vg) = self.dev.graphs.verify_slot(depth, ring) else {
+        let Some(vg) = self.dev.graphs.verify_slot(depth, 0) else {
             return Ok(());
         };
         let rows = depth + 1;
@@ -210,7 +210,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 用于判定「后加入者」的草稿 memory 源是否量级异常（target 被 final norm 掩盖）。
         if self.boot.probes.draft_trace {
             // 探针也取**本 ring** 的 taps（否则读的是别的 turn 的量级，误导归因）
-            if let Some(vg) = self.dev.graphs.verify_slot(depth, ring) {
+            if let Some(vg) = self.dev.graphs.verify_slot(depth, 0) {
                 let mut acc: Vec<String> = Vec::new();
                 // 先取 5 个字节句柄（释放 `vg` 的不可变借用），再逐个读。
                 let handles: Vec<Option<owl_iface::contract::Bytes>> = (0..5)
