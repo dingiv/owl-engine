@@ -1158,7 +1158,7 @@ async fn disk_spill_and_fill_roundtrip() {
     knobs.ram_pool_size = 24;
     knobs.snap_device_slots = 2;
     knobs.disk_pool_size = 32;
-    knobs.disk_dir = dir.display().to_string();
+    knobs.disk_pool_dir = dir.display().to_string();
     let cfg = EngineConfig {
         device_ordinal: 0,
         max_context_length_tokens: 256,
@@ -1308,7 +1308,7 @@ async fn snap_disk_spill_eviction_forgets_state_of_disk_only_snapshot() {
     knobs.ram_pool_size = 64;
     knobs.snap_device_slots = 2;
     knobs.disk_pool_size = 32;
-    knobs.disk_dir = dir.display().to_string();
+    knobs.disk_pool_dir = dir.display().to_string();
     let cfg = EngineConfig {
         device_ordinal: 0,
         max_context_length_tokens: 256,
@@ -1390,7 +1390,7 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
     knobs.ram_pool_size = 24;
     knobs.snap_device_slots = 2;
     knobs.disk_pool_size = 32;
-    knobs.disk_dir = dir.display().to_string();
+    knobs.disk_pool_dir = dir.display().to_string();
     let cfg = EngineConfig {
         device_ordinal: 0,
         max_context_length_tokens: 256,
@@ -1617,7 +1617,7 @@ async fn disk_checkpoint_survives_restart_without_host_pressure() {
             knobs.ram_pool_size = 8; // 宿主够装整链 ⇒ **永不产生磁盘压力**
             knobs.snap_device_slots = 0;
             knobs.disk_pool_size = 8;
-            knobs.disk_dir = dir.display().to_string();
+            knobs.disk_pool_dir = dir.display().to_string();
             // 本门的主角：主动 checkpoint（对照组 = 0 = 测试关闭；生产自动）
             knobs.checkpoint_policy = crate::running::CheckpointPolicy {
                 step_bytes: ckpt_mb << 20,
@@ -1737,7 +1737,7 @@ async fn disk_chain_index_enables_cross_restart_reuse() {
         knobs.ram_pool_size = 1; // 宿主只装得下 ~2 块(0.8B 块 ≈384KiB)
         knobs.snap_device_slots = 0;
         knobs.disk_pool_size = 8;
-        knobs.disk_dir = dir.display().to_string();
+        knobs.disk_pool_dir = dir.display().to_string();
         EngineConfig {
             device_ordinal: 0,
             max_context_length_tokens: 256,
@@ -1873,7 +1873,7 @@ async fn disk_adopt_on_boot_restores_ledger() {
         knobs.ram_pool_size = 24;
         knobs.snap_device_slots = 2;
         knobs.disk_pool_size = 32;
-        knobs.disk_dir = dir.display().to_string();
+        knobs.disk_pool_dir = dir.display().to_string();
         EngineConfig {
             device_ordinal: 0,
             max_context_length_tokens: 256,

@@ -654,11 +654,12 @@ impl<D: DeviceClient> GraphFleet<D> {
         // **刻意排在 dflash ring 图之后**：face 分配是 LIFO，先占位会改掉
         // ring 图的 face（见 ③a.5 注释）。
         let mut spec_batch_verify: Vec<Option<GraphPlan<D>>> = Vec::new();
-        if crate::state::M2_BATCH_VERIFY
-            && boot.spec.depth > 0
-            && boot.knobs.max_batch >= 2
-            && boot.model.logits_vocab() == boot.model.vocab_size()
-        {
+        // **词表切档（`tp_vocab_split`）同样捕获**（2026-11-27）：批 verify 图
+        // 与单 verify 图同源（`plan_verify`），切档时自带 `tokv`（本 rank 半表
+        // max/idx）与 `cand` 槽；收割面在 host 用两 rank 的 `tokv`/`logits`/`cand`
+        // 做逐行拼接（`stage_batch_all`）。旧门直接跳过捕获 ⇒ 生产档
+        // （`tp_vocab_split = true`）的 M2 静默失效（只剩单 turn spec）。
+        if crate::state::M2_BATCH_VERIFY && boot.spec.depth > 0 && boot.knobs.max_batch >= 2 {
             spec_batch_verify = (0..=boot.knobs.max_batch).map(|_| None).collect();
             // 只捕 **2 与最大宽**（中间宽由调度落回 2 或 MAX）：每张批图各持一份
             // 捕获 slab（图数 × 64MiB 的显存债），三张以上不划算。
@@ -783,30 +784,63 @@ impl<D: DeviceClient> GraphFleet<D> {
                 .filter_map(|g| g.verify.as_ref())
                 .map(|g| g.slab_bytes())
                 .sum();
-            let fo: usize = depth_graphs
+            let vr: usize = depth_graphs
                 .iter()
-                .flat_map(|g| g.fold.iter().chain(g.fold_batch.iter().flatten()))
+                .flat_map(|g| g.verify_ring.iter())
                 .map(|g| g.slab_bytes())
                 .sum();
+            let fo: usize = depth_graphs
+                .iter()
+                .flat_map(|g| g.fold.iter())
+                .map(|g| g.slab_bytes())
+                .sum();
+            let fr: usize = depth_graphs
+                .iter()
+                .flat_map(|g| g.fold_ring.iter().flatten())
+                .map(|g| g.slab_bytes())
+                .sum();
+            let fb: usize = fold_batch
+                .as_ref()
+                .map(|v| {
+                    v.iter()
+                        .filter_map(|o| o.as_ref())
+                        .map(|g| g.slab_bytes())
+                        .sum()
+                })
+                .unwrap_or(0);
             let pr: usize = depth_graphs
                 .iter()
                 .flat_map(|g| g.propose.iter())
                 .map(|g| g.slab_bytes())
                 .sum();
+            let bv: usize = spec_batch_verify
+                .iter()
+                .flatten()
+                .map(|g| g.slab_bytes())
+                .sum();
             let n_fold: usize = depth_graphs.iter().map(|g| g.fold.len()).sum();
+            let n_fold_ring: usize = depth_graphs
+                .iter()
+                .map(|g| g.fold_ring.iter().map(|r| r.len()).sum::<usize>())
+                .sum();
             let n_propose: usize = depth_graphs.iter().map(|g| g.propose.len()).sum();
             let df: usize = dflash.iter().flatten().map(|g| g.slab_bytes()).sum();
             let dfs: usize = dflash_select.iter().flatten().map(|g| g.slab_bytes()).sum();
-            let total = s + v + fo + pr + df + dfs;
+            let total = s + v + vr + fo + fr + fb + pr + bv + df + dfs;
             owl_shared::log_info!(
                 "boot",
-                "slab 总账:session {}MiB + verify {}MiB + fold {}MiB({}) + propose {}MiB({}) + dflash {}MiB = {}MiB(Σ 已捕获图)‖ 引擎账 vram::live={}MiB(含池/权重/全部真分配)",
+                "slab 总账:session {}MiB + verify {}MiB(+ring {}MiB) + fold {}MiB({})(+ring {}MiB/{} 张 +batch {}MiB) + propose {}MiB({}) + batch-verify {}MiB + dflash {}MiB = {}MiB(Σ 已捕获图)‖ 引擎账 vram::live={}MiB(含池/权重/全部真分配)",
                 mb(s),
                 mb(v),
+                mb(vr),
                 mb(fo),
                 n_fold,
+                mb(fr),
+                n_fold_ring,
+                mb(fb),
                 mb(pr),
                 n_propose,
+                mb(bv),
                 mb(df + dfs),
                 mb(total),
                 owl_shared::vram::live_bytes() >> 20,
@@ -868,6 +902,9 @@ impl<D: DeviceClient> GraphFleet<D> {
     ///
     /// 与 boot 日志“slab 总账”同口径 —— `MemoryPlan` 的 GraphSlab 项
     /// 在捕获后用它回填，不再只报 `GRAPH_SLAB_BUDGET` 保守上界。
+    /// **M2 图族必须全算**（2026-11-27）：`verify_ring` / `fold_ring` /
+    /// `fold_batch` 都是**长期持有**的捕获 slab（并发档每个槽各一套），
+    /// 旧实现漏掉它们 ⇒ 4 并发档漏记 GB 级、池按虚假额度开满 ⇒ 首请求 OOM。
     pub(crate) fn slab_bytes(&self) -> usize {
         let session = self.session.slab_bytes();
         let verify: usize = self
@@ -876,10 +913,28 @@ impl<D: DeviceClient> GraphFleet<D> {
             .filter_map(|g| g.verify.as_ref())
             .map(|g| g.slab_bytes())
             .sum();
+        let verify_ring: usize = self
+            .depths
+            .iter()
+            .flat_map(|g| g.verify_ring.iter())
+            .map(|g| g.slab_bytes())
+            .sum();
         let fold: usize = self
             .depths
             .iter()
             .flat_map(|g| g.fold.iter())
+            .map(|g| g.slab_bytes())
+            .sum();
+        let fold_ring: usize = self
+            .depths
+            .iter()
+            .flat_map(|g| g.fold_ring.iter().flatten())
+            .map(|g| g.slab_bytes())
+            .sum();
+        let fold_batch: usize = self
+            .depths
+            .iter()
+            .flat_map(|g| g.fold_batch.iter().filter_map(|o| o.as_ref()))
             .map(|g| g.slab_bytes())
             .sum();
         let propose: usize = self
@@ -906,7 +961,16 @@ impl<D: DeviceClient> GraphFleet<D> {
             .flatten()
             .map(|g| g.slab_bytes())
             .sum();
-        session + verify + fold + propose + batch_verify + dflash + dflash_select
+        session
+            + verify
+            + verify_ring
+            + fold
+            + fold_ring
+            + fold_batch
+            + propose
+            + batch_verify
+            + dflash
+            + dflash_select
     }
 
     /// **face 句柄克隆**(诊断/投影面出口:`GET /debug/blocks` 的 GPU 命令通道;

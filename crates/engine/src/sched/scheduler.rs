@@ -3075,9 +3075,11 @@ impl<D: DeviceClient> RunningEngine<D> {
         // ── **多路 spec verify 合批**（M2；先于单 turn spec 分派）──
         //
         // 判据：该子集都在 gen、都未降级、同一 active depth；批 verify 图在
-        // 两 rank 都捕获、且**该宽**的图在场；无词表切（切档的逐行半表合并
-        // 留 M2b）；无选择层视图。满足后本拍只做一次 target verify，
-        // 随后逐 turn accept/fold。
+        // 两 rank 都捕获、且**该宽**的图在场；无选择层视图。满足后本拍只做一次
+        // target verify，随后逐 turn accept/fold。
+        // **词表切档（`tp_vocab_split`）已解**（2026-11-27）：批图自带
+        // `tokv`/`cand` 槽，收割面在 host 逐行拼接两 rank 半表
+        // （`stage_batch_all`）⇒ 不再排除切档。
         let tp_spec_batch_ready = match self.peer.as_ref() {
             None => true,
             Some(p) => p.graphs.has_spec_batch(),
@@ -3106,7 +3108,6 @@ impl<D: DeviceClient> RunningEngine<D> {
             && self.boot.cfg.knobs.max_batch >= 2
             && prod_depth > 0
             && tp_spec_batch_ready
-            && !self.head_split_active()
             && !self.sel.has_view()
         {
             for (i, a) in self.turns.active.iter().enumerate() {

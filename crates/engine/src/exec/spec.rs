@@ -144,6 +144,44 @@ fn dist_argmax_merge(a: &[f32], b: &[f32], half_vocab: usize) -> Result<Vec<f32>
     Ok(out)
 }
 
+/// **批图候选的逐 turn 行组切片**（2026-11-27）。
+///
+/// `cand` 的布局由 `topk32_of_logits`（`Topk32Merge`）定义：
+/// `[值块 total_rows·K ‖ 索引块 total_rows·K]`，**不是** `[rows, width]` 行主序。
+/// 因此不能按 `ti·rows_per·row_bytes` 切一段连续字节（会跨两个块）——
+/// 这里按「值块 + 索引块」各切 `rows_per·K`，拼成与单 turn 同形的
+/// `[2·rows_per·K]`（供 `parse_local_cands`/`merge_sample_cands` 消费）。
+fn cand_row_block(
+    all: &[f32],
+    ti: usize,
+    rows_per: usize,
+    total_rows: usize,
+) -> Result<Vec<f32>> {
+    const K: usize = 32;
+    let need = 2 * total_rows * K;
+    if all.len() < need {
+        return Err(ModelError::EngineInvariant {
+            what: format!("batch verify cand 槽 {} < {need}", all.len()),
+        });
+    }
+    // 行组边界：`ti` 必须落在 `[0, total_rows / rows_per)`，否则 evict 为
+    // 响亮拒（切片越界不许 panic）。
+    if rows_per == 0 || !total_rows.is_multiple_of(rows_per) || ti >= total_rows / rows_per {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "batch verify cand 行组越界:ti={ti} rows_per={rows_per} total_rows={total_rows}"
+            ),
+        });
+    }
+    let lo = ti * rows_per * K;
+    let hi = lo + rows_per * K;
+    let ib = total_rows * K;
+    let mut v = Vec::with_capacity(2 * rows_per * K);
+    v.extend_from_slice(&all[lo..hi]);
+    v.extend_from_slice(&all[ib + lo..ib + hi]);
+    Ok(v)
+}
+
 /// 单 turn spec 轮的**准备半**（快照/草稿/verify 输入账）。批 verify 会先对
 /// 两个 turn 各跑一次本函数，再统一做 target verify。
 pub(crate) struct SpecPrepared {
@@ -168,6 +206,11 @@ pub(crate) struct SpecPrepared {
     sampler_cfg: crate::sampler::SamplerCfg,
     use_cand: bool,
     hist: Vec<u32>,
+    /// **设备端重复惩罚集**（`penalty_history`：最近 256 个已提交 token，
+    /// 去重升序 + 哨兵填充）。单 turn 由 verify 图的 `rep_hist` 槽消费；
+    /// **合批图只有一份共享槽**（逐 turn 不同）⇒ 批路径在 host 侧对候选值
+    /// 补一次（与设备同式：正除负乘）。
+    rep_hist: Vec<u32>,
     seed_base: u64,
     xqa_pt_v: Vec<f32>,
     /// 批 verify 预计算结果（None = 本函数自己跑 verify_round）
@@ -308,6 +351,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 .copied()
                 .collect()
         };
+        // 设备端惩罚集（与单 turn `verify_dev` 写 `rep_hist` 的口径**同一函数**）。
+        let rep_hist = if sampler_on && sampler_cfg.rep_penalty > 1.0 {
+            let act = self.turns.active()?;
+            crate::sampler::penalty_history(&act.prompt_ids, &act.out)
+        } else {
+            Vec::new()
+        };
         let seed_base = {
             let act = self.turns.active()?;
             act.seed
@@ -338,6 +388,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             sampler_cfg,
             use_cand,
             hist,
+            rep_hist,
             seed_base,
             xqa_pt_v,
             verify: None,
@@ -388,6 +439,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             sampler_cfg,
             use_cand,
             mut hist,
+            rep_hist: _,
             seed_base,
             xqa_pt_v,
             verify,
@@ -1675,8 +1727,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // fold 用 `cu=[turn·rows_per, …]` 折本 turn 那一段 ⇒ 每轮省数百条 D2D。
         // 直折图缺席时退回"搬记录 + 本 ring fold 图"（旧路，正确性等价）。
         let direct_rec = self.dev.graphs.has_fold_batch(width);
-        // 恒搬项：hid + taps + cand（`cand` 只在采样图里存在，缺则跳）
-        let mut names: Vec<String> = vec!["hid".into(), "cand".into()];
+        // 恒搬项：hid + taps（`cand` **不在搬运表**：它的布局是
+        // `[值块 rows·K ‖ 索引块 rows·K]`，不是 `[rows, width]` 行主序 ——
+        // 按 `ti·rows_per·row_bytes` 切连续字节会跨两块（2026-11-27 实测：
+        // 第二路 AL 1.00）。`cand` 改为**直读批图 + 按行块切**（见下）。
+        let mut names: Vec<String> = vec!["hid".into()];
         for i in 0..5 {
             names.push(format!("tap{i}"));
         }
@@ -1817,6 +1872,75 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             .read_output_f32("tok")
             .await?;
         let d_tok = t_tok.elapsed();
+        // **词表切档（`tp_vocab_split`）的批收割**（2026-11-27）：批图与单
+        // verify 图都只出**本 rank 半表** ⇒ 贪心读批图 `tokv`（max,idx）两 rank
+        // 逐行合并；采样读两 rank 的 `logits` 逐行拼接（`concat_head_rows`）；
+        // 候选读两 rank 的 `cand` 合并（peer 索引 + half）。未切档 = 原路
+        // （零额外读，`tok`/`logits`/`cand` 都是全表）。
+        let head_split = self.head_split_active();
+        let half_vocab = self.dev.boot.model.logits_vocab();
+        let tokv_pair = if head_split {
+            let a = self
+                .dev
+                .graphs
+                .spec_batch_verify_mut(width)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "batch verify 图缺席(stage tokv)".into(),
+                })?
+                .read_output_f32("tokv")
+                .await?;
+            let p = self.peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                what: "词表切档批 verify 缺 peer（tokv 合并无对端）".into(),
+            })?;
+            let b = p
+                .graphs
+                .spec_batch_verify_mut(width)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "peer batch verify 图缺席(stage tokv)".into(),
+                })?
+                .read_output_f32("tokv")
+                .await?;
+            Some((a, b))
+        } else {
+            None
+        };
+        // **候选直读**（2026-11-27）：`cand` 布局 = `[值块 total_rows·K ‖ 索引块
+        // total_rows·K]`（`topk32_of_logits` 的 merge 输出），**不是**行主序
+        // ⇒ 不能按 `ti·rows_per·row_bytes` 连续搬运。这里直读批图一次，
+        // 逐 turn 用 `cand_row_block` 切两个行块（值块 + 索引块）。
+        let want_cand = preps.iter().any(|p| p.use_cand);
+        let cand_pair = if want_cand {
+            let a = self
+                .dev
+                .graphs
+                .spec_batch_verify_mut(width)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "batch verify 图缺席(stage cand)".into(),
+                })?
+                .read_output_f32("cand")
+                .await?;
+            let b = if head_split {
+                let p = self.peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "词表切档批 verify 缺 peer（cand 合并无对端）".into(),
+                })?;
+                Some(
+                    p.graphs
+                        .spec_batch_verify_mut(width)
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: "peer batch verify 图缺席(stage cand)".into(),
+                        })?
+                        .read_output_f32("cand")
+                        .await?,
+                )
+            } else {
+                None
+            };
+            Some((a, b))
+        } else {
+            None
+        };
+        // 每 turn 从候选全量里切出**本行组**的两个块（值 ‖ 索引），拼成
+        // `[2·rows_per·K]` 供 `parse_local_cands`/`merge_sample_cands` 消费。
         let t_asm = std::time::Instant::now();
         let vocab = self.dev.boot.model.vocab_size();
         let mut out = Vec::with_capacity(preps.len());
@@ -1836,7 +1960,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
             let ids: Vec<u32> = if want_logits[ti] {
                 // 采样档：整行分布回读 + host argmax（与单流同式）
-                let logits = self
+                let a = self
                     .dev
                     .graphs
                     .verify_slot_mut(depth, ring)
@@ -1845,6 +1969,24 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     })?
                     .read_output_f32("logits")
                     .await?;
+                // 词表切档：本 rank 半表 + peer 半表逐行拼接成全表（列序 =
+                // 全局词表序：rank0 低半 + rank1 高半）。
+                let logits = if head_split {
+                    let p = self.peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                        what: "词表切档批 verify 缺 peer（logits 拼接无对端）".into(),
+                    })?;
+                    let b = p
+                        .graphs
+                        .verify_slot_mut(depth, ring)
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: format!("peer 单 verify 图缺席(stage logits ring={ring})"),
+                        })?
+                        .read_output_f32("logits")
+                        .await?;
+                    crate::running::concat_head_rows(&a, &b, half_vocab)?
+                } else {
+                    a
+                };
                 if logits.len() < rows_per * vocab {
                     return Err(ModelError::EngineInvariant {
                         what: format!(
@@ -1868,23 +2010,68 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     .collect();
                 pending_logits = Some(logits);
                 ids
+            } else if let Some((a, b)) = &tokv_pair {
+                // 词表切档贪心：批图 `tokv` 两 rank 逐行比 (max, idx)，peer 索引
+                // 是半表域 ⇒ 全局 id = 局部 id + half。
+                let merged = dist_argmax_merge(a, b, half_vocab)?;
+                if merged.len() < lo + rows_per {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "batch verify tokv 槽 {} < 行区间 [{lo}, {})",
+                            merged.len(),
+                            lo + rows_per
+                        ),
+                    });
+                }
+                merged[lo..lo + rows_per].iter().map(|x| *x as u32).collect()
             } else {
                 toks[lo..lo + rows_per].iter().map(|x| *x as u32).collect()
             };
             let cand_rows = if p.use_cand {
-                let cv = self
-                    .dev
-                    .graphs
-                    .verify_slot_mut(depth, ring)
-                    .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("单 verify 图缺席(stage cand ring={ring})"),
-                    })?
-                    .read_output_f32("cand")
-                    .await?;
-                Some(crate::exec::parse_local_cands(&cv))
+                // 直读批图候选（不搬）：切本行组的**值块 + 索引块**。
+                let (all, peer_all) = cand_pair.as_ref().ok_or_else(|| {
+                    ModelError::EngineInvariant {
+                        what: "batch verify cand 未回读（use_cand 门/槽不一致）".into(),
+                    }
+                })?;
+                let cv = cand_row_block(all, ti, rows_per, total_rows)?;
+                if head_split {
+                    let pv = cand_row_block(
+                        peer_all.as_deref().ok_or_else(|| {
+                            ModelError::EngineInvariant {
+                                what: "词表切档批 verify 缺 peer cand".into(),
+                            }
+                        })?,
+                        ti,
+                        rows_per,
+                        total_rows,
+                    )?;
+                    Some(crate::exec::merge_sample_cands(
+                        &cv, &pv, rows_per, half_vocab,
+                    )?)
+                } else {
+                    Some(crate::exec::parse_local_cands(&cv))
+                }
             } else {
                 None
             };
+            // **逐 turn 重复惩罚补偿**（2026-11-27）：批 verify 图的 `rep_hist`
+            // 是**一份共享槽**（两个 turn 历史不同，设备端无法逐行施加）⇒
+            // 批路径的候选值是无惩罚的。这里按本 turn 的惩罚集在 host 补一次
+            // （与设备同式：正 logit 除、负 logit 乘；每个不同 token 一次）。
+            let mut cand_rows = cand_rows;
+            if let Some(rows) = cand_rows.as_mut() {
+                let pen = p.sampler_cfg.rep_penalty;
+                if pen > 1.0 && !p.rep_hist.is_empty() {
+                    for row in rows.iter_mut() {
+                        for (v, id) in row.iter_mut() {
+                            if p.rep_hist.binary_search(id).is_ok() {
+                                *v = if *v > 0.0 { *v / pen } else { *v * pen };
+                            }
+                        }
+                    }
+                }
+            }
             let vg = self
                 .dev
                 .graphs
@@ -5039,4 +5226,49 @@ fn dump_q_calibration(
     f.write_all(s.as_bytes())
         .map_err(|e| ModelError::Msg(format!("q_dump: 写 {path} 失败: {e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod batch_cand_tests {
+    use super::*;
+
+    /// **候选行块切片**：`[值块 total·K ‖ 索引块 total·K]` → 本 turn 的
+    /// `[值块 rows·K ‖ 索引块 rows·K]`。回归 2026-11-27 的 M2 采样 P0：
+    /// 按行主序连续搬运会跨块（第二路 AL 1.00）。
+    #[test]
+    fn cand_row_block_keeps_values_and_ids_together() {
+        const K: usize = 32;
+        let (rows_per, width) = (8usize, 2usize);
+        let total = rows_per * width;
+        // 值块：行 r 的 K 个值 = r*1000 + k；索引块 = r*100 + k。
+        let mut all = Vec::with_capacity(2 * total * K);
+        for r in 0..total {
+            for k in 0..K {
+                all.push((r * 1000 + k) as f32);
+            }
+        }
+        for r in 0..total {
+            for k in 0..K {
+                all.push((r * 100 + k) as f32);
+            }
+        }
+        for ti in 0..width {
+            let got = cand_row_block(&all, ti, rows_per, total).expect("切片");
+            assert_eq!(got.len(), 2 * rows_per * K);
+            for r in 0..rows_per {
+                let gr = ti * rows_per + r;
+                for k in 0..K {
+                    assert_eq!(got[r * K + k], (gr * 1000 + k) as f32, "值块 ti={ti} r={r}");
+                    assert_eq!(
+                        got[rows_per * K + r * K + k],
+                        (gr * 100 + k) as f32,
+                        "索引块 ti={ti} r={r}"
+                    );
+                }
+            }
+        }
+        // 越界 = 响亮拒（不静默截断）
+        assert!(cand_row_block(&all, 2, rows_per, total).is_err());
+        assert!(cand_row_block(&all[..10], 0, rows_per, total).is_err());
+    }
 }
