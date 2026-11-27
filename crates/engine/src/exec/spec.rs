@@ -295,7 +295,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             && self
                 .dev
                 .graphs
-                .verify_of(depth)
+                .verify_slot(depth, gdn_slot)
                 .is_some_and(|g| g.has_output("cand"));
         let mut hist: Vec<u32> = {
             let act = self.turns.active()?;
@@ -1165,14 +1165,18 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         t_propose += ts.elapsed();
                         self.tspec()?.spec_drafts_host = Some(d);
                     } else {
+                        // **本 turn 的 ring 图**（2026-11-26）：taps 必须来自本 turn 的
+                        // verify 图，否则 eager dflash 臂会读别的 turn 的 taps。
                         let taps: Vec<owl_iface::contract::Bytes> =
                             (0..self.dev.spec_rt.dflash_tap_count)
                                 .map(|i| {
                                     self.dev
                                         .graphs
-                                        .verify_of(depth)
+                                        .verify_slot(depth, gdn_slot)
                                         .ok_or_else(|| ModelError::EngineInvariant {
-                                            what: "dflash 模式要求 verify 图(taps 输出)".into(),
+                                            what: format!(
+                                                "dflash 模式要求 verify 图(taps 输出; ring={gdn_slot})"
+                                            ),
                                         })?
                                         .output_block(&format!("tap{i}"))
                                         .ok_or_else(|| ModelError::EngineInvariant {
@@ -2180,9 +2184,50 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         rs.join(",")
                     );
                 }
+                // **`tok` 槽对拍（2026-11-26）**：accept 用的是图内 `tok`（逐行 argmax 核），
+                // 而上面所有对照都用 `logits` 的 host argmax —— 两者若不一致，
+                // "verify 全对、输出却错"就解释得通（发射的 token 来自 accept 的 ids）。
+                {
+                    let bg = self
+                        .dev
+                        .graphs
+                        .spec_batch_verify_mut()
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: "M2 diag: 批图缺席(tok)".into(),
+                        })?;
+                    let tok = bg.read_output_f32("tok").await?;
+                    let host0: Vec<u32> = (0..rows_per)
+                        .map(|r| {
+                            lg[r * vocab..(r + 1) * vocab]
+                                .iter()
+                                .enumerate()
+                                .fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| {
+                                    if x > a.1 { (i, x) } else { a }
+                                })
+                                .0 as u32
+                        })
+                        .collect();
+                    owl_shared::log_info!(
+                        "spec-diag",
+                        "M2 tok-slot turn={turn0} slot={} tok={:?} host_argmax_g0={host0:?} tok_len={}",
+                        p0.gdn_slot,
+                        &tok[..tok.len().min(2 * rows_per)],
+                        tok.len()
+                    );
+                }
                 // **行组 1 的对拍**：同一轮再对 turn1 跑一次单 verify。
                 // 若两组都差 ⇒ 批图整体偏；只有组 1 差 ⇒ 第二序列表述问题。
                 let (rel1, same1) = if let Some((_t1, p1)) = preps.get(1) {
+                    // ★ **与行组 0 同律：先恢复到本 turn 的轮首态**（2026-11-26）。
+                    // 不恢复就比 = 拿"批 verify 已推进过的 GDN 态"当 solo 起点 ⇒
+                    // 假差异（上一会话在行组 0 上踩过同款坑）。此处以前漏了，导致
+                    // `solo-compare-row1` 的 tap_rel 0.2~0.4 不可信。
+                    {
+                        let (dev, peer) = (&mut self.dev, self.peer.as_mut());
+                        crate::exec::mirror2!(dev, peer,
+                            d => d.pool.restore_spec_snap(d.graphs.session.face_mut(), p1.gdn_slot),
+                            p => p.pool.restore_spec_snap(p.graphs.session.face_mut(), p1.gdn_slot))?;
+                    }
                     let (solo1, _, _, _, _, _, _) = self
                         .verify_round(
                             &p1.block,
@@ -2537,15 +2582,22 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let mut batch_verify_ok = true;
         {
             let depth1 = depth + 1;
-            let tap = self
+            // **只读每行前 64 个元素**（判据只看量级；整块 327KB 回读是纯浪费，
+            // 实测该门 0.43ms/轮）。`rows` = 2·depth1（两行组）。
+            let (tap, row_elems) = self
                 .dev
                 .graphs
                 .spec_batch_verify_mut()
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "批 verify 防呆门: batch verify 图缺席".into(),
                 })?
-                .read_output_f32("tap0")
+                .read_output_f32_rows_head("tap0", 2 * (depth + 1), 64)
                 .await?;
+            if row_elems < 64 {
+                return Err(ModelError::EngineInvariant {
+                    what: format!("批 verify 防呆门: tap0 行宽 {row_elems} < 64"),
+                });
+            }
             if tap.len() < 2 * depth1 * 64 {
                 return Err(ModelError::EngineInvariant {
                     what: format!(
@@ -3070,7 +3122,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let target_rows = block.len();
         // 图形状是 `depth+1` 行；块行数不符时**响亮拒**，不许带错形状复用图
         // （否则又回到 2026-10-25 P0 的 FI 尾 CTA 自旋）。
-        if self.dev.graphs.verify_of(depth).is_some() && block.len() != depth + 1 {
+        if self.dev.graphs.verify_slot(depth, gdn_slot).is_some() && block.len() != depth + 1 {
             return Err(ModelError::EngineInvariant {
                 what: format!(
                     "verify 块行数 {} != 图 depth+1 {}（预算裁剪只许改提交面）",
@@ -3094,7 +3146,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (ids, hidden, records, hidden_owned, row_logits, cand_rows) = if self
             .dev
             .graphs
-            .verify_of(depth)
+            .verify_slot(depth, gdn_slot)
             .is_some()
         {
             let vg = self.dev.graphs.verify_mut(depth)?;
@@ -3305,7 +3357,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         // `depth1 × vocab` 行 logits)。无槽(贪心 flavor)= 原路。
                         let want_lg = sampler_on && !dist_sample;
                         let (tok, _tokv, cd, lg) = dev
-                            .verify_dev(&ins, fi_spec, want_lg, depth, 0, false, dist_sample)
+                            .verify_dev(
+                                &ins, fi_spec, want_lg, depth, 0, false, dist_sample, gdn_slot,
+                            )
                             .await?;
                         let cands = if dist_sample {
                             Some(crate::exec::parse_local_cands(cd.as_deref().ok_or_else(
@@ -3331,6 +3385,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                                 0,
                                 dist_argmax,
                                 dist_sample,
+                                gdn_slot,
                             ),
                             p.verify_dev(
                                 &ins,
@@ -3340,6 +3395,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                                 1,
                                 dist_argmax,
                                 dist_sample,
+                                gdn_slot,
                             ),
                         )
                         .await;
@@ -3395,8 +3451,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             owl_shared::log_debug!("spec-round", "verify 完成:tok={}", tok_f.len());
             let t_read_v = std::time::Instant::now();
             let t_tok = std::time::Instant::now();
-            // 后续（块句柄 / 探针）继续用主 rank 的图
-            let vg = self.dev.graphs.verify_mut(depth)?;
+            // 后续（块句柄 / 探针）继续用主 rank 的图 —— **本 ring 的那张**
+            let vg = self
+                .dev
+                .graphs
+                .verify_slot_mut(depth, gdn_slot)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("verify 图缺席(depth={depth}, ring={gdn_slot})"),
+                })?;
             let t_lg = std::time::Instant::now();
             // E5 性能:verify 分相(step=上传+launch;read=同步+回读;
             // pure=**再排干一次** = 图独占 GPU 的尾段)。
@@ -4700,11 +4762,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             )));
         }
         let n_rec = self.pool.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
-        let vg = self.graphs.verify_of(depth).ok_or_else(|| {
-            ModelError::EngineInvariant {
-                what: "fold eager: 单 verify 图缺席".into(),
-            }
-        })?;
+        let vg = self
+            .graphs
+            .verify_slot(depth, gdn_slot)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("fold eager: 单 verify 图缺席(depth={depth}, ring={gdn_slot})"),
+            })?;
         let records: Vec<Bytes> = (0..n_rec)
             .map(|i| {
                 vg.output_block(&format!("r{i}"))

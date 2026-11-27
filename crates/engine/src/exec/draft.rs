@@ -56,6 +56,20 @@ fn mtp_table_for_session(
     }
 }
 
+/// 草稿 ring 覆盖区间的**唯一扩区间规则**（§10.18）：只有与前一区间相邻（或
+/// 首次）的写才扩；跳开的写**不扩** —— 那是洞，洞里是别的 turn 的残留。
+/// `lo > upto` = 空集。纯 host，零设备 I/O。
+fn draft_cover_extend(lo: &mut usize, upto: &mut usize, start: usize, len: usize) {
+    let end = start + len;
+    if *lo > *upto {
+        *lo = start;
+        *upto = end;
+    } else if start <= *upto && end >= *lo {
+        *lo = (*lo).min(start);
+        *upto = (*upto).max(end);
+    }
+}
+
 impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// DFlash2 propose 单图一轮(E5-DF4):输入槽装填(tokens/anchor/
     /// enc_pos/enc_slots/prop_pos/prop_slots/kv_len)→ replay → drafts
@@ -148,6 +162,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let block = depth + 1;
         // 本 turn 的草稿 ring（并发档 = GDN 行号；每 ring 一张 propose 图）。
         let ring = self.turns.active()?.gdn_slot;
+        // **覆盖账**（§10.18）：图档的 encode 烘在图里（`plan_dflash` 的
+        // encode+propose 单图），宿主侧没有独立发射点 ⇒ 在这里按同一口径记
+        // `[pos, pos+m+1)`（`m+2` 那几行是噪声块自槽的残写，下轮幂等覆盖）。
+        self.dev.note_draft_covered(pos, m + 1);
         if self.boot.probes.draft_trace {
             owl_shared::log_info!(
                 "spec-diag",
@@ -159,7 +177,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // **propose 输入 tap 数值面探针**(2026-11-25)：batch 与单 turn 同点取数，
         // 用于判定「后加入者」的草稿 memory 源是否量级异常（target 被 final norm 掩盖）。
         if self.boot.probes.draft_trace {
-            if let Some(vg) = self.dev.graphs.verify_of(depth) {
+            // 探针也取**本 ring** 的 taps（否则读的是别的 turn 的量级，误导归因）
+            if let Some(vg) = self.dev.graphs.verify_slot(depth, ring) {
                 let mut acc: Vec<String> = Vec::new();
                 // 先取 5 个字节句柄（释放 `vg` 的不可变借用），再逐个读。
                 let handles: Vec<Option<owl_iface::contract::Bytes>> = (0..5)
@@ -600,57 +619,6 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let mut ctx = ForwardCtx::minimal(block);
         // 草稿算子环境:几何 = **草稿自己**(hd=128 / GQA 比),其余随引擎 env
         ctx.env = self.dev.spec_rt.draft_env;
-        // 探针:草稿池 K 前缀行 NaN 检查(定谳 encode vs NC 核;解析 dtype
-        // 随草稿池 —— 同日十四后 = BF16)
-        if self.boot.probes.dflash_probe {
-            let parse2: fn([u8; 2]) -> f32 = if d2.dtype() == Dtype::BF16 {
-                |c| half::bf16::from_le_bytes(c).to_f32()
-            } else {
-                |c| half::f16::from_le_bytes(c).to_f32()
-            };
-            let (k0, _v0) = &leaves[0];
-            let nrow = pos.min(24);
-            let row_elems = 8 * 128;
-            let kslice = k0.slice_view(0, vec![nrow * row_elems]);
-            let kb = {
-                let face = self.dev.graphs.session.face_mut();
-                owl_models::interpreters::eval_ops(kslice.step(), face).await?
-            };
-            let mut kbuf = vec![0u8; 786432]; // 整池块(dtoh 强等;12页×8×128×32×2B)
-            {
-                let face = self.dev.graphs.session.face_mut();
-                face.dtoh(&kb, &mut kbuf).await?;
-            }
-            if pos <= 18 {
-                if let Err(e) = owl_shared::file_loader::write(
-                    crate::probe_dump::probe_path("owl_dflash_kpool.bin"),
-                    &kbuf,
-                ) {
-                    owl_shared::log_error!("dump", "落盘失败(诊断面不许静默): {e}");
-                }
-                owl_shared::log_debug!(
-                    "dflash-probe",
-                    "草稿 K 池首块落盘 /tmp/owl_dflash_kpool.bin pos={pos}"
-                );
-            }
-            for r in 0..nrow {
-                let s: f32 = kbuf[r * row_elems * 2..(r + 1) * row_elems * 2]
-                    .chunks_exact(2)
-                    .take(64)
-                    .map(|c| {
-                        let v = parse2([c[0], c[1]]);
-                        if v.is_nan() {
-                            f32::NAN
-                        } else {
-                            v.abs()
-                        }
-                    })
-                    .sum();
-                if r < 3 || s.is_nan() {
-                    owl_shared::log_debug!("dflash-probe", "draftK row{r} |x|前64和 = {s}");
-                }
-            }
-        }
         let mut probe_roots: Vec<TensorOps> = Vec::new();
         let probe_on = self.boot.probes.dflash_probe;
         let kv_len_t = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[(pos + block) as f32]));
@@ -982,6 +950,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 行数 = verify 块全行 W(运行时 K+1;taps 块仅 W 行,m=K 时
         // m+2=K+2 越界读 —— 多编行下轮被自块写/重编覆盖,幂等安全)
         let rows = (m + 2).min(d2.block());
+        // 覆盖账只记**已验实**的行：`m+1` = 接受段 + bonus；`m+2` 之后是噪声块
+        // 自槽的残写（下轮幂等覆盖），不能算"已覆盖"。读方只读 rank0 那份。
+        self.dev.note_draft_covered(pos, m + 1);
         let rope = self
             .dev
             .spec_rt
@@ -2020,6 +1991,17 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
 use crate::session::SessionBank;
 
 impl<D: DeviceClient> crate::engine::RankDev<D> {
+    /// 覆盖区间记账（§10.18；规则见 `draft_cover_extend`）。
+    fn note_draft_covered(&mut self, start: usize, len: usize) {
+        draft_cover_extend(
+            &mut self.draft_ring_lo,
+            &mut self.draft_ring_upto,
+            start,
+            len,
+        );
+    }
+
+
     /// **DFlash2 encode 的延迟上限**（token；2026-11-13）。
     ///
     /// tap 根块 = `(n_tp+1) * t * hidden * 2B`（27B / 5 taps ≈ 67MiB / 1.3k tok）。
@@ -2147,6 +2129,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 "draft encode ring={ring} base={base} t={t}"
             );
         }
+        // **覆盖账**（§10.18）：prefill / 降级同步都走这条。只扩**相邻**的写区间
+        // —— 降级档同步 8 步一跳，跳出来的洞不许被当成"已写"。TP 两 rank 同参
+        // ⇒ 幂等；读方只读 rank0 那份。
+        self.note_draft_covered(base, t);
         let leaves = self.pool.dflash_kv_leaves(ring).expect("dflash 池");
         let bt = self.pool.bt_leaf_flat();
         // **逐层表必须共享 Htod**（2026-11-13）：DFlash2 的 5 层 encode 用

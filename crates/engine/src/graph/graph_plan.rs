@@ -606,10 +606,76 @@ impl<D: DeviceClient> GraphPlan<D> {
         })
     }
 
+    /// **按行读"行首 N 个元素"**（防呆门/诊断用；2026-11-27）。
+    ///
+    /// 与 [`Self::read_output_f32`] 的区别：那个整块回读（`tap0` 16 行 × hidden
+    /// = 327KB），而门只需要"每行前几十个数的量级"。这里按行发 `dtoh_batch`
+    /// 分段读（16 × 256B），便宜两个数量级，语义不变。
+    ///
+    /// 返回 `(逐行首 head 元素拼成的 f32 序列, 实际行宽)`。行宽 = 声明元素数 / rows。
+    pub(crate) async fn read_output_f32_rows_head(
+        &mut self,
+        name: &str,
+        rows: usize,
+        head: usize,
+    ) -> Result<(Vec<f32>, usize)> {
+        let out = self
+            .last
+            .get(name)
+            .ok_or_else(|| ModelError::Msg(format!("read_rows_head: 无输出 {name}(先 step)")))?;
+        if rows == 0 {
+            return Err(ModelError::Msg("read_rows_head: rows=0".into()));
+        }
+        let (esize, is_f16, is_bf16) = match out.dtype {
+            Dtype::F16 => (2usize, true, false),
+            Dtype::BF16 => (2usize, false, true),
+            _ => (4usize, false, false),
+        };
+        let row_elems = out.len / rows;
+        if row_elems == 0 {
+            return Err(ModelError::Msg(format!(
+                "read_rows_head: {name} 元素数 {} < rows {rows}",
+                out.len
+            )));
+        }
+        let head = head.min(row_elems);
+        let pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> = (0..rows)
+            .map(|r| (&out.block, r * row_elems * esize, head * esize))
+            .collect();
+        let buf = self.face.dtoh_batch(&pieces).await?;
+        let vals: Vec<f32> = if is_f16 {
+            buf.chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
+        } else if is_bf16 {
+            buf.chunks_exact(2)
+                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
+        } else {
+            buf.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        Ok((vals, row_elems))
+    }
+
     /// face 访问器(crate 内编排层用:turn 切换时的状态重置等
     /// 槽外设备操作;对外仍零暴露 —— face 不出 engine crate)
     pub(crate) fn face_mut(&mut self) -> &mut D {
         &mut self.face
+    }
+
+    /// **FI 表哑输出块**（`flashinfer_fi_plan_sync` 的契约占位;只占位不写）。
+    ///
+    /// 归属 = **执行该算子的图**（本图 face 账本），**每次现分配**：
+    /// 该块按属主（turn）记账、随 turn 结清 ⇒ 跨 turn 复用必然踩"块已回收"；
+    /// 而旧的"按 face 地址做全局缓存"还会因 `GraphPlan` 在 `Vec` 里搬动而串账本
+    /// （2026-11-26 定谳：`flashinfer_fi_plan_sync` 准入硬错 + turn 弃置）。
+    /// 2 字节/次，代价可忽略；正确性优先。
+    pub(crate) async fn fi_plan_out(&mut self) -> Result<owl_iface::contract::Bytes> {
+        self.face
+            .alloc(owl_iface::contract::Dtype::F16, 1, "fi.plan.sync.out")
+            .await
     }
 
     /// 只读面(诊断:句柄计数/账本读 —— 不产生分配)

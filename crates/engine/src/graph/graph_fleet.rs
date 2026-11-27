@@ -279,6 +279,8 @@ impl<D: DeviceClient> GraphFleet<D> {
     }
 
     /// 取出批记录直折图（`depth` 必须与捕获档一致）。
+
+
     pub(crate) fn fold_batch_mut(&mut self, depth: usize) -> Option<&mut GraphPlan<D>> {
         let i = self.depth_slot(depth).ok()?;
         self.depths[i].fold_batch.as_mut()

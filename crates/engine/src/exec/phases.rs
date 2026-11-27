@@ -376,11 +376,50 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 false
             }
         };
+        // **草稿 ring 的沿用/清零判定**（§10.18，纯 host）：
+        // 沿用 = ring 里 `[lo, cached)` 那段 token 与本轮 prompt 同一区间**逐 token
+        // 相等**（上一轮收尾时留下的标签），且该行期间没被别的 turn 写过。
+        // 判完把本 turn 的覆盖上界初始化成「沿用了多远」，否则从 0 起算。
+        let (cached_start, prompt) = {
+            let a = self.turns.active()?;
+            (a.cached_start, a.prompt_ids.as_slice())
+        };
+        let reuse = if reset_gdn {
+            // 冷 turn：只要写权（顺手作废这一行上的旧标签）
+            self.draft_ring.claim_cold(gdn_slot);
+            None
+        } else {
+            self.draft_ring
+                .claim(gdn_slot, prompt, cached_start, self.boot.probes.step_profile)
+        };
+        let keep_draft_ring = reuse.is_some();
+        // 覆盖区间每 turn **无条件重置**（沿用 ⇒ 从沿用区间起算；清零 ⇒ 空集，
+        // 第一个写会把 `lo` 定在自己起点）
+        let (lo0, up0) = reuse.unwrap_or((usize::MAX, 0));
+        self.dev.draft_ring_lo = lo0;
+        self.dev.draft_ring_upto = up0;
+        if let Some(p) = self.peer.as_mut() {
+            p.draft_ring_lo = lo0;
+            p.draft_ring_upto = up0;
+        }
+        if self.boot.probes.step_profile {
+            match reuse {
+                Some((lo, upto)) => owl_shared::log_info!(
+                    "spec-diag",
+                    "草稿 ring 沿用:slot={gdn_slot} cached={cached_start} 覆盖=[{lo},{upto})"
+                ),
+                None if !reset_gdn => owl_shared::log_info!(
+                    "spec-diag",
+                    "草稿 ring 清零:slot={gdn_slot} cached={cached_start}(无同源标签)"
+                ),
+                None => {}
+            }
+        }
         {
             let (dev, peer) = (&mut self.dev, self.peer.as_mut());
             crate::exec::mirror2!(dev, peer,
-                d => d.begin_dev(reset_gdn, restore_key, restore_slot, gdn_slot, &table, write_bt),
-                p => p.begin_dev(reset_gdn, restore_key, restore_slot, gdn_slot, &table, write_bt))?;
+                d => d.begin_dev(reset_gdn, restore_key, restore_slot, gdn_slot, &table, write_bt, keep_draft_ring),
+                p => p.begin_dev(reset_gdn, restore_key, restore_slot, gdn_slot, &table, write_bt, keep_draft_ring))?;
         }
         Ok(())
     }
@@ -1928,6 +1967,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         gdn_slot: usize,
         table: &[u32],
         write_bt: bool,
+        // **本 turn 能否沿用 ring 里上一轮留下的草稿 KV**（§10.18；host 侧
+        // `DraftRingLedger::claim` 的判定）。false ⇒ 清零（安全默认）。
+        keep_draft_ring: bool,
     ) -> Result<()> {
         if reset_gdn {
             let face = self.graphs.session.face_mut();
@@ -1936,6 +1978,20 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // 前缀命中:恢复边界快照到会话格(免重灌;GDN 态对齐)
             let face = self.graphs.session.face_mut();
             self.pool.restore_snap(face, gdn_slot, key, slot).await?;
+            // ★ **草稿池：沿用或清零**（§10.5 定谳 + §10.18 沿用判定）。
+            //
+            // 前缀命中的 turn 只 prefill `[cached, prompt)` ⇒ 草稿 KV 的
+            // `[0, cached)` 本轮**没有 encode**。不清 = 可能读到上一轮脏页
+            // （实测含非有限值 ⇒ 草稿 logits 全 NaN ⇒ 恒哨兵 248320 ⇒ AL=1.00）。
+            //
+            // 但「无条件清零」会白扔掉**仍然逐位有效**的那份草稿 KV：上一轮
+            // 收尾时 ring 已经连续覆盖到某个边界快照，本轮恢复的**正是那个键**
+            // ⇒ 内容同源、位置同源 ⇒ 草稿 KV 可直接沿用（复制类 workload 实测
+            // AL 6.85 vs 清零 4.48）。`keep_draft_ring` 由 host 侧
+            // `DraftRingLedger::claim` 判（键相等 + 该行期间没被别的 turn 写过）。
+            if !keep_draft_ring {
+                self.pool.zero_draft_ring(face, gdn_slot).await?;
+            }
         }
         let face = self.graphs.session.face_mut();
         // **懒回灌( W3)**：命中面可以带洞(只回灌 sink + recent 窗)。
@@ -2283,7 +2339,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// 同律(同一个虚拟算子 + 同一本哑输出缓存),只换图句柄。
     ///
     /// 为什么必须是独立面:批图与单 turn 图是**两张图两本账**,哑输出块按 face 缓存
-    /// (`fi_plan_out_on`),拿单 turn 图的块去刷批图 = 跨账本块(实测踩过)。
+    /// (`GraphPlan::fi_plan_out`),拿单 turn 图的块去刷批图 = 跨账本块(实测踩过)。
     pub(crate) async fn batch_verify_plan_sync(
         &mut self,
         spec: owl_iface::contract::FiPlanSpec,
@@ -2293,8 +2349,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 what: "spec batch verify 图缺席（FI 表刷新无图可刷）".into(),
             }
         })?;
+        // 哑输出块**归属本图**（见 `GraphPlan::fi_plan_out`）
+        let out = vg.fi_plan_out().await?;
         let face = vg.face_mut();
-        let out = crate::engine::fi_plan_out_on(&mut self.fi_plan_out, face).await?;
         crate::engine::launch_fi_plan_sync(face, out, spec).await
     }
 
@@ -2315,6 +2372,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         rank: u8,
         want_tokv: bool,
         want_cand: bool,
+        // **本 turn 的并发槽（ring）**：M2 档每个 ring 各有一张 verify 图（自带
+        // taps/records 槽），单人轮也必须跑**本 ring 的那张** —— 否则 fold/propose
+        // 读到的是别的 turn 的 taps/records（2026-11-26 P0：双流一路乱码的根因）。
+        ring: usize,
     ) -> Result<(
         Vec<f32>,
         Option<Vec<f32>>,
@@ -2323,16 +2384,22 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     )> {
         // 表同步走**族虚拟算子** `flashinfer_fi_plan_sync`(2026-11-01):
         // 哑输出块必须落在**当前 face 的账本**里(verify 与 session 各一本;
-        // 图重捕还会换 face ⇒ 按 face 指针缓存,见 `fi_plan_out_on`)。
-        let vg = self.graphs.verify_mut(depth)?;
+        // 图重捕还会换 face ⇒ 旧"按 face 地址缓存"会在图搬动后串账本
+        // (2026-11-26 定谳:`flashinfer_fi_plan_sync` 准入硬错 + turn 弃置)
+        // ⇒ 哑输出块改由**图自己持有**(`GraphPlan::fi_plan_out`,块 id 跨搬动稳定)。
+        let vg = self.graphs.verify_slot_mut(depth, ring).ok_or_else(|| {
+            ModelError::EngineInvariant {
+                what: format!("verify 图缺席(depth={depth}, ring={ring})"),
+            }
+        })?;
         // **图外分相**(2026-10-26;本轮 CUPTI 账钉出 5.1–5.7ms/轮不在图内):
         // fi=FI 表刷新 / launch=装填+入队回执 / tok=等图完成+回读。
         // 按 rank 分 tag(有界 r0/r1)——两 rank 的差 = 跨 rank 启动偏斜的直接证据。
         let t_fi = std::time::Instant::now();
         if let Some(spec) = fi {
-            let face = vg.face_mut();
-            let out = crate::engine::fi_plan_out_on(&mut self.fi_plan_out, face).await?;
-            crate::engine::launch_fi_plan_sync(face, out, spec).await?;
+            // 哑输出块**归属本图**（见 `GraphPlan::fi_plan_out`）：不能跨图借块
+            let out = vg.fi_plan_out().await?;
+            crate::engine::launch_fi_plan_sync(vg.face_mut(), out, spec).await?;
         }
         let t_launch = std::time::Instant::now();
         vg.step(ins).await?;
@@ -2413,9 +2480,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 发射口 = 族虚拟算子 `flashinfer_fi_plan_sync`(2026-11-01 收编)。
         if fi_bake.is_some() && self.graphs.session.has_input("fi_q_cu") {
             let spec = self.pool.fi_plan_spec(1, ctx_pos + 1);
-            let face = self.graphs.session.face_mut();
-            let out = crate::engine::fi_plan_out_on(&mut self.fi_plan_out, face).await?;
-            crate::engine::launch_fi_plan_sync(face, out, spec).await?;
+            // 哑输出块**归属本图**（session 图；不能跨图借块 —— 见 `fi_plan_out`）
+            let out = self.graphs.session.fi_plan_out().await?;
+            crate::engine::launch_fi_plan_sync(self.graphs.session.face_mut(), out, spec).await?;
         }
         self.graphs.session.step(refs).await
     }

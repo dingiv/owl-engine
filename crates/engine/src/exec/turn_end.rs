@@ -293,6 +293,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 owl_shared::log_warn!("prefix", "中断落账失败(跳过链发布): {e}");
             }
         }
+        // **草稿账作废**(§10.18):弃置路径可能停在任意一拍,ring 内容不可信。
+        self.draft_ring.invalidate(act.gdn_slot);
         // 草稿账随 act(TurnSpecState)销毁(生命周期收口)。
         // H6 / GDN 行 / 归属下行 / N4 全部由 `Release(Abort)` 统一执行；
         // 弃置路径失败只 WARN，不掩盖原始错误。
@@ -588,6 +590,18 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // **收口顺序**：先跑 Release 钩子（块链/行/N4），再无条件走准入围栏，
         // 最后才把钩子错误上抛 —— `store_hook(...)?` 直接早退会跳过收口，
         // 一次收尾失败就会把 turn 永久留在准入账里（2026-11-06 真机）。
+        // **草稿 ring 内容标签**（§10.18）：本 turn 连续覆盖到 `min(ok_upto, fed)`，
+        // 边界键 = 最新那张页边界快照（下次前缀命中若恢复的正是它 ⇒ 可沿用）。
+        // 必须在 `Release` 之前落（行归还后 `gen` 语义就属于别的 turn 了）。
+        let ring_slots = self.dev.pool.draft_ring_slots();
+        self.draft_ring.seal(
+            act.gdn_slot,
+            &act.prompt_ids,
+            &act.out,
+            self.dev.draft_ring_lo,
+            self.dev.draft_ring_upto.min(act.fed),
+            ring_slots,
+        );
         let released = self
             .store_hook(crate::store_hook::StoreHook::turn_end(
                 act.id,

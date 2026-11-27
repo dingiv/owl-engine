@@ -1806,10 +1806,13 @@ pub(crate) fn into_running<D: DeviceClient>(
         cfg,
         seq: BOOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
     };
+    // 草稿 ring 标签账：行数 = GDN 行容量（与 `gdn.gdn_slots` 同源）
+    let gdn_rows = dev.pool.geom.gdn_slots;
     Ok(RunningEngine {
         boot,
         img_evict: crate::running::ImgEvictLedger::default(),
         turns: crate::turn::TurnLedger::new(),
+        draft_ring: crate::running::DraftRingLedger::new(gdn_rows),
         bank,
         sel: crate::select::SelectRuntime::default(),
         hk: crate::housekeeping::Housekeeping::default(),
@@ -1880,7 +1883,6 @@ pub(crate) struct RankDev<D: DeviceClient> {
     /// 转发面契约 4 要求**发射必产出块**(`out_elems ≥ 1` + 实参至少一个 Block)。
     /// 该算子不写它 ⇒ 按 **face 指针**缓存复用:session/verify 是两本独立
     /// 账本,且图重捕会给新 face;只缓存一个块会在下一 turn 撞"块不在本账本"。
-    pub(crate) fi_plan_out: std::collections::HashMap<usize, owl_iface::contract::Bytes>,
     /// **DFlash2 prefill encode 的延迟队列**（2026-11-13）。
     ///
     /// 草稿 KV 只服务首 token 之后的 spec propose，**不参与首 token**。
@@ -1890,6 +1892,16 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) pending_dflash: Vec<PendingDflash>,
     /// 挂起队列的 token 数（cap = 4096，避免长冷 prefill 把 tap 根块攒爆）
     pub(crate) pending_dflash_tokens: usize,
+    /// **草稿 ring 的连续覆盖区间 `[lo, upto)`**（2026-11-27 §10.18；纯 host）。
+    ///
+    /// 本 turn 的草稿 KV 写**连续**覆盖到的区间：清零档首个写可能从
+    /// `base = cached` 起（`[0, cached)` 是零 ⇒ 那里没有信息）⇒ `lo = base`；
+    /// 后一个写若与前段相邻则扩区间，**跳开的写不扩**（降级档 8 步一跳 ⇒ 洞
+    /// 里的行是别的 turn 的残留，不许算"已覆盖"）。
+    /// **单一来源 = rank0**（`RunningEngine.dev`；peer 那份只跟着写、不读）。
+    /// 生命周期由 `execute_begin` 每个 turn **无条件重置**保证。
+    pub(crate) draft_ring_lo: usize,
+    pub(crate) draft_ring_upto: usize,
 }
 
 /// 一条待编码的 DFlash2 tap 根块（只存根 + 重建视图所需的标量）。
@@ -1950,20 +1962,6 @@ impl<D: DeviceClient> RankDev<D> {
 ///
 /// 为什么不能只缓存一个:session/verify 各自一本账本,图重捕后 face 也会换
 /// —— 旧块在新账本里查不到(实测:turn1 正常、turn2 起每轮 `plan_sync` 被拒)。
-pub(crate) async fn fi_plan_out_on<D: DeviceClient>(
-    cache: &mut std::collections::HashMap<usize, owl_iface::contract::Bytes>,
-    face: &mut D,
-) -> Result<owl_iface::contract::Bytes> {
-    let key = face as *mut D as usize;
-    if let Some(b) = cache.get(&key) {
-        return Ok(b.clone());
-    }
-    let b = face
-        .alloc(owl_iface::contract::Dtype::F16, 1, "fi.plan.sync.out")
-        .await?;
-    cache.insert(key, b.clone());
-    Ok(b)
-}
 
 /// **发出 `flashinfer_fi_plan_sync`**(族虚拟算子;唯一发射点)。
 ///
@@ -3044,9 +3042,11 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         },
         phase: boot_env.phase,
         spec_rt: spec,
-        fi_plan_out: std::collections::HashMap::new(),
+
         pending_dflash: Vec::new(),
         pending_dflash_tokens: 0,
+        draft_ring_lo: usize::MAX,
+        draft_ring_upto: 0,
         pool,
         graphs,
     })

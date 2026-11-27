@@ -203,6 +203,151 @@ pub struct RunningEngine<D: DeviceClient> {
     pub(crate) pending_out: Option<PendingOut>,
     /// **磁盘 I/O 运行层**（S6）：配额 + 溢写/回填编排；store 只出计划/记账。
     pub(crate) disk: crate::mem::disk_runtime::DiskRuntime,
+    /// **草稿 ring 的内容标签账**（2026-11-27 §10.18；纯 host，零设备 I/O）。
+    pub(crate) draft_ring: DraftRingLedger,
+}
+
+/// 一行草稿 ring 的「内容标签」：**这段草稿 KV 覆盖的是哪段 token**。
+#[derive(Clone)]
+struct DraftRingTag {
+    /// 收尾那次 `claim` 拿到的写权代号
+    gen: u64,
+    /// 覆盖区间 `[lo, upto)`（ring 只装得下最近 `draft_ring_slots` 位 ⇒ lo 是
+    /// 被环回挤掉的位置；`[0, lo)` 本来就不在 ring 里、也在草稿窗口之外）
+    lo: usize,
+    upto: usize,
+    /// 该区间的 token 原文（**逐 token 比**，不用哈希 —— 最多 2080 个 u32）
+    toks: Vec<u32>,
+}
+
+impl DraftRingTag {
+    /// 新 turn 的 `[lo, cached)` 是否与本标签**逐 token 同源**。
+    fn covers(&self, prompt: &[u32], cached: usize) -> bool {
+        if cached < self.lo || cached > self.upto || prompt.len() < cached {
+            return false;
+        }
+        let n = cached - self.lo;
+        n <= self.toks.len() && self.toks[..n] == prompt[self.lo..cached]
+    }
+}
+
+/// **草稿 ring 的沿用判定账**（2026-11-27 §10.18）。
+///
+/// 背景：DFlash2 草稿 KV 是 per-ring、**turn 域**的（不随前缀缓存落盘/进快照）。
+/// 前缀命中时只剩两条路：**清零**（安全，但草稿丢了前缀上下文 ⇒ 复制类
+/// workload 实测 AL 6.85→4.48 / decode 250→170 t/s）或**沿用上一轮留下的 ring**。
+///
+/// 沿用的正确性靠两条，缺一不可：
+/// ① **内容同源**：ring 里 `[lo, cached)` 那段 token 与本轮 prompt 的同一区间
+///    **逐 token 相等**（草稿 K 带绝对 rope，位置不同就不可复用；区间是绝对
+///    位置，天然把位置钉住）。
+/// ② **没被别的 turn 动过**：`gen` = 行的写权代号，每次 turn 起点 +1；标签记的
+///    是写下它的那次代号，不等 ⇒ 期间有别的 turn 用过这一行 ⇒ 一律清零。
+///
+/// 纯 host，零设备 I/O；行数 = `gdn_slots`。
+#[derive(Default)]
+pub(crate) struct DraftRingLedger {
+    gen: Vec<u64>,
+    tag: Vec<Option<DraftRingTag>>,
+}
+
+impl DraftRingLedger {
+    pub(crate) fn new(rows: usize) -> Self {
+        Self {
+            gen: vec![0; rows.max(1)],
+            tag: vec![None; rows.max(1)],
+        }
+    }
+
+    /// 本 turn 取得 `row` 的写权，并回答「能否沿用上一轮留下的草稿 KV」。
+    /// `Some(upto)` = 可沿用（`[0, cached)` 逐 token 同源，ring 连续覆盖到 `upto`）。
+    pub(crate) fn claim(
+        &mut self,
+        row: usize,
+        prompt: &[u32],
+        cached: usize,
+        trace: bool,
+    ) -> Option<(usize, usize)> {
+        let gen = *self.gen.get(row)?;
+        let tag = self.tag.get(row).cloned().flatten();
+        let reuse = match &tag {
+            Some(t) if t.gen == gen && cached > 0 && t.covers(prompt, cached) => {
+                Some((t.lo, t.upto))
+            }
+            _ => None,
+        };
+        if trace && reuse.is_none() {
+            let why = match tag {
+                None => "无标签".to_string(),
+                Some(t) if t.gen != gen => format!("写权代号不符(tag={} 现={gen})", t.gen),
+                Some(t) if cached == 0 => "cached=0".to_string(),
+                Some(t) if cached < t.lo => format!("cached={cached} < lo={}", t.lo),
+                Some(t) if cached > t.upto => format!("cached={cached} > 覆盖={}", t.upto),
+                Some(t) if prompt.len() < cached => "prompt 太短".to_string(),
+                Some(t) => format!(
+                    "token 不符(lo={} 长度={})", t.lo, t.toks.len()
+                ),
+            };
+            owl_shared::log_info!("spec-diag", "草稿 ring 不可沿用:slot={row} {why}");
+        }
+        self.tag[row] = None;
+        self.gen[row] = gen.wrapping_add(1);
+        reuse
+    }
+
+    /// 冷 turn（无前缀命中）：只取得写权、作废这一行上的旧标签。
+    pub(crate) fn claim_cold(&mut self, row: usize) {
+        if let Some(g) = self.gen.get_mut(row) {
+            *g = g.wrapping_add(1);
+        }
+        if let Some(t) = self.tag.get_mut(row) {
+            *t = None;
+        }
+    }
+
+    /// turn 正常收尾：登记本 turn 在 `row` 上留下的连续覆盖（`fed` = prompt++out）。
+    pub(crate) fn seal(
+        &mut self,
+        row: usize,
+        prompt: &[u32],
+        out: &[u32],
+        lo: usize,
+        upto: usize,
+        ring_slots: usize,
+    ) {
+        let Some(gen) = self.gen.get(row).copied() else {
+            return;
+        };
+        let fed = prompt.len() + out.len();
+        // 只保留 `fed` 以内、且 ring 装得下的尾段
+        let upto = upto.min(fed);
+        let lo = lo.max(upto.saturating_sub(ring_slots.max(1)));
+        if upto <= lo {
+            self.tag[row] = None;
+            return;
+        }
+        let mut toks = Vec::with_capacity(upto - lo);
+        for p in lo..upto {
+            toks.push(if p < prompt.len() {
+                prompt[p]
+            } else {
+                out[p - prompt.len()]
+            });
+        }
+        self.tag[row] = Some(DraftRingTag {
+            gen,
+            lo,
+            upto,
+            toks,
+        });
+    }
+
+    /// turn 异常收尾（弃置/中断）：ring 内容不再可信。
+    pub(crate) fn invalidate(&mut self, row: usize) {
+        if let Some(t) = self.tag.get_mut(row) {
+            *t = None;
+        }
+    }
 }
 
 /// **在飞的下沉命令**(分离式换出)。
@@ -686,6 +831,29 @@ impl<D: DeviceClient> RunningEngine<D> {
     /// 只读版(同上)。
     pub(crate) fn tspec_ref(&self) -> Result<&TurnSpecState> {
         self.turns.tspec_ref()
+    }
+
+    // ── **门用控制面**（仅供 `tests/` 在同一 boot 内逐臂切档；生产不调）──
+    //
+    // 为什么要有：fold/合批的恒等门必须"唯一变量"——同一 boot、同一权重，
+    // 只切 fold 路径/合批开关，逐 token 比。编译期常量做不到单 boot A/B。
+
+    /// 切"合批 spec 是否可用"（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
+    /// 顺带清 `batch_verify_disabled` 闩锁（否则上一臂的防呆门会污染下一臂）。
+    pub fn set_batch_spec_enabled(&mut self, on: bool) {
+        self.dev.spec_rt.batch_spec_enabled = on;
+        self.dev.spec_rt.batch_verify_disabled = false;
+    }
+
+    /// 切"eager fold"（`fold 图` ↔ `eager 记录重放`）。
+    /// ⚠️ TP 档下 eager fold 有已知算术错误（见设计卷 §10.13），门里请按档取舍。
+    pub fn set_force_eager_fold(&mut self, on: bool) {
+        self.dev.spec_rt.force_eager_fold = on;
+    }
+
+    /// 本 build 是否**装了**合批 verify 图（≠ 运行期开关）。
+    pub fn batch_spec_available(&self) -> bool {
+        self.dev.graphs.spec_batch_verify().is_some()
     }
 
     pub fn submit(&mut self, prompt: impl Into<String>, max_new: usize) -> Result<u64> {
@@ -2124,9 +2292,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             let f = dev.graphs.dev_ctx_face_mut();
             f.set_owner(owner);
             f.set_class(class);
-            // 生命周期节点 = 图面可能已换/已回收:哑输出块按 face 缓存,
-            // 跨 turn 复用会撞"块不在本账本"(实测 turn2 起每轮被拒)。
-            dev.fi_plan_out.clear();
+            // FI 哑输出块现在**每次现分配**（`GraphPlan::fi_plan_out`）⇒ 无需清理。
         }
     }
 

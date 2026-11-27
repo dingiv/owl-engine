@@ -1150,6 +1150,12 @@ impl StatePool {
         }
         let rings = self.draft.dflash_kvs.as_ref()?;
         let ks = rings.get(ring)?;
+        // FIXME(2026-11-27 §10.5 取证时发现)：**几何写死 (8,128)**，而本档
+        // 草稿**分片后 hkv=4**（`[tp-shape] draft shard hkv=4`；池分配用的是
+        // `plan.draft_geom`）⇒ 下面注解的元素数是**真块的 2 倍**（叶子只会被
+        // 当成「整块视图」用，内核按自己的 env 寻址，所以至今没炸；但任何
+        // `dtoh`/`slice_view` 走叶子形状的消费方都会越界读）。真源应当是
+        // `plan.draft_geom`（池里当前没有存，需随 `StatePool` 一并带上）。
         let (dkv, dhd) = (8usize, 128usize);
         let page = self.geom.page.max(1);
         // ring_slots = 0 = 线性全池（非生产档）；此时视图 = 整池。
@@ -1677,6 +1683,42 @@ impl StatePool {
             }
         }
         face.sync().await?;
+        Ok(())
+    }
+
+    /// **清零本 ring 的 DFlash2 草稿 KV 池**（2026-11-27 §10.5 定谳的修法）。
+    ///
+    /// 草稿 KV **不随前缀缓存**：前缀命中的 turn 只 prefill `[cached, prompt)`，
+    /// `[0, cached)` 的草稿行**永远没有 encode**。而这些行会被 propose 的
+    /// 滑动窗口读到 ⇒ 读到本 ring 上一轮（或池初值）的脏页。实测：脏页里
+    /// 有一批非有限值 ⇒ 草稿 logits 行全非有限 ⇒ topk 只出哨兵索引
+    /// `vocab`(=248320) ⇒ 草稿恒 248320 ⇒ `AL=1.00` ⇒ 降级裸 decode
+    /// （前缀缓存档双流后起那一路 167 t/s 的病根）。
+    ///
+    /// 语义选择 = **清零**（不是恢复）：命中前缀的草稿 KV 结构上不可得
+    /// （要它就得重算整段 target 前向）。清零后草稿看到的是「那里没有信息」
+    /// 而不是 NaN；长上下文档这些零行落在 2048 滑动窗口之外，零损。
+    ///
+    /// 成本 = 整个 ring 的 K/V（10 块 × 2.1 MiB ≈ 21 MiB memset ≈ 20 µs）。
+    pub(crate) async fn zero_draft_ring<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        ring: usize,
+    ) -> Result<()> {
+        let Some(rings) = self.draft.dflash_kvs.as_ref() else {
+            return Ok(());
+        };
+        let Some(ks) = rings.get(ring) else {
+            return Ok(());
+        };
+        for kb in ks {
+            for b in [&kb.k_cache.0, &kb.v_cache.0] {
+                // 字节数取**块自己的事实账**（`len` 元素 × dtype）——
+                // 不能用 `dflash_kv_leaves` 的注解形状（那里 dkv 写死 8，
+                // 本档分片后 hkv=4 ⇒ 注解元素数比真块大一倍）。
+                face.memset_zero(b, b.len * b.dtype.size_bytes()).await?;
+            }
+        }
         Ok(())
     }
 
