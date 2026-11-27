@@ -1423,7 +1423,12 @@ impl<D: DeviceClient> RunningEngine<D> {
                     Err(e) => owl_shared::log_debug!("prompt-dump", "落盘失败 {e}"),
                 }
             }
-            self.boot.tok.encode(&wrapped)
+            // **73k prompt 前缀复用**（2026-11-26）：GUI agent 每轮重发全量
+            // 历史，公共前缀通常 >69k；只 encode 新增后缀。debug 档全量对拍。
+            self.boot
+                .tok
+                .try_encode_prefix_cached(&wrapped, self.boot.probes.debug)
+                .map_err(|e| SubmitError::Engine(ModelError::Msg(format!("tokenize: {e}"))))?
         };
         // **会话身份 = 内容身份**（原始算法 §32；2026-11-16）：
         // - 显式 `session` 键 = **粘性提示**（保留兼容；客户端声明它是哪条对话）；
@@ -1454,34 +1459,12 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 边界**强制切块**才能拍出 GDN 态（见 `prefill_step_chunk_msg` 的
         // `hard_snaps`）。旧图的锚点键是内容身份，前缀命中时不会重拍。
         // 2026-11-16 键退休 = **恒开**（门 = 消费者存在）。
-        let mut evict_snaps: Vec<usize> = if self.boot.cfg.knobs.image_evict
-            && self.boot.cfg.knobs.prefix_cache
-            && self.dev.pool.geom.paged
-            && self.dev.pool.snap_capacity() > 0
-        {
-            crate::img_evict::evict_snap_points(
-                &img_spans,
-                prompt_ids.len(),
-                self.dev.pool.geom.page,
-            )
-        } else {
-            Vec::new()
-        };
-        // **尾块守护页**：小尾块规则会跳过消息边界切块，导致 prompt_end 前
-        // 一页的 Tail 快照实际没拍；下一次 assistant→user append 会重写最后
-        // 一个整块，复用面从 99% 跌到 1 块。把它放进 hard_snaps 强制切一刀。
-        if self.boot.cfg.knobs.prefix_cache
-            && self.dev.pool.geom.paged
-            && self.dev.pool.snap_capacity() > 0
-        {
-            let page = self.dev.pool.geom.page.max(1);
-            let prompt_end = prompt_ids.len() / page * page;
-            if prompt_end > page {
-                evict_snaps.push(prompt_end - page);
-                evict_snaps.sort_unstable();
-                evict_snaps.dedup();
-            }
-        }
+        // **合并 prelude+image**（2026-11-26 实测）：旧逻辑把新图起点
+        // （prelude 后）作为 hard_snap，强切出 64 tok 小 chunk；小 chunk 的
+        // host 固定税 ~137ms 是 TTFT 大头。去掉后 append 只切 960+24 两块。
+        // 删除识别/leave-gap 仍走 `img_spans`；10 轮滑窗连续删图 cache 98.7%+，
+        // 页边界快照已足够（删除时回退前一页快照，代价 <1 个 chunk）。
+        let evict_snaps: Vec<usize> = Vec::new();
         // 准入地板(S3b §23.5 / A7-bis 接线 2026-10-19):
         //
         // 非 Strict 地板 = "允许选择层按需物化" ⇒ **必须有执行面**才收:
@@ -1735,10 +1718,8 @@ impl<D: DeviceClient> RunningEngine<D> {
             let prompt_end = prompt_ids.len() / page * page;
             if prompt_end > 0 {
                 candidates.push(prompt_end);
-                // **尾块守护页**：下一次 append 可能改写最后一个整块的模板尾
-                // （assistant→user 的结束标记），只有 prompt_end 一张快照时
-                // `reuse_face` 会退到 1 块。保留前一页边界，确保 100 字符级
-                // append 仍能从前一页恢复。
+                // 布局候选：前一页若在预填充时拍过快照，一并纳入映射；
+                // 预填充是否拍由 scheduler 的页对齐/有界小尾巴决定。
                 if prompt_end > page {
                     candidates.push(prompt_end - page);
                 }
@@ -4625,6 +4606,17 @@ impl<D: DeviceClient> RunningEngine<D> {
         // store 已出账的死文件在这里统一 unlink（尤其在 submit/schedule 里
         // 经 `drop_snap_asset_for_admit` 登记、但当时不能做 I/O 的路径）。
         self.disk.flush_unlinks().await;
+        // **DFlash2 草稿 KV 延迟 encode**（2026-11-26）：首 token 的 Token
+        // 事件已在上一拍返回；本拍调度前补跑。空队列是零开销 no-op。
+        let t_dflash = std::time::Instant::now();
+        self.dev.drain_pending_dflash().await?;
+        if let Some(p) = self.peer.as_mut() {
+            p.drain_pending_dflash().await?;
+        }
+        let d_dflash = t_dflash.elapsed();
+        if !d_dflash.is_zero() {
+            crate::exec::mrec("dflash.drain", d_dflash);
+        }
         // E5-M2:spec 轮多 token 事件队列优先排空(schedule 前 —— 事件序
         // 不可与下一轮调度交织)
         if let Some(ev) = self.turns.pending_events.pop_front() {

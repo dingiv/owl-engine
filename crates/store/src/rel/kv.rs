@@ -280,26 +280,71 @@ impl Rel {
         page: usize,
     ) -> (usize, usize) {
         let mut m = hit.matched_blocks;
-        let tail = m;
+        // **载体在场校验**（2026-11-26 盘层幽灵防复发）：内容树命中不代表
+        // 内容还在。账说 Host 但宿主表没有（旧盘池跨重启的典型幽灵）⇒
+        // 后面 `plan_onload` 会以 `块 … 不在宿主层` 把整个 turn 杀掉。
+        // 这里逐块向后截断到最后一个“真的能取到”的边界：Device/Host/Disk
+        // 任一在场即可；缺失就当 cache miss，让调度从该边界重算。
+        // O(m) 哈希查表，命中面通常全在场（第一轮就 break）。
+        let matched_raw = m;
+        // 从尾向头找**第一个缺失载体**；命中面全在场时 cut=None，m 不变。
+        // 缺失点 idx ⇒ 只能复用 [0, idx)，idx 及其后全部重算。
+        let mut scan = m;
+        let mut cut = None;
+        while scan > 0 {
+            let idx = scan - 1;
+            let h = hit.hashes[idx];
+            // 设备槽已绑 = 内容在池（最热路径，零查表）。
+            // 非设备格必须真的在 Host 或 Disk：账说 Host 但宿主表没有，
+            // 就是旧盘池跨重启留下的幽灵；这里截掉，按 cache miss 重算。
+            let present = hit.slots[idx].is_some()
+                || self.host_contains(h)
+                || self.kv_disk_contains(h);
+            if !present {
+                cut = Some(idx);
+                break;
+            }
+            scan -= 1;
+        }
+        if let Some(cut) = cut {
+            m = cut;
+            owl_shared::log_warn!(
+                "store",
+                "前缀复用载体缺失:命中 {matched_raw} 块，截到 {m} 块（第 {cut} 块载体不在 Device/Host/Disk 任一实层；按 cache miss 重算）"
+            );
+        }
+        let tail = matched_raw;
         if m > 0 && m.saturating_mul(page) == prompt_len {
             m -= 1; // 完全对齐保留末块重算（非空 prefill）
         }
-        if m > 0 && m == tail && recall.snap_tier.is_some() {
+        if m > 0
+            && m == tail
+            && recall.snap_tier.is_some()
+            && self.snap_carrier_present(SnapKey::at_boundary(hit.hashes[m - 1]))
+        {
             let dev = hit.slots[..m].iter().filter(|s| s.is_some()).count();
             return (m, dev);
         }
         while m > 0 {
-            if self
-                .state
-                .locate(SnapKey::at_boundary(hit.hashes[m - 1]))
-                .is_some()
-            {
+            if self.snap_carrier_present(SnapKey::at_boundary(hit.hashes[m - 1])) {
                 break;
             }
-            m -= 1; // 无快照的边界不可复用（GDN 态对不上）
+            m -= 1; // 无快照/快照载体缺失的边界不可复用（GDN 态对不上）
         }
         let dev = hit.slots[..m].iter().filter(|s| s.is_some()).count();
         (m, dev)
+    }
+
+    /// 快照边界是否**真的可取**（内容在 Device/Host/Disk 实层）。
+    /// `state.locate` 只是账；旧盘池跨重启会留下“账说 Host/Disk、内容已不在”
+    /// 的幽灵快照，后续 `snap_ensure_resident` 会响亮失败。
+    fn snap_carrier_present(&self, key: SnapKey) -> bool {
+        match self.state.locate(key) {
+            Some(Tier::Gpu) => true,
+            Some(Tier::Host) => self.snap_host_contains(key),
+            Some(Tier::Disk) => self.snap_disk_contains(key),
+            None => false,
+        }
     }
 
     /// **按 token 命中查询**(engine L1 的第一跳):逐块内容匹配,回块链 + 绑定。

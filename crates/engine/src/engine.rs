@@ -49,9 +49,11 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// **prefill 尾块合并**（tokens；0 = 不合并）。
 ///
 /// 2026-11-16：`[runtime] prefill_tail_merge` 键已删 —— 合并与否取决于
-/// **prefill 的激活工作区预算**（2048+512 = 2560 会贴 OOM 边，全档实测都是 0），
-/// 那是引擎自己的账。等工作区预算可查询后改成自算（roadmap 3.4）。
-pub const PREFILL_TAIL_MERGE: usize = 0;
+/// **prefill 的激活工作区预算**（2048+512 = 2560 会贴 OOM 边）。
+/// 2026-11-26：1024 块档（3080 现役）启用 128，让 1036/1068 这类
+/// “整块 + 十几 token”并成一块，省掉尾块固定税；2048 档仍由
+/// `scheduler::prefill_tail_merge_for` 门回 0，不做未复测的越界。
+pub const PREFILL_TAIL_MERGE: usize = 128;
 
 /// **生成相位页边界快照的页步长**（1 = 每个页边界一拍）。
 ///

@@ -52,10 +52,14 @@ pub(crate) async fn chat(
     request_dump_dir: Option<&std::path::Path>,
     // 单图像素上限（视觉预处理封顶；0 = 内置 4096² = 不缩）
     vision_max_pixels: usize,
+    // 自动把 tool-result 截图标成可删（`[vision] image_evict` 开启时）
+    vision_image_evict: bool,
 ) -> std::io::Result<()> {
+    let t_handler = std::time::Instant::now();
     if let Some(dir) = request_dump_dir {
         dump_request(dir, body);
     }
+    let t_parse = std::time::Instant::now();
     let mut req: ChatRequest = match serde_json::from_slice::<ChatRequest>(body) {
         Ok(r) => r,
         Err(e) => return http::respond_json(w, 400, &error_json(format!("请求体非法: {e}"))).await,
@@ -67,6 +71,7 @@ pub(crate) async fn chat(
     {
         return http::respond_json(w, 400, &error_json(e)).await;
     }
+    let d_parse = t_parse.elapsed();
     // 图片删除的文本边界规范化(渲染前;plain string / 单 text 数组零变化)。
     let _ = req.normalize_multipart_text();
     for wmsg in req.warnings() {
@@ -109,6 +114,7 @@ pub(crate) async fn chat(
     // 也不再需要"闸之后才取 permit"的次序纪律（合并批档 SSE 语义不变）。
     let session = req.session.as_deref().map(session_id);
     // 渲染:唯一权威 = 快照模板(§4.3 R2);模板拒(如 system 含图像)= 400
+    let t_render = std::time::Instant::now();
     let mut prompt = match tpl.render(RenderArgs {
         messages: &req.messages,
         tools: req.tools.as_deref(),
@@ -118,18 +124,27 @@ pub(crate) async fn chat(
         Ok(p) => p,
         Err(e) => return http::respond_json(w, 400, &error_json(e.to_string())).await,
     };
+    let d_render = t_render.elapsed();
+    // 删图后的 tool 截图文本：模板 `|trim` 会剪掉末段换行，渲染后补回，
+    // 否则引擎的连续删图识别会在图片之前分叉（见函数注释）。
+    prompt = ChatRequest::restore_removed_tool_image_newlines(&prompt, &req.messages);
     // 图像:预处理(与模板顺序一致)+ **占位 token 展开**:
     // 模板对每张图只发一个 `<|image_pad|>`;视觉塔要求 `grid_h*grid_w/4` 个。
-    let images = match req.images(vision_max_pixels) {
+    let t_images = std::time::Instant::now();
+    let images = match req.images(vision_max_pixels, vision_image_evict) {
         Ok(v) => v,
         Err(e) => return http::respond_json(w, 400, &error_json(e)).await,
     };
+    let d_image_pre = t_images.elapsed();
+    let t_expand = std::time::Instant::now();
     if !images.is_empty() {
         prompt = match expand_image_pads(&prompt, &images) {
             Ok(p) => p,
             Err(e) => return http::respond_json(w, 400, &error_json(e)).await,
         };
     }
+    let d_expand = t_expand.elapsed();
+    let d_images = t_images.elapsed();
     let (sink_tx, mut sink_rx) = mpsc::channel::<StreamEvent>(SINK_CAPACITY);
     // 请求级图像事实（日志/诊断；图像 token = 视觉占位展开量的真源）。
     let image_count = images.len();
@@ -194,6 +209,7 @@ pub(crate) async fn chat(
         dense_floor: None,
         images,
     };
+    let t_submit = std::time::Instant::now();
     if tx
         .chat(session, prompt, max_new, chat_opts, sink_tx)
         .await
@@ -201,6 +217,7 @@ pub(crate) async fn chat(
     {
         return http::respond_json(w, 503, &error_json("引擎退役")).await;
     }
+    let d_submit = t_submit.elapsed();
 
     // 首笔:受理确认 / 提交拒绝(预算越界等,submit 边界落地)
     let mut usage = Usage::default();
@@ -227,10 +244,17 @@ pub(crate) async fn chat(
             }
             owl_shared::log_info!(
                 "chat",
-                "受理 session {session:#x} turn {turn}(stream={};tools={};images={image_count}/tokens={image_tokens}/evict={evict_images};think={};prompt={prompt_tokens};cached={cached_tokens};max_new={max_new})",
+                "受理 session {session:#x} turn {turn}(stream={};tools={};images={image_count}/tokens={image_tokens}/evict={evict_images};think={};prompt={prompt_tokens};cached={cached_tokens};max_new={max_new};handler={}ms; parse={:?} render={:?} images={:?}(pre={:?} expand={:?}) submit={:?})",
                 mode == ReplyMode::Stream,
                 req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
                 thinking,
+                t_handler.elapsed().as_millis(),
+                d_parse,
+                d_render,
+                d_images,
+                d_image_pre,
+                d_expand,
+                d_submit,
             );
             Some((session, turn))
         }
@@ -1554,6 +1578,45 @@ mod multipart_text_tests {
         assert_eq!(r.normalize_multipart_text(), 2);
         assert_eq!(r.messages[0]["content"][0]["text"], "before\n");
         assert_eq!(r.messages[0]["content"][1]["text"], "after\n");
+    }
+
+    /// 删图后的 tool 截图文本只剩单个 text part：仍要补回换行，否则
+    /// 渲染结果比上一轮少一个 `\n`，引擎在删点之前就分叉。
+    #[test]
+    fn removed_tool_image_text_keeps_newline() {
+        let mut r = req(json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Attached image(s) from tool result: screenshot 1"}
+            ]}
+        ]));
+        assert_eq!(r.normalize_multipart_text(), 1);
+        assert_eq!(
+            r.messages[0]["content"][0]["text"],
+            "Attached image(s) from tool result: screenshot 1\n"
+        );
+        assert_eq!(r.normalize_multipart_text(), 0, "幂等");
+    }
+
+    /// 删图后模板 `|trim` 剪掉的分隔换行必须在渲染后补回；普通文本不碰。
+    #[test]
+    fn removed_tool_image_prompt_newline_is_restored() {
+        let messages = json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Attached image(s) from tool result: screenshot 1\n"}
+            ]},
+            {"role": "user", "content": "ordinary"}
+        ]);
+        let prompt = "A\nAttached image(s) from tool result: screenshot 1\nuser\nB";
+        let out = ChatRequest::restore_removed_tool_image_newlines(prompt, messages.as_array().unwrap());
+        assert_eq!(
+            out,
+            "A\nAttached image(s) from tool result: screenshot 1\n\nuser\nB"
+        );
+        // 已补过 ⇒ 幂等
+        assert_eq!(
+            ChatRequest::restore_removed_tool_image_newlines(&out, messages.as_array().unwrap()),
+            out
+        );
     }
 
     /// 纯文本多段 content 的规范化是确定性的:同输入两次渲染结果一致。

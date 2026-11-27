@@ -241,13 +241,23 @@ impl ChatRequest {
             let Some(arr) = m.get_mut("content").and_then(Value::as_array_mut) else {
                 continue;
             };
-            if arr.len() < 2 {
-                continue;
-            }
             let has_image = arr.iter().any(is_image_part);
             let text_parts = arr.iter().filter(|p| is_text_part(p)).count();
-            // 无图且只有一段 text = 纯文本数组,不动;其余(带图 / 多 text)规范化。
-            if !has_image && text_parts < 2 {
+            // **删图后的 tool 截图文本仍要保留边界换行**（2026-11-26）：
+            // 带图时 arr.len()≥2，本函数给 text 补 `\n`；下一轮客户端删掉
+            // image part 后数组只剩一段 text，旧条件 `!has_image && text_parts<2`
+            // 会跳过 ⇒ 渲染结果少一个 `\n`，引擎在**删点之前**就看到分叉，
+            // 连续第二次删图识别失败（实测 turn6 cached 71008→57344）。
+            // 只对 tool 截图标记文本放行，普通单 text 数组行为不变。
+            let tool_image_text = arr.iter().any(|p| {
+                is_text_part(p)
+                    && p.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("Attached image(s) from tool result"))
+            });
+            // 无图且只有一段普通 text = 纯文本数组,不动;其余(带图 / 多 text /
+            // 删图后的 tool 截图文本)规范化。
+            if !has_image && text_parts < 2 && !tool_image_text {
                 continue;
             }
             for part in arr.iter_mut() {
@@ -279,6 +289,69 @@ impl ChatRequest {
         changed
     }
 
+    /// **删图后的 tool 截图文本：把模板 `|trim` 剪掉的分隔换行补回渲染结果**
+    /// （2026-11-26）。
+    ///
+    /// 为什么不在 `normalize_multipart_text` 里做：客户端删掉 image part 后，
+    /// 该 content 只剩最后一个 text part，模板对最后一段做 `|trim`，即使
+    /// 请求侧补了 `\n` 也会被剪掉。这里只在**渲染后**、且该消息确实不再带图
+    /// 且文本含 tool 截图标记时，把 `text\n` 扩成 `text\n\n`；普通文本
+    /// 不碰。目标 = 与上一轮“text + image part”渲染出的消息分隔逐 token 一致，
+    /// 让引擎的删点识别不在图片之前分叉。
+    pub(crate) fn restore_removed_tool_image_newlines(
+        prompt: &str,
+        messages: &[Value],
+    ) -> String {
+        const MARKER: &str = "Attached image(s) from tool result";
+        let mut out = prompt.to_string();
+        for m in messages {
+            if m.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let Some(arr) = m.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            if arr.iter().any(is_image_part) {
+                continue;
+            }
+            for p in arr.iter().filter(|p| is_text_part(p)) {
+                let Some(t) = p.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !t.contains(MARKER) {
+                    continue;
+                }
+                // 请求侧 normalization 可能已给该 text 尾部补过 `\n`；
+                // 渲染结果里模板 `|trim` 又剪掉了它。按去尾空白后的正文
+                // 定位，避免 `find(text + "\n")` 变成找两个换行。
+                let body = t.trim_end();
+                if let Some(pos) = out.find(body) {
+                    let after = &out[pos + body.len()..];
+                    if after.starts_with("\n\n") || after.starts_with("\r\n\r\n") {
+                        continue;
+                    }
+                    if after.starts_with('\n') {
+                        out.insert(pos + body.len(), '\n');
+                    } else if after.starts_with("\r\n") {
+                        out.insert_str(pos + body.len(), "\r\n");
+                    } else if after.starts_with("<|im_end") {
+                        // 模板把 text 尾部 `\n` 剪掉后直接接 `<|im_end|>`；
+                        // 旧轮“text + image”形态里这个 `\n` 在 image 之前。
+                        // 在特殊结束标记前补回，渲染 token 流才与旧前缀一致。
+                        out.insert(pos + body.len(), '\n');
+                    } else {
+                        owl_shared::log_debug!(
+                            "chat",
+                            "removed-tool-newline 未补: body={body:?} after={:?}",
+                            after.get(..8)
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// 采样覆写(AGT-06;`None`/空 = 请求未表达采样意图)
     pub fn sampler_override(&self) -> Option<TurnSampler> {
         let s = TurnSampler {
@@ -303,12 +376,27 @@ impl ChatRequest {
     /// 的 `owl_evict: true` = 「这张图将来可能从历史里被删」。引擎**不自作
     /// 主张**:只有打了标 + `[vision] image_evict = true` 才补页对齐 pad 并
     /// 进删除候选;没打标 = 零行为差异。
-    pub fn images(&self, max_pixels: usize) -> Result<Vec<owl_engine::TurnImage>, String> {
+    pub fn images(
+        &self,
+        max_pixels: usize,
+        auto_mark_tool_images: bool,
+    ) -> Result<Vec<owl_engine::TurnImage>, String> {
         let mut out = Vec::new();
         for (i, m) in self.messages.iter().enumerate() {
             let Some(arr) = m.get("content").and_then(|c| c.as_array()) else {
                 continue;
             };
+            // GUI Agent 的 tool 截图：前端常常不带 `owl_evict`，但下一轮会
+            // 丢掉最旧一张。开启 `[vision] image_evict` 时，服务端按
+            // “Attached image(s) from tool result” 文本自动标可删；
+            // 普通用户上传图不带这行文本，行为不变。
+            let auto_mark = auto_mark_tool_images
+                && arr.iter().any(|p| {
+                    p.get("type").and_then(|t| t.as_str()) == Some("text")
+                        && p.get("text")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| t.contains("Attached image(s) from tool result"))
+                });
             for (j, part) in arr.iter().enumerate() {
                 let is_image = part.get("type").and_then(|t| t.as_str()) == Some("image_url")
                     || part.get("image_url").is_some();
@@ -325,7 +413,7 @@ impl ChatRequest {
                 let image = crate::vision_processor::from_data_url(url, max_pixels)
                     .map_err(|e| format!("messages[{i}].content[{j}] 图像预处理失败: {e}"))?;
                 let evict = match part.get("owl_evict") {
-                    None | Some(Value::Null) => false,
+                    None | Some(Value::Null) => auto_mark,
                     Some(Value::Bool(b)) => *b,
                     Some(other) => {
                         return Err(format!(

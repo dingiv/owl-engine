@@ -524,7 +524,7 @@ pub(crate) fn break_even_text(line: Option<f32>) -> String {
 /// E5-M5 spec 分相探针(owl-metrics 直用 API:release 恒开,热路径每轮
 /// ~8 条环形推入 ≈ µs 级;/debug/metrics 查询。宏是 debug-only,装载域
 /// 「直用 API」双轨纪律的 server 侧复刻)
-fn mrec(tag: &str, dur: std::time::Duration) {
+pub(crate) fn mrec(tag: &str, dur: std::time::Duration) {
     owl_shared::metrics::with_metrics_store(|s| {
         s.timer_record_tag(tag, dur, file!(), line!());
     });

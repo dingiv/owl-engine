@@ -838,6 +838,7 @@ pub fn block_tags_pos(
 ///   前缀命中时 prefill 不会跨过那些 offset ⇒ 同键 Touch，不占新槽；
 /// - 设备/宿主/盘的快照预算仍由 `admit_snap`（`snap_device_slots`/`snap_session_cap`/
 ///   `SnapRole`）兜底 —— 满了就跳过，不会静默错值。
+#[allow(dead_code)] // 生产已改用页边界快照；保留纯函数给删除回退测试/未来锚点
 pub fn evict_snap_points(spans: &[ImgSpan], prompt_len: usize, page: usize) -> Vec<usize> {
     if page == 0 || spans.is_empty() || prompt_len <= page {
         return Vec::new();
@@ -912,29 +913,62 @@ pub fn restore_trimmed_prefix(
     };
     for sp in spans.iter().filter(|sp| sp.evict) {
         let ta = sp.text_start;
-        if ta <= c || ta - c > MAX_TRIM || ta > old_text.len() {
+        let tb = sp.text_end;
+        if ta <= c || ta > old_text.len() || tb > old_text.len() {
             continue;
         }
-        if !old_text[c..ta].iter().all(|&t| is_ws(t)) {
-            continue;
-        }
-        let k = ta - c;
-        // 单删这一段 / 全删：跳过空白后的下一个 token 必须与旧幸存序列一致。
-        let single_match = sp.text_end <= old_text.len()
-            && old_text[sp.text_end..]
+        // ① 紧邻删点的旧路：删点前全空白，且跳过图片后的首 token 对齐。
+        if ta - c <= MAX_TRIM && old_text[c..ta].iter().all(|&t| is_ws(t)) {
+            let k = ta - c;
+            let single_match = old_text[tb..]
                 .first()
                 .zip(input.get(c))
                 .is_some_and(|(a, b)| a == b);
-        let all_match = all_deleted
-            .as_ref()
-            .and_then(|p| p.get(c + k).zip(input.get(c)))
-            .is_some_and(|(a, b)| a == b);
-        if !single_match && !all_match {
-            continue;
+            let all_match = all_deleted
+                .as_ref()
+                .and_then(|p| p.get(c + k).zip(input.get(c)))
+                .is_some_and(|(a, b)| a == b);
+            if single_match || all_match {
+                let inserted: Vec<u32> = old_text[c..ta].to_vec();
+                input.splice(c..c, inserted.iter().copied());
+                return Some(k);
+            }
         }
-        let inserted: Vec<u32> = old_text[c..ta].to_vec();
-        input.splice(c..c, inserted.iter().copied());
-        return Some(k);
+        // ② 广义 trim 对齐（2026-11-26）：缺口可以在删点之前的长文本里，
+        //    不要求紧邻图片。允许删点前剪掉 k 个空白、删点后剪掉 m 个
+        //    空白；其余前缀/后缀必须逐 token 一致。k/m <= MAX_TRIM。
+        for k in 0..=MAX_TRIM.min(ta - c) {
+            if k > 0 && !is_ws(old_text[c + k - 1]) {
+                break;
+            }
+            let old_mid = &old_text[c + k..ta];
+            let input_mid_end = c + old_mid.len();
+            if input_mid_end > input.len() {
+                continue;
+            }
+            if old_mid != &input[c..input_mid_end] {
+                continue;
+            }
+            for m in 0..=MAX_TRIM.min(old_text.len() - tb) {
+                if m > 0 && !is_ws(old_text[tb + m - 1]) {
+                    break;
+                }
+                let old_suffix = &old_text[tb + m..];
+                let new_suffix = &input[input_mid_end..];
+                let n = old_suffix.len().min(new_suffix.len());
+                if old_suffix[..n] != new_suffix[..n] {
+                    continue;
+                }
+                let mut inserted: Vec<u32> = old_text[c..c + k].to_vec();
+                inserted.extend_from_slice(&old_text[tb..tb + m]);
+                if inserted.is_empty() {
+                    continue;
+                }
+                let k2 = inserted.len();
+                input.splice(c..c, inserted.iter().copied());
+                return Some(k2);
+            }
+        }
     }
     None
 }
@@ -1671,6 +1705,47 @@ mod tests {
             Some(1)
         );
         assert_eq!(raw, [10, 11, 12, ws, 30, 31], "空白插回删点之前");
+        // ①b 图片前后都被模板剪掉（客户端删图后只剩单个 text part）：
+        //     前空白 + 后空白一起补回，且旧后缀与新 input 前缀一致。
+        let mut old2: Vec<u32> = text.to_vec();
+        old2.push(ws);
+        old2.extend_from_slice(&img);
+        old2.push(ws);
+        old2.extend_from_slice(&tail);
+        let span2 = ImgSpan {
+            text_start: 4,
+            text_end: 8,
+            start: 4,
+            end: 8,
+            ..span
+        };
+        let mut raw2 = text.to_vec();
+        raw2.extend_from_slice(&tail);
+        assert_eq!(
+            restore_trimmed_prefix(&old2, &mut raw2, &[span2], is_ws),
+            Some(2)
+        );
+        assert_eq!(raw2, [10, 11, 12, ws, ws, 30, 31], "前后空白都插回");
+        // ①c 缺口不在删点紧邻处：旧消息 text 尾部被 trim 掉，图片在
+        //     一段普通文本之后。广义对齐仍应补回这 1 个空白。
+        let mut old3: Vec<u32> = vec![10, 11, ws, 40, 41];
+        let ta3 = old3.len();
+        old3.extend_from_slice(&img);
+        old3.extend_from_slice(&tail);
+        let span3 = ImgSpan {
+            text_start: ta3,
+            text_end: ta3 + img.len(),
+            start: ta3,
+            end: ta3 + img.len(),
+            ..span
+        };
+        let mut raw3: Vec<u32> = vec![10, 11, 40, 41];
+        raw3.extend_from_slice(&tail);
+        assert_eq!(
+            restore_trimmed_prefix(&old3, &mut raw3, &[span3], is_ws),
+            Some(1)
+        );
+        assert_eq!(raw3, [10, 11, ws, 40, 41, 30, 31], "非紧邻删点的空白也补回");
         // ② 内容 token 改了（不是纯空白）⇒ 不插
         let mut edited = [10u32, 11, 99].to_vec();
         edited.extend_from_slice(&tail);

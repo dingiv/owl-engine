@@ -375,6 +375,10 @@ pub struct ServerConfig {
     pub request_dump_dir: Option<PathBuf>,
     /// 单图像素上限（视觉预处理封顶；0 = 内置 4096²=不缩）
     pub vision_max_pixels: usize,
+    /// 图像前缀无感删除（与 `[vision] image_evict` 同源）。开启时，服务端会
+    /// 把带“Attached image(s) from tool result”文本的 tool 截图自动标成可删，
+    /// 不要求前端逐图发 `owl_evict`。普通用户上传图不受影响。
+    pub vision_image_evict: bool,
     /// 模型路径(`[model] path`;目录或 .gguf 单文件;构造期回退 workspace 缺省)
     pub model_dir: PathBuf,
     /// 模型格式(`[model] format`;装载器分档的唯一判据)
@@ -505,6 +509,7 @@ impl ServerConfig {
                 (!p.is_empty()).then(|| PathBuf::from(p))
             },
             vision_max_pixels: cfg.vision.max_pixels,
+            vision_image_evict: cfg.vision.image_evict,
             model_dir,
             model_format: cfg.model.format,
             model_name: cfg.model.name.clone().unwrap_or_else(|| {

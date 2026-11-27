@@ -1,7 +1,7 @@
 //! 调度三相位执行(begin/prefill/decode)+ 采样收口 + GDN 画像
 use super::prefill_chunk::ChunkHost;
 use super::*;
-use owl_iface::contract::ModelError;
+use owl_iface::contract::{ModelError, Shape};
 use owl_models::module::Module; // 合批 eager:整模 `forward`
 use owl_models::ops::PlanNode; // ⚙ diag:池叶 → 块 id(写者足迹取证)
 
@@ -26,8 +26,10 @@ async fn prepare_vlm_rank<D: DeviceClient>(
     ids: &[u32],
     images: &[crate::turn::TurnImage],
     positions: &[[i32; 3]],
+    cached_start: usize,
     dbg: bool,
 ) -> Result<crate::vlm::VlmPrepared> {
+    let t_total = std::time::Instant::now();
     let vlm = dev
         .boot
         .vlm
@@ -35,15 +37,146 @@ async fn prepare_vlm_rank<D: DeviceClient>(
         .ok_or_else(|| ModelError::Msg("prefill: 图像输入但本 rank 无视觉塔".into()))?;
     let grids: Vec<owl_models::layers::vision::GridThw> =
         images.iter().map(|i| i.image.grid).collect();
-    let t_host = std::time::Instant::now();
-    let ins = vlm.inputs_with_positions(
-        ids,
-        &grids,
-        &[],
-        owl_models::contract::Dtype::F16,
-        positions,
-    )?;
-    let vlm_host_ms = t_host.elapsed().as_secs_f32() * 1e3;
+    // `inputs_with_positions` 只依赖 ids/grids/positions，与塔权重无关；
+    // 放到阻塞线程与塔的 GPU 求值重叠。70k 时这份 host 表 ~14ms，旧实现
+    // 串行在塔前，白占 TTFT。
+    let host_handle = {
+        let vlm_host = vlm.clone();
+        let ids_host = ids.to_vec();
+        let grids_host = grids.clone();
+        let positions_host = positions.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let t = std::time::Instant::now();
+            let r = vlm_host.inputs_with_positions(
+                &ids_host,
+                &grids_host,
+                &[],
+                owl_models::contract::Dtype::F16,
+                &positions_host,
+            );
+            (r, t.elapsed())
+        })
+    };
+    // 逐图取缓存 / 只对未命中图跑塔。缓存键 = 像素内容 + grid;同图重复出现
+    // 在第二轮循环里会自然命中刚插入的条目。
+    let merge = vlm.cfg().vision.merge;
+    let hidden = vlm.hidden();
+    // **只拼新图**（2026-11-26）：prefix 已覆盖的图片不再每轮 scatter。
+    // 组合张量仍保持全图总行数（`vlm_idx` 的绝对行号不变），但已缓存的
+    // 图段留零、不发射；只有跨过 `cached_start` 的图段需要重拼。
+    let image_runs = {
+        let tok = vlm.cfg().image_token;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < ids.len() {
+            if ids[i] != tok {
+                i += 1;
+                continue;
+            }
+            let st = i;
+            while i < ids.len() && ids[i] == tok {
+                i += 1;
+            }
+            runs.push((st, i));
+        }
+        runs
+    };
+    // 本 turn 真正需要注入的**行区间**（不是整张图）：prefix 命中面只覆盖
+    // 图像尾部若干 token 时，旧实现仍把整张图拼进 merged（70k 实测两张图
+    // 1704 行 → zeros+scatter 120ms）。这里按 `[cached_start, prompt_end)`
+    // 与图像 run 的交集截取；未命中的图整张跳过。
+    let mut needed: Vec<Option<(usize, usize)>> = vec![None; images.len()];
+    if image_runs.len() == images.len() {
+        for (i, (st, end)) in image_runs.iter().enumerate() {
+            let lo = (*st).max(cached_start);
+            let hi = (*end).min(ids.len());
+            needed[i] = Some(if lo < hi { (lo - *st, hi - lo) } else { (0, 0) });
+        }
+    }
+    let mut leaves: Vec<(
+        owl_models::TensorOps,
+        owl_iface::contract::Bytes,
+        usize,
+        usize,
+        usize,
+    )> = Vec::with_capacity(images.len());
+    let mut tower_ms = 0f32;
+    let (hit0, miss0) = (cache.hits, cache.misses);
+    for img in images {
+        let rows = crate::vlm::merged_rows(img.image.grid, merge)?;
+        let key = crate::vlm::VlmImageKey::of(&img.image);
+        let (leaf, block) = if let Some((leaf, block, cached_rows)) = cache.get(key) {
+            if cached_rows != rows {
+                return Err(ModelError::Msg(format!(
+                    "VLM 缓存行数失配:key={key:?} cached={cached_rows} now={rows}"
+                )));
+            }
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("vlm.cache.hit", 1, file!(), line!());
+            });
+            (leaf, block)
+        } else {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("vlm.cache.miss", 1, file!(), line!());
+            });
+            let t_tower = std::time::Instant::now();
+            let tb = vlm.tower_inputs(
+                &[img.image.grid],
+                &img.image.pixel_values,
+                owl_models::contract::Dtype::F16,
+            )?;
+            let m = vlm.tower_forward(&tb);
+            let want = [rows, hidden];
+            if m.shape() != want {
+                return Err(ModelError::Msg(format!(
+                    "VLM 塔输出形状 {:?} ≠ {want:?}(单图 grid={:?})",
+                    m.shape(),
+                    img.image.grid
+                )));
+            }
+            let dtype = m.dtype();
+            let shape = m.shape().to_vec();
+            let (b, arena) = {
+                // 缓存块归 `Owner::Cache`,不随 turn 回收;塔中间块立即归还。
+                let env = dev.env();
+                let face = dev.graphs.session.face_mut();
+                let _scope = face.scoped_ctx(
+                    owl_iface::handle::Owner::Cache,
+                    owl_iface::handle::AssetClass::Unclassified,
+                );
+                owl_models::interpreters::eval_ops_scoped_env(
+                    m.step(),
+                    face,
+                    env,
+                    dev.boot.tp.as_ref(),
+                )
+                .await?
+            };
+            // 中间块只服务本次塔求值;根块进缓存。free 在作用域外也正确:
+            // owner 只影响分配记账,归还按块 id 结算。
+            dev.graphs.session.face_mut().free(&arena).await?;
+            tower_ms += t_tower.elapsed().as_secs_f32() * 1e3;
+            let leaf = owl_models::TensorOps::of_block(b.id, dtype, shape);
+            let block = b.clone();
+            if let Some(old) = cache.insert(key, rows, b, leaf.clone()) {
+                // 同键旧条目是异常调用;不静默泄漏。
+                dev.graphs.session.face_mut().free(&[old]).await?;
+            }
+            (leaf, block)
+        };
+        let (row_lo, row_n) = needed[leaves.len()].unwrap_or((0, rows));
+        let use_leaf = if row_n == 0 || row_n == rows {
+            leaf
+        } else {
+            leaf.slice_view(row_lo * hidden, vec![row_n, hidden])
+        };
+        leaves.push((use_leaf, block, rows, row_lo, row_n));
+    }
+    let (ins_res, host_elapsed) = host_handle
+        .await
+        .map_err(|e| ModelError::Msg(format!("VLM host 表任务失败: {e}")))?;
+    let ins = ins_res?;
+    let vlm_host_ms = host_elapsed.as_secs_f32() * 1e3;
     // **诊断(probes.debug)**:每 turn 的 VLM 位置面 —— 多图 × 前缀复用 × 删除的
     // 定位点(2026-10-24 尾查:2 次删除后 27B 出 `< 0.000…`)。
     // 打印 = 全 prompt 长度、视觉 token 数、delta、每段视觉占位游程与**前几个
@@ -91,93 +224,80 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             pos_img
         );
     }
-    // 逐图取缓存 / 只对未命中图跑塔。缓存键 = 像素内容 + grid;同图重复出现
-    // 在第二轮循环里会自然命中刚插入的条目。
-    let merge = vlm.cfg().vision.merge;
-    let hidden = vlm.hidden();
-    let mut leaves: Vec<(owl_models::TensorOps, usize)> = Vec::with_capacity(images.len());
-    let mut tower_ms = 0f32;
-    let (hit0, miss0) = (cache.hits, cache.misses);
-    for img in images {
-        let rows = crate::vlm::merged_rows(img.image.grid, merge)?;
-        let key = crate::vlm::VlmImageKey::of(&img.image);
-        let leaf = if let Some((leaf, cached_rows)) = cache.get(key) {
-            if cached_rows != rows {
-                return Err(ModelError::Msg(format!(
-                    "VLM 缓存行数失配:key={key:?} cached={cached_rows} now={rows}"
-                )));
+    // **紧凑组合**（2026-11-26）：只把未被 prefix 覆盖的图拼进 merged，
+    // 已缓存的图段不 zero/scatter；`merged_row_map` 把全局行号映射到紧凑行。
+    let total_rows: usize = leaves.iter().map(|(_, _, full, _, _)| *full).sum();
+    let mut row_map = vec![-1i32; total_rows];
+    let mut compact: Vec<(
+        owl_models::TensorOps,
+        owl_iface::contract::Bytes,
+        usize,
+        usize,
+    )> = Vec::new();
+    let mut full_off = 0usize;
+    let mut compact_off = 0usize;
+    for (leaf, block, full_rows, row_lo, row_n) in &leaves {
+        if *row_n == 0 {
+            full_off += *full_rows;
+            continue;
+        }
+        for r in 0..*row_n {
+            if let Some(slot) = row_map.get_mut(full_off + row_lo + r) {
+                *slot = (compact_off + r) as i32;
             }
-            owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("vlm.cache.hit", 1, file!(), line!());
-            });
-            leaf
-        } else {
-            owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("vlm.cache.miss", 1, file!(), line!());
-            });
-            let t_tower = std::time::Instant::now();
-            let tb = vlm.tower_inputs(
-                &[img.image.grid],
-                &img.image.pixel_values,
-                owl_models::contract::Dtype::F16,
-            )?;
-            let m = vlm.tower_forward(&tb);
-            let want = [rows, hidden];
-            if m.shape() != want {
-                return Err(ModelError::Msg(format!(
-                    "VLM 塔输出形状 {:?} ≠ {want:?}(单图 grid={:?})",
-                    m.shape(),
-                    img.image.grid
-                )));
-            }
-            let dtype = m.dtype();
-            let shape = m.shape().to_vec();
-            let (b, arena) = {
-                // 缓存块归 `Owner::Cache`,不随 turn 回收;塔中间块立即归还。
-                let env = dev.env();
-                let face = dev.graphs.session.face_mut();
-                let _scope = face.scoped_ctx(
-                    owl_iface::handle::Owner::Cache,
-                    owl_iface::handle::AssetClass::Unclassified,
-                );
-                owl_models::interpreters::eval_ops_scoped_env(
-                    m.step(),
-                    face,
-                    env,
-                    dev.boot.tp.as_ref(),
-                )
-                .await?
-            };
-            // 中间块只服务本次塔求值;根块进缓存。free 在作用域外也正确:
-            // owner 只影响分配记账,归还按块 id 结算。
-            dev.graphs.session.face_mut().free(&arena).await?;
-            tower_ms += t_tower.elapsed().as_secs_f32() * 1e3;
-            let leaf = owl_models::TensorOps::of_block(b.id, dtype, shape);
-            if let Some(old) = cache.insert(key, rows, b, leaf.clone()) {
-                // 同键旧条目是异常调用;不静默泄漏。
-                dev.graphs.session.face_mut().free(&[old]).await?;
-            }
-            leaf
-        };
-        leaves.push((leaf, rows));
+        }
+        compact.push((leaf.clone(), block.clone(), *row_lo, *row_n));
+        full_off += *full_rows;
+        compact_off += *row_n;
     }
     let t_cat = std::time::Instant::now();
-    let combined = crate::vlm::combine_merged(&leaves, hidden)?;
-    let dtype = combined.dtype();
-    let shape = combined.shape().to_vec();
-    let (b, arena) = {
-        // 组合块归当前 turn(执行上下文由 scheduler 设成 `Turn(id)`)。
-        let env = dev.env();
+    // **单图直通（2026-11-26）**：GUI agent 每轮只新增 1 张图；旧实现即使
+    // 只有一张也要 zeros+image_scatter 复制 `[rows,hidden]`，70k 实测
+    // merge_eval ≈120ms/rank。单图直接用 D2D copy 进 turn 域块（缓存块
+    // 不能借给 turn 跨 chunk 用 —— 下轮缓存出清会提前 free）。
+    let (combined, direct, merged_row_map) = if compact.is_empty() {
+        (None, None, None)
+    } else if compact.len() == 1 {
+        let (leaf, block, row_lo, rows) = &compact[0];
+        let want = [*rows, hidden];
+        if leaf.dtype() != Dtype::F16 || leaf.shape() != want {
+            return Err(ModelError::Msg(format!(
+                "VLM 单图直通:缓存块 dtype/shape {:?}/{:?} ≠ F16/{want:?}",
+                leaf.dtype(),
+                leaf.shape()
+            )));
+        }
+        let bytes = rows
+            .checked_mul(hidden)
+            .and_then(|n| n.checked_mul(Dtype::F16.size_bytes()))
+            .ok_or_else(|| ModelError::Msg("VLM 单图直通:字节数溢出".into()))?;
         let face = dev.graphs.session.face_mut();
-        owl_models::interpreters::eval_ops_scoped_env(
-            combined.step(),
-            face,
-            env,
-            dev.boot.tp.as_ref(),
-        )
-        .await?
+        let dst = face.alloc(Dtype::F16, bytes / 2, "vlm.merged.copy").await?;
+        let src_off = row_lo
+            .checked_mul(hidden)
+            .and_then(|n| n.checked_mul(Dtype::F16.size_bytes()))
+            .ok_or_else(|| ModelError::Msg("VLM 单图直通:源偏移溢出".into()))?;
+        face.copy_block_at(block, src_off, &dst, 0, bytes).await?;
+        let dst_leaf = owl_models::TensorOps::of_block(dst.id, Dtype::F16, want.to_vec());
+        let map = if compact_off == total_rows {
+            None
+        } else {
+            Some(row_map)
+        };
+        (None, Some((dst, dst_leaf)), map)
+    } else {
+        let combine_input: Vec<(owl_models::TensorOps, usize)> = compact
+            .iter()
+            .map(|(leaf, _, _, rows)| (leaf.clone(), *rows))
+            .collect();
+        let c = crate::vlm::combine_merged(&combine_input, hidden)?;
+        let map = if compact_off == total_rows {
+            None
+        } else {
+            Some(row_map)
+        };
+        (Some(c), None, map)
     };
-    let leaf = owl_models::TensorOps::of_block(b.id, dtype, shape);
     // 组合求值已完成 ⇒ 缓存块不再被本 turn 引用,可以安全 LRU 出清。
     let evicted = cache.evict_to_cap();
     if !evicted.is_empty() {
@@ -186,18 +306,6 @@ async fn prepare_vlm_rank<D: DeviceClient>(
         });
         dev.graphs.session.face_mut().free(&evicted).await?;
     }
-    // **每轮 VLM 成本分相**(2026-10-31 P3 立案):host 表 O(prompt) / 塔前向(仅新图) /
-    // merged 拼接。一行一个 turn,直接看主项(真实 agent 每轮 +1 张截图)。
-    owl_shared::log_info!(
-        "vlm-cost",
-        "images={} 新图={} | host={:.1}ms tower={:.1}ms combine={:.1}ms | prompt={} tok",
-        images.len(),
-        cache.misses - miss0,
-        vlm_host_ms,
-        tower_ms,
-        t_cat.elapsed().as_secs_f32() * 1e3,
-        ids.len()
-    );
     let _ = (hit0, miss0);
     if dbg {
         owl_shared::log_info!(
@@ -211,9 +319,95 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             cache.evictions
         );
     }
+    let t_merge_eval = std::time::Instant::now();
+    let merged = if let Some((block, leaf)) = direct {
+        Some((block, Vec::new(), leaf))
+    } else {
+        match combined {
+            Some(combined) => {
+                let dtype = combined.dtype();
+                let shape = combined.shape().to_vec();
+                let (b, arena) = {
+                    let env = dev.env();
+                    let face = dev.graphs.session.face_mut();
+                    owl_models::interpreters::eval_ops_scoped_env(
+                        combined.step(),
+                        face,
+                        env,
+                        dev.boot.tp.as_ref(),
+                    )
+                    .await?
+                };
+                let leaf = owl_models::TensorOps::of_block(b.id, dtype, shape);
+                Some((b, arena, leaf))
+            }
+            None => None,
+        }
+    };
+    owl_shared::log_info!(
+        "vlm-cost",
+        "images={} 新图={} | host={:.1}ms tower={:.1}ms combine={:.1}ms merge_eval={:.1}ms total={:.1}ms | prompt={} tok",
+        images.len(),
+        cache.misses - miss0,
+        vlm_host_ms,
+        tower_ms,
+        t_cat.elapsed().as_secs_f32() * 1e3,
+        t_merge_eval.elapsed().as_secs_f32() * 1e3,
+        t_total.elapsed().as_secs_f32() * 1e3,
+        ids.len()
+    );
     Ok(crate::vlm::VlmPrepared {
         ins,
-        merged: Some((b, arena, leaf)),
+        merged,
+        merged_row_map,
+    })
+}
+
+/// **把 peer rank 的 VLM 备料广播到本 rank**（2026-11-26）。
+///
+/// 视觉塔是**复制**的（无 TP），两 rank 的 merged 内容逐位一致；单线程
+/// `join2` 下 rank0 的 tower 是墙钟关键路径（实测 rank0 192ms / rank1 83ms）。
+/// 现在只让 peer 跑塔，dev 只 D2H→H2D 拷 merged；host 表用 peer 的 host
+/// 副本 clone（`VlmInputs` 的 TensorOps 只作占位，prefill 只读 host 副本）。
+async fn broadcast_vlm_from_peer<D: DeviceClient>(
+    dev: &mut crate::engine::RankDev<D>,
+    peer: &mut crate::engine::RankDev<D>,
+    peer_prep: &crate::vlm::VlmPrepared,
+) -> Result<crate::vlm::VlmPrepared> {
+    let ins = peer_prep.ins.clone();
+    let merged = if let Some((src, _arena, leaf)) = peer_prep.merged.as_ref() {
+        let dtype = leaf.dtype();
+        let shape = leaf.shape().to_vec();
+        let bytes = src
+            .len
+            .checked_mul(dtype.size_bytes())
+            .ok_or_else(|| ModelError::Msg("VLM peer merged 字节数溢出".into()))?;
+        let mut host = vec![0u8; bytes];
+        peer.graphs
+            .session
+            .face_mut()
+            .dtoh(src, &mut host)
+            .await?;
+        let dst = dev
+            .graphs
+            .session
+            .face_mut()
+            .htod(
+                dtype,
+                &Shape::from(shape.clone()),
+                &host,
+                "vlm.merged.peer",
+            )
+            .await?;
+        let dst_leaf = owl_models::TensorOps::of_block(dst.id, dtype, shape);
+        Some((dst, Vec::new(), dst_leaf))
+    } else {
+        None
+    };
+    Ok(crate::vlm::VlmPrepared {
+        ins,
+        merged,
+        merged_row_map: peer_prep.merged_row_map.clone(),
     })
 }
 
@@ -455,41 +649,52 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         };
         let t_vlm = std::time::Instant::now();
         if need_vlm {
-            let (ids, images, positions) = {
+            let (ids, images, positions, cached_start) = {
                 let act = self.turns.active()?;
                 (
                     act.prompt_ids.clone(),
                     act.images.clone(),
                     act.positions.clone(),
+                    act.cached_start,
                 )
             };
             // **TP2:两 rank 各备一份**(host 表同源;merged 各 rank 设备块)。
             // 缓存同样每 rank 一份:塔无 AR,但块 id/设备面各归各的。
+            //
+            // **2026-11-26 并发**：旧实现 rank0 await 完再 rank1，VLM
+            // tower+combine 在 70k 带图 append 上实测 ~539ms；两 rank 的塔
+            // 无数据依赖（各自缓存/设备块），必须 join2 重叠。prefill 的
+            // `join2` 已是并发形态，VLM 这一半是漏网。
             let dbg = self.boot.probes.debug;
-            let prep0 = prepare_vlm_rank(
-                &mut self.dev,
-                &mut self.vlm_cache[0],
-                &ids,
-                &images,
-                &positions,
-                dbg,
-            )
-            .await?;
-            let prep1 = match self.peer.as_mut() {
-                Some(p) => Some(
-                    prepare_vlm_rank(p, &mut self.vlm_cache[1], &ids, &images, &positions, dbg)
+            let (dev, peer) = (&mut self.dev, self.peer.as_mut());
+            let [cache0, cache1] = &mut self.vlm_cache;
+            let (prep0, prep1) = match peer {
+                None => (
+                    prepare_vlm_rank(dev, cache0, &ids, &images, &positions, cached_start, dbg)
                         .await?,
+                    None,
                 ),
-                None => None,
+                Some(p) => {
+                    // **peer 权威塔**：rank1 tower 实测更快（83 vs 192ms），
+                    // 且 rank0 是关键路径。peer 备料后 D2H→H2D 广播 merged；
+                    // rank0 不再跑塔/不再维护图像缓存。
+                    let peer_prep =
+                        prepare_vlm_rank(p, cache1, &ids, &images, &positions, cached_start, dbg)
+                            .await?;
+                    let dev_prep = broadcast_vlm_from_peer(dev, p, &peer_prep).await?;
+                    (dev_prep, Some(peer_prep))
+                }
             };
             let act = self.turns.active_mut()?;
             act.vlm = Some(prep0);
             act.vlm_peer = prep1;
         }
-        // **VLM 备料分相**(2026-10-31 长上下文立案):塔有内容缓存,但
-        // `inputs_with_positions` / merged 拼接是 **O(prompt)** 的 host 工作
-        // ⇒ 每轮都可能白付一次。单独记账(只在首块;`base==0`)。
-        if base == 0 {
+        // **VLM 备料分相**(2026-10-31 长上下文立案;2026-11-26 改为每 turn):
+        // 塔有内容缓存，但 `inputs_with_positions` / merged 拼接仍是
+        // O(prompt) 工作，且随图片窗口每轮重做。旧门 `base==0` 只在冷
+        // prefill 记账，热追加 turn 的 VLM 成本完全不可见 ⇒ 现在只要本轮
+        // 真的备过 VLM 就记一条（无图 turn 的 elapsed≈0，不污染样本）。
+        if need_vlm {
             mrec("pf.vlm", t_vlm.elapsed());
         }
         // 调试门:prefill 块粒度(见 owl_shared::stepgate;`--step-gate` 控制)
@@ -619,6 +824,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // ⚠️ 必须并发:单边先行 ⇒ 对端 AR 自旋 5s 超时 + 游标永久失步
         // (2026-10-17 G8 定谳;host 在入队半里存在设备等待点,串行必死)
         let boot_seq = host0.boot_seq;
+        let t_enq_wall = std::time::Instant::now();
         let tail0 = {
             let (dev, peer) = (&mut self.dev, self.peer.as_mut());
             match peer {
@@ -642,6 +848,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 }
             }
         };
+        let enq_wall = t_enq_wall.elapsed();
+        mrec("prefill.enq.wall", enq_wall);
         // **在飞下沉收口**(2026-10-27):本 chunk 已入队 ⇒ GPU 已在算。
         // 这里 await 的回执包含 D2H + 宿主拷贝 + 首次 pinned 分配(64k 实测
         // **1.1 s/次**),它与本 chunk 的计算**无数据依赖** —— 让 host 等待和
@@ -650,7 +858,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 放 harvest **之前**是关键:harvest 会等 GPU 跑完,那就没有窗口了。
         self.drain_pending_out().await?;
         // 主 rank 收割(**两 rank 都已入队之后**才读;borrow 已释放)
+        let t_harv_wall = std::time::Instant::now();
         let mut last_row = self.harvest_prefill(tail0, boot_seq).await?;
+        mrec("prefill.harv.wall", t_harv_wall.elapsed());
         let t_bnd = std::time::Instant::now();
         // E2c:块边界跨越 → GDN 快照拍摄(快照身份 = 边界块**内容身份**;
         // 物理块号会被回收复用,不可作键)
@@ -658,12 +868,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if self.dev.pool.geom.paged && new_fed.is_multiple_of(self.dev.pool.geom.page) {
             // **末边界预测**(纯 host;必须在拍快照**之前**算 —— 节奏化要用它):
             // 与 `coverage_analyze` 同一份调度算式(接口单源)。
-            let (prompt_len, msg_snaps, evict_snaps) = {
+            let (prompt_len, msg_snaps, evict_snaps, img_end_snap) = {
                 let act = self.turns.active()?;
                 (
                     act.prompt_ids.len(),
                     act.msg_snaps.clone(),
                     act.evict_snaps.clone(),
+                    act.img_spans.iter().any(|sp| sp.end == new_fed),
                 )
             };
             let next_end = Self::prefill_step_chunk_msg(
@@ -703,13 +914,15 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let snap_keep = last_boundary
                 || prefill_bnd.is_multiple_of(every)
                 || msg_snap
-                || evict_snap;
+                || evict_snap
+                || img_end_snap;
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
             // 廉价边界只攒身份/页号，不触发 D2H；下次完整召回前一次补齐。
             // `coverage_probe` 诊断档要求每边界都有索引 ⇒ 全采。
             let index_every = self.boot.cfg.knobs.index_cadence();
             let index_now = self.boot.cfg.knobs.coverage_probe
                 || last_boundary
+                || img_end_snap
                 || prefill_bnd.is_multiple_of(index_every);
             // GDN 快照拍摄(**唯一入口** `capture_gdn_snap`:链推进 + 增量登记 +
             // 索引采集 + 快照;内部已 TP 感知 —— peer 在场时两 rank 各拍各自的池,
@@ -834,14 +1047,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 what: "末块缺 logits(采样面与声明不一致)".into(),
             })?)
             .await?;
-        // **首 token 已投递**：DFlash2 草稿 KV encode 现在补跑。它只服务
-        // 后续 spec propose，不参与首 token ⇒ 移出 TTFT 临界路径。
-        let t_drain = std::time::Instant::now();
-        self.dev.drain_pending_dflash().await?;
-        if let Some(p) = self.peer.as_mut() {
-            p.drain_pending_dflash().await?;
-        }
-        mrec("dflash.drain", t_drain.elapsed());
+        // **首 token 先返回**（2026-11-26）：DFlash2 草稿 KV encode 只服务
+        // 后续 spec propose；旧实现虽然注释说“首 token 已投递”，实际在
+        // `execute_prefill` 返回前 drain，服务面要等 encode 完才收到 Token
+        // （56-token append 实测白吃 21–26ms）。现在改到下一次 `pump` 的
+        // 调度前 drain：Token 事件先出队，TTFT 不再含草稿 encode。
         Ok(ev)
     }
 

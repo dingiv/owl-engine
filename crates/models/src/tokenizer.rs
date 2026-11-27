@@ -11,6 +11,7 @@
 
 use crate::contract::ModelError;
 use std::path::Path;
+use std::sync::Mutex;
 
 /// chat 文本路径格式(前后缀对 + 多轮模板;数据而非代码 —— 任何家族可表达)。
 /// jinja 视觉宏归 serving 层;多轮渲染经 [`ChatFormat::render_chat`]。
@@ -63,6 +64,17 @@ pub struct Tokenizer {
     /// 终止 token 族(由注入的特殊 token 名解析;生成循环遇任一即停)
     eos_ids: Vec<u32>,
     fmt: ChatFormat,
+    /// **上一份 prompt 的编码缓存**（2026-11-26）：GUI agent 每轮重发全量
+    /// 历史，73k prompt 全量 encode 约 80ms。只在**同一 tokenizer 实例**内
+    /// 复用，单条目即可（agent 单会话）；更换会话时公共前缀不足会自然回退。
+    prefix_cache: Mutex<Option<PrefixCache>>,
+}
+
+/// 上一份 prompt 的 token 序列 + 字节 offset（用于找安全切点）。
+struct PrefixCache {
+    text: String,
+    ids: Vec<u32>,
+    offsets: Vec<(usize, usize)>,
 }
 
 impl Tokenizer {
@@ -77,6 +89,7 @@ impl Tokenizer {
             inner,
             eos_ids,
             fmt,
+            prefix_cache: Mutex::new(None),
         }
     }
 
@@ -94,6 +107,7 @@ impl Tokenizer {
             inner,
             eos_ids,
             fmt: spec.chat.clone(),
+            prefix_cache: Mutex::new(None),
         })
     }
 
@@ -114,10 +128,70 @@ impl Tokenizer {
     /// **显式 Result 版编码**(G5③:服务面 `/tokenize`)—— 不走 [`encode`]
     /// 的吞错回退:"编码失败"与"文本是空的"必须可分。
     pub fn try_encode(&self, text: &str) -> Result<Vec<u32>, String> {
-        self.inner
+        self.try_encode_offsets(text).map(|(ids, _)| ids)
+    }
+
+    /// 编码 + 逐 token 字节 offset（前缀复用找安全切点用）。
+    fn try_encode_offsets(&self, text: &str) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
+        let enc = self
+            .inner
             .encode(text, false)
-            .map(|e| e.get_ids().to_vec())
-            .map_err(|e| format!("tokenize 失败: {e}"))
+            .map_err(|e| format!("tokenize 失败: {e}"))?;
+        Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
+    }
+
+    /// **prompt 前缀复用编码**（2026-11-26）。
+    ///
+    /// 与上一份 prompt 的公共前缀足够长时，只 encode 新增后缀：
+    /// - 切点只落在**换行/空白**（且对齐上一份 token offset），避免 BPE
+    ///   跨切点合并；
+    /// - 复用前缀 token + suffix token，offset 平移；
+    /// - `verify` 时额外全量 encode 对拍（debug 档），不一致则回退全量并
+    ///   留下 ERROR —— 正确性优先，生产不付这份钱。
+    pub fn try_encode_prefix_cached(&self, text: &str, verify: bool) -> Result<Vec<u32>, String> {
+        let prev = self.prefix_cache.lock().ok().and_then(|mut g| g.take());
+        let Some(prev) = prev else {
+            let (ids, offsets) = self.try_encode_offsets(text)?;
+            self.store_prefix(text, &ids, &offsets);
+            return Ok(ids);
+        };
+        let Some((cut, prefix_n)) = pick_prefix_cut(&prev.text, &prev.offsets, text) else {
+            let (ids, offsets) = self.try_encode_offsets(text)?;
+            self.store_prefix(text, &ids, &offsets);
+            return Ok(ids);
+        };
+        let (suffix_ids, suffix_offsets) = self.try_encode_offsets(&text[cut..])?;
+        let mut ids = prev.ids[..prefix_n].to_vec();
+        ids.extend_from_slice(&suffix_ids);
+        let mut offsets = prev.offsets[..prefix_n].to_vec();
+        offsets.extend(suffix_offsets.iter().map(|(lo, hi)| (lo + cut, hi + cut)));
+        if verify {
+            let (full_ids, full_offsets) = self.try_encode_offsets(text)?;
+            if full_ids != ids {
+                owl_shared::log_error!(
+                    "tok",
+                    "前缀复用对拍失败:prefix={} suffix={} 复用={} 全量={} ⇒ 回退全量",
+                    prefix_n,
+                    suffix_ids.len(),
+                    ids.len(),
+                    full_ids.len()
+                );
+                self.store_prefix(text, &full_ids, &full_offsets);
+                return Ok(full_ids);
+            }
+        }
+        self.store_prefix(text, &ids, &offsets);
+        Ok(ids)
+    }
+
+    fn store_prefix(&self, text: &str, ids: &[u32], offsets: &[(usize, usize)]) {
+        if let Ok(mut g) = self.prefix_cache.lock() {
+            *g = Some(PrefixCache {
+                text: text.to_string(),
+                ids: ids.to_vec(),
+                offsets: offsets.to_vec(),
+            });
+        }
     }
 
     /// token id → 文本(skip special;增量解码 = 全量解码后取后缀差分,
@@ -151,5 +225,84 @@ impl Tokenizer {
     /// 单轮仍走 [`Self::chat_wrap`]。
     pub fn chat_format(&self) -> &ChatFormat {
         &self.fmt
+    }
+}
+
+/// 从上一份 `(text, offsets)` 与新 `text` 找一个安全复用切点。
+///
+/// 返回 `(cut_bytes, prefix_token_n)`；切点优先落在换行后，其次空白前，
+/// 且退到上一份 token 边界。`None` = 公共前缀太短/找不到安全点。
+fn pick_prefix_cut(
+    prev_text: &str,
+    prev_offsets: &[(usize, usize)],
+    text: &str,
+) -> Option<(usize, usize)> {
+    const MIN_COMMON: usize = 4096;
+    let common = prev_text
+        .as_bytes()
+        .iter()
+        .zip(text.as_bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common < MIN_COMMON {
+        return None;
+    }
+    let mut c = common.min(text.len());
+    while c > 0 && !text.is_char_boundary(c) {
+        c -= 1;
+    }
+    // 优先换行后（消息边界），否则退到空白字符起点。
+    let cut = text[..c]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .or_else(|| text[..c].rfind(char::is_whitespace))
+        .unwrap_or(0);
+    if cut < MIN_COMMON || prev_offsets.is_empty() {
+        return None;
+    }
+    let mut prefix_n = prev_offsets.partition_point(|(_, end)| *end <= cut);
+    if prefix_n == 0 {
+        return None;
+    }
+    // 若切点落在某个 token 内部，退到该 token 起点。
+    if prefix_n < prev_offsets.len() && prev_offsets[prefix_n].0 < cut {
+        let cut2 = prev_offsets[prefix_n].0;
+        if cut2 == 0 {
+            return None;
+        }
+        prefix_n = prev_offsets.partition_point(|(_, end)| *end <= cut2);
+        return (prefix_n > 0).then_some((cut2, prefix_n));
+    }
+    Some((cut, prefix_n))
+}
+
+#[cfg(test)]
+mod prefix_cache_tests {
+    use super::pick_prefix_cut;
+
+    #[test]
+    fn cut_prefers_newline_and_token_boundary() {
+        let pad = "x".repeat(4096);
+        let prev = format!("{pad}\nabcdef\n");
+        let newline = 4096;
+        let offsets = vec![
+            (0, 4096),
+            (newline, newline + 1),
+            (newline + 1, newline + 7),
+            (newline + 7, newline + 8),
+        ];
+        let text = format!("{prev}tail");
+        let (cut, n) = pick_prefix_cut(&prev, &offsets, &text).expect("应有切点");
+        assert_eq!(cut, newline + 8, "最后一个换行后优先");
+        assert_eq!(n, 4, "复用 pad/换行/abcdef/换行 token");
+        assert_eq!(&text[..cut], &prev[..cut]);
+    }
+
+    #[test]
+    fn short_common_prefix_falls_back() {
+        let prev = "abc";
+        let offsets = vec![(0, 3)];
+        let text = "abcXYZ";
+        assert!(pick_prefix_cut(prev, &offsets, text).is_none());
     }
 }
