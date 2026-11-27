@@ -1834,7 +1834,9 @@ pub(crate) fn into_running<D: DeviceClient>(
 /// 第一张 verify 用 `vface`，其余从本预算里领 ⇒ 预算只算**额外** verify。
 fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize {
     // DFlash2 propose + 切档收割图(刀3;非 DFlash2/未切档 = 0)
-    // + M2：**每并发槽一套 verify + fold**（槽 0 复用 `vface`/`verify` 本体）。
+    // + M2：**每并发槽一套 verify + fold**（槽 0 复用 `vface`/`verify` 本体）
+    // + M2 合批族：**每个批宽各一张批 verify 图 + 一张同宽直折图**
+    //   （宽度 2..=slots ⇒ slots-1 个宽度，每个 2 张）。
     let slots = m2_slots.max(1);
     let mut n = dflash_rings.saturating_mul(2) + 1;
     for (i, &d) in depths.iter().enumerate() {
@@ -1845,6 +1847,8 @@ fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize 
             n += 1; // 额外 depth 的 verify face
         }
     }
+    // 批宽族：2..=slots 各 2 张（verify + 直折 fold）
+    n += (slots.saturating_sub(1)) * 2;
     n
 }
 

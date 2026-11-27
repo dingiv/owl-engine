@@ -422,7 +422,8 @@ pub(crate) struct KvBank {
     verify_attn_v2: Option<owl_models::module::AttnV2Scratch>,
     /// **批 decode v2 scratch**(B5.1;seqs=max_batch)
     batch_attn_v2: Option<owl_models::module::AttnV2Scratch>,
-    /// **双 turn spec verify v2 scratch**(M2;seqs=2*(depth+1))
+    /// **多路 spec verify v2 scratch**(M2;seqs=max_batch*(depth+1)，各宽取
+    /// `prefix(rows)` 视图 ⇒ 一份分配服务全部批宽)
     batch_verify_attn_v2: Option<owl_models::module::AttnV2Scratch>,
     /// XQA 资源面(verify 与裸 decode **共用**)
     xqa: Option<owl_models::module::XqaVerifyCtx>,
@@ -680,8 +681,8 @@ pub(crate) struct FiTableBlocks {
 // 请求级 OOM(20G 档生产 OOM 正是这类形状)。故:①每项具名;②每项在 boot
 // 日志**逐项打印**(可与实测对账);③能用实测的项一律带实测来源(禁裸常数)。
 
-/// **M2 双 turn batch verify 原型开关**（当前关闭；开启前先修第二路状态漂移）。
-/// 图/scratch/快照三件都由此门控，避免生产档为 WIP 预留显存。
+/// **M2 多路 batch verify 开关**（默认开 = 分支缺省档；`false` 需重编）。
+/// 图/scratch/快照三件都由此门控，避免关档时为批族预留显存。
 pub(crate) const M2_BATCH_VERIFY: bool = true;
 
 /// DFlash2 草稿池几何(**state.rs 内单源**;数值来源 = z-lab 检查点家族定形
@@ -1235,11 +1236,23 @@ impl StatePool {
         self.kv.batch_attn_v2.clone()
     }
 
-    /// 双 turn spec verify v2 scratch(seqs=2*(depth+1);None = 不支持批 verify)
+    /// 多路 spec verify v2 scratch(seqs=max_batch*(depth+1);None = 不支持批 verify)
     pub(crate) fn batch_verify_attn_v2_scratch(
         &self,
     ) -> Option<owl_models::module::AttnV2Scratch> {
         self.kv.batch_verify_attn_v2.clone()
+    }
+
+    /// **按行数取批 verify 注意力 scratch**（多路批宽共用一份最大分配）。
+    ///
+    /// 模型侧防误配门是 `scratch.seqs == tokens`（精确相等），而各宽图的
+    /// tokens 不同 ⇒ 必须取**前缀视图**（同一底层块、零拷贝），不能把最大
+    /// scratch 原样递进去。
+    pub(crate) fn batch_verify_attn_v2_for(
+        &self,
+        seqs: usize,
+    ) -> Option<owl_models::module::AttnV2Scratch> {
+        self.kv.batch_verify_attn_v2.as_ref()?.prefix(seqs)
     }
 
     /// 批 decode 页表叶子([max_batch, nb] —— seqs 维必须与 scratch 同源)
@@ -2661,7 +2674,8 @@ impl KvBank {
         } else {
             None
         };
-        // 双 turn spec verify：每 turn depth+1 行，共 2 份伪序列。
+        // 多路 spec verify：每 turn depth+1 行，最多 max_batch 份伪序列
+        // （按**最宽**图分配；各宽图共用同一 scratch，行数更小自然装得下）。
         let batch_verify_attn_v2 =
             if M2_BATCH_VERIFY && paged && max_batch > 1 && plan.spec_depth > 0 {
             Some(
@@ -2669,7 +2683,7 @@ impl KvBank {
                     face,
                     dims,
                     vparts,
-                    2 * (plan.spec_depth + 1),
+                    max_batch * (plan.spec_depth + 1),
                     "bvattn2",
                     vdt,
                     vstride,

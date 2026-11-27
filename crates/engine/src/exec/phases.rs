@@ -2277,10 +2277,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         fence: bool,
         // **M2：ring（= gdn_slot）**；`fold_ring` 存在时用它选图（记录槽绑本 ring 缓冲）。
         ring: usize,
-        // **M2 批记录直折**（2026-11-27）：Some=折批图 `r{i}` 的第 `lo` 行起的一段
-        // （turn0 = 0，turn1 = rows_per）；None = 折本 ring 单 verify 图的记录（旧路）。
-        // 批 verify 已证同一核能吃 varlen 段（`cu=[0,8,16]`）⇒ 段起点非 0 只是同一语义。
-        rec_lo: Option<usize>,
+        // **M2 批记录直折**（2026-11-27）：Some((W, lo)) = 折「宽 W」批图 `r{i}`
+        // 的第 `lo` 行起的一段（turn t = t·rows_per）；None = 折本 ring 单 verify
+        // 图的记录（旧路）。批 verify 已证同一核能吃 varlen 段（`cu=[0,8,16]`）
+        // ⇒ 段起点非 0 只是同一语义。
+        rec: Option<(usize, usize)>,
     ) -> Result<()> {
         owl_shared::log_debug!("spec-round", "fold:快照恢复起 rows={rows} slot={gdn_slot}");
         // **三段分账（2026-11-26）**：`spec.fold.step` 4.6ms/发 里到底是谁？
@@ -2303,11 +2304,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         owl_shared::log_debug!("spec-round", "fold:图入队起 rows={rows}");
         let t_step = std::time::Instant::now();
         // 批轮且直折图在场 ⇒ 直接折批图的记录（stage 已不必搬 384 条记录）
-        let direct = rec_lo.is_some() && self.graphs.has_fold_batch();
-        let fg = if direct {
-            self.graphs.fold_batch_mut(depth).ok_or_else(|| {
+        let direct = rec.is_some_and(|(w, _)| self.graphs.has_fold_batch(w));
+        let fg = if let Some((w, _)) = rec.filter(|_| direct) {
+            self.graphs.fold_batch_mut(depth, w).ok_or_else(|| {
                 ModelError::EngineInvariant {
-                    what: "批记录直折图缺席（has_fold_batch=true 但取不到）".into(),
+                    what: format!("批记录直折图缺席（width={w}）"),
                 }
             })?
         } else if self.graphs.has_fold_ring(ring) {
@@ -2316,7 +2317,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             self.graphs.fold_mut(depth, rows)?
         };
         // `cu` 必须每回复写:单图按最大 rows 捕获,核按 `cu=[lo, lo+rows]` 截断。
-        let lo = rec_lo.filter(|_| direct).unwrap_or(0) as f32;
+        let lo = rec.filter(|_| direct).map(|(_, lo)| lo).unwrap_or(0) as f32;
         let t_replay = std::time::Instant::now();
         let r = fg
             .step(&[
@@ -2343,8 +2344,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     pub(crate) async fn batch_verify_plan_sync(
         &mut self,
         spec: owl_iface::contract::FiPlanSpec,
+        width: usize,
     ) -> Result<()> {
-        let vg = self.graphs.spec_batch_verify_mut().ok_or_else(|| {
+        let vg = self.graphs.spec_batch_verify_mut(width).ok_or_else(|| {
             ModelError::EngineInvariant {
                 what: "spec batch verify 图缺席（FI 表刷新无图可刷）".into(),
             }

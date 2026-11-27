@@ -65,12 +65,16 @@ pub(crate) struct DepthGraphs<D: DeviceClient> {
     /// **M2：slot >= 1 的额外 verify 图**（slot 0 = `verify` 本体）。
     /// 每张图自带独立输出槽 ⇒ 两个并发槽不需要任何拷贝、也不共享 taps/records。
     pub verify_ring: Vec<GraphPlan<D>>,
-    /// **M2：批记录直折图**（2026-11-27）。记录槽**直接绑批 verify 图**的
-    /// `r{i}`（2×rows_per 行），回放时用输入槽 `cu` 指定折哪一段
-    /// （turn0 = `[0,rows]`，turn1 = `[rows_per, rows_per+rows]`）。
-    /// ⇒ 省掉 stage 里**每轮 768 次**（384 记录 × 2 路）D2D 搬运 ≈ 2.6ms/轮。
+    /// **M2：批记录直折图**（2026-11-27），**按批宽索引**（index = 批宽 W；
+    /// 0/1 = 不适用）。记录槽**直接绑「同宽」批 verify 图**的 `r{i}`
+    /// （W×rows_per 行），回放时用输入槽 `cu` 指定折哪一段
+    /// （turn t = `[t·rows_per, t·rows_per + rows]`）。
+    /// 省掉 stage 里每轮数百次记录 D2D 搬运。
     /// None = 捕获失败/未启用，退回"搬记录 + 本 ring fold 图"。
-    pub fold_batch: Option<GraphPlan<D>>,
+    ///
+    /// **为什么按宽索引而不是一张图复用**：记录槽的叶是**该宽批 verify 图**
+    /// 的输出块（行数 W·rows_per 已烘进图），跨宽借块 = 跨账本/越界。
+    pub fold_batch: Vec<Option<GraphPlan<D>>>,
 }
 
 /// 图族(组合叶;RunningEngine 持有)。字段 pub(crate) 供 exec 直读
@@ -84,8 +88,9 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     pub depths: Vec<DepthGraphs<D>>,
     /// **合批 decode 图**(B5.1 M1b;T = max_batch 定形,行 = 会话;None = eager)
     pub batch: Option<GraphPlan<D>>,
-    /// **双 turn spec verify 图**(M2;T=2*(depth+1);None = 回落单 turn spec)
-    pub spec_batch_verify: Option<GraphPlan<D>>,
+    /// **多路 spec verify 图族**(M2;index = 批宽 W，T=W·(depth+1))。
+    /// 空/None = 该宽不可用；调度按「同时就绪的 turn 数」挑**最大可用宽**。
+    pub spec_batch_verify: Vec<Option<GraphPlan<D>>>,
     /// **DFlash2 propose 图族**(E5-DF4;encode 全 W 行 + 噪声块 + selector,
     /// W=K+1 运行时定形)。index = 草稿池 ring(并发会话数),每 ring 一份 ——
     /// 图的 K/V 叶在捕获期烘焙成该 ring 的物理视图,不能用一张图跨 ring。
@@ -195,17 +200,21 @@ impl<D: DeviceClient> GraphFleet<D> {
             .any(|d| d.fold_ring.get(ring).is_some_and(|f| !f.is_empty()))
     }
 
-    /// **M2：批记录直折图**（记录 = 批 verify 图 `r{i}`，`cu` 选段）。
-    pub(crate) fn has_fold_batch(&self) -> bool {
-        self.depths.iter().any(|d| d.fold_batch.is_some())
+    /// **M2：批记录直折图**（记录 = 同宽批 verify 图 `r{i}`，`cu` 选段）。
+    pub(crate) fn has_fold_batch(&self, width: usize) -> bool {
+        self.depths
+            .iter()
+            .any(|d| d.fold_batch.get(width).is_some_and(Option::is_some))
     }
 
-    /// 取出批记录直折图（`depth` 必须与捕获档一致）。
-
-
-    pub(crate) fn fold_batch_mut(&mut self, depth: usize) -> Option<&mut GraphPlan<D>> {
+    /// 取出批记录直折图（`depth` 必须与捕获档一致，`width` = 批宽）。
+    pub(crate) fn fold_batch_mut(
+        &mut self,
+        depth: usize,
+        width: usize,
+    ) -> Option<&mut GraphPlan<D>> {
         let i = self.depth_slot(depth).ok()?;
-        self.depths[i].fold_batch.as_mut()
+        self.depths[i].fold_batch.get_mut(width)?.as_mut()
     }
 
     /// **M2：本槽的 verify 图**（slot 0 = `verify` 本体，其余 = `verify_ring`）。
@@ -287,7 +296,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         if let Some(g) = self.batch.as_mut() {
             record_close(&mut first, g.close().await);
         }
-        if let Some(g) = self.spec_batch_verify.as_mut() {
+        for g in self.spec_batch_verify.iter_mut().flatten() {
             record_close(&mut first, g.close().await);
         }
         for g in self.dflash.iter_mut().flatten() {
@@ -321,7 +330,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         if let Some(g) = self.batch.as_mut() {
             g.set_phase(p);
         }
-        if let Some(g) = self.spec_batch_verify.as_mut() {
+        for g in self.spec_batch_verify.iter_mut().flatten() {
             g.set_phase(p);
         }
         for g in self.dflash.iter_mut().flatten() {
@@ -357,13 +366,26 @@ impl<D: DeviceClient> GraphFleet<D> {
         self.dflash.iter().any(Option::is_some)
     }
 
-    /// 双 turn spec verify 图（None = 回落单 turn spec）。
-    pub(crate) fn spec_batch_verify(&self) -> Option<&GraphPlan<D>> {
-        self.spec_batch_verify.as_ref()
+    /// **多路 spec verify 图**（按批宽取；None = 该宽回落单 turn spec）。
+    pub(crate) fn spec_batch_verify(&self, width: usize) -> Option<&GraphPlan<D>> {
+        self.spec_batch_verify.get(width).and_then(|g| g.as_ref())
     }
 
-    pub(crate) fn spec_batch_verify_mut(&mut self) -> Option<&mut GraphPlan<D>> {
-        self.spec_batch_verify.as_mut()
+    pub(crate) fn spec_batch_verify_mut(&mut self, width: usize) -> Option<&mut GraphPlan<D>> {
+        self.spec_batch_verify.get_mut(width).and_then(|g| g.as_mut())
+    }
+
+    /// 已捕获的批宽（升序）。调度据此挑「≤ 就绪数」的最大宽。
+    pub(crate) fn spec_batch_widths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.spec_batch_verify
+            .iter()
+            .enumerate()
+            .filter_map(|(w, g)| g.as_ref().map(|_| w))
+    }
+
+    /// 是否存在任一批宽（调度门 / 诊断面用）。
+    pub(crate) fn has_spec_batch(&self) -> bool {
+        self.spec_batch_widths().next().is_some()
     }
 }
 
@@ -468,7 +490,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         propose: Vec::new(),
                         fold_ring: Vec::new(),
                         verify_ring: Vec::new(),
-                        fold_batch: None,
+                        fold_batch: Vec::new(),
                     });
                     continue;
                 };
@@ -532,7 +554,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     propose,
                     fold_ring,
                     verify_ring,
-                    fold_batch: None,
+                    fold_batch: Vec::new(),
                 });
             }
         }
@@ -543,7 +565,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 boot.spec.depth_candidates().len()
             )));
         }
-        // ③a.5 **双 turn spec verify 图**（M2）的捕获**必须排在 dflash ring 图之后**：
+        // ③a.5 **多路 spec verify 图族**（M2）的捕获**必须排在 dflash ring 图之后**：
         // `extra_faces.pop()` 是后进先出，M2 先占一个 face 会把 ring0/ring1 的
         // propose 图挤到别的 face 上（实测：ring1 草稿整轮全错、AL=1.00，
         // 且偶发 `跨账本块` 硬错）。见 ③b 末尾的捕获点。
@@ -610,28 +632,44 @@ impl<D: DeviceClient> GraphFleet<D> {
                 dflash_select.push(ds);
             }
         }
-        // ③b.5 **双 turn spec verify 图**（M2；T=2·depth1）。仅生产 depth、
-        // 无词表切、max_batch≥2 时捕获；失败/缺席 ⇒ 调度回落单 turn spec。
+        // ③b.5 **多路 spec verify 图族**（M2；index = 批宽 W，T=W·depth1）。
+        // 仅生产 depth、无词表切、max_batch≥2 时捕获；失败/缺席 ⇒ 该宽回落。
+        // **为什么按宽各捕一张**：图行数 / 记录槽 / 注意力 scratch 都已定形，
+        // 跨宽借图 = 行布局错位（M2 的 P0 家族）。调度只挑已捕的宽。
         // **刻意排在 dflash ring 图之后**：face 分配是 LIFO，先占位会改掉
         // ring 图的 face（见 ③a.5 注释）。
-        let spec_batch_verify = if crate::state::M2_BATCH_VERIFY
+        let mut spec_batch_verify: Vec<Option<GraphPlan<D>>> = Vec::new();
+        if crate::state::M2_BATCH_VERIFY
             && boot.spec.depth > 0
             && boot.knobs.max_batch >= 2
             && boot.model.logits_vocab() == boot.model.vocab_size()
         {
-            Self::plan_batch_verify(&mut extra_faces, &boot, t0, boot.spec.depth).await?
-        } else {
-            None
-        };
+            spec_batch_verify = (0..=boot.knobs.max_batch).map(|_| None).collect();
+            // 只捕 **2 与最大宽**（中间宽由调度落回 2 或 MAX）：每张批图各持一份
+            // 捕获 slab（图数 × 64MiB 的显存债），三张以上不划算。
+            let mut widths = vec![2usize];
+            if boot.knobs.max_batch > 2 {
+                widths.push(boot.knobs.max_batch);
+            }
+            for w in widths {
+                spec_batch_verify[w] =
+                    Self::plan_batch_verify(&mut extra_faces, &boot, t0, boot.spec.depth, w)
+                        .await?;
+            }
+        }
         // ③b.6 **M2 批记录直折图**（2026-11-27）：记录槽直接绑上一步批 verify 图的
         // `r{i}`（2·rows_per 行）⇒ 批轮 stage **不再搬 384×2 条记录**（实测 2.6ms/轮），
         // 回放时用输入槽 `cu=[lo, lo+rows]` 选本 turn 那一段。
         // 同一张核在批 verify 里已被验证能吃两段 varlen（`cu=[0,8,16]`），此处只是
         // 把"段起点"从 0 挪到 rows_per —— 语义同源。
-        let fold_batch = if let Some(bg) = spec_batch_verify.as_ref() {
-            if crate::state::M2_BATCH_VERIFY {
-                let n_rec = boot.pool.gdn_count()
-                    * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
+        let fold_batch = if crate::state::M2_BATCH_VERIFY && !spec_batch_verify.is_empty() {
+            let depth = boot.spec.depth;
+            let n_rec =
+                boot.pool.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
+            let mut fam: Vec<Option<GraphPlan<D>>> =
+                (0..spec_batch_verify.len()).map(|_| None).collect();
+            for (w, bg) in spec_batch_verify.iter().enumerate() {
+                let Some(bg) = bg.as_ref() else { continue };
                 let mut rec_blks: Vec<Bytes> = Vec::with_capacity(n_rec);
                 for i in 0..n_rec {
                     let b = bg.output_block(&format!("r{i}")).ok_or_else(|| {
@@ -641,20 +679,18 @@ impl<D: DeviceClient> GraphFleet<D> {
                     })?;
                     rec_blks.push(b);
                 }
-                let depth = boot.spec.depth;
-                let mut fam = Self::plan_fold_family_from(
+                let mut f = Self::plan_fold_family_from(
                     &rec_blks,
                     &mut extra_faces,
                     &boot,
                     t0,
                     depth,
-                    2 * (depth + 1),
+                    w * (depth + 1),
                 )
                 .await?;
-                fam.pop()
-            } else {
-                None
+                fam[w] = f.pop();
             }
+            Some(fam)
         } else {
             None
         };
@@ -734,7 +770,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 .sum();
             let fo: usize = depth_graphs
                 .iter()
-                .flat_map(|g| g.fold.iter().chain(g.fold_batch.iter()))
+                .flat_map(|g| g.fold.iter().chain(g.fold_batch.iter().flatten()))
                 .map(|g| g.slab_bytes())
                 .sum();
             let pr: usize = depth_graphs
@@ -788,7 +824,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let mut depth_graphs = depth_graphs;
         if let Some(fb) = fold_batch {
             if let Some(g) = depth_graphs.iter_mut().find(|g| g.depth == boot.spec.depth) {
-                g.fold_batch = Some(fb);
+                g.fold_batch = fb;
             } else {
                 owl_shared::log_warn!(
                     "boot",
@@ -837,11 +873,12 @@ impl<D: DeviceClient> GraphFleet<D> {
             .flat_map(|g| g.propose.iter())
             .map(|g| g.slab_bytes())
             .sum();
-        let batch_verify = self
+        let batch_verify: usize = self
             .spec_batch_verify
-            .as_ref()
+            .iter()
+            .flatten()
             .map(|g| g.slab_bytes())
-            .unwrap_or(0);
+            .sum();
         let dflash: usize = self
             .dflash
             .iter()
@@ -1183,6 +1220,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             // A/B 的对照臂(2026-10-01 paged decode 质量案)
             capture: !knobs.no_graph,
             slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
+            slab_mb: None,
             debug_probe: knobs.probes.debug,
             // 锚定活性回收(2026-10-15 归因之修②;理由同族桶形图):
             // plain = 分配总和 ⇒ 开 scoped,容量降到峰值活跃集;恒等门同族。
@@ -1285,6 +1323,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             ],
             capture: true,
             slab_fixed: boot.knobs.cuda.capture_slab_mb.is_some(),
+            slab_mb: None,
             debug_probe: boot.knobs.probes.debug,
             reclaim_capture: true,
             warmup: true,
@@ -1341,21 +1380,25 @@ impl<D: DeviceClient> GraphFleet<D> {
         Ok((g, o))
     }
 
-    /// **双 turn spec verify 图**（M2；B=2, T=2·depth1）。
+    /// **多路 spec verify 图**（M2；宽 W，T=W·depth1）。
     ///
     /// v2 seq 臂：`seq_cu=[0,8,16]`、`gdn_slot[2]`、`bt8[16,nb]`；目标权重
-    /// 一次遍历覆盖两路 verify。FI/XQA 批化留 M2b。
+    /// 一次遍历覆盖 W 路 verify。FI/XQA 批化留 M2b。
     async fn plan_batch_verify(
         extra_faces: &mut Vec<D>,
         boot: &FleetBoot<'_>,
         t0: T,
         depth: usize,
+        batch: usize,
     ) -> Result<Option<GraphPlan<D>>> {
         let Some(face) = extra_faces.pop() else {
-            owl_shared::log_info!("boot", "batch verify 图 face 耗尽 → 回落单 turn spec");
+            owl_shared::log_warn!(
+                "boot",
+                "batch verify 图 face 耗尽（宽 {batch}）→ 该宽回落单 turn spec"
+            );
             return Ok(None);
         };
-        let (g, _) = Self::plan_verify(face, boot, t0, depth, 2).await?;
+        let (g, _) = Self::plan_verify(face, boot, t0, depth, batch).await?;
         Ok(g)
     }
 
@@ -1392,7 +1435,8 @@ impl<D: DeviceClient> GraphFleet<D> {
         let bt_leaf = pool.bt_leaf_flat();
         let bt_leaf_nb = *bt_leaf.shape().last().unwrap_or(&1);
         let verify_attn_v2 = if batch_mode {
-            pool.batch_verify_attn_v2_scratch()
+            // 各宽图 tokens 不同 ⇒ 取**本宽前缀视图**（模型门是 seqs==tokens 精确相等）
+            pool.batch_verify_attn_v2_for(rows)
         } else {
             pool.verify_attn_v2_scratch()
         };
@@ -1576,6 +1620,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             outputs: vouts,
             capture: !knobs.no_graph,
             slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
+            slab_mb: if batch_mode { Some(128) } else { None },
             debug_probe: knobs.probes.debug,
             // 锚定活性回收(2026-10-15 归因之修②;理由同族桶形图):
             // plain = 分配总和 ⇒ 开 scoped,容量降到峰值活跃集;恒等门同族。
@@ -1856,11 +1901,14 @@ impl<D: DeviceClient> GraphFleet<D> {
         // 多捕一行不越界。动这个数之前先跑 65k AL 恒等门。
         let m1 = cap_rows;
         let mmax = m1 - 1;
-        assert!(
-            m1 <= 2 * owl_shared::config::SPEC_VERIFY_ROWS_MAX,
-            "fold 单图: m1={m1} > SPEC_VERIFY_ROWS_MAX={}",
-            owl_shared::config::SPEC_VERIFY_ROWS_MAX
-        );
+        if m1 > crate::graph::GRAPH_FOLD_ROWS_MAX {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "fold 单图: m1={m1} > 行容量上限 {}（批宽×每轮行数超了：下调 max_concurrency 或 spec.depth）",
+                    crate::graph::GRAPH_FOLD_ROWS_MAX
+                ),
+            });
+        }
         let rec_owned: std::sync::Arc<Vec<Bytes>> = std::sync::Arc::new(rec_blks.to_vec());
         for m in [mmax] {
             let m1 = m + 1;
@@ -1899,7 +1947,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     ],
                     outputs: fouts,
                     capture: !knobs.no_graph,
-                    slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
+                    slab_fixed: true,
+                    slab_mb: None,
                     debug_probe: knobs.probes.debug,
                     // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
                     // 锚定活性回收(2026-10-15 归因之修②):本族 plain 口径是**分配总和**
@@ -2086,7 +2135,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     o
                 },
                 capture: !knobs.no_graph,
-                slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
+                slab_fixed: true,
+                slab_mb: None,
                 debug_probe: knobs.probes.debug,
                 // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
                 // 锚定活性回收(2026-10-15 归因之修②;理由同族桶形图):
@@ -2280,7 +2330,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     },
                 ],
                 capture: !knobs.no_graph,
-                slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
+                slab_fixed: true,
+                slab_mb: None,
                 debug_probe: knobs.probes.debug,
                 reclaim_capture: true,
                 warmup: true,
@@ -2427,6 +2478,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     }],
                     capture: !knobs.no_graph,
                     slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
+                    slab_mb: None,
                     debug_probe: knobs.probes.debug,
                     // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
                     // 锚定活性回收(2026-10-15 归因之修②):本族 plain 口径是**分配总和**

@@ -90,6 +90,7 @@ pub async fn gpu_single_graph_capture_and_replay() {
         outputs: vec![crate::graph_plan::OutputSlot::f32("out", &[4])],
         capture: true,
         slab_fixed: false,
+        slab_mb: None,
         debug_probe: false,
     };
     let forward = |sc: &crate::graph_plan::PlanCtx| -> Result<(), owl_iface::contract::ModelError> {

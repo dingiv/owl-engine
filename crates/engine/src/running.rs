@@ -868,7 +868,7 @@ impl<D: DeviceClient> RunningEngine<D> {
 
     /// 本 build 是否**装了**合批 verify 图（≠ 运行期开关）。
     pub fn batch_spec_available(&self) -> bool {
-        self.dev.graphs.spec_batch_verify().is_some()
+        self.dev.graphs.has_spec_batch()
     }
 
     pub fn submit(&mut self, prompt: impl Into<String>, max_new: usize) -> Result<u64> {

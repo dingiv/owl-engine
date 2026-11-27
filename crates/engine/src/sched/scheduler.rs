@@ -32,6 +32,17 @@ const MSG_SPLIT_MIN_REMAINING: usize = 1024;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
+/// **合批候选**（本拍可批的一路）。
+///
+/// - `idx` = `turns.active` 下标（`spec_row_of` 的入参）；
+/// - `fed` = 已喂 token 数（挑选序 = **最少推进优先**，无状态轮转）；
+/// - `turn` = 稳定 id（`fed` 相同时的次序键，避免同批反复挑同几路）。
+struct BatchReady {
+    idx: usize,
+    fed: usize,
+    turn: u64,
+}
+
 /// **准入 plan 的生产结果**：只有这三种去向；没有事务对象/中间态。
 enum PlannedAdmission {
     /// plan 为 Admit，且状态已按实际值提交。
@@ -238,8 +249,9 @@ pub(crate) enum StepAction {
     /// **跨会话合批 decode**(B5.1 M1;spec off):每行 = 一个会话的一步。
     /// 执行器一次 T=B 前向 + 逐行采样/事件(每行各自 `TurnEvent`)。
     BatchDecode { rows: Vec<RowSpec> },
-    /// **双 turn spec verify 合批**(M2):一轮 target verify 覆盖两路，
-    /// 之后逐 turn accept/fold/propose。仅无词表切、两路均未降级时发。
+    /// **多路 spec verify 合批**(M2):一轮 target verify 覆盖 `rows.len()` 路
+    /// (= 已捕获的批宽 W)，之后逐 turn accept/fold/propose。仅无词表切、
+    /// 该子集均未降级时发（子集挑法见 `pump` 的批门）。
     BatchSpec { rows: Vec<SpecRow> },
 }
 
@@ -2955,14 +2967,15 @@ impl<D: DeviceClient> RunningEngine<D> {
                     what: "相位计划为空（活跃席位却在册）".into(),
                 })?;
 
-        // ── **双 turn spec verify 合批**（M2；先于单 turn spec 分派）──
+        // ── **多路 spec verify 合批**（M2；先于单 turn spec 分派）──
         //
-        // 判据：两路都在 gen、都未降级、同一 active depth；批 verify 图在
-        // 两 rank 都捕获；无词表切（切档的逐行半表合并留 M2b）；无选择层
-        // 视图。满足后本拍只做一次 target verify，随后逐 turn accept/fold。
+        // 判据：该子集都在 gen、都未降级、同一 active depth；批 verify 图在
+        // 两 rank 都捕获、且**该宽**的图在场；无词表切（切档的逐行半表合并
+        // 留 M2b）；无选择层视图。满足后本拍只做一次 target verify，
+        // 随后逐 turn accept/fold。
         let tp_spec_batch_ready = match self.peer.as_ref() {
             None => true,
-            Some(p) => p.graphs.spec_batch_verify().is_some(),
+            Some(p) => p.graphs.has_spec_batch(),
         };
         let mut spec_depths: Vec<usize> = Vec::with_capacity(self.turns.active.len());
         for a in &self.turns.active {
@@ -2974,14 +2987,34 @@ impl<D: DeviceClient> RunningEngine<D> {
             spec_depths.push(d);
         }
         let page = self.dev.pool.geom.page.max(1);
-        let no_host_holes = self
-            .turns
-            .active
-            .iter()
-            .zip(spec_depths.iter())
-            .all(|(a, &d)| {
-                let need = (a.fed + d + 1).div_ceil(page).max(1);
-                self.bank
+        // **多路 spec 合批**（M2；2026-11-27 从写死 2 路推广到 N 路，并改成
+        // **逐 turn 就绪**）：旧门是"整组就绪"——任一 active turn 在 prefill /
+        // 降级 / 深度不符 / 有宿主洞 ⇒ **一拍都不批**，4 路里一漂移就全掉回
+        // solo（实测混合 workload 的 4 路聚合因此只剩 ~197 t/s）。现在按
+        // 「本拍可批的子集」取：宽度 = min(就绪数, max_batch) 的**最大已捕宽**。
+        // 为什么只能挑已捕宽：批图按宽度定形（行数/记录槽/scratch），跨宽借图
+        // = 行布局错位（M2 的 P0 家族）⇒ 绝不跨宽。
+        let prod_depth = self.dev.spec_rt.depth;
+        let mut ready: Vec<BatchReady> = Vec::new();
+        if self.dev.spec_rt.batch_spec_enabled
+            && !self.dev.spec_rt.batch_verify_disabled
+            && self.boot.cfg.knobs.max_batch >= 2
+            && prod_depth > 0
+            && tp_spec_batch_ready
+            && !self.head_split_active()
+            && !self.sel.has_view()
+        {
+            for (i, a) in self.turns.active.iter().enumerate() {
+                if a.fed < a.prompt_ids.len()
+                    || a.spec.spec_degraded
+                    || a.spec.adaptive_downshift
+                    || spec_depths[i] != prod_depth
+                {
+                    continue;
+                }
+                let need = (a.fed + prod_depth + 1).div_ceil(page).max(1);
+                let no_hole = self
+                    .bank
                     .parts()
                     .sessions
                     .session(a.session_id)
@@ -2990,40 +3023,45 @@ impl<D: DeviceClient> RunningEngine<D> {
                             .iter()
                             .take(need)
                             .any(|b| *b == PENDING_LOAD_PLACEHOLDER)
-                    })
-            });
-        // M2 批 verify 原型（2026-11-24）：首路正常，第二路在长输出下目标/草稿
-        // 状态仍会漂移；默认关，保留代码与图族供后续修复。生产走单 turn spec。
-        // 运行期开关(初值 = 编译期 `M2_BATCH_VERIFY`;门可翻转做单 boot A/B)
-        let batch_spec_wip = self.dev.spec_rt.batch_spec_enabled;
-        let spec_batch_ok = batch_spec_wip
-            && !self.dev.spec_rt.batch_verify_disabled
-            && self.boot.cfg.knobs.max_batch >= 2
-            && self.dev.spec_rt.depth > 0
-            && self.turns.active.len() >= 2
-            && self.turns.active.iter().all(|a| {
-                a.fed >= a.prompt_ids.len()
-                    && !a.spec.spec_degraded
-                    && a.spec.adaptive_downshift == false
-            })
-            && spec_depths.iter().all(|&d| d > 0 && d == spec_depths[0])
-            && no_host_holes
-            && self.dev.graphs.spec_batch_verify().is_some()
-            && tp_spec_batch_ready
-            && !self.head_split_active()
-            && !self.sel.has_view();
-        if spec_batch_ok && matches!(plan.kind, crate::sched_policy::Kind::Decode) {
-            let depth = spec_depths[0];
-            let n = self.turns.active.len().min(2);
-            let mut rows = Vec::with_capacity(n);
-            for i in 0..n {
-                rows.push(self.spec_row_of(i, depth)?);
+                    });
+                if no_hole {
+                    ready.push(BatchReady {
+                        idx: i,
+                        fed: a.fed,
+                        turn: a.id,
+                    });
+                }
             }
-            self.turns.select(None);
-            return Ok(SchedulerOutput::Step {
-                begin,
-                action: StepAction::BatchSpec { rows },
-            });
+            // **最少推进优先**：无状态轮转 ⇒ 落后的一路先被批；批完它前进后
+            // 自然轮到别人，不会把某几路饿死。
+            ready.sort_by_key(|r| (r.fed, r.turn));
+        }
+        if matches!(plan.kind, crate::sched_policy::Kind::Decode) {
+            let width = if ready.len() >= 2 {
+                self.dev
+                    .graphs
+                    .spec_batch_widths()
+                    .filter(|&w| w <= ready.len() && w <= self.boot.cfg.knobs.max_batch)
+                    .max()
+            } else {
+                None
+            };
+            if let Some(n) = width {
+                // 选定后**按 active 序**排回去：批内行组序是 fold/propose/记录的
+                // 位置基准（`turn_idx·rows_per`），"谁先谁后"只应当在**挑选**时
+                // 生效；全就绪档因此与旧实现逐位同序（2 路零行为变化）。
+                let mut picked: Vec<usize> = ready.iter().take(n).map(|r| r.idx).collect();
+                picked.sort_unstable();
+                let mut rows = Vec::with_capacity(n);
+                for i in picked {
+                    rows.push(self.spec_row_of(i, prod_depth)?);
+                }
+                self.turns.select(None);
+                return Ok(SchedulerOutput::Step {
+                    begin,
+                    action: StepAction::BatchSpec { rows },
+                });
+            }
         }
 
         // P3 批：行数（几何闸）仍由引擎定，策略只说"该批"。

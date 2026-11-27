@@ -136,6 +136,14 @@ pub struct GraphPlanDesc {
     /// 捕获 slab 固定档占用中(knobs.capture_slab_mb.is_some();true =
     /// 跳过 warmup 计量 hint,用固定档 —— 测试/诊断兼容臂)
     pub slab_fixed: bool,
+    /// **显式捕获 slab 档（MiB；None = 按 `slab_fixed`/warmup 计量）**。
+    ///
+    /// 用途：行数随批宽变大的图（批 verify）在**非主 rank** 上 warmup 计量
+    /// 实测为 0（该 rank 的部分路径不分配）⇒ 动态定尺会算出 10MiB 的假值、
+    /// 捕获中途爆。这里给一个与 rank 无关的**固定上限**（写进 slab hint，
+    /// 由 `graph_begin` 消费）。仅当运维显式设了 `cuda.capture_slab_mb > 0`
+    /// 时才被它覆盖。
+    pub slab_mb: Option<usize>,
     /// 槽回读诊断打印(knobs.probes.debug;显式依赖律,原 OWL_DEBUG)
     pub debug_probe: bool,
     /// **捕获窗锚定活性回收**(M1;缺省 false = 历史 plain 口径)。
@@ -165,6 +173,7 @@ impl Default for GraphPlanDesc {
             outputs: Vec::new(),
             capture: false,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             reclaim_capture: false,
             warmup: true,
@@ -435,6 +444,10 @@ impl<D: DeviceClient> GraphPlan<D> {
             }
         }
 
+        // 显式档：写进 hint，由 `graph_begin` 消费（不受 warmup 计量影响）
+        if let Some(mb) = desc.slab_mb {
+            owl_shared::slab_hint::set_hint(mb << 20);
+        }
         // ── 捕获(两道预检;窗内硬错直接上抛)──
         let outcome = if desc.capture {
             let r = sess.try_capture().await;
@@ -994,6 +1007,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture: false,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1106,6 +1120,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture: true,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1149,6 +1164,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture: true,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1209,6 +1225,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1311,6 +1328,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             reclaim_capture: true, // ← 唯一差别
             warmup: true,

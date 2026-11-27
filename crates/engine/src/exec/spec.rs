@@ -172,10 +172,12 @@ pub(crate) struct SpecPrepared {
     xqa_pt_v: Vec<f32>,
     /// 批 verify 预计算结果（None = 本函数自己跑 verify_round）
     verify: Option<SpecVerify>,
-    /// 本 turn 属于双 turn 合批轮（finish 走两 rank 对称的 eager fold）
+    /// 本 turn 属于多路合批轮（finish 走两 rank 对称的 eager fold）
     batch: bool,
-    /// 合批轮里本 turn 的行组号（0/1）：fold 从批图记录的 `turn_idx·rows_per` 行起折。
+    /// 合批轮里本 turn 的行组号（0..W）：fold 从批图记录的 `turn_idx·rows_per` 行起折。
     turn_idx: Option<usize>,
+    /// 合批轮宽度 W（= 本轮批图的行组数）；None = 单 turn。
+    batch_w: Option<usize>,
 }
 
 pub(crate) struct SpecVerify {
@@ -341,6 +343,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             verify: None,
             batch: false,
             turn_idx: None,
+            batch_w: None,
         })
     }
 
@@ -390,6 +393,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             verify,
             batch,
             turn_idx,
+            batch_w,
         } = p;
         let prof = self.boot.probes.step_profile;
         let mut t_rollback = std::time::Duration::ZERO;
@@ -994,9 +998,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 而 fold 图在 TP2 双流下正确。⇒ 让 M2 重新走 fold 图（同时省 ~20ms/轮）。
         let eager_fold =
             self.boot.probes.force_eager_fold || self.dev.spec_rt.force_eager_fold;
-        // **批记录直折**（2026-11-27）：合批轮里 `records` 直接就是批 verify 图的
-        // 2×rows_per 行记录块（stage 不再搬）⇒ fold 用 `cu=[lo, lo+rows]` 折本 turn 那一段。
-        let fold_lo = turn_idx.map(|t| t * (depth + 1));
+        // **批记录直折**（2026-11-27）：合批轮里 `records` 直接就是**同宽**批 verify
+        // 图的 W×rows_per 行记录块（stage 不再搬）⇒ fold 用 `cu=[lo, lo+rows]` 折本 turn 那一段。
+        let fold_lo = turn_idx
+            .zip(batch_w)
+            .map(|(t, w)| (w, t * (depth + 1)));
         if m < depth {
             let ts = std::time::Instant::now();
             // 记录齐 = 可折(图态桶 / eager fold_tree 两路都吃记录);
@@ -1318,9 +1324,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             .ok_or_else(|| owl_models::ModelError::Msg("spec 轮零事件(空块?)".into()))
     }
 
-    /// **双 turn target verify**（M2）：一次 T=2·(depth+1) 前向。
+    /// **多路 target verify**（M2）：一次 T=W·(depth+1) 前向（W = `preps.len()`，
+    /// 必须等于一张已捕获的批宽）。
     ///
-    /// 输入：两路 prepare 后的 block/pos/GDN 行；页表按行平铺。
+    /// 输入：各路 prepare 后的 block/pos/GDN 行；页表按行平铺。
     /// 图 = `spec_batch_verify`（v2 seq 臂；无 FI/XQA），输出留在图输出槽，
     /// 由 `stage_batch_turn` 逐 turn 拷回单 verify 图后走既有 finish。
     async fn verify_round_batch(
@@ -1328,11 +1335,17 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         preps: &[&SpecPrepared],
         depth: usize,
     ) -> Result<std::time::Duration> {
-        if preps.len() != 2 {
-            return Err(ModelError::Msg(format!(
-                "batch spec 只支持 2 路（得 {}）",
-                preps.len()
-            )));
+        let width = preps.len();
+        if width < 2
+            || self
+                .dev
+                .graphs
+                .spec_batch_verify(width)
+                .is_none()
+        {
+            return Err(ModelError::EngineInvariant {
+                what: format!("batch spec 宽度 {width} 无图（调度门应拦住）"),
+            });
         }
         let rows_per = depth + 1;
         let total_rows = rows_per * preps.len();
@@ -1347,7 +1360,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             && self
                 .dev
                 .graphs
-                .spec_batch_verify()
+                .spec_batch_verify(width)
                 .map(|g| g.has_input("fi_q_cu"))
                 .unwrap_or(false);
         let mut fi_q_cu: Vec<f32> = Vec::new();
@@ -1476,11 +1489,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if let Some(spec) = fi_spec {
             let (dev, peer) = (&mut self.dev, self.peer.as_mut());
             match peer {
-                None => dev.batch_verify_plan_sync(spec).await?,
+                None => dev.batch_verify_plan_sync(spec, width).await?,
                 Some(p) => {
                     let (r0, r1) = crate::exec::join2(
-                        dev.batch_verify_plan_sync(spec),
-                        p.batch_verify_plan_sync(spec),
+                        dev.batch_verify_plan_sync(spec, width),
+                        p.batch_verify_plan_sync(spec, width),
                     )
                     .await;
                     r1?;
@@ -1493,7 +1506,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             match peer {
                 None => {
                     dev.graphs
-                        .spec_batch_verify_mut()
+                        .spec_batch_verify_mut(width)
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "spec batch verify 图缺席（调度门失守）".into(),
                         })?
@@ -1501,12 +1514,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         .await?;
                 }
                 Some(p) => {
-                    let g0 = dev.graphs.spec_batch_verify_mut().ok_or_else(|| {
+                    let g0 = dev.graphs.spec_batch_verify_mut(width).ok_or_else(|| {
                         ModelError::EngineInvariant {
                             what: "spec batch verify 图缺席（rank0）".into(),
                         }
                     })?;
-                    let g1 = p.graphs.spec_batch_verify_mut().ok_or_else(|| {
+                    let g1 = p.graphs.spec_batch_verify_mut(width).ok_or_else(|| {
                         ModelError::EngineInvariant {
                             what: "spec batch verify 图缺席（rank1）".into(),
                         }
@@ -1530,7 +1543,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             match peer {
                 None => {
                     dev.graphs
-                        .spec_batch_verify_mut()
+                        .spec_batch_verify_mut(width)
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "spec batch verify 图自毁".into(),
                         })?
@@ -1539,12 +1552,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         .await?;
                 }
                 Some(p) => {
-                    let g0 = dev.graphs.spec_batch_verify_mut().ok_or_else(|| {
+                    let g0 = dev.graphs.spec_batch_verify_mut(width).ok_or_else(|| {
                         ModelError::EngineInvariant {
                             what: "spec batch verify 图自毁(rank0)".into(),
                         }
                     })?;
-                    let g1 = p.graphs.spec_batch_verify_mut().ok_or_else(|| {
+                    let g1 = p.graphs.spec_batch_verify_mut(width).ok_or_else(|| {
                         ModelError::EngineInvariant {
                             what: "spec batch verify 图自毁(rank1)".into(),
                         }
@@ -1577,13 +1590,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         elapsed: std::time::Duration,
     ) -> Result<Vec<SpecVerify>> {
         let rows_per = depth + 1;
-        let total_rows = rows_per * preps.len();
+        let width = preps.len();
+        let total_rows = rows_per * width;
         let n_records = self.dev.pool.gdn_count()
             * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
-        // **记录不搬**（2026-11-27）：直折图把记录槽直接绑在批图 `r{i}` 上，
-        // fold 用 `cu=[turn·rows_per, …]` 折本 turn 那一段 ⇒ 每轮省 384×2 条 D2D。
+        // **记录不搬**（2026-11-27）：直折图把记录槽直接绑在**同宽**批图 `r{i}` 上，
+        // fold 用 `cu=[turn·rows_per, …]` 折本 turn 那一段 ⇒ 每轮省数百条 D2D。
         // 直折图缺席时退回"搬记录 + 本 ring fold 图"（旧路，正确性等价）。
-        let direct_rec = self.dev.graphs.has_fold_batch();
+        let direct_rec = self.dev.graphs.has_fold_batch(width);
         // 恒搬项：hid + taps + cand（`cand` 只在采样图里存在，缺则跳）
         let mut names: Vec<String> = vec!["hid".into(), "cand".into()];
         for i in 0..5 {
@@ -1600,7 +1614,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // `[copyb-dst-arg] 跨账本块`。dst = 本 ring 自己的 verify 图输出槽
         //（slot 0 = `verify`，其余 = `verify_ring`）⇒ 天然隔离，无需结果缓冲。
         let build = |graphs: &crate::graph::graph_fleet::GraphFleet<D>| -> Result<Vec<_>> {
-            let bg = graphs.spec_batch_verify().ok_or_else(|| {
+            let bg = graphs.spec_batch_verify(width).ok_or_else(|| {
                 ModelError::EngineInvariant {
                     what: "batch verify 图缺席(stage)".into(),
                 }
@@ -1715,11 +1729,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let d_copy = t_copy.elapsed();
         let t_tok = std::time::Instant::now();
-        // ── 贪心档：批图 `tok` 槽（16 行 argmax）一次读完，逐路切片 ──
+        // ── 贪心档：批图 `tok` 槽（W·rows 行 argmax）一次读完，逐路切片 ──
         let toks = self
             .dev
             .graphs
-            .spec_batch_verify_mut()
+            .spec_batch_verify_mut(width)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "batch verify 图缺席(stage tok)".into(),
             })?
@@ -1813,9 +1827,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let bg = self
                     .dev
                     .graphs
-                    .spec_batch_verify()
+                    .spec_batch_verify(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
-                        what: "batch verify 图缺席(stage records)".into(),
+                        what: format!("batch verify 图缺席(stage records, width={width})"),
                     })?;
                 for i in 0..n_records {
                     records.push(bg.output_block(&format!("r{i}")).ok_or_else(|| {
@@ -1859,14 +1873,20 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         &mut self,
         rows: Vec<crate::scheduler::SpecRow>,
     ) -> Result<TurnEvent> {
-        if rows.len() != 2 {
-            return Err(ModelError::Msg(format!(
-                "execute_batch_spec_round 需要 2 行（得 {}）",
-                rows.len()
-            )));
+        let width = rows.len();
+        if width < 2 || self.dev.graphs.spec_batch_verify(width).is_none() {
+            return Err(ModelError::EngineInvariant {
+                what: format!("execute_batch_spec_round: 宽度 {width} 无图（调度门应拦住）"),
+            });
+        }
+        if rows.iter().any(|r| r.depth != rows[0].depth) {
+            return Err(ModelError::EngineInvariant {
+                what: "execute_batch_spec_round: 批内 depth 不一致".into(),
+            });
         }
         // **合批轮事实计数**（门用：证明"确实合批了"，否则恒等门是空的）
         mcnt("spec.batch.round", 1);
+        mcnt(&format!("spec.batch.round.w{width}"), 1);
         let depth = rows[0].depth;
         let t_begin = std::time::Instant::now();
         // 分段计时(轻量,`probes.step_profile` 门控;不读任何设备数据)
@@ -1874,7 +1894,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let mut t_gate = std::time::Duration::ZERO;
         let mut t_stage = std::time::Duration::ZERO;
         let mut t_exec = std::time::Duration::ZERO;
-        let mut preps: Vec<(u64, SpecPrepared)> = Vec::with_capacity(2);
+        let mut preps: Vec<(u64, SpecPrepared)> = Vec::with_capacity(width);
         let t_prep0 = std::time::Instant::now();
         for r in rows.iter() {
             self.turns.select(Some(r.turn));
@@ -1888,6 +1908,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 .await?;
             p.batch = true;
             p.turn_idx = Some(preps.len());
+            p.batch_w = Some(width);
             preps.push((r.turn, p));
         }
         t_prep = t_prep0.elapsed();
@@ -1903,7 +1924,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let g = self
                     .dev
                     .graphs
-                    .spec_batch_verify()
+                    .spec_batch_verify(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 diag: batch verify 图缺席(identity)".into(),
                     })?;
@@ -1983,7 +2004,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let batch_tap = self
                     .dev
                     .graphs
-                    .spec_batch_verify_mut()
+                    .spec_batch_verify_mut(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 solo-compare: 批图缺席(tap)".into(),
                     })?
@@ -2006,7 +2027,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let lg = self
                     .dev
                     .graphs
-                    .spec_batch_verify_mut()
+                    .spec_batch_verify_mut(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 solo-compare: 批图缺席".into(),
                     })?
@@ -2095,7 +2116,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     let bg = self
                         .dev
                         .graphs
-                        .spec_batch_verify_mut()
+                        .spec_batch_verify_mut(width)
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "M2 diag: 批图缺席(tok)".into(),
                         })?;
@@ -2168,7 +2189,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     let lg1 = self
                         .dev
                         .graphs
-                        .spec_batch_verify_mut()
+                        .spec_batch_verify_mut(width)
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "M2 solo-compare: 批图缺席(logits1)".into(),
                         })?
@@ -2223,7 +2244,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let lg = self
                 .dev
                 .graphs
-                .spec_batch_verify_mut()
+                .spec_batch_verify_mut(width)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "M2 diag: batch verify 图缺席".into(),
                 })?
@@ -2232,7 +2253,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let tap = self
                 .dev
                 .graphs
-                .spec_batch_verify_mut()
+                .spec_batch_verify_mut(width)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "M2 diag: batch verify 图缺席(tap)".into(),
                 })?
@@ -2245,7 +2266,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             if let Ok(hb) = self
                 .dev
                 .graphs
-                .spec_batch_verify_mut()
+                .spec_batch_verify_mut(width)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "M2 diag: batch verify 图缺席(selfcheck)".into(),
                 })
@@ -2258,7 +2279,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     let g = self
                         .dev
                         .graphs
-                        .spec_batch_verify_mut()
+                        .spec_batch_verify_mut(width)
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "M2 diag: batch verify 图缺席(selfcheck hid)".into(),
                         })?;
@@ -2268,7 +2289,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let hb = self
                     .dev
                     .graphs
-                    .spec_batch_verify_mut()
+                    .spec_batch_verify_mut(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 diag: batch verify 图缺席(selfcheck hid2)".into(),
                     })?
@@ -2306,7 +2327,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let hb = self
                     .dev
                     .graphs
-                    .spec_batch_verify_mut()
+                    .spec_batch_verify_mut(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 diag: batch verify 图缺席(hid rows)".into(),
                     })?
@@ -2335,7 +2356,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let v = self
                     .dev
                     .graphs
-                    .spec_batch_verify_mut()
+                    .spec_batch_verify_mut(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 diag: batch verify 图缺席(head)".into(),
                     })?
@@ -2361,7 +2382,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let tp = self
                     .dev
                     .graphs
-                    .spec_batch_verify_mut()
+                    .spec_batch_verify_mut(width)
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "M2 diag: batch verify 图缺席(tap rows)".into(),
                     })?
@@ -2388,7 +2409,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let r0 = self
                 .dev
                 .graphs
-                .spec_batch_verify_mut()
+                .spec_batch_verify_mut(width)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "M2 diag: batch verify 图缺席(r0)".into(),
                 })?
@@ -2491,26 +2512,26 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let (tap, row_elems) = self
                 .dev
                 .graphs
-                .spec_batch_verify_mut()
+                .spec_batch_verify_mut(width)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: "批 verify 防呆门: batch verify 图缺席".into(),
                 })?
-                .read_output_f32_rows_head("tap0", 2 * (depth + 1), 64)
+                .read_output_f32_rows_head("tap0", width * (depth + 1), 64)
                 .await?;
             if row_elems < 64 {
                 return Err(ModelError::EngineInvariant {
                     what: format!("批 verify 防呆门: tap0 行宽 {row_elems} < 64"),
                 });
             }
-            if tap.len() < 2 * depth1 * 64 {
+            if tap.len() < width * depth1 * 64 {
                 return Err(ModelError::EngineInvariant {
                     what: format!(
-                        "批 verify 防呆门: tap0 元素数 {} 不足以覆盖两行组",
+                        "批 verify 防呆门: tap0 元素数 {} 不足以覆盖 {width} 行组",
                         tap.len()
                     ),
                 });
             }
-            let per = tap.len() / (2 * depth1);
+            let per = tap.len() / (width * depth1);
             let mag = |base: usize| -> f32 {
                 (0..depth1)
                     .map(|r| {
@@ -2520,16 +2541,21 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     .sum::<f32>()
                     / depth1 as f32
             };
-            let (m0, m1) = (mag(0), mag(depth1));
-            let ratio = if m0.min(m1) > 0.0 {
-                m0.max(m1) / m0.min(m1)
+            // 量级失衡判据：**任意两路**比值越界都算（旧版只看 turn0/turn1）。
+            let mags: Vec<f32> = (0..width).map(|t| mag(t * depth1)).collect();
+            let (mn, mx) = mags.iter().fold((f32::INFINITY, 0f32), |(a, b), &x| {
+                (a.min(x), b.max(x))
+            });
+            let (m0, m1) = (mags.first().copied().unwrap_or(0.0), mn);
+            let ratio = if mn > 0.0 {
+                mx / mn
             } else {
                 f32::INFINITY
             };
             if !(ratio.is_finite() && ratio <= TAP_IMBALANCE_MAX) {
                 owl_shared::log_error!(
                     "spec-batch",
-                    "批 verify 两行组 taps 量级失衡(m0={m0:.2} m1={m1:.2} ratio={ratio:.2} > {TAP_IMBALANCE_MAX}) ⇒ 拒本轮合批（疑似第二行组残差污染，见 2026-11-25 台账）"
+                    "批 verify 多行组 taps 量级失衡(turn0={m0:.2} min={m1:.2} ratio={ratio:.2} > {TAP_IMBALANCE_MAX}) ⇒ 拒本轮合批（疑似行组残差污染，见 2026-11-25 台账）"
                 );
                 batch_verify_ok = false;
                 self.dev.spec_rt.batch_verify_disabled = true;
@@ -2547,113 +2573,56 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             Vec::new()
         };
         t_stage = t_stage0.elapsed();
-        let (turn0, mut p0) = preps.remove(0);
-        self.turns.select(Some(turn0));
-        if batch_verify_ok {
-            let v0 = staged.remove(0);
-            if self.boot.probes.draft_trace {
-                owl_shared::log_info!(
-                    "spec-diag",
-                    "M2 staged turn={turn0} pos={} ids={:?}",
-                    p0.pos,
-                    v0.ids
-                );
-            }
-            p0.verify = Some(v0);
-        }
         // batch_verify_ok=false ⇒ p.verify 留 None ⇒ execute_spec_round 自跑
         // 单 turn verify（快照仍走 p.snap_slot 的批槽，fold 语义不变）。
         t_stage = t_stage0.elapsed();
         let t_exec0 = std::time::Instant::now();
-        let (t0_tok, t0_pos, t0_gdn, t0_depth) = (p0.token, p0.pos, p0.gdn_slot, p0.depth);
-        let ev0 = self
-            .execute_spec_round(
-                t0_tok,
-                t0_pos,
-                [0u32; owl_shared::config::SPEC_VERIFY_ROWS_MAX + 1],
-                t0_gdn,
-                false,
-                t0_depth,
-                Some(p0),
-            )
-            .await?;
-        let mut first_q = std::collections::VecDeque::from([ev0]);
-        first_q.append(&mut self.turns.pending_events);
-        let (turn1, mut p1) = preps.remove(0);
-        self.turns.select(Some(turn1));
-        // 第二路已在 stage 合并时搬完 ⇒ 这里只取结果（零设备动作）
-        let v1_opt = if batch_verify_ok {
-            Some(staged.remove(0))
-        } else {
-            None
-        };
-        if let Some(v1) = v1_opt.as_ref() {
-        if self.boot.probes.m2_diag_stage {
-            owl_shared::log_info!(
-                "spec-diag",
-                "M2 staged turn={turn1} pos={} ids={:?}",
-                p1.pos,
-                v1.ids
-            );
-            let tap = self
-                .dev
-                .graphs
-                .verify_mut(depth)?
-                .read_output_f32("tap0")
+        // 逐 turn finish（顺序与行组布局同序：turn t 的输出槽段 = t·rows_per）
+        let mut first_q: std::collections::VecDeque<TurnEvent> =
+            std::collections::VecDeque::new();
+        let mut finished: Vec<(u64, Option<u32>)> = Vec::with_capacity(width);
+        for (_ti, (turn, mut p)) in preps.into_iter().enumerate() {
+            self.turns.select(Some(turn));
+            if batch_verify_ok {
+                let v = staged.remove(0);
+                if self.boot.probes.draft_trace {
+                    owl_shared::log_info!(
+                        "spec-diag",
+                        "M2 staged turn={turn} slot={} pos={} ids={:?}",
+                        p.gdn_slot,
+                        p.pos,
+                        v.ids
+                    );
+                }
+                p.verify = Some(v);
+            }
+            let (tok, pos, gdn, d) = (p.token, p.pos, p.gdn_slot, p.depth);
+            let ev = self
+                .execute_spec_round(
+                    tok,
+                    pos,
+                    [0u32; owl_shared::config::SPEC_VERIFY_ROWS_MAX + 1],
+                    gdn,
+                    false,
+                    d,
+                    Some(p),
+                )
                 .await?;
-            let per = tap.len() / (depth + 1);
-            let sum = |r: &[f32]| r.iter().take(64).map(|x| x.abs()).sum::<f32>();
-            owl_shared::log_info!(
-                "spec-diag",
-                "M2 staged tap0 turn={turn1} head={:?} sum0={:.3}",
-                &tap[..4.min(tap.len())],
-                sum(&tap[..per.min(tap.len())])
-            );
-            let r0 = self
-                .dev
-                .graphs
-                .verify_mut(depth)?
-                .read_output_f32("r0")
-                .await?;
-            owl_shared::log_info!(
-                "spec-diag",
-                "M2 staged r0 turn={turn1} head={:?} sum0={:.3}",
-                &r0[..4.min(r0.len())],
-                sum(&r0[..per.min(r0.len())])
-            );
+            if first_q.is_empty() {
+                first_q.push_back(ev);
+                first_q.append(&mut self.turns.pending_events);
+            } else {
+                first_q.push_back(ev);
+            }
+            if self.boot.probes.draft_trace {
+                let last = self.turns.active_by_id(turn).and_then(|a| a.out.last().copied());
+                finished.push((turn, last));
+            }
         }
-        }
-        if let Some(v1) = v1_opt {
-            p1.verify = Some(v1);
-        }
-        let (t1_tok, t1_pos, t1_gdn, t1_depth) = (p1.token, p1.pos, p1.gdn_slot, p1.depth);
-        let ev1 = self
-            .execute_spec_round(
-                t1_tok,
-                t1_pos,
-                [0u32; owl_shared::config::SPEC_VERIFY_ROWS_MAX + 1],
-                t1_gdn,
-                false,
-                t1_depth,
-                Some(p1),
-            )
-            .await?;
         if self.boot.probes.draft_trace {
-            let last0 = self
-                .turns
-                .active_by_id(turn0)
-                .and_then(|a| a.out.last().copied());
-            let last1 = self
-                .turns
-                .active_by_id(turn1)
-                .and_then(|a| a.out.last().copied());
-            owl_shared::log_info!(
-                "spec-diag",
-                "M2 after finish turn0={turn0} out_last={last0:?} turn1={turn1} out_last={last1:?}"
-            );
+            owl_shared::log_info!("spec-diag", "M2 after finish last_out={finished:?}");
         }
         let mut rest = std::mem::take(&mut self.turns.pending_events);
-        first_q.push_back(ev1);
         first_q.append(&mut rest);
         self.turns.pending_events = first_q;
         t_exec = t_exec0.elapsed();
@@ -2661,7 +2630,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             // 轻量归因(不读设备):prep / verify / gate / stage(两路) / exec(两路 fold+propose)
             owl_shared::log_info!(
                 "spec-batch",
-                "批轮 总={:?} prep={:?} verify={t_v:?} gate={:?} stage={:?} exec={:?}",
+                "批轮 W={width} 总={:?} prep={:?} verify={t_v:?} gate={:?} stage={:?} exec={:?}",
                 t_begin.elapsed(),
                 t_prep,
                 t_gate,
@@ -2699,8 +2668,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         eager: bool,
         // 批轮栅栏（见 `fold_step_dev`）：只有 M2 批路径需要，单流恒 false。
         fence_after: bool,
-        // 批记录直折的行起点（None = 旧路：折本 ring 单 verify 图的记录）
-        rec_lo: Option<usize>,
+        // 批记录直折（None = 旧路：折本 ring 单 verify 图的记录）；
+        // Some((宽 W, 行起点 lo)) —— 记录块属于「同宽」批 verify 图。
+        rec_lo: Option<(usize, usize)>,
     ) -> Result<()> {
         if rows == 0 || rows > depth {
             return Err(ModelError::Msg(format!(

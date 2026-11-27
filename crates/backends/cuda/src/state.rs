@@ -2239,7 +2239,7 @@ impl GpuCtx {
         let cap_total = cap.cap;
         let (off, cap_n) = cap.arena.carve(n, cap_total).ok_or_else(|| {
             ModelError::Msg(format!(
-                "捕获 slab 耗尽:需 {n}B(峰值 {cap_total} 已满)—— 探针定尺失准或 OWL_CAPTURE_SLAB_MB 固定档过小"
+                "捕获 slab 耗尽(块 {name}):需 {n}B(峰值 {cap_total} 已满)—— 探针定尺失准或 OWL_CAPTURE_SLAB_MB 固定档过小"
             ))
         })?;
         let local = self.next_block;
