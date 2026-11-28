@@ -309,6 +309,7 @@ impl Model {
             vlm_image: ctx.vlm_image,
             vlm_rope: ctx.vlm_rope,
             q_sink: ctx.q_sink,
+            mixed: ctx.mixed,
         }
     }
 
