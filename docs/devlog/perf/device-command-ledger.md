@@ -1016,6 +1016,12 @@ env 退场),**缺省 0 = 关** ⇒ 本分支的分档判据自动跟随配置,�
 eager 解码)。27B 的 prefill(每节点数百 µs GPU)与图回放 decode 都不属于这类 ⇒
 **缺省保持 `block_pool_bytes = 0`**;代码保持中性(池关 ⇒ `emit_launch` 走单条)。
 
+> **2026-11-28 更新（只推翻 tiny-T 档）**：本结论基于大 chunk（GPU 已满）。
+> tiny-T（≤128 tok）在 split-K 后 GPU 成本下降，`block_pool_bytes=0` 的
+> **逐节点 `launch().await`** 重新成为主项：tail eval 146ms → 池 128MiB
+> 后 42–50ms，1.3k B TTFT 1.36→0.94–1.13s，C2 p99 163→140ms。
+> 生产解释器块池现固定 **128MiB**；见 `docs/devlog/spec/并发decode-执行模型与验收.md` N1。
+
 ### 真正的下一刀(据本账)
 
 1. server 侧 `srv.seg.fam` **123 µs/发射**(4096 次/趟 ⇒ 503 ms):注册表 execute 的
@@ -1133,3 +1139,17 @@ fi 75 ms(**470 µs/次**,160 次)· 其余小额。
 - **未采纳**:`[spec] method`(与 main 的 `draft=auto` 两套 schema);
   `tp_ar_fused`(噪声内 + 字段注写“只非 fp8”)。**已接**:
   marlin `thread_local` + 每 256 条窗口均值(探针-only,见 §13.10(A) 更正)。
+
+## 13.12 N4 未归还清单清零（2026-11-28，N8）
+
+C6 里每 turn 13 块 / 1188 KiB 的 WARN 不是单点泄漏，四个真因均已收口：
+
+| # | 真因 | 修法 |
+|---|---|---|
+| 1 | `GraphPlan::fi_plan_out` 每步现分配，归 `Turn(t)` | 每张图缓存一个；`Owner::System` + `AssetClass::Graph`，`close()` 归还 |
+| 2 | DFlash2 fold 用 `multi_scoped`（keep_roots）但根是副作用占位 | 两处改 `eval_ops_side_effect_env` |
+| 3 | DFlash2 prefill 误留 MTP `seed_hidden` | 仅 `as_mtp().is_some()` 时保留 |
+| 4 | 双 rank 首轮 eager propose 的 peer `(root, arena)` 被 `r1?` 丢弃 | 在 rank1 face 上显式 free（root + arena，去重） |
+
+复测（2×3090 Ti / TP2 / 512 tok × 2 路 / spec on）：N4 WARN **0**、
+N4 兜底释放 **0**。新增单测：FI 哑输出块按图缓存、`close()` 释放。

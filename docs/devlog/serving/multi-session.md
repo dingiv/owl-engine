@@ -45,8 +45,9 @@ owl 服务端**不存对话历史**(瘦服务端):多轮 = 客户端按 OpenAI �
 
 - `tokio::sync::Semaphore(max_concurrency)`,HTTP accept 后每连接
   acquire 一 permit,**持有至连接服务完毕**(长连接 = 占一位)。
-- 超出 max_concurrency 的连接**排队等待**(本地友好,不回 429);
-  客户端超时自行管理。
+- 超出 max_concurrency 的请求按 `[runtime] admission_on_full` 处置：
+  `reject` **立即 429**（`no_slot`）；`queue:<ms>` 有界等待后 429
+  （`queue_timeout`），不再无界排队（2026-11-28 N7）。
 - 启动 fail-fast 校验:`knobs.gdn_slots ≥ max_concurrency`(格不足 =
   活跃会话 LRU 互踩 → 状态污染,账外组合不静默)。
 
