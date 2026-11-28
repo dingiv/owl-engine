@@ -250,13 +250,16 @@ mod tests {
     #[test]
     fn snapshot_management_eviction_demo() {
         use owl_store::{
-            ChainHash, SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapKey, SnapRole,
-            StateStore, Tier,
+            ChainHash, SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapKey, SnapRole, StateStore,
+            Tier,
         };
         use std::collections::BTreeMap;
 
         let mut state = StateStore::new(1, 1024);
-        let policy = SnapAdmitPolicy { session_cap: 30, session_device_cap: 0 };
+        let policy = SnapAdmitPolicy {
+            session_cap: 30,
+            session_device_cap: 0,
+        };
         let mut live: BTreeMap<usize, SnapKey> = BTreeMap::new();
         let mut was_tail: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut victims = 0usize;
@@ -293,13 +296,7 @@ mod tests {
                 let _ = state.reclassify_snap(key, role);
             }
 
-            let admit = state.admit_snap(
-                7,
-                new_key,
-                SnapDurability::Durable,
-                policy,
-                &[],
-            );
+            let admit = state.admit_snap(7, new_key, SnapDurability::Durable, policy, &[]);
             let mut victim = None;
             match admit {
                 SnapAdmit::Add => {}
@@ -389,7 +386,16 @@ mod tests {
             dense_keys.push(key);
         }
         let new_key = SnapKey::at_boundary(ChainHash::new(160000));
-        match dense.admit_snap(8, new_key, SnapDurability::Durable, SnapAdmitPolicy { session_cap: 9, session_device_cap: 0 }, &[]) {
+        match dense.admit_snap(
+            8,
+            new_key,
+            SnapDurability::Durable,
+            SnapAdmitPolicy {
+                session_cap: 9,
+                session_device_cap: 0,
+            },
+            &[],
+        ) {
             SnapAdmit::Replace(v) => {
                 let at = dense.snap_session(v).map(|(_, d)| d).unwrap_or(0);
                 println!("dense victim at={at}（应命中 20.4K 密集簇，而不是最老 4K）");

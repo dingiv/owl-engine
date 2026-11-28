@@ -325,6 +325,9 @@ pub(crate) fn conv_fwd(
     x: &TensorOps,
     w: &TensorOps,
     state: &TensorOps,
+    // **出态分离**（2026-11-27）：`Some` = 读 `state`、写这里（fold：读 spec
+    // 快照、写主池）；`None` = 旧原地行为。
+    state_out: Option<&TensorOps>,
     slots: &TensorOps,
     cu_seqlens: &TensorOps,
     tokens: usize,
@@ -349,6 +352,7 @@ pub(crate) fn conv_fwd(
         .arg(x)
         .arg(w)
         .arg(state)
+        .arg(state_out.unwrap_or(state))
         .arg(slots)
         .arg(cu_seqlens)
         .arg_i32(batch as i32)
@@ -367,7 +371,10 @@ pub(crate) fn conv_fwd(
 pub fn fold_layer(
     net: &GatedDeltaNet,
     rec8: &[TensorOps],
+    // 读态（spec 快照）
     conv: &GdnBuffers,
+    // 写态（主池）；与 `conv` 同一引用 = 旧原地
+    conv_out: &GdnBuffers,
     slots: &TensorOps,
     slot_host: usize,
     cu: &TensorOps,
@@ -393,6 +400,7 @@ pub fn fold_layer(
         &rec8[0],
         &w_q,
         &conv.conv_q,
+        Some(&conv_out.conv_q),
         slots,
         cu,
         m1,
@@ -403,6 +411,7 @@ pub fn fold_layer(
         &rec8[1],
         &w_k,
         &conv.conv_k,
+        Some(&conv_out.conv_k),
         slots,
         cu,
         m1,
@@ -413,6 +422,7 @@ pub fn fold_layer(
         &rec8[2],
         &w_v,
         &conv.conv_v,
+        Some(&conv_out.conv_v),
         slots,
         cu,
         m1,
@@ -444,6 +454,7 @@ pub fn fold_layer(
             &rec8[6],
             &rec8[7],
             &conv.rec,
+            Some(&conv_out.rec),
             slots,
             cu,
             m1,
@@ -468,6 +479,8 @@ pub(crate) fn recurrence_varlen(
     g: &TensorOps,
     beta: &TensorOps,
     state: &TensorOps,
+    // **出态分离**（2026-11-27；同 `conv_fwd`）。
+    state_out: Option<&TensorOps>,
     slots: &TensorOps,
     cu_seqlens: &TensorOps,
     tokens: usize,
@@ -492,6 +505,7 @@ pub(crate) fn recurrence_varlen(
         .arg(g)
         .arg(beta)
         .arg(state)
+        .arg(state_out.unwrap_or(state))
         .arg(slots)
         .arg(cu_seqlens)
         .arg_usize(batch)
@@ -862,9 +876,39 @@ impl GatedDeltaNet {
             4,
             vec![value_dim, 4],
         );
-        let q_c = conv_fwd(&q, &w_q, &gdn.conv_q, gdn_slot, cu, tokens, key_dim, true);
-        let k_c = conv_fwd(&k, &w_k, &gdn.conv_k, gdn_slot, cu, tokens, key_dim, true);
-        let v_c = conv_fwd(&v, &w_v, &gdn.conv_v, gdn_slot, cu, tokens, value_dim, true);
+        let q_c = conv_fwd(
+            &q,
+            &w_q,
+            &gdn.conv_q,
+            ctx.gdn_out.map(|g| &g.conv_q),
+            gdn_slot,
+            cu,
+            tokens,
+            key_dim,
+            true,
+        );
+        let k_c = conv_fwd(
+            &k,
+            &w_k,
+            &gdn.conv_k,
+            ctx.gdn_out.map(|g| &g.conv_k),
+            gdn_slot,
+            cu,
+            tokens,
+            key_dim,
+            true,
+        );
+        let v_c = conv_fwd(
+            &v,
+            &w_v,
+            &gdn.conv_v,
+            ctx.gdn_out.map(|g| &g.conv_v),
+            gdn_slot,
+            cu,
+            tokens,
+            value_dim,
+            true,
+        );
 
         // qk l2norm(per-head 行,T 批量)
         let q_n = l2norm(
@@ -930,6 +974,19 @@ impl GatedDeltaNet {
             && self.hv_dim == 128
             && matches!((self.nk, self.nv), (16, 48) | (8, 24));
         let scalar_shape_ok = self.hk_dim == 128 && self.hv_dim == 128;
+        // **出态分离只服务 verify 的 varlen 小 T 路径**（2026-11-27）：chunked/
+        // scalar 两臂是 host 标量 + 原地核，拆不了出态。verify 行数 = depth+1
+        // ≤ 16（<64）⇒ 结构上到不了这两臂；到了就是装配错了，响亮拒。
+        if ctx.gdn_out.is_some()
+            && ((ctx.env.gdn.scalar && !ctx.env.gdn.chunked && tokens >= 64 && scalar_shape_ok)
+                || (ctx.env.gdn.chunked && tokens >= 64 && chunked_shape_ok))
+        {
+            return TensorOps::poisoned(
+                Dtype::F16,
+                vec![tokens, value_dim],
+                "gdn: gdn_out(出态分离)只支持 varlen 小 T 臂；chunked/scalar 臂结构上不支持",
+            );
+        }
         // 槽号真值(A13 定谳,2026-10-14):chunked/scalar 两臂的状态寻址
         // 吃 **host 标量** —— 它必须由调用方注入;缺了就是「把本会话的
         // rec 态读写到槽 0」的静默错值,故一律拒发(不陟回 varlen:
@@ -1021,7 +1078,7 @@ impl GatedDeltaNet {
                 self.hk_dim,
             )
         } else {
-            // varlen 递推批核(单发射;state 原地进出)
+            // varlen 递推批核(单发射;state 原地进出;`gdn_out` = fold 的出态)
             recurrence_varlen(
                 &q_n.reshape(vec![tokens, self.nk, self.hk_dim]),
                 &k_n.reshape(vec![tokens, self.nk, self.hk_dim]),
@@ -1029,6 +1086,7 @@ impl GatedDeltaNet {
                 &g,
                 &beta,
                 &gdn.rec,
+                ctx.gdn_out.map(|g| &g.rec),
                 gdn_slot,
                 cu,
                 tokens,

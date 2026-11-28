@@ -58,11 +58,7 @@ async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
     engine.run(loaded).await.expect("27B 装配")
 }
 
-async fn drive(
-    r: &mut RunningEngine<owl_engine::GpuFace>,
-    sid: u64,
-    prompt: &str,
-) -> Vec<u32> {
+async fn drive(r: &mut RunningEngine<owl_engine::GpuFace>, sid: u64, prompt: &str) -> Vec<u32> {
     let (sid, turn) = r
         .submit_session_ex(Some(sid), prompt, MAX_NEW, true)
         .expect("submit");

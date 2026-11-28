@@ -63,19 +63,53 @@ pub(crate) struct SpecSnapBuf {
     pub(crate) bufs: Vec<BlockN>,
 }
 
-/// 分配一份 spec GDN 快照缓冲（层 × 4；M2 批 verify 需要两份）。
+/// 分配一份 spec GDN 状态缓冲（层 × 4；单套多槽矩阵，`[gdn_slots, row]`）。
 async fn alloc_spec_snap<D: DeviceClient>(
     face: &mut D,
     dims: &ModelDims,
     n_gdn: usize,
+    n_slots: usize,
     tag: &str,
 ) -> Result<SpecSnapBuf> {
+    // **矩阵化**（2026-11-27 verify-split）：每 (层,quad) 一条缓冲，长 = 行宽 ×
+    // `n_slots` ⇒ 与 GDN 主池同形（`slots` 可直接索引）。verify 图把它烘成
+    // GDN **出态**（读主池、写这里）⇒ 主池在 verify 后仍是 state@pos，
+    // fold 原地重放即可，免掉轮首 capture + 部分接受 restore 两次 D2D。
+    let n = n_slots.max(1);
     let mut bufs = Vec::with_capacity(n_gdn * 4);
     for li in 0..n_gdn {
-        bufs.push(zero_block(face, dims.nk * dims.hk * 3, &format!("{tag}.{li}.conv_q")).await?);
-        bufs.push(zero_block(face, dims.nv * dims.hv * 3, &format!("{tag}.{li}.conv_k")).await?);
-        bufs.push(zero_block(face, dims.nv * dims.hv * 3, &format!("{tag}.{li}.conv_v")).await?);
-        bufs.push(zero_block(face, dims.nv * dims.hk * dims.hv, &format!("{tag}.{li}.rec")).await?);
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nk * dims.hk * 3,
+                &format!("{tag}.{li}.conv_q"),
+            )
+            .await?,
+        );
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nv * dims.hv * 3,
+                &format!("{tag}.{li}.conv_k"),
+            )
+            .await?,
+        );
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nv * dims.hv * 3,
+                &format!("{tag}.{li}.conv_v"),
+            )
+            .await?,
+        );
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nv * dims.hk * dims.hv,
+                &format!("{tag}.{li}.rec"),
+            )
+            .await?,
+        );
     }
     Ok(SpecSnapBuf { bufs })
 }
@@ -614,12 +648,13 @@ pub(crate) struct GdnBank {
 /// **草稿 / 投机户**:MTP、DFlash2 与 spec 回滚缓冲(与主池互斥/伴随 spec 模式)。
 pub(crate) struct DraftBank {
     /// spec 快照(E5-M2:投机轮回滚缓冲;`OWL_SPEC_DEPTH>0` 时分配)
-    /// **spec 快照缓冲（按并发槽位，2026-11-27 槽位化）**：index = `gdn_slot`。
+    /// **spec 状态缓冲（单套多槽矩阵，2026-11-27 verify-split）**：
+    /// 每 (层,quad) 一条 `[gdn_slots, row]`，index = `gdn_slot`。
     ///
-    /// 旧形态只有一份共享缓冲，两个并发请求靠"拍的顺序 + 立刻搬走"接力 ——
-    /// 那是**生命周期没绑到槽位**的典型（用户在 2026-11-27 指出）。
-    /// 现按 `max_concurrency` 开槽：每个请求只用自己槽里的快照，互不覆盖。
-    spec_snap: Vec<SpecSnapBuf>,
+    /// - verify 图把它烘成 **GDN 出态**（读主池、写这里）⇒ 主池保持 state@pos；
+    /// - eager verify / scalar 回退时它也当**回滚快照**（capture/restore）。
+    /// 旧形态是 per-slot 的 `Vec<SpecSnapBuf>`（每槽一份单行），总字节相同。
+    spec_snap: Option<SpecSnapBuf>,
     /// **最终 query replay** 的 GDN 回滚缓冲(`[kvmem].query_replay`)。
     replay_snap: Option<SpecSnapBuf>,
     /// MTP 草稿链 KV 池(E5-M2b;独立页池,1 层)
@@ -932,14 +967,14 @@ impl StatePool {
     pub(crate) fn spec_snapshot_bytes(&self) -> usize {
         self.draft
             .spec_snap
-            .iter()
+            .as_ref()
             .map(|s| {
                 s.bufs
                     .iter()
                     .map(|b| b.1 * elem_bytes(b.0.dtype))
                     .sum::<usize>()
             })
-            .sum()
+            .unwrap_or(0)
     }
 
     /// **query replay 回滚缓冲字节**。
@@ -1244,9 +1279,7 @@ impl StatePool {
     }
 
     /// 多路 spec verify v2 scratch(seqs=max_batch*(depth+1);None = 不支持批 verify)
-    pub(crate) fn batch_verify_attn_v2_scratch(
-        &self,
-    ) -> Option<owl_models::module::AttnV2Scratch> {
+    pub(crate) fn batch_verify_attn_v2_scratch(&self) -> Option<owl_models::module::AttnV2Scratch> {
         self.kv.batch_verify_attn_v2.clone()
     }
 
@@ -1536,6 +1569,31 @@ impl StatePool {
                 rec: block_leaf(&g.rec.0, vec![self.geom.gdn_slots, d.nv, d.hk, d.hv]),
             })
             .collect()
+    }
+
+    /// **spec 状态缓冲的 GDN 叶组**（2026-11-27 verify-split）：与
+    /// [`Self::gdn_caches`] 同形（`[gdn_slots, ...]`），但指向 spec 缓冲。
+    /// verify 图把它烘成 **GDN 出态**（读主池、写缓冲）⇒ 主池在 verify 后仍是
+    /// state@pos，fold 原地重放；回卷路径的 capture+restore 两次 D2D 归零。
+    pub(crate) fn spec_shadow_caches(&self) -> Option<Vec<GdnLeaf>> {
+        let s = self.draft.spec_snap.as_ref()?;
+        let d = &self.geom.dims;
+        let n = self.geom.gdn_slots;
+        let mut out = Vec::with_capacity(self.gdn.gdns.len());
+        for li in 0..self.gdn.gdns.len() {
+            out.push(GdnLeaf {
+                conv_q: block_leaf(&s.bufs[li * 4].0, vec![n, d.nk * d.hk, 3]),
+                conv_k: block_leaf(&s.bufs[li * 4 + 1].0, vec![n, d.nv * d.hv, 3]),
+                conv_v: block_leaf(&s.bufs[li * 4 + 2].0, vec![n, d.nv * d.hv, 3]),
+                rec: block_leaf(&s.bufs[li * 4 + 3].0, vec![n, d.nv, d.hk, d.hv]),
+            });
+        }
+        Some(out)
+    }
+
+    /// spec 状态缓冲是否在场（verify-split 的装配门）。
+    pub(crate) fn has_spec_shadow(&self) -> bool {
+        self.draft.spec_snap.is_some()
     }
 
     /// 逐层 KV cache K 的**块句柄**(门/诊断:按槽偏移 D2H 读 K 字节)。
@@ -1926,13 +1984,14 @@ impl StatePool {
         let snap = self
             .draft
             .spec_snap
-            .get_mut(gdn_slot)
-            .ok_or_else(|| {
-                ModelError::Msg(format!(
-                    "spec 快照槽 {} 未分配（槽位数 = max_batch）",
-                    gdn_slot
-                ))
-            })?;
+            .as_mut()
+            .ok_or_else(|| ModelError::Msg("spec 状态缓冲未分配（spec 未开？）".into()))?;
+        if gdn_slot >= self.geom.gdn_slots {
+            return Err(ModelError::Msg(format!(
+                "spec 快照槽 {gdn_slot} 越界（gdn_slots={}）",
+                self.geom.gdn_slots
+            )));
+        }
         // E5-M4:批量通道(192 次 actor 往返 → 1;单 ack 保序)
         let t_build = std::time::Instant::now();
         let mut copies: Vec<(owl_iface::Bytes, usize, owl_iface::Bytes, usize, usize)> =
@@ -1951,7 +2010,7 @@ impl StatePool {
                     (*src).clone(),
                     gdn_slot * row * 4,
                     dst.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     row * 4,
                 ));
             }
@@ -1971,9 +2030,17 @@ impl StatePool {
         gdn_slot: usize,
     ) -> Result<()> {
         let n = self.gdn.gdns.len();
-        let snap = self.draft.spec_snap.get(gdn_slot).ok_or_else(|| {
-            ModelError::Msg(format!("spec 快照槽 {gdn_slot} 未分配（槽位数 = max_batch）"))
-        })?;
+        let snap = self
+            .draft
+            .spec_snap
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("spec 状态缓冲未分配（spec 未开？）".into()))?;
+        if gdn_slot >= self.geom.gdn_slots {
+            return Err(ModelError::Msg(format!(
+                "spec 快照槽 {gdn_slot} 越界（gdn_slots={}）",
+                self.geom.gdn_slots
+            )));
+        }
         // E5-M4:批量通道(同 capture)
         let mut copies: Vec<(owl_iface::Bytes, usize, owl_iface::Bytes, usize, usize)> =
             Vec::with_capacity(n * 4);
@@ -1989,7 +2056,7 @@ impl StatePool {
                 let src = &snap.bufs[li * 4 + j];
                 copies.push((
                     src.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     (*dst).clone(),
                     gdn_slot * row * 4,
                     row * 4,
@@ -2029,7 +2096,7 @@ impl StatePool {
                     (*src).clone(),
                     gdn_slot * row * 4,
                     dst.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     row * 4,
                 ));
             }
@@ -2062,7 +2129,7 @@ impl StatePool {
                 let src = &snap.bufs[li * 4 + j];
                 copies.push((
                     src.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     (*dst).clone(),
                     gdn_slot * row * 4,
                     row * 4,
@@ -2687,21 +2754,21 @@ impl KvBank {
         // （按**最宽**图分配；各宽图共用同一 scratch，行数更小自然装得下）。
         let batch_verify_attn_v2 =
             if M2_BATCH_VERIFY && paged && max_batch > 1 && plan.spec_depth > 0 {
-            Some(
-                Self::alloc_attn_v2(
-                    face,
-                    dims,
-                    vparts,
-                    max_batch * (plan.spec_depth + 1),
-                    "bvattn2",
-                    vdt,
-                    vstride,
+                Some(
+                    Self::alloc_attn_v2(
+                        face,
+                        dims,
+                        vparts,
+                        max_batch * (plan.spec_depth + 1),
+                        "bvattn2",
+                        vdt,
+                        vstride,
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         // 批页表块([max_batch, nb] f32;内容 = 各会话链,每步重写)
         let bt_batch = if paged && max_batch > 1 {
             Some(
@@ -2982,20 +3049,10 @@ impl DraftBank {
                 let mut ks = Vec::with_capacity(dlayers);
                 for l in 0..dlayers {
                     ks.push(KvBlocks {
-                        k_cache: zero_block_dt(
-                            face,
-                            df_elems,
-                            df_dt,
-                            &format!("dfk.k.{ring}.{l}"),
-                        )
-                        .await?,
-                        v_cache: zero_block_dt(
-                            face,
-                            df_elems,
-                            df_dt,
-                            &format!("dfk.v.{ring}.{l}"),
-                        )
-                        .await?,
+                        k_cache: zero_block_dt(face, df_elems, df_dt, &format!("dfk.k.{ring}.{l}"))
+                            .await?,
+                        v_cache: zero_block_dt(face, df_elems, df_dt, &format!("dfk.v.{ring}.{l}"))
+                            .await?,
                         int8: None,
                     });
                 }
@@ -3011,17 +3068,15 @@ impl DraftBank {
         } else {
             None
         };
-        // spec 快照(E5-M2):专用缓冲(独立于 E2c 前缀快照池,免 LRU 逐出)
-        // 槽位数 = 并发上限（`max_batch`）；单并发 = 1 槽，与旧行为等价。
-        let n_slots = plan.max_batch.max(1);
+        // spec 状态缓冲(E5-M2 槽位化 / 2026-11-27 verify-split)：
+        // 槽位数 = **GDN 行容量**（`gdn_slots` = 并发上限）—— 与
+        // `spec_shadow_caches()` 的 `[gdn_slots, ...]` 形状同源；verify 图直接用
+        // `gdn_slot` 行号寻址。旧形态按 `max_batch` 开 N 份单行缓冲。
+        let n_slots = ctx.geom.gdn_slots.max(1);
         let spec_snap = if spec && paged {
-            let mut v = Vec::with_capacity(n_slots);
-            for i in 0..n_slots {
-                v.push(alloc_spec_snap(face, &dims, n_gdn, &format!("spec{i}")).await?);
-            }
-            v
+            Some(alloc_spec_snap(face, &dims, n_gdn, n_slots, "spec").await?)
         } else {
-            Vec::new()
+            None
         };
         let replay_snap = if plan.query_replay && paged {
             let mut bufs = Vec::new();

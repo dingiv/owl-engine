@@ -205,6 +205,12 @@ pub struct RunningEngine<D: DeviceClient> {
     pub(crate) disk: crate::mem::disk_runtime::DiskRuntime,
     /// **草稿 ring 的内容标签账**（2026-11-27 §10.18；纯 host，零设备 I/O）。
     pub(crate) draft_ring: DraftRingLedger,
+    /// **持久块表当前归属的 turn**（`write_bt` 写的是单张共享 `bt` 块）。
+    ///
+    /// 并发档两个 turn 各有块表；`begin_dev`/decode 跨页只写“当前执行者”的
+    /// 表。W1 decode 用持久 `bt_leaf`，所以**换 turn 前必须确认/重写**，
+    /// 否则会读到另一 turn 的页链（prefill+decode 交织时静默错页）。
+    pub(crate) bt_owner: Option<u64>,
 }
 
 /// 草稿 ring 覆盖区间的**唯一扩区间规则**（§10.18）：只有与前一区间相邻
@@ -299,9 +305,7 @@ impl DraftRingLedger {
                 Some(t) if cached < t.lo => format!("cached={cached} < lo={}", t.lo),
                 Some(t) if cached > t.upto => format!("cached={cached} > 覆盖={}", t.upto),
                 Some(_) if prompt.len() < cached => "prompt 太短".to_string(),
-                Some(t) => format!(
-                    "token 不符(lo={} 长度={})", t.lo, t.toks.len()
-                ),
+                Some(t) => format!("token 不符(lo={} 长度={})", t.lo, t.toks.len()),
             };
             owl_shared::log_info!("spec-diag", "草稿 ring 不可沿用:slot={row} {why}");
         }
@@ -858,6 +862,7 @@ impl<D: DeviceClient> RunningEngine<D> {
     pub fn set_batch_spec_enabled(&mut self, on: bool) {
         self.dev.spec_rt.batch_spec_enabled = on;
         self.dev.spec_rt.batch_verify_disabled = false;
+        self.dev.spec_rt.batch_gate_tick = 0;
     }
 
     /// 切"eager fold"（`fold 图` ↔ `eager 记录重放`）。
@@ -5301,7 +5306,14 @@ mod draft_ring_tests {
         ring_slots: usize,
     ) {
         led.claim_cold(row);
-        led.seal(row, &ids[..n_prompt], &ids[n_prompt..], lo, upto, ring_slots);
+        led.seal(
+            row,
+            &ids[..n_prompt],
+            &ids[n_prompt..],
+            lo,
+            upto,
+            ring_slots,
+        );
     }
 
     /// 覆盖区间规则：相邻才扩，跳开的写（降级档同步的洞）**不许**算进区间。
@@ -5339,7 +5351,11 @@ mod draft_ring_tests {
         let ids: Vec<u32> = (0..100).collect();
         // prompt 72 位 + 生成 28 位 = fed 100；连续覆盖到 100
         seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
-        assert_eq!(led.claim(0, &ids[..72], 64, false), Some((0, 100)), "同源 ⇒ 沿用");
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            Some((0, 100)),
+            "同源 ⇒ 沿用"
+        );
         // 标签被这一次 claim 消费掉（同一行同一 turn 只判一次）
         assert_eq!(led.claim(0, &ids[..72], 64, false), None);
     }
@@ -5386,7 +5402,11 @@ mod draft_ring_tests {
         // ⑤ 异常收尾（弃置）后不可沿用
         seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
         led.invalidate(0);
-        assert_eq!(led.claim(0, &ids[..72], 64, false), None, "弃置过的行必须清零");
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            None,
+            "弃置过的行必须清零"
+        );
     }
 
     /// 区间被 ring 容量截尾：只保留装得下的尾段，且不被 `fed` 撑破。

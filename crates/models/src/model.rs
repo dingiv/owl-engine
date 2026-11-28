@@ -286,8 +286,10 @@ impl Model {
             kv: ctx.kvs.and_then(|s| s.get(kvi)),
             rope: ctx.rope,
             gdn: ctx.gdns.and_then(|s| s.get(gi)),
+            gdn_out: ctx.gdns_out.and_then(|s| s.get(gi)),
             kvs: None,
             gdns: None,
+            gdns_out: None,
             kv_slots: ctx.kv_slots,
             kv_lens: ctx.kv_lens,
             gdn_slot: ctx.gdn_slot,
@@ -309,7 +311,6 @@ impl Model {
             vlm_image: ctx.vlm_image,
             vlm_rope: ctx.vlm_rope,
             q_sink: ctx.q_sink,
-            mixed: ctx.mixed,
         }
     }
 
@@ -1972,13 +1973,33 @@ mod tests {
         if std::env::var("OWL_BISECT_WARM").is_ok_and(|v| v == "1") {
             let (kw, gw) = model_bufs_f16(&mut gpu, 1, 3).await;
             let _ = model_prefill_step(
-                &mut gpu, &model, &rp, &kw, &gw,
-                &[5.0, 9.0], &[0.0, 1.0], &[0.0, 1.0], &[1.0, 2.0], &[0.0], &[0.0, 2.0],
-            ).await;
+                &mut gpu,
+                &model,
+                &rp,
+                &kw,
+                &gw,
+                &[5.0, 9.0],
+                &[0.0, 1.0],
+                &[0.0, 1.0],
+                &[1.0, 2.0],
+                &[0.0],
+                &[0.0, 2.0],
+            )
+            .await;
             let _ = model_prefill_step(
-                &mut gpu, &model, &rp, &kw, &gw,
-                &[3.0], &[0.0], &[4.0], &[1.0], &[1.0], &[0.0, 1.0],
-            ).await;
+                &mut gpu,
+                &model,
+                &rp,
+                &kw,
+                &gw,
+                &[3.0],
+                &[0.0],
+                &[4.0],
+                &[1.0],
+                &[1.0],
+                &[0.0, 1.0],
+            )
+            .await;
             eprintln!("[bisect] 已预热(2 次纯 logits 前向)");
         }
         let a2 = |bufs: &'static str| bufs;
@@ -1986,46 +2007,110 @@ mod tests {
         // ref
         let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
         let ref_a = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs, &gdns,
-            &[5.0, 9.0], &[0.0, 1.0], &[0.0, 1.0], &[1.0, 2.0], &[0.0], &[0.0, 2.0], &tap_ids,
-        ).await;
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs,
+            &gdns,
+            &[5.0, 9.0],
+            &[0.0, 1.0],
+            &[0.0, 1.0],
+            &[1.0, 2.0],
+            &[0.0],
+            &[0.0, 2.0],
+            &tap_ids,
+        )
+        .await;
         let ref_b = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs, &gdns,
-            &[3.0], &[0.0], &[4.0], &[1.0], &[1.0], &[0.0, 1.0], &tap_ids,
-        ).await;
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs,
+            &gdns,
+            &[3.0],
+            &[0.0],
+            &[4.0],
+            &[1.0],
+            &[1.0],
+            &[0.0, 1.0],
+            &tap_ids,
+        )
+        .await;
         let _ = a2("ref");
 
         // sAB
         let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
         let s_ab = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs, &gdns,
-            &[5.0, 9.0, 3.0], &[0.0, 1.0, 0.0], &[0.0, 1.0, 4.0],
-            &[1.0, 2.0, 1.0], &[0.0, 1.0], &[0.0, 2.0, 3.0], &tap_ids,
-        ).await;
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs,
+            &gdns,
+            &[5.0, 9.0, 3.0],
+            &[0.0, 1.0, 0.0],
+            &[0.0, 1.0, 4.0],
+            &[1.0, 2.0, 1.0],
+            &[0.0, 1.0],
+            &[0.0, 2.0, 3.0],
+            &tap_ids,
+        )
+        .await;
         // sBA
         let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
         let s_ba = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs, &gdns,
-            &[3.0, 5.0, 9.0], &[0.0, 0.0, 1.0], &[4.0, 0.0, 1.0],
-            &[1.0, 1.0, 2.0], &[1.0, 0.0], &[0.0, 1.0, 3.0], &tap_ids,
-        ).await;
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs,
+            &gdns,
+            &[3.0, 5.0, 9.0],
+            &[0.0, 0.0, 1.0],
+            &[4.0, 0.0, 1.0],
+            &[1.0, 1.0, 2.0],
+            &[1.0, 0.0],
+            &[0.0, 1.0, 3.0],
+            &tap_ids,
+        )
+        .await;
         // sAA（两条相同序列）
         let (kvs, gdns) = model_bufs_f16(&mut gpu, 1, 3).await;
         let s_aa = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs, &gdns,
-            &[5.0, 9.0, 5.0, 9.0], &[0.0, 1.0, 0.0, 1.0], &[0.0, 1.0, 4.0, 5.0],
-            &[1.0, 2.0, 1.0, 2.0], &[0.0, 1.0], &[0.0, 2.0, 4.0], &tap_ids,
-        ).await;
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs,
+            &gdns,
+            &[5.0, 9.0, 5.0, 9.0],
+            &[0.0, 1.0, 0.0, 1.0],
+            &[0.0, 1.0, 4.0, 5.0],
+            &[1.0, 2.0, 1.0, 2.0],
+            &[0.0, 1.0],
+            &[0.0, 2.0, 4.0],
+            &tap_ids,
+        )
+        .await;
 
         let nh = ref_a[0].len() / 2;
         for (ti, _) in tap_ids.iter().enumerate() {
             eprintln!("[bisect] tap{ti} nh={nh}");
-            eprintln!("  ref A0={:?} A1={:?}", &ref_a[ti][..nh], &ref_a[ti][nh..2 * nh]);
+            eprintln!(
+                "  ref A0={:?} A1={:?}",
+                &ref_a[ti][..nh],
+                &ref_a[ti][nh..2 * nh]
+            );
             eprintln!("  ref B0={:?}", &ref_b[ti][..nh]);
-            eprintln!("  sAB  r0={:?} r1={:?}", &s_ab[ti][..nh], &s_ab[ti][nh..2 * nh]);
+            eprintln!(
+                "  sAB  r0={:?} r1={:?}",
+                &s_ab[ti][..nh],
+                &s_ab[ti][nh..2 * nh]
+            );
             eprintln!("  sAB  r2(B)={:?}", &s_ab[ti][2 * nh..3 * nh]);
             eprintln!("  sBA  r0(B)={:?}", &s_ba[ti][..nh]);
-            eprintln!("  sBA  r1={:?} r2={:?}", &s_ba[ti][nh..2 * nh], &s_ba[ti][2 * nh..3 * nh]);
+            eprintln!(
+                "  sBA  r1={:?} r2={:?}",
+                &s_ba[ti][nh..2 * nh],
+                &s_ba[ti][2 * nh..3 * nh]
+            );
             eprintln!(
                 "  sAA  r0={:?} r1={:?} r2={:?} r3={:?}",
                 &s_aa[ti][..nh],
@@ -2080,24 +2165,51 @@ mod tests {
         // 串行臂：A 2 行(GDN 0)，B 1 行(GDN 1)
         let (kvs_s, gdns_s) = model_bufs_f16(&mut gpu, 1, 3).await;
         let s_a = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs_s, &gdns_s,
-            &[5.0, 9.0], &[0.0, 1.0], &[0.0, 1.0], &[1.0, 2.0],
-            &[0.0], &[0.0, 2.0], &tap_ids,
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs_s,
+            &gdns_s,
+            &[5.0, 9.0],
+            &[0.0, 1.0],
+            &[0.0, 1.0],
+            &[1.0, 2.0],
+            &[0.0],
+            &[0.0, 2.0],
+            &tap_ids,
         )
         .await;
         let s_b = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs_s, &gdns_s,
-            &[3.0], &[0.0], &[4.0], &[1.0],
-            &[1.0], &[0.0, 1.0], &tap_ids,
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs_s,
+            &gdns_s,
+            &[3.0],
+            &[0.0],
+            &[4.0],
+            &[1.0],
+            &[1.0],
+            &[0.0, 1.0],
+            &tap_ids,
         )
         .await;
 
         // 合批臂：一次 T=3，seq_cu=[0,2,3]
         let (kvs_b, gdns_b) = model_bufs_f16(&mut gpu, 1, 3).await;
         let b_t = model_prefill_step_tapped(
-            &mut gpu, &model, &rp, &kvs_b, &gdns_b,
-            &[5.0, 9.0, 3.0], &[0.0, 1.0, 0.0], &[0.0, 1.0, 4.0],
-            &[1.0, 2.0, 1.0], &[0.0, 1.0], &[0.0, 2.0, 3.0], &tap_ids,
+            &mut gpu,
+            &model,
+            &rp,
+            &kvs_b,
+            &gdns_b,
+            &[5.0, 9.0, 3.0],
+            &[0.0, 1.0, 0.0],
+            &[0.0, 1.0, 4.0],
+            &[1.0, 2.0, 1.0],
+            &[0.0, 1.0],
+            &[0.0, 2.0, 3.0],
+            &tap_ids,
         )
         .await;
 

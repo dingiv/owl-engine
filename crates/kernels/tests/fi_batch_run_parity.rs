@@ -168,15 +168,9 @@ fn fi_batch_run_matches_serial() {
     // ── 两条序列:ctx 不同 + 末页半满 + 数据不同 ──
     let cases = [
         // 4 页,last_len=4(半满)
-        SeqCase {
-            ctx: 100,
-            page0: 0,
-        },
+        SeqCase { ctx: 100, page0: 0 },
         // 6 页,last_len=5(半满)
-        SeqCase {
-            ctx: 165,
-            page0: 4,
-        },
+        SeqCase { ctx: 165, page0: 4 },
     ];
     let nb_total: usize = cases.iter().map(|c| c.pages()).sum();
 
@@ -214,7 +208,14 @@ fn fi_batch_run_matches_serial() {
     // 逐序列页链表(单跑腿专用:只含本序列的页)
     let idx_seq: Vec<u64> = cases
         .iter()
-        .map(|c| res.upload(&u32s(&(c.page0..c.page0 + c.pages()).map(|p| p as u32).collect::<Vec<_>>())).id)
+        .map(|c| {
+            res.upload(&u32s(
+                &(c.page0..c.page0 + c.pages())
+                    .map(|p| p as u32)
+                    .collect::<Vec<_>>(),
+            ))
+            .id
+        })
         .collect();
 
     // q:每序列 ROWS 行,各自独立数据
@@ -300,14 +301,7 @@ fn fi_batch_run_matches_serial() {
     let dummy = res.zeros(2);
     let dummy_id = dummy.id;
     let sync_msg = owl_kernels::family::flashinfer::plan_sync_msg(
-        dummy,
-        rows_total,
-        ctx_max,
-        H,
-        HKV,
-        HD,
-        PAGE,
-        &seqs,
+        dummy, rows_total, ctx_max, H, HKV, HD, PAGE, &seqs,
     );
     let got = reg
         .execute(&sync_msg, &mut res, &mut exec)
@@ -336,13 +330,14 @@ fn fi_batch_run_matches_serial() {
         let hi = lo + ROWS * H * HD;
         let d = max_abs(s, &batch[lo..hi]);
         worst = worst.max(d);
-        println!("[fi-batch] seq{i}(ctx={} pages={}) 行 max|批−单| = {d:.3e}", cases[i].ctx, cases[i].pages());
+        println!(
+            "[fi-batch] seq{i}(ctx={} pages={}) 行 max|批−单| = {d:.3e}",
+            cases[i].ctx,
+            cases[i].pages()
+        );
     }
     // 交叉判据:两路数据不同 ⇒ 合批若把某路的行读成另一路,差必然 O(1)
-    let cross = max_abs(
-        &serial[0],
-        &batch[ROWS * H * HD..2 * ROWS * H * HD],
-    );
+    let cross = max_abs(&serial[0], &batch[ROWS * H * HD..2 * ROWS * H * HD]);
     println!("[fi-batch] 交叉对照 max|A单 − B行| = {cross:.3e}(应远大于门线)");
     assert!(
         cross > 1e-2,
@@ -379,14 +374,8 @@ fn fi_batch_run_equal_pages_matches_serial() {
     .expect("注册表装配");
 
     let cases = [
-        SeqCase {
-            ctx: 100,
-            page0: 0,
-        },
-        SeqCase {
-            ctx: 100,
-            page0: 4,
-        },
+        SeqCase { ctx: 100, page0: 0 },
+        SeqCase { ctx: 100, page0: 4 },
     ];
     let nb_total: usize = cases.iter().map(|c| c.pages()).sum();
     let pool = nb_total * PAGE * HKV * HD;
@@ -417,7 +406,14 @@ fn fi_batch_run_equal_pages_matches_serial() {
     let idx_b = res.upload(&u32s(&chain));
     let idx_seq: Vec<u64> = cases
         .iter()
-        .map(|c| res.upload(&u32s(&(c.page0..c.page0 + c.pages()).map(|p| p as u32).collect::<Vec<_>>())).id)
+        .map(|c| {
+            res.upload(&u32s(
+                &(c.page0..c.page0 + c.pages())
+                    .map(|p| p as u32)
+                    .collect::<Vec<_>>(),
+            ))
+            .id
+        })
         .collect();
     let mut q_host = Vec::new();
     for (si, _) in cases.iter().enumerate() {
@@ -525,14 +521,8 @@ fn fi_batch_run_attribution() {
 
     // 两条序列同页数(ctx 相同)⇒ run 侧均分上界 = 真值,排除 plan 干扰
     let cases = [
-        SeqCase {
-            ctx: 100,
-            page0: 0,
-        },
-        SeqCase {
-            ctx: 100,
-            page0: 4,
-        },
+        SeqCase { ctx: 100, page0: 0 },
+        SeqCase { ctx: 100, page0: 4 },
     ];
     let nb_total: usize = cases.iter().map(|c| c.pages()).sum();
     let pool = nb_total * PAGE * HKV * HD;
@@ -577,7 +567,17 @@ fn fi_batch_run_attribution() {
             let ll = res.upload(&u32s(&[cases[0].last_len()]));
             let out = res.zeros(ROWS * H * HD * 2);
             let msg = fi_msg(
-                q, k_b.id, v_b.id, q_cu.id, idx, indptr.id, ll.id, wr_b.id, out.id, ROWS, 100,
+                q,
+                k_b.id,
+                v_b.id,
+                q_cu.id,
+                idx,
+                indptr.id,
+                ll.id,
+                wr_b.id,
+                out.id,
+                ROWS,
+                100,
                 ROWS * H * HD,
             );
             reg.execute(&msg, &mut res, &mut exec).expect("FI 串跑");
@@ -598,8 +598,18 @@ fn fi_batch_run_attribution() {
     let ll_b = res.upload(&u32s(&[4, 4]));
     let out_b = res.zeros(2 * ROWS * H * HD * 2);
     let msg = fi_msg(
-        qb_b.id, k_b.id, v_b.id, q_cu_b.id, idx_all.id, indptr_b.id, ll_b.id, wr_b.id, out_b.id,
-        2 * ROWS, 256, 2 * ROWS * H * HD,
+        qb_b.id,
+        k_b.id,
+        v_b.id,
+        q_cu_b.id,
+        idx_all.id,
+        indptr_b.id,
+        ll_b.id,
+        wr_b.id,
+        out_b.id,
+        2 * ROWS,
+        256,
+        2 * ROWS * H * HD,
     );
     reg.execute(&msg, &mut res, &mut exec).expect("FI 批跑");
     res.stream.synchronize().expect("sync");

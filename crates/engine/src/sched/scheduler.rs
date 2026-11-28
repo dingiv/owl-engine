@@ -417,11 +417,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             && step == remaining
             && page > 0
             && remaining <= page.saturating_mul(SMALL_TAIL_ALIGN_SKIP_PAGES);
-        if page > 0
-            && step == remaining
-            && !skip_tail_align
-            && !(fed + step).is_multiple_of(page)
-        {
+        if page > 0 && step == remaining && !skip_tail_align && !(fed + step).is_multiple_of(page) {
             let last_boundary = (fed + step) / page * page;
             if last_boundary > fed {
                 step = last_boundary - fed;
@@ -663,11 +659,13 @@ impl<D: DeviceClient> RunningEngine<D> {
         }
         let page = self.dev.pool.geom.page.max(1);
         let (prompt_len, tags) = {
-            let t = self.turns.queue.get(ci).ok_or_else(|| {
-                ModelError::EngineInvariant {
+            let t = self
+                .turns
+                .queue
+                .get(ci)
+                .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("刷新命中:队列下标 {ci} 越界"),
-                }
-            })?;
+                })?;
             // 删图/leave-gap 的复用面由 `plan_image_leave_gap` 单独决策；
             // 这里不做跨会话内容树估值（位置签名与删除计划不在同一坐标系）。
             if t.deletion.is_some() || t.positions_gap {
@@ -685,11 +683,13 @@ impl<D: DeviceClient> RunningEngine<D> {
             return Ok(());
         }
         let (hit, recall) = {
-            let t = self.turns.queue.get(ci).ok_or_else(|| {
-                ModelError::EngineInvariant {
+            let t = self
+                .turns
+                .queue
+                .get(ci)
+                .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("刷新命中:队列下标 {ci} 消失"),
-                }
-            })?;
+                })?;
             self.bank
                 .parts_mut()
                 .rel
@@ -3063,13 +3063,13 @@ impl<D: DeviceClient> RunningEngine<D> {
                 }
             })
             .collect();
-        let mut plan =
-            self.turns
-                .phase
-                .next(&facts, batch_ok)
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "相位计划为空（活跃席位却在册）".into(),
-                })?;
+        let mut plan = self
+            .turns
+            .phase
+            .next(&facts, batch_ok, std::time::Instant::now())
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "相位计划为空（活跃席位却在册）".into(),
+            })?;
 
         // ── **多路 spec verify 合批**（M2；先于单 turn spec 分派）──
         //
@@ -3240,12 +3240,23 @@ impl<D: DeviceClient> RunningEngine<D> {
             let remaining = act.prompt_ids.len() - base;
             // 块长:配置块长 ∩ 剩余(E1 paged 核后无 256 窗钳制;
             // 全局注意力语义,长 ctx 安全)
+            //
+            // **C2（2026-11-28）**：有 gen 在跑时把块长压到
+            // `PREFILL_SLICE_TOKENS`，给在位 decode 一个 ITL 上界；没有 gen
+            // 时用满 `prefill_chunk`（TTFT 优先）。判据与 `PhaseSched::next`
+            // 的 `gen` 同源：active 中有人已 `fed >= prompt_len`。
             let page = self.dev.pool.geom.page;
+            let has_gen = self
+                .turns
+                .active
+                .iter()
+                .any(|a| a.fed >= a.prompt_ids.len());
+            let chunk_cap = crate::sched_policy::prefill_cap(self.boot.cfg.prefill_chunk, has_gen);
             let mut chunk = Self::prefill_step_chunk_msg(
                 base,
                 act.prompt_ids.len(),
-                self.boot.cfg.prefill_chunk,
-                prefill_tail_merge_for(self.boot.cfg.prefill_chunk),
+                chunk_cap,
+                prefill_tail_merge_for(chunk_cap),
                 Self::prefill_align_page(self.boot.cfg.knobs.prefix_cache, page),
                 &act.msg_snaps,
                 &act.evict_snaps,

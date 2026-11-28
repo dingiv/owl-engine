@@ -256,9 +256,9 @@ async fn multi_active_decode_uses_selected_turn_gdn_row() {
     // 每次 pump 可能先吐 pending 事件（不调度）；循环到两 turn 都活跃且
     // prefill 完成（max_new 给大，避免提前终了）。
     //
-    // 拍数上界：相位时间片自决后，混合相位**先 decode 8 拍再插一片**
-    // （`SLICE_EVERY`）⇒ 第二人的两片 prefill 最坏 ≈ 2×(8+1) = 18 拍；
-    // 再留余量（旧 12 拍是"prefill 独占"时代的假设）。
+    // 拍数上界：相位时间片自决后，混合相位**先 decode 2 拍再插一片**
+    // （`SLICE_EVERY`；慢 decode 另有 100ms 墙钟兜底）⇒ 第二人的两片
+    // prefill 最坏 ≈ 2×(2+1) = 6 拍；40 拍留足余量。
     for _ in 0..40 {
         running.pump().await.expect("pump");
         let ready = running.active_len() == 2

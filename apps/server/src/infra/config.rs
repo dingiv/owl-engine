@@ -248,10 +248,15 @@ pub struct AgentCfg {
     pub vars: serde_json::Map<String, serde_json::Value>,
     /// 变量文件来源（日志/排障；None = 无文件，模板取自己的缺省）
     pub vars_source: Option<PathBuf>,
-    /// **排队超时毫秒**（0 = 关）：**派生自** `[runtime] admission_on_full`
-    /// （2026-11-16：`queue_wait_ms` 键已删 —— 它与 `"queue:<ms>"` 是同一个
-    /// "等多久"，两处毫秒必有一处失效）。
-    pub queue_wait_ms: usize,
+    /// **准入等待预算**（毫秒）：**派生自** `[runtime] admission_on_full`。
+    ///
+    /// - `None` = `reject`：并发位满 ⇒ 服务面**立即 429**，不入队；
+    /// - `Some(0)` = `queue:0`：同样不等，但错误码是 `queue_timeout`；
+    /// - `Some(ms)` = `queue:<ms>`：服务面最多等 `ms` 再提交/429。
+    ///
+    /// 2026-11-16 起 `queue_wait_ms` 独立键已删 —— 它与 `"queue:<ms>"` 是
+    /// 同一个“等多久”，两处毫秒必有一处失效。
+    pub queue_wait_ms: Option<usize>,
 }
 
 impl AgentCfg {
@@ -270,9 +275,9 @@ impl AgentCfg {
                 .clone()
                 .filter(|s| !s.trim().is_empty()),
             queue_wait_ms: match cfg.runtime.parse_admission_on_full() {
-                Ok(owl_shared::config::AdmissionOnFullCfg::Reject) => 0,
+                Ok(owl_shared::config::AdmissionOnFullCfg::Reject) => None,
                 Ok(owl_shared::config::AdmissionOnFullCfg::Queue { max_wait_ms }) => {
-                    max_wait_ms as usize
+                    Some(max_wait_ms as usize)
                 }
                 // 坏值：boot 会拒启（引擎构造用同一解析）；这里如实上抛，
                 // 不静默给 0（那会把"配置写错"变成"排队超时关"）。

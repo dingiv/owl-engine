@@ -383,21 +383,12 @@ async fn broadcast_vlm_from_peer<D: DeviceClient>(
             .checked_mul(dtype.size_bytes())
             .ok_or_else(|| ModelError::Msg("VLM peer merged 字节数溢出".into()))?;
         let mut host = vec![0u8; bytes];
-        peer.graphs
-            .session
-            .face_mut()
-            .dtoh(src, &mut host)
-            .await?;
+        peer.graphs.session.face_mut().dtoh(src, &mut host).await?;
         let dst = dev
             .graphs
             .session
             .face_mut()
-            .htod(
-                dtype,
-                &Shape::from(shape.clone()),
-                &host,
-                "vlm.merged.peer",
-            )
+            .htod(dtype, &Shape::from(shape.clone()), &host, "vlm.merged.peer")
             .await?;
         let dst_leaf = owl_models::TensorOps::of_block(dst.id, dtype, shape);
         Some((dst, Vec::new(), dst_leaf))
@@ -583,8 +574,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             self.draft_ring.claim_cold(gdn_slot);
             None
         } else {
-            self.draft_ring
-                .claim(gdn_slot, prompt, cached_start, self.boot.probes.step_profile)
+            self.draft_ring.claim(
+                gdn_slot,
+                prompt,
+                cached_start,
+                self.boot.probes.step_profile,
+            )
         };
         let keep_draft_ring = reuse.is_some();
         // 覆盖区间每 turn **无条件重置**（沿用 ⇒ 从沿用区间起算；清零 ⇒ 空集，
@@ -615,6 +610,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 d => d.begin_dev(reset_gdn, restore_key, restore_slot, gdn_slot, &table, write_bt, keep_draft_ring),
                 p => p.begin_dev(reset_gdn, restore_key, restore_slot, gdn_slot, &table, write_bt, keep_draft_ring))?;
         }
+        // `begin_dev` 刚把共享持久块表改成**本 turn** 的链；记下归属，
+        // 让 W1 decode 在换 turn 时知道要重写（并发档 prefill+decode 交织）。
+        let begin_turn = self.turns.active()?.id;
+        self.bt_owner = write_bt.then_some(begin_turn);
         Ok(())
     }
 
@@ -1253,8 +1252,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // **B-3e-2**:视图在场时**不写**(本步页表走 `sel_pt` 输入槽;而链上可能有
         // 洞 = 占位符,写进设备块表就是把 u32::MAX 当页号 —— 守卫会响亮拒且白跑)。
         // 设备半(每 rank 各自写)在 `decode_dev` 里;这里只算出表内容。
+        // **共享持久块表必须属于本 turn**（2026-11-28 并发正确性）：
+        // `begin_dev`（另一 turn 起跑）或上一 W1 decode 可能刚写过别的会话链；
+        // W1 decode 的图读的是持久 `bt_leaf` ⇒ 换 turn 时即使本步跨页未长，
+        // 也要把本 turn 的表重写一遍。同 turn 连续步且未跨页 = 零额外写。
+        let decode_turn = self.turns.active()?.id;
+        let bt_write = !self.sel.has_view() && (grew || self.bt_owner != Some(decode_turn));
         let grow_bt =
-            if grew && !self.sel.has_view() {
+            if bt_write {
                 let s = self.bank.parts().sessions.get(sid).ok_or_else(|| {
                     ModelError::EngineInvariant {
                         what: format!("decode: 会话 {sid:#x} 不在账"),
@@ -1291,6 +1296,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         crate::exec::mirror2!(dev, peer,
             d => d.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof),
             p => p.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof))?;
+        if bt_write {
+            self.bt_owner = Some(decode_turn);
+        }
         if kv_dump_at == Some(pos) {
             self.dump_kv_page(sid, kv_slot, "after").await?;
         }
@@ -2498,35 +2506,34 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 图的记录（旧路）。批 verify 已证同一核能吃 varlen 段（`cu=[0,8,16]`）
         // ⇒ 段起点非 0 只是同一语义。
         rec: Option<(usize, usize)>,
+        // **fold-split**（2026-11-27）：折图已烘「读 spec 状态缓冲、写主池」⇒
+        // 本处不再 restore（省 19MiB/槽 D2D 与等拷贝）；只留一次 session face
+        // 排干，保证 prep 的 capture 已落定。
+        split: bool,
     ) -> Result<()> {
         owl_shared::log_debug!("spec-round", "fold:快照恢复起 rows={rows} slot={gdn_slot}");
-        // **三段分账（2026-11-26）**：`spec.fold.step` 4.6ms/发 里到底是谁？
-        // `restore`（64 条 D2D + 跨 face 排干）/ `replay`（host 入队）/
-        // `fence`（批轮栅栏 = 等 GPU）。不分账就只能靠猜。
         let t_restore = std::time::Instant::now();
-        {
+        if !split {
+            // eager verify / 旧图语义：主池已被就地推进 ⇒ 先恢复 state@pos。
+            // **跨 face 栅栏(2026-11-25 定谳)**：恢复在 session face 的 COMPUTE
+            // 流上入队，fold 图有自己的 face/流 —— 不排干就回放 ⇒ fold 读到旧态。
+            // verify-split 档没有 restore（主池在 verify 后仍是 state@pos）⇒ 免排干。
             let face = self.graphs.session.face_mut();
             self.pool.restore_spec_snap(face, gdn_slot).await?;
-            // **跨 face 栅栏(2026-11-25 定谳)**:快照恢复跑在 **session face** 的
-            // COMPUTE 流上，而 fold 图有自己的 face/流 —— 不排干就回放 ⇒ fold 读到
-            // 旧的 GDN 态。单 turn 档队列短，碰巧总能赶上；双 turn 合批档 session
-            // face 上还压着两次 `stage_batch_turn` 的大批 D2D，竞态必现
-            // (实测: fold 图走后文本立刻退化成乱码)。
-            // 与 `stage_batch_turn` 里"拷贝在 session 流、verify 图读自己的流，
-            // 必须先 sync"是同一类洞,同一个修法。
             face.sync().await?;
         }
         crate::exec::mrec("spec.fold.restore", t_restore.elapsed());
+        crate::exec::mcnt("spec.fold.split", split as u64);
         owl_shared::log_debug!("spec-round", "fold:图入队起 rows={rows}");
         let t_step = std::time::Instant::now();
         // 批轮且直折图在场 ⇒ 直接折批图的记录（stage 已不必搬 384 条记录）
         let direct = rec.is_some_and(|(w, _)| self.graphs.has_fold_batch(w));
         let fg = if let Some((w, _)) = rec.filter(|_| direct) {
-            self.graphs.fold_batch_mut(depth, w).ok_or_else(|| {
-                ModelError::EngineInvariant {
+            self.graphs
+                .fold_batch_mut(depth, w)
+                .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("批记录直折图缺席（width={w}）"),
-                }
-            })?
+                })?
         } else {
             self.graphs.fold_mut(depth, rows)?
         };
@@ -2603,11 +2610,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 图重捕还会换 face ⇒ 旧"按 face 地址缓存"会在图搬动后串账本
         // (2026-11-26 定谳:`flashinfer_fi_plan_sync` 准入硬错 + turn 弃置)
         // ⇒ 哑输出块改由**图自己持有**(`GraphPlan::fi_plan_out`,块 id 跨搬动稳定)。
-        let vg = self.graphs.verify_slot_mut(depth, 0).ok_or_else(|| {
-            ModelError::EngineInvariant {
-                what: format!("verify 图缺席(depth={depth}, ring={ring})"),
-            }
-        })?;
+        let vg =
+            self.graphs
+                .verify_slot_mut(depth, 0)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("verify 图缺席(depth={depth}, ring={ring})"),
+                })?;
         // **图外分相**(2026-10-26;本轮 CUPTI 账钉出 5.1–5.7ms/轮不在图内):
         // fi=FI 表刷新 / launch=装填+入队回执 / tok=等图完成+回读。
         // 按 rank 分 tag(有界 r0/r1)——两 rank 的差 = 跨 rank 启动偏斜的直接证据。

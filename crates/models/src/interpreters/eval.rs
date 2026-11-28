@@ -1168,10 +1168,10 @@ where
                 l.lap("interp.host.seg.resolve");
             }
             class = pick.name; // 类名 = 核名(报告里与图材料单同词表)
-            // **几何取证**(2026-11-25)：`gdn.conv_fwd` 的 grid.z 必须 == batch。
-            // 病理：`driver::gdn::conv_fwd` 用 `req.scalars.first().unwrap_or(1)` 取
-            // batch —— 一旦 scalars 缺失就**静默 `gz=1`**（只有 seq 0 跑，第二序列
-            // 的输出留成 slab 垃圾/NaN）。这里把它变成响亮证据（每进程只喊一次）。
+                               // **几何取证**(2026-11-25)：`gdn.conv_fwd` 的 grid.z 必须 == batch。
+                               // 病理：`driver::gdn::conv_fwd` 用 `req.scalars.first().unwrap_or(1)` 取
+                               // batch —— 一旦 scalars 缺失就**静默 `gz=1`**（只有 seq 0 跑，第二序列
+                               // 的输出留成 slab 垃圾/NaN）。这里把它变成响亮证据（每进程只喊一次）。
             if op.op_id().0 == "gdn.conv_fwd" {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 static ONCE1: AtomicBool = AtomicBool::new(false);

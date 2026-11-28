@@ -1149,12 +1149,8 @@ fn order_uniform_history(policy: &dyn EvictPolicy, group: &mut Vec<EvictCandidat
     while remaining.len() >= 3 {
         let mut best: Option<(u128, u128, u64, usize, usize)> = None;
         for i in 1..remaining.len() - 1 {
-            let left = remaining[i]
-                .depth
-                .saturating_sub(remaining[i - 1].depth) as u128;
-            let right = remaining[i + 1]
-                .depth
-                .saturating_sub(remaining[i].depth) as u128;
+            let left = remaining[i].depth.saturating_sub(remaining[i - 1].depth) as u128;
+            let right = remaining[i + 1].depth.saturating_sub(remaining[i].depth) as u128;
             let key = (
                 left + right,
                 left.max(right),
@@ -1169,8 +1165,7 @@ fn order_uniform_history(policy: &dyn EvictPolicy, group: &mut Vec<EvictCandidat
                         || (key.0 == sum
                             && (key.1 < max_side
                                 || (key.1 == max_side
-                                    && (key.2 < last_use
-                                        || (key.2 == last_use && key.3 < depth)))))
+                                    && (key.2 < last_use || (key.2 == last_use && key.3 < depth)))))
                 }
             };
             if better {

@@ -45,7 +45,8 @@
 //!   剩余，含块长/页对齐规则），一次只喂一个；片长**不在本模块**（一处口径）。
 //! - **P3 批优先**：全活跃都在 gen 且批位够 ⇒ `BatchDecode`（权重摊薄）；
 //!   相位混合 ⇒ 单动作（批门要求同相位，不许硬拼）；
-//! - **P4 公平**：prefill 挑**欠账最多**（`fed` 最小）；gen 挑 round-robin。
+//! - **P4 公平**：prefill 新 owner 按 **SJF-remaining + cache-hit + aging**
+//!   （非抢占；owner 跑完 prefill 才换人）；gen 挑 round-robin。
 //!
 //! # 与引擎的接线（2026-11-18 现行）
 //!
@@ -57,7 +58,7 @@
 //!     ├ EvictThen-> engine 执行 plan_need/swap -> 重新 plan
 //!     └ Queue/Reject -> 留队/出队 + 事件
 //! 每拍执行:
-//!   match phase.next(&actives, batch_ok) { Some(Plan{..}) => 发对应 StepAction, None => Idle }
+//!   match phase.next(&actives, batch_ok, Instant::now()) { Some(Plan{..}) => 发对应 StepAction, None => Idle }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -553,13 +554,59 @@ fn glue(c: Capacity) -> Capacity {
 // ===========================================================================
 
 /// **时间片节奏（内核常数）**：每 `SLICE_EVERY` 拍 decode 之后**至多**插一片
-/// prefill（= 在位者 ITL 上界的实现）。
+/// prefill（= 在位者 ITL 上界的实现）；慢 decode 由 [`PREFILL_INTERVAL_MS`]
+/// 再兜底提前。
 ///
-/// 出处（2026-11-16 用户裁决 B 从配置键收编）：`qwen38_27b-3090-conc` 站点档
-/// 实测 —— 8 ⇒ 并发窗口内 decode 的 `max_gap ≈ 0.9s`；不做时间片（旧值 0）
-/// 会把 decode 冻结 **3.8s**。值由物理（一步 prefill 的墙钟）决定，操作员既
-/// 算不出也不该算 ⇒ 不再作旋钮。
-pub const SLICE_EVERY: usize = 8;
+/// 2026-11-28 实测（双 3090 Ti / 1.3k 对 1.3k / 第二个请求 TTFT）：
+/// - 8 拍：B TTFT **2.42–2.56s**；A 完成 3.08–3.42s（第二路被拖太久）；
+/// - 2 拍：B TTFT **1.18–1.43s**；A 完成 3.32–3.57s（几乎不伤在位者）；
+/// - 1 拍：B TTFT 1.27s 左右，但 A 完成 **3.9s**（边际收益很小、在位者明显变慢）。
+/// ⇒ 选 2 拍；片长仍由 [`PREFILL_SLICE_TOKENS`] 限。
+pub const SLICE_EVERY: usize = 2;
+
+/// **时间预算兜底（ms）**：自上一片 prefill **完成**起，若在位 decode 的拍数还没到
+/// [`SLICE_EVERY`]，但墙钟已经过去这么久，就提前插下一片。
+///
+/// 为什么需要它：`SLICE_EVERY` 是“拍数”，同样的 2 拍在 AL 高时可能是
+/// 50ms，在降级/长 ctx 时可能是 200ms。只按拍数会让第二个请求的 TTFT
+/// 被第一个请求的 decode 速度拖长（实测同一 C2 配方 B 墙钟 2.6–4.0s）。
+/// 时间兜底把上界重新钉到墙钟：快 decode 仍走 2 拍（不抢在位者），
+/// 慢 decode 只走 1 拍就插片（第二个请求的 TTFT 不随 AL 漂移）。
+///
+/// 这是引擎常数：100ms 由 prefill 片本身 ~140ms + 一拍 decode 的 C2 余量
+/// 反推；不是操作员旋钮。
+pub const PREFILL_INTERVAL_MS: u64 = 100;
+
+/// **缓存命中/同会话追问的 prefill 优先级加成**（2026-11-28 用户裁决）：
+/// 追问的 prefill 通常极短（prefix cache），先跑完先 decode 对交互体验最好。
+/// 只影响 **选新 owner** 的排序，不抢占当前 owner（避免 prefill 串台）。
+pub const PREFILL_CACHE_PRIORITY: u32 = 2;
+
+/// **aging 粒度**：一个 pending prefill 每等 `PREFILL_AGING_SLICES` 次
+/// prefill 决策，有效优先级 +1（防持续短请求把长 prompt 饿死）。
+pub const PREFILL_AGING_SLICES: u32 = 4;
+
+/// aging 上限（避免无限插队；达到后仍按剩余长度排序）。
+pub const PREFILL_AGING_MAX: u32 = 4;
+
+/// **有 gen 在跑时的 prefill 片长上限**（2026-11-28 用户裁决 C2）。
+///
+/// 没有 gen 时 prefill 用满 `prefill_chunk`（TTFT 优先）；
+/// 有 gen 时每片 ≤ 此值。实机 256 tok 片含固定税约 **140ms**（32 tok
+/// 片也要 ~140ms ⇒ 下限是 launch/同步，不是 token 数）。
+/// 引擎常数（不设旋钮）：操作员既算不出也不该算 —— 与 `SLICE_EVERY` 同律。
+pub const PREFILL_SLICE_TOKENS: usize = 256;
+
+/// 本拍 prefill 的**块长上限**：有 gen 时 `min(prefill_chunk, PREFILL_SLICE_TOKENS)`，
+/// 无 gen 时用满 `prefill_chunk`。调度器把它交给 `prefill_step_chunk_msg`。
+pub fn prefill_cap(prefill_chunk: usize, has_gen: bool) -> usize {
+    let chunk = prefill_chunk.max(1);
+    if has_gen {
+        chunk.min(PREFILL_SLICE_TOKENS)
+    } else {
+        chunk
+    }
+}
 
 /// 本拍动作（**只表达"谁/什么相位"**；片长/设备派生量留给引擎）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,11 +639,22 @@ pub struct PhaseSched {
     /// **prefill 独占 owner**（并发档）：一个 turn 的 prefill 从首片到末片
     /// 连续跑完，才允许另一个 pending turn 开始 prefill。
     ///
-    /// 为什么不是"谁欠得多谁先"：多个 prefill 共用一个 session 图的输入槽 /
+    /// 为什么不是"逐片轮转/抢占"：多个 prefill 共用一个 session 图的输入槽 /
     /// FI 表 / 末块 logits 面；逐片交替会让两个 turn 的 prefill 状态串台
     /// （实测：同 prompt 两路 greedy 首 token 后即分叉，AL 3.23→2.1）。
     /// decode 仍可并发；只有 prefill 串行化，单 turn 路径零变化。
+    /// **新 owner** 按 SJF-remaining + cache-hit + aging 选；高优先级不抢占。
     prefill_owner: Option<u64>,
+    /// **pending prefill 的等待计数**（key = turn id；每次 prefill 决策给
+    /// 未选中的 pending +1、选中的清零）。aging 用；不跨 turn 生命周期。
+    prefill_wait: std::collections::HashMap<u64, u32>,
+    /// 上一片 prefill **完成**的墙钟时刻（时间预算兜底；`None` = 当前没有
+    /// prefill 欠账）。只由本机读写，decision 仍是“谁跑/何时插片”。
+    last_prefill_at: Option<std::time::Instant>,
+    /// 上一拍发出的 prefill 是否尚未在下一拍确认完成。prefill 的墙钟必须
+    /// 从**执行完**起算，不能从发出决策时起算（否则 prefill 自身 ~140ms
+    /// 会让下一拍立即再次命中时间预算 ⇒ 连续 prefill 饿死 decode）。
+    prefill_in_flight: bool,
 }
 
 impl PhaseSched {
@@ -609,10 +667,24 @@ impl PhaseSched {
     ///
     /// **片长不在这里**：prefill 片 = 引擎的正常一步（`prefill_chunk` ∩ 剩余，
     /// 含块长/页对齐规则）。本机只决定**谁跑**与**何时插片** —— 一处口径。
-    pub fn next(&mut self, actives: &[TurnFacts], batch_ok: bool) -> Option<Plan> {
+    pub fn next(
+        &mut self,
+        actives: &[TurnFacts],
+        batch_ok: bool,
+        now: std::time::Instant,
+    ) -> Option<Plan> {
         if actives.is_empty() {
             self.prefill_owner = None;
+            self.prefill_wait.clear();
+            self.last_prefill_at = None;
+            self.prefill_in_flight = false;
             return None;
+        }
+        // 上一拍是 prefill：本拍才拿到它的完成时刻（prefill 自身耗时不
+        // 计入 decode 配额，否则会连续插片把在位者冻住）。
+        if self.prefill_in_flight {
+            self.last_prefill_at = Some(now);
+            self.prefill_in_flight = false;
         }
         // 相位分类
         let gen: Vec<&TurnFacts> = actives
@@ -625,6 +697,9 @@ impl PhaseSched {
             .collect();
         if pending.is_empty() {
             self.prefill_owner = None;
+            self.prefill_wait.clear();
+            self.last_prefill_at = None;
+            self.prefill_in_flight = false;
         }
 
         // P3:全 gen ⇒ 批（批本身就是"人人前进"，不受时间片约束）。
@@ -653,6 +728,7 @@ impl PhaseSched {
         if gen.is_empty() {
             let t = self.pick_prefill_owned(&pending);
             self.decodes_since_slice = 0;
+            self.prefill_in_flight = true;
             self.last = t.turn;
             return Some(Plan {
                 kind: Kind::Prefill,
@@ -660,10 +736,17 @@ impl PhaseSched {
             });
         }
 
-        // P1：每 `SLICE_EVERY` 拍 decode 之后插一片（常数；不是配置）。
-        if self.decodes_since_slice >= SLICE_EVERY {
+        // P1：每 `SLICE_EVERY` 拍 decode 之后插一片；若拍数没到但墙钟
+        // 已经超过 [`PREFILL_INTERVAL_MS`]，也提前插片（时间预算兜底）。
+        let interval_due = self.decodes_since_slice > 0
+            && self.last_prefill_at.is_some_and(|t| {
+                now.saturating_duration_since(t)
+                    >= std::time::Duration::from_millis(PREFILL_INTERVAL_MS)
+            });
+        if self.decodes_since_slice >= SLICE_EVERY || interval_due {
             let t = self.pick_prefill_owned(&pending);
             self.decodes_since_slice = 0;
+            self.prefill_in_flight = true;
             self.last = t.turn;
             return Some(Plan {
                 kind: Kind::Prefill,
@@ -681,17 +764,39 @@ impl PhaseSched {
         })
     }
 
-    /// prefill owner 选择：owner 仍在 pending 就继续；否则按欠账挑新 owner。
+    /// prefill owner 选择：owner 仍在 pending 就继续；否则按
+    /// **SJF-remaining + cache-hit 优先 + aging** 挑新 owner（2026-11-28 裁决）。
+    ///
+    /// 非抢占：owner 一旦选定就跑到 prefill 完成（多个 prefill 共用一个
+    /// session 图输入槽/FI 表，逐片换人会串台，旧实测 AL 3.23→2.1）。
+    /// 高优先级/aging 只影响**下一个 owner**，不打断当前 owner。
     fn pick_prefill_owned<'a>(&mut self, pending: &[&'a TurnFacts]) -> &'a TurnFacts {
         debug_assert!(!pending.is_empty(), "pick_prefill_owned: 空集不许进来");
-        if let Some(id) = self.prefill_owner {
-            if let Some(t) = pending.iter().find(|t| t.turn == id) {
-                return *t;
+        let keep = self
+            .prefill_owner
+            .and_then(|id| pending.iter().find(|t| t.turn == id).copied());
+        let chosen = match keep {
+            Some(t) => t,
+            None => {
+                let t = pick_prefill_sjf(pending, &self.prefill_wait);
+                self.prefill_owner = Some(t.turn);
+                t
+            }
+        };
+        // 每次 prefill 决策：选中的清零（在推进），其余 +1（aging 账）。
+        // 只保留 pending 的账，turn 离开自动清掉。
+        let mut live = std::collections::HashSet::with_capacity(pending.len());
+        for t in pending {
+            live.insert(t.turn);
+            let w = self.prefill_wait.entry(t.turn).or_insert(0);
+            if t.turn == chosen.turn {
+                *w = 0;
+            } else {
+                *w = w.saturating_add(1);
             }
         }
-        let t = pick_prefill(pending);
-        self.prefill_owner = Some(t.turn);
-        t
+        self.prefill_wait.retain(|id, _| live.contains(id));
+        chosen
     }
 
     /// P4:round-robin（跳过上一拍挑中的；单元素时直接返回其 turn id）。
@@ -732,13 +837,31 @@ impl PhaseSched {
     }
 }
 
-/// 欠账最多者（`fed` 最小；同值取 turn 小的 —— 确定性）
-fn pick_prefill<'a>(pending: &[&'a TurnFacts]) -> &'a TurnFacts {
-    debug_assert!(!pending.is_empty(), "pick_prefill: 空集不许进来");
+/// **prefill 排序键**：优先级降序 → 剩余升序 → turn id 升序。
+///
+/// - `priority = cache_hit * 2 + min(wait / AGING, AGING_MAX)`；
+///   `cache_hit = cached_tokens > 0`（同会话追问/前缀命中）；
+/// - `remaining = prompt_tokens - fed`（SJF；剩余最短先）。
+fn prefill_rank(t: &TurnFacts, wait: u32) -> (std::cmp::Reverse<u32>, usize, u64) {
+    let cache_hit = u32::from(t.cached_tokens > 0) * PREFILL_CACHE_PRIORITY;
+    let aging = (wait / PREFILL_AGING_SLICES).min(PREFILL_AGING_MAX);
+    let remaining = t.prompt_tokens.saturating_sub(t.fed);
+    (std::cmp::Reverse(cache_hit + aging), remaining, t.turn)
+}
+
+/// 新 owner 选择：SJF-remaining + cache-hit + aging（见 [`prefill_rank`]）。
+fn pick_prefill_sjf<'a>(
+    pending: &[&'a TurnFacts],
+    wait: &std::collections::HashMap<u64, u32>,
+) -> &'a TurnFacts {
+    debug_assert!(!pending.is_empty(), "pick_prefill_sjf: 空集不许进来");
     let mut best = pending[0];
+    let mut best_key = prefill_rank(best, wait.get(&best.turn).copied().unwrap_or(0));
     for t in &pending[1..] {
-        if (t.fed, t.turn) < (best.fed, best.turn) {
+        let key = prefill_rank(t, wait.get(&t.turn).copied().unwrap_or(0));
+        if key < best_key {
             best = t;
+            best_key = key;
         }
     }
     best
@@ -747,6 +870,13 @@ fn pick_prefill<'a>(pending: &[&'a TurnFacts]) -> &'a TurnFacts {
 // ===========================================================================
 // §5 单测（纯；零 GPU）
 // ===========================================================================
+
+/// 相位测试的默认墙钟：每次取当前时刻，短测试内不会触发
+/// [`PREFILL_INTERVAL_MS`] 时间兜底（需要测时显式传基准时刻）。
+#[cfg(test)]
+fn now0() -> std::time::Instant {
+    std::time::Instant::now()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1080,7 +1210,7 @@ mod tests {
         // 前 `SLICE_EVERY` 拍：decode（每拍一次）
         for k in 0..SLICE_EVERY {
             assert_eq!(
-                p.next(&two, true),
+                p.next(&two, true, now0()),
                 Some(Plan {
                     kind: Kind::Decode,
                     turn: 1
@@ -1090,7 +1220,7 @@ mod tests {
         }
         // 第 `SLICE_EVERY + 1` 拍：prefill 片
         assert_eq!(
-            p.next(&two, true),
+            p.next(&two, true, now0()),
             Some(Plan {
                 kind: Kind::Prefill,
                 turn: 2
@@ -1102,7 +1232,7 @@ mod tests {
         pre.phase = PhaseSz::Gen;
         let two = [gen, pre];
         assert_eq!(
-            p.next(&two, true),
+            p.next(&two, true, now0()),
             Some(Plan {
                 kind: Kind::BatchDecode,
                 turn: 0
@@ -1110,14 +1240,14 @@ mod tests {
         );
         // 只剩 gen 一人 ⇒ 单行
         assert_eq!(
-            p.next(&[gen], true),
+            p.next(&[gen], true, now0()),
             Some(Plan {
                 kind: Kind::Decode,
                 turn: 1
             })
         );
         // 空集 ⇒ None
-        assert_eq!(p.next(&[], true), None);
+        assert_eq!(p.next(&[], true, now0()), None);
     }
 }
 
@@ -1215,7 +1345,7 @@ mod scenario_tests {
                 return false;
             }
             // ② 相位
-            let Some(plan) = self.ph.next(&self.actives, true) else {
+            let Some(plan) = self.ph.next(&self.actives, true, now0()) else {
                 return false;
             };
             self.kinds.push(plan.kind);
@@ -1373,8 +1503,11 @@ mod scenario_tests {
     #[test]
     fn simultaneous_arrivals_share_a_batch() {
         let mut sim = Sim::new(two_slot(), 6250);
-        sim.submit(fresh(1, 10, 300, 32));
-        sim.submit(fresh(2, 11, 300, 32));
+        // prefill 是串行 owner：max_new 太小时，先完成 prefill 的一路会在
+        // 另一路进 gen 前就生成完 ⇒ 永远看不到 BatchDecode。用足够长的输出
+        // 让两路真正进入重叠 gen。
+        sim.submit(fresh(1, 10, 300, 128));
+        sim.submit(fresh(2, 11, 300, 128));
         let steps = sim.run_until_idle(4000);
         assert_eq!(sim.finished.len(), 2, "两人都应完成（{steps} 拍）");
         assert!(
@@ -1666,18 +1799,21 @@ mod edge_tests {
         let b = pre(2, 11, 1000, 0, 64);
         for _ in 0..SLICE_EVERY {
             assert_eq!(
-                p.next(&[a, b], true).expect("plan").kind,
+                p.next(&[a, b], true, now0()).expect("plan").kind,
                 Kind::Decode,
                 "时间片未到必须让在位者前进"
             );
         }
         assert_eq!(
-            p.next(&[a, b], true).expect("plan").kind,
+            p.next(&[a, b], true, now0()).expect("plan").kind,
             Kind::Prefill,
             "时间片到点插一片"
         );
         // 片付过 ⇒ 游标归零，再走一轮 decode
-        assert_eq!(p.next(&[a, b], true).expect("plan").kind, Kind::Decode);
+        assert_eq!(
+            p.next(&[a, b], true, now0()).expect("plan").kind,
+            Kind::Decode
+        );
     }
 
     /// 没有 gen 可跑 ⇒ prefill **独占**（不切片；否则白拉长自己的 TTFT）。
@@ -1686,7 +1822,7 @@ mod edge_tests {
         let mut p = PhaseSched::new();
         let b = pre(2, 11, 1000, 100, 64); // 剩 900
         for _ in 0..3 {
-            let plan = p.next(&[b], true).expect("plan");
+            let plan = p.next(&[b], true, now0()).expect("plan");
             assert_eq!(
                 (plan.kind, plan.turn),
                 (Kind::Prefill, 2),
@@ -1706,7 +1842,7 @@ mod edge_tests {
         ];
         let mut seq = Vec::new();
         for _ in 0..6 {
-            seq.push(p.next(&acts, false).expect("plan").turn);
+            seq.push(p.next(&acts, false, now0()).expect("plan").turn);
         }
         assert_eq!(seq, vec![1, 2, 3, 1, 2, 3], "round-robin 应轮满一圈再回头");
     }
@@ -1718,7 +1854,7 @@ mod edge_tests {
         let mut spec = gen(1, 10, 100, 64);
         spec.phase = PhaseSz::Spec;
         let b = pre(2, 11, 1000, 0, 64);
-        let first = p.next(&[spec, b], true).expect("plan");
+        let first = p.next(&[spec, b], true, now0()).expect("plan");
         assert_eq!(
             (first.kind, first.turn),
             (Kind::Decode, 1),
@@ -1726,37 +1862,137 @@ mod edge_tests {
         );
     }
 
-    /// **prefill owner 粘住**：第一个 owner 未离开 pending 前，不换人；
+    /// C2：有 gen 时切片 ≤ PREFILL_SLICE_TOKENS；无 gen 时用满 chunk。
+    #[test]
+    fn phase_prefill_cap_bounds_slice_when_gen() {
+        assert_eq!(prefill_cap(2048, false), 2048, "无 gen：TTFT 优先，用满");
+        assert_eq!(
+            prefill_cap(2048, true),
+            PREFILL_SLICE_TOKENS,
+            "有 gen：有界切片"
+        );
+        assert_eq!(prefill_cap(128, true), 128, "小于上限：不放大");
+        assert_eq!(prefill_cap(0, false), 1, "0 也必须是正长度");
+    }
+
+    /// **prefill owner 粘住**：owner 未离开 pending 前不换人；
     /// owner 完成（离开 pending）后才让下一个 pending turn 开始。
+    /// 新 owner 按 SJF-remaining 选（2026-11-28 裁决）。
     #[test]
     fn phase_prefill_owner_sticks_until_done() {
         let mut p = PhaseSched::new();
-        let a = pre(3, 10, 1000, 50, 64);
-        let b = pre(5, 11, 1000, 200, 64);
-        assert_eq!(p.next(&[a, b], true).expect("plan").turn, 3);
-        // a 仍欠 prefill（fed 前进但未完成）⇒ 继续 a，即使 b 欠得更多
-        let mut a2 = a;
-        a2.fed = 500;
-        assert_eq!(p.next(&[a2, b], true).expect("plan").turn, 3);
-        // a 完成（离开 pending）⇒ owner 才切到 b
-        let mut a3 = a2;
-        a3.phase = PhaseSz::Gen;
-        assert_eq!(p.next(&[a3, b], true).expect("plan").turn, 3);
-        assert_eq!(p.next(&[b], true).expect("plan").turn, 5);
+        let a = pre(3, 10, 1000, 50, 64); // 剩 950
+        let b = pre(5, 11, 1000, 200, 64); // 剩 800 ⇒ SJF 选 b
+        assert_eq!(p.next(&[a, b], true, now0()).expect("plan").turn, 5);
+        // b 仍欠 prefill（fed 前进但未完成）⇒ 继续 b
+        let mut b2 = b;
+        b2.fed = 500; // 剩 500
+        assert_eq!(p.next(&[a, b2], true, now0()).expect("plan").turn, 5);
+        // b 完成（离开 pending）⇒ 有 gen 时先 decode 2 拍，再插 a 的 prefill
+        let mut b3 = b2;
+        b3.phase = PhaseSz::Gen;
+        let mut saw_a = false;
+        for _ in 0..(SLICE_EVERY + 2) {
+            let plan = p.next(&[a, b3], true, now0()).expect("plan");
+            match plan.kind {
+                Kind::Decode => assert_eq!(plan.turn, 5, "b 完成后先 decode b"),
+                Kind::Prefill => {
+                    assert_eq!(plan.turn, 3, "decode 配额用尽后 owner 切到 a");
+                    saw_a = true;
+                    break;
+                }
+                Kind::BatchDecode => panic!("单 gen 不应出现 BatchDecode"),
+            }
+        }
+        assert!(saw_a, "应在 {SLICE_EVERY} 拍 decode 后插入 a 的 prefill");
     }
 
-    /// prefill 挑选：欠账最多优先；同欠账按 turn id 定序（确定性）。
+    /// prefill 挑选：**SJF-remaining** 优先；同剩余按 turn id 定序（确定性）。
     #[test]
-    fn phase_prefill_picks_least_fed_then_smallest_turn() {
+    fn phase_prefill_picks_shortest_remaining_then_smallest_turn() {
         let mut p = PhaseSched::new();
-        let a = pre(5, 10, 1000, 200, 64);
-        let b = pre(3, 11, 1000, 50, 64);
-        let plan = p.next(&[a, b], true).expect("plan");
-        assert_eq!(plan.turn, 3, "fed 最小者先");
-        let c = pre(7, 12, 1000, 50, 64);
+        let a = pre(5, 10, 1000, 200, 64); // 剩 800
+        let b = pre(3, 11, 1000, 50, 64); // 剩 950
+        let plan = p.next(&[a, b], true, now0()).expect("plan");
+        assert_eq!(plan.turn, 5, "剩余最短者先（SJF）");
+        let c = pre(7, 12, 1000, 200, 64); // 剩 800，与 a 同
         let mut p2 = PhaseSched::new();
-        let plan = p2.next(&[b, c], true).expect("plan");
-        assert_eq!(plan.turn, 3, "同 fed ⇒ turn id 小者先");
+        let plan = p2.next(&[c, a], true, now0()).expect("plan");
+        assert_eq!(plan.turn, 5, "同剩余 ⇒ turn id 小者先");
+    }
+
+    /// 时间预算兜底：拍数未到（1 拍 < SLICE_EVERY），但墙钟超过
+    /// `PREFILL_INTERVAL_MS` 时，必须提前插 prefill —— 第二个请求的 TTFT
+    /// 不能被在位者的慢 decode 拖长。
+    #[test]
+    fn phase_prefill_time_budget_preempts_decode_count() {
+        let mut p = PhaseSched::new();
+        let a = gen(1, 10, 100, 64);
+        let b = pre(2, 11, 1000, 0, 64);
+        let t0 = std::time::Instant::now();
+        // 先跑满 2 拍，触发第一片 prefill（建立 last_prefill_at）
+        assert_eq!(p.next(&[a, b], true, t0).expect("plan").kind, Kind::Decode);
+        assert_eq!(
+            p.next(&[a, b], true, t0 + std::time::Duration::from_millis(1))
+                .expect("plan")
+                .kind,
+            Kind::Decode
+        );
+        assert_eq!(
+            p.next(&[a, b], true, t0 + std::time::Duration::from_millis(2))
+                .expect("plan")
+                .kind,
+            Kind::Prefill
+        );
+        // 片后只走 1 拍；按拍数还差 1 拍，但墙钟已过 100ms ⇒ 提前插片
+        // 下一拍确认上一片完成（计时从完成时刻起），并走 1 拍 decode
+        assert_eq!(
+            p.next(&[a, b], true, t0 + std::time::Duration::from_millis(3))
+                .expect("plan")
+                .kind,
+            Kind::Decode
+        );
+        // 拍数只有 1（< SLICE_EVERY），但墙钟已过 100ms ⇒ 提前插片
+        assert_eq!(
+            p.next(&[a, b], true, t0 + std::time::Duration::from_millis(150))
+                .expect("plan")
+                .kind,
+            Kind::Prefill,
+            "超过 PREFILL_INTERVAL_MS 必须提前插片"
+        );
+    }
+
+    /// cache-hit/追问优先：剩余更长也应先跑（前缀命中 ⇒ 很快能进 decode）。
+    #[test]
+    fn phase_prefill_cache_hit_outranks_short_normal() {
+        let mut p = PhaseSched::new();
+        let normal = pre(3, 10, 800, 0, 64); // 剩 800，无缓存
+        let mut cached = pre(5, 11, 1500, 600, 64); // 剩 900，但 cached_tokens=600
+        cached.cached_tokens = 600;
+        // 注意 pre() 的 prompt=1500/fed=600 ⇒ 剩 900；cache-hit 优先级 2 > 0
+        assert_eq!(
+            p.next(&[normal, cached], true, now0()).expect("plan").turn,
+            5
+        );
+    }
+
+    /// aging：长 prompt 等待足够多次 prefill 决策后，优先级压过普通短请求。
+    #[test]
+    fn phase_prefill_aging_beats_starvation() {
+        let long = pre(3, 10, 2000, 0, 64); // 剩 2000
+        let short = pre(5, 11, 100, 0, 64); // 剩 100
+                                            // 不进状态机，直接钉排序键：
+        let k_short = prefill_rank(&short, 0);
+        assert!(k_short < prefill_rank(&long, 0), "初始 SJF：短请求先");
+        // 等 8 次决策（aging +2）后，长请求优先于普通短请求
+        let k_long_aged = prefill_rank(&long, 8);
+        assert!(k_long_aged < prefill_rank(&short, 0), "aging 后长请求先");
+        // aging 上限：wait 16 即到上限 4，再加也不会无限插队
+        assert_eq!(
+            prefill_rank(&long, 16).0,
+            prefill_rank(&long, 1000).0,
+            "aging 到上限后不再增长"
+        );
     }
 
     // ── 时间线：三人合批 / 夹紧终局 ───────────────────────────────
@@ -1770,7 +2006,8 @@ mod edge_tests {
         l.gdn_slots = 3;
         let mut sim = Sim::new(l, 6250);
         for i in 0..3 {
-            sim.submit(super::scenario_tests::fresh(i + 1, 10 + i, 300, 24));
+            // 同上：输出预算要足够长，才能跨过串行 prefill 进入重叠 gen。
+            sim.submit(super::scenario_tests::fresh(i + 1, 10 + i, 300, 128));
         }
         let _ = sim.run_until_idle(5000);
         assert_eq!(sim.finished.len(), 3, "三人都应完成");
@@ -2067,7 +2304,11 @@ mod pick_decode_tests {
     /// S4：全 gen 批不成时的单 turn 回退必须**跳过 prefill**，并在 gen 间轮转。
     #[test]
     fn pick_decode_turn_skips_prefill_and_rotates() {
-        let facts = [f(1, PhaseSz::Prefill), f(2, PhaseSz::Gen), f(3, PhaseSz::Spec)];
+        let facts = [
+            f(1, PhaseSz::Prefill),
+            f(2, PhaseSz::Gen),
+            f(3, PhaseSz::Spec),
+        ];
         let mut s = PhaseSched::default();
         assert_eq!(s.pick_decode_turn(&facts), Some(2));
         assert_eq!(s.pick_decode_turn(&facts), Some(3));

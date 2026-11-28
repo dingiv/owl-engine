@@ -306,10 +306,7 @@ impl ChatRequest {
     /// 且文本含 tool 截图标记时，把 `text\n` 扩成 `text\n\n`；普通文本
     /// 不碰。目标 = 与上一轮“text + image part”渲染出的消息分隔逐 token 一致，
     /// 让引擎的删点识别不在图片之前分叉。
-    pub(crate) fn restore_removed_tool_image_newlines(
-        prompt: &str,
-        messages: &[Value],
-    ) -> String {
+    pub(crate) fn restore_removed_tool_image_newlines(prompt: &str, messages: &[Value]) -> String {
         const MARKER: &str = "Attached image(s) from tool result";
         let mut out = prompt.to_string();
         for m in messages {

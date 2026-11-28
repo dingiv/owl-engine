@@ -143,12 +143,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if copies.is_empty() {
             return Ok(());
         }
-        self.dev
-            .graphs
-            .session
-            .face_mut()
-            .copy_batch(&copies)
-            .await
+        self.dev.graphs.session.face_mut().copy_batch(&copies).await
     }
 
     /// **⑦ 的两段式（二）：收割**（读两半候选 → select → lookup 融合）。
@@ -234,7 +229,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         } else {
                             (1.0 + m as f32 / 1024.0) * (2.0f32).powi(e as i32 - 15)
                         };
-                        if sg == 1 { -v } else { v }
+                        if sg == 1 {
+                            -v
+                        } else {
+                            v
+                        }
                     };
                     let sum: f32 = if esz == 2 {
                         buf.chunks_exact(2)
@@ -832,7 +831,21 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         peer_fut,
                     )
                     .await;
-                    r1?;
+                    // **peer 的根与 arena 也要还**（N8）：两 rank 共用一本账，
+                    // peer eval 的 `(root, candidates)` 若只 `r1?` 丢弃，就会
+                    // 在 rank1 的 face 上留下整套草稿层残块（首轮 eager propose
+                    // 每个 turn 一组，N4 清单里的 marlin×5/conv/embed/norm 就是它）。
+                    let (b1, arena1) = r1?;
+                    {
+                        let face = p.graphs.session.face_mut();
+                        let mut ids = arena1;
+                        ids.push(b1.id);
+                        ids.sort_unstable();
+                        ids.dedup();
+                        if !ids.is_empty() {
+                            face.free(&ids).await?;
+                        }
+                    }
                     r0?
                 }
                 (Some(_), None) => {
@@ -1751,31 +1764,30 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // ---- 兜底:host 合并 + eager select（图缺席时的原路,语义逐字不变）----
         let t_r0 = std::time::Instant::now();
         // rank0 两槽（`topk` dtoh、`sel_proj` 留设备块）
-        let (v0, c0, proj_blk) = {
-            let pg =
-                self.dev
-                    .graphs
-                    .dflash_mut(ring)
-                    .ok_or_else(|| ModelError::EngineInvariant {
+        let (v0, c0, proj_blk) =
+            {
+                let pg = self.dev.graphs.dflash_mut(ring).ok_or_else(|| {
+                    ModelError::EngineInvariant {
                         what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
-                    })?;
-            let t = pg.read_output_f32("topk").await?;
-            let p = pg
-                .output_block("sel_proj")
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "切档 propose sel_proj 输出槽缺席(先 step)".into(),
+                    }
                 })?;
-            if t.len() != 2 * rows * k {
-                return Err(ModelError::EngineInvariant {
-                    what: format!(
-                        "切档 propose topk 槽尺寸不符:{} ≠ {}",
-                        t.len(),
-                        2 * rows * k
-                    ),
-                });
-            }
-            (t[..rows * k].to_vec(), t[rows * k..].to_vec(), p)
-        };
+                let t = pg.read_output_f32("topk").await?;
+                let p = pg
+                    .output_block("sel_proj")
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "切档 propose sel_proj 输出槽缺席(先 step)".into(),
+                    })?;
+                if t.len() != 2 * rows * k {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "切档 propose topk 槽尺寸不符:{} ≠ {}",
+                            t.len(),
+                            2 * rows * k
+                        ),
+                    });
+                }
+                (t[..rows * k].to_vec(), t[rows * k..].to_vec(), p)
+            };
         mrec("spec.propose.sel.read0", t_r0.elapsed());
         let t_merge = std::time::Instant::now();
         let (v1, c1) = (peer[..rows * k].to_vec(), peer[rows * k..].to_vec());
@@ -2048,7 +2060,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         );
     }
 
-
     /// **DFlash2 encode 的延迟上限**（token；2026-11-13）。
     ///
     /// tap 根块 = `(n_tp+1) * t * hidden * 2B`（27B / 5 taps ≈ 67MiB / 1.3k tok）。
@@ -2171,10 +2182,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // **encode 覆盖面探针**(2026-11-25)：纯 host 计数，不碰设备。
         // 目的：确认每个 ring 到底被写入了多少 token 的草稿 KV。
         if probes.draft_trace {
-            owl_shared::log_info!(
-                "spec-diag",
-                "draft encode ring={ring} base={base} t={t}"
-            );
+            owl_shared::log_info!("spec-diag", "draft encode ring={ring} base={base} t={t}");
         }
         // **覆盖账**（§10.18）：prefill / 降级同步都走这条。只扩**相邻**的写区间
         // —— 降级档同步 8 步一跳，跳出来的洞不许被当成"已写"。TP 两 rank 同参

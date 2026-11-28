@@ -192,6 +192,9 @@ pub(crate) struct SpecRuntime {
     /// 本进程内永久放弃双 turn 合批（调度门据此不再发 `BatchSpec`）。
     /// 理由：缺陷是**结构性**的（第二行组残差污染），重试只会每轮多付一次 verify。
     pub batch_verify_disabled: bool,
+    /// **批 verify 防呆门的节流计数**（2026-11-28）：门是 D2H 读 64×rows 个
+    /// float（0.28ms/轮）。缺陷是结构性的 ⇒ 首轮 + 每 4 轮抽检即可，无需每轮。
+    pub batch_gate_tick: u32,
     /// **强制 eager fold**（fold 路径恒等门用；运行期可翻，便于单 boot A/B）。
     pub force_eager_fold: bool,
     /// **双 turn 合批 spec 是否可用**（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
@@ -1002,6 +1005,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         q_dump: inp.q_dump,
         stats: SpecStats::default(),
         batch_verify_disabled: false,
+        batch_gate_tick: 0,
         force_eager_fold: false,
         batch_spec_enabled: crate::state::M2_BATCH_VERIFY,
         mem_dumped: false,

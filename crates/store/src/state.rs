@@ -404,20 +404,10 @@ impl StateStore {
             let victim = self
                 .uniform_history_victim(session, protect, Some(Tier::Gpu))
                 .or_else(|| {
-                    self.oldest_role_victim(
-                        session,
-                        SnapRole::History,
-                        protect,
-                        Some(Tier::Gpu),
-                    )
+                    self.oldest_role_victim(session, SnapRole::History, protect, Some(Tier::Gpu))
                 })
                 .or_else(|| {
-                    self.oldest_role_victim(
-                        session,
-                        SnapRole::Tail,
-                        protect,
-                        Some(Tier::Gpu),
-                    )
+                    self.oldest_role_victim(session, SnapRole::Tail, protect, Some(Tier::Gpu))
                 });
             return match victim {
                 Some(k) => SnapAdmit::Replace(k),
@@ -448,9 +438,7 @@ impl StateStore {
         self.snaps
             .values()
             .filter(|e| {
-                e.session == session
-                    && e.tier == tier
-                    && e.durability != SnapDurability::Transient
+                e.session == session && e.tier == tier && e.durability != SnapDurability::Transient
             })
             .count()
     }
@@ -509,7 +497,13 @@ impl StateStore {
         for i in 1..hist.len() - 1 {
             let left = hist[i].1.saturating_sub(hist[i - 1].1) as u128;
             let right = hist[i + 1].1.saturating_sub(hist[i].1) as u128;
-            let key = (left + right, left.max(right), hist[i].2, hist[i].1, hist[i].0);
+            let key = (
+                left + right,
+                left.max(right),
+                hist[i].2,
+                hist[i].1,
+                hist[i].0,
+            );
             let better = match best {
                 None => true,
                 // 和最小 = 最密集；平手取单侧最大 gap 较小者，再取更老 last_use。
@@ -518,8 +512,7 @@ impl StateStore {
                         || (key.0 == sum
                             && (key.1 < max_side
                                 || (key.1 == max_side
-                                    && (key.2 < last_use
-                                        || (key.2 == last_use && key.3 < depth)))))
+                                    && (key.2 < last_use || (key.2 == last_use && key.3 < depth)))))
                 }
             };
             if better {

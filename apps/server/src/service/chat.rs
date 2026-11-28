@@ -32,6 +32,86 @@ use owl_engine::{EngineClient, StreamEvent, TurnEvent, TurnOpts};
 pub(crate) use crate::domain::openai::*;
 
 /// chat completions:提交引擎 → 首笔 Accepted/Rejected → 三通道折叠循环。
+/// **服务面并发位的准入失败**（N7）。
+///
+/// `no_slot` / `queue_timeout` 与引擎的准入码保持同名；服务面只负责在
+/// **提交前**把“第三路无界等”收成明确的 429。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GateReject {
+    /// `admission_on_full = reject`：并发位满，立即拒绝。
+    NoSlot,
+    /// `admission_on_full = queue:<ms>`：等到预算耗尽仍未拿到位。
+    QueueTimeout { waited_ms: u64 },
+    /// 服务面正在收摊（信号量关闭）。
+    Closed,
+}
+
+/// **取一个 turn 位**（N7；`admission_on_full` 的唯一服务面语义）。
+///
+/// - `None` = `reject`：`try_acquire`，满员立即返回；
+/// - `Some(0)` = `queue:0`：与 reject 同样不等，但错误面是 `queue_timeout`；
+/// - `Some(ms)` = `queue:<ms>`：最多等 `ms`，超时返回 `QueueTimeout`。
+///
+/// 返回的 permit 由调用方持有到本轮 HTTP 响应结束；`acquire` 被 timeout
+/// 丢弃时 Tokio 会从公平等待队列摘除，不会在后台继续占位。
+async fn acquire_turn_slot(
+    gate: &Arc<tokio::sync::Semaphore>,
+    admission_wait: Option<usize>,
+) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, GateReject> {
+    use tokio::sync::TryAcquireError;
+    let try_once = |wait_code: GateReject| {
+        gate.try_acquire().map_err(|e| match e {
+            TryAcquireError::NoPermits => wait_code,
+            TryAcquireError::Closed => GateReject::Closed,
+        })
+    };
+    match admission_wait {
+        None => try_once(GateReject::NoSlot),
+        Some(0) => try_once(GateReject::QueueTimeout { waited_ms: 0 }),
+        Some(ms) => {
+            match tokio::time::timeout(std::time::Duration::from_millis(ms as u64), gate.acquire())
+                .await
+            {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_closed)) => Err(GateReject::Closed),
+                Err(_elapsed) => Err(GateReject::QueueTimeout {
+                    waited_ms: ms as u64,
+                }),
+            }
+        }
+    }
+}
+
+/// **服务面准入 429**（提交前，SSE 头尚未发送 —— 一律 JSON 错误体）。
+async fn respond_gate_reject(
+    w: &mut tokio::net::TcpStream,
+    reject: GateReject,
+    admission_wait: Option<usize>,
+) -> std::io::Result<()> {
+    let (code, msg) = match reject {
+        GateReject::NoSlot => (
+            "no_slot",
+            "服务端并发位已满 —— 在跑请求优先；请按 Retry-After 退避重试".to_string(),
+        ),
+        GateReject::QueueTimeout { waited_ms } => (
+            "queue_timeout",
+            format!("并发位排队 {waited_ms}ms 仍满 —— 请按 Retry-After 退避重试"),
+        ),
+        GateReject::Closed => ("no_slot", "服务端正在收摊，暂不接收新请求".to_string()),
+    };
+    // 没有引擎 EWMA 可借：按本档的等待预算给退避（至少 1s，最多 30s）。
+    let retry_ms = admission_wait.unwrap_or(1000).max(1000) as u64;
+    let reject = owl_engine::turn::AdmissionReject::new(code, Some(retry_ms), msg.clone());
+    let retry = retry_after_secs(&reject).to_string();
+    http::respond_json_hdr(
+        w,
+        429,
+        &error_json_rate_limit(code, &msg),
+        &[("Retry-After", retry.as_str())],
+    )
+    .await
+}
+
 // 结构性豁免(2026-11-02 clippy 清理):派发/契约 ABI:参数表就是调用面,拆结构体会把每个调用点变成二次装箱
 #[allow(clippy::too_many_arguments)]
 /// **`w` 是具体 `TcpStream` 而不是泛型 `AsyncWrite`**(2026-11-03):流式循环要多
@@ -113,6 +193,15 @@ pub(crate) async fn chat(
     // 在会话空闲前不会起跑（`startable_queue_idx`）—— 服务面不再有闸，
     // 也不再需要"闸之后才取 permit"的次序纪律（合并批档 SSE 语义不变）。
     let session = req.session.as_deref().map(session_id);
+    // **并发位（N7）**：在渲染/图像预处理**之前**取。`reject` 档满员 = 立即 429，
+    // 不白做 100k prompt 渲染/视觉预处理；`queue:<ms>` 档最多等预算再 429。
+    let _permit = match acquire_turn_slot(gate, agent.queue_wait_ms).await {
+        Ok(permit) => permit,
+        Err(GateReject::Closed) => {
+            return http::respond_json(w, 503, &error_json("引擎退役")).await
+        }
+        Err(reject) => return respond_gate_reject(w, reject, agent.queue_wait_ms).await,
+    };
     // 渲染:唯一权威 = 快照模板(§4.3 R2);模板拒(如 system 含图像)= 400
     let t_render = std::time::Instant::now();
     let mut prompt = match tpl.render(RenderArgs {
@@ -153,8 +242,6 @@ pub(crate) async fn chat(
         .map(|i| (i.image.grid.1 * i.image.grid.2) / 4)
         .sum::<usize>();
     let evict_images = images.iter().filter(|i| i.evict).count();
-    // **并发位**：闸之后再占（同会话排队不占 permit；跨会话才竞争）
-    let _permit = gate.acquire().await;
     // G5②:诊断环开账(此后的每一条返回路径都可见 —— 显式 fail 或 Drop 兜底)
     let mut led = TurnLedger::new(trace);
     // **跳轮重复探测**(2026-10-31;只可见):模型反复发同一个 tool_call 时
@@ -354,8 +441,10 @@ pub(crate) async fn chat(
             None => http::respond_sse_head(w).await?,
         }
     }
-    // **排队超时**(`[runtime] queue_wait_ms`;0 = 关):提交后迟迟不见实质进展 ⇒
-    // 取消该 turn + 429（D2 的 R 档）。`started` = 已见到 prefill/token/终态。
+    // **N7 定谳：服务面只在提交前守 `max_wait`**（见 `acquire_turn_slot`）。
+    // 提交后的池准入排队由引擎 `admission_gate` 自己的预算收口；服务面不再
+    // 用“尚未见到 Prefill”猜“还在排队”—— 长 prompt 的首个 chunk 本身就可能
+    // 超过 `max_wait`（实测 1200 tok / 500ms 档被误杀）。
     //
     // **静默保活**(传输层定值,见 `SSE_KEEPALIVE_MS`;2026-11-03):长 prefill 期间流上
     // 一个字节都不写 ⇒ chunked 写永远不会失败 ⇒ 对端 FIN 无人察觉 ⇒ **引擎把
@@ -368,7 +457,6 @@ pub(crate) async fn chat(
     } else {
         None
     };
-    let mut started = false;
     loop {
         // **保活到点即发**(必须在等事件之前判):`Prefill` 事件本身**不写字节**,
         // 而它每 chunk 就来一笔(0.7~1.2s);若把保活判断放在 select 分支里,
@@ -384,15 +472,6 @@ pub(crate) async fn chat(
             ka_at = Some(tokio::time::Instant::now() + ka_wait);
             continue;
         }
-        // 排队超时只对"尚未起跑"生效(每拍重算 —— 起跑后即失效)
-        let queue_at = if !started && agent.queue_wait_ms > 0 {
-            Some(
-                tokio::time::Instant::now()
-                    + std::time::Duration::from_millis(agent.queue_wait_ms as u64),
-            )
-        } else {
-            None
-        };
         let next = tokio::select! {
             biased;
             // ① 引擎事件优先
@@ -427,18 +506,6 @@ pub(crate) async fn chat(
                     }
                 }
             }
-            // ③ 排队超时
-            _ = sleep_until_opt(queue_at) => {
-                owl_shared::log_warn!(
-                    "chat",
-                    "排队超时 {}ms ⇒ 取消 turn 并回 429（session {:?}）",
-                    agent.queue_wait_ms,
-                    session
-                );
-                // 先关 sink（executor 下一笔投递失败 ⇒ 按断流弃置），再指名取消 + 等回执
-                close_and_abort(&mut sink_rx, &tx, session, turn).await;
-                return respond_queue_timeout(w, mode).await;
-            }
         };
         // 只有**真的写了字节**的事件才重置保活计时:`Token` 的处理会写 SSE 帧
         // 与 flush;`Prefill`/`Session` 只改账本、一字节不写 ⇒ 不能重置(否则
@@ -454,17 +521,6 @@ pub(crate) async fn chat(
             )
         {
             ka_at = Some(tokio::time::Instant::now() + ka_wait);
-        }
-        if matches!(
-            next,
-            Some(StreamEvent::Turn(
-                TurnEvent::Prefill { .. }
-                    | TurnEvent::Token { .. }
-                    | TurnEvent::Completed { .. }
-                    | TurnEvent::Failed { .. }
-            ))
-        ) {
-            started = true;
         }
         match next {
             Some(StreamEvent::Turn(TurnEvent::Token { delta, .. })) => {
@@ -826,31 +882,6 @@ pub fn error_json_rate_limit(code: &str, msg: &str) -> Value {
             "code": code,
         }
     })
-}
-
-/// **排队超时 → 429**（`[agent] queue_wait_ms`;D2 的 R 档）。
-///
-/// 非流式 = `429 + Retry-After`;流式头已发 ⇒ 既有错误帧收口（不自造事件）。
-async fn respond_queue_timeout<W: tokio::io::AsyncWrite + Unpin>(
-    w: &mut W,
-    mode: ReplyMode,
-) -> std::io::Result<()> {
-    let msg = "排队超时:服务端容量不足 —— 请按 Retry-After 退避重试";
-    let body = error_json_rate_limit("queue_timeout", msg);
-    match mode {
-        ReplyMode::Aggregate => {
-            http::respond_json_hdr(w, 429, &body, &[("Retry-After", "5")]).await
-        }
-        ReplyMode::Stream => {
-            if let Err(e) = http::sse_data(w, &body.to_string()).await {
-                owl_shared::log_info!("chat", "排队超时帧写失败(客户端可能已断开): {e}");
-            }
-            if let Err(e) = http::sse_data(w, "[DONE]").await {
-                owl_shared::log_info!("chat", "排队超时收尾帧写失败(客户端可能已断开): {e}");
-            }
-            http::sse_end(w).await
-        }
-    }
 }
 
 /// **退避秒数**（引擎结构化拒绝的 `retry_in_ms` → `Retry-After`）。
@@ -1551,6 +1582,88 @@ mod admission_tests {
 }
 
 #[cfg(test)]
+mod turn_slot_tests {
+    use super::{acquire_turn_slot, GateReject};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn gate_with_one_free() -> (
+        Arc<tokio::sync::Semaphore>,
+        tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = gate.clone().try_acquire_owned().expect("测试占位");
+        (gate, held)
+    }
+
+    /// **reject 档不等**：并发位满 ⇒ 立即 `no_slot`，而不是在 HTTP 层无限等。
+    #[tokio::test]
+    async fn reject_mode_fails_fast() {
+        let (gate, _held) = gate_with_one_free();
+        let t0 = Instant::now();
+        assert_eq!(
+            acquire_turn_slot(&gate, None).await.map(|_| ()),
+            Err(GateReject::NoSlot)
+        );
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    /// `queue:0` = 不等，但错误码必须是 `queue_timeout`（与 `reject` 可区分）。
+    #[tokio::test]
+    async fn queue_zero_is_a_zero_wait_timeout() {
+        let (gate, _held) = gate_with_one_free();
+        assert_eq!(
+            acquire_turn_slot(&gate, Some(0)).await.map(|_| ()),
+            Err(GateReject::QueueTimeout { waited_ms: 0 })
+        );
+    }
+
+    /// **queue:<ms> 有界**：位一直不释放 ⇒ 到预算即返回，不挂到客户端超时。
+    #[tokio::test]
+    async fn queue_mode_times_out_at_budget() {
+        let (gate, _held) = gate_with_one_free();
+        let t0 = Instant::now();
+        assert_eq!(
+            acquire_turn_slot(&gate, Some(25)).await.map(|_| ()),
+            Err(GateReject::QueueTimeout { waited_ms: 25 })
+        );
+        assert!(t0.elapsed() >= Duration::from_millis(20));
+    }
+
+    /// **queue:<ms> 在释放后拿到位**：等待不是“到点前的忙等”，也不吞 permit。
+    #[tokio::test]
+    async fn queue_mode_acquires_when_slot_is_released() {
+        let (gate, held) = gate_with_one_free();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            drop(held);
+        });
+        let permit = acquire_turn_slot(&gate, Some(1000))
+            .await
+            .expect("应在预算内拿到位");
+        assert_eq!(gate.available_permits(), 0, "拿到后不得仍留空位");
+        drop(permit);
+        assert_eq!(gate.available_permits(), 1);
+        release.await.expect("释放任务");
+    }
+
+    /// 收摊（信号量关闭）与满员分开报告，服务面据此回 503。
+    #[tokio::test]
+    async fn closed_gate_is_distinct_from_full() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        gate.close();
+        assert_eq!(
+            acquire_turn_slot(&gate, None).await.map(|_| ()),
+            Err(GateReject::Closed)
+        );
+        assert_eq!(
+            acquire_turn_slot(&gate, Some(10)).await.map(|_| ()),
+            Err(GateReject::Closed)
+        );
+    }
+}
+
+#[cfg(test)]
 mod multipart_text_tests {
     use super::ChatRequest;
     use serde_json::{json, Value};
@@ -1643,7 +1756,8 @@ mod multipart_text_tests {
             {"role": "user", "content": "ordinary"}
         ]);
         let prompt = "A\nAttached image(s) from tool result: screenshot 1\nuser\nB";
-        let out = ChatRequest::restore_removed_tool_image_newlines(prompt, messages.as_array().unwrap());
+        let out =
+            ChatRequest::restore_removed_tool_image_newlines(prompt, messages.as_array().unwrap());
         assert_eq!(
             out,
             "A\nAttached image(s) from tool result: screenshot 1\n\nuser\nB"

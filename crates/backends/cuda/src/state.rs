@@ -2161,20 +2161,31 @@ impl GpuCtx {
         };
         unsafe { crate::ffi::graph_launch(exec, cu_stream) }
             .map_err(|e| ModelError::Msg(format!("graph_launch({gid}): {e:?}")))?;
-        // **流指纹(诊断)**:每个图首次回放打印一次。`same=false` ⇒ 该图不在
-        // COMPUTE 流上回放 ⇒ 任何"排干 COMPUTE"的等待都落空（TP2 合批乱码的候选根因）。
-        if self.srv_timing && self.logged_graph_streams.insert(gid) {
+        // **流指纹**:每个图首次回放检查一次。`same=false` ⇒ 该图不在 COMPUTE
+        // 流上回放 ⇒ 「同一流 FIFO = 结构有序」的假设失守（fold/verify/propose
+        // 的免栅栏优化依赖它）⇒ **无条件告警**，不许静默（`srv_timing` 只增 INFO）。
+        if self.logged_graph_streams.insert(gid) {
             let compute = stream.cu_stream();
-            self.sink.logf(
-                owl_shared::log::LVL_INFO,
-                "graph-stream",
-                format_args!(
-                    "gid={gid} replay={:p} compute={:p} same={}",
-                    cu_stream,
-                    compute,
-                    std::ptr::eq(cu_stream, compute)
-                ),
-            );
+            let same = std::ptr::eq(cu_stream, compute);
+            if same {
+                if self.srv_timing {
+                    self.sink.logf(
+                        owl_shared::log::LVL_INFO,
+                        "graph-stream",
+                        format_args!(
+                            "gid={gid} replay={cu_stream:p} compute={compute:p} same=true"
+                        ),
+                    );
+                }
+            } else {
+                self.sink.logf(
+                    owl_shared::log::LVL_WARN,
+                    "graph-stream",
+                    format_args!(
+                        "gid={gid} 不在 COMPUTE 流回放(replay={cu_stream:p} compute={compute:p}) ⇒                          fold/verify 的流序假设失守；请复审同步面"
+                    ),
+                );
+            }
         }
         if prof {
             self.sink.logf(
@@ -3447,7 +3458,10 @@ mod tests {
     #[test]
     fn vram_guard_counts_pool_free_pages() {
         // 2026-11-25 现场：驱动余 8MiB、reserve 20MiB、池 free 289MiB。
-        assert_eq!(VramGuard::alloc_avail(8 << 20, 20 << 20, 289 << 20), 289 << 20);
+        assert_eq!(
+            VramGuard::alloc_avail(8 << 20, 20 << 20, 289 << 20),
+            289 << 20
+        );
         // 没有池 free 时仍是原来的严格口径。
         assert_eq!(VramGuard::alloc_avail(8 << 20, 20 << 20, 0), 0);
         // 驱动余量高于 reserve 时，超出部分与池 free 相加。

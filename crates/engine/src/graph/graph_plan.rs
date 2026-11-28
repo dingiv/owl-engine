@@ -32,6 +32,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, GraphId, ModelError};
+use owl_iface::handle::{AssetClass, Owner};
 use owl_models::interpreters::{eval_ops_multi, eval_ops_multi_scoped_env};
 use owl_models::module::TpCtx;
 use owl_models::ops::{Op, PlanNode};
@@ -84,7 +85,11 @@ impl InputSlot {
     /// **显式形状**（默认 `[1, len]`；S3 的 tap 槽要 `[rows, hidden]`）。
     #[must_use]
     pub fn shape(mut self, shape: Vec<usize>) -> Self {
-        debug_assert_eq!(shape.iter().product::<usize>(), self.len, "InputSlot::shape 与 len 不符");
+        debug_assert_eq!(
+            shape.iter().product::<usize>(),
+            self.len,
+            "InputSlot::shape 与 len 不符"
+        );
         self.shape = shape;
         self
     }
@@ -156,9 +161,7 @@ pub(crate) fn row_ranges_of(
     };
     if !elems.is_multiple_of(total_rows * blocks) {
         return Err(ModelError::EngineInvariant {
-            what: format!(
-                "元素数 {elems} 不被 {total_rows}×{blocks} 整除（布局契约不符）"
-            ),
+            what: format!("元素数 {elems} 不被 {total_rows}×{blocks} 整除（布局契约不符）"),
         });
     }
     let row_elems = elems / (total_rows * blocks);
@@ -345,8 +348,8 @@ pub struct GraphPlan<D: DeviceClient> {
     /// 捕获窗锚定活性回收(M1;见 `GraphPlanDesc` 同名字段)
     reclaim_capture: bool,
     inputs: Vec<InSlotDev>,
-    out_specs: HashMap<String, usize>, // name → 元素数
-    out_dt: HashMap<String, Dtype>,    // name → 收割 dtype(F5 logits f16)
+    out_specs: HashMap<String, usize>,      // name → 元素数
+    out_dt: HashMap<String, Dtype>,         // name → 收割 dtype(F5 logits f16)
     out_layout: HashMap<String, RowLayout>, // name → 行布局契约(S2)
     last: HashMap<String, OutVal>,
     mode: Mode,
@@ -356,6 +359,13 @@ pub struct GraphPlan<D: DeviceClient> {
     /// 图显存总账的账源(2026-10-16 立)。口径 = `graph_begin` 真分配的容量
     /// (= 定尺 hint;单图 ⇒ 一条)。
     slab_bytes: usize,
+    /// **FI plan sync 的哑输出块**（N8）：`Owner::System` + `AssetClass::Graph`,
+    /// 每张图只分配一次，跨 turn 复用，`close()` 统一归还。
+    ///
+    /// 旧实现每步现分配、按 turn 归属 ⇒ 长 decode 一个 turn 就挂几百个
+    /// 2B 块，N4 收尾报“未归还”。它只是虚拟算子的 O 槽占位，没有读者，
+    /// 也没有“跨 turn 被回收”的语义：图活着，块就该活着。
+    fi_plan_out: Option<Bytes>,
 }
 
 impl<D: DeviceClient> GraphPlan<D> {
@@ -444,6 +454,7 @@ impl<D: DeviceClient> GraphPlan<D> {
             mode: Mode::Eager,
             forward: Box::new(forward),
             slab_bytes: 0,
+            fi_plan_out: None,
         };
 
         // 输入槽装填(init 值落位;捕获/eager 两路都要)
@@ -662,20 +673,25 @@ impl<D: DeviceClient> GraphPlan<D> {
         rows: usize,
         total_rows: usize,
     ) -> Result<Vec<(usize, usize)>> {
-        let elems = self.output_elems(name).ok_or_else(|| ModelError::EngineInvariant {
-            what: format!("输出槽 {name} 无声明元素数（行组切片）"),
-        })?;
-        let dtype = self.output_dtype(name).ok_or_else(|| ModelError::EngineInvariant {
-            what: format!("输出槽 {name} 无声明 dtype（行组切片）"),
-        })?;
+        let elems = self
+            .output_elems(name)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("输出槽 {name} 无声明元素数（行组切片）"),
+            })?;
+        let dtype = self
+            .output_dtype(name)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("输出槽 {name} 无声明 dtype（行组切片）"),
+            })?;
         let layout = self.output_layout(name).unwrap_or_default();
-        row_ranges_of(layout, elems, dtype.size_bytes(), lo, rows, total_rows)
-            .map_err(|e| match e {
+        row_ranges_of(layout, elems, dtype.size_bytes(), lo, rows, total_rows).map_err(
+            |e| match e {
                 ModelError::EngineInvariant { what } => ModelError::EngineInvariant {
                     what: format!("输出槽 {name}: {what}"),
                 },
                 other => other,
-            })
+            },
+        )
     }
 
     /// **交还 eager 档的瞬态输出**(2026-10-28)。
@@ -809,17 +825,24 @@ impl<D: DeviceClient> GraphPlan<D> {
         &mut self.face
     }
 
-    /// **FI 表哑输出块**（`flashinfer_fi_plan_sync` 的契约占位;只占位不写）。
+    /// **FI 表哑输出块**（`flashinfer_fi_plan_sync` 的契约占位；只占位不写）。
     ///
-    /// 归属 = **执行该算子的图**（本图 face 账本），**每次现分配**：
-    /// 该块按属主（turn）记账、随 turn 结清 ⇒ 跨 turn 复用必然踩"块已回收"；
-    /// 而旧的"按 face 地址做全局缓存"还会因 `GraphPlan` 在 `Vec` 里搬动而串账本
-    /// （2026-11-26 定谳：`flashinfer_fi_plan_sync` 准入硬错 + turn 弃置）。
-    /// 2 字节/次，代价可忽略；正确性优先。
+    /// 归属 = **本图**（`Owner::System` + `AssetClass::Graph`），每张图仅分配
+    /// 一次。旧实现每步现分配、归 `Turn(t)`：功能正确（N4 兜底会清），但长
+    /// decode 一个 turn 会挂出数百个 2B 块，污染未归还清单（N8）。虚拟算子
+    /// 不读这个块，图活着它就该活着；`close()` 统一归还。
     pub(crate) async fn fi_plan_out(&mut self) -> Result<owl_iface::contract::Bytes> {
-        self.face
-            .alloc(owl_iface::contract::Dtype::F16, 1, "fi.plan.sync.out")
-            .await
+        if let Some(b) = &self.fi_plan_out {
+            return Ok(b.clone());
+        }
+        let b = {
+            let _scope = self.face.scoped_ctx(Owner::System, AssetClass::Graph);
+            self.face
+                .alloc(owl_iface::contract::Dtype::F16, 1, "fi.plan.sync.out")
+                .await?
+        };
+        self.fi_plan_out = Some(b.clone());
+        Ok(b)
     }
 
     /// 只读面(诊断:句柄计数/账本读 —— 不产生分配)
@@ -1103,6 +1126,9 @@ impl<D: DeviceClient> GraphPlan<D> {
         if !ids.is_empty() {
             self.face.free(&ids).await?;
         }
+        if let Some(b) = self.fi_plan_out.take() {
+            self.face.free(&[b.id]).await?;
+        }
         Ok(())
     }
 }
@@ -1248,6 +1274,37 @@ mod tests {
         assert!(matches!(outcome, PlanOutcome::EagerFallback { .. }));
         sess.close().await.expect("close 应成功");
         sess.close().await.expect("重复 close 幂等");
+    }
+
+    /// **N8**：FI plan sync 的哑输出块按图缓存（不是每步现分配），
+    /// `close()` 时归还；否则长 decode 一个 turn 会挂出数百个 2B 块。
+    #[tokio::test]
+    async fn fi_plan_dummy_is_cached_and_released_on_close() {
+        let face = CpuFace::new();
+        let desc = GraphPlanDesc {
+            inputs: vec![InputSlot::f32("x", 4)],
+            outputs: vec![OutputSlot::f32("s", &[1, 4])],
+            capture: false,
+            ..Default::default()
+        };
+        let (mut sess, _) = GraphPlan::plan(
+            face,
+            owl_models::env::EnvProvider::default(),
+            None,
+            desc,
+            |sc: &PlanCtx| -> Result<()> {
+                let x = sc.input("x")?;
+                sc.output("s", &x)?;
+                Ok(())
+            },
+        )
+        .await
+        .expect("plan");
+        let a = sess.fi_plan_out().await.expect("首次分配");
+        let b = sess.fi_plan_out().await.expect("缓存命中");
+        assert_eq!(a.id, b.id, "同一张图必须复用同一个哑输出块");
+        sess.close().await.expect("close");
+        assert!(sess.fi_plan_out.is_none(), "close 应释放哑输出块");
     }
 
     #[tokio::test]
@@ -1558,8 +1615,17 @@ mod row_layout_tests {
 
     #[test]
     fn row_ranges_reject_bad_inputs() {
-        assert!(row_ranges_of(RowLayout::Rows, 100, 2, 1, 2, 2).is_err(), "越界");
-        assert!(row_ranges_of(RowLayout::Rows, 0, 2, 0, 1, 2).is_err(), "空槽");
-        assert!(row_ranges_of(RowLayout::Rows, 11, 2, 0, 1, 2).is_err(), "不整除");
+        assert!(
+            row_ranges_of(RowLayout::Rows, 100, 2, 1, 2, 2).is_err(),
+            "越界"
+        );
+        assert!(
+            row_ranges_of(RowLayout::Rows, 0, 2, 0, 1, 2).is_err(),
+            "空槽"
+        );
+        assert!(
+            row_ranges_of(RowLayout::Rows, 11, 2, 0, 1, 2).is_err(),
+            "不整除"
+        );
     }
 }

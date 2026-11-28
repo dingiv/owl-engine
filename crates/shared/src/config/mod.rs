@@ -2536,9 +2536,7 @@ fn reject_retired_keys(v: &toml::Value) -> Result<(), String> {
     // **2026-11-24 磁盘目录键重命名**：`disk_dir` → `disk_pool_dir`，旧名不保留兼容。
     if let Some(store) = v.get("store") {
         if store.get("disk_dir").is_some() {
-            return Err(
-                "[store] disk_dir 已改名为 disk_pool_dir；旧键不再兼容，请更新配置".into(),
-            );
+            return Err("[store] disk_dir 已改名为 disk_pool_dir；旧键不再兼容，请更新配置".into());
         }
     }
     // **2026-11-23 快照键重命名**：旧名不保留兼容，直接拒并点名新名。
@@ -3358,7 +3356,9 @@ impl OwlConfig {
                     self.store.gdn.snap_session_device_cap, self.store.gdn.snap_device_slots
                 ));
             }
-            if self.vision.image_evict && self.store.gdn.snap_session_device_cap < self.store.gdn.snap_tail_keep {
+            if self.vision.image_evict
+                && self.store.gdn.snap_session_device_cap < self.store.gdn.snap_tail_keep
+            {
                 return Err(format!(
                     "[store.gdn] snap_session_device_cap={} < snap_tail_keep={} \
                      —— image_evict 要求连续 Tail 全部落在 GPU；请提高单会话 GPU 上限或降低 tail",
@@ -3927,12 +3927,16 @@ mod retired_pool_keys {
         assert_eq!(ok.store.gdn.snap_session_device_cap, 8);
 
         for (extra, want) in [
-            ("snap_device_slots = 8\nsnap_session_device_cap = 9\n", "snap_device_slots"),
-            ("snap_device_slots = 32\nsnap_session_device_cap = 31\n", "snap_session_cap"),
+            (
+                "snap_device_slots = 8\nsnap_session_device_cap = 9\n",
+                "snap_device_slots",
+            ),
+            (
+                "snap_device_slots = 32\nsnap_session_device_cap = 31\n",
+                "snap_session_cap",
+            ),
         ] {
-            let src = format!(
-                "[store.gdn]\nsnap_session_cap = 30\nsnap_tail_keep = 6\n{extra}"
-            );
+            let src = format!("[store.gdn]\nsnap_session_cap = 30\nsnap_tail_keep = 6\n{extra}");
             let e = OwlConfig::from_toml_str(&src).expect_err("非法上限必须拒");
             assert!(e.contains(want), "拒语应点名 {want}: {e}");
         }
@@ -3941,7 +3945,10 @@ mod retired_pool_keys {
             "[store.gdn]\nsnap_device_slots = 8\nsnap_session_cap = 30\n             snap_tail_keep = 6\nsnap_session_device_cap = 4\n             [vision]\nimage_evict = true\n",
         )
         .expect_err("image_evict 下 GPU 上限 < tail 必须拒");
-        assert!(e.contains("snap_session_device_cap") && e.contains("snap_tail_keep"), "{e}");
+        assert!(
+            e.contains("snap_session_device_cap") && e.contains("snap_tail_keep"),
+            "{e}"
+        );
     }
 
     /// **2026-11-23 重命名**：旧键不保留兼容，直接拒并点名新名。
@@ -3960,8 +3967,8 @@ mod retired_pool_keys {
     /// **2026-11-24 重命名**：`[store] disk_dir` 旧键必须拒并点名新键。
     #[test]
     fn old_disk_dir_key_is_rejected() {
-        let e = OwlConfig::from_toml_str("[store]\ndisk_dir = \"/tmp/owl\"\n")
-            .expect_err("旧键必须拒");
+        let e =
+            OwlConfig::from_toml_str("[store]\ndisk_dir = \"/tmp/owl\"\n").expect_err("旧键必须拒");
         assert!(
             e.contains("disk_dir") && e.contains("disk_pool_dir"),
             "拒语应点名旧/新键: {e}"

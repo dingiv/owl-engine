@@ -63,7 +63,12 @@ fn fire(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     let entry = "owl_gemm_i8w_a16_tc_f16";
     let src = <owl_kernels::ops::elems::GemmI8wA16TcF16 as owl_kernels::spec::KernelSpec>::SRC;
     let f = exec
-        .load_aot(res, src, entry, owl_kernels::contract::OpId(owl_kernels::spec::NATIVE))
+        .load_aot(
+            res,
+            src,
+            entry,
+            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+        )
         .expect("资产装载");
     let pick = owl_kernels::driver::elems::gemm_i8w_a16_tc_f16(ROWS, COLS, tokens);
     exec.launch(
@@ -113,7 +118,11 @@ fn tok16_matches_two_tok8() {
     fire(&mut res, &mut exec, 8, [pw, psw, p0, py0]);
     fire(&mut res, &mut exec, 8, [pw, psw, p1, py1]);
 
-    let (a16, a0, a1) = (res.take_u16(y16.id), res.take_u16(y0.id), res.take_u16(y1.id));
+    let (a16, a0, a1) = (
+        res.take_u16(y16.id),
+        res.take_u16(y0.id),
+        res.take_u16(y1.id),
+    );
     let (lo, hi) = (&a16[..8 * ROWS], &a16[8 * ROWS..]);
     let d_lo = lo.iter().zip(a0.iter()).filter(|(x, y)| x != y).count();
     let d_hi = hi.iter().zip(a1.iter()).filter(|(x, y)| x != y).count();
@@ -123,9 +132,18 @@ fn tok16_matches_two_tok8() {
             .map(|(a, b)| (f16_to_f32(*a) - f16_to_f32(*b)).abs())
             .fold(0f32, f32::max)
     };
-    println!("[tok16] 前 8 行(旧路径) 不等={d_lo} max|差|={:.3e}", mx(lo, &a0));
-    println!("[tok16] 后 8 行(新路径) 不等={d_hi} max|差|={:.3e}", mx(hi, &a1));
+    println!(
+        "[tok16] 前 8 行(旧路径) 不等={d_lo} max|差|={:.3e}",
+        mx(lo, &a0)
+    );
+    println!(
+        "[tok16] 后 8 行(新路径) 不等={d_hi} max|差|={:.3e}",
+        mx(hi, &a1)
+    );
     assert_eq!(d_lo, 0, "tokens=16 的前 8 行必须与 tokens=8 逐位相同(回归)");
-    assert_eq!(d_hi, 0, "tokens=16 的后 8 行必须与 tokens=8 逐位相同(新补的 row 8..15)");
+    assert_eq!(
+        d_hi, 0,
+        "tokens=16 的后 8 行必须与 tokens=8 逐位相同(新补的 row 8..15)"
+    );
     let _ = (y16, y0, y1);
 }

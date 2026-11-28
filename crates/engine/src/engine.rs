@@ -1852,6 +1852,7 @@ pub(crate) fn into_running<D: DeviceClient>(
         dev,
         peer,
         pending_out: None,
+        bt_owner: None,
         disk,
         vlm_cache: [
             crate::vlm::VlmMergedCache::default(),
@@ -3138,8 +3139,8 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     };
     let extra_faces: Vec<DeviceHandle<D>> =
         (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots))
-        .filter_map(|_| face.face_clone())
-        .collect();
+            .filter_map(|_| face.face_clone())
+            .collect();
     let mut graphs = GraphFleet::assemble(
         face,
         vface,

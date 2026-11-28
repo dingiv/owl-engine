@@ -850,7 +850,15 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // multi_scoped 只留根块(logits / token);中间块已内部抽干
                 face.free(&[blks[0].id]).await?; // logits 根(已发布进槽)
                 face.free(&arena2).await?;
-                if self.spec_rt.drafter.is_some() {
+                // **只有 MTP 需要 seed_hidden**（`propose_first` 消费）；
+                // DFlash2 的 propose 走 `dflash_propose(anchor, pos)`，从不读
+                // `spec_seed_hidden` ⇒ 留着就是每 turn 2 块 narrow 残块（N8）。
+                let mtp = self
+                    .spec_rt
+                    .drafter
+                    .as_ref()
+                    .is_some_and(|d| d.as_mtp().is_some());
+                if mtp {
                     seed_keep = Some(hb);
                 } else {
                     face.free(&[hb.id]).await?;

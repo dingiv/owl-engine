@@ -297,9 +297,8 @@ impl Rel {
             // 设备槽已绑 = 内容在池（最热路径，零查表）。
             // 非设备格必须真的在 Host 或 Disk：账说 Host 但宿主表没有，
             // 就是旧盘池跨重启留下的幽灵；这里截掉，按 cache miss 重算。
-            let present = hit.slots[idx].is_some()
-                || self.host_contains(h)
-                || self.kv_disk_contains(h);
+            let present =
+                hit.slots[idx].is_some() || self.host_contains(h) || self.kv_disk_contains(h);
             if !present {
                 cut = Some(idx);
                 break;

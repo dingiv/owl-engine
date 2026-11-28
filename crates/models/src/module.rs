@@ -146,76 +146,6 @@ impl TpCtx {
     }
 }
 
-/// **混合步的行相位**（P1，2026-11-27）：一个 forward 内按行区间分派
-/// attention/GDN 的不同臂。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowPhase {
-    /// prefill chunk：q_len = 段长，因果 + KV 前缀；GDN **提交**状态。
-    PrefillChunk,
-    /// spec verify：每 turn `q_len` 行；GDN 走 records/replay，**不提交**。
-    Spec,
-    /// 裸 decode：每 turn 1 行；GDN 直接提交。
-    Decode,
-}
-
-/// 混合步的一行组（行序 = 张量行序，`ranges` 首尾相接覆盖 `[0, tokens)`）。
-#[derive(Clone, Copy, Debug)]
-pub struct RowRange {
-    pub phase: RowPhase,
-    pub lo: usize,
-    pub hi: usize,
-    /// 本段内每个 turn 的 q_len（PrefillChunk = hi-lo；Spec = depth+1；Decode = 1）
-    pub q_len: usize,
-    /// 本段的 turn 数（PrefillChunk = 1）
-    pub turns: usize,
-}
-
-impl RowRange {
-    pub fn rows(&self) -> usize {
-        self.hi - self.lo
-    }
-}
-
-/// 混合步上下文（P1）：`None` = 单一相位（逐位旧行为）。
-#[derive(Clone, Debug, Default)]
-pub struct MixedCtx {
-    pub ranges: Vec<RowRange>,
-}
-
-impl MixedCtx {
-    /// 行组必须首尾相接、覆盖 `[0, tokens)`；否则层侧响亮拒。
-    pub fn validate(&self, tokens: usize) -> std::result::Result<(), String> {
-        if self.ranges.is_empty() {
-            return Err("MixedCtx::ranges 为空".into());
-        }
-        let mut at = 0usize;
-        for r in &self.ranges {
-            if r.lo != at || r.hi <= r.lo || r.q_len == 0 || r.turns == 0 {
-                return Err(format!("MixedCtx 行组不连续/非法: {r:?} at={at}"));
-            }
-            if r.rows() != r.q_len * r.turns {
-                return Err(format!(
-                    "MixedCtx 行组行数不符: rows={} q_len={} turns={}",
-                    r.rows(), r.q_len, r.turns
-                ));
-            }
-            at = r.hi;
-        }
-        if at != tokens {
-            return Err(format!("MixedCtx 未覆盖全部行: at={at} tokens={tokens}"));
-        }
-        Ok(())
-    }
-
-    pub fn prefill(&self) -> Option<RowRange> {
-        self.ranges.iter().copied().find(|r| r.phase == RowPhase::PrefillChunk)
-    }
-
-    pub fn non_prefill(&self) -> impl Iterator<Item = RowRange> + '_ {
-        self.ranges.iter().copied().filter(|r| r.phase != RowPhase::PrefillChunk)
-    }
-}
-
 pub struct ForwardCtx<'a> {
     /// 本步 token 数(decode = 1;prefill = 块长)
     pub tokens: usize,
@@ -233,12 +163,17 @@ pub struct ForwardCtx<'a> {
     /// GDN 常驻状态(conv 三段 + recurrent + slots;类型住 layers::gdn,
     /// rope 反向引用同款先例)
     pub gdn: Option<&'a crate::layers::gdn::GdnBuffers>,
+    /// **GDN 出态**（2026-11-27 verify-split）：`Some` ⇒ `gdn` 是读入态（主池）、
+    /// 本字段是写出态（spec 状态缓冲）。`None` = 原地（decode/prefill/fold 不变）。
+    pub gdn_out: Option<&'a crate::layers::gdn::GdnBuffers>,
     /// 整模路径(C5;批8):full 层 KV 缓存序列 —— 按 layers 数组同序
     /// 过滤(full 层出现序)。Model::forward 按层派生单层子 ctx,
     /// Attention/Gdn 层零感知(仍读 kv/gdn 单引用)。
     pub kvs: Option<&'a [KvBuffers]>,
     /// 整模路径:gdn 层常驻状态序列(gdn 层出现序)
     pub gdns: Option<&'a [crate::layers::gdn::GdnBuffers]>,
+    /// 整模出态序列（与 `gdns` 同序；`None` = 全部原地）。
+    pub gdns_out: Option<&'a [crate::layers::gdn::GdnBuffers]>,
     /// prefill:attention 槽表 [T] = base..base+T-1(因果:token t 占槽
     /// base+t;decode 走 kv.slots [bs])
     pub kv_slots: Option<&'a TensorOps>,
@@ -326,8 +261,6 @@ pub struct ForwardCtx<'a> {
     /// ⇒ 真实逐块注意力质量 ⇒ `coverage_curve`。设计见
     /// `docs/arch/kvmem-选择层-设计与施工.md` §8.7/§8.8。
     pub q_sink: Option<&'a std::cell::RefCell<Vec<Option<TensorOps>>>>,
-    /// **混合步行组**（P1；None = 单一相位，逐位旧行为）
-    pub mixed: Option<&'a MixedCtx>,
 }
 
 impl<'a> ForwardCtx<'a> {
@@ -340,8 +273,10 @@ impl<'a> ForwardCtx<'a> {
             kv: None,
             rope: None,
             gdn: None,
+            gdn_out: None,
             kvs: None,
             gdns: None,
+            gdns_out: None,
             kv_slots: None,
             kv_lens: None,
             gdn_slot: None,
@@ -363,7 +298,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -376,8 +310,10 @@ impl<'a> ForwardCtx<'a> {
             kv: Some(kv),
             rope: Some(rope),
             gdn: None,
+            gdn_out: None,
             kvs: None,
             gdns: None,
+            gdns_out: None,
             kv_slots: None,
             kv_lens: None,
             gdn_slot: None,
@@ -399,7 +335,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -412,8 +347,10 @@ impl<'a> ForwardCtx<'a> {
             kv: None,
             rope: None,
             gdn: Some(gdn),
+            gdn_out: None,
             kvs: None,
             gdns: None,
+            gdns_out: None,
             kv_slots: None,
             kv_lens: None,
             gdn_slot: None,
@@ -435,7 +372,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -452,8 +388,10 @@ impl<'a> ForwardCtx<'a> {
             kv: None,
             rope: None,
             gdn: Some(gdn),
+            gdn_out: None,
             kvs: None,
             gdns: None,
+            gdns_out: None,
             kv_slots: None,
             kv_lens: None,
             gdn_slot: Some(gdn_slot),
@@ -475,7 +413,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -495,8 +432,10 @@ impl<'a> ForwardCtx<'a> {
             kv: Some(kv),
             rope: Some(rope),
             gdn: None,
+            gdn_out: None,
             kvs: None,
             gdns: None,
+            gdns_out: None,
             kv_slots: Some(kv_slots),
             kv_lens: Some(kv_lens),
             gdn_slot: None,
@@ -518,7 +457,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -538,8 +476,10 @@ impl<'a> ForwardCtx<'a> {
             kv: None,
             rope: Some(rope),
             gdn: None,
+            gdn_out: None,
             kvs: Some(kvs),
             gdns: Some(gdns),
+            gdns_out: None,
             kv_slots: None,
             kv_lens: None,
             gdn_slot: None,
@@ -561,7 +501,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -589,8 +528,10 @@ impl<'a> ForwardCtx<'a> {
             kv: None,
             rope: Some(rope),
             gdn: None,
+            gdn_out: None,
             kvs: Some(kvs),
             gdns: Some(gdns),
+            gdns_out: None,
             kv_slots: Some(kv_slots),
             kv_lens: Some(kv_lens),
             gdn_slot: Some(gdn_slot),
@@ -612,7 +553,6 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
-            mixed: None,
         }
     }
 
@@ -627,13 +567,6 @@ impl<'a> ForwardCtx<'a> {
     /// 层内零写入(生产路径逐字不变)。
     pub fn with_q_sink(mut self, sink: &'a std::cell::RefCell<Vec<Option<TensorOps>>>) -> Self {
         self.q_sink = Some(sink);
-        self
-    }
-
-    /// **混合步注入**（P1）：层侧按 `ranges` 分派 attention/GDN 臂。
-    #[must_use]
-    pub fn with_mixed(mut self, mixed: &'a MixedCtx) -> Self {
-        self.mixed = Some(mixed);
         self
     }
 

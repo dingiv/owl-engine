@@ -492,10 +492,7 @@ impl FiPlanSpec {
         page: usize,
     ) -> Self {
         let mut seqs = [(0u32, 0u32); FI_PLAN_MAX_BATCH];
-        seqs[0] = (
-            t as u32,
-            ctx_total.div_ceil(page.max(1)).max(1) as u32,
-        );
+        seqs[0] = (t as u32, ctx_total.div_ceil(page.max(1)).max(1) as u32);
         Self {
             t,
             ctx_total,

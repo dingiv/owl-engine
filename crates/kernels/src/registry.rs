@@ -629,7 +629,6 @@ impl OpRegistry {
             })?;
         self.families[idx].run(msg, res, exec)
     }
-
 }
 
 #[cfg(test)]

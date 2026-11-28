@@ -529,7 +529,7 @@ pub(crate) fn mrec(tag: &str, dur: std::time::Duration) {
         s.timer_record_tag(tag, dur, file!(), line!());
     });
 }
-fn mcnt(tag: &str, n: u64) {
+pub(crate) fn mcnt(tag: &str, n: u64) {
     owl_shared::metrics::with_metrics_store(|s| s.counter_add(tag, n, file!(), line!()));
 }
 /// 事实计数器(E5-DF4 崩坏排查):per-boot 命名空间记事实值

@@ -868,12 +868,9 @@ async fn gpu_argmax_rows_equals_per_row() {
     // 逐行参照
     let mut want: Vec<u32> = Vec::with_capacity(rows);
     for r in 0..rows {
-        let b = crate::interpreters::eval_ops(
-            argmax_f32idx(&logits, n, r * n).step(),
-            &mut gpu,
-        )
-        .await
-        .expect("eval 单行");
+        let b = crate::interpreters::eval_ops(argmax_f32idx(&logits, n, r * n).step(), &mut gpu)
+            .await
+            .expect("eval 单行");
         let mut buf = [0u8; 4];
         gpu.dtoh(&b, &mut buf).await.expect("dtoh 单行");
         want.push(f32::from_le_bytes(buf) as u32);
@@ -890,7 +887,10 @@ async fn gpu_argmax_rows_equals_per_row() {
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
         .collect();
 
-    assert_eq!(got, want, "逐行 argmax 与逐行各一发不一致（发射合并改变了结果）");
+    assert_eq!(
+        got, want,
+        "逐行 argmax 与逐行各一发不一致（发射合并改变了结果）"
+    );
     for r in 0..rows {
         assert_eq!(got[r] as usize, r * 1111 + 1000, "第 {r} 行平局未取小索引");
     }
@@ -930,23 +930,17 @@ async fn gpu_argmax_validx_rows_equals_per_row() {
     };
     let mut want: Vec<(f32, u32)> = Vec::with_capacity(rows);
     for r in 0..rows {
-        let b = crate::interpreters::eval_ops(
-            argmax_validx(&logits, n, r * n).step(),
-            &mut gpu,
-        )
-        .await
-        .expect("eval 单行");
+        let b = crate::interpreters::eval_ops(argmax_validx(&logits, n, r * n).step(), &mut gpu)
+            .await
+            .expect("eval 单行");
         let mut buf = [0u8; 8];
         gpu.dtoh(&b, &mut buf).await.expect("dtoh 单行");
         want.push(read2(&buf));
     }
 
-    let b = crate::interpreters::eval_ops(
-        argmax_validx_rows(&logits, n, rows, n).step(),
-        &mut gpu,
-    )
-    .await
-    .expect("eval 逐行");
+    let b = crate::interpreters::eval_ops(argmax_validx_rows(&logits, n, rows, n).step(), &mut gpu)
+        .await
+        .expect("eval 逐行");
     let mut buf = vec![0u8; rows * 8];
     gpu.dtoh(&b, &mut buf).await.expect("dtoh 逐行");
     let got: Vec<(f32, u32)> = buf.chunks_exact(8).map(read2).collect();
