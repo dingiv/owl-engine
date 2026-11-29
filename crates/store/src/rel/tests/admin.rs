@@ -159,8 +159,60 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
         },
     );
     assert!(
+        matches!(plan.verdict, AdmissionVerdict::EvictThen { .. }),
+        "保护是软权重；宿主有位时应允许先降级:{:?}",
+        plan.verdict
+    );
+}
+
+/// **内容底线**：没有 Host/Disk 可降级时，受保护候选不能被 Drop ⇒ Reject。
+#[test]
+fn all_protected_without_host_is_rejected() {
+    let mut i = inputs();
+    i.host_bytes = 0;
+    i.kv_face_bytes = 8 * BLOCK_BYTES;
+    let mut cfg = kv_cfg(16, 8);
+    cfg.host_bytes = 0;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+
+    let tokens: Vec<u32> = (0..256).collect();
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, 256).expect("块表");
+    r.register_chain(&tokens, &table).expect("登记");
+    r.release_table(&mut table).expect("归还");
+    let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
+    r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
+
+    let plan = r.plan_admission(
+        7,
+        TurnFloor::Strict,
+        256,
+        8,
+        8,
+        &Protected {
+            chains: vec![tail],
+            snaps: vec![],
+        },
+    );
+    assert!(
         matches!(plan.verdict, AdmissionVerdict::Reject { .. }),
-        "全部候选被保护时必须 Reject，不能给 EvictThen:{:?}",
+        "无宿主/磁盘时受保护内容不可 Drop:{:?}",
         plan.verdict
     );
 }

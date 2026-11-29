@@ -82,7 +82,7 @@ pub use host::{HostBlock, HostTier, SlotTable};
 pub use id::{ChainHash, PrefixId, SnapKey, TOKENS_PER_BLOCK};
 pub use kv::{
     hash_block, tail_hash, BlockTag, CacheUpdate, ChainCursor, KvDiag, KvStats, KvStore,
-    MatchedBlock, PrefixMatch,
+    MatchedBlock, PrefixMatch, TreeAccount,
 };
 pub use leg::CachePolicy;
 pub use leg::{

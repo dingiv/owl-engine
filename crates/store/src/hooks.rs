@@ -140,7 +140,7 @@ impl Sink {
 /// "谁该离开"的一条(**两腿同一种票**,§30.1)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictOut {
-    /// KV 腿:链级下沉(`span = 整条链的设备块数`)或叶级驱逐(`span = 1`)。
+    /// KV 腿：Host 尾段下沉（`span` = 设备尾段块数）、Disk 根前缀、或 Drop 叶段。
     Kv {
         /// 块身份(链级条目 = **链尾**)。
         chain: ChainHash,
@@ -247,6 +247,17 @@ pub struct Room {
     /// **整枝塌缩开关**(`[kvmem].bulk_drop_when_tier_full`):链这一轮搬不走时
     /// 是否允许一张票丢整段。`false` = 只逐块(内容优先保留)。
     pub bulk_drop_when_tier_full: bool,
+}
+
+/// Host 尾段票的 headroom（页）。缺口之外多搬一点，避免下一拍立刻再搬。
+const HOST_TAIL_HEADROOM: usize = 64;
+
+/// **Host 尾段 span 封顶**：不允许“缺 96 页、搬 4690 页”。
+///
+/// `full` = 链上设备块数；`remain` = 本拍缺口。结果至少 1，至多
+/// `remain + HOST_TAIL_HEADROOM`，再与整链取小。
+fn host_tail_span(full: usize, remain: usize) -> usize {
+    full.min(remain.saturating_add(HOST_TAIL_HEADROOM).max(1))
 }
 
 /// 从链尾向内、遇到 `protect` 块即停的连续块数（Drop 票的路径上限）。
@@ -451,7 +462,7 @@ pub fn plan_gpu_host(
 /// 5. 仍不足 ⇒ `deny`(**响亮**,带两腿数字;不许动活跃面)。
 ///
 /// `protect_chains` = 活跃 turn 的 KV 链 + 显式点名;`protect_snaps` = 点名保住的快照。
-/// 两者之内的块**绝不**入 `out`。
+/// 保护块带高权重（可 Host/Disk 降级）；Drop 由 `protected_tail_span` 截断。
 pub fn plan_gpu_host_disk(
     kv: &BlockLeg,
     state: &StateStore,
@@ -500,7 +511,9 @@ pub fn plan_gpu_host_disk(
     let mut got_snap = 0usize;
     let mut got_host_kv = 0usize;
     let mut got_host_snap = 0usize;
-    let mut picked: Vec<ChainHash> = protect_chains.to_vec();
+    // 软保护：picked 不再以 protect_chains 预填 —— 保护链可以进 Host/Disk
+    // 候选（只带高权重）；Drop 由 `protected_tail_span` 截断。
+    let mut picked: Vec<ChainHash> = Vec::new();
     let mut kv_host_room = if host_disk_only {
         0
     } else {
@@ -524,13 +537,18 @@ pub fn plan_gpu_host_disk(
     let mut cands: Vec<EvictCandidate> = Vec::new();
     if got_slots < kv_goal {
         let want = (kv_goal - got_slots).max(1);
-        for c in kv.chain_offload_candidates(&picked, want) {
+        for c in kv.chain_offload_candidates_soft(want) {
             cands.push(EvictCandidate {
                 leg: Leg::Kv,
                 tier: Tier::Gpu,
                 // 整链下沉腾出的设备字节(span 由 bytes/slot_bytes 还原)
                 bytes: c.dev_blocks * slot_bytes,
                 last_use: c.last_use,
+                protect_weight: if protect_chains.contains(&c.tail) {
+                    crate::policy::PROTECT_WEIGHT
+                } else {
+                    0
+                },
                 session: kv.session_of(c.tail),
                 depth: kv.depth_of(c.tail),
                 chain: Some(c.tail),
@@ -712,8 +730,13 @@ pub fn plan_gpu_host_disk(
                 if got_slots >= kv_goal {
                     continue;
                 }
-                let span = c.bytes / slot_bytes;
-                // 宿主装不下整链 ⇒ 本轮不出票(留给轮二;半截下沉无复用价值)
+                // **尾段 Host 票**（2026-11-29 §32.5）：不再整链下沉。
+                // span 取未保护尾段，并封顶 `缺口 + headroom`，避免
+                // “缺 96 页、搬 4690 页”。半截链在设备上保留前缀，
+                // 后续仍可继续命中。
+                let full_span = c.bytes / slot_bytes;
+                let remain = kv_goal.saturating_sub(got_slots).max(1);
+                let span = host_tail_span(full_span, remain);
                 if span == 0 || span > kv_host_room {
                     continue;
                 }
@@ -763,7 +786,7 @@ pub fn plan_gpu_host_disk(
             // ⚠️ **不排除本拍轮一的票**:`apply_verdict` 按序执行(Host 在前、Disk 在后)
             // ⇒ 同拍可以"设备 → 宿主 → 磁盘"两跳完成;排除掉就永远只能搬"上一拍的宿主"
             // (真机定谳:轮一刚沉的链被 `picked` 挡掉 ⇒ 磁盘票恒零)。
-            for (tail, span, last_use) in kv.host_chain_candidates(protect_chains) {
+            for (tail, span, last_use) in kv.host_chain_candidates(&picked) {
                 if span == 0 || span > disk_kv || picked.contains(&tail) {
                     continue;
                 }
@@ -773,6 +796,7 @@ pub fn plan_gpu_host_disk(
                     // 用 span 编码"整链块数"(engine 按 `chain_blocks` 逐块搬)
                     bytes: span * slot_bytes,
                     last_use,
+                    protect_weight: 0,
                     session: kv.session_of(tail),
                     depth: kv.depth_of(tail),
                     chain: Some(tail),
@@ -1088,14 +1112,19 @@ pub(crate) fn order_candidates(
     // 旧实现把 `depth` 当**全局主键**（深者先逐），它的本意是"每个会话先削自己的
     // 末端"，但在树形分叉下 depth 与"冷热"无关：会把**刚用过的活尾巴**先逐掉，
     // 却留下一条更冷、更短的枝（与快照面 2026-10-23 修掉的是同一个病）。
-    // 现在：会话之间按"该会话最冷的候选"（冷会话先，无主最后）；**会话内交给
-    // `EvictPolicy`（缺省 LRU）**。`depth` 仍记账（诊断/口径），但不再参与排序。
-    let mut sess_cold: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    // 现在：会话之间按"该会话**最近一次使用**"（`max(last_use)`，冷会话先，
+    // 无主最后）；**会话内交给 `EvictPolicy`（缺省 LRU）**。`depth` 仍记账
+    // （诊断/口径），但不再参与排序。
+    //
+    // ⚠️ 不能用 `min(last_use)`：长会话的旧前缀会让整个会话被误判成冷会话，
+    // 150K 单会话真机就是被这个键先挑走的（2026-11-29 §32.5）。
+    let mut sess_recent: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut sess_protect: std::collections::BTreeMap<u64, u16> = std::collections::BTreeMap::new();
     for c in &rest {
-        let e = sess_cold.entry(c.session).or_insert(u64::MAX);
-        if c.last_use < *e {
-            *e = c.last_use;
-        }
+        let e = sess_recent.entry(c.session).or_insert(0);
+        *e = (*e).max(c.last_use);
+        let p = sess_protect.entry(c.session).or_insert(0);
+        *p = (*p).max(c.protect_weight);
     }
     let mut groups: std::collections::BTreeMap<u64, Vec<EvictCandidate>> =
         std::collections::BTreeMap::new();
@@ -1106,7 +1135,8 @@ pub(crate) fn order_candidates(
     keys.sort_by_key(|s| {
         (
             *s == crate::policy::NO_SESSION,
-            *sess_cold.get(s).unwrap_or(&u64::MAX),
+            *sess_protect.get(s).unwrap_or(&0),
+            *sess_recent.get(s).unwrap_or(&0),
         )
     });
     let mut ordered: Vec<EvictCandidate> =
@@ -1270,6 +1300,7 @@ mod tests {
             tier: Tier::Gpu,
             bytes: 1,
             last_use,
+            protect_weight: 0,
             chain: Some(ChainHash::new(chain)),
             snap: None,
             session,
@@ -1295,6 +1326,59 @@ mod tests {
             "先逐最冷的那枝(不按深度)"
         );
         assert_eq!(order[2].chain, Some(ChainHash::new(3)), "最新的最后走");
+    }
+
+    /// **长会话的旧前缀不得把整个会话拖冷**（2026-11-29 §32.5）。
+    ///
+    /// 旧实现按 `min(last_use)` 排 session：session 7 有很老的 prefix，
+    /// 即使它的 tail 刚用过，也会被排到 session 9 前面。新实现按 `max`，
+    /// 应让真正更冷的 session 9 先走。
+    #[test]
+    fn long_session_old_prefix_is_not_cold() {
+        let state = StateStore::new(1, 1);
+        let policy = EvictPolicyKind::Lru.build();
+        let cands = vec![
+            cand(7, 1, 10, 1),    // 150K 长会话的旧前缀（很老）
+            cand(7, 90, 1000, 2), // 同会话刚用过的活尾巴
+            cand(9, 3, 500, 3),   // 真正更冷的会话
+        ];
+        let order = order_candidates(policy.as_ref(), cands, &state);
+        assert_eq!(order[0].session, 9, "应按会话最近使用排，而不是最老前缀");
+        assert_eq!(order[0].chain, Some(ChainHash::new(3)));
+    }
+
+    /// **Host 票不允许整链放大**：缺 96 页时最多搬 96+64 页。
+    #[test]
+    fn host_span_is_capped_to_need_plus_headroom() {
+        assert_eq!(super::host_tail_span(4690, 96), 160);
+        assert_eq!(super::host_tail_span(8, 96), 8);
+        assert_eq!(super::host_tail_span(0, 96), 0);
+    }
+
+    /// **软保护权重**：同会话内，高 protect_weight 必须排在普通缓存之后。
+    #[test]
+    fn protected_candidate_sorts_last() {
+        let state = StateStore::new(1, 1);
+        let policy = EvictPolicyKind::Lru.build();
+        let mut hot = cand(7, 1, 5, 1);
+        hot.protect_weight = crate::policy::PROTECT_WEIGHT;
+        let cold = cand(7, 2, 10, 2);
+        let order = order_candidates(policy.as_ref(), vec![hot, cold], &state);
+        assert_eq!(order[0].chain, Some(ChainHash::new(2)), "普通缓存先走");
+        assert_eq!(order[1].chain, Some(ChainHash::new(1)), "保护块排最后");
+    }
+
+    /// **跨会话软保护**：受保护会话即使更老，也排在普通会话之后。
+    #[test]
+    fn protected_session_is_not_first() {
+        let state = StateStore::new(1, 1);
+        let policy = EvictPolicyKind::Lru.build();
+        let mut protected = cand(7, 9, 5, 1);
+        protected.protect_weight = crate::policy::PROTECT_WEIGHT;
+        let normal = cand(9, 1, 10, 2);
+        let order = order_candidates(policy.as_ref(), vec![protected, normal], &state);
+        assert_eq!(order[0].session, 9, "普通会话先走");
+        assert_eq!(order[1].session, 7, "受保护会话排后");
     }
 
     /// 会话之间：**冷会话先走**（无主最后），会话内仍是新鲜度。

@@ -18,7 +18,10 @@ pub enum QueuePolicy {
     },
 }
 
-/// 驱逐候选(两腿共用;`protect` 之外才可能出现)。
+/// 软保护权重：只影响排序，不在候选生成处硬过滤。
+pub const PROTECT_WEIGHT: u16 = 800;
+
+/// 驱逐候选(两腿共用;`protect_weight` 是软权重，不再硬过滤)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvictCandidate {
     /// 腿:attention 块链 或 GDN 快照。
@@ -39,6 +42,11 @@ pub struct EvictCandidate {
     /// [`crate::hooks::order_candidates`] 的会话档) —— 保留前缀,不让"头部被逐
     /// ⇒ 后面全变垃圾"。
     pub session: u64,
+    /// **软保护权重**（0 = 普通缓存；越高越晚走）。
+    ///
+    /// 保护不再在候选生成处硬过滤：高权重只把候选排到后面；
+    /// Drop 阶段是否允许丢内容由 `Protected.chains` 另行兜底。
+    pub protect_weight: u16,
     /// **在链上的深度**（块数；快照 = 边界块号，KV 叶 = 从根到该块的块数）。
     ///
     /// v4 快照 Tail 按 **depth 小者先逐**（最老边界先走，最新尾最后）；
@@ -83,7 +91,9 @@ pub struct LruPolicy;
 
 impl EvictPolicy for LruPolicy {
     fn order(&self, candidates: &mut [EvictCandidate]) {
-        candidates.sort_by_key(|c| (c.last_use, c.leg, c.tier));
+        // 软保护是第一键：普通缓存先走，高保护权重排后面；
+        // 同权重内仍是 LRU。
+        candidates.sort_by_key(|c| (c.protect_weight, c.last_use, c.leg, c.tier));
     }
 
     fn name(&self) -> &'static str {
@@ -195,8 +205,9 @@ impl EvictPolicy for LrfuPolicy {
                 (Some(ca), Some(cb)) => (self.ks(ca, now), self.ks(cb, now)),
                 _ => (0.0, 0.0),
             };
-            ka.partial_cmp(&kb)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            a.protect_weight
+                .cmp(&b.protect_weight)
+                .then(ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal))
                 .then((a.last_use, a.leg, a.tier).cmp(&(b.last_use, b.leg, b.tier)))
         });
     }
@@ -236,6 +247,7 @@ mod tests {
             tier: Tier::Gpu,
             bytes,
             last_use,
+            protect_weight: 0,
             chain: None,
             snap: None,
             session: 0,
@@ -261,6 +273,7 @@ mod tests {
             tier: Tier::Gpu,
             bytes: 1024,
             last_use,
+            protect_weight: 0,
             chain: Some(ChainHash::new(chain)),
             snap: None,
             session: 0,

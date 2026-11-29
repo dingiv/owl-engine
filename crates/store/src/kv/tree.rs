@@ -433,6 +433,19 @@ impl PrefixTree {
         evicted
     }
 
+    /// 非叶节点数（`children > 0`；共享前缀/分支点）。
+    pub(crate) fn shared_node_count(&self) -> usize {
+        self.entries.values().filter(|e| e.children > 0).count()
+    }
+
+    /// 设备绑定的非叶节点数（共享前缀的设备副本面）。
+    pub(crate) fn bound_shared_node_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.children > 0 && e.slot.is_some())
+            .count()
+    }
+
     /// 叶条目(驱逐候选面;调用方按策略排序)。
     pub(crate) fn leaves(&self) -> Vec<(ChainHash, u64, Option<u32>)> {
         self.entries

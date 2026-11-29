@@ -93,6 +93,33 @@ pub struct KvStats {
     pub host_drop_missing: u64,
 }
 
+/// **前缀树只读归因**（T0/T1；`/debug/vram` 与准入拒绝文案共用）。
+///
+/// `evictable_leaf_bytes` = 当前就能出 Drop 票的**设备叶**字节；
+/// `executable_bytes` = 按“叶→分叉点”整枝塌缩算出的**可执行上界**。
+/// 两者都不含 `children > 0` 的共享前缀（共享前缀只能等子枝先走）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeAccount {
+    /// 树节点总数。
+    pub nodes: usize,
+    /// 叶节点总数（结构上可离开树的节点）。
+    pub leaves: usize,
+    /// 非叶节点数（`children > 0`，共享前缀/分支点）。
+    pub shared_nodes: usize,
+    /// 设备绑定的叶节点数。
+    pub bound_leaves: usize,
+    /// 设备叶且 `slot_refs == 1`（可直接 Drop）。
+    pub evictable_leaves: usize,
+    /// 设备叶但 `slot_refs > 1`（被会话/在飞面钉住）。
+    pub pinned_leaves: usize,
+    /// 可直接 Drop 的设备叶字节。
+    pub evictable_leaf_bytes: usize,
+    /// 整枝塌缩可执行上界字节（按叶→分叉点，去重）。
+    pub executable_bytes: usize,
+    /// 设备驻留的非叶字节（共享前缀面）。
+    pub shared_prefix_bytes: usize,
+}
+
 /// **KV 槽引用 / 可下沉性诊断**（`/debug/vram` 只读面；2026-11-08 池毒化立案）。
 ///
 /// 为什么单列：`KvStats` 只说“多少块”，说不清“为什么搬不动”。整链下沉的
@@ -120,6 +147,8 @@ pub struct KvDiag {
     pub stuck_refs0: usize,
     /// 其中 `refs >= 2`（仍被会话/别处持有）。
     pub stuck_shared: usize,
+    /// **树形引用归因**（T0/T1；叶/共享前缀/可执行账）。
+    pub tree: TreeAccount,
 }
 
 fn hist_idx(refs: u32) -> usize {
@@ -369,6 +398,83 @@ impl KvStore {
                 Some(p) if self.tree.get(p).map(|x| x.children) == Some(0) => Some(p),
                 _ => None,
             };
+        }
+        Ok(dropped)
+    }
+
+    /// **整会话分支塌缩**（T4）：把归属于 `session` 的所有叶逐条 prune，
+    /// 直到没有该会话的叶或 `max_blocks` 用完。
+    ///
+    /// 为什么不能只从 `session_tail_hash` prune 一次：前缀树是分叉的，
+    /// 一个会话的多轮生成/消息边界会留下多条叶；只削当前 tail 会停在分叉点，
+    /// 共享前缀（设备块）永远不变成叶 —— 真机表现 = “淘汰了 1 个会话，腾 0 页”。
+    ///
+    /// 每轮重新取叶是必要的：上一轮削掉兄弟枝后，父节点可能刚变成新叶；
+    /// 归属按 `session_of`（最后登记会话）。遇到 `refs > 1` / 其他会话子枝
+    /// 时 `prune_branch` 自然停手，不会越界。
+    pub fn prune_session(
+        &mut self,
+        session: u64,
+        max_blocks: usize,
+    ) -> StoreResult<Vec<ChainHash>> {
+        self.prune_session_to_depth(session, 0, max_blocks)
+    }
+
+    /// **保留锚点前缀的整会话分支塌缩**（T4 快照锚点）。
+    ///
+    /// `keep_blocks` = 从根起必须保留的连续块数（快照锚点 `at / page`）。
+    /// 只删该会话**深度 > keep_blocks** 的叶段；即使削掉兄弟枝后父节点
+    /// 变成新叶，也会在下一轮重新检查深度 —— 深度 ≤ keep 的节点绝不删除。
+    ///
+    /// 这正是“有持久快照的 idle 会话”与无快照整链回收的共用底座：
+    /// - `keep_blocks = 0` → 整会话多叶回收（[`Self::prune_session`]）；
+    /// - `keep_blocks > 0` → 只削锚点之后的尾巴/分支，保留 [0, keep) 可复用。
+    pub fn prune_session_to_depth(
+        &mut self,
+        session: u64,
+        keep_blocks: usize,
+        max_blocks: usize,
+    ) -> StoreResult<Vec<ChainHash>> {
+        let mut remaining = max_blocks;
+        let mut dropped = Vec::new();
+        while remaining > 0 {
+            let leaves: Vec<ChainHash> = self
+                .tree
+                .leaves()
+                .into_iter()
+                .filter(|(tail, _, _)| self.session_of(*tail) == session)
+                .map(|(tail, _, _)| tail)
+                .collect();
+            if leaves.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for tail in leaves {
+                if remaining == 0 {
+                    break;
+                }
+                let chain: Vec<ChainHash> = self
+                    .tree
+                    .chain_of(tail)
+                    .into_iter()
+                    .map(|b| b.chain)
+                    .collect();
+                // 只允许削到锚点边界；`chain.len() <= keep` 的枝整条保留。
+                let max_drop = chain.len().saturating_sub(keep_blocks);
+                if max_drop == 0 {
+                    continue;
+                }
+                let span = max_drop.min(remaining);
+                let n = self.prune_branch(tail, span)?;
+                if n > 0 {
+                    dropped.extend(chain.into_iter().rev().take(n));
+                    remaining = remaining.saturating_sub(n);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
         }
         Ok(dropped)
     }
@@ -699,6 +805,35 @@ impl KvStore {
                 },
                 bytes: self.block_bytes,
                 last_use,
+                protect_weight: 0,
+                chain: Some(chain),
+                snap: None,
+                session: self.session_of(chain),
+                depth: self.depth_of(chain),
+            })
+            .collect()
+    }
+
+    /// **软保护候选**：与 [`Self::evict_candidates`] 相同，但保护块**仍入候选**，
+    /// 只带高权重；Host/Disk 可以降级它，Drop 由上层 `protected_tail_span` 兜底。
+    pub fn evict_candidates_soft(&self, protect: &[ChainHash]) -> Vec<EvictCandidate> {
+        self.tree
+            .leaves()
+            .into_iter()
+            .map(|(chain, last_use, slot)| EvictCandidate {
+                leg: Leg::Kv,
+                tier: if slot.is_some() {
+                    Tier::Gpu
+                } else {
+                    Tier::Host
+                },
+                bytes: self.block_bytes,
+                last_use,
+                protect_weight: if protect.contains(&chain) {
+                    crate::policy::PROTECT_WEIGHT
+                } else {
+                    0
+                },
                 chain: Some(chain),
                 snap: None,
                 session: self.session_of(chain),
@@ -900,6 +1035,52 @@ impl KvStore {
         n * self.block_bytes
     }
 
+    /// **树形引用归因**（T0/T1；纯读）。
+    ///
+    /// 只按**结构**与**槽引用**分账，不看保护面：
+    /// - `shared_prefix_bytes` = `children > 0` 的设备块；
+    /// - `evictable_leaf_bytes` = 设备叶且 `refs == 1`；
+    /// - `executable_bytes` = `min(collapsible_span, droppable_tail_span)`
+    ///   按叶求和（叶→分叉点互不重叠，不会把共享前缀算两次）。
+    pub fn tree_account(&self) -> TreeAccount {
+        let nodes = self.tree.len();
+        let shared_nodes = self.tree.shared_node_count();
+        let mut a = TreeAccount {
+            nodes,
+            shared_nodes,
+            shared_prefix_bytes: self.tree.bound_shared_node_count() * self.block_bytes,
+            ..TreeAccount::default()
+        };
+        for (tail, _, slot) in self.tree.leaves() {
+            a.leaves += 1;
+            let Some(slot) = slot else { continue };
+            a.bound_leaves += 1;
+            let refs = self.pool.refs(slot);
+            if refs == 1 {
+                a.evictable_leaves += 1;
+                a.evictable_leaf_bytes += self.block_bytes;
+                let span = self
+                    .tree
+                    .collapsible_span(tail)
+                    .min(self.droppable_tail_span(tail));
+                a.executable_bytes += span.saturating_mul(self.block_bytes);
+            } else if refs > 1 {
+                a.pinned_leaves += 1;
+            }
+        }
+        a
+    }
+
+    /// 可直接 Drop 的设备叶字节（T1 账；不含非叶共享前缀）。
+    pub fn evictable_leaf_bytes(&self) -> usize {
+        self.tree_account().evictable_leaf_bytes
+    }
+
+    /// 整枝塌缩的可执行上界字节（T1 账；按叶→分叉点去重）。
+    pub fn executable_bytes(&self) -> usize {
+        self.tree_account().executable_bytes
+    }
+
     /// **槽引用 / 可下沉性诊断**(纯读;`/debug/vram` 用)。
     ///
     /// 只读两次遍历:① 全池槽引用分布;② 逐叶链按 `chain_down_span` 的同一
@@ -913,6 +1094,7 @@ impl KvStore {
         self.tree.for_each_bound(|slot| {
             d.bound_refs_hist[hist_idx(self.pool.refs(slot))] += 1;
         });
+        d.tree = self.tree_account();
         for (tail, _, _) in self.tree.leaves() {
             d.chains += 1;
             let blocks = self.tree.chain_of(tail);

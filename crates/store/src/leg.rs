@@ -733,6 +733,22 @@ impl BlockLeg {
             .collect()
     }
 
+    /// **链尾最后 `max_blocks` 个设备块**（Host 尾段票执行面）。
+    /// 只取 `slot.is_some()`，避免把已在宿主的块算进要搬的段。
+    pub fn tail_device_blocks(&self, tail: ChainHash, max_blocks: usize) -> Vec<ChainHash> {
+        let mut out: Vec<ChainHash> = self
+            .kv
+            .chain_of(tail)
+            .iter()
+            .rev()
+            .filter(|b| b.slot.is_some())
+            .take(max_blocks)
+            .map(|b| b.chain)
+            .collect();
+        out.reverse();
+        out
+    }
+
     /// **整链在宿主层的块数**(轮 1.5 的"整链搬盘"判据;0 = 链不在宿主)。
     pub fn host_chain_span(&self, tail: ChainHash) -> usize {
         self.kv
@@ -896,7 +912,25 @@ impl BlockLeg {
         protect: &[ChainHash],
         budget_slots: usize,
     ) -> Vec<ChainCand> {
-        let mut leaves = self.kv.evict_candidates(protect);
+        self.chain_offload_candidates_impl(Some(protect), budget_slots)
+    }
+
+    /// **软保护候选**：保护块不再让整链消失；仍返回链尾候选，
+    /// 由计划器给 `EvictCandidate.protect_weight`，Host/Disk 可降级，
+    /// Drop 再由 `protected_tail_span` 截断。
+    pub fn chain_offload_candidates_soft(&self, budget_slots: usize) -> Vec<ChainCand> {
+        self.chain_offload_candidates_impl(None, budget_slots)
+    }
+
+    fn chain_offload_candidates_impl(
+        &self,
+        protect: Option<&[ChainHash]>,
+        budget_slots: usize,
+    ) -> Vec<ChainCand> {
+        let mut leaves = match protect {
+            Some(p) => self.kv.evict_candidates(p),
+            None => self.kv.evict_candidates(&[]),
+        };
         leaves.retain(|c| c.tier == crate::tier::Tier::Gpu);
         leaves.sort_by_key(|x| x.last_use);
         let mut out = Vec::new();
@@ -907,10 +941,12 @@ impl BlockLeg {
                 continue;
             };
             let chain = self.kv.chain_of(tail);
-            // protect 是**块级**语义：链上任意一块被保护，整链不下沉
-            // （只过滤叶会让整枝 offload 带走复用前缀）。
-            if chain.iter().any(|b| protect.contains(&b.chain)) {
-                continue;
+            // 硬档：protect 是**块级**语义：链上任意一块被保护，整链不下沉。
+            // 软档（protect=None）不在这里砍，交给 score / Drop 底线。
+            if let Some(p) = protect {
+                if chain.iter().any(|b| p.contains(&b.chain)) {
+                    continue;
+                }
             }
             let head = chain.first().map(|b| b.chain).unwrap_or(tail);
             out.push(ChainCand {
@@ -931,6 +967,34 @@ impl BlockLeg {
     /// **可整枝塌缩的块数**(纯读;计划器给 Drop 票定 `span` 用)。
     pub fn collapsible_span(&self, tail: crate::id::ChainHash) -> usize {
         self.kv.collapsible_span(tail)
+    }
+
+    /// **整会话分支塌缩**（T4；见 [`KvStore::prune_session`]）。
+    ///
+    /// 宿主副本按**实际被丢的块身份**清理（不能按整树扫描：会误伤别的会话）。
+    pub fn prune_session(&mut self, session: u64, max_blocks: usize) -> StoreResult<usize> {
+        self.prune_session_to_depth(session, 0, max_blocks)
+    }
+
+    /// **保留锚点前缀的整会话分支塌缩**（T4；见
+    /// [`KvStore::prune_session_to_depth`]）。
+    pub fn prune_session_to_depth(
+        &mut self,
+        session: u64,
+        keep_blocks: usize,
+        max_blocks: usize,
+    ) -> StoreResult<usize> {
+        let dropped = self
+            .kv
+            .prune_session_to_depth(session, keep_blocks, max_blocks)?;
+        for chain in &dropped {
+            match self.host.evict(*chain) {
+                Ok(_) => {}
+                Err(crate::error::StoreError::Unknown(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(dropped.len())
     }
 
     /// **整枝塌缩**(批量过期;宿主副本一并丢)。见 [`KvStore::prune_branch`]。
@@ -1128,6 +1192,21 @@ impl BlockLeg {
             Some(crate::tier::Tier::Disk) => Ok(Carrier::Disk),
             None => Err(StoreError::Unknown(format!("块 {chain:?} 不在账里"))),
         }
+    }
+
+    /// **树形引用归因**（T0/T1；纯读）。
+    pub fn tree_account(&self) -> crate::kv::TreeAccount {
+        self.kv.tree_account()
+    }
+
+    /// 可直接 Drop 的设备叶字节（T1 账）。
+    pub fn evictable_leaf_bytes(&self) -> usize {
+        self.kv.evictable_leaf_bytes()
+    }
+
+    /// 整枝塌缩可执行上界字节（T1 账）。
+    pub fn executable_bytes(&self) -> usize {
+        self.kv.executable_bytes()
     }
 
     /// **槽引用 / 可下沉性诊断**(纯读;`/debug/vram` 用)。

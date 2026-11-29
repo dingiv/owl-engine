@@ -29,6 +29,16 @@ impl Rel {
         self.leg.movable_bytes()
     }
 
+    /// 可直接 Drop 的设备叶字节（T1 可执行账；不含共享前缀）。
+    pub fn evictable_leaf_bytes(&self) -> usize {
+        self.leg.evictable_leaf_bytes()
+    }
+
+    /// 整枝塌缩可执行上界字节（T1 可执行账；叶→分叉点去重）。
+    pub fn executable_bytes(&self) -> usize {
+        self.leg.executable_bytes()
+    }
+
     /// 设备 KV 空闲槽数。
     pub fn slots_free(&self) -> usize {
         self.leg.slots_free()
@@ -104,6 +114,11 @@ impl Rel {
     /// 整链块身份（根 → tail）。
     pub fn chain_blocks(&self, tail: ChainHash) -> Vec<ChainHash> {
         self.leg.chain_blocks(tail)
+    }
+
+    /// 链尾最后 `max_blocks` 个设备块（Host 尾段票）。
+    pub fn tail_device_blocks(&self, tail: ChainHash, max_blocks: usize) -> Vec<ChainHash> {
+        self.leg.tail_device_blocks(tail, max_blocks)
     }
 
     /// 链当前载体（设备槽/宿主/磁盘）。
@@ -385,6 +400,23 @@ impl Rel {
     /// **整枝塌缩**(批量过期;见 [`KvStore::prune_branch`])。
     pub fn prune_branch(&mut self, tail: ChainHash, max_blocks: usize) -> StoreResult<usize> {
         self.leg.prune_branch(tail, max_blocks)
+    }
+
+    /// **整会话分支塌缩**（T4；见 [`KvStore::prune_session`]）。
+    pub fn prune_session(&mut self, session: u64, max_blocks: usize) -> StoreResult<usize> {
+        self.leg.prune_session(session, max_blocks)
+    }
+
+    /// **保留锚点前缀的整会话分支塌缩**（T4；见
+    /// [`KvStore::prune_session_to_depth`]）。
+    pub fn prune_session_to_depth(
+        &mut self,
+        session: u64,
+        keep_blocks: usize,
+        max_blocks: usize,
+    ) -> StoreResult<usize> {
+        self.leg
+            .prune_session_to_depth(session, keep_blocks, max_blocks)
     }
 
     /// **从链尾向内连续可丢的设备块数**（不含宿主块；设备压力目标只认它）。

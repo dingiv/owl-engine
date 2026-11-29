@@ -106,13 +106,16 @@ impl Rel {
             if self.evictable_bytes() >= short {
                 return self.executable_evict_then(floor_bytes, short, protect);
             }
+            let tree = self.leg.tree_account();
             return crate::budget::verdict_for_full(
                 self.gate.policy.on_full,
                 format!(
                     "完整预算 {reserved_slots} 页(={need_bytes} 字节)放不下：\
                      已用 {committed}，判据面 {face}，欠 {short}；\
-                     可驱逐面仅 {}",
-                    self.evictable_bytes()
+                     可驱逐面仅 {}（设备叶 {} / 整枝 {}）",
+                    self.evictable_bytes(),
+                    tree.evictable_leaf_bytes,
+                    tree.executable_bytes
                 ),
             );
         }
@@ -180,12 +183,15 @@ impl Rel {
         let why = reclaim
             .deny
             .unwrap_or_else(|| "回收单为空（无设备叶/整链候选）".into());
+        let tree = self.leg.tree_account();
         crate::budget::verdict_for_full(
             self.gate.policy.on_full,
             format!(
                 "完整预算放不下且回收不可执行：欠 {short} 字节（{pages} 页），\
-                 字节账可驱逐面 {} 但执行候选为空/不足：{why}",
-                self.evictable_bytes()
+                 字节账可驱逐面 {}（设备叶 {} / 整枝 {}）但执行候选为空/不足：{why}",
+                self.evictable_bytes(),
+                tree.evictable_leaf_bytes,
+                tree.executable_bytes
             ),
         )
     }

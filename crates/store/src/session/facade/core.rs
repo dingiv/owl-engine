@@ -25,6 +25,15 @@ impl Store {
     pub fn chain_blocks(&self, tail: crate::ChainHash) -> Vec<crate::ChainHash> {
         self.rel.chain_blocks(tail)
     }
+
+    /// 链尾最后 `max_blocks` 个设备块（Host 尾段票）。
+    pub fn tail_device_blocks(
+        &self,
+        tail: crate::ChainHash,
+        max_blocks: usize,
+    ) -> Vec<crate::ChainHash> {
+        self.rel.tail_device_blocks(tail, max_blocks)
+    }
     /// 复用面裁剪（与准入/保洁同源）。
     pub fn reuse_face(
         &self,
@@ -264,6 +273,22 @@ impl Store {
         max_blocks: usize,
     ) -> crate::StoreResult<usize> {
         self.rel.prune_branch(tail, max_blocks)
+    }
+
+    /// **整会话分支塌缩**（T4；同名链所有叶 → 分叉点 → 共享前缀）。
+    pub fn prune_session(&mut self, session: u64, max_blocks: usize) -> crate::StoreResult<usize> {
+        self.rel.prune_session(session, max_blocks)
+    }
+
+    /// **保留锚点前缀的整会话分支塌缩**（T4；`keep_blocks` = 快照锚点块深）。
+    pub fn prune_session_to_depth(
+        &mut self,
+        session: u64,
+        keep_blocks: usize,
+        max_blocks: usize,
+    ) -> crate::StoreResult<usize> {
+        self.rel
+            .prune_session_to_depth(session, keep_blocks, max_blocks)
     }
 
     /// 带 tag 前缀匹配。

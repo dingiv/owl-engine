@@ -1,5 +1,145 @@
 use super::*;
 
+/// **T0/T1 树形账**：共享前缀是 `children > 0`，不能算进可执行叶面。
+///
+/// `movable_bytes` 会把两块共享前缀也算成“可搬”（refs==1），旧准入就是
+/// 拿这个数许诺 `EvictThen`；`tree_account` 必须只把两条叶尾算成可执行。
+#[test]
+fn tree_account_excludes_shared_prefix_from_executable_bytes() {
+    let mut r = rel(2);
+    let shared = toks(64); // 2 块共享前缀
+    let mut b = shared.clone();
+    b.extend(900u32..932); // B 的第 3 块
+    let mut c = shared.clone();
+    c.extend(940u32..972); // C 的第 3 块
+    for t in [&shared[..], &b[..], &c[..]] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, t.len())
+            .expect("块表");
+        r.register_chain(t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+
+    let a = r.leg.tree_account();
+    assert_eq!(a.nodes, 4, "2 共享 + B/C 各 1 条尾巴：{a:?}");
+    assert_eq!(a.leaves, 2, "只有 B/C 的尾巴是叶：{a:?}");
+    assert_eq!(a.shared_nodes, 2, "共享前缀 2 块都是非叶：{a:?}");
+    assert_eq!(a.bound_leaves, 2);
+    assert_eq!(a.evictable_leaves, 2);
+    assert_eq!(a.evictable_leaf_bytes, 2 * BLOCK_BYTES);
+    assert_eq!(
+        a.executable_bytes,
+        2 * BLOCK_BYTES,
+        "叶→分叉点只到各自尾巴，禁止把共享前缀算两次：{a:?}"
+    );
+    assert_eq!(
+        a.shared_prefix_bytes,
+        2 * BLOCK_BYTES,
+        "共享前缀设备面必须单列：{a:?}"
+    );
+    assert_eq!(
+        r.movable_bytes(),
+        4 * BLOCK_BYTES,
+        "字节账仍会高估（旧口径），这正是需要 tree_account 的原因"
+    );
+}
+
+/// 设备叶被会话持着（`refs == 2`）⇒ `pinned_leaves`，不能算可执行。
+#[test]
+fn tree_account_marks_pinned_device_leaf() {
+    let mut r = rel(1);
+    let tokens = toks(64); // 2 块，表不归还 ⇒ 每块 refs=2
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, tokens.len())
+        .expect("块表");
+    r.register_chain(&tokens, &table).expect("登记");
+
+    let a = r.leg.tree_account();
+    assert_eq!(a.leaves, 1);
+    assert_eq!(a.bound_leaves, 1);
+    assert_eq!(a.evictable_leaves, 0, "refs=2 不可直接 Drop：{a:?}");
+    assert_eq!(a.pinned_leaves, 1, "应归到 pinned：{a:?}");
+    assert_eq!(a.evictable_leaf_bytes, 0);
+    assert_eq!(a.executable_bytes, 0);
+    assert_eq!(
+        a.shared_prefix_bytes, BLOCK_BYTES,
+        "两块里只有父块是非叶：{a:?}"
+    );
+}
+
+/// **T4 整会话分支塌缩**：同一会话的两条叶尾都走完后，父共享前缀才会
+/// 变成新叶；只 prune 单个 `session_tail_hash` 会停在分叉点、腾 0 页。
+#[test]
+fn prune_session_collapses_all_branches_then_shared_prefix() {
+    let mut r = rel(2);
+    let shared = toks(64); // 2 块共享前缀
+    let mut b = shared.clone();
+    b.extend(900u32..932);
+    let mut c = shared.clone();
+    c.extend(940u32..972);
+    for t in [&b[..], &c[..]] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, t.len())
+            .expect("块表");
+        r.register_chain_owned_tagged(t, &table, 7, &[])
+            .expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+    assert_eq!(r.leg.tree_account().nodes, 4);
+    assert_eq!(r.leg.slots_free(), 60, "4 块设备驻留");
+
+    let dropped = r.prune_session(7, usize::MAX).expect("整会话 prune");
+    assert_eq!(dropped, 4, "两条尾巴 + 共享前缀全部塌缩");
+    assert_eq!(r.leg.tree_account().nodes, 0);
+    assert_eq!(r.leg.slots_free(), 64);
+}
+
+/// **T4 锚点深度**：只削深度 > keep 的叶/分支，锚点前缀必须保留。
+#[test]
+fn prune_session_to_depth_keeps_anchor_prefix() {
+    let mut r = rel(2);
+    let shared = toks(64); // 2 块锚点前缀
+    let mut b = shared.clone();
+    b.extend(900u32..932);
+    let mut c = shared.clone();
+    c.extend(940u32..972);
+    for t in [&b[..], &c[..]] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, t.len())
+            .expect("块表");
+        r.register_chain_owned_tagged(t, &table, 7, &[])
+            .expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+    assert_eq!(r.leg.tree_account().nodes, 4);
+
+    // keep=2 块 = 只保留共享前缀；两条尾巴都必须删。
+    let dropped = r
+        .prune_session_to_depth(7, 2, usize::MAX)
+        .expect("锚点 prune");
+    assert_eq!(dropped, 2, "只丢深度 3 的两条尾巴");
+    let a = r.leg.tree_account();
+    assert_eq!(a.nodes, 2, "锚点前缀 2 块保留：{a:?}");
+    assert_eq!(a.leaves, 1, "共享前缀变成叶");
+    assert_eq!(a.executable_bytes, 2 * BLOCK_BYTES);
+    assert_eq!(r.leg.slots_free(), 62);
+
+    // 再 prune 同一锚点 = 幂等；不能继续删锚点。
+    let again = r
+        .prune_session_to_depth(7, 2, usize::MAX)
+        .expect("锚点 prune 幂等");
+    assert_eq!(again, 0);
+    assert_eq!(r.leg.tree_account().nodes, 2);
+
+    // keep=1 才允许继续向根削一块。
+    let dropped = r
+        .prune_session_to_depth(7, 1, usize::MAX)
+        .expect("锚点下移");
+    assert_eq!(dropped, 1, "keep=1 时只多削第 2 块");
+    assert_eq!(r.leg.tree_account().nodes, 1);
+    assert_eq!(r.leg.slots_free(), 63);
+}
+
 #[test]
 fn plan_need_merges_both_legs_and_respects_protect() {
     let mut r = rel(2);

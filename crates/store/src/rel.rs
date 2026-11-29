@@ -176,7 +176,8 @@ impl RecallHit {
     }
 }
 
-/// 保护面(活跃 turn 的地板/行 + 显式点名)—— 驱逐绝不碰。
+/// 保护面(活跃 turn 的地板/行 + 显式点名)—— 软权重；Host/Disk 可降级，
+/// Drop 阶段才按内容底线截断（§32.5）。
 #[derive(Clone, Debug, Default)]
 pub struct Protected {
     /// 活跃 turn 的 attention 链(其块不可逐)。

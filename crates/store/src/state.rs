@@ -682,6 +682,7 @@ impl StateStore {
                 tier: s.tier,
                 bytes: s.bytes,
                 last_use: s.last_use,
+                protect_weight: 0,
                 chain: None,
                 snap: Some(*k),
                 session: s.session,
