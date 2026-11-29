@@ -121,6 +121,10 @@ snap_session_cap = 30
 # ⚠️ image_evict=true 时必须 snap_tail_keep <= snap_device_slots：否则 Tail 落宿主，
 # image_evict 的恢复点会在首 token 前回灌（实测 2.7s swap / TTFT 8s）。
 snap_tail_keep = 12
+# 单会话 GPU 快照上限（0 = 不额外限制）。
+snap_session_device_cap = 0
+# 宿主快照预热张数（0 = 不预热）。
+snap_host_prewarm = 0
 
 # ---------------------------------------------------------------------------
 # [spec] —— 投机解码
