@@ -20,6 +20,10 @@
   python3 ... --scenario abab --expect-hit
   python3 ... --scenario abca --expect-hit
   python3 ... --scenario rewind --expect-hit
+
+  # 长上下文压测同时校验 T0/T1 树账（新二进制）：
+  python3 ... --prompt-words 80000 --max-tokens 32768 \
+    --scenario aba --expect-hit --vram-each --require-tree
 """
 
 import argparse
@@ -74,6 +78,64 @@ def turn(base, model, session, history, user_text, max_tokens):
     return r
 
 
+def get_vram(base: str) -> dict:
+    """读 `/debug/vram`（只读；失败 = 明确报错，不静默跳过）。"""
+    with urllib.request.urlopen(f"{base}/debug/vram", timeout=60) as r:
+        return json.loads(r.read())
+
+
+def tree_line(v: dict) -> str:
+    kv = v.get("kv") or {}
+    d = v.get("kv_diag") or {}
+    f = v.get("faces") or {}
+    t = d.get("tree") or {}
+    return (
+        f"free={kv.get('slots_free')}/{kv.get('slots_total')} "
+        f"cache={f.get('cache_bytes', 0)} held={f.get('session_held_bytes', 0)} "
+        f"reserved={f.get('reserved_slots', 0)} "
+        f"tree.nodes={t.get('nodes')} leaves={t.get('leaves')} shared={t.get('shared_nodes')} "
+        f"evict_leaf={t.get('evictable_leaf_bytes')} exec={t.get('executable_bytes')} "
+        f"shared_prefix={t.get('shared_prefix_bytes')} | "
+        f"chain_unavailable={d.get('chain_unavailable')} busy={d.get('chain_busy')} "
+        f"all_host={d.get('chain_all_host')}"
+    )
+
+
+def check_tree(v: dict, *, require_tree: bool) -> tuple[bool, str]:
+    """树账不变量（T0/T1）。返回 (ok, 说明)。"""
+    d = v.get("kv_diag") or {}
+    t = d.get("tree")
+    if not isinstance(t, dict):
+        return (not require_tree, "kv_diag.tree 缺失（旧二进制或 T0 未接线）")
+    kv = v.get("kv") or {}
+    nodes = t.get("nodes") or 0
+    leaves = t.get("leaves") or 0
+    shared = t.get("shared_nodes") or 0
+    bound_leaves = t.get("bound_leaves") or 0
+    evictable_leaves = t.get("evictable_leaves") or 0
+    pinned_leaves = t.get("pinned_leaves") or 0
+    evict_leaf = t.get("evictable_leaf_bytes") or 0
+    executable = t.get("executable_bytes") or 0
+    shared_prefix = t.get("shared_prefix_bytes") or 0
+    gpu_bytes = kv.get("gpu_bytes") or 0
+    checks = [
+        (nodes == leaves + shared, f"nodes({nodes}) != leaves({leaves}) + shared({shared})"),
+        (leaves >= bound_leaves, f"leaves({leaves}) < bound_leaves({bound_leaves})"),
+        (
+            bound_leaves >= evictable_leaves + pinned_leaves,
+            f"bound_leaves({bound_leaves}) < evictable({evictable_leaves}) + pinned({pinned_leaves})",
+        ),
+        (evict_leaf <= executable, f"evictable_leaf({evict_leaf}) > executable({executable})"),
+        (evict_leaf <= gpu_bytes, f"evictable_leaf({evict_leaf}) > gpu_bytes({gpu_bytes})"),
+        (
+            shared_prefix <= gpu_bytes,
+            f"shared_prefix({shared_prefix}) > gpu_bytes({gpu_bytes})",
+        ),
+    ]
+    bad = [msg for ok, msg in checks if not ok]
+    return (not bad, "；".join(bad) if bad else "tree 不变量 OK")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8135")
@@ -88,6 +150,16 @@ def main() -> int:
         help="aba=A1,A2,B1,A3; abab=再加 B2; abca=再加 C1; rewind=A3 从 A1 历史分叉",
     )
     ap.add_argument("--expect-hit", action="store_true")
+    ap.add_argument(
+        "--vram-each",
+        action="store_true",
+        help="每轮后读 /debug/vram，打印槽/树账并校验 T0/T1 不变量",
+    )
+    ap.add_argument(
+        "--require-tree",
+        action="store_true",
+        help="要求 /debug/vram 含 kv_diag.tree（新二进制 T0 接线）",
+    )
     args = ap.parse_args()
     base = args.base_url.rstrip("/")
     rng = random.Random(args.seed)
@@ -105,6 +177,12 @@ def main() -> int:
             f"out={r['completion_tokens']} wall={r['wall']:.2f}s",
             flush=True,
         )
+        if args.vram_each or args.require_tree:
+            v = get_vram(base)
+            ok, why = check_tree(v, require_tree=args.require_tree)
+            print(f"  vram[{tag}]: {tree_line(v)}  {why}", flush=True)
+            if not ok:
+                raise SystemExit(f"树账不变量失败 @ {tag}: {why}")
 
     print(
         f"[ABA] scenario={args.scenario} A/B/C words={args.prompt_words}",
@@ -140,6 +218,12 @@ def main() -> int:
         f"[ABA] A3 {'HIT' if hit else 'MISS'} "
         f"(cached={cached}/{prompt_n}, 门限={max(1024, prompt_n // 2)})"
     )
+    if args.vram_each or args.require_tree:
+        v = get_vram(base)
+        ok, why = check_tree(v, require_tree=args.require_tree)
+        print(f"[ABA] final vram: {tree_line(v)}  {why}", flush=True)
+        if not ok:
+            return 2
     if args.expect_hit and not hit:
         return 2
     return 0

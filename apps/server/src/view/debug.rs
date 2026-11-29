@@ -492,6 +492,20 @@ pub fn vram_json(snap: &owl_engine::DiagSnapshot) -> Value {
             "stuck_blocks": r.kv_diag.stuck_blocks,
             "stuck_refs0": r.kv_diag.stuck_refs0,
             "stuck_shared": r.kv_diag.stuck_shared,
+            // **树形引用归因**（T0/T1；2026-11-29）：
+            // `executable_bytes` 才是“现在能不能腾”的上界；
+            // `evictable_leaf_bytes` 是直接可 Drop 的叶面。
+            "tree": {
+                "nodes": r.kv_diag.tree.nodes,
+                "leaves": r.kv_diag.tree.leaves,
+                "shared_nodes": r.kv_diag.tree.shared_nodes,
+                "bound_leaves": r.kv_diag.tree.bound_leaves,
+                "evictable_leaves": r.kv_diag.tree.evictable_leaves,
+                "pinned_leaves": r.kv_diag.tree.pinned_leaves,
+                "evictable_leaf_bytes": r.kv_diag.tree.evictable_leaf_bytes,
+                "executable_bytes": r.kv_diag.tree.executable_bytes,
+                "shared_prefix_bytes": r.kv_diag.tree.shared_prefix_bytes,
+            },
         },
         "state": {
             // **淘汰序预览**(会话感知:同会话 depth 降序 = 末端先走)
