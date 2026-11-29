@@ -2887,6 +2887,11 @@ turn 收口(release_turn_table 之前;会话 tokens 还在)
 **为什么深度优先于策略**:新鲜度是"跨会话的时间维",而"从末端削"是**单会话内的结构约束**;
 结构约束先满足,时间维只在同层同深度兜底。
 
+> **2026-11-29 重开**：§32.3 的“全局深度优先 + 会话最冷候选”已被
+> §32.5 取代。代码在 2026-10-23 已去掉 depth 主键，但 session 键仍取
+> `min(candidate.last_use)`；150K 真机证明这个键会把长会话误判成冷会话。
+> 保留本节作为历史，现行规则以 §32.5 为准。
+
 ### 32.4 门(全绿)
 
 - store **108**(+`session_tail_first_eviction_order`:同会话 depth 3/2/1 即使 depth3 **最新**
@@ -2909,6 +2914,220 @@ turn 收口(release_turn_table 之前;会话 tokens 还在)
 语义正确但"公平性"可按需再加(按会话配额);②`evict_order` 只是**候选序**,
 一次淘汰多条时仍会连续取同一会话的多层(浅层排在后面,实际很少轮到);
 ③会话归属在**跨重启**后不恢复(NV 盘上索引不含 sid;需要则加进 `.idx` 头)。
+
+---
+
+### 32.5 2026-11-29 驱逐优先级重构（设计；取代 §32.3 的旧键）
+
+> **状态（2026-11-30）**：S1/S2/S3 + T0/T1/T2 + T4 idle 多叶
+> `prune_session_to_depth`（含快照锚点）已落工作树；80k/60k words
+> 双/三会话长上下文 ABA 已过。更大规模回放待测。树形引用/叶驱逐的完整设计见
+> [`prefix-tree-refs-eviction.md`](prefix-tree-refs-eviction.md)。
+>
+> 触发：3080 TP2 / 单会话 / 150K GUI agent。池约 264K tok，150K 只占
+> ~57%；但每轮删图后出现 `回灌 4690 页 / 2427 MiB`（约 1.1s），19 次回灌
+> 共 36GiB。这不是容量账爆了，而是**驻留/驱逐账**：
+>
+> ```text
+> 需要 96 页
+> → 一条 150K 链被当成一个不可分割的候选
+> → Host 票 span=4690 页
+> → 下一拍整链回灌
+> ```
+
+#### 32.5.1 现行代码与目标的偏差
+
+| 面 | 现行 | 目标 |
+|---|---|---|
+| session 感知 | `order_candidates` 按 session 分组，但键是 `min(candidate.last_use)` | 按 **session 最近一次使用**（`max last_use` / session 账）排；旧前缀不得把整个会话拖冷 |
+| 保护 | `Protected` 是硬过滤，`链上有任一保护块 ⇒ 整链不出候选` | 保护是**权重**；高权重排后面，极端压力下可降级到 Host/Disk，但不丢活跃内容 |
+| 打分 | 仅 LRU / LRFU；`EvictCandidate.session` 未进 score | 统一 `keep_score`：class + session recency + block recency + recall |
+| 链搬迁 | Host 票 `span = 整链设备块数` | `span` 只取**未保护尾段**，封顶 `need + headroom`；禁止 96 页缺口搬 4690 页 |
+| 层级 | GPU→Host→Disk→Drop 已存在 | 保留；每层内按 score 出序，Drop 只在 Host/Disk 都无位时 |
+
+#### 32.5.2 新不变量
+
+1. **会话级 LRU 用最近使用**：
+   ```text
+   session_recency(s) = max(last_use of live candidates in s)
+   session_rank = (active/queued boost, session_recency)
+   ```
+   不用 `min`。长会话的旧前缀不代表会话冷。
+
+2. **会话内 tail-first**：同一 session 内，深块（链尾）先于浅块；
+   只有同 session、同深度层才由 block recency/策略决胜。
+
+3. **保护是软权重**：
+   - `ActiveTurn` / `QueuedReusePrefix` 获得最高 class 权重；
+   - 高权重只保证“排后面”，不保证“永不搬”；
+   - **内容底线**：活跃/排队前缀在 turn 生命周期内不允许 `Drop`，
+     但允许 `Host`/`Disk` 降级。这不是强 pin，是“可搬不可丢”。
+
+4. **整链不是原子单位**：Host 票按**设备尾段**切，span 封顶
+   `need + headroom`；Drop 才按“未保护尾段”截断。保护块允许 Host/Disk
+   降级，但不允许 Drop。
+
+#### 32.5.3 打分（整数、确定性）
+
+```text
+keep_score = class_weight
+           + session_recency_weight
+           + block_recency_weight
+           + recall_weight          // LRFU 可选；LRU 档恒 0
+```
+
+越低越先驱逐。建议档位（可按实测调）：
+
+| class | 含义 | weight |
+|---|---|---:|
+| `Transient` | 生成段快照，逐出即丢 | 0 |
+| `Cache` | 普通 KV 缓存叶 | 100 |
+| `RecentSession` | 最近会话的缓存链 | 200 |
+| `Anchor` | Durable/History 快照锚点 | 400 |
+| `QueuedPrefix` | queued turn 实际复用前缀 | 600 |
+| `ActiveTurn` | active turn 的工作集/链 | 800 |
+
+`session_recency_weight` / `block_recency_weight` 用单调 tick 归一化到
+`0..=255`（新者高）；`recall_weight` 复用 `LrfuPolicy` 的 KS，LRU 档为 0。
+
+排序键（升序 = 先驱逐）：
+
+```text
+(
+  class_weight,
+  session_recency_weight,
+  Reverse(depth),          // 同会话先削尾
+  block_recency_weight,
+  tier,                    // GPU < Host < Disk
+  chain_id                 // 稳定 tie-break
+)
+```
+
+session 之间先比 `session_recency`，不先比“最老叶”。
+
+#### 32.5.4 接口/数据结构改动
+
+```rust
+pub enum EvictClass {
+    Transient, Cache, RecentSession, Anchor, QueuedPrefix, ActiveTurn,
+}
+
+pub struct EvictScore {
+    pub class: EvictClass,
+    pub session_recency: u32,
+    pub block_recency: u32,
+    pub recall: u32,
+}
+
+pub struct Protected {
+    /// 软权重；不再在 candidate 生成阶段硬过滤。
+    pub chain_weights: HashMap<ChainHash, u16>,
+    pub snap_weights: HashMap<SnapKey, u16>,
+    /// 内容底线：active/queued 的块只允许 Host/Disk，不允许 Drop。
+    pub no_drop_chains: HashSet<ChainHash>,
+}
+```
+
+`EvictCandidate` 增加 `class` / `score` / `protect_weight`；
+`order_candidates` 不再先 `evict_candidates(protect)` 硬过滤，而是
+生成全候选后打分。`chain_offload_candidates` 保留“保护块截断 span”的
+结构检查，但不再因保护直接跳过整链。
+
+#### 32.5.5 Host 票 span 封顶
+
+```text
+# Host：保护块可降级，所以只按设备尾段封顶
+host_span = min(chain_dev_span, need_remaining + headroom)
+
+# Drop：保护块是内容底线，不能越过
+unprotected_tail = 从链尾向内、遇到保护块即停的块数
+drop_span = min(unprotected_tail, need_remaining)
+
+headroom = 64 页                        // 初始值，实测调
+```
+
+规则：
+
+1. 先按 score 选会话/候选；
+2. Host 票只搬设备尾段，不搬整链；
+3. 搬完后若仍不足，再进 Disk（Disk 也是内容保留）；
+4. `Drop` 只处理无保护/未越过保护块的尾段；
+5. 任何 `out_span > need × 4` 且 ≥128 页都记 `store.evict.amplified` WARN。
+
+#### 32.5.6 验收门
+
+单元：
+
+```text
+session_lru_uses_recent_touch_not_oldest_leaf
+active_session_outranks_cold_session
+protected_chain_is_demoted_to_host_before_drop
+host_span_is_capped_to_need_plus_headroom
+tier_order_is_gpu_host_disk_drop
+```
+
+真机回放（150K / 单会话 / 删图轮）：
+
+```text
+准入 need ≈ 96 页
+out_span ≤ need + 64        （禁止 4690 页整链票）
+回灌 ≤ 2 × 新增页           （禁止 2.4GB 整链回灌）
+```
+
+日志必须能回答：
+
+```text
+腾位计划: why=... need_slots=... protect_chains=...
+          out=... out_span=... class=... session_recency=... deny=...
+```
+
+#### 32.5.7 施工顺序
+
+1. **S1 打分与 session 键**：`EvictClass`/`EvictScore`/session max recency；
+   先保留硬保护行为，只改排序键，跑单测。
+2. **S2 软保护**：`Protected` 权重 + `no_drop` 底线；候选生成不再硬过滤；
+   保护链在压力下先降 Host，不直接 Drop。
+3. **S3 尾段 Host 票**：span 截断/封顶；改 `apply_verdict` 的 Host 尾段执行；
+   加 `store.evict.amplified` 诊断。
+4. **S4 真机 150K 回放**：用本文验收门；通过后默认启用，保留 LRU 回退。
+
+**已落（工作树 `feat/evict-priority`）**：
+
+- S1：`order_candidates` 的 session 键改成 `max(last_use)`，并加
+  `long_session_old_prefix_is_not_cold` 门；
+- S2：`EvictCandidate.protect_weight` + `PROTECT_WEIGHT`；Host 轮不再硬过滤
+  保护链，Drop 仍由 `protected_tail_span` 兜底；
+- S3：Host 票 `span` 经 `host_tail_span` 封顶（`need + 64`），执行面用
+  `tail_device_blocks` 取尾段，`plan_kv_offload_blocks` 逐块下沉；执行面
+  **绝不回退整链口**（尾段不足 = 本票少搬，下一拍重 plan）。
+- T0/T1：`KvStore::tree_account()` / `KvDiag.tree`（`nodes/leaves/shared_nodes`、
+  `evictable_leaf_bytes`、`executable_bytes`、`shared_prefix_bytes`）；准入拒绝文案
+  带 `设备叶 / 整枝` 两个数；`/debug/vram.kv_diag.tree` 直接可查。
+- **兜底目标修正**：`evict_cold_sessions_for_admission` 从 `floor_pages` 改为
+  `max(floor_pages, reserved_slots)`。旧口径在“地板已够、完整预算仍短”时
+  `want_free <= free` 直接早退，idle 会话一次也不淘汰 ⇒ `no_memory`
+  （2026-11-29 150K：欠 319 页）。
+- T2/T4：`evict_cold_sessions` 覆盖无链尾/断链/`device_span==0` 三条 idle
+  解引用路径；`evict_queued_session_cache` 改用 `prune_session`，逐轮收集
+  该会话**所有叶**并 prune，直到父共享前缀也变叶；不再只削
+  `session_tail_hash` 一条枝（会停在分叉点、腾 0 页）。
+- **T4 快照锚点**：有持久快照的 idle 会话走 `evict_session_above_anchor`：
+  丢 `at` 之后快照 → `truncate_session_tail` 裁自己的尾 →
+  `prune_session_to_depth(keep=at/page)` 削其他分支；`[0, at)` 与锚点快照保留。
+- 门：`host_span_is_capped_to_need_plus_headroom`、`protected_candidate_sorts_last`、
+  `protected_chain_can_be_demoted_to_host`、`all_protected_without_host_is_rejected`、
+  `tree_account_excludes_shared_prefix_from_executable_bytes`、
+  `tree_account_marks_pinned_device_leaf`、
+  `prune_session_collapses_all_branches_then_shared_prefix`、
+  `prune_session_to_depth_keeps_anchor_prefix`、
+  `idle_anchor_eviction_keeps_snapshot_prefix`、
+  `admission_cold_eviction_targets_full_budget_not_floor`。
+
+#### 32.5.8 非目标
+
+- 不改变 GPU→Host→Disk 的物理层定义；
+- 不把全部保护改成“可 Drop”（活跃内容仍不可丢）；
+- 不引入跨重启的 session 归属恢复（仍挂 §32 残余③）。
 
 ---
 
