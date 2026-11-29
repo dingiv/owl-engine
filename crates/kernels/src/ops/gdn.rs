@@ -91,7 +91,10 @@ impl KernelSpec for ConvFwdF16 {
         Param::t_in("x", Dtype::F16, 2),
         Param::t_in("w", Dtype::F16, 2),
         // conv_state 原地更新(副作用律;单流保序)
-        Param::t_inout("conv_state", Dtype::F32, 0),
+        Param::t_in("conv_state", Dtype::F32, 0),
+        // **出态分离**(2026-11-27)：fold 从 spec 快照读、写回主池 ⇒ 免掉
+        // 每次 19MiB 的 restore D2D。与 `conv_state` 同形；同一张量 = 旧原地行为。
+        Param::t_inout("conv_state_out", Dtype::F32, 0),
         Param::t_in("slots", Dtype::F32, 0),
         Param::t_in("cu_seqlens", Dtype::F32, 0),
         Param::i32("batch"),
@@ -151,6 +154,8 @@ impl KernelSpec for RecurrenceVarlenGqaF16 {
         Param::t_in("g", Dtype::F16, 2),
         Param::t_in("beta", Dtype::F16, 2),
         Param::t_inout("state", Dtype::F32, 0),
+        // **出态分离**（2026-11-27；同 conv）：读快照、写主池。
+        Param::t_inout("state_out", Dtype::F32, 0),
         Param::t_in("slots", Dtype::F32, 0),
         Param::t_in("cu_seqlens", Dtype::F32, 0),
         Param::sz("batch"),

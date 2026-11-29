@@ -81,6 +81,7 @@
 //! | store | disk_pool_size | usize / 0(**磁盘总池**,KV 与快照共享;0 = 关层) |
 //! | store | disk_pool_dir | String / ""(磁盘内容目录;**重启扫目录回填账**;空 = 关层) |
 //! | spec | depth / draft / dumb | usize 0(off)、SpecDraft auto/mtp/dflash2、flag |
+//! | spec | draft_window / draft_ring_output_reserve | usize / 0(auto 2048)、2048(DFlash2 环窗口 / 一轮输出预留) |
 //! | store.kv | draft_kv_dtype | DraftKvDtype `bf16\|fp8` / bf16（2026-11-16 由 `[spec]` 迁入） |
 //! | ~~spec~~ | *(dflash_walk 2026-11-17 迁 `[probes] dflash_walk`：AL 消融量具，不是生产配置)* |
 //! | ~~spec~~ | *(q_alpha / q_floor / q_host 2026-11-17 退役：q 默认值已定谳，收成引擎常数；标定 dump 迁 `[probes] q_dump`)* |
@@ -1383,6 +1384,12 @@ pub struct SpecCfg {
     /// 草稿池按这个窗口做环形缓冲(不再按 pool_tokens 全量物化);
     /// 当前 NC 核只实例化 2048,写非 2048 = boot 拒(等核支持 4k/8k)。
     pub draft_window: usize,
+    /// **DFlash2 草稿环的一轮输出预留(token;缺省 2048)**。
+    /// decode 写 `prompt_end..` 时先占预留区，避免覆写 prompt 的最后一个
+    /// 滑窗；`>= max_generation_length` 时任意合法输出都不会让下一轮前缀
+    /// 命中缺窗口头。每会话固定显存 = `(2048 + 16 + reserve) * draft_per_tok`。
+    /// 0 = 不预留（只保留窗口+自块；长输出后靠 canonical 门清零兜底）。
+    pub draft_ring_output_reserve: usize,
     // **`dflash_walk` 已迁 `[probes]`**（2026-11-17）：AL 消融量具不属于生产
     // spec 配置；非 conditional 只服务 DFlash2。
     // **q 默认值已收为引擎常数**（2026-11-17）：
@@ -1884,6 +1891,20 @@ pub struct ProbesCfg {
     /// 每 N 个检查点停一次(缺省 1 = 每点都停)
     #[serde(default = "default_step_gate_every")]
     pub step_gate_every: u64,
+    /// **强制 eager fold**（M2 fold 路径恒等门用；生产恒 false）。
+    /// `true` = 绕开 fold 图，用 `fold_tree` 的 ops 树逐根重放（慢 ~10×）。
+    #[serde(default)]
+    pub force_eager_fold: bool,
+    /// **M2 合批竞态二分**：三键各自只加 dtoh/sync，不改变计算语义；生产恒 false。
+    /// - `m2_diag_verify`：批 verify 图后读两 rank `hid`（TP2 一致性）
+    /// - `m2_diag_stage`：`stage_batch_turn` 后读 peer `r0` + 本 rank staged `tap0`/`r0`
+    /// - `m2_diag_rows`：批图原始输出全量读（logits/tap0..4/hid/r0..r7）
+    #[serde(default)]
+    pub m2_diag_verify: bool,
+    #[serde(default)]
+    pub m2_diag_stage: bool,
+    #[serde(default)]
+    pub m2_diag_rows: bool,
 }
 
 fn default_step_gate_ms() -> u64 {
@@ -2131,6 +2152,7 @@ impl Default for SpecCfg {
             draft_path: None,
             dumb: false,
             draft_window: 0,
+            draft_ring_output_reserve: 2048,
             lookup: false,
             lookup_nmin: 6,
             lookup_nmax: 12,
@@ -2522,9 +2544,7 @@ fn reject_retired_keys(v: &toml::Value) -> Result<(), String> {
     // **2026-11-24 磁盘目录键重命名**：`disk_dir` → `disk_pool_dir`，旧名不保留兼容。
     if let Some(store) = v.get("store") {
         if store.get("disk_dir").is_some() {
-            return Err(
-                "[store] disk_dir 已改名为 disk_pool_dir；旧键不再兼容，请更新配置".into(),
-            );
+            return Err("[store] disk_dir 已改名为 disk_pool_dir；旧键不再兼容，请更新配置".into());
         }
     }
     // **2026-11-23 快照键重命名**：旧名不保留兼容，直接拒并点名新名。
@@ -3344,7 +3364,9 @@ impl OwlConfig {
                     self.store.gdn.snap_session_device_cap, self.store.gdn.snap_device_slots
                 ));
             }
-            if self.vision.image_evict && self.store.gdn.snap_session_device_cap < self.store.gdn.snap_tail_keep {
+            if self.vision.image_evict
+                && self.store.gdn.snap_session_device_cap < self.store.gdn.snap_tail_keep
+            {
                 return Err(format!(
                     "[store.gdn] snap_session_device_cap={} < snap_tail_keep={} \
                      —— image_evict 要求连续 Tail 全部落在 GPU；请提高单会话 GPU 上限或降低 tail",
@@ -3913,12 +3935,16 @@ mod retired_pool_keys {
         assert_eq!(ok.store.gdn.snap_session_device_cap, 8);
 
         for (extra, want) in [
-            ("snap_device_slots = 8\nsnap_session_device_cap = 9\n", "snap_device_slots"),
-            ("snap_device_slots = 32\nsnap_session_device_cap = 31\n", "snap_session_cap"),
+            (
+                "snap_device_slots = 8\nsnap_session_device_cap = 9\n",
+                "snap_device_slots",
+            ),
+            (
+                "snap_device_slots = 32\nsnap_session_device_cap = 31\n",
+                "snap_session_cap",
+            ),
         ] {
-            let src = format!(
-                "[store.gdn]\nsnap_session_cap = 30\nsnap_tail_keep = 6\n{extra}"
-            );
+            let src = format!("[store.gdn]\nsnap_session_cap = 30\nsnap_tail_keep = 6\n{extra}");
             let e = OwlConfig::from_toml_str(&src).expect_err("非法上限必须拒");
             assert!(e.contains(want), "拒语应点名 {want}: {e}");
         }
@@ -3927,7 +3953,10 @@ mod retired_pool_keys {
             "[store.gdn]\nsnap_device_slots = 8\nsnap_session_cap = 30\n             snap_tail_keep = 6\nsnap_session_device_cap = 4\n             [vision]\nimage_evict = true\n",
         )
         .expect_err("image_evict 下 GPU 上限 < tail 必须拒");
-        assert!(e.contains("snap_session_device_cap") && e.contains("snap_tail_keep"), "{e}");
+        assert!(
+            e.contains("snap_session_device_cap") && e.contains("snap_tail_keep"),
+            "{e}"
+        );
     }
 
     /// **2026-11-23 重命名**：旧键不保留兼容，直接拒并点名新名。
@@ -3946,8 +3975,8 @@ mod retired_pool_keys {
     /// **2026-11-24 重命名**：`[store] disk_dir` 旧键必须拒并点名新键。
     #[test]
     fn old_disk_dir_key_is_rejected() {
-        let e = OwlConfig::from_toml_str("[store]\ndisk_dir = \"/tmp/owl\"\n")
-            .expect_err("旧键必须拒");
+        let e =
+            OwlConfig::from_toml_str("[store]\ndisk_dir = \"/tmp/owl\"\n").expect_err("旧键必须拒");
         assert!(
             e.contains("disk_dir") && e.contains("disk_pool_dir"),
             "拒语应点名旧/新键: {e}"

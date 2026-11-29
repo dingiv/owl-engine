@@ -15,8 +15,11 @@
 //! 再一口气泵到 Idle；泵期间的提交在 channel 缓冲。
 //!
 //! 取消面（AGT-10）：`pump` 的每个 await 点后回收到货 —— 客户端断流时
-//! `sink.send` 失败（接收端已 drop）即标记该 turn 为弃置，下一拍之前
+//! `sink.try_send` 返回 Closed 即标记该 turn 为弃置，下一拍之前
 //! `cancel_turn`（≤1 步延迟）。
+//!
+//! 慢客户端（N5）：`deliver` 用 `try_send`，sink 满返回 Full ⇒ 同样在下一拍
+//! 弃置；引擎线程**不 await** 单个 sink，其他 turn 继续推进。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,18 +32,42 @@ use super::{Request, ServiceExit, StreamEvent};
 use crate::RunningEngine;
 use crate::TurnEvent;
 
+/// 事件投递结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    Sent,
+    /// 接收方已 drop（客户端断流/取消）。
+    Closed,
+    /// 有界 sink 已满（客户端消费太慢）。**绝不能在引擎线程 await**。
+    Full,
+}
+
 /// 事件投递（律 #1：不许静默丢弃可失败返回值）。
-/// `send` 失败 = **请求方已断开** —— 返回 false 让调用方标记弃置。
-async fn deliver(sink: &mpsc::Sender<StreamEvent>, ev: StreamEvent) -> bool {
+///
+/// **非阻塞**：`try_send` 满/关都立即返回，由调用方在下一拍弃置该 turn。
+/// 旧实现 `send().await` 会让一个慢客户端阻塞整台引擎（N5）。
+fn deliver(sink: &mpsc::Sender<StreamEvent>, ev: StreamEvent) -> Delivery {
     use std::sync::atomic::{AtomicBool, Ordering};
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    match sink.send(ev).await {
-        Ok(()) => true,
-        Err(e) => {
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                owl_shared::log_warn!("executor", "事件投递失败(请求方已断开 ⇒ 本 turn 弃置): {e}");
+    static FULL_WARNED: AtomicBool = AtomicBool::new(false);
+    static CLOSED_WARNED: AtomicBool = AtomicBool::new(false);
+    match sink.try_send(ev) {
+        Ok(()) => Delivery::Sent,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            owl_shared::counter_inc!("client.slow");
+            if !FULL_WARNED.swap(true, Ordering::Relaxed) {
+                owl_shared::log_warn!(
+                    "client-slow",
+                    "事件 sink 已满(cap=64)⇒ 本 turn 下一拍弃置(断流,不再 await 慢客户端)"
+                );
             }
-            false
+            Delivery::Full
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            owl_shared::counter_inc!("client.closed");
+            if !CLOSED_WARNED.swap(true, Ordering::Relaxed) {
+                owl_shared::log_warn!("executor", "事件投递失败(请求方已断开 ⇒ 本 turn 弃置)");
+            }
+            Delivery::Closed
         }
     }
 }
@@ -165,14 +192,16 @@ pub async fn run<D: DeviceClient>(
                         if let Some(cached) = pending_cache.remove(&t) {
                             if cache_reported.insert(t) {
                                 if let Some(sink) = sinks.get(&t) {
-                                    deliver(
+                                    if deliver(
                                         sink,
                                         StreamEvent::CachedTokens {
                                             turn: t,
                                             cached_tokens: cached,
                                         },
-                                    )
-                                    .await;
+                                    ) != Delivery::Sent
+                                    {
+                                        dropped = Some(t);
+                                    }
                                 }
                             }
                         }
@@ -189,7 +218,7 @@ pub async fn run<D: DeviceClient>(
                         }
                     }
                     let t_d0 = std::time::Instant::now();
-                    if let Some(t) = dispatch(&mut sinks, ev).await {
+                    if let Some(t) = dispatch(&mut sinks, ev) {
                         dropped = Some(t);
                     }
                     if exec_prof {
@@ -264,13 +293,13 @@ async fn abandon_turn<D: DeviceClient>(
     owl_shared::log_info!("executor", "弃置 turn {failed_turn}({why})");
     match sinks.remove(&failed_turn) {
         Some(sink) => {
-            deliver(&sink, StreamEvent::Turn(failed)).await;
+            let _ = deliver(&sink, StreamEvent::Turn(failed));
         }
         // 0 = 引擎没有给出归属 turn（无活跃时的早退）。只有这种"无归属"才广播；
         // **已知 turn 的 sink 不在 = 请求方已走**，广播会把 A 的失败终态投给 B（F-21）。
         None if failed_turn == 0 => {
             for (_, sink) in sinks.drain() {
-                deliver(&sink, StreamEvent::Turn(failed.clone())).await;
+                let _ = deliver(&sink, StreamEvent::Turn(failed.clone()));
             }
         }
         None => {
@@ -332,7 +361,7 @@ async fn ttft_gate<D: DeviceClient>(
                 };
                 let tid = event_turn(&ev).unwrap_or(e.turn);
                 if let Some(sink) = sinks.remove(&tid) {
-                    let _ = deliver(&sink, StreamEvent::Turn(ev)).await;
+                    let _ = deliver(&sink, StreamEvent::Turn(ev));
                 }
             }
         }
@@ -374,10 +403,10 @@ async fn cancel_turn<D: DeviceClient>(
     let tid = event_turn(&ev).unwrap_or(0);
     match sinks.remove(&tid) {
         Some(sink) => {
-            if !deliver(&sink, StreamEvent::Turn(ev)).await {
+            if deliver(&sink, StreamEvent::Turn(ev)) != Delivery::Sent {
                 owl_shared::log_debug!(
                     "executor",
-                    "abort 终态投递失败(turn {tid};请求方已断开 —— 终态本来就没人收)"
+                    "abort 终态投递失败(turn {tid};请求方已断开或 sink 满 —— 终态本来就没人收)"
                 );
             }
         }
@@ -455,7 +484,7 @@ async fn accept<D: DeviceClient>(
             let pt = running.turn_prompt_len(tid).unwrap_or(0);
             let cached = running.turn_cached_len(tid).unwrap_or(0);
             sinks.insert(tid, sink.clone());
-            deliver(
+            let _ = deliver(
                 &sink,
                 StreamEvent::Accepted {
                     session: sid,
@@ -464,27 +493,22 @@ async fn accept<D: DeviceClient>(
                     cached_tokens: cached,
                     max_new: running.turn_max_new(tid).unwrap_or(0),
                 },
-            )
-            .await;
+            );
         }
         Err(e) => {
-            deliver(
+            let _ = deliver(
                 &sink,
                 StreamEvent::Rejected {
                     err: e.into_turn_error(),
                 },
-            )
-            .await;
+            );
         }
     }
 }
 
 /// 事件路由：按 turn id 转发；终态事件后摘 sink。返回 `Some(turn)` = 该 turn
 /// 的接收方已不在（投递失败 ⇒ 客户端取消）。
-async fn dispatch(
-    sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>,
-    ev: TurnEvent,
-) -> Option<u64> {
+fn dispatch(sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>, ev: TurnEvent) -> Option<u64> {
     let (tid, done) = match &ev {
         TurnEvent::Prefill { turn, .. }
         | TurnEvent::Token { turn, .. }
@@ -497,12 +521,77 @@ async fn dispatch(
     };
     let mut gone = None;
     if let Some(sink) = sinks.get(&tid) {
-        if !deliver(sink, StreamEvent::Turn(ev)).await {
+        let d = deliver(sink, StreamEvent::Turn(ev));
+        if d != Delivery::Sent && !done {
+            // 非终态投递失败/满：下一拍取消该 turn；不要在这里 await。
             gone = Some(tid);
+        }
+        if d == Delivery::Full {
+            owl_shared::log_warn!(
+                "client-slow",
+                "turn {tid} sink 满 ⇒ 下一拍弃置（客户端消费过慢；其他 turn 继续）"
+            );
         }
     }
     if done {
         sinks.remove(&tid);
     }
     gone
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::FinishReason;
+
+    fn prefill(turn: u64) -> TurnEvent {
+        TurnEvent::Prefill {
+            turn,
+            fed: 1,
+            total: 2,
+        }
+    }
+
+    fn token(turn: u64) -> TurnEvent {
+        TurnEvent::Token {
+            turn,
+            delta: "x".into(),
+        }
+    }
+
+    #[test]
+    fn dispatch_full_returns_turn_without_awaiting() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut sinks = HashMap::new();
+        sinks.insert(7, tx);
+        assert_eq!(dispatch(&mut sinks, prefill(7)), None);
+        // cap=1 已满：第二次投递必须立即返回 turn，而不是 await 慢客户端。
+        assert_eq!(dispatch(&mut sinks, token(7)), Some(7));
+    }
+
+    #[test]
+    fn dispatch_closed_returns_turn() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut sinks = HashMap::new();
+        sinks.insert(7, tx);
+        assert_eq!(dispatch(&mut sinks, token(7)), Some(7));
+    }
+
+    #[test]
+    fn dispatch_terminal_full_removes_sink_and_does_not_cancel_again() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut sinks = HashMap::new();
+        sinks.insert(7, tx);
+        assert_eq!(dispatch(&mut sinks, prefill(7)), None);
+        let done = TurnEvent::Completed {
+            turn: 7,
+            text: String::new(),
+            finish: FinishReason::Stop,
+            stats: Default::default(),
+        };
+        // 终态即使投递失败也不再返回 turn（turn 已自然结束）。
+        assert_eq!(dispatch(&mut sinks, done), None);
+        assert!(!sinks.contains_key(&7));
+    }
 }

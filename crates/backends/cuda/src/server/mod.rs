@@ -171,6 +171,14 @@ pub struct GpuServer {
     peak_snapshots: u32,
     /// 完成派发出口(host 回调只投递;派发线程执行真正的 finish)
     dispatch: Option<mpsc::Sender<Finish>>,
+    /// **宿主拷贝线程的出口**（2026-11-27 §10.19）。
+    ///
+    /// 为什么要有它:派发线程是**单条**的 —— 它既跑 finish 里的设备操作,也跑
+    /// `conn.put`(swap-out 落宿主)。一次宿主分页拷贝慢到秒级时,后续所有
+    /// finish/回执都在这条线程上**队头阻塞** ⇒ 引擎的 `face.sync`(6.4 s)、
+    /// `spec.bnd.snap`(13 s)一起抖。把纯宿主拷贝挪到独立线程:内存拷贝照样
+    /// 串行(顺序与今天一致),但**不再挡设备回执**。
+    host_copy: Option<mpsc::Sender<Finish>>,
     /// 逐命令计时账本(OWL_SRV_TIMING;name / count / total_ns / max_ns)
     timings: Vec<(&'static str, u64, u128, u128)>,
     /// 探针开关(构造期解析;热路径零 env 查询)
@@ -265,6 +273,7 @@ impl GpuServer {
             peak_watermark_bytes: 0,
             peak_snapshots: 0,
             dispatch: None,
+            host_copy: None,
             timings: Vec::new(),
             probes: ServerProbes::from_parts(&diag, debug),
             trace: {
@@ -705,6 +714,20 @@ impl GpuServer {
             .map_err(|e| format!("派发线程启动失败: {e}"))?;
         self.dispatch = Some(dtx);
 
+        // **宿主拷贝线程**(§10.19):swap-out 的 `conn.put` 从派发线程挪到这里。
+        // 串行执行 = 与今天同序;`for job in hrx` 在发送端 drop 后会把**队列里
+        // 剩下的活干完**再退出 ⇒ 收摊不丢回执。
+        let (htx, hrx) = mpsc::channel::<Finish>();
+        std::thread::Builder::new()
+            .name(format!("owl-dev-{disp_tag}-hcp"))
+            .spawn(move || {
+                for job in hrx {
+                    job();
+                }
+            })
+            .map_err(|e| format!("宿主拷贝线程启动失败: {e}"))?;
+        self.host_copy = Some(htx);
+
         // 纯阻塞监听:零轮询。生命周期:
         // - Ready:正常 dispatch
         // - Close 命令 → Closing 态:此后一切命令结构化拒绝(ServerClosed),
@@ -806,6 +829,8 @@ impl GpuServer {
             // E1:事件句柄在流栅栏之后销毁(收摊唯一出口)
             ctx.destroy_events();
         }
+        // 先关宿主拷贝出口(队列里剩下的活仍会跑完),再关派发
+        drop(self.host_copy.take());
         drop(self.dispatch.take());
     }
 
@@ -1996,6 +2021,7 @@ impl GpuServer {
     fn handle_sync(&mut self, ack: Ack<Result<(), ModelError>>) {
         // 排空点:三条流全部 synchronize(阻塞 actor 至全部完成;语义栅栏)。
         // host 回调的 finish 由派发线程独立送达,与本栅栏互不依赖。
+        let t0 = std::time::Instant::now();
         let result = (|| {
             for sid in [STREAM_H2D, STREAM_COMPUTE, STREAM_COMPUTE_AUX, STREAM_D2H] {
                 self.ctx()
@@ -2005,6 +2031,15 @@ impl GpuServer {
             }
             Ok(())
         })();
+        // **诊断（2026-11-26）**：判定 `Command::Sync` 是否真的等到 GPU 工作完成。
+        // 若这里的耗时接近 0 而 host 侧随后仍读到半成品 ⇒ 同步没覆盖到真正的负载源。
+        if self.diag.srv_timing {
+            self.sink.logf(
+                owl_shared::log::LVL_INFO,
+                "sync-prof",
+                format_args!("Command::Sync 四流排干耗时={:?}", t0.elapsed()),
+            );
+        }
         ack.send(result);
     }
 

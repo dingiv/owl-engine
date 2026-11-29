@@ -293,6 +293,7 @@ pub const PROD_SPEC_DFLASH_2026_10_13: &[&str] = &[
     "owl_add_bf16",
     "owl_add_f16",
     "owl_argmax_f32idx_f16",
+    "owl_argmax_rows_f32idx_f16",
     "owl_argmax_validx_f16",
     "marlin_gemm_w4a8_awq",
     "owl_quant_int8_row_f16",
@@ -366,6 +367,7 @@ pub const PROD_GGUF4B_2026_10_19: &[&str] = &[
     "flashinfer_prefill_paged_f16",
     "owl_add_f16",
     "owl_argmax_f32idx_f16",
+    "owl_argmax_rows_f32idx_f16",
     "owl_fused_add_rmsnorm_f16",
     "owl_gdn_conv_fwd_f16",
     "owl_gdn_conv_upd_dual_f16",
@@ -424,6 +426,7 @@ pub const PROD_AWQ27B_2026_10_13: &[&str] = &[
     "owl_ct_repack_a8_u32",
     "owl_add_f16",
     "owl_argmax_f32idx_f16",
+    "owl_argmax_rows_f32idx_f16",
     // **装载域**(2026-10-16 补):checkpoint 的 `embed_tokens`/`lm_head` 是 BF16,
     // 引擎态是 F16 ⇒ 装载期走**复合命令**(`UploadAndLaunch`,段复合)里的
     // bf16→f16 铸边界。**本表重启时缺它**,而 `launch_time` 记账只覆盖
@@ -470,6 +473,7 @@ pub const PRODUCTION_UNION_2026_10_13: &[&str] = &[
     "owl_add_bf16",
     "owl_add_f16",
     "owl_argmax_f32idx_f16",
+    "owl_argmax_rows_f32idx_f16",
     "owl_argmax_validx_f16",
     "owl_cast_bf16_f16",
     "owl_cast_f16_bf16",
@@ -734,6 +738,7 @@ mod tests {
             "owl_xqa_decode",
             "owl_qknorm_rope_kv_insert_f16_fp8kv_knhd",
             "owl_argmax_f32idx_f16",
+            "owl_argmax_rows_f32idx_f16",
             "owl_silu_and_mul_bf16",
             "owl_naive_attn_nc_bf16_v2",
             "owl_embed_f16",
@@ -1142,11 +1147,33 @@ mod tests {
                 ],
             ),
             // FI plan 表同步(2026-11-01 收编成虚拟算子;槽 =
-            // [O out(1 元素哑输出), sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page])
+            // [O out(1 元素哑输出), sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page,
+            //  sz b, sz seq0..seq7])
+            // 2026-11-27 M2b 批化:`seq<i>` = `(页数 << 32) | 行数`,定长 8 槽。
             (
                 crate::family::flashinfer::PLAN_SYNC_FI,
-                &["out", "t", "ctx_total", "hq", "hkv", "hd", "page"],
-                &["F16x1", "U64", "U64", "U64", "U64", "U64", "U64"],
+                &[
+                    "out",
+                    "t",
+                    "ctx_total",
+                    "hq",
+                    "hkv",
+                    "hd",
+                    "page",
+                    "b",
+                    "seq0",
+                    "seq1",
+                    "seq2",
+                    "seq3",
+                    "seq4",
+                    "seq5",
+                    "seq6",
+                    "seq7",
+                ],
+                &[
+                    "F16x1", "U64", "U64", "U64", "U64", "U64", "U64", "U64", "U64", "U64", "U64",
+                    "U64", "U64", "U64", "U64", "U64",
+                ],
             ),
             (
                 crate::family::xqa::VERIFY_XQA,

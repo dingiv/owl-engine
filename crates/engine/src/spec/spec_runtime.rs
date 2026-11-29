@@ -188,6 +188,18 @@ pub(crate) struct SpecRuntime {
     /// spec 接受账(M2b 恒等门覆盖断言:三路 m 分布 + 账目闭合)
     pub stats: SpecStats,
     /// taps/memory 探针落盘一次性门(OWL_DFLASH_PROBE;AL=0 排查)
+    /// **批 verify 已被防呆门否决**（2026-11-25）：一旦实测两行组 taps 量级失衡，
+    /// 本进程内永久放弃双 turn 合批（调度门据此不再发 `BatchSpec`）。
+    /// 理由：缺陷是**结构性**的（第二行组残差污染），重试只会每轮多付一次 verify。
+    pub batch_verify_disabled: bool,
+    /// **批 verify 防呆门的节流计数**（2026-11-28）：门是 D2H 读 64×rows 个
+    /// float（0.28ms/轮）。缺陷是结构性的 ⇒ 首轮 + 每 4 轮抽检即可，无需每轮。
+    pub batch_gate_tick: u32,
+    /// **强制 eager fold**（fold 路径恒等门用；运行期可翻，便于单 boot A/B）。
+    pub force_eager_fold: bool,
+    /// **双 turn 合批 spec 是否可用**（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
+    /// 单 boot A/B 让门能在一个进程里跑「合批开/关」四臂，不必重编。
+    pub batch_spec_enabled: bool,
     pub mem_dumped: bool,
     /// concat 父块落盘一次性门(同上)
     pub mem_dumped2: bool,
@@ -289,6 +301,8 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) draft_kv_dt: owl_models::contract::Dtype,
     /// 草稿环窗口(0 = auto = 检查点 sliding_window)
     pub(crate) draft_window: usize,
+    /// 草稿环的一轮输出预留 token 数（`[spec] draft_ring_output_reserve`）
+    pub(crate) draft_ring_reserve: usize,
     /// MTP 草稿注意力窗口(tok;0 = 关)
     pub(crate) mtp_window: usize,
     /// MTP 草稿 KV 物理环(T5)
@@ -638,9 +652,11 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // 草稿器装载(C7;embed/lm_head 均共享 target)
     // 草稿 dtype:缺省 BF16(量化族/无草稿);DFlash2 分支按**检查点事实**改写
     // DFlash2 草稿池 ring(2026-10-22):检查点 config `sliding_window=2048`,
-    // NC 核只读最近 2048 行;池只留窗口+自块(页对齐)。MTP/线性档为 0。
-    let dflash_ring_cap =
-        owl_models::layers::dflash2::draft_ring_slots(inp.base_env.kv.page.max(1));
+    // NC 核只读最近 2048 行;池留窗口+自块+输出预留(页对齐)。MTP/线性档为 0。
+    let dflash_ring_cap = owl_models::layers::dflash2::draft_ring_slots_for(
+        inp.base_env.kv.page.max(1),
+        inp.draft_ring_reserve,
+    );
 
     let mut draft_dt = owl_models::contract::Dtype::BF16;
     // DFlash2 草稿事实(HF / GGUF 两源共同填写;单一事实源)
@@ -992,6 +1008,10 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         q_host: inp.q_host,
         q_dump: inp.q_dump,
         stats: SpecStats::default(),
+        batch_verify_disabled: false,
+        batch_gate_tick: 0,
+        force_eager_fold: false,
+        batch_spec_enabled: crate::state::M2_BATCH_VERIFY,
         mem_dumped: false,
         mem_dumped2: false,
         hid_dumped: false,

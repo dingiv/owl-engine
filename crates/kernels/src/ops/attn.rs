@@ -356,7 +356,6 @@ impl KernelSpec for Int8PrefillPagedF16Pv {
     };
 }
 
-
 /// **INT8 prefill attention 的 KV 分片**（Br=128 / 8 warp；T≤1024）。
 /// 输出 f32 partial `[nparts,T,Hq,D+2]`；`D+2` 末尾是 online-softmax 的 m/l。
 /// 大 q tile 把每层 KV 读量减半，KV 分片补足 SM 并行度。

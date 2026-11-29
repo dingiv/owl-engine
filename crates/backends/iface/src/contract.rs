@@ -453,16 +453,62 @@ pub enum UpStream {
 /// `o_indptr/merge_indptr` 不同步 ⇒ partial 行 stride 错;实测症状 = 输出
 /// 64 个空 token)。⇒ 引擎在每次图 launch **之前**显式请求一次刷新
 /// (同一 COMPUTE 流 ⇒ FIFO 有序)。
+///
+/// **批化(2026-11-27 M2b)**:`b > 1` 时 plan 覆盖 `b` 条序列,逐序列的
+/// `(q 行数, KV 页数)` 走 [`FiPlanSpec::seqs`]。FI 的核本来就收
+/// `qo_indptr[B+1]`/`kv_indptr[B+1]`/`batch_size`(见 `owl_fi_attention.cu`
+/// 的 `owl_fi_prefill_plan_impl`),窄的只是 owl 侧的这条消息。
 #[derive(Clone, Copy, Debug)]
 pub struct FiPlanSpec {
-    /// 本轮 q 行数(decode = 1;prefill 桶 = 桶 t)
+    /// 本轮 q 行数(**全部序列之和**;decode = 1;prefill 桶 = 桶 t)
     pub t: usize,
-    /// 本轮 KV 总长(plan 键的 ctx 维;**必须给真值**)
+    /// 本轮 KV 总长(plan 键的 ctx 维)。`b == 1` 时它是页数的唯一来源;
+    /// `b > 1` 时页数由 [`FiPlanSpec::seqs`] 权威给出,本字段只进键/日志。
     pub ctx_total: usize,
     pub hq: usize,
     pub hkv: usize,
     pub hd: usize,
     pub page: usize,
+    /// 序列数(≥ 1)
+    pub b: usize,
+    /// 逐序列 `(q 行数, KV 页数)`;下标 `< b` 有效,其余必须为 0
+    /// (不静默容忍脏尾 —— 发送侧负责清零,接收侧负责校验)。
+    pub seqs: [(u32, u32); FI_PLAN_MAX_BATCH],
+}
+
+/// FI plan 消息能表达的最大序列数(与 `[runtime] max_batch` 的装配门上界同值:
+/// `max_batch > 8` 在 boot 期响亮拒,见 `boot_knobs_check`)。
+pub const FI_PLAN_MAX_BATCH: usize = 8;
+
+impl FiPlanSpec {
+    /// 单序列规格(**唯一**的单序列构造口:页数 = `ceil(ctx/page)`,与
+    /// 引擎写进 `fi_indptr` 的口径逐字同源)。
+    pub fn single(
+        t: usize,
+        ctx_total: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        page: usize,
+    ) -> Self {
+        let mut seqs = [(0u32, 0u32); FI_PLAN_MAX_BATCH];
+        seqs[0] = (t as u32, ctx_total.div_ceil(page.max(1)).max(1) as u32);
+        Self {
+            t,
+            ctx_total,
+            hq,
+            hkv,
+            hd,
+            page,
+            b: 1,
+            seqs,
+        }
+    }
+
+    /// 有效序列切片(`&seqs[..b]`)
+    pub fn seq_slice(&self) -> &[(u32, u32)] {
+        &self.seqs[..self.b.min(FI_PLAN_MAX_BATCH)]
+    }
 }
 
 /// **分离式 swap 的回执句柄**(2026-10-27)。

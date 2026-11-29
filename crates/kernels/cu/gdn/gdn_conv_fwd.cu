@@ -66,7 +66,8 @@ __device__ __forceinline__ float gdn_hist(const __half *__restrict__ x,
 extern "C" __global__ void owl_gdn_conv_fwd_f16(
     const __half *__restrict__ x,            // [total_tokens, d]
     const __half *__restrict__ w,            // [d, 4]
-    float *__restrict__ conv_state,          // [max_slots, d, 3](in/out 恒 f32)
+    float *__restrict__ conv_state,          // [max_slots, d, 3](in 恒 f32)
+    float *__restrict__ conv_state_out,      // 同形;out == in ⇒ 原地（旧行为）
     const float *__restrict__ slots,         // [batch](f32 数值;负 = 全跳)
     const float *__restrict__ cu_seqlens,    // [batch + 1](f32 数值过线,契约 5)
     int batch, int d, int silu,
@@ -133,7 +134,7 @@ extern "C" __global__ void owl_gdn_conv_fwd_f16(
     // 只有 tile 0 写(它的 st_old 已读;同线程读写同 cell ⇒ 程序序足够)。
     // 对 seq_len < 3 该式自动退化为移位寄存器(旧版逐位同源)。
     if (blockIdx.y == 0 && st != nullptr) {
-        float *st_mut = conv_state + (size_t)st_base * 3;
+        float *st_mut = conv_state_out + (size_t)st_base * 3;
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
             const long long pos = end - 3 + i;

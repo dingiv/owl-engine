@@ -105,7 +105,13 @@ impl PoolFixedTerms {
         Self {
             gdn_grid: grid,
             gdn_snap: i.snap_device_slots.saturating_mul(row),
-            spec_snap: if i.spec_snapshot { row } else { 0 },
+            // spec 状态缓冲是**一整套 [gdn_slots, row]**（2026-11-27 verify-split；
+            // 旧形态按 max_batch 开 N 份单行，实际字节相同）。
+            spec_snap: if i.spec_snapshot {
+                row.saturating_mul(i.gdn_slots)
+            } else {
+                0
+            },
             replay_snap: if i.replay_snapshot { row } else { 0 },
             draft_ring: i.draft_ring_bytes,
         }
@@ -297,10 +303,11 @@ mod tests {
         });
         assert_eq!(t.gdn_grid, 120);
         assert_eq!(t.gdn_snap, 80);
-        assert_eq!(t.spec_snap, 40);
+        // spec 状态缓冲 = gdn_slots 行（每行 gdn_layers × gdn_slot_elems × 4B）
+        assert_eq!(t.spec_snap, 120);
         assert_eq!(t.replay_snap, 40);
         assert_eq!(t.draft_ring, 100);
-        assert_eq!(t.total(), 380);
+        assert_eq!(t.total(), 460);
         assert!(t.explain().contains("草稿ring"));
     }
 

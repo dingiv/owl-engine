@@ -63,6 +63,57 @@ pub(crate) struct SpecSnapBuf {
     pub(crate) bufs: Vec<BlockN>,
 }
 
+/// 分配一份 spec GDN 状态缓冲（层 × 4；单套多槽矩阵，`[gdn_slots, row]`）。
+async fn alloc_spec_snap<D: DeviceClient>(
+    face: &mut D,
+    dims: &ModelDims,
+    n_gdn: usize,
+    n_slots: usize,
+    tag: &str,
+) -> Result<SpecSnapBuf> {
+    // **矩阵化**（2026-11-27 verify-split）：每 (层,quad) 一条缓冲，长 = 行宽 ×
+    // `n_slots` ⇒ 与 GDN 主池同形（`slots` 可直接索引）。verify 图把它烘成
+    // GDN **出态**（读主池、写这里）⇒ 主池在 verify 后仍是 state@pos，
+    // fold 原地重放即可，免掉轮首 capture + 部分接受 restore 两次 D2D。
+    let n = n_slots.max(1);
+    let mut bufs = Vec::with_capacity(n_gdn * 4);
+    for li in 0..n_gdn {
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nk * dims.hk * 3,
+                &format!("{tag}.{li}.conv_q"),
+            )
+            .await?,
+        );
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nv * dims.hv * 3,
+                &format!("{tag}.{li}.conv_k"),
+            )
+            .await?,
+        );
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nv * dims.hv * 3,
+                &format!("{tag}.{li}.conv_v"),
+            )
+            .await?,
+        );
+        bufs.push(
+            zero_block(
+                face,
+                n * dims.nv * dims.hk * dims.hv,
+                &format!("{tag}.{li}.rec"),
+            )
+            .await?,
+        );
+    }
+    Ok(SpecSnapBuf { bufs })
+}
+
 pub(crate) struct GdnSnapPool {
     /// 逐 (层,quad) 的池矩阵(与 `gdns` 同序同构)。
     bufs: Vec<BlockN>,
@@ -210,6 +261,10 @@ pub(crate) struct PoolPlan {
     /// **草稿池几何**(层数, hkv, hd;**分片后**;P2.1-b)。`None` = 非 DFlash2 档
     /// ⇒ 池不分配;`Some` ⇒ 用它替掉写死的 `DRAFT_POOL`(双 rank 下 hkv 减半)
     pub draft_geom: Option<(usize, usize, usize)>,
+    /// **DFlash2 草稿 ring 的一轮输出预留 token 数**
+    /// （`[spec] draft_ring_output_reserve`）。只参与 ring 固定项与 `ring_cap`；
+    /// 0 = 只留窗口 + 自块。
+    pub draft_ring_reserve: usize,
     /// 草稿 dtype(与 `spec_runtime::draft_dt` 同源:恒 BF16 —— 单源
     /// `qwen35::draft_exec_dt`)
     pub draft_dt: Dtype,
@@ -289,14 +344,46 @@ impl StatePool {
         ctx_total: usize,
     ) -> owl_iface::contract::FiPlanSpec {
         let d = self.geom.dims;
-        owl_iface::contract::FiPlanSpec {
-            t,
-            ctx_total,
+        owl_iface::contract::FiPlanSpec::single(t, ctx_total, d.hq, d.hkv, d.hd, self.geom.page)
+    }
+
+    /// **批化 FI plan 规格**(M2b):`seqs` 逐序列 `(q 行数, KV token 数)`。
+    ///
+    /// 页数 = `ceil(tokens/page)` —— 与引擎写进 `fi_indptr` 的口径同源
+    /// (单源:本函数);`t` / `ctx_total` 进键、日志(后者取最大值:批轮
+    /// 没有单一 ctx)。
+    pub(crate) fn fi_plan_spec_batch(
+        &self,
+        seqs: &[(usize, usize)],
+    ) -> Result<owl_iface::contract::FiPlanSpec> {
+        let d = self.geom.dims;
+        let page = self.geom.page.max(1);
+        if seqs.is_empty() || seqs.len() > owl_iface::contract::FI_PLAN_MAX_BATCH {
+            return Err(owl_iface::contract::ModelError::Msg(format!(
+                "批 FI plan 序列数 {} 非法(1..={})",
+                seqs.len(),
+                owl_iface::contract::FI_PLAN_MAX_BATCH
+            )));
+        }
+        let mut out = [(0u32, 0u32); owl_iface::contract::FI_PLAN_MAX_BATCH];
+        for (i, &(rows, ctx)) in seqs.iter().enumerate() {
+            if rows == 0 || ctx == 0 {
+                return Err(owl_iface::contract::ModelError::Msg(format!(
+                    "批 FI plan 第 {i} 序列的 rows/ctx 为 0(rows={rows} ctx={ctx})"
+                )));
+            }
+            out[i] = (rows as u32, ctx.div_ceil(page).max(1) as u32);
+        }
+        Ok(owl_iface::contract::FiPlanSpec {
+            t: seqs.iter().map(|&(r, _)| r).sum(),
+            ctx_total: seqs.iter().map(|&(_, c)| c).max().unwrap_or(0),
             hq: d.hq,
             hkv: d.hkv,
             hd: d.hd,
             page: self.geom.page,
-        }
+            b: seqs.len(),
+            seqs: out,
+        })
     }
 
     /// FI 表四件写入(见 [`KvBank::write_fi_tables`])。
@@ -373,6 +460,9 @@ pub(crate) struct KvBank {
     verify_attn_v2: Option<owl_models::module::AttnV2Scratch>,
     /// **批 decode v2 scratch**(B5.1;seqs=max_batch)
     batch_attn_v2: Option<owl_models::module::AttnV2Scratch>,
+    /// **多路 spec verify v2 scratch**(M2;seqs=max_batch*(depth+1)，各宽取
+    /// `prefix(rows)` 视图 ⇒ 一份分配服务全部批宽)
+    batch_verify_attn_v2: Option<owl_models::module::AttnV2Scratch>,
     /// **INT8 prefill split-KV scratch**（T≤1024；每层串行复用）
     prefill_split: Option<owl_models::module::PrefillSplitScratch>,
     /// XQA 资源面(verify 与裸 decode **共用**)
@@ -562,6 +652,12 @@ pub(crate) struct GdnBank {
 /// **草稿 / 投机户**:MTP、DFlash2 与 spec 回滚缓冲(与主池互斥/伴随 spec 模式)。
 pub(crate) struct DraftBank {
     /// spec 快照(E5-M2:投机轮回滚缓冲;`OWL_SPEC_DEPTH>0` 时分配)
+    /// **spec 状态缓冲（单套多槽矩阵，2026-11-27 verify-split）**：
+    /// 每 (层,quad) 一条 `[gdn_slots, row]`，index = `gdn_slot`。
+    ///
+    /// - verify 图把它烘成 **GDN 出态**（读主池、写这里）⇒ 主池保持 state@pos；
+    /// - eager verify / scalar 回退时它也当**回滚快照**（capture/restore）。
+    /// 旧形态是 per-slot 的 `Vec<SpecSnapBuf>`（每槽一份单行），总字节相同。
     spec_snap: Option<SpecSnapBuf>,
     /// **最终 query replay** 的 GDN 回滚缓冲(`[kvmem].query_replay`)。
     replay_snap: Option<SpecSnapBuf>,
@@ -569,8 +665,10 @@ pub(crate) struct DraftBank {
     mtp_kvs: Option<KvBlocks>,
     /// MTP 池物理页数(ring = 固定容量;线性 = `geom.nb`)
     mtp_pages: usize,
-    /// DFlash2 草稿 KV 池(E5-DF2;独立页池,5 层草稿几何 8/128)
-    dflash_kvs: Option<Vec<KvBlocks>>,
+    /// DFlash2 草稿 KV 池(E5-DF2;独立页池,5 层草稿几何 8/128)。
+    /// 第一维 = 草稿 ring（并发会话），第二维 = 层。**每 ring 独立块**，
+    /// 不让同一物理块靠 slice offset 分区 —— eager/graph 两条路都直取本 ring 叶。
+    dflash_kvs: Option<Vec<Vec<KvBlocks>>>,
     /// MTP 链持久块表槽(E5-M5 propose 图烘焙;[1, nb] f32)
     bt_mtp: Option<Bytes>,
     /// 草稿池是否 fp8 承载(B6:U32 扁平字节账;叶子注解随此)
@@ -578,14 +676,17 @@ pub(crate) struct DraftBank {
     /// 草稿池 elem dtype(非 fp8 时;随检查点事实:量化族 BF16 / 未量化族 F16)
     dt: Dtype,
     /// **DFlash2 ring 槽数**(每会话;0 = 线性全池;>0 = 逻辑位 `% ring_slots`)。
-    /// 草稿 config 的 sliding_window=2048 + 自块 8 ⇒ 2080(页对齐)。
+    /// 草稿 config 的 sliding_window=2048 + 自块 16 + 输出预留 2048 ⇒ 4128(页对齐)。
     ring_slots: usize,
     /// **DFlash2 ring 份数**（= 活跃 turn 上限；每会话一份，禁止跨会话共享）。
-    ///
-    /// 草稿 KV 按 token 的**绝对位置**取模；两个会话共享一个 ring 时，
-    /// 同位置的窗口行会互相覆盖（100k vs 100k 的会话几乎全撞）。份数由
-    /// `PoolPlan::pool_sessions`（= `max_batch`）决定，物理池 = ring × 份数。
+    /// 由 `PoolPlan::pool_sessions`（= `max_batch`）决定；实际块存于
+    /// `dflash_kvs[0..rings][layer]`。
     rings: usize,
+    /// **草稿池几何**（(层数, hkv, hd)，**分片后**）—— 池分配与叶子注解的
+    /// 唯一真源。2026-11-27 之前叶子注解写死 `(8,128)`，而本档分片后 hkv=4
+    /// ⇒ 注解元素数是真块的 2 倍（任何按形状 `dtoh`/`slice_view` 的消费方会
+    /// 越界读）。现在两处同源。
+    geom: DraftPoolGeom,
 }
 
 /// GDN 序列表持久槽(P-6b;见 [`StatePool::gdn_tables`])
@@ -620,6 +721,10 @@ pub(crate) struct FiTableBlocks {
 // `(400<<20)`——图 slab 随图族/臂换代变大时**静默失真** ⇒ 池上限偏大 ⇒
 // 请求级 OOM(20G 档生产 OOM 正是这类形状)。故:①每项具名;②每项在 boot
 // 日志**逐项打印**(可与实测对账);③能用实测的项一律带实测来源(禁裸常数)。
+
+/// **M2 多路 batch verify 开关**（默认开 = 分支缺省档；`false` 需重编）。
+/// 图/scratch/快照三件都由此门控，避免关档时为批族预留显存。
+pub(crate) const M2_BATCH_VERIFY: bool = true;
 
 /// DFlash2 草稿池几何(**state.rs 内单源**;数值来源 = z-lab 检查点家族定形
 /// = 5 层 × 8 KV 头 × hd128)。预算项与分配项都必须从这里派生 ——
@@ -862,7 +967,7 @@ impl StatePool {
             .sum()
     }
 
-    /// **投机回滚专用快照字节**(独立于前缀快照池)。
+    /// **投机回滚专用快照字节**(独立于前缀快照池)。按槽位求和。
     pub(crate) fn spec_snapshot_bytes(&self) -> usize {
         self.draft
             .spec_snap
@@ -968,7 +1073,7 @@ impl StatePool {
             .draft
             .dflash_kvs
             .as_ref()
-            .map(|ks| ks.iter().map(kv_bytes).sum())
+            .map(|rings| rings.iter().flatten().map(kv_bytes).sum())
             .unwrap_or(0);
         mtp + df
     }
@@ -1081,17 +1186,20 @@ impl StatePool {
         (fp + 8) as f32
     }
 
-    /// **每会话的 DFlash2 草稿池视图**（`ring` = 活跃 turn 的 GDN 行号）。
+    /// **每会话的 DFlash2 草稿池叶**（`ring` = 活跃 turn 的 GDN 行号）。
     ///
-    /// 物理池 = `rings × ring_nb` 页；这里按 `ring` 切一段**连续视图**，
-    /// 内核仍按 `p % ring_slots` 映射（ring_cap = 每份槽数）。视图隔离后
-    /// 两个会话的同位置窗口行不再互相覆盖。
+    /// 每 ring 是**独立分配的块**（不是同一大块的 slice 视图）⇒ 内核拿到的
+    /// 就是本 ring 的块首指针，eager 与图捕获路径不存在 offset 丢失面。
+    /// 内核仍按 `p % ring_slots` 映射槽（ring_cap = 每份槽数）。
     pub(crate) fn dflash_kv_leaves(&self, ring: usize) -> Option<Vec<(TensorOps, TensorOps)>> {
-        let ks = self.draft.dflash_kvs.as_ref()?;
         if ring >= self.draft.rings.max(1) {
             return None;
         }
-        let (dkv, dhd) = (8usize, 128usize);
+        let rings = self.draft.dflash_kvs.as_ref()?;
+        let ks = rings.get(ring)?;
+        // 几何**单源** = 池自己存的那份（`plan.draft_geom`，分片后的 (l,hkv,hd)）；
+        // 写死过 (8,128) ⇒ 分片档（hkv=4）注解元素数是真块的 2 倍（2026-11-27 修）。
+        let (dkv, dhd) = (self.draft.geom.hkv, self.draft.geom.hd);
         let page = self.geom.page.max(1);
         // ring_slots = 0 = 线性全池（非生产档）；此时视图 = 整池。
         let ring_nb = if self.draft.ring_slots > 0 {
@@ -1102,41 +1210,31 @@ impl StatePool {
         let per_ring = ring_nb * dkv * dhd * page;
         // B6:fp8 草稿池 = U32 扁平字节账(主池同款)
         if self.draft.fp8 {
-            let off = ring * (per_ring / 4);
             let shape = vec![per_ring / 4];
             return Some(
                 ks.iter()
                     .map(|kb| {
                         (
-                            block_leaf_dt(&kb.k_cache.0, shape.clone(), Dtype::U32)
-                                .slice_view(off, shape.clone()),
-                            block_leaf_dt(&kb.v_cache.0, shape.clone(), Dtype::U32)
-                                .slice_view(off, shape.clone()),
+                            block_leaf_dt(&kb.k_cache.0, shape.clone(), Dtype::U32),
+                            block_leaf_dt(&kb.v_cache.0, shape.clone(), Dtype::U32),
                         )
                     })
                     .collect(),
             );
         }
-        let off = ring * per_ring;
         Some(
             ks.iter()
                 .map(|kb| {
                     (
                         // 草稿池是 **BF16 分配**(见 StatePool::alloc 的 dflash_kvs 段:
                         // "草稿路径 BF16 全程,独立于目标池 dims.dtype")⇒ 叶子注解也必须
-                        // 是 BF16。旧实现传 `self.geom.dims.dtype`(目标池 F16)= 注解撒谎,
-                        // 被 L3 事实面当场抳住(2026-10-15)。
+                        // 是 BF16。
                         block_leaf_dt(
                             &kb.k_cache.0,
                             vec![ring_nb, dkv, dhd / self.geom.x, page, self.geom.x],
                             self.draft.dt,
-                        )
-                        .slice_view(
-                            off,
-                            vec![ring_nb, dkv, dhd / self.geom.x, page, self.geom.x],
                         ),
-                        block_leaf_dt(&kb.v_cache.0, vec![ring_nb, dkv, dhd, page], self.draft.dt)
-                            .slice_view(off, vec![ring_nb, dkv, dhd, page]),
+                        block_leaf_dt(&kb.v_cache.0, vec![ring_nb, dkv, dhd, page], self.draft.dt),
                     )
                 })
                 .collect(),
@@ -1182,6 +1280,23 @@ impl StatePool {
     /// 批 decode v2 scratch(seqs=max_batch;None = 串行档)
     pub(crate) fn batch_attn_v2_scratch(&self) -> Option<owl_models::module::AttnV2Scratch> {
         self.kv.batch_attn_v2.clone()
+    }
+
+    /// 多路 spec verify v2 scratch(seqs=max_batch*(depth+1);None = 不支持批 verify)
+    pub(crate) fn batch_verify_attn_v2_scratch(&self) -> Option<owl_models::module::AttnV2Scratch> {
+        self.kv.batch_verify_attn_v2.clone()
+    }
+
+    /// **按行数取批 verify 注意力 scratch**（多路批宽共用一份最大分配）。
+    ///
+    /// 模型侧防误配门是 `scratch.seqs == tokens`（精确相等），而各宽图的
+    /// tokens 不同 ⇒ 必须取**前缀视图**（同一底层块、零拷贝），不能把最大
+    /// scratch 原样递进去。
+    pub(crate) fn batch_verify_attn_v2_for(
+        &self,
+        seqs: usize,
+    ) -> Option<owl_models::module::AttnV2Scratch> {
+        self.kv.batch_verify_attn_v2.as_ref()?.prefix(seqs)
     }
 
     /// 批 decode 页表叶子([max_batch, nb] —— seqs 维必须与 scratch 同源)
@@ -1460,6 +1575,31 @@ impl StatePool {
             .collect()
     }
 
+    /// **spec 状态缓冲的 GDN 叶组**（2026-11-27 verify-split）：与
+    /// [`Self::gdn_caches`] 同形（`[gdn_slots, ...]`），但指向 spec 缓冲。
+    /// verify 图把它烘成 **GDN 出态**（读主池、写缓冲）⇒ 主池在 verify 后仍是
+    /// state@pos，fold 原地重放；回卷路径的 capture+restore 两次 D2D 归零。
+    pub(crate) fn spec_shadow_caches(&self) -> Option<Vec<GdnLeaf>> {
+        let s = self.draft.spec_snap.as_ref()?;
+        let d = &self.geom.dims;
+        let n = self.geom.gdn_slots;
+        let mut out = Vec::with_capacity(self.gdn.gdns.len());
+        for li in 0..self.gdn.gdns.len() {
+            out.push(GdnLeaf {
+                conv_q: block_leaf(&s.bufs[li * 4].0, vec![n, d.nk * d.hk, 3]),
+                conv_k: block_leaf(&s.bufs[li * 4 + 1].0, vec![n, d.nv * d.hv, 3]),
+                conv_v: block_leaf(&s.bufs[li * 4 + 2].0, vec![n, d.nv * d.hv, 3]),
+                rec: block_leaf(&s.bufs[li * 4 + 3].0, vec![n, d.nv, d.hk, d.hv]),
+            });
+        }
+        Some(out)
+    }
+
+    /// spec 状态缓冲是否在场（verify-split 的装配门）。
+    pub(crate) fn has_spec_shadow(&self) -> bool {
+        self.draft.spec_snap.is_some()
+    }
+
     /// 逐层 KV cache K 的**块句柄**(门/诊断:按槽偏移 D2H 读 K 字节)。
     /// 生产路径不读,只服务于机械门与取证工具。
     #[allow(dead_code)]
@@ -1626,6 +1766,42 @@ impl StatePool {
             }
         }
         face.sync().await?;
+        Ok(())
+    }
+
+    /// **清零本 ring 的 DFlash2 草稿 KV 池**（2026-11-27 §10.5 定谳的修法）。
+    ///
+    /// 草稿 KV **不随前缀缓存**：前缀命中的 turn 只 prefill `[cached, prompt)`，
+    /// `[0, cached)` 的草稿行**永远没有 encode**。而这些行会被 propose 的
+    /// 滑动窗口读到 ⇒ 读到本 ring 上一轮（或池初值）的脏页。实测：脏页里
+    /// 有一批非有限值 ⇒ 草稿 logits 行全非有限 ⇒ topk 只出哨兵索引
+    /// `vocab`(=248320) ⇒ 草稿恒 248320 ⇒ `AL=1.00` ⇒ 降级裸 decode
+    /// （前缀缓存档双流后起那一路 167 t/s 的病根）。
+    ///
+    /// 语义选择 = **清零**（不是恢复）：命中前缀的草稿 KV 结构上不可得
+    /// （要它就得重算整段 target 前向）。清零后草稿看到的是「那里没有信息」
+    /// 而不是 NaN；长上下文档这些零行落在 2048 滑动窗口之外，零损。
+    ///
+    /// 成本 = 整个 ring 的 K/V（10 块 × 2.1 MiB ≈ 21 MiB memset ≈ 20 µs）。
+    pub(crate) async fn zero_draft_ring<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        ring: usize,
+    ) -> Result<()> {
+        let Some(rings) = self.draft.dflash_kvs.as_ref() else {
+            return Ok(());
+        };
+        let Some(ks) = rings.get(ring) else {
+            return Ok(());
+        };
+        for kb in ks {
+            for b in [&kb.k_cache.0, &kb.v_cache.0] {
+                // 字节数取**块自己的事实账**（`len` 元素 × dtype）——
+                // 不能用 `dflash_kv_leaves` 的注解形状（那里 dkv 写死 8，
+                // 本档分片后 hkv=4 ⇒ 注解元素数比真块大一倍）。
+                face.memset_zero(b, b.len * b.dtype.size_bytes()).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1809,10 +1985,17 @@ impl StatePool {
         gdn_slot: usize,
     ) -> Result<()> {
         let n = self.gdn.gdns.len();
-        let snap =
-            self.draft.spec_snap.as_mut().ok_or_else(|| {
-                ModelError::Msg("spec 快照缓冲未分配(OWL_SPEC_DEPTH 未开)".into())
-            })?;
+        let snap = self
+            .draft
+            .spec_snap
+            .as_mut()
+            .ok_or_else(|| ModelError::Msg("spec 状态缓冲未分配（spec 未开？）".into()))?;
+        if gdn_slot >= self.geom.gdn_slots {
+            return Err(ModelError::Msg(format!(
+                "spec 快照槽 {gdn_slot} 越界（gdn_slots={}）",
+                self.geom.gdn_slots
+            )));
+        }
         // E5-M4:批量通道(192 次 actor 往返 → 1;单 ack 保序)
         let t_build = std::time::Instant::now();
         let mut copies: Vec<(owl_iface::Bytes, usize, owl_iface::Bytes, usize, usize)> =
@@ -1831,7 +2014,7 @@ impl StatePool {
                     (*src).clone(),
                     gdn_slot * row * 4,
                     dst.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     row * 4,
                 ));
             }
@@ -1855,7 +2038,13 @@ impl StatePool {
             .draft
             .spec_snap
             .as_ref()
-            .ok_or_else(|| ModelError::Msg("spec 快照缓冲未分配".into()))?;
+            .ok_or_else(|| ModelError::Msg("spec 状态缓冲未分配（spec 未开？）".into()))?;
+        if gdn_slot >= self.geom.gdn_slots {
+            return Err(ModelError::Msg(format!(
+                "spec 快照槽 {gdn_slot} 越界（gdn_slots={}）",
+                self.geom.gdn_slots
+            )));
+        }
         // E5-M4:批量通道(同 capture)
         let mut copies: Vec<(owl_iface::Bytes, usize, owl_iface::Bytes, usize, usize)> =
             Vec::with_capacity(n * 4);
@@ -1871,7 +2060,7 @@ impl StatePool {
                 let src = &snap.bufs[li * 4 + j];
                 copies.push((
                     src.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     (*dst).clone(),
                     gdn_slot * row * 4,
                     row * 4,
@@ -1911,7 +2100,7 @@ impl StatePool {
                     (*src).clone(),
                     gdn_slot * row * 4,
                     dst.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     row * 4,
                 ));
             }
@@ -1944,7 +2133,7 @@ impl StatePool {
                 let src = &snap.bufs[li * 4 + j];
                 copies.push((
                     src.0.clone(),
-                    0usize,
+                    gdn_slot * row * 4,
                     (*dst).clone(),
                     gdn_slot * row * 4,
                     row * 4,
@@ -2120,8 +2309,10 @@ impl<'a> AllocCtx<'a> {
                 .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
                 .unwrap_or(DRAFT_POOL);
             // 每会话一份 ring（并发档 = max_batch 份）。
-            owl_models::layers::dflash2::draft_ring_slots(page_for_draft)
-                * geom.per_tok_bytes(plan.draft_kv.size_bytes())
+            owl_models::layers::dflash2::draft_ring_slots_for(
+                page_for_draft,
+                plan.draft_ring_reserve,
+            ) * geom.per_tok_bytes(plan.draft_kv.size_bytes())
                 * plan.pool_sessions.max(1)
         } else {
             0
@@ -2379,7 +2570,7 @@ impl KvBank {
     async fn alloc<D: DeviceClient>(face: &mut D, ctx: &AllocCtx<'_>) -> Result<Self> {
         let kvs = Self::alloc_pages(face, ctx).await?;
         let (bt, bt_view, gdn_tables, fi_tables) = Self::alloc_tables(face, ctx).await?;
-        let (attn_v2, verify_attn_v2, batch_attn_v2, bt_batch) =
+        let (attn_v2, verify_attn_v2, batch_attn_v2, batch_verify_attn_v2, bt_batch) =
             Self::alloc_scratch(face, ctx).await?;
         let prefill_split = Self::alloc_prefill_split(face, ctx).await?;
         let xqa = Self::alloc_xqa(face, ctx).await?;
@@ -2391,6 +2582,7 @@ impl KvBank {
             attn_v2,
             verify_attn_v2,
             batch_attn_v2,
+            batch_verify_attn_v2,
             prefill_split,
             xqa,
             gdn_tables,
@@ -2506,11 +2698,12 @@ impl KvBank {
         Ok((bt, bt_view, gdn_tables, fi_tables))
     }
 
-    /// attention scratch 四件(decode / verify / 合批 v2 + 合批块表)。
+    /// attention scratch 五件(decode / verify / 合批 v2 / 批 verify + 合批块表)。
     async fn alloc_scratch<D: DeviceClient>(
         face: &mut D,
         ctx: &AllocCtx<'_>,
     ) -> Result<(
+        Option<owl_models::module::AttnV2Scratch>,
         Option<owl_models::module::AttnV2Scratch>,
         Option<owl_models::module::AttnV2Scratch>,
         Option<owl_models::module::AttnV2Scratch>,
@@ -2563,6 +2756,25 @@ impl KvBank {
         } else {
             None
         };
+        // 多路 spec verify：每 turn depth+1 行，最多 max_batch 份伪序列
+        // （按**最宽**图分配；各宽图共用同一 scratch，行数更小自然装得下）。
+        let batch_verify_attn_v2 =
+            if M2_BATCH_VERIFY && paged && max_batch > 1 && plan.spec_depth > 0 {
+                Some(
+                    Self::alloc_attn_v2(
+                        face,
+                        dims,
+                        vparts,
+                        max_batch * (plan.spec_depth + 1),
+                        "bvattn2",
+                        vdt,
+                        vstride,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
         // 批页表块([max_batch, nb] f32;内容 = 各会话链,每步重写)
         let bt_batch = if paged && max_batch > 1 {
             Some(
@@ -2576,7 +2788,13 @@ impl KvBank {
             None
         };
 
-        Ok((attn_v2, verify_attn_v2, batch_attn_v2, bt_batch))
+        Ok((
+            attn_v2,
+            verify_attn_v2,
+            batch_attn_v2,
+            batch_verify_attn_v2,
+            bt_batch,
+        ))
     }
 
     /// **prefill split-KV scratch**：INT8 档固定 8 片 × 1024 行 × Hq × (D+2)。
@@ -2792,9 +3010,9 @@ impl DraftBank {
         // dims.dtype —— 同 2B/elem,几何 page/x 不变)
         // **DFlash2 ring**(2026-10-22):草稿 NC 核只读最近 2048 行(自块恒全可见),
         // 池按 max_context_length 全长分配 = 10240B/token(184k 白吃 1.8GiB)。ring 只留
-        // 窗口+自块(页对齐;32 页宽 ⇒ 2080 slots = 65 页)。
+        // 窗口+自块+输出预留(页对齐;预留由 `[spec] draft_ring_output_reserve` 定)。
         let ring_slots = if dflash && paged {
-            owl_models::layers::dflash2::draft_ring_slots(page)
+            owl_models::layers::dflash2::draft_ring_slots_for(page, ctx.plan.draft_ring_reserve)
         } else {
             0
         };
@@ -2809,37 +3027,44 @@ impl DraftBank {
         } else {
             0
         };
+        // **草稿几何单源**（分片后的 (层数,hkv,hd)）：池分配、叶子注解、预算
+        // 三处都读这一份。非 DFlash2 档没有草稿池（`dflash_kvs=None` ⇒
+        // `dflash_kv_leaves` 直接 None），这里的值不参与任何寻址。
+        let draft_geom = plan
+            .draft_geom
+            .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
+            .unwrap_or(DRAFT_POOL);
         let dflash_kvs = if dflash && paged {
-            // 几何单源 = [`DRAFT_POOL`](原此处另写 `(8,128,5)`,与预算项两处各一遍)
-            let geom = plan
-                .draft_geom
-                .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
-                .unwrap_or(DRAFT_POOL);
+            let geom = draft_geom;
             let dlayers = geom.layers;
             // B6 偷显存:草稿池 e4m3(OWL_DFLASH_KV_FP8;1B/elem,U32 字节承载)
             // 分配项与预算项共用 `KvQuant::size_bytes` + 几何单源 ⇒ 两处不会再漂
             let df_bytes_elem = plan.draft_kv.size_bytes();
-            let df_elems = geom
-                .layer_elems(ring_nb, page)
-                .checked_mul(rings.max(1))
-                .expect("DFlash ring 元素数溢出");
+            // **每 ring 一份独立块**：元素数只含本 ring（不再乘 rings 后切视图）。
+            let per_ring_elems = geom.layer_elems(ring_nb, page);
             let (df_elems, df_dt) = if df_bytes_elem == 1 {
-                (df_elems / 4, Dtype::U32)
+                (per_ring_elems / 4, Dtype::U32)
             } else {
                 // 池 dtype **随草稿检查点事实**(2026-10-19):量化族 = BF16(旧行为逐字节不变);
                 // 未量化族(z-lab)= F16 —— 普通路只有 F16 算子变体(`vllm_reshape_and_cache_f16`
                 // 的 key_cache 就要求 F16),池按 BF16 分配会在装配门响亮拒。
-                (df_elems, plan.draft_dt)
+                (per_ring_elems, plan.draft_dt)
             };
-            let mut ks = Vec::with_capacity(dlayers);
-            for l in 0..dlayers {
-                ks.push(KvBlocks {
-                    k_cache: zero_block_dt(face, df_elems, df_dt, &format!("dfk.k.{l}")).await?,
-                    v_cache: zero_block_dt(face, df_elems, df_dt, &format!("dfk.v.{l}")).await?,
-                    int8: None,
-                });
+            let mut all = Vec::with_capacity(rings.max(1));
+            for ring in 0..rings.max(1) {
+                let mut ks = Vec::with_capacity(dlayers);
+                for l in 0..dlayers {
+                    ks.push(KvBlocks {
+                        k_cache: zero_block_dt(face, df_elems, df_dt, &format!("dfk.k.{ring}.{l}"))
+                            .await?,
+                        v_cache: zero_block_dt(face, df_elems, df_dt, &format!("dfk.v.{ring}.{l}"))
+                            .await?,
+                        int8: None,
+                    });
+                }
+                all.push(ks);
             }
-            Some(ks)
+            Some(all)
         } else {
             None
         };
@@ -2849,20 +3074,16 @@ impl DraftBank {
         } else {
             None
         };
-        // spec 快照(E5-M2):专用缓冲(独立于 E2c 前缀快照池,免 LRU 逐出)
+        // spec 状态缓冲(E5-M2 槽位化 / 2026-11-27 verify-split)：
+        // 槽位数 = **GDN 行容量**（`gdn_slots` = 并发上限）—— 与
+        // `spec_shadow_caches()` 的 `[gdn_slots, ...]` 形状同源；verify 图直接用
+        // `gdn_slot` 行号寻址。旧形态按 `max_batch` 开 N 份单行缓冲。
+        let n_slots = ctx.geom.gdn_slots.max(1);
         let spec_snap = if spec && paged {
-            let mut bufs = Vec::new();
-            for _ in 0..n_gdn {
-                bufs.push(zero_block(face, dims.nk * dims.hk * 3, "gdn.ring.conv_q").await?);
-                bufs.push(zero_block(face, dims.nv * dims.hv * 3, "gdn.ring.conv_k").await?);
-                bufs.push(zero_block(face, dims.nv * dims.hv * 3, "gdn.ring.conv_v").await?);
-                bufs.push(zero_block(face, dims.nv * dims.hk * dims.hv, "gdn.ring.rec").await?);
-            }
-            Some(SpecSnapBuf { bufs })
+            Some(alloc_spec_snap(face, &dims, n_gdn, n_slots, "spec").await?)
         } else {
             None
         };
-        // 最终 query replay 的 GDN 回滚缓冲(当前仅 spec off 档启用)
         let replay_snap = if plan.query_replay && paged {
             let mut bufs = Vec::new();
             for _ in 0..n_gdn {
@@ -2886,6 +3107,7 @@ impl DraftBank {
             dt: plan.draft_dt,
             ring_slots,
             rings,
+            geom: draft_geom,
         })
     }
 
@@ -3086,10 +3308,19 @@ mod vram_budget_tests {
             per_tok_terms(&d, 16, 1, None, None, Some(2)).mtp_chain,
             4 * d.hkv * d.hd
         );
-        // ring 固定项(TP2 分片后 hkv=4):2080 slots(65 页 × 32)× 10240B/token = 20.3MiB
-        let ring = owl_models::layers::dflash2::draft_ring_slots(32)
-            * DraftPoolGeom::from_geom(5, 4, 128).per_tok_bytes(2);
-        assert_eq!(ring, 2080 * 10240);
+        // ring 固定项(TP2 分片后 hkv=4):4128 slots(129 页 × 32)× 10240B/token = 40.3MiB
+        let slots = owl_models::layers::dflash2::draft_ring_slots(32);
+        assert_eq!(
+            slots, 4128,
+            "窗口 2048 + 自块 16 + 默认输出预留 2048，按 32 页对齐"
+        );
+        let ring = slots * DraftPoolGeom::from_geom(5, 4, 128).per_tok_bytes(2);
+        assert_eq!(ring, 4128 * 10240);
+        // 显式预留覆盖整档 max_generation_length(32768) 时按页对齐到 34848 slots。
+        assert_eq!(
+            owl_models::layers::dflash2::draft_ring_slots_for(32, 32768),
+            34848
+        );
     }
 
     /// **自动池并发感知**（2026-11-15）：单会话 = 旧行为；并发 = 用满
@@ -3131,8 +3362,8 @@ mod vram_budget_tests {
         assert_eq!(f.gdn_grid, 155_713_536);
         assert_eq!(f.gdn_snap, 155_713_536);
         assert_eq!(f.total(), 311_427_072, "只剩两行 GDN 真实分配");
-        // DFlash2 ring:固定项计入 total;2080 slots(65 页)×10240B/token
-        let ring = 2080 * 10240;
+        // DFlash2 ring:固定项计入 total;4128 slots(129 页)×10240B/token
+        let ring = 4128 * 10240;
         let fr = fixed_terms(48, 1, gdn_slot_elems(&dims_27b()), 1, ring, false, false);
         assert_eq!(fr.draft_ring, ring);
         assert_eq!(fr.total(), f.total() + ring);

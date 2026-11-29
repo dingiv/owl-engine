@@ -246,6 +246,10 @@ pub enum SemanticKernel {
     Argmax,
     /// 设备侧 argmax 的 (max 值, 索引) 双输出(分布式 argmax;2026-10-26)
     ArgmaxVal,
+    /// **逐行** argmax(2026-11-26;rows 行进 grid.y ⇒ rows 发压成 1 发)
+    ArgmaxRows,
+    /// **逐行** (max 值, 索引)(2026-11-27;输出 [rows,2];M2 批 verify 的 tokv)
+    ArgmaxValRows,
     /// 逐行 top-16(值半区 + 索引半区双 f32;aux = [rows])
     Topk16,
     /// 逐行 top-16 split-K 段一(2026-10-14 D2;aux = [rows, nparts];
@@ -452,6 +456,8 @@ impl SemanticKernel {
             SemanticKernel::CastBf16F16 => "elems.cast_bf16_f16",
             SemanticKernel::Argmax => "ops.argmax",
             SemanticKernel::ArgmaxVal => "ops.argmax_val",
+            SemanticKernel::ArgmaxRows => "ops.argmax_rows",
+            SemanticKernel::ArgmaxValRows => "ops.argmax_val_rows",
             SemanticKernel::Topk16 => "ops.topk16",
             SemanticKernel::Topk16Split => "ops.topk16_split",
             SemanticKernel::Topk16Merge => "ops.topk16_merge",
@@ -956,6 +962,49 @@ pub fn argmax_validx(
         .arg_i32(n as i32)
         .arg_i32(offset as i32)
         .with_shape(Dtype::F32, vec![2])
+}
+
+/// **逐行 (max 值, 索引)**（2026-11-27）：一次发射算完 `rows` 行，输出
+/// `[rows,2]`（值在前）。语义与逐行各调一次 [`argmax_validx`] 逐位相同；
+/// 用于 M2 批 verify 的 `tokv`（rows = W·(depth+1) 可 > 16，旧 `Concat`
+/// 只有 16 个输入槽）。
+pub fn argmax_validx_rows(
+    x: &crate::tensor::TensorOps,
+    n: usize,
+    rows: usize,
+    stride: usize,
+) -> crate::tensor::TensorOps {
+    use crate::contract::Dtype;
+    crate::tensor::TensorOps::call(SemanticKernel::ArgmaxValRows)
+        .aux(&[rows])
+        .arg(x)
+        .arg_i32(n as i32)
+        .arg_i32(stride as i32)
+        .with_shape(Dtype::F32, vec![rows, 2])
+}
+
+/// **逐行 argmax**（2026-11-26）：一次发射算完 `rows` 行。
+///
+/// 语义与"逐行各调一次 [`argmax_f32idx`]"**逐位相同**（同一个 CUDA 归约体、
+/// 同一平局取小索引），差别只在发射数：verify/batch-verify 的贪心档每轮要
+/// `rows` 个 token id（solo 8 / 批 16），逐行发 = 8~16 次 0.045ms 的核，
+/// 合成一发后是一发 `rows` 块（各块并行，实测 16 行 ≈ 一发的时间）。
+/// `stride` = 行步长（元素）；`n` = 本行扫描宽度（词表切档 = 半表）。
+pub fn argmax_f32idx_rows(
+    x: &crate::tensor::TensorOps,
+    n: usize,
+    rows: usize,
+    stride: usize,
+) -> crate::tensor::TensorOps {
+    use crate::contract::Dtype;
+    crate::tensor::TensorOps::call(SemanticKernel::ArgmaxRows)
+        .aux(&[rows])
+        .arg(x)
+        .arg_i32(n as i32)
+        .arg_i32(stride as i32)
+        // 声明面 `Param::t_out(.., 1)` = rank1 ⇒ 形状必须是 [rows]（线格式校验会在
+        // boot 期响亮拒 rank 不符；元素数与旧 [rows,1] 相同，消费面按线性读）
+        .with_shape(Dtype::F32, vec![rows])
 }
 
 /// **激活 per-token int8 量化声明**(W4A8 喂料手;S1c)。

@@ -983,7 +983,9 @@ fn split_bench_nparts() {
     let dbt = r.alloc(btb.len(), "split.bt").unwrap();
     let dout = r.alloc(T * HQ * D * 2, "split.out").unwrap();
     let max_parts = 16usize;
-    let dpartial = r.alloc(max_parts * T * HQ * (D + 2) * 4, "split.partial").unwrap();
+    let dpartial = r
+        .alloc(max_parts * T * HQ * (D + 2) * 4, "split.partial")
+        .unwrap();
     r.upload(dq, &q).unwrap();
     r.upload(dqs, &qsb).unwrap();
     r.upload(dk, &k).unwrap();

@@ -399,7 +399,11 @@ impl BatchOutcome {
 /// 记账,N4 会把图输出当成本 turn 的临时块并在收尾强制释放,而图仍引用
 /// 这些地址。捕获窗是唯一判据:窗内块 = Graph 类 = System 归属。
 fn birth_owner(owner: Owner, in_window: bool) -> Owner {
-    if in_window { Owner::System } else { owner }
+    if in_window {
+        Owner::System
+    } else {
+        owner
+    }
 }
 
 /// **捕获窗**(`graph_begin` → `graph_end`):窗内出生的块随图存活,

@@ -278,6 +278,37 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// 单个活跃 turn 的弃置清理(块链归还 / 还 GDN 行 / N4 节点)。
     /// `turn_id` = 事件与准入口径的 turn id(与 `act.id` 同源,显式传入
     /// 以免调用方各自猜)。
+    /// **归还本 turn 的 VLM merged 根块**（每 rank 各自的 face）。
+    ///
+    /// `merged` 是 turn 域块（`vlm.merged.copy` / `vlm.merged.peer` / 多图
+    /// combine 根），跨 prefill chunk 被 `drain_turn_stale` 的 keep 集保护；
+    /// turn 结束时必须显式还，否则 N4 审计会把它当未归还（视觉 turn 每图 2 块）。
+    /// 缓存块是 `Owner::Cache`，不在 `merged` 里，不能在这里碰。
+    async fn free_vlm_merged(&mut self, act: &crate::turn::ActiveTurn) {
+        let dev_id = act
+            .vlm
+            .as_ref()
+            .and_then(|v| v.merged.as_ref())
+            .map(|(b, _, _)| b.id);
+        let peer_id = act
+            .vlm_peer
+            .as_ref()
+            .and_then(|v| v.merged.as_ref())
+            .map(|(b, _, _)| b.id);
+        if let Some(id) = dev_id {
+            if let Err(e) = self.dev.graphs.session.face_mut().free(&[id]).await {
+                owl_shared::log_warn!("vlm", "turn 收尾:归还 dev merged 失败: {e}");
+            }
+        }
+        if let Some(id) = peer_id {
+            if let Some(p) = self.peer.as_mut() {
+                if let Err(e) = p.graphs.session.face_mut().free(&[id]).await {
+                    owl_shared::log_warn!("vlm", "turn 收尾:归还 peer merged 失败: {e}");
+                }
+            }
+        }
+    }
+
     pub(crate) async fn abandon_active(
         &mut self,
         mut act: crate::turn::ActiveTurn,
@@ -309,6 +340,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 owl_shared::log_warn!("prefix", "中断落账失败(跳过链发布): {e}");
             }
         }
+        // **VLM turn 域 merged 根块显式归还**：它跨 chunk 存活（
+        // `drain_turn_stale` keep），但 turn 结束必须自己还；否则 N4 每张图
+        // 都会告警 2 块（vlm.merged.copy/peer）。缓存块 Owner::Cache 不动。
+        self.free_vlm_merged(&act).await;
+        // **草稿账作废**(§10.18):弃置路径可能停在任意一拍,ring 内容不可信。
+        self.draft_ring.invalidate(act.gdn_slot);
         // 草稿账随 act(TurnSpecState)销毁(生命周期收口)。
         // H6 / GDN 行 / 归属下行 / N4 全部由 `Release(Abort)` 统一执行；
         // 弃置路径失败只 WARN，不掩盖原始错误。
@@ -645,6 +682,22 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // **收口顺序**：先跑 Release 钩子（块链/行/N4），再无条件走准入围栏，
         // 最后才把钩子错误上抛 —— `store_hook(...)?` 直接早退会跳过收口，
         // 一次收尾失败就会把 turn 永久留在准入账里（2026-11-06 真机）。
+        // **草稿 ring 内容标签**（§10.18）：本 turn 连续覆盖到 `min(ok_upto, fed)`，
+        // 边界键 = 最新那张页边界快照（下次前缀命中若恢复的正是它 ⇒ 可沿用）。
+        // 必须在 `Release` 之前落（行归还后 `gen` 语义就属于别的 turn 了）。
+        let ring_slots = self.dev.pool.draft_ring_slots();
+        // 草稿账是**文本影子序列**：图片/pad 不进入；`out` 全是文本。
+        let draft_fed = act.draft_text_ids.len() + act.out.len();
+        self.draft_ring.seal(
+            act.gdn_slot,
+            &act.draft_text_ids,
+            &act.out,
+            self.dev.draft_ring_lo,
+            self.dev.draft_ring_upto.min(draft_fed),
+            ring_slots,
+        );
+        // **VLM merged 根块显式归还**（先于 Release/N4；缓存块不动）。
+        self.free_vlm_merged(&act).await;
         let released = self
             .store_hook(crate::store_hook::StoreHook::turn_end(
                 act.id,

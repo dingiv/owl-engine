@@ -379,6 +379,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "ops.ts_stamp" => ops::ts_stamp(),
         "ops.argmax" => ops::argmax(),
         "ops.argmax_val" => ops::argmax_validx(),
+        "ops.argmax_rows" => ops::argmax_rows(ax(0)), // aux = [rows]
+        "ops.argmax_val_rows" => ops::argmax_validx_rows(ax(0)), // aux = [rows]
         "ops.topk16" => ops::topk16(ax(0)),
         "ops.topk16_split" => ops::topk16_split(ax(0), ax(1)), // aux = [rows, nparts]
         "ops.topk16_merge" => ops::topk16_merge(ax(0)),        // aux = [rows]
@@ -1258,10 +1260,28 @@ pub mod ops {
         })
     }
 
+    /// **逐行 argmax**(一行一块:grid.y = rows ⇒ rows 发压成 1 发)
+    pub fn argmax_rows(rows: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::ArgmaxRowsF32IdxF16>(Shape {
+            grid: (1, rows.max(1) as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// (max 值, 索引) 双输出(分布式 argmax;grid/block 与索引版同参)
     pub fn argmax_validx() -> KernelPick {
         KernelPick::of::<crate::ops::elems::ArgmaxValIdxF16>(Shape {
             grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **逐行 (max 值, 索引)**(2026-11-27;一行一块,grid.y = rows)
+    pub fn argmax_validx_rows(rows: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::ArgmaxValIdxRowsF16>(Shape {
+            grid: (1, rows.max(1) as u32, 1),
             block: (256, 1, 1),
             smem: 0,
         })
@@ -2940,13 +2960,16 @@ pub mod elems {
     const GEMM_I8W_A16_TC_ROWS_PER_BLOCK: usize = 64;
 
     pub fn gemm_i8w_a16_tc_eligible(_rows: usize, cols: usize, tokens: usize) -> bool {
-        cols.is_multiple_of(16) && (2..=8).contains(&tokens)
+        // **2..=16**:MMA 是 m16n8k16,M 的 16 行全在累加器里(核已落 row 8..15)。
+        // 上限原来是 8(旧核只落 row 0..7)⇒ 批 verify 的 T=16 掉到 GEMV 多头臂
+        // (6.0ms/发 vs 本核 1.5ms),把双流合批的收益全吃掉(2026-11-27 CUPTI 定谳)。
+        cols.is_multiple_of(16) && (2..=16).contains(&tokens)
     }
 
     pub fn gemm_i8w_a16_tc_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
         assert!(
             gemm_i8w_a16_tc_eligible(rows, cols, tokens),
-            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 8（得 cols={cols}, tokens={tokens}）"
+            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 16（得 cols={cols}, tokens={tokens}）"
         );
         KernelPick::of::<crate::ops::elems::GemmI8wA16TcF16>(Shape {
             grid: (rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32, 1, 1),
@@ -2958,7 +2981,7 @@ pub mod elems {
     pub fn gemm_i8w_a16_tc_bf16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
         assert!(
             gemm_i8w_a16_tc_eligible(rows, cols, tokens),
-            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 8（得 cols={cols}, tokens={tokens}）"
+            "W8A16 TC 要求 cols % 16 == 0 且 2 <= tokens <= 16（得 cols={cols}, tokens={tokens}）"
         );
         KernelPick::of::<crate::ops::elems::GemmI8wA16TcBf16>(Shape {
             grid: (rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32, 1, 1),

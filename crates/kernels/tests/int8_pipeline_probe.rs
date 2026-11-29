@@ -960,7 +960,11 @@ fn int8_pth2_pair_matches_pth() {
             LaunchVal::Ptr(dout.ptr),
             LaunchVal::Ptr(dout.ptr),
         ];
-        let block = if name.contains("pth2") || name.contains("pth4") { 384 } else { 256 };
+        let block = if name.contains("pth2") || name.contains("pth4") {
+            384
+        } else {
+            256
+        };
         r.launch_aot(
             name,
             "cu/attn/int8_decode.cu",
@@ -1724,7 +1728,11 @@ fn int8_verify_b8_147k_timing() {
                 B
             };
             for _ in 0..2 {
-                let block = if tag == "pth2" || tag == "pth4" { 384 } else { 256 };
+                let block = if tag == "pth2" || tag == "pth4" {
+                    384
+                } else {
+                    256
+                };
                 r.launch_aot(
                     name,
                     "cu/attn/int8_decode.cu",
@@ -1738,7 +1746,11 @@ fn int8_verify_b8_147k_timing() {
             r.sync().unwrap();
             let t0 = std::time::Instant::now();
             for _ in 0..3 {
-                let block = if tag == "pth2" || tag == "pth4" { 384 } else { 256 };
+                let block = if tag == "pth2" || tag == "pth4" {
+                    384
+                } else {
+                    256
+                };
                 r.launch_aot(
                     name,
                     "cu/attn/int8_decode.cu",

@@ -67,6 +67,7 @@ extends = [
 |---|---|---|
 | 双 3080 20G（TP2） | **8135** | `qwen38_27b-3080_tp2.toml` |
 | 双 3090 Ti（TP2） | **8136** | 无公共入口档；本地档直接写 `[parallel]`（`mode="tensor"`, `device=["3090","3090"]`） |
+| 双 3090 Ti（TP2，**双 decode 并发档**） | **8136** | 本地档可 `extends` `parts/feature/dflash2-27b-d5.toml`；d5 双流聚合 1.53–1.75×（11-29 拥挤环境 1.49–1.57×）。并发档建议 `draft_ring_output_reserve = 32768`（整档 max_generation_length，双会话 +681MiB）保证长输出 AL 守恒；单流档仍用 d7 + 默认 2048 |
 | **单卡 3090（任意配置）** | **8137** | AWQ / GGUF-IQ4 / GGUF-IQ3 / KVMem … **统一这一个端口**，同卡互斥 ⇒ 换配置 = 停一个起一个（`--set` 或换档文件，端口不变） |
 | **单 4080 SUPER** | **8138** | 同上：任意单卡 4080 配置都用 8138 |
 

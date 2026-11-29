@@ -693,6 +693,7 @@ impl EngineKnobs {
                     owl_shared::config::DraftKvDtype::Bf16 => owl_models::env::KvQuant::None,
                 },
                 draft_window: cfg.spec.draft_window,
+                draft_ring_output_reserve: cfg.spec.draft_ring_output_reserve,
                 mtp_window: cfg.spec.mtp_window,
                 mtp_sink: cfg.spec.mtp_sink,
                 mtp_window_min_ctx: cfg.spec.mtp_window_min_ctx,
@@ -832,6 +833,8 @@ pub struct DraftCfg {
     pub kv_quant: owl_models::env::KvQuant,
     /// DFlash2 草稿环窗口(0 = auto = 检查点 sliding_window)
     pub draft_window: usize,
+    /// DFlash2 草稿环的一轮输出预留(token;0 = 不预留)
+    pub draft_ring_output_reserve: usize,
     /// MTP 草稿注意力滑动窗口(tok;0 = 关;仅 MTP)
     pub mtp_window: usize,
     /// MTP 草稿注意力 sink(tok;最老前缀;仅 window>0 生效)
@@ -881,6 +884,7 @@ impl Default for DraftCfg {
             mtp_dir: None,
             kv_quant: owl_models::env::KvQuant::None,
             draft_window: 0,
+            draft_ring_output_reserve: 2048,
             mtp_window: 0,
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
@@ -1453,11 +1457,9 @@ pub(crate) fn into_running<D: DeviceClient>(
             b.attach_pool_peer(pr.pool.pool_layout(0))?;
         }
         // **B-4 驱逐策略装配**(boot 一次;缺省 LRU ⇒ 与历史逐字一致)
-        b
-            .set_evict_policy(cfg.knobs.evict_policy.build());
+        b.set_evict_policy(cfg.knobs.evict_policy.build());
         // 整枝塌缩(2026-10-23):宿主/磁盘**装不下整链**时允许一张票丢整段
-        b
-            .set_bulk_drop_when_tier_full(cfg.knobs.bulk_drop_when_tier_full);
+        b.set_bulk_drop_when_tier_full(cfg.knobs.bulk_drop_when_tier_full);
         owl_shared::log_info!("store", "驱逐策略 = {}", b.evict_policy_name());
         if cfg.knobs.index_probe {
             // B 轴索引几何:层 = 全注意力层数,头 = KV 头数,dim = head_dim
@@ -1476,11 +1478,9 @@ pub(crate) fn into_running<D: DeviceClient>(
             );
         }
         if dev.pool.geom.paged && dev.pool.snap_capacity() > 0 {
-            let epoch = b
-                .attach_snap_layout(dev.pool.snap_pool_layout(0))?;
+            let epoch = b.attach_snap_layout(dev.pool.snap_pool_layout(0))?;
             if let Some(pr) = peer.as_ref() {
-                b
-                    .attach_snap_layout_peer(pr.pool.snap_pool_layout(0))?;
+                b.attach_snap_layout_peer(pr.pool.snap_pool_layout(0))?;
             }
             owl_shared::log_info!(
                 "boot",
@@ -1887,16 +1887,20 @@ pub(crate) fn into_running<D: DeviceClient>(
         cfg,
         seq: BOOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
     };
+    // 草稿 ring 标签账：行数 = GDN 行容量（与 `gdn.gdn_slots` 同源）
+    let gdn_rows = dev.pool.geom.gdn_slots;
     Ok(RunningEngine {
         boot,
         img_evict: crate::running::ImgEvictLedger::default(),
         turns: crate::turn::TurnLedger::new(),
+        draft_ring: crate::running::DraftRingLedger::new(gdn_rows),
         bank,
         sel: crate::select::SelectRuntime::default(),
         hk: crate::housekeeping::Housekeeping::default(),
         dev,
         peer,
         pending_out: None,
+        bt_owner: None,
         disk,
         vlm_cache: [
             crate::vlm::VlmMergedCache::default(),
@@ -1910,15 +1914,21 @@ pub(crate) fn into_running<D: DeviceClient>(
 /// 每个 active depth 需要 fold(depth 张)+ propose(depth+1 张) + verify(1 张)；
 /// 自适应档两档 = 各自的 fold/propose + 两张 verify。另加 DFlash2 单图 1 张。
 /// 第一张 verify 用 `vface`，其余从本预算里领 ⇒ 预算只算**额外** verify。
-fn fleet_faces(depths: &[usize]) -> usize {
-    // DFlash2 propose 单图 + 切档 propose 收割图(刀3;非 DFlash2/未切档留空)
-    let mut n = 2;
+fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize {
+    // DFlash2 propose + 切档收割图(刀3;非 DFlash2/未切档 = 0)
+    // + M2 合批族：**每个批宽各一张批 verify 图 + 一张同宽直折图**
+    //   （S3 清理后 per-ring verify/fold 已删；宽度 = {1, 2, max}）。
+    let slots = m2_slots.max(1);
+    let mut n = dflash_rings.saturating_mul(2) + 1;
     for (i, &d) in depths.iter().enumerate() {
         n += d.max(1) + (d + 1);
         if i > 0 {
             n += 1; // 额外 depth 的 verify face
         }
     }
+    // 批宽族：{1,2,max} 各 2 张（verify + 直折 fold）
+    let n_widths = if slots > 2 { 3 } else { 2 };
+    n += n_widths * 2;
     n
 }
 
@@ -1960,6 +1970,16 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) pending_dflash: Vec<PendingDflash>,
     /// 挂起队列的 token 数（cap = 4096，避免长冷 prefill 把 tap 根块攒爆）
     pub(crate) pending_dflash_tokens: usize,
+    /// **草稿 ring 的连续覆盖区间 `[lo, upto)`**（2026-11-27 §10.18；纯 host）。
+    ///
+    /// 本 turn 的草稿 KV 写**连续**覆盖到的区间：清零档首个写可能从
+    /// `base = cached` 起（`[0, cached)` 是零 ⇒ 那里没有信息）⇒ `lo = base`；
+    /// 后一个写若与前段相邻则扩区间，**跳开的写不扩**（降级档 8 步一跳 ⇒ 洞
+    /// 里的行是别的 turn 的残留，不许算"已覆盖"）。
+    /// **单一来源 = rank0**（`RunningEngine.dev`；peer 那份只跟着写、不读）。
+    /// 生命周期由 `execute_begin` 每个 turn **无条件重置**保证。
+    pub(crate) draft_ring_lo: usize,
+    pub(crate) draft_ring_upto: usize,
 }
 
 /// 一条待编码的 DFlash2 tap 根块（只存根 + 重建视图所需的标量）。
@@ -2016,18 +2036,6 @@ impl<D: DeviceClient> RankDev<D> {
     }
 }
 
-/// **取当前 face 的哑输出块**(2 字节 F16;每次现分配)。
-///
-/// 为什么不能缓存:session/verify 各自一本账本,图重捕还会换 face;按
-/// face 指针缓存会把上一本账的块带进新账(实测 `槽 0 的块不在本账本`)。
-/// 该块 2B,发射后立即 free,代价远小于一次错账。
-pub(crate) async fn fi_plan_out_on<D: DeviceClient>(
-    face: &mut D,
-) -> Result<owl_iface::contract::Bytes> {
-    face.alloc(owl_iface::contract::Dtype::F16, 1, "fi.plan.sync.out")
-        .await
-}
-
 /// **发出 `flashinfer_fi_plan_sync`**(族虚拟算子;唯一发射点)。
 ///
 /// 语义 = “让 FI 族把 `spec` 对应的调度表刷进它的 int_ws”(图不烘表档每步必做)。
@@ -2048,6 +2056,7 @@ pub(crate) async fn launch_fi_plan_sync<D: DeviceClient>(
         spec.hkv,
         spec.hd,
         spec.page,
+        spec.seq_slice(),
     );
     let got = face.launch(msg).await?;
     if got.id != want_id {
@@ -2354,7 +2363,7 @@ fn boot_post_check<D: DeviceClient>(
     if matches!(spec.mode, SpecMode::DFlash2 | SpecMode::Mtp)
         && model.logits_vocab() != model.vocab_size()
     {
-        let dflash_graph_ok = spec.mode == SpecMode::DFlash2 && graphs.dflash.is_some();
+        let dflash_graph_ok = spec.mode == SpecMode::DFlash2 && graphs.has_dflash();
         if !dflash_graph_ok {
             return Err(owl_iface::contract::ModelError::Msg(
                 "词表切(runtime.tp_vocab_split)与**本草稿档**不兼容：".to_string()
@@ -2546,6 +2555,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
                 owl_models::contract::Dtype::BF16
             },
             draft_window: cfg.knobs.draft.draft_window,
+            draft_ring_reserve: cfg.knobs.draft.draft_ring_output_reserve,
             mtp_window: cfg.knobs.draft.mtp_window,
             mtp_sink: cfg.knobs.draft.mtp_sink,
             mtp_window_min_ctx: cfg.knobs.draft.mtp_window_min_ctx,
@@ -2632,6 +2642,58 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
     Ok((dims, env, fi_quant, spec))
 }
 
+/// **开池前的图 slab 上界**（MiB）——与 `GraphFleet::assemble` 的图族计数同源。
+///
+/// 图 slab 是**长期持有**的捕获缓冲（每图一份），而 KV 池在捕获**之前**就开
+/// ⇒ 旧实现只在捕获后看余量：好档靠运气，坏档「起得来、首请求 OOM」。这里把
+/// **确定的图族计数**扣进 `vram_activation_reserve`（上界：捕获失败只会多留，
+/// 不会少留）；捕获后的 `free ≥ 256MiB` 门仍作为兜底。
+///
+/// 计数（每 rank；DFlash2 的 select 仅 rank0，这里按两 rank 取上界）：
+/// - session 1；
+/// - 每 depth：verify 1 + fold 1；仅 MTP 另有 propose(depth+1)；
+/// - M2：批 verify/fold_batch 各按「捕获宽 {1, 2, max}」计数
+///   （S3 清理后 per-ring verify/fold 已删）；
+/// - DFlash2：propose + select = 2 × max_batch；
+/// - 合批 decode 1（max_batch>1）。
+///
+/// 单图档 = 64MiB（`capture_slab_mb = 0`/None 的兜底）；批 verify 图固定 128MiB
+/// （`plan_verify` 的 `batch_mode` 显式档）。
+fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRuntime) -> u64 {
+    if cfg.knobs.no_graph {
+        return 2; // 无捕获：只剩 session/warmup 的极小余量
+    }
+    let slots = cfg.knobs.max_batch.max(1);
+    let mut n = 1usize; // session
+    let mut batch_verify = 0usize;
+    if spec.depth > 0 {
+        for d in spec.depth_candidates() {
+            n += 1; // verify
+            n += 1; // fold（单图覆盖全部 rows）
+            if spec.mode == SpecMode::Mtp {
+                n += d + 1; // propose 族
+            }
+        }
+        if crate::state::M2_BATCH_VERIFY && slots > 1 {
+            let n_widths = if slots > 2 { 3 } else { 2 }; // {1,2} / {1,2,max}
+            n += 2 * n_widths; // 批 verify + 直折 fold_batch
+            batch_verify = n_widths;
+        }
+    }
+    if spec.mode == SpecMode::DFlash2 {
+        n += 2 * slots; // propose + select（select 只 rank0；取两 rank 上界）
+    }
+    if slots > 1 {
+        n += 1; // 合批 decode
+    }
+    let unit = match cfg.knobs.cuda.capture_slab_mb {
+        Some(mb) if mb > 0 => mb as u64,
+        _ => 64,
+    };
+    let n_plain = n.saturating_sub(batch_verify) as u64;
+    n_plain * unit + batch_verify as u64 * 128
+}
+
 /// **PoolPlan 构造**(S6a):把配置/spec/几何折成池的分配需求。
 // 结构性豁免(2026-11-02 clippy 清理):派发/契约 ABI:参数表就是调用面,拆结构体会把每个调用点变成二次装箱
 #[allow(clippy::too_many_arguments)]
@@ -2650,6 +2712,15 @@ fn boot_pool_plan(
     // (None/0 = 自动;>0 = 小池门)。
     let pool_auto = cfg.knobs.pool_tokens.is_none_or(|n| n == 0);
     let pool_tokens = cfg.knobs.pool_tokens.filter(|n| *n > 0).unwrap_or(s);
+    // **图 slab 开池前扣除**（2026-11-27）：图族计数上界 × 单图档；旧实现只在
+    // 捕获后看 free ⇒ 过卖档能起但首请求 OOM。并入 reserve（warmup/碎片同池）。
+    let planned_graph_mb = planned_graph_slab_mb(cfg, spec);
+    owl_shared::log_info!(
+        "boot",
+        "开池前图 slab 预留:{}MiB（图族计数上界；capture_slab_mb={:?}）",
+        planned_graph_mb,
+        cfg.knobs.cuda.capture_slab_mb
+    );
     let plan = crate::state::PoolPlan {
         seq_tokens: s,
         pool_tokens,
@@ -2670,6 +2741,8 @@ fn boot_pool_plan(
         },
         // P2.1-b:草稿池几何(**分片后**;来自草稿声明 + 本 rank 计划)
         draft_geom: spec.draft_geom,
+        // 草稿 ring 的一轮输出预留；与 spec_runtime 的 ring_cap 同源
+        draft_ring_reserve: cfg.knobs.draft.draft_ring_output_reserve,
         // 治理器按卡摊 `live`(TP2 下 LIVE 含两卡之和;2026-10-19 定谳)
         tp_ranks: tp.as_ref().map(|c| c.plan.world()).unwrap_or(1),
         // 两 rank 各自的池前 live 基线（per-device 账）
@@ -2694,7 +2767,11 @@ fn boot_pool_plan(
         max_batch: cfg.knobs.max_batch,
         snap_device_slots: cfg.knobs.snap_device_slots,
         vram_budget: cfg.knobs.vram_budget,
-        vram_activation_reserve: cfg.knobs.vram_activation_reserve,
+        // 图 slab 预留并入单值预留（warmup/碎片/图长期持有同池）。
+        vram_activation_reserve: cfg
+            .knobs
+            .vram_activation_reserve
+            .saturating_add(planned_graph_mb),
         // prefill 瞬态 = 代码派生;旧档显式值仅作兼容覆盖。
         // prefill 瞬态 = 代码派生(不配置):chunk × 11/32 + 192。
         prefill_transient_mb: crate::state::prefill_transient_mb(cfg.prefill_chunk),
@@ -3092,9 +3169,20 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     let vface = face.face_clone();
     // E5-M5:fold/propose 桶形图族的 face 句柄(depth × 2)
     let depth_candidates = spec.depth_candidates();
-    let extra_faces: Vec<DeviceHandle<D>> = (0..fleet_faces(&depth_candidates))
-        .filter_map(|_| face.face_clone())
-        .collect();
+    let dflash_rings = if spec.mode == SpecMode::DFlash2 {
+        cfg.knobs.max_batch.max(1)
+    } else {
+        0
+    };
+    let m2_slots = if crate::state::M2_BATCH_VERIFY {
+        cfg.knobs.max_batch.max(1)
+    } else {
+        1
+    };
+    let extra_faces: Vec<DeviceHandle<D>> =
+        (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots))
+            .filter_map(|_| face.face_clone())
+            .collect();
     let mut graphs = GraphFleet::assemble(
         face,
         vface,
@@ -3112,10 +3200,30 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         t_run,
     )
     .await?;
-    phase.mark_info(
-        "graphs(全部捕获图)",
-        graphs.session.face_mut().mem_info().await,
-    );
+    let graphs_mem = graphs.session.face_mut().mem_info().await;
+    phase.mark_info("graphs(全部捕获图)", graphs_mem.clone());
+    // **捕获后余量门（2026-11-27，实测案）**：捕获 slab 是**每图一份、长期持有**
+    // 的固定档（64/128MiB；4 并发档图数 ~52 ⇒ ~3GB），而开池预算只扣
+    // `vram_activation_reserve`（本档 1024MiB）⇒ 某些组合（实测 `ctx=262144 ×
+    // max_concurrency=4`）捕获完只剩 **4.5MiB**，首个请求必 OOM；更糟的是 OOM
+    // 走 cudarc `unwrap` 会把 worker 线程打死，进程变**僵尸**（端口仍听、显存
+    // 不还、客户端无回执）。这里把它变成**响亮的拒启**，并给出实测账。
+    const BOOT_FREE_FLOOR: u64 = 256 << 20;
+    if let Ok((free, _total)) = graphs_mem {
+        if free < BOOT_FREE_FLOOR {
+            return Err(ModelError::Msg(format!(
+                "捕获后显存余量 {:.1}MiB < 下限 {}MiB ⇒ 拒绝启动：\
+                 图 slab 是每图一份的固定档（本档合计 {}MiB），开池预算只按 \
+                 `vram_activation_reserve` 扣；首请求会 OOM 并打死 worker（僵尸进程）。\
+                 处置：下调 `runtime.max_context_length` / `max_concurrency`，\
+                 或把 `store.vram_activation_reserve` 提高到覆盖图 slab 的量级 \
+                 （实测 4 并发档图 slab ≈ 图数 × 64MiB ≈ 3GB）。",
+                free as f64 / 1048576.0,
+                BOOT_FREE_FLOOR >> 20,
+                graphs.slab_bytes() >> 20,
+            )));
+        }
+    }
 
     // ── 准入预算组装 + 会话/块账房(S3b;§23.3)──
     // 此刻固定面全部落位(权重 + 池 + 图 slab + 表件)⇒ 实测数字齐;
@@ -3136,6 +3244,8 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         spec_rt: spec,
         pending_dflash: Vec::new(),
         pending_dflash_tokens: 0,
+        draft_ring_lo: usize::MAX,
+        draft_ring_upto: 0,
         pool,
         graphs,
     })

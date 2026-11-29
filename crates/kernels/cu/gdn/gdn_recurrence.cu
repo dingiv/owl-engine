@@ -63,7 +63,8 @@ __device__ __forceinline__ float gdn16_warp_reduce_sum(float val) {
 // ============================================================================
 __device__ __forceinline__ void gdn_rec_cols2(
     const __half *__restrict__ q, const __half *__restrict__ k, const __half *__restrict__ v,
-    const __half *__restrict__ g, const __half *__restrict__ beta, float *__restrict__ state,
+    const __half *__restrict__ g, const __half *__restrict__ beta,
+    const float *__restrict__ state, float *__restrict__ state_out,
     const float *__restrict__ slots, const float *__restrict__ cu_seqlens, size_t batch,
     size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, __half *__restrict__ out) {
     constexpr int C = OWL_GDN16_COLS_PER_WARP;
@@ -93,8 +94,8 @@ __device__ __forceinline__ void gdn_rec_cols2(
     const __half *g_base = g + (size_t)start * nv + v_head_idx;
     const __half *bt_base = beta + (size_t)start * nv + v_head_idx;
     __half *out_base = out + (size_t)start * ts_v + (size_t)v_head_idx * vd + vcol0;
-    float *st = state + ((size_t)slot * nv + (size_t)v_head_idx) * kd * vd + vcol0;
-
+    const float *st = state + ((size_t)slot * nv + (size_t)v_head_idx) * kd * vd + vcol0;
+    float *st_out = state_out + ((size_t)slot * nv + (size_t)v_head_idx) * kd * vd + vcol0;
     // 状态分片:lane 持 4 个 k 行 × C 列(**寻址与原形逐字同**:r*32+lane 行)
     float s[ROWS_PER_LANE][C];
 #pragma unroll
@@ -173,7 +174,7 @@ __device__ __forceinline__ void gdn_rec_cols2(
 #pragma unroll
     for (int r = 0; r < ROWS_PER_LANE; ++r)
 #pragma unroll
-        for (int c = 0; c < C; ++c) st[(size_t)(r * 32 + lane) * vd + c] = s[r][c];
+        for (int c = 0; c < C; ++c) st_out[(size_t)(r * 32 + lane) * vd + c] = s[r][c];
 }
 
 // ============================================================================
@@ -183,7 +184,8 @@ __device__ __forceinline__ void gdn_rec_cols2(
 // ============================================================================
 __device__ __forceinline__ void gdn_rec_legacy(
     const __half *__restrict__ q, const __half *__restrict__ k, const __half *__restrict__ v,
-    const __half *__restrict__ g, const __half *__restrict__ beta, float *__restrict__ state,
+    const __half *__restrict__ g, const __half *__restrict__ beta,
+    const float *__restrict__ state, float *__restrict__ state_out,
     const float *__restrict__ slots, const float *__restrict__ cu_seqlens, size_t batch,
     size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, __half *__restrict__ out) {
     constexpr int BK = 128;
@@ -225,8 +227,11 @@ __device__ __forceinline__ void gdn_rec_legacy(
     __shared__ float scalars[2][2];
 
     const bool v_valid = (v_idx < vd);
-    float *state_head = v_valid
+    const float *state_head = v_valid
         ? state + ((size_t)slot * nv + v_head_idx) * kd * vd
+        : nullptr;
+    float *state_head_out = v_valid
+        ? state_out + ((size_t)slot * nv + v_head_idx) * kd * vd
         : nullptr;
 
     float s_shard[ROWS_PER_LANE];
@@ -307,7 +312,7 @@ __device__ __forceinline__ void gdn_rec_legacy(
         for (int r = 0; r < ROWS_PER_LANE; ++r) {
             const int k_idx = r * GDN_WARP_SIZE + lane;
             if ((size_t)k_idx < kd) {
-                state_head[(size_t)k_idx * vd + (size_t)v_idx] = s_shard[r];
+                state_head_out[(size_t)k_idx * vd + (size_t)v_idx] = s_shard[r];
             }
         }
     }
@@ -330,7 +335,8 @@ extern "C" __global__ void owl_gdn_recurrence_varlen_gqa_f16(
     const __half *__restrict__ v,        // [total, NV, V]
     const __half *__restrict__ g,        // [total, NV](log 空间)
     const __half *__restrict__ beta,     // [total, NV]
-    float *__restrict__ state,           // [max_slots, NV, K, V](in/out)
+    const float *__restrict__ state,     // [max_slots, NV, K, V](in;f32)
+    float *__restrict__ state_out,       // 同形;out == in ⇒ 原地（旧行为）
     const float *__restrict__ slots,     // [batch](负 = 全跳)
     const float *__restrict__ cu_seqlens, // [batch + 1](f32 数值过线,契约 5)
     size_t batch, size_t nv, size_t nk,
@@ -338,10 +344,10 @@ extern "C" __global__ void owl_gdn_recurrence_varlen_gqa_f16(
     float q_scale,
     __half *__restrict__ out) {          // [total, NV, V](末参 = 输出)
     if (gdn_rec_fast_shape(kd, vd)) {
-        gdn_rec_cols2(q, k, v, g, beta, state, slots, cu_seqlens, batch, nv, nk, kd, vd, q_scale,
-                      out);
+        gdn_rec_cols2(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv, nk, kd, vd,
+                      q_scale, out);
     } else {
-        gdn_rec_legacy(q, k, v, g, beta, state, slots, cu_seqlens, batch, nv, nk, kd, vd, q_scale,
-                       out);
+        gdn_rec_legacy(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv, nk, kd, vd,
+                       q_scale, out);
     }
 }

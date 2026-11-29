@@ -32,6 +32,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, GraphId, ModelError};
+use owl_iface::handle::{AssetClass, Owner};
 use owl_models::interpreters::{eval_ops_multi, eval_ops_multi_scoped_env};
 use owl_models::module::TpCtx;
 use owl_models::ops::{Op, PlanNode};
@@ -70,6 +71,29 @@ impl InputSlot {
         }
     }
 
+    /// **F16 输入槽**（2026-11-27 S3：propose 的 tap 输入）。
+    pub fn f16(name: impl Into<String>, len: usize) -> Self {
+        Self {
+            name: name.into(),
+            len,
+            dtype: Dtype::F16,
+            shape: vec![1, len],
+            init: Vec::new(),
+        }
+    }
+
+    /// **显式形状**（默认 `[1, len]`；S3 的 tap 槽要 `[rows, hidden]`）。
+    #[must_use]
+    pub fn shape(mut self, shape: Vec<usize>) -> Self {
+        debug_assert_eq!(
+            shape.iter().product::<usize>(),
+            self.len,
+            "InputSlot::shape 与 len 不符"
+        );
+        self.shape = shape;
+        self
+    }
+
     /// **rank-1 声明**(形状 = `[len]`)。prefill 桶槽面必须用它:闭包里的
     /// 张量要与 eager 路**同形**(eager 的 `from_host(F32, vec![t], …)` 是
     /// rank-1;算子准入表按 rank 对位)。
@@ -98,6 +122,56 @@ impl InputSlot {
     }
 }
 
+/// **输出槽的行布局契约**（2026-11-27，§执行模型重构 S2）。
+///
+/// 批图的行组收割必须知道「行组在槽里占哪一段」；旧实现让调用方按
+/// `ti·rows·row_bytes` 手推，`cand` 的块主序（值块 ‖ 索引块）因此被当行主序
+/// 切错（M2 采样 P0）。布局是**声明面事实**，不是拷贝点的猜测。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RowLayout {
+    /// `[total_rows, row_width]` 行主序。
+    #[default]
+    Rows,
+    /// `[blocks][total_rows][block_width]` 块主序（如 `cand` = 值块 ‖ 索引块）。
+    BlockMajor { blocks: usize },
+}
+
+/// **行组字节区间的纯函数**（S2；`output_row_ranges` 的唯一算术源）。
+///
+/// `elems` = 输出槽声明元素数；`esz` = 元素字节；`total_rows` = 本图总行数。
+/// `Rows` ⇒ 一段；`BlockMajor { blocks }` ⇒ 每块一段。
+pub(crate) fn row_ranges_of(
+    layout: RowLayout,
+    elems: usize,
+    esz: usize,
+    lo: usize,
+    rows: usize,
+    total_rows: usize,
+) -> crate::Result<Vec<(usize, usize)>> {
+    if elems == 0 || esz == 0 || total_rows == 0 || rows == 0 || lo + rows > total_rows {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "行组非法:elems={elems} esz={esz} lo={lo} rows={rows} total_rows={total_rows}"
+            ),
+        });
+    }
+    let blocks = match layout {
+        RowLayout::Rows => 1,
+        RowLayout::BlockMajor { blocks } => blocks.max(1),
+    };
+    if !elems.is_multiple_of(total_rows * blocks) {
+        return Err(ModelError::EngineInvariant {
+            what: format!("元素数 {elems} 不被 {total_rows}×{blocks} 整除（布局契约不符）"),
+        });
+    }
+    let row_elems = elems / (total_rows * blocks);
+    let row_bytes = row_elems * esz;
+    let block_stride = total_rows * row_bytes;
+    Ok((0..blocks)
+        .map(|b| (b * block_stride + lo * row_bytes, rows * row_bytes))
+        .collect())
+}
+
 /// 输出槽:闭包登记的声明树,解释器归约后按名收割
 #[derive(Clone, Debug)]
 pub struct OutputSlot {
@@ -106,6 +180,8 @@ pub struct OutputSlot {
     pub shape: Vec<usize>,
     /// 收割 dtype(f16 基线:logits f16;read_output_f32 按此解码)
     pub dtype: Dtype,
+    /// 行布局契约（批图行组切片用；默认行主序）
+    pub layout: RowLayout,
 }
 
 impl OutputSlot {
@@ -114,6 +190,7 @@ impl OutputSlot {
             name: name.to_string(),
             shape: shape.to_vec(),
             dtype: Dtype::F32,
+            layout: RowLayout::Rows,
         }
     }
 
@@ -123,7 +200,14 @@ impl OutputSlot {
             name: name.to_string(),
             shape: shape.to_vec(),
             dtype: Dtype::F16,
+            layout: RowLayout::Rows,
         }
+    }
+
+    /// 标记块主序（`blocks` 个块，每块 `total_rows` 行）。
+    pub fn block_major(mut self, blocks: usize) -> Self {
+        self.layout = RowLayout::BlockMajor { blocks };
+        self
     }
 }
 
@@ -136,6 +220,14 @@ pub struct GraphPlanDesc {
     /// 捕获 slab 固定档占用中(knobs.capture_slab_mb.is_some();true =
     /// 跳过 warmup 计量 hint,用固定档 —— 测试/诊断兼容臂)
     pub slab_fixed: bool,
+    /// **显式捕获 slab 档（MiB；None = 按 `slab_fixed`/warmup 计量）**。
+    ///
+    /// 用途：行数随批宽变大的图（批 verify）在**非主 rank** 上 warmup 计量
+    /// 实测为 0（该 rank 的部分路径不分配）⇒ 动态定尺会算出 10MiB 的假值、
+    /// 捕获中途爆。这里给一个与 rank 无关的**固定上限**（写进 slab hint，
+    /// 由 `graph_begin` 消费）。仅当运维显式设了 `cuda.capture_slab_mb > 0`
+    /// 时才被它覆盖。
+    pub slab_mb: Option<usize>,
     /// 槽回读诊断打印(knobs.probes.debug;显式依赖律,原 OWL_DEBUG)
     pub debug_probe: bool,
     /// **捕获窗锚定活性回收**(M1;缺省 false = 历史 plain 口径)。
@@ -165,6 +257,7 @@ impl Default for GraphPlanDesc {
             outputs: Vec::new(),
             capture: false,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             reclaim_capture: false,
             warmup: true,
@@ -255,8 +348,9 @@ pub struct GraphPlan<D: DeviceClient> {
     /// 捕获窗锚定活性回收(M1;见 `GraphPlanDesc` 同名字段)
     reclaim_capture: bool,
     inputs: Vec<InSlotDev>,
-    out_specs: HashMap<String, usize>, // name → 元素数
-    out_dt: HashMap<String, Dtype>,    // name → 收割 dtype(F5 logits f16)
+    out_specs: HashMap<String, usize>,      // name → 元素数
+    out_dt: HashMap<String, Dtype>,         // name → 收割 dtype(F5 logits f16)
+    out_layout: HashMap<String, RowLayout>, // name → 行布局契约(S2)
     last: HashMap<String, OutVal>,
     mode: Mode,
     #[allow(clippy::type_complexity)] // 捕获闭包(crate 内部契约)
@@ -265,6 +359,13 @@ pub struct GraphPlan<D: DeviceClient> {
     /// 图显存总账的账源(2026-10-16 立)。口径 = `graph_begin` 真分配的容量
     /// (= 定尺 hint;单图 ⇒ 一条)。
     slab_bytes: usize,
+    /// **FI plan sync 的哑输出块**（N8）：`Owner::System` + `AssetClass::Graph`,
+    /// 每张图只分配一次，跨 turn 复用，`close()` 统一归还。
+    ///
+    /// 旧实现每步现分配、按 turn 归属 ⇒ 长 decode 一个 turn 就挂几百个
+    /// 2B 块，N4 收尾报“未归还”。它只是虚拟算子的 O 槽占位，没有读者，
+    /// 也没有“跨 turn 被回收”的语义：图活着，块就该活着。
+    fi_plan_out: Option<Bytes>,
 }
 
 impl<D: DeviceClient> GraphPlan<D> {
@@ -344,10 +445,16 @@ impl<D: DeviceClient> GraphPlan<D> {
                 .iter()
                 .map(|o| (o.name.clone(), o.dtype))
                 .collect(),
+            out_layout: desc
+                .outputs
+                .iter()
+                .map(|o| (o.name.clone(), o.layout))
+                .collect(),
             last: HashMap::new(),
             mode: Mode::Eager,
             forward: Box::new(forward),
             slab_bytes: 0,
+            fi_plan_out: None,
         };
 
         // 输入槽装填(init 值落位;捕获/eager 两路都要)
@@ -404,6 +511,14 @@ impl<D: DeviceClient> GraphPlan<D> {
                 sess.face.free(&warm).await?;
             }
             let metered = owl_shared::slab_hint::meter_take() as usize;
+            // **固定档的记账必须等于真分配**（2026-11-27）：固定档不设 hint ⇒
+            // `slab_bytes` 一直是 0，而每张图实际**长期持有**一份 64/128MiB 的
+            // 捕获 slab。4 并发（~52 张图）因此漏记 ~3GB，MemoryPlan 里
+            // `graph_slab=0.0MiB[measured]` 是假账 ⇒ 池按虚高额度开满 ⇒
+            // 首个请求 OOM（并因 cudarc unwrap 把 worker 打死，见 §10.23）。
+            if desc.slab_fixed {
+                sess.slab_bytes = desc.slab_mb.map(|mb| mb << 20).unwrap_or(64 << 20);
+            }
             if !desc.slab_fixed {
                 // **口径必须与捕获模式一致**(M1 实测教训):锚定回收 ⇒ 需求 =
                 // 峰值活跃集(影子高水位);plain(历史口径)⇒ 窗内块常驻 ⇒
@@ -435,6 +550,10 @@ impl<D: DeviceClient> GraphPlan<D> {
             }
         }
 
+        // 显式档：写进 hint，由 `graph_begin` 消费（不受 warmup 计量影响）
+        if let Some(mb) = desc.slab_mb {
+            owl_shared::slab_hint::set_hint(mb << 20);
+        }
         // ── 捕获(两道预检;窗内硬错直接上抛)──
         let outcome = if desc.capture {
             let r = sess.try_capture().await;
@@ -523,6 +642,58 @@ impl<D: DeviceClient> GraphPlan<D> {
         self.last.get(name).map(|o| o.block.clone())
     }
 
+    /// 输出**声明元素数**(`Bytes.len` 是分配标注，未必等于图声明；跨图拷贝
+    /// 必须用本值推行宽)。
+    pub fn output_elems(&self, name: &str) -> Option<usize> {
+        self.out_specs.get(name).copied()
+    }
+
+    /// 输出声明 dtype。
+    pub fn output_dtype(&self, name: &str) -> Option<Dtype> {
+        self.out_dt.get(name).copied()
+    }
+
+    /// 输出行布局契约。
+    pub fn output_layout(&self, name: &str) -> Option<RowLayout> {
+        self.out_layout.get(name).copied()
+    }
+
+    /// **行组 `[lo, hi)` 在输出槽里的字节区间**（S2 的唯一出口）。
+    ///
+    /// - `total_rows` = 本图声明的总行数（批宽 × 每 turn 行数）；
+    /// - `Rows` ⇒ 一段 `(lo·row_bytes, rows·row_bytes)`；
+    /// - `BlockMajor { blocks }` ⇒ 每块一段（块内仍是行主序）。
+    ///
+    /// 调用方**禁止**再手推 `ti·rows·row_bytes`：布局是声明面事实，
+    /// 块主序（`cand`）按行主序切会跨块（2026-11-27 M2 采样 P0）。
+    pub fn output_row_ranges(
+        &self,
+        name: &str,
+        lo: usize,
+        rows: usize,
+        total_rows: usize,
+    ) -> Result<Vec<(usize, usize)>> {
+        let elems = self
+            .output_elems(name)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("输出槽 {name} 无声明元素数（行组切片）"),
+            })?;
+        let dtype = self
+            .output_dtype(name)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("输出槽 {name} 无声明 dtype（行组切片）"),
+            })?;
+        let layout = self.output_layout(name).unwrap_or_default();
+        row_ranges_of(layout, elems, dtype.size_bytes(), lo, rows, total_rows).map_err(
+            |e| match e {
+                ModelError::EngineInvariant { what } => ModelError::EngineInvariant {
+                    what: format!("输出槽 {name}: {what}"),
+                },
+                other => other,
+            },
+        )
+    }
+
     /// **交还 eager 档的瞬态输出**(2026-10-28)。
     ///
     /// 背景:`eval_current` 在**下一步开头**才释放上一步的 `last` 块。捕获档无妨
@@ -595,10 +766,83 @@ impl<D: DeviceClient> GraphPlan<D> {
         })
     }
 
+    /// **按行读"行首 N 个元素"**（防呆门/诊断用；2026-11-27）。
+    ///
+    /// 与 [`Self::read_output_f32`] 的区别：那个整块回读（`tap0` 16 行 × hidden
+    /// = 327KB），而门只需要"每行前几十个数的量级"。这里按行发 `dtoh_batch`
+    /// 分段读（16 × 256B），便宜两个数量级，语义不变。
+    ///
+    /// 返回 `(逐行首 head 元素拼成的 f32 序列, 实际行宽)`。行宽 = 声明元素数 / rows。
+    pub(crate) async fn read_output_f32_rows_head(
+        &mut self,
+        name: &str,
+        rows: usize,
+        head: usize,
+    ) -> Result<(Vec<f32>, usize)> {
+        let out = self
+            .last
+            .get(name)
+            .ok_or_else(|| ModelError::Msg(format!("read_rows_head: 无输出 {name}(先 step)")))?;
+        if rows == 0 {
+            return Err(ModelError::Msg("read_rows_head: rows=0".into()));
+        }
+        let (esize, is_f16, is_bf16) = match out.dtype {
+            Dtype::F16 => (2usize, true, false),
+            Dtype::BF16 => (2usize, false, true),
+            _ => (4usize, false, false),
+        };
+        let row_elems = out.len / rows;
+        if row_elems == 0 {
+            return Err(ModelError::Msg(format!(
+                "read_rows_head: {name} 元素数 {} < rows {rows}",
+                out.len
+            )));
+        }
+        let head = head.min(row_elems);
+        let pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> = (0..rows)
+            .map(|r| (&out.block, r * row_elems * esize, head * esize))
+            .collect();
+        let buf = self.face.dtoh_batch(&pieces).await?;
+        let vals: Vec<f32> = if is_f16 {
+            buf.chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
+        } else if is_bf16 {
+            buf.chunks_exact(2)
+                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
+        } else {
+            buf.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        Ok((vals, row_elems))
+    }
+
     /// face 访问器(crate 内编排层用:turn 切换时的状态重置等
     /// 槽外设备操作;对外仍零暴露 —— face 不出 engine crate)
     pub(crate) fn face_mut(&mut self) -> &mut D {
         &mut self.face
+    }
+
+    /// **FI 表哑输出块**（`flashinfer_fi_plan_sync` 的契约占位；只占位不写）。
+    ///
+    /// 归属 = **本图**（`Owner::System` + `AssetClass::Graph`），每张图仅分配
+    /// 一次。旧实现每步现分配、归 `Turn(t)`：功能正确（N4 兜底会清），但长
+    /// decode 一个 turn 会挂出数百个 2B 块，污染未归还清单（N8）。虚拟算子
+    /// 不读这个块，图活着它就该活着；`close()` 统一归还。
+    pub(crate) async fn fi_plan_out(&mut self) -> Result<owl_iface::contract::Bytes> {
+        if let Some(b) = &self.fi_plan_out {
+            return Ok(b.clone());
+        }
+        let b = {
+            let _scope = self.face.scoped_ctx(Owner::System, AssetClass::Graph);
+            self.face
+                .alloc(owl_iface::contract::Dtype::F16, 1, "fi.plan.sync.out")
+                .await?
+        };
+        self.fi_plan_out = Some(b.clone());
+        Ok(b)
     }
 
     /// 只读面(诊断:句柄计数/账本读 —— 不产生分配)
@@ -624,6 +868,14 @@ impl<D: DeviceClient> GraphPlan<D> {
     /// 某输入槽的元素数(None = 未声明)
     pub fn input_len(&self, name: &str) -> Option<usize> {
         self.inputs.iter().find(|s| s.name == name).map(|s| s.len)
+    }
+
+    /// 某输入槽的**设备块句柄**（S3：把 tap 直接拷进 propose 输入槽）。
+    pub fn input_block(&self, name: &str) -> Option<Bytes> {
+        self.inputs
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.block.clone())
     }
 
     async fn fill_slots(&mut self, fills: &[(&str, &[f32])]) -> Result<()> {
@@ -874,6 +1126,9 @@ impl<D: DeviceClient> GraphPlan<D> {
         if !ids.is_empty() {
             self.face.free(&ids).await?;
         }
+        if let Some(b) = self.fi_plan_out.take() {
+            self.face.free(&[b.id]).await?;
+        }
         Ok(())
     }
 }
@@ -917,6 +1172,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture: false,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1020,6 +1276,37 @@ mod tests {
         sess.close().await.expect("重复 close 幂等");
     }
 
+    /// **N8**：FI plan sync 的哑输出块按图缓存（不是每步现分配），
+    /// `close()` 时归还；否则长 decode 一个 turn 会挂出数百个 2B 块。
+    #[tokio::test]
+    async fn fi_plan_dummy_is_cached_and_released_on_close() {
+        let face = CpuFace::new();
+        let desc = GraphPlanDesc {
+            inputs: vec![InputSlot::f32("x", 4)],
+            outputs: vec![OutputSlot::f32("s", &[1, 4])],
+            capture: false,
+            ..Default::default()
+        };
+        let (mut sess, _) = GraphPlan::plan(
+            face,
+            owl_models::env::EnvProvider::default(),
+            None,
+            desc,
+            |sc: &PlanCtx| -> Result<()> {
+                let x = sc.input("x")?;
+                sc.output("s", &x)?;
+                Ok(())
+            },
+        )
+        .await
+        .expect("plan");
+        let a = sess.fi_plan_out().await.expect("首次分配");
+        let b = sess.fi_plan_out().await.expect("缓存命中");
+        assert_eq!(a.id, b.id, "同一张图必须复用同一个哑输出块");
+        sess.close().await.expect("close");
+        assert!(sess.fi_plan_out.is_none(), "close 应释放哑输出块");
+    }
+
     #[tokio::test]
     async fn warmup_catches_declaration_poison() {
         // 闭包带形状违约([4] + [3] → 毒):plan 边界暴露,不污染业务步
@@ -1029,6 +1316,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture: true,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1072,6 +1360,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture: true,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1132,6 +1421,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             // 本族不加锚定回收(plain 口径:窗内块常驻 —— 历史行为零变化)
             reclaim_capture: false,
@@ -1234,6 +1524,7 @@ mod tests {
             outputs: vec![OutputSlot::f32("s", &[1, 4])],
             capture,
             slab_fixed: false,
+            slab_mb: None,
             debug_probe: false,
             reclaim_capture: true, // ← 唯一差别
             warmup: true,
@@ -1293,5 +1584,48 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod row_layout_tests {
+    use super::*;
+
+    /// 行主序：行组 = 一段连续字节。
+    #[test]
+    fn rows_layout_selects_row_group() {
+        let r = row_ranges_of(RowLayout::Rows, 16 * 100, 2, 8, 8, 16).expect("ranges");
+        assert_eq!(r, vec![(8 * 100 * 2, 8 * 100 * 2)]);
+    }
+
+    /// 块主序（`cand` = 值块 ‖ 索引块）：行组 = **每块一段**，不是连续一段。
+    /// 回归 2026-11-27 M2 采样 P0（按行主序切会跨块）。
+    #[test]
+    fn block_major_layout_selects_per_block_ranges() {
+        // cand: 2 块 × 16 行 × 4 元素 × 4B = 512B
+        let r = row_ranges_of(RowLayout::BlockMajor { blocks: 2 }, 2 * 16 * 4, 4, 8, 8, 16)
+            .expect("ranges");
+        let row = 4 * 4; // 16B
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0], (0 * 16 * row + 8 * row, 8 * row));
+        assert_eq!(r[1], (1 * 16 * row + 8 * row, 8 * row));
+        // 两段之和 = 本行组的全部元素（16 行组 × 2 块 × 4 × 4B）
+        assert_eq!(r.iter().map(|(_, l)| l).sum::<usize>(), 8 * row * 2);
+    }
+
+    #[test]
+    fn row_ranges_reject_bad_inputs() {
+        assert!(
+            row_ranges_of(RowLayout::Rows, 100, 2, 1, 2, 2).is_err(),
+            "越界"
+        );
+        assert!(
+            row_ranges_of(RowLayout::Rows, 0, 2, 0, 1, 2).is_err(),
+            "空槽"
+        );
+        assert!(
+            row_ranges_of(RowLayout::Rows, 11, 2, 0, 1, 2).is_err(),
+            "不整除"
+        );
     }
 }

@@ -366,6 +366,11 @@ pub struct Rel {
 }
 
 impl Rel {
+    /// 盘层子结构（只读）。
+    pub fn disk(&self) -> &DiskStore {
+        &self.disk
+    }
+
     /// 选择层索引（未注册 = `None`）。
     pub fn index(&self) -> Option<&crate::select::MeanKIndex> {
         self.index.as_ref()

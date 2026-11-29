@@ -23,14 +23,34 @@ pub const REC_PER_LAYER: usize = 8;
 pub fn fold_tree(
     model: &Model,
     rec: &[TensorOps],
-    gdns: &[GdnBuffers],
+    // **读态**（2026-11-27）：fold 从 spec 快照读、写主池 ⇒ 两份 state 可不同。
+    gdns_in: &[GdnBuffers],
+    // **写态**；与 `gdns_in` 同一引用 = 旧原地。
+    gdns_out: &[GdnBuffers],
     slots: &TensorOps,
     cu: &TensorOps,
     slot_host: usize,
     m: usize,
     scalar: bool,
 ) -> Result<Vec<TensorOps>, ModelError> {
-    let n_gdn = gdns.len();
+    let n_gdn = gdns_in.len();
+    if gdns_out.len() != n_gdn {
+        return Err(ModelError::Msg(format!(
+            "fold_tree: 读态层数 {} ≠ 写态层数 {}",
+            n_gdn,
+            gdns_out.len()
+        )));
+    }
+    if scalar {
+        // scalar 臂的状态寻址是 host 标量 + 原地核，拆不了出态（见 gdn 层同注）。
+        for (i, (a, b)) in gdns_in.iter().zip(gdns_out.iter()).enumerate() {
+            if a.rec.id != b.rec.id {
+                return Err(ModelError::Msg(format!(
+                    "fold_tree: scalar 臂不支持出态分离（层 {i}）"
+                )));
+            }
+        }
+    }
     if rec.len() != REC_PER_LAYER * n_gdn {
         return Err(ModelError::Msg(format!(
             "fold_tree: 记录数 {} ≠ 8 × GDN 层数 {}",
@@ -52,7 +72,8 @@ pub fn fold_tree(
         roots.extend(fold_layer(
             net,
             &rec[gi * REC_PER_LAYER..(gi + 1) * REC_PER_LAYER],
-            &gdns[gi],
+            &gdns_in[gi],
+            &gdns_out[gi],
             slots,
             slot_host,
             cu,

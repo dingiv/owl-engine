@@ -113,6 +113,22 @@ fn ar_reduce_grid(dt: Dtype, bytes: u64) -> (u32, u32, u32) {
     (want.min(cap) as u32, 1, 1)
 }
 
+/// **stage 的栅格**(2026-11-27 实测定谳;与 reduce **同式**但理由不同)。
+///
+/// 曾经这里直接写 `ar_reduce_grid(..)` —— 语义上是**抄错**(reduce 的自适应
+/// 栅格被借给了 stage),但它**恰好是对的**:
+/// - 设计注记 §25/§27.7 说「stage 是 copy 核,单块 114 GB/s 就够」——
+///   那是**小包**(decode 10KB)的结论;
+/// - 本代模型**prefill 的每层 MLP down_proj AR ≈ 768KB**,单块实测
+///   **0.579ms**,而按 reduce 同式取 8 块只要 **0.403ms**(-30%)。
+/// 两次都测过(A/B:单块 vs 自适应),故保留自适应,只是**显式命名**,
+/// 免得后人按旧注记"修回单块"(那会让 prefill 的 AR 慢 30%)。
+fn ar_stage_grid(dt: Dtype, bytes: u64) -> (u32, u32, u32) {
+    // 同式理由:stage 与 reduce 一样是**带宽受限的整块搬运**,每线程 16B 向量
+    // 数甜点相同;协议侧的差异只体现在核内(单写者游标/两级等待),与栅格无关。
+    ar_reduce_grid(dt, bytes)
+}
+
 /// **在飞线程总数上限**(见上注:块数×块内线程数才是那一维)。
 pub(crate) const MAX_THREADS: u64 = 32 * 256; // = 8192;块数甜点 32 × 块内 256
 
@@ -270,7 +286,7 @@ impl KernelFamily for CommArStageRuntime {
             call.bytes(),
             call.slot_bytes(),
             call.slab_off(),
-            ar_reduce_grid(call.local().dtype, call.bytes()),
+            ar_stage_grid(call.local().dtype, call.bytes()),
         )?;
         Ok(out)
     }

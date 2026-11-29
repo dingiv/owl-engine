@@ -455,7 +455,8 @@ pub struct DiagEnv {
 }
 
 /// 解释器内存治理（内部/测试面；`no_reclaim` 仍来自 `[store]`）。
-/// `block_pool_bytes` 的配置键已退休，生产固定 0；测试可直接注入。
+/// `block_pool_bytes` 的配置键已退休；生产固定 256MiB（2026-11-28 N1），
+/// 测试可直接注入覆盖。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterpEnv {
     /// 块池预算字节（0 = 关 = 逐节点 alloc/free；仅测试注入）
@@ -640,9 +641,14 @@ impl EnvProvider {
                 live_diag: cfg.probes.live_diag,
             },
             interp: InterpEnv {
-                // 配置键已退休：解释器块池固定关（0）；实验面由测试直接注入
-                // `InterpEnv.block_pool_bytes`，不再从 OwlConfig 读。
-                block_pool_bytes: 0,
+                // **2026-11-28 N1 翻案**：tiny-T prefill 的 160ms 固定成本
+                // = 无池时逐节点 `launch().await`（5k 次阻塞往返），不是
+                // 计算墙。256MiB 池把发射攒成批；tail 61 tok
+                // eval 146→42ms，1.3k B TTFT 1.36→0.94–1.13s，C2 p99
+                // 163→140ms。池只延迟 free，不预分配；峰值上限 +128MiB。
+                // 旧“生产固定 0”结论基于大 chunk（GPU 已满）—— 对 tiny-T
+                // 不成立。仍可由测试直接注入 InterpEnv 覆盖预算。
+                block_pool_bytes: 128 << 20,
                 no_reclaim: cfg.store.no_reclaim,
             },
             int8_verify_pack4: d.int8_verify_pack4,

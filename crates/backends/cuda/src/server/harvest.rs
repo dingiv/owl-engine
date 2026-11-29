@@ -754,41 +754,74 @@ impl GpuServer {
             }
         }
         // ④ 完成回调:逐段逐片 conn.put(DMA 已完成)+ 回池 + 回执
+        //
+        // **落宿主拷到「宿主拷贝线程」执行**（2026-11-27 §10.19）：
+        // 派发线程是**单条**的 —— 宿主分页拷贝慢到秒级时,它会把后续所有
+        // finish/回执堵在队头（引擎侧 `face.sync` 6.4 s、`spec.bnd.snap` 13 s
+        // 就是这么来的）。这里只做**交接**（便宜），拷贝本身仍串行（同序），
+        // 但不再挡设备回执。拷贝线程缺席(关停中)⇒ 就地做,回执绝不丢。
         let cell = std::sync::Arc::new(std::sync::Mutex::new(Some((conn, ack))));
         let cell2 = cell.clone();
         let pool = self.pool.clone();
+        let host_copy = self.host_copy.clone();
         // 分相:t_dma 从入队时刻起算(含等待流),t_put 只跑宿主拷贝
         let t_dma = std::sync::Arc::new(std::time::Instant::now());
         let t_dma2 = t_dma.clone();
         let segs2 = segs.clone();
         let finish: Finish = Box::new(move || {
             swap_phase("srv.swap.out.dma", *t_dma2);
-            let t_put = std::time::Instant::now();
+            let hand = std::time::Instant::now();
             let (mut conn, ack) = match cell2.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 Some(x) => x,
                 None => return,
             };
-            for (si, (lo, hi)) in segs2.iter().enumerate() {
-                let st = &stags[si];
-                let bytes = st.as_bytes();
-                let mut cursor = 0usize;
-                for p in &pieces[*lo..*hi] {
-                    if let Err(e) = conn.put(p.slot, p.conn_off, &bytes[cursor..cursor + p.len]) {
-                        for s in stags {
-                            pool.put(s);
+            let job: Finish = Box::new(move || {
+                // 拷贝线程排队深度（派发线程交接 → 这里开跑）
+                swap_phase("srv.hostcopy.wait", hand);
+                let t_put = std::time::Instant::now();
+                for (si, (lo, hi)) in segs2.iter().enumerate() {
+                    let st = &stags[si];
+                    let bytes = st.as_bytes();
+                    let mut cursor = 0usize;
+                    for p in &pieces[*lo..*hi] {
+                        if let Err(e) = conn.put(p.slot, p.conn_off, &bytes[cursor..cursor + p.len])
+                        {
+                            for s in stags {
+                                pool.put(s);
+                            }
+                            swap_phase("srv.swap.out.put", t_put);
+                            ack.send(Err(e));
+                            return;
                         }
-                        swap_phase("srv.swap.out.put", t_put);
-                        ack.send(Err(e));
-                        return;
+                        cursor += p.len;
                     }
-                    cursor += p.len;
+                }
+                for s in stags {
+                    pool.put(s);
+                }
+                swap_phase("srv.swap.out.put", t_put);
+                ack.send(Ok(conn));
+            });
+            match host_copy {
+                Some(tx) => match tx.send(job) {
+                    Ok(()) => {}
+                    // 线程已收摊(关停中):拿回闭包就地做 —— 回执不许丢
+                    Err(std::sync::mpsc::SendError(job)) => {
+                        owl_shared::log_warn!(
+                            "swap-out",
+                            "宿主拷贝线程缺席(收摊中)⇒ 落宿主就地执行(回执不丢)"
+                        );
+                        job();
+                    }
+                },
+                None => {
+                    owl_shared::log_warn!(
+                        "swap-out",
+                        "宿主拷贝线程未装配 ⇒ 落宿主就地执行(派发线程)"
+                    );
+                    job();
                 }
             }
-            for s in stags {
-                pool.put(s);
-            }
-            swap_phase("srv.swap.out.put", t_put);
-            ack.send(Ok(conn));
         });
         if let Err(e) = self.notify(&stream, finish) {
             if let Some((_, a)) = cell.lock().unwrap_or_else(|p| p.into_inner()).take() {

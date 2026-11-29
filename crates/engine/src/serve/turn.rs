@@ -380,6 +380,11 @@ pub(crate) struct ActiveTurn {
     /// 最新边界快照的 token offset（页对齐；v4 布局用）。
     pub(crate) last_snap_at: Option<usize>,
     pub(crate) prompt_ids: Vec<u32>,
+    /// **DFlash2 文本影子序列**（2026-11-29）：图片/pad/vision 边界剔除后的
+    /// 文本 token；草稿只按这条序列的紧凑 position 编解码。
+    pub(crate) draft_text_ids: Vec<u32>,
+    /// 原 prompt 下标 → 紧凑文本 position（长度 = prompt + 1）。
+    pub(crate) draft_text_prefix: Vec<usize>,
     /// 页对齐的消息边界快照点（token offset；空 = 关闭/未识别）
     pub(crate) msg_snaps: Vec<usize>,
     /// 与 `msg_snaps` 同序的角色（Tail / History；v4）
@@ -448,6 +453,16 @@ pub(crate) struct ActiveTurn {
     /// AL 2.97→0.49);B4 降级三态残留 = 下 turn 带病起步。生命周期卡对
     /// 后此类跨 turn 污染结构性消失(2026-10-10)。
     pub(crate) spec: TurnSpecState,
+}
+
+impl ActiveTurn {
+    /// 下一枚生成 token 在**文本影子序列**里的紧凑 position。
+    /// 生成 token 全是文本；图片只在 prompt 里，不进入 draft。
+    pub(crate) fn draft_text_pos(&self) -> usize {
+        // `out.last()` 是当前 anchor；它的位置 = 文本前缀长 + 已发射数 - 1。
+        // 首 token 时 out.len()=1 ⇒ pos = text_len；不能写成 +out.len()（多 1）。
+        self.draft_text_ids.len() + self.out.len().saturating_sub(1)
+    }
 }
 
 /// turn 域 spec 状态(生命周期 = ActiveTurn;见上)
@@ -681,6 +696,25 @@ impl TurnLedger {
     /// 按 id 取活跃 turn(批执行面;不依赖执行选择器)。
     pub(crate) fn active_by_id(&self, id: u64) -> Option<&ActiveTurn> {
         self.active.iter().find(|a| a.id == id)
+    }
+
+    /// **并发 spec 的快照失效**：`DraftBank` 只有一份 spec GDN 回滚缓冲，
+    /// 任一 turn 重新拍摄都会覆盖它。多 turn 交错时，其他 turn 原先的
+    /// `spec_snap_valid=true` 会指向别人的 GDN 态 —— 部分接受后的回滚
+    /// 恢复出错值，后续 verify 与草稿错位（实测两路 115k：一路 AL 1.63，
+    /// 一路全 mask、AL 1.00）。拍摄前把其他活跃 turn 标脏，强制它们下轮
+    /// 重新拍摄；单 turn 路径零变化。
+    ///
+    /// 返回被标脏的 turn 数（诊断/测试可断言）。
+    pub(crate) fn invalidate_spec_snaps_except(&mut self, keep: u64) -> usize {
+        let mut n = 0;
+        for a in &mut self.active {
+            if a.id != keep && a.spec.spec_snap_valid {
+                a.spec.spec_snap_valid = false;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// **移除活跃 turn**(终局;执行选择器一并清理)。

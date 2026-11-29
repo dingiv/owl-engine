@@ -100,6 +100,12 @@ pub struct StepProbes {
     pub dflash_probe: bool,
     /// 草稿逐位追踪（只打已在关键路径读回的 draft/accept 账；TP2 可用）
     pub draft_trace: bool,
+    /// **M2 合批竞态二分**（见 `ProbesCfg`；只加 dtoh/sync）
+    pub m2_diag_verify: bool,
+    pub m2_diag_stage: bool,
+    pub m2_diag_rows: bool,
+    /// **强制 eager fold**（fold 路径恒等门用；生产恒 false）
+    pub force_eager_fold: bool,
     /// 渲染后 prompt 落盘诊断(原 OWL_PROMPT_DUMP;2026-10-15 收编)
     pub prompt_dump: bool,
     /// KV 页差分落点(原 OWL_KV_DUMP,同上收编)
@@ -126,6 +132,10 @@ impl StepProbes {
             trace_gate: p.trace_gate,
             dflash_probe: p.dflash_probe,
             draft_trace: p.draft_trace,
+            m2_diag_verify: p.m2_diag_verify,
+            m2_diag_stage: p.m2_diag_stage,
+            m2_diag_rows: p.m2_diag_rows,
+            force_eager_fold: p.force_eager_fold,
             prompt_dump: p.prompt_dump,
             // ⚠️ `0` = 关(与 full.toml 的文档口径一致):`Option` 会把 toml 的
             // `kv_dump_at = 0` 解析成 **Some(0)** —— 那意味着"每个请求 pos 0
@@ -193,6 +203,193 @@ pub struct RunningEngine<D: DeviceClient> {
     pub(crate) pending_out: Option<PendingOut>,
     /// **磁盘 I/O 运行层**（S6）：配额 + 溢写/回填编排；store 只出计划/记账。
     pub(crate) disk: crate::mem::disk_runtime::PendingUnlinks,
+    /// **草稿 ring 的内容标签账**（2026-11-27 §10.18；纯 host，零设备 I/O）。
+    pub(crate) draft_ring: DraftRingLedger,
+    /// **持久块表当前归属的 turn**（`write_bt` 写的是单张共享 `bt` 块）。
+    ///
+    /// 并发档两个 turn 各有块表；`begin_dev`/decode 跨页只写“当前执行者”的
+    /// 表。W1 decode 用持久 `bt_leaf`，所以**换 turn 前必须确认/重写**，
+    /// 否则会读到另一 turn 的页链（prefill+decode 交织时静默错页）。
+    pub(crate) bt_owner: Option<u64>,
+}
+
+/// 草稿 ring 覆盖区间的**唯一扩区间规则**（§10.18）：只有与前一区间相邻
+/// （或首次）的写才扩；**跳开的写不扩** —— 那是洞，洞里是别的 turn 的残留
+/// （降级档 `decode.sync` 8 步一跳就靠这条把洞挡在区间之外）。
+/// `lo > upto` = 空集。纯 host，零设备 I/O。
+pub(crate) fn draft_cover_extend(lo: &mut usize, upto: &mut usize, start: usize, len: usize) {
+    let end = start + len;
+    if *lo > *upto {
+        *lo = start;
+        *upto = end;
+    } else if start <= *upto && end >= *lo {
+        *lo = (*lo).min(start);
+        *upto = (*upto).max(end);
+    }
+}
+
+/// 一行草稿 ring 的「内容标签」：**这段草稿 KV 覆盖的是哪段 token**。
+#[derive(Clone)]
+struct DraftRingTag {
+    /// 收尾那次 `claim` 拿到的写权代号
+    gen: u64,
+    /// 覆盖区间 `[lo, upto)`（ring 只装得下最近 `draft_ring_slots` 位 ⇒ lo 是
+    /// 被环回挤掉的位置；`[0, lo)` 本来就不在 ring 里、也在草稿窗口之外）
+    lo: usize,
+    upto: usize,
+    /// 该区间的 token 原文（**逐 token 比**，不用哈希 —— 最多 4128 个 u32）
+    toks: Vec<u32>,
+}
+
+impl DraftRingTag {
+    /// 新 turn 的 `[lo, cached)` 是否与本标签**逐 token 同源**，且覆盖了草稿
+    /// 当前可见的整个滑窗。
+    ///
+    /// 只比 token 不够：ring 是环形槽，上一轮生成可能把 prompt 的窗口头挤掉；
+    /// 此时 `[lo, cached)` 仍然同源，但 `[cached-window, lo)` 已经是别的绝对位置。
+    /// 草稿 propose 会读这半个窗口 ⇒ drafts/AL 随历史漂移。
+    fn covers(&self, prompt: &[u32], cached: usize) -> bool {
+        if cached < self.lo || cached > self.upto || prompt.len() < cached {
+            return false;
+        }
+        let canonical_lo = cached.saturating_sub(owl_models::layers::dflash2::DRAFT_SLIDING_WINDOW);
+        if self.lo > canonical_lo {
+            return false;
+        }
+        let n = cached - self.lo;
+        n <= self.toks.len() && self.toks[..n] == prompt[self.lo..cached]
+    }
+}
+
+/// **草稿 ring 的沿用判定账**（2026-11-27 §10.18）。
+///
+/// 背景：DFlash2 草稿 KV 是 per-ring、**turn 域**的（不随前缀缓存落盘/进快照）。
+/// 前缀命中时只剩两条路：**清零**（安全，但草稿丢了前缀上下文 ⇒ 复制类
+/// workload 实测 AL 6.85→4.48 / decode 250→170 t/s）或**沿用上一轮留下的 ring**。
+///
+/// 沿用的正确性靠三条，缺一不可：
+/// ① **内容同源**：ring 里 `[lo, cached)` 那段 token 与本轮 prompt 的同一区间
+///    **逐 token 相等**（草稿 K 带绝对 rope，位置不同就不可复用；区间是绝对
+///    位置，天然把位置钉住）。
+/// ② **窗口完整**：`lo <= cached - sliding_window`，即草稿当前可见的整个
+///    滑窗都在 ring 的连续覆盖里；只有 token 同源但缺窗口头 ⇒ 清零。
+/// ③ **没被别的 turn 动过**：`gen` = 行的写权代号，每次 turn 起点 +1；标签记的
+///    是写下它的那次代号，不等 ⇒ 期间有别的 turn 用过这一行 ⇒ 一律清零。
+///
+/// 纯 host，零设备 I/O；行数 = `gdn_slots`。
+#[derive(Default)]
+pub(crate) struct DraftRingLedger {
+    gen: Vec<u64>,
+    tag: Vec<Option<DraftRingTag>>,
+}
+
+impl DraftRingLedger {
+    pub(crate) fn new(rows: usize) -> Self {
+        Self {
+            gen: vec![0; rows.max(1)],
+            tag: vec![None; rows.max(1)],
+        }
+    }
+
+    /// 本 turn 取得 `row` 的写权，并回答「能否沿用上一轮留下的草稿 KV」。
+    /// `Some((lo, upto))` = 可沿用（`[lo, cached)` 逐 token 同源，且覆盖完整
+    /// 滑窗；ring 连续覆盖到 `upto`）。
+    pub(crate) fn claim(
+        &mut self,
+        row: usize,
+        prompt: &[u32],
+        cached: usize,
+        trace: bool,
+    ) -> Option<(usize, usize)> {
+        let gen = *self.gen.get(row)?;
+        let tag = self.tag.get(row).cloned().flatten();
+        let reuse = match &tag {
+            Some(t) if t.gen == gen && cached > 0 && t.covers(prompt, cached) => {
+                Some((t.lo, t.upto))
+            }
+            _ => None,
+        };
+        if trace && reuse.is_none() {
+            let why = match tag {
+                None => "无标签".to_string(),
+                Some(t) if t.gen != gen => format!("写权代号不符(tag={} 现={gen})", t.gen),
+                Some(_) if cached == 0 => "cached=0".to_string(),
+                Some(t) if cached < t.lo => format!("cached={cached} < lo={}", t.lo),
+                Some(t) if cached > t.upto => format!("cached={cached} > 覆盖={}", t.upto),
+                Some(_) if prompt.len() < cached => "prompt 太短".to_string(),
+                Some(t)
+                    if t.lo
+                        > cached
+                            .saturating_sub(owl_models::layers::dflash2::DRAFT_SLIDING_WINDOW) =>
+                {
+                    format!(
+                        "缺窗口头(lo={} canonical={})",
+                        t.lo,
+                        cached.saturating_sub(owl_models::layers::dflash2::DRAFT_SLIDING_WINDOW)
+                    )
+                }
+                Some(t) => format!("token 不符(lo={} 长度={})", t.lo, t.toks.len()),
+            };
+            owl_shared::log_info!("spec-diag", "草稿 ring 不可沿用:slot={row} {why}");
+        }
+        self.tag[row] = None;
+        self.gen[row] = gen.wrapping_add(1);
+        reuse
+    }
+
+    /// 冷 turn（无前缀命中）：只取得写权、作废这一行上的旧标签。
+    pub(crate) fn claim_cold(&mut self, row: usize) {
+        if let Some(g) = self.gen.get_mut(row) {
+            *g = g.wrapping_add(1);
+        }
+        if let Some(t) = self.tag.get_mut(row) {
+            *t = None;
+        }
+    }
+
+    /// turn 正常收尾：登记本 turn 在 `row` 上留下的连续覆盖（`fed` = prompt++out）。
+    pub(crate) fn seal(
+        &mut self,
+        row: usize,
+        prompt: &[u32],
+        out: &[u32],
+        lo: usize,
+        upto: usize,
+        ring_slots: usize,
+    ) {
+        let Some(gen) = self.gen.get(row).copied() else {
+            return;
+        };
+        let fed = prompt.len() + out.len();
+        // 只保留 `fed` 以内、且 ring 装得下的尾段
+        let upto = upto.min(fed);
+        let lo = lo.max(upto.saturating_sub(ring_slots.max(1)));
+        if upto <= lo {
+            self.tag[row] = None;
+            return;
+        }
+        let mut toks = Vec::with_capacity(upto - lo);
+        for p in lo..upto {
+            toks.push(if p < prompt.len() {
+                prompt[p]
+            } else {
+                out[p - prompt.len()]
+            });
+        }
+        self.tag[row] = Some(DraftRingTag {
+            gen,
+            lo,
+            upto,
+            toks,
+        });
+    }
+
+    /// turn 异常收尾（弃置/中断）：ring 内容不再可信。
+    pub(crate) fn invalidate(&mut self, row: usize) {
+        if let Some(t) = self.tag.get_mut(row) {
+            *t = None;
+        }
+    }
 }
 
 /// **在飞的下沉命令**(分离式换出)。
@@ -672,6 +869,30 @@ impl<D: DeviceClient> RunningEngine<D> {
     /// 只读版(同上)。
     pub(crate) fn tspec_ref(&self) -> Result<&TurnSpecState> {
         self.turns.tspec_ref()
+    }
+
+    // ── **门用控制面**（仅供 `tests/` 在同一 boot 内逐臂切档；生产不调）──
+    //
+    // 为什么要有：fold/合批的恒等门必须"唯一变量"——同一 boot、同一权重，
+    // 只切 fold 路径/合批开关，逐 token 比。编译期常量做不到单 boot A/B。
+
+    /// 切"合批 spec 是否可用"（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
+    /// 顺带清 `batch_verify_disabled` 闩锁（否则上一臂的防呆门会污染下一臂）。
+    pub fn set_batch_spec_enabled(&mut self, on: bool) {
+        self.dev.spec_rt.batch_spec_enabled = on;
+        self.dev.spec_rt.batch_verify_disabled = false;
+        self.dev.spec_rt.batch_gate_tick = 0;
+    }
+
+    /// 切"eager fold"（`fold 图` ↔ `eager 记录重放`）。
+    /// ⚠️ TP 档下 eager fold 有已知算术错误（见设计卷 §10.13），门里请按档取舍。
+    pub fn set_force_eager_fold(&mut self, on: bool) {
+        self.dev.spec_rt.force_eager_fold = on;
+    }
+
+    /// 本 build 是否**装了**合批 verify 图（≠ 运行期开关）。
+    pub fn batch_spec_available(&self) -> bool {
+        self.dev.graphs.has_spec_batch()
     }
 
     pub fn submit(&mut self, prompt: impl Into<String>, max_new: usize) -> Result<u64> {
@@ -5363,6 +5584,15 @@ impl<D: DeviceClient> RunningEngine<D> {
                         }
                         r
                     }
+                    StepAction::BatchSpec { rows } => {
+                        let saved = self.dev.phase();
+                        self.set_phase(owl_models::env::EvalPhase::Spec);
+                        owl_shared::timer_start!("engine.phase.spec.batch");
+                        let r = self.execute_batch_spec_round(rows).await;
+                        owl_shared::timer_end!("engine.phase.spec.batch");
+                        self.set_phase(saved);
+                        r
+                    }
                     StepAction::SpecRound {
                         token,
                         pos,
@@ -5375,7 +5605,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                         self.set_phase(owl_models::env::EvalPhase::Spec);
                         owl_shared::timer_start!("engine.phase.spec");
                         let r = self
-                            .execute_spec_round(token, pos, kv_slots, gdn_slot, grew, depth)
+                            .execute_spec_round(token, pos, kv_slots, gdn_slot, grew, depth, None)
                             .await;
                         owl_shared::timer_end!("engine.phase.spec");
                         self.set_phase(saved);
@@ -5606,5 +5836,167 @@ mod generation_target_tests {
                 "depth=0 时 alloc 面 = 旧式（{p}+{m}）"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod draft_ring_tests {
+    use super::*;
+
+    /// 一次「冷 turn → 收尾」的便捷封装：prompt = ids[..n_prompt]，其余是生成。
+    fn seal_after_cold(
+        led: &mut DraftRingLedger,
+        row: usize,
+        ids: &[u32],
+        n_prompt: usize,
+        lo: usize,
+        upto: usize,
+        ring_slots: usize,
+    ) {
+        led.claim_cold(row);
+        led.seal(
+            row,
+            &ids[..n_prompt],
+            &ids[n_prompt..],
+            lo,
+            upto,
+            ring_slots,
+        );
+    }
+
+    /// 覆盖区间规则：相邻才扩，跳开的写（降级档同步的洞）**不许**算进区间。
+    #[test]
+    fn cover_interval_never_spans_holes() {
+        let (mut lo, mut upto) = (usize::MAX, 0usize);
+        draft_cover_extend(&mut lo, &mut upto, 0, 72); // prefill 全段
+        assert_eq!((lo, upto), (0, 72));
+        // 正常 spec 轮：紧接其后 ⇒ 扩
+        draft_cover_extend(&mut lo, &mut upto, 72, 8);
+        assert_eq!((lo, upto), (0, 80));
+        // 降级档 8 步一跳：pos=88 与前段 [..80) 之间有洞 ⇒ 不扩
+        draft_cover_extend(&mut lo, &mut upto, 88, 1);
+        assert_eq!((lo, upto), (0, 80), "洞里的行不属于本 turn，绝不能算已覆盖");
+        // 洞被后续连续写补上 ⇒ 才可继续扩
+        draft_cover_extend(&mut lo, &mut upto, 80, 8);
+        assert_eq!((lo, upto), (0, 88));
+    }
+
+    /// 首次写可以**不从 0 起**（清零档只 encode 了 `[cached, prompt)`）。
+    #[test]
+    fn cover_interval_starts_at_first_write() {
+        let (mut lo, mut upto) = (usize::MAX, 0usize);
+        draft_cover_extend(&mut lo, &mut upto, 64, 8);
+        assert_eq!((lo, upto), (64, 72));
+        // 往回邻接 ⇒ 下界跟着降
+        draft_cover_extend(&mut lo, &mut upto, 32, 32);
+        assert_eq!((lo, upto), (32, 72));
+    }
+
+    /// 命中的正路：同源 token + `cached <= upto` ⇒ 沿用，并返回区间。
+    #[test]
+    fn claim_reuses_when_prefix_matches() {
+        let mut led = DraftRingLedger::new(2);
+        let ids: Vec<u32> = (0..100).collect();
+        // prompt 72 位 + 生成 28 位 = fed 100；连续覆盖到 100
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            Some((0, 100)),
+            "同源 ⇒ 沿用"
+        );
+        // 标签被这一次 claim 消费掉（同一行同一 turn 只判一次）
+        assert_eq!(led.claim(0, &ids[..72], 64, false), None);
+    }
+
+    /// 判据的否定面：token 不同 / cached 超出覆盖 / 被别的 turn 动过 / 弃置。
+    ///
+    /// ⚠️ `cached` 永远 ≤ prompt 长度（引擎不变量）；这里只造**可能出现的**输入。
+    #[test]
+    fn claim_rejects_mismatch_and_foreign_write() {
+        let mut led = DraftRingLedger::new(2);
+        let ids: Vec<u32> = (0..100).collect();
+
+        // ① token 不同（第 63 位不一致）
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        let mut bad = ids[..72].to_vec();
+        bad[63] = 999;
+        assert_eq!(led.claim(0, &bad, 64, false), None, "内容不同必须清零");
+
+        // ② cached 超出覆盖上界（覆盖只到 60）
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 60, 2080);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            None,
+            "cached>upto 必须清零"
+        );
+
+        // ③ cached == upto 是边界正例
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 64, 2080);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            Some((0, 64)),
+            "cached==upto 可用"
+        );
+
+        // ④ 期间别的 turn 用过这一行（写权代号变了）
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        led.claim_cold(0);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            None,
+            "写权代号不符必须清零"
+        );
+
+        // ⑤ 异常收尾（弃置）后不可沿用
+        seal_after_cold(&mut led, 0, &ids, 72, 0, 100, 2080);
+        led.invalidate(0);
+        assert_eq!(
+            led.claim(0, &ids[..72], 64, false),
+            None,
+            "弃置过的行必须清零"
+        );
+    }
+
+    /// 区间被 ring 容量截尾：只保留装得下的尾段，且不被 `fed` 撑破。
+    #[test]
+    fn seal_clips_to_ring_and_fed() {
+        let mut led = DraftRingLedger::new(1);
+        let ids: Vec<u32> = (0..300).collect();
+        // prompt 300 位、无生成；ring 只装 128 位、区间声明到 500（> fed=300）
+        // ⇒ 应落 [172, 300)（头 172 位被环回挤掉，它们也在草稿窗口之外）
+        seal_after_cold(&mut led, 0, &ids, 300, 0, 500, 128);
+        let tag = led.tag[0].as_ref().expect("seal 后必须有标签");
+        assert_eq!(
+            (tag.lo, tag.upto),
+            (172, 300),
+            "upto 截到 fed，lo 按 ring 容量截头"
+        );
+        // cached 落在被截掉的头部（< lo）⇒ 不可沿用
+        seal_after_cold(&mut led, 0, &ids, 300, 0, 300, 128);
+        assert_eq!(led.claim(0, &ids, 100, false), None, "lo 以下无内容可用");
+    }
+
+    /// **canonical 窗口门**：ring 必须覆盖 `[cached-window, cached)`。
+    /// 只有 `[lo, cached)` 同源、但窗口头被上一轮输出挤掉 ⇒ 不许沿用。
+    #[test]
+    fn claim_requires_full_canonical_window() {
+        let mut led = DraftRingLedger::new(1);
+        let ids: Vec<u32> = (0..4096).collect();
+
+        // lo 早于 canonical(3000-2048=952) ⇒ 窗口完整
+        seal_after_cold(&mut led, 0, &ids, 4096, 100, 3000, 4096);
+        assert_eq!(
+            led.claim(0, &ids, 3000, false),
+            Some((100, 3000)),
+            "lo <= canonical 可用"
+        );
+
+        // lo=1000 晚于 canonical=952：缺 48 个窗口头 token ⇒ 必须清零
+        seal_after_cold(&mut led, 0, &ids, 4096, 1000, 3000, 4096);
+        assert_eq!(
+            led.claim(0, &ids, 3000, false),
+            None,
+            "缺窗口头必须清零，不能拿半窗口草稿去 propose"
+        );
     }
 }

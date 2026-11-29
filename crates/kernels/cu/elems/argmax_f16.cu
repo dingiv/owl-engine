@@ -119,6 +119,21 @@ extern "C" __global__ void owl_argmax_f32idx_f16(
     if (threadIdx.x == 0) out[0] = (float)i;
 }
 
+// **逐行 argmax(2026-11-26)**:一行一块(grid.y = 行号),out[row] = argmax(x[row*stride, +n))。
+// 归约体与单行版**逐位同源**(同一个 `owl_argmax_reduce`、同一平局取小索引) ⇒ 与
+// "逐行各来一发"结果相同,只是把 rows 次发射压成 1 次(verify T=16 时 16 发 → 1 发)。
+extern "C" __global__ void owl_argmax_rows_f32idx_f16(
+    const __half* __restrict__ x,   // [rows, stride]
+    int n,                          // 本行扫描宽度
+    int stride,                     // 行步长(元素)
+    float* __restrict__ out) {      // [rows]
+    const int row = blockIdx.y;
+    float v = 0.0f;
+    int i = -1;
+    owl_argmax_reduce(x, n, row * stride, &v, &i);
+    if (threadIdx.x == 0) out[row] = (float)i;
+}
+
 // (值,索引) 版(2026-10-26 分布式 argmax):out[0]=max 值,out[1]=索引。
 // 语义与索引版逐位同源(同一个归约体)⇒ 两半表合并时 `val` 比较可信。
 extern "C" __global__ void owl_argmax_validx_f16(
@@ -130,4 +145,23 @@ extern "C" __global__ void owl_argmax_validx_f16(
     int i = -1;
     owl_argmax_reduce(x, n, offset, &v, &i);
     if (threadIdx.x == 0) { out[0] = v; out[1] = (float)i; }
+}
+
+// **逐行 (值,索引) 版**(2026-11-27):out[row*2]=max 值,out[row*2+1]=索引。
+// 一行一块(grid.y = rows),归约体与单行版逐位同源。
+// 用途:M2 批 verify 的 `tokv` 槽(rows = W·(depth+1),可 >16)——
+// 旧的 `Concat` 装配只有 16 个输入槽,rows>16 时会越界读。
+extern "C" __global__ void owl_argmax_validx_rows_f16(
+    const __half* __restrict__ x,   // [rows, stride]
+    int n,                          // 本行扫描宽度
+    int stride,                     // 行步长(元素)
+    float* __restrict__ out) {      // [rows, 2] = [max 值, argmax 索引]
+    const int row = blockIdx.y;
+    float v = 0.0f;
+    int i = -1;
+    owl_argmax_reduce(x, n, row * stride, &v, &i);
+    if (threadIdx.x == 0) {
+        out[row * 2] = v;
+        out[row * 2 + 1] = (float)i;
+    }
 }

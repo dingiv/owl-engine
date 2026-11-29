@@ -986,6 +986,10 @@ pub(super) struct GpuCtx {
     graph_refs: std::cell::RefCell<GraphRefs>,
     /// 图注册表:id → 实例化图(重放用)
     graphs: HashMap<GraphId, GraphHolder>,
+    /// **图流指纹去重集(诊断,2026-11-26)**:每个图首次回放时打印一次
+    /// 「回放流 vs STREAM_COMPUTE」的指针是否相同 —— 若不同，所有 face 级
+    /// `sync()` 都在同步错的流，可一次性解释 TP2 合批"同步在等却无效"。
+    logged_graph_streams: std::collections::HashSet<GraphId>,
     next_graph: GraphId,
     /// 块账房:id → 块条目(账长/账本身份/dtype/shape)
     blocks: HashMap<u64, BlockEntry>,
@@ -1369,6 +1373,7 @@ impl GpuCtx {
             capture: None,
             graph_refs: Default::default(),
             graphs: HashMap::new(),
+            logged_graph_streams: std::collections::HashSet::new(),
             next_graph: 1,
             blocks: HashMap::new(),
             next_block: 1,
@@ -2156,6 +2161,32 @@ impl GpuCtx {
         };
         unsafe { crate::ffi::graph_launch(exec, cu_stream) }
             .map_err(|e| ModelError::Msg(format!("graph_launch({gid}): {e:?}")))?;
+        // **流指纹**:每个图首次回放检查一次。`same=false` ⇒ 该图不在 COMPUTE
+        // 流上回放 ⇒ 「同一流 FIFO = 结构有序」的假设失守（fold/verify/propose
+        // 的免栅栏优化依赖它）⇒ **无条件告警**，不许静默（`srv_timing` 只增 INFO）。
+        if self.logged_graph_streams.insert(gid) {
+            let compute = stream.cu_stream();
+            let same = std::ptr::eq(cu_stream, compute);
+            if same {
+                if self.srv_timing {
+                    self.sink.logf(
+                        owl_shared::log::LVL_INFO,
+                        "graph-stream",
+                        format_args!(
+                            "gid={gid} replay={cu_stream:p} compute={compute:p} same=true"
+                        ),
+                    );
+                }
+            } else {
+                self.sink.logf(
+                    owl_shared::log::LVL_WARN,
+                    "graph-stream",
+                    format_args!(
+                        "gid={gid} 不在 COMPUTE 流回放(replay={cu_stream:p} compute={compute:p}) ⇒                          fold/verify 的流序假设失守；请复审同步面"
+                    ),
+                );
+            }
+        }
         if prof {
             self.sink.logf(
                 owl_shared::log::LVL_DEBUG,
@@ -2240,7 +2271,7 @@ impl GpuCtx {
         let cap_total = cap.cap;
         let (off, cap_n) = cap.arena.carve(n, cap_total).ok_or_else(|| {
             ModelError::Msg(format!(
-                "捕获 slab 耗尽:需 {n}B(峰值 {cap_total} 已满)—— 探针定尺失准或 OWL_CAPTURE_SLAB_MB 固定档过小"
+                "捕获 slab 耗尽(块 {name}):需 {n}B(峰值 {cap_total} 已满)—— 探针定尺失准或 OWL_CAPTURE_SLAB_MB 固定档过小"
             ))
         })?;
         let local = self.next_block;
@@ -3427,7 +3458,10 @@ mod tests {
     #[test]
     fn vram_guard_counts_pool_free_pages() {
         // 2026-11-25 现场：驱动余 8MiB、reserve 20MiB、池 free 289MiB。
-        assert_eq!(VramGuard::alloc_avail(8 << 20, 20 << 20, 289 << 20), 289 << 20);
+        assert_eq!(
+            VramGuard::alloc_avail(8 << 20, 20 << 20, 289 << 20),
+            289 << 20
+        );
         // 没有池 free 时仍是原来的严格口径。
         assert_eq!(VramGuard::alloc_avail(8 << 20, 20 << 20, 0), 0);
         // 驱动余量高于 reserve 时，超出部分与池 free 相加。

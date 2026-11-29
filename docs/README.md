@@ -129,6 +129,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ✅ [`devlog/serving/dflash-算法优化-设计.md`](devlog/serving/dflash-算法优化-设计.md) — **DFlash2 算法对齐**(owl/sglang/vLLM 三家同骨架:selector lattice + 并行 draft + 链式 verify + 精确拒绝采样);优化点总表 + 便宜档施工(C1 罚历史只吃已提交、C2 q 走请求采样变换、C3 口径记账);**查出 TP2 档不走 q 路径(C4)**
 - ✅ [`devlog/serving/multimodal-block-identity-立案.md`](devlog/serving/multimodal-block-identity-立案.md) — **多模态块身份缺失**:同文本换截图 ⇒ 整链命中 ⇒ 复用陈旧图像 KV(GUI agent 点不中,偏 30–40 px);修法 = 逐块图像指纹 `BlockTag`(纯文本身份逐位不变);含 4 点交叉验证、感知地板排除与两条门
 - ⬜ [`devlog/serving/multi-session.md`](devlog/serving/multi-session.md) — Multi-session and concurrency
+- ✅ [`devlog/spec/并发decode-执行模型与验收.md`](devlog/spec/并发decode-执行模型与验收.md) — **并发 decode 执行模型/验收**(唯一活跃卷):2 拍 + 100ms 完成起算 + 256 片、解释器 128MiB 块池、C1–C6、N1–N8（2026-11-28；N3 复测不亏，N7/N8 已收口）
 - ⬜ [`devlog/serving/cross-session-batch.md`](devlog/serving/cross-session-batch.md) — Cross-session batched decode (B5.1)
 - ⬜ [`devlog/serving/session-plan.md`](devlog/serving/session-plan.md) — Session orchestration surface
 - ⬜ [`devlog/serving/config-ux.md`](devlog/serving/config-ux.md) — Configuration UX (fully explicit fields)

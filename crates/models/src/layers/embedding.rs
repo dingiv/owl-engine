@@ -373,6 +373,52 @@ impl Embedding {
                     .aux(&[h.rows, self.d_dim, tokens])
                     .with_shape(hidden.dtype, vec![tokens, h.rows]);
             }
+            // **T>16 的 int8 头必须切成 ≤16 行的 TC 块**(2026-11-27 实测):
+            // `gemm_i8w_a16_tc` 的资格是 `2..=16`(MMA 是 m16n8k16),T=32 整段
+            // 因此掉到 `gemv_i8w_mt_*`(dp4a 多头)—— 实测 **11.6ms/发 vs 1.44ms**
+            // (248320×5120 int8 头,110 GB/s vs 880 GB/s)。批宽 4 的 verify 里
+            // 这一项就是 +10ms/轮的主犯(见设计卷 §10.20)。
+            //
+            // 切块口径:每块 16 行、每块一次 a16tc GEMM(**权重每块读一遍**);
+            // 末块不足 16 行交给核的行掩码(核按 `tokens` 补零)。
+            // 结果按 `tokens` 行拼回 ⇒ 与逐块单跑逐位相同(同 K 累加序)。
+            let tc_chunk = 16usize;
+            // 只接**decode 形状**(≤ 4 块 = 64 行):预填 chunk(512~2048)分块会把
+            // 1.27GB 的 int8 头每块读一遍 ⇒ 千万不能放大到预填面。
+            let head_chunked = tokens > tc_chunk
+                && tokens <= 4 * tc_chunk
+                && tokens % tc_chunk == 0
+                && tokens / tc_chunk <= crate::kernel::CONCAT_ROWS_SLOTS
+                && self.d_dim.is_multiple_of(16)
+                && owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(
+                    h.rows, self.d_dim, tc_chunk,
+                );
+            if head_chunked {
+                let dt = hidden.dtype;
+                let gemm_k = match dt {
+                    crate::tensor::Dtype::BF16 => crate::ops::SemanticKernel::GemmI8wA16TcBf16,
+                    _ => crate::ops::SemanticKernel::GemmI8wA16TcF16,
+                };
+                let chunks = tokens / tc_chunk;
+                let mut parts: Vec<TensorOps> = Vec::with_capacity(chunks);
+                for c in 0..chunks {
+                    let x =
+                        hidden.slice_view(c * tc_chunk * self.d_dim, vec![tc_chunk, self.d_dim]);
+                    parts.push(
+                        TensorOps::call(gemm_k)
+                            .arg(&h.q.decl())
+                            .arg(&h.s.decl())
+                            .arg(&x)
+                            .arg_i32(h.rows as i32)
+                            .arg_i32(self.d_dim as i32)
+                            .arg_i32(tc_chunk as i32)
+                            .aux(&[h.rows, self.d_dim, tc_chunk])
+                            .with_shape(dt, vec![tc_chunk, h.rows]),
+                    );
+                }
+                let refs: Vec<&TensorOps> = parts.iter().collect();
+                return crate::layers::concat_rows(&refs, tc_chunk, h.rows);
+            }
             // **激活 dtype 定实例**(2026-10-20:单一 op_id 会撞 dtype 守门 ——
             // 执行 dtype = f16 的档(W4A16Awq/F16 27B)拿到 bf16 核 = 输出域不符)。
             // 2026-10-22:多 token 且 K 16 对齐 ⇒ W8A16 f16/bf16 Tensor Core

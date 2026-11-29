@@ -339,6 +339,7 @@ pub mod phases;
 
 pub mod coverage;
 pub mod draft;
+pub mod draft_text;
 /// **E4 接入面(声明;未实现)**——见 `docs/arch/三流事件序-设计与迁移.md` §6
 #[allow(dead_code)] // E4 声明面(未接线;见模块头:全部 Err(未实现),调用即响亮拒 ⇒ 不静默)
 pub mod e4_api;
@@ -529,7 +530,7 @@ pub(crate) fn mrec(tag: &str, dur: std::time::Duration) {
         s.timer_record_tag(tag, dur, file!(), line!());
     });
 }
-fn mcnt(tag: &str, n: u64) {
+pub(crate) fn mcnt(tag: &str, n: u64) {
     owl_shared::metrics::with_metrics_store(|s| s.counter_add(tag, n, file!(), line!()));
 }
 /// 事实计数器(E5-DF4 崩坏排查):per-boot 命名空间记事实值
