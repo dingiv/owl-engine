@@ -2,7 +2,8 @@
 
 > **唯一活跃卷**。已合并原「执行模型重构-设计」「验收-2026-11-27」
 > 「性能-2026-11-27」「下一阶段需求-2026-11-28」「架构审视」五卷。
-> 工作树：`packages/owl-worktrees/m2-tp2-race`（`feat/m2`），工作区未提交。
+> 工作树：`packages/owl-worktrees/m2-tp2-race`（`feat/m2`），
+> 2026-11-29 收口：HEAD `8cc30a62`，worktree clean。
 >
 > 用户裁决：**不做 prefill 抢占**；线程模型保持「单 engine-executor +
 > 每 rank 一条设备 server 线程 + tokio HTTP 任务」；生产/验收统一 `fi`
@@ -13,13 +14,20 @@
 
 ## 0. 当前状态
 
+> **2026-11-29 收口**：C2C3 / C2 / C3 / C3D 全过；**1.6× 尚未达到**
+> （当前 147–170 t/s ≈ 1.45–1.58×）。通信已确认受本机 PCIe x8/x16
+> 链路波动影响，**不再作为优化点**；x16 对 80KB 20.24µs / 120KB 24.68µs，
+> x8 对 120KB 35µs。下一主任务 = **两阶段 finish**（目标 ≤7.5ms）。
+> 完整算子账见
+> [`docs/devlog/perf/owl-dual-decode-operator-profile-2026-11-29.md`](../perf/owl-dual-decode-operator-profile-2026-11-29.md)。
+
 | 契约 | 结果 | 判读 |
 |---|---|---|
 | C1 活性 | 两路并发均 200；P1 52 请求全过；无挂起/5xx | 成立 |
 | C2 到达瞬态 | p99 **139.2–141.1ms**（3 次，bound 175.8–176.2ms）；11-29 新主干 A p50 23.5ms / B TTFT 2.29s | **成立** |
 | C2C3 初衷门 | B prefill 期间 A p50 **23.2–23.8ms**；B 首 token 后聚合 **156.6–177.8 t/s = 1.31–1.57× A solo** | **硬门成立**（aggregate > solo） |
 | C3 decode 聚合 | W1/W2 p50 **24.21/33.19ms** ⇒ `R_overlap=1.46`；HTTP 双流四阶段矩阵 PASS | 成立 |
-| C3D d5 聚合 | 2k/512 历史 **1.58–1.75×**；新主干 **1.35–1.57×**（solo 采样波动，聚合绝对值 137–178 t/s） | 成立（性能报告） |
+| C3D d5 聚合 | 2k/512 历史 1.58–1.75×；2026-11-29 最终 256 build **1.45–1.58×**（聚合 147–170 t/s） | 成立（性能报告）；1.6× 未达 |
 | AL 守恒 | 同 prompt W1/W2 的 B 段 `spec-accept` 逐行一致（512 tok：d7 197 轮 / d5 208 轮；3000 tok：780/1090 轮） | **成立**（draft ring 修复） |
 | C4 恢复 | `R_recover=0.994–1.004` | 成立 |
 | C5 churn | 3 轮 12/12 200；A2 命中 96–99%；无逐轮恶化 | 成立 |
@@ -420,6 +428,48 @@ leave-gap: 删 [32,1088)=1056 tok/33 页 · 保留前缀 1 + 后缀 35 页 / 115
 工作负载显示图片直读更重要，可考虑每图保留 1 个 summary token；但这会破坏
 删图后的文本紧凑 position 不变性，需另做 position 稳定化。
 
+**GUI OCR 读图（2026-11-29 受控复现）**：1280×736 截图 + 16 行 UI 文本，
+要求 OCR。必须区分「OCR 文本段」和「ignore_eos 长尾」：
+
+- **前 64 token（纯 OCR 文本）**：split=on/off 的 `spec-accept` **逐行相同**，
+  都是 16 轮 / 47 accepted / 63 emitted ⇒ OCR 文本本身没有被 split 打掉。
+- **256 token（`ignore_eos` 强制进入 special-token 长尾）**：split=on
+  129 轮 / AL 0.98；split=off 77 轮 / AL 2.31。前 16 轮仍逐行相同，
+  分叉从 pos≈1062 开始：target 进入 `248044–248069` 的 special-token 区，
+  split=on 的 drafts 选成 `248069/248058/...`（上半词表错 token），
+  split=off 的 drafts 与 target 对齐。
+
+| 配置 | 256 tok wall（同 cache） | accepted/round | 判读 |
+|---|---:|---:|---|
+| TP2 d5，split=on | 3.00s | 0.98 | 长尾 special token 崩 |
+| TP2 d5，split=off | **1.96s** | **2.31** | 长尾恢复 |
+| TP2 d5，split=on + 全序列 draft | 3.66s（cold） | 1.09 | 给图也只 +0.1 AL |
+| 单 3090 DFlash d5 | 3.30s（cold） | 2.24 | 无 split，长尾正常 |
+| 单 3090 MTP d3 | 3.72s（cold） | 2.16 | MTP 也能用图像 hidden |
+
+**判读修正**：之前把 60% 降速直接归因于“DFlash 不会读图”不准确。受控 OCR 的
+文本段 AL 正常（2.94 accepted/round）；掉速出现在 **special-token/长尾**，
+且只在 `tp_vocab_split=true` 下出现。根因面收窄到 **TP2 半表 draft
+候选/selector 对上半词表（special token）的选择**，不是文本影子，也不是
+DFlash 的 OCR 能力。真实 GUI 请求若在 OCR 文本段就掉速，需要该请求的
+`spec-accept` 位置账才能定；当前证据指向长尾/tool-call/控制 token。
+
+**与 vLLM / SGLang 的对照**（本地源码）：
+
+- vLLM `use_local_argmax_reduction`：greedy draft 用 **per-rank local argmax
+  + all-gather (max, global id)**，不做 top-k 半表合并；采样档要求全 logits。
+- SGLang `_DflashDraftSampler`：tp>1 时 **per-rank shard (max, global id)
+  → all-gather → first-max**，并明确“tie 与全词表 argmax 逐位一致”。
+- owl DFlash 的生产路径是 **top-16 半表候选 → `TopkMergeHalves` → 全表
+  selector 码本**；special token 落在上半表时，selector 的候选/码本对齐
+  出现偏差（下半表普通文本正常）。修法二选一：
+  1. greedy 档照 vLLM/SGLang 走 **local argmax + all-gather**（绕开候选合并）；
+  2. 保留 selector 时，修 `TopkMergeHalves`/码本行的上半表映射，并加
+     “upper-half special token” 单测（如 248044/248045/248046）。
+- **临时规避**：GUI agent 单请求直接 `--set parallel.tp_vocab_split=false`，
+  OCR 长尾恢复、文本 solo ~215 t/s；代价是双流 overlap 掉到 ~1.0×。
+
+
 ⚠️ spec 路径的 target 文本本来就不是逐字节稳定（同 build 同 prompt 的 cache
 cold/hit 两次输出可不同）；text shadow 的正确性门仍是 **spec-off greedy 恒等**，
 不能拿旧/新 binary 的输出文本差异当回归。
@@ -654,7 +704,43 @@ N4 WARN **0**、N4 兜底释放 **0**；此前同场景为 13 块 / 1188 KiB 每
 `crates/models/assets` 软链与 `testdata/` 本地面后，
 `store_admission_gate` **7/7** 复验通过。全量 engine 套件未在本轮重跑。
 
-**当前剩余优先级**：无主线硬项。N1–N8 均已有结论/落地（N3 为“复测不亏，不加 gate”）。
+#### 两阶段 finish 实测：NO-GO（2026-11-29）
+
+已按“两路 accept 提前 → 两路 propose 先填槽/回放 → 逐路 harvest/fold/emit”
+实现（试验 patch 留在本地 `roadmap.local/2026-11-29-两阶段finish-试验.patch`，
+代码已回退）。W2 实测：
+
+```text
+finish.w2 p50      9.276 → 8.910ms（−0.37ms）
+round_ms.w2 p50   32.372 → 31.457ms（含 verify 噪声）
+harvest.t0         6.793ms（等两张 propose）
+harvest.t1         1.326ms
+launch.t0/t1       0.031 / 0.026ms
+fill               0.115ms
+```
+
+根因：**所有图回放与热路径 H2D 共用单条 STREAM_COMPUTE（FIFO）**。
+第二张 propose 入队后，turn0 的 harvest D2H 只能排在它后面 — 两路
+propose 仍串行（约 2×3.4ms），两阶段只是把等待从 t1 挪到 t0；
+fold/emit 的 host 侧又只有 ~0.1ms，没有可重叠的 1–3ms。**不要重开**，
+除非先改执行模型（propose 独立流 + event 依赖，或 batch propose）。
+
+**固定同 prompt C3D（2026-11-29）**：同一段 2k prompt 给 A/B，预热一次，
+512 tok × 3 跑，聚合 **166.1 / 157.0 / 155.6 t/s = 1.451 / 1.500 / 1.497×**。
+这确认当前 3090 TP2 / x8 链路的稳定上限约 **1.5×**，不是随机词池噪声。
+
+**当前剩余优先级（2026-11-29 收口）**：
+
+1. **P0 1.6× 目标**：固定同 prompt 上限 ~1.5×；下一杠杆三选一：
+   **batch propose**（一张图吃两个 ring，唯一有望补 2.9ms 的代码项）、
+   **硬件 x16 槽**（3090 41:00 当前 x8，可省 ~1.3ms/轮 AR）、
+   **D1 草稿注意力核**；都不做则按 1.5× 收口。
+2. **P1 断流轮 429 亚秒竞态**：reject/queue 各 19/20，决定服务面修 permit
+   还是客户端按 `Retry-After` 重试；
+3. **P3 文档**：交接已刷新到当前 HEAD，旧 20.29/29.49 是 x16 口径，不再作基线。
+
+通信/AR 多 block/per-block、长 prefill 512、depth d4/d6、两阶段 finish
+均已闭环，见 `owl-dual-decode-operator-profile-2026-11-29.md`。
 
 ---
 

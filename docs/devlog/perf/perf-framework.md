@@ -161,6 +161,11 @@ _eval_node(t)
 | P5 | `gpu.kern.*`(eager event 对)+ 图材料单入账 + 散装仪表并轨 | 下一步 |
 | P6 | 长跑守门:仪表税回归门(`off` vs `host` 同负载差 ≤ 门限) | 待立 |
 
+> **2026-11-29 补口**：`/debug/perf/json/<prefix>` = 带过滤的机器可读口。
+> 全量 JSON 有 `ROWS_LIMIT`（2000 行），CUPTI `gpu.graph.*` 会被截断；
+> 按 `gpu.graph` / `gpu.kern` 分面取前缀即可拿全。文本口
+> `/debug/perf/<prefix>` 语义不变。
+
 ---
 
 ## 八、首次实测(2026-10-14;P1-P4 交付当日)
