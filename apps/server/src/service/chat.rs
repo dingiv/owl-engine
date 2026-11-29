@@ -582,6 +582,12 @@ pub(crate) async fn chat(
                         owl_engine::turn::FinishReason::Length => "length",
                     }
                 };
+                // **用引擎终态真值覆盖 usage**（2026-11-28）：`Accepted` 的
+                // `cached_tokens` 是 submit 时估值（gapped/leave-gap 轮常为 0），
+                // 真值在 `TurnStats.cached_tokens`（起跑时 `cached_start`）。
+                // CachedTokens 校正帧可能因首事件次序漏发；终态必须精确覆盖，
+                // 不能只取 max —— 估值高于真值时同样会把命中率报大。
+                apply_completed_usage(&mut usage, stats.prompt_tokens, stats.cached_tokens);
                 // **单轮诊断主日志**(2026-10-25):TTFT / prefill / decode /
                 // cache / spec AL 同一条,服务面日志不再只有"完成"。
                 // TTFT 含排队与 HTTP;prefill/decode 来自引擎侧 TurnStats
@@ -1130,9 +1136,39 @@ fn agg_message(acc: &Agg, tool_calls: usize) -> Value {
     msg
 }
 
+/// 终态 usage 收口：prompt/cached 以引擎 `TurnStats` 为真值。
+///
+/// `Accepted`/`CachedTokens` 都是提交时的估值或校正帧，可能滞后；
+/// 终态必须**精确覆盖**（尤其不能只取 max，否则估值高于真值时命中率虚高）。
+fn apply_completed_usage(usage: &mut Usage, prompt_tokens: usize, cached_tokens: usize) {
+    if prompt_tokens > 0 {
+        usage.prompt = prompt_tokens;
+    }
+    usage.cached = cached_tokens;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 终态 usage：cached 必须跟 TurnStats 精确一致,不能被更大的估值留住。
+    #[test]
+    fn completed_usage_overrides_cached_with_engine_truth() {
+        let mut usage = Usage {
+            prompt: 100,
+            completion: 7,
+            reasoning: 2,
+            cached: 96,
+        };
+        apply_completed_usage(&mut usage, 120, 80);
+        assert_eq!(usage.prompt, 120);
+        assert_eq!(usage.cached, 80, "估值 96 > 真值 80 也必须覆盖");
+
+        // 空 prompt（异常/占位）不得把已知 prompt 清零；cached 仍以终态为准。
+        apply_completed_usage(&mut usage, 0, 0);
+        assert_eq!(usage.prompt, 120);
+        assert_eq!(usage.cached, 0);
+    }
 
     fn req(msgs: Value) -> ChatRequest {
         serde_json::from_value(json!({"messages": msgs})).expect("parse")

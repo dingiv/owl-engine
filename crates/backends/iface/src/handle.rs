@@ -393,6 +393,15 @@ impl BatchOutcome {
 // §3 共享上下文(owner/class/图窗/失败计数)
 // ============================================================================
 
+/// 捕获窗内出生块的归属:图是系统常驻面,不随 turn/session 回收。
+///
+/// 懒捕获发生在 turn 内时,`DeviceHandle` 的 owner 还是 `Turn(t)`;若原样
+/// 记账,N4 会把图输出当成本 turn 的临时块并在收尾强制释放,而图仍引用
+/// 这些地址。捕获窗是唯一判据:窗内块 = Graph 类 = System 归属。
+fn birth_owner(owner: Owner, in_window: bool) -> Owner {
+    if in_window { Owner::System } else { owner }
+}
+
 /// **捕获窗**(`graph_begin` → `graph_end`):窗内出生的块随图存活,
 /// 服务端在 `graph_destroy`/`graph_abort` 时**整批移出块账房**(客户端不发 `free`)
 /// ⇒ 本窗登记就是"图销毁时要补发的归还清单"。
@@ -707,7 +716,10 @@ impl<D: DeviceClient> DeviceHandle<D> {
         self.ctx().window_unclosed
     }
 
-    /// 当前捕获窗内**尚未归还**的块数(诊断面;非 0 且非捕获期 = 有图未退休)。
+    /// 当前捕获窗 + **图销毁待补归还**的块数(诊断面)。
+    ///
+    /// 不是“尚未关闭的窗”计数:成功捕获后窗内 id 会移入 `graphs`，
+    /// 由 `graph_destroy` 统一补 free。boot 后非零是正常图租约。
     pub fn open_window_blocks(&self) -> usize {
         let c = self.ctx();
         c.windows.iter().map(|w| w.ids.len()).sum::<usize>()
@@ -874,8 +886,14 @@ impl<D: DeviceClient> DeviceHandle<D> {
             let c = self.ctx();
             (c.owner, c.dev_rank, !c.windows.is_empty())
         };
-        // **窗内出生 ⇒ Graph 类**(服务端捕获期恒走 `carve_block`,块随图存活;
-        // 这不是猜测而是机制事实 —— 窗内不可能出 Owned 块)。
+        // **窗内出生 ⇒ Graph 类 + System 归属**(服务端捕获期恒走 `carve_block`,
+        // 块随图存活;这不是猜测而是机制事实 —— 窗内不可能出 Owned 块)。
+        //
+        // 归属必须同时改成 System:捕获可能发生在某个 turn 内(懒捕获),
+        // 若沿用 `Turn(t)`,图块会在该 turn 的 N4 清单里被当成临时未归还;
+        // N4 兜底随后会释放图仍引用的块。图 slab 的生命周期由
+        // `graph_destroy` 管,不是 turn。
+        let owner = birth_owner(owner, in_window);
         let class = if in_window { AssetClass::Graph } else { class };
         sink.push(AllocEvent {
             id: b.id,
@@ -1793,6 +1811,15 @@ mod tests {
             "htod",
             "未接线命令也要能报名字"
         );
+    }
+
+    /// 捕获窗归属门:窗内块必须落 System,窗内绝不能沿 turn 归属。
+    #[test]
+    fn capture_window_blocks_are_system_owned() {
+        assert_eq!(birth_owner(Owner::Turn(7), true), Owner::System);
+        assert_eq!(birth_owner(Owner::Session(3), true), Owner::System);
+        assert_eq!(birth_owner(Owner::Turn(7), false), Owner::Turn(7));
+        assert_eq!(birth_owner(Owner::Session(3), false), Owner::Session(3));
     }
 
     /// 骨架门 ③:owner 短名(报告面口径)
