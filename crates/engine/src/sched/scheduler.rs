@@ -2575,7 +2575,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 淘汰最冷空闲会话，再按同一组参数重 plan；不允许在“池装得下”时返回 429。
         if !plan.is_admit() {
             let evicted = self
-                .evict_cold_sessions_for_admission(floor, ctx_tokens)
+                .evict_cold_sessions_for_admission(floor, ctx_tokens, reserved_slots)
                 .await?;
             if evicted {
                 let protect = self.admission_protect(turn)?;

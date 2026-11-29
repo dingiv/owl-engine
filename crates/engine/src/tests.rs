@@ -671,6 +671,118 @@ async fn admission_evicts_cold_sessions_instead_of_rejecting_single_request() {
     }
 }
 
+/// **准入兜底目标必须是完整预算，不是地板**（2026-11-29 no_memory 现场）。
+///
+/// 地板只含 `prompt + min(max_new, 2048)`；完整预算含 `prompt + max_new`。
+/// 当 free 落在这两者之间时，旧实现按地板判 `want_free <= free` 直接早退，
+/// 一个 idle 会话也不淘汰 ⇒ `no_memory`。本门直接锁这个早退：
+/// 地板 1 页已放得下，但完整预算 = 全池 ⇒ 必须真的腾到全池。
+#[cfg(test)]
+#[tokio::test]
+async fn admission_cold_eviction_targets_full_budget_not_floor() {
+    let mut knobs = EngineKnobs {
+        sampler_enabled: false,
+        max_batch: 1,
+        gdn_slots: 2,
+        raw_completion: true,
+        prefix_cache: true,
+        ..Default::default()
+    };
+    knobs.pool_tokens = Some(256);
+    knobs.ram_pool_size = 512;
+    // 本门只锁“目标 = 完整预算”；关掉快照面，避免持久锚点合法留住
+    // 锚点块（那是另一条 T4 门，不应把本门的目标误判成失败）。
+    knobs.snap_device_slots = 0;
+    let mut running = mock_engine_with(knobs).await;
+
+    for i in 0..2u32 {
+        let mut p = format!("{i} ");
+        while running.boot.tok.encode(&p).len() < 80 {
+            p.push_str("alpha beta gamma delta ");
+        }
+        let (_sid, tid) = running
+            .submit_session_opts(None, p, 4, Default::default())
+            .expect("submit idle");
+        loop {
+            match running.pump().await.expect("pump idle") {
+                TurnEvent::Completed { turn, .. } if turn == tid => break,
+                TurnEvent::Failed { turn, err } => panic!("idle turn {turn} 失败: {err}"),
+                TurnEvent::Idle => panic!("idle turn {tid} 丢失"),
+                _ => {}
+            }
+        }
+    }
+
+    let free = running.bank.slots_free();
+    let total = running.bank.slots_total();
+    assert!(free > 1, "前置：地板 1 页应已放得下，free={free}/{total}");
+    let evicted = running
+        .evict_cold_sessions_for_admission(owl_store::TurnFloor::Pages(1), 0, total)
+        .await
+        .expect("cold eviction");
+    assert!(evicted, "完整预算 > free 时必须真的淘汰 idle 会话");
+    assert!(
+        running.bank.slots_free() >= total,
+        "应腾到完整预算目标 {total} 页，实得 {}",
+        running.bank.slots_free()
+    );
+}
+
+/// **T4 快照锚点**：idle 会话有持久快照时，回收尾只能削到锚点，
+/// 不能把锚点前缀/快照一起清掉；锚点之后的多余设备块应真的腾出。
+#[cfg(test)]
+#[tokio::test]
+async fn idle_anchor_eviction_keeps_snapshot_prefix() {
+    let mut knobs = EngineKnobs {
+        sampler_enabled: false,
+        max_batch: 1,
+        gdn_slots: 2,
+        raw_completion: true,
+        prefix_cache: true,
+        ..Default::default()
+    };
+    knobs.pool_tokens = Some(256);
+    knobs.ram_pool_size = 512;
+    knobs.snap_device_slots = 1;
+    let mut running = mock_engine_with(knobs).await;
+
+    let mut p = "anchor ".to_string();
+    while running.boot.tok.encode(&p).len() < 180 {
+        p.push_str("alpha beta gamma delta ");
+    }
+    let (sid, tid) = running
+        .submit_session_opts(None, p, 64, Default::default())
+        .expect("submit anchor");
+    loop {
+        match running.pump().await.expect("pump anchor") {
+            TurnEvent::Completed { turn, .. } if turn == tid => break,
+            TurnEvent::Failed { turn, err } => panic!("anchor turn {turn} 失败: {err}"),
+            TurnEvent::Idle => panic!("anchor turn {tid} 丢失"),
+            _ => {}
+        }
+    }
+
+    let (at, key) = running
+        .bank
+        .session_persistent_snap_at(sid)
+        .expect("应有一张持久锚点快照");
+    assert!(at > 0, "锚点必须在页边界，at={at}");
+    let before_len = running.session_len(sid).expect("会话账");
+    let free = running.bank.slots_free();
+    let (n, pages) = running.evict_cold_sessions(free + 1);
+    assert!(n >= 1, "应触发锚点回收");
+    assert!(pages >= 1, "应腾出锚点之后的设备尾（free {free}）");
+    assert!(
+        running.bank.state_locate(key).is_some(),
+        "锚点快照必须仍在账上"
+    );
+    let after_len = running.session_len(sid).expect("会话账保留");
+    assert!(
+        after_len >= at && after_len < before_len,
+        "只裁到锚点：before={before_len}, at={at}, after={after_len}"
+    );
+}
+
 /// **同会话零复用不得死锁**（2026-11-27 210k 现场）。
 ///
 /// 客户端复用同一个 session id，但新 prompt 首 token 就分叉 ⇒ `cached=0`；

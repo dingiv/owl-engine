@@ -1433,6 +1433,24 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             owl_shared::log_info!("spec-prof", "pos={pos} total={t_all:?} verify={t_verify:?} rollback={t_rollback:?} propose={t_propose:?} snap={t_snap:?} m={m} deg={degraded_now}"
             );
         }
+        // **长上下文 decode 分相**（2026-11-29）：130K 后 decode 速度有台阶，
+        // 每 64 轮打一行，分开看 verify / propose / rollback，避免只凭
+        // turn 级 t/s 把“输出变长 / AL 变化 / verify 变慢”混在一起。
+        if pos >= 120_000 && self.dev.spec_rt.stats.rounds.is_multiple_of(64) {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            owl_shared::log_info!(
+                "decode-ctx",
+                "sid={sid:#x} pos={pos} round={} total={:.1}ms verify={:.1}ms propose={:.1}ms rollback={:.1}ms snap={:.1}ms m={m} emit={} batch_w={:?} deg={degraded_now}",
+                self.dev.spec_rt.stats.rounds,
+                ms(t_all),
+                ms(t_verify),
+                ms(t_propose),
+                ms(t_rollback),
+                ms(t_snap),
+                m + 1,
+                batch_w
+            );
+        }
         self.turns
             .pending_events
             .pop_front()
