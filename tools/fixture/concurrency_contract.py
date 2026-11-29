@@ -527,6 +527,75 @@ def test_c3d(port: int, model: str, nonce: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# C2C3：到达瞬态 → 双 decode 端到端（本次会话初衷）
+# ---------------------------------------------------------------------------
+
+def test_c2c3(port: int, model: str, nonce: str) -> bool:
+    """A 已在 decode，B 冷 prefill 到达；B 首 token 后两路同时 decode。
+
+    硬门（用户初衷）：聚合 decode t/s > A solo decode t/s。
+    目标门：聚合 >= 1.5× A solo（报告项，环境波动大时不作为硬失败）。
+    """
+    print("\n=== C2C3 到达 → 双 decode 端到端 ===")
+    a_text = make_text(2048, f"c2c3a{nonce}")
+    b_text = make_text(2400, f"c2c3b{nonce}")
+
+    solo = chat(port, model, a_text, 640, stream=True)
+    print_rec("C2C3 A solo", solo)
+    solo_rate = decode_rate(solo)
+
+    th_a, a = start_stream(port, model, a_text, 900)
+    if not wait_stream(a, 16, timeout_s=30):
+        print("  WARN: A 未在 30s 内产出 16 token，按当前进度继续")
+    t_arrive = time.perf_counter()
+    th_b, b = start_stream(port, model, b_text, 256)
+    th_a.join()
+    th_b.join()
+    print_rec("C2C3 A concurrent", a)
+    print_rec("C2C3 B concurrent", b)
+
+    if not a.times or not b.times:
+        print("  A/B 无 token -> FAIL")
+        return False
+    b_first = b.times[0]
+    pre = clean(gap_window(a.times, t_arrive, b_first))
+    ov0 = max(a.times[0], b_first)
+    ov1 = min(a.times[-1], b.times[-1])
+    if ov1 <= ov0 + 0.2:
+        print(f"  overlap 太短 {ov1-ov0:.2f}s -> FAIL")
+        return False
+    an, ar = rate_in(a.times, ov0, ov1)
+    bn, br = rate_in(b.times, ov0, ov1)
+    agg = ar + br
+    ratio = agg / solo_rate if solo_rate > 0 else float("nan")
+    print(
+        f"  B prefill期间 A gaps p50={ms(med(pre)):.1f}ms "
+        f"p99={ms(pct(pre,0.99)):.1f}ms n={len(pre)} | B TTFT={(b_first-b.t0)*1000:.0f}ms"
+    )
+    print(
+        f"  overlap {ov1-ov0:.2f}s | A {an} tok {ar:.1f} t/s | "
+        f"B {bn} tok {br:.1f} t/s | aggregate {agg:.1f} t/s | "
+        f"vs A solo {solo_rate:.1f} t/s = {ratio:.2f}x"
+    )
+    hard = agg > solo_rate
+    target = ratio >= 1.5
+    print(
+        f"  hard aggregate>A solo: {'PASS' if hard else 'FAIL'} | "
+        f"target >=1.5x: {'PASS' if target else 'WARN'}"
+    )
+    ok = (
+        solo.status == 200
+        and a.status == 200
+        and b.status == 200
+        and a.completion_tokens == 900
+        and b.completion_tokens == 256
+        and hard
+    )
+    print(f"  C2C3 端到端 -> {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+# ---------------------------------------------------------------------------
 # C4：恢复
 # ---------------------------------------------------------------------------
 
@@ -748,7 +817,7 @@ def test_n5(port: int, model: str, nonce: str, slow_output: int) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("case", choices=["c2", "c3", "c3d", "c4", "c5", "e", "n5", "all"])
+    ap.add_argument("case", choices=["c2", "c3", "c3d", "c2c3", "c4", "c5", "e", "n5", "all"])
     ap.add_argument("--port", type=int, default=8140)
     ap.add_argument("--model", default="qwen3.8-27b")
     ap.add_argument("--seed", default="")
@@ -769,6 +838,8 @@ def main() -> int:
         results["C3"] = test_c3(args.port, args.model, nonce)
     if args.case in ("c3d", "all"):
         results["C3D"] = test_c3d(args.port, args.model, nonce)
+    if args.case in ("c2c3", "all"):
+        results["C2C3"] = test_c2c3(args.port, args.model, nonce)
     if args.case in ("c4", "all"):
         results["C4"] = test_c4(args.port, args.model, nonce)
     if args.case in ("c5", "all"):

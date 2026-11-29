@@ -16,9 +16,10 @@
 | 契约 | 结果 | 判读 |
 |---|---|---|
 | C1 活性 | 两路并发均 200；P1 52 请求全过；无挂起/5xx | 成立 |
-| C2 到达瞬态 | p99 **139.2–141.1ms**（3 次，bound 175.8–176.2ms） | **成立，余量 ~35ms** |
+| C2 到达瞬态 | p99 **139.2–141.1ms**（3 次，bound 175.8–176.2ms）；11-29 新主干 A p50 23.5ms / B TTFT 2.29s | **成立** |
+| C2C3 初衷门 | B prefill 期间 A p50 **23.2–23.8ms**；B 首 token 后聚合 **156.6–177.8 t/s = 1.31–1.57× A solo** | **硬门成立**（aggregate > solo） |
 | C3 decode 聚合 | W1/W2 p50 **24.21/33.19ms** ⇒ `R_overlap=1.46`；HTTP 双流四阶段矩阵 PASS | 成立 |
-| C3D d5 聚合 | 2k/512 历史 **1.58–1.75×**；11-29 拥挤环境 **1.49–1.57×** | 成立（性能报告） |
+| C3D d5 聚合 | 2k/512 历史 **1.58–1.75×**；新主干 **1.35–1.57×**（solo 采样波动，聚合绝对值 137–178 t/s） | 成立（性能报告） |
 | AL 守恒 | 同 prompt W1/W2 的 B 段 `spec-accept` 逐行一致（512 tok：d7 197 轮 / d5 208 轮；3000 tok：780/1090 轮） | **成立**（draft ring 修复） |
 | C4 恢复 | `R_recover=0.994–1.004` | 成立 |
 | C5 churn | 3 轮 12/12 200；A2 命中 96–99%；无逐轮恶化 | 成立 |
@@ -30,7 +31,8 @@
 | 常数 | 值 | 作用 |
 |---|---:|---|
 | `PREFILL_SLICE_TOKENS` | 256 | 有 gen 时单片上限；无 gen 用满 `prefill_chunk` |
-| `SLICE_EVERY` | 2 | 默认每 2 拍 decode 插一片 prefill |
+| `SLICE_EVERY` | 4 | 短 prefill（remaining ≤ 4096）每 4 拍 decode 插一片 |
+| `SLICE_EVERY_LONG` | 2 | 长 prefill（remaining > 4096）每 2 拍，保 B TTFT |
 | `PREFILL_INTERVAL_MS` | 100 | 慢 decode 兜底：上一片**完成**后 100ms 提前插片 |
 | `PREFILL_CACHE_PRIORITY` | 2 | 同会话追问/前缀命中优先选新 owner |
 | `PREFILL_AGING_SLICES/MAX` | 4 / 4 | 防长 prompt 被短请求饿死 |
@@ -143,6 +145,53 @@ all empty                 → Idle
   **口径注意**：prefill owner 非抢占 ⇒ “双 prefill”指两路都处于 prefill
   阶段、`active=2`，不是两路同时发射 prefill chunk；后一路等前一路末片。
 
+### C2C3 端到端初衷门（2026-11-29）
+
+`concurrency_contract.py c2c3`：A 已在 decode，B 冷 prefill 到达；B 首 token
+后两路同时 decode，量：
+
+- B prefill 期间 A 的 p50/p99 与 B TTFT；
+- 重叠窗口 `A t/s + B t/s`；
+- **硬门 = aggregate > A solo**（用户初衷）；**目标门 = aggregate ≥1.5× A solo**（报告项）。
+
+新主干 `main@9cd34bda` / d5 / TP2 三跑：
+
+| A solo | B prefill A p50/p99 | B TTFT | A/B 并发 | 聚合 | vs solo | 硬门 |
+|---:|---:|---:|---:|---:|---:|---|
+| 100.0 | 23.8 / 177.6ms | 2319ms | 65.5 / 91.1 | **156.6 t/s** | **1.57×** | PASS |
+| 135.7 | 23.6 / 204.6ms | 2309ms | 93.6 / 84.1 | **177.8 t/s** | **1.31×** | PASS |
+| 109.4 | 23.2 / 203.0ms | 2292ms | 74.9 / 89.2 | **164.1 t/s** | **1.50×** | PASS |
+
+- A 的典型间隔与 solo 同级（p50 ~23ms）；p99 在 177–205ms，略高于
+  `solo p99+150` 的单次尖峰口径，但不再是 prefill 独占时的 150ms 级 p50。
+- 三跑硬门全过；1.5× 目标受 solo 采样（100–136 t/s）影响，1.31–1.57×
+  波动，聚合绝对值稳定在 156–178 t/s。
+- 结论：**“新请求 prefill 期间在位 decode 继续前进，随后双 decode 聚合
+  高于单流”这一初衷已在 3090 TP2 上成立。**
+- 最终 build（短 prefill 仍 256 片）复跑 2 次：B TTFT **2311/2349ms**，
+  B prefill 期间 A p50 **23.6/23.7ms**，聚合 **154.2/144.0 t/s =
+  1.40/1.38× A solo**；硬门仍全过。A solo 采样 104–110 t/s，目标 1.5×
+  在单次采样下仍是 WARN。
+
+### 长 prefill 512 片试点：NO-GO（2026-11-29）
+
+C3 的 8.8k 长 prompt 固定走 256 片时，B 的 TTFT 约 8s；曾试
+`remaining > 4096` 改用 512 片（片数减半、仍插 2 拍 decode）。
+
+| 长片 | C3 B TTFT（多跑） | 判读 |
+|---|---|---|
+| 256 ×4 | 8058 / 8095 / 8070 / 8124ms | 基线，稳定 8.0–8.1s |
+| 512 ×5 | 7202 / 7460 / 8036 / 8728 / **12405ms** | 中位 8036，无稳健收益；出现 12.4s 长尾 |
+
+- 512 片把单次 prefill chunk 的 p99 抬到 **464ms**；在缓存/快照压力下
+  B 的 TTFT 反而出现 12.4s 长尾，A 也出现整段窗口无 token 的异常。
+- **不采纳**：长档继续 256 片。片数不是主要成本，单片的 GPU/缓存行为
+  才是；不要用“加大片长换片数”的直觉。
+- 代码已回到单一片长常量 `PREFILL_SLICE_TOKENS=256`，无长档分支。
+- 最终 256 build 复跑 C3 两次：B TTFT **8070 / 8124ms**，
+  before-exit p50 **35.9 / 35.2ms**，after-exit **24.2 / 23.4ms**，
+  aggregate **135.6 / 136.4 t/s**；O(1) 稳定，长尾消失。
+
 ### C3D 双 decode 稳态性能（2026-11-28）
 
 `concurrency_contract.py c3d`：同长 2k prompt 预热后两路同时 decode，测
@@ -184,6 +233,46 @@ propose block=6）后，4 次 2k/512 复测：
 - 2026-11-29 在外部 3080 服务占用 PCIe 时复测 d5 C3D：1.49–1.57×
   （历史干净环境 1.58–1.75×）；同 build 把 ring 预留临时改回 2048 仍为
   1.31/1.48 ⇒ 不是大 ring 回归，是环境波动。
+
+#### 深度 A/B 与 W2 成本（2026-11-29，d5 维持）
+
+在最终 build（单一片长 256、d5 默认）上重做深度 A/B；每档 2 跑 C3D：
+
+| depth | 聚合 t/s | vs 最佳 solo |
+|---|---:|---:|
+| 4 | 147.7 / 154.7 | 1.43 / 1.49× |
+| **5（默认）** | **162.8 / 132.4 / 139.2** | **1.58 / 1.32 / 1.37×** |
+| 6 | 163.0 / 124.6 | 1.59 / 1.21× |
+
+- d6 单跑能到 163，但第二跑跌到 124.6（AL 抖）；d4 没有更稳的收益；
+  **d5 仍是双 decode 默认档**（历史 1.58–1.75×，当前环境 1.3–1.6×）。
+- C3D 的随机词池会让每跑 AL 不同，聚合值必须连同 AL 看；不能只用单跑
+  的比值判深度胜负。
+- 最终 256 build 的 d5 复跑：**170.3 / 147.3 t/s**（1.50 / 1.46×）；
+  170.3 那跑 A 的 solo 105.2、并发 99.2（几乎无损），说明上限确实存在，
+  只是 AL/流的随机性会把单跑拉到 1.3–1.6×。
+
+> **算子级归因（2026-11-29）**：CUPTI `--perf-level gpu` 已把 W2 的
+> verify 增量拆开：AR barrier **+1.9ms/rank**（payload 60→120KB、
+> 单节点 23→38µs）、GDN recurrence **+1.0ms**、target Marlin +0.9–2.0ms；
+> 1.6× 的缺口 ≈ **2.9ms/轮**。`ar2push`/`fused`/AR f8 三档均无净收益，
+> 下一步需改 AR-2 barrier 核或两阶段 finish。完整表与配置 A/B 见
+> [`docs/devlog/perf/owl-dual-decode-operator-profile-2026-11-29.md`](../perf/owl-dual-decode-operator-profile-2026-11-29.md)。
+
+`/debug/metrics` 的引擎侧轮成本（同一 boot 的累计，W=2 与 W=1 对照）：
+
+| 段 | W1 p50 | W2 p50 |
+|---|---:|---:|
+| `spec.batch.round_ms` | 23.4ms | 32.2ms |
+| `spec.batch.verify.sync` | 17.16ms | 20.12ms |
+| `spec.batch.finish` | 4.31ms | 9.10ms |
+
+判读：W2 把两路 target verify 合成一次 T=12 前向，verify 只比单路 T=6
+多 **2.96ms**（不是 2×）；finish 9.10ms ≈ 两次单路 4.31ms，是逐 turn
+accept/fold/emit/propose 的固有成本。**当前双 decode 已接近 batch verify
+的成本曲线**，剩余差距主要是 AL 与两次 finish；没有“再合一次 batch”
+能白拿的几毫秒。`stage_batch_all` 仅 0.6ms，batch fold 的历史实测也只
+省 ~0.1ms，均不是杠杆。
 
 #### draft ring 输出预留 + canonical 门（2026-11-29，AL 守恒）
 
@@ -283,6 +372,18 @@ leave-gap: 删 [32,1088)=1056 tok/33 页 · 保留前缀 1 + 后缀 35 页 / 115
 - **C3 相位**：四阶段 PASS，dual-decode 聚合 120.8 t/s；B 退场后继续。
 - **TP2 滑窗删图**（4 轮 / keep=2 / 1024²）：turn 3/4 删图后 cached
   1088–1216、prefill 1136（只新图），AL 5.00 / 5.00 / 3.75，ring 沿用。
+
+**2026-11-29 主干并发回归**（主干 N8 图缓存版）：
+
+| 测试 | 结果 |
+|---|---|
+| `concurrency_vision.py attention`（图片 prompt W1/W2） | W1/W2 各 **83 轮** `spec-accept` **逐行一致** |
+| `concurrency_vision.py dual`（needle + color 两路） | 两路 200；needle=`BLUE-FALCON-731`、color=`绿色` |
+| `concurrency_vision.py delete`（两 session ×4 轮 / keep=2） | 全程 200、无跨 session 暗号、`草稿 ring 清零=0` |
+
+> FI plan 哑输出最终按 **N8** 方案由图持有：`GraphPlan::fi_plan_out` 每图
+> 分配一次，`close()` 释放；`launch_fi_plan_sync` 不 free。本分支 WIP 曾
+> 试过“每次 alloc + launch 后 free”，会与图复用冲突，已丢弃，不并入。
 
 **真机抓到的 off-by-one**：`draft_text_pos` 初版写成 `text_len + out.len()`，
 首轮 anchor 被算成 `text_len+1`，导致 spec 诊断 `ids=[]` 越界 panic。

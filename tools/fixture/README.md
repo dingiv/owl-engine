@@ -38,6 +38,17 @@ uv run --no-project python tools/fixture/concurrency_contract.py e --port 8136 \
 permit 在渲染之前获取；提交后的长 prefill 不再被旧的“未见 Prefill”定时器误杀。
 
 
+## C2C3 端到端初衷门
+
+```bash
+python3 tools/fixture/concurrency_contract.py c2c3 --port 8136
+```
+
+A 已在 decode，B 冷 prefill 到达；B 首 token 后两路同时 decode。
+硬门 = `A+B` 聚合 t/s > A solo（用户初衷）；目标门 = >=1.5× solo（报告项）。
+2026-11-29 新主干三跑：聚合 156.6/177.8/164.1 t/s（1.57/1.31/1.50×），
+B prefill 期间 A p50 23.2–23.8ms，B TTFT 2.29–2.32s。
+
 ## C3 双流相位矩阵
 
 ```bash
@@ -87,3 +98,29 @@ python3 tools/fixture/draft_text_delete_probe.py --base http://127.0.0.1:8136 \
 长文本（开头暗号）+ 256² 小图，6 轮 keep=3，turn4/5/6 各删最老图；assistant
 固定，保证新旧 binary prompt 逐字节同。旧全序列 draft 在删图轮 `草稿 ring 清零`
 AL 1.88→1.67→1.50；新文本影子 `ring 沿用` 稳定 1.88。
+
+## DFlash2 文本影子 × 双流并发
+
+```bash
+# 服务端需 --set probes.step_profile=true
+python3 tools/fixture/concurrency_vision.py attention \
+    --base http://127.0.0.1:8136 --log /tmp/owl-shadow.log \
+    --nonce conc-vision --size 768 --max-tokens 128
+
+python3 tools/fixture/concurrency_vision.py dual \
+    --base http://127.0.0.1:8136 --nonce conc-vision --size 768
+
+python3 tools/fixture/concurrency_vision.py delete \
+    --base http://127.0.0.1:8136 --log /tmp/owl-shadow.log \
+    --nonce conc-vision
+```
+
+- `attention`：同图片 prompt/session，warm 8 → W1 solo → W2 B-first+A；
+  解析 slot0 `spec-accept`，要求 drafts/ids/m 逐行一致。
+- `dual`：needle（暗号）与 color（第三图主色）两路同时起跑，各 200 且
+  答案命中。
+- `delete`：两个图片 session 各 4 轮、keep=2、逐轮删最老图；全程 200、
+  首轮各含自己的暗号、末轮不含对方暗号，并统计 ring 沿用/清零。
+
+2026-11-29 新主干实测：attention 83/83 轮逐行一致；dual needle/color 均命中；
+delete 两 session 完成、cross_secret=false、ring zero=0。
