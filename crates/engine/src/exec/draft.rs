@@ -88,7 +88,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     pub(crate) async fn dflash_propose_launch(
         &mut self,
         m: usize,
-        pos: usize,
+        target_pos: usize,
+        draft_pos: usize,
         bonus: u32,
     ) -> Result<PendingPropose> {
         let t = std::time::Instant::now();
@@ -96,11 +97,16 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let face = self.dev.graphs.session.face_mut();
             face.sync().await?;
         }
-        let r = self.dflash_graph_round_launch(m, pos, bonus).await;
+        let r = self
+            .dflash_graph_round_launch(m, target_pos, draft_pos, bonus)
+            .await;
         let d = t.elapsed();
         crate::exec::mrec("spec.propose.launch", d);
         if self.boot.probes.step_profile {
-            owl_shared::log_info!("propose-prof", "launch pos={pos} m={m} ={d:?}");
+            owl_shared::log_info!(
+                "propose-prof",
+                "launch target_pos={target_pos} draft_pos={draft_pos} m={m} ={d:?}"
+            );
         }
         r
     }
@@ -169,34 +175,39 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     pub(crate) async fn dflash_graph_round(
         &mut self,
         m: usize,
-        pos: usize,
+        target_pos: usize,
+        draft_pos: usize,
         bonus: u32,
         lookup: Option<&LookupProposal>,
     ) -> Result<Vec<u32>> {
-        let p = self.dflash_graph_round_launch(m, pos, bonus).await?;
+        let p = self
+            .dflash_graph_round_launch(m, target_pos, draft_pos, bonus)
+            .await?;
         self.dflash_graph_round_harvest(p, lookup).await
     }
 
     async fn dflash_graph_round_launch(
         &mut self,
         m: usize,
-        pos: usize,
+        target_pos: usize,
+        draft_pos: usize,
         bonus: u32,
     ) -> Result<PendingPropose> {
         let t_build = std::time::Instant::now();
-        let fp = pos + m + 1;
+        let target_fp = target_pos + m + 1;
+        let fp = draft_pos + m + 1;
         let depth = self.dev.spec_rt.depth;
         let block = depth + 1;
         // 本 turn 的草稿 ring（并发档 = GDN 行号；每 ring 一张 propose 图）。
         let ring = self.turns.active()?.gdn_slot;
         // **覆盖账**（§10.18）：图档的 encode 烘在图里（`plan_dflash` 的
         // encode+propose 单图），宿主侧没有独立发射点 ⇒ 在这里按同一口径记
-        // `[pos, pos+m+1)`（`m+2` 那几行是噪声块自槽的残写，下轮幂等覆盖）。
-        self.dev.note_draft_covered(pos, m + 1);
+        // `[draft_pos, draft_pos+m+1)`（`m+2` 那几行是噪声块自槽的残写，下轮幂等覆盖）。
+        self.dev.note_draft_covered(draft_pos, m + 1);
         if self.boot.probes.draft_trace {
             owl_shared::log_info!(
                 "spec-diag",
-                "propose launch turn={} ring={ring} pos={pos} m={m} anchor={bonus}",
+                "propose launch turn={} ring={ring} target_pos={target_pos} draft_pos={draft_pos} m={m} anchor={bonus}",
                 self.turns.active()?.id
             );
         }
@@ -255,7 +266,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 }
                 owl_shared::log_info!(
                     "spec-diag",
-                    "propose taps turn={} ring={ring} pos={pos} {}",
+                    "propose taps turn={} ring={ring} target_pos={target_pos} draft_pos={draft_pos} {}",
                     self.turns.active()?.id,
                     acc.join(" ")
                 );
@@ -282,7 +293,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let before = s.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
             bank.rel
-                .ensure_for_len(grant, &mut s.block_table, fp + block)?;
+                .ensure_for_len(grant, &mut s.block_table, target_fp + block)?;
             (sid, s.block_table.len() != before)
         };
         if grew {
@@ -304,10 +315,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let tokens_f: Vec<f32> = (0..block)
             .map(|i| if i == 0 { bonus as f32 } else { mask })
             .collect();
-        let enc_pos: Vec<f32> = (0..block).map(|i| (pos + i) as f32).collect();
-        let enc_slots: Vec<f32> = (0..block).map(|i| slot_at(pos + i)).collect();
+        let enc_pos: Vec<f32> = (0..block).map(|i| (draft_pos + i) as f32).collect();
+        let enc_slots: Vec<f32> = (0..block).map(|i| slot_at(draft_pos + i)).collect();
         // 逐行可见长(含自身;eager dflash_encode 同式 —— AL 劣化案修复)
-        let enc_kv_lens: Vec<f32> = (0..block).map(|i| (pos + i + 1) as f32).collect();
+        let enc_kv_lens: Vec<f32> = (0..block).map(|i| (draft_pos + i + 1) as f32).collect();
         let prop_pos: Vec<f32> = (0..block).map(|i| (fp + i) as f32).collect();
         let prop_slots: Vec<f32> = (0..block).map(|i| slot_at(fp + i)).collect();
         // propose 噪声块逐行可见长(eager dflash_propose 同式 fp+1+i)
@@ -518,8 +529,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let t0 = std::time::Instant::now();
         let act = self.turns.active()?;
-        let mut hist = Vec::with_capacity(act.prompt_ids.len() + act.out.len() + tail.len());
-        hist.extend_from_slice(&act.prompt_ids);
+        // lookup 也只吃文本影子序列：图片占位不参与 n-gram。
+        let mut hist = Vec::with_capacity(act.draft_text_ids.len() + act.out.len() + tail.len());
+        hist.extend_from_slice(&act.draft_text_ids);
         hist.extend_from_slice(&act.out);
         hist.extend_from_slice(tail);
         let k = self.dev.spec_rt.depth;
@@ -539,7 +551,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     pub(crate) async fn dflash_propose(
         &mut self,
         anchor: u32,
-        pos: usize,
+        target_pos: usize,
+        draft_pos: usize,
         lookup: Option<&LookupProposal>,
     ) -> Result<Vec<u32>> {
         let d2 = self
@@ -571,7 +584,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let pos_t = TensorOps::from_host(
             Dtype::F32,
             vec![block],
-            &f32b(&(0..block).map(|i| (pos + i) as f32).collect::<Vec<_>>()),
+            &f32b(
+                &(0..block)
+                    .map(|i| (draft_pos + i) as f32)
+                    .collect::<Vec<_>>(),
+            ),
         );
         let anchor_t = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[anchor as f32]));
         // 草稿 KV 叶子;自块槽表 = **物理槽 pos..pos+8**(sglang
@@ -608,7 +625,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             let before = s.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
             bank.rel
-                .ensure_for_len(grant, &mut s.block_table, pos + block)?;
+                .ensure_for_len(grant, &mut s.block_table, target_pos + block)?;
             (sid, s.block_table.len() != before)
         };
         if grew {
@@ -623,13 +640,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if self.boot.probes.dflash_probe {
             owl_shared::log_debug!(
                 "dflash-probe",
-                "propose pos={pos} bt_len={} page={page}",
+                "propose target_pos={target_pos} draft_pos={draft_pos} bt_len={} page={page}",
                 bt_chain.len()
             );
         }
         // 噪声块自槽(经寻址权威;线性逻辑位)
         let self_slots: Vec<f32> = (0..block)
-            .map(|i| self.dev.pool.draft_dflash_self_slot(pos, i))
+            .map(|i| self.dev.pool.draft_dflash_self_slot(draft_pos, i))
             .collect();
         let kvs: Vec<KvBuffers> = leaves
             .iter()
@@ -640,7 +657,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 kv_lens: TensorOps::from_host(
                     Dtype::F32,
                     vec![block],
-                    &f32b(&(0..block).map(|i| (pos + 1 + i) as f32).collect::<Vec<_>>()),
+                    &f32b(
+                        &(0..block)
+                            .map(|i| (draft_pos + 1 + i) as f32)
+                            .collect::<Vec<_>>(),
+                    ),
                 ),
                 block_tables: bt.clone(),
 
@@ -652,7 +673,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         ctx.env = self.dev.spec_rt.draft_env;
         let mut probe_roots: Vec<TensorOps> = Vec::new();
         let probe_on = self.boot.probes.dflash_probe;
-        let kv_len_t = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[(pos + block) as f32]));
+        let kv_len_t =
+            TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[(draft_pos + block) as f32]));
         let (hidden, drafts, _scores, logits, _cand, _topk) = d2.propose_block(
             &toks_t,
             &pos_t,
@@ -692,7 +714,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     kv_lens: TensorOps::from_host(
                         Dtype::F32,
                         vec![block],
-                        &f32b(&(0..block).map(|i| (pos + 1 + i) as f32).collect::<Vec<_>>()),
+                        &f32b(
+                            &(0..block)
+                                .map(|i| (draft_pos + 1 + i) as f32)
+                                .collect::<Vec<_>>(),
+                        ),
                     ),
                     block_tables: bt_p.clone(),
 
@@ -759,7 +785,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 owl_shared::log_error!("dump", "落盘失败(诊断面不许静默): {e}");
             }
             let mut m = Vec::new();
-            m.extend_from_slice(&(pos as u32).to_le_bytes());
+            m.extend_from_slice(&(draft_pos as u32).to_le_bytes());
             m.extend_from_slice(&anchor.to_le_bytes());
             if let Err(e) = owl_shared::file_loader::write(
                 crate::probe_dump::probe_path("owl_dflash_meta.bin"),
@@ -769,7 +795,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
             owl_shared::log_debug!(
                 "dflash-probe",
-                "{} probe roots + hidden 落盘(逐根独立 eval)pos={pos} anchor={anchor}",
+                "{} probe roots + hidden 落盘(逐根独立 eval)target_pos={target_pos} draft_pos={draft_pos} anchor={anchor}",
                 probe_roots.len()
             );
         }
@@ -968,10 +994,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         self.apply_dflash_lookup(&mut out, lookup);
         self.tspec()?.spec_q_host = None;
         if self.boot.probes.dflash_probe || self.boot.probes.draft_trace {
-            owl_shared::log_debug!("dflash-probe", "pos={pos} anchor={anchor} drafts={out:?}");
+            owl_shared::log_debug!(
+                "dflash-probe",
+                "target_pos={target_pos} draft_pos={draft_pos} anchor={anchor} drafts={out:?}"
+            );
             owl_shared::log_info!(
                 "spec-diag",
-                "propose eager turn={} ring={} pos={pos} anchor={anchor} drafts={out:?}",
+                "propose eager turn={} ring={} target_pos={target_pos} draft_pos={draft_pos} anchor={anchor} drafts={out:?}",
                 self.turns.active()?.id,
                 self.turns.active()?.gdn_slot
             );
@@ -990,14 +1019,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         d2: &std::sync::Arc<owl_models::layers::dflash2::DFlash2Draft>,
         taps: &[owl_iface::contract::Bytes],
         m: usize,
-        pos: usize,
+        draft_pos: usize,
     ) -> Result<()> {
         // 行数 = verify 块全行 W(运行时 K+1;taps 块仅 W 行,m=K 时
         // m+2=K+2 越界读 —— 多编行下轮被自块写/重编覆盖,幂等安全)
         let rows = (m + 2).min(d2.block());
         // 覆盖账只记**已验实**的行：`m+1` = 接受段 + bonus；`m+2` 之后是噪声块
         // 自槽的残写（下轮幂等覆盖），不能算"已覆盖"。读方只读 rank0 那份。
-        self.dev.note_draft_covered(pos, m + 1);
+        self.dev.note_draft_covered(draft_pos, m + 1);
         let rope = self
             .dev
             .spec_rt
@@ -1016,9 +1045,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let pos_t = TensorOps::from_host(
             Dtype::F32,
             vec![rows],
-            &f32b(&(0..rows).map(|i| (pos + i) as f32).collect::<Vec<_>>()),
+            &f32b(
+                &(0..rows)
+                    .map(|i| (draft_pos + i) as f32)
+                    .collect::<Vec<_>>(),
+            ),
         );
-        // 编码槽表 = 线性逻辑位(pos..pos+rows;草稿池线性寻址,同 ②)
+        // 编码槽表 = 文本紧凑位置(draft_pos..draft_pos+rows)
         let _page = self.dev.pool.geom.page;
         let ring = self.turns.active()?.gdn_slot;
         let leaves =
@@ -1039,14 +1072,18 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     vec![rows],
                     &f32b(
                         &(0..rows)
-                            .map(|i| self.dev.pool.draft_dflash_encode_slot(pos, i))
+                            .map(|i| self.dev.pool.draft_dflash_encode_slot(draft_pos, i))
                             .collect::<Vec<_>>(),
                     ),
                 ),
                 kv_lens: TensorOps::from_host(
                     Dtype::F32,
                     vec![rows],
-                    &f32b(&(0..rows).map(|i| (pos + i + 1) as f32).collect::<Vec<_>>()),
+                    &f32b(
+                        &(0..rows)
+                            .map(|i| (draft_pos + i + 1) as f32)
+                            .collect::<Vec<_>>(),
+                    ),
                 ),
                 block_tables: bt.clone(),
 
@@ -2145,6 +2182,47 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// **按文本 run 编码一个 prefill chunk 的草稿 KV**（2026-11-29）。
+    ///
+    /// `root` = concat(hidden, taps) 父块，行布局 `[n_tp·t + t, d_model]`；
+    /// 每个 run 只切出自己的 tap 行（连续行，无需 gather），写到
+    /// `run.text_base` 的**紧凑文本 position**。图片/pad 行不进入草稿 ring。
+    /// 纯文本档 `runs = [(0,t,base)]`，与旧路径逐字节同路。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn encode_dflash_chunk(
+        &mut self,
+        root: &owl_iface::contract::Bytes,
+        chunk_t: usize,
+        n_tp: usize,
+        d_model: usize,
+        dtype: owl_models::Dtype,
+        runs: &[crate::exec::draft_text::DraftTextRun],
+        ring: usize,
+        probes: crate::running::StepProbes,
+    ) -> Result<()> {
+        if runs.is_empty() || n_tp == 0 {
+            return Ok(());
+        }
+        for run in runs {
+            let rows = run.row1 - run.row0;
+            if rows == 0 {
+                continue;
+            }
+            let tap_views: Vec<TensorOps> = (0..n_tp)
+                .map(|i| {
+                    TensorOps::of_block(root.id, dtype, vec![n_tp * chunk_t + chunk_t, d_model])
+                        .slice_view(
+                            ((i + 1) * chunk_t + run.row0) * d_model,
+                            vec![rows, d_model],
+                        )
+                })
+                .collect();
+            self.prefill_dflash_encode(probes, &tap_views, run.text_base, ring)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn prefill_dflash_encode(

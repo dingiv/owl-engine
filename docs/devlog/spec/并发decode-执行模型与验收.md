@@ -17,7 +17,9 @@
 |---|---|---|
 | C1 活性 | 两路并发均 200；P1 52 请求全过；无挂起/5xx | 成立 |
 | C2 到达瞬态 | p99 **139.2–141.1ms**（3 次，bound 175.8–176.2ms） | **成立，余量 ~35ms** |
-| C3 decode 聚合 | W1/W2 p50 **24.21/33.19ms** ⇒ `R_overlap=1.46` | 成立 |
+| C3 decode 聚合 | W1/W2 p50 **24.21/33.19ms** ⇒ `R_overlap=1.46`；HTTP 双流四阶段矩阵 PASS | 成立 |
+| C3D d5 聚合 | 2k/512 **161.9 t/s = 1.62×** best solo | 成立（性能报告） |
+| AL 守恒 | 同 prompt W1/W2 的 B 段 `spec-accept` 逐行一致（d7 197 轮 / d5 208 轮） | **成立**（draft ring 修复） |
 | C4 恢复 | `R_recover=0.994–1.004` | 成立 |
 | C5 churn | 3 轮 12/12 200；A2 命中 96–99%；无逐轮恶化 | 成立 |
 | E 准入/池 | 两路 74.7k/79.1k 同时驻留；host/evicted=0；第三路按 `admission_on_full` 立即 429 / 有界排队 | 成立（池=2×ctx） |
@@ -133,6 +135,190 @@ all empty                 → Idle
 
 - **C3**：W1/W2 p50 **24.21/33.19ms** ⇒ `R_overlap=1.46`；C5 的 W2 轮
   24.16/33.32ms ⇒ 1.45。均 ≥1.3。
+- **C3 HTTP 双流相位矩阵**（`concurrency_contract.py c3`，2026-11-28）：
+  2.2k/8.8k prompt 同时起跑，512/1024 tok 输出；两次独立复跑都真实观察到
+  「双 prefill 阶段 → 一 prefill 一 decode → 双 decode → A 退场、B 继续」
+  四阶段，A/B 均 200，B 在 A 退场后仍产出 241–342 个 token，post p50
+  **24.1–24.3ms**（退场前 33.8–36.5ms），0 5xx/挂起。
+  **口径注意**：prefill owner 非抢占 ⇒ “双 prefill”指两路都处于 prefill
+  阶段、`active=2`，不是两路同时发射 prefill chunk；后一路等前一路末片。
+
+### C3D 双 decode 稳态性能（2026-11-28）
+
+`concurrency_contract.py c3d`：同长 2k prompt 预热后两路同时 decode，测
+per-stream / 聚合吞吐（spec on；AL 2.0–2.6）：
+
+| 跑次 | solo A/B | 并发 A/B | 聚合 | 相对最佳 solo | per-stream 降幅 |
+|---|---:|---:|---:|---:|---:|
+| 512 tok | 96.4 / 91.4 | 61.4 / 71.8 | **133.2 t/s** | **1.38×** | −36% / −21% |
+| 512 tok | 101.7 / 82.1 | 62.7 / 57.2 | **119.9 t/s** | **1.18×** | −38% / −30% |
+| 1024 tok | 102.1 / 88.6 | 65.3 / 70.0 | **135.4 t/s** | **1.33×** | −36% / −21% |
+
+- 双流聚合 **120–135 t/s**，相对最佳单流 **1.18–1.38×**；不是 2×。
+- 单流各自降 **21–38%**，但总吞吐仍高于单流。
+- 并发后 AL 略降（solo 2.0–2.6 → 并发 2.0–2.4）；这是聚合达不到 2× 的
+  直接原因之一。
+- C3 合同的硬门仍是引擎 p50 口径 `R_overlap=1.46`；C3D 是端到端报告项，
+  不把单次 HTTP 采样当硬门。
+
+#### d5 并发档（2026-11-28，当前 local c2 配置）
+
+d7 的双 decode 聚合只有 1.18–1.38×。把草稿深度降到 **d5**（verify T=W·6、
+propose block=6）后，4 次 2k/512 复测：
+
+| solo A/B | 并发 A/B | 聚合 | 相对最佳 solo |
+|---|---:|---:|---:|
+| 96.5 / 92.9 | 78.8 / 90.4 | **169.3 t/s** | **1.75×** |
+| 99.5 / 100.3 | 70.5 / 88.5 | **159.0 t/s** | **1.58×** |
+| 96.3 / 94.3 | 62.3 / 92.1 | **154.4 t/s** | **1.60×** |
+| 67.9 / 92.1 | 68.0 / 83.7 | **151.7 t/s** | **1.65×** |
+
+- 2k 双 decode 稳定在 **1.58–1.75×**（目标 ≥1.5，理想 ≥1.6）。
+- 8k/512：solo 90.8/91.4，并发 63.0/76.6，聚合 **139.5 t/s = 1.53×**。
+- d3 = 1.47×；d6 波动 1.17–1.51×；d7 = 1.18–1.38× ⇒ **d5 是双 decode 的甜点**。
+- 代价：单流长上下文 d7 更高（8k solo B 约 135 vs d5 约 91），所以
+  **d5 只进 c2 并发档**（`profiles/parts/feature/dflash2-27b-d5.toml`），
+  单流档保持 d7。
+- C2 到达瞬态不因 d5 变好：2.6k 新请求时 A 仍只有 ~23 t/s、p99 238ms。
+  长 prefill 到达的坑仍是下一刀，不能用调 depth 掩盖。
+
+#### draft ring 输出预留 + canonical 门（2026-11-29，AL 守恒）
+
+**定谳**：W1/W2 的 AL 差异不是 batch verify。target verify 的 taps/logits 已
+full-row 逐位一致；分叉发生在 DFlash2 草稿 KV 的 ring 窗口历史——上一轮
+decode 把 prompt 的最后一个滑窗槽覆写后，下一次前缀命中时 ring 只剩
+`[prompt_end + out - window, prompt_end + out)`，草稿可见前缀随上一轮生成长度漂移。
+
+修复两刀：
+
+1. **ring 容量加一轮输出预留**（`crates/models/src/layers/dflash2.rs`）：
+   `draft_ring_slots = window(2048) + block_max(16) + output_reserve(2048)`，
+   32 页宽 ⇒ **4128 slots**（129 页）。decode 写 `pos >= prompt_end` 时先占
+   预留区，不覆写 prompt 的 2048 窗口。模型自身滑窗仍是检查点事实 2048；
+   这里只加槽容量，核内约束仍是 `ring_cap >= window + T`。
+   代价：草稿 ring 固定项 20.3 → **40.3 MiB/ring**（2 会话共 +40 MiB）。
+2. **canonical 窗口门**（`crates/engine/src/running.rs::DraftRingTag::covers`）：
+   复用必须满足 `tag.lo <= cached - 2048`，即 ring 覆盖草稿当前可见的完整
+   窗口；只满足 `[lo, cached)` token 同源但缺窗口头 ⇒ **清零**，绝不拿半窗口
+   草稿去 propose。
+
+**验证**（同一 boot、同 prompt/session；先 warm 8 tok，再 W1 solo 512，再
+W2 B-first + A 512）：
+
+| 档 | W1 B rounds / accepted / AL | W2 B rounds / accepted / AL | `spec-accept` 逐行 |
+|---|---:|---:|---|
+| d7 | 197 / 314 / 2.59 | 197 / 314 / 2.59 | **完全一致**（drafts/ids/m） |
+| d5 | 208 / 303 / 2.46 | 208 / 303 / 2.46 | **完全一致** |
+
+同日 d5 C3D：solo 99.5/100.0，并发 68.8/93.2，聚合 **161.9 t/s = 1.62×**；
+C3 四阶段 PASS（聚合 140.1 t/s）。
+
+**边界**：预留只覆盖 ≤2048 token 的输出。更长输出会再次覆写窗口，此时
+canonical 门会清零兜底（不会错用半窗口），但**不保证** AL 与短输出相同。
+若将来 C6/agent 真实回合普遍 >2048，需把预留改成按 `max_generation_length`
+或 ring 快照/回填来做；不要通过改模型 `sliding_window=2048` 绕过。
+
+#### DFlash2 文本影子序列（2026-11-29，图片密集窗口）
+
+**问题**：draft 的真实可见窗口是 2048 **token**，不是 2048 文本。若 prompt
+以截图结尾（GUI tool result 的常见形态），这 2048 槽可能几乎全被 image token
+占满；草稿看不到历史文字。若问题在图片前，target hidden 虽仍带文字信息，
+但 draft 的注意力窗口没有文本 KV，AL 会掉。
+
+**实现**（`crates/engine/src/exec/draft_text.rs` + view 接线）：
+
+- `DraftTextPlan`：从 target prompt 剔除 `image_token` / image pad /
+  `<|vision_start|>|end`，保留纯文本 token；`prefix[i]` = 原 prompt[..i]
+  的文本 token 数（= 紧凑 position）。
+- prefill：`draft_text::runs` 把 chunk 切成文本 run；`encode_dflash_chunk`
+  只切这些行的 target taps，按 `run.text_base` 的紧凑 position 写入 draft ring。
+  图片 turn 禁用整 chunk 延迟 encode（延迟账只有 target base）。
+- decode：`target_pos` 继续走 target KV/块表；`draft_pos` 独立走紧凑文本
+  position（`dflash_encode` / propose / `note_draft_covered`）。
+- 账本：`DraftRingTag` / `seal` / `claim` 全改读 `draft_text_ids` + 文本输出；
+  leave-gap 删图不改变文本顺序 ⇒ 文本 ring 可继续复用。
+- 纯文本 plan：`ids == prompt`、`prefix[i] == i`，路径与旧实现逐字节同源。
+
+**A/B**（单 3090 Ti / d7 / 3×1280×736 截图 / cold；AL 取服务端 turn 指标）：
+
+| case | 旧（全序列 draft） | 新（文本影子） | 判读 |
+|---|---:|---:|---|
+| 长文本 + 3 图 + 问题在最后 | 2.63 | 2.66 | 持平略升 |
+| 暗号在长文本开头 + 3 图 + 问暗号 | 2.38 | **2.54** | 文本参考生效 |
+| 3 图 + 问题在最后 | 3.00 | 2.80 | 图片直读略降 |
+| 问题在前、prompt 以 3 图结尾 | 3.50 | **6.50** | 最坏形态大幅修复 |
+| 滑窗删图（keep=2，turn 3/4 删图） | — | AL 5.00 / 5.00 / 2.62 | ring 沿用，无清零 |
+
+滑窗删图日志（新臂）：
+
+```text
+leave-gap: 删 [32,1088)=1056 tok/33 页 · 保留前缀 1 + 后缀 35 页 / 1152 tok
+草稿 ring 沿用:slot=0 cached=1152/text=62 覆盖=[0,78)
+```
+
+**双 3090 TP2 门**（text-shadow binary，`spec-off` / `d5`）：
+
+- **spec-off greedy 恒等**：`color-end`（问题在前、3 图结尾）与 `needle`
+  （长文本暗号 + 3 图）两 case，新旧 binary 的 target 文本**逐字节相同**；
+  JSON 仅 `wall_s` 不同。
+- **纯文本 W1/W2**：同 prompt/session，先 solo 512 再 B-first + A；两段都是
+  208 轮 / 303 accepted / AL **2.46**，`spec-accept` 逐行一致。
+- **C3D d5**：两次 2k/512：聚合 **165.4 t/s = 1.43×**、**153.5 t/s = 1.50×**
+  （best solo 115.3 / 102.5；冷/热 cache 两种起点）。
+- **C3 相位**：四阶段 PASS，dual-decode 聚合 120.8 t/s；B 退场后继续。
+- **TP2 滑窗删图**（4 轮 / keep=2 / 1024²）：turn 3/4 删图后 cached
+  1088–1216、prefill 1136（只新图），AL 5.00 / 5.00 / 3.75，ring 沿用。
+
+**真机抓到的 off-by-one**：`draft_text_pos` 初版写成 `text_len + out.len()`，
+首轮 anchor 被算成 `text_len+1`，导致 spec 诊断 `ids=[]` 越界 panic。
+正确式 = `text_len + out.len() - 1`（`out.last()` 才是当前 anchor）。
+诊断 `drafts[i]/ids[i]` 也已改 `get()`，短/空块不再 panic。
+
+**受控删图 AL 实验**（双 3090 / d5 / 6 轮 / keep=3 / 256² 小图 +
+长文本暗号；固定 assistant，旧/新 prompt 逐字节同）：
+
+| turn | 事件 | 旧全序列 | 新文本影子 |
+|---:|---|---:|---:|
+| 1 | cold | 3.00 | 1.88 |
+| 2–3 | 加图，无删 | 1.88 | 1.88 |
+| 4 | 删 image0 | **1.67**（ring 清零） | **1.88**（ring 沿用） |
+| 5 | 删 image1 | **1.50**（ring 清零） | **1.88**（ring 沿用） |
+| 6 | 删 image2 | **1.67**（ring 清零） | **1.88**（ring 沿用） |
+
+旧日志：`草稿 ring 不可沿用: token 不符 / 缺窗口头 ⇒ 清零`；
+新日志：`草稿文本影子: prompt=... text=...` + `草稿 ring 沿用: cached=.../text=...`。
+两臂 target cached 均 90.8–92.2%（leave-gap 吸收），差异只在 draft ring。
+这说明用户观察到的“删图当轮 AL 瞬时下降”是 **draft ring token 序列变化导致清零**；
+文本影子序列下文本 token 顺序不变，ring 继续复用，AL 不掉。
+
+**边界/权衡**：文本影子让 draft 失去图片 token 直读；纯看图任务只小幅下降
+（3.00→2.80），而 prompt 以图片结尾的文本依赖任务大幅上升（3.50→6.50）。
+这不是“所有场景都更快”，而是“文本参考不再被截图挤掉”。若后续 GUI 真实
+工作负载显示图片直读更重要，可考虑每图保留 1 个 summary token；但这会破坏
+删图后的文本紧凑 position 不变性，需另做 position 稳定化。
+
+⚠️ spec 路径的 target 文本本来就不是逐字节稳定（同 build 同 prompt 的 cache
+cold/hit 两次输出可不同）；text shadow 的正确性门仍是 **spec-off greedy 恒等**，
+不能拿旧/新 binary 的输出文本差异当回归。
+
+### C2 长 prefill 到达：当前性能悬崖
+
+同一 boot、spec on，A 已在 decode，新请求 B 中途到达：
+
+| B prompt | A solo | A while B prefill | A 降幅 | A during p99 | B TTFT |
+|---:|---:|---:|---:|---:|---:|
+| 2.6k | 93.5 t/s | 25.1 t/s | **−73.2%** | 208.2ms | 1.91s |
+| 8.6k | 105.2 t/s | 18.4 t/s | **−82.5%** | **335.8ms** | 6.40s |
+
+- 2.6k 档 p99 208ms，超过 C2 单次黑洞参考线 176ms；8.6k 档 335.8ms
+  明显超界。B 退场后 A 会恢复（2.6k 档整体 decode 78.7 vs solo 93.8，
+  −16.0%）。
+- 根因方向：prefill owner 非抢占 + 2 拍/100ms 预算下，B 的 256-token
+  prefill 片间 A 只拿到有限 decode 步；长 prefill 把 A 的“体感速度”压到
+  1/4–1/5。
+- 这是当前 **下一性能刀**：不是正确性错误，但 8k+ 新请求到达时 p99 已
+  破坏 C2 目标。候选是更细的 prefill slice / 片间 decode 保底步数，
+  不动“非抢占”裁决。
 - **C4**：旧档 `R_recover=0.994 / 1.004 / 1.001`；2 拍档 **1.001**；
   post p50 23.9–24.5ms vs solo 同位置 23.9–24.3ms。
 - **C5**：旧档 3 轮 12/12 200，A2 命中 96.2–98.7%，B post p50
@@ -170,6 +356,7 @@ FI / 2 拍档；`roadmap.local/accept-2026-11-27/` 原配方复跑。
 
 ```bash
 uv run --no-project python tools/fixture/concurrency_contract.py c2 --port 8136
+uv run --no-project python tools/fixture/concurrency_contract.py c3 --port 8136
 uv run --no-project python tools/fixture/concurrency_contract.py c4 --port 8136
 uv run --no-project python tools/fixture/concurrency_contract.py c5 --port 8136 --rounds 3
 uv run --no-project python tools/fixture/concurrency_contract.py e --port 8136 \

@@ -1074,6 +1074,31 @@ impl<D: DeviceClient> RunningEngine<D> {
                 ),
             });
         }
+        // **DFlash2 文本影子账**（2026-11-29）：图片/pad/vision 边界不进入
+        // 草稿序列；纯文本档与旧路径逐字节相同（prefix[i] == i）。
+        let draft_text = {
+            let mut special = Vec::new();
+            if let Some(vlm) = self.dev.boot.vlm.as_ref() {
+                let cfg = vlm.cfg();
+                special.push(cfg.image_token);
+                if let Some(t) = cfg.video_token {
+                    special.push(t);
+                }
+            }
+            for s in ["<|vision_start|>", "<|vision_end|>"] {
+                if let Ok(v) = self.boot.tok.try_encode(s) {
+                    if v.len() == 1 {
+                        special.push(v[0]);
+                    }
+                }
+            }
+            crate::exec::draft_text::plan(
+                &turn.prompt_ids,
+                &turn.img_spans,
+                &turn.img_pads,
+                &special,
+            )?
+        };
         self.turns.active.push(crate::turn::ActiveTurn {
             id: turn.id,
             session_id: turn.session_id,
@@ -1084,6 +1109,8 @@ impl<D: DeviceClient> RunningEngine<D> {
             last_snap_at: restore_key.map(|_| cached_len),
             started_ms,
             prompt_ids: turn.prompt_ids,
+            draft_text_ids: draft_text.ids,
+            draft_text_prefix: draft_text.prefix,
             msg_snaps: turn.msg_snaps,
             msg_snap_roles: turn.msg_snap_roles,
             msg_snap_keys: turn.msg_snap_keys,

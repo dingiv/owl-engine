@@ -650,7 +650,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // 草稿器装载(C7;embed/lm_head 均共享 target)
     // 草稿 dtype:缺省 BF16(量化族/无草稿);DFlash2 分支按**检查点事实**改写
     // DFlash2 草稿池 ring(2026-10-22):检查点 config `sliding_window=2048`,
-    // NC 核只读最近 2048 行;池只留窗口+自块(页对齐)。MTP/线性档为 0。
+    // NC 核只读最近 2048 行;池留窗口+自块+输出预留(页对齐)。MTP/线性档为 0。
     let dflash_ring_cap =
         owl_models::layers::dflash2::draft_ring_slots(inp.base_env.kv.page.max(1));
 

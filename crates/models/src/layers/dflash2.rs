@@ -172,10 +172,10 @@ impl GroupedConv {
 // 草稿 config:`layer_types = sliding_attention×5`、`sliding_window = 2048`、
 // `use_sliding_window = true`。NC 核的前缀读已经是滑窗 2048(自块恒全可见);
 // 但池按 `max_context_length` 全长分配 = 10240B/token(TP2 每 rank),184k 白吃 1.8GiB。
-// ring 只保留 **窗口 + 自块** 的槽,写者/读者都按 `p % ring_cap` 映射。
+// ring 只保留 **窗口 + 自块 + 输出预留** 的槽,写者/读者都按 `p % ring_cap` 映射。
 //
-// `ring_cap` = 向上取整到页的 `2048 + 8`;页宽 32 时 = 2080(65 页)。
-// 约束(核内 `__trap`):`ring_cap >= 2048 + T`(T = 自块行数,DFlash2 = 8)。
+// `ring_cap` = 向上取整到页的 `2048 + 16 + 2048`;页宽 32 时 = 4128(129 页)。
+// 约束(核内 `__trap`):`ring_cap >= 2048 + T`(T = 自块行数,DFlash2 = 16)。
 // ============================================================================
 
 pub const DRAFT_SLIDING_WINDOW: usize = 2048;
@@ -183,10 +183,16 @@ pub const DRAFT_SLIDING_WINDOW: usize = 2048;
 pub const DRAFT_BLOCK: usize = 8;
 /// 运行时块宽上限 = K_max + 1 = 16（NInfer 路线 K=1..15）。
 pub const BLOCK_MAX: usize = 16;
+/// **一轮输出的 ring 预留**：decode 写 `pos >= prompt_end` 时，先占输出预留区，
+/// 不立刻覆写 prompt 的最后一个滑窗。否则下一次前缀命中时 ring 只剩
+/// `[prompt_end + out - window, prompt_end + out)`，草稿可见前缀随上一轮生成长度
+/// 漂移 ⇒ 同 prompt 的 AL 随并发/历史变化。预留一整个窗口，覆盖常见的
+/// ≤2048 token 输出；更长的输出由 `DraftRingTag` 的 canonical 门兜底清零。
+pub const DRAFT_RING_OUTPUT_RESERVE: usize = DRAFT_SLIDING_WINDOW;
 
 /// 草稿 ring 槽数(页对齐;`page` = 草稿池页宽 = 主池页宽,通常 32)
 pub fn draft_ring_slots(page: usize) -> usize {
-    let need = DRAFT_SLIDING_WINDOW + BLOCK_MAX;
+    let need = DRAFT_SLIDING_WINDOW + BLOCK_MAX + DRAFT_RING_OUTPUT_RESERVE;
     let p = page.max(1);
     need.div_ceil(p) * p
 }

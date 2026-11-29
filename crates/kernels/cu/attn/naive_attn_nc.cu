@@ -1053,7 +1053,7 @@ __device__ __forceinline__ void nc_tile_load(
     int tid, int nthreads) {
     const int hd_x = d_dim / x;
     const int esz = (int)sizeof(KVT);
-    // ring 页对齐(`ring_cap % page == 0`,生产档 2080/32 恒成立)⇒ 一个逻辑页
+    // ring 页对齐(`ring_cap % page == 0`,生产档 4128/32 恒成立)⇒ 一个逻辑页
     // 整页映到另一个**槽页**,页内 32 个逻辑位的槽号仍连续 ⇒ 快速路照走。
     // 非页对齐 ring 走慢速路(正确但逐元素;不静默错槽)。
     const bool ring_paged = (ring_cap == 0) || (ring_cap % page) == 0;

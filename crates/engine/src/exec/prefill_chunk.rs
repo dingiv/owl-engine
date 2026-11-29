@@ -297,6 +297,11 @@ pub(crate) struct ChunkHost<'a> {
     pub(crate) q_needed: bool,
     /// **VLM 备料**(Some = 本 turn 有图;prefill 绑 m-RoPE/image,桶图让位)
     pub(crate) vlm: Option<&'a crate::vlm::VlmPrepared>,
+    /// 本 chunk 的**文本 run**（草稿影子序列；纯文本 = 一整段）。
+    pub(crate) draft_runs: &'a [crate::exec::draft_text::DraftTextRun],
+    /// 本 turn 是否剔除了图片/pad（true = 禁止走整 chunk 延迟 encode；
+    /// 延迟账只存 target base，compact base 不同）。
+    pub(crate) draft_compact: bool,
 }
 
 impl ChunkHost<'_> {
@@ -676,7 +681,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             if let Some(tp) = &prefill_taps {
                 let ts = std::time::Instant::now();
                 let n_tp = tp.len();
-                let defer = !host.probes.dflash_probe
+                // 图片 turn 不走整 chunk 延迟：延迟账只存 target base，compact
+                // 文本 base 与它不同；文本 run 可能有多段。
+                let defer = !host.draft_compact
+                    && !host.probes.dflash_probe
                     && self.defer_dflash_encode(
                         hfb.clone(),
                         t,
@@ -693,15 +701,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         "prefill encode 延迟到首 token 后:t={t} base={base} n_tp={n_tp}"
                     );
                 } else {
-                    let tap_views: Vec<TensorOps> = (0..n_tp)
-                        .map(|i| {
-                            TensorOps::of_block(hfb.id, d.dtype, vec![n_tp * t + t, d_model])
-                                .slice_view((i + 1) * t * d_model, vec![t, d_model])
-                        })
-                        .collect();
                     let t_de = std::time::Instant::now();
-                    self.prefill_dflash_encode(host.probes, &tap_views, base, host.gdn_slot)
-                        .await?;
+                    self.encode_dflash_chunk(
+                        &hfb,
+                        t,
+                        n_tp,
+                        d_model,
+                        d.dtype,
+                        host.draft_runs,
+                        host.gdn_slot,
+                        host.probes,
+                    )
+                    .await?;
                     mrec("dflash.encode", t_de.elapsed());
                     // 探针:concat 父块整块落盘(python 对拍 taps;真块 dtoh)
                     if host.probes.dflash_probe && !self.spec_rt.mem_dumped2 {
@@ -1019,7 +1030,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let mut keep_b = false;
                 if let Some((tp, dd)) = &prefill_taps {
                     let n_tp = tp.len();
-                    let defer = !host.probes.dflash_probe
+                    let defer = !host.draft_compact
+                        && !host.probes.dflash_probe
                         && self.defer_dflash_encode(
                             b.clone(),
                             t,
@@ -1036,15 +1048,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                             "prefill encode 延迟到首 token 后:t={t} base={base} n_tp={n_tp}"
                         );
                     } else {
-                        let tap_views: Vec<TensorOps> = (0..n_tp)
-                            .map(|i| {
-                                TensorOps::of_block(b.id, d.dtype, vec![n_tp * t + t, *dd])
-                                    .slice_view((i + 1) * t * (*dd), vec![t, *dd])
-                            })
-                            .collect();
                         let t_de = std::time::Instant::now();
-                        self.prefill_dflash_encode(host.probes, &tap_views, base, host.gdn_slot)
-                            .await?;
+                        self.encode_dflash_chunk(
+                            &b,
+                            t,
+                            n_tp,
+                            *dd,
+                            d.dtype,
+                            host.draft_runs,
+                            host.gdn_slot,
+                            host.probes,
+                        )
+                        .await?;
                         mrec("dflash.encode", t_de.elapsed());
                     }
                 } else if self

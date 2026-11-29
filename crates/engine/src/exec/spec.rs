@@ -192,6 +192,8 @@ fn cand_row_block(all: &[f32], ti: usize, rows_per: usize, total_rows: usize) ->
 pub(crate) struct SpecPrepared {
     token: u32,
     pos: usize,
+    /// DFlash2 文本影子序列的紧凑 position（target `pos` 不含图片剔除）。
+    draft_pos: usize,
     depth: usize,
     gdn_slot: usize,
     sid: u64,
@@ -255,6 +257,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             )));
         }
         let sid = self.turns.active()?.session_id;
+        let draft_pos = self.turns.active()?.draft_text_pos();
         // 并发档：每草稿 ring 各有一张 propose/select 图（K/V 叶在捕获期
         // 烘成该 ring 的独立块），按本 turn 的 GDN 行选；不再有“ring0 才走图、
         // ring1 落 eager”的第二套路径。
@@ -303,7 +306,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
 
         // ② 草稿到位(host 账;轮末 propose 图/eager dtoh 产出。首轮 =
         // prefill seed propose(eager);Dumb = anchor 重复)
-        let (drafts, t_drafts) = self.acquire_drafts(token, pos, depth).await?;
+        let (drafts, t_drafts) = self.acquire_drafts(token, pos, draft_pos, depth).await?;
         // proposal q 与草稿同轮产出；lookup 改写后 reconcile 成 one-hot。
         let mut proposal_q = self.tspec()?.spec_q_host.take();
         if let Some(q) = proposal_q.as_mut() {
@@ -382,6 +385,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         Ok(SpecPrepared {
             token,
             pos,
+            draft_pos,
             depth,
             gdn_slot,
             sid,
@@ -436,6 +440,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let SpecPrepared {
             token,
             pos,
+            draft_pos,
             depth,
             gdn_slot,
             sid,
@@ -949,16 +954,19 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if self.boot.probes.dflash_probe || self.boot.probes.draft_trace {
             let hits: Vec<String> = (0..depth)
                 .map(|i| {
-                    let near = if i > 0 && drafts[i] == ids[i - 1] {
+                    // 诊断面不许把 spec 路径的短/空块打成 panic：
+                    // `ids`/`drafts` 长度是运行态事实，按 `get` 读。
+                    let d = drafts.get(i).copied().unwrap_or(0);
+                    let near = if i > 0 && ids.get(i - 1) == Some(&d) {
                         "←(i-1)"
-                    } else if drafts[i] == ids[i] {
+                    } else if ids.get(i) == Some(&d) {
                         "HIT"
-                    } else if i + 1 < ids.len() && drafts[i] == ids[i + 1] {
+                    } else if ids.get(i + 1) == Some(&d) {
                         "→(i+1)"
                     } else {
                         ""
                     };
-                    format!("d{}={}{}", i, drafts[i], near)
+                    format!("d{}={}{}", i, d, near)
                 })
                 .collect();
             owl_shared::log_debug!(
@@ -1047,7 +1055,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 .unwrap_or(false)
         {
             let ts = std::time::Instant::now();
-            let p = self.dflash_propose_launch(m, pos, toks[m]).await?;
+            let p = self
+                .dflash_propose_launch(m, pos, draft_pos, toks[m])
+                .await?;
             t_propose += ts.elapsed();
             Some(p)
         } else {
@@ -1272,7 +1282,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     // E5-DF4:图态(单图一轮 encode+propose);图降级才走 eager 路
                     if dflash_graph_ok {
                         let d = self
-                            .dflash_graph_round(m, pos, toks[m], lookup.as_ref())
+                            .dflash_graph_round(m, pos, draft_pos, toks[m], lookup.as_ref())
                             .await?;
                         t_propose += ts.elapsed();
                         self.tspec()?.spec_drafts_host = Some(d);
@@ -1296,10 +1306,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                                         })
                                 })
                                 .collect::<Result<Vec<_>>>()?;
-                        self.dflash_encode(&d2, &taps, m, pos).await?;
+                        self.dflash_encode(&d2, &taps, m, draft_pos).await?;
                         let fp = pos + m + 1;
+                        let draft_fp = draft_pos + m + 1;
                         let bonus = toks[m];
-                        let d = self.dflash_propose(bonus, fp, lookup.as_ref()).await?;
+                        let d = self
+                            .dflash_propose(bonus, fp, draft_fp, lookup.as_ref())
+                            .await?;
                         if (self.boot.probes.dflash_probe || self.boot.probes.draft_trace)
                             && self.dev.spec_rt.stats.rounds < 3
                         {
@@ -2353,7 +2366,9 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         false,
                     )
                     .await?;
-                let vocab = self.dev.boot.model.vocab_size();
+                // `tp_vocab_split` 时本 rank 的 logits 只含半表；诊断读槽必须用
+                // **本 rank 头宽**，否则 W1/W2 都会按全词表切越界（probe panic）。
+                let vocab = self.dev.boot.model.logits_vocab();
                 let lg = self
                     .dev
                     .graphs
@@ -2396,7 +2411,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 for r in 0..rows_per.min(4) {
                     let mut maxd = 0f32;
                     let mut maxa = 0f32;
-                    for e in 0..per_b.min(per_s).min(512) {
+                    for e in 0..per_b.min(per_s) {
                         let a = solo_tap[r * per_s + e];
                         let b = batch_tap[r * per_b + e];
                         maxd = maxd.max((a - b).abs());
@@ -2412,7 +2427,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 for r in 0..rows_per.min(4) {
                     let mut maxd = 0f32;
                     let mut maxa = 0f32;
-                    for e in 0..per_b.min(per_s).min(512) {
+                    for e in 0..per_b.min(per_s) {
                         let a = solo_tap[r * per_s + e];
                         let b = batch_tap[(2 * r) * per_b + e];
                         maxd = maxd.max((a - b).abs());
@@ -2514,7 +2529,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     for r in 0..rows_per.min(4) {
                         let mut maxd = 0f32;
                         let mut maxa = 0f32;
-                        for e in 0..per_b.min(per_s).min(512) {
+                        for e in 0..per_b.min(per_s) {
                             let a = solo_tap1[r * per_s + e];
                             let b = batch_tap[(rows_per + r) * per_b + e];
                             maxd = maxd.max((a - b).abs());
@@ -2533,7 +2548,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         })?
                         .read_output_f32("logits")
                         .await?;
-                    let vocab1 = self.dev.boot.model.vocab_size();
+                    let vocab1 = self.dev.boot.model.logits_vocab();
                     let batch1: Vec<u32> = (0..rows_per)
                         .map(|r| {
                             let rr = rows_per + r;
@@ -2582,7 +2597,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 才是「开 draft_trace 就正常」的嫌疑源）；`draft_trace` 只管宿主侧打印。
         if self.boot.probes.m2_diag_rows {
             // 临时 M2 取证：batch 图原始输出 vs stage 后单图输出。
-            let vocab = self.dev.boot.model.vocab_size();
+            // `tp_vocab_split` 下本 rank logits 只含半表，必须用本 rank 头宽。
+            let vocab = self.dev.boot.model.logits_vocab();
             let lg = self
                 .dev
                 .graphs
@@ -3866,6 +3882,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         &mut self,
         token: u32,
         pos: usize,
+        draft_pos: usize,
         depth: usize,
     ) -> Result<(Vec<u32>, std::time::Duration)> {
         let mut spent = std::time::Duration::ZERO;
@@ -3900,10 +3917,15 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         {
             let ts = std::time::Instant::now();
             let lookup = self.dflash_lookup_for_tail(&[])?;
-            let mut d = self.dflash_propose(token, pos, lookup.as_ref()).await?;
+            let mut d = self
+                .dflash_propose(token, pos, draft_pos, lookup.as_ref())
+                .await?;
             d.truncate(depth); // depth ≤ 7(草稿恒 7 产;T 图定形 depth+1)
             spent = ts.elapsed();
-            owl_shared::log_debug!("spec-round", "acquire pos={pos} src=eager");
+            owl_shared::log_debug!(
+                "spec-round",
+                "acquire target_pos={pos} draft_pos={draft_pos} src=eager"
+            );
             d
         } else if self.dev.spec_rt.drafter.is_some() {
             let ts = std::time::Instant::now();

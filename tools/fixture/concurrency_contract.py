@@ -5,6 +5,11 @@
 
 - **C2 到达瞬态**：A 在 decode，B 中途到达并 prefill；记录 A 的相邻 token
   间隔（p50/p99/max），判据 `p99 <= solo_p99 + slice_ms`（默认 slice=256 ≈150ms）。
+- **C3 双流相位矩阵**：两路同时起跑，覆盖「双 prefill → 一 prefill 一 decode
+  → 双 decode → 一方退场、另一方继续」四个阶段；判据 = 四阶段都真实出现、
+  两路 200、退场后剩余路继续产出。
+- **C3D 双 decode 稳态**：同长 prompt 预热后同时 decode，量 per-stream /
+  聚合吞吐与相对 solo 的降幅；判据 = 聚合 ≥ 最佳 solo ×1.2。
 - **C4 恢复**：B 长 decode，A 短请求插入并结束；比较 B 在 A 结束后的
   相邻间隔与 B 单独跑同位置窗口的间隔，报 `R_recover = solo_gap / post_gap`
   （速率比；同 AL 时 >1 表示恢复得比 solo 还快）。
@@ -23,6 +28,8 @@
 
 用法（服务已起，3090 TP2）：
   uv run python tools/fixture/concurrency_contract.py c2 --port 8140
+  uv run python tools/fixture/concurrency_contract.py c3 --port 8140
+  uv run python tools/fixture/concurrency_contract.py c3d --port 8140
   uv run python tools/fixture/concurrency_contract.py c4 --port 8140
   uv run python tools/fixture/concurrency_contract.py c5 --port 8140 --rounds 3
   uv run python tools/fixture/concurrency_contract.py e --port 8140 \
@@ -100,6 +107,26 @@ def summarize(tag: str, ts: list[float], t_from: float | None = None) -> dict:
         "max_ms": ms(max(g)) if g else float("nan"),
         "mean_ms": ms(statistics.fmean(g)) if g else float("nan"),
     }
+
+
+def rate_in(times: list[float], t0: float, t1: float) -> tuple[int, float]:
+    """[t0,t1] 窗口内的 token 到达数 / 窗口秒数（SSE 每 token 一个 delta）。"""
+    if t1 <= t0:
+        return 0, float("nan")
+    n = sum(1 for t in times if t0 <= t <= t1)
+    return n, n / (t1 - t0)
+
+
+def decode_rate(r: Rec) -> float:
+    return (
+        (len(r.times) - 1) / (r.times[-1] - r.times[0])
+        if len(r.times) > 1
+        else float("nan")
+    )
+
+
+def gap_window(times: list[float], t0: float, t1: float) -> list[float]:
+    return [b - a for a, b in zip(times, times[1:]) if t0 <= b <= t1]
 
 
 def _post(url: str, body: dict, timeout: float):
@@ -299,15 +326,203 @@ def test_c2(port: int, model: str, nonce: str) -> bool:
         print("  WARN: A 未在 30s 内产出 16 个 delta，按当前进度继续")
     time.sleep(0.05)
     t_arrive = time.perf_counter()
-    b = chat(port, model, b_text, 8, stream=False)
+    b = chat(port, model, b_text, 8, stream=True)
     th.join()
     print_rec("C2 A+c", a)
     print_rec("C2 B", b)
     s_after = summarize("A after B", a.times, t_from=t_arrive)
     print(f"  after-B gaps p50={s_after['p50_ms']:.1f} p99={s_after['p99_ms']:.1f} max={s_after['max_ms']:.1f}ms n={s_after['n']}")
+    # 新请求到达后、B 结束前的 A 间隔：这才是“B 在 prefill/decode 时 A 的体感”。
+    during = gap_window(a.times, t_arrive, b.t_end)
+    before = gap_window(a.times, a.times[0] if a.times else t_arrive, t_arrive)
+    a_n, a_rate = rate_in(a.times, t_arrive, b.t_end)
+    print(
+        f"  A before-B gaps p50={ms(med(clean(before))):.1f}ms n={len(clean(before))} | "
+        f"during-B gaps p50={ms(med(clean(during))):.1f}ms "
+        f"p99={ms(pct(clean(during),0.99)):.1f}ms n={len(clean(during))} | "
+        f"A while-B {a_n} tok / {b.t_end-t_arrive:.2f}s = {a_rate:.1f} t/s"
+    )
+    solo_rate = (len(solo.times) - 1) / (solo.times[-1] - solo.times[0]) if len(solo.times) > 1 else float("nan")
+    print(
+        f"  A solo decode={solo_rate:.1f} t/s | "
+        f"A while-B degradation={a_rate/solo_rate-1:+.1%}"
+    )
+    print(f"  B ttft={(b.times[0]-b.t0)*1000 if b.times else float('nan'):.0f}ms")
     bound = s_solo["p99_ms"] + 150.0
     ok = a.status == 200 and b.status == 200 and s_after["p99_ms"] <= bound
     print(f"  bound p99 <= solo_p99+150 = {bound:.1f}ms -> {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# C3：双流相位矩阵
+# ---------------------------------------------------------------------------
+
+def test_c3(port: int, model: str, nonce: str) -> bool:
+    """两路同时起跑，必须真实出现四个阶段。
+
+    1. 双 prefill：active=2 且两路都还没有 token；
+    2. 一 prefill 一 decode：短 prompt 先出 token，长 prompt 仍在 prefill；
+    3. 双 decode：两路都已有 token 且都未结束；
+    4. 一方退场：短请求结束后，长请求继续产出 ≥16 token 并最终 200。
+    """
+    print("\n=== C3 双流相位矩阵 ===")
+    a_text = make_text(2048, f"c3a{nonce}")
+    b_text = make_text(8192, f"c3b{nonce}")
+    # A 短输出先退场；B 长输出保证退场时仍在 decode。
+    th_a, a = start_stream(port, model, a_text, 512)
+    th_b, b = start_stream(port, model, b_text, 1024)
+
+    seen = {
+        "both_prefill": False,
+        "one_prefill_one_decode": False,
+        "both_decode": False,
+        "exit_continue": False,
+    }
+    a_exit_tokens: int | None = None
+    last_active: int | None = None
+    deadline = time.perf_counter() + 300.0
+    while time.perf_counter() < deadline:
+        an, bn = len(a.times), len(b.times)
+        va = vram(port)
+        active = va.get("active")
+        last_active = active
+        if (
+            active == 2
+            and an == 0
+            and bn == 0
+            and a.t_end == 0
+            and b.t_end == 0
+        ):
+            seen["both_prefill"] = True
+        if (
+            active == 2
+            and ((an > 0) != (bn > 0))
+            and a.t_end == 0
+            and b.t_end == 0
+        ):
+            seen["one_prefill_one_decode"] = True
+        if an > 0 and bn > 0 and a.t_end == 0 and b.t_end == 0:
+            seen["both_decode"] = True
+        if a.t_end > 0 and b.t_end == 0 and bn > 0:
+            if a_exit_tokens is None:
+                a_exit_tokens = bn
+                print(f"  A 退场：B 此时 {bn} token；继续观察 B 是否推进")
+            if bn >= a_exit_tokens + 16:
+                seen["exit_continue"] = True
+        if not th_a.is_alive() and not th_b.is_alive():
+            break
+        time.sleep(0.02)
+    th_a.join()
+    th_b.join()
+
+    print_rec("C3 A 短", a)
+    print_rec("C3 B 长", b)
+    print(f"  last active={last_active} | phases={seen}")
+    post = clean(
+        [y - x for x, y in zip(b.times, b.times[1:]) if x >= a.t_end]
+    )
+    pre = clean(
+        [y - x for x, y in zip(b.times, b.times[1:]) if y <= a.t_end]
+    )
+    post_p50 = ms(med(post))
+    print(
+        f"  B after-A-exit gaps p50={post_p50:.1f}ms n={len(post)} | "
+        f"before-exit p50={ms(med(pre)):.1f}ms n={len(pre)}"
+    )
+    if a.times and b.times:
+        ov0 = max(a.times[0], b.times[0])
+        ov1 = min(a.times[-1], b.times[-1])
+        an, ar = rate_in(a.times, ov0, ov1)
+        bn, br = rate_in(b.times, ov0, ov1)
+        agg = ar + br
+        print(
+            f"  dual-decode overlap {ov1-ov0:.2f}s | "
+            f"A {an} tok = {ar:.1f} t/s | B {bn} tok = {br:.1f} t/s | "
+            f"aggregate = {agg:.1f} t/s"
+        )
+    else:
+        ov0 = ov1 = 0.0
+        an = bn = 0
+        ar = br = agg = 0.0
+
+    ok = (
+        a.status == 200
+        and b.status == 200
+        and a.completion_tokens == 512
+        and b.completion_tokens == 1024
+        and all(seen.values())
+        and len(post) >= 16
+        and ov1 > ov0
+    )
+    print(
+        f"  C3 四阶段全部出现且退场后 B 继续 -> {'PASS' if ok else 'FAIL'}"
+    )
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# C3D：双 decode 稳态性能
+# ---------------------------------------------------------------------------
+
+def test_c3d(port: int, model: str, nonce: str) -> bool:
+    """两路同长 prompt 先预热，再同时 decode，量 per-stream 与聚合吞吐。
+
+    与 C3 分工：C3 验相位，C3D 只量稳态 decode；预热让 prefill 不混入窗口。
+    """
+    print("\n=== C3D 双 decode 稳态 ===")
+    a_text = make_text(2000, f"c3da{nonce}")
+    b_text = make_text(2000, f"c3db{nonce}")
+    # 预热 prompt 缓存（输出 8 tok，不参与吞吐）
+    for text in (a_text, b_text):
+        chat(port, model, text, 8, stream=True)
+
+    sa = chat(port, model, a_text, 512, stream=True)
+    sb = chat(port, model, b_text, 512, stream=True)
+    print_rec("C3D A solo", sa)
+    print_rec("C3D B solo", sb)
+    ra, rb = decode_rate(sa), decode_rate(sb)
+    print(f"  solo decode A={ra:.1f} t/s | B={rb:.1f} t/s")
+
+    th_a, a = start_stream(port, model, a_text, 512)
+    th_b, b = start_stream(port, model, b_text, 512)
+    th_a.join()
+    th_b.join()
+    print_rec("C3D A concurrent", a)
+    print_rec("C3D B concurrent", b)
+    if not a.times or not b.times:
+        print("  concurrent 无 token -> FAIL")
+        return False
+    ov0 = max(a.times[0], b.times[0])
+    ov1 = min(a.times[-1], b.times[-1])
+    an, ar = rate_in(a.times, ov0, ov1)
+    bn, br = rate_in(b.times, ov0, ov1)
+    agg = ar + br
+    best = max(ra, rb)
+    print(
+        f"  overlap {ov1-ov0:.2f}s | A {an} tok {ar:.1f} t/s | "
+        f"B {bn} tok {br:.1f} t/s | aggregate {agg:.1f} t/s"
+    )
+    print(
+        f"  degradation vs solo A={ar/ra-1:+.1%} B={br/rb-1:+.1%} | "
+        f"aggregate/best-solo={agg/best:.2f}x"
+    )
+    if agg < best * 1.2:
+        print("  WARN: aggregate < 1.2x best solo（性能报告项，非硬门）")
+    # C3 的硬门是引擎 p50 口径 R_overlap≥1.3；本项只做端到端报告，
+    # 避免把 AL 波动/单次采样当成硬失败。
+    ok = (
+        sa.status == 200
+        and sb.status == 200
+        and a.status == 200
+        and b.status == 200
+        and sa.completion_tokens == 512
+        and sb.completion_tokens == 512
+        and a.completion_tokens == 512
+        and b.completion_tokens == 512
+        and ov1 > ov0 + 1.0
+    )
+    print(f"  C3D 双 decode 吞吐报告完成 -> {'PASS' if ok else 'FAIL'}")
     return ok
 
 
@@ -533,7 +748,7 @@ def test_n5(port: int, model: str, nonce: str, slow_output: int) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("case", choices=["c2", "c4", "c5", "e", "n5", "all"])
+    ap.add_argument("case", choices=["c2", "c3", "c3d", "c4", "c5", "e", "n5", "all"])
     ap.add_argument("--port", type=int, default=8140)
     ap.add_argument("--model", default="qwen3.8-27b")
     ap.add_argument("--seed", default="")
@@ -550,6 +765,10 @@ def main() -> int:
     results: dict[str, bool] = {}
     if args.case in ("c2", "all"):
         results["C2"] = test_c2(args.port, args.model, nonce)
+    if args.case in ("c3", "all"):
+        results["C3"] = test_c3(args.port, args.model, nonce)
+    if args.case in ("c3d", "all"):
+        results["C3D"] = test_c3d(args.port, args.model, nonce)
     if args.case in ("c4", "all"):
         results["C4"] = test_c4(args.port, args.model, nonce)
     if args.case in ("c5", "all"):

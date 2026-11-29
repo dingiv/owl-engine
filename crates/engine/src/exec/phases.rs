@@ -565,9 +565,29 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 沿用 = ring 里 `[lo, cached)` 那段 token 与本轮 prompt 同一区间**逐 token
         // 相等**（上一轮收尾时留下的标签），且该行期间没被别的 turn 写过。
         // 判完把本 turn 的覆盖上界初始化成「沿用了多远」，否则从 0 起算。
-        let (cached_start, prompt) = {
+        let (cached_start, text_prompt, cached_text) = {
             let a = self.turns.active()?;
-            (a.cached_start, a.prompt_ids.as_slice())
+            let cached_text = a
+                .draft_text_prefix
+                .get(a.cached_start)
+                .copied()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!(
+                        "begin: draft_text_prefix 缺 cached_start={}（prefix 长 {}）",
+                        a.cached_start,
+                        a.draft_text_prefix.len()
+                    ),
+                })?;
+            if a.draft_text_ids.len() != a.prompt_ids.len() {
+                owl_shared::log_info!(
+                    "spec-diag",
+                    "草稿文本影子:prompt={} text={} 剔除={}(图片/pad/vision 边界)",
+                    a.prompt_ids.len(),
+                    a.draft_text_ids.len(),
+                    a.prompt_ids.len() - a.draft_text_ids.len()
+                );
+            }
+            (a.cached_start, a.draft_text_ids.as_slice(), cached_text)
         };
         let reuse = if reset_gdn {
             // 冷 turn：只要写权（顺手作废这一行上的旧标签）
@@ -576,8 +596,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         } else {
             self.draft_ring.claim(
                 gdn_slot,
-                prompt,
-                cached_start,
+                text_prompt,
+                cached_text,
                 self.boot.probes.step_profile,
             )
         };
@@ -595,11 +615,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             match reuse {
                 Some((lo, upto)) => owl_shared::log_info!(
                     "spec-diag",
-                    "草稿 ring 沿用:slot={gdn_slot} cached={cached_start} 覆盖=[{lo},{upto})"
+                    "草稿 ring 沿用:slot={gdn_slot} cached={cached_start}/text={cached_text} 覆盖=[{lo},{upto})"
                 ),
                 None if !reset_gdn => owl_shared::log_info!(
                     "spec-diag",
-                    "草稿 ring 清零:slot={gdn_slot} cached={cached_start}(无同源标签)"
+                    "草稿 ring 清零:slot={gdn_slot} cached={cached_start}/text={cached_text}(无同源标签)"
                 ),
                 None => {}
             }
@@ -793,6 +813,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             (act.vlm.as_ref(), act.vlm_peer.as_ref())
         };
         let positions = self.turns.active()?.positions.clone();
+        // **DFlash2 文本影子**：本 chunk 只把文本 run 的 taps 编进草稿 ring。
+        let (draft_runs, draft_compact) = {
+            let act = self.turns.active()?;
+            (
+                crate::exec::draft_text::runs(&act.draft_text_prefix, base, chunk_ids.len())?,
+                act.draft_text_ids.len() != act.prompt_ids.len(),
+            )
+        };
         // **廉价边界省 Q**：只有完整召回/诊断边界才需要 query 面。
         // 与 `coverage_analyze` 同一份调度算式（末边界预测 + recall_every）——
         // 不能在两处各写一个数。
@@ -843,6 +871,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             past_view: past_view.clone(),
             q_needed,
             vlm: vlm0,
+            draft_runs: &draft_runs,
+            draft_compact,
         };
         let mut host1 = ChunkHost {
             boot_seq: self.boot.seq,
@@ -857,6 +887,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             past_view,
             q_needed,
             vlm: vlm1,
+            draft_runs: &draft_runs,
+            draft_compact,
         };
         // ── ① 两 rank **并发**入队半(同一份设备侧代码,各自 rank 束)──────
         // ⚠️ 必须并发:单边先行 ⇒ 对端 AR 自旋 5s 超时 + 游标永久失步
@@ -994,6 +1026,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
             let replay_bt = self.bank.parts().sessions.session(sid)?.block_table.clone();
             let replay_past = self.past_view_of(base, chunk_ids.len())?;
+            let (replay_runs, replay_compact) = {
+                let act = self.turns.active()?;
+                (
+                    crate::exec::draft_text::runs(&act.draft_text_prefix, base, chunk_ids.len())?,
+                    act.draft_text_ids.len() != act.prompt_ids.len(),
+                )
+            };
             let mut replay_knobs = self.boot.cfg.knobs.clone();
             replay_knobs.select_decode = false;
             replay_knobs.coverage_probe = false;
@@ -1013,6 +1052,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     past_view: replay_past,
                     q_needed: false,
                     vlm: vlm_replay,
+                    draft_runs: &replay_runs,
+                    draft_compact: replay_compact,
                 };
                 self.dev
                     .prefill_chunk_enqueue(&mut host, &chunk_ids, base, true)
@@ -1243,6 +1284,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     self.turns.active().map(|a| a.next_rope_pos).unwrap_or(-1)
                 ))
             })?;
+        // 草稿文本影子序列的紧凑 position（图片已剔除）。
+        let draft_pos = self.turns.active()?.draft_text_pos();
         // 调试门:decode 步粒度
         owl_shared::step_gate!("engine.decode").await;
         let prof = self.boot.probes.step_profile;
@@ -1653,7 +1696,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             if taps.len() == self.dev.spec_rt.dflash_tap_count {
                 let ring = self.turns.active()?.gdn_slot;
                 self.dev
-                    .prefill_dflash_encode(self.boot.probes, &taps, pos, ring)
+                    .prefill_dflash_encode(self.boot.probes, &taps, draft_pos, ring)
                     .await?;
             }
             mrec("decode.sync", t_syn.elapsed());

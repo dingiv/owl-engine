@@ -30,8 +30,8 @@ const HKV: usize = 8;
 const HD: usize = 128;
 const PAGE: usize = 32;
 const X: usize = 8; // bf16: 16B/2B
-/// 生产 ring 槽数(页对齐:`ceil((2048+16)/32)*32`)
-const RING: usize = 2080;
+/// 生产 ring 槽数(页对齐:`ceil((2048+16+2048)/32)*32`)
+const RING: usize = 4128;
 
 fn bf16_bits(v: f32) -> u16 {
     half::bf16::from_f32(v).to_bits()
@@ -288,7 +288,7 @@ fn dflash2_nc_speed_and_parity() {
     // 两种 head 几何:单卡草稿 Hq=32/Hkv=8;TP2 分片后 Hq=16/Hkv=4。
     run_case(2048, HQ, HKV, 0, true);
     run_case(2048, HQ / 2, HKV / 2, 0, true);
-    // **生产档 = 页对齐 ring(2080/32)**:走整页映射快速路
+    // **生产档 = 页对齐 ring(4128/32)**:走整页映射快速路
     run_case(2048, HQ / 2, HKV / 2, RING, true);
     run_case(4096, HQ / 2, HKV / 2, RING, true);
     // 短 ctx(滑窗不生效)+ 长 ctx(滑窗钳死)只测速

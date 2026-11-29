@@ -380,6 +380,11 @@ pub(crate) struct ActiveTurn {
     /// 最新边界快照的 token offset（页对齐；v4 布局用）。
     pub(crate) last_snap_at: Option<usize>,
     pub(crate) prompt_ids: Vec<u32>,
+    /// **DFlash2 文本影子序列**（2026-11-29）：图片/pad/vision 边界剔除后的
+    /// 文本 token；草稿只按这条序列的紧凑 position 编解码。
+    pub(crate) draft_text_ids: Vec<u32>,
+    /// 原 prompt 下标 → 紧凑文本 position（长度 = prompt + 1）。
+    pub(crate) draft_text_prefix: Vec<usize>,
     /// 页对齐的消息边界快照点（token offset；空 = 关闭/未识别）
     pub(crate) msg_snaps: Vec<usize>,
     /// 与 `msg_snaps` 同序的角色（Tail / History；v4）
@@ -448,6 +453,16 @@ pub(crate) struct ActiveTurn {
     /// AL 2.97→0.49);B4 降级三态残留 = 下 turn 带病起步。生命周期卡对
     /// 后此类跨 turn 污染结构性消失(2026-10-10)。
     pub(crate) spec: TurnSpecState,
+}
+
+impl ActiveTurn {
+    /// 下一枚生成 token 在**文本影子序列**里的紧凑 position。
+    /// 生成 token 全是文本；图片只在 prompt 里，不进入 draft。
+    pub(crate) fn draft_text_pos(&self) -> usize {
+        // `out.last()` 是当前 anchor；它的位置 = 文本前缀长 + 已发射数 - 1。
+        // 首 token 时 out.len()=1 ⇒ pos = text_len；不能写成 +out.len()（多 1）。
+        self.draft_text_ids.len() + self.out.len().saturating_sub(1)
+    }
 }
 
 /// turn 域 spec 状态(生命周期 = ActiveTurn;见上)

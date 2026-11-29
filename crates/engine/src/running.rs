@@ -237,14 +237,23 @@ struct DraftRingTag {
     /// 被环回挤掉的位置；`[0, lo)` 本来就不在 ring 里、也在草稿窗口之外）
     lo: usize,
     upto: usize,
-    /// 该区间的 token 原文（**逐 token 比**，不用哈希 —— 最多 2080 个 u32）
+    /// 该区间的 token 原文（**逐 token 比**，不用哈希 —— 最多 4128 个 u32）
     toks: Vec<u32>,
 }
 
 impl DraftRingTag {
-    /// 新 turn 的 `[lo, cached)` 是否与本标签**逐 token 同源**。
+    /// 新 turn 的 `[lo, cached)` 是否与本标签**逐 token 同源**，且覆盖了草稿
+    /// 当前可见的整个滑窗。
+    ///
+    /// 只比 token 不够：ring 是环形槽，上一轮生成可能把 prompt 的窗口头挤掉；
+    /// 此时 `[lo, cached)` 仍然同源，但 `[cached-window, lo)` 已经是别的绝对位置。
+    /// 草稿 propose 会读这半个窗口 ⇒ drafts/AL 随历史漂移。
     fn covers(&self, prompt: &[u32], cached: usize) -> bool {
         if cached < self.lo || cached > self.upto || prompt.len() < cached {
+            return false;
+        }
+        let canonical_lo = cached.saturating_sub(owl_models::layers::dflash2::DRAFT_SLIDING_WINDOW);
+        if self.lo > canonical_lo {
             return false;
         }
         let n = cached - self.lo;
@@ -258,11 +267,13 @@ impl DraftRingTag {
 /// 前缀命中时只剩两条路：**清零**（安全，但草稿丢了前缀上下文 ⇒ 复制类
 /// workload 实测 AL 6.85→4.48 / decode 250→170 t/s）或**沿用上一轮留下的 ring**。
 ///
-/// 沿用的正确性靠两条，缺一不可：
+/// 沿用的正确性靠三条，缺一不可：
 /// ① **内容同源**：ring 里 `[lo, cached)` 那段 token 与本轮 prompt 的同一区间
 ///    **逐 token 相等**（草稿 K 带绝对 rope，位置不同就不可复用；区间是绝对
 ///    位置，天然把位置钉住）。
-/// ② **没被别的 turn 动过**：`gen` = 行的写权代号，每次 turn 起点 +1；标签记的
+/// ② **窗口完整**：`lo <= cached - sliding_window`，即草稿当前可见的整个
+///    滑窗都在 ring 的连续覆盖里；只有 token 同源但缺窗口头 ⇒ 清零。
+/// ③ **没被别的 turn 动过**：`gen` = 行的写权代号，每次 turn 起点 +1；标签记的
 ///    是写下它的那次代号，不等 ⇒ 期间有别的 turn 用过这一行 ⇒ 一律清零。
 ///
 /// 纯 host，零设备 I/O；行数 = `gdn_slots`。
@@ -281,7 +292,8 @@ impl DraftRingLedger {
     }
 
     /// 本 turn 取得 `row` 的写权，并回答「能否沿用上一轮留下的草稿 KV」。
-    /// `Some(upto)` = 可沿用（`[0, cached)` 逐 token 同源，ring 连续覆盖到 `upto`）。
+    /// `Some((lo, upto))` = 可沿用（`[lo, cached)` 逐 token 同源，且覆盖完整
+    /// 滑窗；ring 连续覆盖到 `upto`）。
     pub(crate) fn claim(
         &mut self,
         row: usize,
@@ -305,6 +317,17 @@ impl DraftRingLedger {
                 Some(t) if cached < t.lo => format!("cached={cached} < lo={}", t.lo),
                 Some(t) if cached > t.upto => format!("cached={cached} > 覆盖={}", t.upto),
                 Some(_) if prompt.len() < cached => "prompt 太短".to_string(),
+                Some(t)
+                    if t.lo
+                        > cached
+                            .saturating_sub(owl_models::layers::dflash2::DRAFT_SLIDING_WINDOW) =>
+                {
+                    format!(
+                        "缺窗口头(lo={} canonical={})",
+                        t.lo,
+                        cached.saturating_sub(owl_models::layers::dflash2::DRAFT_SLIDING_WINDOW)
+                    )
+                }
                 Some(t) => format!("token 不符(lo={} 长度={})", t.lo, t.toks.len()),
             };
             owl_shared::log_info!("spec-diag", "草稿 ring 不可沿用:slot={row} {why}");
@@ -5417,13 +5440,38 @@ mod draft_ring_tests {
         // prompt 300 位、无生成；ring 只装 128 位、区间声明到 500（> fed=300）
         // ⇒ 应落 [172, 300)（头 172 位被环回挤掉，它们也在草稿窗口之外）
         seal_after_cold(&mut led, 0, &ids, 300, 0, 500, 128);
+        let tag = led.tag[0].as_ref().expect("seal 后必须有标签");
         assert_eq!(
-            led.claim(0, &ids, 299, false),
-            Some((172, 300)),
+            (tag.lo, tag.upto),
+            (172, 300),
             "upto 截到 fed，lo 按 ring 容量截头"
         );
         // cached 落在被截掉的头部（< lo）⇒ 不可沿用
         seal_after_cold(&mut led, 0, &ids, 300, 0, 300, 128);
         assert_eq!(led.claim(0, &ids, 100, false), None, "lo 以下无内容可用");
+    }
+
+    /// **canonical 窗口门**：ring 必须覆盖 `[cached-window, cached)`。
+    /// 只有 `[lo, cached)` 同源、但窗口头被上一轮输出挤掉 ⇒ 不许沿用。
+    #[test]
+    fn claim_requires_full_canonical_window() {
+        let mut led = DraftRingLedger::new(1);
+        let ids: Vec<u32> = (0..4096).collect();
+
+        // lo 早于 canonical(3000-2048=952) ⇒ 窗口完整
+        seal_after_cold(&mut led, 0, &ids, 4096, 100, 3000, 4096);
+        assert_eq!(
+            led.claim(0, &ids, 3000, false),
+            Some((100, 3000)),
+            "lo <= canonical 可用"
+        );
+
+        // lo=1000 晚于 canonical=952：缺 48 个窗口头 token ⇒ 必须清零
+        seal_after_cold(&mut led, 0, &ids, 4096, 1000, 3000, 4096);
+        assert_eq!(
+            led.claim(0, &ids, 3000, false),
+            None,
+            "缺窗口头必须清零，不能拿半窗口草稿去 propose"
+        );
     }
 }

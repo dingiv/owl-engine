@@ -646,12 +646,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 边界键 = 最新那张页边界快照（下次前缀命中若恢复的正是它 ⇒ 可沿用）。
         // 必须在 `Release` 之前落（行归还后 `gen` 语义就属于别的 turn 了）。
         let ring_slots = self.dev.pool.draft_ring_slots();
+        // 草稿账是**文本影子序列**：图片/pad 不进入；`out` 全是文本。
+        let draft_fed = act.draft_text_ids.len() + act.out.len();
         self.draft_ring.seal(
             act.gdn_slot,
-            &act.prompt_ids,
+            &act.draft_text_ids,
             &act.out,
             self.dev.draft_ring_lo,
-            self.dev.draft_ring_upto.min(act.fed),
+            self.dev.draft_ring_upto.min(draft_fed),
             ring_slots,
         );
         let released = self

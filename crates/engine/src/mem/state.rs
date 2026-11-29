@@ -672,7 +672,7 @@ pub(crate) struct DraftBank {
     /// 草稿池 elem dtype(非 fp8 时;随检查点事实:量化族 BF16 / 未量化族 F16)
     dt: Dtype,
     /// **DFlash2 ring 槽数**(每会话;0 = 线性全池;>0 = 逻辑位 `% ring_slots`)。
-    /// 草稿 config 的 sliding_window=2048 + 自块 8 ⇒ 2080(页对齐)。
+    /// 草稿 config 的 sliding_window=2048 + 自块 16 + 输出预留 2048 ⇒ 4128(页对齐)。
     ring_slots: usize,
     /// **DFlash2 ring 份数**（= 活跃 turn 上限；每会话一份，禁止跨会话共享）。
     /// 由 `PoolPlan::pool_sessions`（= `max_batch`）决定；实际块存于
@@ -3004,7 +3004,7 @@ impl DraftBank {
         // dims.dtype —— 同 2B/elem,几何 page/x 不变)
         // **DFlash2 ring**(2026-10-22):草稿 NC 核只读最近 2048 行(自块恒全可见),
         // 池按 max_context_length 全长分配 = 10240B/token(184k 白吃 1.8GiB)。ring 只留
-        // 窗口+自块(页对齐;32 页宽 ⇒ 2080 slots = 65 页)。
+        // 窗口+自块+输出预留(页对齐;32 页宽 ⇒ 4128 slots = 129 页)。
         let ring_slots = if dflash && paged {
             owl_models::layers::dflash2::draft_ring_slots(page)
         } else {
@@ -3302,10 +3302,14 @@ mod vram_budget_tests {
             per_tok_terms(&d, 16, 1, None, None, Some(2)).mtp_chain,
             4 * d.hkv * d.hd
         );
-        // ring 固定项(TP2 分片后 hkv=4):2080 slots(65 页 × 32)× 10240B/token = 20.3MiB
-        let ring = owl_models::layers::dflash2::draft_ring_slots(32)
-            * DraftPoolGeom::from_geom(5, 4, 128).per_tok_bytes(2);
-        assert_eq!(ring, 2080 * 10240);
+        // ring 固定项(TP2 分片后 hkv=4):4128 slots(129 页 × 32)× 10240B/token = 40.3MiB
+        let slots = owl_models::layers::dflash2::draft_ring_slots(32);
+        assert_eq!(
+            slots, 4128,
+            "窗口 2048 + 自块 16 + 输出预留 2048，按 32 页对齐"
+        );
+        let ring = slots * DraftPoolGeom::from_geom(5, 4, 128).per_tok_bytes(2);
+        assert_eq!(ring, 4128 * 10240);
     }
 
     /// **自动池并发感知**（2026-11-15）：单会话 = 旧行为；并发 = 用满
@@ -3347,8 +3351,8 @@ mod vram_budget_tests {
         assert_eq!(f.gdn_grid, 155_713_536);
         assert_eq!(f.gdn_snap, 155_713_536);
         assert_eq!(f.total(), 311_427_072, "只剩两行 GDN 真实分配");
-        // DFlash2 ring:固定项计入 total;2080 slots(65 页)×10240B/token
-        let ring = 2080 * 10240;
+        // DFlash2 ring:固定项计入 total;4128 slots(129 页)×10240B/token
+        let ring = 4128 * 10240;
         let fr = fixed_terms(48, 1, gdn_slot_elems(&dims_27b()), 1, ring, false, false);
         assert_eq!(fr.draft_ring, ring);
         assert_eq!(fr.total(), f.total() + ring);
