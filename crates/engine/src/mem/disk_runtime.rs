@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use owl_iface::contract::ModelError;
-use owl_store::{ChainHash, HostBlock, Rel, SnapKey, SpillPlanOf, StoreError, Tier};
+use owl_store::{ChainHash, HostBlock, SnapKey, SpillPlanOf, Store, StoreError, Tier};
 
 use crate::mem::disk_io;
 use crate::Result;
@@ -81,32 +81,32 @@ impl PendingUnlinks {
 /// - 盘满 ⇒ 先按 store 的驱逐计划腾位（删文件 + 出账），再试一次；
 /// - 写盘失败 ⇒ **内容放回宿主**（不丢）+ 响亮打点 ⇒ `Ok(false)`。
 pub(crate) async fn spill_kv(
-    rel: &mut Rel,
+    store: &mut Store,
     chain: ChainHash,
     active_sessions: &[u64],
 ) -> Result<bool> {
-    if !rel.disk_enabled() || rel.kv_disk_contains(chain) {
+    if !store.disk_enabled() || store.kv_disk_contains(chain) {
         return Ok(false);
     }
-    let buf = match rel.host_take(chain) {
+    let buf = match store.host_take(chain) {
         Ok(b) => b,
         Err(StoreError::Unknown(_)) => return Ok(false), // 不在宿主
         Err(e) => return Err(e.into()),
     };
-    let plan = match plan_spill_kv(rel, chain, active_sessions).await? {
+    let plan = match plan_spill_kv(store, chain, active_sessions).await? {
         Some(p) => p,
         None => {
             // 盘装不下（腾完也不够）⇒ 内容还回宿主：本单该条不出票。
             // **运行期盘满不伪造 Drop**：下一拍 `plan_capacity` 仍会按
             // 统一 Verdict 决定是否丢内容；这里只把"盘满挡路"记成指标。
             owl_shared::counter_inc!("store.disk.spill_full");
-            rel.host_put(chain, buf)?;
+            store.host_put(chain, buf)?;
             return Ok(false);
         }
     };
     match disk_io::write_block(plan.path.clone(), plan.tmp.clone(), buf.into_bytes()).await {
         Ok(_) => {
-            rel.kv_disk_commit_spill(&plan)?;
+            store.kv_disk_commit_spill(&plan)?;
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.disk.spill", 1, file!(), line!());
             });
@@ -114,7 +114,7 @@ pub(crate) async fn spill_kv(
         }
         Err(f) => {
             // 内容所有权被带回 ⇒ 放回宿主（溢写失败 ≠ 丢内容）
-            rel.host_put(chain, HostBlock::from_bytes(f.bytes))?;
+            store.host_put(chain, HostBlock::from_bytes(f.bytes))?;
             owl_shared::log_warn!("store", "KV 溢写失败(内容已回宿主):{}", f.err);
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.disk.spill_fail", 1, file!(), line!());
@@ -126,15 +126,15 @@ pub(crate) async fn spill_kv(
 
 /// **按字节写盘**（checkpoint 的复制语义；写失败时副本直接丢，原驻留仍在）。
 pub(crate) async fn spill_bytes(
-    rel: &mut Rel,
+    store: &mut Store,
     chain: ChainHash,
     bytes: Vec<u8>,
     active_sessions: &[u64],
 ) -> Result<bool> {
-    if !rel.disk_enabled() || rel.kv_disk_contains(chain) {
+    if !store.disk_enabled() || store.kv_disk_contains(chain) {
         return Ok(false); // 幂等：已在盘
     }
-    let plan = match plan_spill_kv(rel, chain, active_sessions).await? {
+    let plan = match plan_spill_kv(store, chain, active_sessions).await? {
         Some(p) => p,
         None => {
             // 复制语义：原驻留仍在，盘满只停本单；Drop 由下一拍压力计划出。
@@ -144,7 +144,7 @@ pub(crate) async fn spill_bytes(
     };
     match disk_io::write_block(plan.path.clone(), plan.tmp.clone(), bytes).await {
         Ok(_) => {
-            rel.kv_disk_commit_spill(&plan)?;
+            store.kv_disk_commit_spill(&plan)?;
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.disk.checkpoint.block", 1, file!(), line!());
             });
@@ -168,16 +168,16 @@ pub(crate) async fn spill_bytes(
 /// **checkpoint 宿主块批量写盘**：clone 字节（复制语义），失败/配额到顶即停。
 /// 返回计数写进 `out`；`false` 的块不计数，原宿主副本不动。
 pub(crate) async fn spill_host_blocks(
-    rel: &mut Rel,
+    store: &mut Store,
     host: &[ChainHash],
     active_sessions: &[u64],
     out: &mut SpillStats,
 ) -> Result<()> {
     for h in host {
-        let Some(bytes) = rel.host_block(*h).map(|b| b.as_slice().to_vec()) else {
+        let Some(bytes) = store.host_block(*h).map(|b| b.as_slice().to_vec()) else {
             break;
         };
-        if spill_bytes(rel, *h, bytes, active_sessions).await? {
+        if spill_bytes(store, *h, bytes, active_sessions).await? {
             out.host_blocks += 1;
         } else {
             break;
@@ -189,7 +189,7 @@ pub(crate) async fn spill_host_blocks(
 /// **checkpoint 设备块写盘**：调用方已完成 D2H 交换并交出 `table`；
 /// 这里逐槽读、写盘、计数。缓冲由 `recycle_read_plan` 统一归还。
 pub(crate) async fn spill_device_table(
-    rel: &mut Rel,
+    store: &mut Store,
     chains: &[ChainHash],
     table: &owl_store::SlotTable,
     block_bytes: usize,
@@ -203,7 +203,7 @@ pub(crate) async fn spill_device_table(
             owl_shared::log_warn!("store", "KV checkpoint 读槽 {i} 失败:{e}");
             break;
         }
-        if !spill_bytes(rel, *h, buf, active_sessions).await? {
+        if !spill_bytes(store, *h, buf, active_sessions).await? {
             break;
         }
         out.dev_blocks += 1;
@@ -213,17 +213,17 @@ pub(crate) async fn spill_device_table(
 
 /// **快照溢写**（状态腿宿主 → 磁盘）。语义同 [`Self::spill_kv`]。
 pub(crate) async fn spill_snap(
-    rel: &mut Rel,
+    store: &mut Store,
     pending: &mut PendingUnlinks,
     key: SnapKey,
     active_sessions: &[u64],
 ) -> Result<bool> {
     // 先清掉旧身份的死文件：同一路径可能马上被本次写入复用。
     pending.flush().await;
-    if !rel.snap_disk_enabled() || rel.snap_disk_contains(key) {
+    if !store.snap_disk_enabled() || store.snap_disk_contains(key) {
         return Ok(false);
     }
-    let buf = match rel.snap_host_take(key) {
+    let buf = match store.snap_host_take(key) {
         Ok(b) => b,
         Err(StoreError::Unknown(_)) => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -231,29 +231,29 @@ pub(crate) async fn spill_snap(
     let mut plan = None;
     // 三轮：① 直接 plan ② 账内 LRU 腾位 ③ 清未入账后重试
     for attempt in 0..3 {
-        match rel.snap_disk_plan_spill(key) {
+        match store.snap_disk_plan_spill(key) {
             Ok(p) => {
                 plan = Some(p);
                 break;
             }
             Err(StoreError::Exhausted(_)) if attempt < 2 => {
                 let block =
-                    rel.snap_disk_block_bytes()
+                    store.snap_disk_block_bytes()
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "快照溢写: snap_disk_enabled 但块字节缺失".into(),
                         })?;
-                let over = rel
+                let over = store
                     .snap_disk_used_bytes()
-                    .saturating_sub(rel.snap_disk_budget_bytes());
+                    .saturating_sub(store.snap_disk_budget_bytes());
                 let need = over.saturating_add(block);
-                let evp = rel.snap_disk_plan_evict_sessions(need, &[key], active_sessions);
+                let evp = store.snap_disk_plan_evict_sessions(need, &[key], active_sessions);
                 let mut freed = 0usize;
                 let mut removed = 0usize;
                 if !evp.victims.is_empty() {
                     let paths: Vec<PathBuf> = evp.victims.iter().map(|(_, p)| p.clone()).collect();
                     let keys: Vec<SnapKey> = evp.victims.iter().map(|(k, _)| *k).collect();
                     removed += disk_io::remove_files(paths).await;
-                    let n = rel.snap_disk_commit_evict(&keys)?;
+                    let n = store.snap_disk_commit_evict(&keys)?;
                     freed = freed.saturating_add(n);
                     owl_shared::log_info!(
                         "store",
@@ -264,13 +264,13 @@ pub(crate) async fn spill_snap(
                 // **跨腿腾位**（P3）：快照腿腾不够时逐冷 KV。
                 let short = need.saturating_sub(freed);
                 if short > 0 {
-                    let evp = rel.kv_disk_plan_evict_sessions(short, &[], active_sessions);
+                    let evp = store.kv_disk_plan_evict_sessions(short, &[], active_sessions);
                     if !evp.victims.is_empty() {
                         let paths: Vec<PathBuf> =
                             evp.victims.iter().map(|(_, p)| p.clone()).collect();
                         let keys: Vec<ChainHash> = evp.victims.iter().map(|(k, _)| *k).collect();
                         removed += disk_io::remove_files(paths).await;
-                        let n = rel.kv_disk_commit_evict(&keys);
+                        let n = store.kv_disk_commit_evict(&keys);
                         freed = freed.saturating_add(n);
                         owl_shared::log_info!(
                             "store",
@@ -289,8 +289,8 @@ pub(crate) async fn spill_snap(
                 }
                 if freed == 0 {
                     // 账内腾不动 ⇒ 清未入账（坏尺寸/重复/孤儿；删除时机 = 写盘时）
-                    let keep = rel.snap_disk_live_paths();
-                    let root = rel
+                    let keep = store.snap_disk_live_paths();
+                    let root = store
                         .snap_disk_root()
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "快照溢写: snap_disk_enabled 但根目录缺失".into(),
@@ -314,20 +314,20 @@ pub(crate) async fn spill_snap(
     }
     let Some(plan) = plan else {
         owl_shared::counter_inc!("store.disk.snap.spill_full");
-        rel.snap_host_put(key, buf)?;
+        store.snap_host_put(key, buf)?;
         return Ok(false);
     };
     match disk_io::write_block(plan.path.clone(), plan.tmp.clone(), buf.into_bytes()).await {
         Ok(_) => {
-            rel.snap_disk_commit_spill(&plan)?;
-            rel.set_snap_tier(key, Tier::Disk)?;
+            store.snap_disk_commit_spill(&plan)?;
+            store.set_snap_tier(key, Tier::Disk)?;
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.disk.snap.spill", 1, file!(), line!());
             });
             Ok(true)
         }
         Err(f) => {
-            rel.snap_host_put(key, HostBlock::from_bytes(f.bytes))?;
+            store.snap_host_put(key, HostBlock::from_bytes(f.bytes))?;
             owl_shared::log_warn!("store", "快照溢写失败(内容已回宿主):{}", f.err);
             Ok(false)
         }
@@ -335,22 +335,22 @@ pub(crate) async fn spill_snap(
 }
 
 /// **KV 回填**（磁盘 → 宿主；S6）。返回 `true` = 真读了盘。
-pub(crate) async fn fill_kv(rel: &mut Rel, chain: ChainHash) -> Result<bool> {
-    if !rel.kv_disk_contains(chain) {
+pub(crate) async fn fill_kv(store: &mut Store, chain: ChainHash) -> Result<bool> {
+    if !store.kv_disk_contains(chain) {
         return Ok(false);
     }
-    if rel.host_contains(chain) {
-        let _ = rel.kv_disk_touch(chain);
+    if store.host_contains(chain) {
+        let _ = store.kv_disk_touch(chain);
         return Ok(false); // 已在宿主（盘副本仍在）
     }
-    let plan = rel.kv_disk_plan_fill(chain)?;
+    let plan = store.kv_disk_plan_fill(chain)?;
     let bytes = disk_io::read_block(plan.path.clone(), plan.bytes)
         .await
         .map_err(owl_iface::contract::ModelError::Msg)?;
     // 宿主满 ⇒ 先逐最冷再落（与 offload 同一政策）
-    let r0 = rel.host_relief_blocks();
-    rel.host_fill(chain, HostBlock::from_bytes(bytes))?;
-    let relief = rel.host_relief_blocks().saturating_sub(r0);
+    let r0 = store.host_relief_blocks();
+    store.host_fill(chain, HostBlock::from_bytes(bytes))?;
+    let relief = store.host_relief_blocks().saturating_sub(r0);
     if relief > 0 {
         owl_shared::metrics::with_metrics_store(|m| {
             m.counter_add("store.host.relief_blocks", relief, file!(), line!());
@@ -360,7 +360,7 @@ pub(crate) async fn fill_kv(rel: &mut Rel, chain: ChainHash) -> Result<bool> {
             "宿主让位:磁盘回填前先逐最冷 {relief} 块(链 {chain:?})"
         );
     }
-    rel.kv_disk_commit_fill(chain)?;
+    store.kv_disk_commit_fill(chain)?;
     owl_shared::metrics::with_metrics_store(|m| {
         m.counter_add("store.disk.fill", 1, file!(), line!());
     });
@@ -368,17 +368,17 @@ pub(crate) async fn fill_kv(rel: &mut Rel, chain: ChainHash) -> Result<bool> {
 }
 
 /// **一批 KV 回填**（磁盘 → 宿主；整窗一次线程跳）。
-pub(crate) async fn fill_kv_window(rel: &mut Rel, chains: &[ChainHash]) -> Result<usize> {
-    if !rel.disk_enabled() || chains.is_empty() {
+pub(crate) async fn fill_kv_window(store: &mut Store, chains: &[ChainHash]) -> Result<usize> {
+    if !store.disk_enabled() || chains.is_empty() {
         return Ok(0);
     }
     // 判：盘上有 + 宿主没有 ⇒ 要读
     let mut todo: Vec<(ChainHash, PathBuf, usize)> = Vec::new();
     for c in chains {
-        if !rel.kv_disk_contains(*c) || rel.host_contains(*c) {
+        if !store.kv_disk_contains(*c) || store.host_contains(*c) {
             continue;
         }
-        let plan = rel.kv_disk_plan_fill(*c)?;
+        let plan = store.kv_disk_plan_fill(*c)?;
         todo.push((*c, plan.path, plan.bytes));
     }
     if todo.is_empty() {
@@ -391,15 +391,15 @@ pub(crate) async fn fill_kv_window(rel: &mut Rel, chains: &[ChainHash]) -> Resul
         match r {
             Ok(bytes) => {
                 // 宿主满 ⇒ 先逐最冷再落（与逐块版同政策）
-                let r0 = rel.host_relief_blocks();
-                rel.host_fill(*c, HostBlock::from_bytes(bytes))?;
-                let relief = rel.host_relief_blocks().saturating_sub(r0);
+                let r0 = store.host_relief_blocks();
+                store.host_fill(*c, HostBlock::from_bytes(bytes))?;
+                let relief = store.host_relief_blocks().saturating_sub(r0);
                 if relief > 0 {
                     owl_shared::metrics::with_metrics_store(|m| {
                         m.counter_add("store.host.relief_blocks", relief, file!(), line!());
                     });
                 }
-                rel.kv_disk_commit_fill(*c)?;
+                store.kv_disk_commit_fill(*c)?;
                 n += 1;
             }
             Err(e) => {
@@ -412,21 +412,21 @@ pub(crate) async fn fill_kv_window(rel: &mut Rel, chains: &[ChainHash]) -> Resul
 }
 
 /// **快照回填**（磁盘 → 宿主；S6）。
-pub(crate) async fn fill_snap(rel: &mut Rel, key: SnapKey) -> Result<bool> {
-    if !rel.snap_disk_contains(key) {
+pub(crate) async fn fill_snap(store: &mut Store, key: SnapKey) -> Result<bool> {
+    if !store.snap_disk_contains(key) {
         return Ok(false);
     }
-    if rel.snap_host_contains(key) {
-        let _ = rel.snap_disk_touch(key);
+    if store.snap_host_contains(key) {
+        let _ = store.snap_disk_touch(key);
         return Ok(false);
     }
-    let plan = rel.snap_disk_plan_fill(key)?;
+    let plan = store.snap_disk_plan_fill(key)?;
     let bytes = disk_io::read_block(plan.path.clone(), plan.bytes)
         .await
         .map_err(owl_iface::contract::ModelError::Msg)?;
-    rel.snap_host_put(key, HostBlock::from_bytes(bytes))?;
-    rel.snap_disk_commit_fill(key)?;
-    rel.set_snap_tier(key, Tier::Host)?;
+    store.snap_host_put(key, HostBlock::from_bytes(bytes))?;
+    store.snap_disk_commit_fill(key)?;
+    store.set_snap_tier(key, Tier::Host)?;
     owl_shared::metrics::with_metrics_store(|m| {
         m.counter_add("store.disk.snap.fill", 1, file!(), line!());
     });
@@ -434,10 +434,10 @@ pub(crate) async fn fill_snap(rel: &mut Rel, key: SnapKey) -> Result<bool> {
 }
 
 /// **回灌前把盘上的块读回宿主**（两个回灌口共用）。
-pub(crate) async fn ensure_host_resident(rel: &mut Rel, chains: &[ChainHash]) -> Result<usize> {
+pub(crate) async fn ensure_host_resident(store: &mut Store, chains: &[ChainHash]) -> Result<usize> {
     let mut n = 0usize;
     for c in chains {
-        if fill_kv(rel, *c).await? {
+        if fill_kv(store, *c).await? {
             n += 1;
         }
     }
@@ -446,12 +446,12 @@ pub(crate) async fn ensure_host_resident(rel: &mut Rel, chains: &[ChainHash]) ->
 
 /// **写链索引**（与内容同源；索引缺失 = 该链跨重启不可复用）。
 pub(crate) async fn write_chain_index(
-    rel: &mut Rel,
+    store: &mut Store,
     tokens: &[u32],
     tags: &[owl_store::BlockTag],
     page: usize,
 ) -> Result<()> {
-    if tokens.is_empty() || !rel.disk_enabled() {
+    if tokens.is_empty() || !store.disk_enabled() {
         return Ok(());
     }
     let page = page.max(1);
@@ -461,10 +461,10 @@ pub(crate) async fn write_chain_index(
     }
     // 身份必须与树**同源**（带图像指纹）：否则盘索引写的是“纯文本身份”，
     // 重启 adopted 回来的含图链与活链对不上（且可能被纯文本请求误命中）。
-    let Some(tail) = rel.tail_hash_tagged(tokens, full, tags) else {
+    let Some(tail) = store.tail_hash_tagged(tokens, full, tags) else {
         return Ok(());
     };
-    let Some(root) = rel.kv_disk_root().map(|p| p.to_path_buf()) else {
+    let Some(root) = store.kv_disk_root().map(|p| p.to_path_buf()) else {
         return Ok(());
     };
     let stem = owl_store::DiskKey::stem(tail);
@@ -502,33 +502,33 @@ pub(crate) async fn write_chain_index(
 
 /// 取 KV 溢写计划（盘满则先腾位重试；`None` = 腾不出）。
 async fn plan_spill_kv(
-    rel: &mut Rel,
+    store: &mut Store,
     chain: ChainHash,
     active_sessions: &[u64],
 ) -> Result<Option<SpillPlanOf<ChainHash>>> {
     // 三轮：① 直接 plan ② 账内 LRU 腾位后重试 ③ 清未入账后重试
     for attempt in 0..3 {
-        match rel.kv_disk_plan_spill(chain) {
+        match store.kv_disk_plan_spill(chain) {
             Ok(p) => return Ok(Some(p)),
             Err(StoreError::Exhausted(_)) if attempt < 2 => {
                 // 腾够**能写进这一块**的量：超配额部分 + 本次一块。
                 let block =
-                    rel.kv_disk_block_bytes()
+                    store.kv_disk_block_bytes()
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "KV 溢写: disk_enabled 但块字节缺失".into(),
                         })?;
-                let over = rel
+                let over = store
                     .disk_used_bytes()
-                    .saturating_sub(rel.kv_disk_budget_bytes());
+                    .saturating_sub(store.kv_disk_budget_bytes());
                 let need = over.saturating_add(block);
-                let evp = rel.kv_disk_plan_evict_sessions(need, &[], active_sessions);
+                let evp = store.kv_disk_plan_evict_sessions(need, &[], active_sessions);
                 let mut freed = 0usize;
                 let mut removed = 0usize;
                 if !evp.victims.is_empty() {
                     let paths: Vec<PathBuf> = evp.victims.iter().map(|(_, p)| p.clone()).collect();
                     let keys: Vec<ChainHash> = evp.victims.iter().map(|(k, _)| *k).collect();
                     removed += disk_io::remove_files(paths).await;
-                    let n = rel.kv_disk_commit_evict(&keys);
+                    let n = store.kv_disk_commit_evict(&keys);
                     freed = freed.saturating_add(n);
                     owl_shared::log_info!(
                         "store",
@@ -543,13 +543,13 @@ async fn plan_spill_kv(
                 // 另一条腿即使有可逐内容也只能报“盘满”。
                 let short = need.saturating_sub(freed);
                 if short > 0 {
-                    let evp = rel.snap_disk_plan_evict_sessions(short, &[], active_sessions);
+                    let evp = store.snap_disk_plan_evict_sessions(short, &[], active_sessions);
                     if !evp.victims.is_empty() {
                         let paths: Vec<PathBuf> =
                             evp.victims.iter().map(|(_, p)| p.clone()).collect();
                         let keys: Vec<SnapKey> = evp.victims.iter().map(|(k, _)| *k).collect();
                         removed += disk_io::remove_files(paths).await;
-                        match rel.snap_disk_commit_evict(&keys) {
+                        match store.snap_disk_commit_evict(&keys) {
                             Ok(n) => {
                                 freed = freed.saturating_add(n);
                                 owl_shared::log_info!(
@@ -577,8 +577,8 @@ async fn plan_spill_kv(
                 }
                 if freed == 0 {
                     // 账内 LRU 腾不动 ⇒ 清“未入账”的盘上文件
-                    let keep = rel.disk_live_paths();
-                    let root = rel
+                    let keep = store.disk_live_paths();
+                    let root = store
                         .kv_disk_root()
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "KV 溢写: disk_enabled 但根目录缺失".into(),

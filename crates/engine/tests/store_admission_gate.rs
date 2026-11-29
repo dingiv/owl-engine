@@ -213,9 +213,8 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
     );
     let off_before = r1.ops.offloads;
 
-    // **保护面切换**（2026-11-27）：housekeeping 保护最近会话的整条前缀，
-    // 避免为几十页把 160k 链整链下沉。先跑一个极短会话，把“最近会话”
-    // 切到无整块历史的第二会话，轮 1 的链才会成为可下沉候选。
+    // **保护面已改为请求作用域**（2026-11-28）：不再保护最近会话整链，
+    // 轮 1 的链本身就是可下沉候选；这个短会话保留为“短历史”对照资产。
     let (ev_pin, _) = run_turn(&mut running, None, 50, 1, 1).await;
     assert!(matches!(ev_pin, TurnEvent::Completed { .. }), "{ev_pin:?}");
 

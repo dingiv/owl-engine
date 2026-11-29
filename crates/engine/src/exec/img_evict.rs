@@ -23,7 +23,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         if ops.is_empty() {
             return Ok(());
         }
-        if !self.bank.rel().snap_disk_enabled() {
+        if !self.bank.snap_disk_enabled() {
             return Err(ModelError::EngineInvariant {
                 what: format!("盘层快照收尾:未接盘层却有 {} 张票", ops.len()),
             });
@@ -37,15 +37,12 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     // 盘文件与状态账换到 new 后，第二张再 plan 就撞
                     // `身份未登记:盘层重挂 ... 不在账`。old 已不在账但 new
                     // 已在账/已在盘 = 已落，跳过（不是丢票）。
-                    let (old_state, new_state, disk_old, disk_new) = {
-                        let rel = self.bank.rel();
-                        (
-                            rel.state_locate(*old),
-                            rel.state_locate(*new),
-                            rel.snap_disk_contains(*old),
-                            rel.snap_disk_contains(*new),
-                        )
-                    };
+                    let (old_state, new_state, disk_old, disk_new) = (
+                        self.bank.state_locate(*old),
+                        self.bank.state_locate(*new),
+                        self.bank.snap_disk_contains(*old),
+                        self.bank.snap_disk_contains(*new),
+                    );
                     // 重复票：new 已经落账/落盘 ⇒ 幂等跳过。
                     if new_state.is_some() || disk_new {
                         owl_shared::log_warn!(
@@ -65,12 +62,10 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         );
                         continue;
                     }
-                    let (from, to) = self.bank.rel().plan_rekey_snap_disk(*old, *new)?;
+                    let (from, to) = self.bank.plan_rekey_snap_disk(*old, *new)?;
                     match crate::disk_io::rename_block(from, to).await {
                         Ok(()) => {
-                            self.bank
-                                .rel_mut()
-                                .commit_rekey_snap_disk(*old, *new)?;
+                            self.bank.commit_rekey_snap_disk(*old, *new)?;
                             rekeyed += 1;
                         }
                         Err(e) => {

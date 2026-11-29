@@ -52,7 +52,7 @@ Rel   = 关系层门面(S3b 已接线):双腿关联 / 准入 / 搬运计划;组�
 
 ## 谁在用(2026-10-17,S3-3 全刀之后;交互契约全文见设计卷 §10、钩子 §14、需求驱动 §17)
 
-`owl-engine` 的 `Store` 持 target 链 `Rel` + MTP 块腿(`BlockLeg`);`KvStore` 是 `Rel` 内部件。
+`owl-engine` 的 `Store` 持 target 链 `Rel` + MTP 从属账房 `MtpStore`;`KvStore` 是 `Rel` 内部件。
 engine 侧原来的 `blocks.rs` / `prefix_cache.rs` **已整文件删除**(§9.5)。
 
 已经通的:
@@ -158,10 +158,45 @@ Rel::commit_admission(实际 floor/槽数)          // Grant + admission + GDN �
     （快照）都是“冷会话先、会话内再按角色（Transient → History → Tail）与 LRU/LRFU”。
     2026-11-16 第二刀已落:`Store` 的 `sessions`/`rel`/`leg_mtp`/`mtp_ring`
     已私有化；2026-11-27 再收口：`parts()`/`parts_mut()` 已删除（353 处归零），
-    engine 走 `Store::with_session_rel*` 受控闭包、
-    `plan_admission`/`commit_admission`/`finish_turn` 等复合语义口。
+    engine 走 `plan_admission`/`commit_admission`/`finish_turn` 等复合语义口。
     `AgentSession::rebase` / `reopen_chain` 都是消费式（销毁旧账 → 新账放回），
     `reset` 已收为私有。
+    **2026-11-29 第四刀：受控闭包归零**。删除 `with_session_rel` /
+    `with_session_rel_mtp` / `with_session_mtp` 三个 split-borrow 后门；
+    前缀查询拆成 `session_prefix_hit`（只读，返回 `SessionPrefixHit`）+
+    `commit_session_prefix`（加引用/释放旧 target+MTP/重开链），
+    leave-gap 删除走 `commit_image_gap(ImageGapCommit)`。MTP 链从
+    `Store` 的 `leg_mtp + mtp_ring` 两裸字段收为 `MtpStore` 从属账房；
+    `admission_mut()` 改为语义口 `register_active_turn()`；
+    死方法 `reopen_session_chain()` 删除。
+    **2026-11-29 第五刀：engine 的 `&mut AgentSession` 归零**。删除
+    `Store::session_mut*` / `release_table` / `release_mtp_table` /
+    `set_mtp_table` / `release_turn_grants` / `return_state_row` /
+    `drop_snap_host` / `drop_snap_account` / `mtp_ring`。新增语义口：
+    `patch_block_slots`、`commit_block_table_prefix`、
+    `truncate_session_tail`（按 `prune_branch` 实际丢弃数截账）、
+    `commit_mtp_table`、`release_session_chains`、
+    `advance_session_chain`、`commit_turn_ledger`、
+    `commit_written_prefix`、`commit_session_positions`。
+    `finish_turn` 成为 Grant + admission + GDN 行唯一归还口；
+    快照整体丢弃统一走 `drop_snap_asset`。
+    **2026-11-29 文件拆分**：`session.rs` 仅留状态机/生命周期；门面按域落
+    `session/facade/{core,disk,snap,session}.rs`，测试落
+    `session/{tests,bank_tests}.rs`。子模块只 `impl Store`，字段仍私有。
+    **2026-11-29 对象拆分第一刀**：`SessionTable + MtpStore` 收进
+    `SessionStore`（`session/sessions.rs`），`Store` 字段改为
+    `sessions: SessionStore + rel: Rel`；MTP 增长/替换/归还成为
+    SessionStore 的同屋方法。
+    **2026-11-29 对象拆分第二刀**：`Rel` 的 `state/snap_host/snap_disk/
+    snap_layout/snap_layout_peer/snap_bytes` 六个字段收进 `SnapshotStore`
+    (`rel/snapshot.rs`)；`Rel` 字段变为 `snapshot + disk + ...`。纯快照
+    方法已迁入 `impl SnapshotStore`（35 个），`rel/state.rs` 只留委托与
+    需要 `leg/world/evict` 的跨腿搬运计划。
+    **2026-11-29 对象拆分第三刀**：新增 `DiskStore`（KV 盘 + 快照盘），
+    `Rel` 字段变为 `snapshot + disk: DiskStore + ...`；`SnapshotStore` 不再
+    持盘层，`drop_snap_asset`/重键等跨快照-盘方法回到 `Rel` 编排。
+    纯盘层访问/计划/记账 30 个方法 + `attach/adopt/adopt_boot` 已迁入
+    `impl DiskStore`。
     2026-11-16 第三刀：报告面拆 `disk_blocks`（`KvStats`/`LegStats`），
     `Rel::report`/`leg_stats` 从 DiskTier 扣除盘上-only；checkpoint 的 store
     侧计划收为 `Rel::plan_checkpoint_kv`（连续前缀 + 真实 carrier + 配额），

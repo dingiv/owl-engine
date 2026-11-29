@@ -850,7 +850,17 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // multi_scoped 只留根块(logits / token);中间块已内部抽干
                 face.free(&[blks[0].id]).await?; // logits 根(已发布进槽)
                 face.free(&arena2).await?;
-                if self.spec_rt.drafter.is_some() {
+                // 只有 MTP 的 `propose_first` 消费 `spec_seed_hidden`；
+                // DFlash2 的 propose 自带 anchor hidden，不读 prefill 末行。
+                // 旧实现按 `drafter.is_some()` 保留 ⇒ DFlash2 每轮漏一块
+                // [1, hidden]（N4 `owl_narrow_strided_f16`）。
+                let is_mtp = self
+                    .spec_rt
+                    .drafter
+                    .as_ref()
+                    .map(|d| d.as_mtp().is_some())
+                    .unwrap_or(false);
+                if is_mtp {
                     seed_keep = Some(hb);
                 } else {
                     face.free(&[hb.id]).await?;

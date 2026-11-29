@@ -2,6 +2,23 @@
 use super::*;
 use owl_iface::contract::ModelError;
 
+/// 归还一个 rank 的 VLM turn 输出（merged 根 + 作用域竞技场）。
+///
+/// `VlmPrepared` 没有 Drop：merged 是 turn 域块，必须由 turn 终局显式还；
+/// 否则短轮（首 token 后立刻完成）会把 27MiB 级图块留到 N4。
+async fn free_vlm_prepared<D: DeviceClient>(
+    dev: &mut crate::engine::RankDev<D>,
+    prep: Option<crate::vlm::VlmPrepared>,
+) -> Result<()> {
+    let Some(prep) = prep else { return Ok(()) };
+    let Some((root, arena, _leaf)) = prep.merged else {
+        return Ok(());
+    };
+    let mut ids = arena;
+    ids.push(root.id);
+    dev.graphs.session.face_mut().free(&ids).await
+}
+
 /// 弃置 turn 时**是否发布已写入前缀**(`Release(Abort)` 的 H3 载荷选择)。
 ///
 /// 两种弃置的账面可信度不同:
@@ -61,11 +78,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let mut reclassified = 0usize;
         for i in 0..new_keys.len() {
             let Some(key) = new_keys[i] else { continue };
-            if self
-                .bank
-                .rel_mut()
-                .reclassify_snap(key, layout.roles[i])
-            {
+            if self.bank.reclassify_snap(key, layout.roles[i]) {
                 reclassified += 1;
             } else {
                 new_keys[i] = None;
@@ -87,7 +100,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let mut dropped = 0usize;
         for key in drop_keys {
-            if self.bank.rel().state_locate(key).is_none() {
+            if self.bank.state_locate(key).is_none() {
                 continue;
             }
             self.drop_snap_asset_for_admit(key)?;
@@ -160,7 +173,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 条目只可能来自启动半态，收掉它是幂等且安全的（在册 turn 不被动）；
         // 恒开 = 任何没被本函数归属到的半态都能自愈，而不是等下一次巧合同形。
         let live: Vec<u64> = self.turns.active.iter().map(|a| a.id).collect();
-        match self.bank.rel_mut().finish_orphan_turns(&live) {
+        match self.bank.finish_orphan_turns(&live) {
             Ok(reps) if !reps.is_empty() => {
                 for (t, r) in reps {
                     owl_shared::log_warn!(
@@ -267,19 +280,23 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     /// 以免调用方各自猜)。
     pub(crate) async fn abandon_active(
         &mut self,
-        act: crate::turn::ActiveTurn,
+        mut act: crate::turn::ActiveTurn,
         turn_id: u64,
         publish: AbandonPublish,
     ) {
         debug_assert_eq!(act.id, turn_id, "abandon_active: turn id 与 act 不同源");
         // **丢弃未 drain 的 DFlash tap 根块**（2026-11-13）：中断可能发生在
         // 首 token 之前，encode 还没补跑；根块不能随 turn 账被静默吊住。
-        if let Err(e) = self.dev.discard_pending_dflash().await {
+        if let Err(e) = self.discard_pending_dflash_all().await {
             owl_shared::log_warn!("dflash", "turn 中断:丢弃 pending tap 失败(继续收尾): {e}");
         }
-        if let Some(p) = self.peer.as_mut() {
-            if let Err(e) = p.discard_pending_dflash().await {
-                owl_shared::log_warn!("dflash", "turn 中断(peer):丢弃 pending tap 失败: {e}");
+        // VLM merged 同属 turn 域；中断也要在 N4 前逐 rank 归还。
+        if let Err(e) = free_vlm_prepared(&mut self.dev, act.vlm.take()).await {
+            owl_shared::log_warn!("vlm", "turn {} 中断:归还 merged 失败: {e}", act.id);
+        }
+        if let Some(peer) = self.peer.as_mut() {
+            if let Err(e) = free_vlm_prepared(peer, act.vlm_peer.take()).await {
+                owl_shared::log_warn!("vlm", "turn {} 中断:归还 peer merged 失败: {e}", act.id);
             }
         }
         // 墙钟 EWMA（`Retry-After` 估算用；所有终局路径同源）
@@ -322,8 +339,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let page = self.dev.pool.geom.page.max(1);
         let at = self
             .bank
-            .sessions()
-            .get(sid)
+            .session_opt(sid)
             .map(|s| s.chain.blocks() * page)
             .unwrap_or(0);
         if at == 0 {
@@ -415,38 +431,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             return Ok(());
         }
         let generated = act.fed.saturating_sub(act.prompt_ids.len());
-        let s = self.bank.sessions_mut().session_mut(act.session_id)?;
-        s.tokens.clear();
-        s.tokens.extend_from_slice(&act.prompt_ids[..written]);
-        // 内容身份的参考边界 = 已写入的 prompt 段（中断时 generation 尚未落账）
-        // 历史长度唯一真源 = `tokens.len()`（2026-11-16 收口，无 cached_len）
-        s.prompt_boundary = written;
-        // 位置账:长度对不上 = 结构错(写错位置比不写更坏 ⇒ 清空后
-        // leave-gap 自会按"位置账缺失"跳过,而不是拿错坐标算)
-        if act.positions.len() >= written {
-            s.set_positions(&act.positions[..written])?;
-        } else {
-            owl_shared::log_warn!(
-                "prefix",
-                "中断落账:位置账 {} < prompt 前缀 {} ⇒ 位置账清空(session={:#x} turn={})",
-                act.positions.len(),
-                written,
-                act.session_id,
-                act.id
-            );
-            s.positions.clear();
-        }
         let (spans, pads) = crate::img_evict::ledger_prefix(&act.img_spans, &act.img_pads, written);
-        s.set_img_spans(spans, pads);
-        // **L1 资产：Tail 尾锚点 + 布局跨轮保留（v4）**。
-        //
-        // 布局点只保留 `<= written` 的 prompt 边界；生成段不入 token 账，
-        // 但 generation abort 的最后页 Tail 仍通过 `tail_snap/tail_at`
-        // 保留。下一轮若客户端带回这段文本，可按 offset 重新纳入布局。
-        if act.last_snap.is_some() {
-            s.tail_snap = act.last_snap;
-            s.tail_at = act.last_snap_at;
-        }
         let kept: Vec<(usize, owl_store::SnapRole, Option<owl_store::SnapKey>)> = act
             .msg_snaps
             .iter()
@@ -456,9 +441,21 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             .filter(|((b, _), _)| *b <= written)
             .map(|((b, role), key)| (b, role, key))
             .collect();
-        s.msg_snaps = kept.iter().map(|(b, _, _)| *b).collect();
-        s.msg_snap_roles = kept.iter().map(|(_, role, _)| *role).collect();
-        s.msg_snap_keys = kept.into_iter().map(|(_, _, key)| key).collect();
+        self.bank.commit_written_prefix(
+            act.session_id,
+            owl_store::WrittenPrefixCommit {
+                prompt_ids: &act.prompt_ids,
+                written,
+                positions: &act.positions,
+                img_spans: spans,
+                img_pads: pads,
+                last_snap: act.last_snap,
+                last_snap_at: act.last_snap_at,
+                msg_snaps: kept.iter().map(|(b, _, _)| *b).collect(),
+                msg_snap_roles: kept.iter().map(|(_, role, _)| *role).collect(),
+                msg_snap_keys: kept.into_iter().map(|(_, _, key)| key).collect(),
+            },
+        )?;
         owl_shared::log_info!(
             "prefix",
             "中断落账:session={:#x} turn={} prompt 前缀 {} tok 入账(生成段 {generated} tok 不入缓存)⇒ 交给 Release(Abort) 发布链身份",
@@ -504,6 +501,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         &mut self,
         reason: crate::turn::FinishReason,
     ) -> Result<TurnEvent> {
+        let t_complete = std::time::Instant::now();
         // **Turn 末 Tail 尾锚点（v4）**：生成段最后一页边界默认是
         // Transient（最先淘汰）；这里把该 offset 纳入布局并升级为 Tail。
         // 只改角色，不 pin：空间不足时 Tail 仍可被逐出。
@@ -513,8 +511,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 let page = self.dev.pool.geom.page.max(1);
                 let at = self
                     .bank
-                    .sessions()
-                    .get(sid)
+                    .session_opt(sid)
                     .map(|s| s.chain.blocks() * page)
                     .unwrap_or(0);
                 // 同 abort：链游标落后于 fed 时没有同边界的 GDN 态可拍。
@@ -573,7 +570,8 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 }
             }
         }
-        let act = self
+        let d_tail = t_complete.elapsed();
+        let mut act = self
             .turns
             .take_exec()
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -617,22 +615,32 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 结构性消失(2026-10-10 生命周期收口;原手动 spec_drafts_host 清)
         // 会话账落地(S1 收口):KV 此刻 = prompt 全量 + 生成段;GDN 状态
         // 跨 turn 连续。临时会话终了即焚(表不随 turn 数无界增长)
-        if let Some(s) = self.bank.sessions_mut().get_mut(act.session_id) {
-            s.commit_turn(&act.prompt_ids, &act.out, &act.positions)?;
-            // **图像段账写回**(前缀无感删除;2026-10-23):与 `tokens` 同一次
-            // 收口 —— 两处各写一份 = 下一轮删除识别拿错坐标。
-            s.set_img_spans(act.img_spans.clone(), act.img_pads.clone());
-            // **L1 资产：Tail 尾锚点 + Tail/History 布局跨轮保留**。
-            // 空闲会话的 tail_snap 保持 Tail 角色（最后淘汰，不是 pin）。
-            if act.last_snap.is_some() {
-                s.tail_snap = act.last_snap;
-                s.tail_at = act.last_snap_at;
+        self.bank.commit_turn_ledger(
+            act.session_id,
+            owl_store::TurnLedgerCommit {
+                prompt_ids: &act.prompt_ids,
+                out: &act.out,
+                positions: &act.positions,
+                img_spans: act.img_spans.clone(),
+                img_pads: act.img_pads.clone(),
+                last_snap: act.last_snap,
+                last_snap_at: act.last_snap_at,
+                msg_snaps: act.msg_snaps.clone(),
+                msg_snap_roles: act.msg_snap_roles.clone(),
+                msg_snap_keys: act.msg_snap_keys.clone(),
+            },
+        )?;
+        // 链登记 / 盘索引 / 表释放 / GDN 行 / 归属下行 / N4 全部由
+        // `StoreHook::Release(TurnEnd)` 统一执行（Phase 3）。
+        // VLM merged 是 turn 域块（无 Drop）；必须在 N4 前逐 rank 归还。
+        // 失败只 WARN：N4 仍能按 Turn(t) 兜底，但不掩盖。
+        if let Err(e) = free_vlm_prepared(&mut self.dev, act.vlm.take()).await {
+            owl_shared::log_warn!("vlm", "turn {} 收尾:归还 merged 失败: {e}", act.id);
+        }
+        if let Some(peer) = self.peer.as_mut() {
+            if let Err(e) = free_vlm_prepared(peer, act.vlm_peer.take()).await {
+                owl_shared::log_warn!("vlm", "turn {} 收尾:归还 peer merged 失败: {e}", act.id);
             }
-            s.msg_snaps = act.msg_snaps.clone();
-            s.msg_snap_roles = act.msg_snap_roles.clone();
-            s.msg_snap_keys = act.msg_snap_keys.clone();
-            // 链登记 / 盘索引 / 表释放 / GDN 行 / 归属下行 / N4 全部由
-            // `StoreHook::Release(TurnEnd)` 统一执行（Phase 3）。
         }
         // **收口顺序**：先跑 Release 钩子（块链/行/N4），再无条件走准入围栏，
         // 最后才把钩子错误上抛 —— `store_hook(...)?` 直接早退会跳过收口，
@@ -647,6 +655,13 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 准入账同步(S3b §23.2):turn 生死 = 保留额生死
         self.close_admission(act.id);
         released?;
+        owl_shared::log_info!(
+            "ttft",
+            "turn {} end: tail={:?} total_setup_release={:?}",
+            act.id,
+            d_tail,
+            t_complete.elapsed()
+        );
         // **B-3d**:选择层视图态随 turn 收口(视图是 turn 域资源 —— 下一 turn
         // 的召回点重新产出;不清 = 用旧视图读新会话的块,静默错值)
         self.sel.clear_view();

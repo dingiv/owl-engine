@@ -34,7 +34,7 @@
 //! 准入走 `Rel::plan_admission → commit_admission`，增长复用 `ActiveTurn.grant`。
 //! `Capacity` 只做保洁/腾位，不碰票。
 
-use owl_store::{Applied, ChainHash, Need, SnapKey};
+use owl_store::{Applied, ChainHash, Need, Protected, SnapKey};
 
 /// 顶层三钩子。
 #[derive(Clone, Debug)]
@@ -55,6 +55,8 @@ pub(crate) enum Acquire {
     Capacity {
         /// 本次腾位/增长需求。
         need: Need,
+        /// 与准入 dry-run 同一份保护面（`None` = 执行臂按队列头重算）。
+        protect: Option<Protected>,
     },
     /// 前缀命中回灌：先确保设备槽，再统一执行 host→device onload。
     Load(LoadRequest),
@@ -150,7 +152,18 @@ pub(crate) struct StoreOutcome {
 
 impl StoreHook {
     pub(crate) fn capacity(need: Need) -> Self {
-        Self::Acquire(Acquire::Capacity { need })
+        Self::Acquire(Acquire::Capacity {
+            need,
+            protect: None,
+        })
+    }
+
+    /// 准入用：保护面由 dry-run 生成，执行臂不得重算成另一份。
+    pub(crate) fn capacity_scoped(need: Need, protect: Protected) -> Self {
+        Self::Acquire(Acquire::Capacity {
+            need,
+            protect: Some(protect),
+        })
     }
 
     pub(crate) fn load(session: u64, turn: u64, blocks: Vec<(usize, ChainHash)>) -> Self {

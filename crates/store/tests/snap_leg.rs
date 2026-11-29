@@ -280,7 +280,7 @@ async fn recapture_drops_stale_host_copy() {
     assert_eq!(r.snap_host_used(), SNAP_BYTES);
 
     // 重拍同一边界(同键):幽灵必须当场丢
-    let ghosts = r
+    let (ghosts, ghost_path) = r
         .register_snap_captured(
             k,
             SNAP_BYTES,
@@ -291,6 +291,7 @@ async fn recapture_drops_stale_host_copy() {
         )
         .expect("重拍");
     assert_eq!(ghosts, 1, "应丢掉一份旧副本");
+    assert!(ghost_path.is_none(), "本场景只有宿主副本，无盘路径");
     assert_eq!(r.snap_host_used(), 0, "宿主账必须清零(否则是幽灵)");
     assert_eq!(r.state_locate(k), Some(Tier::Gpu), "层账回到设备");
 

@@ -82,10 +82,8 @@ impl Rel {
         Ok(Self {
             leg: BlockLeg::open_planes_shared(kv_cfg, world, host_budget.clone())?,
             index: None,
-            state,
-            snap_host: HostTier::new_shared(1, host_budget)?,
-            disk: None,
-            snap_disk: None,
+            snapshot: SnapshotStore::new(state, HostTier::new_shared(1, host_budget)?),
+            disk: DiskStore::new(),
             ledger,
             policy,
             admission: Admission::new(),
@@ -93,9 +91,6 @@ impl Rel {
             budget,
             evict: Box::new(LruPolicy),
             bulk_drop_when_tier_full: false,
-            snap_layout: None,
-            snap_layout_peer: None,
-            snap_bytes: 0,
             world,
             plan: None,
         })

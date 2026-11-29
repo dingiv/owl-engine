@@ -17,7 +17,7 @@
 //! 卸载/回灌都从这里进 —— 跨腿台账([`TierLedger`])只在门面上维护,腿内自洽。
 
 use crate::budget::{Admission, AdmissionVerdict, BudgetInputs, TurnFloor, VramBudget};
-use crate::disk::{AdoptReport, DiskEvictPlanOf, DiskTier, FillPlanOf, SpillPlanOf};
+use crate::disk::{AdoptReport, DiskEvictPlanOf, FillPlanOf, SpillPlanOf};
 use crate::error::{StoreError, StoreResult};
 use crate::host::SlotTable;
 use crate::host::{HostBlock, HostTier};
@@ -34,9 +34,14 @@ use owl_iface::contract::{ConnSlot, SwapPiece};
 mod admin;
 mod boot;
 mod disk;
+mod disk_store;
 mod index;
 mod kv;
 mod report;
+mod snapshot;
+pub use disk_store::DiskStore;
+pub use snapshot::SnapshotStore;
+pub use state::SnapAssetDrop;
 mod state;
 
 /// KV 腿几何(boot 装配一次;`block_tokens` 本引擎恒 32 —— 设计卷 §3.6.2)。
@@ -341,45 +346,24 @@ pub struct Rel {
     ///
     /// 字段私有：engine 只能经 [`Rel::leg`] / [`Rel::leg_mut`] 取用。
     leg: BlockLeg,
-    /// GDN 状态账(行 + 快照;快照的**层**是真源 —— §25.2)。
-    state: StateStore,
-    /// 状态腿的宿主层(键 = [`SnapKey`];与 KV 腿各自一本账)。
-    snap_host: HostTier<SnapKey>,
-    /// **KV 腿磁盘层**(S6;`None` = 未接线/关层)。
-    ///
-    /// 语义:磁盘是宿主的下游 —— 条目在 tree 里仍是"非设备槽"(`slot = None`,
-    /// `locate` 归 `Tier::Host` 的**可回灌**面),物理承载在磁盘上
-    /// (`DiskTier` 自己的账/报告才是盘层的真源)。
-    disk: Option<DiskTier<ChainHash>>,
-    /// **状态腿磁盘层**(S6);与 `state.set_tier(Disk)` 配套(快照层账可精确到盘)。
-    snap_disk: Option<DiskTier<SnapKey>>,
+    /// 状态腿快照账房（GDN 行/快照 + 宿主 + 盘 + 布局）。
+    snapshot: SnapshotStore,
+    /// KV / 快照两腿盘层账房。
+    disk: DiskStore,
     /// **选择层检索索引**(B 轴:Mean-K 块级索引;host 驻留 —— 论文同款)。
-    /// 几何由 engine 在 boot 注册([`Rel::attach_index`])。
     index: Option<crate::select::MeanKIndex>,
-    /// 语义账(状态腿快照/行 + 保留面/弹性面 + **DeviceHandle 事件账**)。
-    ///
-    /// `Arc<Mutex<..>>`(2026-10-19 用户裁决):DeviceHandle 侧的钩子要**与 store 看同一本账**
-    /// ⇒ 共享所有权。为何不是方案甲字面的 `Rc<RefCell>`:`DeviceClient` 的 `Send`
-    /// 是硬约束,且 `/debug/blocks` 的 `face_clone()` 会把句柄真的送进 HTTP 线程
-    /// ⇒ `Rc` 在那条路径上是真的 UB。单线程热路径无争用锁 ≈ ns 级。
-    /// store 自己的读写统一走 [`crate::tier::book_lock`]。
+    /// 语义账（状态腿快照/行 + 保留面/弹性面 + DeviceHandle 事件账）。
     ledger: crate::tier::SharedLedger,
     /// 准入策略(boot 装配)。
     policy: AdmissionPolicy,
     /// 活跃 turn 在飞账。
     admission: Admission,
-    /// **Grant / Reservation 账**(P0-4;store 是“谁被批准占多少槽”的唯一真源)。
+    /// Grant / Reservation 账。
     reservations: ReservationLedger,
     budget: VramBudget,
     evict: Box<dyn EvictPolicy>,
-    /// 整枝塌缩开关(见 [`Self::set_bulk_drop_when_tier_full`])。
+    /// 整枝塌缩开关。
     bulk_drop_when_tier_full: bool,
-    /// 状态腿的设备布局(快照 = 「槽 × 片」;engine 在 boot 注册,§25.2)。
-    snap_layout: Option<crate::leg::PoolLayout>,
-    /// **peer 快照布局**(TP;快照槽既写两 rank ⇒ 各自块 id)。
-    snap_layout_peer: Option<crate::leg::PoolLayout>,
-    /// 一条快照的全量字节(布局注册后由 `slot_bytes()` 定谳)。
-    snap_bytes: usize,
     /// **TP world**(2026-10-20):宿主腿每条链/每条快照占 `world` 个平面
     /// (= 每 rank 半份)。单卡恒 1。
     world: usize,
@@ -394,12 +378,12 @@ impl Rel {
     }
 
     /// 活跃 turn 在飞账（只读）。
-    pub fn admission(&self) -> &Admission {
+    pub(crate) fn admission(&self) -> &Admission {
         &self.admission
     }
 
     /// 活跃 turn 在飞账（可变；仅限 `Store` 的复合账口）。
-    pub fn admission_mut(&mut self) -> &mut Admission {
+    pub(crate) fn admission_mut(&mut self) -> &mut Admission {
         &mut self.admission
     }
 

@@ -14,10 +14,12 @@ fn plan_need_merges_both_legs_and_respects_protect() {
     let a = r.leg.tail_hash(&ta, 1).expect("A 身份");
     let b = r.leg.tail_hash(&tb, 1).expect("B 身份");
     let row = r
+        .snapshot
         .state
         .borrow_row(crate::tier::Owner::Turn(1))
         .expect("借行");
-    r.state
+    r.snapshot
+        .state
         .return_row(row, Some(SnapKey::at_boundary(ChainHash::new(9))))
         .expect("快照");
 
@@ -51,6 +53,60 @@ fn plan_need_merges_both_legs_and_respects_protect() {
             .iter()
             .all(|o| !matches!(o, EvictOut::Kv { chain, .. } if *chain == a)),
         "protect 的链绝不出票:{v:?}"
+    );
+}
+
+/// **保护是块级，不是叶级**：链根被点名保护时，整链不得 offload；
+/// 唯一的出路是从叶向内 Drop，且 span 必须停在保护块之前。
+#[test]
+fn protected_prefix_caps_drop_span_and_blocks_whole_chain_offload() {
+    let mut r = rel_no_host(1);
+    let tokens = toks(256); // 8 块
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, 256).expect("块表");
+    r.register_chain(&tokens, &table).expect("登记");
+    r.release_table(&mut table).expect("归还");
+
+    let root = r.leg.tail_hash(&tokens, 1).expect("根块身份");
+    let v = r.plan_need(
+        Need {
+            slots: 4,
+            snap_bytes: 0,
+            host_kv_slots: 0,
+            host_snap_slots: 0,
+            why: NeedWhy::Pressure,
+        },
+        &Protected {
+            chains: vec![root],
+            snaps: vec![],
+        },
+    );
+    assert!(v.deny.is_none(), "可丢尾 7 块，不应 deny:{:?}", v.deny);
+    assert!(
+        !v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Kv {
+                sink: Sink::Host,
+                ..
+            }
+        )),
+        "根块被保护 ⇒ 整链不得下沉:{v:?}"
+    );
+    let drops: Vec<usize> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Kv {
+                sink: Sink::Drop,
+                span,
+                ..
+            } => Some(*span),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        drops.iter().any(|s| *s <= 7),
+        "Drop span 必须被根块截住（≤7），得 {drops:?}"
     );
 }
 
@@ -95,7 +151,7 @@ fn evict_anchor_snapshot_is_extra_and_evictable() {
     let anchor = SnapKey::at_boundary(ChainHash::new(0xA1));
     let dense = SnapKey::at_boundary(ChainHash::new(0xA2));
     // 同一会话：锚点 = History（capture 路径的角色），尾锚点 = Tail。
-    r.state.register_snap_owned_role(
+    r.snapshot.state.register_snap_owned_role(
         anchor,
         BLOCK_BYTES,
         Tier::Gpu,
@@ -104,7 +160,7 @@ fn evict_anchor_snapshot_is_extra_and_evictable() {
         5,
         SnapRole::History,
     );
-    r.state.register_snap_owned_role(
+    r.snapshot.state.register_snap_owned_role(
         dense,
         BLOCK_BYTES,
         Tier::Gpu,
@@ -113,7 +169,7 @@ fn evict_anchor_snapshot_is_extra_and_evictable() {
         6,
         SnapRole::Tail,
     );
-    assert_eq!(r.state.snap_role(anchor), Some(SnapRole::History));
+    assert_eq!(r.snapshot.state.snap_role(anchor), Some(SnapRole::History));
     assert_eq!(
         r.snap_victim_order(&[]).first(),
         Some(&anchor),
@@ -137,11 +193,14 @@ fn snap_victim_order_is_the_plan_order() {
     let k_old = SnapKey::at_boundary(ChainHash::new(1));
     let k_tr = SnapKey::at_boundary(ChainHash::new(2));
     let k_new = SnapKey::at_boundary(ChainHash::new(3));
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_old, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_tr, BLOCK_BYTES, Tier::Gpu, SnapDurability::Transient);
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_new, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
 
     let order = r.snap_victim_order(&[]);

@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn admission_plan_is_dry_run_then_commit_changes_state() {
     let mut r = rel(1);
-    let plan = r.plan_admission(7, TurnFloor::Strict, 1024, 32, 32);
+    let plan = r.plan_admission(7, TurnFloor::Strict, 1024, 32, 32, &Protected::default());
     assert!(plan.is_admit(), "plan 应可提交:{:?}", plan.verdict);
     assert!(plan.floor_bytes() > 0, "Strict 地板应有字节数");
 
@@ -15,7 +15,7 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
     assert_eq!(r.admission.active_turns(), 0);
     assert_eq!(r.reserved_slots(), 0);
     assert_eq!(r.in_flight_turns(), 0);
-    assert_eq!(r.state.rows_free(), r.state.rows_total());
+    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 
     let c = r
         .commit_admission(7, plan.floor_bytes(), plan.reserved_slots, plan.alloc_slots)
@@ -50,7 +50,7 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
     assert_eq!(r.admission.active_turns(), 0);
     assert_eq!(r.reserved_slots(), 0);
     assert_eq!(r.in_flight_turns(), 0);
-    assert_eq!(r.state.rows_free(), r.state.rows_total());
+    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
 
 /// 非 `Admit` 的 plan 只是描述：拒绝/排队/先腾位都不改账。
@@ -63,7 +63,14 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
 fn plan_admission_reports_non_admit_without_touching_store() {
     let r = rel(1);
 
-    let full = r.plan_admission(7, TurnFloor::Pages(1), 100, 6000, 6000);
+    let full = r.plan_admission(
+        7,
+        TurnFloor::Pages(1),
+        100,
+        6000,
+        6000,
+        &Protected::default(),
+    );
     assert!(
         !full.is_admit(),
         "完整预算 6000 页必须拒，不能只看 1 页地板:{:?}",
@@ -75,7 +82,14 @@ fn plan_admission_reports_non_admit_without_touching_store() {
         full.verdict
     );
 
-    let over = r.plan_admission(8, TurnFloor::Pages(0), 200_000, 64, 64);
+    let over = r.plan_admission(
+        8,
+        TurnFloor::Pages(0),
+        200_000,
+        64,
+        64,
+        &Protected::default(),
+    );
     assert!(
         !over.is_admit(),
         "超卖溢出 6186 页但宿主只有 8 页，必须拒:{:?}",
@@ -89,7 +103,62 @@ fn plan_admission_reports_non_admit_without_touching_store() {
 
     assert_eq!(r.admission.active_turns(), 0);
     assert_eq!(r.reserved_slots(), 0);
-    assert_eq!(r.state.rows_free(), r.state.rows_total());
+    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
+}
+
+/// **EvictThen 必须可执行**：字节账说“可驱逐”，但保护面把全部候选钉死时，
+/// 准入必须直接 Reject，而不是给出一个永远搬不动的 EvictThen。
+///
+/// 这是 2026-11-28 183K 自锁的 store 侧不变量门：
+/// `committed = cache` + `need > face` ⇒ short；`evictable_bytes >= short`
+/// 只证明“账上有字节”，不证明 `plan_need` 出得来票。
+#[test]
+fn evict_then_is_rejected_when_all_candidates_are_protected() {
+    let mut i = inputs();
+    i.kv_face_bytes = 8 * BLOCK_BYTES;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        kv_cfg(16, 32),
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+
+    // 8 块纯缓存（refs=1），正好是 face 的全部；全部被 protect。
+    let tokens: Vec<u32> = (0..256).collect();
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, 256).expect("块表");
+    r.register_chain(&tokens, &table).expect("登记");
+    r.release_table(&mut table).expect("归还");
+    let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
+    r.admission.set_cache_bytes(8 * BLOCK_BYTES);
+
+    let plan = r.plan_admission(
+        7,
+        TurnFloor::Strict,
+        256,
+        8,
+        8,
+        &Protected {
+            chains: vec![tail],
+            snaps: vec![],
+        },
+    );
+    assert!(
+        matches!(plan.verdict, AdmissionVerdict::Reject { .. }),
+        "全部候选被保护时必须 Reject，不能给 EvictThen:{:?}",
+        plan.verdict
+    );
 }
 
 /// **turn 终局单一围栏**：准入账 + Grant + GDN 行一次归还，重复调用幂等。
@@ -104,6 +173,7 @@ fn finish_turn_releases_admission_grants_and_row() {
         .reserve_capacity(7, 4, 8, crate::reservations::ReservationKind::ActiveFloor)
         .expect("Grant");
     let row = r
+        .snapshot
         .state
         .borrow_row(crate::tier::Owner::Turn(7))
         .expect("借行");
@@ -115,7 +185,7 @@ fn finish_turn_releases_admission_grants_and_row() {
     assert_eq!(rep.row, Some(row), "GDN 行必须归还");
     assert_eq!(r.admission.active_turns(), 0);
     assert!(r.reservations.get(g.id).is_none());
-    assert_eq!(r.state.rows_free(), r.state.rows_total());
+    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 
     // 幂等：重复收口 = 全零，不再报错、不再改账。
     assert_eq!(r.finish_turn(7).expect("重复收口"), TurnRelease::default());
@@ -128,6 +198,7 @@ fn finish_orphan_turns_closes_entries_outside_live_set() {
     r.admission.admit(1, 0, 0).expect("t1");
     r.admission.admit(2, 0, 0).expect("t2");
     let row = r
+        .snapshot
         .state
         .borrow_row(crate::tier::Owner::Turn(1))
         .expect("借行");
@@ -138,7 +209,7 @@ fn finish_orphan_turns_closes_entries_outside_live_set() {
     assert!(reps[0].1.admission);
     assert_eq!(reps[0].1.row, Some(row));
     assert_eq!(r.admission.active_turns(), 1, "在册 turn 不得被动");
-    assert_eq!(r.state.rows_free(), r.state.rows_total());
+    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
 
 /// **P0-4**：`ensure_for_len` 必须吃 grant；无票/不足 = 结构化预算错。
@@ -272,10 +343,12 @@ fn recall_semantics_are_the_relation_layer_business() {
 
     // 状态腿到位 ⇒ Exact
     let row = r
+        .snapshot
         .state
         .borrow_row(crate::tier::Owner::Turn(1))
         .expect("借行");
-    r.state
+    r.snapshot
+        .state
         .return_row(row, Some(id.snap_key()))
         .expect("落快照");
     assert_eq!(r.probe(id).mode(), RecallMode::Exact);

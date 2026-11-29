@@ -178,10 +178,15 @@ fn disk_block_is_the_host_slot_under_tp() {
     let at = r.attach_disk("/tmp/owl-disk-test-tp").expect("TP 接盘");
     assert_eq!(at.kv_slots, 4, "4 个链块");
     let a = ChainHash::new(42);
-    let p = r.disk.as_ref().expect("盘").plan_spill(a).expect("计划");
+    let p = r.disk.kv.as_ref().expect("盘").plan_spill(a).expect("计划");
     assert_eq!(p.bytes, 2 * BLOCK_BYTES, "一个盘块 = 两个平面");
-    r.disk.as_mut().expect("盘").commit_spill(&p).expect("落账");
-    assert_eq!(r.disk.as_ref().expect("盘").free_slots(), 3);
+    r.disk
+        .kv
+        .as_mut()
+        .expect("盘")
+        .commit_spill(&p)
+        .expect("落账");
+    assert_eq!(r.disk.kv.as_ref().expect("盘").free_slots(), 3);
 }
 
 /// **磁盘回填落宿主的兜底**：宿主满 ⇒ 先逐最冷（否则 onload 整单 `Exhausted`）。
@@ -308,9 +313,11 @@ fn plan_need_spills_host_snapshot_to_disk_but_not_transient() {
 
     let k_dur = SnapKey::at_boundary(ChainHash::new(0xD1));
     let k_tr = SnapKey::at_boundary(ChainHash::new(0x77));
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_dur, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_tr, BLOCK_BYTES, Tier::Host, SnapDurability::Transient);
 
     let v = r.plan_need(
@@ -376,7 +383,8 @@ fn host_pressure_keeps_kv_and_snapshot_goals_independent() {
         )
         .expect("KV 入宿主");
     let snap = SnapKey::at_boundary(ChainHash::new(0xF1));
-    r.state
+    r.snapshot
+        .state
         .register_snap(snap, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
 
     let v = r.plan_need(Need::host(1, 1), &Protected::default());
@@ -470,8 +478,9 @@ fn adopt_disk_chains_rebuilds_tree_from_index() {
     for blk in tokens.chunks(32) {
         let h = crate::kv::hash_block(parent, blk, 0);
         parent = h;
-        let plan = r.disk.as_ref().expect("盘").plan_spill(h).expect("计划");
+        let plan = r.disk.kv.as_ref().expect("盘").plan_spill(h).expect("计划");
         r.disk
+            .kv
             .as_mut()
             .expect("盘")
             .commit_spill(&plan)
@@ -524,8 +533,9 @@ fn disk_eviction_skips_active_sessions_first() {
     let hb = r.leg.tail_hash(&tb, 1).expect("B 身份");
     // A 先落盘（更老），B 后落盘（更新）。
     for h in [ha, hb] {
-        let plan = r.disk.as_ref().expect("盘").plan_spill(h).expect("计划");
+        let plan = r.disk.kv.as_ref().expect("盘").plan_spill(h).expect("计划");
         r.disk
+            .kv
             .as_mut()
             .expect("盘")
             .commit_spill(&plan)
@@ -558,8 +568,9 @@ fn adopt_disk_chains_uses_index_tags() {
     for (blk, tag) in tokens.chunks(32).zip(&tags) {
         let h = crate::kv::hash_block(parent, blk, *tag);
         parent = h;
-        let plan = r.disk.as_ref().expect("盘").plan_spill(h).expect("计划");
+        let plan = r.disk.kv.as_ref().expect("盘").plan_spill(h).expect("计划");
         r.disk
+            .kv
             .as_mut()
             .expect("盘")
             .commit_spill(&plan)
@@ -587,8 +598,9 @@ fn adopt_disk_chains_truncates_at_missing_content() {
         let h = crate::kv::hash_block(parent, blk, 0);
         parent = h;
         if k < 2 {
-            let plan = r.disk.as_ref().expect("盘").plan_spill(h).expect("计划");
+            let plan = r.disk.kv.as_ref().expect("盘").plan_spill(h).expect("计划");
             r.disk
+                .kv
                 .as_mut()
                 .expect("盘")
                 .commit_spill(&plan)
@@ -635,9 +647,11 @@ fn snap_disk_evict_forgets_state_only_when_disk_was_last_copy() {
 
     let k_disk = SnapKey::at_boundary(ChainHash::new(0xE1));
     let k_host = SnapKey::at_boundary(ChainHash::new(0xE2));
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_disk, BLOCK_BYTES, Tier::Disk, SnapDurability::Durable);
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_host, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
     for k in [k_disk, k_host] {
         let plan = r.snap_disk_plan_spill(k).expect("盘层计划");
@@ -650,12 +664,12 @@ fn snap_disk_evict_forgets_state_only_when_disk_was_last_copy() {
         .expect("盘层逐出");
     assert_eq!(freed, 2 * BLOCK_BYTES);
     assert_eq!(
-        r.state.locate(k_disk),
+        r.snapshot.state.locate(k_disk),
         None,
         "最后一份内容在盘上 ⇒ 逐出后状态账必须一起消失"
     );
     assert_eq!(
-        r.state.locate(k_host),
+        r.snapshot.state.locate(k_host),
         Some(Tier::Host),
         "盘上只是冗余副本 ⇒ 逐出不得误删宿主状态账"
     );
@@ -692,7 +706,8 @@ fn snap_disk_drop_paths_are_handed_to_engine() {
 
     // ① 整体丢弃：Disk 条目必须返回 path，且盘/状态账都清。
     let k_drop = SnapKey::at_boundary(ChainHash::new(0xF1));
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_drop, BLOCK_BYTES, Tier::Disk, SnapDurability::Durable);
     let plan = r.snap_disk_plan_spill(k_drop).expect("盘层计划");
     r.snap_disk_commit_spill(&plan).expect("盘层落账");
@@ -707,11 +722,12 @@ fn snap_disk_drop_paths_are_handed_to_engine() {
         dropped.disk_path
     );
     assert!(!r.snap_disk_contains(k_drop));
-    assert!(r.state.locate(k_drop).is_none());
+    assert!(r.snapshot.state.locate(k_drop).is_none());
 
     // ② 同键重拍：旧盘副本是幽灵，也必须交 path 给 engine。
     let k_ghost = SnapKey::at_boundary(ChainHash::new(0xF2));
-    r.state
+    r.snapshot
+        .state
         .register_snap(k_ghost, BLOCK_BYTES, Tier::Disk, SnapDurability::Durable);
     let plan = r.snap_disk_plan_spill(k_ghost).expect("盘层计划");
     r.snap_disk_commit_spill(&plan).expect("盘层落账");
@@ -728,7 +744,7 @@ fn snap_disk_drop_paths_are_handed_to_engine() {
     assert_eq!(ghosts, 1);
     assert!(ghost_path.is_some(), "旧盘副本路径必须交出来");
     assert!(!r.snap_disk_contains(k_ghost));
-    assert_eq!(r.state.locate(k_ghost), Some(Tier::Gpu));
+    assert_eq!(r.snapshot.state.locate(k_ghost), Some(Tier::Gpu));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -761,21 +777,22 @@ fn abort_snap_onload_keeps_disk_tier_when_disk_copy_exists() {
     let with_disk = SnapKey::at_boundary(ChainHash::new(0xAB1));
     let no_disk = SnapKey::at_boundary(ChainHash::new(0xAB2));
     for k in [with_disk, no_disk] {
-        r.state
+        r.snapshot
+            .state
             .register_snap(k, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
     }
     let plan = r.snap_disk_plan_spill(with_disk).expect("盘层计划");
     r.snap_disk_commit_spill(&plan).expect("盘层落账");
     r.abort_snap_onload(with_disk);
     assert_eq!(
-        r.state.locate(with_disk),
+        r.snapshot.state.locate(with_disk),
         Some(Tier::Disk),
         "盘副本仍在 ⇒ 层账必须回 Disk"
     );
     assert!(r.snap_disk_contains(with_disk), "盘副本不能被丢");
     r.abort_snap_onload(no_disk);
     assert!(
-        r.state.locate(no_disk).is_none(),
+        r.snapshot.state.locate(no_disk).is_none(),
         "无盘副本 ⇒ 内容确实丢了，条目要删"
     );
     let _ = std::fs::remove_dir_all(&dir);

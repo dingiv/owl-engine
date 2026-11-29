@@ -1,0 +1,365 @@
+use super::*;
+
+/// T4 结案门(2026-10-15):显式 close 必须双链同还 —— MTP 链曾漏还
+/// (与 evict/burn 不对称,mtp 模式下显式关会话 = 页池泄漏)。
+fn plan(nb: usize, page: usize, mtp: bool, prefix_cache: bool) -> BankPlan {
+    BankPlan {
+        nb,
+        page,
+        block_bytes: 1 << 20,
+        mtp_block_bytes: 1 << 20,
+        paged: true,
+        mtp,
+        mtp_ring: false,
+        prefix_cache,
+        host_bytes: 0,
+        world: 1, // 测试：单卡平面（TP 宿主腿的 world 语义由 store 门覆盖）
+    }
+}
+
+/// 测试用装配:布局 = 单片段(只跑账,不跑搬运)
+fn bank_of(p: BankPlan) -> Store {
+    let target = PoolLayout {
+        class: BlockClass::KvPage,
+        epoch: 0,
+        pieces: vec![crate::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: p.block_bytes,
+        }],
+    };
+    let mtp = p.mtp.then(|| PoolLayout {
+        class: BlockClass::KvPage,
+        epoch: 0,
+        pieces: vec![crate::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: p.mtp_block_bytes,
+        }],
+    });
+    // 测试用预算:固定池档(池面 = 块字节 × 槽;准入按池墙判)
+    let inputs = crate::BudgetInputs {
+        v_card_bytes: 8 << 30,
+        weights_bytes: 1 << 30,
+        runtime_floor_bytes: 64 << 20,
+        draft_pool_bytes: 0,
+        gdn_row_bytes: 1 << 20,
+        kv_bytes_per_token: (p.block_bytes / p.page.max(1)).max(1),
+        page_tokens: p.page.max(1),
+        host_bytes: p.host_bytes,
+        disk_bytes: 0,
+        kv_face_bytes: p.nb * p.block_bytes,
+    };
+    let policy = crate::AdmissionPolicy::new(4, crate::QueuePolicy::Reject);
+    let cell = crate::shared_ledger(crate::TierBudget {
+        host_bytes: inputs.host_bytes,
+        disk_bytes: inputs.disk_bytes,
+    });
+    Store::new(p, inputs, policy, target, mtp, cell).expect("装配块腿")
+}
+
+/// **release_turn_table 不得清历史**：turn 末释放设备表后，guard 仍能
+/// 用 tokens 判断客户端重发的历史是否连续（实际复用面另由内容树决定）。
+#[test]
+fn release_turn_table_keeps_history_guard() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let toks = [1u32, 2, 3, 4];
+    let pos: Vec<[i32; 3]> = toks.iter().map(|t| [*t as i32; 3]).collect();
+    s.commit_turn(&toks, &[], &pos).expect("收口历史");
+    bank.release_turn_table(id).expect("释放设备表");
+    let s = bank.sessions.session(id).expect("会话仍在");
+    assert!(s.guard(&toks), "历史连续 ⇒ guard 真");
+    assert!(!s.guard(&[1, 9, 3, 4]), "历史分叉 ⇒ guard 假");
+    assert_eq!(s.tokens.len(), 4, "tokens 历史不得被 release 清掉");
+}
+
+/// **段边界同步缺会话必须响亮拒**：不能把空槽集当成“该 turn 没有块”。
+#[test]
+fn sync_pool_account_missing_session_is_loud() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let err = bank
+        .sync_pool_account(&[(1, 0xDEAD)])
+        .expect_err("缺失会话必须拒");
+    assert!(
+        matches!(err, ModelError::EngineInvariant { .. }),
+        "得 {err:?}"
+    );
+}
+
+/// **close 必须释放快照归属**（会话 id 可复用，旧归属不能串台）。
+#[test]
+fn close_detaches_snapshots() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let (id, _) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let key = crate::SnapKey::at_boundary(crate::ChainHash::new(0x51));
+    bank.rel.register_snap_owned(
+        key,
+        4096,
+        crate::Tier::Gpu,
+        crate::SnapDurability::Durable,
+        id,
+        1,
+    );
+    assert_eq!(bank.rel.snap_session_info(key), Some((id, 1)));
+    bank.close(id).expect("close");
+    assert_eq!(
+        bank.rel.snap_session_info(key),
+        Some((crate::policy::NO_SESSION, 1)),
+        "关闭后快照归属必须转无主"
+    );
+}
+
+/// **重建复合口**：双链归还 + 账本换新；旧 tokens/L1 不得残留，id 保留。
+#[test]
+fn reset_session_for_rebuild_replaces_account() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let mtp_before = bank.sessions.mtp_free_slots();
+    let tgt_before = bank.rel.slots_free();
+    let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let toks = [1u32, 2, 3, 4];
+    let pos: Vec<[i32; 3]> = toks.iter().map(|t| [*t as i32; 3]).collect();
+    s.commit_turn(&toks, &[], &pos).expect("收口历史");
+    s.tail_snap = Some(crate::SnapKey::at_boundary(crate::ChainHash::new(0x77)));
+    s.position_epoch = 3;
+    bank.rel
+        .ensure_for_len_unreserved(&mut s.block_table, 24)
+        .expect("target 块");
+    bank.ensure_mtp_for_len(id, 9).expect("mtp 块");
+
+    bank.reset_session_for_rebuild(id).expect("重建");
+
+    let s = bank.sessions.session(id).expect("会话 id 保留");
+    assert_eq!(s.id, id);
+    assert!(s.tokens.is_empty(), "旧历史必须销毁");
+    assert!(s.positions.is_empty(), "旧位置账必须销毁");
+    assert!(s.tail_snap.is_none(), "旧 L1 资产必须销毁");
+    assert!(s.block_table.is_empty(), "新账从空设备表起步");
+    assert!(s.mtp_block_table.is_empty(), "MTP 表同清");
+    assert_eq!(s.position_epoch, 4, "重建代数递增");
+    assert_eq!(bank.rel.slots_free(), tgt_before, "target 链归还");
+    assert_eq!(bank.sessions.mtp_free_slots(), mtp_before, "MTP 链归还");
+}
+
+#[test]
+fn close_releases_both_chains() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let mtp_before = bank.sessions.mtp_free_slots();
+    let tgt_before = bank.rel.slots_free();
+
+    let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    assert_eq!(id, 7);
+    // target 链 2 块(24 tok / 块 8)+ MTP 链 1 块(9 tok)
+    bank.rel
+        .ensure_for_len_unreserved(&mut s.block_table, 24)
+        .expect("target 块");
+    bank.ensure_mtp_for_len(id, 9).expect("mtp 块");
+    assert!(bank.sessions.mtp_free_slots() < mtp_before, "mtp 已占用");
+
+    bank.close(id).expect("close");
+    assert_eq!(bank.sessions.mtp_free_slots(), mtp_before, "MTP 链必须归还");
+    assert_eq!(bank.rel.slots_free(), tgt_before, "target 链归还");
+    assert!(bank.sessions.get(id).is_none(), "账本移除");
+}
+
+/// 无 mtp 模式回归:0 块页池,release 空表 = no-op,close 正常。
+#[test]
+fn close_without_mtp_is_noop_on_empty_chain() {
+    let mut bank = bank_of(plan(32, 8, false, true));
+    let (id, s) = bank.sessions.get_or_create(Some(1)).expect("建会话");
+    bank.rel
+        .ensure_for_len_unreserved(&mut s.block_table, 8)
+        .expect("target 块");
+    bank.close(id).expect("close");
+    assert!(bank.sessions.get(id).is_none());
+}
+
+/// L1 键沿用:append 位置对齐;截短/回撤丢弃;缺键 = None。
+#[test]
+fn carry_msg_snap_keys_aligns_by_offset() {
+    let a = crate::SnapKey::at_boundary(crate::ChainHash::new(1));
+    let b = crate::SnapKey::at_boundary(crate::ChainHash::new(2));
+    let old_points = vec![32usize, 64, 96];
+    let old_keys = vec![Some(a), None, Some(b)];
+    assert_eq!(
+        carry_msg_snap_keys(&old_points, &old_keys, &[32, 64, 96, 128]),
+        vec![Some(a), None, Some(b), None],
+        "append:旧边界沿用,新边界等本 turn 拍"
+    );
+    assert_eq!(
+        carry_msg_snap_keys(&old_points, &old_keys, &[32, 64]),
+        vec![Some(a), None],
+        "截短:只保留仍在 new 里的位置"
+    );
+    assert_eq!(
+        carry_msg_snap_keys(&old_points, &old_keys, &[32, 80]),
+        vec![Some(a), None],
+        "回撤后位置变了:旧 96 不沿用"
+    );
+    assert_eq!(
+        carry_msg_snap_keys(&old_points, &[Some(a)], &[32, 64]),
+        vec![Some(a), None],
+        "old_keys 短于 old_points 时按缺键处理(不 panic)"
+    );
+}
+
+/// **内容身份三态**（`match_prefix`；2026-11-16）。
+///
+/// 判据 = **短的一方被完整覆盖**：同一条对话的续写（会话账 ⊑ prompt）
+/// 命中；只在模板前缀上相同的无关对话不命中（真机定谳：只按"≥ 一页"判
+/// 会让所有请求串到 MRU 会话）。
+#[test]
+fn match_prefix_requires_full_coverage_of_the_shorter_side() {
+    let mut st = SessionTable::new();
+    let a_toks: Vec<u32> = (0..40).collect();
+    let b_toks: Vec<u32> = (0..40).chain(100..140).collect();
+    {
+        let (_, a) = st.get_or_create(Some(1)).expect("A");
+        a.tokens = a_toks.clone();
+        a.prompt_boundary = a_toks.len();
+        let (_, b) = st.get_or_create(Some(2)).expect("B");
+        b.tokens = b_toks.clone();
+        b.prompt_boundary = b_toks.len();
+    }
+    let busy = std::collections::HashSet::new();
+
+    // A 的续写（prompt = A 账 + 新 12 token）：A 被完整覆盖 ⇒ 命中 A；
+    // B 只覆盖到第 40 个（prompt 52 > 40 + 容差）⇒ 不构成完整覆盖 ⇒ 不参与。
+    let mut p = a_toks.clone();
+    p.extend(7..19);
+    assert_eq!(st.match_prefix(&p, 32, &busy), Some((1, 40)));
+
+    // **接缝容差**：BPE 会在"会话账末尾 + 新消息"的接缝处重合并（末尾
+    // 几个 token 变号）⇒ 允许末尾 `MATCH_TAIL_TOLERANCE` 个对不上。
+    let mut seam = a_toks.clone();
+    let n = seam.len();
+    seam[n - 2] = 999;
+    seam[n - 1] = 998;
+    let (seam_id, seam_n) = st
+        .match_prefix(&seam, 32, &busy)
+        .expect("接缝容差：2 个 token 变号仍应认到会话");
+    assert_eq!(seam_n, 38, "命中长度 = 分歧点（38）");
+    assert!(
+        seam_id == 1 || seam_id == 2,
+        "A/B 都被覆盖 ⇒ 按 MRU 取（实际 {seam_id}）"
+    );
+
+    // B 的续写：B（80）完整覆盖，A（40）也覆盖但短 ⇒ 取更长 / 更具体。
+    let mut pb = b_toks.clone();
+    pb.extend([9]);
+    assert_eq!(st.match_prefix(&pb, 32, &busy), Some((2, 80)));
+
+    // 全新对话（只有 4 token 公共前缀）⇒ 不完整覆盖 ⇒ None。
+    assert_eq!(st.match_prefix(&[0, 1, 2, 3, 99], 32, &busy), None);
+    // 空 prompt ⇒ None（没有身份证据）。
+    assert_eq!(st.match_prefix(&[], 32, &busy), None);
+    // **模板前缀撞车**：C 与 prompt 只共享 A 那 40 个 token（= 系统提示），
+    // 之后各自展开 40 个不同 token ⇒ 不算同一条对话（C 出局），
+    // 而 A 账（40）被 prompt 完整覆盖 ⇒ 命中 A（截短续写）。
+    let mut p2: Vec<u32> = a_toks.clone();
+    p2.extend(700..740);
+    let (_, c) = st.get_or_create(Some(3)).expect("C");
+    c.tokens = a_toks.iter().copied().chain(500..540).collect();
+    c.prompt_boundary = c.tokens.len();
+    assert_eq!(st.match_prefix(&p2, 32, &busy), Some((1, 40)));
+}
+
+/// 忙会话不参与匹配（尾账正在写，是未来态）。
+#[test]
+fn match_prefix_skips_busy_sessions() {
+    let mut st = SessionTable::new();
+    let toks: Vec<u32> = (0..64).collect();
+    {
+        let (_, s) = st.get_or_create(Some(5)).expect("建会话");
+        s.tokens = toks.clone();
+        s.prompt_boundary = toks.len();
+    }
+    let mut busy = std::collections::HashSet::new();
+    busy.insert(5u64);
+    assert_eq!(st.match_prefix(&toks, 32, &busy), None, "忙会话不得被匹配");
+    busy.clear();
+    assert_eq!(st.match_prefix(&toks, 32, &busy), Some((5, 64)));
+}
+
+/// 图像 pad 不算身份：会话账是 padded 序列，客户端 prompt 是原文。
+#[test]
+fn match_prefix_compares_visible_tokens_only() {
+    let mut st = SessionTable::new();
+    {
+        let (_, s) = st.get_or_create(Some(1)).expect("建会话");
+        // 可见 = [1,2,3,4,5]；[900,901] 是图像 pad 块。
+        s.tokens = vec![1, 2, 3, 900, 901, 4, 5];
+        s.pads = vec![(3, 5)];
+        s.prompt_boundary = s.tokens.len();
+    }
+    let busy = std::collections::HashSet::new();
+    // 可见账 = [1..5]（5 tok）被 prompt 完整覆盖 ⇒ 命中。
+    assert_eq!(st.match_prefix(&[1, 2, 3, 4, 5, 6], 3, &busy), Some((1, 5)));
+    // 坏 pad 账（越界）不得拼接出假命中：公共前缀止于 pad 之前（3 tok）
+    // ⇒ 盖不住"短的一方"（5）⇒ None（宁可不认，也不认错）。
+    st.session_mut(1).expect("会话").pads = vec![(3, 99)];
+    assert_eq!(st.match_prefix(&[1, 2, 3, 4, 5, 6], 3, &busy), None);
+}
+
+/// **生成段不参与身份**（真机定谳 2026-11-16）：会话账 = 上一轮 prompt +
+/// 模型生成的尾部；客户端回填的是按文本重渲染的 prompt ⇒ 尾部对不上是
+/// **常态**。身份判据只要求覆盖到上一轮的 **prompt 边界**。
+#[test]
+fn match_prefix_ignores_generated_tail() {
+    let mut st = SessionTable::new();
+    let prompt: Vec<u32> = (0..64).collect();
+    let generated: Vec<u32> = (900..924).collect(); // 模型产物（客户端回填后不同）
+    {
+        let (_, s) = st.get_or_create(Some(1)).expect("建会话");
+        s.tokens = prompt.iter().copied().chain(generated).collect();
+        s.prompt_boundary = prompt.len();
+    }
+    let busy = std::collections::HashSet::new();
+    // 续写：上一轮 prompt + 新的用户消息（客户端重渲染 ⇒ 生成段不出现）
+    let mut next = prompt.clone();
+    next.extend([700, 701, 702]);
+    assert_eq!(
+        st.match_prefix(&next, 32, &busy),
+        Some((1, 64)),
+        "覆盖到 prompt 边界即算同一条会话"
+    );
+    // 未收口的会话（prompt_boundary = 0）不得参与匹配
+    {
+        let (_, s) = st.get_or_create(Some(2)).expect("建会话");
+        s.tokens = (0..64).collect();
+        s.prompt_boundary = 0;
+    }
+    assert_eq!(
+        st.match_prefix(&next, 32, &busy),
+        Some((1, 64)),
+        "未收口会话出局，仍命中已收口的那条"
+    );
+}
+
+/// **前缀命中路径的 reset 必须保留 L1 资产**；只有 `rebase`（真换链）
+/// 才清 tail/msg keys。否则旧 tail 永远等不到降级，Tail 角色会积累。
+#[test]
+fn reset_preserves_l1_assets_but_rebase_clears_them() {
+    let mut st = SessionTable::new();
+    let (_, s) = st.get_or_create(Some(7)).expect("建会话");
+    let k = crate::SnapKey::at_boundary(crate::ChainHash::new(9));
+    s.tail_snap = Some(k);
+    s.tail_at = Some(64);
+    s.msg_snaps = vec![32, 64];
+    s.msg_snap_roles = vec![crate::SnapRole::History, crate::SnapRole::Tail];
+    s.msg_snap_keys = vec![Some(k), None];
+    s.local_chain = true;
+
+    s.reset();
+    assert_eq!(s.tail_snap, Some(k), "命中续写不得丢 tail 归属");
+    assert_eq!(s.tail_at, Some(64), "命中续写不得丢 tail offset");
+    assert_eq!(s.msg_snaps, vec![32, 64], "命中续写不得丢布局点");
+    assert_eq!(s.msg_snap_keys, vec![Some(k), None], "键沿用不得断");
+    assert!(s.local_chain, "命中续写仍持 gapped 链");
+
+    let s = s.clone().rebase();
+    assert!(!s.local_chain, "真换链必须解除 gapped 表保留");
+    assert!(s.tail_snap.is_none(), "真换链清 tail");
+    assert!(s.tail_at.is_none(), "真换链清 tail offset");
+    assert!(s.msg_snaps.is_empty(), "真换链清布局点");
+    assert!(s.msg_snap_roles.is_empty(), "真换链清角色");
+    assert!(s.msg_snap_keys.is_empty(), "真换链清键");
+}

@@ -215,6 +215,40 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
     }
 
+    /// **交还全族 eager 档的瞬态输出**(turn 收尾,先于 N4)。
+    ///
+    /// 旧实现只交还 `session` 图,verify/fold/propose/batch/dflash 的 eager
+    /// fallback 输出会在 `Turn(t)` 名下跨 turn 挂着,被 N4 当泄漏兜底释放。
+    /// 捕获图是 no-op(输出槽归图所有,不许动)。
+    pub(crate) async fn release_eager_outputs(&mut self) -> Result<()> {
+        let mut first: Option<owl_iface::contract::ModelError> = None;
+        record_close(&mut first, self.session.release_eager_outputs().await);
+        for d in self.depths.iter_mut() {
+            if let Some(g) = d.verify.as_mut() {
+                record_close(&mut first, g.release_eager_outputs().await);
+            }
+            for g in d.fold.iter_mut() {
+                record_close(&mut first, g.release_eager_outputs().await);
+            }
+            for g in d.propose.iter_mut() {
+                record_close(&mut first, g.release_eager_outputs().await);
+            }
+        }
+        if let Some(g) = self.batch.as_mut() {
+            record_close(&mut first, g.release_eager_outputs().await);
+        }
+        if let Some(g) = self.dflash.as_mut() {
+            record_close(&mut first, g.release_eager_outputs().await);
+        }
+        if let Some(g) = self.dflash_select.as_mut() {
+            record_close(&mut first, g.release_eager_outputs().await);
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// 相位定相扇出(唯一入口;引擎 env 快照与各图 env 同步 ——
     /// GraphPlan 构造期只拿到 env 快照 ⇒ 逐相位显式下发,
     /// perf-framework.md §十.3)。

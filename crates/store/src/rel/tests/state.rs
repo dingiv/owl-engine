@@ -25,11 +25,12 @@ fn drop_snap_asset_clears_host_and_state() {
     })
     .expect("状态腿布局");
     let key = SnapKey::at_boundary(ChainHash::new(0xD9));
-    r.state
+    r.snapshot
+        .state
         .register_snap(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
-    let buf = r.snap_host.acquire().expect("借缓冲");
-    r.snap_host.put(key, buf).expect("驻留");
-    assert_eq!(r.snap_host.used_bytes(), BLOCK_BYTES);
+    let buf = r.snapshot.host.acquire().expect("借缓冲");
+    r.snapshot.host.put(key, buf).expect("驻留");
+    assert_eq!(r.snapshot.host.used_bytes(), BLOCK_BYTES);
 
     let drop = r.drop_snap_asset(key).expect("整体丢弃");
     assert_eq!(
@@ -39,9 +40,9 @@ fn drop_snap_asset_clears_host_and_state() {
     );
     assert_eq!(drop.bytes, BLOCK_BYTES);
     assert!(drop.disk_path.is_none(), "宿主快照没有盘副本");
-    assert!(r.state.locate(key).is_none(), "状态账已消");
-    assert!(r.snap_host.get(key).is_none(), "宿主内容已消");
-    assert_eq!(r.snap_host.used_bytes(), 0);
+    assert!(r.snapshot.state.locate(key).is_none(), "状态账已消");
+    assert!(r.snapshot.host.get(key).is_none(), "宿主内容已消");
+    assert_eq!(r.snapshot.host.used_bytes(), 0);
     assert!(r.drop_snap_asset(key).is_err(), "未知键必须响亮拒");
 }
 
@@ -72,7 +73,7 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
         blocks: 5,
     };
     // ① 完全对齐 ⇒ 末块重算（哪怕快照就在末边界）。
-    r.state.register_snap(
+    r.snapshot.state.register_snap(
         SnapKey::at_boundary(hashes[3]),
         BLOCK_BYTES,
         Tier::Gpu,
@@ -85,7 +86,7 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     // ② 尾边界无快照 ⇒ 裁到最近在账的边界：只留边界 1 的快照。
     r.drop_snap_asset(SnapKey::at_boundary(hashes[3]))
         .expect("撤边界 3");
-    r.state.register_snap(
+    r.snapshot.state.register_snap(
         SnapKey::at_boundary(hashes[1]),
         BLOCK_BYTES,
         Tier::Gpu,
@@ -97,7 +98,7 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
 
     // ③ recall 命中快照腿 + 无需重算 ⇒ 快路不裁。
     // 快路的 recall.snap_tier 对应**尾块** hashes[4]，先补上这张快照。
-    r.state.register_snap(
+    r.snapshot.state.register_snap(
         SnapKey::at_boundary(hashes[4]),
         BLOCK_BYTES,
         Tier::Gpu,
@@ -113,7 +114,7 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     assert_eq!(dev, 3);
 
     // ④ 完全对齐时快路不生效（仍要留末块）⇒ 仍走快照裁剪。
-    r.state.register_snap(
+    r.snapshot.state.register_snap(
         SnapKey::at_boundary(hashes[3]),
         BLOCK_BYTES,
         Tier::Gpu,
@@ -135,7 +136,7 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     // 内容（旧盘池跨重启现场）。必须按 cache miss 截到 0，不能让后续
     // `plan_onload` 以“不在宿主层”杀掉整个 turn。
     let ghost_hash = ChainHash::new(0xD1);
-    r.state.register_snap(
+    r.snapshot.state.register_snap(
         SnapKey::at_boundary(ghost_hash),
         BLOCK_BYTES,
         Tier::Gpu,
@@ -160,7 +161,7 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     let gs = ChainHash::new(0xD2);
     r.host_put(gs, crate::host::HostBlock::zeroed(BLOCK_BYTES))
         .expect("KV 宿主驻留");
-    r.state.register_snap(
+    r.snapshot.state.register_snap(
         SnapKey::at_boundary(gs),
         BLOCK_BYTES,
         Tier::Host,
@@ -207,30 +208,37 @@ fn rekey_snap_moves_host_content_without_copy() {
     .expect("状态腿布局");
     let old = SnapKey::at_boundary(ChainHash::new(0xA1));
     let new = SnapKey::at_boundary(ChainHash::new(0xA2));
-    r.state
+    r.snapshot
+        .state
         .register_snap(old, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
-    let buf = r.snap_host.acquire().expect("借缓冲");
-    r.snap_host.put(old, buf).expect("驻留");
+    let buf = r.snapshot.host.acquire().expect("借缓冲");
+    r.snapshot.host.put(old, buf).expect("驻留");
     assert!(r.rekey_snap(old, new), "宿主层重挂");
-    assert_eq!(r.state.locate(new), Some(Tier::Host), "账随键走");
-    assert!(r.snap_host.get(old).is_none(), "旧键内容必须已换身份");
-    assert!(r.snap_host.get(new).is_some(), "新键拿到同一份内容");
-    assert_eq!(r.snap_host.used_bytes(), BLOCK_BYTES, "零搬运");
+    assert_eq!(r.snapshot.state.locate(new), Some(Tier::Host), "账随键走");
+    assert!(r.snapshot.host.get(old).is_none(), "旧键内容必须已换身份");
+    assert!(r.snapshot.host.get(new).is_some(), "新键拿到同一份内容");
+    assert_eq!(r.snapshot.host.used_bytes(), BLOCK_BYTES, "零搬运");
     // 设备层只动账
     let g_old = SnapKey::at_boundary(ChainHash::new(0xB1));
     let g_new = SnapKey::at_boundary(ChainHash::new(0xB2));
-    r.state
+    r.snapshot
+        .state
         .register_snap(g_old, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
     assert!(r.rekey_snap(g_old, g_new));
-    assert_eq!(r.state.locate(g_new), Some(Tier::Gpu));
+    assert_eq!(r.snapshot.state.locate(g_new), Some(Tier::Gpu));
     // 目标已在账 ⇒ 拒(不许覆盖)
     assert!(!r.rekey_snap(g_new, new));
     // 账说宿主、驻留表里没有 ⇒ 拒(不许猜),且账原样不动
     let h = SnapKey::at_boundary(ChainHash::new(0xC1));
-    r.state
+    r.snapshot
+        .state
         .register_snap(h, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
     assert!(!r.rekey_snap(h, SnapKey::at_boundary(ChainHash::new(0xC2))));
-    assert_eq!(r.state.locate(h), Some(Tier::Host), "拒时必须原样不动");
+    assert_eq!(
+        r.snapshot.state.locate(h),
+        Some(Tier::Host),
+        "拒时必须原样不动"
+    );
 }
 
 /// **两腿同表(状态腿 Host 方向)** §30:状态腿宿主有位 ⇒ 快照出
@@ -260,7 +268,8 @@ fn plan_need_moves_durable_snapshot_to_host_when_room() {
     .expect("状态腿布局");
     assert!(r.snap_host_free_slots() >= 1, "状态腿宿主应可容至少一张");
     let key = SnapKey::at_boundary(ChainHash::new(9));
-    r.state
+    r.snapshot
+        .state
         .register_snap(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
 
     let v = r.plan_need(
@@ -303,7 +312,8 @@ fn plan_need_never_offloads_transient_snapshot() {
     })
     .expect("状态腿布局");
     let key = SnapKey::at_boundary(ChainHash::new(11));
-    r.state
+    r.snapshot
+        .state
         .register_snap(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Transient);
 
     let v = r.plan_need(
@@ -388,12 +398,13 @@ fn snapshot_offload_evicts_kv_host_when_shared_pool_full() {
     assert_eq!(r.leg.host_free_slots(), 0, "共享池被 KV 占满");
 
     let k = SnapKey::at_boundary(ChainHash::new(0x41));
-    r.state
+    r.snapshot
+        .state
         .register_snap(k, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
     let (_pieces, table) = r.plan_snap_offload(k, 0).expect("快照应让 KV 让位");
     r.commit_snap_offload(k, table).expect("落账");
-    assert_eq!(r.state.locate(k), Some(Tier::Host));
-    assert!(r.snap_host.get(k).is_some());
+    assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host));
+    assert!(r.snapshot.host.get(k).is_some());
     assert!(!r.leg.host_contains(kv), "KV 宿主副本已被逐出");
     assert!(r.leg.host_relief_blocks() >= 1, "让位计数应入账");
 }
@@ -427,30 +438,32 @@ fn snap_offload_reuses_host_block_near_capacity() {
         .map(|n| SnapKey::at_boundary(ChainHash::new(0x50 + n)))
         .collect();
     for k in &olds {
-        r.state
+        r.snapshot
+            .state
             .register_snap(*k, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
-        let buf = r.snap_host.acquire().expect("宿主块");
-        r.snap_host.put(*k, buf).expect("驻留");
+        let buf = r.snapshot.host.acquire().expect("宿主块");
+        r.snapshot.host.put(*k, buf).expect("驻留");
     }
-    assert_eq!(r.snap_host.used_bytes(), 3 * BLOCK_BYTES);
-    assert_eq!(r.snap_host.free_bytes(), 0, "空转表已空");
+    assert_eq!(r.snapshot.host.used_bytes(), 3 * BLOCK_BYTES);
+    assert_eq!(r.snapshot.host.free_bytes(), 0, "空转表已空");
 
     let new = SnapKey::at_boundary(ChainHash::new(0x60));
-    r.state
+    r.snapshot
+        .state
         .register_snap(new, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
     let (_pieces, table) = r.plan_snap_offload(new, 0).expect("下沉计划");
     r.commit_snap_offload(new, table).expect("落账");
 
-    assert_eq!(r.snap_host.used_bytes(), 3 * BLOCK_BYTES, "块数不增长");
+    assert_eq!(r.snapshot.host.used_bytes(), 3 * BLOCK_BYTES, "块数不增长");
     assert_eq!(
         r.snap_host_evicted_bytes(),
         BLOCK_BYTES as u64,
         "逐出一条旧宿主快照"
     );
-    assert_eq!(r.state.locate(new), Some(Tier::Host));
+    assert_eq!(r.snapshot.state.locate(new), Some(Tier::Host));
     assert_eq!(
         olds.iter()
-            .filter(|k| r.state.locate(**k).is_none())
+            .filter(|k| r.snapshot.state.locate(**k).is_none())
             .count(),
         1,
         "只逐一条最冷旧快照"

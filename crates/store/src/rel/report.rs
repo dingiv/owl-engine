@@ -125,7 +125,12 @@ impl Rel {
                 // **tier 真相**：`KvStore` 的 `host_blocks` 是 `slot=None` 二值计数，
                 // 盘上-only 也在内；报告面必须从 DiskTier 扣掉，单独报 `disk_blocks`。
                 let mut k = self.leg.kv_stats();
-                let disk_entries = self.disk.as_ref().map(|d| d.resident_count()).unwrap_or(0);
+                let disk_entries = self
+                    .disk
+                    .kv
+                    .as_ref()
+                    .map(|d| d.resident_count())
+                    .unwrap_or(0);
                 k.disk_blocks = disk_entries;
                 k.host_blocks = k.host_blocks.saturating_sub(disk_entries);
                 k.host_duplicate_landings = self.leg.host_duplicate_landings();
@@ -133,7 +138,7 @@ impl Rel {
                 k
             },
             kv_diag: self.leg.kv_diag(),
-            state: self.state.stats(),
+            state: self.snapshot.state.stats(),
             active_turns: self.admission.active_turns(),
             reserved_bytes: self.admission.reserved_bytes(),
             reserved_slots: self
@@ -147,8 +152,8 @@ impl Rel {
             policy: self.evict.name().to_string(),
             host_resident_bytes: self.leg.host_used_bytes(),
             host_free_bytes: self.leg.host_free_bytes(),
-            disk_kv: self.disk.as_ref().map(|d| d.stats()),
-            disk_snap: self.snap_disk.as_ref().map(|d| d.stats()),
+            disk_kv: self.disk.kv.as_ref().map(|d| d.stats()),
+            disk_snap: self.disk.snap.as_ref().map(|d| d.stats()),
             disk_sessions: self.disk_session_usage(),
             plan: self.plan.clone(),
             events: {
@@ -226,8 +231,13 @@ impl Rel {
         {
             // 非设备面的 KV 块 = RAM 驻留(真源 = 宿主层账) + 磁盘驻留(DiskTier 账);
             // `kv.host_blocks`(tree 的 `slot = None` 计数)是两者之和 ⇒ 分开报,不重复计。
-            let disk_entries = self.disk.as_ref().map(|d| d.resident_count()).unwrap_or(0);
-            let disk_bytes = self.disk.as_ref().map(|d| d.used_bytes()).unwrap_or(0);
+            let disk_entries = self
+                .disk
+                .kv
+                .as_ref()
+                .map(|d| d.resident_count())
+                .unwrap_or(0);
+            let disk_bytes = self.disk.kv.as_ref().map(|d| d.used_bytes()).unwrap_or(0);
             let host_entries = kv.host_blocks.saturating_sub(disk_entries);
             push(
                 &mut owners,
@@ -249,7 +259,7 @@ impl Rel {
             );
         }
         // ② 状态腿:快照(设备/宿主)+ 行
-        let st = self.state.stats();
+        let st = self.snapshot.state.stats();
         push(
             &mut owners,
             &mut rows,
@@ -272,7 +282,7 @@ impl Rel {
         let rows_in_use = st.rows_total.saturating_sub(st.rows_free);
         let mut row_groups: std::collections::BTreeMap<crate::tier::Owner, usize> =
             std::collections::BTreeMap::new();
-        for (_row, owner) in self.state.row_owners() {
+        for (_row, owner) in self.snapshot.state.row_owners() {
             *row_groups.entry(owner).or_insert(0) += 1;
         }
         let mut owned_rows = 0usize;
@@ -284,7 +294,7 @@ impl Rel {
                 owner,
                 Tier::Gpu,
                 AssetKind::Row,
-                n * self.state.row_bytes(),
+                n * self.snapshot.state.row_bytes(),
                 n,
             );
         }
@@ -296,7 +306,7 @@ impl Rel {
                 crate::tier::Owner::System,
                 Tier::Gpu,
                 AssetKind::Row,
-                unowned * self.state.row_bytes(),
+                unowned * self.snapshot.state.row_bytes(),
                 unowned,
             );
         }
@@ -318,7 +328,12 @@ impl Rel {
     /// Host；这里用 DiskTier 的驻留数校正，并单列 `disk_blocks`。
     pub fn leg_stats(&self) -> LegStats {
         let mut st = self.leg.report();
-        let disk_entries = self.disk.as_ref().map(|d| d.resident_count()).unwrap_or(0);
+        let disk_entries = self
+            .disk
+            .kv
+            .as_ref()
+            .map(|d| d.resident_count())
+            .unwrap_or(0);
         st.disk_blocks = disk_entries;
         st.host_blocks = st.host_blocks.saturating_sub(disk_entries);
         st

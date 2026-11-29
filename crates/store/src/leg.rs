@@ -503,6 +503,16 @@ impl BlockLeg {
         self.host.get(chain).is_some()
     }
 
+    /// 无设备绑定的树条目（Host/Disk 候选；宿主对账用）。
+    pub fn unbound_keys(&self) -> Vec<ChainHash> {
+        self.kv.unbound_keys()
+    }
+
+    /// 丢一条树条目（宿主副本已先由调用方处理）。
+    pub fn drop_entry(&mut self, chain: ChainHash) -> StoreResult<Option<Option<u32>>> {
+        self.kv.drop_entry(chain)
+    }
+
     /// **只读宿主副本**(S6.2 checkpoint 的复制语义;不搬内容 —— 与
     /// `host_take` 相对:"备份"不该把运行期驻留抽走，否则下一个 turn 命中
     /// 就要多付一次 H2D)。
@@ -897,6 +907,11 @@ impl BlockLeg {
                 continue;
             };
             let chain = self.kv.chain_of(tail);
+            // protect 是**块级**语义：链上任意一块被保护，整链不下沉
+            // （只过滤叶会让整枝 offload 带走复用前缀）。
+            if chain.iter().any(|b| protect.contains(&b.chain)) {
+                continue;
+            }
             let head = chain.first().map(|b| b.chain).unwrap_or(tail);
             out.push(ChainCand {
                 tail,
@@ -1048,12 +1063,23 @@ impl BlockLeg {
             return;
         }
         self.ops.host_drop_missing += n as u64;
-        owl_shared::log_warn!(
-            "store",
-            "宿主副本缺失 {n} 块(树账说宿主、内容已不在 ⇒ 按幂等删除继续;累计 {})—— \
-             上游曾有内容丢失/账漂,查回灌失败与 plan_onload 回滚",
-            self.ops.host_drop_missing
-        );
+        // **不再每批 WARN**（2026-11-28 治理）：disk-only 树条目（slot=None）
+        // 也会走到这里；删除是正确的幂等收尾，不是每次都要人工介入的故障。
+        // 计数仍在 `/debug/vram` / `LegStats.host_drop_missing` 可见；只有
+        // 首次/累计到 1024 的整数倍时升 WARN，避免刷屏。
+        let total = self.ops.host_drop_missing;
+        if total >= 1024 && total / 1024 != (total.saturating_sub(n as u64)) / 1024 {
+            owl_shared::log_warn!(
+                "store",
+                "宿主副本缺失 {n} 块(树账说宿主/盘、内容已不在 ⇒ 幂等删除;累计 {total})—— \
+                 上游曾有内容丢失/账漂,查回灌失败与 plan_onload 回滚"
+            );
+        } else {
+            owl_shared::log_info!(
+                "store",
+                "宿主副本缺失 {n} 块(幂等删除;累计 {total}，计数见 /debug/vram)"
+            );
+        }
     }
 
     /// 释放整张表的引用(表回空;与逐块 `release` 同源)。

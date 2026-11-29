@@ -6,6 +6,19 @@
 use super::*;
 
 impl Rel {
+    /// **登记一个活跃 turn**（测试旧路径的语义口；生产走 `plan/commit_admission`）。
+    ///
+    /// 不暴露 `Admission` 本身：调用方只能提交三个语义值，内部账仍由
+    /// `Rel` 自洽维护。
+    pub fn register_active_turn(
+        &mut self,
+        turn: u64,
+        floor_bytes: usize,
+        elastic_bytes: usize,
+    ) -> StoreResult<()> {
+        self.admission.admit(turn, floor_bytes, elastic_bytes)
+    }
+
     /// **准入 dry-run**：只读账，返回“如果现在放行”的计划。
     ///
     /// 不建 Grant、不登记 admission、不借 GDN 行。完整请求链：
@@ -26,6 +39,7 @@ impl Rel {
         ctx_tokens: usize,
         reserved_slots: usize,
         alloc_slots: usize,
+        protect: &Protected,
     ) -> AdmissionPlan {
         let reserved_slots = reserved_slots.max(1);
         let alloc_slots = alloc_slots.max(reserved_slots).max(1);
@@ -42,7 +56,14 @@ impl Rel {
         ) {
             base
         } else {
-            self.plan_admission_full(floor, ctx_tokens, reserved_slots, floor_bytes, base)
+            self.plan_admission_full(
+                floor,
+                ctx_tokens,
+                reserved_slots,
+                floor_bytes,
+                base,
+                protect,
+            )
         };
         AdmissionPlan {
             turn,
@@ -68,6 +89,7 @@ impl Rel {
         reserved_slots: usize,
         floor_bytes: usize,
         base: AdmissionVerdict,
+        protect: &Protected,
     ) -> AdmissionVerdict {
         let inp = self.budget.inputs();
         let slot_bytes = self.leg.slot_bytes().max(1);
@@ -81,10 +103,7 @@ impl Rel {
         if total > face {
             let short = total - face;
             if self.evictable_bytes() >= short {
-                return AdmissionVerdict::EvictThen {
-                    floor_bytes,
-                    need_bytes: short,
-                };
+                return self.executable_evict_then(floor_bytes, short, protect);
             }
             return crate::budget::verdict_for_full(
                 self.policy.on_full,
@@ -122,7 +141,52 @@ impl Rel {
                 }
             }
         }
-        base
+        // 地板判据也可能先给 EvictThen；它同样必须能被执行。
+        match base {
+            AdmissionVerdict::EvictThen {
+                floor_bytes,
+                need_bytes,
+            } => self.executable_evict_then(floor_bytes, need_bytes, protect),
+            other => other,
+        }
+    }
+
+    /// **把 `EvictThen` 收紧成可执行判决**：用与执行臂同一份 `Protected`
+    /// 跑一次 `plan_need`，只有真的出得来回收票才返回 `EvictThen`。
+    ///
+    /// 旧实现只看 `evictable_bytes()`（refs==1 的字节账）就许诺 `EvictThen`；
+    /// 但保护面/链完整性/宿主余位会让实际候选为 0。准入于是每拍重试一个
+    /// 永远搬不动的计划（2026-11-28 183K 现场：2.96GiB“可驱逐”，实际 0 票）。
+    fn executable_evict_then(
+        &self,
+        floor_bytes: usize,
+        short: usize,
+        protect: &Protected,
+    ) -> AdmissionVerdict {
+        let slot_bytes = self.leg.slot_bytes().max(1);
+        let pages = short.div_ceil(slot_bytes).max(1);
+        let want = pages.saturating_add(self.leg.slots_free());
+        let reclaim = self.plan_need(
+            crate::hooks::Need::kv(want, crate::hooks::NeedWhy::Admit),
+            protect,
+        );
+        if reclaim.deny.is_none() && !reclaim.out.is_empty() {
+            return AdmissionVerdict::EvictThen {
+                floor_bytes,
+                need_bytes: short,
+            };
+        }
+        let why = reclaim
+            .deny
+            .unwrap_or_else(|| "回收单为空（无设备叶/整链候选）".into());
+        crate::budget::verdict_for_full(
+            self.policy.on_full,
+            format!(
+                "完整预算放不下且回收不可执行：欠 {short} 字节（{pages} 页），\
+                 字节账可驱逐面 {} 但执行候选为空/不足：{why}",
+                self.evictable_bytes()
+            ),
+        )
     }
 
     /// **提交准入状态**：engine 按 plan 做完后，把**实际值**报给 store。
@@ -151,11 +215,11 @@ impl Rel {
             )));
         }
         // 行是唯一可能被“借空”的资源；先看，再改账。
-        if self.state.rows_free() == 0 {
+        if self.snapshot.state.rows_free() == 0 {
             return Err(StoreError::Exhausted("GDN 行耗尽".into()));
         }
         let owner = crate::tier::Owner::Turn(turn);
-        if self.state.row_owners().any(|(_, o)| o == owner) {
+        if self.snapshot.state.row_owners().any(|(_, o)| o == owner) {
             return Err(StoreError::Invariant(format!(
                 "commit_admission: turn {turn} 已占一行"
             )));
@@ -229,7 +293,7 @@ impl Rel {
 
     /// GDN 行票（1 行 = `row_bytes`；turn 生命周期）。
     pub fn reserve_row(&mut self, turn: u64) -> StoreResult<Grant> {
-        let bytes = self.state.row_bytes();
+        let bytes = self.snapshot.state.row_bytes();
         self.reserve_direct(turn, ReservationKind::Row, 1, bytes, 1, bytes)
     }
 
@@ -287,7 +351,10 @@ impl Rel {
         let grants = self.release_turn_grants(turn).len();
         // release 返回 Unknown = 本来就不在账上（幂等语义，不是错）。
         let admission = self.admission.release(turn).is_ok();
-        let row = self.state.release_row_of(crate::tier::Owner::Turn(turn))?;
+        let row = self
+            .snapshot
+            .state
+            .release_row_of(crate::tier::Owner::Turn(turn))?;
         Ok(TurnRelease {
             admission,
             grants,
@@ -387,12 +454,14 @@ impl Rel {
         };
         let disk_kv_block = self
             .disk
+            .kv
             .as_ref()
             .map(|d| d.block_bytes())
             .unwrap_or(1)
             .max(1);
         let disk_snap_block = self
-            .snap_disk
+            .disk
+            .snap
             .as_ref()
             .map(|d| d.block_bytes())
             .unwrap_or(1)
@@ -409,7 +478,7 @@ impl Rel {
             .host_snap_slots
             .saturating_mul(disk_snap_block)
             .saturating_add(need.snap_bytes);
-        let (disk_kv_slots, disk_snap_slots) = match self.disk.as_ref() {
+        let (disk_kv_slots, disk_snap_slots) = match self.disk.kv.as_ref() {
             Some(d) => {
                 let free = d
                     .shared_budget()
@@ -427,12 +496,12 @@ impl Rel {
             host_snap_slots,
             disk_kv_slots,
             disk_snap_slots,
-            disk_enabled: self.disk.is_some() || self.snap_disk.is_some(),
+            disk_enabled: self.disk.kv.is_some() || self.disk.snap.is_some(),
             bulk_drop_when_tier_full: self.bulk_drop_when_tier_full,
         };
         crate::hooks::plan_capacity(
             &self.leg,
-            &self.state,
+            &self.snapshot.state,
             self.evict.as_ref(),
             need,
             &protect.chains,

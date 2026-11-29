@@ -25,52 +25,52 @@ impl Rel {
 
     /// 快照当前所在层（None = 不在账）。
     pub fn state_locate(&self, key: SnapKey) -> Option<Tier> {
-        self.state.locate(key)
+        self.snapshot.state_locate(key)
     }
 
     /// 状态腿统计（行/快照/命中）。
     pub fn state_stats(&self) -> StateStats {
-        self.state.stats()
+        self.snapshot.state_stats()
     }
 
     /// 快照的会话归属与边界深度。
     pub fn snap_session_info(&self, key: SnapKey) -> Option<(u64, usize)> {
-        self.state.snap_session(key)
+        self.snapshot.snap_session_info(key)
     }
 
     /// 某会话的全部快照键（配对淘汰用）。
     pub fn session_snap_keys(&self, session: u64) -> Vec<SnapKey> {
-        self.state.session_snap_keys(session)
+        self.snapshot.session_snap_keys(session)
     }
 
     /// 状态腿淘汰候选（按策略序；保护集不入序）。
     pub fn snap_evict_candidates(&self, protect: &[SnapKey]) -> Vec<EvictCandidate> {
-        self.state.evict_candidates(protect)
+        self.snapshot.snap_evict_candidates(protect)
     }
 
     /// 快照持久性档（Transient 不可下沉）。
     pub fn snap_durability(&self, key: SnapKey) -> Option<SnapDurability> {
-        self.state.snap_durability(key)
+        self.snapshot.snap_durability(key)
     }
 
     /// 指定层快照条数与字节。
     pub fn snaps_in_tier(&self, tier: Tier) -> (usize, usize) {
-        self.state.snaps_in_tier(tier)
+        self.snapshot.snaps_in_tier(tier)
     }
 
     /// 生成段（Transient）快照条数。
     pub fn snaps_transient(&self) -> usize {
-        self.state.snaps_transient()
+        self.snapshot.snaps_transient()
     }
 
     /// GDN 行当前 owner。
     pub fn row_owner(&self, row: usize) -> Option<crate::tier::Owner> {
-        self.state.row_owner(row)
+        self.snapshot.row_owner(row)
     }
 
     /// GDN 单行字节。
     pub fn row_bytes(&self) -> usize {
-        self.state.row_bytes()
+        self.snapshot.row_bytes()
     }
 
     /// 登记一条快照的层账（测试/旧装配口；生产走 `register_snap_captured`）。
@@ -81,7 +81,8 @@ impl Rel {
         tier: Tier,
         durability: SnapDurability,
     ) {
-        self.state.register_snap(key, bytes, tier, durability);
+        self.snapshot
+            .register_snap_account(key, bytes, tier, durability);
     }
 
     /// 登记一条带会话归属/边界深度的快照（L1 资产）。
@@ -94,38 +95,38 @@ impl Rel {
         session: u64,
         depth: usize,
     ) {
-        self.state
+        self.snapshot
             .register_snap_owned(key, bytes, tier, durability, session, depth);
     }
 
     /// 使用即触达（store 淘汰序真源）。
     pub fn touch_snap(&mut self, key: SnapKey) {
-        self.state.touch(key);
+        self.snapshot.touch_snap(key)
     }
 
     /// 改快照层账（下沉/回填成功后调用）。
     pub fn set_snap_tier(&mut self, key: SnapKey, tier: Tier) -> StoreResult<()> {
-        self.state.set_tier(key, tier)
+        self.snapshot.set_snap_tier(key, tier)
     }
 
     /// 快照出账（不搬内容）。
     pub fn drop_snap_account(&mut self, key: SnapKey) -> StoreResult<usize> {
-        self.state.drop_snap(key)
+        self.snapshot.drop_snap_account(key)
     }
 
     /// 归还 GDN 行（可同时挂一条快照）。
     pub fn return_state_row(&mut self, row: usize, snap: Option<SnapKey>) -> StoreResult<()> {
-        self.state.return_row(row, snap)
+        self.snapshot.return_state_row(row, snap)
     }
 
     /// 状态腿宿主层是否有该快照内容。
     pub fn snap_host_contains(&self, key: SnapKey) -> bool {
-        self.snap_host.get(key).is_some()
+        self.snapshot.snap_host_contains(key)
     }
 
     /// 从宿主层取走一条快照（下沉/回填）。
     pub fn snap_host_take(&mut self, key: SnapKey) -> StoreResult<HostBlock> {
-        self.snap_host.take(key)
+        self.snapshot.snap_host_take(key)
     }
 
     /// 把快照内容放回宿主层（下沉失败回滚/回填）。
@@ -142,7 +143,7 @@ impl Rel {
                 self.leg.host_drop_free();
             }
         }
-        self.snap_host.put(key, buf)
+        self.snapshot.host.put(key, buf)
     }
 
     /// **按字节逐出状态腿宿主副本**（共享池让位口；纯账，零 I/O）。
@@ -157,6 +158,7 @@ impl Rel {
         let mut freed = 0usize;
         while freed < need_bytes {
             let cands: Vec<EvictCandidate> = self
+                .snapshot
                 .state
                 .evict_candidates(protect)
                 .into_iter()
@@ -165,22 +167,24 @@ impl Rel {
             if cands.is_empty() {
                 break;
             }
-            let victim = crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.state)
-                .into_iter()
-                .filter_map(|c| c.snap)
-                .next();
+            let victim =
+                crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.snapshot.state)
+                    .into_iter()
+                    .filter_map(|c| c.snap)
+                    .next();
             let Some(v) = victim else { break };
             let bytes = self
-                .snap_host
+                .snapshot
+                .host
                 .get(v)
                 .map(|b| b.len())
-                .or_else(|| self.state.snap_bytes(v))
+                .or_else(|| self.snapshot.state.snap_bytes(v))
                 .unwrap_or(0);
-            self.snap_host.evict(v)?;
-            self.state.drop_snap(v)?;
+            self.snapshot.host.evict(v)?;
+            self.snapshot.state.drop_snap(v)?;
             freed = freed.saturating_add(bytes);
         }
-        self.snap_host.drop_free();
+        self.snapshot.host.drop_free();
         Ok(freed)
     }
 
@@ -189,9 +193,9 @@ impl Rel {
     /// 状态腿的片(逐 (层,quad);`dev_off = 槽 × 行宽`)。
     fn snap_pieces(&self, slot: u32, plane: usize) -> StoreResult<Vec<SwapPiece>> {
         let l = if plane == 0 {
-            self.snap_layout.as_ref()
+            self.snapshot.layout.as_ref()
         } else {
-            self.snap_layout_peer.as_ref()
+            self.snapshot.layout_peer.as_ref()
         };
         let layout = l.ok_or_else(|| {
             StoreError::Invariant(format!(
@@ -217,6 +221,7 @@ impl Rel {
     /// 返回被逐键（None = 没有可逐候选）。
     fn evict_one_snap_host(&mut self, protect: &[SnapKey]) -> StoreResult<Option<SnapKey>> {
         let cands: Vec<EvictCandidate> = self
+            .snapshot
             .state
             .evict_candidates(protect)
             .into_iter()
@@ -225,13 +230,14 @@ impl Rel {
         if cands.is_empty() {
             return Ok(None);
         }
-        let victim = crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.state)
-            .into_iter()
-            .filter_map(|c| c.snap)
-            .next();
+        let victim =
+            crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.snapshot.state)
+                .into_iter()
+                .filter_map(|c| c.snap)
+                .next();
         let Some(v) = victim else { return Ok(None) };
-        self.snap_host.evict(v)?;
-        self.state.drop_snap(v)?;
+        self.snapshot.host.evict(v)?;
+        self.snapshot.state.drop_snap(v)?;
         Ok(Some(v))
     }
 
@@ -248,10 +254,11 @@ impl Rel {
         slot: u32,
     ) -> StoreResult<(Vec<Vec<SwapPiece>>, SlotTable)> {
         let bytes = self
+            .snapshot
             .state
             .snap_bytes(key)
             .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?} 不在账")))?;
-        if self.state.snap_durability(key) != Some(SnapDurability::Durable) {
+        if self.snapshot.state.snap_durability(key) != Some(SnapDurability::Durable) {
             return Err(StoreError::Invariant(format!(
                 "快照 {key:?} 不可下沉(生成段边界:链一推进就被取代 ⇒ 逐出即丢)"
             )));
@@ -260,7 +267,7 @@ impl Rel {
             return Err(StoreError::Invariant(format!(
                 "快照字节不符:账 {bytes} ≠ 布局 {}(单 rank {} × world {})",
                 self.snap_file_bytes(),
-                self.snap_bytes,
+                self.snapshot.bytes,
                 self.world
             )));
         }
@@ -285,8 +292,8 @@ impl Rel {
         // `srv.swap.out.put` 5.8s ⇒ 首 token 门超时。若本腿已接近 3/4 容量
         // 且空转表为空，先逐一条最冷宿主快照，**复用它的宿主块**，避免在
         // prefill 关键路径上分配新大块。旧快照按 LRU/角色出序，代价可见。
-        let reuse_floor = self.snap_host.budget_bytes().saturating_mul(3) / 4;
-        if self.snap_host.free_bytes() == 0 && self.snap_host.used_bytes() >= reuse_floor {
+        let reuse_floor = self.snapshot.host.budget_bytes().saturating_mul(3) / 4;
+        if self.snapshot.host.free_bytes() == 0 && self.snapshot.host.used_bytes() >= reuse_floor {
             if let Some(v) = self.evict_one_snap_host(&[key])? {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("store.snap.host_reuse_evict", 1, file!(), line!());
@@ -297,13 +304,14 @@ impl Rel {
                 );
             }
         }
-        let last = self.snap_host.used_bytes();
+        let last = self.snapshot.host.used_bytes();
         let mut guard = 0usize;
         let buf = loop {
-            match self.snap_host.acquire() {
+            match self.snapshot.host.acquire() {
                 Ok(b) => break b,
                 Err(StoreError::Exhausted(why)) => {
                     let cands: Vec<EvictCandidate> = self
+                        .snapshot
                         .state
                         .evict_candidates(&[])
                         .into_iter()
@@ -328,14 +336,17 @@ impl Rel {
                         }
                         continue;
                     }
-                    let v =
-                        crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.state)
-                            .into_iter()
-                            .filter_map(|c| c.snap)
-                            .next()
-                            .ok_or_else(|| StoreError::Invariant("驱逐候选缺 snap 键".into()))?;
-                    let freed = self.snap_host.evict(v)?;
-                    self.state.drop_snap(v)?;
+                    let v = crate::hooks::order_snap_victims(
+                        self.evict.as_ref(),
+                        cands,
+                        &self.snapshot.state,
+                    )
+                    .into_iter()
+                    .filter_map(|c| c.snap)
+                    .next()
+                    .ok_or_else(|| StoreError::Invariant("驱逐候选缺 snap 键".into()))?;
+                    let freed = self.snapshot.host.evict(v)?;
+                    self.snapshot.state.drop_snap(v)?;
                     let _ = freed;
                     guard += 1;
                     if guard > 16 {
@@ -352,7 +363,7 @@ impl Rel {
                 let mut pieces = self.snap_pieces(slot, plane)?;
                 // 片在宿主槽内**首尾相接**(每条快照 = 一个槽 × world 平面)
                 // 平面基址 = 该 rank 的快照字节(漏了 = peer 覆盖 rank0 的内容)
-                let mut off = plane * self.snap_bytes;
+                let mut off = plane * self.snapshot.bytes;
                 for p in &mut pieces {
                     p.conn_off = off;
                     off += p.len;
@@ -372,16 +383,16 @@ impl Rel {
             .ok_or_else(|| StoreError::Invariant("快照槽台为空".into()))?;
         // **诊断面**(2026-10-28):同键重复落宿主 = 宿主副本留尸(幽灵),
         // 会把 put 变成不变量违反 ⇒ 直接 500。这里先响亮报出世面,再照常拒。
-        if self.snap_host.get(key).is_some() {
+        if self.snapshot.host.get(key).is_some() {
             owl_shared::log_warn!(
                 "snap-trace",
                 "下沉落宿主撞幽灵 {key:?}:宿主已有该键(状态账={:?},重复落地累计={}) ⇒ 拒落",
-                self.state.locate(key),
-                self.snap_host.duplicate_landings()
+                self.snapshot.state.locate(key),
+                self.snapshot.host.duplicate_landings()
             );
         }
-        self.snap_host.put(key, buf)?;
-        self.state.set_tier(key, Tier::Host)?;
+        self.snapshot.host.put(key, buf)?;
+        self.snapshot.state.set_tier(key, Tier::Host)?;
         owl_shared::log_debug!("snap-trace", "offload→Host {key:?}");
         Ok(())
     }
@@ -398,26 +409,7 @@ impl Rel {
     /// - `new` 已在账 ⇒ `false`(不许覆盖);
     /// - 宿主层账与驻留表不平(账说在宿主、表里没有)⇒ `false`(不许猜)。
     pub fn rekey_snap(&mut self, old: SnapKey, new: SnapKey) -> bool {
-        if self.state.locate(new).is_some() {
-            return false;
-        }
-        let r = match self.state.locate(old) {
-            Some(Tier::Gpu) => self.state.rekey_snap(old, new),
-            Some(Tier::Host) => {
-                if self.snap_host.rekey(old, new).is_err() {
-                    return false;
-                }
-                // 前置已查 new 不在账 ⇒ 这里失败只可能是并发错账(单线程不会)
-                self.state.rekey_snap(old, new)
-            }
-            Some(Tier::Disk) | None => false,
-        };
-        owl_shared::log_debug!(
-            "snap-trace",
-            "rekey {old:?} → {new:?} tier={:?} ok={r}",
-            self.state.locate(new).or_else(|| self.state.locate(old))
-        );
-        r
+        self.snapshot.rekey_snap(old, new)
     }
 
     /// **盘层快照重挂:计划**(`(旧路径, 新路径)`;真 I/O 归 engine 阻塞池)。
@@ -426,23 +418,29 @@ impl Rel {
         old: SnapKey,
         new: SnapKey,
     ) -> StoreResult<(std::path::PathBuf, std::path::PathBuf)> {
-        if self.state.locate(new).is_some() {
-            return Err(StoreError::Invariant(format!("盘层重挂:{new:?} 已在账")));
+        if self.snapshot.state.locate(new).is_some() {
+            return Err(crate::error::StoreError::Invariant(format!(
+                "盘层重挂:{new:?} 已在账"
+            )));
         }
-        let Some(d) = self.snap_disk.as_ref() else {
-            return Err(StoreError::Unknown("盘层重挂:未接盘层".into()));
+        let Some(d) = self.disk.snap.as_ref() else {
+            return Err(crate::error::StoreError::Unknown(
+                "盘层重挂:未接盘层".into(),
+            ));
         };
         d.plan_rekey(old, new)
     }
 
     /// **盘层快照重挂:落账**(rename 成功后):盘账 + 状态账一起换键。
     pub fn commit_rekey_snap_disk(&mut self, old: SnapKey, new: SnapKey) -> StoreResult<()> {
-        let Some(d) = self.snap_disk.as_mut() else {
-            return Err(StoreError::Unknown("盘层重挂落账:未接盘层".into()));
+        let Some(d) = self.disk.snap.as_mut() else {
+            return Err(crate::error::StoreError::Unknown(
+                "盘层重挂落账:未接盘层".into(),
+            ));
         };
         d.commit_rekey(old, new)?;
-        if !self.state.rekey_snap(old, new) {
-            return Err(StoreError::Invariant(format!(
+        if !self.snapshot.state.rekey_snap(old, new) {
+            return Err(crate::error::StoreError::Invariant(format!(
                 "盘层重挂落账:状态账拒了 {old:?} → {new:?}(账不平)"
             )));
         }
@@ -454,7 +452,8 @@ impl Rel {
     /// 删除后整条旧链都不可达 —— 盘上那份"旧边界的 GDN 态"同样成了孤儿,
     /// 不丢就会把盘预算永远压在死身份上。
     pub fn plan_drop_snap_disk(&self, key: SnapKey) -> Option<std::path::PathBuf> {
-        self.snap_disk
+        self.disk
+            .snap
             .as_ref()?
             .path_of(key)
             .map(|p| p.to_path_buf())
@@ -462,10 +461,10 @@ impl Rel {
 
     /// **盘层快照定向丢弃:落账**(文件删掉或本来就不在)。
     pub fn commit_drop_snap_disk(&mut self, key: SnapKey) -> StoreResult<()> {
-        if let Some(d) = self.snap_disk.as_mut() {
+        if let Some(d) = self.disk.snap.as_mut() {
             d.commit_evict(&[key]);
         }
-        self.state.drop_snap(key).map(|_| ())
+        self.snapshot.state.drop_snap(key).map(|_| ())
     }
 
     /// **快照下沉回滚**(搬运失败):宿主缓冲随失败的 connector 释放,层不动。
@@ -480,13 +479,13 @@ impl Rel {
         owl_shared::log_debug!(
             "snap-trace",
             "onload←Host {key:?} slot={slot} 宿主在场={}",
-            self.snap_host.get(key).is_some()
+            self.snapshot.host.get(key).is_some()
         );
-        let buf = self.snap_host.take(key)?;
+        let buf = self.snapshot.host.take(key)?;
         let all = (0..self.world.max(1))
             .map(|plane| {
                 let mut pieces = self.snap_pieces(slot, plane)?;
-                let mut off = plane * self.snap_bytes;
+                let mut off = plane * self.snapshot.bytes;
                 for p in &mut pieces {
                     p.conn_off = off;
                     off += p.len;
@@ -499,8 +498,8 @@ impl Rel {
 
     /// **快照回灌记账**(搬运成功后):缓冲回池 + 层回设备。
     pub fn commit_snap_onload(&mut self, key: SnapKey, table: SlotTable) -> StoreResult<()> {
-        self.snap_host.recycle_many(table.into_slots());
-        self.state.set_tier(key, Tier::Gpu)?;
+        self.snapshot.host.recycle_many(table.into_slots());
+        self.snapshot.state.set_tier(key, Tier::Gpu)?;
         Ok(())
     }
 
@@ -509,9 +508,9 @@ impl Rel {
     /// - 盘上没有 ⇒ 内容确实丢了，条目一并删（不留假账；与 KV 腿
     ///   `abort_offload` 同律）。
     pub fn abort_snap_onload(&mut self, key: SnapKey) {
-        let disk_has = self.snap_disk.as_ref().is_some_and(|d| d.contains(key));
+        let disk_has = self.disk.snap.as_ref().is_some_and(|d| d.contains(key));
         if disk_has {
-            if let Err(e) = self.state.set_tier(key, Tier::Disk) {
+            if let Err(e) = self.snapshot.state.set_tier(key, Tier::Disk) {
                 owl_shared::log_warn!(
                     "store",
                     "回灌回滚:盘副本仍在但层账无法退回 Disk({key:?}):{e}"
@@ -519,7 +518,7 @@ impl Rel {
             }
             return;
         }
-        let _ = self.state.drop_snap(key);
+        let _ = self.snapshot.state.drop_snap(key);
     }
 
     /// **整体丢弃一条快照资产**(准入替换路径;2026-11-12)。
@@ -530,23 +529,25 @@ impl Rel {
     /// 不在账 = 响亮拒(账/槽不平不允许静默)。
     pub fn drop_snap_asset(&mut self, key: SnapKey) -> StoreResult<SnapAssetDrop> {
         let tier = self
+            .snapshot
             .state
             .locate(key)
-            .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
-        if self.snap_host.get(key).is_some() {
-            self.snap_host.evict(key)?;
+            .ok_or_else(|| crate::error::StoreError::Unknown(format!("快照 {key:?}")))?;
+        if self.snapshot.host.get(key).is_some() {
+            self.snapshot.host.evict(key)?;
         }
         let disk_path = self
-            .snap_disk
+            .disk
+            .snap
             .as_ref()
             .filter(|d| d.contains(key))
             .and_then(|d| d.path_of(key).map(|p| p.to_path_buf()));
-        if let Some(d) = self.snap_disk.as_mut() {
+        if let Some(d) = self.disk.snap.as_mut() {
             if d.contains(key) {
                 d.commit_evict(&[key]);
             }
         }
-        let bytes = self.state.drop_snap(key)?;
+        let bytes = self.snapshot.state.drop_snap(key)?;
         owl_shared::log_debug!(
             "snap-trace",
             "drop-asset {key:?} tier={tier:?} bytes={bytes} disk={}",
@@ -561,8 +562,8 @@ impl Rel {
 
     /// 丢弃一条快照的宿主副本(内容整体淘汰时;不在宿主 = 幂等)。
     pub fn drop_snap_host(&mut self, key: SnapKey) -> StoreResult<usize> {
-        let had = self.snap_host.get(key).is_some();
-        let r = match self.snap_host.evict(key) {
+        let had = self.snapshot.host.get(key).is_some();
+        let r = match self.snapshot.host.evict(key) {
             Ok(n) => Ok(n),
             Err(StoreError::Unknown(_)) => Ok(0),
             Err(e) => Err(e),
@@ -572,7 +573,7 @@ impl Rel {
     }
     /// 借一条 GDN 行（turn 生命周期）。
     pub fn borrow_row(&mut self, owner: crate::tier::Owner) -> StoreResult<usize> {
-        self.state.borrow_row(owner)
+        self.snapshot.state.borrow_row(owner)
     }
     /// **状态腿的出序(判据唯一的一面;§30.6-②)** —— "设备层快照谁该先走"。
     ///
@@ -583,12 +584,13 @@ impl Rel {
     /// `protect` = 点名保住的快照键(绝不入序)。
     pub fn snap_victim_order(&self, protect: &[SnapKey]) -> Vec<SnapKey> {
         let cands: Vec<EvictCandidate> = self
+            .snapshot
             .state
             .evict_candidates(protect)
             .into_iter()
             .filter(|c| c.tier == Tier::Gpu)
             .collect();
-        crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.state)
+        crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.snapshot.state)
             .into_iter()
             .filter_map(|c| c.snap)
             .collect()
@@ -602,34 +604,34 @@ impl Rel {
             return Err(StoreError::Invariant("状态腿布局单块字节为 0".into()));
         }
         // 宿主层的块粒度 = 一条快照 × world 平面(建 host 时未知,故此处重建:预算不变)
-        let budget = self.snap_host.budget_bytes();
-        self.snap_host = match self.snap_host.shared_budget().cloned() {
+        let budget = self.snapshot.host.budget_bytes();
+        self.snapshot.host = match self.snapshot.host.shared_budget().cloned() {
             Some(shared) => HostTier::new_shared(bytes.saturating_mul(self.world), shared)?,
             None => HostTier::new(bytes.saturating_mul(self.world), budget)?,
         };
         let epoch = layout.epoch;
-        self.snap_layout = Some(layout);
-        self.snap_bytes = bytes;
+        self.snapshot.layout = Some(layout);
+        self.snapshot.bytes = bytes;
         Ok(epoch)
     }
 
     /// **注册 peer 快照布局**(TP;`world > 1` 必调;两 rank 的快照槽同形)。
     pub fn attach_snap_layout_peer(&mut self, layout: crate::leg::PoolLayout) -> StoreResult<u64> {
         let got = layout.slot_bytes();
-        if got != self.snap_bytes {
+        if got != self.snapshot.bytes {
             return Err(StoreError::Invariant(format!(
                 "peer 快照布局单块字节不符:布局 {got} ≠ 本 rank {}",
-                self.snap_bytes
+                self.snapshot.bytes
             )));
         }
         let epoch = layout.epoch;
-        self.snap_layout_peer = Some(layout);
+        self.snapshot.layout_peer = Some(layout);
         Ok(epoch)
     }
 
     /// 一条快照的字节(布局未注册 = 0)。
     pub fn snap_bytes(&self) -> usize {
-        self.snap_bytes
+        self.snapshot.bytes
     }
 
     /// **快照新拍进入设备层的落账口**(单源;引擎在 `capture` 后只调这一个)。
@@ -653,25 +655,25 @@ impl Rel {
         &mut self,
         key: SnapKey,
         bytes: usize,
-        durability: crate::state::SnapDurability,
+        durability: SnapDurability,
         session: u64,
         depth: usize,
         role: crate::state::SnapRole,
     ) -> StoreResult<(usize, Option<std::path::PathBuf>)> {
         let mut ghosts = 0usize;
-        if self.snap_host.get(key).is_some() {
-            self.snap_host.evict(key)?;
+        if self.snapshot.host.get(key).is_some() {
+            self.snapshot.host.evict(key)?;
             ghosts += 1;
         }
         let mut disk_ghost = None;
-        if let Some(d) = self.snap_disk.as_mut() {
+        if let Some(d) = self.disk.snap.as_mut() {
             if d.contains(key) {
                 disk_ghost = d.path_of(key).map(|p| p.to_path_buf());
                 d.commit_evict(&[key]);
                 ghosts += 1;
             }
         }
-        self.state.register_snap_owned_role(
+        self.snapshot.state.register_snap_owned_role(
             key,
             bytes,
             Tier::Gpu,
@@ -701,14 +703,14 @@ impl Rel {
         policy: crate::state::SnapAdmitPolicy,
         protect: &[SnapKey],
     ) -> crate::state::SnapAdmit {
-        self.state
+        self.snapshot
             .admit_snap(session, key, durability, policy, protect)
     }
 
     /// **只重分类快照条目的角色**(不搬内容)。
     /// 返回 `false` = 键已不在账(正常逐出)。
     pub fn reclassify_snap(&mut self, key: SnapKey, role: crate::state::SnapRole) -> bool {
-        self.state.reclassify_snap(key, role)
+        self.snapshot.reclassify_snap(key, role)
     }
 
     /// **状态账里某会话最深的持久快照**（边界块号 → token offset）。
@@ -717,57 +719,59 @@ impl Rel {
     /// History 锚点，否则 B 一进场就会把 A 的 KV + 快照整对删掉。
     pub fn session_persistent_snap_at(&self, session: u64) -> Option<(usize, SnapKey)> {
         let page = self.leg.block_tokens().max(1);
-        self.state
+        self.snapshot
+            .state
             .session_persistent_snap_at(session)
             .map(|(depth, key)| (depth.saturating_mul(page), key))
     }
 
     /// **会话关闭:释放该会话的快照归属**(不丢内容;2026-11-12 二刀)。
     pub fn detach_session_snaps(&mut self, session: u64) -> usize {
-        self.state.detach_session(session)
+        self.snapshot.detach_session_snaps(session)
     }
 
     /// 状态腿宿主层预算(字节;0 = 关层)。
     pub fn snap_host_budget(&self) -> usize {
-        self.snap_host.budget_bytes()
+        self.snapshot.snap_host_budget()
     }
 
     /// 状态腿宿主层驻留字节。
     pub fn snap_host_used(&self) -> usize {
-        self.snap_host.used_bytes()
+        self.snapshot.snap_host_used()
     }
 
     /// 状态腿宿主块**大页提示未生效的块数**（0 = 全生效）。
     /// >0 不是错误：只是冷写回到 4 KiB 缺页速度（159 MiB 约 80ms vs 12ms）——
     /// > 引擎在下沉点打点上报（不许静默）。
     pub fn snap_host_hint_failures(&self) -> usize {
-        self.snap_host.hint_failures()
+        self.snapshot.snap_host_hint_failures()
     }
 
     /// 状态腿宿主层**累计逐出的字节**(政策面:宿主满时逐最冷条目)。
     /// 引擎在下沉点读差分上报(store 不引日志依赖)。
     pub fn snap_host_evicted_bytes(&self) -> u64 {
-        self.snap_host.evicted_bytes()
+        self.snapshot.snap_host_evicted_bytes()
     }
 
     /// 状态腿宿主层**还能装几条快照**。
     pub fn snap_host_free_slots(&self) -> usize {
-        self.snap_host.free_slots()
+        self.snapshot.snap_host_free_slots()
     }
 
     /// 状态腿宿主层**已预热的空转块数**（不含预算余量）。
     pub fn snap_host_free_buffers(&self) -> usize {
-        self.snap_host.free_buffers()
+        self.snapshot.snap_host_free_buffers()
     }
 
     /// **预热状态腿宿主块**（boot/idle 调；返回本次新建块数）。
     pub fn prewarm_snap_host(&mut self, target: usize) -> StoreResult<usize> {
-        self.snap_host.prewarm(target)
+        self.snapshot.prewarm_snap_host(target)
     }
 
     /// 状态腿宿主层总槽数(= 预算 / 单条快照字节;0 = 关层)。
     pub fn snap_host_total_slots(&self) -> usize {
-        self.snap_host
+        self.snapshot
+            .host
             .budget_bytes()
             .checked_div(self.snap_file_bytes().max(1))
             .unwrap_or(0)
@@ -781,6 +785,6 @@ impl Rel {
     /// - 宿主层一块(`attach_snap_layout` 按 `bytes × world` 建);
     /// - `StateStore` 记的 `snap_bytes(key)` = 全平面。 单 rank 的 `snap_bytes` 只用于**平面内**偏移(swap piece 的 stride)。
     pub fn snap_file_bytes(&self) -> usize {
-        self.snap_bytes.saturating_mul(self.world)
+        self.snapshot.bytes.saturating_mul(self.world)
     }
 }

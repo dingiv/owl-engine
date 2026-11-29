@@ -813,3 +813,680 @@ python3 apps/server/tests/aba_prefix_probe.py --prompt-words 140000  # 242K A3 H
 - `store_state_slot` 的 TTFT 保护仍可直接丢设备快照（预填首 token 预算紧且无
   预热宿主块时）；这是显式取舍，不是静默旁路。
 - 盘池跨腿未做最近会话 tail/persistent 快照点名保护。
+
+---
+
+## 12. 2026-11-28 结构修复：请求作用域保护 + 可执行 EvictThen
+
+> 本文 §11.4 的 `latest_block_hashes` 全链保护已被本节替换；183K 自锁现场
+> 见同日 `server` 日志与 `crates/engine/src/tests.rs` 两条 stale-prefix 门。
+
+### 12.1 病根（不是某个候选函数）
+
+现场账：
+
+```text
+session history     183005 tok / 5718 KV blocks
+admission cache     2.96 GiB（refs==1，全部算“可驱逐”）
+session_held        0
+plan short          2247 页
+latest_block_hashes 保护该会话整条 5718 块链
+evict_cold_sessions 把 queued session 当 busy 排除
+=> 字节账说能腾，plan_need 实际 0 票，准入每拍重试
+```
+
+三个不变量同时失守：
+
+1. **容量账 ≠ 执行候选**：`evictable_bytes` 是 `refs==1` 的字节账，
+   `plan_need` 还要过保护面/链完整性/宿主余位；两者不是同一集合。
+2. **保护面没有请求作用域**：`latest_block_hashes()` 保护“最近会话整链”，
+   单会话时正好把申请者自己的 stale tail 钉死。
+3. **无进展不留终局**：`EvictThen` 的 `deny` 被 `pool_housekeeping` 吞成
+   `Ok(Applied::default())`，准入看到“没搬”却继续下一拍。
+
+### 12.2 新契约
+
+#### A. `plan_admission` 接受 `&Protected`
+
+`Rel::plan_admission` / `SessionBank::plan_admission` 多一个 `protect` 参数。
+`EvictThen` 不再只看 `evictable_bytes()`：`executable_evict_then()` 用**同一份**
+`Protected` 跑一次 `plan_need`；`deny != None` 或回收单为空 ⇒ 直接
+`Reject`/`Queue`，绝不输出一个搬不动的 `EvictThen`。
+
+#### B. 保护面 = 请求作用域
+
+`RunningEngine::admission_protect(turn)`：
+
+- 活跃 turn 的会话链；
+- **本次 queued turn 实际 `match_prefix_tagged` 命中的前缀**（不是 `cached`
+  估值，也不是整条历史）；
+- 显式快照锚点。
+
+`pool_housekeeping` 不再使用 `latest_block_hashes()` 的整条最近会话链。
+排队请求的旧链尾部 = stale tail，允许被本次请求回收。
+
+`StoreHook::capacity_scoped(need, protect)` 把 dry-run 的同一份保护面交给
+执行臂；`pool_housekeeping_scoped` 不再重算成另一份。
+
+#### C. 无活跃 turn 不留队
+
+单线程引擎里，能释放容量的未来事件只有 active turn 结束。`active.is_empty()`
+时 `Queue`/`EvictThen` 的下一拍与这一拍账相同 ⇒ `plan_admission_start` 直接
+`Reject(no_memory)`，不再等客户端超时。
+
+### 12.3 门
+
+```text
+cargo test -p owl-store --lib evict_then_is_rejected_when_all_candidates_are_protected
+cargo test -p owl-engine --lib admission_evicts_same_session_stale_prefix \
+  -- --test-threads=1
+OWL_CPU_MOCK=1 cargo test -p owl-engine --test store_admission_gate -- --test-threads=1
+cargo test -p owl-engine --lib -- --test-threads=1   # 268/268
+```
+
+### 12.4 剩余
+
+- `cached` 仍是提交时估值；`reserved_slots` 以它为准，若估值偏大仍可能
+  在 `ensure_start_chain` 撞真实缺口（不是本次自锁；后续应把 `ReuseFace`
+  的 matched blocks 作为准入预算真源）。
+- `latest_tail_snap` / `latest_persistent_snap` 仍用于快照保护；KV 面已不再
+  使用全链保护。
+
+---
+
+## 13. 2026-11-28 TTFT 收口：gapped 链跨 turn 复用 + Idle pin
+
+### 13.1 现场
+
+200K 会话、`cached≈198K` 的 GUI agent 请求：
+
+```text
+ttft      ≈ 8.4–9.4s
+prefill   ≈ 2.8–4.1s
+gap       ≈ 5.5s（started_ms 之前）
+```
+
+`/debug/vram` 同时出现：
+
+```text
+faces.grants: load 6392 slots + temp 6392
+kvmem: matched=3316 m_raw=3265
+```
+
+即：大量时间花在**首 token 前的前缀加载**，不是 prefill 计算。
+
+### 13.2 根因
+
+图像滑窗走 `leave-gap` 后：
+
+- `s.local_chain = true`，块表/身份是 gapped 链；
+- `release_turn_table` 在 turn 末释放 `block_table` 并 `chain.reset()`；
+- 下一轮 `session_local_hit()` 要求 `block_table` 非空 ⇒ 返回 None；
+- 退回共享树时命中面只到删点（`matched=3316`，约 104K token）；
+- 后缀 116K 每轮重新 prefill，同时把命中面当成 host/disk 回灌。
+
+旧代码的 `latest_block_hashes` 全链 pin 掩盖了其中一部分，但它是准入
+自锁的根因（§12），不能直接恢复。
+
+### 13.3 修复
+
+1. **gapped 链从 hashes 重建**（`sched/scheduler.rs::plan_prefix_reuse`）：
+   `block_table` 已释放时，用保留的 `s.block_hashes` + store 层账
+   (`carrier_of`) 重建 `ChainHit`；位置/图像指纹仍逐块复核。
+   实测：`session-local 从 hashes 重建 blocks=6899`，
+   `cached=220000`，`setup prep=3.4ms`。
+2. **Idle-only 最近会话 pin**（`running.rs::pool_housekeeping_scoped`）：
+   `NeedWhy::Idle` 用最近会话整链 pin，避免空转整理把刚用完的 200K 前缀
+   下沉/搬盘；**准入路径仍用 `admission_protect(turn)` 的实际复用前缀**，
+   不使用全链 pin，零复用自锁不会回归。
+3. **FI 哑输出每次现分配**（`engine.rs::fi_plan_out_on` /
+   `launch_fi_plan_sync`）：按 face 指针缓存会在图重捕后复用旧账本块，
+   触发 `flashinfer_fi_plan_sync: 槽 0 的块不在本账本`；改为每次 alloc +
+   launch 后 free，同 COMPUTE 流保序。§14 已删除缓存字段本身。
+4. **终态 usage.cached 精确覆盖**（`apps/server/src/service/chat.rs`）：
+   gapped/leave-gap 轮 `Accepted` 估值常为 0；Completed 时直接用
+   `TurnStats.cached_tokens` 覆盖（不是只取 max），客户端不再把 220K
+   命中的 TTFT 误报成 cached=0。
+5. 新增 info 级分解：
+   ```text
+   [ttft] turn N setup: prep=... ensure=...
+   [ttft] turn N end: tail=... total_setup_release=...
+   ```
+
+### 13.4 验证
+
+- `cargo test -p owl-engine --lib -- --test-threads=1` 268/268
+- `cargo test -p owl-store --lib` 221/221
+- `OWL_CPU_MOCK=1 ... store_admission_gate` 7/7
+- 真机 220K（干净盘池冷预热后）：
+
+  ```text
+  turn 5: ttft=801ms  prefill=249ms/7tok  cache=220768/220775 (100.0%)
+          setup prep=3.65ms ensure=53µs  matched=6899
+  turn 6: ttft=403ms  prefill=191ms/7tok  cache=220768/220775 (100.0%)
+          setup prep=3.71ms ensure=52µs  matched=6899
+  ```
+
+  不再出现 `回灌 6899 块 / 3.57GiB`、`matched=3316`、`fi.plan.sync` 500。
+
+操作备注：旧 `.local/owl-disk-pool-3080.int8-v2-token-major` 存在跨重启
+宿主/盘副本缺失（`宿主副本缺失`、`不在宿主层`），已备份为
+`.bak-20261128-ttft`，服务从干净盘池启动。
+
+---
+
+## 14. 2026-11-28 N4 源侧归还：短轮 / 图捕获 / peer 竞技场
+
+### 14.1 现场
+
+短轮（`max_tokens=1`）或 DFlash2 spec 轮收尾，N4 每轮仍点名：
+
+```text
+turn 2: marlin_gemm_w4a16_bf16 ×10 / 819200B
+        owl_dflash_select_bf16 ×1 / 7196B
+turn 4: owl_image_scatter_f16 ×1 / 27033600B
+        vlm.merged.peer ×1 / 27033600B
+```
+
+这些块都能被 `n4_force_release` 结清，但来源方没有主动归还；其中
+`marlin`/`select` 是 **peer rank 的 scoped 竞技场**被 `r1?` 丢弃，
+`vlm` 是 `VlmPrepared` 没有 Drop 的 turn 域根块，`concat` 是延迟 encode
+根块在短轮跨过了下一次 `pump`。
+
+### 14.2 修复
+
+1. **捕获窗归属 = System**（`handle.rs::birth_owner`）：
+   懒捕获发生在 turn 内时，窗内块仍沿用 `Turn(t)`，N4 会把图输出当临时块
+   并强制释放；窗内块 = `Graph` 类 = `System` 归属，生命周期归
+   `graph_destroy`。
+2. **DFlash2 tap 根块**：
+   - 正常 turn 终局在 N4 前 `drain_pending_dflash_all()`（补 encode，
+     保住跨 turn 草稿 KV）；
+   - 中断路径 `discard_pending_dflash_all()`；
+   - `propose` 的 `seed_hidden` 只给 MTP（DFlash2 不消费），DFlash2 的
+     `[1, hidden]` 末行窄块当场 free。
+3. **peer scoped 竞技场**（`exec/draft.rs`）：
+   `join2` 的 peer 结果 `(root, arena)` 不再只 `r1?` 丢弃；当场 free
+   peer root + arena，主 rank 的 `(root, arena)` 仍按原路释放。
+4. **VLM merged**（`exec/turn_end.rs`）：
+   `VlmPrepared` 无 Drop，turn 终局逐 rank free `merged` 根 + 竞技场；
+   必须在 `store_hook(TurnEnd)` 之前，避免 N4 先看到。
+5. **全图族 eager 输出**（`graph_fleet.rs::release_eager_outputs`）：
+   turn 收尾从只交还 `session` 扩到 verify/fold/propose/batch/dflash/
+   dflash_select；捕获图 no-op。
+6. `fi_plan_out` 的 `HashMap` 字段删除（现已每次 alloc + free，不再缓存）。
+7. `usage.cached` 在 Completed 用 `TurnStats.cached_tokens` **精确覆盖**
+   （不是只取 max）。
+
+### 14.3 验证
+
+```text
+cargo test -p owl-engine --lib -- --test-threads=1   268/268
+cargo test -p owl-store --lib                        221/221
+OWL_CPU_MOCK=1 ... store_admission_gate               7/7
+cargo test -p owl-store --test snap_leg               5/5
+```
+
+真机（8135，3080 TP2）：
+
+```text
+短 54 tok / max1        → 无 N4
+短 56 tok / max16 spec  → 无 N4；spec rounds=12
+1 图 944 tok / max1     → 无 N4；vlm-cost direct copy
+220K 冷启动             → 164.5s（一次性），N4 2 块 VLM 旧代码
+220K warm follow-up     → 1.33s wall；ttft=295ms；cached=220768/220775
+```
+
+剩余：
+
+- 冷 220K 首次 prefill 仍 ~164s；warm TTFT 已 295ms；
+- 盘池有数千块“孤儿内容”告警（保留，配额由 LRU 回收）；
+- Store 访问器收口（380 处 `bank.*`）仍未完成。
+
+### 14.4 诊断口径澄清
+
+无请求的新进程 `/debug/vram` 即出现：
+
+```text
+handle.open_window_blocks = 605
+handle.window_unclosed = 0
+```
+
+`open_window_blocks` 的实现是 **捕获窗 id + `Ctx.graphs` 待销毁归还 id** 之和，
+不是“未关闭窗”计数。`graph_begin/end` 逐笔配对（boot 日志实测 depth 0），
+605 = 两 rank 图租约的一部分（`graph_destroy` 时统一补 free）。之前把它误读为
+window 残留；已补注释，不是泄漏。
+
+### 14.5 手工门（2026-11-28 晚）
+
+#### ABA 80k words（可容纳两会话）
+
+```text
+A1: prompt=138507 cached=32     wall=84.13s
+A2: prompt=138529 cached=138496 wall=1.28s
+B1: prompt=138534 cached=32     wall=84.83s
+A3: prompt=138549 cached=138496 wall=0.53s
+A3 HIT (cached=138496/138549, 门限=69274)
+```
+
+#### 前缀复用 / 追问门
+
+`prefix_reuse_probe.py --spec auto`：
+
+```text
+T1 prompt=88 cached=32
+T2 prompt=287 cached=224
+T3 prompt=287 cached=224
+T4 prompt=1737 cached=32
+T5 prompt=1737 cached=1728
+G4 全绿（spec-on/content 级）
+```
+
+#### ABA 242k words（单槽容量压力）：已过
+
+干净盘池后先做 A1/A2，B 准入时实现 **idle 前缀下沉**：
+
+```text
+[store] 准入兜底:idle 前缀下沉 session=0x6323... 腾 7571 页（free 2647→10218）
+```
+
+官方探针：
+
+```text
+A1: prompt=242280 cached=242272 wall=0.35s   # 盘上前缀已命中
+A2: prompt=242302 cached=242272 wall=0.31s
+B1: prompt=242368 cached=77856  wall=146.80s
+A3: prompt=242322 cached=242272 wall=2.46s
+A3 HIT (cached=242272/242322, 门限=121161)
+elapsed=150.08s
+```
+
+实现：
+
+1. `evict_cold_sessions_for_admission` 先选 idle LRU 会话，走
+   `offload_idle_session_prefix`：用 `s.block_hashes` +
+   `plan_kv_offload_blocks` 把设备块搬到宿主，保留 session/block_hashes/
+   GDN 快照；失败才退回旧淘汰臂。
+2. `plan_prefix_reuse` 的 session-local 从 hashes 重建时，**Host 不再 break**：
+   设备块给真槽，Host 给 `None`，由既有 `pending_loads` 回灌。
+   Disk 仍不承诺（旧盘池副本可能缺失）。
+
+这样 B 能跑，A3 从宿主回灌，cached 242272。
+
+盘池当前已从干净状态重建盘池当前已从干净状态重建；旧 21G 盘池备份在
+`.local/owl-disk-pool-3080.int8-v2-token-major.bak-20261128-manual`。
+
+
+### 14.6 三级缓存回归：盘命中已实测
+
+同一盘池、唯一 51,764-token prompt：
+
+```text
+冷（盘无该前缀）: wall=25.89s cached=32
+重启后同 prompt:  wall=1.29s  cached=51744/51764 (100%)
+```
+
+回灌分相：
+
+```text
+回灌 1617 块 / 837 MiB
+盘→宿主 86 ms (10.24 GB/s)
+plan 1 ms
+宿主→设备 796 ms (1.10 GB/s)
+合计 882 ms
+```
+
+因此默认路径 = **GPU → Host → Disk，三级都未命中才 prefill**。
+`164.5s / 220K` 发生在“盘池被移走后的空盘池”条件，不是默认持久缓存行为。
+
+
+---
+
+## 15. Store 边界收口 + 盘池治理（2026-11-28）
+
+### 15.1 Store 访问器
+
+删除：
+
+```text
+sessions() / sessions_mut() / leg_mtp() / leg_mtp_mut() / rel()
+```
+
+engine 生产与测试全部改走 `Store::*` 语义方法；读写账、
+快照、索引、准入 Grant、磁盘计划都在 Store 门面内。
+
+`rel()` / `rel_mut()` 均已删除。`disk_runtime` 的 fill/spill 改为
+`&mut Store`，文件 I/O 仍在 engine 的 `disk_io`；Store 只做
+plan/commit，不持有文件句柄、不做文件 I/O。
+
+### 15.2 孤儿回收
+
+boot 索引重建后：
+
+- 盘用 ≤ 预算：孤儿保留 + INFO；
+- 盘用 > 预算：按 mtime 从最老回收直到 ≤ 90% 预算。
+
+实测一次回收 `5835 块 / 6040 MiB`，盘用从 26519 → 20479 MiB。
+
+### 15.3 宿主副本缺失
+
+`note_host_drop_missing` 不再每批 WARN：
+
+- 普通批次 INFO，计数保留在 `/debug/vram.host_drop_missing`；
+- 累计跨 1024 的整数倍才 WARN；
+- Idle 拍先 `reconcile_host_presence`，清掉无 Host/Disk 内容的幽灵条目。
+
+### 15.4 验证
+
+```text
+cargo test -p owl-engine --lib -- --test-threads=1   269/269 PASS
+cargo test -p owl-store --lib                        221/221 PASS
+```
+
+### 15.5 Store clean code 第四刀（2026-11-29）
+
+删除 engine/store 之间的三把原始 split-borrow 后门：
+
+```text
+Store::with_session_rel
+Store::with_session_rel_mtp
+Store::with_session_mtp
+```
+
+改为三个语义口：
+
+```text
+Store::session_prefix_hit(...) -> SessionPrefixHit
+Store::commit_session_prefix(...)
+Store::commit_image_gap(ImageGapCommit)
+```
+
+- `session_prefix_hit` 只读：内容树命中 + session-local 命中 + gapped
+  position/tag 逐块截断；不再把 `&mut Rel` / `&mut BlockLeg` 借给 engine。
+- `commit_session_prefix` 在 Store 内完成驻留块 incref、旧 target/MTP 表
+  释放、`reopen_chain` 与新表/哈希/链尾写入。
+- `commit_image_gap` 收走 leave-gap 删除后的会话重写；engine 只算
+  `ImageGapCommit` 的值。
+- `AgentSession::local_chain_hit` 下沉（原 engine 私有 helper），
+  image leave-gap 与 prefix reuse 共用同一份 session-local 判据。
+- MTP 链从 `leg_mtp + mtp_ring` 收为 `MtpStore`（`ring()` /
+  `ensure_for_len()` / `release_table()` / `free_slots()`）。
+- `Store::admission_mut()` 删除，测试旧路径改走
+  `register_active_turn()`；`reopen_session_chain()` 删除。
+
+回归：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+OWL_CPU_MOCK=1 cargo test -p owl-engine --test store_admission_gate  7/7 PASS
+cargo test -p owl-store --test snap_leg                5/5 PASS
+cargo test -p owl-engine --lib prefix                  15/15 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 见 `/tmp/owl-8135-store-clean.pid`）：
+
+```text
+health 200（13s 就绪）
+同 prompt 两轮：cached 32 → 736/742
+```
+
+下一步（未开工）：`Store` 仍是大门面。按域拆 `sessions / snapshot /
+kv / disk / admission`，让 engine 直接持有 `store.snapshot.*` /
+`store.kv.*`，而不是继续在 `Store` 上追加 1:1 转发方法。
+
+### 15.6 Store→Engine 记账 API 收口（2026-11-29）
+
+原则：**engine 不再持有 `&mut AgentSession`，也不再直接改任何账字段。**
+Store 是会话账/块表/链游标/快照布局的唯一写入口。
+
+删除的 engine 可达口：
+
+```text
+Store::session_mut
+Store::session_mut_opt
+Store::release_table
+Store::release_mtp_table
+Store::set_mtp_table
+Store::release_turn_grants
+Store::return_state_row
+Store::drop_snap_host
+Store::drop_snap_account
+Store::mtp_ring
+```
+
+替换成语义口：
+
+```text
+patch_block_slots              stage-in / offload 回滚
+commit_block_table_prefix      coverage 视图 sink/in
+truncate_session_tail          prune_branch + truncate_prefix 一次落账
+commit_mtp_table               替换 MTP 表（先还旧表）
+release_session_chains         失败回滚/重建的双链归还
+advance_session_chain          chain 游标 + block_hashes 同屋推进
+commit_turn_ledger             turn 收口 tokens/位置/图像/快照布局
+commit_written_prefix          Abort 已写前缀落账
+commit_session_positions       位置账（压实/测试）
+```
+
+生命周期收口：
+
+- `Store::finish_turn` 现在是 Grant + admission + GDN 行的**唯一**归还口；
+  `store_release` 不再提前 `release_turn_grants` / `return_state_row`；
+- 快照整体丢弃统一走 `drop_snap_asset`（宿主 + 盘 + 状态账 + 盘路径回执），
+  不再 `drop_snap_host + drop_snap_account` 两步各改一半；
+- MTP 表替换统一走 `commit_mtp_table`，旧表先释放，失败恢复旧表；
+- 尾删统一走 `truncate_session_tail`，只按树实际丢掉的块截会话账，
+  杜绝“树没丢、账先截”。
+
+验收：
+
+```text
+rg "session_mut" crates/engine/src          -> 0
+rg "release_table|release_mtp_table" engine -> 0
+rg "drop_snap_host|drop_snap_account" engine -> 0
+cargo test -p owl-store --lib                221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1 269/269 PASS
+OWL_CPU_MOCK=1 ... store_admission_gate      7/7 PASS
+cargo test -p owl-store --test snap_leg      5/5 PASS
+cargo test -p owl-engine --lib prefix        15/15 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 71488，日志
+`/tmp/owl-8135-api-closed2.log`）：
+
+```text
+health 200（13s 就绪）
+同 prompt 两轮：cached=736/742
+```
+
+剩余收口（未开工）：`Store` 仍是 1:1 转发大门面；下一步按
+`sessions / snapshot / kv / disk / admission` 拆子结构，并让
+`disk_runtime` 依赖 `DiskLedger` 而不是整个 `&mut Store`。
+
+### 15.7 Store 文件拆分（2026-11-29）
+
+行为不变，只拆文件：
+
+```text
+session.rs                1881 行  AgentSession / SessionTable / Store 结构 + 核心生命周期
+session/mtp.rs               46 行  MtpStore
+session/facade/mod.rs         9 行  子模块声明
+session/facade/core.rs      441 行  KV/容量/报告/Grant 转发
+session/facade/disk.rs      244 行  盘层计划/提交/attach/adopt
+session/facade/snap.rs      245 行  快照/状态腿
+session/facade/session.rs    63 行  会话表只读投影
+session/tests.rs             88 行  会话账测试
+session/bank_tests.rs       369 行  Store 双链/生命周期测试
+```
+
+纪律：
+
+- 子模块只 `impl Store`，不新增第二套门面；
+- `Store` 字段仍私有，engine 仍只走语义方法；
+- `session.rs` 只留状态机/生命周期，不再混入大量盘层/快照转发。
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+```
+
+下一步仍是真正的对象拆分（`SessionStore / SnapshotStore / DiskStore`），
+文件拆分只是把“大文件”降到可读范围。
+
+### 15.8 第一个真正子结构：SessionStore（2026-11-29）
+
+`Store` 不再直接拥有 `SessionTable + MtpStore`：
+
+```text
+Store
+├── sessions: SessionStore
+│   ├── table: SessionTable
+│   └── mtp: MtpStore
+└── rel: Rel
+```
+
+`SessionStore` 负责：
+
+- 会话表读写/迭代/LRU/前缀匹配投影；
+- MTP 增长/替换/归还；
+- 与会话账同屋的原子操作入口（`ensure_mtp_for_len` /
+  `commit_mtp_table`）。
+
+`Store` 只保留组合与跨腿复合操作。engine 仍无法拿到
+`&mut SessionStore`；字段私有，语义口不变。
+
+文件：
+
+```text
+session/sessions.rs   155 行
+session.rs           1867 行（从 1881 再降）
+```
+
+验证：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+OWL_CPU_MOCK=1 ... store_admission_gate                7/7 PASS
+cargo test -p owl-store --test snap_leg                5/5 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 133161，日志
+`/tmp/owl-8135-session-store.log`）：
+
+```text
+health 200（26s 就绪）
+同 prompt 两轮：cached=736/742
+```
+
+下一步：把 `StateStore + snap_host + snap_disk + layouts` 收成
+`SnapshotStore`，再把 `disk` 从 `Rel` 收成 `DiskStore`。
+
+### 15.9 第二个真正子结构：SnapshotStore（2026-11-29）
+
+`Rel` 不再散持 6 个快照字段，改成一个从属账房：
+
+```text
+Rel
+├── leg: BlockLeg
+├── snapshot: SnapshotStore
+│   ├── state: StateStore
+│   ├── host: HostTier<SnapKey>
+│   ├── disk: Option<DiskTier<SnapKey>>
+│   ├── layout / layout_peer
+│   └── bytes
+├── disk: Option<DiskTier<ChainHash>>
+├── index / ledger / policy / admission / reservations / budget / evict
+├── world
+└── plan
+```
+
+边界：
+
+- `Rel` 仍是跨腿关系门面；
+- `SnapshotStore` 只持快照状态，不持 `BlockLeg`、不做准入；
+- 纯快照方法（locate/stats/行/宿主/重键/丢弃/捕获/准入/会话归属）
+  已迁到 `impl SnapshotStore`；`rel/state.rs` 只留 `Rel` 委托；
+- 需要 `leg/world/evict` 的搬运计划仍留 `Rel`；
+- 测试契约不变。
+
+文件：
+
+```text
+rel/snapshot.rs   350 行（35 个快照语义方法）
+rel.rs            415 行
+rel/state.rs      706 行（Rel 委托 + 跨腿搬运计划）
+rel/disk.rs       712 行
+```
+
+验证：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 257050，日志
+`/tmp/owl-8135-snapshot-methods.log`）：
+
+```text
+health 200（28s 就绪）
+同 prompt 两轮：cached=736/742
+```
+
+下一步：把 `rel/state.rs` 剩余需要 `leg/world/evict` 的搬运计划收进
+`SnapshotStore` 的显式参数接口（或留 `Rel` 作为跨腿编排），然后做
+`DiskStore`（KV 盘 + 快照盘 + shared budget）。
+
+### 15.10 第三个真正子结构：DiskStore（2026-11-29）
+
+`Rel` 不再分别持有 KV 盘层和快照盘层：
+
+```text
+Rel
+├── leg
+├── snapshot: SnapshotStore   // 已无 disk 字段
+├── disk: DiskStore
+│   ├── kv: Option<DiskTier<ChainHash>>
+│   └── snap: Option<DiskTier<SnapKey>>
+└── ...
+```
+
+边界：
+
+- `DiskStore` 拥有两腿盘层；共享预算仍在 `DiskTier` 内部的
+  `SharedTierBudget`，不在 `Rel` 另记一份；
+- `SnapshotStore` 不再持盘层；
+- `drop_snap_asset` / 重键 / 捕获幽灵清理回到 `Rel`，因为它们需要
+  同时看 `SnapshotStore` 与 `DiskStore`；
+- 纯盘层访问/计划/记账方法已迁到 `impl DiskStore`（30 个）；
+  `attach` / `adopt` / `adopt_boot` 也已下沉为 `DiskStore` 入口；
+  `rel/disk.rs` 只留跨腿编排和需要 `StateStore` 的方法。
+
+文件：
+
+```text
+rel/disk_store.rs  317 行（30 个盘层方法 + attach/adopt）
+rel/snapshot.rs    237 行
+rel/state.rs       789 行
+rel/disk.rs        628 行（Rel 编排 + 盘层委托）
+```
+
+验证：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 343141，日志
+`/tmp/owl-8135-disk-attach.log`）：
+
+```text
+health 200（18s 就绪）
+同 prompt 两轮：cached=736/742
+```
+
+下一步：处理 `AdmissionStore`（policy + admission + reservations +
+budget + evict），把 `Rel` 的准入状态机收成一个子结构。

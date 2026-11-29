@@ -249,6 +249,21 @@ pub struct Room {
     pub bulk_drop_when_tier_full: bool,
 }
 
+/// 从链尾向内、遇到 `protect` 块即停的连续块数（Drop 票的路径上限）。
+///
+/// `evict_candidates` 只按**叶**过滤 protect；一张整枝 Drop 票可能跨过
+/// 被保护的复用前缀。计划器必须再用本函数把 span 截在保护块之前。
+fn protected_tail_span(kv: &BlockLeg, tail: ChainHash, protect: &[ChainHash]) -> usize {
+    let mut n = 0usize;
+    for h in kv.chain_blocks(tail).iter().rev() {
+        if protect.contains(h) {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
 /// **相一：判**（纯 host、零 I/O）。按实际启用的层数分派到三个专用调度器：
 ///
 /// ```text
@@ -353,8 +368,13 @@ pub fn plan_gpu_only(
                 }
                 let span_full = kv.collapsible_span(tail);
                 let droppable = kv.droppable_tail_span(tail);
+                let protect_span = protected_tail_span(kv, tail, protect_chains);
+                if protect_span == 0 {
+                    continue; // 叶就在保护面内：整枝不可越
+                }
                 let span = span_full
                     .min(droppable)
+                    .min(protect_span)
                     .clamp(1, kv_goal.saturating_sub(got_slots));
                 v.out.push(EvictOut::Kv {
                     chain: tail,
@@ -915,8 +935,15 @@ pub fn plan_gpu_host_disk(
                         || busy
                         || (!force && no_disk && tier_cannot_take)
                         || (room.bulk_drop_when_tier_full && tier_cannot_take);
+                    let protect_span = protected_tail_span(kv, tail, protect_chains);
+                    if protect_span == 0 {
+                        continue; // 叶就在保护面内：整枝不可越
+                    }
                     let span = if bulk {
-                        span_full.min(droppable).clamp(1, kv_goal - got_slots)
+                        span_full
+                            .min(droppable)
+                            .min(protect_span)
+                            .clamp(1, kv_goal - got_slots)
                     } else {
                         1
                     };
@@ -1149,12 +1176,8 @@ fn order_uniform_history(policy: &dyn EvictPolicy, group: &mut Vec<EvictCandidat
     while remaining.len() >= 3 {
         let mut best: Option<(u128, u128, u64, usize, usize)> = None;
         for i in 1..remaining.len() - 1 {
-            let left = remaining[i]
-                .depth
-                .saturating_sub(remaining[i - 1].depth) as u128;
-            let right = remaining[i + 1]
-                .depth
-                .saturating_sub(remaining[i].depth) as u128;
+            let left = remaining[i].depth.saturating_sub(remaining[i - 1].depth) as u128;
+            let right = remaining[i + 1].depth.saturating_sub(remaining[i].depth) as u128;
             let key = (
                 left + right,
                 left.max(right),
@@ -1169,8 +1192,7 @@ fn order_uniform_history(policy: &dyn EvictPolicy, group: &mut Vec<EvictCandidat
                         || (key.0 == sum
                             && (key.1 < max_side
                                 || (key.1 == max_side
-                                    && (key.2 < last_use
-                                        || (key.2 == last_use && key.3 < depth)))))
+                                    && (key.2 < last_use || (key.2 == last_use && key.3 < depth)))))
                 }
             };
             if better {

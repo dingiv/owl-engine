@@ -481,6 +481,10 @@ impl KvStore {
             if chain.iter().any(|b| b.slot.is_some()) {
                 continue; // 整链必须都在宿主
             }
+            // 块级保护：链上任意一块被点名 => 整链不搬盘。
+            if chain.iter().any(|b| protect.contains(&b.chain)) {
+                continue;
+            }
             out.push((leaf, chain.len(), access));
         }
         out.sort_by_key(|(_, _, t)| *t);
@@ -843,6 +847,11 @@ impl KvStore {
                 Ok(())
             }
         }
+    }
+
+    /// 无设备绑定的树条目（Host/Disk 候选；宿主对账用）。
+    pub fn unbound_keys(&self) -> Vec<ChainHash> {
+        self.tree.unbound_keys()
     }
 
     /// 丢弃一条缓存条目(host 副本已由上层处理;返回是否真的移除)。

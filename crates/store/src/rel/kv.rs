@@ -253,14 +253,14 @@ impl Rel {
             Carrier::Host => Tier::Host,
             Carrier::Disk => Tier::Disk,
         });
-        let snap_tier = self.state.locate(id.snap_key());
+        let snap_tier = self.snapshot.state.locate(id.snap_key());
         let hit = RecallHit {
             kv_tier,
             snap_tier,
             blocks: kv_tier.map_or(0, |_| self.leg.chain_len(id.chain)),
         };
         self.leg.note_probe(hit.kv_tier.is_some());
-        self.state.note_probe(hit.snap_tier.is_some());
+        self.snapshot.state.note_probe(hit.snap_tier.is_some());
         hit
     }
 
@@ -297,9 +297,8 @@ impl Rel {
             // 设备槽已绑 = 内容在池（最热路径，零查表）。
             // 非设备格必须真的在 Host 或 Disk：账说 Host 但宿主表没有，
             // 就是旧盘池跨重启留下的幽灵；这里截掉，按 cache miss 重算。
-            let present = hit.slots[idx].is_some()
-                || self.host_contains(h)
-                || self.kv_disk_contains(h);
+            let present =
+                hit.slots[idx].is_some() || self.host_contains(h) || self.kv_disk_contains(h);
             if !present {
                 cut = Some(idx);
                 break;
@@ -339,7 +338,7 @@ impl Rel {
     /// `state.locate` 只是账；旧盘池跨重启会留下“账说 Host/Disk、内容已不在”
     /// 的幽灵快照，后续 `snap_ensure_resident` 会响亮失败。
     fn snap_carrier_present(&self, key: SnapKey) -> bool {
-        match self.state.locate(key) {
+        match self.snapshot.state.locate(key) {
             Some(Tier::Gpu) => true,
             Some(Tier::Host) => self.snap_host_contains(key),
             Some(Tier::Disk) => self.snap_disk_contains(key),
@@ -369,7 +368,7 @@ impl Rel {
             Carrier::Host => Tier::Host,
             Carrier::Disk => Tier::Disk,
         });
-        let snap_tier = tail.and_then(|t| self.state.locate(SnapKey::at_boundary(t)));
+        let snap_tier = tail.and_then(|t| self.snapshot.state.locate(SnapKey::at_boundary(t)));
         let hit = RecallHit {
             kv_tier,
             snap_tier,

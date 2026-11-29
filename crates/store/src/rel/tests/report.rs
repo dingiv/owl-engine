@@ -11,6 +11,7 @@ fn report_surfaces_both_legs_and_faces() {
     r.admission.set_floor(1, 4 << 20).expect("实占");
     r.admission.set_elastic(1, 1 << 20).expect("弹性");
     let row = r
+        .snapshot
         .state
         .borrow_row(crate::tier::Owner::Turn(7))
         .expect("借行");
@@ -22,8 +23,8 @@ fn report_surfaces_both_legs_and_faces() {
         .find(|o| o.owner == crate::tier::Owner::Turn(7) && o.kind == AssetKind::Row)
         .expect("行归属应报 Turn(7)");
     assert_eq!(row_owner.entries, 1);
-    assert_eq!(row_owner.bytes, r.state.row_bytes());
-    r.state.return_row(row, None).expect("还行");
+    assert_eq!(row_owner.bytes, r.snapshot.state.row_bytes());
+    r.snapshot.state.return_row(row, None).expect("还行");
     assert_eq!(rep.active_turns, 1);
     assert_eq!(rep.reserved_bytes, 4 << 20);
     assert_eq!(rep.elastic_bytes, 1 << 20);

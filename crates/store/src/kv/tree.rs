@@ -124,6 +124,15 @@ impl PrefixTree {
         self.entries.get(&chain)
     }
 
+    /// 无设备绑定的树条目（Host/Disk 候选；宿主对账用）。
+    pub(crate) fn unbound_keys(&self) -> Vec<ChainHash> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.slot.is_none())
+            .map(|(h, _)| *h)
+            .collect()
+    }
+
     /// 设定绑定(`None` = 下沉到 host;`Some(slot)` = 回灌到设备)。
     pub(crate) fn set_slot(&mut self, chain: ChainHash, slot: Option<u32>) -> Option<Option<u32>> {
         self.entries

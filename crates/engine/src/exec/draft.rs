@@ -38,7 +38,7 @@ fn mtp_table_for_session(
     if let Some(ring) = ring {
         let pages = cover.div_ceil(page.max(1));
         let table = ring.table(pages);
-        bank.set_mtp_table(sid, table.clone())?;
+        bank.commit_mtp_table(sid, table.clone())?;
         Ok(table)
     } else {
         // MTP 腿 cache=Off ⇒ 纯分配；长度由 generation_target 配对覆盖。
@@ -119,7 +119,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (sid, grew) = {
             let act = self.turns.active()?;
             let (sid, grant) = (act.session_id, act.grant);
-            let before = self.bank.sessions().session(sid)?.block_table.len();
+            let before = self.bank.session(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
             let len = self.bank.ensure_for_len(sid, grant, fp + block)?;
             (sid, len != before)
@@ -458,7 +458,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let bt = self.dev.pool.bt_leaf_flat();
         let (_bt_chain, _) = {
             let act = self.turns.active()?;
-            let s = self.bank.sessions().session(act.session_id)?;
+            let s = self.bank.session(act.session_id)?;
             // GDN 行 = turn 域资源(§28)
             (s.block_table.clone(), act.gdn_slot)
         };
@@ -471,7 +471,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         let (sid, grew) = {
             let act = self.turns.active()?;
             let (sid, grant) = (act.session_id, act.grant);
-            let before = self.bank.sessions().session(sid)?.block_table.len();
+            let before = self.bank.session(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
             let len = self.bank.ensure_for_len(sid, grant, pos + block)?;
             (sid, len != before)
@@ -481,7 +481,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         }
         let (bt_chain, _) = {
             let act = self.turns.active()?;
-            let s = self.bank.sessions().session(act.session_id)?;
+            let s = self.bank.session(act.session_id)?;
             // GDN 行 = turn 域资源(§28)
             (s.block_table.clone(), act.gdn_slot)
         };
@@ -747,7 +747,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                         peer_fut,
                     )
                     .await;
-                    r1?;
+                    // peer 的 scoped 结果**同样含竞技场回收清单**。旧实现
+                    // `r1?;` 只校验、丢弃 `(root, arena)` ⇒ 每轮漏 peer 的
+                    // 草稿中间块（5 层 GEMM 输出 + select 根）。peer 结果不
+                    // 进入主 rank 的草稿表，故当场归还。
+                    let (peer_root, peer_arena) = r1?;
+                    let mut peer_ids = peer_arena;
+                    peer_ids.push(peer_root.id);
+                    p.graphs.session.face_mut().free(&peer_ids).await?;
                     r0?
                 }
                 (Some(_), None) => {
@@ -1825,13 +1832,11 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
     ) -> Result<(Vec<u32>, owl_iface::contract::Bytes, Option<Vec<f32>>)> {
         let bt_chain = {
             let act = self.turns.active()?;
-            let s = self
-                .bank
-                .sessions()
-                .get(act.session_id)
-                .ok_or_else(|| ModelError::EngineInvariant {
+            let s = self.bank.session_opt(act.session_id).ok_or_else(|| {
+                ModelError::EngineInvariant {
                     what: format!("verify_forward: 会话 {:#x} 不在账", act.session_id),
-                })?;
+                }
+            })?;
             s.block_table.clone()
         };
         // P1.1 词表切:切档 ⇒ 两 rank 都读半表行(rank0 host 拼接);
