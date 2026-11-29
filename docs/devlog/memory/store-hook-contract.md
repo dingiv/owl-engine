@@ -1546,3 +1546,53 @@ cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
 health 200（21s 就绪）
 同 prompt 两轮：cached=736/742
 ```
+
+### 15.12 Disk I/O 窄接口：DiskLedger（2026-11-29）
+
+`engine::mem::disk_runtime` 不再接收整个 `&mut Store`：
+
+```text
+before: fn spill_kv(store: &mut Store, ...)
+after:  fn spill_kv(store: &mut impl DiskLedger, ...)
+```
+
+`DiskLedger` 只暴露盘层 I/O 真正需要的面：
+
+```text
+KV 盘 / 快照盘：contains / block_bytes / budget / used / root / live_paths
+                 plan_* / commit_* / touch
+宿主：host_contains / block / take / put / fill / relief_blocks
+快照宿主：snap_host_contains / take / put
+层账：set_snap_tier
+身份：tail_hash_tagged
+```
+
+实现：
+
+```text
+impl DiskLedger for Store
+```
+
+于是 `disk_runtime` 的依赖面从 225 个 Store 方法收窄到约 40 个盘层/宿主方法；
+它不能再看会话表、准入账、快照语义账或执行 I/O 之外的状态。
+
+文件：
+
+```text
+crates/store/src/disk_ledger.rs  255 行（trait + Store 实现）
+```
+
+验证：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 377456，日志
+`/tmp/owl-8135-disk-ledger.log`）：
+
+```text
+health 200（26s 就绪）
+同 prompt 两轮：cached=736/742
+```

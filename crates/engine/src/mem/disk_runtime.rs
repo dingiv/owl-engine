@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use owl_iface::contract::ModelError;
-use owl_store::{ChainHash, HostBlock, SnapKey, SpillPlanOf, Store, StoreError, Tier};
+use owl_store::{ChainHash, DiskLedger, HostBlock, SnapKey, SpillPlanOf, StoreError, Tier};
 
 use crate::mem::disk_io;
 use crate::Result;
@@ -81,7 +81,7 @@ impl PendingUnlinks {
 /// - 盘满 ⇒ 先按 store 的驱逐计划腾位（删文件 + 出账），再试一次；
 /// - 写盘失败 ⇒ **内容放回宿主**（不丢）+ 响亮打点 ⇒ `Ok(false)`。
 pub(crate) async fn spill_kv(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     chain: ChainHash,
     active_sessions: &[u64],
 ) -> Result<bool> {
@@ -126,7 +126,7 @@ pub(crate) async fn spill_kv(
 
 /// **按字节写盘**（checkpoint 的复制语义；写失败时副本直接丢，原驻留仍在）。
 pub(crate) async fn spill_bytes(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     chain: ChainHash,
     bytes: Vec<u8>,
     active_sessions: &[u64],
@@ -168,7 +168,7 @@ pub(crate) async fn spill_bytes(
 /// **checkpoint 宿主块批量写盘**：clone 字节（复制语义），失败/配额到顶即停。
 /// 返回计数写进 `out`；`false` 的块不计数，原宿主副本不动。
 pub(crate) async fn spill_host_blocks(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     host: &[ChainHash],
     active_sessions: &[u64],
     out: &mut SpillStats,
@@ -189,7 +189,7 @@ pub(crate) async fn spill_host_blocks(
 /// **checkpoint 设备块写盘**：调用方已完成 D2H 交换并交出 `table`；
 /// 这里逐槽读、写盘、计数。缓冲由 `recycle_read_plan` 统一归还。
 pub(crate) async fn spill_device_table(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     chains: &[ChainHash],
     table: &owl_store::SlotTable,
     block_bytes: usize,
@@ -213,7 +213,7 @@ pub(crate) async fn spill_device_table(
 
 /// **快照溢写**（状态腿宿主 → 磁盘）。语义同 [`Self::spill_kv`]。
 pub(crate) async fn spill_snap(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     pending: &mut PendingUnlinks,
     key: SnapKey,
     active_sessions: &[u64],
@@ -238,7 +238,8 @@ pub(crate) async fn spill_snap(
             }
             Err(StoreError::Exhausted(_)) if attempt < 2 => {
                 let block =
-                    store.snap_disk_block_bytes()
+                    store
+                        .snap_disk_block_bytes()
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "快照溢写: snap_disk_enabled 但块字节缺失".into(),
                         })?;
@@ -335,7 +336,7 @@ pub(crate) async fn spill_snap(
 }
 
 /// **KV 回填**（磁盘 → 宿主；S6）。返回 `true` = 真读了盘。
-pub(crate) async fn fill_kv(store: &mut Store, chain: ChainHash) -> Result<bool> {
+pub(crate) async fn fill_kv(store: &mut impl DiskLedger, chain: ChainHash) -> Result<bool> {
     if !store.kv_disk_contains(chain) {
         return Ok(false);
     }
@@ -368,7 +369,10 @@ pub(crate) async fn fill_kv(store: &mut Store, chain: ChainHash) -> Result<bool>
 }
 
 /// **一批 KV 回填**（磁盘 → 宿主；整窗一次线程跳）。
-pub(crate) async fn fill_kv_window(store: &mut Store, chains: &[ChainHash]) -> Result<usize> {
+pub(crate) async fn fill_kv_window(
+    store: &mut impl DiskLedger,
+    chains: &[ChainHash],
+) -> Result<usize> {
     if !store.disk_enabled() || chains.is_empty() {
         return Ok(0);
     }
@@ -412,7 +416,7 @@ pub(crate) async fn fill_kv_window(store: &mut Store, chains: &[ChainHash]) -> R
 }
 
 /// **快照回填**（磁盘 → 宿主；S6）。
-pub(crate) async fn fill_snap(store: &mut Store, key: SnapKey) -> Result<bool> {
+pub(crate) async fn fill_snap(store: &mut impl DiskLedger, key: SnapKey) -> Result<bool> {
     if !store.snap_disk_contains(key) {
         return Ok(false);
     }
@@ -434,7 +438,10 @@ pub(crate) async fn fill_snap(store: &mut Store, key: SnapKey) -> Result<bool> {
 }
 
 /// **回灌前把盘上的块读回宿主**（两个回灌口共用）。
-pub(crate) async fn ensure_host_resident(store: &mut Store, chains: &[ChainHash]) -> Result<usize> {
+pub(crate) async fn ensure_host_resident(
+    store: &mut impl DiskLedger,
+    chains: &[ChainHash],
+) -> Result<usize> {
     let mut n = 0usize;
     for c in chains {
         if fill_kv(store, *c).await? {
@@ -446,7 +453,7 @@ pub(crate) async fn ensure_host_resident(store: &mut Store, chains: &[ChainHash]
 
 /// **写链索引**（与内容同源；索引缺失 = 该链跨重启不可复用）。
 pub(crate) async fn write_chain_index(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     tokens: &[u32],
     tags: &[owl_store::BlockTag],
     page: usize,
@@ -502,7 +509,7 @@ pub(crate) async fn write_chain_index(
 
 /// 取 KV 溢写计划（盘满则先腾位重试；`None` = 腾不出）。
 async fn plan_spill_kv(
-    store: &mut Store,
+    store: &mut impl DiskLedger,
     chain: ChainHash,
     active_sessions: &[u64],
 ) -> Result<Option<SpillPlanOf<ChainHash>>> {
@@ -513,7 +520,8 @@ async fn plan_spill_kv(
             Err(StoreError::Exhausted(_)) if attempt < 2 => {
                 // 腾够**能写进这一块**的量：超配额部分 + 本次一块。
                 let block =
-                    store.kv_disk_block_bytes()
+                    store
+                        .kv_disk_block_bytes()
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "KV 溢写: disk_enabled 但块字节缺失".into(),
                         })?;

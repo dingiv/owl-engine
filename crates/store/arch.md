@@ -202,6 +202,10 @@ Rel::commit_admission(实际 floor/槽数)          // Grant + admission + GDN �
     admission + reservations + budget + evict + bulk），`Rel` 字段变为
     `gate: AdmissionStore`；纯票账/准入账 9 个方法已迁入
     `impl AdmissionStore`。
+    `impl AdmissionStore`。
+    **2026-11-29 盘 I/O 窄接口**：新增 `DiskLedger` trait（`disk_ledger.rs`），
+    `impl DiskLedger for Store`；`engine::mem::disk_runtime` 改为
+    `&mut impl DiskLedger`，不再依赖整个 Store。
     2026-11-16 第三刀：报告面拆 `disk_blocks`（`KvStats`/`LegStats`），
     `Rel::report`/`leg_stats` 从 DiskTier 扣除盘上-only；checkpoint 的 store
     侧计划收为 `Rel::plan_checkpoint_kv`（连续前缀 + 真实 carrier + 配额），

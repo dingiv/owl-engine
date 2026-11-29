@@ -49,6 +49,7 @@
 pub mod budget;
 pub mod disk;
 pub mod disk_index;
+pub mod disk_ledger;
 pub mod error;
 pub mod hooks;
 pub mod host;
@@ -74,6 +75,7 @@ pub use disk::{
     AdoptReport, DiskEntry, DiskEvictPlanOf, DiskKey, DiskStats, DiskTier, FillPlanOf, SpillPlanOf,
 };
 pub use disk_index::ChainIndex;
+pub use disk_ledger::DiskLedger;
 pub use error::{StoreError, StoreResult};
 pub use hooks::{plan_capacity, Applied, EvictOut, Need, NeedWhy, Room, Sink, Verdict};
 pub use host::{HostBlock, HostTier, SlotTable};
