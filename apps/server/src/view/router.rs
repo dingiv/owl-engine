@@ -478,6 +478,10 @@ async fn handle(
                 };
                 if rest == "json" {
                     http::respond_json(&mut stream, 200, &debug::perf_json("", epoch)).await?;
+                } else if let Some(prefix) = rest.strip_prefix("json/") {
+                    // /debug/perf/json/<prefix>：带过滤的机器可读口（CUPTI 全量
+                    // 行会被 ROWS_LIMIT 截断，按 gpu.graph / gpu.kern 分面取）。
+                    http::respond_json(&mut stream, 200, &debug::perf_json(prefix, epoch)).await?;
                 } else {
                     http::respond_text(&mut stream, 200, &debug::perf_text(rest, epoch)).await?;
                 }
