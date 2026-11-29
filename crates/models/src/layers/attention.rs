@@ -1316,25 +1316,24 @@ impl Attention {
             .arg_i32(pol.page as i32)
             .arg_i32(tokens as i32)
             .with_shape(Dtype::F16, vec![1]);
-        // V 是 per-token scale + 页内两 token 共用一个 b16：逐 token 串行。
+        // V 已是 token-major（`[slot, Hkv, D]`，2026-11-04），
+        // `owl_v_append_int8_paged` 原生支持 T>1：每个 (token, kv_head)
+        // 一个 block、写自己的 slot，互不 RMW。旧“逐 token 串行”是
+        // b16 页内打包时代的遗留，在 verify（T=depth+1）下会把每层
+        // 8 个 launch 放大成 8 倍；这里一次发射覆盖全部 token。
         let v3 = v.reshape(vec![tokens, self.hkv, self.hd]);
-        let mut vw = wr.clone();
-        for t in 0..tokens {
-            let vt = v3.slice_view(t * self.hkv * self.hd, vec![1, self.hkv, self.hd]);
-            let st = kv_slots.slice_view(t, vec![1]);
-            vw = TensorOps::call(SemanticKernel::VAppendInt8Paged)
-                .aux(&[1, self.hkv])
-                .arg(&vt)
-                .arg(&st)
-                .arg_i32(1)
-                .arg_i32(self.hkv as i32)
-                .arg_i32(self.hd as i32)
-                .arg_i32(pol.page as i32)
-                .arg(&planes.v_scale)
-                .arg(&kv.v_cache)
-                .arg(&vw)
-                .with_shape(Dtype::F16, vec![1]);
-        }
+        let vw = TensorOps::call(SemanticKernel::VAppendInt8Paged)
+            .aux(&[tokens, self.hkv])
+            .arg(&v3)
+            .arg(kv_slots)
+            .arg_i32(tokens as i32)
+            .arg_i32(self.hkv as i32)
+            .arg_i32(self.hd as i32)
+            .arg_i32(pol.page as i32)
+            .arg(&planes.v_scale)
+            .arg(&kv.v_cache)
+            .arg(&wr)
+            .with_shape(Dtype::F16, vec![1]);
         // bt8 在 verify 图里可能是 [T, nb] 或扁平的 [T*nb]；行 stride 按
         // 总元素 / seqs 推（与 verify_v2_arm 同口径）。
         let bt_stride = (bt8.shape().iter().product::<usize>() / s2.seqs).max(1);

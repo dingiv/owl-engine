@@ -171,12 +171,12 @@ fn qk_write_and_v_pack_match_host() {
     }
     let dk = r.alloc(hb(&kh).len(), "p.k").unwrap();
     let dkc = r.alloc(k_want.len(), "p.kc").unwrap();
-    let dks = r.alloc(ks_want.len() * 4, "p.ks").unwrap();
+    let dks = r.alloc(ks_want.len() * 2, "p.ks").unwrap();
     let dslots = r.alloc(T * 4, "p.slots").unwrap();
     let dout = r.alloc(2, "p.out").unwrap();
     r.upload(dk, &hb(&kh)).unwrap();
     r.upload(dkc, &vec![0x7Fu8; k_want.len()]).unwrap();
-    r.upload(dks, &vec![0u8; ks_want.len() * 4]).unwrap();
+    r.upload(dks, &vec![0u8; ks_want.len() * 2]).unwrap();
     r.upload(
         dslots,
         &slots
@@ -208,7 +208,7 @@ fn qk_write_and_v_pack_match_host() {
     .unwrap();
     r.sync().unwrap();
     let mut got_k = vec![0u8; k_want.len()];
-    let mut got_ks = vec![0u8; ks_want.len() * 4];
+    let mut got_ks = vec![0u8; ks_want.len() * 2];
     r.download(
         CheckBuf {
             ptr: dkc.ptr,
@@ -243,12 +243,17 @@ fn qk_write_and_v_pack_match_host() {
         );
         panic!("K int8 字节");
     }
+    // kscale 也是 __half（核按 half 写）。
     let got_ks: Vec<f32> = got_ks
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
     for (i, (g, w)) in got_ks.iter().zip(&ks_want).enumerate() {
-        assert!((g - w).abs() <= 1e-7, "kscale[{i}] {g} != {w}");
+        let want = f16_to_f32(f32_to_f16_rn(*w));
+        assert!(
+            (g - want).abs() <= 1e-7,
+            "kscale[{i}] {g} != {want} (raw {w})"
+        );
     }
 
     // ---- V prefill pack: one full page at physical page 1 ----
@@ -279,7 +284,7 @@ fn qk_write_and_v_pack_match_host() {
     let dvslots = r.alloc(TV * 4, "p.vslots").unwrap();
     r.upload(dv, &hb(&vh)).unwrap();
     r.upload(dvp, &vec![0x7Fu8; v_want.len()]).unwrap();
-    r.upload(dvs, &vec![0u8; vs_want.len() * 4]).unwrap();
+    r.upload(dvs, &vec![0u8; vs_want.len() * 2]).unwrap();
     r.upload(
         dvslots,
         &vslots
@@ -310,7 +315,7 @@ fn qk_write_and_v_pack_match_host() {
     .unwrap();
     r.sync().unwrap();
     let mut got_vp = vec![0u8; v_want.len()];
-    let mut got_vs = vec![0u8; vs_want.len() * 4];
+    let mut got_vs = vec![0u8; vs_want.len() * 2];
     r.download(
         CheckBuf {
             ptr: dvp.ptr,
@@ -328,12 +333,17 @@ fn qk_write_and_v_pack_match_host() {
     )
     .unwrap();
     assert_eq!(got_vp, v_want, "V token-major 字节");
+    // vscale 是 __half（核按 half 写）；期望值也要先 round 到 f16。
     let got_vs: Vec<f32> = got_vs
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
     for (i, (g, w)) in got_vs.iter().zip(&vs_want).enumerate() {
-        assert!((g - w).abs() <= 1e-7, "vscale[{i}] {g} != {w}");
+        let want = f16_to_f32(f32_to_f16_rn(*w));
+        assert!(
+            (g - want).abs() <= 1e-7,
+            "vscale[{i}] {g} != {want} (raw {w})"
+        );
     }
 
     println!("[int8-pipeline] Q/K/V writers bit-exact OK");
@@ -347,7 +357,7 @@ fn v_append_token_major_matches_host() {
         return;
     };
     const H: usize = 2;
-    const T: usize = 1;
+    const T: usize = 4;
     const PAGE: usize = 32;
     const NB: usize = 2;
     let mut res = fi_support::TestRes::new(dev);
@@ -360,31 +370,35 @@ fn v_append_token_major_matches_host() {
 
     let vf = lcg_f32(T * H * D, 0x7777, -1.5, 3.0);
     let vh: Vec<u16> = vf.iter().map(|&x| f32_to_f16_rn(x)).collect();
-    let slot = (PAGE + 1) as f32;
+    let slots: Vec<f32> = (0..T).map(|t| (PAGE + 1 + t) as f32).collect();
     let mut v_want = vec![0x7Fu8; NB * PAGE * H * D];
     let mut vs_want = vec![0f32; NB * PAGE * H];
-    for h in 0..H {
-        let mut amax = 0f32;
-        for d in 0..D {
-            amax = amax.max(f16_to_f32(vh[h * D + d]).abs());
-        }
-        let scale = (amax / 127.0).max(1e-6);
-        vs_want[slot as usize * H + h] = scale;
-        let inv = 1.0 / scale;
-        for d in 0..D {
-            let q = quant_half_away(f16_to_f32(vh[h * D + d]), inv, -127.0) as u8;
-            v_want[((slot as usize * H) + h) * D + d] = q;
+    for t in 0..T {
+        for h in 0..H {
+            let mut amax = 0f32;
+            for d in 0..D {
+                amax = amax.max(f16_to_f32(vh[(t * H + h) * D + d]).abs());
+            }
+            let scale = (amax / 127.0).max(1e-6);
+            let slot = slots[t] as usize;
+            vs_want[slot * H + h] = scale;
+            let inv = 1.0 / scale;
+            for d in 0..D {
+                let q = quant_half_away(f16_to_f32(vh[(t * H + h) * D + d]), inv, -127.0) as u8;
+                v_want[(slot * H + h) * D + d] = q;
+            }
         }
     }
     let dv = r.alloc(hb(&vh).len(), "va.v").unwrap();
     let dvc = r.alloc(v_want.len(), "va.vc").unwrap();
-    let dvs = r.alloc(vs_want.len() * 4, "va.vs").unwrap();
-    let dslots = r.alloc(4, "va.slot").unwrap();
+    let dvs = r.alloc(vs_want.len() * 2, "va.vs").unwrap();
+    let dslots = r.alloc(T * 4, "va.slot").unwrap();
     let ddummy = r.alloc(2, "va.dummy").unwrap();
+    let slot_bytes: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
     r.upload(dv, &hb(&vh)).unwrap();
     r.upload(dvc, &vec![0x7Fu8; v_want.len()]).unwrap();
-    r.upload(dvs, &vec![0u8; vs_want.len() * 4]).unwrap();
-    r.upload(dslots, &slot.to_le_bytes()).unwrap();
+    r.upload(dvs, &vec![0u8; vs_want.len() * 2]).unwrap();
+    r.upload(dslots, &slot_bytes).unwrap();
     let vals = [
         LaunchVal::Ptr(dv.ptr),
         LaunchVal::Ptr(dslots.ptr),
@@ -400,8 +414,8 @@ fn v_append_token_major_matches_host() {
     r.launch_aot(
         "owl_v_append_int8_paged",
         "cu/attn/pack_v_int8_paged.cu",
-        (T as u32, H as u32, 4),
-        (64, 1, 1),
+        (T as u32, H as u32, 1),
+        (32, 1, 1),
         0,
         &vals,
     )
@@ -426,12 +440,17 @@ fn v_append_token_major_matches_host() {
     )
     .unwrap();
     assert_eq!(got_v, v_want, "V append token-major 字节");
+    // vscale 是 __half（核按 half 写）；期望值也要先 round 到 f16。
     let got_vs: Vec<f32> = got_vs
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
     for (i, (g, w)) in got_vs.iter().zip(&vs_want).enumerate() {
-        assert!((g - w).abs() <= 1e-7, "vscale[{i}] {g} != {w}");
+        let want = f16_to_f32(f32_to_f16_rn(*w));
+        assert!(
+            (g - want).abs() <= 1e-7,
+            "vscale[{i}] {g} != {want} (raw {w})"
+        );
     }
 }
 
