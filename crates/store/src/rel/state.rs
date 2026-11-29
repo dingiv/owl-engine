@@ -167,11 +167,14 @@ impl Rel {
             if cands.is_empty() {
                 break;
             }
-            let victim =
-                crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.snapshot.state)
-                    .into_iter()
-                    .filter_map(|c| c.snap)
-                    .next();
+            let victim = crate::hooks::order_snap_victims(
+                self.gate.evict.as_ref(),
+                cands,
+                &self.snapshot.state,
+            )
+            .into_iter()
+            .filter_map(|c| c.snap)
+            .next();
             let Some(v) = victim else { break };
             let bytes = self
                 .snapshot
@@ -231,7 +234,7 @@ impl Rel {
             return Ok(None);
         }
         let victim =
-            crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.snapshot.state)
+            crate::hooks::order_snap_victims(self.gate.evict.as_ref(), cands, &self.snapshot.state)
                 .into_iter()
                 .filter_map(|c| c.snap)
                 .next();
@@ -283,7 +286,7 @@ impl Rel {
         // 角色(`Transient → Extra → 老 Binary → Dense`),同档再交给
         // `EvictPolicy`。只比 `Tier::Host` 的候选,排序后取第一个。
         //
-        // 不能直接 `self.evict.order`:那会绕过角色,宿主满时可能先丢
+        // 不能直接 `self.gate.evict.order`:那会绕过角色,宿主满时可能先丢
         // 一条 Tail 尾锚点,却留下更冷的 History。代价说明:先逐后搬 ⇒ 若接下来
         // 的 DMA 失败(`abort_snap_offload`),被逐条目已丢(比"丢新条目"代价小
         // —— 它本来就在淘汰序最前)。
@@ -337,7 +340,7 @@ impl Rel {
                         continue;
                     }
                     let v = crate::hooks::order_snap_victims(
-                        self.evict.as_ref(),
+                        self.gate.evict.as_ref(),
                         cands,
                         &self.snapshot.state,
                     )
@@ -590,7 +593,7 @@ impl Rel {
             .into_iter()
             .filter(|c| c.tier == Tier::Gpu)
             .collect();
-        crate::hooks::order_snap_victims(self.evict.as_ref(), cands, &self.snapshot.state)
+        crate::hooks::order_snap_victims(self.gate.evict.as_ref(), cands, &self.snapshot.state)
             .into_iter()
             .filter_map(|c| c.snap)
             .collect()

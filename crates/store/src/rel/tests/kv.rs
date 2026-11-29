@@ -118,8 +118,11 @@ fn protected_active_turn_floor_is_never_evicted() {
     r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
     r.register_chain(&tokens, &table).expect("登记");
     let chain = r.leg.tail_hash(&tokens, 1).expect("身份");
-    r.admission.admit(1, 0, 0).expect("登记活跃 turn");
-    r.admission.set_floor(1, BLOCK_BYTES).expect("实占更新");
+    r.gate.admission.admit(1, 0, 0).expect("登记活跃 turn");
+    r.gate
+        .admission
+        .set_floor(1, BLOCK_BYTES)
+        .expect("实占更新");
     let v = r.plan_need(
         Need {
             slots: 1,

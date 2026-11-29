@@ -16,7 +16,8 @@ impl Rel {
         floor_bytes: usize,
         elastic_bytes: usize,
     ) -> StoreResult<()> {
-        self.admission.admit(turn, floor_bytes, elastic_bytes)
+        self.gate
+            .register_active_turn(turn, floor_bytes, elastic_bytes)
     }
 
     /// **准入 dry-run**：只读账，返回“如果现在放行”的计划。
@@ -45,8 +46,8 @@ impl Rel {
         let alloc_slots = alloc_slots.max(reserved_slots).max(1);
         let floor_bytes = floor.floor_bytes(
             ctx_tokens,
-            self.budget.inputs().page_tokens,
-            self.budget.inputs().kv_bytes_per_token,
+            self.gate.budget.inputs().page_tokens,
+            self.gate.budget.inputs().kv_bytes_per_token,
         );
         let base = self.check(floor, ctx_tokens);
         // 活跃天花板/地板已经拒或排队：保持原判决，不再用完整预算改写原因。
@@ -91,14 +92,14 @@ impl Rel {
         base: AdmissionVerdict,
         protect: &Protected,
     ) -> AdmissionVerdict {
-        let inp = self.budget.inputs();
+        let inp = self.gate.budget.inputs();
         let slot_bytes = self.leg.slot_bytes().max(1);
         let need_bytes = reserved_slots.saturating_mul(slot_bytes);
-        let committed = self.admission.reserved_bytes()
-            + self.admission.session_held_bytes()
-            + self.admission.elastic_bytes()
-            + self.admission.cache_bytes();
-        let face = self.budget.face_bytes();
+        let committed = self.gate.admission.reserved_bytes()
+            + self.gate.admission.session_held_bytes()
+            + self.gate.admission.elastic_bytes()
+            + self.gate.admission.cache_bytes();
+        let face = self.gate.budget.face_bytes();
         let total = committed.saturating_add(need_bytes);
         if total > face {
             let short = total - face;
@@ -106,7 +107,7 @@ impl Rel {
                 return self.executable_evict_then(floor_bytes, short, protect);
             }
             return crate::budget::verdict_for_full(
-                self.policy.on_full,
+                self.gate.policy.on_full,
                 format!(
                     "完整预算 {reserved_slots} 页(={need_bytes} 字节)放不下：\
                      已用 {committed}，判据面 {face}，欠 {short}；\
@@ -132,7 +133,7 @@ impl Rel {
                 let room = host_pages.saturating_add(disk_pages);
                 if offload_pages > room {
                     return crate::budget::verdict_for_full(
-                        self.policy.on_full,
+                        self.gate.policy.on_full,
                         format!(
                             "超卖档溢出 {offload_pages} 页 > 宿主/磁盘可落 {host_pages}+{disk_pages} 页\
                              （ctx {ctx_tokens} tok，驻留 {reserved_slots} 页）"
@@ -180,7 +181,7 @@ impl Rel {
             .deny
             .unwrap_or_else(|| "回收单为空（无设备叶/整链候选）".into());
         crate::budget::verdict_for_full(
-            self.policy.on_full,
+            self.gate.policy.on_full,
             format!(
                 "完整预算放不下且回收不可执行：欠 {short} 字节（{pages} 页），\
                  字节账可驱逐面 {} 但执行候选为空/不足：{why}",
@@ -209,7 +210,7 @@ impl Rel {
                 "commit_admission: turn = 0（缺少归属）".into(),
             ));
         }
-        if self.admission.has_active(turn) {
+        if self.gate.admission.has_active(turn) {
             return Err(StoreError::Invariant(format!(
                 "commit_admission: turn {turn} 已在准入账"
             )));
@@ -234,7 +235,7 @@ impl Rel {
         // 到这里前置已成立：准入登记、借行、行票都不会因资源不足失败。
         // `floor_bytes` 不是报告字段：它必须立刻进入准入账；
         // 否则同一拍内下一次 plan 会把刚提交的 turn 当成零地板。
-        self.admission.admit(turn, floor_bytes, 0)?;
+        self.gate.admission.admit(turn, floor_bytes, 0)?;
         let gdn_row = self.borrow_row(owner)?;
         let row_grant = self.reserve_row(turn)?;
         Ok(AdmissionApplied {
@@ -275,20 +276,8 @@ impl Rel {
         alloc_slots: usize,
         alloc_bytes: usize,
     ) -> StoreResult<Grant> {
-        if turn == 0 {
-            return Err(StoreError::Invariant(
-                "reserve_direct: turn = 0(票必须有 turn 归属)".into(),
-            ));
-        }
-        self.reservations.grant(
-            turn,
-            crate::tier::Owner::Turn(turn),
-            kind,
-            slots,
-            bytes,
-            alloc_slots,
-            alloc_bytes,
-        )
+        self.gate
+            .reserve_direct(turn, kind, slots, bytes, alloc_slots, alloc_bytes)
     }
 
     /// GDN 行票（1 行 = `row_bytes`；turn 生命周期）。
@@ -325,17 +314,17 @@ impl Rel {
         slots: usize,
         bytes: usize,
     ) -> StoreResult<()> {
-        self.reservations.consume(id, slots, bytes)
+        self.gate.consume_capacity(id, slots, bytes)
     }
 
     /// 归还一张票。
     pub fn release_grant(&mut self, id: ReservationId) -> StoreResult<Grant> {
-        self.reservations.release(id)
+        self.gate.release_grant(id)
     }
 
     /// 归还一个 turn 的全部票(幂等;Release / 准入收口共用)。
     pub fn release_turn_grants(&mut self, turn: u64) -> Vec<Grant> {
-        self.reservations.release_turn(turn)
+        self.gate.release_turn_grants(turn)
     }
 
     /// **turn 终局单一围栏**：把该 turn 在 store 里的**一切**一次归还 ——
@@ -350,7 +339,7 @@ impl Rel {
     pub fn finish_turn(&mut self, turn: u64) -> StoreResult<TurnRelease> {
         let grants = self.release_turn_grants(turn).len();
         // release 返回 Unknown = 本来就不在账上（幂等语义，不是错）。
-        let admission = self.admission.release(turn).is_ok();
+        let admission = self.gate.admission.release(turn).is_ok();
         let row = self
             .snapshot
             .state
@@ -368,6 +357,7 @@ impl Rel {
     /// `abandon` 拿不到归属 turn 时调它 —— 保证泄漏能自愈，而不是永久占天花板。
     pub fn finish_orphan_turns(&mut self, live: &[u64]) -> StoreResult<Vec<(u64, TurnRelease)>> {
         let orphans: Vec<u64> = self
+            .gate
             .admission
             .active_ids()
             .filter(|id| !live.contains(id))
@@ -381,39 +371,35 @@ impl Rel {
 
     /// 准入面:已批准总量(槽;含已兑现的活跃块,不能减)。
     pub fn reserved_slots(&self) -> usize {
-        // 准入/槽位策略只读 KV 地板；Row/Snap/Load/Temp 是分维度票，
-        // 不能污染 `reserved_pages`。
-        self.reservations
-            .reserved_slots_of(ReservationKind::ActiveFloor)
+        self.gate.reserved_slots()
     }
 
     /// 准入面:已批准总字节。
     pub fn reserved_bytes(&self) -> usize {
-        self.reservations
-            .reserved_bytes_of(ReservationKind::ActiveFloor)
+        self.gate.reserved_bytes()
     }
 
     /// 在册 turn 数(槽位策略用)。
     pub fn in_flight_turns(&self) -> usize {
-        self.reservations.in_flight_turns()
+        self.gate.in_flight_turns()
     }
 
     /// 准入判决(§2.4 准入式;`evictable` = 缓存面 + 弹性面可动字节)。
     pub fn check(&self, floor: TurnFloor, ctx_tokens: usize) -> AdmissionVerdict {
         let evictable = self.evictable_bytes();
         crate::budget::check_admission(
-            &self.budget,
-            &self.admission,
+            &self.gate.budget,
+            &self.gate.admission,
             floor,
             ctx_tokens,
             evictable,
-            self.policy.on_full,
+            self.gate.policy.on_full,
         )
     }
 
     /// 可驱逐面字节(缓存 + 弹性)。
     pub fn evictable_bytes(&self) -> usize {
-        self.admission.cache_bytes() + self.admission.elastic_bytes()
+        self.gate.evictable_bytes()
     }
 
     /// **唯一调度入口**(§30):给需求 ⇒ 两腿统一的“谁走谁进/拒”。纯 host、零 I/O。
@@ -497,12 +483,12 @@ impl Rel {
             disk_kv_slots,
             disk_snap_slots,
             disk_enabled: self.disk.kv.is_some() || self.disk.snap.is_some(),
-            bulk_drop_when_tier_full: self.bulk_drop_when_tier_full,
+            bulk_drop_when_tier_full: self.gate.bulk_drop_when_tier_full,
         };
         crate::hooks::plan_capacity(
             &self.leg,
             &self.snapshot.state,
-            self.evict.as_ref(),
+            self.gate.evict.as_ref(),
             need,
             &protect.chains,
             &protect.snaps,

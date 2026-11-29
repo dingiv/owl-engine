@@ -1490,3 +1490,59 @@ health 200（18s 就绪）
 
 下一步：处理 `AdmissionStore`（policy + admission + reservations +
 budget + evict），把 `Rel` 的准入状态机收成一个子结构。
+
+### 15.11 第四个子结构：AdmissionStore（2026-11-29）
+
+`Rel` 不再散持准入状态机：
+
+```text
+Rel
+├── leg
+├── snapshot: SnapshotStore
+├── disk: DiskStore
+├── gate: AdmissionStore
+│   ├── policy
+│   ├── admission
+│   ├── reservations
+│   ├── budget
+│   ├── evict
+│   └── bulk_drop_when_tier_full
+├── index / ledger
+├── world
+└── plan
+```
+
+边界：
+
+- `AdmissionStore` 拥有准入策略、活跃 turn 账、Grant 票账、卡级预算、
+  驱逐策略和整枝塌缩开关；
+- 纯票账/准入账方法已迁入 `impl AdmissionStore`（9 个）：
+  `register_active_turn`、`reserve_direct`、`consume_capacity`、
+  `release_grant`、`release_turn_grants`、`reserved_slots`、
+  `reserved_bytes`、`in_flight_turns`、`evictable_bytes`；
+- `plan_admission` / `commit_admission` / `finish_turn` 仍留 `Rel`，
+  因为它们需要 `BlockLeg`、`SnapshotStore` 或磁盘余量；
+- engine 仍只走 `Store` 语义口。
+
+文件：
+
+```text
+rel/admission_store.rs  119 行
+rel/admin.rs            517 行
+rel.rs                  407 行
+```
+
+验证：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+```
+
+服务验证（3080 TP2 / 8135 / PID 358702，日志
+`/tmp/owl-8135-admission-store.log`）：
+
+```text
+health 200（21s 就绪）
+同 prompt 两轮：cached=736/742
+```

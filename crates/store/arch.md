@@ -197,6 +197,11 @@ Rel::commit_admission(实际 floor/槽数)          // Grant + admission + GDN �
     持盘层，`drop_snap_asset`/重键等跨快照-盘方法回到 `Rel` 编排。
     纯盘层访问/计划/记账 30 个方法 + `attach/adopt/adopt_boot` 已迁入
     `impl DiskStore`。
+    `impl DiskStore`。
+    **2026-11-29 对象拆分第四刀**：新增 `AdmissionStore`（policy +
+    admission + reservations + budget + evict + bulk），`Rel` 字段变为
+    `gate: AdmissionStore`；纯票账/准入账 9 个方法已迁入
+    `impl AdmissionStore`。
     2026-11-16 第三刀：报告面拆 `disk_blocks`（`KvStats`/`LegStats`），
     `Rel::report`/`leg_stats` 从 DiskTier 扣除盘上-only；checkpoint 的 store
     侧计划收为 `Rel::plan_checkpoint_kv`（连续前缀 + 真实 carrier + 配额），

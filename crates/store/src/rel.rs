@@ -25,13 +25,14 @@ use crate::id::{ChainHash, PrefixId, SnapKey};
 use crate::kv::{CacheUpdate, KvDiag, KvStats};
 use crate::leg::{BlockLeg, Carrier, ChainHit, InPlan, LegConfig, LegStats, PoolLayout, ReadPlan};
 use crate::plan::MemoryPlan;
-use crate::policy::{AdmissionPolicy, EvictCandidate, EvictPolicy, LruPolicy};
-use crate::reservations::{Grant, ReservationId, ReservationKind, ReservationLedger};
+use crate::policy::{AdmissionPolicy, EvictCandidate, EvictPolicy};
+use crate::reservations::{Grant, ReservationId, ReservationKind};
 use crate::state::{SnapDurability, StateStats, StateStore};
 use crate::tier::{AssetKind, Tier, TierReport};
 use owl_iface::contract::{ConnSlot, SwapPiece};
 
 mod admin;
+mod admission_store;
 mod boot;
 mod disk;
 mod disk_store;
@@ -39,6 +40,7 @@ mod index;
 mod kv;
 mod report;
 mod snapshot;
+pub use admission_store::AdmissionStore;
 pub use disk_store::DiskStore;
 pub use snapshot::SnapshotStore;
 pub use state::SnapAssetDrop;
@@ -354,16 +356,8 @@ pub struct Rel {
     index: Option<crate::select::MeanKIndex>,
     /// 语义账（状态腿快照/行 + 保留面/弹性面 + DeviceHandle 事件账）。
     ledger: crate::tier::SharedLedger,
-    /// 准入策略(boot 装配)。
-    policy: AdmissionPolicy,
-    /// 活跃 turn 在飞账。
-    admission: Admission,
-    /// Grant / Reservation 账。
-    reservations: ReservationLedger,
-    budget: VramBudget,
-    evict: Box<dyn EvictPolicy>,
-    /// 整枝塌缩开关。
-    bulk_drop_when_tier_full: bool,
+    /// 准入策略 + 活跃账 + 票账 + 预算 + 驱逐策略。
+    gate: AdmissionStore,
     /// **TP world**(2026-10-20):宿主腿每条链/每条快照占 `world` 个平面
     /// (= 每 rank 半份)。单卡恒 1。
     world: usize,
@@ -379,33 +373,33 @@ impl Rel {
 
     /// 活跃 turn 在飞账（只读）。
     pub(crate) fn admission(&self) -> &Admission {
-        &self.admission
+        &self.gate.admission
     }
 
     /// 活跃 turn 在飞账（可变；仅限 `Store` 的复合账口）。
     pub(crate) fn admission_mut(&mut self) -> &mut Admission {
-        &mut self.admission
+        &mut self.gate.admission
     }
 
     /// 卡级预算(只读)。
     pub fn budget(&self) -> &VramBudget {
-        &self.budget
+        &self.gate.budget
     }
 
     /// 换驱逐策略(策略对象可换,判据不散 —— §3.2)。
     /// **召回信号转发**(B-4):召回点选中哪些块 ⇒ 策略面(attention-aware LRFU)。
     pub fn note_recall(&self, selected: &[ChainHash]) {
-        self.evict.note_recall(selected);
+        self.gate.evict.note_recall(selected);
     }
 
     /// 驱逐策略名(报告/测试面)。
     pub fn evict_policy_name(&self) -> &'static str {
-        self.evict.name()
+        self.gate.evict.name()
     }
 
     /// 换驱逐策略(`[kvmem] evict_policy`;装配期一次)。
     pub fn set_evict_policy(&mut self, p: Box<dyn EvictPolicy>) {
-        self.evict = p;
+        self.gate.evict = p;
     }
 }
 

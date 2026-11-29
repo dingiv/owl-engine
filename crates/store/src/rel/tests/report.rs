@@ -7,9 +7,9 @@ fn report_surfaces_both_legs_and_faces() {
     let mut table = Vec::new();
     r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
     r.register_chain(&tokens, &table).expect("登记");
-    r.admission.admit(1, 0, 0).expect("活跃 turn");
-    r.admission.set_floor(1, 4 << 20).expect("实占");
-    r.admission.set_elastic(1, 1 << 20).expect("弹性");
+    r.gate.admission.admit(1, 0, 0).expect("活跃 turn");
+    r.gate.admission.set_floor(1, 4 << 20).expect("实占");
+    r.gate.admission.set_elastic(1, 1 << 20).expect("弹性");
     let row = r
         .snapshot
         .state

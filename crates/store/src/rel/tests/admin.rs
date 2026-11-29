@@ -12,7 +12,7 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
     assert!(plan.floor_bytes() > 0, "Strict 地板应有字节数");
 
     // dry-run：三本账一字未动。
-    assert_eq!(r.admission.active_turns(), 0);
+    assert_eq!(r.gate.admission.active_turns(), 0);
     assert_eq!(r.reserved_slots(), 0);
     assert_eq!(r.in_flight_turns(), 0);
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
@@ -21,9 +21,9 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
         .commit_admission(7, plan.floor_bytes(), plan.reserved_slots, plan.alloc_slots)
         .expect("commit");
     assert_eq!(c.floor_bytes, plan.floor_bytes());
-    assert_eq!(r.admission.active_turns(), 1, "commit 后准入账在册");
+    assert_eq!(r.gate.admission.active_turns(), 1, "commit 后准入账在册");
     assert_eq!(
-        r.admission.reserved_bytes(),
+        r.gate.admission.reserved_bytes(),
         plan.floor_bytes(),
         "floor_bytes 必须立刻进入准入账（否则同拍 plan 会重复放人）"
     );
@@ -40,14 +40,18 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
         .commit_admission(7, plan.floor_bytes(), plan.reserved_slots, plan.alloc_slots)
         .expect_err("重复 commit 必须拒");
     assert!(matches!(err, StoreError::Invariant(_)), "得 {err:?}");
-    assert_eq!(r.admission.active_turns(), 1, "已在册的 turn 不许被误回滚");
+    assert_eq!(
+        r.gate.admission.active_turns(),
+        1,
+        "已在册的 turn 不许被误回滚"
+    );
     assert_eq!(r.row_owner(c.gdn_row), Some(crate::tier::Owner::Turn(7)));
 
     let rep = r.finish_turn(7).expect("finish");
     assert!(rep.admission, "准入账归还");
     assert_eq!(rep.grants, 2, "ActiveFloor + Row 两张票");
     assert_eq!(rep.row, Some(c.gdn_row), "GDN 行归还");
-    assert_eq!(r.admission.active_turns(), 0);
+    assert_eq!(r.gate.admission.active_turns(), 0);
     assert_eq!(r.reserved_slots(), 0);
     assert_eq!(r.in_flight_turns(), 0);
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
@@ -101,7 +105,7 @@ fn plan_admission_reports_non_admit_without_touching_store() {
         over.verdict
     );
 
-    assert_eq!(r.admission.active_turns(), 0);
+    assert_eq!(r.gate.admission.active_turns(), 0);
     assert_eq!(r.reserved_slots(), 0);
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
@@ -141,7 +145,7 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
     r.register_chain(&tokens, &table).expect("登记");
     r.release_table(&mut table).expect("归还");
     let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
-    r.admission.set_cache_bytes(8 * BLOCK_BYTES);
+    r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
     let plan = r.plan_admission(
         7,
@@ -168,7 +172,7 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
 #[test]
 fn finish_turn_releases_admission_grants_and_row() {
     let mut r = rel(1);
-    r.admission.admit(7, 0, 0).expect("准入登记");
+    r.gate.admission.admit(7, 0, 0).expect("准入登记");
     let g = r
         .reserve_capacity(7, 4, 8, crate::reservations::ReservationKind::ActiveFloor)
         .expect("Grant");
@@ -177,14 +181,14 @@ fn finish_turn_releases_admission_grants_and_row() {
         .state
         .borrow_row(crate::tier::Owner::Turn(7))
         .expect("借行");
-    assert_eq!(r.admission.active_turns(), 1);
+    assert_eq!(r.gate.admission.active_turns(), 1);
 
     let rep = r.finish_turn(7).expect("终局收口");
     assert!(rep.admission, "准入账必须归还");
     assert_eq!(rep.grants, 1, "Grant 必须归还");
     assert_eq!(rep.row, Some(row), "GDN 行必须归还");
-    assert_eq!(r.admission.active_turns(), 0);
-    assert!(r.reservations.get(g.id).is_none());
+    assert_eq!(r.gate.admission.active_turns(), 0);
+    assert!(r.gate.reservations.get(g.id).is_none());
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 
     // 幂等：重复收口 = 全零，不再报错、不再改账。
@@ -195,8 +199,8 @@ fn finish_turn_releases_admission_grants_and_row() {
 #[test]
 fn finish_orphan_turns_closes_entries_outside_live_set() {
     let mut r = rel(2);
-    r.admission.admit(1, 0, 0).expect("t1");
-    r.admission.admit(2, 0, 0).expect("t2");
+    r.gate.admission.admit(1, 0, 0).expect("t1");
+    r.gate.admission.admit(2, 0, 0).expect("t2");
     let row = r
         .snapshot
         .state
@@ -208,7 +212,7 @@ fn finish_orphan_turns_closes_entries_outside_live_set() {
     assert_eq!(reps[0].0, 1);
     assert!(reps[0].1.admission);
     assert_eq!(reps[0].1.row, Some(row));
-    assert_eq!(r.admission.active_turns(), 1, "在册 turn 不得被动");
+    assert_eq!(r.gate.admission.active_turns(), 1, "在册 turn 不得被动");
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
 
@@ -223,7 +227,7 @@ fn ensure_for_len_consumes_grant_and_release_returns_it() {
     let mut table = Vec::new();
     r.ensure_for_len(g.id, &mut table, 64).expect("2 页");
     assert_eq!(table.len(), 2);
-    assert_eq!(r.reservations.remaining_slots(g.id), Some(0));
+    assert_eq!(r.gate.reservations.remaining_slots(g.id), Some(0));
     let err = r
         .ensure_for_len(g.id, &mut table, 96)
         .expect_err("第 3 页无额度");
@@ -260,7 +264,7 @@ fn ensure_for_len_refunds_grant_on_pool_exhaustion() {
     assert!(matches!(err, StoreError::Exhausted(_)));
     assert!(table.is_empty());
     assert_eq!(
-        r.reservations.remaining_slots(g.id),
+        r.gate.reservations.remaining_slots(g.id),
         Some(100),
         "额度应原样退回"
     );

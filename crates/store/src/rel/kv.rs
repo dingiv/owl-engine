@@ -379,7 +379,7 @@ impl Rel {
 
     /// **整枝塌缩开关**(boot 一次;`[kvmem].bulk_drop_when_tier_full`)。
     pub fn set_bulk_drop_when_tier_full(&mut self, on: bool) {
-        self.bulk_drop_when_tier_full = on;
+        self.gate.bulk_drop_when_tier_full = on;
     }
 
     /// **整枝塌缩**(批量过期;见 [`KvStore::prune_branch`])。
@@ -431,12 +431,12 @@ impl Rel {
         let bytes = delta
             .checked_mul(self.leg.slot_bytes())
             .ok_or_else(|| StoreError::Budget("ensure_for_len: 字节溢出".into()))?;
-        self.reservations.consume(grant, delta, bytes)?;
+        self.gate.reservations.consume(grant, delta, bytes)?;
         match self.leg.ensure_for_len(table, target_len) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // 分配失败 ⇒ 把刚消费的额度原样退回(账不能半截)
-                if let Err(rb) = self.reservations.refund(grant, delta, bytes) {
+                if let Err(rb) = self.gate.reservations.refund(grant, delta, bytes) {
                     return Err(StoreError::Invariant(format!(
                         "ensure_for_len 分配失败后回滚 grant 失败:{rb}(原错误:{e})"
                     )));

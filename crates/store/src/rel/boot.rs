@@ -85,12 +85,7 @@ impl Rel {
             snapshot: SnapshotStore::new(state, HostTier::new_shared(1, host_budget)?),
             disk: DiskStore::new(),
             ledger,
-            policy,
-            admission: Admission::new(),
-            reservations: ReservationLedger::new(),
-            budget,
-            evict: Box::new(LruPolicy),
-            bulk_drop_when_tier_full: false,
+            gate: AdmissionStore::new(policy, budget),
             world,
             plan: None,
         })
@@ -100,7 +95,7 @@ impl Rel {
     /// 否则就是“plan 一套、准入另一套” —— 响亮拒,不静默采信任何一方。
     pub fn attach_memory_plan(&mut self, plan: MemoryPlan) -> StoreResult<()> {
         let projected = plan.to_budget_inputs()?;
-        let opened = self.budget.inputs();
+        let opened = self.gate.budget.inputs();
         if projected != opened {
             return Err(StoreError::Invariant(format!(
                 "MemoryPlan 投影与 Rel 预算入参不符:plan={projected:?} rel={opened:?}"

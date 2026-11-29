@@ -357,7 +357,7 @@ impl Rel {
     /// - 快照块 = `snap_bytes × world`（需先 `attach_snap_layout`；未注册时
     ///   快照盘腿不可用）。
     pub fn attach_disk(&mut self, root: impl Into<std::path::PathBuf>) -> StoreResult<DiskAttach> {
-        let total = self.budget.tier_budget().disk_bytes;
+        let total = self.gate.budget.tier_budget().disk_bytes;
         if total == 0 {
             return Err(StoreError::Budget(
                 "磁盘层配置为 0(先给 [store] disk_pool_size)".into(),
