@@ -158,15 +158,26 @@ fn scalar_matches_varlen_big_t() {
             let (batch_u, nv_u, nk_u, kd_u, vd_u) =
                 (1u64, NV as u64, NK as u64, KD as u64, VD as u64);
             let qs = SCALE; // q 缩放(varlen 乘在 q 上)
-            let grid = (VD.div_ceil(8) as u32, NV as u32, 1);
-            let block = (32, 8, 1);
-            let smem = ((4 * KD + 4) * 4) as u32;
+                            // 几何必须与生产 driver 同源：快路 C=2 时 grid.x = ceil(vd/16)，
+                            // 旧手写的 vd/8 会让 blockIdx.x 越界（2026-11-29 实测 SIGSEGV）。
+            let pick = owl_kernels::driver::gdn::recurrence_varlen_gqa(
+                owl_kernels::driver::DType::F16,
+                VD,
+                NV,
+                KD,
+                1,
+            );
+            let grid = pick.shape.grid;
+            let block = pick.shape.block;
+            let smem = pick.shape.smem;
             let mut b = stream.launch_builder(&f_var);
             b.arg(&q_p)
                 .arg(&k_p)
                 .arg(&v_p)
                 .arg(&g_p)
                 .arg(&b_p)
+                .arg(&st_p)
+                // 2026-11-27 出态分离：state_out 与 state 同块 = 旧原地语义。
                 .arg(&st_p)
                 .arg(&sl_p)
                 .arg(&cu_p)

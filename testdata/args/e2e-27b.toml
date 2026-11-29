@@ -4,7 +4,7 @@
 #   server -p profiles/qwen38_27b-3090.toml <该文件>
 # 拉起(端口 8135,设备 CUDA ordinal 1 = 3090 Ti)。
 #
-# 口径来由(§三十三):8448/8704 + prefill_split = 数学 gate 判据干净的配置
+# 口径来由(§三十三):8448/8704 = 数学 gate 判据干净的配置
 # (nb/max_context_length 边界已定谳;池 8704 = 272 页 × 32 tok)。
 #
 # ⚠️ 路径为本机资产(workspace models/ 下),换机需改。
@@ -23,15 +23,7 @@ name = "qwen3.8-27b"
 # 下反序列化即拒启(P0-2 同族);测试资产改显式 ordinal,指向空闲卡(本 boot CUDA0=41:00)
 # (原 [runtime] device_ordinal 已迁 [parallel] device)
 max_context_length = 8448
-
-[store]
-[store.gdn]
-gdn_slots = 8
-[kernel]
-prefill_split = true
+max_concurrency = 8
 
 [spec]
 draft_path = "../../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
-
-[parallel]
-device = []   # 原 device_ordinal = 0(CUDA 序号禁用;钉卡请写 BDF/UUID/名字)

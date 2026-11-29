@@ -2065,8 +2065,9 @@ pub(crate) async fn launch_fi_plan_sync<D: DeviceClient>(
             got.id, want_id
         )));
     }
-    // 哑输出不写、不读；同 COMPUTE 流上紧跟 launch 释放，保证不跨账本残留。
-    face.free(&[got.id]).await?;
+    // 哑输出不写、不读；它由 `GraphPlan::fi_plan_out` 持有并在 `close()` 释放，
+    // **不能在这里 free**：图每步复用它，提前释放会让下一次 plan_sync 拿到
+    // 已回收的块 id（真机：第一次成功、第二次 500 块不在账本）。
     Ok(())
 }
 
@@ -2691,7 +2692,9 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRun
         _ => 64,
     };
     let n_plain = n.saturating_sub(batch_verify) as u64;
-    n_plain * unit + batch_verify as u64 * 128
+    // 批 verify 图 w≤4 = 128MiB；w=8（rows=64）在 graph_fleet 抬到 256MiB。
+    let batch_verify_mb = batch_verify as u64 * 128 + u64::from(slots > 4) * 128;
+    n_plain * unit + batch_verify_mb
 }
 
 /// **PoolPlan 构造**(S6a):把配置/spec/几何折成池的分配需求。

@@ -450,6 +450,8 @@ fn bench_one(
         LaunchVal::Ptr(pg),
         LaunchVal::Ptr(pb),
         LaunchVal::Ptr(ps),
+        // 2026-11-27 出态分离：state_out 与 state 同块 = 旧原地语义。
+        LaunchVal::Ptr(ps),
         LaunchVal::Ptr(psl),
         LaunchVal::Ptr(pcu),
         LaunchVal::U64(1), // batch

@@ -85,8 +85,12 @@ fn spawn_server() -> Result<ServerGuard, String> {
     let log = std::fs::File::create(&log_path).map_err(|e| format!("建日志 {log_path:?}: {e}"))?;
     let bin = env!("CARGO_BIN_EXE_server");
     let mut cmd = Command::new(bin);
-    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../profiles/qwen38_27b-3090.toml");
+    let spec = std::env::var_os("OWL_E2E_PROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../profiles/qwen38_27b-3090.toml")
+        });
     cmd.arg("-p")
         .arg(&spec)
         .arg(&cfg_path)
@@ -463,7 +467,9 @@ fn e2e_server_suite() {
         ca.to_lowercase().contains("purple"),
         "隔离 A 应答 PURPLE:{ca}"
     );
-    let (st, v) = chatx("e2e-iso-b", "The magic word is ORANGE. Say READY.", 64);
+    // 64 token 会被 thinking 通道吃满（实测 5 次里 1 次 content 为空），
+    // 本用例只验隔离/非空，不验预算，故给足 256 与轮2 同档。
+    let (st, v) = chatx("e2e-iso-b", "The magic word is ORANGE. Say READY.", 256);
     assert_eq!(st, 200, "隔离 B 轮1 200");
     assert!(!content_of(&v).is_empty(), "隔离 B 轮1 非空");
     // 轮 2:契约姿势 —— 全量历史重发(assistant 段原样回填轮 1 应答,

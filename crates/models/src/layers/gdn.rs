@@ -429,7 +429,9 @@ pub fn fold_layer(
         value_dim,
         true,
     ));
-    if scalar {
+    // scalar 核是 host 槽 + 原地写；出态分离时它只能读 `conv.rec`、无法写回
+    // `conv_out.rec` ⇒ 必须退回 varlen 臂（同层侧 2026-11-29 的强制规则）。
+    if scalar && conv.rec.id == conv_out.rec.id {
         // scalar 核(f32 cast ×5 同 verify 臂;位型一致性由同源记录保证)
         let cast = |x: &TensorOps| {
             let n: usize = x.shape().iter().product();
@@ -974,26 +976,19 @@ impl GatedDeltaNet {
             && self.hv_dim == 128
             && matches!((self.nk, self.nv), (16, 48) | (8, 24));
         let scalar_shape_ok = self.hk_dim == 128 && self.hv_dim == 128;
-        // **出态分离只服务 verify 的 varlen 小 T 路径**（2026-11-27）：chunked/
-        // scalar 两臂是 host 标量 + 原地核，拆不了出态。verify 行数 = depth+1
-        // ≤ 16（<64）⇒ 结构上到不了这两臂；到了就是装配错了，响亮拒。
-        if ctx.gdn_out.is_some()
-            && ((ctx.env.gdn.scalar && !ctx.env.gdn.chunked && tokens >= 64 && scalar_shape_ok)
-                || (ctx.env.gdn.chunked && tokens >= 64 && chunked_shape_ok))
-        {
-            return TensorOps::poisoned(
-                Dtype::F16,
-                vec![tokens, value_dim],
-                "gdn: gdn_out(出态分离)只支持 varlen 小 T 臂；chunked/scalar 臂结构上不支持",
-            );
-        }
+        // **出态分离强制 varlen**（2026-11-29）：chunked/scalar 两臂是 host
+        // 标量 + 原地核，拆不了读态/写态。M2 8 路批 verify 的 rows =
+        // 8×(depth+1) = 64，会跨过「大 T」门；此时必须仍走 varlen 递推，
+        // 因为 varlen 的 state_out 是独立参数。这里把 `gdn_out` 作为**臂选择
+        // 的最高优先级**，不再把 64 行误判成 chunked/scalar 的合法输入。
+        let out_split = ctx.gdn_out.is_some();
         // 槽号真值(A13 定谳,2026-10-14):chunked/scalar 两臂的状态寻址
         // 吃 **host 标量** —— 它必须由调用方注入;缺了就是「把本会话的
         // rec 态读写到槽 0」的静默错值,故一律拒发(不陟回 varlen:
         // 两臂态约定不同,静默换臂 = 错值变种,本项目旧病史同族)
-        let need_slot_host =
-            (ctx.env.gdn.scalar && !ctx.env.gdn.chunked && tokens >= 64 && scalar_shape_ok)
-                || (ctx.env.gdn.chunked && tokens >= 64 && chunked_shape_ok);
+        let need_slot_host = !out_split
+            && ((ctx.env.gdn.scalar && !ctx.env.gdn.chunked && tokens >= 64 && scalar_shape_ok)
+                || (ctx.env.gdn.chunked && tokens >= 64 && chunked_shape_ok));
         let slot_host = match ctx.gdn_slot_host {
             Some(s) => s,
             None if need_slot_host => {
@@ -1007,7 +1002,12 @@ impl GatedDeltaNet {
             }
             None => 0, // varlen 臂不用(状态走设备槽张量)
         };
-        let y = if ctx.env.gdn.scalar && !ctx.env.gdn.chunked && tokens >= 64 && scalar_shape_ok {
+        let y = if !out_split
+            && ctx.env.gdn.scalar
+            && !ctx.env.gdn.chunked
+            && tokens >= 64
+            && scalar_shape_ok
+        {
             // scalar 臂(lmdeploy 单核;T 分臂:仅大 T —— 小 T(verify/
             // propose=8/decode=1)回 recurrence,每层 5 cast 核在小 T 纯开销)
             let q_f = TensorOps::call(crate::ops::SemanticKernel::CastF16F32)
@@ -1043,7 +1043,7 @@ impl GatedDeltaNet {
                 self.nk,
                 self.hk_dim,
             )
-        } else if ctx.env.gdn.chunked && tokens >= 64 && chunked_shape_ok {
+        } else if !out_split && ctx.env.gdn.chunked && tokens >= 64 && chunked_shape_ok {
             // 序列表真值(A13 同纪律:缺了不静默取默认 —— 该表决定**行区间与
             // 递推落点**,猜一个 = 递推态污染/错值;owner 是调度侧 t_real)
             let Some(tbl) = ctx.gdn_tables else {

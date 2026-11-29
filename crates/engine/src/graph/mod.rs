@@ -9,7 +9,8 @@ pub mod graph_plan;
 
 /// **fold 单图的行容量上限**（批记录直折图按「批宽 × 每轮行数」捕获）。
 ///
-/// 旧值散落在 `2 * SPEC_VERIFY_ROWS_MAX`（= 32，隐含 M2 只支持两路）。
-/// 现在批宽的图按宽各捕一张，上限仍取同一硬件/核约束：fold 图内 conv/
-/// recurrence 的行 tile ≤ 32 行；超过即拒绝捕获（响亮失败，不静默降级）。
-pub(crate) const GRAPH_FOLD_ROWS_MAX: usize = 2 * owl_shared::config::SPEC_VERIFY_ROWS_MAX;
+/// 旧值 = `2 * SPEC_VERIFY_ROWS_MAX`（32，隐含 M2 只支持两路）。M2 8 路
+/// 满档 = `8 × (depth 7 + 1) = 64`；varlen 递推按 `cu` 选段执行，conv
+/// 核按 32 行分 tile，64 行只是两张输入/输出视图，不是单序列 64 行。
+/// 超过 64（例如 8 路 × depth 15）仍拒绝捕获，响亮失败不静默降级。
+pub(crate) const GRAPH_FOLD_ROWS_MAX: usize = 64;

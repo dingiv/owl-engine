@@ -1481,8 +1481,18 @@ impl<D: DeviceClient> GraphFleet<D> {
             .as_ref()
             .map(|x| x.semaphores.shape().iter().product::<usize>())
             .unwrap_or(0);
+        // XQA verify 臂只在非 batch 档使用；batch 档 rows = (depth+1)*batch
+        // 可能 > 32，u32 掩码无法表达。这里对超界项饱和到全 1，避免装配期
+        // shift overflow；真正的 batch 路径不消费该槽。
         let xqa_mask_init: Vec<f32> = (0..rows)
-            .map(|i| f32::from_bits((1u32 << (i + 1)) - 1))
+            .map(|i| {
+                let bits = if i < 31 {
+                    (1u32 << (i + 1)) - 1
+                } else {
+                    u32::MAX
+                };
+                f32::from_bits(bits)
+            })
             .collect();
         let key_dim = dims.nk * dims.hk;
         let value_dim = dims.nv * dims.hv;
@@ -1654,7 +1664,14 @@ impl<D: DeviceClient> GraphFleet<D> {
             outputs: vouts,
             capture: !knobs.no_graph,
             slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
-            slab_mb: if batch_mode { Some(128) } else { None },
+            // 批 verify 的固定档按宽度抬升：w=8 时 rows=64，128MiB 会在
+            // 捕获窗内被 `silu_and_mul` 等中间张量打满（2026-11-29 实测
+            // 差 ~1.1MiB 即整图失败）。w≤4 维持 128，w>4 用 256（实测 192 仍在 gdn_conv 处差 384KiB）。
+            slab_mb: if batch_mode {
+                Some(if batch > 4 { 256 } else { 128 })
+            } else {
+                None
+            },
             debug_probe: knobs.probes.debug,
             // 锚定活性回收(2026-10-15 归因之修②;理由同族桶形图):
             // plain = 分配总和 ⇒ 开 scoped,容量降到峰值活跃集;恒等门同族。
