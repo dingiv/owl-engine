@@ -693,6 +693,7 @@ impl EngineKnobs {
                     owl_shared::config::DraftKvDtype::Bf16 => owl_models::env::KvQuant::None,
                 },
                 draft_window: cfg.spec.draft_window,
+                draft_ring_output_reserve: cfg.spec.draft_ring_output_reserve,
                 mtp_window: cfg.spec.mtp_window,
                 mtp_sink: cfg.spec.mtp_sink,
                 mtp_window_min_ctx: cfg.spec.mtp_window_min_ctx,
@@ -832,6 +833,8 @@ pub struct DraftCfg {
     pub kv_quant: owl_models::env::KvQuant,
     /// DFlash2 草稿环窗口(0 = auto = 检查点 sliding_window)
     pub draft_window: usize,
+    /// DFlash2 草稿环的一轮输出预留(token;0 = 不预留)
+    pub draft_ring_output_reserve: usize,
     /// MTP 草稿注意力滑动窗口(tok;0 = 关;仅 MTP)
     pub mtp_window: usize,
     /// MTP 草稿注意力 sink(tok;最老前缀;仅 window>0 生效)
@@ -881,6 +884,7 @@ impl Default for DraftCfg {
             mtp_dir: None,
             kv_quant: owl_models::env::KvQuant::None,
             draft_window: 0,
+            draft_ring_output_reserve: 2048,
             mtp_window: 0,
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
@@ -2516,6 +2520,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
                 owl_models::contract::Dtype::BF16
             },
             draft_window: cfg.knobs.draft.draft_window,
+            draft_ring_reserve: cfg.knobs.draft.draft_ring_output_reserve,
             mtp_window: cfg.knobs.draft.mtp_window,
             mtp_sink: cfg.knobs.draft.mtp_sink,
             mtp_window_min_ctx: cfg.knobs.draft.mtp_window_min_ctx,
@@ -2701,6 +2706,8 @@ fn boot_pool_plan(
         },
         // P2.1-b:草稿池几何(**分片后**;来自草稿声明 + 本 rank 计划)
         draft_geom: spec.draft_geom,
+        // 草稿 ring 的一轮输出预留；与 spec_runtime 的 ring_cap 同源
+        draft_ring_reserve: cfg.knobs.draft.draft_ring_output_reserve,
         // 治理器按卡摊 `live`(TP2 下 LIVE 含两卡之和;2026-10-19 定谳)
         tp_ranks: tp.as_ref().map(|c| c.plan.world()).unwrap_or(1),
         // 两 rank 各自的池前 live 基线（per-device 账）

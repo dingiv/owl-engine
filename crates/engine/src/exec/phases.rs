@@ -679,6 +679,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         base: usize,
         is_last: bool,
     ) -> Result<TurnEvent> {
+        let t_slice = std::time::Instant::now();
         let (turn_id, sid) = {
             let act = self.turns.active()?;
             (act.id, act.session_id)
@@ -1124,6 +1125,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             }
             // 块落定,无文本产出 —— 不谎报 Idle
             let act = self.turns.active()?;
+            if self.boot.probes.step_profile {
+                owl_shared::log_info!(
+                    "prefill-prof",
+                    "turn={turn_id} base={base} t={} last=false wall={:?}",
+                    chunk_ids.len(),
+                    t_slice.elapsed()
+                );
+            }
             return Ok(TurnEvent::Prefill {
                 turn: turn_id,
                 fed: act.fed,
@@ -1136,6 +1145,14 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 what: "末块缺 logits(采样面与声明不一致)".into(),
             })?)
             .await?;
+        if self.boot.probes.step_profile {
+            owl_shared::log_info!(
+                "prefill-prof",
+                "turn={turn_id} base={base} t={} last=true wall={:?}",
+                chunk_ids.len(),
+                t_slice.elapsed()
+            );
+        }
         // **首 token 先返回**（2026-11-26）：DFlash2 草稿 KV encode 只服务
         // 后续 spec propose；旧实现虽然注释说“首 token 已投递”，实际在
         // `execute_prefill` 返回前 drain，服务面要等 encode 完才收到 Token

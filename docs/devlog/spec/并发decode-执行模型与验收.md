@@ -18,12 +18,12 @@
 | C1 活性 | 两路并发均 200；P1 52 请求全过；无挂起/5xx | 成立 |
 | C2 到达瞬态 | p99 **139.2–141.1ms**（3 次，bound 175.8–176.2ms） | **成立，余量 ~35ms** |
 | C3 decode 聚合 | W1/W2 p50 **24.21/33.19ms** ⇒ `R_overlap=1.46`；HTTP 双流四阶段矩阵 PASS | 成立 |
-| C3D d5 聚合 | 2k/512 **161.9 t/s = 1.62×** best solo | 成立（性能报告） |
-| AL 守恒 | 同 prompt W1/W2 的 B 段 `spec-accept` 逐行一致（d7 197 轮 / d5 208 轮） | **成立**（draft ring 修复） |
+| C3D d5 聚合 | 2k/512 历史 **1.58–1.75×**；11-29 拥挤环境 **1.49–1.57×** | 成立（性能报告） |
+| AL 守恒 | 同 prompt W1/W2 的 B 段 `spec-accept` 逐行一致（512 tok：d7 197 轮 / d5 208 轮；3000 tok：780/1090 轮） | **成立**（draft ring 修复） |
 | C4 恢复 | `R_recover=0.994–1.004` | 成立 |
 | C5 churn | 3 轮 12/12 200；A2 命中 96–99%；无逐轮恶化 | 成立 |
 | E 准入/池 | 两路 74.7k/79.1k 同时驻留；host/evicted=0；第三路按 `admission_on_full` 立即 429 / 有界排队 | 成立（池=2×ctx） |
-| C6 正确性 | 视觉/tools/断流/P1 52 全量；0 hard error/5xx | **成立** |
+| C6 正确性 | 视觉/tools/断流/P1 52 全量；11-29 最终 build 复验 **N4=0 / ILLEGAL=0 / NaN=0 / panic=0 / 5xx=0** | **成立** |
 
 当前调度常数（`crates/engine/src/sched/sched_policy.rs`）：
 
@@ -179,8 +179,11 @@ propose block=6）后，4 次 2k/512 复测：
 - 代价：单流长上下文 d7 更高（8k solo B 约 135 vs d5 约 91），所以
   **d5 只进 c2 并发档**（`profiles/parts/feature/dflash2-27b-d5.toml`），
   单流档保持 d7。
-- C2 到达瞬态不因 d5 变好：2.6k 新请求时 A 仍只有 ~23 t/s、p99 238ms。
-  长 prefill 到达的坑仍是下一刀，不能用调 depth 掩盖。
+- C2 到达瞬态不因 d5 变好；但 11-29 自适应片间拍数（短 4/长 2）把
+  2.6k 的 A during p50 拉回 solo 水平（TP2 23.7–28.4ms），B TTFT 2.41–2.58s。
+- 2026-11-29 在外部 3080 服务占用 PCIe 时复测 d5 C3D：1.49–1.57×
+  （历史干净环境 1.58–1.75×）；同 build 把 ring 预留临时改回 2048 仍为
+  1.31/1.48 ⇒ 不是大 ring 回归，是环境波动。
 
 #### draft ring 输出预留 + canonical 门（2026-11-29，AL 守恒）
 
@@ -192,11 +195,13 @@ decode 把 prompt 的最后一个滑窗槽覆写后，下一次前缀命中时 r
 修复两刀：
 
 1. **ring 容量加一轮输出预留**（`crates/models/src/layers/dflash2.rs`）：
-   `draft_ring_slots = window(2048) + block_max(16) + output_reserve(2048)`，
-   32 页宽 ⇒ **4128 slots**（129 页）。decode 写 `pos >= prompt_end` 时先占
-   预留区，不覆写 prompt 的 2048 窗口。模型自身滑窗仍是检查点事实 2048；
-   这里只加槽容量，核内约束仍是 `ring_cap >= window + T`。
-   代价：草稿 ring 固定项 20.3 → **40.3 MiB/ring**（2 会话共 +40 MiB）。
+   `draft_ring_slots = window(2048) + block_max(16) + output_reserve`。
+   `output_reserve` = `[spec] draft_ring_output_reserve`（缺省 2048；
+   c2 3090 档设 32768 = 覆盖整档 `max_generation_length`）。
+   decode 写 `pos >= prompt_end` 时先占预留区，不覆写 prompt 的 2048 窗口。
+   模型自身滑窗仍是检查点事实 2048；这里只加槽容量，核内约束仍是
+   `ring_cap >= window + T`。缺省 32 页宽 ⇒ **4128 slots / 40.3 MiB/ring**；
+   c2 档 32768 ⇒ **34848 slots / 340.3 MiB/ring**（4 会话约 1.36 GiB）。
 2. **canonical 窗口门**（`crates/engine/src/running.rs::DraftRingTag::covers`）：
    复用必须满足 `tag.lo <= cached - 2048`，即 ring 覆盖草稿当前可见的完整
    窗口；只满足 `[lo, cached)` token 同源但缺窗口头 ⇒ **清零**，绝不拿半窗口
@@ -211,12 +216,22 @@ W2 B-first + A 512）：
 | d5 | 208 / 303 / 2.46 | 208 / 303 / 2.46 | **完全一致** |
 
 同日 d5 C3D：solo 99.5/100.0，并发 68.8/93.2，聚合 **161.9 t/s = 1.62×**；
-C3 四阶段 PASS（聚合 140.1 t/s）。
+C3 四阶段 PASS（聚合 140.1 t/s）。2026-11-29 在外部 3080 服务占用 PCIe 的
+环境下复测 d5：聚合 **1.49–1.57×**（两次 1.50/1.49，历史 1.57/1.62）；
+同 build 把预留临时改回 2048 仍为 1.31/1.48 ⇒ 不是大 ring 的回归，是环境波动。
 
-**边界**：预留只覆盖 ≤2048 token 的输出。更长输出会再次覆写窗口，此时
-canonical 门会清零兜底（不会错用半窗口），但**不保证** AL 与短输出相同。
-若将来 C6/agent 真实回合普遍 >2048，需把预留改成按 `max_generation_length`
-或 ring 快照/回填来做；不要通过改模型 `sliding_window=2048` 绕过。
+**长输出验证**（2026-11-29，reserve=4096 单 3090 / reserve=32768 TP2）：
+同 prompt/session，W1 solo 3000 tok、W2 B-first + A：
+
+| 档 | W1 B rounds / accepted / AL | W2 B rounds / accepted / AL | `spec-accept` |
+|---|---:|---:|---|
+| 单 3090 reserve=4096 | 780 / 2219 / 3.84 | 780 / 2219 / 3.84 | **逐行完全一致** |
+| TP2 reserve=32768 | 1090 / 1909 / 2.75 | 1090 / 1909 / 2.75 | **逐行完全一致** |
+
+**边界**：预留小于实际输出时，canonical 门仍会清零兜底（不会错用半窗口），
+但 AL 不保证与短输出相同。c2 档把预留设成 `max_generation_length` 后，
+任意合法输出都不会缺窗口头；20G/单流档保持 2048 以省显存。不要通过改模型
+`sliding_window=2048` 绕过。
 
 #### DFlash2 文本影子序列（2026-11-29，图片密集窗口）
 
@@ -291,6 +306,13 @@ leave-gap: 删 [32,1088)=1056 tok/33 页 · 保留前缀 1 + 后缀 35 页 / 115
 这说明用户观察到的“删图当轮 AL 瞬时下降”是 **draft ring token 序列变化导致清零**；
 文本影子序列下文本 token 顺序不变，ring 继续复用，AL 不掉。
 
+> ⚠️ **不要把这个 1.88 当 GUI 平均效果**：该实验是 16-token 固定暗号 + 固定
+> assistant，greedy 下每轮 m 模式都是 `[5,2,0,0,0,0,0,0]`；turn 指标里的 `al`
+> 是 **emitted/round**，`(7+8)/8 = 1.88`，不是 accepted/round。它只证明“删图后
+> ring 是否清零”，不证明真实 agent 的平均 AL 提升。真实 GUI 日志（n=56）的 AL
+> 分布是 min 1.40 / p25 2.98 / median **3.20** / p75 3.50 / max 5.15；旧 baseline
+> 没有用同一批真实请求重放，暂时不能从这份日志单独量化提升幅度。
+
 **边界/权衡**：文本影子让 draft 失去图片 token 直读；纯看图任务只小幅下降
 （3.00→2.80），而 prompt 以图片结尾的文本依赖任务大幅上升（3.50→6.50）。
 这不是“所有场景都更快”，而是“文本参考不再被截图挤掉”。若后续 GUI 真实
@@ -301,7 +323,7 @@ leave-gap: 删 [32,1088)=1056 tok/33 页 · 保留前缀 1 + 后缀 35 页 / 115
 cold/hit 两次输出可不同）；text shadow 的正确性门仍是 **spec-off greedy 恒等**，
 不能拿旧/新 binary 的输出文本差异当回归。
 
-### C2 长 prefill 到达：当前性能悬崖
+### C2 长 prefill 到达：基线、修复与残余
 
 同一 boot、spec on，A 已在 decode，新请求 B 中途到达：
 
@@ -316,9 +338,33 @@ cold/hit 两次输出可不同）；text shadow 的正确性门仍是 **spec-off
 - 根因方向：prefill owner 非抢占 + 2 拍/100ms 预算下，B 的 256-token
   prefill 片间 A 只拿到有限 decode 步；长 prefill 把 A 的“体感速度”压到
   1/4–1/5。
-- 这是当前 **下一性能刀**：不是正确性错误，但 8k+ 新请求到达时 p99 已
-  破坏 C2 目标。候选是更细的 prefill slice / 片间 decode 保底步数，
-  不动“非抢占”裁决。
+- 修复方向：更细的 prefill slice / 片间 decode 保底步数，不动
+  “prefill 非抢占”裁决；2026-11-29 已落地自适应 4/2 拍（下节）。
+
+**2026-11-29 修复：自适应片间拍数（短 4 / 长 2）**
+
+`PREFILL_SLICE_TOKENS` 保持 256（实测 TP2 片 112–146ms；128 片虽只 ~64ms，
+但片数翻倍 + 总 decode 配额使 B TTFT 2.7→5.1s；192 在 TP2 触发更密边界
+事件，出现 2s 级尖峰，均否决）。片间 decode 拍数按**当前/下一个 prefill owner** 的剩余长度选：
+
+- `remaining <= 4096` ⇒ **4 拍**（短 prefill 片数少，给 A 平滑）；
+- `remaining > 4096` ⇒ **2 拍**（长 prefill 不把 B TTFT 拉到 20s 级）。
+
+TP2 / 2.6k 新请求实测（同一 build）：
+
+| 档 | A during p50 | A during p99 | A while-B | B TTFT |
+|---|---:|---:|---:|---:|
+| 基线 2 拍 / 256 | 152.6ms | 208.2ms | 24.6 t/s | 2.28s |
+| 4 拍 / 256（单 3090 两跑） | 32.1–32.8ms | 205–230ms | 55.9–61.3 t/s | 2.65–2.73s |
+| 4 拍 / 256（TP2 两跑） | **23.7–28.4ms** | 177.6–345.9ms | 35.2–39.7 t/s | **2.41–2.58s** |
+
+- A 的典型间隔回到 solo 水平（TP2 solo p50 28.5ms），B TTFT 只涨 ~0.3–0.7s。
+- p99 在 n<100 时实际是 max，受外部 3080 服务/ComfyUI PCIe 抖动影响大：
+  同配置两跑 p99 可差 170ms；典型 p50 才是稳定判据。
+- 长 prefill：4 拍时 C3 的 8.8k B TTFT 曾到 **21.8s**；自适应 2 拍后回到
+  **3.5s**（C3 四阶段仍 PASS）。
+- C2 仍不改“prefill 非抢占”；剩余尖峰属于单次 256-token 片本身（112–146ms）
+  加 decode 抖动，不再通过继续缩片换取。
 - **C4**：旧档 `R_recover=0.994 / 1.004 / 1.001`；2 拍档 **1.001**；
   post p50 23.9–24.5ms vs solo 同位置 23.9–24.3ms。
 - **C5**：旧档 3 轮 12/12 200，A2 命中 96.2–98.7%，B post p50
@@ -327,10 +373,25 @@ cold/hit 两次输出可不同）；text shadow 的正确性门仍是 **spec-off
 - **E 准入/池**：两路 74.7k/79.1k prompt 同时驻留，`/debug/vram`
   host=0/evicted=0；第三路不再无界等（N7，见 §4）。未驱逐 owner。
 
-### 3.3 C6 全量（2026-11-28 二轮）
+### 3.3 C6 全量（2026-11-28 二轮；2026-11-29 增量复验）
 
 环境：2×3090 Ti / TP2 / ctx 65536 / `max_concurrency=4` / prefix_cache=true /
-FI / 2 拍档；`roadmap.local/accept-2026-11-27/` 原配方复跑。
+FI；`roadmap.local/accept-2026-11-27/` 原配方复跑。
+
+**2026-11-29 最终增量**（d5 / reserve=32768 / 自适应 4-2 拍 /
+max_concurrency=4）：A 4/4、B 4/4 完成（颜色回忆 2–3/4，`think=false` 仍有
+1 路按首轮“Reply OK only”回答 OK，属模型指令跟随，不是并发错）、
+C 32/32 0 错误、D 4/4、E 8/8、F `Penguin`、G `Beijing`、
+**P1 加压 20/20**；日志 **N4=0、ILLEGAL/NaN/panic=0、0 5xx**。
+
+本轮还修了两个收尾/诊断缺陷：
+
+- `draft_trace` 空草稿 `drafts=[]` 时按 `depth` 盲索引 panic → 改为
+  `0..depth.min(drafts.len())` + ids 边界守卫，并加空/短 drafts 单测；
+- 视觉 turn 的 `vlm.merged.copy/peer` 根块跨 chunk 存活但未显式归还，
+  每图触发 2 块 N4 WARN → 在 turn_end/abandon 按 rank face 显式 free
+  （缓存块 `Owner::Cache` 不动）；视觉复跑 N4 归零。
+
 
 | # | 场景 | 结果 |
 |---|---|---|

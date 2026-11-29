@@ -952,23 +952,7 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 对齐探针(E5-DF3 AL=0 排查):drafts vs 目标验证行逐位对照 ——
         // 附近命中(drafts[i]==ids[i±1]) = 位移对齐 bug;全散 = 分布质量
         if self.boot.probes.dflash_probe || self.boot.probes.draft_trace {
-            let hits: Vec<String> = (0..depth)
-                .map(|i| {
-                    // 诊断面不许把 spec 路径的短/空块打成 panic：
-                    // `ids`/`drafts` 长度是运行态事实，按 `get` 读。
-                    let d = drafts.get(i).copied().unwrap_or(0);
-                    let near = if i > 0 && ids.get(i - 1) == Some(&d) {
-                        "←(i-1)"
-                    } else if ids.get(i) == Some(&d) {
-                        "HIT"
-                    } else if ids.get(i + 1) == Some(&d) {
-                        "→(i+1)"
-                    } else {
-                        ""
-                    };
-                    format!("d{}={}{}", i, d, near)
-                })
-                .collect();
+            let hits = draft_alignment_hits(&drafts, &ids, depth);
             owl_shared::log_debug!(
                 "dflash-probe",
                 "pos={pos} ids={:?} {}",
@@ -5190,6 +5174,43 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         self.pool
             .capture_snap(face, gdn_slot, key, Some(slot))
             .await
+    }
+}
+
+/// 草稿对齐探针的纯格式化：**空/短 drafts 不许越界**。
+/// 2026-11-29 外部服务 `draft_trace=true` 实测空 drafts panic（len=0 index=0）。
+fn draft_alignment_hits(drafts: &[u32], ids: &[u32], depth: usize) -> Vec<String> {
+    (0..depth.min(drafts.len()))
+        .map(|i| {
+            let near = if i > 0 && i <= ids.len() && drafts[i] == ids[i - 1] {
+                "←(i-1)"
+            } else if i < ids.len() && drafts[i] == ids[i] {
+                "HIT"
+            } else if i + 1 < ids.len() && drafts[i] == ids[i + 1] {
+                "→(i+1)"
+            } else {
+                ""
+            };
+            format!("d{}={}{}", i, drafts[i], near)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod draft_probe_tests {
+    use super::draft_alignment_hits;
+
+    #[test]
+    fn empty_drafts_do_not_index() {
+        assert!(draft_alignment_hits(&[], &[1, 2, 3], 5).is_empty());
+    }
+
+    #[test]
+    fn short_drafts_and_ids_are_bounded() {
+        let hits = draft_alignment_hits(&[7, 9], &[7, 9], 5);
+        assert_eq!(hits, vec!["d0=7HIT", "d1=9HIT"]);
+        let hits = draft_alignment_hits(&[7], &[], 5);
+        assert_eq!(hits, vec!["d0=7"]);
     }
 }
 

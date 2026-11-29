@@ -261,6 +261,10 @@ pub(crate) struct PoolPlan {
     /// **草稿池几何**(层数, hkv, hd;**分片后**;P2.1-b)。`None` = 非 DFlash2 档
     /// ⇒ 池不分配;`Some` ⇒ 用它替掉写死的 `DRAFT_POOL`(双 rank 下 hkv 减半)
     pub draft_geom: Option<(usize, usize, usize)>,
+    /// **DFlash2 草稿 ring 的一轮输出预留 token 数**
+    /// （`[spec] draft_ring_output_reserve`）。只参与 ring 固定项与 `ring_cap`；
+    /// 0 = 只留窗口 + 自块。
+    pub draft_ring_reserve: usize,
     /// 草稿 dtype(与 `spec_runtime::draft_dt` 同源:恒 BF16 —— 单源
     /// `qwen35::draft_exec_dt`)
     pub draft_dt: Dtype,
@@ -2305,8 +2309,10 @@ impl<'a> AllocCtx<'a> {
                 .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
                 .unwrap_or(DRAFT_POOL);
             // 每会话一份 ring（并发档 = max_batch 份）。
-            owl_models::layers::dflash2::draft_ring_slots(page_for_draft)
-                * geom.per_tok_bytes(plan.draft_kv.size_bytes())
+            owl_models::layers::dflash2::draft_ring_slots_for(
+                page_for_draft,
+                plan.draft_ring_reserve,
+            ) * geom.per_tok_bytes(plan.draft_kv.size_bytes())
                 * plan.pool_sessions.max(1)
         } else {
             0
@@ -3004,9 +3010,9 @@ impl DraftBank {
         // dims.dtype —— 同 2B/elem,几何 page/x 不变)
         // **DFlash2 ring**(2026-10-22):草稿 NC 核只读最近 2048 行(自块恒全可见),
         // 池按 max_context_length 全长分配 = 10240B/token(184k 白吃 1.8GiB)。ring 只留
-        // 窗口+自块+输出预留(页对齐;32 页宽 ⇒ 4128 slots = 129 页)。
+        // 窗口+自块+输出预留(页对齐;预留由 `[spec] draft_ring_output_reserve` 定)。
         let ring_slots = if dflash && paged {
-            owl_models::layers::dflash2::draft_ring_slots(page)
+            owl_models::layers::dflash2::draft_ring_slots_for(page, ctx.plan.draft_ring_reserve)
         } else {
             0
         };
@@ -3306,10 +3312,15 @@ mod vram_budget_tests {
         let slots = owl_models::layers::dflash2::draft_ring_slots(32);
         assert_eq!(
             slots, 4128,
-            "窗口 2048 + 自块 16 + 输出预留 2048，按 32 页对齐"
+            "窗口 2048 + 自块 16 + 默认输出预留 2048，按 32 页对齐"
         );
         let ring = slots * DraftPoolGeom::from_geom(5, 4, 128).per_tok_bytes(2);
         assert_eq!(ring, 4128 * 10240);
+        // 显式预留覆盖整档 max_generation_length(32768) 时按页对齐到 34848 slots。
+        assert_eq!(
+            owl_models::layers::dflash2::draft_ring_slots_for(32, 32768),
+            34848
+        );
     }
 
     /// **自动池并发感知**（2026-11-15）：单会话 = 旧行为；并发 = 用满

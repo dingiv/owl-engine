@@ -195,6 +195,11 @@ max_context_length      = usable / per_tok(向下取 4k)
   propose 自块/被拒行写环外 scratch)。当前 NC 核只实例化 **2048**,
   写 4k/8k 会 boot 拒(等核加运行时 window);环容量本身已按检查点/配置取值,
   不写死。
+- **环输出预留**:`[spec].draft_ring_output_reserve`(缺省 2048 token;0 = 不预留)。
+  decode 写 `prompt_end..` 时先占预留区，不覆写 prompt 的最后一个滑窗；
+  `>= [runtime].max_generation_length` 时任意合法输出都不会让下一轮前缀命中
+  缺窗口头。每会话固定显存 = `(2048 + 16 + reserve) × draft_per_tok`；
+  c2 并发档可设为 32768（TP2 双会话约 +680MiB），20G 档保持 2048。
 
 **显式覆盖优先**:`--set runtime.max_context_length=147456` 不再求解;若超过引擎
 治理器 `cap − 1 页`,boot 硬拒并报 `ctx_max`;若只是 `--check` 估算余量

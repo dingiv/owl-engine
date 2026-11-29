@@ -135,6 +135,9 @@ draft_path = ""
 dumb = false
 # DFlash2 草稿环窗口（0 = auto）
 draft_window = 0
+# DFlash2 草稿环的一轮输出预留（token；0 = 不预留，长输出后靠 canonical 门清零）
+# >= max_generation_length 时任意合法输出都不会覆写下一轮要复用的 prompt 窗口。
+draft_ring_output_reserve = 2048
 # DFlash2 lookup-augmented drafting
 lookup = false
 lookup_nmin = 6

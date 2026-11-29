@@ -190,11 +190,17 @@ pub const BLOCK_MAX: usize = 16;
 /// ≤2048 token 输出；更长的输出由 `DraftRingTag` 的 canonical 门兜底清零。
 pub const DRAFT_RING_OUTPUT_RESERVE: usize = DRAFT_SLIDING_WINDOW;
 
-/// 草稿 ring 槽数(页对齐;`page` = 草稿池页宽 = 主池页宽,通常 32)
-pub fn draft_ring_slots(page: usize) -> usize {
-    let need = DRAFT_SLIDING_WINDOW + BLOCK_MAX + DRAFT_RING_OUTPUT_RESERVE;
+/// 草稿 ring 槽数(页对齐;`page` = 草稿池页宽 = 主池页宽,通常 32)。
+/// `reserve` = 输出预留 token 数（`[spec] draft_ring_output_reserve`）。
+pub fn draft_ring_slots_for(page: usize, reserve: usize) -> usize {
+    let need = DRAFT_SLIDING_WINDOW + BLOCK_MAX + reserve;
     let p = page.max(1);
     need.div_ceil(p) * p
+}
+
+/// 缺省输出预留版本（测试/旧调用面；生产读配置）。
+pub fn draft_ring_slots(page: usize) -> usize {
+    draft_ring_slots_for(page, DRAFT_RING_OUTPUT_RESERVE)
 }
 
 // ============================================================================

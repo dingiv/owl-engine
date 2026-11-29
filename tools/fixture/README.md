@@ -60,6 +60,8 @@ uv run --no-project python tools/fixture/concurrency_contract.py c3d --port 8136
 同长 2k prompt 预热后两路同时 decode。输出 per-stream / 聚合吞吐、相对
 solo 降幅。d7 旧档聚合 **120–135 t/s**（1.18–1.38×）；c2 双 decode 档
 `dflash2-27b-d5.toml` 聚合 **152–169 t/s**（**1.58–1.75×**，8k 约 1.53×）。
+2026-11-29 外部 3080 服务占用 PCIe 时同 build 复测 1.49–1.57×；
+把 ring 预留临时改回 2048 仍 1.31/1.48× ⇒ 环境波动，不是大 ring 回归。
 该项是性能报告，不是硬门。
 
 ## DFlash2 文本影子序列探针

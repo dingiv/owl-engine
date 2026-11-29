@@ -557,24 +557,33 @@ fn glue(c: Capacity) -> Capacity {
 /// prefill（= 在位者 ITL 上界的实现）；慢 decode 由 [`PREFILL_INTERVAL_MS`]
 /// 再兜底提前。
 ///
-/// 2026-11-28 实测（双 3090 Ti / 1.3k 对 1.3k / 第二个请求 TTFT）：
-/// - 8 拍：B TTFT **2.42–2.56s**；A 完成 3.08–3.42s（第二路被拖太久）；
-/// - 2 拍：B TTFT **1.18–1.43s**；A 完成 3.32–3.57s（几乎不伤在位者）；
-/// - 1 拍：B TTFT 1.27s 左右，但 A 完成 **3.9s**（边际收益很小、在位者明显变慢）。
-/// ⇒ 选 2 拍；片长仍由 [`PREFILL_SLICE_TOKENS`] 限。
-pub const SLICE_EVERY: usize = 2;
+/// 2026-11-29 C2 复测（单 3090 Ti / 2.6k 新请求 / 片长 256）：
+/// - 2 拍：A while-B **24.6 t/s**、during p50 **152.6ms**、B TTFT 2.28s；
+/// - 4 拍：A while-B **55.9–61.3 t/s**、during p50 **32.1–32.8ms**、
+///   B TTFT **2.65–2.73s**（一次外部负载下 3.8s）。
+/// ⇒ 短 prefill 选 4 拍：A 的典型间隔回到 solo 水平，B TTFT 只涨 ~0.4s；
+/// 片长仍由 [`PREFILL_SLICE_TOKENS`] 限。
+///
+/// **长 prefill 改用 2 拍**（`remaining > PREFILL_LONG_REMAINING`）：8.8k
+/// prompt 若也走 4 拍，B TTFT 会被 decode 配额拉到 20s 级；长请求的片数多，
+/// 每片少给 2 拍 decode 换 TTFT，短请求仍享受 4 拍平滑。
+pub const SLICE_EVERY: usize = 4;
+/// 长 prefill（剩余 > [`PREFILL_LONG_REMAINING`]）的 decode 拍数。
+pub const SLICE_EVERY_LONG: usize = 2;
+/// 短/长 prefill 的分界（token；剩余大于它走 [`SLICE_EVERY_LONG`]）。
+pub const PREFILL_LONG_REMAINING: usize = 4096;
 
 /// **时间预算兜底（ms）**：自上一片 prefill **完成**起，若在位 decode 的拍数还没到
 /// [`SLICE_EVERY`]，但墙钟已经过去这么久，就提前插下一片。
 ///
-/// 为什么需要它：`SLICE_EVERY` 是“拍数”，同样的 2 拍在 AL 高时可能是
-/// 50ms，在降级/长 ctx 时可能是 200ms。只按拍数会让第二个请求的 TTFT
+/// 为什么需要它：`SLICE_EVERY` 是“拍数”，同样的 4 拍在 AL 高时可能是
+/// 120ms，在降级/长 ctx 时可能是 300ms。只按拍数会让第二个请求的 TTFT
 /// 被第一个请求的 decode 速度拖长（实测同一 C2 配方 B 墙钟 2.6–4.0s）。
-/// 时间兜底把上界重新钉到墙钟：快 decode 仍走 2 拍（不抢在位者），
-/// 慢 decode 只走 1 拍就插片（第二个请求的 TTFT 不随 AL 漂移）。
+/// 时间兜底把上界重新钉到墙钟：快 decode 仍走 4 拍（不抢在位者），
+/// 慢 decode 提前插片（第二个请求的 TTFT 不随 AL 漂移）。
 ///
-/// 这是引擎常数：100ms 由 prefill 片本身 ~140ms + 一拍 decode 的 C2 余量
-/// 反推；不是操作员旋钮。
+/// 这是引擎常数：100ms 由 prefill 片本身 ~120–146ms + 一拍 decode
+/// 的 C2 余量反推；不是操作员旋钮。
 pub const PREFILL_INTERVAL_MS: u64 = 100;
 
 /// **缓存命中/同会话追问的 prefill 优先级加成**（2026-11-28 用户裁决）：
@@ -592,8 +601,9 @@ pub const PREFILL_AGING_MAX: u32 = 4;
 /// **有 gen 在跑时的 prefill 片长上限**（2026-11-28 用户裁决 C2）。
 ///
 /// 没有 gen 时 prefill 用满 `prefill_chunk`（TTFT 优先）；
-/// 有 gen 时每片 ≤ 此值。实机 256 tok 片含固定税约 **140ms**（32 tok
-/// 片也要 ~140ms ⇒ 下限是 launch/同步，不是 token 数）。
+/// 有 gen 时每片 ≤ 此值。2026-11-29 实测（单 3090 / 2.6k）：256 tok 片
+/// **120–146ms**、128 tok 片 **64ms**；128 片数翻倍 ⇒ B TTFT 2.7→5.1s，
+/// 192 也更差（总 decode 配额随片数增加）⇒ **256 是折中点**。
 /// 引擎常数（不设旋钮）：操作员既算不出也不该算 —— 与 `SLICE_EVERY` 同律。
 pub const PREFILL_SLICE_TOKENS: usize = 256;
 
@@ -736,14 +746,32 @@ impl PhaseSched {
             });
         }
 
-        // P1：每 `SLICE_EVERY` 拍 decode 之后插一片；若拍数没到但墙钟
+        // P1：每 `every` 拍 decode 之后插一片；若拍数没到但墙钟
         // 已经超过 [`PREFILL_INTERVAL_MS`]，也提前插片（时间预算兜底）。
+        // `every` 按**当前/下一个 owner** 的剩余长度选：短 prefill 4 拍（A 平滑），
+        // 长 prefill 2 拍（B TTFT 不被 decode 配额拖爆）。用 owner 而不是
+        // “全部 pending”：否则等在后排的短请求会把长 owner 的节奏也改成 4 拍。
+        let pacing = self
+            .prefill_owner
+            .and_then(|id| pending.iter().find(|t| t.turn == id).copied())
+            .unwrap_or_else(|| {
+                pending
+                    .iter()
+                    .min_by_key(|t| (t.prefill_left(), t.turn))
+                    .copied()
+                    .expect("pending 非空")
+            });
+        let every = if pacing.prefill_left() > PREFILL_LONG_REMAINING {
+            SLICE_EVERY_LONG
+        } else {
+            SLICE_EVERY
+        };
         let interval_due = self.decodes_since_slice > 0
             && self.last_prefill_at.is_some_and(|t| {
                 now.saturating_duration_since(t)
                     >= std::time::Duration::from_millis(PREFILL_INTERVAL_MS)
             });
-        if self.decodes_since_slice >= SLICE_EVERY || interval_due {
+        if self.decodes_since_slice >= every || interval_due {
             let t = self.pick_prefill_owned(&pending);
             self.decodes_since_slice = 0;
             self.prefill_in_flight = true;
@@ -1921,6 +1949,27 @@ mod edge_tests {
         assert_eq!(plan.turn, 5, "同剩余 ⇒ turn id 小者先");
     }
 
+    /// 长 prefill（剩余 > 4096）只等 2 拍 decode；短 prefill 等 4 拍。
+    #[test]
+    fn phase_long_prefill_uses_two_ticks() {
+        let mut p = PhaseSched::new();
+        let a = gen(1, 10, 100, 64);
+        let b = pre(2, 11, 9000, 0, 64); // 剩 9000 ⇒ 长
+        assert_eq!(
+            p.next(&[a, b], true, now0()).expect("plan").kind,
+            Kind::Decode
+        );
+        assert_eq!(
+            p.next(&[a, b], true, now0()).expect("plan").kind,
+            Kind::Decode
+        );
+        assert_eq!(
+            p.next(&[a, b], true, now0()).expect("plan").kind,
+            Kind::Prefill,
+            "长 prefill 第 3 拍必须插片（2 拍配额）"
+        );
+    }
+
     /// 时间预算兜底：拍数未到（1 拍 < SLICE_EVERY），但墙钟超过
     /// `PREFILL_INTERVAL_MS` 时，必须提前插 prefill —— 第二个请求的 TTFT
     /// 不能被在位者的慢 decode 拖长。
@@ -1930,18 +1979,27 @@ mod edge_tests {
         let a = gen(1, 10, 100, 64);
         let b = pre(2, 11, 1000, 0, 64);
         let t0 = std::time::Instant::now();
-        // 先跑满 2 拍，触发第一片 prefill（建立 last_prefill_at）
-        assert_eq!(p.next(&[a, b], true, t0).expect("plan").kind, Kind::Decode);
-        assert_eq!(
-            p.next(&[a, b], true, t0 + std::time::Duration::from_millis(1))
+        // 先跑满短 prefill 的 decode 配额，触发第一片 prefill（建立 last_prefill_at）
+        for k in 0..SLICE_EVERY {
+            assert_eq!(
+                p.next(
+                    &[a, b],
+                    true,
+                    t0 + std::time::Duration::from_millis(k as u64)
+                )
                 .expect("plan")
                 .kind,
-            Kind::Decode
-        );
+                Kind::Decode
+            );
+        }
         assert_eq!(
-            p.next(&[a, b], true, t0 + std::time::Duration::from_millis(2))
-                .expect("plan")
-                .kind,
+            p.next(
+                &[a, b],
+                true,
+                t0 + std::time::Duration::from_millis(SLICE_EVERY as u64)
+            )
+            .expect("plan")
+            .kind,
             Kind::Prefill
         );
         // 片后只走 1 拍；按拍数还差 1 拍，但墙钟已过 100ms ⇒ 提前插片

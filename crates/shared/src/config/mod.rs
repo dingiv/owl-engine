@@ -81,6 +81,7 @@
 //! | store | disk_pool_size | usize / 0(**磁盘总池**,KV 与快照共享;0 = 关层) |
 //! | store | disk_pool_dir | String / ""(磁盘内容目录;**重启扫目录回填账**;空 = 关层) |
 //! | spec | depth / draft / dumb | usize 0(off)、SpecDraft auto/mtp/dflash2、flag |
+//! | spec | draft_window / draft_ring_output_reserve | usize / 0(auto 2048)、2048(DFlash2 环窗口 / 一轮输出预留) |
 //! | store.kv | draft_kv_dtype | DraftKvDtype `bf16\|fp8` / bf16（2026-11-16 由 `[spec]` 迁入） |
 //! | ~~spec~~ | *(dflash_walk 2026-11-17 迁 `[probes] dflash_walk`：AL 消融量具，不是生产配置)* |
 //! | ~~spec~~ | *(q_alpha / q_floor / q_host 2026-11-17 退役：q 默认值已定谳，收成引擎常数；标定 dump 迁 `[probes] q_dump`)* |
@@ -1383,6 +1384,12 @@ pub struct SpecCfg {
     /// 草稿池按这个窗口做环形缓冲(不再按 pool_tokens 全量物化);
     /// 当前 NC 核只实例化 2048,写非 2048 = boot 拒(等核支持 4k/8k)。
     pub draft_window: usize,
+    /// **DFlash2 草稿环的一轮输出预留(token;缺省 2048)**。
+    /// decode 写 `prompt_end..` 时先占预留区，避免覆写 prompt 的最后一个
+    /// 滑窗；`>= max_generation_length` 时任意合法输出都不会让下一轮前缀
+    /// 命中缺窗口头。每会话固定显存 = `(2048 + 16 + reserve) * draft_per_tok`。
+    /// 0 = 不预留（只保留窗口+自块；长输出后靠 canonical 门清零兜底）。
+    pub draft_ring_output_reserve: usize,
     // **`dflash_walk` 已迁 `[probes]`**（2026-11-17）：AL 消融量具不属于生产
     // spec 配置；非 conditional 只服务 DFlash2。
     // **q 默认值已收为引擎常数**（2026-11-17）：
@@ -2145,6 +2152,7 @@ impl Default for SpecCfg {
             draft_path: None,
             dumb: false,
             draft_window: 0,
+            draft_ring_output_reserve: 2048,
             lookup: false,
             lookup_nmin: 6,
             lookup_nmax: 12,
