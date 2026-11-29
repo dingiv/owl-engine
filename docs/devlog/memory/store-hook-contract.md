@@ -1596,3 +1596,53 @@ cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
 health 200（26s 就绪）
 同 prompt 两轮：cached=736/742
 ```
+
+### 15.13 收官快照（2026-11-29）
+
+对象拆分收尾后的状态：
+
+```text
+Store
+├── sessions: SessionStore       (SessionTable + MtpStore)
+└── rel: Rel
+    ├── leg: BlockLeg
+    ├── snapshot: SnapshotStore  (state + host + layouts + bytes)
+    ├── disk: DiskStore          (kv + snap)
+    ├── gate: AdmissionStore     (policy + admission + reservations + budget + evict)
+    ├── index / ledger / world / plan
+```
+
+engine 边界：
+
+```text
+engine → Store → 复合生命周期/语义口
+engine::mem::disk_runtime → &mut impl DiskLedger（约 40 个盘层/宿主方法）
+engine 不再拿 &mut AgentSession / BlockLeg / Rel / 盘层内部账
+```
+
+提交：
+
+```text
+d34e0087 refactor(store,engine): split store ledgers and converge accounting APIs
+2bce6b6a fix(server,iface): finalize cached usage and own capture-window blocks by System
+9d026a43 refactor(store): extract AdmissionStore from Rel
+a4ec6ce7 refactor(store,engine): narrow disk I/O to DiskLedger
+```
+
+最终验证：
+
+```text
+cargo test -p owl-store --lib                         221/221 PASS
+cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
+OWL_CPU_MOCK=1 ... store_admission_gate                7/7 PASS
+cargo test -p owl-store --test snap_leg                5/5 PASS
+```
+
+服务：`8135` / PID `377456` / `health=200` / `active=0`。
+
+剩余工程债（不影响当前结构正确性）：
+
+1. `Store` 仍有约 225 个公开方法，主要是 1:1 转发；
+2. engine 仍统一经 `Store::*` 访问快照/盘/准入，尚未直接使用
+   `store.snapshot.*` / `store.disk.*` / `store.gate.*`；
+3. 后续可逐步删转发方法，让 `Store` 只保留组合根与跨域生命周期。

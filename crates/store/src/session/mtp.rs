@@ -20,11 +20,6 @@ impl MtpStore {
         Self { leg, ring }
     }
 
-    /// 是否走物理环。
-    pub fn ring(&self) -> bool {
-        self.ring
-    }
-
     /// 按草稿链需要增长块表（ring 档几何 slots=0，调用方不应走到这里）。
     pub fn ensure_for_len(&mut self, table: &mut Vec<u32>, cover: usize) -> StoreResult<()> {
         self.leg.ensure_for_len(table, cover)
