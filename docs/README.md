@@ -166,6 +166,8 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/perf/gguf-kvmem-decode-nsys.md`](devlog/perf/gguf-kvmem-decode-nsys.md) — GGUF × KVMem decode verdict (bandwidth wall)
 - ⬜ [`devlog/perf/tp2-decode-fast.md`](devlog/perf/tp2-decode-fast.md) — TP2 decode fast path + W4A8 attribution + draft-pool ring (2026-10-22)
 - ✅ [`devlog/perf/owl-dual-decode-operator-profile-2026-11-29.md`](devlog/perf/owl-dual-decode-operator-profile-2026-11-29.md) — 双 decode 算子归因：W1/W2 verify/propose、AR2 60/120KB 与 x8/x16、两阶段 finish NO-GO、OCR ignore_eos artifact（2026-11-29）
+- ✅ [`devlog/perf/gguf-regression-2026-11-30.md`](devlog/perf/gguf-regression-2026-11-30.md) — GGUF IQ4_XS 回归：schema 缺键、64MiB 捕获 slab 越界、DFlash2/MTP std 与 MTP 图 slab 预算风险（2026-11-30）
+- ✅ [`devlog/perf/gguf-optimization-2026-11-30.md`](devlog/perf/gguf-optimization-2026-11-30.md) — GGUF 单卡 INT8/FP8 裸测同速（std 差为 AL 噪声）、TP2 `tp_vocab_split` +31% decode；负结果与本地 TP2 档（2026-11-30）
 - ⬜ [`devlog/perf/dflash-optimization-handoff.md`](devlog/perf/dflash-optimization-handoff.md) — DFlash2 优化交接：lookup / W8A16 TC / 质量门 / NInfer K=1..15 (2026-10-23)
 
 ## J. Developer guide (how to change things)
