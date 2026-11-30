@@ -191,6 +191,13 @@ pub struct GgufMmq2Q6KJ128;
 pub struct GgufMmq2Iq4XsJ64;
 /// 同上(J=128)
 pub struct GgufMmq2Iq4XsJ128;
+/// IQ4_XS / J=256（M2 原型；m % 256 == 0）
+pub struct GgufMmq2Iq4XsJ256;
+pub struct GgufMmq2IQ2XSJ256;
+pub struct GgufMmq2IQ2SJ256;
+pub struct GgufMmq2Q3KJ256;
+pub struct GgufMmq2Iq3XxsJ256;
+pub struct GgufMmq2Iq3SJ256;
 /// `owl_mmq2_iq3s_j64` —— IQ3_S int8-MMA prefill(J=64)
 pub struct GgufMmq2Iq3SJ64;
 /// 同上(J=128)
@@ -206,6 +213,19 @@ pub struct GgufMmq2Q6KJ16;
 pub struct GgufMmq2IQ4XSJ16;
 pub struct GgufMmq2IQ3SJ16;
 pub struct GgufMmq2IQ3XXSJ16;
+
+/// J=8（m ≤ 8；DFlash verify depth+1 = 8 的零空转档；2026-11-30 复位）
+pub struct GgufMmq2Q8_0J8;
+pub struct GgufMmq2Q4KJ8;
+pub struct GgufMmq2Q5KJ8;
+pub struct GgufMmq2Q6KJ8;
+pub struct GgufMmq2IQ4XSJ8;
+pub struct GgufMmq2IQ3SJ8;
+pub struct GgufMmq2IQ3XXSJ8;
+pub struct GgufMmq2Q3KJ8;
+pub struct GgufMmq2IQ2SJ8;
+pub struct GgufMmq2IQ2XSJ8;
+pub struct GgufMmq2IQ2XXSJ8;
 
 /// J=16,SRAM 布局 = Q3_K / Q2_K(2026-10-21 第二刀;小 m 专用)
 pub struct GgufMmq2Q3KJ16;
@@ -264,6 +284,12 @@ gguf_mmq2_spec!(GgufMmq2Q6KJ64, crate::family::gguf::MMQ2_Q6K_J64);
 gguf_mmq2_spec!(GgufMmq2Q6KJ128, crate::family::gguf::MMQ2_Q6K_J128);
 gguf_mmq2_spec!(GgufMmq2Iq4XsJ64, crate::family::gguf::MMQ2_IQ4XS_J64);
 gguf_mmq2_spec!(GgufMmq2Iq4XsJ128, crate::family::gguf::MMQ2_IQ4XS_J128);
+gguf_mmq2_spec!(GgufMmq2Iq4XsJ256, crate::family::gguf::MMQ2_IQ4XS_J256);
+gguf_mmq2_spec!(GgufMmq2IQ2XSJ256, crate::family::gguf::MMQ2_IQ2XS_J256);
+gguf_mmq2_spec!(GgufMmq2IQ2SJ256, crate::family::gguf::MMQ2_IQ2S_J256);
+gguf_mmq2_spec!(GgufMmq2Q3KJ256, crate::family::gguf::MMQ2_Q3K_J256);
+gguf_mmq2_spec!(GgufMmq2Iq3XxsJ256, crate::family::gguf::MMQ2_IQ3XXS_J256);
+gguf_mmq2_spec!(GgufMmq2Iq3SJ256, crate::family::gguf::MMQ2_IQ3S_J256);
 gguf_mmq2_spec!(GgufMmq2Iq3SJ64, crate::family::gguf::MMQ2_IQ3S_J64);
 gguf_mmq2_spec!(GgufMmq2Iq3SJ128, crate::family::gguf::MMQ2_IQ3S_J128);
 gguf_mmq2_spec!(GgufMmq2Iq3XxsJ64, crate::family::gguf::MMQ2_IQ3XXS_J64);
@@ -275,6 +301,18 @@ gguf_mmq2_spec!(GgufMmq2Q6KJ16, crate::family::gguf::MMQ2_Q6K_J16);
 gguf_mmq2_spec!(GgufMmq2IQ4XSJ16, crate::family::gguf::MMQ2_IQ4XS_J16);
 gguf_mmq2_spec!(GgufMmq2IQ3SJ16, crate::family::gguf::MMQ2_IQ3S_J16);
 gguf_mmq2_spec!(GgufMmq2IQ3XXSJ16, crate::family::gguf::MMQ2_IQ3XXS_J16);
+
+gguf_mmq2_spec!(GgufMmq2Q8_0J8, crate::family::gguf::MMQ2_Q8_0_J8);
+gguf_mmq2_spec!(GgufMmq2Q4KJ8, crate::family::gguf::MMQ2_Q4K_J8);
+gguf_mmq2_spec!(GgufMmq2Q5KJ8, crate::family::gguf::MMQ2_Q5K_J8);
+gguf_mmq2_spec!(GgufMmq2Q6KJ8, crate::family::gguf::MMQ2_Q6K_J8);
+gguf_mmq2_spec!(GgufMmq2IQ4XSJ8, crate::family::gguf::MMQ2_IQ4XS_J8);
+gguf_mmq2_spec!(GgufMmq2IQ3SJ8, crate::family::gguf::MMQ2_IQ3S_J8);
+gguf_mmq2_spec!(GgufMmq2IQ3XXSJ8, crate::family::gguf::MMQ2_IQ3XXS_J8);
+gguf_mmq2_spec!(GgufMmq2Q3KJ8, crate::family::gguf::MMQ2_Q3K_J8);
+gguf_mmq2_spec!(GgufMmq2IQ2SJ8, crate::family::gguf::MMQ2_IQ2S_J8);
+gguf_mmq2_spec!(GgufMmq2IQ2XSJ8, crate::family::gguf::MMQ2_IQ2XS_J8);
+gguf_mmq2_spec!(GgufMmq2IQ2XXSJ8, crate::family::gguf::MMQ2_IQ2XXS_J8);
 gguf_mmq2_spec!(GgufMmq2Q3KJ16, crate::family::gguf::MMQ2_Q3K_J16);
 gguf_mmq2_spec!(GgufMmq2IQ2SJ16, crate::family::gguf::MMQ2_IQ2S_J16);
 gguf_mmq2_spec!(GgufMmq2IQ2XSJ16, crate::family::gguf::MMQ2_IQ2XS_J16);
@@ -790,6 +828,12 @@ pub static MMQ2_Q6K_J64: KernelMeta = meta_of::<GgufMmq2Q6KJ64>();
 pub static MMQ2_Q6K_J128: KernelMeta = meta_of::<GgufMmq2Q6KJ128>();
 pub static MMQ2_IQ4XS_J64: KernelMeta = meta_of::<GgufMmq2Iq4XsJ64>();
 pub static MMQ2_IQ4XS_J128: KernelMeta = meta_of::<GgufMmq2Iq4XsJ128>();
+pub static MMQ2_IQ4XS_J256: KernelMeta = meta_of::<GgufMmq2Iq4XsJ256>();
+pub static MMQ2_IQ2XS_J256: KernelMeta = meta_of::<GgufMmq2IQ2XSJ256>();
+pub static MMQ2_IQ2S_J256: KernelMeta = meta_of::<GgufMmq2IQ2SJ256>();
+pub static MMQ2_Q3K_J256: KernelMeta = meta_of::<GgufMmq2Q3KJ256>();
+pub static MMQ2_IQ3XXS_J256: KernelMeta = meta_of::<GgufMmq2Iq3XxsJ256>();
+pub static MMQ2_IQ3S_J256: KernelMeta = meta_of::<GgufMmq2Iq3SJ256>();
 pub static MMQ2_IQ3S_J64: KernelMeta = meta_of::<GgufMmq2Iq3SJ64>();
 pub static MMQ2_IQ3S_J128: KernelMeta = meta_of::<GgufMmq2Iq3SJ128>();
 pub static MMQ2_IQ3XXS_J64: KernelMeta = meta_of::<GgufMmq2Iq3XxsJ64>();
@@ -804,6 +848,17 @@ pub static MMQ2_IQ3XXS_J16: KernelMeta = meta_of::<GgufMmq2IQ3XXSJ16>();
 pub static MMQ2_Q3K_J16: KernelMeta = meta_of::<GgufMmq2Q3KJ16>();
 pub static MMQ2_IQ2S_J16: KernelMeta = meta_of::<GgufMmq2IQ2SJ16>();
 pub static MMQ2_IQ2XS_J16: KernelMeta = meta_of::<GgufMmq2IQ2XSJ16>();
+pub static MMQ2_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2Q8_0J8>();
+pub static MMQ2_Q4K_J8: KernelMeta = meta_of::<GgufMmq2Q4KJ8>();
+pub static MMQ2_Q5K_J8: KernelMeta = meta_of::<GgufMmq2Q5KJ8>();
+pub static MMQ2_Q6K_J8: KernelMeta = meta_of::<GgufMmq2Q6KJ8>();
+pub static MMQ2_IQ4XS_J8: KernelMeta = meta_of::<GgufMmq2IQ4XSJ8>();
+pub static MMQ2_IQ3S_J8: KernelMeta = meta_of::<GgufMmq2IQ3SJ8>();
+pub static MMQ2_IQ3XXS_J8: KernelMeta = meta_of::<GgufMmq2IQ3XXSJ8>();
+pub static MMQ2_Q3K_J8: KernelMeta = meta_of::<GgufMmq2Q3KJ8>();
+pub static MMQ2_IQ2S_J8: KernelMeta = meta_of::<GgufMmq2IQ2SJ8>();
+pub static MMQ2_IQ2XS_J8: KernelMeta = meta_of::<GgufMmq2IQ2XSJ8>();
+pub static MMQ2_IQ2XXS_J8: KernelMeta = meta_of::<GgufMmq2IQ2XXSJ8>();
 pub static MMQ2_Q3K_J64: KernelMeta = meta_of::<GgufMmq2Q3KJ64>();
 pub static MMQ2_Q3K_J128: KernelMeta = meta_of::<GgufMmq2Q3KJ128>();
 pub static MMQ2_IQ2S_J64: KernelMeta = meta_of::<GgufMmq2IQ2SJ64>();

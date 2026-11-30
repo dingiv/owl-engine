@@ -460,6 +460,16 @@ impl SelectRuntime {
         record_phase("select.view", ms);
     }
 
+    /// 视图装配的 host 段（页表构造 + 预算裁剪）。
+    pub(crate) fn note_view_assemble(&mut self, ms: f64) {
+        record_phase("select.view.assemble", ms);
+    }
+
+    /// 视图页表写设备段（`write_select_view_all`；含同流等待）。
+    pub(crate) fn note_view_write(&mut self, ms: f64) {
+        record_phase("select.view.write", ms);
+    }
+
     pub(crate) fn note_reconcile(&mut self, ms: f64) {
         self.prof.reconcile_ms += ms;
         record_phase("select.reconcile", ms);

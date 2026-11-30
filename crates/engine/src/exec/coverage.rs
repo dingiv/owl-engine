@@ -2104,7 +2104,12 @@ impl<D: DeviceClient> RunningEngine<D> {
             view_pages.truncate(cap);
         }
         let view_tokens = view_pages.len() * page;
+        self.sel
+            .note_view_assemble(t_view.elapsed().as_secs_f64() * 1000.0);
+        let t_write = std::time::Instant::now();
         self.write_select_view_all(&view_pages).await?;
+        self.sel
+            .note_view_write(t_write.elapsed().as_secs_f64() * 1000.0);
         // B-3d:视图态落引擎(供 decode 每步展开);位置方案 A ⇒ 位置一律原样。
         // ⚠️ **只在 `select_decode` 档落** —— 否则 dense 对照臂也会用上视图,
         // 那就没有对照了(踩过:直觉写法会两臂同视图)。

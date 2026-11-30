@@ -222,6 +222,13 @@ OWL_MMQ2_WRAP(owl_mmq2_q6k_j128, GGML_TYPE_Q6_K, 128)
 // vendor2 目录里没有它的 MMQ 配置 ⇒ 不进本臂(仍走 cuBLAS/MMVQ)。
 OWL_MMQ2_WRAP(owl_mmq2_iq4xs_j64, GGML_TYPE_IQ4_XS, 64)
 OWL_MMQ2_WRAP(owl_mmq2_iq4xs_j128, GGML_TYPE_IQ4_XS, 128)
+// M2 J=256 原型（仅 IQ4_XS；m 为 256 倍数时启用，否则回 J128）
+OWL_MMQ2_WRAP(owl_mmq2_iq4xs_j256, GGML_TYPE_IQ4_XS, 256)
+OWL_MMQ2_WRAP(owl_mmq2_iq3s_j256, GGML_TYPE_IQ3_S, 256)
+OWL_MMQ2_WRAP(owl_mmq2_iq3xxs_j256, GGML_TYPE_IQ3_XXS, 256)
+OWL_MMQ2_WRAP(owl_mmq2_q3k_j256, GGML_TYPE_Q3_K, 256)
+OWL_MMQ2_WRAP(owl_mmq2_iq2s_j256, GGML_TYPE_IQ2_S, 256)
+OWL_MMQ2_WRAP(owl_mmq2_iq2xs_j256, GGML_TYPE_IQ2_XS, 256)
 OWL_MMQ2_WRAP(owl_mmq2_iq3s_j64, GGML_TYPE_IQ3_S, 64)
 OWL_MMQ2_WRAP(owl_mmq2_iq3s_j128, GGML_TYPE_IQ3_S, 128)
 OWL_MMQ2_WRAP(owl_mmq2_iq3xxs_j64, GGML_TYPE_IQ3_XXS, 64)
@@ -254,11 +261,21 @@ OWL_MMQ2_WRAP(owl_mmq2_q2k_j128, GGML_TYPE_Q2_K, 128)
 // 有 8/64 的有用行 ⇒ 4× 的 MMA 浪费;J=16 同样一次读权重(ntx=ceil(8/16)=1),
 // 但只算 16 行 ⇒ 实测 MMQ2 m=8 从 81 µs 降到 ~35 µs(29 MB 张量)。
 
-// ---- J=8 档 **已撤**(2026-10-21):compute-sanitizer 实证 `owl_mmq2_*_j8`
-// 在长 ctx / 虚拟化档**越界读**(verify 图 warmup 即报,错位 `+0x1210`),
-// 换回 J=16 后同一序列全清。J=8 只值 −4.1 ms/轮(−7%),不值得带未定谳的
-// 越界 ⇒ 撤档,`mmq2_j` 退化为 16/64/128 三段。复查路子:lineinfo 构建 +
-// compute-sanitizer 打源码行(J=8 的 `load_tiles`/`K_vram` 假设待查)。
+// ---- J=8 档（2026-11-30 复位）--------------------------------------------
+// 历史：2026-10-21 因 `tile_y` 越界撤档。该越界已由 `mmq.cuh` 的 P3 守卫
+// （`l < J*MMQ_TILE_Y_K` 补 0）+ wrapper 的 `m_pad` 修掉；现在重新启用。
+// 配置表：J=8 用 I=128 / 256 线程（J=16 才是 I=64 / 128 线程）。
+OWL_MMQ2_WRAP(owl_mmq2_q8_0_j8, GGML_TYPE_Q8_0, 8)
+OWL_MMQ2_WRAP(owl_mmq2_q4k_j8, GGML_TYPE_Q4_K, 8)
+OWL_MMQ2_WRAP(owl_mmq2_q5k_j8, GGML_TYPE_Q5_K, 8)
+OWL_MMQ2_WRAP(owl_mmq2_q6k_j8, GGML_TYPE_Q6_K, 8)
+OWL_MMQ2_WRAP(owl_mmq2_iq4xs_j8, GGML_TYPE_IQ4_XS, 8)
+OWL_MMQ2_WRAP(owl_mmq2_iq3s_j8, GGML_TYPE_IQ3_S, 8)
+OWL_MMQ2_WRAP(owl_mmq2_iq3xxs_j8, GGML_TYPE_IQ3_XXS, 8)
+OWL_MMQ2_WRAP(owl_mmq2_q3k_j8, GGML_TYPE_Q3_K, 8)
+OWL_MMQ2_WRAP(owl_mmq2_iq2s_j8, GGML_TYPE_IQ2_S, 8)
+OWL_MMQ2_WRAP(owl_mmq2_iq2xs_j8, GGML_TYPE_IQ2_XS, 8)
+OWL_MMQ2_WRAP(owl_mmq2_iq2xxs_j8, GGML_TYPE_IQ2_XXS, 8)
 
 OWL_MMQ2_WRAP(owl_mmq2_q8_0_j16, GGML_TYPE_Q8_0, 16)
 OWL_MMQ2_WRAP(owl_mmq2_q4k_j16, GGML_TYPE_Q4_K, 16)

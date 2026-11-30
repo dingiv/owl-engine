@@ -819,7 +819,7 @@ pub mod gguf {
 
     /// **head 版 int8-MMA MMQ**(W-2f):几何 = `{grid:(n/128, m/J, 1), block:(32,8), smem}`
     pub fn mmq2(ty: GgmlTy, m: usize, n: usize) -> KernelPick {
-        let j = fam::mmq2_j(m);
+        let j = fam::mmq2_j_for(ty, m);
         // ⚠️ smem **逐型**(X 面 stride:76 / 84 / 100;见 `mmq2_sram_stride_for`)
         let (grid, block, _) = fam::mmq2_geom(m, n, j);
         let smem = fam::mmq2_smem_for(ty, j) as u32;
@@ -842,6 +842,17 @@ pub mod gguf {
             fam::MMQ2_Q3K_J16 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q3KJ16>(shape),
             fam::MMQ2_IQ2S_J16 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2SJ16>(shape),
             fam::MMQ2_IQ2XS_J16 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2XSJ16>(shape),
+            fam::MMQ2_Q8_0_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q8_0J8>(shape),
+            fam::MMQ2_Q4K_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q4KJ8>(shape),
+            fam::MMQ2_Q5K_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q5KJ8>(shape),
+            fam::MMQ2_Q6K_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q6KJ8>(shape),
+            fam::MMQ2_IQ4XS_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ4XSJ8>(shape),
+            fam::MMQ2_IQ3S_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ3SJ8>(shape),
+            fam::MMQ2_IQ3XXS_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ3XXSJ8>(shape),
+            fam::MMQ2_Q3K_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q3KJ8>(shape),
+            fam::MMQ2_IQ2S_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2SJ8>(shape),
+            fam::MMQ2_IQ2XS_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2XSJ8>(shape),
+            fam::MMQ2_IQ2XXS_J8 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2XXSJ8>(shape),
             fam::MMQ2_Q8_0_J64 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q8_0J64>(shape),
             fam::MMQ2_Q8_0_J128 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q8_0J128>(shape),
             fam::MMQ2_Q4K_J64 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q4KJ64>(shape),
@@ -852,6 +863,12 @@ pub mod gguf {
             fam::MMQ2_Q6K_J128 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q6KJ128>(shape),
             fam::MMQ2_IQ4XS_J64 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq4XsJ64>(shape),
             fam::MMQ2_IQ4XS_J128 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq4XsJ128>(shape),
+            fam::MMQ2_IQ4XS_J256 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq4XsJ256>(shape),
+            fam::MMQ2_IQ2XS_J256 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2XSJ256>(shape),
+            fam::MMQ2_IQ2S_J256 => KernelPick::of::<crate::ops::gguf::GgufMmq2IQ2SJ256>(shape),
+            fam::MMQ2_Q3K_J256 => KernelPick::of::<crate::ops::gguf::GgufMmq2Q3KJ256>(shape),
+            fam::MMQ2_IQ3XXS_J256 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq3XxsJ256>(shape),
+            fam::MMQ2_IQ3S_J256 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq3SJ256>(shape),
             fam::MMQ2_IQ3S_J64 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq3SJ64>(shape),
             fam::MMQ2_IQ3S_J128 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq3SJ128>(shape),
             fam::MMQ2_IQ3XXS_J64 => KernelPick::of::<crate::ops::gguf::GgufMmq2Iq3XxsJ64>(shape),

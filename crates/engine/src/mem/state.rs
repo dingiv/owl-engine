@@ -2806,8 +2806,8 @@ impl KvBank {
         if !ctx.geom.is_int8() {
             return Ok(None);
         }
-        const NPARTS: usize = 8;
-        const MAX_T: usize = 1024;
+        const NPARTS: usize = 4;
+        const MAX_T: usize = 2048;
         let dims = ctx.geom.dims;
         let n = NPARTS * MAX_T * dims.hq * (dims.hd + 2);
         let b = zero_block_dt(face, n, Dtype::F32, "prefill.split").await?;

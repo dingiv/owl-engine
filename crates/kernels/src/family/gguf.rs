@@ -390,14 +390,20 @@ pub const MMQ2_Q6K_J128: &str = "owl_mmq2_q6k_j128";
 pub const MMQ2_IQ4XS_J64: &str = "owl_mmq2_iq4xs_j64";
 /// IQ4_XS / J=128
 pub const MMQ2_IQ4XS_J128: &str = "owl_mmq2_iq4xs_j128";
+/// IQ4_XS / J=256（M2 原型；仅 m % 256 == 0）
+pub const MMQ2_IQ4XS_J256: &str = "owl_mmq2_iq4xs_j256";
 /// IQ3_S / J=64
 pub const MMQ2_IQ3S_J64: &str = "owl_mmq2_iq3s_j64";
 /// IQ3_S / J=128
 pub const MMQ2_IQ3S_J128: &str = "owl_mmq2_iq3s_j128";
+/// 同上（J=256；M2 原型，m % 256 == 0）
+pub const MMQ2_IQ3S_J256: &str = "owl_mmq2_iq3s_j256";
 /// IQ3_XXS / J=64
 pub const MMQ2_IQ3XXS_J64: &str = "owl_mmq2_iq3xxs_j64";
 /// IQ3_XXS / J=128
 pub const MMQ2_IQ3XXS_J128: &str = "owl_mmq2_iq3xxs_j128";
+/// 同上（J=256；M2 原型，m % 256 == 0）
+pub const MMQ2_IQ3XXS_J256: &str = "owl_mmq2_iq3xxs_j256";
 
 /// 每 CTA 的权重行数(**J=16 档 = 64**、其余 = 128;与 `mmq-config-ampere` 同源)。
 ///
@@ -407,7 +413,7 @@ pub const MMQ2_IQ3XXS_J128: &str = "owl_mmq2_iq3xxs_j128";
 /// SM 覆盖×2,仍是"一发一 tile"**无 fixup / 无工作区**。
 /// 不变量:`I = rows_per_warp(16) × nwarps` ⇒ 128 线程时 64、256 线程时 128。
 pub const fn mmq2_i(m: usize) -> usize {
-    if mmq2_j(m) == MMQ2_SMALL_J {
+    if mmq2_j(m) <= MMQ2_SMALL_J {
         64
     } else {
         128
@@ -435,24 +441,57 @@ pub const MMQ2_QK: usize = 128;
 /// smem 的 X 面字节(X tile:I × sram_stride × 4;四种型的 sram_stride 都是 76)
 pub const MMQ2_SMEM_X: usize = MMQ2_I * 76 * 4;
 
+/// J=256 入口（M2 原型；仅 `m % 256 == 0` 时启用）。
+pub const fn mmq2_entry_j256(ty: GgmlTy) -> Option<&'static str> {
+    Some(match ty {
+        GgmlTy::Iq4Xs => MMQ2_IQ4XS_J256,
+        GgmlTy::Iq3S => MMQ2_IQ3S_J256,
+        GgmlTy::Iq3Xxs => MMQ2_IQ3XXS_J256,
+        GgmlTy::Q3K => MMQ2_Q3K_J256,
+        GgmlTy::Iq2S => MMQ2_IQ2S_J256,
+        GgmlTy::Iq2Xs => MMQ2_IQ2XS_J256,
+        _ => return None,
+    })
+}
+
 /// 型 → (量化入口, MMQ 入口 J64/J128);`None` = 本臂未移植
 pub const fn mmq2_entry_for(ty: GgmlTy, m: usize) -> Option<&'static str> {
-    let (e16, e64, e128) = match ty {
-        GgmlTy::Q8_0 => (MMQ2_Q8_0_J16, MMQ2_Q8_0_J64, MMQ2_Q8_0_J128),
-        GgmlTy::Q4K => (MMQ2_Q4K_J16, MMQ2_Q4K_J64, MMQ2_Q4K_J128),
-        GgmlTy::Q5K => (MMQ2_Q5K_J16, MMQ2_Q5K_J64, MMQ2_Q5K_J128),
-        GgmlTy::Q6K => (MMQ2_Q6K_J16, MMQ2_Q6K_J64, MMQ2_Q6K_J128),
-        GgmlTy::Iq4Xs => (MMQ2_IQ4XS_J16, MMQ2_IQ4XS_J64, MMQ2_IQ4XS_J128),
-        GgmlTy::Iq3S => (MMQ2_IQ3S_J16, MMQ2_IQ3S_J64, MMQ2_IQ3S_J128),
-        GgmlTy::Iq3Xxs => (MMQ2_IQ3XXS_J16, MMQ2_IQ3XXS_J64, MMQ2_IQ3XXS_J128),
+    let (e8, e16, e64, e128) = match ty {
+        GgmlTy::Q8_0 => (MMQ2_Q8_0_J8, MMQ2_Q8_0_J16, MMQ2_Q8_0_J64, MMQ2_Q8_0_J128),
+        GgmlTy::Q4K => (MMQ2_Q4K_J8, MMQ2_Q4K_J16, MMQ2_Q4K_J64, MMQ2_Q4K_J128),
+        GgmlTy::Q5K => (MMQ2_Q5K_J8, MMQ2_Q5K_J16, MMQ2_Q5K_J64, MMQ2_Q5K_J128),
+        GgmlTy::Q6K => (MMQ2_Q6K_J8, MMQ2_Q6K_J16, MMQ2_Q6K_J64, MMQ2_Q6K_J128),
+        GgmlTy::Iq4Xs => (
+            MMQ2_IQ4XS_J8,
+            MMQ2_IQ4XS_J16,
+            MMQ2_IQ4XS_J64,
+            MMQ2_IQ4XS_J128,
+        ),
+        GgmlTy::Iq3S => (MMQ2_IQ3S_J8, MMQ2_IQ3S_J16, MMQ2_IQ3S_J64, MMQ2_IQ3S_J128),
+        GgmlTy::Iq3Xxs => (
+            MMQ2_IQ3XXS_J8,
+            MMQ2_IQ3XXS_J16,
+            MMQ2_IQ3XXS_J64,
+            MMQ2_IQ3XXS_J128,
+        ),
         // 2026-10-21 第二刀:**只挂 J=16**(小 m)。m > 16 仍回 tile ——
         // MMQ 的 ntx = ceil(m/J) 按 token 窗重读权重,prefill 侧本刀不动。
         // 2026-10-21 第二刀只挂 J=16;2026-10-27(worktree iq3-perf)补齐 J=64/128:
         // UD-IQ3_S 里这六型占 18.5% 字节,prefill(m=2048)落 tile 臂吃掉 16% 核时。
-        GgmlTy::Q3K => (MMQ2_Q3K_J16, MMQ2_Q3K_J64, MMQ2_Q3K_J128),
-        GgmlTy::Iq2S => (MMQ2_IQ2S_J16, MMQ2_IQ2S_J64, MMQ2_IQ2S_J128),
-        GgmlTy::Iq2Xs => (MMQ2_IQ2XS_J16, MMQ2_IQ2XS_J64, MMQ2_IQ2XS_J128),
-        GgmlTy::Iq2Xxs => (MMQ2_IQ2XXS_J16, MMQ2_IQ2XXS_J64, MMQ2_IQ2XXS_J128),
+        GgmlTy::Q3K => (MMQ2_Q3K_J8, MMQ2_Q3K_J16, MMQ2_Q3K_J64, MMQ2_Q3K_J128),
+        GgmlTy::Iq2S => (MMQ2_IQ2S_J8, MMQ2_IQ2S_J16, MMQ2_IQ2S_J64, MMQ2_IQ2S_J128),
+        GgmlTy::Iq2Xs => (
+            MMQ2_IQ2XS_J8,
+            MMQ2_IQ2XS_J16,
+            MMQ2_IQ2XS_J64,
+            MMQ2_IQ2XS_J128,
+        ),
+        GgmlTy::Iq2Xxs => (
+            MMQ2_IQ2XXS_J8,
+            MMQ2_IQ2XXS_J16,
+            MMQ2_IQ2XXS_J64,
+            MMQ2_IQ2XXS_J128,
+        ),
         // IQ1_S **暂不挂**(2026-10-27):它的激活布局必须是 DS4
         // (`mmq.cuh::mmq_get_q8_1_ds_layout`,与 Q4_K/Q5_K 同族;按 D4 喂会出 inf)。
         // 改成 DS4 后**引擎输出连贯**,但本仓现有的对拍门拿不到可信参考:
@@ -474,7 +513,15 @@ pub const fn mmq2_entry_for(ty: GgmlTy, m: usize) -> Option<&'static str> {
         }
         _ => return None,
     };
-    Some(if m <= MMQ2_SMALL_J {
+    if m >= 256 && m % 256 == 0 {
+        match mmq2_entry_j256(ty) {
+            Some(e) => return Some(e),
+            None => {}
+        }
+    }
+    Some(if m <= MMQ2_TINY_J {
+        e8
+    } else if m <= MMQ2_SMALL_J {
         e16
     } else if m >= MMQ2_I {
         e128
@@ -593,7 +640,7 @@ pub fn mmq2_geom(m: usize, n: usize, j: usize) -> ((u32, u32, u32), (u32, u32, u
 /// 单测 `mmq2_smem_matches_formula` 钉住)
 pub const fn mmq2_smem(j: usize) -> usize {
     // I / nthreads 按 J 档(J=16 ⇒ 64/128);与 config 表逐项同源
-    let i = if j == MMQ2_SMALL_J {
+    let i = if j <= MMQ2_SMALL_J {
         MMQ2_SMALL_I
     } else {
         MMQ2_I
@@ -627,15 +674,37 @@ pub const MMQ2_IQ2S_J16: &str = "owl_mmq2_iq2s_j16";
 /// `owl_mmq2_iq2xs_j16`(小 m;J=16;SRAM 布局 = Q3_K)
 pub const MMQ2_IQ2XS_J16: &str = "owl_mmq2_iq2xs_j16";
 
+// ---- J=8（m ≤ 8；DFlash verify depth+1 = 8 的零空转档；2026-11-30 复位）----
+// 历史：2026-10-21 因 `tile_y` 越界撤档；现在 P3（`mmq.cuh` 的
+// `l < J*MMQ_TILE_Y_K` 守卫）+ `m_pad` 已在，重新启用。配置表用
+// I=128 / 256 线程（J=16 才是 I=64 / 128 线程）。
+pub const MMQ2_Q8_0_J8: &str = "owl_mmq2_q8_0_j8";
+pub const MMQ2_Q4K_J8: &str = "owl_mmq2_q4k_j8";
+pub const MMQ2_Q5K_J8: &str = "owl_mmq2_q5k_j8";
+pub const MMQ2_Q6K_J8: &str = "owl_mmq2_q6k_j8";
+pub const MMQ2_IQ4XS_J8: &str = "owl_mmq2_iq4xs_j8";
+pub const MMQ2_IQ3S_J8: &str = "owl_mmq2_iq3s_j8";
+pub const MMQ2_IQ3XXS_J8: &str = "owl_mmq2_iq3xxs_j8";
+pub const MMQ2_Q3K_J8: &str = "owl_mmq2_q3k_j8";
+pub const MMQ2_IQ2S_J8: &str = "owl_mmq2_iq2s_j8";
+pub const MMQ2_IQ2XS_J8: &str = "owl_mmq2_iq2xs_j8";
+pub const MMQ2_IQ2XXS_J8: &str = "owl_mmq2_iq2xxs_j8";
+
 /// Q3_K / J=64,128(2026-10-27 补;此前 m>16 落 tile 臂)
 pub const MMQ2_Q3K_J64: &str = "owl_mmq2_q3k_j64";
 pub const MMQ2_Q3K_J128: &str = "owl_mmq2_q3k_j128";
+/// 同上（J=256；M2 原型，m % 256 == 0）
+pub const MMQ2_Q3K_J256: &str = "owl_mmq2_q3k_j256";
 /// IQ2_S / J=64,128
 pub const MMQ2_IQ2S_J64: &str = "owl_mmq2_iq2s_j64";
 pub const MMQ2_IQ2S_J128: &str = "owl_mmq2_iq2s_j128";
+/// 同上（J=256；M2 原型，m % 256 == 0）
+pub const MMQ2_IQ2S_J256: &str = "owl_mmq2_iq2s_j256";
 /// IQ2_XS / J=64,128
 pub const MMQ2_IQ2XS_J64: &str = "owl_mmq2_iq2xs_j64";
 pub const MMQ2_IQ2XS_J128: &str = "owl_mmq2_iq2xs_j128";
+/// 同上（J=256；M2 原型，m % 256 == 0）
+pub const MMQ2_IQ2XS_J256: &str = "owl_mmq2_iq2xs_j256";
 /// IQ2_XXS / J=16,64,128(2026-10-27 新挂;此前无 MMQ2 入口)
 pub const MMQ2_IQ2XXS_J16: &str = "owl_mmq2_iq2xxs_j16";
 pub const MMQ2_IQ2XXS_J64: &str = "owl_mmq2_iq2xxs_j64";
@@ -688,13 +757,27 @@ pub const fn mmq2_smem_for(ty: GgmlTy, j: usize) -> usize {
 ///   而 `ntx = ceil(m/J)` 两档都是 1 ⇒ **权重流量不变**,只砍无效算力;
 /// - `m < 128` ⇒ J=64;`m ≥ 128` ⇒ J=128。
 pub const fn mmq2_j(m: usize) -> usize {
-    if m <= MMQ2_SMALL_J {
+    if m <= MMQ2_TINY_J {
+        8
+    } else if m <= MMQ2_SMALL_J {
         16
     } else if m >= MMQ2_I {
         128
     } else {
         64
     }
+}
+
+/// **按型取 J**：IQ4_XS 的 M2 原型在 `m % 256 == 0` 时走 J=256；
+/// 其余型/形状仍走 [`mmq2_j`]。
+pub const fn mmq2_j_for(ty: GgmlTy, m: usize) -> usize {
+    if m >= 256 && m % 256 == 0 {
+        match mmq2_entry_j256(ty) {
+            Some(_) => return 256,
+            None => {}
+        }
+    }
+    mmq2_j(m)
 }
 
 /// **激活量化的几何**:`grid = (n_tokens, ceil(k/(4·BLK)), 1)`、`block = (BLK,1,1)`
@@ -1389,5 +1472,37 @@ mod tests {
             // 字节数必须能被元素数整除后的位宽整除域成立(fp16 尺度对齐)
             assert!(bb >= be / 8, "{:?} 块字节数低于下界", t);
         }
+    }
+    /// J=256 原型（2026-11-30）：入口/几何/smem 必须同源；Q4K/Q5K 因 stack 过深不启用。
+    #[test]
+    fn mmq2_j256_geometry_and_entry() {
+        assert_eq!(mmq2_j_for(GgmlTy::Iq4Xs, 2048), 256);
+        assert_eq!(mmq2_j_for(GgmlTy::Iq4Xs, 2112), 128);
+        assert_eq!(mmq2_entry_for(GgmlTy::Iq4Xs, 2048), Some(MMQ2_IQ4XS_J256));
+        assert_eq!(mmq2_entry_for(GgmlTy::Iq3S, 2048), Some(MMQ2_IQ3S_J256));
+        assert_eq!(mmq2_entry_for(GgmlTy::Q4K, 2048), Some(MMQ2_Q4K_J128));
+        assert_eq!(mmq2_j_for(GgmlTy::Q4K, 2048), 128);
+        assert_eq!(mmq2_smem_for(GgmlTy::Iq4Xs, 256), 76800);
+        let ((gx, gy, gz), (bx, by, bz), _) = mmq2_geom(2048, 5120, 256);
+        assert_eq!((gy, gz), (1, 1));
+        assert_eq!((bx, by, bz), (32, 8, 1));
+        assert_eq!(gx, (5120 / 128) * (2048 / 256));
+    }
+
+    /// J=8 小 m 档（2026-11-30 复位）：J/I/线程/入口/几何必须同源。
+    #[test]
+    fn mmq2_tiny_j8_geometry_and_entry() {
+        assert_eq!(mmq2_j(4), MMQ2_TINY_J);
+        assert_eq!(mmq2_j(8), MMQ2_TINY_J);
+        assert_eq!(mmq2_j(9), MMQ2_SMALL_J);
+        assert_eq!(mmq2_i(8), MMQ2_SMALL_I);
+        assert_eq!(mmq2_threads(8), 128);
+        assert_eq!(mmq2_entry_for(GgmlTy::Iq3S, 8), Some(MMQ2_IQ3S_J8));
+        assert_eq!(mmq2_entry_for(GgmlTy::Iq3S, 9), Some(MMQ2_IQ3S_J16));
+        let ((gx, gy, gz), (bx, by, bz), smem) = mmq2_geom(8, 128, 8);
+        assert_eq!((gy, gz), (1, 1));
+        assert_eq!((bx, by, bz), (32, 4, 1));
+        assert_eq!(gx, 2, "n=128 / I=64 ⇒ 2 个 y tile");
+        assert!(smem > 0);
     }
 }

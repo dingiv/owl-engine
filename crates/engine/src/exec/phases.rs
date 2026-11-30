@@ -14,6 +14,17 @@ use owl_models::ops::PlanNode; // ⚙ diag:池叶 → 块 id(写者足迹取证)
 /// 而 append 场景所需的**末边界快照**永远在。
 const SNAP_EVERY: usize = 4;
 
+/// **生成段第一个页边界** = 下一轮 follow-up 的尾快照。
+///
+/// 生成段的页边界默认是 `Transient`（逐出即丢）：链一往前它就失去价值。
+/// 但 prompt 结束后的**第一个**页边界不同 —— 下一轮同一会话的 prompt
+/// 必然从它之后继续；如果它被逐出，`reuse_face` 只能退到上一个 Durable
+/// 锚点（128k 实测退 4.6k token，TTFT 0.2s → 6.3s）。
+/// 因此这一张升为 `Durable + Tail`，只此一张，不是逐页保留。
+pub(crate) fn first_generation_boundary(fed: usize, prompt_len: usize, page: usize) -> bool {
+    fed > prompt_len && fed <= prompt_len.saturating_add(page)
+}
+
 /// **单 rank VLM 备料**(V2/V3;2026-10-26 逐图塔输出缓存)。
 ///
 /// 视觉塔输出只依赖「像素 + grid + 塔权重」,与文本 position 无关 ⇒
@@ -1383,21 +1394,33 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
         // 旧档(可沉)曾把 prefill 检查点顶出去并制造 PCIe 尖刺,见 §9.1(3))。
         // 链头那条永远最新 ⇒ 永远在设备(LRU)⇒ 复用面无损。
         {
-            let act = self.turns.active()?;
-            if self.dev.pool.geom.paged && act.fed.is_multiple_of(self.dev.pool.geom.page) {
-                // 同 prefill:唯一入口 `capture_gdn_snap`(内部 TP 感知);
-                // **档 = Transient** —— 生成段边界链一往前就被取代
-                // (见 §9.1(7)/(8):下沉一条 159 MiB 实测 ≈ 100ms,不值得)
-                self.capture_gdn_snap_tail(
+            let (sid, fed, prompt_len, page) = {
+                let act = self.turns.active()?;
+                (
                     act.session_id,
                     act.fed,
-                    &[],
-                    owl_store::SnapDurability::Transient,
-                    true,
-                    true,
-                    owl_store::SnapRole::History,
+                    act.prompt_ids.len(),
+                    self.dev.pool.geom.page,
                 )
-                .await?;
+            };
+            if self.dev.pool.geom.paged && page > 0 && fed.is_multiple_of(page) {
+                // 同 prefill:唯一入口 `capture_gdn_snap`(内部 TP 感知)。
+                // prompt 后的**第一张**页边界升为 Durable/Tail：它是下一轮
+                // follow-up 的复用点；其余生成段边界仍 Transient/History。
+                let first = first_generation_boundary(fed, prompt_len, page);
+                let (durability, role) = if first {
+                    (
+                        owl_store::SnapDurability::Durable,
+                        owl_store::SnapRole::Tail,
+                    )
+                } else {
+                    (
+                        owl_store::SnapDurability::Transient,
+                        owl_store::SnapRole::History,
+                    )
+                };
+                self.capture_gdn_snap_tail(sid, fed, &[], durability, true, true, role)
+                    .await?;
             }
         }
         // D1 取证:GDN 状态格画像(OWL_GDN_DUMP;前 6 步,首末层 conv_v/rec)
@@ -1956,17 +1979,23 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
             // 行账推进(与单行 execute_decode 同序:先 fed,再边界快照,再采样)
             self.turns.active_mut()?.fed += 1;
             let fed = self.turns.active()?.fed;
-            if self.dev.pool.geom.paged && fed.is_multiple_of(self.dev.pool.geom.page) {
-                self.capture_gdn_snap_tail(
-                    r.session_id,
-                    fed,
-                    &[],
-                    owl_store::SnapDurability::Transient,
-                    true,
-                    true,
-                    owl_store::SnapRole::History,
-                )
-                .await?;
+            let prompt_len = self.turns.active()?.prompt_ids.len();
+            let page = self.dev.pool.geom.page;
+            if self.dev.pool.geom.paged && page > 0 && fed.is_multiple_of(page) {
+                let first = first_generation_boundary(fed, prompt_len, page);
+                let (durability, role) = if first {
+                    (
+                        owl_store::SnapDurability::Durable,
+                        owl_store::SnapRole::Tail,
+                    )
+                } else {
+                    (
+                        owl_store::SnapDurability::Transient,
+                        owl_store::SnapRole::History,
+                    )
+                };
+                self.capture_gdn_snap_tail(r.session_id, fed, &[], durability, true, true, role)
+                    .await?;
             }
             // 逐行采样(采样档 = per-turn cfg/seed/惩罚历史;贪心 = host argmax)
             let (sampler_on, eff_sampler, seed, turn_id, step, history) = {
@@ -2743,5 +2772,22 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             crate::engine::launch_fi_plan_sync(self.graphs.session.face_mut(), out, spec).await?;
         }
         self.graphs.session.step(refs).await
+    }
+}
+
+#[cfg(test)]
+mod first_generation_boundary_tests {
+    use super::first_generation_boundary;
+
+    #[test]
+    fn first_generation_boundary_only_first_page_after_prompt() {
+        // prompt 本身不算生成段；首个页边界才算。
+        assert!(!first_generation_boundary(128, 128, 32));
+        assert!(first_generation_boundary(129, 128, 32));
+        assert!(first_generation_boundary(160, 128, 32));
+        // 第二个页边界起不再升级为 Tail。
+        assert!(!first_generation_boundary(192, 128, 32));
+        // 非法页宽不误判。
+        assert!(!first_generation_boundary(32, 0, 0));
     }
 }

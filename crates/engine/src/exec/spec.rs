@@ -1151,16 +1151,24 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     // 尾 token = 本轮已提交、尚未进 `act.out` 的那几枚
                     let tail = &toks[..b - 1 - pos];
                     let t_b = std::time::Instant::now();
-                    self.capture_gdn_snap_tail(
-                        sid,
-                        b,
-                        tail,
-                        owl_store::SnapDurability::Transient,
-                        true,
-                        true,
-                        owl_store::SnapRole::History,
-                    )
-                    .await?;
+                    // prompt 后的第一张页边界留作下一轮 follow-up 的复用点；
+                    // 其余 spec 生成段边界仍是 Transient/History。
+                    let prompt_len = self.turns.active()?.prompt_ids.len();
+                    let page = self.dev.pool.geom.page;
+                    let first = crate::exec::phases::first_generation_boundary(b, prompt_len, page);
+                    let (durability, role) = if first {
+                        (
+                            owl_store::SnapDurability::Durable,
+                            owl_store::SnapRole::Tail,
+                        )
+                    } else {
+                        (
+                            owl_store::SnapDurability::Transient,
+                            owl_store::SnapRole::History,
+                        )
+                    };
+                    self.capture_gdn_snap_tail(sid, b, tail, durability, true, true, role)
+                        .await?;
                     mrec("spec.bnd.snap", t_b.elapsed());
                 }
                 if folded_to < pos + m + 1 {
