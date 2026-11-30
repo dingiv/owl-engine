@@ -78,7 +78,25 @@ extern "C" __global__ void NAME PARAMS { \
 }
 
 OWL_BIAS_ADD_KERNEL(owl_bias_add_f32, float, (const float* x, const float* bias, float* out, const size_t cols))
-OWL_BIAS_ADD_KERNEL(owl_bias_add_f16, __half, (const __half* x, const __half* bias, __half* out, const size_t cols))
+// **f16 向量化版（2026-12-01）**：视觉塔 cols 恒偶（1152/4304/5120）；
+// half2 读写把每行 4.05ms 的总账压下来（CUPTI 222 次/两 rank）。
+extern "C" __global__ void owl_bias_add_f16(
+    const __half* x, const __half* bias, __half* out, const size_t cols)
+{
+    const size_t row = blockIdx.x;
+    const __half* xr = x + row * cols;
+    __half* orow = out + row * cols;
+    const size_t step = (size_t)blockDim.x * 2;
+    size_t c = (size_t)threadIdx.x * 2;
+    for (; c + 1 < cols; c += step) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(xr + c));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(bias + c));
+        *reinterpret_cast<__half2*>(orow + c) = __floats2half2_rn(f.x + b.x, f.y + b.y);
+    }
+    if (c < cols) {
+        orow[c] = __float2half(__half2float(xr[c]) + __half2float(bias[c]));
+    }
+}
 OWL_BIAS_ADD_KERNEL(owl_bias_add_bf16, __nv_bfloat16, (const __nv_bfloat16* x, const __nv_bfloat16* bias, __nv_bfloat16* out, const size_t cols))
 
 // ============================================================================

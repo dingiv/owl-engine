@@ -59,6 +59,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 无数据依赖（各自缓存/设备块），必须 join2 重叠。prefill 的
             // `join2` 已是并发形态，VLM 这一半是漏网。
             let dbg = self.boot.probes.debug;
+            // 视觉塔是否 TP：TP 档两 rank 必须**同时**跑塔（层内 allreduce
+            // 需要双方参与）；非 TP 档保留 peer 权威塔 + 广播的延迟最优路径。
+            let vision_tp = self
+                .device
+                .dev
+                .boot
+                .vlm
+                .as_ref()
+                .map(|v| v.tower().tp_world())
+                .unwrap_or(1)
+                > 1;
             let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
             let [cache0, cache1] = &mut self.device.vlm_cache;
             let (prep0, prep1) = match peer {
@@ -67,6 +78,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         .await?,
                     None,
                 ),
+                Some(p) if vision_tp => {
+                    // **TP 塔**：两 rank 各自跑本分片，层内 AR 要求锁步。
+                    // 不能先 await rank0 再 await rank1（rank0 的 AR 会等不到
+                    // rank1 入队，撞 5s 自旋超时）。
+                    let (r0, r1) = crate::exec::join2(
+                        prepare_vlm_rank(dev, cache0, &ids, &images, &positions, cached_start, dbg),
+                        prepare_vlm_rank(p, cache1, &ids, &images, &positions, cached_start, dbg),
+                    )
+                    .await;
+                    (r0?, Some(r1?))
+                }
                 Some(p) => {
                     // **peer 权威塔**：rank1 tower 实测更快（83 vs 192ms），
                     // 且 rank0 是关键路径。peer 备料后 D2H→H2D 广播 merged；

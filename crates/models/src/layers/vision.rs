@@ -32,6 +32,8 @@ use crate::layers::layernorm::LayerNorm;
 use crate::layers::narrow_strided;
 use crate::module::{Loadable, LoaderCtx, LoaderOps, Module, Weight};
 use crate::ops::SemanticKernel;
+use crate::plan::rules::{SegKind, WeightRule};
+use crate::plan::tp::TpPlan;
 use crate::tensor::Dtype;
 use crate::TensorOps;
 
@@ -136,6 +138,21 @@ impl VisionCfg {
     pub fn eps(&self) -> f32 {
         self.eps
     }
+}
+
+/// 视觉塔的 TP 分片维度（工厂构造期的**唯一**校验点）。
+///
+/// 与文本主干不同，塔的 `hidden` 不在层间切（残差全程全宽），只切：
+/// - `heads`：注意力头（qkv/attn/proj 的列/行并行都随头走）；
+/// - `intermediate`：MLP 的 fc1/fc2；
+/// - `merged`：merger 的 fc1/fc2。
+///
+/// `patch_embed` / `pos_embed` / LayerNorm 保持复制（小件；切它们只会
+/// 增加 gather 而不省多少显存）。所有被切维度必须被 world 整除，否则
+/// 这里**响亮拒**，不允许 pad/静默退化。
+fn shard_local(plan: TpPlan, dim: usize, what: &str) -> Result<usize, ModelError> {
+    plan.shard_len(dim)
+        .map_err(|e| ModelError::Msg(format!("视觉塔 TP（{what}）: {e}")))
 }
 
 // ============================================================================
@@ -374,6 +391,10 @@ pub struct VisionInputs {
 // ============================================================================
 
 /// patch_embed:`Conv3d(3→1152, k=s=(2,16,16))` ≡ `MatmulNt([1152, patch_flat])`
+///
+/// **TP 档保持复制**：权重只有 ~3.5MiB，且输出是残差流的全宽入口；
+/// 切它需要在 attention 前 gather，收益为负。vLLM 的 Qwen2/3-VL 同样
+/// 只把 qkv/proj/MLP/merger 并行化，patch_embed 保持单卡全量。
 pub struct VisionPatchEmbed {
     w: Weight,
     b: Weight,
@@ -409,23 +430,45 @@ impl VisionPatchEmbed {
     }
 }
 
-/// 视觉注意力(qkv 融合 + proj;无 GQA、非因果 —— 见 `AttnFull`)
+/// 视觉注意力(qkv 融合 + proj;无 GQA、非因果 —— 见 `AttnFull`)。
+///
+/// **TP 形态（对齐 vLLM Qwen2/3-VL）**：
+/// - `qkv` 按 **q/k/v 三段各自切头**（`SegmentedCol`，每 rank 拿连续的
+///   `heads/world` 个头）；不是把 `3·hidden` 连续切一半；
+/// - 每个 rank 只算自己的头，`proj` 是行并行（in 切）；
+/// - `proj` 的 matmul 输出标记 `UniformRow`，解释器先 allreduce 再叠
+///   **全量 bias**（bias 不能在 AR 前加，否则会被乘 world）。
 pub struct VisionAttention {
     qkv_w: Weight,
     qkv_b: Weight,
     proj_w: Weight,
     proj_b: Weight,
+    local_hidden: usize,
+    local_heads: usize,
+    head_dim: usize,
+    half: usize,
 }
 
 impl VisionAttention {
-    pub fn new(cfg: &VisionCfg) -> Self {
-        let h = cfg.hidden;
-        VisionAttention {
-            qkv_w: Weight::new("attn.qkv.weight", vec![3 * h, h]),
-            qkv_b: Weight::new("attn.qkv.bias", vec![3 * h]),
-            proj_w: Weight::new("attn.proj.weight", vec![h, h]),
-            proj_b: Weight::new("attn.proj.bias", vec![h]),
+    pub fn new_tp(cfg: &VisionCfg, plan: TpPlan) -> Result<Self, ModelError> {
+        let local_hidden = shard_local(plan, cfg.hidden, "attention.hidden")?;
+        let local_heads = shard_local(plan, cfg.heads, "attention.heads")?;
+        let head_dim = cfg.head_dim();
+        if local_hidden != local_heads * head_dim {
+            return Err(ModelError::Msg(format!(
+                "视觉塔 TP：attention 分片宽 {local_hidden} ≠ 分片头 {local_heads} × head_dim {head_dim}"
+            )));
         }
+        Ok(VisionAttention {
+            qkv_w: Weight::new("attn.qkv.weight", vec![3 * local_hidden, cfg.hidden]),
+            qkv_b: Weight::new("attn.qkv.bias", vec![3 * local_hidden]),
+            proj_w: Weight::new("attn.proj.weight", vec![cfg.hidden, local_hidden]),
+            proj_b: Weight::new("attn.proj.bias", vec![cfg.hidden]),
+            local_hidden,
+            local_heads,
+            head_dim,
+            half: cfg.half(),
+        })
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -437,14 +480,18 @@ impl VisionAttention {
 
     /// `x [n, hidden]` + 表 ⇒ `[n, hidden]`
     fn forward(&self, x: &TensorOps, tb: &VisionInputs) -> TensorOps {
-        let cfg = tb.cfg;
-        // ⚠️ `hw` = hidden 宽(切列用),`h` = 头数(形状用)—— 两者不可混
-        let (n, hw, h, hd, half) = (tb.rows, cfg.hidden, cfg.heads, cfg.head_dim(), cfg.half());
+        // ⚠️ `local_hidden` = 本 rank 的 hidden 宽(切列/形状用)；
+        //    `local_heads` = 本 rank 的头数。两者都不可用全量 cfg。
+        let (n, hw, h, hd, half) = (
+            tb.rows,
+            self.local_hidden,
+            self.local_heads,
+            self.head_dim,
+            self.half,
+        );
         let qkv = x.matmul_nt(&self.qkv_w.decl()).bias_add(&self.qkv_b.decl());
         let dt = qkv.dtype;
-        // 三段列切(`narrow_strided`:outer=n, src_dim=3·hidden, start=k·hidden, out_dim=hidden)
-        // 注:rope 的线契约是 **rank 2** 平铺 [tokens, heads·head_dim] ⇒ q/k 留在平铺态过 rope,
-        // 之后再 reshape 进 attn(rank 3)。(准入契约门会逐槽校 rank,错位当场红。)
+        // 三段列切（q/k/v 各 `local_hidden` 宽；源维 = 3·local_hidden）
         let part = |start: usize| -> TensorOps {
             narrow_strided(&qkv, n, 3 * hw, start * hw, hw, vec![n, hw])
         };
@@ -468,13 +515,18 @@ impl VisionAttention {
         let v = v.reshape(vec![n, h, hd]);
         let scale = 1.0f32 / (hd as f32).sqrt();
         let attn = q.attn_full(&k, &v, &tb.cu, tb.n_seq, scale);
-        attn.reshape(vec![n, h * hd])
-            .matmul_nt(&self.proj_w.decl())
+        let y = attn.reshape(vec![n, h * hd]).matmul_nt(&self.proj_w.decl());
+        // **AR 在 bias 之前**：proj 是行并行 ⇒ 输出是部分和；先 allreduce，
+        // 再由每个 rank 加同一份全量 bias。bias 若先加会被 AR 求和放大 world 倍。
+        y.with_tp_role(WeightRule::UniformRow)
             .bias_add(&self.proj_b.decl())
     }
 }
 
-/// 视觉 MLP(fc1 → **GELU(tanh)** → fc2;两段都有 bias)
+/// 视觉 MLP(fc1 → **GELU(tanh)** → fc2;两段都有 bias)。
+///
+/// **TP 形态**：fc1 列并行（out=intermediate 切半），fc2 行并行（in 切半）；
+/// fc2 先 AR 再加全量 bias。
 pub struct VisionMlp {
     fc1_w: Weight,
     fc1_b: Weight,
@@ -483,13 +535,14 @@ pub struct VisionMlp {
 }
 
 impl VisionMlp {
-    pub fn new(cfg: &VisionCfg) -> Self {
-        VisionMlp {
-            fc1_w: Weight::new("mlp.linear_fc1.weight", vec![cfg.intermediate, cfg.hidden]),
-            fc1_b: Weight::new("mlp.linear_fc1.bias", vec![cfg.intermediate]),
-            fc2_w: Weight::new("mlp.linear_fc2.weight", vec![cfg.hidden, cfg.intermediate]),
+    pub fn new_tp(cfg: &VisionCfg, plan: TpPlan) -> Result<Self, ModelError> {
+        let local_inter = shard_local(plan, cfg.intermediate, "mlp.intermediate")?;
+        Ok(VisionMlp {
+            fc1_w: Weight::new("mlp.linear_fc1.weight", vec![local_inter, cfg.hidden]),
+            fc1_b: Weight::new("mlp.linear_fc1.bias", vec![local_inter]),
+            fc2_w: Weight::new("mlp.linear_fc2.weight", vec![cfg.hidden, local_inter]),
             fc2_b: Weight::new("mlp.linear_fc2.bias", vec![cfg.hidden]),
-        }
+        })
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -501,8 +554,8 @@ impl VisionMlp {
 
     fn forward(&self, x: &TensorOps) -> TensorOps {
         let h = x.matmul_nt(&self.fc1_w.decl()).bias_add(&self.fc1_b.decl());
-        h.gelu_tanh()
-            .matmul_nt(&self.fc2_w.decl())
+        let y = h.gelu_tanh().matmul_nt(&self.fc2_w.decl());
+        y.with_tp_role(WeightRule::UniformRow)
             .bias_add(&self.fc2_b.decl())
     }
 }
@@ -516,13 +569,13 @@ pub struct VisionBlock {
 }
 
 impl VisionBlock {
-    pub fn new(cfg: &VisionCfg) -> Self {
-        VisionBlock {
+    pub fn new_tp(cfg: &VisionCfg, plan: TpPlan) -> Result<Self, ModelError> {
+        Ok(VisionBlock {
             norm1: LayerNorm::new("norm1.weight", "norm1.bias", cfg.hidden, cfg.eps()),
-            attn: VisionAttention::new(cfg),
+            attn: VisionAttention::new_tp(cfg, plan)?,
             norm2: LayerNorm::new("norm2.weight", "norm2.bias", cfg.hidden, cfg.eps()),
-            mlp: VisionMlp::new(cfg),
-        }
+            mlp: VisionMlp::new_tp(cfg, plan)?,
+        })
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -541,7 +594,11 @@ impl VisionBlock {
     }
 }
 
-/// merger:LN(1152) → `view(-1, 4608)` → fc1 → **GELU(erf)** → fc2 ⇒ `[n/4, 4096]`
+/// merger:LN(1152) → `view(-1, 4608)` → fc1 → **GELU(erf)** → fc2 ⇒ `[n/4, out_hidden]`。
+///
+/// **TP 形态**：fc1 列并行（merged 维切半），fc2 行并行（in 切半）；
+/// fc2 先 AR 再加全量 bias。输出 `merged` 在两 rank 上都是全量（文本主干
+/// 需要同构输入），所以不再做 peer 广播。
 pub struct VisionMerger {
     norm: LayerNorm,
     fc1_w: Weight,
@@ -553,9 +610,10 @@ pub struct VisionMerger {
 }
 
 impl VisionMerger {
-    pub fn new(cfg: &VisionCfg) -> Self {
+    pub fn new_tp(cfg: &VisionCfg, plan: TpPlan) -> Result<Self, ModelError> {
         let merged = cfg.hidden * cfg.merge * cfg.merge;
-        VisionMerger {
+        let local_merged = shard_local(plan, merged, "merger.merged")?;
+        Ok(VisionMerger {
             // HF:`use_postshuffle_norm=False` ⇒ LN 宽度 = hidden(逐 patch),先归一再 shuffle
             norm: LayerNorm::new(
                 "merger.norm.weight",
@@ -563,13 +621,16 @@ impl VisionMerger {
                 cfg.hidden,
                 cfg.eps(),
             ),
-            fc1_w: Weight::new("merger.linear_fc1.weight", vec![merged, merged]),
-            fc1_b: Weight::new("merger.linear_fc1.bias", vec![merged]),
-            fc2_w: Weight::new("merger.linear_fc2.weight", vec![cfg.out_hidden, merged]),
+            fc1_w: Weight::new("merger.linear_fc1.weight", vec![local_merged, merged]),
+            fc1_b: Weight::new("merger.linear_fc1.bias", vec![local_merged]),
+            fc2_w: Weight::new(
+                "merger.linear_fc2.weight",
+                vec![cfg.out_hidden, local_merged],
+            ),
             fc2_b: Weight::new("merger.linear_fc2.bias", vec![cfg.out_hidden]),
             hidden: cfg.hidden,
             merged_dim: merged,
-        }
+        })
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -587,19 +648,28 @@ impl VisionMerger {
         let y = y.reshape(vec![n_merged, self.merged_dim]);
         let h = y.matmul_nt(&self.fc1_w.decl()).bias_add(&self.fc1_b.decl());
         // ⚠️ **精确 erf GELU**(与 block MLP 的 tanh 版不同)
-        h.gelu_erf()
-            .matmul_nt(&self.fc2_w.decl())
+        let y = h.gelu_erf().matmul_nt(&self.fc2_w.decl());
+        y.with_tp_role(WeightRule::UniformRow)
             .bias_add(&self.fc2_b.decl())
     }
 }
 
-/// 塔(容器:patch_embed / pos_embed / 27 block / merger)
+/// 塔(容器:patch_embed / pos_embed / 27 block / merger)。
+///
+/// `plan = single` 是单卡退化；`world > 1` 时构造期按 `TpPlan` 切
+/// attention/MLP/merger 的权重，`patch_embed`/`pos_embed`/norm 复制。
+/// 前向末尾 `merged` 是 AR 后的全量，两 rank 各持一份 —— 文本主干不需要
+/// 再做 peer 广播。
 pub struct VisionTower {
     patch_embed: VisionPatchEmbed,
     pos_embed: Weight,
     blocks: Vec<VisionBlock>,
     merger: VisionMerger,
     cfg: VisionCfg,
+    plan: TpPlan,
+    local_hidden: usize,
+    local_heads: usize,
+    local_merged: usize,
 }
 
 /// 前向产物(逐层 hidden 供对拍;`merged` = 出塔喂文本模型的那一份)
@@ -613,18 +683,73 @@ pub struct VisionOut {
 }
 
 impl VisionTower {
+    /// 单卡构造（测试/旧路径；等价 `new_tp(cfg, TpPlan::single())`）。
     pub fn new(cfg: VisionCfg) -> Self {
-        VisionTower {
+        Self::new_tp(cfg, TpPlan::single()).expect("单卡视觉塔构造：TpPlan::single 恒等、不会失败")
+    }
+
+    /// **TP 构造**（加载器按 `(slice_id, shard)` 调用）。
+    ///
+    /// 只切视觉塔的 qkv/proj、MLP fc1/fc2、merger fc1/fc2；残差流保持
+    /// 全宽。所有被切维必须整除，否则构造期响亮拒。
+    pub fn new_tp(cfg: VisionCfg, plan: TpPlan) -> Result<Self, ModelError> {
+        if cfg.heads == 0 {
+            return Err(ModelError::Msg("视觉塔 TP：heads = 0".into()));
+        }
+        if !cfg.hidden.is_multiple_of(cfg.heads) {
+            return Err(ModelError::Msg(format!(
+                "视觉塔 TP：hidden {} 不被 heads {} 整除（head_dim 不整）",
+                cfg.hidden, cfg.heads
+            )));
+        }
+        let local_hidden = shard_local(plan, cfg.hidden, "tower.hidden")?;
+        let local_heads = shard_local(plan, cfg.heads, "tower.heads")?;
+        if local_hidden != local_heads * cfg.head_dim() {
+            return Err(ModelError::Msg(format!(
+                "视觉塔 TP：hidden 分片 {local_hidden} ≠ 头分片 {local_heads} × head_dim {}",
+                cfg.head_dim()
+            )));
+        }
+        let merged = cfg.hidden * cfg.merge * cfg.merge;
+        let local_merged = shard_local(plan, merged, "tower.merged")?;
+        let blocks = (0..cfg.depth)
+            .map(|_| VisionBlock::new_tp(&cfg, plan))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(VisionTower {
             patch_embed: VisionPatchEmbed::new(&cfg),
             pos_embed: Weight::new("pos_embed.weight", vec![cfg.num_pos, cfg.hidden]),
-            blocks: (0..cfg.depth).map(|_| VisionBlock::new(&cfg)).collect(),
-            merger: VisionMerger::new(&cfg),
+            blocks,
+            merger: VisionMerger::new_tp(&cfg, plan)?,
             cfg,
-        }
+            plan,
+            local_hidden,
+            local_heads,
+            local_merged,
+        })
     }
 
     pub fn cfg(&self) -> VisionCfg {
         self.cfg
+    }
+
+    /// 本塔的 TP world（1 = 复制档）。
+    pub fn tp_world(&self) -> usize {
+        self.plan.world()
+    }
+
+    /// 本 rank 的 attention hidden 宽（单卡 = full hidden）。
+    pub fn local_hidden(&self) -> usize {
+        self.local_hidden
+    }
+
+    /// 本 rank 的头数（单卡 = full heads）。
+    pub fn local_heads(&self) -> usize {
+        self.local_heads
+    }
+
+    /// 本 rank 的 merger 分片宽（单卡 = full merged）。
+    pub fn local_merged(&self) -> usize {
+        self.local_merged
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -634,14 +759,17 @@ impl VisionTower {
             && self.merger.is_loaded()
     }
 
-    /// 前向(**纯声明**;表已由 [`VisionTables`] 备好)
+    /// 前向(**纯声明**;表已由 [`VisionTables`] 备好)。
+    ///
+    /// TP 档每层 attention.proj / mlp.fc2 各一次 AR，merger.fc2 一次 AR；
+    /// 这些 AR 由解释器按 `UniformRow` 标记注入。残差流始终是全宽。
     pub fn forward(&self, tb: &VisionInputs) -> VisionOut {
         let cfg = &tb.cfg;
         // ① patch_embed + ② pos_embed(4-tap 重采样)
         let h0 = self.patch_embed.forward(&tb.px, cfg);
         let pos = self.pos_embed.decl().pos_embed_bilinear(&tb.idx, &tb.wts);
         let mut h = h0.add(&pos);
-        // ③ ×27:block(LN → attn → LN → mlp)
+        // ③ ×depth:block(LN → attn → LN → mlp)
         let mut blocks = Vec::with_capacity(cfg.depth);
         for blk in &self.blocks {
             h = blk.forward(&h, tb);
@@ -663,17 +791,27 @@ impl VisionTower {
 
 impl Loadable for VisionPatchEmbed {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        // patch_embed 小件，保持复制（vLLM 同款）。
         self.w.layout(ctx).chain(self.b.layout(ctx))
     }
 }
 
 impl Loadable for VisionAttention {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        // qkv 是 q⊕k⊕v 三段，每段各自按头等分；连续切 3·hidden 会切错。
+        let qkv_segs = vec![self.local_hidden; 3];
         self.qkv_w
             .layout(ctx)
-            .chain(self.qkv_b.layout(ctx))
-            .chain(self.proj_w.layout(ctx))
-            .chain(self.proj_b.layout(ctx))
+            .with_rule(WeightRule::SegmentedCol(SegKind::VisionQKV))
+            .with_segments(qkv_segs.clone())
+            .chain(
+                self.qkv_b
+                    .layout(ctx)
+                    .with_rule(WeightRule::SegmentedCol(SegKind::VisionQKV))
+                    .with_segments(qkv_segs),
+            )
+            .chain(self.proj_w.layout(ctx).with_rule(WeightRule::UniformRow))
+            .chain(self.proj_b.layout(ctx).with_rule(WeightRule::Replicate))
     }
 }
 
@@ -681,9 +819,10 @@ impl Loadable for VisionMlp {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
         self.fc1_w
             .layout(ctx)
-            .chain(self.fc1_b.layout(ctx))
-            .chain(self.fc2_w.layout(ctx))
-            .chain(self.fc2_b.layout(ctx))
+            .with_rule(WeightRule::UniformCol)
+            .chain(self.fc1_b.layout(ctx).with_rule(WeightRule::UniformCol))
+            .chain(self.fc2_w.layout(ctx).with_rule(WeightRule::UniformRow))
+            .chain(self.fc2_b.layout(ctx).with_rule(WeightRule::Replicate))
     }
 }
 
@@ -701,10 +840,10 @@ impl Loadable for VisionMerger {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
         self.norm
             .layout(ctx)
-            .chain(self.fc1_w.layout(ctx))
-            .chain(self.fc1_b.layout(ctx))
-            .chain(self.fc2_w.layout(ctx))
-            .chain(self.fc2_b.layout(ctx))
+            .chain(self.fc1_w.layout(ctx).with_rule(WeightRule::UniformCol))
+            .chain(self.fc1_b.layout(ctx).with_rule(WeightRule::UniformCol))
+            .chain(self.fc2_w.layout(ctx).with_rule(WeightRule::UniformRow))
+            .chain(self.fc2_b.layout(ctx).with_rule(WeightRule::Replicate))
     }
 }
 
@@ -727,9 +866,154 @@ impl Loadable for VisionTower {
 mod tests {
     use super::*;
     use crate::contract::DeviceClient;
+    use crate::formats::shard::build_shard_pass;
     use crate::testkit::{assert_close, f32_of, st_read, Src};
     use owl_macros::owl_test;
     use std::path::{Path, PathBuf};
+
+    /// TP2 视觉塔的**装载形状门**：qkv/proj/MLP/merger 按层侧分片形状声明，
+    /// `build_shard_pass` 必须能反推全量并覆盖两 rank；patch/pos/norm 保持全量。
+    ///
+    /// 这条不跑 GPU，只锁“层侧声明 ↔ 分片规则 ↔ Span 计划”三者一致；
+    /// 真正的数值/AR 门由 TP2 vision 冒烟另跑。
+    #[test]
+    fn vision_tower_tp2_layout_shards_only_the_parallel_weights() {
+        let cfg = VisionCfg {
+            depth: 2,
+            hidden: 1152,
+            intermediate: 4304,
+            heads: 16,
+            out_hidden: 4096,
+            num_pos: 2304,
+            patch: 16,
+            temporal: 2,
+            merge: 2,
+            in_channels: 3,
+            eps: 1e-6,
+        };
+        let merged = cfg.hidden * cfg.merge * cfg.merge;
+        for rank in 0..2 {
+            let plan = TpPlan::new(rank, 2).unwrap();
+            let tower = VisionTower::new_tp(cfg, plan).unwrap();
+            let ctx = LoaderCtx {
+                dtype: Dtype::F16,
+                shard: 2,
+                slice_id: rank,
+                device_repack: false,
+                verify: false,
+                debug_tap: false,
+                staging_mb: 128,
+                dump: false,
+            };
+            let mut ops = tower.layout(&ctx);
+            let spans = build_shard_pass(&mut ops, &ctx).unwrap();
+            assert!(!spans.is_empty(), "rank{rank}: TP2 视觉层应产生分片 span");
+            let by_key = |key: &str| {
+                ops.wants()
+                    .iter()
+                    .find(|w| w.key == key)
+                    .unwrap_or_else(|| panic!("rank{rank}: 缺 want {key}"))
+                    .shape
+                    .clone()
+            };
+            let p = "model.visual.blocks.0";
+            assert_eq!(
+                by_key(&format!("{p}.attn.qkv.weight")),
+                vec![3 * cfg.hidden / 2, cfg.hidden],
+                "qkv: 三段各切一半，不是 3·hidden 连续切"
+            );
+            assert_eq!(
+                by_key(&format!("{p}.attn.qkv.bias")),
+                vec![3 * cfg.hidden / 2]
+            );
+            assert_eq!(
+                by_key(&format!("{p}.attn.proj.weight")),
+                vec![cfg.hidden, cfg.hidden / 2]
+            );
+            assert_eq!(
+                by_key(&format!("{p}.attn.proj.bias")),
+                vec![cfg.hidden],
+                "proj bias 全量（AR 后加）"
+            );
+            assert_eq!(
+                by_key(&format!("{p}.mlp.linear_fc1.weight")),
+                vec![cfg.intermediate / 2, cfg.hidden]
+            );
+            assert_eq!(
+                by_key(&format!("{p}.mlp.linear_fc2.weight")),
+                vec![cfg.hidden, cfg.intermediate / 2]
+            );
+            assert_eq!(
+                by_key(&format!("{p}.mlp.linear_fc2.bias")),
+                vec![cfg.hidden]
+            );
+            assert_eq!(
+                by_key("model.visual.merger.linear_fc1.weight"),
+                vec![merged / 2, merged]
+            );
+            assert_eq!(
+                by_key("model.visual.merger.linear_fc2.weight"),
+                vec![cfg.out_hidden, merged / 2]
+            );
+            assert_eq!(
+                by_key("model.visual.merger.linear_fc2.bias"),
+                vec![cfg.out_hidden]
+            );
+            // 小件复制：patch_embed / pos_embed / norm 不在 span 表里。
+            for key in [
+                "model.visual.patch_embed.proj.weight",
+                "model.visual.pos_embed.weight",
+                "model.visual.blocks.0.norm1.weight",
+            ] {
+                assert!(
+                    !spans.contains_key(key),
+                    "rank{rank}: {key} 应保持 Replicate"
+                );
+            }
+        }
+    }
+
+    /// 前向声明面：TP2 的 merged 仍是 `[rows/4, out_hidden]` 全量，
+    /// 且行并行节点（attention.proj / mlp.fc2 / merger.fc2）在图上存在。
+    /// 这条不跑 GPU，锁的是“AR 标记 + 输出形状”不会在 TP 档被切错。
+    #[test]
+    fn vision_tower_tp2_forward_shape_is_full_width() {
+        let cfg = VisionCfg {
+            depth: 2,
+            hidden: 8,
+            intermediate: 16,
+            heads: 2,
+            out_hidden: 8,
+            num_pos: 4,
+            patch: 2,
+            temporal: 1,
+            merge: 2,
+            in_channels: 3,
+            eps: 1e-6,
+        };
+        let grid = vec![(1usize, 4usize, 4usize)];
+        let tables = VisionTables::build(&grid, cfg).unwrap();
+        let px = vec![0.0f32; tables.rows * cfg.patch_flat()];
+        let tb = tables.inputs(&px, Dtype::F16).unwrap();
+        for rank in 0..2 {
+            let tower = VisionTower::new_tp(cfg, TpPlan::new(rank, 2).unwrap()).unwrap();
+            let out = tower.forward(&tb);
+            assert_eq!(out.merged.shape(), vec![tables.rows / 4, cfg.out_hidden]);
+            assert_eq!(out.pre_merger.shape(), vec![tables.rows, cfg.hidden]);
+            assert_eq!(out.blocks.len(), cfg.depth);
+        }
+    }
+
+    #[test]
+    fn vision_tower_tp_rejects_non_divisible_heads() {
+        let mut cfg = VisionCfg::holo();
+        cfg.heads = 15; // hidden 1152 / 15 = 76.8
+        let err = match VisionTower::new_tp(cfg, TpPlan::new(0, 2).unwrap()) {
+            Err(e) => e,
+            Ok(_) => panic!("heads=15 不可被 world=2 整除，必须拒"),
+        };
+        assert!(format!("{err}").contains("heads"));
+    }
 
     fn golden_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata")

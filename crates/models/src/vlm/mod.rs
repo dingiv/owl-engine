@@ -470,6 +470,20 @@ impl Vlm {
         plan: impl Into<PlanSource<'a>>,
         head_plan: impl Into<PlanSource<'a>>,
     ) -> Result<Vlm, ModelError> {
+        Self::new_tp(cfg, crate::plan::tp::TpPlan::single(), plan, head_plan)
+    }
+
+    /// **TP 塔装配**（引擎装载器用：视觉塔的 qkv/proj/MLP/merger 按
+    /// `tp` 切分；文本主干仍由调用方传入的已装模型负责）。
+    ///
+    /// `tp = single` 与 [`Self::new`] 逐字等价；非单卡时塔按分片形状构造，
+    /// 装载器必须用同一个 `(slice_id, shard)` 调 `load_from_dir`。
+    pub fn new_tp<'a>(
+        cfg: VlmCfg,
+        tp: crate::plan::tp::TpPlan,
+        plan: impl Into<PlanSource<'a>>,
+        head_plan: impl Into<PlanSource<'a>>,
+    ) -> Result<Vlm, ModelError> {
         let spec = &cfg.text_spec;
         if cfg.vision.out_hidden != spec.hidden {
             return Err(ModelError::Msg(format!(
@@ -478,7 +492,7 @@ impl Vlm {
             )));
         }
         Ok(Vlm {
-            tower: VisionTower::new(cfg.vision),
+            tower: VisionTower::new_tp(cfg.vision, tp)?,
             model: Arc::new(Model::new(
                 spec,
                 Qwen35Convention::new(&cfg.text_prefix),
@@ -518,6 +532,11 @@ impl Vlm {
     /// 文本主干只读视图
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// 视觉塔只读视图（引擎判 TP world / 诊断用）。
+    pub fn tower(&self) -> &VisionTower {
+        &self.tower
     }
 
     /// **从模型目录整装**(两段键同源:文本 `model.language_model.*` 经
@@ -561,9 +580,9 @@ impl Vlm {
             ))
         })?;
         let cfg = VlmCfg::from_json(&raw)?;
-        let vlm = Vlm::new(cfg, QuantPlan::F16, QuantPlan::F16)?;
+        let tp = crate::plan::tp::TpPlan::new(ctx.slice_id, ctx.shard).map_err(ModelError::Msg)?;
+        let vlm = Vlm::new_tp(cfg, tp, QuantPlan::F16, QuantPlan::F16)?;
         // 装载走通用入口(起点探测 → 开源 → 求值);ctx → LoadOpts 单一映射
-        // (`shard` 是 TP 预留词,单卡恒 1,不进旋钮面)
         let opts = crate::formats::load::LoadOpts {
             dtype: ctx.dtype,
             shard: ctx.shard,

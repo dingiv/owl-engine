@@ -166,9 +166,25 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             // owner 只影响分配记账,归还按块 id 结算。
             dev.graphs.session.face_mut().free(&arena).await?;
             tower_ms += t_tower.elapsed().as_secs_f32() * 1e3;
-            let leaf = owl_models::TensorOps::of_block(b.id, dtype, shape);
-            let block = b.clone();
-            if let Some(old) = cache.insert(key, rows, b, leaf.clone()) {
+            // **缓存块精确尺寸化（2026-12-01）**：塔求值的根块可能来自
+            // Interp BlockPool 的 best-fit 复用（例如 23.2MiB 的容量装
+            // 8.6MiB 的图），而 `VlmMergedCache` 只按逻辑 `b.len` 计费 ⇒
+            // 256MiB 上限实际能占 ~683MiB。缓存前复制到 exact-size 块并
+            // 释放根块：缓存账面/物理容量从此同尺，TP 两 rank 各 ~256MiB。
+            let bytes = rows
+                .checked_mul(hidden)
+                .and_then(|n| n.checked_mul(dtype.size_bytes()))
+                .ok_or_else(|| ModelError::Msg("VLM 缓存精确块:字节数溢出".into()))?;
+            let exact = {
+                let face = dev.graphs.session.face_mut();
+                let dst = face.alloc(dtype, rows * hidden, "vlm.cache.exact").await?;
+                face.copy_block_at(&b, 0, &dst, 0, bytes).await?;
+                face.free(&[b.id]).await?;
+                dst
+            };
+            let leaf = owl_models::TensorOps::of_block(exact.id, dtype, shape);
+            let block = exact.clone();
+            if let Some(old) = cache.insert(key, rows, exact, leaf.clone()) {
                 // 同键旧条目是异常调用;不静默泄漏。
                 dev.graphs.session.face_mut().free(&[old]).await?;
             }

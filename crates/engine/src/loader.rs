@@ -452,7 +452,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     /// 检查点都是 `Qwen3_5ForConditionalGeneration`,自带 `model.visual.*`)。
     ///
     /// 文本主干已装好(量化/分片/头计划)⇒ 只补视觉段;塔权重**每 rank 全量**
-    /// (Replicate;TP2 不切视觉),故 opts 固定 `shard = 1`。
+    /// 视觉塔按本 slice 的 `(slice_id, shard)` 切 qkv/proj/MLP/merger；
+    /// patch_embed/pos_embed/LayerNorm 复制（vLLM Qwen2/3-VL 同款）。
     ///
     /// **前置由源回答**:`VisionSource::InCkpt` 已经保证 `[vision] enabled` 且
     /// 未给 `[vision] path`(HF 档给了 path 在源 open 期就响亮拒)——
@@ -470,16 +471,21 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             ))
         })?;
         let vcfg = VlmCfg::from_json(&raw)?;
-        let tower = VisionTower::new(vcfg.vision);
+        let plan = owl_models::plan::tp::TpPlan::new(self.slice.0, self.slice.1)
+            .map_err(ModelError::Msg)?;
+        let tower = VisionTower::new_tp(vcfg.vision, plan)?;
         let mut topts = LoadOpts::new(self.face, dtype).with_cfg(&self.load)?;
-        // 塔权重每 rank 全量(Replicate;TP2 不切视觉)
-        topts.shard = 1;
-        topts.slice_id = 0;
+        // 与文本主干同一 (slice_id, shard)：视觉层按显式规则切
+        // qkv/proj/MLP/merger；patch/pos/norm 由各自 Want 保持 Replicate。
+        topts.shard = self.slice.1;
+        topts.slice_id = self.slice.0;
         load_from_dir(dir, self.face, &tower, topts).await?;
         let vlm = Vlm::from_model(Arc::clone(model), tower, vcfg)?;
         owl_shared::log_info!(
             "boot",
-            "视觉塔已装载(model.visual.*;塔权重每 rank 全量,文本主干共用)"
+            "视觉塔已装载(model.visual.*;TP{}/{} 切 qkv·proj·MLP·merger，patch/pos/norm 复制)",
+            self.slice.0,
+            self.slice.1
         );
         Ok(Some(Arc::new(vlm)))
     }
@@ -504,18 +510,22 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             ModelError::Msg(format!("GGUF 视觉塔:打开 {} 失败: {e}", path.display()))
         })?;
         let vcfg = VlmCfg::from_gguf(text, &mm, text_spec.clone())?;
-        let tower = VisionTower::new(vcfg.vision);
+        let plan = owl_models::plan::tp::TpPlan::new(self.slice.0, self.slice.1)
+            .map_err(ModelError::Msg)?;
+        let tower = VisionTower::new_tp(vcfg.vision, plan)?;
         let src = owl_models::formats::gguf::MmprojSource::from_gguf(mm)?;
         let mut opts = LoadOpts::plain(dtype).with_cfg(&self.load)?;
-        // 塔权重每 rank 全量(Replicate);mmproj 无重排面
-        opts.shard = 1;
-        opts.slice_id = 0;
+        // mmproj 无重排面；TP 切分由视觉层显式规则 + 通用 ShardedSource 完成。
+        opts.shard = self.slice.1;
+        opts.slice_id = self.slice.0;
         load_component(self.face, &tower, &src, opts).await?;
         let vlm = Vlm::from_model(Arc::clone(model), tower, vcfg)?;
         owl_shared::log_info!(
             "boot",
-            "GGUF 视觉塔已装载:{}（塔权重每 rank 全量，文本主干共用）",
-            path.display()
+            "GGUF 视觉塔已装载:{}（TP{}/{} 切 qkv·proj·MLP·merger，patch/pos/norm 复制）",
+            path.display(),
+            self.slice.0,
+            self.slice.1
         );
         Ok(Some(Arc::new(vlm)))
     }

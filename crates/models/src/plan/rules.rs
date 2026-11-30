@@ -63,6 +63,12 @@ pub enum SegKind {
     ConvQKV,
     /// `gate_up_proj = gate ⊕ up`(MLP 两段;各 intermediate)
     GateUp,
+    /// **视觉塔 qkv**：`q ⊕ k ⊕ v` 三段（视觉塔没有 GQA，三段等宽）。
+    ///
+    /// 视觉塔的 hidden/heads 不在 `ModelSpec` 里，段长由视觉层在
+    /// `Want.segments` 显式声明；本标记只用于让 `build_shard_pass`
+    /// 走 `Dim0Seg`（分段切），**不会**由 `rule_of` 自动产生。
+    VisionQKV,
 }
 
 impl SegKind {
@@ -76,6 +82,9 @@ impl SegKind {
             SegKind::QKVZ => Ok(vec![k_dim, k_dim, v_dim, v_dim]),
             SegKind::ConvQKV => Ok(vec![k_dim, k_dim, v_dim]),
             SegKind::GateUp => Ok(vec![spec.inter, spec.inter]),
+            SegKind::VisionQKV => {
+                Err("SegKind::VisionQKV 的段长属于视觉塔 cfg，不能从 ModelSpec 展开".into())
+            }
         }
     }
 }

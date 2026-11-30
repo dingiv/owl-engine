@@ -60,5 +60,68 @@ extern "C" __global__ void NAME PARAMS {                                        
 
 // ⚠️ 实例行**必须单行**(签名互证门 `cu_sig::cu_params_of` 逐行解析,见 op_tables.rs):
 OWL_LAYERNORM_KERNEL(owl_layernorm_f32, float, (const float* x, const float* weight, const float* bias, float* out, const int n, const float eps))
-OWL_LAYERNORM_KERNEL(owl_layernorm_f16, __half, (const __half* x, const __half* weight, const __half* bias, __half* out, const int n, const float eps))
+// **f16 专用向量化版（2026-12-01）**：视觉塔 n=1152/4304 恒偶，逐 half2
+// 装载/写回（两趟归约仍保留 two-pass 数值口径）；尾部奇数元素回退标量。
+// 原标量版 110 次调用 5.7ms（CUPTI），half2 把每线程访存指令数减半。
+extern "C" __global__ void owl_layernorm_f16(
+    const __half* x, const __half* weight, const __half* bias, __half* out,
+    const int n, const float eps)
+{
+    extern __shared__ float smem[];
+    const int row = blockIdx.x;
+    const __half *xin = x + (size_t)row * n;
+    __half *y = out + (size_t)row * n;
+    if (n <= 0) { return; }
+    const int step = blockDim.x * 2;
+
+    float local = 0.0f;
+    int c = threadIdx.x * 2;
+    for (; c + 1 < n; c += step) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(xin + c));
+        local += f.x + f.y;
+    }
+    if (c < n) { local += __half2float(xin[c]); }
+    smem[threadIdx.x] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) { smem[threadIdx.x] += smem[threadIdx.x + s]; }
+        __syncthreads();
+    }
+    const float mean = smem[0] / (float)n;
+    __syncthreads();
+
+    local = 0.0f;
+    c = threadIdx.x * 2;
+    for (; c + 1 < n; c += step) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(xin + c));
+        const float d0 = f.x - mean;
+        const float d1 = f.y - mean;
+        local += d0 * d0 + d1 * d1;
+    }
+    if (c < n) {
+        const float d = __half2float(xin[c]) - mean;
+        local += d * d;
+    }
+    smem[threadIdx.x] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) { smem[threadIdx.x] += smem[threadIdx.x + s]; }
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smem[0] / (float)n + eps);
+
+    c = threadIdx.x * 2;
+    for (; c + 1 < n; c += step) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(xin + c));
+        const float2 w = __half22float2(*reinterpret_cast<const __half2*>(weight + c));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(bias + c));
+        const __half2 o = __floats2half2_rn(
+            (f.x - mean) * inv * w.x + b.x,
+            (f.y - mean) * inv * w.y + b.y);
+        *reinterpret_cast<__half2*>(y + c) = o;
+    }
+    if (c < n) {
+        y[c] = __float2half((__half2float(xin[c]) - mean) * inv * __half2float(weight[c]) + __half2float(bias[c]));
+    }
+}
 OWL_LAYERNORM_KERNEL(owl_layernorm_bf16, __nv_bfloat16, (const __nv_bfloat16* x, const __nv_bfloat16* weight, const __nv_bfloat16* bias, __nv_bfloat16* out, const int n, const float eps))
