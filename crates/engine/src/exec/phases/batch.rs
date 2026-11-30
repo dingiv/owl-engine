@@ -218,9 +218,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             if self.device.paged() && page > 0 && fed.is_multiple_of(page) {
                 let first = crate::exec::phases::first_generation_boundary(fed, prompt_len, page);
                 let (durability, role) = if first {
-                    (owl_store::SnapDurability::Durable, owl_store::SnapRole::Tail)
+                    (
+                        owl_store::SnapDurability::Durable,
+                        owl_store::SnapRole::Tail,
+                    )
                 } else {
-                    (owl_store::SnapDurability::Transient, owl_store::SnapRole::History)
+                    (
+                        owl_store::SnapDurability::Transient,
+                        owl_store::SnapRole::History,
+                    )
                 };
                 self.capture_gdn_snap_tail(r.session_id, fed, &[], durability, true, true, role)
                     .await?;

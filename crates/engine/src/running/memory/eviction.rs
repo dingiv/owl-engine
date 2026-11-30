@@ -573,15 +573,19 @@ impl Memory {
                         match self.offload_session_assets(device, ingress, sid).await {
                             Ok(n) if n > 0 => continue,
                             Ok(_) => {}
-                            Err(e) => owl_shared::log_warn!(
-                                "store",
-                                "idle 配对卸载失败(session={sid:#x})，回退 Tail drop: {e}"
-                            ),
+                            Err(e) => {
+                                // **空闲整理不得因 Transient Tail 不可下沉就
+                                // 截 KV**：一截就把 66k 之后的 13k 后缀丢给
+                                // 下一轮重算（3080 图像滑窗 TTFT 10s 现场）。
+                                // 保留 KV+快照；真正的容量压力由 expire_session
+                                // 的成对过期路径处理。
+                                owl_shared::log_warn!(
+                                    "store",
+                                    "idle 配对卸载失败(session={sid:#x})，保留 KV 尾不裁: {e}"
+                                );
+                                continue;
+                            }
                         }
-                        // KV 尾与 GDN 快照必须同步裁：先丢 at 之后的快照，
-                        // 再截 KV；不能只截 KV 留快照垃圾。
-                        self.drop_session_snapshots_after(device, sid, at).await?;
-                        self.bank.truncate_session_tail(sid, at, page, tail)?;
                     } else if kv_tokens == 0 && !keys.is_empty() {
                         // 有 tokens 但链尾取不到（位置洞/链重建中）≠ 空会话；
                         // 整对淘汰会把 A 的 242K 历史清成 0。

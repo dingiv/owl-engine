@@ -554,10 +554,7 @@ pub fn detect_all_images_deleted_tagged(
     if spans.len() < 2 || spans.iter().any(|s| !s.evict || s.img_tag == 0) {
         return None;
     }
-    if spans
-        .iter()
-        .any(|s| new_tags.contains(&s.img_tag))
-    {
+    if spans.iter().any(|s| new_tags.contains(&s.img_tag)) {
         return None;
     }
     let mut ranges: Vec<TextDelete> = spans

@@ -843,7 +843,11 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
             return;
         }
         let mut cmd = Command::new(&py);
-        cmd.arg(script).arg("--out").arg(dir).arg("--device").arg(&dev);
+        cmd.arg(script)
+            .arg("--out")
+            .arg(dir)
+            .arg("--device")
+            .arg(&dev);
         if let Some(p) = precision {
             cmd.arg("--precision").arg(p);
         }
@@ -852,7 +856,10 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
             .arg(gdn_arch.nvcc_num())
             .status()
             .unwrap_or_else(|e| panic!("gdn-aot: failed to spawn {py}: {e}"));
-        assert!(status.success(), "gdn-aot: 自编失败({script}, precision={precision:?})");
+        assert!(
+            status.success(),
+            "gdn-aot: 自编失败({script}, precision={precision:?})"
+        );
         for n in NAMES {
             let p = dir.join(format!("{n}.cubin"));
             assert!(p.exists(), "gdn-aot: 自编未产出 {n}.cubin");

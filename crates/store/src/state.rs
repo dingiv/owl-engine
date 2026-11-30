@@ -88,8 +88,7 @@ impl SnapRole {
 ///
 /// 目的：不是每个边界都值得占一格 159 MiB。真正决定“要不要拍”的是
 /// **角色 + 会话资产上限**，而不是设备的 LRU 偶然性。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct SnapAdmitPolicy {
     /// 每会话持久快照上限（Tail + History；只数**非 Transient** 条目；
     /// 0 = 不限 = 旧行为）。
@@ -99,7 +98,6 @@ pub struct SnapAdmitPolicy {
     /// History 空后才动最老 Tail。
     pub session_device_cap: usize,
 }
-
 
 /// **准入结果**(引擎据此决定是否 `snap_ensure_slot` / 拷贝 159 MiB)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

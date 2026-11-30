@@ -514,7 +514,9 @@ pub const fn mmq2_entry_for(ty: GgmlTy, m: usize) -> Option<&'static str> {
         _ => return None,
     };
     if m >= 256 && m.is_multiple_of(256) {
-        if let Some(e) = mmq2_entry_j256(ty) { return Some(e) }
+        if let Some(e) = mmq2_entry_j256(ty) {
+            return Some(e);
+        }
     }
     Some(if m <= MMQ2_TINY_J {
         e8

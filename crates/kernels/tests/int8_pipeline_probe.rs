@@ -1,6 +1,10 @@
 //! INT8 KV 生产写者三件套:Q per-head 量化 / K-only writer / 整页 V pack。
 //! host 独立参考逐字节对拍(不复用核内量化代码)。
-#![allow(clippy::needless_range_loop, clippy::manual_memcpy, clippy::manual_div_ceil)]
+#![allow(
+    clippy::needless_range_loop,
+    clippy::manual_memcpy,
+    clippy::manual_div_ceil
+)]
 #![cfg(feature = "device")]
 
 mod fi_support;

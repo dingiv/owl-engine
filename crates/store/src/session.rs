@@ -789,10 +789,14 @@ impl SessionTable {
                 .any(|sp| sp.evict && sp.text_start <= n && n < sp.text_end);
             // **长前缀 + 可删图**：真实 GUI agent 的图像位置会随上一轮
             // leave-gap/页对齐移动，`n` 未必精确落在旧 `text_start` 内；
-            // 只要公共前缀覆盖较短一方的 ≥85% 且旧账有可删图，仍认作同一
+            // 只要公共前缀覆盖较短一方的 ≥75% 且旧账有可删图，仍认作同一
             // 条对话。短前缀不走这条，避免系统提示撞车。
+            //
+            // 85% 太高：GUI agent 滑窗删**最老一张**时，公共前缀会停在第一张
+            // 图的位置（3080 实测 66k/81k = 81.5%）⇒ 新建 session、整个后缀
+            // 不复用。75% 覆盖该形状，同时仍要求旧账有 evict 图 + ≥32k 前缀。
             const LONG_IMAGE_PREFIX: usize = 32 * 1024;
-            const LONG_IMAGE_COVERAGE_PCT: usize = 85;
+            const LONG_IMAGE_COVERAGE_PCT: usize = 75;
             let shorter = ref_len.min(prompt.len());
             let long_image_continuation = n >= LONG_IMAGE_PREFIX
                 && n.saturating_mul(100) >= shorter.saturating_mul(LONG_IMAGE_COVERAGE_PCT)

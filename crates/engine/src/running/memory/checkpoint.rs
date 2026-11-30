@@ -129,9 +129,9 @@ impl Memory {
     }
 
     /// **turn 收口的 checkpoint 调度**（门 + 节拍 + 日志/指标）。
-        // 结构性豁免：参数就是 maybe_checkpoint_kv 的调用面，拆结构体会在热路径多一层装箱。
+    // 结构性豁免：参数就是 maybe_checkpoint_kv 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
-pub(crate) async fn maybe_checkpoint_kv<D: owl_iface::contract::DeviceClient>(
+    pub(crate) async fn maybe_checkpoint_kv<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,

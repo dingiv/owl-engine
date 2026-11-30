@@ -21,8 +21,8 @@ use crate::device::{DeviceRes, Exec, LaunchVal, ScratchBuf};
 use cudarc::driver::CudaFunction;
 
 use crate::client::gdn_chunked::{GdnChunkedCall, GDN_CHUNKED};
-use crate::family::gdn_chunked::{cubins, cubins_f16};
 use crate::family::gdn_chunked::cubins::launch as LC;
+use crate::family::gdn_chunked::{cubins, cubins_f16};
 use crate::registry::{FamilyGuard, KernelFamily};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -213,7 +213,8 @@ impl KernelFamily for GdnChunkedRuntime {
         }
         for (name, _bytes, symbol) in table {
             let b = cubins_f16::for_shape(name, false).expect("上方已查 f16 缺失");
-            me.fns_f16.insert(name, exec.load_cubin(res, ASSET, b, symbol, OP)?);
+            me.fns_f16
+                .insert(name, exec.load_cubin(res, ASSET, b, symbol, OP)?);
             let btp = cubins_f16::for_shape(name, true).expect("上方已查 f16 TP 缺失");
             me.fns_f16_tp
                 .insert(name, exec.load_cubin(res, ASSET, btp, symbol, OP)?);

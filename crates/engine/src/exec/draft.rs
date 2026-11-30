@@ -59,7 +59,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     const PENDING_DFLASH_MAX_TOKENS: usize = 4096;
 
     /// 挂起一条 DFlash2 tap 根块（true = 已挂起，调用方**不要 free 根块**）。
-        // 结构性豁免：参数就是 defer_dflash_encode 的调用面，拆结构体会在热路径多一层装箱。
+    // 结构性豁免：参数就是 defer_dflash_encode 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn defer_dflash_encode(
         &mut self,

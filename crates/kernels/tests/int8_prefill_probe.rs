@@ -1,6 +1,10 @@
 //! Native owl INT8 prefill smoke/timing probe.
 //! T=8/L=64: finite/nonzero output; T=2048/L=65536: timing only.
-#![allow(clippy::needless_range_loop, clippy::manual_div_ceil, clippy::useless_vec)]
+#![allow(
+    clippy::needless_range_loop,
+    clippy::manual_div_ceil,
+    clippy::useless_vec
+)]
 #![cfg(feature = "device")]
 
 mod fi_support;

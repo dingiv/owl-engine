@@ -1145,8 +1145,11 @@ impl Attention {
         // GQA 头合并 + tensor-core QK/PV:一个 block 服务同 KV head 的 grp 个
         // q head,K/V 只读一遍;grp<=8 / hd256 / page32 是核契约。
         let grp = self.hq.checked_div(self.hkv).unwrap_or(0);
-        let tc_ok =
-            grp > 0 && grp <= 8 && self.hq.is_multiple_of(self.hkv) && self.hd == 256 && pol.page == 32;
+        let tc_ok = grp > 0
+            && grp <= 8
+            && self.hq.is_multiple_of(self.hkv)
+            && self.hd == 256
+            && pol.page == 32;
         // 单序列 decode 走 PTH producer/consumer 臂(4+4 warp,2-stage
         // 64-token tile,1 CTA/SM):3090 84 SM 取 4 kv_head × 21 = 84 blocks,
         // 正好一波。批 decode/verify 仍走旧 64/256 片,避免 64-token 单序列

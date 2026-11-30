@@ -186,7 +186,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// (restore+重放)→ **extend+propose(同迭代,零跨轮 hidden 持久)**
     /// → 提交发射。发射 m+1 token(接受 drafts + bonus),事件入
     /// pending_events 队列(pump 逐个出)。
-        // 结构性豁免：参数就是 execute_spec_round 的调用面，拆结构体会在热路径多一层装箱。
+    // 结构性豁免：参数就是 execute_spec_round 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_spec_round(
         &mut self,
@@ -925,12 +925,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     let t_b = std::time::Instant::now();
                     let prompt_len = self.ingress.active_turn()?.prompt_ids.len();
                     let page = self.device.page();
-                    let first =
-                        crate::exec::phases::first_generation_boundary(b, prompt_len, page);
+                    let first = crate::exec::phases::first_generation_boundary(b, prompt_len, page);
                     let (durability, role) = if first {
-                        (owl_store::SnapDurability::Durable, owl_store::SnapRole::Tail)
+                        (
+                            owl_store::SnapDurability::Durable,
+                            owl_store::SnapRole::Tail,
+                        )
                     } else {
-                        (owl_store::SnapDurability::Transient, owl_store::SnapRole::History)
+                        (
+                            owl_store::SnapDurability::Transient,
+                            owl_store::SnapRole::History,
+                        )
                     };
                     self.capture_gdn_snap_tail(sid, b, tail, durability, true, true, role)
                         .await?;

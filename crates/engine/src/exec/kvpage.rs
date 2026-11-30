@@ -88,7 +88,7 @@ pub(crate) trait KvPageCodec: Sync {
         0
     }
 
-        // 结构性豁免：参数就是 k_row 的调用面，拆结构体会在热路径多一层装箱。
+    // 结构性豁免：参数就是 k_row 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
     fn k_row(
         &self,
@@ -101,7 +101,7 @@ pub(crate) trait KvPageCodec: Sync {
         out: &mut [f32],
     ) -> Result<(), ModelError>;
 
-        // 结构性豁免：参数就是 v_row 的调用面，拆结构体会在热路径多一层装箱。
+    // 结构性豁免：参数就是 v_row 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
     fn v_row(
         &self,

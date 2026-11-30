@@ -3915,10 +3915,7 @@ mod tag_filter_tests {
             !allows(&cfg, "vllm_reshape_and_cache_f16_knhd"),
             "MTP fp8 档不应再派生 F16"
         );
-        assert!(
-            !allows(&cfg, "owl_naive_attn_nc_bf16"),
-            "MTP 不是 BF16"
-        );
+        assert!(!allows(&cfg, "owl_naive_attn_nc_bf16"), "MTP 不是 BF16");
     }
 
     #[test]

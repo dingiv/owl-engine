@@ -182,9 +182,7 @@ pub fn pool_cap_tokens(inputs: PoolCapInputs) -> StoreResult<Option<PoolCap>> {
     }
     // `vram_budget = 0` = 治理禁用;`1.0` 是合法档(吃满总显存,reserve 仍是
     // 唯一缓冲)。旧条件写 `target < 1.0` 会把 1.0 当禁用 ⇒ 硬预算静默失效。
-    if !inputs.vram_budget.is_finite()
-        || inputs.vram_budget <= 0.0
-        || inputs.card_total_bytes == 0
+    if !inputs.vram_budget.is_finite() || inputs.vram_budget <= 0.0 || inputs.card_total_bytes == 0
     {
         return Ok(None);
     }
