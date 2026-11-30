@@ -3790,3 +3790,36 @@ cargo test -p owl-engine state_hook_slot_offload_and_resident_roundtrip
 ```
 
 全量 `owl-engine` 套件尚未重跑；待 3080 真机 A/B 后补。
+
+### 37.5 图片删除恢复点保护（2026-12-01 3080 复盘）
+
+**症状**：GUI agent 第 13 轮一次删 1 张旧图（多段 leave-gap）后，begin 报：
+
+```text
+快照 SnapKey(ChainHash(11798556990878191652)) 不在账(已被逐出)
+```
+
+真因不在快照管理器，而在 **image-gap 的新布局 drop 集合**：
+
+- `remap_snap_layout_after_delete` 已把 `restore_key` 放进新布局 `keys`；
+- 但随后又把 `d.drop_keys` 原样并入 `drop`；
+- 同一内容身份同时出现在 `keys` 和 `drop` ⇒ `apply_image_leave_gap`
+  先把它 drop，begin 再恢复它 ⇒ 必失败。
+
+**修法**（`scheduler.rs`）：
+
+```rust
+// 新布局/恢复点保留的键绝不能被 drop
+drop.retain(|k| !keep.contains(k));
+```
+
+**验证**（3080 TP2，回放 `/tmp/owl_dump_gui` 的 turn 2–13）：
+
+```text
+turn 13 image-delete: HTTP 200
+cached_tokens = 63104 / prompt 67628
+多段 leave-gap 恢复点 OldBoundary(1971) 正常
+```
+
+这条属于 **image-gap 布局自洽**，不是 session 配对过期；保留在 §37.5 以免和
+§37.3 的未收口项混淆。

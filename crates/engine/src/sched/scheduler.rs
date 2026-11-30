@@ -2075,6 +2075,11 @@ impl<D: DeviceClient> Engine<D> {
         for k in d.drop_keys.iter().copied() {
             drop.insert(k);
         }
+        // **恢复点/新布局保留的键绝不能被 drop**：image delete 的
+        // `d.drop_keys` 是删除候选，但若同一内容身份已被 restore 点或
+        // 新布局重新选中，它必须保留。否则 `apply_image_leave_gap` 会把
+        // 恢复点自己丢掉，begin 立刻撞“快照不在账”（2026-12-01 3080）。
+        drop.retain(|k| !keep.contains(k));
         Ok((layout.points, layout.roles, keys, drop))
     }
 

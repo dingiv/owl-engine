@@ -672,3 +672,21 @@ PositionLedger + 删除后 survivor positions 不变
   <https://github.com/vllm-project/vllm/pull/43374>
 - NVIDIA kvpress key rerotation：
   <https://github.com/NVIDIA/kvpress/blob/main/kvpress/presses/key_rerotation_press.py>
+
+---
+
+## §16 2026-12-01 恢复点被 drop 集合误删（3080 现场）
+
+多段 leave-gap 一次删旧图后，`restore_key` 已在新布局 `keys` 里，但仍被
+`d.drop_keys` 并入 `drop`，导致 `apply_image_leave_gap` 把恢复点自己删掉，
+begin 报“快照不在账”。
+
+修法：`remap_snap_layout_after_delete` 末尾
+
+```rust
+drop.retain(|k| !keep.contains(k));
+```
+
+验证：回放 turn 2–13，turn 13 HTTP 200 / cached 63104 / prompt 67628，
+恢复点 `OldBoundary(1971)` 正常。详见
+[`store.md` §37.5](store.md#375-图片删除恢复点保护2026-12-01-3080-复盘)。
