@@ -177,6 +177,13 @@ async fn prepare_vlm_rank<D: DeviceClient>(
                 .ok_or_else(|| ModelError::Msg("VLM 缓存精确块:字节数溢出".into()))?;
             let exact = {
                 let face = dev.graphs.session.face_mut();
+                // 缓存块必须归 Cache：若继承当前 Turn，turn 收尾的 N4
+                // 会释放它，而 `VlmMergedCache` 仍保存旧 id ⇒ 下一轮同图
+                // 命中把死块交给 `image_scatter`（槽 1 不在账本）。
+                let _scope = face.scoped_ctx(
+                    owl_iface::handle::Owner::Cache,
+                    owl_iface::handle::AssetClass::Unclassified,
+                );
                 let dst = face.alloc(dtype, rows * hidden, "vlm.cache.exact").await?;
                 face.copy_block_at(&b, 0, &dst, 0, bytes).await?;
                 face.free(&[b.id]).await?;
@@ -324,14 +331,6 @@ async fn prepare_vlm_rank<D: DeviceClient>(
         };
         (Some(c), None, map)
     };
-    // 组合求值已完成 ⇒ 缓存块不再被本 turn 引用,可以安全 LRU 出清。
-    let evicted = cache.evict_to_cap();
-    if !evicted.is_empty() {
-        owl_shared::metrics::with_metrics_store(|m| {
-            m.counter_add("vlm.cache.evict", evicted.len() as u64, file!(), line!());
-        });
-        dev.graphs.session.face_mut().free(&evicted).await?;
-    }
     let _ = (hit0, miss0);
     if dbg {
         owl_shared::log_info!(
@@ -370,6 +369,15 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             None => None,
         }
     };
+    // 组合求值 / 单图直通复制**完成后**才能出清缓存；`combined` 图仍
+    // 引用缓存块，提前 free 会让 eval 踩死块（旧注释写反了调用时序）。
+    let evicted = cache.evict_to_cap();
+    if !evicted.is_empty() {
+        owl_shared::metrics::with_metrics_store(|m| {
+            m.counter_add("vlm.cache.evict", evicted.len() as u64, file!(), line!());
+        });
+        dev.graphs.session.face_mut().free(&evicted).await?;
+    }
     owl_shared::log_info!(
         "vlm-cost",
         "images={} 新图={} | host={:.1}ms tower={:.1}ms combine={:.1}ms merge_eval={:.1}ms total={:.1}ms | prompt={} tok",
