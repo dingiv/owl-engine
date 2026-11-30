@@ -2974,9 +2974,9 @@ pub mod elems {
     // ---- W8A16 f16/bf16 Tensor Core（2026-10-22 深夜）----
     /// 权重 HBM 读 int8;B shared 仍 int8;MMA fragment 在寄存器里
     /// `int8 → half/bf16`。M=16(7/8 token 补零),N=8 行/warp,CTA 64 行,
-    /// K_TILE=256。
+    /// K_TILE=128 + 双缓冲 cp.async。
     ///
-    /// 静态 shared = A(16×264×2) + B(64×272) + out(8×64×2) ≈ 26.3 KB
+    /// 静态 shared = A(2×16×136×2) + B(2×64×144) + out(16×64×2) ≈ 29 KB
     /// ⇒ 3 block/SM;`smem=0`(核内 static,不能再报 dynamic)。
     const GEMM_I8W_A16_TC_ROWS_PER_BLOCK: usize = 64;
 
