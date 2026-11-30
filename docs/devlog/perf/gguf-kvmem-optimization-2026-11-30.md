@@ -1,6 +1,6 @@
 # GGUF × KVMem 专项：问题清单与优化路线（2026-11-30）
 
-> **2026-11-30 合并状态**：J8/J256 已合入 main；P0 durable-tail 与 4×2048 split 暂缓（128k 快照保护面 500）。详见 `gguf-main-merge-2026-11-30.md`。
+> **2026-11-30 合并状态**：J8/J256 + P0 + 4×2048 split + iq3 GDN f16/单槽 Tail 修复均已合入 main（`ec303ac0`）。详见 `gguf-main-merge-2026-11-30.md`。
 
 
 > 范围：单张 RTX 3090 Ti 24G，Qwen3.8-27B GGUF IQ3_S / IQ4_XS，
