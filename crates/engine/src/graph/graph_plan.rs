@@ -1607,8 +1607,10 @@ mod row_layout_tests {
             .expect("ranges");
         let row = 4 * 4; // 16B
         assert_eq!(r.len(), 2);
-        assert_eq!(r[0], (0 * 16 * row + 8 * row, 8 * row));
-        assert_eq!(r[1], (1 * 16 * row + 8 * row, 8 * row));
+        for (block, &(off, len)) in r.iter().enumerate() {
+            assert_eq!(off, block * 16 * row + 8 * row);
+            assert_eq!(len, 8 * row);
+        }
         // 两段之和 = 本行组的全部元素（16 行组 × 2 块 × 4 × 4B）
         assert_eq!(r.iter().map(|(_, l)| l).sum::<usize>(), 8 * row * 2);
     }

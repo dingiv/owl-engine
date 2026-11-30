@@ -132,6 +132,8 @@ impl Tokenizer {
     }
 
     /// 编码 + 逐 token 字节 offset（前缀复用找安全切点用）。
+    // 结构性豁免：返回值就是“ids + 每个 token 的字节 offset”两列契约。
+    #[allow(clippy::type_complexity)]
     fn try_encode_offsets(&self, text: &str) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
         let enc = self
             .inner

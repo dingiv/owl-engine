@@ -21,9 +21,10 @@
 //! plan 只能按**均分上界**算(形状档)。生产档 `[kernel] fi_plan = "baked"`
 //! ⇒ `plan_restore=false` ⇒ **图不烘表**,当步真表由引擎在图外
 //! `flashinfer_fi_plan_sync` 刷入。本门照抄这三步:
-//!   1. 先 eager 跑一次(让均分上界的 plan 入缓存 —— 对应生产 warmup);
-//!   2. 置 `capture_flag`(让 `run` 的 `activate` 走"窗内不自携"分支);
-//!   3. 刷**真页数**的 plan,再跑 —— 核读到的就是引擎刷的那张表。
+//! 1. 先 eager 跑一次(让均分上界的 plan 入缓存 —— 对应生产 warmup);
+//! 2. 置 `capture_flag`(让 `run` 的 `activate` 走"窗内不自携"分支);
+//! 3. 刷**真页数**的 plan,再跑 —— 核读到的就是引擎刷的那张表。
+//!
 //! 单序列腿(b=1)的 plan 恒为真值,不需要这层包装。
 //!
 //! 用法:

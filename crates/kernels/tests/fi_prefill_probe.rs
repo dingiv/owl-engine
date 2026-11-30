@@ -506,13 +506,9 @@ fn run_case_dtype(t: usize, ctx: usize, host_check: bool, iters: usize, f16_kv: 
     } else {
         0.0
     });
-    let mean_gate = owl_shared::env_reader::parse::<f64>("FI_PF_MEAN").unwrap_or(if fp8_native {
-        5e-3
-    } else if pv {
-        5e-3
-    } else {
-        f64::INFINITY
-    });
+    let mean_gate = owl_shared::env_reader::parse::<f64>("FI_PF_MEAN").unwrap_or(
+        if fp8_native || pv { 5e-3 } else { f64::INFINITY },
+    );
     if let Some(host) = host_opt {
         let host = &host;
         let d = fx

@@ -107,13 +107,13 @@ fn cfg_of(ordinal: usize) -> EngineConfig {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(64);
-    let c = EngineConfig {
+
+    EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 256,
         prefill_chunk: chunk,
         knobs: knobs(),
-    };
-    c
+    }
 }
 
 /// 一步一采样：一个 turn 的**逐步**产物

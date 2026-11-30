@@ -513,11 +513,8 @@ pub const fn mmq2_entry_for(ty: GgmlTy, m: usize) -> Option<&'static str> {
         }
         _ => return None,
     };
-    if m >= 256 && m % 256 == 0 {
-        match mmq2_entry_j256(ty) {
-            Some(e) => return Some(e),
-            None => {}
-        }
+    if m >= 256 && m.is_multiple_of(256) {
+        if let Some(e) = mmq2_entry_j256(ty) { return Some(e) }
     }
     Some(if m <= MMQ2_TINY_J {
         e8
@@ -771,11 +768,8 @@ pub const fn mmq2_j(m: usize) -> usize {
 /// **按型取 J**：IQ4_XS 的 M2 原型在 `m % 256 == 0` 时走 J=256；
 /// 其余型/形状仍走 [`mmq2_j`]。
 pub const fn mmq2_j_for(ty: GgmlTy, m: usize) -> usize {
-    if m >= 256 && m % 256 == 0 {
-        match mmq2_entry_j256(ty) {
-            Some(_) => return 256,
-            None => {}
-        }
+    if m >= 256 && m.is_multiple_of(256) && mmq2_entry_j256(ty).is_some() {
+        return 256;
     }
     mmq2_j(m)
 }

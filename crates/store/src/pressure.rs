@@ -222,6 +222,8 @@ impl PressurePolicy {
 // ===========================================================================
 
 #[cfg(test)]
+// 测试按“信号逐项覆盖”写，默认值起步再改单字段比整结构体字面量更易读。
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 

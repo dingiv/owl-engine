@@ -102,6 +102,8 @@ impl<D: DeviceClient> Engine<D> {
     /// **实得地板回吐**(设计卷 §2.4 的"报告面"):一行说清
     /// **请求页 / 实得页 / 上下文页**——实得 < 请求 = 有耐受档的合法压缩
     /// (差额推给三层),但**必须看得见**(不许静默)。
+        // 结构性豁免：参数就是 log_floor_grant 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn log_floor_grant(
         &self,
         turn_id: u64,

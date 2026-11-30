@@ -1067,6 +1067,9 @@ impl<D: DeviceClient> DeviceHandle<D> {
 // **纪律**:所有方法一律**显式转发**到 `self.inner` —— 绝不用 trait 缺省实现。
 // 缺省实现会**静默换语义**(例:`alloc_uninit` 缺省 = 委托 `alloc` ⇒ 捕获窗内
 // 多烙 memset 节点;`htod_on` 缺省 = 退化 H2D 流 ⇒ 顺序义务错位)。
+// 结构性豁免：trait 契约用 `impl Future` 表达（发送性/对象安全由契约钉死），
+// 转成 `async fn` 会改变 impl 的签名面；保留显式转发。
+#[allow(clippy::manual_async_fn)]
 impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
     fn vram_snapshot(&self) -> crate::contract::VramSnapshot {
         self.inner.vram_snapshot()

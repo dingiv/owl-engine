@@ -1930,7 +1930,7 @@ fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize 
 /// - `RankBoot`:装载期定型,之后**只读**(权重/rope/几何/环境/tp/视觉塔);
 /// - 运行态:池([`StatePool`])/ 图族([`GraphFleet`])/ spec 域([`SpecRuntime`])
 ///   + 草稿覆盖账([`crate::draft_ring::DraftCover`])/ DFlash2 延迟队列,
-///   它们会分配、捕获、回放、换页 —— 只有这些需要 `&mut`。
+///     它们会分配、捕获、回放、换页 —— 只有这些需要 `&mut`。
 ///
 /// 分开之后,"谁能改什么" 在签名上就看得见:设备侧方法拿 `&self` 只能读权重/环境,
 /// 要动设备资源必须显式 `&mut` 那三件。
@@ -2780,8 +2780,7 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
             "[store.gdn] snap_session_cap={} < snap_tail_keep={} \
              —— Tail 连续保留不能超过单会话快照总名额",
             cfg.knobs.snap_session_cap, cfg.knobs.snap_tail_keep
-        ))
-        .into());
+        )));
     }
     if cfg.knobs.snap_session_device_cap > 0 {
         if cfg.knobs.snap_session_device_cap > cfg.knobs.snap_session_cap {
@@ -2836,8 +2835,7 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
              否则 image_evict 后恢复点会从宿主回灌，2.8s 级 swap 进入 TTFT 关键路径。\
              把 snap_device_slots 提到 >= snap_tail_keep（或把 snap_tail_keep 降到 <= snap_device_slots）",
             cfg.knobs.snap_tail_keep, cfg.knobs.snap_device_slots
-        ))
-        .into());
+        )));
     }
     // **前缀复用的快照面自洽门(2026-10-24)**:
     // `reuse_face` 的可复用边界必须有一张 GDN 快照;混合模型(Qwen3.8 的

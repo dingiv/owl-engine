@@ -2,6 +2,7 @@
 //!
 //! 方法以 `impl Memory` 分散在子模块；状态仍由父模块的 `Memory` 独占。
 
+#![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use super::*;
 use crate::scheduler::SnapDiskOp;
 

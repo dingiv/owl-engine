@@ -89,6 +89,7 @@ impl SnapRole {
 /// 目的：不是每个边界都值得占一格 159 MiB。真正决定“要不要拍”的是
 /// **角色 + 会话资产上限**，而不是设备的 LRU 偶然性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default)]
 pub struct SnapAdmitPolicy {
     /// 每会话持久快照上限（Tail + History；只数**非 Transient** 条目；
     /// 0 = 不限 = 旧行为）。
@@ -99,14 +100,6 @@ pub struct SnapAdmitPolicy {
     pub session_device_cap: usize,
 }
 
-impl Default for SnapAdmitPolicy {
-    fn default() -> Self {
-        Self {
-            session_cap: 0,
-            session_device_cap: 0,
-        }
-    }
-}
 
 /// **准入结果**(引擎据此决定是否 `snap_ensure_slot` / 拷贝 159 MiB)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +293,8 @@ impl StateStore {
     ///
     /// 唯一例外：**`Transient` 不覆盖持久条目**。生成段 rollback 边界若与
     /// 之前 Durable 的锚点同键，重拍不能把锚点降成“逐出即丢”。
+    // 结构性豁免：快照登记是一次性落账 API，参数即字段。
+    #[allow(clippy::too_many_arguments)]
     pub fn register_snap_owned_role(
         &mut self,
         key: SnapKey,
@@ -457,7 +452,7 @@ impl StateStore {
                 e.session == session
                     && e.role == role
                     && e.durability != SnapDurability::Transient
-                    && tier.map_or(true, |t| e.tier == t)
+                    && tier.is_none_or(|t| e.tier == t)
                     && !protect.contains(k)
             })
             .min_by_key(|(_, e)| match role {
@@ -484,7 +479,7 @@ impl StateStore {
                 e.session == session
                     && e.role == SnapRole::History
                     && e.durability != SnapDurability::Transient
-                    && tier.map_or(true, |t| e.tier == t)
+                    && tier.is_none_or(|t| e.tier == t)
                     && !protect.contains(k)
             })
             .map(|(k, e)| (*k, e.depth, e.last_use))

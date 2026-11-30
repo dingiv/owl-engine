@@ -93,6 +93,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 位置 = `out` 尾的下一枚起 —— `out` 不变式:`out.len() = fed - prompt_len + 1`)、
     /// `durability` = 重要性档(生成段逐页边界 = [`Transient`](owl_store::SnapDurability::Transient):
     /// 链一往前就被取代 ⇒ 逐出即丢,不下沉宿主)。
+        // 结构性豁免：参数就是 capture_gdn_snap_tail 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::exec) async fn capture_gdn_snap_tail(
         &mut self,
         sid: u64,

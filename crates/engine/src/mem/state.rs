@@ -657,7 +657,7 @@ pub(crate) struct DraftBank {
     ///
     /// - verify 图把它烘成 **GDN 出态**（读主池、写这里）⇒ 主池保持 state@pos；
     /// - eager verify / scalar 回退时它也当**回滚快照**（capture/restore）。
-    /// 旧形态是 per-slot 的 `Vec<SpecSnapBuf>`（每槽一份单行），总字节相同。
+    ///   旧形态是 per-slot 的 `Vec<SpecSnapBuf>`（每槽一份单行），总字节相同。
     spec_snap: Option<SpecSnapBuf>,
     /// **最终 query replay** 的 GDN 回滚缓冲(`[kvmem].query_replay`)。
     replay_snap: Option<SpecSnapBuf>,
@@ -1283,6 +1283,7 @@ impl StatePool {
     }
 
     /// 多路 spec verify v2 scratch(seqs=max_batch*(depth+1);None = 不支持批 verify)
+    #[allow(dead_code)] // 批 verify v2 预留面，当前由单路 scratch 消费
     pub(crate) fn batch_verify_attn_v2_scratch(&self) -> Option<owl_models::module::AttnV2Scratch> {
         self.kv.batch_verify_attn_v2.clone()
     }

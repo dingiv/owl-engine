@@ -58,6 +58,7 @@ async fn boot(dir: &str, ddir: &str) -> Engine<owl_engine::GpuFace> {
     engine.run(loaded).await.expect("27B 装配")
 }
 
+#[allow(dead_code)] // 由同文件其余测试按需启用；保留统一驱动函数
 async fn drive(r: &mut Engine<owl_engine::GpuFace>, sid: u64, prompt: &str) -> Vec<u32> {
     let (sid, turn) = r
         .submit_session_ex(Some(sid), prompt, MAX_NEW, true)

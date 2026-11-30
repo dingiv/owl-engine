@@ -45,7 +45,7 @@ const SPEC_ADAPTIVE_WARMUP_ROUNDS: u32 = 8;
 /// A 离开后 EWMA 仍高（α=0.15）⇒ B 恢复单流速度被延迟。合批轮的 AL 账
 /// （`m`/接受率）仍照记；只是**成本/降级窗口不记**，保持 per-turn 口径。
 fn degrade_accounting_on(batch_w: Option<usize>) -> bool {
-    batch_w.map_or(true, |w| w <= 1)
+    batch_w.is_none_or(|w| w <= 1)
 }
 
 fn live_depth_for_budget(depth: usize, remaining: usize) -> usize {
@@ -79,6 +79,8 @@ pub(crate) enum LadderAct {
 ///   [`SPEC_ADAPTIVE_WARMUP_ROUNDS`] 轮)。
 ///
 /// 返回 `(新 down 态, 新 low_windows, 新 full_windows, 动作)`。
+// 结构性豁免：参数就是 depth_ladder_step 的调用面，拆结构体会在热路径多一层装箱。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn depth_ladder_step(
     down: bool,
     depth_min: usize,

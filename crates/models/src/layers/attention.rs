@@ -1146,7 +1146,7 @@ impl Attention {
         // q head,K/V 只读一遍;grp<=8 / hd256 / page32 是核契约。
         let grp = self.hq.checked_div(self.hkv).unwrap_or(0);
         let tc_ok =
-            grp > 0 && grp <= 8 && self.hq % self.hkv == 0 && self.hd == 256 && pol.page == 32;
+            grp > 0 && grp <= 8 && self.hq.is_multiple_of(self.hkv) && self.hd == 256 && pol.page == 32;
         // 单序列 decode 走 PTH producer/consumer 臂(4+4 warp,2-stage
         // 64-token tile,1 CTA/SM):3090 84 SM 取 4 kv_head × 21 = 84 blocks,
         // 正好一波。批 decode/verify 仍走旧 64/256 片,避免 64-token 单序列
@@ -1344,7 +1344,7 @@ impl Attention {
         // `bt8`/`kv_lens`，partial/stat 格式与 GQA 臂一致。
         // `grp<=6` 是 PTH 核契约；其余几何回退旧的 256 片 GQA。
         let grp = self.hq.checked_div(self.hkv).unwrap_or(0);
-        let pth_ok = grp > 0 && grp <= 6 && self.hq % self.hkv == 0;
+        let pth_ok = grp > 0 && grp <= 6 && self.hq.is_multiple_of(self.hkv);
         let nparts = if pth_ok {
             if ctx.env.sm_count > 0 && ctx.env.sm_count < 80 {
                 34
@@ -1458,7 +1458,7 @@ impl Attention {
                 self.hd, pol.page
             ));
         }
-        if ctx.ctx_base % pol.page != 0 {
+        if !ctx.ctx_base.is_multiple_of(pol.page) {
             return poisoned(&format!(
                 "chunk 起点未页对齐(ctx_base={} page={});V token-major scale 不能跨 chunk 重算",
                 ctx.ctx_base, pol.page

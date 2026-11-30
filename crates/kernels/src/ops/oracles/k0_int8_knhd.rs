@@ -101,6 +101,8 @@ fn bytes_f16(v: &[f32]) -> Vec<u8> {
 }
 
 /// 跑一次核,返回原始池字节与 scale 字节(毒值灌池 → 发射 → 回读)。
+// 结构性豁免：返回四段原始字节（池/scale）是自检对拍契约。
+#[allow(clippy::type_complexity)]
 pub fn run_case(
     r: &mut dyn CheckRunner,
     c: &Case,
@@ -152,7 +154,7 @@ pub fn run_case(
         LaunchVal::Ptr(d_out.ptr),
     ];
     let warps = T * HKV;
-    let grid = ((warps + 3) / 4) as u32;
+    let grid = warps.div_ceil(4) as u32;
     r.launch_aot(ENTRY, SRC, (grid, 1, 1), (128, 1, 1), 0, &vals)?;
     r.sync()?;
 

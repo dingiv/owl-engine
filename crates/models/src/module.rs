@@ -647,10 +647,12 @@ pub struct KvInt8Planes {
 /// v2 分页 decode scratch(在线 softmax 分块 + LSE 归并;E-decode 主攻
 /// 2026-10-04)。引擎捕获前持久块(指针烘焙图安全);None = 层走 v1 既有
 /// 路径(全部存量测试/构造点零迁移)。
+///
 /// - `exp_sums` / `max_logits`:[1, hq, nparts] f32,v2 主核写、reduce 读;
 /// - `tmp_out`:[1, hq·nparts·hd] f16(v2 节点输出写同布局,reduce 读;
 ///   核内 stride = max_nparts = 声明 nparts);
 /// - `nparts` = ceil(nb·page/512),launch grid z = nparts(核从 gridDim.z 读)。
+///
 /// prefill split-KV scratch：`partial` 布局
 /// `[nparts, max_t, Hq, D+2]`（f32，末尾 m/l）；multi-layer 串行复用同一块。
 #[derive(Clone)]

@@ -272,6 +272,7 @@ impl<D: DeviceClient> DeviceSet<D> {
     }
     /// **逐 rank 设备显存实况**(只读;`/debug/vram` 的驱动残差/闭合账):
     /// `(free, total)`。TP2 必须逐卡取 —— 只读 rank0 会把另一张卡算漏。
+    #[allow(clippy::type_complexity)] // (rank, (free,total)/err) 是驱动查询的原始面
     pub async fn mem_info_all(&mut self) -> Vec<(u8, std::result::Result<(u64, u64), String>)> {
         let mut out: Vec<(u8, std::result::Result<(u64, u64), String>)> = Vec::new();
         let r = self

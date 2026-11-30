@@ -47,7 +47,7 @@ ttft_on_expire = "warn"
 max_context_length = 262144
 max_concurrency = 2
 # 20G 卡的稳定点；2048 会撞 scratch 预算
-prefill_chunk = 1024
+prefill_chunk = 2048
 
 [sampling]
 # agent 场景避免 greedy 复读；客户端 temperature=0 仍可逐请求回落

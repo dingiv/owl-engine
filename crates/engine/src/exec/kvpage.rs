@@ -14,6 +14,7 @@
 //! `match pool.geom.kv_dtype { I8 => …, F8E4M3 => …, _ => … }`。格式从池实况取
 //! (`KvPageFormat::of_pool`)，不从第二个配置项猜。
 
+#![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use owl_iface::contract::ModelError;
 
 /// 池页的宿主解码格式。
@@ -87,6 +88,8 @@ pub(crate) trait KvPageCodec: Sync {
         0
     }
 
+        // 结构性豁免：参数就是 k_row 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     fn k_row(
         &self,
         page: &[u8],
@@ -98,6 +101,8 @@ pub(crate) trait KvPageCodec: Sync {
         out: &mut [f32],
     ) -> Result<(), ModelError>;
 
+        // 结构性豁免：参数就是 v_row 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     fn v_row(
         &self,
         page: &[u8],

@@ -306,7 +306,7 @@ impl Rel {
             self.snapshot
                 .state
                 .snap_session(*k)
-                .map_or(false, |(session, _)| active_sessions.contains(&session))
+                .is_some_and(|(session, _)| active_sessions.contains(&session))
         };
         let mut plan = d.plan_evict_where(need_bytes, protect, |k| !is_active(k));
         if plan.freed_bytes < need_bytes {

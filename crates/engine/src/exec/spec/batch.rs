@@ -2,6 +2,7 @@
 //!
 //! 方法挂在 `Engine`；私有辅助仍在父模块 `exec::spec`。
 
+#![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use super::*;
 
 impl<D: DeviceClient> crate::running::Engine<D> {
@@ -39,7 +40,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .spec_batch_verify(width)
                 .map(|g| g.has_input("fi_q_cu"))
                 .unwrap_or(false);
-        let mut fi_q_cu: Vec<f32> = Vec::new();
+        let fi_q_cu: Vec<f32>;
         let mut fi_indptr: Vec<f32> = Vec::new();
         let mut fi_pages_cum: Vec<f32> = Vec::new();
         let mut fi_last_len: Vec<f32> = Vec::new();
@@ -1438,7 +1439,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             false
         } else {
             let t = self.device.dev.spec_rt.next_batch_gate_tick();
-            t <= 1 || t % 4 == 0
+            t <= 1 || t.is_multiple_of(4)
         };
         if gate_due {
             let depth1 = depth + 1;
@@ -1515,7 +1516,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 逐 turn finish（顺序与行组布局同序：turn t 的输出槽段 = t·rows_per）
         let mut first_q: std::collections::VecDeque<TurnEvent> = std::collections::VecDeque::new();
         let mut finished: Vec<(u64, Option<u32>)> = Vec::with_capacity(width);
-        for (_ti, (turn, mut p)) in preps.into_iter().enumerate() {
+        for (turn, mut p) in preps.into_iter() {
             self.ingress.select(Some(turn));
             if batch_verify_ok {
                 let v = staged.remove(0);

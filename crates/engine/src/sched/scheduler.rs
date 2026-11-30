@@ -12,6 +12,7 @@
 //! ≤8 并发收缩口径(需求 §二):无抢占、无优先级、无换出 ——
 //! continuous batching 值得搬的只有档位拼批(S3)。
 
+#![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use owl_iface::contract::{DeviceClient, ModelError};
 
 use crate::running::Engine;
@@ -334,6 +335,8 @@ pub(crate) fn prefill_step_chunk(
 ///
 /// `min_span` = 距 `fed` 小于本值的边界不单独切（防止 20-token 消息
 /// 把 prefill 打碎）。`msg_snaps` 为空 = 逐字节旧行为。
+// 结构性豁免：参数就是 prefill_step_chunk_msg 的调用面，拆结构体会在热路径多一层装箱。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prefill_step_chunk_msg(
     fed: usize,
     prompt_len: usize,
@@ -494,6 +497,7 @@ fn admission_limits<D: DeviceClient>(
     }
 }
 
+#[allow(clippy::type_complexity)] // 返回的是 fresh 计划的四元组，别名会藏住语义
 fn plan_fresh(
     memory: &mut crate::running::Memory,
     turn: &crate::turn::Turn,
@@ -894,6 +898,7 @@ impl<D: DeviceClient> Engine<D> {
         }
 
         let t_prep = std::time::Instant::now();
+        #[allow(clippy::type_complexity)] // 内联准备段的四元组，别名会藏住语义
         let prep = (|| -> Result<(
             usize,
             Option<owl_store::SnapKey>,
@@ -1234,10 +1239,6 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     /// **Fresh 起跑**(零复用):释放旧块表/旧 MTP 链 + 会话账归零。
-    // 结构性豁免(2026-11-02 clippy 清理):
-    //   clippy::type_complexity —— 类型面 = 派发/表项签名,别名会挡住可读性
-    #[allow(clippy::type_complexity)]
-
     /// **leave-gap 删除计划**(纯 host):摘掉被删图像页,保留前缀/后缀页,
     /// **不转 K、不移动幸存 token 的 position**。快照只换边界身份(元数据),
     /// 内容仍是同一份 GDN 状态/K。
@@ -1252,7 +1253,11 @@ impl<D: DeviceClient> Engine<D> {
         let Some(plan) = turn.deletion.as_ref() else {
             return Ok(None);
         };
-        if plan.ranges.len() > 1 {
+        // 单段也走 PageMap 路径：单段旧路径的 `k_pad` 直接按 padded 坐标
+        // 比较后缀，图像 pad_before/after 换位时会得到 k_pad=0（真实 GUI
+        // agent 每轮删最老一张时必现）。PageMap 用“幸存页拼回序列”再对
+        // prompt，pad 由页映射吸收。
+        if !plan.ranges.is_empty() {
             return self.plan_image_leave_gap_multi(turn, plan);
         }
         let Some(del) = plan.first() else {
@@ -1580,7 +1585,7 @@ impl<D: DeviceClient> Engine<D> {
         plan: &crate::img_evict::DeletionPlan,
     ) -> Result<Option<ImageLeaveGap>> {
         let page = self.device.page();
-        if page == 0 || plan.ranges.len() < 2 {
+        if page == 0 || plan.ranges.is_empty() {
             return Ok(None);
         }
         let Some(first) = plan.first() else {
@@ -1618,9 +1623,7 @@ impl<D: DeviceClient> Engine<D> {
         if old_blocks == 0 || last.b / page > old_blocks {
             return Ok(None);
         }
-        if first.text_a > turn.prompt_ids.len()
-            || old[..first.text_a] != turn.prompt_ids[..first.text_a]
-        {
+        if first.a > turn.prompt_ids.len() || old[..first.a] != turn.prompt_ids[..first.a] {
             return Ok(None);
         }
         let (hit, _session_local) = match local_hit {
@@ -1897,6 +1900,7 @@ impl<D: DeviceClient> Engine<D> {
     /// 图像 leave-gap 会压缩 token 坐标：旧 `msg_snaps/keys` 不能按 offset
     /// 直接沿用。这里把幸存页上的旧布局点映射到新坐标，并重新跑
     /// `plan_snap_layout`；被删页/未重挂的旧键进 `drop`，由 apply 统一释放。
+    #[allow(clippy::type_complexity)] // 快照布局重挂的四列账
     fn remap_snap_layout_after_delete(
         &mut self,
         d: &ImageLeaveGap,
@@ -2290,7 +2294,6 @@ impl<D: DeviceClient> Engine<D> {
         // chunk + 工作集"的槽,尾部重算。
         //
         // 非超卖档(`pool ≥ ctx`)cap 恒大于链长 ⇒ 本段自动不生效。
-        let page = page;
         let cap = nb;
         // **余量单源**（`sched_policy::reclaim_margin`）—— 与懒沉同一份算式。
         // 旧式额外把 `workspace_per_req` 也扣进来，是 P1-2 的一半：命中面
@@ -3359,14 +3362,18 @@ impl<D: DeviceClient> Engine<D> {
             } else {
                 active_depth
             }
-        } else if {
-            let a = self.ingress.active_turn()?;
-            crate::exec::degraded_probe_due(a.spec.spec_steps_degraded, a.spec.spec_probe_every)
-        } {
-            self.ingress.active_spec_mut()?.spec_steps_degraded = 0;
-            active_depth
         } else {
-            0
+            let a = self.ingress.active_turn()?;
+            let due = crate::exec::degraded_probe_due(
+                a.spec.spec_steps_degraded,
+                a.spec.spec_probe_every,
+            );
+            if due {
+                self.ingress.active_spec_mut()?.spec_steps_degraded = 0;
+                active_depth
+            } else {
+                0
+            }
         };
         // **本步执行者的行号**（F-16）：必须取 `turns.active()`（`executing` 选中
         // 的 turn），不能取 `active.first()` —— 合批档 + spec 时多活跃，轮转选中
@@ -3431,7 +3438,6 @@ mod prefill_tail_merge_tests {
 
     /// 纯函数面:本模块的测试不需要设备/引擎实例,只需一个具体的 `D` 占位
     /// (`prefill_step_chunk` 不使用 `D`;用 `owl_cpu::CpuFace` 作哑元)。
-
     /// 1024 档启用 128 合并；2048 档仍 0（不越 20G 激活预算）。
     #[test]
     fn tail_merge_gate_is_chunk_sized() {

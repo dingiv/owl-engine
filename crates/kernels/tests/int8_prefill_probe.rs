@@ -1,5 +1,6 @@
 //! Native owl INT8 prefill smoke/timing probe.
 //! T=8/L=64: finite/nonzero output; T=2048/L=65536: timing only.
+#![allow(clippy::needless_range_loop, clippy::manual_div_ceil, clippy::useless_vec)]
 #![cfg(feature = "device")]
 
 mod fi_support;
@@ -120,7 +121,7 @@ fn run(t: usize, l: usize, timing: bool) -> Option<Vec<u8>> {
         LaunchVal::Ptr(dout.ptr),
         LaunchVal::Ptr(dout.ptr),
     ];
-    let grid = (((t + 63) / 64) as u32, HQ as u32, 1);
+    let grid = (t.div_ceil(64) as u32, HQ as u32, 1);
     for _ in 0..2 {
         r.launch_aot(ENTRY, SRC, grid, (128, 1, 1), SMEM, &vals)
             .unwrap();
@@ -280,7 +281,7 @@ fn int8_prefill_correctness_small() {
     let mut mx = 0f32;
     for qh in 0..HQ {
         let kh = qh / (HQ / HKV);
-        let mut p = vec![0f32; L];
+        let mut p = [0f32; L];
         let mut max = f32::NEG_INFINITY;
         for key in 0..L {
             let mut s = 0f32;
@@ -329,7 +330,6 @@ fn int8_prefill_correctness_multi_page() {
     const T: usize = 64;
     const L: usize = 64;
     const PAGE: usize = 32;
-    const NB: usize = 2;
     let mut res = fi_support::TestRes::new(dev);
     let mut exec = Exec::new();
     let mut r = Runner {
@@ -578,7 +578,7 @@ fn int8_prefill_f16pv_correctness_small() {
     let mut mx = 0f32;
     for qh in 0..HQ {
         let kh = qh / (HQ / HKV);
-        let mut p = vec![0f32; L];
+        let mut p = [0f32; L];
         let mut max = f32::NEG_INFINITY;
         for key in 0..L {
             let mut s = 0f32;
@@ -1015,7 +1015,7 @@ fn split_bench_nparts() {
             LaunchVal::Ptr(dout.ptr),
             LaunchVal::Ptr(dout.ptr),
         ];
-        let grid = (((T + 127) / 128) as u32, HQ as u32, nparts as u32);
+        let grid = (T.div_ceil(128) as u32, HQ as u32, nparts as u32);
         for _ in 0..2 {
             r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (256, 1, 1), SMEM_SPLIT, &vals)
                 .unwrap();

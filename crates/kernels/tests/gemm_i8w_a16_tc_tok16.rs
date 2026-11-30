@@ -20,7 +20,6 @@ mod fi_support;
 use fi_support::{f16_to_f32, TestRes};
 use owl_macros::owl_test;
 
-use owl_kernels::contract::{Arg, Dtype, KernelSource, LaunchMsg};
 use owl_kernels::device::Exec;
 
 const ROWS: usize = 256; // 64 行/块 ⇒ 4 块

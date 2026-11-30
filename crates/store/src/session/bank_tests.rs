@@ -264,6 +264,79 @@ fn match_prefix_requires_full_coverage_of_the_shorter_side() {
 
 /// 忙会话不参与匹配（尾账正在写，是未来态）。
 #[test]
+fn match_prefix_accepts_divergence_at_image_span() {
+    let mut st = SessionTable::new();
+    // 旧账：40 个文本 token + 10 个图像 token + 10 个尾巴。
+    let mut old: Vec<u32> = (0..40).collect();
+    old.extend(500..510);
+    old.extend(40..50);
+    {
+        let (_, s) = st.get_or_create(Some(11)).expect("建会话");
+        s.tokens = old.clone();
+        s.prompt_boundary = old.len();
+        s.img_spans = vec![ImgSpan {
+            start: 40,
+            end: 50,
+            text_start: 40,
+            text_end: 50,
+            pad_before: 0,
+            pad_after: 0,
+            grid: (1, 1, 1),
+            evict: true,
+            img_tag: 0x1234,
+        }];
+    }
+    let busy = std::collections::HashSet::new();
+
+    // 图像内容变化：公共前缀 = 40，正好落在图像段内 ⇒ 仍认作同一会话。
+    let mut changed_image: Vec<u32> = (0..40).collect();
+    changed_image.extend(600..610);
+    changed_image.extend(40..50);
+    assert_eq!(
+        st.match_prefix(&changed_image, 32, &busy),
+        Some((11, 40)),
+        "图像段内分叉应保留会话身份"
+    );
+
+    // 文本内容在图像前变化：公共前缀 = 20，不在任何图像段内 ⇒ 不认。
+    let mut changed_text: Vec<u32> = (0..20).collect();
+    changed_text.extend(700..720);
+    changed_text.extend(600..610);
+    changed_text.extend(40..50);
+    assert_eq!(st.match_prefix(&changed_text, 32, &busy), None);
+}
+
+#[test]
+fn match_prefix_accepts_long_prefix_with_evictable_image() {
+    let mut st = SessionTable::new();
+    // 3.2 万 token 公共前缀 + 图像后的尾巴变化：分叉点不在图像段内，
+    // 但 ≥85% 覆盖且旧账有可删图 ⇒ 保留会话身份。
+    const N: usize = 32 * 1024 + 100;
+    let mut old: Vec<u32> = (0..N as u32).collect();
+    old.extend(900..1000);
+    {
+        let (_, s) = st.get_or_create(Some(12)).expect("建会话");
+        s.tokens = old.clone();
+        s.prompt_boundary = old.len();
+        s.img_spans = vec![ImgSpan {
+            start: 10,
+            end: 20,
+            text_start: 10,
+            text_end: 20,
+            pad_before: 0,
+            pad_after: 0,
+            grid: (1, 1, 1),
+            evict: true,
+            img_tag: 0x5678,
+        }];
+    }
+    let busy = std::collections::HashSet::new();
+    let mut prompt: Vec<u32> = (0..N as u32).collect();
+    prompt.extend(800..1000);
+    assert_eq!(st.match_prefix(&prompt, 32, &busy), Some((12, N)));
+}
+
+#[test]
 fn match_prefix_skips_busy_sessions() {
     let mut st = SessionTable::new();
     let toks: Vec<u32> = (0..64).collect();

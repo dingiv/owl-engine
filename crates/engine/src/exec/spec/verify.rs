@@ -23,6 +23,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// ⚠️ **TP 面现状**（对齐 `capture_gdn_snap` 的双 rank 形态看缺口）：rollback
     /// 目前只走本 rank（`self.device.dev`）；capture 已是 dual-rank（`snap_dev` + `join2`）。
     /// 两半不对称 = TP 真开时 fold 需同样补 peer 臂（W4A8-TP 的 lane，见其卷）。
+        // 结构性豁免：参数就是 spec_fold_to 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::exec) async fn spec_fold_to(
         &mut self,
         gdn_slot: usize,

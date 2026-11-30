@@ -83,7 +83,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                     .map(|t| t.id)
                     .unwrap_or(0);
                 self.ingress
-                    .admission_protect(&mut self.memory, &self.device, &self.boot, turn)?
+                    .admission_protect(self.memory, self.device, self.boot, turn)?
             }
         };
         for key in extra_snaps.iter().copied().chain(
@@ -95,7 +95,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             .flatten()
             .chain(
                 self.ingress
-                    .idle_session_snap_anchors(&self.memory, &self.device),
+                    .idle_session_snap_anchors(self.memory, self.device),
             ),
         ) {
             if !protect.snaps.contains(&key) {
@@ -124,7 +124,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                     continue;
                 }
                 self.memory
-                    .evict_session_pair(&mut self.device, &self.ingress, victim)?;
+                    .evict_session_pair(self.device, self.ingress, victim).await?;
                 verdict = self.memory.bank.plan_need(need, &protect);
                 if verdict.deny.is_none() {
                     break;
@@ -183,15 +183,15 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         let applied = self
             .memory
             .apply_verdict(
-                &self.ingress,
-                &mut self.device,
-                &mut self.telemetry,
+                self.ingress,
+                self.device,
+                self.telemetry,
                 &verdict,
             )
             .await?;
         if reconcile_pairs {
             self.memory
-                .reconcile_idle_session_pairs(&mut self.device, &self.ingress)?;
+                .reconcile_idle_session_pairs(self.device, self.ingress).await?;
         }
         owl_shared::log_debug!(
             "store",

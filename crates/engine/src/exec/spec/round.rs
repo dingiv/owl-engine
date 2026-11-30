@@ -186,6 +186,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// (restore+重放)→ **extend+propose(同迭代,零跨轮 hidden 持久)**
     /// → 提交发射。发射 m+1 token(接受 drafts + bonus),事件入
     /// pending_events 队列(pump 逐个出)。
+        // 结构性豁免：参数就是 execute_spec_round 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_spec_round(
         &mut self,
         token: u32,

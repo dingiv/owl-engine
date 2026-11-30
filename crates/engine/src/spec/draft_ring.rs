@@ -228,6 +228,8 @@ impl DraftRuntime {
     }
 
     /// turn 正常收尾：把连续覆盖登记成下一轮可沿用的内容标签。
+        // 结构性豁免：参数就是 seal 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seal(
         &mut self,
         row: usize,

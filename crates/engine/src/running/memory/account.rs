@@ -74,7 +74,7 @@ impl Memory {
                 owl_shared::log_warn!("store", "turn {turn_id} 终局归还失败（继续收尾）：{e}")
             }
         }
-        if let Err(e) = self.sync_pool_account(&ingress) {
+        if let Err(e) = self.sync_pool_account(ingress) {
             owl_shared::log_warn!("store", "准入账同步失败：{e}");
         }
     }

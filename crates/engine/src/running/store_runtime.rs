@@ -88,7 +88,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     .store_state_slot(key, &[key], true)
                     .await?
                     .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
-                self.memory.snap_onload(&mut self.device, key, slot).await?;
+                self.memory.snap_onload(self.device, key, slot).await?;
                 slot
             }
             Some(owl_store::Tier::Disk) => {
@@ -99,7 +99,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     .store_state_slot(key, &[key], true)
                     .await?
                     .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
-                self.memory.snap_onload(&mut self.device, key, slot).await?;
+                self.memory.snap_onload(self.device, key, slot).await?;
                 slot
             }
             None => return Err(ModelError::Msg(format!("快照 {key:?} 不在账(已被逐出)"))),
@@ -140,7 +140,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         .flatten()
         .chain(
             self.ingress
-                .idle_session_snap_anchors(&self.memory, &self.device),
+                .idle_session_snap_anchors(self.memory, self.device),
         ) {
             if !protect.contains(&key) {
                 protect.push(key);
@@ -178,10 +178,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                                 "快照槽满:Tail 捕获回收保护面 {victim:?}（{key:?}）"
                             );
                             self.memory
-                                .displace_snap_for_admit(&mut self.device, victim)
+                                .displace_snap_for_admit(self.device, victim)
                                 .await?;
                             self.memory
-                                .reconcile_idle_session_pairs(&mut self.device, &self.ingress)?;
+                                .reconcile_idle_session_pairs(self.device, self.ingress).await?;
                             continue;
                         }
                         owl_shared::log_debug!(
@@ -235,7 +235,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                             pr.pool.snap_clear_slot(slot);
                         }
                         self.memory
-                            .reconcile_idle_session_pairs(&mut self.device, &self.ingress)?;
+                            .reconcile_idle_session_pairs(self.device, self.ingress).await?;
                         return Ok(Some(slot));
                     }
                     if snap_bytes > 0 {
@@ -278,10 +278,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     // B 进场会因此把 A 的 tail 快照逐掉，A 的 KV 即使还在也
                     // 不可复用。Durable 快照先尝试下沉宿主，失败才真丢。
                     self.memory
-                        .displace_snap_for_admit(&mut self.device, victim)
+                        .displace_snap_for_admit(self.device, victim)
                         .await?;
                     self.memory
-                        .reconcile_idle_session_pairs(&mut self.device, &self.ingress)?;
+                        .reconcile_idle_session_pairs(self.device, self.ingress).await?;
                     continue;
                 }
             }
@@ -300,8 +300,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 盘索引/空转拍仍只给 TurnEnd:中断路径要便宜。
         if release.publish && self.device.paged() {
             self.memory.publish_turn_chain(
-                &mut self.device,
-                &self.boot,
+                self.device,
+                self.boot,
                 release.session,
                 turn,
                 release.kind,
@@ -370,9 +370,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     owl_shared::log_debug!("idx", "turn 收口排空索引暂存:{n_pending} 块");
                     self.memory
                         .collect_index_for_blocks(
-                            &mut self.device,
-                            &mut self.telemetry,
-                            &self.boot,
+                            self.device,
+                            self.telemetry,
+                            self.boot,
                             &pending,
                         )
                         .await?;
@@ -429,7 +429,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         self.memory.n4_report_unreturned(turn);
         let force = self
             .memory
-            .n4_force_release(&self.ingress, &mut self.device, turn)
+            .n4_force_release(self.ingress, self.device, turn)
             .await;
         match (release.kind, force) {
             (_, Ok(())) => {}

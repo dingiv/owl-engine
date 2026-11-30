@@ -178,7 +178,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let mut acc: Vec<String> = Vec::new();
                 // 先取 5 个字节句柄（释放 `vg` 的不可变借用），再逐个读。
                 let handles: Vec<Option<owl_iface::contract::Bytes>> = (0..5)
-                    .map(|ti| vg.output_block(&format!("tap{ti}")).map(|b| b.clone()))
+                    .map(|ti| vg.output_block(&format!("tap{ti}")))
                     .collect();
                 for b in handles.into_iter().flatten() {
                     let n = 64usize;

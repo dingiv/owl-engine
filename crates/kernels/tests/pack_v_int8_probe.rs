@@ -1,4 +1,5 @@
 //! INT8 V prepack probe: host bit-exact scales + packed bytes.
+#![allow(clippy::manual_div_ceil, clippy::useless_vec)]
 #![cfg(feature = "device")]
 
 mod fi_support;
@@ -70,8 +71,8 @@ fn pack_v_int8_bit_exact() {
     let bits: Vec<u16> = vals.iter().map(|&x| f32_to_f16(x)).collect();
     let vb: Vec<u8> = bits.iter().flat_map(|h| h.to_le_bytes()).collect();
     let p = PAGE / 2;
-    let npages = (T + PAGE - 1) / PAGE;
-    let mut want_scale = vec![0f32; HKV * 4];
+    let npages = T.div_ceil(PAGE);
+    let mut want_scale = [0f32; HKV * 4];
     let mut want_vp = vec![0u8; npages * HKV * D * p * 2];
     for h in 0..HKV {
         for g in 0..4 {
@@ -154,7 +155,7 @@ fn pack_v_int8_bit_exact() {
     r.launch_aot(
         "owl_pack_v_int8",
         "cu/attn/pack_v_int8.cu",
-        (((total + 255) / 256) as u32, 1, 1),
+        (total.div_ceil(256) as u32, 1, 1),
         (256, 1, 1),
         0,
         &pack_vals,
@@ -259,7 +260,7 @@ fn pack_v_int8_timing_65k() {
         r.launch_aot(
             "owl_pack_v_int8",
             "cu/attn/pack_v_int8.cu",
-            (((total + 255) / 256) as u32, 1, 1),
+            (total.div_ceil(256) as u32, 1, 1),
             (256, 1, 1),
             0,
             &pv,
@@ -291,7 +292,7 @@ fn pack_v_int8_timing_65k() {
         r.launch_aot(
             "owl_pack_v_int8",
             "cu/attn/pack_v_int8.cu",
-            (((total + 255) / 256) as u32, 1, 1),
+            (total.div_ceil(256) as u32, 1, 1),
             (256, 1, 1),
             0,
             &pv,

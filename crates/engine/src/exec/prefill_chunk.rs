@@ -48,7 +48,6 @@ fn dense_int8_bt_values(bt_chain: &[u32]) -> Result<Vec<f32>> {
 /// 为什么成对象:这些叶子全是**池缓冲的视图**(地址由 `StatePool` 拥有)——
 /// 执行函数只该拿"一手交齐"的束去建 `ForwardCtx`,不该逐行摊开 9 个 `let`
 /// 与两段 `map`(旧形 40 行,一改池几何就要在 5 处同步)。
-
 pub(crate) struct ChunkInputs {
     pub kvs_step: Vec<KvBuffers>,
     pub gdns_step: Vec<GdnBuffers>,

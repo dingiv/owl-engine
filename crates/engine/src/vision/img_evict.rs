@@ -556,7 +556,7 @@ pub fn detect_all_images_deleted_tagged(
     }
     if spans
         .iter()
-        .any(|s| new_tags.iter().any(|t| *t == s.img_tag))
+        .any(|s| new_tags.contains(&s.img_tag))
     {
         return None;
     }
@@ -636,22 +636,47 @@ pub fn detect_sliding_images_deleted_tagged(
     spans: &[ImgSpan],
     new_tags: &[u64],
 ) -> Option<DeletionPlan> {
-    if spans.len() < 2 || new_tags.is_empty() || spans.iter().any(|s| !s.evict || s.img_tag == 0) {
+    detect_sliding_images_deleted_inner(old_text, raw, spans, Some(new_tags), false)
+}
+
+/// **滑窗删除识别（无内容指纹回退）**：旧账 tag=0 / 指纹未就绪时仍能
+/// 识别“删最老 k 张、幸存后缀 + 新尾部”的形态。缺少 tag 校验，因此只在
+/// 幸存文本逐 token 对齐时接收；调用方仅在带 tag 的识别失败后使用。
+pub fn detect_sliding_images_deleted(
+    old_text: &[u32],
+    raw: &[u32],
+    spans: &[ImgSpan],
+) -> Option<DeletionPlan> {
+    detect_sliding_images_deleted_inner(old_text, raw, spans, None, true)
+}
+
+fn detect_sliding_images_deleted_inner(
+    old_text: &[u32],
+    raw: &[u32],
+    spans: &[ImgSpan],
+    new_tags: Option<&[u64]>,
+    require_full_survivor: bool,
+) -> Option<DeletionPlan> {
+    if spans.len() < 2 || spans.iter().any(|s| !s.evict) {
         return None;
     }
     let old_tags: Vec<u64> = spans.iter().map(|s| s.img_tag).collect();
-    // k = 被删的最老图片数；保留 old_tags[k..]。k=3 由 all-delete 处理。
-    for k in 1..old_tags.len() {
+    // k = 被删的最老图片数；保留 old_tags[k..]。k=N 由 all-delete 处理。
+    // 从大到小试：无指纹时 k=1 也可能通过幸存文本对齐，必须先取最大的
+    // 删除段，否则会把“删 2 张”误判成“删 1 张”。
+    for k in (1..old_tags.len()).rev() {
         let retained = old_tags.len() - k;
-        if new_tags.len() < retained || old_tags[k..] != new_tags[..retained] {
-            continue;
-        }
-        // 删掉的旧图内容如果又出现在新图里，身份有歧义：保守不吸收。
-        if old_tags[..k]
-            .iter()
-            .any(|tag| new_tags[retained..].contains(tag))
-        {
-            continue;
+        if let Some(tags) = new_tags {
+            if tags.is_empty() || tags.len() < retained || old_tags[k..] != tags[..retained] {
+                continue;
+            }
+            // 删掉的旧图内容如果又出现在新图里，身份有歧义：保守不吸收。
+            if old_tags[..k]
+                .iter()
+                .any(|tag| tags[retained..].contains(tag))
+            {
+                continue;
+            }
         }
         let mut ranges: Vec<TextDelete> = spans[..k]
             .iter()
@@ -689,16 +714,21 @@ pub fn detect_sliding_images_deleted_tagged(
             .count();
         let last_b = ranges.last().map(|r| r.text_b).unwrap_or(0);
         let after_last = old_text.len().saturating_sub(last_b);
-        let required = survivors.len().saturating_sub(after_last);
+        let required = if require_full_survivor {
+            survivors.len()
+        } else {
+            survivors.len().saturating_sub(after_last)
+        };
         if common == 0 || common < required {
             continue;
         }
         owl_shared::log_info!(
             "img-evict",
-            "滑窗删除识别: old={} raw={} tags={:?} → 删最老 {} 张 / {} 段",
+            "滑窗删除识别: old={} raw={} old_tags={:?} new_tags={:?} → 删最老 {} 张 / {} 段",
             old_text.len(),
             raw.len(),
             old_tags,
+            new_tags,
             k,
             ranges.len()
         );
@@ -866,7 +896,7 @@ pub fn block_tags_pos(
     positions: &[Pos3],
 ) -> Vec<u64> {
     let mut tags = block_tags(token_len, page, spans);
-    let n = if page == 0 { 0 } else { token_len / page };
+    let n = token_len.checked_div(page).unwrap_or(0);
     if n == 0 || positions.len() < n * page {
         return tags;
     }
@@ -1490,6 +1520,10 @@ mod tests {
                     super::detect_sliding_images_deleted_tagged(&text, &raw, &seq.spans, &new_tags)
                         .unwrap_or_else(|| panic!("N={n} k={k} 应识别"));
                 assert_eq!(plan.ranges.len(), k, "N={n} k={k} 段数");
+                // 无指纹兜底必须给出同一段计划（旧账 tag=0 / 指纹未就绪）。
+                let plan_no_tag = super::detect_sliding_images_deleted(&text, &raw, &seq.spans)
+                    .unwrap_or_else(|| panic!("N={n} k={k} 无指纹应识别"));
+                assert_eq!(plan_no_tag.ranges, plan.ranges, "N={n} k={k} 无指纹段计划");
                 for (i, r) in plan.ranges.iter().enumerate() {
                     assert_eq!(r.text_a, seq.spans[i].text_start, "N={n} k={k} 第{i}段");
                     assert_eq!(r.text_b, seq.spans[i].text_end, "N={n} k={k} 第{i}段");

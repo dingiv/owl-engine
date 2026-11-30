@@ -64,7 +64,7 @@ fn run_shape_cfg(m: usize, n: usize, k: usize, tk: i32, tn: i32) -> Option<Vec<u
     // c_tmp:W4A8 的 partial-sum 面(slice_count>1 时走 global_reduce_fp32)
     let tmp_h: Vec<u8> = vec![0u8; 64 << 20];
 
-    let (mut a, mut asc, mut b, mut c, mut s, mut z, mut ws, mut tmp);
+    let (mut a, mut asc, mut b, mut c, mut s, mut z, mut ws, tmp);
     unsafe {
         a = stream.alloc::<i8>(a_h.len()).unwrap();
         asc = stream.alloc::<f32>(as_h.len()).unwrap();

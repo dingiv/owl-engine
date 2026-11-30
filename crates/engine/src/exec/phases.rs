@@ -442,6 +442,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     ///
     /// `restore_slot` = 快照**已就位**的槽号(host 侧 `snap_ensure_resident` 先做过
     /// store 层账/必要时回灌 —— 设备半只做 D2D 恢复,不碰 host 账)。
+        // 结构性豁免：参数就是 begin_dev 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn begin_dev(
         &mut self,
         reset_gdn: bool,
@@ -748,6 +750,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// **fold 设备半**(P2.1-c,2026-10-19):快照恢复 + fold 图入队
     /// —— 与 `spec_fold_to` 旧单 rank 体逐字同物;TP 镜像时两 rank 同跑
     /// (fold 写的是**每 rank 自己的 GDN 池**)。
+        // 结构性豁免：参数就是 fold_step_dev 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fold_step_dev(
         &mut self,
         gdn_slot: usize,

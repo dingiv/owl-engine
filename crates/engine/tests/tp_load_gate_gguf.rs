@@ -97,7 +97,7 @@ fn shard_reads_equal_grouped_windows(res_key: &str) {
     use owl_models::formats::gguf::shard::{geom_of, role_of, Role, Shape, ShardSel, TensorFacts};
     use owl_models::formats::gguf::transform::rank_head_order;
     let Some(path) = resource(res_key).map(std::path::PathBuf::from) else {
-        owl_shared::testkit::report::skip(&format!("资源清单缺 \"{res_key}\""));
+        owl_shared::testkit::report::skip(format!("资源清单缺 \"{res_key}\""));
         return;
     };
     let full = GgufSource::open(&path).expect("全量源");
@@ -234,7 +234,7 @@ fn gguf_iq4xs_shard_reads_equal_atom_tiled_windows() {
 /// "want n vs elem_len m"当场红。
 fn sharded_plan_shapes_match_source(res_key: &str) {
     let Some(path) = resource(res_key).map(std::path::PathBuf::from) else {
-        owl_shared::testkit::report::skip(&format!("资源清单缺 \"{res_key}\""));
+        owl_shared::testkit::report::skip(format!("资源清单缺 \"{res_key}\""));
         return;
     };
     let full = GgufSource::open(&path).expect("全量源");
@@ -370,7 +370,7 @@ fn gguf_head_split_plan_and_source_match() {
         // 若两侧交付同一窗,拼接后高半是低半的副本 ⇒ 高半 token(含 EOS)永不可达。
         {
             let head_elems = full_head / 2; // 半表行数(元素口径)
-            let mut first = vec![0u8; 64.min(head * 1)];
+            let mut first = vec![0u8; 64.min(head)];
             src.convert_chunk_into_bytes("output.weight", 0, first.len(), &mut first, Dtype::U8)
                 .expect("读首块")
                 .expect("首块在");
@@ -400,7 +400,7 @@ fn gguf_head_split_plan_and_source_match() {
 fn open_shard_geometry_accepts_all_27b_quants() {
     for res in ["gguf:27b", "gguf:27b-iq4xs", "gguf:27b-iq3s"] {
         let Some(path) = resource(res).map(std::path::PathBuf::from) else {
-            owl_shared::testkit::report::skip(&format!("资源清单缺 \"{res}\""));
+            owl_shared::testkit::report::skip(format!("资源清单缺 \"{res}\""));
             continue;
         };
         for rank in 0..2usize {

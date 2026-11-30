@@ -232,7 +232,7 @@ fn tp_logits_gguf_long() {
     // 2026-11-03 K/I 超块档用 `gguf:27b-iq4xs`)
     let res = std::env::var("OWL_GGUF_TP_RESOURCE").unwrap_or_else(|_| "gguf:27b".into());
     if !resource_ok(&res) {
-        owl_shared::testkit::report::skip(&format!("资源清单缺 \"{res}\""));
+        owl_shared::testkit::report::skip(format!("资源清单缺 \"{res}\""));
         return;
     }
     let words: usize = std::env::var("OWL_GGUF_TP_WORDS")

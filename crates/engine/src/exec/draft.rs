@@ -59,6 +59,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     const PENDING_DFLASH_MAX_TOKENS: usize = 4096;
 
     /// 挂起一条 DFlash2 tap 根块（true = 已挂起，调用方**不要 free 根块**）。
+        // 结构性豁免：参数就是 defer_dflash_encode 的调用面，拆结构体会在热路径多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn defer_dflash_encode(
         &mut self,
         root: owl_models::contract::Bytes,
@@ -294,13 +296,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let t_all = std::time::Instant::now();
         // DFlash2 早退(无链式 extend;草稿 KV 走 prefill_dflash_encode)
         // —— 门必须先于 blocks_mtp 预留(mtp 账房非 mtp 模式 = 0 块)
-        if self
+        if !self
             .spec_rt
             .drafter
             .as_ref()
             .map(|d| d.as_mtp().is_some())
             .unwrap_or(false)
-            == false
         {
             return Ok(());
         }

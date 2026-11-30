@@ -19,6 +19,7 @@
 //!
 //! 本模块先落纯映射 + 无窃读证明；池分配/写核/读表接线在下一阶段。
 
+#![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use owl_iface::contract::ModelError;
 
 /// MTP 环形草稿 KV 的纯映射计划。

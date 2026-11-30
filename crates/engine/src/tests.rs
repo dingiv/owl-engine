@@ -11,6 +11,7 @@
 //! 会话连续 / 4k 长 ctx / W4A16 / 27B AWQ / 多会话隔离 / 前缀缓存命中 /
 //! S0 调度决策面。
 
+#![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
 #[cfg(test)] // 仅单元档的 decode 差分用例消费;e2e 档不编该函数
 use crate::exec::decode_delta;
@@ -469,7 +470,8 @@ async fn pressure_evicts_cold_sessions_whole() {
         ..Default::default()
     };
     knobs.pool_tokens = Some(256);
-    knobs.ram_pool_size = 512;
+    knobs.ram_pool_size = 0; // 本门测 drop 臂：关宿主/盘，强制走成对 drop
+    knobs.disk_pool_size = 0;
     knobs.snap_device_slots = 1;
     let mut running = mock_engine_with(knobs).await;
 
@@ -498,7 +500,7 @@ async fn pressure_evicts_cold_sessions_whole() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0);
+            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0).await;
     assert_eq!(n, 3, "空闲会话应逐个被淘汰（最冷优先）");
     assert!(
         running.memory.bank.sessions_is_empty(),
@@ -553,7 +555,7 @@ async fn pressure_does_not_close_nonempty_session_without_tail() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0);
+            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0).await;
     assert_eq!((n, pages), (0, 0), "无设备尾可腾,不得假报淘汰");
     assert!(
         running.memory.bank.session_opt(sid).is_some(),
@@ -581,7 +583,8 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
         ..Default::default()
     };
     knobs.pool_tokens = Some(256);
-    knobs.ram_pool_size = 512;
+    knobs.ram_pool_size = 0; // 本门测 drop 臂：关宿主/盘，强制走成对 drop
+    knobs.disk_pool_size = 0;
     knobs.snap_device_slots = 1;
     let mut running = mock_engine_with(knobs).await;
 
@@ -615,7 +618,7 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, free + 2, 0);
+            .evict_cold_sessions(&mut running.device, &running.ingress, free + 2, 0).await;
     assert_eq!(n, 1, "应只动一个 LRU 会话");
     assert!(pages >= 2, "应至少腾出 2 页，实际 {pages}");
     assert!(
@@ -789,7 +792,8 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
         ..Default::default()
     };
     knobs.pool_tokens = Some(256);
-    knobs.ram_pool_size = 512;
+    knobs.ram_pool_size = 0; // 本门测 drop 臂：关宿主/盘，强制走成对 drop
+    knobs.disk_pool_size = 0;
     knobs.snap_device_slots = 1;
     let mut running = mock_engine_with(knobs).await;
 
@@ -820,7 +824,7 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, free + 1, 0);
+            .evict_cold_sessions(&mut running.device, &running.ingress, free + 1, 0).await;
     assert!(n >= 1, "应触发锚点回收");
     assert!(pages >= 1, "应腾出锚点之后的设备尾（free {free}）");
     assert!(
@@ -8644,7 +8648,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         hit.matched_blocks
     );
     let anchor = spans[1].start; // 第二段（最后一个可删游程）的页边界
-    assert!(anchor > 0 && anchor % page == 0);
+    assert!(anchor > 0 && anchor.is_multiple_of(page));
 
     // turn 2: 一次性删两段（图片在尾部 ⇒ 只剩文本 + 新问题）
     let q2 = "还有什么?";
@@ -10016,6 +10020,7 @@ pub async fn gpu_mtp_kv_parity() {
         face.free(ids).await.expect("free");
     }
 
+    #[allow(clippy::match_single_binding)] // 测试保留真实单分支调用形态
     async fn propose_one(
         running: &mut Engine<crate::GpuFace>,
         sid: u64,

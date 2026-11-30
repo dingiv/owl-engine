@@ -87,7 +87,7 @@ impl<D: DeviceClient> Engine<D> {
                 let want_free = free_before.saturating_add(slots);
                 let (n, pages) =
                     self.memory
-                        .evict_cold_sessions(&mut self.device, &self.ingress, want_free, 0);
+                        .evict_cold_sessions(&mut self.device, &self.ingress, want_free, 0).await;
                 if n > 0 {
                     owl_shared::log_warn!(
                         "store",

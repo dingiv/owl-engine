@@ -527,8 +527,11 @@ impl KernelFamily for FiRuntime {
         let base_pages = (call.ctx_total.div_ceil(call.page.max(1)) / b).max(1) as u32;
         let base_rows = (call.total_rows / b).max(1) as u32;
         let mut plan_seqs = [(0u32, 0u32); crate::contract::FI_PLAN_MAX_BATCH];
-        for i in 0..b.min(crate::contract::FI_PLAN_MAX_BATCH) {
-            plan_seqs[i] = (base_rows, base_pages);
+        for slot in plan_seqs
+            .iter_mut()
+            .take(b.min(crate::contract::FI_PLAN_MAX_BATCH))
+        {
+            *slot = (base_rows, base_pages);
         }
         let geom = FiPlanGeom {
             total_rows: call.total_rows,

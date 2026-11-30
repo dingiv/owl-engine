@@ -46,6 +46,11 @@ impl Store {
         self.sessions.persistent_snap_at(id)
     }
 
+    /// 指定会话最后一个**可复用**快照边界（过期锚点；取 msg_snap/Tail 更新者）。
+    pub fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
+        self.sessions.session(id).ok()?.latest_reusable_snap_at()
+    }
+
     /// 会话前缀匹配（只读）。
     pub fn match_session_prefix(
         &self,

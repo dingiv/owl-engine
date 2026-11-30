@@ -165,6 +165,8 @@ pub fn build(snap: &DiagSnapshot) -> LedgerReport {
 }
 
 /// 纯构建入口(单测用;不读全局态)。
+// 结构性豁免：这是诊断报告的原始账列（池/设备/块），拆结构体只会多一层装箱。
+#[allow(clippy::type_complexity)]
 pub fn build_parts(
     report: &StoreReport,
     pools: &[(u8, Result<(u64, u64, u64, u64), String>)],
@@ -583,7 +585,7 @@ enum WeightName {
 /// 当前 27B + DFlash2 的点名事实:
 /// - target: `wt.model.*` / `repack.model.*` / `wt.lm_head*` / rope 表;
 /// - draft:  `wt.candidate_selector.*` / `wt.layers.*` /
-///           `repack.fc_*` / `repack.layers.*`。
+///   `repack.fc_*` / `repack.layers.*`。
 ///
 /// 未命中 = `None`(留在 `weights_other`,不猜)。
 fn weight_name(name: &str) -> Option<WeightName> {

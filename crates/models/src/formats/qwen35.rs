@@ -2250,6 +2250,8 @@ mod tests {
         let gslot = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[0.0]));
         let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
 
+        // 结构性豁免：测试内层构造器，参数就是 KV 槽的每个维度。
+        #[allow(clippy::too_many_arguments)]
         async fn mk_kvs(
             gpu: &mut owl_cuda::GpuClient,
             mode: u8, // 0=fp8, 1=int8, 2=f16
@@ -2351,6 +2353,8 @@ mod tests {
             &f32b(&(0..t).map(|i| i as f32).collect::<Vec<_>>()),
         );
 
+        // 结构性豁免：测试内层执行器，参数就是一次臂运行的输入面。
+        #[allow(clippy::too_many_arguments)]
         async fn run_arm(
             gpu: &mut owl_cuda::GpuClient,
             model: &Model,

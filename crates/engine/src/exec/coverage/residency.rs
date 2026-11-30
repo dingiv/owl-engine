@@ -577,7 +577,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let mut pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> = Vec::new();
         let mut scale_pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> = Vec::new();
         for kv in self.device.dev.pool.kvs().iter().take(layers) {
-            for (_, phys) in bt.iter().take(n_blocks).enumerate() {
+            for phys in bt.iter().take(n_blocks) {
                 if owl_store::is_host_placeholder(*phys) {
                     continue;
                 }

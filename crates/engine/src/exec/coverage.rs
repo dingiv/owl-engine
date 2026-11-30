@@ -712,7 +712,7 @@ pub(crate) fn plan_prefill_window(
     Ok(Some((pages, tokens)))
 }
 
-/// 选择预算(环境旋钮;缺省 64 块 + sink 2 / recent 4)。
+// 选择预算(环境旋钮;缺省 64 块 + sink 2 / recent 4)。
 
 impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// **主根 (+ Q 槽)单遍归约**(Q-2 第一段)。

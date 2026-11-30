@@ -8,6 +8,7 @@
 //! - 发射 grid = (num_tokens,1,1) **显式**(核内 blockIdx.x = token_idx;
 //!   哨兵自动 1D 会越界读 slot_mapping,禁用 —— port 头注第 3 条)。
 
+#![allow(clippy::needless_range_loop)] // 行号同时是断言里的期望值
 use crate::contract::DeviceClient as _;
 use crate::ops::SemanticKernel;
 use crate::tensor::Dtype;
@@ -844,6 +845,7 @@ async fn gpu_prefill_paged_attn_f16_smoke() {
 /// 必须与"逐行各调一次 `argmax_f32idx`"**逐位相同**（含平局取小索引）。
 /// 这是 graph 里把 8~16 发合成 1 发的**唯一**正确性判据。
 #[owl_test(gpu)]
+#[allow(clippy::needless_range_loop)] // 行号同时是断言里的期望值
 async fn gpu_argmax_rows_equals_per_row() {
     use crate::ops::{argmax_f32idx, argmax_f32idx_rows};
     let mut gpu = crate::testkit::gpu_client().await;
@@ -901,6 +903,7 @@ async fn gpu_argmax_rows_equals_per_row() {
 /// 必须与"逐行各调一次 `argmax_validx`"**逐位相同**（值 + 索引，含平局取小索引）。
 /// rows = 32 覆盖旧 `Concat` 的 16 槽上界（M2 批 verify W=4）。
 #[owl_test(gpu)]
+#[allow(clippy::needless_range_loop)] // 行号同时是断言里的期望值
 async fn gpu_argmax_validx_rows_equals_per_row() {
     use crate::ops::{argmax_validx, argmax_validx_rows};
     let mut gpu = crate::testkit::gpu_client().await;

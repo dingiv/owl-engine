@@ -215,6 +215,8 @@ impl<D: DeviceClient> Engine<D> {
         !s.is_empty() && s.trim().is_empty()
     }
 
+    // 结构性豁免：返回 ids/spans/pads/deletion 四列账，拆结构体只会多一层装箱。
+    #[allow(clippy::type_complexity)]
     pub(super) fn image_pad_law(
         &self,
         session: Option<u64>,
@@ -317,21 +319,36 @@ impl<D: DeviceClient> Engine<D> {
                         };
                         // 单段没命中且旧图全部被换掉时，再试“多段全删”：
                         // 旧图可能分散在多个 tool result，新图追加在尾部。
-                        let multi = if detect.is_none() && tags_ready {
-                            crate::img_evict::detect_all_images_deleted_tagged(
-                                &old_text,
-                                &input,
-                                &s.img_spans,
-                                &new_tags,
-                            )
-                            .or_else(|| {
-                                // GUI agent 的 3 图滑窗：删 1/删 2 时旧图是
-                                // 新图的**后缀**；多段全删仍走上一条。
-                                crate::img_evict::detect_sliding_images_deleted_tagged(
+                        let multi = if detect.is_none() {
+                            let tagged = if tags_ready {
+                                crate::img_evict::detect_all_images_deleted_tagged(
                                     &old_text,
                                     &input,
                                     &s.img_spans,
                                     &new_tags,
+                                )
+                                .or_else(|| {
+                                    // GUI agent 的 3 图滑窗：删 1/删 2 时旧图是
+                                    // 新图的**后缀**；多段全删仍走上一条。
+                                    crate::img_evict::detect_sliding_images_deleted_tagged(
+                                        &old_text,
+                                        &input,
+                                        &s.img_spans,
+                                        &new_tags,
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            // 旧账 `img_tag=0`（升级前/指纹未就绪）时，带 tag
+                            // 的滑窗识别会直接跳过；用幸存文本对齐兜底，否则
+                            // 真实 GUI agent 的“删最老一张 + 尾部加新图”会
+                            // 退化成新会话/全量 tail 重算。
+                            tagged.or_else(|| {
+                                crate::img_evict::detect_sliding_images_deleted(
+                                    &old_text,
+                                    &input,
+                                    &s.img_spans,
                                 )
                             })
                         } else {

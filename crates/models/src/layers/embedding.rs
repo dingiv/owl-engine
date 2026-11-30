@@ -387,7 +387,7 @@ impl Embedding {
             // 1.27GB 的 int8 头每块读一遍 ⇒ 千万不能放大到预填面。
             let head_chunked = tokens > tc_chunk
                 && tokens <= 4 * tc_chunk
-                && tokens % tc_chunk == 0
+                && tokens.is_multiple_of(tc_chunk)
                 && tokens / tc_chunk <= crate::kernel::CONCAT_ROWS_SLOTS
                 && self.d_dim.is_multiple_of(16)
                 && owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(

@@ -8,6 +8,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 首轮 propose(E5-M2b;m=0 特例):pair (h_{pos-1}, emb(anchor)) @
     /// 位置 pos-1 = M1 propose 本尊;seed hidden = prefill 末块 harvest。
     /// 产出 k 草稿块持久(spec_drafts)。
+    #[allow(clippy::match_single_binding)] // `?` 后的 MTP 头是唯一分支；保留 match 与 propose_ext 同构
     pub(in crate::exec) async fn propose_first(
         &mut self,
         anchor: u32,
@@ -137,6 +138,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 轮末 propose(E5-M2b;§9.2):extend 行 = (h_{F+i}, emb(t_{F+i+1}))
     /// @ F..F+m(hiddens = verify hidden 块行 0..m 前缀视图,tokens =
     /// [d1..dm, bonus])+ 链步 @ F'..F'+k-2 → 下轮草稿块。
+    #[allow(clippy::match_single_binding)] // `?` 后的 MTP 头是唯一分支；保留 match 与首轮同构
     pub(in crate::exec) async fn propose_round(
         &mut self,
         hidden: &owl_iface::contract::Bytes,
@@ -341,7 +343,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let bt = {
             let sid = self.ingress.active_turn()?.session_id;
             mtp_table_for_session(
-                &mut &mut self.memory.bank,
+                &mut self.memory.bank,
                 self.device.dev.spec_rt.mtp_ring(),
                 page,
                 sid,
@@ -806,7 +808,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     pub(in crate::exec) fn mtp_chain_bt(&mut self, cover: usize) -> Result<Vec<u32>> {
         let sid = self.ingress.active_turn()?.session_id;
         mtp_table_for_session(
-            &mut &mut self.memory.bank,
+            &mut self.memory.bank,
             self.device.dev.spec_rt.mtp_ring(),
             self.device.page(),
             sid,

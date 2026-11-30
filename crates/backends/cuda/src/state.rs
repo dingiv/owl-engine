@@ -3912,11 +3912,11 @@ mod tag_filter_tests {
             "MTP fp8 写核应放行"
         );
         assert!(
-            allows(&cfg, "vllm_reshape_and_cache_f16_knhd") == false,
+            !allows(&cfg, "vllm_reshape_and_cache_f16_knhd"),
             "MTP fp8 档不应再派生 F16"
         );
         assert!(
-            allows(&cfg, "owl_naive_attn_nc_bf16") == false,
+            !allows(&cfg, "owl_naive_attn_nc_bf16"),
             "MTP 不是 BF16"
         );
     }

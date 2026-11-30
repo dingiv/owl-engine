@@ -68,6 +68,7 @@ pub(crate) enum Acquire {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateAcquire {
     /// 为一次拍摄/回灌选设备槽（必要时下沉/丢弃最冷快照）。
+    #[allow(dead_code)] // 预留：快照准入的统一选槽入口
     Slot {
         /// 快照内容身份。
         key: SnapKey,
@@ -178,6 +179,7 @@ impl StoreHook {
         Self::Acquire(Acquire::State(StateAcquire::Resident { key }))
     }
 
+    #[allow(dead_code)] // 与 StateAcquire::Slot 配套的预留入口
     pub(crate) fn state_slot(key: SnapKey) -> Self {
         Self::Acquire(Acquire::State(StateAcquire::Slot { key }))
     }

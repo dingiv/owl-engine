@@ -489,7 +489,7 @@ impl AgentSession {
 }
 
 impl AgentSession {
-    /// **本会话最后一个持久快照边界**（配对协调器用）。
+    /// **本会话最后一个持久快照边界**（关停刷盘/持久资产用）。
     pub fn persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
         self.msg_snaps
             .iter()
@@ -497,6 +497,37 @@ impl AgentSession {
             .rev()
             .find_map(|(at, key)| key.map(|k| (*at, k)))
             .or_else(|| self.tail_at.zip(self.tail_snap))
+    }
+
+    /// **本会话最后一个可复用快照边界**（过期/配对淘汰用）。
+    ///
+    /// 与 [`Self::persistent_snap_at`] 的差别：这里取 **msg_snap 与 tail_snap
+    /// 中较新的一个**，而不是“有 msg_snap 就永远不看 Tail”。
+    ///
+    /// 为什么必须这样：一次 turn 收口后，最新的 155k Tail 可能只在
+    /// `tail_snap` 里，而 `msg_snaps` 最后一个点还是旧的 80k 消息边界。
+    /// 旧实现会在 80k 处截断，把 155k 的 KV 尾当垃圾丢掉 —— 下一轮只剩
+    /// 80k 可复用，75k 重算（2026-12-01 3080 现场）。过期锚点必须取
+    /// **最新的可复用边界**，不能拿旧 msg_snap 一票否决新 Tail。
+    pub fn latest_reusable_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
+        let msg = self
+            .msg_snaps
+            .iter()
+            .zip(self.msg_snap_keys.iter())
+            .rev()
+            .find_map(|(at, key)| key.map(|k| (*at, k)));
+        let tail = self.tail_at.zip(self.tail_snap);
+        match (msg, tail) {
+            (Some((ma, mk)), Some((ta, tk))) => {
+                if ta > ma {
+                    Some((ta, tk))
+                } else {
+                    Some((ma, mk))
+                }
+            }
+            (Some(m), None) => Some(m),
+            (None, tail) => tail,
+        }
     }
 }
 
@@ -627,6 +658,11 @@ impl SessionTable {
         self.sessions.get(&id)?.persistent_snap_at()
     }
 
+    /// 指定会话的最后一个**可复用**快照 `(token offset, key)`（过期锚点用）。
+    pub fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
+        self.sessions.get(&id)?.latest_reusable_snap_at()
+    }
+
     /// 同上(可变)。
     pub fn session_mut(&mut self, id: u64) -> Result<&mut AgentSession> {
         self.sessions
@@ -740,8 +776,30 @@ impl SessionTable {
                 continue;
             };
             let n = s.common_prefix_text(prompt);
-            // 短的一方必须被完整覆盖（接缝处允许 `MATCH_TAIL_TOLERANCE`）
-            if n < min_tokens || n + MATCH_TAIL_TOLERANCE < ref_len.min(prompt.len()) {
+            // 短的一方必须被完整覆盖（接缝处允许 `MATCH_TAIL_TOLERANCE`）。
+            //
+            // **图像尾部例外**（2026-12-01）：GUI agent 每轮换截图时，图像内容
+            // 在中间改变 ⇒ 公共前缀停在图像段起点，旧账的 prompt 段无法被完整
+            // 覆盖。此时仍应认作同一条对话：前缀文本相同，图像差异由
+            // `image_pad_law` / 块身份处理；否则每轮都新建会话，丢掉图片尾部
+            // KV，64K 上下文会多 prefill 6–11k token。
+            let at_image = s
+                .img_spans
+                .iter()
+                .any(|sp| sp.evict && sp.text_start <= n && n < sp.text_end);
+            // **长前缀 + 可删图**：真实 GUI agent 的图像位置会随上一轮
+            // leave-gap/页对齐移动，`n` 未必精确落在旧 `text_start` 内；
+            // 只要公共前缀覆盖较短一方的 ≥85% 且旧账有可删图，仍认作同一
+            // 条对话。短前缀不走这条，避免系统提示撞车。
+            const LONG_IMAGE_PREFIX: usize = 32 * 1024;
+            const LONG_IMAGE_COVERAGE_PCT: usize = 85;
+            let shorter = ref_len.min(prompt.len());
+            let long_image_continuation = n >= LONG_IMAGE_PREFIX
+                && n.saturating_mul(100) >= shorter.saturating_mul(LONG_IMAGE_COVERAGE_PCT)
+                && s.img_spans.iter().any(|sp| sp.evict);
+            if n < min_tokens
+                || (n + MATCH_TAIL_TOLERANCE < shorter && !at_image && !long_image_continuation)
+            {
                 continue;
             }
             let better = match best {
@@ -1120,6 +1178,8 @@ impl Store {
     /// 查询阶段不修改会话/块表，调用方拿到 [`SessionPrefixHit`] 后再决定
     /// 复用面（裁剪、懒回灌），最后经 [`Self::commit_session_prefix`] 一次性
     /// 落账。
+    // 结构性豁免：查询参数就是 store 的只读接口面，拆结构体只会多一层装箱。
+    #[allow(clippy::too_many_arguments)]
     pub fn session_prefix_hit(
         &mut self,
         sid: u64,

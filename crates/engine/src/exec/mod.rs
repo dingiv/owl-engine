@@ -66,7 +66,7 @@ pub(crate) const DEGRADED_SYNC_EVERY: usize = 8;
 /// 降级态本步是否同步草稿池（每 [`DEGRADED_SYNC_EVERY`] 步 + 探测前最后一步）。
 pub(crate) fn degraded_sync_due(steps: usize, probe_every: usize) -> bool {
     let probe_every = probe_every.max(1);
-    steps % DEGRADED_SYNC_EVERY == 0 || steps + 1 >= probe_every
+    steps.is_multiple_of(DEGRADED_SYNC_EVERY) || steps + 1 >= probe_every
 }
 
 /// 降级态本步是否已到探测点（调度面在发 SpecRound 前判）。

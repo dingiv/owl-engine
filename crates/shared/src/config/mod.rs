@@ -499,7 +499,7 @@ pub struct RuntimeCfg {
     /// **内部派生**：= `min(max_concurrency, 8)`；不是 TOML 键。
     ///
     /// >1 ⇒ 调度面把最多 N 个活跃 turn 的 decode 拼成一次 T=N 前向。
-    /// `max_concurrency` 已决定活跃 turn 数；合批不再单独配置。
+    /// > `max_concurrency` 已决定活跃 turn 数；合批不再单独配置。
     #[serde(skip)]
     pub max_batch: usize,
     /// **最大同时活跃请求数**（用户唯一并发旋钮）。
@@ -784,6 +784,7 @@ pub struct ModelCfg {
 /// - 池 cap 预算:整值(含图执行 320 + warmup 138 + 运行时余量);
 /// - `vram-guard` 运行时硬预算:只该扣**真余量** —— 图/warmup 已经分配,
 ///   再扣一次会让 2×112k 首 chunk 撞 `vram-hard-budget`(2026-11-16 实测)。
+///
 /// 运行时余量 = `vram_activation_reserve - 本常数`。
 pub const POOL_GRAPH_WARMUP_RESERVE_MB: u64 = 458;
 

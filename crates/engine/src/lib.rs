@@ -351,6 +351,13 @@ pub fn safetensors_load_plan(q: owl_shared::config::QuantScheme) -> owl_models::
 /// 本 crate 的结果别名:错误权威 = iface `ModelError`(线上一族,不另立)
 pub type Result<T> = std::result::Result<T, owl_iface::contract::ModelError>;
 
+/// **mem 域的定时探针**（`exec::mrec` 的 crate 级孪生：mem/state.rs 也要记账）。
+pub(crate) fn mem_mrec(tag: &str, dur: std::time::Duration) {
+    owl_shared::metrics::with_metrics_store(|s| {
+        s.timer_record_tag(tag, dur, file!(), line!());
+    });
+}
+
 #[cfg(test)]
 mod load_arm_tests {
     use super::{load_arm_of, LoadArm};
@@ -391,11 +398,4 @@ mod load_arm_tests {
             assert!(msg.contains("白名单"), "错误信息须点名白名单,实得: {msg}");
         }
     }
-}
-
-/// **mem 域的定时探针**（`exec::mrec` 的 crate 级孪生：mem/state.rs 也要记账）。
-pub(crate) fn mem_mrec(tag: &str, dur: std::time::Duration) {
-    owl_shared::metrics::with_metrics_store(|s| {
-        s.timer_record_tag(tag, dur, file!(), line!());
-    });
 }

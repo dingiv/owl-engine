@@ -561,8 +561,8 @@ fn glue(c: Capacity) -> Capacity {
 /// - 2 拍：A while-B **24.6 t/s**、during p50 **152.6ms**、B TTFT 2.28s；
 /// - 4 拍：A while-B **55.9–61.3 t/s**、during p50 **32.1–32.8ms**、
 ///   B TTFT **2.65–2.73s**（一次外部负载下 3.8s）。
-/// ⇒ 短 prefill 选 4 拍：A 的典型间隔回到 solo 水平，B TTFT 只涨 ~0.4s；
-/// 片长仍由 [`PREFILL_SLICE_TOKENS`] 限。
+///   ⇒ 短 prefill 选 4 拍：A 的典型间隔回到 solo 水平，B TTFT 只涨 ~0.4s；
+///   片长仍由 [`PREFILL_SLICE_TOKENS`] 限。
 ///
 /// **长 prefill 改用 2 拍**（`remaining > PREFILL_LONG_REMAINING`）：8.8k
 /// prompt 若也走 4 拍，B TTFT 会被 decode 配额拉到 20s 级；长请求的片数多，

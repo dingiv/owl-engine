@@ -1,5 +1,6 @@
 //! INT8 KV 生产写者三件套:Q per-head 量化 / K-only writer / 整页 V pack。
 //! host 独立参考逐字节对拍(不复用核内量化代码)。
+#![allow(clippy::needless_range_loop, clippy::manual_memcpy, clippy::manual_div_ceil)]
 #![cfg(feature = "device")]
 
 mod fi_support;
@@ -1015,7 +1016,7 @@ fn int8_pth2_pair_matches_pth() {
     };
 
     run("owl_int8_decode_pth_pc_split", B, 78944, dold);
-    run("owl_int8_decode_pth2_pc_split", (B + 1) / 2, 81344, dout);
+    run("owl_int8_decode_pth2_pc_split", B.div_ceil(2), 81344, dout);
     run("owl_int8_decode_pth4_pc_split", B.div_ceil(4), 92544, dnew4);
     r.sync().unwrap();
     let mut old = vec![0u8; B * HQ * D * 2];
