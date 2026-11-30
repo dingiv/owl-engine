@@ -324,6 +324,16 @@ impl<D: DeviceClient> Engine<D> {
                                 &s.img_spans,
                                 &new_tags,
                             )
+                            .or_else(|| {
+                                // GUI agent 的 3 图滑窗：删 1/删 2 时旧图是
+                                // 新图的**后缀**；多段全删仍走上一条。
+                                crate::img_evict::detect_sliding_images_deleted_tagged(
+                                    &old_text,
+                                    &input,
+                                    &s.img_spans,
+                                    &new_tags,
+                                )
+                            })
                         } else {
                             None
                         };

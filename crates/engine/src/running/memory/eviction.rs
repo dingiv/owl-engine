@@ -404,6 +404,7 @@ impl Memory {
         floor: owl_store::TurnFloor,
         new_ctx_tokens: usize,
         reserved_slots: usize,
+        protect_session: u64,
     ) -> Result<bool> {
         let page = device.dev.pool.geom.page.max(1);
         let floor_pages = floor.floor_pages(new_ctx_tokens, page);
@@ -420,13 +421,19 @@ impl Memory {
         // **先下沉 idle 前缀，再考虑淘汰**：A 的 242K 链仍可复用，
         // 直接 close 会把 A3 变成冷灌。offload 失败才退回旧淘汰臂。
         {
-            let busy: std::collections::HashSet<u64> = ingress
+            let mut busy: std::collections::HashSet<u64> = ingress
                 .turns
                 .active
                 .iter()
                 .map(|a| a.session_id)
                 .chain(ingress.queued_session_ids())
                 .collect();
+            // **请求者自己的会话不能被自己腾位回收**：删除轮/位置洞轮的
+            // cached 估值可能偏低，若把它当 idle LRU victim，正好把待复用
+            // 前缀整链丢掉 ⇒ 下一轮 cold prefill。
+            if protect_session != 0 {
+                busy.insert(protect_session);
+            }
             if let Some(victim) = self.bank.lru_victim_excluding(&busy) {
                 match self
                     .offload_idle_session_prefix(device, &ingress, victim)
@@ -454,7 +461,7 @@ impl Memory {
                 }
             }
         }
-        let (n, pages) = self.evict_cold_sessions(device, ingress, want_free);
+        let (n, pages) = self.evict_cold_sessions(device, ingress, want_free, protect_session);
         if n == 0 {
             return Ok(false);
         }
@@ -488,6 +495,7 @@ impl Memory {
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
         want_free: usize,
+        protect_session: u64,
     ) -> (usize, usize) {
         let mut busy: std::collections::HashSet<u64> = ingress
             .turns
@@ -496,6 +504,9 @@ impl Memory {
             .map(|a| a.session_id)
             .chain(ingress.queued_session_ids())
             .collect();
+        if protect_session != 0 {
+            busy.insert(protect_session);
+        }
         let page = device.dev.pool.geom.page.max(1);
         let free0 = self.bank.slots_free();
         let mut evicted = 0usize;

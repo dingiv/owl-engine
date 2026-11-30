@@ -612,6 +612,101 @@ pub fn detect_all_images_deleted_tagged(
     Some(DeletionPlan { ranges })
 }
 
+/// **滑窗删除识别**（2026-11-30，真实 GUI agent 形态）。
+///
+/// 客户端维护一个 **N 图**滑动窗口（N 由当前会话/请求决定，不是常量）；
+/// 删除只发生在**最老的一端**，一次删 `k` 张、补 `k` 张（`1 <= k < N`）：
+///
+/// - `old_tags[k..] == new_tags[..old_len-k]`；
+/// - `k = old_len` 的“全删”交给 [`detect_all_images_deleted_tagged`]；
+/// - `k = 1` 通常先被单段检测接住；本函数仍可兜底。
+///
+/// 这里只做“保留旧图后缀 + 新图前缀”的匹配，不搜索任意子集；
+/// 命中后返回**多段** `DeletionPlan`（旧图在历史里可能被文本隔开）。
+/// 所有长度都从 `spans` / `new_tags` 推导，代码里没有窗口大小常量。
+///
+/// 约束与 [`detect_all_images_deleted_tagged`] 同律：
+/// - 所有旧 span 必须带 `evict` 且 `img_tag != 0`；
+/// - 被删旧图的内容指纹不得在新图里再次出现（同内容截图保守放弃）；
+/// - `raw` 必须以“旧文本去掉这些段”的幸存序列为前缀（允许旧生成尾巴
+///   在删点后缺失，由 `required` 放宽）。
+pub fn detect_sliding_images_deleted_tagged(
+    old_text: &[u32],
+    raw: &[u32],
+    spans: &[ImgSpan],
+    new_tags: &[u64],
+) -> Option<DeletionPlan> {
+    if spans.len() < 2 || new_tags.is_empty() || spans.iter().any(|s| !s.evict || s.img_tag == 0) {
+        return None;
+    }
+    let old_tags: Vec<u64> = spans.iter().map(|s| s.img_tag).collect();
+    // k = 被删的最老图片数；保留 old_tags[k..]。k=3 由 all-delete 处理。
+    for k in 1..old_tags.len() {
+        let retained = old_tags.len() - k;
+        if new_tags.len() < retained || old_tags[k..] != new_tags[..retained] {
+            continue;
+        }
+        // 删掉的旧图内容如果又出现在新图里，身份有歧义：保守不吸收。
+        if old_tags[..k]
+            .iter()
+            .any(|tag| new_tags[retained..].contains(tag))
+        {
+            continue;
+        }
+        let mut ranges: Vec<TextDelete> = spans[..k]
+            .iter()
+            .map(|s| TextDelete {
+                a: s.start,
+                b: s.end,
+                text_a: s.text_start,
+                text_b: s.text_end,
+            })
+            .collect();
+        ranges.sort_by_key(|r| r.text_a);
+        if ranges.iter().any(|r| r.text_a >= r.text_b) {
+            continue;
+        }
+        // 去掉这些旧图后的客户端文本；raw 必须以其为前缀。
+        let mut survivors = Vec::with_capacity(old_text.len());
+        let mut cursor = 0usize;
+        let mut valid = true;
+        for r in &ranges {
+            if r.text_a < cursor || r.text_b > old_text.len() {
+                valid = false;
+                break;
+            }
+            survivors.extend_from_slice(&old_text[cursor..r.text_a]);
+            cursor = r.text_b;
+        }
+        if !valid {
+            continue;
+        }
+        survivors.extend_from_slice(&old_text[cursor..]);
+        let common = raw
+            .iter()
+            .zip(&survivors)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let last_b = ranges.last().map(|r| r.text_b).unwrap_or(0);
+        let after_last = old_text.len().saturating_sub(last_b);
+        let required = survivors.len().saturating_sub(after_last);
+        if common == 0 || common < required {
+            continue;
+        }
+        owl_shared::log_info!(
+            "img-evict",
+            "滑窗删除识别: old={} raw={} tags={:?} → 删最老 {} 张 / {} 段",
+            old_text.len(),
+            raw.len(),
+            old_tags,
+            k,
+            ranges.len()
+        );
+        return Some(DeletionPlan { ranges });
+    }
+    None
+}
+
 fn detect_text_delete_inner(
     old_text: &[u32],
     raw: &[u32],
@@ -819,7 +914,7 @@ pub fn block_tags_pos(
 
 /// **可删图前的快照锚点**（2026-11-13，纯函数）。
 ///
-/// 返回**每一张 `evict` 标记图段起点**的页边界（升序、去重）。
+/// 返回**每一张 `evict` 标记图段之前最后一个幸存页**的边界（升序、去重）。
 ///
 /// # 为什么需要它
 ///
@@ -846,7 +941,7 @@ pub fn evict_snap_points(spans: &[ImgSpan], prompt_len: usize, page: usize) -> V
     let mut pts: Vec<usize> = spans
         .iter()
         .filter(|sp| sp.evict)
-        .map(|sp| sp.start / page * page)
+        .map(|sp| sp.start.saturating_sub(page) / page * page)
         .filter(|&a| a > 0 && a < prompt_len)
         .collect();
     pts.sort_unstable();
@@ -1369,6 +1464,51 @@ mod tests {
         assert_eq!(back, raw, "重建后的文本坐标必须 = 客户端原文");
     }
 
+    /// **N 图滑窗删最老 k 张**（2026-11-30 GUI agent 真机形态）。
+    ///
+    /// 不再把窗口大小写死；对 N=2..5、k=1..N-1 都验证：
+    /// 旧图保留的是**后缀**，删掉的必须返回 k 段多段计划。
+    #[test]
+    fn sliding_window_delete_oldest_k_of_n() {
+        for n in 2..=5usize {
+            let ids = build(&vec![1; n], 5);
+            let mut seq = pad(&ids, &vec![true; n], &vec![grid(); n]);
+            for (i, sp) in seq.spans.iter_mut().enumerate() {
+                sp.img_tag = 0xA0 + i as u64;
+            }
+            let text = unpad(&seq.ids, &seq.pads).expect("unpad");
+            let old_tags: Vec<u64> = seq.spans.iter().map(|s| s.img_tag).collect();
+            for k in 1..n {
+                let mut raw = text.clone();
+                for sp in seq.spans[..k].iter().rev() {
+                    raw.drain(sp.text_start..sp.text_end);
+                }
+                raw.extend((0..k).map(|i| 0xE000 + i as u32));
+                let mut new_tags: Vec<u64> = old_tags[k..].to_vec();
+                new_tags.extend((0..k).map(|i| 0xD000 + i as u64));
+                let plan =
+                    super::detect_sliding_images_deleted_tagged(&text, &raw, &seq.spans, &new_tags)
+                        .unwrap_or_else(|| panic!("N={n} k={k} 应识别"));
+                assert_eq!(plan.ranges.len(), k, "N={n} k={k} 段数");
+                for (i, r) in plan.ranges.iter().enumerate() {
+                    assert_eq!(r.text_a, seq.spans[i].text_start, "N={n} k={k} 第{i}段");
+                    assert_eq!(r.text_b, seq.spans[i].text_end, "N={n} k={k} 第{i}段");
+                }
+            }
+            // 全删仍由 all-delete 负责，且段数 = N。
+            let mut all_raw = text.clone();
+            for sp in seq.spans.iter().rev() {
+                all_raw.drain(sp.text_start..sp.text_end);
+            }
+            all_raw.extend((0..n).map(|i| 0xE100 + i as u32));
+            let all_tags: Vec<u64> = (0..n).map(|i| 0xD100 + i as u64).collect();
+            let all =
+                super::detect_all_images_deleted_tagged(&text, &all_raw, &seq.spans, &all_tags)
+                    .unwrap_or_else(|| panic!("N={n} 全删应识别"));
+            assert_eq!(all.ranges.len(), n, "N={n} 全删段数");
+        }
+    }
+
     /// **非连续多图全删**（2026-11-13 真机：旧图分散在多个 tool result，
     /// 新图整体追加到末尾）。验证：多段范围全部识别、幸存文本保留。
     #[test]
@@ -1644,22 +1784,22 @@ mod tests {
         // 无图 / 全部未标记 ⇒ 不拍
         assert!(evict_snap_points(&[], 320, page).is_empty());
         assert!(evict_snap_points(&[span(64, 64, 32, 96, false)], 320, page).is_empty());
-        // 一张可删图 ⇒ 段起点
+        // 一张可删图 ⇒ 图前最后一个幸存页（不是图片起点，起点页会被删）
         assert_eq!(
             evict_snap_points(&[span(64, 64, 32, 96, true)], 320, page),
-            vec![64]
+            vec![32]
         );
         // 同游程两段（无文本间隔）⇒ **各段起点都出点**（只删后一张时，
         // 前一张的页仍可复用）；顺序升序。
         let run = [span(64, 64, 32, 96, true), span(160, 64, 96, 160, true)];
-        assert_eq!(evict_snap_points(&run, 320, page), vec![64, 160]);
+        assert_eq!(evict_snap_points(&run, 320, page), vec![32, 128]);
         // 中间夹未标记图 ⇒ 只出可删的那两张
         let mixed = [
             span(32, 32, 16, 48, true),
             span(64, 64, 48, 112, false),
             span(160, 64, 112, 176, true),
         ];
-        assert_eq!(evict_snap_points(&mixed, 320, page), vec![32, 160]);
+        assert_eq!(evict_snap_points(&mixed, 320, page), vec![128]);
         // 首块之前 / 链外 ⇒ 丢弃（0 边界没有可复用前缀；96 == prompt_len 不在链内）
         assert_eq!(
             evict_snap_points(
@@ -1667,11 +1807,14 @@ mod tests {
                 96,
                 page
             ),
-            Vec::<usize>::new(),
-            "0 与 >= prompt_len 的锚点都不可用"
+            vec![64],
+            "首图前无页(0)丢弃；96 图的前一页 64 仍可用"
         );
-        // prompt 太短 / page 关 ⇒ 空
-        assert!(evict_snap_points(&[span(64, 64, 32, 96, true)], 64, page).is_empty());
+        // prompt 太短 / page 关 ⇒ 空；图起点在 prompt 内时前一页仍可拍
+        assert_eq!(
+            evict_snap_points(&[span(64, 64, 32, 96, true)], 64, page),
+            vec![32]
+        );
         assert!(evict_snap_points(&[span(64, 64, 32, 96, true)], 320, 0).is_empty());
     }
 
