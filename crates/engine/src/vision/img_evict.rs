@@ -44,7 +44,7 @@
 //!
 //! 只做 **host 纯函数**(零设备 IO、零 store 访问):段 discovery、pad 律、
 //! 删除识别、位置同移自证。动手(取链 / 拼接 / 位置账 / 盘层收尾)在
-//! [`crate::scheduler`] 与 `exec::img_evict`。
+//! [`crate::scheduler`] 与 `running::Memory::execute_snap_disk_ops`。
 
 use owl_models::layers::mrope::MropeCfg;
 use owl_models::layers::vision::GridThw;

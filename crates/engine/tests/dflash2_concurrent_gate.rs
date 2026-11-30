@@ -10,7 +10,7 @@
 //!   cargo test -p owl-engine --test dflash2_concurrent_gate -- --nocapture
 //! ```
 use owl_engine::turn::TurnStats;
-use owl_engine::{Engine, EngineConfig, EngineKnobs, RunningEngine, TurnEvent};
+use owl_engine::{Engine, EngineBuilder, EngineConfig, EngineKnobs, TurnEvent};
 
 const MAX_SEQ: usize = 512;
 const MAX_NEW: usize = 16;
@@ -23,7 +23,7 @@ fn resource(name: &str) -> Option<String> {
     owl_shared::testkit::resource(name)
 }
 
-async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
+async fn boot(dir: &str, ddir: &str) -> Engine<owl_engine::GpuFace> {
     let mut knobs = EngineKnobs {
         sampler_enabled: false,
         max_batch: 2,
@@ -36,7 +36,7 @@ async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
     knobs.draft.dflash2_dir = Some(ddir.to_string());
     knobs.snap_device_slots = 1;
     knobs.pool_tokens = Some(2048);
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: gpu_ordinal().expect("OWL_TEST_DEVICE"),
         max_context_length_tokens: MAX_SEQ,
         prefill_chunk: 32,
@@ -57,14 +57,14 @@ async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
 }
 
 async fn drive_one(
-    r: &mut RunningEngine<owl_engine::GpuFace>,
+    r: &mut Engine<owl_engine::GpuFace>,
     sid: u64,
     prompt: &str,
 ) -> (Vec<u32>, TurnStats) {
     let (sid, turn) = r
         .submit_session_ex(Some(sid), prompt, MAX_NEW, true)
         .expect("submit");
-    let plen = r.turn_prompt_len(turn).expect("prompt len");
+    let plen = r.ingress.turn_prompt_len(turn).expect("prompt len");
     let stats = loop {
         match r.pump().await.expect("pump") {
             TurnEvent::Completed { turn: t, stats, .. } if t == turn => break stats,
@@ -72,7 +72,7 @@ async fn drive_one(
             _ => {}
         }
     };
-    let toks = r.session_token_ids(sid).expect("session 账");
+    let toks = r.memory.session_token_ids(sid).expect("session 账");
     (toks[plen..].to_vec(), stats)
 }
 
@@ -112,8 +112,8 @@ fn dflash2_two_sessions_match_serial() {
             .submit_session_ex(Some(12), p2, MAX_NEW, true)
             .expect("submit c2");
         let (sid2, _) = (12, t2);
-        let plen1 = r.turn_prompt_len(t1).expect("p1 len");
-        let plen2 = r.turn_prompt_len(t2).expect("p2 len");
+        let plen1 = r.ingress.turn_prompt_len(t1).expect("p1 len");
+        let plen2 = r.ingress.turn_prompt_len(t2).expect("p2 len");
         let (mut cst1, mut cst2) = (None, None);
         loop {
             match r.pump().await.expect("pump") {
@@ -129,8 +129,8 @@ fn dflash2_two_sessions_match_serial() {
         }
         let cst1 = cst1.expect("c1 stats");
         let cst2 = cst2.expect("c2 stats");
-        let c1 = r.session_token_ids(sid1).expect("c1 账")[plen1..].to_vec();
-        let c2 = r.session_token_ids(sid2).expect("c2 账")[plen2..].to_vec();
+        let c1 = r.memory.session_token_ids(sid1).expect("c1 账")[plen1..].to_vec();
+        let c2 = r.memory.session_token_ids(sid2).expect("c2 账")[plen2..].to_vec();
         let al = |st: &TurnStats| {
             if st.spec_rounds == 0 {
                 0.0

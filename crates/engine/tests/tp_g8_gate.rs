@@ -28,7 +28,7 @@
 
 use std::path::PathBuf;
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, RunningEngine, TpEngine};
+use owl_engine::{Engine, EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 use owl_iface::contract::ModelError;
 use owl_models::formats::qwen35::qwen3_5_0_8b;
 use owl_models::formats::spec::SpecSource;
@@ -128,13 +128,14 @@ struct Steps {
 /// prefill 中间块与终局 `Completed` 都不产 token ⇒ 不记 —— 后者若记会多一条,
 /// 其 logits 槽是最后一次采样的旧值)。
 async fn run_turn_steps(
-    running: &mut RunningEngine<owl_engine::GpuFace>,
+    running: &mut Engine<owl_engine::GpuFace>,
     sid: u64,
     prompt: &str,
     max_new: usize,
 ) -> Result<Steps, ModelError> {
     let (sid, turn) = running.submit_session_ex(Some(sid), prompt, max_new, true)?;
     let prompt_len = running
+        .ingress
         .turn_prompt_len(turn)
         .ok_or_else(|| ModelError::Msg(format!("turn {turn} 提交后取不到 prompt 长度")))?;
     let mut logits: Vec<Vec<f32>> = Vec::new();
@@ -148,7 +149,7 @@ async fn run_turn_steps(
             _ => false,
         };
         if is_sample_step {
-            match running.read_output_f32("logits").await? {
+            match running.device.read_output_f32("logits").await? {
                 Some(l) => logits.push(l),
                 None => {
                     return Err(ModelError::Msg(format!(
@@ -167,6 +168,7 @@ async fn run_turn_steps(
         }
     }
     let toks = running
+        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 账不在")))?;
     let gen = toks[prompt_len..].to_vec();
@@ -235,7 +237,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
         std::env::var("OWL_TP_VOCAB_SPLIT").as_deref(),
         Ok("1") | Ok("true")
     ) {
-        let mut e = Engine::new(cfg_of(oa)).expect("engine(tied 拒判据)");
+        let mut e = EngineBuilder::new(cfg_of(oa)).expect("engine(tied 拒判据)");
         let r = e
             .loader()
             .slice(0, 2)
@@ -255,7 +257,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
     }
     // ── ① TP1 参考臂:单卡全量(先跑先卸,腾出显存给双 rank)──────────
     let (tp1, _pf1) = {
-        let mut e = Engine::new(cfg_of(ref_dev)).expect("engine(TP1)");
+        let mut e = EngineBuilder::new(cfg_of(ref_dev)).expect("engine(TP1)");
         let loaded = e.loader().load_qwen35_0_8b(&dir).await.expect("TP1 装载");
         let mut r = e.run(loaded).await.expect("TP1 装配");
         let s = run_turn_steps(&mut r, 1, PROMPT, MAX_NEW)
@@ -263,6 +265,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
             .expect("TP1 turn");
         let pf = pf_map("b1.pf.");
         let last = r
+            .device
             .read_output_f32("logits")
             .await
             .expect("TP1 logits")
@@ -281,7 +284,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
     } = tp1;
 
     // ── ② TP2:两 rank 分片装载 + 装配 + 执行 ───────────────────────
-    let mut e0 = Engine::new(cfg_of(oa)).expect("engine(TP2 rank0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa)).expect("engine(TP2 rank0)");
     let l0 = e0
         .loader()
         .slice(0, 2)
@@ -289,7 +292,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
         .await
         .expect("rank0 分片装载");
     let mut e1 =
-        Engine::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(TP2 rank1)");
+        EngineBuilder::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(TP2 rank1)");
     let l1 = e1
         .loader()
         .slice(1, 2)
@@ -321,7 +324,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
     .await
     .expect("TP2 装配");
     let mut r = tp.run().expect("TP2 进执行态");
-    assert!(r.has_peer(), "TP2 执行态必须带 peer 束");
+    assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
     // ★ **路径存在性判据**(纪律⑮/§35.5;2026-10-18):门全绿证明不了新路径被执行。
     // ⚠️ metrics store 是**进程级 OnceLock** ⇒ **必须在 turn 之前 init**
     // (turn 期间 counter_add 才有效;事后 init 只能看到 0 —— 本刀踩过)。
@@ -390,11 +393,13 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
     // ── ③ L1(接线):两 rank **同一个采样步**的 logits 逐位相同 ─────
     // 逐位检查放末步即可(接线错会在任何一步都错;逐步全查 = 16×1MB 读数不划算)
     let l0_last = r
+        .device
         .read_output_f32("logits")
         .await
         .expect("rank0 logits")
         .expect("logits 槽");
     let l1_last = r
+        .device
         .read_peer_output_f32("logits")
         .await
         .expect("rank1 logits")
@@ -544,7 +549,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
 /// **只推进、不读 logits**的 turn(`run_turn_steps` 要逐步 logits,那是判据面的需求;
 /// 计时探针不需要它 —— 而且 dtoh 本身会进总时间,污染"日志自己的开销"那一档)。
 async fn run_turn_plain<D: owl_iface::contract::DeviceClient>(
-    r: &mut RunningEngine<D>,
+    r: &mut Engine<D>,
     sid: u64,
     prompt: &str,
     max_new: usize,
@@ -605,14 +610,15 @@ async fn body_probe(oa: usize, ob: usize, dir: PathBuf, prompt: String, tag: Str
     // metrics store 是**进程级 OnceLock**:生产由 server 起时 init,测试里得自己来
     // (不 init ⇒ `dump` 静默 Ok 且不落文件 —— 2026-10-18 踩过)
     let _ = owl_shared::metrics::init_metrics(owl_shared::metrics::MetricsStore::new());
-    let mut e0 = Engine::new(cfg_eager(oa)).expect("engine rank0");
+    let mut e0 = EngineBuilder::new(cfg_eager(oa)).expect("engine rank0");
     let l0 = e0
         .loader()
         .slice(0, 2)
         .load_qwen35_0_8b(&dir)
         .await
         .expect("rank0 装载");
-    let mut e1 = Engine::new_with_ledger(cfg_eager(ob), e0.ledger_cell(), 1).expect("engine rank1");
+    let mut e1 =
+        EngineBuilder::new_with_ledger(cfg_eager(ob), e0.ledger_cell(), 1).expect("engine rank1");
     let l1 = e1
         .loader()
         .slice(1, 2)

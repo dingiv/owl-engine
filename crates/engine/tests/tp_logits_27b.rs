@@ -20,7 +20,7 @@
 
 use std::path::PathBuf;
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, RunningEngine, TpEngine};
+use owl_engine::{Engine, EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 use owl_iface::contract::ModelError;
 
 const PROMPT: &str = "The capital of France is";
@@ -60,11 +60,12 @@ fn cfg_of(ordinal: usize, chunk: usize) -> EngineConfig {
 
 /// 跑一个 turn(只取首步 logits;`max_new = 1`)
 async fn first_logits(
-    running: &mut RunningEngine<owl_engine::GpuFace>,
+    running: &mut Engine<owl_engine::GpuFace>,
     prompt: &str,
 ) -> Result<Vec<f32>, ModelError> {
     let (sid, turn) = running.submit_session_ex(Some(1), prompt, 1, true)?;
     let prompt_len = running
+        .ingress
         .turn_prompt_len(turn)
         .ok_or_else(|| ModelError::Msg("取不到 prompt 长度".into()))?;
     let mut logits: Option<Vec<f32>> = None;
@@ -74,7 +75,7 @@ async fn first_logits(
         if matches!(&ev, owl_engine::TurnEvent::Token { turn: t, .. } if *t == turn)
             && logits.is_none()
         {
-            logits = running.read_output_f32("logits").await?;
+            logits = running.device.read_output_f32("logits").await?;
         }
         match ev {
             owl_engine::TurnEvent::Idle => break,
@@ -86,6 +87,7 @@ async fn first_logits(
         }
     }
     let toks = running
+        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg("会话账不在".into()))?;
     let gen = &toks[prompt_len..];
@@ -146,7 +148,7 @@ async fn body(oa: usize, ob: usize, oc: usize, dir: PathBuf) {
 
     // ── ① TP1 参考 ──
     let l1 = {
-        let mut e = Engine::new(cfg_of(oa, chunk)).expect("engine(TP1)");
+        let mut e = EngineBuilder::new(cfg_of(oa, chunk)).expect("engine(TP1)");
         let loaded = e
             .loader()
             .load_qwen38_27b_awq(
@@ -171,7 +173,7 @@ async fn body(oa: usize, ob: usize, oc: usize, dir: PathBuf) {
     eprintln!("[27b-logits] TP1 top8 = {:?}", topn(&l1, 8));
 
     // ── ② TP2 ──
-    let mut e0 = Engine::new(cfg_of(ob, chunk)).expect("engine(r0)");
+    let mut e0 = EngineBuilder::new(cfg_of(ob, chunk)).expect("engine(r0)");
     let m0 = e0
         .loader()
         .slice(0, 2)
@@ -184,7 +186,7 @@ async fn body(oa: usize, ob: usize, oc: usize, dir: PathBuf) {
         .await
         .expect("rank0 分片装载");
     let mut e1 =
-        Engine::new_with_ledger(cfg_of(oc, chunk), e0.ledger_cell(), 1).expect("engine(r1)");
+        EngineBuilder::new_with_ledger(cfg_of(oc, chunk), e0.ledger_cell(), 1).expect("engine(r1)");
     let m1 = e1
         .loader()
         .slice(1, 2)
@@ -201,9 +203,9 @@ async fn body(oa: usize, ob: usize, oc: usize, dir: PathBuf) {
         .expect("TP2 装配");
     let mut r = tp.run().expect("TP2 进执行态");
     let l2 = first_logits(&mut r, PROMPT).await.expect("TP2 首步");
-    let l2r1 = r.read_peer_output_f32("logits").await.ok().flatten();
+    let l2r1 = r.device.read_peer_output_f32("logits").await.ok().flatten();
     // ★ staging 游标自证(turn 之后):两侧必须 produced == consumed 且 err == 0
-    match r.tp_staging_state().await {
+    match r.device.tp_staging_state().await {
         Ok(Some((a, b))) => {
             eprintln!("[27b-logits] staging 游标:r0={a:?} r1={b:?}");
             eprintln!(

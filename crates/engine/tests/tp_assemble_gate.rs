@@ -19,7 +19,7 @@
 
 use std::path::PathBuf;
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, TpEngine};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 use owl_iface::contract::{DeviceClient, Dtype, Shape};
 use owl_models::formats::qwen35::qwen3_5_0_8b;
 use owl_models::formats::spec::SpecSource;
@@ -98,7 +98,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
     // 两 rank 的 AR 注入计数应相等且 > 0(模型对称 ⇒ 注入对称)。
     let _ = owl_shared::metrics::init_metrics(owl_shared::metrics::MetricsStore::new());
     // ── ① 两 rank 引擎壳 + 分片装载(确定性分片协议:各装 1/2)────────
-    let mut e0 = Engine::new(cfg_of(oa)).expect("engine(rank0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa)).expect("engine(rank0)");
     let l0 = e0
         .loader()
         .slice(0, 2)
@@ -107,8 +107,9 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
         .expect("rank0 分片装载");
     eprintln!("[tp-gate] rank0 装载完成(1/2)");
     // rank1 的账本/设备序**装载前**从 rank0 接过(`adopt_ledger` 的 boot 期判据
-    // 容不下事后接管 —— 装载即发事件)。见 `Engine::new_with_ledger`。
-    let mut e1 = Engine::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(rank1)");
+    // 容不下事后接管 —— 装载即发事件)。见 `EngineBuilder::new_with_ledger`。
+    let mut e1 =
+        EngineBuilder::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(rank1)");
     let l1 = e1
         .loader()
         .slice(1, 2)

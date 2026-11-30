@@ -315,7 +315,7 @@ impl TurnStats {
 }
 
 // ===========================================================================
-// turn 运行账(2026-10-14 拆分自 running.rs:RunningEngine 万能结构体
+// turn 运行账(2026-10-14 拆分自 running.rs:Engine 万能结构体
 // 按状态域拆解 —— 本节收编**排队/活跃/ id 发号/多 token 事件队列**)
 // ===========================================================================
 
@@ -550,7 +550,7 @@ pub(crate) struct TurnSpecState {
 /// 逐步 jitter 由 α=0.15 的 EWMA 在后续降级期继续吸收)
 pub(crate) const SPEC_SEED_SAMPLES: usize = 2;
 
-/// turn 运行账(组合叶;RunningEngine 持有)。字段 pub(crate) 供
+/// turn 运行账(组合叶;Engine 持有)。字段 pub(crate) 供
 /// scheduler/exec 直读,turn 生命周期方法收拢在此。
 pub(crate) struct TurnLedger {
     /// 待跑队列(pump 逐个取首)

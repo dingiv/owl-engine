@@ -1,8 +1,10 @@
 //! 执行器(设备侧照办;2026-10-01 拆分自 engine.rs §3;2026-10-10 再拆
 //! 六模块:phases 调度三相位/spec 轮机器/draft 草稿器面/prefill_chunk
-//! 块式预填/turn_end 终局)。S0 决策/执行分离的**执行半**:调度面
-//! (scheduler.rs)产出 SchedulerOutput,本模块无决策权。
-//! 状态块触碰一律经 StatePool(state.rs),不直摸块句柄。
+//! 块式预填)。终局状态收口在 `running/turn_runtime.rs`，快照拍摄在
+//! `running/snapshot_runtime.rs`；本模块只剩执行实现，入口统一经
+//! 执行方法直接挂 `Engine`（跨域编排），不再有 `ExecRuntime` 借用壳。
+//! S0 决策/执行分离的**执行半**:调度面(scheduler.rs)产出 SchedulerOutput,
+//! 本模块无决策权。状态块触碰一律经 StatePool(state.rs),不直摸块句柄。
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::interpreters::eval_ops_scoped_env;
@@ -210,7 +212,7 @@ pub(crate) fn spec_streak_step(
 ///
 /// 用法(先拆借再调用,避免 `&mut self` 双借):
 /// ```ignore
-/// let (dev, peer) = (&mut self.dev, self.peer.as_mut());
+/// let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
 /// mirror2!(dev, peer,
 ///     d => d.pool.write_bt(d.graphs.session.face_mut(), &table),
 ///     p => p.pool.write_bt(p.graphs.session.face_mut(), &table))
@@ -344,7 +346,6 @@ pub mod draft_text;
 #[allow(dead_code)] // E4 声明面(未接线;见模块头:全部 Err(未实现),调用即响亮拒 ⇒ 不静默)
 pub mod e4_api;
 /// 前缀无感删除:设备半(后缀 K 原地重转)
-pub mod img_evict;
 /// **KV 池页的宿主解码面**(单源;f16 / fp8 e4m3 两侧)
 pub mod kvpage;
 /// **DFlash2 lookup-augmented drafting**(LABD;宿主后缀查找 + 草稿头融合)
@@ -355,7 +356,45 @@ pub mod mtp_window;
 pub mod prefill_chunk;
 pub mod proposal_q;
 pub mod spec;
-pub mod turn_end;
+
+/// 本轮块指纹（仅执行域内部使用）。
+pub(in crate::exec) fn turn_block_tags(
+    ingress: &crate::running::Ingress,
+    memory: &crate::running::Memory,
+    sid: u64,
+    page: usize,
+) -> Vec<owl_store::BlockTag> {
+    if let Some(act) = ingress.active_slice().iter().find(|a| a.session_id == sid) {
+        let total = act.prompt_ids.len() + act.out.len();
+        return crate::img_evict::block_tags_pos(total, page, &act.img_spans, &act.positions);
+    }
+    match memory.bank.session_opt(sid) {
+        Some(s) => {
+            crate::img_evict::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
+        }
+        None => Vec::new(),
+    }
+}
+
+/// 同上，但把 spec 轮内已提交、尚未进 `act.out` 的尾 token 也算进块身份。
+pub(in crate::exec) fn turn_block_tags_with_tail(
+    ingress: &crate::running::Ingress,
+    memory: &crate::running::Memory,
+    sid: u64,
+    page: usize,
+    tail: &[u32],
+) -> Vec<owl_store::BlockTag> {
+    let Some(act) = ingress.active_slice().iter().find(|a| a.session_id == sid) else {
+        return turn_block_tags(ingress, memory, sid, page);
+    };
+    let total = act.prompt_ids.len() + act.out.len() + tail.len();
+    let mut positions = act.positions.clone();
+    if positions.len() < total {
+        let base = act.next_rope_pos;
+        positions.extend((0..total - positions.len()).map(|i| [base.saturating_add(i as i32); 3]));
+    }
+    crate::img_evict::block_tags_pos(total, page, &act.img_spans, &positions)
+}
 
 #[cfg(test)]
 mod bare_cost_rearm_tests {
@@ -535,7 +574,7 @@ pub(crate) fn mcnt(tag: &str, n: u64) {
 }
 /// 事实计数器(E5-DF4 崩坏排查):per-boot 命名空间记事实值
 /// (token id / m / pos……counter 累计语义下每 tag 只记一次 = 事实值)
-fn mfact(boot: u64, fact: &str, v: u64) {
+pub(crate) fn mfact(boot: u64, fact: &str, v: u64) {
     // **置值语义**(`counter_set`)而非累加:S4 ⑤-K3 起双 rank 会各写一次同名事实
     // (AR 之后两侧同值 ⇒ 幂等);累加会让 63 位 checksum 当场溢出(实测定谳)。
     owl_shared::metrics::with_metrics_store(|s| {

@@ -3,7 +3,7 @@
 //! 决策逻辑同屋)。
 //!
 //! **决策/执行分离**(对标 vLLM v1 `Scheduler::schedule() → SchedulerOutput`):
-//! - **决策**([`RunningEngine::schedule`],本模块):只动主机侧账
+//! - **决策**([`Engine::schedule`],本模块):只动主机侧账
 //!   (队列/会话账/块账房/活跃 turn),**零设备 IO**,同步可单测 ——
 //!   输出 = 本 pump 步的完整计划;
 //! - **执行**(exec.rs async 面):设备侧照办(reset/快照恢复/write_bt/
@@ -14,7 +14,7 @@
 
 use owl_iface::contract::{DeviceClient, ModelError};
 
-use crate::running::RunningEngine;
+use crate::running::Engine;
 
 /// 待回灌块的**占位槽号**(只活在 schedule → execute_begin 之间;执行器在
 /// `write_bt` 之前必须把全部占位替换成真槽 —— 否则写进设备的就是坏块表)。
@@ -176,7 +176,7 @@ pub(crate) enum SnapDiskOp {
 /// 分派律(每层只给一条路,不允许两边都算一份):
 /// - 设备:账 + 两 rank 槽标记(内容本就在槽上);
 /// - 宿主:账 + 驻留内容一起换键(`HostTier::rekey`,零搬运);
-/// - 盘:只出票(真 `rename` 在异步段,见 `exec::img_evict`);
+/// - 盘:只出票(真 `rename` 在异步段,见 `running::Memory::execute_snap_disk_ops`);
 /// - 其余(不在账 / 账说设备但槽上没有)= 不重挂(账不平不许猜)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RekeyTarget {
@@ -263,202 +263,299 @@ pub(crate) struct RowSpec {
     pub grew: bool,
 }
 
-impl<D: DeviceClient> RunningEngine<D> {
-    /// **prefill 本步块长**（单源：调度决策与需求驱动保洁 §12.4 同用这一份）。
-    ///
-    /// `None` = 本步不是 prefill（已说完 prompt，或没有活跃 turn）。
-    /// 块长 = min(配置块长, 剩余);`max(1)` 保证结尾剩 1 token 也推得动。
-    ///
-    /// **尾块合并（L4，2026-10-18）**：`tail_merge > 0` 且
-    /// `剩余 ≤ chunk_cfg + tail_merge` ⇒ 本步**吃完剩余**（块长上限
-    /// `chunk_cfg + tail_merge`）。动机：每 chunk 有一份与尺寸无关的固定
-    /// 宿主税（实测 ~250ms：6395 条 alloc/launch/free 往返；**4-token 的
-    /// 尾块同样是 249ms**，见 `perf-runs/prefill-prof-2026-10-18/REPORT.md` §4）
-    /// ⇒ `< chunk` 的尾块纯亏。`tail_merge = 0` ⇒ 逐字节旧行为。
-    ///
-    /// **末段页对齐**(`page = 0` 可关;2026-10-19 前缀复用闭环):块边界快照
-    /// 只在**页对齐**处拍。与 L4 **只在一处冲突** —— "整个 prompt 落进一个块"
-    /// 时 L4 会一口吃完(尾端不对齐 ⇒ **一个快照都没有** ⇒ 下一轮全量重算:
-    /// 实测 83 tok prompt 复用 0 / 12s)。⇒ 判据 = **"至今没有任何对齐边界"**
-    /// (`!(fed > 0 && fed % page == 0)`):多 chunk 档前面的 chunk 尾本来就对齐
-    /// (快照已在)⇒ L4 照旧、不多付那 250ms 宿主税;只有单块档切一刀。
-    ///
-    /// 切点取**最后一个整页边界**(而不是第一个):切出一小步尾巴,但换来
-    /// "prompt 里最靠后的那个整页"也有快照 ⇒ 下一轮复用面最大
-    /// (83 tok 档:64+19 ⇒ 复用 64;187 tok 档:160+27 ⇒ 复用 160)。
-    ///
-    /// ⚠️ **不要加"前段已对齐就不切"的守卫**(2026-10-19 踩过):生产 flavor 的
-    /// L4 档(`prefill_tail_merge = 1024`)会把"从头对齐的长尾段"合并成**尾端
-    /// 不对齐**的一大块 —— 前段尾对齐 ≠ 尾段尾对齐。实测该守卫把 1.7k 档的
-    /// 复用面从 1728 压到 512(最后一个快照退到第一块)。判据只看**尾端**:
-    /// **末段页对齐的唯一判据**(单源;2026-10-19 审查收口)。
-    ///
-    /// 对齐的**唯一目的** = 让 prompt 尾部的那个页边界**有 GDN 快照可拍**
-    /// (前缀复用面);`prefix_cache = false` ⇒ 复用面结构上恒空 ⇒ 对齐只是
-    /// "白切一刀"(多一个 chunk + 多一份宿主税)⇒ 返回 0 = 不对齐。
-    ///
-    /// ⚠️ 本函数是**四处调用点的公共输入**(`prefill_step_chunk` 的 `page` 实参):
-    /// 分块决策(scheduler) / kvmem 准入估算(scheduler) / 池需求估算(running) /
-    /// 边界预测(phases) —— 曾经各传各的(一处门了、三处没门 ⇒ 估算与真调度
-    /// 打架),现收成这一处。
-    pub(crate) fn prefill_align_page(prefix_cache: bool, pool_page: usize) -> usize {
-        // 末段页对齐**恒开**（2026-11-16 删键）；仍受 prefix_cache 门控 ——
-        // 没有前缀复用时对齐只会多切一刀，没有消费者。
-        if prefix_cache {
-            pool_page
-        } else {
-            0
+/// **prefill 本步块长**（单源：调度决策与需求驱动保洁 §12.4 同用这一份）。
+///
+/// `None` = 本步不是 prefill（已说完 prompt，或没有活跃 turn）。
+/// 块长 = min(配置块长, 剩余);`max(1)` 保证结尾剩 1 token 也推得动。
+///
+/// **尾块合并（L4，2026-10-18）**：`tail_merge > 0` 且
+/// `剩余 ≤ chunk_cfg + tail_merge` ⇒ 本步**吃完剩余**（块长上限
+/// `chunk_cfg + tail_merge`）。动机：每 chunk 有一份与尺寸无关的固定
+/// 宿主税（实测 ~250ms：6395 条 alloc/launch/free 往返；**4-token 的
+/// 尾块同样是 249ms**，见 `perf-runs/prefill-prof-2026-10-18/REPORT.md` §4）
+/// ⇒ `< chunk` 的尾块纯亏。`tail_merge = 0` ⇒ 逐字节旧行为。
+///
+/// **末段页对齐**(`page = 0` 可关;2026-10-19 前缀复用闭环):块边界快照
+/// 只在**页对齐**处拍。与 L4 **只在一处冲突** —— "整个 prompt 落进一个块"
+/// 时 L4 会一口吃完(尾端不对齐 ⇒ **一个快照都没有** ⇒ 下一轮全量重算:
+/// 实测 83 tok prompt 复用 0 / 12s)。⇒ 判据 = **"至今没有任何对齐边界"**
+/// (`!(fed > 0 && fed % page == 0)`):多 chunk 档前面的 chunk 尾本来就对齐
+/// (快照已在)⇒ L4 照旧、不多付那 250ms 宿主税;只有单块档切一刀。
+///
+/// 切点取**最后一个整页边界**(而不是第一个):切出一小步尾巴,但换来
+/// "prompt 里最靠后的那个整页"也有快照 ⇒ 下一轮复用面最大
+/// (83 tok 档:64+19 ⇒ 复用 64;187 tok 档:160+27 ⇒ 复用 160)。
+///
+/// ⚠️ **不要加"前段已对齐就不切"的守卫**(2026-10-19 踩过):生产 flavor 的
+/// L4 档(`prefill_tail_merge = 1024`)会把"从头对齐的长尾段"合并成**尾端
+/// 不对齐**的一大块 —— 前段尾对齐 ≠ 尾段尾对齐。实测该守卫把 1.7k 档的
+/// 复用面从 1728 压到 512(最后一个快照退到第一块)。判据只看**尾端**:
+/// **末段页对齐的唯一判据**(单源;2026-10-19 审查收口)。
+///
+/// 对齐的**唯一目的** = 让 prompt 尾部的那个页边界**有 GDN 快照可拍**
+/// (前缀复用面);`prefix_cache = false` ⇒ 复用面结构上恒空 ⇒ 对齐只是
+/// "白切一刀"(多一个 chunk + 多一份宿主税)⇒ 返回 0 = 不对齐。
+///
+/// ⚠️ 本函数是**四处调用点的公共输入**(`prefill_step_chunk` 的 `page` 实参):
+/// 分块决策(scheduler) / kvmem 准入估算(scheduler) / 池需求估算(running) /
+/// 边界预测(phases) —— 曾经各传各的(一处门了、三处没门 ⇒ 估算与真调度
+/// 打架),现收成这一处。
+pub(crate) fn prefill_align_page(prefix_cache: bool, pool_page: usize) -> usize {
+    // 末段页对齐**恒开**（2026-11-16 删键）；仍受 prefix_cache 门控 ——
+    // 没有前缀复用时对齐只会多切一刀，没有消费者。
+    if prefix_cache {
+        pool_page
+    } else {
+        0
+    }
+}
+
+/// 旧行为入口（测试用；生产统一走 [`prefill_step_chunk_msg`]）。
+#[cfg(test)]
+pub(crate) fn prefill_step_chunk(
+    fed: usize,
+    prompt_len: usize,
+    chunk_cfg: usize,
+    tail_merge: usize,
+    page: usize,
+) -> Option<usize> {
+    prefill_step_chunk_msg(fed, prompt_len, chunk_cfg, tail_merge, page, &[], &[], 0)
+}
+
+/// 同 [`prefill_step_chunk`],但允许在**消息边界页点**提前切块。
+///
+/// `msg_snaps` = 页对齐的消息边界快照点（升序；由
+/// `msg_boundary::message_snap_points` 产出）。本函数只做“取第一个远离
+/// `fed` 足够远的点”这一段纯算术；分割符/角色/快照预算都不在这里。
+///
+/// `hard_snaps` = **必须切到**的硬快照点（升序；可删图锚点，2026-11-13）。
+/// 与 `msg_snaps` 的区别：不受 `min_span` 节流 —— 删除发生时，这些点
+/// 是唯一能恢复“图前前缀”的 GDN 态。
+///
+/// `min_span` = 距 `fed` 小于本值的边界不单独切（防止 20-token 消息
+/// 把 prefill 打碎）。`msg_snaps` 为空 = 逐字节旧行为。
+pub(crate) fn prefill_step_chunk_msg(
+    fed: usize,
+    prompt_len: usize,
+    chunk_cfg: usize,
+    tail_merge: usize,
+    page: usize,
+    msg_snaps: &[usize],
+    hard_snaps: &[usize],
+    min_span: usize,
+) -> Option<usize> {
+    let remaining = prompt_len.checked_sub(fed)?;
+    if remaining == 0 {
+        return None;
+    }
+    // L4:尾块合并(与尺寸无关的宿主税)
+    let mut step = if remaining <= chunk_cfg.saturating_add(tail_merge) {
+        remaining.max(1)
+    } else {
+        remaining.min(chunk_cfg).max(1)
+    };
+    // 页对齐(**只看尾端**:最后一段 + 尾端不对齐 + 有可落的整页边界)。
+    //
+    // **每个请求必须落一张页对齐快照**(2026-11-15 用户裁决；优先级高于
+    // 2026-11-13 的“小尾巴省一个 chunk”优化)：末段一律切到最后一个
+    // 整页边界，残余 <page 单独成块。`capture_gdn_snap` 只在
+    // `fed % page == 0` 时推进链游标/拍快照 ⇒ 不切这一刀，小追加
+    // （≤1024 tok）会让复用面永远停在旧边界、累计尾巴每轮白重算
+    // （27B 实测：cached 卡 3488 六轮，重算 203→1068 tok，TTFT 157→496ms）。
+    //
+    // 对齐的代价 = 本轮多一个 <page 的固定税块（≈90~130ms）；对“一次请求
+    // 只问一句”的纯 chat 是净亏，但对 agent 追问（每轮都会续写）是
+    // 必须的锚点。配置侧无需旋钮（2026-11-16 键已删）：末段页对齐由
+    // `prefill_align_page` 的 `prefix_cache` 门控，关缓存档不受影响。
+    //
+    // **有界小尾巴例外**（2026-11-26）：已有前缀的追加 ≤ 4 页时不再为
+    // 页对齐多切一个 <page 的残块。agent 追问的典型增量只有几十 token；
+    // `page=32` 会把 42 tok 切成 32+10 两块，每块 ~130ms 固定税，
+    // 实测 client TTFT 338–446ms。跳过对齐后本轮少一块，下一轮从
+    // 旧页边界复用，最多重算 4 页（128 tok）。增量超过 4 页时仍走
+    // 2026-11-15 的“每请求落页对齐快照”，累计尾巴有界。
+    // 硬快照点（可删图锚点）仍优先于本例外。
+    let small_tail = fed > 0 && step == remaining && remaining <= MSG_SPLIT_MIN_REMAINING;
+    let skip_tail_align = fed > 0
+        && step == remaining
+        && page > 0
+        && remaining <= page.saturating_mul(SMALL_TAIL_ALIGN_SKIP_PAGES);
+    if page > 0 && step == remaining && !skip_tail_align && !(fed + step).is_multiple_of(page) {
+        let last_boundary = (fed + step) / page * page;
+        if last_boundary > fed {
+            step = last_boundary - fed;
         }
     }
-
-    /// 旧行为入口（测试用；生产统一走 [`Self::prefill_step_chunk_msg`]）。
-    #[cfg(test)]
-    pub(crate) fn prefill_step_chunk(
-        fed: usize,
-        prompt_len: usize,
-        chunk_cfg: usize,
-        tail_merge: usize,
-        page: usize,
-    ) -> Option<usize> {
-        Self::prefill_step_chunk_msg(fed, prompt_len, chunk_cfg, tail_merge, page, &[], &[], 0)
+    // **硬快照点**（2026-11-13）：可删图锚点必须命中，即使落在小尾块里 ——
+    // 这是删除发生时“图前前缀”唯一的 GDN 恢复面。比消息边界优先。
+    //
+    // 尾块守护页（旧 `prompt_end - page`）不再单独强切：页对齐已经在
+    // `prompt_end` 拍快照；有界小尾巴跳过对齐时本轮本来就不拍尾快照，
+    // 留到累计 >4 页再对齐。否则 42 tok 的 append 会被强切成 32+10。
+    let end = fed + step;
+    if let Some(&b) = hard_snaps.iter().find(|&&b| b > fed && b < end) {
+        return Some(b - fed);
     }
-
-    /// 同 [`Self::prefill_step_chunk`],但允许在**消息边界页点**提前切块。
-    ///
-    /// `msg_snaps` = 页对齐的消息边界快照点（升序；由
-    /// `msg_boundary::message_snap_points` 产出）。本函数只做“取第一个远离
-    /// `fed` 足够远的点”这一段纯算术；分割符/角色/快照预算都不在这里。
-    ///
-    /// `hard_snaps` = **必须切到**的硬快照点（升序；可删图锚点，2026-11-13）。
-    /// 与 `msg_snaps` 的区别：不受 `min_span` 节流 —— 删除发生时，这些点
-    /// 是唯一能恢复“图前前缀”的 GDN 态。
-    ///
-    /// `min_span` = 距 `fed` 小于本值的边界不单独切（防止 20-token 消息
-    /// 把 prefill 打碎）。`msg_snaps` 为空 = 逐字节旧行为。
-    pub(crate) fn prefill_step_chunk_msg(
-        fed: usize,
-        prompt_len: usize,
-        chunk_cfg: usize,
-        tail_merge: usize,
-        page: usize,
-        msg_snaps: &[usize],
-        hard_snaps: &[usize],
-        min_span: usize,
-    ) -> Option<usize> {
-        let remaining = prompt_len.checked_sub(fed)?;
-        if remaining == 0 {
-            return None;
-        }
-        // L4:尾块合并(与尺寸无关的宿主税)
-        let mut step = if remaining <= chunk_cfg.saturating_add(tail_merge) {
-            remaining.max(1)
-        } else {
-            remaining.min(chunk_cfg).max(1)
-        };
-        // 页对齐(**只看尾端**:最后一段 + 尾端不对齐 + 有可落的整页边界)。
-        //
-        // **每个请求必须落一张页对齐快照**(2026-11-15 用户裁决；优先级高于
-        // 2026-11-13 的“小尾巴省一个 chunk”优化)：末段一律切到最后一个
-        // 整页边界，残余 <page 单独成块。`capture_gdn_snap` 只在
-        // `fed % page == 0` 时推进链游标/拍快照 ⇒ 不切这一刀，小追加
-        // （≤1024 tok）会让复用面永远停在旧边界、累计尾巴每轮白重算
-        // （27B 实测：cached 卡 3488 六轮，重算 203→1068 tok，TTFT 157→496ms）。
-        //
-        // 对齐的代价 = 本轮多一个 <page 的固定税块（≈90~130ms）；对“一次请求
-        // 只问一句”的纯 chat 是净亏，但对 agent 追问（每轮都会续写）是
-        // 必须的锚点。配置侧无需旋钮（2026-11-16 键已删）：末段页对齐由
-        // `prefill_align_page` 的 `prefix_cache` 门控，关缓存档不受影响。
-        //
-        // **有界小尾巴例外**（2026-11-26）：已有前缀的追加 ≤ 4 页时不再为
-        // 页对齐多切一个 <page 的残块。agent 追问的典型增量只有几十 token；
-        // `page=32` 会把 42 tok 切成 32+10 两块，每块 ~130ms 固定税，
-        // 实测 client TTFT 338–446ms。跳过对齐后本轮少一块，下一轮从
-        // 旧页边界复用，最多重算 4 页（128 tok）。增量超过 4 页时仍走
-        // 2026-11-15 的“每请求落页对齐快照”，累计尾巴有界。
-        // 硬快照点（可删图锚点）仍优先于本例外。
-        let small_tail = fed > 0 && step == remaining && remaining <= MSG_SPLIT_MIN_REMAINING;
-        let skip_tail_align = fed > 0
-            && step == remaining
-            && page > 0
-            && remaining <= page.saturating_mul(SMALL_TAIL_ALIGN_SKIP_PAGES);
-        if page > 0 && step == remaining && !skip_tail_align && !(fed + step).is_multiple_of(page) {
-            let last_boundary = (fed + step) / page * page;
-            if last_boundary > fed {
-                step = last_boundary - fed;
-            }
-        }
-        // **硬快照点**（2026-11-13）：可删图锚点必须命中，即使落在小尾块里 ——
-        // 这是删除发生时“图前前缀”唯一的 GDN 恢复面。比消息边界优先。
-        //
-        // 尾块守护页（旧 `prompt_end - page`）不再单独强切：页对齐已经在
-        // `prompt_end` 拍快照；有界小尾巴跳过对齐时本轮本来就不拍尾快照，
-        // 留到累计 >4 页再对齐。否则 42 tok 的 append 会被强切成 32+10。
+    // 消息边界：只在**正常步长内部**提前切，不扩大 step。
+    // 取第一个 `>= fed + min_span` 且 `< fed + step` 的点；`== end`
+    // 不需要切（该块本来就在边界结束，snap_keep 会认它）。
+    // 小尾块不切：agent append 的 82 tok 尾巴里常含 2~3 个消息边界，
+    // 逐边界切会把一个 104ms 的块打碎成 3~4 个固定税块。
+    if !msg_snaps.is_empty() && !small_tail {
+        let lower = fed.saturating_add(min_span);
         let end = fed + step;
-        if let Some(&b) = hard_snaps.iter().find(|&&b| b > fed && b < end) {
-            return Some(b - fed);
+        // `b > fed` 是硬条件：上一块恰好在消息边界结束时，本块 fed 就等于
+        // 该点；再切一次会得到 step=0（零元素 prefill ⇒ 算子准入失败）。
+        if let Some(&b) = msg_snaps
+            .iter()
+            .find(|&&b| b > fed && b >= lower && b < end)
+        {
+            step = b - fed;
         }
-        // 消息边界：只在**正常步长内部**提前切，不扩大 step。
-        // 取第一个 `>= fed + min_span` 且 `< fed + step` 的点；`== end`
-        // 不需要切（该块本来就在边界结束，snap_keep 会认它）。
-        // 小尾块不切：agent append 的 82 tok 尾巴里常含 2~3 个消息边界，
-        // 逐边界切会把一个 104ms 的块打碎成 3~4 个固定税块。
-        if !msg_snaps.is_empty() && !small_tail {
-            let lower = fed.saturating_add(min_span);
-            let end = fed + step;
-            // `b > fed` 是硬条件：上一块恰好在消息边界结束时，本块 fed 就等于
-            // 该点；再切一次会得到 step=0（零元素 prefill ⇒ 算子准入失败）。
-            if let Some(&b) = msg_snaps
-                .iter()
-                .find(|&&b| b > fed && b >= lower && b < end)
-            {
-                step = b - fed;
-            }
-        }
-        Some(step)
     }
+    Some(step)
+}
 
-    /// **本轮该拍的页边界**(纯函数;`engine::DECODE_SNAP_STRIDE`;§9.1(6)a)。
-    ///
-    /// 语义 = 本轮提交 `(pos, fed_new]` 跨过的**最大**页边界 `b`,且该边界
-    /// 页号是 `stride` 的整数倍(spec 轮提交 ≤ depth+1 ≤ 8 行 < 页 32 ⇒
-    /// 一轮最多跨一个边界;`stride` 只是节流,不参与位置)。
-    /// `None` = 本轮不拍(未跨边界 / 跨的边界不在步长上 / 关或页宽为 0)。
-    ///
-    /// **为何取最大**:链身份与快照只增不减 ⇒ 下一个 turn 的复用面只认
-    /// "离链头最近的那个在场边界";小的边界留给旧调用点(prefill 段已逐块
-    /// 拍,见 `capture_gdn_snap` 的链推进)。
-    pub(crate) fn decode_boundary_in(
-        pos: usize,
-        fed_new: usize,
-        page: usize,
-        stride: usize,
-    ) -> Option<usize> {
-        if page == 0 || stride == 0 {
-            return None;
-        }
-        let b = fed_new / page * page; // 最大页边界 ≤ fed_new
-        (b > pos && (b / page).is_multiple_of(stride)).then_some(b)
+/// **本轮该拍的页边界**(纯函数;`engine::DECODE_SNAP_STRIDE`;§9.1(6)a)。
+///
+/// 语义 = 本轮提交 `(pos, fed_new]` 跨过的**最大**页边界 `b`,且该边界
+/// 页号是 `stride` 的整数倍(spec 轮提交 ≤ depth+1 ≤ 8 行 < 页 32 ⇒
+/// 一轮最多跨一个边界;`stride` 只是节流,不参与位置)。
+/// `None` = 本轮不拍(未跨边界 / 跨的边界不在步长上 / 关或页宽为 0)。
+///
+/// **为何取最大**:链身份与快照只增不减 ⇒ 下一个 turn 的复用面只认
+/// "离链头最近的那个在场边界";小的边界留给旧调用点(prefill 段已逐块
+/// 拍,见 `capture_gdn_snap` 的链推进)。
+pub(crate) fn decode_boundary_in(
+    pos: usize,
+    fed_new: usize,
+    page: usize,
+    stride: usize,
+) -> Option<usize> {
+    if page == 0 || stride == 0 {
+        return None;
     }
+    let b = fed_new / page * page; // 最大页边界 ≤ fed_new
+    (b > pos && (b / page).is_multiple_of(stride)).then_some(b)
+}
 
+/// 排队 turn → 事实（准入面）
+fn facts_of_queued(t: &crate::turn::Turn) -> crate::sched_policy::TurnFacts {
+    crate::sched_policy::TurnFacts {
+        turn: t.id,
+        session: t.session_id,
+        prompt_tokens: t.prompt_ids.len(),
+        cached_tokens: t.cached,
+        max_new: t.reserve_new,
+        fed: 0,
+        out_len: 0,
+        phase: crate::sched_policy::PhaseSz::Prefill,
+        spec: false,
+    }
+}
+
+/// 活跃 turn → 事实（准入/相位共用）
+fn facts_of_active(a: &crate::turn::ActiveTurn) -> crate::sched_policy::TurnFacts {
+    let fed = a.fed.min(a.prompt_ids.len());
+    crate::sched_policy::TurnFacts {
+        turn: a.id,
+        session: a.session_id,
+        prompt_tokens: a.prompt_ids.len(),
+        cached_tokens: a.cached_start.min(a.prompt_ids.len()),
+        max_new: a.reserve_new,
+        fed,
+        out_len: a.out.len(),
+        phase: if fed < a.prompt_ids.len() {
+            crate::sched_policy::PhaseSz::Prefill
+        } else {
+            crate::sched_policy::PhaseSz::Gen
+        },
+        spec: false,
+    }
+}
+
+/// **调度几何**（boot 静态；`sched_policy::Limits` 的注入面）
+fn admission_limits<D: DeviceClient>(
+    device: &crate::running::DeviceSet<D>,
+    boot: &crate::running::BootCtx,
+) -> crate::sched_policy::Limits {
+    let page = device.dev.pool.geom.page.max(1);
+    crate::sched_policy::Limits {
+        page,
+        max_batch: boot.cfg.knobs.max_batch.max(1),
+        gdn_slots: boot.cfg.knobs.gdn_slots.max(1),
+        oversub: boot.cfg.knobs.kvmem_virtualization,
+        workspace_pages: boot.cfg.knobs.workspace_per_req.div_ceil(page),
+        chunk_pages: boot.cfg.prefill_chunk.div_ceil(page),
+        // 池保留 = **引擎自算**（按池比例、上限 8 页；小池不被"保留"
+        // 吃光）。2026-11-16 认领：这个值是池几何的函数，操作员没有
+        // 信息量去覆盖它（旧键 `[runtime] reserve_pages` 已删）。
+        reserve_pages: (device.dev.pool.geom.nb / 64).min(8),
+    }
+}
+
+fn plan_fresh(
+    memory: &mut crate::running::Memory,
+    turn: &crate::turn::Turn,
+) -> Result<(
+    usize,
+    Option<owl_store::SnapKey>,
+    Vec<(usize, owl_store::ChainHash)>,
+    Option<LazySeed>,
+)> {
+    memory.bank.reset_session_for_rebuild(turn.session_id)?;
+    Ok((0, None, Vec::new(), None))
+}
+
+/// **准入留队 + 超时终局**（Queue / EvictThen 共用；唯一计时口）。
+///
+/// 没有这条，`EvictThen` 会在“store 搬完仍是 EvictThen”时绕过
+/// `admission_max_wait_ms`，每拍重试但永不出队。计时从第一次留队起算，
+/// 超时响亮拒（`queue_timeout`），由服务面翻 429。
+fn queue_admission(
+    ingress: &mut crate::running::Ingress,
+    boot: &crate::running::BootCtx,
+    turn: u64,
+    reason: String,
+) -> PlannedAdmission {
+    let started = match ingress.admit_wait() {
+        Some((id, t0)) if id == turn => t0,
+        _ => {
+            ingress.set_admit_wait(turn);
+            owl_shared::log_info!("store", "准入：turn {turn} 排队等待 — {reason}");
+            std::time::Instant::now()
+        }
+    };
+    let waited = started.elapsed().as_millis() as u64;
+    if waited >= boot.cfg.knobs.admission_max_wait_ms() {
+        return PlannedAdmission::Reject {
+            code: "queue_timeout",
+            reason: format!("准入拒绝：排队 {waited}ms 仍无法腾位（{reason}）"),
+        };
+    }
+    PlannedAdmission::Queue(reason)
+}
+
+impl<D: DeviceClient> Engine<D> {
     /// **合批行派生**(B5.1;host 侧,零 await):刷新块链(可能跨页增长)并
     /// 算出本步物理槽。与单行 `Decode` 分支的派生逐式同源(pos+1 行)。
     fn decode_row_of(&mut self, idx: usize) -> Result<RowSpec> {
         let (turn, sid, gdn_slot, pos, token, grant) = {
-            let a = &self.turns.active[idx];
+            let a = &self.ingress.active_slice()[idx];
             let token = *a.out.last().ok_or_else(|| ModelError::EngineInvariant {
                 what: "合批 decode:行 out 为空(相位判定漂移)".into(),
             })?;
             (a.id, a.session_id, a.gdn_slot, a.fed, token, a.grant)
         };
         let grew = {
-            let before = self.bank.session(sid)?.block_table.len();
+            let before = self.memory.session(sid)?.block_table.len();
             // H2 已由 pump 的 Acquire(Grow) 预留；这里只纯分配
             // (`generation_target` 覆盖 verify+propose)。
-            self.bank.ensure_for_len(sid, grant, pos + 1)? != before
+            self.memory.ensure_for_len(sid, grant, pos + 1)? != before
         };
-        let page = self.dev.pool.geom.page;
+        let page = self.device.page();
         let kv_slot = {
-            let s = self.bank.session(sid)?;
+            let s = self.memory.session(sid)?;
             let b = s.block_table[pos / page];
             b * page as u32 + (pos % page) as u32
         };
@@ -477,7 +574,7 @@ impl<D: DeviceClient> RunningEngine<D> {
     /// **合批 spec 行派生**：刷新块链到本 verify 块尾，返回 grew。
     fn spec_row_of(&mut self, idx: usize, depth: usize) -> Result<SpecRow> {
         let (turn, sid, gdn_slot, pos, token, grant) = {
-            let a = &self.turns.active[idx];
+            let a = &self.ingress.active_slice()[idx];
             let token = *a.out.last().ok_or_else(|| ModelError::EngineInvariant {
                 what: "合批 spec:行 out 为空(相位判定漂移)".into(),
             })?;
@@ -485,8 +582,8 @@ impl<D: DeviceClient> RunningEngine<D> {
         };
         let need = pos + depth + 1;
         let grew = {
-            let before = self.bank.session(sid)?.block_table.len();
-            self.bank.ensure_for_len(sid, grant, need)? != before
+            let before = self.memory.session(sid)?.block_table.len();
+            self.memory.ensure_for_len(sid, grant, need)? != before
         };
         Ok(SpecRow {
             turn,
@@ -498,52 +595,6 @@ impl<D: DeviceClient> RunningEngine<D> {
         })
     }
 
-    /// **store 事实**（唯一注入面；准入/夹紧/诊断共用）。
-    ///
-    /// 页账口径（单源，勿在别处另算）：
-    /// - `free_pages` = 物理空闲 ∧ 未被预留承诺占用 = `min(slots_free, total − reserved)`；
-    /// - `cache_pages` = **可回收缓存页**（设备面引用=1 的块；
-    ///   `LegStats.movable_bytes` 是 store 的 §23.2「准入可动面真源」）−
-    ///   已被上面 `free` 吃掉的部分（不许和 `free` 重叠，否则双算）；
-    /// - `reserved_pages` = store 的 `ReservationLedger` 准入面（Grant 总量）；
-    /// - `in_flight_turns` = store 的 Grant 在册 turn 数（槽位策略）。
-    ///
-    /// ⇒ `usable = free + cache − reserve ≤ total − reserved − reserve`：
-    /// 物理可用、缓存可回收、未来承诺三者同时成立才放人。
-    pub(crate) fn store_facts(&self) -> crate::sched_policy::StoreFacts {
-        let leg = self.bank.leg_stats();
-        // **P0-4**：页账唯一真源 = store 的 ReservationLedger（不再读 sched_policy
-        // 的影子 admitted 账）。
-        let reserved = self.bank.reserved_slots();
-        let in_flight_turns = self.bank.in_flight_turns();
-        let claimed_free = leg.slots_total.saturating_sub(reserved);
-        let free_pages = leg.slots_free.min(claimed_free);
-        let movable_pages = leg.movable_bytes.checked_div(leg.block_bytes).unwrap_or(0);
-        let cache_pages = movable_pages.min(claimed_free.saturating_sub(free_pages));
-        // **磁盘腿**（超卖档的第三层）：`DiskTier` 的块 = 一条链（单卡 = 一页，
-        // TP 合并后 = world 页 —— 与宿主槽同粒度；`attach_disk` 按 `host_slot_bytes`
-        // 开层）。配额接了就把它算进“能落哪儿”，否则宿主满 = 拒新（配了盘却
-        // 不用 = 假容量，超卖档等于白配）。
-        let disk_free_pages = self.bank.kv_disk_block_bytes().map_or(0, |blk| {
-            let per = blk / leg.block_bytes.max(1);
-            self.bank.kv_disk_free_slots().saturating_mul(per)
-        });
-        crate::sched_policy::StoreFacts {
-            free_pages,
-            cache_pages,
-            reserved_pages: reserved,
-            in_flight_turns,
-            // **宿主腿**（超卖档溢出面）：共享池余量按块字节折页。
-            host_free_pages: self
-                .bank
-                .host_available_bytes()
-                .checked_div(leg.block_bytes)
-                .unwrap_or(0),
-            host_used_pages: leg.host_bytes.checked_div(leg.block_bytes).unwrap_or(0),
-            disk_free_pages,
-        }
-    }
-
     /// 准入容量快照（诊断：`/debug/vram → batch.capacity`）
     pub fn capacity_probe(
         &self,
@@ -551,11 +602,11 @@ impl<D: DeviceClient> RunningEngine<D> {
         crate::sched_policy::StoreFacts,
         crate::sched_policy::Capacity,
     ) {
-        let l = self.admission_limits();
-        let s = self.store_facts();
+        let l = admission_limits(&self.device, &self.boot);
+        let s = self.memory.store_facts();
         // 用一个"零成本"的代表 turn 报容量：取当前账上最大在跑尺寸，
         // 没有在跑时用 1 页（n_mem 于是等于"还能进几个 1 页的人"，仅供观察）。
-        let facts = self.turns.actives().map(Self::facts_of_active).next();
+        let facts = self.ingress.actives().map(facts_of_active).next();
         let rep = facts.unwrap_or(crate::sched_policy::TurnFacts {
             turn: 0,
             session: 0,
@@ -567,25 +618,8 @@ impl<D: DeviceClient> RunningEngine<D> {
             phase: crate::sched_policy::PhaseSz::Gen,
             spec: false,
         });
-        let cap = self.turns.admission.capacity(&l, &s, &[], &rep);
+        let cap = self.ingress.admission_capacity(&l, &s, &rep);
         (s, cap)
-    }
-
-    /// **调度几何**（boot 静态；`sched_policy::Limits` 的注入面）
-    pub(crate) fn admission_limits(&self) -> crate::sched_policy::Limits {
-        let page = self.dev.pool.geom.page.max(1);
-        crate::sched_policy::Limits {
-            page,
-            max_batch: self.boot.cfg.knobs.max_batch.max(1),
-            gdn_slots: self.boot.cfg.knobs.gdn_slots.max(1),
-            oversub: self.boot.cfg.knobs.kvmem_virtualization,
-            workspace_pages: self.boot.cfg.knobs.workspace_per_req.div_ceil(page),
-            chunk_pages: self.boot.cfg.prefill_chunk.div_ceil(page),
-            // 池保留 = **引擎自算**（按池比例、上限 8 页；小池不被"保留"
-            // 吃光）。2026-11-16 认领：这个值是池几何的函数，操作员没有
-            // 信息量去覆盖它（旧键 `[runtime] reserve_pages` 已删）。
-            reserve_pages: (self.dev.pool.geom.nb / 64).min(8),
-        }
     }
 
     /// **排队 turn 的命中重算**（2026-11-25）。
@@ -600,15 +634,14 @@ impl<D: DeviceClient> RunningEngine<D> {
     /// 准入前可以按内容身份重算一次命中面。只更新**预算估值**；真正的
     /// `cached_start` 仍由 `plan_prefix_reuse` 在起跑时落账。
     fn refresh_queued_cached_hit(&mut self, ci: usize) -> Result<()> {
-        if !self.boot.cfg.knobs.prefix_cache || !self.dev.pool.geom.paged {
+        if !self.boot.cfg.knobs.prefix_cache || !self.device.paged() {
             return Ok(());
         }
-        let page = self.dev.pool.geom.page.max(1);
+        let page = self.device.page1();
         let (prompt_len, tags) = {
             let t = self
-                .turns
-                .queue
-                .get(ci)
+                .ingress
+                .queued(ci)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("刷新命中:队列下标 {ci} 越界"),
                 })?;
@@ -622,6 +655,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             }
             if t.positions_gap {
                 let common = self
+                    .memory
                     .bank
                     .session_opt(t.session_id)
                     .map(|s| {
@@ -633,6 +667,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     })
                     .unwrap_or(0);
                 let blocks = self
+                    .memory
                     .bank
                     .session_opt(t.session_id)
                     .map(|s| s.block_hashes.len())
@@ -640,7 +675,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     .min(common / page);
                 let hit_tokens = blocks * page;
                 if hit_tokens > 0 {
-                    if let Some(t) = self.turns.queue.get_mut(ci) {
+                    if let Some(t) = self.ingress.queued_mut(ci) {
                         if hit_tokens > t.cached {
                             t.cached = hit_tokens;
                         }
@@ -661,61 +696,25 @@ impl<D: DeviceClient> RunningEngine<D> {
         }
         let (hit, recall) = {
             let t = self
-                .turns
-                .queue
-                .get(ci)
+                .ingress
+                .queued(ci)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("刷新命中:队列下标 {ci} 消失"),
                 })?;
-            self.bank.match_prefix_tagged(&t.prompt_ids, &tags)?
+            self.memory.match_prefix_tagged(&t.prompt_ids, &tags)?
         };
-        let (m, _dev) = self.bank.reuse_face(&hit, &recall, prompt_len, page);
+        let (m, _dev) = self.memory.bank.reuse_face(&hit, &recall, prompt_len, page);
         let hit_tokens = m.saturating_mul(page).min(prompt_len);
         if hit_tokens == 0 {
             return Ok(());
         }
-        if let Some(t) = self.turns.queue.get_mut(ci) {
+        if let Some(t) = self.ingress.queued_mut(ci) {
             // 只升不降：提交时若已有更保守/更精确的估值，不回退。
             if hit_tokens > t.cached {
                 t.cached = hit_tokens;
             }
         }
         Ok(())
-    }
-
-    /// 排队 turn → 事实（准入面）
-    fn facts_of_queued(t: &crate::turn::Turn) -> crate::sched_policy::TurnFacts {
-        crate::sched_policy::TurnFacts {
-            turn: t.id,
-            session: t.session_id,
-            prompt_tokens: t.prompt_ids.len(),
-            cached_tokens: t.cached,
-            max_new: t.reserve_new,
-            fed: 0,
-            out_len: 0,
-            phase: crate::sched_policy::PhaseSz::Prefill,
-            spec: false,
-        }
-    }
-
-    /// 活跃 turn → 事实（准入/相位共用）
-    fn facts_of_active(a: &crate::turn::ActiveTurn) -> crate::sched_policy::TurnFacts {
-        let fed = a.fed.min(a.prompt_ids.len());
-        crate::sched_policy::TurnFacts {
-            turn: a.id,
-            session: a.session_id,
-            prompt_tokens: a.prompt_ids.len(),
-            cached_tokens: a.cached_start.min(a.prompt_ids.len()),
-            max_new: a.reserve_new,
-            fed,
-            out_len: a.out.len(),
-            phase: if fed < a.prompt_ids.len() {
-                crate::sched_policy::PhaseSz::Prefill
-            } else {
-                crate::sched_policy::PhaseSz::Gen
-            },
-            spec: false,
-        }
     }
 
     /// **启动一个排队 turn**（纯 host 账：准入登记/前缀匹配/块链/GDN 行/装配）。
@@ -733,12 +732,16 @@ impl<D: DeviceClient> RunningEngine<D> {
         let grant_id = grant.id;
         // **准入登记**(S3b §23.2):turn 从此占用一块保留额(实占随
         // `sync_pool_account` 在段边界更新;天花板门 count 靠它)。
-        self.bank.register_active_turn(turn.id, 0, 0)?;
-        self.turns.admit_wait = None;
+        self.memory.bank.register_active_turn(turn.id, 0, 0)?;
+        self.ingress.clear_admit_wait();
         // **S2b(§28):turn 起借 GDN 行**(账在 store:行 = 活跃 turn 的资源;
         // 物理行号就是账里的行号 —— 一本账,不两份)。行耗尽 = 响亮拒
         // (`Exhausted`;正常路径由准入面 `gdn_slots` 天花板先挡)。
-        let gdn_row = match self.bank.borrow_row(owl_store::tier::Owner::Turn(turn.id)) {
+        let gdn_row = match self
+            .memory
+            .bank
+            .borrow_row(owl_store::tier::Owner::Turn(turn.id))
+        {
             Ok(row) => row,
             Err(e) => {
                 // 行耗尽是"拒绝启动"而非"引擎故障"——准入账已登记，必须收口。
@@ -750,7 +753,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // **P0-4 x P1-5**：行也进同一本 ReservationLedger（turn 生命周期）。
         // 失败回滚：行已借出 ⇒ 必须显式还，否则 `row_owners` 残留、反复失败
         // 会耗尽行池（F-17）。
-        let row_grant = match self.bank.reserve_row(turn.id) {
+        let row_grant = match self.memory.bank.reserve_row(turn.id) {
             Ok(g) => g,
             Err(e) => {
                 self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
@@ -769,7 +772,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         turn: crate::turn::Turn,
         applied: owl_store::AdmissionApplied,
     ) -> Result<BeginPlan> {
-        self.turns.admit_wait = None;
+        self.ingress.clear_admit_wait();
         self.start_one_committed(turn, applied.grant.id, applied.gdn_row)
             .await
     }
@@ -798,12 +801,12 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 锁①后半(2026-10-19):非虚拟化档覆盖整条 prompt;虚拟化档只长到
         // 首个 chunk 的那几页,后续由 `execute_prefill` 逐 chunk 增量长。
         let start_target = if self.boot.cfg.knobs.kvmem_virtualization {
-            Self::prefill_step_chunk_msg(
+            prefill_step_chunk_msg(
                 0,
                 turn.prompt_ids.len(),
                 self.boot.cfg.prefill_chunk,
                 prefill_tail_merge_for(self.boot.cfg.prefill_chunk),
-                Self::prefill_align_page(self.boot.cfg.knobs.prefix_cache, self.dev.pool.geom.page),
+                prefill_align_page(self.boot.cfg.knobs.prefix_cache, self.device.page()),
                 &turn.msg_snaps,
                 &turn.evict_snaps,
                 crate::engine::SNAP_MSG_MIN_SPAN,
@@ -844,7 +847,9 @@ impl<D: DeviceClient> RunningEngine<D> {
                 .max()
                 .unwrap_or(-1);
             // 重置会话位置账 ⇒ 之后 `prompt_positions` 走 compact 分支
-            self.reset_session_for_rebuild(turn.session_id)?;
+            self.memory
+                .bank
+                .reset_session_for_rebuild(turn.session_id)?;
             let (pos, gap) = self.prompt_positions(
                 Some(turn.session_id),
                 &turn.prompt_ids,
@@ -871,7 +876,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 检查 —— `rope_f32.cu` 直接 `cos_t[p*half]`）。表长 = max(模型原生,
         // max_context_length + gap 预留)；压实后 pos_hi 是紧凑坐标，正常远低于表长。
         {
-            let table = self.dev.boot.rope.max_pos();
+            let table = self.device.dev.boot.rope.max_pos();
             let pos_hi = turn
                 .positions
                 .iter()
@@ -1007,13 +1012,14 @@ impl<D: DeviceClient> RunningEngine<D> {
         // **[N1 TurnBegin]**:turn 上设备 —— 归属 `Turn(id)`;类别 `Temp`
         //    (turn 域的一切分配都是临时面:激活/工作区/回退;常驻面在 boot 已归 System)
         let admit_id = turn.id;
-        self.set_dev_ctx(
+        self.device.set_dev_ctx(
             owl_iface::handle::Owner::Turn(admit_id),
             owl_iface::handle::AssetClass::Temp,
         );
         // 排队时长（提交 → 起跑）：直方图 + 起跑时刻（墙钟 EWMA 用）
         let started_ms = crate::running::now_ms();
-        self.turns
+        self.ingress
+            .turns
             .note_wait(started_ms.saturating_sub(turn.submitted_ms));
         let next_rope_pos = turn
             .positions
@@ -1041,7 +1047,13 @@ impl<D: DeviceClient> RunningEngine<D> {
         // **GDN 行唯一性硬门**：草稿 ring / spec 快照 / 目标 GDN 都按此号分区。
         // 两个活跃 turn 拿同一行 = 静默互相覆盖（并发实测候选：同 prompt 两路
         // greedy 输出首 token 后即分叉）。store 的借还账若漂移，这里响亮拒。
-        if let Some(other) = self.turns.active.iter().find(|a| a.gdn_slot == gdn_row) {
+        if let Some(other) = self
+            .ingress
+            .turns
+            .active
+            .iter()
+            .find(|a| a.gdn_slot == gdn_row)
+        {
             return Err(ModelError::EngineInvariant {
                 what: format!(
                     "GDN 行 {} 重复借出：turn {} 与在跑 turn {} 冲突",
@@ -1053,7 +1065,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 草稿序列；纯文本档与旧路径逐字节相同（prefix[i] == i）。
         let draft_text = {
             let mut special = Vec::new();
-            if let Some(vlm) = self.dev.boot.vlm.as_ref() {
+            if let Some(vlm) = self.device.dev.boot.vlm.as_ref() {
                 let cfg = vlm.cfg();
                 special.push(cfg.image_token);
                 if let Some(t) = cfg.video_token {
@@ -1074,7 +1086,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 &special,
             )?
         };
-        self.turns.active.push(crate::turn::ActiveTurn {
+        self.ingress.push_active(crate::turn::ActiveTurn {
             id: turn.id,
             session_id: turn.session_id,
             gdn_slot: gdn_row,
@@ -1116,12 +1128,12 @@ impl<D: DeviceClient> RunningEngine<D> {
             vlm: None,
             vlm_peer: None,
             spec: crate::turn::TurnSpecState {
-                // B4 分母**跨 turn 保鲜**(见 RunningEngine::bare_cost_carry_ms);
+                // B4 分母**跨 turn 保鲜**(见 Engine::bare_cost_carry_ms);
                 // 其余 spec 态仍全零 = 生命周期收口纪律不动
-                bare_cost_ewma_ms: self.dev.spec_rt.carry_ms,
-                bare_cost_ctx: self.dev.spec_rt.carry_ctx,
+                bare_cost_ewma_ms: self.device.dev.spec_rt.carry().0,
+                bare_cost_ctx: self.device.dev.spec_rt.carry().1,
                 // 分母未测 ⇒ 本 turn 发播种裸步(见 TurnSpecState::bare_seed_left)
-                bare_seed_left: if self.dev.spec_rt.carry_ms > 0.0 {
+                bare_seed_left: if self.device.dev.spec_rt.carry().0 > 0.0 {
                     0
                 } else {
                     crate::turn::SPEC_SEED_SAMPLES
@@ -1146,15 +1158,15 @@ impl<D: DeviceClient> RunningEngine<D> {
         grant: owl_store::ReservationId,
         target: usize,
     ) -> Result<()> {
-        let page = self.dev.pool.geom.page.max(1);
+        let page = self.device.page1();
         let delta = {
-            let s = self.bank.session(session_id)?;
+            let s = self.memory.session(session_id)?;
             target.div_ceil(page).saturating_sub(s.block_table.len())
         };
         if delta == 0 {
             return Ok(());
         }
-        let free = self.bank.leg_stats().slots_free;
+        let free = self.memory.leg_stats().slots_free;
         if free < delta {
             let shortage = delta - free;
             owl_shared::log_info!(
@@ -1179,7 +1191,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 applied.skipped_busy
             );
         }
-        self.bank.ensure_for_len(session_id, grant, target)?;
+        self.memory.ensure_for_len(session_id, grant, target)?;
         Ok(())
     }
 
@@ -1199,24 +1211,24 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 链算进"会话持有面"（不可动面）⇒ 之后腾位搬不动、准入被拒。
         // 2026-11-06 双并发门实测：连续两次启动失败后 2.9 GiB 设备 KV 变成
         // `session_held`，`plan_need` 只能凑出 11/116 槽 ⇒ 池墙假死。
-        if let Err(e) = self.bank.release_session_chains(session_id) {
+        if let Err(e) = self.memory.bank.release_session_chains(session_id) {
             owl_shared::log_warn!(
                 "sched",
                 "start_one 回滚:归还复用链失败(turn {turn_id}, session {session_id:#x}): {e}"
             );
         }
-        self.close_admission(turn_id);
+        self.memory.close_admission(&mut self.ingress, turn_id);
         // 单一围栏已还行：这里只核对"确实不在账上"（不再二次归还 ——
         // 重复归还必然 `Invariant`，用错误当控制流会把真故障也一起吞掉）。
         if let Some(row) = gdn_row {
-            if self.bank.row_owner(row).is_some() {
+            if self.memory.bank.row_owner(row).is_some() {
                 owl_shared::log_warn!(
                     "sched",
                     "start_one 回滚:GDN 行 {row} 仍在账上（turn {turn_id}）—— 围栏未收走"
                 );
             }
         }
-        if let Err(e) = self.sync_pool_account() {
+        if let Err(e) = self.memory.sync_pool_account(&self.ingress) {
             owl_shared::log_warn!("sched", "start_one 回滚后账同步失败(turn {turn_id}): {e}");
         }
     }
@@ -1225,36 +1237,15 @@ impl<D: DeviceClient> RunningEngine<D> {
     // 结构性豁免(2026-11-02 clippy 清理):
     //   clippy::type_complexity —— 类型面 = 派发/表项签名,别名会挡住可读性
     #[allow(clippy::type_complexity)]
-    fn plan_fresh(
-        &mut self,
-        turn: &crate::turn::Turn,
-    ) -> Result<(
-        usize,
-        Option<owl_store::SnapKey>,
-        Vec<(usize, owl_store::ChainHash)>,
-        Option<LazySeed>,
-    )> {
-        self.reset_session_for_rebuild(turn.session_id)?;
-        Ok((0, None, Vec::new(), None))
-    }
-
-    /// **会话重建前置**：释放块表/MTP 链 + 会话账归零（`rebase`）。
-    ///
-    /// 两个调用者：`plan_fresh`（零复用冷灌）与**位置压实**（之后还要
-    /// `plan_prefix_reuse` 捞紧凑前缀）。`rebase` 会清 positions/max_pos/
-    /// positioned 并 `position_epoch += 1`。
-    pub(crate) fn reset_session_for_rebuild(&mut self, session_id: u64) -> Result<()> {
-        self.bank.reset_session_for_rebuild(session_id)
-    }
 
     /// **leave-gap 删除计划**(纯 host):摘掉被删图像页,保留前缀/后缀页,
     /// **不转 K、不移动幸存 token 的 position**。快照只换边界身份(元数据),
     /// 内容仍是同一份 GDN 状态/K。
     fn plan_image_leave_gap(&mut self, turn: &crate::turn::Turn) -> Result<Option<ImageLeaveGap>> {
-        if !self.boot.cfg.knobs.image_evict || !self.dev.pool.geom.paged {
+        if !self.boot.cfg.knobs.image_evict || !self.device.paged() {
             return Ok(None);
         }
-        let page = self.dev.pool.geom.page;
+        let page = self.device.page();
         if page == 0 {
             return Ok(None);
         }
@@ -1280,7 +1271,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             return Ok(None);
         }
         let (old, old_pos, old_spans, local_hit) = {
-            let s = self.bank.session(turn.session_id)?;
+            let s = self.memory.session(turn.session_id)?;
             let local = s.local_chain_hit(page, s.tokens.len());
             (
                 s.tokens.clone(),
@@ -1334,7 +1325,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             None => {
                 // 指纹 = 会话旧账(删点之前那些图仍在链里)—— 必须与当年登记时
                 // **同一批**指纹,否则删点前的前缀也匹配不上(图像块身份含内容)。
-                let old_tags = match self.bank.session_opt(turn.session_id) {
+                let old_tags = match self.memory.session_opt(turn.session_id) {
                     Some(sess) => crate::img_evict::block_tags_pos(
                         sess.tokens.len(),
                         page,
@@ -1343,7 +1334,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     ),
                     None => Vec::new(),
                 };
-                let (h, _recall) = self.bank.match_prefix_tagged(&old, &old_tags)?;
+                let (h, _recall) = self.memory.match_prefix_tagged(&old, &old_tags)?;
                 (h, false)
             }
         };
@@ -1385,7 +1376,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         while keep > 0 {
             let bi = b_blocks + keep - 1;
             let k = owl_store::SnapKey::at_boundary(hit.hashes[bi]);
-            if self.bank.state_locate(k).is_some() {
+            if self.memory.state_locate(k).is_some() {
                 boundary = Some((bi, k));
                 break;
             }
@@ -1431,13 +1422,14 @@ impl<D: DeviceClient> RunningEngine<D> {
             let k_old = owl_store::SnapKey::at_boundary(hit.hashes[b_blocks + i]);
             let k_new = owl_store::SnapKey::at_boundary(h);
             new_hashes.push(h);
-            let tier = self.bank.state_locate(k_old);
-            let target = snap_rekey_target(tier, self.dev.pool.snap_slot_of(k_old).is_some());
+            let tier = self.memory.state_locate(k_old);
+            let target =
+                snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(k_old).is_some());
             let ok = match target {
                 RekeyTarget::Device => {
-                    if self.bank.rekey_snap(k_old, k_new) {
-                        let _ = self.dev.pool.snap_rekey(k_old, k_new);
-                        if let Some(p) = self.peer.as_mut() {
+                    if self.memory.rekey_snap(k_old, k_new) {
+                        let _ = self.device.dev.pool.snap_rekey(k_old, k_new);
+                        if let Some(p) = self.device.peer.as_mut() {
                             let _ = p.pool.snap_rekey(k_old, k_new);
                         }
                         true
@@ -1445,7 +1437,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                         false
                     }
                 }
-                RekeyTarget::Host => self.bank.rekey_snap(k_old, k_new),
+                RekeyTarget::Host => self.memory.rekey_snap(k_old, k_new),
                 RekeyTarget::Disk => {
                     disk_ops.push(SnapDiskOp::Rekey {
                         old: k_old,
@@ -1457,14 +1449,14 @@ impl<D: DeviceClient> RunningEngine<D> {
             };
             if ok {
                 rekeyed += 1;
-            } else if self.bank.state_locate(k_old).is_some() {
+            } else if self.memory.state_locate(k_old).is_some() {
                 drop_keys.push(k_old);
             }
             if b_blocks + i == bi {
                 let pending_disk = disk_ops
                     .iter()
                     .any(|o| matches!(o, SnapDiskOp::Rekey { old, new } if *old == k_old && *new == k_new));
-                boundary_new = if self.bank.state_locate(k_new).is_some() || pending_disk {
+                boundary_new = if self.memory.state_locate(k_new).is_some() || pending_disk {
                     Some(k_new)
                 } else {
                     None
@@ -1480,7 +1472,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             let idx = table.len();
             match hit.slots[i] {
                 Some(slot) => {
-                    self.bank.incref(slot)?;
+                    self.memory.bank.incref(slot)?;
                     table.push(slot);
                 }
                 None => {
@@ -1494,7 +1486,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             let idx = table.len();
             match hit.slots[bi] {
                 Some(slot) => {
-                    self.bank.incref(slot)?;
+                    self.memory.bank.incref(slot)?;
                     table.push(slot);
                 }
                 None => {
@@ -1517,7 +1509,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             if new_page_of[p].is_none() {
                 if let Some(h) = hit.hashes.get(p) {
                     let k = owl_store::SnapKey::at_boundary(*h);
-                    if self.bank.state_locate(k).is_some() {
+                    if self.memory.state_locate(k).is_some() {
                         drop_keys.push(k);
                     }
                 }
@@ -1587,7 +1579,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         turn: &crate::turn::Turn,
         plan: &crate::img_evict::DeletionPlan,
     ) -> Result<Option<ImageLeaveGap>> {
-        let page = self.dev.pool.geom.page;
+        let page = self.device.page();
         if page == 0 || plan.ranges.len() < 2 {
             return Ok(None);
         }
@@ -1609,7 +1601,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             return Ok(None);
         }
         let (old, old_pos, old_spans, local_hit, tail_snap) = {
-            let s = self.bank.session(turn.session_id)?;
+            let s = self.memory.session(turn.session_id)?;
             let local = s.local_chain_hit(page, s.tokens.len());
             (
                 s.tokens.clone(),
@@ -1636,7 +1628,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             None => {
                 let old_tags =
                     crate::img_evict::block_tags_pos(old.len(), page, &old_spans, &old_pos);
-                let (h, _) = self.bank.match_prefix_tagged(&old, &old_tags)?;
+                let (h, _) = self.memory.match_prefix_tagged(&old, &old_tags)?;
                 (h, false)
             }
         };
@@ -1658,7 +1650,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 survivor_tokens.extend_from_slice(&old[b * page..(b + 1) * page]);
             }
             let key = owl_store::SnapKey::at_boundary(hit.hashes[b]);
-            if self.bank.state_locate(key).is_some() {
+            if self.memory.state_locate(key).is_some() {
                 snap_pages.push(b);
             }
         }
@@ -1686,13 +1678,13 @@ impl<D: DeviceClient> RunningEngine<D> {
         let tail_old_idx = hit.matched_blocks.saturating_sub(1);
         let tail_old_key = tail_snap.or_else(|| {
             let key = owl_store::SnapKey::at_boundary(hit.hashes[tail_old_idx]);
-            (self.bank.state_locate(key).is_some()).then_some(key)
+            (self.memory.state_locate(key).is_some()).then_some(key)
         });
         let tail_usable = tail_old_key
             .map(|k| {
                 snap_rekey_target(
-                    self.bank.state_locate(k),
-                    self.dev.pool.snap_slot_of(k).is_some(),
+                    self.memory.state_locate(k),
+                    self.device.dev.pool.snap_slot_of(k).is_some(),
                 ) != RekeyTarget::Skip
             })
             .unwrap_or(false);
@@ -1761,7 +1753,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             let old_idx = layout.survivors[new_idx];
             match hit.slots[old_idx] {
                 Some(slot) => {
-                    self.bank.incref(slot)?;
+                    self.memory.bank.incref(slot)?;
                     table.push(slot);
                 }
                 None => {
@@ -1772,13 +1764,14 @@ impl<D: DeviceClient> RunningEngine<D> {
             if new_idx >= first_deleted_page {
                 let old_key = owl_store::SnapKey::at_boundary(hit.hashes[old_idx]);
                 let new_key = owl_store::SnapKey::at_boundary(hashes[new_idx]);
-                let tier = self.bank.state_locate(old_key);
-                let target = snap_rekey_target(tier, self.dev.pool.snap_slot_of(old_key).is_some());
+                let tier = self.memory.state_locate(old_key);
+                let target =
+                    snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(old_key).is_some());
                 let ok = match target {
                     RekeyTarget::Device => {
-                        if self.bank.rekey_snap(old_key, new_key) {
-                            let _ = self.dev.pool.snap_rekey(old_key, new_key);
-                            if let Some(p) = self.peer.as_mut() {
+                        if self.memory.rekey_snap(old_key, new_key) {
+                            let _ = self.device.dev.pool.snap_rekey(old_key, new_key);
+                            if let Some(p) = self.device.peer.as_mut() {
                                 let _ = p.pool.snap_rekey(old_key, new_key);
                             }
                             true
@@ -1786,7 +1779,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                             false
                         }
                     }
-                    RekeyTarget::Host => self.bank.rekey_snap(old_key, new_key),
+                    RekeyTarget::Host => self.memory.rekey_snap(old_key, new_key),
                     RekeyTarget::Disk => {
                         snap_disk.push(SnapDiskOp::Rekey {
                             old: old_key,
@@ -1798,14 +1791,14 @@ impl<D: DeviceClient> RunningEngine<D> {
                 };
                 if ok {
                     rekeyed += 1;
-                } else if self.bank.state_locate(old_key).is_some() {
+                } else if self.memory.state_locate(old_key).is_some() {
                     drop_keys.push(old_key);
                 }
             }
         }
         let restore_key = owl_store::SnapKey::at_boundary(hashes[used_len - 1]);
         // 恢复点通常不在新链的最后一个幸存块上：把它重挂到新边界。
-        if self.bank.state_locate(restore_key).is_none() {
+        if self.memory.state_locate(restore_key).is_none() {
             let old_key = match layout.restore {
                 crate::img_evict::GapRestore::TailSnapshot => tail_old_key,
                 crate::img_evict::GapRestore::OldBoundary(old_page) => {
@@ -1817,14 +1810,14 @@ impl<D: DeviceClient> RunningEngine<D> {
                 what: "多段 leave-gap:恢复点缺失但 layout 声称可用".into(),
             })?;
             let target = snap_rekey_target(
-                self.bank.state_locate(old_key),
-                self.dev.pool.snap_slot_of(old_key).is_some(),
+                self.memory.state_locate(old_key),
+                self.device.dev.pool.snap_slot_of(old_key).is_some(),
             );
             let ok = match target {
                 RekeyTarget::Device => {
-                    if self.bank.rekey_snap(old_key, restore_key) {
-                        let _ = self.dev.pool.snap_rekey(old_key, restore_key);
-                        if let Some(p) = self.peer.as_mut() {
+                    if self.memory.rekey_snap(old_key, restore_key) {
+                        let _ = self.device.dev.pool.snap_rekey(old_key, restore_key);
+                        if let Some(p) = self.device.peer.as_mut() {
                             let _ = p.pool.snap_rekey(old_key, restore_key);
                         }
                         true
@@ -1832,7 +1825,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                         false
                     }
                 }
-                RekeyTarget::Host => self.bank.rekey_snap(old_key, restore_key),
+                RekeyTarget::Host => self.memory.rekey_snap(old_key, restore_key),
                 RekeyTarget::Disk => {
                     snap_disk.push(SnapDiskOp::Rekey {
                         old: old_key,
@@ -1859,7 +1852,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             if new_page_of[p].is_none() {
                 if let Some(h) = hit.hashes.get(p) {
                     let k = owl_store::SnapKey::at_boundary(*h);
-                    if self.bank.state_locate(k).is_some() {
+                    if self.memory.state_locate(k).is_some() {
                         drop_keys.push(k);
                     }
                 }
@@ -1914,9 +1907,9 @@ impl<D: DeviceClient> RunningEngine<D> {
         Vec<Option<owl_store::SnapKey>>,
         std::collections::BTreeSet<owl_store::SnapKey>,
     )> {
-        let page = self.dev.pool.geom.page;
+        let page = self.device.page();
         let (old_points, old_keys, old_tail) = {
-            let s = self.bank.session(turn.session_id)?;
+            let s = self.memory.session(turn.session_id)?;
             (
                 s.msg_snaps.clone(),
                 s.msg_snap_keys.clone(),
@@ -1952,7 +1945,8 @@ impl<D: DeviceClient> RunningEngine<D> {
             };
             let new_at = new_page * page;
             let new_key = owl_store::SnapKey::at_boundary(*h);
-            if self.bank.snap_durability(new_key) != Some(owl_store::SnapDurability::Durable) {
+            if self.memory.bank.snap_durability(new_key) != Some(owl_store::SnapDurability::Durable)
+            {
                 continue;
             }
             candidates.push(new_at);
@@ -1976,7 +1970,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             let new_at = new_page * page;
             let new_key = owl_store::SnapKey::at_boundary(*h);
             candidates.push(new_at);
-            if self.bank.state_locate(new_key).is_some() {
+            if self.memory.state_locate(new_key).is_some() {
                 key_by_at.insert(new_at, new_key);
                 mapped_keys.push(new_key);
             } else if let Some(k) = key {
@@ -1990,7 +1984,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     let new_at = new_page * page;
                     let new_key = owl_store::SnapKey::at_boundary(*h);
                     candidates.push(new_at);
-                    if self.bank.state_locate(new_key).is_some() {
+                    if self.memory.state_locate(new_key).is_some() {
                         key_by_at.insert(new_at, new_key);
                         mapped_keys.push(new_key);
                     } else {
@@ -2007,7 +2001,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 .hashes
                 .iter()
                 .any(|h| owl_store::SnapKey::at_boundary(*h) == k);
-            if on_new_chain && self.bank.state_locate(k).is_some() {
+            if on_new_chain && self.memory.state_locate(k).is_some() {
                 key_by_at.insert(d.cached_len, k);
                 mapped_keys.push(k);
             } else {
@@ -2053,7 +2047,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 只改会话字段会让淘汰序继续用旧角色。
         for i in 0..keys.len() {
             let Some(k) = keys[i] else { continue };
-            if !self.bank.reclassify_snap(k, layout.roles[i]) {
+            if !self.memory.bank.reclassify_snap(k, layout.roles[i]) {
                 keys[i] = None;
             }
         }
@@ -2094,7 +2088,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         Vec<(usize, owl_store::ChainHash)>,
         Option<ImageExec>,
     )> {
-        let page = self.dev.pool.geom.page;
+        let page = self.device.page();
         let (snap_points, snap_roles, snap_keys, snap_drop) =
             self.remap_snap_layout_after_delete(&d, turn)?;
         // 只认新链上的 restore key；旧链 fallback 不得写回会话。
@@ -2112,7 +2106,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 指向被截掉的后缀，下一轮 unpad 会 400。
         let (spans, pads) =
             crate::img_evict::ledger_prefix(&turn.img_spans, &turn.img_pads, d.cached_len);
-        self.bank.commit_image_gap(
+        self.memory.bank.commit_image_gap(
             turn.session_id,
             owl_store::ImageGapCommit {
                 block_hashes: d.hashes,
@@ -2134,10 +2128,11 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 删除页/未重挂快照：旧身份已不属于新链，整体释放（设备槽 + 宿主/盘 + 账）。
         let mut dropped = 0usize;
         for key in snap_drop {
-            if self.bank.state_locate(key).is_none() {
+            if self.memory.state_locate(key).is_none() {
                 continue;
             }
-            self.drop_snap_asset_for_admit(key)?;
+            self.memory
+                .drop_snap_asset_for_admit(&mut self.device, key)?;
             dropped += 1;
         }
         if dropped > 0 {
@@ -2153,8 +2148,8 @@ impl<D: DeviceClient> RunningEngine<D> {
         turn.msg_snaps = snap_points;
         turn.msg_snap_roles = snap_roles;
         turn.msg_snap_keys = snap_keys;
-        self.img_evict.absorbed += 1;
-        self.img_evict.last = Some(crate::running::ImgEvictTrace {
+        self.telemetry.img_evict.absorbed += 1;
+        self.telemetry.img_evict.last = Some(crate::running::ImgEvictTrace {
             a: d.a,
             b: d.b,
             keep_blocks: d.cached_len / page - d.a / page,
@@ -2188,19 +2183,19 @@ impl<D: DeviceClient> RunningEngine<D> {
         Vec<(usize, owl_store::ChainHash)>,
         Option<LazySeed>,
     )> {
-        let paged = self.dev.pool.geom.paged;
-        let page = self.dev.pool.geom.page.max(1);
+        let paged = self.device.paged();
+        let page = self.device.page1();
         let debug = self.boot.cfg.knobs.probes.debug;
-        let snap_used = self.dev.pool.snap_used();
-        let snap_cap = self.dev.pool.snap_capacity();
-        let nb = self.dev.pool.geom.nb.max(1);
+        let snap_used = self.device.snap_used();
+        let snap_cap = self.device.snap_capacity();
+        let nb = self.device.pool_nb().max(1);
         let prefill_chunk = self.boot.cfg.prefill_chunk;
         let lazy_stage_knob =
             self.boot.cfg.knobs.kvmem_virtualization && self.boot.cfg.knobs.select_partial;
         let sink_knob = self.boot.cfg.knobs.select_sink;
         let recent_knob = self.boot.cfg.knobs.select_recent;
         if !paged {
-            return self.plan_fresh(turn);
+            return plan_fresh(&mut self.memory, turn);
         }
         // 前缀缓存匹配(先匹配后释放旧链;内容寻址 = 跨会话)。
         let tags = crate::img_evict::block_tags_pos(
@@ -2210,12 +2205,13 @@ impl<D: DeviceClient> RunningEngine<D> {
             &turn.positions,
         );
         let session_tags = if self
+            .memory
             .bank
             .session_opt(turn.session_id)
             .is_some_and(|s| s.local_chain)
             || turn.positions_gap
         {
-            let s = self.bank.session(turn.session_id)?;
+            let s = self.memory.session(turn.session_id)?;
             crate::img_evict::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
         } else {
             Vec::new()
@@ -2225,7 +2221,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             recall,
             positioned,
             common: _,
-        } = self.bank.session_prefix_hit(
+        } = self.memory.bank.session_prefix_hit(
             turn.session_id,
             &turn.prompt_ids,
             &tags,
@@ -2257,6 +2253,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             // 头尾都要看(2026-10-19):复用面只认**最靠近链头**的在场面 ⇒
             // "前 4 全 '-'"曾把"链头那张缺位"误读成"全丢";故头 4 + 尾 6。
             let tier_of = |h: &owl_store::ChainHash| match self
+                .memory
                 .bank
                 .state_locate(owl_store::SnapKey::at_boundary(*h))
             {
@@ -2277,6 +2274,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 裁剪(末块对齐 + 快照在场)= **单源** `reuse_face`
         // (需求驱动保洁 §12.4 用同一份算式,不许各算一份)
         let (m_raw, _dev) = self
+            .memory
             .bank
             .reuse_face(&hit, &recall, turn.prompt_ids.len(), page);
         // ── **超卖档的命中面上限**(2026-10-27 立案并修) ──
@@ -2327,6 +2325,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             let mut m = max_hit;
             while m > 0
                 && self
+                    .memory
                     .bank
                     .state_locate(owl_store::SnapKey::at_boundary(hashes[m - 1]))
                     .is_none()
@@ -2346,12 +2345,13 @@ impl<D: DeviceClient> RunningEngine<D> {
         };
         if m == 0 {
             // 裁到零 = 没有可用复用面 ⇒ 走全新链(语义与零命中一致)
-            return self.plan_fresh(turn);
+            return plan_fresh(&mut self.memory, turn);
         }
         if debug {
             // 裁剪结果 = 复用面真值(块);页对齐后 = 可复用 token 数
             let found = if m > 0 {
                 match self
+                    .memory
                     .bank
                     .state_locate(owl_store::SnapKey::at_boundary(hashes[m - 1]))
                 {
@@ -2459,7 +2459,8 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 旧 target/MTP 表由 store 同屋摘除；旧 MTP 表随命中面重建
         //（保留前缀的 mtp 条目虽语义可复用，但 M2b 无 prefill extend，
         // 重建面 = 0 起步，草稿只影响速度）。
-        self.bank
+        self.memory
+            .bank
             .commit_session_prefix(turn.session_id, m, &chain, &hashes, tail)?;
         Ok((
             m * page,
@@ -2487,6 +2488,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         alloc_slots: usize,
     ) -> Result<PlannedAdmission> {
         let Some(cached) = self
+            .ingress
             .turns
             .queue
             .iter()
@@ -2501,8 +2503,8 @@ impl<D: DeviceClient> RunningEngine<D> {
 
         // **per-turn 工作集上限**（A7-bis）：耐受档的地板只能保工作集那么多
         // 页常驻；请求地板 > 工作集 = 承诺无法兑现 ⇒ 响亮拒（不静默夹）。
-        let page = self.dev.pool.geom.page.max(1);
-        let page_bytes = self.dev.pool.block_bytes().max(1);
+        let page = self.device.page1();
+        let page_bytes = self.device.block_bytes().max(1);
         let ws_pages = self.boot.cfg.knobs.select_blocks.max(1);
         let req_pages = floor.floor_pages(ctx_tokens, page);
         if !floor.is_strict() && req_pages > ws_pages {
@@ -2517,9 +2519,11 @@ impl<D: DeviceClient> RunningEngine<D> {
         // plan 读的是 Admission 快照（cache/session/floor），而 pump 的
         // `store_hook` 已经搬过块；进 plan 前先按腿账重算，避免用旧 cache
         // 把“已经腾够”误判成 EvictThen。
-        self.sync_pool_account()?;
-        let protect = self.admission_protect(turn)?;
-        let mut plan = self.bank.plan_admission(
+        self.memory.sync_pool_account(&self.ingress)?;
+        let protect =
+            self.ingress
+                .admission_protect(&mut self.memory, &self.device, &self.boot, turn)?;
+        let mut plan = self.memory.bank.plan_admission(
             turn,
             floor,
             ctx_tokens,
@@ -2532,10 +2536,10 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 先按 need 执行搬迁/下沉（内容不丢）；只有搬完仍不足，才动冷会话。
         // 旧顺序先淘汰冷会话，会把本可下沉的整条前缀直接丢掉。
         if let owl_store::AdmissionVerdict::EvictThen { need_bytes, .. } = plan.verdict.clone() {
-            let block = self.dev.pool.block_bytes().max(1);
+            let block = self.device.block_bytes().max(1);
             let want = need_bytes
                 .div_ceil(block)
-                .saturating_add(self.bank.slots_free());
+                .saturating_add(self.memory.slots_free());
             let applied = self
                 .store_hook(crate::store_hook::StoreHook::capacity_scoped(
                     owl_store::Need::kv(want, owl_store::NeedWhy::Admit),
@@ -2558,9 +2562,11 @@ impl<D: DeviceClient> RunningEngine<D> {
                 applied.applied.onloaded
             );
             // 账变了，旧 plan 失效；同步 cache/floor 后再 dry-run。
-            self.sync_pool_account()?;
-            let protect = self.admission_protect(turn)?;
-            plan = self.bank.plan_admission(
+            self.memory.sync_pool_account(&self.ingress)?;
+            let protect =
+                self.ingress
+                    .admission_protect(&mut self.memory, &self.device, &self.boot, turn)?;
+            plan = self.memory.bank.plan_admission(
                 turn,
                 floor,
                 ctx_tokens,
@@ -2575,11 +2581,23 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 淘汰最冷空闲会话，再按同一组参数重 plan；不允许在“池装得下”时返回 429。
         if !plan.is_admit() {
             let evicted = self
-                .evict_cold_sessions_for_admission(floor, ctx_tokens, reserved_slots)
+                .memory
+                .evict_cold_sessions_for_admission(
+                    &mut self.device,
+                    &self.ingress,
+                    floor,
+                    ctx_tokens,
+                    reserved_slots,
+                )
                 .await?;
             if evicted {
-                let protect = self.admission_protect(turn)?;
-                plan = self.bank.plan_admission(
+                let protect = self.ingress.admission_protect(
+                    &mut self.memory,
+                    &self.device,
+                    &self.boot,
+                    turn,
+                )?;
+                plan = self.memory.bank.plan_admission(
                     turn,
                     floor,
                     ctx_tokens,
@@ -2595,7 +2613,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 单线程引擎里，能释放容量的未来事件只有“某个 active turn 结束”。
         // active 集合为空时，Queue/EvictThen 的下一拍和这一拍账完全相同；
         // 继续留队 = 自锁。必须当场给出终局，而不是等客户端 55s 断流。
-        if self.turns.active.is_empty() {
+        if self.ingress.active_is_empty() {
             let blocked = match &plan.verdict {
                 owl_store::AdmissionVerdict::Queue { reason } => Some(reason.clone()),
                 owl_store::AdmissionVerdict::EvictThen { need_bytes, .. } => {
@@ -2615,7 +2633,7 @@ impl<D: DeviceClient> RunningEngine<D> {
 
         match plan.verdict.clone() {
             owl_store::AdmissionVerdict::Admit { .. } => {
-                match self.bank.commit_admission(
+                match self.memory.bank.commit_admission(
                     turn,
                     plan.floor_bytes(),
                     plan.reserved_slots,
@@ -2623,7 +2641,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 ) {
                     Ok(applied) => {
                         // 准入通过 = 等待态结束；不要靠 `start_one` 的副作用清。
-                        self.turns.admit_wait = None;
+                        self.ingress.clear_admit_wait();
                         self.log_floor_grant(
                             turn,
                             floor,
@@ -2647,7 +2665,9 @@ impl<D: DeviceClient> RunningEngine<D> {
                     }),
                 }
             }
-            owl_store::AdmissionVerdict::Queue { reason } => Ok(self.queue_admission(turn, reason)),
+            owl_store::AdmissionVerdict::Queue { reason } => {
+                Ok(queue_admission(&mut self.ingress, &self.boot, turn, reason))
+            }
             owl_store::AdmissionVerdict::Reject { reason } => Ok(PlannedAdmission::Reject {
                 code: "no_memory",
                 reason,
@@ -2656,34 +2676,13 @@ impl<D: DeviceClient> RunningEngine<D> {
             // Queue 文案、却不经过下面的等待计时 ⇒ store 每拍都判“搬完仍
             // EvictThen”时，turn 会无限留队（2026-11-28 183k 现场：客户端
             // 55s 断流，turn 仍未结算；日志 store.degrade 累计 6000+）。
-            owl_store::AdmissionVerdict::EvictThen { .. } => {
-                Ok(self.queue_admission(turn, "搬迁后仍为 EvictThen（账未变化）".into()))
-            }
+            owl_store::AdmissionVerdict::EvictThen { .. } => Ok(queue_admission(
+                &mut self.ingress,
+                &self.boot,
+                turn,
+                "搬迁后仍为 EvictThen（账未变化）".into(),
+            )),
         }
-    }
-
-    /// **准入留队 + 超时终局**（Queue / EvictThen 共用；唯一计时口）。
-    ///
-    /// 没有这条，`EvictThen` 会在“store 搬完仍是 EvictThen”时绕过
-    /// `admission_max_wait_ms`，每拍重试但永不出队。计时从第一次留队起算，
-    /// 超时响亮拒（`queue_timeout`），由服务面翻 429。
-    fn queue_admission(&mut self, turn: u64, reason: String) -> PlannedAdmission {
-        let started = match self.turns.admit_wait {
-            Some((id, t0)) if id == turn => t0,
-            _ => {
-                self.turns.admit_wait = Some((turn, std::time::Instant::now()));
-                owl_shared::log_info!("store", "准入：turn {turn} 排队等待 — {reason}");
-                std::time::Instant::now()
-            }
-        };
-        let waited = started.elapsed().as_millis() as u64;
-        if waited >= self.boot.cfg.knobs.admission_max_wait_ms() {
-            return PlannedAdmission::Reject {
-                code: "queue_timeout",
-                reason: format!("准入拒绝：排队 {waited}ms 仍无法腾位（{reason}）"),
-            };
-        }
-        PlannedAdmission::Queue(reason)
     }
 
     /// 调度决策(主机侧)：turn 启动判定(会话守卫/前缀匹配/快照
@@ -2702,11 +2701,11 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 时不许因队首被准入卡住而停泵(否则活跃会话被饿死)。
         // **P4 会话串行**：本拍可起跑的候选 = 队列里第一个"会话无活跃 turn"的
         // 排队项（同会话后继留队等前一个终了；不同会话按 FIFO）。
-        let cand = self.startable_queue_idx();
+        let cand = self.ingress.startable_queue_idx();
         // **每拍都重新过准入**（2026-11-27 单入口）：`admit_wait` 只用于
         // 计时/超时，不是“跳过判决”的闸。旧 `admit_blocked` 在删除
         // `admission_gate` 后会让 Queue 的 turn 永远不再被重判。
-        if self.turns.active.len() < self.boot.cfg.knobs.max_batch.max(1) {
+        if self.ingress.active_len() < self.boot.cfg.knobs.max_batch.max(1) {
             // **准入（唯一放行口）**：槽位状态机 + store plan/commit。
             // · Admit  → plan_admission → commit_admission → 启动；
             // · Hold   → 队首**留原位**，本拍只推已有活跃（不许停摆）；
@@ -2716,11 +2715,18 @@ impl<D: DeviceClient> RunningEngine<D> {
             if let Some(ci) = cand {
                 self.refresh_queued_cached_hit(ci)?;
             }
-            if let Some(head_facts) = cand.map(|ci| Self::facts_of_queued(&self.turns.queue[ci])) {
-                let l = self.admission_limits();
-                let s = self.store_facts();
-                let running: Vec<crate::sched_policy::TurnFacts> =
-                    self.turns.actives().map(Self::facts_of_active).collect();
+            if let Some(head_facts) = cand
+                .and_then(|ci| self.ingress.queued(ci))
+                .map(facts_of_queued)
+            {
+                let l = admission_limits(&self.device, &self.boot);
+                let s = self.memory.store_facts();
+                let running: Vec<crate::sched_policy::TurnFacts> = self
+                    .ingress
+                    .active_slice()
+                    .iter()
+                    .map(facts_of_active)
+                    .collect();
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
@@ -2737,11 +2743,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     running.len(),
                     s.in_flight_turns
                 );
-                match self
-                    .turns
-                    .admission
-                    .decide_slots(&l, &s, &head_facts, now_ms)
-                {
+                match self.ingress.decide_slots(&l, &s, &head_facts, now_ms) {
                     crate::sched_policy::Verdict::Admit => {
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("admit.decision.admit", 1, file!(), line!())
@@ -2752,9 +2754,10 @@ impl<D: DeviceClient> RunningEngine<D> {
                         let reserved_slots = head_facts.need_pages(&l).max(1);
                         // **分配面**必须覆盖整条块表（超卖档的准入面只是工作集，
                         // 后续 prefill 仍会按 chunk 长表）；非超卖档两者相等。
-                        // 上界单源 = `RunningEngine::chain_alloc_slots`（
+                        // 上界单源 = `Engine::chain_alloc_slots`（
                         // 含 spec 轮 verify/propose 的滑越，见其判据）。
                         let alloc_slots = self
+                            .device
                             .chain_alloc_slots(head_facts.prompt_tokens, head_facts.max_new)
                             .max(reserved_slots);
                         // **Plan/DryRun**：先用 store 账本算一份“现在放行”的计划。
@@ -2762,10 +2765,11 @@ impl<D: DeviceClient> RunningEngine<D> {
                         // 等 EvictThen 的搬迁/排队语义单独切。
                         let (floor, ctx_tokens) = {
                             let t =
-                                cand.and_then(|ci| self.turns.queue.get(ci))
-                                    .ok_or_else(|| ModelError::EngineInvariant {
+                                cand.and_then(|ci| self.ingress.queued(ci)).ok_or_else(|| {
+                                    ModelError::EngineInvariant {
                                         what: "准入: 候选 turn 在 plan 前消失".into(),
-                                    })?;
+                                    }
+                                })?;
                             let floor = t
                                 .opts
                                 .dense_floor
@@ -2780,7 +2784,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                                 .len()
                                 .saturating_sub(t.cached)
                                 .saturating_add(t.spec.max_new.min(2048))
-                                .saturating_add(self.dev.spec_rt.depth);
+                                .saturating_add(self.device.dev.spec_rt.depth());
                             (floor, ctx)
                         };
                         match self
@@ -2804,9 +2808,8 @@ impl<D: DeviceClient> RunningEngine<D> {
                                 owl_shared::metrics::with_metrics_store(|m| {
                                     m.counter_add("admit.plan.queue", 1, file!(), line!())
                                 });
-                                if self.turns.admit_wait.is_none() {
-                                    self.turns.admit_wait =
-                                        Some((head_facts.turn, std::time::Instant::now()));
+                                if self.ingress.admit_wait().is_none() {
+                                    self.ingress.set_admit_wait(head_facts.turn);
                                 }
                                 owl_shared::log_info!(
                                     "admit",
@@ -2820,7 +2823,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                                 owl_shared::metrics::with_metrics_store(|m| {
                                     m.counter_add("admit.plan.reject", 1, file!(), line!())
                                 });
-                                self.turns.admission.note_rejected(
+                                self.ingress.note_rejected(
                                     head_facts.session,
                                     now_ms,
                                     crate::sched_policy::Reason::NoMemory {
@@ -2828,8 +2831,9 @@ impl<D: DeviceClient> RunningEngine<D> {
                                         free_pages: s.usable_pages(l.reserve_pages),
                                     },
                                 );
-                                self.turns.note_reject(head_facts.session, code);
-                                let eta = self.turns.eta_ms(l.max_batch, self.turns.queue.len());
+                                self.ingress.note_reject(head_facts.session, code);
+                                let eta =
+                                    self.ingress.eta_ms(l.max_batch, self.ingress.queue_len());
                                 // F-18 统一收口：出队 + 临时会话清理 + Failed +
                                 // `store.admit.reject` 指标 + sync 都在这一处。
                                 self.reject_queued_turn(head_facts.turn, code, reason, Some(eta))?;
@@ -2853,20 +2857,26 @@ impl<D: DeviceClient> RunningEngine<D> {
                         });
                         start_ok = false;
                         let t = match cand {
-                            Some(ci) if ci < self.turns.queue.len() => self.turns.queue.remove(ci),
+                            Some(ci) if ci < self.ingress.queue_len() => {
+                                self.ingress.take_queued(ci)
+                            }
                             _ => None,
                         }
                         .ok_or_else(|| ModelError::EngineInvariant {
                             what: "admission: 刚判过的候选消失".into(),
                         })?;
                         // **F-18**: 排队终局统一收口（准入账/等待槽）。
-                        self.drop_queued_turn(&t);
-                        self.turns
-                            .admission
+                        self.memory.drop_queued_turn(&mut self.ingress, &t);
+                        self.ingress
                             .note_rejected(head_facts.session, now_ms, reason);
-                        self.turns.note_reject(head_facts.session, reason.code());
+                        self.ingress
+                            .turns
+                            .note_reject(head_facts.session, reason.code());
                         // 按**真实队列 + EWMA** 估退避（P3-c）
-                        let eta = self.turns.eta_ms(l.max_batch, self.turns.queue.len());
+                        let eta = self
+                            .ingress
+                            .turns
+                            .eta_ms(l.max_batch, self.ingress.queue_len());
                         owl_shared::log_warn!(
                             "admit",
                             "准入拒绝 turn {}（会话 {:#x}）：{}",
@@ -2874,14 +2884,12 @@ impl<D: DeviceClient> RunningEngine<D> {
                             head_facts.session,
                             reason.code()
                         );
-                        self.turns
-                            .pending_events
-                            .push_back(crate::turn::TurnEvent::Failed {
-                                turn: t.id,
-                                err: crate::turn::TurnError::rejected(
-                                    crate::turn::AdmissionReject::new(reason.code(), Some(eta), ""),
-                                ),
-                            });
+                        self.ingress.push_event(crate::turn::TurnEvent::Failed {
+                            turn: t.id,
+                            err: crate::turn::TurnError::rejected(
+                                crate::turn::AdmissionReject::new(reason.code(), Some(eta), ""),
+                            ),
+                        });
                     }
                 }
             }
@@ -2889,11 +2897,11 @@ impl<D: DeviceClient> RunningEngine<D> {
                 // 起跑的就是本拍选中的候选（不是盲目 `pop_front` —— 队首可能
                 // 被同会话串行挡住，弹错对象 = 结构互踩）。P4
                 let picked = match cand {
-                    Some(ci) if ci < self.turns.queue.len() => self.turns.queue.remove(ci),
+                    Some(ci) if ci < self.ingress.queue_len() => self.ingress.take_queued(ci),
                     _ => None,
                 };
                 if let Some(turn) = picked {
-                    let facts = Self::facts_of_queued(&turn);
+                    let facts = facts_of_queued(&turn);
                     let turn_id = turn.id;
                     let applied =
                         planned_start
@@ -2905,7 +2913,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     match start_result {
                         Ok(b) => {
                             begin = Some(b);
-                            self.turns.admission.note_started(&facts);
+                            self.ingress.note_started(&facts);
                         }
                         Err(e) => {
                             // **turn 级失败，不是引擎级失败**（2026-11-08 真机 P0）。
@@ -2917,7 +2925,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                             // 它一个 `Failed`，泵继续跑（`Idle`/下一步都会排空队列）。
                             // **单一围栏**：Grant + admission + GDN 行一次收口
                             // （plan/commit 路径可能已登记，不能只退 Grant）。
-                            if let Err(rb) = self.bank.finish_turn(turn_id) {
+                            if let Err(rb) = self.memory.bank.finish_turn(turn_id) {
                                 owl_shared::log_warn!(
                                     "sched",
                                     "turn {turn_id} 启动失败收尾失败：{rb}（原错误：{e}）"
@@ -2943,17 +2951,15 @@ impl<D: DeviceClient> RunningEngine<D> {
                                     ),
                                 }
                             }
-                            self.turns
-                                .pending_events
-                                .push_back(crate::turn::TurnEvent::Failed {
-                                    turn: turn_id,
-                                    err: e.to_string().into(),
-                                });
+                            self.ingress.push_event(crate::turn::TurnEvent::Failed {
+                                turn: turn_id,
+                                err: e.to_string().into(),
+                            });
                         }
                     }
                 } else if let Some(applied) = planned_start.take() {
                     // 队首在判决后消失（理论竞态）⇒ 已提交的账必须归还。
-                    if let Err(e) = self.bank.finish_turn(applied.grant.turn) {
+                    if let Err(e) = self.memory.bank.finish_turn(applied.grant.turn) {
                         owl_shared::log_warn!(
                             "sched",
                             "准入竞态收尾失败 turn {}: {e}",
@@ -2964,7 +2970,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             }
         }
         // 队列空 + 无活跃 ⇒ Idle(有活跃则继续本步相位决策)
-        if self.turns.active.is_empty() {
+        if self.ingress.active_is_empty() {
             return Ok(SchedulerOutput::Idle);
         }
 
@@ -2975,24 +2981,25 @@ impl<D: DeviceClient> RunningEngine<D> {
         // ③ 单 rank(TP 的 AR 批语义未审,R8);④ 选择层视图关闭(页表需 per-row)。
         // **TP2 真批**：批图在两 rank 各捕获一份；执行器同时推进两图
         // （图内含 AR）。缺 peer 图 = 调度门失守 ⇒ 本拍退回单 turn 路。
-        let tp_batch_ready = match self.peer.as_ref() {
+        let tp_batch_ready = match self.device.peer.as_mut() {
             None => true,
-            Some(p) => self.dev.graphs.batch.is_some() && p.graphs.batch.is_some(),
+            Some(p) => self.device.dev.graphs.batch.is_some() && p.graphs.batch.is_some(),
         };
         let batch_ok = self.boot.cfg.knobs.max_batch > 1
-            && self.turns.active.len() >= 2
-            && self.turns.active.iter().all(|a| {
+            && self.ingress.active_len() >= 2
+            && self.ingress.active_slice().iter().all(|a| {
                 // 只要 prefill 已喂完，decode 行只吃 KV/GDN；VLM 的
                 // embd/replay 面只在 prefill 用，图像轮进入 gen 后同样可批。
                 a.fed >= a.prompt_ids.len()
             })
             && tp_batch_ready
-            && !self.sel.has_view();
+            && !self.telemetry.sel.has_view();
 
         // ── 相位决策（**单一口径**：策略全在 `PhaseSched`，引擎只喂事实） ──
         // 旧的两套实现（`slice_every>0` 走状态机 / =0 走内联判据）已删：
         // 同一件事两套判据就是两个会漂移的答案（2026-11-16 用户裁决 B）。
         let facts: Vec<crate::sched_policy::TurnFacts> = self
+            .ingress
             .turns
             .active
             .iter()
@@ -3012,11 +3019,12 @@ impl<D: DeviceClient> RunningEngine<D> {
                     fed,
                     out_len: a.out.len(),
                     phase,
-                    spec: self.dev.spec_rt.depth > 0,
+                    spec: self.device.dev.spec_rt.depth() > 0,
                 }
             })
             .collect();
         let mut plan = self
+            .ingress
             .turns
             .phase
             .next(&facts, batch_ok, std::time::Instant::now())
@@ -3032,20 +3040,20 @@ impl<D: DeviceClient> RunningEngine<D> {
         // **词表切档（`tp_vocab_split`）已解**（2026-11-27）：批图自带
         // `tokv`/`cand` 槽，收割面在 host 逐行拼接两 rank 半表
         // （`stage_batch_all`）⇒ 不再排除切档。
-        let tp_spec_batch_ready = match self.peer.as_ref() {
+        let tp_spec_batch_ready = match self.device.peer.as_mut() {
             None => true,
             Some(p) => p.graphs.has_spec_batch(),
         };
-        let mut spec_depths: Vec<usize> = Vec::with_capacity(self.turns.active.len());
-        for a in &self.turns.active {
-            let d = if self.dev.spec_rt.adaptive_depth && a.spec.adaptive_downshift {
-                self.dev.spec_rt.depth_min
+        let mut spec_depths: Vec<usize> = Vec::with_capacity(self.ingress.active_len());
+        for a in self.ingress.active_slice() {
+            let d = if self.device.dev.spec_rt.adaptive() && a.spec.adaptive_downshift {
+                self.device.dev.spec_rt.depth_min()
             } else {
-                self.dev.spec_rt.depth_for_pos(a.fed)
+                self.device.dev.spec_rt.depth_for_pos(a.fed)
             };
             spec_depths.push(d);
         }
-        let page = self.dev.pool.geom.page.max(1);
+        let page = self.device.page1();
         // **多路 spec 合批**（M2；2026-11-27 从写死 2 路推广到 N 路，并改成
         // **逐 turn 就绪**）：旧门是"整组就绪"——任一 active turn 在 prefill /
         // 降级 / 深度不符 / 有宿主洞 ⇒ **一拍都不批**，4 路里一漂移就全掉回
@@ -3053,17 +3061,17 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 「本拍可批的子集」取：宽度 = min(就绪数, max_batch) 的**最大已捕宽**。
         // 为什么只能挑已捕宽：批图按宽度定形（行数/记录槽/scratch），跨宽借图
         // = 行布局错位（M2 的 P0 家族）⇒ 绝不跨宽。
-        let prod_depth = self.dev.spec_rt.depth;
+        let prod_depth = self.device.dev.spec_rt.depth();
         let mut ready: Vec<BatchReady> = Vec::new();
-        if self.dev.spec_rt.batch_spec_enabled
-            && !self.dev.spec_rt.batch_verify_disabled
+        if self.device.dev.spec_rt.batch_spec_enabled()
+            && !self.device.dev.spec_rt.batch_verify_disabled()
             && self.boot.cfg.knobs.max_batch >= 2
             && prod_depth > 0
             // M2 批路径只服务 DFlash2：MTP 的 propose 族按 depth 绑 hid（批内
             // 逐 turn 不同）⇒ MTP 走单 turn 兜底（不静默批错）。
-            && self.dev.spec_rt.mode == crate::spec_runtime::SpecMode::DFlash2
+            && self.device.dev.spec_rt.mode() == crate::spec_runtime::SpecMode::DFlash2
             && tp_spec_batch_ready
-            && !self.sel.has_view()
+            && !self.telemetry.sel.has_view()
             // **begin 与批同拍互斥**（2026-11-27）：`execute_begin` 是单 turn
             // 调用点（要 `turns.active()` 选中），而批动作 `select(None)`。
             // 旧实现只在 ready≥2 时批，那时槽位已满、不可能同拍起新 turn；
@@ -3071,7 +3079,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             // 下一拍再批（代价 1 步）。
             && begin.is_none()
         {
-            for (i, a) in self.turns.active.iter().enumerate() {
+            for (i, a) in self.ingress.active_slice().iter().enumerate() {
                 if a.fed < a.prompt_ids.len()
                     || a.spec.spec_degraded
                     || a.spec.adaptive_downshift
@@ -3080,7 +3088,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                     continue;
                 }
                 let need = (a.fed + prod_depth + 1).div_ceil(page).max(1);
-                let no_hole = self.bank.session(a.session_id).is_ok_and(|s| {
+                let no_hole = self.memory.session(a.session_id).is_ok_and(|s| {
                     !s.block_table
                         .iter()
                         .take(need)
@@ -3107,7 +3115,8 @@ impl<D: DeviceClient> RunningEngine<D> {
             // **W=1 也走批路径**（统一执行模型）：只要有 1 个就绪 turn 且 W=1
             // 图在场，就用 BatchSpec；solo 收割只留给降级/洞/深度不符的兜底。
             let width = if !ready.is_empty() {
-                self.dev
+                self.device
+                    .dev
                     .graphs
                     .spec_batch_widths()
                     .filter(|&w| w <= ready.len() && w <= self.boot.cfg.knobs.max_batch)
@@ -3125,7 +3134,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 for i in picked {
                     rows.push(self.spec_row_of(i, prod_depth)?);
                 }
-                self.turns.select(None);
+                self.ingress.select(None);
                 return Ok(SchedulerOutput::Step {
                     begin,
                     action: StepAction::BatchSpec { rows },
@@ -3137,19 +3146,24 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 裸 decode（depth==0）其次；spec 不就绪则回退单 turn（策略轮转律）。
         if matches!(plan.kind, crate::sched_policy::Kind::BatchDecode) {
             if prod_depth == 0 {
-                let n = self.turns.active.len().min(self.boot.cfg.knobs.max_batch);
+                let n = self
+                    .ingress
+                    .turns
+                    .active
+                    .len()
+                    .min(self.boot.cfg.knobs.max_batch);
                 let mut rows = Vec::with_capacity(n);
                 for i in 0..n {
                     rows.push(self.decode_row_of(i)?);
                 }
-                self.turns.select(None);
+                self.ingress.select(None);
                 return Ok(SchedulerOutput::Step {
                     begin,
                     action: StepAction::BatchDecode { rows },
                 });
             }
             // spec 就绪集为空（洞/降级/深度不符/begin 同拍）⇒ 单 turn 回退。
-            let Some(tid) = self.turns.phase.pick_decode_turn(&facts) else {
+            let Some(tid) = self.ingress.pick_decode_turn(&facts) else {
                 return Err(ModelError::EngineInvariant {
                     what: "全 gen 批步无就绪 turn 且无单 turn 可回退".into(),
                 });
@@ -3159,6 +3173,7 @@ impl<D: DeviceClient> RunningEngine<D> {
         }
 
         let pick_idx = self
+            .ingress
             .turns
             .active
             .iter()
@@ -3166,10 +3181,15 @@ impl<D: DeviceClient> RunningEngine<D> {
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("phase 计划指向不存在的 turn {}", plan.turn),
             })?;
-        let pick_id = self.turns.active[pick_idx].id;
-        self.turns.select(Some(pick_id));
+        let pick_id =
+            self.ingress
+                .active_id(pick_idx)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "decode pick 越界".into(),
+                })?;
+        self.ingress.select(Some(pick_id));
 
-        let act = self.turns.active()?;
+        let act = self.ingress.active_turn()?;
         // 计划与事实必须一致（显式：漂移就响亮拒，不静默走错相位）。
         let wants_prefill = matches!(plan.kind, crate::sched_policy::Kind::Prefill);
         if wants_prefill != (act.fed < act.prompt_ids.len()) {
@@ -3193,19 +3213,20 @@ impl<D: DeviceClient> RunningEngine<D> {
             // `PREFILL_SLICE_TOKENS`，给在位 decode 一个 ITL 上界；没有 gen
             // 时用满 `prefill_chunk`（TTFT 优先）。判据与 `PhaseSched::next`
             // 的 `gen` 同源：active 中有人已 `fed >= prompt_len`。
-            let page = self.dev.pool.geom.page;
+            let page = self.device.page();
             let has_gen = self
+                .ingress
                 .turns
                 .active
                 .iter()
                 .any(|a| a.fed >= a.prompt_ids.len());
             let chunk_cap = crate::sched_policy::prefill_cap(self.boot.cfg.prefill_chunk, has_gen);
-            let mut chunk = Self::prefill_step_chunk_msg(
+            let mut chunk = prefill_step_chunk_msg(
                 base,
                 act.prompt_ids.len(),
                 chunk_cap,
                 prefill_tail_merge_for(chunk_cap),
-                Self::prefill_align_page(self.boot.cfg.knobs.prefix_cache, page),
+                prefill_align_page(self.boot.cfg.knobs.prefix_cache, page),
                 &act.msg_snaps,
                 &act.evict_snaps,
                 crate::engine::SNAP_MSG_MIN_SPAN,
@@ -3243,7 +3264,7 @@ impl<D: DeviceClient> RunningEngine<D> {
 
         // 生成相位:decode 单步 / 投机轮(host 派生量备齐 —— 物理槽/跨页增长)
         let (sid, token, pos) = {
-            let act = self.turns.active()?;
+            let act = self.ingress.active_turn()?;
             (
                 act.session_id,
                 *act.out.last().ok_or_else(|| ModelError::EngineInvariant {
@@ -3256,25 +3277,26 @@ impl<D: DeviceClient> RunningEngine<D> {
         // 每 probe_every 步发一轮真 SpecRound 探测(m≥1 → 解除降级,
         // 见 execute_spec_round 尾态机)。非降级 = 原调度,零变化。
         // B4 三态在 ActiveTurn.spec(turn 生命周期;2026-10-10 收口)
-        let active_depth =
-            if self.dev.spec_rt.adaptive_depth && self.turns.active()?.spec.adaptive_downshift {
-                self.dev.spec_rt.depth_min
-            } else {
-                self.dev.spec_rt.depth_for_pos(pos)
-            };
+        let active_depth = if self.device.dev.spec_rt.adaptive()
+            && self.ingress.active_turn()?.spec.adaptive_downshift
+        {
+            self.device.dev.spec_rt.depth_min()
+        } else {
+            self.device.dev.spec_rt.depth_for_pos(pos)
+        };
         // **target live 宽度 = P+1**（NInfer 同律）：proposal 仍算满 W=K+1，
         // target 图也仍是 T=K+1（owl 图定形），但 P< K 时只提交前 P+1 行。
         // rem=1 时直接裸 decode；P 的截断在 `execute_spec_round` 内做
         // （那里有 `max_new - out.len()` 与 fold/发射账）。
         let remaining_out = {
-            let act = self.turns.active()?;
+            let act = self.ingress.active_turn()?;
             act.max_new.saturating_sub(act.out.len())
         };
         // leave-gap 的 target verify/replay 已用 `next_rope_pos` 的 rope_delta；
         // 草稿仍走既有 token 位置（只影响 AL，不影响 greedy 恒等）。
-        let spec = if self.dev.spec_rt.depth == 0 || remaining_out <= 1 {
+        let spec = if self.device.dev.spec_rt.depth() == 0 || remaining_out <= 1 {
             0
-        } else if !self.turns.active()?.spec.spec_degraded {
+        } else if !self.ingress.active_turn()?.spec.spec_degraded {
             // **分母与 ctx 配对**(2026-10-17):裸步成本**并非** ctx 不变 ——
             // 实测 24.1ms@pos564 → 41.7ms@32k(**+73%**);那条"±5%"的实测只
             // 覆盖到 9k,2026-10-14 据此取消“ctx 换档作废分母”= 长 ctx 上分母
@@ -3289,7 +3311,7 @@ impl<D: DeviceClient> RunningEngine<D> {
             // AL 被打穿（256 token 里 7 轮 m=0）。现在：相对门 + 绝对下限 +
             // 播种中不重采（见 [`crate::exec::BARE_COST_CTX_MIN_GROWTH`]）。
             {
-                let a = &mut self.turns.active_mut()?.spec;
+                let a = &mut self.ingress.active_spec_mut()?;
                 if crate::exec::bare_cost_rearm(
                     pos,
                     a.bare_cost_ctx,
@@ -3308,9 +3330,9 @@ impl<D: DeviceClient> RunningEngine<D> {
             // 把第 2 个样本永久卡死（`SPEC_SEED_SAMPLES = 2` 名不副实）；
             // 现在只看欠账（`left > 0`），两个样本背靠背采完，EWMA 自会
             // 用 α 混合（phases 侧 `was_unmeasured` 只对第 1 个生效）。
-            let seed_due = self.turns.active()?.spec.bare_seed_left > 0;
+            let seed_due = self.ingress.active_turn()?.spec.bare_seed_left > 0;
             if seed_due {
-                let a = &mut self.turns.active_mut()?.spec;
+                let a = &mut self.ingress.active_spec_mut()?;
                 a.bare_seed_left -= 1;
                 a.bare_seed_step = true;
                 // **裸步即作废预产草稿**（2026-11-12 冷启动 AL 立案）：
@@ -3332,10 +3354,10 @@ impl<D: DeviceClient> RunningEngine<D> {
                 active_depth
             }
         } else if {
-            let a = self.turns.active()?;
+            let a = self.ingress.active_turn()?;
             crate::exec::degraded_probe_due(a.spec.spec_steps_degraded, a.spec.spec_probe_every)
         } {
-            self.turns.active_mut()?.spec.spec_steps_degraded = 0;
+            self.ingress.active_spec_mut()?.spec_steps_degraded = 0;
             active_depth
         } else {
             0
@@ -3343,16 +3365,16 @@ impl<D: DeviceClient> RunningEngine<D> {
         // **本步执行者的行号**（F-16）：必须取 `turns.active()`（`executing` 选中
         // 的 turn），不能取 `active.first()` —— 合批档 + spec 时多活跃，轮转选中
         // 的可能是 #2；取错 = 用别家会话的 GDN 行做 verify/decode。
-        let gdn_row = self.turns.active()?.gdn_slot;
-        let grant = self.turns.active()?.grant;
+        let gdn_row = self.ingress.active_turn()?.gdn_slot;
+        let grant = self.ingress.active_turn()?.grant;
         let (kv_slot, kv_slots, gdn_slot, grew) = {
             let need = pos + spec + 1;
-            let before = self.bank.session(sid)?.block_table.len();
+            let before = self.memory.session(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant。
-            let len = self.bank.ensure_for_len(sid, grant, need)?;
+            let len = self.memory.ensure_for_len(sid, grant, need)?;
             let grew = len != before;
-            let page = self.dev.pool.geom.page;
-            let s = self.bank.session(sid)?;
+            let page = self.device.page();
+            let s = self.memory.session(sid)?;
             let slot_at = |p: usize| {
                 let b = s.block_table[p / page];
                 b * page as u32 + (p % page) as u32
@@ -3399,11 +3421,10 @@ impl<D: DeviceClient> RunningEngine<D> {
 
 #[cfg(test)]
 mod prefill_tail_merge_tests {
-    use super::RunningEngine;
+    use super::*;
 
     /// 纯函数面:本模块的测试不需要设备/引擎实例,只需一个具体的 `D` 占位
     /// (`prefill_step_chunk` 不使用 `D`;用 `owl_cpu::CpuFace` 作哑元)。
-    type R = RunningEngine<owl_cpu::CpuFace>;
 
     /// 1024 档启用 128 合并；2048 档仍 0（不越 20G 激活预算）。
     #[test]
@@ -3417,25 +3438,25 @@ mod prefill_tail_merge_tests {
     #[test]
     fn tail_merge_off_is_old_behavior() {
         // (page = 0 = 关页对齐 ⇒ 纯 L4 语义;与旧断言逐字相同)
-        assert_eq!(R::prefill_step_chunk(0, 2048, 512, 0, 0), Some(512));
-        assert_eq!(R::prefill_step_chunk(2048 - 4, 2048, 512, 0, 0), Some(4));
-        assert_eq!(R::prefill_step_chunk(0, 100, 512, 0, 0), Some(100));
-        assert_eq!(R::prefill_step_chunk(100, 100, 512, 0, 0), None);
+        assert_eq!(prefill_step_chunk(0, 2048, 512, 0, 0), Some(512));
+        assert_eq!(prefill_step_chunk(2048 - 4, 2048, 512, 0, 0), Some(4));
+        assert_eq!(prefill_step_chunk(0, 100, 512, 0, 0), Some(100));
+        assert_eq!(prefill_step_chunk(100, 100, 512, 0, 0), None);
     }
 
     /// tail_merge = 512 ⇒ 剩余 ≤ 1024 一口气吃完(尾块合并;最大块 1024)。
     #[test]
     fn tail_merge_merges_small_tail() {
         // 516 ⇒ 单块(消灭 512+4 的两块结构)
-        assert_eq!(R::prefill_step_chunk(0, 516, 512, 512, 0), Some(516));
+        assert_eq!(prefill_step_chunk(0, 516, 512, 512, 0), Some(516));
         // 8244:前段仍 512,最后一段 564(合并 512+52)
-        assert_eq!(R::prefill_step_chunk(0, 8244, 512, 512, 0), Some(512));
-        assert_eq!(R::prefill_step_chunk(7680, 8244, 512, 512, 0), Some(564));
+        assert_eq!(prefill_step_chunk(0, 8244, 512, 512, 0), Some(512));
+        assert_eq!(prefill_step_chunk(7680, 8244, 512, 512, 0), Some(564));
         // 1024 恰在界上 ⇒ 吃完;1025 ⇒ 回 512
-        assert_eq!(R::prefill_step_chunk(0, 1024, 512, 512, 0), Some(1024));
-        assert_eq!(R::prefill_step_chunk(0, 1025, 512, 512, 0), Some(512));
+        assert_eq!(prefill_step_chunk(0, 1024, 512, 512, 0), Some(1024));
+        assert_eq!(prefill_step_chunk(0, 1025, 512, 512, 0), Some(512));
         // 1 token 也推得动
-        assert_eq!(R::prefill_step_chunk(0, 1, 512, 512, 0), Some(1));
+        assert_eq!(prefill_step_chunk(0, 1, 512, 512, 0), Some(1));
     }
 
     /// **页对齐**(page = 32;前缀复用闭环):末段切到最后一个整页边界；
@@ -3444,37 +3465,37 @@ mod prefill_tail_merge_tests {
     #[test]
     fn page_align_runs_for_tail_except_bounded_small_append() {
         // 单块 + 尾端不对齐 ⇒ 切在最后一个整页边界(64 + 19)
-        assert_eq!(R::prefill_step_chunk(0, 83, 512, 512, 32), Some(64));
+        assert_eq!(prefill_step_chunk(0, 83, 512, 512, 32), Some(64));
         // 已有前缀、增量 ≤4 页 ⇒ 不再切（2026-11-26 有界小尾巴）
-        assert_eq!(R::prefill_step_chunk(64, 83, 512, 512, 32), Some(19));
+        assert_eq!(prefill_step_chunk(64, 83, 512, 512, 32), Some(19));
         // 187 tok(探针 T2 形状)⇒ 160 + 27
-        assert_eq!(R::prefill_step_chunk(0, 187, 512, 512, 32), Some(160));
+        assert_eq!(prefill_step_chunk(0, 187, 512, 512, 32), Some(160));
         // 尾端**恰好对齐** ⇒ 不动(已有边界)
-        assert_eq!(R::prefill_step_chunk(0, 128, 512, 512, 32), Some(128));
+        assert_eq!(prefill_step_chunk(0, 128, 512, 512, 32), Some(128));
         // agent 追问 42 tok：旧行为切 32+10（两块固定税）⇒ 新行为一块吃完。
-        assert_eq!(R::prefill_step_chunk(3168, 3210, 1024, 0, 32), Some(42));
+        assert_eq!(prefill_step_chunk(3168, 3210, 1024, 0, 32), Some(42));
         // 增量 ≤4 页仍一块；超过 4 页恢复“每请求页对齐快照”。
-        assert_eq!(R::prefill_step_chunk(3200, 3264, 1024, 0, 32), Some(64));
-        assert_eq!(R::prefill_step_chunk(3200, 3328, 1024, 0, 32), Some(128));
-        assert_eq!(R::prefill_step_chunk(3200, 3330, 1024, 0, 32), Some(128));
+        assert_eq!(prefill_step_chunk(3200, 3264, 1024, 0, 32), Some(64));
+        assert_eq!(prefill_step_chunk(3200, 3328, 1024, 0, 32), Some(128));
+        assert_eq!(prefill_step_chunk(3200, 3330, 1024, 0, 32), Some(128));
         // 短于一页 ⇒ 切了也没边界可落 ⇒ 不动
-        assert_eq!(R::prefill_step_chunk(0, 20, 512, 512, 32), Some(20));
+        assert_eq!(prefill_step_chunk(0, 20, 512, 512, 32), Some(20));
         // **中途段**仍按配置(不是最后一段 ⇒ 不动)
-        assert_eq!(R::prefill_step_chunk(512, 8244, 512, 512, 32), Some(512));
+        assert_eq!(prefill_step_chunk(512, 8244, 512, 512, 32), Some(512));
         // **小尾块也必须切**（569→544+20；27B 追问缓存回归的硬门）：
         // fed=3488 页对齐、剩余 203 也必须切到 3680，下一轮才有快照可用。
-        assert_eq!(R::prefill_step_chunk(3488, 3691, 2048, 0, 32), Some(192));
-        assert_eq!(R::prefill_step_chunk(3680, 3691, 2048, 0, 32), Some(11));
-        assert_eq!(R::prefill_step_chunk(7680, 8244, 512, 1024, 32), Some(544));
-        assert_eq!(R::prefill_step_chunk(8224, 8244, 512, 1024, 32), Some(20));
+        assert_eq!(prefill_step_chunk(3488, 3691, 2048, 0, 32), Some(192));
+        assert_eq!(prefill_step_chunk(3680, 3691, 2048, 0, 32), Some(11));
+        assert_eq!(prefill_step_chunk(7680, 8244, 512, 1024, 32), Some(544));
+        assert_eq!(prefill_step_chunk(8224, 8244, 512, 1024, 32), Some(20));
         // tail_merge=0 ⇒ 前段 512；尾段 52 是“已有前缀 + ≤4 页增量”，
         // 不再切出 20 tok 的固定税残块；超过 4 页仍每请求落快照。
-        assert_eq!(R::prefill_step_chunk(7680, 8244, 512, 0, 32), Some(512));
-        assert_eq!(R::prefill_step_chunk(8192, 8244, 512, 0, 32), Some(52));
+        assert_eq!(prefill_step_chunk(7680, 8244, 512, 0, 32), Some(512));
+        assert_eq!(prefill_step_chunk(8192, 8244, 512, 0, 32), Some(52));
         // 关对齐(page = 0)= 纯 L4
-        assert_eq!(R::prefill_step_chunk(0, 83, 512, 512, 0), Some(83));
+        assert_eq!(prefill_step_chunk(0, 83, 512, 512, 0), Some(83));
         // 尾块 > 1024 ⇒ 同样对齐
-        assert_eq!(R::prefill_step_chunk(1024, 2100, 2048, 0, 32), Some(1056));
+        assert_eq!(prefill_step_chunk(1024, 2100, 2048, 0, 32), Some(1056));
     }
 
     /// 消息边界切块:只在正常 step 内部提前切;点等于 end/太近/已过都不切。
@@ -3483,47 +3504,47 @@ mod prefill_tail_merge_tests {
         let page = 32;
         // 9728 + 512 = 10240;边界 9920 在中间 ⇒ 切到 9920(192 tok)。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[], 0),
             Some(192)
         );
         // 距 fed 192 < min_span 256 ⇒ 不切,保留正常 512。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[], 256),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[], 256),
             Some(512)
         );
         // 点在 normal step 之外(== end)⇒ 不额外切。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[10240], &[], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[10240], &[], 0),
             Some(512)
         );
         // 点已经 <= fed ⇒ 忽略；点恰等于 fed 也必须忽略（step=0 会炸算子）。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9696], &[], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9696], &[], 0),
             Some(512)
         );
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9728], &[], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9728], &[], 0),
             Some(512)
         );
         // 多个点:取第一个 >= fed+min_span 的。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9792, 9920], &[], 128),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9792, 9920], &[], 128),
             Some(192)
         );
         // 小尾块(564 ≤ 1024)不按**消息边界**切；但**页对齐**仍切一刀
         // （2026-11-15：每请求落快照）⇒ 544 + 20，不切 8192。
         assert_eq!(
-            R::prefill_step_chunk_msg(7680, 8244, 512, 1024, page, &[8192], &[], 0),
+            prefill_step_chunk_msg(7680, 8244, 512, 1024, page, &[8192], &[], 0),
             Some(544)
         );
         // 尾块 > 1024 时仍按消息边界切（大段尾块的快照收益值得多一块）。
         assert_eq!(
-            R::prefill_step_chunk_msg(1024, 2400, 512, 1024, page, &[2200], &[], 0),
+            prefill_step_chunk_msg(1024, 2400, 512, 1024, page, &[2200], &[], 0),
             Some(1176)
         );
         // 空点集 = 旧行为。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[], &[], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[], &[], 0),
             Some(512)
         );
     }
@@ -3535,31 +3556,31 @@ mod prefill_tail_merge_tests {
         let page = 32;
         // 正常步长内部：切到锚点。
         assert_eq!(
-            R::prefill_step_chunk_msg(0, 300, 1024, 0, page, &[], &[192], 0),
+            prefill_step_chunk_msg(0, 300, 1024, 0, page, &[], &[192], 0),
             Some(192)
         );
         // `min_span` 再大也不节流硬点（与 msg_snaps 的差异）。
         assert_eq!(
-            R::prefill_step_chunk_msg(0, 300, 1024, 0, page, &[], &[64], 4096),
+            prefill_step_chunk_msg(0, 300, 1024, 0, page, &[], &[64], 4096),
             Some(64)
         );
         // 页对齐的尾巴里也切：prompt 320 已页对齐、锚点 288 在其内部。
         assert_eq!(
-            R::prefill_step_chunk_msg(0, 320, 1024, 0, page, &[], &[288], 0),
+            prefill_step_chunk_msg(0, 320, 1024, 0, page, &[], &[288], 0),
             Some(288)
         );
         // 硬点与消息点同时在场：硬点优先（它是删除面的唯一恢复点）。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[9792], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[9792], 0),
             Some(64)
         );
         // 已过 / 等于 fed / 超出 step 的硬点都忽略（不产生 step=0）。
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[], &[9728], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[], &[9728], 0),
             Some(512)
         );
         assert_eq!(
-            R::prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[], &[9600], 0),
+            prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[], &[9600], 0),
             Some(512)
         );
     }
@@ -3570,26 +3591,26 @@ mod prefill_tail_merge_tests {
     fn decode_boundary_is_largest_crossed_page() {
         let page = 32;
         // 跨过 160(pos=158,m+1=5 ⇒ fed_new=163)⇒ 拍 160
-        assert_eq!(R::decode_boundary_in(158, 163, page, 1), Some(160));
+        assert_eq!(decode_boundary_in(158, 163, page, 1), Some(160));
         // 恰好落在边界上(fed_new = 160)也算跨过(状态就在那)—— 但 pos=160 时不算
-        assert_eq!(R::decode_boundary_in(155, 160, page, 1), Some(160));
-        assert_eq!(R::decode_boundary_in(160, 160, page, 1), None);
+        assert_eq!(decode_boundary_in(155, 160, page, 1), Some(160));
+        assert_eq!(decode_boundary_in(160, 160, page, 1), None);
         // 边界在 pos 之下(本轮未跨)⇒ 不拍
-        assert_eq!(R::decode_boundary_in(161, 168, page, 1), None);
+        assert_eq!(decode_boundary_in(161, 168, page, 1), None);
         // 一步跨多个边界(页宽 < 提交行数;现役 page=32 不会发生)⇒ 取最大
-        assert_eq!(R::decode_boundary_in(30, 70, 8, 1), Some(64));
+        assert_eq!(decode_boundary_in(30, 70, 8, 1), Some(64));
         // 节流:只在页号是 stride 倍数的边界拍(stride=4 ⇒ 页 4/8/12…)
-        assert_eq!(R::decode_boundary_in(158, 163, page, 4), None); // 页 5
-        assert_eq!(R::decode_boundary_in(222, 228, page, 4), None); // 页 7
-        assert_eq!(R::decode_boundary_in(250, 257, page, 4), Some(256)); // 页 8 ✓
-        assert_eq!(R::decode_boundary_in(250, 257, page, 8), Some(256)); // 页 8 ✓(stride 8)
-        assert_eq!(R::decode_boundary_in(186, 193, page, 8), None); // 页 6
-        assert_eq!(R::decode_boundary_in(186, 193, page, 2), Some(192)); // 页 6 ✓(stride 2)
-                                                                         // 关(stride=0)/无页(page=0)
-        assert_eq!(R::decode_boundary_in(158, 163, page, 0), None);
-        assert_eq!(R::decode_boundary_in(158, 163, 0, 1), None);
+        assert_eq!(decode_boundary_in(158, 163, page, 4), None); // 页 5
+        assert_eq!(decode_boundary_in(222, 228, page, 4), None); // 页 7
+        assert_eq!(decode_boundary_in(250, 257, page, 4), Some(256)); // 页 8 ✓
+        assert_eq!(decode_boundary_in(250, 257, page, 8), Some(256)); // 页 8 ✓(stride 8)
+        assert_eq!(decode_boundary_in(186, 193, page, 8), None); // 页 6
+        assert_eq!(decode_boundary_in(186, 193, page, 2), Some(192)); // 页 6 ✓(stride 2)
+                                                                      // 关(stride=0)/无页(page=0)
+        assert_eq!(decode_boundary_in(158, 163, page, 0), None);
+        assert_eq!(decode_boundary_in(158, 163, 0, 1), None);
         // 尾首:pos=0 且 fed_new 已过第一页 ⇒ 拍
-        assert_eq!(R::decode_boundary_in(0, 33, page, 1), Some(32));
-        assert_eq!(R::decode_boundary_in(0, 31, page, 1), None);
+        assert_eq!(decode_boundary_in(0, 33, page, 1), Some(32));
+        assert_eq!(decode_boundary_in(0, 31, page, 1), None);
     }
 }

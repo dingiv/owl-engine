@@ -1,4 +1,4 @@
-//! spec(投机解码)运行域(2026-10-14 拆分自 running.rs:RunningEngine
+//! spec(投机解码)运行域(2026-10-14 拆分自 running.rs:Engine
 //! 万能结构体按状态域拆解 —— 本模块收编**引擎级 spec 状态**:模式/深度/
 //! 草稿器/统计/诊断门/B4 分母保鲜)。
 //!
@@ -116,7 +116,7 @@ pub(crate) struct SpecStats {
     pub zero: usize,
 }
 
-/// 引擎级 spec 运行态(组合叶;RunningEngine 持有)。字段全
+/// 引擎级 spec 运行态(组合叶;Engine 持有)。字段全
 /// pub(crate) 供 exec 热路径直读,复合逻辑做成方法。
 pub(crate) struct SpecRuntime {
     /// E5-M2:投机轮深(0 = 关;>0 = 每轮草稿数,调度发 SpecRound)
@@ -230,6 +230,177 @@ pub(crate) struct SpecRuntime {
     /// **走格消融臂自检失败的一次性告警位**（`dflash_walk != conditional`）：
     /// host 条件走格与设备 `sel` 对不上 ⇒ 该臂 AL 不可归因，只嚷一次。
     pub walk_warned: bool,
+}
+
+impl SpecRuntime {
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(crate) fn depth_min(&self) -> usize {
+        self.depth_min
+    }
+
+    pub(crate) fn adaptive(&self) -> bool {
+        self.adaptive_depth
+    }
+
+    pub(crate) fn tap_count(&self) -> usize {
+        self.dflash_tap_count
+    }
+
+    pub(crate) fn mode(&self) -> SpecMode {
+        self.mode
+    }
+
+    pub(crate) fn walk(&self) -> owl_shared::config::DflashWalk {
+        self.dflash_walk
+    }
+
+    pub(crate) fn draft_env(&self) -> owl_models::env::EnvProvider {
+        self.draft_env
+    }
+
+    pub(crate) fn mtp_window(&self) -> MtpWindowCfg {
+        self.mtp_window
+    }
+
+    pub(crate) fn mtp_ring(&self) -> Option<MtpRingPlan> {
+        self.mtp_ring
+    }
+
+    pub(crate) fn force_eager_fold(&self) -> bool {
+        self.force_eager_fold
+    }
+
+    pub(crate) fn last_round_ms(&self) -> f32 {
+        self.last_round_ms
+    }
+
+    pub(crate) fn carry(&self) -> (f32, usize) {
+        (self.carry_ms, self.carry_ctx)
+    }
+
+    pub(crate) fn set_carry(&mut self, ms: f32, ctx: usize) {
+        self.carry_ms = ms;
+        self.carry_ctx = ctx;
+    }
+
+    pub(crate) fn rounds(&self) -> usize {
+        self.stats.rounds
+    }
+    #[cfg(test)]
+    pub(crate) fn set_depth(&mut self, depth: usize) {
+        self.depth = depth;
+    }
+
+    pub(crate) fn set_force_eager_fold(&mut self, on: bool) {
+        self.force_eager_fold = on;
+    }
+
+    pub(crate) fn set_last_round_ms(&mut self, ms: f32) {
+        self.last_round_ms = ms;
+    }
+    pub(crate) fn q_host(&self) -> bool {
+        self.q_host
+    }
+
+    pub(crate) fn q_alpha(&self) -> f32 {
+        self.q_alpha
+    }
+
+    pub(crate) fn q_floor(&self) -> f32 {
+        self.q_floor
+    }
+
+    pub(crate) fn mask_token(&self) -> u32 {
+        self.dflash_mask_token
+    }
+
+    pub(crate) fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    pub(crate) fn q_cfg_warned(&self) -> bool {
+        self.q_cfg_warned
+    }
+
+    pub(crate) fn mark_q_cfg_warned(&mut self) {
+        self.q_cfg_warned = true;
+    }
+
+    pub(crate) fn walk_warned(&self) -> bool {
+        self.walk_warned
+    }
+
+    pub(crate) fn mark_walk_warned(&mut self) {
+        self.walk_warned = true;
+    }
+
+    pub(crate) fn hid_dumped(&self) -> bool {
+        self.hid_dumped
+    }
+
+    pub(crate) fn mark_hid_dumped(&mut self) {
+        self.hid_dumped = true;
+    }
+
+    pub(crate) fn next_batch_gate_tick(&mut self) -> u32 {
+        self.batch_gate_tick = self.batch_gate_tick.wrapping_add(1);
+        self.batch_gate_tick
+    }
+
+    pub(crate) fn batch_verify_disabled(&self) -> bool {
+        self.batch_verify_disabled
+    }
+
+    pub(crate) fn disable_batch_verify(&mut self) {
+        self.batch_verify_disabled = true;
+    }
+
+    pub(crate) fn reset_batch_gate(&mut self) {
+        self.batch_verify_disabled = false;
+        self.batch_gate_tick = 0;
+    }
+    pub(crate) fn batch_spec_enabled(&self) -> bool {
+        self.batch_spec_enabled
+    }
+
+    pub(crate) fn set_batch_spec_enabled(&mut self, on: bool) {
+        self.batch_spec_enabled = on;
+    }
+
+    pub(crate) fn mem_dumped(&self) -> bool {
+        self.mem_dumped
+    }
+
+    pub(crate) fn mark_mem_dumped(&mut self) {
+        self.mem_dumped = true;
+    }
+
+    pub(crate) fn mem_dumped2(&self) -> bool {
+        self.mem_dumped2
+    }
+
+    pub(crate) fn mark_mem_dumped2(&mut self) {
+        self.mem_dumped2 = true;
+    }
+
+    /// 一轮 spec 的接受账 + 轮成本（合批轮由调用方传 None，不写成本）。
+    pub(crate) fn record_round(&mut self, m: usize, depth: usize, round_ms: Option<f32>) {
+        self.stats.rounds += 1;
+        self.stats.sum_m += m;
+        if m == depth {
+            self.stats.full += 1;
+        } else if m == 0 {
+            self.stats.zero += 1;
+        } else {
+            self.stats.partial += 1;
+        }
+        if let Some(ms) = round_ms {
+            self.last_round_ms = ms;
+        }
+    }
 }
 
 impl SpecRuntime {

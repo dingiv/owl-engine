@@ -2,17 +2,17 @@
 //! run(装配 GraphPlan + warmup,进入执行态)→ submit/pump(turn 流)。
 //!
 //! 生命周期(用户裁决 2026-09-26):
-//! 1. [`Engine::new`] / [`Engine::on`] —— 构造:设备绑定 + 容量参数,
+//! 1. [`EngineBuilder::new`] / [`EngineBuilder::on`] —— 构造:设备绑定 + 容量参数,
 //!    **不执行**;
-//! 2. [`Engine::loader`] —— 面向上层的 [`ModelLoader`]:模型(权重 +
+//! 2. [`EngineBuilder::loader`] —— 面向上层的 [`ModelLoader`]:模型(权重 +
 //!    tokenizer + rope)按 spec 声明装载;
-//! 3. [`Engine::run`] —— 模型交引擎:状态块/槽/GraphPlan 组建 + warmup,
-//!    返回执行态 [`RunningEngine`](仍不跑任何 turn);
-//! 4. [`RunningEngine::submit`] —— 提交 turn(非阻塞入队);
-//!    [`RunningEngine::pump`] —— 推进到下一个事件点(`Idle` = 队列排空)。
+//! 3. [`EngineBuilder::run`] —— 模型交引擎:状态块/槽/GraphPlan 组建 + warmup,
+//!    返回执行态 [`Engine`](仍不跑任何 turn);
+//! 4. [`Engine::submit`] —— 提交 turn(非阻塞入队);
+//!    [`Engine::pump`] —— 推进到下一个事件点(`Idle` = 队列排空)。
 //!
 //! 依赖分工:models 主依赖零后端(纯声明层);**engine 主依赖 owl-cuda**
-//! —— 绑定设备本就是引擎职责,`Engine::on` 保留任意 DeviceClient 注入
+//! —— 绑定设备本就是引擎职责,`EngineBuilder::on` 保留任意 DeviceClient 注入
 //! (CPU 测试/自定义后端)。
 //!
 //! **会话接线(S0/S1,2026-09-26)**:SessionTable 入引擎 ——
@@ -22,10 +22,10 @@
 //!
 //! # 模块地图(2026-10-01 拆分;原单文件 1782 行 → 六户)
 //!
-//! - [`crate::engine`](self):Engine 构造面 + `run()` 装配(状态块经
+//! - [`crate::engine`](self):EngineBuilder 构造面 + `run()` 装配(状态块经
 //!   StatePool、图闭包、GraphPlan warmup)
 //! - [`crate::loader`]:LoadedModel + ModelLoader(spec 声明驱动装载)
-//! - [`crate::running`]:RunningEngine(turn 账 + submit/pump/generate)
+//! - [`crate::running`]:Engine(turn 账 + submit/pump/generate)
 //! - [`crate::scheduler`]:调度决策词汇 + `schedule()` 纯主机侧决策
 //! - [`crate::exec`]:执行器(设备侧照办)+ 采样收口 + decode_delta
 //! - [`crate::state`]:StatePool 设备状态块治理(KV 池/GDN 格/快照/块表)
@@ -40,7 +40,7 @@ use owl_models::model::{Model, ModelSpec};
 
 use crate::graph_fleet::{FleetBoot, GraphFleet};
 use crate::loader::{LoadedModel, ModelLoader, RankModel};
-use crate::running::RunningEngine;
+use crate::running::Engine;
 use crate::spec_runtime::{SpecBootInput, SpecMode, SpecRuntime};
 use crate::state::{ModelDims, StatePool};
 
@@ -922,7 +922,7 @@ pub struct EngineConfig {
     pub knobs: EngineKnobs,
 }
 
-pub struct Engine<D: DeviceClient> {
+pub struct EngineBuilder<D: DeviceClient> {
     /// 设备面(**唯一咽喉**:分配/归还/换层都在这里发事件;见 `iface::handle`)
     face: DeviceHandle<D>,
     /// **共享账本单元**(与执行态 store 的 `Rel` 同一本;boot 造、随句柄传)
@@ -943,7 +943,7 @@ pub(crate) struct BootVram {
     v_card_bytes: u64,
     /// 本卡 total(用于 `[vram-gov]` 与治理禁用判定;2026-10-24)
     total_bytes: u64,
-    /// `Engine::new` 时刻的**本卡**引擎 live 账(权重 = 装载后 − 此值)。
+    /// `EngineBuilder::new` 时刻的**本卡**引擎 live 账(权重 = 装载后 − 此值)。
     live_at_new: u64,
 }
 
@@ -1168,14 +1168,14 @@ impl VramPhase {
     }
 }
 
-impl<D: DeviceClient + 'static> Engine<D> {
+impl<D: DeviceClient + 'static> EngineBuilder<D> {
     /// **设备显存实况**(只读;boot/诊断面):`(free, total)`。
     pub async fn mem_info(&mut self) -> Result<(u64, u64)> {
         self.face.mem_info().await
     }
 }
 
-impl Engine<GpuClient> {
+impl EngineBuilder<GpuClient> {
     /// 常规构造:按 cfg 绑定 GPU(ordinal)
     pub fn new(cfg: EngineConfig) -> Result<Self> {
         let face = spawn_gpu_face(&cfg)?;
@@ -1217,7 +1217,7 @@ fn spawn_gpu_face(cfg: &EngineConfig) -> Result<GpuClient> {
     .map_err(|e| ModelError::Msg(format!("engine: gpu 绑定失败 {e:?}")))
 }
 
-impl<D: DeviceClient + 'static> Engine<D> {
+impl<D: DeviceClient + 'static> EngineBuilder<D> {
     /// 注入 face(CPU 测试/自定义后端;唯一构造机制,`new` 是其 GPU 特化)。
     ///
     /// **账本在这里造**(boot 唯一入口):装载/捕获期的分配也要进账 ⇒
@@ -1323,9 +1323,9 @@ impl<D: DeviceClient + 'static> Engine<D> {
     // A3 同步隔离:引擎单线程模型(每卡一线程);Arc 仅作共享句柄,
     // 不跨线程发送 —— clippy 的 Send+Sync 建议不适用。
     #[allow(clippy::arc_with_non_send_sync)]
-    pub async fn run(self, loaded: LoadedModel) -> Result<RunningEngine<DeviceHandle<D>>> {
+    pub async fn run(self, loaded: LoadedModel) -> Result<Engine<DeviceHandle<D>>> {
         let t_run = std::time::Instant::now();
-        let Engine {
+        let EngineBuilder {
             face,
             ledger,
             ledger_cell: _,
@@ -1346,7 +1346,7 @@ impl<D: DeviceClient + 'static> Engine<D> {
         // 生效(其它档 = 后端 no-op)。
         // 失败 = 整机装配失败；已捕获的图族先显式关闭（F-05），不让 Drop 静默收。
         if let Err(e) = engine.prewarm_pinned_staging().await {
-            engine.close_graphs_on_boot_failure().await;
+            engine.device.close_graphs_on_boot_failure().await;
             return Err(e);
         }
         Ok(engine)
@@ -1388,8 +1388,8 @@ impl<D: DeviceClient + 'static> Engine<D> {
     }
 }
 
-/// **进执行态**(RunningEngine 组装):host 侧账本单一,设备束 = rank0(+可选
-/// peer rank1);单卡 `Engine::run` 与双 rank `TpEngine::run` 共用。
+/// **进执行态**(Engine 组装):host 侧账本单一,设备束 = rank0(+可选
+/// peer rank1);单卡 `EngineBuilder::run` 与双 rank `TpEngine::run` 共用。
 pub(crate) fn into_running<D: DeviceClient>(
     cfg: EngineConfig,
     tokenizer: owl_models::tokenizer::Tokenizer,
@@ -1398,7 +1398,7 @@ pub(crate) fn into_running<D: DeviceClient>(
     peer: Option<RankDev<D>>,
     ledger: owl_store::SharedLedger,
     weights_bytes: u64,
-) -> Result<RunningEngine<D>> {
+) -> Result<Engine<D>> {
     // **store 装配(host 半;S3b §23.3)** —— 预算/策略/层布局/快照腿:
     // 单卡与 TP 都**只做一份**(host 账单一)。
     let graph_slab_bytes = dev
@@ -1436,8 +1436,8 @@ pub(crate) fn into_running<D: DeviceClient>(
                 mtp_block_bytes: dev.pool.mtp_block_bytes(),
                 paged: dev.pool.geom.paged,
                 prefix_cache: cfg.knobs.prefix_cache,
-                mtp: dev.spec_rt.mode == SpecMode::Mtp,
-                mtp_ring: dev.spec_rt.mtp_ring.is_some(),
+                mtp: dev.spec_rt.mode() == SpecMode::Mtp,
+                mtp_ring: dev.spec_rt.mtp_ring().is_some(),
                 // 宿主层预算(REQ C4:默认关;0 = 关层)—— 与预算入参**同源**
                 // (腿不得超总账;`Rel::open` 交叉校验)
                 host_bytes,
@@ -1879,7 +1879,6 @@ pub(crate) fn into_running<D: DeviceClient>(
         cfg.knobs.snap_session_device_cap
     );
 
-    let disk = crate::mem::disk_runtime::PendingUnlinks::new();
     let boot = crate::running::BootCtx {
         probes: cfg.knobs.probes,
         tok: tokenizer,
@@ -1889,23 +1888,12 @@ pub(crate) fn into_running<D: DeviceClient>(
     };
     // 草稿 ring 标签账：行数 = GDN 行容量（与 `gdn.gdn_slots` 同源）
     let gdn_rows = dev.pool.geom.gdn_slots;
-    Ok(RunningEngine {
+    Ok(Engine {
         boot,
-        img_evict: crate::running::ImgEvictLedger::default(),
-        turns: crate::turn::TurnLedger::new(),
-        draft_ring: crate::running::DraftRingLedger::new(gdn_rows),
-        bank,
-        sel: crate::select::SelectRuntime::default(),
-        hk: crate::housekeeping::Housekeeping::default(),
-        dev,
-        peer,
-        pending_out: None,
-        bt_owner: None,
-        disk,
-        vlm_cache: [
-            crate::vlm::VlmMergedCache::default(),
-            crate::vlm::VlmMergedCache::default(),
-        ],
+        ingress: crate::running::Ingress::new(),
+        memory: crate::running::Memory::new(bank, crate::draft_ring::DraftRuntime::new(gdn_rows)),
+        device: crate::running::DeviceSet::new(dev, peer),
+        telemetry: crate::running::Telemetry::new(),
     })
 }
 
@@ -1933,15 +1921,16 @@ fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize 
 }
 
 /// **rank 束**(S4 ⑤-K2/K3):一个 rank 的**全部**状态 —— 模型件 + 执行环境 +
-/// 运行态 + 状态池 + 图族。`Engine::run`(单卡)与 `TpEngine`(双 rank)
+/// 运行态 + 状态池 + 图族。`EngineBuilder::run`(单卡)与 `TpEngine`(双 rank)
 /// 共用同一装配(`boot_rank`)与同一执行码(设备侧体 = 本类型的方法)。
 ///
 /// # 结构(2026-10-21 S4:装载期事实 / 运行态两分)
 ///
 /// 一个 rank 的状态其实有**两种寿命**:
 /// - `RankBoot`:装载期定型,之后**只读**(权重/rope/几何/环境/tp/视觉塔);
-/// - 运行态:池([`StatePool`])/ 图族([`GraphFleet`])/ spec 域([`SpecRuntime`]),
-///   它们会分配、捕获、回放、换页 —— 只有这三件需要 `&mut`。
+/// - 运行态:池([`StatePool`])/ 图族([`GraphFleet`])/ spec 域([`SpecRuntime`])
+///   + 草稿覆盖账([`crate::draft_ring::DraftCover`])/ DFlash2 延迟队列,
+///   它们会分配、捕获、回放、换页 —— 只有这些需要 `&mut`。
 ///
 /// 分开之后,"谁能改什么" 在签名上就看得见:设备侧方法拿 `&self` 只能读权重/环境,
 /// 要动设备资源必须显式 `&mut` 那三件。
@@ -1970,16 +1959,8 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) pending_dflash: Vec<PendingDflash>,
     /// 挂起队列的 token 数（cap = 4096，避免长冷 prefill 把 tap 根块攒爆）
     pub(crate) pending_dflash_tokens: usize,
-    /// **草稿 ring 的连续覆盖区间 `[lo, upto)`**（2026-11-27 §10.18；纯 host）。
-    ///
-    /// 本 turn 的草稿 KV 写**连续**覆盖到的区间：清零档首个写可能从
-    /// `base = cached` 起（`[0, cached)` 是零 ⇒ 那里没有信息）⇒ `lo = base`；
-    /// 后一个写若与前段相邻则扩区间，**跳开的写不扩**（降级档 8 步一跳 ⇒ 洞
-    /// 里的行是别的 turn 的残留，不许算"已覆盖"）。
-    /// **单一来源 = rank0**（`RunningEngine.dev`；peer 那份只跟着写、不读）。
-    /// 生命周期由 `execute_begin` 每个 turn **无条件重置**保证。
-    pub(crate) draft_ring_lo: usize,
-    pub(crate) draft_ring_upto: usize,
+    /// **草稿 ring 连续覆盖区间**（turn 域；prefill/encode 热路径逐写推进）。
+    pub(crate) draft_cover: crate::draft_ring::DraftCover,
 }
 
 /// 一条待编码的 DFlash2 tap 根块（只存根 + 重建视图所需的标量）。
@@ -2029,7 +2010,7 @@ impl<D: DeviceClient> RankDev<D> {
         self.phase
     }
 
-    /// 推进相位游标(不碰图族 —— 图族相位由引擎 [`crate::RunningEngine`]
+    /// 推进相位游标(不碰图族 —— 图族相位由引擎 [`crate::Engine`]
     /// 同步推进;两处语义不同,不能隐式联动)。
     pub(crate) fn set_phase(&mut self, p: owl_models::env::EvalPhase) {
         self.phase = p;
@@ -3247,8 +3228,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         spec_rt: spec,
         pending_dflash: Vec::new(),
         pending_dflash_tokens: 0,
-        draft_ring_lo: usize::MAX,
-        draft_ring_upto: 0,
+        draft_cover: crate::draft_ring::DraftCover::default(),
         pool,
         graphs,
     })

@@ -21,7 +21,7 @@
 
 use std::path::PathBuf;
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, TpEngine};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 
 fn dir_of() -> PathBuf {
     std::env::var("OWL_0_8B_DIR")
@@ -78,14 +78,15 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
     // H1 不再靠全局计数器:free 打空/双 free/跨 rank **在 DeviceHandle 与
     // GpuServer 两侧都是硬错误** ⇒ 只要 turn 能跑完(下面的 pump 不失败),
     // 就说明这一类没有发生。
-    let mut e0 = Engine::new(cfg_of(oa)).expect("engine(r0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa)).expect("engine(r0)");
     let m0 = e0
         .loader()
         .slice(0, 2)
         .load_qwen35_0_8b(&dir)
         .await
         .expect("rank0 装载");
-    let mut e1 = Engine::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(r1)");
+    let mut e1 =
+        EngineBuilder::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(r1)");
     let m1 = e1
         .loader()
         .slice(1, 2)
@@ -120,13 +121,14 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
             }
         }
         // H1:账本拒收必须为 0(hook_fail = 跨 rank 归还 / 双 free / 幽灵)
-        let hf = r.store_report().events.hook_fail;
+        let hf = r.memory.store_report().events.hook_fail;
         assert_eq!(
             hf, 0,
             "H1 破:账本 hook_fail = {hf}(跨 rank / 双 free / 幽灵都会记在这)"
         );
         // H2:收尾之后**任何** turn 归属都不应再有在借(兜底释放已逐 rank 结清)
         let left = r
+            .memory
             .store_report()
             .events
             .open_lifecycle
@@ -157,9 +159,9 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
 /// 只比合计会让"rank0 少、rank1 多"的偏差互相抵消 ⇒ 但也正好能抓
 /// §79 那类"整块跑到账外"的泄漏(总量对不上就是不对)。
 async fn dev_and_ledger<D: owl_iface::contract::DeviceClient>(
-    r: &mut owl_engine::RunningEngine<D>,
+    r: &mut owl_engine::Engine<D>,
 ) -> (usize, usize) {
-    let probe = r.block_ledger_probe().await;
+    let probe = r.device.block_ledger_probe().await;
     let mut dev = 0usize;
     for (rank, got) in &probe {
         match got {
@@ -168,6 +170,7 @@ async fn dev_and_ledger<D: owl_iface::contract::DeviceClient>(
         }
     }
     let led: usize = r
+        .memory
         .store_report()
         .events
         .ids

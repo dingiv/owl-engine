@@ -34,7 +34,7 @@
 
 use std::path::{Path, PathBuf};
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, RunningEngine, TpEngine};
+use owl_engine::{Engine, EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 use owl_iface::contract::ModelError;
 
 /// 目标 prompt(所有 arm 逐字相同)与干扰 prompt(只改队列形状)
@@ -98,16 +98,17 @@ struct Arm {
 
 /// 提交一个 turn 并驱动到完结;返回生成段 + 命中量诊断。
 async fn run_turn(
-    r: &mut RunningEngine<owl_engine::GpuFace>,
+    r: &mut Engine<owl_engine::GpuFace>,
     sid: u64,
     prompt: &str,
     max_new: usize,
 ) -> Result<Arm, ModelError> {
     let (sid, turn) = r.submit_session_ex(Some(sid), prompt, max_new, true)?;
     let prompt_len = r
+        .ingress
         .turn_prompt_len(turn)
         .ok_or_else(|| ModelError::Msg(format!("turn {turn} 提交后取不到 prompt 长度")))?;
-    let cached_submit = r.turn_cached_len(turn).unwrap_or(0);
+    let cached_submit = r.ingress.turn_cached_len(turn).unwrap_or(0);
     let mut text = String::new();
     let mut cached_active = None;
     loop {
@@ -125,10 +126,11 @@ async fn run_turn(
         }
         // 活跃期内读起始命中量(调度期决策,含跨会话复用;turn 终了即焚)
         if cached_active.is_none() {
-            cached_active = r.active_cached_len(turn);
+            cached_active = r.ingress.active_cached_len(turn);
         }
     }
     let toks = r
+        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 账不在")))?;
     if toks.len() < prompt_len + max_new {
@@ -160,16 +162,17 @@ async fn assemble(
     chunk: usize,
     prefix_cache: bool,
 ) -> TpEngine<owl_cuda::GpuClient> {
-    let mut e0 = Engine::new(cfg_of(oa, chunk, prefix_cache)).expect("engine(rank0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa, chunk, prefix_cache)).expect("engine(rank0)");
     let l0 = e0
         .loader()
         .slice(0, 2)
         .load_qwen35_0_8b(dir)
         .await
         .expect("rank0 分片装载");
-    // rank1 账本/设备序装载前从 rank0 接过(TP 合流纪律;见 `Engine::new_with_ledger`)
-    let mut e1 = Engine::new_with_ledger(cfg_of(ob, chunk, prefix_cache), e0.ledger_cell(), 1)
-        .expect("engine(rank1)");
+    // rank1 账本/设备序装载前从 rank0 接过(TP 合流纪律;见 `EngineBuilder::new_with_ledger`)
+    let mut e1 =
+        EngineBuilder::new_with_ledger(cfg_of(ob, chunk, prefix_cache), e0.ledger_cell(), 1)
+            .expect("engine(rank1)");
     let l1 = e1
         .loader()
         .slice(1, 2)
@@ -256,7 +259,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
         eprintln!("[g8a] ══ 装配档 {label}(prefill_chunk = {chunk};前缀缓存 = {pc})══");
         let tp = assemble(oa, ob, &dir, chunk, pc).await;
         let mut r = tp.run().expect("TP2 进执行态");
-        assert!(r.has_peer(), "TP2 执行态必须带 peer 束");
+        assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
 
         let mut arms: Vec<Arm> = Vec::new();
         // ① 基线:单请求冷启动(sid = 1)

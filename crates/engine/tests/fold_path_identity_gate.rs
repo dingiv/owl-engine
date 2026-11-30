@@ -12,7 +12,7 @@
 //! OWL_TEST_DEVICE=41:00.0 \
 //!   cargo test -p owl-engine --test fold_path_identity_gate -- --nocapture
 //! ```
-use owl_engine::{Engine, EngineConfig, EngineKnobs, RunningEngine, TurnEvent};
+use owl_engine::{Engine, EngineBuilder, EngineConfig, EngineKnobs, TurnEvent};
 
 const MAX_SEQ: usize = 1024;
 const MAX_NEW: usize = 48;
@@ -25,7 +25,7 @@ fn resource(name: &str) -> Option<String> {
     owl_shared::testkit::resource(name)
 }
 
-async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
+async fn boot(dir: &str, ddir: &str) -> Engine<owl_engine::GpuFace> {
     let mut knobs = EngineKnobs {
         sampler_enabled: false, // greedy：恒等门口径
         raw_completion: true,
@@ -38,7 +38,7 @@ async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
     knobs.draft.dflash2_dir = Some(ddir.to_string());
     knobs.snap_device_slots = 1;
     knobs.pool_tokens = Some(2048);
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: gpu_ordinal().expect("OWL_TEST_DEVICE"),
         max_context_length_tokens: MAX_SEQ,
         prefill_chunk: 32,
@@ -58,11 +58,11 @@ async fn boot(dir: &str, ddir: &str) -> RunningEngine<owl_engine::GpuFace> {
     engine.run(loaded).await.expect("27B 装配")
 }
 
-async fn drive(r: &mut RunningEngine<owl_engine::GpuFace>, sid: u64, prompt: &str) -> Vec<u32> {
+async fn drive(r: &mut Engine<owl_engine::GpuFace>, sid: u64, prompt: &str) -> Vec<u32> {
     let (sid, turn) = r
         .submit_session_ex(Some(sid), prompt, MAX_NEW, true)
         .expect("submit");
-    let plen = r.turn_prompt_len(turn).expect("prompt len");
+    let plen = r.ingress.turn_prompt_len(turn).expect("prompt len");
     loop {
         match r.pump().await.expect("pump") {
             TurnEvent::Completed { turn: t, .. } if t == turn => break,
@@ -70,14 +70,14 @@ async fn drive(r: &mut RunningEngine<owl_engine::GpuFace>, sid: u64, prompt: &st
             _ => {}
         }
     }
-    let toks = r.session_token_ids(sid).expect("session 账");
+    let toks = r.memory.session_token_ids(sid).expect("session 账");
     toks[plen..].to_vec()
 }
 
 /// **两路并发**（max_batch=2 档）：同时 submit、一起 pump。
 /// 返回 (p1 的生成, p2 的生成)。批 spec 是否真的合批由运行期开关决定。
 async fn drive_pair(
-    r: &mut RunningEngine<owl_engine::GpuFace>,
+    r: &mut Engine<owl_engine::GpuFace>,
     sid_base: u64,
     p1: &str,
     p2: &str,
@@ -88,8 +88,8 @@ async fn drive_pair(
     let (s2, t2) = r
         .submit_session_ex(Some(sid_base + 1), p2, MAX_NEW, true)
         .expect("submit 2");
-    let l1 = r.turn_prompt_len(t1).expect("len1");
-    let l2 = r.turn_prompt_len(t2).expect("len2");
+    let l1 = r.ingress.turn_prompt_len(t1).expect("len1");
+    let l2 = r.ingress.turn_prompt_len(t2).expect("len2");
     let (mut d1, mut d2) = (false, false);
     while !(d1 && d2) {
         match r.pump().await.expect("pump") {
@@ -100,8 +100,8 @@ async fn drive_pair(
             _ => {}
         }
     }
-    let a = r.session_token_ids(s1).expect("账1")[l1..].to_vec();
-    let b = r.session_token_ids(s2).expect("账2")[l2..].to_vec();
+    let a = r.memory.session_token_ids(s1).expect("账1")[l1..].to_vec();
+    let b = r.memory.session_token_ids(s2).expect("账2")[l2..].to_vec();
     (a, b)
 }
 
@@ -135,7 +135,7 @@ fn fold_graph_matches_eager_fold() {
         //   C: 合批   + fold 图      D: 合批   + eager
         // 两路并发提交（max_batch=2），每臂 2 prompt × 48 tok。
         let mut r = boot(&dir, &ddir).await;
-        let has_batch = r.batch_spec_available();
+        let has_batch = r.device.batch_spec_available();
 
         fn batch_rounds() -> u64 {
             owl_shared::metrics::collect_metrics(
@@ -147,14 +147,14 @@ fn fold_graph_matches_eager_fold() {
         }
 
         async fn arm(
-            r: &mut RunningEngine<owl_engine::GpuFace>,
+            r: &mut Engine<owl_engine::GpuFace>,
             base: u64,
             prompts: &[&str; 2],
             batch: bool,
             eager: bool,
         ) -> (Vec<u32>, Vec<u32>) {
-            r.set_batch_spec_enabled(batch);
-            r.set_force_eager_fold(eager);
+            r.device.set_batch_spec_enabled(batch);
+            r.device.set_force_eager_fold(eager);
             drive_pair(r, base, prompts[0], prompts[1]).await
         }
 

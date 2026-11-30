@@ -6,7 +6,7 @@
 //!
 //! 线程模型（与 `owl-cuda` 的 device server 同形）：
 //! - 本模块的 `run` **独占一条 OS 线程**（`service::EngineService::boot` 里 spawn）；
-//! - `RunningEngine` 非 Send（设备/图/池全部线程亲和）⇒ 只能在这一条线程里
+//! - `Engine` 非 Send（设备/图/池全部线程亲和）⇒ 只能在这一条线程里
 //!   构造、泵、销毁；
 //! - 外界只见 [`super::EngineClient`]（mpsc + 事实单元，全 Send）。
 //!
@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 
 use super::diag::{self, BatchStatsSnapshot, CapacityFacts, DiagSnapshot, FactsCell, QueueFacts};
 use super::{Request, ServiceExit, StreamEvent};
-use crate::RunningEngine;
+use crate::Engine;
 use crate::TurnEvent;
 
 /// 事件投递结果。
@@ -72,9 +72,9 @@ fn deliver(sink: &mpsc::Sender<StreamEvent>, ev: StreamEvent) -> Delivery {
     }
 }
 
-/// 引擎线程主循环（独占线程内持 `&mut RunningEngine`；随停服信号/通道关闭退出）。
+/// 引擎线程主循环（独占线程内持 `&mut Engine`；随停服信号/通道关闭退出）。
 pub async fn run<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     mut rx: mpsc::Receiver<Request>,
     perf_dump: Option<std::path::PathBuf>,
     facts: Arc<FactsCell>,
@@ -138,7 +138,7 @@ pub async fn run<D: DeviceClient>(
                 return ServiceExit::Normal;
             }
             // ② "还有人要吗"状态检查（步边界）：接收方关闭 ⇒ 下一拍之前弃置
-            if let Some(t) = running.active_turn_id() {
+            if let Some(t) = running.ingress.active_turn_id() {
                 if sinks.get(&t).is_some_and(|s| s.is_closed()) {
                     owl_shared::log_info!(
                         "executor",
@@ -156,9 +156,9 @@ pub async fn run<D: DeviceClient>(
             // （客户端只会看到 HTTP 超时，而引擎日志能归因到 turn/token 数）。
             ttft_gate(running, &mut sinks).await;
             // AGT-12：turn 已定相 ⇒ 补发真值 `cached_tokens`
-            if let Some(t) = running.active_turn_id() {
+            if let Some(t) = running.ingress.active_turn_id() {
                 if !cache_reported.contains(&t) {
-                    if let Some(cached) = running.active_cached_len(t) {
+                    if let Some(cached) = running.ingress.active_cached_len(t) {
                         pending_cache.insert(t, cached);
                     }
                 }
@@ -176,7 +176,7 @@ pub async fn run<D: DeviceClient>(
                 Ok(TurnEvent::Idle) => {
                     // `admission_on_full = Queue` 时，队首在等池腾位；重判与超时
                     // 都发生在 `pump` 里 ⇒ 不能在这里断流去等新请求。小幅 sleep 防空转。
-                    if running.admission_pending().is_some() {
+                    if running.ingress.admission_pending().is_some() {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         continue;
                     }
@@ -281,7 +281,7 @@ fn event_turn(ev: &TurnEvent) -> Option<u64> {
 
 /// 弃置活跃 turn（`session` 仅作日志标识；0 = 未知/错误路径）+ 广播终态。
 async fn abandon_turn<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>,
     why: &str,
 ) {
@@ -316,7 +316,7 @@ async fn abandon_turn<D: DeviceClient>(
 /// 与客户端 cancel 同一条清理路径（发布已写入前缀 + 中断补拍快照），
 /// 终态文案归因为 `TTFT 超时`（服务面把它翻成 5xx/断流，前端能立刻重试）。
 async fn ttft_gate<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>,
 ) {
     use owl_shared::config::TtftOnExpire;
@@ -325,7 +325,7 @@ async fn ttft_gate<D: DeviceClient>(
     if action == TtftOnExpire::Ignore {
         return;
     }
-    for e in running.ttft_expired(crate::running::now_ms()) {
+    for e in running.ingress.ttft_expired(crate::running::now_ms()) {
         match action {
             TtftOnExpire::Ignore => {}
             TtftOnExpire::Warn => {
@@ -343,7 +343,7 @@ async fn ttft_gate<D: DeviceClient>(
                     e.cached_tokens,
                     e.new_tokens
                 );
-                let _ = running.mark_ttft_warned(e.turn);
+                let _ = running.ingress.mark_ttft_warned(e.turn);
             }
             TtftOnExpire::Stop => {
                 owl_shared::log_warn!(
@@ -370,7 +370,7 @@ async fn ttft_gate<D: DeviceClient>(
 
 /// 客户端主动 abort：[`Request::Cancel`] ⇒ **只弃该会话/该 turn**。
 async fn cancel_turn<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>,
     session: u64,
     turn: Option<u64>,
@@ -381,7 +381,7 @@ async fn cancel_turn<D: DeviceClient>(
         // 排队 N 条"（P4 起），所以**优先挑接收方已关的那一条**；都不关（正常
         // 的会话级取消）才按老口径取活跃/最早排队。
         None => {
-            let candidates = running.session_turns(session);
+            let candidates = running.ingress.session_turns(session);
             let pick = candidates
                 .iter()
                 .copied()
@@ -416,7 +416,7 @@ async fn cancel_turn<D: DeviceClient>(
 
 /// 单条请求处置：Cancel = 弃置；Tokenize/Diag/BatchStats = 旁路；Chat = accept。
 async fn handle_req<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>,
     req: Request,
 ) {
@@ -439,11 +439,11 @@ async fn handle_req<D: DeviceClient>(
         }
         Request::BatchStats { reply } => {
             let snap = BatchStatsSnapshot {
-                max_batch: running.max_batch(),
-                batch_steps: running.batch_steps(),
-                has_batch_graph: running.has_batch_graph(),
-                queue_len: running.queue_len(),
-                active: running.active_len(),
+                max_batch: running.boot.cfg.knobs.max_batch,
+                batch_steps: running.telemetry.batch_steps(),
+                has_batch_graph: running.device.has_batch_graph(),
+                queue_len: running.ingress.queue_len(),
+                active: running.ingress.active_len(),
             };
             if reply.send(snap).is_err() {
                 owl_shared::log_debug!("executor", "batch stats 应答投递失败(请求方已断开)");
@@ -461,7 +461,7 @@ async fn handle_req<D: DeviceClient>(
 
 /// 登记并提交（预算越界/空 prompt 在 submit 边界落地为 Rejected）
 async fn accept<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>,
     req: Request,
 ) {
@@ -481,8 +481,8 @@ async fn accept<D: DeviceClient>(
         Ok((sid, tid)) => {
             // usage 真账：prompt token 数 = 队列/活跃 turn 的 prompt_ids 长度
             // （末块 prefill 不发 Prefill 事件，submit 后即刻取，单源）
-            let pt = running.turn_prompt_len(tid).unwrap_or(0);
-            let cached = running.turn_cached_len(tid).unwrap_or(0);
+            let pt = running.ingress.turn_prompt_len(tid).unwrap_or(0);
+            let cached = running.ingress.turn_cached_len(tid).unwrap_or(0);
             sinks.insert(tid, sink.clone());
             let _ = deliver(
                 &sink,
@@ -491,7 +491,7 @@ async fn accept<D: DeviceClient>(
                     turn: tid,
                     prompt_tokens: pt,
                     cached_tokens: cached,
-                    max_new: running.turn_max_new(tid).unwrap_or(0),
+                    max_new: running.ingress.turn_max_new(tid).unwrap_or(0),
                 },
             );
         }

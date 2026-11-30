@@ -11,10 +11,10 @@
 //! 会话连续 / 4k 长 ctx / W4A16 / 27B AWQ / 多会话隔离 / 前缀缓存命中 /
 //! S0 调度决策面。
 
-use crate::engine::{Engine, EngineConfig, EngineKnobs};
+use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
 #[cfg(test)] // 仅单元档的 decode 差分用例消费;e2e 档不编该函数
 use crate::exec::decode_delta;
-use crate::running::RunningEngine;
+use crate::running::Engine;
 use crate::scheduler::{SchedulerOutput, StepAction};
 use crate::spec_runtime::DraftHead as _;
 use crate::turn::TurnEvent;
@@ -149,7 +149,7 @@ fn gpu_ordinal() -> Option<usize> {
 #[cfg(test)] // dev-dep(owl-macros)门控:单元档专用
 #[owl_test]
 async fn cpu_construct_and_load(cfg: &OwlConfig) {
-    let mut engine = Engine::on(
+    let mut engine = EngineBuilder::on(
         EngineConfig {
             device_ordinal: 0, // CPU face 不看卡位(卡位改由 [parallel] device 表达)
             max_context_length_tokens: cfg.runtime.max_context_length,
@@ -175,7 +175,7 @@ async fn cpu_construct_and_load(cfg: &OwlConfig) {
 #[cfg(test)] // 只被单元档用例消费(e2e 档不编)
 async fn mock_snap_engine(
     snap_device_slots: usize,
-) -> RunningEngine<owl_iface::handle::DeviceHandle<owl_cpu::CpuFace>> {
+) -> Engine<owl_iface::handle::DeviceHandle<owl_cpu::CpuFace>> {
     let mut knobs = EngineKnobs {
         sampler_enabled: false,
         ..Default::default()
@@ -196,7 +196,7 @@ async fn mock_snap_engine(
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -237,7 +237,7 @@ async fn multi_active_decode_uses_selected_turn_gdn_row() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -261,8 +261,9 @@ async fn multi_active_decode_uses_selected_turn_gdn_row() {
     // prefill 最坏 ≈ 2×(2+1) = 6 拍；40 拍留足余量。
     for _ in 0..40 {
         running.pump().await.expect("pump");
-        let ready = running.active_len() == 2
+        let ready = running.ingress.active_len() == 2
             && running
+                .ingress
                 .turns
                 .active
                 .iter()
@@ -271,31 +272,40 @@ async fn multi_active_decode_uses_selected_turn_gdn_row() {
             break;
         }
     }
-    assert_eq!(running.active_len(), 2, "两 turn 应都入活跃");
+    assert_eq!(running.ingress.active_len(), 2, "两 turn 应都入活跃");
     // `fed` 是 **KV 推进指针**（prefill chunk 与 decode 每步都 +1），不是
     // "prefill 进度" ⇒ prefill 完的判据是 `fed ≥ prompt 长`（解码中的 turn
     // 会继续领先）。旧断言用 `==` 只在"prefill 独占"时代成立。
-    assert!(running.turns.active[0].fed >= running.turns.active[0].prompt_ids.len());
-    assert!(running.turns.active[1].fed >= running.turns.active[1].prompt_ids.len());
+    assert!(
+        running.ingress.turns.active[0].fed >= running.ingress.turns.active[0].prompt_ids.len()
+    );
+    assert!(
+        running.ingress.turns.active[1].fed >= running.ingress.turns.active[1].prompt_ids.len()
+    );
 
     // 轮转选中第二个 turn。**只抬 depth 到 1 用于本次 `schedule`**：让调度
     // 绕开批 decode 门（批门要求 depth==0）；不执行本步，故不需要 spec 缓冲。
     // 相位游标在 `PhaseSched` 内部（`turns.rr` 已删），其位置取决于前面的
     // prefill 拍 ⇒ 不假设"第几拍选中谁"：连拍几次，要求**每一拍**的
     // `gdn_slot` 都等于本拍执行者的行，且至少轮到过一次第二个 turn。
-    running.dev.spec_rt.depth = 1;
+    running.device.dev.spec_rt.set_depth(1);
     let mut picked_second = false;
     for _ in 0..4 {
         let out = running.schedule().await.expect("schedule");
-        let executing = running.turns.executing.expect("单 turn 路必须有执行者");
+        let executing = running
+            .ingress
+            .turns
+            .executing
+            .expect("单 turn 路必须有执行者");
         let idx = running
+            .ingress
             .turns
             .active
             .iter()
             .position(|a| a.id == executing)
             .expect("executing 必须在册");
-        let want = running.turns.active[idx].gdn_slot;
-        let other = running.turns.active[1 - idx].gdn_slot;
+        let want = running.ingress.turns.active[idx].gdn_slot;
+        let other = running.ingress.turns.active[1 - idx].gdn_slot;
         match out {
             SchedulerOutput::Step {
                 action: StepAction::Decode { gdn_slot, .. },
@@ -332,7 +342,7 @@ async fn keyless_repeat_hits_cached_prefix() {
         ..Default::default()
     };
     let mut running = mock_engine_with(knobs).await;
-    let page = running.dev.pool.geom.page.max(1);
+    let page = running.device.dev.pool.geom.page.max(1);
 
     // 跨一页的历史（mock 档 max_context_length=256，别撑爆）
     let mut p1 = String::new();
@@ -360,7 +370,7 @@ async fn keyless_repeat_hits_cached_prefix() {
         .expect("submit 重发");
     assert_eq!(s2, sid, "无键请求必须按内容认出同一条会话");
     running.pump().await.expect("pump 起 t2");
-    let cached = running.active_cached_len(t2).unwrap_or(0);
+    let cached = running.ingress.active_cached_len(t2).unwrap_or(0);
     assert!(
         cached > 0,
         "同 prompt 重发必须命中内容树（cached_start = {cached}）"
@@ -387,7 +397,7 @@ async fn keyless_continuation_matches_session_by_prefix() {
         ..Default::default()
     };
     let mut running = mock_engine_with(knobs).await;
-    let page = running.dev.pool.geom.page.max(1);
+    let page = running.device.dev.pool.geom.page.max(1);
 
     let mut p1 = String::new();
     let mut ids1 = Vec::new();
@@ -396,9 +406,10 @@ async fn keyless_continuation_matches_session_by_prefix() {
         ids1 = running.boot.tok.encode(&p1);
     }
     let sid = {
-        let id = running.bank.get_or_create(None).expect("建会话");
+        let id = running.memory.bank.get_or_create(None).expect("建会话");
         let pos: Vec<[i32; 3]> = (0..ids1.len() as i32).map(|i| [i, i, i]).collect();
         running
+            .memory
             .bank
             .commit_turn_ledger(
                 id,
@@ -480,19 +491,25 @@ async fn pressure_evicts_cold_sessions_whole() {
             }
         }
     }
-    assert_eq!(running.bank.sessions_len(), 3, "三条会话都在表里");
-    let total = running.bank.slots_total();
-    let free_before = running.bank.slots_free();
+    assert_eq!(running.memory.bank.sessions_len(), 3, "三条会话都在表里");
+    let total = running.memory.bank.slots_total();
+    let free_before = running.memory.bank.slots_free();
 
-    let (n, pages) = running.evict_cold_sessions(total);
+    let (n, pages) =
+        running
+            .memory
+            .evict_cold_sessions(&mut running.device, &running.ingress, total);
     assert_eq!(n, 3, "空闲会话应逐个被淘汰（最冷优先）");
-    assert!(running.bank.sessions_is_empty(), "淘汰后会话表应清空");
+    assert!(
+        running.memory.bank.sessions_is_empty(),
+        "淘汰后会话表应清空"
+    );
     assert!(
         pages > 0,
         "整会话淘汰必须真还页：{free_before} → {}（共 {total}）",
-        running.bank.slots_free()
+        running.memory.bank.slots_free()
     );
-    assert_eq!(running.bank.slots_free(), total, "目标 = 全自由");
+    assert_eq!(running.memory.bank.slots_free(), total, "目标 = 全自由");
 }
 
 /// **无链尾的非空会话不得被准入/压力路径关掉**（2026-11-28 ABA 242K 现场）。
@@ -524,16 +541,29 @@ async fn pressure_does_not_close_nonempty_session_without_tail() {
             _ => {}
         }
     }
-    let toks = running.bank.session_opt(sid).expect("会话账").tokens.len();
+    let toks = running
+        .memory
+        .bank
+        .session_opt(sid)
+        .expect("会话账")
+        .tokens
+        .len();
     assert!(toks > 0 && toks < 32, "本门要求非空且不足一页,实际 {toks}");
-    let total = running.bank.slots_total();
-    let (n, pages) = running.evict_cold_sessions(total);
+    let total = running.memory.bank.slots_total();
+    let (n, pages) =
+        running
+            .memory
+            .evict_cold_sessions(&mut running.device, &running.ingress, total);
     assert_eq!((n, pages), (0, 0), "无设备尾可腾,不得假报淘汰");
     assert!(
-        running.bank.session_opt(sid).is_some(),
+        running.memory.bank.session_opt(sid).is_some(),
         "非空会话必须保留(失败准入不得清账)"
     );
-    assert_eq!(running.session_len(sid), Some(toks), "tokens 不得被清");
+    assert_eq!(
+        running.memory.session_len(sid),
+        Some(toks),
+        "tokens 不得被清"
+    );
 }
 
 /// **KV 过期 = session LRU + 链尾删**（2026-11-27 用户裁决）。
@@ -572,6 +602,7 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
     }
     // 用会话已落账的 token 原文，避免 chat_wrap/生成尾巴造成测试侧口径差。
     let toks = running
+        .memory
         .bank
         .session_opt(sid)
         .expect("会话账")
@@ -580,23 +611,27 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
     let full_blocks = toks.len() / 32;
     assert!(full_blocks >= 4, "prompt 至少 4 整块，实际 {full_blocks}");
 
-    let free = running.bank.slots_free();
-    let (n, pages) = running.evict_cold_sessions(free + 2);
+    let free = running.memory.bank.slots_free();
+    let (n, pages) =
+        running
+            .memory
+            .evict_cold_sessions(&mut running.device, &running.ingress, free + 2);
     assert_eq!(n, 1, "应只动一个 LRU 会话");
     assert!(pages >= 2, "应至少腾出 2 页，实际 {pages}");
     assert!(
-        running.bank.session_opt(sid).is_some(),
+        running.memory.bank.session_opt(sid).is_some(),
         "只删尾部时会话账必须保留"
     );
     let keep_blocks = full_blocks - 2;
     let keep_tokens = keep_blocks * 32;
     assert_eq!(
-        running.session_len(sid),
+        running.memory.session_len(sid),
         Some(keep_tokens),
         "会话 tokens 必须截到剩余前缀"
     );
 
     let (hit, _) = running
+        .memory
         .bank
         .match_prefix(&toks[..keep_tokens])
         .expect("前缀命中查询");
@@ -604,7 +639,11 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
         hit.matched_blocks, keep_blocks,
         "删尾后剩余前缀必须仍可整块命中"
     );
-    let (hit_full, _) = running.bank.match_prefix(&toks).expect("全前缀命中查询");
+    let (hit_full, _) = running
+        .memory
+        .bank
+        .match_prefix(&toks)
+        .expect("全前缀命中查询");
     assert_eq!(
         hit_full.matched_blocks, keep_blocks,
         "全前缀只能命中剩余前缀，尾部已删"
@@ -650,7 +689,7 @@ async fn admission_evicts_cold_sessions_instead_of_rejecting_single_request() {
             }
         }
     }
-    assert_eq!(running.bank.sessions_len(), 3);
+    assert_eq!(running.memory.bank.sessions_len(), 3);
 
     let mut p = "99 ".to_string();
     while running.boot.tok.encode(&p).len() < 180 {
@@ -713,18 +752,25 @@ async fn admission_cold_eviction_targets_full_budget_not_floor() {
         }
     }
 
-    let free = running.bank.slots_free();
-    let total = running.bank.slots_total();
+    let free = running.memory.bank.slots_free();
+    let total = running.memory.bank.slots_total();
     assert!(free > 1, "前置：地板 1 页应已放得下，free={free}/{total}");
     let evicted = running
-        .evict_cold_sessions_for_admission(owl_store::TurnFloor::Pages(1), 0, total)
+        .memory
+        .evict_cold_sessions_for_admission(
+            &mut running.device,
+            &running.ingress,
+            owl_store::TurnFloor::Pages(1),
+            0,
+            total,
+        )
         .await
         .expect("cold eviction");
     assert!(evicted, "完整预算 > free 时必须真的淘汰 idle 会话");
     assert!(
-        running.bank.slots_free() >= total,
+        running.memory.bank.slots_free() >= total,
         "应腾到完整预算目标 {total} 页，实得 {}",
-        running.bank.slots_free()
+        running.memory.bank.slots_free()
     );
 }
 
@@ -763,20 +809,24 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
     }
 
     let (at, key) = running
+        .memory
         .bank
         .session_persistent_snap_at(sid)
         .expect("应有一张持久锚点快照");
     assert!(at > 0, "锚点必须在页边界，at={at}");
-    let before_len = running.session_len(sid).expect("会话账");
-    let free = running.bank.slots_free();
-    let (n, pages) = running.evict_cold_sessions(free + 1);
+    let before_len = running.memory.session_len(sid).expect("会话账");
+    let free = running.memory.bank.slots_free();
+    let (n, pages) =
+        running
+            .memory
+            .evict_cold_sessions(&mut running.device, &running.ingress, free + 1);
     assert!(n >= 1, "应触发锚点回收");
     assert!(pages >= 1, "应腾出锚点之后的设备尾（free {free}）");
     assert!(
-        running.bank.state_locate(key).is_some(),
+        running.memory.bank.state_locate(key).is_some(),
         "锚点快照必须仍在账上"
     );
-    let after_len = running.session_len(sid).expect("会话账保留");
+    let after_len = running.memory.session_len(sid).expect("会话账保留");
     assert!(
         after_len >= at && after_len < before_len,
         "只裁到锚点：before={before_len}, at={at}, after={after_len}"
@@ -821,7 +871,10 @@ async fn admission_evicts_same_session_stale_prefix_on_zero_cache() {
             _ => {}
         }
     }
-    assert!(running.session_len(sid).is_some(), "旧会话应仍在表里");
+    assert!(
+        running.memory.session_len(sid).is_some(),
+        "旧会话应仍在表里"
+    );
 
     // 同 session id，但首 token 不同 ⇒ 零复用；200 tok 单独装得下，
     // 但“旧 120 + 新 200”超过 256 池 ⇒ 必须淘汰旧前缀。
@@ -884,7 +937,10 @@ async fn admission_evicts_same_session_stale_prefix_when_text_prefix_matches() {
             _ => {}
         }
     }
-    assert!(running.session_len(sid).is_some(), "旧会话应仍在表里");
+    assert!(
+        running.memory.session_len(sid).is_some(),
+        "旧会话应仍在表里"
+    );
 
     let mut new = old;
     while running.boot.tok.encode(&new).len() < 240 {
@@ -899,6 +955,7 @@ async fn admission_evicts_same_session_stale_prefix_when_text_prefix_matches() {
     // positions_gap 让 refresh_queued_cached_hit 跳过，cached 保持 0。
     {
         let t = running
+            .ingress
             .turns
             .queue
             .iter_mut()
@@ -946,7 +1003,7 @@ async fn submit_reserves_request_max_new() {
         .submit_session_opts(None, "short", 8, Default::default())
         .expect("submit 短");
     {
-        let t = running.turns.queue.back().expect("排队项");
+        let t = running.ingress.turns.queue.back().expect("排队项");
         assert_eq!(t.reserve_new, 8, "预留 = 请求 max_tokens");
         assert_eq!(t.spec.max_new, 8, "实际生成上限 = 请求值");
     }
@@ -960,7 +1017,7 @@ async fn submit_reserves_request_max_new() {
         .submit_session_opts(None, long.clone(), 8, Default::default())
         .expect("submit 长");
     {
-        let t = running.turns.queue.back().expect("排队项");
+        let t = running.ingress.turns.queue.back().expect("排队项");
         let n = t.prompt_ids.len();
         assert_eq!(t.reserve_new, 8, "近窗 prompt 也按请求值预留（prompt {n}）");
         assert_eq!(t.spec.max_new, 8);
@@ -973,7 +1030,7 @@ async fn submit_reserves_request_max_new() {
         .submit_session_opts(None, mid, 40, Default::default())
         .expect("submit 窗口内请求");
     {
-        let t = running.turns.queue.back().expect("排队项");
+        let t = running.ingress.turns.queue.back().expect("排队项");
         assert_eq!(t.reserve_new, 40, "cap=64 不参与预留");
         assert_eq!(t.spec.max_new, 40);
     }
@@ -999,20 +1056,23 @@ async fn queued_cancel_keeps_persistent_session() {
         .submit_session_opts(None, "hello there", 32, Default::default())
         .expect("submit 活跃");
     running.pump().await.expect("pump 起 t1");
-    assert_eq!(running.active_len(), 1);
+    assert_eq!(running.ingress.active_len(), 1);
 
     let (_s2, t2) = running
         .submit_session_opts(None, "world away", 32, Default::default())
         .expect("submit 排队");
-    assert_eq!(running.queue_len(), 1);
+    assert_eq!(running.ingress.queue_len(), 1);
 
     let ev = running.cancel_turn(t2).await.expect("取消排队 turn");
     assert!(matches!(ev, TurnEvent::Failed { turn, .. } if turn == t2));
     assert!(
-        !running.bank.sessions_is_empty(),
+        !running.memory.bank.sessions_is_empty(),
         "会话是持久资产：排队取消不得抹掉会话账"
     );
-    assert!(running.bank.session_opt(s1).is_some(), "活跃会话原样");
+    assert!(
+        running.memory.bank.session_opt(s1).is_some(),
+        "活跃会话原样"
+    );
 }
 
 /// **F-01 回归门**：纯配置门必须返回 `Err`（旧实现 `process::exit(2)`），
@@ -1138,7 +1198,7 @@ async fn failed_start_returns_gdn_row() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -1165,7 +1225,7 @@ async fn failed_start_returns_gdn_row() {
             _ => {}
         }
     }
-    let held_before = running.store_report().session_held_bytes;
+    let held_before = running.memory.store_report().session_held_bytes;
     assert_eq!(held_before, 0, "turn 收口后不应有会话持有面");
 
     // 同一前缀再来一轮：plan_prefix_reuse 会把复用链挂进会话表（incref）；
@@ -1173,9 +1233,14 @@ async fn failed_start_returns_gdn_row() {
     let (_sid, tid) = running
         .submit_session_opts(Some(7), prompt, 8, Default::default())
         .expect("submit");
-    let turn = running.turns.queue.pop_front().expect("queued turn");
+    let turn = running
+        .ingress
+        .turns
+        .queue
+        .pop_front()
+        .expect("queued turn");
     assert_eq!(turn.id, tid);
-    let rows_before = running.store_report().state.rows_free;
+    let rows_before = running.memory.store_report().state.rows_free;
 
     // 未在 ReservationLedger 注册的票 ⇒ ensure_for_len 必失败（且发生在
     // borrow_row 之后）。
@@ -1195,7 +1260,7 @@ async fn failed_start_returns_gdn_row() {
     };
     eprintln!("[f17] start_one 拒: {err}");
 
-    let rep = running.store_report();
+    let rep = running.memory.store_report();
     assert_eq!(
         rep.state.rows_free, rows_before,
         "启动失败必须归还 GDN 行（F-17）：before {rows_before}, after {}",
@@ -1233,18 +1298,19 @@ async fn failed_start_does_not_kill_active_turn() {
         .submit_session_opts(Some(11), prompt_a.join(" "), 8, Default::default())
         .expect("submit A");
     for _ in 0..8 {
-        if running.turns.active_of(a).is_some() {
+        if running.ingress.turns.active_of(a).is_some() {
             break;
         }
         running.pump().await.expect("pump A");
     }
-    assert!(running.turns.active_of(a).is_some(), "A 应已起动");
+    assert!(running.ingress.turns.active_of(a).is_some(), "A 应已起动");
 
     // B：不同 prompt。把最后一行藏起来 ⇒ B 的 start_one 在 `borrow_row` 处拒。
     let (_s, b) = running
         .submit_session_opts(Some(12), "beta alpha gamma", 4, Default::default())
         .expect("submit B");
     running
+        .memory
         .bank
         .borrow_row(owl_store::tier::Owner::System)
         .expect("借走最后一行");
@@ -1272,10 +1338,13 @@ async fn failed_start_does_not_kill_active_turn() {
         "启动失败的 turn 必须收到自己的 Failed（否则 HTTP 永挂）"
     );
     assert!(
-        running.turns.active_of(a).is_some(),
+        running.ingress.turns.active_of(a).is_some(),
         "在跑的 A 不得被连坐弃掉"
     );
-    assert!(running.turns.active_of(b).is_none(), "B 从没进 active");
+    assert!(
+        running.ingress.turns.active_of(b).is_none(),
+        "B 从没进 active"
+    );
 }
 
 /// **位置压实（2026-11-08 图片 gap 预留）**：位置高水位用尽 ⇒ 本次不再
@@ -1315,11 +1384,12 @@ async fn position_consolidation_resets_high_water() {
 
     // 模拟“删图留下的大 gap”：把位置账抬到 319（末位）。
     {
-        let s = running.bank.session(sid).expect("会话");
+        let s = running.memory.bank.session(sid).expect("会话");
         let n = s.positions.len();
         let base = 319 - (n as i32 - 1);
         let positions: Vec<[i32; 3]> = (0..n).map(|i| [base + i as i32; 3]).collect();
         running
+            .memory
             .bank
             .commit_session_positions(sid, &positions)
             .expect("位置账");
@@ -1341,7 +1411,7 @@ async fn position_consolidation_resets_high_water() {
         }
     }
     assert!(done, "压实 turn 必须完成");
-    let s = running.bank.session_opt(sid).expect("会话");
+    let s = running.memory.bank.session_opt(sid).expect("会话");
     assert!(
         s.max_pos < 256,
         "压实后位置必须回到紧凑坐标：max_pos={}",
@@ -1353,7 +1423,7 @@ async fn position_consolidation_resets_high_water() {
 #[cfg(test)]
 async fn mock_engine_with(
     knobs: EngineKnobs,
-) -> RunningEngine<owl_iface::handle::DeviceHandle<owl_cpu::CpuFace>> {
+) -> Engine<owl_iface::handle::DeviceHandle<owl_cpu::CpuFace>> {
     let cfg = EngineConfig {
         device_ordinal: 0,
         max_context_length_tokens: 256,
@@ -1365,7 +1435,7 @@ async fn mock_engine_with(
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -1380,7 +1450,11 @@ async fn mock_engine_with(
 #[tokio::test]
 async fn memory_plan_uses_measured_graph_slab_after_capture() {
     let running = mock_snap_engine(1).await;
-    let plan = running.bank.memory_plan().expect("MemoryPlan 应已注入");
+    let plan = running
+        .memory
+        .bank
+        .memory_plan()
+        .expect("MemoryPlan 应已注入");
     let slab = plan
         .component(owl_store::ComponentId::GraphSlab)
         .expect("GraphSlab 项");
@@ -1407,23 +1481,26 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
     let mut running = mock_snap_engine(1).await;
 
     // boot 已注册状态腿布局 ⇒ "一条快照的字节" > 0;宿主分片 64MiB 留位
-    let bytes = running.bank.snap_bytes();
+    let bytes = running.memory.bank.snap_bytes();
     assert!(
         bytes > 0,
         "状态腿布局应在 boot 注册(snap_device_slots>0 + paged)"
     );
-    assert!(running.bank.snap_host_free_slots() > 0, "宿主分片应留位");
-    assert!(running.dev.pool.snap_capacity() > 0, "设备槽应 >= 1");
+    assert!(
+        running.memory.bank.snap_host_free_slots() > 0,
+        "宿主分片应留位"
+    );
+    assert!(running.device.snap_capacity() > 0, "设备槽应 >= 1");
 
     // 手工登记一条 Durable 设备快照(不经 capture:本门只验调度 + 执行臂)
     let key = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0x5A5A));
-    running.bank.register_snap_account(
+    running.memory.bank.register_snap_account(
         key,
         bytes,
         owl_store::Tier::Gpu,
         owl_store::SnapDurability::Durable,
     );
-    running.dev.pool.snap_place(0, key);
+    running.device.dev.pool.snap_place(0, key);
 
     running
         .store_hook(crate::store_hook::StoreHook::idle(0))
@@ -1431,11 +1508,11 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
         .expect("Idle 节点");
 
     assert_eq!(
-        running.bank.state_locate(key),
+        running.memory.bank.state_locate(key),
         Some(owl_store::Tier::Host),
         "store 判 Host ⇒ engine 必须真沉(执行臂闭环)"
     );
-    assert_eq!(running.dev.pool.snap_used(), 0, "设备槽应释放");
+    assert_eq!(running.device.snap_used(), 0, "设备槽应释放");
 }
 
 /// **Phase 3 状态钩子门**：`Acquire(State::Slot)` 选槽时把受害者沉宿主，
@@ -1444,31 +1521,34 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
 #[tokio::test]
 async fn state_hook_slot_offload_and_resident_roundtrip() {
     let mut running = mock_snap_engine(2).await;
-    let bytes = running.bank.snap_bytes();
+    let bytes = running.memory.bank.snap_bytes();
     assert!(bytes > 0, "状态腿布局应已注册");
     let k_a = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xA31));
     let k_b = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xB32));
     let k_new = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xC33));
     for k in [k_a, k_b] {
-        running.bank.register_snap_account(
+        running.memory.bank.register_snap_account(
             k,
             bytes,
             owl_store::Tier::Gpu,
             owl_store::SnapDurability::Durable,
         );
     }
-    running.dev.pool.snap_place(0, k_a);
-    running.dev.pool.snap_place(1, k_b);
-    assert_eq!(running.dev.pool.snap_used(), 2, "两槽已满");
+    running.device.dev.pool.snap_place(0, k_a);
+    running.device.dev.pool.snap_place(1, k_b);
+    assert_eq!(running.device.snap_used(), 2, "两槽已满");
 
     // Slot hook：为 k_new 选槽 ⇒ 按 store 序逐一条到宿主（内容留）
     let slot = running.snap_ensure_slot(k_new).await.expect("State::Slot");
     let victim = [k_a, k_b]
         .into_iter()
-        .find(|k| running.bank.state_locate(*k) == Some(owl_store::Tier::Host))
+        .find(|k| running.memory.bank.state_locate(*k) == Some(owl_store::Tier::Host))
         .expect("应有一条被沉到宿主");
-    assert!(running.bank.snap_host_contains(victim), "宿主应有内容");
-    assert_eq!(running.dev.pool.snap_used(), 1, "受害者设备槽已释放");
+    assert!(
+        running.memory.bank.snap_host_contains(victim),
+        "宿主应有内容"
+    );
+    assert_eq!(running.device.snap_used(), 1, "受害者设备槽已释放");
     eprintln!("[state-hook] slot={slot} victim={victim:?}");
 
     // Resident hook：Host → Device，槽号经 StoreOutcome.state_slot 返回
@@ -1477,17 +1557,20 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
         .await
         .expect("State::Resident");
     assert_eq!(
-        running.bank.state_locate(victim),
+        running.memory.bank.state_locate(victim),
         Some(owl_store::Tier::Gpu),
         "回灌后层账应回设备"
     );
     assert_eq!(
-        running.dev.pool.snap_slot_of(victim),
+        running.device.dev.pool.snap_slot_of(victim),
         Some(resident),
         "槽索引应记上"
     );
-    assert!(!running.bank.snap_host_contains(victim), "宿主副本已取走");
-    assert_eq!(running.dev.pool.snap_used(), 2, "两槽重新占满");
+    assert!(
+        !running.memory.bank.snap_host_contains(victim),
+        "宿主副本已取走"
+    );
+    assert_eq!(running.device.snap_used(), 2, "两槽重新占满");
 }
 
 /// **磁盘层门(S6)**:宿主装不下 ⇒ 溢写到磁盘(内容不丢),再能读回宿主。
@@ -1519,7 +1602,7 @@ async fn disk_spill_and_fill_roundtrip() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -1527,28 +1610,35 @@ async fn disk_spill_and_fill_roundtrip() {
         .expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
 
-    let bytes = running.bank.snap_bytes();
+    let bytes = running.memory.bank.snap_bytes();
     assert!(bytes > 0, "状态腿布局应已注册");
-    assert!(running.bank.disk_enabled(), "盘层应已接线(配额+目录)");
+    assert!(
+        running.memory.bank.disk_enabled(),
+        "盘层应已接线(配额+目录)"
+    );
     // **P2 磁盘腿入准入**：`store_facts()` 必须看见盘上余量（旧行为恒 0
     // ⇒ 超卖档配了盘也不用，宿主满 = 拒新）。单卡：盘块 = 一页 ⇒ 页数 = 槽数。
-    let facts = running.store_facts();
-    let slots = running.bank.kv_disk_free_slots();
+    let facts = running.memory.store_facts();
+    let slots = running.memory.bank.kv_disk_free_slots();
     assert!(slots > 0, "盘配额应给出空位（实得 {slots}）");
     assert_eq!(facts.disk_free_pages, slots, "盘槽 → 页的折算必须一一对应");
-    assert_eq!(running.bank.snap_disk_free_slots(), 1, "24MiB / 一条");
+    assert_eq!(
+        running.memory.bank.snap_disk_free_slots(),
+        1,
+        "24MiB / 一条"
+    );
     let k_a = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xA11));
     let k_b = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xB22));
     for k in [k_a, k_b] {
-        running.bank.register_snap_account(
+        running.memory.bank.register_snap_account(
             k,
             bytes,
             owl_store::Tier::Gpu,
             owl_store::SnapDurability::Durable,
         );
     }
-    running.dev.pool.snap_place(0, k_a);
-    running.dev.pool.snap_place(1, k_b);
+    running.device.dev.pool.snap_place(0, k_a);
+    running.device.dev.pool.snap_place(1, k_b);
 
     // **拍 1**:目标 1 张 ⇒ 沉到宿主(宿主 1 位,刚好)
     running
@@ -1560,7 +1650,7 @@ async fn disk_spill_and_fill_roundtrip() {
         ))
         .await
         .expect("拍 1");
-    let st1 = running.bank.state_stats();
+    let st1 = running.memory.bank.state_stats();
     assert_eq!(
         (st1.snap_gpu.0, st1.snap_host.0),
         (1, 1),
@@ -1568,7 +1658,7 @@ async fn disk_spill_and_fill_roundtrip() {
     );
     let in_host = [k_a, k_b]
         .into_iter()
-        .find(|k| running.bank.state_locate(*k) == Some(owl_store::Tier::Host))
+        .find(|k| running.memory.bank.state_locate(*k) == Some(owl_store::Tier::Host))
         .expect("应有一张在宿主");
     let other = if in_host == k_a { k_b } else { k_a };
 
@@ -1582,24 +1672,25 @@ async fn disk_spill_and_fill_roundtrip() {
         ))
         .await
         .expect("拍 2");
-    let disk = running.bank.snap_disk_resident_count();
+    let disk = running.memory.bank.snap_disk_resident_count();
     assert_eq!(
         disk,
         1,
         "宿主满 ⇒ 一张落磁盘:{:?}",
-        running.bank.state_stats()
+        running.memory.bank.state_stats()
     );
     assert_eq!(
-        running.bank.state_locate(in_host),
+        running.memory.bank.state_locate(in_host),
         Some(owl_store::Tier::Disk),
         "被挪去盘的是宿主里那张"
     );
     assert_eq!(
-        running.bank.state_locate(other),
+        running.memory.bank.state_locate(other),
         Some(owl_store::Tier::Gpu),
         "设备那张仍在(内容不丢优先:本轮不出 Drop)"
     );
     let path = running
+        .memory
         .bank
         .snap_disk_path_of(in_host)
         .unwrap()
@@ -1612,18 +1703,21 @@ async fn disk_spill_and_fill_roundtrip() {
     );
 
     // 回填:盘 → 宿主(层账回 Host;磁盘副本仍在 = 权威)
-    let rel = &mut running.bank;
+    let rel = &mut running.memory.bank;
     assert!(crate::mem::disk_runtime::fill_snap(rel, in_host)
         .await
         .expect("回填"));
     assert_eq!(
-        running.bank.state_locate(in_host),
+        running.memory.bank.state_locate(in_host),
         Some(owl_store::Tier::Host),
         "回填后层账 = Host"
     );
-    assert!(running.bank.snap_host_contains(in_host), "宿主应有内容");
     assert!(
-        running.bank.snap_disk_contains(in_host),
+        running.memory.bank.snap_host_contains(in_host),
+        "宿主应有内容"
+    );
+    assert!(
+        running.memory.bank.snap_disk_contains(in_host),
         "磁盘副本仍在(权威)"
     );
 
@@ -1659,7 +1753,7 @@ async fn snap_disk_spill_eviction_forgets_state_of_disk_only_snapshot() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -1667,48 +1761,49 @@ async fn snap_disk_spill_eviction_forgets_state_of_disk_only_snapshot() {
         .expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
 
-    let bytes = running.bank.snap_bytes();
+    let bytes = running.memory.bank.snap_bytes();
     assert!(bytes > 0);
     let k_old = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xE11));
     let k_new = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xE22));
     for k in [k_old, k_new] {
-        running.bank.register_snap_account(
+        running.memory.bank.register_snap_account(
             k,
             bytes,
             owl_store::Tier::Host,
             owl_store::SnapDurability::Durable,
         );
         running
+            .memory
             .bank
             .snap_host_put(k, owl_store::HostBlock::from_bytes(vec![0u8; bytes]))
             .expect("快照入宿主");
     }
 
-    let rel = &mut running.bank;
+    let rel = &mut running.memory.bank;
     assert!(
-        crate::mem::disk_runtime::spill_snap(rel, &mut running.disk, k_old, &[])
+        crate::mem::disk_runtime::spill_snap(rel, running.memory.host.disk_mut(), k_old, &[])
             .await
             .expect("第一张落盘")
     );
     assert_eq!(
-        running.bank.state_locate(k_old),
+        running.memory.bank.state_locate(k_old),
         Some(owl_store::Tier::Disk)
     );
-    let rel = &mut running.bank;
+    let rel = &mut running.memory.bank;
     assert!(
-        crate::mem::disk_runtime::spill_snap(rel, &mut running.disk, k_new, &[])
+        crate::mem::disk_runtime::spill_snap(rel, running.memory.host.disk_mut(), k_new, &[])
             .await
             .expect("第二张落盘(触发 LRU)")
     );
     assert!(
-        running.bank.state_locate(k_old).is_none(),
+        running.memory.bank.state_locate(k_old).is_none(),
         "盘上最后一份内容被逐出后，状态账不得继续报 Disk"
     );
     assert_eq!(
-        running.bank.state_locate(k_new),
+        running.memory.bank.state_locate(k_new),
         Some(owl_store::Tier::Disk)
     );
-    assert_eq!(running.bank.snap_disk_resident_count(), 1);
+    assert_eq!(running.memory.bank.snap_disk_resident_count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1740,63 +1835,65 @@ async fn disk_cross_leg_evicts_kv_to_fit_snapshot() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
         .await
         .expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
-    assert!(running.bank.disk_enabled(), "盘层应已接线");
-    assert!(running.bank.snap_disk_enabled(), "快照盘层应已接线");
+    assert!(running.memory.bank.disk_enabled(), "盘层应已接线");
+    assert!(running.memory.bank.snap_disk_enabled(), "快照盘层应已接线");
 
-    let blk = running.bank.leg_stats().block_bytes;
+    let blk = running.memory.leg_stats().block_bytes;
     assert!(blk > 0);
     // 用 KV 小块把盘池填到接近满（每块 = 一页，24MiB 约 63 块）。
     for i in 0..70u32 {
         let chain = owl_store::ChainHash::new((0x5100 + i) as u64);
         running
+            .memory
             .bank
             .host_put(chain, owl_store::HostBlock::from_bytes(vec![0u8; blk]))
             .expect("KV 入宿主");
-        let _ = crate::mem::disk_runtime::spill_kv(&mut running.bank, chain, &[])
+        let _ = crate::mem::disk_runtime::spill_kv(&mut running.memory.bank, chain, &[])
             .await
             .expect("KV 溢写");
     }
-    let kv_before = running.bank.kv_disk_resident_count();
+    let kv_before = running.memory.bank.kv_disk_resident_count();
     assert!(kv_before > 0, "KV 盘上应有内容");
     assert!(
-        running.bank.snap_disk_free_slots() == 0,
+        running.memory.bank.snap_disk_free_slots() == 0,
         "盘上余量应不够再放一张快照（余 {} 槽）",
-        running.bank.snap_disk_free_slots()
+        running.memory.bank.snap_disk_free_slots()
     );
 
     // 一张大快照放不下：snap 腿逐不出快照（盘上还没有），必须跨腿逐 KV。
-    let snap_bytes = running.bank.snap_bytes();
+    let snap_bytes = running.memory.bank.snap_bytes();
     let key = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0x5AAA));
-    running.bank.register_snap_account(
+    running.memory.bank.register_snap_account(
         key,
         snap_bytes,
         owl_store::Tier::Host,
         owl_store::SnapDurability::Durable,
     );
     running
+        .memory
         .bank
         .snap_host_put(key, owl_store::HostBlock::from_bytes(vec![0u8; snap_bytes]))
         .expect("快照入宿主");
-    let rel = &mut running.bank;
+    let rel = &mut running.memory.bank;
     assert!(
-        crate::mem::disk_runtime::spill_snap(rel, &mut running.disk, key, &[])
+        crate::mem::disk_runtime::spill_snap(rel, running.memory.host.disk_mut(), key, &[])
             .await
             .expect("快照落盘"),
         "跨腿腾位后快照应落盘"
     );
-    assert!(running.bank.snap_disk_contains(key), "快照应在盘层");
+    assert!(running.memory.bank.snap_disk_contains(key), "快照应在盘层");
     assert!(
-        running.bank.kv_disk_resident_count() < kv_before,
+        running.memory.bank.kv_disk_resident_count() < kv_before,
         "跨腿腾位应逐掉部分 KV：{} → {}",
         kv_before,
-        running.bank.kv_disk_resident_count()
+        running.memory.bank.kv_disk_resident_count()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1828,7 +1925,7 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -1836,38 +1933,38 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
         .expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
 
-    let bytes = running.bank.snap_bytes();
+    let bytes = running.memory.bank.snap_bytes();
     assert!(bytes > 0, "状态腿布局应已注册");
-    assert!(running.bank.disk_enabled(), "盘层应已接线");
+    assert!(running.memory.bank.disk_enabled(), "盘层应已接线");
     let k_a = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xA41));
     let k_b = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xB42));
     let k_c = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xC43));
     let k_d = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xD44));
     for k in [k_a, k_b] {
-        running.bank.register_snap_account(
+        running.memory.bank.register_snap_account(
             k,
             bytes,
             owl_store::Tier::Gpu,
             owl_store::SnapDurability::Durable,
         );
     }
-    running.dev.pool.snap_place(0, k_a);
-    running.dev.pool.snap_place(1, k_b);
+    running.device.dev.pool.snap_place(0, k_a);
+    running.device.dev.pool.snap_place(1, k_b);
 
     // 第一次选槽：宿主有空位 ⇒ 受害者沉 Host，设备腾出一槽。
     let slot_c = running
         .snap_ensure_slot(k_c)
         .await
         .expect("第一次 State::Slot");
-    running.dev.pool.snap_place(slot_c, k_c);
-    running.bank.register_snap_account(
+    running.device.dev.pool.snap_place(slot_c, k_c);
+    running.memory.bank.register_snap_account(
         k_c,
         bytes,
         owl_store::Tier::Gpu,
         owl_store::SnapDurability::Durable,
     );
-    let st1 = running.bank.state_stats();
-    let disk1 = running.bank.snap_disk_resident_count();
+    let st1 = running.memory.bank.state_stats();
+    let disk1 = running.memory.bank.snap_disk_resident_count();
     assert_eq!(
         (st1.snap_gpu.0, st1.snap_host.0, disk1),
         (2, 1, 0),
@@ -1881,8 +1978,8 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
         .snap_ensure_slot(k_d)
         .await
         .expect("第二次 State::Slot");
-    let st2 = running.bank.state_stats();
-    let disk2 = running.bank.snap_disk_resident_count();
+    let st2 = running.memory.bank.state_stats();
+    let disk2 = running.memory.bank.snap_disk_resident_count();
     assert_eq!(
         (st2.snap_gpu.0, st2.snap_host.0, disk2),
         (1, 1, 1),
@@ -1890,9 +1987,16 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
     );
     // 三条旧快照都还在账（没有内容被丢）。
     for k in [k_a, k_b, k_c] {
-        assert!(running.bank.state_locate(k).is_some(), "快照 {k:?} 被丢了");
+        assert!(
+            running.memory.bank.state_locate(k).is_some(),
+            "快照 {k:?} 被丢了"
+        );
     }
-    assert_eq!(running.bank.snap_disk_resident_count(), 1, "盘上应有一条");
+    assert_eq!(
+        running.memory.bank.snap_disk_resident_count(),
+        1,
+        "盘上应有一条"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1916,15 +2020,24 @@ async fn turn_records_session_ownership_for_kv_and_snaps() {
         }
     }
     let toks = running.tokenize(&prompt, true).expect("tokenize").tokens;
-    let page = running.dev.pool.geom.page.max(1);
+    let page = running.device.dev.pool.geom.page.max(1);
     let full = toks.len() / page;
     assert!(full >= 2, "prompt 应覆盖至少两块");
-    let tail = running.bank.tail_hash(&toks, full).expect("链尾身份");
-    assert_eq!(running.bank.session_of(tail), sid, "KV 尾块应归本会话");
-    assert_eq!(running.bank.depth_of(tail), full, "深度 = 块数");
+    let tail = running
+        .memory
+        .bank
+        .tail_hash(&toks, full)
+        .expect("链尾身份");
+    assert_eq!(
+        running.memory.bank.session_of(tail),
+        sid,
+        "KV 尾块应归本会话"
+    );
+    assert_eq!(running.memory.bank.depth_of(tail), full, "深度 = 块数");
 
     // 快照(页边界)也要带归属与深度
     let snaps: Vec<_> = running
+        .memory
         .bank
         .snap_evict_candidates(&[])
         .into_iter()
@@ -1933,7 +2046,7 @@ async fn turn_records_session_ownership_for_kv_and_snaps() {
     assert!(!snaps.is_empty(), "应有页边界快照");
     let mut seen_depth = false;
     for k in snaps {
-        let (s, d) = running.bank.snap_session_info(k).expect("在账");
+        let (s, d) = running.memory.bank.snap_session_info(k).expect("在账");
         assert_eq!(s, sid, "快照应归本会话");
         if d > 0 {
             seen_depth = true;
@@ -1957,12 +2070,12 @@ async fn gdn_row_is_owned_by_the_active_turn() {
         if let TurnEvent::Failed { turn, err } = running.pump().await.expect("pump") {
             panic!("t{turn} 失败:{err}")
         }
-        if running.active_turn_id() == Some(tid) {
+        if running.ingress.active_turn_id() == Some(tid) {
             break;
         }
     }
-    assert_eq!(running.active_turn_id(), Some(tid), "turn 应仍在跑");
-    let rep = running.store_report();
+    assert_eq!(running.ingress.active_turn_id(), Some(tid), "turn 应仍在跑");
+    let rep = running.memory.store_report();
     let row = rep
         .tiers
         .owners
@@ -1973,7 +2086,7 @@ async fn gdn_row_is_owned_by_the_active_turn() {
         })
         .expect("行应归 Turn(tid)");
     assert_eq!(row.entries, 1, "本 turn 应恰好借一行:{row:?}");
-    assert_eq!(row.bytes, running.bank.row_bytes());
+    assert_eq!(row.bytes, running.memory.bank.row_bytes());
     let row_grant = rep
         .grants
         .iter()
@@ -2044,7 +2157,7 @@ async fn disk_checkpoint_survives_restart_without_host_pressure() {
                 graph_capture: true,
                 ..Default::default()
             });
-            let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+            let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
             let loaded = engine
                 .loader()
                 .load_qwen35_0_8b(&asset_dir())
@@ -2089,17 +2202,21 @@ async fn disk_checkpoint_survives_restart_without_host_pressure() {
                 assert_eq!(bins, 0, "关 checkpoint 且宿主够大 ⇒ 不该有盘上内容(旧行为)");
             }
             let t0 = running.tokenize(&prompt, true).expect("tokenize").tokens;
-            let (h, _) = running.bank.match_prefix(&t0).expect("命中查询");
+            let (h, _) = running.memory.bank.match_prefix(&t0).expect("命中查询");
             (t0, h.matched_blocks)
         };
         assert!(matched0 > 0, "重启前同进程应命中(对照组另说:内容在宿主)");
 
         // ── 第二次进程：同目录 ⇒ boot 按索引 adopt ⇒ 命中面来自盘层
         let mut running2 = boot(mk(&dir)).await;
-        let (h2, _) = running2.bank.match_prefix(&t0).expect("重启后命中查询");
+        let (h2, _) = running2
+            .memory
+            .bank
+            .match_prefix(&t0)
+            .expect("重启后命中查询");
         eprintln!(
             "[ckpt] 重启后: ckpt={ckpt_mb} 盘 entries={} matched={}",
-            running2.bank.kv_disk_resident_count(),
+            running2.memory.bank.kv_disk_resident_count(),
             h2.matched_blocks
         );
         assert_eq!(
@@ -2162,7 +2279,7 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
             graph_capture: true,
             ..Default::default()
         });
-        let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+        let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
         let loaded = engine
             .loader()
             .load_qwen35_0_8b(&asset_dir())
@@ -2192,7 +2309,11 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
             .unwrap_or(0);
         assert_eq!(bins_before, 0, "周期 checkpoint 已关，刷盘前不应有 .bin");
 
-        running.flush_kv_on_shutdown().await.expect("优雅关停刷盘");
+        running
+            .memory
+            .flush_kv_on_shutdown(&mut running.device, &running.ingress, &running.boot)
+            .await
+            .expect("优雅关停刷盘");
         let bins_after = std::fs::read_dir(dir.join("kv"))
             .map(|rd| {
                 rd.flatten()
@@ -2205,7 +2326,11 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
     };
 
     let mut running2 = boot(mk(&dir)).await;
-    let (h2, _) = running2.bank.match_prefix(&t0).expect("重启后命中查询");
+    let (h2, _) = running2
+        .memory
+        .bank
+        .match_prefix(&t0)
+        .expect("重启后命中查询");
     assert!(
         h2.matched_blocks > 0,
         "优雅关停刷盘的内容重启后应可命中，实际 {}",
@@ -2243,7 +2368,7 @@ async fn disk_chain_index_enables_cross_restart_reuse() {
             graph_capture: true,
             ..Default::default()
         });
-        let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+        let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
         let loaded = engine
             .loader()
             .load_qwen35_0_8b(&asset_dir())
@@ -2298,7 +2423,7 @@ async fn disk_chain_index_enables_cross_restart_reuse() {
                 .await
                 .expect("保洁");
         }
-        let disk_entries = running.bank.kv_disk_resident_count();
+        let disk_entries = running.memory.bank.kv_disk_resident_count();
         assert!(
             disk_entries > 0,
             "应已有链内容溢写到盘: disk={disk_entries}"
@@ -2306,7 +2431,7 @@ async fn disk_chain_index_enables_cross_restart_reuse() {
         // 重启前的对照:同一份 token 化应命中(证明索引 tokens 与查询同源)
         // 提交路径会套 chat 模板 ⇒ 查询侧同口径(chat_wrap = true)
         let t0 = running.tokenize(&prompt, true).expect("tokenize").tokens;
-        let (h0, _) = running.bank.match_prefix(&t0).expect("命中");
+        let (h0, _) = running.memory.bank.match_prefix(&t0).expect("命中");
         assert!(h0.matched_blocks > 0, "重启前应命中(否则 tokens 不同源)");
         let idx_n = std::fs::read_dir(dir.join("kv"))
             .map(|rd| {
@@ -2337,13 +2462,13 @@ async fn disk_chain_index_enables_cross_restart_reuse() {
     let mut running2 = boot(mk(&dir)).await;
     eprintln!(
         "[idx] 重启后: 盘 entries={} / 树 host_blocks={}",
-        running2.bank.kv_disk_resident_count(),
-        running2.bank.kv_stats().host_blocks
+        running2.memory.bank.kv_disk_resident_count(),
+        running2.memory.bank.kv_stats().host_blocks
     );
-    let rebuilt = running2.bank.kv_stats().host_blocks;
+    let rebuilt = running2.memory.bank.kv_stats().host_blocks;
     assert!(rebuilt > 0, "重启后应按索引重建出条目(非设备层)");
     let toks = running2.tokenize(&prompt, true).expect("tokenize").tokens;
-    let (hit, _recall) = running2.bank.match_prefix(&toks).expect("命中");
+    let (hit, _recall) = running2.memory.bank.match_prefix(&toks).expect("命中");
     assert!(hit.matched_blocks > 0, "重建的树应命中同一 prompt 前缀");
     // 命中面允许回读(内容在盘 ⇒ pending_host/回灌路径);这里只验"选得中"
     assert_eq!(
@@ -2385,7 +2510,7 @@ async fn disk_adopt_on_boot_restores_ledger() {
             graph_capture: true,
             ..Default::default()
         });
-        let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+        let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
         let loaded = engine
             .loader()
             .load_qwen35_0_8b(&asset_dir())
@@ -2398,14 +2523,14 @@ async fn disk_adopt_on_boot_restores_ledger() {
     // ── 第一次进程:把一张快照搬到盘上(拍 1 宿主 → 拍 2 盘)
     {
         let mut running = boot(mk(&dir)).await;
-        let bytes = running.bank.snap_bytes();
-        running.bank.register_snap_account(
+        let bytes = running.memory.bank.snap_bytes();
+        running.memory.bank.register_snap_account(
             key,
             bytes,
             owl_store::Tier::Gpu,
             owl_store::SnapDurability::Durable,
         );
-        running.dev.pool.snap_place(0, key);
+        running.device.dev.pool.snap_place(0, key);
         for _ in 0..2 {
             running
                 .store_hook(crate::store_hook::StoreHook::Maintain(
@@ -2418,7 +2543,7 @@ async fn disk_adopt_on_boot_restores_ledger() {
                 .expect("保洁");
         }
         assert_eq!(
-            running.bank.state_locate(key),
+            running.memory.bank.state_locate(key),
             Some(owl_store::Tier::Disk),
             "第一次进程里应已落盘"
         );
@@ -2427,18 +2552,24 @@ async fn disk_adopt_on_boot_restores_ledger() {
     // ── 第二次进程:同目录 ⇒ boot 扫盘回填账(不搬内容)
     let running2 = boot(mk(&dir)).await;
     assert_eq!(
-        running2.bank.snap_disk_resident_count(),
+        running2.memory.bank.snap_disk_resident_count(),
         1,
         "盘上条目应被回填进账"
     );
-    assert!(running2.bank.snap_disk_contains(key), "回填的正是那张快照");
+    assert!(
+        running2.memory.bank.snap_disk_contains(key),
+        "回填的正是那张快照"
+    );
     assert_eq!(
-        running2.bank.state_locate(key),
+        running2.memory.bank.state_locate(key),
         Some(owl_store::Tier::Disk),
         "层账回填到 Disk"
     );
     // 启动期**不读内容**:宿主里还没有它(惰性)
-    assert!(!running2.bank.snap_host_contains(key), "启动不回读内容");
+    assert!(
+        !running2.memory.bank.snap_host_contains(key),
+        "启动不回读内容"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2454,35 +2585,35 @@ async fn disk_adopt_on_boot_restores_ledger() {
 async fn snapshot_victim_follows_store_order() {
     use crate::state::SnapSlotPick;
     let mut running = mock_snap_engine(2).await;
-    let bytes = running.bank.snap_bytes();
+    let bytes = running.memory.bank.snap_bytes();
     assert!(bytes > 0);
     let k_a = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xA1));
     let k_b = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xB2));
-    running.bank.register_snap_account(
+    running.memory.bank.register_snap_account(
         k_a,
         bytes,
         owl_store::Tier::Gpu,
         owl_store::SnapDurability::Durable,
     );
-    running.bank.register_snap_account(
+    running.memory.bank.register_snap_account(
         k_b,
         bytes,
         owl_store::Tier::Gpu,
         owl_store::SnapDurability::Durable,
     );
     // 池内序与 store 序相反:k_b 先占槽(池里更老),k_a 后占
-    running.dev.pool.snap_place(1, k_b);
-    running.dev.pool.snap_place(0, k_a);
-    assert_eq!(running.dev.pool.snap_used(), 2, "两槽已满");
+    running.device.dev.pool.snap_place(1, k_b);
+    running.device.dev.pool.snap_place(0, k_a);
+    assert_eq!(running.device.snap_used(), 2, "两槽已满");
 
-    let order = running.bank.snap_victim_order(&[]);
+    let order = running.memory.bank.snap_victim_order(&[]);
     assert_eq!(
         order.first(),
         Some(&k_a),
         "store 序第一 = 先登记的 k_a:{order:?}"
     );
     let k_c = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xC3));
-    match running.dev.pool.snap_pick_slot(k_c, &order) {
+    match running.device.dev.pool.snap_pick_slot(k_c, &order) {
         Some(SnapSlotPick::Victim(slot, victim)) => {
             assert_eq!(victim, k_a, "victim 必须听 store 序(池内 LRU 会选 k_b)");
             assert_eq!(slot, 0, "槽号 = k_a 的物理槽(映射仍在池里)");
@@ -2496,7 +2627,7 @@ async fn snapshot_victim_follows_store_order() {
 #[cfg(test)] // dev-dep(owl-macros)门控:单元档专用
 #[owl_test]
 async fn cpu_incremental_decode_multibyte(cfg: &OwlConfig) {
-    let mut engine = Engine::on(
+    let mut engine = EngineBuilder::on(
         EngineConfig {
             device_ordinal: 0, // CPU face 不看卡位(卡位改由 [parallel] device 表达)
             max_context_length_tokens: cfg.runtime.max_context_length,
@@ -2554,7 +2685,7 @@ pub async fn gpu_schedule_decision_surface() {
         return;
     };
     let dir = asset_dir();
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 64,
         prefill_chunk: 4,
@@ -2590,7 +2721,7 @@ pub async fn gpu_schedule_decision_surface() {
                 }
                 _ => panic!("期望 Prefill"),
             }
-            eng.turns.active[0].prompt_ids.len()
+            eng.ingress.turns.active[0].prompt_ids.len()
         }
         _ => panic!("期望 Step"),
     };
@@ -2607,14 +2738,14 @@ pub async fn gpu_schedule_decision_surface() {
 
     // 模拟执行器推进至 prompt 末 + 产出首 token → decode 派生量备齐
     {
-        let act = &mut eng.turns.active[0];
+        let act = &mut eng.ingress.turns.active[0];
         act.fed = act.prompt_ids.len();
         act.out.push(7);
         act.positions.push([act.next_rope_pos; 3]);
         act.next_rope_pos = act.next_rope_pos.saturating_add(1);
     }
 
-    let page = eng.dev.pool.geom.page;
+    let page = eng.device.dev.pool.geom.page;
     match eng.schedule().await.unwrap() {
         SchedulerOutput::Step { begin, action } => {
             assert!(begin.is_none());
@@ -2630,9 +2761,10 @@ pub async fn gpu_schedule_decision_surface() {
                     assert_eq!(pos, n);
                     // 物理槽 = 块表[pos/page]×page + pos%page(页 16 后
                     // 17 token 提示词跨入块 1,恒 b0 假设已不成立)
-                    let expect_slot =
-                        eng.bank.session_opt(sid).unwrap().block_table[n / page] as usize * page
-                            + n % page;
+                    let expect_slot = eng.memory.bank.session_opt(sid).unwrap().block_table
+                        [n / page] as usize
+                        * page
+                        + n % page;
                     assert_eq!(kv_slot as usize, expect_slot, "物理槽 = 块链换算");
                     assert_eq!(gdn_slot, 0, "首会话格 0");
                     assert!(!grew, "页内不跨页");
@@ -2650,10 +2782,11 @@ pub async fn gpu_schedule_decision_surface() {
     // ⇒ 内容寻址命中 0 块 ⇒ Fresh(重置 + 全量起步)。这正是新语义的判据:
     // "有没有得复用"由**内容身份**说了算,不由会话账说了算。
     {
-        let act = eng.turns.active.pop().expect("模拟器活跃 turn");
-        eng.turns.select(None);
-        eng.close_admission(act.id);
-        eng.bank
+        let act = eng.ingress.turns.active.pop().expect("模拟器活跃 turn");
+        eng.ingress.turns.select(None);
+        eng.memory.close_admission(&mut eng.ingress, act.id);
+        eng.memory
+            .bank
             .commit_turn_ledger(
                 act.session_id,
                 owl_store::TurnLedgerCommit {
@@ -2711,7 +2844,7 @@ pub async fn gpu_08b_offload_probe() {
         return;
     };
     let dir = asset_dir();
-    let mut engine = Engine::new(offload_probe_config(ordinal)).expect("构造");
+    let mut engine = EngineBuilder::new(offload_probe_config(ordinal)).expect("构造");
     let loaded = engine.loader().load_qwen35_0_8b(&dir).await.expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
     offload_probe_scenario(&mut running).await;
@@ -2738,7 +2871,7 @@ pub async fn cpu_mock_offload_probe() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(offload_probe_config(0), face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(offload_probe_config(0), face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -2754,7 +2887,7 @@ pub async fn cpu_mock_offload_probe() {
 /// **下沉宿主**(内容留,不是丢)③宿主层快照**回灌**回设备槽(层账跟着走)
 /// ④回灌后能正常 `restore_snap` 到会话格(回灌的字节一致性由 store 侧
 /// `snap_leg.rs` 的 CpuFace 门兜底;真机复用由 GPU 三门口兜底)。
-async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
+async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
     // 跑一个 turn:页边界会拍快照(生成段足够长 ⇒ 跨多个 32 边界);
     // snap_device_slots=1 ⇒ churn ⇒ 冷的被挤到宿主。
     // ⚠️ prompt 要短:CPU mock 档只吃单 prefill chunk(§18.5.1 的 dtype 缺口),
@@ -2770,13 +2903,13 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D
             _ => {}
         }
     }
-    let rep = running.store_report();
+    let rep = running.memory.store_report();
     eprintln!(
         "[s2] 轮 1 后:快照 设备 {:?} / 宿主 {:?}(条, 字节)· 设备槽 {}/{}",
         rep.state.snap_gpu,
         rep.state.snap_host,
-        running.dev.pool.snap_used(),
-        running.dev.pool.snap_capacity()
+        running.device.snap_used(),
+        running.device.snap_capacity()
     );
     assert!(
         rep.state.snap_gpu.0 + rep.state.snap_host.0 > 0,
@@ -2789,42 +2922,44 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D
 
     // ② 宿主 → 设备回灌:找一条宿主层快照,就位到设备槽
     let host_key = running
+        .memory
         .bank
         .snap_evict_candidates(&[])
         .into_iter()
         .filter_map(|c| c.snap)
-        .find(|k| running.bank.state_locate(*k) == Some(owl_store::Tier::Host))
+        .find(|k| running.memory.bank.state_locate(*k) == Some(owl_store::Tier::Host))
         .expect("应有宿主层快照");
     let slot = running
         .snap_ensure_resident(host_key)
         .await
         .expect("回灌就位");
     assert_eq!(
-        running.bank.state_locate(host_key),
+        running.memory.bank.state_locate(host_key),
         Some(owl_store::Tier::Gpu),
         "回灌后层账应回设备"
     );
     assert_eq!(
-        running.dev.pool.snap_slot_of(host_key),
+        running.device.dev.pool.snap_slot_of(host_key),
         Some(slot),
         "槽位索引应记上"
     );
 
     // ③ 回灌后的快照能正常恢复到会话格(D2D;不报错即通路成立)
     let gdn_slot = 0usize;
-    let face = running.dev.graphs.session.face_mut();
+    let face = running.device.dev.graphs.session.face_mut();
     running
+        .device
         .dev
         .pool
         .restore_snap(face, gdn_slot, host_key, slot)
         .await
         .expect("恢复回灌后的快照");
-    let rep2 = running.store_report();
+    let rep2 = running.memory.store_report();
     eprintln!(
         "[s2] 回灌后:快照 设备 {:?} / 宿主 {:?}(条, 字节)· 宿主驻留 {}B",
         rep2.state.snap_gpu,
         rep2.state.snap_host,
-        running.bank.snap_host_used()
+        running.memory.bank.snap_host_used()
     );
     assert_eq!(
         rep2.state.snap_host.0 + rep2.state.snap_gpu.0,
@@ -2839,7 +2974,7 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D
         .store_hook(crate::store_hook::StoreHook::idle(0))
         .await
         .expect("Idle 节点");
-    let rep3 = running.store_report();
+    let rep3 = running.memory.store_report();
     eprintln!(
         "[s2] Idle 整理后:快照 设备 {:?} / 宿主 {:?}",
         rep3.state.snap_gpu, rep3.state.snap_host
@@ -2863,7 +2998,7 @@ pub async fn gpu_08b_state_leg_probe() {
         return;
     };
     let dir = asset_dir();
-    let mut engine = Engine::new(state_leg_probe_config(ordinal)).expect("构造");
+    let mut engine = EngineBuilder::new(state_leg_probe_config(ordinal)).expect("构造");
     let loaded = engine.loader().load_qwen35_0_8b(&dir).await.expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
     state_leg_probe_scenario(&mut running).await;
@@ -2899,7 +3034,7 @@ pub async fn cpu_mock_state_leg_probe() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(state_leg_probe_config(0), face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(state_leg_probe_config(0), face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -2916,11 +3051,8 @@ pub async fn cpu_mock_state_leg_probe() {
 /// (账 = host/Index)。门 = ①索引块数/体量(报告 + `Index` 行)②幂等(重复边界不重复登记)
 /// ③**位置不变性**(同一段内容在不同起始位置 ⇒ 同一 `k̄`)—— 后者需要真 K,
 /// 故在 GPU 档打印对照值(CPU mock 的 K 恒零,只验链路)。
-async fn index_probe_scenario<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
-    expect_nonzero: bool,
-) {
-    let _before = running.bank.index_bytes();
+async fn index_probe_scenario<D: DeviceClient>(running: &mut Engine<D>, expect_nonzero: bool) {
+    let _before = running.memory.bank.index_bytes();
     // 生成段要够长:页边界(32)才出块 ⇒ 才触发采集
     let (_, tid) = running
         .submit_session(Some(1), "索引采集探针:第一段。", 80)
@@ -2933,9 +3065,10 @@ async fn index_probe_scenario<D: DeviceClient>(
             _ => {}
         }
     }
-    let after = running.bank.index_bytes();
-    let rep = running.store_report();
+    let after = running.memory.bank.index_bytes();
+    let rep = running.memory.store_report();
     let (blocks, per_block) = running
+        .memory
         .bank
         .index()
         .as_ref()
@@ -2956,7 +3089,7 @@ async fn index_probe_scenario<D: DeviceClient>(
     assert_eq!(after, blocks * per_block, "索引体量 = 块数 × 每块字节");
     if expect_nonzero {
         // 真卡档:索引必须来自真实 K（全零 = GPU 路径/切片偏移失守）
-        let ix = running.bank.index().expect("索引账在场");
+        let ix = running.memory.bank.index().expect("索引账在场");
         let first = ix
             .evict_candidates(&[])
             .first()
@@ -2978,6 +3111,7 @@ async fn index_probe_scenario<D: DeviceClient>(
     // 幂等:同一 fed 再跑一次采集(直接调采集口)不应重复登记
     let n0 = blocks;
     if let Some(k) = running
+        .memory
         .bank
         .index()
         .as_ref()
@@ -2986,7 +3120,13 @@ async fn index_probe_scenario<D: DeviceClient>(
         let _ = k; // 占位:幂等由采集口的 `contains` 早退保证(见 exec/spec.rs)
     }
     assert_eq!(
-        running.bank.index().as_ref().map(|i| i.len()).unwrap_or(0),
+        running
+            .memory
+            .bank
+            .index()
+            .as_ref()
+            .map(|i| i.len())
+            .unwrap_or(0),
         n0,
         "重复登记不得增加块数"
     );
@@ -2998,7 +3138,7 @@ async fn index_probe_scenario<D: DeviceClient>(
 /// 那条不变量要跑**两次**同一个体(两种 `prefill_chunk`)再把两次读数**对比**;
 /// 若体内自带断言,劣化档会把"漂移"变成 panic ⇒ 第二次读数根本看不到。
 async fn coverage_run_and_report<D: DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
 ) -> crate::exec::coverage::CoverageReport {
     // ── prompt 构造 ──
     // ① 底噪:伪随机词池(重复文本会让注意力质量造假峰 —— 词序按素数步
@@ -3070,12 +3210,13 @@ async fn coverage_run_and_report<D: DeviceClient>(
         }
     }
     let rep = running
+        .telemetry
         .sel
         .cov_last()
         .cloned()
         .expect("覆盖率探针无观测:prompt 未跨块边界 / coverage_probe 未开?");
     eprintln!("[cov] {}", rep.line());
-    eprintln!("[cov] {}", running.sel.prof().line());
+    eprintln!("[cov] {}", running.telemetry.sel.prof().line());
     let pairs: Vec<(usize, f32, f32)> = (0..rep.blocks)
         .map(|i| {
             let m = rep.mass.get(i).copied().unwrap_or(0.0);
@@ -3095,7 +3236,7 @@ async fn coverage_run_and_report<D: DeviceClient>(
 /// 本函数只做判据 —— ①候选块**全在索引里**(边界/分析序正确)②top-k 覆盖率落在
 /// 论文量级且**显著高于随机基线** `k/块数`(约定错 ⇒ 打分退化噪声 ⇒ 贴线)。
 /// 首测定档:top-8 ≥ 0.45 且 ≥ 2× 随机(实测值见 e2e 日志)。
-async fn coverage_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
+async fn coverage_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
     let rep = coverage_run_and_report(running).await;
     assert!(
         rep.blocks >= 16,
@@ -3282,7 +3423,7 @@ async fn select_decode_scenario() {
         cfg.knobs.workspace_per_req = ws_tokens;
         // `select_blocks` = **总选中数(含保底)** = 工作集页数(装配期派生同一式)
         cfg.knobs.select_blocks = ws_pages;
-        let mut engine = Engine::new(cfg).expect("构造");
+        let mut engine = EngineBuilder::new(cfg).expect("构造");
         let loaded = engine
             .loader()
             .load_qwen35_0_8b(&asset_dir())
@@ -3335,12 +3476,13 @@ async fn select_decode_scenario() {
                 _ => {}
             }
         };
-        let partial = running.sel.partial();
+        let partial = running.telemetry.sel.partial();
         (
-            running.sel.view_steps(),
-            running.sel.view_fallbacks(),
+            running.telemetry.sel.view_steps(),
+            running.telemetry.sel.view_fallbacks(),
             partial,
             running
+                .telemetry
                 .sel
                 .cov_last()
                 .map(|r| {
@@ -3466,7 +3608,7 @@ pub async fn gpu_08b_coverage_probe() {
         );
         return;
     }
-    let mut engine = Engine::new(cfg).expect("构造");
+    let mut engine = EngineBuilder::new(cfg).expect("构造");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -3515,7 +3657,7 @@ pub async fn gpu_08b_chunk_invariance_gate() {
                 "[chunk-inv] ⚠️ analyze_at_ctx={at} 不是 chunk {c} 的整数倍 ⇒ 取不到同一条边界"
             );
         }
-        let mut engine = Engine::new(cfg).expect("构造");
+        let mut engine = EngineBuilder::new(cfg).expect("构造");
         let loaded = engine
             .loader()
             .load_qwen35_0_8b(&asset_dir())
@@ -3657,7 +3799,7 @@ fn coverage_probe_config(ordinal: usize) -> EngineConfig {
 ///
 /// 门:①真下沉(`offloads > 0`)②真回灌(`onloads > 0` 且 stage 账非空)
 /// ③报告吞吐 + **27B 工作集外推**(对照论文 174ms@256K)。
-async fn stage_in_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
+async fn stage_in_scenario<D: DeviceClient>(running: &mut Engine<D>) {
     let mk = |i: usize, target: usize| -> String {
         let mut body = String::new();
         let mut k = 0usize;
@@ -3686,7 +3828,7 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
         }
         sid
     };
-    let rep1 = running.store_report();
+    let rep1 = running.memory.store_report();
     eprintln!(
         "[b3e] 轮 1 后:缓存 {} 块(宿主承载 {})· 宿主驻留 {:.2}MiB · 空闲槽 {}/{} · 下沉 {} 次",
         rep1.kv.cached_blocks,
@@ -3694,7 +3836,7 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
         rep1.host_resident_bytes as f64 / 1048576.0,
         rep1.kv.slots_free,
         rep1.kv.slots_total,
-        running.bank.leg_stats().ops.offloads
+        running.memory.leg_stats().ops.offloads
     );
     // ② 会话 2:造压 ⇒ 下沉
     {
@@ -3708,17 +3850,17 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
             }
         }
     }
-    let rep2 = running.store_report();
+    let rep2 = running.memory.store_report();
     eprintln!(
         "[b3e] 轮 2 后:缓存 {} 块(宿主承载 {})· 宿主驻留 {:.2}MiB · 下沉 {} 次/{}KiB · 空闲槽 {}",
         rep2.kv.cached_blocks,
         rep2.kv.host_blocks,
         rep2.host_resident_bytes as f64 / 1048576.0,
-        running.bank.leg_stats().ops.offloads,
-        running.bank.leg_stats().ops.offload_bytes >> 10,
+        running.memory.leg_stats().ops.offloads,
+        running.memory.leg_stats().ops.offload_bytes >> 10,
         rep2.kv.slots_free
     );
-    let _stage_before = running.sel.stage().blocks;
+    let _stage_before = running.telemetry.sel.stage().blocks;
     // ③ 会话 3:原 prompt 再召回 ⇒ 回灌
     {
         let (_, tid) = running.submit_session(Some(3), p1, 4).expect("submit");
@@ -3731,13 +3873,13 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
             }
         }
     }
-    let rep3 = running.store_report();
-    let st = running.sel.stage();
+    let rep3 = running.memory.store_report();
+    let st = running.telemetry.sel.stage();
     eprintln!("[b3e] {}", st.line());
     eprintln!(
         "[b3e] 轮 3 后:回灌 {} 次/{}KiB(命中面复用)· 宿主仍驻留 {:.2}MiB",
-        running.bank.leg_stats().ops.onloads,
-        running.bank.leg_stats().ops.onload_bytes >> 10,
+        running.memory.leg_stats().ops.onloads,
+        running.memory.leg_stats().ops.onload_bytes >> 10,
         rep3.host_resident_bytes as f64 / 1048576.0
     );
     // 27B 外推(每块 K+V = 16 层 × 32 tok × 4 头 × 256 dim × 2B × 2)
@@ -3755,11 +3897,11 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
     );
     let _ = s1;
     assert!(
-        running.bank.leg_stats().ops.offloads > 0,
+        running.memory.leg_stats().ops.offloads > 0,
         "门①:没造出下沉(宿主层/压力不够?)"
     );
     assert!(
-        st.blocks > 0 && running.bank.leg_stats().ops.onloads > 0,
+        st.blocks > 0 && running.memory.leg_stats().ops.onloads > 0,
         "门②:回灌没发生(前缀命中的块不在宿主层?下沉量不够?)"
     );
 }
@@ -3774,7 +3916,7 @@ pub async fn gpu_08b_stage_in_probe() {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
         return;
     };
-    let mut engine = Engine::new(stage_in_config(ordinal)).expect("构造");
+    let mut engine = EngineBuilder::new(stage_in_config(ordinal)).expect("构造");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -3852,7 +3994,7 @@ async fn select_27b_scenario() {
     // 它们全部来自 `awq27b-kvmem.toml`(或 `OWL_PROBE_OVERLAY` 的覆盖件)。
     // 之前那些硬编码正是"条件不一样、数字对不上"的来源(例如把 flavor 给的
     // snap_host 1024 MiB 又按回 512 MiB,状态腿随即撞分片上限)。
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: cfg_ctx,
         prefill_chunk: cfg.prefill_chunk,
@@ -3926,19 +4068,20 @@ async fn select_27b_scenario() {
     if let Some(ttft) = ttft {
         let secs = ttft.as_secs_f64().max(1e-6);
         let n = prompt_tok.max(1);
-        let bnd = running.sel.boundaries().max(1);
+        let bnd = running.telemetry.sel.boundaries().max(1);
         eprintln!(
             "[b5-27b] prefill: {n} tok / {secs:.2}s = **{:.0} tok/s** · 边界 {bnd} 次 · \
              平均 {:.0} ms/边界(B 轴 {:.0} ms/边界)",
             n as f64 / secs,
             secs * 1000.0 / bnd as f64,
-            running.sel.prof().total_ms / bnd as f64
+            running.telemetry.sel.prof().total_ms / bnd as f64
         );
     }
-    let rep = running.store_report();
-    let st = running.sel.stage();
-    let pt = running.sel.partial();
+    let rep = running.memory.store_report();
+    let st = running.telemetry.sel.stage();
+    let pt = running.telemetry.sel.partial();
     let rec = running
+        .telemetry
         .sel
         .cov_last()
         .map(|r| r.recall.clone())
@@ -3946,14 +4089,14 @@ async fn select_27b_scenario() {
     eprintln!(
         "[b5-27b] 用时 {:.1}s · 视图步 {} · 回退 {} · 召回 {} 页(覆盖 {:.1}% 物化 {:.1}%)",
         t0.elapsed().as_secs_f32(),
-        running.sel.view_steps(),
-        running.sel.view_fallbacks(),
+        running.telemetry.sel.view_steps(),
+        running.telemetry.sel.view_fallbacks(),
         rec.view_pages,
         rec.coverage * 100.0,
         rec.materialize_ratio * 100.0
     );
     eprintln!("[b5-27b] {} · {}", pt.line(), st.line());
-    eprintln!("[b5-27b] {}", running.sel.prof().line());
+    eprintln!("[b5-27b] {}", running.telemetry.sel.prof().line());
     eprintln!(
         "[b5-27b] 池 {}/{} 槽自由 · 宿主 KV 驻留 {:.2}GiB · 下沉 {} 次 {}GiB",
         rep.kv.slots_free,
@@ -3964,9 +4107,9 @@ async fn select_27b_scenario() {
     );
     eprintln!("[b5-27b] 输出({} 字):{}", text.chars().count(), text);
     assert!(pt.sunk > 0, "池 < ctx 却没下沉 ⇒ 池没被压到(超卖档没生效)");
-    assert!(running.sel.view_steps() > 0, "视图没驱动 decode");
+    assert!(running.telemetry.sel.view_steps() > 0, "视图没驱动 decode");
     assert_eq!(
-        running.sel.view_fallbacks(),
+        running.telemetry.sel.view_fallbacks(),
         0,
         "视图回退(占位符/视图缺位?)"
     );
@@ -3997,7 +4140,7 @@ pub async fn gpu_08b_index_probe() {
         return;
     };
     let dir = asset_dir();
-    let mut engine = Engine::new(index_probe_config(ordinal)).expect("构造");
+    let mut engine = EngineBuilder::new(index_probe_config(ordinal)).expect("构造");
     let loaded = engine.loader().load_qwen35_0_8b(&dir).await.expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
     index_probe_scenario(&mut running, true).await;
@@ -4016,7 +4159,7 @@ pub async fn cpu_mock_index_probe() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(index_probe_config(0), face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(index_probe_config(0), face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -4068,7 +4211,7 @@ fn offload_probe_config(ordinal: usize) -> EngineConfig {
 
 /// **store 演示台场景体(face 无关)** —— GPU 真卡档与 CPU mock 档**共用同一份
 /// 断言**(三门口 + 兜底驱逐 + 批面):§18 的 mock 价值就在"同一门"上。
-async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>) {
+async fn offload_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
     // prompt 先算好(借用 `running.boot.tok` 只在这里一次;下面要 &mut *running)
     let mk = |i: usize, target: usize| -> String {
         let mut body = String::new();
@@ -4096,7 +4239,7 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
     // 保洁按链把 A+B(各 3 块)整条沉到宿主(内容不丢,不是被同步驱逐掉)
     let _ = probe_run_turn(&mut *running, &long).await;
 
-    let rep = running.bank.leg_stats();
+    let rep = running.memory.leg_stats();
     eprintln!(
         "[s3-3b] 轮 3 后:自由槽 {}/{} · 缓存 {} 块 · 宿主 {} 块 / {:.2}MiB · 换出 {} 次 {}KiB(drop {} / 同步驱逐 canary —)",
         rep.slots_free,
@@ -4113,7 +4256,7 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
     // **27B 的真实几何**(16 全注意力层 × hkv4 × hd256 × 页 32 ⇒ 每块 ≈ 2.1MiB)
     // 与 W=64 的工作集,看是否同量级。
     {
-        let st = running.sel.stage();
+        let st = running.telemetry.sel.stage();
         eprintln!("[b3e] {}", st.line());
         let bpb27 = 16 * 32 * 4 * 256 * 2 * 2; // 每块 K+V 字节(27B)
         let wset = 64usize;
@@ -4151,7 +4294,7 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
         let mut diag = |tag: &str, p: &str| {
             let wrapped = running.boot.tok.chat_wrap(p);
             let ids = running.boot.tok.encode(&wrapped);
-            let hit = running.bank.match_prefix(&ids).expect("match").0;
+            let hit = running.memory.bank.match_prefix(&ids).expect("match").0;
             let rows: Vec<String> = hit
                 .hashes
                 .iter()
@@ -4163,6 +4306,7 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
                         if s.is_some() { "dev" } else { "host" },
                         // S2:在场性查 **store 的层账**(设备/宿主都算)
                         if running
+                            .memory
                             .bank
                             .state_locate(owl_store::SnapKey::at_boundary(*h))
                             .is_some()
@@ -4186,8 +4330,8 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
         diag("链B", &hot[1]);
         eprintln!(
             "[s3-3b] 诊断 快照池:cap={} used={}",
-            running.dev.pool.snap_capacity(),
-            running.dev.pool.snap_used()
+            running.device.snap_capacity(),
+            running.device.snap_used()
         );
     }
 
@@ -4198,7 +4342,7 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
     let cold = cold_text.as_deref().expect("轮 1 冷启动基线在场");
     assert_eq!(text, cold, "门③:命中路径输出必须与冷启动逐字节一致");
 
-    let rep2 = running.bank.leg_stats();
+    let rep2 = running.memory.leg_stats();
     eprintln!(
         "[s3-3b] 轮 4 后:宿主 {} 块 / {:.2}MiB · 换出 {} 块/{} 命令 · 回灌 {} 块/{} 命令 · 同步驱逐 canary {}",
         rep2.host_blocks,
@@ -4224,7 +4368,7 @@ async fn offload_probe_scenario<D: DeviceClient>(running: &mut RunningEngine<D>)
 }
 
 /// 跑一个 turn 到完成(探针共用;返回生成全文)。
-async fn probe_run_turn<D: DeviceClient>(running: &mut RunningEngine<D>, prompt: &str) -> String {
+async fn probe_run_turn<D: DeviceClient>(running: &mut Engine<D>, prompt: &str) -> String {
     let (_, tid) = running.submit_session(None, prompt, 8).expect("submit");
     let mut n = 0usize;
     loop {
@@ -4250,7 +4394,7 @@ async fn probe_run_turn<D: DeviceClient>(running: &mut RunningEngine<D>, prompt:
 ///   cargo test -p owl-engine --features e2e --test engine_e2e -- --test-threads=1 --nocapture
 /// ```
 /// 口径(全部来自真分配账,禁止按公式估):
-/// - `weights` = live(装载后) − live(Engine::new 后);
+/// - `weights` = live(装载后) − live(EngineBuilder::new 后);
 /// - 固定面 = live(run 后) − live(装载后),再按**池几何**拆出 KV 池 / GDN 格 /
 ///   快照池 / 草稿池;余项 = **运行底价**(图 slab + 激活 + CUDA ctx + 表件);
 /// - turn 期 live 峰值由 200µs 采样线程给(瞬态面)。
@@ -4274,7 +4418,7 @@ pub async fn gpu_08b_budget_probe() {
         );
     };
 
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 4096,
         prefill_chunk: 32,
@@ -4297,7 +4441,7 @@ pub async fn gpu_08b_budget_probe() {
 
     // 池几何先**拷出来**(下面要 &mut running 跑 turn;借用不重叠)
     let (nb, nb_kv, page, n_full, n_gdn, kv_is_fp8, gdn_slots, snap_slots, paged) = {
-        let pool = &running.dev.pool;
+        let pool = &running.device.dev.pool;
         (
             pool.geom.nb,
             pool.geom.nb_kv,
@@ -4311,13 +4455,13 @@ pub async fn gpu_08b_budget_probe() {
         )
     };
     let (block_bytes, gdn_row_bytes) = {
-        let pool = &running.dev.pool;
+        let pool = &running.device.dev.pool;
         (pool.block_bytes(), pool.gdn_row_bytes())
     };
     let kv_pool = (nb_kv * block_bytes) as u64;
     let gdn_pool = (gdn_slots * gdn_row_bytes) as u64;
     let (snap_pool, draft_pool) = {
-        let pool = &running.dev.pool;
+        let pool = &running.device.dev.pool;
         (
             pool.snapshot_pool_bytes() as u64,
             pool.draft_pool_bytes() as u64,
@@ -4428,7 +4572,7 @@ runtime_floor_bytes={runtime_floor} draft_pool_bytes={draft_pool} gdn_row_bytes=
         let mut knobs = EngineKnobs::default();
         // 绝对上限键已退休；用拉满 reserve 模拟同一道硬预算门。
         knobs.cuda.vram_activation_reserve = 1 << 20;
-        let mut e2 = Engine::new(EngineConfig {
+        let mut e2 = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 4096,
             prefill_chunk: 32,
@@ -4484,7 +4628,7 @@ pub async fn gpu_08b_fuse_text_parity() {
             ..Default::default()
         }; // greedy
         knobs.env.gdn.fused_decode = true;
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 128,
             prefill_chunk: 16,
@@ -4507,7 +4651,7 @@ pub async fn gpu_08b_fuse_text_parity() {
     assert_eq!(b1, b2, "fused greedy 跨 boot 确定性");
 }
 
-pub async fn gpu_two_turns_lifecycle(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_two_turns_lifecycle(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(ordinal) = gpu_ordinal() else {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
         return;
@@ -4515,10 +4659,10 @@ pub async fn gpu_two_turns_lifecycle(shared: Option<&mut RunningEngine<crate::Gp
     let dir = asset_dir();
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: 64,
                 prefill_chunk: 16,
@@ -4532,11 +4676,11 @@ pub async fn gpu_two_turns_lifecycle(shared: Option<&mut RunningEngine<crate::Gp
     };
     assert!(
         matches!(
-            running.capture_outcome(),
+            running.device.capture_outcome(),
             crate::graph_plan::PlanOutcome::Captured
         ),
         "真模型捕获应成功(回放态),得 {:?}",
-        running.capture_outcome()
+        running.device.capture_outcome()
     );
 
     let t1 = running.submit("Hello, who are you?", 16).expect("t1");
@@ -4573,7 +4717,7 @@ pub async fn gpu_two_turns_lifecycle(shared: Option<&mut RunningEngine<crate::Gp
 /// GPU 门控:同会话连续 turn(S0 验收)—— turn2 应命中账本
 /// (跳过 GDN 重置,只 prefill 增量段);临时会话路径由生命周期
 /// 测试覆盖,此处验 Some(id) 连续性 + 收口账推进。
-pub async fn gpu_session_continuity(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_session_continuity(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(ordinal) = gpu_ordinal() else {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
         return;
@@ -4581,10 +4725,10 @@ pub async fn gpu_session_continuity(shared: Option<&mut RunningEngine<crate::Gpu
     let dir = asset_dir();
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: 256,
                 prefill_chunk: 32,
@@ -4606,7 +4750,7 @@ pub async fn gpu_session_continuity(shared: Option<&mut RunningEngine<crate::Gpu
     eprintln!("[test] t{t1}(session {sid}): {text1}");
     assert!(!text1.trim().is_empty());
     assert!(
-        running.session_len(sid).unwrap_or(0) > 0,
+        running.memory.session_len(sid).unwrap_or(0) > 0,
         "turn1 收口账非零"
     );
 
@@ -4625,7 +4769,7 @@ pub async fn gpu_session_continuity(shared: Option<&mut RunningEngine<crate::Gpu
 
     // 收口验证:账本应推到 turn2 全量 + 生成段;记忆质量(答“七”)
     // 属 S3 金标验收,此处不断言文本内容
-    let cached = running.session_len(sid).expect("账在");
+    let cached = running.memory.session_len(sid).expect("账在");
     assert!(cached > 0, "同会话收口后账本非零");
 }
 
@@ -4634,7 +4778,7 @@ pub async fn gpu_session_continuity(shared: Option<&mut RunningEngine<crate::Gpu
 /// 旧 OWL_MAX_KV=256 滑窗截断下物理不可过(暗号在窗外)。兼验收:
 /// 4k 预算守卫、分页 prefill 百级 chunk、v1 decode 长程、同会话
 /// turn2(前缀失配回退全量路径 @4k)。
-pub async fn gpu_longctx_4k_prefix_qa(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_longctx_4k_prefix_qa(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(ordinal) = gpu_ordinal() else {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
         return;
@@ -4643,10 +4787,10 @@ pub async fn gpu_longctx_4k_prefix_qa(shared: Option<&mut RunningEngine<crate::G
     let seq: usize = owl_shared::env_reader::parse_or("OWL_E2E_SEQ", 4096);
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: seq,
                 prefill_chunk: 32,
@@ -4747,9 +4891,9 @@ pub async fn gpu_longctx_4k_prefix_qa(shared: Option<&mut RunningEngine<crate::G
         // **S2(§25.1①)**:turn 止后账本归到**块边界**(尾块随表释放)⇒
         // `cached_len` 可比 prompt 少不到一页(≤31 tok),不是"账没收口"。
         assert!(
-            running.session_len(sid).unwrap_or(0) + 32 > n_tok,
+            running.memory.session_len(sid).unwrap_or(0) + 32 > n_tok,
             "账本收口(块对齐):{} vs prompt {n_tok}",
-            running.session_len(sid).unwrap_or(0)
+            running.memory.session_len(sid).unwrap_or(0)
         );
     }
 }
@@ -4789,7 +4933,7 @@ pub async fn gpu_longctx_fi_direct_gate() {
             owl_models::env::KvQuant::None
         };
         knobs.env.attn.fi = fi; // ← 唯一变量:读核(FI 直读 vs 自研 chunked/split)
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: seq,
             prefill_chunk: 32,
@@ -4881,7 +5025,7 @@ pub async fn gpu_w4a16_marlin_e2e() {
         ));
         return;
     }
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 256,
         prefill_chunk: 32,
@@ -4896,11 +5040,11 @@ pub async fn gpu_w4a16_marlin_e2e() {
     let mut running = engine.run(loaded).await.expect("装配");
     assert!(
         matches!(
-            running.capture_outcome(),
+            running.device.capture_outcome(),
             crate::graph_plan::PlanOutcome::Captured
         ),
         "W4A16 decode 图应捕获成功(回放态),得 {:?}",
-        running.capture_outcome()
+        running.device.capture_outcome()
     );
     let t0 = std::time::Instant::now();
     let t1 = running
@@ -4921,7 +5065,7 @@ pub async fn gpu_w4a16_marlin_e2e() {
 /// GEMM_W4A16_AWQ)+ 图捕获 + 生成。门控 ckpt:27b-awq = 检查点
 /// 目录(models/cyankiwi/Qwen3.8-27B-AWQ-INT4);未设则 skip。
 /// VRAM 预算:权重 ~17.5GB + KV/GDN 状态 ~1.3GB → 3090 Ti 24G。
-pub async fn gpu_awq27b_marlin_e2e(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_awq27b_marlin_e2e(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(dir) = owl_shared::testkit::resource("ckpt:27b-awq") else {
         owl_shared::testkit::report::skip("ckpt:27b-awq 未设(cyankiwi 检查点目录)");
         return;
@@ -4935,10 +5079,10 @@ pub async fn gpu_awq27b_marlin_e2e(shared: Option<&mut RunningEngine<crate::GpuF
     let _t0 = std::time::Instant::now();
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: 256,
                 prefill_chunk: 32,
@@ -4962,11 +5106,11 @@ pub async fn gpu_awq27b_marlin_e2e(shared: Option<&mut RunningEngine<crate::GpuF
     assert!(
         owl_shared::env_reader::flag("OWL_NO_GRAPH")
             || matches!(
-                running.capture_outcome(),
+                running.device.capture_outcome(),
                 crate::graph_plan::PlanOutcome::Captured
             ),
         "27B decode 图应捕获成功,得 {:?}",
-        running.capture_outcome()
+        running.device.capture_outcome()
     );
     let t1 = running.submit("用一句话介绍长城。", 16).expect("submit");
     let t2 = std::time::Instant::now();
@@ -4978,6 +5122,7 @@ pub async fn gpu_awq27b_marlin_e2e(shared: Option<&mut RunningEngine<crate::GpuF
     // 刀D 取证:层间原生时间线(OWL_TS_PROBE;clock64 @~1.98GHz)
     if owl_shared::env_reader::flag("OWL_TS_PROBE") {
         let raw = match running
+            .device
             .dev
             .graphs
             .session
@@ -5011,7 +5156,7 @@ pub async fn gpu_awq27b_marlin_e2e(shared: Option<&mut RunningEngine<crate::GpuF
 /// ① B 的 turn 前后,A 的块链/账本逐字节不受扰;② A/B 物理块互异
 /// (无前缀缓存时零共享);③ 双会话产出非空。隔离 = 块管理器的
 /// 直接行为证据(块链不同 ⇒ KV 物理槽不同)。
-pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_multi_session_isolation(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(ordinal) = gpu_ordinal() else {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
         return;
@@ -5019,10 +5164,10 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate
     let dir = asset_dir();
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: 256,
                 prefill_chunk: 32,
@@ -5051,14 +5196,18 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate
     let ta1_text = drive_turn(&mut *running, ta1).await;
     eprintln!("[test] A1: {ta1_text}");
     assert!(!ta1_text.trim().is_empty());
-    let a_len_1 = running.session_len(101).expect("A 账在");
+    let a_len_1 = running.memory.session_len(101).expect("A 账在");
     assert!(a_len_1 > 0, "A 账本非空");
     // 判据 = 内容身份面:A 的链在缓存里(≥1 整块),且 B 的 turn 不动它。
     let a_tokens: Vec<u32> = running
         .boot
         .tok
         .encode(&running.boot.tok.chat_wrap(a_prompt.as_str()));
-    let (a_hit_1, _) = running.bank.match_prefix(&a_tokens).expect("A 命中查询");
+    let (a_hit_1, _) = running
+        .memory
+        .bank
+        .match_prefix(&a_tokens)
+        .expect("A 命中查询");
     assert!(a_hit_1.matched_blocks >= 1, "A 的历史应进缓存(内容身份)");
 
     let (_, tb1) = running
@@ -5069,13 +5218,17 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate
     assert!(!tb1_text.trim().is_empty());
 
     // 隔离断言 ①:B 的 turn 后,A 的**内容链**与账本都不变
-    let (a_hit_2, _) = running.bank.match_prefix(&a_tokens).expect("A 命中查询");
+    let (a_hit_2, _) = running
+        .memory
+        .bank
+        .match_prefix(&a_tokens)
+        .expect("A 命中查询");
     assert_eq!(
         a_hit_1.hashes, a_hit_2.hashes,
         "B 的 turn 不得扰动 A 的内容链(身份逐块一致)"
     );
     assert_eq!(
-        running.session_len(101),
+        running.memory.session_len(101),
         Some(a_len_1),
         "B 的 turn 不得扰动 A 账本"
     );
@@ -5084,7 +5237,11 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate
         .boot
         .tok
         .encode(&running.boot.tok.chat_wrap("我的代号是贝塔。"));
-    let (b_hit, _) = running.bank.match_prefix(&b_tokens).expect("B 命中查询");
+    let (b_hit, _) = running
+        .memory
+        .bank
+        .match_prefix(&b_tokens)
+        .expect("B 命中查询");
     assert!(
         b_hit.hashes.iter().all(|h| !a_hit_2.hashes.contains(h)),
         "A/B 内容身份互异(链哈希不得相交)"
@@ -5103,7 +5260,7 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate
     eprintln!("[test] A2: {ta2_text}");
     assert!(!ta2_text.trim().is_empty());
     assert!(
-        running.session_len(101).unwrap_or(0) >= a_len_1,
+        running.memory.session_len(101).unwrap_or(0) >= a_len_1,
         "A 账本推进"
     );
 }
@@ -5112,7 +5269,7 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut RunningEngine<crate
 /// 二轮:A 建档(块链 + 快照登记),B 同前缀 + 异尾 → 块链复用 +
 /// 快照恢复,prefill 只算尾部。机械断言:B 的 prefill chunk 数 ≪ A;
 /// B 块链前缀与 A 物理共享;TTFT 可测下降。
-pub async fn gpu_prefix_cache_hit(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_prefix_cache_hit(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(ordinal) = gpu_ordinal() else {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
         return;
@@ -5120,10 +5277,10 @@ pub async fn gpu_prefix_cache_hit(shared: Option<&mut RunningEngine<crate::GpuFa
     let dir = asset_dir();
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: 512,
                 prefill_chunk: 32,
@@ -5231,8 +5388,16 @@ pub async fn gpu_prefix_cache_hit(shared: Option<&mut RunningEngine<crate::GpuFa
         .boot
         .tok
         .encode(&running.boot.tok.chat_wrap(prompt_b.as_str()));
-    let (hit_a, _) = running.bank.match_prefix(&a_ids).expect("A 命中查询");
-    let (hit_b, _) = running.bank.match_prefix(&b_ids).expect("B 命中查询");
+    let (hit_a, _) = running
+        .memory
+        .bank
+        .match_prefix(&a_ids)
+        .expect("A 命中查询");
+    let (hit_b, _) = running
+        .memory
+        .bank
+        .match_prefix(&b_ids)
+        .expect("B 命中查询");
     let shared = hit_b
         .hashes
         .iter()
@@ -5244,7 +5409,7 @@ pub async fn gpu_prefix_cache_hit(shared: Option<&mut RunningEngine<crate::GpuFa
         "B 应命中 ≥8 块,得 {}",
         hit_b.matched_blocks
     );
-    let rep = running.bank.leg_stats();
+    let rep = running.memory.leg_stats();
     assert!(
         rep.cached_blocks >= 8,
         "缓存面应有 ≥8 条目,得 {}",
@@ -5260,7 +5425,7 @@ pub async fn gpu_prefix_cache_hit(shared: Option<&mut RunningEngine<crate::GpuFa
 /// greedy(模板已含 thinking-off 空 think 块),验收 = 回答非空 +
 /// 无退化复读(启发式:任意 2-8 字片段连现 4 次即退化)。
 /// 输出全文打印供人工判读;复读启发式是底线门不是质量门。
-pub async fn gpu_27b_chat_inference(shared: Option<&mut RunningEngine<crate::GpuFace>>) {
+pub async fn gpu_27b_chat_inference(shared: Option<&mut Engine<crate::GpuFace>>) {
     let Some(dir) = owl_shared::testkit::resource("ckpt:27b-awq") else {
         owl_shared::testkit::report::skip("ckpt:27b-awq 未设(cyankiwi 检查点目录)");
         return;
@@ -5273,10 +5438,10 @@ pub async fn gpu_27b_chat_inference(shared: Option<&mut RunningEngine<crate::Gpu
     let ordinal = gpu_ordinal().expect("OWL_TEST_DEVICE");
     // 共享装载(§四.1);None = 单跑自带装载
     let mut own;
-    let running: &mut RunningEngine<crate::GpuFace> = match shared {
+    let running: &mut Engine<crate::GpuFace> = match shared {
         Some(r) => r,
         None => {
-            let mut engine = Engine::new(EngineConfig {
+            let mut engine = EngineBuilder::new(EngineConfig {
                 device_ordinal: ordinal,
                 max_context_length_tokens: 1024,
                 prefill_chunk: 128,
@@ -5391,7 +5556,7 @@ pub async fn gpu_batch_decode_matches_serial() {
         return;
     };
     let dir = asset_dir();
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 256,
         prefill_chunk: 32,
@@ -5406,14 +5571,14 @@ pub async fn gpu_batch_decode_matches_serial() {
     let loaded = engine.loader().load_qwen35_0_8b(&dir).await.expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
     assert!(
-        running.has_batch_graph(),
+        running.device.has_batch_graph(),
         "合批图应捕获成功(否则测的是 eager 臂)"
     );
 
     let p1 = "用一句话介绍长城。";
     let p2 = "What is the capital of France?";
     // 串行臂:两题各自单跑(只有一活跃 ⇒ 批门不触发)
-    async fn drive(r: &mut RunningEngine<crate::GpuFace>, id: u64) -> String {
+    async fn drive(r: &mut Engine<crate::GpuFace>, id: u64) -> String {
         loop {
             match r.pump().await.expect("pump") {
                 TurnEvent::Completed { turn, text, .. } if turn == id => return text,
@@ -5427,7 +5592,7 @@ pub async fn gpu_batch_decode_matches_serial() {
     let a1 = drive(&mut running, s1).await;
     let s2 = running.submit(p2, 16).expect("submit serial t2");
     let a2 = drive(&mut running, s2).await;
-    assert!(running.batch_steps() == 0, "串行臂不应走批路径");
+    assert!(running.telemetry.batch_steps() == 0, "串行臂不应走批路径");
     eprintln!("[batch][serial] A={a1:?}\n[batch][serial] B={a2:?}");
 
     // ── 合批臂:两 turn 同时在场 ──
@@ -5446,12 +5611,15 @@ pub async fn gpu_batch_decode_matches_serial() {
     let (b1, b2) = (b1.expect("t1 完成"), b2.expect("t2 完成"));
     eprintln!("[batch][concurrent] A={b1:?}\n[batch][concurrent] B={b2:?}");
     assert!(
-        running.batch_steps() > 0,
+        running.telemetry.batch_steps() > 0,
         "合批路径必须真被走到(batch_steps=0)"
     );
     assert_eq!(a1, b1, "会话 A:合批 ≠ 串行");
     assert_eq!(a2, b2, "会话 B:合批 ≠ 串行");
-    eprintln!("[batch] ✅ 贪心逐字相同;批步数 = {}", running.batch_steps());
+    eprintln!(
+        "[batch] ✅ 贪心逐字相同;批步数 = {}",
+        running.telemetry.batch_steps()
+    );
 
     // ── 采样档腿:固定 seed + 温度(图内 logits 行切片 → per-turn sample)──
     let opts = || crate::turn::TurnOpts {
@@ -5502,7 +5670,10 @@ pub async fn gpu_batch_decode_matches_serial() {
     let (_sid2, queued) = running
         .submit_session(Some(77), p2, 8)
         .expect("同会话第二个应排队而不是拒");
-    assert!(running.queue_len() >= 2, "两个同会话 turn 都应在队里");
+    assert!(
+        running.ingress.queue_len() >= 2,
+        "两个同会话 turn 都应在队里"
+    );
     let _ = drive(&mut running, live).await;
     let _ = drive(&mut running, queued).await;
 }
@@ -5522,7 +5693,7 @@ pub async fn gpu_batch_decode_bench_27b() {
         return;
     };
     let max_new = 64usize;
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 2048,
         prefill_chunk: 256,
@@ -5546,7 +5717,7 @@ pub async fn gpu_batch_decode_bench_27b() {
         .await
         .expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
-    assert!(running.has_batch_graph(), "27B 合批图应捕获成功");
+    assert!(running.device.has_batch_graph(), "27B 合批图应捕获成功");
     let p1 = "用一段话解释什么是量子纠缠。";
     let p2 = "Explain briefly how a transformer works.";
 
@@ -5575,7 +5746,7 @@ pub async fn gpu_batch_decode_bench_27b() {
     }
     let serial_wall = first_token_at.unwrap().elapsed();
     let _ = t0;
-    let serial_steps = running.batch_steps();
+    let serial_steps = running.telemetry.batch_steps();
     assert_eq!(serial_steps, 0, "串行臂不应走批路径");
 
     // 合批臂
@@ -5612,7 +5783,7 @@ pub async fn gpu_batch_decode_bench_27b() {
         }
     }
     let batch_wall = first_token_at.unwrap().elapsed();
-    let batch_steps = running.batch_steps();
+    let batch_steps = running.telemetry.batch_steps();
     assert!(batch_steps > 0, "合批臂没走批路径");
     assert_eq!(texts[0], done[0].clone().unwrap(), "A 输出不一致");
     assert_eq!(texts[1], done[1].clone().unwrap(), "B 输出不一致");
@@ -5632,11 +5803,11 @@ pub async fn gpu_batch_decode_bench_27b() {
 /// schedule_decision_surface / two_turns_lifecycle / session_continuity /
 /// multi_session_isolation / prefix_cache_hit / longctx_4k_prefix_qa)。
 /// 装载本身即一步测试(构造+装载+装配+捕获态断言+计时)。
-pub async fn boot_08b(max_context_length: usize) -> RunningEngine<crate::GpuFace> {
+pub async fn boot_08b(max_context_length: usize) -> Engine<crate::GpuFace> {
     let ordinal = gpu_ordinal().expect("OWL_TEST_DEVICE");
     let dir = asset_dir();
     let t0 = std::time::Instant::now();
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: max_context_length,
         prefill_chunk: 32,
@@ -5647,11 +5818,11 @@ pub async fn boot_08b(max_context_length: usize) -> RunningEngine<crate::GpuFace
     let running = engine.run(loaded).await.expect("装配");
     assert!(
         matches!(
-            running.capture_outcome(),
+            running.device.capture_outcome(),
             crate::graph_plan::PlanOutcome::Captured
         ),
         "0.8B 装载应捕获成功(回放态),得 {:?}",
-        running.capture_outcome()
+        running.device.capture_outcome()
     );
     eprintln!(
         "[e2e] 0.8B 默认档装载完成 {:?}(max_context_length={max_context_length})",
@@ -5662,14 +5833,14 @@ pub async fn boot_08b(max_context_length: usize) -> RunningEngine<crate::GpuFace
 
 /// **27B 默认档共享装载**(chat_inference / awq27b_marlin_e2e 共用;
 /// 27B 装载 ~24-32s/次,重复装载 = 纯浪费)。
-pub async fn boot_27b_default() -> RunningEngine<crate::GpuFace> {
+pub async fn boot_27b_default() -> Engine<crate::GpuFace> {
     let dir = std::path::PathBuf::from(
         owl_shared::testkit::resource("ckpt:27b-awq").expect("ckpt:27b-awq"),
     );
     assert!(dir.exists(), "检查点目录不存在: {dir:?}");
     let ordinal = gpu_ordinal().expect("OWL_TEST_DEVICE");
     let t0 = std::time::Instant::now();
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 1024,
         prefill_chunk: 128,
@@ -5695,11 +5866,11 @@ pub async fn boot_27b_default() -> RunningEngine<crate::GpuFace> {
     eprintln!("[e2e] 27B 装配+图捕获 {:?}", t_run.elapsed());
     assert!(
         matches!(
-            running.capture_outcome(),
+            running.device.capture_outcome(),
             crate::graph_plan::PlanOutcome::Captured
         ),
         "27B 装载应捕获成功(回放态),得 {:?}",
-        running.capture_outcome()
+        running.device.capture_outcome()
     );
     eprintln!("[e2e] 27B 默认档装载完成 {:?}", t0.elapsed());
     running
@@ -5715,7 +5886,7 @@ pub async fn gpu_27b_raw_completion_diag() {
         return;
     }
     let ordinal = gpu_ordinal().expect("OWL_TEST_DEVICE");
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 512,
         prefill_chunk: 128,
@@ -5784,7 +5955,7 @@ pub async fn gpu_spec_identity_gate() {
             knobs.fi_plan_bake = Some(128); // ≥ max_context_length(本门 max_context_length_tokens=128)
             knobs.env.attn.verify_arm = owl_shared::config::VerifyArm::Fi;
         }
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 128,
             prefill_chunk: 16,
@@ -5800,6 +5971,7 @@ pub async fn gpu_spec_identity_gate() {
                 .expect("submit");
             let text = drive_turn(&mut running, id).await;
             let toks = running
+                .memory
                 .bank
                 .session_opt(sid)
                 .map(|s| s.tokens.clone())
@@ -5818,6 +5990,7 @@ pub async fn gpu_spec_identity_gate() {
                 .expect("submit(ignore_eos)");
             let text_ie = drive_turn(&mut running, id_ie).await;
             let n = running
+                .memory
                 .bank
                 .session_opt(sid_ie)
                 .map(|s| s.tokens.len())
@@ -5828,7 +6001,7 @@ pub async fn gpu_spec_identity_gate() {
                 "预算尽 turn 应跑满 8 tok,得 {n}(终态事件是否送达见 panic 信息)"
             );
         }
-        let st = running.dev.spec_rt.stats;
+        let st = running.device.dev.spec_rt.stats;
         eprintln!(
             "[spec-gate] stats: rounds={} sum_m={} full={} partial={} zero={}",
             st.rounds, st.sum_m, st.full, st.partial, st.zero
@@ -5886,7 +6059,7 @@ pub async fn gpu_spec_identity_gate_27b() {
         dir: &str,
         max_context_length_tokens: usize,
         gate_depth: usize,
-    ) -> RunningEngine<crate::GpuFace> {
+    ) -> Engine<crate::GpuFace> {
         let mut knobs = EngineKnobs {
             sampler_enabled: false,
             ..Default::default()
@@ -5915,7 +6088,7 @@ pub async fn gpu_spec_identity_gate_27b() {
             knobs.fi_plan_bake = Some(max_context_length_tokens); // ≥ max_context_length(本门 max_context_length_tokens)
             knobs.env.attn.verify_arm = owl_shared::config::VerifyArm::Fi;
         }
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             // `_MIN_GEN_TOKENS = 1024` ⇒ room = max_context_length − prompt 必须 ≥ 1024
             // (老门 256 恒拒发 = 环境性红;2026-10-16 抬到 2048 —— 恒等门不比容量)
@@ -5939,20 +6112,21 @@ pub async fn gpu_spec_identity_gate_27b() {
 
     /// 单轮(`spec_depth = 0` = 不投机;>0 = 投机)
     async fn round(
-        running: &mut RunningEngine<crate::GpuFace>,
+        running: &mut Engine<crate::GpuFace>,
         spec_depth: usize,
         prompt: &str,
         tag: &str,
     ) -> (String, Vec<u32>) {
-        running.dev.spec_rt.depth = spec_depth;
+        running.device.dev.spec_rt.set_depth(spec_depth);
         let (sid, id) = running.submit_session(Some(7), prompt, 40).expect("submit");
         let text = drive_turn(running, id).await;
         let toks = running
+            .memory
             .bank
             .session_opt(sid)
             .map(|s| s.tokens.clone())
             .unwrap_or_default();
-        let st = running.dev.spec_rt.stats;
+        let st = running.device.dev.spec_rt.stats;
         eprintln!(
                 "[spec-gate-27b] {tag} spec_depth={spec_depth} stats: rounds={} sum_m={} full={} partial={} zero={}",
                 st.rounds, st.sum_m, st.full, st.partial, st.zero
@@ -5978,7 +6152,7 @@ pub async fn gpu_spec_identity_gate_27b() {
         ta_tokens, tb_tokens,
         "恒等门 27B(d{gate_depth}):token 账逐位一致"
     );
-    let leg = running.leg_stats();
+    let leg = running.memory.leg_stats();
     assert_eq!(
         leg.ops.ensure_evicted, 0,
         "Phase 2:MTP spec 轮不得回退到 ensure_for_len 同步驱逐"
@@ -6020,7 +6194,7 @@ pub async fn gpu_dflash2_identity_gate_27b() {
         dir: &str,
         ddir: &str,
         max_new: usize,
-    ) -> RunningEngine<crate::GpuFace> {
+    ) -> Engine<crate::GpuFace> {
         let mut knobs = EngineKnobs {
             sampler_enabled: false,
             ..Default::default()
@@ -6063,7 +6237,7 @@ pub async fn gpu_dflash2_identity_gate_27b() {
         } else {
             owl_models::module::QuantPlan::F16
         };
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: owl_shared::env_reader::parse_or(
                 "OWL_GATE_MAXSEQ",
@@ -6086,11 +6260,11 @@ pub async fn gpu_dflash2_identity_gate_27b() {
         let running = engine.run(loaded).await.expect("装配");
         assert!(
             matches!(
-                running.capture_outcome(),
+                running.device.capture_outcome(),
                 crate::graph_plan::PlanOutcome::Captured
             ),
             "带草稿装载应捕获成功,得 {:?}",
-            running.capture_outcome()
+            running.device.capture_outcome()
         );
         running
     }
@@ -6098,14 +6272,14 @@ pub async fn gpu_dflash2_identity_gate_27b() {
     /// 单轮(`spec_depth = 0` = 不投机 baseline;>0 = 投机)。
     /// spec_depth 是 `pub(crate)` 运行时可切字段(exec/spec.rs 每轮读)。
     async fn round(
-        running: &mut RunningEngine<crate::GpuFace>,
+        running: &mut Engine<crate::GpuFace>,
         spec_depth: usize,
         prompt: &str,
         max_new: usize,
         tag: &str,
     ) -> (String, Vec<u32>) {
         let prompt_len = prompt.chars().count(); // 近似(测试口径)
-        running.dev.spec_rt.depth = spec_depth;
+        running.device.dev.spec_rt.set_depth(spec_depth);
         let (sid, id) = running
             .submit_session(Some(7), prompt, max_new)
             .expect("submit");
@@ -6113,12 +6287,13 @@ pub async fn gpu_dflash2_identity_gate_27b() {
         let text = drive_turn(running, id).await;
         let t_gen = tg.elapsed();
         let toks = running
+            .memory
             .bank
             .session_opt(sid)
             .map(|s| s.tokens.clone())
             .unwrap_or_default();
         let gen_n = toks.len().saturating_sub(prompt_len);
-        let st = running.dev.spec_rt.stats;
+        let st = running.device.dev.spec_rt.stats;
         let al = if st.rounds > 0 {
             st.sum_m as f64 / st.rounds as f64
         } else {
@@ -6218,7 +6393,7 @@ pub async fn gpu_dflash2_identity_gate_27b() {
     );
     assert_eq!(ta, tb, "恒等门 DFlash2:greedy 真草稿 spec 文本 ≡ 无 spec");
     assert_eq!(ta_tokens, tb_tokens, "恒等门 DFlash2:token 账逐位一致");
-    let leg = running.leg_stats();
+    let leg = running.memory.leg_stats();
     assert_eq!(
         leg.ops.ensure_evicted, 0,
         "Phase 2:DFlash2 spec 轮不得回退到 ensure_for_len 同步驱逐"
@@ -6232,7 +6407,7 @@ pub async fn gpu_dflash2_identity_gate_27b() {
 }
 
 /// 泵到目标 turn 完成,回吐全文(其间事件仅观测)
-async fn drive_turn<D: DeviceClient>(running: &mut RunningEngine<D>, id: u64) -> String {
+async fn drive_turn<D: DeviceClient>(running: &mut Engine<D>, id: u64) -> String {
     loop {
         match running.pump().await.expect("pump") {
             TurnEvent::Idle => panic!("turn {id} 队列丢失"),
@@ -6268,7 +6443,7 @@ pub async fn gpu_gdn_slot_cross_probe() {
         ..Default::default()
     };
     knobs.prefix_cache = false;
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 512,
         prefill_chunk: 32,
@@ -6281,15 +6456,17 @@ pub async fn gpu_gdn_slot_cross_probe() {
 
     // ① boot 后初始态:双 slot 指纹 + slot1 非零字节数(alloc 应已清零)
     let s1_0 = running
+        .device
         .dev
         .pool
-        .gdn_slot_fingerprint(running.dev.graphs.session.face_mut(), 1)
+        .gdn_slot_fingerprint(running.device.dev.graphs.session.face_mut(), 1)
         .await
         .unwrap();
     let nz0 = running
+        .device
         .dev
         .pool
-        .gdn_slot_zero_check(running.dev.graphs.session.face_mut(), 1)
+        .gdn_slot_zero_check(running.device.dev.graphs.session.face_mut(), 1)
         .await
         .unwrap();
     eprintln!("[slot-probe] boot 后 slot1 非零字节 = {nz0}(期望 0 = alloc 清零生效)");
@@ -6303,21 +6480,24 @@ pub async fn gpu_gdn_slot_cross_probe() {
 
     // ③ turn 后双 slot 指纹
     let s1_1 = running
+        .device
         .dev
         .pool
-        .gdn_slot_fingerprint(running.dev.graphs.session.face_mut(), 1)
+        .gdn_slot_fingerprint(running.device.dev.graphs.session.face_mut(), 1)
         .await
         .unwrap();
     let s0_1 = running
+        .device
         .dev
         .pool
-        .gdn_slot_fingerprint(running.dev.graphs.session.face_mut(), 0)
+        .gdn_slot_fingerprint(running.device.dev.graphs.session.face_mut(), 0)
         .await
         .unwrap();
     let s1_nz = running
+        .device
         .dev
         .pool
-        .gdn_slot_zero_check(running.dev.graphs.session.face_mut(), 1)
+        .gdn_slot_zero_check(running.device.dev.graphs.session.face_mut(), 1)
         .await
         .unwrap();
     eprintln!("[slot-probe] turn 后 slot1 非零字节 = {s1_nz}(>0 = turn(slot0) 跨写了 slot1)");
@@ -6347,7 +6527,7 @@ pub async fn gpu_decode_marginal_bench() {
         knobs.gdn_slots = 1;
         knobs.snap_device_slots = 1;
         knobs.prefix_cache = false;
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 256,
             prefill_chunk: 32,
@@ -6372,6 +6552,7 @@ pub async fn gpu_decode_marginal_bench() {
         let _text = drive_turn(&mut running, id).await;
         let wall = t0.elapsed().as_secs_f64();
         let n = running
+            .memory
             .bank
             .session_opt(7)
             .map(|v| v.tokens.len())
@@ -6489,7 +6670,7 @@ pub async fn gpu_head_int8_gate() {
         knobs.gdn_slots = 1;
         knobs.snap_device_slots = 1;
         knobs.prefix_cache = false;
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 256,
             prefill_chunk: 32,
@@ -6510,6 +6691,7 @@ pub async fn gpu_head_int8_gate() {
         let (_sid, id) = running.submit_session(Some(7), prompt, n).expect("submit");
         let _ = drive_turn(&mut running, id).await;
         let toks = running
+            .memory
             .bank
             .session_opt(7)
             .map(|s| s.tokens.clone())
@@ -6539,7 +6721,7 @@ pub async fn gpu_head_int8_gate() {
         knobs.gdn_slots = 1;
         knobs.snap_device_slots = 1;
         knobs.prefix_cache = false;
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 256,
             prefill_chunk: 32,
@@ -6563,6 +6745,7 @@ pub async fn gpu_head_int8_gate() {
             let (_s, id) = running.submit_session(Some(sid), *p, n).expect("submit");
             let _ = drive_turn(&mut running, id).await;
             let t = running
+                .memory
                 .bank
                 .session_opt(sid)
                 .map(|s| s.tokens.clone())
@@ -6994,7 +7177,7 @@ async fn cancel_queued_turn_is_precise() {
     let (_s2, t2) = running
         .submit_session(Some(22), prompt_b, 8)
         .expect("submit B");
-    assert_eq!(running.queue_len(), 2, "两个 turn 都应排队");
+    assert_eq!(running.ingress.queue_len(), 2, "两个 turn 都应排队");
     // 取消 B(排队中)
     let ev = running.cancel_turn(t2).await.expect("排队 turn 应可取消");
     match ev {
@@ -7004,7 +7187,7 @@ async fn cancel_queued_turn_is_precise() {
         }
         other => panic!("应为 Failed,得到 {other:?}"),
     }
-    assert_eq!(running.queue_len(), 1, "A 不许连坐");
+    assert_eq!(running.ingress.queue_len(), 1, "A 不许连坐");
     // 幂等:再取消 = None
     assert!(running.cancel_turn(t2).await.is_none(), "重复取消应 None");
     // A 仍能跑完(取消没伤到队列结构)
@@ -7032,11 +7215,11 @@ async fn cancel_session_targets_only_that_session() {
     let (_s2, t2) = running
         .submit_session(Some(8), prompt_b, 8)
         .expect("submit B");
-    assert_eq!(running.queue_len(), 1, "B 应排队");
+    assert_eq!(running.ingress.queue_len(), 1, "B 应排队");
     // 按会话 8 取消 ⇒ 只掉 B
     let ev = running.cancel_session(8).await.expect("会话 8 应有 turn");
     assert!(matches!(ev, TurnEvent::Failed { turn, .. } if turn == t2));
-    assert_eq!(running.queue_len(), 0);
+    assert_eq!(running.ingress.queue_len(), 0);
     // A 不受影响:跑到 Completed
     let mut done = false;
     for _ in 0..512 {
@@ -7089,7 +7272,7 @@ async fn abort_publishes_written_prompt_prefix() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -7115,7 +7298,7 @@ async fn abort_publishes_written_prompt_prefix() {
     }
     let prompt_a = format!("{body}清单结束。按约定,暗号重复一遍:暗号是「");
     let prompt_b = format!("{prompt_a}蓝鲸二十一号」。\n\n好,现在请用一句话总结上面清单的风格。");
-    let page = running.dev.pool.geom.page;
+    let page = running.device.dev.pool.geom.page;
 
     // ── A:跑到生成中段再取消(先让 prefill 全部落地)───────────────
     let (_sa, ta) = running
@@ -7156,7 +7339,7 @@ async fn abort_publishes_written_prompt_prefix() {
         // 整段命中时可能一个 Prefill 事件都没有；在每拍先记真值，
         // 不要只挂在 Prefill 分支上。
         if b_cached.is_none() {
-            b_cached = running.active_cached_len(tb);
+            b_cached = running.ingress.active_cached_len(tb);
         }
         match running.pump().await.expect("pump B") {
             TurnEvent::Prefill { turn, .. } if turn == tb => {
@@ -7208,7 +7391,7 @@ async fn same_session_queues_instead_of_rejecting() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU mock)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -7222,10 +7405,10 @@ async fn same_session_queues_instead_of_rejecting() {
     let (_, b) = running
         .submit_session(Some(77), p2, 4)
         .expect("同会话第二个应排队（P4 不再硬拒）");
-    assert_eq!(running.queue_len(), 2, "两个都应在队里");
+    assert_eq!(running.ingress.queue_len(), 2, "两个都应在队里");
     // 按会话点名（断流取消用）：活跃在前，其后按提交序
     assert_eq!(
-        running.session_turns(77),
+        running.ingress.session_turns(77),
         vec![a, b],
         "会话 turn 集应保持提交序（活跃/最早排队优先）"
     );
@@ -7234,9 +7417,9 @@ async fn same_session_queues_instead_of_rejecting() {
     loop {
         // **串行不变量**：同会话任何时刻至多一个活跃 turn
         assert!(
-            running.active_len() <= 1,
+            running.ingress.active_len() <= 1,
             "同会话出现了并行 turn(active={})",
-            running.active_len()
+            running.ingress.active_len()
         );
         match running.pump().await.expect("pump") {
             TurnEvent::Completed { turn, .. } => {
@@ -7300,7 +7483,7 @@ pub async fn gpu_vlm_image_baseline() {
         owl_shared::testkit::report::skip(format_args!("0.8B 资产不在 {}", dir.display()));
         return;
     }
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 512,
         prefill_chunk: 32,
@@ -7318,6 +7501,7 @@ pub async fn gpu_vlm_image_baseline() {
     let mut running = engine.run(loaded).await.expect("装配");
 
     let img_tok = running
+        .device
         .dev
         .boot
         .vlm
@@ -7470,7 +7654,7 @@ pub async fn gpu_vlm_first_turn_probe(first_image: bool) {
         owl_shared::testkit::report::skip(format_args!("0.8B 资产不在 {}", dir.display()));
         return;
     }
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 512,
         prefill_chunk: 32,
@@ -7580,7 +7764,7 @@ pub async fn gpu_vlm_first_turn_probe_27b(first_image: bool) {
     };
     let dir = std::path::PathBuf::from(dir);
     let t0 = std::time::Instant::now();
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 1024,
         prefill_chunk: 128,
@@ -7603,7 +7787,7 @@ pub async fn gpu_vlm_first_turn_probe_27b(first_image: bool) {
     let mut running = engine.run(loaded).await.expect("装配");
     eprintln!("[f1-27b] 装载+装配 {:?}", t0.elapsed());
     assert!(
-        running.dev.boot.vlm.is_some(),
+        running.device.dev.boot.vlm.is_some(),
         "[vision] enabled = true 必须有视觉塔(27B)"
     );
 
@@ -7701,7 +7885,7 @@ pub async fn gpu_image_evict_gate() {
         owl_shared::testkit::report::skip(format_args!("0.8B 资产不在 {}", dir.display()));
         return;
     }
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 768,
         prefill_chunk: 64,
@@ -7727,14 +7911,15 @@ pub async fn gpu_image_evict_gate() {
         .expect("装载 0.8B+VLM");
     let mut running = engine.run(loaded).await.expect("装配");
 
-    let page = running.dev.pool.geom.page;
+    let page = running.device.dev.pool.geom.page;
     assert!(page >= 32 && page % 32 == 0, "页宽异常: {page}");
     let (hkv, hd) = {
-        let d = &running.dev.pool.geom.dims;
+        let d = &running.device.dev.pool.geom.dims;
         (d.hkv, d.hd)
     };
     let per_page_bytes = hkv * hd * page * 2; // f16
     let image_token = running
+        .device
         .dev
         .boot
         .vlm
@@ -7742,7 +7927,7 @@ pub async fn gpu_image_evict_gate() {
         .expect("VLM 必须装配")
         .cfg()
         .image_token;
-    let one = |r: &RunningEngine<crate::GpuFace>, t: &str| -> u32 {
+    let one = |r: &Engine<crate::GpuFace>, t: &str| -> u32 {
         let v = r.boot.tok.try_encode(t).expect("encode");
         assert_eq!(v.len(), 1, "{t} 应恰 1 token(得 {v:?})");
         v[0]
@@ -7751,7 +7936,7 @@ pub async fn gpu_image_evict_gate() {
         one(&running, "<|vision_start|>"),
         one(&running, "<|vision_end|>"),
     );
-    // pad 词与引擎**同一单源**（`RunningEngine::image_pad_token`）
+    // pad 词与引擎**同一单源**（`Engine::image_pad_token`）
     let pad_id = running.image_pad_token().expect("引擎 pad 词");
 
     // ── 预热轮（纯文本；消掉 F1 的“首轮+图”变量） ──
@@ -7849,7 +8034,7 @@ pub async fn gpu_image_evict_gate() {
     assert_eq!((spans1[0].end - spans1[0].start) % page, 0, "段长必须整页");
     let del = spans1[0];
     let (old_tokens, old_positions, old_spans, old_max) = {
-        let s = running.bank.session(sid).expect("会话账");
+        let s = running.memory.bank.session(sid).expect("会话账");
         assert_eq!(
             &s.tokens[..padded1.len()],
             &padded1[..],
@@ -7869,6 +8054,7 @@ pub async fn gpu_image_evict_gate() {
     let old_tags =
         crate::img_evict::block_tags_pos(old_tokens.len(), page, &old_spans, &old_positions);
     let (hit, _) = running
+        .memory
         .bank
         .match_prefix_tagged(&old_tokens, &old_tags)
         .expect("旧链命中");
@@ -7882,16 +8068,16 @@ pub async fn gpu_image_evict_gate() {
     // ── 读 K（全层；删点之后的整段 —— leave-gap 下这些页必须一字节不改） ──
     // 一条 `dtoh_batch` 读完一个槽的全部层（逐层一次往返会把门拖成分钟级）。
     async fn read_slot(
-        running: &mut RunningEngine<crate::GpuFace>,
+        running: &mut Engine<crate::GpuFace>,
         slot: u32,
         per_page_bytes: usize,
     ) -> Vec<Vec<u8>> {
-        let handles = running.dev.pool.kv_k_blocks();
+        let handles = running.device.dev.pool.kv_k_blocks();
         let off = slot as usize * per_page_bytes;
         let pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> =
             handles.iter().map(|b| (b, off, per_page_bytes)).collect();
         let all = {
-            let face = running.dev.graphs.session.face_mut();
+            let face = running.device.dev.graphs.session.face_mut();
             face.dtoh_batch(&pieces).await.expect("D2H K")
         };
         all.chunks_exact(per_page_bytes)
@@ -7950,7 +8136,7 @@ pub async fn gpu_image_evict_gate() {
     assert!(!deleted_slots.is_empty(), "被删图应有设备槽");
     for slot in &deleted_slots {
         assert!(
-            running.bank.slot_refs(*slot) > 0,
+            running.memory.bank.slot_refs(*slot) > 0,
             "删除前 {slot} 应仍有缓存引用（否则本门没有可验对象）"
         );
     }
@@ -7970,7 +8156,7 @@ pub async fn gpu_image_evict_gate() {
     running.execute_begin(begin).await.expect("t2 begin");
     for slot in &deleted_slots {
         assert_eq!(
-            running.bank.slot_refs(*slot),
+            running.memory.bank.slot_refs(*slot),
             0,
             "被删图的槽 {slot} 仍有缓存引用：leave-gap 没有解除旧链尾引用"
         );
@@ -7989,11 +8175,15 @@ pub async fn gpu_image_evict_gate() {
 
     // ① 吸收（不是退回重算）
     let trace = running
+        .telemetry
         .img_evict
         .last
         .clone()
         .expect("必须吸收删除(退回重算 = 本门失败)");
-    assert_eq!(running.img_evict.absorbed, 1, "一次删除只许吸收一次");
+    assert_eq!(
+        running.telemetry.img_evict.absorbed, 1,
+        "一次删除只许吸收一次"
+    );
     // ② 删的正是第一张图的整段
     assert_eq!(trace.a, del.start, "删除起点必须是第一段的段首");
     assert_eq!(trace.b, del.end, "删除终点必须是第一段的段尾(含 pad)");
@@ -8005,7 +8195,7 @@ pub async fn gpu_image_evict_gate() {
     // turn36→37 案：删除轮 cache 41k，下一轮只到 36,960）。
     {
         let (tags, token_pages) = {
-            let s = running.bank.session(sid).expect("会话账");
+            let s = running.memory.bank.session(sid).expect("会话账");
             assert_snap_layout_invariants(s);
             (
                 crate::img_evict::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
@@ -8013,6 +8203,7 @@ pub async fn gpu_image_evict_gate() {
             )
         };
         let (hit_new, _) = running
+            .memory
             .bank
             .match_session_prefix_tagged(sid, &tags)
             .expect("新链查询");
@@ -8048,7 +8239,7 @@ pub async fn gpu_image_evict_gate() {
 
     // ⑤ 位置账：幸存后缀逐 token 不变，max_pos 不回退
     {
-        let s = running.bank.session(sid).expect("会话账");
+        let s = running.memory.bank.session(sid).expect("会话账");
         assert_eq!(s.positions.len(), s.tokens.len(), "位置账与 token 账等长");
         assert!(s.max_pos >= old_max, "max_pos 不回退");
         let k = old_tokens[del.end..]
@@ -8068,6 +8259,7 @@ pub async fn gpu_image_evict_gate() {
     // KV 槽不再被缓存引用站住；保留前缀仍可命中。
     {
         let (hit_old, _) = running
+            .memory
             .bank
             .match_prefix_tagged(&old_tokens, &old_tags)
             .expect("旧链查询");
@@ -8130,7 +8322,7 @@ pub async fn gpu_image_evict_gate() {
     let g5_text2 = drive_turn(&mut running, g5t2).await;
     assert!(!g5_text2.trim().is_empty(), "G5 t2(删未标记图)必须出文本");
     assert_eq!(
-        running.img_evict.absorbed, 1,
+        running.telemetry.img_evict.absorbed, 1,
         "未标记的图被删时**不许**吸收(引擎不自作主张)"
     );
 
@@ -8178,7 +8370,7 @@ pub async fn gpu_image_evict_gate() {
             .expect("G7 t1 提交");
         let g7_text1 = drive_turn(&mut running, g7t1).await;
         assert!(!g7_text1.trim().is_empty(), "G7 t1 必须出文本");
-        let absorbed_after_t1 = running.img_evict.absorbed;
+        let absorbed_after_t1 = running.telemetry.img_evict.absorbed;
 
         // turn 2：删第一张
         let g7_p2 = running.boot.tok.chat_format().render_chat(
@@ -8210,7 +8402,7 @@ pub async fn gpu_image_evict_gate() {
         let g7_text2 = drive_turn(&mut running, g7t2).await;
         assert!(!g7_text2.trim().is_empty(), "G7 t2 必须出文本");
         assert_eq!(
-            running.img_evict.absorbed,
+            running.telemetry.img_evict.absorbed,
             absorbed_after_t1 + 1,
             "第一次删除应当被吸收"
         );
@@ -8232,7 +8424,7 @@ pub async fn gpu_image_evict_gate() {
         let g7_text3 = drive_turn(&mut running, g7t3).await;
         assert!(!g7_text3.trim().is_empty(), "G7 t3 必须出文本");
         assert_eq!(
-            running.img_evict.absorbed,
+            running.telemetry.img_evict.absorbed,
             absorbed_after_t1 + 2,
             "第二次删除必须继续吸收(leave-gap 可无限次删除)"
         );
@@ -8242,10 +8434,10 @@ pub async fn gpu_image_evict_gate() {
     // G1 的两张图在 G2 仍有一张原样保留;命中数为 0 = 缓存键/接线失效
     // (功能仍是正确路径,但 TTFT 优化没生效)。
     assert!(
-        running.vlm_cache[0].hits >= 1,
+        running.device.vlm_cache[0].hits >= 1,
         "同图跨 turn 必须命中视觉塔输出缓存(得 hits={} misses={})",
-        running.vlm_cache[0].hits,
-        running.vlm_cache[0].misses
+        running.device.vlm_cache[0].hits,
+        running.device.vlm_cache[0].misses
     );
     eprintln!(
         "[test] leave-gap 删除:删 [{}, {})={} tok · 保留后缀 {} 页 · 无 K 旋转 · 重挂 {} · 轮时 prefill 事件 {} · VLM 缓存 hit={} miss={}",
@@ -8255,8 +8447,8 @@ pub async fn gpu_image_evict_gate() {
         trace.keep_blocks,
         trace.rekeyed,
         prefill_events,
-        running.vlm_cache[0].hits,
-        running.vlm_cache[0].misses,
+        running.device.vlm_cache[0].hits,
+        running.device.vlm_cache[0].misses,
     );
 }
 
@@ -8285,7 +8477,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         owl_shared::testkit::report::skip(format_args!("0.8B 资产不在 {}", dir.display()));
         return;
     }
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 1024,
         // 生产形状：整条短 prompt 一个 chunk ⇒ 只有链尾快照
@@ -8310,9 +8502,10 @@ pub async fn gpu_image_evict_anchor_gate() {
         .expect("装载 0.8B+VLM");
     let mut running = engine.run(loaded).await.expect("装配");
 
-    let page = running.dev.pool.geom.page;
+    let page = running.device.dev.pool.geom.page;
     assert!(page >= 32 && page % 32 == 0, "页宽异常: {page}");
     let image_token = running
+        .device
         .dev
         .boot
         .vlm
@@ -8320,7 +8513,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         .expect("VLM 必须装配")
         .cfg()
         .image_token;
-    let one = |r: &RunningEngine<crate::GpuFace>, t: &str| -> u32 {
+    let one = |r: &Engine<crate::GpuFace>, t: &str| -> u32 {
         let v = r.boot.tok.try_encode(t).expect("encode");
         assert_eq!(v.len(), 1, "{t} 应恰 1 token(得 {v:?})");
         v[0]
@@ -8425,7 +8618,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         seq1.ids.len()
     );
     let (old_tokens, old_positions, old_img_spans) = {
-        let s = running.bank.session(sid).expect("会话账");
+        let s = running.memory.bank.session(sid).expect("会话账");
         assert_eq!(
             s.img_spans
                 .iter()
@@ -8440,6 +8633,7 @@ pub async fn gpu_image_evict_anchor_gate() {
     let old_tags =
         crate::img_evict::block_tags_pos(old_tokens.len(), page, &old_img_spans, &old_positions);
     let (hit, _) = running
+        .memory
         .bank
         .match_prefix_tagged(&old_tokens, &old_tags)
         .expect("旧链命中");
@@ -8474,7 +8668,13 @@ pub async fn gpu_image_evict_anchor_gate() {
     // 第一段删除之前的旧前缀（真机 bug：leave-gap 轮 cached=0 ⇒ floor 按全量
     // ctx 预留，30k 会话删图轮 1952 页 vs 正常 1036 页，多留 ~1GB）。
     {
-        let est = running.turns.queue.back().expect("t2 在队列里").cached;
+        let est = running
+            .ingress
+            .turns
+            .queue
+            .back()
+            .expect("t2 在队列里")
+            .cached;
         assert!(
             est >= del0.start,
             "删除轮 admission cached 估计不足：{est} < 删除前前缀 {}",
@@ -8484,11 +8684,15 @@ pub async fn gpu_image_evict_anchor_gate() {
     let text2 = drive_turn(&mut running, t2).await;
     assert!(!text2.trim().is_empty(), "anchor t2 必须出文本");
     let trace = running
+        .telemetry
         .img_evict
         .last
         .clone()
         .expect("尾部删除必须被吸收（锚点快照失守 = 退回 fresh）");
-    assert_eq!(running.img_evict.absorbed, 1, "一次删除只许吸收一次");
+    assert_eq!(
+        running.telemetry.img_evict.absorbed, 1,
+        "一次删除只许吸收一次"
+    );
     assert_eq!(trace.a, del0.start, "删除起点 = 第一段段首");
     assert_eq!(trace.b, del1.end, "删除终点 = 第二段段尾");
     let reused_pages = trace.a / page + trace.keep_blocks;
@@ -8501,7 +8705,7 @@ pub async fn gpu_image_evict_anchor_gate() {
     );
     {
         let (tags, _token_pages) = {
-            let s = running.bank.session(sid).expect("会话账");
+            let s = running.memory.bank.session(sid).expect("会话账");
             assert_snap_layout_invariants(s);
             (
                 crate::img_evict::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
@@ -8509,6 +8713,7 @@ pub async fn gpu_image_evict_anchor_gate() {
             )
         };
         let (hit_new, _) = running
+            .memory
             .bank
             .match_session_prefix_tagged(sid, &tags)
             .expect("新链查询");
@@ -8519,6 +8724,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         );
     }
     let (hit_old, _) = running
+        .memory
         .bank
         .match_prefix_tagged(&old_tokens, &old_tags)
         .expect("旧链查询");
@@ -8592,7 +8798,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         );
         let (sess, hit_a) = {
             let (tags, tokens) = {
-                let s = running.bank.session(sid2).expect("run 会话账");
+                let s = running.memory.bank.session(sid2).expect("run 会话账");
                 (
                     crate::img_evict::block_tags_pos(
                         s.tokens.len(),
@@ -8604,6 +8810,7 @@ pub async fn gpu_image_evict_anchor_gate() {
                 )
             };
             let (h, _) = running
+                .memory
                 .bank
                 .match_session_prefix_tagged(sid2, &tags)
                 .expect("run 旧链命中");
@@ -8612,7 +8819,7 @@ pub async fn gpu_image_evict_anchor_gate() {
         for (k, sp) in [(0, r0), (1, r1)] {
             let key = owl_store::SnapKey::at_boundary(hit_a.hashes[sp.start / page - 1]);
             assert!(
-                running.bank.state_locate(key).is_some(),
+                running.memory.bank.state_locate(key).is_some(),
                 "第 {k} 张图段前锚点快照不在账（键 {}）—— 每张都要拍",
                 sp.start / page - 1
             );
@@ -8656,7 +8863,10 @@ pub async fn gpu_image_evict_anchor_gate() {
             _ => panic!("run t2 决策应带 begin + Prefill"),
         };
         running.execute_begin(begin).await.expect("run t2 begin");
-        let cached = running.active_cached_len(a2).expect("run t2 active");
+        let cached = running
+            .ingress
+            .active_cached_len(a2)
+            .expect("run t2 active");
         assert!(
             cached >= r1.start,
             "只删后一张时复用面必须覆盖前一张（cached={cached} 需 >= r1.start={}）",
@@ -8671,7 +8881,7 @@ pub async fn gpu_image_evict_anchor_gate() {
             }
         };
         assert!(!a2_text.trim().is_empty(), "run t2 必须出文本");
-        let s = running.bank.session(sid2).expect("run 会话账");
+        let s = running.memory.bank.session(sid2).expect("run 会话账");
         assert_eq!(s.img_spans.len(), 1, "只保留被重发的那一张图");
         assert!(
             sess.len() > r1.start,
@@ -8762,7 +8972,10 @@ pub async fn gpu_image_evict_anchor_gate() {
             _ => panic!("trim t2 决策应带 begin + Prefill"),
         };
         running.execute_begin(begin).await.expect("trim t2 begin");
-        let cached = running.active_cached_len(b2).expect("trim t2 active");
+        let cached = running
+            .ingress
+            .active_cached_len(b2)
+            .expect("trim t2 active");
         assert!(
             cached >= t0.start,
             "模板 trim 边界未复原：cached={cached} 需 >= 图前起点 {}",
@@ -8808,7 +9021,7 @@ pub async fn gpu_image_evict_multi_gate() {
         owl_shared::testkit::report::skip(format_args!("0.8B 资产不在 {}", dir.display()));
         return;
     }
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 1024,
         prefill_chunk: 64,
@@ -8832,14 +9045,15 @@ pub async fn gpu_image_evict_multi_gate() {
         .expect("装载 0.8B+VLM");
     let mut running = engine.run(loaded).await.expect("装配");
 
-    let page = running.dev.pool.geom.page;
+    let page = running.device.dev.pool.geom.page;
     assert!(page >= 32 && page % 32 == 0, "页宽异常: {page}");
     let (hkv, hd) = {
-        let d = &running.dev.pool.geom.dims;
+        let d = &running.device.dev.pool.geom.dims;
         (d.hkv, d.hd)
     };
     let per_page_bytes = hkv * hd * page * 2; // f16
     let image_token = running
+        .device
         .dev
         .boot
         .vlm
@@ -8847,7 +9061,7 @@ pub async fn gpu_image_evict_multi_gate() {
         .expect("VLM 必须装配")
         .cfg()
         .image_token;
-    let one = |r: &RunningEngine<crate::GpuFace>, t: &str| -> u32 {
+    let one = |r: &Engine<crate::GpuFace>, t: &str| -> u32 {
         let v = r.boot.tok.try_encode(t).expect("encode");
         assert_eq!(v.len(), 1, "{t} 应恰 1 token(得 {v:?})");
         v[0]
@@ -8948,7 +9162,7 @@ pub async fn gpu_image_evict_multi_gate() {
         assert_eq!((sp.end - sp.start) % page, 0, "段{k} 长必须整页");
     }
     let (old_tokens, old_positions, old_spans, old_max) = {
-        let s = running.bank.session(sid).expect("会话账");
+        let s = running.memory.bank.session(sid).expect("会话账");
         assert_eq!(
             &s.tokens[..padded1.len()],
             &padded1[..],
@@ -8973,6 +9187,7 @@ pub async fn gpu_image_evict_multi_gate() {
     let old_tags =
         crate::img_evict::block_tags_pos(old_tokens.len(), page, &old_spans, &old_positions);
     let (hit, _) = running
+        .memory
         .bank
         .match_prefix_tagged(&old_tokens, &old_tags)
         .expect("旧链命中");
@@ -8989,16 +9204,16 @@ pub async fn gpu_image_evict_multi_gate() {
 
     // ── 读 K（第一段删点之后的**全部幸存页**；段间文本页也在内） ──
     async fn read_slot(
-        running: &mut RunningEngine<crate::GpuFace>,
+        running: &mut Engine<crate::GpuFace>,
         slot: u32,
         per_page_bytes: usize,
     ) -> Vec<Vec<u8>> {
-        let handles = running.dev.pool.kv_k_blocks();
+        let handles = running.device.dev.pool.kv_k_blocks();
         let off = slot as usize * per_page_bytes;
         let pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> =
             handles.iter().map(|b| (b, off, per_page_bytes)).collect();
         let all = {
-            let face = running.dev.graphs.session.face_mut();
+            let face = running.device.dev.graphs.session.face_mut();
             face.dtoh_batch(&pieces).await.expect("D2H K")
         };
         all.chunks_exact(per_page_bytes)
@@ -9050,6 +9265,7 @@ pub async fn gpu_image_evict_multi_gate() {
         .expect("multi t2 提交");
     {
         let est = running
+            .ingress
             .turns
             .queue
             .back()
@@ -9073,7 +9289,7 @@ pub async fn gpu_image_evict_multi_gate() {
     assert!(!deleted_slots.is_empty(), "被删图应有设备槽");
     for slot in &deleted_slots {
         assert!(
-            running.bank.slot_refs(*slot) > 0,
+            running.memory.bank.slot_refs(*slot) > 0,
             "删除前 {slot} 应仍有缓存引用"
         );
     }
@@ -9093,7 +9309,7 @@ pub async fn gpu_image_evict_multi_gate() {
     running.execute_begin(begin).await.expect("multi t2 begin");
     for slot in &deleted_slots {
         assert_eq!(
-            running.bank.slot_refs(*slot),
+            running.memory.bank.slot_refs(*slot),
             0,
             "被删图的槽 {slot} 仍有缓存引用：多段 leave-gap 没释放旧链尾引用"
         );
@@ -9112,11 +9328,15 @@ pub async fn gpu_image_evict_multi_gate() {
 
     // ① 吸收（不是退回重算）
     let trace = running
+        .telemetry
         .img_evict
         .last
         .clone()
         .expect("多段删除必须被吸收(退回重算 = 本门失败)");
-    assert_eq!(running.img_evict.absorbed, 1, "一次多段删除只许吸收一次");
+    assert_eq!(
+        running.telemetry.img_evict.absorbed, 1,
+        "一次多段删除只许吸收一次"
+    );
     // ② 删的正是两段的**外包区间**
     assert_eq!(trace.a, del0.start, "删除起点必须是第一段的段首");
     assert_eq!(trace.b, del1.end, "删除终点必须是第二段的段尾(含 pad)");
@@ -9125,7 +9345,7 @@ pub async fn gpu_image_evict_multi_gate() {
     // ③ 新链登记必须覆盖**整条复用面**（含段间文本页）
     {
         let (tags, token_pages) = {
-            let s = running.bank.session(sid).expect("会话账");
+            let s = running.memory.bank.session(sid).expect("会话账");
             assert_snap_layout_invariants(s);
             (
                 crate::img_evict::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
@@ -9133,6 +9353,7 @@ pub async fn gpu_image_evict_multi_gate() {
             )
         };
         let (hit_new, _) = running
+            .memory
             .bank
             .match_session_prefix_tagged(sid, &tags)
             .expect("新链查询");
@@ -9174,7 +9395,7 @@ pub async fn gpu_image_evict_multi_gate() {
     }
     // ⑥ 位置账：复用面的 token/position 逐 token = 旧幸存序列
     {
-        let s = running.bank.session(sid).expect("会话账");
+        let s = running.memory.bank.session(sid).expect("会话账");
         assert_eq!(s.positions.len(), s.tokens.len(), "位置账与 token 账等长");
         assert!(s.max_pos >= old_max, "max_pos 不回退");
         let in_del =
@@ -9199,6 +9420,7 @@ pub async fn gpu_image_evict_multi_gate() {
     // ⑦ 旧链从第一段删点起的身份全部释放
     {
         let (hit_old, _) = running
+            .memory
             .bank
             .match_prefix_tagged(&old_tokens, &old_tags)
             .expect("旧链查询");
@@ -9227,7 +9449,7 @@ pub async fn gpu_image_evict_multi_gate() {
     // 替换。本臂验「同 turn 删除 + 追加」：旧图整组释放，新图走 pad 律/
     // 位置尾巴，新链登记面覆盖新图之后的生成段。
     {
-        let before = running.img_evict.absorbed;
+        let before = running.telemetry.img_evict.absorbed;
         let p1 = running.boot.tok.chat_format().render_chat(
             &[
                 ("system", "你是助手,按约定回答。"),
@@ -9308,15 +9530,20 @@ pub async fn gpu_image_evict_multi_gate() {
         let r2_text = drive_turn(&mut running, r2).await;
         assert!(!r2_text.trim().is_empty(), "replace t2 必须出文本");
         assert_eq!(
-            running.img_evict.absorbed,
+            running.telemetry.img_evict.absorbed,
             before + 1,
             "删两段旧图 + 追加新图 必须被吸收"
         );
-        let tr = running.img_evict.last.clone().expect("replace 吸收 trace");
+        let tr = running
+            .telemetry
+            .img_evict
+            .last
+            .clone()
+            .expect("replace 吸收 trace");
         assert_eq!(tr.a, rp0.start, "删除起点必须是第一段旧图段首");
         assert_eq!(tr.b, rp1.end, "删除终点必须是第二段旧图段尾");
         let (full_blocks, tags) = {
-            let s = running.bank.session(sid2).expect("replace 会话账");
+            let s = running.memory.bank.session(sid2).expect("replace 会话账");
             assert_eq!(s.img_spans.len(), 1, "新图必须且只能登记为一段");
             assert!(
                 s.img_spans[0].evict && s.img_spans[0].img_tag != 0,
@@ -9328,6 +9555,7 @@ pub async fn gpu_image_evict_multi_gate() {
             )
         };
         let (hit_new, _) = running
+            .memory
             .bank
             .match_session_prefix_tagged(sid2, &tags)
             .expect("replace 新链查询");
@@ -9391,7 +9619,7 @@ pub async fn gpu_image_evict_spec_identity_gate() {
             knobs.draft.depth = 3;
             knobs.draft.dumb = true;
         }
-        let mut engine = Engine::new(EngineConfig {
+        let mut engine = EngineBuilder::new(EngineConfig {
             device_ordinal: ordinal,
             max_context_length_tokens: 768,
             prefill_chunk: 64,
@@ -9404,8 +9632,9 @@ pub async fn gpu_image_evict_spec_identity_gate() {
             .await
             .expect("装载 0.8B+VLM");
         let mut running = engine.run(loaded).await.expect("装配");
-        let page = running.dev.pool.geom.page;
+        let page = running.device.dev.pool.geom.page;
         let image_token = running
+            .device
             .dev
             .boot
             .vlm
@@ -9413,7 +9642,7 @@ pub async fn gpu_image_evict_spec_identity_gate() {
             .expect("VLM")
             .cfg()
             .image_token;
-        let one = |r: &RunningEngine<crate::GpuFace>, t: &str| -> u32 {
+        let one = |r: &Engine<crate::GpuFace>, t: &str| -> u32 {
             let v = r.boot.tok.try_encode(t).expect("encode");
             assert_eq!(v.len(), 1, "{t} 应恰 1 token");
             v[0]
@@ -9422,7 +9651,7 @@ pub async fn gpu_image_evict_spec_identity_gate() {
             one(&running, "<|vision_start|>"),
             one(&running, "<|vision_end|>"),
         );
-        // pad 词与引擎**同一单源**(`RunningEngine::image_pad_token`)
+        // pad 词与引擎**同一单源**(`Engine::image_pad_token`)
         let pad_id = running.image_pad_token().expect("引擎 pad 词");
         // 纯文本预热轮(0.8B「boot 后首轮带图」既有红 F1)
         {
@@ -9557,6 +9786,7 @@ pub async fn gpu_image_evict_spec_identity_gate() {
             }
         }
         let gen1: Vec<u32> = running
+            .memory
             .bank
             .session_opt(sid)
             .map(|s| s.tokens[plen1.min(s.tokens.len())..].to_vec())
@@ -9565,6 +9795,7 @@ pub async fn gpu_image_evict_spec_identity_gate() {
         // 文本由 token 账反解(仅供 prompt2 回填;与客户端回同一份文本同等语义)
         let text1 = {
             let ids: Vec<u32> = running
+                .memory
                 .bank
                 .session_opt(sid)
                 .map(|s| s.tokens[plen1.min(s.tokens.len())..].to_vec())
@@ -9665,9 +9896,10 @@ pub async fn gpu_image_evict_spec_identity_gate() {
                 _ => {}
             }
         }
-        let absorbed = running.img_evict.absorbed == 1;
+        let absorbed = running.telemetry.img_evict.absorbed == 1;
         let pages = 0usize; // leave-gap 不转 K
         let toks = running
+            .memory
             .bank
             .session_opt(sid)
             .map(|s| s.tokens[plen2.min(s.tokens.len())..].to_vec())
@@ -9761,45 +9993,46 @@ pub async fn gpu_mtp_kv_parity() {
     };
 
     async fn host_block(
-        running: &mut RunningEngine<crate::GpuFace>,
+        running: &mut Engine<crate::GpuFace>,
         dtype: Dtype,
         shape: Vec<usize>,
         data: &[u8],
     ) -> (Bytes, Vec<u64>) {
         let t = TensorOps::from_host(dtype, shape, data);
-        let env = running.dev.spec_rt.draft_env;
-        let tp = running.dev.boot.tp.clone();
-        let face = running.dev.graphs.session.face_mut();
+        let env = running.device.dev.spec_rt.draft_env();
+        let tp = running.device.dev.boot.tp.clone();
+        let face = running.device.dev.graphs.session.face_mut();
         owl_models::interpreters::eval_ops_scoped_env(t.step(), face, env, tp.as_ref())
             .await
             .expect("host block eval")
     }
 
-    async fn free_ids(running: &mut RunningEngine<crate::GpuFace>, ids: &[u64]) {
+    async fn free_ids(running: &mut Engine<crate::GpuFace>, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
-        let face = running.dev.graphs.session.face_mut();
+        let face = running.device.dev.graphs.session.face_mut();
         face.free(ids).await.expect("free");
     }
 
     async fn propose_one(
-        running: &mut RunningEngine<crate::GpuFace>,
+        running: &mut Engine<crate::GpuFace>,
         sid: u64,
         anchor: u32,
         seed: &Bytes,
         p: usize,
     ) -> u32 {
-        let page = running.dev.pool.geom.page;
-        let dtype = running.dev.pool.geom.dims.dtype;
-        let hidden = running.dev.pool.geom.dims.hidden;
+        let page = running.device.dev.pool.geom.page;
+        let dtype = running.device.dtype();
+        let hidden = running.device.hidden();
         let bt = running
+            .memory
             .bank
             .session(sid)
             .expect("session")
             .mtp_block_table
             .clone();
-        let (kc, vc) = running.dev.pool.mtp_kv_leaf().expect("MTP KV");
+        let (kc, vc) = running.device.dev.pool.mtp_kv_leaf().expect("MTP KV");
         let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
         let slot_at = |p: usize| (bt[p / page] * page as u32 + (p % page) as u32) as f32;
         let bt_step = TensorOps::from_host(
@@ -9819,11 +10052,12 @@ pub async fn gpu_mtp_kv_parity() {
         let pos_t = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[p as f32]));
         let anchor_t = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[anchor as f32]));
         let seed_view = TensorOps::of_block(seed.id, dtype, vec![1, hidden]);
-        let env = running.dev.spec_rt.draft_env;
-        let vocab = running.dev.boot.model.vocab_size();
-        let rope = running.dev.boot.rope.clone();
-        let attn_v2 = running.dev.pool.attn_v2_scratch();
+        let env = running.device.dev.spec_rt.draft_env();
+        let vocab = running.device.dev.boot.model.vocab_size();
+        let rope = running.device.dev.boot.rope.clone();
+        let attn_v2 = running.device.dev.pool.attn_v2_scratch();
         let drafts = match running
+            .device
             .dev
             .spec_rt
             .drafter
@@ -9835,7 +10069,7 @@ pub async fn gpu_mtp_kv_parity() {
                 &anchor_t,
                 &seed_view,
                 1,
-                &running.dev.boot.model.embed,
+                &running.device.dev.boot.model.embed,
                 &rope,
                 &[kv],
                 &[pos_t],
@@ -9844,16 +10078,16 @@ pub async fn gpu_mtp_kv_parity() {
                 attn_v2,
             ),
         };
-        let tp = running.dev.boot.tp.clone();
+        let tp = running.device.dev.boot.tp.clone();
         let (b, arena) = {
-            let face = running.dev.graphs.session.face_mut();
+            let face = running.device.dev.graphs.session.face_mut();
             owl_models::interpreters::eval_ops_scoped_env(drafts.step(), face, env, tp.as_ref())
                 .await
                 .expect("propose eval")
         };
         let mut buf = [0u8; 4];
         {
-            let face = running.dev.graphs.session.face_mut();
+            let face = running.device.dev.graphs.session.face_mut();
             face.dtoh(&b, &mut buf).await.expect("draft dtoh");
             face.free(&arena).await.expect("free arena");
             face.free(&[b.id]).await.expect("free root");
@@ -9870,7 +10104,7 @@ pub async fn gpu_mtp_kv_parity() {
     knobs.prefix_cache = false;
     knobs.draft.depth = 3;
     knobs.cuda.capture_slab_mb = Some(160);
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 2048,
         prefill_chunk: 64,
@@ -9892,8 +10126,8 @@ pub async fn gpu_mtp_kv_parity() {
         .submit_session(Some(7), "mtp-kv-parity", 8)
         .expect("submit");
 
-    let dims = running.dev.pool.geom.dims;
-    let page = running.dev.pool.geom.page;
+    let dims = running.device.dev.pool.geom.dims;
+    let page = running.device.dev.pool.geom.page;
     let n = 4usize;
     let base = 0usize;
     let ids: Vec<u32> = (0..=n as u32).collect();
@@ -9924,8 +10158,9 @@ pub async fn gpu_mtp_kv_parity() {
     let (hid_multi, arena_m) =
         host_block(&mut running, dtype, vec![n, hidden], &rows_bytes(n, false)).await;
     running
+        .device
         .dev
-        .prefill_extend(&mut running.bank, sid, &hid_multi, n, &ids, base)
+        .prefill_extend(&mut running.memory.bank, sid, &hid_multi, n, &ids, base)
         .await
         .expect("multi-row prefill_extend");
     free_ids(&mut running, &arena_m).await;
@@ -9946,8 +10181,9 @@ pub async fn gpu_mtp_kv_parity() {
         let row_ids = [ids[i], ids[i + 1]];
         let (z, za) = host_block(&mut running, dtype, vec![1, hidden], &row_bytes(0, true)).await;
         running
+            .device
             .dev
-            .prefill_extend(&mut running.bank, sid, &z, 1, &row_ids, base + i)
+            .prefill_extend(&mut running.memory.bank, sid, &z, 1, &row_ids, base + i)
             .await
             .expect("sentinel t=1");
         let dz = propose_one(&mut running, sid, ids[i + 1], &z, i).await;
@@ -9960,8 +10196,9 @@ pub async fn gpu_mtp_kv_parity() {
 
         let h = row_blocks[i].0.clone();
         running
+            .device
             .dev
-            .prefill_extend(&mut running.bank, sid, &h, 1, &row_ids, base + i)
+            .prefill_extend(&mut running.memory.bank, sid, &h, 1, &row_ids, base + i)
             .await
             .expect("restore t=1");
         let dr = propose_one(&mut running, sid, ids[i + 1], &h, i).await;

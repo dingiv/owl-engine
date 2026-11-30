@@ -21,7 +21,7 @@
 //! ```
 //! 20G 卡跑单卡参考时用 `OWL_GGUF_TP_MAX_SEQ=1536 OWL_GGUF_TP_RESERVE_MB=256`。
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, RunningEngine, TpEngine, TurnEvent};
+use owl_engine::{Engine, EngineBuilder, EngineConfig, EngineKnobs, TpEngine, TurnEvent};
 use owl_iface::contract::ModelError;
 use owl_shared::testkit::{resource, resource_ok};
 
@@ -80,23 +80,23 @@ fn long_prompt(words: usize) -> String {
 }
 
 async fn first_step_logits(
-    running: &mut RunningEngine<owl_engine::GpuFace>,
+    running: &mut Engine<owl_engine::GpuFace>,
     prompt: &str,
     max_new: usize,
     want_peer: bool,
 ) -> Result<(Vec<f32>, Vec<u32>, Option<Vec<f32>>), ModelError> {
     let (sid, turn) = running.submit_session_ex(Some(1), prompt, max_new, true)?;
-    let prompt_len = running.turn_prompt_len(turn).unwrap_or(0);
+    let prompt_len = running.ingress.turn_prompt_len(turn).unwrap_or(0);
     let mut logits: Option<Vec<f32>> = None;
     let mut peer_logits: Option<Vec<f32>> = None;
     loop {
         let ev = running.pump().await?;
         if matches!(&ev, TurnEvent::Token { turn: t, .. } if *t == turn) && logits.is_none() {
-            logits = running.read_output_f32("logits").await?;
+            logits = running.device.read_output_f32("logits").await?;
             if want_peer {
                 // ⚠️ 必须在**同一步**读 peer；轮末再读会拿到最后一个生成步，
                 // 与 rank0 的首步 logits 不是同一坐标系（旧诊断仪就栽在这）。
-                peer_logits = running.read_peer_output_f32("logits").await?;
+                peer_logits = running.device.read_peer_output_f32("logits").await?;
             }
         }
         match ev {
@@ -108,7 +108,7 @@ async fn first_step_logits(
             _ => {}
         }
     }
-    let toks = running.session_token_ids(sid).unwrap_or_default();
+    let toks = running.memory.session_token_ids(sid).unwrap_or_default();
     let gen = if toks.len() > prompt_len {
         toks[prompt_len..].to_vec()
     } else {
@@ -278,7 +278,8 @@ async fn body(
     let (ref_logits, ref_gen) = if skip_ref {
         (Vec::new(), Vec::new())
     } else {
-        let mut e = Engine::new(cfg_of(oa, max_context_length, chunk)).expect("engine(单卡参考)");
+        let mut e =
+            EngineBuilder::new(cfg_of(oa, max_context_length, chunk)).expect("engine(单卡参考)");
         let loaded = e.loader().load_gguf(&path).await.expect("单卡装载");
         let mut r = e.run(loaded).await.expect("单卡装配");
         let (l, g, _) = first_step_logits(&mut r, &prompt, 16, false)
@@ -289,7 +290,7 @@ async fn body(
     };
 
     // ── ② TP2(同 prompt)──
-    let mut e0 = Engine::new(cfg_of(oa, max_context_length, chunk)).expect("engine(r0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa, max_context_length, chunk)).expect("engine(r0)");
     let m0 = e0
         .loader()
         .slice(0, 2)
@@ -297,7 +298,7 @@ async fn body(
         .await
         .expect("rank0 分片装载");
     let mut e1 =
-        Engine::new_with_ledger(cfg_of(ob, max_context_length, chunk), e0.ledger_cell(), 1)
+        EngineBuilder::new_with_ledger(cfg_of(ob, max_context_length, chunk), e0.ledger_cell(), 1)
             .expect("engine(r1)");
     let m1 = e1
         .loader()

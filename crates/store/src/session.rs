@@ -30,7 +30,7 @@
 //! `tokens` 记录会话历史，**历史长度唯一真源 = `tokens.len()`**；
 //! 实际可复用面由 store 内容树/快照回答，不再维护第二份 `cached_len`。
 //!
-//! **S0 接线(2026-09-26)**:SessionTable 已入 RunningEngine —— 同会话
+//! **S0 接线(2026-09-26)**:SessionTable 已入 Engine —— 同会话
 //! turn 开启时跳过 GDN 重置;`submit(None)` = 临时会话(每 turn 独立,终了即焚)。
 //! **S1 token 账 + 前缀守卫(同日精简版落地)**:`tokens` 账存已入 KV 的
 //! token 原文,`guard()` 比对新 prompt 前缀 —— 失配(客户端改写历史/
@@ -834,7 +834,7 @@ impl SessionTable {
 }
 
 // ===========================================================================
-// Store(2026-10-14 拆分自 running.rs:RunningEngine 万能结构体
+// Store(2026-10-14 拆分自 running.rs:Engine 万能结构体
 // 按状态域拆解 —— 本节收编**会话账 + 双块账房**及其复合操作)
 // ===========================================================================
 
@@ -1006,7 +1006,7 @@ pub struct WrittenPrefixCommit<'a> {
     pub msg_snap_keys: Vec<Option<crate::SnapKey>>,
 }
 
-/// 会话 + 块账房(组合叶;RunningEngine 持有)。会话账与两套物理块链
+/// 会话 + 块账房(组合叶;Engine 持有)。会话账与两套物理块链
 /// (target 链 / MTP 草稿链)的变更永远两者同屋 —— 逐出/关闭/重置
 /// 都是"账 + 链"复合操作,拆散在两处曾是泄漏温床。
 ///
@@ -1619,7 +1619,7 @@ impl Store {
     /// 0 块 —— 误用 = 结构化报错(池耗尽语义)。
     ///
     /// `inputs`/`policy` = 准入预算与姿态(engine 在池/图落位后实测组装;
-    /// 见 `Engine::run`)。装配失败 = **启动失败**(A5.1:没有数字不跑)。
+    /// 见 `EngineBuilder::run`)。装配失败 = **启动失败**(A5.1:没有数字不跑)。
     pub fn new(
         plan: BankPlan,
         inputs: crate::BudgetInputs,

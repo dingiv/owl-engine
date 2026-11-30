@@ -3,4 +3,5 @@
 //! 轮内的 propose/verify 执行在 `exec/`(草稿器面 = `exec/draft`、轮机器 =
 //! `exec/spec`);本域只持**引擎级 spec 状态**。设计见 `docs/devlog/spec/`。
 
+pub(super) mod draft_ring;
 pub(super) mod spec_runtime;

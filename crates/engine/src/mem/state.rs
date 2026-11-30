@@ -3198,7 +3198,7 @@ mod tp_shard_tests {
     //! S4 ④:`ModelDims` 派生 + 池公式的**分片感知**(纯逻辑;零设备)。
     use super::*;
 
-    /// 从(可选分片的)27B spec 造 dims —— 与 `Engine::run` 同式
+    /// 从(可选分片的)27B spec 造 dims —— 与 `EngineBuilder::run` 同式
     fn dims27b(shard: Option<(usize, usize)>) -> ModelDims {
         use owl_models::plan::tp::TpPlan;
         let full = owl_models::formats::qwen35::qwen3_8_27b();

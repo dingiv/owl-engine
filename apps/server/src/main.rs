@@ -4,7 +4,7 @@
 //! 形态(2026-11-15 业务下沉 P1):**引擎自管线程**(与 `owl-cuda` 的
 //! `GpuServer` 同形)—— `owl_engine::EngineService::boot(spec)` 在引擎自己的
 //! OS 线程里完成 选卡/卡锁/装配/装载/run/泵;本进程只持 Send 的
-//! `EngineClient`(chat/cancel/tokenize/diag/queue_facts)。`RunningEngine`
+//! `EngineClient`(chat/cancel/tokenize/diag/queue_facts)。`Engine`
 //! 非 Send 的事实被完全封装在引擎侧,server 不再有 executor 线程/ready 门。
 //!
 //! 模块布局（2026-11-17 分层收拢）:

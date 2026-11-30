@@ -10,5 +10,6 @@
 
 pub(super) mod disk_io;
 pub(super) mod disk_runtime;
+pub(super) mod host_runtime;
 pub(super) mod state;
 pub(super) mod store_hook;

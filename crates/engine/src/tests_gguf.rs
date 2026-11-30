@@ -16,8 +16,8 @@
 //! 段偏移、norm 的 ±1、乘错表)→ 输出会立刻退化成乱码/重复串。因此"连贯"
 //! 本身就是强判据;真正的逐位判据在第二门。
 
-use crate::engine::{Engine, EngineConfig, EngineKnobs};
-use crate::running::RunningEngine;
+use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
+use crate::running::Engine;
 use crate::turn::TurnEvent;
 #[cfg(test)]
 use owl_macros::owl_test;
@@ -87,7 +87,7 @@ async fn smoke_scenario(
     let path = std::path::PathBuf::from(resource(key).expect("列了就有"));
     let file_gib = std::fs::metadata(&path).expect("stat").len() as f64 / (1u64 << 30) as f64;
     let t0 = std::time::Instant::now();
-    let mut engine = Engine::new(cfg).expect("引擎构造");
+    let mut engine = EngineBuilder::new(cfg).expect("引擎构造");
     // ⚠️ **按装载增量算账**(不是进程绝对值):同进程里可能已装过别的模型
     // (4B/27B 两档同跑一个进程)⇒ 绝对值会把前一个模型的驻留记到本模型头上
     // (2026-10-19 实测:4B 报 20.79 GiB —— 那是 27B 的 17.7 + 4B 的 2.7)。
@@ -167,13 +167,13 @@ async fn smoke_scenario(
     // 在捕获期做了 Htod(树审计)或 face 不支持(能力门),这里会诚实地降级 ——
     // 降级不是错,但"以为捕获了其实没捕获"会让 decode 步时翻倍(级联回归源)。
     if let crate::graph_plan::PlanOutcome::EagerFallback { reason } =
-        &running.dev.graphs.capture_outcome
+        &running.device.dev.graphs.capture_outcome
     {
         panic!("GGUF 档图捕获降级(eager 回退):{reason}");
     }
     eprintln!(
         "[gguf-e2e] 捕获预检:PlanOutcome::{:?}",
-        running.dev.graphs.capture_outcome
+        running.device.dev.graphs.capture_outcome
     );
 
     // ---- 刀 8 面②:**decode 步时账**(引擎既有 `mrec(\"decode.step\")`,GGUF 档必须同样在账)----
@@ -207,7 +207,7 @@ async fn smoke_scenario(
     // 判据 = 块账按名清单里不出现 `(未命名!)`。为什么在**跑完一轮之后**查:
     // 装载 + 图捕获 + decode 是三条不同的分配路径(权重槽/图 slab/scratch),
     // 只有全走一遍才谈得上"全量记名"。
-    if let Some(f) = running.face_clone() {
+    if let Some(f) = running.device.face_clone() {
         let rep = f.client().ledger_report(8).await.expect("ledger_report");
         assert!(
             !rep.contains("(未命名!)"),
@@ -271,7 +271,7 @@ async fn gpu_gguf_iq4xs_0_8b_vs_q4km() {
         let path = std::path::PathBuf::from(resource(key).expect("列了就有"));
         let file_gib = std::fs::metadata(&path).expect("stat").len() as f64 / (1u64 << 30) as f64;
         let live0 = owl_shared::vram::live_bytes();
-        let mut engine = Engine::new(gguf_cfg(ord, 2048, 2048, 1)).expect("引擎");
+        let mut engine = EngineBuilder::new(gguf_cfg(ord, 2048, 2048, 1)).expect("引擎");
         let loaded = engine.loader().load_gguf(&path).await.expect("装载");
         let live_gib =
             owl_shared::vram::live_bytes().saturating_sub(live0) as f64 / (1u64 << 30) as f64;
@@ -355,7 +355,7 @@ async fn gpu_gguf_4b_vs_hf_4b() {
     drop(src);
     let ordinal = owl_cuda::test_device_ordinal();
     // ---- 臂 A:GGUF(Q4_K_M) ----
-    let mut eng_g = Engine::new(gguf_cfg(ordinal, 1024, 1024, 1)).expect("引擎 G");
+    let mut eng_g = EngineBuilder::new(gguf_cfg(ordinal, 1024, 1024, 1)).expect("引擎 G");
     let lg = eng_g
         .loader()
         .load_gguf(&gguf_path)
@@ -363,7 +363,7 @@ async fn gpu_gguf_4b_vs_hf_4b() {
         .expect("GGUF 装载");
     let mut run_g = eng_g.run(lg).await.expect("装配 G");
     // ---- 臂 B:HF 快照(f16;rope 事实与 GGUF 同源 ⇒ 只差权重) ----
-    let mut eng_h = Engine::new(gguf_cfg(ordinal, 1024, 1024, 1)).expect("引擎 H");
+    let mut eng_h = EngineBuilder::new(gguf_cfg(ordinal, 1024, 1024, 1)).expect("引擎 H");
     let lh = eng_h
         .loader()
         .load_qwen35_hf(
@@ -408,7 +408,7 @@ async fn gpu_gguf_4b_vs_hf_4b() {
 /// 单会话贪心(多 prompt 诊断用;每次新建会话避免续写污染)
 #[cfg(test)]
 async fn greedy_in<D: owl_iface::contract::DeviceClient + 'static>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     prompt: &str,
     n: usize,
 ) -> String {
@@ -491,7 +491,7 @@ fn tp2_entry(key: &'static str, layers: usize, want_first: &'static str) {
 /// 首步 logits(与 `tp_logits_27b` 同法:`submit_session_ex(…, want_logits)`)
 #[cfg(test)]
 async fn first_logits_gguf<D: owl_iface::contract::DeviceClient>(
-    running: &mut RunningEngine<D>,
+    running: &mut Engine<D>,
     prompt: &str,
 ) -> Vec<f32> {
     let (sid, turn) = running
@@ -503,6 +503,7 @@ async fn first_logits_gguf<D: owl_iface::contract::DeviceClient>(
         let ev = running.pump().await.expect("pump");
         if matches!(&ev, TurnEvent::Token { turn: t, .. } if *t == turn) && logits.is_none() {
             logits = running
+                .device
                 .read_output_f32("logits")
                 .await
                 .expect("read logits");
@@ -529,7 +530,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
     // 会把上一份 18GB 误算进"卡可用"(实测 5.34GB)。跑在 rank1 卡上,rank0 快照干净;
     // rank1 的 boot 快照不参与预算(TP 只取 rank0 那份)。
     let ref_logits = {
-        let mut e = Engine::new(EngineConfig {
+        let mut e = EngineBuilder::new(EngineConfig {
             device_ordinal: ob,
             ..cfg.clone()
         })
@@ -541,7 +542,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
         v
     };
     eprintln!("[gguf-tp2] 单卡参考:{} 项 logits", ref_logits.len());
-    let mut e0 = Engine::new(cfg.clone()).expect("engine(rank0)");
+    let mut e0 = EngineBuilder::new(cfg.clone()).expect("engine(rank0)");
     // **事件账合流必须在装载之前**(2026-10-20 定谳):装即发事件,事后接管会把
     // 这批事件丢进孤儿账 ⇒ rank1 这里就用 rank0 的账本构造(装配期那次 adopt
     // 退化为幂等复核)。
@@ -554,7 +555,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
         .await
         .expect("rank0 分片装载");
     let g0 = owl_shared::vram::live_bytes().saturating_sub(live0) as f64 / (1u64 << 30) as f64;
-    let mut e1 = Engine::new_with_ledger(
+    let mut e1 = EngineBuilder::new_with_ledger(
         EngineConfig {
             device_ordinal: ob,
             ..cfg
@@ -642,6 +643,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
         "TP2 与单卡 max|Δ| = {dmax:.3} 超出既有 TP2 噪声量级(AWQ 对照 10.83)⇒ 回查分片/AR"
     );
     let peer = running
+        .device
         .read_peer_output_f32("logits")
         .await
         .expect("读 peer logits");
@@ -656,10 +658,12 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
     }
     eprintln!(
         "[gguf-tp2] 捕获态:{:?} · peer 束 {}",
-        running.capture_outcome(),
-        running.has_peer()
+        running.device.capture_outcome(),
+        running.device.has_peer()
     );
-    if let crate::graph_plan::PlanOutcome::EagerFallback { reason } = running.capture_outcome() {
+    if let crate::graph_plan::PlanOutcome::EagerFallback { reason } =
+        running.device.capture_outcome()
+    {
         panic!("GGUF TP2 图捕获降级:{reason}");
     }
     let prompt = "The capital of France is";
@@ -739,12 +743,12 @@ async fn gpu_gguf_prefill_probe() {
             std::env::set_var("OWL_GGUF_CUBLAS", if cublas { "1" } else { "0" });
             let mut cfg = gguf_cfg(ord, 8192, 8192, 1);
             cfg.prefill_chunk = chunk;
-            let mut engine = Engine::new(cfg).expect("引擎");
+            let mut engine = EngineBuilder::new(cfg).expect("引擎");
             let loaded = engine.loader().load_gguf(&path).await.expect("装载");
             let mut running = engine.run(loaded).await.expect("装配");
             // prompt 长度**提交后立刻**取:turn 收摊后账会退役(实测取到 0)
             let (_, tid) = running.submit_session(Some(9), &prompt, 1).expect("submit");
-            let ntok = running.turn_prompt_len(tid).unwrap_or(0);
+            let ntok = running.ingress.turn_prompt_len(tid).unwrap_or(0);
             let t0 = std::time::Instant::now();
             let mut first = String::new();
             loop {
@@ -818,7 +822,7 @@ async fn gpu_gguf_prefill_4b_probe() {
     let ord = owl_cuda::test_device_ordinal();
     let mut cfg = gguf_cfg(ord, 8192, 8192, 1);
     cfg.prefill_chunk = chunk;
-    let mut engine = Engine::new(cfg).expect("引擎");
+    let mut engine = EngineBuilder::new(cfg).expect("引擎");
     let loaded = engine.loader().load_gguf(&path).await.expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
     // 预热一次(图捕获/桶装配落在窗外;剖析看的是**第二次**)
@@ -826,7 +830,7 @@ async fn gpu_gguf_prefill_4b_probe() {
         let (_, tid) = running
             .submit_session(Some(10 + i), &prompt, 1)
             .expect("submit");
-        let ntok = running.turn_prompt_len(tid).unwrap_or(0);
+        let ntok = running.ingress.turn_prompt_len(tid).unwrap_or(0);
         let t0 = std::time::Instant::now();
         loop {
             match running.pump().await.expect("pump") {
@@ -875,13 +879,13 @@ async fn gpu_gguf_prefill_single() {
     let mut cfg = gguf_cfg(ord, 8192, 8192, 1);
     cfg.prefill_chunk = chunk;
     eprintln!("[gguf-prefill-single] 臂集 = {:?}", cfg.knobs.env.gguf);
-    let mut engine = Engine::new(cfg).expect("引擎");
+    let mut engine = EngineBuilder::new(cfg).expect("引擎");
     let loaded = engine.loader().load_gguf(&path).await.expect("装载");
     let mut running = engine.run(loaded).await.expect("装配");
     let (_, tid) = running
         .submit_session(Some(11), &prompt, 1)
         .expect("submit");
-    let ntok = running.turn_prompt_len(tid).unwrap_or(0);
+    let ntok = running.ingress.turn_prompt_len(tid).unwrap_or(0);
     let t0 = std::time::Instant::now();
     let mut first = String::new();
     loop {
@@ -942,7 +946,7 @@ async fn gpu_gguf_4b_vlm_image_smoke() {
     let mut cfg = gguf_cfg(ord, 2048, 2048, 1);
     cfg.knobs.vision = true;
     cfg.knobs.mmproj = Some(mmproj.clone());
-    let mut engine = Engine::new(cfg).expect("引擎构造");
+    let mut engine = EngineBuilder::new(cfg).expect("引擎构造");
     let loaded = engine
         .loader()
         .load_gguf(&path)
@@ -1034,7 +1038,7 @@ async fn gpu_gguf_27b_vlm_image_smoke() {
     let mut cfg = gguf_cfg(ord, 2048, 2048, 1);
     cfg.knobs.vision = true;
     cfg.knobs.mmproj = Some(mmproj.clone());
-    let mut engine = Engine::new(cfg).expect("引擎构造");
+    let mut engine = EngineBuilder::new(cfg).expect("引擎构造");
     let loaded = engine
         .loader()
         .load_gguf(&path)

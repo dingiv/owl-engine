@@ -1,0 +1,949 @@
+//! verify / fold / 草稿与 view 辅助。
+//!
+//! 方法挂在 `Engine`；私有辅助仍在父模块 `exec::spec`。
+
+use super::*;
+
+impl<D: DeviceClient> crate::running::Engine<D> {
+    /// **回卷到 state@(pos + rows)**（spec 轮内唯一折叠口；§9.1(6)a）。
+    ///
+    /// 语义：`spec_snap` 缓冲（轮内**保持 pristine** = state@pos）→ 池，
+    /// 再把 verify 记录的前 `rows` 行重放进池（行 0 = anchor）。
+    ///
+    /// - **图态** = 桶 `rows-1` 一发（fold 族叶子 = 池 GDN 态，`slots` = 会话行；
+    ///   与 eager 路径**同形**）⇒ 缓冲不被写 ⇒ 同一轮可多次调用
+    ///   （跨页边界： state@b 拍快照 → 再 state@fed）；
+    /// - **eager 档**（无图）= 记录前缀一次 multi-root eval（零整模前向）。
+    ///
+    /// 调用方保证 `records` 齐（= 8 × GDN 层数）且 `1 ≤ rows ≤ depth + 1`。
+    ///
+    /// `rows = depth + 1` = verify 满接受（anchor + 全部草稿）；verify 记录
+    /// 本身有 depth+1 行，fold 图也按 m=depth 捕获，故与 rows≤depth 同形。
+    ///
+    /// ⚠️ **TP 面现状**（对齐 `capture_gdn_snap` 的双 rank 形态看缺口）：rollback
+    /// 目前只走本 rank（`self.device.dev`）；capture 已是 dual-rank（`snap_dev` + `join2`）。
+    /// 两半不对称 = TP 真开时 fold 需同样补 peer 臂（W4A8-TP 的 lane，见其卷）。
+    pub(in crate::exec) async fn spec_fold_to(
+        &mut self,
+        gdn_slot: usize,
+        records: &[Bytes],
+        rows: usize,
+        depth: usize,
+        eager: bool,
+        // 批轮栅栏（见 `fold_step_dev`）：只有 M2 批路径需要，单流恒 false。
+        fence_after: bool,
+        // 批记录直折（None = 旧路：折本 ring 单 verify 图的记录）；
+        // Some((宽 W, 行起点 lo)) —— 记录块属于「同宽」批 verify 图。
+        rec_lo: Option<(usize, usize)>,
+        // **是否需要 restore**：verify 图已改「读主池、写缓冲」⇒ 主池仍是
+        // state@pos，原地重放即可（`false`）；eager verify / 旧图语义下
+        // 主池已被就地推进 ⇒ 必须恢复（`true`）。
+        need_restore: bool,
+    ) -> Result<()> {
+        if rows == 0 || rows > depth + 1 {
+            return Err(ModelError::Msg(format!(
+                "spec fold rows={rows} 越界（active depth={depth}）"
+            )));
+        }
+        // ★ **双 rank 镜像**(P2.1-c,2026-10-19):fold 写的是**每 rank 自己的 GDN 池**
+        // ⇒ 两 rank 必须同跑(否则下一轮 verify 读到本 rank 未 fold 的状态)。
+        // 与 `capture_gdn_snap` 的双 rank 形态对齐(旧注释自认的缺口);单卡 = 原路。
+        // **合批 finish 走双 rank 对称的 eager fold**（2026-11-25）：
+        // fold 图在 rows<depth 的双流路径上实测会把状态写坏（第二路 target
+        // 归零）；eager 快照+记录重放在单流已验证，且此处对两 rank 同跑。
+        // 批轮：记录块是批图的 2×rows_per 行大块 ⇒ eager 重放（按本 turn 行数切视图）
+        // 结构上不适用；且 eager fold 在 TP2 本就算术错误（2026-11-26 定谳）——
+        // 显式忽略 `eager` 反而更安全（响亮记一行，不静默走错路）。
+        if eager && rec_lo.is_some() {
+            owl_shared::log_warn!(
+                "spec-fold",
+                "合批轮忽略 force_eager_fold（记录 = 批图 2×rows_per 行块，eager 视图不适用；TP2 下 eager fold 本就错）"
+            );
+        }
+        if eager && rec_lo.is_none() {
+            let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+            crate::exec::mirror2!(dev, peer,
+                d => d.fold_step_eager(gdn_slot, rows, depth, need_restore),
+                p => p.fold_step_eager(gdn_slot, rows, depth, need_restore))?;
+            return Ok(());
+        }
+        if self.device.dev.graphs.has_fold(depth) {
+            let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+            crate::exec::mirror2!(dev, peer,
+                d => d.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore),
+                p => p.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore))?;
+            return Ok(());
+        }
+        if need_restore {
+            let face = self.device.dev.graphs.session.face_mut();
+            self.device
+                .dev
+                .pool
+                .restore_spec_snap(face, gdn_slot)
+                .await?;
+        }
+        // eager fold（E5-M4）：快照态 + 记录前缀 → state@pos+rows，
+        // **零整模前向**（96 副作用根一次 multi-root eval）
+        let m1 = rows;
+        let m = rows - 1;
+        let d = self.device.dev.pool.geom.dims;
+        let key_dim = d.nk * d.hk;
+        let value_dim = d.nv * d.hv;
+        let views: Vec<TensorOps> = records
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let shape = match i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
+                    0 | 1 => vec![m1, key_dim],
+                    2 => vec![m1, value_dim],
+                    3 | 4 => vec![m1, d.nk, d.hk],
+                    5 => vec![m1, d.nv, d.hv],
+                    _ => vec![m1, d.nv],
+                };
+                TensorOps::of_block(b.id, d.dtype, shape)
+            })
+            .collect();
+        let slots_t = TensorOps::from_host(
+            Dtype::F32,
+            vec![1],
+            &[gdn_slot as f32]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let gdns: Vec<owl_models::layers::gdn::GdnBuffers> = self
+            .device
+            .dev
+            .pool
+            .gdn_caches()
+            .into_iter()
+            .map(|l| owl_models::layers::gdn::GdnBuffers {
+                conv_q: l.conv_q,
+                conv_k: l.conv_k,
+                conv_v: l.conv_v,
+                rec: l.rec,
+                slots: slots_t.clone(),
+            })
+            .collect();
+        let cu_t = TensorOps::from_host(
+            Dtype::F32,
+            vec![2],
+            &[0.0f32, m1 as f32]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let roots = owl_models::spec::fold_tree(
+            &self.device.dev.boot.model,
+            &views,
+            &gdns,
+            &gdns,
+            &slots_t,
+            &cu_t,
+            gdn_slot,
+            m,
+            self.device.dev.env().gdn.scalar,
+        )?;
+        let refs: Vec<&TensorOps> = roots.iter().collect();
+        // env 值语义:先取(方法借 `&self`)再借 face
+        let env = self.device.dev.env();
+        let face = self.device.dev.graphs.session.face_mut();
+        // 这些根是 **副作用根**（核就地写 GDN 池），没人读返回值；必须走
+        // side-effect 口径把根也归还，否则每轮 fold 都把根挂在 Turn(t) 名下
+        // （N8：marlin/dflash_select/narrow 残块的主因）。
+        owl_models::interpreters::eval_ops_side_effect_env(
+            &refs,
+            face,
+            env,
+            self.device.dev.boot.tp.as_ref(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 活跃会话块表 → 持久 bt 块(设备;StatePool::write_bt 落地,
+    /// 本壳只解析会话块链)
+    /// XQA 页表实时值 = **会话真块链**(`f32::from_bits(block_id)`;
+    /// XQA 核按 `const uint32_t*` 读,与 state.rs 的 init 编码同源),
+    /// 尾部补零到池 nb(与 bt8 同律:kv_lens 限界不读)。
+    ///
+    /// 为什么必须有它:图里若只用常量恒等链,则**只有单会话独占池**才正确 ——
+    /// agent 面每请求新会话(pi 不发 session 键),块链从空闲链续,XQA 却仍读
+    /// 0..nb ⇒ 读到别家 KV(§7.6 定谳:多请求"答上一题")。
+    pub(in crate::exec) fn xqa_pt_of(&self, sid: u64) -> Vec<f32> {
+        let empty: &[u32] = &[];
+        let table = self
+            .memory
+            .bank
+            .session_opt(sid)
+            .map(|s| s.block_table.as_slice())
+            .unwrap_or(empty);
+        // 槽容量 = 池页数。overcommit 档的会话链会大于池(select_partial),
+        // XQA 此时已禁用;仍按槽容量截断,避免 verify 输入装填越界。
+        let nb = self.device.pool_nb().max(1);
+        let mut v: Vec<f32> = table.iter().take(nb).map(|&b| f32::from_bits(b)).collect();
+        v.resize(nb, 0.0);
+        v
+    }
+
+    /// **verify 的逐行视图表**(KVMem 部分驻留档;v2 臂)。
+    ///
+    /// 判据:
+    /// - 会话链 `[0, ceil((pos+rows)/page))` **无占位符** ⇒ `None`(旧 dense 路径);
+    /// - 有洞 + 有视图 ⇒ 逐行 `bt8/lens/slots`;
+    /// - 有洞 + 无视图 / `pos < recall_pos` / 页越界 / 视图超容量 ⇒ 结构化 Err。
+    ///
+    /// `len_r = selected_tokens + (p + 1 - recall_pos)` 是**视图内 token 数**;
+    /// `bt8[r]` 是选中页 ++ 尾部页(到 `p/page`),零填充到 `nb`。
+    /// `slots[r]` 仍是会话链物理页的扁平槽号 —— 新 token 的 K/V 写入位不变。
+    pub(in crate::exec) fn verify_view_tables(
+        &self,
+        sid: u64,
+        pos: usize,
+        rows: usize,
+        page: usize,
+        nb: usize,
+    ) -> Result<Option<VerifyViewTables>> {
+        let page = page.max(1);
+        let chain = self.memory.session(sid)?.block_table.clone();
+        let need_pages = pos.saturating_add(rows).div_ceil(page);
+        if chain.len() < need_pages {
+            return Err(ModelError::Msg(format!(
+                "spec verify 视图:会话链 {} 页 < 本轮回需要的 {need_pages} 页(pos={pos} rows={rows} page={page})",
+                chain.len()
+            )));
+        }
+        let has_hole = chain[..need_pages].contains(&crate::scheduler::PENDING_LOAD_PLACEHOLDER);
+        if !has_hole {
+            return Ok(None);
+        }
+        let view = self.telemetry.sel.view().ok_or_else(|| {
+            ModelError::Msg(format!(
+                "spec verify:会话链前 {need_pages} 页含宿主占位符,但选择层视图缺席\
+                 (pos={pos} recall=?)。部分驻留档必须每步有视图;拒发本轮。"
+            ))
+        })?;
+        if pos < view.recall_pos {
+            return Err(ModelError::Msg(format!(
+                "spec verify:pos={pos} < 视图召回点 {} —— 视图不覆盖本轮,不能用它兜洞",
+                view.recall_pos
+            )));
+        }
+        // 选中页必须是设备页且不越界(写视图时已校验,这里防账漂)。
+        for &pg in &view.pages {
+            if pg == crate::scheduler::PENDING_LOAD_PLACEHOLDER || pg as usize >= nb {
+                return Err(ModelError::Msg(format!(
+                    "spec verify 视图:选中页 {pg} 非法(占位符或 ≥ 池页数 {nb})"
+                )));
+            }
+        }
+        // **所有行共用同一张页表**(= 最后一行,尾部最长),只让 `kv_lens` 逐行
+        // 变短。dense verify 本来就是 8 行同表 + 逐行 lens;逐行不同页表虽然
+        // v2 签名支持,但会把“尾部页边界”变成 8 份输入,且实测在 DFlash2
+        // 接受行上暴露错值。同表 + 逐行 lens 与 dense 路径同构。
+        let last = pos.saturating_add(rows.saturating_sub(1));
+        let (pages, _) = crate::exec::coverage::view_pages_at(
+            &view.pages,
+            view.tokens,
+            &chain,
+            view.recall_pos,
+            last,
+            page,
+        )
+        .ok_or_else(|| {
+            ModelError::Msg(format!(
+                "spec verify 视图:pos={last} 在召回点 {} 之前,视图不覆盖",
+                view.recall_pos
+            ))
+        })?;
+        let mut pages = pages;
+        // **verify 带宽上限**:只裁 verify 读的页链尾部;decode 仍用完整工作集。
+        let verify_cap = self.boot.cfg.knobs.verify_view_tokens;
+        let _ = crate::exec::coverage::cap_view_pages(&mut pages, page, verify_cap);
+        let view_cap_tokens = pages.len().saturating_mul(page);
+        if pages.len() > nb {
+            return Err(ModelError::Msg(format!(
+                "spec verify 视图超容量:{} 页 > 池 {nb}(pos={last};选中 {}),\
+                 需先重选/回灌",
+                pages.len(),
+                view.pages.len()
+            )));
+        }
+        for (i, &pg) in pages.iter().enumerate() {
+            if pg == crate::scheduler::PENDING_LOAD_PLACEHOLDER || pg as usize >= nb {
+                return Err(ModelError::Msg(format!(
+                    "spec verify 视图:第 {i} 页={pg} 非法(占位符或 ≥ 池页数 {nb};pos={last})"
+                )));
+            }
+        }
+        let mut bt8 = vec![0.0f32; rows.saturating_mul(nb)];
+        let mut lens = vec![0.0f32; rows];
+        let mut slots = vec![0.0f32; rows];
+        for r in 0..rows {
+            let p = pos + r;
+            let raw_len = view.tokens + (p + 1).saturating_sub(view.recall_pos);
+            let len = raw_len.min(view_cap_tokens);
+            if verify_cap == 0 && raw_len > view_cap_tokens {
+                return Err(ModelError::Msg(format!(
+                    "spec verify 视图:len={raw_len} > 页容量 {view_cap_tokens}(pos={p}),视图账不平"
+                )));
+            }
+            let row = &mut bt8[r * nb..(r + 1) * nb];
+            for (i, &pg) in pages.iter().enumerate() {
+                row[i] = pg as f32;
+            }
+            lens[r] = len as f32;
+            let pg = *chain.get(p / page).ok_or_else(|| {
+                ModelError::Msg(format!(
+                    "spec verify 视图:写入页 {} 越界(链 {} 页,pos={p})",
+                    p / page,
+                    chain.len()
+                ))
+            })?;
+            if pg == crate::scheduler::PENDING_LOAD_PLACEHOLDER || pg as usize >= nb {
+                return Err(ModelError::Msg(format!(
+                    "spec verify 视图:写入页 {}={pg} 非法(pos={p})",
+                    p / page
+                )));
+            }
+            slots[r] = (pg * page as u32 + (p % page) as u32) as f32;
+        }
+        if self.boot.probes.dflash_probe {
+            owl_shared::log_info!(
+                "view-diag",
+                "verify pos={} rows={} recall={} selected={} view_tokens={} cap={} pages={} len0={} slot0={} first={:?} last={:?}",
+                pos,
+                rows,
+                view.recall_pos,
+                view.pages.len(),
+                view.tokens,
+                verify_cap,
+                pages.len(),
+                lens.first().copied().unwrap_or(-1.0),
+                slots.first().copied().unwrap_or(-1.0),
+                &pages[..pages.len().min(6)],
+                &pages[pages.len().saturating_sub(6)..]
+            );
+        }
+        Ok(Some(VerifyViewTables {
+            bt8,
+            lens,
+            slots,
+            pages,
+        }))
+    }
+
+    /// **③ verify 轮**(S6d):`[anchor, d1..dk]` 一次前向。
+    ///
+    /// 图态 = 一次 replay + fold 记录(每层 8 件);eager fallback = 旧
+    /// `verify_forward`。TP 档两 rank 必须同跑(verify 图含 AR,T=depth+1 行
+    /// RowParallel);词表切档 = 两 rank 各出半表、rank0 host 拼接。
+    ///
+    /// 返回 `(ids, hidden, records, hidden_owned, row_logits, 耗时)`。
+    /// `hidden_owned = true` ⇒ 调用方负责 free(eager 路的中间块)。
+    #[allow(clippy::type_complexity)]
+    // 结构性豁免(2026-11-02 clippy 清理):派发/契约 ABI:参数表就是调用面,拆结构体会把每个调用点变成二次装箱
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::exec) async fn verify_round(
+        &mut self,
+        block: &[u32],
+        pos: usize,
+        gdn_slot: usize,
+        sampler_on: bool,
+        vlm_delta: i64,
+        xqa_pt_v: &[f32],
+        sid: u64,
+        depth: usize,
+        want_cand: bool,
+    ) -> Result<(
+        Vec<u32>,
+        owl_iface::contract::Bytes,
+        Vec<owl_iface::contract::Bytes>,
+        bool,
+        Option<Vec<f32>>,
+        Option<Vec<Vec<(f32, u32)>>>,
+        std::time::Duration,
+    )> {
+        let verify_elapsed;
+        // **verify 图/FI plan 恒为满宽 depth+1**(2026-10-25 P0 修)。
+        // 预算裁剪只作用于提交面(`execute_spec_round` 的 `live`)；
+        // 这里不再收 target_rows 参数 —— 否则调用点可再次把图形状改小，
+        // 复用满宽 CUDA graph 会触发 FI 尾部 CTA 自旋。
+        let target_rows = block.len();
+        // 图形状是 `depth+1` 行；块行数不符时**响亮拒**，不许带错形状复用图
+        // （否则又回到 2026-10-25 P0 的 FI 尾 CTA 自旋）。
+        if self.device.dev.graphs.verify_slot(depth, 0).is_some() && block.len() != depth + 1 {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "verify 块行数 {} != 图 depth+1 {}（预算裁剪只许改提交面）",
+                    block.len(),
+                    depth + 1
+                ),
+            });
+        }
+        // **视图化 verify(2026-10-23)**:先在 `vg` 借用之前取视图表 ——
+        // `verify_view_tables` 只读 bank/sel;有洞 + 有视图 = 逐行表,
+        // 无洞 = None(旧 dense 路径逐字不变)。
+        let page = self.device.page1();
+        let view_tables =
+            self.verify_view_tables(sid, pos, block.len(), page, self.device.pool_nb())?;
+        if view_tables.is_some() {
+            // 证据面:本轮回真的走了逐行视图(而不是 dense 表)。
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("spec.verify.view", 1, file!(), line!());
+            });
+        }
+        let (ids, hidden, records, hidden_owned, row_logits, cand_rows) = if self
+            .device
+            .dev
+            .graphs
+            .verify_slot(depth, 0)
+            .is_some()
+        {
+            let nb_pool = self.device.pool_nb();
+            let vg = self.device.dev.graphs.verify_mut(depth)?;
+            let ts = std::time::Instant::now();
+            let bt_chain = {
+                let s = self.memory.session(sid)?;
+                s.block_table.clone()
+            };
+            let ids_f: Vec<f32> = block.iter().map(|&v| v as f32).collect();
+            let rope_base = usize::try_from(pos as i64 + vlm_delta).map_err(|_| {
+                ModelError::Msg(format!(
+                    "spec verify: VLM 位置为负(pos={pos}, delta={vlm_delta})"
+                ))
+            })?;
+            let pos_f: Vec<f32> = (rope_base..rope_base + block.len())
+                .map(|p| p as f32)
+                .collect();
+            if bt_chain.len() <= (pos + block.len() - 1) / page {
+                owl_shared::log_debug!(
+                    "spec-dbg",
+                    "pos={pos} block={} bt_len={bt_len} page={page}",
+                    block.len(),
+                    bt_len = bt_chain.len()
+                );
+            }
+            // **视图化 verify**:有洞时用逐行视图表;无洞时用旧 dense 表
+            // (8 伪序列共享会话链,逐字不变)。
+            let (slots_f, lens_f, bt8_f) = if let Some(v) = &view_tables {
+                (v.slots.clone(), v.lens.clone(), v.bt8.clone())
+            } else {
+                let slots_f: Vec<f32> = (pos..pos + block.len())
+                    .map(|p| (bt_chain[p / page] * page as u32 + (p % page) as u32) as f32)
+                    .collect();
+                let lens_f: Vec<f32> = ((pos + 1)..=(pos + block.len()))
+                    .map(|p| p as f32)
+                    .collect();
+                // §三十一:bt8 = 页链 × depth1 平铺(8 伪序列共享页链;v2 臂用);
+                // 补零到池 nb(会话链短于池时尾部补无效页 0,kv_lens 限界不读)
+                let nb_total = nb_pool.max(bt_chain.len());
+                let bt8_f: Vec<f32> = (0..block.len())
+                    .flat_map(|_| {
+                        bt_chain
+                            .iter()
+                            .map(|&b| b as f32)
+                            .chain(std::iter::repeat_n(0f32, nb_total - bt_chain.len()))
+                    })
+                    .collect();
+                (slots_f, lens_f, bt8_f)
+            };
+            // XQA 臂:semaphores 每轮清零(KV-split 归约计数;**同流序先于图回放**;
+            // 参考实现 = torch sem.zero_();图内不做,故在轮侧发 memset)
+            // ⚠️ 必须用 **session face**(池块的账房;verify 图 face 是另一份
+            // 账本 → 传别家的块 id = 打到别的块上 → `pump: DeadBlock` 实测踩过)
+            // XQA seq_lens = **整请求总 KV 长**(含块内 depth+1 个位置;u32 位型走私)
+            let xqa_seq_v = [f32::from_bits((pos + target_rows) as u32)];
+            // semaphores 每轮写零(图输入槽;KV-split 归约计数)。
+            // `.max(1)` 与声明端同式 —— "无 XQA 面"时槽仍存在(= 1 元素),
+            // 避免零长写(挂账 #7)。
+            let xqa_sem_v: Vec<f32> = vec![0.0; self.device.dev.pool.xqa_sem_n().max(1)];
+            // **FI 断点臂**的逐轮值(该臂未开 ⇒ 空,不写槽):
+            // ① 宿主标量槽 `ctx_total`(= 本轮 kv 总长;plan 的 key)
+            // ② 表四件套(q_cu/indices/indptr/last_len;u32 位型过线)
+            let page_fi = page;
+            let ctx_total_fi = pos + target_rows;
+            // **视图档的 FI ctx 总长**(= 视图内可见 token 数;`None` = dense 旧路)。
+            // 取最后一行(视图内最长那行)的可见数 —— 与 `view_pages_at` 的链一致。
+            let view_tokens_fi: Option<usize> = view_tables.as_ref().map(|v| {
+                let page = page.max(1);
+                let _ = page;
+                // 行 r 的可见数 = view.tokens + (pos+r+1 - recall_pos);取末行
+                let last = pos + target_rows - 1;
+                v.lens.last().map(|f| *f as usize).unwrap_or(last + 1)
+            });
+            // 门 = **槽在场**(槽属于**图**;判"某核在场"必须看节点/槽,不看旋钮)
+            // 槽恒在 verify 图里声明(拓扑恒常);真正的“FI 臂是否消费”看单值臂。
+            // **必须把槽在场与臂在场分开**:v2 档槽也在,但表不能按会话链铺
+            // (overcommit 时链长 > 池页数,旧代码会写越 idx ⇒ panic)。
+            let fi_slots_on =
+                vg.has_input("fi_q_cu") && self.boot.cfg.knobs.env.attn.verify_arm.uses_fi();
+            // **FI 臂 × 视图(2026-10-27 接通)**:FI 的页表通道是
+            // `fi_indices`(一条页链)+ `ctx_total`(plan 的 key),**不是** `bt8`
+            // 矩阵 ⇒ 只要把"链"和"ctx 总长"换成视图那份,v2 的逐行视图就
+            // 等价成立(slots/lens 两条本来就已是视图)。此前这里直接拒,
+            // 于是 select_partial 只能吃 v2 分页核:实测 verify 每轮
+            // 51 ms(v2) vs 25 ms(FI) ⇒ decode 45 vs 92 t/s。
+            let (fi_q_cu_v, fi_idx_v, fi_indptr_v, fi_ll_v): (
+                Vec<f32>,
+                Vec<f32>,
+                Vec<f32>,
+                Vec<f32>,
+            ) = if fi_slots_on {
+                // ⚠️ **必须写本轮真值**(verify 不吃桶化):T=8 的 plan split
+                // chunk 数必须与核运行期 `ceil_div(kv_len, chunk)` 一致,否则
+                // partial 行 stride 与 `merge_indptr` 打架(同参 A/B:桶 2048
+                // ⇒ 空文本/`!!!`、42.9 t/s;真值 ⇒ 连贯 71 t/s)。
+                // 视图档:链 = 视图页链(单链),ctx 总长 = 视图长度。
+                let (fi_chain, ctx_total_use) = match (&view_tables, view_tokens_fi) {
+                    (Some(v), Some(vt)) => (v.pages.as_slice(), vt),
+                    _ => (bt_chain.as_slice(), ctx_total_fi),
+                };
+                let nb_used = ctx_total_use.div_ceil(page_fi).min(fi_chain.len()).max(1);
+                let mut idx = vec![0f32; nb_pool];
+                for (i, b) in fi_chain.iter().take(nb_used).enumerate() {
+                    idx[i] = f32::from_bits(*b);
+                }
+                (
+                    vec![0.0, f32::from_bits(target_rows as u32)],
+                    idx,
+                    vec![0.0, f32::from_bits(nb_used as u32)],
+                    vec![f32::from_bits(
+                        (ctx_total_use - (nb_used - 1) * page_fi) as u32,
+                    )],
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+            // **设备端重复惩罚历史**(2026-10-26):v1 = committed history
+            // (prompt 尾部 + 已生成),不含本轮草稿。采样关/rep<=1 时写全哨兵
+            // +1.0,核内跳过。两 rank 写同一份全局 id 历史(各自按 vocab_offset
+            // 查本半表),图槽内容不触发重捕获。
+            let (rep_hist_v, rep_penalty_v) = if vg.has_input("rep_hist") {
+                let act = self.ingress.active_turn()?;
+                let rep = if sampler_on {
+                    act.sampler.rep_penalty
+                } else {
+                    1.0
+                };
+                let hist = if rep > 1.0 {
+                    crate::sampler::penalty_history(&act.prompt_ids, &act.out)
+                } else {
+                    vec![crate::sampler::REP_HISTORY_SENTINEL; crate::sampler::REP_HISTORY_WINDOW]
+                };
+                (
+                    hist.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
+                    vec![rep],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let gdn_slot_v1 = [gdn_slot as f32];
+            let gdn_cu_v = [0.0f32, target_rows as f32];
+            let mut ins: Vec<(&str, &[f32])> = vec![
+                ("ids", ids_f.as_slice()),
+                ("pos", pos_f.as_slice()),
+                ("kv_slots", slots_f.as_slice()),
+                ("kv_lens", lens_f.as_slice()),
+                ("gdn_slot", gdn_slot_v1.as_slice()),
+                ("gdn_cu", gdn_cu_v.as_slice()),
+                ("bt8", bt8_f.as_slice()),
+                ("xqa_seq", xqa_seq_v.as_slice()),
+                ("xqa_sem", xqa_sem_v.as_slice()),
+                // XQA 页表:会话真链(槽在 verify 图无条件声明;
+                // 不写 = 留着恒等链 = 读到别家 KV —— §7.6)
+                ("xqa_pt", xqa_pt_v),
+            ];
+            // 设备端重复惩罚槽只随词表切存在;未切档不写(无消费者)。
+            if vg.has_input("rep_hist") {
+                ins.push(("rep_hist", rep_hist_v.as_slice()));
+                ins.push(("rep_penalty", rep_penalty_v.as_slice()));
+            }
+            if !fi_q_cu_v.is_empty() {
+                ins.push(("fi_q_cu", fi_q_cu_v.as_slice()));
+                ins.push(("fi_indices", fi_idx_v.as_slice()));
+                ins.push(("fi_indptr", fi_indptr_v.as_slice()));
+                ins.push(("fi_last_len", fi_ll_v.as_slice()));
+            }
+            // **FI plan 表同步(W4)**:单图档(`fi_plan_bake`)的 verify 图里 FI 核
+            // 不带自携表 ⇒ 每轮必须由图外刷**当轮精确表**(t=depth+1,ctx=本轮总长)。
+            // 与 decode 同律:表必须与运行期 chunk 数一一对应(T=8 过供给会错)。
+            // 门 = **档位在场** + 槽在场（W5：verify 恒随 `fi_plan_bake`；槽只证
+            // "本图带 FI 面"，档位证"表刷新面有人消费"）。
+            // ★ **双 rank 镜像**(P2.1-c,2026-10-19):verify 图含 AR(T=depth+1 行的
+            // RowParallel)⇒ 两 rank 必须同跑(否则 AR 失步;`dumb` 档实测同样挂 ⇒
+            // 与草稿无关,卡点就在这一句)。单卡档 = 原路(零分支)。
+            // FI 表两 rank 各自的图都要刷 ⇒ 规格传进 `verify_dev`。
+            let fi_spec = if self.boot.cfg.knobs.fi_plan_bake.is_some() && fi_slots_on {
+                Some(
+                    self.device
+                        .dev
+                        .pool
+                        .fi_plan_spec(target_rows, view_tokens_fi.unwrap_or(ctx_total_fi)),
+                )
+            } else {
+                None
+            };
+            let t_step_v = std::time::Instant::now();
+            owl_shared::log_debug!(
+                "spec-round",
+                "verify 镜像:ins={} peer={} fi={}",
+                ins.len(),
+                self.device.peer.as_mut().is_some(),
+                fi_spec.is_some()
+            );
+            // P1.1 词表切:切档 ⇒ 两 rank 各出**半表行**、rank0 host 拼接成全表
+            // （实效判据：本 rank logits 宽 < 全量；tied 档装载期已响亮拒）
+            let head_split = self.device.head_split_active();
+            let half_vocab = self.device.dev.boot.model.logits_vocab();
+            // **分布式 argmax 档**(2026-10-26):词表切 + 贪心 ⇒ 两 rank 各出
+            // (max 值, 索引),host 只比较 2 个数/行;不再回读 4MB 半表 logits。
+            // 采样档保留 logits 路径(host 采样需要完整分布)。
+            let dist_argmax = head_split && !sampler_on;
+            // 分布式采样(候选式):graph 有 cand 槽时不再读 logits。
+            let dist_sample = want_cand;
+            let (tok_f, row_logits, cand_rows) = {
+                let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+                match peer {
+                    None => {
+                        // **单卡采样**(2026-10-31):有 cand 槽就只回读候选(不再读
+                        // `depth1 × vocab` 行 logits)。无槽(贪心 flavor)= 原路。
+                        let want_lg = sampler_on && !dist_sample;
+                        let (tok, _tokv, cd, lg) = dev
+                            .verify_dev(
+                                &ins,
+                                fi_spec,
+                                want_lg,
+                                depth,
+                                0,
+                                false,
+                                dist_sample,
+                                gdn_slot,
+                            )
+                            .await?;
+                        let cands = if dist_sample {
+                            Some(crate::exec::parse_local_cands(cd.as_deref().ok_or_else(
+                                || ModelError::EngineInvariant {
+                                    what: "单卡 verify:cand 槽声明了但本轮未回读".into(),
+                                },
+                            )?))
+                        } else {
+                            None
+                        };
+                        (tok, lg, cands)
+                    }
+                    Some(p) => {
+                        // 两半都校验(纪律:`join2` 等另一半到底,吞错 = 挂住)
+                        // 切档 ⇒ 两 rank 都要 logits 半表(rank0 拼接用);未切档
+                        // = 原路(peer 不读 ⇒ 省那份 D2H 与 host 内存)。
+                        let (r0, r1) = crate::exec::join2(
+                            dev.verify_dev(
+                                &ins,
+                                fi_spec,
+                                (sampler_on || head_split) && !dist_argmax && !dist_sample,
+                                depth,
+                                0,
+                                dist_argmax,
+                                dist_sample,
+                                gdn_slot,
+                            ),
+                            p.verify_dev(
+                                &ins,
+                                fi_spec,
+                                head_split && !dist_argmax && !dist_sample,
+                                depth,
+                                1,
+                                dist_argmax,
+                                dist_sample,
+                                gdn_slot,
+                            ),
+                        )
+                        .await;
+                        let (_, tv1, cd1, lg1) = r1?;
+                        let (tok0, tv0, cd0, lg0) = r0?;
+                        if dist_argmax {
+                            let (a, b) = match (tv0, tv1) {
+                                (Some(a), Some(b)) => (a, b),
+                                _ => {
+                                    return Err(ModelError::EngineInvariant {
+                                        what: "词表切 verify:分布式 argmax 的 (值,索引) 行缺席"
+                                            .into(),
+                                    })
+                                }
+                            };
+                            (dist_argmax_merge(&a, &b, half_vocab)?, None, None)
+                        } else if dist_sample {
+                            // **候选式采样**(2026-10-26):两 rank 各出 top-32,
+                            // host 合并成全局候选(≤64),不再读 2MB 半表 logits。
+                            let (cd0, cd1) = match (cd0, cd1) {
+                                (Some(a), Some(b)) => (a, b),
+                                _ => {
+                                    return Err(ModelError::EngineInvariant {
+                                        what: "词表切 verify:分布式采样候选行缺席".into(),
+                                    })
+                                }
+                            };
+                            (
+                                tok0,
+                                None,
+                                Some(merge_sample_cands(&cd0, &cd1, block.len(), half_vocab)?),
+                            )
+                        } else if head_split {
+                            let (a, b) = match (lg0, lg1) {
+                                (Some(a), Some(b)) => (a, b),
+                                _ => {
+                                    return Err(ModelError::EngineInvariant {
+                                        what: "词表切 verify:半表行缺席(装配/读面不一致)".into(),
+                                    })
+                                }
+                            };
+                            (
+                                tok0,
+                                Some(crate::running::concat_head_rows(&a, &b, half_vocab)?),
+                                None,
+                            )
+                        } else {
+                            (tok0, lg0, None)
+                        }
+                    }
+                }
+            };
+            owl_shared::log_debug!("spec-round", "verify 完成:tok={}", tok_f.len());
+            let t_read_v = std::time::Instant::now();
+            let t_tok = std::time::Instant::now();
+            // 后续（块句柄 / 探针）继续用主 rank 的图 —— **本 ring 的那张**
+            let n_rec = self.device.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
+            let vg = self
+                .device
+                .dev
+                .graphs
+                .verify_slot_mut(depth, 0)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("verify 图缺席(depth={depth}, ring={gdn_slot})"),
+                })?;
+            let t_lg = std::time::Instant::now();
+            // E5 性能:verify 分相(step=上传+launch;read=同步+回读;
+            // pure=**再排干一次** = 图独占 GPU 的尾段)。
+            //
+            // ⚠️ **禁止再 replay(2026-11-26 定谳)**:旧实现在这里又发一次
+            // `vg.replay()` 读纯图时间 —— 但 verify 图里 GDN 的
+            // `conv_fwd`/`recurrence_varlen` 是**就地对 `rec`/`conv` 读改写**
+            // (非线性等:KV 写入可重放,状态更新不可重放)⇒ 多跑一遍 = 状态
+            // 被推进两次 ⇒ 探针一开就**吐乱码**(实测:同一 build / 同一问题,
+            // `step_profile=true` 输出乱码 12 tok 且 `al=1.0`,关掉则
+            // `2+2 等于 4。` / `al=4.18`)。此前的『step_profile 不掩蔽』结论
+            // 就是被这一行污染的 —— 观察力必须零副作用。
+            if self.boot.probes.step_profile {
+                let t_v1 = std::time::Instant::now();
+                vg.face_mut().sync().await?;
+                owl_shared::log_info!(
+                    "verify-prof",
+                    "step={:?} read={:?} tail={:?}",
+                    t_read_v - t_step_v,
+                    t_v1 - t_read_v,
+                    t_v1.elapsed()
+                );
+            }
+            mrec("spec.verify.step", t_read_v - t_step_v);
+            // 2026-10-15:把 `verify.read` 拆开 —— 首轮归因发现它比「设备时间 + 采样」
+            // 多出 ~19 ms/轮(且与采样档无关:greedy A/B 只差 0.75 ms),必须定位。
+            mrec("spec.verify.tokread", t_tok.elapsed());
+            mrec("spec.verify.lgread", t_lg.elapsed());
+            mrec("spec.verify.read", t_read_v.elapsed());
+            // P1.1:切档的设备 token 只是**半表局部** argmax ⇒ 从拼接后的全表行
+            // 重算全局 argmax(贪心接受判据的唯一依据);未切档 = 原值。
+            let ids: Vec<u32> = if head_split && row_logits.is_some() {
+                let lg = row_logits
+                    .as_ref()
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "词表切 verify:全表行 logits 缺席(greedy 判据无据)".into(),
+                    })?;
+                let v = self.device.dev.boot.model.vocab_size();
+                if lg.len() < block.len() * v {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "词表切 verify:行 logits 尺寸不符 {} < {}×{}",
+                            lg.len(),
+                            block.len(),
+                            v
+                        ),
+                    });
+                }
+                (0..block.len())
+                    .map(|r| {
+                        lg[r * v..(r + 1) * v]
+                            .iter()
+                            .enumerate()
+                            .fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| {
+                                if x > a.1 {
+                                    (i, x)
+                                } else {
+                                    a
+                                }
+                            })
+                            .0 as u32
+                    })
+                    .collect()
+            } else {
+                tok_f.iter().map(|&v| v as u32).collect()
+            };
+            let hidden = vg
+                .output_block("hid")
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "verify 图输出槽 hid 缺席(图装配与声明不一致)".into(),
+                })?;
+            let records: Vec<Bytes> = (0..n_rec)
+                .map(|i| {
+                    vg.output_block(&format!("r{i}"))
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: format!("fold 记录槽 r{i} 缺席(图装配与声明不一致)"),
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            verify_elapsed = ts.elapsed();
+            (ids, hidden, records, false, row_logits, cand_rows) // 图输出槽:持久,不 free
+        } else {
+            if view_tables.is_some() {
+                return Err(ModelError::Msg(
+                    "spec verify:eager 路径不支持逐行视图页表(select_partial + 有洞);\
+                 请开 verify 图(不要 [graph] no_graph)"
+                        .into(),
+                ));
+            }
+            let ts = std::time::Instant::now();
+            let (ids, hidden, row_logits) = self
+                .verify_forward(block, pos, gdn_slot, sampler_on, vlm_delta)
+                .await?;
+            verify_elapsed = ts.elapsed();
+            (ids, hidden, Vec::new(), true, row_logits, None)
+        };
+        Ok((
+            ids,
+            hidden,
+            records,
+            hidden_owned,
+            row_logits,
+            cand_rows,
+            verify_elapsed,
+        ))
+    }
+
+    /// **① 轮首快照**(S6d):GDN 态回滚缓冲;仅失效时拍。
+    ///
+    /// ★ **双 rank 镜像**(P2.1-c,2026-10-19):快照缓冲是**每 rank 各自的池**
+    /// ⇒ 两边都要拍(只拍 rank0 ⇒ peer 恢复的是陈旧/未初始化态 ⇒ 重放
+    /// logits 错 ⇒ m=0 回滚路输出与裸 decode 不一致)。单卡 = 原路。
+    ///
+    /// 返回本次拍照耗时(已有效 = ZERO)。
+    pub(in crate::exec) async fn ensure_spec_snap(
+        &mut self,
+        gdn_slot: usize,
+    ) -> Result<std::time::Duration> {
+        if self.ingress.tspec()?.spec_snap_valid {
+            return Ok(std::time::Duration::ZERO);
+        }
+        // **共享快照缓冲的并发隔离**：本 turn 即将覆盖唯一的 spec GDN
+        // 快照 ⇒ 其他活跃 turn 的“仍有效”标记必须作废（否则它们会恢复
+        // 到本 turn 的 GDN 态）。单 turn 时集合为空，路径逐字节不变。
+        let keep = self
+            .ingress
+            .turns
+            .executing
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "spec 快照拍摄无执行 turn 选择（并发态漂移）".into(),
+            })?;
+        let invalidated = self.ingress.invalidate_spec_snaps_except(keep);
+        if invalidated > 0 {
+            owl_shared::log_debug!(
+                "spec-snap",
+                "共享快照重拍 ⇒ 作废其他 {invalidated} 个 turn 的 spec_snap_valid"
+            );
+        }
+        let ts = std::time::Instant::now();
+        {
+            let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+            crate::exec::mirror2!(dev, peer,
+                d => d.pool.capture_spec_snap(d.graphs.session.face_mut(), gdn_slot),
+                p => p.pool.capture_spec_snap(p.graphs.session.face_mut(), gdn_slot))?;
+        }
+        self.ingress.tspec()?.spec_snap_valid = true;
+        Ok(ts.elapsed())
+    }
+
+    /// **verify-split 在场判据**（2026-11-27）：spec 状态缓冲在场 **且** 本 depth
+    /// 的 verify 图已捕获（图捕获面把缓冲烘成 GDN 出态）。两者同门 ⇒ 同一
+    /// boot 内所有 spec verify 图（单 turn / 批宽）语义一致。
+    pub(in crate::exec) fn spec_verify_split(&self, depth: usize) -> bool {
+        self.device.dev.pool.has_spec_shadow()
+            && self.device.dev.graphs.verify_slot(depth, 0).is_some()
+    }
+
+    /// **② 取本轮草稿**(S6d):轮末 propose 的产物优先;首轮走 eager propose;
+    /// Dumb 档 = anchor 重复。返回 (草稿, propose 耗时)。
+    pub(in crate::exec) async fn acquire_drafts(
+        &mut self,
+        token: u32,
+        pos: usize,
+        draft_pos: usize,
+        depth: usize,
+    ) -> Result<(Vec<u32>, std::time::Duration)> {
+        let mut spent = std::time::Duration::ZERO;
+        // **降级态不许消费陈旧草稿**(2026-11-03 立案;`deg` 永不恢复的真凶):
+        //
+        // `spec_drafts_host` 是"**上一轮 ⑦** 为本轮预产的草稿"(位置 = 上一轮
+        // 结束时的 fed)。降级态只在 `probe_every` 步之后开一轮探测 —— 中间隔着
+        // 8~64 枚**裸 decode**,草稿早过期了;而旧实现在探测轮照旧 `take()` 它
+        // ⇒ 每轮都在拿 ~64 token 之前的预测去对现在的 target ⇒ 必然 m=0。
+        // 真机取证(双 3080 / 101k turn):降级 **53 次探测全部 m=0**、
+        // `spec.undegrad=0`、`deg=3238/6445`(一半的解码步永久裸跑)。
+        // ⇒ 降级态一律丢弃,改走下面的**当步 eager propose**。
+        let degraded_now = self.ingress.tspec_ref()?.spec_degraded;
+        if degraded_now {
+            self.ingress.tspec()?.spec_drafts_host = None;
+        }
+        let drafts: Vec<u32> = if let Some(mut d) = self.ingress.tspec()?.spec_drafts_host.take() {
+            // depth 联动截断(2026-10-09 depth=3 案):⑦ propose 恒产 7
+            // 草稿,depth<7 时下轮 block=1+7 行装不进 T=depth+1 捕获图
+            // (ids 8≠4 装填拒,pump 退役)。与轮首直调分支的
+            // d.truncate(depth) 同款,收口在消费点单处。
+            d.truncate(depth);
+            owl_shared::log_debug!("spec-round", "acquire pos={pos} src=stored");
+            d
+        } else if self
+            .device
+            .dev
+            .spec_rt
+            .drafter
+            .as_ref()
+            .map(|d| d.as_dflash2().is_some())
+            .unwrap_or(false)
+        {
+            let ts = std::time::Instant::now();
+            let lookup = self.dflash_lookup_for_tail(&[])?;
+            let mut d = self
+                .dflash_propose(token, pos, draft_pos, lookup.as_ref())
+                .await?;
+            d.truncate(depth); // depth ≤ 7(草稿恒 7 产;T 图定形 depth+1)
+            spent = ts.elapsed();
+            owl_shared::log_debug!(
+                "spec-round",
+                "acquire target_pos={pos} draft_pos={draft_pos} src=eager"
+            );
+            d
+        } else if self.device.dev.spec_rt.has_drafter() {
+            let ts = std::time::Instant::now();
+            self.propose_first(token, pos, depth).await?;
+            spent = ts.elapsed();
+            self.ingress
+                .tspec()?
+                .spec_drafts_host
+                .take()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "propose_first 未产出草稿(上游相位漂移)".into(),
+                })?
+        } else {
+            vec![token; depth] // Dumb:哑草稿 = anchor 重复
+        };
+        Ok((drafts, spent))
+    }
+}

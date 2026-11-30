@@ -14,7 +14,7 @@
 //! ```
 
 use owl_cpu::{CpuFace, MockLimits};
-use owl_engine::{Engine, EngineConfig, EngineKnobs};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs};
 
 /// 资产目录(与 e2e 同源:0.8B 最小档)
 fn asset_dir() -> std::path::PathBuf {
@@ -42,7 +42,7 @@ async fn cpu_mock_engine_boots_loads_and_runs_a_turn() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU face)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU face)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -76,7 +76,7 @@ async fn cpu_mock_vram_wall_rejects_boot_loudly() {
         vram_bytes: 1 << 20,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造");
     let err = match engine.loader().load_qwen35_0_8b(&asset_dir()).await {
         Ok(_) => panic!("容量墙内装载必须失败"),
         Err(e) => e,
@@ -110,7 +110,7 @@ async fn cpu_mock_load_cost_breakdown() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造");
     owl_cpu::mock_stats_reset();
     let t = std::time::Instant::now();
     let loaded = engine

@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::RunningEngine;
+use crate::Engine;
 use owl_iface::contract::DeviceClient;
 
 /// **块账行**（engine 面投影）。
@@ -185,20 +185,17 @@ pub struct QueueFacts {
 
 impl QueueFacts {
     /// 从引擎取一份（容量面**只在需要时**采 —— 它要遍历前缀树）。
-    pub fn sample<D: DeviceClient>(
-        running: &RunningEngine<D>,
-        capacity: Option<CapacityFacts>,
-    ) -> Self {
+    pub fn sample<D: DeviceClient>(running: &Engine<D>, capacity: Option<CapacityFacts>) -> Self {
         Self {
-            queue_len: running.queue_len(),
-            active: running.active_len(),
-            batch_steps: running.batch_steps(),
-            max_batch: running.max_batch(),
-            has_graph: running.has_batch_graph(),
-            queued: running.queued_snapshot(16),
+            queue_len: running.ingress.queue_len(),
+            active: running.ingress.active_len(),
+            batch_steps: running.telemetry.batch_steps(),
+            max_batch: running.boot.cfg.knobs.max_batch,
+            has_graph: running.device.has_batch_graph(),
+            queued: running.ingress.queued_snapshot(16),
             capacity,
-            rejects: running.reject_snapshot(16),
-            wait_hist: running.wait_hist(),
+            rejects: running.ingress.reject_snapshot(16),
+            wait_hist: running.ingress.wait_hist(),
         }
     }
 }
@@ -216,7 +213,7 @@ pub struct CapacityFacts {
 
 impl CapacityFacts {
     /// 采一次（要遍历前缀树 ⇒ 泵循环里**降频**调用）
-    pub fn probe<D: DeviceClient>(running: &RunningEngine<D>) -> Self {
+    pub fn probe<D: DeviceClient>(running: &Engine<D>) -> Self {
         let (f, c) = running.capacity_probe();
         Self {
             free_pages: f.free_pages,
@@ -262,10 +259,11 @@ impl FactsCell {
 }
 
 /// **一次诊断快照**（引擎线程内调用；零副作用）。
-pub async fn snapshot<D: DeviceClient>(running: &mut RunningEngine<D>) -> DiagSnapshot {
-    let (hook_fail, window_unclosed, open_window_blocks) = running.handle_probe();
+pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> DiagSnapshot {
+    let (hook_fail, window_unclosed, open_window_blocks) = running.device.handle_probe();
     // 后端行 → 引擎投影行（服务面不认 `owl_iface`/`owl_cuda` 类型；P3）
     let blocks = running
+        .device
         .block_ledger_probe()
         .await
         .into_iter()
@@ -276,24 +274,24 @@ pub async fn snapshot<D: DeviceClient>(running: &mut RunningEngine<D>) -> DiagSn
             )
         })
         .collect();
-    let pools = running.pool_probe().await;
-    let report = running.store_report();
+    let pools = running.device.pool_probe().await;
+    let report = running.memory.store_report();
     // **一次取全 rank**：`device` 只是 rank0 兼容面，不能再单独发一次
     // `mem_info`（TP2 下会重复读设备且可能拿到不同刻的数字）。
-    let devices = running.mem_info_all().await;
+    let devices = running.device.mem_info_all().await;
     let device = devices
         .iter()
         .find(|(rank, _)| *rank == 0)
         .map(|(_, r)| r.clone())
         .unwrap_or_else(|| Err("mem_info: 无 rank0 读数".into()));
-    let snap_evict = running.snap_evict_preview(8);
-    let sessions = running.session_assets();
+    let snap_evict = running.memory.snap_evict_preview(8);
+    let sessions = running.memory.session_assets();
     let batch = {
         let (facts, cap) = running.capacity_probe();
         BatchFacts {
-            max_batch: running.max_batch(),
-            steps: running.batch_steps(),
-            graph: running.has_batch_graph(),
+            max_batch: running.boot.cfg.knobs.max_batch,
+            steps: running.telemetry.batch_steps(),
+            graph: running.device.has_batch_graph(),
             free_pages: facts.free_pages,
             cache_pages: facts.cache_pages,
             reserved_pages: facts.reserved_pages,
@@ -301,7 +299,7 @@ pub async fn snapshot<D: DeviceClient>(running: &mut RunningEngine<D>) -> DiagSn
             n_slots: cap.n_slots,
             n_mem: cap.n_mem,
             n_eff: cap.n_eff,
-            queued: running.queued_snapshot(16),
+            queued: running.ingress.queued_snapshot(16),
         }
     };
     DiagSnapshot {

@@ -30,7 +30,7 @@
 
 use std::path::{Path, PathBuf};
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, TpEngine};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 use owl_models::module::QuantPlan;
 
 const PROMPT: &str = "The capital of France is";
@@ -117,7 +117,7 @@ struct Arm {
 
 /// 跑一臂:两 rank 分片装载(带/不带词表切)→ 装配 → 一个 turn(逐步收全表)。
 async fn run_arm(dir: &Path, oa: usize, ob: usize, chunk: usize, vsplit: bool) -> Arm {
-    let mut e0 = Engine::new(cfg_of(oa, chunk)).expect("engine(r0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa, chunk)).expect("engine(r0)");
     let m0 = e0
         .loader()
         .slice(0, 2)
@@ -126,7 +126,7 @@ async fn run_arm(dir: &Path, oa: usize, ob: usize, chunk: usize, vsplit: bool) -
         .await
         .expect("rank0 分片装载");
     let mut e1 =
-        Engine::new_with_ledger(cfg_of(ob, chunk), e0.ledger_cell(), 1).expect("engine(r1)");
+        EngineBuilder::new_with_ledger(cfg_of(ob, chunk), e0.ledger_cell(), 1).expect("engine(r1)");
     let m1 = e1
         .loader()
         .slice(1, 2)
@@ -138,23 +138,25 @@ async fn run_arm(dir: &Path, oa: usize, ob: usize, chunk: usize, vsplit: bool) -
         .await
         .expect("TP2 装配");
     let mut r = tp.run().expect("TP2 进执行态");
-    assert!(r.has_peer(), "TP2 执行态必须带 peer 束");
+    assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
 
     let (sid, turn) = r
         .submit_session_ex(Some(1), PROMPT, MAX_NEW, true)
         .expect("submit");
-    let prompt_len = r.turn_prompt_len(turn).expect("prompt 长度");
+    let prompt_len = r.ingress.turn_prompt_len(turn).expect("prompt 长度");
     let mut logits: Vec<Vec<f32>> = Vec::new();
     loop {
         let ev = r.pump().await.expect("pump");
         if matches!(&ev, owl_engine::TurnEvent::Token { turn: t, .. } if *t == turn) {
             let a = r
+                .device
                 .read_output_f32("logits")
                 .await
                 .expect("rank0 logits")
                 .expect("logits 槽");
             let full = if vsplit {
                 let b = r
+                    .device
                     .read_peer_output_f32("logits")
                     .await
                     .expect("rank1 logits")
@@ -174,14 +176,16 @@ async fn run_arm(dir: &Path, oa: usize, ob: usize, chunk: usize, vsplit: bool) -
             _ => {}
         }
     }
-    let toks = r.session_token_ids(sid).expect("会话账不在");
+    let toks = r.memory.session_token_ids(sid).expect("会话账不在");
     let gen = toks[prompt_len..].to_vec();
     let l0_last = r
+        .device
         .read_output_f32("logits")
         .await
         .expect("rank0 末步")
         .expect("logits 槽");
     let l1_last = r
+        .device
         .read_peer_output_f32("logits")
         .await
         .expect("rank1 末步")

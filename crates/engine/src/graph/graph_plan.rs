@@ -584,7 +584,7 @@ impl<D: DeviceClient> GraphPlan<D> {
 
     /// 相位定相(perf tag 维度;引擎逐相位调用)。
     /// 构造期 env 是**快照**,相位是**逐相位状态** ⇒ 需显式同步
-    /// (引擎侧 `RunningEngine::set_phase` 同时更新自身 env 与各 plan)。
+    /// (引擎侧 `Engine::set_phase` 同时更新自身 env 与各 plan)。
     pub fn set_phase(&mut self, p: owl_models::env::EvalPhase) {
         self.env.phase = p;
     }

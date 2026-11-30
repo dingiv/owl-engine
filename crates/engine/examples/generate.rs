@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use owl_engine::{Engine, EngineConfig, TurnEvent};
+use owl_engine::{EngineBuilder, EngineConfig, TurnEvent};
 
 #[tokio::main]
 async fn main() {
@@ -24,7 +24,7 @@ async fn main() {
 
     // ── 生命周期:构造(不执行)→ 装载 → run(进入执行态)→ 提交/泵 ──
     let t0 = std::time::Instant::now();
-    let mut engine = Engine::new(EngineConfig {
+    let mut engine = EngineBuilder::new(EngineConfig {
         device_ordinal: ordinal,
         max_context_length_tokens: 64,
         prefill_chunk: 32,
