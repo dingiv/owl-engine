@@ -625,7 +625,14 @@ pub fn plan_gpu_host_disk(
             // 第 7 轮：轮零腾不动 ⇒ 轮一继续零票）。执行侧 `prune_branch(span)`
             // 逐块丢宿主副本；`host_droppable_tail_span` 保证不跨到设备块。
             let mut need = short;
-            for chain in kv.host_prune_candidates(&picked, need) {
+            // **保护面必须包含调用方点名链**（2026-11-30 盘层现场）：
+            // `picked` 只是本拍已出 Disk/Host 票的链；待回灌/活跃前缀不在其中。
+            // 旧代码只防 `picked`，宿主满时会把 `protect_chains`（例如
+            // `store_load` 的整批 pending_load 块）当最冷 drop ⇒ 随后
+            // `plan_onload` 撞 `身份未登记:块 … 不在宿主层`。
+            let mut prune_protect = picked.clone();
+            prune_protect.extend_from_slice(protect_chains);
+            for chain in kv.host_prune_candidates(&prune_protect, need) {
                 if need == 0 {
                     break;
                 }

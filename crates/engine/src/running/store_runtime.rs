@@ -549,16 +549,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 由 `disk_io::read_blocks` 内部定窗,这里留作对照/回归的显式口径。
         #[allow(dead_code)]
         const LOAD_WINDOW_BLOCKS: usize = 1024;
-        let t_fill = std::time::Instant::now();
-        // 批量读(整窗一次线程跳 + 4 路并行;逐块口每块一次 spawn_blocking,
-        // 热页缓存也只有 0.96 GB/s)
-        let filled =
-            crate::mem::disk_runtime::fill_kv_window(&mut self.memory.bank, &chains).await?;
-        if filled == 0 {
-            // 全在宿主/设备 ⇒ 走老口(它还会 touch 盘副本,保持 LRU 语义)
-            crate::mem::disk_runtime::ensure_host_resident(&mut self.memory.bank, &chains).await?;
-        }
-        let d_fill = t_fill.elapsed();
         let need_slots = chains.len();
         let block_bytes = self.device.block_bytes();
         let load_bytes = need_slots
@@ -582,13 +572,41 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         let mut applied = owl_store::Applied::default();
         // 设备槽先腾够：`Need.slots` 是需求，`plan_capacity` 会按当前 free 折算缺口。
         if self.memory.slots_free() < need_slots {
+            // **本批待回灌链必须进保护面**：腾设备槽时若按默认“可启动队列”
+            // 保护面，计划会把本批宿主块挑成 victim（Host/Disk/Drop），
+            // 随后的 `plan_onload` 必撞 `身份未登记:块 … 不在宿主层`。
+            let protect = owl_store::Protected {
+                chains: chains.clone(),
+                snaps: Vec::new(),
+            };
             applied = self
-                .pool_housekeeping(
+                .pool_housekeeping_scoped(
                     owl_store::Need::kv(need_slots, owl_store::NeedWhy::Grow),
                     &[],
                     true,
+                    Some(protect),
                 )
                 .await?;
+        }
+        // **腾位之后再回填**（2026-11-30 盘层现场）：`pool_housekeeping` 可能
+        // 把本批块降级到 Disk/Host；先回填再腾位会让 `plan_onload` 读到已
+        // 被搬走的宿主块。这里在设备槽腾够后重新把盘上/被降级的块拉回宿主。
+        let t_fill = std::time::Instant::now();
+        let filled =
+            crate::mem::disk_runtime::fill_kv_window(&mut self.memory.bank, &chains).await?;
+        if filled == 0 {
+            // 全在宿主/设备 ⇒ 走老口(它还会 touch 盘副本,保持 LRU 语义)
+            crate::mem::disk_runtime::ensure_host_resident(&mut self.memory.bank, &chains).await?;
+        }
+        let d_fill = t_fill.elapsed();
+        // **回灌前置硬校验**（不把 store 的 Unknown 当控制流）：
+        // 盘→宿主/腾位之后，本批每个身份都必须真的在宿主层；否则宁可
+        // 在这里带块名失败，也不让 `plan_onload` 在半途留下不完整账。
+        if let Some(missing) = chains.iter().find(|c| !self.memory.bank.host_contains(**c)) {
+            return Err(ModelError::Msg(format!(
+                "回灌前置:块 {missing:?} 不在宿主层（本批 {} 块；腾位/回填后仍缺失）",
+                chains.len()
+            )));
         }
         let t_plan = std::time::Instant::now();
         let (cs, new_slots, pieces, table) = {

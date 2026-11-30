@@ -194,6 +194,15 @@ impl Store {
         self.rel.host_available_bytes()
     }
 
+    /// 批量回填的宿主预占（整批链保护；见 `Rel::host_stage_reserve`）。
+    pub fn host_stage_reserve(
+        &mut self,
+        slots: usize,
+        protect: &[crate::ChainHash],
+    ) -> crate::StoreResult<usize> {
+        self.rel.host_stage_reserve(slots, protect)
+    }
+
     /// 宿主空闲槽。
     pub fn host_free_slots(&self) -> usize {
         self.rel.host_free_slots()

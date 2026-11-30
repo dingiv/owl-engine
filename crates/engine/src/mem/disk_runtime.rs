@@ -388,6 +388,11 @@ pub(crate) async fn fill_kv_window(
     if todo.is_empty() {
         return Ok(0);
     }
+    // **整批预占**：先把本批所有链放进保护集，再腾宿主。逐块 `host_fill`
+    // 只保护当前链，宿主满时会把同批先落的块逐掉，随后 `plan_onload`
+    // 必撞 `身份未登记:块 … 不在宿主层`（2026-11-30 双 3080 盘层现场）。
+    // 预占不足时在**读盘之前**响亮拒，绝不半落地。
+    store.host_stage_reserve(todo.len(), chains)?;
     let items: Vec<(PathBuf, usize)> = todo.iter().map(|(_, p, b)| (p.clone(), *b)).collect();
     let bufs = disk_io::read_blocks(items).await;
     let mut n = 0usize;

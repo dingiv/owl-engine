@@ -797,3 +797,159 @@ fn abort_snap_onload_keeps_disk_tier_when_disk_copy_exists() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **2026-11-30 批量回填保护**：`host_stage_reserve` 必须把整批链放进保护集，
+/// 只逐批外冷面；旧逐块 `host_fill` 会把同批先落的块当冷面逐掉，随后
+/// `plan_onload` 必撞 `身份未登记:块 … 不在宿主层`。
+#[test]
+fn host_stage_reserve_protects_whole_batch() {
+    let mut i = inputs();
+    i.host_bytes = 2 * BLOCK_BYTES;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 2 * BLOCK_BYTES;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+
+    let mut h = Vec::new();
+    for n in [0u32, 100, 200, 300] {
+        let t: Vec<u32> = (n..n + 32).collect();
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
+        r.register_chain(&t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+        h.push(r.leg.tail_hash(&t, 1).expect("身份"));
+    }
+    // A/B 占满宿主；C/D 是本次批量回填的目标。
+    for (k, v) in [(h[0], 7u8), (h[1], 9u8)] {
+        r.leg
+            .put_host(k, crate::host::HostBlock::from_bytes(vec![v; BLOCK_BYTES]))
+            .expect("入宿主");
+    }
+    assert_eq!(r.leg.host_free_slots(), 0);
+
+    let free = r
+        .host_stage_reserve(2, &[h[2], h[3]])
+        .expect("整批预占应成功");
+    assert!(free >= 2);
+    assert!(!r.leg.host_contains(h[0]), "批外冷面 A 应让位");
+    assert!(!r.leg.host_contains(h[1]), "批外冷面 B 应让位");
+    for (k, v) in [(h[2], 11u8), (h[3], 13u8)] {
+        r.leg
+            .put_host(k, crate::host::HostBlock::from_bytes(vec![v; BLOCK_BYTES]))
+            .expect("批量落地");
+    }
+    assert!(r.leg.host_contains(h[2]) && r.leg.host_contains(h[3]));
+    assert_eq!(r.leg.host_free_slots(), 0);
+}
+
+/// **预占不足 = 读盘前响亮拒**：保护集覆盖全部宿主内容时不得半落地。
+#[test]
+fn host_stage_reserve_refuses_without_victims_without_partial_evict() {
+    let mut i = inputs();
+    i.host_bytes = 2 * BLOCK_BYTES;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 2 * BLOCK_BYTES;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+
+    let mut h = Vec::new();
+    for n in [0u32, 100] {
+        let t: Vec<u32> = (n..n + 32).collect();
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
+        r.register_chain(&t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+        let k = r.leg.tail_hash(&t, 1).expect("身份");
+        r.leg
+            .put_host(
+                k,
+                crate::host::HostBlock::from_bytes(vec![3u8; BLOCK_BYTES]),
+            )
+            .expect("入宿主");
+        h.push(k);
+    }
+    let err = r.host_stage_reserve(2, &h).expect_err("无批外冷面必须拒");
+    assert!(
+        matches!(err, crate::StoreError::Exhausted(_)),
+        "必须是预占不足: {err:?}"
+    );
+    assert!(
+        r.leg.host_contains(h[0]) && r.leg.host_contains(h[1]),
+        "不得半逐"
+    );
+}
+
+/// **保护面必须进入宿主削减候选**（2026-11-30 盘层现场）：
+/// 旧 round-0 只防 `picked`，宿主满时会把调用方点名的待回灌块当冷面 Drop，
+/// 后续 `plan_onload` 必撞 `身份未登记`。这里钉住“只逐批外冷面”。
+#[test]
+fn plan_need_host_prune_respects_protected_pending_chain() {
+    let mut i = inputs();
+    i.host_bytes = 2 * BLOCK_BYTES;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 2 * BLOCK_BYTES;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+
+    let mut h = Vec::new();
+    for n in [0u32, 100, 200] {
+        let t: Vec<u32> = (n..n + 32).collect();
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
+        r.register_chain(&t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+        h.push(r.leg.tail_hash(&t, 1).expect("身份"));
+    }
+    // A(h[0]) 批外冷面；P(h[1]) = pending 待回灌保护面；B(h[2]) 仍在设备。
+    for (k, v) in [(h[0], 5u8), (h[1], 7u8)] {
+        r.leg
+            .put_host(k, crate::host::HostBlock::from_bytes(vec![v; BLOCK_BYTES]))
+            .expect("入宿主");
+    }
+    assert_eq!(r.leg.host_free_slots(), 0);
+
+    let protect = Protected {
+        chains: vec![h[1]],
+        snaps: Vec::new(),
+    };
+    let v = r.plan_need(Need::kv(1, NeedWhy::Pressure), &protect);
+    assert!(v.deny.is_none(), "应能靠批外冷面腾位:{:?}", v.deny);
+    assert!(
+        v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Kv {
+                chain,
+                sink: Sink::Drop,
+                ..
+            } if *chain == h[0]
+        )),
+        "必须逐批外 A:{v:?}"
+    );
+    assert!(
+        !v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Kv {
+                chain,
+                sink: Sink::Drop,
+                ..
+            } if *chain == h[1]
+        )),
+        "不得逐保护面 P:{v:?}"
+    );
+    assert!(r.leg.host_contains(h[1]), "P 必须仍在宿主");
+}

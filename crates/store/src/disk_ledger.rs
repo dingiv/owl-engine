@@ -92,6 +92,8 @@ pub trait DiskLedger {
     fn host_take(&mut self, key: ChainHash) -> StoreResult<HostBlock>;
     /// 放回宿主 KV。
     fn host_put(&mut self, key: ChainHash, buf: HostBlock) -> StoreResult<()>;
+    /// 批量回填前的宿主预占（保护整批链；不足 = 预检失败，不半落地）。
+    fn host_stage_reserve(&mut self, slots: usize, protect: &[ChainHash]) -> StoreResult<usize>;
     /// 宿主落块（满时让位）。
     fn host_fill(&mut self, key: ChainHash, buf: HostBlock) -> StoreResult<()>;
     /// 宿主让位块数。
@@ -223,6 +225,9 @@ impl DiskLedger for Store {
     }
     fn host_put(&mut self, key: ChainHash, buf: HostBlock) -> StoreResult<()> {
         Store::host_put(self, key, buf)
+    }
+    fn host_stage_reserve(&mut self, slots: usize, protect: &[ChainHash]) -> StoreResult<usize> {
+        Store::host_stage_reserve(self, slots, protect)
     }
     fn host_fill(&mut self, key: ChainHash, buf: HostBlock) -> StoreResult<()> {
         Store::host_fill(self, key, buf)

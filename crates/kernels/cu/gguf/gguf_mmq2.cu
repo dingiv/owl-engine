@@ -187,9 +187,12 @@ __device__ __forceinline__ uint3 owl_mmq2_fastdiv_init(uint32_t d) {
     return make_uint3(mp, ll, d);
 }
 
-// 256 线程 / occupancy 1 = 上游 ampere 档(nthreads=256, occupancy=1)
-#define OWL_MMQ2_WRAP(NAME, TYPE, J)                                                             \
-    extern "C" __global__ __launch_bounds__(256, 1) void NAME(                                   \
+// 默认 256 线程 / occupancy 1 = 上游 ampere 档(nthreads=256, occupancy=1)。
+// J=16 档不同：`mmq-config-ampere` 的 P6 配置是 I=64 / nthreads=128 / occ=2，
+// 因此 launch_bounds 必须跟配置一致；沿用 (256,1) 会让编译器按 256 线程档
+// 分配寄存器，削弱小 m 档的双 CTA/SM 占用。
+#define OWL_MMQ2_WRAP_LB(NAME, TYPE, J, MAXT, MINB)                                              \
+    extern "C" __global__ __launch_bounds__(MAXT, MINB) void NAME(                               \
         const void * __restrict__ vx, const void * __restrict__ vy, __half * __restrict__ out,   \
         int n, int m, int k) {                                                                   \
         constexpr ggml_type ty = TYPE;                                                           \
@@ -208,6 +211,9 @@ __device__ __forceinline__ uint3 owl_mmq2_fastdiv_init(uint32_t d) {
             (const char *) vx, (const int *) vy, nullptr, nullptr, out, nullptr, nullptr,         \
             bp, n, m, k / ggml_cuda_type_traits<ty>::qk, m_pad, n, one, one, 0, 0, 0, one, one, 0, 0, 0, ntx); \
     }
+
+#define OWL_MMQ2_WRAP(NAME, TYPE, J) OWL_MMQ2_WRAP_LB(NAME, TYPE, J, 256, 1)
+#define OWL_MMQ2_WRAP16(NAME, TYPE) OWL_MMQ2_WRAP_LB(NAME, TYPE, 16, 128, 2)
 
 OWL_MMQ2_WRAP(owl_mmq2_q8_0_j64, GGML_TYPE_Q8_0, 64)
 OWL_MMQ2_WRAP(owl_mmq2_q8_0_j128, GGML_TYPE_Q8_0, 128)
@@ -277,13 +283,13 @@ OWL_MMQ2_WRAP(owl_mmq2_iq2s_j8, GGML_TYPE_IQ2_S, 8)
 OWL_MMQ2_WRAP(owl_mmq2_iq2xs_j8, GGML_TYPE_IQ2_XS, 8)
 OWL_MMQ2_WRAP(owl_mmq2_iq2xxs_j8, GGML_TYPE_IQ2_XXS, 8)
 
-OWL_MMQ2_WRAP(owl_mmq2_q8_0_j16, GGML_TYPE_Q8_0, 16)
-OWL_MMQ2_WRAP(owl_mmq2_q4k_j16, GGML_TYPE_Q4_K, 16)
-OWL_MMQ2_WRAP(owl_mmq2_q5k_j16, GGML_TYPE_Q5_K, 16)
-OWL_MMQ2_WRAP(owl_mmq2_q6k_j16, GGML_TYPE_Q6_K, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq4xs_j16, GGML_TYPE_IQ4_XS, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq3s_j16, GGML_TYPE_IQ3_S, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq3xxs_j16, GGML_TYPE_IQ3_XXS, 16)
+OWL_MMQ2_WRAP16(owl_mmq2_q8_0_j16, GGML_TYPE_Q8_0)
+OWL_MMQ2_WRAP16(owl_mmq2_q4k_j16, GGML_TYPE_Q4_K)
+OWL_MMQ2_WRAP16(owl_mmq2_q5k_j16, GGML_TYPE_Q5_K)
+OWL_MMQ2_WRAP16(owl_mmq2_q6k_j16, GGML_TYPE_Q6_K)
+OWL_MMQ2_WRAP16(owl_mmq2_iq4xs_j16, GGML_TYPE_IQ4_XS)
+OWL_MMQ2_WRAP16(owl_mmq2_iq3s_j16, GGML_TYPE_IQ3_S)
+OWL_MMQ2_WRAP16(owl_mmq2_iq3xxs_j16, GGML_TYPE_IQ3_XXS)
 
 // ---- J=16,SRAM 布局 = Q3_K(IQ2_S / IQ2_XS / Q3_K;2026-10-21 第二刀)----------------------
 //
@@ -298,12 +304,12 @@ OWL_MMQ2_WRAP(owl_mmq2_iq3xxs_j16, GGML_TYPE_IQ3_XXS, 16)
 // ⚠️ 只挂 J=16:小 m(verify/propose 的 2..16 行)。m > 16 仍回 tile ——
 // MMQ 的 ntx = ceil(m/J) 会按 token 窗**重读权重**(prefill 语义上仍是重复读),
 // 本刀不碰 prefill 侧。
-OWL_MMQ2_WRAP(owl_mmq2_q3k_j16, GGML_TYPE_Q3_K, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq2s_j16, GGML_TYPE_IQ2_S, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq2xs_j16, GGML_TYPE_IQ2_XS, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq2xxs_j16, GGML_TYPE_IQ2_XXS, 16)
-OWL_MMQ2_WRAP(owl_mmq2_iq1s_j16, GGML_TYPE_IQ1_S, 16)
-OWL_MMQ2_WRAP(owl_mmq2_q2k_j16, GGML_TYPE_Q2_K, 16)
+OWL_MMQ2_WRAP16(owl_mmq2_q3k_j16, GGML_TYPE_Q3_K)
+OWL_MMQ2_WRAP16(owl_mmq2_iq2s_j16, GGML_TYPE_IQ2_S)
+OWL_MMQ2_WRAP16(owl_mmq2_iq2xs_j16, GGML_TYPE_IQ2_XS)
+OWL_MMQ2_WRAP16(owl_mmq2_iq2xxs_j16, GGML_TYPE_IQ2_XXS)
+OWL_MMQ2_WRAP16(owl_mmq2_iq1s_j16, GGML_TYPE_IQ1_S)
+OWL_MMQ2_WRAP16(owl_mmq2_q2k_j16, GGML_TYPE_Q2_K)
 // ⚠️ Q2_K **不在本刀**:它的激活布局是 `MMQ_Q8_1_DS_LAYOUT_D2S6`
 // (`mmq.cuh::mmq_get_q8_1_ds_layout`),而本适配层的量化手只有 D4 / DS4 两族 ⇒
 // 硬接会出 inf(实测)。本档 Q2_K 只有 1 张(19 MB),留在 tile 臂。

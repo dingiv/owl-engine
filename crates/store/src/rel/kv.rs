@@ -493,6 +493,67 @@ impl Rel {
         self.leg.release_table(table)
     }
 
+    /// **批量回填的宿主预占**（2026-11-30 盘层幽灵修复）。
+    ///
+    /// 为什么必须批量保护：`fill_kv_window` 先一次性读回 N 块再交给
+    /// `plan_onload`。逐块 `host_fill` 只保护"当前这一条链"，宿主满时会把
+    /// **同一批里先落下的块**当成冷面逐掉；随后 `plan_onload` 按原清单取
+    /// 宿主内容 ⇒ `身份未登记:块 … 不在宿主层`，整个 turn 被弃置。
+    ///
+    /// 本方法在**任何块落地之前**为整批腾位：保护集 = 本批全部链身份，
+    /// 先逐宿主 KV 冷面，再逐宿主快照；仍不足则**预检失败**（不半落地）。
+    /// 返回预占后的空闲槽数（≥ `slots`）。
+    pub fn host_stage_reserve(
+        &mut self,
+        slots: usize,
+        protect: &[ChainHash],
+    ) -> StoreResult<usize> {
+        if slots == 0 {
+            return Ok(0);
+        }
+        self.leg.host_drop_free();
+        let mut free = self.leg.host_free_slots();
+        if free < slots {
+            let short = slots - free;
+            let dropped = self.leg.host_relieve(short, protect)?;
+            if dropped > 0 {
+                owl_shared::log_info!(
+                    "store",
+                    "宿主批量预占:逐最冷 {dropped} 块（需 {slots} 槽，保护本批 {} 条链）",
+                    protect.len()
+                );
+            }
+            self.leg.host_drop_free();
+            free = self.leg.host_free_slots();
+        }
+        if free < slots {
+            let before = free;
+            let need_bytes = (slots - free).saturating_mul(self.leg.host_slot_bytes());
+            let freed = self.evict_snap_host_bytes(need_bytes, &[])?;
+            free = self.leg.host_free_slots();
+            if freed > 0 {
+                owl_shared::log_info!(
+                    "store",
+                    "宿主批量预占:快照让位 {:.1} MiB（需 {} 槽，现 {}→{} 槽）",
+                    freed as f64 / 1048576.0,
+                    slots,
+                    before,
+                    free
+                );
+            }
+        }
+        if free < slots {
+            return Err(StoreError::Exhausted(format!(
+                "宿主批量回填预占不足:需 {slots} 槽，现 {free} 槽；本批保护 {} 条链，宿主 KV/快照均无可逐面",
+                protect.len()
+            )));
+        }
+        owl_shared::metrics::with_metrics_store(|m| {
+            m.counter_add("store.host.stage_reserve", 1, file!(), line!());
+        });
+        Ok(free)
+    }
+
     /// **磁盘回填落宿主**(执行面兜底):宿主满 ⇒ 先逐最冷(保护本链)再放。
     ///
     /// 为什么不是裸 `host_put`:回填发生在 `plan_onload` **之前** —— 宿主满时
