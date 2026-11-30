@@ -420,6 +420,10 @@ impl Model {
         let mut taps: Vec<Option<TensorOps>> = vec![None; tap_ids.len()];
         let mut xs = self.embed.forward(ids, ctx).tag("embed");
         xs = self.vlm_inject(xs, ctx);
+        // 残差流是**原地块**：后续层 fused_add_rmsnorm 会改写它。tap 必须过一发
+        // 零加拷贝，否则 harvest 到的是后层污染值（与 `prefill_bisect` 的
+        // `tap_zero` 同因；2026-11-30 定位 chunk 质量时实测 l2 随 KV dtype 变）。
+        let tap_zero = TensorOps::zeros(xs.dtype(), vec![ctx.tokens, self.hidden]);
         let (mut kvi, mut gi) = (0usize, 0usize);
         for (li, layer) in self.layers.iter().enumerate() {
             let sub = self.layer_ctx(ctx, kvi, gi);
@@ -428,7 +432,7 @@ impl Model {
                 if layer.is_full() { "attn" } else { "gdn" }
             ));
             if let Some(pos) = tap_ids.iter().position(|&t| t == li) {
-                taps[pos] = Some(xs.clone().tag(format!("tap{li}")));
+                taps[pos] = Some(xs.add(&tap_zero).tag(format!("tap{li}")));
             }
             if layer.is_full() {
                 kvi += 1;

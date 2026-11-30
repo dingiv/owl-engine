@@ -921,16 +921,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     // 尾 token = 本轮已提交、尚未进 `act.out` 的那几枚
                     let tail = &toks[..b - 1 - pos];
                     let t_b = std::time::Instant::now();
-                    self.capture_gdn_snap_tail(
-                        sid,
-                        b,
-                        tail,
-                        owl_store::SnapDurability::Transient,
-                        true,
-                        true,
-                        owl_store::SnapRole::History,
-                    )
-                    .await?;
+                    let prompt_len = self.ingress.active_turn()?.prompt_ids.len();
+                    let page = self.device.page();
+                    let first =
+                        crate::exec::phases::first_generation_boundary(b, prompt_len, page);
+                    let (durability, role) = if first {
+                        (owl_store::SnapDurability::Durable, owl_store::SnapRole::Tail)
+                    } else {
+                        (owl_store::SnapDurability::Transient, owl_store::SnapRole::History)
+                    };
+                    self.capture_gdn_snap_tail(sid, b, tail, durability, true, true, role)
+                        .await?;
                     mrec("spec.bnd.snap", t_b.elapsed());
                 }
                 if folded_to < pos + m + 1 {

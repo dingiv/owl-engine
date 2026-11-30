@@ -9,7 +9,7 @@
 //! args = [Block q, Block k, Block v, Block beta, Block gate, Block state,
 //!         Block out,                       ← 解释器追加
 //!         U64 t, U64 slot, U64 nv, U64 nk, U64 kd, U64 scale_bits]
-//! sig = "T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz"
+//! sig = "T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz"
 //! ```
 //! dtype 配方(生产):q/k/v/beta = f16,gate = f16(raw,handler 内铸
 //! f32/bf16),state = f32 槽块 [slots, HV, KD, VD],out = f16。
@@ -22,7 +22,7 @@ use crate::contract::{Arg, Bytes, KernelSource, LaunchMsg, OpError};
 /// 家族名(字面量住址 = `family::gdn_chunked`;models 经本常量引用)
 pub const GDN_CHUNKED: &str = crate::family::gdn_chunked::GDN_CHUNKED_FWD;
 /// 槽序签名(lower_kernel 对位;O = 输出槽)
-pub const SIG: &str = "T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz";
+pub const SIG: &str = "T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz";
 
 /// `parse` 取用的槽名(声明序) —— F3 成对律;
 /// `client::tests::parse_slots_are_exactly_declared` 逐字锁死。
@@ -42,6 +42,7 @@ pub const PARSE_SLOTS: &[&str] = &[
     "kd",
     "scale_bits",
     "nt",
+    "gdn_precision",
 ];
 
 /// raw 门控(f16;层侧 g 原块)—— 客户端面唯一产出的 g 形态
@@ -98,6 +99,8 @@ pub struct GdnChunkedCall {
     /// 序列表(cu|coff|idx;P-6b —— 引擎写,核读)
     tables: TablesSlot,
     shape: GdnShape,
+    /// 0 = bf16（历史档），1 = f16（高精度档）；由 `[kernel] gdn_precision` 映射。
+    precision: u64,
 }
 
 impl GdnChunkedCall {
@@ -111,6 +114,7 @@ impl GdnChunkedCall {
             gate: None,
             state: None,
             tables: None,
+            precision: 0,
         }
     }
 
@@ -136,7 +140,7 @@ impl GdnChunkedCall {
     }
 
     /// 标量值(models 侧 TensorOps::arg_usize 胶水用;序/编码单源)
-    pub fn scalar_u64s(&self) -> [u64; 7] {
+    pub fn scalar_u64s(&self) -> [u64; 8] {
         let s = self.shape;
         [
             s.t as u64,
@@ -146,11 +150,12 @@ impl GdnChunkedCall {
             s.kd as u64,
             s.scale_bits(),
             self.tables.nt as u64,
+            self.precision,
         ]
     }
 
-    /// 标量槽(7 sz;编码单源:scale = f32 位型入 U64)
-    pub fn scalar_args(&self) -> [Arg; 7] {
+    /// 标量槽(8 sz;编码单源:scale = f32 位型入 U64)
+    pub fn scalar_args(&self) -> [Arg; 8] {
         let s = self.shape;
         [
             Arg::U64(s.t as u64),
@@ -160,6 +165,7 @@ impl GdnChunkedCall {
             Arg::U64(s.kd as u64),
             Arg::U64(s.scale_bits()),
             Arg::U64(self.tables.nt as u64),
+            Arg::U64(self.precision),
         ]
     }
 
@@ -194,6 +200,7 @@ impl GdnChunkedCall {
                 nt: s.u64("nt")? as usize,
             },
             shape,
+            precision: s.u64("gdn_precision")?,
         };
         Ok((call, out))
     }
@@ -201,7 +208,7 @@ impl GdnChunkedCall {
     /// 完整发射消息(旁路直发形态;解释器路径用 ins_args/scalar_args)。
     /// out 由调用方传入(直发面无解释器代分配)。
     pub fn to_launch(&self, out: Bytes) -> LaunchMsg {
-        let mut args: Vec<Arg> = Vec::with_capacity(14);
+        let mut args: Vec<Arg> = Vec::with_capacity(16);
         args.extend(self.ins_args());
         args.push(Arg::block(out.id, out.dtype, out.rank));
         args.extend(self.scalar_args());
@@ -220,6 +227,10 @@ impl GdnChunkedCall {
     }
 
     // ── 访问器(runtime 只读消费;字段私有防漂移)──
+    pub fn precision(&self) -> u64 {
+        self.precision
+    }
+
     pub fn q(&self) -> &Bytes {
         &self.q
     }
@@ -256,6 +267,7 @@ pub struct GdnChunkedCallBuilder {
     gate: Option<GateRaw>,
     state: Option<StateSlot>,
     tables: Option<TablesSlot>,
+    precision: u64,
 }
 
 impl GdnChunkedCallBuilder {
@@ -353,6 +365,11 @@ impl GdnChunkedCallBuilder {
     /// **序列表**入面(P-6b):`nt = ceil(t_real / BT)`;块长按
     /// `family::gdn_chunked::table_bytes(nt)` 起算(容差:块可以更大,
     /// 引擎按 `nt_cap` 定容 ⇒ 只校验"装得下")
+    pub fn precision(mut self, precision: u64) -> Self {
+        self.precision = precision;
+        self
+    }
+
     pub fn tables(mut self, b: &Bytes, nt: usize) -> Result<Self, OpError> {
         let need = crate::family::gdn_chunked::table_bytes(nt);
         if b.len != 0 && b.len < need {
@@ -402,6 +419,7 @@ impl GdnChunkedCallBuilder {
             state: self.state.unwrap(),
             tables: self.tables.unwrap(),
             shape: self.shape,
+            precision: self.precision,
         })
     }
 }

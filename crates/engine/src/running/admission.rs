@@ -505,6 +505,13 @@ impl<D: DeviceClient> Engine<D> {
                 if self.memory.state_locate(key).is_none() {
                     continue;
                 }
+                // **单并发:submit 不提前 drop 旧 Tail**（2026-11-30）。
+                // `tail_keep=1` 下新布局会把旧 Tail 挤出集合，但下一轮
+                // `reuse_face` 正要复用它；旧 Tail 留给新 Tail 捕获时的
+                // “Tail 优先”路径自然取代。
+                if self.memory.bank.latest_tail_snap() == Some(key) {
+                    continue;
+                }
                 self.memory
                     .drop_snap_asset_for_admit(&mut self.device, key)
                     .map_err(SubmitError::Engine)?;

@@ -213,17 +213,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 行账推进(与单行 execute_decode 同序:先 fed,再边界快照,再采样)
             self.ingress.active_turn_mut()?.fed += 1;
             let fed = self.ingress.active_turn()?.fed;
-            if self.device.paged() && fed.is_multiple_of(self.device.page()) {
-                self.capture_gdn_snap_tail(
-                    r.session_id,
-                    fed,
-                    &[],
-                    owl_store::SnapDurability::Transient,
-                    true,
-                    true,
-                    owl_store::SnapRole::History,
-                )
-                .await?;
+            let prompt_len = self.ingress.active_turn()?.prompt_ids.len();
+            let page = self.device.page();
+            if self.device.paged() && page > 0 && fed.is_multiple_of(page) {
+                let first = crate::exec::phases::first_generation_boundary(fed, prompt_len, page);
+                let (durability, role) = if first {
+                    (owl_store::SnapDurability::Durable, owl_store::SnapRole::Tail)
+                } else {
+                    (owl_store::SnapDurability::Transient, owl_store::SnapRole::History)
+                };
+                self.capture_gdn_snap_tail(r.session_id, fed, &[], durability, true, true, role)
+                    .await?;
             }
             // 逐行采样(采样档 = per-turn cfg/seed/惩罚历史;贪心 = host argmax)
             let (sampler_on, eff_sampler, seed, turn_id, step, history) = {

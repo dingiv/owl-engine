@@ -189,6 +189,23 @@ pub mod cubins {
     }
 }
 
+/// **f16 高精度六核资产**（与 bf16 同 shape/shared；键 = `<name>_f16[_{TP_TAG}]`）。
+pub mod cubins_f16 {
+    fn asset(name: &str) -> Option<&'static [u8]> {
+        crate::family::cubins::gdn_asset(name)
+    }
+    fn shaped(name: &str, tp: bool) -> Option<&'static [u8]> {
+        if tp {
+            asset(&format!("{name}_{}_f16", super::cubins::TP_TAG))
+        } else {
+            asset(&format!("{name}_f16"))
+        }
+    }
+    pub fn for_shape(name: &'static str, tp: bool) -> Option<&'static [u8]> {
+        shaped(name, tp)
+    }
+}
+
 #[cfg(test)]
 mod table_layout_tests {
     /// **BT 单源锁**:Rust 常量必须等于 AOT 配置表的 `shape.BT`

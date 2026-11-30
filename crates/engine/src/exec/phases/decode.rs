@@ -267,21 +267,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 旧档(可沉)曾把 prefill 检查点顶出去并制造 PCIe 尖刺,见 §9.1(3))。
         // 链头那条永远最新 ⇒ 永远在设备(LRU)⇒ 复用面无损。
         {
-            let act = self.ingress.active_turn()?;
-            if self.device.paged() && act.fed.is_multiple_of(self.device.page()) {
-                // 同 prefill:唯一入口 `capture_gdn_snap`(内部 TP 感知);
-                // **档 = Transient** —— 生成段边界链一往前就被取代
-                // (见 §9.1(7)/(8):下沉一条 159 MiB 实测 ≈ 100ms,不值得)
-                self.capture_gdn_snap_tail(
-                    act.session_id,
-                    act.fed,
-                    &[],
-                    owl_store::SnapDurability::Transient,
-                    true,
-                    true,
-                    owl_store::SnapRole::History,
-                )
-                .await?;
+            let (sid, fed, prompt_len, page) = {
+                let act = self.ingress.active_turn()?;
+                (act.session_id, act.fed, act.prompt_ids.len(), self.device.page())
+            };
+            if self.device.paged() && page > 0 && fed.is_multiple_of(page) {
+                let first = crate::exec::phases::first_generation_boundary(fed, prompt_len, page);
+                let (durability, role) = if first {
+                    (owl_store::SnapDurability::Durable, owl_store::SnapRole::Tail)
+                } else {
+                    (owl_store::SnapDurability::Transient, owl_store::SnapRole::History)
+                };
+                self.capture_gdn_snap_tail(sid, fed, &[], durability, true, true, role)
+                    .await?;
             }
         }
         // D1 取证:GDN 状态格画像(OWL_GDN_DUMP;前 6 步,首末层 conv_v/rec)

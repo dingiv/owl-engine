@@ -62,9 +62,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             Acquire::State(StateAcquire::Resident { key }) => self.store_state_resident(key).await,
             Acquire::State(StateAcquire::Slot { key }) => {
                 // capture 路径：快照按统一优先级入队，不按活跃会话点名保护。
-                let slot = self.store_state_slot(key, &[]).await?;
+                let slot = self.store_state_slot(key, &[], false).await?;
                 Ok(StoreOutcome {
-                    state_slot: Some(slot),
+                    state_slot: slot,
                     ..StoreOutcome::default()
                 })
             }
@@ -84,7 +84,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 slot
             }
             Some(owl_store::Tier::Host) => {
-                let slot = self.store_state_slot(key, &[key]).await?;
+                let slot = self
+                    .store_state_slot(key, &[key], true)
+                    .await?
+                    .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.memory.snap_onload(&mut self.device, key, slot).await?;
                 slot
             }
@@ -92,7 +95,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 // **S6**:盘 → 宿主 → 设备(两跳);读回后层账回 Host,再走 Host 分支
                 let rel = &mut self.memory.bank;
                 crate::mem::disk_runtime::fill_snap(rel, key).await?;
-                let slot = self.store_state_slot(key, &[key]).await?;
+                let slot = self
+                    .store_state_slot(key, &[key], true)
+                    .await?
+                    .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.memory.snap_onload(&mut self.device, key, slot).await?;
                 slot
             }
@@ -111,11 +117,12 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
     /// 为什么要循环：设备快照不能直连磁盘（层级律要求 GPU → Host → Disk）。
     /// 宿主满时第一张票可能只把**宿主里的冷快照**挪到盘（腾宿主位），
     /// 设备槽要下一拍才空出来；因此最多重试 3 次（搬盘 → 设备下沉 → 取槽）。
-    async fn store_state_slot(
+    pub(crate) async fn store_state_slot(
         &mut self,
         key: owl_store::SnapKey,
         extra_snaps: &[owl_store::SnapKey],
-    ) -> Result<u32> {
+        allow_supersede: bool,
+    ) -> Result<Option<u32>> {
         use crate::state::SnapSlotPick;
         // **Snap 票**：快照设备槽也进同一本 ReservationLedger（turn 生命周期）。
         // 无活跃 turn（测试/纯 store 路径）⇒ 不发；正常 capture/restore 都有 turn。
@@ -154,13 +161,34 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     )
                 })?;
             match pick {
-                SnapSlotPick::Hit(slot) | SnapSlotPick::Free(slot) => return Ok(slot),
+                SnapSlotPick::Hit(slot) | SnapSlotPick::Free(slot) => return Ok(Some(slot)),
                 SnapSlotPick::Victim(slot, victim) => {
                     // 池内 LRU 兜底可能越过 store 序；保护面是最后一道闸。
                     if protect.contains(&victim) {
-                        return Err(ModelError::Msg(format!(
-                            "快照槽选择把受保护的 {victim:?} 当 victim（池序回退越过保护面）"
-                        )));
+                        // **单并发 / 一槽语义（2026-11-30）**：新 Tail 是下一轮
+                        // follow-up 的唯一复用点；Tail capture/restore 允许回收
+                        // 旧 Tail / 消息锚点（先保内容下沉，失败才丢）。
+                        // History 检查点抢不到槽就 skip，不顶掉当前 Tail，也不 500。
+                        let superseded = allow_supersede
+                            && victim != key
+                            && !extra_snaps.contains(&victim);
+                        if superseded {
+                            owl_shared::log_warn!(
+                                "store",
+                                "快照槽满:Tail 捕获回收保护面 {victim:?}（{key:?}）"
+                            );
+                            self.memory
+                                .displace_snap_for_admit(&mut self.device, victim)
+                                .await?;
+                            self.memory
+                                .reconcile_idle_session_pairs(&mut self.device, &self.ingress)?;
+                            continue;
+                        }
+                        owl_shared::log_debug!(
+                            "store",
+                            "快照槽满:跳过非 Tail 捕获 {key:?}（保护面 {victim:?}）"
+                        );
+                        return Ok(None);
                     }
                     // **P0-2**:不再走“只搬 host、失败就 drop”的旁路；
                     // 用状态腿的同一张票（snap_bytes = 一条快照），
@@ -208,7 +236,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         }
                         self.memory
                             .reconcile_idle_session_pairs(&mut self.device, &self.ingress)?;
-                        return Ok(slot);
+                        return Ok(Some(slot));
                     }
                     if snap_bytes > 0 {
                         let t_off = std::time::Instant::now();
@@ -258,9 +286,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 }
             }
         }
-        Err(ModelError::Msg(
-            "快照槽选择重试 3 次仍无空位（store 票未兑现；检查 host/disk 预算与快照账）".into(),
-        ))
+        Ok(None)
     }
 
     async fn store_release(&mut self, release: Release) -> Result<StoreOutcome> {
@@ -679,6 +705,23 @@ impl<D: DeviceClient> Engine<D> {
             telemetry: &mut self.telemetry,
         }
         .store_hook(hook)
+        .await
+    }
+
+    /// 快照选槽（capture 侧；`None` = 槽满且非 Tail，调用方应跳过本次检查点）。
+    pub(crate) async fn try_snap_ensure_slot(
+        &mut self,
+        key: owl_store::SnapKey,
+        allow_supersede: bool,
+    ) -> Result<Option<u32>> {
+        StoreRuntime {
+            boot: &self.boot,
+            ingress: &mut self.ingress,
+            memory: &mut self.memory,
+            device: &mut self.device,
+            telemetry: &mut self.telemetry,
+        }
+        .store_state_slot(key, &[], allow_supersede)
         .await
     }
 

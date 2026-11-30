@@ -567,8 +567,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // **INT8 split-KV**：原核 grid = ceil(T/64)×Hq；70k 上下文下
         // q tile 数不足以填满 68 SM 时，靠 KV 分片补并行度。
         // 只接单 chunk 上限（scratch max_t）；超限走原核。
-        if t <= 1024 {
-            ctx.prefill_split = self.pool.prefill_split_scratch();
+        if let Some(ss) = self.pool.prefill_split_scratch() {
+            if t <= ss.max_t {
+                ctx.prefill_split = Some(ss);
+            }
         }
         // ── **VLM:本 chunk 的 m-RoPE / 图像注入**(2026-10-20)──
         // 行号表/余弦表按 chunk 行号切;`has_image=false` 的块只装 rope

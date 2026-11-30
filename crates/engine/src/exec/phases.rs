@@ -19,6 +19,11 @@ mod prefill;
 /// 而 append 场景所需的**末边界快照**永远在。
 const SNAP_EVERY: usize = 4;
 
+/// **生成段第一个页边界** = 下一轮 follow-up 的尾快照。
+pub(crate) fn first_generation_boundary(fed: usize, prompt_len: usize, page: usize) -> bool {
+    fed > prompt_len && fed <= prompt_len.saturating_add(page)
+}
+
 /// **单 rank VLM 备料**(V2/V3;2026-10-26 逐图塔输出缓存)。
 ///
 /// 视觉塔输出只依赖「像素 + grid + 塔权重」,与文本 position 无关 ⇒
@@ -932,5 +937,19 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             crate::engine::launch_fi_plan_sync(self.graphs.session.face_mut(), out, spec).await?;
         }
         self.graphs.session.step(refs).await
+    }
+}
+
+#[cfg(test)]
+mod first_generation_boundary_tests {
+    use super::first_generation_boundary;
+
+    #[test]
+    fn first_generation_boundary_only_first_page_after_prompt() {
+        assert!(!first_generation_boundary(128, 128, 32));
+        assert!(first_generation_boundary(129, 128, 32));
+        assert!(first_generation_boundary(160, 128, 32));
+        assert!(!first_generation_boundary(192, 128, 32));
+        assert!(!first_generation_boundary(32, 0, 0));
     }
 }

@@ -87,6 +87,7 @@ def main():
     ap.add_argument('--timeout', type=int, default=1800)
     ap.add_argument('--max-ctx', type=int, default=None)
     ap.add_argument('--server-set', action='append', default=[])
+    ap.add_argument('--ignore-eos', action='store_true')
     args=ap.parse_args()
     outdir=Path(args.out); outdir.mkdir(parents=True, exist_ok=True)
     log=Path(args.log)
@@ -138,7 +139,8 @@ def main():
             if ti>0:
                 messages.append({'role':'user','content':q})
             body={'model':args.model,'messages':messages,'max_tokens':160,'stream':False,
-                  'reasoning_effort':'none','temperature':0.0,'top_p':1.0,'session':session}
+                  'reasoning_effort':'none','temperature':0.0,'top_p':1.0,'session':session,
+                  'ignore_eos':args.ignore_eos}
             t0=time.time()
             d,wall=post(f'http://127.0.0.1:{args.port}/v1/chat/completions', body, args.timeout)
             time.sleep(0.6)

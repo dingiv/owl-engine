@@ -66,7 +66,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .await?;
             }
         }
-        let slot = self.snap_ensure_slot(key).await?;
+        let slot = match self
+            .try_snap_ensure_slot(key, role == owl_store::SnapRole::Tail)
+            .await?
+        {
+            Some(slot) => slot,
+            None => {
+                owl_shared::log_debug!(
+                    "snap",
+                    "快照槽满:跳过 {role:?} 捕获 key={key:?}（保住当前 Tail）"
+                );
+                return Ok(false);
+            }
+        };
         // 两 rank 各拍各自的池(镜像分配 ⇒ slot 号同构);
         // store 的 state 账是 **host 单份** ⇒ 身份只登记一次(内容相同)。
         {

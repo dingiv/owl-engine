@@ -21,7 +21,7 @@ use crate::device::{DeviceRes, Exec, LaunchVal, ScratchBuf};
 use cudarc::driver::CudaFunction;
 
 use crate::client::gdn_chunked::{GdnChunkedCall, GDN_CHUNKED};
-use crate::family::gdn_chunked::cubins;
+use crate::family::gdn_chunked::{cubins, cubins_f16};
 use crate::family::gdn_chunked::cubins::launch as LC;
 use crate::registry::{FamilyGuard, KernelFamily};
 use std::collections::HashMap;
@@ -109,6 +109,9 @@ pub struct GdnChunkedRuntime {
     /// **TP2 形状**(nk=8/nv=24)六核 —— FLA 核把 NK/NV 烘 constexpr,TP 档的头
     /// 按 rank 切半 ⇒ 必须是另一套 cubin(2026-11-04;`cubins::TP_TAG`)。
     fns_tp: HashMap<&'static str, Arc<CudaFunction>>,
+    /// f16 中间量六核（主形状 / TP 形状）
+    fns_f16: HashMap<&'static str, Arc<CudaFunction>>,
+    fns_f16_tp: HashMap<&'static str, Arc<CudaFunction>>,
     scratch: Scratch,
 }
 
@@ -170,6 +173,24 @@ impl KernelFamily for GdnChunkedRuntime {
                 ),
             });
         }
+        let missing_f16: Vec<&str> = table
+            .iter()
+            .filter(|(n, _, _)| cubins_f16::for_shape(n, false).is_none())
+            .map(|(n, _, _)| *n)
+            .collect();
+        let missing_f16_tp: Vec<&str> = table
+            .iter()
+            .filter(|(n, _, _)| cubins_f16::for_shape(n, true).is_none())
+            .map(|(n, _, _)| *n)
+            .collect();
+        if !missing_f16.is_empty() || !missing_f16_tp.is_empty() {
+            return Err(OpError::Asset {
+                op: OP.0.to_string(),
+                detail: format!(
+                    "gdn_chunked f16 资产缺失 main={missing_f16:?} tp={missing_f16_tp:?}                     —— 构建期 `--precision f16` 未跑?"
+                ),
+            });
+        }
         if !missing.is_empty() {
             return Err(OpError::Asset {
                 op: OP.0.to_string(),
@@ -190,6 +211,13 @@ impl KernelFamily for GdnChunkedRuntime {
             let ftp = exec.load_cubin(res, ASSET, btp, symbol, OP)?;
             me.fns_tp.insert(name, ftp);
         }
+        for (name, _bytes, symbol) in table {
+            let b = cubins_f16::for_shape(name, false).expect("上方已查 f16 缺失");
+            me.fns_f16.insert(name, exec.load_cubin(res, ASSET, b, symbol, OP)?);
+            let btp = cubins_f16::for_shape(name, true).expect("上方已查 f16 TP 缺失");
+            me.fns_f16_tp
+                .insert(name, exec.load_cubin(res, ASSET, btp, symbol, OP)?);
+        }
         // 构建期资产(源哈希查表;`cu/owl/cast.cu` + `cu/owl/state_transpose.cu`
         // 都已在 include_str! 闭包内)。源按入口名取自算子自托管面(R5);
         // C 轮拆分后 cast 与状态转置**各自成文件** ⇒ 两个源各装一撮符号。
@@ -207,6 +235,8 @@ impl KernelFamily for GdnChunkedRuntime {
         ] {
             for sym in syms {
                 let f = exec.load_aot(res, src, sym, OP)?;
+                // cast/state_transpose 与精度无关：两套表都装，f16 档也能取到。
+                me.fns_f16.insert(sym, f.clone());
                 me.fns.insert(sym, f);
             }
         }
@@ -218,6 +248,8 @@ impl KernelFamily for GdnChunkedRuntime {
             Exec::set_shared_limit(me.fns.get(name).expect("刚装载"), sz)?;
             // TP 形状的 smem 与主形状同值(编译期 `shared` 严格校验;见 AOT 脚本)
             Exec::set_shared_limit(me.fns_tp.get(name).expect("刚装载"), sz)?;
+            Exec::set_shared_limit(me.fns_f16.get(name).expect("刚装载 f16"), sz)?;
+            Exec::set_shared_limit(me.fns_f16_tp.get(name).expect("刚装载 f16 tp"), sz)?;
         }
         Ok(FamilyGuard::boxed(me))
     }
@@ -230,6 +262,7 @@ impl KernelFamily for GdnChunkedRuntime {
         exec: &mut crate::device::Exec,
     ) -> Result<Bytes, OpError> {
         let (call, out) = GdnChunkedCall::parse(msg)?;
+        let f16_mode = call.precision() != 0;
         let shape = call.shape();
         let t = shape.t as usize;
         let hv = shape.nv as usize;
@@ -242,6 +275,8 @@ impl KernelFamily for GdnChunkedRuntime {
         let Self {
             fns,
             fns_tp,
+            fns_f16,
+            fns_f16_tp,
             scratch: st,
         } = self;
         // **形状选表**(2026-11-04):FLA 六核把 NK/NV 烘成 constexpr ⇒ TP2 档
@@ -252,8 +287,10 @@ impl KernelFamily for GdnChunkedRuntime {
             // 先查形状表(TP 档 = 六核的另一套 cubin),再回落主表 ——
             // cast / state_transpose 等**形状无关**的符号只装在主表。
             // `&*` = 每次调用重新借用(`&mut` 被移动进闭包会 E0382)。
-            let primary: &HashMap<&'static str, Arc<CudaFunction>> = &*fns;
-            let shaped_map: &HashMap<&'static str, Arc<CudaFunction>> = &*fns_tp;
+            let primary: &HashMap<&'static str, Arc<CudaFunction>> =
+                if f16_mode { &*fns_f16 } else { &*fns };
+            let shaped_map: &HashMap<&'static str, Arc<CudaFunction>> =
+                if f16_mode { &*fns_f16_tp } else { &*fns_tp };
             let hit = shaped_map
                 .get(name)
                 .filter(|_| tp)
@@ -391,11 +428,22 @@ impl KernelFamily for GdnChunkedRuntime {
         let f16bf16 = f("owl_cast_f16_bf16")?;
         let bf16f16 = f("owl_cast_bf16_f16")?;
         let f16f32 = f("owl_cast_f16_f32")?;
-        cast_exec(res, exec, &f16bf16, q_p, t * nk * kd, in_q)?;
-        cast_exec(res, exec, &f16bf16, k_p, t * nk * kd, in_k)?;
-        cast_exec(res, exec, &f16bf16, v_p, t * hv * vd, in_v)?;
-        cast_exec(res, exec, &f16bf16, beta_p, t * hv, in_beta)?;
+        if f16_mode {
+            // f16 档：q/k/v/beta 已是 f16，核直接吃输入块。
+        } else {
+            cast_exec(res, exec, &f16bf16, q_p, t * nk * kd, in_q)?;
+            cast_exec(res, exec, &f16bf16, k_p, t * nk * kd, in_k)?;
+            cast_exec(res, exec, &f16bf16, v_p, t * hv * vd, in_v)?;
+            cast_exec(res, exec, &f16bf16, beta_p, t * hv, in_beta)?;
+        }
         cast_exec(res, exec, &f16f32, g_p, t * hv, in_g)?;
+
+        // bf16 档读 cast 后的 scratch；f16 档直读输入块。
+        let (q_in, k_in, v_in, beta_in) = if f16_mode {
+            (q_p, k_p, v_p, beta_p)
+        } else {
+            (in_q, in_k, in_v, in_beta)
+        };
 
         // ── 状态转置入:池 [HV,K,V] → fork [V,K](handler 同款)──
         let kv_vk = f("owl_state_kv_to_vk")?;
@@ -450,8 +498,8 @@ impl KernelFamily for GdnChunkedRuntime {
             (32 * LC::KKT_WARPS, 1, 1),
             LC::KKT_SHARED,
             &[
-                LaunchVal::Ptr(in_k),
-                LaunchVal::Ptr(in_beta),
+                LaunchVal::Ptr(k_in),
+                LaunchVal::Ptr(beta_in),
                 LaunchVal::Ptr(g_cum),
                 LaunchVal::Ptr(a_buf),
                 LaunchVal::Ptr(cu_p),
@@ -494,9 +542,9 @@ impl KernelFamily for GdnChunkedRuntime {
             (32 * LC::WU_WARPS, 1, 1),
             LC::WU_SHARED,
             &[
-                LaunchVal::Ptr(in_k),
-                LaunchVal::Ptr(in_v),
-                LaunchVal::Ptr(in_beta),
+                LaunchVal::Ptr(k_in),
+                LaunchVal::Ptr(v_in),
+                LaunchVal::Ptr(beta_in),
                 LaunchVal::Ptr(w),
                 LaunchVal::Ptr(u),
                 LaunchVal::Ptr(ai_buf),
@@ -520,7 +568,7 @@ impl KernelFamily for GdnChunkedRuntime {
             (32 * LC::H_WARPS, 1, 1),
             LC::H_SHARED,
             &[
-                LaunchVal::Ptr(in_k),
+                LaunchVal::Ptr(k_in),
                 LaunchVal::Ptr(u),
                 LaunchVal::Ptr(w),
                 LaunchVal::Ptr(v_new),
@@ -566,12 +614,12 @@ impl KernelFamily for GdnChunkedRuntime {
             (32 * LC::O_WARPS, 1, 1),
             LC::O_SHARED,
             &[
-                LaunchVal::Ptr(in_q),
-                LaunchVal::Ptr(in_k),
+                LaunchVal::Ptr(q_in),
+                LaunchVal::Ptr(k_in),
                 LaunchVal::Ptr(v_new),
                 LaunchVal::Ptr(h_buf),
                 LaunchVal::Ptr(g_cum),
-                LaunchVal::Ptr(o_b16),
+                LaunchVal::Ptr(if f16_mode { out_p } else { o_b16 }),
                 LaunchVal::Ptr(cu_p),
                 LaunchVal::Ptr(idx_p),
                 LaunchVal::F32(scale),
@@ -580,9 +628,9 @@ impl KernelFamily for GdnChunkedRuntime {
                 LaunchVal::Ptr(scratch),
             ],
         )?;
-
-        // ── 8. cast-out:o(bf16)→ out(f16;层侧纯 f16 契约)──
-        cast_exec(res, exec, &bf16f16, o_b16, t * hv * vd, out_p)?;
+        if !f16_mode {
+            cast_exec(res, exec, &bf16f16, o_b16, t * hv * vd, out_p)?;
+        }
 
         Ok(out)
     }
