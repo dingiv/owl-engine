@@ -168,6 +168,14 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ✅ [`devlog/perf/owl-dual-decode-operator-profile-2026-11-29.md`](devlog/perf/owl-dual-decode-operator-profile-2026-11-29.md) — 双 decode 算子归因：W1/W2 verify/propose、AR2 60/120KB 与 x8/x16、两阶段 finish NO-GO、OCR ignore_eos artifact（2026-11-29）
 - ✅ [`devlog/perf/gguf-regression-2026-11-30.md`](devlog/perf/gguf-regression-2026-11-30.md) — GGUF IQ4_XS 回归：schema 缺键、64MiB 捕获 slab 越界、DFlash2/MTP std 与 MTP 图 slab 预算风险（2026-11-30）
 - ✅ [`devlog/perf/gguf-optimization-2026-11-30.md`](devlog/perf/gguf-optimization-2026-11-30.md) — GGUF 单卡 INT8/FP8 裸测同速（std 差为 AL 噪声）、TP2 `tp_vocab_split` +31% decode；负结果与本地 TP2 档（2026-11-30）
+- ✅ [`devlog/perf/single-3090-capacity-2026-11-30.md`](devlog/perf/single-3090-capacity-2026-11-30.md) — 单 3090 Ti 24G：IQ3 无 KVMem 真实上限 249.9k、AWQ+KVMem 262k 4.19× 超卖、IQ3+KVMem 262k 近稠密；均保留 DFlash2 d7 与视觉塔（2026-11-30）
+- ✅ [`devlog/perf/single-3090-agent-followup-operator-2026-11-30.md`](devlog/perf/single-3090-agent-followup-operator-2026-11-30.md) — 单 3090 Ti：IQ3/IQ4 64k/128k 真实追问；128k 隔轮尾快照重算（TTFT 0.2s↔6.3s），CUPTI 拆 verify/propose/fold 与短后缀 attention 优化候选（2026-11-30）
+- ✅ [`devlog/perf/int8-longctx-optimization-design-2026-11-30.md`](devlog/perf/int8-longctx-optimization-design-2026-11-30.md) — INT8 长上下文三阶段设计：MMQ2 prefill 定位、PTH8 8 行 pack、INT8 KV 质量/AL 案，含目标与验收门（2026-11-30）
+- ✅ [`devlog/perf/gguf-prefill-m1-2026-11-30.md`](devlog/perf/gguf-prefill-m1-2026-11-30.md) — GGUF prefill M1：113k 交替 A/B，`gpu.kern` 4096 样本环截断还原后 MMQ2 实为 53.5s（IQ4_XS 27.1s），2.3s dtype 差 = 320W 功耗墙下 SM 时钟（INT8 1620 vs FP8 1740MHz），非核代码（2026-11-30）
+- ✅ [`devlog/perf/gguf-j256-2026-11-30.md`](devlog/perf/gguf-j256-2026-11-30.md) — GGUF IQ4_XS J=256：完整 2048 chunk 反量化 16→8 次，113k prefill 4 次 **1253.7–1275.3 t/s（均值 1266）**、TTFT 89–90.5s，IQ3_S −18.8%；1k/8k/131k needle、4k spec-off parity、J64 尾块门全过（2026-11-30）（worktree 含 4×2048 split；main 合并时 split/P0 暂缓，J256-only 1252.6 t/s）
+- ✅ [`devlog/perf/gguf-main-merge-2026-11-30.md`](devlog/perf/gguf-main-merge-2026-11-30.md) — GGUF 主线合并结案：main 2d483c76 合入 J256/J8/select 计时；P0 与 4×2048 split 因 main 新快照保护面 128k 第 3 轮 500 暂缓，补丁/分支保留（2026-11-30）
+- ✅ [`devlog/perf/pth8-feasibility-2026-11-30.md`](devlog/perf/pth8-feasibility-2026-11-30.md) — PTH8 资源复核：pth4 137 regs/384 threads/92.5KB；R=8 探针 166 regs/STACK 8B，但 SMEM 114.9KB > 3090 Ti 99KB/block opt-in，**现方案 NO-GO**；需 TILE=32 或单 K/V 缓冲重做（2026-11-30）
+- ✅ [`devlog/perf/gguf-kvmem-optimization-2026-11-30.md`](devlog/perf/gguf-kvmem-optimization-2026-11-30.md) — GGUF × KVMem 专项：128k 隔轮重算 P0 修复、J=8 小 m MMQ2 复位（decode +4~5%）、IQ4 长上下文 FP8 AL 红利（113k decode 61→85 t/s）、短后缀 attention 与 Phase 0–4 路线（2026-11-30）
 - ⬜ [`devlog/perf/dflash-optimization-handoff.md`](devlog/perf/dflash-optimization-handoff.md) — DFlash2 优化交接：lookup / W8A16 TC / 质量门 / NInfer K=1..15 (2026-10-23)
 
 ## J. Developer guide (how to change things)
