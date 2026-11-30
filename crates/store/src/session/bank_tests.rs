@@ -436,3 +436,28 @@ fn reset_preserves_l1_assets_but_rebase_clears_them() {
     assert!(s.msg_snap_roles.is_empty(), "真换链清角色");
     assert!(s.msg_snap_keys.is_empty(), "真换链清键");
 }
+
+/// **过期锚点取最新可复用边界**（2026-12-01）：旧 msg_snap 在 64，Tail 在
+/// 128 时必须返回 128；否则 128 以上 KV 会被误裁成 64。
+#[test]
+fn latest_reusable_snap_prefers_newer_tail_over_old_msg_snap() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let old = crate::SnapKey::at_boundary(crate::ChainHash::new(0x11));
+    let tail = crate::SnapKey::at_boundary(crate::ChainHash::new(0x22));
+    s.msg_snaps = vec![64];
+    s.msg_snap_roles = vec![crate::SnapRole::History];
+    s.msg_snap_keys = vec![Some(old)];
+    s.tail_at = Some(128);
+    s.tail_snap = Some(tail);
+    assert_eq!(
+        s.persistent_snap_at(),
+        Some((64, old)),
+        "持久口径仍取 msg_snap"
+    );
+    assert_eq!(
+        s.latest_reusable_snap_at(),
+        Some((128, tail)),
+        "过期口径必须取更新的 Tail"
+    );
+}

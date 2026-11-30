@@ -93,7 +93,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 位置 = `out` 尾的下一枚起 —— `out` 不变式:`out.len() = fed - prompt_len + 1`)、
     /// `durability` = 重要性档(生成段逐页边界 = [`Transient`](owl_store::SnapDurability::Transient):
     /// 链一往前就被取代 ⇒ 逐出即丢,不下沉宿主)。
-        // 结构性豁免：参数就是 capture_gdn_snap_tail 的调用面，拆结构体会在热路径多一层装箱。
+    // 结构性豁免：参数就是 capture_gdn_snap_tail 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
     pub(in crate::exec) async fn capture_gdn_snap_tail(
         &mut self,
@@ -291,19 +291,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             }
         }
         Ok(())
-    }
-
-    /// **快照就位到设备**（restore 前置；§25.2）。
-    ///
-    /// Phase 3 起只经 `StoreHook::Acquire(State)`：Gpu 命中 / Host 回灌 /
-    /// Disk→Host→Device 两跳、受害者下沉/丢弃全部在 store hook 内完成。
-    pub(crate) async fn snap_ensure_resident(&mut self, key: owl_store::SnapKey) -> Result<u32> {
-        let out = self
-            .store_hook(crate::store_hook::StoreHook::state(key))
-            .await?;
-        out.state_slot.ok_or_else(|| ModelError::EngineInvariant {
-            what: format!("Acquire(State) 未返回快照槽: {key:?}"),
-        })
     }
 }
 

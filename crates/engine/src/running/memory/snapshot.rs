@@ -345,7 +345,7 @@ impl Memory {
 
     /// 按 v4 规则重算活跃 turn 的 Tail/History 布局，删除不在目标集合里的
     /// 旧持久键（当前正在拍的最新尾已加入布局，不会被删）。
-    pub(crate) fn reconcile_active_snap_layout<D: owl_iface::contract::DeviceClient>(
+    pub(crate) async fn reconcile_active_snap_layout<D: owl_iface::contract::DeviceClient>(
         &mut self,
         ingress: &mut crate::running::Ingress,
         device: &mut crate::running::DeviceSet<D>,
@@ -401,7 +401,7 @@ impl Memory {
             if self.bank.state_locate(key).is_none() {
                 continue;
             }
-            self.drop_snap_asset_for_admit(device, key)?;
+            self.displace_snap_for_admit(device, key).await?;
             dropped += 1;
         }
         // 最新实际在账的 Tail 才是尾锚点；布局中尚未拍到的尾部点不回填

@@ -1,4 +1,7 @@
-//! Store 钩子契约：**Acquire / Release / Maintain** 三个语义钩子。
+//! Store 钩子契约：**Acquire / Release / Maintain / Recall** 四个语义钩子。
+//!
+//! **会话召回只有一个入口**：`Recall`（KV 链 + GDN 快照按同一 session
+//! 一起回灌）。旧的 `Acquire::Load` / `State::Resident` 双入口已删除。
 //!
 //! 本模块只放**请求与回执类型**；执行臂是
 //! [`Engine::store_hook`](crate::running::Engine::store_hook)
@@ -8,9 +11,8 @@
 //!
 //! 已收口：
 //! - `Acquire::Capacity`：准入/增长（原 `Node::Need`）；
-//! - `Acquire::Load`：前缀命中的 host→device 回灌（原 H4 双旁路）；
-//! - `Acquire::State`：快照选槽/就位（原 H7 的 `snap_ensure_slot` /
-//!   `snap_ensure_resident` 直呼）；
+//! //! - `Acquire::State::Slot`：快照选槽（capture 侧）；
+//! - `Recall`：会话召回唯一入口（KV + GDN 快照一起回灌）；
 //! - `Release::{TurnEnd,Abort}`：H3 链登记/盘索引 + H6 表释放 +
 //!   GDN 行归还 + 归属下行 + N4 清点/force release/trim；
 //! - `Maintain::{Idle,Pressure,HostPressure}`：空转、池压力与宿主压力整理；
@@ -45,6 +47,9 @@ pub(crate) enum StoreHook {
     Release(Release),
     /// 后场：空转/压力下的分层维护，给的是目标量而不是缺口。
     Maintain(Maintain),
+    /// **会话召回唯一入口**：同一 session 的 KV 链 + GDN 快照一起回灌。
+    #[allow(dead_code)] // 生产调用点迁移中；先钉死唯一入口
+    Recall(RecallRequest),
 }
 
 /// 前场需求 + 回灌。
@@ -58,8 +63,6 @@ pub(crate) enum Acquire {
         /// 与准入 dry-run 同一份保护面（`None` = 执行臂按队列头重算）。
         protect: Option<Protected>,
     },
-    /// 前缀命中回灌：先确保设备槽，再统一执行 host→device onload。
-    Load(LoadRequest),
     /// 状态腿：选槽或就位。
     State(StateAcquire),
 }
@@ -73,11 +76,6 @@ pub(crate) enum StateAcquire {
         /// 快照内容身份。
         key: SnapKey,
     },
-    /// 把快照就位到设备（Gpu 命中 / Host/Disk 回灌）。
-    Resident {
-        /// 快照内容身份。
-        key: SnapKey,
-    },
 }
 
 /// 一次前缀回灌请求（原 `BeginPlan.pending_loads` 的执行面）。
@@ -88,6 +86,17 @@ pub(crate) struct LoadRequest {
     /// 发起回灌的活跃 turn（Load/Temp 票归属）。
     pub(crate) turn: u64,
     /// `(块表下标, 内容身份)`；顺序与 `BeginPlan.pending_loads` 一致。
+    pub(crate) blocks: Vec<(usize, ChainHash)>,
+}
+
+/// **会话召回请求**（唯一入口）。KV 与 GDN 必须按同一 session 一起召回。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecallRequest {
+    pub(crate) session: u64,
+    pub(crate) turn: u64,
+    /// 本次要恢复的 GDN 快照；None = 不恢复快照。
+    pub(crate) snap: Option<SnapKey>,
+    /// 本次要回灌的 KV 块（下标 + 内容身份）。
     pub(crate) blocks: Vec<(usize, ChainHash)>,
 }
 
@@ -167,16 +176,19 @@ impl StoreHook {
         })
     }
 
-    pub(crate) fn load(session: u64, turn: u64, blocks: Vec<(usize, ChainHash)>) -> Self {
-        Self::Acquire(Acquire::Load(LoadRequest {
+    #[allow(dead_code)] // 生产调用点迁移中
+    pub(crate) fn recall_session(
+        session: u64,
+        turn: u64,
+        snap: Option<SnapKey>,
+        blocks: Vec<(usize, ChainHash)>,
+    ) -> Self {
+        Self::Recall(RecallRequest {
             session,
             turn,
+            snap,
             blocks,
-        }))
-    }
-
-    pub(crate) fn state(key: SnapKey) -> Self {
-        Self::Acquire(Acquire::State(StateAcquire::Resident { key }))
+        })
     }
 
     #[allow(dead_code)] // 与 StateAcquire::Slot 配套的预留入口
@@ -232,11 +244,7 @@ impl StoreHook {
                 owl_store::NeedWhy::Grow => "acquire.grow",
                 _ => "acquire.invalid",
             },
-            Self::Acquire(Acquire::Load(_)) => "acquire.load",
             Self::Acquire(Acquire::State(StateAcquire::Slot { .. })) => "acquire.state.slot",
-            Self::Acquire(Acquire::State(StateAcquire::Resident { .. })) => {
-                "acquire.state.resident"
-            }
             Self::Release(Release {
                 kind: ReleaseKind::TurnEnd,
                 ..
@@ -248,6 +256,7 @@ impl StoreHook {
             Self::Maintain(Maintain::Idle(_)) => "maintain.idle",
             Self::Maintain(Maintain::Pressure { .. }) => "maintain.pressure",
             Self::Maintain(Maintain::HostPressure { .. }) => "maintain.host_pressure",
+            Self::Recall(_) => "session.recall",
         }
     }
 }
@@ -268,10 +277,12 @@ mod label_tests {
             StoreHook::capacity(Need::kv(1, NeedWhy::Grow)).label(),
             "acquire.grow"
         );
-        assert_eq!(StoreHook::load(1, 2, vec![]).label(), "acquire.load");
         let key = SnapKey::at_boundary(ChainHash::new(0xA1));
-        assert_eq!(StoreHook::state(key).label(), "acquire.state.resident");
         assert_eq!(StoreHook::state_slot(key).label(), "acquire.state.slot");
+        assert_eq!(
+            StoreHook::recall_session(1, 2, None, vec![]).label(),
+            "session.recall"
+        );
         assert_eq!(StoreHook::turn_end(1, 2, 0).label(), "release.turn_end");
         assert_eq!(StoreHook::abort(1, 2, 0, true).label(), "release.abort");
         assert_eq!(StoreHook::idle(1).label(), "maintain.idle");

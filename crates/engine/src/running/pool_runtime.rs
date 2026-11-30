@@ -124,7 +124,13 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                     continue;
                 }
                 self.memory
-                    .evict_session_pair(self.device, self.ingress, victim).await?;
+                    .expire_session(
+                        self.device,
+                        self.ingress,
+                        victim,
+                        crate::running::ExpireScope::Whole,
+                    )
+                    .await?;
                 verdict = self.memory.bank.plan_need(need, &protect);
                 if verdict.deny.is_none() {
                     break;
@@ -182,16 +188,12 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         }
         let applied = self
             .memory
-            .apply_verdict(
-                self.ingress,
-                self.device,
-                self.telemetry,
-                &verdict,
-            )
+            .apply_verdict(self.ingress, self.device, self.telemetry, &verdict)
             .await?;
         if reconcile_pairs {
             self.memory
-                .reconcile_idle_session_pairs(self.device, self.ingress).await?;
+                .reconcile_idle_session_pairs(self.device, self.ingress)
+                .await?;
         }
         owl_shared::log_debug!(
             "store",

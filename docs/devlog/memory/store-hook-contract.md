@@ -1,5 +1,9 @@
 # Store 钩子契约（现状审计 + 三钩子收敛设计）
 
+> 2026-12-01 增补：**Recall 成为第四钩子**；`Acquire::Load` 与
+> `StateAcquire::Resident` 已删除，KV+GDN 召回统一走 `StoreHook::Recall`。
+> 详见文末「2026-12-01 增量」。
+
 > 2026-10-25。状态：**Phase 1 + Phase 2 + Phase 3 + Phase 4 已落地**
 > （Phase 1 行为保持；Phase 2 纯分配；Phase 3 H3/H6 + 状态腿；
 > Phase 4 账目/压力触发）。
@@ -22,7 +26,7 @@
 3. `plan_onload` / `snap_onload` / `snap_offload`（直接搬运旁路）。
 
 这三套入口共同覆盖 19 个生产点，导致状态机、metrics、账目、压力语义都分裂。
-新版只保留 **3 个钩子：Acquire / Release / Maintain**。
+新版只保留 **Acquire / Release / Maintain**；2026-12-01 追加 **Recall**（会话召回唯一入口）。
 
 ---
 
@@ -418,7 +422,7 @@ pub(crate) struct StoreOutcome {
 
 - 不单独设 `AcquireKind`：`Need.why` 已经是 kind 的唯一真源，避免两个字段漂移；
   `Acquire::Capacity` 收到 `Idle/Pressure` 时**响亮拒**（`EngineInvariant`）。
-- `Acquire::Load` 用 `LoadRequest` 而不是把 `slots/load/protect` 混在一个结构里：
+- ~~`Acquire::Load`~~（2026-12-01 已删除；由 `Recall` 取代）用 `LoadRequest` 而不是把 `slots/load/protect` 混在一个结构里：
   当前只有一种回灌载荷，字段更少、非法状态更少。
 - `Maintain::Pressure` 保留 `snap_bytes` 字段（测试与 N6 两腿目标用）。
 - `Maintain::HostPressure { kv_slots, snap_slots }` 只出 `Sink::Disk`
@@ -1646,3 +1650,21 @@ cargo test -p owl-store --test snap_leg                5/5 PASS
 2. engine 仍统一经 `Store::*` 访问快照/盘/准入，尚未直接使用
    `store.snapshot.*` / `store.disk.*` / `store.gate.*`；
 3. 后续可逐步删转发方法，让 `Store` 只保留组合根与跨域生命周期。
+
+
+---
+
+## 2026-12-01 增量：Recall 成为第四钩子
+
+- 新增 `StoreHook::Recall(RecallRequest { session, turn, snap, blocks })`：
+  **同一 session** 的 GDN 快照与 KV 待回灌块一次召回；先快照、后 KV，
+  任一腿失败整体失败。
+- 删除 `Acquire::Load`、`StateAcquire::Resident` 与
+  `Engine::snap_ensure_resident`；`execute_begin` 已改为一次 `Recall`。
+- 过期侧新增 `Memory::expire_session(session, ExpireScope)` 唯一入口；
+  `evict_session_pair` / `evict_session_above_anchor` /
+  `evict_queued_session_cache` 收成私有实现。
+- 过期锚点取 `msg_snap` 与 `tail_snap` 中较新者
+  (`Store::latest_reusable_snap_at`)，避免 155k Tail 被 80k History 截断。
+- 未收口与已知边界见
+  [`store.md` §37](store.md#37-会话生命周期-api-收口2026-12-01施工中)。

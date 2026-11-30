@@ -497,10 +497,10 @@ async fn pressure_evicts_cold_sessions_whole() {
     let total = running.memory.bank.slots_total();
     let free_before = running.memory.bank.slots_free();
 
-    let (n, pages) =
-        running
-            .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0).await;
+    let (n, pages) = running
+        .memory
+        .evict_cold_sessions(&mut running.device, &running.ingress, total, 0)
+        .await;
     assert_eq!(n, 3, "空闲会话应逐个被淘汰（最冷优先）");
     assert!(
         running.memory.bank.sessions_is_empty(),
@@ -552,10 +552,10 @@ async fn pressure_does_not_close_nonempty_session_without_tail() {
         .len();
     assert!(toks > 0 && toks < 32, "本门要求非空且不足一页,实际 {toks}");
     let total = running.memory.bank.slots_total();
-    let (n, pages) =
-        running
-            .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0).await;
+    let (n, pages) = running
+        .memory
+        .evict_cold_sessions(&mut running.device, &running.ingress, total, 0)
+        .await;
     assert_eq!((n, pages), (0, 0), "无设备尾可腾,不得假报淘汰");
     assert!(
         running.memory.bank.session_opt(sid).is_some(),
@@ -615,10 +615,10 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
     assert!(full_blocks >= 4, "prompt 至少 4 整块，实际 {full_blocks}");
 
     let free = running.memory.bank.slots_free();
-    let (n, pages) =
-        running
-            .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, free + 2, 0).await;
+    let (n, pages) = running
+        .memory
+        .evict_cold_sessions(&mut running.device, &running.ingress, free + 2, 0)
+        .await;
     assert_eq!(n, 1, "应只动一个 LRU 会话");
     assert!(pages >= 2, "应至少腾出 2 页，实际 {pages}");
     assert!(
@@ -792,7 +792,7 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
         ..Default::default()
     };
     knobs.pool_tokens = Some(256);
-    knobs.ram_pool_size = 0; // 本门测 drop 臂：关宿主/盘，强制走成对 drop
+    knobs.ram_pool_size = 512; // 本门改测“先配对卸载”
     knobs.disk_pool_size = 0;
     knobs.snap_device_slots = 1;
     let mut running = mock_engine_with(knobs).await;
@@ -821,21 +821,19 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
     assert!(at > 0, "锚点必须在页边界，at={at}");
     let before_len = running.memory.session_len(sid).expect("会话账");
     let free = running.memory.bank.slots_free();
-    let (n, pages) =
-        running
-            .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, free + 1, 0).await;
-    assert!(n >= 1, "应触发锚点回收");
-    assert!(pages >= 1, "应腾出锚点之后的设备尾（free {free}）");
+    let (n, pages) = running
+        .memory
+        .evict_cold_sessions(&mut running.device, &running.ingress, free + 1, 0)
+        .await;
+    // 先配对卸载：Host 有空间时不得裁 KV 尾，整条前缀仍可召回。
+    assert!(pages >= 1, "配对卸载必须真腾设备页（free {free}）");
     assert!(
         running.memory.bank.state_locate(key).is_some(),
         "锚点快照必须仍在账上"
     );
     let after_len = running.memory.session_len(sid).expect("会话账保留");
-    assert!(
-        after_len >= at && after_len < before_len,
-        "只裁到锚点：before={before_len}, at={at}, after={after_len}"
-    );
+    assert_eq!(after_len, before_len, "配对卸载不得截短会话账");
+    let _ = (n, at);
 }
 
 /// **同会话零复用不得死锁**（2026-11-27 210k 现场）。
@@ -1558,8 +1556,15 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
 
     // Resident hook：Host → Device，槽号经 StoreOutcome.state_slot 返回
     let resident = running
-        .snap_ensure_resident(victim)
+        .store_hook(crate::store_hook::StoreHook::recall_session(
+            0,
+            0,
+            Some(victim),
+            vec![],
+        ))
         .await
+        .expect("Session::Recall")
+        .state_slot
         .expect("State::Resident");
     assert_eq!(
         running.memory.bank.state_locate(victim),
@@ -2935,8 +2940,15 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
         .find(|k| running.memory.bank.state_locate(*k) == Some(owl_store::Tier::Host))
         .expect("应有宿主层快照");
     let slot = running
-        .snap_ensure_resident(host_key)
+        .store_hook(crate::store_hook::StoreHook::recall_session(
+            0,
+            0,
+            Some(host_key),
+            vec![],
+        ))
         .await
+        .expect("Session::Recall")
+        .state_slot
         .expect("回灌就位");
     assert_eq!(
         running.memory.bank.state_locate(host_key),

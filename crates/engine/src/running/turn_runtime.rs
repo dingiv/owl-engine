@@ -244,11 +244,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let promote = act.last_snap_at == Some(at) && act.last_snap.is_some();
             if promote {
                 self.ingress.add_active_snap_point(at)?;
-                self.memory.reconcile_active_snap_layout(
-                    &mut self.ingress,
-                    &mut self.device,
-                    &self.boot,
-                )?;
+                self.memory
+                    .reconcile_active_snap_layout(&mut self.ingress, &mut self.device, &self.boot)
+                    .await?;
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.capture.abort_promote", 1, file!(), line!());
                 });
@@ -275,11 +273,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 owl_store::SnapRole::Tail,
             )
             .await?;
-        self.memory.reconcile_active_snap_layout(
-            &mut self.ingress,
-            &mut self.device,
-            &self.boot,
-        )?;
+        self.memory
+            .reconcile_active_snap_layout(&mut self.ingress, &mut self.device, &self.boot)
+            .await?;
         if captured {
             let tag = if fed >= prompt_len {
                 "snap.capture.abort_generation"
@@ -341,22 +337,30 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                                 "turn 末 Tail 尾锚点补拍失败(继续收口): {e}"
                             ),
                         }
-                        if let Err(e) = self.memory.reconcile_active_snap_layout(
-                            &mut self.ingress,
-                            &mut self.device,
-                            &self.boot,
-                        ) {
+                        if let Err(e) = self
+                            .memory
+                            .reconcile_active_snap_layout(
+                                &mut self.ingress,
+                                &mut self.device,
+                                &self.boot,
+                            )
+                            .await
+                        {
                             owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                         }
                     }
                 } else if promote {
                     if let Err(e) = self.ingress.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
-                    } else if let Err(e) = self.memory.reconcile_active_snap_layout(
-                        &mut self.ingress,
-                        &mut self.device,
-                        &self.boot,
-                    ) {
+                    } else if let Err(e) = self
+                        .memory
+                        .reconcile_active_snap_layout(
+                            &mut self.ingress,
+                            &mut self.device,
+                            &self.boot,
+                        )
+                        .await
+                    {
                         owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                     } else {
                         owl_shared::metrics::with_metrics_store(|m| {

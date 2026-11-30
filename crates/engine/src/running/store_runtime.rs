@@ -16,16 +16,14 @@ pub(crate) struct StoreRuntime<'a, D: DeviceClient> {
 }
 
 impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
-    /// **store 唯一入口**（三语义钩子；2026-10-25 Phase 1）。
+    /// **store 唯一入口**（会话生命周期按 session 收敛）。
     ///
     /// 纪律：engine **生产位置**不直接调 `plan_need` / `plan_onload` / `snap_*`；
     /// 先构造 [`StoreHook`]，由本函数统一走 `plan → apply` 与记账。
-    /// 旧 `Node` 四变体已删除，调用点收敛为：
-    /// - `Acquire::Capacity`（准入/增长）→ `pool_housekeeping`；
-    /// - `Acquire::Load`（前缀回灌）→ `store_load`；
-    /// - `Acquire::State`（选槽/就位）→ `store_state_slot` / `store_state_resident`；
-    /// - `Release::{TurnEnd,Abort}` → `store_release`（H3/H6/N4）；
-    /// - `Maintain::{Idle,Pressure,HostPressure}` → `store_maintain`。
+    /// 会话召回/过期只有一个入口：
+    /// - `Recall`（KV 链 + GDN 快照同 session 一起回灌）；
+    /// - `Release` / `Maintain` 负责生命周期与压力整理；
+    /// - `Acquire::Capacity` 只做容量保洁；`Acquire::State::Slot` 只做 capture 选槽。
     pub(crate) async fn store_hook(&mut self, hook: StoreHook) -> Result<StoreOutcome> {
         owl_shared::metrics::with_metrics_store(|m| {
             m.counter_add(&format!("store.hook.{}", hook.label()), 1, file!(), line!());
@@ -34,6 +32,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             StoreHook::Acquire(a) => self.store_acquire(a).await,
             StoreHook::Release(r) => self.store_release(r).await,
             StoreHook::Maintain(m) => self.store_maintain(m).await,
+            StoreHook::Recall(r) => self.recall_session(r).await,
         }
     }
 
@@ -58,8 +57,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     ..StoreOutcome::default()
                 })
             }
-            Acquire::Load(req) => self.store_load(req).await,
-            Acquire::State(StateAcquire::Resident { key }) => self.store_state_resident(key).await,
             Acquire::State(StateAcquire::Slot { key }) => {
                 // capture 路径：快照按统一优先级入队，不按活跃会话点名保护。
                 let slot = self.store_state_slot(key, &[], false).await?;
@@ -162,16 +159,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 })?;
             match pick {
                 SnapSlotPick::Hit(slot) | SnapSlotPick::Free(slot) => return Ok(Some(slot)),
-                SnapSlotPick::Victim(slot, victim) => {
+                SnapSlotPick::Victim(_, victim) => {
                     // 池内 LRU 兜底可能越过 store 序；保护面是最后一道闸。
                     if protect.contains(&victim) {
                         // **单并发 / 一槽语义（2026-11-30）**：新 Tail 是下一轮
                         // follow-up 的唯一复用点；Tail capture/restore 允许回收
                         // 旧 Tail / 消息锚点（先保内容下沉，失败才丢）。
                         // History 检查点抢不到槽就 skip，不顶掉当前 Tail，也不 500。
-                        let superseded = allow_supersede
-                            && victim != key
-                            && !extra_snaps.contains(&victim);
+                        let superseded =
+                            allow_supersede && victim != key && !extra_snaps.contains(&victim);
                         if superseded {
                             owl_shared::log_warn!(
                                 "store",
@@ -181,7 +177,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                                 .displace_snap_for_admit(self.device, victim)
                                 .await?;
                             self.memory
-                                .reconcile_idle_session_pairs(self.device, self.ingress).await?;
+                                .reconcile_idle_session_pairs(self.device, self.ingress)
+                                .await?;
                             continue;
                         }
                         owl_shared::log_debug!(
@@ -194,52 +191,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     // 用状态腿的同一张票（snap_bytes = 一条快照），
                     // host 满时会出 Disk 票，盘层因此可达。
                     let snap_bytes = self.memory.snap_file_bytes();
-                    // **TTFT 硬门保护（2026-11-18 现场）**：prefill 且首 token
-                    // 预算很紧时，宿主快照下沉可能在新分配/首次触碰宿主大块上
-                    // 偶发数秒停顿（实测 `prefill.bnd` 5.8s / `srv.swap.out.put`
-                    // 5.8s ⇒ turn 76 首 token 超时）。此时直接丢**设备上的**最冷
-                    // 快照：它还没进宿主，宿主里的旧复用面不受影响；当前新快照
-                    // 照常拿槽。decode/宽松 prefill 仍走正常 host/disk 票。
-                    //
-                    // **2026-11-25 热块优先**：boot/idle 已预热的宿主块在 free
-                    // list 里，`acquire` 不会再分配/缺页；这时可以安全走正常
-                    // 下沉，不必丢缓存。只有“热块也用完了”才回退直接丢弃。
-                    let hot_host = self.memory.bank.snap_host_free_buffers() > 0;
-                    let tight_prefill = self
-                        .ingress
-                        .turns
-                        .active()
-                        .map(|a| {
-                            a.first_token_ms.is_none()
-                                && a.ttft_budget_ms
-                                    <= crate::ttft_gate::PREFILL_SNAP_OFFLOAD_GUARD_MS
-                        })
-                        .unwrap_or(false);
-                    // 盘层不是豁免条件：首 token 前同步写盘/回灌会把
-                    // 80MB×2 的冷分配/缺页直接塞进 TTFT。
-                    if tight_prefill && !hot_host {
-                        owl_shared::metrics::with_metrics_store(|m| {
-                            m.counter_add("store.snap.prefill_drop", 1, file!(), line!());
-                        });
-                        owl_shared::log_warn!(
-                            "store",
-                            "TTFT 保护:prefill 首 token 预算 ≤{}ms,快照槽满且无预热宿主块 ⇒ 直接丢设备最冷 {victim:?}(不落宿主;当前 capture 继续)",
-                            crate::ttft_gate::PREFILL_SNAP_OFFLOAD_GUARD_MS
-                        );
-                        let dropped = self.memory.bank.drop_snap_asset(victim)?;
-                        if let Some(path) = dropped.disk_path {
-                            self.memory.host.enqueue_unlink(path);
-                        }
-                        self.device.dev.pool.snap_clear_slot(slot);
-                        if let Some(pr) = self.device.peer.as_mut() {
-                            pr.pool.snap_clear_slot(slot);
-                        }
-                        self.memory
-                            .reconcile_idle_session_pairs(self.device, self.ingress).await?;
-                        return Ok(Some(slot));
-                    }
                     if snap_bytes > 0 {
-                        let t_off = std::time::Instant::now();
                         let applied = self
                             .pool_housekeeping(
                                 owl_store::Need {
@@ -253,19 +205,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                                 true,
                             )
                             .await?;
-                        if tight_prefill {
-                            let dt = t_off.elapsed();
-                            owl_shared::metrics::with_metrics_store(|m| {
-                                m.timer_record("store.snap.prefill_offload", dt, file!(), line!());
-                            });
-                            if dt >= std::time::Duration::from_millis(500) {
-                                owl_shared::log_warn!(
-                                    "store",
-                                    "prefill 快照下沉耗时 {}ms(victim={victim:?};热宿主块仍偏慢)",
-                                    dt.as_millis()
-                                );
-                            }
-                        }
                         let progress =
                             applied.snap_offloaded + applied.snap_spilled + applied.snap_dropped;
                         if progress > 0 {
@@ -281,7 +220,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         .displace_snap_for_admit(self.device, victim)
                         .await?;
                     self.memory
-                        .reconcile_idle_session_pairs(self.device, self.ingress).await?;
+                        .reconcile_idle_session_pairs(self.device, self.ingress)
+                        .await?;
                     continue;
                 }
             }
@@ -369,12 +309,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 if !pending.is_empty() {
                     owl_shared::log_debug!("idx", "turn 收口排空索引暂存:{n_pending} 块");
                     self.memory
-                        .collect_index_for_blocks(
-                            self.device,
-                            self.telemetry,
-                            self.boot,
-                            &pending,
-                        )
+                        .collect_index_for_blocks(self.device, self.telemetry, self.boot, &pending)
                         .await?;
                 }
             }
@@ -526,6 +461,36 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
 }
 
 impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
+    /// **会话召回唯一入口**：KV 链 + GDN 快照按同一 session 一起就位。
+    ///
+    /// 先快照后 KV：任一快照不可用 ⇒ 整个召回显式失败，不把 KV 单独拉进
+    /// 设备形成“KV 有、GDN 无”的半截资产。
+    async fn recall_session(
+        &mut self,
+        req: crate::mem::store_hook::RecallRequest,
+    ) -> Result<StoreOutcome> {
+        let mut state_slot = None;
+        if let Some(key) = req.snap {
+            state_slot = self.store_state_resident(key).await?.state_slot;
+        }
+        let mut loaded_blocks = 0usize;
+        if !req.blocks.is_empty() {
+            let out = self
+                .store_load(LoadRequest {
+                    session: req.session,
+                    turn: req.turn,
+                    blocks: req.blocks,
+                })
+                .await?;
+            loaded_blocks = out.loaded_blocks;
+        }
+        Ok(StoreOutcome {
+            loaded_blocks,
+            state_slot,
+            ..StoreOutcome::default()
+        })
+    }
+
     /// **前缀命中回灌**（原 H4 双旁路）：槽不足先问 store，再一条命令搬 N 块，
     /// 最后把新槽写回会话块表。
     async fn store_load(&mut self, req: LoadRequest) -> Result<StoreOutcome> {

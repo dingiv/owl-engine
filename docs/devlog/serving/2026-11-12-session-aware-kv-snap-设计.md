@@ -415,3 +415,21 @@ snap_tail = 12
   这是“目标布局”与“实际资产”的差异，不是静默错值。
 - **待办**：>30 张实际快照压力轮、指标面补齐（capture.request / tool_result）
   与性能回归。
+
+---
+
+## 9. 2026-12-01 增补：配对过期 / 召回
+
+- 过期与召回都收成 **按 session 的唯一入口**：KV 与 GDN 快照同 session
+  一起操作，不允许 engine 模块各自 drop 一侧。
+- 过期锚点改为 `msg_snap` 与 `tail_snap` 取较新者
+  (`Store::latest_reusable_snap_at`)；避免 155k Tail 被旧的 80k
+  History 锚点截断。
+- 先执行配对卸载（快照 → Host，KV → Host），两边都成功才保留；
+  任一边失败才成对 drop。`Transient` 仍不可下沉。
+- 召回统一走 `StoreHook::Recall`（先快照、后 KV）；旧的
+  `snap_ensure_resident + Acquire::Load` 双入口已删除。
+- **待办**：把当前 Tail 的 `Transient` 在 turn 末提升为 `Durable`，
+  否则它无法进入 Host/盘，仍是“只能设备 drop”的已知边界。
+- 施工状态与未收口清单见
+  [`memory/store.md` §37](../memory/store.md#37-会话生命周期-api-收口2026-12-01施工中)。

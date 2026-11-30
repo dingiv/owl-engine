@@ -575,10 +575,12 @@ impl<D: DeviceClient> Engine<D> {
                 if self.memory.bank.latest_tail_snap() == Some(key) {
                     continue;
                 }
-                self.memory
-                    .drop_snap_asset_for_admit(&mut self.device, key)
-                    .map_err(SubmitError::Engine)?;
-                evicted += 1;
+                // **不在提交同步路径单独 drop 快照**：KV 仍可能复用，
+                // 单独删快照会留下“KV 有、GDN 无”的垃圾。旧布局点保留，
+                // 由后续 `reconcile_idle_session_pairs` / `expire_session`
+                // 按 session 成对过期。
+                let _ = key;
+                continue;
             }
         }
         if reclassified > 0 || reclass_miss > 0 || evicted > 0 {

@@ -3726,3 +3726,67 @@ B 再轮换出去
 cargo test -p owl-store --test store_e2e
   8 passed（含 3 个新并发/轮换门）
 ```
+
+---
+
+## 37. 会话生命周期 API 收口（2026-12-01，施工中）
+
+> 触发：3080 现场 155k 前缀被 259k 旁路会话挤到 80k 锚点，下一轮
+> 75k 重算、50s 超时。定谳不是 image-evict，而是过期/召回路径各自为政。
+
+### 37.1 唯一入口
+
+- **过期**：`Memory::expire_session(session_id, ExpireScope)`。
+  `ExpireScope = Whole | Above { keep_tokens } | ZeroReuse`。
+  `evict_session_pair` / `evict_session_above_anchor` /
+  `evict_queued_session_cache` 收成私有实现。
+- **召回**：`StoreHook::Recall(RecallRequest { session, turn, snap, blocks })`。
+  `execute_begin` 用它替代旧的 `snap_ensure_resident + StoreHook::Load`
+  双入口；`Acquire::Load` 与 `StateAcquire::Resident` 已删除。
+- 两条入口都按 **同一 session** 操作 KV + GDN，不接受裸 `ChainHash` /
+  `SnapKey` 作为跨模块公共生命周期 API。
+
+### 37.2 配对规则
+
+```text
+过期：该 session 的 GDN 快照 → Host，KV 前缀 → Host
+      两边都成功 ⇒ 保留资产，不 drop
+      任一边失败 ⇒ KV + GDN 成对 drop
+召回：先 GDN 快照就位，再 KV 回灌
+      任一腿失败 ⇒ 整个召回失败，不留下半截资产
+```
+
+过期锚点同时取：
+
+```text
+状态账 durable 锚点
+布局 msg_snap 与 tail_snap 中较新者
+```
+
+新增 `Store::latest_reusable_snap_at(session)`；旧
+`persistent_snap_at` 只用于关停刷盘，不再做过期锚点。
+
+### 37.3 当前未收口（明确记账）
+
+1. `crates/engine/src/sched/scheduler.rs` 的 image-delete 旧快照仍是单独
+   `drop_snap_asset_for_admit`。它对应被删图片的旧身份，不是普通
+   session 过期；尚未走统一过期入口。
+2. `evict_session_pair` 内部的 `drop_snap_asset_for_admit` 是
+   **卸载失败后的成对 drop 回退点**，也是目前唯一允许的直接 drop 点；
+   其余可直接 drop 的位置必须能证明资产无效（被新链取代/已无 KV）。
+3. `Transient` 快照仍不可下沉（store 既有事实档：生成段逐出即丢）。
+   如果它是当前会话的 Tail，下一步要在 turn 末提升为 `Durable`，
+   否则它只能在设备上被 drop，无法进入 Host/盘配对过期。
+
+### 37.4 回归门（本轮已跑）
+
+```text
+cargo test -p owl-store latest_reusable_snap_prefers_newer_tail
+cargo test -p owl-engine session_lru_trims_tail_and_keeps_reusable_prefix
+cargo test -p owl-engine pressure_evicts_cold_sessions_whole
+cargo test -p owl-engine idle_anchor_eviction_keeps_snapshot_prefix
+cargo test -p owl-engine keyless_repeat_hits_cached_prefix
+cargo test -p owl-engine state_hook_slot_offload_and_resident_roundtrip
+```
+
+全量 `owl-engine` 套件尚未重跑；待 3080 真机 A/B 后补。

@@ -43,35 +43,30 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 ),
             }
         }
-        // 快照就位(host 侧:store 层账 + 必要时一条 swap 回灌)——
-        // **必须在设备半之前**:两 rank 的快照恢复都要用就位后的槽。
-        let restore_slot = if !b.reset_gdn {
-            match b.restore_key {
-                Some(key) => Some(self.snap_ensure_resident(key).await?),
-                None => None,
-            }
-        } else {
-            None
-        };
-        // **S3-3b:待回灌块**(内容在宿主层)在段边界搬到设备,并把新槽写回块表 ——
-        // 必须在 `write_bt` 之前(否则写进设备的是占位坏槽)。
-        // 搬运/腾槽/账目全在 `StoreHook::Acquire(Load)` 内；这里只交请求。
-        if !b.pending_loads.is_empty() {
-            let pending_loads = std::mem::take(&mut b.pending_loads);
+        // **统一召回入口**：同 session 的 GDN 快照 + KV 待回灌块在同一次
+        // `StoreHook::Recall` 内完成；任一腿失败就整个召回失败，不留下
+        // “KV 已进设备、GDN 没恢复”的半截资产。
+        let (restore_slot, loaded_blocks) = if !b.reset_gdn || !b.pending_loads.is_empty() {
+            let snap = if b.reset_gdn { None } else { b.restore_key };
+            let blocks = std::mem::take(&mut b.pending_loads);
             let turn = self.ingress.active_turn()?.id;
             let outcome = self
-                .store_hook(crate::store_hook::StoreHook::load(
+                .store_hook(crate::store_hook::StoreHook::recall_session(
                     b.session_id,
                     turn,
-                    pending_loads,
+                    snap,
+                    blocks,
                 ))
                 .await?;
+            (outcome.state_slot, outcome.loaded_blocks)
+        } else {
+            (None, 0)
+        };
+        if loaded_blocks > 0 {
             owl_shared::log_debug!(
                 "store",
-                "段边界回灌 {} 块(session={};宿主→设备;一条命令;腾槽 {:?})",
-                outcome.loaded_blocks,
-                b.session_id,
-                outcome.applied
+                "段边界召回 {loaded_blocks} 块(session={};快照槽={restore_slot:?})",
+                b.session_id
             );
         }
         // **leave-gap 旧链尾引用释放**：必须在宿主回灌完成之后 —— 先 drop

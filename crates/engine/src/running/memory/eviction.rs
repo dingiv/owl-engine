@@ -78,6 +78,66 @@ impl Memory {
         Ok(n)
     }
 
+    /// **会话过期的唯一入口**（engine 其它模块只能调这里）。
+    ///
+    /// `scope` 决定保留边界；内部先做 KV+GDN 配对卸载，失败才成对 drop。
+    /// 返回 `(dropped_units, freed_pages)`；`Whole` 的 dropped 记 1 个会话。
+    pub(crate) async fn expire_session<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        ingress: &crate::running::Ingress,
+        session_id: u64,
+        scope: crate::running::ExpireScope,
+    ) -> Result<(usize, usize)> {
+        match scope {
+            crate::running::ExpireScope::Whole => {
+                let free_before = self.bank.slots_free();
+                // Whole = 整个 session：先配对卸载；搬不走才成对 drop。
+                // 不能复用 `evict_session_pair` 的“保留锚点前缀”语义，
+                // 否则 Whole 过期会留下半截会话。
+                match self
+                    .offload_session_assets(device, ingress, session_id)
+                    .await
+                {
+                    Ok(n) if n > 0 => {
+                        return Ok((0, self.bank.slots_free().saturating_sub(free_before)));
+                    }
+                    Ok(_) => {}
+                    Err(e) => owl_shared::log_warn!(
+                        "store",
+                        "整会话配对卸载失败(session={session_id:#x})，回退成对 drop: {e}"
+                    ),
+                }
+                self.drop_session_snapshots(device, session_id).await?;
+                let _ = self
+                    .evict_queued_session_cache(device, ingress, session_id)
+                    .await?;
+                self.close_session(session_id)?;
+                self.sync_pool_account(ingress)?;
+                Ok((1, self.bank.slots_free().saturating_sub(free_before)))
+            }
+            crate::running::ExpireScope::Above { keep_tokens } => {
+                if keep_tokens == 0 {
+                    let free_before = self.bank.slots_free();
+                    self.evict_session_pair(device, ingress, session_id).await?;
+                    return Ok((1, self.bank.slots_free().saturating_sub(free_before)));
+                }
+                self.evict_session_above_anchor(device, ingress, session_id, keep_tokens)
+                    .await
+            }
+            crate::running::ExpireScope::ZeroReuse => {
+                let free_before = self.bank.slots_free();
+                let evicted = self
+                    .evict_queued_session_cache(device, ingress, session_id)
+                    .await?;
+                Ok((
+                    usize::from(evicted),
+                    self.bank.slots_free().saturating_sub(free_before),
+                ))
+            }
+        }
+    }
+
     /// **配对卸载**：先把该会话的 GDN 快照全部搬到 Host，再把 KV 前缀搬到
     /// Host；两边都成功才算“过期前置卸载”完成。
     ///
@@ -151,6 +211,11 @@ impl Memory {
             }
         }
         for key in keys {
+            if self.bank.state_locate(key).is_none() {
+                // 布局键可能已被前一次下沉/替换出账；幂等跳过，不能
+                // 因“已经不在账”把整个 KV 尾回收卡死。
+                continue;
+            }
             self.drop_snap_asset_for_admit(device, key)?;
         }
         Ok(())
@@ -163,6 +228,9 @@ impl Memory {
         session_id: u64,
     ) -> Result<()> {
         for key in self.bank.session_snap_keys(session_id) {
+            if self.bank.state_locate(key).is_none() {
+                continue;
+            }
             self.drop_snap_asset_for_admit(device, key)?;
         }
         Ok(())
@@ -225,7 +293,7 @@ impl Memory {
     /// 4. 落账并返回 `(实丢块数, 腾出设备页数)`。
     ///
     /// `at == 0` 或没有持久快照 = 调用方走整对淘汰。
-    pub(crate) async fn evict_session_above_anchor<D: owl_iface::contract::DeviceClient>(
+    async fn evict_session_above_anchor<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
@@ -239,7 +307,10 @@ impl Memory {
         // 搬到 host/disk；只要搬动成功，链和 GDN 快照都保留，绝不在这里
         // 直接 truncate。只有 host/disk 都无路可走时才回退旧 drop 路径。
         let free_before_offload = self.bank.slots_free();
-        match self.offload_session_assets(device, ingress, session_id).await {
+        match self
+            .offload_session_assets(device, ingress, session_id)
+            .await
+        {
             Ok(n) if n > 0 => {
                 let freed = self.bank.slots_free().saturating_sub(free_before_offload);
                 owl_shared::log_info!(
@@ -265,7 +336,8 @@ impl Memory {
             });
         }
         let free_before = self.bank.slots_free();
-        self.drop_session_snapshots_after(device, session_id, at).await?;
+        self.drop_session_snapshots_after(device, session_id, at)
+            .await?;
         let tail = self.session_tail_hash(device, session_id);
         let kv_tokens = tail
             .map(|t| self.bank.chain_blocks(t).len() * page)
@@ -297,7 +369,7 @@ impl Memory {
     /// 只在该会话没有活跃 turn 时调用；调用方必须确认新 prompt 与旧会话的
     /// 公共前缀不足一页（`cached_tokens` 是提交时估值，可能为 0 但实际仍有
     /// 8k 盘上前缀；按 token 公共前缀复核，避免误丢可复用面）。
-    pub(crate) async fn evict_queued_session_cache<D: owl_iface::contract::DeviceClient>(
+    async fn evict_queued_session_cache<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
@@ -313,7 +385,10 @@ impl Memory {
         }
         // 零复用只是“对本次 prompt 不复用”，不代表资产该丢；先尝试配对
         // 下沉。成功则两边都留在 Host，失败才进入成对清理。
-        match self.offload_session_assets(device, ingress, session_id).await {
+        match self
+            .offload_session_assets(device, ingress, session_id)
+            .await
+        {
             Ok(n) if n > 0 => return Ok(false),
             Ok(_) => {}
             Err(e) => {
@@ -351,7 +426,7 @@ impl Memory {
     /// 快照单独存在、KV 全死同理。快照空间不足时优先整对丢掉冷会话，
     /// 一次腾出设备槽 + 快照槽 + 宿主/盘字节，而不是只逐快照把别人的 KV
     /// 变成垃圾。
-    pub(crate) async fn evict_session_pair<D: owl_iface::contract::DeviceClient>(
+    async fn evict_session_pair<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
@@ -367,7 +442,10 @@ impl Memory {
         }
         let keys = self.bank.session_snap_keys(session_id);
         // **配对卸载优先**：KV + GDN 都能搬才保留；不能搬就一起 drop。
-        match self.offload_session_assets(device, ingress, session_id).await {
+        match self
+            .offload_session_assets(device, ingress, session_id)
+            .await
+        {
             Ok(n) if n > 0 => {
                 owl_shared::log_info!(
                     "store",
@@ -408,8 +486,12 @@ impl Memory {
             }
         }
         self.drop_session_snapshots(device, session_id).await?;
-        // KV 侧整条清空（同会话账保留，下一次冷启/内容命中重建）。
-        let _ = self.evict_queued_session_cache(device, ingress, session_id).await?;
+        // KV 侧整条清空；整会话过期必须连会话账一起关，不能留下
+        // tokens=0 的壳（后续 LRU 会反复选中它，且快照归属会漂）。
+        let _ = self
+            .evict_queued_session_cache(device, ingress, session_id)
+            .await?;
+        self.close_session(session_id)?;
         self.sync_pool_account(ingress)?;
         if !keys.is_empty() {
             owl_shared::log_info!(
@@ -496,6 +578,9 @@ impl Memory {
                                 "idle 配对卸载失败(session={sid:#x})，回退 Tail drop: {e}"
                             ),
                         }
+                        // KV 尾与 GDN 快照必须同步裁：先丢 at 之后的快照，
+                        // 再截 KV；不能只截 KV 留快照垃圾。
+                        self.drop_session_snapshots_after(device, sid, at).await?;
                         self.bank.truncate_session_tail(sid, at, page, tail)?;
                     } else if kv_tokens == 0 && !keys.is_empty() {
                         // 有 tokens 但链尾取不到（位置洞/链重建中）≠ 空会话；
@@ -589,7 +674,9 @@ impl Memory {
                 }
             }
         }
-        let (n, pages) = self.evict_cold_sessions(device, ingress, want_free, protect_session).await;
+        let (n, pages) = self
+            .evict_cold_sessions(device, ingress, want_free, protect_session)
+            .await;
         if n == 0 {
             return Ok(false);
         }
@@ -671,15 +758,24 @@ impl Memory {
                     .session_opt(victim)
                     .map(|s| s.tokens.len())
                     .unwrap_or(0);
-                let res = if at == 0 || at >= current_len {
-                    // 锚点在链尾/无前缀可留 ⇒ 成对 drop（先 offload 的尝试
-                    // 已在上面做过）。
-                    self.evict_session_pair(device, ingress, victim).await
+                // 卸载失败时必须真的还设备页：锚点若在链尾，就以本次
+                // 缺口反推 keep_tokens（而不是拿“锚点在尾”当不腾页的
+                // 借口）。卸载成功时前面已经 return，不会走到这里。
+                let page = device.dev.pool.geom.page.max(1);
+                let need = want_free.saturating_sub(self.bank.slots_free());
+                let current_blocks = current_len / page;
+                let keep_blocks = current_blocks.saturating_sub(need);
+                let keep_tokens = keep_blocks.saturating_mul(page);
+                let at = at.min(keep_tokens);
+                let scope = if at == 0 {
+                    crate::running::ExpireScope::Whole
                 } else {
-                    self.evict_session_above_anchor(device, ingress, victim, at)
-                        .await
-                        .map(|_| ())
+                    crate::running::ExpireScope::Above { keep_tokens: at }
                 };
+                let res = self
+                    .expire_session(device, ingress, victim, scope)
+                    .await
+                    .map(|_| ());
                 if let Err(e) = res {
                     owl_shared::log_warn!(
                         "store",
@@ -727,7 +823,16 @@ impl Memory {
                     evicted += 1;
                     continue;
                 }
-                match self.evict_queued_session_cache(device, ingress, victim).await {
+                match self
+                    .expire_session(
+                        device,
+                        ingress,
+                        victim,
+                        crate::running::ExpireScope::ZeroReuse,
+                    )
+                    .await
+                    .map(|(evicted, _)| evicted > 0)
+                {
                     Ok(true) => {
                         evicted += 1;
                         owl_shared::log_warn!(
@@ -757,7 +862,16 @@ impl Memory {
                     if !self.bank.session_snap_keys(victim).is_empty() {
                         continue;
                     }
-                    match self.evict_queued_session_cache(device, ingress, victim).await {
+                    match self
+                        .expire_session(
+                            device,
+                            ingress,
+                            victim,
+                            crate::running::ExpireScope::ZeroReuse,
+                        )
+                        .await
+                        .map(|(evicted, _)| evicted > 0)
+                    {
                         Ok(true) => {
                             evicted += 1;
                             owl_shared::log_warn!(
@@ -789,7 +903,16 @@ impl Memory {
                 // 旧 149K 会话仍占设备块，但尾块 refs>1/在宿主 ⇒ 常规尾删
                 // 0 页。它没有持久快照可复用，压力下按“零复用旧前缀”整链
                 // reset+prune；不碰 active/queued（busy 已排除）。
-                match self.evict_queued_session_cache(device, ingress, victim).await {
+                match self
+                    .expire_session(
+                        device,
+                        ingress,
+                        victim,
+                        crate::running::ExpireScope::ZeroReuse,
+                    )
+                    .await
+                    .map(|(evicted, _)| evicted > 0)
+                {
                     Ok(true) => {
                         evicted += 1;
                         owl_shared::log_warn!(
@@ -848,7 +971,10 @@ impl Memory {
             } else {
                 let keep_blocks = span - dropped;
                 let keep_tokens = keep_blocks.saturating_mul(page);
-                if let Err(e) = self.drop_session_snapshots_after(device, victim, keep_tokens).await {
+                if let Err(e) = self
+                    .drop_session_snapshots_after(device, victim, keep_tokens)
+                    .await
+                {
                     owl_shared::log_warn!(
                         "session",
                         "压力缓解:会话 {victim:#x} 尾删后清超界快照失败（继续）：{e}"

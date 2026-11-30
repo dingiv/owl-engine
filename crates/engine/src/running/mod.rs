@@ -264,6 +264,17 @@ pub struct ImgEvictTrace {
 /// 方法随手读 —— 但它们**没有写入者**(`cfg`/`tok`/`probes` 在运行期零赋值)。
 /// 收成只读结构后,"谁能改运行态"的边界在类型上就看得见:
 /// 要 `&mut` 的只有 turns / bank / sel / hk / dev / peer。
+/// **会话生命周期过期的唯一作用域**（2026-12-01 API 收敛）。
+///
+/// `Whole` = 整个 session；`Above` = 保留 [0, keep_tokens) 的 KV+快照锚点，
+/// 之后成对过期；`ZeroReuse` = 同 session 的新 prompt 零复用，只回收旧前缀。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpireScope {
+    Whole,
+    Above { keep_tokens: usize },
+    ZeroReuse,
+}
+
 pub(crate) struct BootCtx {
     pub(crate) cfg: EngineConfig,
     pub(crate) tok: Tokenizer,
