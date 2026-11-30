@@ -498,7 +498,7 @@ async fn pressure_evicts_cold_sessions_whole() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, total);
+            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0);
     assert_eq!(n, 3, "空闲会话应逐个被淘汰（最冷优先）");
     assert!(
         running.memory.bank.sessions_is_empty(),
@@ -553,7 +553,7 @@ async fn pressure_does_not_close_nonempty_session_without_tail() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, total);
+            .evict_cold_sessions(&mut running.device, &running.ingress, total, 0);
     assert_eq!((n, pages), (0, 0), "无设备尾可腾,不得假报淘汰");
     assert!(
         running.memory.bank.session_opt(sid).is_some(),
@@ -615,7 +615,7 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, free + 2);
+            .evict_cold_sessions(&mut running.device, &running.ingress, free + 2, 0);
     assert_eq!(n, 1, "应只动一个 LRU 会话");
     assert!(pages >= 2, "应至少腾出 2 页，实际 {pages}");
     assert!(
@@ -763,6 +763,7 @@ async fn admission_cold_eviction_targets_full_budget_not_floor() {
             owl_store::TurnFloor::Pages(1),
             0,
             total,
+            0,
         )
         .await
         .expect("cold eviction");
@@ -819,7 +820,7 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
     let (n, pages) =
         running
             .memory
-            .evict_cold_sessions(&mut running.device, &running.ingress, free + 1);
+            .evict_cold_sessions(&mut running.device, &running.ingress, free + 1, 0);
     assert!(n >= 1, "应触发锚点回收");
     assert!(pages >= 1, "应腾出锚点之后的设备尾（free {free}）");
     assert!(

@@ -2580,6 +2580,11 @@ impl<D: DeviceClient> Engine<D> {
         // 可能被 idle 会话的 `session_held` 挡住。单请求只要在窗口内，就先
         // 淘汰最冷空闲会话，再按同一组参数重 plan；不允许在“池装得下”时返回 429。
         if !plan.is_admit() {
+            let protect_session = self
+                .ingress
+                .queued_turn(turn)
+                .map(|t| t.session_id)
+                .unwrap_or(0);
             let evicted = self
                 .memory
                 .evict_cold_sessions_for_admission(
@@ -2588,6 +2593,7 @@ impl<D: DeviceClient> Engine<D> {
                     floor,
                     ctx_tokens,
                     reserved_slots,
+                    protect_session,
                 )
                 .await?;
             if evicted {

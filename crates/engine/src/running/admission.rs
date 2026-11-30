@@ -132,7 +132,11 @@ impl<D: DeviceClient> Engine<D> {
         // host 固定税 ~137ms 是 TTFT 大头。去掉后 append 只切 960+24 两块。
         // 删除识别/leave-gap 仍走 `img_spans`；10 轮滑窗连续删图 cache 98.7%+，
         // 页边界快照已足够（删除时回退前一页快照，代价 <1 个 chunk）。
-        let evict_snaps: Vec<usize> = Vec::new();
+        // 2026-11-30：3 图滑窗的“删 3 补 3”需要**图前最后一个幸存页**的
+        // GDN 锚点；只有 prompt/page 边界快照时，删 3 会因为没有恢复点退回
+        // fresh。这里恢复每张可删图起点的 hard-snap（只影响带标记图）。
+        let evict_snaps =
+            crate::img_evict::evict_snap_points(&img_spans, prompt_ids.len(), self.device.page1());
         // 准入地板(S3b §23.5 / A7-bis 接线 2026-10-19):
         //
         // 非 Strict 地板 = "允许选择层按需物化" ⇒ **必须有执行面**才收:
@@ -312,6 +316,64 @@ impl<D: DeviceClient> Engine<D> {
                 .any(|a| a.session_id == id)
                 || self.ingress.queued_has_session(id)
         });
+        // **删除/位置洞轮的会话自身驻留下界**（2026-11-30）：
+        // `store_cached` 在 `deletion.is_some() || positions_gap` 时被跳过，
+        // 而 `deletion_cached` 只覆盖“识别到删除”的形态。GUI agent 的
+        // 2/3 图滑窗如果检测没命中，admission 会按全量 ctx 预留，随后把
+        // **唯一 idle 会话**当 LRU 腾位对象 —— 正好丢掉待复用的前缀。
+        // 这里从会话自己的 `block_hashes + carrier` 取一段连续驻留下界；
+        // 它不替代真正的 leave-gap 判定，只保证 admission 不低报。
+        let session_local_cached = if !session_busy
+            && self.boot.cfg.knobs.prefix_cache
+            && self.device.paged()
+            && session_prefix > 0
+            && (positions_gap || deletion.is_some())
+        {
+            match session {
+                Some(sid) => {
+                    let tags = crate::img_evict::block_tags_pos(
+                        prompt_ids.len(),
+                        page,
+                        &img_spans,
+                        &positions,
+                    );
+                    let session_tags = self
+                        .memory
+                        .session_opt(sid)
+                        .map(|s| {
+                            crate::img_evict::block_tags_pos(
+                                s.tokens.len(),
+                                page,
+                                &s.img_spans,
+                                &s.positions,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let local = self.memory.bank.session_prefix_hit(
+                        sid,
+                        &prompt_ids,
+                        &tags,
+                        &session_tags,
+                        &positions,
+                        positions_gap,
+                        page,
+                        0,
+                    )?;
+                    // 命中块还要过 `reuse_face` 的“边界有快照”裁剪；
+                    // 只报 matched_blocks 会把“无恢复点”的轮次高估。
+                    let (m, _dev) = self.memory.bank.reuse_face(
+                        &local.hit,
+                        &local.recall,
+                        prompt_ids.len(),
+                        page,
+                    );
+                    m.saturating_mul(page).min(session_prefix)
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
         let cached_hit = if session_busy {
             // 保守初值：准入前 `sched::refresh_queued_cached_hit` 会按共享
             // 前缀树重算（在飞 prefill 已发布时，同前缀请求不再按全量预留）。
@@ -320,6 +382,7 @@ impl<D: DeviceClient> Engine<D> {
             cached_hit
                 .max(store_cached)
                 .max(deletion_cached)
+                .max(session_local_cached)
                 .min(prompt_ids.len())
         };
         // 预算(会话感知):base = max(prompt, cached,命中增量段时前缀仍占槽)
