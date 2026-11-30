@@ -177,6 +177,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ✅ [`devlog/perf/pth8-feasibility-2026-11-30.md`](devlog/perf/pth8-feasibility-2026-11-30.md) — PTH8 资源复核：pth4 137 regs/384 threads/92.5KB；R=8 探针 166 regs/STACK 8B，但 SMEM 114.9KB > 3090 Ti 99KB/block opt-in，**现方案 NO-GO**；需 TILE=32 或单 K/V 缓冲重做（2026-11-30）
 - ✅ [`devlog/perf/gguf-kvmem-optimization-2026-11-30.md`](devlog/perf/gguf-kvmem-optimization-2026-11-30.md) — GGUF × KVMem 专项：128k 隔轮重算 P0 修复、J=8 小 m MMQ2 复位（decode +4~5%）、IQ4 长上下文 FP8 AL 红利（113k decode 61→85 t/s）、短后缀 attention 与 Phase 0–4 路线（2026-11-30）
 - ⬜ [`devlog/perf/dflash-optimization-handoff.md`](devlog/perf/dflash-optimization-handoff.md) — DFlash2 优化交接：lookup / W8A16 TC / 质量门 / NInfer K=1..15 (2026-10-23)
+- 🟡 [`devlog/perf/tp-select-asymmetry-立案-2026-12-01.md`](devlog/perf/tp-select-asymmetry-立案-2026-12-01.md) — TP select 非对称：P0 拆账证实 2.9ms 是 peer propose 图完成等待（D2H 仅 0.15ms，P3 无效）；P1 select slab 64→4MiB/图，rank 差 127.985→7.985MiB；propose 图 nsys 定谳：span 2.879ms/kernel 2.844ms；lm_head W8A16 双缓冲 cp.async 0.941→0.928ms（−1.4%，仍 ~90% HBM 屋顶）（2026-12-01）
 
 ## J. Developer guide (how to change things)
 

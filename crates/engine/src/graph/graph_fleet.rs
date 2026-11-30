@@ -2401,6 +2401,21 @@ impl<D: DeviceClient> GraphFleet<D> {
             return Ok(None);
         };
         let d2s = Arc::clone(&d2);
+        // P1（2026-12-01）：select 图不再吃 `capture_slab_mb=0` 的 64MiB 兜底档。
+        // 实测 warmup 峰值 ~0.1MiB，两张图（max_concurrency=2）却钉住 128MiB，
+        // 是 rank0/rank1 的真实容量差。
+        //
+        // 口径：
+        // - 显式 `capture_slab_mb > 0` = 运维固定档，原样尊重；
+        // - `capture_slab_mb = 0`（full.toml 缺省）= 全局 64MiB 兜底档，但 select
+        //   单独降到 **4MiB/图**（仍为实测峰值的 ~40×；全局动态定尺的 4MiB floor
+        //   会经 2×+2MiB 放大成 10MiB/图，达不到 ≤4MiB 目标）；
+        // - 未设（None）= 走动态定尺，保留给未来无固定档的实验。
+        let select_slab_mb = match knobs.cuda.capture_slab_mb {
+            Some(mb) if mb > 0 => Some(mb),
+            Some(_) => Some(4),
+            None => None,
+        };
         let (sg, sout) = GraphPlan::plan(
             sface,
             env,
@@ -2428,8 +2443,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     },
                 ],
                 capture: !knobs.no_graph,
-                slab_fixed: fixed_slab_mb(knobs).is_some(),
-                slab_mb: fixed_slab_mb(knobs),
+                slab_fixed: select_slab_mb.is_some(),
+                slab_mb: select_slab_mb,
                 debug_probe: knobs.probes.debug,
                 reclaim_capture: true,
                 warmup: true,

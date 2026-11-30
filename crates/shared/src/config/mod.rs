@@ -1965,7 +1965,9 @@ pub struct CudaCfg {
     pub gpu_prof: bool,
     pub free_legacy: bool,
     pub graph_flags: GraphInstantiateFlags,
-    /// 捕获 slab 固定档 MiB(None = warmup 计量定量)
+    /// 捕获 slab 固定档 MiB(None = warmup 计量定量)。
+    /// `Some(0)` = 全局 64MiB 兜底档；**DFlash2 select 图例外**（4MiB/图，
+    /// 见 `plan_dflash_select`；2026-12-01 P1）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_slab_mb: Option<usize>,
     /// **发射账容量**(0 = 关;>0 ⇒ server 记最近 N 条命令,含流/核名/块地址)。
