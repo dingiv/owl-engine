@@ -1635,6 +1635,32 @@ impl FiPlanMode {
     }
 }
 
+/// **GDN chunked 六核的中间量精度**（2026-11-30 用户裁决：可配置，不再硬编码）。
+///
+/// - `bf16`：历史生产档（FLA fork 原始配方；7 位尾数，长递推下 rec 态误差较大）
+/// - `f16` ：高精度档（10 位尾数；32k/64k/128k 质量门与速度均优于 bf16）
+///
+/// 六核 `shared` 实测两档一致 ⇒ 运行期只换 cubin 与 scratch dtype，不改几何。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GdnPrecision {
+    #[default]
+    Bf16,
+    F16,
+}
+
+impl GdnPrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+        }
+    }
+    pub fn is_f16(self) -> bool {
+        matches!(self, Self::F16)
+    }
+}
+
 /// 解释器分派面(models EnvProvider 组装源;**正语义** —— true = 开,
 /// env 面的 NO_FUSE 反开关是兼容遗留,不入 toml)
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1710,6 +1736,9 @@ pub struct KernelCfg {
     /// FlashInfer prefill 面
     pub gdn_chunked: bool,
     pub gdn_scalar: bool,
+    /// GDN chunked 六核中间量精度（bf16 历史档 / f16 高精度档）
+    #[serde(default)]
+    pub gdn_precision: GdnPrecision,
     /// GDN decode 融合 D1(缺省真)
     pub gdn_fused_decode: bool,
     /// D1-v2(缺省真;2026-10-04 三重验证后翻)
@@ -2193,6 +2222,7 @@ impl Default for KernelCfg {
             // 形状/T 门不满足时层内自动回落 varlen,无行为风险)
             gdn_chunked: true,
             gdn_scalar: false,
+            gdn_precision: GdnPrecision::Bf16,
             gdn_fused_decode: true,
             gdn_fused_decode_v2: true,
             // GGUF 预填臂:缺省全开(生产行为;关掉 = 回退下一臂)

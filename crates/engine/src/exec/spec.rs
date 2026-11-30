@@ -1151,16 +1151,24 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                     // 尾 token = 本轮已提交、尚未进 `act.out` 的那几枚
                     let tail = &toks[..b - 1 - pos];
                     let t_b = std::time::Instant::now();
-                    self.capture_gdn_snap_tail(
-                        sid,
-                        b,
-                        tail,
-                        owl_store::SnapDurability::Transient,
-                        true,
-                        true,
-                        owl_store::SnapRole::History,
-                    )
-                    .await?;
+                    // prompt 后的第一张页边界留作下一轮 follow-up 的复用点；
+                    // 其余 spec 生成段边界仍是 Transient/History。
+                    let prompt_len = self.turns.active()?.prompt_ids.len();
+                    let page = self.dev.pool.geom.page;
+                    let first = crate::exec::phases::first_generation_boundary(b, prompt_len, page);
+                    let (durability, role) = if first {
+                        (
+                            owl_store::SnapDurability::Durable,
+                            owl_store::SnapRole::Tail,
+                        )
+                    } else {
+                        (
+                            owl_store::SnapDurability::Transient,
+                            owl_store::SnapRole::History,
+                        )
+                    };
+                    self.capture_gdn_snap_tail(sid, b, tail, durability, true, true, role)
+                        .await?;
                     mrec("spec.bnd.snap", t_b.elapsed());
                 }
                 if folded_to < pos + m + 1 {
@@ -4185,7 +4193,19 @@ impl<D: DeviceClient> crate::running::RunningEngine<D> {
                 self.displace_snap_for_admit(victim).await?;
             }
         }
-        let slot = self.snap_ensure_slot(key).await?;
+        let slot = match self
+            .store_state_slot(key, &[], role == owl_store::SnapRole::Tail)
+            .await?
+        {
+            Some(slot) => slot,
+            None => {
+                owl_shared::log_debug!(
+                    "snap",
+                    "快照槽满:跳过 {role:?} 捕获 key={key:?}（保住当前 Tail）"
+                );
+                return Ok(false);
+            }
+        };
         // 两 rank 各拍各自的池(镜像分配 ⇒ slot 号同构);
         // store 的 state 账是 **host 单份** ⇒ 身份只登记一次(内容相同)。
         {

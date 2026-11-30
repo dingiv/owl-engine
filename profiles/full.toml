@@ -253,6 +253,8 @@ prefill_shadow = false
 int8_verify_pack4 = true
 gdn_chunked = true
 gdn_scalar = false
+# GDN chunked 中间量精度：bf16（历史）/ f16（高精度，质量+速度实测更优）
+gdn_precision = "bf16"
 gdn_fused_decode = true
 gdn_fused_decode_v2 = true
 # GGUF 小 n 走 MMVQ 的 L2 上限（MiB；0 = 关）

@@ -119,6 +119,10 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="cubin 输出目录")
     ap.add_argument("--device", default="none",
                     help="`none`(缺省)= 零 GPU(target 桩);`cuda:N` = 真实设备取 target")
+    ap.add_argument("--precision", choices=["bf16", "f16"], default="bf16",
+                    help="中间量精度:bf16(生产基线) / f16(高精度实验)")
+    ap.add_argument("--allow-shared-drift", action="store_true",
+                    help="实验:shared 与配置表不符时只警告不退出")
     ap.add_argument("--target-arch", default=os.environ.get("GDN_TRITON_ARCH", "86"),
                     help=("`--device none` 下 target 桩的 SM 数字形(如 86 / 120);"
                           "缺省读 `GDN_TRITON_ARCH`,再缺省 86。build.rs 按选中的 `arch-smXX` feature 显式传"))
@@ -209,12 +213,12 @@ def main() -> int:
             wy_fast,
         )
 
-    def z_factory(torch, T, NK, NV, KD, VD, BT):
+    def z_factory(torch, T, NK, NV, KD, VD, BT, default_dtype="bf16"):
         DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16,
                   "fp32": torch.float32, "i64": torch.int64}
 
-        def z(*shape, dtype="bf16"):
-            return torch.zeros(*shape, dtype=DTYPES[dtype])
+        def z(*shape, dtype=None):
+            return torch.zeros(*shape, dtype=DTYPES[dtype or default_dtype])
 
         return z
 
@@ -236,7 +240,8 @@ def main() -> int:
 
     def emit(tag: str, sh: dict) -> int:
         NK, NV, KD, VD, T, BT = sh["NK"], sh["NV"], sh["KD"], sh["VD"], sh["T"], sh["BT"]
-        z = z_factory(torch, T, NK, NV, KD, VD, BT)
+        mid_dtype = "fp16" if args.precision == "f16" else "bf16"
+        z = z_factory(torch, T, NK, NV, KD, VD, BT, mid_dtype)
         # dtype 配方 = 引擎实参(family/gdn_chunked.rs + server 的 cast-in 链):
         #   handler 先 owl_cast_f16_bf16 把 f16 输入转 **bf16**,再喂 Triton 核
         #   ⇒ 激活域 = bf16;g / g_cum / A / state(h0,ht) = f32
@@ -276,8 +281,9 @@ def main() -> int:
 
         def call_merge(proxy, original):
             _install(solve_tril, "merge_16x16_to_64x64_inverse_kernel", original, proxy)
+            out_dt = torch.float16 if args.precision == "f16" else torch.bfloat16
             return solve_tril.solve_tril(A=S["A32"], cu_seqlens=S["cu"],
-                                         chunk_indices=S["ci"], output_dtype=torch.bfloat16)
+                                         chunk_indices=S["ci"], output_dtype=out_dt)
 
         def call_wu(proxy, original):
             _install(wy_fast, "recompute_w_u_fwd_kernel", original, proxy)
@@ -323,7 +329,7 @@ def main() -> int:
             if shared != want:
                 # 主形状沿用旧语义;`extra_shapes`(tag 非空)一律严格 ——
                 # 运行期 `set_shared_limit` 用的是主形状常量,smem 变大会越界。
-                if tag or str(_sm) in cfg.get("shared_by_arch", {}):
+                if not args.allow_shared_drift and (tag or str(_sm) in cfg.get("shared_by_arch", {})):
                     print(f"[aot] ❌ {asset}: 编译产物 shared={shared} ≠ sm_{_sm} 表值 {want}"
                           f"(配置 {kw} w{w} s{st})—— 源/配置漂移,拒用", file=sys.stderr)
                     return 1

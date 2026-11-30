@@ -2047,6 +2047,14 @@ impl<D: DeviceClient> RunningEngine<D> {
                 if self.bank.state_locate(key).is_none() {
                     continue;
                 }
+                // **单并发:submit 不提前 drop 旧 Tail**（2026-11-30）。
+                // `tail_keep=1` 下新布局会把旧 Tail 挤成 History/挤出集合，
+                // 但下一轮 `reuse_face` 正要复用它；提前 drop 会造成
+                // cached 32960 → 30720 的隔轮重算。旧 Tail 留给新 Tail
+                // 捕获时的“Tail 优先”路径自然取代。
+                if self.bank.latest_tail_snap() == Some(key) {
+                    continue;
+                }
                 self.drop_snap_asset_for_admit(key)
                     .map_err(SubmitError::Engine)?;
                 evicted += 1;
@@ -2499,7 +2507,10 @@ impl<D: DeviceClient> RunningEngine<D> {
             Acquire::State(StateAcquire::Resident { key }) => self.store_state_resident(key).await,
             Acquire::State(StateAcquire::Slot { key }) => {
                 // capture 路径：快照按统一优先级入队，不按活跃会话点名保护。
-                let slot = self.store_state_slot(key, &[]).await?;
+                let slot = self
+                    .store_state_slot(key, &[], false)
+                    .await?
+                    .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 Ok(StoreOutcome {
                     state_slot: Some(slot),
                     ..StoreOutcome::default()
@@ -2521,7 +2532,10 @@ impl<D: DeviceClient> RunningEngine<D> {
                 slot
             }
             Some(owl_store::Tier::Host) => {
-                let slot = self.store_state_slot(key, &[key]).await?;
+                let slot = self
+                    .store_state_slot(key, &[key], true)
+                    .await?
+                    .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.snap_onload(key, slot).await?;
                 slot
             }
@@ -2529,7 +2543,10 @@ impl<D: DeviceClient> RunningEngine<D> {
                 // **S6**:盘 → 宿主 → 设备(两跳);读回后层账回 Host,再走 Host 分支
                 let rel = &mut self.bank;
                 crate::mem::disk_runtime::fill_snap(rel, key).await?;
-                let slot = self.store_state_slot(key, &[key]).await?;
+                let slot = self
+                    .store_state_slot(key, &[key], true)
+                    .await?
+                    .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.snap_onload(key, slot).await?;
                 slot
             }
@@ -2548,11 +2565,18 @@ impl<D: DeviceClient> RunningEngine<D> {
     /// 为什么要循环：设备快照不能直连磁盘（层级律要求 GPU → Host → Disk）。
     /// 宿主满时第一张票可能只把**宿主里的冷快照**挪到盘（腾宿主位），
     /// 设备槽要下一拍才空出来；因此最多重试 3 次（搬盘 → 设备下沉 → 取槽）。
-    async fn store_state_slot(
+    ///
+    /// `allow_supersede`：
+    /// - `true`（Tail capture / restore）：新 Tail 是下一轮复用的唯一锚点，
+    ///   除本次正在载入的 key 外，允许回收旧 Tail / 消息锚点；restore 必须拿到槽；
+    /// - `false`（History checkpoint）：抢不到槽返回 `None`，由 capture 侧 skip，
+    ///   不许顶掉当前 Tail，也不 500。
+    pub(crate) async fn store_state_slot(
         &mut self,
         key: owl_store::SnapKey,
         extra_snaps: &[owl_store::SnapKey],
-    ) -> Result<u32> {
+        allow_supersede: bool,
+    ) -> Result<Option<u32>> {
         use crate::state::SnapSlotPick;
         // **Snap 票**：快照设备槽也进同一本 ReservationLedger（turn 生命周期）。
         // 无活跃 turn（测试/纯 store 路径）⇒ 不发；正常 capture/restore 都有 turn。
@@ -2582,13 +2606,33 @@ impl<D: DeviceClient> RunningEngine<D> {
                 ModelError::Msg("GDN 快照池为空(snap_device_slots = 0):调用方应跳过 capture".into())
             })?;
             match pick {
-                SnapSlotPick::Hit(slot) | SnapSlotPick::Free(slot) => return Ok(slot),
+                SnapSlotPick::Hit(slot) | SnapSlotPick::Free(slot) => return Ok(Some(slot)),
                 SnapSlotPick::Victim(slot, victim) => {
                     // 池内 LRU 兜底可能越过 store 序；保护面是最后一道闸。
                     if protect.contains(&victim) {
-                        return Err(ModelError::Msg(format!(
-                            "快照槽选择把受保护的 {victim:?} 当 victim（池序回退越过保护面）"
-                        )));
+                        // **单并发 / 一槽语义**（2026-11-30）：新 Tail 是下一轮
+                        // follow-up 的唯一复用点；Tail capture / restore 允许
+                        // 回收旧 Tail / 消息锚点（先保内容下沉，失败才丢）。
+                        // History 检查点不走这条：抢不到槽就 skip，不顶掉 Tail。
+                        let superseded = allow_supersede
+                            && victim != key
+                            && !extra_snaps.contains(&victim);
+                        if superseded {
+                            owl_shared::log_warn!(
+                                "store",
+                                "快照槽满:Tail 捕获回收保护面 {victim:?}（{key:?}）"
+                            );
+                            self.displace_snap_for_admit(victim).await?;
+                            self.reconcile_idle_session_pairs()?;
+                            continue;
+                        }
+                        // 非 Tail 捕获（prefill 的 History 检查点）抢不到槽：
+                        // **放弃本次检查点**，保住当前 Tail；不要 500。
+                        owl_shared::log_debug!(
+                            "store",
+                            "快照槽满:跳过非 Tail 捕获 {key:?}（保护面 {victim:?}）"
+                        );
+                        return Ok(None);
                     }
                     // **P0-2**:不再走“只搬 host、失败就 drop”的旁路；
                     // 用状态腿的同一张票（snap_bytes = 一条快照），
@@ -2634,7 +2678,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                             pr.pool.snap_clear_slot(slot);
                         }
                         self.reconcile_idle_session_pairs()?;
-                        return Ok(slot);
+                        return Ok(Some(slot));
                     }
                     if snap_bytes > 0 {
                         let t_off = std::time::Instant::now();
@@ -2681,9 +2725,7 @@ impl<D: DeviceClient> RunningEngine<D> {
                 }
             }
         }
-        Err(ModelError::Msg(
-            "快照槽选择重试 3 次仍无空位（store 票未兑现；检查 host/disk 预算与快照账）".into(),
-        ))
+        Ok(None)
     }
 
     /// **前缀命中回灌**（原 H4 双旁路）：槽不足先问 store，再一条命令搬 N 块，

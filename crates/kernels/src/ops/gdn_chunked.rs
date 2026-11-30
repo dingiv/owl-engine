@@ -42,6 +42,8 @@ impl KernelSpec for GdnChunkedDeltaRuleFwd {
         Param::s("scale_bits", ScalarTy::F32Bits),
         // 块数 nt = ceil(t_real / BT)(P-6b;网格与 scratch 定尺都吃它)
         Param::sz("nt"),
+        // 中间量精度:0=bf16 / 1=f16（handler 选 cubin + scratch dtype）
+        Param::sz("gdn_precision"),
     ];
     const POOL: &'static [crate::spec::PoolAccess] = &[crate::spec::PoolAccess::rw(
         crate::spec::pools::GDN_STATE,
@@ -139,7 +141,7 @@ mod tests {
     fn chunked_slot_order_matches_legacy_sig() {
         assert_eq!(
             meta_of::<GdnChunkedDeltaRuleFwd>().args_str(),
-            "T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz"
+            "T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz"
         );
     }
 

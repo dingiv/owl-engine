@@ -485,6 +485,8 @@ pub struct GdnEnv {
     /// 数学,状态装载 16B/lane 合并;实测靶 ≤10µs vs v1 28.4µs。opt-in
     /// 验证后翻默认)
     pub fused_decode_v2: bool,
+    /// chunked 六核中间量精度（bf16/f16；配置真源 `[kernel] gdn_precision`）
+    pub precision: owl_shared::config::GdnPrecision,
 }
 
 /// 解释器求值阶段(性能面定相;docs/arch/perf-framework.md §四)。
@@ -625,6 +627,7 @@ impl EnvProvider {
                 scalar: d.gdn_scalar,
                 fused_decode: d.gdn_fused_decode,
                 fused_decode_v2: d.gdn_fused_decode_v2,
+                precision: d.gdn_precision,
             },
             kv: KvEnv {
                 quant: match cfg.store.kv.kv_dtype {

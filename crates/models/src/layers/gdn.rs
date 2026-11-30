@@ -56,6 +56,7 @@ pub(crate) fn chunked_delta(
     // 序列表(cu|coff|idx;P-6b —— **引擎按 t_real 写**的持久槽)+ 块数 nt
     tables: &TensorOps,
     nt: usize,
+    precision: owl_shared::config::GdnPrecision,
     slot: usize,
     tokens: usize,
     nv: usize,
@@ -77,6 +78,7 @@ pub(crate) fn chunked_delta(
         .arg_usize(kd)
         .arg_bits(scale_bits(kd))
         .arg_usize(nt)
+        .arg_usize(precision as usize)
         .with_shape(Dtype::F16, vec![tokens, nv, kd])
 }
 
@@ -1071,6 +1073,7 @@ impl GatedDeltaNet {
                 &gdn.rec,
                 tbl.table,
                 tbl.nt,
+                ctx.env.gdn.precision,
                 slot_host,
                 tokens,
                 self.nv,

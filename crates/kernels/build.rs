@@ -806,45 +806,53 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     all_files("triton", &mut deps);
     deps.sort();
 
-    let dir = out_dir.join("gdn");
-    std::fs::create_dir_all(&dir).expect("mkdir gdn assets");
     // 代际 = **Cargo feature**(`arch-smXX`;单份 `.a` 取最高代)
     // AOT 只编译不发射 ⇒ `--device none` 下靠这个数字定 SASS 代际。
     let gdn_arch = single_arch();
-    let flags = format!(
-        "gdn-aot py={:?} dev={:?} arch={gdn_arch}",
-        env::var("GDN_TRITON_PY").ok(),
-        env::var("GDN_TRITON_DEVICE").ok()
-    );
-    let probe = dir.join("cumsum.cubin");
-    if !stamp_hit(&probe, &deps, &flags) {
-        let py = env::var("GDN_TRITON_PY").unwrap_or_else(|_| {
-            // 本 crate 自己的 uv 环境(`uv sync --project crates/kernels`;声明见
-            // crates/kernels/pyproject.toml:triton==3.7.1 + CPU torch)
-            // → 退到工作区现成的 venv(vllm-test,见 cu/xqa/README 先例)
-            let cands = [".venv/bin/python", "../../../vllm-test/.venv/bin/python"];
-            match cands.iter().map(PathBuf::from).find(|p| p.exists()) {
-                Some(p) => p.to_string_lossy().into_owned(),
-                None => panic!(
-                    "gdn_chunked 六核 AOT 需要 Python+triton 环境:先 `uv sync --project crates/kernels` \
-                     生成 crates/kernels/.venv,或设 `GDN_TRITON_PY=<venv>/bin/python`;\
-                     也可 `GDN_TRITON_BUILD=0` 显式跳过(该族装配期拒启)"
-                ),
-            }
-        });
-        // 缺省 `none` = 零 GPU(target 桩);`GDN_TRITON_DEVICE=cuda:N` 切真实设备
-        let dev = env::var("GDN_TRITON_DEVICE").unwrap_or_else(|_| "none".into());
-        let status = Command::new(&py)
-            .arg(script)
-            .arg("--out")
-            .arg(&dir)
-            .arg("--device")
-            .arg(&dev)
+    let py = env::var("GDN_TRITON_PY").unwrap_or_else(|_| {
+        // 本 crate 自己的 uv 环境(`uv sync --project crates/kernels`;声明见
+        // crates/kernels/pyproject.toml:triton==3.7.1 + CPU torch)
+        // → 退到工作区现成的 venv(vllm-test,见 cu/xqa/README 先例)
+        let cands = [".venv/bin/python", "../../../vllm-test/.venv/bin/python"];
+        match cands.iter().map(PathBuf::from).find(|p| p.exists()) {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => panic!(
+                "gdn_chunked 六核 AOT 需要 Python+triton 环境:先 `uv sync --project crates/kernels` \
+                 生成 crates/kernels/.venv,或设 `GDN_TRITON_PY=<venv>/bin/python`;\
+                 也可 `GDN_TRITON_BUILD=0` 显式跳过(该族装配期拒启)"
+            ),
+        }
+    });
+    // 缺省 `none` = 零 GPU(target 桩);`GDN_TRITON_DEVICE=cuda:N` 切真实设备
+    let dev = env::var("GDN_TRITON_DEVICE").unwrap_or_else(|_| "none".into());
+
+    let compile = |dir: &std::path::Path, precision: Option<&str>| {
+        std::fs::create_dir_all(dir).expect("mkdir gdn assets");
+        let probe = dir.join("cumsum.cubin");
+        let flags = format!(
+            "gdn-aot py={:?} dev={:?} arch={gdn_arch} precision={}",
+            env::var("GDN_TRITON_PY").ok(),
+            env::var("GDN_TRITON_DEVICE").ok(),
+            precision.unwrap_or("bf16"),
+        );
+        if stamp_hit(&probe, &deps, &flags) {
+            println!(
+                "cargo:warning=owl-kernels: GDN chunked 六核 {} AOT 增量命中(零 triton)",
+                precision.unwrap_or("bf16")
+            );
+            return;
+        }
+        let mut cmd = Command::new(&py);
+        cmd.arg(script).arg("--out").arg(dir).arg("--device").arg(&dev);
+        if let Some(p) = precision {
+            cmd.arg("--precision").arg(p);
+        }
+        let status = cmd
             .arg("--target-arch")
             .arg(gdn_arch.nvcc_num())
             .status()
             .unwrap_or_else(|e| panic!("gdn-aot: failed to spawn {py}: {e}"));
-        assert!(status.success(), "gdn-aot: 自编失败({script})");
+        assert!(status.success(), "gdn-aot: 自编失败({script}, precision={precision:?})");
         for n in NAMES {
             let p = dir.join(format!("{n}.cubin"));
             assert!(p.exists(), "gdn-aot: 自编未产出 {n}.cubin");
@@ -858,11 +866,16 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
         }
         stamp_write(&probe, &deps, &flags);
         println!(
-            "cargo:warning=owl-kernels: GDN chunked 六核 **AOT 自编**完成(树内 FLA 源 triton/fla/ + 配置表 triton/gdn_chunked_aot.json)"
+            "cargo:warning=owl-kernels: GDN chunked 六核 {} **AOT 自编**完成(树内 FLA 源 triton/fla/ + 配置表 triton/gdn_chunked_aot.json)",
+            precision.unwrap_or("bf16")
         );
-    } else {
-        println!("cargo:warning=owl-kernels: GDN chunked 六核 AOT 增量命中(零 triton)");
-    }
+    };
+
+    let dir = out_dir.join("gdn");
+    let dir_f16 = out_dir.join("gdn_f16");
+    compile(&dir, None);
+    compile(&dir_f16, Some("f16"));
+
     let mut rows: Vec<(String, PathBuf)> = NAMES
         .iter()
         .map(|n| ((*n).to_string(), dir.join(format!("{n}.cubin"))))
@@ -870,6 +883,17 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     for tag in &extra_tags {
         for n in NAMES {
             rows.push((format!("{n}_{tag}"), dir.join(format!("{n}_{tag}.cubin"))));
+        }
+    }
+    for n in NAMES {
+        rows.push((format!("{n}_f16"), dir_f16.join(format!("{n}.cubin"))));
+    }
+    for tag in &extra_tags {
+        for n in NAMES {
+            rows.push((
+                format!("{n}_{tag}_f16"),
+                dir_f16.join(format!("{n}_{tag}.cubin")),
+            ));
         }
     }
     rows
