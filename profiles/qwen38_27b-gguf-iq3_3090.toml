@@ -42,6 +42,11 @@ snap_msg_delim = ""
 snap_session_cap = 4
 snap_tail_keep = 2
 
+[cuda]
+# 2026-11-30：与 IQ4 档同因（GGUF session 图 65.1MiB > 64MiB 固定档），
+# 80MiB 在 IQ3 的 224k ctx 形状上实测 boot 通过。
+capture_slab_mb = 80
+
 [vision]
 enabled = true
 path = "../models/unsloth/Qwen3.8-27B-GGUF/mmproj-F16.gguf"

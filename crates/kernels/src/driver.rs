@@ -2262,11 +2262,15 @@ pub mod attn {
         })
     }
 
-    /// decode 单 token 追加 V;grid = (T, Hkv, 4),block = 64。
+    /// decode/verify 追加 V;grid = (T, Hkv, 1),block = 32。
+    ///
+    /// token-major 布局下每个 (token, kv_head) 是独立目标，无 b16 RMW；
+    /// z=4 / block=64 是旧打包路径的冗余维度（核只读 blockIdx.x/y、
+    /// 且只用前 32 线程），2816 次 launch 时白付 4× block。
     pub fn v_append_int8_paged(tokens: usize, hkv: usize) -> KernelPick {
         KernelPick::of::<crate::ops::attn::VAppendInt8Paged>(Shape {
-            grid: (tokens as u32, hkv as u32, 4),
-            block: (64, 1, 1),
+            grid: (tokens as u32, hkv as u32, 1),
+            block: (32, 1, 1),
             smem: 0,
         })
     }

@@ -527,7 +527,10 @@ impl<D: DeviceClient> GraphFleet<D> {
                     session.face_mut().mem_info().await,
                 );
                 if boot.spec.adaptive_depth {
-                    let want_fold = depth;
+                    // fold 自 2026-10-22 起是**单图覆盖全部 rows**（`mmax = depth`），
+                    // 不再按 m 桶计数；旧校验 `fold.len() == depth` 会让 adaptive
+                    // 在任何 depth 上 1/depth 硬拒（MTP d3 实测 1/3）。
+                    let want_fold = 1;
                     let want_propose = depth + 1;
                     if fold.len() != want_fold || propose.len() != want_propose {
                         return Err(ModelError::Msg(format!(
@@ -1465,7 +1468,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 各宽图 tokens 不同 ⇒ 取**本宽前缀视图**（模型门是 seqs==tokens 精确相等）
             pool.batch_verify_attn_v2_for(rows)
         } else {
-            pool.verify_attn_v2_scratch()
+            // adaptive MTP 的 d3 图也走这里：scratch 按最大 depth 分配，
+            // 必须取本 depth 的前缀视图；否则 seqs=8 != tokens=4 被模型门拒。
+            pool.verify_attn_v2_scratch().and_then(|s| s.prefix(rows))
         };
         if batch_mode && verify_attn_v2.is_none() {
             return Err(ModelError::EngineInvariant {

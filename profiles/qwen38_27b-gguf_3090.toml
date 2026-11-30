@@ -1,7 +1,14 @@
 # ── 单 3090 Ti / Qwen3.8-27B GGUF UD-IQ4_XS + 视觉 ───────────────────────
 #
 # 长上下文文本档：IQ4_XS 14.3GB，比 AWQ 档换到更大 ctx。
-# 视觉塔用同源 mmproj-F16；INT8 KV；DFlash2 d7。
+# 视觉塔用同源 mmproj-F16；**INT8 KV（30 系综合档）**；DFlash2 d7。
+#
+# 2026-11-30 KV A/B（单 3090 Ti / IQ4_XS）：
+#   spec-off 裸 decode（同 prompt）：512 INT8 37.41 / FP8 37.14；2k/8k 37.95/37.94 t/s
+#   32k/64k：INT8 36.61/34.84 vs FP8 36.22/34.62（INT8 略快）
+#   空间：INT8 33920B/token vs FP8 32768B/token（+1152B scale；远小于 FP8+shadow）
+#   full std 的 FP8 “+7%” 是两个 nonce 方向相反的 AL 噪声，不据此切档。
+#   结论：保留 INT8；FP8 只作为需要省 1152B/token 时的显存档。
 extends = [
   "full.toml",
   "parts/model/27b-gguf-iq4xs.toml",
@@ -41,6 +48,11 @@ snap_device_slots = 1
 snap_msg_delim = ""
 snap_session_cap = 4
 snap_tail_keep = 2
+
+[cuda]
+# 2026-11-30：GGUF session 图实测峰值 65.1MiB > 旧 64MiB 固定档；
+# 80MiB 留 15MiB 余量，DFlash 图族总 slab 仍落在 GRAPH_SLAB_BUDGET=320MiB 内。
+capture_slab_mb = 80
 
 [vision]
 enabled = true

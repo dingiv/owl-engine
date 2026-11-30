@@ -165,3 +165,20 @@ fn incomplete_profile_is_rejected_with_key_list() {
     );
     assert!(s.contains("kernel.gguf_tile"), "缺项应列出键路径:\n{s}");
 }
+
+#[test]
+fn full_profile_is_self_consistent() {
+    // **全量模板即 schema 基准**：它自己必须能通过同一 `--check`。
+    // 2026-11-30 回归：full.toml 漏了 store.gdn 两个快照键，所有未显式
+    // 覆盖这两个键的 GGUF/4080 入口档被静默带崩；本门把“模板自身可解析”
+    // 钉住，避免 schema 漂移只在真机 boot 才暴露。
+    let out = run(&["-p", profile("full").to_str().expect("路径"), "--check"]);
+    assert!(
+        out.status.success(),
+        "full.toml 自身必须通过 --check:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("OK(estimated"), "full --check 应成功:\n{s}");
+}
