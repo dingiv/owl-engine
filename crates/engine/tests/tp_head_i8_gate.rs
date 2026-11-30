@@ -47,7 +47,7 @@
 
 use std::path::{Path, PathBuf};
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, TpEngine, TpOpts};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs, TpEngine, TpOpts};
 use owl_models::module::QuantPlan;
 use owl_shared::config::HeadQuant;
 
@@ -204,7 +204,7 @@ async fn run_arm(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(128);
-    let mut e0 = Engine::new(cfg_of(oa, chunk, knobs_for(plan, dir))).expect("engine(r0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa, chunk, knobs_for(plan, dir))).expect("engine(r0)");
     let m0 = e0
         .loader()
         .slice(0, 2)
@@ -213,9 +213,12 @@ async fn run_arm(
         .await
         .expect("rank0 分片装载");
     // rank1:账本/设备序**装载前**从 rank0 接过(TP 合流纪律)
-    let mut e1 =
-        Engine::new_with_ledger(cfg_of(ob, chunk, knobs_for(plan, dir)), e0.ledger_cell(), 1)
-            .expect("engine(r1)");
+    let mut e1 = EngineBuilder::new_with_ledger(
+        cfg_of(ob, chunk, knobs_for(plan, dir)),
+        e0.ledger_cell(),
+        1,
+    )
+    .expect("engine(r1)");
     let m1 = e1
         .loader()
         .slice(1, 2)
@@ -245,7 +248,7 @@ async fn run_arm(
         sp0.head_vocab
     };
     let mut r = tp.run().expect("TP2 进执行态");
-    assert!(r.has_peer(), "TP2 执行态必须带 peer 束");
+    assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
     let opts = tp_opts();
     eprintln!(
         "[tp-head] TpOpts: ar_f8={} ar_fused={} ar2={}",
@@ -301,7 +304,7 @@ async fn run_arm(
         let (sid, turn) = r
             .submit_session_opts(Some(sid), p, n, opts)
             .expect("submit");
-        let prompt_len = r.turn_prompt_len(turn).expect("prompt 长度");
+        let prompt_len = r.ingress.turn_prompt_len(turn).expect("prompt 长度");
         // 逐步计时(decode 段):首 token 到末 token 的墙钟 ⇒ ms/tok。
         // 24B 的 int8 头收益 ≈ 0.87 ms/tok(1.76 → 0.89),要分辨它需 ≥256 tok。
         let mut t_first: Option<std::time::Instant> = None;
@@ -319,6 +322,7 @@ async fn run_arm(
                 t_last = now;
                 if top2 {
                     let a = r
+                        .device
                         .read_output_f32("logits")
                         .await
                         .expect("rank0 logits")
@@ -326,6 +330,7 @@ async fn run_arm(
                     let mut full = a;
                     if vsplit {
                         let b = r
+                            .device
                             .read_peer_output_f32("logits")
                             .await
                             .expect("rank1 logits")
@@ -359,7 +364,7 @@ async fn run_arm(
                 _ => {}
             }
         }
-        let toks = r.session_token_ids(sid).expect("会话账不在");
+        let toks = r.memory.session_token_ids(sid).expect("会话账不在");
         out.push(toks[prompt_len..].to_vec());
         let ms = t_first
             .map(|t0| t_last.duration_since(t0).as_secs_f64() * 1e3 / (n_tok.max(1) as f64))

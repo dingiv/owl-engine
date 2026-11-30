@@ -13,7 +13,7 @@
 //! ```
 
 use owl_cpu::{CpuFace, MockLimits};
-use owl_engine::{AssetClass, Engine, EngineConfig, EngineKnobs};
+use owl_engine::{AssetClass, EngineBuilder, EngineConfig, EngineKnobs};
 
 fn asset_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/assets/Qwen3.5-0.8B")
@@ -34,7 +34,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
             ..Default::default()
         },
     };
-    // 账本**由测试预造**并交给引擎(boot 期接管的那一本)—— 与生产 `Engine::on`
+    // 账本**由测试预造**并交给引擎(boot 期接管的那一本)—— 与生产 `EngineBuilder::on`
     // 内部造的同一形状,只是为了能在外面读账。
     let cell = owl_store::shared_ledger(owl_store::tier_budget_of(
         cfg.knobs.ram_pool_size,
@@ -46,7 +46,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
         ..Default::default()
     });
     let mut engine =
-        Engine::on_with_ledger(cfg, face, cell.clone()).expect("构造(CPU face + 预置账本)");
+        EngineBuilder::on_with_ledger(cfg, face, cell.clone()).expect("构造(CPU face + 预置账本)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -104,7 +104,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     // 跑一个 turn:turn 期分配的归属 = Turn(id)(N1 设 Node);跑完 N4 回落
     let text = running.generate("你好", 4).await.expect("生成");
     eprintln!("[ledger] 空转档生成(数值无意义): {text:?}");
-    let (hf, wu, owb) = running.handle_probe();
+    let (hf, wu, owb) = running.device.handle_probe();
     let b = owl_store::book_lock(&cell);
     eprintln!(
         "[ledger] turn 后 open={} 条;hook_fail={hf} window_unclosed={wu} 窗内块={owb}",

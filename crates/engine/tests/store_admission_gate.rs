@@ -21,7 +21,7 @@
 //! ```
 
 use owl_cpu::{CpuFace, MockLimits};
-use owl_engine::{Engine, EngineConfig, EngineKnobs, TurnEvent};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs, TurnEvent};
 
 fn asset_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/assets/Qwen3.5-0.8B")
@@ -56,7 +56,7 @@ const POOL_TOKENS: usize = 256;
 const WORDS: u32 = 4;
 
 /// 装配一个最小档(8 槽池 + 开宿主层 ⇒ 准入判决才看得到池墙)
-async fn boot() -> owl_engine::RunningEngine<owl_engine::DeviceHandle<CpuFace>> {
+async fn boot() -> owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>> {
     boot_rows(12, owl_store::QueuePolicy::Reject).await
 }
 
@@ -64,7 +64,7 @@ async fn boot() -> owl_engine::RunningEngine<owl_engine::DeviceHandle<CpuFace>> 
 async fn boot_rows(
     rows: usize,
     on_full: owl_store::QueuePolicy,
-) -> owl_engine::RunningEngine<owl_engine::DeviceHandle<CpuFace>> {
+) -> owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>> {
     let cfg = EngineConfig {
         device_ordinal: 0,
         max_context_length_tokens: MAX_SEQ,
@@ -84,7 +84,7 @@ async fn boot_rows(
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU face)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU face)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -95,7 +95,7 @@ async fn boot_rows(
 
 /// 提交一个 turn 并泵到终态;返回(事件, prompt token 数)
 async fn run_turn(
-    running: &mut owl_engine::RunningEngine<owl_engine::DeviceHandle<CpuFace>>,
+    running: &mut owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>>,
     session: Option<u64>,
     base: u32,
     n: u32,
@@ -104,7 +104,7 @@ async fn run_turn(
     let (_sid, tid) = running
         .submit_session_opts(session, num_prompt(base, n), max_new, Default::default())
         .expect("submit");
-    let pt = running.turn_prompt_len(tid).unwrap_or(0);
+    let pt = running.ingress.turn_prompt_len(tid).unwrap_or(0);
     loop {
         match running.pump().await.expect("pump") {
             ev @ (TurnEvent::Completed { turn, .. } | TurnEvent::Failed { turn, .. })
@@ -122,9 +122,7 @@ async fn run_turn(
 ///
 /// 与 `boot_rows` 的区别:开虚拟化两扇门 + 地板走 per-turn 覆写面,
 /// 工作集由调用方给(池下限 `nb ≥ 1 × (ws_pages + 1)` 必须装得进 8 槽池)。
-async fn boot_virt(
-    ws_tokens: usize,
-) -> owl_engine::RunningEngine<owl_engine::DeviceHandle<CpuFace>> {
+async fn boot_virt(ws_tokens: usize) -> owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>> {
     let cfg = EngineConfig {
         device_ordinal: 0,
         max_context_length_tokens: MAX_SEQ,
@@ -149,7 +147,7 @@ async fn boot_virt(
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造(CPU face)");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU face)");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -160,7 +158,7 @@ async fn boot_virt(
 
 /// 提交一个 turn(带 `TurnOpts`)并泵到终态;返回(事件, prompt token 数)。
 async fn run_turn_opts(
-    running: &mut owl_engine::RunningEngine<owl_engine::DeviceHandle<CpuFace>>,
+    running: &mut owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>>,
     session: Option<u64>,
     base: u32,
     n: u32,
@@ -170,7 +168,7 @@ async fn run_turn_opts(
     let (_sid, tid) = running
         .submit_session_opts(session, num_prompt(base, n), max_new, opts)
         .expect("submit");
-    let pt = running.turn_prompt_len(tid).unwrap_or(0);
+    let pt = running.ingress.turn_prompt_len(tid).unwrap_or(0);
     loop {
         match running.pump().await.expect("pump") {
             ev @ (TurnEvent::Completed { turn, .. } | TurnEvent::Failed { turn, .. })
@@ -191,7 +189,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
         return;
     }
     let mut running = boot().await;
-    let g = running.leg_stats();
+    let g = running.memory.leg_stats();
     eprintln!(
         "[gate] 池: {} 槽 × {} B(page {} tok) · 宿主预算 {}B",
         g.slots_total, g.block_bytes, g.block_tokens, g.host_budget_bytes
@@ -200,7 +198,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
     // 轮 1:把池吃满(prompt 单 chunk;靠 ignore_eos 跑满生成长度)——
     // 临时会话 ⇒ 终了后整条链变**可动缓存**
     let (ev1, n1) = run_turn(&mut running, None, 0, WORDS, 224).await;
-    let r1 = running.leg_stats();
+    let r1 = running.memory.leg_stats();
     eprintln!(
         "[gate] 轮 1: prompt={n1} tok · 设备 {}/{} 槽 · 可动 {}B ⇒ {ev1:?}",
         (r1.slots_total - r1.slots_free),
@@ -220,7 +218,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
 
     // 轮 2(不同前缀 ⇒ 不复用)⇒ 池不够但**可动面够** ⇒ 应先腾后进
     let (ev2, n2) = run_turn(&mut running, None, 100, WORDS, 200).await;
-    let r2 = running.leg_stats();
+    let r2 = running.memory.leg_stats();
     eprintln!(
         "[gate] 轮 2: prompt={n2} tok · 换出 {}(+{}) 条 · 回灌 {} · 同步驱逐 canary {} · 宿主 {}/{} 槽",
         r2.ops.offloads,
@@ -244,7 +242,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
         "应走判决腾位;同步驱逐 canary 必须为 0"
     );
     assert_eq!(
-        running.store_report().active_turns,
+        running.memory.store_report().active_turns,
         0,
         "turn 终了应还保留额"
     );
@@ -257,15 +255,15 @@ async fn admission_issues_and_releases_grant() {
         return;
     }
     let mut running = boot().await;
-    assert_eq!(running.store_report().in_flight_turns, 0);
-    assert_eq!(running.store_report().reserved_slots, 0);
+    assert_eq!(running.memory.store_report().in_flight_turns, 0);
+    assert_eq!(running.memory.store_report().reserved_slots, 0);
 
     let (_sid, tid) = running
         .submit_session_opts(None, num_prompt(0, WORDS), 32, Default::default())
         .expect("submit");
     // 一次 pump = schedule（含准入 Grant）+ 首个执行段；turn 尚未终了。
     let _ = running.pump().await.expect("pump");
-    let rep = running.store_report();
+    let rep = running.memory.store_report();
     eprintln!(
         "[gate] 准入后: in_flight={} reserved_slots={} reserved_bytes={}",
         rep.in_flight_turns, rep.reserved_slots, rep.reserved_bytes
@@ -281,7 +279,7 @@ async fn admission_issues_and_releases_grant() {
             _ => {}
         }
     }
-    let rep2 = running.store_report();
+    let rep2 = running.memory.store_report();
     assert_eq!(rep2.in_flight_turns, 0, "turn 终了 Grant 必须归还");
     assert_eq!(rep2.reserved_slots, 0, "turn 终了预留槽必须归零");
 }
@@ -317,8 +315,8 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
             "会话 {sid} 应完成:{ev:?}"
         );
     }
-    let leg = running.leg_stats();
-    let rep = running.store_report();
+    let leg = running.memory.leg_stats();
+    let rep = running.memory.store_report();
     eprintln!(
         "[gate] 十会话后: 设备 {}B / 可动 {}B · 保留 {}B · 会话持有 {}B · 缓存 {}B",
         leg.gpu_bytes,
@@ -346,7 +344,7 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
     // 第九个会话:同一场景,现在是"先腾后进"而不是拒
     let off_before = leg.ops.offloads;
     let (ev, n) = run_turn(&mut running, Some(11), 2400, WORDS, 200).await;
-    let leg2 = running.leg_stats();
+    let leg2 = running.memory.leg_stats();
     eprintln!(
         "[gate] 第十一会话: prompt={n} tok · 换出 {}(+{}) · 同步驱逐 canary {} ⇒ {ev:?}",
         leg2.ops.offloads,
@@ -364,12 +362,12 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
         "应走判决腾位;同步驱逐 canary 必须为 0"
     );
     assert_eq!(
-        running.store_report().session_held_bytes,
+        running.memory.store_report().session_held_bytes,
         0,
         "idle 会话不得形成不可动面"
     );
     assert_eq!(
-        running.store_report().active_turns,
+        running.memory.store_report().active_turns,
         0,
         "turn 终了应还保留额"
     );
@@ -398,7 +396,7 @@ async fn non_strict_dense_floor_is_refused_loudly() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())
@@ -448,7 +446,7 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
         return;
     }
     let mut running = boot_rows(2, owl_store::QueuePolicy::Reject).await;
-    let rows_total = running.store_report().state.rows_total;
+    let rows_total = running.memory.store_report().state.rows_total;
     assert_eq!(rows_total, 2, "本档行池 = 2");
 
     for (k, sid) in (1u64..=6).enumerate() {
@@ -458,7 +456,7 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
             matches!(ev, TurnEvent::Completed { .. }),
             "会话 {sid} 应完成:{ev:?}"
         );
-        let st = running.store_report().state;
+        let st = running.memory.store_report().state;
         assert_eq!(st.rows_free, rows_total, "turn 止应把行还回(会话 {sid} 后)");
         eprintln!(
             "[gate] 会话 {sid}:行 {}/{} 空闲 · 快照 设备 {:?} / 宿主 {:?}",
@@ -466,7 +464,7 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
         );
     }
     // 六个会话的**状态**留在快照账里(不是留在行里)
-    let st = running.store_report().state;
+    let st = running.memory.store_report().state;
     assert!(
         st.snap_gpu.0 + st.snap_host.0 > 0,
         "idle 会话的状态应走快照账(行已归还)"
@@ -516,7 +514,7 @@ async fn non_strict_dense_floor_is_allowed_when_virtualization_is_on() {
         graph_capture: true,
         ..Default::default()
     });
-    let mut engine = Engine::on(cfg, face).expect("构造");
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造");
     let loaded = engine
         .loader()
         .load_qwen35_0_8b(&asset_dir())

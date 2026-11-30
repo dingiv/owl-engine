@@ -1,0 +1,726 @@
+//! **执行设备域**：rank0 / peer 束 + 视觉 merged 缓存。
+//!
+//! 这一户拥有 `RankDev`（每 rank 的池/图/模型/env/spec 运行态）与 VLM 缓存；
+//! logits 读面、相位、图族事实、swap 等设备侧方法落在这里。
+
+use super::*;
+use crate::engine::RankDev;
+use crate::vlm::VlmMergedCache;
+use owl_iface::contract::DeviceClient;
+use owl_models::ops::PlanNode;
+
+/// 执行设备域（单卡 = 1 rank；TP = 2 rank）。
+pub struct DeviceSet<D: DeviceClient> {
+    pub(crate) dev: RankDev<D>,
+    pub(crate) peer: Option<RankDev<D>>,
+    pub(crate) vlm_cache: [VlmMergedCache; 2],
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    pub(crate) fn new(dev: RankDev<D>, peer: Option<RankDev<D>>) -> Self {
+        Self {
+            dev,
+            peer,
+            vlm_cache: [VlmMergedCache::default(), VlmMergedCache::default()],
+        }
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// 池页宽（0 = 未分页；调用方自行按语义取 `page1`）。
+    pub(crate) fn page(&self) -> usize {
+        self.dev.pool.geom.page
+    }
+
+    /// 池页宽，至少 1（大多数热路径的安全口径）。
+    pub(crate) fn page1(&self) -> usize {
+        self.page().max(1)
+    }
+
+    pub(crate) fn paged(&self) -> bool {
+        self.dev.pool.geom.paged
+    }
+
+    pub(crate) fn pool_nb(&self) -> usize {
+        self.dev.pool.geom.nb
+    }
+
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.dev.pool.block_bytes()
+    }
+
+    pub(crate) fn gdn_count(&self) -> usize {
+        self.dev.pool.gdn_count()
+    }
+
+    pub(crate) fn snap_capacity(&self) -> usize {
+        self.dev.pool.snap_capacity()
+    }
+
+    pub(crate) fn snap_used(&self) -> usize {
+        self.dev.pool.snap_used()
+    }
+
+    pub(crate) fn hidden(&self) -> usize {
+        self.dev.pool.geom.dims.hidden
+    }
+
+    pub(crate) fn dtype(&self) -> owl_models::Dtype {
+        self.dev.pool.geom.dims.dtype
+    }
+
+    pub(crate) fn kv_dtype(&self) -> owl_iface::contract::Dtype {
+        self.dev.pool.geom.kv_dtype
+    }
+
+    pub(crate) fn is_fp8(&self) -> bool {
+        self.dev.pool.geom.is_fp8()
+    }
+
+    pub(crate) fn is_int8(&self) -> bool {
+        self.dev.pool.geom.is_int8()
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// 捕获三态结果(Captured = 回放态;EagerFallback = 同闭包直发)
+    /// **face 句柄克隆**(HTTP 调试投影面出口;见 `apps/server` 的 `/debug/blocks`)
+    pub fn face_clone(&self) -> Option<D> {
+        self.dev.graphs.face_clone()
+    }
+    pub fn capture_outcome(&self) -> &crate::graph_plan::PlanOutcome {
+        &self.dev.graphs.capture_outcome
+    }
+    /// 是否带 TP peer 束(双 rank 执行态;单卡 = false)
+    pub fn has_peer(&self) -> bool {
+        self.peer.is_some()
+    }
+    pub fn has_batch_graph(&self) -> bool {
+        self.dev.graphs.batch.is_some()
+    }
+    /// **诊断出口**：读主 rank（rank0）会话图的命名输出（如 `logits`/`token`）。
+    /// `None` = 该图无此输出槽。G8 对拍/数值归因用（S4 ⑤-K3）。
+    /// ⚠️ **P1.1 词表切档下 `logits` 是半表**（本 rank 宽度 = `logits_vocab()`）；
+    /// 要全表请用 [`Self::read_full_logits`]（唯一的“半表→全表”出口）。
+    pub async fn read_output_f32(&mut self, name: &str) -> Result<Option<Vec<f32>>> {
+        if !self.dev.graphs.session.has_output(name) {
+            return Ok(None);
+        }
+        Ok(Some(self.dev.graphs.session.read_output_f32(name).await?))
+    }
+    /// **P1.1 词表切：logits 的“全表”读出口**（采样/诊断/接受判据的**唯一**入口）。
+    ///
+    /// - 未切档（`head_split = false`）：单次读 —— 与旧
+    ///   `session.read_output_f32("logits")` **逐字节等价**（零开销）；
+    /// - 词表切档：本 rank 半表 + peer 半表在 **host 拼接**（两 rank 同一进程
+    ///   ⇒ 无新传输设施；列序 = 全局词表序：rank0 低半 + rank1 高半）。
+    ///
+    /// 形状 = `[rows, 2·half]`（`rows` 由半表长度推出：decode = 1，verify = depth+1）。
+    /// **词表切实效判据**（P1.1）：本 rank 的 logits 宽 < 全量词表。
+    /// **不读意图位**（`spec.head_split`）—— 意图可能被模型结构否定（tied 表
+    /// 装载期已响亮拒；但“事实在模型里”才是拼接面的唯一判据）。
+    pub(crate) fn head_split_active(&self) -> bool {
+        self.dev.boot.model.logits_vocab() != self.dev.boot.model.vocab_size()
+    }
+    /// **候选采样读面**(2026-10-26;**2026-10-31 扩到单卡**):裸 decode 的
+    /// `cand` 表 → 每行候选并集(全局索引升序)。`None` = 图没有候选槽
+    /// (greedy 档 flavor / 未开采样)⇒ 调用方回退 `read_full_logits`。
+    ///
+    /// 两种拓扑:
+    /// - **词表切**:本 rank 半表 + peer 半表,索引加 `/half_vocab` 偏移后 host 合并;
+    /// - **单卡**(2026-10-31):本设备已经是**全词表行** ⇒ 直接解析 `[2·rows·K]`
+    ///   (与 merge 同一布局,索引已全局)。此前单卡没有这条路 ⇒ 采样档每步回读
+    ///   整行(verify 是 `depth1` 行)logits,实测 **-25%** 解码。
+    pub(crate) async fn read_session_cands(&mut self) -> Result<Option<Vec<Vec<(f32, u32)>>>> {
+        if !self.dev.graphs.session.has_output("cand") {
+            return Ok(None);
+        }
+        let a = self.dev.graphs.session.read_output_f32("cand").await?;
+        let Some(p) = self.peer.as_mut() else {
+            // 单卡:全词表行的 top-K,索引已全局
+            return Ok(Some(crate::exec::parse_local_cands(&a)));
+        };
+        let half = self.dev.boot.model.logits_vocab();
+        let b = p.graphs.session.read_output_f32("cand").await?;
+        Ok(Some(crate::exec::merge_sample_cands(&a, &b, 1, half)?))
+    }
+    pub(crate) async fn read_full_logits(&mut self, name: &str) -> Result<Vec<f32>> {
+        let a = self.dev.graphs.session.read_output_f32(name).await?;
+        if !self.head_split_active() {
+            return Ok(a);
+        }
+        let half = self.dev.boot.model.logits_vocab();
+        let p = self
+            .peer
+            .as_mut()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "词表切档缺 peer：半表拼接无对端（装配不一致）".into(),
+            })?;
+        let b = p.graphs.session.read_output_f32(name).await?;
+        concat_head_rows(&a, &b, half)
+    }
+    /// **诊断出口**：读 peer（rank1）会话图输出（TP 对拍；**单卡 = None**）。
+    /// 用途:G8 的"两 rank 同值"实证(AR 后两 rank 应**逐位相同**)。
+    pub async fn read_peer_output_f32(&mut self, name: &str) -> Result<Option<Vec<f32>>> {
+        let Some(p) = self.peer.as_mut() else {
+            return Ok(None);
+        };
+        if !p.graphs.session.has_output(name) {
+            return Ok(None);
+        }
+        Ok(Some(p.graphs.session.read_output_f32(name).await?))
+    }
+    /// 切"合批 spec 是否可用"（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
+    /// 顺带清 `batch_verify_disabled` 闩锁（否则上一臂的防呆门会污染下一臂）。
+    pub fn set_batch_spec_enabled(&mut self, on: bool) {
+        self.dev.spec_rt.set_batch_spec_enabled(on);
+        self.dev.spec_rt.reset_batch_gate();
+    }
+    /// 切"eager fold"（`fold 图` ↔ `eager 记录重放`）。
+    /// ⚠️ TP 档下 eager fold 有已知算术错误（见设计卷 §10.13），门里请按档取舍。
+    pub fn set_force_eager_fold(&mut self, on: bool) {
+        self.dev.spec_rt.set_force_eager_fold(on);
+    }
+    /// 本 build 是否**装了**合批 verify 图（≠ 运行期开关）。
+    pub fn batch_spec_available(&self) -> bool {
+        self.dev.graphs.has_spec_batch()
+    }
+    pub(crate) fn set_phase(&mut self, p: owl_models::env::EvalPhase) {
+        self.dev.set_phase(p);
+        self.dev.graphs.set_phase(p);
+    }
+    /// 丢弃两 rank 尚未 encode 的 DFlash2 tap 根块（仅中断路径）。
+    ///
+    /// 正常 turn 终局必须走 [`Self::drain_pending_dflash_all`]：encode 是
+    /// 草稿 KV 的唯一写路径，丢掉会让下一 turn 命中前缀缓存时草稿 KV 缺口。
+    pub(crate) async fn discard_pending_dflash_all(&mut self) -> Result<()> {
+        let mut first: Option<ModelError> = None;
+        if let Err(e) = self.dev.discard_pending_dflash().await {
+            first = Some(e);
+        }
+        if let Some(peer) = self.peer.as_mut() {
+            if let Err(e) = peer.discard_pending_dflash().await {
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    /// 补跑两 rank 尚未 encode 的 DFlash2 tap 根块（正常 turn 终局）。
+    ///
+    /// 短轮（首 token 后立即完成）会跨过 `pump` 起点的 drain，若直接收尾，
+    /// `concat(hidden, taps)` 根块既会进 N4 清单，草稿 KV 也会缺这一段。
+    /// 两 rank 都尝试；返回第一个错误，不因 rank0 失败跳过 rank1。
+    pub(crate) async fn drain_pending_dflash_all(&mut self) -> Result<()> {
+        let mut first: Option<ModelError> = None;
+        if let Err(e) = self.dev.drain_pending_dflash().await {
+            first = Some(e);
+        }
+        if let Some(peer) = self.peer.as_mut() {
+            if let Err(e) = peer.drain_pending_dflash().await {
+                if first.is_none() {
+                    first = Some(e);
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    /// **句柄计数三元组**(诊断面;`/debug/vram`):`(hook_fail, window_unclosed, 窗内块数)`
+    ///
+    /// 判据:三者非零 = 有事件没入账 / 有窗未收 —— **可见**比"账看起来平"更重要。
+    pub fn handle_probe(&self) -> (u64, u64, usize) {
+        self.dev.graphs.dev_ctx_face().ledger_probe()
+    }
+    /// **默认池账(逐 rank;2026-10-20 §23.9)**:`/debug/vram` 的 `pools` 行。
+    ///
+    /// 为什么要它:`RELEASE_THRESHOLD=∞` 下**已 free 的块仍占物理显存**(池缓存);
+    /// 块账只见 live ⇒ "物理 − live" 这部分在双 rank 上只长在 peer 一侧
+    /// (实测 +3.3 GiB),不读数就只能瞎猜。
+    // 结构性豁免(2026-11-02 clippy 清理):类型面 = 派发/表项签名;起别名会藏住"这一串到底是什么"
+    #[allow(clippy::type_complexity)]
+    pub async fn pool_probe(
+        &mut self,
+    ) -> Vec<(u8, std::result::Result<(u64, u64, u64, u64), String>)> {
+        let mut out: Vec<(u8, std::result::Result<(u64, u64, u64, u64), String>)> = Vec::new();
+        let r = self
+            .dev
+            .graphs
+            .session
+            .face_mut()
+            .mem_pool_stats()
+            .await
+            .map_err(|e| e.to_string());
+        out.push((0, r));
+        if let Some(p) = self.peer.as_mut() {
+            let r = p
+                .graphs
+                .session
+                .face_mut()
+                .mem_pool_stats()
+                .await
+                .map_err(|e| e.to_string());
+            out.push((1, r));
+        }
+        out
+    }
+    /// **逐 rank 设备显存实况**(只读;`/debug/vram` 的驱动残差/闭合账):
+    /// `(free, total)`。TP2 必须逐卡取 —— 只读 rank0 会把另一张卡算漏。
+    pub async fn mem_info_all(&mut self) -> Vec<(u8, std::result::Result<(u64, u64), String>)> {
+        let mut out: Vec<(u8, std::result::Result<(u64, u64), String>)> = Vec::new();
+        let r = self
+            .dev
+            .graphs
+            .session
+            .face_mut()
+            .mem_info()
+            .await
+            .map_err(|e| e.to_string());
+        out.push((0, r));
+        if let Some(p) = self.peer.as_mut() {
+            let r = p
+                .graphs
+                .session
+                .face_mut()
+                .mem_info()
+                .await
+                .map_err(|e| e.to_string());
+            out.push((1, r));
+        }
+        out
+    }
+    /// **设备显存实况**(rank0;兼容旧调用面):`(free, total)`。
+    pub async fn mem_info(&mut self) -> std::result::Result<(u64, u64), String> {
+        self.mem_info_all()
+            .await
+            .into_iter()
+            .next()
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| Err("mem_info: 无 rank 读数".into()))
+    }
+    /// **默认池缓存回收(逐 rank)** —— turn 收尾 / 压力旁路调。
+    ///
+    /// 语义:`cuMemPoolTrimTo(0)` 把池内**已 free 的缓存页**还给 OS(不改块账)。
+    /// 返回逐 rank 的 `(rank, Ok(释放字节)/Err(原因))` —— 失败**如实带出**
+    /// (调用方决定是否响亮;本函数不吞)。
+    pub async fn trim_pools(&mut self) -> Vec<(u8, std::result::Result<u64, String>)> {
+        let mut out: Vec<(u8, std::result::Result<u64, String>)> = Vec::new();
+        let r = self
+            .dev
+            .graphs
+            .session
+            .face_mut()
+            .mem_pool_trim()
+            .await
+            .map_err(|e| e.to_string());
+        out.push((0, r));
+        if let Some(p) = self.peer.as_mut() {
+            let r = p
+                .graphs
+                .session
+                .face_mut()
+                .mem_pool_trim()
+                .await
+                .map_err(|e| e.to_string());
+            out.push((1, r));
+        }
+        out
+    }
+    /// **块账房快照(逐 rank)**:`/debug/vram` 与事件账做**全等门**的右值。
+    ///
+    /// 返回逐 rank 的 `Result`(不合并成败):"后端不支持"与"真出错"都如实带出文本,
+    /// 由报告面分别标——**不静默降级成 None**。
+    pub async fn block_ledger_probe(
+        &mut self,
+    ) -> Vec<(
+        u8,
+        std::result::Result<Vec<owl_iface::contract::BlockLedgerRow>, String>,
+    )> {
+        #[allow(clippy::type_complexity)]
+        let mut out: Vec<(
+            u8,
+            std::result::Result<Vec<owl_iface::contract::BlockLedgerRow>, String>,
+        )> = Vec::new();
+        let ranks: Vec<(u8, &mut RankDev<D>)> = {
+            let mut v: Vec<(u8, &mut RankDev<D>)> = vec![(0, &mut self.dev)];
+            if let Some(p) = self.peer.as_mut() {
+                v.push((1, p));
+            }
+            v
+        };
+        for (rank, dev) in ranks {
+            let r = dev
+                .graphs
+                .dev_ctx_face_mut()
+                .block_ledger_dump()
+                .await
+                .map_err(|e| e.to_string());
+            out.push((rank, r));
+        }
+        out
+    }
+    /// **宿主腿一条 swap 落到每个 rank**(2026-10-20;双卡 KVMem 立案 §23.8)。
+    ///
+    /// `pieces[p]` = store 用**第 p 个 rank 自己的块 id** 组的片(两侧池句柄是两套,
+    /// 不能靠偏移平移);宿主槽 = `world` 个平面,偏移由 store 的 `out/in_pieces`
+    /// 按 `plane × 单页字节` 落好。
+    /// 槽台 = **一次借台**,两条命令之间原箱传递 ⇒ 一次落账、一条链一份预算。
+    /// 单卡(`world = 1`)= 与历史逐字相同。
+    // 结构性豁免(2026-11-02 clippy 清理):循环变量是**维度序**(多数组同索引 / 手工归约要显式序);zip 会藏住对应关系
+    #[allow(clippy::needless_range_loop)]
+    pub(crate) async fn swap_all_ranks(
+        &mut self,
+        world: usize,
+        dir: owl_iface::contract::SwapDir,
+        pieces: &[Vec<owl_iface::contract::SwapPiece>],
+        table: owl_store::SlotTable,
+    ) -> Result<owl_store::SlotTable> {
+        if pieces.len() != world {
+            return Err(owl_iface::contract::ModelError::EngineInvariant {
+                what: format!(
+                    "宿主腿 swap({dir:?}): 片组数 {} ≠ world {world}(store 组片与装配不一致)",
+                    pieces.len()
+                ),
+            });
+        }
+        let mut table = table;
+        for p in 0..world {
+            let pcs = &pieces[p];
+            let conn = match p {
+                0 => {
+                    self.dev
+                        .graphs
+                        .session
+                        .face_mut()
+                        .swap(dir, pcs, Box::new(table))
+                        .await
+                }
+                _ => match self.peer.as_mut() {
+                    Some(pr) => {
+                        pr.graphs
+                            .session
+                            .face_mut()
+                            .swap(dir, pcs, Box::new(table))
+                            .await
+                    }
+                    None => {
+                        return Err(owl_iface::contract::ModelError::EngineInvariant {
+                            what: format!(
+                                "宿主腿 swap({dir:?}): world = {world} 但 peer 束缺席(装配不一致)"
+                            ),
+                        });
+                    }
+                },
+            };
+            let conn = conn.map_err(|e| {
+                owl_iface::contract::ModelError::Msg(format!(
+                    "宿主腿 swap({dir:?}) rank{p} 失败(engine 编排): {e}"
+                ))
+            })?;
+            table = owl_store::reclaim_slot_table(conn)?;
+        }
+        Ok(table)
+    }
+    /// **发一条分离式 stage-out**(2026-10-27;调用前必须 `can_defer_out`)。
+    pub(crate) fn swap_out_begin(
+        &mut self,
+        pieces: &[Vec<owl_iface::contract::SwapPiece>],
+        table: owl_store::SlotTable,
+    ) -> Result<owl_iface::contract::SwapWaiter> {
+        let w = self.dev.graphs.session.face_mut().swap_begin(
+            owl_iface::contract::SwapDir::Out,
+            &pieces[0],
+            Box::new(table),
+        )?;
+        Ok(w)
+    }
+    /// **装配后置失败时的收尾**（F-05）：只关图族（staging 的 PeerRelease
+    /// 需要 `TpEngine` 的 GpuClient 特化面，不在此处）。给 `EngineBuilder::run`
+    /// 在 prewarm 失败时用，避免已捕获的图族被无声 Drop。
+    pub(crate) async fn close_graphs_on_boot_failure(mut self) {
+        if let Err(e) = self.dev.graphs.close().await {
+            owl_shared::log_warn!("boot", "装配失败收尾:rank0 图族关闭失败: {e}");
+        }
+        if let Some(peer) = self.peer.as_mut() {
+            if let Err(e) = peer.graphs.close().await {
+                owl_shared::log_warn!("boot", "装配失败收尾:rank1 图族关闭失败: {e}");
+            }
+        }
+    }
+    /// **视图页表写两 rank**(TP;槽号两侧一致 ⇒ 同一份页表)。
+    ///
+    /// 只写 rank0 的后果(实测):peer 的 attention 读捕获期旧视图 ⇒ ~8k 起输出退化。
+    pub(crate) async fn write_select_view_all(&mut self, pages: &[u32]) -> Result<()> {
+        {
+            let face = self.dev.graphs.session.face_mut();
+            self.dev.pool.write_select_view(face, pages).await?;
+        }
+        if let Some(pr) = self.peer.as_mut() {
+            let face = pr.graphs.session.face_mut();
+            pr.pool.write_select_view(face, pages).await?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// 推进到下一个事件点(每调用 = 活跃 turn 的一个采样步,或 turn 的
+    /// 启动切换;`Idle` = 队列排空且无活跃,调用方可安全挂起等新提交)。
+    /// **S0 调度/执行分离**:本函数 = 调度(纯主机侧决策,零设备 IO)
+    /// + 执行(设备侧照办)—— 决策面可单测,执行器无决策权
+    ///   (调度层铺开 §S0;对标 vLLM v1 schedule/execute 分离)。
+    ///
+    /// 相位定相:**引擎 env + 各 GraphPlan 的 env 快照**同步。
+    /// 相位是 perf tag 维度(`interp.host.node.<phase>.<核>`),GraphPlan
+    /// 构造期只拿到 env 快照 ⇒ 逐相位显式下发(perf-framework.md §十.3)。
+    /// **设备归属/类别上下文**(生命周期节点 N1/N4/N5)。
+    ///
+    /// 两 rank 一起设(上下文各引擎一份、账本共用):只设 rank0 会让 rank1 的
+    /// 分配归错 owner —— 而这正是"谁占着多少"要回答的问题。
+    pub(crate) fn set_dev_ctx(
+        &mut self,
+        owner: owl_iface::handle::Owner,
+        class: owl_iface::handle::AssetClass,
+    ) {
+        for dev in std::iter::once(&mut self.dev).chain(self.peer.as_mut()) {
+            let f = dev.graphs.dev_ctx_face_mut();
+            f.set_owner(owner);
+            f.set_class(class);
+        }
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// **N4 TurnEnd**:turn 收尾后的归属 —— 会话仍活 ⇒ `Session(s)`(它持有 KV/快照
+    /// 与 GDN 行,跨 turn),临时会话焚毁 ⇒ `System`;类别回 `Unclassified`
+    /// (turn 相位结束,后续分配未分类就**可见地**落 Unclassified 桶)。
+    pub(crate) fn set_ctx_after_turn(&mut self, session_id: u64) {
+        self.set_dev_ctx(
+            owl_iface::handle::Owner::Session(session_id),
+            owl_iface::handle::AssetClass::Unclassified,
+        );
+    }
+
+    /// **生成相位一个 pump 步内可能长到的最远 token 位**（Phase 2 预留上界）。
+    ///
+    /// 一个 spec 轮会连续做两段增长：
+    /// 1. verify 行 `pos..pos+depth`（scheduler 已按 `pos+spec+1` 增长）；
+    /// 2. 轮末 propose 的草稿链（⑦，发生在 `act.fed = pos+m+1` 之后）。
+    ///
+    /// 因此 `step_need` 必须按**本轮最终位**预留，而不是只按 verify 行：
+    /// - 裸 decode / Dumb：`pos + depth + 1`；
+    /// - MTP：`pos + m + depth`（propose 链），`m ≤ depth` ⇒ `pos + 2·depth`；
+    /// - DFlash2：`pos + m + 1 + (depth+1)`（`fp + block`），`m ≤ depth`
+    ///   ⇒ `pos + 2·depth + 2`。
+    ///
+    /// 这里用配置的最大 `depth`（自适应降档只会更小），宁多勿少。
+    pub(crate) fn generation_target(&self, pos: usize) -> usize {
+        generation_target_for(pos, self.dev.spec_rt.depth(), self.generation_kind())
+    }
+
+    /// 本进程的草稿档位（`generation_target_for` 的档位入参真源）。
+    fn generation_kind(&self) -> GenerationKind {
+        // 族 = 数据(trait 单点);这里只做三态映射,不再模式匹配变体
+        match self.dev.spec_rt.drafter.as_ref().map(|d| d.family()) {
+            Some(crate::spec_runtime::SpecMode::DFlash2) => GenerationKind::DFlash2,
+            Some(crate::spec_runtime::SpecMode::Mtp) => GenerationKind::Mtp,
+            _ => GenerationKind::None,
+        }
+    }
+
+    /// **准入 alloc 面（块表可消费总槽）** —— 单源：
+    /// [`chain_alloc_tokens`] 的 token 上界按页宽折算。
+    /// 超卖档的准入面只是工作集，但块表仍会长到整条链 ⇒ alloc 必须覆盖全程。
+    pub(crate) fn chain_alloc_slots(&self, prompt_tokens: usize, max_new: usize) -> usize {
+        let page = self.dev.pool.geom.page.max(1);
+        let tokens = chain_alloc_tokens(
+            prompt_tokens,
+            max_new,
+            self.dev.spec_rt.depth(),
+            self.generation_kind(),
+        );
+        tokens.div_ceil(page).max(1)
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// 释放一条快照在设备池里的镜像槽（不碰 store 内容账）。
+    pub(crate) fn clear_snap_slot(&mut self, key: owl_store::SnapKey, slot: u32) {
+        if self.dev.pool.snap_slot_of(key).is_some() {
+            self.dev.pool.snap_clear_slot(slot);
+        }
+        if let Some(pr) = self.peer.as_mut() {
+            if pr.pool.snap_slot_of(key).is_some() {
+                pr.pool.snap_clear_slot(slot);
+            }
+        }
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// GDN 状态格画像(首末层 conv_v/rec;owl_gdn_slot_profile 委托)
+    pub(crate) async fn probe_gdn_dump(&mut self, gdn_slot: usize, step: u64) -> Result<()> {
+        if step >= 6 {
+            return Ok(());
+        }
+        let lines = {
+            let face = self.dev.graphs.session.face_mut();
+            self.dev.pool.gdn_slot_profile(face, gdn_slot, step).await?
+        };
+        for l in lines {
+            // GDN 画像行(probes.gdn_dump 门内;行体自含格式,只挂 tag)
+            owl_shared::log_debug!("gdn-dump", "{l}");
+        }
+        Ok(())
+    }
+
+    /// ⚙ diag:把"当前槽所在页"的 KV 字节 d2h 落盘(层 0 的 k 池;写者足迹取证)。
+    /// 落 `/tmp/kv-{tag}.bin` + `/tmp/kv-meta.txt`(blk/off/hkv/hd/page/字节数)。
+    pub(crate) async fn dump_kv_page(
+        &mut self,
+        memory: &crate::running::Memory,
+        sid: u64,
+        kv_slot: u32,
+        tag: &str,
+    ) -> Result<()> {
+        let d = &self.dev.pool.geom.dims;
+        let page = self.dev.pool.geom.page;
+        let (hkv, hd) = (d.hkv, d.hd);
+        // fp8/int8 池 = 1B/元素(扁平 u8 账;int8 V 是 token-major int8);
+        // f16 池 = 2B ✓。旧口径把 int8 当 f16 ⇒ 页字节翻倍、dump 越界。
+        let esize = if self.dev.pool.geom.is_fp8() || self.dev.pool.geom.is_int8() {
+            1
+        } else {
+            d.dtype.size_bytes()
+        };
+        let row_bytes = hkv * hd * esize;
+        let blk = {
+            let s = memory.bank.session(sid)?;
+            let p = (kv_slot as usize) / page;
+            s.block_table.get(p).copied().unwrap_or(0)
+        };
+        let pool_leaf = self.dev.pool.kv_caches()[0].0.clone();
+        let pool_id = match pool_leaf.op() {
+            owl_models::ops::Op::Block { id } => *id,
+            _ => return Ok(()),
+        };
+        let n = row_bytes * page;
+        let face = self.dev.graphs.session.face_mut();
+        // 记名(全量):KV 页 dump 探针的临时块(按 tag 区分调用点)
+        let scratch = face
+            .alloc(
+                owl_iface::contract::Dtype::U32,
+                n / 4,
+                &format!("probe.kv_page.{tag}"),
+            )
+            .await?;
+        let src =
+            owl_iface::contract::Bytes::new(pool_id, n / 4, owl_iface::contract::Dtype::U32, 0);
+        face.copy_block_at(&src, blk as usize * n, &scratch, 0, n)
+            .await?;
+        let mut buf = vec![0u8; n];
+        face.dtoh(&scratch, &mut buf).await?;
+        let _ = face.free(&[scratch.id]).await;
+        std::fs::write(
+            crate::probe_dump::probe_path(&format!("kv-{tag}.bin")),
+            &buf,
+        )
+        .map_err(|e| owl_iface::contract::ModelError::Msg(format!("kv dump 落盘: {e}")))?;
+        let meta = format!(
+            "tag={tag} slot={kv_slot} blk={blk} off={} hkv={hkv} hd={hd} page={page} row_bytes={row_bytes} page_bytes={n}\n",
+            kv_slot as usize % page
+        );
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(crate::probe_dump::probe_path("kv-meta.txt"))
+                .map_err(|e| owl_iface::contract::ModelError::Msg(format!("kv meta: {e}")))?;
+            f.write_all(meta.as_bytes())
+                .map_err(|e| owl_iface::contract::ModelError::Msg(format!("kv meta 写: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// **prefill 收割半(主 rank)**:读 token + 记账 + seed 落地(host 写只在主 rank)
+    pub(crate) async fn harvest_prefill(
+        &mut self,
+        boot: &super::BootCtx,
+        ingress: &mut super::Ingress,
+        tail: Option<crate::exec::prefill_chunk::PrefillTail>,
+        boot_seq: u64,
+    ) -> Result<Option<u32>> {
+        let Some(t) = tail else { return Ok(None) };
+        let h = self.dev.prefill_harvest(t, true).await?;
+        // P1.1:词表切档的设备 token 只是**半表局部** argmax ⇒ 用发布进会话图槽的
+        // 末行半表(两 rank)拼接出全表,host argmax 重算。
+        // 未切档 = 设备 token 原值(逐字节等价)。
+        let token = if self.head_split_active() {
+            let logits = self.read_full_logits("logits").await?;
+            logits
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| {
+                    if v > a.1 {
+                        (i, v)
+                    } else {
+                        a
+                    }
+                })
+                .0 as u32
+        } else {
+            h.token
+        };
+        crate::exec::mfact(boot_seq, "pf.last", token as u64);
+        crate::exec::mfact(boot_seq, "pf.eos", boot.tok.is_eos(token) as u64);
+        if let Some(hb) = h.seed_hidden {
+            ingress.tspec()?.spec_seed_hidden = Some(hb);
+        }
+        Ok(Some(token))
+    }
+}
+
+impl<D: DeviceClient> DeviceSet<D> {
+    /// 单个活跃 turn 的弃置清理(块链归还 / 还 GDN 行 / N4 节点)。
+    /// `turn_id` = 事件与准入口径的 turn id(与 `act.id` 同源,显式传入
+    /// 以免调用方各自猜)。
+    /// **归还本 turn 的 VLM merged 根块**（每 rank 各自的 face）。
+    ///
+    /// `merged` 是 turn 域块（`vlm.merged.copy` / `vlm.merged.peer` / 多图
+    /// combine 根），跨 prefill chunk 被 `drain_turn_stale` 的 keep 集保护；
+    /// turn 结束时必须显式还，否则 N4 审计会把它当未归还（视觉 turn 每图 2 块）。
+    /// 缓存块是 `Owner::Cache`，不在 `merged` 里，不能在这里碰。
+    pub(crate) async fn free_vlm_merged(&mut self, act: &crate::turn::ActiveTurn) {
+        let dev_id = act
+            .vlm
+            .as_ref()
+            .and_then(|v| v.merged.as_ref())
+            .map(|(b, _, _)| b.id);
+        let peer_id = act
+            .vlm_peer
+            .as_ref()
+            .and_then(|v| v.merged.as_ref())
+            .map(|(b, _, _)| b.id);
+        if let Some(id) = dev_id {
+            if let Err(e) = self.dev.graphs.session.face_mut().free(&[id]).await {
+                owl_shared::log_warn!("vlm", "turn 收尾:归还 dev merged 失败: {e}");
+            }
+        }
+        if let Some(id) = peer_id {
+            if let Some(p) = self.peer.as_mut() {
+                if let Err(e) = p.graphs.session.face_mut().free(&[id]).await {
+                    owl_shared::log_warn!("vlm", "turn 收尾:归还 peer merged 失败: {e}");
+                }
+            }
+        }
+    }
+}

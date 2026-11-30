@@ -29,7 +29,7 @@
 
 use std::path::{Path, PathBuf};
 
-use owl_engine::{Engine, EngineConfig, EngineKnobs, TpEngine};
+use owl_engine::{EngineBuilder, EngineConfig, EngineKnobs, TpEngine};
 use owl_iface::contract::ModelError;
 
 const PROMPT: &str = "黄河发源于青藏高原,流经九个省区。";
@@ -79,17 +79,18 @@ async fn load_shards(
     ob: usize,
     dir: &Path,
 ) -> (
-    Vec<Engine<owl_cuda::GpuClient>>,
+    Vec<EngineBuilder<owl_cuda::GpuClient>>,
     Vec<owl_engine::LoadedModel>,
 ) {
-    let mut e0 = Engine::new(cfg_of(oa)).expect("engine(rank0)");
+    let mut e0 = EngineBuilder::new(cfg_of(oa)).expect("engine(rank0)");
     let l0 = e0
         .loader()
         .slice(0, 2)
         .load_qwen35_0_8b(dir)
         .await
         .expect("rank0 分片装载");
-    let mut e1 = Engine::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(rank1)");
+    let mut e1 =
+        EngineBuilder::new_with_ledger(cfg_of(ob), e0.ledger_cell(), 1).expect("engine(rank1)");
     let l1 = e1
         .loader()
         .slice(1, 2)
@@ -105,9 +106,10 @@ async fn drive(
     sid: u64,
 ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
     let mut r = tp.run()?;
-    assert!(r.has_peer(), "TP2 执行态必须带 peer 束");
+    assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
     let (sid, turn) = r.submit_session_ex(Some(sid), PROMPT, MAX_NEW, true)?;
     let prompt_len = r
+        .ingress
         .turn_prompt_len(turn)
         .ok_or_else(|| ModelError::Msg(format!("turn {turn} 提交后取不到 prompt 长度")))?;
     loop {
@@ -120,10 +122,12 @@ async fn drive(
         }
     }
     let toks = r
+        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 账不在")))?;
     let gen = toks[prompt_len..].to_vec();
     let logits = r
+        .device
         .read_output_f32("logits")
         .await?
         .ok_or_else(|| ModelError::Msg("末步 logits 槽缺失".into()))?;

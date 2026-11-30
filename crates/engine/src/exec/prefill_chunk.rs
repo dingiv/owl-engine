@@ -567,10 +567,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // **INT8 split-KV**：原核 grid = ceil(T/64)×Hq；70k 上下文下
         // q tile 数不足以填满 68 SM 时，靠 KV 分片补并行度。
         // 只接单 chunk 上限（scratch max_t）；超限走原核。
-        if let Some(ss) = self.pool.prefill_split_scratch() {
-            if t <= ss.max_t {
-                ctx.prefill_split = Some(ss);
-            }
+        if t <= 1024 {
+            ctx.prefill_split = self.pool.prefill_split_scratch();
         }
         // ── **VLM:本 chunk 的 m-RoPE / 图像注入**(2026-10-20)──
         // 行号表/余弦表按 chunk 行号切;`has_image=false` 的块只装 rope
@@ -630,7 +628,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // DFlash2:同树多根(hidden + 5 taps;CSE 共享前向零额外计算)。
             // 树根 = concat(hidden, taps)(单根 scoped eval 竞技场回收照旧;
             // 块内切片消费 —— SliceView 作根丢偏移,故不走多根 plain eval)
-            let (hidden_full, prefill_taps) = if self.spec_rt.dflash_tap_count > 0 {
+            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {
                 let (h, tp) =
                     self.boot
                         .model
@@ -717,8 +715,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .await?;
                     mrec("dflash.encode", t_de.elapsed());
                     // 探针:concat 父块整块落盘(python 对拍 taps;真块 dtoh)
-                    if host.probes.dflash_probe && !self.spec_rt.mem_dumped2 {
-                        self.spec_rt.mem_dumped2 = true;
+                    if host.probes.dflash_probe && !self.spec_rt.mem_dumped2() {
+                        self.spec_rt.mark_mem_dumped2();
                         let face = self.graphs.session.face_mut();
                         let mut rbuf = vec![0u8; (n_tp + 1) * t * d_model * 2];
                         face.dtoh(&hfb, &mut rbuf).await?;
@@ -896,7 +894,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // DFlash2:同构 concat 单根(taps 随块回收前切片 encode)
             const BISECT_ROW: usize = 520;
             let bisect_on = host.probes.prefill_bisect
-                && self.spec_rt.dflash_tap_count == 0
+                && self.spec_rt.tap_count() == 0
                 && base <= BISECT_ROW
                 && BISECT_ROW < base + t;
             let (tree, prefill_taps) = if bisect_on {
@@ -968,7 +966,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 let tree = TensorOps::of_block(b.id, d.dtype, vec![n * t, d.hidden]);
                 (tree, None)
-            } else if self.spec_rt.dflash_tap_count > 0 {
+            } else if self.spec_rt.tap_count() > 0 {
                 let (h, tp) =
                     self.boot
                         .model

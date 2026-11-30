@@ -39,8 +39,8 @@ const ROPE_QWEN35: RopeFacts = RopeFacts {
     theta: 10_000_000.0,
 };
 
-/// 已装载模型(权重在设备 + tokenizer 解析 + rope 表;[`Engine::run`]
-/// 的输入 —— Engine 见 engine.rs)
+/// 已装载模型(权重在设备 + tokenizer 解析 + rope 表;[`EngineBuilder::run`]
+/// 的输入 —— EngineBuilder 见 engine.rs)
 pub struct LoadedModel {
     pub(crate) model: Arc<Model>,
     pub(crate) tokenizer: Tokenizer,
@@ -129,7 +129,7 @@ pub struct ModelLoader<'a, D: DeviceClient> {
 }
 
 impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
-    /// 构造(工厂;face 由 [`Engine::loader`](crate::Engine::loader) 借出)
+    /// 构造(工厂;face 由 [`EngineBuilder::loader`](crate::EngineBuilder::loader) 借出)
     pub(crate) fn new<'a>(
         face: &'a mut D,
         load: owl_shared::config::LoadCfg,

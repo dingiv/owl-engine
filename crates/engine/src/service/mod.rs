@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! EngineService::boot(spec)                  ← 一次调用：选卡/卡锁/装配/装载/run/就绪
-//!        │  内部 spawn 一条 OS 线程（RunningEngine 非 Send，建/泵/销毁同线程）
+//!        │  内部 spawn 一条 OS 线程（Engine 非 Send，建/泵/销毁同线程）
 //!        ├── EngineClient（Send + Clone）    ← server 只持它：chat/cancel/tokenize/diag/queue_facts
 //!        └── shutdown() → ServiceExit        ← 停通道 + 步边界收摊 + 释放卡锁 + join
 //! ```
@@ -358,12 +358,16 @@ async fn service_main(
     // KV 连续前缀一次写盘；常规 checkpoint 是 64 MiB/5s 小步，长会话来不及。
     // 只对 Normal 做；Fatal/Panic 不把刷盘风险叠到故障路径上。
     if matches!(&reason, ServiceExit::Normal) {
-        if let Err(e) = running.flush_kv_on_shutdown().await {
+        if let Err(e) = running
+            .memory
+            .flush_kv_on_shutdown(&mut running.device, &running.ingress, &running.boot)
+            .await
+        {
             owl_shared::log_warn!("boot", "优雅关停刷盘未完整完成: {e}");
         }
     }
     // ⑤ TP 收尾显式化：peer/host staging 的正规释放口（Drop 只是兜底）
-    if running.has_peer() {
+    if running.device.has_peer() {
         if let Err(e) = running.shutdown_tp().await {
             owl_shared::log_warn!("boot", "TP 收尾失败:{e}");
             if matches!(reason, ServiceExit::Normal) {

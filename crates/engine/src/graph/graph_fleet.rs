@@ -1,8 +1,8 @@
-//! 图族域(2026-10-14 拆分自 running.rs:RunningEngine 万能结构体按
+//! 图族域(2026-10-14 拆分自 running.rs:Engine 万能结构体按
 //! 状态域拆解 —— 本模块收编**全部 GraphPlan 实例**:主会话图 + spec
 //! 三族图桶形阵 + 捕获三态结果)。
 //!
-//! 2026-10-15 第二刀:`Engine::run()` 的四套图装配(主会话图 forward
+//! 2026-10-15 第二刀:`EngineBuilder::run()` 的四套图装配(主会话图 forward
 //! 闭包 / verify 桶形图 / fold+propose 族 / DFlash2 propose 单图)整体
 //! 下沉到本模块 —— run() 只留编排,图拓扑知识全部封装在图族域。
 //!
@@ -83,7 +83,7 @@ pub(crate) struct DepthGraphs<D: DeviceClient> {
     pub fold_batch: Vec<Option<GraphPlan<D>>>,
 }
 
-/// 图族(组合叶;RunningEngine 持有)。字段 pub(crate) 供 exec 直读
+/// 图族(组合叶;Engine 持有)。字段 pub(crate) 供 exec 直读
 /// (`graphs.session.face_mut()` 等),相位扇出走方法。
 pub(crate) struct GraphFleet<D: DeviceClient> {
     /// 主会话图(prefill/decode 主路径;槽 = frontier/pos/kv_len/…)
@@ -417,7 +417,7 @@ impl<D: DeviceClient> GraphFleet<D> {
 // ===========================================================================
 
 /// 装配上下文(boot 侧只读事实的显式快照 —— 图装配零隐式依赖;
-/// `pool` 借用:装配完成后 run() 仍要把 pool 移交 RunningEngine)
+/// `pool` 借用:装配完成后 run() 仍要把 pool 移交 Engine)
 pub(crate) struct FleetBoot<'a> {
     /// 解释器执行环境(捕获期烘焙进各图闭包;EnvProvider: Copy)
     pub(crate) env: EnvProvider,
@@ -1114,7 +1114,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             // E3 设备采样:token = argmax(logits)(f32 数值过线,契约 5)
             // ⚠️ P1.1:stride = **本 rank 的 logits 宽度**(词表切档 = 半表);
             // 用全量 `vocab_size()` 会跨行读(越界)。半表档的 token 只是**局部**
-            // argmax —— 消费面走 host 拼接(见 `RunningEngine::read_full_logits`)。
+            // argmax —— 消费面走 host 拼接(见 `Engine::read_full_logits`)。
             let tok = owl_models::ops::argmax_f32idx(&tree, vocab, 0);
             sc.output("token", &tok)?;
             sc.output("logits", &tree)?;

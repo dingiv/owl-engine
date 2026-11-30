@@ -1,7 +1,7 @@
 //! Store 钩子契约：**Acquire / Release / Maintain** 三个语义钩子。
 //!
 //! 本模块只放**请求与回执类型**；执行臂是
-//! [`RunningEngine::store_hook`](crate::running::RunningEngine::store_hook)
+//! [`Engine::store_hook`](crate::running::Engine::store_hook)
 //! （在 `running.rs`，因为要访问设备/账房的私有方法）。
 //!
 //! # 当前迁移阶段（2026-10-25，Phase 1–4 全部完成）

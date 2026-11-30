@@ -25,10 +25,10 @@ use owl_models::plan::tp::TpPlan;
 use owl_models::tokenizer::Tokenizer;
 use owl_shared::config::TpCommMode;
 
-use crate::engine::{boot_rank, Engine, EngineConfig, RankDev};
+use crate::engine::{boot_rank, EngineBuilder, EngineConfig, RankDev};
 use crate::graph_plan::PlanOutcome;
 use crate::loader::LoadedModel;
-use crate::running::RunningEngine;
+use crate::running::Engine;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -263,7 +263,7 @@ pub(crate) struct TpRank<D: DeviceClient> {
 /// 装配入口 = [`TpEngine::assemble`](真机:自动探测 caps)/
 /// [`TpEngine::assemble_with_caps`](显式能力事实:测试与自定义后端)。
 pub struct TpEngine<D: DeviceClient> {
-    /// **共享账本单元**(两 rank 合流到同一本;`RunningEngine` 侧 store 用它)
+    /// **共享账本单元**(两 rank 合流到同一本;`Engine` 侧 store 用它)
     ledger: owl_store::SharedLedger,
     /// 两 rank 束(**face 类型 = `DeviceHandle<D>`**:D 是内核后端客户端的类型,
     /// 对上层签名保持 `TpEngine<GpuClient>` 不变)
@@ -283,7 +283,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
     /// [`TpEngine::assemble`] 的真机握手路)—— 本函数只做:参数校验 →
     /// 每 rank `boot_rank`(分片 spec/池/图 + `TpCtx` 注入)。
     async fn assemble_with_staging_inner(
-        engines: Vec<Engine<D>>,
+        engines: Vec<EngineBuilder<D>>,
         loadeds: Vec<LoadedModel>,
         staging0: &TpStaging,
         staging1: &TpStaging,
@@ -291,7 +291,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
         let world = loadeds.len();
         if world != 2 {
             return loud(format!(
-                "TP v1 只支持 world = 2(得 {world};单卡走 Engine::run)"
+                "TP v1 只支持 world = 2(得 {world};单卡走 EngineBuilder::run)"
             ));
         }
         if engines.len() != world {
@@ -312,7 +312,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
         // 非空就说明 rank1 在接管之前已经记过账(事件落进了没人读的孤儿账)。
         //
         // 例外 = **两 rank 本来就同一本书**(调用方已在装载前用
-        // `Engine::new_with_ledger` 合流):此时 `cell1` 与 `cell0` 是同一个
+        // `EngineBuilder::new_with_ledger` 合流):此时 `cell1` 与 `cell0` 是同一个
         // `Arc`,“rank1 自己的单元”就**是**主账 —— 它的在借记录正是两侧装载
         // 刚记下的,不是孤儿账。判据归零由同一性接管。
         if !std::sync::Arc::ptr_eq(&cell0, &cell1) {
@@ -321,7 +321,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 return loud(format!(
                     "TP rank1 事件账未合流:它自己的单元已有 {n} 条在借记录(孤儿账)—— \
                      接管必须发生在任何分配之前;修法 = rank1 用 \
-                     `Engine::new_with_ledger(cfg1, rank0.ledger_cell(), 1)` 构造"
+                     `EngineBuilder::new_with_ledger(cfg1, rank0.ledger_cell(), 1)` 构造"
                 ));
             }
         }
@@ -473,7 +473,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
 
     /// **进执行态**(S4 ⑤-K3):rank0 束 = 主设备面,rank1 束 = `peer`
     /// (设备侧程序镜像目标);host 侧账本单一(tokenizer/会话/旋钮取 rank0)。
-    pub fn run(self) -> Result<crate::running::RunningEngine<DeviceHandle<D>>> {
+    pub fn run(self) -> Result<crate::running::Engine<DeviceHandle<D>>> {
         let boot = self.boot; // Copy:先取(下一行 `self.ranks` 会被 part-move)
         let mut it = self.ranks.into_iter();
         let r0 = it
@@ -556,7 +556,7 @@ impl TpEngine<GpuClient> {
     /// staging 并在成功时 clone 进 rank 束 ⇒ 失败路径仍持有原始 staging，
     /// 这里用预先克隆的 face 把双块 `PeerRelease`/`HostRelease` 掉。
     async fn assemble_with_staging(
-        engines: Vec<Engine<GpuClient>>,
+        engines: Vec<EngineBuilder<GpuClient>>,
         loadeds: Vec<LoadedModel>,
         staging0: TpStaging,
         staging1: TpStaging,
@@ -577,7 +577,7 @@ impl TpEngine<GpuClient> {
     /// 装载在调用方手里完成(每 rank `engine.loader().slice(id, world)` ——
     /// 确定性分片协议,零协调)。
     pub async fn assemble(
-        engines: Vec<Engine<GpuClient>>,
+        engines: Vec<EngineBuilder<GpuClient>>,
         loadeds: Vec<LoadedModel>,
     ) -> Result<Self> {
         Self::assemble_with(engines, loadeds, TpOpts::default()).await
@@ -585,7 +585,7 @@ impl TpEngine<GpuClient> {
 
     /// 同 [`Self::assemble`],但显式给装配选项(生产入口用;测试默认走 `assemble`)。
     pub async fn assemble_with(
-        engines: Vec<Engine<GpuClient>>,
+        engines: Vec<EngineBuilder<GpuClient>>,
         loadeds: Vec<LoadedModel>,
         opts: TpOpts,
     ) -> Result<Self> {
@@ -650,7 +650,7 @@ impl TpEngine<GpuClient> {
         //
         // ⚠️ **合流必须在装载之前**(2026-10-20 定谳):装载即发事件(0.8B 实测
         // 312 条)⇒ 事后接管会把这批事件丢进孤儿账(后续归还全是幽灵)。
-        // 调用方式 = `Engine::new_with_ledger(cfg1, rank0.ledger_cell(), 1)`;
+        // 调用方式 = `EngineBuilder::new_with_ledger(cfg1, rank0.ledger_cell(), 1)`;
         // 此处这次 adopt 是**幂等复核**(同一本书 ⇒ 零事件丢失风险 ⇒ 放行),
         // 未按纪律构造的调用方在这里**响亮拒**。
         face1.set_dev_rank(1);
@@ -659,7 +659,7 @@ impl TpEngine<GpuClient> {
             .map_err(|e| {
                 ModelError::Msg(format!(
                     "TP rank1 事件账合流失败:{e}\n  ⇒ 修法:rank1 必须**装载前**用 \
-                     `Engine::new_with_ledger(cfg1, rank0.ledger_cell(), 1)` 构造 \
+                     `EngineBuilder::new_with_ledger(cfg1, rank0.ledger_cell(), 1)` 构造 \
                      (装载即发事件,boot 期判据容不下事后接管)"
                 ))
             })?;
@@ -674,12 +674,12 @@ impl TpEngine<GpuClient> {
         }
         // ── ③ 通用装配(每 rank boot_rank;图捕获在此发生)──────────────
         let engines = vec![
-            Engine::from_handle(cfg, face0, cell0.clone(), boot0)
+            EngineBuilder::from_handle(cfg, face0, cell0.clone(), boot0)
                 .map_err(|e| ModelError::Msg(format!("TP 重装 rank0 引擎壳失败:{e}")))?,
             // **rank1 用自己的 cfg/boot 快照**（F-04）：`boot1.live_at_new` 是
             // rank1 装载前的基线，`assemble_with_staging` 的 per-card 权重账
             // 靠它；传 `boot0` 会把 rank0 的基线摊到 rank1。
-            Engine::from_handle(cfg1, face1, cell0.clone(), boot1)
+            EngineBuilder::from_handle(cfg1, face1, cell0.clone(), boot1)
                 .map_err(|e| ModelError::Msg(format!("TP 重装 rank1 引擎壳失败:{e}")))?,
         ];
         Self::assemble_with_staging(engines, loadeds, staging0, staging1).await
@@ -700,7 +700,7 @@ impl TpEngine<GpuClient> {
     /// 超时即判据之一:若这里挂死,说明该卡上的核并发调度不成立(而不是
     /// 协议错 —— 协议面已由跨卡档覆盖)。
     pub async fn assemble_same_device(
-        engines: Vec<Engine<GpuClient>>,
+        engines: Vec<EngineBuilder<GpuClient>>,
         loadeds: Vec<LoadedModel>,
     ) -> Result<Self> {
         if engines.len() != 2 || loadeds.len() != 2 {
@@ -738,7 +738,7 @@ impl TpEngine<GpuClient> {
             .map_err(|e| {
                 ModelError::Msg(format!(
                     "同卡档 rank1 事件账合流失败:{e}\n  ⇒ 修法:rank1 必须**装载前**用 \
-                     `Engine::new_with_ledger(cfg1, rank0.ledger_cell(), 1)` 构造"
+                     `EngineBuilder::new_with_ledger(cfg1, rank0.ledger_cell(), 1)` 构造"
                 ))
             })?;
         let uuid = caps0.uuid.clone();
@@ -752,12 +752,12 @@ impl TpEngine<GpuClient> {
         )
         .await?;
         let engines = vec![
-            Engine::from_handle(cfg, face0, cell0.clone(), boot0)
+            EngineBuilder::from_handle(cfg, face0, cell0.clone(), boot0)
                 .map_err(|e| ModelError::Msg(format!("同卡档重装 rank0 引擎壳失败:{e}")))?,
             // 同卡档两 rank 共用一张卡，但 rank1 的 boot 快照仍是它自己构造时的
             // 读数（同卡场景两者通常相同）；保持 per-rank 语义，别把 rank0 的
             // 基线摊过来（与 `assemble_with` 同律）。
-            Engine::from_handle(cfg1, face1, cell0.clone(), boot1)
+            EngineBuilder::from_handle(cfg1, face1, cell0.clone(), boot1)
                 .map_err(|e| ModelError::Msg(format!("同卡档重装 rank1 引擎壳失败:{e}")))?,
         ];
         Self::assemble_with_staging(engines, loadeds, staging0, staging1).await
@@ -959,7 +959,7 @@ async fn retire_rank(dev: &mut RankDev<DeviceHandle<GpuClient>>, tag: &str) -> O
 }
 
 /// 单 rank 的 staging 游标三元组(`(produced, consumed, err)`;见
-/// [`RunningEngine::tp_staging_state`])。
+/// [`crate::running::DeviceSet::tp_staging_state`])。
 async fn staging_state_of(dev: &mut RankDev<DeviceHandle<GpuClient>>) -> Result<(u64, u64, u32)> {
     let Some(tp) = dev.boot.tp.clone() else {
         return loud("TP staging: 无 TpCtx(装配路径错)");
@@ -982,7 +982,7 @@ async fn staging_state_of(dev: &mut RankDev<DeviceHandle<GpuClient>>) -> Result<
     ))
 }
 
-impl RunningEngine<DeviceHandle<GpuClient>> {
+impl crate::running::DeviceSet<DeviceHandle<GpuClient>> {
     /// **TP staging 游标三元组**(诊断出口;文档 §20.4 的工具口):
     /// `(rank0 的 (produced, consumed, err), rank1 的同款)`;单卡 = `None`。
     ///
@@ -997,7 +997,9 @@ impl RunningEngine<DeviceHandle<GpuClient>> {
         let b = staging_state_of(p).await?;
         Ok(Some((a, b)))
     }
+}
 
+impl Engine<DeviceHandle<GpuClient>> {
     /// **执行态 TP 收尾**(T1 门与生产停止路径共用):rank0 束 + peer 束各走
     /// [`retire_rank`](卸图 → `PeerRelease`)。
     ///
@@ -1006,28 +1008,34 @@ impl RunningEngine<DeviceHandle<GpuClient>> {
     /// (rank 束 = `RankDev`,staging 句柄在 `dev.boot.tp` 里 —— 同一笔分配)。
     /// 非 TP 态(无 peer 束)⇒ **响亮拒**(收尾路径错,不是静默空跑)。
     pub async fn shutdown_tp(mut self) -> Result<()> {
-        if self.peer.is_none() {
+        if self.device.peer.as_mut().is_none() {
             return loud("shutdown_tp: 本引擎不是 TP 态(无 peer 束;单卡请走 Drop)");
         }
         let mut first: Option<ModelError> = None;
-        let host = self.dev.boot.tp.as_ref().is_some_and(|tp| tp.host_own != 0);
+        let host = self
+            .device
+            .dev
+            .boot
+            .tp
+            .as_ref()
+            .is_some_and(|tp| tp.host_own != 0);
         if host {
             // host owner 在 rank0:先收 rank1 的 attach
-            if let Some(peer) = self.peer.as_mut() {
+            if let Some(peer) = self.device.peer.as_mut() {
                 if let Some(e) = retire_rank(peer, "rank1").await {
                     first = Some(e);
                 }
             }
-            if let Some(e) = retire_rank(&mut self.dev, "rank0").await {
+            if let Some(e) = retire_rank(&mut self.device.dev, "rank0").await {
                 if first.is_none() {
                     first = Some(e);
                 }
             }
         } else {
-            if let Some(e) = retire_rank(&mut self.dev, "rank0").await {
+            if let Some(e) = retire_rank(&mut self.device.dev, "rank0").await {
                 first = Some(e);
             }
-            if let Some(peer) = self.peer.as_mut() {
+            if let Some(peer) = self.device.peer.as_mut() {
                 if let Some(e) = retire_rank(peer, "rank1").await {
                     if first.is_none() {
                         first = Some(e);

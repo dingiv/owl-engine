@@ -69,20 +69,20 @@ pub use serve::{session, turn};
 
 pub(crate) use graph::graph_fleet;
 pub(crate) use kernels::kernel_cfg;
-pub(crate) use mem::{disk_io, state, store_hook};
+pub(crate) use mem::{disk_io, host_runtime, state, store_hook};
 pub(crate) use parallel::tp;
 pub(crate) use perf::probe_dump;
 pub(crate) use sched::{housekeeping, sched_policy, scheduler, select};
 pub(crate) use serve::msg_boundary;
-pub(crate) use spec::spec_runtime;
+pub(crate) use spec::{draft_ring, spec_runtime};
 pub(crate) use vision::{img_evict, vlm};
 
 // engine 门面(2026-10-01 拆分:原单文件 1782 行 → 六户;对外路径经
-// re-export 保持不变 —— owl_engine::{Engine, EngineConfig,
-// LoadedModel, ModelLoader, RunningEngine})
+// re-export 保持不变 —— owl_engine::{EngineBuilder, EngineConfig,
+// LoadedModel, ModelLoader, Engine})
 pub(crate) mod engine;
 pub(crate) mod loader;
-pub(crate) mod running;
+pub mod running;
 /// **引擎服务面**（init + 泵 + Send 句柄；2026-11-15 业务下沉 P1）
 pub mod service;
 /// 诊断投影类型（`/debug/*` 的稳定形状；server 不认后端类型 —— P3）
@@ -90,7 +90,7 @@ pub use service::diag::{launch_trace, BlockRow, LaunchRow, LaunchTrace};
 /// **装载前预检**（`--check` 的检查点事实；2026-11-16 业务下沉 P2）
 pub mod preflight;
 
-pub use engine::{Engine, EngineConfig, EngineKnobs, PREFILL_TAIL_MERGE};
+pub use engine::{EngineBuilder, EngineConfig, EngineKnobs, PREFILL_TAIL_MERGE};
 pub use owl_iface::handle::{AssetClass, DeviceHandle, Owner};
 
 /// **DFlash2 草稿权重的块名前缀**(事件账/`/debug/vram` 共用的唯一词表)。
@@ -105,7 +105,7 @@ pub const DRAFT_WEIGHT_PREFIXES: &[&str] = &[
     "repack.layers.",
 ];
 
-/// **GPU 设备面类型糖**(内核后端 + 事件账钩子):`RunningEngine`/`TpEngine` 的
+/// **GPU 设备面类型糖**(内核后端 + 事件账钩子):`Engine`/`TpEngine` 的
 /// 公共签名用它 —— 上层不必手写嵌套泛型(2026-10-19 步 3)。
 pub type GpuFace = DeviceHandle<owl_cuda::GpuClient>;
 pub use loader::{LoadedModel, ModelLoader};
@@ -129,7 +129,7 @@ pub fn embed_plan_of(eq: owl_shared::config::EmbedQuant) -> Option<owl_models::m
     }
 }
 pub use graph_plan::{GraphPlan, GraphPlanDesc, PlanOutcome};
-pub use running::{RunningEngine, TokenizeReply};
+pub use running::{DeviceSet, Engine, Ingress, Memory, Telemetry, TokenizeReply};
 pub use service::{
     BatchStatsSnapshot, BootSpec, Booted, DeviceOpts, DiagSnapshot, EngineClient, EngineService,
     QueueFacts, ServiceExit, StepGate, StreamEvent,

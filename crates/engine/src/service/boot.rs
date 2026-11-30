@@ -8,7 +8,7 @@
 //! ```
 //!
 //! 线程纪律：本函数**在引擎线程内**跑（`EngineService::boot` spawn 的那条）；
-//! `RunningEngine` 非 Send，建/泵/销毁必须同线程。失败 = 结构化 `Err` 经
+//! `Engine` 非 Send，建/泵/销毁必须同线程。失败 = 结构化 `Err` 经
 //! `ready` 交回 `boot`（server 不参与任何装配细节）。
 
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use owl_iface::contract::ModelError;
 
 use super::devices::{resolve_devices, Devices};
-use crate::engine::{Engine, EngineConfig};
+use crate::engine::{EngineBuilder, EngineConfig};
 use crate::Result;
 use crate::{LoadArm, LoadIntent, LoadedModel, TpEngine, TpOpts};
 
@@ -81,7 +81,7 @@ pub fn resolve(spec: &BootSpec) -> Result<Devices> {
 pub async fn assemble(
     spec: &BootSpec,
     devices: &Devices,
-) -> Result<(crate::RunningEngine<crate::GpuFace>, Booted)> {
+) -> Result<(crate::Engine<crate::GpuFace>, Booted)> {
     let t0 = std::time::Instant::now();
     let world = devices.world();
     // **装载白名单在此判死**（非白名单组合 = boot 期拒，不等到装载到一半才报缺键）；
@@ -112,7 +112,7 @@ pub async fn assemble(
     let running = match world {
         // ── 单卡档（装载 = 恒等分片，与 TP 走同一个 load_shard）──────────
         1 => {
-            let mut engine = Engine::new(engine_cfg(devices.device()))?;
+            let mut engine = EngineBuilder::new(engine_cfg(devices.device()))?;
             vram_phase("engine:context", engine.mem_info().await, &mut phase_used);
             owl_shared::log_info!("boot", "设备绑定 {:.2}s", t0.elapsed().as_secs_f32());
             let model = load_shard(spec, arm, &intent, &mut engine, 0, 1).await?;
@@ -133,11 +133,11 @@ pub async fn assemble(
         // ── TP 档（world = 2；rank 序 = devices 列表序）────────────────────
         2 => {
             let ord = devices.ordinals();
-            let mut engine0 = Engine::new(engine_cfg(ord[0]))?;
+            let mut engine0 = EngineBuilder::new(engine_cfg(ord[0]))?;
             vram_phase("engine:context", engine0.mem_info().await, &mut phase_used);
             // rank1 的账本/设备序**在装载前**从 rank0 接过（装载即发事件）
             let mut engine1 =
-                Engine::new_with_ledger(engine_cfg(ord[1]), engine0.ledger_cell(), 1)?;
+                EngineBuilder::new_with_ledger(engine_cfg(ord[1]), engine0.ledger_cell(), 1)?;
             let (join0, join1) = std::thread::scope(|scope| {
                 let h0 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine0, 0, 2, "rank0"));
                 let h1 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine1, 1, 2, "rank1"));
@@ -207,7 +207,7 @@ pub async fn assemble(
             spec.step_gate.every
         );
     }
-    let capture = format!("{:?}", running.capture_outcome());
+    let capture = format!("{:?}", running.device.capture_outcome());
     Ok((
         running,
         Booted {
@@ -225,7 +225,7 @@ fn load_rank(
     spec: &BootSpec,
     arm: LoadArm,
     intent: &LoadIntent,
-    engine: &mut Engine<owl_cuda::GpuClient>,
+    engine: &mut EngineBuilder<owl_cuda::GpuClient>,
     rank: usize,
     world: usize,
     tag: &'static str,
@@ -250,7 +250,7 @@ async fn load_shard(
     spec: &BootSpec,
     arm: LoadArm,
     intent: &LoadIntent,
-    engine: &mut Engine<owl_cuda::GpuClient>,
+    engine: &mut EngineBuilder<owl_cuda::GpuClient>,
     rank: usize,
     world: usize,
 ) -> Result<LoadedModel> {
