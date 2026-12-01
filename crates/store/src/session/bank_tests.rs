@@ -461,3 +461,94 @@ fn latest_reusable_snap_prefers_newer_tail_over_old_msg_snap() {
         "过期口径必须取更新的 Tail"
     );
 }
+
+fn img_span(text_start: usize, text_end: usize) -> ImgSpan {
+    ImgSpan {
+        start: text_start,
+        end: text_end,
+        text_start,
+        text_end,
+        pad_before: 0,
+        pad_after: 0,
+        grid: (1, 1, 1),
+        evict: true,
+        img_tag: 0,
+    }
+}
+
+/// **图像内容变化不得让会话身份断掉**（2026-12-01）。
+///
+/// 两轮文本骨架相同、只换截图：严格 token 前缀只到第一张图，必须由
+/// 文本投影匹配接住；否则每轮新建会话，图片无感删除永远拿不到旧 spans。
+#[test]
+fn match_prefix_text_only_accepts_image_content_change() {
+    let mut st = SessionTable::new();
+    let mut old: Vec<u32> = (0..40).collect();
+    old.extend(900..910);
+    old.extend(40..60);
+    old.extend(910..920);
+    old.extend(60..80);
+    {
+        let (_, s) = st.get_or_create(Some(1)).expect("建会话");
+        s.tokens = old;
+        s.prompt_boundary = s.tokens.len();
+        s.img_spans = vec![img_span(40, 50), img_span(70, 80)];
+    }
+    let busy = std::collections::HashSet::new();
+
+    let mut next: Vec<u32> = (0..40).collect();
+    next.extend(800..810);
+    next.extend(40..60);
+    next.extend(810..820);
+    next.extend(60..80);
+    // 现有 `at_image` 快路只认到图像起点（40 tok）；投影必须能给出完整文本骨架。
+    assert_eq!(st.match_prefix(&next, 32, &busy), Some((1, 40)));
+    let projected: Vec<u32> = (0..80).collect();
+    assert_eq!(
+        st.match_prefix_text_only(&projected, 32, &busy),
+        Some((1, 80)),
+        "文本投影完整覆盖 ⇒ 同一会话"
+    );
+}
+
+/// 文本骨架在图像后分叉 ⇒ 投影覆盖不住旧账，不得认错。
+#[test]
+fn match_prefix_text_only_rejects_diverged_text_after_image() {
+    let mut st = SessionTable::new();
+    let mut old: Vec<u32> = (0..40).collect();
+    old.extend(900..910);
+    old.extend(40..60);
+    {
+        let (_, s) = st.get_or_create(Some(2)).expect("建会话");
+        s.tokens = old;
+        s.prompt_boundary = s.tokens.len();
+        s.img_spans = vec![img_span(40, 50)];
+    }
+    let busy = std::collections::HashSet::new();
+    let mut projected: Vec<u32> = (0..40).collect();
+    projected.extend(700..720);
+    assert_eq!(st.match_prefix_text_only(&projected, 32, &busy), None);
+}
+
+/// 滑窗删最老图：删除后的文本投影与旧账完全一致，仍应认作同一会话。
+#[test]
+fn match_prefix_text_only_accepts_oldest_image_deletion() {
+    let mut st = SessionTable::new();
+    let mut old: Vec<u32> = (0..20).collect();
+    old.extend(900..910);
+    old.extend(20..40);
+    old.extend(910..920);
+    old.extend(40..60);
+    {
+        let (_, s) = st.get_or_create(Some(3)).expect("建会话");
+        s.tokens = old;
+        s.prompt_boundary = s.tokens.len();
+        s.img_spans = vec![img_span(20, 30), img_span(50, 60)];
+    }
+    let busy = std::collections::HashSet::new();
+    let projected: Vec<u32> = (0..60).collect();
+    assert_eq!(
+        st.match_prefix_text_only(&projected, 32, &busy),
+        Some((3, 60))
+    );
+}

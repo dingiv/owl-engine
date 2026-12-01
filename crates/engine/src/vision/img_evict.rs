@@ -207,10 +207,26 @@ pub fn layout_multi_delete(
 
     // 非尾快照必须是**幸存页**上的边界：落到被删页 = GDN 态包含新 prefix
     // 之外的 token（即使它后面没有幸存页，也已经“算过头”）。
+    //
+    // **例外：删除起点本身**（2026-12-01）。边界 `first_changed_page` 的
+    // GDN 态只覆盖它**之前**的页（新 prefix 的首段），不含被删图片；它虽然
+    // 不是幸存页，但正是“删点前的完整前缀”。702b 把图前锚点从图片起点
+    // 改成前一页后，图片恰好从页边界开始时（首图在 32/0 页）前一页被
+    // `a > 0` 过滤 ⇒ 整个会话没有任何可用恢复点，删除永远不吸收。这里
+    // 重新承认删除起点边界；图前锚点同时保留起点与前一页。
     let mut best: Option<(usize, usize)> = None; // (覆盖幸存页数, 旧页号)
+    if first_changed_page > 0
+        && target_pages >= first_changed_page
+        && snap_pages.binary_search(&first_changed_page).is_ok()
+    {
+        best = Some((first_changed_page, first_changed_page));
+    }
     for (idx, &p) in survivors.iter().enumerate().take(target_pages) {
         if snap_pages.binary_search(&p).is_ok() {
-            best = Some((idx + 1, p));
+            let cand = idx + 1;
+            if best.map_or(true, |(used, _)| cand > used) {
+                best = Some((cand, p));
+            }
         }
     }
     let Some((used_pages, old_page)) = best else {
@@ -223,6 +239,32 @@ pub fn layout_multi_delete(
         used_pages,
         restore: GapRestore::OldBoundary(old_page),
     }))
+}
+
+/// 图像项在 token 序列里的**完整区间**（含可选 vision_start/end 标记）。
+///
+/// 会话身份投影用：图像占位 token 在所有图片上字面相同，只有把整段
+/// （含标记）剥掉，才能比较“文本骨架”。
+pub fn image_text_ranges(
+    ids: &[u32],
+    image_token: u32,
+    vision_start: Option<u32>,
+    vision_end: Option<u32>,
+) -> Vec<(usize, usize)> {
+    image_runs(ids, image_token)
+        .into_iter()
+        .map(|(rs, re)| {
+            let start = match vision_start {
+                Some(t) if rs > 0 && ids[rs - 1] == t => rs - 1,
+                _ => rs,
+            };
+            let end = match vision_end {
+                Some(t) if re < ids.len() && ids[re] == t => re + 1,
+                _ => re,
+            };
+            (start, end)
+        })
+        .collect()
 }
 
 /// 图像占位游程(`[start, end)`,**仅 image token 本身**,不含标记)。
@@ -941,7 +983,8 @@ pub fn block_tags_pos(
 
 /// **可删图前的快照锚点**（2026-11-13，纯函数）。
 ///
-/// 返回**每一张 `evict` 标记图段之前最后一个幸存页**的边界（升序、去重）。
+/// 返回每张 `evict` 标记图的**段起点 + 前一页**边界（升序、去重）：
+/// 段起点是删点前的完整前缀，前一页是起点快照缺失时的幸存页兜底。
 ///
 /// # 为什么需要它
 ///
@@ -965,10 +1008,14 @@ pub fn evict_snap_points(spans: &[ImgSpan], prompt_len: usize, page: usize) -> V
     if page == 0 || spans.is_empty() || prompt_len <= page {
         return Vec::new();
     }
+    // **两个都拍**（2026-12-01）：图片起点是“删点前的完整前缀”边界，
+    // `layout_multi_delete` 现在承认删除起点快照；前一页是起点快照缺失时
+    // 的幸存页兜底。702b 只留前一页，首图恰好从页边界开始（start=32/0）
+    // 时前一页为 0 被过滤，删除永远没有恢复点。
     let mut pts: Vec<usize> = spans
         .iter()
         .filter(|sp| sp.evict)
-        .map(|sp| sp.start.saturating_sub(page) / page * page)
+        .flat_map(|sp| [sp.start, sp.start.saturating_sub(page)])
         .filter(|&a| a > 0 && a < prompt_len)
         .collect();
     pts.sort_unstable();
@@ -1540,6 +1587,16 @@ mod tests {
         }
     }
 
+    /// 图像项区间必须包含 vision_start/end，供身份投影整段剥掉。
+    #[test]
+    fn image_text_ranges_include_markers() {
+        let ids = [7u32, VS, IMG, IMG, VE, 8, VS, IMG, VE, 9];
+        assert_eq!(
+            super::image_text_ranges(&ids, IMG, Some(VS), Some(VE)),
+            vec![(1, 5), (6, 9)]
+        );
+    }
+
     /// **非连续多图全删**（2026-11-13 真机：旧图分散在多个 tool result，
     /// 新图整体追加到末尾）。验证：多段范围全部识别、幸存文本保留。
     #[test]
@@ -1815,22 +1872,22 @@ mod tests {
         // 无图 / 全部未标记 ⇒ 不拍
         assert!(evict_snap_points(&[], 320, page).is_empty());
         assert!(evict_snap_points(&[span(64, 64, 32, 96, false)], 320, page).is_empty());
-        // 一张可删图 ⇒ 图前最后一个幸存页（不是图片起点，起点页会被删）
+        // 一张可删图 ⇒ **起点 + 前一页**：起点是删点前的完整前缀边界，
+        // 前一页是起点快照缺失时的幸存页兜底。
         assert_eq!(
             evict_snap_points(&[span(64, 64, 32, 96, true)], 320, page),
-            vec![32]
+            vec![32, 64]
         );
-        // 同游程两段（无文本间隔）⇒ **各段起点都出点**（只删后一张时，
-        // 前一张的页仍可复用）；顺序升序。
+        // 同游程两段（无文本间隔）⇒ 每段的起点/前一页都出点；顺序升序。
         let run = [span(64, 64, 32, 96, true), span(160, 64, 96, 160, true)];
-        assert_eq!(evict_snap_points(&run, 320, page), vec![32, 128]);
-        // 中间夹未标记图 ⇒ 只出可删的那两张
+        assert_eq!(evict_snap_points(&run, 320, page), vec![32, 64, 128, 160]);
+        // 中间夹未标记图 ⇒ 可删图起点 32/160 + 前一页 128（首图前一页 0 丢）
         let mixed = [
             span(32, 32, 16, 48, true),
             span(64, 64, 48, 112, false),
             span(160, 64, 112, 176, true),
         ];
-        assert_eq!(evict_snap_points(&mixed, 320, page), vec![128]);
+        assert_eq!(evict_snap_points(&mixed, 320, page), vec![32, 128, 160]);
         // 首块之前 / 链外 ⇒ 丢弃（0 边界没有可复用前缀；96 == prompt_len 不在链内）
         assert_eq!(
             evict_snap_points(
@@ -1839,7 +1896,7 @@ mod tests {
                 page
             ),
             vec![64],
-            "首图前无页(0)丢弃；96 图的前一页 64 仍可用"
+            "首图前无页(0)丢弃；96 图起点越界，前一页 64 保留"
         );
         // prompt 太短 / page 关 ⇒ 空；图起点在 prompt 内时前一页仍可拍
         assert_eq!(
@@ -1982,6 +2039,26 @@ mod tests {
         assert_eq!(l.survivors[..3], [0, 1, 3]);
         assert_eq!(l.hash_prefix_pages(), 2);
         assert_eq!(l.hash_recompute_pages(), 2..3);
+
+        // ②b **删除起点快照**：删除首图时，边界 2 的 GDN 态只覆盖新
+        //    prefix 的前两页，虽然页 2 被删仍合法（702b 的图前锚点改动后
+        //    必须承认它，否则首图从页边界开始时会丢掉唯一恢复点）。
+        let l = layout_multi_delete(old_blocks, page, &ranges, 9 * page, &[2], false)
+            .expect("layout")
+            .expect("删除起点边界 2 应可恢复");
+        assert_eq!(l.used_pages, 2);
+        assert_eq!(l.restore, GapRestore::OldBoundary(2));
+        assert_eq!(l.hash_prefix_pages(), 2);
+        assert_eq!(l.hash_recompute_pages(), 2..2);
+        assert_eq!(l.survivors[..2], [0, 1]);
+        // 删除区间**内部**的页（3 不是 first_changed）不得作为恢复点。
+        let wide = vec![del(2 * page, 4 * page)];
+        assert!(
+            layout_multi_delete(old_blocks, page, &wide, 9 * page, &[3], false)
+                .expect("layout")
+                .is_none(),
+            "删除区间内部的快照包含被删 token ⇒ 必须拒绝"
+        );
 
         // ③ 有尾快照但公共前缀不足：绝不能拿尾快照恢复（GDN 态越过缓存面）。
         let l = layout_multi_delete(old_blocks, page, &ranges, 7 * page, &[8], true)

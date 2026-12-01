@@ -96,6 +96,14 @@ fn is_text_part(p: &Value) -> bool {
     !is_image_part(p) && p.get("text").is_some()
 }
 
+const TOOL_IMAGE_MARKER: &str = "Attached image(s) from tool result";
+
+/// `s` 末尾的连续空白（Unicode whitespace；tokenizer 前字符串坐标）。
+fn trailing_whitespace(s: &str) -> &str {
+    let end = s.trim_end_matches(|c: char| c.is_whitespace()).len();
+    &s[end..]
+}
+
 impl ChatRequest {
     /// 结构校验:非法 → 400(不静默、不猜)
     pub fn validate(&self) -> Result<(), String> {
@@ -249,6 +257,19 @@ impl ChatRequest {
             let Some(arr) = m.get_mut("content").and_then(Value::as_array_mut) else {
                 continue;
             };
+            // **客户端会随图片删除追加 `End of tool result.`**（2026-12-01
+            // 真实 agent 现场）：上一轮没有、这一轮突然多出一段文本，
+            // 前缀在图片之前就分叉。这个标记是 harness 的结束哨兵，不是
+            // 模型内容；统一在服务面剥掉，保证同一 tool result 的文本账
+            // 跨轮稳定（图片删除识别才不会被这段文本打断）。
+            let before_parts = arr.len();
+            arr.retain(|p| {
+                !(is_text_part(p)
+                    && p.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.trim() == "End of tool result."))
+            });
+            changed += before_parts.saturating_sub(arr.len());
             let has_image = arr.iter().any(is_image_part);
             let text_parts = arr.iter().filter(|p| is_text_part(p)).count();
             // **删图后的 tool 截图文本仍要保留边界换行**（2026-11-26）：
@@ -297,63 +318,95 @@ impl ChatRequest {
         changed
     }
 
-    /// **删图后的 tool 截图文本：把模板 `|trim` 剪掉的分隔换行补回渲染结果**
-    /// （2026-11-26）。
+    /// **tool 截图文本块的尾部空白计划**（2026-12-01，幂等 API）。
     ///
-    /// 为什么不在 `normalize_multipart_text` 里做：客户端删掉 image part 后，
-    /// 该 content 只剩最后一个 text part，模板对最后一段做 `|trim`，即使
-    /// 请求侧补了 `\n` 也会被剪掉。这里只在**渲染后**、且该消息确实不再带图
-    /// 且文本含 tool 截图标记时，把 `text\n` 扩成 `text\n\n`；普通文本
-    /// 不碰。目标 = 与上一轮“text + image part”渲染出的消息分隔逐 token 一致，
-    /// 让引擎的删点识别不在图片之前分叉。
-    pub(crate) fn restore_removed_tool_image_newlines(prompt: &str, messages: &[Value]) -> String {
-        const MARKER: &str = "Attached image(s) from tool result";
-        let mut out = prompt.to_string();
-        for m in messages {
+    /// 模板对每条消息的整个 content 做 `|trim`：带图消息的尾部是图片，
+    /// 文本尾部的 `\n` 是内部空白，不会被剪；图片被客户端删掉后该文本
+    /// 变成消息尾部，`|trim` 会把它剪掉，导致删点前一个 token 分叉。
+    ///
+    /// 这里不猜 token，只记录**渲染后应恢复的文本尾部空白**：
+    /// - 仍带图的消息 = `None`（渲染尾部是图片，不需要恢复）；
+    /// - 删图后只剩一段 tool 截图壳文本 = `Some(该文本的尾部空白)`；
+    /// - 其它形状 = `Some("")`，不碰。
+    ///
+    /// 调用顺序必须是 `normalize_multipart_text()` 之后：该函数会剥掉
+    /// harness 哨兵并给 text part 补边界 `\n`，计划看到的正是渲染输入。
+    /// 计划只依赖当前请求，不依赖上一轮状态，因此可重复生成。
+    pub(crate) fn tool_image_block_suffixes(&self) -> Vec<Option<String>> {
+        let mut plan = Vec::new();
+        for m in &self.messages {
             if m.get("role").and_then(Value::as_str) != Some("user") {
                 continue;
             }
             let Some(arr) = m.get("content").and_then(Value::as_array) else {
                 continue;
             };
-            if arr.iter().any(is_image_part) {
+            let texts: Vec<&str> = arr
+                .iter()
+                .filter(|p| is_text_part(p))
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            if !texts.iter().any(|t| t.contains(TOOL_IMAGE_MARKER)) {
                 continue;
             }
-            for p in arr.iter().filter(|p| is_text_part(p)) {
-                let Some(t) = p.get("text").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !t.contains(MARKER) {
-                    continue;
-                }
-                // 请求侧 normalization 可能已给该 text 尾部补过 `\n`；
-                // 渲染结果里模板 `|trim` 又剪掉了它。按去尾空白后的正文
-                // 定位，避免 `find(text + "\n")` 变成找两个换行。
-                let body = t.trim_end();
-                if let Some(pos) = out.find(body) {
-                    let after = &out[pos + body.len()..];
-                    if after.starts_with("\n\n") || after.starts_with("\r\n\r\n") {
-                        continue;
-                    }
-                    if after.starts_with('\n') {
-                        out.insert(pos + body.len(), '\n');
-                    } else if after.starts_with("\r\n") {
-                        out.insert_str(pos + body.len(), "\r\n");
-                    } else if after.starts_with("<|im_end") {
-                        // 模板把 text 尾部 `\n` 剪掉后直接接 `<|im_end|>`；
-                        // 旧轮“text + image”形态里这个 `\n` 在 image 之前。
-                        // 在特殊结束标记前补回，渲染 token 流才与旧前缀一致。
-                        out.insert(pos + body.len(), '\n');
-                    } else {
-                        owl_shared::log_debug!(
-                            "chat",
-                            "removed-tool-newline 未补: body={body:?} after={:?}",
-                            after.get(..8)
-                        );
-                    }
-                }
+            if arr.iter().any(is_image_part) {
+                plan.push(None);
+                continue;
             }
+            // 单段 tool 截图壳 = 图片原先在它后面；恢复它的尾部空白。
+            // 多段/非壳文本：图片可能在文本之前，旧轮尾部本来就被 trim，
+            // 恢复反而会多出空白；保持 `""`。
+            let suffix = if texts.len() == 1 && texts[0].contains(TOOL_IMAGE_MARKER) {
+                trailing_whitespace(texts[0]).to_string()
+            } else {
+                String::new()
+            };
+            plan.push(Some(suffix));
         }
+        plan
+    }
+
+    /// **按渲染后的 user 块恢复 tool 截图文本尾部空白**（2026-12-01）。
+    ///
+    /// 与 [`Self::tool_image_block_suffixes`] 配对：逐个 `<|im_start|>user`
+    /// 块按顺序消费计划；只改目标块的**尾部空白**，正文逐字节不动。
+    /// 幂等：对已恢复的 prompt 再跑一次，trim + 追加同一 suffix = 原样。
+    pub(crate) fn restore_tool_image_block_suffixes(
+        prompt: &str,
+        plan: &[Option<String>],
+    ) -> String {
+        const USER_OPEN: &str = "<|im_start|>user\n";
+        let mut out = String::with_capacity(prompt.len() + 8);
+        let mut cursor = 0usize;
+        let mut plan_idx = 0usize;
+        while let Some(rel) = prompt[cursor..].find(USER_OPEN) {
+            let start = cursor + rel;
+            out.push_str(&prompt[cursor..start]);
+            let content_start = start + USER_OPEN.len();
+            let Some(end_rel) = prompt[content_start..].find("<|im_end|>") else {
+                out.push_str(&prompt[start..]);
+                return out;
+            };
+            let end = content_start + end_rel;
+            let content = &prompt[content_start..end];
+            out.push_str(&prompt[start..content_start]);
+            if content.contains(TOOL_IMAGE_MARKER) {
+                match plan.get(plan_idx) {
+                    Some(Some(suffix)) => {
+                        let body = content.trim_end_matches(|c: char| c.is_whitespace());
+                        out.push_str(body);
+                        out.push_str(suffix);
+                    }
+                    _ => out.push_str(content),
+                }
+                plan_idx += 1;
+            } else {
+                out.push_str(content);
+            }
+            out.push_str("<|im_end|>");
+            cursor = end + "<|im_end|>".len();
+        }
+        out.push_str(&prompt[cursor..]);
         out
     }
 

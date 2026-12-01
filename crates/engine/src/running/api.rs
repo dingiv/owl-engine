@@ -307,7 +307,7 @@ impl<D: DeviceClient> Engine<D> {
                         // 旧账 tag=0（升级前拍的 spans）没有内容指纹，退回
                         // 只能整游程识别的旧口；新账一律走带指纹的精确口。
                         let tags_ready = s.img_spans.iter().all(|sp| sp.img_tag != 0);
-                        let detect = if tags_ready {
+                        let mut detect = if tags_ready {
                             crate::img_evict::detect_text_delete_tagged(
                                 &old_text,
                                 &input,
@@ -317,6 +317,57 @@ impl<D: DeviceClient> Engine<D> {
                         } else {
                             crate::img_evict::detect_text_delete(&old_text, &input, &s.img_spans)
                         };
+                        // **删点前少一个空白**（模板 |trim 在“删图后消息仍有图”
+                        // 的轮次会吃掉图前换行）：只从旧前缀回填空白，直到删除
+                        // 识别真正命中；不做非空白猜测。
+                        if detect.is_none() {
+                            let n = old_text.len().min(input.len());
+                            let c = old_text
+                                .iter()
+                                .zip(input.iter())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            if c > 0 && c < n {
+                                for k in 1..=8usize {
+                                    if c + k > old_text.len()
+                                        || !old_text[c..c + k]
+                                            .iter()
+                                            .all(|&t| self.token_is_visible_whitespace(t))
+                                    {
+                                        break;
+                                    }
+                                    let mut cand = Vec::with_capacity(input.len() + k);
+                                    cand.extend_from_slice(&input[..c]);
+                                    cand.extend_from_slice(&old_text[c..c + k]);
+                                    cand.extend_from_slice(&input[c..]);
+                                    let hit = if tags_ready {
+                                        crate::img_evict::detect_text_delete_tagged(
+                                            &old_text,
+                                            &cand,
+                                            &s.img_spans,
+                                            &new_tags,
+                                        )
+                                    } else {
+                                        crate::img_evict::detect_text_delete(
+                                            &old_text,
+                                            &cand,
+                                            &s.img_spans,
+                                        )
+                                    };
+                                    if let Some(hit) = hit {
+                                        input = cand;
+                                        detect = Some(hit);
+                                        owl_shared::log_info!(
+                                            "img-evict",
+                                            "删点前空白回填:session={sid:#x} 补 {k} tok(old={} raw={})",
+                                            old_text.len(),
+                                            input.len()
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         // 单段没命中且旧图全部被换掉时，再试“多段全删”：
                         // 旧图可能分散在多个 tool result，新图追加在尾部。
                         let multi = if detect.is_none() {

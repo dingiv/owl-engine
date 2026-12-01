@@ -240,6 +240,50 @@ impl AgentSession {
         Some(self.prompt_boundary - skip)
     }
 
+    /// **去掉图像段后的可见 prompt**（会话身份用；2026-12-01）。
+    ///
+    /// GUI agent 每轮换截图：图像占位 token 相同、像素不同，按 token 比较
+    /// 会在图像处“看起来相同”，随后在图像后的文本处失配。身份判据应只看
+    /// **文本骨架**——图像段无论内容/数量如何都从投影里去掉；图像 KV 的
+    /// 正确性另由块身份里的 `img_tag` 守住。
+    ///
+    /// 返回 `None` = 账未收口 / pad 或图像段越界乱序（宁可不认，不猜）。
+    fn visible_prompt_without_images(&self) -> Option<Vec<u32>> {
+        if self.prompt_boundary == 0 || self.prompt_boundary > self.tokens.len() {
+            return None;
+        }
+        let mut visible = Vec::with_capacity(self.prompt_boundary);
+        let mut i = 0usize;
+        let mut pad = 0usize;
+        while i < self.prompt_boundary {
+            while pad < self.pads.len() && self.pads[pad].0 <= i {
+                let (lo, hi) = self.pads[pad];
+                if lo != i || hi <= lo || hi > self.prompt_boundary {
+                    return None;
+                }
+                i = hi;
+                pad += 1;
+            }
+            if i >= self.prompt_boundary {
+                break;
+            }
+            visible.push(self.tokens[i]);
+            i += 1;
+        }
+        let mut out = Vec::with_capacity(visible.len());
+        let mut cursor = 0usize;
+        for sp in &self.img_spans {
+            if sp.text_start < cursor || sp.text_start >= sp.text_end || sp.text_end > visible.len()
+            {
+                return None;
+            }
+            out.extend_from_slice(&visible[cursor..sp.text_start]);
+            cursor = sp.text_end;
+        }
+        out.extend_from_slice(&visible[cursor..]);
+        Some(out)
+    }
+
     /// **客户端可见前缀的公共长度**(内容身份;2026-11-16)。
     ///
     /// 与 [`Self::guard`] 的分工:`guard` 比的是 **padded** 序列(它守的是
@@ -586,6 +630,10 @@ pub struct SessionAssets {
 /// 命中 MRU 会话，`cached_tokens` 报一个假 32）。
 pub const MATCH_TAIL_TOLERANCE: usize = 4;
 
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 /// 会话注册表(E2b 多会话:会话 × 块链 × GDN 格绑定;池容量策略在
 /// 引擎侧账房)
 #[derive(Default, Debug)]
@@ -804,6 +852,49 @@ impl SessionTable {
             if n < min_tokens
                 || (n + MATCH_TAIL_TOLERANCE < shorter && !at_image && !long_image_continuation)
             {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, bn, bl)) => n > bn || (n == bn && s.last_use > bl),
+            };
+            if better {
+                best = Some((s.id, n, s.last_use));
+            }
+        }
+        best.map(|(id, n, _)| (id, n))
+    }
+
+    /// **图像内容变化时的会话身份**（2026-12-01）。
+    ///
+    /// 与 [`Self::match_prefix`] 同律，但比较的是**去掉图像段后的文本投影**：
+    /// - 老账必须有可删图像（否则不属于本路径）；
+    /// - 新 prompt 的投影由调用方给（已去掉图像占位）；
+    /// - 仍要求投影公共前缀**完整覆盖较短一方**，避免只靠系统提示撞车。
+    ///
+    /// 返回 `(会话 id, 文本投影公共前缀)`。
+    pub fn match_prefix_text_only(
+        &self,
+        prompt: &[u32],
+        min_tokens: usize,
+        busy: &std::collections::HashSet<u64>,
+    ) -> Option<(u64, usize)> {
+        if prompt.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u64, usize, u64)> = None;
+        for s in self.sessions.values() {
+            if busy.contains(&s.id) || !s.img_spans.iter().any(|sp| sp.evict) {
+                continue;
+            }
+            let Some(old) = s.visible_prompt_without_images() else {
+                continue;
+            };
+            if old.is_empty() {
+                continue;
+            }
+            let n = common_prefix_len(&old, prompt);
+            if n < min_tokens || n + MATCH_TAIL_TOLERANCE < old.len().min(prompt.len()) {
                 continue;
             }
             let better = match best {

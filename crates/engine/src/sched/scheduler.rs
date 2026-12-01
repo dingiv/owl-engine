@@ -1305,14 +1305,30 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(None);
         };
         if s.block_hashes.len() < old_blocks {
+            owl_shared::log_warn!(
+                "img-evict",
+                "full-chain 不足:session={:#x} old_blocks={} block_hashes={} ⇒ None",
+                session,
+                old_blocks,
+                s.block_hashes.len()
+            );
             return Ok(None);
         }
         let mut slots: Vec<Option<u32>> = Vec::with_capacity(old_blocks);
-        for h in s.block_hashes.iter().take(old_blocks) {
+        for (i, h) in s.block_hashes.iter().take(old_blocks).enumerate() {
             match self.memory.bank.carrier_of(*h)? {
                 owl_store::Carrier::Device(slot) => slots.push(Some(slot)),
                 owl_store::Carrier::Host => slots.push(None),
-                _ => return Ok(None),
+                _ => {
+                    owl_shared::log_warn!(
+                        "img-evict",
+                        "full-chain carrier 不可用:session={:#x} block={} hash={:?} ⇒ None",
+                        session,
+                        i,
+                        h
+                    );
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(owl_store::ChainHit {
@@ -1323,7 +1339,15 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     fn plan_image_leave_gap(&mut self, turn: &crate::turn::Turn) -> Result<Option<ImageLeaveGap>> {
+        owl_shared::log_info!(
+            "img-evict",
+            "leave-gap 计划入口:session={:#x} turn={} deletion={}",
+            turn.session_id,
+            turn.id,
+            turn.deletion.is_some()
+        );
         if !self.boot.cfg.knobs.image_evict || !self.device.paged() {
+            owl_shared::log_warn!("img-evict", "leave-gap 门关 ⇒ 不吸收");
             return Ok(None);
         }
         let page = self.device.page();
@@ -1331,6 +1355,7 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(None);
         }
         let Some(plan) = turn.deletion.as_ref() else {
+            owl_shared::log_warn!("img-evict", "leave-gap 无删除计划 ⇒ 不吸收");
             return Ok(None);
         };
         // 单段也走 PageMap 路径：单段旧路径的 `k_pad` 直接按 padded 坐标
@@ -1669,6 +1694,16 @@ impl<D: DeviceClient> Engine<D> {
         turn: &crate::turn::Turn,
         plan: &crate::img_evict::DeletionPlan,
     ) -> Result<Option<ImageLeaveGap>> {
+        owl_shared::log_info!(
+            "img-evict",
+            "multi 入口:session={:#x} turn={} ranges={:?}",
+            turn.session_id,
+            turn.id,
+            plan.ranges
+                .iter()
+                .map(|r| (r.a, r.b, r.text_a, r.text_b))
+                .collect::<Vec<_>>()
+        );
         let page = self.device.page();
         if page == 0 || plan.ranges.is_empty() {
             return Ok(None);
@@ -1688,6 +1723,7 @@ impl<D: DeviceClient> Engine<D> {
                 .iter()
                 .any(|r| r.a >= r.b || r.a % page != 0 || r.b % page != 0)
         {
+            owl_shared::log_warn!("img-evict", "multi 区间非法 ⇒ 不吸收");
             return Ok(None);
         }
         let (old, old_pos, old_spans, local_hit, tail_snap) = {
@@ -1702,13 +1738,38 @@ impl<D: DeviceClient> Engine<D> {
             )
         };
         if old_pos.len() != old.len() || old.is_empty() {
+            owl_shared::log_warn!(
+                "img-evict",
+                "多段 leave-gap 位置账不齐:session={:#x} turn={} old={} pos={} ⇒ 不吸收",
+                turn.session_id,
+                turn.id,
+                old.len(),
+                old_pos.len()
+            );
             return Ok(None);
         }
         let old_blocks = old.len() / page;
         if old_blocks == 0 || last.b / page > old_blocks {
+            owl_shared::log_warn!(
+                "img-evict",
+                "多段 leave-gap 跳过:session={:#x} turn={} old_blocks={} last_page={} ⇒ 不吸收",
+                turn.session_id,
+                turn.id,
+                old_blocks,
+                last.b / page
+            );
             return Ok(None);
         }
         if first.a > turn.prompt_ids.len() || old[..first.a] != turn.prompt_ids[..first.a] {
+            owl_shared::log_warn!(
+                "img-evict",
+                "多段 leave-gap 前缀不一致:session={:#x} turn={} a={} old={} raw={} ⇒ 不吸收",
+                turn.session_id,
+                turn.id,
+                first.a,
+                old.len(),
+                turn.prompt_ids.len()
+            );
             return Ok(None);
         }
         let (mut hit, _session_local) = match local_hit {
@@ -1731,6 +1792,16 @@ impl<D: DeviceClient> Engine<D> {
         }
         // 同上：position 签名已保证身份安全，owner 只是历史登记者。
         if hit.matched_blocks < old_blocks || hit.hashes.len() < old_blocks {
+            owl_shared::log_warn!(
+                "img-evict",
+                "多段 leave-gap 旧链不完整:session={:#x} turn={} old_blocks={} hit={} hashes={} local={} ⇒ 不吸收",
+                turn.session_id,
+                turn.id,
+                old_blocks,
+                hit.matched_blocks,
+                hit.hashes.len(),
+                _session_local
+            );
             return Ok(None);
         }
         // **显式 PageMap**（2026-11-13 重写）：删除计划先编译成
@@ -1785,6 +1856,17 @@ impl<D: DeviceClient> Engine<D> {
                 ) != RekeyTarget::Skip
             })
             .unwrap_or(false);
+        owl_shared::log_info!(
+            "img-evict",
+            "layout 输入:session={:#x} turn={} old={} common={} snap_pages={:?} tail={} ranges={:?}",
+            turn.session_id,
+            turn.id,
+            old_blocks,
+            common,
+            snap_pages,
+            tail_usable,
+            plan.ranges.iter().map(|r| (r.a, r.b)).collect::<Vec<_>>()
+        );
         let Some(layout) = crate::img_evict::layout_multi_delete(
             old_blocks,
             page,
@@ -1811,6 +1893,17 @@ impl<D: DeviceClient> Engine<D> {
         };
         let used_len = layout.used_pages;
         let first_deleted_page = layout.first_changed_page;
+        owl_shared::log_info!(
+            "img-evict",
+            "layout 结果:session={:#x} turn={} used={} first_changed={} target={} restore={:?} survivors={:?}..",
+            turn.session_id,
+            turn.id,
+            used_len,
+            first_deleted_page,
+            layout.target_pages,
+            layout.restore,
+            &layout.survivors[..layout.survivors.len().min(8)]
+        );
         let new_tags = crate::img_evict::block_tags_pos(
             turn.prompt_ids.len(),
             page,
@@ -1846,6 +1939,28 @@ impl<D: DeviceClient> Engine<D> {
         let mut snap_disk: Vec<SnapDiskOp> = Vec::new();
         let mut rekeyed = 0usize;
         let mut drop_keys: Vec<owl_store::SnapKey> = Vec::new();
+        let restore_key = owl_store::SnapKey::at_boundary(hashes[used_len - 1]);
+        // 恢复点快照不能被下面的“幸存页逐边界重挂”提前改键；否则最后
+        // 再找旧键时已不在账（`target=Skip`），小图删除永远回退。
+        let restore_old_key = match layout.restore {
+            crate::img_evict::GapRestore::TailSnapshot => tail_old_key,
+            crate::img_evict::GapRestore::OldBoundary(old_page) => {
+                Some(owl_store::SnapKey::at_boundary(hit.hashes[old_page]))
+            }
+        };
+        owl_shared::log_info!(
+            "img-evict",
+            "restore 计划:session={:#x} turn={} new={:?} old={:?} old_tier={:?} old_slot={} used={}",
+            turn.session_id,
+            turn.id,
+            restore_key,
+            restore_old_key,
+            restore_old_key.and_then(|k| self.memory.state_locate(k)),
+            restore_old_key
+                .map(|k| self.device.dev.pool.snap_slot_of(k).is_some())
+                .unwrap_or(false),
+            used_len
+        );
         for new_idx in 0..used_len {
             let old_idx = layout.survivors[new_idx];
             match hit.slots[old_idx] {
@@ -1860,10 +1975,32 @@ impl<D: DeviceClient> Engine<D> {
             }
             if new_idx >= first_deleted_page {
                 let old_key = owl_store::SnapKey::at_boundary(hit.hashes[old_idx]);
+                if Some(old_key) == restore_old_key {
+                    owl_shared::log_debug!(
+                        "img-evict",
+                        "rekey 跳过恢复点:turn={} new_idx={} old_idx={} key={:?}",
+                        turn.id,
+                        new_idx,
+                        old_idx,
+                        old_key
+                    );
+                    continue;
+                }
                 let new_key = owl_store::SnapKey::at_boundary(hashes[new_idx]);
                 let tier = self.memory.state_locate(old_key);
                 let target =
                     snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(old_key).is_some());
+                owl_shared::log_debug!(
+                    "img-evict",
+                    "rekey 尝试:turn={} new_idx={} old_idx={} old={:?} new={:?} tier={:?} target={:?}",
+                    turn.id,
+                    new_idx,
+                    old_idx,
+                    old_key,
+                    new_key,
+                    tier,
+                    target
+                );
                 let ok = match target {
                     RekeyTarget::Device => {
                         if self.memory.rekey_snap(old_key, new_key) {
@@ -1893,17 +2030,10 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
-        let restore_key = owl_store::SnapKey::at_boundary(hashes[used_len - 1]);
         // 恢复点通常不在新链的最后一个幸存块上：把它重挂到新边界。
         if self.memory.state_locate(restore_key).is_none() {
-            let old_key = match layout.restore {
-                crate::img_evict::GapRestore::TailSnapshot => tail_old_key,
-                crate::img_evict::GapRestore::OldBoundary(old_page) => {
-                    Some(owl_store::SnapKey::at_boundary(hit.hashes[old_page]))
-                }
-            };
             // `layout` 已保证恢复点存在；走到这里还没有 = 账/计划分叉。
-            let old_key = old_key.ok_or_else(|| ModelError::EngineInvariant {
+            let old_key = restore_old_key.ok_or_else(|| ModelError::EngineInvariant {
                 what: "多段 leave-gap:恢复点缺失但 layout 声称可用".into(),
             })?;
             let target = snap_rekey_target(
@@ -1933,6 +2063,18 @@ impl<D: DeviceClient> Engine<D> {
                 RekeyTarget::Skip => false,
             };
             if !ok {
+                owl_shared::log_warn!(
+                    "img-evict",
+                    "多段 leave-gap 恢复键重挂失败:session={:#x} turn={} old={:?} new={:?} target={:?} old_tier={:?} new_tier={:?} slot={} ⇒ 不吸收",
+                    turn.session_id,
+                    turn.id,
+                    old_key,
+                    restore_key,
+                    target,
+                    self.memory.state_locate(old_key),
+                    self.memory.state_locate(restore_key),
+                    self.device.dev.pool.snap_slot_of(old_key).is_some()
+                );
                 return Ok(None);
             }
             rekeyed += 1;

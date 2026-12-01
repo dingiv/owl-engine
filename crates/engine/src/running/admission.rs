@@ -641,7 +641,67 @@ impl<D: DeviceClient> Engine<D> {
                 "session",
                 "内容身份命中：session={id:#x} 公共前缀 {matched} tok（无键请求）"
             );
+            return Some(id);
+        }
+        // **图像内容变化时的身份兜底**（2026-12-01）：GUI agent 每轮换截图，
+        // 图像前的文本相同、图像后的文本因占位符相同而“看起来也相同”，
+        // 真正的分叉落在图像后的模板/工具文本 ⇒ 严格 token 前缀匹配失败，
+        // 每轮新建会话，图片无感删除永远拿不到上一轮 spans。
+        //
+        // 投影 = 去掉图像项（含 vision_start/end）后的文本骨架。同一对话的
+        // 文本骨架在“换图/删最老图”下不变；仍要求完整覆盖较短一方，避免只靠
+        // 系统提示撞车。图像 KV 的正确性由块身份里的 `img_tag` 守住。
+        let ranges = self.prompt_image_ranges(prompt);
+        let projected = strip_ranges(prompt, &ranges);
+        if projected.is_empty() {
+            return None;
+        }
+        let hit = self
+            .memory
+            .bank
+            .match_session_prefix_text_only(&projected, page, &busy);
+        if let Some((id, matched)) = hit {
+            owl_shared::log_info!(
+                "session",
+                "图像化身份命中：session={id:#x} 文本投影公共前缀 {matched} tok（无键请求）"
+            );
         }
         hit.map(|(id, _)| id)
     }
+
+    /// prompt 里每个图像项的完整 token 区间（含可选 vision_start/end）。
+    fn prompt_image_ranges(&self, prompt: &[u32]) -> Vec<(usize, usize)> {
+        let Some(vlm) = self.device.dev.boot.vlm.as_ref() else {
+            return Vec::new();
+        };
+        let one = |text: &str| -> Option<u32> {
+            self.boot
+                .tok
+                .try_encode(text)
+                .ok()
+                .filter(|v| v.len() == 1)
+                .map(|v| v[0])
+        };
+        crate::img_evict::image_text_ranges(
+            prompt,
+            vlm.cfg().image_token,
+            one("<|vision_start|>"),
+            one("<|vision_end|>"),
+        )
+    }
+}
+
+/// 去掉若干升序、互不重叠的 token 区间；区间越界/乱序 = 空。
+fn strip_ranges(prompt: &[u32], ranges: &[(usize, usize)]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(prompt.len());
+    let mut cursor = 0usize;
+    for &(lo, hi) in ranges {
+        if lo < cursor || lo >= hi || hi > prompt.len() {
+            return Vec::new();
+        }
+        out.extend_from_slice(&prompt[cursor..lo]);
+        cursor = hi;
+    }
+    out.extend_from_slice(&prompt[cursor..]);
+    out
 }

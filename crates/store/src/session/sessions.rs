@@ -115,6 +115,16 @@ impl SessionStore {
         self.table.match_prefix(prompt, min_tokens, busy)
     }
 
+    /// 图像内容变化时的会话身份（文本投影）。
+    pub fn match_prefix_text_only(
+        &self,
+        prompt: &[u32],
+        min_tokens: usize,
+        busy: &std::collections::HashSet<u64>,
+    ) -> Option<(u64, usize)> {
+        self.table.match_prefix_text_only(prompt, min_tokens, busy)
+    }
+
     /// 会话资产投影。
     pub fn assets(&self) -> Vec<crate::SessionAssets> {
         self.table.assets()

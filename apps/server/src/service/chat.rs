@@ -154,6 +154,8 @@ pub(crate) async fn chat(
     let d_parse = t_parse.elapsed();
     // 图片删除的文本边界规范化(渲染前;plain string / 单 text 数组零变化)。
     let _ = req.normalize_multipart_text();
+    // 渲染后需要恢复的 tool 截图文本尾部空白（幂等计划；见 domain 注释）。
+    let tool_suffixes = req.tool_image_block_suffixes();
     for wmsg in req.warnings() {
         // 未知字段是客户端兼容提示，不是每轮都值得 WARN；默认档位下不刷屏。
         owl_shared::log_debug!("chat", "收下但暂未生效(AGT-06 后仅余未知字段):{wmsg}");
@@ -214,9 +216,8 @@ pub(crate) async fn chat(
         Err(e) => return http::respond_json(w, 400, &error_json(e.to_string())).await,
     };
     let d_render = t_render.elapsed();
-    // 删图后的 tool 截图文本：模板 `|trim` 会剪掉末段换行，渲染后补回，
-    // 否则引擎的连续删图识别会在图片之前分叉（见函数注释）。
-    prompt = ChatRequest::restore_removed_tool_image_newlines(&prompt, &req.messages);
+    // 删图后的 tool 截图文本：模板 `|trim` 会剪掉末段换行，按消息块补回。
+    prompt = ChatRequest::restore_tool_image_block_suffixes(&prompt, &tool_suffixes);
     // 图像:预处理(与模板顺序一致)+ **占位 token 展开**:
     // 模板对每张图只发一个 `<|image_pad|>`;视觉塔要求 `grid_h*grid_w/4` 个。
     let t_images = std::time::Instant::now();
@@ -1782,26 +1783,47 @@ mod multipart_text_tests {
         assert_eq!(r.normalize_multipart_text(), 0, "幂等");
     }
 
-    /// 删图后模板 `|trim` 剪掉的分隔换行必须在渲染后补回；普通文本不碰。
+    /// 删图后模板 `|trim` 剪掉的分隔换行必须按 user 块补回；普通文本不碰。
     #[test]
-    fn removed_tool_image_prompt_newline_is_restored() {
-        let messages = json!([
+    fn removed_tool_image_block_suffix_is_restored() {
+        let mut r = req(json!([
             {"role": "user", "content": [
-                {"type": "text", "text": "Attached image(s) from tool result: screenshot 1\n"}
+                {"type": "text", "text": "Attached image(s) from tool result: screenshot 1"}
             ]},
             {"role": "user", "content": "ordinary"}
-        ]);
-        let prompt = "A\nAttached image(s) from tool result: screenshot 1\nuser\nB";
-        let out =
-            ChatRequest::restore_removed_tool_image_newlines(prompt, messages.as_array().unwrap());
+        ]));
+        assert_eq!(r.normalize_multipart_text(), 1);
+        let plan = r.tool_image_block_suffixes();
+        assert_eq!(plan, vec![Some("\n".to_string())]);
+        let prompt = "A\n<|im_start|>user\nAttached image(s) from tool result: screenshot 1<|im_end|>\n<|im_start|>user\nordinary<|im_end|>\n";
+        let out = ChatRequest::restore_tool_image_block_suffixes(prompt, &plan);
         assert_eq!(
             out,
-            "A\nAttached image(s) from tool result: screenshot 1\n\nuser\nB"
+            "A\n<|im_start|>user\nAttached image(s) from tool result: screenshot 1\n<|im_end|>\n<|im_start|>user\nordinary<|im_end|>\n"
         );
-        // 已补过 ⇒ 幂等
         assert_eq!(
-            ChatRequest::restore_removed_tool_image_newlines(&out, messages.as_array().unwrap()),
-            out
+            ChatRequest::restore_tool_image_block_suffixes(&out, &plan),
+            out,
+            "幂等"
+        );
+    }
+
+    /// 仍带图的消息不恢复尾部空白；图片 token 后面的文本块不动。
+    #[test]
+    fn live_tool_image_block_is_not_rewritten() {
+        let mut r = req(json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Attached image(s) from tool result:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]}
+        ]));
+        r.normalize_multipart_text();
+        let plan = r.tool_image_block_suffixes();
+        assert_eq!(plan, vec![None]);
+        let prompt = "<|im_start|>user\nAttached image(s) from tool result:\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n";
+        assert_eq!(
+            ChatRequest::restore_tool_image_block_suffixes(prompt, &plan),
+            prompt
         );
     }
 
