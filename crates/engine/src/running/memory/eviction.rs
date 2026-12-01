@@ -155,6 +155,20 @@ impl Memory {
         for key in keys {
             match self.bank.state_locate(key) {
                 Some(owl_store::Tier::Gpu) => {
+                    // **Transient 快照不可下沉是定义，不是失败**：它是生成段
+                    // 边界，链一推进就被取代。空闲整理若因此保留整条 KV 尾，
+                    // 单请求准入会被自己的旧链卡死并误报 no_memory
+                    // （2026-12-01 3080 现场：106k 会话 idle 卸载反复失败）。
+                    // 这里显式丢掉 Transient（它本来就没有复用价值），再继续
+                    // 卸 KV 前缀；Durable 快照仍按配对律必须成功。
+                    if self.bank.snap_durability(key) == Some(owl_store::SnapDurability::Transient)
+                    {
+                        self.drop_snap_asset_for_admit(device, key)?;
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("store.snap.transient_idle_drop", 1, file!(), line!());
+                        });
+                        continue;
+                    }
                     let slot = device.dev.pool.snap_slot_of(key).ok_or_else(|| {
                         ModelError::Msg(format!(
                             "配对卸载:快照 {key:?} 在设备层但池内无槽(账/槽不平)"

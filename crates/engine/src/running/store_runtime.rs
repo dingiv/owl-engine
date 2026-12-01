@@ -725,4 +725,23 @@ impl<D: DeviceClient> Engine<D> {
         .pool_housekeeping(need, extra_snaps, reconcile_pairs)
         .await
     }
+
+    /// 同 [`Self::pool_housekeeping`]，但带显式保护面（启动依赖）。
+    pub(crate) async fn pool_housekeeping_scoped(
+        &mut self,
+        need: owl_store::Need,
+        extra_snaps: &[owl_store::SnapKey],
+        reconcile_pairs: bool,
+        protect: Option<owl_store::Protected>,
+    ) -> Result<owl_store::Applied> {
+        PoolRuntime {
+            boot: &self.boot,
+            ingress: &mut self.ingress,
+            memory: &mut self.memory,
+            device: &mut self.device,
+            telemetry: &mut self.telemetry,
+        }
+        .pool_housekeeping_scoped(need, extra_snaps, reconcile_pairs, protect)
+        .await
+    }
 }

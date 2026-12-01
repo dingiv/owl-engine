@@ -262,31 +262,18 @@ pub(crate) async fn spill_snap(
                         keys.len()
                     );
                 }
-                // **跨腿腾位**（P3）：快照腿腾不够时逐冷 KV。
-                let short = need.saturating_sub(freed);
-                if short > 0 {
-                    let evp = store.kv_disk_plan_evict_sessions(short, &[], active_sessions);
-                    if !evp.victims.is_empty() {
-                        let paths: Vec<PathBuf> =
-                            evp.victims.iter().map(|(_, p)| p.clone()).collect();
-                        let keys: Vec<ChainHash> = evp.victims.iter().map(|(k, _)| *k).collect();
-                        removed += disk_io::remove_files(paths).await;
-                        let n = store.kv_disk_commit_evict(&keys);
-                        freed = freed.saturating_add(n);
-                        owl_shared::log_info!(
-                            "store",
-                            "磁盘跨腿腾位(快照缺):删 {removed} 个文件 / 出账 {freed}B（含 KV {} 条）",
-                            keys.len()
-                        );
-                        owl_shared::metrics::with_metrics_store(|m| {
-                            m.counter_add(
-                                "store.disk.cross_evict.kv",
-                                keys.len() as u64,
-                                file!(),
-                                line!(),
-                            );
-                        });
-                    }
+                // **快照绝不再逐 KV**（2026-12-01 用户裁决）：
+                // 盘池共享，但 KV 是跨重启恢复的唯一内容；快照只是可重算的
+                // 加速面。旧实现快照缺空间就删 KV 文件，导致重启时
+                // `盘对账:KV 物理 0 MiB / 快照 20GB`、每条链只恢复 42 块。
+                // 现在快照腿腾不够就让它 spill 失败（保留 Host 副本），
+                // 需要空间时由 KV 溢写腿反向逐快照。
+                if need > freed {
+                    owl_shared::log_warn!(
+                        "store",
+                        "快照盘不足:拒绝逐 KV（KV 必须留盘用于重启恢复；差 {}B），本次快照留宿主",
+                        need.saturating_sub(freed)
+                    );
                 }
                 if freed == 0 {
                     // 账内腾不动 ⇒ 清未入账（坏尺寸/重复/孤儿；删除时机 = 写盘时）
@@ -534,23 +521,13 @@ async fn plan_spill_kv(
                     .disk_used_bytes()
                     .saturating_sub(store.kv_disk_budget_bytes());
                 let need = over.saturating_add(block);
-                let evp = store.kv_disk_plan_evict_sessions(need, &[], active_sessions);
                 let mut freed = 0usize;
                 let mut removed = 0usize;
-                if !evp.victims.is_empty() {
-                    let paths: Vec<PathBuf> = evp.victims.iter().map(|(_, p)| p.clone()).collect();
-                    let keys: Vec<ChainHash> = evp.victims.iter().map(|(k, _)| *k).collect();
-                    removed += disk_io::remove_files(paths).await;
-                    let n = store.kv_disk_commit_evict(&keys);
-                    freed = freed.saturating_add(n);
-                    owl_shared::log_info!(
-                        "store",
-                        "磁盘腾位:删 {removed} 个 KV 文件 / 出账 {n}B(盘按 LRU 逐最老)"
-                    );
-                    owl_shared::metrics::with_metrics_store(|m| {
-                        m.counter_add("store.disk.evict", n as u64, file!(), line!());
-                    });
-                }
+                // **KV 溢写优先逐快照，不逐 KV**（2026-12-01 用户裁决）：
+                // 盘池共享时，旧实现每个新 KV 块先删一个旧 KV 块，优雅关停
+                // 写 767 块最后盘上 KV=0（重启只能恢复 42 块）。快照是可重算
+                // 加速面，KV 是跨重启恢复的唯一内容；这里把腾位全部交给
+                // 下面的快照跨腿块，KV 文件只增不减（直到快照也腾空）。
                 // **跨腿腾位**（P3）：盘池是 KV + 快照共享总账。KV 腿
                 // 自己腾不够时，允许逐冷快照；否则一条腿把池占满后，
                 // 另一条腿即使有可逐内容也只能报“盘满”。

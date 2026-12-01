@@ -935,6 +935,34 @@ impl<D: DeviceClient> Engine<D> {
                 return Err(e);
             }
         };
+        // **缓存资产缺失 = 重算，不是拒绝服务**（2026-12-01 用户裁决）：
+        // 唯一允许拒服务的是资源不足。恢复点/待回灌块在 plan 之后被逐出时，
+        // 旧路径会在 begin 撞 `身份未登记:快照` / `回灌前置:块不在宿主层`
+        // 并把整个 turn 弃置。这里在启动前做一次资产自检；缺失就退回
+        // fresh（prompt 不变，从头冷灌），保证请求成功。
+        let cache_asset_missing = restore_key
+            .is_some_and(|k| self.memory.state_locate(k).is_none())
+            || pending_loads.iter().any(|(_, h)| {
+                !self.memory.bank.host_contains(*h) && !self.memory.bank.kv_disk_contains(*h)
+            });
+        let (cached_len, restore_key, pending_loads, image_exec, lazy_view) = if cache_asset_missing
+        {
+            owl_shared::log_warn!(
+                "sched",
+                "turn {} 缓存资产缺失(恢复点/待回灌块已过期)⇒ 退回 fresh 重算，不拒绝",
+                turn.id
+            );
+            let (c, r, p, lz) = plan_fresh(&mut self.memory, &turn)?;
+            (c, r, p, None, lz)
+        } else {
+            (
+                cached_len,
+                restore_key,
+                pending_loads,
+                image_exec,
+                lazy_view,
+            )
+        };
         // **全量重建后的位置压实**（2026-11-13）：`cached_len == 0` 表示旧 K
         // 一点没复用，旧位置洞已没有存在理由。若仍拿旧 gapped positions
         // 冷灌，commit 会继续把会话标成 `positioned`，链不发布共享树；
@@ -964,7 +992,14 @@ impl<D: DeviceClient> Engine<D> {
         // 缓存 KV 下沉宿主（`step_need` 的 dev/have 估算可能偏小）。
         let t_ensure = std::time::Instant::now();
         if let Err(e) = self
-            .ensure_start_chain(turn.id, turn.session_id, grant_id, start_target)
+            .ensure_start_chain(
+                turn.id,
+                turn.session_id,
+                grant_id,
+                start_target,
+                restore_key,
+                &pending_loads,
+            )
             .await
         {
             self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
@@ -1162,6 +1197,8 @@ impl<D: DeviceClient> Engine<D> {
         session_id: u64,
         grant: owl_store::ReservationId,
         target: usize,
+        restore_key: Option<owl_store::SnapKey>,
+        pending_loads: &[(usize, owl_store::ChainHash)],
     ) -> Result<()> {
         let page = self.device.page1();
         let delta = {
@@ -1180,11 +1217,26 @@ impl<D: DeviceClient> Engine<D> {
             );
             // ⚠️ `Need.slots` = **绝对需求**（`plan_capacity` 自己减 `slots_free`）；
             // 传差额会把腾位量算成 `delta - 2*free`（free 大时直接 no-op）。
+            // **本轮恢复点必须在保护面**：起点腾位是为 KV 腾槽，若把待恢复的
+            // GDN 快照当冷快照逐掉，begin 会撞 `身份未登记:快照`，整个 turn
+            // 被弃置（2026-12-01 3080 turn34 现场）。快照资产是 turn 的启动
+            // 依赖，不是可牺牲缓存。
+            // 本 turn 的两类启动依赖都必须在保护面：
+            // - `restore_key`：begin 要恢复的 GDN 快照；
+            // - `pending_loads`：leave-gap 新链待回灌的宿主/盘块。
+            // 起点腾位若把它们当冷缓存逐掉，begin 会撞 `身份未登记:快照`
+            // 或 `回灌前置:块不在宿主层`，整个 turn 被弃置。
+            let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
+            let protect = owl_store::Protected {
+                chains: pending_loads.iter().map(|(_, h)| *h).collect(),
+                snaps: protect_snaps.clone(),
+            };
             let applied = self
-                .pool_housekeeping(
+                .pool_housekeeping_scoped(
                     owl_store::Need::kv(delta, owl_store::NeedWhy::Grow),
-                    &[],
+                    &protect_snaps,
                     false, // 启动中间态：Grant 已提交、块表尚未落位，不能做配对对账
+                    Some(protect),
                 )
                 .await?;
             owl_shared::log_info!(
@@ -1242,6 +1294,34 @@ impl<D: DeviceClient> Engine<D> {
     /// **leave-gap 删除计划**(纯 host):摘掉被删图像页,保留前缀/后缀页,
     /// **不转 K、不移动幸存 token 的 position**。快照只换边界身份(元数据),
     /// 内容仍是同一份 GDN 状态/K。
+    /// **旧会话整链 hit**（image-gap 专用）：共享树命中只到第一张图之前，
+    /// 但会话 `block_hashes` 仍是整条旧链；用 carrier 把后缀槽一并取回。
+    fn full_session_chain_hit(
+        &self,
+        session: u64,
+        old_blocks: usize,
+    ) -> Result<Option<owl_store::ChainHit>> {
+        let Some(s) = self.memory.session_opt(session) else {
+            return Ok(None);
+        };
+        if s.block_hashes.len() < old_blocks {
+            return Ok(None);
+        }
+        let mut slots: Vec<Option<u32>> = Vec::with_capacity(old_blocks);
+        for h in s.block_hashes.iter().take(old_blocks) {
+            match self.memory.bank.carrier_of(*h)? {
+                owl_store::Carrier::Device(slot) => slots.push(Some(slot)),
+                owl_store::Carrier::Host => slots.push(None),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(owl_store::ChainHit {
+            matched_blocks: old_blocks,
+            slots,
+            hashes: s.block_hashes[..old_blocks].to_vec(),
+        }))
+    }
+
     fn plan_image_leave_gap(&mut self, turn: &crate::turn::Turn) -> Result<Option<ImageLeaveGap>> {
         if !self.boot.cfg.knobs.image_evict || !self.device.paged() {
             return Ok(None);
@@ -1325,7 +1405,7 @@ impl<D: DeviceClient> Engine<D> {
         // **旧链命中**：gapped 会话的 suffix 不在共享树里，必须先用会话自己的
         // `block_hashes + block_table`（`session_local_hit`）；否则 `matched` 只到
         // 删点前的树前缀 ⇒ `keep=0` ⇒ 整个 suffix 每轮重算。
-        let (hit, _session_local) = match local_hit {
+        let (mut hit, _session_local) = match local_hit {
             Some(h) => (h, true),
             None => {
                 // 指纹 = 会话旧账(删点之前那些图仍在链里)—— 必须与当年登记时
@@ -1343,6 +1423,11 @@ impl<D: DeviceClient> Engine<D> {
                 (h, false)
             }
         };
+        if hit.matched_blocks < old.len() / page {
+            if let Some(full) = self.full_session_chain_hit(turn.session_id, old.len() / page)? {
+                hit = full;
+            }
+        }
         // 链归属不再作为复用门槛：块身份已含非紧凑 position 签名，
         // 同 token 不同位置基的链不会撞哈希。跨会话复用同一身份是安全的。
         let a_blocks = del.a / page;
@@ -1626,7 +1711,7 @@ impl<D: DeviceClient> Engine<D> {
         if first.a > turn.prompt_ids.len() || old[..first.a] != turn.prompt_ids[..first.a] {
             return Ok(None);
         }
-        let (hit, _session_local) = match local_hit {
+        let (mut hit, _session_local) = match local_hit {
             Some(h) => (h, true),
             None => {
                 let old_tags =
@@ -1635,6 +1720,15 @@ impl<D: DeviceClient> Engine<D> {
                 (h, false)
             }
         };
+        // **删除轮不能只看公共前缀**：滑窗删最老一张时，内容树只命中
+        // 第一张图之前（3080: 66k/81k），但旧会话的 block_hashes 仍完整。
+        // 用旧会话身份 + carrier 重建**整条旧链**的 hit，PageMap 才能把
+        // 删除点之后的后缀映射到新链；否则只剩 66k 可复用，TTFT 10s。
+        if hit.matched_blocks < old_blocks {
+            if let Some(full) = self.full_session_chain_hit(turn.session_id, old_blocks)? {
+                hit = full;
+            }
+        }
         // 同上：position 签名已保证身份安全，owner 只是历史登记者。
         if hit.matched_blocks < old_blocks || hit.hashes.len() < old_blocks {
             return Ok(None);
@@ -2490,7 +2584,7 @@ impl<D: DeviceClient> Engine<D> {
     async fn plan_admission_start(
         &mut self,
         turn: u64,
-        floor: owl_store::TurnFloor,
+        mut floor: owl_store::TurnFloor,
         ctx_tokens: usize,
         reserved_slots: usize,
         alloc_slots: usize,
@@ -2504,7 +2598,7 @@ impl<D: DeviceClient> Engine<D> {
             .map(|t| t.cached.min(t.prompt_ids.len()))
         else {
             return Ok(PlannedAdmission::Reject {
-                code: "no_memory",
+                code: "turn_cancelled",
                 reason: "准入: 候选 turn 在 plan 前消失".into(),
             });
         };
@@ -2516,12 +2610,14 @@ impl<D: DeviceClient> Engine<D> {
         let ws_pages = self.boot.cfg.knobs.select_blocks.max(1);
         let req_pages = floor.floor_pages(ctx_tokens, page);
         if !floor.is_strict() && req_pages > ws_pages {
-            return Ok(PlannedAdmission::Reject {
-                code: "no_memory",
-                reason: format!(
-                    "准入拒绝：per-turn 地板 {req_pages} 页 > 本档工作集 {ws_pages} 页                     （视图只能保这么多常驻）—— 调大 [kvmem].workspace_per_req 或调小请求地板"
-                ),
-            });
+            // **工作集上限 = 装配期约束，不是请求拒绝理由**：容忍档地板
+            // 超过工作集时压到工作集上限（可见内容变少，但请求继续）。
+            // 真配置错由 boot 的 `check_dense_floor_gate` 负责。
+            owl_shared::log_warn!(
+                "admit",
+                "per-turn 地板 {req_pages} 页 > 工作集 {ws_pages} 页 ⇒ 本次压到 {ws_pages} 页（不拒请求）"
+            );
+            floor = owl_store::TurnFloor::Pages(ws_pages);
         }
 
         // plan 读的是 Admission 快照（cache/session/floor），而 pump 的
@@ -2588,11 +2684,17 @@ impl<D: DeviceClient> Engine<D> {
         // 可能被 idle 会话的 `session_held` 挡住。单请求只要在窗口内，就先
         // 淘汰最冷空闲会话，再按同一组参数重 plan；不允许在“池装得下”时返回 429。
         if !plan.is_admit() {
-            let protect_session = self
-                .ingress
-                .queued_turn(turn)
-                .map(|t| t.session_id)
-                .unwrap_or(0);
+            // **单 turn 规则（2026-12-01 用户裁决）**：当前没有在飞 turn 时，
+            // 本请求就是唯一要服务对象；旧会话链不是不可动面，允许过期/下沉，
+            // 先腾出容量再判。只有还有别的活跃 turn 时才保护请求会话。
+            let protect_session = if self.ingress.active_is_empty() {
+                0
+            } else {
+                self.ingress
+                    .queued_turn(turn)
+                    .map(|t| t.session_id)
+                    .unwrap_or(0)
+            };
             let evicted = self
                 .memory
                 .evict_cold_sessions_for_admission(
@@ -2605,6 +2707,47 @@ impl<D: DeviceClient> Engine<D> {
                 )
                 .await?;
             if evicted {
+                let protect = self.ingress.admission_protect(
+                    &mut self.memory,
+                    &self.device,
+                    &self.boot,
+                    turn,
+                )?;
+                plan = self.memory.bank.plan_admission(
+                    turn,
+                    floor,
+                    ctx_tokens,
+                    reserved_slots,
+                    alloc_slots,
+                    &protect,
+                );
+            }
+        }
+
+        // **单 turn 最后兜底（2026-12-01 用户裁决）**：没有其它活跃 turn 时，
+        // 本请求就是唯一服务对象。旧会话链不是不可动面：强制过期当前会话
+        // （KV+GDN 配对卸载，失败才 drop）再重 plan。绝不在“资源其实够、
+        // 只是被自己旧链占着”时返回 no_memory。
+        if !plan.is_admit() && self.ingress.active_is_empty() {
+            let sid = self
+                .ingress
+                .queued_turn(turn)
+                .map(|t| t.session_id)
+                .unwrap_or(0);
+            if sid != 0 {
+                owl_shared::log_warn!(
+                    "admit",
+                    "turn {turn} 单请求准入不足 ⇒ 强制过期当前会话 {sid:#x} 后重 plan（不拒）"
+                );
+                self.memory
+                    .expire_session(
+                        &mut self.device,
+                        &self.ingress,
+                        sid,
+                        crate::running::ExpireScope::Whole,
+                    )
+                    .await?;
+                self.memory.sync_pool_account(&self.ingress)?;
                 let protect = self.ingress.admission_protect(
                     &mut self.memory,
                     &self.device,
@@ -2637,9 +2780,9 @@ impl<D: DeviceClient> Engine<D> {
             };
             if let Some(reason) = blocked {
                 return Ok(PlannedAdmission::Reject {
-                    code: "no_memory",
+                    code: "hardware_capacity",
                     reason: format!(
-                        "准入拒绝：无活跃 turn 且无可执行回收面，不再空转等待（{reason}）"
+                        "硬件容量不足：单请求、已强制过期当前会话，仍装不下（{reason}）"
                     ),
                 });
             }
@@ -2669,9 +2812,12 @@ impl<D: DeviceClient> Engine<D> {
                     }
                     // 资源耗尽/策略拒绝 = 本 turn 的准入终局；账本不变量/
                     // 预算错是引擎级错误，不能伪装成 429/no_memory。
-                    Err(owl_store::StoreError::Exhausted(reason))
-                    | Err(owl_store::StoreError::Reject(reason)) => Ok(PlannedAdmission::Reject {
+                    Err(owl_store::StoreError::Exhausted(reason)) => Ok(PlannedAdmission::Reject {
                         code: "no_memory",
+                        reason,
+                    }),
+                    Err(owl_store::StoreError::Reject(reason)) => Ok(PlannedAdmission::Reject {
+                        code: "admission_policy",
                         reason,
                     }),
                     Err(e) => Err(ModelError::EngineInvariant {

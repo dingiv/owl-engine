@@ -216,18 +216,35 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         //
         // `parent0` = 本次推进前的链尾(= 上次登记的尾,逐块父链连续)⇒
         // 每块一次哈希,全 prefill O(n)。只登记**真槽**块(占位块本来就在树里)。
+        let prompt_boundary = self
+            .memory
+            .bank
+            .session_opt(sid)
+            .map(|s| s.prompt_boundary)
+            .unwrap_or(0);
         let publish_inflight = self.boot.cfg.knobs.prefix_cache
             && self
                 .ingress
                 .turns
                 .active()
-                .map(|a| fed <= a.prompt_ids.len() && !a.rope_gap)
+                .map(|a| {
+                    // image-gap 轮 `rope_gap=true`；**新尾巴** (fed >
+                    // prompt_boundary) 仍要发布，否则恢复点后的 15k 只活
+                    // 在会话块表，表释放后下一轮又只剩旧前缀。
+                    fed <= a.prompt_ids.len() && (!a.rope_gap || fed > prompt_boundary)
+                })
                 .unwrap_or(false)
             && self
                 .memory
                 .bank
                 .session_opt(sid)
-                .map(|s| !s.local_chain)
+                .map(|s| {
+                    // image-gap 后 `local_chain=true`，但**新尾巴**
+                    // (fed > prompt_boundary) 必须增量发布进共享树；
+                    // 否则本轮 prefill 的 15k 后缀只活在会话块表，turn 结束
+                    // 表一释放，下一轮又只剩 66k 前缀（3080 TTFT 10s）。
+                    !s.local_chain || fed > s.prompt_boundary
+                })
                 .unwrap_or(false);
         if publish_inflight {
             let bt = bt_now.clone();

@@ -72,7 +72,7 @@ draft_path = "../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
 # 显式钉死显存预算：全部给 KV 池
 vram_budget = 1.0
 ram_pool_size = 13312
-disk_pool_size = 20480
+disk_pool_size = 40960
 disk_pool_dir = ".local/owl-disk-pool-3080"
 # 满池：池 = cap−prefill瞬态；本垫是长 prefill 的实测下限（见文件头）
 vram_activation_reserve = 1024

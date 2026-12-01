@@ -570,6 +570,16 @@ impl EngineKnobs {
                 None => owl_store::TurnFloor::Pages(ws_pages),
             };
         }
+        // **地板 ≤ 工作集 = 启动期约束**（2026-12-01 用户裁决）：
+        // 容忍档地板超过工作集，视图永远保不住 ⇒ 配置自相矛盾。
+        // 必须在 boot 响亮拒，不能拖到每个请求边界再 429。
+        if let owl_store::TurnFloor::Pages(n) = knobs.dense_floor {
+            if n > ws_pages {
+                return Err(owl_iface::contract::ModelError::Msg(format!(
+                    "boot: dense_floor={n} 页 > 工作集 {ws_pages} 页 ——                      地板/工作集配置自相矛盾；调大 [kvmem].workspace_per_req                      或调小 [kvmem].dense_floor_mib"
+                )));
+            }
+        }
         Ok((ws_pages, ws_bytes))
     }
 

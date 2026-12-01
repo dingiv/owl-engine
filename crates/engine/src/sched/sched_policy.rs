@@ -416,12 +416,11 @@ impl Admission {
         now_ms: u64,
     ) -> Verdict {
         // ① 同会话守卫（引擎不变量：同会话两 turn 会共享 KV/GDN = 互踩）
+        // **只排队，不拒绝**：唯一允许拒服务的是资源不足；同会话串行是
+        // 调度顺序，不是失败。等前一个 turn 收口后本 turn 自然放行。
         if let Some(t) = self.sess_turn.get(&head.session) {
             if *t != head.turn {
-                return Verdict::Reject {
-                    reason: Reason::SessionBusy,
-                    retry_after_ms: 1000,
-                };
+                return Verdict::Hold;
             }
         }
         // ② 槽位（并发上限 = min(max_batch, gdn_slots)）
@@ -449,13 +448,10 @@ impl Admission {
         head: &TurnFacts,
         now_ms: u64,
     ) -> Verdict {
-        // ① 同会话守卫（引擎不变量：同会话两 turn 会共享 KV/GDN = 互踩）
+        // ① 同会话守卫（同 decide_slots：串行 = 排队，不是拒绝）
         if let Some(t) = self.sess_turn.get(&head.session) {
             if *t != head.turn {
-                return Verdict::Reject {
-                    reason: Reason::SessionBusy,
-                    retry_after_ms: 1000,
-                };
+                return Verdict::Hold;
             }
         }
         // ② 槽位 / 预算装得下吗（**整份预算**：上下文 + 最大输出长度）
@@ -1072,15 +1068,9 @@ mod tests {
         let t1 = turn(1, 10, 4096, 4096); // 256 页
         assert_eq!(a.decide(&l, &s, &[], &t1, 0), Verdict::Admit);
         a.note_started(&t1);
-        // 同会话第二 turn ⇒ SessionBusy
+        // 同会话第二 turn ⇒ Hold（排队，不是拒绝）
         let dup = turn(2, 10, 1024, 1024);
-        assert!(matches!(
-            a.decide(&l, &s, &[t1], &dup, 0),
-            Verdict::Reject {
-                reason: Reason::SessionBusy,
-                ..
-            }
-        ));
+        assert_eq!(a.decide(&l, &s, &[t1], &dup, 0), Verdict::Hold);
         // 新会话 + 槽位还有 1 个 ⇒ Admit（页账由 store 注入:第一人已占 256）
         let s1 = StoreFacts {
             free_pages: 264,
@@ -1114,15 +1104,9 @@ mod tests {
         assert_eq!(a.decide_slots(&l, &store(100, 0), &t1, 0), Verdict::Admit);
         a.note_started(&t1);
 
-        // 同会话第二个 turn：会话守卫先于槽位
+        // 同会话第二个 turn：会话守卫先于槽位，排队而非拒绝
         let dup = turn(2, 10, 1024, 64);
-        assert!(matches!(
-            a.decide_slots(&l, &store(100, 0), &dup, 0),
-            Verdict::Reject {
-                reason: Reason::SessionBusy,
-                ..
-            }
-        ));
+        assert_eq!(a.decide_slots(&l, &store(100, 0), &dup, 0), Verdict::Hold);
 
         // 槽满：Hold，不是拒绝
         let busy = StoreFacts {
@@ -1685,13 +1669,11 @@ mod edge_tests {
         assert_eq!(a.decide(&l, &s, &[], &a1, 0), Verdict::Admit);
         a.note_started(&a1);
         let a2 = gen(2, 77, 500, 64);
-        match a.decide(&l, &s, &[a1], &a2, 0) {
-            Verdict::Reject {
-                reason: Reason::SessionBusy,
-                retry_after_ms,
-            } => assert!(retry_after_ms > 0),
-            other => panic!("同会话应 SessionBusy，得到 {other:?}"),
-        }
+        assert_eq!(
+            a.decide(&l, &s, &[a1], &a2, 0),
+            Verdict::Hold,
+            "同会话应排队等待，不拒绝"
+        );
         a.note_finished(1);
         assert_eq!(
             a.decide(&l, &s, &[], &a2, 10_000),
