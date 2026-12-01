@@ -401,7 +401,13 @@ impl Memory {
             if self.bank.state_locate(key).is_none() {
                 continue;
             }
-            self.displace_snap_for_admit(device, key).await?;
+            // **布局外的旧键必须真出账，不能只 displace**（2026-12-01 复测）：
+            // `displace_snap_for_admit` 只是把 victim 搬到 Host/Disk，键仍在
+            // `StateStore` 里，仍计入 `session_live`；于是新布局的尾快照
+            // 每次 capture 都会 Replace 当前布局里的 History/Tail，最终把
+            // `msg_snap_keys` 逐空。旧键已不在“尾 N + 均匀 History”集合里，
+            // 其 KV 即使还在也不再是当前布局的复用边界 —— 这里直接出账。
+            self.drop_snap_asset_for_admit(device, key)?;
             dropped += 1;
         }
         // 最新实际在账的 Tail 才是尾锚点；布局中尚未拍到的尾部点不回填

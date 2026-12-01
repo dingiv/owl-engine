@@ -96,14 +96,6 @@ fn is_text_part(p: &Value) -> bool {
     !is_image_part(p) && p.get("text").is_some()
 }
 
-const TOOL_IMAGE_MARKER: &str = "Attached image(s) from tool result";
-
-/// `s` 末尾的连续空白（Unicode whitespace；tokenizer 前字符串坐标）。
-fn trailing_whitespace(s: &str) -> &str {
-    let end = s.trim_end_matches(|c: char| c.is_whitespace()).len();
-    &s[end..]
-}
-
 impl ChatRequest {
     /// 结构校验:非法 → 400(不静默、不猜)
     pub fn validate(&self) -> Result<(), String> {
@@ -231,23 +223,22 @@ impl ChatRequest {
         out
     }
 
-    /// **多段 content 的文本边界规范化**(2026-10-25;服务端请求预处理)。
+    /// **多段 content 文本尾部空白归一**(2026-12-01;服务端请求预处理)。
     ///
-    /// 客户端删掉 image part 后,前后两个 text part 直接相邻;BPE 会在拼接
-    /// 边界重新分词,导致引擎的 `detect_text_delete` 无法满足逐 token 前缀
-    /// 契约(删除不被吸收、前缀缓存失效)。这里在**渲染之前**保证多段
-    /// `content` 里的每个 text part 以 `\n` 结尾,给删除点留下稳定的文本边界。
+    /// 模板对每条消息的整个 content 做 `|trim`。如果服务端按“有图/无图”
+    /// 决定补不补 `\n`，图片删除前后就会得到两套 token：带图时 `\n` 是
+    /// 内部空白、保留；删图后它变成消息尾部、被模板剪掉。两轮在删点之前
+    /// 就分叉。
     ///
-    /// 影响面(**最小化**,专治“图片被删后的边界”):
-    /// - plain string content 不动(pi / 普通文本请求零变化);
-    /// - 只有 **user** 消息、**数组且 >=2 段** 才处理;
-    /// - 单 text part 数组不动(很多客户端用 `[{"type":"text"}]` 表示纯文本);
-    /// - 没有图片且 text part < 2 的数组不动;
-    /// - image part / `owl_evict` / 顺序原样保留;
-    /// - 幂等:已以 `\n` 结尾不重复加。
+    /// 这里不再猜客户端文案、也不再补分隔符：**统一吃掉每个 text part 的
+    /// 尾部空白**。带图时该空白本来就是无意义的分隔；不带图时模板也会剪
+    /// 掉它。归一后两种形态在渲染前是同一字符串。
     ///
-    /// 为什么不放模板/引擎层:模板是模型快照(模型无关的布局规则不应耦合进去),
-    /// 引擎层已没有 content 分段(只剩 token);见 workload 回归。
+    /// 影响面：
+    /// - 只处理 **user 消息的数组 content**；plain string 不动（模板 trim 已覆盖）；
+    /// - 正文逐字节保留，只动尾部 Unicode 空白；
+    /// - image part / `owl_evict` / 顺序原样保留；
+    /// - 幂等。
     pub fn normalize_multipart_text(&mut self) -> usize {
         let mut changed = 0usize;
         for m in &mut self.messages {
@@ -257,38 +248,6 @@ impl ChatRequest {
             let Some(arr) = m.get_mut("content").and_then(Value::as_array_mut) else {
                 continue;
             };
-            // **客户端会随图片删除追加 `End of tool result.`**（2026-12-01
-            // 真实 agent 现场）：上一轮没有、这一轮突然多出一段文本，
-            // 前缀在图片之前就分叉。这个标记是 harness 的结束哨兵，不是
-            // 模型内容；统一在服务面剥掉，保证同一 tool result 的文本账
-            // 跨轮稳定（图片删除识别才不会被这段文本打断）。
-            let before_parts = arr.len();
-            arr.retain(|p| {
-                !(is_text_part(p)
-                    && p.get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t.trim() == "End of tool result."))
-            });
-            changed += before_parts.saturating_sub(arr.len());
-            let has_image = arr.iter().any(is_image_part);
-            let text_parts = arr.iter().filter(|p| is_text_part(p)).count();
-            // **删图后的 tool 截图文本仍要保留边界换行**（2026-11-26）：
-            // 带图时 arr.len()≥2，本函数给 text 补 `\n`；下一轮客户端删掉
-            // image part 后数组只剩一段 text，旧条件 `!has_image && text_parts<2`
-            // 会跳过 ⇒ 渲染结果少一个 `\n`，引擎在**删点之前**就看到分叉，
-            // 连续第二次删图识别失败（实测 turn6 cached 71008→57344）。
-            // 只对 tool 截图标记文本放行，普通单 text 数组行为不变。
-            let tool_image_text = arr.iter().any(|p| {
-                is_text_part(p)
-                    && p.get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| t.contains("Attached image(s) from tool result"))
-            });
-            // 无图且只有一段普通 text = 纯文本数组,不动;其余(带图 / 多 text /
-            // 删图后的 tool 截图文本)规范化。
-            if !has_image && text_parts < 2 && !tool_image_text {
-                continue;
-            }
             for part in arr.iter_mut() {
                 if !is_text_part(part) {
                     continue;
@@ -299,115 +258,21 @@ impl ChatRequest {
                 let Some(s) = text.as_str() else {
                     continue;
                 };
-                if s.ends_with('\n') {
+                let body = s.trim_end_matches(|c: char| c.is_whitespace());
+                if body.len() == s.len() {
                     continue;
                 }
-                let mut next = String::with_capacity(s.len() + 1);
-                next.push_str(s);
-                next.push('\n');
-                *text = Value::String(next);
+                *text = Value::String(body.to_string());
                 changed += 1;
             }
         }
         if changed > 0 {
             owl_shared::log_debug!(
                 "chat",
-                "多段 content 文本边界规范化:{changed} 处补 \n(删除吸收 / 前缀稳定)"
+                "多段 content 文本尾部空白归一:{changed} 处(删除吸收 / 前缀稳定)"
             );
         }
         changed
-    }
-
-    /// **tool 截图文本块的尾部空白计划**（2026-12-01，幂等 API）。
-    ///
-    /// 模板对每条消息的整个 content 做 `|trim`：带图消息的尾部是图片，
-    /// 文本尾部的 `\n` 是内部空白，不会被剪；图片被客户端删掉后该文本
-    /// 变成消息尾部，`|trim` 会把它剪掉，导致删点前一个 token 分叉。
-    ///
-    /// 这里不猜 token，只记录**渲染后应恢复的文本尾部空白**：
-    /// - 仍带图的消息 = `None`（渲染尾部是图片，不需要恢复）；
-    /// - 删图后只剩一段 tool 截图壳文本 = `Some(该文本的尾部空白)`；
-    /// - 其它形状 = `Some("")`，不碰。
-    ///
-    /// 调用顺序必须是 `normalize_multipart_text()` 之后：该函数会剥掉
-    /// harness 哨兵并给 text part 补边界 `\n`，计划看到的正是渲染输入。
-    /// 计划只依赖当前请求，不依赖上一轮状态，因此可重复生成。
-    pub(crate) fn tool_image_block_suffixes(&self) -> Vec<Option<String>> {
-        let mut plan = Vec::new();
-        for m in &self.messages {
-            if m.get("role").and_then(Value::as_str) != Some("user") {
-                continue;
-            }
-            let Some(arr) = m.get("content").and_then(Value::as_array) else {
-                continue;
-            };
-            let texts: Vec<&str> = arr
-                .iter()
-                .filter(|p| is_text_part(p))
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .collect();
-            if !texts.iter().any(|t| t.contains(TOOL_IMAGE_MARKER)) {
-                continue;
-            }
-            if arr.iter().any(is_image_part) {
-                plan.push(None);
-                continue;
-            }
-            // 单段 tool 截图壳 = 图片原先在它后面；恢复它的尾部空白。
-            // 多段/非壳文本：图片可能在文本之前，旧轮尾部本来就被 trim，
-            // 恢复反而会多出空白；保持 `""`。
-            let suffix = if texts.len() == 1 && texts[0].contains(TOOL_IMAGE_MARKER) {
-                trailing_whitespace(texts[0]).to_string()
-            } else {
-                String::new()
-            };
-            plan.push(Some(suffix));
-        }
-        plan
-    }
-
-    /// **按渲染后的 user 块恢复 tool 截图文本尾部空白**（2026-12-01）。
-    ///
-    /// 与 [`Self::tool_image_block_suffixes`] 配对：逐个 `<|im_start|>user`
-    /// 块按顺序消费计划；只改目标块的**尾部空白**，正文逐字节不动。
-    /// 幂等：对已恢复的 prompt 再跑一次，trim + 追加同一 suffix = 原样。
-    pub(crate) fn restore_tool_image_block_suffixes(
-        prompt: &str,
-        plan: &[Option<String>],
-    ) -> String {
-        const USER_OPEN: &str = "<|im_start|>user\n";
-        let mut out = String::with_capacity(prompt.len() + 8);
-        let mut cursor = 0usize;
-        let mut plan_idx = 0usize;
-        while let Some(rel) = prompt[cursor..].find(USER_OPEN) {
-            let start = cursor + rel;
-            out.push_str(&prompt[cursor..start]);
-            let content_start = start + USER_OPEN.len();
-            let Some(end_rel) = prompt[content_start..].find("<|im_end|>") else {
-                out.push_str(&prompt[start..]);
-                return out;
-            };
-            let end = content_start + end_rel;
-            let content = &prompt[content_start..end];
-            out.push_str(&prompt[start..content_start]);
-            if content.contains(TOOL_IMAGE_MARKER) {
-                match plan.get(plan_idx) {
-                    Some(Some(suffix)) => {
-                        let body = content.trim_end_matches(|c: char| c.is_whitespace());
-                        out.push_str(body);
-                        out.push_str(suffix);
-                    }
-                    _ => out.push_str(content),
-                }
-                plan_idx += 1;
-            } else {
-                out.push_str(content);
-            }
-            out.push_str("<|im_end|>");
-            cursor = end + "<|im_end|>".len();
-        }
-        out.push_str(&prompt[cursor..]);
-        out
     }
 
     /// 采样覆写(AGT-06;`None`/空 = 请求未表达采样意图)
@@ -434,27 +299,20 @@ impl ChatRequest {
     /// 的 `owl_evict: true` = 「这张图将来可能从历史里被删」。引擎**不自作
     /// 主张**:只有打了标 + `[vision] image_evict = true` 才补页对齐 pad 并
     /// 进删除候选;没打标 = 零行为差异。
+    ///
+    /// `auto_mark` = 服务端档位 `[vision] image_evict`：开启时**所有未显式
+    /// 标记的图默认进入可删候选**。这是协议面的默认值，不透文本内容猜测
+    /// 客户端语义；客户端若不想让某张图被删，显式发 `owl_evict: false`。
     pub fn images(
         &self,
         max_pixels: usize,
-        auto_mark_tool_images: bool,
+        auto_mark: bool,
     ) -> Result<Vec<owl_engine::TurnImage>, String> {
         let mut out = Vec::new();
         for (i, m) in self.messages.iter().enumerate() {
             let Some(arr) = m.get("content").and_then(|c| c.as_array()) else {
                 continue;
             };
-            // GUI Agent 的 tool 截图：前端常常不带 `owl_evict`，但下一轮会
-            // 丢掉最旧一张。开启 `[vision] image_evict` 时，服务端按
-            // “Attached image(s) from tool result” 文本自动标可删；
-            // 普通用户上传图不带这行文本，行为不变。
-            let auto_mark = auto_mark_tool_images
-                && arr.iter().any(|p| {
-                    p.get("type").and_then(|t| t.as_str()) == Some("text")
-                        && p.get("text")
-                            .and_then(|t| t.as_str())
-                            .is_some_and(|t| t.contains("Attached image(s) from tool result"))
-                });
             for (j, part) in arr.iter().enumerate() {
                 let is_image = part.get("type").and_then(|t| t.as_str()) == Some("image_url")
                     || part.get("image_url").is_some();

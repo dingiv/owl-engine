@@ -33,7 +33,7 @@ pub(crate) struct ConnCtx {
     pub(crate) request_dump_dir: Option<std::path::PathBuf>,
     /// 单图像素上限(视觉预处理封顶;0 = 内置 4096² = 不缩)
     pub(crate) vision_max_pixels: usize,
-    /// 自动把 tool-result 截图标成可删（`[vision] image_evict` 同源）
+    /// 图像前缀无感删除档位（未显式 owl_evict 的图默认可删）
     pub(crate) vision_image_evict: bool,
     pub(crate) tpl: std::sync::Arc<ChatTpl>,
     pub(crate) agent: std::sync::Arc<AgentCfg>,

@@ -1705,7 +1705,7 @@ cargo test -p cli --test workload_e2e -- --nocapture
 `gui` 档要求测试 server 至少 `snap_max=2`（3 次删图需要 3 个后缀快照）；
 每次运行会加唯一 run tag，避免相同 transcript 跨会话共享带图块。
 pi 形态无 session 时依赖 `runtime.implicit_session=true`。多段 text 的边界
-由服务端 `normalize_multipart_text` 统一补 `\n`，客户端不要手写分隔符。
+由服务端 `normalize_multipart_text` 统一吃掉 text part 的尾部空白；客户端不要手写分隔符。
 
 ## §9.4 pi 前缀缓存：8135 生产档修复（2026-10-25）
 

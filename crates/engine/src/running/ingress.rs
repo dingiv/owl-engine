@@ -366,15 +366,32 @@ impl Ingress {
         turn: u64,
     ) -> Result<owl_store::Protected> {
         let mut chains: Vec<owl_store::ChainHash> = Vec::new();
+        let mut snaps: Vec<owl_store::SnapKey> = Vec::new();
         for a in &self.turns.active {
             if let Some(s) = memory.bank.session_opt(a.session_id) {
                 chains.extend(s.block_hashes.iter().copied());
+                // **活跃会话的 GDN 锚点也必须在保护面**：只保护 KV 链不够。
+                // 准入/保洁腾快照槽时若把活跃会话的最后一个可复用快照逐掉，
+                // 下一轮 `reuse_face` 只能从很早的 History 边界复用（现场：
+                // 170k 会话只剩 645 块，149k token 重算）。快照与 KV 是同一
+                // 份前缀资产，必须成对保护。
+                snaps.extend(s.msg_snap_keys.iter().flatten().copied());
+                snaps.extend(s.tail_snap);
             }
         }
         if boot.cfg.knobs.prefix_cache && device.dev.pool.geom.paged {
             if let Some(t) = self.turns.queue.iter().find(|t| t.id == turn) {
                 if !t.prompt_ids.is_empty() {
                     let page = device.dev.pool.geom.page.max(1);
+                    // **排队 turn 自己的会话锚点**：`idle_session_snap_anchors`
+                    // 明确排除 busy（active/queued）会话，旧实现这里只回
+                    // `snaps: Vec::new()` ⇒ 本请求自己的尾锚点在准入腾位时
+                    // 反而最先被逐。保护面必须含本会话全部现有布局键 +
+                    // tail_snap；KV 链与 GDN 边界同生共死。
+                    if let Some(s) = memory.bank.session_opt(t.session_id) {
+                        snaps.extend(s.msg_snap_keys.iter().flatten().copied());
+                        snaps.extend(s.tail_snap);
+                    }
                     if let Some(first) = t.deletion.as_ref().and_then(|d| d.first()) {
                         // **删图轮也要保护复用前缀**（2026-11-29 真机定谳）：
                         // leave-gap 的坐标系与旧 padded 链不同，旧实现直接跳过
@@ -451,10 +468,9 @@ impl Ingress {
                 }
             }
         }
-        Ok(owl_store::Protected {
-            chains,
-            snaps: Vec::new(),
-        })
+        snaps.sort_unstable();
+        snaps.dedup();
+        Ok(owl_store::Protected { chains, snaps })
     }
 }
 

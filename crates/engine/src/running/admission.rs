@@ -575,12 +575,23 @@ impl<D: DeviceClient> Engine<D> {
                 if self.memory.bank.latest_tail_snap() == Some(key) {
                     continue;
                 }
-                // **不在提交同步路径单独 drop 快照**：KV 仍可能复用，
-                // 单独删快照会留下“KV 有、GDN 无”的垃圾。旧布局点保留，
-                // 由后续 `reconcile_idle_session_pairs` / `expire_session`
-                // 按 session 成对过期。
-                let _ = key;
-                continue;
+                // **旧布局点必须在这里出账**（2026-12-01 复测回归）：
+                // 665207d3 曾把这里改成 `let _ = key; continue;`，理由是
+                // “KV 仍可能复用，单独删快照会留下 KV 有/GDN 无”。但
+                // `reconcile_idle_session_pairs` 只裁 `> anchor`，不会清
+                // 布局外的旧键；结果 `StateStore.session_live` 被这些**不在
+                // 新布局里的旧键**长期占满，`admit_snap` 每次新 Tail 捕获
+                // 都只能 Replace 当前布局里的 History/Tail，最终把
+                // `msg_snap_keys` 逐空（现场 30 个布局点只剩 2 个）。
+                //
+                // 正确取舍：旧布局点已经不在“尾 N + 均匀 History”的集合里，
+                // 其 KV 即使还在也不再是当前布局的复用边界；保留它只会让
+                // 新布局的快照被挤掉。这里恢复出账；KV 侧仍按正常缓存策略
+                // 回收，不再由“快照出账”隐式决定。
+                self.memory
+                    .drop_snap_asset_for_admit(&mut self.device, key)
+                    .map_err(SubmitError::Engine)?;
+                evicted += 1;
             }
         }
         if reclassified > 0 || reclass_miss > 0 || evicted > 0 {

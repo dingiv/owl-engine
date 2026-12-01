@@ -132,7 +132,7 @@ pub(crate) async fn chat(
     request_dump_dir: Option<&std::path::Path>,
     // 单图像素上限（视觉预处理封顶；0 = 内置 4096² = 不缩）
     vision_max_pixels: usize,
-    // 自动把 tool-result 截图标成可删（`[vision] image_evict` 开启时）
+    // 图像前缀无感删除档位：未显式 owl_evict 的图默认进入可删候选
     vision_image_evict: bool,
 ) -> std::io::Result<()> {
     let t_handler = std::time::Instant::now();
@@ -152,10 +152,8 @@ pub(crate) async fn chat(
         return http::respond_json(w, 400, &error_json(e)).await;
     }
     let d_parse = t_parse.elapsed();
-    // 图片删除的文本边界规范化(渲染前;plain string / 单 text 数组零变化)。
+    // 图片删除的文本尾部空白归一(渲染前;模板 |trim 与有图/无图形态统一)。
     let _ = req.normalize_multipart_text();
-    // 渲染后需要恢复的 tool 截图文本尾部空白（幂等计划；见 domain 注释）。
-    let tool_suffixes = req.tool_image_block_suffixes();
     for wmsg in req.warnings() {
         // 未知字段是客户端兼容提示，不是每轮都值得 WARN；默认档位下不刷屏。
         owl_shared::log_debug!("chat", "收下但暂未生效(AGT-06 后仅余未知字段):{wmsg}");
@@ -216,8 +214,6 @@ pub(crate) async fn chat(
         Err(e) => return http::respond_json(w, 400, &error_json(e.to_string())).await,
     };
     let d_render = t_render.elapsed();
-    // 删图后的 tool 截图文本：模板 `|trim` 会剪掉末段换行，按消息块补回。
-    prompt = ChatRequest::restore_tool_image_block_suffixes(&prompt, &tool_suffixes);
     // 图像:预处理(与模板顺序一致)+ **占位 token 展开**:
     // 模板对每张图只发一个 `<|image_pad|>`;视觉塔要求 `grid_h*grid_w/4` 个。
     let t_images = std::time::Instant::now();
@@ -1709,41 +1705,36 @@ mod multipart_text_tests {
         serde_json::from_value(json!({"messages": messages})).expect("请求解析")
     }
 
-    /// 最小影响面:plain string / 单 text 数组 / system / assistant 一律不动;
-    /// 带图多段只给 text 补 `\n`,image 顺序与 owl_evict 原样;幂等。
+    /// 只吃 user 数组 text part 的尾部空白；正文、图片、标记、非 user 全不动。
     #[test]
-    fn multipart_text_normalization_is_minimal_and_idempotent() {
+    fn multipart_text_normalization_trims_trailing_whitespace_only() {
         let mut r = req(json!([
-            {"role": "system", "content": [{"type": "text", "text": "sys"}]},
-            {"role": "user", "content": "plain string"},
-            {"role": "user", "content": [{"type": "text", "text": "single"}]},
+            {"role": "system", "content": [{"type": "text", "text": "sys \n"}]},
+            {"role": "user", "content": "plain string  "},
+            {"role": "user", "content": [{"type": "text", "text": "single \n"}]},
             {"role": "user", "content": [
-                {"type": "text", "text": "a"},
+                {"type": "text", "text": "a \n"},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}, "owl_evict": true},
-                {"type": "text", "text": "b\n"}
+                {"type": "text", "text": "b\t\n"}
             ]},
-            {"role": "assistant", "content": [{"type": "text", "text": "asst"}]}
+            {"role": "assistant", "content": [{"type": "text", "text": "asst \n"}]}
         ]));
-        let changed = r.normalize_multipart_text();
-        assert_eq!(changed, 1, "只有 a 需要补;b 已带换行");
-        assert_eq!(r.messages[0]["content"][0]["text"], "sys", "system 不动");
-        assert_eq!(
-            r.messages[1]["content"], "plain string",
-            "string 逐字节不动"
-        );
+        assert_eq!(r.normalize_multipart_text(), 3);
+        assert_eq!(r.messages[0]["content"][0]["text"], "sys \n", "system 不动");
+        assert_eq!(r.messages[1]["content"], "plain string  ", "string 不动");
         assert_eq!(
             r.messages[2]["content"][0]["text"], "single",
-            "单 text 数组不动"
+            "尾部空白吃掉"
         );
-        assert_eq!(r.messages[3]["content"][0]["text"], "a\n");
-        assert_eq!(r.messages[3]["content"][2]["text"], "b\n");
+        assert_eq!(r.messages[3]["content"][0]["text"], "a", "正文保留");
+        assert_eq!(r.messages[3]["content"][2]["text"], "b", "tab/换行一起吃掉");
         assert_eq!(r.messages[3]["content"][1]["owl_evict"], true, "标记保留");
         assert_eq!(
             r.messages[3]["content"][1]["image_url"]["url"], "data:image/png;base64,AA",
             "image 原样"
         );
         assert_eq!(
-            r.messages[4]["content"][0]["text"], "asst",
+            r.messages[4]["content"][0]["text"], "asst \n",
             "assistant 不动"
         );
         let snapshot = r.messages.clone();
@@ -1751,93 +1742,62 @@ mod multipart_text_tests {
         assert_eq!(snapshot, r.messages, "第二次调用零变化");
     }
 
-    /// 删图后的 user 消息形状:text1 + text2 相邻(无图)也必须补换行,
-    /// 否则引擎的删点前缀/后缀无法对齐。
+    /// 有图/删图两种形态在渲染前归一到同一 text body，不再依赖恢复分隔符。
     #[test]
-    fn adjacent_user_texts_after_image_removal_get_newlines() {
-        let mut r = req(json!([
+    fn image_and_removed_image_render_same_text_body() {
+        let mut with_image = req(json!([
             {"role": "user", "content": [
-                {"type": "text", "text": "before"},
-                {"type": "text", "text": "after"}
+                {"type": "text", "text": "screen \n"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}, "owl_evict": true}
             ]}
         ]));
-        assert_eq!(r.normalize_multipart_text(), 2);
-        assert_eq!(r.messages[0]["content"][0]["text"], "before\n");
-        assert_eq!(r.messages[0]["content"][1]["text"], "after\n");
-    }
-
-    /// 删图后的 tool 截图文本只剩单个 text part：仍要补回换行，否则
-    /// 渲染结果比上一轮少一个 `\n`，引擎在删点之前就分叉。
-    #[test]
-    fn removed_tool_image_text_keeps_newline() {
-        let mut r = req(json!([
-            {"role": "user", "content": [
-                {"type": "text", "text": "Attached image(s) from tool result: screenshot 1"}
-            ]}
+        let mut without_image = req(json!([
+            {"role": "user", "content": [{"type": "text", "text": "screen \n"}]}
         ]));
-        assert_eq!(r.normalize_multipart_text(), 1);
-        assert_eq!(
-            r.messages[0]["content"][0]["text"],
-            "Attached image(s) from tool result: screenshot 1\n"
-        );
-        assert_eq!(r.normalize_multipart_text(), 0, "幂等");
+        with_image.normalize_multipart_text();
+        without_image.normalize_multipart_text();
+        assert_eq!(with_image.messages[0]["content"][0]["text"], "screen");
+        assert_eq!(without_image.messages[0]["content"][0]["text"], "screen");
     }
 
-    /// 删图后模板 `|trim` 剪掉的分隔换行必须按 user 块补回；普通文本不碰。
+    /// 显式 owl_evict 优先；缺省时由服务端档位决定（不再猜客户端文案）。
     #[test]
-    fn removed_tool_image_block_suffix_is_restored() {
-        let mut r = req(json!([
-            {"role": "user", "content": [
-                {"type": "text", "text": "Attached image(s) from tool result: screenshot 1"}
-            ]},
-            {"role": "user", "content": "ordinary"}
-        ]));
-        assert_eq!(r.normalize_multipart_text(), 1);
-        let plan = r.tool_image_block_suffixes();
-        assert_eq!(plan, vec![Some("\n".to_string())]);
-        let prompt = "A\n<|im_start|>user\nAttached image(s) from tool result: screenshot 1<|im_end|>\n<|im_start|>user\nordinary<|im_end|>\n";
-        let out = ChatRequest::restore_tool_image_block_suffixes(prompt, &plan);
-        assert_eq!(
-            out,
-            "A\n<|im_start|>user\nAttached image(s) from tool result: screenshot 1\n<|im_end|>\n<|im_start|>user\nordinary<|im_end|>\n"
+    fn missing_owl_evict_uses_server_default() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC";
+        let r = req(json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": png}}
+        ]}]));
+        assert!(
+            r.images(64, true).expect("图像预处理")[0].evict,
+            "档位开 ⇒ 缺省可删"
         );
-        assert_eq!(
-            ChatRequest::restore_tool_image_block_suffixes(&out, &plan),
-            out,
-            "幂等"
+        assert!(
+            !r.images(64, false).expect("图像预处理")[0].evict,
+            "档位关 ⇒ 缺省不删"
+        );
+
+        let r = req(json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": png}, "owl_evict": false}
+        ]}]));
+        assert!(
+            !r.images(64, true).expect("图像预处理")[0].evict,
+            "显式 false 必须覆盖档位"
         );
     }
 
-    /// 仍带图的消息不恢复尾部空白；图片 token 后面的文本块不动。
-    #[test]
-    fn live_tool_image_block_is_not_rewritten() {
-        let mut r = req(json!([
-            {"role": "user", "content": [
-                {"type": "text", "text": "Attached image(s) from tool result:"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
-            ]}
-        ]));
-        r.normalize_multipart_text();
-        let plan = r.tool_image_block_suffixes();
-        assert_eq!(plan, vec![None]);
-        let prompt = "<|im_start|>user\nAttached image(s) from tool result:\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n";
-        assert_eq!(
-            ChatRequest::restore_tool_image_block_suffixes(prompt, &plan),
-            prompt
-        );
-    }
-
-    /// 纯文本多段 content 的规范化是确定性的:同输入两次渲染结果一致。
+    /// 纯文本多段 content 的规范化是确定性的：同输入两次结果一致。
     #[test]
     fn normalization_is_deterministic_for_cache() {
         let msg = json!([{"role": "user", "content": [
-            {"type": "text", "text": "x"},
-            {"type": "text", "text": "y"}
+            {"type": "text", "text": "x \n"},
+            {"type": "text", "text": "y\t"}
         ]}]);
         let mut a = req(msg.clone());
         let mut b = req(msg);
         a.normalize_multipart_text();
         b.normalize_multipart_text();
         assert_eq!(a.messages, b.messages);
+        assert_eq!(a.messages[0]["content"][0]["text"], "x");
+        assert_eq!(a.messages[0]["content"][1]["text"], "y");
     }
 }
