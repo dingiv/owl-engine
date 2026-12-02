@@ -1,6 +1,6 @@
 # ── 双 3080 20G / TP2 / Qwen3.8-27B AWQ-INT4 ─────────────────────────────
 #
-# 目标：262144 上下文 + 视觉 + 前缀缓存 + DFlash2 d7 同时可用。
+# 目标：262144 上下文 + 视觉 + 前缀缓存 + DFlash2 d5 同时可用。
 # 形状：W4A8 主干 · INT8 KV · TP2 + 词表切分 · eager prefill + FI 图 decode。
 #
 # 满池姿态（2026-11-18 现场实测）：
@@ -18,6 +18,7 @@ extends = [
   "parts/model/27b-awq.toml",
   "parts/feature/vision.toml",
   "parts/feature/dflash2-27b.toml",
+  "parts/feature/dflash2-27b-d5.toml",
   "parts/feature/fi-graph.toml",
   "parts/pool/int8.toml",
 ]
@@ -64,7 +65,9 @@ prefill_shadow = false
 [spec]
 # TP2 草稿族放行
 tp_draft = true
-# DFlash2 d7：短/中上下文高 AL 下吞吐最高；长上下文低 AL 可试 --set spec.depth=5
+# DFlash2 d5（2026-12-01 双 3080 实测）：24k/60k/120k/200k 单流采样与贪心
+# 均优于 d7（d7 的 verify 多 25%，20G 卡上净亏）；同档也兼容 c2。
+# d5 片段在 d7 之后覆盖 depth=5，draft_path 保持同一份 W4A16 草稿。
 draft_path = "../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
 
 [store]

@@ -146,6 +146,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 
 ## I. Performance and engineering (framework · device · pitfalls · bench reports)
 
+- ⬜ [`devlog/perf/2026-12-01-longctx-draft-al-3080-交接.md`](devlog/perf/2026-12-01-longctx-draft-al-3080-交接.md) — 长上下文 DFlash2 AL 优化交接：压缩后 decode 台阶归因（AL 主变量）、双 3080 配置面、d7/d5/lookup/walk 实验矩阵与验收线
 - ⬜ [`devlog/perf/perf-framework.md`](devlog/perf/perf-framework.md) — Performance framework: metrics + interpreter hooks
 - ⬜ [`devlog/perf/optimization-candidates.md`](devlog/perf/optimization-candidates.md) — Optimization candidate ledger: prefill/decode candidates, verdicts, closed doors
 - ⬜ [`devlog/perf/decode-cycle.md`](devlog/perf/decode-cycle.md) — decode cycle breakthrough (vLLM/SGLang comparison)
