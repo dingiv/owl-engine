@@ -289,6 +289,19 @@ impl ChatRequest {
         }
     }
 
+    /// **请求是否带图像块**(服务面早拒用;不改请求语义)。
+    ///
+    /// 只看 `content` 数组里的 `image` / `image_url` 形状,与 [`Self::images`]
+    /// 的识别口径一致。纯文本档应在模板渲染/图像预处理之前用它拒,避免
+    /// 先做无用的 base64 解码/expand 再让引擎报错。
+    pub fn has_images(&self) -> bool {
+        self.messages.iter().any(|m| {
+            m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(is_image_part))
+        })
+    }
+
     /// **收集并预处理图像**(内容顺序 = 模板 `<|image_pad|>` 顺序)。
     ///
     /// 仅 data URL;`vision_processor` 只做 base64 解码 + 内容缓存（P5 起
@@ -770,4 +783,35 @@ pub(crate) fn dump_request(dir: &std::path::Path, body: &[u8]) {
         }
     }
     owl_shared::log_warn!("request-dump", "同一纳秒 100 次文件名冲突，放弃落盘");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_images_detects_image_blocks_only() {
+        let text = serde_json::from_value::<ChatRequest>(json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("text request");
+        assert!(!text.has_images());
+
+        let image_url = serde_json::from_value::<ChatRequest>(json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]}]
+        }))
+        .expect("image_url request");
+        assert!(image_url.has_images());
+
+        let image_type = serde_json::from_value::<ChatRequest>(json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "image_url": "data:image/png;base64,AA=="}
+            ]}]
+        }))
+        .expect("image type request");
+        assert!(image_type.has_images());
+    }
 }

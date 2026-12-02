@@ -85,8 +85,9 @@ pub trait CheckpointDecl {
     fn max_pos_policy(&self) -> MaxPosPolicy;
     /// 视觉塔声明:Some = 塔在场(渲染好的一段);None = 无塔。
     ///
-    /// `vision_path` 覆盖只对 GGUF 有意义(单文件塔);HF 档给 path = 配置自相矛盾
-    /// (由 impl 响亮拒,与装载期同律)。
+    /// `vision_path` 对 GGUF = `mmproj-*.gguf` 单文件；对 HF/AWQ = 独立
+    /// SafeTensors 视觉塔目录（`config.json` + `model.safetensors`）。
+    /// 不写 = 检查点内置。
     fn vision(&self, vision_path: Option<&Path>) -> Result<Option<VisionDecl>, String>;
     /// 草稿声明(MTP 头 / DFlash2 由独立目录声明,不在此列)
     fn draft(&self) -> DraftDecl;

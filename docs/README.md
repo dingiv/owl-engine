@@ -193,3 +193,4 @@ Body documents are written in **Chinese**; this index and all meta documents
 ## K. Quality and agent behavior
 
 - 🟡 [`devlog/quality/2026-12-02-hemmingway-loop-立案.md`](devlog/quality/2026-12-02-hemmingway-loop-立案.md) — Hemmingway agent loop quality立案：vLLM 与 owl 的有效采样差异（T=1.0/rep=1.0 vs T=.7/rep=1.05）、owl top-p 重均摊 vs vLLM 重归一化、复现件要求与 A/B 验收线（2026-12-02）
+- 🟡 [`devlog/quality/2026-12-02-gguf-vs-w4a8-立案.md`](devlog/quality/2026-12-02-gguf-vs-w4a8-立案.md) — GGUF Q4_K_M vs AWQ W4A8 立案：GGUF d7 std（prefill 1874 / decode 134.8）与 AWQ d5 对照；真实前端 dump 已复现 `serp` 图 URL + `screenshot` 无解工具循环（纯文本模型），非 GGUF 格式特有；AWQ 外挂独立 SafeTensors 视觉塔已落地并实测（2026-12-02）

@@ -378,6 +378,8 @@ pub struct ServerConfig {
     pub bind: String,
     /// 原始请求 JSON 落盘目录（空 = 关；前端联调复现用）
     pub request_dump_dir: Option<PathBuf>,
+    /// 视觉塔是否已装载（`[vision] enabled`；false = 纯文本档，带图请求服务面早拒）
+    pub vision_enabled: bool,
     /// 单图像素上限（视觉预处理封顶；0 = 内置 4096²=不缩）
     pub vision_max_pixels: usize,
     /// 图像前缀无感删除档位（与 `[vision] image_evict` 同源）。开启时，
@@ -514,6 +516,7 @@ impl ServerConfig {
             },
             vision_max_pixels: cfg.vision.max_pixels,
             vision_image_evict: cfg.vision.image_evict,
+            vision_enabled: cfg.vision.enabled,
             model_dir,
             model_format: cfg.model.format,
             model_name: cfg.model.name.clone().unwrap_or_else(|| {

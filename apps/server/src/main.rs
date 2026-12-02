@@ -295,6 +295,7 @@ async fn async_main(workers: usize) -> std::process::ExitCode {
     // 请求原文落盘目录（诊断开关；空 = 关）。写入失败 = 启动失败，
     // 不允许“日志开了但其实没落盘”的静默失约。
     let request_dump_dir = config.request_dump_dir.clone();
+    let vision_enabled = config.vision_enabled;
     let vision_max_pixels = config.vision_max_pixels;
     let vision_image_evict = config.vision_image_evict;
     if let Some(dir) = &request_dump_dir {
@@ -403,6 +404,7 @@ async fn async_main(workers: usize) -> std::process::ExitCode {
                     engine: engine.clone(),
                     model_name: model_name.clone(),
                     request_dump_dir: request_dump_dir.clone(),
+                    vision_enabled,
                     vision_max_pixels,
                     vision_image_evict,
                     tpl: tpl.clone(),

@@ -31,6 +31,8 @@ pub(crate) struct ConnCtx {
     pub(crate) model_name: String,
     /// 原始请求 JSON 落盘目录（None = 关）
     pub(crate) request_dump_dir: Option<std::path::PathBuf>,
+    /// 视觉塔是否已装载（`[vision] enabled`；false = 纯文本档，带图请求早拒）
+    pub(crate) vision_enabled: bool,
     /// 单图像素上限(视觉预处理封顶;0 = 内置 4096² = 不缩)
     pub(crate) vision_max_pixels: usize,
     /// 图像前缀无感删除档位（未显式 owl_evict 的图默认可删）
@@ -180,6 +182,7 @@ async fn handle(
                 &ctx.trace,
                 &ctx.gate,
                 ctx.request_dump_dir.as_deref(),
+                ctx.vision_enabled,
                 ctx.vision_max_pixels,
                 ctx.vision_image_evict,
             )

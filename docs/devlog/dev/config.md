@@ -259,8 +259,11 @@ ls profiles/
 > 旧键(`model.vision`/`model.vision_path`/`server.vision_max_pixels`/
 > `pool.image_evict`/`pool.image_evict_pad`)= `deny_unknown_fields` 响亮拒。
 
-- **HF/AWQ 档**:`[vision] enabled = true` ⇒ 装载检查点 `config.json:vision_config`
-  的 `model.visual.*`(27B AWQ 档;0.8B 响亮拒)。
+- **HF/AWQ 档**:`[vision] enabled = true` 且 `path` 留空 ⇒ 装载检查点
+  `config.json:vision_config` 的 `model.visual.*`(27B AWQ 档;0.8B 响亮拒)。
+  若 `path` 指向**独立视觉塔目录**(`config.json` + `model.safetensors`,
+  键仍为 `model.visual.*`)⇒ 从该目录装载塔;主模型与塔同为 SafeTensors
+  容器,不跨格式。
 - **GGUF 档**(2026-10-21):文本 `.gguf` 只带主干;`enabled = true` 时用
   `[vision] path = "…/mmproj-*.gguf"` 指向视觉塔。缺省会在 `model.path`
   同目录找**唯一** `mmproj*.gguf`;多个候选/没有 = 装载期响亮拒并列出候选。
@@ -269,8 +272,8 @@ ls profiles/
   还原(直接 concat = 静默错值)。
   - `profiles/qwen35_4b-3090-q4km-vlm.toml`(4B Q4_K_M + mmproj-F16,单卡 3090 Ti)
   - `profiles/qwen38_27b-3090-q4km-vlm.toml`(27B Q4_K_M + mmproj-Q8_0,单卡 3090 Ti)
-  - 把 `path` 写到 HF/AWQ 档 = 响亮拒(塔权重在检查点目录);
-    `enabled = false` 却写 `path` 同样拒。
+  - HF/AWQ 的 `path` 必须是存在的视觉塔目录;`enabled = false` 却写
+    `path` 同样拒。
 - 视觉塔装载 + 引擎图像 prefill + **OpenAI `image_url` / Rust 预处理**已接
   (data URL;单图;TP2 两 rank 各备塔输出)。
 - **MTP 头投机**（`[spec] draft = "mtp"`，2026-10-21）：27B AWQ 检查点自带
@@ -321,7 +324,8 @@ ls profiles/
   视觉+DFlash2 d7 = `profiles/qwen38_27b-3080_tp2-w4a16.toml`;
   （262k 全设备池档按新 schema 另行生成;视觉塔算子由 `feat.vision` tag + 配置派生 TagFilter 自动放行,
   不再手抄 `allowed_ops`/`VISION_OPS`)。
-- `--check` 的 HF/AWQ 分支检查 `vision_config`/`image_token_id`;GGUF 分支改读
+- `--check` 的 HF/AWQ 分支检查 `vision_config`/`image_token_id`(或外部
+  视觉塔目录的 `config.json` 几何);GGUF 分支改读
   文件 KV(arch/hidden/layers/kv_heads/head_dim/vocab/ctx)并打开 `[vision] path`
   校验塔层数/out_hidden/`<|image_pad|>` id。详见
   `vision-wiring.md` 与

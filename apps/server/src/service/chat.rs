@@ -130,6 +130,8 @@ pub(crate) async fn chat(
     gate: &Arc<tokio::sync::Semaphore>,
     // 原始请求 JSON 落盘目录（None = 关）
     request_dump_dir: Option<&std::path::Path>,
+    // 视觉塔是否已装载（false = 纯文本档；带图请求在渲染/预处理前早拒）
+    vision_enabled: bool,
     // 单图像素上限（视觉预处理封顶；0 = 内置 4096² = 不缩）
     vision_max_pixels: usize,
     // 图像前缀无感删除档位：未显式 owl_evict 的图默认进入可删候选
@@ -152,6 +154,21 @@ pub(crate) async fn chat(
         return http::respond_json(w, 400, &error_json(e)).await;
     }
     let d_parse = t_parse.elapsed();
+    // **纯文本档早拒图**(2026-12-02):不要先做 base64 解码/模板 expand,
+    // 更不能让引擎在 submit 才报“无视觉塔”。带图 = 请求能力声明与档位
+    // 不匹配,属于 400,且错误要在服务面就可读。
+    if !vision_enabled && req.has_images() {
+        return http::respond_json(
+            w,
+            400,
+            &error_json(
+                "本档 [vision] enabled=false：模型没有装载视觉塔，不能接收图片。\
+                 请移除 messages[].content 里的 image/image_url 块，或切换到视觉档。"
+                    .to_string(),
+            ),
+        )
+        .await;
+    }
     // 图片删除的文本尾部空白归一(渲染前;模板 |trim 与有图/无图形态统一)。
     let _ = req.normalize_multipart_text();
     for wmsg in req.warnings() {

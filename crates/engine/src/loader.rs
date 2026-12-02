@@ -304,6 +304,9 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 self.load_vision_into(src.root(), &model, spec.dtype)
                     .await?
             }
+            Some(VisionSource::ExternalDir(dir)) => {
+                self.load_vision_into(dir, &model, spec.dtype).await?
+            }
             Some(VisionSource::Mmproj(text)) => {
                 self.load_vision_gguf(text, &spec, &model, spec.dtype)
                     .await?
@@ -412,7 +415,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 },
                 draft: DraftPolicy::Off,
                 vision: false,
-                mmproj: None,
+                vision_path: None,
                 device_repack: false,
             },
         )?;
@@ -589,7 +592,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 rope: ROPE_QWEN35,
                 draft: DraftPolicy::Probe,
                 vision: self.vision,
-                mmproj: self.mmproj.as_deref(),
+                vision_path: self.mmproj.as_deref(),
                 device_repack: false,
             },
         )?;
@@ -627,7 +630,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 rope: ROPE_QWEN35,
                 draft: DraftPolicy::Off,
                 vision: false,
-                mmproj: None,
+                vision_path: None,
                 device_repack: false,
             },
         )?;
@@ -707,7 +710,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 rope: ROPE_QWEN35,
                 draft: DraftPolicy::Directory,
                 vision: self.vision,
-                mmproj: self.mmproj.as_deref(),
+                vision_path: self.mmproj.as_deref(),
                 device_repack,
             },
         )?;

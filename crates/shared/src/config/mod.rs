@@ -71,7 +71,7 @@
 //! | store.gdn | snap_device_slots / snap_session_cap / snap_tail_keep / snap_session_device_cap / snap_host_prewarm | usize / 4、30、12、0、0 |
 //! | store | vram_budget / vram_activation_reserve | f64、u64 / 0.97、714 |
 //! | store | prefix_cache | bool / true(缓存可占整池;逐出到 host/disk) |
-//! | vision | enabled | bool / false(视觉塔开关;GGUF 档另有 `path` 指向 `mmproj-*.gguf`) |
+//! | vision | enabled | bool / false(视觉塔开关;`path` 可指向 GGUF `mmproj-*.gguf` 或 HF/AWQ 独立 SafeTensors 塔目录) |
 //! | vision | image_evict | bool / false(**前缀无感删除**:图像段打标记 ⇒ 页对齐 + 删除即位置帧平移,需 `[store] prefix_cache`) |
 //! | vision | image_evict_pad | str / "。"(图像段页对齐 pad 词;必须恰 1 token;空 = 自动) |
 //! | vision | max_pixels / path | usize 0 / Option None(图像预处理像素封顶 / 视觉塔权重路径) |
@@ -716,7 +716,8 @@ pub struct VisionCfg {
     /// `vision_config` 而置 true = 装载期响亮拒。
     pub enabled: bool,
     /// **视觉塔权重路径**(不写 = 检查点内置)。
-    /// - HF/AWQ:预留目录形式(当前装载器只支持检查点内置);
+    /// - HF/AWQ:指向独立视觉塔目录(`config.json` + `model.safetensors`,
+    ///   键 = `model.visual.*`);不写 = 检查点内置;
     /// - GGUF:指向 `mmproj-*.gguf` 单文件;不写 = 同目录**唯一**候选
     ///   (多个/没有 ⇒ 响亮拒);
     /// - `enabled = false` 却给了 path = 配置自相矛盾(装载期响亮拒)。

@@ -120,8 +120,11 @@ pub struct HfSourceCfg<'a> {
     pub draft: DraftPolicy,
     /// `[vision] enabled`
     pub vision: bool,
-    /// `[vision] path`(非 GGUF 档给了 = 配置自相矛盾 ⇒ 拒)
-    pub mmproj: Option<&'a Path>,
+    /// `[vision] path`：
+    /// - GGUF：独立 `mmproj-*.gguf` 单文件；
+    /// - HF/AWQ/W4A16：独立视觉塔目录（`config.json` + `model.safetensors`，
+    ///   键仍为 `model.visual.*`）；`None` = 检查点内置。
+    pub vision_path: Option<&'a Path>,
     /// 设备重排裁决(仅 AWQ 消费)
     pub device_repack: bool,
 }
@@ -136,6 +139,8 @@ pub struct LoadedTokenizer {
 pub enum VisionSource<'a> {
     /// 检查点目录自带 `model.visual.*`
     InCkpt,
+    /// HF/AWQ/W4A16 独立视觉塔目录(`config.json` + `model.safetensors`)
+    ExternalDir(&'a Path),
     /// GGUF 独立 `mmproj-*.gguf`(文本容器由源持有)
     Mmproj(&'a Gguf),
 }
@@ -268,11 +273,36 @@ impl CheckpointDecl for HfFacts {
         MaxPosPolicy::Hard
     }
     fn vision(&self, vision_path: Option<&Path>) -> Result<Option<VisionDecl>, String> {
-        if vision_path.is_some() {
-            return Err(format!(
-                "{}:[vision] path 仅用于 format = \"gguf\"：HF/AWQ 档的视觉塔权重在检查点目录的 model.visual.*",
-                self.dir.display()
-            ));
+        if let Some(path) = vision_path {
+            let raw = owl_shared::file_loader::read(path.join("config.json"))
+                .map_err(|e| format!("外部视觉塔 {} 读取 config.json 失败: {e}", path.display()))?;
+            let vcfg = crate::vlm::VlmCfg::from_json(&raw).map_err(|e| e.to_string())?;
+            if vcfg.hidden != self.geom.hidden {
+                return Err(format!(
+                    "外部视觉塔 {} 的 text hidden {} ≠ 主模型 hidden {}（装配不成立）",
+                    path.display(),
+                    vcfg.hidden,
+                    self.geom.hidden
+                ));
+            }
+            if vcfg.layers != self.geom.n_layers {
+                return Err(format!(
+                    "外部视觉塔 {} 的 text layers {} ≠ 主模型 layers {}（装配不成立）",
+                    path.display(),
+                    vcfg.layers,
+                    self.geom.n_layers
+                ));
+            }
+            return Ok(Some(VisionDecl {
+                note: format!(
+                    "{}（塔 {} 层 / hidden {} / out {} / image_token {}）",
+                    path.display(),
+                    vcfg.vision.depth,
+                    vcfg.vision.hidden,
+                    vcfg.vision.out_hidden,
+                    vcfg.image_token
+                ),
+            }));
         }
         if !self.report.has_vision_cfg {
             return Err(format!(
@@ -324,6 +354,8 @@ pub struct HfDirSource {
     weights: HfWeights,
     rope: RopeFacts,
     vision: bool,
+    /// HF/AWQ 外部视觉塔目录；None = 检查点内置
+    vision_path: Option<PathBuf>,
     draft: Option<PathBuf>,
     device_repack: bool,
     open: Duration,
@@ -336,12 +368,22 @@ impl HfDirSource {
     /// 运算源在**首键物化前**必须知道这条,故在 open 期注入。
     pub fn open(dir: &Path, cfg: HfSourceCfg<'_>) -> Result<Self, ModelError> {
         let t0 = Instant::now();
-        // `[vision] path` 只对 GGUF 单文件有意义(HF 的塔在检查点目录里)
-        if cfg.mmproj.is_some() {
-            return Err(ModelError::Msg(
-                "[vision] path 仅用于 format = \"gguf\"：HF/AWQ 档的视觉塔权重在检查点目录的 model.visual.*"
-                    .into(),
-            ));
+        // HF/AWQ 的 `[vision] path` = 独立视觉塔目录（同 SafeTensors 容器）。
+        // GGUF 的 path 仍由 GgufFileSource 消费；这里只校验目录存在性，
+        // 真正的 config/权重解析在 vision()/loader 中做。
+        if let Some(vp) = cfg.vision_path {
+            if !cfg.vision {
+                return Err(ModelError::Msg(format!(
+                    "{}:[vision] path 已设置但 [vision] enabled = false（配置自相矛盾）",
+                    vp.display()
+                )));
+            }
+            if !vp.is_dir() {
+                return Err(ModelError::Msg(format!(
+                    "外部视觉塔目录不存在或不是目录: {}（HF/AWQ 需要 config.json + model.safetensors）",
+                    vp.display()
+                )));
+            }
         }
         let facts = HfFacts::open(dir, cfg.preset, cfg.shard, cfg.vocab_split)?;
         log_spec_report(cfg.log_tag, &facts.report);
@@ -382,6 +424,7 @@ impl HfDirSource {
             weights,
             rope: cfg.rope,
             vision: cfg.vision,
+            vision_path: cfg.vision_path.map(Path::to_path_buf),
             draft,
             device_repack: cfg.device_repack,
             open: t0.elapsed(),
@@ -464,7 +507,13 @@ impl ModelSource for HfDirSource {
     }
 
     fn vision(&self) -> Option<VisionSource<'_>> {
-        self.vision.then_some(VisionSource::InCkpt)
+        if !self.vision {
+            return None;
+        }
+        self.vision_path
+            .as_deref()
+            .map(VisionSource::ExternalDir)
+            .or(Some(VisionSource::InCkpt))
     }
 
     fn draft_dir(&self) -> Option<PathBuf> {
@@ -979,10 +1028,10 @@ mod tests {
         assert_eq!(out.dtype, s.dtype);
     }
 
-    /// HF 目录档给 `[vision] path` = 配置自相矛盾;
-    /// 自洽门在 `from_ckpt` 之前(目录不存在也先报这条)
+    /// HF 目录档的 `[vision] path` 必须是存在的视觉塔目录；
+    /// 目录门在 `from_ckpt` 之前（主检查点不存在也先报这条）
     #[test]
-    fn hf_source_rejects_mmproj_before_touching_disk() {
+    fn hf_source_rejects_missing_external_vision_dir_before_touching_disk() {
         let Err(e) = HfDirSource::open(
             Path::new("/nonexistent-owl-checkpoint"),
             HfSourceCfg {
@@ -994,14 +1043,14 @@ mod tests {
                 vocab_split: false,
                 rope: rope(),
                 draft: DraftPolicy::Off,
-                vision: false,
-                mmproj: Some(Path::new("/tmp/mmproj.gguf")),
+                vision: true,
+                vision_path: Some(Path::new("/tmp/owl-external-vision")),
                 device_repack: false,
             },
         ) else {
-            panic!("HF 档给 mmproj 必须拒");
+            panic!("不存在的视觉塔目录必须拒");
         };
-        assert!(e.to_string().contains("仅用于 format"), "{e}");
+        assert!(e.to_string().contains("外部视觉塔目录不存在"), "{e}");
     }
 
     /// HF 档 rope:表长硬编码;`max_context_length` 越表 = 响亮拒(核按 pos 直索引 cos/sin)
