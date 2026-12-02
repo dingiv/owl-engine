@@ -966,9 +966,10 @@ impl BootVram {
 
 /// **boot 显存计划编译**(V0:结构 + 对账,不改分配行为)。
 ///
-/// 所有固定项来自分配后的真实账(权重/GDN/快照/草稿)或显式保守预算
-/// (图 slab / warmup);主 KV 池单列。`MemoryPlan` 是后续 `BudgetInputs`
-/// 的唯一来源,不再用两次 `live_bytes()` 的残差反推运行底价。
+/// 所有固定项来自分配后的真实账(权重/GDN/快照/草稿)或显式基准预算
+/// (图 slab 用 `planned_graph_slab_mb` 的开池预留);主 KV 池单列。
+/// `MemoryPlan` 是后续 `BudgetInputs` 的唯一来源,不再用两次 `live_bytes()`
+/// 的残差反推运行底价。
 fn build_memory_plan(
     boot: &BootVram,
     cfg: &EngineConfig,
@@ -976,13 +977,14 @@ fn build_memory_plan(
     weights_bytes: u64,
     draft_weights_bytes: usize,
     graph_slab_bytes: usize,
+    planned_slab_mb: u64,
 ) -> Result<owl_store::MemoryPlan> {
     let tier_budget = owl_store::tier_budget_of(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
     let block_bytes = pool.block_bytes();
     let page = pool.geom.page.max(1);
     let mut fixed = pool.memory_components();
-    // **P2-2**：图族已捕获，GraphSlab 用实测值回填；`GRAPH_SLAB_BUDGET`
-    // 只保留为 boot 预算上界（日志同时报两者）。
+    // **P2-2**：图族已捕获，GraphSlab 用实测值回填；日志里的“开池预留”
+    // 走 `planned_graph_slab_mb`（`GRAPH_SLAB_BUDGET` 只是捕获前占位）。
     let Some(graph_slab) = fixed
         .iter_mut()
         .find(|c| c.id == owl_store::ComponentId::GraphSlab)
@@ -995,9 +997,9 @@ fn build_memory_plan(
     graph_slab.source = owl_store::PlanSource::Measured;
     owl_shared::log_info!(
         "boot",
-        "MemoryPlan 图 slab: 实测 {:.1}MiB / 保守上界 {}MiB",
+        "MemoryPlan 图 slab: 实测 {:.1}MiB / 开池预留 {}MiB",
         graph_slab_bytes as f64 / 1048576.0,
-        crate::state::GRAPH_SLAB_BUDGET >> 20,
+        planned_slab_mb,
     );
     fixed.insert(
         0,
@@ -1428,6 +1430,7 @@ pub(crate) fn into_running<D: DeviceClient>(
         weights_bytes,
         draft_weights_per_card,
         graph_slab_bytes,
+        planned_graph_slab_mb(&cfg, &dev.spec_rt),
     )?;
     let budget_inputs = assemble_budget(&cfg, &memory_plan)?;
     let admission_policy =
@@ -2636,6 +2639,9 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
 
 /// **开池前的图 slab 上界**（MiB）——与 `GraphFleet::assemble` 的图族计数同源。
 ///
+/// **唯一真源**：开池预留、`MemoryPlan` 日志、捕获后的 WARN 对账都读这里；
+/// 不再拿 `GRAPH_SLAB_BUDGET`（捕获前占位常数）当预算判据。
+///
 /// 图 slab 是**长期持有**的捕获缓冲（每图一份），而 KV 池在捕获**之前**就开
 /// ⇒ 旧实现只在捕获后看余量：好档靠运气，坏档「起得来、首请求 OOM」。这里把
 /// **确定的图族计数**扣进 `vram_activation_reserve`（上界：捕获失败只会多留，
@@ -3188,6 +3194,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             rope: rm.rope.clone(),
             spec: &spec,
             knobs: &cfg.knobs,
+            planned_slab_mb: planned_graph_slab_mb(cfg, &spec),
         },
         t_run,
     )

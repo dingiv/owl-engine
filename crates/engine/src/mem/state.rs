@@ -798,8 +798,11 @@ fn per_tok_terms(
 /// ⚠️ **2026-10-21 prefill 桶退役:640 → 320 MiB**。
 /// 历史:2026-10-19 为桶族(296.5)+ 尾档 t1024(502.3)把 262 抬到 640;
 /// 桶已删除,非桶图族(spec-dflash 实测 261MiB)回到 320 = 262 + 58MiB 余量。
-/// **2026-11-16 起本常数只服务 GraphFleet 捕获后对账**；`PoolFixedTerms` 不再
-/// 扣它（图执行/warmup 已并入 `vram_activation_reserve`）。
+/// **2026-11-16 起 `PoolFixedTerms` 不再扣它**（图执行/warmup 已并入
+/// `vram_activation_reserve`）。**2026-12-02 起**它只是 `memory_components`
+/// 的捕获前占位；捕获后由实测回填，开池预留/对账改用
+/// `engine::planned_graph_slab_mb`（图族计数 × 单图档，随配置变化）。
+/// 拿本常数当预算判据会在 DFlash2 d7 等档产生假 WARN（实测 384MiB）。
 pub(crate) const GRAPH_SLAB_BUDGET: usize = 320 << 20;
 
 /// **治理器之后的固定分配项**(模型几何 → store 预算项)。

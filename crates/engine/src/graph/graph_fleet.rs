@@ -434,6 +434,9 @@ pub(crate) struct FleetBoot<'a> {
     pub(crate) spec: &'a SpecRuntime,
     /// boot 旋钮(no_graph/ts_probe/capture_slab/debug)
     pub(crate) knobs: &'a EngineKnobs,
+    /// **开池前图 slab 预留**(MiB;与 `engine::planned_graph_slab_mb` 同源)。
+    /// 捕获后对账必须比这个,不能比固定历史常数 —— 图族计数/单图档已配置化。
+    pub(crate) planned_slab_mb: u64,
 }
 
 impl<D: DeviceClient> GraphFleet<D> {
@@ -809,26 +812,27 @@ impl<D: DeviceClient> GraphFleet<D> {
                 mb(total),
                 owl_shared::vram::live_bytes() >> 20,
             );
-            // **预算对账**(B1,2026-10-17):预算里的图项是个**校准常数**
-            // (`GRAPH_SLAB_BUDGET`,取自 spec-dflash 档实测),而池上限在**捕获之前**
-            // 就已按它定死 ⇒ 图族/臂换代后若实测变大,池上限就会偏大(请求级 OOM
-            // 的典型形状)。此处把实测 Σ 与预算项摆在一起:超了打 ⚠️。
-            let budget = crate::state::GRAPH_SLAB_BUDGET;
+            // **预算对账**(B1,2026-10-17;2026-12-02 改口径):池上限在**捕获之前**
+            // 按 `planned_graph_slab_mb`(图族计数上界 × 单图档)扣过预留;
+            // `GRAPH_SLAB_BUDGET` 只是 memory_components 的捕获前占位,捕获后
+            // 已被实测回填。因此这里必须和**实际开池预留**比,拿历史常数比会在
+            // DFlash2 d7(400MiB 预留 / 384MiB 实测)上产生假 WARN。
+            let budget = (boot.planned_slab_mb as usize) << 20;
             let mbf = |v: usize| v as f64 / 1048576.0;
             if total > budget {
                 owl_shared::log_warn!(
                     "boot",
-                    "⚠️ 图 slab 预算对账:实测 {:.1}MiB > 预算假设 {}MiB(+{:.1}MiB,图族/臂换代后预算偏小)⇒ 池上限可能偏大(请求级 OOM 风险):把 GRAPH_SLAB_BUDGET 校准为新实测值(engine/src/state.rs),或下调 max_context_length / per_tok",
+                    "⚠️ 图 slab 预算对账:实测 {:.1}MiB > 开池预留 {}MiB(+{:.1}MiB,图族计数上界失准)⇒ 池上限可能偏大(请求级 OOM 风险):校准 planned_graph_slab_mb(engine.rs) 的图数与单图档,或下调 max_context_length / per_tok",
                     mbf(total),
-                    mb(budget),
+                    boot.planned_slab_mb,
                     mbf(total - budget),
                 );
             } else {
                 owl_shared::log_info!(
                     "boot",
-                    "图 slab 预算对账:实测 {:.1}MiB ≤ 预算假设 {}MiB(余量 {:.1}MiB ✓)",
+                    "图 slab 预算对账:实测 {:.1}MiB ≤ 开池预留 {}MiB(余量 {:.1}MiB ✓)",
                     mbf(total),
-                    mb(budget),
+                    boot.planned_slab_mb,
                     mbf(budget - total),
                 );
             }
@@ -865,7 +869,7 @@ impl<D: DeviceClient> GraphFleet<D> {
     /// **已捕获图族的 slab 总字节**(实测;session/verify/fold/propose/dflash)。
     ///
     /// 与 boot 日志“slab 总账”同口径 —— `MemoryPlan` 的 GraphSlab 项
-    /// 在捕获后用它回填，不再只报 `GRAPH_SLAB_BUDGET` 保守上界。
+    /// 在捕获后用它回填；开池前的预留上界见 `engine::planned_graph_slab_mb`。
     /// **M2 图族必须全算**（2026-11-27）：`fold_batch` / `spec_batch_verify`
     /// 都是**长期持有**的捕获 slab；旧实现漏掉它们 ⇒ 4 并发档漏记 GB 级、
     /// 池按虚假额度开满 ⇒ 首请求 OOM。（per-ring `verify_ring`/`fold_ring`
