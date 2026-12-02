@@ -1,5 +1,57 @@
 use super::*;
 
+/// **完整预算必须跨 turn 入账**（2026-12-02 双 3080 现场）：
+///
+/// 第一个 turn 的 Grant 是 ctx+max_new（本例 6 页），但起跑前的 admission
+/// 账只有 floor（1 页）。旧 `plan_admission_full` 只看 floor ⇒ 第二个 turn
+/// 也判 Admit；随后两边按完整预算分配，后起跑者撞 `槽池耗尽`。
+///
+/// 判据必须是 `max(实占, ActiveFloor 票面)`，不是只看实占。
+#[test]
+fn admission_counts_full_grant_of_existing_turns() {
+    let mut i = inputs();
+    i.kv_face_bytes = 8 * BLOCK_BYTES;
+    i.host_bytes = 0;
+    let mut cfg = kv_cfg(16, 16);
+    cfg.host_bytes = 0;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+
+    let p1 = r.plan_admission(1, TurnFloor::Pages(1), 32, 6, 6, &Protected::default());
+    assert!(p1.is_admit(), "第一路应可准入:{:?}", p1.verdict);
+    r.commit_admission(1, p1.floor_bytes(), p1.reserved_slots, p1.alloc_slots)
+        .expect("commit 第一路");
+    assert_eq!(r.reserved_slots(), 6, "ActiveFloor 票面 = 完整预算");
+    assert_eq!(
+        r.gate.admission.reserved_bytes(),
+        p1.floor_bytes(),
+        "前置：实占账此刻仍只有 floor"
+    );
+
+    let p2 = r.plan_admission(2, TurnFloor::Pages(1), 32, 6, 6, &Protected::default());
+    assert!(
+        !p2.is_admit(),
+        "两路完整预算 6+6 > face 8，第二路不得 Admit（否则后起跑者必槽池耗尽）:{:?}",
+        p2.verdict
+    );
+    assert_eq!(r.gate.admission.active_turns(), 1, "dry-run 不得改在册账");
+}
+
 /// **Plan/DryRun → Commit**：plan 零状态变更；commit 收实际值改账。
 ///
 /// 这条门锁死用户裁决（2026-11-18）：store 是状态机，不是事务；

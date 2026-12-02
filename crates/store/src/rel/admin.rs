@@ -95,10 +95,24 @@ impl Rel {
         let inp = self.gate.budget.inputs();
         let slot_bytes = self.leg.slot_bytes().max(1);
         let need_bytes = reserved_slots.saturating_mul(slot_bytes);
-        let committed = self.gate.admission.reserved_bytes()
-            + self.gate.admission.session_held_bytes()
-            + self.gate.admission.elastic_bytes()
-            + self.gate.admission.cache_bytes();
+        // **完整预算必须进在册面**（2026-12-02 双 3080 现场）：
+        //
+        // `Admission::reserved_bytes()` 在 turn 起跑前只有 floor（ctx+2048），
+        // 而 `commit_admission` 已经按 `reserved_slots`（ctx+max_new）发了
+        // Grant。旧算式只读 `admission.reserved_bytes()` ⇒ 同一拍/相邻拍
+        // 第二个 turn 看不到第一个 turn 的完整预留，两个都判 Admit；
+        // 随后 `ensure_for_len` 按真实块表分配时撞“槽池耗尽”。
+        //
+        // 取 `max(实占, 票面)` 而不是相加：起跑后实占会覆盖票面的一部分，
+        // 相加会把同一批块算两次。`session_held/cache/elastic` 仍独立相加。
+        let committed = self
+            .gate
+            .admission
+            .reserved_bytes()
+            .max(self.gate.reserved_bytes())
+            .saturating_add(self.gate.admission.session_held_bytes())
+            .saturating_add(self.gate.admission.elastic_bytes())
+            .saturating_add(self.gate.admission.cache_bytes());
         let face = self.gate.budget.face_bytes();
         let total = committed.saturating_add(need_bytes);
         if total > face {
