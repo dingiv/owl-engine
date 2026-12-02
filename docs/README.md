@@ -194,3 +194,4 @@ Body documents are written in **Chinese**; this index and all meta documents
 
 - 🟡 [`devlog/quality/2026-12-02-hemmingway-loop-立案.md`](devlog/quality/2026-12-02-hemmingway-loop-立案.md) — Hemmingway agent loop quality立案：vLLM 与 owl 的有效采样差异（T=1.0/rep=1.0 vs T=.7/rep=1.05）、owl top-p 重均摊 vs vLLM 重归一化、复现件要求与 A/B 验收线（2026-12-02）
 - 🟡 [`devlog/quality/2026-12-02-gguf-vs-w4a8-立案.md`](devlog/quality/2026-12-02-gguf-vs-w4a8-立案.md) — GGUF Q4_K_M vs AWQ W4A8 立案：GGUF d7 std（prefill 1874 / decode 134.8）与 AWQ d5 对照；真实前端 dump 已复现 `serp` 图 URL + `screenshot` 无解工具循环（纯文本模型），非 GGUF 格式特有；AWQ 外挂独立 SafeTensors 视觉塔已落地并实测（2026-12-02）
+- 🟡 [`devlog/quality/2026-12-02-hemmingway-vision-numbered.md`](devlog/quality/2026-12-02-hemmingway-vision-numbered.md) — Hemmingway 视觉定位：12 个随机编号方块，中心点 12/12 命中、平均误差 5.22 px、计数与编号全对；自然图 4/4 按实际画面识别正确（资产文件名 cat/dog 错位）；现场 agent 长请求 `data:image=0`，前端把截图省略成 OCR/占位文本，导致点错（已定位为客户端能力声明问题）；首轮重复图片请求有 4 次 `SnapKey` 500（另案），2026-12-02

@@ -564,7 +564,15 @@ impl<D: DeviceClient> Engine<D> {
                     drop_keys.insert(key);
                 }
             }
+            let protected = self
+                .memory
+                .protected_snaps_for_drop(&self.ingress, session_id);
             for key in drop_keys {
+                if protected.contains(&key) {
+                    // 该键仍被另一个活跃/排队 turn 当恢复点/布局键使用；
+                    // 不能在本会话布局重算时顺手逐掉（2026-12-02 SnapKey 现场）。
+                    continue;
+                }
                 if self.memory.state_locate(key).is_none() {
                     continue;
                 }

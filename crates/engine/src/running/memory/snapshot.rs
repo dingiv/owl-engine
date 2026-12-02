@@ -215,7 +215,24 @@ impl Memory {
         device: &mut crate::running::DeviceSet<D>,
         key: owl_store::SnapKey,
     ) -> Result<()> {
-        let drop = self.bank.drop_snap_asset(key)?;
+        let drop = match self.bank.drop_snap_asset(key) {
+            Ok(d) => d,
+            Err(owl_store::StoreError::Unknown(_)) => {
+                // **drop 语义幂等**（2026-12-02 SnapKey 现场）：另一个
+                // admission/idle 路径已把同键出账时，这里的目标（内容不在账）
+                // 已经达成；再报 500 会把整个 turn 弃置。清掉可能残留的设备
+                // 镜像槽后按已删除返回；恢复路径（set_tier/onload）仍然响亮。
+                if let Some(slot) = device.dev.pool.snap_slot_of(key) {
+                    device.clear_snap_slot(key, slot);
+                }
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.snap.drop.idempotent", 1, file!(), line!());
+                });
+                owl_shared::log_warn!("snap", "drop-snap 幂等: {key:?} 已不在账（并发淘汰），跳过");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         if let Some(path) = drop.disk_path {
             // store 已出账；文件删除归磁盘 I/O 面，下个安全点统一 unlink。
             self.host.enqueue_unlink(path);
