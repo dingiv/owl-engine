@@ -189,3 +189,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/dev/fixtures.md`](devlog/dev/fixtures.md) — Fixtures and gating
 - ⬜ [`devlog/dev/debug-tools.md`](devlog/dev/debug-tools.md) — Debugging quick reference
 - ⬜ [`devlog/dev/profiling.md`](devlog/dev/profiling.md) — Profiler and measurement discipline
+
+## K. Quality and agent behavior
+
+- 🟡 [`devlog/quality/2026-12-02-hemmingway-loop-立案.md`](devlog/quality/2026-12-02-hemmingway-loop-立案.md) — Hemmingway agent loop quality立案：vLLM 与 owl 的有效采样差异（T=1.0/rep=1.0 vs T=.7/rep=1.05）、owl top-p 重均摊 vs vLLM 重归一化、复现件要求与 A/B 验收线（2026-12-02）
