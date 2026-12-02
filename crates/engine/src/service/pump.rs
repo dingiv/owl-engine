@@ -137,15 +137,23 @@ pub async fn run<D: DeviceClient>(
                 );
                 return ServiceExit::Normal;
             }
-            // ② "还有人要吗"状态检查（步边界）：接收方关闭 ⇒ 下一拍之前弃置
-            if let Some(t) = running.ingress.active_turn_id() {
-                if sinks.get(&t).is_some_and(|s| s.is_closed()) {
-                    owl_shared::log_info!(
-                        "executor",
-                        "turn {t} 的接收方已关闭 ⇒ 下一拍之前弃置(客户端断流/取消)"
-                    );
-                    dropped = Some(t);
-                }
+            // ② "还有人要吗"状态检查（步边界）：接收方关闭 ⇒ 下一拍之前弃置。
+            //
+            // **必须扫全部在册 turn**（2026-12-02 多活跃现场）：旧实现只看
+            // `active_turn_id()`（执行 turn / 活跃首）—— 第二个活跃 turn 或
+            // 排队 turn 的客户端断流后，sink 已关但 turn 仍持 KV/GDN，直到
+            // 自然跑完；单请求准入因此看到“7305 槽被 active 持有，可搬 6 槽”。
+            let gone: Vec<u64> = running
+                .ingress
+                .live_turn_ids()
+                .filter(|t| sinks.get(t).is_some_and(|s| s.is_closed()))
+                .collect();
+            for t in gone {
+                owl_shared::log_info!(
+                    "executor",
+                    "turn {t} 的接收方已关闭 ⇒ 下一拍之前弃置(客户端断流/取消)"
+                );
+                cancel_turn(running, &mut sinks, 0, Some(t)).await;
             }
             // ③ 断流 turn 在下一步之前弃置（≤0 拍延迟）
             if let Some(t) = dropped.take() {

@@ -137,6 +137,33 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 }
             }
         }
+        // **KV 设备槽不足 ⇒ 先回收 idle 会话前缀**（2026-12-02 单请求现场）：
+        //
+        // `plan_need` 只能搬 refs==1 的缓存面；idle 会话的历史块 refs>1
+        // （会话账 + 缓存树双持）⇒ 明明有 7305 块在设备上，可搬面只有 6 槽。
+        // 准入路径的冷会话淘汰只在 `plan_admission` 之后跑，而 pump 的
+        // `step_need` / `ensure_start_chain` 会先撞这条 deny；这里补同一只
+        // 手：按 LRU 把**非 active/queued** 的 idle 会话成对下沉/回收，再重 plan。
+        //
+        // 只动 idle 会话：active/queued 的块是在飞工作集，绝不在这里抢；
+        // 当前排队 turn 自己的会话也在 `busy` 里（由 admission 的最后兜底处理）。
+        if verdict.deny.is_some() && need.slots > 0 {
+            let free_before = self.memory.bank.slots_free();
+            let (n, freed) = self
+                .memory
+                .evict_cold_sessions(&mut self.device, &self.ingress, need.slots, 0)
+                .await;
+            if n > 0 {
+                owl_shared::log_warn!(
+                    "store",
+                    "钩子:KV 不足 ⇒ 淘汰 {n} 个 idle 会话 / 腾 {freed} 页\
+                     （free {free_before}→{}，目标 {} 槽）",
+                    self.memory.bank.slots_free(),
+                    need.slots
+                );
+                verdict = self.memory.bank.plan_need(need, &protect);
+            }
+        }
         if verdict.is_noop() {
             return Ok(owl_store::Applied::default());
         }

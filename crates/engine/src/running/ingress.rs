@@ -183,6 +183,17 @@ impl Ingress {
             .executing
             .or_else(|| self.turns.active.first().map(|a| a.id))
     }
+    /// **全部在册 turn**（活跃在前、排队在后；断流扫描用）。
+    ///
+    /// 旧服务面只查 `active_turn_id()`（执行 turn / 活跃首）⇒ 多活跃档里
+    /// 第二个/排队中的 turn 断流后不会被发现，资源一直挂到自然结束。
+    pub(crate) fn live_turn_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.turns
+            .active
+            .iter()
+            .map(|a| a.id)
+            .chain(self.turns.queue.iter().map(|t| t.id))
+    }
     /// 提交 turn(临时会话:每 turn 独立,终了即焚;行为同 M0.5)。
     /// 预算:prompt + 生成 ≤ max_context_length_tokens(= KV 槽位);超出先收缩生成
     /// (见 [`budget_clamp`]),只剩 < 1k 才拒。

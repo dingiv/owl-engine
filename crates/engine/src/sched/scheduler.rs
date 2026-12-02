@@ -2886,7 +2886,13 @@ impl<D: DeviceClient> Engine<D> {
                         &mut self.device,
                         &self.ingress,
                         sid,
-                        crate::running::ExpireScope::Whole,
+                        // **不能 Whole**（2026-12-02）：Whole 会先配对卸载，
+                        // 失败时 `close_session` 把本 turn 自己的会话账删掉；
+                        // 随后的 plan 仍可 Admit，start 却撞
+                        // `session_prefix_hit: 会话 … 不在账`。
+                        // ZeroReuse = 卸/清旧前缀但保留会话账，让本 turn 能
+                        // 在同一 sid 上重新建链。
+                        crate::running::ExpireScope::ZeroReuse,
                     )
                     .await?;
                 self.memory.sync_pool_account(&self.ingress)?;

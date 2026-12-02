@@ -542,6 +542,15 @@ impl Memory {
             .map(|a| a.session_id)
             .chain(ingress.queued_session_ids())
             .collect();
+        // **有活跃/排队 turn 时，配对协调器只做“元数据清理”，不搬 idle 前缀。**
+        //
+        // 2026-12-01 双 3080 现场：24k 缓存命中的 decode 被同一拍里
+        // `idle offload`（把另一条 120k idle 会话 1.8GB 搬到宿主）压到
+        // 58.8 t/s，而冷 prefill 同上下文 106 t/s；offload/onload 与
+        // decode 共用 PCIe。idle 前缀下沉本应发生在空转拍；有活跃 turn 时
+        // 只保留账目/孤儿清理，容量腾位由准入路径显式决定。
+        let live_turn =
+            !ingress.turns.active.is_empty() || ingress.queued_session_ids().next().is_some();
         let ids: Vec<u64> = self
             .bank
             .sessions_iter()
@@ -584,6 +593,12 @@ impl Memory {
                 }
                 Some((at, _)) => {
                     if kv_tokens > at {
+                        if live_turn {
+                            owl_shared::metrics::with_metrics_store(|m| {
+                                m.counter_add("store.reconcile.defer_active", 1, file!(), line!());
+                            });
+                            continue;
+                        }
                         match self.offload_session_assets(device, ingress, sid).await {
                             Ok(n) if n > 0 => continue,
                             Ok(_) => {}
