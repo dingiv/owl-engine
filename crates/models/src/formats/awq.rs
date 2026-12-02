@@ -800,7 +800,7 @@ mod tests {
     use crate::formats::util::{bf16_par, i32s_le_bytes, u16s_le_bytes};
     use crate::testkit::tmp_path;
     use owl_kernels::family::marlin::repack::{
-        marlin_scales_index, pack_marlin_s_idx, unpack_zp_ct,
+        marlin_scales_index, pack_marlin_s, pack_marlin_s_idx, unpack_zp_ct,
     };
 
     /// 合成 ct 检查点目录(weight_packed I32 / weight_scale BF16 /
@@ -817,6 +817,7 @@ mod tests {
         write_ct_named(
             dir,
             "model.safetensors",
+            "BF16",
             base,
             packed,
             scales_bf16,
@@ -831,6 +832,7 @@ mod tests {
     fn write_ct_named(
         dir: &Path,
         file_name: &str,
+        scale_dtype: &str,
         base: &str,
         packed: &[i32],
         scales_bf16: &[u8],
@@ -876,7 +878,7 @@ mod tests {
         blobs.push(entry(
             &mut header,
             &format!("{base}.weight_scale"),
-            "BF16",
+            scale_dtype,
             &[out, k / 32],
             scales_bf16.to_vec(),
             &mut offset,
@@ -953,6 +955,7 @@ mod tests {
         write_ct_named(
             &dir,
             "a.safetensors",
+            "BF16",
             "l.in_proj_qkv",
             &p1,
             &mk_scales(out1 * (k / 32)),
@@ -963,6 +966,7 @@ mod tests {
         write_ct_named(
             &dir,
             "b.safetensors",
+            "BF16",
             "l.in_proj_z",
             &p2,
             &mk_scales(out2 * (k / 32)),
@@ -1061,13 +1065,13 @@ mod tests {
         // 单段
         let idx = marlin_scales_index(out, groups);
         let want = u16s_le_bytes(&pack_marlin_s(&bf16_par(view), out, groups));
-        let got = src.pack_scales_bytes(&[view], out, k);
+        let got = src.pack_scales_bytes(&[view], out, k, false);
         assert_eq!(got, want, "单段融合逐位");
         assert_eq!(idx.len(), out * groups);
         // 两段(合并虚拟键语义:右半拼在左半之后)
         let (o1, o2) = (out / 2, out - out / 2);
         let (v1, v2) = (view, view);
-        let merged = src.pack_scales_bytes(&[v1, v2], out, k);
+        let merged = src.pack_scales_bytes(&[v1, v2], out, k, false);
         let mut f32_merged = bf16_par(v1);
         f32_merged.extend(bf16_par(v2));
         let want2 = u16s_le_bytes(&pack_marlin_s(&f32_merged[..out * groups], out, groups));
@@ -1275,6 +1279,47 @@ mod tests {
             .expect("源")
             .expect("r1");
         assert_eq!(&whole[..half1.len()], &half1[..], "分块 = 整取前缀");
+    }
+
+    /// **F16 weight_scale 源**：cyankiwi Hemingway 是 F16 scale，而旧
+    /// `AwqSource` 全部按 BF16 展宽 ⇒ 所有量化层 scales 错值，输出退化成
+    /// 换行。门：同值 F16 源必须与 f32 参考逐位一致（按 BF16 解读会全错）。
+    #[test]
+    fn f16_weight_scale_is_decoded_as_f16_not_bf16() {
+        let (out, k) = (256usize, 256usize);
+        let groups = k / 32;
+        let dir = tmp_path("awq_f16_scales");
+        let packed = vec![0i32; out * (k / 8)];
+        let zp = vec![0i32; (out / 8) * groups];
+        let scales: Vec<f32> = (0..out * groups)
+            .map(|i| 0.25 + (i % 8) as f32 * 0.125)
+            .collect();
+        let f16_bytes: Vec<u8> = scales
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
+        write_ct_named(
+            &dir,
+            "model.safetensors",
+            "F16",
+            "l",
+            &packed,
+            &f16_bytes,
+            &zp,
+            out,
+            k,
+        );
+        let src = AwqSource::open_dir(&dir).expect("open");
+        let n = out * groups;
+        let mut got = vec![0u8; n * 2];
+        src.convert_chunk_into_bytes("l.scales", 0, n, &mut got, Dtype::F16)
+            .expect("源")
+            .expect("convert scales");
+        let want = u16s_le_bytes(&pack_marlin_s(&scales, out, groups));
+        assert_eq!(
+            got, want,
+            "F16 weight_scale 必须按 F16 解码，不能按 BF16 展宽"
+        );
     }
 
     /// 本进程累计磁盘读字节(`/proc/self/io`)—— 区分"页缓存命中"与"真磁盘读"

@@ -168,19 +168,27 @@ impl AwqSource {
     /// 非连续写)+ 逐 32-chunk `to_vec` perm + 独立 normalize 遍历:
     /// 27B 单键 ~65ms(150 键 ≈10s);本函数 = 一分配一路过(同 a16 的
     /// `pack_scales_bf16_into` 纪律;`bf16→f32` 零舍入展宽 ⇒ 与旧链**逐位同**)。
-    fn pack_scales_a8_bytes(&self, parts: &[&[u8]], out: usize, k: usize, max: f32) -> Vec<u8> {
+    fn pack_scales_a8_bytes(
+        &self,
+        parts: &[&[u8]],
+        out: usize,
+        k: usize,
+        max: f32,
+        src_f16: bool,
+    ) -> Vec<u8> {
         let groups = k / 32;
         let mut dst = vec![0u8; out * groups * 2];
         if max == 0.0 {
             // 全零尺度(旧链同路:早退产全零 + 因子 0)
             return dst;
         }
-        pack_scales_a8_bf16_into(
+        pack_scales_a8_into(
             parts,
             out,
             groups,
             &self.scales_index_a8(out, k),
             max,
+            src_f16,
             &mut dst,
         );
         dst
@@ -196,10 +204,23 @@ impl AwqSource {
     ///
     /// `parts` = 源 bf16 分段:1 段 = 常规 Ct 键;2 段 = 合并虚拟键左右半
     /// (拼接语义等同于原 `scales_f32` 的 concat)。
-    pub(crate) fn pack_scales_bytes(&self, parts: &[&[u8]], out: usize, k: usize) -> Vec<u8> {
+    pub(crate) fn pack_scales_bytes(
+        &self,
+        parts: &[&[u8]],
+        out: usize,
+        k: usize,
+        src_f16: bool,
+    ) -> Vec<u8> {
         let groups = k / 32;
         let mut dst = vec![0u8; out * groups * 2];
-        pack_scales_bf16_into(parts, out, groups, &self.scales_index(out, k), &mut dst);
+        pack_scales_into(
+            parts,
+            out,
+            groups,
+            &self.scales_index(out, k),
+            src_f16,
+            &mut dst,
+        );
         dst
     }
 
@@ -327,7 +348,12 @@ impl AwqSource {
             self.maps[ze2.map_ix].dontneed(ze2.start, ze2.nbytes);
             let bytes: Vec<u8> = match suffix {
                 ".scales" => {
-                    let b = self.pack_scales_bytes(&[sb1, sb2], out, k);
+                    let b = self.pack_scales_bytes(
+                        &[sb1, sb2],
+                        out,
+                        k,
+                        se1.dtype == safetensors::Dtype::F16,
+                    );
                     self.maps[se1.map_ix].dontneed(se1.start, se1.nbytes);
                     self.maps[se2.map_ix].dontneed(se2.start, se2.nbytes);
                     b
@@ -428,7 +454,7 @@ impl AwqSource {
                     });
                     s_bytes = owl_shared::timer_scope!("load.zp.spack", {
                         let se_v = &self.maps[se.map_ix][se.start..se.start + se.nbytes];
-                        self.pack_scales_bytes(&[se_v], out, k)
+                        self.pack_scales_bytes(&[se_v], out, k, se.dtype == safetensors::Dtype::F16)
                     });
                     self.maps[se.map_ix].dontneed(se.start, se.nbytes);
                     self.maps[ze.map_ix].dontneed(ze.start, ze.nbytes);
@@ -509,7 +535,12 @@ impl AwqSource {
                     self.maps[se.map_ix].dontneed(se.start, se.nbytes);
                     self.maps[ze.map_ix].dontneed(ze.start, ze.nbytes);
                     let t_step = std::time::Instant::now();
-                    s_bytes = self.pack_scales_bytes(&[scale_bytes], out, k);
+                    s_bytes = self.pack_scales_bytes(
+                        &[scale_bytes],
+                        out,
+                        k,
+                        se.dtype == safetensors::Dtype::F16,
+                    );
                     let zp_u8 = unpack_zp_ct(&zp_i32, out, groups);
                     z_buf = pack_marlin_z(&zp_u8, out, groups);
                     owl_shared::metrics::with_metrics_store(|s| {
@@ -607,7 +638,7 @@ impl AwqSource {
             let packed_bytes = &self.maps[pe.map_ix][pe.start..pe.start + pe.nbytes];
             let packed = i32s_par(packed_bytes);
             let scale_bytes = &self.maps[se.map_ix][se.start..se.start + se.nbytes];
-            let scales_f32 = bf16_par(scale_bytes);
+            let scales_f32 = scales_to_f32(scale_bytes, se.dtype == safetensors::Dtype::F16);
             let zp_bytes = &self.maps[ze.map_ix][ze.start..ze.start + ze.nbytes];
             let zp_i32 = i32s_par(zp_bytes);
             self.maps[pe.map_ix].dontneed(pe.start, pe.nbytes);
@@ -717,8 +748,9 @@ impl AwqSource {
             // zp(u8 两段)/ nibble(仅 want_b)
             let sb1 = &self.maps[se1.map_ix][se1.start..se1.start + se1.nbytes];
             let sb2 = &self.maps[se2.map_ix][se2.start..se2.start + se2.nbytes];
-            let max = bf16_parts_max(&[sb1, sb2]);
-            let s_a8 = self.pack_scales_a8_bytes(&[sb1, sb2], out, k, max);
+            let src_f16 = se1.dtype == safetensors::Dtype::F16;
+            let max = scales_parts_max(&[sb1, sb2], src_f16);
+            let s_a8 = self.pack_scales_a8_bytes(&[sb1, sb2], out, k, max, src_f16);
             self.maps[se1.map_ix].dontneed(se1.start, se1.nbytes);
             self.maps[se2.map_ix].dontneed(se2.start, se2.nbytes);
             let mut zp_u8 = unpack_zp_ct(
@@ -831,7 +863,8 @@ impl AwqSource {
                 self.maps[pe.map_ix].dontneed(pe.start, pe.nbytes);
                 self.maps[se.map_ix].dontneed(se.start, se.nbytes);
                 self.maps[ze.map_ix].dontneed(ze.start, ze.nbytes);
-                let max = bf16_parts_max(&[sb]);
+                let src_f16 = se.dtype == safetensors::Dtype::F16;
+                let max = scales_parts_max(&[sb], src_f16);
                 (
                     if want_b {
                         unpack_nibbles(&packed, out, k)
@@ -839,7 +872,7 @@ impl AwqSource {
                         Vec::new()
                     },
                     unpack_zp_ct(&zp_i32, out, groups),
-                    self.pack_scales_a8_bytes(&[sb], out, k, max),
+                    self.pack_scales_a8_bytes(&[sb], out, k, max, src_f16),
                     max / 4096.0,
                 )
             }
@@ -933,11 +966,26 @@ impl AwqSource {
 /// `parts` = 源 bf16 分段(1 或 2 段;2 段 = 合并虚拟键左右半,按序拼接);
 /// `idx` = [`marlin_scales_index`] 源下标表;逐位等价原链
 /// `bf16_par → pack_marlin_s → u16s_le_bytes`。
+#[cfg(test)]
 pub(crate) fn pack_scales_bf16_into(
     parts: &[&[u8]],
     out: usize,
     groups: usize,
     idx: &[u32],
+    dst: &mut [u8],
+) {
+    pack_scales_into(parts, out, groups, idx, false, dst);
+}
+
+/// **scales 源 dtype 分派**：BF16 与 F16 都按 2B 源读；旧实现只认 BF16，
+/// 遇到 F16 scale（cyankiwi Hemingway 档）会把 F16 位型当 BF16 展宽 ⇒
+/// 全模型 scales 错值，logits 退化成换行。`src_f16` 是唯一分派位。
+pub(crate) fn pack_scales_into(
+    parts: &[&[u8]],
+    out: usize,
+    groups: usize,
+    idx: &[u32],
+    src_f16: bool,
     dst: &mut [u8],
 ) {
     use rayon::prelude::*;
@@ -956,7 +1004,11 @@ pub(crate) fn pack_scales_bf16_into(
                 let g = idx[base + k] as usize;
                 let (src, o) = if g < cut { (a, g) } else { (b, g - cut) };
                 let bits = u16::from_le_bytes([src[o * 2], src[o * 2 + 1]]);
-                let f = f32::from_bits((bits as u32) << 16);
+                let f = if src_f16 {
+                    half::f16::from_bits(bits).to_f32()
+                } else {
+                    f32::from_bits((bits as u32) << 16)
+                };
                 d2.copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
             }
         });
@@ -989,13 +1041,13 @@ pub(crate) fn split_scale_parts<'a>(parts: &[&'a [u8]], n: usize) -> (&'a [u8], 
 /// 的算术**逐位同源**(同 bf16→f32 展宽、同表达式序 `f / max * 4096.0`、
 /// 同 `round().clamp`)。
 ///
-/// `max` = [`bf16_parts_max`] 的产值;`max == 0.0`(全零尺度)由调用侧早退。
-pub(crate) fn pack_scales_a8_bf16_into(
+pub(crate) fn pack_scales_a8_into(
     parts: &[&[u8]],
     out: usize,
     groups: usize,
     idx: &[u32],
     max: f32,
+    src_f16: bool,
     dst: &mut [u8],
 ) {
     use rayon::prelude::*;
@@ -1014,7 +1066,11 @@ pub(crate) fn pack_scales_a8_bf16_into(
                 let g = idx[base + k] as usize;
                 let (src, o) = if g < cut { (a, g) } else { (b, g - cut) };
                 let bits = u16::from_le_bytes([src[o * 2], src[o * 2 + 1]]);
-                let f = f32::from_bits((bits as u32) << 16);
+                let f = if src_f16 {
+                    half::f16::from_bits(bits).to_f32()
+                } else {
+                    f32::from_bits((bits as u32) << 16)
+                };
                 let q = (f / max * 4096.0).round();
                 let qi = (q as i64).clamp(0, i16::MAX as i64) as i16 as u16;
                 d2.copy_from_slice(&qi.to_le_bytes());
@@ -1027,13 +1083,14 @@ pub(crate) fn pack_scales_a8_bf16_into(
 /// 值与 `bf16_par(..).iter().fold(0.0, f32::max)` **逐位同**(bf16→f32 是
 /// 零舍入展宽;`f32::max` 是选择而非算术 ⇒ 与遍历序无关),但零 f32 中转
 /// 分配、单遍直读源字节。
-pub(crate) fn bf16_parts_max(parts: &[&[u8]]) -> f32 {
+/// scales 源最大：BF16/F16 由 `src_f16` 分派（与 `pack_scales_into` 同源）。
+pub(crate) fn scales_parts_max(parts: &[&[u8]], src_f16: bool) -> f32 {
     use rayon::prelude::*;
     if parts.is_empty() {
         return 0.0;
     }
     for p in parts {
-        assert!(p.len() % 2 == 0, "bf16 源字节量必须偶数");
+        assert!(p.len() % 2 == 0, "scales 源字节量必须偶数");
     }
     parts
         .par_iter()
@@ -1042,12 +1099,29 @@ pub(crate) fn bf16_parts_max(parts: &[&[u8]]) -> f32 {
                 .map(|chunk| {
                     chunk.chunks_exact(2).fold(0f32, |m, b| {
                         let bits = u16::from_le_bytes([b[0], b[1]]);
-                        m.max(f32::from_bits((bits as u32) << 16))
+                        let f = if src_f16 {
+                            half::f16::from_bits(bits).to_f32()
+                        } else {
+                            f32::from_bits((bits as u32) << 16)
+                        };
+                        m.max(f)
                     })
                 })
                 .reduce(|| 0f32, f32::max)
         })
         .reduce(|| 0f32, f32::max)
+}
+
+/// scales 源字节 → f32（BF16/F16 分派；用于非 eligible 反量化臂）。
+fn scales_to_f32(bytes: &[u8], src_f16: bool) -> Vec<f32> {
+    if src_f16 {
+        bytes
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect()
+    } else {
+        bf16_par(bytes)
+    }
 }
 
 /// RTN g32-sym 现场量化(q packed U4B8 语义):q = clamp(round(w/s), −8, 7)+8,
