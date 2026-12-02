@@ -767,15 +767,15 @@ cargo check -p server                                   passed
   自由函数，调用方显式传 `&mut Rel`（`spill_snap` 还显式传 `&mut PendingUnlinks`）。
 - `owl-store` 仍只出计划/记账；引擎是唯一执行面。
 
-### 11.3 盘池跨腿腾位（P3 第一刀）
+### 11.3 盘池跨腿腾位（P3 第一刀；2026-12-01 语义反转）
 
-- 共享盘池被 KV 占满时，KV 溢写先逐冷 KV；仍不够则按 session 感知策略逐冷
-  GDN 快照（`store.disk.cross_evict.snap`）。
-- 快照溢写对称：先逐冷快照，仍不够则逐冷 KV（`store.disk.cross_evict.kv`）。
-- 新门 `disk_cross_leg_evicts_kv_to_fit_snapshot`：24MiB 共享盘池先用 KV 填满，
-  再写 0x5AAA 大快照，验证快照腿能逐冷 KV 让路且文件/账同步。
-- 当前保护面 = 活跃 session；未实现“最近会话 tail/persistent 快照”跨腿点名
-  保护（仍挂账）。
+- 共享盘池被 KV 占满时，KV 溢写可逐冷 GDN 快照
+  （`store.disk.cross_evict.snap`），但**快照溢写不再逐 KV**：KV 是跨重启
+  恢复的唯一内容，快照只是可重算加速面（用户裁决 2026-12-01）。
+- 新门 `snapshot_spill_does_not_evict_kv_when_disk_full`：盘池先用 KV 填满，
+  再写 0x5AAA 大快照，断言快照留在宿主、KV 数量一个不变。
+- 当前保护面 = 活跃 session；关停刷盘另有 `protect_sessions + protect_chain
+  + protect_snaps` 三重保护（见 `checkpoint.rs`）。
 - **2026-11-27 ABA 收口**：`StateStore::session_persistent_snap_at` 按状态账
   取最深 Durable 快照（含 History），`reconcile_idle_session_pairs` 优先用它；
   `displace_snap_for_admit` 在快照准入/槽位兜底时先 `snap_offload` 到宿主，
@@ -797,14 +797,15 @@ cargo check -p server                                   passed
 cargo check -p owl-engine --tests                         PASS
 cargo test -p owl-engine --lib evict                      23/23 PASS
 cargo test -p owl-engine --lib prefix                     14/14 PASS
-cargo test -p owl-engine --lib graceful_shutdown           1/1 PASS
-cargo test -p owl-engine --lib disk                        9/9 PASS
+cargo test -p owl-engine --lib graceful_shutdown           2/2 PASS
+cargo test -p owl-engine --lib disk                        10/10 PASS
 OWL_CPU_MOCK=1 cargo test -p owl-engine --test store_admission_gate  7/7 PASS
 python3 apps/server/tests/aba_prefix_probe.py --prompt-words 140000  # 242K A3 HIT 242272
 ```
 
 `disk_chain_index_enables_cross_restart_reuse` 与两条 admission 门已按
-“最近会话前缀保护 / 先下沉后驱逐”的新语义更新：
+“最近会话前缀保护 / 先下沉后驱逐”的新语义更新（2026-12-02 又按实际
+KV 块 ≈4.8MiB 调大测试宿主/盘预算，避免按 384KiB 旧假设得到 disk=0）：
 - 单会话整链被 `latest_block_hashes` 保护时不再下沉 ⇒ 测试先切到无整块历史的
   第二会话；
 - admission 会先把冷会话可动块下沉宿主，池不必等到满；门改为验“无不可动面 +

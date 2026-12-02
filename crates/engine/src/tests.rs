@@ -1817,12 +1817,15 @@ async fn snap_disk_spill_eviction_forgets_state_of_disk_only_snapshot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **P3 盘池跨腿腾位**（2026-11-27）：盘池是 KV + 快照共享总账。
-/// 快照腿自己腾不出空间时，必须能逐冷 KV 给快照让路；反之亦然。
-/// 这里先把盘池用 KV 填满，再写一张大快照，验证跨腿逐出真的发生。
+/// **快照盘满不逐 KV**（2026-12-01 用户裁决，2026-12-02 回归门改名）。
+///
+/// 盘池是 KV + 快照共享总账，但两者不是等价资产：KV 是跨重启恢复的唯一
+/// 内容，快照只是可重算加速面。旧测试期望“快照缺空间 ⇒ 逐 KV”，已被
+/// 用户裁决反转；这里锁新语义：盘被 KV 占满时，快照留在宿主并返回 false，
+/// **KV 一个不动**。
 #[cfg(test)]
 #[tokio::test]
-async fn disk_cross_leg_evicts_kv_to_fit_snapshot() {
+async fn snapshot_spill_does_not_evict_kv_when_disk_full() {
     let dir = std::env::temp_dir().join(format!("owl-cross-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut knobs = EngineKnobs {
@@ -1893,15 +1896,19 @@ async fn disk_cross_leg_evicts_kv_to_fit_snapshot() {
         .expect("快照入宿主");
     let rel = &mut running.memory.bank;
     assert!(
-        crate::mem::disk_runtime::spill_snap(rel, running.memory.host.disk_mut(), key, &[])
+        !crate::mem::disk_runtime::spill_snap(rel, running.memory.host.disk_mut(), key, &[])
             .await
             .expect("快照落盘"),
-        "跨腿腾位后快照应落盘"
+        "盘被 KV 占满时，快照不得靠逐 KV 落盘"
     );
-    assert!(running.memory.bank.snap_disk_contains(key), "快照应在盘层");
     assert!(
-        running.memory.bank.kv_disk_resident_count() < kv_before,
-        "跨腿腾位应逐掉部分 KV：{} → {}",
+        !running.memory.bank.snap_disk_contains(key),
+        "快照应留在宿主，不能落盘"
+    );
+    assert_eq!(
+        running.memory.bank.kv_disk_resident_count(),
+        kv_before,
+        "快照失败不得逐任何 KV：{} → {}",
         kv_before,
         running.memory.bank.kv_disk_resident_count()
     );
@@ -2264,12 +2271,13 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
     let mk = |dir: &std::path::Path| {
         let mut knobs = EngineKnobs {
             sampler_enabled: false,
+            prefix_cache: true,
             ..Default::default()
         };
         knobs.pool_tokens = Some(64);
-        knobs.ram_pool_size = 8;
-        knobs.snap_device_slots = 0;
-        knobs.disk_pool_size = 8;
+        knobs.ram_pool_size = 64;
+        knobs.snap_device_slots = 2;
+        knobs.disk_pool_size = 64;
         knobs.disk_pool_dir = dir.display().to_string();
         // 主角：关掉周期 checkpoint，只留优雅关停刷盘。
         knobs.checkpoint_policy = crate::running::CheckpointPolicy {
@@ -2321,7 +2329,7 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
 
         running
             .memory
-            .flush_kv_on_shutdown(&mut running.device, &running.ingress, &running.boot)
+            .flush_kv_on_shutdown(&mut running.device, &running.ingress)
             .await
             .expect("优雅关停刷盘");
         let bins_after = std::fs::read_dir(dir.join("kv"))
@@ -2332,6 +2340,10 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
             })
             .unwrap_or(0);
         assert!(bins_after > 0, "优雅关停必须写出 KV .bin");
+        assert!(
+            running.memory.bank.snap_disk_resident_count() > 0,
+            "KV 必须与 Durable GDN 快照成对落盘（否则重启复用面为 0）"
+        );
         running.tokenize(&prompt, true).expect("tokenize").tokens
     };
 
@@ -2348,6 +2360,101 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
     );
 }
 
+/// **关停刷盘必须逐旧盘 KV**（2026-12-02 用户裁决）：盘池只够一份时，
+/// 最近会话优先；旧会话的盘 KV 必须让位，而不是让新会话一块也写不进。
+#[tokio::test]
+async fn graceful_shutdown_evicts_old_disk_kv_for_newer_session() {
+    let old: String = (0..120)
+        .map(|i| ["alpha", "bravo", "cedar", "delta"][i % 4])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let new: String = (0..120)
+        .map(|i| ["omega", "sigma", "tau", "upsilon"][i % 4])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dir = std::env::temp_dir().join(format!("owl-shutdown-evict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mk = |dir: &std::path::Path| {
+        let mut knobs = EngineKnobs {
+            sampler_enabled: false,
+            ..Default::default()
+        };
+        knobs.pool_tokens = Some(64);
+        knobs.ram_pool_size = 8;
+        knobs.snap_device_slots = 0;
+        // 只够一份 4 块链（0.8B mock 块 ≈384KiB；2MiB ≈5 块）。
+        knobs.disk_pool_size = 2;
+        knobs.disk_pool_dir = dir.display().to_string();
+        knobs.checkpoint_policy = crate::running::CheckpointPolicy {
+            step_bytes: 0,
+            min_gap: std::time::Duration::ZERO,
+        };
+        EngineConfig {
+            device_ordinal: 0,
+            max_context_length_tokens: 256,
+            prefill_chunk: 32,
+            knobs,
+        }
+    };
+    let boot = |cfg: EngineConfig| async move {
+        let face = owl_cpu::CpuFace::mock(owl_cpu::MockLimits {
+            null_kernels: true,
+            graph_capture: true,
+            ..Default::default()
+        });
+        let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
+        let loaded = engine
+            .loader()
+            .load_qwen35_0_8b(&asset_dir())
+            .await
+            .expect("装载");
+        engine.run(loaded).await.expect("装配")
+    };
+
+    let new_ids = {
+        let mut running = boot(mk(&dir)).await;
+        for prompt in [&old, &new] {
+            let (_, tid) = running.submit_session(None, prompt, 32).expect("submit");
+            loop {
+                match running.pump().await.expect("pump") {
+                    TurnEvent::Completed { turn, .. } if turn == tid => break,
+                    TurnEvent::Failed { turn, err } => panic!("t{turn} 失败:{err}"),
+                    TurnEvent::Idle => panic!("turn {tid} 队列丢失"),
+                    _ => {}
+                }
+            }
+            running
+                .memory
+                .flush_kv_on_shutdown(&mut running.device, &running.ingress)
+                .await
+                .expect("优雅关停刷盘");
+        }
+        let bins = std::fs::read_dir(dir.join("kv"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".bin"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert!(bins > 0, "关停必须留下可复用的 KV");
+        running.tokenize(&new, true).expect("tokenize").tokens
+    };
+
+    // 新会话必须在重启后命中；旧会话被逐不阻塞新链。
+    let mut running2 = boot(mk(&dir)).await;
+    let (h, _) = running2
+        .memory
+        .bank
+        .match_prefix(&new_ids)
+        .expect("重启后命中查询");
+    assert!(
+        h.matched_blocks > 0,
+        "盘只够一份时，新会话必须优先落盘并可命中，实际 {}",
+        h.matched_blocks
+    );
+}
+
 /// **S6.1 端到端门**:turn 收口写链索引 → 小宿主把链溢写到盘 →
 /// **重启后按索引重建树**(非设备层)→ **同 prompt 命中前缀**(跨重启复用成立)。
 #[cfg(test)] // 单元档专属(dev-dep tokio/macros);e2e 档不编该用例
@@ -2361,9 +2468,12 @@ async fn disk_chain_index_enables_cross_restart_reuse() {
             ..Default::default()
         };
         knobs.pool_tokens = Some(96); // 3 页(短池:容易满)
-        knobs.ram_pool_size = 1; // 宿主只装得下 ~2 块(0.8B 块 ≈384KiB)
+                                      // 现行 mock 的 0.8B KV 块约 4.8MiB（不是旧注释的 384KiB）：
+                                      // 宿主要装得下几条链、盘要装得下 6 块前缀，否则压力路径根本
+                                      // 到不了磁盘层（旧 1MiB/8MiB 档只会得到 disk=0 的假红）。
+        knobs.ram_pool_size = 32;
         knobs.snap_device_slots = 0;
-        knobs.disk_pool_size = 8;
+        knobs.disk_pool_size = 64;
         knobs.disk_pool_dir = dir.display().to_string();
         EngineConfig {
             device_ordinal: 0,

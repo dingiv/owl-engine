@@ -360,7 +360,7 @@ async fn service_main(
     if matches!(&reason, ServiceExit::Normal) {
         if let Err(e) = running
             .memory
-            .flush_kv_on_shutdown(&mut running.device, &running.ingress, &running.boot)
+            .flush_kv_on_shutdown(&mut running.device, &running.ingress)
             .await
         {
             owl_shared::log_warn!("boot", "优雅关停刷盘未完整完成: {e}");

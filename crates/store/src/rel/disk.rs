@@ -317,6 +317,30 @@ impl Rel {
         plan
     }
 
+    /// **严格排除会话的快照盘层逐出计划**（关停 KV 写盘用）。
+    ///
+    /// 与 `snap_disk_plan_evict_sessions` 的区别：不设“最后才动活跃面”的
+    /// 第二阶段。调用方点名的会话（active / 已入选 / 当前正在写）的任何
+    /// 快照都不会被选进 victims；腾不出就返回空计划，让调用方保留 KV 在
+    /// 宿主，而不是把 KV+GDN 对拆成单边。
+    pub fn snap_disk_plan_evict_excluding_sessions(
+        &self,
+        need_bytes: usize,
+        protect: &[SnapKey],
+        exclude_sessions: &[u64],
+    ) -> DiskEvictPlanOf<SnapKey> {
+        let Some(d) = self.disk.snap.as_ref() else {
+            return DiskEvictPlanOf::default();
+        };
+        d.plan_evict_where(need_bytes, protect, |k| {
+            !self
+                .snapshot
+                .state
+                .snap_session(*k)
+                .is_some_and(|(session, _)| exclude_sessions.contains(&session))
+        })
+    }
+
     /// 快照盘层逐出记账/删账（返回释放字节；未接线 = 0）。
     ///
     /// **盘层是最后一份内容时，必须连状态账一起摘**：`Tier::Disk` 的含义

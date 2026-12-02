@@ -154,6 +154,17 @@ impl Store {
             .snap_disk_plan_evict_sessions(need, protect, active)
     }
 
+    /// 严格排除会话的快照盘逐出计划（关停 KV 写盘用；不回落活跃面）。
+    pub fn snap_disk_plan_evict_excluding_sessions(
+        &self,
+        need: usize,
+        protect: &[crate::SnapKey],
+        exclude: &[u64],
+    ) -> crate::DiskEvictPlanOf<crate::SnapKey> {
+        self.rel
+            .snap_disk_plan_evict_excluding_sessions(need, protect, exclude)
+    }
+
     /// 盘上 KV 内容数。
     pub fn kv_disk_resident_count(&self) -> usize {
         self.rel.kv_disk_resident_count()

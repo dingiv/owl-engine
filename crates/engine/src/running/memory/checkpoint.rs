@@ -21,12 +21,11 @@ impl Memory {
     pub(crate) async fn checkpoint_session_kv<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
         tokens: &[u32],
         tags: &[owl_store::BlockTag],
         quota_bytes: usize,
+        protect_sessions: &[u64],
     ) -> Result<CheckpointStats> {
-        let active_sessions = ingress.active_session_ids();
         let mut out = CheckpointStats::default();
         if quota_bytes == 0 || !self.bank.disk_enabled() {
             return Ok(out);
@@ -58,7 +57,7 @@ impl Memory {
             crate::mem::disk_runtime::spill_host_blocks(
                 &mut self.bank,
                 &plan.host,
-                &active_sessions,
+                protect_sessions,
                 &mut spill,
             )
             .await?;
@@ -86,7 +85,7 @@ impl Memory {
                         &chains,
                         &t,
                         blk,
-                        &active_sessions,
+                        protect_sessions,
                         &mut spill,
                     )
                     .await?;
@@ -123,7 +122,7 @@ impl Memory {
             (plan.already_on_disk + wrote).min(plan.chain.len())
         };
         out.snap_disk = self
-            .checkpoint_prefix_snaps(device, ingress, &plan.chain[..prefix_end])
+            .checkpoint_prefix_snaps(device, &plan.chain[..prefix_end], protect_sessions)
             .await?;
         Ok(out)
     }
@@ -151,8 +150,9 @@ impl Memory {
         }
         hk.mark_kv_checkpoint();
         let t0 = std::time::Instant::now();
+        let protect_sessions = ingress.active_session_ids();
         let st = self
-            .checkpoint_session_kv(device, ingress, tokens, tags, policy.step_bytes)
+            .checkpoint_session_kv(device, tokens, tags, policy.step_bytes, &protect_sessions)
             .await?;
         if st.blocks() > 0 || st.snap_disk {
             owl_shared::log_info!(
@@ -186,6 +186,137 @@ impl Memory {
         Ok(())
     }
 
+    /// **关停刷盘的磁盘腾位**（session 感知；2026-12-02）。
+    ///
+    /// 盘池是 KV + GDN 快照共享总账。旧行为在关停时只允许“逐快照”，旧 KV
+    /// 一旦把盘占满，新会话的 KV 就一块也写不进去；且不区分会话，等于把
+    /// 最老的历史和刚算完的前缀当成同一优先级。
+    ///
+    /// 这里只逐**未入选**的会话：`protect_sessions` = active + 已成功刷盘的
+    /// 会话；`protect_chain` = 当前会话整链（防 session 归属缺失的块）。
+    /// 先 KV 后快照，腾够 `need_bytes` 即停；不会动入选会话的配对资产。
+    async fn evict_disk_for_shutdown(
+        &mut self,
+        protect_sessions: &[u64],
+        protect_chain: &std::collections::HashSet<owl_store::ChainHash>,
+        protect_snaps: &std::collections::HashSet<owl_store::SnapKey>,
+        need_bytes: usize,
+    ) -> Result<usize> {
+        if need_bytes == 0 {
+            return Ok(0);
+        }
+        let protect_sessions: std::collections::HashSet<u64> =
+            protect_sessions.iter().copied().collect();
+        let kv_block = self.bank.kv_disk_block_bytes().unwrap_or(0);
+        let snap_block = self.bank.snap_disk_block_bytes().unwrap_or(0);
+
+        // KV 先走：盘上 KV 是跨重启恢复的主内容，但**未入选**的旧会话
+        // 只是历史；腾位命中集必须排除 active/已入选/当前链。
+        let kv_plan = self.bank.kv_disk_plan_evict_sessions(usize::MAX, &[], &[]);
+        let mut kv_keys = Vec::new();
+        let mut kv_paths = Vec::new();
+        let mut freed = 0usize;
+        for (key, path) in kv_plan.victims {
+            if freed >= need_bytes {
+                break;
+            }
+            if protect_chain.contains(&key) || protect_sessions.contains(&self.bank.session_of(key))
+            {
+                continue;
+            }
+            kv_keys.push(key);
+            kv_paths.push(path);
+            freed = freed.saturating_add(kv_block);
+        }
+        if !kv_keys.is_empty() {
+            let removed = crate::mem::disk_io::remove_files(kv_paths).await;
+            let n = self.bank.kv_disk_commit_evict(&kv_keys);
+            owl_shared::log_info!(
+                "store",
+                "关停腾盘:逐 {} 个旧 KV 文件 / 出账 {} MiB（删成功 {}）",
+                kv_keys.len(),
+                n >> 20,
+                removed
+            );
+        }
+
+        // KV 不够再逐**未入选**快照。快照是可重算加速面；入选会话的
+        // 快照与其 KV 同生共死，绝不能在这里单边删。
+        if freed < need_bytes {
+            let snap_plan = self
+                .bank
+                .snap_disk_plan_evict_sessions(usize::MAX, &[], &[]);
+            let mut snap_keys = Vec::new();
+            let mut snap_paths = Vec::new();
+            for (key, path) in snap_plan.victims {
+                if freed >= need_bytes {
+                    break;
+                }
+                let sid = self
+                    .bank
+                    .snap_session_info(key)
+                    .map(|(session, _)| session)
+                    .unwrap_or(0);
+                if protect_sessions.contains(&sid) || protect_snaps.contains(&key) {
+                    continue;
+                }
+                snap_keys.push(key);
+                snap_paths.push(path);
+                freed = freed.saturating_add(snap_block);
+            }
+            if !snap_keys.is_empty() {
+                let removed = crate::mem::disk_io::remove_files(snap_paths).await;
+                let n = self.bank.snap_disk_commit_evict(&snap_keys)?;
+                owl_shared::log_info!(
+                    "store",
+                    "关停腾盘:逐 {} 张旧快照 / 出账 {} MiB（删成功 {}）",
+                    snap_keys.len(),
+                    n >> 20,
+                    removed
+                );
+            }
+        }
+        Ok(freed)
+    }
+
+    /// **关停刷盘需要的新快照字节**（只数尚未在盘的 Durable 锚点）。
+    ///
+    /// `checkpoint_session_kv` 先写 KV、后写快照；若只按 KV 字节预占，
+    /// 快照最后一刻仍会撞盘满，留下“有 KV 无 GDN”的不可复用前缀。
+    fn shutdown_snap_bytes_needed(&self, prefix: &[owl_store::ChainHash]) -> usize {
+        if !self.bank.snap_disk_enabled() {
+            return 0;
+        }
+        let n = prefix
+            .iter()
+            .filter(|h| {
+                let key = owl_store::SnapKey::at_boundary(**h);
+                self.bank.snap_durability(key) == Some(owl_store::state::SnapDurability::Durable)
+                    && self.bank.state_locate(key) != Some(owl_store::Tier::Disk)
+            })
+            .count();
+        n.saturating_mul(self.bank.snap_file_bytes())
+    }
+
+    /// 关停刷盘的整链身份（仅 `plan_checkpoint_kv` 返回 `None` 时用：
+    /// 全链已在盘 ⇒ 仍要把链放进保护面，避免后面的更老会话把它逐掉）。
+    fn shutdown_chain_hashes(
+        &self,
+        tokens: &[u32],
+        tags: &[owl_store::BlockTag],
+        page: usize,
+    ) -> Vec<owl_store::ChainHash> {
+        let page = page.max(1);
+        let full = tokens.len() / page;
+        let mut parent = owl_store::ChainHash::new(0);
+        let mut chain = Vec::with_capacity(full);
+        for (i, block) in tokens.chunks(page).take(full).enumerate() {
+            parent = owl_store::hash_block(parent, block, tags.get(i).copied().unwrap_or(0));
+            chain.push(parent);
+        }
+        chain
+    }
+
     /// **优雅关停刷盘**（2026-11-27 用户裁决）：把当前所有会话已算出的 KV
     /// **全量**复制到磁盘层，而不是等空闲 checkpoint 的 64 MiB/5s 小步。
     ///
@@ -194,14 +325,15 @@ impl Memory {
     /// 下次只能冷 prefill（实测 150s）。关停路径没有下一拍，必须一次把
     /// 仍驻留的连续前缀写盘。
     ///
-    /// 次序 = 最近触达会话优先（盘配额只够一部分时，先保最可能被续写的）；
-    /// 单会话 quota 给整个磁盘池，`spill_*` 自己按真实余量截断。
-    /// 失败不阻止退出，但逐会话 WARN 并最终把首个错误上抛（不静默）。
+    /// **取舍（2026-12-02）**：先按最近触达会话排序；单会话先算
+    /// “KV + 未落盘 Durable 快照”所需字节，盘不够时只逐**未入选**会话的
+    /// 旧 KV/快照；整条装不下时**取能配对的最长连续前缀**，连一块都
+    /// 放不下才整段跳过（它的 GPU/宿主内容随进程退出）。这样盘上是可复用
+    /// 的 KV+GDN 对，而不是“旧盘 KV 不动、新会话一块写不进”。
     pub(crate) async fn flush_kv_on_shutdown<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
-        boot: &crate::running::BootCtx,
     ) -> Result<()> {
         if !self.bank.disk_enabled() {
             return Ok(());
@@ -264,18 +396,188 @@ impl Memory {
                 }),
         );
         items.sort_by_key(|it| std::cmp::Reverse(it.3));
-        let quota = boot.cfg.knobs.disk_pool_size.saturating_mul(1 << 20).max(1);
+        let disk_budget = self
+            .bank
+            .kv_disk_budget_bytes()
+            .max(self.bank.snap_disk_budget_bytes())
+            .max(1);
+        let mut protect_sessions = ingress.active_session_ids();
+        // **已成功刷盘的整链**：盘层 KV 的 `session_of` 在 adopt/spill 后可能
+        // 退化到 0，不能只靠 session id 保护；链集合才是关停取舍的真实边界。
+        let mut protected_chains: Vec<Vec<owl_store::ChainHash>> = Vec::new();
         let t0 = std::time::Instant::now();
         let mut total_blocks = 0usize;
         let mut total_bytes = 0usize;
         let mut first_err: Option<ModelError> = None;
         let n = items.len();
         for (sid, tokens, tags, _) in items {
+            // 设备有 GDN 快照但快照盘腿没接线：KV 单独落盘不可复用
+            // （`reuse_face` 要求尾边界有状态快照），不制造假持久化。
+            if snap_gate && !self.bank.snap_disk_enabled() {
+                owl_shared::log_warn!(
+                    "store",
+                    "优雅关停跳过 session={sid:#x}: 设备有 GDN 快照但快照盘腿未接线（KV 不能单独持久化）"
+                );
+                continue;
+            }
+            // 当前会话先入保护面：腾盘只为它让路，不允许反过来逐它。
+            protect_sessions.push(sid);
+            let plan = match self.bank.plan_checkpoint_kv(&tokens, &tags, usize::MAX) {
+                Ok(p) => p,
+                Err(e) => {
+                    protect_sessions.pop();
+                    if first_err.is_none() {
+                        first_err = Some(e.into());
+                    }
+                    continue;
+                }
+            };
+            let Some(plan) = plan else {
+                // 整链已在盘 ⇒ 没有新块要写，但它仍是“已入选”的资产；
+                // 不放进保护面就会被后面的更老会话逐掉。
+                let chain = self.shutdown_chain_hashes(&tokens, &tags, page);
+                if !chain.is_empty() {
+                    protected_chains.push(chain);
+                } else {
+                    protect_sessions.pop();
+                }
+                continue;
+            };
+            let kv_blocks = plan.dev.len() + plan.host.len();
+            if kv_blocks == 0 {
+                protect_sessions.pop();
+                continue;
+            }
+            // **盘池装不下整条时取“能放下的最长连续前缀”**，而不是整段
+            // 跳过：旧实现 `need > budget ⇒ skip` 会让 6 块的新会话在 5 块
+            // 的盘池上一块也不写，重启后仍只命中更老的会话。
+            // 前缀长度还要给成对的 Durable 快照留字节：从满链向下收，
+            // 直到 `KV + 快照` 同时装进盘池。
+            let mut take = kv_blocks.min((disk_budget / plan.block_bytes).max(1));
+            let mut kv_bytes;
+            let mut snap_bytes;
+            loop {
+                let end = (plan.already_on_disk + take).min(plan.chain.len());
+                snap_bytes = self.shutdown_snap_bytes_needed(&plan.chain[..end]);
+                kv_bytes = take.saturating_mul(plan.block_bytes);
+                if kv_bytes.saturating_add(snap_bytes) <= disk_budget || take == 0 {
+                    break;
+                }
+                take -= 1;
+            }
+            if take == 0 {
+                owl_shared::log_warn!(
+                    "store",
+                    "优雅关停跳过 session={sid:#x}: 连一块 KV + 配对快照都装不下（盘池 {} MiB）",
+                    disk_budget >> 20
+                );
+                protect_sessions.pop();
+                continue;
+            }
+            // **KV 必须覆盖最后一个 Durable 快照边界**：GQD/Attention 的
+            // 复用面从尾边界往回找锚点；只写前半截 KV、没有锚点 = 不可复用。
+            // 盘池只够更短前缀时，宁可整段跳过（GPU/宿主随进程退出），
+            // 也不留下“有 KV 无 GDN”的假持久化。
+            if self.bank.snap_disk_enabled() {
+                let last_durable = plan
+                    .chain
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, h)| {
+                        self.bank
+                            .snap_durability(owl_store::SnapKey::at_boundary(**h))
+                            == Some(owl_store::state::SnapDurability::Durable)
+                    })
+                    .map(|(i, _)| i + 1)
+                    .unwrap_or(0);
+                if last_durable == 0 || plan.already_on_disk.saturating_add(take) < last_durable {
+                    owl_shared::log_warn!(
+                        "store",
+                        "优雅关停跳过 session={sid:#x}: 可写前缀 {} 块未覆盖最后一个 Durable 快照边界 {} 块（不写无 GDN 的 KV）",
+                        plan.already_on_disk.saturating_add(take),
+                        last_durable
+                    );
+                    protect_sessions.pop();
+                    continue;
+                }
+            }
+            if take < kv_blocks {
+                owl_shared::log_warn!(
+                    "store",
+                    "优雅关停裁剪 session={sid:#x}: {}/{} 块（盘池 {} MiB；保留最长可配对前缀）",
+                    take,
+                    kv_blocks,
+                    disk_budget >> 20
+                );
+            }
+            let need = kv_bytes.saturating_add(snap_bytes);
+            let mut protect_chain: std::collections::HashSet<owl_store::ChainHash> =
+                protected_chains.iter().flatten().copied().collect();
+            protect_chain.extend(plan.chain.iter().copied());
+            let mut protect_snaps: std::collections::HashSet<owl_store::SnapKey> = protected_chains
+                .iter()
+                .flatten()
+                .map(|h| owl_store::SnapKey::at_boundary(*h))
+                .collect();
+            protect_snaps.extend(
+                plan.chain
+                    .iter()
+                    .map(|h| owl_store::SnapKey::at_boundary(*h)),
+            );
+            let used = self
+                .bank
+                .disk_used_bytes()
+                .saturating_add(self.bank.snap_disk_used_bytes());
+            let free = disk_budget.saturating_sub(used);
+            if free < need {
+                match self
+                    .evict_disk_for_shutdown(
+                        &protect_sessions,
+                        &protect_chain,
+                        &protect_snaps,
+                        need - free,
+                    )
+                    .await
+                {
+                    Ok(freed) if free.saturating_add(freed) >= need => {}
+                    Ok(freed) => {
+                        owl_shared::log_warn!(
+                            "store",
+                            "优雅关停跳过 session={sid:#x}: 腾盘后仍短 {} MiB（free {} + 腾 {} < 需 {}）",
+                            (need - free - freed) >> 20,
+                            free >> 20,
+                            freed >> 20,
+                            need >> 20
+                        );
+                        protect_sessions.pop();
+                        continue;
+                    }
+                    Err(e) => {
+                        owl_shared::log_warn!(
+                            "store",
+                            "优雅关停腾盘失败(session={sid:#x}，跳过): {e}"
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        protect_sessions.pop();
+                        continue;
+                    }
+                }
+            }
             match self
-                .checkpoint_session_kv(device, ingress, &tokens, &tags, quota)
+                .checkpoint_session_kv(
+                    device,
+                    &tokens,
+                    &tags,
+                    kv_bytes.max(plan.block_bytes),
+                    &protect_sessions,
+                )
                 .await
             {
                 Ok(st) => {
+                    protected_chains.push(plan.chain.clone());
                     total_blocks += st.blocks();
                     total_bytes += st.bytes;
                     if st.blocks() > 0 {
@@ -290,6 +592,7 @@ impl Memory {
                     }
                 }
                 Err(e) => {
+                    protect_sessions.pop();
                     owl_shared::log_warn!(
                         "store",
                         "优雅关停刷盘失败(session={sid:#x}，继续其它会话): {e}"
@@ -327,11 +630,10 @@ impl Memory {
     pub(crate) async fn checkpoint_prefix_snaps<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
         prefix: &[owl_store::ChainHash],
+        protect_sessions: &[u64],
     ) -> Result<bool> {
         use owl_store::state::SnapDurability;
-        let active_sessions = ingress.active_session_ids();
         use owl_store::Tier;
         if !self.bank.snap_disk_enabled() {
             return Ok(false);
@@ -350,7 +652,7 @@ impl Memory {
                         rel,
                         self.host.disk_mut(),
                         key,
-                        &active_sessions,
+                        protect_sessions,
                     )
                     .await?
                 }
@@ -368,7 +670,7 @@ impl Memory {
                         rel,
                         self.host.disk_mut(),
                         key,
-                        &active_sessions,
+                        protect_sessions,
                     )
                     .await?
                 }

@@ -129,12 +129,12 @@ pub(crate) async fn spill_bytes(
     store: &mut impl DiskLedger,
     chain: ChainHash,
     bytes: Vec<u8>,
-    active_sessions: &[u64],
+    protect_sessions: &[u64],
 ) -> Result<bool> {
     if !store.disk_enabled() || store.kv_disk_contains(chain) {
         return Ok(false); // 幂等：已在盘
     }
-    let plan = match plan_spill_kv(store, chain, active_sessions).await? {
+    let plan = match plan_spill_kv(store, chain, protect_sessions).await? {
         Some(p) => p,
         None => {
             // 复制语义：原驻留仍在，盘满只停本单；Drop 由下一拍压力计划出。
@@ -170,14 +170,14 @@ pub(crate) async fn spill_bytes(
 pub(crate) async fn spill_host_blocks(
     store: &mut impl DiskLedger,
     host: &[ChainHash],
-    active_sessions: &[u64],
+    protect_sessions: &[u64],
     out: &mut SpillStats,
 ) -> Result<()> {
     for h in host {
         let Some(bytes) = store.host_block(*h).map(|b| b.as_slice().to_vec()) else {
             break;
         };
-        if spill_bytes(store, *h, bytes, active_sessions).await? {
+        if spill_bytes(store, *h, bytes, protect_sessions).await? {
             out.host_blocks += 1;
         } else {
             break;
@@ -193,7 +193,7 @@ pub(crate) async fn spill_device_table(
     chains: &[ChainHash],
     table: &owl_store::SlotTable,
     block_bytes: usize,
-    active_sessions: &[u64],
+    protect_sessions: &[u64],
     out: &mut SpillStats,
 ) -> Result<()> {
     use owl_iface::contract::Connector as _;
@@ -203,7 +203,7 @@ pub(crate) async fn spill_device_table(
             owl_shared::log_warn!("store", "KV checkpoint 读槽 {i} 失败:{e}");
             break;
         }
-        if !spill_bytes(store, *h, buf, active_sessions).await? {
+        if !spill_bytes(store, *h, buf, protect_sessions).await? {
             break;
         }
         out.dev_blocks += 1;
@@ -503,7 +503,7 @@ pub(crate) async fn write_chain_index(
 async fn plan_spill_kv(
     store: &mut impl DiskLedger,
     chain: ChainHash,
-    active_sessions: &[u64],
+    protect_sessions: &[u64],
 ) -> Result<Option<SpillPlanOf<ChainHash>>> {
     // 三轮：① 直接 plan ② 账内 LRU 腾位后重试 ③ 清未入账后重试
     for attempt in 0..3 {
@@ -533,7 +533,8 @@ async fn plan_spill_kv(
                 // 另一条腿即使有可逐内容也只能报“盘满”。
                 let short = need.saturating_sub(freed);
                 if short > 0 {
-                    let evp = store.snap_disk_plan_evict_sessions(short, &[], active_sessions);
+                    let evp =
+                        store.snap_disk_plan_evict_excluding_sessions(short, &[], protect_sessions);
                     if !evp.victims.is_empty() {
                         let paths: Vec<PathBuf> =
                             evp.victims.iter().map(|(_, p)| p.clone()).collect();
