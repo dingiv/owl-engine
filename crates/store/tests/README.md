@@ -226,3 +226,104 @@ python3 tools/fixture/snap_recall.py perf --sessions 3 --turns 8 --ctx-tokens 12
 3. 一条门只锁一个计划性质；组合压力另开场景编号（Sxx），
    不要把五个性质塞进一个 assert 链。
 ```
+
+---
+
+## 七、真机端到端场景（A/B/C 多会话 · 树形分叉 · 三池灌满）
+
+无卡单测覆盖“计划/账”；下面这组**真机**场景覆盖“多会话轮转 + 树形召回 +
+容量墙”，统一入口 `tools/fixture/snap_recall.py`（与 store 账同口径）。
+环境：3080 TP2 · ctx 120000（池 3750 块）· INT8 KV · spec/vision 关 · greedy ·
+`snap_device_slots=8` / `tail_keep=8` / `density=128` / host 8G / disk 8G。
+
+### E1 三会话轮转（A/B/C 各自追问）
+
+```bash
+python3 tools/fixture/snap_recall.py perf --sessions 3 --turns 8 --ctx-tokens 12000
+```
+
+```text
+拓扑    A/B/C 各 12k 文档；首轮带文档，之后每轮只追加短问答
+判据    后续轮命中（cached / 上一轮 prompt）≥ 99%；无 500
+实测    p50 99.4–99.5% · min 99.0% · 耗时 p50 1.48–1.80s
+```
+
+### E2 树形分叉 + 叶追问（3 根 × 2 叶）
+
+```bash
+python3 tools/fixture/snap_recall.py tree \
+    --sessions 3 --leaves 2 --turns 3 --ctx-tokens 12000
+```
+
+```text
+拓扑    A/B/C 各一棵 12k 根，每根 2 片叶；叶优先轮转（A0,B0,C0,A1,B1,C1,…）
+        root 末块有 2 个 child ⇒ Fork 锚；回问到某叶必须命中该叶自己的链
+判据    每叶 cached ≥ 上一轮 prompt − 4 页（尾锚点小尾巴）；无 500
+实测    p50 99.2% · min 98.9% · max 99.5% · 耗时 p50 1.97s
+```
+
+### E3 三池灌满后回问（压力面）
+
+```bash
+python3 tools/fixture/snap_recall.py tree \
+    --sessions 3 --leaves 2 --turns 3 --ctx-tokens 12000 \
+    --pressure 2 --pressure-tokens 30000
+```
+
+```text
+拓扑    在 E2 之后灌 2 × 30k 无关 prompt（各 ~20s prefill），把设备/宿主/盘推满，
+        再逐叶回问
+实测    回问 p50 98.9% · min 98.8% · max 99.8%
+        tiers: GPU 25.1G · 宿主 8108/8192 MiB · 盘 720/8192 MiB
+        0 弃置 / 0 次“快照槽选择拒绝”
+```
+
+### E4 池满不拒绝（单请求需求 ≤ 池）
+
+```bash
+# 3 × 50k 不同内容（150k tok > 池 120k）
+python3 tools/fixture/snap_recall.py perf --sessions 3 --turns 2 --ctx-tokens 50000
+```
+
+```text
+判据    单请求需求 ≤ 池总量 ⇒ 必须服务（驱逐其它会话缓存 + 下沉宿主）
+实测    3×50k → 全成功，后续轮命中 99.9%
+        3×60k → 全成功（43–44s 冷灌）
+        单会话 60k → 90k → 60k → 全成功，0 弃置
+真超池  需求块数 > 池总量 ⇒ 明确“容量不足”错误（带 need/total 数字）
+```
+
+### E5 双会话并发门（原有脚本）
+
+```bash
+python3 tools/fixture/two_session_concurrency.py --port 8139
+```
+
+```text
+P0 cold / P1 repeat / P2 cross / P3 grow / P4 recall / P5 final
+判据（脚本内置）：同会话重复 ≥ 0.90；跨会话 ≥ 0.85；被下沉后召回 ≥ 0.85
+```
+
+### E6 召回正确性对拍（同进程自比）
+
+```bash
+python3 tools/fixture/snap_recall.py probe
+python3 tools/fixture/snap_recall.py probe_compare
+```
+
+```text
+S1 尾锚点        冷跑(0) → 热跑(12128)          逐字节一致
+S2 分叉          Fork 锚首次 → 再次              逐字节一致
+S3 中间网格点    12288 首次 → 13984（不同命中长度）逐字节一致
+跨重启           盘恢复(8192/12288) → 设备恢复    两次输出相同
+```
+
+### 判读纪律
+
+```text
+1. 命中口径 = cached / 上一轮 prompt（不是本轮 prompt —— 新增内容本不该命中）
+2. 冷基线必须“清盘 + 新进程”，换 tag 会把正文 12k 也命中（内容寻址）
+3. 跨进程逐字节一致不可作判据（greedy 前 ~40 token 相同、之后可漂移）；
+   正确性用“同进程自比”
+4. 真机档必须先看 /debug/vram 三池：host/disk 满时的“下沉/丢弃”是设计行为
+```
