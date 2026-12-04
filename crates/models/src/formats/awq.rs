@@ -310,13 +310,24 @@ impl AwqSource {
             return Ok(Some(Resolved::Bytes(__b, Dtype::U32)));
         }
         // ---- P1.5-a:int8 per-row 头(packed-⌚ lm_head;源 = bf16 权重)----
+        //
+        // **源直供优先**(2026-12-04):训练方的原生 int-quantized 权重
+        // (`weight` I8 + per-channel `weight_scale` F32)被整形脚本原样落成
+        // `{base}.i8q/.i8s` 键 ⇒ **直读**,不再"反量化成 bf16 再从 bf16 现算"
+        // (那是两次舍入 + 一份 bf16 中间态;Spark INT4 的 out_proj/lm_head 正走此路)。
         if let Some(base) = key.strip_suffix(".i8q") {
+            if let Some(e) = self.index.get(key) {
+                return Ok(Some(Resolved::View(e.clone())));
+            }
             let Some(__b) = self.linear_bytes_for(base, key)? else {
                 return Ok(None);
             };
             return Ok(Some(Resolved::Bytes(__b, Dtype::I8)));
         }
         if let Some(base) = key.strip_suffix(".i8s") {
+            if let Some(e) = self.index.get(key) {
+                return Ok(Some(Resolved::View(e.clone())));
+            }
             let Some(__b) = self.linear_bytes_for(base, key)? else {
                 return Ok(None);
             };
@@ -413,9 +424,11 @@ impl AwqSource {
             || key.ends_with(".zeros_a8")
             || key.ends_with(".a8_factor")
             || key.ends_with(".packed_raw")
-            // P1.5-a:int8 per-row 头两键(名判定镜像;与 resolve 同改)
-            || key.ends_with(".i8q")
-            || key.ends_with(".i8s")
+            // P1.5-a:int8 per-row 头两键(名判定镜像;与 resolve 同改)。
+            // **源直供时不派生**:源里真有 `{base}.i8q/.i8s` ⇒ 它是原生存量键
+            // (官方 int-quantized 档),要能走原始字节直拷快路。
+            || ((key.ends_with(".i8q") || key.ends_with(".i8s"))
+                && !self.index.contains_key(key))
             || key == "mtp.fc_e.weight"
             || key == "mtp.fc_h.weight"
     }
@@ -519,6 +532,8 @@ impl WeightSource for AwqSource {
             safetensors::Dtype::F32 => Some(Dtype::F32),
             safetensors::Dtype::BF16 => Some(Dtype::BF16),
             safetensors::Dtype::F16 => Some(Dtype::F16),
+            // 源直供的 int8 权重(`{base}.i8q`)与 F32 尺度(`.i8s`)同宽直拷
+            safetensors::Dtype::I8 => Some(Dtype::I8),
             _ => None,
         })
     }
@@ -697,6 +712,20 @@ impl WeightSource for AwqSource {
             Resolved::View(e) => {
                 // 设备重排原始键:I32 packed → U32 want(4B 同宽原样直拷)
                 if e.dtype == safetensors::Dtype::I32 && dtype == Dtype::U32 {
+                    let s = e.start + offset_elems * 4;
+                    copy_par(&self.maps[e.map_ix][s..s + need], dst);
+                    self.maps[e.map_ix].dontneed(s, need);
+                    return Ok(Some(()));
+                }
+                // **同宽直拷**(2026-12-04):源直供的 int8 权重 `i8q`(I8)与
+                // 尺度 `i8s`(F32)不需要任何元素变换 —— 纯 memcpy。
+                if e.dtype == safetensors::Dtype::I8 && dtype == Dtype::I8 {
+                    let s = e.start + offset_elems;
+                    copy_par(&self.maps[e.map_ix][s..s + need], dst);
+                    self.maps[e.map_ix].dontneed(s, need);
+                    return Ok(Some(()));
+                }
+                if e.dtype == safetensors::Dtype::F32 && dtype == Dtype::F32 {
                     let s = e.start + offset_elems * 4;
                     copy_par(&self.maps[e.map_ix][s..s + need], dst);
                     self.maps[e.map_ix].dontneed(s, need);

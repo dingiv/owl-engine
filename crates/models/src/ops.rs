@@ -117,6 +117,9 @@ pub enum SemanticKernel {
     /// W8A16 head:f16/bf16 Tensor Core + 在线 int8→half 反量化
     GemmI8wA16TcF16,
     GemmI8wA16TcBf16,
+    /// W8A16 的 **M 分块**版(同算术;prefill 大 m,CTA 吃 64 行 token)
+    GemmI8wA16TcMtF16,
+    GemmI8wA16TcMtBf16,
 
     // ---- attn.*(aux 序见各变体)----
     /// KV 散写(classic 布局;aux = [tokens])
@@ -394,6 +397,8 @@ impl SemanticKernel {
             SemanticKernel::GemmI8wA8TcBf16 => "elems.gemm_i8w_a8_tc_bf16",
             SemanticKernel::GemmI8wA16TcF16 => "elems.gemm_i8w_a16_tc_f16",
             SemanticKernel::GemmI8wA16TcBf16 => "elems.gemm_i8w_a16_tc_bf16",
+            SemanticKernel::GemmI8wA16TcMtF16 => "elems.gemm_i8w_a16_tc_mt_f16",
+            SemanticKernel::GemmI8wA16TcMtBf16 => "elems.gemm_i8w_a16_tc_mt_bf16",
             SemanticKernel::K0Write => "attn.k0_write",
             SemanticKernel::K0WriteKnhd => "attn.k0_write_knhd",
             SemanticKernel::K0WriteFp8Knhd => "attn.k0_write_fp8_knhd",

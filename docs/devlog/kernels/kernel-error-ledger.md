@@ -24,6 +24,8 @@
 | E9 | 金标 g 域不覆盖极值(−24 才引爆)| 温和域金标 | c5 深谷新金标(已完成) | 已闭环;坑册 §19 |
 | E10 | B6.3 融合插池 f16 臂 / K0-DUAL classic 臂 / NC 悬空名 | 池 dtype 改造漏写者 | kv_manifest_gate(boot 逐名,已完成) | 已闭环;pitfall §14 |
 | E16 | **SWA decode 分区重叠案**(2026-12-03):Spark 8k 长文与 HF 在 margin 0.04~0.16 的近平局处翻转,逐步 logits 偏 0.5~2.0 | `pagedattention_f16.cu` 为“跳过窗口外的块”把分区**下界**抬高,却把**上界**也跟着平移(`end = start + per_partition`)⇒ 相邻分区区间重叠;v2 reduce 按 `exp_sum` 加权归并 ⇒ 重叠段被计多遍 = **最新 token 被稀释**。另:越窗分区裸 `return` 会把持久工作区的残值当成真分区 | 已修:end 恒由 `partition_idx` 锚定(窗口只收缩下界)+ 越窗/全遮分区写**空记录**(`max=-FLT_MAX/exp_sum=0`)+ reduce 以 `exp_sum==0` 为哨兵跳过(不参与全局 max、不读其 `tmp_out` 以免 `0×NaN`)。取证工具收编 `tools/fixture/hf_oracle/`;卷宗 `devlog/kernels/swa-decode-分区重叠-立案与修复.md` | **门已落(2026-12-03)**:`crates/kernels/tests/decode_sliding_multipart_probe.rs` —— `ctx∈{512,543,544,545,1024,1025,1536} × window∈{512}` + `ctx1024×window0` 对照,生产 fatbin 直发主核+reduce,host f32 参考门 1e-2;**双向变异已验红**:①旧“上界平移”⇒ Δ=3.3e-1 红;②裸 `return`+不跳残值 ⇒ NaN 红。另带**敏感度自证**(手造数据按 `mult` 分组调平质量,非均匀重复必须可测;`ctx%512==0` 的均匀重复必须恰好不变) |
+| E17 | **FI 滑窗模板位未编入案**(2026-12-03,M0 探针立项即抓):Spark 滑窗层切 FI 前,探针 `t512 × ctx1024 × window512` 报 `max|Δ|=6.1e-3 / rel_rms=0.12`,而同一份代码 `t1` 全档 1e-5 | `OwlFiAttention = DefaultAttention<false,false,false,false>` —— `use_sliding_window` 写死 false。核内 `kv_start_idx` 读 `variant.window_left`(**与模板位无关**)⇒ chunk 起点右移,T=1 每 tile 单行**恰好在窗口内** ⇒ 假绿;逐行掩码分支被 `if constexpr` 裁掉 ⇒ 同 tile 后排行看窗口外 token | 修:模板位恒开(`<false,true,false,false>`)—— 上游构造器把 `params.window_left<0` 归一成 `kv_len` ⇒ 关窗档掩码条件 `kv_idx >= qo_idx-qo_len` 恒真、**逐值不变**(fp8 档回归同档)。门 = `crates/kernels/tests/fi_window_probe.rs`(环页表 + 逐行窗口 + 边界族,15 例,split on/off/graph 三形态;卷宗 `devlog/kernels/fi-window-滑窗接入-M0-M2.md`) | **门已落**;同族判据:凡是"只有单行才能过"的掩码/窗口改动,必须补多行档 |
+
 
 ## 三、生命周期/布局面
 

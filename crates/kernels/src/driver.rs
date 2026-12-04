@@ -376,6 +376,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.gemm_i8w_a16_tc_bf16" => {
             elems::gemm_i8w_a16_tc_bf16(ax(0), ax(1), ax(2))
         }
+        "elems.gemm_i8w_a16_tc_mt_f16" => {
+            elems::gemm_i8w_a16_tc_mt_f16(ax(0), ax(1), ax(2))
+        }
+        "elems.gemm_i8w_a16_tc_mt_bf16" => {
+            elems::gemm_i8w_a16_tc_mt_bf16(ax(0), ax(1), ax(2))
+        }
         "ops.narrow" => elems::narrow(dt),
         "ops.ts_stamp" => ops::ts_stamp(),
         "ops.argmax" => ops::argmax(),
@@ -3040,6 +3046,53 @@ pub mod elems {
         );
         KernelPick::of::<crate::ops::elems::GemmI8wA16TcBf16>(Shape {
             grid: (rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    // ---- W8A16 M 分块（prefill 大 m）----
+    /// 与上面**同算术**（int8 权重 → shared → 寄存器展开 → f16 MMA），
+    /// 只把 M 从 16 扩到 **BM=64**：一个 CTA 吃 64 行 token，权重 tile 服务
+    /// 这 64 行 ⇒ 权重读量从 `m/16` 遍降到 `m/64` 遍。
+    ///
+    /// 静态 shared：A 2×64×72×2 + B 2×64×80 + out 64×64×2 ≈ **36 KB**
+    /// ⇒ 2 block/SM（sm86 静态顶 48KB）。`smem=0`（核内 static）。
+    const GEMM_I8W_A16_TC_MT_BM: usize = 64;
+
+    /// MT 档入口：`cols % 16 == 0` 且 `tokens >= 2`。小 m 仍走单块版
+    /// （M=16 那版补零浪费更小、occupancy 更高），模型侧按 `tokens` 分流。
+    pub fn gemm_i8w_a16_tc_mt_eligible(_rows: usize, cols: usize, tokens: usize) -> bool {
+        cols.is_multiple_of(16) && tokens >= 2
+    }
+
+    pub fn gemm_i8w_a16_tc_mt_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        assert!(
+            gemm_i8w_a16_tc_mt_eligible(rows, cols, tokens),
+            "W8A16 MT 要求 cols % 16 == 0 且 tokens >= 2（得 cols={cols}, tokens={tokens}）"
+        );
+        KernelPick::of::<crate::ops::elems::GemmI8wA16TcMtF16>(Shape {
+            grid: (
+                rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32,
+                tokens.div_ceil(GEMM_I8W_A16_TC_MT_BM) as u32,
+                1,
+            ),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    pub fn gemm_i8w_a16_tc_mt_bf16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        assert!(
+            gemm_i8w_a16_tc_mt_eligible(rows, cols, tokens),
+            "W8A16 MT 要求 cols % 16 == 0 且 tokens >= 2（得 cols={cols}, tokens={tokens}）"
+        );
+        KernelPick::of::<crate::ops::elems::GemmI8wA16TcMtBf16>(Shape {
+            grid: (
+                rows.div_ceil(GEMM_I8W_A16_TC_ROWS_PER_BLOCK) as u32,
+                tokens.div_ceil(GEMM_I8W_A16_TC_MT_BM) as u32,
+                1,
+            ),
             block: (256, 1, 1),
             smem: 0,
         })

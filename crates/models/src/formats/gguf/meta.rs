@@ -226,6 +226,7 @@ pub fn spec_from_gguf(g: &Gguf) -> Result<(ModelSpec, GgufSpecReport), ModelErro
         mlp_act: crate::layers::mlp::MlpAct::Silu,
         qk_norm: true,
         head_gate: false,
+        fused_qkv: false,
         alt_rope: None,
         tokenizer: TokenizerSpec {
             // 家族 eos 名(HF 同源);GGUF **文件自带的 id** 是权威,

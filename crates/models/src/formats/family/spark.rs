@@ -55,12 +55,16 @@ impl HfFamily for SparkFamily {
     }
 
     fn validate_kind(&self, kind: HfKind) -> Result<(), ModelError> {
-        if kind != HfKind::SafeTensors {
-            return Err(ModelError::Msg(format!(
-                "Spark-X2.6 只接 HF safetensors 目录（实得 {kind:?}）"
-            )));
+        // 两种源:
+        // - SafeTensors = 官方 BF16 基线(f16 执行);
+        // - Awq = compressed-tensors pack-quantized(W4A16Awq;官方 INT4 或
+        //   本地 awq-forge 产物)。其它(经典 AWQ `qweight` / GGUF)未接。
+        match kind {
+            HfKind::SafeTensors | HfKind::Awq => Ok(()),
+            other => Err(ModelError::Msg(format!(
+                "Spark-X2.6 只接 HF safetensors / compressed-tensors 量化目录（实得 {other:?}）"
+            ))),
         }
-        Ok(())
     }
 
     fn rope_facts(&self, _cfg: RopeFacts) -> RopeFacts {
@@ -99,10 +103,15 @@ impl HfFamily for SparkFamily {
         _kind: HfKind,
         intent: &PlanIntent,
     ) -> Result<SourceModel, ModelError> {
-        if intent.quant != QuantPlan::F16 || intent.head != QuantPlan::F16 || intent.embed.is_some()
+        // 主干 plan: F16 基线 / W4A16-AWQ(pack-quantized)。
+        // 头/embed 覆盖暂只接"不动"(tied 词表 + 官方 INT4 的独立 int8 头在
+        // 整形阶段已丢弃;后续要 int8 头再单独接)。
+        if !matches!(intent.quant, QuantPlan::F16 | QuantPlan::W4A16Awq)
+            || !matches!(intent.head, QuantPlan::F16 | QuantPlan::I8W)
+            || intent.embed.is_some()
         {
             return Err(ModelError::Msg(format!(
-                "Spark-X2.6 当前只接 F16 基线（quant={:?} head={:?} embed={:?}）",
+                "Spark-X2.6 只接 F16 / W4A16-AWQ 主干 + F16 / I8W 头（quant={:?} head={:?} embed={:?}）",
                 intent.quant, intent.head, intent.embed
             )));
         }
@@ -115,8 +124,18 @@ impl HfFamily for SparkFamily {
             spec.qk_norm,
             spec.alt_rope
         );
-        let ps = PlanSource::from(intent.quant).with_facts(SourceFacts::SPARK_HF);
-        let model = Model::new_with_embed(spec, SparkConvention::new(base), ps, ps, None)?;
+        // plan 的 `keys` 只用于把 local 拼成全键查表；模型的 KeyConvention 另给
+        // 一份（两者同 base 等价；分开是因为 plan 借住它、模型要按值持有）。
+        let plan_conv = SparkConvention::new(base);
+        // 头单独走 `intent.head`(F16 = tied 表;量化头是 untied 才有的独立臂)。
+        // 传主 plan 会把 tied 头也塞进 W4 臂 ⇒ 向源要 `lm_head.packed_raw`(缺键)。
+        let hs = PlanSource::from(intent.head).with_facts(SourceFacts::SPARK_HF);
+        let ps = if matches!(intent.quant, QuantPlan::W4A16Awq) {
+            PlanSource::keyed(&SPARK_CT_PLAN, &plan_conv, SourceFacts::SPARK_HF)
+        } else {
+            PlanSource::from(intent.quant).with_facts(SourceFacts::SPARK_HF)
+        };
+        let model = Model::new_with_embed(spec, SparkConvention::new(base), ps, hs, intent.embed)?;
         Ok(SourceModel {
             model,
             quant_plan: Some(intent.quant),
@@ -155,6 +174,9 @@ pub fn spark_x2_6_4b() -> ModelSpec {
         mlp_act: crate::layers::mlp::MlpAct::GeluErf,
         qk_norm: false,
         head_gate: true,
+        // 官方 CT 量化档的 `q_k_v_proj` 是 q|k|v 三段一个矩阵（cfg group_0
+        // 的 target 即此名）⇒ 融合装载，一次 GEMM + 切片（2026-12-04）。
+        fused_qkv: true,
         alt_rope: Some(AltRopeSpec {
             max_pos: ROPE_SLIDING.2,
             rotary_dim: ROPE_SLIDING.0,
@@ -174,6 +196,34 @@ pub fn spark_x2_6_4b() -> ModelSpec {
         tied: true,
     }
 }
+
+/// **逐键计划表（CT 量化档）**：官方 INT4 的 `out_proj` 是 **W8**（比主干高一档），
+/// 而 owl 的 AWQ 装载是**统一 plan** —— 若把 out_proj 也按 W4 现量化，单层
+/// 对拍 rms/sig ≈ 8%（36 层残差叠加后模型崩坏）。故按**全键**给计划：
+///
+/// - `self_attn.out_proj` / `self_attn.g_proj` ⇒ F16（前者保留官方 W8 精度，
+///   后者 out=16 本就不该进 marlin）；
+/// - 其余 Linear ⇒ `W4A16Awq`（CT pack-quantized 主干）。
+struct SparkCtPlan;
+
+impl crate::module::PlanTable for SparkCtPlan {
+    fn plan_at(&self, full_key: &str, _out_dim: usize, _in_dim: usize) -> QuantPlan {
+        if full_key.contains(".self_attn.out_proj.") {
+            // 官方 W8（int8 per-row）—— 与 f16 比省 ~0.37GB，decode 每步少读
+            // 一截；形状满足 int8 核族（K%16、out%32）。
+            QuantPlan::I8W
+        } else if full_key.contains(".self_attn.g_proj.") {
+            QuantPlan::F16
+        } else {
+            QuantPlan::W4A16Awq
+        }
+    }
+    fn take_unresolved(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+static SPARK_CT_PLAN: SparkCtPlan = SparkCtPlan;
 
 /// 局部键（owl `KeyConvention` 词汇）→ Spark 检查点全键。
 pub struct SparkConvention {
@@ -196,16 +246,47 @@ impl KeyConvention for SparkConvention {
     }
 
     fn layer_key(&self, i: usize, local: &str) -> String {
+        // 量化后缀(与 Qwen 族同表):local 可带 `.qweight/.scales/...`(marlin
+        // 套件 + CT `packed_raw` 派生键)⇒ 剥离后按基名定子前缀,后缀原样带回。
+        let (local, qsuffix) = match local.rsplit_once('.') {
+            Some((b, s))
+                if matches!(
+                    s,
+                    "qweight"
+                        | "scales"
+                        | "zeros"
+                        | "ws"
+                        | "marlin_ws"
+                        | "marlin_ctmp"
+                        | "packed_raw"
+                        | "qweight_a8"
+                        | "scales_a8"
+                        | "zeros_a8"
+                        | "a8_factor"
+                        | "i8q"
+                        | "i8s"
+                ) =>
+            {
+                (b, Some(format!(".{s}")))
+            }
+            _ => (local, None),
+        };
         let (sub, name) = match local {
             "input_layernorm" | "post_attention_layernorm" => ("", local),
-            "gate_proj" | "up_proj" | "down_proj" => ("mlp.", local),
-            "q_proj" | "k_proj" | "v_proj" | "q_norm" | "k_norm" | "g_proj" => {
+            // 量化档的 MLP 合并臂(`gate_up_proj` = gate ⊕ up 沿 out;源侧整形)
+            "gate_proj" | "up_proj" | "gate_up_proj" | "down_proj" => ("mlp.", local),
+            // `q_k_v_proj` = 官方量化档的**融合** QKV 矩阵（q|k|v 三段沿 out;
+            // 2026-12-04 起不再拆成三条 Linear —— 那条路每层多两个 1.25MB 的
+            // 小 GEMM，decode 带宽效率最差）。
+            "q_proj" | "k_proj" | "v_proj" | "q_k_v_proj" | "q_norm" | "k_norm" | "g_proj" => {
                 ("self_attn.", local)
             }
             "o_proj" => ("self_attn.", "out_proj"),
             other => unreachable!("SparkConvention: 未知层内局部键 {other}"),
         };
-        format!("{}.layers.{i}.{sub}{name}.weight", self.base)
+        // 量化后缀替代 `.weight`(裸键不会被量化,互斥)
+        let tail = qsuffix.unwrap_or_else(|| ".weight".to_string());
+        format!("{}.layers.{i}.{sub}{name}{tail}", self.base)
     }
 }
 
@@ -401,5 +482,158 @@ impl WeightSource for SparkSource {
         }
         self.inner
             .convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::layers::linear::Linear;
+    use crate::module::{LoaderCtx, Module};
+    use crate::tensor::{Dtype, TensorOps};
+
+    /// **CT 装载 parity(Spark INT4 定位用;Spark 专属门,不碰共享面)**:同一层的两份源同输入对拍:
+    /// - `W4A16Awq` × INT4 目录 = 源侧 CT 三件套 → marlin B(生产路);
+    /// - `F16` × 全反量化目录 = 逐元素 `(q−zp)·s` 的已知好值(已与 BF16 源
+    ///   cos 0.9957 校验)。
+    ///
+    /// 若两者不一致 ⇒ 马林装箱(nibble/zp/scale perm)有错,与模型接线无关。
+    ///
+    /// 跑法:`OWL_TEST_DEVICE=81:00.0 cargo test --release -p owl-models --lib
+    ///       spark_ct_layer_matches_f16_dequant -- --nocapture`
+    #[tokio::test]
+    async fn spark_ct_layer_matches_f16_dequant() {
+        use crate::module::QuantPlan;
+        use crate::testkit::{gpu_client, gpu_enabled};
+        if !gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let (Some(dir_w4), Some(dir_f16)) = (
+            owl_shared::testkit::resource("ckpt:spark-int4"),
+            owl_shared::testkit::resource("ckpt:spark-dq"),
+        ) else {
+            owl_shared::testkit::report::skip("ckpt:spark-int4 / ckpt:spark-dq 未设");
+            return;
+        };
+        // (local, prefix, out, in) —— 覆盖四条不同形状/来源的臂
+        let cases = [
+            (
+                "gate_proj",
+                "model.layers.0.mlp.",
+                10240usize,
+                2560usize,
+                QuantPlan::W4A16Awq,
+            ),
+            // 注(2026-12-04):Spark 族的 MLP 是 gate/up 两条 Linear,
+            // `gate_up_proj`(Qwen3.5 的合并臂)已从整形档删除(纯磁盘冗余),
+            // 故这里用 k_proj(1024, 2560)覆盖窄 out 的形状。
+            (
+                "k_proj",
+                "model.layers.0.self_attn.",
+                1024usize,
+                2560usize,
+                QuantPlan::W4A16Awq,
+            ),
+            (
+                "down_proj",
+                "model.layers.0.mlp.",
+                2560usize,
+                10240usize,
+                QuantPlan::W4A16Awq,
+            ),
+            (
+                "q_proj",
+                "model.layers.0.self_attn.",
+                4096usize,
+                2560usize,
+                QuantPlan::W4A16Awq,
+            ),
+        ];
+        struct Prefixed<'a>(&'a Linear, &'a str);
+        impl crate::module::Loadable for Prefixed<'_> {
+            fn layout(&self, ctx: &LoaderCtx) -> crate::module::LoaderOps {
+                let p = self.1.to_string();
+                self.0.layout(ctx).map_keys(move |k| format!("{p}{k}"))
+            }
+        }
+        let r16 = |x: f32| half::f16::from_f32(x).to_f32();
+        let ms = [1usize, 8usize];
+        for (local, prefix, out_dim, in_dim, plan_w4) in cases {
+            // 注:I8W（out_proj 的 W8A16 混合臂）不在此门 —— 它同时声明 f16 备份键，
+            // 而本门的 `Prefixed` 不做 KeyConvention 的 `.weight` 补齐；W8 已在
+            // 模型级 std/prefill 与上线 smoke 中验证（单层一次 4.3e-3）。
+            let mut got: Vec<Vec<Vec<f32>>> = vec![Vec::new(), Vec::new()];
+            for (pi, (plan, dir, local)) in [
+                (plan_w4, dir_w4.as_str(), local),
+                (
+                    QuantPlan::F16,
+                    dir_f16.as_str(),
+                    Box::leak(format!("{local}.weight").into_boxed_str()),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let lin = Linear::new(local, out_dim, in_dim, plan);
+                let comp = Prefixed(&lin, prefix);
+                let mut gpu = gpu_client().await;
+                let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+                crate::formats::load::load_from_dir(
+                    std::path::Path::new(dir),
+                    &mut gpu,
+                    &comp,
+                    opts,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{plan:?} 装载失败({dir}): {e}"));
+                for &m in &ms {
+                    let xs: Vec<f32> = (0..m * in_dim)
+                        .map(|i| r16(((i as f32) * 0.013).sin() * 0.8))
+                        .collect();
+                    let xb: Vec<u8> = xs
+                        .iter()
+                        .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+                        .collect();
+                    let x = TensorOps::from_host(Dtype::F16, vec![m, in_dim], &xb);
+                    let decl = lin.forward(&x, &crate::module::ForwardCtx::minimal(m));
+                    got[pi].push(crate::testkit::harvest_f16(&mut gpu, &decl).await);
+                }
+                gpu.close().await.expect("关机");
+            }
+            for (mi, &m) in ms.iter().enumerate() {
+                let (a, b) = (&got[0][mi], &got[1][mi]);
+                assert_eq!(a.len(), b.len());
+                let sig: f64 = b.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
+                let err: f64 = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| ((*x - *y) as f64).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                let cos: f64 = {
+                    let d = a
+                        .iter()
+                        .zip(b.iter())
+                        .map(|(x, y)| *x as f64 * *y as f64)
+                        .sum::<f64>();
+                    let na = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+                    let nb = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+                    d / (na * nb + 1e-12)
+                };
+                eprintln!(
+                    "[spark-ct] {local} m={m}: rms/sig={:.3e} cos={cos:.6} max|d|={:.4e}",
+                    err / (sig + 1e-12),
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0f32, f32::max)
+                );
+                assert!(
+                err / (sig + 1e-12) < 1e-2,
+                "{local}: m={m}: marlin W4 与反量化参考不一致(rms/sig={:.3e}, cos={cos:.4})—— 装箱/布局级错误",
+                err / (sig + 1e-12)
+            );
+            }
+        }
     }
 }

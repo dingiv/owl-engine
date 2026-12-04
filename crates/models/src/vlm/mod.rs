@@ -279,6 +279,7 @@ impl VlmCfg {
             mlp_act: crate::layers::mlp::MlpAct::Silu,
             qk_norm: true,
             head_gate: false,
+            fused_qkv: false,
             alt_rope: None,
             // FIXME(M5 服务面):chat 注入文本需按 4B 的 `chat_template.jinja`
             // 逐字校订(思考开关 / reasoning effort);本刀走 id 直喂

@@ -61,6 +61,7 @@ impl DecoderLayer {
             MlpAct::Silu,
             true,
             false,
+            false,
             0,
         )
     }
@@ -78,6 +79,7 @@ impl DecoderLayer {
         act: MlpAct,
         qk_norm: bool,
         head_gate: bool,
+        fused_qkv: bool,
         window: usize,
     ) -> Self {
         let src = plan.into();
@@ -85,8 +87,8 @@ impl DecoderLayer {
         DecoderLayer {
             input_ln: RmsNorm::new_by_facts("input_layernorm", hidden, eps, facts),
             post_ln: RmsNorm::new_by_facts("post_attention_layernorm", hidden, eps, facts),
-            mixer: TokenMixer::Full(Attention::new_with_window_qk(
-                hq, hkv, hd, hidden, eps, src, window, qk_norm, head_gate,
+            mixer: TokenMixer::Full(Attention::new_with_window_qk_fused(
+                hq, hkv, hd, hidden, eps, src, window, qk_norm, head_gate, fused_qkv,
             )),
             mlp: Mlp::new_merged_act(hidden, inter, src, act),
             hidden,

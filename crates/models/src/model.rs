@@ -97,6 +97,12 @@ pub struct ModelSpec {
     /// 独立的 `g_proj` 出 `[T, hq]`，注意力后按 head 广播 `sigmoid(g)`。
     /// false = Qwen 的 `q_proj` 内联 per-dim gate（旧行为逐字不变）。
     pub head_gate: bool,
+    /// **q|k|v 融合成一个 `q_k_v_proj` 矩阵**（2026-12-04）。
+    ///
+    /// 官方 CT 量化档的 `self_attn.q_k_v_proj` 是融合权重（cfg group_0 的
+    /// target 即此名）。true ⇒ `Attention` 走 fused arm（一次 GEMM + 切片），
+    /// q/k/v 三条 Linear 不装载。**默认 false**（其余族逐字不变）。
+    pub fused_qkv: bool,
     /// 备用 RoPE（sliding 层专用；None = 单表，旧行为逐字不变）。
     pub alt_rope: Option<AltRopeSpec>,
     /// 分词器声明(家族特有事实:eos 族 + chat 文本格式;机制在
@@ -157,6 +163,7 @@ impl ModelSpec {
             mlp_act: self.mlp_act,
             qk_norm: self.qk_norm,
             head_gate: self.head_gate,
+            fused_qkv: self.fused_qkv,
             alt_rope: self.alt_rope,
             tokenizer: self.tokenizer.clone(),
             tied: self.tied,
@@ -249,6 +256,7 @@ impl Model {
                     spec.mlp_act,
                     spec.qk_norm,
                     spec.head_gate,
+                    spec.fused_qkv,
                     window,
                 )
             } else {
@@ -694,6 +702,7 @@ mod spec_shard_tests {
             mlp_act: crate::layers::mlp::MlpAct::Silu,
             qk_norm: true,
             head_gate: false,
+            fused_qkv: false,
             alt_rope: None,
             tokenizer: crate::formats::qwen35::qwen3_5_0_8b().tokenizer,
             tied: false,
@@ -869,6 +878,7 @@ mod tests {
             mlp_act: crate::layers::mlp::MlpAct::Silu,
             qk_norm: true,
             head_gate: false,
+            fused_qkv: false,
             alt_rope: None,
             tokenizer: crate::tokenizer::TokenizerSpec {
                 eos_tokens: vec!["<|endoftext|>"],

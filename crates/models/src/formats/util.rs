@@ -22,6 +22,13 @@
 /// **`in%128==0`**(g128 分组)。历史暗雷:形状 global_reduce_fp32 写穿 c_tmp
 /// 踩内存,呈「n=2^k 才安全」假象;按 `a_is_s8` 分派修复后 sweep 全绿
 /// 512..17408 含全部非 2^k 档与 27B 维度族,m∈{1,32,4096}。
+/// **W8A16（per-row int8）线性臂**的形状资格（与 int8 核族同谓词）：
+/// K 16 对齐（GEMV/TC 的 K 分块）、out 32 对齐（mt 核 = 8 warp × 4 行）。
+/// 不满足 ⇒ 该层保持 f16（装载源侧同谓词供 `.weight`）。
+pub fn i8w_eligible(out_dim: usize, in_dim: usize) -> bool {
+    in_dim.is_multiple_of(16) && out_dim.is_multiple_of(32)
+}
+
 pub fn marlin_eligible(out_dim: usize, in_dim: usize) -> bool {
     out_dim.is_multiple_of(256) && in_dim.is_multiple_of(128)
 }

@@ -75,6 +75,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/kernels/qwen3-mini-demo.md`](devlog/kernels/qwen3-mini-demo.md) — Qwen3.5-0.8B mini-demo implementation list
 - ⬜ [`devlog/kernels/qwen38-operator-inventory.md`](devlog/kernels/qwen38-operator-inventory.md) — Qwen3.8-27B production operator inventory
 - ✅ [`devlog/kernels/swa-decode-分区重叠-立案与修复.md`](devlog/kernels/swa-decode-分区重叠-立案与修复.md) — SWA decode partition-overlap case: sliding-window shifted the partition *end* with its start → adjacent partitions double-counted in the v2 reduce (recent tokens diluted); closed via HF logits oracle (`tools/fixture/hf_oracle/`), threshold bracketing at ctx≥544, and the ctx≡0 mod 512 quiet-point proof; fix keeps window=0 byte-identical, decode std 54.9→60.7 t/s
+- ✅ [`devlog/kernels/fi-window-滑窗接入-M0-M2.md`](devlog/kernels/fi-window-滑窗接入-M0-M2.md) — FI sliding-window rollout: window_left through plan/run/plan_sync (i32 slot), `use_sliding_window` mask flag (E17: T=1 false green), boot-time logical-ring page table, second int_ws per window class; 8k id-level 16/16, decode 61.1→68.4 t/s, prefill 5383→8678 t/s
 
 ## E. Models, formats, loading, vision
 

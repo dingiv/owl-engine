@@ -697,6 +697,42 @@ gemm_i8w_a16_tc_spec!(GemmI8wA16TcBf16, "owl_gemm_i8w_a16_tc_bf16", BF16);
 
 pub static GEMM_I8W_A16_TC_F16: KernelMeta = meta_of::<GemmI8wA16TcF16>();
 pub static GEMM_I8W_A16_TC_BF16: KernelMeta = meta_of::<GemmI8wA16TcBf16>();
+
+/// `owl_gemm_i8w_a16_tc_mt_{f16,bf16}` — **W8A16 多头 GEMM 的 M 分块版**
+///
+/// 与上一条**同一条算术**（int8 权重在 shared、MMA fragment 寄存器里展开、
+/// 激活不量化）；区别只在 M 方向分块：一个 CTA 吃 64 行 token，权重 tile
+/// 服务 64 行 ⇒ prefill 大 m 不必再退到 f16 备份权重。
+///
+/// 契约与单块版逐字相同（aux = [rows, cols, tokens]）。
+macro_rules! gemm_i8w_a16_tc_mt_spec {
+    ($name:ident, $entry:literal, $src_ty:ident) => {
+        pub struct $name;
+        #[kernel_tags("dom.elem", "role.gemv", "quant.int8", "feat.head", "phase.prefill")]
+        impl KernelSpec for $name {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = "cu/elems/gemm_i8w_a16_tc.cu";
+            const PARAMS: &'static [Param] = &[
+                Param::t_in("w", Dtype::I8, 2),
+                Param::t_in("sw", Dtype::F32, 1),
+                Param::t_in("x", Dtype::$src_ty, 2),
+                Param::i32("rows"),
+                Param::i32("cols"),
+                Param::i32("tokens"),
+                Param::t_out("y", Dtype::$src_ty, 2),
+            ];
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gemm_i8w_a16_tc_mt_spec!(GemmI8wA16TcMtF16, "owl_gemm_i8w_a16_tc_mt_f16", F16);
+gemm_i8w_a16_tc_mt_spec!(GemmI8wA16TcMtBf16, "owl_gemm_i8w_a16_tc_mt_bf16", BF16);
+
+pub static GEMM_I8W_A16_TC_MT_F16: KernelMeta = meta_of::<GemmI8wA16TcMtF16>();
+pub static GEMM_I8W_A16_TC_MT_BF16: KernelMeta = meta_of::<GemmI8wA16TcMtBf16>();
 pub static ADD_F16: KernelMeta = meta_of::<AddF16>();
 pub static ADD_BF16: KernelMeta = meta_of::<AddBf16>();
 pub static SIGMOID_F16: KernelMeta = meta_of::<SigmoidF16>();

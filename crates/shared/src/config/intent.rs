@@ -453,6 +453,39 @@ pub const SPARK_X26_4B: ModelProfile = ModelProfile {
     calibrated: false,
 };
 
+/// **Spark-X2.6-4B INT4**（官方 compressed-tensors 混合精度 → owl 整形布局）。
+///
+/// 源仓 `XHToken/Spark-X2.6-4B-INT4`：W4 pack g32 非对称（qkv 融合 + mlp）+
+/// W8 int（out_proj / lm_head）；owl 侧经
+/// `tools/awq-forge/scripts/reshape_spark_int4.py` 拆开 qkv、反量化 out_proj、
+/// 丢弃独立 lm_head 后，按 `format = awq`（CT pack-quantized）装载。
+pub const SPARK_X26_4B_INT4: ModelProfile = ModelProfile {
+    key: "spark-x2.6-4b-int4",
+    aliases: &["spark-x26-4b-int4", "spark4b-int4"],
+    format: ModelFormat::Awq,
+    quant: QuantScheme::W4a16,
+    // 官方 INT4 的独立 lm_head 是 int8；owl 侧按 per-row int8（Q8 封顶）。
+    head_quant: HeadQuant::RtnInt8Row,
+    geom: ModelGeom {
+        hidden: 2560,
+        n_layers: 36,
+        n_full: 36,
+        n_kv_heads: 4,
+        head_dim: 256,
+        vocab: 131_072,
+        max_pos: 1_048_576,
+        gdn_slot_elems: 0,
+    },
+    // 整形产物 ≈3.2GiB（W4 主体 + out_proj/embed f16）；取 3.6GiB 保守值。
+    weights_base_bytes: 3_600 << 20,
+    weights_base_tp2_bytes: 0,
+    draft_weights_bytes: 0,
+    draft_weights_tp2_bytes: 0,
+    vision_weights_bytes: 0,
+    draft: None,
+    calibrated: false,
+};
+
 pub const QWEN35_08B: ModelProfile = ModelProfile {
     key: "qwen3.5-0.8b",
     aliases: &["0.8b", "dev-08b"],
@@ -479,7 +512,13 @@ pub const QWEN35_08B: ModelProfile = ModelProfile {
     calibrated: false,
 };
 
-pub const MODELS: &[ModelProfile] = &[QWEN38_27B_AWQ, QWEN38_4B, QWEN35_08B, SPARK_X26_4B];
+pub const MODELS: &[ModelProfile] = &[
+    QWEN38_27B_AWQ,
+    QWEN38_4B,
+    QWEN35_08B,
+    SPARK_X26_4B,
+    SPARK_X26_4B_INT4,
+];
 
 /// 模型键 → 档(主键或别名;未命中 = Err 带清单)
 pub fn model_profile(key: &str) -> Result<&'static ModelProfile, String> {
@@ -538,11 +577,7 @@ pub const RTX_4080_32G: HardwareProfile = HardwareProfile {
     calibrated: false,
 };
 
-pub const HARDWARE: &[HardwareProfile] = &[
-    RTX_3090TI_24G,
-    RTX_3080_20G,
-    RTX_4080_32G,
-];
+pub const HARDWARE: &[HardwareProfile] = &[RTX_3090TI_24G, RTX_3080_20G, RTX_4080_32G];
 
 /// 按 `[model].format` 找注册表档(几何校验用;头部量化不同不影响几何)
 pub fn model_by_format(format: ModelFormat) -> Option<&'static ModelProfile> {

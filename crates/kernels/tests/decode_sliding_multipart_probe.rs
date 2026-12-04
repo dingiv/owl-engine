@@ -51,14 +51,46 @@ struct Case {
 /// - 1536：前两个分区整段越窗 ⇒ 空记录/空分区路径；
 /// - 0 窗口 × 1024：对照臂（window=0 必须与窗口族一起绿）。
 const CASES: &[Case] = &[
-    Case { ctx: 512, window: 512, tag: "ctx512-w512" },
-    Case { ctx: 543, window: 512, tag: "ctx543-w512" },
-    Case { ctx: 544, window: 512, tag: "ctx544-w512←gsb=1" },
-    Case { ctx: 545, window: 512, tag: "ctx545-w512" },
-    Case { ctx: 1024, window: 512, tag: "ctx1024-w512(边界)" },
-    Case { ctx: 1025, window: 512, tag: "ctx1025-w512" },
-    Case { ctx: 1536, window: 512, tag: "ctx1536-w512(空分区)" },
-    Case { ctx: 1024, window: 0, tag: "ctx1024-w0(对照)" },
+    Case {
+        ctx: 512,
+        window: 512,
+        tag: "ctx512-w512",
+    },
+    Case {
+        ctx: 543,
+        window: 512,
+        tag: "ctx543-w512",
+    },
+    Case {
+        ctx: 544,
+        window: 512,
+        tag: "ctx544-w512←gsb=1",
+    },
+    Case {
+        ctx: 545,
+        window: 512,
+        tag: "ctx545-w512",
+    },
+    Case {
+        ctx: 1024,
+        window: 512,
+        tag: "ctx1024-w512(边界)",
+    },
+    Case {
+        ctx: 1025,
+        window: 512,
+        tag: "ctx1025-w512",
+    },
+    Case {
+        ctx: 1536,
+        window: 512,
+        tag: "ctx1536-w512(空分区)",
+    },
+    Case {
+        ctx: 1024,
+        window: 0,
+        tag: "ctx1024-w0(对照)",
+    },
 ];
 
 fn half_bits(v: f32) -> u16 {
@@ -72,13 +104,7 @@ fn knhd(pb: usize, h: usize, tok_in_page: usize, d: usize) -> usize {
 
 /// host f32 参考：单 query（decode T=1）× 窗口内的全局 softmax。
 /// 与核的口径对齐：**先遮后 softmax**（不是先 softmax 再丢），这正是滑窗语义。
-fn host_ref(
-    q: &[u16],
-    k: &[u16],
-    v: &[u16],
-    ctx: usize,
-    window: usize,
-) -> Vec<f32> {
+fn host_ref(q: &[u16], k: &[u16], v: &[u16], ctx: usize, window: usize) -> Vec<f32> {
     let scale = 1.0 / (HD as f32).sqrt();
     // 口径对齐核：`seq_len` = **KV token 个数**（query 在 seq_len-1），
     // 窗口 = [seq_len - window, seq_len)。旧写法的差一（把 query 当 ctx 号位）
@@ -182,11 +208,14 @@ fn host_ref_weighted(
             .iter()
             .cloned()
             .fold(f32::NEG_INFINITY, f32::max);
-        let l: f32 = (start..seq_len).map(|b| mult[b] as f32 * (qk[b] - m).exp()).sum();
+        let l: f32 = (start..seq_len)
+            .map(|b| mult[b] as f32 * (qk[b] - m).exp())
+            .sum();
         for d in 0..HD {
             let mut acc = 0f32;
             for b in start..seq_len {
-                acc += mult[b] as f32 * (qk[b] - m).exp()
+                acc += mult[b] as f32
+                    * (qk[b] - m).exp()
                     * f16::from_bits(v[knhd(b / PAGE, kvh, b % PAGE, d)]).to_f32();
             }
             out[h * HD + d] = acc / l;
@@ -202,10 +231,10 @@ fn decode_sliding_multipart_matches_host() {
     let stream = ctx.default_stream();
 
     // **生产资产**（构建期 fatbin；不是 NVRTC，见模块头）
-    let src_id = owl_kernels::spec::meta_of::<owl_kernels::ops::attn::PagedV2F16KnhdHd256Bs32>().src;
-    let asset = owl_kernels::family::cubins::asset(src_id).unwrap_or_else(|| {
-        panic!("{src_id} 无构建期 fatbin 资产（build.rs 未编？）")
-    });
+    let src_id =
+        owl_kernels::spec::meta_of::<owl_kernels::ops::attn::PagedV2F16KnhdHd256Bs32>().src;
+    let asset = owl_kernels::family::cubins::asset(src_id)
+        .unwrap_or_else(|| panic!("{src_id} 无构建期 fatbin 资产（build.rs 未编？）"));
     // 取证：确认被测的就是**这一次构建**的资产（防止 cargo 留用旧 rlib 造成假绿）
     println!(
         "DECODE-SWA 资产: id={src_id} fp={} len={}",
@@ -251,7 +280,11 @@ fn decode_sliding_multipart_matches_host() {
         let mut v = vec![half_bits(0.0); pool];
         for tok in 0..c.ctx {
             let dup = mult[tok] > 1;
-            let (kval, vval) = if dup { (kval_b, -1.0f32) } else { (kval_a, 1.0f32) };
+            let (kval, vval) = if dup {
+                (kval_b, -1.0f32)
+            } else {
+                (kval_a, 1.0f32)
+            };
             for h in 0..HKV {
                 for d in 0..HD {
                     let off = knhd(tok / PAGE, h, tok % PAGE, d);
@@ -277,7 +310,11 @@ fn decode_sliding_multipart_matches_host() {
         let mut dirty_max = vec![0f32; HQ * nparts];
         let mut dirty_tmp = vec![0u16; HQ * nparts * HD];
         for i in 0..dirty_exp.len() {
-            dirty_exp[i] = if i % 7 == 0 { f32::NAN } else { (i as f32) * 0.5 };
+            dirty_exp[i] = if i % 7 == 0 {
+                f32::NAN
+            } else {
+                (i as f32) * 0.5
+            };
             dirty_max[i] = if i % 5 == 0 { f32::MAX } else { -(i as f32) };
         }
         for (i, x) in dirty_tmp.iter_mut().enumerate() {
@@ -291,13 +328,13 @@ fn decode_sliding_multipart_matches_host() {
         let (nkv, scale, qs, kbs, khs, ss, ua) = (
             HKV as i32,
             1f32 / (HD as f32).sqrt(),
-            (HQ * HD) as i32,          // q_stride
-            (HKV * HD * PAGE) as i32,  // kv_block_stride（元素序，整页）
-            HD as i32,                 // kv_head_stride：kNHD 页内 [hkv][hd] ⇒ = hd
-                                       // （`env::kv_head_stride` 同一真源；写成 hd*page
-                                       //   = vLLM classic 布局，会把 head 读串页）
-            1f32,                      // softscapping 直通
-            0i32,                      // use_alibi
+            (HQ * HD) as i32,         // q_stride
+            (HKV * HD * PAGE) as i32, // kv_block_stride（元素序，整页）
+            HD as i32,                // kv_head_stride：kNHD 页内 [hkv][hd] ⇒ = hd
+            // （`env::kv_head_stride` 同一真源；写成 hd*page
+            //   = vLLM classic 布局，会把 head 读串页）
+            1f32, // softscapping 直通
+            0i32, // use_alibi
         );
         let (tnb, sw, nparts_i) = (nb as i32, c.window as i32, nparts as i32);
         let (q_p, k_p, v_p) = (
@@ -405,7 +442,10 @@ fn decode_sliding_multipart_matches_host() {
         if c.ctx == 544 {
             println!(
                 "  [diag] got[h11,d61]={:.6} want={:.6} got[h0,d0]={:.6} want={:.6}",
-                got[11 * HD + 61], want[11 * HD + 61], got[0], want[0]
+                got[11 * HD + 61],
+                want[11 * HD + 61],
+                got[0],
+                want[0]
             );
         }
         println!(

@@ -315,6 +315,13 @@ impl ModelSpec {
         // 内联在 q_proj 输出里（无 g_proj 键）。
         let head_gate = has(&format!("{base}layers.0.self_attn.g_proj.weight"))
             || has(&format!("{base}layers.0.self_attn.g_proj.weight_packed"));
+        // **q|k|v 融合**(2026-12-04):官方 CT 量化档把三段存成一个
+        // `q_k_v_proj` 矩阵 ⇒ Attention 走 fused arm(一次 GEMM + 切片);
+        // 拆成三条 Linear 的档(BF16 源 / 老整形)键面没有它 ⇒ 逐字旧行为。
+        let fused_qkv = has(&format!("{base}layers.0.self_attn.q_k_v_proj.weight"))
+            || has(&format!(
+                "{base}layers.0.self_attn.q_k_v_proj.weight_packed"
+            ));
         let mlp_act = match text
             .get("hidden_act")
             .and_then(|x| x.as_str())
@@ -389,6 +396,7 @@ impl ModelSpec {
             mlp_act,
             qk_norm,
             head_gate,
+            fused_qkv,
             alt_rope,
             tokenizer: src.tokenizer.clone(),
             tied,

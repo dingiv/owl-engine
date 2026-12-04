@@ -66,6 +66,14 @@ pub struct Attention {
     head_gate: bool,
     /// 标量门投影 `[hq, hidden]`（head_gate=false 时为 None）。
     g_proj: Option<Linear>,
+    /// **融合 QKV 投影**（2026-12-04；`Some` ⇒ q/k/v 三条 Linear 不装载）。
+    ///
+    /// 官方量化档（Spark-X2.6-INT4）的 `self_attn.q_k_v_proj` 本就是
+    /// **q|k|v 三段一个矩阵**（`quantization_config.group_0` 的 target 就是它）。
+    /// 拆成三条 Linear 会让 decode 每层多两次小 GEMM（k/v 各 1.25 MB，带宽
+    /// 效率最低档），prefill 也少一次激活复用。`Some` 时前向 = 一次 GEMM +
+    /// 三次 `narrow_strided`（decode T=1 走零拷贝 `slice_view`）。
+    qkv_proj: Option<Linear>,
 }
 
 /// **FI 核节点几何**(工厂入参;与 prefill 主臂逐字同源)
@@ -284,6 +292,25 @@ impl Attention {
         qk_norm: bool,
         head_gate: bool,
     ) -> Attention {
+        Self::new_with_window_qk_fused(
+            hq, hkv, hd, hidden, eps, plan, window, qk_norm, head_gate, false,
+        )
+    }
+
+    /// 同上 + **融合 QKV 开关**（`fused_qkv`:源侧一个 `q_k_v_proj` 矩阵）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_window_qk_fused<'a>(
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        hidden: usize,
+        eps: f32,
+        plan: impl Into<PlanSource<'a>>,
+        window: usize,
+        qk_norm: bool,
+        head_gate: bool,
+        fused_qkv: bool,
+    ) -> Attention {
         let p = plan.into();
         let facts = p.facts();
         let q_rows = if head_gate { hq * hd } else { hq * hd * 2 };
@@ -304,7 +331,62 @@ impl Attention {
             qk_norm,
             head_gate,
             g_proj,
+            qkv_proj: fused_qkv.then(|| {
+                Linear::new(
+                    "q_k_v_proj",
+                    q_rows + 2 * (hkv * hd),
+                    hidden,
+                    p.of("q_k_v_proj", q_rows + 2 * (hkv * hd), hidden),
+                )
+            }),
         }
+    }
+
+    /// **Q/K/V 投影**（融合臂唯一分派点；两处前向共用）。
+    ///
+    /// 融合时输出 `[T, q_rows + 2·kv_rows]` 一次算出，再切三段：
+    /// - `T == 1` ⇒ `narrow_strided` 走 `slice_view`（零内核零拷贝）；
+    /// - 批处理 ⇒ `owl_narrow_strided_*` 物化（每层约 10 MB 拷贝，仍换掉
+    ///   两次小 GEMM 的启动/尾部）。
+    fn qkv_project(
+        &self,
+        xs: &TensorOps,
+        ctx: &ForwardCtx,
+        tokens: usize,
+    ) -> (TensorOps, TensorOps, TensorOps) {
+        let Some(f) = &self.qkv_proj else {
+            return (
+                self.q_proj.forward(xs, ctx),
+                self.k_proj.forward(xs, ctx),
+                self.v_proj.forward(xs, ctx),
+            );
+        };
+        let q_rows = if self.head_gate {
+            self.hq * self.hd
+        } else {
+            self.hq * self.hd * 2
+        };
+        let kv_rows = self.hkv * self.hd;
+        let src_dim = q_rows + 2 * kv_rows;
+        let qkv = f.forward(xs, ctx);
+        let q = narrow_strided(&qkv, tokens, src_dim, 0, q_rows, vec![tokens, q_rows]);
+        let k = narrow_strided(
+            &qkv,
+            tokens,
+            src_dim,
+            q_rows,
+            kv_rows,
+            vec![tokens, kv_rows],
+        );
+        let v = narrow_strided(
+            &qkv,
+            tokens,
+            src_dim,
+            q_rows + kv_rows,
+            kv_rows,
+            vec![tokens, kv_rows],
+        );
+        (q, k, v)
     }
 
     /// per-head 标量门 → per-dim 门（Spark-X2.6；仅 f16）。
@@ -514,9 +596,7 @@ impl Attention {
         } else {
             rope
         };
-        let q_raw = self.q_proj.forward(xs, ctx); // [T, Hq*HD]（head_gate）或 [T, 2*Hq*HD]
-        let k = self.k_proj.forward(xs, ctx); // [T, Hkv*HD]
-        let v = self.v_proj.forward(xs, ctx); // [T, Hkv*HD]
+        let (q_raw, k, v) = self.qkv_project(xs, ctx, tokens);
         let head_gate = if self.head_gate {
             match &self.g_proj {
                 Some(g) => Some(self.expand_head_gate(&g.forward(xs, ctx), tokens)),
@@ -2061,10 +2141,8 @@ impl Attention {
         let row_kv = self.hkv * self.hd;
 
         // T 批量投影 + per-head [value|gate] 切分(同 decode)
-        let q_raw = self.q_proj.forward(xs, ctx); // [T, Hq*HD]（head_gate）或 [T, 2*Hq*HD]
-        let k = self.k_proj.forward(xs, ctx); // [T, Hkv*HD]
-        let v = self.v_proj.forward(xs, ctx); // [T, Hkv*HD]
-                                              // C1 融合:同 decode 臂(norm_rope strided 直取 value 半段)
+        let (q_raw, k, v) = self.qkv_project(xs, ctx, tokens);
+        // C1 融合:同 decode 臂(norm_rope strided 直取 value 半段)
         let dt_raw = q_raw.dtype;
         // INT8 KV:NormRope 直接量化为 Q int8 / K int8 写池,跳过 Q/K 的 F16 中间。
         // 臂 = `plan_int8_prefill`(纯函数;verify/MissingScratch/Plain 三态)。
@@ -2399,14 +2477,25 @@ impl Module for Attention {
 
 impl Loadable for Attention {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        let ops = self
-            .q_proj
-            .layout(ctx)
-            .chain(self.k_proj.layout(ctx))
-            .chain(self.v_proj.layout(ctx))
-            .chain(self.o_proj.layout(ctx))
-            .chain(self.q_norm.layout(ctx))
-            .chain(self.k_norm.layout(ctx));
+        let ops = match &self.qkv_proj {
+            // 融合档：q/k/v 三槽不声明（零分配；前向走 `qkv_project`）
+            Some(f) => f.layout(ctx),
+            None => self
+                .q_proj
+                .layout(ctx)
+                .chain(self.k_proj.layout(ctx))
+                .chain(self.v_proj.layout(ctx)),
+        };
+        let ops = ops.chain(self.o_proj.layout(ctx));
+        // **qk-norm 只在 `qk_norm` 时声明**(2026-12-04):官方 Spark 没有
+        // 这两把权重(模型代码里也无归一化);早先整形档落 `ones` 让键面
+        // 探测把它误判成 true ⇒ 多跑两次 RMSNorm(gamma=1 不是恒等)。
+        let ops = if self.qk_norm {
+            ops.chain(self.q_norm.layout(ctx))
+                .chain(self.k_norm.layout(ctx))
+        } else {
+            ops
+        };
         // Spark 的标量门是独立 Linear；Qwen 的 per-dim gate 仍内联在 q_proj。
         match &self.g_proj {
             Some(g) => ops.chain(g.layout(ctx)),

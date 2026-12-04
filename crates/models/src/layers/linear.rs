@@ -388,6 +388,11 @@ pub struct Linear {
     zs: Option<Weight>,
     ws: Option<Weight>,
     ctmp: Option<Weight>,
+    /// **W8A16 两件套**(per-row int8 权重;`Some` = 本层走 int8 臂)。
+    /// 键族 = `{w.key}.i8q`(I8 [out,in]) / `{w.key}.i8s`(F32 [out]);
+    /// 源侧由 bf16 `{base}.weight` 现算（AWQ/Qwen 同一条派生器）。
+    i8q: Option<Weight>,
+    i8s: Option<Weight>,
     /// **W4A8 全局因子**(f32[1];装载期由该层权重尺度算出 ——
     /// `pack_marlin_s_a8` 第二返回值 `max/4096`)。`Some` = 本层走 a8 臂
     /// (**单一事实源**:因子在则 a8 在)。
@@ -454,6 +459,8 @@ impl Linear {
             zs: None,
             ws: None,
             ctmp: None,
+            i8q: None,
+            i8s: None,
             a8_factor: None,
             nv_q: None,
             nv_sf: None,
@@ -470,6 +477,11 @@ impl Linear {
             QuantPlan::W4A16Awq if eligible => lin.quantize_awq32(),
             QuantPlan::W4A8Awq if eligible => lin.quantize_awq_a8(),
             QuantPlan::NvFp4 => lin.quantize_nvfp4(),
+            // W8A16（per-row int8）:仅当形状满足 int8 核族（K 16 对齐、
+            // out 32 对齐 ⇒ m>1 的 mt 核可覆盖）；否则保持 f16（源侧同谓词）。
+            QuantPlan::I8W if crate::formats::util::i8w_eligible(out_dim, in_dim) => {
+                lin.quantize_i8w()
+            }
             _ => {}
         }
         lin
@@ -483,7 +495,10 @@ impl Linear {
     /// 旧世界量化档的 `b`/`a`(out 极小)因尺寸门控总落 f16 ⇒ 雷未爆;
     /// **GGUF 是第一个 b/a 也量化的档位**(`ssm_alpha`/`ssm_beta`)。
     pub fn is_f16_direct(&self) -> bool {
-        self.quant_group.is_none() && self.gguf_ty.is_none()
+        self.quant_group.is_none()
+            && self.gguf_ty.is_none()
+            // W8A16 臂的 `w` 槽**不装载**（int8 才是真源）⇒ 绝不可走 f16 旁路
+            && self.i8q.is_none()
     }
 
     /// 输出行数(= 本 rank 的 logits 宽度;词表切档 = `vocab / world`)
@@ -651,6 +666,28 @@ impl Linear {
     /// AWQ g32-asym 定形(2026-10-01;构造期私有):与 g128 同 B 打包,
     /// 增 zeros 槽(pack_marlin_z 产物 [in/g, out/8] U32),GEMM 换
     /// kU4(has_zp)内核;组大小 32(group_blocks = 32/16 = 2 幂次合法)。
+    /// **W8A16 定形**:`i8q` I8 [out,in] + `i8s` F32 [out]（per-row 对称）。
+    /// 键 = `{w.key}.i8q/.i8s`（装载源按同款派生键供给）。
+    ///
+    /// **不再声明 f16 `w` 槽**（2026-12-04,MT 核落地后）——大 m 由
+    /// `GemmI8wA16TcMt*` 直接吃 int8 权重，f16 备份的 0.75GB 随之取消。
+    fn quantize_i8w(&mut self) {
+        assert!(
+            crate::formats::util::i8w_eligible(self.out_dim, self.in_dim),
+            "W8A16: 形状不满足 int8 核族(out {}, in {}),构造点漏了 eligible 门",
+            self.out_dim,
+            self.in_dim
+        );
+        // 线键由 `layout_as("{base}.i8q"/".i8s")` 显式给出（与头同款）；
+        // 这里的局部名只作槽标识（TP 规则仍走 `self.w.key()`）。
+        self.i8q = Some(Weight::new_typed(
+            "i8q",
+            vec![self.out_dim, self.in_dim],
+            Dtype::I8,
+        ));
+        self.i8s = Some(Weight::new_typed("i8s", vec![self.out_dim], Dtype::F32));
+    }
+
     fn quantize_awq32(&mut self) {
         // 构造期前置(**响亮**,release 也拦 —— 2026-10-17 审查 §五轮-C2):
         // 唯一调用点(`new` 的 match)已用同一谓词门控,这里是私有函数自己的
@@ -770,6 +807,63 @@ impl Module for Linear {
 impl Linear {
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
     pub(crate) fn forward_inner(&self, xs: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
+        // ---- **W8A16 臂**(per-row int8 权重;f16 激活)----
+        //
+        // 核选择与 int8 头同一套（driver 资格门是唯一判据）。
+        if let (Some(q), Some(s)) = (&self.i8q, &self.i8s) {
+            // **三档（2026-12-04 MT 核落地）**：
+            //   m == 1                ⇒ `GemvI8w{...}`（单 token GEMV）
+            //   2 <= m <= 16          ⇒ `GemmI8wA16Tc{...}`（M=16 单块）
+            //   m > 16                ⇒ `GemmI8wA16TcMt{...}`（BM=64，权重 tile
+            //                            服务 64 行 token ⇒ 权重读量 m/64 遍）
+            // 三档**同一套算术**（int8 权重在 shared、寄存器里展开成 f16/bf16、
+            // 激活不量化）⇒ 与旧 f16 备份等价，剩的只有 int8 权的舍入差。
+            let sh = xs.shape();
+            let m: usize = sh[..sh.len().saturating_sub(1)]
+                .iter()
+                .product::<usize>()
+                .max(1);
+            let a16tc =
+                owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(self.out_dim, self.in_dim, m);
+            let tc_mt = !a16tc
+                && owl_kernels::driver::elems::gemm_i8w_a16_tc_mt_eligible(
+                    self.out_dim,
+                    self.in_dim,
+                    m,
+                );
+            let kern = match (xs.dtype, a16tc, tc_mt) {
+                (Dtype::BF16, true, _) => SemanticKernel::GemmI8wA16TcBf16,
+                (Dtype::F16, true, _) => SemanticKernel::GemmI8wA16TcF16,
+                (Dtype::BF16, false, true) => SemanticKernel::GemmI8wA16TcMtBf16,
+                (Dtype::F16, false, true) => SemanticKernel::GemmI8wA16TcMtF16,
+                (Dtype::BF16, false, false) => SemanticKernel::GemvI8wBf16,
+                (Dtype::F16, false, false) => SemanticKernel::GemvI8wF16,
+                (other, _, _) => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![m, self.out_dim],
+                        format!("W8A16 Linear: 激活 dtype 只可能是 f16/bf16,实得 {other:?}"),
+                    );
+                }
+            };
+            let gemv_mt = !a16tc
+                && !tc_mt
+                && owl_kernels::driver::elems::gemv_i8w_mt_eligible(self.out_dim, m);
+            let call = TensorOps::call(kern)
+                .arg(&q.decl())
+                .arg(&s.decl())
+                .arg(xs)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32);
+            let call = if gemv_mt || a16tc || tc_mt {
+                call.arg_i32(m as i32)
+            } else {
+                call
+            };
+            return call
+                .aux(&[self.out_dim, self.in_dim, m])
+                .with_shape(xs.dtype, vec![m, self.out_dim]);
+        }
         // ---- **NVFP4 臂**(2026-10-28):设备侧激活量化 + CUTLASS 块缩放 GEMM ----
         //
         // 一次 `NvFp4Gemm` 里做完:激活 e2m1+e4m3/16 量化 → 设备侧算
@@ -942,6 +1036,15 @@ impl Loadable for Linear {
 impl Linear {
     /// **装载分支臂**(f16 / W4A16 / W4A8 三族;`layout` 的唯一产出点)
     fn layout_arm(&self, ctx: &LoaderCtx) -> LoaderOps {
+        // ---- W8A16 臂(per-row int8):两件套派生键(源从 bf16 现算)----
+        if let (Some(q), Some(s)) = (&self.i8q, &self.i8s) {
+            // **只装 int8**(2026-12-04 MT 核落地):`w` 不再声明 —— 小 m
+            // 走 GEMV/单块 TC,大 m 走 `GemmI8wA16TcMt*`,f16 备份退役。
+            let base = self.w.key();
+            return q
+                .layout_as(format!("{base}.i8q"), ctx)
+                .chain(s.layout_as(format!("{base}.i8s"), ctx));
+        }
         // ---- NVFP4 打包臂(2026-10-28):一源二槽 + host 标量 ----
         //
         // 与下面三族的**根本不同**:那几族的源**已经是打包字节**(ct packed /

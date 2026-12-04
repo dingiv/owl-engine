@@ -610,6 +610,7 @@ pub fn qwen3_5_0_8b() -> ModelSpec {
         mlp_act: crate::layers::mlp::MlpAct::Silu,
         qk_norm: true,
         head_gate: false,
+        fused_qkv: false,
         alt_rope: None,
         tokenizer: crate::tokenizer::TokenizerSpec {
             eos_tokens: vec!["<|im_end|>", "<|endoftext|>"],
@@ -654,6 +655,7 @@ pub fn qwen3_8_27b() -> ModelSpec {
         mlp_act: crate::layers::mlp::MlpAct::Silu,
         qk_norm: true,
         head_gate: false,
+        fused_qkv: false,
         alt_rope: None,
         tokenizer: crate::tokenizer::TokenizerSpec {
             eos_tokens: vec!["<|im_end|>", "<|endoftext|>"],
