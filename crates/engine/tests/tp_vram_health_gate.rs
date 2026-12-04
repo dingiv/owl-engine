@@ -121,7 +121,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
             }
         }
         // H1:账本拒收必须为 0(hook_fail = 跨 rank 归还 / 双 free / 幽灵)
-        let hf = r.memory.store_report().events.hook_fail;
+        let hf = r.memory.store_report().expect("报告").events.hook_fail;
         assert_eq!(
             hf, 0,
             "H1 破:账本 hook_fail = {hf}(跨 rank / 双 free / 幽灵都会记在这)"
@@ -130,6 +130,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
         let left = r
             .memory
             .store_report()
+            .expect("报告")
             .events
             .open_lifecycle
             .iter()
@@ -172,6 +173,7 @@ async fn dev_and_ledger<D: owl_iface::contract::DeviceClient>(
     let led: usize = r
         .memory
         .store_report()
+        .expect("报告")
         .events
         .ids
         .iter()

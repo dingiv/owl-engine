@@ -442,7 +442,7 @@ fn reset_preserves_l1_assets_but_rebase_clears_them() {
 #[test]
 fn latest_reusable_snap_prefers_newer_tail_over_old_msg_snap() {
     let mut bank = bank_of(plan(64, 8, true, false));
-    let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let (_id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     let old = crate::SnapKey::at_boundary(crate::ChainHash::new(0x11));
     let tail = crate::SnapKey::at_boundary(crate::ChainHash::new(0x22));
     s.msg_snaps = vec![64];
@@ -528,6 +528,36 @@ fn match_prefix_text_only_rejects_diverged_text_after_image() {
     let mut projected: Vec<u32> = (0..40).collect();
     projected.extend(700..720);
     assert_eq!(st.match_prefix_text_only(&projected, 32, &busy), None);
+}
+
+/// D1 回归：生产 capture 落账必须登记**会话级** holder（分支账已删除）。
+#[test]
+fn capture_registers_session_holder() {
+    let mut bank = bank_of(plan(64, 8, true, true));
+    let (id, _s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let key = crate::SnapKey::at_boundary(crate::ChainHash::new(0xB9));
+    bank.register_snap_captured(
+        key,
+        4096,
+        crate::SnapDurability::Durable,
+        id,
+        2,
+        crate::SnapRole::Tail,
+    )
+    .expect("capture 入账");
+
+    let holders = bank.rel.snap_holders(key).expect("在账");
+    assert!(
+        holders.contains(&crate::SnapHolder::Session(id)),
+        "capture 必须挂 Session holder: {holders:?}"
+    );
+    assert!(bank.session_snap_keys(id).contains(&key), "会话并集可见");
+
+    let rel = bank
+        .release_snap_for_session(id, key)
+        .expect("释放会话 holder");
+    assert!(rel.dropped.is_some(), "最后一个 holder 释放必须出账");
+    assert_eq!(bank.state_locate(key), None);
 }
 
 /// 滑窗删最老图：删除后的文本投影与旧账完全一致，仍应认作同一会话。

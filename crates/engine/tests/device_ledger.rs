@@ -54,7 +54,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
         .expect("装载");
     {
         // 装载完:权重类必须有账(相位上下文 = Weight)
-        let b = owl_store::book_lock(&cell);
+        let b = owl_store::book_lock(&cell).expect("账本锁");
         let rows = b.open_rows();
         let weight: usize = rows
             .iter()
@@ -72,7 +72,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     }
     let mut running = engine.run(loaded).await.expect("装配(warmup + 图捕获)");
     {
-        let b = owl_store::book_lock(&cell);
+        let b = owl_store::book_lock(&cell).expect("账本锁");
         let rows = b.open_rows();
         let pool: usize = rows
             .iter()
@@ -105,7 +105,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     let text = running.generate("你好", 4).await.expect("生成");
     eprintln!("[ledger] 空转档生成(数值无意义): {text:?}");
     let (hf, wu, owb) = running.device.handle_probe();
-    let b = owl_store::book_lock(&cell);
+    let b = owl_store::book_lock(&cell).expect("账本锁");
     eprintln!(
         "[ledger] turn 后 open={} 条;hook_fail={hf} window_unclosed={wu} 窗内块={owb}",
         b.open_count()

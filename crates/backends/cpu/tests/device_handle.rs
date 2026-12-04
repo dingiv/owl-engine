@@ -31,14 +31,17 @@ struct RecLedger {
 }
 
 impl AllocLedger for RecLedger {
-    fn on_alloc(&mut self, ev: &AllocEvent) {
+    fn on_alloc(&mut self, ev: &AllocEvent) -> Result<(), String> {
         self.allocs.push(ev.clone());
+        Ok(())
     }
-    fn on_free(&mut self, ev: &FreeEvent) {
+    fn on_free(&mut self, ev: &FreeEvent) -> Result<(), String> {
         self.frees.push(ev.clone());
+        Ok(())
     }
-    fn on_move(&mut self, ev: &MoveEvent) {
+    fn on_move(&mut self, ev: &MoveEvent) -> Result<(), String> {
         self.moves.push(ev.clone());
+        Ok(())
     }
 }
 
@@ -55,14 +58,17 @@ fn cell() -> (owl_iface::handle::LedgerCell, Rec) {
 struct RecLedgerProxy(Rec);
 
 impl AllocLedger for RecLedgerProxy {
-    fn on_alloc(&mut self, ev: &AllocEvent) {
+    fn on_alloc(&mut self, ev: &AllocEvent) -> Result<(), String> {
         lock(&self.0).allocs.push(ev.clone());
+        Ok(())
     }
-    fn on_free(&mut self, ev: &FreeEvent) {
+    fn on_free(&mut self, ev: &FreeEvent) -> Result<(), String> {
         lock(&self.0).frees.push(ev.clone());
+        Ok(())
     }
-    fn on_move(&mut self, ev: &MoveEvent) {
+    fn on_move(&mut self, ev: &MoveEvent) -> Result<(), String> {
         lock(&self.0).moves.push(ev.clone());
+        Ok(())
     }
 }
 
@@ -350,9 +356,15 @@ async fn adopt_ledger_is_boot_only() {
 struct TokenLedger(usize);
 
 impl AllocLedger for TokenLedger {
-    fn on_alloc(&mut self, _ev: &AllocEvent) {}
-    fn on_free(&mut self, _ev: &FreeEvent) {}
-    fn on_move(&mut self, _ev: &MoveEvent) {}
+    fn on_alloc(&mut self, _ev: &AllocEvent) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_free(&mut self, _ev: &FreeEvent) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_move(&mut self, _ev: &MoveEvent) -> Result<(), String> {
+        Ok(())
+    }
     fn book_token(&self) -> usize {
         self.0
     }

@@ -196,27 +196,27 @@ pub struct MoveEvent {
 /// `Send` = 硬要求(见 [`LedgerCell`]):账本进 `Arc<Mutex<..>>`,而
 /// [`DeviceClient`] 自身就是 `Send`(句柄要能随 face 走)。
 pub trait AllocLedger: Send {
-    /// 出借(登记 + 入账)。
-    fn on_alloc(&mut self, ev: &AllocEvent);
+    /// 出借(登记 + 入账)。账本内部不变量失守(如锁中毒)⇒ `Err`，不许续用。
+    fn on_alloc(&mut self, ev: &AllocEvent) -> Result<(), String>;
     /// 归还(注销 + 出账)。
-    fn on_free(&mut self, ev: &FreeEvent);
+    fn on_free(&mut self, ev: &FreeEvent) -> Result<(), String>;
     /// 换层(只改 tier/owner,不注销)。
-    fn on_move(&mut self, ev: &MoveEvent);
+    fn on_move(&mut self, ev: &MoveEvent) -> Result<(), String>;
 
     /// **借出状态**(`Some(rank)` = 在借;`None` = 无登记)。
     ///
     /// 消费点 = `DeviceHandle::free` 的**前置校验**(2026-10-20 用户裁决:
     /// "都是显式拒绝,不留隐式"):跨 rank / 双 free / 幽灵 free 一律 `Err`,
     /// 不再"记一笔然后吞掉"。缺省 `None` = 无账面后端(不校验)。
-    fn loan_state(&mut self, id: u64) -> Option<u8> {
+    fn loan_state(&mut self, id: u64) -> Result<Option<u8>, String> {
         let _ = id;
-        None
+        Ok(None)
     }
 
     /// **在借块的点名**(错误信息自解释用;`None` = 无登记/无账面)。
-    fn loan_name(&mut self, id: u64) -> Option<String> {
+    fn loan_name(&mut self, id: u64) -> Result<Option<String>, String> {
         let _ = id;
-        None
+        Ok(None)
     }
 
     /// **本账本是否支持"归还前硬校验"**(有借出登记面的实现返回 true;
@@ -539,21 +539,18 @@ fn swap_moves(dir: SwapDir, pieces: &[SwapPiece]) -> Vec<MoveEvent> {
 fn emit_moves(
     ledger: Option<LedgerCell>,
     ctx: Arc<Mutex<Ctx>>,
-    sink: LogSink,
     moves: &[MoveEvent],
-) {
+) -> Result<(), ModelError> {
     if moves.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(cell) = ledger else { return }; // 纯转发态
-    let poisoned = cell.is_poisoned();
+    let Some(cell) = ledger else { return Ok(()) }; // 纯转发态
     {
-        let mut guard = match cell.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut guard = cell
+            .lock()
+            .map_err(|_| ModelError::Msg("事件入口锁中毒(持账期间发生 panic)".into()))?;
         for ev in moves {
-            guard.on_move(ev);
+            guard.on_move(ev).map_err(ModelError::Msg)?;
         }
     }
     let mut c = match ctx.lock() {
@@ -561,9 +558,7 @@ fn emit_moves(
         Err(p) => p.into_inner(),
     };
     c.events_sent = c.events_sent.saturating_add(moves.len() as u64);
-    if poisoned {
-        c.bump(sink, "ledger-lock", "事件入口锁中毒(已续用内部数据)".into());
-    }
+    Ok(())
 }
 
 // ============================================================================
@@ -655,15 +650,13 @@ impl<D: DeviceClient> DeviceHandle<D> {
             let same = if Arc::ptr_eq(cur, &ledger) {
                 true
             } else {
-                // 中毒 = 有 panic 发生在持账期间:取回内层数据续用(与 `ctx` 同律)
-                let a = match cur.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                let b = match ledger.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
+                // 中毒 = 持账期间发生 panic：账面身份不可信，响亮拒（D2）。
+                let a = cur
+                    .lock()
+                    .map_err(|_| ModelError::Msg("事件入口锁中毒(持账期间发生 panic)".into()))?;
+                let b = ledger
+                    .lock()
+                    .map_err(|_| ModelError::Msg("事件入口锁中毒(持账期间发生 panic)".into()))?;
                 let t = a.book_token();
                 t != 0 && t == b.book_token()
             };
@@ -780,7 +773,7 @@ impl<D: DeviceClient> DeviceHandle<D> {
             outcomes.push(r);
         }
         // 收口:入账(失败条已在上方被拦 ⇒ 这里全是成功事件)
-        self.send_events(&events, &frees, &moves);
+        self.send_events(&events, &frees, &moves)?;
         Ok(BatchOutcome {
             outcomes,
             first_err,
@@ -966,10 +959,9 @@ impl<D: DeviceClient> DeviceHandle<D> {
             return Ok(());
         };
         let my_rank = self.ctx().dev_rank;
-        let mut g = match cell.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut g = cell
+            .lock()
+            .map_err(|_| ModelError::Msg("事件入口锁中毒(持账期间发生 panic)".into()))?;
         if !g.validates() {
             return Ok(());
         }
@@ -979,16 +971,19 @@ impl<D: DeviceClient> DeviceHandle<D> {
                 std::collections::HashMap::with_capacity(ids.len());
             for (i, id) in ids.iter().enumerate() {
                 if let Some(j) = seen.insert(*id, i) {
+                    let name = g
+                        .loan_name(*id)
+                        .map_err(ModelError::Msg)?
+                        .unwrap_or_else(|| "?".into());
                     return Err(ModelError::Msg(format!(
-                        "free: 批内重复 id={id}(name={:?};第 {j} 与第 {i} 项,批长 {})",
-                        g.loan_name(*id).unwrap_or_else(|| "?".into()),
+                        "free: 批内重复 id={id}(name={name:?};第 {j} 与第 {i} 项,批长 {})",
                         ids.len()
                     )));
                 }
             }
         }
         for id in ids {
-            match g.loan_state(*id) {
+            match g.loan_state(*id).map_err(ModelError::Msg)? {
                 None => {
                     return Err(ModelError::Msg(format!(
                         "free: 幽灵归还 —— 账上无 id={id} 的在借登记(双 free 或未登记)"
@@ -1007,56 +1002,52 @@ impl<D: DeviceClient> DeviceHandle<D> {
 
     /// 发事件(客户端侧;**短锁**,绝不跨 await)。
     ///
-    /// 锁中毒 = 有 panic 发生在持账期间(设计上不应发生):取回内层数据继续,
-    /// 并**计数可见**(不许静默,也不许 panic 级联)。
-    fn send_events(&self, births: &[AllocEvent], frees: &[FreeEvent], moves: &[MoveEvent]) {
+    /// 账本/事件入口锁中毒 ⇒ `Err` 上抛；不再取回内部数据续用。
+    fn send_events(
+        &self,
+        births: &[AllocEvent],
+        frees: &[FreeEvent],
+        moves: &[MoveEvent],
+    ) -> Result<(), ModelError> {
         if births.is_empty() && frees.is_empty() && moves.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(cell) = self.ledger.as_ref() else {
-            return;
+            return Ok(());
         }; // 纯转发态
-        let poisoned = cell.is_poisoned();
         {
             // 借用范围收在块内 ⇒ 绝不跨 await(本函数同步)
-            let mut guard = match cell.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut guard = cell
+                .lock()
+                .map_err(|_| ModelError::Msg("事件入口锁中毒(持账期间发生 panic)".into()))?;
             for ev in births {
-                guard.on_alloc(ev);
+                guard.on_alloc(ev).map_err(ModelError::Msg)?;
             }
             for ev in frees {
-                guard.on_free(ev);
+                guard.on_free(ev).map_err(ModelError::Msg)?;
             }
             for ev in moves {
-                guard.on_move(ev);
+                guard.on_move(ev).map_err(ModelError::Msg)?;
             }
         }
         let n = (births.len() + frees.len() + moves.len()) as u64;
         {
             let mut c = self.ctx();
             c.events_sent = c.events_sent.saturating_add(n);
-            if poisoned {
-                c.bump(
-                    self.sink,
-                    "ledger-lock",
-                    "事件入口锁中毒(已续用内部数据)".into(),
-                );
-            }
         }
+        Ok(())
     }
 
     /// 补发归还(图窗整批回收:abort / 空窗失败 / graph_destroy)。
-    fn emit_free(&self, ids: &[u64]) {
+    fn emit_free(&self, ids: &[u64]) -> Result<(), ModelError> {
         if ids.is_empty() {
-            return;
+            return Ok(());
         }
         let frees: Vec<FreeEvent> = ids
             .iter()
             .map(|id| FreeEvent { id: *id, bytes: 0 })
             .collect();
-        self.send_events(&[], &frees, &[]);
+        self.send_events(&[], &frees, &[])
     }
 }
 
@@ -1208,7 +1199,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
                     // (契约①)或调用方显式 `free` 才是真销账点。
                     let auto = self.inner.window_blocks_auto_reclaimed();
                     if auto && w.nodes == 0 {
-                        self.emit_free(&w.ids);
+                        self.emit_free(&w.ids)?;
                     } else {
                         let n = w.ids.len();
                         self.ctx().window_unclosed += 1;
@@ -1251,7 +1242,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
                 // 契约①:`abort` 成功 ⇒ 后端整批回收 ⇒ 补发归还
                 Some(w) if r.is_ok() => {
                     if self.inner.window_blocks_auto_reclaimed() {
-                        self.emit_free(&w.ids);
+                        self.emit_free(&w.ids)?;
                     }
                 }
                 // `abort` 失败 = 窗已不在(或收尾失败):不销账、放回、计数可见
@@ -1288,7 +1279,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
                 // 契约②:图退休 ⇒ 后端把本图自产块整批移出账房 ⇒ 补发归还
                 let ids = self.ctx().graphs.remove(&graph).unwrap_or_default();
                 if self.inner.window_blocks_auto_reclaimed() {
-                    self.emit_free(&ids);
+                    self.emit_free(&ids)?;
                 }
             }
             r
@@ -1329,7 +1320,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
             // 而 `note_birth` 内部还要再锁同一把 —— std Mutex 不可重入 ⇒ 自锁死。
             let class = self.ctx().class;
             self.note_birth(&b, elems * dtype.size_bytes(), class, name, &mut ev);
-            self.send_events(&ev, &[], &[]);
+            self.send_events(&ev, &[], &[])?;
             Ok(b)
         }
     }
@@ -1366,7 +1357,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
             // 而 `note_birth` 内部还要再锁同一把 —— std Mutex 不可重入 ⇒ 自锁死。
             let class = self.ctx().class;
             self.note_birth(&b, elems * dtype.size_bytes(), class, name, &mut ev);
-            self.send_events(&ev, &[], &[]);
+            self.send_events(&ev, &[], &[])?;
             Ok(b)
         }
     }
@@ -1385,7 +1376,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
             let mut ev = Vec::new();
             let class = self.ctx().class;
             self.note_birth(&b, src.len(), class, name, &mut ev);
-            self.send_events(&ev, &[], &[]);
+            self.send_events(&ev, &[], &[])?;
             Ok(b)
         }
     }
@@ -1405,7 +1396,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
             let mut ev = Vec::new();
             let class = self.ctx().class;
             self.note_birth(&b, src.len(), class, name, &mut ev);
-            self.send_events(&ev, &[], &[]);
+            self.send_events(&ev, &[], &[])?;
             Ok(b)
         }
     }
@@ -1452,7 +1443,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         async move {
             let conn = self.inner.swap(dir, pieces, conn).await?;
             // 换层 ≠ 归还:只报 tier 迁移(失败不发事件 —— 整条 swap 要么全成要么响亮失败)
-            self.send_events(&[], &[], &moves);
+            self.send_events(&[], &[], &moves)?;
             Ok(conn)
         }
     }
@@ -1474,11 +1465,10 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         let waiter = self.inner.swap_begin(dir, pieces, conn)?;
         let ledger = self.ledger.clone();
         let ctx = self.ctx.clone();
-        let sink = self.sink;
         Ok(Box::pin(async move {
             let r = waiter.await;
             if r.is_ok() {
-                emit_moves(ledger, ctx, sink, &moves);
+                emit_moves(ledger, ctx, &moves)?;
             }
             r
         }))
@@ -1522,7 +1512,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
                 .iter()
                 .map(|id| FreeEvent { id: *id, bytes: 0 })
                 .collect();
-            self.send_events(&[], &frees, &[]);
+            self.send_events(&[], &frees, &[])?;
             for id in ids {
                 self.untrack(*id);
             }
@@ -1542,7 +1532,7 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
             let mut ev = Vec::new();
             let class = self.ctx().class;
             self.note_birth(&b, bytes, class, name, &mut ev);
-            self.send_events(&ev, &[], &[]);
+            self.send_events(&ev, &[], &[])?;
             Ok(b)
         }
     }

@@ -521,6 +521,26 @@ mod tests {
             .expect("GPU 无账本上限");
     }
 
+    /// **D2 回归**：账本锁中毒必须 `Invariant` 上抛，不许 `into_inner` 续用。
+    #[test]
+    fn book_lock_poison_is_loud() {
+        let cell = shared_ledger(TierBudget {
+            host_bytes: 1 << 20,
+            disk_bytes: 0,
+        });
+        let poison = cell.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = book_lock(&poison).expect("首次加锁");
+            panic!("故意中毒");
+        }));
+        assert!(cell.is_poisoned(), "前置：锁应已中毒");
+        let err = match book_lock(&cell) {
+            Ok(_) => panic!("中毒必须报错"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, crate::StoreError::Invariant(_)), "得 {err:?}");
+    }
+
     /// **步 2 门 ①**:事件账与 store 账**同一本**(alloc→free 账平 + 登记清空)
     #[test]
     fn ledger_book_alloc_free_balances_same_book() {
@@ -537,9 +557,10 @@ mod tests {
             class: AssetClass::Temp,
             owner: IfOwner::Turn(7),
             rank: 0,
-        });
+        })
+        .expect("账");
         {
-            let b = book_lock(&cell);
+            let b = book_lock(&cell).expect("账本锁");
             assert_eq!(b.open_count(), 1);
             assert_eq!(b.open_bytes(IfOwner::Turn(7)), 4096);
             assert_eq!(b.open_total_bytes(), 4096);
@@ -548,8 +569,8 @@ mod tests {
             assert_eq!(b.tiers().owner_bytes(IfOwner::Turn(7)), 4096);
             assert_eq!(b.open_rows().len(), 1, "出借明细(owner×kind)");
         }
-        h.on_free(&FreeEvent { id: 1, bytes: 0 }); // 字节按登记扣
-        let b = book_lock(&cell);
+        h.on_free(&FreeEvent { id: 1, bytes: 0 }).expect("账"); // 字节按登记扣
+        let b = book_lock(&cell).expect("账本锁");
         assert_eq!(b.open_count(), 0);
         assert_eq!(b.tiers().kind_bytes(Tier::Gpu, AssetKind::Temp), 0);
         assert_eq!(b.open_total_bytes(), 0);
@@ -605,10 +626,10 @@ mod tests {
             owner: IfOwner::Session(1),
             rank: 0,
         };
-        h.on_alloc(&ev);
-        h.on_alloc(&ev); // 双持
+        h.on_alloc(&ev).expect("账");
+        h.on_alloc(&ev).expect("账"); // 双持
         {
-            let b = book_lock(&cell);
+            let b = book_lock(&cell).expect("账本锁");
             assert_eq!(b.hook_fail(), 1, "双持必须计数");
             assert_eq!(
                 b.tiers().kind_bytes(Tier::Gpu, AssetKind::Elastic),
@@ -616,8 +637,8 @@ mod tests {
                 "只入账一次"
             );
         }
-        h.on_free(&FreeEvent { id: 999, bytes: 0 }); // 幽灵
-        let b = book_lock(&cell);
+        h.on_free(&FreeEvent { id: 999, bytes: 0 }).expect("账"); // 幽灵
+        let b = book_lock(&cell).expect("账本锁");
         assert_eq!(b.hook_fail(), 2, "幽灵归还必须计数");
         assert_eq!(b.open_count(), 1, "合法那条仍在场");
     }
@@ -642,14 +663,16 @@ mod tests {
             class: AssetClass::Snap,
             owner: IfOwner::Cache,
             rank: 0,
-        });
+        })
+        .expect("账");
         h.on_move(&MoveEvent {
             id: 5,
             bytes: 8192,
             dir: MoveDir::Out,
-        });
+        })
+        .expect("账");
         {
-            let b = book_lock(&cell);
+            let b = book_lock(&cell).expect("账本锁");
             assert_eq!(
                 b.tiers().kind_bytes(Tier::Gpu, AssetKind::Snap),
                 0,
@@ -676,16 +699,22 @@ mod tests {
             id: 5,
             bytes: 8192,
             dir: MoveDir::Out,
-        });
-        assert_eq!(book_lock(&cell).hook_fail(), 1, "方向不符必须计数");
+        })
+        .expect("账");
+        assert_eq!(
+            book_lock(&cell).expect("账本锁").hook_fail(),
+            1,
+            "方向不符必须计数"
+        );
         // **片级换层**(片和 ≠ 登记整块)= 口径不支持 ⇒ **跳过 + 单独计数**
         // (不是记账失败:`hook_fail` 必须恒 0 —— 2026-10-19 真机 4352 条噪声的定谳)
         h.on_move(&MoveEvent {
             id: 5,
             bytes: 4096,
             dir: MoveDir::In,
-        });
-        let b = book_lock(&cell);
+        })
+        .expect("账");
+        let b = book_lock(&cell).expect("账本锁");
         assert_eq!(b.hook_fail(), 1, "部分换层不得计为记账失败");
         assert_eq!(b.partial_moves(), 1, "片级换层单独计数");
         assert_eq!(
@@ -1158,18 +1187,13 @@ pub fn shared_ledger(budget: TierBudget) -> SharedLedger {
     std::sync::Arc::new(std::sync::Mutex::new(LedgerBook::new(budget)))
 }
 
-/// **加锁取账**:锁中毒 = 有 panic 发生在持账期间(设计上不应发生)⇒
-/// 取回内部数据继续(**不许 panic 级联**),并计数可见(`hook_fail`)。
-pub fn book_lock(cell: &SharedLedger) -> std::sync::MutexGuard<'_, LedgerBook> {
-    let poisoned = cell.is_poisoned();
-    let mut g = match cell.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if poisoned {
-        g.fail("账本锁中毒", "已续用内部数据(计数 +1)".into());
-    }
-    g
+/// **加锁取账**:锁中毒 = 有 panic 发生在持账期间(设计上不应发生)。
+///
+/// 这是**账本数据**本身：中毒后不再 `into_inner()` 续用（那等于把可能半写的
+/// 账当权威）。一律 `Invariant` 上抛，由调用方决定拒服务/收摊。
+pub fn book_lock(cell: &SharedLedger) -> crate::StoreResult<std::sync::MutexGuard<'_, LedgerBook>> {
+    cell.lock()
+        .map_err(|_| crate::StoreError::Invariant("账本锁中毒(持账期间发生 panic)".into()))
 }
 
 /// **事件入口**(`DeviceHandle` 的账本面):薄转发到 [`LedgerBook`]。
@@ -1182,24 +1206,37 @@ pub struct LedgerEntry {
 }
 
 impl owl_iface::handle::AllocLedger for LedgerEntry {
-    fn on_alloc(&mut self, ev: &owl_iface::handle::AllocEvent) {
-        book_lock(&self.book).on_alloc(ev);
+    fn on_alloc(&mut self, ev: &owl_iface::handle::AllocEvent) -> Result<(), String> {
+        book_lock(&self.book)
+            .map_err(|e| e.to_string())?
+            .on_alloc(ev);
+        Ok(())
     }
 
-    fn loan_state(&mut self, id: u64) -> Option<u8> {
-        book_lock(&self.book).loan_state(id)
+    fn loan_state(&mut self, id: u64) -> Result<Option<u8>, String> {
+        Ok(book_lock(&self.book)
+            .map_err(|e| e.to_string())?
+            .loan_state(id))
     }
-    fn loan_name(&mut self, id: u64) -> Option<String> {
-        book_lock(&self.book).loan_name(id)
+    fn loan_name(&mut self, id: u64) -> Result<Option<String>, String> {
+        Ok(book_lock(&self.book)
+            .map_err(|e| e.to_string())?
+            .loan_name(id))
     }
     fn validates(&self) -> bool {
         true
     }
-    fn on_free(&mut self, ev: &owl_iface::handle::FreeEvent) {
-        book_lock(&self.book).on_free(ev);
+    fn on_free(&mut self, ev: &owl_iface::handle::FreeEvent) -> Result<(), String> {
+        book_lock(&self.book)
+            .map_err(|e| e.to_string())?
+            .on_free(ev);
+        Ok(())
     }
-    fn on_move(&mut self, ev: &owl_iface::handle::MoveEvent) {
-        book_lock(&self.book).on_move(ev);
+    fn on_move(&mut self, ev: &owl_iface::handle::MoveEvent) -> Result<(), String> {
+        book_lock(&self.book)
+            .map_err(|e| e.to_string())?
+            .on_move(ev);
+        Ok(())
     }
 
     /// 账本身份令牌 = **书本体指针**(同一本 `SharedLedger` ⇒ 同一个值;
