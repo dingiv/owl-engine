@@ -854,6 +854,14 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
             );
             continue;
         }
+        if let Layout::I8RowQuant { rows, cols } = w.layout {
+            manifest.extend(
+                load_i8_row(face, w, src, rows, cols, tap, verify)
+                    .await
+                    .map_err(|e| key_context(&w.key, e))?,
+            );
+            continue;
+        }
         let entry = match w.layout {
             Layout::Transposed => load_transposed(face, w, src, n, tap, verify).await?,
             Layout::Direct => load_direct(face, w, src, n, tap, staging, verify).await?,
@@ -862,6 +870,7 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
             }
             // 上一块已消费;此处只围护穷尽匹配(真走到 = 逻辑漏)
             Layout::NvFp4Weight { .. } => unreachable!("NVFP4 臂已在上面分流"),
+            Layout::I8RowQuant { .. } => unreachable!("I8RowQuant 臂已在上面分流"),
         };
         w.sink.deliver(crate::contract::Bytes::new(
             entry.block.id,
@@ -1291,6 +1300,198 @@ async fn fill_packed_chunks<D: DeviceClient, S: WeightSource + ?Sized>(
     }
     owl_shared::log_debug!("load-rearrange", "{key}: fill 完成 {} 段", chunks.len());
     Ok(chunks)
+}
+
+/// **lm_head 逐行 int8 设备派生臂**（2026-12-03）。
+///
+/// 源 = 检查点 `lm_head.weight`（F16/BF16，行主序）；host 只做原始字节
+/// 拷贝/上传，**不做 f32 展开与逐元素量化**。上卡后两发：
+/// `owl_quant_i8_row_w_scale_{f16,bf16}` → `scale[rows]`；
+/// `owl_quant_i8_row_w_q_{f16,bf16}` → `q[rows,cols]`。
+/// 两槽（q 主 / scale 附加）同源，故本臂像 NVFP4 一样一次交付两个 `LoadEntry`。
+async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
+    face: &mut D,
+    w: &crate::module::Want,
+    src: &S,
+    rows: usize,
+    cols: usize,
+    tap: Option<&Mutex<Box<dyn LoadTap>>>,
+    verify: bool,
+) -> Result<Vec<LoadEntry>, ModelError> {
+    use crate::contract::{Arg, Dtype as Cdt, KernelSource, LaunchMsg};
+    use owl_kernels::driver::{DType as Kdt, OpReq};
+
+    let src_dt = src
+        .native_dtype(&w.key)?
+        .ok_or_else(|| ModelError::Msg(format!("Weight '{}': i8 源无原始字节通道", w.key)))?;
+    let esz = src_dt.size_bytes();
+    let n = rows * cols;
+    let mut probe = KeyProbe::start(tap, &w.key, n * esz);
+
+    // 1) 源按 pinned 分段直拷 → 逐段 H2D;host 不建整键副本、不解释元素。
+    //    (整键 `htod` 会先 `to_vec` 再走大命令；1.27GB 实测 ~3s。)
+    let raw = {
+        let _s = probe.span("out_alloc");
+        face.alloc_uninit(src_dt, n, &format!("wt.{}.src", w.key))
+            .await
+            .map_err(|e| key_context(&w.key, e))?
+    };
+    let raw_b = crate::contract::Bytes::new(raw.id, n, src_dt, 2);
+    {
+        let mut off = 0usize;
+        let chunk_elems = (32 << 20) / esz;
+        while off < n {
+            let len = chunk_elems.min(n - off);
+            let mut lease = face
+                .alloc_pinned(len * esz, &format!("pin.{}.i8src", w.key))
+                .await
+                .map_err(|e| key_context(&w.key, e))?;
+            {
+                let _s = probe.span("raw_copy");
+                src.copy_native_into(&w.key, off, len, lease.slice_bytes_mut())?
+                    .ok_or_else(|| {
+                        ModelError::Msg(format!("Weight '{}': i8 源字节直拷失败", w.key))
+                    })?;
+            }
+            {
+                let _s = probe.span("htod");
+                face.upload_pinned_on(
+                    owl_iface::contract::UpStream::H2d,
+                    lease,
+                    &raw_b,
+                    off * esz,
+                    len * esz,
+                )
+                .await
+                .map_err(|e| key_context(&w.key, e))?;
+            }
+            off += len;
+        }
+    }
+
+    // 2) 两产物 + 两发(同源;q 读 scale,故必须先 scale 后 q)
+    let (q_blk, s_blk) = {
+        let _s = probe.span("out_alloc");
+        let q = face
+            .alloc_uninit(Cdt::I8, n, &format!("wt.{}.i8q", w.key))
+            .await
+            .map_err(|e| ModelError::Msg(format!("Weight '{}': q alloc {e}", w.key)))?;
+        let s = face
+            .alloc_uninit(Cdt::F32, rows, &format!("wt.{}.i8s", w.key))
+            .await
+            .map_err(|e| ModelError::Msg(format!("Weight '{}': s alloc {e}", w.key)))?;
+        (q, s)
+    };
+    let (scale_op, q_op) = match src_dt {
+        Cdt::F16 => (
+            crate::ops::SemanticKernel::QuantI8RowWScaleF16,
+            crate::ops::SemanticKernel::QuantI8RowWQF16,
+        ),
+        Cdt::BF16 => (
+            crate::ops::SemanticKernel::QuantI8RowWScaleBf16,
+            crate::ops::SemanticKernel::QuantI8RowWQBf16,
+        ),
+        other => {
+            return Err(ModelError::Msg(format!(
+                "Weight '{}': i8 设备臂只吃 F16/BF16 源,得 {other:?}",
+                w.key
+            )))
+        }
+    };
+    let env = face
+        .op_env()
+        .ok_or_else(|| ModelError::Msg(format!("Weight '{}': I8RowQuant 需 GPU 环境", w.key)))?;
+    let kdt = match src_dt {
+        Cdt::F16 => Kdt::F16,
+        _ => Kdt::BF16,
+    };
+    let launch = |op: crate::ops::SemanticKernel, args: Vec<Arg>, out_elems: usize| {
+        let mut pick = owl_kernels::driver::resolve(OpReq {
+            op: op.op_id(),
+            env: &env,
+            dt: kdt,
+            shapes: &[vec![rows, cols]],
+            aux: &[],
+            scalars: &[],
+        });
+        pick.shape.grid = (rows.max(1) as u32, 1, 1);
+        LaunchMsg {
+            kernel: KernelSource {
+                name: pick.name.to_string(),
+                source: crate::kernel::source(pick.name).to_string(),
+            },
+            args,
+            grid: pick.shape.grid,
+            block: pick.shape.block,
+            shared_mem: pick.shape.smem,
+            out_elems,
+        }
+    };
+    {
+        let _s = probe.span("repack");
+        let msg = launch(
+            scale_op,
+            vec![
+                Arg::block(raw_b.id, src_dt, 2),
+                Arg::I32(rows as i32),
+                Arg::I32(cols as i32),
+                Arg::block(s_blk.id, Cdt::F32, 1),
+            ],
+            rows,
+        );
+        face.launch(msg)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        let msg = launch(
+            q_op,
+            vec![
+                Arg::block(raw_b.id, src_dt, 2),
+                Arg::block(s_blk.id, Cdt::F32, 1),
+                Arg::I32(rows as i32),
+                Arg::I32(cols as i32),
+                Arg::block(q_blk.id, Cdt::I8, 2),
+            ],
+            n,
+        );
+        face.launch(msg)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        // 源块在本臂内复用完毕;栅栏后立即归还(否则 1.2GB/rank 常驻挤 KV 池)
+        face.sync().await?;
+        face.free(&[raw.id])
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+    }
+    probe.done();
+
+    let base = w.key.strip_suffix(".weight").unwrap_or(&w.key);
+    let q_b = crate::contract::Bytes::new(q_blk.id, n, Cdt::I8, 2);
+    let s_b = crate::contract::Bytes::new(s_blk.id, rows, Cdt::F32, 1);
+    w.sink.deliver(q_b.clone());
+    w.extra
+        .first()
+        .ok_or_else(|| ModelError::Msg(format!("Weight '{}': i8 缺 scale 附加槽", w.key)))?
+        .sink
+        .deliver(s_b.clone());
+    let layout = crate::module::Layout::I8RowQuant { rows, cols };
+    Ok(vec![
+        LoadEntry {
+            key: format!("{base}.i8q"),
+            dtype: Cdt::I8,
+            shape: vec![rows, cols],
+            layout,
+            block: q_b,
+            csum: 0,
+        },
+        LoadEntry {
+            key: format!("{base}.i8s"),
+            dtype: Cdt::F32,
+            shape: vec![rows],
+            layout,
+            block: s_b,
+            csum: if verify { 0 } else { 0 },
+        },
+    ])
 }
 
 /// 设备重排臂(2026-10-01 AWQ 装载提速):源供**原始 packed** 字节

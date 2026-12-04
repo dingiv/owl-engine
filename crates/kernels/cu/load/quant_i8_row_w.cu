@@ -76,3 +76,60 @@ extern "C" __global__ void owl_quant_i8_row_w_q_bf16(
         qrow[i] = (signed char)k;
     }
 }
+
+// ============================================================================
+// F16 源同构两发（2026-12-03：Hemmingway cyankiwi 的 lm_head 是 F16；
+// 旧 CPU 路径把它展开成 f32 再量化，单 rank 7.3s。设备臂与 BF16 版逐元素同律：
+// 行内 absmax → scale；再 x/s → RN-even → ±127。）
+// ============================================================================
+
+#include <cuda_fp16.h>
+
+__device__ __forceinline__ float owl_q8_to_f16(__half x) { return __half2float(x); }
+
+// 槽序契约：w, rows, cols, scale(输出末参)
+extern "C" __global__ void owl_quant_i8_row_w_scale_f16(
+    const __half* __restrict__ w,
+    int rows,
+    int cols,
+    float* __restrict__ scale) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const __half* wrow = w + (size_t)row * cols;
+    float mx = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += (int)blockDim.x) {
+        mx = fmaxf(mx, fabsf(owl_q8_to_f16(wrow[i])));
+    }
+    __shared__ float red[32];
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) red[wid] = mx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int nw = ((int)blockDim.x + 31) >> 5;
+        float m = 0.0f;
+        for (int i = 0; i < nw; ++i) m = fmaxf(m, red[i]);
+        scale[row] = (m > 0.0f) ? (m / 127.0f) : 1.0f;
+    }
+}
+
+// 槽序契约：w, scale, rows, cols, q(输出末参)
+extern "C" __global__ void owl_quant_i8_row_w_q_f16(
+    const __half* __restrict__ w,
+    const float* __restrict__ scale,
+    int rows,
+    int cols,
+    signed char* __restrict__ q) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const __half* wrow = w + (size_t)row * cols;
+    signed char* qrow = q + (size_t)row * cols;
+    const float s = scale[row];
+    for (int i = threadIdx.x; i < cols; i += (int)blockDim.x) {
+        const float v = owl_q8_to_f16(wrow[i]) / s;
+        int k = __float2int_rn(v);
+        k = k > 127 ? 127 : (k < -127 ? -127 : k);
+        qrow[i] = (signed char)k;
+    }
+}

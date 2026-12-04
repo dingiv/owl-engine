@@ -16,7 +16,7 @@ use crate::contract::ModelError;
 use crate::formats::awq::{is_a8_key, AwqSource, IdxKind, QuantForm, CACHE_CAP_BYTES};
 use crate::formats::split_merged;
 use crate::formats::util::marlin_eligible;
-use crate::formats::util::{bf16_par, i32s_le_bytes, i32s_par, u16s_le_bytes};
+use crate::formats::util::{bf16_par, f16_par, i32s_le_bytes, i32s_par, u16s_le_bytes};
 use crate::module::Taken;
 use owl_kernels::family::marlin::repack::{
     marlin_fused_indices, marlin_scales_index, marlin_scales_index_a8, pack_marlin_b_fused,
@@ -257,10 +257,7 @@ impl AwqSource {
                 rtn_i8_row_sym_bf16(wb, out, k)
             } else {
                 let w_f32: Vec<f32> = match we.dtype {
-                    safetensors::Dtype::F16 => wb
-                        .chunks_exact(2)
-                        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                        .collect(),
+                    safetensors::Dtype::F16 => f16_par(wb),
                     safetensors::Dtype::F32 => wb
                         .chunks_exact(4)
                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -471,10 +468,7 @@ impl AwqSource {
                     let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
                     let w_f32: Vec<f32> = match we.dtype {
                         safetensors::Dtype::BF16 => bf16_par(wb),
-                        safetensors::Dtype::F16 => wb
-                            .chunks_exact(2)
-                            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                            .collect(),
+                        safetensors::Dtype::F16 => f16_par(wb),
                         safetensors::Dtype::F32 => wb
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -553,10 +547,7 @@ impl AwqSource {
                     let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
                     let w_f32: Vec<f32> = match we.dtype {
                         safetensors::Dtype::BF16 => bf16_par(wb),
-                        safetensors::Dtype::F16 => wb
-                            .chunks_exact(2)
-                            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                            .collect(),
+                        safetensors::Dtype::F16 => f16_par(wb),
                         safetensors::Dtype::F32 => wb
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -882,10 +873,7 @@ impl AwqSource {
                 let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
                 let w_f32: Vec<f32> = match we.dtype {
                     safetensors::Dtype::BF16 => bf16_par(wb),
-                    safetensors::Dtype::F16 => wb
-                        .chunks_exact(2)
-                        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-                        .collect(),
+                    safetensors::Dtype::F16 => f16_par(wb),
                     safetensors::Dtype::F32 => wb
                         .chunks_exact(4)
                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1115,10 +1103,7 @@ pub(crate) fn scales_parts_max(parts: &[&[u8]], src_f16: bool) -> f32 {
 /// scales 源字节 → f32（BF16/F16 分派；用于非 eligible 反量化臂）。
 fn scales_to_f32(bytes: &[u8], src_f16: bool) -> Vec<f32> {
     if src_f16 {
-        bytes
-            .chunks_exact(2)
-            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect()
+        f16_par(bytes)
     } else {
         bf16_par(bytes)
     }

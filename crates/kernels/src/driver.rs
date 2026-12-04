@@ -469,6 +469,11 @@ pub fn resolve(req: OpReq) -> KernelPick {
             let cols = req.shapes.first().map(|s| s.get(1).copied().unwrap_or(0)).unwrap_or(0);
             load::ct_repack_a8(rows, cols)
         }
+        // lm_head 逐行 int8 头:源 F16/BF16 直上卡,GPU 两发(scale → q)
+        "load.quant_i8_row_w_scale_bf16" => load::quant_i8_row_w_scale(),
+        "load.quant_i8_row_w_q_bf16" => load::quant_i8_row_w_q(),
+        "load.quant_i8_row_w_scale_f16" => load::quant_i8_row_w_scale_f16(),
+        "load.quant_i8_row_w_q_f16" => load::quant_i8_row_w_q_f16(),
         other => panic!(
             "driver::resolve(\"{other}\"): 未登记的语义算子命名空间 —— 动作词表住 models::ops::SemanticKernel(op_id 落本表),实现住本模块分派表(两侧须同票)"
         ),
@@ -3273,6 +3278,52 @@ pub mod load {
             block: (128, 1, 1),
             smem: 0,
         })
+    }
+
+    /// **装载期 lm_head 逐行 int8 量化**(两发:scale → q;P1.5-a)。
+    /// 几何 = **一 block 一行**(grid = rows,block 256,零动态 smem)。
+    pub fn quant_i8_row_w_scale() -> KernelPick {
+        KernelPick::of::<crate::ops::load::QuantI8RowWScaleBf16>(Shape {
+            grid: (1, 1, 1), // 调用方按 rows 覆盖(见 quant_i8_row_w_grid)
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// 同上的第二步(q);几何同 [`quant_i8_row_w_scale`]
+    pub fn quant_i8_row_w_q() -> KernelPick {
+        KernelPick::of::<crate::ops::load::QuantI8RowWQBf16>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// F16 源版(同几何;Hemmingway cyankiwi 头是 F16)。
+    pub fn quant_i8_row_w_scale_f16() -> KernelPick {
+        KernelPick::of::<crate::ops::load::QuantI8RowWScaleF16>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// F16 源版 q 步。
+    pub fn quant_i8_row_w_q_f16() -> KernelPick {
+        KernelPick::of::<crate::ops::load::QuantI8RowWQF16>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// 两步共用的真实几何(grid.x = rows)
+    pub fn quant_i8_row_w_grid(rows: usize) -> Shape {
+        Shape {
+            grid: (rows.max(1) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        }
     }
 
     pub const CT_REPACK: super::OpId = super::OpId("load.ct_repack"); // OpId 全路径引用,免 import

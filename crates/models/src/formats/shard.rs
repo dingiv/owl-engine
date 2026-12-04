@@ -220,6 +220,21 @@ pub fn build_shard_pass(
                 cols: w.shape[1],
             };
         }
+        if let Layout::I8RowQuant { .. } = w.layout {
+            if axis != WantAxis::Logical || w.shape.len() != 2 {
+                return Err(ModelError::Msg(format!(
+                    "build_shard_pass: {} 挂 I8RowQuant 需 Logical 2 维形状,得 {:?}/{:?}",
+                    w.key, axis, w.shape
+                )));
+            }
+            w.layout = Layout::I8RowQuant {
+                rows: w.shape[0],
+                cols: w.shape[1],
+            };
+            if let Some(s) = w.extra.first_mut() {
+                s.shape = vec![w.shape[0]];
+            }
+        }
         spans.insert(
             w.key.clone(),
             SpanEntry {

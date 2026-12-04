@@ -1124,6 +1124,10 @@ pub enum Layout {
         /// 原始 packed u32 列数(= in/8)
         cols: usize,
     },
+    /// **lm_head 逐行 int8(设备派生)**：源 = F16/BF16 `[rows, cols]`；
+    /// 源字节直上卡，GPU 先算 per-row scale(F32)，再写 q(I8)。主槽 = q，
+    /// `Want.extra[0]` = scale。host 不再展开 f32 / 逐元素量化。
+    I8RowQuant { rows: usize, cols: usize },
     /// **NVFP4 权重打包**(2026-10-28 装载管线 P2):源 = f16/bf16 全精度权重
     /// (`[rows, cols]` 行主序),装载期在 **host** 量化为
     /// `q`(`[rows, cols/2]` 的 e2m1 对)+ `sf`(`rows*cols/16` 字节的
@@ -1980,6 +1984,46 @@ impl Weight {
             segments: None,
             rule: None,
             extra: Vec::new(),
+            scalar: None,
+            sink: Sink(self.cell.clone()),
+        })
+    }
+
+    /// **lm_head 逐行 int8 设备派生布局**（2026-12-03）：
+    /// 主槽 = q(I8 `[rows, cols]`)，附加槽 = scale(F32 `[rows]`)。
+    /// 源键 = 原始 `lm_head.weight`（F16/BF16）；GPU 两发完成量化。
+    pub(crate) fn layout_as_i8_row(
+        &self,
+        key: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        s: &Weight,
+        ctx: &LoaderCtx,
+    ) -> LoaderOps {
+        assert_eq!(
+            self.shape,
+            vec![rows, cols],
+            "i8 头 q 槽形状 {:?} 与源 {rows}x{cols} 不符(需 [rows, cols])",
+            self.shape
+        );
+        assert_eq!(s.shape, vec![rows], "i8 头 s 槽形状 {:?} 需 [rows={rows}]", s.shape);
+        self.dtype
+            .store(dtype_code(Dtype::I8), std::sync::atomic::Ordering::Relaxed);
+        s.dtype
+            .store(dtype_code(Dtype::F32), std::sync::atomic::Ordering::Relaxed);
+        LoaderOps::want(Want {
+            key: key.into(),
+            dtype: Dtype::I8,
+            shape: self.shape.clone(),
+            layout: Layout::I8RowQuant { rows, cols },
+            segments: None,
+            rule: None,
+            extra: vec![SlotWant {
+                name: "i8s",
+                dtype: Dtype::F32,
+                shape: s.shape.clone(),
+                sink: Sink(s.cell.clone()),
+            }],
             scalar: None,
             sink: Sink(self.cell.clone()),
         })

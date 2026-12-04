@@ -450,3 +450,49 @@ TP2 staging + 池 + 图捕获  ~1.2–1.5s
 
 草稿不再是主项；它已经走 GPU CtRepack，只是之前 host 多喂了一整份
 `Vec`。这也验证了“先对齐单卡主模型的直通路径，再谈新算子”的判断。
+
+## 2026-12-03：Hemmingway F16 `lm_head` 走 GPU 直装
+
+`cyankiwi/Hemmingway-1.5-AWQ-INT4` 的 `lm_head.weight` 是 **F16**，旧
+`awq_build` 的 int8 头分支没有 F16 快速路径，会先展开 5.1GB f32 再逐元素
+量化：单 rank `lm_head.i8q` 7.3–8.0s，两 rank 约 15s，是 31.8s 启动的主因。
+（同机 GGUF 7.6/11.4s；3080 bytkim AWQ 16–18s，不能与 3090 的
+Hemmingway+vision 直接横比。）
+
+装载器新增设备派生槽 `Layout::I8RowQuant`：源键 `lm_head.weight` 的 F16/BF16
+字节按 32MB pinned 段直上卡，GPU 两发：
+
+```text
+owl_quant_i8_row_w_scale_f16/bf16  -> scale[rows] F32
+owl_quant_i8_row_w_q_f16/bf16      -> q[rows,cols] I8
+```
+
+q 为主槽，scale 走 `Want.extra`；host 不再建 5.1GB f32，也不再逐元素
+量化。源临时块在栅栏后立即归还。
+
+实测（3090 Ti TP2 / vision / DFlash2）：
+
+```text
+旧 CPU 头:  引擎装配 31.8s;lm_head.weight 单 rank 7.3–8.0s
+新 GPU 头:  引擎装配 23.6–24.1s;lm_head.weight 单 rank ~0.19–0.27s
+           （debug_tap:raw_copy 64–87ms / htod 1.3–1.5ms / repack 4.4–6.2ms）
+```
+
+随后发现 F16 `ignore` 层的 `awq_build` 转换仍是**串行 scalar**
+`.chunks_exact(2).map(f16).collect()`（BF16 早已走 `bf16_par`）。切到
+已存在的 `f16_par`（rayon）后，主模型 `eval_load` 17.2s → **11.9s**，
+总装配 **18.3s**。debug 分布（两 rank 合计）：
+
+```text
+convert 22.6s（剩余为 RTN g32 物化；非纯字节转换）
+pinned_alloc 1.45s / out_alloc 1.06s / raw_copy 0.70s
+htod 0.53s / repack 0.13s
+```
+
+剩余 CPU 主项是 checkpoint `ignore` 的 F16 层（如
+`model.layers.0.mlp.down_proj`）在装载期做 RTN g32 **量化**（`convert`
+span 包含 f16→f32、amax、量化、pack，不只是 memcpy）。F16→f32 已并行化，
+单键 0.5–0.8s 降到约 0.25–0.47s；再往下需要 RTN g32 的向量化/GPU 臂。
+
+A7（600 请求 / 20 会话 / 图像滑窗）：600/600，0 错误，175.3s，
+cache 92.9%，`host.relieve_unknown` 增量 0。

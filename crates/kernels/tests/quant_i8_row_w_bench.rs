@@ -310,7 +310,7 @@ fn run_case(res: &mut TestRes, rows: usize, cols: usize) {
             OpId(owl_kernels::spec::NATIVE),
         )
         .expect("资产");
-    let g = owl_kernels::driver::elems::quant_i8_row_w_grid(rows);
+    let g = owl_kernels::driver::load::quant_i8_row_w_grid(rows);
     let (grid, block, smem) = (g.grid, g.block, g.smem);
     let v_scale = [
         LaunchVal::Ptr(pw),

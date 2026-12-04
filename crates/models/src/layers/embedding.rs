@@ -246,18 +246,20 @@ impl Embedding {
     /// HF 叫 `lm_head.weight`,GGUF 叫 `output.weight`)。
     pub fn layout_lm_head(&self, ctx: &LoaderCtx) -> Option<LoaderOps> {
         if let Some(h) = &self.head_i8 {
-            // int8 头:只声明两个**派生键**(源 = 检查点 bf16 `lm_head.weight`,
-            // 由 `formats::awq_build` 的 F16 臂现算)⇒ 不驻留 bf16 块。
-            // 键 = **局部键**(main 的新约定:全键由调用方 `KeyConvention::head_key`
-            // 改写;`lm_head.i8q/.i8s` 不是 `lm_head` 本身 ⇒ 原样直通,
-            // 正是 AWQ 源认的派生键)。
+            // int8 头:源 = 检查点 `lm_head.weight`(F16/BF16)。设备臂在
+            // GPU 上两发完成 scale + q(Hemmingway 的 F16 头不再在 CPU 展开
+            // 5.1GB f32)。q 为主槽,scale 走 `extra`。
             //
-            // **层声明规则覆盖**(与 `Linear::layout` 同律):派生键的键表默认
-            // 是 `Replicate`(lm_head 不切),词表切档必须显式覆盖成 `UniformCol`
-            // —— 否则两 rank 读同一段(高半 = 低半的复制,实测撞过)。
-            let ops =
-                h.q.layout_as("lm_head.i8q", ctx)
-                    .chain(h.s.layout_as("lm_head.i8s", ctx));
+            // **层声明规则覆盖**(与 `Linear::layout` 同律):键表默认
+            // `Replicate`(lm_head 不切),词表切档必须显式覆盖成 `UniformCol`
+            // —— 否则两 rank 读同一段。
+            let ops = h.q.layout_as_i8_row(
+                "lm_head.weight",
+                h.rows,
+                self.d_dim,
+                &h.s,
+                ctx,
+            );
             return Some(if h.rule != crate::plan::rules::rule_of("lm_head") {
                 ops.with_rule(h.rule)
             } else {

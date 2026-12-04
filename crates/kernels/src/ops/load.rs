@@ -95,3 +95,43 @@ impl KernelSpec for QuantI8RowWQBf16 {
 
 pub static QUANT_I8_ROW_W_SCALE_BF16: KernelMeta = meta_of::<QuantI8RowWScaleBf16>();
 pub static QUANT_I8_ROW_W_Q_BF16: KernelMeta = meta_of::<QuantI8RowWQBf16>();
+
+/// F16 源版 scale 步（与 BF16 版同律；Hemmingway cyankiwi 头是 F16）。
+pub struct QuantI8RowWScaleF16;
+
+#[kernel_tags("dom.load", "phase.load", "role.elem", "quant.int8")]
+impl KernelSpec for QuantI8RowWScaleF16 {
+    const ENTRY: &'static str = "owl_quant_i8_row_w_scale_f16";
+    const SRC: &'static str = "cu/load/quant_i8_row_w.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::t_out("scale", Dtype::F32, 1),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// F16 源版 q 步。
+pub struct QuantI8RowWQF16;
+
+#[kernel_tags("dom.load", "phase.load", "role.elem", "quant.int8")]
+impl KernelSpec for QuantI8RowWQF16 {
+    const ENTRY: &'static str = "owl_quant_i8_row_w_q_f16";
+    const SRC: &'static str = "cu/load/quant_i8_row_w.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_in("scale", Dtype::F32, 1),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::t_out("q", Dtype::I8, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static QUANT_I8_ROW_W_SCALE_F16: KernelMeta = meta_of::<QuantI8RowWScaleF16>();
+pub static QUANT_I8_ROW_W_Q_F16: KernelMeta = meta_of::<QuantI8RowWQF16>();

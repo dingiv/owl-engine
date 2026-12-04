@@ -242,6 +242,11 @@ pub enum SemanticKernel {
     SiluAndMul,
     /// ct packed → marlin B 设备重排(U32;核签名形参即 rows/cols)
     CtRepack,
+    /// lm_head 逐行 int8:source F16/BF16 → scale(F32) / q(I8) 两发
+    QuantI8RowWScaleBf16,
+    QuantI8RowWQBf16,
+    QuantI8RowWScaleF16,
+    QuantI8RowWQF16,
     /// W4A8 的 B 重排(S2):同输入契约、同输出字数,tile 几何不同
     CtRepackA8,
     /// 刀D 层间时间戳探针(链式拷贝 + clock64;标量槽 = idx/n)
@@ -466,6 +471,10 @@ impl SemanticKernel {
             SemanticKernel::SiluAndMulMerged => "mlp.silu_and_mul_merged",
             SemanticKernel::CtRepack => "load.ct_repack",
             SemanticKernel::CtRepackA8 => "load.ct_repack_a8",
+            SemanticKernel::QuantI8RowWScaleBf16 => "load.quant_i8_row_w_scale_bf16",
+            SemanticKernel::QuantI8RowWQBf16 => "load.quant_i8_row_w_q_bf16",
+            SemanticKernel::QuantI8RowWScaleF16 => "load.quant_i8_row_w_scale_f16",
+            SemanticKernel::QuantI8RowWQF16 => "load.quant_i8_row_w_q_f16",
             SemanticKernel::TsStamp => "ops.ts_stamp",
             SemanticKernel::CastF16Bf16 => "elems.cast_f16_bf16",
             SemanticKernel::Scale => "elems.scale",
