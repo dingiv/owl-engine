@@ -4,7 +4,28 @@
 
 use super::*;
 
+/// 跨批 swap 的一批：Out 已完成、In 待发（或反之）。
+struct SwapBatch {
+    plan: owl_store::SwapKvPlan,
+    /// A 的临时宿主内容（Out 的目标）。
+    out_table: owl_store::SlotTable,
+    /// B 的原宿主缓冲（In 的来源）。
+    in_table: owl_store::SlotTable,
+}
+
 impl Memory {
+    /// **KV 三层账摘要**（DEBUG 日志用；纯读，不搬内容）。
+    pub(super) fn kv_ledger_brief(&self) -> String {
+        let k = self.bank.kv_stats();
+        format!(
+            "free={} tree={} host={} disk={} evicted={}",
+            k.slots_free,
+            k.cached_blocks,
+            k.host_blocks,
+            self.bank.kv_disk_resident_count(),
+            k.evicted
+        )
+    }
     /// **过期锚点：状态账 durable 与布局可复用 Tail 取较深者**。
     ///
     /// 只看状态账会漏掉尚未进布局的 155k Tail（`Transient` 被过滤）；
@@ -27,6 +48,323 @@ impl Memory {
     /// （内容真丢），把设备页还给池，再让调用方重判。活跃/排队会话不参与。
     ///
     /// 返回 `true` = 确实淘汰了会话（调用方必须重新 `rel.check`）。
+    /// **宿主满时先把冷宿主 KV 溢写到磁盘，再给设备→宿主腾位。**
+    ///
+    /// 旧路径在 `plan_kv_offload_blocks` 的 `Exhausted` 兜底里直接
+    /// `host_relieve` → `drop_cached`：磁盘明明还有空间，却把冷 KV 真丢，
+    /// 下一轮只能重算（3×200k 现场 A/F 掉到 49%–53%）。
+    /// 本函数只做“候选 → 盘”的 engine I/O；store 仍只出候选账。
+    ///
+    /// 返回实际落盘块数；盘满/候选耗尽时返回已成功的数量，剩余仍由
+    /// `host_relieve` 的响亮兜底处理（不静默）。
+    pub(super) async fn spill_host_kv_for_offload(
+        &mut self,
+        ingress: &crate::running::Ingress,
+        need: usize,
+        protect: &[owl_store::ChainHash],
+    ) -> Result<usize> {
+        if !self.bank.disk_enabled() {
+            return Ok(0);
+        }
+        let free0 = self.bank.host_free_slots()?;
+        if free0 >= need {
+            return Ok(0);
+        }
+        let ledger0 = self.kv_ledger_brief();
+        let active_sessions = ingress.active_session_ids();
+
+        // 统一计划由 store 出（快照先、KV 后；engine 只执行 I/O）。
+        let plan = self.bank.plan_host_spill(need, protect)?;
+
+        // ① 先把“宿主里的冷快照”落到盘：一条快照 = ~147 个宿主槽。
+        let mut snap_spilled = 0usize;
+        for key in plan.snaps {
+            if self.bank.host_free_slots()? >= need {
+                break;
+            }
+            let (bank, host) = (&mut self.bank, &mut self.host);
+            match crate::mem::disk_runtime::spill_snap(bank, host.disk_mut(), key, &active_sessions)
+                .await
+            {
+                Ok(true) => snap_spilled += 1,
+                Ok(false) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if snap_spilled > 0 {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add(
+                    "store.host.snap_spill_before_drop",
+                    snap_spilled as u64,
+                    file!(),
+                    line!(),
+                );
+            });
+        }
+
+        // ② 再落 KV 宿主副本（store 已按保护面过滤；溢写不丢内容）。
+        let free1 = self.bank.host_free_slots()?;
+        let mut kv_spilled = 0usize;
+        if free1 < need {
+            for chain in plan.chains {
+                if self.bank.host_free_slots()? >= need {
+                    break;
+                }
+                let rel = &mut self.bank;
+                match crate::mem::disk_runtime::spill_kv(rel, chain, &active_sessions).await {
+                    Ok(true) => kv_spilled += 1,
+                    // 不在宿主 / 盘满腾不出：候选按冷序，后续同样无位，停止。
+                    Ok(false) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let spilled = snap_spilled + kv_spilled;
+        if spilled > 0 {
+            owl_shared::log_debug!(
+                "kv-move",
+                "host-spill-before-offload need={need} free0={free0} snap={snap_spilled} kv={kv_spilled} | {} -> {}",
+                ledger0,
+                self.kv_ledger_brief()
+            );
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add(
+                    "store.host.spill_before_drop",
+                    spilled as u64,
+                    file!(),
+                    line!(),
+                );
+            });
+            owl_shared::log_info!(
+                "store",
+                "宿主满:先落盘 {snap_spilled} 快照 + {kv_spilled} KV 块再下沉（需 {need} 槽，原空闲 {free0}）"
+            );
+        }
+        Ok(spilled)
+    }
+
+    /// **A 设备 ↔ B 宿主按批 swap**：不 drop B，也不整链搬 A。
+    ///
+    /// 经典临时区：每批取 B 的宿主块、额外临时宿主块装 A；
+    /// 先 D2H A→temp，再 H2D B→A 槽，最后 store 原子换绑。
+    /// 槽引用数保持 1；host 的 B 缓冲换给 A。
+    async fn swap_pending_host_prefix<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        ingress: &crate::running::Ingress,
+        out_candidates: &[owl_store::ChainHash],
+        protect: &[owl_store::ChainHash],
+        limit: Option<usize>,
+    ) -> Result<usize> {
+        const SWAP_BATCH_BLOCKS: usize = 16;
+        let target = limit.unwrap_or(usize::MAX);
+        let mut skip_out: std::collections::HashSet<owl_store::ChainHash> =
+            std::collections::HashSet::new();
+        let mut swapped = 0usize;
+
+        // 第一批只做 Out；随后 In(k) 与 Out(k+1) 并行。
+        let Some(mut prev) = self.prepare_swap_batch(
+            out_candidates,
+            protect,
+            &skip_out,
+            target.min(SWAP_BATCH_BLOCKS),
+        )?
+        else {
+            return Ok(0);
+        };
+        for (h, _) in &prev.plan.out {
+            skip_out.insert(*h);
+        }
+        self.run_swap_out(device, &mut prev).await?;
+        swapped += prev.plan.out.len();
+
+        loop {
+            if swapped >= target {
+                break;
+            }
+            let remaining = (target - swapped).min(SWAP_BATCH_BLOCKS);
+            let Some(mut next) =
+                self.prepare_swap_batch(out_candidates, protect, &skip_out, remaining)?
+            else {
+                break;
+            };
+            for (h, _) in &next.plan.out {
+                skip_out.insert(*h);
+            }
+            // In(prev) 与 Out(next) 在同一 rank 上并行；rank 间顺序执行。
+            self.run_swap_pair(device, &mut next, &mut prev).await?;
+            swapped += prev.plan.out.len();
+            Self::commit_swap_batch(&mut self.bank, prev)?;
+            self.sync_pool_account(ingress)?;
+            prev = next;
+        }
+
+        self.run_swap_in(device, &mut prev).await?;
+        swapped += prev.plan.out.len();
+        Self::commit_swap_batch(&mut self.bank, prev)?;
+        self.sync_pool_account(ingress)?;
+        if swapped > 0 {
+            owl_shared::log_info!(
+                "store",
+                "swap:{swapped} 块 A 设备↔host / B host↔设备（跨批流水每批 ≤16，槽引用保持 1）"
+            );
+        }
+        Ok(swapped)
+    }
+
+    fn prepare_swap_batch(
+        &mut self,
+        out_candidates: &[owl_store::ChainHash],
+        protect: &[owl_store::ChainHash],
+        skip_out: &std::collections::HashSet<owl_store::ChainHash>,
+        limit: usize,
+    ) -> Result<Option<SwapBatch>> {
+        let out: Vec<owl_store::ChainHash> = out_candidates
+            .iter()
+            .copied()
+            .filter(|h| {
+                !skip_out.contains(h)
+                    && matches!(self.bank.carrier_of(*h), Ok(owl_store::Carrier::Device(_)))
+            })
+            .collect();
+        let incoming: Vec<owl_store::ChainHash> = protect
+            .iter()
+            .copied()
+            .filter(|h| self.bank.host_contains(*h))
+            .collect();
+        let n = out.len().min(incoming.len()).min(limit);
+        if n == 0 {
+            return Ok(None);
+        }
+        let plan = self.bank.plan_swap_kv(&out[..n], &incoming[..n])?;
+        let n = plan.out.len();
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut b_bufs = Vec::with_capacity(n);
+        for (hash, _) in &plan.incoming {
+            match self.bank.host_take(*hash) {
+                Ok(buf) => b_bufs.push(buf),
+                Err(e) => {
+                    for (h, buf) in plan.incoming.iter().take(b_bufs.len()).zip(b_bufs) {
+                        if let Err(pe) = self.bank.host_put(h.0, buf) {
+                            owl_shared::log_error!("store", "swap 回滚 B 宿主失败: {pe}");
+                        }
+                    }
+                    return Err(ModelError::Msg(format!("swap 取 B 宿主块失败: {e}")));
+                }
+            }
+        }
+        let scratch: Vec<owl_store::HostBlock> = (0..n)
+            .map(|_| owl_store::HostBlock::zeroed(self.bank.slot_bytes()))
+            .collect();
+        Ok(Some(SwapBatch {
+            plan,
+            out_table: owl_store::SlotTable::new(scratch),
+            in_table: owl_store::SlotTable::new(b_bufs),
+        }))
+    }
+
+    async fn run_swap_out<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        batch: &mut SwapBatch,
+    ) -> Result<()> {
+        let table = std::mem::replace(&mut batch.out_table, owl_store::SlotTable::new(Vec::new()));
+        batch.out_table = device
+            .swap_all_ranks(
+                self.bank.world().max(1),
+                owl_iface::contract::SwapDir::Out,
+                &batch.plan.out_pieces,
+                table,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn run_swap_in<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        batch: &mut SwapBatch,
+    ) -> Result<()> {
+        let table = std::mem::replace(&mut batch.in_table, owl_store::SlotTable::new(Vec::new()));
+        batch.in_table = device
+            .swap_all_ranks(
+                self.bank.world().max(1),
+                owl_iface::contract::SwapDir::In,
+                &batch.plan.in_pieces,
+                table,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 同一 rank 上同时发 In(prev) / Out(next)，不同批的槽互不相交。
+    async fn run_swap_pair<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        next: &mut SwapBatch,
+        prev: &mut SwapBatch,
+    ) -> Result<()> {
+        let world = self.bank.world().max(1);
+        if !device.supports_swap_begin() {
+            // CPU/mock 面没有分离式 swap：回退顺序 Out 再 In，语义不变。
+            let out_table =
+                std::mem::replace(&mut next.out_table, owl_store::SlotTable::new(Vec::new()));
+            next.out_table = device
+                .swap_all_ranks(
+                    world,
+                    owl_iface::contract::SwapDir::Out,
+                    &next.plan.out_pieces,
+                    out_table,
+                )
+                .await?;
+            let in_table =
+                std::mem::replace(&mut prev.in_table, owl_store::SlotTable::new(Vec::new()));
+            prev.in_table = device
+                .swap_all_ranks(
+                    world,
+                    owl_iface::contract::SwapDir::In,
+                    &prev.plan.in_pieces,
+                    in_table,
+                )
+                .await?;
+            return Ok(());
+        }
+        let mut out_table =
+            std::mem::replace(&mut next.out_table, owl_store::SlotTable::new(Vec::new()));
+        let mut in_table =
+            std::mem::replace(&mut prev.in_table, owl_store::SlotTable::new(Vec::new()));
+        for rank in 0..world {
+            let wo = device.swap_rank_begin(
+                rank,
+                owl_iface::contract::SwapDir::Out,
+                &next.plan.out_pieces[rank],
+                out_table,
+            )?;
+            let wi = device.swap_rank_begin(
+                rank,
+                owl_iface::contract::SwapDir::In,
+                &prev.plan.in_pieces[rank],
+                in_table,
+            )?;
+            let (ro, ri) = tokio::join!(wo, wi);
+            out_table = owl_store::reclaim_slot_table(ro?)?;
+            in_table = owl_store::reclaim_slot_table(ri?)?;
+        }
+        next.out_table = out_table;
+        prev.in_table = in_table;
+        Ok(())
+    }
+
+    fn commit_swap_batch(bank: &mut owl_store::Store, batch: SwapBatch) -> Result<()> {
+        let incoming: Vec<owl_store::ChainHash> =
+            batch.plan.incoming.iter().map(|(h, _)| *h).collect();
+        bank.commit_swap_kv(&batch.plan.out, &incoming, batch.out_table, batch.in_table)?;
+        Ok(())
+    }
+
     /// **idle 会话整链前缀下沉宿主**（ABA 242K 的 B 准入前置）。
     ///
     /// 与 `evict_cold_sessions` 的区别：这里**不丢内容**，只把
@@ -38,19 +376,68 @@ impl Memory {
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
         session_id: u64,
+        max_blocks: Option<usize>,
+        protect: &[owl_store::ChainHash],
     ) -> Result<usize> {
+        let ledger0 = self.kv_ledger_brief();
         let hashes: Vec<owl_store::ChainHash> = match self.bank.session_opt(session_id) {
             Some(s) if !s.block_hashes.is_empty() => s.block_hashes.clone(),
             _ => return Ok(0),
         };
-        let plan = self.bank.plan_kv_offload_blocks(&hashes).map_err(|e| {
-            ModelError::Msg(format!(
-                "idle offload 计划失败(session {session_id:#x}): {e}"
-            ))
-        })?;
+        if max_blocks.is_some() {
+            // 配对律：先卸快照侧，再卸 KV 尾；只卸 KV 会让尾快照成孤儿。
+            self.offload_session_snaps(device, session_id).await?;
+        }
+        // **从链尾精确卸载**：调用方只要 `max_blocks` 就只搬尾部这么多；
+        // None = 整链（旧入口）。前缀/头部保留，下一次仍可从根连续复用。
+        let hashes = match max_blocks {
+            Some(n) if n < hashes.len() => {
+                let tail = *hashes.last().expect("hashes 非空");
+                let mut tail_blocks = self.bank.tail_device_blocks(tail, n);
+                tail_blocks.reverse();
+                if tail_blocks.is_empty() {
+                    return Ok(0);
+                }
+                tail_blocks
+            }
+            _ => hashes,
+        };
+        // 宿主满时先落盘，别让 plan 的 Exhausted 兜底把冷 KV 直接 drop。
+        let _ = self
+            .spill_host_kv_for_offload(ingress, hashes.len(), &hashes)
+            .await?;
+        let plan = match self.bank.plan_kv_offload_blocks_scoped(&hashes, protect) {
+            Ok(p) => p,
+            Err(owl_store::StoreError::Exhausted(why)) => {
+                // **swap 语义**：宿主只剩请求 B 的前缀时，不能 drop B。
+                // A 设备 ↔ B 宿主按批换绑；engine 用临时宿主块破环。
+                let n = self
+                    .swap_pending_host_prefix(device, ingress, &hashes, protect, max_blocks)
+                    .await?;
+                if n > 0 {
+                    self.sync_pool_account(ingress)?;
+                    owl_shared::log_warn!(
+                        "store",
+                        "idle offload 改为 swap:session={session_id:#x} 换出 {} 块 / 换入请求前缀 {} 块（{why}）",
+                        n,
+                        n
+                    );
+                    return Ok(n);
+                }
+                return Err(ModelError::Msg(format!(
+                    "idle offload 计划失败(session {session_id:#x}): {why}"
+                )));
+            }
+            Err(e) => {
+                return Err(ModelError::Msg(format!(
+                    "idle offload 计划失败(session {session_id:#x}): {e}"
+                )));
+            }
+        };
         if plan.blocks.is_empty() {
             return Ok(0);
         }
+        let plan_blocks = plan.blocks.len();
         let (blocks, pieces, table) = (plan.blocks, plan.pieces, plan.table);
         let table = match device
             .swap_all_ranks(
@@ -63,17 +450,44 @@ impl Memory {
         {
             Ok(t) => t,
             Err(e) => {
-                self.bank.abort_offload(&blocks);
+                if let Err(ae) = self.bank.abort_offload(&blocks) {
+                    owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
+                }
                 return Err(e);
             }
         };
         let n = self.bank.commit_offload(&blocks, table)?;
         self.sync_pool_account(ingress)?;
+        // 下沉后对账：树上 slot=None 的条目必须真有 Host 或 Disk 内容。
+        // 清理幽灵，避免下一次召回才炸在 `回灌前置`。
+        let ghosts = self.bank.reconcile_host_presence()?;
+        if ghosts > 0 {
+            owl_shared::log_warn!(
+                "store",
+                "idle offload 后对账:摘掉 {ghosts} 个无 Host/Disk 内容的树幽灵"
+            );
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add(
+                    "store.ledger.ghost_dropped",
+                    ghosts as u64,
+                    file!(),
+                    line!(),
+                );
+            });
+        }
         owl_shared::log_info!(
             "store",
             "idle offload:session={session_id:#x} 搬 {} 块到宿主 / 腾 {} 页（保留 block_hashes + 快照）",
             n,
             self.bank.slots_free()
+        );
+        owl_shared::log_debug!(
+            "kv-move",
+            "idle-offload session={session_id:#x} plan_blocks={} committed={} | {} -> {}",
+            plan_blocks,
+            n,
+            ledger0,
+            self.kv_ledger_brief()
         );
         Ok(n)
     }
@@ -139,32 +553,22 @@ impl Memory {
         }
     }
 
-    /// **配对卸载**：先把该会话的 GDN 快照全部搬到 Host，再把 KV 前缀搬到
-    /// Host；两边都成功才算“过期前置卸载”完成。
+    /// **快照侧配对卸载**：GPU → Host；Host/Disk 视为已卸载。
     ///
-    /// 调用者只能在 `Ok(n>0)` 后跳过 drop；任何 Err（Transient 快照不可
-    /// 下沉、宿主满、swap 失败）都表示**不能只卸一边**，回退为“KV+快照
-    /// 一起 drop”。这正是 2026-12-01 用户裁决的配对律。
-    async fn offload_session_assets<D: owl_iface::contract::DeviceClient>(
+    /// `Transient` 按定义丢弃（生成段边界，不可下沉）；Durable 失败则上抛，
+    /// 由调用方回退为成对 drop，绝不只卸 KV 一边。
+    async fn offload_session_snaps<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
         session_id: u64,
-    ) -> Result<usize> {
-        // 1) 快照侧：GPU → Host；已在 Host/Disk 的视为已卸载。
+    ) -> Result<()> {
         let keys = self.bank.session_snap_keys(session_id);
         for key in keys {
             match self.bank.state_locate(key) {
                 Some(owl_store::Tier::Gpu) => {
-                    // **Transient 快照不可下沉是定义，不是失败**：它是生成段
-                    // 边界，链一推进就被取代。空闲整理若因此保留整条 KV 尾，
-                    // 单请求准入会被自己的旧链卡死并误报 no_memory
-                    // （2026-12-01 3080 现场：106k 会话 idle 卸载反复失败）。
-                    // 这里显式丢掉 Transient（它本来就没有复用价值），再继续
-                    // 卸 KV 前缀；Durable 快照仍按配对律必须成功。
                     if self.bank.snap_durability(key) == Some(owl_store::SnapDurability::Transient)
                     {
-                        self.drop_snap_asset_for_admit(device, key)?;
+                        self.release_snap_for_session(device, session_id, key)?;
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("store.snap.transient_idle_drop", 1, file!(), line!());
                         });
@@ -193,8 +597,24 @@ impl Memory {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// **配对卸载**：先把该会话的 GDN 快照全部搬到 Host，再把 KV 前缀搬到
+    /// Host；两边都成功才算“过期前置卸载”完成。
+    ///
+    /// 调用者只能在 `Ok(n>0)` 后跳过 drop；任何 Err（Transient 快照不可
+    /// 下沉、宿主满、swap 失败）都表示**不能只卸一边**，回退为“KV+快照
+    /// 一起 drop”。这正是 2026-12-01 用户裁决的配对律。
+    async fn offload_session_assets<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        ingress: &crate::running::Ingress,
+        session_id: u64,
+    ) -> Result<usize> {
+        self.offload_session_snaps(device, session_id).await?;
         // 2) KV 侧：整条会话前缀 → Host；保留 block_hashes 以便召回。
-        self.offload_idle_session_prefix(device, ingress, session_id)
+        self.offload_idle_session_prefix(device, ingress, session_id, None, &[])
             .await
             .map_err(|e| {
                 ModelError::Msg(format!(
@@ -267,7 +687,7 @@ impl Memory {
                 // 因“已经不在账”把整个 KV 尾回收卡死。
                 continue;
             }
-            self.drop_snap_asset_for_admit(device, key)?;
+            self.release_snap_for_session(device, session_id, key)?;
         }
         Ok(())
     }
@@ -287,7 +707,7 @@ impl Memory {
             if self.bank.state_locate(key).is_none() {
                 continue;
             }
-            self.drop_snap_asset_for_admit(device, key)?;
+            self.release_snap_for_session(device, session_id, key)?;
         }
         Ok(())
     }
@@ -319,12 +739,12 @@ impl Memory {
         hk: &mut crate::housekeeping::Housekeeping,
         device: &crate::running::DeviceSet<D>,
         boot: &crate::running::BootCtx,
-    ) -> Option<(usize, usize, usize)> {
+    ) -> owl_store::StoreResult<Option<(usize, usize, usize)>> {
         if !hk.note_idle_pump() {
-            return None;
+            return Ok(None);
         }
         let p = owl_store::PressurePolicy::new();
-        let signals = self.pressure_signals(device, boot);
+        let signals = self.pressure_signals(device, boot)?;
         let slots = p.idle_pool_slots(signals.pool_total_pages, signals.pool_free_pages);
         let (mut host_kv, mut host_snap) = p.host_targets(&signals);
         if host_kv > 0 || host_snap > 0 {
@@ -335,7 +755,7 @@ impl Memory {
                 host_snap = 0;
             }
         }
-        (slots > 0 || host_kv > 0 || host_snap > 0).then_some((slots, host_kv, host_snap))
+        Ok((slots > 0 || host_kv > 0 || host_snap > 0).then_some((slots, host_kv, host_snap)))
     }
 
     /// **保留快照锚点，只回收锚点之后的 KV 尾巴/分支**（T4）。
@@ -439,6 +859,33 @@ impl Memory {
         {
             return Ok(false);
         }
+        // **本次 queued prompt 真正命中的会话前缀必须在保护面**（2026-12-03）。
+        // 旧路径只按“叫 ZeroReuse”就清当前会话；但准入算不出/低估 cached 时，
+        // 会把明明可复用的 49k 前缀当成零复用整链丢掉。这里按 token 公共
+        // 前缀复核：≥ 一页就拒绝 zero-reuse，让上层走其它淘汰/排队路径。
+        let page = device.dev.pool.geom.page.max(1);
+        if let Some(t) = ingress
+            .turns
+            .queue
+            .iter()
+            .find(|t| t.session_id == session_id)
+        {
+            if let Some(s) = self.bank.session_opt(session_id) {
+                let common = s
+                    .tokens
+                    .iter()
+                    .zip(t.prompt_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common >= page {
+                    owl_shared::log_warn!(
+                        "store",
+                        "拒绝 zero-reuse:session={session_id:#x} 与新 prompt 公共前缀 {common} tok ≥ 一页({page})"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
         // 零复用只是“对本次 prompt 不复用”，不代表资产该丢；先尝试配对
         // 下沉。成功则两边都留在 Host，失败才进入成对清理。
         match self
@@ -457,7 +904,7 @@ impl Memory {
         // KV 要清 ⇒ 该会话的 GDN 快照也一起清（配对律：快照单独留下没有 KV
         // 可组合 = 不可复用垃圾）。
         for key in self.bank.session_snap_keys(session_id) {
-            self.drop_snap_asset_for_admit(device, key)?;
+            self.release_snap_for_session(device, session_id, key)?;
         }
         let free_before = self.bank.slots_free();
         // **保留会话账本身**：只清旧历史/链游标（start 仍按同一 session id
@@ -686,6 +1133,53 @@ impl Memory {
     ///
     /// 现在目标 = `max(floor_pages, reserved_slots)`，即本次 turn 真正要
     /// 预留的总页数；仍取绝对空闲页（不是 free + need，避免把池整空）。
+    /// **按精确缺口从 idle 会话尾部卸载 KV**（2026-12-03）。
+    ///
+    /// 只搬 `want_free - free` 这么多尾部块；不整会话 close、不整链 prune。
+    /// 调用方负责后续 `sync_pool_account`。返回实际搬运块数。
+    pub(crate) async fn offload_idle_tails_until<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        ingress: &crate::running::Ingress,
+        want_free: usize,
+        protect_session: u64,
+    ) -> Result<usize> {
+        let mut busy: std::collections::HashSet<u64> = ingress
+            .turns
+            .active
+            .iter()
+            .map(|a| a.session_id)
+            .chain(ingress.queued_session_ids())
+            .collect();
+        if protect_session != 0 {
+            busy.insert(protect_session);
+        }
+        // 请求自己的 host/disk 前缀是待回灌资产：victim 下沉时让位
+        // 只能动它之外的块。
+        let protect_chains = self
+            .bank
+            .session_opt(protect_session)
+            .map(|s| s.block_hashes.clone())
+            .unwrap_or_default();
+        let mut moved = 0usize;
+        loop {
+            let free = self.bank.slots_free();
+            if free >= want_free {
+                break;
+            }
+            let short = want_free.saturating_sub(free);
+            let Some(victim) = self.bank.lru_victim_excluding(&busy) else {
+                break;
+            };
+            busy.insert(victim);
+            let n = self
+                .offload_idle_session_prefix(device, ingress, victim, Some(short), &protect_chains)
+                .await?;
+            moved += n;
+        }
+        Ok(moved)
+    }
+
     pub(crate) async fn evict_cold_sessions_for_admission<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
@@ -723,9 +1217,28 @@ impl Memory {
             if protect_session != 0 {
                 busy.insert(protect_session);
             }
-            if let Some(victim) = self.bank.lru_victim_excluding(&busy) {
+            let protect_chains = self
+                .bank
+                .session_opt(protect_session)
+                .map(|s| s.block_hashes.clone())
+                .unwrap_or_default();
+            loop {
+                let short = want_free.saturating_sub(self.bank.slots_free());
+                if short == 0 {
+                    return Ok(false);
+                }
+                let Some(victim) = self.bank.lru_victim_excluding(&busy) else {
+                    break;
+                };
+                busy.insert(victim);
                 match self
-                    .offload_idle_session_prefix(device, ingress, victim)
+                    .offload_idle_session_prefix(
+                        device,
+                        ingress,
+                        victim,
+                        Some(short),
+                        &protect_chains,
+                    )
                     .await
                 {
                     Ok(n) if n > 0 => {
@@ -733,7 +1246,7 @@ impl Memory {
                         if self.bank.slots_free() >= want_free {
                             owl_shared::log_warn!(
                                 "store",
-                                "准入兜底:idle 前缀下沉 session={victim:#x} 腾 {} 页（free {free}→{}）",
+                                "准入兜底:idle 尾段下沉 session={victim:#x} 搬 {} 页（free {free}→{}）",
                                 n,
                                 self.bank.slots_free()
                             );
@@ -744,7 +1257,7 @@ impl Memory {
                     Err(e) => {
                         owl_shared::log_warn!(
                             "store",
-                            "idle offload 失败(session={victim:#x},继续淘汰臂): {e}"
+                            "idle 尾段下沉失败(session={victim:#x},继续): {e}"
                         );
                     }
                 }
@@ -822,6 +1335,27 @@ impl Memory {
                         "压力缓解:配对卸载失败(session={victim:#x})，回退锚点/Tail drop: {e}"
                     );
                 }
+            }
+            // **已经在 Host/Disk 的整条前缀不是“可 drop 的缓存”**。
+            // `offload_idle_session_prefix` 对全在宿主/盘的会话返回 0；
+            // 旧路径把 0 当失败，继续走 `expire_session`，把树里的 234 块
+            // 整段清掉（B2 回灌现场）。这里先看会话是否还有设备块：
+            // 没有 ⇒ 跳过该 victim，保留内容，换下一个。
+            let has_device = self
+                .bank
+                .session_opt(victim)
+                .map(|s| {
+                    s.block_hashes.iter().any(|h| {
+                        matches!(self.bank.carrier_of(*h), Ok(owl_store::Carrier::Device(_)))
+                    })
+                })
+                .unwrap_or(false);
+            if !has_device {
+                owl_shared::log_debug!(
+                    "kv-move",
+                    "evict-cold skip session={victim:#x}: 无设备块（前缀已在 Host/Disk）"
+                );
+                continue;
             }
             // **有持久快照的 idle 会话**：只回收到锚点，保留 [0, at) +
             // 锚点快照；锚点之后的多叶分支交给 `prune_session_to_depth`。

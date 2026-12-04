@@ -242,7 +242,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
         "应走判决腾位;同步驱逐 canary 必须为 0"
     );
     assert_eq!(
-        running.memory.store_report().active_turns,
+        running.memory.store_report().expect("报告").active_turns,
         0,
         "turn 终了应还保留额"
     );
@@ -255,15 +255,21 @@ async fn admission_issues_and_releases_grant() {
         return;
     }
     let mut running = boot().await;
-    assert_eq!(running.memory.store_report().in_flight_turns, 0);
-    assert_eq!(running.memory.store_report().reserved_slots, 0);
+    assert_eq!(
+        running.memory.store_report().expect("报告").in_flight_turns,
+        0
+    );
+    assert_eq!(
+        running.memory.store_report().expect("报告").reserved_slots,
+        0
+    );
 
     let (_sid, tid) = running
         .submit_session_opts(None, num_prompt(0, WORDS), 32, Default::default())
         .expect("submit");
     // 一次 pump = schedule（含准入 Grant）+ 首个执行段；turn 尚未终了。
     let _ = running.pump().await.expect("pump");
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     eprintln!(
         "[gate] 准入后: in_flight={} reserved_slots={} reserved_bytes={}",
         rep.in_flight_turns, rep.reserved_slots, rep.reserved_bytes
@@ -279,7 +285,7 @@ async fn admission_issues_and_releases_grant() {
             _ => {}
         }
     }
-    let rep2 = running.memory.store_report();
+    let rep2 = running.memory.store_report().expect("报告");
     assert_eq!(rep2.in_flight_turns, 0, "turn 终了 Grant 必须归还");
     assert_eq!(rep2.reserved_slots, 0, "turn 终了预留槽必须归零");
 }
@@ -316,7 +322,7 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
         );
     }
     let leg = running.memory.leg_stats();
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     eprintln!(
         "[gate] 十会话后: 设备 {}B / 可动 {}B · 保留 {}B · 会话持有 {}B · 缓存 {}B",
         leg.gpu_bytes,
@@ -362,12 +368,16 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
         "应走判决腾位;同步驱逐 canary 必须为 0"
     );
     assert_eq!(
-        running.memory.store_report().session_held_bytes,
+        running
+            .memory
+            .store_report()
+            .expect("报告")
+            .session_held_bytes,
         0,
         "idle 会话不得形成不可动面"
     );
     assert_eq!(
-        running.memory.store_report().active_turns,
+        running.memory.store_report().expect("报告").active_turns,
         0,
         "turn 终了应还保留额"
     );
@@ -446,7 +456,12 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
         return;
     }
     let mut running = boot_rows(2, owl_store::QueuePolicy::Reject).await;
-    let rows_total = running.memory.store_report().state.rows_total;
+    let rows_total = running
+        .memory
+        .store_report()
+        .expect("报告")
+        .state
+        .rows_total;
     assert_eq!(rows_total, 2, "本档行池 = 2");
 
     for (k, sid) in (1u64..=6).enumerate() {
@@ -456,7 +471,7 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
             matches!(ev, TurnEvent::Completed { .. }),
             "会话 {sid} 应完成:{ev:?}"
         );
-        let st = running.memory.store_report().state;
+        let st = running.memory.store_report().expect("报告").state;
         assert_eq!(st.rows_free, rows_total, "turn 止应把行还回(会话 {sid} 后)");
         eprintln!(
             "[gate] 会话 {sid}:行 {}/{} 空闲 · 快照 设备 {:?} / 宿主 {:?}",
@@ -464,7 +479,7 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
         );
     }
     // 六个会话的**状态**留在快照账里(不是留在行里)
-    let st = running.memory.store_report().state;
+    let st = running.memory.store_report().expect("报告").state;
     assert!(
         st.snap_gpu.0 + st.snap_host.0 > 0,
         "idle 会话的状态应走快照账(行已归还)"

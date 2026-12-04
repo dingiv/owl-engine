@@ -338,6 +338,15 @@ impl Memory {
         if !self.bank.disk_enabled() {
             return Ok(());
         }
+        let ledger0 = self.kv_ledger_brief();
+        owl_shared::log_debug!(
+            "kv-move",
+            "shutdown-flush begin sessions={} disk_kv={} disk_snap={} | {}",
+            self.bank.sessions_iter().count(),
+            self.bank.disk_used_bytes(),
+            self.bank.snap_disk_used_bytes(),
+            ledger0
+        );
         let page = device.dev.pool.geom.page.max(1);
         // 先快照出 (id, tokens, tags, last_use)，避免跨 await 持会话借用。
         // **活跃 turn 的 prompt 前缀不在 `sessions.tokens` 里**（tokens 要
@@ -589,6 +598,15 @@ impl Memory {
                             st.dev_blocks,
                             st.host_blocks
                         );
+                        owl_shared::log_debug!(
+                            "kv-move",
+                            "shutdown-flush session={sid:#x} blocks={} dev={} host={} disk_kv={} disk_snap={}",
+                            st.blocks(),
+                            st.dev_blocks,
+                            st.host_blocks,
+                            self.bank.disk_used_bytes(),
+                            self.bank.snap_disk_used_bytes()
+                        );
                     }
                 }
                 Err(e) => {
@@ -611,6 +629,17 @@ impl Memory {
             total_blocks,
             total_bytes >> 20,
             t0.elapsed()
+        );
+        owl_shared::log_debug!(
+            "kv-move",
+            "shutdown-flush end sessions={} blocks={} bytes={} disk_kv={} disk_snap={} | {} -> {}",
+            n,
+            total_blocks,
+            total_bytes,
+            self.bank.disk_used_bytes(),
+            self.bank.snap_disk_used_bytes(),
+            ledger0,
+            self.kv_ledger_brief()
         );
         match first_err {
             Some(e) => Err(e),

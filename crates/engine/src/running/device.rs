@@ -428,6 +428,41 @@ impl<D: DeviceClient> DeviceSet<D> {
         }
         Ok(table)
     }
+    /// 所有 rank 是否都支持分离式 swap（CPU/mock 面回退串行）。
+    pub(crate) fn supports_swap_begin(&self) -> bool {
+        self.dev.graphs.session.face_ref().supports_swap_begin()
+            && self
+                .peer
+                .as_ref()
+                .is_none_or(|p| p.graphs.session.face_ref().supports_swap_begin())
+    }
+
+    /// **按 rank 发一条分离式 swap**（跨批流水用；表所有权随命令进出）。
+    pub(crate) fn swap_rank_begin(
+        &mut self,
+        rank: usize,
+        dir: owl_iface::contract::SwapDir,
+        pieces: &[owl_iface::contract::SwapPiece],
+        table: owl_store::SlotTable,
+    ) -> Result<owl_iface::contract::SwapWaiter> {
+        let face = match rank {
+            0 => self.dev.graphs.session.face_mut(),
+            _ => match self.peer.as_mut() {
+                Some(pr) => pr.graphs.session.face_mut(),
+                None => {
+                    return Err(owl_iface::contract::ModelError::EngineInvariant {
+                        what: format!("宿主腿 swap_begin({dir:?}): rank{rank} 但 peer 束缺席"),
+                    });
+                }
+            },
+        };
+        face.swap_begin(dir, pieces, Box::new(table)).map_err(|e| {
+            owl_iface::contract::ModelError::Msg(format!(
+                "宿主腿 swap_begin({dir:?}) rank{rank}: {e}"
+            ))
+        })
+    }
+
     /// **发一条分离式 stage-out**(2026-10-27;调用前必须 `can_defer_out`)。
     pub(crate) fn swap_out_begin(
         &mut self,

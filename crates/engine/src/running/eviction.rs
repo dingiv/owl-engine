@@ -47,7 +47,7 @@ impl<D: DeviceClient> Engine<D> {
                 trim_bytes as f64 / 1048576.0
             );
         }
-        let signals = self.memory.pressure_signals(&self.device, &self.boot);
+        let signals = self.memory.pressure_signals(&self.device, &self.boot)?;
         if signals.driver_below_reserve() {
             owl_shared::log_warn!(
                 "store",
