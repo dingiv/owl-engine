@@ -144,7 +144,7 @@ impl SnapshotStore {
 
     /// 快照重键（设备只动账；宿主连内容；盘不由本方法做）。
     pub fn rekey_snap(&mut self, old: SnapKey, new: SnapKey) -> bool {
-        if self.state.locate(new).is_some() {
+        if self.state.locate(new).is_some() || self.state.snap_is_shared(old) {
             return false;
         }
         let r = match self.state.locate(old) {
@@ -190,6 +190,31 @@ impl SnapshotStore {
         self.state.reclassify_snap(key, role)
     }
 
+    /// **中断锚点升级**（Transient → Durable；G7 唯一入口）。
+    pub fn promote_snap_durable(&mut self, key: SnapKey, role: crate::state::SnapRole) -> bool {
+        self.state.promote_snap_durable(key, role)
+    }
+
+    /// 重分类并登记会话 holder（A1）。
+    pub fn reclassify_snap_for_session(
+        &mut self,
+        session: u64,
+        key: SnapKey,
+        role: crate::state::SnapRole,
+    ) -> bool {
+        self.state.reclassify_snap_for_session(session, key, role)
+    }
+
+    /// 快照 holder 数（A1 安全门）。
+    pub fn snap_holder_count(&self, key: SnapKey) -> Option<usize> {
+        self.state.snap_holder_count(key)
+    }
+
+    /// 除指定 holder 外是否还有别的引用。
+    pub fn snap_has_other_holders(&self, key: SnapKey, holder: crate::state::SnapHolder) -> bool {
+        self.state.snap_has_other_holders(key, holder)
+    }
+
     /// 会话关闭：释放快照归属。
     pub fn detach_session_snaps(&mut self, session: u64) -> usize {
         self.state.detach_session(session)
@@ -216,17 +241,15 @@ impl SnapshotStore {
     }
 
     /// 宿主还能装几条快照。
-    pub fn snap_host_free_slots(&self) -> usize {
+    pub fn snap_host_free_slots(&self) -> StoreResult<usize> {
         self.host.free_slots()
     }
 
-    /// 宿主预热的空转块数。
-    pub fn snap_host_free_buffers(&self) -> usize {
-        self.host.free_buffers()
+    /// 状态腿**空转缓冲字节**（已占预算、可立即复用；与 KV 腿
+    /// `host_free_bytes` 对称，计划面算可用量时必须加回来）。
+    pub fn snap_host_free_bytes(&self) -> usize {
+        self.host.free_bytes()
     }
 
-    /// 预热宿主快照块。
-    pub fn prewarm_snap_host(&mut self, target: usize) -> StoreResult<usize> {
-        self.host.prewarm(target)
-    }
+
 }

@@ -4,6 +4,15 @@
 
 use super::*;
 
+/// 载体 → 层（设备槽 = GPU，宿主 = Host，盘 = Disk）。
+fn tier_of_carrier(c: Carrier) -> Tier {
+    match c {
+        Carrier::Device(_) => Tier::Gpu,
+        Carrier::Host => Tier::Host,
+        Carrier::Disk => Tier::Disk,
+    }
+}
+
 impl Rel {
     // ---------------------------------------------------------------------
     // KV 腿语义面（store 内部字段私有；engine 只调这些方法）
@@ -12,6 +21,11 @@ impl Rel {
     /// 注册 target 腿的设备布局（boot 一次）。
     pub fn attach_pool(&mut self, layout: PoolLayout) -> StoreResult<u64> {
         self.leg.attach_pool(layout)
+    }
+
+    /// 单块 token 数（页宽）。
+    pub fn block_tokens(&self) -> usize {
+        self.leg.block_tokens()
     }
 
     /// 单槽字节（目标腿几何）。
@@ -89,8 +103,8 @@ impl Rel {
         self.leg.host_enabled()
     }
 
-    /// 宿主层空闲块数。
-    pub fn host_free_slots(&self) -> usize {
+    /// 宿主层空闲块数（共享预算锁中毒 ⇒ `Invariant`，F7）。
+    pub fn host_free_slots(&self) -> StoreResult<usize> {
         self.leg.host_free_slots()
     }
 
@@ -104,11 +118,19 @@ impl Rel {
         self.leg.host_budget_bytes()
     }
 
+    /// **宿主满时可先溢写到磁盘的块**（只出账；I/O 由 engine 的 `spill_kv` 执行）。
+    ///
+    /// 保护集内的块不会出现在候选里；返回顺序 = 最冷链尾向内。
+    pub fn host_spill_candidates(&self, protect: &[ChainHash], limit: usize) -> Vec<ChainHash> {
+        self.leg.host_spill_candidates(protect, limit)
+    }
+
     /// **共享宿主池对 KV 的可用字节**（含本腿空转缓冲；快照占用已扣除）。
-    pub fn host_available_bytes(&self) -> usize {
-        self.leg
-            .host_free_slots()
-            .saturating_mul(self.leg.host_slot_bytes())
+    pub fn host_available_bytes(&self) -> StoreResult<usize> {
+        Ok(self
+            .leg
+            .host_free_slots()?
+            .saturating_mul(self.leg.host_slot_bytes()))
     }
 
     /// 整链块身份（根 → tail）。
@@ -137,9 +159,77 @@ impl Rel {
         Ok(c)
     }
 
-    /// 链所属会话（0 = 无主）。
+    /// **规划 A 设备 ↔ B 宿主 swap**（只读；engine 执行 I/O）。
+    ///
+    /// 取 `min(out.len(), incoming.len())` 对；A 必须是 cache 独占设备块，
+    /// B 必须在宿主。目标槽 = A 的原槽，槽引用数全程保持 1。
+    pub fn plan_swap_kv(
+        &self,
+        out: &[ChainHash],
+        incoming: &[ChainHash],
+    ) -> StoreResult<crate::rel::SwapKvPlan> {
+        let n = out.len().min(incoming.len());
+        let mut plan = crate::rel::SwapKvPlan::default();
+        if n == 0 {
+            return Ok(plan);
+        }
+        for h in out.iter().take(n) {
+            let Carrier::Device(slot) = self.carrier_of(*h)? else {
+                return Err(StoreError::Busy(format!("swap 换出块 {h:?} 不在设备层")));
+            };
+            if self.leg.slot_refs(slot) != 1 {
+                return Err(StoreError::Busy(format!(
+                    "swap 换出块 {h:?}(槽 {slot})仍被 {} 个持有者引用",
+                    self.leg.slot_refs(slot)
+                )));
+            }
+            plan.out.push((*h, slot));
+        }
+        for (h, (_, slot)) in incoming.iter().take(n).zip(plan.out.iter()) {
+            if matches!(self.carrier_of(*h), Ok(Carrier::Device(_))) {
+                return Err(StoreError::Busy(format!("swap 换入块 {h:?} 仍有设备绑定")));
+            }
+            if !self.leg.host_contains(*h) {
+                return Err(StoreError::Busy(format!("swap 换入块 {h:?} 不在宿主层")));
+            }
+            plan.incoming.push((*h, *slot));
+        }
+        plan.out_pieces = (0..self.leg.planes())
+            .map(|p| crate::leg::out_pieces(&self.leg, &plan.out, p))
+            .collect::<StoreResult<Vec<_>>>()?;
+        plan.in_pieces = (0..self.leg.planes())
+            .map(|p| crate::leg::in_pieces(&self.leg, &plan.incoming, 0, p))
+            .collect::<StoreResult<Vec<_>>>()?;
+        Ok(plan)
+    }
+
+    /// **提交 swap**：A 落宿主、B 绑 A 的槽；槽引用数不增不减。
+    pub fn commit_swap_kv(
+        &mut self,
+        out: &[(ChainHash, u32)],
+        incoming: &[ChainHash],
+        out_host: crate::host::SlotTable,
+        in_host: crate::host::SlotTable,
+    ) -> StoreResult<()> {
+        self.leg.commit_swap(out, incoming, out_host, in_host)
+    }
+
+    /// 链所属会话（0 = 无主；仅诊断）。
     pub fn session_of(&self, chain: ChainHash) -> u64 {
         self.leg.session_of(chain)
+    }
+
+    /// **链上分叉节点的边界偏移**（token offset，页对齐）。
+    pub fn fork_boundaries(&self, tail: ChainHash, page: usize) -> Vec<usize> {
+        self.leg.fork_boundaries(tail, page)
+    }
+
+    /// **快照布局**（纯函数；规则与容量由调用方从账本取好后喂入）。
+    pub fn plan_snap_layout(
+        &self,
+        input: &crate::snap_plan::SnapPlanInput<'_>,
+    ) -> crate::snap_plan::SnapPlan {
+        crate::snap_plan::plan(&self.snap_plan, input)
     }
 
     /// 链深度（块数）。
@@ -229,9 +319,9 @@ impl Rel {
         crate::leg::commit_onload(&mut self.leg, chains, slots, table)
     }
 
-    /// 回灌回滚（搬运失败后）。
-    pub fn abort_onload(&mut self, chains: &[ChainHash], slots: &[u32]) {
-        crate::leg::abort_onload(&mut self.leg, chains, slots);
+    /// 回灌回滚（搬运失败后）。不短路；返回第一处错误。
+    pub fn abort_onload(&mut self, chains: &[ChainHash], slots: &[u32]) -> StoreResult<()> {
+        crate::leg::abort_onload(&mut self.leg, chains, slots)
     }
 
     /// 制定只读拷贝计划（设备 → 宿主；纯 host，零 I/O）。
@@ -253,21 +343,17 @@ impl Rel {
         crate::leg::commit_offload(&mut self.leg, blocks, table)
     }
 
-    /// 换出回滚（搬运失败后）。
-    pub fn abort_offload(&mut self, blocks: &[(ChainHash, u32)]) {
-        crate::leg::abort_offload(&mut self.leg, blocks);
+    /// 换出回滚（搬运失败后）。不短路；返回第一处错误。
+    pub fn abort_offload(&mut self, blocks: &[(ChainHash, u32)]) -> StoreResult<()> {
+        crate::leg::abort_offload(&mut self.leg, blocks)
     }
 
     /// **命中查询**(按身份;纯 host、零副作用 —— 律⑥)。
     ///
     /// 与 [`Self::match_prefix`] 二选一使用(两条查询路径各自记一次命中账;
     /// 同一次查询不要两条都调,否则计数双算)。
-    pub fn probe(&mut self, id: PrefixId) -> RecallHit {
-        let kv_tier = self.carrier_of(id.chain).ok().map(|c| match c {
-            Carrier::Device(_) => Tier::Gpu,
-            Carrier::Host => Tier::Host,
-            Carrier::Disk => Tier::Disk,
-        });
+    pub fn probe(&mut self, id: PrefixId) -> StoreResult<RecallHit> {
+        let kv_tier = self.kv_tier_of(id.chain)?;
         let snap_tier = self.snapshot.state.locate(id.snap_key());
         let hit = RecallHit {
             kv_tier,
@@ -276,7 +362,17 @@ impl Rel {
         };
         self.leg.note_probe(hit.kv_tier.is_some());
         self.snapshot.state.note_probe(hit.snap_tier.is_some());
-        hit
+        Ok(hit)
+    }
+
+    /// 块在 KV 腿的层（F8）：`Unknown`（不在账里）= `None`，这是查询的合法答案；
+    /// 其余错误（账失衡等）**上抛**，不许被 `.ok()` 映成“不在”。
+    fn kv_tier_of(&self, chain: ChainHash) -> StoreResult<Option<Tier>> {
+        match self.carrier_of(chain) {
+            Ok(c) => Ok(Some(tier_of_carrier(c))),
+            Err(StoreError::Unknown(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// **前缀复用面**（单源；engine 的 submit / step_need / scheduler 共用）。
@@ -385,11 +481,10 @@ impl Rel {
     ) -> StoreResult<(ChainHit, RecallHit)> {
         let m = self.leg.match_prefix_tagged(tokens, tags)?;
         let tail = m.hashes.last().copied();
-        let kv_tier = tail.and_then(|t| self.carrier_of(t).ok()).map(|c| match c {
-            Carrier::Device(_) => Tier::Gpu,
-            Carrier::Host => Tier::Host,
-            Carrier::Disk => Tier::Disk,
-        });
+        let kv_tier = match tail {
+            Some(t) => self.kv_tier_of(t)?,
+            None => None,
+        };
         let snap_tier = tail.and_then(|t| self.snapshot.state.locate(SnapKey::at_boundary(t)));
         let hit = RecallHit {
             kv_tier,
@@ -409,7 +504,7 @@ impl Rel {
         self.leg.prune_branch(tail, max_blocks)
     }
 
-    /// **整会话分支塌缩**（T4；见 [`KvStore::prune_session`]）。
+    /// **整会话塌缩**（T4；见 [`KvStore::prune_session`]）。
     pub fn prune_session(&mut self, session: u64, max_blocks: usize) -> StoreResult<usize> {
         self.leg.prune_session(session, max_blocks)
     }
@@ -434,6 +529,11 @@ impl Rel {
     /// **废弃链身份**(前缀无感删除的"改写即失效";见 `KvStore::drop_chain`)。
     pub fn drop_chain(&mut self, chain: ChainHash) -> StoreResult<bool> {
         self.leg.drop_chain(chain)
+    }
+
+    /// **仅无分支引用的叶可 Drop**（B5；共享叶返回 false）。
+    pub fn drop_leaf_unowned(&mut self, chain: ChainHash) -> StoreResult<bool> {
+        self.leg.drop_leaf_unowned(chain)
     }
 
     /// **登记一条前缀链**(turn 收口 L3):缓存取一份绑定引用,容量驱逐同步丢宿主副本。
@@ -464,6 +564,12 @@ impl Rel {
         let page = self.leg.block_tokens().max(1);
         let need = target_len.div_ceil(page);
         let delta = need.saturating_sub(table.len());
+        owl_shared::log_debug!(
+            "kv-move",
+            "rel-ensure target={target_len} page={page} need={need} table={} delta={delta} free={}",
+            table.len(),
+            self.leg.slots_free()
+        );
         if delta == 0 {
             return Ok(());
         }
@@ -519,7 +625,7 @@ impl Rel {
             return Ok(0);
         }
         self.leg.host_drop_free();
-        let mut free = self.leg.host_free_slots();
+        let mut free = self.leg.host_free_slots()?;
         if free < slots {
             let short = slots - free;
             let dropped = self.leg.host_relieve(short, protect)?;
@@ -531,13 +637,13 @@ impl Rel {
                 );
             }
             self.leg.host_drop_free();
-            free = self.leg.host_free_slots();
+            free = self.leg.host_free_slots()?;
         }
         if free < slots {
             let before = free;
             let need_bytes = (slots - free).saturating_mul(self.leg.host_slot_bytes());
             let freed = self.evict_snap_host_bytes(need_bytes, &[])?;
-            free = self.leg.host_free_slots();
+            free = self.leg.host_free_slots()?;
             if freed > 0 {
                 owl_shared::log_info!(
                     "store",
@@ -567,16 +673,52 @@ impl Rel {
     /// 它同样会撞 `Exhausted`(与 offload 同一类洞)。保护面 = 本链(它正在被
     /// 回填,删掉就是自拆)。
     pub fn host_fill(&mut self, chain: ChainHash, buf: crate::host::HostBlock) -> StoreResult<()> {
-        if self.leg.host_enabled() && self.leg.host_free_slots() == 0 {
+        if self.leg.host_enabled() && self.leg.host_free_slots()? == 0 {
             let protect = self.leg.chain_blocks(chain);
-            let _ = self.leg.host_relieve(1, &protect)?;
-            self.leg.host_drop_free();
-            if self.leg.host_free_slots() == 0 {
-                let need = self.leg.host_slot_bytes().max(1);
-                let _ = self.evict_snap_host_bytes(need, &[])?;
-            }
+            self.relieve_host_slots("host_fill", 1, &protect)?;
         }
         self.leg.host_put(chain, buf)
+    }
+
+    /// **宿主让位到 `need` 槽**（执行面兜底；F6：让位计数被消费，不再丢弃）。
+    ///
+    /// 顺序：先逐宿主 KV 冷块（保护 `protect`），仍差 ⇒ 再逐宿主快照字节。
+    /// **不在这里提前判死**：`need` 对批量 / 逐块变体只是上界，提前拒会改掉原本能
+    /// 成功的路径；让位后的**重试**（调用方的下一步）才是裁决，失败即 `Exhausted` 上抛。
+    /// 0 让位（KV 0 块、快照 0 字节）= 状态未变，记 WARN，便于定位"计划乐观"。
+    fn relieve_host_slots(
+        &mut self,
+        site: &str,
+        need: usize,
+        protect: &[ChainHash],
+    ) -> StoreResult<()> {
+        // 先把空转缓冲还给共享总账，再按**真实缺口**让位（多逐 = 白丢缓存）。
+        self.leg.host_drop_free();
+        let short = need.saturating_sub(self.leg.host_free_slots()?);
+        if short == 0 {
+            return Ok(());
+        }
+        let kv_dropped = self.leg.host_relieve(short, protect)?;
+        self.leg.host_drop_free();
+        let mut snap_freed = 0usize;
+        let short = need.saturating_sub(self.leg.host_free_slots()?);
+        if short > 0 {
+            let need_bytes = short.saturating_mul(self.leg.host_slot_bytes());
+            snap_freed = self.evict_snap_host_bytes(need_bytes, &[])?;
+            self.leg.host_drop_free();
+        }
+        if kv_dropped == 0 && snap_freed == 0 {
+            owl_shared::log_warn!(
+                "store",
+                "{site}:宿主无可让位面（KV 0 块、快照 0 字节），需 {need} 槽；交由重试裁决"
+            );
+        } else {
+            owl_shared::log_info!(
+                "store",
+                "{site}:宿主让位 KV {kv_dropped} 块 / 快照 {snap_freed} 字节（需 {need} 槽）"
+            );
+        }
+        Ok(())
     }
 
     /// **KV 链下沉计划**(engine 执行臂用;宿主满时**先逐最冷再重试**)。
@@ -597,12 +739,7 @@ impl Rel {
                 // 保护面 = 本链全部块（已在宿主的那些不能被“让位”删掉 ——
                 // 否则搬完设备的块，链上缺一段，前缀永远拼不回来）
                 let protect = self.leg.chain_blocks(tail);
-                let _ = self.leg.host_relieve(need, &protect)?;
-                self.leg.host_drop_free();
-                if self.leg.host_free_slots() == 0 {
-                    let need_bytes = need.saturating_mul(self.leg.host_slot_bytes());
-                    let _ = self.evict_snap_host_bytes(need_bytes, &[])?;
-                }
+                self.relieve_host_slots("plan_kv_offload", need, &protect)?;
                 crate::leg::plan_offload(&mut self.leg, tail)
             }
             Err(e) => Err(e),
@@ -627,16 +764,30 @@ impl Rel {
         &mut self,
         chains: &[ChainHash],
     ) -> StoreResult<crate::leg::BlockOutPlan> {
+        self.plan_kv_offload_blocks_scoped(chains, &[])
+    }
+
+    /// **带保护面的逐块下沉计划**：宿主满时让位只能动 `protect` 之外的块。
+    ///
+    /// `protect` = 当前请求实际要回灌的链。迁出 victim 时，绝不能为了给
+    /// victim 腾宿主而把请求自己的 host 前缀 drop 掉——那会让“明明有 KV
+    /// Cache”的请求 cold 重算（死在医院门口）。
+    pub fn plan_kv_offload_blocks_scoped(
+        &mut self,
+        chains: &[ChainHash],
+        protect: &[ChainHash],
+    ) -> StoreResult<crate::leg::BlockOutPlan> {
         match crate::leg::plan_offload_blocks(&mut self.leg, chains) {
             Ok(p) => Ok(p),
             Err(StoreError::Exhausted(_why)) => {
-                // 需求 = 本批块数（上界；让位是多删无害的冷块，少删才会再撞）
-                let _ = self.leg.host_relieve(chains.len(), chains)?;
-                self.leg.host_drop_free();
-                if self.leg.host_free_slots() < chains.len() {
-                    let need_bytes = chains.len().saturating_mul(self.leg.host_slot_bytes());
-                    let _ = self.evict_snap_host_bytes(need_bytes, &[])?;
-                }
+                // 需求 = 本批块数（上界；让位是多删无害的冷块，少删才会再撞）。
+                // 本批自身 + 请求保护面都不能被 drop。
+                let mut guarded = Vec::with_capacity(chains.len() + protect.len());
+                guarded.extend_from_slice(chains);
+                guarded.extend_from_slice(protect);
+                guarded.sort_unstable();
+                guarded.dedup();
+                self.relieve_host_slots("plan_kv_offload_blocks_scoped", chains.len(), &guarded)?;
                 crate::leg::plan_offload_blocks(&mut self.leg, chains)
             }
             Err(e) => Err(e),

@@ -68,7 +68,7 @@
 //! | model | mtp_dir | Option<String> / None(MTP 头覆盖;None = 检查点自带 / 同 GGUF 文件) |
 //! | model | head_quant | HeadQuant 枚举("off"\|"rtn-int4-g32"\|"rtn-int8-row")/ off |
 //! | store.kv | kv_dtype | KvDtype 枚举 `f16\|fp8\|int8` / f16(主 KV 池存储格式;2026-11-04 由两个布尔合成单键) |
-//! | store.gdn | snap_device_slots / snap_session_cap / snap_tail_keep / snap_session_device_cap / snap_host_prewarm | usize / 4、30、12、0、0 |
+//! | store.gdn | snap_device_slots / snap_session_cap / snap_tail_keep / snap_session_device_cap | usize / 4、30、12、0 |
 //! | store | vram_budget / vram_activation_reserve | f64、u64 / 0.97、714 |
 //! | store | prefix_cache | bool / true(缓存可占整池;逐出到 host/disk) |
 //! | vision | enabled | bool / false(视觉塔开关;`path` 可指向 GGUF `mmproj-*.gguf` 或 HF/AWQ 独立 SafeTensors 塔目录) |
@@ -862,13 +862,20 @@ pub struct StoreGdnCfg {
     /// 内部点，History 空后才动最老 Tail。`Transient` 不计入（它随 decode
     /// 页边界产生、逐出即丢）。必须 <= `snap_device_slots` 与 `snap_session_cap`。
     pub snap_session_device_cap: usize,
-    /// **宿主快照块预热数**（0 = 不预热；必须 <= `snap_device_slots`）。
+    /// **基础快照密度**（页；1 页 = `store.gdn` 的块宽 = 32 token；0 = 关密度）。
     ///
-    /// 每块 = 一条快照的宿主落脚面（TP2 27B 约 159 MiB）。boot/idle 先把
-    /// 匿名零页真正落页，prefill 槽满时就只做 D2H + 拷贝，不再在 TTFT
-    /// 关键路径上分配宿主大块/逐页缺页。它不是容量上限；宿主层仍按
-    /// `ram_pool_size` 记账。
-    pub snap_host_prewarm: usize,
+    /// 语义 = “每 N 页 KV **期望**有一张快照”；落点从链尾向链头**等间距**推进
+    /// （间距全局一致，无递增、无 bonus）。它是**指导值**，不是上限也不是
+    /// 淘汰依据：锚点（tail / fork）优先于密度，装不下时先放宽密度（间距 ×2）
+    /// 也不先删锚点。
+    ///
+    /// 取代旧 `[store] snap_ratio`（固定比例配额）与“每链均匀撒点”布局。
+    pub snap_density_pages: usize,
+    /// **分叉边界钉成锚点**（`true` = 分叉点快照永不被密度选点挤出）。
+    ///
+    /// 分叉点是分支复用的唯一入口（换尾 / 回缩 / 分支追问），必须由位置决定
+    /// 去留。`false` 只用于对照臂/诊断。
+    pub snap_pin_fork: bool,
 }
 
 impl Default for StoreGdnCfg {
@@ -880,7 +887,8 @@ impl Default for StoreGdnCfg {
             snap_session_cap: 30,
             snap_tail_keep: 12,
             snap_session_device_cap: 0,
-            snap_host_prewarm: 0,
+            snap_density_pages: 128,
+            snap_pin_fork: true,
         }
     }
 }

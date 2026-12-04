@@ -54,6 +54,11 @@ fn hint_hugepage(bytes: &mut [u8]) -> std::io::Result<()> {
     if hi <= lo {
         return Ok(()); // 块 < 一页大页:没东西可提示(小 KV 块走这条路)
     }
+    // SAFETY（F9）：
+    // - `lo` 向上、`hi` 向下对齐到 2 MiB，且 `hi > lo`（上面已排除空区间），
+    //   故 `base <= lo < hi <= base + len`：区间整体落在 `bytes` 之内；
+    // - `bytes` 是调用方独占的 `&mut [u8]`，该映射在本调用期间有效且未被别处别名；
+    // - `MADV_HUGEPAGE` 只改变页面的 THP 策略，不改内容、不解除映射。
     let r = unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE) };
     if r == 0 {
         Ok(())
@@ -358,10 +363,10 @@ impl<K: HostKey> HostTier<K> {
         self.alloc_new()
     }
 
-    /// **新分配一块**（不碰空转表；`prewarm` 专用）。
+    /// **新分配一块**（不碰空转表）。
     ///
-    /// 与 `acquire` 的空转分支分离：预取必须“新增”缓冲，不能把刚预取的空转块
-    /// 又借出来（否则 `prewarm` 循环永远填不满）。预算检查与 `acquire` 同源。
+    /// 与 `acquire` 的空转分支分离：需要“新增”缓冲时走这里（空转表里的块
+    /// 不能被同一个调用者再借出去）。预算检查与 `acquire` 同源。
     fn alloc_new(&mut self) -> StoreResult<HostBlock> {
         if self.is_disabled() {
             return Err(StoreError::Exhausted("宿主层已关闭(host_bytes = 0)".into()));
@@ -407,45 +412,22 @@ impl<K: HostKey> HostTier<K> {
         Ok(b)
     }
 
-    /// **预热空转块**：保证小块池里有 `target` 块已触碰页的缓冲。
+    /// 宿主层剩余可借槽（共享档 = 共享余量 + 本层空转缓冲）。
     ///
-    /// 代价前置到 boot / idle；prefill 槽满时 `acquire` 只从 free list 取，
-    /// 不再在 TTFT 关键路径上分配/缺页。返回本次新建的块数。
-    pub fn prewarm(&mut self, target: usize) -> StoreResult<usize> {
-        if self.is_disabled() || target == 0 {
+    /// 共享预算锁中毒 ⇒ `Invariant` 上抛（F7）：不再回退到本地口径——那会看不见
+    /// 别腿的占用，等于静默超卖。
+    pub fn free_slots(&self) -> StoreResult<usize> {
+        if self.is_disabled() {
             return Ok(0);
         }
-        // free_cap 是“空转表最多留几块”；预热目标必须能留存。
-        self.free_cap = self.free_cap.max(target);
-        let mut made = 0usize;
-        while self.free.len() < target {
-            let mut b = self.alloc_new()?;
-            b.prefault();
-            self.recycle_many(vec![b]);
-            made += 1;
-        }
-        Ok(made)
-    }
-
-    /// **空转表中已落页的块数**（不等于容量余量）。
-    ///
-    /// `free_slots` 把共享预算余量也算成可借槽，但那会触发新分配；
-    /// TTFT 保护只认这个数：>0 才是真正“拿了就能用”的热块。
-    pub fn free_buffers(&self) -> usize {
-        self.free.len()
-    }
-
-    /// 宿主层剩余可借槽（共享档 = 共享余量 + 本层空转缓冲）。
-    pub fn free_slots(&self) -> usize {
-        if self.is_disabled() {
-            return 0;
-        }
-        let shared_free = self
-            .shared
-            .as_ref()
-            .and_then(|b| b.lock().ok().map(|g| g.available_bytes()))
-            .unwrap_or_else(|| self.budget_bytes.saturating_sub(self.physical_bytes()));
-        self.free.len() + shared_free / self.block_bytes.max(1)
+        let shared_free = match self.shared.as_ref() {
+            Some(b) => b
+                .lock()
+                .map_err(|_| StoreError::Invariant("共享层预算锁中毒".into()))?
+                .available_bytes(),
+            None => self.budget_bytes.saturating_sub(self.physical_bytes()),
+        };
+        Ok(self.free.len() + shared_free / self.block_bytes.max(1))
     }
 
     /// 大页提示未生效的块数(0 = 全部生效;>0 = 冷写回到 4 KiB 缺页速度 ——
@@ -829,6 +811,23 @@ mod tests {
     /// `land` 预检失败 ⇒ **零副作用**(旧版逐项 `put` 边落边校验,会在
     /// 撞错前把前几块落进去 ⇒ “设备还绑 + 宿主已有几块”的半半账;
     /// 2026-10-24 粘性毒化案的放大器)。
+    /// F7 回归：共享预算锁中毒必须 `Invariant` 上抛，不许回退本地口径。
+    #[test]
+    fn shared_budget_poison_is_loud() {
+        use crate::shared_budget::SharedTierBudget;
+        let shared = SharedTierBudget::new(4096);
+        let t: HostTier<ChainHash> = HostTier::new_shared(1024, shared.clone()).expect("共享档");
+        // 持锁 panic ⇒ 其他句柄看到中毒。
+        let poison = shared.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = poison.lock().expect("首次加锁");
+            panic!("故意中毒");
+        }));
+        assert!(shared.is_poisoned(), "前置：锁应已中毒");
+        let err = t.free_slots().expect_err("中毒必须报错，不许返回本地口径");
+        assert!(matches!(err, StoreError::Invariant(_)), "得 {err:?}");
+    }
+
     #[test]
     fn land_rejects_without_half_landed_state() {
         let mut t: HostTier = HostTier::new(1024, 2048).expect("构造");
@@ -971,29 +970,6 @@ mod tests {
             t.resident_blocks(),
             vec![ChainHash::new(2), ChainHash::new(3)]
         );
-    }
-
-    #[test]
-    fn prewarm_makes_hot_free_buffers() {
-        let mut t: HostTier = HostTier::new(1024, 8 * 1024).expect("构造");
-        let made = t.prewarm(3).expect("预热");
-        assert_eq!(made, 3);
-        assert_eq!(t.free_buffers(), 3, "预热块必须留在 free list");
-        assert_eq!(t.used_bytes(), 0, "预热不是驻留");
-        assert_eq!(t.outstanding_bytes(), 0, "预取必须结算在飞计数");
-        let b = t.acquire().expect("直接拿热块");
-        assert_eq!(t.free_buffers(), 2);
-        t.put(ChainHash::new(1), b).expect("落账");
-        assert_eq!(t.used_bytes(), 1024);
-    }
-
-    #[test]
-    fn prewarm_is_capped_by_budget() {
-        let mut t: HostTier = HostTier::new(1024, 2 * 1024).expect("构造");
-        let err = t.prewarm(3).expect_err("预算只装 2 块");
-        assert!(matches!(err, StoreError::Exhausted(_)), "得 {err:?}");
-        assert_eq!(t.free_buffers(), 2, "失败前已预热的块仍可用");
-        assert_eq!(t.outstanding_bytes(), 0, "失败路径不得泄漏借台");
     }
 
     #[test]

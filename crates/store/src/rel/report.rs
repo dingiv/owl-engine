@@ -9,7 +9,7 @@ impl Rel {
     ///
     /// `tiers` 已拆成 **cells**(事件/语义互斥账)与 **views**(腿自报逻辑面)；
     /// 同 key 的腿行已扣除 cells，调用方不得再把两者相加。
-    pub fn report(&self) -> StoreReport {
+    pub fn report(&self) -> StoreResult<StoreReport> {
         // **第 0.5 刀:腿自报 → owner 行(对账式记账)**
         //
         // 为什么先"对账"而不是"事件记账":引擎有几十处直接 poke 腿
@@ -17,7 +17,7 @@ impl Rel {
         // 而对账在**报告时刻**取腿的权威状态 ⇒ 零漏记风险(腿是唯一真源),
         // 已能回答"谁占着多少"与"逐轮是否爬坡"(泄漏判据)。
         // 事件式记账的收益 = 精确区分"仍被持有"vs"未归还",留作接线后的第二步。
-        let mut tiers = crate::tier::book_lock(&self.ledger).tiers().report();
+        let mut tiers = crate::tier::book_lock(&self.ledger)?.tiers().report();
         let legs = self.leg_accounting();
         // **cells / views 分家**：ledger 的 cells 是互斥账；腿自报是逻辑视图。
         // 同 key 的腿行先扣掉 cells（否则 `/debug/vram` 把同一字节算两遍）。
@@ -118,7 +118,7 @@ impl Rel {
             .filter(|r| r.tier == crate::tier::Tier::Disk)
             .map(|r| r.bytes)
             .sum();
-        StoreReport {
+        Ok(StoreReport {
             tiers,
             kv: {
                 // 宿主账漂指纹合并(真源 = 宿主层;`KvStore` 看不到宿主 ⇒ 报告处补)。
@@ -153,13 +153,23 @@ impl Rel {
             policy: self.gate.evict.name().to_string(),
             host_resident_bytes: self.leg.host_used_bytes(),
             host_free_bytes: self.leg.host_free_bytes(),
+            host_budget_used_bytes: self
+                .leg
+                .shared_host_budget()
+                .and_then(|b| b.lock().ok().map(|g| g.used_bytes()))
+                .unwrap_or(0),
+            host_budget_total_bytes: self
+                .leg
+                .shared_host_budget()
+                .and_then(|b| b.lock().ok().map(|g| g.total_bytes()))
+                .unwrap_or(0),
             disk_kv: self.disk.kv.as_ref().map(|d| d.stats()),
             disk_snap: self.disk.snap.as_ref().map(|d| d.stats()),
             disk_sessions: self.disk_session_usage(),
             plan: self.plan.clone(),
             events: {
                 // 事件账(出借登记;与腿自报互为校验 —— 两个独立来源)
-                let b = crate::tier::book_lock(&self.ledger);
+                let b = crate::tier::book_lock(&self.ledger)?;
                 EventBook {
                     rows: b.open_rows(),
                     entries: b.open_count_rank(None),
@@ -181,7 +191,7 @@ impl Rel {
                         .collect(),
                 }
             },
-        }
+        })
     }
 
     /// **腿自报 → owner 行**(第 0.5 刀;对账式记账的原料)。

@@ -878,7 +878,6 @@ pub fn score_blocks(
                 for (ti, (a_out, sn_out)) in a.chunks_mut(per).zip(sn.chunks_mut(per)).enumerate() {
                     let lo = ti * per;
                     let sub = &cands[lo..lo + a_out.len()];
-                    let err = &parallel_err;
                     hs.push(scope.spawn(move || {
                         let mut tile = vec![0.0f32; TILE_ROWS * dim];
                         let mut have = vec![false; TILE_ROWS];
@@ -942,7 +941,6 @@ pub fn score_blocks(
                                 }
                             }
                         }
-                        let _ = err;
                     }));
                 }
                 for h in hs {

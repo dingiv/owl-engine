@@ -3,6 +3,7 @@
 //! **判据全在策略对象里,不散在调用点** —— 这是"线是动的"(§2.2)能落地的前提:
 //! 同一个引擎,换个策略对象就换一套取舍(生产档 / 诊断档 / 保真档)。
 
+use crate::error::{StoreError, StoreResult};
 use crate::id::{ChainHash, SnapKey};
 use crate::tier::Tier;
 
@@ -22,7 +23,7 @@ pub enum QueuePolicy {
 pub const PROTECT_WEIGHT: u16 = 800;
 
 /// 驱逐候选(两腿共用;`protect_weight` 是软权重，不再硬过滤)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvictCandidate {
     /// 腿:attention 块链 或 GDN 快照。
     pub leg: Leg,
@@ -71,7 +72,8 @@ pub enum Leg {
 /// 驱逐策略(只**排序**,不搬 —— 搬运是 engine 在段边界做的事)。
 pub trait EvictPolicy: Send + Sync {
     /// 给候选排序:返回的序 = 驱逐先后(前面的先动)。
-    fn order(&self, candidates: &mut [EvictCandidate]);
+    /// 策略内部不变量失守（如打分表锁中毒）⇒ `Err` 上抛，不许回退成别的序。
+    fn order(&self, candidates: &mut [EvictCandidate]) -> StoreResult<()>;
 
     /// 策略名(报告/mertics 用)。
     fn name(&self) -> &'static str;
@@ -79,7 +81,9 @@ pub trait EvictPolicy: Send + Sync {
     /// **召回信号**(B-4;缺省 = 无操作)——
     /// "这些块刚刚**被注意力用到**"(选择层召回点选中)。只有吃这一步的策略
     /// (attention-aware LRFU)覆写;LRU 不覆写 ⇒ 旧策略行为逐字不变。
-    fn note_recall(&self, _selected: &[ChainHash]) {}
+    fn note_recall(&self, _selected: &[ChainHash]) -> StoreResult<()> {
+        Ok(())
+    }
 }
 
 /// 纯 LRU(最老先逐)。
@@ -90,10 +94,11 @@ pub trait EvictPolicy: Send + Sync {
 pub struct LruPolicy;
 
 impl EvictPolicy for LruPolicy {
-    fn order(&self, candidates: &mut [EvictCandidate]) {
+    fn order(&self, candidates: &mut [EvictCandidate]) -> StoreResult<()> {
         // 软保护是第一键：普通缓存先走，高保护权重排后面；
         // 同权重内仍是 LRU。
         candidates.sort_by_key(|c| (c.protect_weight, c.last_use, c.leg, c.tier));
+        Ok(())
     }
 
     fn name(&self) -> &'static str {
@@ -158,9 +163,23 @@ impl LrfuPolicy {
         }
     }
 
-    /// 本块在 `now` 时刻的 keep-score(惰性衰减)。
-    fn ks(&self, chain: ChainHash, now: u64) -> f64 {
-        let Ok(m) = self.score.lock() else { return 0.0 };
+    /// 锁住打分表。中毒 ⇒ `Invariant` 上抛（F7）：不再静默跳过记账、不再回退 0。
+    fn lock_scores(
+        &self,
+    ) -> StoreResult<std::sync::MutexGuard<'_, std::collections::HashMap<ChainHash, (f64, u64)>>>
+    {
+        self.score
+            .lock()
+            .map_err(|_| StoreError::Invariant("LRFU 打分表锁中毒".into()))
+    }
+
+    /// 表内一块在 `now` 时刻的 keep-score（惰性衰减；不在表内 = 0）。
+    fn decayed(
+        &self,
+        m: &std::collections::HashMap<ChainHash, (f64, u64)>,
+        chain: ChainHash,
+        now: u64,
+    ) -> f64 {
         match m.get(&chain) {
             Some((k, t)) => k * self.lambda.powi(now.saturating_sub(*t) as i32),
             None => 0.0,
@@ -172,37 +191,49 @@ impl LrfuPolicy {
     /// 时间戳口径:**只读时钟**(同一"步"内的多次命中共享时间戳);
     /// **步进由 `order` 推进**(每次出序 = 一步)⇒ 衰减粒度 = 出序次数,
     /// 而不是命中次数(否则"命中越频繁、时间戳越新"会自相矛盾)。
-    pub fn on_recall(&self, selected: &[ChainHash]) {
+    pub fn on_recall(&self, selected: &[ChainHash]) -> StoreResult<()> {
         let now = self.tick.load(std::sync::atomic::Ordering::Relaxed);
-        let Ok(mut m) = self.score.lock() else { return };
+        let mut m = self.lock_scores()?;
         for c in selected {
-            let prev = match m.get(c) {
-                Some((k, t)) => k * self.lambda.powi(now.saturating_sub(*t) as i32),
-                None => 0.0,
-            };
+            let prev = self.decayed(&m, *c, now);
             m.insert(*c, (prev * self.lambda + (1.0 - self.lambda), now));
         }
+        Ok(())
     }
 
-    /// 现役条数(报告/测试面)。
-    pub fn len(&self) -> usize {
-        self.score.lock().map(|m| m.len()).unwrap_or(0)
+    /// 现役条数(报告/测试面;锁中毒 = `Invariant`)。
+    pub fn len(&self) -> StoreResult<usize> {
+        Ok(self.lock_scores()?.len())
     }
 
-    /// 空?
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// 空?(锁中毒 = `Invariant`)。
+    pub fn is_empty(&self) -> StoreResult<bool> {
+        Ok(self.len()? == 0)
     }
 }
 
 impl EvictPolicy for LrfuPolicy {
-    fn order(&self, candidates: &mut [EvictCandidate]) {
+    fn order(&self, candidates: &mut [EvictCandidate]) -> StoreResult<()> {
         // 每次出序 = 一步(惰性衰减的时间基准)
         let now = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // 先按惰性 KS 升序(冷者先走),同级再按 last_use(同 LRU 的兜底)
-        candidates.sort_by(|a, b| {
+        // 一次取锁快照全部 KS（每候选一次）：排序比较器内不再加锁、不再可失败。
+        let ks: Vec<f64> = {
+            let m = self.lock_scores()?;
+            candidates
+                .iter()
+                .map(|c| match c.chain {
+                    Some(ch) => self.decayed(&m, ch, now),
+                    None => 0.0,
+                })
+                .collect()
+        };
+        // 先按惰性 KS 升序(冷者先走),同级再按 last_use(同 LRU 的兜底)。
+        // 口径与旧实现逐字一致：只有两侧都有 chain 才比 KS，否则两侧都按 0 处理。
+        let mut idx: Vec<usize> = (0..candidates.len()).collect();
+        idx.sort_by(|&i, &j| {
+            let (a, b) = (&candidates[i], &candidates[j]);
             let (ka, kb) = match (a.chain, b.chain) {
-                (Some(ca), Some(cb)) => (self.ks(ca, now), self.ks(cb, now)),
+                (Some(_), Some(_)) => (ks[i], ks[j]),
                 _ => (0.0, 0.0),
             };
             a.protect_weight
@@ -210,14 +241,17 @@ impl EvictPolicy for LrfuPolicy {
                 .then(ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal))
                 .then((a.last_use, a.leg, a.tier).cmp(&(b.last_use, b.leg, b.tier)))
         });
+        let sorted: Vec<EvictCandidate> = idx.iter().map(|&i| candidates[i].clone()).collect();
+        candidates.clone_from_slice(&sorted);
+        Ok(())
     }
 
     fn name(&self) -> &'static str {
         "lrfu(attention)"
     }
 
-    fn note_recall(&self, selected: &[ChainHash]) {
-        self.on_recall(selected);
+    fn note_recall(&self, selected: &[ChainHash]) -> StoreResult<()> {
+        self.on_recall(selected)
     }
 }
 
@@ -259,7 +293,7 @@ mod tests {
     fn lru_orders_oldest_first() {
         let p = LruPolicy;
         let mut v = vec![c(30, 1, Leg::Kv), c(10, 1, Leg::State), c(20, 1, Leg::Kv)];
-        p.order(&mut v);
+        p.order(&mut v).expect("出序");
         assert_eq!(
             v.iter().map(|x| x.last_use).collect::<Vec<_>>(),
             vec![10, 20, 30]
@@ -288,10 +322,10 @@ mod tests {
         let lrfu = LrfuPolicy::new(0.9);
         let hot = ChainHash::new(1); // 被选中很多次,但"最近使用"很早
         for _ in 0..20 {
-            lrfu.on_recall(&[hot]);
+            lrfu.on_recall(&[hot]).expect("召回");
         }
         let mut v = vec![cand(1, 10), cand(2, 100)];
-        lrfu.order(&mut v);
+        lrfu.order(&mut v).expect("出序");
         assert_eq!(
             v[0].chain,
             Some(ChainHash::new(2)),
@@ -299,12 +333,17 @@ mod tests {
         );
         // 对照:LRU 的序正相反(纯看 last_use)
         let mut v2 = vec![cand(1, 10), cand(2, 100)];
-        LruPolicy.order(&mut v2);
+        LruPolicy.order(&mut v2).expect("出序");
         assert_eq!(
             v2[0].chain,
             Some(ChainHash::new(1)),
             "LRU 先逐最老 —— 本测试要修的病"
         );
+    }
+
+    fn ks_of(p: &LrfuPolicy, c: ChainHash, now: u64) -> f64 {
+        let m = p.lock_scores().expect("打分表锁");
+        p.decayed(&m, c, now)
     }
 
     /// **懒衰减 ≡ 逐步衰减**:空转 N 步后 KS 应缩到 `λ^N`。
@@ -313,14 +352,17 @@ mod tests {
         let l = 0.5f64;
         let p = LrfuPolicy::new(l);
         let c = ChainHash::new(7);
-        p.on_recall(&[c]); // KS = λ·0 + (1−λ) = 0.5
+        p.on_recall(&[c]).expect("召回"); // KS = λ·0 + (1−λ) = 0.5
         let now0 = p.tick.load(std::sync::atomic::Ordering::Relaxed);
-        assert!((p.ks(c, now0) - 0.5).abs() < 1e-12, "首次命中 KS 应 = 1−λ");
+        assert!(
+            (ks_of(&p, c, now0) - 0.5).abs() < 1e-12,
+            "首次命中 KS 应 = 1−λ"
+        );
         let mut stepwise = 0.5f64;
         for _ in 0..4 {
             stepwise *= l;
         }
-        let lazy = p.ks(c, now0 + 4);
+        let lazy = ks_of(&p, c, now0 + 4);
         assert!(
             (lazy - stepwise).abs() < 1e-12,
             "惰性 {lazy} vs 逐步 {stepwise}"
@@ -334,9 +376,9 @@ mod tests {
         let p = LrfuPolicy::new(1.5); // 越界 ⇒ 缺省 0.9
         assert_eq!(p.name(), "lrfu(attention)");
         let mut v = vec![c(9, 1, Leg::State), c(2, 1, Leg::State)];
-        p.order(&mut v);
+        p.order(&mut v).expect("出序");
         assert_eq!(v[0].last_use, 2, "无 chain ⇒ 按 last_use(与 LRU 同兜底)");
         // 缺省面:LRU 不覆写 `note_recall`(编译期证明旧策略行为逐字不变)
-        LruPolicy.note_recall(&[ChainHash::new(3)]);
+        LruPolicy.note_recall(&[ChainHash::new(3)]).expect("召回");
     }
 }

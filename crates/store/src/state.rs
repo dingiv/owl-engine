@@ -16,21 +16,58 @@ use crate::id::SnapKey;
 use crate::policy::{EvictCandidate, Leg};
 use crate::tier::{Owner, Tier};
 
+/// 快照的**生命周期 holder**（2026-12-02 A0）。
+///
+/// `SnapKey` 是内容身份，可跨会话/跨 turn 共享；因此“谁还需要这份内容”
+/// 不能再用单个 `session` 字段表达。A0 只建立账；A1 起由 engine 在
+/// capture/carry/reconcile 时增删 holder。
+///
+/// - [`Session`](Self::Session)：会话级软引用（可下沉 Host/Disk）。
+/// - [`Turn`](Self::Turn)：活跃 turn 的恢复点/捕获目标，硬 pin。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SnapHolder {
+    /// 会话级引用。
+    Session(u64),
+    /// 活跃 turn 级引用（`last_snap` / capture 目标）。
+    Turn(u64),
+}
+
+impl SnapHolder {
+    /// holder 归属的会话（Turn = `None`）。
+    pub(crate) fn session(self) -> Option<u64> {
+        match self {
+            SnapHolder::Session(s) => Some(s),
+            SnapHolder::Turn(_) => None,
+        }
+    }
+
+    /// 软 holder（可下沉 Host/Disk；单个时 force-drop 可整体失效）。
+    pub(crate) fn is_soft(self) -> bool {
+        matches!(self, SnapHolder::Session(_))
+    }
+}
+
 /// 快照账。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SnapEntry {
     tier: Tier,
     bytes: usize,
     last_use: u64,
     /// 重要性档(引擎给的事实;政策在 `plan_snap_offload`)
     durability: SnapDurability,
-    /// **会话归属**(0 = 无归属;会话感知淘汰用)。
+    /// **会话归属**(0 = 无归属;仅报告/旧策略使用；生命周期看 `holders`)。
     session: u64,
     /// **边界块号**(同会话内深度大者先逐 —— 末端优先,保留前缀)。
     depth: usize,
     /// **持久快照角色**(Tail / History；2026-11-18 v4；不是 pin)。
     /// `Transient` 不进本字段 —— 由 `durability` 表达。
     role: SnapRole,
+    /// **生命周期引用集合**（A0：只记账，不参与淘汰）。
+    holders: BTreeSet<SnapHolder>,
+    /// **每个 holder 的最近使用时间**（B4；共享快照温度 = max）。
+    holder_use: BTreeMap<SnapHolder, u64>,
+    /// 登记代数（同键重拍/换层时递增；诊断/后续 lease 用）。
+    generation: u64,
 }
 
 /// 快照的重要性档(2026-10-19;§9.1(6)a 轮内页边界快照的配套)。
@@ -58,20 +95,25 @@ pub enum SnapDurability {
 /// 快照的**持久角色**（2026-11-18 v4；不是 pin，是淘汰顺序）。
 ///
 /// 淘汰顺序（小 = 先走）：
-/// 1. `History` —— Tail 之前的均匀历史点；
-/// 2. `Tail` —— 最近 `snap_tail_keep` 张连续尾快照，最后才动。
+/// 1. `History` —— 尾部窗口之前的均匀历史点；
+/// 2. `Tail` —— 最近 `snap_tail_keep` 张连续尾快照；
+/// 3. `Fork` —— **分叉锚点**（2026-12-03）：树上一个节点有 ≥2 个 child
+///    的边界。它是分支复用的**唯一入口**（换尾 / 回缩 / 分支追问），
+///    密度选点不许把它挤出，淘汰序排在最后。
 ///
 /// `Transient` 不再作为 role：生成段 rollback 由
 /// [`SnapDurability::Transient`] 表达，逐出即丢且不计入会话配额。
 ///
-/// 任何角色都**不是永久保留**：空间不足时 Tail 也会被逐出 —— 否则就是
-/// 资源泄漏。保护面只应包含“当前正在使用”的 key（active turn / capture 目标）。
+/// 任何角色都**不是永久保留**：空间不足时 Fork / Tail 也会被逐出 —— 否则
+/// 就是资源泄漏。保护面只应包含“当前正在使用”的 key（active turn / capture 目标）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SnapRole {
-    /// Tail 之前的均匀历史点（优先淘汰）。
+    /// 尾部窗口之前的均匀历史点（优先淘汰）。
     History,
     /// 最近尾部连续快照（最后淘汰，但可淘汰）。
     Tail,
+    /// **分叉锚点**（树上 `children >= 2` 的边界；最后淘汰）。
+    Fork,
 }
 
 impl SnapRole {
@@ -80,6 +122,7 @@ impl SnapRole {
         match self {
             SnapRole::History => 0,
             SnapRole::Tail => 1,
+            SnapRole::Fork => 2,
         }
     }
 }
@@ -303,6 +346,22 @@ impl StateStore {
         depth: usize,
         role: SnapRole,
     ) {
+        let holder = (session != crate::policy::NO_SESSION).then_some(SnapHolder::Session(session));
+        self.register_snap_entry(key, bytes, tier, durability, session, depth, role, holder);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_snap_entry(
+        &mut self,
+        key: SnapKey,
+        bytes: usize,
+        tier: Tier,
+        durability: SnapDurability,
+        session: u64,
+        depth: usize,
+        role: SnapRole,
+        holder: Option<SnapHolder>,
+    ) {
         self.tick += 1;
         let tick = self.tick;
         match self.snaps.get_mut(&key) {
@@ -310,6 +369,10 @@ impl StateStore {
                 e.last_use = tick;
                 e.tier = tier;
                 e.bytes = bytes;
+                if let Some(h) = holder {
+                    e.holders.insert(h);
+                    e.holder_use.insert(h, tick);
+                }
                 // 角色以最新布局为准；`Transient` 不覆盖持久条目（见方法文档）。
                 if durability != SnapDurability::Transient {
                     e.role = role;
@@ -324,8 +387,15 @@ impl StateStore {
                 if depth != 0 {
                     e.depth = depth;
                 }
+                e.generation = e.generation.saturating_add(1);
             }
             None => {
+                let mut holders = BTreeSet::new();
+                let mut holder_use = BTreeMap::new();
+                if let Some(h) = holder {
+                    holders.insert(h);
+                    holder_use.insert(h, tick);
+                }
                 self.snaps.insert(
                     key,
                     SnapEntry {
@@ -336,6 +406,9 @@ impl StateStore {
                         session,
                         depth,
                         role,
+                        holders,
+                        holder_use,
+                        generation: 0,
                     },
                 );
             }
@@ -355,7 +428,10 @@ impl StateStore {
     fn session_live(&self, session: u64) -> usize {
         self.snaps
             .values()
-            .filter(|e| e.session == session && e.durability != SnapDurability::Transient)
+            .filter(|e| {
+                e.holders.iter().any(|h| h.session() == Some(session))
+                    && e.durability != SnapDurability::Transient
+            })
             .count()
     }
 
@@ -419,7 +495,8 @@ impl StateStore {
         let victim = self
             .uniform_history_victim(session, protect, None)
             .or_else(|| self.oldest_role_victim(session, SnapRole::History, protect, None))
-            .or_else(|| self.oldest_role_victim(session, SnapRole::Tail, protect, None));
+            .or_else(|| self.oldest_role_victim(session, SnapRole::Tail, protect, None))
+            .or_else(|| self.oldest_role_victim(session, SnapRole::Fork, protect, None));
         match victim {
             Some(k) => SnapAdmit::Replace(k),
             None => SnapAdmit::Skip(SnapSkip::SessionFull),
@@ -431,7 +508,9 @@ impl StateStore {
         self.snaps
             .values()
             .filter(|e| {
-                e.session == session && e.tier == tier && e.durability != SnapDurability::Transient
+                e.holders.iter().any(|h| h.session() == Some(session))
+                    && e.tier == tier
+                    && e.durability != SnapDurability::Transient
             })
             .count()
     }
@@ -447,7 +526,7 @@ impl StateStore {
         self.snaps
             .iter()
             .filter(|(k, e)| {
-                e.session == session
+                e.holders.iter().all(|h| h.session() == Some(session))
                     && e.role == role
                     && e.durability != SnapDurability::Transient
                     && tier.is_none_or(|t| e.tier == t)
@@ -455,7 +534,7 @@ impl StateStore {
             })
             .min_by_key(|(_, e)| match role {
                 SnapRole::History => (e.last_use, e.depth as u64),
-                SnapRole::Tail => (e.depth as u64, e.last_use),
+                SnapRole::Tail | SnapRole::Fork => (e.depth as u64, e.last_use),
             })
             .map(|(k, _)| *k)
     }
@@ -474,7 +553,7 @@ impl StateStore {
             .snaps
             .iter()
             .filter(|(k, e)| {
-                e.session == session
+                e.holders.iter().all(|h| h.session() == Some(session))
                     && e.role == SnapRole::History
                     && e.durability != SnapDurability::Transient
                     && tier.is_none_or(|t| e.tier == t)
@@ -519,7 +598,7 @@ impl StateStore {
     /// 或反向升级。重分类不改 `last_use`（不是一次“使用”）。
     ///
     /// - 不存在 = `false`（已被逐出是正常事件，不是错误）；
-    /// - 重分类只写持久条目；Transient 的升级走 capture。
+    /// - 重分类只写持久条目；Transient 的升级走 [`Self::promote_snap_durable`]。
     pub fn reclassify_snap(&mut self, key: SnapKey, role: SnapRole) -> bool {
         match self.snaps.get_mut(&key) {
             Some(e) if e.durability != SnapDurability::Transient => {
@@ -530,21 +609,97 @@ impl StateStore {
         }
     }
 
-    /// **会话关闭：释放 L1 归属**。
+    /// **中断锚点升级**（Transient → Durable；G7 的唯一入口）。
     ///
-    /// 不丢内容（内容身份可被其他会话复用）：非 Transient 条目改为
-    /// **无归属 + History**；Transient 保持 Transient。返回改写的条数。
+    /// 场景：客户端在**页中途**断开（`fed` 不是页边界）。那一刻 GDN 态在
+    /// `fed`，而上一个完整页边界 `at < fed` 的状态已经过去 —— 不能重拍，
+    /// 但生成段在 `at` 处往往已有一张 `Transient` 快照（decode 逐页边界拍的）。
+    /// 那张快照的内容恰好就是“这一轮算完、下一轮要复用”的前缀。
+    ///
+    /// 正常重分类会**拒绕** Transient（防止把回滚边界升成资产）；中断是例外：
+    /// 真请求确实结束了，这一段 KV 不再会被取代。
+    ///
+    /// - 键不在账 = `false`（已被逐出）；
+    /// - 已是 Durable = 只改角色，`true`。
+    pub fn promote_snap_durable(&mut self, key: SnapKey, role: SnapRole) -> bool {
+        match self.snaps.get_mut(&key) {
+            Some(e) => {
+                e.durability = SnapDurability::Durable;
+                e.role = role;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// **重分类并登记会话 holder**（A1；carry/reconcile 单源）。
+    ///
+    /// 与 [`Self::reclassify_snap`] 的区别：除了改角色，还把 `Session(session)`
+    /// 加入 holders。键已不在账/是 Transient = `false`（调用方清掉旧键）。
+    pub fn reclassify_snap_for_session(
+        &mut self,
+        session: u64,
+        key: SnapKey,
+        role: SnapRole,
+    ) -> bool {
+        self.reclassify_snap_for_holder(
+            key,
+            role,
+            (session != crate::policy::NO_SESSION).then_some(SnapHolder::Session(session)),
+        )
+    }
+
+    fn reclassify_snap_for_holder(
+        &mut self,
+        key: SnapKey,
+        role: SnapRole,
+        holder: Option<SnapHolder>,
+    ) -> bool {
+        self.tick += 1;
+        let tick = self.tick;
+        let Some(e) = self.snaps.get_mut(&key) else {
+            return false;
+        };
+        if e.durability == SnapDurability::Transient {
+            return false;
+        }
+        e.role = role;
+        if let Some(h) = holder {
+            e.holders.insert(h);
+            e.holder_use.insert(h, tick);
+            e.last_use = e.holder_use.values().copied().max().unwrap_or(tick);
+        }
+        true
+    }
+
+    /// **会话关闭：释放该会话的 holder**（A1）。
+    ///
+    /// - 仍有别的 holder ⇒ 内容/角色保留，只换报告主归属；
+    /// - 最后一个 holder 移除 ⇒ 无主 + History（Transient 保持 Transient）；
+    /// - 不再用 `e.session == session` 作为归属判据。
+    ///
+    /// 返回实际移除 holder 的条目数。
     pub fn detach_session(&mut self, session: u64) -> usize {
         let mut n = 0usize;
         for e in self.snaps.values_mut() {
-            if e.session != session {
+            let before = e.holders.len();
+            e.holders.retain(|h| h.session() != Some(session));
+            e.holder_use.retain(|h, _| h.session() != Some(session));
+            if e.holders.len() == before {
                 continue;
             }
-            e.session = crate::policy::NO_SESSION;
-            if e.durability != SnapDurability::Transient {
+            e.last_use = e.holder_use.values().copied().max().unwrap_or(0);
+            n += 1;
+            if e.session == session {
+                e.session = e
+                    .holders
+                    .iter()
+                    .find_map(|h| h.session())
+                    .unwrap_or(crate::policy::NO_SESSION);
+            }
+            if e.holders.is_empty() && e.durability != SnapDurability::Transient {
                 e.role = SnapRole::History;
             }
-            n += 1;
         }
         n
     }
@@ -565,7 +720,7 @@ impl StateStore {
         self.snaps
             .iter()
             .filter(|(k, s)| {
-                s.session == session
+                s.holders.iter().any(|h| h.session() == Some(session))
                     && s.durability != SnapDurability::Transient
                     && self.locate(**k).is_some()
             })
@@ -573,11 +728,13 @@ impl StateStore {
             .map(|(k, s)| (s.depth, *k))
     }
 
-    /// **某会话的全部快照键**（配对淘汰用；含 GPU/Host/Disk 三层）。
+    /// **某会话持有的全部快照键**（配对淘汰用；含 GPU/Host/Disk 三层）。
+    ///
+    /// A1 起按 holders 过滤，而不是只看报告主归属 `session`。
     pub fn session_snap_keys(&self, session: u64) -> Vec<SnapKey> {
         self.snaps
             .iter()
-            .filter(|(_, s)| s.session == session)
+            .filter(|(_, s)| s.holders.iter().any(|h| h.session() == Some(session)))
             .map(|(k, _)| *k)
             .collect()
     }
@@ -590,6 +747,109 @@ impl StateStore {
     /// 一条快照的重要性档(不在账 = `None`)。
     pub fn snap_durability(&self, key: SnapKey) -> Option<SnapDurability> {
         self.snaps.get(&key).map(|s| s.durability)
+    }
+
+    /// **增加一个生命周期 holder**（A0；只记账）。
+    ///
+    /// 返回 `true` = 新插入；`false` = 该 holder 已存在（幂等）。
+    /// 不在账 = 响亮拒，避免把“登记丢失”吞成成功。
+    pub fn add_snap_holder(&mut self, key: SnapKey, holder: SnapHolder) -> StoreResult<bool> {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self
+            .snaps
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
+        let added = entry.holders.insert(holder);
+        entry.holder_use.insert(holder, tick);
+        entry.last_use = entry.holder_use.values().copied().max().unwrap_or(tick);
+        Ok(added)
+    }
+
+    /// **移除一个生命周期 holder**（A0；只记账）。
+    ///
+    /// 返回 `true` = 实际移除；`false` = 本来就没有（幂等）。
+    /// 不在账 = 响亮拒（holder 不可能指向已出账条目）。
+    pub fn remove_snap_holder(&mut self, key: SnapKey, holder: SnapHolder) -> StoreResult<bool> {
+        let entry = self
+            .snaps
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
+        entry.holder_use.remove(&holder);
+        let removed = entry.holders.remove(&holder);
+        entry.last_use = entry.holder_use.values().copied().max().unwrap_or(0);
+        Ok(removed)
+    }
+
+    /// 快照的 holder 集合（只读；不在账 = `None`）。
+    pub fn snap_holders(&self, key: SnapKey) -> Option<&BTreeSet<SnapHolder>> {
+        self.snaps.get(&key).map(|s| &s.holders)
+    }
+
+    /// 快照的 holder 数（不在账 = `None`）。
+    pub fn snap_holder_count(&self, key: SnapKey) -> Option<usize> {
+        self.snaps.get(&key).map(|s| s.holders.len())
+    }
+
+    /// 是否被指定 turn 硬 pin（A3）。
+    pub fn snap_has_turn_holder(&self, key: SnapKey, turn: u64) -> bool {
+        self.snaps
+            .get(&key)
+            .is_some_and(|s| s.holders.contains(&SnapHolder::Turn(turn)))
+    }
+
+    /// 是否被任意 turn 硬 pin（A3；池内 LRU 兜底的最后一道闸）。
+    pub fn snap_has_any_turn_holder(&self, key: SnapKey) -> bool {
+        self.snaps
+            .get(&key)
+            .is_some_and(|s| s.holders.iter().any(|h| matches!(h, SnapHolder::Turn(_))))
+    }
+
+    /// 某 turn 当前持有的全部快照键（turn 终局兜底释放用）。
+    pub fn turn_snap_keys(&self, turn: u64) -> Vec<SnapKey> {
+        let holder = SnapHolder::Turn(turn);
+        self.snaps
+            .iter()
+            .filter(|(_, s)| s.holders.contains(&holder))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// 全部快照键与层（A5 对账）。
+    pub fn snapshot_tiers(&self) -> Vec<(SnapKey, Tier)> {
+        self.snaps.iter().map(|(k, s)| (*k, s.tier)).collect()
+    }
+
+    /// 是否被两个及以上 holder 共享（不在账 = `false`）。
+    pub fn snap_is_shared(&self, key: SnapKey) -> bool {
+        self.snaps.get(&key).is_some_and(|s| s.holders.len() >= 2)
+    }
+
+    /// 是否有 holder（查询口）。
+    pub fn snap_is_held(&self, key: SnapKey) -> bool {
+        self.snaps.get(&key).is_some_and(|s| !s.holders.is_empty())
+    }
+
+    /// `Sink::Drop` 是否允许：无主，或仅有一个软 holder（Session）。
+    ///
+    /// 单个软 holder 是缓存引用；force-drop 后 engine 的下一次
+    /// reclassify/reconcile 会清残影。Turn pin / 共享 key 永远不允许 Drop。
+    pub fn snap_drop_allowed(&self, key: SnapKey) -> bool {
+        self.snaps.get(&key).is_some_and(|s| {
+            s.holders.is_empty() || (s.holders.len() == 1 && s.holders.iter().all(|h| h.is_soft()))
+        })
+    }
+
+    /// 除 `holder` 外是否还有别的 holder（不在账 = `false`）。
+    pub fn snap_has_other_holders(&self, key: SnapKey, holder: SnapHolder) -> bool {
+        self.snaps
+            .get(&key)
+            .is_some_and(|s| s.holders.iter().any(|h| *h != holder))
+    }
+
+    /// 快照登记代数（不在账 = `None`）。
+    pub fn snap_generation(&self, key: SnapKey) -> Option<u64> {
+        self.snaps.get(&key).map(|s| s.generation)
     }
 
     /// 逐页生成段快照的条数(诊断口径:应≈设备槽数,不应无限增长)
@@ -630,6 +890,10 @@ impl StateStore {
         if self.snaps.contains_key(&new) {
             return false;
         }
+        // A1：共享 key 不能原地换身份——其他 holder 仍持有 old。
+        if self.snaps.get(&old).is_some_and(|e| e.holders.len() > 1) {
+            return false;
+        }
         let Some(e) = self.snaps.remove(&old) else {
             return false;
         };
@@ -643,7 +907,18 @@ impl StateStore {
         let tick = self.tick;
         if let Some(s) = self.snaps.get_mut(&key) {
             s.last_use = tick;
+            for t in s.holder_use.values_mut() {
+                *t = tick;
+            }
         }
+    }
+
+    /// **共享快照温度**（B4）= 所有 holder 最近使用时间的最大值。
+    /// 无 holder / 旧账回退到条目 `last_use`。
+    pub fn snap_temperature(&self, key: SnapKey) -> Option<u64> {
+        self.snaps
+            .get(&key)
+            .map(|s| s.holder_use.values().copied().max().unwrap_or(s.last_use))
     }
 
     /// 记命中/未命中(报告面)。
@@ -669,12 +944,19 @@ impl StateStore {
     pub fn evict_candidates(&self, protect: &[SnapKey]) -> Vec<EvictCandidate> {
         self.snaps
             .iter()
-            .filter(|(k, _)| !protect.contains(k))
+            // A2：共享/Turn pin 不进全局候选；单会话 holder 可由 force-drop
+            // 整体失效（engine 侧布局键是软引用，缺失时按 fresh 处理）。
+            // A4 再把“软 holder 可下沉 Host/Disk”拆出来。
+            .filter(|(k, s)| {
+                !protect.contains(k)
+                    && s.holders.len() <= 1
+                    && !s.holders.iter().any(|h| matches!(h, SnapHolder::Turn(_)))
+            })
             .map(|(k, s)| EvictCandidate {
                 leg: Leg::State,
                 tier: s.tier,
                 bytes: s.bytes,
-                last_use: s.last_use,
+                last_use: s.holder_use.values().copied().max().unwrap_or(s.last_use),
                 protect_weight: 0,
                 chain: None,
                 snap: Some(*k),
@@ -684,13 +966,85 @@ impl StateStore {
             .collect()
     }
 
-    /// 回收快照(调用方已从 `TierLedger` 出账)。
+    /// 回收快照（A2：仍有 holder = `Busy`，不允许单方整体出账）。
     pub fn drop_snap(&mut self, key: SnapKey) -> StoreResult<usize> {
+        let s = self
+            .snaps
+            .get(&key)
+            .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
+        if !s.holders.is_empty() {
+            return Err(StoreError::Busy(format!(
+                "快照 {key:?} 仍有 {} 个 holder",
+                s.holders.len()
+            )));
+        }
+        let bytes = s.bytes;
+        self.snaps.remove(&key);
+        Ok(bytes)
+    }
+
+    /// 只回收无主快照；与 [`Self::drop_snap`] 同义，名称用于调用点自证。
+    pub fn drop_snap_unowned(&mut self, key: SnapKey) -> StoreResult<usize> {
+        self.drop_snap(key)
+    }
+
+    /// **缓存淘汰专用 force drop**（A2）：移除所有 holder 并返回它们。
+    ///
+    /// 只允许全局/分层淘汰路径使用；session 生命周期路径必须走
+    /// [`Self::release_snap_holder`] 或 `Rel::release_snap`。
+    pub fn drop_snap_force(&mut self, key: SnapKey) -> StoreResult<(usize, Vec<SnapHolder>)> {
         let s = self
             .snaps
             .remove(&key)
             .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
-        Ok(s.bytes)
+        Ok((s.bytes, s.holders.into_iter().collect()))
+    }
+
+    /// **释放一个 holder**（A2）。
+    ///
+    /// 返回 `(是否实际移除, 剩余 holder 数)`。键不在账 = 响亮拒；
+    /// holder 本来就不在 = `(false, 当前数)`，由调用方按幂等处理。
+    pub fn release_snap_holder(
+        &mut self,
+        key: SnapKey,
+        holder: SnapHolder,
+    ) -> StoreResult<(bool, usize)> {
+        let e = self
+            .snaps
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
+        e.holder_use.remove(&holder);
+        let released = e.holders.remove(&holder);
+        e.last_use = e.holder_use.values().copied().max().unwrap_or(0);
+        Ok((released, e.holders.len()))
+    }
+
+    /// **释放某会话的全部 holder**（Session + 所有 Branch；B3 兼容口）。
+    ///
+    /// 旧 engine 的“按会话释放”语义保留：不是只摘 `Session(session)`，
+    /// 还要摘该会话所有分支，否则 B3 后会话级淘汰会留下 Branch 引用。
+    pub fn release_session_snap_holders(
+        &mut self,
+        key: SnapKey,
+        session: u64,
+    ) -> StoreResult<(usize, usize)> {
+        let e = self
+            .snaps
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::Unknown(format!("快照 {key:?}")))?;
+        let before = e.holders.len();
+        e.holders.retain(|h| h.session() != Some(session));
+        e.holder_use.retain(|h, _| h.session() != Some(session));
+        e.last_use = e.holder_use.values().copied().max().unwrap_or(0);
+        let removed = before.saturating_sub(e.holders.len());
+        if e.session == session {
+            e.session = e
+                .holders
+                .iter()
+                .find_map(|h| h.session())
+                .unwrap_or(crate::policy::NO_SESSION);
+        }
+        Ok((removed, e.holders.len()))
     }
 
     /// 统计(报告面)。
@@ -702,6 +1056,17 @@ impl StateStore {
             snap_bytes: self.snaps.values().map(|s| s.bytes).sum(),
             snap_gpu: self.snaps_in_tier(Tier::Gpu),
             snap_host: self.snaps_in_tier(Tier::Host),
+            snaps_held: self
+                .snaps
+                .values()
+                .filter(|s| !s.holders.is_empty())
+                .count(),
+            snaps_shared: self.snaps.values().filter(|s| s.holders.len() >= 2).count(),
+            snaps_turn_pinned: self
+                .snaps
+                .values()
+                .filter(|s| s.holders.iter().any(|h| matches!(h, SnapHolder::Turn(_))))
+                .count(),
             hits: self.hits,
             misses: self.misses,
         }
@@ -723,6 +1088,12 @@ pub struct StateStats {
     pub snap_gpu: (usize, usize),
     /// 宿主层快照(条数, 字节)。
     pub snap_host: (usize, usize),
+    /// 至少有一个 holder 的快照条数（A0）。
+    pub snaps_held: usize,
+    /// 被两个及以上 holder 共享的快照条数（A0）。
+    pub snaps_shared: usize,
+    /// 被任意 `Turn` holder 钉住的快照条数（A0）。
+    pub snaps_turn_pinned: usize,
     /// 命中次数。
     pub hits: u64,
     /// 未命中次数。
@@ -868,6 +1239,33 @@ mod tests {
         key
     }
 
+    /// **G7：中断锚点可以升级 Transient → Durable**（且只有这一条路）。
+    ///
+    /// 页中途断开时最后一个完整页边界的状态已过去、不能重拍，但生成段
+    /// 在那里往往留了一张 `Transient` 快照。旧行为用 `reclassify_*` 升它，
+    /// 而 reclassify 对 Transient 恒拒 ⇒ “保护已有边界”实际什么也没保。
+    #[test]
+    fn abort_promotes_transient_to_durable_but_reclassify_does_not() {
+        let mut s = StateStore::new(1, 1024);
+        let t = put_transient(&mut s, 7, 100);
+        // 常规重分类：拒（回滚边界不得被当成资产）。
+        assert!(!s.reclassify_snap(t, SnapRole::Tail));
+        assert!(!s.reclassify_snap_for_session(7, t, SnapRole::Tail));
+        assert_eq!(s.snap_durability(t), Some(SnapDurability::Transient));
+        // 中断专用升级：Transient → Durable + Tail。
+        assert!(s.promote_snap_durable(t, SnapRole::Tail));
+        assert_eq!(s.snap_durability(t), Some(SnapDurability::Durable));
+        assert_eq!(s.snap_role(t), Some(SnapRole::Tail));
+        // 升级后它就是会话资产（计入 session_live）。
+        assert_eq!(s.session_live(7), 1, "升级后必须计入会话资产");
+        // 已持久条目再升级 = 只改角色，不是错误。
+        assert!(s.promote_snap_durable(t, SnapRole::Fork));
+        assert_eq!(s.snap_role(t), Some(SnapRole::Fork));
+        // 不在账 = false（已被逐出，无锚点可救），不许静默假装成功。
+        let gone = SnapKey::at_boundary(ChainHash::new(999));
+        assert!(!s.promote_snap_durable(gone, SnapRole::Tail));
+    }
+
     fn policy(cap: usize) -> SnapAdmitPolicy {
         SnapAdmitPolicy {
             session_cap: cap,
@@ -941,6 +1339,221 @@ mod tests {
             Some(SnapDurability::Durable),
             "耐久档也不能被 Transient 覆盖"
         );
+    }
+
+    /// A0：holder 账只增删引用；不改层/角色/淘汰行为。
+    #[test]
+    fn holder_ledger_add_remove_is_explicit_and_idempotent() {
+        let mut s = StateStore::new(1, 1024);
+        let key = SnapKey::at_boundary(ChainHash::new(0xA0));
+        s.register_snap(key, 1024, Tier::Gpu, SnapDurability::Durable);
+        assert_eq!(s.snap_holder_count(key), Some(0));
+        assert!(!s.snap_is_shared(key));
+
+        assert!(s
+            .add_snap_holder(key, SnapHolder::Session(7))
+            .expect("会话 holder"));
+        assert!(!s
+            .add_snap_holder(key, SnapHolder::Session(7))
+            .expect("重复 holder 幂等"));
+        assert!(s
+            .add_snap_holder(key, SnapHolder::Turn(3))
+            .expect("turn holder"));
+        assert!(s.snap_is_shared(key), "两个不同 holder = 共享");
+        assert_eq!(s.snap_holder_count(key), Some(2));
+        assert!(s
+            .snap_holders(key)
+            .expect("在账")
+            .contains(&SnapHolder::Turn(3)));
+
+        let st = s.stats();
+        assert_eq!(st.snaps_held, 1);
+        assert_eq!(st.snaps_shared, 1);
+        assert_eq!(st.snaps_turn_pinned, 1);
+
+        assert!(s
+            .remove_snap_holder(key, SnapHolder::Turn(3))
+            .expect("移除 turn"));
+        assert!(!s
+            .remove_snap_holder(key, SnapHolder::Turn(3))
+            .expect("重复移除幂等"));
+        assert!(!s.snap_is_shared(key));
+        assert_eq!(s.snap_holder_count(key), Some(1));
+
+        let missing = SnapKey::at_boundary(ChainHash::new(0xA1));
+        assert!(
+            s.add_snap_holder(missing, SnapHolder::Session(7)).is_err(),
+            "不在账必须响亮拒"
+        );
+        assert!(s.snap_holders(missing).is_none());
+        assert_eq!(s.snap_holder_count(missing), None);
+    }
+
+    /// A1：同键重拍保留旧 holder，并登记新会话 holder；generation 递增。
+    #[test]
+    fn re_register_adds_holder_and_bumps_generation() {
+        let mut s = StateStore::new(1, 1024);
+        let key = SnapKey::at_boundary(ChainHash::new(0xA2));
+        s.register_snap_owned(key, 1024, Tier::Gpu, SnapDurability::Durable, 7, 1);
+        assert_eq!(
+            s.snap_holders(key).expect("在账"),
+            &BTreeSet::from([SnapHolder::Session(7)]),
+            "owned 登记自动带 holder"
+        );
+        let g0 = s.snap_generation(key).expect("在账");
+        s.register_snap_owned(key, 1024, Tier::Host, SnapDurability::Durable, 8, 2);
+        assert_eq!(
+            s.snap_holders(key).expect("在账"),
+            &BTreeSet::from([SnapHolder::Session(7), SnapHolder::Session(8)]),
+            "重拍不得清旧 holder，并登记新 holder"
+        );
+        assert_eq!(s.snap_generation(key), Some(g0 + 1), "generation 递增");
+        assert_eq!(
+            s.snap_session(key),
+            Some((8, 2)),
+            "旧 session 字段仍按最新登记走"
+        );
+    }
+
+    /// A1：session 查询按 holders，不再只看主归属。
+    #[test]
+    fn session_snap_keys_follow_holders_not_primary_owner() {
+        let mut s = StateStore::new(1, 1024);
+        let key = SnapKey::at_boundary(ChainHash::new(0xA3));
+        s.register_snap_owned(key, 1024, Tier::Gpu, SnapDurability::Durable, 7, 1);
+        s.register_snap_owned(key, 1024, Tier::Gpu, SnapDurability::Durable, 8, 1);
+        assert_eq!(s.session_snap_keys(7), vec![key], "A 仍持有");
+        assert_eq!(s.session_snap_keys(8), vec![key], "B 也持有");
+        assert_eq!(s.snap_session(key), Some((8, 1)), "主归属是最后写入者");
+        assert!(s.snap_is_shared(key));
+
+        assert_eq!(s.detach_session(7), 1, "只移除 A 的 holder");
+        assert!(s.session_snap_keys(7).is_empty());
+        assert_eq!(s.session_snap_keys(8), vec![key], "B 不受影响");
+        assert_eq!(
+            s.snap_role(key),
+            Some(SnapRole::History),
+            "仍有 B holder，角色不应被 A 的 detach 改写"
+        );
+    }
+
+    /// A1：carry 走 `reclassify_snap_for_session` 时补登记 holder。
+    #[test]
+    fn reclassify_for_session_attaches_holder() {
+        let mut s = StateStore::new(1, 1024);
+        let key = SnapKey::at_boundary(ChainHash::new(0xA4));
+        s.register_snap(key, 1024, Tier::Gpu, SnapDurability::Durable);
+        assert!(s.session_snap_keys(9).is_empty());
+        assert!(s.reclassify_snap_for_session(9, key, SnapRole::Tail));
+        assert_eq!(s.session_snap_keys(9), vec![key]);
+        assert_eq!(s.snap_role(key), Some(SnapRole::Tail));
+        assert_eq!(s.detach_session(9), 1);
+        assert!(s.session_snap_keys(9).is_empty());
+    }
+
+    /// A1：共享 key 禁止原地 rekey；最后一个 holder 释放后才可重挂。
+    #[test]
+    fn rekey_shared_key_is_rejected() {
+        let mut s = StateStore::new(1, 1024);
+        let old = SnapKey::at_boundary(ChainHash::new(0xA5));
+        let new = SnapKey::at_boundary(ChainHash::new(0xA6));
+        s.register_snap_owned(old, 1024, Tier::Gpu, SnapDurability::Durable, 7, 1);
+        s.register_snap_owned(old, 1024, Tier::Gpu, SnapDurability::Durable, 8, 1);
+        assert!(!s.rekey_snap(old, new), "共享 key 不得重挂");
+        assert!(s.locate(old).is_some(), "旧键仍在账");
+        assert!(s.locate(new).is_none(), "不得生成新键");
+
+        assert_eq!(s.detach_session(8), 1);
+        assert!(s.rekey_snap(old, new), "只剩一个 holder 时可重挂");
+        assert!(s.locate(old).is_none());
+        assert!(s.locate(new).is_some());
+        assert_eq!(
+            s.snap_holders(new).expect("新键在账"),
+            &BTreeSet::from([SnapHolder::Session(7)]),
+            "holder 随条目搬走"
+        );
+    }
+
+    /// A1 安全门：共享/Turn pin 不进入全局淘汰候选；单 holder 仍可。
+    #[test]
+    fn shared_and_turn_pinned_keys_are_not_global_evict_candidates() {
+        let mut s = StateStore::new(1, 1024);
+        let kept = put(&mut s, 7, 100, SnapRole::History);
+        s.register_snap_owned(kept, 1024, Tier::Gpu, SnapDurability::Durable, 8, 1);
+        let turn = put(&mut s, 7, 101, SnapRole::History);
+        s.add_snap_holder(turn, SnapHolder::Turn(3))
+            .expect("turn pin");
+        let single = put(&mut s, 7, 102, SnapRole::History);
+        let keys: Vec<SnapKey> = s
+            .evict_candidates(&[])
+            .into_iter()
+            .filter_map(|c| c.snap)
+            .collect();
+        assert!(!keys.contains(&kept), "共享 key 不进全局淘汰面");
+        assert!(!keys.contains(&turn), "Turn pin 不进全局淘汰面");
+        assert!(keys.contains(&single), "单 holder 仍可被选");
+    }
+
+    /// A1 安全门：会话配额替换不得选共享 victim。
+    #[test]
+    fn admission_replace_skips_shared_victim() {
+        let mut s = StateStore::new(1, 1024);
+        let shared = SnapKey::at_boundary(ChainHash::new(0xA7));
+        s.register_snap_owned(shared, 1024, Tier::Gpu, SnapDurability::Durable, 7, 1);
+        s.register_snap_owned(shared, 1024, Tier::Gpu, SnapDurability::Durable, 8, 1);
+        let new = SnapKey::at_boundary(ChainHash::new(0xA8));
+        assert_eq!(
+            s.admit_snap(7, new, SnapDurability::Durable, policy(1), &[]),
+            SnapAdmit::Skip(SnapSkip::SessionFull),
+            "共享 victim 不得被 Replace"
+        );
+    }
+
+    /// A2：drop 拒绝仍持有引用的 key；release 后才允许回收。
+    #[test]
+    fn drop_snap_refuses_holders_until_released() {
+        let mut s = StateStore::new(1, 1024);
+        let key = SnapKey::at_boundary(ChainHash::new(0xA9));
+        s.register_snap_owned(key, 1024, Tier::Gpu, SnapDurability::Durable, 7, 1);
+        assert!(matches!(s.drop_snap(key), Err(StoreError::Busy(_))));
+        let (released, remaining) = s
+            .release_snap_holder(key, SnapHolder::Session(7))
+            .expect("释放 holder");
+        assert!(released);
+        assert_eq!(remaining, 0);
+        assert_eq!(s.drop_snap(key).expect("无主后回收"), 1024);
+        assert!(s.locate(key).is_none());
+    }
+
+    /// A3：Turn pin 阻止全局淘汰；释放 Turn 后 session holder 仍在。
+    #[test]
+    fn turn_pin_blocks_global_evict_and_keeps_session_after_release() {
+        let mut s = StateStore::new(1, 1024);
+        let key = SnapKey::at_boundary(ChainHash::new(0xAA));
+        s.register_snap_owned(key, 1024, Tier::Gpu, SnapDurability::Durable, 7, 1);
+        s.add_snap_holder(key, SnapHolder::Turn(3))
+            .expect("turn pin");
+        assert!(s.snap_has_any_turn_holder(key));
+        assert!(
+            s.evict_candidates(&[]).iter().all(|c| c.snap != Some(key)),
+            "Turn pin 不进全局淘汰"
+        );
+        assert!(matches!(s.drop_snap(key), Err(StoreError::Busy(_))));
+
+        let (released, remaining) = s
+            .release_snap_holder(key, SnapHolder::Turn(3))
+            .expect("释放 Turn");
+        assert!(released);
+        assert_eq!(remaining, 1, "Session holder 仍在");
+        assert!(!s.snap_has_any_turn_holder(key));
+        assert_eq!(s.session_snap_keys(7), vec![key]);
+
+        let (released, remaining) = s
+            .release_snap_holder(key, SnapHolder::Session(7))
+            .expect("释放 Session");
+        assert!(released);
+        assert_eq!(remaining, 0);
+        assert_eq!(s.drop_snap(key).expect("无主后回收"), 1024);
     }
 
     /// 重分类口：存在且持久 ⇒ 改角色；不存在/Transient = false。

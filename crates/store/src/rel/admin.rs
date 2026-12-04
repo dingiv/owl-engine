@@ -41,7 +41,7 @@ impl Rel {
         reserved_slots: usize,
         alloc_slots: usize,
         protect: &Protected,
-    ) -> AdmissionPlan {
+    ) -> StoreResult<AdmissionPlan> {
         let reserved_slots = reserved_slots.max(1);
         let alloc_slots = alloc_slots.max(reserved_slots).max(1);
         let floor_bytes = floor.floor_bytes(
@@ -64,16 +64,16 @@ impl Rel {
                 floor_bytes,
                 base,
                 protect,
-            )
+            )?
         };
-        AdmissionPlan {
+        Ok(AdmissionPlan {
             turn,
             floor,
             ctx_tokens,
             verdict,
             reserved_slots,
             alloc_slots,
-        }
+        })
     }
 
     /// **完整预算 / 超卖落地**校验（`plan_admission` 的第二段）。
@@ -91,7 +91,7 @@ impl Rel {
         floor_bytes: usize,
         base: AdmissionVerdict,
         protect: &Protected,
-    ) -> AdmissionVerdict {
+    ) -> StoreResult<AdmissionVerdict> {
         let inp = self.gate.budget.inputs();
         let slot_bytes = self.leg.slot_bytes().max(1);
         let need_bytes = reserved_slots.saturating_mul(slot_bytes);
@@ -121,7 +121,7 @@ impl Rel {
                 return self.executable_evict_then(floor_bytes, short, protect);
             }
             let tree = self.leg.tree_account();
-            return crate::budget::verdict_for_full(
+            return Ok(crate::budget::verdict_for_full(
                 self.gate.policy.on_full,
                 format!(
                     "完整预算 {reserved_slots} 页(={need_bytes} 字节)放不下：\
@@ -131,7 +131,7 @@ impl Rel {
                     tree.evictable_leaf_bytes,
                     tree.executable_bytes
                 ),
-            );
+            ));
         }
         // 非 Strict = 允许虚拟化：设备只驻工作集，差额必须真的能落到宿主/磁盘。
         // Strict 不做这条（它的全量预算已由上面的 face 检查覆盖）。
@@ -145,17 +145,17 @@ impl Rel {
                     .host_total_slots()
                     .saturating_mul(self.leg.planes());
                 let disk_pages = self
-                    .kv_disk_free_slots()
+                    .kv_disk_free_slots()?
                     .saturating_mul(self.kv_disk_block_bytes().unwrap_or(0).div_ceil(slot_bytes));
                 let room = host_pages.saturating_add(disk_pages);
                 if offload_pages > room {
-                    return crate::budget::verdict_for_full(
+                    return Ok(crate::budget::verdict_for_full(
                         self.gate.policy.on_full,
                         format!(
                             "超卖档溢出 {offload_pages} 页 > 宿主/磁盘可落 {host_pages}+{disk_pages} 页\
                              （ctx {ctx_tokens} tok，驻留 {reserved_slots} 页）"
                         ),
-                    );
+                    ));
                 }
             }
         }
@@ -165,7 +165,7 @@ impl Rel {
                 floor_bytes,
                 need_bytes,
             } => self.executable_evict_then(floor_bytes, need_bytes, protect),
-            other => other,
+            other => Ok(other),
         }
     }
 
@@ -180,25 +180,25 @@ impl Rel {
         floor_bytes: usize,
         short: usize,
         protect: &Protected,
-    ) -> AdmissionVerdict {
+    ) -> StoreResult<AdmissionVerdict> {
         let slot_bytes = self.leg.slot_bytes().max(1);
         let pages = short.div_ceil(slot_bytes).max(1);
         let want = pages.saturating_add(self.leg.slots_free());
         let reclaim = self.plan_need(
             crate::hooks::Need::kv(want, crate::hooks::NeedWhy::Admit),
             protect,
-        );
+        )?;
         if reclaim.deny.is_none() && !reclaim.out.is_empty() {
-            return AdmissionVerdict::EvictThen {
+            return Ok(AdmissionVerdict::EvictThen {
                 floor_bytes,
                 need_bytes: short,
-            };
+            });
         }
         let why = reclaim
             .deny
             .unwrap_or_else(|| "回收单为空（无设备叶/整链候选）".into());
         let tree = self.leg.tree_account();
-        crate::budget::verdict_for_full(
+        Ok(crate::budget::verdict_for_full(
             self.gate.policy.on_full,
             format!(
                 "完整预算放不下且回收不可执行：欠 {short} 字节（{pages} 页），\
@@ -207,7 +207,7 @@ impl Rel {
                 tree.evictable_leaf_bytes,
                 tree.executable_bytes
             ),
-        )
+        ))
     }
 
     /// **提交准入状态**：engine 按 plan 做完后，把**实际值**报给 store。
@@ -422,6 +422,45 @@ impl Rel {
         self.gate.evictable_bytes()
     }
 
+    /// **快照布局规划器配置注入**（boot 由 `Store` 调一次）。
+    pub fn set_snap_plan_cfg(&mut self, cfg: crate::snap_plan::SnapPlanCfg) {
+        self.snap_plan = cfg;
+    }
+
+    /// 当前布局规划器配置（报告/诊断）。
+    pub fn snap_plan_cfg(&self) -> crate::snap_plan::SnapPlanCfg {
+        self.snap_plan
+    }
+
+    /// **共享宿主层的可用字节**（唯一口径：预算余量 + 两腿空转缓冲）。
+    ///
+    /// 为什么必须把空转加回来（2026-12-03 定谳）：`SharedTierBudget::used_bytes()`
+    /// 按设计包含"空转缓冲"（已分配、可立即复用的 pinned 块）。若计划面只看
+    /// `available_bytes()`，这些可复用缓冲就成了"既占预算又不可用"，宿主看起来
+    /// 永远满 —— 实测 resident 950 MiB / 池 8 GiB 却报 `available = 4.3 MiB`，
+    /// 于是把 KV 整链判给磁盘，下一轮再从盘读回（每轮 +55~227 ms TTFT）。
+    ///
+    /// 执行面 `HostTier::free_slots()` 早就把空转加回来了；计划面必须同源。
+    pub fn host_spare_bytes(&self) -> StoreResult<usize> {
+        match self.leg.shared_host_budget() {
+            Some(b) => Ok(b
+                .lock()
+                .map_err(|_| StoreError::Invariant("共享层预算锁中毒".into()))?
+                .available_bytes()
+                .saturating_add(self.leg.host_free_bytes())
+                .saturating_add(self.snap_host_free_bytes())),
+            // 非共享档：两腿各自一本账，等价于各自的 free_slots × 单块字节。
+            None => Ok(self
+                .leg
+                .host_free_slots()?
+                .saturating_mul(self.leg.host_slot_bytes())
+                .saturating_add(
+                    self.snap_host_free_slots()?
+                        .saturating_mul(self.snap_file_bytes()),
+                )),
+        }
+    }
+
     /// **唯一调度入口**(§30):给需求 ⇒ 两腿统一的“谁走谁进/拒”。纯 host、零 I/O。
     ///
     /// 判据全在 [`crate::hooks::plan_capacity`](唯一产地);本方法只做两件事:
@@ -431,7 +470,7 @@ impl Rel {
         &self,
         need: crate::hooks::Need,
         protect: &Protected,
-    ) -> crate::hooks::Verdict {
+    ) -> StoreResult<crate::hooks::Verdict> {
         // **共享池的容量视图**（2026-11-18）：两腿看到的是同一本余量。
         // `plan_capacity` 仍按“KV 槽 / 快照条”两个单位出票，所以这里按需求
         // 字节把总余量**保守切分**（份额之和 ≤ 总余量；不会双算）。
@@ -450,13 +489,21 @@ impl Rel {
             .host_snap_slots
             .saturating_mul(snap_slot)
             .saturating_add(need.snap_bytes);
-        let (host_kv_slots, host_snap_slots) = match self.leg.shared_host_budget() {
-            Some(b) => {
-                let free = b.lock().ok().map(|g| g.available_bytes()).unwrap_or(0);
-                let (kv_bytes, snap_bytes) = split_shared_bytes(free, kv_demand, snap_demand);
-                (kv_bytes / kv_slot, snap_bytes / snap_slot)
-            }
-            None => (self.leg.host_free_slots(), self.snap_host_free_slots()),
+        // **两层「还剩多少」必须同源**（2026-12-03 定谳，别再用第二套口径）。
+        //
+        // `SharedTierBudget::used_bytes()` 按设计**含空转缓冲**（已分配、可复用
+        // 的 pinned 块）。若计划面只用 `available_bytes()`，空转就成了"既占预算
+        // 又不可用"，宿主看起来永远是满的 —— 实测：真实 resident 950 MiB / 池
+        // 8 GiB，而计划面读到 `available = 4.3 MiB`，于是把 KV 整链判给磁盘，
+        // 下一轮再从盘读回（每轮 +55~227 ms 的 TTFT，纯属账目自伤）。
+        //
+        // 执行面 `HostTier::free_slots()` 早已把空转加回来（`free.len() +
+        // shared_free / block`）。计划面必须用同一式子：可用 = 预算余量 +
+        // 两腿空转缓冲。
+        let (host_kv_slots, host_snap_slots) = {
+            let spare = self.host_spare_bytes()?;
+            let (kv_bytes, snap_bytes) = split_shared_bytes(spare, kv_demand, snap_demand);
+            (kv_bytes / kv_slot, snap_bytes / snap_slot)
         };
         let disk_kv_block = self
             .disk
@@ -486,10 +533,13 @@ impl Rel {
             .saturating_add(need.snap_bytes);
         let (disk_kv_slots, disk_snap_slots) = match self.disk.kv.as_ref() {
             Some(d) => {
-                let free = d
-                    .shared_budget()
-                    .and_then(|b| b.lock().ok().map(|g| g.available_bytes()))
-                    .unwrap_or_else(|| d.budget_bytes().saturating_sub(d.used_bytes()));
+                let free = match d.shared_budget() {
+                    Some(b) => b
+                        .lock()
+                        .map_err(|_| StoreError::Invariant("共享层预算锁中毒".into()))?
+                        .available_bytes(),
+                    None => d.budget_bytes().saturating_sub(d.used_bytes()),
+                };
                 let (kv_bytes, snap_bytes) =
                     split_shared_bytes(free, disk_kv_demand, disk_snap_demand);
                 (kv_bytes / disk_kv_block, snap_bytes / disk_snap_block)

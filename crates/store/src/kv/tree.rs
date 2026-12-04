@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::chain::{content_fingerprint, hash_block, BlockTag};
+use crate::error::{StoreError, StoreResult};
 use crate::id::ChainHash;
 
 /// 树里的一格 = 一个逻辑块(内容身份 + 设备绑定)。
@@ -27,6 +28,12 @@ pub(crate) struct Entry {
     pub(crate) fingerprint: u64,
     /// 设备槽绑定(`None` = 条目在 host 层,设备上没有副本)。
     pub(crate) slot: Option<u32>,
+    /// **盘上是否有该内容副本**（`Rel` 在盘层 spill/evict 时维护）。
+    ///
+    /// 为什么树要记这一位：`slot = None` 有两种载体 —— Host 与 Disk。
+    /// 删条目时“宿主副本不在”只有在**盘上也没有**时才是账漂（内容真丢）；
+    /// 盘上有副本时那是正常的 disk-only 条目（2026-12-03 现场 227 次误报）。
+    pub(crate) on_disk: bool,
 }
 
 /// 命中面的一格(逻辑序)。
@@ -140,6 +147,25 @@ impl PrefixTree {
             .map(|e| std::mem::replace(&mut e.slot, slot))
     }
 
+    /// **校验式摘绑定**（F5）：仅当当前绑定 == `expect` 时才摘成 `None`。
+    ///
+    /// 校验与改写落在同一次查表里：不在树里 = `Unknown`，绑定不符 = `Invariant`，
+    /// 两种失败都**零副作用**（树不被改动）。调用方据此才能安全地去减池槽引用。
+    pub(crate) fn take_slot(&mut self, chain: ChainHash, expect: u32) -> StoreResult<()> {
+        let Some(e) = self.entries.get_mut(&chain) else {
+            return Err(StoreError::Unknown(format!("块 {chain:?} 不在缓存树里")));
+        };
+        match e.slot {
+            Some(actual) if actual == expect => {
+                e.slot = None;
+                Ok(())
+            }
+            actual => Err(StoreError::Invariant(format!(
+                "块 {chain:?} 的树绑定 {actual:?} ≠ 池槽 {expect}(账失衡,拒绝摘绑定)"
+            ))),
+        }
+    }
+
     /// 命中查询(**纯查询面:匹配本身要 touch ⇒ 需要 `&mut self`**)。
     ///
     /// 从第一个整块起逐块走父链;任一环缺哈希或指纹不符即停(前缀语义)。
@@ -195,6 +221,11 @@ impl PrefixTree {
         }
         out.reverse();
         out
+    }
+
+    /// 块的孩子数（`>= 2` = 分叉节点；不在树里 = 0）。
+    pub(crate) fn children_of(&self, chain: ChainHash) -> usize {
+        self.entries.get(&chain).map(|e| e.children).unwrap_or(0)
     }
 
     /// 登记一条链(`slots[i]` = 第 i 个逻辑块的设备槽;只登记整块)。
@@ -348,6 +379,7 @@ impl PrefixTree {
                         access,
                         fingerprint,
                         slot,
+                        on_disk: false,
                     },
                 );
                 self.leaf_set.insert(hash);
@@ -453,6 +485,14 @@ impl PrefixTree {
             .filter(|(h, e)| e.children == 0 && self.leaf_set.contains(h))
             .map(|(h, e)| (*h, e.access, e.slot))
             .collect()
+    }
+
+    /// 标记/清除盘层副本（条目不在树 = 忽略；盘账可能比树条目活得久，
+    /// 这是盘层自己的事）。
+    pub(crate) fn set_disk(&mut self, chain: ChainHash, on_disk: bool) {
+        if let Some(e) = self.entries.get_mut(&chain) {
+            e.on_disk = on_disk;
+        }
     }
 
     /// 触达(命中新鲜度)。
@@ -592,6 +632,23 @@ mod tests {
         assert_eq!(up.evicted.len(), 1, "容量 1 ⇒ 逐一");
         assert_eq!(up.evicted[0].1, Some(22), "逐最老叶(块 22 是后插入的叶)");
         assert_eq!(t.matched_blocks(&toks(8), &[]).matched_blocks, 1);
+    }
+
+    /// F5 回归：绑定不符必须响亮拒，且树的绑定**一点都不许动**。
+    #[test]
+    fn take_slot_refuses_mismatch_without_side_effect() {
+        let mut t = PrefixTree::new(4, 8);
+        t.insert(&toks(8), &[7, 8], &[]);
+        let tail = super::super::chain::tail_hash(&toks(8), 4, 2, &[]).expect("尾哈希");
+        let err = t.take_slot(tail, 7).expect_err("池槽 7 ≠ 树绑定 8 必须拒");
+        assert!(matches!(err, StoreError::Invariant(_)), "得 {err:?}");
+        assert_eq!(t.get(tail).and_then(|e| e.slot), Some(8), "拒绝后绑定原样");
+        assert!(
+            t.take_slot(ChainHash::new(0xdead), 8).is_err(),
+            "不在树里也要拒"
+        );
+        t.take_slot(tail, 8).expect("绑定相符才摘");
+        assert_eq!(t.get(tail).and_then(|e| e.slot), None, "摘后为 host 驻留");
     }
 
     #[test]

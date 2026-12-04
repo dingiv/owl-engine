@@ -43,7 +43,7 @@ mod snapshot;
 pub use admission_store::AdmissionStore;
 pub use disk_store::DiskStore;
 pub use snapshot::SnapshotStore;
-pub use state::SnapAssetDrop;
+pub use state::{SnapAssetDrop, SnapDropPlan, SnapRelease};
 mod state;
 
 /// KV 腿几何(boot 装配一次;`block_tokens` 本引擎恒 32 —— 设计卷 §3.6.2)。
@@ -230,6 +230,11 @@ pub struct StoreReport {
     pub host_resident_bytes: usize,
     /// 宿主层空转缓冲字节(真实 RAM;报告必须算上)。
     pub host_free_bytes: usize,
+    /// **共享宿主预算已用字节**（KV + 快照两腿合计；与 `平resident+free` 的差额
+    /// = 未归还的预留/在飞借台 —— 2026-12-03 账目失守的判据面）。
+    pub host_budget_used_bytes: usize,
+    /// 共享宿主预算总量（0 = 未启用共享档）。
+    pub host_budget_total_bytes: usize,
     /// 磁盘层(KV 腿;`None` = 关层)。
     pub disk_kv: Option<crate::disk::DiskStats>,
     /// 磁盘层(状态腿;`None` = 关层)。
@@ -344,7 +349,47 @@ pub struct DiskAttach {
 /// **收编后**(§23.1):KV 腿的全部状态(槽池/内容身份树/宿主物理)只住 [`BlockLeg`];
 /// 本层不另记一份 —— `ledger` 只记 store 自管面(状态腿/保留面/弹性面),
 /// KV 块面的真源 = 腿的报告(`LegStats`)。
+/// **快照与其 KV 边界块的配对视图**（`Rel::snap_kv_pair`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapKvPair {
+    /// 快照所在层。
+    pub snap_tier: crate::Tier,
+    /// 对应 KV 边界块的载体（设备槽/宿主/盘）。
+    pub kv: crate::Carrier,
+}
+
+/// **宿主满时的统一溢写计划**（`Rel::plan_host_spill`）。
+#[derive(Clone, Debug, Default)]
+pub struct HostSpillPlan {
+    /// 先落盘的快照（最冷先走；每条释放多个宿主槽）。
+    pub snaps: Vec<crate::SnapKey>,
+    /// 再落盘的 KV 块（宿主副本确实在场；溢写不丢内容）。
+    pub chains: Vec<crate::ChainHash>,
+}
+
+/// **KV 原子 swap 计划**（A 设备 ↔ B 宿主）。
+///
+/// `out` = A 的设备块与原槽；`incoming` = B 的宿主块与目标槽（复用 A 的槽）。
+/// pieces 是 store 描述的 DMA 片；engine 用临时宿主块执行两段 swap，再
+/// `commit_swap`。槽引用数不增不减。
+#[derive(Clone, Debug, Default)]
+pub struct SwapKvPlan {
+    /// 换出到宿主的 A 块（原设备槽）。
+    pub out: Vec<(ChainHash, u32)>,
+    /// 换入到设备的 B 块（目标槽 = 对应 A 的槽）。
+    pub incoming: Vec<(ChainHash, u32)>,
+    /// A 设备 → 临时宿主，每平面一组片。
+    pub out_pieces: Vec<Vec<SwapPiece>>,
+    /// B 宿主 → A 设备槽，每平面一组片。
+    pub in_pieces: Vec<Vec<SwapPiece>>,
+}
+
+/// **关系层唯一门面**：KV 腿 + 状态腿 + 盘层 + 准入账的组合件。
+///
+/// 字段全部私有；engine 只通过语义方法读取/推进账本，禁止直接拼内部账。
 pub struct Rel {
+    /// **快照布局规划器配置**（密度 / 尾窗 / 会话上限 / 分叉铁钉）。boot 注入。
+    snap_plan: crate::snap_plan::SnapPlanCfg,
     /// attention 块腿(账 + 宿主物理 + 搬运口 —— 唯一状态持有者)。
     ///
     /// 字段私有：engine 只能经 [`Rel::leg`] / [`Rel::leg_mut`] 取用。
@@ -394,8 +439,8 @@ impl Rel {
 
     /// 换驱逐策略(策略对象可换,判据不散 —— §3.2)。
     /// **召回信号转发**(B-4):召回点选中哪些块 ⇒ 策略面(attention-aware LRFU)。
-    pub fn note_recall(&self, selected: &[ChainHash]) {
-        self.gate.evict.note_recall(selected);
+    pub fn note_recall(&self, selected: &[ChainHash]) -> StoreResult<()> {
+        self.gate.evict.note_recall(selected)
     }
 
     /// 驱逐策略名(报告/测试面)。

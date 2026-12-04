@@ -46,6 +46,7 @@
 #![deny(clippy::unwrap_used)]
 #![warn(missing_docs)]
 
+pub mod boot_trim;
 pub mod budget;
 pub mod disk;
 pub mod disk_index;
@@ -64,10 +65,12 @@ pub mod rel;
 pub mod reservations;
 pub mod select;
 pub mod session;
+pub mod snap_plan;
 pub mod shared_budget;
 pub mod state;
 pub mod tier;
 
+pub use boot_trim::{plan_boot_disk_trim, BootDiskGeometry, BootDiskTrimPlan, DiskResident};
 pub use budget::{
     check_admission, Admission, AdmissionVerdict, BudgetInputs, TurnFloor, VramBudget,
 };
@@ -106,9 +109,10 @@ pub use pressure::{PressurePolicy, PressureSignals};
 pub use rel::{
     AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
     KvCheckpointPlan, KvConfig, OpenLoan, Protected, RecallHit, RecallMode, Rel, SnapAssetDrop,
-    SnapEvictPreview, StoreReport, TurnRelease,
+    SnapDropPlan, SnapEvictPreview, SnapRelease, StoreReport, SwapKvPlan, TurnRelease,
 };
 pub use reservations::{Grant, GrantReport, ReservationId, ReservationKind, ReservationLedger};
+pub use snap_plan::{plan as plan_snap_layout, SnapPlan, SnapPlanCfg, SnapPlanInput};
 pub use select::{
     assemble_view, block_mass, coverage_curve, derope_halves_inplace, derope_pair, f16_to_f32_pub,
     f32_to_f16, score_blocks, select, select_recency, BlockSet, IndexStats, MeanKCollector,
@@ -120,7 +124,9 @@ pub use session::{
     Store, TurnLedgerCommit, WrittenPrefixCommit,
 };
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
-pub use state::{SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapRole, SnapSkip, StateStore};
+pub use state::{
+    SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapHolder, SnapRole, SnapSkip, StateStore,
+};
 pub use tier::{
     book_lock, ledger_entry, shared_ledger, tier_budget_of, AssetKind, EventRow, LedgerBook,
     LedgerEntry, Loan, Owner, OwnerRow, SharedLedger, Tier, TierBudget, TierLedger, TierReport,

@@ -30,6 +30,7 @@
 //!
 //! 两相之间状态可变 ⇒ `apply` **重验**:引用变了(`Busy`)只**跳过该条**,不是错误。
 
+use crate::error::StoreResult;
 use crate::id::{ChainHash, SnapKey};
 use crate::leg::BlockLeg;
 use crate::policy::{EvictCandidate, EvictPolicy, Leg};
@@ -183,6 +184,14 @@ impl EvictOut {
     pub fn is_snap(&self) -> bool {
         matches!(self, EvictOut::Snap { .. })
     }
+
+    /// KV 票的链身份（状态腿 = `None`；逐票诊断用）。
+    pub fn chain(&self) -> Option<ChainHash> {
+        match self {
+            EvictOut::Kv { chain, .. } => Some(*chain),
+            EvictOut::Snap { .. } => None,
+        }
+    }
 }
 
 /// **决策单**(§14.2):谁走 / 谁进 / 拒。
@@ -294,14 +303,63 @@ pub fn plan_capacity(
     protect_chains: &[ChainHash],
     protect_snaps: &[SnapKey],
     room: Room,
-) -> Verdict {
-    if !room.host_enabled {
+) -> StoreResult<Verdict> {
+    let mut v = if !room.host_enabled {
         plan_gpu_only(kv, state, policy, need, protect_chains, protect_snaps, room)
     } else if room.disk_enabled {
         plan_gpu_host_disk(kv, state, policy, need, protect_chains, protect_snaps, room)
     } else {
         plan_gpu_host(kv, state, policy, need, protect_chains, protect_snaps, room)
-    }
+    }?;
+    // A6：同一 chain 只出一张票；设备面总量封顶 `缺口 + headroom`。
+    // HostPressure 的 Disk 票不按设备槽预算截断（它搬的是宿主前缀）。
+    let host_only = need.host_kv_slots > 0 || need.host_snap_slots > 0;
+    let force = matches!(
+        need.why,
+        NeedWhy::Pressure | NeedWhy::Idle | NeedWhy::HostPressure
+    );
+    let kv_goal = if force {
+        need.slots
+            .min(kv.slots_total().saturating_sub(kv.slots_free()))
+    } else {
+        need.slots.saturating_sub(kv.slots_free())
+    };
+    let budget = (!host_only && need.slots > 0).then(|| kv_goal.saturating_add(HOST_TAIL_HEADROOM));
+    sanitize_kv_tickets(&mut v, budget);
+    Ok(v)
+}
+
+/// A6：同一 chain 去重；`budget` = Host/Drop 设备票的总 span 上限。
+/// Disk 票不计入设备预算（它腾的是宿主，不是设备槽）。
+fn sanitize_kv_tickets(v: &mut Verdict, budget: Option<usize>) {
+    let mut seen: std::collections::BTreeSet<ChainHash> = std::collections::BTreeSet::new();
+    let mut used = 0usize;
+    v.out.retain_mut(|item| {
+        let EvictOut::Kv { chain, sink, span } = item else {
+            return true;
+        };
+        if !seen.insert(*chain) {
+            return false;
+        }
+        if *sink == Sink::Disk {
+            return true;
+        }
+        let Some(budget) = budget else {
+            return true;
+        };
+        if used >= budget {
+            return false;
+        }
+        let remain = budget - used;
+        if *span > remain {
+            *span = remain;
+        }
+        if *span == 0 {
+            return false;
+        }
+        used = used.saturating_add(*span);
+        true
+    });
 }
 
 /// **单池档：只有 GPU。** 没有下一级可移，缺口只能 `Drop`。
@@ -317,10 +375,10 @@ pub fn plan_gpu_only(
     protect_chains: &[ChainHash],
     protect_snaps: &[SnapKey],
     _room: Room,
-) -> Verdict {
+) -> StoreResult<Verdict> {
     let mut v = Verdict::default();
     if need.is_zero() {
-        return v;
+        return Ok(v);
     }
     let force = matches!(
         need.why,
@@ -332,7 +390,7 @@ pub fn plan_gpu_only(
         && need.host_kv_slots == 0
         && need.host_snap_slots == 0
     {
-        return v;
+        return Ok(v);
     }
     // 单池档没有宿主/磁盘，宿主压力目标无处可去 ⇒ 响亮拒，不假装成功。
     if need.host_kv_slots > 0 || need.host_snap_slots > 0 {
@@ -342,7 +400,7 @@ pub fn plan_gpu_only(
             need.host_kv_slots,
             need.host_snap_slots
         ));
-        return v;
+        return Ok(v);
     }
     let kv_goal = if force {
         need.slots
@@ -367,7 +425,7 @@ pub fn plan_gpu_only(
                 .filter(|c| c.tier == Tier::Gpu),
         );
     }
-    for c in order_candidates(policy, cands, state) {
+    for c in order_candidates(policy, cands, state)? {
         if got_slots >= kv_goal && got_snap >= snap_goal {
             break;
         }
@@ -396,7 +454,8 @@ pub fn plan_gpu_only(
             }
             Leg::State => {
                 let Some(key) = c.snap else { continue };
-                if got_snap >= snap_goal {
+                if got_snap >= snap_goal || !state.snap_drop_allowed(key) {
+                    // A4：共享/Turn pin 不 Drop；单 Session 软 holder 允许无下一层时 Drop。
                     continue;
                 }
                 v.out.push(EvictOut::Snap {
@@ -421,7 +480,7 @@ pub fn plan_gpu_only(
             snap_goal.saturating_sub(got_snap)
         ));
     }
-    v
+    Ok(v)
 }
 
 /// **双池档：GPU + Host。** 设备缺口先 `GPU → Host`；宿主也装不下时才
@@ -434,7 +493,7 @@ pub fn plan_gpu_host(
     protect_chains: &[ChainHash],
     protect_snaps: &[SnapKey],
     room: Room,
-) -> Verdict {
+) -> StoreResult<Verdict> {
     let mut room = room;
     room.disk_enabled = false;
     room.disk_kv_slots = 0;
@@ -471,10 +530,10 @@ pub fn plan_gpu_host_disk(
     protect_chains: &[ChainHash],
     protect_snaps: &[SnapKey],
     room: Room,
-) -> Verdict {
+) -> StoreResult<Verdict> {
     let mut v = Verdict::default();
     if need.is_zero() {
-        return v;
+        return Ok(v);
     }
     let force = matches!(
         need.why,
@@ -489,7 +548,7 @@ pub fn plan_gpu_host_disk(
         && need.host_kv_slots == 0
         && need.host_snap_slots == 0
     {
-        return v;
+        return Ok(v);
     }
 
     let slot_bytes = kv.slot_bytes().max(1);
@@ -535,6 +594,8 @@ pub fn plan_gpu_host_disk(
     // =526 < 链=786），轮零认为"房间够"不腾、轮一又装不下任何链 ⇒ 计划死锁
     // （2026-11-08 长活服务第 7 轮定谳：每拍只凑 5–6 槽，24k turn 必 500）。
     let mut cands: Vec<EvictCandidate> = Vec::new();
+    // 诊断快照：轮一入场时的候选数与首条设备块（`cands` 随后按值消费）。
+    let mut diag_cands = (0usize, 0usize);
     if got_slots < kv_goal {
         let want = (kv_goal - got_slots).max(1);
         for c in kv.chain_offload_candidates_soft(want) {
@@ -554,7 +615,11 @@ pub fn plan_gpu_host_disk(
                 chain: Some(c.tail),
                 snap: None,
             });
+            if diag_cands.0 == 0 {
+                diag_cands = (1, c.dev_blocks);
+            }
         }
+        diag_cands.0 = diag_cands.0.max(cands.len());
     }
 
     // ── 轮零：宿主满 ⇒ 先腾宿主位（否则轮一无位可出票） ─────────────────────
@@ -576,29 +641,41 @@ pub fn plan_gpu_host_disk(
         // 轮一又装不下任何链 ⇒ 计划死锁（2026-11-08 长活服务第 7 轮定谳：
         // 每拍只凑 5–6 槽，24k turn 必 500）。
         //
-        // 正解：按轮一的**实际出票顺序**（LRU）累计到 goal —— 每沉一条链就吃掉
-        // 它自己那么多宿主槽 ⇒ 需要 `Σ span`（不是最大 span，也不是缺口）。
+        // **口径必须与轮一的出票形状一致**（2026-12-03 fork 现场定谳）：
+        // 轮一自 2026-11-29 起搬的是**尾段**（`host_tail_span` = `remain + headroom`），
+        // 不再是整链；旧实现按"每沉一条链就吃掉整条链的宿主槽"累计 `Σ span`
+        // ⇒ 两条 1213 块的链算成 2426 槽需求，把本来只要 1220 槽的缺口放大
+        // 一倍：先整链搬盘、再丢宿主 1219 块（内容真丢、树从 6 叶掉到 4 叶）。
         let mut acc = 0usize;
-        let mut need_room = 0usize;
         for c in &cands {
             if acc >= want {
                 break;
             }
-            let span = (c.bytes / slot_bytes).max(1);
-            need_room = need_room.saturating_add(span);
-            acc = acc.saturating_add(span);
+            acc = acc.saturating_add((c.bytes / slot_bytes).max(1));
         }
         // 候选凑不满 goal ⇒ 腾了也白腾（真正不足由轮二按政策处理）；
         // 需求比整个宿主预算还大 ⇒ 腾空也装不下（F4“链 > 宿主”档），不做无谓牺牲。
-        let mut short = if acc >= want && need_room <= kv.host_total_slots() {
+        let need_room = if acc >= want {
+            want.saturating_add(HOST_TAIL_HEADROOM).min(acc)
+        } else {
+            0
+        };
+        let mut short = if need_room > 0 && need_room <= kv.host_total_slots() {
             min0 = Some(need_room);
             need_room.saturating_sub(kv_host_room)
         } else {
             0
         };
         if short > 0 && disk_kv > 0 {
-            // 整链搬盘（与轮 1.5 同判据：半链无复用价值）；执行序在下文 Host 票之前
-            for (tail, span, _) in kv.host_chain_candidates(&picked) {
+            // 整链搬盘（与轮 1.5 同判据：半链无复用价值）；执行序在下文 Host 票之前。
+            //
+            // **必须排除保护面**（2026-12-03 两长上下文轮转现场）：旧实现只防
+            // `picked`，宿主满时会把**当前请求自己的前缀**整链搬盘，随后回灌
+            // 又要从盘读回来（实测每轮多 93 ms 盘→宿主 + 630 MiB 写放大）。
+            // 与下面 host-prune 分支的 `prune_protect` 同一律。
+            let mut spill_protect = picked.clone();
+            spill_protect.extend_from_slice(protect_chains);
+            for (tail, span, _) in kv.host_chain_candidates(&spill_protect) {
                 if short == 0 {
                     break;
                 }
@@ -620,6 +697,52 @@ pub fn plan_gpu_host_disk(
         if short > 0 {
             // 盘也装不下（或无盘层）⇒ 丢宿主最冷：从链尾向内削，前缀留着。
             //
+            // ── **轮零.4：先让快照让位**（2026-12-03 用户裁决） ─────────────
+            //
+            // 律：**KV 是恢复面，快照是加速面** —— 宿主侧与盘侧同一条律。
+            // 盘侧早就写了"快照绝不再逐 KV"，宿主侧却直接丢宿主 KV、快照躺着
+            // 不动。6×40K 规模实测：宿主 760 MiB 快照 + 2.3 GiB KV，回灌要位时
+            // 丢了 15,714 块 KV（内容真丢），而盘上还空着 2.3 GiB。
+            //
+            // 次序与三层级律一致：能搬盘就搬盘（内容留）→ 搬不动才丢快照 →
+            // 最后才轮到宿主 KV（下面那段）。
+            if short > 0 {
+                let mut snap_cands: Vec<EvictCandidate> = state
+                    .evict_candidates(protect_snaps)
+                    .into_iter()
+                    .filter(|c| c.tier == Tier::Host && c.snap.is_some())
+                    .filter(|c| {
+                        c.snap
+                            .is_some_and(|k| {
+                                state.snap_durability(k) != Some(SnapDurability::Transient)
+                            })
+                    })
+                    .collect();
+                snap_cands = order_snap_victims(policy, snap_cands, state)?;
+                for c in snap_cands {
+                    if short == 0 {
+                        break;
+                    }
+                    let Some(key) = c.snap else { continue };
+                    if !state.snap_drop_allowed(key) {
+                        continue;
+                    }
+                    // 有盘位先搬盘（内容不丢），否则才丢；一张快照按
+                    // `snap_bytes / slot_bytes` 折成 KV 槽。
+                    let sink = if disk_snap > 0 {
+                        disk_snap -= 1;
+                        Sink::Disk
+                    } else {
+                        Sink::Drop
+                    };
+                    let freed = c.bytes.div_ceil(slot_bytes).max(1);
+                    v.out.push(EvictOut::Snap { key, sink });
+                    short = short.saturating_sub(freed);
+                    kv_host_room += freed;
+                    host_relief = true;
+                }
+            }
+
             // ⚠️ **一张票可带 span**（只跨连续的宿主块）：旧实现一链一票只丢 1 块，
             // 而宿主里往往只有几条长链 ⇒ 要腾 786 槽却只能出 4 票（2026-11-08
             // 第 7 轮：轮零腾不动 ⇒ 轮一继续零票）。执行侧 `prune_branch(span)`
@@ -669,6 +792,8 @@ pub fn plan_gpu_host_disk(
             {
                 crate::state::SnapRole::History => (1, c.last_use, 0),
                 crate::state::SnapRole::Tail => (2, c.depth as u64, c.last_use),
+                // 分叉锚点：淘汰序最后（分支复用的唯一入口）。
+                crate::state::SnapRole::Fork => (3, c.depth as u64, c.last_use),
             }
         };
         let gpu = order_snap_victims(
@@ -684,7 +809,7 @@ pub fn plan_gpu_host_disk(
                 })
                 .collect(),
             state,
-        );
+        )?;
         let host = order_snap_victims(
             policy,
             state
@@ -693,7 +818,7 @@ pub fn plan_gpu_host_disk(
                 .filter(|c| c.tier == Tier::Host && c.snap.is_some())
                 .collect(),
             state,
-        );
+        )?;
         // 需要几张 GPU 快照下沉才能覆盖 snap_goal。
         let mut need = 0usize;
         let mut bytes = 0usize;
@@ -711,6 +836,9 @@ pub fn plan_gpu_host_disk(
                 break;
             }
             let Some(key) = h.snap else { continue };
+            if !state.snap_drop_allowed(key) {
+                continue;
+            }
             v.out.push(EvictOut::Snap {
                 key,
                 sink: Sink::Drop,
@@ -727,7 +855,7 @@ pub fn plan_gpu_host_disk(
                 .filter(|c| c.tier == Tier::Gpu),
         );
     }
-    for c in order_candidates(policy, cands, state) {
+    for c in order_candidates(policy, cands, state)? {
         if got_slots >= kv_goal && got_snap >= snap_goal {
             break;
         }
@@ -829,7 +957,7 @@ pub fn plan_gpu_host_disk(
                     }),
             );
         }
-        for c in order_candidates(policy, cands15, state) {
+        for c in order_candidates(policy, cands15, state)? {
             if disk_kv == 0 && disk_snap == 0 {
                 break;
             }
@@ -875,6 +1003,13 @@ pub fn plan_gpu_host_disk(
                     });
                     disk_snap -= 1;
                     got_host_snap += 1;
+                    // **设备侧“腾出字节”也要记账**（2026-12-04）：
+                    // Disk 票把快照搬出设备，等价于满足了 `snap_goal`；
+                    // 旧实现只加 `got_host_snap` ⇒ 缺口没凑够也不 deny
+                    // （计划面静默欠账，S11 门抓到）。
+                    if !host_disk_only {
+                        got_snap += c.bytes;
+                    }
                     host_relief_host = true;
                 }
             }
@@ -917,7 +1052,7 @@ pub fn plan_gpu_host_disk(
             );
         }
         n_cands2 = cands2.len();
-        for c in order_candidates(policy, cands2, state) {
+        for c in order_candidates(policy, cands2, state)? {
             if got_slots >= kv_goal && got_snap >= snap_goal {
                 break;
             }
@@ -992,7 +1127,8 @@ pub fn plan_gpu_host_disk(
                 }
                 Leg::State => {
                     let Some(key) = c.snap else { continue };
-                    if got_snap >= snap_goal {
+                    if got_snap >= snap_goal || !state.snap_drop_allowed(key) {
+                        // A4：共享/Turn pin 不 Drop；单 Session 软 holder 允许无下一层时 Drop。
                         continue;
                     }
                     v.out.push(EvictOut::Snap {
@@ -1005,12 +1141,42 @@ pub fn plan_gpu_host_disk(
         }
     }
 
+    // **诊断（低频）**：有设备叶候选、零 Host 票、却走了 Drop —— 说明轮一
+    // 的"宿主余位"判据与轮二的候选面不一致。这一行直接给出三个数：
+    // 候选首条的设备块数 / 轮一入场余位 / 当前余位（2026-12-03 fork 现场）。
+    let n_host_tickets = v
+        .out
+        .iter()
+        .filter(|o| o.sink() == Sink::Host)
+        .count();
+    let n_drop_tickets = v
+        .out
+        .iter()
+        .filter(|o| o.sink() == Sink::Drop)
+        .count();
+    if n_host_tickets == 0 && n_drop_tickets > 0 && diag_cands.0 > 0 {
+        owl_shared::log_info!(
+            "store",
+            "分叉诊断: 候选 {} 条 / 首条设备块 {} / 轮一余位 {} / 现余位 {} / 目标 {} 块",
+            diag_cands.0,
+            diag_cands.1,
+            host_room0,
+            kv_host_room,
+            kv_goal
+        );
+    }
+
     // ── ③ 仍不足 ⇒ 拒(不许动活跃面;腾过宿主的一拍不算"凑不够") ──────────
     let host_kv_short = got_host_kv < host_kv_goal;
     let host_snap_short = got_host_snap < host_snap_goal;
+    // **“下一拍还能继续搬”才算乐观**（2026-12-04）：
+    // 旧判据只要本轮出过一张 relief 票就不 deny —— 盘位只有 1、需求 3 张时，
+    // 下一拍已无盘可写，缺口永远补不上却不报账（S11 门抓到）。
+    // 现在要求：出过票 **且** 盘层还有余位，才把缺口留到下一拍。
+    let relief_has_next = (host_relief || host_relief_host) && (disk_kv > 0 || disk_snap > 0);
     if host_kv_short
         || host_snap_short
-        || (!host_relief && !host_relief_host && (got_slots < kv_goal || got_snap < snap_goal))
+        || (!relief_has_next && (got_slots < kv_goal || got_snap < snap_goal))
     {
         let mut why = format!(
             "{} 判据:KV 需求 {} 槽(自由 {}),状态腿需求 {} B,宿主需求 {} KV 块/{} 快照;\
@@ -1046,7 +1212,7 @@ pub fn plan_gpu_host_disk(
         }
         v.deny = Some(why);
     }
-    v
+    Ok(v)
 }
 
 /// **同一会话组内只重排状态腿**（v4）：KV 候选位置不变，快照按
@@ -1064,7 +1230,7 @@ fn order_state_in_session(group: &mut [EvictCandidate], state: &StateStore) {
     if idx.len() < 2 {
         return;
     }
-    let mut snaps: Vec<EvictCandidate> = idx.iter().map(|&i| group[i]).collect();
+    let mut snaps: Vec<EvictCandidate> = idx.iter().map(|&i| group[i].clone()).collect();
     // `sort_by_key` 稳定 ⇒ History 保留 policy 的 LRU/LRFU 序。
     snaps.sort_by_key(|c| {
         let Some(k) = c.snap else {
@@ -1076,6 +1242,8 @@ fn order_state_in_session(group: &mut [EvictCandidate], state: &StateStore) {
         match state.snap_role(k).unwrap_or(SnapRole::History) {
             SnapRole::History => (1, 0, 0),
             SnapRole::Tail => (2, c.depth, 0),
+            // 分叉锚点：同组内排在 Tail 之后（最后才动）。
+            SnapRole::Fork => (3, c.depth, 0),
         }
     });
     for (slot, c) in idx.into_iter().zip(snaps) {
@@ -1092,7 +1260,7 @@ pub(crate) fn order_candidates(
     policy: &dyn EvictPolicy,
     cands: Vec<EvictCandidate>,
     state: &StateStore,
-) -> Vec<EvictCandidate> {
+) -> StoreResult<Vec<EvictCandidate>> {
     // ① **事实档**:`Transient` 快照最前(生成段,逐出即丢、零代价)
     let mut first: Vec<EvictCandidate> = Vec::new();
     let mut rest: Vec<EvictCandidate> = Vec::new();
@@ -1107,7 +1275,7 @@ pub(crate) fn order_candidates(
             rest.push(c);
         }
     }
-    policy.order(&mut first);
+    policy.order(&mut first)?;
 
     // ② **会话档 + 策略档（2026-10-23 改判：去掉"深度为主键"）**
     //
@@ -1150,12 +1318,12 @@ pub(crate) fn order_candidates(
         Vec::with_capacity(groups.values().map(|g| g.len()).sum());
     for k in keys {
         if let Some(mut g) = groups.remove(&k) {
-            policy.order(&mut g);
+            policy.order(&mut g)?;
             order_state_in_session(&mut g, state);
             ordered.extend(g);
         }
     }
-    first.into_iter().chain(ordered).collect()
+    Ok(first.into_iter().chain(ordered).collect())
 }
 
 /// 同一角色内按会话冷度分组，再交给策略/深度序。
@@ -1163,7 +1331,7 @@ fn order_snap_role_group(
     policy: &dyn EvictPolicy,
     group: Vec<EvictCandidate>,
     tail_by_depth: bool,
-) -> Vec<EvictCandidate> {
+) -> StoreResult<Vec<EvictCandidate>> {
     let mut sess_cold: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     for c in &group {
         let e = sess_cold.entry(c.session).or_insert(u64::MAX);
@@ -1191,57 +1359,58 @@ fn order_snap_role_group(
                 g.sort_by_key(|c| (c.depth, c.last_use));
             } else {
                 // History：局部密度优先（与 `StateStore::admit_snap` 同一口径）。
-                order_uniform_history(policy, &mut g);
+                order_uniform_history(policy, &mut g)?;
             }
             out.extend(g);
         }
     }
-    out
+    Ok(out)
 }
 
 /// **History 快照的均匀性出序**：反复删“左右相邻 gap 之和最小”的内部点。
 ///
 /// 与 `StateStore::admit_snap` 的单次 victim 选择同一口径：从密集处先削，
 /// 端点保留；少于 3 个点时回退到 `EvictPolicy`（通常是 LRU）。
-fn order_uniform_history(policy: &dyn EvictPolicy, group: &mut Vec<EvictCandidate>) {
+fn order_uniform_history(
+    policy: &dyn EvictPolicy,
+    group: &mut Vec<EvictCandidate>,
+) -> StoreResult<()> {
     if group.len() < 3 {
-        policy.order(group);
-        return;
+        return policy.order(group);
     }
     let mut remaining: Vec<EvictCandidate> = group.clone();
     let mut out = Vec::with_capacity(group.len());
     while remaining.len() >= 3 {
-        let mut best: Option<(u128, u128, u64, usize, usize)> = None;
-        for i in 1..remaining.len() - 1 {
-            let left = remaining[i].depth.saturating_sub(remaining[i - 1].depth) as u128;
-            let right = remaining[i + 1].depth.saturating_sub(remaining[i].depth) as u128;
-            let key = (
-                left + right,
-                left.max(right),
-                remaining[i].last_use,
-                remaining[i].depth,
-                i,
-            );
-            let better = match best {
-                None => true,
-                Some((sum, max_side, last_use, depth, _)) => {
-                    key.0 < sum
-                        || (key.0 == sum
-                            && (key.1 < max_side
-                                || (key.1 == max_side
-                                    && (key.2 < last_use || (key.2 == last_use && key.3 < depth)))))
-                }
-            };
-            if better {
-                best = Some(key);
+        // F10：len ≥ 3 ⇒ 内部点 `1..len-1` 至少有一个。第一个内部点直接作初值，
+        // 类型上即非空，无需 `Option` / `expect`。比较 = 四元组字典序（与原 `better`
+        // 逻辑等价），并列时取下标靠前者（严格小于才替换）。
+        let mut best = uniform_gap_key(&remaining, 1);
+        for i in 2..remaining.len() - 1 {
+            let key = uniform_gap_key(&remaining, i);
+            if (key.0, key.1, key.2, key.3) < (best.0, best.1, best.2, best.3) {
+                best = key;
             }
         }
-        let idx = best.expect("len>=3 ⇒ 必有内部点").4;
-        out.push(remaining.remove(idx));
+        out.push(remaining.remove(best.4));
     }
-    policy.order(&mut remaining);
+    policy.order(&mut remaining)?;
     out.extend(remaining);
     *group = out;
+    Ok(())
+}
+
+/// 均匀性出序的内部点键：`(左右 gap 之和, 较大 gap, last_use, depth, 下标)`，越小越先逐。
+/// 要求 `1 <= i <= len-2`（调用方保证；越界即结构性错误，由索引检查兜底）。
+fn uniform_gap_key(rem: &[EvictCandidate], i: usize) -> (u128, u128, u64, usize, usize) {
+    let left = rem[i].depth.saturating_sub(rem[i - 1].depth) as u128;
+    let right = rem[i + 1].depth.saturating_sub(rem[i].depth) as u128;
+    (
+        left + right,
+        left.max(right),
+        rem[i].last_use,
+        rem[i].depth,
+        i,
+    )
 }
 
 /// **快照槽位出序**(专用;2026-10-23 —— 与 KV 块的"末端先削"脱钩)。
@@ -1261,11 +1430,12 @@ pub(crate) fn order_snap_victims(
     policy: &dyn EvictPolicy,
     cands: Vec<EvictCandidate>,
     state: &StateStore,
-) -> Vec<EvictCandidate> {
+) -> StoreResult<Vec<EvictCandidate>> {
     use crate::state::{SnapDurability, SnapRole};
     let mut transient = Vec::new();
     let mut history = Vec::new();
     let mut tail = Vec::new();
+    let mut fork = Vec::new();
     for c in cands {
         let is_transient =
             c.snap.and_then(|k| state.snap_durability(k)) == Some(SnapDurability::Transient);
@@ -1280,14 +1450,16 @@ pub(crate) fn order_snap_victims(
         {
             SnapRole::History => history.push(c),
             SnapRole::Tail => tail.push(c),
+            SnapRole::Fork => fork.push(c),
         }
     }
     // 注意:这不是 pin。任何角色在空间不足时都会被逐出;Tail 只是最后被选中。
-    policy.order(&mut transient);
+    policy.order(&mut transient)?;
     let mut out = transient;
-    out.extend(order_snap_role_group(policy, history, false));
-    out.extend(order_snap_role_group(policy, tail, true));
-    out
+    out.extend(order_snap_role_group(policy, history, false)?);
+    out.extend(order_snap_role_group(policy, tail, true)?);
+    out.extend(order_snap_role_group(policy, fork, true)?);
+    Ok(out)
 }
 
 // **自证(§30.4)**:判据唯一由本文件的 `plan_capacity` 承担 ——
@@ -1315,6 +1487,80 @@ mod tests {
         }
     }
 
+    /// A6：同 chain 去重；设备票总量封顶；Disk 票不占设备预算。
+    /// F10 回归：均匀性出序并列时取 depth 小者（口径与重写前一致）。
+    #[test]
+    fn uniform_history_tie_breaks_by_depth() {
+        // depth 0/1/5/6：内部点 1 与 2 的 (gap 和, 最大 gap) 并列 ⇒ depth 小者先逐
+        let mut g = vec![
+            cand(1, 0, 5, 1),
+            cand(1, 1, 5, 2),
+            cand(1, 5, 5, 3),
+            cand(1, 6, 5, 4),
+        ];
+        order_uniform_history(&crate::policy::LruPolicy, &mut g).expect("出序");
+        assert_eq!(g[0].depth, 1, "并列时 depth 小者先逐");
+        assert_eq!(g[1].depth, 5);
+    }
+
+    #[test]
+    fn kv_tickets_are_deduped_and_device_budget_capped() {
+        let c1 = ChainHash::new(1);
+        let c2 = ChainHash::new(2);
+        let c3 = ChainHash::new(3);
+        let mut v = Verdict {
+            out: vec![
+                EvictOut::Kv {
+                    chain: c1,
+                    sink: Sink::Drop,
+                    span: 100,
+                },
+                EvictOut::Kv {
+                    chain: c1,
+                    sink: Sink::Host,
+                    span: 50,
+                },
+                EvictOut::Kv {
+                    chain: c2,
+                    sink: Sink::Host,
+                    span: 100,
+                },
+                EvictOut::Kv {
+                    chain: c3,
+                    sink: Sink::Disk,
+                    span: 999,
+                },
+                EvictOut::Snap {
+                    key: SnapKey::at_boundary(ChainHash::new(9)),
+                    sink: Sink::Drop,
+                },
+            ],
+            ..Verdict::default()
+        };
+        sanitize_kv_tickets(&mut v, Some(120));
+        let kv: Vec<(ChainHash, Sink, usize)> = v
+            .out
+            .iter()
+            .filter_map(|o| match o {
+                EvictOut::Kv { chain, sink, span } => Some((*chain, *sink, *span)),
+                EvictOut::Snap { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            kv,
+            vec![
+                (c1, Sink::Drop, 100),
+                (c2, Sink::Host, 20),
+                (c3, Sink::Disk, 999),
+            ],
+            "c1 重复被去重；c2 被预算截断；Disk 不受设备预算"
+        );
+        assert!(
+            v.out.iter().any(|o| o.is_snap()),
+            "快照票不得被 KV 预算误删"
+        );
+    }
+
     /// **树形分叉的出序**（2026-10-23 改判）：叶之间按**冷热**（历史更久的那枝先），
     /// 不按深度 —— 深度与"这一枝有多冷"无关，深度优先会把刚用过的活尾巴先逐掉。
     #[test]
@@ -1326,7 +1572,7 @@ mod tests {
             cand(1, 3, 5, 2),    // 很浅,但最冷(旧分叉)
             cand(1, 50, 200, 3), // 更深更新
         ];
-        let order = order_candidates(policy.as_ref(), cands, &state);
+        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
         assert_eq!(
             order[0].chain,
             Some(ChainHash::new(2)),
@@ -1349,7 +1595,7 @@ mod tests {
             cand(7, 90, 1000, 2), // 同会话刚用过的活尾巴
             cand(9, 3, 500, 3),   // 真正更冷的会话
         ];
-        let order = order_candidates(policy.as_ref(), cands, &state);
+        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
         assert_eq!(order[0].session, 9, "应按会话最近使用排，而不是最老前缀");
         assert_eq!(order[0].chain, Some(ChainHash::new(3)));
     }
@@ -1370,7 +1616,7 @@ mod tests {
         let mut hot = cand(7, 1, 5, 1);
         hot.protect_weight = crate::policy::PROTECT_WEIGHT;
         let cold = cand(7, 2, 10, 2);
-        let order = order_candidates(policy.as_ref(), vec![hot, cold], &state);
+        let order = order_candidates(policy.as_ref(), vec![hot, cold], &state).expect("出序");
         assert_eq!(order[0].chain, Some(ChainHash::new(2)), "普通缓存先走");
         assert_eq!(order[1].chain, Some(ChainHash::new(1)), "保护块排最后");
     }
@@ -1383,7 +1629,8 @@ mod tests {
         let mut protected = cand(7, 9, 5, 1);
         protected.protect_weight = crate::policy::PROTECT_WEIGHT;
         let normal = cand(9, 1, 10, 2);
-        let order = order_candidates(policy.as_ref(), vec![protected, normal], &state);
+        let order =
+            order_candidates(policy.as_ref(), vec![protected, normal], &state).expect("出序");
         assert_eq!(order[0].session, 9, "普通会话先走");
         assert_eq!(order[1].session, 7, "受保护会话排后");
     }
@@ -1398,7 +1645,7 @@ mod tests {
             cand(9, 2, 10, 2),   // 冷会话
             cand(7, 80, 950, 3),
         ];
-        let order = order_candidates(policy.as_ref(), cands, &state);
+        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
         assert_eq!(order[0].chain, Some(ChainHash::new(2)), "冷会话先走");
     }
 
@@ -1413,7 +1660,7 @@ mod tests {
         let mut cold = cand(9, 1, 10, 2);
         cold.leg = Leg::State;
         cold.snap = Some(SnapKey::at_boundary(ChainHash::new(12)));
-        let order = order_snap_victims(policy.as_ref(), vec![hot, cold], &state);
+        let order = order_snap_victims(policy.as_ref(), vec![hot, cold], &state).expect("出序");
         assert_eq!(
             order[0].snap,
             Some(SnapKey::at_boundary(ChainHash::new(12))),
@@ -1449,11 +1696,12 @@ mod tests {
         );
         let cands = state.evict_candidates(&[]);
         let policy = EvictPolicyKind::Lru.build();
-        let order = order_candidates(policy.as_ref(), cands, &state);
+        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
         assert_eq!(order[0].snap, Some(history), "History 先于更冷的 Tail");
         assert_eq!(order[1].snap, Some(tail));
 
-        let order = order_snap_victims(policy.as_ref(), state.evict_candidates(&[]), &state);
+        let order =
+            order_snap_victims(policy.as_ref(), state.evict_candidates(&[]), &state).expect("出序");
         assert_eq!(order[0].snap, Some(history), "专用快照序同样 History 先走");
         assert_eq!(order[1].snap, Some(tail));
     }
