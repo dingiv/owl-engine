@@ -41,6 +41,7 @@ type FiRunFn = unsafe extern "C" fn(
     i32,
     i32,
     i32,
+    i32,
     f32,
     *const std::ffi::c_void,
     *mut std::ffi::c_void,
@@ -72,6 +73,13 @@ struct PlanKey {
     hkv: usize,
     hd: usize,
     page: usize,
+    /// **滑窗**(−1 = 关;≥ 0 = 可见 token 数 − 1)。
+    ///
+    /// 为什么必须分键:上游 `scheduler.cuh` 用
+    /// `effective_kv_len = min(window_left + cta_tile_q, kv_len)` 决定每序列
+    /// 的 `num_chunks_kv`、`o_indptr`、`merge_indptr` 与瓦片数 —— 两个窗口
+    /// 是**两张表**;不分键会让先到者覆盖后到者(静默错值)。
+    window_left: i32,
     /// **plan 的 KV 元素字节**(1=fp8 / 2=f16;分键,避免两臂互相复用)
     kv_bytes: usize,
     /// **批化**(2026-11-27 M2b):序列数与逐序列 `(q 行数, KV 页数)`。
@@ -120,6 +128,7 @@ fn plan_key(
     graph: bool,
     kv_bytes: usize,
     seqs: &[(u32, u32)],
+    window_left: i32,
 ) -> PlanKey {
     let b = seqs.len();
     let mut key_seqs = [(0u32, 0u32); crate::contract::FI_PLAN_MAX_BATCH];
@@ -134,6 +143,7 @@ fn plan_key(
         page,
         graph,
         kv_bytes,
+        window_left,
         b,
         seqs: key_seqs,
     }
@@ -193,6 +203,15 @@ struct PlanEntry {
 pub struct FiRuntime {
     float_ws: Option<ScratchBuf>,
     int_ws: Option<ScratchBuf>,
+    /// **滑窗 class 的 int_ws**(`window_left >= 0` 的 plan 专用)。
+    ///
+    /// 为什么必须两套:plan 表(瓦片枚举/`merge_indptr`/`o_indptr`)由
+    /// `effective_kv_len = min(window_left+cta_tile_q, kv_len)` 决定 ——
+    /// 全窗层与滑窗层是**两张不同的表**,而核读的是 `int_ws + offset` 指针。
+    /// 一张图里两类层共存 ⇒ 两套 workspace(class 由 `window_left` 符号判定)。
+    /// `float_ws` 可共用:发射在流内串行,两份 plan 的 partial 偏移互不冲突。
+    /// 懒分配:首个滑窗 plan 时分配;捕获窗内未分配 = 响亮拒(同 `q8`)。
+    int_ws_win: Option<ScratchBuf>,
     /// 视觉塔 ragged 臂专用 int plan 表(与 paged `int_ws` 隔离;见
     /// [`FI_RAGGED_INT_WS_BYTES`] 的说明)
     ragged_int_ws: Option<ScratchBuf>,
@@ -283,6 +302,38 @@ impl FiRuntime {
         }
     }
 
+    /// **class → int_ws**(`window_left >= 0` = 滑窗 class)。
+    ///
+    /// 滑窗 class 懒分配;捕获窗内未分配 = 结构化拒(先跑 eager warmup,与
+    /// `ensure_q8` 同款纪律),绝不静默拿全窗表糊弄滑窗层。
+    fn int_ws_for(
+        &mut self,
+        window_left: i32,
+        res: &mut dyn crate::device::DeviceRes,
+    ) -> Result<(u64, usize), OpError> {
+        if window_left >= 0 {
+            if self.int_ws_win.is_none() {
+                if res.capturing().unwrap_or(false) {
+                    return Err(OpError::Launch {
+                        op: PREFILL_FI.into(),
+                        stage: crate::contract::Stage::Load,
+                        detail: "滑窗 class 的 int_ws 未预留而处于捕获窗(eager warmup 必须先跑过)"
+                            .into(),
+                    });
+                }
+                self.int_ws_win = Some(res.alloc(FI_INT_WS_BYTES, "fi.int_ws_win")?);
+            }
+            let w = self.int_ws_win.as_ref().expect("刚分配");
+            Ok((w.ptr, w.bytes))
+        } else {
+            let w = self.int_ws.as_ref().ok_or_else(|| OpError::Asset {
+                op: PREFILL_FI.into(),
+                detail: "workspace 未装配".into(),
+            })?;
+            Ok((w.ptr, w.bytes))
+        }
+    }
+
     /// 把 int_ws 刷成 `key` 的 plan 表(必要时)。
     ///
     /// 窗内调用 = 图里多一个 memcpy 节点 ⇒ **图自携 plan**(多桶/外部 plan
@@ -326,7 +377,12 @@ impl FiRuntime {
         if self.active == Some(key) && capturing {
             return Ok(());
         }
-        let int_ws = self.int_ws.as_ref().ok_or_else(|| OpError::Asset {
+        let int_ws = if key.window_left >= 0 {
+            self.int_ws_win.as_ref()
+        } else {
+            self.int_ws.as_ref()
+        }
+        .ok_or_else(|| OpError::Asset {
             op: PREFILL_FI.into(),
             detail: "workspace 未装配".into(),
         })?;
@@ -358,6 +414,7 @@ impl Default for FiRuntime {
         Self {
             float_ws: None,
             int_ws: None,
+            int_ws_win: None,
             ragged_int_ws: None,
             host_staging: vec![0u8; FI_HOST_STAGING_BYTES],
             plans: HashMap::new(),
@@ -394,6 +451,7 @@ impl KernelFamily for FiRuntime {
         let me = FiRuntime {
             float_ws: Some(res.alloc(FI_FLOAT_WS_BYTES, "fi.float_ws")?),
             int_ws: Some(res.alloc(FI_INT_WS_BYTES, "fi.int_ws")?),
+            int_ws_win: None,
             ragged_int_ws: Some(res.alloc(FI_RAGGED_INT_WS_BYTES, "fi.ragged_int_ws")?),
             host_staging: vec![0u8; FI_HOST_STAGING_BYTES],
             plans: HashMap::new(),
@@ -456,13 +514,9 @@ impl KernelFamily for FiRuntime {
             })?;
             (w.ptr, w.bytes)
         };
-        let (int_ws_ptr, int_ws_bytes) = {
-            let w = self.int_ws.as_ref().ok_or_else(|| OpError::Asset {
-                op: PREFILL_FI.into(),
-                detail: "workspace 未装配".into(),
-            })?;
-            (w.ptr, w.bytes)
-        };
+        // **class 选表**:滑窗层(`window_left >= 0`)用第二套 int_ws(懒分配;
+        // plan 表随窗口收缩,与全窗表互斥 —— 见 `int_ws_win` 的字段注)。
+        let (int_ws_ptr, int_ws_bytes) = self.int_ws_for(call.window_left, res)?;
         let stream = res.stream()?;
         // **prefill-only f16 shadow**:verify/decode(t=1/8)不启用(每步全 ctx
         // 反量化净亏);t>=64 覆盖主 prefill chunk,尾块仍走 fp8。
@@ -540,6 +594,7 @@ impl KernelFamily for FiRuntime {
             hkv: call.hkv,
             hd: call.hd,
             page: call.page,
+            window_left: call.window_left,
             seqs: plan_seqs,
             b,
         };
@@ -554,6 +609,7 @@ impl KernelFamily for FiRuntime {
             fi_cuda_graph(),
             kv_bytes,
             geom.seq_slice(),
+            call.window_left,
         );
         // ⚠️ **plan 必须在捕获窗之外算**(2026-10-14 实测 + 结构性守卫;自
         // `feat/prefill-graph` 合入)。
@@ -707,6 +763,7 @@ impl KernelFamily for FiRuntime {
                 call.hd as i32,
                 call.page as i32,
                 call.total_rows as i32,
+                call.window_left,
                 call.sm_scale,
                 mask_ptr as *const std::ffi::c_void,
                 stream.cu_stream() as *mut std::ffi::c_void,
@@ -924,7 +981,7 @@ mod plan_key_tests {
     fn ctx_always_enters_key_before_bucketing() {
         let k = |rows: usize, ctx: usize, graph: bool| {
             let seqs = [(rows as u32, ctx.div_ceil(32) as u32)];
-            plan_key(rows, ctx, rows, 24, 4, 256, 32, graph, 1, &seqs)
+            plan_key(rows, ctx, rows, 24, 4, 256, 32, graph, 1, &seqs, -1)
         };
         assert_ne!(
             k(512, 512, true),
@@ -941,25 +998,44 @@ mod plan_key_tests {
         let b2 = [(8u32, 4u32), (8u32, 6u32)];
         let b2_alt = [(8u32, 3u32), (8u32, 7u32)];
         assert_ne!(
-            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b1),
-            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b1, -1),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2, -1),
             "序列数必须分键"
         );
         assert_ne!(
-            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2_alt),
-            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2_alt, -1),
+            plan_key(16, 200, 16, 24, 4, 256, 32, true, 1, &b2, -1),
             "逐序列页数必须分键(同和不同切分)"
         );
         let one = [(512u32, 1u32)];
         assert_ne!(
-            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1, &one),
-            plan_key(512, 0, 512, 24, 4, 256, 64, true, 1, &one),
+            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1, &one, -1),
+            plan_key(512, 0, 512, 24, 4, 256, 64, true, 1, &one, -1),
             "page 必须分键"
         );
         assert_ne!(
-            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1, &one),
-            plan_key(512, 0, 512, 24, 4, 256, 32, true, 2, &one),
+            plan_key(512, 0, 512, 24, 4, 256, 32, true, 1, &one, -1),
+            plan_key(512, 0, 512, 24, 4, 256, 32, true, 2, &one, -1),
             "KV 元素字节必须分键(fp8/f16 plan 不可互吃)"
+        );
+        // **滑窗必须分键**(2026-12-03):`effective_kv_len` 收缩 ⇒ num_chunks_kv /
+        // merge_indptr / o_indptr 全不同;互相复用 = 静默错值。
+        assert_ne!(
+            plan_key(1, 32768, 1, 24, 4, 256, 32, true, 1, &[(1u32, 1024u32)], -1),
+            plan_key(
+                1,
+                32768,
+                1,
+                24,
+                4,
+                256,
+                32,
+                true,
+                1,
+                &[(1u32, 1024u32)],
+                511
+            ),
+            "window_left 必须分键"
         );
     }
 }
@@ -977,6 +1053,8 @@ pub struct FiPlanGeom {
     pub hkv: usize,
     pub hd: usize,
     pub page: usize,
+    /// **滑窗**(−1 = 关;≥ 0 = 可见 token 数 − 1);plan 与 run 同源。
+    pub window_left: i32,
     /// **逐序列 `(q 行数, KV 页数)`**;`seqs[..b]` 有效,其余必须为 0。
     /// 单序列路径只写 `[(t, ceil(ctx/page))]`(与历史口径逐字同源)。
     pub seqs: [(u32, u32); crate::contract::FI_PLAN_MAX_BATCH],
@@ -1023,6 +1101,7 @@ impl FiRuntime {
             fi_cuda_graph(),
             kv_bytes,
             geom.seq_slice(),
+            geom.window_left,
         );
         if self.plans.contains_key(&key) {
             return Ok(());
@@ -1109,6 +1188,7 @@ impl FiRuntime {
                     geom.hkv as i32,
                     geom.hd as i32,
                     geom.page as i32,
+                    geom.window_left,
                     kv_bytes as i32,
                     stream.cu_stream() as *mut std::ffi::c_void,
                 )
@@ -1134,6 +1214,7 @@ impl FiRuntime {
                         geom.hkv as i32,
                         geom.hd as i32,
                         geom.page as i32,
+                        geom.window_left,
                         stream.cu_stream() as *mut std::ffi::c_void,
                     )
                 }
@@ -1161,6 +1242,7 @@ impl FiRuntime {
                     geom.hkv as i32,
                     geom.hd as i32,
                     geom.page as i32,
+                    geom.window_left,
                     stream.cu_stream() as *mut std::ffi::c_void,
                 )
             }
@@ -1426,12 +1508,9 @@ impl FiRuntime {
             op: PREFILL_FI.into(),
             detail: "workspace 未装配(float)".into(),
         })?;
-        let int_ws = self.int_ws.as_ref().ok_or_else(|| OpError::Asset {
-            op: PREFILL_FI.into(),
-            detail: "workspace 未装配(int)".into(),
-        })?;
         let (fp, fb) = (float_ws.ptr, float_ws.bytes);
-        let (ip, ib) = (int_ws.ptr, int_ws.bytes);
+        // 窗 class 选表(滑窗 plan 与全窗 plan 的 int_ws 是两套)
+        let (ip, ib) = self.int_ws_for(geom.window_left, res)?;
         let stream = res.stream()?;
         self.ensure_plan(
             geom,
@@ -1455,6 +1534,7 @@ impl FiRuntime {
             fi_cuda_graph(),
             1,
             geom.seq_slice(),
+            geom.window_left,
         );
         self.activate(key, res)
     }
@@ -1463,8 +1543,8 @@ impl FiRuntime {
     /// [`Self::plan_sync`] → 回执哑输出块句柄。
     ///
     /// 槽序 = `[O out, sz t, sz ctx_total, sz hq, sz hkv, sz hd, sz page,
-    /// sz b, sz seq0..seq7]`(权威 = `ops::flashinfer::FiPlanSync` 的 `PARAMS`;
-    /// 客户端构造器 = `family::flashinfer::plan_sync_msg`)。
+    /// sz window_left, sz b, sz seq0..seq7]`(权威 = 客户端构造器
+    /// `family::flashinfer::plan_sync_msg`;plan 侧按名取槽)。
     ///
     /// `seq<i>` = `(页数 << 32) | 行数`。**尾部未用项必须为 0**:脏尾 = 声明
     /// 了却不用 = 两张尺子,直接结构化拒。
@@ -1507,6 +1587,7 @@ impl FiRuntime {
             hkv: s.u64("hkv")? as usize,
             hd: s.u64("hd")? as usize,
             page: s.u64("page")? as usize,
+            window_left: s.i32("window_left")?,
             seqs,
             b,
         };

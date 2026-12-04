@@ -73,6 +73,14 @@ impl Rel {
         self.snapshot.row_bytes()
     }
 
+    /// **是否是无状态模型**（纯 attention，没有 GDN/线性注意力递推态）。
+    ///
+    /// 判据 = 状态行字节为 0。此时前缀复用的边界**不需要** GDN 快照：
+    /// KV 在页边界上自洽，`reuse_face` 不应再按快照裁剪。
+    pub fn state_free(&self) -> bool {
+        self.snapshot.row_bytes() == 0
+    }
+
     /// 登记一条快照的层账（测试/旧装配口；生产走 `register_snap_captured`）。
     pub fn register_snap_account(
         &mut self,

@@ -978,6 +978,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             .collect();
         let gdn_caches = pool.gdn_caches();
         let bt_leaf = pool.bt_leaf();
+        let bt_swa = pool.bt_swa_leaf();
+        let swa_layers: Vec<bool> = (0..pool.kvs().len()).map(|i| pool.kv_is_swa(i)).collect();
+        let has_swa = pool.kv_has_swa();
         let attn_v2 = pool.attn_v2_scratch();
         // XQA 裸 decode 面(2026-10-13 ②):池常量件 + 两个图输入槽
         // (`xqa_seq` = kv_len 的 **u32 位型** —— 核按 `const uint32_t*` 读,
@@ -994,6 +997,10 @@ impl<D: DeviceClient> GraphFleet<D> {
         // 仅多 5 个 [1,hidden] 输出槽写;非 dflash 走原 forward(拓扑不变)
         let decode_taps = boot.spec.dflash_tap_count > 0;
         let fi_kcv: (Vec<TensorOps>, Vec<TensorOps>) = kv_caches.iter().cloned().unzip();
+        // **滑窗层的环页表**(boot 期写死的位型块;静态内容 ⇒ 不必图输入槽,
+        // 直接按块地址烘)。`None` = 本档无滑窗层(Qwen 等);有滑窗层但缺块 ⇒
+        // 模型侧毒化(不静默)。
+        let fi_ring = pool.fi_ring_leaf();
         // **图档单图烘 plan 档**(2026-10-18;`[dispatch] fi_plan_bake`):
         // Some(ctx) = decode **不进 piecewise**,FI 核留图内,且喂 FI 的
         // `ctx_total` 用该上界烘死 ⇒ 烘出的调度表按上界枚举工作项(运行期
@@ -1014,6 +1021,10 @@ impl<D: DeviceClient> GraphFleet<D> {
             let pos = sc.input("pos")?;
             let kv_len = sc.input("kv_len")?;
             let kv_slot = sc.input("kv_slot")?;
+            let kv_slot_swa = sc
+                .input_opt("kv_slot_swa")?
+                .unwrap_or_else(|| kv_slot.clone());
+            let bt_swa = bt_swa.clone().unwrap_or_else(|| bt_leaf.clone());
             let gdn_slot = sc.input("gdn_slot")?;
             let ts_buf = sc.input_opt("ts_buf")?;
             // **B-3d 选择层视图**(`select_decode`;方案 A):页表与上下文长走
@@ -1033,9 +1044,17 @@ impl<D: DeviceClient> GraphFleet<D> {
                 .map(|(i, (k, v))| KvBuffers {
                     k_cache: k.clone(),
                     v_cache: v.clone(),
-                    slots: kv_slot.clone(),
+                    slots: if swa_layers[i] {
+                        kv_slot_swa.clone()
+                    } else {
+                        kv_slot.clone()
+                    },
                     kv_lens: len_step.clone(),
-                    block_tables: bt_step.clone(),
+                    block_tables: if swa_layers[i] {
+                        bt_swa.clone()
+                    } else {
+                        bt_step.clone()
+                    },
                     int8: int8_planes[i].clone(),
                 })
                 .collect();
@@ -1099,6 +1118,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     vcs: &fi_kcv.1,
                     q_cu: &fi_tensors.0,
                     indices: &fi_tensors.1,
+                    // 滑窗层 decode/verify 的环页表(静态块 ⇒ 每步零抖动)
+                    indices_swa: fi_ring.as_ref(),
                     indptr: &fi_tensors.2,
                     last_len: &fi_tensors.3,
                 });
@@ -1150,6 +1171,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                     InputSlot::f32("kv_slot", 1),
                     InputSlot::f32("gdn_slot", 1).init(vec![0.0]),
                 ];
+                if has_swa {
+                    v.push(InputSlot::f32("kv_slot_swa", 1));
+                }
                 if xqa_dec_sem_n > 0 {
                     v.push(InputSlot::f32("xqa_seq", 1).init(vec![0.0]));
                     v.push(InputSlot::f32("xqa_sem", xqa_dec_sem_n).init(vec![0.0; xqa_dec_sem_n]));
@@ -1690,6 +1714,10 @@ impl<D: DeviceClient> GraphFleet<D> {
         let fi_want_c = fi_want;
         // kcs/vcs = 主池叶子(FI 与其余臂同池;与 kv_caches 同源)
         let fi_kcv: (Vec<TensorOps>, Vec<TensorOps>) = kv_caches.iter().cloned().unzip();
+        // **滑窗层的环页表**(boot 期写死的位型块;静态内容 ⇒ 不必图输入槽,
+        // 直接按块地址烘)。`None` = 本档无滑窗层(Qwen 等);有滑窗层但缺块 ⇒
+        // 模型侧毒化(不静默)。
+        let fi_ring = pool.fi_ring_leaf();
         let fi_nb = pool.geom.nb; // 闭包 'static:借 boot 的字段必须先取值(同 kv_caches 纪律)
                                   // (2026-10-21 单键化后本闭包不再分 decode FI 臂 —— 此处曾取
                                   //  `dfi_on`,已随 decode 路径收口删除;prefill 面走 fi_want/vfi_bake)
@@ -1799,6 +1827,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     vcs: &fi_kcv.1,
                     q_cu: &fi_tensors.0,
                     indices: &fi_tensors.1,
+                    // 滑窗层 decode/verify 的环页表(静态块 ⇒ 每步零抖动)
+                    indices_swa: fi_ring.as_ref(),
                     indptr: &fi_tensors.2,
                     last_len: &fi_tensors.3,
                 });

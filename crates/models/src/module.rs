@@ -64,8 +64,14 @@ pub struct FiPrefillCtx<'a> {
     pub vcs: &'a [TensorOps],
     /// q_cu_seqlens i32 [B+1] = [0, T]
     pub q_cu: &'a TensorOps,
-    /// 页表 i32 [nb](物理页 id)
+    /// 页表 i32 [nb](物理页 id;**full 层**用:会话真链)
     pub indices: &'a TensorOps,
+    /// **SWA 层页表**(i32 位型,`[nb]`,值 = 逻辑页 `i % swa_pages`)。
+    ///
+    /// 为什么单列:生产 SWA 池是逻辑环(53 页),物理页链对它无效;而
+    /// `bt_swa` 存的是 **F32 数值**,FI 的 `indices` 收 **U32 位型** —
+    /// 两者字节不同,不能别名。本块在 boot 期一次写死(内容与运行期无关)。
+    pub indices_swa: Option<&'a TensorOps>,
     /// 页 indptr i32 [B+1] = [0, nb]
     pub indptr: &'a TensorOps,
     /// 末页有效 token 数 i32 [B] = ctx_total % page
@@ -160,6 +166,10 @@ pub struct ForwardCtx<'a> {
     /// 注:类型住在 layers,此处反向引用 —— ctx 是 runner 词汇,
     /// runner 持全局 rope,与旧世界 rotary_emb 注入同一形态)
     pub rope: Option<&'a Rope>,
+    /// **sliding 层专用 RoPE**（Model 自持；Model::layer_ctx 注入）。
+    /// None = 单表；sliding 层遇 None = 层侧毒化（不静默回退主表）。
+    /// Arc 形态：layer_ctx 的返回生命周期不绑 `&self`。
+    pub rope_alt: Option<std::sync::Arc<Rope>>,
     /// GDN 常驻状态(conv 三段 + recurrent + slots;类型住 layers::gdn,
     /// rope 反向引用同款先例)
     pub gdn: Option<&'a crate::layers::gdn::GdnBuffers>,
@@ -272,6 +282,7 @@ impl<'a> ForwardCtx<'a> {
             pos: None,
             kv: None,
             rope: None,
+            rope_alt: None,
             gdn: None,
             gdn_out: None,
             kvs: None,
@@ -309,6 +320,7 @@ impl<'a> ForwardCtx<'a> {
             pos: Some(pos),
             kv: Some(kv),
             rope: Some(rope),
+            rope_alt: None,
             gdn: None,
             gdn_out: None,
             kvs: None,
@@ -346,6 +358,7 @@ impl<'a> ForwardCtx<'a> {
             pos: None,
             kv: None,
             rope: None,
+            rope_alt: None,
             gdn: Some(gdn),
             gdn_out: None,
             kvs: None,
@@ -387,6 +400,7 @@ impl<'a> ForwardCtx<'a> {
             pos: None,
             kv: None,
             rope: None,
+            rope_alt: None,
             gdn: Some(gdn),
             gdn_out: None,
             kvs: None,
@@ -431,6 +445,7 @@ impl<'a> ForwardCtx<'a> {
             pos: Some(pos),
             kv: Some(kv),
             rope: Some(rope),
+            rope_alt: None,
             gdn: None,
             gdn_out: None,
             kvs: None,
@@ -475,6 +490,7 @@ impl<'a> ForwardCtx<'a> {
             pos: Some(pos),
             kv: None,
             rope: Some(rope),
+            rope_alt: None,
             gdn: None,
             gdn_out: None,
             kvs: Some(kvs),
@@ -527,6 +543,7 @@ impl<'a> ForwardCtx<'a> {
             pos: Some(pos),
             kv: None,
             rope: Some(rope),
+            rope_alt: None,
             gdn: None,
             gdn_out: None,
             kvs: Some(kvs),
@@ -554,6 +571,13 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
         }
+    }
+
+    /// **sliding 层 alt rope 注入**（生产由 Model::layer_ctx 自动做；
+    /// 单层测试/工具可直接调用）。
+    pub fn with_rope_alt(mut self, rope: std::sync::Arc<Rope>) -> Self {
+        self.rope_alt = Some(rope);
+        self
     }
 
     /// 位置通道接管(VLM 行号表:pos[t] = t,真位置住 m-RoPE 表)
@@ -1472,6 +1496,14 @@ impl SourceFacts {
     /// 既有一切档位(HF / safetensors / ct / awq):零中心 norm、融合键同型、HF v-head 列序
     pub const HF: SourceFacts = SourceFacts {
         norm_baked_plus_one: false,
+        merged_segments_may_differ: false,
+        vhead_tiled_columns: false,
+        tp_rank_shard: false,
+    };
+    /// **Spark-X2.6 (HF safetensors)**:norm 是 ×w（文件已是 gamma，不是
+    /// Qwen 的零中心 ×(1+w)）；融合键同型、无 v-head 重排。
+    pub const SPARK_HF: SourceFacts = SourceFacts {
+        norm_baked_plus_one: true,
         merged_segments_may_differ: false,
         vhead_tiled_columns: false,
         tp_rank_shard: false,

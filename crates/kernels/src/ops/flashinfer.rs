@@ -46,6 +46,10 @@ impl KernelSpec for FiPrefillFp8kv {
         Param::sz("page"),
         // f32 位型走私(显式 token):sm_scale
         Param::s("sm_scale_bits", crate::spec::ScalarTy::F32Bits),
+        // 滑窗(−1 = 关;>= 0 = 可见 token 数 − 1);plan 与 run 必须同源。
+        // 用 i32 槽(不是 sz):C ABI 是 int32;sz 槽会把 −1 变成 u64 宽位型,
+        // 解析侧还得回绕 —— 直接 i32 免两套编码。
+        Param::i32("window_left"),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -95,6 +99,10 @@ impl KernelSpec for FiPrefillFp8mma {
         Param::sz("hd"),
         Param::sz("page"),
         Param::s("sm_scale_bits", crate::spec::ScalarTy::F32Bits),
+        // 滑窗(−1 = 关;>= 0 = 可见 token 数 − 1);plan 与 run 必须同源。
+        // 用 i32 槽(不是 sz):C ABI 是 int32;sz 槽会把 −1 变成 u64 宽位型,
+        // 解析侧还得回绕 —— 直接 i32 免两套编码。
+        Param::i32("window_left"),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -148,6 +156,10 @@ impl KernelSpec for FiPrefillF16 {
         Param::sz("hd"),
         Param::sz("page"),
         Param::s("sm_scale_bits", crate::spec::ScalarTy::F32Bits),
+        // 滑窗(−1 = 关;>= 0 = 可见 token 数 − 1);plan 与 run 必须同源。
+        // 用 i32 槽(不是 sz):C ABI 是 int32;sz 槽会把 −1 变成 u64 宽位型,
+        // 解析侧还得回绕 —— 直接 i32 免两套编码。
+        Param::i32("window_left"),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -268,6 +280,8 @@ impl KernelSpec for FiPlanSync {
         Param::sz("hkv"),
         Param::sz("hd"),
         Param::sz("page"),
+        // 滑窗槽(与 prefill 同名同编码:i32;plan 侧用它算 effective_kv_len)
+        Param::i32("window_left"),
         // ── **批化**(2026-11-27 M2b)──
         // `b` = 序列数;`seq<i>` = `(页数 << 32) | 行数`(逐序列 q 行数 / KV 页数)。
         // 定长 8 槽而不是变长:槽数恒定 ⇒ 拓扑恒常、两档(单/批)同一张声明表;
@@ -310,7 +324,7 @@ mod tests {
     fn fi_slot_order_matches_legacy_sig() {
         assert_eq!(
             meta_of::<FiPrefillFp8kv>().args_str(),
-            "T,T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz"
+            "T,T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz,i32"
         );
     }
 }

@@ -61,6 +61,7 @@ static int owl_fi_prefill_plan_impl(
     int32_t batch_size,
     int32_t num_qo_heads, int32_t num_kv_heads,
     int32_t head_dim, int32_t page_size,
+    int32_t window_left,
     uint32_t kv_bytes, bool force_cta16, bool force_disable_split,
     cudaStream_t stream) {
   try {
@@ -75,7 +76,7 @@ static int owl_fi_prefill_plan_impl(
         need_float, need_int, qo_h, kv_h, (uint32_t)total_num_rows, (uint32_t)batch_size,
         (uint32_t)num_qo_heads, (uint32_t)num_kv_heads, (uint32_t)head_dim, (uint32_t)head_dim,
         (uint32_t)page_size, /*enable_cuda_graph=*/owl_fi_cuda_graph(), /*sizeof_dtype_o=*/sizeof(half),
-        /*window_left=*/-1, /*fixed_split_size=*/0, disable_split_kv, /*num_colocated_ctas=*/0,
+        /*window_left=*/window_left, /*fixed_split_size=*/0, disable_split_kv, /*num_colocated_ctas=*/0,
         /*uniform_q_len=*/(int64_t)0, stream, kv_bytes, force_cta16);
     if (werr != cudaSuccess) return (int)werr;
     if (need_float > float_ws_size || need_int > int_ws_size || need_int > page_locked_size) {
@@ -95,7 +96,7 @@ static int owl_fi_prefill_plan_impl(
         (uint32_t)total_num_rows, (uint32_t)batch_size, (uint32_t)num_qo_heads,
         (uint32_t)num_kv_heads, (uint32_t)head_dim, (uint32_t)head_dim, (uint32_t)page_size,
         /*enable_cuda_graph=*/owl_fi_cuda_graph(), /*sizeof_dtype_o=*/sizeof(half),
-        /*window_left=*/-1,
+        /*window_left=*/window_left,
         /*fixed_split_size=*/0,
         /*disable_split_kv=*/disable_split_kv,
         /*num_colocated_ctas=*/0, /*uniform_q_len=*/(int64_t)0, stream, kv_bytes, force_cta16);
@@ -133,11 +134,13 @@ extern "C" int owl_fi_prefill_plan(
     int32_t batch_size,
     int32_t num_qo_heads, int32_t num_kv_heads,
     int32_t head_dim, int32_t page_size,
+    int32_t window_left,
     cudaStream_t stream) {
   return owl_fi_prefill_plan_impl(float_ws, float_ws_size, int_ws, int_ws_size, page_locked,
                                   page_locked_size, out_plan15, out_cta_tile_q, out_split_kv,
                                   out_int_bytes, qo_indptr_h, kv_indptr_h, total_num_rows,
                                   batch_size, num_qo_heads, num_kv_heads, head_dim, page_size,
+                                  window_left,
                                   owl_fi_kv_bytes(), /*force_cta16=*/false,
                                   /*force_disable_split=*/false, stream);
 }
@@ -157,12 +160,14 @@ extern "C" int owl_fi_prefill_plan2(
     int32_t batch_size,
     int32_t num_qo_heads, int32_t num_kv_heads,
     int32_t head_dim, int32_t page_size,
+    int32_t window_left,
     int32_t kv_bytes,
     cudaStream_t stream) {
   return owl_fi_prefill_plan_impl(float_ws, float_ws_size, int_ws, int_ws_size, page_locked,
                                   page_locked_size, out_plan15, out_cta_tile_q, out_split_kv,
                                   out_int_bytes, qo_indptr_h, kv_indptr_h, total_num_rows,
                                   batch_size, num_qo_heads, num_kv_heads, head_dim, page_size,
+                                  window_left,
                                   (uint32_t)kv_bytes, /*force_cta16=*/false,
                                   /*force_disable_split=*/false, stream);
 }
@@ -184,11 +189,13 @@ extern "C" int owl_fi_prefill_plan_fp8mma(
     int32_t batch_size,
     int32_t num_qo_heads, int32_t num_kv_heads,
     int32_t head_dim, int32_t page_size,
+    int32_t window_left,
     cudaStream_t stream) {
   return owl_fi_prefill_plan_impl(float_ws, float_ws_size, int_ws, int_ws_size, page_locked,
                                   page_locked_size, out_plan15, out_cta_tile_q, out_split_kv,
                                   out_int_bytes, qo_indptr_h, kv_indptr_h, total_num_rows,
                                   batch_size, num_qo_heads, num_kv_heads, head_dim, page_size,
+                                  window_left,
                                   /*kv_bytes=*/1, /*force_cta16=*/true,
                                   /*force_disable_split=*/false, stream);
 }
@@ -201,13 +208,15 @@ extern "C" int owl_fi_prefill_run(
     int32_t* q_cu_seqlens, int32_t* indices, int32_t* indptr, int32_t* last_len,
     const int64_t* plan15, void* int_ws, size_t int_ws_size, void* float_ws,
     size_t float_ws_size, int32_t batch_size, int32_t num_qo_heads, int32_t num_kv_heads,
-    int32_t head_dim, int32_t page_size, int32_t total_num_rows, float sm_scale,
+    int32_t head_dim, int32_t page_size, int32_t total_num_rows, int32_t window_left,
+    float sm_scale,
     const void* block_valid_mask, cudaStream_t stream) {
   try {
     return owl_fi_run_impl<half>(q_ptr, k_data, v_data, out_ptr, q_cu_seqlens, indices, indptr,
                                  last_len, plan15, int_ws, int_ws_size, float_ws, float_ws_size,
                                  batch_size, num_qo_heads, num_kv_heads, head_dim, page_size,
-                                 total_num_rows, sm_scale, block_valid_mask, stream, "run");
+                                 total_num_rows, window_left, sm_scale, block_valid_mask, stream,
+                                 "run");
   } catch (const std::exception& e) {
     OWL_LOG_ERROR("owl-fi", "[run] 异常: %s", e.what());
     return -102;

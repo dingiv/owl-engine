@@ -513,19 +513,44 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 })
                 .collect();
             let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+            let has_swa = self.pool.kv_has_swa();
+            let swa_limit = self.pool.swa_slot_limit().max(1);
+            let phys_swa: Vec<f32> = if has_swa {
+                (base..base + t)
+                    .map(|pos| (pos % swa_limit) as f32)
+                    .collect()
+            } else {
+                phys.clone()
+            };
+            let bt_swa = self
+                .pool
+                .bt_swa_leaf()
+                .unwrap_or_else(|| self.pool.bt_leaf_flat());
             kv_caches
                 .iter()
                 .enumerate()
                 .map(|(i, (k, v))| KvBuffers {
                     k_cache: k.clone(),
                     v_cache: v.clone(),
-                    slots: TensorOps::from_host(Dtype::F32, vec![t], &f32b(&phys)),
+                    slots: TensorOps::from_host(
+                        Dtype::F32,
+                        vec![t],
+                        &f32b(if self.pool.kv_is_swa(i) {
+                            &phys_swa
+                        } else {
+                            &phys
+                        }),
+                    ),
                     kv_lens: TensorOps::from_host(
                         Dtype::F32,
                         vec![t],
                         &f32b(&((base + 1..=base + t).map(|v| v as f32).collect::<Vec<_>>())),
                     ),
-                    block_tables: self.pool.bt_leaf_flat(),
+                    block_tables: if self.pool.kv_is_swa(i) {
+                        bt_swa.clone()
+                    } else {
+                        self.pool.bt_leaf_flat()
+                    },
                     int8: self.pool.kv_int8_planes(i),
                 })
                 .collect()
@@ -591,6 +616,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // FI 表四件套(与 prefill_chunk 同款;ctx_total = base + t)
         let i32le = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let fi_tensors;
+        // SWA 环页表叶子(boot 期写死的位型块;滑窗层 prefill 用它替 `indices`)
+        let fi_ring;
         let fi = if self.pool.geom.fi_face {
             let page = self.pool.geom.page;
             let ctx_total = base + t;
@@ -636,11 +663,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .unzip();
             fi_tensors = (kcs, vcs, q_cu, indices, indptr, last_len);
+            fi_ring = self.pool.fi_ring_leaf();
             Some(FiPrefillCtx {
                 kcs: &fi_tensors.0,
                 vcs: &fi_tensors.1,
                 q_cu: &fi_tensors.2,
                 indices: &fi_tensors.3,
+                indices_swa: fi_ring.as_ref(),
                 indptr: &fi_tensors.4,
                 last_len: &fi_tensors.5,
             })
@@ -959,10 +988,20 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 图外每步显式刷新(否则读到别的写者留下的表 ⇒ 输出 64 个空 token,实测踩过)。
         // 发射口 = 族虚拟算子 `flashinfer_fi_plan_sync`(2026-11-01 收编)。
         if fi_bake.is_some() && self.graphs.session.has_input("fi_q_cu") {
-            let spec = self.pool.fi_plan_spec(1, ctx_pos + 1);
+            let spec = self.pool.fi_plan_spec(1, ctx_pos + 1, -1);
             // 哑输出块**归属本图**（session 图；不能跨图借块 —— 见 `fi_plan_out`）
             let out = self.graphs.session.fi_plan_out().await?;
             crate::engine::launch_fi_plan_sync(self.graphs.session.face_mut(), out, spec).await?;
+            // **滑窗 class 第二发**:滑窗层的 plan 表由
+            // `effective_kv_len = min(window_left + cta_tile_q, kv_len)` 决定,
+            // 与全窗表不同;核读各自 class 的 int_ws ⇒ 同一步两发刷新。
+            if self.pool.kv_has_swa() && self.pool.swa_window() > 0 {
+                let wl = self.pool.swa_window() as i32 - 1;
+                let spec = self.pool.fi_plan_spec(1, ctx_pos + 1, wl);
+                let out = self.graphs.session.fi_plan_out().await?;
+                crate::engine::launch_fi_plan_sync(self.graphs.session.face_mut(), out, spec)
+                    .await?;
+            }
         }
         self.graphs.session.step(refs).await
     }

@@ -57,6 +57,15 @@ pub struct Attention {
     hkv: usize,
     hd: usize,
     hidden: usize,
+    /// sliding-attention 窗口（0 = 全注意力；Spark-X2.6 的 28 层 = 512）。
+    /// 只影响 paged prefill / paged v2 decode 的核参数；0 = 逐字旧行为。
+    window: usize,
+    /// q/k per-head RMSNorm 在场（Spark-X2.6 = false；缺省 = true）。
+    qk_norm: bool,
+    /// per-head 标量输出门（Spark-X2.6 = true）；q_proj 只出 q。
+    head_gate: bool,
+    /// 标量门投影 `[hq, hidden]`（head_gate=false 时为 None）。
+    g_proj: Option<Linear>,
 }
 
 /// **FI 核节点几何**(工厂入参;与 prefill 主臂逐字同源)
@@ -67,6 +76,26 @@ pub(crate) struct FiCoreGeom {
     pub hd: usize,
     pub page: usize,
     pub fp8: bool,
+    /// **滑窗**(−1 = 关;≥ 0 = 可见 token 数 − 1)。
+    ///
+    /// FI/FlashInfer 语义(上游 `variant.window_left`):核内用它算
+    /// `kv_start_idx`(chunk 起点右移)与 `window_iteration`(掩码起点)。
+    /// 与 native 的 `self.window`(0 = 关)不是同一编码 —— 转换只在
+    /// [`window_left_of`] 一处。
+    pub window_left: i32,
+}
+
+/// 模型侧窗口编码(native `window`:0 = 关) → FI `window_left`(−1 = 关)。
+///
+/// **唯一转换点**:核/plan 两侧都读这个值;两处各写一份 = 静默错掩码。
+fn window_left_of(window: usize) -> i32 {
+    if window == 0 {
+        -1
+    } else {
+        // FI 的 window_left 是“可见 token 数 − 1”(上游 default_prefill_params:
+        // `window_left >= 0 ? window_left : kv_len`)。
+        (window as i32) - 1
+    }
 }
 
 /// **FI 核节点**(单一拼写点:prefill 主臂 + decode/verify 图内臂共用;
@@ -118,6 +147,8 @@ pub(crate) fn fi_core_node(
     .arg_usize(g.hd)
     .arg_usize(g.page)
     .arg_usize(fi_scale_bits(g.hd) as usize)
+    // 线槽序:sm_scale_bits 之后 = window_left(i32 槽;权威 = ops::flashinfer PARAMS)
+    .arg_i32(g.window_left)
     .with_shape(dt, vec![g.tokens, g.hq * g.hd])
 }
 
@@ -147,6 +178,11 @@ fn nb_pages(kv: &KvBuffers, dt: Dtype, shape: Vec<usize>, what: &str) -> Result<
 enum DecodeArm<'c> {
     /// 融合插池(qknorm+rope+K/V 插入三合一);scratch 在场走 v2 分块
     Fused {
+        pol: crate::module::KvPagedPolicy,
+        v2: Option<&'c crate::module::AttnV2Scratch>,
+    },
+    /// 无 qk-norm 的融合插池(Spark-X2.6;rope + KV 插入,不含 norm)
+    FusedNoNorm {
         pol: crate::module::KvPagedPolicy,
         v2: Option<&'c crate::module::AttnV2Scratch>,
     },
@@ -220,15 +256,41 @@ impl Attention {
         eps: f32,
         plan: impl Into<PlanSource<'a>>,
     ) -> Attention {
+        Self::new_with_window(hq, hkv, hd, hidden, eps, plan, 0)
+    }
+
+    /// 带滑动窗口的构造（0 = 旧行为；Spark-X2.6 的 sliding 层 = 512）
+    pub fn new_with_window<'a>(
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        hidden: usize,
+        eps: f32,
+        plan: impl Into<PlanSource<'a>>,
+        window: usize,
+    ) -> Attention {
+        Self::new_with_window_qk(hq, hkv, hd, hidden, eps, plan, window, true, false)
+    }
+
+    /// 带 sliding 窗口 + qk-norm 开关的构造（Spark 用 false）
+    pub fn new_with_window_qk<'a>(
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        hidden: usize,
+        eps: f32,
+        plan: impl Into<PlanSource<'a>>,
+        window: usize,
+        qk_norm: bool,
+        head_gate: bool,
+    ) -> Attention {
         let p = plan.into();
         let facts = p.facts();
+        let q_rows = if head_gate { hq * hd } else { hq * hd * 2 };
+        let g_proj =
+            head_gate.then(|| Linear::new("g_proj", hq, hidden, p.of("g_proj", hq, hidden)));
         Attention {
-            q_proj: Linear::new(
-                "q_proj",
-                hq * hd * 2,
-                hidden,
-                p.of("q_proj", hq * hd * 2, hidden),
-            ),
+            q_proj: Linear::new("q_proj", q_rows, hidden, p.of("q_proj", q_rows, hidden)),
             k_proj: Linear::new("k_proj", hkv * hd, hidden, p.of("k_proj", hkv * hd, hidden)),
             v_proj: Linear::new("v_proj", hkv * hd, hidden, p.of("v_proj", hkv * hd, hidden)),
             o_proj: Linear::new("o_proj", hidden, hq * hd, p.of("o_proj", hidden, hq * hd)),
@@ -238,7 +300,27 @@ impl Attention {
             hkv,
             hd,
             hidden,
+            window,
+            qk_norm,
+            head_gate,
+            g_proj,
         }
+    }
+
+    /// per-head 标量门 → per-dim 门（Spark-X2.6；仅 f16）。
+    fn expand_head_gate(&self, gate: &TensorOps, tokens: usize) -> TensorOps {
+        if gate.dtype != Dtype::F16 {
+            return TensorOps::poisoned(
+                gate.dtype,
+                vec![tokens, self.hq * self.hd],
+                "attention: per-head scalar gate 只有 f16 核",
+            );
+        }
+        TensorOps::call(SemanticKernel::HeadGateExpand)
+            .arg(gate)
+            .arg_usize(tokens * self.hq * self.hd)
+            .arg_usize(self.hd)
+            .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd])
     }
 
     /// **Q 输出槽写入**(B 轴 KVMem 选择层覆盖率探针;设计卷 §8.7)。
@@ -281,18 +363,21 @@ impl Attention {
             if tokens == 1
                 && !ctx.env.attn.force_naive_prefill
                 && ctx.env.attn.qkv_fuse
-                // 融合核写的是**页池**(page/x 来自 policy)⇒ 非分页档不许走
-                // (2026-11-04 决策表落地时补的门:此前按 dtype 取 policy,不看
-                //  `paged`,legacy 池 + qkv_fuse 会选到写页池的核 —— 生产不可达,
-                //  但决策矩阵不该有这条暗道)
                 && ctx.env.kv.paged
-                && ctx.env.kv.supports_fused_insert()
                 && crate::ops::paged_decode_ok(self.hd, pol.page)
             {
-                return DecodeArm::Fused {
-                    pol,
-                    v2: ctx.attn_v2.as_ref(),
-                };
+                if self.head_gate && !self.qk_norm && ctx.env.kv.supports_rope_kv_insert() {
+                    return DecodeArm::FusedNoNorm {
+                        pol,
+                        v2: ctx.attn_v2.as_ref(),
+                    };
+                }
+                if !self.head_gate && ctx.env.kv.supports_fused_insert() {
+                    return DecodeArm::Fused {
+                        pol,
+                        v2: ctx.attn_v2.as_ref(),
+                    };
+                }
             }
         }
         // ② int8 族(自带 verify 分片;不分 T)
@@ -361,13 +446,14 @@ impl Attention {
         }
         let varm = ctx.env.attn.verify_arm;
         // ① XQA(verify 臂单值;q 形状门)
-        if tokens <= 16 && matches!(varm, owl_shared::config::VerifyArm::Xqa) {
+        if self.window == 0 && tokens <= 16 && matches!(varm, owl_shared::config::VerifyArm::Xqa) {
             if let Some(x) = ctx.xqa.as_ref().filter(|x| x.q_seq_len == tokens) {
                 return PrefillArm::VerifyXqa { pol, x };
             }
         }
         // ② v2 伪序列(verify 面;`fi`/`prefill` 两臂不许偷跑)
-        if tokens <= 16
+        if self.window == 0
+            && tokens <= 16
             && !matches!(
                 varm,
                 owl_shared::config::VerifyArm::Fi | owl_shared::config::VerifyArm::Prefill
@@ -382,7 +468,12 @@ impl Attention {
         if ctx.env.attn.force_naive_prefill {
             return PrefillArm::Naive;
         }
-        // ③ FI 主臂(`v2_bt8` 在场 = verify 图 ⇒ 仅 `verify_arm="fi"` 许走)
+        // ③ FI 主臂(`v2_bt8` 在场 = verify 图 ⇒ 仅 `verify_arm="fi"` 许走)。
+        //
+        // **滑窗层同样走 FI**(前置三件都在核级验过,`fi_window_probe` 15 例):
+        //   ① `FiCoreGeom.window_left = window−1`(plan 与 run 同源,进 plan 键);
+        //   ② `fi.indices_swa` = boot 期写死的**位型**环表(替代物理页链);
+        //   ③ 变体位 `use_sliding_window=true`(E17:此前逐行掩码没编进来)。
         let fi_allowed = ctx.v2_bt8.is_none() || varm.uses_fi();
         if let Some(fi) = ctx.fi.as_ref().filter(|_| fi_allowed) {
             return PrefillArm::Fi { pol, fi };
@@ -408,9 +499,38 @@ impl Attention {
                 );
             }
         };
-        let q_raw = self.q_proj.forward(xs, ctx); // [T, 2*Hq*HD]
+        // sliding 层用 Model 自持的 alt rope（全维 256 / θ1e4）；缺 = 响亮毒化
+        let rope = if self.window > 0 {
+            match ctx.rope_alt.as_deref() {
+                Some(r) => r,
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F32,
+                        vec![tokens, self.hidden],
+                        "attention: sliding 层缺 ctx.rope_alt（模型未构造 alt rope）",
+                    )
+                }
+            }
+        } else {
+            rope
+        };
+        let q_raw = self.q_proj.forward(xs, ctx); // [T, Hq*HD]（head_gate）或 [T, 2*Hq*HD]
         let k = self.k_proj.forward(xs, ctx); // [T, Hkv*HD]
         let v = self.v_proj.forward(xs, ctx); // [T, Hkv*HD]
+        let head_gate = if self.head_gate {
+            match &self.g_proj {
+                Some(g) => Some(self.expand_head_gate(&g.forward(xs, ctx), tokens)),
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![tokens, self.hidden],
+                        "attention: head_gate=true 但缺 g_proj 权重",
+                    )
+                }
+            }
+        } else {
+            None
+        };
 
         // per-head [value|gate] 切分(C1):value 半段由 norm_rope strided
         // 直取(q 链 narrow+norm+rope 三发合一);gate 段仍 narrow(W2)
@@ -422,6 +542,13 @@ impl Attention {
         // **臂决策一次**(纯函数;见 `plan_decode`)。臂体只跑不判。
         let arm = self.plan_decode(ctx, dt_raw, tokens);
         if let DecodeArm::Fused { pol, v2 } = arm {
+            if self.head_gate {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![tokens, self.hidden],
+                    "attention: qkv_fuse 与 Spark per-head scalar gate 不兼容",
+                );
+            }
             let page = pol.page;
             let (cos_d, sin_d) = rope.cos_sin_of(ctx);
             let gate = narrow_strided(
@@ -451,7 +578,7 @@ impl Attention {
                 .arg_i32(self.hkv as i32)
                 .arg_i32(rope.rotary_half() as i32)
                 .arg_i32(page as i32)
-                .arg_i32(1) // w_off = ×(1+w)
+                .arg_i32(self.q_norm.w_off() as i32) // w_off = ×(1+w) | ×w
                 .aux(&[tokens, self.hq, self.hkv, self.hd, rope.rotary_half()])
                 .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd]);
             // B 轴探针:把融合核返回的 Q(post-RoPE)挂出(缺省槽空 = 零开销)
@@ -463,66 +590,139 @@ impl Attention {
             }
             return self.paged_decode_v1(&q, &gate, kv, tokens, ctx, &pol);
         }
+        if let DecodeArm::FusedNoNorm { pol, v2 } = arm {
+            let gate = match head_gate.clone() {
+                Some(g) => g,
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![tokens, self.hidden],
+                        "attention: no-norm 融合臂缺 head_gate",
+                    )
+                }
+            };
+            let (cos_d, sin_d) = rope.cos_sin_of(ctx);
+            let insert_op = ctx.env.kv.rope_kv_insert_op();
+            let q = TensorOps::call(insert_op)
+                .arg(&q_raw)
+                .arg(&k.reshape(vec![tokens, self.hkv, self.hd]))
+                .arg(&v.reshape(vec![tokens, self.hkv, self.hd]))
+                .arg(&kv.k_cache)
+                .arg(&kv.v_cache)
+                .arg(&kv.slots)
+                .arg(&cos_d)
+                .arg(&sin_d)
+                .arg(pos)
+                .arg_i32(self.hkv as i32)
+                .arg_i32(rope.rotary_half() as i32)
+                .arg_i32(pol.page as i32)
+                .aux(&[tokens, self.hq, self.hkv, self.hd, rope.rotary_half()])
+                .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd]);
+            self.tap_q(ctx, &q);
+            if let Some(v2) = v2 {
+                return self.paged_decode_v2_k0(&q, &gate, &q, kv, tokens, ctx, &pol, v2);
+            }
+            return self.paged_decode_v1(&q, &gate, kv, tokens, ctx, &pol);
+        }
         let (q, gate, k) = if dt_raw == Dtype::F16 {
             // 融合:qk-norm(×(1+w))+ rotate-half partial rope 单发;
             // strided 读 q_raw(stride = q_raw 行长,head 步 = 2HD)
             let (cos_d, sin_d) = rope.cos_sin_of(ctx);
-            let gate = narrow_strided(
-                &q_raw,
-                tokens * self.hq,
-                self.hd * 2,
-                self.hd,
-                self.hd,
-                vec![tokens, self.hq * self.hd],
-            );
-            let q = TensorOps::call(SemanticKernel::NormRope)
-                .arg(&q_raw)
-                .arg(&self.q_norm.alpha_decl())
-                .arg(&cos_d)
-                .arg(&sin_d)
-                .arg(pos)
-                .arg_f32(self.q_norm.eps())
-                .arg_usize(self.hq * self.hd * 2) // row_stride(q_raw 行长)
-                .arg_usize(self.hd * 2) // head_stride
-                .arg_usize(rope.rotary_half())
-                .arg_i32(1) // w_off = ×(1+w)
-                .aux(&[tokens, self.hq, self.hd])
-                .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd]);
-            let k = TensorOps::call(SemanticKernel::NormRope)
-                .arg(&k)
-                .arg(&self.k_norm.alpha_decl())
-                .arg(&cos_d)
-                .arg(&sin_d)
-                .arg(pos)
-                .arg_f32(self.k_norm.eps())
-                .arg_usize(self.hkv * self.hd) // row_stride(k 连续)
-                .arg_usize(self.hd)
-                .arg_usize(rope.rotary_half())
-                .arg_i32(1)
-                .aux(&[tokens, self.hkv, self.hd])
-                .with_shape(Dtype::F16, vec![tokens, self.hkv * self.hd]);
-            (q, gate, k)
+            let gate = head_gate.clone().unwrap_or_else(|| {
+                narrow_strided(
+                    &q_raw,
+                    tokens * self.hq,
+                    self.hd * 2,
+                    self.hd,
+                    self.hd,
+                    vec![tokens, self.hq * self.hd],
+                )
+            });
+            if self.head_gate {
+                let q = rope.forward_q(&q_raw, pos, tokens, self.hq);
+                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                (q, gate, k)
+            } else if self.qk_norm {
+                let q = TensorOps::call(SemanticKernel::NormRope)
+                    .arg(&q_raw)
+                    .arg(&self.q_norm.alpha_decl())
+                    .arg(&cos_d)
+                    .arg(&sin_d)
+                    .arg(pos)
+                    .arg_f32(self.q_norm.eps())
+                    .arg_usize(self.hq * self.hd * 2) // row_stride(q_raw 行长)
+                    .arg_usize(self.hd * 2) // head_stride
+                    .arg_usize(rope.rotary_half())
+                    .arg_i32(self.q_norm.w_off() as i32) // w_off = ×(1+w) | ×w
+                    .aux(&[tokens, self.hq, self.hd])
+                    .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd]);
+                let k = TensorOps::call(SemanticKernel::NormRope)
+                    .arg(&k)
+                    .arg(&self.k_norm.alpha_decl())
+                    .arg(&cos_d)
+                    .arg(&sin_d)
+                    .arg(pos)
+                    .arg_f32(self.k_norm.eps())
+                    .arg_usize(self.hkv * self.hd) // row_stride(k 连续)
+                    .arg_usize(self.hd)
+                    .arg_usize(rope.rotary_half())
+                    .arg_i32(self.k_norm.w_off() as i32)
+                    .aux(&[tokens, self.hkv, self.hd])
+                    .with_shape(Dtype::F16, vec![tokens, self.hkv * self.hd]);
+                (q, gate, k)
+            } else {
+                // Spark-X2.6：没有 qk-norm，只做 partial/rotate-half RoPE。
+                let q = rope.forward_q(
+                    &narrow_strided(
+                        &q_raw,
+                        tokens * self.hq,
+                        self.hd * 2,
+                        0,
+                        self.hd,
+                        vec![tokens, self.hq * self.hd],
+                    ),
+                    pos,
+                    tokens,
+                    self.hq,
+                );
+                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                (q, gate, k)
+            }
         } else {
             // f32 语义锚链(CPU face / f32 全模;逐算子组合保持)
             let flat_shape = vec![tokens, self.hq * self.hd];
-            let q = narrow_strided(
-                &q_raw,
-                tokens * self.hq,
-                self.hd * 2,
-                0,
-                self.hd,
-                flat_shape.clone(),
-            );
-            let gate = narrow_strided(
-                &q_raw,
-                tokens * self.hq,
-                self.hd * 2,
-                self.hd,
-                self.hd,
-                flat_shape,
-            );
-            let q = self.q_norm.forward(&q, ctx);
-            let k = self.k_norm.forward(&k, ctx);
+            let q = if self.head_gate {
+                q_raw.clone()
+            } else {
+                narrow_strided(
+                    &q_raw,
+                    tokens * self.hq,
+                    self.hd * 2,
+                    0,
+                    self.hd,
+                    flat_shape.clone(),
+                )
+            };
+            let gate = head_gate.clone().unwrap_or_else(|| {
+                narrow_strided(
+                    &q_raw,
+                    tokens * self.hq,
+                    self.hd * 2,
+                    self.hd,
+                    self.hd,
+                    flat_shape,
+                )
+            });
+            let q = if self.qk_norm {
+                self.q_norm.forward(&q, ctx)
+            } else {
+                q
+            };
+            let k = if self.qk_norm {
+                self.k_norm.forward(&k, ctx)
+            } else {
+                k
+            };
             let q = rope.forward_q(&q, pos, tokens, self.hq);
             let k = rope.forward_k(&k, pos, tokens, self.hkv);
             (q, gate, k)
@@ -535,7 +735,9 @@ impl Attention {
         let dt = q.dtype;
         // **非融合臂**(决策已定;臂体原样,不再自检前置条件)
         match arm {
-            DecodeArm::Fused { .. } => unreachable!("融合臂已在上面早返"),
+            DecodeArm::Fused { .. } | DecodeArm::FusedNoNorm { .. } => {
+                unreachable!("融合臂已在上面早返")
+            }
             DecodeArm::Int8 => {
                 return self.paged_decode_int8_output(&q, &k, &v, &gate, kv, tokens, ctx)
             }
@@ -590,6 +792,13 @@ impl Attention {
                 return self.paged_decode_v1_k0(&q, &gate, &wr, kv, tokens, ctx, &pol);
             }
             DecodeArm::Naive => {}
+        }
+        if self.window > 0 {
+            return TensorOps::poisoned(
+                Dtype::F32,
+                vec![tokens, self.hq * self.hd],
+                "attention: sliding 窗口需要分页注意力（当前臂 = naive，窗口会被忽略）",
+            );
         }
         let y = TensorOps::call(SemanticKernel::NaiveDecode) // 哨兵;核内有 bs 上界 guard
             .arg(&q)
@@ -736,8 +945,26 @@ impl Attention {
         // 但错"的历史来源(实测踩过),也是 piecewise 断点臂退役后唯一的假绿口。
         // **臂 = 单值**(2026-10-21):只有 `decode_arm = "fi"` 才走本臂;
         // 从前是"fi 面在场就换"(面由 `decode_fi` 决定)⇒ 面/臂两套真源。
-        if tokens == 1 && ctx.env.kv.is_fp8() && ctx.env.attn.decode_arm.uses_fi() {
+        //
+        // 池门 = **f16 / fp8**(f16 走 `plan2` 的 `kv_bytes=2`);int8 走自有核,
+        // 不进本臂。滑窗层用窗口 + 环页表 + 独立的 plan 表 class(见 `int_ws_win`)。
+        if tokens == 1 && !ctx.env.kv.is_int8() && ctx.env.attn.decode_arm.uses_fi() {
             if let (Some(fi), Some(fi_ctx_baked)) = (ctx.fi.as_ref(), ctx.fi_plan_ctx) {
+                // 滑窗层用环页表(与 prefill 同源);缺 = 响亮毒化。
+                let fi_indices = if self.window > 0 {
+                    match fi.indices_swa {
+                        Some(t) => t,
+                        None => {
+                            return TensorOps::poisoned(
+                                q.dtype,
+                                vec![tokens, self.hidden],
+                                "FI decode 滑窗层缺环页表面(ctx.fi.indices_swa)",
+                            );
+                        }
+                    }
+                } else {
+                    fi.indices
+                };
                 let y = fi_core_node(
                     FiCoreGeom {
                         tokens,
@@ -745,14 +972,17 @@ impl Attention {
                         hkv: self.hkv,
                         hd: self.hd,
                         page: pol.page,
-                        fp8: true,
+                        fp8: ctx.env.kv.is_fp8(),
+                        // 与 prefill 同一转换点(0→−1,否则 window−1);plan 侧
+                        // `fi_plan_sync` 用同一编码选 int_ws class。
+                        window_left: window_left_of(self.window),
                     },
                     q.dtype,
                     q,
                     &fi.kcs[ctx.fi_kvi],
                     &fi.vcs[ctx.fi_kvi],
                     fi.q_cu,
-                    fi.indices,
+                    fi_indices,
                     fi.indptr,
                     fi.last_len,
                     // 依赖边(K0 先于读池;FI 不解引用)。decode 路的 wr 是
@@ -810,7 +1040,7 @@ impl Attention {
             .arg_i32(self.hkv as i32 * self.hd as i32 * page) // kv_block_stride
             .arg_i32(ctx.env.kv.kv_head_stride(self.hd, page)) // kv_head_stride(布局单源)
             .arg_f32(1.0) // softscapping 直通
-            .arg_i32(-1) // sliding_window 关
+            .arg_i32(self.window as i32) // sliding_window(0 = 关)
             .arg_i32(0) // use_alibi 关
             .with_shape(dt, vec![self.hq * nparts * self.hd]);
         // LSE 归并 → 最终 y([tokens, hq·hd];ctx ≤512 时核内退化直拷)
@@ -1045,7 +1275,7 @@ impl Attention {
             .arg_i32(self.hkv as i32 * self.hd as i32 * page)
             .arg_i32(ctx.env.kv.kv_head_stride(self.hd, page))
             .arg_f32(1.0)
-            .arg_i32(-1)
+            .arg_i32(self.window as i32)
             .arg_i32(0)
             // E15 根治(spec 回归,2026-10-13):partial 形状漏 seqs 维 ——
             // 声明 [hq,np,hd] 只有单序尺寸,核实写 [seqs,hq,np,hd] →
@@ -1283,7 +1513,7 @@ impl Attention {
             .arg_usize(self.hq * self.hd * 2)
             .arg_usize(self.hd * 2)
             .arg_usize(half)
-            .arg_i32(1)
+            .arg_i32(self.q_norm.w_off() as i32)
             .aux(&[tokens, self.hq, self.hd])
             .with_shape(Dtype::F16, vec![tokens, self.hq * self.hd]);
         let kn = TensorOps::call(SemanticKernel::NormRope)
@@ -1296,7 +1526,7 @@ impl Attention {
             .arg_usize(self.hkv * self.hd)
             .arg_usize(self.hd)
             .arg_usize(half)
-            .arg_i32(1)
+            .arg_i32(self.k_norm.w_off() as i32)
             .aux(&[tokens, self.hkv, self.hd])
             .with_shape(Dtype::F16, vec![tokens, self.hkv * self.hd]);
         let q_scale = TensorOps::zeros(Dtype::F32, vec![rows * 8]);
@@ -1405,7 +1635,7 @@ impl Attention {
         .arg_i32(pol.page as i32)
         .arg_i32(bt_stride as i32)
         .arg_i32(nparts as i32)
-        .arg_i32(-1) // verify: 逐行 kv_lens
+        .arg_i32(self.window as i32) // verify: sliding 窗口；0 = 逐行 kv_lens 全量
         .with_shape(Dtype::F16, vec![1]);
         let y = TensorOps::call(SemanticKernel::Int8DecodeReduce)
             .aux(&[tokens, self.hq, nparts])
@@ -1483,7 +1713,7 @@ impl Attention {
             .arg_usize(self.hq * self.hd * 2)
             .arg_usize(self.hd * 2)
             .arg_usize(half)
-            .arg_i32(1)
+            .arg_i32(self.q_norm.w_off() as i32)
             .arg(&q_scale)
             .with_shape(Dtype::I8, vec![rows, self.hd]);
         let wr = TensorOps::call(SemanticKernel::NormRopeKInt8WriteF16)
@@ -1497,7 +1727,7 @@ impl Attention {
             .arg_usize(self.hkv * self.hd)
             .arg_usize(self.hd)
             .arg_usize(half)
-            .arg_i32(1)
+            .arg_i32(self.k_norm.w_off() as i32)
             .arg(kv_slots)
             .arg(&kv.k_cache)
             .arg(&planes.k_scale)
@@ -1677,7 +1907,7 @@ impl Attention {
             .arg_i32(tokens as i32)
             .arg_f32(1.0) // softscapping 直通
             .arg_i32(self.hq as i32 * self.hd as i32) // o_stride_tokens
-            .arg_i32(-1) // sliding_window 关
+            .arg_i32(self.window as i32) // sliding_window(0 = 关)
             .arg_i32(nb as i32) // total_num_blocks
             .arg_i32(self.hkv as i32 * self.hd as i32 * page) // kv_block_stride
             .arg_i32(ctx.env.kv.kv_head_stride(self.hd, page)) // kv_head_stride(布局单源)
@@ -1740,6 +1970,22 @@ impl Attention {
                                       // **图内臂**(decode/verify 捕获图):形状由该上界定,内容由窗外
                                       // `fi_plan_sync` 刷成当轮精确表。
         let ctx_total = ctx.fi_plan_ctx.unwrap_or(ctx.ctx_base + tokens);
+        // 滑窗层用**逻辑环页表**(`indices[i] = i % swa_pages`);缺 = 响亮毒化
+        // (环表缺失时静默用物理页链 = 读到别的会话/越界页,是最坏的一类错)。
+        let fi_indices = if self.window > 0 {
+            match fi.indices_swa {
+                Some(t) => t,
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![tokens, self.hidden],
+                        "FI 滑窗层缺环页表面(ctx.fi.indices_swa)—— 检查池是否按 SWA 计划构建",
+                    );
+                }
+            }
+        } else {
+            fi.indices
+        };
         let y = fi_core_node(
             FiCoreGeom {
                 tokens,
@@ -1748,13 +1994,15 @@ impl Attention {
                 hd: self.hd,
                 page: pol.page,
                 fp8: ctx.env.kv.is_fp8(),
+                // 逐层窗口(全窗层 = −1);plan/run 同源,plan 键含它。
+                window_left: window_left_of(self.window),
             },
             dt,
             q,
             &fi.kcs[ctx.fi_kvi],
             &fi.vcs[ctx.fi_kvi],
             fi.q_cu,
-            fi.indices,
+            fi_indices,
             fi.indptr,
             fi.last_len,
             &wr, // 树序依赖边(K0 先于分块读池;FI 不解引用)
@@ -1780,14 +2028,8 @@ impl Attention {
     /// [T] 表行 t 窄视图)。语义 = T 次 decode 步(验收锚,批P4 对拍)。
     fn forward_prefill_decl(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         let tokens = ctx.tokens;
-        let (rope, pos, kv, kv_slots, kv_lens) = match (
-            ctx.rope,
-            ctx.pos,
-            ctx.kv,
-            ctx.kv_slots,
-            ctx.kv_lens,
-        ) {
-            (Some(r), Some(p), Some(k), Some(s), Some(l)) => (r, p, k, s, l),
+        let (rope, pos, kv, kv_lens) = match (ctx.rope, ctx.pos, ctx.kv, ctx.kv_lens) {
+            (Some(r), Some(p), Some(k), Some(l)) => (r, p, k, l),
             _ => {
                 return TensorOps::poisoned(
                     Dtype::F16,
@@ -1796,11 +2038,30 @@ impl Attention {
                 );
             }
         };
+        // **槽表按层取**：full 层 = 全量物理槽，SWA 层 = 逻辑环槽
+        // (`KvBuffers.slots` 已由 engine 按池别绑好)。`ctx.kv_slots` 是
+        // 全量池的全局表，SWA 层拿它写会把物理页号当环槽 ⇒ K0 越界。
+        let kv_slots = &kv.slots;
+        // sliding 层用 Model 自持的 alt rope（全维 256 / θ1e4）；缺 = 响亮毒化
+        let rope = if self.window > 0 {
+            match ctx.rope_alt.as_deref() {
+                Some(r) => r,
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![tokens, self.hidden],
+                        "attention prefill: sliding 层缺 ctx.rope_alt（模型未构造 alt rope）",
+                    )
+                }
+            }
+        } else {
+            rope
+        };
         let row_q = self.hq * self.hd;
         let row_kv = self.hkv * self.hd;
 
         // T 批量投影 + per-head [value|gate] 切分(同 decode)
-        let q_raw = self.q_proj.forward(xs, ctx); // [T, 2*Hq*HD]
+        let q_raw = self.q_proj.forward(xs, ctx); // [T, Hq*HD]（head_gate）或 [T, 2*Hq*HD]
         let k = self.k_proj.forward(xs, ctx); // [T, Hkv*HD]
         let v = self.v_proj.forward(xs, ctx); // [T, Hkv*HD]
                                               // C1 融合:同 decode 臂(norm_rope strided 直取 value 半段)
@@ -1808,6 +2069,13 @@ impl Attention {
         // INT8 KV:NormRope 直接量化为 Q int8 / K int8 写池,跳过 Q/K 的 F16 中间。
         // 臂 = `plan_int8_prefill`(纯函数;verify/MissingScratch/Plain 三态)。
         if ctx.env.kv.is_int8() {
+            if self.head_gate {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![tokens, self.hq * self.hd],
+                    "attention int8 prefill: per-head scalar gate 未接 int8 池",
+                );
+            }
             let i8arm = self.plan_int8_prefill(ctx, dt_raw, tokens);
             if matches!(i8arm, Int8PrefillArm::NonF16) {
                 return TensorOps::poisoned(
@@ -1838,7 +2106,7 @@ impl Attention {
                     .arg_usize(self.hq * self.hd * 2)
                     .arg_usize(self.hd * 2)
                     .arg_usize(rope.rotary_half())
-                    .arg_i32(1)
+                    .arg_i32(self.q_norm.w_off() as i32)
                     .aux(&[tokens, self.hq, self.hd])
                     .with_shape(Dtype::F16, vec![tokens, row_q]);
                 self.tap_q(ctx, &q_probe);
@@ -1888,63 +2156,115 @@ impl Attention {
                 rope.rotary_half(),
             );
         }
+        let head_gate = if self.head_gate {
+            match &self.g_proj {
+                Some(g) => Some(self.expand_head_gate(&g.forward(xs, ctx), tokens)),
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![tokens, self.hidden],
+                        "attention prefill: head_gate=true 但缺 g_proj 权重",
+                    )
+                }
+            }
+        } else {
+            None
+        };
         let (q, gate, k) = if dt_raw == Dtype::F16 {
             let (cos_d, sin_d) = rope.cos_sin_of(ctx);
-            let gate = narrow_strided(
-                &q_raw,
-                tokens * self.hq,
-                self.hd * 2,
-                self.hd,
-                self.hd,
-                vec![tokens, row_q],
-            );
-            let q = TensorOps::call(SemanticKernel::NormRope)
-                .arg(&q_raw)
-                .arg(&self.q_norm.alpha_decl())
-                .arg(&cos_d)
-                .arg(&sin_d)
-                .arg(pos)
-                .arg_f32(self.q_norm.eps())
-                .arg_usize(self.hq * self.hd * 2)
-                .arg_usize(self.hd * 2)
-                .arg_usize(rope.rotary_half())
-                .arg_i32(1)
-                .aux(&[tokens, self.hq, self.hd])
-                .with_shape(Dtype::F16, vec![tokens, row_q]);
-            let k = TensorOps::call(SemanticKernel::NormRope)
-                .arg(&k)
-                .arg(&self.k_norm.alpha_decl())
-                .arg(&cos_d)
-                .arg(&sin_d)
-                .arg(pos)
-                .arg_f32(self.k_norm.eps())
-                .arg_usize(self.hkv * self.hd)
-                .arg_usize(self.hd)
-                .arg_usize(rope.rotary_half())
-                .arg_i32(1)
-                .aux(&[tokens, self.hkv, self.hd])
-                .with_shape(Dtype::F16, vec![tokens, self.hkv * self.hd]);
-            (q, gate, k)
+            let gate = head_gate.clone().unwrap_or_else(|| {
+                narrow_strided(
+                    &q_raw,
+                    tokens * self.hq,
+                    self.hd * 2,
+                    self.hd,
+                    self.hd,
+                    vec![tokens, row_q],
+                )
+            });
+            if self.head_gate {
+                let q = rope.forward_q(&q_raw, pos, tokens, self.hq);
+                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                (q, gate, k)
+            } else if self.qk_norm {
+                let q = TensorOps::call(SemanticKernel::NormRope)
+                    .arg(&q_raw)
+                    .arg(&self.q_norm.alpha_decl())
+                    .arg(&cos_d)
+                    .arg(&sin_d)
+                    .arg(pos)
+                    .arg_f32(self.q_norm.eps())
+                    .arg_usize(self.hq * self.hd * 2)
+                    .arg_usize(self.hd * 2)
+                    .arg_usize(rope.rotary_half())
+                    .arg_i32(self.q_norm.w_off() as i32)
+                    .aux(&[tokens, self.hq, self.hd])
+                    .with_shape(Dtype::F16, vec![tokens, row_q]);
+                let k = TensorOps::call(SemanticKernel::NormRope)
+                    .arg(&k)
+                    .arg(&self.k_norm.alpha_decl())
+                    .arg(&cos_d)
+                    .arg(&sin_d)
+                    .arg(pos)
+                    .arg_f32(self.k_norm.eps())
+                    .arg_usize(self.hkv * self.hd)
+                    .arg_usize(self.hd)
+                    .arg_usize(rope.rotary_half())
+                    .arg_i32(self.k_norm.w_off() as i32)
+                    .aux(&[tokens, self.hkv, self.hd])
+                    .with_shape(Dtype::F16, vec![tokens, self.hkv * self.hd]);
+                (q, gate, k)
+            } else {
+                let q = rope.forward_q(
+                    &narrow_strided(
+                        &q_raw,
+                        tokens * self.hq,
+                        self.hd * 2,
+                        0,
+                        self.hd,
+                        vec![tokens, row_q],
+                    ),
+                    pos,
+                    tokens,
+                    self.hq,
+                );
+                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                (q, gate, k)
+            }
         } else {
             let flat_shape = vec![tokens, row_q];
-            let q = narrow_strided(
-                &q_raw,
-                tokens * self.hq,
-                self.hd * 2,
-                0,
-                self.hd,
-                flat_shape.clone(),
-            );
-            let gate = narrow_strided(
-                &q_raw,
-                tokens * self.hq,
-                self.hd * 2,
-                self.hd,
-                self.hd,
-                flat_shape,
-            );
-            let q = self.q_norm.forward(&q, ctx);
-            let k = self.k_norm.forward(&k, ctx);
+            let q = if self.head_gate {
+                q_raw.clone()
+            } else {
+                narrow_strided(
+                    &q_raw,
+                    tokens * self.hq,
+                    self.hd * 2,
+                    0,
+                    self.hd,
+                    flat_shape.clone(),
+                )
+            };
+            let gate = head_gate.clone().unwrap_or_else(|| {
+                narrow_strided(
+                    &q_raw,
+                    tokens * self.hq,
+                    self.hd * 2,
+                    self.hd,
+                    self.hd,
+                    flat_shape,
+                )
+            });
+            let q = if self.qk_norm {
+                self.q_norm.forward(&q, ctx)
+            } else {
+                q
+            };
+            let k = if self.qk_norm {
+                self.k_norm.forward(&k, ctx)
+            } else {
+                k
+            };
             let q = rope.forward_q(&q, pos, tokens, self.hq);
             let k = rope.forward_k(&k, pos, tokens, self.hkv);
             (q, gate, k)
@@ -2004,6 +2324,13 @@ impl Attention {
             PrefillArm::Naive => {}
         }
 
+        if self.window > 0 {
+            return TensorOps::poisoned(
+                Dtype::F16,
+                vec![tokens, self.hq * self.hd],
+                "attention prefill: sliding 窗口需要分页注意力（当前臂 = naive，窗口会被忽略）",
+            );
+        }
         // 逐 token 段:naive_attn 单发(bs=1;槽/kv_len 取表行 t 窄视图)
         // ⚠️ 契约秩收敛(2026-10-16 B6):k/v 一律查 r3 `[1,hkv,hd]`(与 decode
         // 路 `reshape([tokens,hkv,hd])` 同口径,声明面已收紧为 r3);核按显式
@@ -2072,15 +2399,19 @@ impl Module for Attention {
 
 impl Loadable for Attention {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        self.q_proj
+        let ops = self
+            .q_proj
             .layout(ctx)
             .chain(self.k_proj.layout(ctx))
             .chain(self.v_proj.layout(ctx))
             .chain(self.o_proj.layout(ctx))
             .chain(self.q_norm.layout(ctx))
-            .chain(self.k_norm.layout(ctx))
-        // q_proj 是 per-head `[q_h, gate_h]` 交错，不是 q ⊕ gate 两段。
-        // 不声明段长：规则表按 UniformCol 切 out 行，每个 rank 拿完整的头对。
+            .chain(self.k_norm.layout(ctx));
+        // Spark 的标量门是独立 Linear；Qwen 的 per-dim gate 仍内联在 q_proj。
+        match &self.g_proj {
+            Some(g) => ops.chain(g.layout(ctx)),
+            None => ops,
+        }
     }
 }
 
@@ -2261,6 +2592,7 @@ mod tests {
                 let a = attn.plan_decode($c, $dt, $t);
                 match a {
                     DecodeArm::Fused { .. } => 0u8,
+                    DecodeArm::FusedNoNorm { .. } => 6,
                     DecodeArm::Int8 => 1,
                     DecodeArm::BatchV2 { .. } => 2,
                     DecodeArm::BatchMissingFace => 3,

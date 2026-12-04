@@ -29,6 +29,9 @@ pub struct Rope {
     sin: Weight,
     head_dim: usize,
     rotary_dim: usize,
+    /// 表槽名（主 rope = cos_table/sin_table；alt = cos_table_alt/...）
+    cos_key: &'static str,
+    sin_key: &'static str,
 }
 
 /// **YaRN 静态外推参数**(vLLM `YaRNScalingRotaryEmbedding` 同式;2026-10-20)。
@@ -125,6 +128,31 @@ impl Rope {
         theta: f32,
         yarn: Option<YarnCfg>,
     ) -> Result<Rope, ModelError> {
+        Self::new_with_keys(
+            max_pos,
+            head_dim,
+            rotary_dim,
+            theta,
+            yarn,
+            "cos_table",
+            "sin_table",
+        )
+    }
+
+    /// **命名表变体**（Model 自持 alt rope 用：同一进程两份表必须不同键）。
+    ///
+    /// `cos_key`/`sin_key` 是 `Weight` 的槽名，也是 `Loadable::layout` 交给
+    /// 装载源的键；主 rope 仍用 `cos_table`/`sin_table`（逐字旧行为）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_keys(
+        max_pos: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        theta: f32,
+        yarn: Option<YarnCfg>,
+        cos_key: &'static str,
+        sin_key: &'static str,
+    ) -> Result<Rope, ModelError> {
         if !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
             return Err(ModelError::Msg(format!(
                 "Rope::new: rotary_dim {rotary_dim} 非法(须偶数且 ≤ head_dim {head_dim})"
@@ -149,10 +177,12 @@ impl Rope {
         Ok(Rope {
             cos_data: cos_t,
             sin_data: sin_t,
-            cos: Weight::new("cos_table", vec![max_pos, half]),
-            sin: Weight::new("sin_table", vec![max_pos, half]),
+            cos: Weight::new(cos_key, vec![max_pos, half]),
+            sin: Weight::new(sin_key, vec![max_pos, half]),
             head_dim,
             rotary_dim,
+            cos_key,
+            sin_key,
         })
     }
 
@@ -182,8 +212,8 @@ impl Rope {
 
     pub fn tables(&self) -> crate::module::TableSource<'_> {
         crate::module::TableSource::new(vec![
-            ("cos_table", &self.cos_data),
-            ("sin_table", &self.sin_data),
+            (self.cos_key, &self.cos_data),
+            (self.sin_key, &self.sin_data),
         ])
     }
 
@@ -221,13 +251,17 @@ impl Rope {
     ) -> TensorOps {
         // dtype 跟随 x 声明(F5;表 Weight 经 LoaderCtx 同 dtype)
         let dt = q.dtype;
+        // rope 核声明 pos rank=2（[1,T]）；engine 的 decode pos 可能是 [1]，
+        // prefill 是 [T] —— 统一只改元数据，不搬数据。
+        let pos_n: usize = pos.shape().iter().product();
+        let pos2 = pos.reshape(vec![1, pos_n]);
         // f32 语义锚链同通道(名字/网格 = driver 按 dt 单源)
         TensorOps::call(SemanticKernel::Rope)
             .aux(&[tokens])
             .arg(q)
             .arg(&self.cos.decl())
             .arg(&self.sin.decl())
-            .arg(pos)
+            .arg(&pos2)
             .arg_usize(q_heads)
             .arg_usize(self.head_dim)
             .arg_usize(self.rotary_dim / 2)
@@ -243,12 +277,14 @@ impl Rope {
         kv_heads: usize,
     ) -> TensorOps {
         let dt = k.dtype;
+        let pos_n: usize = pos.shape().iter().product();
+        let pos2 = pos.reshape(vec![1, pos_n]);
         TensorOps::call(SemanticKernel::Rope)
             .aux(&[tokens])
             .arg(k)
             .arg(&self.cos.decl())
             .arg(&self.sin.decl())
-            .arg(pos)
+            .arg(&pos2)
             .arg_usize(kv_heads)
             .arg_usize(self.head_dim)
             .arg_usize(self.rotary_dim / 2)

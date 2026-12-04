@@ -16,7 +16,7 @@
 use crate::contract::Dtype;
 use crate::layers::attention::Attention;
 use crate::layers::gdn::GatedDeltaNet;
-use crate::layers::mlp::Mlp;
+use crate::layers::mlp::{Mlp, MlpAct};
 use crate::layers::rmsnorm::RmsNorm;
 use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, PlanSource};
 use crate::TensorOps;
@@ -50,13 +50,45 @@ impl DecoderLayer {
         eps: f32,
         plan: impl Into<PlanSource<'a>>,
     ) -> Self {
+        Self::new_full_act(
+            hq,
+            hkv,
+            hd,
+            hidden,
+            inter,
+            eps,
+            plan,
+            MlpAct::Silu,
+            true,
+            false,
+            0,
+        )
+    }
+
+    /// full_attention 层容器（显式窗口 + MLP 激活；Spark-X2.6 用）
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_full_act<'a>(
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        hidden: usize,
+        inter: usize,
+        eps: f32,
+        plan: impl Into<PlanSource<'a>>,
+        act: MlpAct,
+        qk_norm: bool,
+        head_gate: bool,
+        window: usize,
+    ) -> Self {
         let src = plan.into();
         let facts = src.facts();
         DecoderLayer {
             input_ln: RmsNorm::new_by_facts("input_layernorm", hidden, eps, facts),
             post_ln: RmsNorm::new_by_facts("post_attention_layernorm", hidden, eps, facts),
-            mixer: TokenMixer::Full(Attention::new(hq, hkv, hd, hidden, eps, src)),
-            mlp: Mlp::new_merged(hidden, inter, src),
+            mixer: TokenMixer::Full(Attention::new_with_window_qk(
+                hq, hkv, hd, hidden, eps, src, window, qk_norm, head_gate,
+            )),
+            mlp: Mlp::new_merged_act(hidden, inter, src, act),
             hidden,
         }
     }
@@ -73,13 +105,39 @@ impl DecoderLayer {
         eps: f32,
         plan: impl Into<PlanSource<'a>>,
     ) -> Self {
+        Self::new_gdn_act(
+            nk,
+            hk_dim,
+            nv,
+            hv_dim,
+            hidden,
+            inter,
+            eps,
+            plan,
+            MlpAct::Silu,
+        )
+    }
+
+    /// GDN 层容器（显式 MLP 激活；当前 Qwen 全系 SiLU）
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_gdn_act<'a>(
+        nk: usize,
+        hk_dim: usize,
+        nv: usize,
+        hv_dim: usize,
+        hidden: usize,
+        inter: usize,
+        eps: f32,
+        plan: impl Into<PlanSource<'a>>,
+        act: MlpAct,
+    ) -> Self {
         let src = plan.into();
         let facts = src.facts();
         DecoderLayer {
             input_ln: RmsNorm::new_by_facts("input_layernorm", hidden, eps, facts),
             post_ln: RmsNorm::new_by_facts("post_attention_layernorm", hidden, eps, facts),
             mixer: TokenMixer::Gdn(GatedDeltaNet::new(nk, hk_dim, nv, hv_dim, hidden, eps, src)),
-            mlp: Mlp::new_merged(hidden, inter, src),
+            mlp: Mlp::new_merged_act(hidden, inter, src, act),
             hidden,
         }
     }

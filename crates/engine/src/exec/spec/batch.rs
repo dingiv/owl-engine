@@ -148,7 +148,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             ins.push(("fi_indices", &fi_indices));
             ins.push(("fi_indptr", &fi_indptr));
             ins.push(("fi_last_len", &fi_last_len));
-            Some(self.device.dev.pool.fi_plan_spec_batch(&fi_seqs)?)
+            // 与 verify 单图同律:有滑窗层 ⇒ 滑窗 class 的表
+            let wl = if self.device.dev.pool.kv_has_swa() && self.device.dev.pool.swa_window() > 0 {
+                self.device.dev.pool.swa_window() as i32 - 1
+            } else {
+                -1
+            };
+            Some(self.device.dev.pool.fi_plan_spec_batch(&fi_seqs, wl)?)
         } else {
             None
         };

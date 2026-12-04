@@ -40,10 +40,11 @@ use crate::model::{Model, ModelSpec};
 use crate::module::{PlanSource, QuantPlan, SourceFacts, WeightSource};
 use crate::tokenizer::Tokenizer;
 
+use super::family::qwen35::load_tokenizer;
+use super::family::{self, HfFamily};
 use super::gguf::{
     build_vocab, rope_facts, Gguf, GgufConvention, GgufPlan, GgufRopeFacts, GgufSource, ShardSel,
 };
-use super::qwen35::{load_tokenizer, Qwen35Convention};
 use super::spec::{SpecReport, SpecSource};
 use super::{AwqSource, SafeTensorsSource, W4A16Source};
 
@@ -213,6 +214,8 @@ pub trait ModelSource {
 /// `CheckpointDecl` 直接实现给它 —— `--check` 不再有第二套读取器。
 pub struct HfFacts {
     dir: PathBuf,
+    /// 架构感知器选出的族策略（`--check` 与装载共用）。
+    family: Box<dyn HfFamily>,
     /// 本 rank 分片后的维度(单卡检查 = 恒等)
     spec: ModelSpec,
     /// 起点读取账(键基座/失配/max_pos/视觉位/MTP 层数)
@@ -229,6 +232,10 @@ impl HfFacts {
         shard: (usize, usize),
         vocab_split: bool,
     ) -> Result<Self, ModelError> {
+        // **架构感知在声明期**：未知架构在这里就拒；`--check` 与 boot 同源。
+        let family = family::detect(dir)?;
+        let owned_preset = family.preset();
+        let preset = owned_preset.as_ref().unwrap_or(preset);
         let (spec, report) = ModelSpec::from_ckpt(dir, SpecSource::family(preset))?;
         let spec = shard_spec(spec, shard, vocab_split)?;
         let geom = DeclGeom {
@@ -242,6 +249,7 @@ impl HfFacts {
         };
         Ok(Self {
             dir: dir.to_path_buf(),
+            family,
             spec,
             report,
             geom,
@@ -331,7 +339,8 @@ impl CheckpointDecl for HfFacts {
 
 /// 权重源三族(目录档;只在 open 时选一次)
 enum HfWeights {
-    St(SafeTensorsSource),
+    /// SafeTensors 源；族可把它包成虚拟键源（Spark）。
+    St(Box<dyn WeightSource + Send + Sync>),
     Awq(AwqSource),
     W4a16(W4A16Source),
 }
@@ -339,7 +348,7 @@ enum HfWeights {
 impl HfWeights {
     fn as_dyn(&self) -> &dyn WeightSource {
         match self {
-            HfWeights::St(s) => s,
+            HfWeights::St(s) => s.as_ref(),
             HfWeights::Awq(s) => s,
             HfWeights::W4a16(s) => s,
         }
@@ -386,7 +395,9 @@ impl HfDirSource {
             }
         }
         let facts = HfFacts::open(dir, cfg.preset, cfg.shard, cfg.vocab_split)?;
+        facts.family.validate_kind(cfg.kind)?;
         log_spec_report(cfg.log_tag, &facts.report);
+        let base = facts.report.keys_base.trim_end_matches('.');
         let mut draft = None;
         let weights = match cfg.kind {
             HfKind::SafeTensors => {
@@ -399,7 +410,7 @@ impl HfDirSource {
                     );
                     draft = Some(dir.to_path_buf());
                 }
-                HfWeights::St(src)
+                HfWeights::St(facts.family.wrap_safetensors(src, base, &facts.spec)?)
             }
             HfKind::Awq => {
                 let src = AwqSource::open_dir(dir)?;
@@ -446,38 +457,10 @@ impl ModelSource for HfDirSource {
     }
 
     fn build_model(&self, intent: &PlanIntent) -> Result<SourceModel, ModelError> {
-        if self.kind == HfKind::Awq {
-            // 主干量化 plan:27B 档只认 W4A16Awq / W4A8Awq(其余 = 静默降级到
-            // 全 f16,正是本仓禁止的那类错)
-            match intent.quant {
-                QuantPlan::W4A16Awq => {}
-                QuantPlan::W4A8Awq => {
-                    owl_shared::log_info!(
-                        "boot",
-                        "W4A8 档位开(model.quant = \"w4a8\"):权重 a8 布局 + 激活 per-token int8 + kS8×kU4 GEMM"
-                    );
-                }
-                other => {
-                    return Err(ModelError::Msg(format!(
-                        "27B-AWQ 主干量化 plan 非法: {other:?} —— 只接受 W4A16Awq / W4A8Awq\
-                         (engine::quant_plan_of 是唯一映射点)"
-                    )));
-                }
-            }
-        }
-        // 键约定基座是**字符串前缀**(带尾点);约定无尾点
-        let conv = Qwen35Convention::new(self.facts.report.keys_base.trim_end_matches('.'));
-        let model = Model::new_with_embed(
-            &self.facts.spec,
-            conv,
-            intent.quant,
-            intent.head,
-            intent.embed,
-        )?;
-        Ok(SourceModel {
-            model,
-            quant_plan: Some(intent.quant),
-        })
+        let base = self.facts.report.keys_base.trim_end_matches('.');
+        self.facts
+            .family
+            .build_model(&self.facts.spec, base, self.kind, intent)
     }
 
     fn weights(&self) -> &dyn WeightSource {
@@ -498,8 +481,9 @@ impl ModelSource for HfDirSource {
         max_context_length: usize,
         pos_cap: usize,
     ) -> Result<Rope, ModelError> {
+        let facts = self.facts.family.rope_facts(self.rope);
         build_hf_rope(
-            self.rope,
+            facts,
             self.facts.spec.full_heads.2,
             max_context_length,
             pos_cap,

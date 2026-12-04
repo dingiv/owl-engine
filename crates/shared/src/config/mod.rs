@@ -117,6 +117,7 @@
 //! | probes | trace_gate / dflash_probe / raw_completion / prompt_dump / live_diag | flag / false |
 //! | probes | dflash_walk | DflashWalk 枚举("conditional"|"fixed_pred"|"unary")/ conditional(AL 消融量具；只服务 DFlash2) |
 //! | probes | q_dump | String / ""(草稿 q 标定 JSONL 路径；空 = 关) |
+//! | probes | logit_dump | String / ""(逐步 logits top-K 的 JSONL 路径；id+值；空 = 关) |
 //! | probes | prefill_bisect | flag / false(层间 hidden 行 checksum;诊断) |
 //! | probes | kv_dump_at | Option<usize> / None(KV 页差分落点) |
 //! | cuda | srv_timing / cap_prof / launch_sync / launch_time | flag / false |
@@ -1882,6 +1883,16 @@ pub struct ProbesCfg {
     /// 每轮一行 JSONL：raw 行（已乘 α）/ 候选 id / 目标 p（top-32）。
     /// 这是离线拟合 q 的唯一事实源，不属于生产调参面；只服务 DFlash2。
     pub q_dump: String,
+    /// **[诊断] 逐步 logits top-K 落盘**（JSONL；空 = 关；`[probes] logit_dump`）。
+    ///
+    /// 每行 = `{phase,turn,step,pos,k,top:[[id,val],…]}`（值降序，top-32），
+    /// 覆盖 **prefill 末行（首 token）** 与 **每个 decode 步**。
+    /// 为何不用 `[probes] debug` 的 `logits-dump`：那个只有 piece 文本 +
+    /// 2 位小数，同形 piece 撞车、0.1 量级差异被抹平 ⇒ 跨实现对拍
+    /// 只能看不能算（见 `devlog/kernels/swa-decode-分区重叠-立案与修复.md`）。
+    /// ⚠️ 每步多一次全表 D2H（vocab×4B）+ 落盘；只作诊断，生产恒空。
+    #[serde(default)]
+    pub logit_dump: String,
     /// 渲染后 prompt 落盘(/tmp/owl-prompt-*.txt;诊断面 —— 原
     /// OWL_PROMPT_DUMP env,2026-10-15 随 env 退出配置链收编)
     #[serde(default)]

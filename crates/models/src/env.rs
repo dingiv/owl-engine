@@ -190,6 +190,8 @@ pub struct KvKernels {
     pub decode_v2_seq: Option<crate::ops::SemanticKernel>,
     /// decode 融合插池(qk-norm+rope+K/V 插池三合一)。`None` = 无融合臂。
     pub fused_insert: Option<crate::ops::SemanticKernel>,
+    /// decode 无 qk-norm 融合插池(rope+K/V;Spark-X2.6)。`None` = 无此臂。
+    pub rope_kv_insert: Option<crate::ops::SemanticKernel>,
     /// FI paged prefill 虚核名(Kernel::new 直名族)。`None` = 不走 FI。
     pub fi_prefill: Option<&'static str>,
 }
@@ -210,6 +212,7 @@ impl KvQuant {
                 decode_v2: K::PagedDecodeV2Knhd,
                 decode_v2_seq: Some(K::PagedDecodeV2SeqKnhd),
                 fused_insert: Some(K::QkvNormRopeInsertKnhd),
+                rope_kv_insert: Some(K::RopeKvInsertKnhd),
                 fi_prefill: Some(fi::PREFILL_FI),
             }),
             // fp8 e4m3:全臂都在(读核走 e4m3 直读/转换写)
@@ -219,6 +222,7 @@ impl KvQuant {
                 decode_v2: K::PagedDecodeV2Fp8Knhd,
                 decode_v2_seq: Some(K::PagedDecodeV2Fp8SeqKnhd),
                 fused_insert: Some(K::QkvNormRopeInsertFp8kvKnhd),
+                rope_kv_insert: None,
                 fi_prefill: Some(fi::PREFILL_FI_FP8KV),
             }),
             // e5m2:类型体系能表达,**核臂全缺** ⇒ 统一在这里拒(不再是 7 处文案)
@@ -233,6 +237,7 @@ impl KvQuant {
                 decode_v2: K::Int8DecodePaged,
                 decode_v2_seq: None,
                 fused_insert: None,
+                rope_kv_insert: None,
                 fi_prefill: None,
             }),
         }
@@ -383,6 +388,22 @@ impl KvEnv {
             .kernels()
             .map(|k| k.fused_insert.is_some())
             .unwrap_or(false)
+    }
+
+    /// 有 decode 无 qk-norm 融合插池臂(Spark-X2.6)?
+    pub fn supports_rope_kv_insert(&self) -> bool {
+        self.quant
+            .kernels()
+            .map(|k| k.rope_kv_insert.is_some())
+            .unwrap_or(false)
+    }
+
+    /// decode 无 qk-norm 融合插池算子。
+    pub fn rope_kv_insert_op(&self) -> crate::ops::SemanticKernel {
+        self.quant
+            .kernels_or_loud()
+            .rope_kv_insert
+            .expect("本格式无 rope+kv insert 臂(能力查询见 supports_rope_kv_insert)")
     }
     /// 有通用 v2 verify 伪序列臂?
     pub fn supports_v2_seq(&self) -> bool {

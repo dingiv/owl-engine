@@ -331,6 +331,13 @@ impl Rel {
         if m > 0 && m.saturating_mul(page) == prompt_len {
             m -= 1; // 完全对齐保留末块重算（非空 prefill）
         }
+        // **无状态模型**（纯 attention，没有 GDN 递推态）：页边界自洽，
+        // 不需要快照作为恢复点。Spark-X2.6 这类模型 `row_bytes()==0`，
+        // 若仍走下面的快照裁剪会被结构性裁到 0（`cached_tokens` 恒 0）。
+        if self.state_free() {
+            let dev = hit.slots[..m].iter().filter(|s| s.is_some()).count();
+            return (m, dev);
+        }
         if m > 0
             && m == tail
             && recall.snap_tier.is_some()

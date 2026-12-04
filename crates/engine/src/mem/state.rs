@@ -342,9 +342,18 @@ impl StatePool {
         &self,
         t: usize,
         ctx_total: usize,
+        window_left: i32,
     ) -> owl_iface::contract::FiPlanSpec {
         let d = self.geom.dims;
-        owl_iface::contract::FiPlanSpec::single(t, ctx_total, d.hq, d.hkv, d.hd, self.geom.page)
+        owl_iface::contract::FiPlanSpec::single(
+            t,
+            ctx_total,
+            d.hq,
+            d.hkv,
+            d.hd,
+            self.geom.page,
+            window_left,
+        )
     }
 
     /// **批化 FI plan 规格**(M2b):`seqs` 逐序列 `(q 行数, KV token 数)`。
@@ -355,6 +364,7 @@ impl StatePool {
     pub(crate) fn fi_plan_spec_batch(
         &self,
         seqs: &[(usize, usize)],
+        window_left: i32,
     ) -> Result<owl_iface::contract::FiPlanSpec> {
         let d = self.geom.dims;
         let page = self.geom.page.max(1);
@@ -381,6 +391,7 @@ impl StatePool {
             hkv: d.hkv,
             hd: d.hd,
             page: self.geom.page,
+            window_left,
             b: seqs.len(),
             seqs: out,
         })
@@ -403,6 +414,61 @@ impl StatePool {
         nt: usize,
     ) -> Result<Option<GdnTableSlotOwned>> {
         self.kv.write_gdn_tables(face, t_real, nt).await
+    }
+}
+
+/// **KV 池别**（模型层事实，不是执行分支）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvPoolKind {
+    /// 全注意力：完整 ctx KV。
+    Full,
+    /// 滑动窗口：SWA 池（P2 起缩容；P1 仍 = full 页数）。
+    Swa,
+}
+
+/// **按模型层序的 KV 池计划**（kvi 游标顺序 = full mixer 层序）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KvLayerPlan {
+    /// 每个 full mixer 层一项（Qwen 只含 full 层；Spark 含 36 层）。
+    pub(crate) kinds: Vec<KvPoolKind>,
+    pub(crate) n_full: usize,
+    pub(crate) n_swa: usize,
+    /// sliding 窗口上限（模型事实；0 = 无 sliding 层）。
+    pub(crate) window: usize,
+}
+
+impl KvLayerPlan {
+    /// 由模型事实派生：`layer_types` = full/GDN；`layer_windows` = 逐层窗口。
+    /// 空 `layer_windows` = 旧模型，全部按 Full（行为不变）。
+    fn from_spec(layer_types: &[bool], layer_windows: &[usize]) -> Self {
+        let mut kinds = Vec::with_capacity(layer_types.iter().filter(|f| **f).count());
+        let mut n_full = 0;
+        let mut n_swa = 0;
+        for (i, &full) in layer_types.iter().enumerate() {
+            if !full {
+                continue;
+            }
+            let sliding = layer_windows.get(i).copied().unwrap_or(0) > 0;
+            if sliding {
+                kinds.push(KvPoolKind::Swa);
+                n_swa += 1;
+            } else {
+                kinds.push(KvPoolKind::Full);
+                n_full += 1;
+            }
+        }
+        let window = layer_windows
+            .iter()
+            .copied()
+            .filter(|w| *w > 0)
+            .max()
+            .unwrap_or(0);
+        Self {
+            kinds,
+            n_full,
+            n_swa,
+            window,
+        }
     }
 }
 
@@ -445,10 +511,18 @@ impl PoolGeom {
 
 /// **主 KV 池 + 页表 + attention scratch + 表槽**(运行期重写内容,地址恒定)。
 pub(crate) struct KvBank {
-    /// 每 full-attention 层一对 K/V 池块
+    /// 每 full-attention 层一对 K/V 池块（kvi 顺序）
     kvs: Vec<KvBlocks>,
+    /// full/SWA 池计划（P2 按池别分配/绑定）
+    kv_plan: KvLayerPlan,
     /// 会话真链块表(持久块;图烘焙指针 ⇒ 地址必须恒定)
     bt: Bytes,
+    /// SWA 环形页表（全链长度，值为 `i % swa_pages`；逻辑页表，P2b）
+    bt_swa: Option<Bytes>,
+    /// SWA 物理页数
+    swa_pages: usize,
+    /// 每 full mixer 层的物理页数（kvi 顺序；full/SWA 可不同）
+    layer_pages: Vec<usize>,
     /// **选择层视图页表**(B-2;`None` = 本档无视图面)。与 `bt` 并存:
     /// `bt` = 会话真链(dense),本块 = 选中块的物理页按**时间序**。
     bt_view: Option<Bytes>,
@@ -467,6 +541,9 @@ pub(crate) struct KvBank {
     prefill_split: Option<owl_models::module::PrefillSplitScratch>,
     /// XQA 资源面(verify 与裸 decode **共用**)
     xqa: Option<owl_models::module::XqaVerifyCtx>,
+    /// 本档请求 XQA 但面不可用的拒因(未请求/已满足 = `None`)。
+    /// 存下来是为了让**启动判定**能引用同一句话(而非重算契约)=臂单源。
+    xqa_decline: Option<String>,
     /// **GDN 序列表持久槽**(P-6b):`gdn_chunked` 六核的三张 FLA 表,
     /// 每 chunk 原位写(图烘焙指针 ⇒ 地址必须恒定)
     gdn_tables: Option<GdnTableBlocks>,
@@ -709,6 +786,12 @@ pub(crate) struct FiTableBlocks {
     pub indptr: Bytes,
     /// 末页有效 token 数
     pub last_len: Bytes,
+    /// **SWA 环页表位型块**(`[nb,page]` 容量的下标;值 = `i % swa_pages`)。
+    ///
+    /// 与 `bt_swa` 同式但**不同编码**:`bt_swa` 是 F32 数值表(native v2 读),
+    /// 本块是 U32 位型表(FI `indices` 读)。内容与运行期无关 ⇒ **boot 写一次**,
+    /// 不进每步的写入面。
+    pub ring: Option<Bytes>,
     /// 容量(池页数,越界即结构性拒 —— 写前由调用方比对)
     pub nb_cap: usize,
 }
@@ -1096,11 +1179,21 @@ impl StatePool {
         face: &mut D,
         dims: ModelDims,
         layer_types: &[bool],
+        layer_windows: &[usize],
         plan: &PoolPlan,
+        prefill_chunk: usize,
     ) -> Result<StatePool> {
-        let ctx = AllocCtx::build(dims, layer_types, plan)?;
+        let ctx = AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?;
         let t = std::time::Instant::now();
         let kv = KvBank::alloc(face, &ctx).await?;
+        owl_shared::log_info!(
+            "boot",
+            "KV 层池计划: full={} / swa={}（SWA 环 {} 页/层 = {} tok；P2b 已缩容）",
+            kv.kv_plan.n_full,
+            kv.kv_plan.n_swa,
+            kv.swa_pages.max(1),
+            kv.swa_pages.saturating_mul(ctx.geom.page)
+        );
         let gdn = GdnBank::alloc(face, &ctx).await?;
         let draft = DraftBank::alloc(face, &ctx).await?;
         // 池 dtype 标签随实报(原硬写 "kv f16" 在 fp8 档说谎 —— 2026-10-13)
@@ -1352,6 +1445,21 @@ impl StatePool {
         self.kv.xqa.clone()
     }
 
+    /// XQA 面是否在场(臂可用性门用;`false` = 本档跑不了 XQA 臂)
+    pub(crate) fn xqa_face(&self) -> bool {
+        self.kv.xqa.is_some()
+    }
+
+    /// 本档**请求了** XQA 但面不可用的原因(未请求/已满足 = `None`)
+    pub(crate) fn xqa_decline(&self) -> Option<&str> {
+        self.kv.xqa_decline.as_deref()
+    }
+
+    /// FI 表件是否在场(`fi` 臂硬需：非 fp8 池 / 非分页 = 无面)
+    pub(crate) fn fi_face(&self) -> bool {
+        self.kv.fi_tables.is_some()
+    }
+
     /// XQA semaphores 元素数(图输入槽写零用;0 = 本档无 XQA 面)
     pub(crate) fn xqa_sem_n(&self) -> usize {
         self.kv
@@ -1434,13 +1542,21 @@ impl StatePool {
     /// 调用方按步注入 —— 图闭包注输入槽,prefill 注 from_host 标量行)
     pub(crate) fn kv_caches(&self) -> Vec<(TensorOps, TensorOps)> {
         // INT8:K int8 张量 + V token-major int8 字节块(两者每页字节数相同)。
+        let pages = |i: usize| {
+            self.kv
+                .layer_pages
+                .get(i)
+                .copied()
+                .unwrap_or(self.geom.nb_kv)
+        };
         if self.geom.is_int8() {
-            let n = self.geom.nb_kv * self.geom.dims.hkv * self.geom.dims.hd * self.geom.page;
             return self
                 .kv
                 .kvs
                 .iter()
-                .map(|b| {
+                .enumerate()
+                .map(|(i, b)| {
+                    let n = pages(i) * self.geom.dims.hkv * self.geom.dims.hd * self.geom.page;
                     (
                         block_leaf_dt(&b.k_cache.0, vec![n], Dtype::I8),
                         block_leaf_dt(&b.v_cache.0, vec![n], Dtype::I8),
@@ -1451,13 +1567,15 @@ impl StatePool {
         // B6.2:fp8 池 = U32 扁平字节账叶(指针面;读核按元素序自寻址,
         // FI 影子池 fp8 档同款)
         if self.geom.is_fp8() {
-            let shape =
-                vec![self.geom.nb_kv * self.geom.dims.hkv * self.geom.dims.hd * self.geom.page / 4];
             return self
                 .kv
                 .kvs
                 .iter()
-                .map(|b| {
+                .enumerate()
+                .map(|(i, b)| {
+                    let shape = vec![
+                        pages(i) * self.geom.dims.hkv * self.geom.dims.hd * self.geom.page / 4,
+                    ];
                     (
                         block_leaf_dt(&b.k_cache.0, shape.clone(), Dtype::U32),
                         block_leaf_dt(&b.v_cache.0, shape.clone(), Dtype::U32),
@@ -1465,15 +1583,23 @@ impl StatePool {
                 })
                 .collect();
         }
-        let k_shape = self.k_shape_kv();
-        let v_shape = self.v_shape_kv();
         self.kv
             .kvs
             .iter()
-            .map(|b| {
+            .enumerate()
+            .map(|(i, b)| {
+                let n = pages(i);
+                let k_shape = vec![
+                    n,
+                    self.geom.dims.hkv,
+                    self.geom.dims.hd / self.geom.x,
+                    self.geom.page,
+                    self.geom.x,
+                ];
+                let v_shape = vec![n, self.geom.dims.hkv, self.geom.dims.hd, self.geom.page];
                 (
-                    block_leaf_dt(&b.k_cache.0, k_shape.clone(), self.geom.dims.dtype),
-                    block_leaf_dt(&b.v_cache.0, v_shape.clone(), self.geom.dims.dtype),
+                    block_leaf_dt(&b.k_cache.0, k_shape, self.geom.dims.dtype),
+                    block_leaf_dt(&b.v_cache.0, v_shape, self.geom.dims.dtype),
                 )
             })
             .collect()
@@ -1623,6 +1749,43 @@ impl StatePool {
     /// 块表叶子(恒 [1,nb];prefill_chunk 既有形状,legacy nb=1 → [1,1])
     pub(crate) fn bt_leaf_flat(&self) -> TensorOps {
         TensorOps::of_block(self.kv.bt.id, Dtype::F32, vec![1, self.geom.nb])
+    }
+
+    /// SWA 页表叶子（None = 本模型无 sliding 层；逻辑页表，P2b）
+    pub(crate) fn bt_swa_leaf(&self) -> Option<TensorOps> {
+        self.kv
+            .bt_swa
+            .as_ref()
+            .map(|b| TensorOps::of_block(b.id, Dtype::F32, vec![1, self.geom.nb]))
+    }
+
+    /// **FI 的 SWA 环页表叶子**(U32 位型 `[nb]`;None = 本档无滑窗层)
+    pub(crate) fn fi_ring_leaf(&self) -> Option<TensorOps> {
+        self.kv
+            .fi_tables
+            .as_ref()
+            .and_then(|f| f.ring.as_ref())
+            .map(|b| TensorOps::of_block(b.id, Dtype::U32, vec![self.geom.nb]))
+    }
+
+    /// 本档是否有 sliding 层（= 需要 SWA 图槽/页表）
+    pub(crate) fn kv_has_swa(&self) -> bool {
+        self.kv.kv_plan.n_swa > 0
+    }
+
+    /// sliding 窗口上限（token；0 = 无 sliding 层）。P3 前缀窗口回灌用。
+    pub(crate) fn swa_window(&self) -> usize {
+        self.kv.kv_plan.window
+    }
+
+    /// 本层是否走 SWA 池（kvi 顺序）
+    pub(crate) fn kv_is_swa(&self, kvi: usize) -> bool {
+        self.kv.kv_plan.kinds.get(kvi).copied() == Some(KvPoolKind::Swa)
+    }
+
+    /// SWA 环形 slot 上限（token 数；P2b 缩容后 < full）
+    pub(crate) fn swa_slot_limit(&self) -> usize {
+        self.kv.swa_pages.saturating_mul(self.geom.page)
     }
 
     /// 快照存在性(调度面复用边界判定:无快照的边界不可复用,GDN 态
@@ -2172,7 +2335,21 @@ impl StatePool {
             v[i] = *b as f32;
         }
         face.write_block_f32_on(owl_iface::contract::UpStream::Compute, &self.kv.bt, 0, &v)
-            .await
+            .await?;
+        // SWA 页表 = **逻辑页 → 环形物理页**。环槽按逻辑 token 位置写
+        // (`pos % swa_cells`)，所以表也必须按逻辑页 (`p % swa_pages`)；
+        // 不能用全量池物理页 `bt[p] % swa_pages`——store 的块号带任意基址,
+        // 两者在基址非 0 / 链不连续时会错位（P2b 长上下文错值根因）。
+        if let Some(bt_swa) = self.kv.bt_swa.as_ref() {
+            let swa_pages = self.kv.swa_pages.max(1);
+            let mut v_swa = vec![0f32; self.geom.nb];
+            for (i, slot) in v_swa.iter_mut().enumerate() {
+                *slot = (i % swa_pages) as f32;
+            }
+            face.write_block_f32_on(owl_iface::contract::UpStream::Compute, bt_swa, 0, &v_swa)
+                .await?;
+        }
+        Ok(())
     }
 
     // ── B-2 选择层视图面(§8.11)──────────────────────────────────────
@@ -2233,13 +2410,23 @@ struct AllocCtx<'a> {
     kv_bytes_elem: usize,
     n_full: usize,
     n_gdn: usize,
+    /// full/SWA 逐层计划（P2 起用于分配/绑定）
+    kv_plan: KvLayerPlan,
+    /// SWA 物理页数（P2b 已缩容：窗口 + prefill chunk + 一页余量）
+    swa_pages: usize,
     seq_tokens: usize,
     snap_device_slots: usize,
 }
 
 impl<'a> AllocCtx<'a> {
     /// **决策 + 预算 + 几何**(原 `alloc` 的前半;无任何设备调用)。
-    fn build(dims: ModelDims, layer_types: &[bool], plan: &'a PoolPlan) -> Result<Self> {
+    fn build(
+        dims: ModelDims,
+        layer_types: &[bool],
+        layer_windows: &[usize],
+        plan: &'a PoolPlan,
+        prefill_chunk: usize,
+    ) -> Result<Self> {
         let seq_tokens = plan.seq_tokens;
         // 布尔和稀泥废除(2026-10-10):量化 = KvQuant 枚举,投机形态 =
         // SpecMode 枚举(快照/MTP 链/草稿池三件由 mode 派生,互斥不再靠
@@ -2264,6 +2451,8 @@ impl<'a> AllocCtx<'a> {
         let snap_device_slots = plan.snap_device_slots;
         let n_full = layer_types.iter().filter(|&&f| f).count();
         let n_gdn = layer_types.len() - n_full;
+        let kv_plan = KvLayerPlan::from_spec(layer_types, layer_windows);
+
         // 页宽策略只推导一次（固定项的 spec/replay 缓冲与后面的池几何共用）
         let pol = kv_paged_policy(dims.dtype);
         let paged = pol.is_some();
@@ -2484,6 +2673,34 @@ impl<'a> AllocCtx<'a> {
             }
         }
         let nb_kv = nb;
+        // P2b: SWA 池只留「窗口 + 一个 prefill chunk + 一页余量」。
+        // 环内同时写整个 chunk、再逐 query 读窗口；容量不足时 chunk 的
+        // 后续写入会在核读之前覆盖 chunk 开头的窗口（P2b 早期边界的教训）。
+        // 多会话需要逐会话环基址，当前显式拒绝，不做静默共享。
+        let swa_window = layer_windows
+            .iter()
+            .copied()
+            .filter(|w| *w > 0)
+            .max()
+            .unwrap_or(0);
+        let swa_pages = if kv_plan.n_swa > 0 {
+            if plan.pool_sessions > 1 {
+                return Err(ModelError::Msg(format!(
+                    "Spark SWA 环当前只支持单会话(pool_sessions={};请把 max_concurrency 设为 1)",
+                    plan.pool_sessions
+                )));
+            }
+            let page = pol.as_ref().map_or(1, |p| p.page);
+            let cells = swa_window
+                .saturating_add(prefill_chunk.max(1))
+                // 尾块可并到 `chunk + PREFILL_TAIL_MERGE`；环必须同时容纳
+                // 「本 chunk 已写」与「chunk 开头 query 的窗口」。
+                .saturating_add(crate::engine::PREFILL_TAIL_MERGE)
+                .saturating_add(page);
+            cells.div_ceil(page).max(1).min(nb)
+        } else {
+            0
+        };
 
         // FI 面启用 = 能力条件(paged + f16 池),不是开关;与 tables 块同源
         let fi_face = plan.fi_quant.is_some();
@@ -2504,6 +2721,8 @@ impl<'a> AllocCtx<'a> {
             kv_bytes_elem,
             n_full,
             n_gdn,
+            kv_plan,
+            swa_pages,
             seq_tokens,
             snap_device_slots,
         })
@@ -2572,15 +2791,31 @@ impl KvBank {
     ///
     /// 四段各自成函数(S5b):每段 = 一类资源 + 它的分配判据,不再一竿到底。
     async fn alloc<D: DeviceClient>(face: &mut D, ctx: &AllocCtx<'_>) -> Result<Self> {
-        let kvs = Self::alloc_pages(face, ctx).await?;
-        let (bt, bt_view, gdn_tables, fi_tables) = Self::alloc_tables(face, ctx).await?;
+        let layer_pages: Vec<usize> = ctx
+            .kv_plan
+            .kinds
+            .iter()
+            .map(|kind| {
+                if *kind == KvPoolKind::Swa {
+                    ctx.swa_pages.max(1)
+                } else {
+                    ctx.geom.nb_kv
+                }
+            })
+            .collect();
+        let kvs = Self::alloc_pages(face, ctx, &layer_pages).await?;
+        let (bt, bt_swa, bt_view, gdn_tables, fi_tables) = Self::alloc_tables(face, ctx).await?;
         let (attn_v2, verify_attn_v2, batch_attn_v2, batch_verify_attn_v2, bt_batch) =
             Self::alloc_scratch(face, ctx).await?;
         let prefill_split = Self::alloc_prefill_split(face, ctx).await?;
-        let xqa = Self::alloc_xqa(face, ctx).await?;
+        let (xqa, xqa_decline) = Self::alloc_xqa(face, ctx).await?;
         Ok(KvBank {
             kvs,
+            kv_plan: ctx.kv_plan.clone(),
             bt,
+            bt_swa,
+            swa_pages: ctx.swa_pages,
+            layer_pages,
             bt_view,
             bt_batch,
             attn_v2,
@@ -2589,6 +2824,7 @@ impl KvBank {
             batch_verify_attn_v2,
             prefill_split,
             xqa,
+            xqa_decline,
             gdn_tables,
             fi_tables,
         })
@@ -2598,16 +2834,17 @@ impl KvBank {
     async fn alloc_pages<D: DeviceClient>(
         face: &mut D,
         ctx: &AllocCtx<'_>,
+        layer_pages: &[usize],
     ) -> Result<Vec<KvBlocks>> {
         let dims = ctx.geom.dims;
         let page = ctx.geom.page;
-        let nb_kv = ctx.geom.nb_kv;
         let n_full = ctx.n_full;
         let kv_dt = ctx.kv_dt;
         let kv_bytes_elem = ctx.kv_bytes_elem;
         let is_int8 = ctx.geom.is_int8();
         let mut kvs: Vec<KvBlocks> = Vec::new();
         for l in 0..n_full {
+            let nb_kv = layer_pages.get(l).copied().unwrap_or(ctx.geom.nb_kv);
             // B6.2:fp8 池 = U32 字节承载 1B/elem(元素数不变,块大小减半);
             // 读核 *_fp8 变体读入即转 half,写核 K0 转换写
             // 存储账:fp8 ⇒ U32 扁平字节账(字节数 = 元素数 ×1B,字数 = /4);
@@ -2650,6 +2887,7 @@ impl KvBank {
     ) -> Result<(
         Bytes,
         Option<Bytes>,
+        Option<Bytes>,
         Option<GdnTableBlocks>,
         Option<FiTableBlocks>,
     )> {
@@ -2665,6 +2903,12 @@ impl KvBank {
             eval_ops(TensorOps::zeros(Dtype::F32, vec![1, nb]).step(), face).await?
         } else {
             eval_ops(TensorOps::zeros(Dtype::F32, vec![1]).step(), face).await?
+        };
+        // SWA 页表 = 全链长度、值为 `i % swa_pages`；写入时由 write_bt 填逻辑环。
+        let bt_swa = if paged && ctx.kv_plan.n_swa > 0 {
+            Some(eval_ops(TensorOps::zeros(Dtype::F32, vec![1, nb]).step(), face).await?)
+        } else {
+            None
         };
         // **B-2 选择层视图块表槽**:与 bt 同族(持久块 ⇒ 将来图输入槽/烘焙
         // 指针稳定);内容由召回点每步重写(§8.11)
@@ -2689,17 +2933,36 @@ impl KvBank {
         // FI 表件持久槽(P-3):与 bt 同族(paged + FI 档一次分配,内容每 chunk 重写)
         let fi_face = plan.fi_quant.is_some();
         let fi_tables = if paged && fi_face {
+            // **SWA 环页表位型块**(仅在滑窗层在场时建):`indices[i] = i % swa_pages`,
+            // 与 `write_bt` 里 `bt_swa` 的填充**同一公式**(见 [`KvBank::write_bt`])。
+            // 内容与运行期无关 ⇒ boot 一次写死;图/探针都可按地址烘。
+            let ring = if ctx.kv_plan.n_swa > 0 {
+                let swa_pages = ctx.swa_pages.max(1);
+                let bytes: Vec<u8> = (0..nb)
+                    .flat_map(|i| ((i % swa_pages) as u32).to_le_bytes())
+                    .collect();
+                Some(
+                    eval_ops(
+                        TensorOps::from_host(Dtype::U32, vec![nb], &bytes).step(),
+                        face,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             Some(FiTableBlocks {
                 q_cu: face.alloc(Dtype::F32, 2, "fi.q_cu").await?,
                 indices: face.alloc(Dtype::F32, nb, "fi.indices").await?,
                 indptr: face.alloc(Dtype::F32, 2, "fi.indptr").await?,
                 last_len: face.alloc(Dtype::F32, 1, "fi.last_len").await?,
+                ring,
                 nb_cap: nb,
             })
         } else {
             None
         };
-        Ok((bt, bt_view, gdn_tables, fi_tables))
+        Ok((bt, bt_swa, bt_view, gdn_tables, fi_tables))
     }
 
     /// attention scratch 五件(decode / verify / 合批 v2 / 批 verify + 合批块表)。
@@ -2826,7 +3089,7 @@ impl KvBank {
     async fn alloc_xqa<D: DeviceClient>(
         face: &mut D,
         ctx: &AllocCtx<'_>,
-    ) -> Result<Option<owl_models::module::XqaVerifyCtx>> {
+    ) -> Result<(Option<owl_models::module::XqaVerifyCtx>, Option<String>)> {
         let plan = ctx.plan;
         let dims = ctx.geom.dims;
         let page = ctx.geom.page;
@@ -2850,18 +3113,28 @@ impl KvBank {
                 XQA_SM_COUNT_FALLBACK
             }
         };
-        // **XQA 能力契约**(S6h):几何前提集中成表,不满足则**响亮告知**
-        // (原实现静默 `None` —— 换模型后 XQA 消失且无一行日志)。
+        // **XQA 能力契约**(S6h):几何前提集中成表。
+        // 2026-12-03 收口：旧实现只 WARN“该面关闭” ⇒ 运行期 `ctx.xqa = None`
+        // **静默回落 v2**,而 boot 摘要照旧打印请求值(`decode=xqa`)——于是
+        // “我们 A/B 过 XQA”成为假事实(Spark 案踩实)。现在把**拒因带回池**,
+        // 由 `boot_arm_check`(engine.rs）升级成**响亮拒启**。
         let xqa_want = plan.xqa_verify || plan.xqa_decode;
-        if xqa_want {
-            if let Err(why) = xqa_caps(&dims, page, plan.kv) {
-                owl_shared::log_warn!(
-                    "boot",
-                    "XQA 面被**几何契约**拒绝(本档请求了 XQA,但 {why})—— 该面关闭,其余档位不受影响"
-                );
-            }
+        let decline: Option<String> = if !xqa_want {
+            None
+        } else if !paged {
+            Some("本档非分页池 —— XQA 只服务分页形态".to_string())
+        } else if let Err(why) = xqa_caps(&dims, page, plan.kv) {
+            Some(why)
+        } else {
+            None
+        };
+        if let Some(why) = decline.as_deref() {
+            owl_shared::log_warn!(
+                "boot",
+                "XQA 面不可用(本档请求了 XQA,但 {why})—— 该臂无法成立,启动将被拒"
+            );
         }
-        let xqa = if paged && xqa_want && xqa_caps(&dims, page, plan.kv).is_ok() {
+        let xqa = if decline.is_none() {
             let nb_i = nb;
             // 常量页表:单会话恒等链(0..nb)以 **i32 位型走私**进 f32 账叶
             let pt: Vec<f32> = (0..nb_i).map(|i| f32::from_bits(i as u32)).collect();
@@ -2909,7 +3182,7 @@ impl KvBank {
         } else {
             None
         };
-        Ok(xqa)
+        Ok((xqa, decline))
     }
 }
 
@@ -3142,20 +3415,29 @@ fn xqa_caps(
     kv: owl_models::env::KvQuant,
 ) -> std::result::Result<(), String> {
     use owl_models::env::KvQuant;
+    // **穷举缺项**(2026-12-03):旧实现首个不满足就 return ⇒ 报了一个原因,
+    // 人把它改对了再撞下一个(fp8 池改完才发现 GQA 组也不对)。一次说清。
+    let mut miss: Vec<String> = Vec::new();
     if !matches!(kv, KvQuant::Fp8E4M3) {
-        return Err(format!("池量化 = {kv:?},契约要求 fp8 e4m3"));
+        miss.push(format!("池量化 = {kv:?}(契约要求 fp8 e4m3)"));
     }
     if dims.hd != 256 {
-        return Err(format!("head_dim = {} ,契约要求 256", dims.hd));
+        miss.push(format!("head_dim = {} (契约要求 256)", dims.hd));
     }
     if page != 32 {
-        return Err(format!("页宽 = {page} tok,契约要求 32"));
+        miss.push(format!("页宽 = {page} tok(契约要求 32)"));
     }
     let grp = dims.hq / dims.hkv.max(1);
     if grp != 6 {
-        return Err(format!("GQA 组 = {grp},契约要求 6"));
+        miss.push(format!(
+            "GQA 组 = {grp}(契约要求 6 —— 入库的 fatbin 按 headGrp=6 编)"
+        ));
     }
-    Ok(())
+    if miss.is_empty() {
+        Ok(())
+    } else {
+        Err(miss.join(" / "))
+    }
 }
 
 /// 按 dtype 清零分配(KV/GDN 状态块)。**设备侧 alloc + memset**,不走
@@ -3376,6 +3658,28 @@ mod vram_budget_tests {
         assert_eq!(fs.spec_snap, fs.gdn_snap, "spec 快照 = 一行 GDN");
         assert_eq!(fs.replay_snap, fs.gdn_snap, "replay 快照 = 一行 GDN");
         assert_eq!(fs.total(), f.total() + 2 * fs.gdn_snap);
+    }
+
+    /// **KV 层池计划**：full/SWA 分类按模型事实（layer_types × layer_windows）派生。
+    #[test]
+    fn kv_layer_plan_splits_full_and_swa_by_model_facts() {
+        let qwen = KvLayerPlan::from_spec(&[false, false, true, false, true], &[]);
+        assert_eq!(qwen.n_full, 2);
+        assert_eq!(qwen.n_swa, 0);
+        assert_eq!(qwen.kinds, vec![KvPoolKind::Full, KvPoolKind::Full]);
+
+        let spark = KvLayerPlan::from_spec(&[true; 4], &[512, 512, 512, 0]);
+        assert_eq!(spark.n_full, 1);
+        assert_eq!(spark.n_swa, 3);
+        assert_eq!(
+            spark.kinds,
+            vec![
+                KvPoolKind::Swa,
+                KvPoolKind::Swa,
+                KvPoolKind::Swa,
+                KvPoolKind::Full
+            ]
+        );
     }
 
     /// 草稿池几何单源:逐 token 项与分配项同一来源(原两处各写一遍)

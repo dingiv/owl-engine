@@ -345,6 +345,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         }
         "attn.naive_decode" => attn::naive_decode(dt),
         "attn.gate_mul" => attn::gate_mul(dt),
+        "attn.head_gate_expand" => attn::head_gate_expand(dt),
         "elems.gemv_dual" => {
             // aux = [rows_b, rows_a, cols, tokens]
             elems::gemv_dual(dt, ax(0), ax(1), ax(2), ax(3))
@@ -434,6 +435,10 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "attn.qkv_norm_rope_insert_fp8kv_knhd" => {
             let (tokens, hq, hkv, hd, half) = (ax(0), ax(1), ax(2), ax(3), ax(4));
             attn::qkv_norm_rope_insert_fp8kv_knhd(tokens, hq, hkv, hd, half)
+        }
+        "attn.rope_kv_insert_knhd" => {
+            let (tokens, hq, hkv, hd, half) = (ax(0), ax(1), ax(2), ax(3), ax(4));
+            attn::rope_kv_insert_knhd(dt, tokens, hq, hkv, hd, half)
         }
                 "ln.fused_add_rmsnorm" => {
             let (rows, n) = (ax(0), ax(1));
@@ -1986,6 +1991,15 @@ pub mod attn {
         KernelPick::of::<crate::ops::elems::SigmoidGateMulF16>(SENTINEL_1D)
     }
 
+    /// per-head 标量门广播（[T,hq] → [T,hq*hd]；仅 f16，哨兵 1D）。
+    pub fn head_gate_expand(dt: DType) -> KernelPick {
+        assert!(
+            matches!(dt, DType::F16),
+            "owl_head_gate_expand 仅有 f16 变体"
+        );
+        KernelPick::of::<crate::ops::elems::HeadGateExpandF16>(SENTINEL_1D)
+    }
+
     /// 非因果块 attention(DFlash2 草稿;自块直读 + 前缀池)。
     ///
     /// **grid 两档**(2026-10-18 propose 立案):v2 核 = **GQA 感知** ⇒
@@ -2208,6 +2222,26 @@ pub mod attn {
             grid: (tokens as u32, (hq + hkv) as u32, 1),
             block: (hd as u32, 1, 1),
             smem: (hd * 4) as u32,
+        })
+    }
+
+    /// Spark-X2.6：无 qk-norm 的 rope + KV 插池（q_raw 紧凑 [T,Hq·hd]）。
+    pub fn rope_kv_insert_knhd(
+        dt: DType,
+        tokens: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        _half: usize,
+    ) -> KernelPick {
+        assert!(
+            matches!(dt, DType::F16),
+            "owl_rope_kv_insert_knhd 仅有 f16 变体"
+        );
+        KernelPick::of::<crate::ops::fused::RopeKvInsertF16Knhd>(Shape {
+            grid: (tokens as u32, (hq + hkv) as u32, 1),
+            block: (hd as u32, 1, 1),
+            smem: 0,
         })
     }
 

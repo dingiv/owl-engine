@@ -436,3 +436,81 @@ extern "C" __global__ void owl_qknorm_rope_kv_insert_f16_fp8kv_knhd(
     key_cache[kk] = __nv_fp8_e4m3(n).__x;
     value_cache[kk] = __nv_fp8_e4m3(__half2float(v[t * (size_t)hkv * hd + kh * hd + d])).__x;
 }
+
+// ----------------------------------------------------------------------------
+// owl_rope_kv_insert_f16_knhd —— **无 qk-norm** 的 rope + KV 插池融合
+//（Spark-X2.6：RMSNorm ×w 只在层入口/出口，q/k 没有 norm）。
+//
+// q_raw 布局 = [T, Hq·hd]（head_gate 档；没有 [value|gate] 半段），
+// q 头直接做 rotate-half partial rope；k 头做 rope 后写 kNHD 池；
+// 同块捎带 v。与 qknorm 版数学只差 norm 一步。
+// grid (T, Hq+Hkv, 1); block (hd, 1, 1); smem = 0。
+// ----------------------------------------------------------------------------
+extern "C" __global__ void owl_rope_kv_insert_f16_knhd(
+    const __half* __restrict__ q_raw,   // [T, Hq·hd]
+    const __half* __restrict__ k,       // [T, Hkv·hd]
+    const __half* __restrict__ v,       // [T, Hkv·hd]
+    __half* __restrict__ key_cache,     // [nb, page, Hkv, hd]
+    __half* __restrict__ value_cache,   // [nb, page, Hkv, hd]
+    const float* __restrict__ slots,    // [T]
+    const __half* __restrict__ cos_t,   // [max_pos, half]
+    const __half* __restrict__ sin_t,   // [max_pos, half]
+    const float* __restrict__ pos,      // [T]
+    int hkv, int half, int page,
+    __half* __restrict__ q_out)         // [T, Hq·hd]
+{
+    const size_t t = blockIdx.x;
+    const size_t head = blockIdx.y;
+    const size_t d = threadIdx.x;
+    const size_t hd = blockDim.x;
+    const size_t hq = gridDim.y - (size_t)hkv;
+    const long long slot = (long long)slots[t];
+
+    if (head < hq) {
+        const size_t row_stride = hq * hd;
+        const __half* xs = q_raw + t * row_stride + head * hd;
+        const size_t p = (size_t)pos[t];
+        const size_t base = (t * hq + head) * hd;
+        const float xf = __half2float(xs[d]);
+        if (d < (size_t)half) {
+            const float xb = __half2float(xs[d + half]);
+            const float cf = __half2float(cos_t[p * half + d]);
+            const float sf = __half2float(sin_t[p * half + d]);
+            q_out[base + d] = __float2half(xf * cf - xb * sf);
+            q_out[base + d + half] = __float2half(xb * cf + xf * sf);
+        } else if (d >= 2 * (size_t)half) {
+            q_out[base + d] = __float2half(xf);
+        } else {
+            const float xb = __half2float(xs[d - half]);
+            const float cf = __half2float(cos_t[p * half + d - half]);
+            const float sf = __half2float(sin_t[p * half + d - half]);
+            q_out[base + d] = __float2half(xf * cf + xb * sf);
+        }
+        return;
+    }
+
+    if (slot < 0) return;   // padding 跳写(K0 契约)
+    const size_t kh = head - hq;
+    const __half* ks = k + t * (size_t)hkv * hd + kh * hd;
+    const size_t p = (size_t)pos[t];
+    const float kf = __half2float(ks[d]);
+    float n = kf;
+    if (d < (size_t)half) {
+        const float kb = __half2float(ks[d + half]);
+        const float cf = __half2float(cos_t[p * half + d]);
+        const float sf = __half2float(sin_t[p * half + d]);
+        n = kf * cf - kb * sf;
+    } else if (d >= 2 * (size_t)half) {
+        // partial 维直通
+    } else {
+        const float kb = __half2float(ks[d - half]);
+        const float cf = __half2float(cos_t[p * half + d - half]);
+        const float sf = __half2float(sin_t[p * half + d - half]);
+        n = kf * cf + kb * sf;
+    }
+    const int block_idx = (int)(slot / page);
+    const int off = (int)(slot % page);
+    const size_t kk = ((block_idx * (size_t)page + off) * (size_t)hkv + kh) * hd + d;
+    key_cache[kk] = __float2half(n);
+    value_cache[kk] = v[t * (size_t)hkv * hd + kh * hd + d];
+}

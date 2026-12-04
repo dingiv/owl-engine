@@ -331,8 +331,6 @@ pub fn apply(value: &mut Value, origins: &mut Origins) -> Result<Option<ResolveM
         GraphIntent::Auto => {
             let fallback = if overcommit {
                 Some("kvmem=overcommit 的选择层视图与 FI 图/M1 页表不共戴")
-            } else if intent.kv == KvIntent::F16 {
-                Some("FI 图的 plan 形状恒定需要 fp8 池(in-kernel FP8 读臂)")
             } else if tp {
                 Some("TP 档的 FI 图未审")
             } else {
@@ -978,9 +976,12 @@ format = "safetensors"
         assert!(e.contains("真源") && e.contains("intent.model"), "{e}");
     }
 
-    /// graphs=auto 在 f16 池上必须降级且打印原因(不许静默错档)
+    /// graphs=auto 在 f16 池上:F1 图档可用(plan2 的形状恒定已实测)⇒ 走 FI
     #[test]
-    fn graphs_auto_falls_back_on_f16() {
+    fn graphs_auto_enables_fi_on_f16() {
+        // **2026-12-03 M2 起**:f16 池不再是降级理由 —— FI 的 f16 臂走
+        // `plan2`(kv_bytes=2),图档瓦的形状恒定已由 `fi_window_probe`
+        // (FI_CUDA_GRAPH=1)实测。旧断言(v2/不烘图)对应的是 plan2 之前的世界。
         let (v, _o) = resolve_str(
             r#"
 [intent]
@@ -992,10 +993,14 @@ kv = "f16"
 graphs = "auto"
 "#,
         );
-        assert_eq!(get_bool(&v, "kernel.fi_cuda_graph"), Some(false));
+        assert_eq!(get_bool(&v, "kernel.fi_cuda_graph"), Some(true));
         assert_eq!(
             get(&v, "kernel.decode_arm").and_then(|x| x.as_str()),
-            Some("v2")
+            Some("fi")
+        );
+        assert_eq!(
+            get(&v, "kernel.fi_plan").and_then(|x| x.as_str()),
+            Some("baked")
         );
         assert!(
             get(&v, "graph.prefill_bucket").is_none(),

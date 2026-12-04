@@ -2430,6 +2430,9 @@ impl<D: DeviceClient> Engine<D> {
     )> {
         let paged = self.device.paged();
         let page = self.device.page1();
+        // 纯 attention（无 GDN/线性注意力状态）不需要边界快照；
+        // 这是 Spark-X2.6 这类 dense 模型前缀复用的唯一前提。
+        let state_free = self.memory.bank.state_free();
         let debug = self.boot.cfg.knobs.probes.debug;
         let snap_used = self.device.snap_used();
         let snap_cap = self.device.snap_capacity();
@@ -2559,41 +2562,60 @@ impl<D: DeviceClient> Engine<D> {
         owl_shared::log_info!(
             "kvmem",
             "复用面:matched={matched_raw} m_raw={m_raw} 池cap={cap} 余量={reserve} \
-                 max_hit={max_hit} lazy_stage={lazy_stage} 尾快照层={:?}",
+                 max_hit={max_hit} lazy_stage={lazy_stage} state_free={state_free} 尾快照层={:?}",
             recall.snap_tier
         );
-        let m = if !lazy_stage && m_raw > max_hit {
-            // 裁完还要**向下对齐到有快照的边界** —— `cached_len` 与 GDN 态
-            // 必须成对:`restore_snap` 拿不到快照会响亮失败,而不是静默错值。
-            // (锚点节奏 = 每 `SNAP_EVERY` 个 chunk + 末边界 + msg 边界。)
-            let mut m = max_hit;
-            while m > 0
-                && self
-                    .memory
-                    .bank
-                    .state_locate(owl_store::SnapKey::at_boundary(hashes[m - 1]))
-                    .is_none()
-            {
-                m -= 1;
-            }
-            owl_shared::log_warn!(
+        // 起点分配目标 = **整条 prompt**（非虚拟化档；`start_target` 同源）。
+        // 若命中面 + 尾部新写仍装得下整条 prompt，就不该按 `max_hit` 裁：
+        // `max_hit` 的 `reserve` 是给「命中面之外还要新写一个完整 chunk」留的，
+        // 但 32k 满池命中时新写只有末页几十个 token（Spark 实测：1009 块命中、
+        // target 1010、free 1，裁到 984 后反而要 26 个新槽 ⇒ 启动失败）。
+        // 只有 target 本身超过池容量（测试小池/超卖）才需要裁。
+        let prompt_pages = turn.prompt_ids.len().div_ceil(page);
+        let m =
+            if crate::sched_policy::prefix_hit_needs_cap(
+                lazy_stage,
+                m_raw,
+                max_hit,
+                prompt_pages,
+                cap,
+            ) {
+                // 裁完还要**向下对齐到有快照的边界** —— `cached_len` 与 GDN 态
+                // 必须成对:`restore_snap` 拿不到快照会响亮失败,而不是静默错值。
+                // (锚点节奏 = 每 `SNAP_EVERY` 个 chunk + 末边界 + msg 边界。)
+                let mut m = max_hit;
+                if !state_free {
+                    while m > 0
+                        && self
+                            .memory
+                            .bank
+                            .state_locate(owl_store::SnapKey::at_boundary(hashes[m - 1]))
+                            .is_none()
+                    {
+                        m -= 1;
+                    }
+                }
+                owl_shared::log_warn!(
                 "kvmem",
                 "前缀命中面 {m_raw} 块 > 池可容 {max_hit}(池 {cap} 槽 − 新写/工作集 {reserve}) \
-                     ⇒ 裁到 {m} 块(对齐全场快照;自 {max_hit} 回退 {}),尾部重算",
+                     ⇒ 裁到 {m} 块({};自 {max_hit} 回退 {}),尾部重算",
+                if state_free { "无状态模型，不需要快照边界" } else { "对齐全场快照" },
                 max_hit.saturating_sub(m)
             );
-            owl_shared::counter_inc!("kvmem.prefix.hit_capped");
-            m
-        } else {
-            m_raw
-        };
+                owl_shared::counter_inc!("kvmem.prefix.hit_capped");
+                m
+            } else {
+                m_raw
+            };
         if m == 0 {
             // 裁到零 = 没有可用复用面 ⇒ 走全新链(语义与零命中一致)
             return plan_fresh(&mut self.memory, turn);
         }
         if debug {
             // 裁剪结果 = 复用面真值(块);页对齐后 = 可复用 token 数
-            let found = if m > 0 {
+            let found = if state_free {
+                "state-free"
+            } else if m > 0 {
                 match self
                     .memory
                     .bank
@@ -2706,12 +2728,14 @@ impl<D: DeviceClient> Engine<D> {
         self.memory
             .bank
             .commit_session_prefix(turn.session_id, m, &chain, &hashes, tail)?;
-        Ok((
-            m * page,
-            Some(owl_store::SnapKey::at_boundary(tail)),
-            pending_loads,
-            lazy,
-        ))
+        // 纯 attention：KV 页边界自洽，不返回恢复键（否则 `cache_asset_missing`
+        // 会把不存在的快照当资产缺失，整轮退回 fresh）。
+        let restore_key = if state_free {
+            None
+        } else {
+            Some(owl_store::SnapKey::at_boundary(tail))
+        };
+        Ok((m * page, restore_key, pending_loads, lazy))
     }
 
     /// **准入 plan 的生产路径**：plan →（EvictThen 时执行搬迁）→ 重新 plan

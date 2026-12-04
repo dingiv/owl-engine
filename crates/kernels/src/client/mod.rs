@@ -198,7 +198,7 @@ pub mod xqa;
 pub mod fi_sig {
     /// 槽序签名(9 Block + 8 sz,O = 输出槽;槽序单源,models 禁止手撸 ——
     /// 2026-10-12 review H 案)
-    pub const SIG: &str = "T,T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz";
+    pub const SIG: &str = "T,T,T,T,T,T,T,T,O,sz,sz,sz,sz,sz,sz,sz,sz,i32";
 
     /// attention scale 位型编码(f32 bits 过 U64 槽,server 面 from_bits 还原;
     /// 编码单源 —— models 调用点禁止手撸 to_bits)

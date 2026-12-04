@@ -1117,7 +1117,10 @@ OWL_INNER_KERNEL void chunked_prefill_paged_attention_opt_f16(
     float acc_vec[HEAD_SIZE] = { 0.f };
     float M = (use_sinks && head_active && lane_active) ? sinks[query_head_idx] : -INFINITY;
     float alibi = (use_alibi && head_active && lane_active) ? alibi_slopes[query_head_idx] : 0.f;
-    float L = 1.f;
+    // Online-softmax 分母必须从 0 起。曾写 1.f：T=0/首块会把输出
+    // 除以 (1+Σp)（首 token 直接减半）；滑动窗口全遮前缀还会让误差
+    // 随窗口起点漂移。host 参考 `chunked_prefill_sliding_probe` 钉住。
+    float L = 0.f;
 
     const int elems_per_block = HEAD_SIZE * BLOCK_SIZE;
 
@@ -1185,7 +1188,9 @@ OWL_INNER_KERNEL void chunked_prefill_paged_attention_opt_f16(
             #pragma unroll
             for (int b = 0; b < BLOCK_SIZE; ++b) Smax = fmaxf(Smax, qk_block[b]);
             const float m_j = fmaxf(M, Smax);
-            const float alpha_v = __expf(M - m_j);
+            // 全遮块 Smax=-INF ⇒ m_j=-INF；exp(-INF - -INF)=NaN。
+            // 此时本轮无贡献：alpha=1（acc/L 不变），P 下一行取 0。
+            const float alpha_v = (M == -INFINITY) ? 1.0f : __expf(M - m_j);
             M = m_j;
             L = L * alpha_v;
             #pragma unroll
@@ -1196,7 +1201,8 @@ OWL_INNER_KERNEL void chunked_prefill_paged_attention_opt_f16(
             #pragma unroll
             for (int b = 0; b < BLOCK_SIZE; ++b) {
                 if (in_contexts[b]) {
-                    const float P = __expf(qk_block[b] - M);
+                    // 全遮块 / 越窗 token：exp(-INF)=0（不是 exp(0-M)）。
+                    const float P = (qk_block[b] == -INFINITY) ? 0.0f : __expf(qk_block[b] - M);
                     reinterpret_cast<float*>(&p_vec[b/VEC_SIZE])[b % VEC_SIZE] = P;
                     acc_lane += P;
                 } else {
@@ -1367,7 +1373,9 @@ OWL_INNER_KERNEL void chunked_prefill_paged_attention_opt_f16(
                 for (int b = 0; b < BLOCK_SIZE; ++b) Smax = fmaxf(Smax, qk_block[b]);
 
                 const float m_j = fmaxf(M, Smax);
-                const float alpha_v = __expf(M - m_j);
+                // 全遮块 Smax=-INF ⇒ m_j=-INF；exp(-INF - -INF)=NaN。
+            // 此时本轮无贡献：alpha=1（acc/L 不变），P 下一行取 0。
+            const float alpha_v = (M == -INFINITY) ? 1.0f : __expf(M - m_j);
                 M = m_j;
                 L = L * alpha_v;
                 
@@ -1379,7 +1387,8 @@ OWL_INNER_KERNEL void chunked_prefill_paged_attention_opt_f16(
                 #pragma unroll
                 for (int b = 0; b < BLOCK_SIZE; ++b) {
                     if (in_contexts[b]) {
-                        const float P = __expf(qk_block[b] - M);
+                        // 全遮块 / 越窗 token：exp(-INF)=0（不是 exp(0-M)）。
+                    const float P = (qk_block[b] == -INFINITY) ? 0.0f : __expf(qk_block[b] - M);
                         reinterpret_cast<float*>(&p_vec[b/VEC_SIZE])[b % VEC_SIZE] = P;
                         acc_lane += P;
                     } else {

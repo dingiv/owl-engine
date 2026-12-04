@@ -210,6 +210,7 @@ impl Session {
                 Arg::U64(HD as u64),
                 Arg::U64(PAGE as u64),
                 Arg::U64(((1.0f32 / (HD as f32).sqrt()).to_bits()) as u64), // sm_scale 位型
+                Arg::I32(-1), // window_left(−1 = 关;探针族显式,勿缺槽)
             ],
             grid: (0, 0, 0),
             block: (0, 0, 0),

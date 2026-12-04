@@ -701,6 +701,27 @@ pub static ADD_F16: KernelMeta = meta_of::<AddF16>();
 pub static ADD_BF16: KernelMeta = meta_of::<AddBf16>();
 pub static SIGMOID_F16: KernelMeta = meta_of::<SigmoidF16>();
 pub static SIGMOID_GATE_MUL_F16: KernelMeta = meta_of::<SigmoidGateMulF16>();
+
+/// `owl_head_gate_expand_f16` —— per-head 标量门广播成 per-dim 门
+/// （Spark-X2.6：g_proj 只存 hq 行，下游沿用 GateMul）。
+pub struct HeadGateExpandF16;
+
+#[kernel_tags("dom.elem", "role.elem")]
+impl KernelSpec for HeadGateExpandF16 {
+    const ENTRY: &'static str = "owl_head_gate_expand_f16";
+    const SRC: &'static str = "cu/elems/head_gate_expand_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("gate", Dtype::F16, 0),
+        Param::sz("n"),
+        Param::sz("hd"),
+        Param::t_out("out", Dtype::F16, 0),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HEAD_GATE_EXPAND_F16: KernelMeta = meta_of::<HeadGateExpandF16>();
 /// `owl_scale_{f16,bf16}` —— 逐元素乘常数(成对指数移位;见 `cu/elems/scale.cu`
 /// 头注:GGUF 块型 GEMM 的 F16 输出上限 65504 × BF16 草稿域 = 必须缩放)
 pub struct ScaleF16;
@@ -1115,7 +1136,7 @@ impl KernelSpec for NarrowStridedF32 {
 /// `owl_rope_half_partial_f16` —— rope_f32.cu(R1 补表)
 pub struct RopeHalfPartialF16;
 
-#[kernel_tags("dom.elem", "role.rope", "feat.vision")]
+#[kernel_tags("dom.elem", "role.rope")]
 impl KernelSpec for RopeHalfPartialF16 {
     const ENTRY: &'static str = "owl_rope_half_partial_f16";
     const SRC: &'static str = "cu/elems/rope_f32.cu";
@@ -1137,7 +1158,7 @@ impl KernelSpec for RopeHalfPartialF16 {
 /// `owl_rope_half_partial_f32` —— rope_f32.cu(R1 补表)
 pub struct RopeHalfPartialF32;
 
-#[kernel_tags("dom.elem", "role.rope", "feat.vision")]
+#[kernel_tags("dom.elem", "role.rope")]
 impl KernelSpec for RopeHalfPartialF32 {
     const ENTRY: &'static str = "owl_rope_half_partial_f32";
     const SRC: &'static str = "cu/elems/rope_f32.cu";

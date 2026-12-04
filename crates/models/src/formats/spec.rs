@@ -12,7 +12,8 @@
 //!   [`SpecSource::tokenizer`]),dtype 同(计算档事实)。
 
 use crate::contract::{Dtype, ModelError};
-use crate::model::ModelSpec;
+use crate::layers::mlp::MlpAct;
+use crate::model::{AltRopeSpec, ModelSpec};
 use crate::tokenizer::TokenizerSpec;
 use std::collections::HashMap;
 use std::path::Path;
@@ -53,6 +54,30 @@ pub struct SpecReport {
     pub mtp_layers: usize,
 }
 
+/// **文本基座选择**（HF 键面；`from_ckpt` 与测试共用）。
+///
+/// 候选 = `*embed_tokens.weight` / `*embedding.weight` 的前缀；必须：
+/// - 不是 MTP 头（`mtp.pre_fc_norm_embed_tokens.weight` 会伪装成基座）；
+/// - 下面真的有 `layers.0.*`（视觉塔/词表塔不算）；
+/// - 多个候选取最长前缀（`model.language_model.` 胜过 `model.`）。
+fn text_base(keys: &[&str]) -> String {
+    keys.iter()
+        .filter_map(|k| {
+            k.strip_suffix("embed_tokens.weight")
+                .or_else(|| k.strip_suffix("embedding.weight"))
+        })
+        .filter(|b| !b.starts_with("mtp."))
+        .filter(|b| {
+            keys.iter().any(|k| {
+                k.strip_prefix(*b)
+                    .is_some_and(|r| r.starts_with("layers.0."))
+            })
+        })
+        .max_by_key(|b| b.len())
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
 impl ModelSpec {
     /// 从检查点目录读维度事实(config.json 优先 + 形状兜底)。
     ///
@@ -74,10 +99,12 @@ impl ModelSpec {
         // ---- 键基座:哪个前缀命中 embed_tokens(实测,禁写死)----
         // 组件档(草稿头/塔)本无 embed_tokens ⇒ 空基座(原生命名直映);
         // 维度事实退化为纯 config.json(缺项则由 pick 响亮拒)。
-        let base = idx
-            .keys()
-            .find_map(|k| k.strip_suffix("embed_tokens.weight").map(|b| b.to_string()))
-            .unwrap_or_default();
+        // **基座必须带 `layers.0.*`**：Qwen3.8 检查点同时带
+        // `mtp.pre_fc_norm_embed_tokens.weight`，只按后缀 `find_map` 会
+        // 随机命中 `mtp.pre_fc_norm_`（HashMap 序）⇒ 层型表数出 0 层。
+        // 过滤 MTP/视觉塔，并要求候选基座下真的有 `layers.0.*`。
+        let keys: Vec<&str> = idx.keys().map(String::as_str).collect();
+        let base = text_base(&keys);
         // 自带 MTP/NextN 头(键面事实;装载器与 `--check` 共用一条判据)
         let mtp_layers = {
             let mut idxs = std::collections::BTreeSet::new();
@@ -125,7 +152,11 @@ impl ModelSpec {
         let mut layer_types: Vec<bool> = Vec::new();
         for i in 0..256 {
             let full = has(&format!("{base}layers.{i}.self_attn.q_proj.weight"))
-                || has(&format!("{base}layers.{i}.self_attn.q_proj.weight_packed"));
+                || has(&format!("{base}layers.{i}.self_attn.q_proj.weight_packed"))
+                || has(&format!("{base}layers.{i}.self_attn.q_k_v_proj.weight"))
+                || has(&format!(
+                    "{base}layers.{i}.self_attn.q_k_v_proj.weight_packed"
+                ));
             let gdn = has(&format!("{base}layers.{i}.linear_attn.in_proj_qkv.weight"))
                 || has(&format!("{base}layers.{i}.linear_attn.in_proj_qkvz.weight"))
                 || has(&format!(
@@ -173,7 +204,8 @@ impl ModelSpec {
             }
         };
 
-        let emb = shape_of(&format!("{base}embed_tokens.weight"));
+        let emb = shape_of(&format!("{base}embed_tokens.weight"))
+            .or_else(|| shape_of(&format!("{base}embedding.weight")));
         let vocab = pick("vocab_size", g("vocab_size"), emb.as_ref().map(|s| s[0]))?;
         let hidden = pick("hidden_size", g("hidden_size"), emb.as_ref().map(|s| s[1]))?;
         let inter = pick(
@@ -276,10 +308,75 @@ impl ModelSpec {
         let eps = gf("rms_norm_eps")
             .or_else(|| gf("layer_norm_eps"))
             .unwrap_or(1e-6);
+        // 激活是模型事实（Spark 的 hidden_act = gelu = exact erf；Qwen = silu）。
+        let qk_norm = has(&format!("{base}layers.0.self_attn.q_norm.weight"))
+            || has(&format!("{base}layers.0.self_attn.q_norm.weight_packed"));
+        // Spark 的 per-head 标量门是独立 g_proj；Qwen 把 per-dim gate
+        // 内联在 q_proj 输出里（无 g_proj 键）。
+        let head_gate = has(&format!("{base}layers.0.self_attn.g_proj.weight"))
+            || has(&format!("{base}layers.0.self_attn.g_proj.weight_packed"));
+        let mlp_act = match text
+            .get("hidden_act")
+            .and_then(|x| x.as_str())
+            .unwrap_or("silu")
+        {
+            "silu" | "swish" => MlpAct::Silu,
+            "gelu" => MlpAct::GeluErf,
+            other => {
+                return Err(ModelError::Msg(format!(
+                    "from_ckpt: hidden_act={other:?} 未接（只接 silu/swish/gelu）"
+                )))
+            }
+        };
+        // sliding/full 的**逐层窗口**：config.layer_types 是语义权威；键面只能
+        // 看出 "有 self_attn"，看不出 sliding。Spark 36 层 = 27 sliding + 9 full。
+        let cfg_layer_types = text.get("layer_types").and_then(|x| x.as_array());
+        let sliding_window = g("sliding_window").unwrap_or(0);
+        let layer_windows: Vec<usize> = (0..n_layers)
+            .map(|i| {
+                let is_sliding = cfg_layer_types
+                    .and_then(|a| a.get(i))
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| s == "sliding_attention");
+                if is_sliding {
+                    sliding_window
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let alt_rope = if layer_windows.iter().any(|&w| w > 0) {
+            let rp = text
+                .get("rope_parameters")
+                .and_then(|x| x.get("sliding_attention"));
+            let theta = rp
+                .and_then(|x| x.get("rope_theta"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(10_000.0) as f32;
+            let partial = rp
+                .and_then(|x| x.get("partial_rotary_factor"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0);
+            let rotary_dim = ((hd as f64) * partial).round() as usize;
+            // 表长按模型声明的 max_pos 收口（1M 模型只建到 128k；Spark 本机
+            // 部署上下文远小于此，避免 640MB 的空表）。
+            let cap = if rep.max_pos == 0 {
+                131_072
+            } else {
+                rep.max_pos.min(131_072)
+            };
+            Some(AltRopeSpec {
+                max_pos: cap,
+                rotary_dim,
+                theta,
+            })
+        } else {
+            None
+        };
 
         let spec = ModelSpec {
             vocab,
-            head_vocab: 248320,
+            head_vocab: vocab,
             head_split: false,
             hidden,
             inter,
@@ -288,6 +385,11 @@ impl ModelSpec {
             gdn_heads: (nk, hk_dim, nv, hv_dim),
             eps,
             layer_types,
+            layer_windows,
+            mlp_act,
+            qk_norm,
+            head_gate,
+            alt_rope,
             tokenizer: src.tokenizer.clone(),
             tied,
         };
@@ -298,6 +400,27 @@ impl ModelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **基座选择回归**（2026-12-02）：Qwen3.8 的 MTP 头带
+    /// `mtp.pre_fc_norm_embed_tokens.weight`，不能让它抢走文本基座。
+    #[test]
+    fn text_base_skips_mtp_and_requires_layers() {
+        let keys = [
+            "mtp.pre_fc_norm_embed_tokens.weight",
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+        ];
+        assert_eq!(text_base(&keys), "model.language_model.");
+        // 没有 layers.0 的候选（纯组件/视觉塔）不得当基座。
+        assert_eq!(
+            text_base(&[
+                "model.visual.embed_tokens.weight",
+                "model.visual.blocks.0.attn.proj.weight"
+            ]),
+            ""
+        );
+    }
 
     /// 资源目录(清单优先,缺则默认路径;`key` = 资源清单键)
     fn dir(key: &str, default: &str) -> Option<std::path::PathBuf> {

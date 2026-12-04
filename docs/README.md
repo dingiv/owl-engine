@@ -20,7 +20,7 @@
 > `本地实测档` (local measurement archive) · `本地原始数据` (local raw data) ·
 > `/path/to/models/…` (weights you supply) · `<worktree>/…` (git worktree).
 
-Progress: **0 / 99** reviewed.
+Progress: **0 / 101** reviewed.
 
 Body documents are written in **Chinese**; this index and all meta documents
 (`README`, `CONTRIBUTING`, `SECURITY`, `THIRD_PARTY.md`, `NOTICE`) are in **English**.
@@ -74,6 +74,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/kernels/kernel-error-ledger.md`](devlog/kernels/kernel-error-ledger.md) — Operator error ledger (history × prevention)
 - ⬜ [`devlog/kernels/qwen3-mini-demo.md`](devlog/kernels/qwen3-mini-demo.md) — Qwen3.5-0.8B mini-demo implementation list
 - ⬜ [`devlog/kernels/qwen38-operator-inventory.md`](devlog/kernels/qwen38-operator-inventory.md) — Qwen3.8-27B production operator inventory
+- ✅ [`devlog/kernels/swa-decode-分区重叠-立案与修复.md`](devlog/kernels/swa-decode-分区重叠-立案与修复.md) — SWA decode partition-overlap case: sliding-window shifted the partition *end* with its start → adjacent partitions double-counted in the v2 reduce (recent tokens diluted); closed via HF logits oracle (`tools/fixture/hf_oracle/`), threshold bracketing at ctx≥544, and the ctx≡0 mod 512 quiet-point proof; fix keeps window=0 byte-identical, decode std 54.9→60.7 t/s
 
 ## E. Models, formats, loading, vision
 
@@ -89,6 +90,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/models/vision-wiring.md`](devlog/models/vision-wiring.md) — Vision tower × engine/serving wiring
 - ⬜ [`devlog/models/vision-multi-image-handoff-20261024.md`](devlog/models/vision-multi-image-handoff-20261024.md) — Vision multi-image handoff: FA2 convergence, 4B MTP restore_spec_snap blocker
 - ⬜ [`devlog/models/model-hot-swap.md`](devlog/models/model-hot-swap.md) — Model hot-swap proposal
+- ⬜ [`devlog/models/spark-x2.6-4b-接入与对拍.md`](devlog/models/spark-x2.6-4b-接入与对拍.md) — Spark-X2.6-4B onboarding: dense 27 sliding + 9 full, fused qkv, state-free prefix cache, 32k full-pool hit
 - ⬜ [`devlog/models/lora-lifecycle.md`](devlog/models/lora-lifecycle.md) — LoRA lifecycle proposal
 
 ## F. Speculative decoding
@@ -109,6 +111,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 ## G. Memory, KV and long context
 
 - ⬜ [`devlog/memory/store.md`](devlog/memory/store.md) — store = GPU pool → host → disk three-tier **ledger/state machine**; `plan_*` describes, engine executes I/O, `commit_*` records actual results. Current contract: `crates/store/arch.md`.
+- ⬜ [`devlog/memory/spark-dual-kv-pool.md`](devlog/memory/spark-dual-kv-pool.md) — Spark dual KV pool design: full base + sliding SWA pool, llama.cpp `kv_cache_iswa` reference, phases and gates
 - ⬜ [`devlog/memory/kvmem-selection.md`](devlog/memory/kvmem-selection.md) — KVMem selection layer (B axis)
 - ⬜ [`devlog/memory/longctx-attribution.md`](devlog/memory/longctx-attribution.md) — Long-context performance attribution, round one
 - ⬜ [`devlog/memory/prefix-deletion.md`](devlog/memory/prefix-deletion.md) — Prefix-transparent deletion

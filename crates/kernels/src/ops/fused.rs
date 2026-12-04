@@ -237,6 +237,54 @@ impl KernelSpec for QknormRopeKvInsertF16Knhd {
 pub static QKNORM_ROPE_KV_INSERT_F16: KernelMeta = meta_of::<QknormRopeKvInsertF16>();
 pub static QKNORM_ROPE_KV_INSERT_F16_KNHD: KernelMeta = meta_of::<QknormRopeKvInsertF16Knhd>();
 
+/// `owl_rope_kv_insert_f16_knhd` —— Spark-X2.6 无 qk-norm 的
+/// rope + KV 插池融合（q_raw 为紧凑 [T,Hq·hd]，无 [value|gate] 半段）。
+pub struct RopeKvInsertF16Knhd;
+
+#[kernel_tags(
+    "dom.fused",
+    "role.rope",
+    "role.kv_write",
+    "phase.decode",
+    "kv.main.f16"
+)]
+impl KernelSpec for RopeKvInsertF16Knhd {
+    const ENTRY: &'static str = "owl_rope_kv_insert_f16_knhd";
+    const SRC: &'static str = "cu/fused/qknorm_insert.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q_raw", Dtype::F16, 2),
+        Param::t_in("k", Dtype::F16, 3),
+        Param::t_in("v", Dtype::F16, 3),
+        Param::t_in("key_cache", Dtype::F16, 5),
+        Param::t_in("value_cache", Dtype::F16, 4),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cos_t", Dtype::F16, 2),
+        Param::t_in("sin_t", Dtype::F16, 2),
+        Param::t_in("pos", Dtype::F32, 0),
+        Param::i32("hkv"),
+        Param::i32("half"),
+        Param::i32("page"),
+        Param::t_out("q_out", Dtype::F16, 2),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::write(
+        pools::KV_MAIN,
+        LayoutTag::Knhd,
+        Dtype::F16,
+    )];
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::F16),
+        head_dim: &[256],
+        page: &[32],
+        grp: None,
+        tile: None,
+    };
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static ROPE_KV_INSERT_F16_KNHD: KernelMeta = meta_of::<RopeKvInsertF16Knhd>();
+
 #[cfg(test)]
 mod tests {
     use super::*;

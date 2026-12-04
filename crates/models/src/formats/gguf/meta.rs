@@ -222,6 +222,11 @@ pub fn spec_from_gguf(g: &Gguf) -> Result<(ModelSpec, GgufSpecReport), ModelErro
         gdn_heads,
         eps,
         layer_types,
+        layer_windows: vec![],
+        mlp_act: crate::layers::mlp::MlpAct::Silu,
+        qk_norm: true,
+        head_gate: false,
+        alt_rope: None,
         tokenizer: TokenizerSpec {
             // 家族 eos 名(HF 同源);GGUF **文件自带的 id** 是权威,
             // 由装载侧经 `GgufVocab` 直接注入(刀 7),此处只供家族路径使用

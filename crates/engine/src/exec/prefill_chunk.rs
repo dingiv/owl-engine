@@ -68,18 +68,40 @@ impl ChunkInputs {
         bt_leaf: TensorOps,
     ) -> Self {
         let slots_leaf = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&tb.slots));
+        let has_swa = pool.kv_has_swa();
+        let swa_limit = pool.swa_slot_limit().max(1);
+        // SWA 环是**逻辑 token 位置**的环（`pos % swa_cells`），不是全量池
+        // 物理槽的环。全量池的物理页由 store 自由链分配，页号带任意基址；
+        // 拿物理槽取模会让 `bt_swa` 与写入槽在页号基址非 0 时错位。
+        let slots_swa_leaf = if has_swa {
+            let swa: Vec<f32> = (tb.kv_base..tb.kv_base + t)
+                .map(|pos| (pos % swa_limit) as f32)
+                .collect();
+            TensorOps::from_host(Dtype::F32, vec![t], &f32b(&swa))
+        } else {
+            slots_leaf.clone()
+        };
+        let bt_swa = pool.bt_swa_leaf().unwrap_or_else(|| bt_leaf.clone());
         let lens_leaf = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&tb.lens));
         let gdn_slot = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[tb.gdn_slot]));
-        let kvs_step = pool
+        let kvs_step: Vec<KvBuffers> = pool
             .kv_caches()
             .iter()
             .enumerate()
             .map(|(i, (k, v))| KvBuffers {
                 k_cache: k.clone(),
                 v_cache: v.clone(),
-                slots: slots_leaf.clone(),
+                slots: if pool.kv_is_swa(i) {
+                    slots_swa_leaf.clone()
+                } else {
+                    slots_leaf.clone()
+                },
                 kv_lens: lens_leaf.clone(),
-                block_tables: bt_leaf.clone(),
+                block_tables: if pool.kv_is_swa(i) {
+                    bt_swa.clone()
+                } else {
+                    bt_leaf.clone()
+                },
                 int8: pool.kv_int8_planes(i),
             })
             .collect();
@@ -110,6 +132,8 @@ impl ChunkInputs {
 pub(crate) struct ChunkTables {
     pub ids: Vec<f32>,
     pub pos: Vec<f32>,
+    /// 本 chunk 首 token 的绝对 KV 位置（SWA 环用它，不用全量池物理槽）
+    pub kv_base: usize,
     /// KV 槽(物理页槽;legacy = 恒等直排)
     pub slots: Vec<f32>,
     pub lens: Vec<f32>,
@@ -218,6 +242,7 @@ impl ChunkTables {
         );
         Ok(Self {
             fi_ctx: fi.as_ref().map(|_| base_for_len + t),
+            kv_base: base,
             ids: ids.iter().map(|v| *v as f32).collect(),
             pos: match positions {
                 Some(p) => {
@@ -456,6 +481,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 表(渐进腐败案,2026-10-03;09-28 upload_pinned 同病史)。
         let fi_leaves;
         let fi_kv;
+        // SWA 环页表叶子(boot 期写死的位型块;滑窗层 prefill 用它替 `indices`)
+        let fi_ring;
         let fi = if let Some(ft) = tb.fi.as_ref() {
             // P-3:表件写**持久槽**(槽归 `KvBank` 所有 ⇒ 写入动作由它封装;
             // 单条批量命令 + 回执即落地 = 无跨流竞态)
@@ -468,11 +495,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .unzip();
             fi_kv = (kcs, vcs);
+            fi_ring = self.pool.fi_ring_leaf();
             Some(FiPrefillCtx {
                 kcs: &fi_kv.0,
                 vcs: &fi_kv.1,
                 q_cu: &fi_leaves.q_cu,
                 indices: &fi_leaves.indices,
+                indices_swa: fi_ring.as_ref(),
                 indptr: &fi_leaves.indptr,
                 last_len: &fi_leaves.last_len,
             })
@@ -856,6 +885,41 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             }
             // S4 ⑤-K3 分相:**末块 token 回读移出本函数**(收割半 `prefill_harvest`)
             // —— 入队半必须零同步(TP 镜像块契约:对端 stage 未入队时读数 = AR 死锁)。
+            // **`[probes] logit_dump`**:首 token 的 top-K(**带 id**)。
+            // 必须在归块之前 —— prefill 末块走 eager 路，图槽只在捕获态
+            // 被发布(上方),而 piece 版探针不够对拍(见 perf/logit_dump.rs 头注)。
+            if !self.logit_dump.off() {
+                let lb = &blks[0];
+                let esz = lb.dtype.size_bytes();
+                let n = lb.len.min(vocab);
+                let mut lbuf = vec![0u8; n * esz];
+                let face = self.graphs.session.face_mut();
+                face.dtoh(lb, &mut lbuf).await?;
+                let top = match esz {
+                    2 => crate::perf::logit_dump::LogitDump::topk_f16(&lbuf),
+                    4 => {
+                        let v: Vec<f32> = lbuf
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        crate::perf::logit_dump::LogitDump::topk_f32(&v)
+                    }
+                    other => {
+                        return Err(ModelError::Msg(format!(
+                            "logit_dump: logits 根宽度 {other}B/elem 不在表内(f16/f32)"
+                        )))
+                    }
+                };
+                // turn = -1:本层无 turn 上下文,用 phase+pos 定位(每轮一行)
+                self.logit_dump.record(
+                    "prefill",
+                    host.boot_seq,
+                    -1,
+                    0,
+                    (base + t - 1) as i64,
+                    &top,
+                )?;
+            }
             let mut seed_keep: Option<owl_iface::contract::Bytes> = None;
             {
                 let face = self.graphs.session.face_mut();

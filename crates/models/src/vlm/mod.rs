@@ -275,6 +275,11 @@ impl VlmCfg {
                     .unwrap_or(1e-6) as f32
             }),
             layer_types,
+            layer_windows: vec![],
+            mlp_act: crate::layers::mlp::MlpAct::Silu,
+            qk_norm: true,
+            head_gate: false,
+            alt_rope: None,
             // FIXME(M5 服务面):chat 注入文本需按 4B 的 `chat_template.jinja`
             // 逐字校订(思考开关 / reasoning effort);本刀走 id 直喂
             // (处理器产 input_ids),不进这条链。

@@ -72,7 +72,9 @@ impl<D: DeviceClient> Engine<D> {
             // 模型健康度鉴别(模板态病 vs 权重病)的 A/B 臂
             // §三十二:含 im_start = 上层已渲染完整 chat 模板(OpenAI 多轮
             // 面),跳过单轮 chat_wrap(整段历史塞单 user 消息 = 多轮崩根因)
-            let wrapped = if self.boot.cfg.knobs.raw_completion || prompt.contains("<|im_start|>") {
+            let wrapped = if self.boot.cfg.knobs.raw_completion
+                || self.boot.tok.is_chat_rendered(&prompt)
+            {
                 prompt.clone()
             } else {
                 self.boot.tok.chat_wrap(&prompt)

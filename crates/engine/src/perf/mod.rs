@@ -2,3 +2,4 @@
 //! 与相关探针开关。性能口径与排障顺序见 `docs/devlog/dev/debug-tools.md`。
 
 pub(super) mod probe_dump;
+pub(crate) mod logit_dump;

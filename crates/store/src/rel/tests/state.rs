@@ -1,5 +1,38 @@
 use super::*;
 
+/// **无状态模型的前缀复用**(2026-12-02 Spark-X2.6):
+/// `row_bytes == 0` 时页边界自洽，`reuse_face` 不得再按 GDN 快照裁剪；
+/// 完全对齐仍保留末块重算（非空 prefill）。
+#[test]
+fn reuse_face_state_free_keeps_prefix_without_snapshots() {
+    let mut i = inputs();
+    i.gdn_row_bytes = 0;
+    let r = Rel::open(
+        i,
+        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        kv_cfg(64, 32),
+        cell_for(&i),
+    )
+    .expect("装配");
+    assert!(r.state_free(), "无 GDN 行 = 无状态模型");
+    let page = 32usize;
+    let hashes: Vec<ChainHash> = (1..=5u64).map(ChainHash::new).collect();
+    let hit = ChainHit {
+        matched_blocks: 5,
+        slots: vec![Some(0); 5],
+        hashes,
+    };
+    let recall = RecallHit {
+        kv_tier: Some(Tier::Gpu),
+        snap_tier: None,
+        blocks: 5,
+    };
+    let (m, dev) = r.reuse_face(&hit, &recall, 5 * page + 7, page);
+    assert_eq!((m, dev), (5, 5), "纯 attention 不以不存在的快照裁剪");
+    let (m, _) = r.reuse_face(&hit, &recall, 5 * page, page);
+    assert_eq!(m, 4, "完全对齐仍保留末块重算");
+}
+
 /// **快照键重挂**(前缀无感删除):宿主层连内容一起换身份(零搬运),
 /// **准入替换的资产清理**:宿主内容 + 状态账一起消;未知键响亮拒。
 #[test]

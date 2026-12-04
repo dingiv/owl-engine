@@ -289,6 +289,11 @@ draft_trace = false
 dflash_walk = "conditional"
 raw_completion = false
 q_dump = ""
+# 逐步 logits top-K 落盘(JSONL:phase/boot/turn/step/pos + [[id,值]…] top-32)。
+# 跨实现数值对拍的**唯一精确口径**(`[probes] debug` 的 logits-dump 只有 piece
+# + 2 位小数,同形 piece 会撞车);用法见 tools/fixture/hf_oracle/README.md。
+# ⚠️ 开档 = 每个 decode 步多一次全表 D2H + 落盘,只作诊断。空 = 关。
+logit_dump = ""
 prompt_dump = false
 prefill_bisect = false
 live_diag = false

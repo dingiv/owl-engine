@@ -168,6 +168,21 @@ GGUF 的写侧(`llama.cpp/conversion/qwen.py`)对 qwen35 做了**六类变换**
 (实测 oracle 侧 top-2 间隔 **0.14 nat / 0.013 nat**,且两次分叉**各由不同一侧**命中 argmax)。
 ⇒ 判据 = **首 token 硬门 + 全序列软账 + 分叉点记 margin**。
 
+⚠️ **“near-tie 必然分叉”不是免责金牌（2026-12-03 校正）**：
+Spark-X2.6-4B 案里，同样的“前 9~12 token 对齐、随后 0.04~0.16 margin 处翻转”
+最终定谳为 **decode 核滑窗分区重叠**（真 bug），不是两路实现的固有噪声。
+区分两者只要三条便宜判据：
+
+1. **跳变 vs 平滑**：只变 prompt 长度。Δ 在某两个长度之间**跳变** = 结构开关；
+   随长度平滑增长 = 数值累积；
+2. **prefill / decode 分离**：prefill 末行（`pf-probe`）准而 decode 步不准
+   ⇒ 锁定 decode 核，与权重/量化无关；
+3. **先做单变量否证**：弄一个只改“被怀疑的那一行”的 HF 变体臂
+   （本案例 = residual 精度）。变体臂与原版逐 token 一致 ⇒ 归因当场作废。
+
+工具与全链过程：`tools/fixture/hf_oracle/` +
+`docs/devlog/kernels/swa-decode-分区重叠-立案与修复.md`。
+
 ### 纪律 4:生产白名单**生成,不手抄**
 
 `awq27b` 档曾因白名单漏一条而整档起不来;新档的白名单必须按**发射账并集**生成:

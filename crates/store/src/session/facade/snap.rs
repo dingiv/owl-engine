@@ -95,6 +95,11 @@ impl Store {
         self.rel.row_bytes()
     }
 
+    /// **无状态模型**（纯 attention）：前缀复用边界不需要 GDN 快照。
+    pub fn state_free(&self) -> bool {
+        self.rel.state_free()
+    }
+
     /// 宿主快照已用字节。
     pub fn snap_host_used(&self) -> usize {
         self.rel.snap_host_used()

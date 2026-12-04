@@ -1,8 +1,8 @@
 //! FlashInfer paged prefill 解析面(registry 服务端面)。
 //!
-//! 线格式(handler 权威;8 sz):`[T q, T kc_fi, T vc, T q_cu, T indices,
+//! 线格式(handler 权威;9 sz):`[T q, T kc_fi, T vc, T q_cu, T indices,
 //! T indptr, T last_len, T wr, O out, sz total_rows, sz ctx_total, sz T,
-//! sz hq, sz hkv, sz hd, sz page, sz sm_scale_bits]`(9 Block + 8 sz;
+//! sz hq, sz hkv, sz hd, sz page, sz sm_scale_bits, sz window_left]`(9 Block + 9 sz;
 //! wr = 依赖边;sm_scale 以 f32 位型过线,server 面 from_bits 还原;
 //! nb 由页表推导,非线格式字段)。
 
@@ -36,6 +36,7 @@ pub const PARSE_SLOTS: &[&str] = &[
     "hd",
     "page",
     "sm_scale_bits",
+    "window_left",
 ];
 
 #[derive(Clone, Debug)]
@@ -58,6 +59,8 @@ pub struct FiPrefillCall {
     pub hd: usize,
     pub page: usize,
     pub sm_scale: f32,
+    /// 滑窗(`-1` = 关;`>= 0` = 可见 token 数 − 1;plan 与 run 同源)
+    pub window_left: i32,
     /// fp8kv 变体(按名字路由;含 native e4m3-Q 臂)
     pub fp8kv: bool,
     /// 40 系原生 FP8 MMA 臂(按 KernelPick 选中的入口名)
@@ -87,6 +90,7 @@ pub fn parse_prefill(msg: &LaunchMsg) -> Result<FiPrefillCall, OpError> {
         hd: s.u64("hd")? as usize,
         page: s.u64("page")? as usize,
         sm_scale: f32::from_bits(s.u64("sm_scale_bits")? as u32),
+        window_left: s.i32("window_left")?,
         fp8kv: matches!(
             msg.kernel.name.as_str(),
             PREFILL_FI_FP8KV | PREFILL_FI_FP8MMA

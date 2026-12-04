@@ -287,6 +287,13 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let t_weights = t_weights.elapsed();
         let model = Arc::new(built.model);
 
+        // Spark-X2.6：sliding 层 alt rope 是 host 计算表（不在检查点里），
+        // 与主 rope 同一条 `eval_load` 通道装载（Model 自持）。
+        if let Some(alt) = model.alt_rope() {
+            let ctx = self.shard_ctx(spec.dtype);
+            owl_models::interpreters::eval_load(alt, self.face, &alt.tables(), &ctx).await?;
+        }
+
         let tok = src.tokenizer()?;
         let rope = src.rope(
             &self.rope,

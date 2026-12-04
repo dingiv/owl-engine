@@ -3,6 +3,100 @@
 use super::*;
 
 impl<D: DeviceClient> crate::running::Engine<D> {
+    /// **P3：SWA 前缀窗口回灌**。
+    ///
+    /// 前缀命中只保证 full 层 KV 可复用；SWA 环里是**上一轮 prompt 的尾**。
+    /// 若新 prompt 从较早位置分叉，环尾不再等于本 prompt 的最近窗口。
+    /// 这里在首个主 prefill chunk 之前，把 `[cached_start - window, cached_start)`
+    /// 重算一遍：全层 K/V 写入同一会话链（full 层值确定、可覆盖），SWA 层
+    /// 因而得到正确的最近窗口；不推进 `fed` / 不改会话账。
+    ///
+    /// 限制：`select_partial` 的视图链带洞，当前不走此路（响亮告警，见调用点）。
+    async fn swa_prefix_warmup(
+        &mut self,
+        sid: u64,
+        bt_chain: &[u32],
+        cached_start: usize,
+        gdn_slot: usize,
+    ) -> Result<()> {
+        let window = self.device.dev.pool.swa_window();
+        if window == 0 || cached_start == 0 {
+            return Ok(());
+        }
+        let warm_len = cached_start.min(window);
+        let warm_start = cached_start - warm_len;
+        let (ids, positions) = {
+            let act = self.ingress.active_turn()?;
+            (
+                act.prompt_ids[warm_start..cached_start].to_vec(),
+                act.positions.clone(),
+            )
+        };
+        let mut host0 = ChunkHost {
+            boot_seq: self.boot.seq,
+            probes: self.boot.probes,
+            knobs: &self.boot.cfg.knobs,
+            sid,
+            bt_chain,
+            positions: &positions,
+            gdn_slot,
+            bank: None,
+            sel: None,
+            past_view: None,
+            q_needed: false,
+            vlm: None,
+            draft_runs: &[],
+            draft_compact: true,
+        };
+        let mut host1 = ChunkHost {
+            boot_seq: self.boot.seq,
+            probes: self.boot.probes,
+            knobs: &self.boot.cfg.knobs,
+            sid,
+            bt_chain,
+            positions: &positions,
+            gdn_slot,
+            bank: None,
+            sel: None,
+            past_view: None,
+            q_needed: false,
+            vlm: None,
+            draft_runs: &[],
+            draft_compact: true,
+        };
+        let t = std::time::Instant::now();
+        let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+        match peer {
+            None => {
+                dev.prefill_chunk_enqueue(&mut host0, &ids, warm_start, false)
+                    .await?;
+            }
+            Some(p) => {
+                let (r0, r1) = crate::exec::join2(
+                    dev.prefill_chunk_enqueue(&mut host0, &ids, warm_start, false),
+                    p.prefill_chunk_enqueue(&mut host1, &ids, warm_start, false),
+                )
+                .await;
+                r0?;
+                r1?;
+            }
+        }
+        mrec("prefill.swa_warm", t.elapsed());
+        owl_shared::metrics::with_metrics_store(|m| {
+            m.counter_add(
+                "kvmem.swa_recompute_tokens",
+                warm_len as u64,
+                file!(),
+                line!(),
+            )
+        });
+        owl_shared::log_info!(
+            "swa-p3",
+            "前缀窗口回灌: cached={cached_start} warm=[{warm_start},{cached_start}) t={warm_len} window={window}"
+        );
+        Ok(())
+    }
+
     /// prefill chunk 执行(设备侧;块已在决策面切好)
     pub(crate) async fn execute_prefill(
         &mut self,
@@ -144,11 +238,24 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             self.memory.ensure_for_len(sid, grant, need)?;
         }
         // ── 主机侧事实(唯一取值点;两 rank 共用)────────────────────────
-        let (bt_chain, gdn_slot) = {
+        let (bt_chain, gdn_slot, cached_start) = {
             let act = self.ingress.active_turn()?;
             let s = self.memory.session(act.session_id)?;
-            (s.block_table.clone(), act.gdn_slot)
+            (s.block_table.clone(), act.gdn_slot, act.cached_start)
         };
+        // **P3：前缀命中后的 SWA 窗口回灌**（首 chunk 之前一次）。
+        // 只有 SWA 模型、命中面非零、且本 chunk 正是命中面起点时需要。
+        if base == cached_start && cached_start > 0 && self.device.dev.pool.kv_has_swa() {
+            if self.telemetry.sel.has_view() {
+                owl_shared::log_warn!(
+                    "swa-p3",
+                    "前缀命中 + 选择层视图：SWA 窗口回灌暂不支持（视图链带洞）⇒ 本轮回退为 full 层复用；请勿把该分支当完整 SWA 前缀语义"
+                );
+            } else {
+                self.swa_prefix_warmup(sid, &bt_chain, cached_start, gdn_slot)
+                    .await?;
+            }
+        }
         // **KVMem 最终 query replay**:末 chunk 前拍 GDN 快照。最终召回
         // 之后要回到这里，用新视图重跑本 chunk，否则末 token 的 hidden
         // 仍是旧视图算出的（选中块进不了当前 query）。

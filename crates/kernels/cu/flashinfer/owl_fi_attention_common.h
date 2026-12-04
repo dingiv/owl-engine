@@ -36,8 +36,17 @@ using namespace flashinfer;
 using OwlQ = half;
 using OwlOut = half;
 using OwlId = int32_t;
-/// 变体:无 custom mask / 无滑窗 / 无 softcap / 无 alibi(= owl 生产形状)
-using OwlFiAttention = DefaultAttention<false, false, false, false>;
+/// 变体:无 custom mask / **滑窗开** / 无 softcap / 无 alibi。
+///
+/// 滑窗模板位为什么恒开(2026-12-03 M0 定谳):`DefaultAttention` 的构造器把
+/// `params.window_left < 0` 归一成 `window_left = kv_len` ⇒ 掩码条件
+/// `kv_idx + qo_len + window_left >= kv_len + qo_idx` 退化为
+/// `kv_idx >= qo_idx - qo_len`(恒真) ⇒ **关窗档逐值不变**;而滑窗档必须
+/// 编进这个分支 —— 只设 `params.window_left` 是不够的:核内的
+/// `kv_start_idx` 会用新值右移 chunk 起点(T=1 恰好正确),但**逐行掩码**
+/// (`use_sliding_window=false` 时整段不编)缺席 ⇒ 同一 q tile 的后排行会
+/// 看到窗口外 token(T=512 实测 max|Δ|=6.1e-3,rel_rms=0.12)。
+using OwlFiAttention = DefaultAttention<false, true, false, false>;
 
 constexpr PosEncodingMode OWL_POS_MODE = PosEncodingMode::kNone;
 /// fp16 累加(QK^T / PV 累加器走 half;FlashInfer `use_fp16_qk_reduction`)。
@@ -154,8 +163,8 @@ static int owl_fi_run_impl(
     int32_t* q_cu_seqlens, int32_t* indices, int32_t* indptr, int32_t* last_len,
     const int64_t* plan15, void* int_ws, size_t int_ws_size, void* float_ws,
     size_t float_ws_size, int32_t batch_size, int32_t num_qo_heads, int32_t num_kv_heads,
-    int32_t head_dim, int32_t page_size, int32_t total_num_rows, float sm_scale,
-    const void* block_valid_mask, cudaStream_t stream, const char* tag) {
+    int32_t head_dim, int32_t page_size, int32_t total_num_rows, int32_t window_left,
+    float sm_scale, const void* block_valid_mask, cudaStream_t stream, const char* tag) {
   using ParamsType = BatchPrefillPagedParams<DTypeQ, DTypeKV, OwlOut, OwlId>;
 
   // plan blob(15×int64;字段序 = PrefillPlanInfo,两端同源)
@@ -185,7 +194,11 @@ static int owl_fi_run_impl(
   params.num_qo_heads = (uint32_t)num_qo_heads;
   params.q_stride_n = (OwlId)(num_qo_heads * head_dim);
   params.q_stride_h = (OwlId)head_dim;
-  params.window_left = -1;
+  // **滑窗**(2026-12-03 从 ABI 透传;此前硬编码 -1):上游语义 =
+  // `window_left` 是“可见 token 数 − 1”(−1 = 关)。核内用它算
+  // `kv_start_idx`(chunk 起点右移)与 `window_iteration`(掩码起点),因此
+  // plan 也必须拿同一个值(`effective_kv_len = min(window_left+cta_tile_q, kv_len)`)。
+  params.window_left = window_left;
   params.logits_soft_cap = 0.f;
   params.sm_scale = sm_scale;
   params.rope_rcp_scale = 0.f;

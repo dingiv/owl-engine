@@ -37,6 +37,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             ("kv_slot", vec![kv_slot as f32]),
             ("gdn_slot", vec![gdn_slot as f32]),
         ];
+        if self.device.dev.graphs.session.has_input("kv_slot_swa") {
+            let limit = self.device.dev.pool.swa_slot_limit().max(1);
+            // 环槽按**逻辑 token 位置**写；`kv_slot` 是全量池物理槽,
+            // 带 store 块号基址,不能拿来取模（P2b 根因）。
+            step_slots.push(("kv_slot_swa", vec![(pos % limit) as f32]));
+        }
         // **设备端重复惩罚(2026-10-26)**:固定 256 的 committed history +
         // rep_penalty 都走图输入槽。`rep_penalty<=1` 时写全哨兵 + 1.0,核内
         // 整段跳过 ⇒ 旧路径零行为/零成本变化;槽只在候选词表切档时存在。
@@ -336,11 +342,37 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     what: "候选采样:图无 cand 槽(判据漂移)".into(),
                 }
             })?;
+            // **`[probes] logit_dump`**:候选路也算得出现全表(诊断面多付一次
+            // D2H;槽不在 = `read_full_logits` 自己响亮错,不静默缺行)
+            if !self.device.dev.logit_dump.off() {
+                let lg = self.device.read_full_logits("logits").await?;
+                let top = crate::perf::logit_dump::LogitDump::topk_f32(&lg);
+                self.device.dev.logit_dump.record(
+                    "decode",
+                    self.boot.seq,
+                    turn_id as i64,
+                    step as i64,
+                    -1,
+                    &top,
+                )?;
+            }
             let mut rng = seed_base ^ step.wrapping_mul(0xBF58476D1CE4E5B9);
             crate::sampler::sample_from_candidates(&cs[0], &eff_sampler, &mut rng)
         } else if sampler_on {
             // P1.1:词表切档 ⇒ 两 rank 半表 host 拼接后的**全表**(未切档逐字节等价)
             let mut logits = self.device.read_full_logits("logits").await?;
+            // **`[probes] logit_dump`**:id 级 top-K(在 `sample()` 修改分布**之前**)
+            if !self.device.dev.logit_dump.off() {
+                let top = crate::perf::logit_dump::LogitDump::topk_f32(&logits);
+                self.device.dev.logit_dump.record(
+                    "decode",
+                    self.boot.seq,
+                    turn_id as i64,
+                    step as i64,
+                    -1,
+                    &top,
+                )?;
+            }
             // 诊断:分布形状(绝对尺度 / top1-top2 gap / 候选词面)——
             // 复读病理定位的仪表盘(OWL_DEBUG 门控,前 16 步)
             // 诊断:KV 池回读(取证图内 K0 写是否落盘)—— 槽 2 = prompt
@@ -492,6 +524,20 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 })
                 .0 as u32
         } else {
+            // **`[probes] logit_dump`**(greedy 路;id 级,与下面 piece 探针独立，
+            // 不受 16 步限制;关档时连全表 D2H 都不付)
+            if !self.device.dev.logit_dump.off() {
+                let lg = self.device.read_full_logits("logits").await?;
+                let top = crate::perf::logit_dump::LogitDump::topk_f32(&lg);
+                self.device.dev.logit_dump.record(
+                    "decode",
+                    self.boot.seq,
+                    turn_id as i64,
+                    step as i64,
+                    -1,
+                    &top,
+                )?;
+            }
             // D1 取证:greedy 路径 logits 形状仪表(OWL_DEBUG;前 16 步,与
             // 采样分支同格式 —— 基线/融合 A/B 对比用)
             if self.boot.probes.debug {

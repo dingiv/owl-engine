@@ -1017,20 +1017,35 @@ __device__ void paged_attention_kernel_f16(
   const int global_start_block_idx = global_start_token_idx / BLOCK_SIZE;
 
   // [start_block_idx, end_block_idx) is the range of blocks to process.
-  int start_block_idx =
+  //
+  // ⚠️ **分区上界恒由 partition_idx 决定,窗口只收缩下界**(2026-12-03 修)。
+  // 旧写法把 end 跟着被窗口抬高的 start 平移(`end = start + per_partition`),
+  // 于是相邻分区**区间重叠**;而 v2 reduce 是按 `exp_sum` 加权的归并 ——
+  // 重叠段等于在 softmax 里被计了两遍(分区数越多越糟),净效果 = **最新若干
+  // token 的注意力权重被稀释**。实测指纹(Spark-X2.6-4B / window 512 / page 32):
+  //   ctx ≤ 543 无扰动;ctx ∈ [544, 1024) 逐步 logits 对 HF 偏 0.5~2.0;
+  //   ctx = 1024 / 1536(窗口起点恰落在分区边界,各分区区间**完全一致**,
+  //   重复被归一化吸收)扰动塌回 0.12 地板 —— 见 docs/devlog/kernels/
+  //   swa-decode-分区重叠-立案与修复.md。
+  const int partition_first_block =
       USE_PARTITIONING ? partition_idx * num_blocks_per_partition : 0;
-  
-  // Adjust start_block_idx based on sliding window
-  // We advance the start block to skip blocks strictly outside the window
-  start_block_idx = MAX(start_block_idx, global_start_block_idx);
+  const int partition_last_block =
+      MIN(partition_first_block + num_blocks_per_partition, num_seq_blocks);
+  int start_block_idx = MAX(partition_first_block, global_start_block_idx);
+  const int end_block_idx = partition_last_block;
 
-  const int end_block_idx =
-      MIN(start_block_idx + num_blocks_per_partition, num_seq_blocks);
-  
-  // If the sliding window pushes start beyond end (e.g. this partition is entirely 
-  // outside the window), terminate early.
-  if (start_block_idx >= end_block_idx && USE_PARTITIONING) {
-      return;
+  // 整段越窗的分区:必须写**空记录**(max=-FLT_MAX / exp_sum=0)再退出。
+  // 裸 return 不许 —— `max_logits`/`exp_sums`/`tmp_out` 是持久工作区,
+  // 槽里是上一轮的残值,reduce 侧会把它当一个真分区归并进输出。
+  if (USE_PARTITIONING && start_block_idx >= end_block_idx) {
+    if (threadIdx.x == 0) {
+      // head_idx = blockIdx.x / num_heads = gridDim.x(下方的同名变量还没定义)
+      const int slot =
+          (seq_idx * (int)gridDim.x + (int)blockIdx.x) * max_num_partitions + partition_idx;
+      max_logits[slot] = -FLT_MAX;
+      exp_sums[slot] = 0.f;
+    }
+    return;
   }
 
   const int num_blocks = end_block_idx - start_block_idx;
@@ -1216,7 +1231,10 @@ __device__ void paged_attention_kernel_f16(
         // Mask if token is causal future (token_idx >= seq_len) OR 
         // token is outside sliding window history (token_idx < global_start_token_idx)
         const bool mask = token_idx >= seq_len || token_idx < global_start_token_idx;
-        logits[token_idx - start_token_idx] = mask ? 0.f : qk;
+        // masked 必须是 -FLT_MAX（exp(-inf)=0），不能写 0：
+        // 写 0 时 exp(0 - qk_max) 在 qk_max 不很大时是**非零权重**，
+        // 滑动窗口会把越窗历史重新混进 softmax（Spark 588/838 实测）。
+        logits[token_idx - start_token_idx] = mask ? -FLT_MAX : qk;
         // Update the max value.
         qk_max = mask ? qk_max : fmaxf(qk_max, qk);
       }
@@ -1266,11 +1284,17 @@ __device__ void paged_attention_kernel_f16(
     float* max_logits_ptr = max_logits + seq_idx * num_heads * max_num_partitions
                                        + head_idx * max_num_partitions
                                        + partition_idx;
-    *max_logits_ptr = qk_max;
     float* exp_sums_ptr = exp_sums + seq_idx * num_heads * max_num_partitions
                                    + head_idx * max_num_partitions
                                    + partition_idx;
-    *exp_sums_ptr = exp_sum;
+    // **全遮分区** = qk_max 仍是初值 -FLT_MAX(本分区所有 token 都被窗口/因果遮掉)。
+    // 此时上面 `exp(logits - qk_max)` 会把每个遮位算成 exp(0)=1 ⇒ exp_sum = num_tokens
+    // 且 tmp_out 是 V 的均匀平均 —— 那是**假分区**。写成空记录让 reduce 跳过。
+    // 判据:分区上界已锚定 partition_idx(不再平移),所以只有
+    // 「窗口起点落在本分区内部且本分区无未遮 token」等极端形态才会命中。
+    const bool empty = (qk_max == -FLT_MAX);
+    *max_logits_ptr = empty ? -FLT_MAX : qk_max;
+    *exp_sums_ptr = empty ? 0.f : exp_sum;
   }
 
   // ========================================================================
@@ -1626,9 +1650,15 @@ OWL_INNER_KERNEL void paged_attention_v2_reduce_kernel_f16(
   float* shared_max_logits = reinterpret_cast<float*>(shared_mem);
   const float* max_logits_ptr = max_logits + seq_idx * num_heads * max_num_partitions
                                            + head_idx * max_num_partitions;
+  // 与 max 同基址的 exp_sums：**exp_sum == 0 = 空分区**(整段越窗或全遮,见上方
+  // 主核写入的空记录)。空分区既不得参与全局 max,也不得读它的 tmp_out
+  // (那是上一轮残值,可能是 NaN —— 0 × NaN = NaN 会污染整行输出)。
+  const float* exp_sums_ptr = exp_sums + seq_idx * num_heads * max_num_partitions
+                                       + head_idx * max_num_partitions;
   float max_logit = -FLT_MAX;
   for (int i = threadIdx.x; i < num_partitions; i += blockDim.x) {
-    const float l = max_logits_ptr[i];
+    const bool empty = (exp_sums_ptr[i] == 0.f);
+    const float l = empty ? -FLT_MAX : max_logits_ptr[i];
     shared_max_logits[i] = l;
     max_logit = fmaxf(max_logit, l);
   }
@@ -1655,12 +1685,11 @@ OWL_INNER_KERNEL void paged_attention_v2_reduce_kernel_f16(
 
   // Load rescaled exp sums to shared memory.
   float* shared_exp_sums = reinterpret_cast<float*>(shared_mem + sizeof(float) * num_partitions);
-  const float* exp_sums_ptr = exp_sums + seq_idx * num_heads * max_num_partitions
-                                       + head_idx * max_num_partitions;
   float global_exp_sum = 0.0f;
   for (int i = threadIdx.x; i < num_partitions; i += blockDim.x) {
     float l = shared_max_logits[i];
-    float rescaled_exp_sum = exp_sums_ptr[i] * expf(l - max_logit);
+    float es = exp_sums_ptr[i];
+    float rescaled_exp_sum = (es == 0.f) ? 0.f : es * expf(l - max_logit);
     global_exp_sum += rescaled_exp_sum;
     shared_exp_sums[i] = rescaled_exp_sum;
   }
@@ -1676,6 +1705,8 @@ OWL_INNER_KERNEL void paged_attention_v2_reduce_kernel_f16(
   for (int i = threadIdx.x; i < HEAD_SIZE; i += NUM_THREADS) {
     float acc = 0.0f;
     for (int j = 0; j < num_partitions; ++j) {
+      // 空分区权重 0 ⇒ 连 tmp_out 都不读(残值可能是 NaN)
+      if (shared_exp_sums[j] == 0.f) continue;
       acc += to_float(tmp_out_ptr[j * HEAD_SIZE + i]) * shared_exp_sums[j] * inv_global_exp_sum;
     }
     from_float(out_ptr[i], acc);

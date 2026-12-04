@@ -421,6 +421,38 @@ pub const QWEN38_4B: ModelProfile = ModelProfile {
 ///
 /// ⚠️ `calibrated = false`:权重字节为 f16 参数量的保守上界(1.6 GiB),
 /// 只在 `context="max"` 时提供保守解;真机数字以 `[vram-gov] live=` 为准。
+/// **Spark-X2.6-4B**（XHToken；Spark2_5 dense 36 层 / 28 sliding + 8 full /
+/// hidden 2560 / GQA 16:4 / hd 256 / vocab 131072 tied / 1M native）。
+///
+/// 这是**新模型族**，不是 Qwen3.5：KV 层数 = 36（sliding 层也要占池），
+/// `gdn_slot_elems = 0`。F16 基线权重 ≈ 8.2GB；4080 32G 上 32k 上下文
+/// 约 4.5GB KV，余量充足。
+pub const SPARK_X26_4B: ModelProfile = ModelProfile {
+    key: "spark-x2.6-4b",
+    aliases: &["spark-x2.6", "spark-x26-4b", "spark4b"],
+    format: ModelFormat::Safetensors,
+    quant: QuantScheme::W4a16,
+    head_quant: HeadQuant::Off,
+    geom: ModelGeom {
+        hidden: 2560,
+        n_layers: 36,
+        n_full: 36,
+        n_kv_heads: 4,
+        head_dim: 256,
+        vocab: 131_072,
+        max_pos: 1_048_576,
+        gdn_slot_elems: 0,
+    },
+    // BF16 源 8.22GB → F16 同宽；加运行底价取 8.3GiB 保守值。
+    weights_base_bytes: 8_300 << 20,
+    weights_base_tp2_bytes: 0,
+    draft_weights_bytes: 0,
+    draft_weights_tp2_bytes: 0,
+    vision_weights_bytes: 0,
+    draft: None,
+    calibrated: false,
+};
+
 pub const QWEN35_08B: ModelProfile = ModelProfile {
     key: "qwen3.5-0.8b",
     aliases: &["0.8b", "dev-08b"],
@@ -447,7 +479,7 @@ pub const QWEN35_08B: ModelProfile = ModelProfile {
     calibrated: false,
 };
 
-pub const MODELS: &[ModelProfile] = &[QWEN38_27B_AWQ, QWEN38_4B, QWEN35_08B];
+pub const MODELS: &[ModelProfile] = &[QWEN38_27B_AWQ, QWEN38_4B, QWEN35_08B, SPARK_X26_4B];
 
 /// 模型键 → 档(主键或别名;未命中 = Err 带清单)
 pub fn model_profile(key: &str) -> Result<&'static ModelProfile, String> {
@@ -497,7 +529,20 @@ pub const RTX_3080_20G: HardwareProfile = HardwareProfile {
     calibrated: true,
 };
 
-pub const HARDWARE: &[HardwareProfile] = &[RTX_3090TI_24G, RTX_3080_20G];
+pub const RTX_4080_32G: HardwareProfile = HardwareProfile {
+    key: "4080-32g",
+    aliases: &["4080", "4080-super", "32g-4080"],
+    // nvidia-smi 标称 32,760 MiB；未做 [vram-gov] 校准。
+    total_bytes: 32_760 << 20,
+    nominal_mib: 32_760,
+    calibrated: false,
+};
+
+pub const HARDWARE: &[HardwareProfile] = &[
+    RTX_3090TI_24G,
+    RTX_3080_20G,
+    RTX_4080_32G,
+];
 
 /// 按 `[model].format` 找注册表档(几何校验用;头部量化不同不影响几何)
 pub fn model_by_format(format: ModelFormat) -> Option<&'static ModelProfile> {
@@ -525,6 +570,8 @@ pub fn infer_hardware(device: &crate::device::DeviceSpec) -> Option<&'static Har
         Some(&RTX_3090TI_24G)
     } else if name.contains("3080") {
         Some(&RTX_3080_20G)
+    } else if name.contains("4080") {
+        Some(&RTX_4080_32G)
     } else {
         None
     }

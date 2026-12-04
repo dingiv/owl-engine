@@ -577,12 +577,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 与草稿无关,卡点就在这一句)。单卡档 = 原路(零分支)。
             // FI 表两 rank 各自的图都要刷 ⇒ 规格传进 `verify_dev`。
             let fi_spec = if self.boot.cfg.knobs.fi_plan_bake.is_some() && fi_slots_on {
-                Some(
-                    self.device
-                        .dev
-                        .pool
-                        .fi_plan_spec(target_rows, view_tokens_fi.unwrap_or(ctx_total_fi)),
-                )
+                // plan/run **同源窗口**:有滑窗层 ⇒ 滑窗 class 的表
+                // (`effective_kv_len` 随窗口收缩);模型侧 verify 节点用同一编码。
+                let wl =
+                    if self.device.dev.pool.kv_has_swa() && self.device.dev.pool.swa_window() > 0 {
+                        self.device.dev.pool.swa_window() as i32 - 1
+                    } else {
+                        -1
+                    };
+                Some(self.device.dev.pool.fi_plan_spec(
+                    target_rows,
+                    view_tokens_fi.unwrap_or(ctx_total_fi),
+                    wl,
+                ))
             } else {
                 None
             };

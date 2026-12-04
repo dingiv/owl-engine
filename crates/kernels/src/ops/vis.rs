@@ -78,7 +78,7 @@ pub static LAYERNORM_BF16: KernelMeta = meta_of::<LayernormBf16>();
 
 /// `owl_gelu_tanh_*` —— GELU(tanh 近似;塔 MLP)
 pub struct GeluTanhF32;
-#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
+#[kernel_tags("dom.vis", "phase.prefill", "role.elem")]
 impl KernelSpec for GeluTanhF32 {
     const ENTRY: &'static str = "owl_gelu_tanh_f32";
     const SRC: &'static str = "cu/vis/vision_ops.cu";
@@ -92,7 +92,7 @@ impl KernelSpec for GeluTanhF32 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 pub struct GeluTanhF16;
-#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
+#[kernel_tags("dom.vis", "phase.prefill", "role.elem")]
 impl KernelSpec for GeluTanhF16 {
     const ENTRY: &'static str = "owl_gelu_tanh_f16";
     const SRC: &'static str = "cu/vis/vision_ops.cu";
@@ -106,7 +106,7 @@ impl KernelSpec for GeluTanhF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 pub struct GeluTanhBf16;
-#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
+#[kernel_tags("dom.vis", "phase.prefill", "role.elem")]
 impl KernelSpec for GeluTanhBf16 {
     const ENTRY: &'static str = "owl_gelu_tanh_bf16";
     const SRC: &'static str = "cu/vis/vision_ops.cu";
@@ -122,7 +122,7 @@ impl KernelSpec for GeluTanhBf16 {
 
 /// `owl_gelu_erf_*` —— GELU(精确 erf;**merger 专用**,与 tanh 版不可互替)
 pub struct GeluErfF32;
-#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
+#[kernel_tags("dom.vis", "phase.prefill", "role.elem")]
 impl KernelSpec for GeluErfF32 {
     const ENTRY: &'static str = "owl_gelu_erf_f32";
     const SRC: &'static str = "cu/vis/vision_ops.cu";
@@ -136,7 +136,7 @@ impl KernelSpec for GeluErfF32 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 pub struct GeluErfF16;
-#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
+#[kernel_tags("dom.vis", "phase.prefill", "role.elem")]
 impl KernelSpec for GeluErfF16 {
     const ENTRY: &'static str = "owl_gelu_erf_f16";
     const SRC: &'static str = "cu/vis/vision_ops.cu";
@@ -150,7 +150,7 @@ impl KernelSpec for GeluErfF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 pub struct GeluErfBf16;
-#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
+#[kernel_tags("dom.vis", "phase.prefill", "role.elem")]
 impl KernelSpec for GeluErfBf16 {
     const ENTRY: &'static str = "owl_gelu_erf_bf16";
     const SRC: &'static str = "cu/vis/vision_ops.cu";

@@ -194,6 +194,8 @@ pub enum SemanticKernel {
     NaiveDecode,
     /// 注意力输出门(y *= sigmoid(g))
     GateMul,
+    /// per-head 标量门广播成 per-dim 门（Spark-X2.6；输入 [T,hq]）
+    HeadGateExpand,
     /// norm_rope 融合:qk-norm + rotate-half partial rope 三发合一
     /// (aux = [tokens, heads, hd])
     NormRope,
@@ -203,6 +205,8 @@ pub enum SemanticKernel {
     QkvNormRopeInsertFp8kv,
     QkvNormRopeInsertKnhd,
     QkvNormRopeInsertFp8kvKnhd,
+    /// 无 qk-norm 的 rope + KV 插池（Spark-X2.6；aux = [tokens,hq,hkv,hd,half]）
+    RopeKvInsertKnhd,
 
     // ---- ln./mlp./load.* ----
     /// fused_add_rmsnorm:residual 原地 += mixed + rmsnorm·w(aux = [rows, n])
@@ -433,11 +437,13 @@ impl SemanticKernel {
             SemanticKernel::PrefillSplitReduce => "attn.prefill_split_reduce",
             SemanticKernel::NaiveDecode => "attn.naive_decode",
             SemanticKernel::GateMul => "attn.gate_mul",
+            SemanticKernel::HeadGateExpand => "attn.head_gate_expand",
             SemanticKernel::NormRope => "attn.norm_rope",
             SemanticKernel::QkvNormRopeInsert => "attn.qkv_norm_rope_insert",
             SemanticKernel::QkvNormRopeInsertFp8kv => "attn.qkv_norm_rope_insert_fp8kv",
             SemanticKernel::QkvNormRopeInsertKnhd => "attn.qkv_norm_rope_insert_knhd",
             SemanticKernel::QkvNormRopeInsertFp8kvKnhd => "attn.qkv_norm_rope_insert_fp8kv_knhd",
+            SemanticKernel::RopeKvInsertKnhd => "attn.rope_kv_insert_knhd",
             SemanticKernel::FusedAddRmsnorm => "ln.fused_add_rmsnorm",
             SemanticKernel::Layernorm => "vis.layernorm",
             SemanticKernel::GeluTanh => "vis.gelu_tanh",

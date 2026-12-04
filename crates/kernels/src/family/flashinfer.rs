@@ -56,13 +56,13 @@ pub const FA2_LSE_BYTES: usize = 8 * 1024 * 1024;
 /// `[T q, T k_fi, T v_fi, T q_cu_seqlens, T indices, T indptr, T last_len,
 ///   T wr(树序依赖边,K0-dual 先于读池;FI 不解引用),
 ///   O out, sz total_rows, sz ctx_total, sz T, sz hq, sz hkv, sz hd,
-///   sz page, sz sm_scale_bits, sz nb]`
-/// = 8 Block + 1 O(输出 = 槽序契约 4 变体,O 槽显式位)+ 8 sz;
+///   sz page, sz sm_scale_bits, sz window_left]`
+/// = 8 Block + 1 O(输出 = 槽序契约 4 变体,O 槽显式位)+ 9 sz;
 /// sm_scale 以 `f32::to_bits` 过线,server 侧 `f32::from_bits` 还原。
 pub const PREFILL_FI_SLOTS: &str =
     "[T q, T kc_fi, T vc, T q_cu, T indices, T indptr, T last_len, T wr, O out, \
      sz total_rows, sz ctx_total, sz T, sz hq, sz hkv, sz hd, sz page, \
-     sz sm_scale_bits, sz nb]";
+     sz sm_scale_bits, sz window_left]";
 
 /// FI plan workspace 尺寸(设备 int;server 句柄懒分配)
 pub const FI_INT_WS_BYTES: usize = 32 * 1024 * 1024;
@@ -104,7 +104,7 @@ pub fn is_foreign(name: &str) -> bool {
 // 由准入面统一拒(原来靠 `Command::FiPlanSync` 的守卫表硬编码一条)。
 
 /// 虚拟算子名(FI plan 表同步;槽序 = `[O out, sz t, sz ctx_total,
-/// sz hq, sz hkv, sz hd, sz page, sz b, sz seq0..seq7]`)
+/// sz hq, sz hkv, sz hd, sz page, sz window_left, sz b, sz seq0..seq7]`)
 pub const PLAN_SYNC_FI: &str = "flashinfer_fi_plan_sync";
 
 /// **构造 plan 表同步的发射消息**(转发面唯一入口;引擎侧不手摩槽序)。
@@ -122,6 +122,7 @@ pub fn plan_sync_msg(
     hkv: usize,
     hd: usize,
     page: usize,
+    window_left: i32,
     seqs: &[(u32, u32)],
 ) -> crate::contract::LaunchMsg {
     use crate::contract::{Arg, Dtype, KernelSource, LaunchMsg};
@@ -134,6 +135,10 @@ pub fn plan_sync_msg(
         Arg::U64(hkv as u64),
         Arg::U64(hd as u64),
         Arg::U64(page as u64),
+        // 滑窗(`-1` = 关;`>= 0` = 可见 token 数 − 1)。plan 侧用它算
+        // `effective_kv_len = min(window_left + cta_tile_q, kv_len)` ⇒
+        // 瓦片数/merge_indptr 随窗口收缩(不进键 = 两种窗口互相覆盖表)。
+        Arg::I32(window_left),
         Arg::U64(seqs.len() as u64),
     ];
     // 定长槽(不随 b 变):拓扑恒常 + 槽数恒定 ⇒ 缺省位为 0,
@@ -297,6 +302,7 @@ extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         page_size: i32,
+        window_left: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -320,6 +326,7 @@ extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         page_size: i32,
+        window_left: i32,
         kv_bytes: i32,
         stream: *mut c_void,
     ) -> i32;
@@ -345,6 +352,7 @@ extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         page_size: i32,
+        window_left: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -383,6 +391,7 @@ extern "C" {
         head_dim: i32,
         page_size: i32,
         total_num_rows: i32,
+        window_left: i32,
         sm_scale: f32,
         // 尾部 CTA 掩码(P-5;null = 不用掩码)。内容 `i < tiles` 由 Rust 侧
         // 按 plan15 算好、**窗外**上传一次(桶级静态;见 server/flashinfer.rs)
@@ -411,6 +420,7 @@ extern "C" {
         head_dim: i32,
         page_size: i32,
         total_num_rows: i32,
+        window_left: i32,
         sm_scale: f32,
         // 尾部 CTA 掩码(P-5;null = 不用掩码)。内容 `i < tiles` 由 Rust 侧
         // 按 plan15 算好、**窗外**上传一次(桶级静态;见 server/flashinfer.rs)
@@ -441,6 +451,7 @@ extern "C" {
         head_dim: i32,
         page_size: i32,
         total_num_rows: i32,
+        window_left: i32,
         sm_scale: f32,
         block_valid_mask: *const c_void,
         stream: *mut c_void,

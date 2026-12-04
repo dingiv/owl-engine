@@ -469,6 +469,12 @@ pub struct FiPlanSpec {
     pub hkv: usize,
     pub hd: usize,
     pub page: usize,
+    /// **滑窗**(−1 = 关;≥ 0 = 可见 token 数 − 1)。
+    ///
+    /// 上游 `scheduler.cuh` 用它把 `effective_kv_len` 夹到
+    /// `min(window_left + cta_tile_q, kv_len)` ⇒ 瓦片数/merge 表随窗口变,
+    /// 因此它同时进 plan 键与 run 参数(两处必须同源)。
+    pub window_left: i32,
     /// 序列数(≥ 1)
     pub b: usize,
     /// 逐序列 `(q 行数, KV 页数)`;下标 `< b` 有效,其余必须为 0
@@ -483,6 +489,7 @@ pub const FI_PLAN_MAX_BATCH: usize = 8;
 impl FiPlanSpec {
     /// 单序列规格(**唯一**的单序列构造口:页数 = `ceil(ctx/page)`,与
     /// 引擎写进 `fi_indptr` 的口径逐字同源)。
+    #[allow(clippy::too_many_arguments)]
     pub fn single(
         t: usize,
         ctx_total: usize,
@@ -490,6 +497,7 @@ impl FiPlanSpec {
         hkv: usize,
         hd: usize,
         page: usize,
+        window_left: i32,
     ) -> Self {
         let mut seqs = [(0u32, 0u32); FI_PLAN_MAX_BATCH];
         seqs[0] = (t as u32, ctx_total.div_ceil(page.max(1)).max(1) as u32);
@@ -500,6 +508,7 @@ impl FiPlanSpec {
             hkv,
             hd,
             page,
+            window_left,
             b: 1,
             seqs,
         }

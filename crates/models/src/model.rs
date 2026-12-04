@@ -32,7 +32,9 @@
 use crate::contract::{Dtype, ModelError};
 use crate::layers::decoder::DecoderLayer;
 use crate::layers::embedding::Embedding;
+use crate::layers::mlp::MlpAct;
 use crate::layers::rmsnorm::RmsNorm;
+use crate::layers::rope::Rope;
 use crate::module::{
     ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, PlanSource, QuantPlan,
 };
@@ -47,6 +49,18 @@ use crate::TensorOps;
 ///
 /// **TP 切分的形状单源**(S4a):[`ModelSpec::sharded`] 是本结构唯一的
 /// 切分入口 —— 层构造照常从本结构取维度 ⇒ **层代码零感知切分**。
+/// **备用 RoPE 事实**（Spark-X2.6 的 sliding 层：全维 256 / θ1e4）。
+///
+/// 主 RoPE 仍由 engine 按 `[model]` / HF 事实构造并注入 `ForwardCtx.rope`；
+/// 本结构让 **Model 自持**第二张表（sliding 层专用），避免把第二条 rope
+/// 的装配责任散到 engine / graph / 每个 ForwardCtx 构造点。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AltRopeSpec {
+    pub max_pos: usize,
+    pub rotary_dim: usize,
+    pub theta: f32,
+}
+
 #[derive(Clone)]
 pub struct ModelSpec {
     pub vocab: usize,
@@ -70,6 +84,21 @@ pub struct ModelSpec {
     /// 层混型表(true = full_attention;dense 全 true;hybrid 按检查点
     /// layer_types 填)
     pub layer_types: Vec<bool>,
+    /// 每层 sliding-attention 窗口（0 = 全注意力；空 = 全 0）。
+    /// 与 `layer_types` 正交：Spark 的 sliding/full 两层都是 full mixer。
+    pub layer_windows: Vec<usize>,
+    /// MLP 门控激活（Spark = GELU-exact；其余 = SiLU）。
+    pub mlp_act: MlpAct,
+    /// **是否有 q/k per-head RMSNorm**（Qwen3.5 = true；Spark-X2.6 = false）。
+    /// false 时 Attention 走纯 RoPE（`owl_rope_*`），绝不拿 identity gamma
+    /// 冒充——RMSNorm 即使 gamma=1 也会除以 RMS，不是恒等。
+    pub qk_norm: bool,
+    /// **per-head 标量输出门**（Spark-X2.6 = true）：q_proj 只出 q，
+    /// 独立的 `g_proj` 出 `[T, hq]`，注意力后按 head 广播 `sigmoid(g)`。
+    /// false = Qwen 的 `q_proj` 内联 per-dim gate（旧行为逐字不变）。
+    pub head_gate: bool,
+    /// 备用 RoPE（sliding 层专用；None = 单表，旧行为逐字不变）。
+    pub alt_rope: Option<AltRopeSpec>,
     /// 分词器声明(家族特有事实:eos 族 + chat 文本格式;机制在
     /// [`crate::tokenizer`] —— 模型用什么分词器是声明,不是函数)
     pub tokenizer: crate::tokenizer::TokenizerSpec,
@@ -124,6 +153,11 @@ impl ModelSpec {
             gdn_heads: (plan.shard_len(nk)?, hk, plan.shard_len(nv)?, hv),
             eps: self.eps,
             layer_types: self.layer_types.clone(),
+            layer_windows: self.layer_windows.clone(),
+            mlp_act: self.mlp_act,
+            qk_norm: self.qk_norm,
+            head_gate: self.head_gate,
+            alt_rope: self.alt_rope,
             tokenizer: self.tokenizer.clone(),
             tied: self.tied,
         })
@@ -140,6 +174,9 @@ pub struct Model {
     pub layers: Vec<DecoderLayer>,
     /// final norm(checkpoint 键 `{base}.norm.weight`)
     pub norm: RmsNorm,
+    /// **sliding 层专用 RoPE**（Spark-X2.6；Model 自持，装载器单独灌表）。
+    /// None = 单表（旧行为逐字不变）。Arc 让 layer_ctx 能给出 'a 引用。
+    alt_rope: Option<std::sync::Arc<Rope>>,
     /// 检查点键名约定(layout 期改写局部键;模型特有约定住 specs)
     keys: Box<dyn KeyConvention + Send + Sync>,
     hidden: usize,
@@ -184,14 +221,39 @@ impl Model {
         let plan: PlanSource<'a> = plan.into();
         let head: PlanSource<'a> = head_plan.into();
         let mut layers = Vec::with_capacity(spec.layer_types.len());
+        let alt_rope = match spec.alt_rope {
+            None => None,
+            Some(r) => Some(std::sync::Arc::new(Rope::new_with_keys(
+                r.max_pos,
+                spec.full_heads.2,
+                r.rotary_dim,
+                r.theta,
+                None,
+                "cos_table_alt",
+                "sin_table_alt",
+            )?)),
+        };
         for (i, &full) in spec.layer_types.iter().enumerate() {
             let src = plan.at_layer(i);
+            let window = spec.layer_windows.get(i).copied().unwrap_or(0);
             layers.push(if full {
                 let (hq, hkv, hd) = spec.full_heads;
-                DecoderLayer::new_full(hq, hkv, hd, spec.hidden, spec.inter, spec.eps, src)
+                DecoderLayer::new_full_act(
+                    hq,
+                    hkv,
+                    hd,
+                    spec.hidden,
+                    spec.inter,
+                    spec.eps,
+                    src,
+                    spec.mlp_act,
+                    spec.qk_norm,
+                    spec.head_gate,
+                    window,
+                )
             } else {
                 let (nk, hk_dim, nv, hv_dim) = spec.gdn_heads;
-                DecoderLayer::new_gdn(
+                DecoderLayer::new_gdn_act(
                     nk,
                     hk_dim,
                     nv,
@@ -200,6 +262,7 @@ impl Model {
                     spec.inter,
                     spec.eps,
                     src,
+                    spec.mlp_act,
                 )
             });
         }
@@ -239,6 +302,7 @@ impl Model {
             layers,
             // 最终 norm 的语义随**源事实**:GGUF 已烘焙 +1 ⇒ ×w(设计 §11.3)
             norm: RmsNorm::new_by_facts("norm", spec.hidden, spec.eps, plan.facts()),
+            alt_rope,
             keys: Box::new(keys),
             hidden: spec.hidden,
             vocab: spec.vocab,
@@ -285,6 +349,7 @@ impl Model {
             pos: ctx.pos,
             kv: ctx.kvs.and_then(|s| s.get(kvi)),
             rope: ctx.rope,
+            rope_alt: self.alt_rope.clone(),
             gdn: ctx.gdns.and_then(|s| s.get(gi)),
             gdn_out: ctx.gdns_out.and_then(|s| s.get(gi)),
             kvs: None,
@@ -513,6 +578,12 @@ impl Model {
     /// lm_head —— logits [1,V] 而非 [T,V](chunk 1024 @248320 词表:
     /// 508MB → 0.5MB,GEMM 2.6 TFLOP → 2.6 GFLOP;prefill 采样只吃
     /// 末行)。中间 chunk 本就免算(last_hidden 直根)。
+    /// **sliding 层 alt rope**（Spark-X2.6；装载器在权重后单独 `eval_load`
+    /// 它的 `tables()` —— 表是 host 计算产物，不在检查点里）。
+    pub fn alt_rope(&self) -> Option<&Rope> {
+        self.alt_rope.as_deref()
+    }
+
     pub fn forward_last(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         let hidden = self.last_hidden(ids, ctx);
         let t = ctx.tokens;
@@ -619,6 +690,11 @@ mod spec_shard_tests {
             gdn_heads: (2, 4, 2, 4),
             eps: 1e-6,
             layer_types: vec![true],
+            layer_windows: vec![],
+            mlp_act: crate::layers::mlp::MlpAct::Silu,
+            qk_norm: true,
+            head_gate: false,
+            alt_rope: None,
             tokenizer: crate::formats::qwen35::qwen3_5_0_8b().tokenizer,
             tied: false,
         };
@@ -789,6 +865,11 @@ mod tests {
             gdn_heads: (NK, HK_DIM, NV, HV_DIM),
             eps: EPS,
             layer_types: layer_pattern(),
+            layer_windows: vec![],
+            mlp_act: crate::layers::mlp::MlpAct::Silu,
+            qk_norm: true,
+            head_gate: false,
+            alt_rope: None,
             tokenizer: crate::tokenizer::TokenizerSpec {
                 eos_tokens: vec!["<|endoftext|>"],
                 chat: crate::tokenizer::ChatFormat {

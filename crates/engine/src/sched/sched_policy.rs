@@ -149,6 +149,26 @@ pub fn reclaim_margin(chunk_pages: usize) -> usize {
     chunk_pages.max(1) + RECLAIM_SAFETY_PAGES
 }
 
+/// **前缀命中面是否需要按池余量裁剪**（纯函数，单源）。
+///
+/// `max_hit = cap - reclaim_margin(chunk)` 是给「命中面之外还要新写一个
+/// 完整 chunk」留的余量。但 turn 起点分配目标 = **整条 prompt**：
+/// 只要 `prompt_pages <= cap`，命中面 + 尾部新写就装得下，不需要裁。
+/// 32k 满池命中（Spark 实测：1009 块命中 / target 1010 / free 1）若仍按
+/// `max_hit` 裁到 984，会额外要 26 个新槽并把启动打爆。
+///
+/// 只有 prompt 本身超过池容量（测试小池 / 超卖档）才需要裁剪；超卖档
+/// 走懒回灌（`lazy_stage`），同样不适用本余量。
+pub fn prefix_hit_needs_cap(
+    lazy_stage: bool,
+    m_raw: usize,
+    max_hit: usize,
+    prompt_pages: usize,
+    cap: usize,
+) -> bool {
+    !lazy_stage && m_raw > max_hit && prompt_pages > cap
+}
+
 /// **懒回灌待回灌项的下标判据**（纯函数;单源）。
 ///
 /// 命中面里只回灌「起点视图要读的那一批」：`sink 块` ++ `recent 窗`。
@@ -918,6 +938,14 @@ mod tests {
         // 安全边必须远小于工作集档 —— 否则又回到"白砍密集区间"的老路
         // (常量关系 ⇒ 编译期判,不进运行期)
         const _: () = assert!(RECLAIM_SAFETY_PAGES <= 16);
+        // 32k 满池命中：target 1010 <= cap 1024 ⇒ 不裁（否则 984 + 26 新槽打爆）。
+        assert!(!prefix_hit_needs_cap(false, 1009, 984, 1010, 1024));
+        // prompt 本身超过池 ⇒ 才裁。
+        assert!(prefix_hit_needs_cap(false, 2000, 984, 3000, 1024));
+        // 懒回灌（超卖）不走这条余量。
+        assert!(!prefix_hit_needs_cap(true, 2000, 984, 3000, 1024));
+        // 命中面本来就没超过余量 ⇒ 不裁。
+        assert!(!prefix_hit_needs_cap(false, 900, 984, 1100, 1024));
     }
 
     /// 懒回灌的待回灌下标判据:必须**两侧都夹**——

@@ -359,6 +359,10 @@ pub struct EngineKnobs {
     pub vram_activation_reserve: u64,
     /// 裸续写输出,绕过 chat 模板(原 OWL_RAW_COMPLETION)
     pub raw_completion: bool,
+    /// **逐步 logits top-K 落盘路径**(`[probes] logit_dump`;空 = 关)。
+    /// 放 knobs 而不是 `StepProbes`:后者是 `Copy` 纯开关盒,String 进去就破
+    /// (`spec_rt.q_dump` 同律)。
+    pub logit_dump: String,
     /// 采样开关(缺省开;OWL_SAMPLER=greedy → false)
     pub sampler_enabled: bool,
     /// 采样参数(temp/topk/topp/rep;缺省 = 反循环服务档)
@@ -443,6 +447,7 @@ impl Default for EngineKnobs {
             vram_budget: 0.97,
             vram_activation_reserve: 714,
             raw_completion: false,
+            logit_dump: String::new(),
             sampler_enabled: true,
             sampler: crate::sampler::SamplerCfg::default(),
             cuda: owl_cuda::DiagOpts::default(),
@@ -550,8 +555,12 @@ impl EngineKnobs {
         if ws_pages < keep {
             return Err(owl_iface::contract::ModelError::Msg(format!(
                 "boot: 每 turn 工作集不自洽 —— workspace_per_req={} tok = {} 页 < 保底                  (sink {} + recent {} + 分层 {} = {} 页);要么调大工作集,要么调小保底",
-                workspace_tokens, ws_pages, knobs.select_sink, knobs.select_recent,
-                knobs.select_stratified, keep
+                workspace_tokens,
+                ws_pages,
+                knobs.select_sink,
+                knobs.select_recent,
+                knobs.select_stratified,
+                keep
             )));
         }
         // `select_blocks` = **总选中数(含保底)** —— 工作集页数就是它;保底是
@@ -624,7 +633,11 @@ impl EngineKnobs {
             self.prefix_cache as u8,
             1, // prefill 末段页对齐（恒开；2026-11-16 键退休）
             DECODE_SNAP_STRIDE,
-            if self.kvmem_virtualization { "ON" } else { "off" },
+            if self.kvmem_virtualization {
+                "ON"
+            } else {
+                "off"
+            },
             self.index_probe as u8,
             self.index_gpu as u8,
             self.coverage_probe as u8,
@@ -817,6 +830,7 @@ impl EngineKnobs {
             vram_budget: cfg.store.vram_budget,
             vram_activation_reserve: cfg.store.vram_activation_reserve,
             raw_completion: cfg.probes.raw_completion,
+            logit_dump: cfg.probes.logit_dump.clone(),
             sampler_enabled: cfg.sampling.mode == owl_shared::config::SamplerMode::Sampling,
             sampler: crate::sampler::SamplerCfg::from_sampling(&cfg.sampling),
             cuda: owl_cuda::DiagOpts::from_config(cfg),
@@ -1605,17 +1619,17 @@ pub(crate) fn into_running<D: DeviceClient>(
             // 否则按扫描序裁会砍掉链根 ⇒ 整链重建不出来)
             let (ra, rb) = &mut b.adopt_disk_boot(kv_entries, snap_entries);
             owl_shared::log_info!(
-                    "store",
-                    "磁盘层:总池 {}MiB(KV 与快照共享)· 目录 {} · 回填内容 KV {}/{} 快照 {}/{} 条 · 隔离 {}+{} 条(内容惰性读回)",
-                    cfg.knobs.disk_pool_size,
-                    disk_root,
-                    ra.adopted,
-                    n_kv,
-                    rb.adopted,
-                    n_snap,
-                    ra.skipped.len(),
-                    rb.skipped.len(),
-                );
+                "store",
+                "磁盘层:总池 {}MiB(KV 与快照共享)· 目录 {} · 回填内容 KV {}/{} 快照 {}/{} 条 · 隔离 {}+{} 条(内容惰性读回)",
+                cfg.knobs.disk_pool_size,
+                disk_root,
+                ra.adopted,
+                n_kv,
+                rb.adopted,
+                n_snap,
+                ra.skipped.len(),
+                rb.skipped.len(),
+            );
             for (p, why) in ra.skipped.iter().chain(rb.skipped.iter()) {
                 owl_shared::log_warn!("store", "磁盘回填隔离 {}:{why}", p.display());
             }
@@ -1808,12 +1822,12 @@ pub(crate) fn into_running<D: DeviceClient>(
                     return Err(ModelError::Msg(format!(
                         "[vision] image_evict_pad = {tok:?} 必须恰 1 token(实测 {} tok:{v:?})",
                         v.len()
-                    )))
+                    )));
                 }
                 Err(e) => {
                     return Err(ModelError::Msg(format!(
                         "[vision] image_evict_pad = {tok:?} 编码失败:{e}"
-                    )))
+                    )));
                 }
             }
         }
@@ -1827,7 +1841,11 @@ pub(crate) fn into_running<D: DeviceClient>(
             } else {
                 "f16"
             },
-            if cfg.knobs.image_evict_pad.is_empty() { "(自动)" } else { cfg.knobs.image_evict_pad.as_str() },
+            if cfg.knobs.image_evict_pad.is_empty() {
+                "(自动)"
+            } else {
+                cfg.knobs.image_evict_pad.as_str()
+            },
             dev.pool.geom.page
         );
     }
@@ -1974,6 +1992,10 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) pending_dflash_tokens: usize,
     /// **草稿 ring 连续覆盖区间**（turn 域；prefill/encode 热路径逐写推进）。
     pub(crate) draft_cover: crate::draft_ring::DraftCover,
+    /// **逐步 logits top-K 落盘**（`[probes] logit_dump`；空 = 关）。
+    /// 放 rank 设各而不是 `StepProbes`：后者是 `Copy` 纯开关盒，String 路径
+    /// 一进去就破 `Copy`（同 `spec_rt.q_dump` 先例）。
+    pub(crate) logit_dump: crate::perf::logit_dump::LogitDump,
 }
 
 /// 一条待编码的 DFlash2 tap 根块（只存根 + 重建视图所需的标量）。
@@ -2050,6 +2072,7 @@ pub(crate) async fn launch_fi_plan_sync<D: DeviceClient>(
         spec.hkv,
         spec.hd,
         spec.page,
+        spec.window_left,
         spec.seq_slice(),
     );
     let got = face.launch(msg).await?;
@@ -2282,7 +2305,7 @@ fn boot_pool_floor(
             page_bytes / 1024,
             floor_desc,
             cfg.knobs.ram_pool_size,
-                );
+        );
         // ℹ️ **超池上下文 = 稀疏读；机制已修，只剩覆盖率**(2026-10-28 定谳)。
         //
         // 旧结论（"可用上下文 = 池容量、64k 起 out=1"）的根因是 **FI 的
@@ -2406,7 +2429,8 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
         rm.spec.hidden,
         rm.spec.inter,
         rm.spec.vocab,
-        tp.map(|t| format!("{}/{}", t.plan.rank(), t.plan.world())).unwrap_or_else(|| "1/1".into())
+        tp.map(|t| format!("{}/{}", t.plan.rank(), t.plan.world()))
+            .unwrap_or_else(|| "1/1".into())
     );
 
     // 解释器执行环境(EnvProvider;E1.5 抽象):旋钮携带(入口经
@@ -2433,7 +2457,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
         Err(e) => {
             return Err(ModelError::Msg(format!(
                 "boot 代际感知失败(GPU 面已就绪但 device_arch 不可用): {e}"
-            )))
+            )));
         }
     }
     // 设备 SM 数(与代际同律:引擎 = 环境事实来源,选核层零探测)。
@@ -2444,7 +2468,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
         Err(e) => {
             return Err(ModelError::Msg(format!(
                 "boot SM 数感知失败(GPU 面已就绪但 sm_count 不可用): {e}"
-            )))
+            )));
         }
     }
     // 模型几何事实合入(2026-10-13 P4:算子准入的几何门对账面)——
@@ -2782,6 +2806,38 @@ fn boot_pool_plan(
     plan
 }
 
+/// **前缀缓存 × 快照面告警分流**（模型事实已知后）。
+///
+/// - 有 GDN/线性注意力：边界快照是恢复点，`snap_device_slots=0` ⇒ 命中率 0；
+/// - 纯 attention（`nk=nv=0`）：页边界自洽，`reuse_face` 不需要快照，
+///   `cached_tokens` 仍可正常命中（Spark-X2.6 实测 800/823）。
+fn warn_prefix_cache_snapshot_gap(cfg: &EngineConfig, state_free: bool, has_swa: bool) {
+    if !cfg.knobs.prefix_cache || cfg.knobs.snap_device_slots != 0 {
+        return;
+    }
+    if state_free {
+        if has_swa {
+            owl_shared::log_warn!(
+                "boot",
+                "prefix_cache=true + sliding layers:命中时按窗口回灌最近 512 tok；\
+                 选择层视图档跳过回灌(P3 限制)，该档勿把分支复用当完整 SWA 前缀语义"
+            );
+        }
+        owl_shared::log_info!(
+            "boot",
+            "prefix_cache=true + snap_device_slots=0:纯 attention 模型无 GDN 状态 ⇒ \
+             KV 前缀复用不需要边界快照（state-free）"
+        );
+    } else {
+        owl_shared::log_warn!(
+            "boot",
+            "prefix_cache=true 但 snap_device_slots=0:混合/GDN 模型的边界快照不存在 \
+             ⇒ reuse_face 会被裁到 0 ⇒ cached_tokens 结构性恒 0。\
+             要前缀复用请设 snap_device_slots>=1(agent 10K 建议 4 + ram_pool_size>0)"
+        );
+    }
+}
+
 /// **KVMem 前置校验**(S6a):虚拟化三件套的自洽门(响亮拒,不静默降级)。
 pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
     if cfg.knobs.snap_session_cap == 0 {
@@ -2853,24 +2909,10 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
             cfg.knobs.snap_tail_keep, cfg.knobs.snap_device_slots
         )));
     }
-    // **前缀复用的快照面自洽门(2026-10-24)**:
-    // `reuse_face` 的可复用边界必须有一张 GDN 快照;混合模型(Qwen3.8 的
-    // GDN 层)不能从 KV 反推这个递推态。因此 `prefix_cache=true` 却让
-    // `snap_device_slots=0` 不是"省显存",而是**结构性命中率 0**(实测 10K 多轮
-    // `cached_tokens=0`,而同 prompt 在 snap_device_slots=4 下 99.7%)。
-    // 不硬拒:纯 attention 档没有 GDN 快照消费方,仍可合法复用 KV;
-    // 但必须响亮告警,不能再静默白跑。
-    if cfg.knobs.prefix_cache && cfg.knobs.snap_device_slots == 0 {
-        owl_shared::log_warn!(
-            "boot",
-            "prefix_cache=true 但 snap_device_slots=0:混合/GDN 模型的边界快照不存在 \
-             ⇒ reuse_face 会被裁到 0 ⇒ cached_tokens 结构性恒 0。\
-             要前缀复用请设 snap_device_slots>=1(agent 10K 建议 4 + ram_pool_size>0)"
-        );
-    } else if cfg.knobs.prefix_cache
-        && cfg.knobs.snap_device_slots == 1
-        && cfg.knobs.ram_pool_size == 0
-    {
+    // **前缀复用的快照面**：有 GDN 的模型需要边界快照，纯 attention 不需要。
+    // 模型事实在 `boot_env_and_spec` 之后才可知，故本门只留 snap=1 告警；
+    // snap=0 的分流见 `warn_prefix_cache_snapshot_gap`（boot_rank 内调用）。
+    if cfg.knobs.prefix_cache && cfg.knobs.snap_device_slots == 1 && cfg.knobs.ram_pool_size == 0 {
         owl_shared::log_warn!(
             "boot",
             "snap_device_slots=1 且 ram_pool_size=0:生成段 Transient 快照会顶掉唯一的 \
@@ -3026,6 +3068,21 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // ⇒ 走 legacy v1 臂 ⇒ attention.rs 的退役 panic)。所需修法:
     // 让分页策略/scratch 与执行域 dtype 解耦(单独一刀),不在 mock 刀里扫。
     let (dims, env, fi_quant, spec) = boot_env_and_spec(&mut face, cfg, &rm, tp.as_ref()).await?;
+    let has_swa = rm.spec.layer_windows.iter().any(|w| *w > 0);
+    warn_prefix_cache_snapshot_gap(cfg, dims.nk == 0 && dims.nv == 0, has_swa);
+    // **Spark/SWA × KVMem 暂不支持（2026-12-03 用户裁决）**：
+    // KVMem 是显存压力档的运行时驻留策略；Spark-X2.6 是端侧小模型，
+    // SWA 层是固定环、不参与 host swap/选择。更硬的原因：当前 KVMem 的
+    // swap/选择仍按“全链物理块 × 每层页片”工作，没有按 `KvPoolKind`
+    // 分流；在 SWA 层上会越界/错页。禁止静默开启，直接拒启。
+    if has_swa && (cfg.knobs.select_decode || cfg.knobs.select_partial) {
+        return Err(owl_iface::contract::ModelError::Msg(
+            "[kvmem] Spark/SWA 模型暂不支持 KVMem：sliding 层是固定环，\
+             当前 KVMem 尚未按 Full/SWA 池分流（select_decode/select_partial 均须关闭）。\
+             端侧 Spark 不需要 KVMem；请把两开关设为 false"
+                .into(),
+        ));
+    }
     // 族装配参数必须在 env 感知之后、任何 plan/图捕获之前下发：
     // `fp8_native` 的唯一真值 = 运行期 `env.hw`（不是编译 feature）。
     let boot_arch = match env.hw {
@@ -3084,7 +3141,15 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // 可见但无用)。作用域 RAII:块分配途中任何早退都会还原上下文。
     let pool = {
         let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
-        StatePool::alloc(&mut face, dims, &rm.spec.layer_types, &plan).await?
+        StatePool::alloc(
+            &mut face,
+            dims,
+            &rm.spec.layer_types,
+            &rm.spec.layer_windows,
+            &plan,
+            cfg.prefill_chunk,
+        )
+        .await?
     };
     phase.mark(&mut face, "pool(KV/GDN 状态)").await;
 
@@ -3104,17 +3169,62 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         let sink_eff = spec.mtp_window.sink.div_ceil(page) * page;
         let window_eff = spec.mtp_window.window.div_ceil(page) * page;
         owl_shared::log_info!(
-                "boot",
-                "MTP window: window={} sink={} min_ctx={} page={} => sink_pages={} window_pages={} (effective sink={} window={})",
-                spec.mtp_window.window,
-                spec.mtp_window.sink,
-                spec.mtp_window.min_ctx,
-                page,
-                sink_eff / page,
-                window_eff / page,
-                sink_eff,
-                window_eff
-            );
+            "boot",
+            "MTP window: window={} sink={} min_ctx={} page={} => sink_pages={} window_pages={} (effective sink={} window={})",
+            spec.mtp_window.window,
+            spec.mtp_window.sink,
+            spec.mtp_window.min_ctx,
+            page,
+            sink_eff / page,
+            window_eff / page,
+            sink_eff,
+            window_eff
+        );
+    }
+
+    // **臂 = 单源 + 响亮拒**(2026-12-03):profile 显式请求的 decode/verify 臂
+    // 若池面不支持,运行期会**静默回落 v2**,而 boot 摘要打印的是**请求值**
+    // ⇒ “换臂 A/B” 实际测的是同一个核(本仓已踩:`decode=xqa` 连打两次、
+    // top-8 逐值相同)。缺其一 = 拒启;理由由**池**给出(几何契约单源,不重算)。
+    {
+        use owl_shared::config::{DecodeArm, VerifyArm};
+        let attn = &cfg.knobs.env.attn;
+        let mut miss: Vec<String> = Vec::new();
+        if (matches!(attn.decode_arm, DecodeArm::Xqa) || matches!(attn.verify_arm, VerifyArm::Xqa))
+            && !pool.xqa_face()
+        {
+            miss.push(format!(
+                "XQA 面不可用({})",
+                pool.xqa_decline().unwrap_or("未构建")
+            ));
+        }
+        if (matches!(attn.decode_arm, DecodeArm::Fi) || matches!(attn.verify_arm, VerifyArm::Fi)) {
+            // **f16 池也支持**(2026-12-03 M2):FI 的 f16 臂走 `plan2`(kv_bytes=2)
+            // + `plan2` 的图档瓦形状恒定已由 `fi_window_probe`(FI_CUDA_GRAPH=1)
+            // 实测;int8 仍走自有核,不进 FI。
+            if !matches!(
+                env.kv.quant,
+                owl_models::env::KvQuant::None | owl_models::env::KvQuant::Fp8E4M3
+            ) {
+                miss.push(format!(
+                    "FI 臂只支持 f16 / fp8-e4m3 池(当前 kv.quant = {:?})",
+                    env.kv.quant
+                ));
+            }
+            if !pool.fi_face() {
+                miss.push("FI 表件面未构建(需 paged + fi_quant)".to_string());
+            }
+        }
+        if !miss.is_empty() {
+            return Err(owl_iface::contract::ModelError::Msg(format!(
+                "[kernel] 请求的注意力臂无法成立:{} —— 若不拒,运行期会**静默回落 v2** \
+                 而 boot 摘要仍打印请求值(= A/B 假绿)。处置:把 \
+                 `[kernel] decode_arm/verify_arm` 改成 \"v2\",或把池/几何改成该臂\
+                 支持的样子(XQA = fp8 池 + hd256 + page32 + GQA 组 6;FI = fp8 池 + \
+                 `fi_plan = \"baked\"` + 图档)。",
+                miss.join(" / ")
+            )));
+        }
     }
 
     // **锁①:虚拟化档的池容量硬校验**(2026-10-19;响亮拒,不静默落空槽)。
@@ -3244,6 +3354,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         pending_dflash: Vec::new(),
         pending_dflash_tokens: 0,
         draft_cover: crate::draft_ring::DraftCover::default(),
+        logit_dump: crate::perf::logit_dump::LogitDump::from_cfg(&cfg.knobs.logit_dump),
         pool,
         graphs,
     })

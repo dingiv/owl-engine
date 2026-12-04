@@ -127,6 +127,7 @@ fn fi_msg(
             Arg::U64(HD as u64),
             Arg::U64(PAGE as u64),
             Arg::U64(((1.0f32 / hd.sqrt()).to_bits()) as u64),
+            Arg::I32(-1), // window_left(−1 = 关;探针族显式,勿缺槽)
         ],
         grid: (0, 0, 0),
         block: (0, 0, 0),
@@ -302,7 +303,7 @@ fn fi_batch_run_matches_serial() {
     let dummy = res.zeros(2);
     let dummy_id = dummy.id;
     let sync_msg = owl_kernels::family::flashinfer::plan_sync_msg(
-        dummy, rows_total, ctx_max, H, HKV, HD, PAGE, &seqs,
+        dummy, rows_total, ctx_max, H, HKV, HD, PAGE, -1, &seqs,
     );
     let got = reg
         .execute(&sync_msg, &mut res, &mut exec)
