@@ -50,6 +50,36 @@ fn prefill_tail_merge_for(chunk_cfg: usize) -> usize {
 
 type Result<T> = std::result::Result<T, ModelError>;
 
+/// **把会话的整链身份映射成 carrier 槽表**（image leave-gap 专用）。
+///
+/// `block_hashes` 是历史身份快照，块可能已被淘汰 / 重启丢账：
+/// - 缺块（`Unknown`）= **cache miss**，返回 `None` 让调用方回退普通前缀
+///   复用或 fresh 重算 —— 绝不把“缓存没命中”升级成 turn 失败；
+/// - `Host` / `Disk` 都是可回灌载体（`store_load` 先盘→宿主再上设备），
+///   槽位留 `None`，由 `pending_loads` 在 begin 统一召回。
+fn full_chain_slots(
+    session: u64,
+    hashes: &[owl_store::ChainHash],
+    mut carrier: impl FnMut(owl_store::ChainHash) -> owl_store::StoreResult<owl_store::Carrier>,
+) -> Result<Option<Vec<Option<u32>>>> {
+    let mut slots: Vec<Option<u32>> = Vec::with_capacity(hashes.len());
+    for (i, h) in hashes.iter().enumerate() {
+        match carrier(*h) {
+            Ok(owl_store::Carrier::Device(slot)) => slots.push(Some(slot)),
+            Ok(owl_store::Carrier::Host) | Ok(owl_store::Carrier::Disk) => slots.push(None),
+            Err(owl_store::StoreError::Unknown(_)) => {
+                owl_shared::log_warn!(
+                    "img-evict",
+                    "full-chain 缺块:session={session:#x} block={i} hash={h:?} ⇒ None（回退前缀复用/重算）"
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(slots))
+}
+
 /// **合批候选**（本拍可批的一路）。
 ///
 /// - `idx` = `turns.active` 下标（`spec_row_of` 的入参）；
@@ -1361,27 +1391,15 @@ impl<D: DeviceClient> Engine<D> {
             );
             return Ok(None);
         }
-        let mut slots: Vec<Option<u32>> = Vec::with_capacity(old_blocks);
-        for (i, h) in s.block_hashes.iter().take(old_blocks).enumerate() {
-            match self.memory.bank.carrier_of(*h)? {
-                owl_store::Carrier::Device(slot) => slots.push(Some(slot)),
-                owl_store::Carrier::Host => slots.push(None),
-                _ => {
-                    owl_shared::log_warn!(
-                        "img-evict",
-                        "full-chain carrier 不可用:session={:#x} block={} hash={:?} ⇒ None",
-                        session,
-                        i,
-                        h
-                    );
-                    return Ok(None);
-                }
-            }
-        }
+        let hashes = &s.block_hashes[..old_blocks];
+        let Some(slots) = full_chain_slots(session, hashes, |h| self.memory.bank.carrier_of(h))?
+        else {
+            return Ok(None);
+        };
         Ok(Some(owl_store::ChainHit {
             matched_blocks: old_blocks,
             slots,
-            hashes: s.block_hashes[..old_blocks].to_vec(),
+            hashes: hashes.to_vec(),
         }))
     }
 
@@ -4017,5 +4035,31 @@ mod prefill_tail_merge_tests {
         // 尾首:pos=0 且 fed_new 已过第一页 ⇒ 拍
         assert_eq!(decode_boundary_in(0, 33, page, 1), Some(32));
         assert_eq!(decode_boundary_in(0, 31, page, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod full_chain_slots_tests {
+    use super::*;
+
+    /// 缺块 = cache miss，不能把 `Unknown` 上抛成 turn 失败。
+    #[test]
+    fn missing_block_is_cache_miss() {
+        let missing = owl_store::ChainHash::new(0xDEAD_BEEF_DEAD_BEEF);
+        let got = full_chain_slots(0, &[missing], |_| {
+            Err(owl_store::StoreError::Unknown("missing".into()))
+        })
+        .expect("缺块不是 Engine 错误");
+        assert!(got.is_none(), "缺块时整链 hit 必须不可用");
+    }
+
+    /// Host/Disk 是可回灌载体，必须映射成占位槽而不是“不可用”。
+    #[test]
+    fn host_and_disk_are_pending_slots() {
+        let h = owl_store::ChainHash::new(7);
+        for carrier in [owl_store::Carrier::Host, owl_store::Carrier::Disk] {
+            let got = full_chain_slots(0, &[h], |_| Ok(carrier)).expect("载体查询");
+            assert_eq!(got, Some(vec![None]), "carrier={carrier:?}");
+        }
     }
 }

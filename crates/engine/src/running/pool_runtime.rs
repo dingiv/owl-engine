@@ -124,7 +124,12 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             if !protect.snaps.contains(&key) {
                 protect.snaps.push(key);
             }
+            // 同律：快照被点名保住时，边界 KV 也必须进保护面 ——
+            // 否则快照还在、边界块被 Drop ⇒ 恢复点不可用。
+            protect.chains.push(key.boundary());
         }
+        protect.chains.sort_unstable();
+        protect.chains.dedup();
         let mut verdict = self.memory.bank.plan_need(need, &protect)?;
         // **快照空间不足 ⇒ 成对淘汰冷会话**（KV + GDN 一起），而不是只逐
         // 快照、留下不可复用的 KV。每次淘汰后重 plan；最多试 4 个会话。
