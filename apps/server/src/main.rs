@@ -24,7 +24,7 @@
 //! cargo run -p server --release          # 或 OWL_DEVICE=3 cargo run -p server
 //! curl 127.0.0.1:8135/health
 //! curl 127.0.0.1:8135/v1/chat/completions -H 'content-type: application/json' \
-//!   -d '{"messages":[{"role":"user","content":"你好"}],"max_tokens":24,"stream":true,"session":"demo"}'
+//!   -d '{"messages":[{"role":"user","content":"你好"}],"max_tokens":24,"stream":true}'
 //! ```
 //!
 //! 架子边界(挂账):chat 模板 naive 渲染(openai.rs)、引擎就绪前的 503

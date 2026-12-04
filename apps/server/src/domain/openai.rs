@@ -34,9 +34,6 @@ pub struct ChatRequest {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub stream: bool,
-    /// 扩展字段:会话键(服务端哈希为 u64 会话 id)
-    #[serde(default)]
-    pub session: Option<String>,
     /// 流式 usage 开关(OpenAI 约定 `stream_options.include_usage`)
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -539,17 +536,6 @@ pub(crate) const SSE_KEEPALIVE_MS: u64 = 1000;
 /// `reasoning_effort` 的关思考词（与快照模板同口径；大小写不敏感）。
 fn reasoning_off(e: &str) -> bool {
     e.eq_ignore_ascii_case("none") || e.eq_ignore_ascii_case("off")
-}
-
-/// OpenAI 协议会话键 → 引擎 u64 会话 id(进程内哈希;同键同 id)
-///
-/// **只做哈希,不做缺省**：请求不带键 ⇒ `None`,引擎按 **prompt 内容身份**
-/// 认会话（2026-11-16 原始算法 §32；旧 `implicit_session` 已删）。
-pub fn session_id(key: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut h);
-    h.finish()
 }
 
 // ============================================================================

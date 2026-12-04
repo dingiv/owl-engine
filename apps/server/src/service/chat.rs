@@ -205,11 +205,10 @@ pub(crate) async fn chat(
     );
     // ── 会话身份 ──
     //
-    // 会话 id 只有两个消费者：前缀复用（同会话增量）与断流取消点名。
-    // **会话串行已下沉引擎**（2026-11-16 P4）：同会话第二个 turn 由引擎排队，
-    // 在会话空闲前不会起跑（`startable_queue_idx`）—— 服务面不再有闸，
-    // 也不再需要"闸之后才取 permit"的次序纪律（合并批档 SSE 语义不变）。
-    let session = req.session.as_deref().map(session_id);
+    // OpenAI Chat Completions 是无状态协议：不要求客户端传 session/branch。
+    // 引擎按 prompt 内容自己做前缀匹配与 GDN 边界召回；服务面只保留引擎
+    // 返回的内部 session 用于断流取消（见 Accepted 帧）。
+    let mut session: Option<u64> = None;
     // **并发位（N7）**：在渲染/图像预处理**之前**取。`reject` 档满员 = 立即 429，
     // 不白做 100k prompt 渲染/视觉预处理；`queue:<ms>` 档最多等预算再 429。
     let _permit = match acquire_turn_slot(gate, agent.queue_wait_ms).await {
@@ -326,12 +325,13 @@ pub(crate) async fn chat(
     let mut clamped_max_new: Option<usize> = None;
     let turn = match sink_rx.recv().await {
         Some(StreamEvent::Accepted {
-            session,
+            session: accepted_session,
             turn,
             prompt_tokens,
             cached_tokens,
             max_new,
         }) => {
+            session = Some(accepted_session);
             usage.prompt = prompt_tokens;
             usage.cached = cached_tokens;
             // 预算被准入夹紧 ⇒ 如实留痕（客户端会看到 finish_reason=length）
@@ -339,13 +339,13 @@ pub(crate) async fn chat(
                 clamped_max_new = Some(max_new);
                 owl_shared::log_warn!(
                     "chat",
-                    "生成预算被夹紧:请求 {} → 实际 {max_new}(session {session:#x} turn {turn})",
+                    "生成预算被夹紧:请求 {} → 实际 {max_new}(session {accepted_session:#x} turn {turn})",
                     req.max_new(agent).0
                 );
             }
             owl_shared::log_info!(
                 "chat",
-                "受理 session {session:#x} turn {turn}(stream={};tools={};images={image_count}/tokens={image_tokens}/evict={evict_images};think={};prompt={prompt_tokens};cached={cached_tokens};max_new={max_new};handler={}ms; parse={:?} render={:?} images={:?}(pre={:?} expand={:?}) submit={:?})",
+                "受理 session {accepted_session:#x} turn {turn}(stream={};tools={};images={image_count}/tokens={image_tokens}/evict={evict_images};think={};prompt={prompt_tokens};cached={cached_tokens};max_new={max_new};handler={}ms; parse={:?} render={:?} images={:?}(pre={:?} expand={:?}) submit={:?})",
                 mode == ReplyMode::Stream,
                 req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
                 thinking,
@@ -357,7 +357,7 @@ pub(crate) async fn chat(
                 d_expand,
                 d_submit,
             );
-            Some((session, turn))
+            Some((accepted_session, turn))
         }
         Some(StreamEvent::Rejected { err }) => {
             led.fail(format!("提交被拒:{err}"));

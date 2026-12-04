@@ -24,11 +24,13 @@
 > 不在关键路径做宿主大块下沉；指标 `store.snap.prefill_drop`。decode / 宽松
 > prefill 仍走正常 host/disk 票。
 >
-> **2026-11-25 宿主热块优先**：新增 `[store.gdn] snap_host_prewarm`，boot/idle
-> 把宿主快照落脚块预落页。紧 prefill 槽满时只要 free list 有热块，就走
-> host/disk 下沉（`store.snap.prefill_offload`，实测 ~33ms），不再丢缓存；
-> 只有热块耗尽才回退 `prefill_drop`。详见
-> `2026-11-25-ttft-host-prewarm.md`。
+> **2026-11-25 宿主热块优先**（**参数已于 2026-12-03 撤除**）：曾用
+> `[store.gdn] snap_host_prewarm` 在 boot/idle 预落页宿主快照落脚块。
+> 撤除原因：它从共享宿主池里常驻扣走 `n × 152 MiB`（8 档 = 1.2 GiB），
+> 而真正导致"宿主永远满"的是**计划面不认空转缓冲**——该口径已在
+> `Rel::host_spare_bytes` 统一（预算余量 + 两腿空转）。现在快照下沉按需
+> 分配宿主大块，首轮付一次落页成本，之后缓冲留在空转表里自然复用。
+> 历史卷：`2026-11-25-ttft-host-prewarm.md`（作废，留档）。
 >
 > **2026-11-25 硬预算修复**：`VramGuard` 的可用量改为
 > `(驱动 free - reserve) + 池内 free`。单请求在飞时，池里已 free 的页

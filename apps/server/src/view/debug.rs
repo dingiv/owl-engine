@@ -609,6 +609,10 @@ pub fn vram_json(snap: &owl_engine::DiagSnapshot) -> Value {
             "cache_bytes": r.cache_bytes,
             "host_resident_bytes": r.host_resident_bytes,
             "host_free_bytes": r.host_free_bytes,
+            // **宿主共享账判据**（2026-12-03）：budget_used 应 ≈ resident + free；
+            // 差额 = 未归还的预留/在飞借台（>0 且持续增长 = 账目漏记）。
+            "host_budget_used_bytes": r.host_budget_used_bytes,
+            "host_budget_total_bytes": r.host_budget_total_bytes,
             "policy": r.policy,
         },
         // **合批事实**(B5.1):上限 / 已走批步数 / 批图在场。
