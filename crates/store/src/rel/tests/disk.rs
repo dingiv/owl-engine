@@ -36,19 +36,25 @@ fn plan_need_spills_host_kv_to_disk_when_host_full() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.leg.host_free_slots(), 0, "宿主体量 1 块 ⇒ 满");
+    assert_eq!(
+        r.leg.host_free_slots().expect("空闲读数"),
+        0,
+        "宿主体量 1 块 ⇒ 满"
+    );
     assert_eq!(r.leg.kv_stats().host_blocks, 1, "B 仍在设备(宿主只有 A)");
 
-    let v = r.plan_need(
-        Need {
-            slots: 1,
-            snap_bytes: 0,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 1,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(v.deny.is_none(), "腾过宿主 ⇒ 本轮不 deny:{:?}", v.deny);
     let disk_tickets = v
         .out
@@ -105,9 +111,11 @@ fn host_pressure_skips_gpu_to_host_and_emits_disk_only() {
             crate::host::HostBlock::from_bytes(vec![9u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.leg.host_free_slots(), 0);
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0);
 
-    let v = r.plan_need(Need::host(1, 0), &Protected::default());
+    let v = r
+        .plan_need(Need::host(1, 0), &Protected::default())
+        .expect("计划");
     assert!(v.deny.is_none(), "宿主有盘位 ⇒ 不拒:{:?}", v.deny);
     assert!(
         v.out.iter().all(|o| o.sink() != Sink::Host),
@@ -145,7 +153,11 @@ fn host_free_slots_is_counted_in_chain_slots_under_tp() {
     )
     .expect("装配 world=2");
     assert_eq!(r.leg.host_slot_bytes(), 2 * BLOCK_BYTES);
-    assert_eq!(r.leg.host_free_slots(), 4, "预算 8MB / 链块 2MB");
+    assert_eq!(
+        r.leg.host_free_slots().expect("空闲读数"),
+        4,
+        "预算 8MB / 链块 2MB"
+    );
     let t = toks(32);
     let mut table = Vec::new();
     r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
@@ -155,7 +167,11 @@ fn host_free_slots_is_counted_in_chain_slots_under_tp() {
     r.leg
         .put_host(a, crate::host::HostBlock::zeroed(2 * BLOCK_BYTES))
         .expect("入宿主");
-    assert_eq!(r.leg.host_free_slots(), 3, "一块 = 两个平面，不是两格");
+    assert_eq!(
+        r.leg.host_free_slots().expect("空闲读数"),
+        3,
+        "一块 = 两个平面，不是两格"
+    );
 }
 
 /// **盘块 = 宿主槽（world × 单页）**：TP 档也能接盘；溢写计划字节必须等于
@@ -186,7 +202,15 @@ fn disk_block_is_the_host_slot_under_tp() {
         .expect("盘")
         .commit_spill(&p)
         .expect("落账");
-    assert_eq!(r.disk.kv.as_ref().expect("盘").free_slots(), 3);
+    assert_eq!(
+        r.disk
+            .kv
+            .as_ref()
+            .expect("盘")
+            .free_slots()
+            .expect("盘空闲"),
+        3
+    );
 }
 
 /// **磁盘回填落宿主的兜底**：宿主满 ⇒ 先逐最冷（否则 onload 整单 `Exhausted`）。
@@ -219,7 +243,7 @@ fn host_fill_relieves_cold_copy_when_full() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.leg.host_free_slots(), 0, "宿主已满");
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0, "宿主已满");
     r.host_fill(
         b,
         crate::host::HostBlock::from_bytes(vec![9u8; BLOCK_BYTES]),
@@ -260,18 +284,20 @@ fn plan_need_prunes_cold_host_chain_to_make_room_for_device_chain() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.leg.host_free_slots(), 0, "宿主已满");
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0, "宿主已满");
 
-    let v = r.plan_need(
-        Need {
-            slots: 1,
-            snap_bytes: 0,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 1,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(v.deny.is_none(), "腾过宿主 ⇒ 本轮不 deny:{:?}", v.deny);
     let drop_at = v
         .out
@@ -320,16 +346,18 @@ fn plan_need_spills_host_snapshot_to_disk_but_not_transient() {
         .state
         .register_snap(k_tr, BLOCK_BYTES, Tier::Host, SnapDurability::Transient);
 
-    let v = r.plan_need(
-        Need {
-            slots: 0,
-            snap_bytes: 2 * BLOCK_BYTES,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: 2 * BLOCK_BYTES,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(v.deny.is_none(), "{:?}", v.deny);
     assert!(
         v.out
@@ -387,7 +415,9 @@ fn host_pressure_keeps_kv_and_snapshot_goals_independent() {
         .state
         .register_snap(snap, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
 
-    let v = r.plan_need(Need::host(1, 1), &Protected::default());
+    let v = r
+        .plan_need(Need::host(1, 1), &Protected::default())
+        .expect("计划");
     assert!(v.deny.is_none(), "两腿都有盘位 ⇒ 不拒:{:?}", v.deny);
     assert_eq!(
         v.out
@@ -495,7 +525,7 @@ fn adopt_disk_chains_rebuilds_tree_from_index() {
     let leg = r.leg_stats();
     assert_eq!(leg.disk_blocks, 3, "盘上链应计入 disk_blocks");
     assert_eq!(leg.host_blocks, 0, "盘上-only 不得计入 host_blocks");
-    let stats = r.report();
+    let stats = r.report().expect("报告");
     assert_eq!(stats.kv.disk_blocks, 3, "报告面应拆出盘块");
     assert_eq!(stats.kv.host_blocks, 0, "报告面盘上-only 不得算 Host");
     assert!(
@@ -783,14 +813,14 @@ fn abort_snap_onload_keeps_disk_tier_when_disk_copy_exists() {
     }
     let plan = r.snap_disk_plan_spill(with_disk).expect("盘层计划");
     r.snap_disk_commit_spill(&plan).expect("盘层落账");
-    r.abort_snap_onload(with_disk);
+    r.abort_snap_onload(with_disk).expect("回滚");
     assert_eq!(
         r.snapshot.state.locate(with_disk),
         Some(Tier::Disk),
         "盘副本仍在 ⇒ 层账必须回 Disk"
     );
     assert!(r.snap_disk_contains(with_disk), "盘副本不能被丢");
-    r.abort_snap_onload(no_disk);
+    r.abort_snap_onload(no_disk).expect("回滚");
     assert!(
         r.snapshot.state.locate(no_disk).is_none(),
         "无盘副本 ⇒ 内容确实丢了，条目要删"
@@ -830,7 +860,7 @@ fn host_stage_reserve_protects_whole_batch() {
             .put_host(k, crate::host::HostBlock::from_bytes(vec![v; BLOCK_BYTES]))
             .expect("入宿主");
     }
-    assert_eq!(r.leg.host_free_slots(), 0);
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0);
 
     let free = r
         .host_stage_reserve(2, &[h[2], h[3]])
@@ -844,7 +874,7 @@ fn host_stage_reserve_protects_whole_batch() {
             .expect("批量落地");
     }
     assert!(r.leg.host_contains(h[2]) && r.leg.host_contains(h[3]));
-    assert_eq!(r.leg.host_free_slots(), 0);
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0);
 }
 
 /// **预占不足 = 读盘前响亮拒**：保护集覆盖全部宿主内容时不得半落地。
@@ -921,13 +951,15 @@ fn plan_need_host_prune_respects_protected_pending_chain() {
             .put_host(k, crate::host::HostBlock::from_bytes(vec![v; BLOCK_BYTES]))
             .expect("入宿主");
     }
-    assert_eq!(r.leg.host_free_slots(), 0);
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0);
 
     let protect = Protected {
         chains: vec![h[1]],
         snaps: Vec::new(),
     };
-    let v = r.plan_need(Need::kv(1, NeedWhy::Pressure), &protect);
+    let v = r
+        .plan_need(Need::kv(1, NeedWhy::Pressure), &protect)
+        .expect("计划");
     assert!(v.deny.is_none(), "应能靠批外冷面腾位:{:?}", v.deny);
     assert!(
         v.out.iter().any(|o| matches!(
@@ -952,4 +984,409 @@ fn plan_need_host_prune_respects_protected_pending_chain() {
         "不得逐保护面 P:{v:?}"
     );
     assert!(r.leg.host_contains(h[1]), "P 必须仍在宿主");
+}
+
+/// **迁出 victim 时不得把请求自己的 host 前缀 drop 掉**（2026-12-03）。
+///
+/// 场景：A 在设备、B 在宿主，宿主只剩/只放了 B。旧 fallback 为给 A
+/// 腾宿主会 `relieve_host_slots` 把 B drop，随后 B 的请求只能 cold 重算。
+/// 带保护面的下沉计划必须在“只有保护面”时响亮 Exhausted，保留 B。
+#[test]
+fn offload_scoped_does_not_drop_pending_host_prefix() {
+    let mut i = inputs();
+    i.host_bytes = BLOCK_BYTES;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = BLOCK_BYTES;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+
+    let ta = toks(32);
+    let tb: Vec<u32> = (100..132).collect();
+    for t in [&ta, &tb] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
+        r.register_chain(t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+    let a = r.leg.tail_hash(&ta, 1).expect("A");
+    let b = r.leg.tail_hash(&tb, 1).expect("B");
+    r.leg
+        .put_host(
+            b,
+            crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
+        )
+        .expect("B 入宿主");
+    assert_eq!(r.leg.host_free_slots().expect("空闲"), 0, "宿主只有 B");
+
+    let err = match r.plan_kv_offload_blocks_scoped(&[a], &[b]) {
+        Ok(_) => panic!("保护面 B 仍在宿主时必须响亮失败，不能 drop B"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, StoreError::Exhausted(_)), "得 {err:?}");
+    assert!(r.leg.host_contains(b), "请求前缀 B 必须仍在宿主");
+    assert_eq!(
+        r.carrier_of(a),
+        Ok(Carrier::Device(0)),
+        "victim A 不动，交给上层改走尾删/其它 victim"
+    );
+}
+
+/// **disk-only 条目摘树不算「宿主副本缺失」**（2026-12-03 现场 227 次误报）。
+///
+/// `slot = None` 有两种载体：Host 与 Disk。盘上有副本时，删树条目是正常收尾；
+/// 只有**盘上也没有**才是内容失联（账漂），才该响亮计数。
+#[test]
+fn disk_backed_chain_drop_does_not_count_as_host_missing() {
+    let mut i = inputs();
+    i.disk_bytes = 4 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 4 << 20;
+    i.host_bytes = 4 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+    r.attach_disk("/tmp/owl-disk-test-missing").expect("接盘");
+
+    let tokens = toks(32);
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, tokens.len())
+        .expect("块表");
+    r.register_chain_owned_tagged(&tokens, &table, 7, &[])
+        .expect("登记");
+    r.release_table(&mut table).expect("归还");
+    let tail = r.leg.tail_hash(&tokens, 1).expect("尾身份");
+
+    // 设备 → 宿主的两个副本都做成"没有"，只剩盘。
+    let host_copy = crate::host::HostBlock::from_bytes(vec![3u8; BLOCK_BYTES]);
+    r.leg.put_host(tail, host_copy).expect("先落宿主");
+    let plan = r.kv_disk_plan_spill(tail).expect("盘写计划");
+    let hb = r.leg.host_take(tail).expect("取宿主内容");
+    drop(hb);
+    r.kv_disk_commit_spill(&plan).expect("盘记账");
+    assert!(r.leg.is_disk_backed(tail), "树上必须记下盘层副本");
+
+    let before = r.leg.host_drop_missing();
+    r.leg.drop_cached(tail).expect("disk-only 摘树必须成功");
+    assert_eq!(
+        r.leg.host_drop_missing(),
+        before,
+        "盘上有副本 ⇒ 不许记『宿主副本缺失』"
+    );
+
+    // 对照：没有盘副本的 unbound 条目被删 ⇒ 必须计数（真账漂）。
+    let other: Vec<u32> = (500..532).collect();
+    let mut t2 = Vec::new();
+    r.ensure_for_len_unreserved(&mut t2, other.len()).expect("块表");
+    r.register_chain(&other, &t2).expect("登记");
+    r.release_table(&mut t2).expect("归还");
+    let tail2 = r.leg.tail_hash(&other, 1).expect("尾身份");
+    r.leg.put_host(tail2, crate::host::HostBlock::from_bytes(vec![5u8; BLOCK_BYTES]))
+        .expect("落宿主");
+    r.leg.host_take(tail2).expect("模拟内容丢失");
+    let before2 = r.leg.host_drop_missing();
+    r.leg.drop_cached(tail2).expect("幂等摘树");
+    assert_eq!(
+        r.leg.host_drop_missing(),
+        before2 + 1,
+        "无盘副本 + 宿主缺失 ⇒ 必须计数"
+    );
+}
+
+/// **离树孤儿的盘文件必须出账并交给 engine 删除**（2026-12-03 现场回收 80 块）。
+///
+/// 树是身份索引：条目一离树、盘上副本就再也匹配不到。若不结算，这块内容会
+/// 永久占着盘预算（现场 `by_session: {session: null, kv_blocks: 80}`）。
+#[test]
+fn dropped_disk_backed_chain_becomes_an_unlink_and_leaves_the_ledger() {
+    let mut i = inputs();
+    i.disk_bytes = 4 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 4 << 20;
+    i.host_bytes = 4 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+    r.attach_disk("/tmp/owl-disk-test-orphan").expect("接盘");
+
+    let tokens = toks(32);
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, tokens.len())
+        .expect("块表");
+    r.register_chain_owned_tagged(&tokens, &table, 3, &[])
+        .expect("登记");
+    r.release_table(&mut table).expect("归还");
+    let tail = r.leg.tail_hash(&tokens, 1).expect("尾身份");
+
+    // 设备 → 盘（内容只剩盘副本）。
+    let plan = r.kv_disk_plan_spill(tail).expect("盘写计划");
+    r.kv_disk_commit_spill(&plan).expect("盘记账");
+    assert_eq!(r.disk_used_bytes(), BLOCK_BYTES, "盘上 1 块");
+
+    // 树条目被 Drop（盘副本仍在）⇒ 孤儿。
+    r.leg.drop_cached(tail).expect("摘树");
+    assert_eq!(r.settle_disk_orphans().expect("结算"), 1);
+    assert_eq!(r.disk_used_bytes(), 0, "盘层必须出账");
+    let unlinks = r.take_disk_unlinks();
+    assert_eq!(unlinks.len(), 1, "必须把文件交给 engine 删除:{unlinks:?}");
+    assert!(unlinks[0].to_string_lossy().contains(".bin"));
+    assert!(r.take_disk_unlinks().is_empty(), "取走即清空");
+}
+
+/// **disk-backed 条目也要丢陈旧宿主副本**（2026-12-03：`host_duplicate_landings` 501）。
+///
+/// 修 `host_drop_missing` 误报时如果直接跳过 `host.evict`，陈旧宿主副本会留尸；
+/// 之后同身份再次下沉就撞 `host.land` 的重复落地。正确做法 = **副本照丢，
+/// 只有「缺失」计数看盘上有没有**。
+#[test]
+fn disk_backed_rebind_still_drops_stale_host_copy() {
+    let mut i = inputs();
+    i.disk_bytes = 4 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 4 << 20;
+    i.host_bytes = 4 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+    r.attach_disk("/tmp/owl-disk-test-dup").expect("接盘");
+
+    let tokens = toks(32);
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, tokens.len())
+        .expect("块表");
+    r.register_chain_owned_tagged(&tokens, &table, 7, &[])
+        .expect("登记");
+    r.release_table(&mut table).expect("归还");
+    let tail = r.leg.tail_hash(&tokens, 1).expect("尾身份");
+
+    // 内容落盘 + 宿主陈旧副本，然后同身份重绑到新设备槽（rebind 路径）。
+    let plan = r.kv_disk_plan_spill(tail).expect("盘写计划");
+    r.kv_disk_commit_spill(&plan).expect("盘记账");
+    r.leg
+        .put_host(tail, crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]))
+        .expect("陈旧宿主副本");
+
+    let mut t2 = Vec::new();
+    r.ensure_for_len_unreserved(&mut t2, tokens.len()).expect("块表");
+    let before = r.leg.host_drop_missing();
+    r.register_chain(&tokens, &t2).expect("同身份重绑");
+    r.release_table(&mut t2).expect("归还");
+
+    assert!(!r.leg.host_contains(tail), "陈旧宿主副本必须丢，否则下次重复落地");
+    assert_eq!(r.leg.host_duplicate_landings(), 0, "重绑不得留下重复落地指纹");
+    assert_eq!(
+        r.leg.host_drop_missing(),
+        before,
+        "盘上有副本 ⇒ 丢陈旧副本不算『宿主缺失』"
+    );
+}
+
+/// **宿主满时不许把请求自己的前缀搬盘**（2026-12-03 两长会话轮转现场）。
+///
+/// 现场：A/B 各 40K 轮转，宿主被快照挤满时计划把**当前请求自己的整链**
+/// 搬盘，紧接着回灌又从盘读回来 —— 每轮多 93 ms 盘→宿主 + 630 MiB 写放大。
+/// 保护面（`protect_chains`）与 host-prune 分支必须同律。
+#[test]
+fn host_spill_never_evicts_the_request_own_prefix_to_disk() {
+    let mut i = inputs();
+    i.disk_bytes = 8 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 2 << 20; // 宿主 2 块 ⇒ 很容易满
+    i.host_bytes = 2 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+    r.attach_disk("/tmp/owl-disk-test-protect-spill").expect("接盘");
+
+    // 请求者的链（4 块）整条在宿主；另一条冷链（2 块）也在宿主 ⇒ 宿主 2 块装不下。
+    let mine: Vec<u32> = (0..128).collect();
+    let other: Vec<u32> = (9000..9064).collect();
+    let mut t = Vec::new();
+    r.ensure_for_len_unreserved(&mut t, mine.len()).expect("表");
+    r.register_chain_owned_tagged(&mine, &t, 1, &[]).expect("登记");
+    r.release_table(&mut t).expect("归还");
+    let tail_mine = r.leg.tail_hash(&mine, 4).expect("我的尾");
+    let mut t2 = Vec::new();
+    r.ensure_for_len_unreserved(&mut t2, other.len()).expect("表");
+    r.register_chain_owned_tagged(&other, &t2, 2, &[]).expect("登记");
+    r.release_table(&mut t2).expect("归还");
+    let tail_other = r.leg.tail_hash(&other, 2).expect("冷尾");
+
+    for (tail, n) in [(tail_mine, 4usize), (tail_other, 2usize)] {
+        for h in r.leg.chain_blocks(tail).into_iter().take(n) {
+            let _ = r
+                .leg
+                .put_host(h, crate::host::HostBlock::from_bytes(vec![1u8; BLOCK_BYTES]));
+        }
+    }
+
+    // 我的链在保护面里；压力票要求腾宿主位。
+    let v = r
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: 0,
+                host_kv_slots: 4,
+                host_snap_slots: 0,
+                why: NeedWhy::HostPressure,
+            },
+            &Protected {
+                chains: r.leg.chain_blocks(tail_mine),
+                snaps: vec![],
+            },
+        )
+        .expect("计划");
+    let spilled: Vec<ChainHash> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Kv {
+                chain,
+                sink: Sink::Disk,
+                ..
+            } => Some(*chain),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !spilled.contains(&tail_mine),
+        "保护面内的链不得搬盘（会立刻读回来）：{spilled:?}"
+    );
+}
+
+/// **计划面的宿主可用量必须包含空转缓冲**（2026-12-03 账目口径案）。
+///
+/// 现场：真实 resident 950 MiB / 池 8 GiB，空转表里有 1.4 GiB 可复用缓冲，
+/// 但 `available_bytes()` 把它们算成"已用" ⇒ 计划面读到 4.3 MiB ⇒ 把 KV 整链
+/// 判给磁盘，下一轮再从盘读回（每轮多 55–227 ms TTFT）。
+#[test]
+fn plan_need_counts_spare_host_buffers_as_available() {
+    let mut i = inputs();
+    i.host_bytes = 8 << 20; // 8 块预算
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 8 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+
+    // 4 块落宿主后全部 evict ⇒ 内容没了，但缓冲留在空转表（预算仍占）。
+    let a: Vec<u32> = (0..128).collect();
+    let mut t = Vec::new();
+    r.ensure_for_len_unreserved(&mut t, a.len()).expect("表");
+    r.register_chain_owned_tagged(&a, &t, 1, &[]).expect("登记");
+    r.release_table(&mut t).expect("归还");
+    let tail = r.leg.tail_hash(&a, 4).expect("尾");
+    for h in r.leg.chain_blocks(tail) {
+        r.leg
+            .put_host(h, crate::host::HostBlock::from_bytes(vec![3u8; BLOCK_BYTES]))
+            .expect("入宿主");
+    }
+    for h in r.leg.chain_blocks(tail) {
+        r.leg.evict_host_copy(h).expect("逐宿主副本（缓冲进空转表）");
+    }
+    assert_eq!(r.leg.host_used_bytes(), 0);
+    assert!(r.leg.host_free_bytes() >= 4 * BLOCK_BYTES, "空转表应有 4 块");
+
+    // 计划面可用量 = 预算余量 + 空转缓冲；旧口径只看前者 ⇒ 这里会读到 0。
+    let spare = r.host_spare_bytes().expect("可用量");
+    assert!(
+        spare >= 4 * BLOCK_BYTES,
+        "空转 4 块必须算进可用量（旧口径这里是 0）：{spare}"
+    );
+    let budget_left = r
+        .leg
+        .shared_host_budget()
+        .expect("共享档")
+        .lock()
+        .expect("锁")
+        .available_bytes();
+    assert_eq!(
+        spare - budget_left,
+        4 * BLOCK_BYTES,
+        "差额必须正好是空转的 4 块（旧口径会少算这 4 块）"
+    );
 }

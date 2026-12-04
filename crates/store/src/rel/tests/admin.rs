@@ -32,7 +32,9 @@ fn admission_counts_full_grant_of_existing_turns() {
         })
         .expect("布局");
 
-    let p1 = r.plan_admission(1, TurnFloor::Pages(1), 32, 6, 6, &Protected::default());
+    let p1 = r
+        .plan_admission(1, TurnFloor::Pages(1), 32, 6, 6, &Protected::default())
+        .expect("准入");
     assert!(p1.is_admit(), "第一路应可准入:{:?}", p1.verdict);
     r.commit_admission(1, p1.floor_bytes(), p1.reserved_slots, p1.alloc_slots)
         .expect("commit 第一路");
@@ -43,7 +45,9 @@ fn admission_counts_full_grant_of_existing_turns() {
         "前置：实占账此刻仍只有 floor"
     );
 
-    let p2 = r.plan_admission(2, TurnFloor::Pages(1), 32, 6, 6, &Protected::default());
+    let p2 = r
+        .plan_admission(2, TurnFloor::Pages(1), 32, 6, 6, &Protected::default())
+        .expect("计划");
     assert!(
         !p2.is_admit(),
         "两路完整预算 6+6 > face 8，第二路不得 Admit（否则后起跑者必槽池耗尽）:{:?}",
@@ -59,7 +63,9 @@ fn admission_counts_full_grant_of_existing_turns() {
 #[test]
 fn admission_plan_is_dry_run_then_commit_changes_state() {
     let mut r = rel(1);
-    let plan = r.plan_admission(7, TurnFloor::Strict, 1024, 32, 32, &Protected::default());
+    let plan = r
+        .plan_admission(7, TurnFloor::Strict, 1024, 32, 32, &Protected::default())
+        .expect("计划");
     assert!(plan.is_admit(), "plan 应可提交:{:?}", plan.verdict);
     assert!(plan.floor_bytes() > 0, "Strict 地板应有字节数");
 
@@ -119,14 +125,16 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
 fn plan_admission_reports_non_admit_without_touching_store() {
     let r = rel(1);
 
-    let full = r.plan_admission(
-        7,
-        TurnFloor::Pages(1),
-        100,
-        6000,
-        6000,
-        &Protected::default(),
-    );
+    let full = r
+        .plan_admission(
+            7,
+            TurnFloor::Pages(1),
+            100,
+            6000,
+            6000,
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(
         !full.is_admit(),
         "完整预算 6000 页必须拒，不能只看 1 页地板:{:?}",
@@ -138,14 +146,16 @@ fn plan_admission_reports_non_admit_without_touching_store() {
         full.verdict
     );
 
-    let over = r.plan_admission(
-        8,
-        TurnFloor::Pages(0),
-        200_000,
-        64,
-        64,
-        &Protected::default(),
-    );
+    let over = r
+        .plan_admission(
+            8,
+            TurnFloor::Pages(0),
+            200_000,
+            64,
+            64,
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(
         !over.is_admit(),
         "超卖溢出 6186 页但宿主只有 8 页，必须拒:{:?}",
@@ -199,17 +209,19 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
     let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
     r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
-    let plan = r.plan_admission(
-        7,
-        TurnFloor::Strict,
-        256,
-        8,
-        8,
-        &Protected {
-            chains: vec![tail],
-            snaps: vec![],
-        },
-    );
+    let plan = r
+        .plan_admission(
+            7,
+            TurnFloor::Strict,
+            256,
+            8,
+            8,
+            &Protected {
+                chains: vec![tail],
+                snaps: vec![],
+            },
+        )
+        .expect("计划");
     assert!(
         matches!(plan.verdict, AdmissionVerdict::EvictThen { .. }),
         "保护是软权重；宿主有位时应允许先降级:{:?}",
@@ -251,17 +263,19 @@ fn all_protected_without_host_is_rejected() {
     let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
     r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
-    let plan = r.plan_admission(
-        7,
-        TurnFloor::Strict,
-        256,
-        8,
-        8,
-        &Protected {
-            chains: vec![tail],
-            snaps: vec![],
-        },
-    );
+    let plan = r
+        .plan_admission(
+            7,
+            TurnFloor::Strict,
+            256,
+            8,
+            8,
+            &Protected {
+                chains: vec![tail],
+                snaps: vec![],
+            },
+        )
+        .expect("计划");
     assert!(
         matches!(plan.verdict, AdmissionVerdict::Reject { .. }),
         "无宿主/磁盘时受保护内容不可 Drop:{:?}",
@@ -441,11 +455,13 @@ fn recall_semantics_are_the_relation_layer_business() {
     let tail = r.leg.tail_hash(&tokens, 2).expect("尾身份");
     let id = PrefixId::new(tail);
 
-    let h = r.probe(id);
+    let h = r.probe(id).expect("probe");
     assert_eq!(h.mode(), RecallMode::ContextOnly, "只 KV ⇒ 上下文召回");
     assert_eq!(h.blocks, 2);
     assert_eq!(
-        r.probe(PrefixId::new(ChainHash::new(9999))).mode(),
+        r.probe(PrefixId::new(ChainHash::new(9999)))
+            .expect("probe")
+            .mode(),
         RecallMode::Miss
     );
 
@@ -459,7 +475,7 @@ fn recall_semantics_are_the_relation_layer_business() {
         .state
         .return_row(row, Some(id.snap_key()))
         .expect("落快照");
-    assert_eq!(r.probe(id).mode(), RecallMode::Exact);
+    assert_eq!(r.probe(id).expect("probe").mode(), RecallMode::Exact);
 }
 
 /// **host 总账必须含腿自报的 Host KvBlock**(2026-10-23)。
@@ -483,7 +499,7 @@ fn grant_ledger_keeps_kinds_separate() {
     r.reserve_temp(1, 2, 2 << 20).expect("temp");
 
     assert_eq!(r.reserved_slots(), 2, "KV 准入只读 ActiveFloor");
-    let report = r.report();
+    let report = r.report().expect("报告");
     let kinds: Vec<_> = report.grants.iter().map(|g| g.kind).collect();
     assert!(kinds.contains(&"active_floor"), "{report:?}");
     assert!(kinds.contains(&"row"), "{report:?}");

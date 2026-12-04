@@ -15,7 +15,7 @@ fn report_surfaces_both_legs_and_faces() {
         .state
         .borrow_row(crate::tier::Owner::Turn(7))
         .expect("借行");
-    let rep = r.report();
+    let rep = r.report().expect("报告");
     let row_owner = rep
         .tiers
         .owners
@@ -42,7 +42,7 @@ fn report_host_used_includes_leg_host_blocks() {
     r.leg
         .host_put(chain, crate::host::HostBlock::zeroed(BLOCK_BYTES))
         .expect("放一块进 host");
-    let rep = r.report();
+    let rep = r.report().expect("报告");
     assert_eq!(rep.tiers.host_used, BLOCK_BYTES, "host 总账应含腿自报块");
     assert_eq!(rep.host_resident_bytes, BLOCK_BYTES, "腿自报同源");
     assert!(
@@ -77,7 +77,7 @@ fn index_registers_into_the_ledger_and_balances() {
     r.index_register(b, entries.clone()).expect("登记");
     let per_block = 2 * 2 * 2; // 条目 × dim × f16
     assert_eq!(r.index_bytes(), per_block);
-    let rep = r.report();
+    let rep = r.report().expect("报告");
     assert_eq!(rep.tiers.host_used, per_block, "索引进 host 层账");
     assert!(
         rep.tiers
@@ -95,5 +95,9 @@ fn index_registers_into_the_ledger_and_balances() {
     // 出账
     r.index_drop(b).expect("出账");
     assert_eq!(r.index_bytes(), 0);
-    assert_eq!(r.report().tiers.host_used, 0, "出账后 host 层归零");
+    assert_eq!(
+        r.report().expect("报告").tiers.host_used,
+        0,
+        "出账后 host 层归零"
+    );
 }

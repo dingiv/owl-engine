@@ -162,7 +162,11 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .expect("swap");
     r.commit_snap_offload(k2, owl_store::reclaim_slot_table(c1).expect("台"))
         .expect("落账");
-    assert_eq!(r.snap_host_free_slots(), 0, "预算 = 一条 ⇒ 此刻宿主满");
+    assert_eq!(
+        r.snap_host_free_slots().expect("宿主空闲"),
+        0,
+        "预算 = 一条 ⇒ 此刻宿主满"
+    );
     let k3 = key(9);
     r.register_snap_account(k3, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
     let (p3, t3) = r
@@ -184,7 +188,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     // ④ 回灌失败可回滚:缓冲放回宿主(内容不丢)
     let (_pieces, _table) = r.plan_snap_onload(k3, 0).expect("回灌计划");
     // 失败路径:台子随失败的 connector 消失 ⇒ 条目删(不留假账)
-    r.abort_snap_onload(k3);
+    r.abort_snap_onload(k3).expect("回滚");
     assert_eq!(r.state_locate(k3), None, "内容已丢 ⇒ 条目一并删");
     assert_eq!(r.snap_host_used(), 0, "宿主账同步清");
 }
@@ -202,7 +206,10 @@ async fn snap_host_shares_kv_host_pool() {
     })
     .expect("布局");
     assert_eq!(r.snap_host_budget(), 1 << 20);
-    assert_eq!(r.snap_host_free_slots(), (1 << 20) / SNAP_BYTES);
+    assert_eq!(
+        r.snap_host_free_slots().expect("宿主空闲"),
+        (1 << 20) / SNAP_BYTES
+    );
     assert_eq!(r.host_budget_bytes(), 1 << 20, "两腿共享同一总池");
 }
 
@@ -354,7 +361,7 @@ async fn host_eviction_respects_snap_role_before_lru() {
         r.commit_snap_offload(k, owl_store::reclaim_slot_table(conn).expect("台"))
             .expect("下沉落账");
     }
-    assert_eq!(r.snap_host_free_slots(), 0, "宿主应已满");
+    assert_eq!(r.snap_host_free_slots().expect("宿主空闲"), 0, "宿主应已满");
 
     r.register_snap_captured(
         k_new,

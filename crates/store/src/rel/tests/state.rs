@@ -79,6 +79,90 @@ fn drop_snap_asset_clears_host_and_state() {
     assert!(r.drop_snap_asset(key).is_err(), "未知键必须响亮拒");
 }
 
+/// A1：共享宿主快照不得原地 rekey；拒绝必须发生在搬内容之前。
+#[test]
+fn shared_host_snapshot_rekey_is_rejected_before_moving_content() {
+    let mut i = inputs();
+    i.host_bytes = 16 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 8 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.attach_snap_layout(crate::leg::PoolLayout {
+        class: crate::leg::BlockClass::GdnRow,
+        epoch: 1,
+        pieces: vec![crate::leg::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: BLOCK_BYTES,
+        }],
+    })
+    .expect("状态腿布局");
+    let old = SnapKey::at_boundary(ChainHash::new(0xDA));
+    let new = SnapKey::at_boundary(ChainHash::new(0xDB));
+    r.register_snap_owned(old, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
+    r.register_snap_owned(old, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    let buf = r.snapshot.host.acquire().expect("借缓冲");
+    r.snapshot.host.put(old, buf).expect("驻留");
+
+    assert!(!r.rekey_snap(old, new), "共享 key 必须拒重挂");
+    assert!(
+        r.snapshot.host.get(old).is_some(),
+        "拒绝必须发生在宿主搬运之前"
+    );
+    assert!(r.snapshot.host.get(new).is_none(), "不得出现新键内容");
+    assert_eq!(r.snapshot.state.locate(old), Some(Tier::Host));
+    assert!(r.snapshot.state.locate(new).is_none());
+}
+
+/// A2：释放共享快照只减引用；最后一个 holder 才清宿主/状态账。
+#[test]
+fn release_shared_snapshot_keeps_content_until_last_holder() {
+    let mut i = inputs();
+    i.host_bytes = 16 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 8 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.attach_snap_layout(crate::leg::PoolLayout {
+        class: crate::leg::BlockClass::GdnRow,
+        epoch: 1,
+        pieces: vec![crate::leg::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: BLOCK_BYTES,
+        }],
+    })
+    .expect("状态腿布局");
+    let key = SnapKey::at_boundary(ChainHash::new(0xDC));
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    let buf = r.snapshot.host.acquire().expect("借缓冲");
+    r.snapshot.host.put(key, buf).expect("驻留");
+
+    let first = r.release_snap_for_session(7, key).expect("释放 A");
+    assert!(first.released);
+    assert_eq!(first.remaining, 1);
+    assert!(first.dropped.is_none(), "还有 B holder，内容不能丢");
+    assert!(r.snapshot.host.get(key).is_some());
+    assert_eq!(r.snapshot.state.locate(key), Some(Tier::Host));
+
+    let last = r.release_snap_for_session(8, key).expect("释放 B");
+    assert!(last.released);
+    assert_eq!(last.remaining, 0);
+    assert!(last.dropped.is_some(), "最后一个 holder 必须物理出账");
+    assert!(r.snapshot.host.get(key).is_none());
+    assert!(r.snapshot.state.locate(key).is_none());
+}
+
 /// **复用面裁剪门（2026-11-13）**：`reuse_face` 是引擎复用面的**单源**
 /// （末块重算 + 快照边界裁剪 + recall 快路），直接钉死三条语义：
 /// ① 命中面恰好对齐 prompt ⇒ 末块留给 prefill（非空 chunk）；
@@ -299,26 +383,218 @@ fn plan_need_moves_durable_snapshot_to_host_when_room() {
         }],
     })
     .expect("状态腿布局");
-    assert!(r.snap_host_free_slots() >= 1, "状态腿宿主应可容至少一张");
+    assert!(
+        r.snap_host_free_slots().expect("空闲读数") >= 1,
+        "状态腿宿主应可容至少一张"
+    );
     let key = SnapKey::at_boundary(ChainHash::new(9));
     r.snapshot
         .state
         .register_snap(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
 
-    let v = r.plan_need(
-        Need {
-            slots: 0,
-            snap_bytes: BLOCK_BYTES,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: BLOCK_BYTES,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(v.deny.is_none(), "宿主有位 ⇒ 不拒:{:?}", v.deny);
     assert!(
         matches!(v.out.as_slice(), [EvictOut::Snap { key: k, sink: Sink::Host }] if *k == key),
         "状态腿应出 Host 票:{v:?}"
+    );
+}
+
+/// A5：plan 零副作用；commit 才清 host/state；计划后新增 holder = Busy。
+#[test]
+fn plan_drop_snap_is_side_effect_free_and_commit_rechecks_holders() {
+    let mut i = inputs();
+    i.host_bytes = 16 << 20;
+    let mut cfg = kv_cfg(64, 32);
+    cfg.host_bytes = 8 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.attach_snap_layout(crate::leg::PoolLayout {
+        class: crate::leg::BlockClass::GdnRow,
+        epoch: 1,
+        pieces: vec![crate::leg::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: BLOCK_BYTES,
+        }],
+    })
+    .expect("状态腿布局");
+    let key = SnapKey::at_boundary(ChainHash::new(0xDD));
+    r.snapshot
+        .state
+        .register_snap(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
+    let buf = r.snapshot.host.acquire().expect("借缓冲");
+    r.snapshot.host.put(key, buf).expect("驻留");
+
+    let plan = r.plan_drop_snap(key).expect("drop 计划");
+    assert_eq!(plan.tier, Tier::Host);
+    assert!(r.snapshot.host.get(key).is_some(), "plan 不得动宿主");
+    assert!(r.snapshot.state.locate(key).is_some(), "plan 不得动状态账");
+
+    // 计划后新增软 holder ⇒ commit 必须拒，状态/宿主原样。
+    r.snapshot
+        .state
+        .add_snap_holder(key, crate::state::SnapHolder::Session(7))
+        .expect("计划后新增 holder");
+    assert!(matches!(
+        r.commit_drop_snap(&plan),
+        Err(crate::error::StoreError::Busy(_))
+    ));
+    assert!(r.snapshot.host.get(key).is_some());
+    assert_eq!(r.snapshot.state.locate(key), Some(Tier::Host));
+
+    // 回到计划时的 holder 集合，commit 成功。
+    r.snapshot
+        .state
+        .remove_snap_holder(key, crate::state::SnapHolder::Session(7))
+        .expect("移除 holder");
+    let dropped = r.commit_drop_snap(&plan).expect("commit");
+    assert_eq!(dropped.tier, Tier::Host);
+    assert!(r.snapshot.host.get(key).is_none());
+    assert!(r.snapshot.state.locate(key).is_none());
+}
+
+/// **2026-12-04 用户裁决**：设备槽挤兑时加速面快照必须能被强制丢弃 ——
+/// 共享/Turn 软 holder 不再阻断（硬面由调用方先剔除）。
+#[test]
+fn forced_drop_plan_ignores_soft_holders_and_commit_drops_them() {
+    let mut r = rel(1);
+    let key = SnapKey::at_boundary(ChainHash::new(0xE1));
+    // 两个共享 holder：普通计划必须拒。
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    assert!(matches!(
+        r.plan_drop_snap(key),
+        Err(crate::error::StoreError::Busy(_))
+    ));
+
+    let plan = r.plan_drop_snap_forced(key).expect("强制计划");
+    assert!(plan.forced);
+    assert_eq!(plan.holders.len(), 2, "计划仍如实记录 holder");
+    // 计划后新增 holder 也不阻断（forced）。
+    r.snapshot
+        .state
+        .add_snap_holder(key, crate::state::SnapHolder::Session(9))
+        .expect("新增 holder");
+    let dropped = r.commit_drop_snap(&plan).expect("强制 commit");
+    assert_eq!(dropped.tier, Tier::Host);
+    assert!(r.snapshot.state.locate(key).is_none(), "账必须出清");
+}
+
+/// A5：共享 holder 不允许 drop 计划；三层账对账能报缺失 host。
+#[test]
+fn plan_drop_snap_rejects_shared_and_invariant_reports_missing_host() {
+    let mut r = rel(1);
+    let key = SnapKey::at_boundary(ChainHash::new(0xDE));
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    assert!(matches!(
+        r.plan_drop_snap(key),
+        Err(crate::error::StoreError::Busy(_))
+    ));
+
+    let ghost = SnapKey::at_boundary(ChainHash::new(0xDF));
+    r.snapshot
+        .state
+        .register_snap(ghost, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
+    let issues = r.check_snapshot_invariants();
+    assert!(
+        issues.iter().any(|s| s.contains("state=Host 但宿主无内容")),
+        "必须报 host 缺失:{issues:?}"
+    );
+}
+
+/// A4：soft held 快照优先 Host/Disk；无下一层时单 Session 软 holder 允许 Drop。
+#[test]
+fn soft_held_snapshot_prefers_host_then_drop_without_lower_tier() {
+    // 有宿主：soft held 快照应出 Host 票。
+    let mut i = inputs();
+    i.host_bytes = 16 << 20;
+    let mut cfg = kv_cfg(8, 8);
+    cfg.host_bytes = 4 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.attach_snap_layout(crate::leg::PoolLayout {
+        class: crate::leg::BlockClass::GdnRow,
+        epoch: 1,
+        pieces: vec![crate::leg::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: BLOCK_BYTES,
+        }],
+    })
+    .expect("状态腿布局");
+    let key = SnapKey::at_boundary(ChainHash::new(0xAD));
+    r.register_snap_owned(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable, 7, 1);
+    let v = r
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: BLOCK_BYTES,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
+    assert!(
+        v.out.iter().all(|o| !matches!(
+            o,
+            EvictOut::Snap {
+                sink: Sink::Drop,
+                ..
+            }
+        )),
+        "有宿主时 soft held 快照不得 Drop:{v:?}"
+    );
+    assert!(
+        v.out
+            .iter()
+            .any(|o| matches!(o, EvictOut::Snap { key: k, sink: Sink::Host } if *k == key)),
+        "soft held 快照应下沉 Host:{v:?}"
+    );
+
+    // 无宿主：单 Session 软 holder 允许 Drop（force 失效；engine 侧是软引用）。
+    let mut r2 = rel_no_host(1);
+    let key2 = SnapKey::at_boundary(ChainHash::new(0xAE));
+    r2.register_snap_owned(key2, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable, 7, 1);
+    let v2 = r2
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: BLOCK_BYTES,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
+    assert!(
+        v2.out
+            .iter()
+            .any(|o| matches!(o, EvictOut::Snap { key: k, sink: Sink::Drop } if *k == key2)),
+        "无下一层时单软 holder 允许 Drop:{v2:?}"
     );
 }
 
@@ -349,16 +625,18 @@ fn plan_need_never_offloads_transient_snapshot() {
         .state
         .register_snap(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Transient);
 
-    let v = r.plan_need(
-        Need {
-            slots: 0,
-            snap_bytes: BLOCK_BYTES,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: BLOCK_BYTES,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     assert!(
         v.out.iter().all(|o| !matches!(
             o,
@@ -428,7 +706,11 @@ fn snapshot_offload_evicts_kv_host_when_shared_pool_full() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("KV 占满宿主");
-    assert_eq!(r.leg.host_free_slots(), 0, "共享池被 KV 占满");
+    assert_eq!(
+        r.leg.host_free_slots().expect("空闲读数"),
+        0,
+        "共享池被 KV 占满"
+    );
 
     let k = SnapKey::at_boundary(ChainHash::new(0x41));
     r.snapshot

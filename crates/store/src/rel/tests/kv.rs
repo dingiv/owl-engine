@@ -164,19 +164,21 @@ fn plan_need_merges_both_legs_and_respects_protect() {
         .expect("快照");
 
     // 压力节点(= 零缺口也搬):KV 1 槽 + 状态腿 162MB(一张快照)
-    let v = r.plan_need(
-        Need {
-            slots: 1,
-            snap_bytes: 162_000_000,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected {
-            chains: vec![a],
-            snaps: vec![],
-        },
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 1,
+                snap_bytes: 162_000_000,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected {
+                chains: vec![a],
+                snaps: vec![],
+            },
+        )
+        .expect("计划");
     assert!(v.deny.is_none(), "可搬面充足:{:?}", v.deny);
     assert!(
         v.out
@@ -208,19 +210,21 @@ fn protected_prefix_caps_drop_span_and_blocks_whole_chain_offload() {
     r.release_table(&mut table).expect("归还");
 
     let root = r.leg.tail_hash(&tokens, 1).expect("根块身份");
-    let v = r.plan_need(
-        Need {
-            slots: 4,
-            snap_bytes: 0,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected {
-            chains: vec![root],
-            snaps: vec![],
-        },
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 4,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected {
+                chains: vec![root],
+                snaps: vec![],
+            },
+        )
+        .expect("计划");
     assert!(v.deny.is_none(), "可丢尾 7 块，不应 deny:{:?}", v.deny);
     assert!(
         !v.out.iter().any(|o| matches!(
@@ -263,19 +267,21 @@ fn protected_active_turn_floor_is_never_evicted() {
         .admission
         .set_floor(1, BLOCK_BYTES)
         .expect("实占更新");
-    let v = r.plan_need(
-        Need {
-            slots: 1,
-            snap_bytes: 0,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected {
-            chains: vec![chain],
-            snaps: vec![],
-        },
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 1,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected {
+                chains: vec![chain],
+                snaps: vec![],
+            },
+        )
+        .expect("计划");
     assert!(
         v.out
             .iter()
@@ -314,13 +320,13 @@ fn evict_anchor_snapshot_is_extra_and_evictable() {
     );
     assert_eq!(r.snapshot.state.snap_role(anchor), Some(SnapRole::History));
     assert_eq!(
-        r.snap_victim_order(&[]).first(),
+        r.snap_victim_order(&[]).expect("淘汰序").first(),
         Some(&anchor),
         "History 角色的锚点必须先进淘汰序（不是 pin）"
     );
     // 锚点不在 `Protected` 面里；只有**正在载入**的 key 才被显式挡住。
     assert_eq!(
-        r.snap_victim_order(&[anchor]),
+        r.snap_victim_order(&[anchor]).expect("淘汰序"),
         vec![dense],
         "显式 protect（正在载入）才挡；引擎不会把锚点塞进 protect"
     );
@@ -346,7 +352,7 @@ fn snap_victim_order_is_the_plan_order() {
         .state
         .register_snap(k_new, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
 
-    let order = r.snap_victim_order(&[]);
+    let order = r.snap_victim_order(&[]).expect("淘汰序");
     assert_eq!(
         order.first(),
         Some(&k_tr),
@@ -359,16 +365,18 @@ fn snap_victim_order_is_the_plan_order() {
     );
 
     // 与容量调度同序:plan_need 的 Snap 票(宿主关 ⇒ 全 Drop)必须逐条相同
-    let v = r.plan_need(
-        Need {
-            slots: 0,
-            snap_bytes: 3 * BLOCK_BYTES,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            Need {
+                slots: 0,
+                snap_bytes: 3 * BLOCK_BYTES,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     let planned: Vec<SnapKey> = v
         .out
         .iter()
@@ -421,7 +429,7 @@ fn plan_kv_offload_relieves_host_before_lending_slots() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.leg.host_free_slots(), 0, "宿主已满");
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0, "宿主已满");
 
     let p = r.plan_kv_offload(b).expect("先逐最冷再借台");
     assert_eq!(p.blocks.len(), 1, "B 的一整块拿到票");
@@ -473,7 +481,7 @@ fn plan_kv_offload_blocks_relieves_host_before_lending_slots() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.leg.host_free_slots(), 0, "宿主已满");
+    assert_eq!(r.leg.host_free_slots().expect("空闲读数"), 0, "宿主已满");
 
     let p = r
         .plan_kv_offload_blocks(&[b])
@@ -525,7 +533,7 @@ fn cold_deep_branch_collapses_in_one_planning_round() {
         host_snap_slots: 0,
         why: crate::hooks::NeedWhy::Pressure,
     };
-    let v = r.plan_need(need(8), &Protected::default());
+    let v = r.plan_need(need(8), &Protected::default()).expect("计划");
     let tickets: Vec<_> = v
         .out
         .iter()
@@ -547,7 +555,7 @@ fn cold_deep_branch_collapses_in_one_planning_round() {
         .expect("整枝塌缩");
     assert_eq!(n, 8, "实际丢 8 块");
     // 缓存已空 ⇒ 再要也不会有 KV 票
-    let v2 = r.plan_need(need(8), &Protected::default());
+    let v2 = r.plan_need(need(8), &Protected::default()).expect("计划");
     assert!(
         !v2.out
             .iter()
@@ -569,16 +577,18 @@ fn drop_span_stays_one_when_a_content_preserving_tier_exists() {
     r.register_chain(&tokens, &table).expect("登记");
     r.release_table(&mut table).expect("归还");
 
-    let v = r.plan_need(
-        crate::hooks::Need {
-            slots: 30,
-            snap_bytes: 0,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: crate::hooks::NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            crate::hooks::Need {
+                slots: 30,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: crate::hooks::NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     let drops: Vec<usize> = v
         .out
         .iter()
@@ -610,16 +620,18 @@ fn bulk_flag_lets_a_tier_short_chain_collapse_in_one_round() {
         .expect("块表");
     r.register_chain(&tokens, &table).expect("登记");
     r.release_table(&mut table).expect("归还");
-    let v = r.plan_need(
-        crate::hooks::Need {
-            slots: 30,
-            snap_bytes: 0,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: crate::hooks::NeedWhy::Pressure,
-        },
-        &Protected::default(),
-    );
+    let v = r
+        .plan_need(
+            crate::hooks::Need {
+                slots: 30,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: crate::hooks::NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
     let drops: Vec<usize> = v
         .out
         .iter()
@@ -702,4 +714,309 @@ fn kv_register_chain_owned_records_session_and_depth() {
     let other_tokens: Vec<u32> = (1000..1032).collect();
     let other = r.leg.tail_hash(&other_tokens, 1).expect("另一条");
     assert_eq!(r.leg.session_of(other), crate::policy::NO_SESSION);
+}
+
+/// **A 设备 ↔ B 宿主原子换绑**（2026-12-03）。
+///
+/// swap 不是“卸载 A 再回灌 B”：A 的槽直接转给 B，槽引用数保持 1；
+/// A 的宿主内容来自临时区，B 的原宿主缓冲回收。验证树/层/引用三件。
+#[test]
+fn swap_kv_moves_device_slot_from_out_to_incoming() {
+    let mut r = rel(2);
+    let ta = toks(32);
+    let tb: Vec<u32> = (100..132).collect();
+    for t in [&ta, &tb] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
+        r.register_chain(t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+    let a = r.leg.tail_hash(&ta, 1).expect("A");
+    let b = r.leg.tail_hash(&tb, 1).expect("B");
+    let off = r.plan_kv_offload_blocks(&[b]).expect("B 下沉计划");
+    r.commit_offload(&off.blocks, off.table).expect("B 入宿主");
+
+    let plan = r.plan_swap_kv(&[a], &[b]).expect("swap 计划");
+    assert_eq!(plan.out.len(), 1);
+    assert_eq!(plan.incoming.len(), 1);
+    assert_eq!(plan.out_pieces.len(), 1, "单卡一平面");
+    assert_eq!(plan.in_pieces.len(), 1);
+
+    let b_buf = r.host_take(b).expect("取 B 宿主");
+    let a_buf = crate::host::HostBlock::from_bytes(vec![0xA; BLOCK_BYTES]);
+    r.commit_swap_kv(
+        &plan.out,
+        &[b],
+        crate::host::SlotTable::one(a_buf),
+        crate::host::SlotTable::one(b_buf),
+    )
+    .expect("swap 提交");
+
+    assert_eq!(r.carrier_of(a), Ok(Carrier::Host), "A 转宿主");
+    assert_eq!(r.carrier_of(b), Ok(Carrier::Device(0)), "B 接 A 的槽");
+    assert!(r.host_contains(a), "A 宿主内容在场");
+    assert!(!r.host_contains(b), "B 宿主缓冲已回收");
+    assert_eq!(r.leg.slot_refs(0), 1, "槽引用数不增不减");
+}
+
+/// **宿主满一格时 swap 仍能落账**：B 的宿主缓冲先释放预算，A 的临时块
+/// 再落宿主；不需要额外 host 槽。
+#[test]
+fn swap_kv_works_when_host_is_exactly_full() {
+    let mut i = inputs();
+    i.host_bytes = BLOCK_BYTES;
+    let mut cfg = kv_cfg(4, 4);
+    cfg.host_bytes = 0;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+    let ta = toks(32);
+    let tb: Vec<u32> = (100..132).collect();
+    for t in [&ta, &tb] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
+        r.register_chain(t, &table).expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+    let a = r.leg.tail_hash(&ta, 1).expect("A");
+    let b = r.leg.tail_hash(&tb, 1).expect("B");
+    let off = r.plan_kv_offload_blocks(&[b]).expect("B 下沉计划");
+    r.commit_offload(&off.blocks, off.table).expect("B 入宿主");
+    assert_eq!(r.leg.host_free_slots().expect("宿主空闲"), 0);
+
+    let plan = r.plan_swap_kv(&[a], &[b]).expect("swap 计划");
+    let b_buf = r.host_take(b).expect("取 B");
+    r.commit_swap_kv(
+        &plan.out,
+        &[b],
+        crate::host::SlotTable::one(crate::host::HostBlock::from_bytes(vec![0xA; BLOCK_BYTES])),
+        crate::host::SlotTable::one(b_buf),
+    )
+    .expect("满宿主 swap 提交");
+    assert_eq!(r.carrier_of(a), Ok(Carrier::Host));
+    assert_eq!(r.carrier_of(b), Ok(Carrier::Device(0)));
+    assert_eq!(r.leg.slot_refs(0), 1);
+}
+
+/// **部分下沉后的冷链仍是 LRU 候选**（2026-12-03 现场回归）。
+///
+/// A 的尾段已下沉到 Host，设备上只剩前缀；B 是后登记的完整设备链。
+/// A 的树尾在 Host，但 A 仍是更冷的链，且设备前缀仍有可搬块。
+/// 计划器必须先从 A 的设备前缀出 Host 票，再考虑 B；不能因为
+/// “叶不在 GPU”把 A 整条跳过，反过来先搬 B。
+#[test]
+fn partially_hosted_leaf_keeps_lru_priority() {
+    let mut r = rel(2);
+    let a = toks(128); // 4 块
+    let b: Vec<u32> = (1000..1128).collect(); // 4 块
+    for (t, session) in [(&a, 1u64), (&b, 2u64)] {
+        let mut table = Vec::new();
+        r.ensure_for_len_unreserved(&mut table, t.len())
+            .expect("块表");
+        r.register_chain_owned_tagged(t, &table, session, &[])
+            .expect("登记");
+        r.release_table(&mut table).expect("归还");
+    }
+    let tail_a = r.leg.tail_hash(&a, 4).expect("A 尾");
+    let tail_b = r.leg.tail_hash(&b, 4).expect("B 尾");
+
+    // A 的尾两块进 Host；设备上只剩 A 的前两块。
+    let a_blocks = r.leg.chain_blocks(tail_a);
+    for h in a_blocks.iter().skip(2) {
+        r.leg
+            .put_host(
+                *h,
+                crate::host::HostBlock::from_bytes(vec![0xA5; BLOCK_BYTES]),
+            )
+            .expect("A 尾段入宿主");
+    }
+    assert_eq!(r.leg.carrier_of(tail_a), Ok(Carrier::Host));
+    assert!(r.leg.chain_blocks(tail_a).iter().take(2).all(|h| {
+        matches!(r.leg.carrier_of(*h), Ok(Carrier::Device(_)))
+    }));
+
+    // 压力票只要 2 槽：LRU 应先搬 A 的设备前缀；修前会把 A 跳过、先搬 B。
+    let v = r
+        .plan_need(
+            Need {
+                slots: 2,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
+    let tickets: Vec<ChainHash> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Kv { chain, .. } => Some(*chain),
+            EvictOut::Snap { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        tickets.first(),
+        Some(&tail_a),
+        "A 是更冷的链，必须先出 A 的 Host 票；B 不能越过 A：{v:?}"
+    );
+    assert!(
+        !tickets.contains(&tail_b),
+        "2 槽缺口由 A 的设备前缀即可满足，不应动 B：{v:?}"
+    );
+    assert!(v.deny.is_none(), "可搬面足够，不应 deny：{v:?}");
+
+    // 更大的缺口必须按 LRU 续上 B，而不是跳过 A 直接搬 B。
+    let v6 = r
+        .plan_need(
+            Need {
+                slots: 6,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Pressure,
+            },
+            &Protected::default(),
+        )
+        .expect("6 槽计划");
+    let spans: Vec<(ChainHash, usize)> = v6
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Kv { chain, span, .. } => Some((*chain, *span)),
+            EvictOut::Snap { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        vec![(tail_a, 2), (tail_b, 4)],
+        "LRU 必须先削 A 的 2 块设备前缀，再削 B 的 4 块：{v6:?}"
+    );
+}
+
+/// **宿主有余量时，部分下沉的冷链必须出 Host 票，不得 Drop**
+/// （2026-12-03 4G host / 8G disk / 3×40K 现场回归）。
+///
+/// 现场：`why=Admit` 的票是 `disk=1(1248) | drop=2(1249)` ——
+/// 一条全在宿主的链被搬盘，另一条**部分下沉**的链的设备前缀被真丢，
+/// 尽管宿主还有几千个空槽。本门锁住"有层可搬就不许 Drop"。
+#[test]
+fn partially_hosted_device_prefix_goes_to_host_not_drop() {
+    let mut i = inputs();
+    i.host_bytes = 64 << 20; // 宿主 64 块（远大于缺口）
+    let mut cfg = kv_cfg(8, 8); // 设备 8 槽：容易被占满
+    cfg.host_bytes = 64 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.leg
+        .attach_pool(crate::leg::PoolLayout {
+            class: crate::leg::BlockClass::KvPage,
+            epoch: 0,
+            pieces: vec![crate::leg::PieceSpec {
+                buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+                stride_bytes: BLOCK_BYTES,
+            }],
+        })
+        .expect("布局");
+
+    // A：8 块，尾 6 块已下沉宿主（设备只剩 2 块前缀）—— 现场的"部分下沉"。
+    let a = toks(256);
+    let mut ta = Vec::new();
+    r.ensure_for_len_unreserved(&mut ta, a.len()).expect("A 表");
+    r.register_chain_owned_tagged(&a, &ta, 1, &[]).expect("A 登记");
+    r.release_table(&mut ta).expect("A 归还");
+    let tail_a = r.leg.tail_hash(&a, 8).expect("A 尾");
+    for h in r.leg.chain_blocks(tail_a).iter().skip(2) {
+        r.leg
+            .put_host(*h, crate::host::HostBlock::from_bytes(vec![0x11; BLOCK_BYTES]))
+            .expect("A 尾入宿主");
+    }
+    // B：6 块全在宿主（现场那条被搬盘的链）。
+    let b: Vec<u32> = (9000..9192).collect();
+    let mut tb = Vec::new();
+    r.ensure_for_len_unreserved(&mut tb, b.len()).expect("B 表");
+    r.register_chain_owned_tagged(&b, &tb, 2, &[]).expect("B 登记");
+    r.release_table(&mut tb).expect("B 归还");
+    let tail_b = r.leg.tail_hash(&b, 6).expect("B 尾");
+    for h in r.leg.chain_blocks(tail_b) {
+        r.leg
+            .put_host(h, crate::host::HostBlock::from_bytes(vec![0x22; BLOCK_BYTES]))
+            .expect("B 入宿主");
+    }
+    let free = r.leg.slots_free();
+    assert!(free > 0 && free < 8, "设备接近满（free={free}）才构成缺口");
+
+    let v = r
+        .plan_need(
+            Need {
+                // 缺口 = 3 槽（> A 的 2 块设备前缀，逼计划器继续找候选）
+                slots: free + 3,
+                snap_bytes: 0,
+                host_kv_slots: 0,
+                host_snap_slots: 0,
+                why: NeedWhy::Admit,
+            },
+            &Protected::default(),
+        )
+        .expect("计划");
+    let drops: Vec<(ChainHash, usize)> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Kv {
+                chain,
+                sink: Sink::Drop,
+                span,
+            } => Some((*chain, *span)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        drops.is_empty(),
+        "宿主/盘都有位时不许真丢内容，得 drops={drops:?} 全部票={:?} deny={:?}",
+        v.out,
+        v.deny
+    );
+    let hosts: Vec<(ChainHash, usize)> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Kv {
+                chain,
+                sink: Sink::Host,
+                span,
+            } => Some((*chain, *span)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !hosts.is_empty(),
+        "部分下沉链的设备前缀必须出 Host 票（不得 Drop），得 {hosts:?} deny={:?}",
+        v.deny
+    );
+    assert!(
+        hosts.iter().map(|(_, s)| *s).sum::<usize>() >= 3,
+        "缺口 3 槽必须全部由 Host 票覆盖，得 {hosts:?}"
+    );
+    let _ = (tail_a, tail_b);
 }

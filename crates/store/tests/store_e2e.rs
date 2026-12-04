@@ -47,7 +47,7 @@ async fn engine_offload(
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_offload(leg, &blocks); // 内容已丢 ⇒ 条目一并删
+            owl_store::abort_offload(leg, &blocks).expect("回滚"); // 内容已丢 ⇒ 条目一并删
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
@@ -70,7 +70,7 @@ async fn engine_onload(
     let conn = match face.swap(SwapDir::In, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_onload(leg, &cs, &slots); // 槽归还 + 条目删
+            owl_store::abort_onload(leg, &cs, &slots).expect("回滚"); // 槽归还 + 条目删
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(In) 失败:{e}"
             )));
@@ -116,14 +116,14 @@ fn plan_kv(l: &BlockLeg, need: Need) -> owl_store::Verdict {
     let state = StateStore::new(1, 0);
     let room = Room {
         host_enabled: l.host_enabled(),
-        host_kv_slots: l.host_free_slots(),
+        host_kv_slots: l.host_free_slots().expect("宿主空闲"),
         host_snap_slots: 0,
         disk_kv_slots: 0,
         disk_snap_slots: 0,
         disk_enabled: false,
         bulk_drop_when_tier_full: false,
     };
-    plan_capacity(l, &state, &LruPolicy, need, &[], &[], room)
+    plan_capacity(l, &state, &LruPolicy, need, &[], &[], room).expect("plan_capacity")
 }
 
 async fn seed(face: &mut CpuFace, ps: &[PieceSpec], slot: u32, seed: u8) {
@@ -333,7 +333,7 @@ async fn engine_offload_blocks(
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_offload(leg, &blocks);
+            owl_store::abort_offload(leg, &blocks).expect("回滚");
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
@@ -589,7 +589,7 @@ async fn host_room_between_goal_and_chain_span_prunes_host_first() {
         .await
         .expect("B 下沉");
     assert_eq!(l.slots_free(), 2);
-    assert_eq!(l.host_free_slots(), 3, "宿主余位 3 块");
+    assert_eq!(l.host_free_slots().expect("宿主空闲"), 3, "宿主余位 3 块");
 
     // 想要 4 个空闲槽 ⇒ 缺口 2 < 余位 3 < 最小可沉链 4。
     let v = plan_kv(&l, Need::kv(4, NeedWhy::Grow));
@@ -641,7 +641,7 @@ async fn no_disk_tier_collapses_chain_that_cannot_fit_host() {
     engine_offload(&mut l, &mut face, *b_cs.last().expect("B 链尾"))
         .await
         .expect("B 下沉");
-    assert_eq!(l.host_free_slots(), 0, "宿主满");
+    assert_eq!(l.host_free_slots().expect("宿主空闲"), 0, "宿主满");
 
     // 想要 5 个空闲槽 ⇒ 缺口 3；两条可沉链各 3 块都装不下宿主余位。
     let v = plan_kv(&l, Need::kv(5, NeedWhy::Grow));
@@ -699,7 +699,11 @@ async fn host_prune_uses_multi_block_span() {
     let _c_cs = build_chain(&mut l, &toks(8000, 4)).await;
     assert_eq!((h_cs.len(), a_cs.len()), (10, 4));
     assert_eq!(l.slots_free(), 4, "H 下沉后空出 10，A+C 用 8 ⇒ free 4");
-    assert_eq!(l.host_free_slots(), 2, "宿主 12 - H(10) = 余位 2");
+    assert_eq!(
+        l.host_free_slots().expect("宿主空闲"),
+        2,
+        "宿主 12 - H(10) = 余位 2"
+    );
 
     // 想要 6 个空闲槽 ⇒ 缺口 = 6 - 4 = 2；候选链 A 跨度 4 > 余位 2。
     let v = plan_kv(&l, Need::kv(6, NeedWhy::Grow));
@@ -808,7 +812,7 @@ async fn host_room_target_sums_the_lru_prefix() {
     let _a_cs = build_chain(&mut l, &toks(4000, 1)).await;
     let _c_cs = build_chain(&mut l, &toks(8000, 4)).await;
     assert_eq!(l.slots_free(), 3);
-    assert_eq!(l.host_free_slots(), 2);
+    assert_eq!(l.host_free_slots().expect("宿主空闲"), 2);
 
     // 想要 5 个空闲槽 ⇒ 缺口 2；LRU 前缀 = A(1) + C(4) = 5 ⇒ 需余位 5。
     let v = plan_kv(&l, Need::kv(5, NeedWhy::Grow));
@@ -1322,7 +1326,8 @@ async fn gpu_only_planner_drops_without_lower_tier() {
         &[],
         &[],
         room,
-    );
+    )
+    .expect("plan_capacity");
     assert!(v.deny.is_none(), "可丢面足够 ⇒ 不拒：{:?}", v.deny);
     assert!(!v.out.is_empty(), "单池缺口必须出 Drop 票");
     assert!(
@@ -1333,6 +1338,114 @@ async fn gpu_only_planner_drops_without_lower_tier() {
     assert!(
         v.out.iter().map(|o| o.kv_span()).sum::<usize>() >= 2,
         "Drop 面应覆盖缺口：{:?}",
+        v.out
+    );
+}
+
+/// **宿主侧同律（2026-12-03）**：宿主满、要 KV 位时，**先让快照让位**
+/// （能搬盘就搬盘，搬不动才丢），不许直接把宿主 KV 丢掉。
+///
+/// 盘侧早已有"快照绝不再逐 KV"；宿主侧一直是"快照躺着不动、KV 被丢"，
+/// 6×40K 规模实测丢了 15,714 块 KV 而盘上还空着 2.3 GiB。
+#[tokio::test]
+async fn host_relief_evicts_snapshots_before_kv() {
+    let mut face = CpuFace::new();
+    let ps = pieces(&mut face, 3).await;
+    let block_bytes = PIECE_BYTES * 2;
+    let mut l = BlockLeg::open(LegConfig {
+        slots: 3,
+        block_tokens: PAGE_TOKENS,
+        block_bytes,
+        cache: owl_store::CachePolicy::Cap(6),
+        host_bytes: block_bytes * 3,
+        class: BlockClass::KvPage,
+        label: "snap-before-kv",
+    })
+    .expect("开腿");
+    l.attach_pool(PoolLayout {
+        class: BlockClass::KvPage,
+        epoch: 1,
+        pieces: ps,
+    })
+    .expect("注册布局");
+    // 设备三槽占满（每链 1 块）。
+    let toks = |base: u32| -> Vec<u32> { (base..base + PAGE_TOKENS as u32).collect() };
+    for base in [0u32, 4000, 8000] {
+        let _ = build_chain(&mut l, &toks(base)).await;
+    }
+    assert_eq!(l.slots_free(), 0, "设备应已满");
+
+    // 宿主里有一张快照（占 2 个 KV 槽的字节量）。
+    let mut state = StateStore::new(1, 0);
+    let snap = owl_store::SnapKey::at_boundary(ChainHash::new(0x5AA5));
+    state.register_snap_owned_role(
+        snap,
+        block_bytes * 2,
+        owl_store::Tier::Host,
+        owl_store::SnapDurability::Durable,
+        7,
+        PAGE_TOKENS,
+        owl_store::SnapRole::History,
+    );
+
+    let room = |disk_snap: usize| Room {
+        host_enabled: true,
+        host_kv_slots: 0, // 宿主满
+        host_snap_slots: 0,
+        disk_kv_slots: 0,
+        disk_snap_slots: disk_snap,
+        disk_enabled: true,
+        bulk_drop_when_tier_full: false,
+    };
+    // ① 有盘位 ⇒ 快照搬盘（内容不丢），不出 KV Drop 票。
+    let v = plan_capacity(
+        &l,
+        &state,
+        &LruPolicy,
+        Need::kv(1, NeedWhy::Grow),
+        &[],
+        &[],
+        room(1),
+    )
+    .expect("plan_capacity");
+    let snaps: Vec<Sink> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Snap { sink, .. } => Some(*sink),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snaps, vec![Sink::Disk], "宿主快照应先溢盘：{:?}", v.out);
+    assert!(
+        !v.out.iter().any(|o| matches!(o, EvictOut::Kv { sink: Sink::Drop, .. })),
+        "有快照可让位时不许丢 KV：{:?}",
+        v.out
+    );
+
+    // ② 盘也满 ⇒ 快照直接丢（仍是快照先走），KV 不动。
+    let v = plan_capacity(
+        &l,
+        &state,
+        &LruPolicy,
+        Need::kv(1, NeedWhy::Grow),
+        &[],
+        &[],
+        room(0),
+    )
+    .expect("plan_capacity");
+    let snaps: Vec<Sink> = v
+        .out
+        .iter()
+        .filter_map(|o| match o {
+            EvictOut::Snap { sink, .. } => Some(*sink),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snaps, vec![Sink::Drop], "无盘位 ⇒ 丢快照：{:?}", v.out);
+    assert!(
+        !v.out.iter().any(|o| matches!(o, EvictOut::Kv { sink: Sink::Drop, .. })),
+        "快照让位后不许再丢 KV：{:?}",
         v.out
     );
 }
@@ -1367,7 +1480,7 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
     engine_offload(&mut l, &mut face, *h.last().expect("H 链尾"))
         .await
         .expect("H 下沉");
-    assert_eq!(l.host_free_slots(), 0, "宿主应已满");
+    assert_eq!(l.host_free_slots().expect("宿主空闲"), 0, "宿主应已满");
     // A(冷) + C(热) 占满设备。
     let a = build_chain(&mut l, &toks(4000)).await;
     let _c = build_chain(&mut l, &toks(8000)).await;
@@ -1391,7 +1504,8 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
         &[],
         &[],
         room,
-    );
+    )
+    .expect("plan_capacity");
     assert!(v.deny.is_none(), "级联可满足 ⇒ 不拒：{:?}", v.deny);
     let sinks: Vec<Sink> = v.out.iter().map(|o| o.sink()).collect();
     assert_eq!(
@@ -1478,7 +1592,8 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
         &[],
         &[],
         room,
-    );
+    )
+    .expect("plan_capacity");
     assert!(v.deny.is_none(), "级联可满足 ⇒ 不拒：{:?}", v.deny);
     assert_eq!(v.out.len(), 1, "宿主满时先只出溢盘票：{:?}", v.out);
     assert!(
@@ -1519,7 +1634,8 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
         &[],
         &[],
         room,
-    );
+    )
+    .expect("plan_capacity");
     assert!(v2.deny.is_none(), "第二拍应可满足：{:?}", v2.deny);
     assert!(
         v2.out
@@ -1584,7 +1700,8 @@ fn two_tier_host_snapshot_relief_respects_role() {
         &[],
         &[],
         room,
-    );
+    )
+    .expect("plan_capacity");
     assert!(v.deny.is_none(), "应可满足：{:?}", v.deny);
     assert!(
         v.out
@@ -1642,7 +1759,8 @@ fn two_tier_host_snapshot_relief_respects_role() {
         &[],
         &[],
         room,
-    );
+    )
+    .expect("plan_capacity");
     assert!(v.deny.is_none(), "应可满足：{:?}", v.deny);
     assert!(
         v.out

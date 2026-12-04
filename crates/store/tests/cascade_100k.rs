@@ -54,7 +54,7 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         l.put_host(tail, HostBlock::zeroed(BLOCK_BYTES))
             .expect("入宿主");
     }
-    assert_eq!(l.host_free_slots(), 0, "宿主应满");
+    assert_eq!(l.host_free_slots().expect("宿主空闲"), 0, "宿主应满");
 
     let state = StateStore::new(1, 0);
     let room_disk = Room {
@@ -74,7 +74,8 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         &[],
         &[],
         room_disk,
-    );
+    )
+    .expect("plan_capacity");
     eprintln!("[cascade] 宿主满 + 盘有空 ⇒ {:?}", v.out);
     assert!(
         v.out.iter().any(|o| o.sink() == Sink::Disk),
@@ -91,8 +92,12 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         disk.commit_spill(&plan).expect("盘落账");
         drop(buf);
     }
-    assert_eq!(disk.free_slots(), 0, "盘应满");
-    assert_eq!(l.host_free_slots(), PAGES, "宿主应空出来");
+    assert_eq!(disk.free_slots().expect("盘空闲"), 0, "盘应满");
+    assert_eq!(
+        l.host_free_slots().expect("宿主空闲"),
+        PAGES,
+        "宿主应空出来"
+    );
 
     // ④ 再把设备填满；此时 GPU 满、Host 空、Disk 满 ⇒ 最后一级 Drop。
     let b: Vec<ChainHash> = (0..PAGES)
@@ -103,9 +108,9 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
     eprintln!(
         "[cascade] before drop: slots_free={} host_free={} host_candidates={} disk_free={}",
         l.slots_free(),
-        l.host_free_slots(),
+        l.host_free_slots().expect("宿主空闲"),
         l.host_chain_candidates(&[]).len(),
-        disk.free_slots()
+        disk.free_slots().expect("盘空闲")
     );
     let room_drop = Room {
         host_enabled: true,
@@ -124,7 +129,8 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         &[],
         &[],
         room_drop,
-    );
+    )
+    .expect("plan_capacity");
     eprintln!("[cascade] 三层都满 ⇒ {:?}", v.out);
     assert!(
         v.out.iter().any(|o| o.sink() == Sink::Drop),
