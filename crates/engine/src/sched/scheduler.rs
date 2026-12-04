@@ -1324,7 +1324,53 @@ impl<D: DeviceClient> Engine<D> {
                 Some(protect),
             )
             .await?;
-            self.memory.ensure_for_len(session_id, grant, target)?;
+            match self.memory.ensure_for_len(session_id, grant, target) {
+                Ok(_) => {}
+                Err(second) => {
+                    // **池够就必须服务**（2026-12-04 用户裁决）：
+                    // 二次腾位仍失败只有两种可能 ——
+                    //   ① 池总量装不下本请求（真超池）；
+                    //   ② 池够，但可逐面被“本会话自己的旧链”锁住
+                    //      （本轮 `cached == 0` 时它没有任何复用价值）。
+                    // ① 响亮报容量；② 把旧链还给缓存面后强制逐一轮，再试。
+                    let page = self.device.page1().max(1);
+                    let need_blocks = target.div_ceil(page);
+                    let total = self.memory.bank.slots_total();
+                    if need_blocks > total {
+                        return Err(ModelError::Msg(format!(
+                            "容量不足：本请求需 {need_blocks} 块 > 池总量 {total} 块\
+                             （ctx {} tok / 页 {page}）—— 缩小上下文或扩容",
+                            target
+                        )));
+                    }
+                    let cached = self.ingress.active_cached_len(turn).unwrap_or(0);
+                    if cached == 0 {
+                        // 本轮零复用：旧链是纯缓存，先还给缓存面（可被驱逐/下沉）。
+                        owl_shared::log_warn!(
+                            "store",
+                            "turn {turn} 起点分配二次失败且本轮零复用 ⇒ 释放会话 {session_id:#x} \
+                             旧链（{} 块）再强制腾位",
+                            self.memory.session(session_id).map(|s| s.block_hashes.len()).unwrap_or(0)
+                        );
+                        self.memory.bank.reset_session_for_rebuild(session_id)?;
+                    }
+                    let (_n, freed) = self
+                        .memory
+                        .evict_cold_sessions(
+                            &mut self.device,
+                            &self.ingress,
+                            need_blocks,
+                            session_id,
+                        )
+                        .await;
+                    self.memory.sync_pool_account(&self.ingress)?;
+                    owl_shared::log_warn!(
+                        "store",
+                        "turn {turn} 起点分配二次失败 ⇒ 强制腾位后重试（释放 {freed} 槽；原错: {second}）"
+                    );
+                    self.memory.ensure_for_len(session_id, grant, target)?;
+                }
+            }
         }
         Ok(())
     }
