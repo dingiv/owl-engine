@@ -250,17 +250,19 @@ impl<K: DiskKey> DiskTier<K> {
         self.resident.len()
     }
 
-    /// 还能装几个块。
-    pub fn free_slots(&self) -> usize {
+    /// 还能装几个块。共享预算锁中毒 ⇒ `Invariant` 上抛（F7，不回退本地口径）。
+    pub fn free_slots(&self) -> StoreResult<usize> {
         if self.is_disabled() {
-            return 0;
+            return Ok(0);
         }
-        let available = self
-            .shared
-            .as_ref()
-            .and_then(|b| b.lock().ok().map(|g| g.available_bytes()))
-            .unwrap_or_else(|| self.budget_bytes.saturating_sub(self.used));
-        available / self.block_bytes
+        let available = match self.shared.as_ref() {
+            Some(b) => b
+                .lock()
+                .map_err(|_| StoreError::Invariant("共享层预算锁中毒".into()))?
+                .available_bytes(),
+            None => self.budget_bytes.saturating_sub(self.used),
+        };
+        Ok(available / self.block_bytes)
     }
 
     /// 累计驱逐字节(报告面)。
@@ -467,9 +469,6 @@ impl<K: DiskKey> DiskTier<K> {
         }
         Ok(())
     }
-
-    /// 溢写失败回滚(调用方删 tmp;本层无账变化 —— 幂等)。
-    pub fn abort_spill(&self, _plan: &SpillPlanOf<K>) {}
 
     /// **重挂计划**(前缀无感删除的盘层半):`(旧路径, 新路径)`。
     ///
@@ -832,8 +831,8 @@ mod tests {
         let k = SnapKey::at_boundary(ChainHash::new(2));
         let p = snap.plan_spill(k).expect("快照计划");
         snap.commit_spill(&p).expect("快照落账");
-        assert_eq!(kv.free_slots(), 0, "两腿合计吃满总池");
-        assert_eq!(snap.free_slots(), 0, "两腿合计吃满总池");
+        assert_eq!(kv.free_slots().expect("盘空闲槽"), 0, "两腿合计吃满总池");
+        assert_eq!(snap.free_slots().expect("盘空闲槽"), 0, "两腿合计吃满总池");
         assert!(
             snap.plan_spill(SnapKey::at_boundary(ChainHash::new(3)))
                 .is_err(),

@@ -16,6 +16,11 @@ impl Store {
         self.rel.slots_total()
     }
 
+    /// 单槽字节（KV 设备/宿主块几何）。
+    pub fn slot_bytes(&self) -> usize {
+        self.rel.slot_bytes()
+    }
+
     /// KV 腿报告。
     pub fn leg_stats(&self) -> crate::leg::LegStats {
         self.rel.leg_stats()
@@ -64,7 +69,7 @@ impl Store {
         &self,
         need: crate::hooks::Need,
         protect: &crate::Protected,
-    ) -> crate::hooks::Verdict {
+    ) -> crate::StoreResult<crate::hooks::Verdict> {
         self.rel.plan_need(need, protect)
     }
 
@@ -190,7 +195,7 @@ impl Store {
     }
 
     /// 宿主可用字节。
-    pub fn host_available_bytes(&self) -> usize {
+    pub fn host_available_bytes(&self) -> crate::StoreResult<usize> {
         self.rel.host_available_bytes()
     }
 
@@ -204,8 +209,17 @@ impl Store {
     }
 
     /// 宿主空闲槽。
-    pub fn host_free_slots(&self) -> usize {
+    pub fn host_free_slots(&self) -> crate::StoreResult<usize> {
         self.rel.host_free_slots()
+    }
+
+    /// **宿主满时优先溢写到磁盘的块**（engine 执行 host→disk，不在此丢内容）。
+    pub fn host_spill_candidates(
+        &self,
+        protect: &[crate::ChainHash],
+        limit: usize,
+    ) -> Vec<crate::ChainHash> {
+        self.rel.host_spill_candidates(protect, limit)
     }
 
     /// 宿主总槽。
@@ -257,7 +271,7 @@ impl Store {
     }
 
     /// 准入 Grant 报告。
-    pub fn report(&self) -> crate::StoreReport {
+    pub fn report(&self) -> crate::StoreResult<crate::StoreReport> {
         self.rel.report()
     }
 
@@ -267,12 +281,12 @@ impl Store {
     }
 
     /// 记录召回。
-    pub fn note_recall(&self, selected: &[crate::ChainHash]) {
+    pub fn note_recall(&self, selected: &[crate::ChainHash]) -> crate::StoreResult<()> {
         self.rel.note_recall(selected)
     }
 
     /// 中止 KV 下沉。
-    pub fn abort_offload(&mut self, blocks: &[(crate::ChainHash, u32)]) {
+    pub fn abort_offload(&mut self, blocks: &[(crate::ChainHash, u32)]) -> crate::StoreResult<()> {
         self.rel.abort_offload(blocks)
     }
     /// 从链尾裁块。
@@ -327,7 +341,11 @@ impl Store {
     }
 
     /// 中止回灌。
-    pub fn abort_onload(&mut self, chains: &[crate::ChainHash], slots: &[u32]) {
+    pub fn abort_onload(
+        &mut self,
+        chains: &[crate::ChainHash],
+        slots: &[u32],
+    ) -> crate::StoreResult<()> {
         self.rel.abort_onload(chains, slots)
     }
 
@@ -352,6 +370,35 @@ impl Store {
         chains: &[crate::ChainHash],
     ) -> crate::StoreResult<crate::BlockOutPlan> {
         self.rel.plan_kv_offload_blocks(chains)
+    }
+
+    /// 规划 A 设备 ↔ B 宿主 swap（store 出片；engine 执行临时宿主 DMA）。
+    pub fn plan_swap_kv(
+        &self,
+        out: &[crate::ChainHash],
+        incoming: &[crate::ChainHash],
+    ) -> crate::StoreResult<crate::SwapKvPlan> {
+        self.rel.plan_swap_kv(out, incoming)
+    }
+
+    /// 提交 swap（槽保持 1 引用，不在 offload/onload 两边拆账）。
+    pub fn commit_swap_kv(
+        &mut self,
+        out: &[(crate::ChainHash, u32)],
+        incoming: &[crate::ChainHash],
+        out_host: crate::SlotTable,
+        in_host: crate::SlotTable,
+    ) -> crate::StoreResult<()> {
+        self.rel.commit_swap_kv(out, incoming, out_host, in_host)
+    }
+
+    /// 带请求保护面的逐块下沉计划（宿主让位不得 drop 请求自身前缀）。
+    pub fn plan_kv_offload_blocks_scoped(
+        &mut self,
+        chains: &[crate::ChainHash],
+        protect: &[crate::ChainHash],
+    ) -> crate::StoreResult<crate::BlockOutPlan> {
+        self.rel.plan_kv_offload_blocks_scoped(chains, protect)
     }
 
     /// 取宿主内容。

@@ -45,9 +45,19 @@ impl SlotPool {
 
     /// 取一个槽(**引用置 1**;调用方即成为持有者)。池空 = 响亮拒。
     pub(crate) fn acquire(&mut self) -> StoreResult<u32> {
-        let slot = self.free.pop_front().ok_or_else(|| {
-            StoreError::Exhausted(format!("槽池耗尽(共 {} 槽,无自由槽)", self.refs.len()))
-        })?;
+        let Some(slot) = self.free.pop_front() else {
+            let bt = std::backtrace::Backtrace::force_capture();
+            owl_shared::log_error!(
+                "kv-slot",
+                "槽池耗尽:refs={} free={} 调用栈:\n{bt}",
+                self.refs.len(),
+                self.free.len()
+            );
+            return Err(StoreError::Exhausted(format!(
+                "槽池耗尽(共 {} 槽,无自由槽)",
+                self.refs.len()
+            )));
+        };
         self.refs[slot as usize] = 1;
         Ok(slot)
     }

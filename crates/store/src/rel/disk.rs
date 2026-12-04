@@ -109,7 +109,7 @@ impl Rel {
     }
 
     /// KV 盘层空闲槽数（未接线 = 0）。
-    pub fn kv_disk_free_slots(&self) -> usize {
+    pub fn kv_disk_free_slots(&self) -> StoreResult<usize> {
         self.disk.kv_disk_free_slots()
     }
 
@@ -144,8 +144,14 @@ impl Rel {
     }
 
     /// KV 溢写记账。
+    ///
+    /// **顺带同步树上的盘层标记**（`Entry::on_disk`）：`slot = None` 的条目
+    /// 到底是 Host 还是 Disk，只有盘层知道；树记下这一位，删条目时才能
+    /// 区分"宿主副本缺失"（账漂）与"本来就只有盘副本"（正常收尾）。
     pub fn kv_disk_commit_spill(&mut self, plan: &SpillPlanOf<ChainHash>) -> StoreResult<()> {
-        self.disk.kv_disk_commit_spill(plan)
+        self.disk.kv_disk_commit_spill(plan)?;
+        self.leg.set_disk_backed(plan.key, true);
+        Ok(())
     }
 
     /// 制定 KV 回填计划。
@@ -153,9 +159,11 @@ impl Rel {
         self.disk.kv_disk_plan_fill(key)
     }
 
-    /// KV 回填记账。
+    /// KV 回填记账（盘副本仍在 ⇒ 树上的盘层标记保持）。
     pub fn kv_disk_commit_fill(&mut self, key: ChainHash) -> StoreResult<()> {
-        self.disk.kv_disk_commit_fill(key)
+        self.disk.kv_disk_commit_fill(key)?;
+        self.leg.set_disk_backed(key, true);
+        Ok(())
     }
 
     /// KV 盘层逐出计划（未接线 = 空计划）。
@@ -190,9 +198,46 @@ impl Rel {
         plan
     }
 
+    /// **结算离树孤儿**：树条目已删、盘上仍有副本 ⇒ 盘层出账并把路径交给
+    /// engine 删除（store 不做 I/O）。
+    ///
+    /// 为什么必须结算：树是身份索引，条目一离树，盘文件就再也匹配不到 ——
+    /// 它会一直占着盘预算，直到 LRU 逐出或下次启动扫孤儿（2026-12-03 现场
+    /// 观察到 `by_session: {session: null, kv_blocks: 80}` 就是这么来的）。
+    ///
+    /// 调用点 = engine 的安全点（turn 收口 / 空转），不在 plan 路径上。
+    pub fn settle_disk_orphans(&mut self) -> StoreResult<usize> {
+        let orphans = self.leg.take_disk_orphans();
+        if orphans.is_empty() {
+            return Ok(0);
+        }
+        let mut dropped = 0usize;
+        for key in orphans {
+            // 盘上可能已被别的路径先逐掉（幂等）：仍然尝试一次 commit。
+            if let Some(path) = self.kv_disk_path_of(key) {
+                self.disk.push_unlink(path.to_path_buf());
+            }
+            self.kv_disk_commit_evict(&[key]);
+            dropped += 1;
+        }
+        Ok(dropped)
+    }
+
+    /// 取走「已出账、待 engine 删除」的盘文件路径。
+    pub fn take_disk_unlinks(&mut self) -> Vec<std::path::PathBuf> {
+        self.disk.take_unlinks()
+    }
+
     /// KV 盘层逐出记账/删账（返回释放字节；未接线 = 0）。
+    ///
+    /// 盘文件真的没了 ⇒ 树上的盘层标记一起清（此后该条目若还 `slot = None`，
+    /// 内容就真的失联了，删条目必须计入 `host_drop_missing` 响亮告警）。
     pub fn kv_disk_commit_evict(&mut self, keys: &[ChainHash]) -> usize {
-        self.disk.kv_disk_commit_evict(keys)
+        let freed = self.disk.kv_disk_commit_evict(keys);
+        for k in keys {
+            self.leg.set_disk_backed(*k, false);
+        }
+        freed
     }
 
     /// KV 盘层触达。
@@ -218,16 +263,60 @@ impl Rel {
     }
 
     /// 状态腿盘层空闲槽数（未接线 / 未注册快照布局 = 0）。
-    pub fn snap_disk_free_slots(&self) -> usize {
+    pub fn snap_disk_free_slots(&self) -> StoreResult<usize> {
         if !self.snap_disk_enabled() {
-            return 0;
+            return Ok(0);
         }
-        self.disk.snap.as_ref().map_or(0, |d| d.free_slots())
+        match self.disk.snap.as_ref() {
+            Some(d) => d.free_slots(),
+            None => Ok(0),
+        }
     }
 
     /// 状态腿盘层配额字节（0 = 未接线）。
     pub fn snap_disk_budget_bytes(&self) -> usize {
         self.disk.snap_disk_budget_bytes()
+    }
+
+    /// **boot 缩容计划**（策略在 store，engine 只执行文件删除）。
+    ///
+    /// 预算直接取已挂接磁盘层的总池，调用方不需要再传 `disk_pool_size`；
+    /// 遍历、分叉停手、快照配对、剩余快照淘汰都在
+    /// [`crate::boot_trim::plan_boot_disk_trim`] 内完成。
+    pub fn plan_boot_disk_trim(
+        &self,
+        indices: &[crate::disk_index::ChainIndex],
+        index_stamps: &[u64],
+        kv: &[crate::boot_trim::DiskResident<crate::ChainHash>],
+        snaps: &[crate::boot_trim::DiskResident<crate::SnapKey>],
+    ) -> StoreResult<crate::boot_trim::BootDiskTrimPlan> {
+        let kv_block_bytes = self
+            .kv_disk_block_bytes()
+            .ok_or_else(|| StoreError::Invariant("boot 缩容:KV 盘层未接线(无单块字节)".into()))?;
+        // 快照腿可以**未接线**（只开 KV 盘层的小档）：此时盘上不应有快照。
+        // 旧实现无条件 Invariant ⇒ 只接 KV 腿的档位在 boot 直接失败（2026-12-04
+        // 引擎回归门抓到）。盘上确有快照却无腿 = 真账不平，仍响亮拒。
+        let snap_block_bytes = match self.snap_disk_block_bytes() {
+            Some(b) => b,
+            None if snaps.is_empty() => 1, // 占位：本拍不参与快照计算
+            None => {
+                return Err(StoreError::Invariant(
+                    "boot 缩容:盘上有快照但快照盘层未接线".into(),
+                ))
+            }
+        };
+        crate::boot_trim::plan_boot_disk_trim(
+            indices,
+            index_stamps,
+            kv,
+            snaps,
+            crate::boot_trim::BootDiskGeometry {
+                page_tokens: self.leg.block_tokens(),
+                kv_block_bytes,
+                snap_block_bytes,
+                budget_bytes: self.kv_disk_budget_bytes(),
+            },
+        )
     }
 
     /// 状态腿盘层根目录。
@@ -308,9 +397,19 @@ impl Rel {
                 .snap_session(*k)
                 .is_some_and(|(session, _)| active_sessions.contains(&session))
         };
-        let mut plan = d.plan_evict_where(need_bytes, protect, |k| !is_active(k));
+        // A4：盘层删除只允许无主内容；软 holder 只能留在盘上，
+        // 不能把最后一份副本删掉（布局键由下一次 reclassify/reconcile 清残影）。
+        let is_held = |k: &SnapKey| {
+            self.snapshot
+                .state
+                .snap_holders(*k)
+                .is_some_and(|hs| !hs.is_empty())
+        };
+        let mut plan = d.plan_evict_where(need_bytes, protect, |k| !is_active(k) && !is_held(k));
         if plan.freed_bytes < need_bytes {
-            let more = d.plan_evict_where(need_bytes - plan.freed_bytes, protect, is_active);
+            let more = d.plan_evict_where(need_bytes - plan.freed_bytes, protect, |k| {
+                is_active(k) && !is_held(k)
+            });
             plan.freed_bytes += more.freed_bytes;
             plan.victims.extend(more.victims);
         }
@@ -333,11 +432,17 @@ impl Rel {
             return DiskEvictPlanOf::default();
         };
         d.plan_evict_where(need_bytes, protect, |k| {
-            !self
+            let held = self
                 .snapshot
                 .state
-                .snap_session(*k)
-                .is_some_and(|(session, _)| exclude_sessions.contains(&session))
+                .snap_holders(*k)
+                .is_some_and(|hs| !hs.is_empty());
+            !held
+                && !self
+                    .snapshot
+                    .state
+                    .snap_session(*k)
+                    .is_some_and(|(session, _)| exclude_sessions.contains(&session))
         })
     }
 
@@ -355,7 +460,7 @@ impl Rel {
             if self.snapshot.state.locate(*key) != Some(Tier::Disk) {
                 continue;
             }
-            self.snapshot.state.drop_snap(*key)?;
+            let _ = self.snapshot.state.drop_snap_force(*key)?;
             forgotten += 1;
         }
         if forgotten > 0 {
@@ -425,8 +530,9 @@ impl Rel {
     ///
     /// 直接投影 [`Self::snap_victim_order`](与容量调度同一份判据)的前 `limit` 条,
     /// 带**会话归属**与**边界深度** —— 真机上可直接看"同会话深者先走"是否生效。
-    pub fn snap_evict_preview(&self, limit: usize) -> Vec<SnapEvictPreview> {
-        self.snap_victim_order(&[])
+    pub fn snap_evict_preview(&self, limit: usize) -> StoreResult<Vec<SnapEvictPreview>> {
+        Ok(self
+            .snap_victim_order(&[])?
             .into_iter()
             .take(limit)
             .map(|k| {
@@ -444,7 +550,7 @@ impl Rel {
                         .unwrap_or(crate::state::SnapRole::History),
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// **按盘上索引重建树**(S6.1;boot 扫完 `.idx` 后调用)。
@@ -555,6 +661,11 @@ impl Rel {
             let inserted = self
                 .leg
                 .register_chain_offloaded_tagged(&prefix.tokens, &prefix.tags)?;
+            // 这些块的内容**就在盘上**（`disk.contains` 逐个校验过）⇒
+            // 树上打盘层标记，删条目时才不会被误记成"宿主副本缺失"。
+            for h in &inserted {
+                self.leg.set_disk_backed(*h, true);
+            }
             rep.chains += 1;
             rep.blocks += inserted.len();
             rep.kept.extend(inserted);

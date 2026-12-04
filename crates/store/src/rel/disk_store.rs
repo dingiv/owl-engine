@@ -15,6 +15,11 @@ pub struct DiskStore {
     pub(crate) kv: Option<DiskTier<ChainHash>>,
     /// 快照盘层（`None` = 未接线）。
     pub(crate) snap: Option<DiskTier<SnapKey>>,
+    /// **已出账、待 engine 删除**的盘文件（store 不做 I/O；engine 安全点取走）。
+    ///
+    /// 入队时机 = `Rel::settle_disk_orphans`（树条目已离树、盘上还有副本）
+    /// 与盘层逐出。出队 = engine 的 `PendingUnlinks::enqueue`。
+    unlinks: Vec<std::path::PathBuf>,
 }
 
 impl DiskStore {
@@ -23,10 +28,22 @@ impl DiskStore {
         Self {
             kv: None,
             snap: None,
+            unlinks: Vec::new(),
         }
     }
 
     /// KV 盘层是否有该链内容。
+    /// 登记一条已出账的待删文件（幂等去重交给调用方）。
+    pub(crate) fn push_unlink(&mut self, path: std::path::PathBuf) {
+        self.unlinks.push(path);
+    }
+
+    /// 取走待删文件（engine 转交给 `PendingUnlinks`）。
+    pub(crate) fn take_unlinks(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.unlinks)
+    }
+
+    /// KV 盘上是否有该块。
     pub fn kv_disk_contains(&self, key: ChainHash) -> bool {
         self.kv.as_ref().is_some_and(|d| d.contains(key))
     }
@@ -37,8 +54,11 @@ impl DiskStore {
     }
 
     /// KV 盘层空闲槽。
-    pub fn kv_disk_free_slots(&self) -> usize {
-        self.kv.as_ref().map_or(0, |d| d.free_slots())
+    pub fn kv_disk_free_slots(&self) -> StoreResult<usize> {
+        match self.kv.as_ref() {
+            Some(d) => d.free_slots(),
+            None => Ok(0),
+        }
     }
 
     /// KV 盘层预算字节。
@@ -258,9 +278,9 @@ impl DiskStore {
         let attach = DiskAttach {
             kv_root,
             snap_root,
-            kv_slots: kv.free_slots(),
+            kv_slots: kv.free_slots()?,
             snap_slots: if snap_block_bytes > 0 {
-                snap.free_slots()
+                snap.free_slots()?
             } else {
                 0
             },

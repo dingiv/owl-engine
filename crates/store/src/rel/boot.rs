@@ -67,7 +67,7 @@ impl Rel {
         // 不符 = 两处算式漂了(响亮拒,不是静默采信任何一方)。
         {
             let want = budget.tier_budget();
-            let got = crate::tier::book_lock(&ledger).tiers().budget();
+            let got = crate::tier::book_lock(&ledger)?.tiers().budget();
             if got != want {
                 return Err(StoreError::Budget(format!(
                     "账本预算与分解不符:账本 {got:?} ≠ 分解 {want:?}(boot 的算式与 `BudgetInputs` 漂了)"
@@ -80,6 +80,7 @@ impl Rel {
         // 两条腿各自保留驻留表/键空间，但物理预算记在同一本 `SharedTierBudget`。
         let host_budget = crate::shared_budget::SharedTierBudget::new(inputs.host_bytes);
         Ok(Self {
+            snap_plan: crate::snap_plan::SnapPlanCfg::default(),
             leg: BlockLeg::open_planes_shared(kv_cfg, world, host_budget.clone())?,
             index: None,
             snapshot: SnapshotStore::new(state, HostTier::new_shared(1, host_budget)?),

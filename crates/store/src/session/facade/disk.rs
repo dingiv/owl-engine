@@ -39,6 +39,29 @@ impl Store {
         self.rel.adopt_disk_chains(chains)
     }
 
+    /// **结算离树孤儿**（树条目已删、盘上还有副本）⇒ 盘层出账 + 待删路径。
+    ///
+    /// engine 在安全点（turn 收口 / 空转）调用；随后用
+    /// [`Self::take_disk_unlinks`] 取走路径并交给自己的 `PendingUnlinks`。
+    pub fn settle_disk_orphans(&mut self) -> crate::StoreResult<usize> {
+        self.rel.settle_disk_orphans()
+    }
+
+    /// 取走「已出账、待删除」的盘文件路径。
+    pub fn take_disk_unlinks(&mut self) -> Vec<std::path::PathBuf> {
+        self.rel.take_disk_unlinks()
+    }
+
+    /// **快照布局规划器配置注入**（`[store.gdn]` 密度/尾窗/铁钉；boot 调一次）。
+    pub fn set_snap_plan_cfg(&mut self, cfg: crate::snap_plan::SnapPlanCfg) {
+        self.rel.set_snap_plan_cfg(cfg);
+    }
+
+    /// 当前布局规划器配置（报告/诊断）。
+    pub fn snap_plan_cfg(&self) -> crate::snap_plan::SnapPlanCfg {
+        self.rel.snap_plan_cfg()
+    }
+
     /// 盘上是否有该 KV。
     pub fn kv_disk_contains(&self, key: crate::ChainHash) -> bool {
         self.rel.kv_disk_contains(key)
@@ -67,6 +90,18 @@ impl Store {
     /// KV 盘预算。
     pub fn kv_disk_budget_bytes(&self) -> usize {
         self.rel.kv_disk_budget_bytes()
+    }
+
+    /// **boot 缩容计划**（遍历/分叉停手/快照配对全在 store；engine 只删文件）。
+    pub fn plan_boot_disk_trim(
+        &self,
+        indices: &[crate::disk_index::ChainIndex],
+        index_stamps: &[u64],
+        kv: &[crate::boot_trim::DiskResident<crate::ChainHash>],
+        snaps: &[crate::boot_trim::DiskResident<crate::SnapKey>],
+    ) -> crate::StoreResult<crate::boot_trim::BootDiskTrimPlan> {
+        self.rel
+            .plan_boot_disk_trim(indices, index_stamps, kv, snaps)
     }
 
     /// 盘上活路径。
@@ -176,12 +211,12 @@ impl Store {
     }
 
     /// 盘上 KV 空闲块位。
-    pub fn kv_disk_free_slots(&self) -> usize {
+    pub fn kv_disk_free_slots(&self) -> crate::StoreResult<usize> {
         self.rel.kv_disk_free_slots()
     }
 
     /// 盘上快照空闲位。
-    pub fn snap_disk_free_slots(&self) -> usize {
+    pub fn snap_disk_free_slots(&self) -> crate::StoreResult<usize> {
         self.rel.snap_disk_free_slots()
     }
 

@@ -24,6 +24,12 @@ Rel(关系层门面)  身份映射 · 召回语义(Exact / ContextOnly)· 换出
       · pool_budget(池容量/逐 token/固定项纯算式，2026-11-18)
 ```
 
+**分支账已删除（2026-12-03 D1）**：B0–B5 的 `BranchId` / `BranchState` /
+`KvStore.branch_leaf` / `SnapHolder::Branch` 全部移除。生命周期回到
+**会话级 `Session` holder**；KV 尾归属只由内容树与 `owners`（诊断）表达。
+原因：引擎对分支账零引用，但 `sync_active_branch` 仍在每请求/每次推进链的
+热路径上克隆历史；B6 已撤回公开 `session`/`branch`，内容路由由前缀树自然分叉。
+
 ### `Rel` 文件切分（2026-11-18）
 
 `Rel` 仍是唯一门面，生产实现按域落在 `src/rel/`：
@@ -41,6 +47,76 @@ rel/tests.rs    Rel 测试入口（helpers）+ tests/{admin,kv,state,disk,report
 ```
 
 子模块只 `impl Rel`，不引入第二套门面；字段仍私有，跨腿不变量留在关系层。
+
+### KV 三层迁移的统一计划（2026-12-03）
+
+所有 KV 跨层迁移必须先由 store 出计划，engine 只执行 I/O 并回 `commit_*`：
+
+```text
+Rel::plan_host_spill(need, protect) -> HostSpillPlan { snaps, chains }
+  → engine spill_snap / spill_kv（逐项 I/O）
+  → store.commit_*（盘账 + StateStore/树账同步）
+```
+
+`evict_cold_sessions` 不再允许把“已经在 Host/Disk、无设备块”的 victim 走
+`ZeroReuse` 整链 drop；这会把树里仍可复用的 234 块清掉。零复用前必须用
+会话 tokens 做公共前缀硬门。
+
+宿主让位时，**盘上已有同键副本**的快照不能走 `drop_snap_force`：那会把
+holder/role 和状态账一起删掉，盘文件变成无主死文件。正确动作 = 释放宿主
+副本 + 状态层降为 `Tier::Disk`（零 I/O）；只有盘上也没有副本才整体出账。
+溢写候选的链间次序必须与 `host_prune_candidates` 同源：最冷叶先走，
+不能使用 `tree.leaves()` 的哈希迭代序。
+
+**boot 缩容也只允许部分删**：只有 tail 未被更长索引续写的**叶**参与；
+从叶向根走，遇到 `parent -> ≥2 个不同 child` 的**分叉**立即停手；单 child
+的前缀不是分叉，可继续沿同一枝删。删 KV 边界时同步删该边界快照。禁止
+按 `ChainIndex` 删整条链。所有叶都停在分叉点仍超预算 ⇒ WARN + 指标，
+**继续启动**：Disk 只是 cache，不是单请求的 KV 资源；运行时写盘再按 LRU
+腾位。
+
+策略唯一产地 = `crates/store/src/boot_trim.rs::plan_boot_disk_trim`；
+`Store::plan_boot_disk_trim` 用盘层几何提供页宽、KV/快照单块字节与预算
+（`BootDiskGeometry`）。页宽与腿不一致的 `ChainIndex` 在 store 内过滤，
+不参与树/分叉判定。同一内容重复索引按 tail 去重。engine 只扫目录、交
+`key + mtime`、按计划删除文件，
+不参与排序/淘汰决策。
+
+**swap 是 store 的语义，不是 engine 的临时拼接**：
+`plan_swap_kv` 出 A 设备↔B 宿主两段 DMA 片；engine 用临时宿主块执行
+`Out(A→temp)` / `In(B→A 槽)`，`commit_swap` 原子换绑（槽引用保持 1），
+B 原宿主缓冲释放预算给 A。这样宿主满时也不会 drop 请求自己的前缀。
+
+**迁出 victim 时保护请求自己的待回灌前缀**：`plan_kv_offload_blocks_scoped`
+的 `protect` 必须同时包含“本批要沉的块”和请求 B 的 `block_hashes`；宿主
+让位只能动保护面之外。否则 B 在宿主、A 在设备时，为给 A 腾宿主会 drop B，
+B 请求只能 cold 重算（死在医院门口）。只剩保护面 ⇒ 先尝试 `SwapKvPlan`：
+store 出 A 设备 ↔ B 宿主两段片，engine 用一批临时宿主块破环（D2H A→temp、
+H2D B→A 槽），`commit_swap` 原子换绑（槽引用保持 1）；仍不行才 `Exhausted`，
+上层改走 victim 的设备尾删/其它 victim。
+
+**boot 同时恢复会话账**：盘上没有 `session_id`，`ChainIndex` 的 token 前缀
++ tail `ChainHash` 派生稳定内部 id，`Store::restore_disk_sessions` 把
+tokens/block_hashes/prompt_boundary/last_use 放回 `SessionTable` 并登记
+owner。否则重启后 admission 的 `session_prefix` 为 0，盘上内容会被当 cold。
+
+`reconcile_snapshot_layers` **配对优先于层修复**：盘上快照只有 KV 边界
+仍在时才补登记；Host/Disk 快照的边界 KV 已不在树/盘时整体出账，不再留
+“state 有、KV 边界无”的假锚点。Gpu 孤儿留给 engine 清槽，不在这里强删。
+
+### `Session` 文件切分（2026-12-03）
+
+`session.rs` 只留 `Store` 生命周期门面与提交包；会话账按域下沉：
+
+```text
+session/agent.rs   AgentSession / ImgSpan / Pos3（token、位置、图像、快照布局）
+session/table.rs   SessionTable / SessionAssets / carry_msg_snap_keys（身份匹配、LRU）
+session/facade/    Store 的 core/disk/snap/session 语义口（2026-11-29 已拆）
+session/sessions.rs SessionStore（会话表 + MTP 从属账房）
+```
+
+公开路径保持 `owl_store::session::{AgentSession, ImgSpan, Pos3, SessionTable, ...}`
+与 `owl_store::{AgentSession, SessionAssets, ...}` 不变；子模块不引入第二套账。
 
 **已立**(S3-3,§10-§19):
 ```
@@ -213,3 +289,21 @@ Rel::commit_admission(实际 floor/槽数)          // Grant + admission + GDN �
     `disk_runtime::{spill_host_blocks,spill_device_table}`；死代码
     `checkpoint_tail_snap` 已删。运行期盘满 = 内容留宿主，下一拍压力决定 Drop
     （指标 `store.disk.*_full`）。下一步：配置段收口。
+
+**2026-12-03 错误面收口（store review F5–F10）**：
+- `abort_offload` / `abort_onload` / `abort_snap_*` 统一返回 `StoreResult`，
+  **不短路**（每条都走完，半删 = 假账），返回第一处错误；引擎侧回滚再失败
+  单独 `log_error`，不掩盖原错误。
+- 容量/预算读数（host/disk/snap 的 `free_slots`、`plan_need`、
+  `plan_admission`）遇锁中毒或账错一律 `Err` 上抛，不再 `.ok()` /
+  `unwrap_or` 回退到本地口径。
+- `EvictPolicy::order` / `note_recall` 返回 `StoreResult`；LRFU 一次取锁
+  快照全部 KS，打分表中毒不再静默按 0 处理。
+- 查询面只把 `Unknown`（不在账）映射为 `None`，其余错误上抛。
+- 树绑定摘除走 `PrefixTree::take_slot`（校验与改写在同一次查表，失败零副作用）；
+  均匀性出序不再用 `expect` 证明内部点存在。
+- **D2（同日）**：`tier::book_lock` 改为 `StoreResult<MutexGuard>`，中毒 =
+  `Invariant`（不再 `into_inner` 续用）；`AllocLedger::on_alloc/on_free/on_move`
+  与 `loan_state/loan_name` 改为 `Result<_, String>`；`DeviceHandle` 的
+  `send_events` / `emit_moves` / `emit_free` 同步返回 `ModelError`，分配、归还、
+  换层、图窗回收路径逐点上抛。`Store::report()` 随之返回 `StoreResult`。

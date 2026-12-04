@@ -23,7 +23,7 @@ impl Rel {
         let bytes = ix.block_bytes();
         ix.register(block, entries)?;
         // 第 0 刀:索引面 = **缓存归属**(无单会话归属;跨会话共享)
-        crate::tier::book_lock(&self.ledger).tiers_mut().add_owned(
+        crate::tier::book_lock(&self.ledger)?.tiers_mut().add_owned(
             crate::tier::Owner::Cache,
             Tier::Host,
             AssetKind::Index,
@@ -39,7 +39,7 @@ impl Rel {
         })?;
         let bytes = ix.block_bytes();
         ix.register_flat(block, flat)?;
-        crate::tier::book_lock(&self.ledger).tiers_mut().add_owned(
+        crate::tier::book_lock(&self.ledger)?.tiers_mut().add_owned(
             crate::tier::Owner::Cache,
             Tier::Host,
             AssetKind::Index,
@@ -55,7 +55,7 @@ impl Rel {
             .ok_or_else(|| StoreError::Invariant("选择层索引未注册".into()))?;
         let bytes = ix.block_bytes();
         ix.drop_block(block)?;
-        crate::tier::book_lock(&self.ledger)
+        crate::tier::book_lock(&self.ledger)?
             .tiers_mut()
             .remove_owned(
                 crate::tier::Owner::Cache,

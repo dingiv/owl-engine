@@ -30,6 +30,8 @@ pub mod chain;
 pub mod slot;
 pub mod tree;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use slot::SlotPool;
 
 use crate::error::{StoreError, StoreResult};
@@ -159,7 +161,8 @@ fn hist_idx(refs: u32) -> usize {
 pub struct KvStore {
     /// **会话归属**(链 → session id;2026-10-19 会话感知淘汰;0/缺省 = 无归属)。
     /// 共享前缀的块归**最后登记它的会话**(最近的会话更相关)。
-    owners: std::collections::BTreeMap<ChainHash, u64>,
+    /// 仅作诊断/兼容；生命周期由内容树与 holder 决定。
+    owners: BTreeMap<ChainHash, u64>,
     pool: SlotPool,
     tree: PrefixTree,
     block_tokens: usize,
@@ -167,6 +170,8 @@ pub struct KvStore {
     hits: u64,
     misses: u64,
     evicted: u64,
+    /// **离树但盘上还有副本**的块（孤儿盘文件；`Rel` 在安全点取走并出账）。
+    disk_orphans: Vec<ChainHash>,
 }
 
 impl KvStore {
@@ -175,7 +180,7 @@ impl KvStore {
     /// `cache_cap` = 前缀缓存块数上限(0 = 关缓存,树不匹配不登记)。
     pub fn new(slots: usize, block_tokens: usize, block_bytes: usize, cache_cap: usize) -> Self {
         Self {
-            owners: std::collections::BTreeMap::new(),
+            owners: BTreeMap::new(),
             pool: SlotPool::new(slots),
             tree: PrefixTree::new(block_tokens, cache_cap),
             block_tokens,
@@ -183,6 +188,7 @@ impl KvStore {
             hits: 0,
             misses: 0,
             evicted: 0,
+            disk_orphans: Vec::new(),
         }
     }
 
@@ -236,10 +242,17 @@ impl KvStore {
     /// 容量检查失败**不留半截块表**（调用方可安全重试）。
     pub fn ensure_for_len(&mut self, table: &mut Vec<u32>, target_len: usize) -> StoreResult<()> {
         let need = self.blocks_for(target_len);
+        let delta = need.saturating_sub(table.len());
+        owl_shared::log_debug!(
+            "kv-move",
+            "alloc-plan target={target_len} page={} need={need} table={} delta={delta} free={}",
+            self.block_tokens,
+            table.len(),
+            self.pool.free()
+        );
         if need <= table.len() {
             return Ok(());
         }
-        let delta = need - table.len();
         if self.pool.free() < delta {
             return Err(StoreError::Exhausted(format!(
                 "KV 块池纯分配不足:需 {need} 块,空闲 {},table={} —— \
@@ -370,7 +383,8 @@ impl KvStore {
     /// **整枝塌缩**(批量过期;从 `tail` 往上,最多 `max_blocks`)。
     ///
     /// 每一步都要求:①仍是叶(有子即停,结构律不破);②槽引用 == 1(活跃会话
-    /// 持有的块**不 evict** —— 停);③条目在树。返回**实际丢掉的块数**。
+    /// 持有的块**不 evict** —— 停);③**不是多分支共享叶**（B5）；④条目在树。
+    /// 返回**实际丢掉的块数**。
     ///
     /// 为什么必须成批:逐块命令在长枝上要 O(深度) 个调度轮(实测 8 块枝一轮只
     /// 出 1 张票);成批之后 = 一次调用(与"整链下沉/搬盘"的 `span` 语义对齐)。
@@ -388,7 +402,11 @@ impl KvStore {
                     break; // 活跃面:只逐缓存独占块
                 }
             }
+            let orphan = e.on_disk;
             let parent = e.parent;
+            if orphan {
+                self.disk_orphans.push(h);
+            }
             if !self.drop_chain(h)? {
                 break;
             }
@@ -400,6 +418,24 @@ impl KvStore {
             };
         }
         Ok(dropped)
+    }
+
+    /// **仅在叶且无活跃引用时才 Drop**（压力/Drop 口）。
+    ///
+    /// 非叶或槽引用 `refs != 1` = `Ok(false)`，不改变树/槽账。
+    pub fn drop_leaf_unowned(&mut self, tail: ChainHash) -> StoreResult<bool> {
+        let Some(e) = self.tree.get(tail) else {
+            return Ok(false);
+        };
+        if e.children > 0 {
+            return Ok(false); // 非叶：交给整枝 prune，不由单叶 Drop 孤儿化
+        }
+        if let Some(slot) = e.slot {
+            if self.pool.refs(slot) != 1 {
+                return Ok(false); // 活跃表/别处仍持有：不是无主缓存
+            }
+        }
+        self.drop_chain(tail)
     }
 
     /// **整会话分支塌缩**（T4）：把归属于 `session` 的所有叶逐条 prune，
@@ -492,11 +528,12 @@ impl KvStore {
     /// - 宿主副本由 `Rel::drop_chain` 一并丢(内容已不成立);
     /// - 不碰槽内容(那是调用方的事);不在树 = `false`(幂等)。
     pub fn drop_chain(&mut self, chain: ChainHash) -> StoreResult<bool> {
+        self.note_disk_orphan(chain);
         match self.tree.remove(chain) {
             Some(slot) => {
                 // 树条目已离开：归属表必须同步删除，否则长驻服务里
                 // `owners` 会随历史唯一块数无界增长，且 id 复用后串归属。
-                self.forget_owner(chain);
+                self.forget_chain(chain);
                 if let Some(slot) = slot {
                     self.pool.decref(slot)?;
                 }
@@ -557,7 +594,7 @@ impl KvStore {
             out.inserted.push(*chain);
         }
         for (chain, slot) in &up.evicted {
-            self.forget_owner(*chain);
+            self.forget_chain(*chain);
             if let Some(slot) = slot {
                 self.pool.decref(*slot)?;
             }
@@ -621,7 +658,10 @@ impl KvStore {
             .map(|(c, t, _)| (c, t))
             .collect();
         leaves.sort_by_key(|(_, t)| *t);
-        let mut out: Vec<ChainHash> = Vec::with_capacity(limit);
+        let mut out: Vec<ChainHash> = Vec::new();
+        // 多叶共享前缀时 `chain_of` 会重复给出同一祖先；不去重会让
+        // `host_relieve` 对同一块第二次 `drop_cached` ⇒ `Unknown`（A7 指纹）。
+        let mut seen: BTreeSet<ChainHash> = BTreeSet::new();
         for (leaf, _) in leaves {
             if out.len() >= limit {
                 break;
@@ -633,13 +673,42 @@ impl KvStore {
                 if b.slot.is_some() || protect.contains(&b.chain) {
                     break; // 设备块/保护段:再往上不属于"冷宿主面"
                 }
-                out.push(b.chain);
+                if seen.insert(b.chain) {
+                    out.push(b.chain);
+                }
             }
         }
         out
     }
 
-    /// **会话归属查询**(0 = 无归属)。
+    /// **宿主溢写候选（非丢弃）**：所有 `slot=None` 的树条目，不只叶。
+    ///
+    /// 与 [`Self::host_prune_candidates`] 的区别：后者是“真丢内容”，必须
+    /// 从叶向内、遇设备块即停；溢写只是把宿主副本搬到盘，树仍可完整重建，
+    /// 因此可以取链上的任意宿主块（含共享前缀）。调用方负责过滤
+    /// “宿主副本确实在场”，并优先最冷。
+    pub fn host_spill_candidates(&self, protect: &[ChainHash]) -> Vec<ChainHash> {
+        // 链间次序必须与 `host_prune_candidates` 同源：最冷叶先走。
+        // `tree.leaves()` 是哈希表迭代序，直接遍历会让溢写先抽热前缀，
+        // 冷会话仍占着宿主 —— 这正是本轮要修的“溢写顺序随机”问题。
+        let mut leaves = self.tree.leaves();
+        leaves.sort_by_key(|(_, access, _)| *access);
+        let mut seen: BTreeSet<ChainHash> = BTreeSet::new();
+        let mut out = Vec::new();
+        for (leaf, _, _) in leaves {
+            for b in self.tree.chain_of(leaf).into_iter().rev() {
+                if b.slot.is_some() || protect.contains(&b.chain) {
+                    continue;
+                }
+                if seen.insert(b.chain) {
+                    out.push(b.chain);
+                }
+            }
+        }
+        out
+    }
+
+    /// **会话归属查询**(0 = 无归属;B1 起仅诊断)。
     pub fn session_of(&self, chain: ChainHash) -> u64 {
         self.owners
             .get(&chain)
@@ -647,8 +716,8 @@ impl KvStore {
             .unwrap_or(crate::policy::NO_SESSION)
     }
 
-    /// 树条目离开时同步清理归属（`owners` 的唯一删除口）。
-    fn forget_owner(&mut self, chain: ChainHash) {
+    /// 树条目离开时同步清理归属（唯一删除口）。
+    fn forget_chain(&mut self, chain: ChainHash) {
         self.owners.remove(&chain);
     }
 
@@ -678,9 +747,7 @@ impl KvStore {
     ) -> StoreResult<CacheUpdate> {
         let up = self.register_chain_tagged(tokens, table, tags)?;
         if session != crate::policy::NO_SESSION {
-            for c in &up.inserted {
-                self.owners.insert(*c, session);
-            }
+            self.set_owner(session, &up.inserted);
         }
         Ok(up)
     }
@@ -732,7 +799,7 @@ impl KvStore {
         }
         let inserted: Vec<ChainHash> = up.inserted.iter().map(|(c, _)| *c).collect();
         for (chain, slot) in &up.evicted {
-            self.forget_owner(*chain);
+            self.forget_chain(*chain);
             if let Some(slot) = slot {
                 self.pool.decref(*slot)?;
             }
@@ -781,7 +848,7 @@ impl KvStore {
     pub fn evict_cached(&mut self, n: usize) -> StoreResult<Vec<(ChainHash, Option<u32>)>> {
         let batch = self.tree.evict(n);
         for (chain, slot) in &batch {
-            self.forget_owner(*chain);
+            self.forget_chain(*chain);
             if let Some(slot) = slot {
                 self.pool.decref(*slot)?;
             }
@@ -854,6 +921,32 @@ impl KvStore {
                 Ok(slot)
             }
         }
+    }
+
+    /// **盘上孤儿**：刚刚离树、但盘上仍有副本的块身份。
+    ///
+    /// 树是身份索引：条目一离树，盘文件就再也匹配不到（内容不可达、却仍占
+    /// 盘预算）。`Rel` 在安全点取走这份名单，去盘层出账并把路径交给 engine
+    /// 删除（store 不做 I/O）。
+    pub fn take_disk_orphans(&mut self) -> Vec<ChainHash> {
+        std::mem::take(&mut self.disk_orphans)
+    }
+
+    /// 记一条「离树但盘上还有」的块（幂等；不在盘上则无操作）。
+    fn note_disk_orphan(&mut self, chain: ChainHash) {
+        if self.tree.get(chain).is_some_and(|e| e.on_disk) {
+            self.disk_orphans.push(chain);
+        }
+    }
+
+    /// **盘上有该内容副本**（树上的盘层标记；由 `Rel` 在盘层 spill/evict 时维护）。
+    pub fn is_disk_backed(&self, chain: ChainHash) -> bool {
+        self.tree.get(chain).is_some_and(|e| e.on_disk)
+    }
+
+    /// 标记/清除盘层副本（`Rel` 的盘层 commit 唯一调用点）。
+    pub fn set_disk_backed(&mut self, chain: ChainHash, on_disk: bool) {
+        self.tree.set_disk(chain, on_disk);
     }
 
     /// 定位一块(内容身份 → 所在层)。
@@ -935,6 +1028,24 @@ impl KvStore {
         self.tree.chain_of(tail).len()
     }
 
+    /// **链上分叉节点的边界偏移**（token offset，页对齐；升序）。
+    ///
+    /// 分叉节点 = 树上 `children >= 2` 的块（两条不同分支的共同父）。
+    /// 它的**末端**就是两条分支共同可恢复的最后一个页边界（快照锚点位置）。
+    /// `page == 0` ⇒ 空（无页几何就没有可恢复边界）。
+    pub fn fork_boundaries(&self, tail: ChainHash, page: usize) -> Vec<usize> {
+        if page == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, b) in self.tree.chain_of(tail).iter().enumerate() {
+            if self.tree.children_of(b.chain) >= 2 {
+                out.push((i + 1).saturating_mul(page));
+            }
+        }
+        out
+    }
+
     /// 从零算一条 token 链的链尾身份(一次性;热路径用 [`ChainCursor`])。
     pub fn tail_hash(&self, tokens: &[u32], full_blocks: usize) -> Option<ChainHash> {
         chain::tail_hash(tokens, self.block_tokens, full_blocks, &[])
@@ -967,7 +1078,7 @@ impl KvStore {
                 self.pool.refs(slot)
             )));
         }
-        let _ = self.tree.set_slot(chain, None);
+        self.tree.take_slot(chain, slot)?;
         self.pool.decref(slot)?;
         Ok(())
     }
@@ -984,6 +1095,45 @@ impl KvStore {
         }
     }
 
+    /// **原子换绑**：A 的设备槽直接转给 B（槽引用数不变）。
+    ///
+    /// 前置由调用方 plan 校验：A 绑定在 `slot`、B 无设备绑定且宿主内容在场。
+    /// 本方法只改树：A `slot=None`（转宿主），B `slot=Some(slot)`；槽引用
+    /// 不 decref/incref —— 这正是 swap 与“卸载再回灌”的本质区别。
+    pub fn swap_bind(&mut self, out: ChainHash, incoming: ChainHash, slot: u32) -> StoreResult<()> {
+        let out_slot = self
+            .tree
+            .get(out)
+            .ok_or_else(|| StoreError::Unknown(format!("换出块 {out:?} 不在树里")))?
+            .slot;
+        if out_slot != Some(slot) {
+            return Err(StoreError::Invariant(format!(
+                "换出块 {out:?} 树绑定 {out_slot:?} ≠ 槽 {slot}"
+            )));
+        }
+        let incoming_slot = self
+            .tree
+            .get(incoming)
+            .ok_or_else(|| StoreError::Unknown(format!("换入块 {incoming:?} 不在树里")))?
+            .slot;
+        if incoming_slot.is_some() {
+            return Err(StoreError::Invariant(format!(
+                "换入块 {incoming:?} 已有设备绑定 {incoming_slot:?}"
+            )));
+        }
+        if self.pool.refs(slot) != 1 {
+            return Err(StoreError::Busy(format!(
+                "swap 槽 {slot} 引用 {} ≠ 1（活跃面不可换绑）",
+                self.pool.refs(slot)
+            )));
+        }
+        self.tree.take_slot(out, slot)?;
+        self.tree.set_slot(incoming, Some(slot)).ok_or_else(|| {
+            StoreError::Unknown(format!("换入块 {incoming:?} 在 set_slot 时消失"))
+        })?;
+        Ok(())
+    }
+
     /// 无设备绑定的树条目（Host/Disk 候选；宿主对账用）。
     pub fn unbound_keys(&self) -> Vec<ChainHash> {
         self.tree.unbound_keys()
@@ -991,9 +1141,10 @@ impl KvStore {
 
     /// 丢弃一条缓存条目(host 副本已由上层处理;返回是否真的移除)。
     pub fn drop_entry(&mut self, chain: ChainHash) -> StoreResult<Option<Option<u32>>> {
+        self.note_disk_orphan(chain);
         let removed = self.tree.remove(chain);
         if removed.is_some() {
-            self.forget_owner(chain);
+            self.forget_chain(chain);
         }
         if let Some(Some(slot)) = removed {
             self.pool.decref(slot)?;
@@ -1148,13 +1299,72 @@ mod tests {
     fn evict_device_cached(m: &mut KvStore, n: usize) -> Vec<(ChainHash, Option<u32>)> {
         let batch = m.tree.evict_device(n);
         for (chain, slot) in &batch {
-            m.forget_owner(*chain);
+            m.forget_chain(*chain);
             if let Some(slot) = slot {
                 m.pool.decref(*slot).expect("逐出设备叶");
             }
         }
         m.evicted += batch.len() as u64;
         batch
+    }
+
+    /// 多叶共享前缀时，宿主让位候选必须去重（否则第二次 Drop = Unknown）。
+    #[test]
+    fn host_prune_candidates_dedupes_shared_prefix() {
+        let t1 = toks(64);
+        let mut t2 = toks(32);
+        t2.extend(100..132);
+        let mut m = kv(16, 16);
+        let mut tb: Vec<u32> = Vec::new();
+        m.ensure_for_len(&mut tb, t1.len()).expect("T1 块表");
+        m.register_chain(&t1, &tb).expect("T1 登记");
+        m.release_table(&mut tb).expect("T1 还表");
+        tb.clear();
+        m.ensure_for_len(&mut tb, t2.len()).expect("T2 块表");
+        m.register_chain(&t2, &tb).expect("T2 登记");
+        m.release_table(&mut tb).expect("T2 还表");
+
+        let mut hs: Vec<ChainHash> = m.match_prefix(&t1).blocks.iter().map(|b| b.chain).collect();
+        hs.extend(m.match_prefix(&t2).blocks.iter().map(|b| b.chain));
+        hs.sort();
+        hs.dedup();
+        for h in hs {
+            m.mark_host(h).expect("下沉宿主");
+        }
+
+        let cands = m.host_prune_candidates(&[], 16);
+        let uniq: BTreeSet<ChainHash> = cands.iter().copied().collect();
+        assert_eq!(cands.len(), uniq.len(), "候选不得重复: {cands:?}");
+        assert!(cands.len() >= 3, "两叶 + 共享根至少 3 块: {cands:?}");
+    }
+
+    /// **溢写候选也按最冷叶优先**（2026-12-03）。
+    ///
+    /// `tree.leaves()` 是 HashMap 迭代序；若不排序，宿主满时可能先搬
+    /// 刚用过的热前缀，冷会话反而留在宿主。门锁住：先登记的 A 比 B 冷，
+    /// A 的链尾必须先出现。
+    #[test]
+    fn host_spill_candidates_start_with_coldest_leaf_tail() {
+        let mut m = kv(8, 8);
+        let ta = toks(32);
+        let tb: Vec<u32> = (100..132).collect();
+        for t in [&ta, &tb] {
+            let mut table = Vec::new();
+            m.ensure_for_len(&mut table, t.len()).expect("块表");
+            m.register_chain(t, &table).expect("登记");
+            m.release_table(&mut table).expect("归还");
+        }
+        let a = m.tail_hash(&ta, 1).expect("A 身份");
+        let b = m.tail_hash(&tb, 1).expect("B 身份");
+        m.mark_host(a).expect("A 入宿主");
+        m.mark_host(b).expect("B 入宿主");
+
+        let c = m.host_spill_candidates(&[]);
+        assert_eq!(c, vec![a, b], "最冷叶 A 必须先于 B: {c:?}");
+        assert!(
+            m.host_spill_candidates(&[a]) == vec![b],
+            "保护 A 后只应出 B"
+        );
     }
 
     /// **B-3e-2 第 2b 项**:增量登记(从已注册链尾续挂)≡ 全量登记 ——
@@ -1572,6 +1782,41 @@ mod tests {
         let mut extra = Vec::new();
         m.ensure_for_len(&mut extra, (free + 1) * crate::id::TOKENS_PER_BLOCK)
             .expect("纯分配");
+    }
+
+    /// **快照分叉边界**（`fork_boundaries`）：树上 `children >= 2` 的块末端
+    /// 就是两条分支共同的最后一个可恢复页边界（G1 分叉锚点的坐标源）。
+    #[test]
+    fn fork_boundaries_find_shared_parent() {
+        let mut m = kv(12, 16);
+        let page = m.block_tokens();
+        let fork = toks(32);
+        let mut long_a = fork.clone();
+        long_a.extend(100..132);
+        let mut long_b = fork.clone();
+        long_b.extend(200..232);
+        for t in [&long_a, &long_b] {
+            let mut tab = Vec::new();
+            m.ensure_for_len(&mut tab, t.len()).expect("建链");
+            m.register_chain(t, &tab).expect("登记");
+            m.release_table(&mut tab).expect("还表");
+        }
+        let tail_a = m.tail_hash(&long_a, 2).expect("A 尾");
+        let tail_b = m.tail_hash(&long_b, 2).expect("B 尾");
+        assert_eq!(
+            m.fork_boundaries(tail_a, page),
+            vec![page],
+            "分叉点 = 第一块末端"
+        );
+        assert_eq!(m.fork_boundaries(tail_b, page), vec![page]);
+        // 另一条单链与上面两条毫无共享：没有任何分叉节点。
+        let solo = toks(16);
+        let mut tab = Vec::new();
+        m.ensure_for_len(&mut tab, solo.len()).expect("建链");
+        m.register_chain(&solo, &tab).expect("登记");
+        let tail_solo = m.tail_hash(&solo, 1).expect("solo 尾");
+        assert!(m.fork_boundaries(tail_solo, page).is_empty(), "单链无分叉");
+        assert!(m.fork_boundaries(tail_solo, 0).is_empty(), "page=0 ⇒ 空");
     }
 
     /// 叶级候选面(驱逐/退化下沉)**仍只出叶**且 protect 有效。
