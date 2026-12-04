@@ -416,14 +416,142 @@ def perf(sessions: int, turns: int, ctx_tokens: int, max_tokens: int) -> None:
 
 # ── main ────────────────────────────────────────────────────────────────
 
+def tree(
+    sessions: int,
+    leaves: int,
+    turns: int,
+    ctx_tokens: int,
+    max_tokens: int,
+    pressure: int,
+    pressure_tokens: int,
+) -> None:
+    """**树形端到端**：根 → 分叉叶 → 每个叶轮流追问 → 三池灌满后回问。
+
+    形状（sessions 棵根 × leaves 个叶）：
+
+    ```text
+    A_root(12k) ─┬─ A/leaf0  ← 连续追问 turns 轮
+                 └─ A/leaf1
+    B_root  ...
+    C_root  ...
+    ```
+
+    轮转顺序 = 叶优先（A0, B0, C0, A1, B1, C1, …），每轮都在**另一片叶**上
+    继续 —— 树上 root 末块有 `leaves` 个 child ⇒ Fork 锚，回问时必须命中
+    该叶自己的链（而不是退回 root）。
+
+    `pressure > 0`：树建好后灌 `pressure` 个无关长 prompt，把设备/宿主/盘
+    推满，再回问叶子 —— 检验"三池满 + 树形召回"。
+    """
+    roots = {s: gen_text(int(ctx_tokens / 1.8) + 40, seed=900 + s) for s in range(sessions)}
+    hist: dict[tuple[int, int], list[dict]] = {
+        (s, l): [] for s in range(sessions) for l in range(leaves)
+    }
+    rows = []
+
+    def ask(s: int, l: int, tag: str, body: str, first: bool = False) -> dict:
+        key = (s, l)
+        r = len(hist[key]) // 2
+        q = f"第 {r} 轮：用一句话总结资料主题。"
+        # **只有首轮带正文**：agent 真实姿势是后续只追加问答；
+        # 每轮重发正文会让 prompt 线性膨胀（60k+）并撞池。
+        content = f"【TREE-{tag}】\n{body}\n\n{q}" if first else q
+        msgs = hist[key] + [{"role": "user", "content": content}]
+        rep = chat(msgs, max_tokens=max_tokens)
+        hist[key] += [
+            {"role": "user", "content": content},
+            {"role": "assistant", "content": rep["text"].split("\x00")[0]},
+        ]
+        return rep
+
+    # ── P0 建根（每棵根冷跑一次，只为建链；输出丢弃）─────────────────
+    for s in range(sessions):
+        # 每片叶各建一条「root + 不同引导问」的链 ⇒ root 末块有 leaves 个 child
+        for l in range(leaves):
+            rep = ask(s, l, f"r{s}l{l}", roots[s], first=True)
+            print(f"  root {s} leaf {l}: prompt={rep['prompt_tokens']} cached={rep['cached']}")
+
+    # ── P1 叶轮转追问 ────────────────────────────────────────────────
+    for r in range(turns):
+        for l in range(leaves):
+            for s in range(sessions):
+                rep = ask(s, l, f"{s}-{l}", roots[s])
+                prev = rows[-sessions * leaves]["prompt"] if len(rows) >= sessions * leaves else None
+                rows.append(
+                    {
+                        "round": r,
+                        "session": s,
+                        "leaf": l,
+                        "cached": rep["cached"],
+                        "prompt": rep["prompt_tokens"],
+                        "elapsed_s": rep["elapsed_s"],
+                    }
+                )
+                del prev
+                print(
+                    f"  r{r} s{s} leaf{l}: prompt={rep['prompt_tokens']} "
+                    f"cached={rep['cached']} {rep['elapsed_s']}s"
+                )
+
+    # ── P2 三池灌满：无关长 prompt ───────────────────────────────────
+    if pressure > 0:
+        for i in range(pressure):
+            filler = gen_text(int(pressure_tokens / 1.8) + 40, seed=5000 + i)
+            rep = chat(
+                [{"role": "user", "content": f"【FILL-{i}】\n{filler}\n\n总结。"}],
+                max_tokens=8,
+            )
+            print(f"  fill {i}: prompt={rep['prompt_tokens']} {rep['elapsed_s']}s")
+
+    # ── P3 回问每个叶（压力后召回）──────────────────────────────────
+    rows2 = []
+    for l in range(leaves):
+        for s in range(sessions):
+            rep = ask(s, l, f"{s}-{l}", roots[s])
+            rows2.append(
+                {
+                    "session": s,
+                    "leaf": l,
+                    "cached": rep["cached"],
+                    "prompt": rep["prompt_tokens"],
+                    "elapsed_s": rep["elapsed_s"],
+                }
+            )
+            print(
+                f"  recall s{s} leaf{l}: prompt={rep['prompt_tokens']} "
+                f"cached={rep['cached']} {rep['elapsed_s']}s"
+            )
+
+    # ── 评分 ────────────────────────────────────────────────────────
+    def score(tag: str, rs: list[dict]) -> None:
+        if not rs:
+            return
+        rates = sorted(r["cached"] / max(r["prompt"], 1) for r in rs)
+        el = sorted(r["elapsed_s"] for r in rs)
+        print(
+            f"\n[{tag}] 命中 p50={rates[len(rates) // 2]:.1%} "
+            f"min={min(rates):.1%} max={max(rates):.1%} · "
+            f"耗时 p50={el[len(el) // 2]:.2f}s max={max(el):.2f}s"
+        )
+
+    score("叶轮转（分叉后回问）", rows)
+    if pressure > 0:
+        score("三池灌满后召回", rows2)
+    os.makedirs(OUT, exist_ok=True)
+    _save("tree.json", {"turns": rows, "after_pressure": rows2})
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("phase", choices=["cold", "cold2", "hot", "restart", "compare",
-                                      "probe", "probe_compare", "probe_restart", "perf"])
+                                      "probe", "probe_compare", "probe_restart", "perf", "tree"])
     ap.add_argument("--sessions", type=int, default=3)
     ap.add_argument("--turns", type=int, default=6)
     ap.add_argument("--ctx-tokens", type=int, default=12000)
     ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--leaves", type=int, default=2)
+    ap.add_argument("--pressure", type=int, default=0)
+    ap.add_argument("--pressure-tokens", type=int, default=30000)
     args = ap.parse_args()
     {
         "cold": lambda: phase_cold("cold"),
@@ -434,6 +562,15 @@ def main() -> int:
         "probe_compare": phase_probe_compare,
         "probe_restart": phase_probe_restart,
         "compare": compare,
+        "tree": lambda: tree(
+            args.sessions,
+            args.leaves,
+            args.turns,
+            args.ctx_tokens,
+            args.max_tokens,
+            args.pressure,
+            args.pressure_tokens,
+        ),
     }.get(args.phase, lambda: perf(args.sessions, args.turns, args.ctx_tokens, args.max_tokens))()
     return 0
 
