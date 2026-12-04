@@ -67,23 +67,53 @@ impl ChunkInputs {
         t: usize,
         bt_leaf: TensorOps,
     ) -> Self {
-        let slots_leaf = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&tb.slots));
+        // **一次 Htod 装全部小表**（2026-12-04）：旧实现每张量一个
+        // `from_host` ⇒ 每 chunk 4~7 次 Htod ack，每次要等目标块的
+        // memset 清零序（`wait_zeroing`，实测 ~947 µs/次）。打包成
+        // 一个 f32 大张量、一次上传，下游用 `slice_view` 取视图
+        // （零内核、零节点，指针 + 元素 offset）。
         let has_swa = pool.kv_has_swa();
         let swa_limit = pool.swa_slot_limit().max(1);
         // SWA 环是**逻辑 token 位置**的环（`pos % swa_cells`），不是全量池
         // 物理槽的环。全量池的物理页由 store 自由链分配，页号带任意基址；
         // 拿物理槽取模会让 `bt_swa` 与写入槽在页号基址非 0 时错位。
-        let slots_swa_leaf = if has_swa {
-            let swa: Vec<f32> = (tb.kv_base..tb.kv_base + t)
+        // SWA 环 slots 是派生的（全量池物理页基址任意，必须用**逻辑 token
+        // 位置**取模，见下）；不启用时直接别名 slots。
+        let swa: Vec<f32> = if has_swa {
+            (tb.kv_base..tb.kv_base + t)
                 .map(|pos| (pos % swa_limit) as f32)
-                .collect();
-            TensorOps::from_host(Dtype::F32, vec![t], &f32b(&swa))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // ---- 打包（顺序固定；offset 以 f32 元素计）----
+        let mut pack: Vec<f32> = Vec::with_capacity(t * 4 + 3);
+        let o_slots = pack.len();
+        pack.extend_from_slice(&tb.slots);
+        let o_swa = pack.len();
+        pack.extend_from_slice(&swa);
+        let o_lens = pack.len();
+        pack.extend_from_slice(&tb.lens);
+        let o_gdn = pack.len();
+        pack.push(tb.gdn_slot);
+        let o_ids = pack.len();
+        pack.extend_from_slice(&tb.ids);
+        let o_pos = pack.len();
+        pack.extend_from_slice(&tb.pos);
+        let o_cu = pack.len();
+        pack.extend_from_slice(&tb.seq_cu);
+        let pack_t = TensorOps::from_host(Dtype::F32, vec![pack.len()], &f32b(&pack));
+
+        let slots_leaf = pack_t.slice_view(o_slots, vec![t]);
+        let slots_swa_leaf = if has_swa {
+            pack_t.slice_view(o_swa, vec![t])
         } else {
             slots_leaf.clone()
         };
         let bt_swa = pool.bt_swa_leaf().unwrap_or_else(|| bt_leaf.clone());
-        let lens_leaf = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&tb.lens));
-        let gdn_slot = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[tb.gdn_slot]));
+        let lens_leaf = pack_t.slice_view(o_lens, vec![t]);
+        let gdn_slot = pack_t.slice_view(o_gdn, vec![1]);
         let kvs_step: Vec<KvBuffers> = pool
             .kv_caches()
             .iter()
@@ -119,12 +149,12 @@ impl ChunkInputs {
         Self {
             kvs_step,
             gdns_step,
-            ids_t: TensorOps::from_host(Dtype::F32, vec![t], &f32b(&tb.ids)),
-            pos_t: TensorOps::from_host(Dtype::F32, vec![t], &f32b(&tb.pos)),
+            ids_t: pack_t.slice_view(o_ids, vec![t]),
+            pos_t: pack_t.slice_view(o_pos, vec![t]),
             slots_leaf,
             lens_leaf,
             gdn_slot,
-            seq_cu: TensorOps::from_host(Dtype::F32, vec![2], &f32b(&tb.seq_cu)),
+            seq_cu: pack_t.slice_view(o_cu, vec![tb.seq_cu.len()]),
         }
     }
 }

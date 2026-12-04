@@ -98,6 +98,30 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     }
 
     /// prefill chunk 执行(设备侧;块已在决策面切好)
+    ///
+    /// # FIXME(性能,**未做**;2026-12-04 归因后标记)
+    ///
+    /// **chunk 之间的 host 窗口与 GPU 计算没有重叠**。实测(Spark W4A8,
+    /// 9394 tok / 11 chunk / 墙钟 639 ms / GPU ~490 ms):
+    ///
+    /// ```text
+    /// 每 chunk 13.6 ms host（`prefill.chunk`），其中：
+    ///   ~4 ms  Htod（ids/pos/lens/swa）      ← 不依赖页分配，**可重叠**
+    ///   ~2 ms  write_select_view / fi_tables ← **依赖本 chunk 的页分配**，不可提前
+    ///   ~7 ms  发射（4096 个段的构建 + 各 op 的 host 时间）← 需双 scratch 才能重叠
+    /// ⇒ 乐观可吃回 70 ms（≈10% prefill），不是全部 110 ms。
+    /// ```
+    ///
+    /// 两个硬约束（改之前先读 `prefill_chunk.rs` 的 `ChunkInputs::build`）：
+    ///
+    /// 1. `slots`/`bt`/FI 表是**页分配的产物**，chunk N 执行到一半才定
+    ///    ⇒ chunk N+1 的 host 准备只能重叠 ids/pos/lens/swa 那一半；
+    /// 2. `ChunkInputs` 的叶子是**池缓冲视图（地址固定）** ⇒ 双缓冲要另开
+    ///    一套 scratch，而 `PoolPlan` 的 scratch 账是 boot 期算死的（262k 档紧）。
+    ///
+    /// 若要动手：做成 `[kernel] prefill_pipeline` 门控（默认关），先只覆盖
+    /// 第 1 类（Htod 提前上传到**下一个 chunk 自己的**目标块），再评估第 3 类。
+    /// 注意这是**共享 prefill 主路径**（Qwen3.8-27B / 262k 一并受影响）。
     pub(crate) async fn execute_prefill(
         &mut self,
         chunk_ids: Vec<u32>,
