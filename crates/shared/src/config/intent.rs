@@ -486,6 +486,33 @@ pub const SPARK_X26_4B_INT4: ModelProfile = ModelProfile {
     calibrated: false,
 };
 
+pub const SPARK_X26_4B_INT4_W4A8: ModelProfile = ModelProfile {
+    key: "spark-x2.6-4b-int4-w4a8",
+    aliases: &["spark-x26-4b-int4-w4a8", "spark4b-int4-w4a8"],
+    format: ModelFormat::Awq,
+    quant: QuantScheme::W4a8,
+    // 官方 INT4 的独立 lm_head 是 int8；owl 侧按 per-row int8（Q8 封顶）。
+    head_quant: HeadQuant::RtnInt8Row,
+    geom: ModelGeom {
+        hidden: 2560,
+        n_layers: 36,
+        n_full: 36,
+        n_kv_heads: 4,
+        head_dim: 256,
+        vocab: 131_072,
+        max_pos: 1_048_576,
+        gdn_slot_elems: 0,
+    },
+    // 整形产物 ≈3.2GiB（W4 主体 + out_proj/embed f16）；取 3.6GiB 保守值。
+    weights_base_bytes: 3_600 << 20,
+    weights_base_tp2_bytes: 0,
+    draft_weights_bytes: 0,
+    draft_weights_tp2_bytes: 0,
+    vision_weights_bytes: 0,
+    draft: None,
+    calibrated: false,
+};
+
 pub const QWEN35_08B: ModelProfile = ModelProfile {
     key: "qwen3.5-0.8b",
     aliases: &["0.8b", "dev-08b"],
@@ -518,6 +545,10 @@ pub const MODELS: &[ModelProfile] = &[
     QWEN35_08B,
     SPARK_X26_4B,
     SPARK_X26_4B_INT4,
+    /// **同模型的 W4A8 变体**（2026-12-04）：权重同 W4（同一份整形产物），
+    /// 激活走 per-token int8 + `marlin_gemm_w4a8_awq`（kS8×kU4，int8 张量核）
+    /// ⇒ prefill 的 GEMM 峰值翻倍。out_proj 仍是官方 int8（逐键 plan 钉住）。
+    SPARK_X26_4B_INT4_W4A8,
 ];
 
 /// 模型键 → 档(主键或别名;未命中 = Err 带清单)

@@ -111,12 +111,14 @@ impl HfFamily for SparkFamily {
         // 主干 plan: F16 基线 / W4A16-AWQ(pack-quantized)。
         // 头/embed 覆盖暂只接"不动"(tied 词表 + 官方 INT4 的独立 int8 头在
         // 整形阶段已丢弃;后续要 int8 头再单独接)。
-        if !matches!(intent.quant, QuantPlan::F16 | QuantPlan::W4A16Awq)
-            || !matches!(intent.head, QuantPlan::F16 | QuantPlan::I8W)
+        if !matches!(
+            intent.quant,
+            QuantPlan::F16 | QuantPlan::W4A16Awq | QuantPlan::W4A8Awq
+        ) || !matches!(intent.head, QuantPlan::F16 | QuantPlan::I8W)
             || intent.embed.is_some()
         {
             return Err(ModelError::Msg(format!(
-                "Spark-X2.6 只接 F16 / W4A16-AWQ 主干 + F16 / I8W 头（quant={:?} head={:?} embed={:?}）",
+                "Spark-X2.6 只接 F16 / W4A16-AWQ / W4A8-AWQ 主干 + F16 / I8W 头                 （quant={:?} head={:?} embed={:?}）",
                 intent.quant, intent.head, intent.embed
             )));
         }
@@ -135,11 +137,13 @@ impl HfFamily for SparkFamily {
         // 头单独走 `intent.head`(F16 = tied 表;量化头是 untied 才有的独立臂)。
         // 传主 plan 会把 tied 头也塞进 W4 臂 ⇒ 向源要 `lm_head.packed_raw`(缺键)。
         let hs = PlanSource::from(intent.head).with_facts(SourceFacts::SPARK_HF);
-        let ps = if matches!(intent.quant, QuantPlan::W4A16Awq) {
-            PlanSource::keyed(&SPARK_CT_PLAN, &plan_conv, SourceFacts::SPARK_HF)
-        } else {
-            PlanSource::from(intent.quant).with_facts(SourceFacts::SPARK_HF)
+        // **逐键表恒用**：out_proj 必须钉在官方 int8 上，不能随主干一起变
+        // （统一 W4 plan 会把 W8 现量化成 W4 ⇒ 单层 rms/sig 8~9%）。
+        // 主干精度由 `intent.quant` 决定（w4a16 / w4a8）。
+        let ct_plan = SparkCtPlan {
+            trunk: intent.quant,
         };
+        let ps = PlanSource::keyed(&ct_plan, &plan_conv, SourceFacts::SPARK_HF);
         // 表长按本档预算裁（spec 里是检查点声明 1M；见 `capped_spec`）。
         let spec = crate::formats::model_source::capped_spec(spec, intent.rope_cap);
         let model =
@@ -211,27 +215,36 @@ pub fn spark_x2_6_4b() -> ModelSpec {
 ///
 /// - `self_attn.out_proj` / `self_attn.g_proj` ⇒ F16（前者保留官方 W8 精度，
 ///   后者 out=16 本就不该进 marlin）；
-/// - 其余 Linear ⇒ `W4A16Awq`（CT pack-quantized 主干）。
-struct SparkCtPlan;
+/// - 其余 Linear ⇒ **`trunk`**（主干方案：`W4A16Awq` 或 `W4A8Awq`）。
+///
+/// **主干可变**（2026-12-04）：`[model] quant = "w4a8"` 时主干切 int8 激活
+/// （`marlin_gemm_w4a8_awq`，kS8×kU4 走 int8 张量核），out_proj 仍是官方
+/// int8（`I8W`）—— 三档精度互不串味。
+struct SparkCtPlan {
+    trunk: QuantPlan,
+}
 
 impl crate::module::PlanTable for SparkCtPlan {
     fn plan_at(&self, full_key: &str, _out_dim: usize, _in_dim: usize) -> QuantPlan {
         if full_key.contains(".self_attn.out_proj.") {
             // 官方 W8（int8 per-row）—— 与 f16 比省 ~0.37GB，decode 每步少读
             // 一截；形状满足 int8 核族（K%16、out%32）。
-            QuantPlan::I8W
+            //
+            // **I8W8**（2026-12-04）：权重布局与 I8W 相同，额外给大 m 一条
+            // int8 激活腿（`gemm_i8w_a8_tc_mt`，182 vs 80 TFLOPS）——
+            // prefill 的 out_proj 是未复用算子里最大的一项（20.4%）。
+            // decode（m=1）仍走 W8A16，不受影响。
+            QuantPlan::I8W8
         } else if full_key.contains(".self_attn.g_proj.") {
             QuantPlan::F16
         } else {
-            QuantPlan::W4A16Awq
+            self.trunk
         }
     }
     fn take_unresolved(&self) -> Vec<String> {
         Vec::new()
     }
 }
-
-static SPARK_CT_PLAN: SparkCtPlan = SparkCtPlan;
 
 /// 局部键（owl `KeyConvention` 词汇）→ Spark 检查点全键。
 pub struct SparkConvention {

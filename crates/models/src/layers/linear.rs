@@ -393,6 +393,10 @@ pub struct Linear {
     /// 源侧由 bf16 `{base}.weight` 现算（AWQ/Qwen 同一条派生器）。
     i8q: Option<Weight>,
     i8s: Option<Weight>,
+    /// **W8A8 臂**（`QuantPlan::I8W8`）：权重同 `I8W`（per-row int8），
+    /// 只在 **m > 16** 时把激活按 token 量化成 int8 走 `gemm_i8w_a8_tc_mt`
+    /// （int8 张量核，峰值是 f16 的 2×）；m ≤ 16 仍走 W8A16 —— decode 不受影响。
+    w8a8: bool,
     /// **W4A8 全局因子**(f32[1];装载期由该层权重尺度算出 ——
     /// `pack_marlin_s_a8` 第二返回值 `max/4096`)。`Some` = 本层走 a8 臂
     /// (**单一事实源**:因子在则 a8 在)。
@@ -461,6 +465,7 @@ impl Linear {
             ctmp: None,
             i8q: None,
             i8s: None,
+            w8a8: false,
             a8_factor: None,
             nv_q: None,
             nv_sf: None,
@@ -481,6 +486,10 @@ impl Linear {
             // out 32 对齐 ⇒ m>1 的 mt 核可覆盖）；否则保持 f16（源侧同谓词）。
             QuantPlan::I8W if crate::formats::util::i8w_eligible(out_dim, in_dim) => {
                 lin.quantize_i8w()
+            }
+            QuantPlan::I8W8 if crate::formats::util::i8w_eligible(out_dim, in_dim) => {
+                lin.quantize_i8w();
+                lin.w8a8 = true; // 权重布局与 I8W 相同，只多一条大 m 的 int8 激活腿
             }
             _ => {}
         }
@@ -831,6 +840,63 @@ impl Linear {
                     self.in_dim,
                     m,
                 );
+            // ---- **W8A8 腿**（m > 16；int8 激活 × int8 权重）----
+            //
+            // int8 张量核在 sm89 上是 f16 的 **2×** 峰值（单算子台实测
+            // m=1024：182 vs 80 TFLOPS）。代价是两发激活量化（per-token
+            // 对称，~10 µs/层）—— 在 prefill 的 m 上完全摊得开。
+            // **m ≤ 16 不走这条**：decode 的 m=1 量化开销摊不回来。
+            if self.w8a8
+                && m > 16
+                && owl_kernels::driver::elems::gemm_i8w_a8_tc_mt_eligible(
+                    self.out_dim,
+                    self.in_dim,
+                    m,
+                )
+            {
+                let (ks, kq, kg) = match xs.dtype {
+                    Dtype::BF16 => (
+                        SemanticKernel::QuantI8ActScaleBf16,
+                        SemanticKernel::QuantI8ActQBf16,
+                        SemanticKernel::GemmI8wA8TcMtBf16,
+                    ),
+                    Dtype::F16 => (
+                        SemanticKernel::QuantI8ActScaleF16,
+                        SemanticKernel::QuantI8ActQF16,
+                        SemanticKernel::GemmI8wA8TcMtF16,
+                    ),
+                    other => {
+                        return TensorOps::poisoned(
+                            Dtype::F16,
+                            vec![m, self.out_dim],
+                            format!("W8A8 Linear: 激活 dtype 只可能是 f16/bf16,实得 {other:?}"),
+                        );
+                    }
+                };
+                let sx = TensorOps::call(ks)
+                    .arg(xs)
+                    .arg_i32(m as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .aux(&[m, self.in_dim])
+                    .with_shape(Dtype::F32, vec![m]);
+                let qx = TensorOps::call(kq)
+                    .arg(xs)
+                    .arg(&sx)
+                    .arg_i32(m as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .aux(&[m, self.in_dim])
+                    .with_shape(Dtype::I8, vec![m, self.in_dim]);
+                return TensorOps::call(kg)
+                    .arg(&q.decl())
+                    .arg(&s.decl())
+                    .arg(&qx)
+                    .arg(&sx)
+                    .arg_i32(self.out_dim as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .arg_i32(m as i32)
+                    .aux(&[self.out_dim, self.in_dim, m])
+                    .with_shape(xs.dtype, vec![m, self.out_dim]);
+            }
             let kern = match (xs.dtype, a16tc, tc_mt) {
                 (Dtype::BF16, true, _) => SemanticKernel::GemmI8wA16TcBf16,
                 (Dtype::F16, true, _) => SemanticKernel::GemmI8wA16TcF16,

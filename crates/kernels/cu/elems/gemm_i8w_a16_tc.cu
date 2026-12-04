@@ -268,7 +268,11 @@ extern "C" __global__ void owl_gemm_i8w_a16_tc_bf16(
 #define OWL_A16MT_BK 64
 #define OWL_A16MT_A_STRIDE (OWL_A16MT_BK + 8)
 #define OWL_A16MT_B_STRIDE (OWL_A16MT_BK + 16)
-#define OWL_A16MT_ROWS_PER_BLOCK 64
+// **BN = 128**（2026-12-04 单算子台定谳）：每 warp 管 2 个 n8 段 ⇒ 同一个
+// A fragment 服务 2 个 MMA，A 方向的 LDS 读按 FLOP 摊薄一半。
+// 基线（BN=64）实测 61 TFLOPS = sm89 f16 峰值 30%，且与 m 无关（69 GB/s
+// 远未触带宽墙）⇒ 瓶颈就是 A/B 的 shared 读，与 MMA 速率不匹配。
+#define OWL_A16MT_ROWS_PER_BLOCK 128
 #define OWL_A16MT_M_TILES 4
 #define OWL_A16MT_WARPS 8
 
@@ -288,7 +292,7 @@ __device__ __forceinline__ void owl_a16mt_load_tile(
         const T* src = ok ? x + (size_t)(m0 + r) * cols + k0 + j * 8 : x;
         owl_a16tc_cp_async_16(&as[r][j * 8], src, ok);
     }
-    // B：64 行权重 × (BK/16) 个 16B 块，global 侧按 row 连续
+    // B：BN 行权重 × (BK/16) 个 16B 块，global 侧按 row 连续
     for (int idx = tid; idx < OWL_A16MT_ROWS_PER_BLOCK * (OWL_A16MT_BK / 16);
          idx += nthreads) {
         const int r = idx / (OWL_A16MT_BK / 16);
@@ -308,9 +312,12 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_mt_body(
     const T* __restrict__ x,
     int rows, int cols, int tokens,
     T* __restrict__ y) {
-    __shared__ T as[2][OWL_A16MT_BM][OWL_A16MT_A_STRIDE];
+    // A 与 out 共用同一块 shared（前向用完 A 才写 out）。
+    __shared__ union {
+        T a[2][OWL_A16MT_BM][OWL_A16MT_A_STRIDE];
+        T o[OWL_A16MT_BM][OWL_A16MT_ROWS_PER_BLOCK];
+    } sc;
     __shared__ signed char bs[2][OWL_A16MT_ROWS_PER_BLOCK][OWL_A16MT_B_STRIDE];
-    __shared__ T os[OWL_A16MT_BM][OWL_A16MT_ROWS_PER_BLOCK];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -319,13 +326,14 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_mt_body(
     const int t4 = lane & 3;
     const int block_n = (int)blockIdx.x * OWL_A16MT_ROWS_PER_BLOCK;
     const int m0 = (int)blockIdx.y * OWL_A16MT_BM;
-    const int warp_off_n = warp * 8;
+    // 每 warp 2 个 n8 段（0..7 与 8..15 行）
+    const int warp_off_n = warp * 16;
 
-    float c[OWL_A16MT_M_TILES][4] = {};
+    float c[OWL_A16MT_M_TILES][2][4] = {};
 
     int kt0 = cols;
     if (kt0 > OWL_A16MT_BK) kt0 = OWL_A16MT_BK;
-    owl_a16mt_load_tile<T>(as[0], bs[0], w, x, rows, cols, m0, tokens, block_n, 0,
+    owl_a16mt_load_tile<T>(sc.a[0], bs[0], w, x, rows, cols, m0, tokens, block_n, 0,
                            kt0, tid, (int)blockDim.x);
 
     int stage = 0;
@@ -340,49 +348,66 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_mt_body(
         if (next < cols) {
             int nkt = cols - next;
             if (nkt > OWL_A16MT_BK) nkt = OWL_A16MT_BK;
-            owl_a16mt_load_tile<T>(as[stage ^ 1], bs[stage ^ 1], w, x, rows, cols, m0,
+            owl_a16mt_load_tile<T>(sc.a[stage ^ 1], bs[stage ^ 1], w, x, rows, cols, m0,
                                    tokens, block_n, next, nkt, tid, (int)blockDim.x);
         }
 
         for (int kk = 0; kk < kt; kk += 16) {
-            // B fragment 与 M tile 无关 ⇒ 每 k16 步只解包一次，4 个 M tile 共用。
-            const int bn = warp_off_n + g;
-            const signed char* bp0 = &bs[stage][bn][kk + 2 * t4];
-            const signed char* bp1 = &bs[stage][bn][kk + 2 * t4 + 8];
-            const uint32_t b0 = owl_a16tc_pack2<T>(
-                owl_a16tc_from_int<T>((int)bp0[0]),
-                owl_a16tc_from_int<T>((int)bp0[1]));
-            const uint32_t b1 = owl_a16tc_pack2<T>(
-                owl_a16tc_from_int<T>((int)bp1[0]),
-                owl_a16tc_from_int<T>((int)bp1[1]));
+            // B fragment 与 M tile 无关 ⇒ 每 k16 步解包一次，4 个 M tile 共用。
+            const int bn0 = warp_off_n + g;
+            const int bn1 = bn0 + 8;
+            const signed char* p0 = &bs[stage][bn0][kk + 2 * t4];
+            const signed char* p1 = &bs[stage][bn1][kk + 2 * t4];
+            const uint32_t b00 = owl_a16tc_pack2<T>(
+                owl_a16tc_from_int<T>((int)p0[0]), owl_a16tc_from_int<T>((int)p0[1]));
+            const uint32_t b01 = owl_a16tc_pack2<T>(
+                owl_a16tc_from_int<T>((int)p0[8]), owl_a16tc_from_int<T>((int)p0[9]));
+            const uint32_t b10 = owl_a16tc_pack2<T>(
+                owl_a16tc_from_int<T>((int)p1[0]), owl_a16tc_from_int<T>((int)p1[1]));
+            const uint32_t b11 = owl_a16tc_pack2<T>(
+                owl_a16tc_from_int<T>((int)p1[8]), owl_a16tc_from_int<T>((int)p1[9]));
 #pragma unroll
             for (int mt = 0; mt < OWL_A16MT_M_TILES; ++mt) {
                 if (m0 + mt * 16 >= tokens) continue; // 整块 A 行都在 token 外
                 uint32_t a[4];
                 a[0] = *reinterpret_cast<const uint32_t*>(
-                    &as[stage][mt * 16 + g][kk + 2 * t4]);
+                    &sc.a[stage][mt * 16 + g][kk + 2 * t4]);
                 a[1] = *reinterpret_cast<const uint32_t*>(
-                    &as[stage][mt * 16 + g + 8][kk + 2 * t4]);
+                    &sc.a[stage][mt * 16 + g + 8][kk + 2 * t4]);
                 a[2] = *reinterpret_cast<const uint32_t*>(
-                    &as[stage][mt * 16 + g][kk + 2 * t4 + 8]);
+                    &sc.a[stage][mt * 16 + g][kk + 2 * t4 + 8]);
                 a[3] = *reinterpret_cast<const uint32_t*>(
-                    &as[stage][mt * 16 + g + 8][kk + 2 * t4 + 8]);
+                    &sc.a[stage][mt * 16 + g + 8][kk + 2 * t4 + 8]);
                 if constexpr (BF16) {
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(c[mt][0]), "+f"(c[mt][1]), "+f"(c[mt][2]),
-                          "+f"(c[mt][3])
-                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0),
-                          "r"(b1));
+                        : "+f"(c[mt][0][0]), "+f"(c[mt][0][1]), "+f"(c[mt][0][2]),
+                          "+f"(c[mt][0][3])
+                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b00),
+                          "r"(b01));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(c[mt][1][0]), "+f"(c[mt][1][1]), "+f"(c[mt][1][2]),
+                          "+f"(c[mt][1][3])
+                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b10),
+                          "r"(b11));
                 } else {
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(c[mt][0]), "+f"(c[mt][1]), "+f"(c[mt][2]),
-                          "+f"(c[mt][3])
-                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0),
-                          "r"(b1));
+                        : "+f"(c[mt][0][0]), "+f"(c[mt][0][1]), "+f"(c[mt][0][2]),
+                          "+f"(c[mt][0][3])
+                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b00),
+                          "r"(b01));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(c[mt][1][0]), "+f"(c[mt][1][1]), "+f"(c[mt][1][2]),
+                          "+f"(c[mt][1][3])
+                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b10),
+                          "r"(b11));
                 }
             }
         }
@@ -394,20 +419,24 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_mt_body(
     for (int mt = 0; mt < OWL_A16MT_M_TILES; ++mt) {
         const int t0 = m0 + mt * 16 + g;
         const int t1 = t0 + 8;
-        const int n = block_n + warp_off_n + t4 * 2;
-        const float s0 = (n < rows) ? sw[n] : 0.0f;
-        const float s1 = (n + 1 < rows) ? sw[n + 1] : 0.0f;
-        if (t0 < tokens) {
-            os[mt * 16 + g][warp_off_n + t4 * 2] =
-                owl_a16tc_from_f<T>(c[mt][0] * s0);
-            os[mt * 16 + g][warp_off_n + t4 * 2 + 1] =
-                owl_a16tc_from_f<T>(c[mt][1] * s1);
-        }
-        if (t1 < tokens) {
-            os[mt * 16 + g + 8][warp_off_n + t4 * 2] =
-                owl_a16tc_from_f<T>(c[mt][2] * s0);
-            os[mt * 16 + g + 8][warp_off_n + t4 * 2 + 1] =
-                owl_a16tc_from_f<T>(c[mt][3] * s1);
+#pragma unroll
+        for (int seg = 0; seg < 2; ++seg) {
+            const int n = block_n + warp_off_n + seg * 8 + t4 * 2;
+            const float s0 = (n < rows) ? sw[n] : 0.0f;
+            const float s1 = (n + 1 < rows) ? sw[n + 1] : 0.0f;
+            const int col = warp_off_n + seg * 8 + t4 * 2;
+            if (t0 < tokens) {
+                sc.o[mt * 16 + g][col] =
+                    owl_a16tc_from_f<T>(c[mt][seg][0] * s0);
+                sc.o[mt * 16 + g][col + 1] =
+                    owl_a16tc_from_f<T>(c[mt][seg][1] * s1);
+            }
+            if (t1 < tokens) {
+                sc.o[mt * 16 + g + 8][col] =
+                    owl_a16tc_from_f<T>(c[mt][seg][2] * s0);
+                sc.o[mt * 16 + g + 8][col + 1] =
+                    owl_a16tc_from_f<T>(c[mt][seg][3] * s1);
+            }
         }
     }
     __syncthreads();
@@ -418,7 +447,7 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_mt_body(
         const int m = m0 + t;
         const int n = block_n + col;
         if (m < tokens && n < rows) {
-            y[(size_t)m * rows + n] = os[t][col];
+            y[(size_t)m * rows + n] = sc.o[t][col];
         }
     }
 }

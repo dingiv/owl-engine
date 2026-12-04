@@ -156,3 +156,228 @@ extern "C" __global__ void owl_gemm_i8w_a8_tc_bf16(
     __nv_bfloat16* __restrict__ y) {
     owl_gemm_i8w_a8_tc_body<__nv_bfloat16>(w, sw, q, sx, rows, cols, tokens, y);
 }
+
+// ============================================================================
+// **W8A8 多头 GEMM —— M 分块版（MT）**
+//
+// 与上面 `owl_gemm_i8w_a8_tc_*`（M=16 固定）**同一条算术**：
+//   y[t, r] = (sw[r] · sx[t]) · Σ_k w_i8[r,k] · q_i8[t,k]
+// 但一个 CTA 吃 **BM=64 行 token × BN=128 行权重**，B tile（权重）在 shared
+// 里服务 64 行 —— 权重读量从 `m/16` 遍降到 `m/64` 遍；每 warp 管 2 个 n8 段
+// ⇒ A fragment 复用 2×（与 W8A16 MT 版同一条 BN=128 结论）。
+//
+// # 为什么比 W8A16 快
+// `mma.m16n8k32.s8.s8.s32`（int8 张量核）在 sm89 上的峰值是 f16 MMA 的 **2×**
+// （消费级 Ada：f16 只有 int8 的一半）。代价是激活要先量化成 int8
+// （per-token 对称，`owl_quant_i8_act_{scale,q}` 两发，~10 µs/层）。
+//
+// # Tile
+//   BM=64（4×m16）/ BN=128（8 warp × 16 列 = 2×n8）/ BK=64（2×k32）
+//   + 双缓冲 cp.async；A `2×64×72`（int8）；B `2×128×80`（int8）；
+//   out `64×128`（f16，与 A 共用 shared）；静态 shared ≈ 31 KB。
+//   grid = (ceil(rows/128), ceil(tokens/64))。
+//
+// 契约：`w [rows,cols] I8` / `sw [rows] f32` / `q [tokens,cols] I8` /
+//       `sx [tokens] f32` / i32 rows, cols, tokens / `y [tokens,rows] T`。
+// 约束：`cols % 32 == 0`；`tokens >= 2`。
+// ============================================================================
+
+#define OWL_A8MT_BM 64
+#define OWL_A8MT_BK 64
+#define OWL_A8MT_A_STRIDE (OWL_A8MT_BK + 16)
+#define OWL_A8MT_B_STRIDE (OWL_A8MT_BK + 16)
+#define OWL_A8MT_BN 128
+#define OWL_A8MT_M_TILES 4
+#define OWL_A8MT_WARPS 8
+
+// cp.async 16B（与 a16 版同语义；sm<80 回退同步拷贝）
+__device__ __forceinline__ void owl_a8mt_cp_async_16(void* dst, const void* src, bool valid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t s = (uint32_t)__cvta_generic_to_shared(dst);
+    const int sz = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(s), "l"(src), "r"(sz));
+#else
+    uint4 v = {0, 0, 0, 0};
+    if (valid) v = *reinterpret_cast<const uint4*>(src);
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+__device__ __forceinline__ void owl_a8mt_cp_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n");
+#endif
+}
+__device__ __forceinline__ void owl_a8mt_cp_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group 0;\n");
+#endif
+}
+
+__device__ __forceinline__ uint32_t owl_a8mt_ld4(const signed char* p) {
+    return *reinterpret_cast<const uint32_t*>(p);
+}
+
+template <typename T>
+__device__ __forceinline__ void owl_a8mt_load_tile(
+    signed char (*as)[OWL_A8MT_A_STRIDE],
+    signed char (*bs)[OWL_A8MT_B_STRIDE],
+    const signed char* __restrict__ w,
+    const signed char* __restrict__ q,
+    int rows, int cols, int m0, int tokens, int block_n, int k0, int kt,
+    int tid, int nthreads) {
+    // A：BM 行 × (BK/16) 个 16B 块（int8）
+    for (int idx = tid; idx < OWL_A8MT_BM * (OWL_A8MT_BK / 16); idx += nthreads) {
+        const int r = idx / (OWL_A8MT_BK / 16);
+        const int j = idx % (OWL_A8MT_BK / 16);
+        const bool ok = (m0 + r) < tokens && (j * 16 + 15) < kt;
+        const signed char* src = ok ? q + (size_t)(m0 + r) * cols + k0 + j * 16 : q;
+        owl_a8mt_cp_async_16(&as[r][j * 16], src, ok);
+    }
+    // B：BN 行权重 × (BK/16) 个 16B 块
+    for (int idx = tid; idx < OWL_A8MT_BN * (OWL_A8MT_BK / 16); idx += nthreads) {
+        const int r = idx / (OWL_A8MT_BK / 16);
+        const int j = idx % (OWL_A8MT_BK / 16);
+        const int n = block_n + r;
+        const bool ok = n < rows && (j * 16 + 15) < kt;
+        const signed char* src = ok ? w + (size_t)n * cols + k0 + j * 16 : w;
+        owl_a8mt_cp_async_16(&bs[r][j * 16], src, ok);
+    }
+    owl_a8mt_cp_commit();
+}
+
+template <typename T>
+__device__ __forceinline__ void owl_gemm_i8w_a8_tc_mt_body(
+    const signed char* __restrict__ w,   // [rows, cols] int8
+    const float* __restrict__ sw,        // [rows]
+    const signed char* __restrict__ q,   // [tokens, cols] int8（已量化）
+    const float* __restrict__ sx,        // [tokens]
+    int rows, int cols, int tokens,
+    T* __restrict__ y) {                 // [tokens, rows]
+    // A 与 out 共用（前向用完 A 才写 out）
+    __shared__ union {
+        signed char a[2][OWL_A8MT_BM][OWL_A8MT_A_STRIDE];
+        T o[OWL_A8MT_BM][OWL_A8MT_BN];
+    } sc;
+    __shared__ signed char bs[2][OWL_A8MT_BN][OWL_A8MT_B_STRIDE];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int block_n = (int)blockIdx.x * OWL_A8MT_BN;
+    const int m0 = (int)blockIdx.y * OWL_A8MT_BM;
+    const int warp_off_n = warp * 16;
+
+    int c[OWL_A8MT_M_TILES][2][4] = {};
+
+    int kt0 = cols;
+    if (kt0 > OWL_A8MT_BK) kt0 = OWL_A8MT_BK;
+    owl_a8mt_load_tile<T>(sc.a[0], bs[0], w, q, rows, cols, m0, tokens, block_n, 0,
+                          kt0, tid, (int)blockDim.x);
+
+    int stage = 0;
+    for (int k0 = 0; k0 < cols; k0 += OWL_A8MT_BK) {
+        int kt = cols - k0;
+        if (kt > OWL_A8MT_BK) kt = OWL_A8MT_BK;
+
+        owl_a8mt_cp_wait();
+        __syncthreads();
+
+        const int next = k0 + OWL_A8MT_BK;
+        if (next < cols) {
+            int nkt = cols - next;
+            if (nkt > OWL_A8MT_BK) nkt = OWL_A8MT_BK;
+            owl_a8mt_load_tile<T>(sc.a[stage ^ 1], bs[stage ^ 1], w, q, rows, cols, m0,
+                                  tokens, block_n, next, nkt, tid, (int)blockDim.x);
+        }
+
+        for (int kk = 0; kk < kt; kk += 32) {
+            const int bn0 = warp_off_n + g;
+            const int bn1 = bn0 + 8;
+            const uint32_t b00 = owl_a8mt_ld4(&bs[stage][bn0][kk + t4 * 4]);
+            const uint32_t b01 = owl_a8mt_ld4(&bs[stage][bn0][kk + 16 + t4 * 4]);
+            const uint32_t b10 = owl_a8mt_ld4(&bs[stage][bn1][kk + t4 * 4]);
+            const uint32_t b11 = owl_a8mt_ld4(&bs[stage][bn1][kk + 16 + t4 * 4]);
+#pragma unroll
+            for (int mt = 0; mt < OWL_A8MT_M_TILES; ++mt) {
+                if (m0 + mt * 16 >= tokens) continue;
+                uint32_t a[4];
+                a[0] = owl_a8mt_ld4(&sc.a[stage][mt * 16 + g][kk + t4 * 4]);
+                a[1] = owl_a8mt_ld4(&sc.a[stage][mt * 16 + g + 8][kk + t4 * 4]);
+                a[2] = owl_a8mt_ld4(&sc.a[stage][mt * 16 + g][kk + 16 + t4 * 4]);
+                a[3] = owl_a8mt_ld4(&sc.a[stage][mt * 16 + g + 8][kk + 16 + t4 * 4]);
+                // int8×int8 → int32（不启用 satfinite，与 dp4a 同精确整数和）
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+r"(c[mt][0][0]), "+r"(c[mt][0][1]), "+r"(c[mt][0][2]),
+                      "+r"(c[mt][0][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b00),
+                      "r"(b01));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+r"(c[mt][1][0]), "+r"(c[mt][1][1]), "+r"(c[mt][1][2]),
+                      "+r"(c[mt][1][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b10),
+                      "r"(b11));
+            }
+        }
+        stage ^= 1;
+    }
+
+    // epilogue：c[0..1] = row g，c[2..3] = row g+8（同一列对）
+#pragma unroll
+    for (int mt = 0; mt < OWL_A8MT_M_TILES; ++mt) {
+        const int t0 = m0 + mt * 16 + g;
+        const int t1 = t0 + 8;
+        const float f0 = (t0 < tokens) ? sx[t0] : 0.0f;
+        const float f1 = (t1 < tokens) ? sx[t1] : 0.0f;
+#pragma unroll
+        for (int seg = 0; seg < 2; ++seg) {
+            const int n = block_n + warp_off_n + seg * 8 + t4 * 2;
+            const float s0 = (n < rows) ? sw[n] : 0.0f;
+            const float s1 = (n + 1 < rows) ? sw[n + 1] : 0.0f;
+            const int col = warp_off_n + seg * 8 + t4 * 2;
+            if (t0 < tokens) {
+                sc.o[mt * 16 + g][col] =
+                    owl_tc_from_f<T>((float)c[mt][seg][0] * s0 * f0);
+                sc.o[mt * 16 + g][col + 1] =
+                    owl_tc_from_f<T>((float)c[mt][seg][1] * s1 * f0);
+            }
+            if (t1 < tokens) {
+                sc.o[mt * 16 + g + 8][col] =
+                    owl_tc_from_f<T>((float)c[mt][seg][2] * s0 * f1);
+                sc.o[mt * 16 + g + 8][col + 1] =
+                    owl_tc_from_f<T>((float)c[mt][seg][3] * s1 * f1);
+            }
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < OWL_A8MT_BM * OWL_A8MT_BN; idx += (int)blockDim.x) {
+        const int t = idx / OWL_A8MT_BN;
+        const int col = idx % OWL_A8MT_BN;
+        const int m = m0 + t;
+        const int n = block_n + col;
+        if (m < tokens && n < rows) {
+            y[(size_t)m * rows + n] = sc.o[t][col];
+        }
+    }
+}
+
+extern "C" __global__ void owl_gemm_i8w_a8_tc_mt_f16(
+    const signed char* __restrict__ w, const float* __restrict__ sw,
+    const signed char* __restrict__ q, const float* __restrict__ sx,
+    const int rows, const int cols, const int tokens, __half* __restrict__ y) {
+    owl_gemm_i8w_a8_tc_mt_body<__half>(w, sw, q, sx, rows, cols, tokens, y);
+}
+
+extern "C" __global__ void owl_gemm_i8w_a8_tc_mt_bf16(
+    const signed char* __restrict__ w, const float* __restrict__ sw,
+    const signed char* __restrict__ q, const float* __restrict__ sx,
+    const int rows, const int cols, const int tokens,
+    __nv_bfloat16* __restrict__ y) {
+    owl_gemm_i8w_a8_tc_mt_body<__nv_bfloat16>(w, sw, q, sx, rows, cols, tokens, y);
+}

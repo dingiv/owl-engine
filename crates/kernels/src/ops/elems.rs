@@ -664,6 +664,40 @@ gemm_i8w_a8_tc_spec!(GemmI8wA8TcBf16, "owl_gemm_i8w_a8_tc_bf16", BF16);
 pub static GEMM_I8W_A8_TC_F16: KernelMeta = meta_of::<GemmI8wA8TcF16>();
 pub static GEMM_I8W_A8_TC_BF16: KernelMeta = meta_of::<GemmI8wA8TcBf16>();
 
+/// `owl_gemm_i8w_a8_tc_mt_{f16,bf16}` — **W8A8 的 M 分块版**（BM=64 / BN=128）。
+///
+/// 与单块版同算术（int8 × int8 → int32，epilogue 乘 `sw[r]·sx[t]`）；
+/// 区别只在 M 方向分块 + 每 warp 2 个 n8（A fragment 复用 2×）。
+macro_rules! gemm_i8w_a8_tc_mt_spec {
+    ($name:ident, $entry:literal, $src_ty:ident) => {
+        pub struct $name;
+        #[kernel_tags("dom.elem", "role.gemv", "quant.int8", "phase.prefill")]
+        impl KernelSpec for $name {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = "cu/elems/gemm_i8w_a8_tc.cu";
+            const PARAMS: &'static [Param] = &[
+                Param::t_in("w", Dtype::I8, 2),
+                Param::t_in("sw", Dtype::F32, 1),
+                Param::t_in("q", Dtype::I8, 2),
+                Param::t_in("sx", Dtype::F32, 1),
+                Param::i32("rows"),
+                Param::i32("cols"),
+                Param::i32("tokens"),
+                Param::t_out("y", Dtype::$src_ty, 2),
+            ];
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gemm_i8w_a8_tc_mt_spec!(GemmI8wA8TcMtF16, "owl_gemm_i8w_a8_tc_mt_f16", F16);
+gemm_i8w_a8_tc_mt_spec!(GemmI8wA8TcMtBf16, "owl_gemm_i8w_a8_tc_mt_bf16", BF16);
+
+pub static GEMM_I8W_A8_TC_MT_F16: KernelMeta = meta_of::<GemmI8wA8TcMtF16>();
+pub static GEMM_I8W_A8_TC_MT_BF16: KernelMeta = meta_of::<GemmI8wA8TcMtBf16>();
+
 /// `owl_gemm_i8w_a16_tc_{f16,bf16}` —— **W8A16 多头 f16/bf16 Tensor Core**
 ///
 /// HBM 读 int8 权重;B 在 shared 仍是 int8,MMA fragment 在寄存器里
