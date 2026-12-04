@@ -197,8 +197,9 @@ idle_anchor_eviction_keeps_snapshot_prefix
 turn_records_session_ownership_for_kv_and_snaps
 ```
 
-> ⚠️ 后两个已知红（`idle_node_offloads…` / `state_slot_spills…`），
-> 与 2026-12-04 的强制丢弃修复无关（临时回退该修复后仍红），待另案。
+> ✅ 2026-12-04 合并前回归：13/13 全绿（`idle_node_offloads…` /
+> `state_slot_spills…` 曾红，根因是 `apply_verdict` 末尾无条件按“无 KV 边界”
+> 出账；改为 `reconcile_snapshot_layers(false)` 后转绿）。
 
 ---
 

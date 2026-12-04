@@ -247,9 +247,7 @@ S3 中间点 8192 → 再次 13984       逐字节相同（不同命中长度，
 ```text
 cargo test -p owl-store --lib                          304 passed（+1 forced-drop）
 cargo test -p owl-engine --lib snap                    11 passed / 2 failed
-  两个红均为既有：idle_node_offloads_device_snapshot_via_store_plan
-                 state_slot_spills_host_snapshot_to_disk_before_drop
-  （前者在临时回退本次 verdict 改动后仍红 ⇒ 与修复无关）
+  ⇒ 合并前回归后 13/13 全绿（见 §九）
 cargo clippy -p owl-store -p owl-engine --all-targets  干净（仅 owl-models 存量 warning）
 ```
 
@@ -310,5 +308,34 @@ cargo test -p owl-store --test store_e2e       19 passed
 cargo test -p owl-store --test store_scenarios 12 passed（S01–S12）
 cargo test -p owl-store --test snap_leg         5 passed
 cargo clippy -p owl-store --all-targets         0 warning
-cargo test -p owl-engine --lib snap            11 passed / 2 failed（既有红，未新增）
+cargo test -p owl-engine --lib snap            13/13 全绿（见 §九的合并回归）
+```
+## 九、合并主干前的回归（2026-12-04）
+
+分支 rebase 到 `main` 后跑 `cargo test -p owl-engine --lib`（单线程）：
+**312 基线全绿 → 本分支 8 红**。根因与修复：
+
+```text
+① apply_verdict 末尾无条件 reconcile_snapshot_layers()
+   它把“无 KV 边界”的快照出账 —— 测试里手工注册的快照没有边界块，
+   刚沉到 Host 就被删（8 红中的 6 个）。
+   修：reconcile_snapshot_layers(drop_unpaired)；
+       apply_verdict 传 false（只做层内容对账），boot/idle 传 true。
+
+② boot 期 same 规则
+   盘上快照回填后立刻被“无 KV 边界”出账 ⇒ disk_adopt 门红。
+   修：boot 也传 false；配对失守交给召回路径（恢复不了 ⇒ fresh 重算）。
+
+③ plan_boot_disk_trim 强制要求快照盘腿接线
+   只开 KV 盘层的小档在 boot 直接 Invariant ⇒ 3 个 disk 门红。
+   修：快照腿未接线且盘上无快照 ⇒ 占位值；盘上有快照却无腿仍响亮拒。
+```
+
+回归结果（合并后在 `main` 上复跑）：
+
+```text
+cargo test -p owl-store                        305 + 5 + 19 + 12 全绿
+cargo test -p owl-engine --lib（全量单线程）   311 passed / 0 failed
+cargo test -p owl-engine --lib snap            13 passed / 0 failed
+cargo clippy -p owl-store -p owl-engine        干净
 ```
