@@ -1517,6 +1517,45 @@ fn parse_tool_body(
     if let Some((name, args, kind)) = salvage_named_json(body, schemas) {
         return Ok((name, args, Some(kind)));
     }
+    // ⑤ **Spark 模板格式**(2026-12-04):`NAME<arg_key>K</arg_key><arg_value>V</arg_value>…`
+    //
+    // Spark-X2.6 的 chat template 把 tool_call 渲染成
+    // `<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
+    // （见 `chat_template.jinja` 的 assistant 段）—— 外层 `<tool_call>` 由
+    // `ChannelSplitter` 吃掉，落到这里的 body 就是 `NAME<arg_key>…`。
+    // 与 ③ 同律：**只在名字能在请求 tools 里找到时才认**（不猜不存在的工具）。
+    if let Some(first) = body.find("<arg_key>") {
+        let name = body[..first].trim();
+        if !name.is_empty() && schemas.knows(name) {
+            let mut obj = Map::new();
+            let mut pos = first;
+            while let Some(rel) = body[pos..].find("<arg_key>") {
+                let k0 = pos + rel + "<arg_key>".len();
+                let Some(k_end) = body[k0..].find("</arg_key>") else {
+                    break;
+                };
+                let key = body[k0..k0 + k_end].trim();
+                let after_key = k0 + k_end + "</arg_key>".len();
+                let Some(v_open) = body[after_key..].find("<arg_value>") else {
+                    break;
+                };
+                let v0 = after_key + v_open + "<arg_value>".len();
+                let Some(v_end) = body[v0..].find("</arg_value>") else {
+                    break;
+                };
+                let val = body[v0..v0 + v_end].trim();
+                if !key.is_empty() {
+                    obj.insert(key.to_string(), schemas.coerce(name, key, val));
+                }
+                pos = v0 + v_end + "</arg_value>".len();
+            }
+            if !obj.is_empty() {
+                let s = serde_json::to_string(&Json::Object(obj))
+                    .map_err(|_| "tool_call_args_unserializable")?;
+                return Ok((name.to_string(), s, Some("spark_arg_kv")));
+            }
+        }
+    }
     // ④ xml 格式(template 默认):`<function=NAME> <parameter=K>V</parameter>… </function>`
     let open = body.find("<function=").ok_or("tool_call_no_function")?;
     let rest = &body[open + "<function=".len()..];
@@ -3216,6 +3255,30 @@ mod tool_validation_tests {
                 if name == "bash" && arguments == r#"{"command":"ls"}"#
         ));
         assert_eq!(s.malformed(), 0);
+    }
+
+    /// **Spark 模板的 `<arg_key>/<arg_value>`**（2026-12-04）：外层 `<tool_call>`
+    /// 被拆壳后，body 只剩 `NAME<arg_key>…`，必须能认。
+    #[test]
+    fn spark_arg_key_value_tool_body_is_accepted() {
+        let mut s = ChannelSplitter::new(false, schemas());
+        let items = s.push(
+            "<tool_call>bash<arg_key>command</arg_key><arg_value>find /tmp -type f | wc -l</arg_value></tool_call>",
+        );
+        assert!(
+            matches!(&items[0], Item::ToolCall { name, arguments, .. }
+                if name == "bash" && arguments == r#"{"command":"find /tmp -type f | wc -l"}"#),
+            "Spark arg_kv 形态应被接受: {items:?}"
+        );
+        assert_eq!(s.malformed(), 0);
+
+        // 未知工具名**不认**（与 salvage 同律：不猜不存在的工具）
+        let mut s = ChannelSplitter::new(false, schemas());
+        let items = s.push("<tool_call>nope<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>");
+        assert!(
+            !matches!(&items[0], Item::ToolCall { .. }),
+            "未知工具名不得被认: {items:?}"
+        );
     }
 
     /// 修复不能把未知标签硬塞成参数：没有可匹配的 schema 属性时仍报缺参。
