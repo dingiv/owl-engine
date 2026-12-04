@@ -278,6 +278,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             quant: intent.quant,
             head: intent.head,
             embed: intent.embed,
+            rope_cap: self.rope_pos_cap.max(self.max_context_length),
         })?;
         let t_plan = t_plan.elapsed();
 

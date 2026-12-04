@@ -365,13 +365,15 @@ impl ModelSpec {
                 .and_then(|x| x.as_f64())
                 .unwrap_or(1.0);
             let rotary_dim = ((hd as f64) * partial).round() as usize;
-            // 表长按模型声明的 max_pos 收口（1M 模型只建到 128k；Spark 本机
-            // 部署上下文远小于此，避免 640MB 的空表）。
-            let cap = if rep.max_pos == 0 {
-                131_072
-            } else {
-                rep.max_pos.min(131_072)
-            };
+            // **这里是"模型事实"，不是"预算"**：`max_pos` 原样保留检查点声明
+            // （Spark 声明 1M）。真正的表长由装配期按 `max_context_length + gap`
+            // 算的 `pos_cap` 裁（见 `model_source::build_hf_rope`）—— spec 只
+            // 负责"这模型最多能到哪"，不替引擎省内存。
+            //
+            // 历史：这里曾把 `max_pos` 硬砍到 131 072（"1M 模型只建到 128k"），
+            // 于是 262k 档在 boot 期被"max_context_length > rope 表长"拒启；
+            // 正确的收口点是 pos_cap（配置派生），不是 spec 常量。
+            let cap = rep.max_pos;
             Some(AltRopeSpec {
                 max_pos: cap,
                 rotary_dim,

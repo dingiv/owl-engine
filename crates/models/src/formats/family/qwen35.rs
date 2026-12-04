@@ -81,7 +81,10 @@ impl HfFamily for Qwen35Family {
             }
         }
         let conv = Qwen35Convention::new(base);
-        let model = Model::new_with_embed(spec, conv, intent.quant, intent.head, intent.embed)?;
+        // 表长按本档预算裁（与 Spark 同律；`alt_rope = None` 的档是恒等）。
+        let spec = crate::formats::model_source::capped_spec(spec, intent.rope_cap);
+        let model =
+            Model::new_with_embed(&spec, conv, intent.quant, intent.head, intent.embed)?;
         Ok(SourceModel {
             model,
             quant_plan: Some(intent.quant),

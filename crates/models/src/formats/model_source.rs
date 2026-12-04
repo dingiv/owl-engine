@@ -58,6 +58,11 @@ pub struct PlanIntent {
     pub quant: QuantPlan,
     pub head: QuantPlan,
     pub embed: Option<QuantPlan>,
+    /// **rope 表位置容量**（`max_context_length + gap 预留`，配置派生；
+    /// 0 = 不裁）。用于把 `spec.alt_rope.max_pos`（检查点声明的模型事实，
+    /// 可能是 1M）裁到本档真正需要的表长 —— 否则 1M 声明的档会建 1.6 GiB
+    /// 的空表。主 rope 由 [`ModelSource::rope`] 的 `pos_cap` 同源裁。
+    pub rope_cap: usize,
 }
 
 /// 源造好的主干模型(+ 装配面要的量化真值)。
@@ -819,6 +824,21 @@ pub fn check_keyed_overrides(head: QuantPlan, embed: Option<QuantPlan>) -> Resul
     Ok(())
 }
 
+/// **按本档 rope 预算裁 `alt_rope.max_pos`**（`PlanIntent::rope_cap` 驱动）。
+///
+/// spec 里存的是**检查点声明**（Spark 声明 1M）；表长必须按本档
+/// `max_context_length + gap` 裁，否则 1M 声明的档会建 1.6 GiB 空表。
+/// `rope_cap == 0`（未定预算，测试/装配前）⇒ 原样返回。
+pub fn capped_spec(spec: &ModelSpec, rope_cap: usize) -> ModelSpec {
+    let mut s = spec.clone();
+    if rope_cap > 0 {
+        if let Some(a) = s.alt_rope.as_mut() {
+            a.max_pos = a.max_pos.min(rope_cap);
+        }
+    }
+    s
+}
+
 /// **HF 档 rope 表构造**(事实硬编码,无 YaRN;表长必须覆盖 turn 预算)。
 ///
 /// HF 家族档的 rope 事实由装载器显式给(family 参数),没有 GGUF 的
@@ -837,10 +857,15 @@ fn build_hf_rope(
             facts.max_pos
         )));
     }
-    // 表长 = max(模型原生, 位置容量)：`pos_cap` 里的多出来的位置是图片 gap
-    // 预留（只允许 leave-gap 会话消费；正常会话 pos_hi ≤ max_context_length）。
+    // **表长 = `pos_cap`（`max_context_length + gap 预留`，配置派生）**。
+    //
+    // 为什么不再 `max(facts.max_pos, pos_cap)`：那会让"模型声明 1M"的档
+    // 无条件建 1M 表（≈1.6 GiB），而本机只跑 262k。模型声明只作**能力上限**
+    // —— 由上面的门（`max_context_length > facts.max_pos` ⇒ 拒）守着。
+    // `pos_cap ≥ max_context_length` 由调用方保证（= 1.5×），所以表恒覆盖
+    // 正常会话与 image leave-gap 两侧。
     Rope::new(
-        facts.max_pos.max(pos_cap),
+        pos_cap,
         head_dim,
         facts.rotary_dim,
         facts.theta,

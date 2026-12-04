@@ -67,9 +67,14 @@ impl HfFamily for SparkFamily {
         }
     }
 
-    fn rope_facts(&self, _cfg: RopeFacts) -> RopeFacts {
+    /// 主 RoPE 事实：**rotary/θ 是本族的**（partial 0.25、θ 5e6），
+    /// 但 `max_pos` 取检查点声明（`config.max_position_embeddings`）——
+    /// 与 Qwen 的缺省实现同律。真正的表长由装配期的 `pos_cap`
+    /// （`max_context_length + gap`）裁（见 `build_hf_rope`）：
+    /// 写死 128k 会让 262k 档在 boot 期被"超表长"拒启。
+    fn rope_facts(&self, cfg: RopeFacts) -> RopeFacts {
         RopeFacts {
-            max_pos: ROPE_FULL.2,
+            max_pos: cfg.max_pos,
             rotary_dim: ROPE_FULL.0,
             theta: ROPE_FULL.1,
         }
@@ -135,7 +140,10 @@ impl HfFamily for SparkFamily {
         } else {
             PlanSource::from(intent.quant).with_facts(SourceFacts::SPARK_HF)
         };
-        let model = Model::new_with_embed(spec, SparkConvention::new(base), ps, hs, intent.embed)?;
+        // 表长按本档预算裁（spec 里是检查点声明 1M；见 `capped_spec`）。
+        let spec = crate::formats::model_source::capped_spec(spec, intent.rope_cap);
+        let model =
+            Model::new_with_embed(&spec, SparkConvention::new(base), ps, hs, intent.embed)?;
         Ok(SourceModel {
             model,
             quant_plan: Some(intent.quant),
