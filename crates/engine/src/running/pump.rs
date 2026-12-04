@@ -149,7 +149,7 @@ impl<D: DeviceClient> Engine<D> {
                 }
                 if let Some((slots, host_kv, host_snap)) =
                     self.memory
-                        .idle_tick(&mut self.telemetry.hk, &self.device, &self.boot)
+                        .idle_tick(&mut self.telemetry.hk, &self.device, &self.boot)?
                 {
                     if host_kv > 0 || host_snap > 0 {
                         self.store_hook(StoreHook::host_pressure(host_kv, host_snap))

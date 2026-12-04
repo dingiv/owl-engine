@@ -230,6 +230,12 @@ pub struct Engine<D: DeviceClient> {
     pub device: DeviceSet<D>,
     /// 观测域（B 轴 / 保洁 / 删除观测）。
     pub telemetry: Telemetry,
+    /// 测试专用故障注入：plan 后、begin 前删掉 restore 快照（A7）。
+    #[cfg(test)]
+    pub(crate) fault_drop_restore_after_plan: bool,
+    /// 测试专用故障注入：capture 选到 victim 后、处置前把它删掉（A7）。
+    #[cfg(test)]
+    pub(crate) fault_drop_capture_victim: bool,
 }
 
 /// **前缀无感删除的观测账**(进程内;`Default` = 从未吸收过删除)。

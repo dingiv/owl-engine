@@ -19,6 +19,19 @@ mod prefill;
 /// 而 append 场景所需的**末边界快照**永远在。
 const SNAP_EVERY: usize = 4;
 
+/// **锚点间距（按边界序号计）**：`ceil(本次 chunk 数 / 快照槽数)`，上限 `SNAP_EVERY`。
+///
+/// 2026-12-03：间距原先恒为 `SNAP_EVERY`，而 chunk 是吞吐旋钮 ⇒ 复用粒度被
+/// 偷偷绑成 `4×chunk`（2048 档 = 8192 tok）。后果：4K 级 prompt 在末边界之前
+/// **一张锚点都没有**，回缩/分叉请求的命中面被裁到 0（`A=a1+a2` → `A'=a1`
+/// 实测 cached=0）；20K 级只能退回 8192。
+///
+/// 正确口径 = **槽够密就密拍**：用槽数覆盖全程的最小间距；长上下文才回落
+/// 到 `SNAP_EVERY`（维持原来的 DtoH 成本）。
+pub(crate) fn anchor_every(total_chunks: usize, snap_slots: usize) -> usize {
+    total_chunks.div_ceil(snap_slots.max(1)).clamp(1, SNAP_EVERY)
+}
+
 /// **生成段第一个页边界** = 下一轮 follow-up 的尾快照。
 pub(crate) fn first_generation_boundary(fed: usize, prompt_len: usize, page: usize) -> bool {
     fed > prompt_len && fed <= prompt_len.saturating_add(page)
@@ -1018,5 +1031,30 @@ mod first_generation_boundary_tests {
         assert!(first_generation_boundary(160, 128, 32));
         assert!(!first_generation_boundary(192, 128, 32));
         assert!(!first_generation_boundary(32, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::anchor_every;
+
+    /// 短上下文：槽够 ⇒ 每 chunk 一张锚点（回缩能落到分叉点之前最近的一张）。
+    #[test]
+    fn short_context_anchors_every_chunk() {
+        assert_eq!(anchor_every(2, 8), 1, "2 个 chunk / 8 槽 ⇒ 每边界都拍");
+        assert_eq!(anchor_every(8, 8), 1);
+    }
+
+    /// 中等上下文：按槽数均分（23K / chunk2048 = 12 chunk / 8 槽 ⇒ 每 2 个）。
+    #[test]
+    fn medium_context_spreads_over_slots() {
+        assert_eq!(anchor_every(12, 8), 2);
+        assert_eq!(anchor_every(16, 8), 2);
+    }
+
+    /// 长上下文：维持原节奏 4（不额外加 DtoH）。
+    #[test]
+    fn long_context_keeps_legacy_cadence() {
+        assert_eq!(anchor_every(100, 8), 4, "200K 级不与旧行为分叉");
     }
 }

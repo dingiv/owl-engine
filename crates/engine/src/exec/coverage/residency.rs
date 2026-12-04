@@ -147,7 +147,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     let waiter = match self.device.swap_out_begin(&pieces, tbl) {
                         Ok(w) => w,
                         Err(e) => {
-                            self.memory.bank.abort_offload(&blocks);
+                            if let Err(ae) = self.memory.bank.abort_offload(&blocks) {
+                                owl_shared::log_error!(
+                                    "store-rollback",
+                                    "回滚再失败(原错误仍上抛):{ae}"
+                                );
+                            }
                             return Err(owl_iface::contract::ModelError::Msg(format!(
                                 "分离式下沉提交失败: {e}"
                             )));
@@ -197,7 +202,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     {
                         Ok(t) => t,
                         Err(e) => {
-                            self.memory.bank.abort_offload(&blocks);
+                            if let Err(ae) = self.memory.bank.abort_offload(&blocks) {
+                                owl_shared::log_error!(
+                                    "store-rollback",
+                                    "回滚再失败(原错误仍上抛):{ae}"
+                                );
+                            }
                             return Err(e);
                         }
                     };
@@ -257,7 +267,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    self.memory.bank.abort_onload(&cs, &slots);
+                    if let Err(ae) = self.memory.bank.abort_onload(&cs, &slots) {
+                        owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
+                    }
                     return Err(e);
                 }
             };

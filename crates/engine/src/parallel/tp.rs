@@ -316,7 +316,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
         // `Arc`,“rank1 自己的单元”就**是**主账 —— 它的在借记录正是两侧装载
         // 刚记下的,不是孤儿账。判据归零由同一性接管。
         if !std::sync::Arc::ptr_eq(&cell0, &cell1) {
-            let n = owl_store::book_lock(&cell1).open_count_rank(None);
+            let n = owl_store::book_lock(&cell1)?.open_count_rank(None);
             if n != 0 {
                 return loud(format!(
                     "TP rank1 事件账未合流:它自己的单元已有 {n} 条在借记录(孤儿账)—— \

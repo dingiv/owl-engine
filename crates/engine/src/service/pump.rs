@@ -27,7 +27,7 @@ use std::sync::Arc;
 use owl_iface::contract::DeviceClient;
 use tokio::sync::mpsc;
 
-use super::diag::{self, BatchStatsSnapshot, CapacityFacts, DiagSnapshot, FactsCell, QueueFacts};
+use super::diag::{self, BatchStatsSnapshot, CapacityFacts, FactsCell, QueueFacts};
 use super::{Request, ServiceExit, StreamEvent};
 use crate::Engine;
 use crate::TurnEvent;
@@ -175,7 +175,14 @@ pub async fn run<D: DeviceClient>(
             {
                 tele_tick = tele_tick.wrapping_add(1);
                 if tele_tick.is_multiple_of(32) {
-                    last_capacity = Some(CapacityFacts::probe(running));
+                    last_capacity = match CapacityFacts::probe(running) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            // 诊断采样失败不许冒充“零容量”：记错误，保留上一拍样本。
+                            owl_shared::log_error!("diag", "容量事实采样失败(保留上一样本): {e}");
+                            last_capacity
+                        }
+                    };
                 }
                 facts.publish(QueueFacts::sample(running, last_capacity));
             }
@@ -458,7 +465,7 @@ async fn handle_req<D: DeviceClient>(
             }
         }
         Request::Diag { reply } => {
-            let snap: DiagSnapshot = diag::snapshot(running).await;
+            let snap = diag::snapshot(running).await.map_err(|e| e.to_string());
             if reply.send(snap).is_err() {
                 owl_shared::log_debug!("executor", "vram 账应答投递失败(请求方已断开)");
             }

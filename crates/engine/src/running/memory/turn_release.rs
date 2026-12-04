@@ -15,12 +15,12 @@ impl Memory {
     ///
     /// 2026-11-15 起 store 不再有临时复用池：任何仍开着的块都是**真未归还**，
     /// 不再有 "pooled=true 非泄漏" 的豁免分支。
-    pub(crate) fn n4_report_unreturned(&self, turn: u64) {
+    pub(crate) fn n4_report_unreturned(&self, turn: u64) -> owl_store::StoreResult<()> {
         let cell = self.bank.ledger_cell();
         let loans =
-            owl_store::book_lock(&cell).open_loans(|o| o == owl_iface::handle::Owner::Turn(turn));
+            owl_store::book_lock(&cell)?.open_loans(|o| o == owl_iface::handle::Owner::Turn(turn));
         if loans.is_empty() {
-            return;
+            return Ok(());
         }
         let mut agg: std::collections::BTreeMap<String, (usize, usize)> =
             std::collections::BTreeMap::new();
@@ -42,7 +42,7 @@ impl Memory {
                 loans.len(),
                 detail.join(" ｜ ")
             );
-            return;
+            return Ok(());
         }
         owl_shared::log_warn!(
             "store",
@@ -50,6 +50,7 @@ impl Memory {
             loans.len(),
             detail.join(" ｜ ")
         );
+        Ok(())
     }
 
     /// **turn 末释放设备表**：表出账归还（引用减一）；历史 `tokens` 保留。
@@ -152,7 +153,7 @@ impl Memory {
         for rank in 0..2u8 {
             let (ids, bytes) = {
                 let cell = self.bank.ledger_cell();
-                let mut b = owl_store::book_lock(&cell);
+                let mut b = owl_store::book_lock(&cell)?;
                 b.drain_owner_except(owner, Some(rank), &keep)
             };
             if ids.is_empty() {
@@ -249,6 +250,9 @@ impl Memory {
             .filter(|((b, _), _)| *b <= written)
             .map(|((b, role), key)| (b, role, key))
             .collect();
+        // 尾锚点的取舍（"必须落在可复用前缀内"）是**账本规则**，由
+        // `Store::commit_written_prefix` 统一判定；这里只把本 turn 的执行结果
+        // （布局点/角色/键）原样交给账本。
         self.bank.commit_written_prefix(
             act.session_id,
             owl_store::WrittenPrefixCommit {

@@ -213,9 +213,9 @@ pub struct CapacityFacts {
 
 impl CapacityFacts {
     /// 采一次（要遍历前缀树 ⇒ 泵循环里**降频**调用）
-    pub fn probe<D: DeviceClient>(running: &Engine<D>) -> Self {
-        let (f, c) = running.capacity_probe();
-        Self {
+    pub fn probe<D: DeviceClient>(running: &Engine<D>) -> crate::Result<Self> {
+        let (f, c) = running.capacity_probe()?;
+        Ok(Self {
             free_pages: f.free_pages,
             cache_pages: f.cache_pages,
             reserved_pages: f.reserved_pages,
@@ -223,7 +223,7 @@ impl CapacityFacts {
             n_slots: c.n_slots,
             n_mem: c.n_mem,
             n_eff: c.n_eff,
-        }
+        })
     }
 }
 
@@ -259,7 +259,7 @@ impl FactsCell {
 }
 
 /// **一次诊断快照**（引擎线程内调用；零副作用）。
-pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> DiagSnapshot {
+pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> crate::Result<DiagSnapshot> {
     let (hook_fail, window_unclosed, open_window_blocks) = running.device.handle_probe();
     // 后端行 → 引擎投影行（服务面不认 `owl_iface`/`owl_cuda` 类型；P3）
     let blocks = running
@@ -275,7 +275,7 @@ pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> DiagSnapshot 
         })
         .collect();
     let pools = running.device.pool_probe().await;
-    let report = running.memory.store_report();
+    let report = running.memory.store_report()?;
     // **一次取全 rank**：`device` 只是 rank0 兼容面，不能再单独发一次
     // `mem_info`（TP2 下会重复读设备且可能拿到不同刻的数字）。
     let devices = running.device.mem_info_all().await;
@@ -284,10 +284,10 @@ pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> DiagSnapshot 
         .find(|(rank, _)| *rank == 0)
         .map(|(_, r)| r.clone())
         .unwrap_or_else(|| Err("mem_info: 无 rank0 读数".into()));
-    let snap_evict = running.memory.snap_evict_preview(8);
+    let snap_evict = running.memory.snap_evict_preview(8)?;
     let sessions = running.memory.session_assets();
     let batch = {
-        let (facts, cap) = running.capacity_probe();
+        let (facts, cap) = running.capacity_probe()?;
         BatchFacts {
             max_batch: running.boot.cfg.knobs.max_batch,
             steps: running.telemetry.batch_steps(),
@@ -302,7 +302,7 @@ pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> DiagSnapshot 
             queued: running.ingress.queued_snapshot(16),
         }
     };
-    DiagSnapshot {
+    Ok(DiagSnapshot {
         report,
         blocks,
         hook_fail,
@@ -314,7 +314,7 @@ pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> DiagSnapshot 
         batch,
         device,
         devices,
-    }
+    })
 }
 
 #[cfg(test)]

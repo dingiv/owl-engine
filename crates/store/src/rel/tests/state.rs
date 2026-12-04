@@ -502,3 +502,147 @@ fn snap_offload_reuses_host_block_near_capacity() {
         "只逐一条最冷旧快照"
     );
 }
+
+/// **盘副本是权威：宿主让位只能降层，不能把快照整体丢账**（2026-12-03）。
+///
+/// 现场形状：宿主预算 = 一条快照；旧快照 k1 已 Host→Disk，但仍占宿主
+/// 副本；新快照 k2 需要宿主。旧路径 `host.evict + drop_snap_force` 把 k1
+/// 的 state/holder 一起删掉，盘上文件成了无主死文件。正确终态 =
+/// k1 状态降到 `Tier::Disk`、宿主副本释放，k2 正常落 Host。
+#[test]
+fn host_pressure_demotes_disk_backed_snapshot_instead_of_dropping_it() {
+    let mut i = inputs();
+    i.host_bytes = BLOCK_BYTES;
+    i.disk_bytes = 4 * BLOCK_BYTES;
+    let mut cfg = kv_cfg(8, 8);
+    cfg.host_bytes = 0; // 宿主总预算全给状态腿
+    let dir = std::env::temp_dir().join(format!("owl-snap-host-demote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        cfg,
+        cell_for(&i),
+    )
+    .expect("装配");
+    r.attach_snap_layout(crate::leg::PoolLayout {
+        class: crate::leg::BlockClass::GdnRow,
+        epoch: 1,
+        pieces: vec![crate::leg::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: BLOCK_BYTES,
+        }],
+    })
+    .expect("状态腿布局");
+    r.attach_disk(&dir).expect("接盘");
+    assert_eq!(r.snap_host_free_slots().expect("宿主空闲"), 1);
+
+    let k1 = SnapKey::at_boundary(ChainHash::new(0x71));
+    r.snapshot
+        .state
+        .register_snap(k1, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
+    let buf = r.snapshot.host.acquire().expect("k1 宿主块");
+    r.snapshot.host.put(k1, buf).expect("k1 驻留");
+    let plan = r.snap_disk_plan_spill(k1).expect("k1 盘层计划");
+    r.snap_disk_commit_spill(&plan).expect("k1 盘层落账");
+    assert!(r.snap_disk_contains(k1), "k1 盘副本已存在");
+    assert_eq!(r.snapshot.state.locate(k1), Some(Tier::Host));
+    assert_eq!(r.snap_host_free_slots().expect("宿主空闲"), 0);
+
+    let k2 = SnapKey::at_boundary(ChainHash::new(0x72));
+    r.snapshot
+        .state
+        .register_snap(k2, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
+    let (_pieces, table) = r.plan_snap_offload(k2, 1).expect("k2 下沉计划");
+    r.commit_snap_offload(k2, table).expect("k2 落主机");
+
+    assert_eq!(
+        r.snapshot.state.locate(k1),
+        Some(Tier::Disk),
+        "k1 盘副本仍在 ⇒ 状态必须降到 Disk，不能整体出账"
+    );
+    assert!(
+        r.snapshot.host.get(k1).is_none(),
+        "k1 宿主副本必须释放，否则腾不出槽"
+    );
+    assert!(r.snap_disk_contains(k1), "k1 盘内容不能丢");
+    assert_eq!(r.snapshot.state.locate(k2), Some(Tier::Host));
+    assert_eq!(r.snapshot.host.used_bytes(), BLOCK_BYTES, "宿主只驻留 k2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **快照配对查询是双向的，且孤儿必须响亮**（2026-12-03）。
+///
+/// `SnapKey` 的身份就是 KV 边界 `ChainHash`，不需要第二张外键表：
+/// - 正向：快照 → 快照层 + 边界 KV 载体；
+/// - 反向：KV 边界 → 快照 key + 快照层；
+/// - 快照在账、边界 KV 已不在树/盘 ⇒ `Err(Unknown)`（孤儿，不能 restore）。
+#[test]
+fn snap_kv_pair_queries_both_directions_and_reports_orphans() {
+    let mut r = rel(1);
+    let tokens = toks(32);
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, tokens.len())
+        .expect("块表");
+    r.register_chain(&tokens, &table).expect("登记链");
+    r.release_table(&mut table).expect("归还");
+    let boundary = r.leg.tail_hash(&tokens, 1).expect("边界身份");
+
+    let key = SnapKey::at_boundary(boundary);
+    assert!(
+        r.snap_kv_pair(key).expect("查询").is_none(),
+        "未登记 = None"
+    );
+    assert!(r.snap_for_kv(boundary).is_none());
+
+    r.snapshot
+        .state
+        .register_snap(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
+    let pair = r.snap_kv_pair(key).expect("查询").expect("在账");
+    assert_eq!(pair.snap_tier, Tier::Gpu);
+    assert!(
+        matches!(pair.kv, Carrier::Device(_)),
+        "边界 KV 应在设备层: {:?}",
+        pair.kv
+    );
+    assert_eq!(
+        r.snap_for_kv(boundary),
+        Some((key, Tier::Gpu)),
+        "反向查询必须命中同一 key/层"
+    );
+
+    let orphan_boundary = ChainHash::new(0xDEAD_BEEF);
+    let orphan = SnapKey::at_boundary(orphan_boundary);
+    r.snapshot
+        .state
+        .register_snap(orphan, BLOCK_BYTES, Tier::Disk, SnapDurability::Durable);
+    assert!(
+        matches!(r.snap_kv_pair(orphan), Err(StoreError::Unknown(_))),
+        "快照在账但 KV 边界不在 ⇒ 必须报 Unknown，不能伪装成 None"
+    );
+    assert!(
+        r.check_snapshot_invariants()
+            .iter()
+            .any(|s| s.contains("快照无 KV 边界")),
+        "配对失守必须进入不变量报告"
+    );
+}
+
+/// **配对优先于层修复**：边界 KV 已不在树/盘时，Host 快照必须整体出账。
+#[test]
+fn reconcile_drops_unpaired_host_snapshot() {
+    let mut r = rel(1);
+    let orphan = SnapKey::at_boundary(ChainHash::new(0xDEAD_5A17));
+    r.snapshot
+        .state
+        .register_snap(orphan, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
+    let buf = r.snapshot.host.acquire().expect("宿主块");
+    r.snapshot.host.put(orphan, buf).expect("宿主驻留");
+
+    let (repaired, fixed) = r.reconcile_snapshot_layers(true).expect("对账");
+    assert_eq!(repaired, 0);
+    assert_eq!(fixed, 1, "无 KV 边界的 Host 快照应出账");
+    assert!(r.snapshot.state.locate(orphan).is_none(), "状态账已消");
+    assert!(r.snapshot.host.get(orphan).is_none(), "宿主副本已消");
+}

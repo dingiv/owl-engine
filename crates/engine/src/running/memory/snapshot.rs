@@ -99,44 +99,6 @@ impl Memory {
         Ok(())
     }
 
-    /// **宿主快照块预热回补**（idle 面）：每次只补差额，不重复分配。
-    ///
-    /// boot 已预热的块被 prefill 下沉消耗后，在空闲面补回；这样下一次
-    /// prefill 槽满时仍能从 free list 直接拿热块，而不是走大块分配/缺页。
-    pub(crate) fn prewarm_snap_host(&mut self, target: usize) {
-        self.prewarm_snap_host_step(target, usize::MAX);
-    }
-
-    /// 同上，但本次最多新建 `max_new` 块（turn 收尾用，避免尾延迟一次付满）。
-    pub(crate) fn prewarm_snap_host_step(&mut self, target: usize, max_new: usize) {
-        if target == 0 || max_new == 0 {
-            return;
-        }
-        let have = self.bank.snap_host_free_buffers();
-        let want = have.saturating_add(max_new).min(target);
-        if want <= have {
-            return;
-        }
-        // 宿主层没有额外预算时不再试分配（否则每 turn 一条 WARN）。
-        if self.bank.snap_host_free_slots() <= have {
-            return;
-        }
-        let made = self.bank.prewarm_snap_host(want);
-        match made {
-            Ok(0) => {}
-            Ok(n) => {
-                owl_shared::metrics::with_metrics_store(|m| {
-                    m.counter_add("store.snap.host_prewarm", n as u64, file!(), line!());
-                });
-                owl_shared::log_debug!(
-                    "store",
-                    "宿主快照块回补:本次新建 {n} 块(目标 {want}/{target}，原有 {have})"
-                );
-            }
-            Err(e) => owl_shared::log_warn!("store", "宿主快照块回补失败(继续): {e}"),
-        }
-    }
-
     /// **盘层快照的删除收尾**(重挂 / 丢弃旧身份;2026-10-23)。
     ///
     /// 时机纪律:必须在 `execute_begin` **最前**、任何快照恢复之前 ——
@@ -188,7 +150,18 @@ impl Memory {
                         );
                         continue;
                     }
-                    let (from, to) = self.bank.plan_rekey_snap_disk(*old, *new)?;
+                    let (from, to) = match self.bank.plan_rekey_snap_disk(*old, *new) {
+                        Ok(p) => p,
+                        Err(owl_store::StoreError::Busy(_)) => {
+                            // A1 安全门：共享 key 不重挂；旧 key 留给其他 holder。
+                            owl_shared::log_warn!(
+                                "img-evict",
+                                "盘层重挂跳过共享键:{old:?} → {new:?}"
+                            );
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     match crate::disk_io::rename_block(from, to).await {
                         Ok(()) => {
                             self.bank.commit_rekey_snap_disk(*old, *new)?;
@@ -206,33 +179,13 @@ impl Memory {
         Ok(())
     }
 
-    /// **准入替换**:整体释放一条快照资产(设备槽 + 宿主/盘 + 状态账)。
-    ///
-    /// store 只持账,不持设备句柄 ⇒ 设备槽的清理留在引擎(两 rank 镜像)。
-    /// 账在设备层但池内无槽 = 账/槽不平,响亮拒(不静默丢)。
-    pub(crate) fn drop_snap_asset_for_admit<D: owl_iface::contract::DeviceClient>(
+    /// 清理一次“最后 holder 已释放”的物理残留。
+    fn finish_snap_drop<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         key: owl_store::SnapKey,
+        drop: owl_store::SnapAssetDrop,
     ) -> Result<()> {
-        let drop = match self.bank.drop_snap_asset(key) {
-            Ok(d) => d,
-            Err(owl_store::StoreError::Unknown(_)) => {
-                // **drop 语义幂等**（2026-12-02 SnapKey 现场）：另一个
-                // admission/idle 路径已把同键出账时，这里的目标（内容不在账）
-                // 已经达成；再报 500 会把整个 turn 弃置。清掉可能残留的设备
-                // 镜像槽后按已删除返回；恢复路径（set_tier/onload）仍然响亮。
-                if let Some(slot) = device.dev.pool.snap_slot_of(key) {
-                    device.clear_snap_slot(key, slot);
-                }
-                owl_shared::metrics::with_metrics_store(|m| {
-                    m.counter_add("store.snap.drop.idempotent", 1, file!(), line!());
-                });
-                owl_shared::log_warn!("snap", "drop-snap 幂等: {key:?} 已不在账（并发淘汰），跳过");
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        };
         if let Some(path) = drop.disk_path {
             // store 已出账；文件删除归磁盘 I/O 面，下个安全点统一 unlink。
             self.host.enqueue_unlink(path);
@@ -248,8 +201,239 @@ impl Memory {
                 pr.pool.snap_clear_slot(slot);
             }
         }
-        owl_shared::log_debug!("snap", "准入替换:淘汰 {key:?}(tier={tier:?}, {bytes} B)");
+        owl_shared::log_debug!("snap", "淘汰 {key:?}(tier={tier:?}, {bytes} B)");
         Ok(())
+    }
+
+    /// **给 turn 加硬 pin**（A3）：capture/restore 目标在 turn 内不可淘汰。
+    pub(crate) fn pin_snap_for_turn(&mut self, turn: u64, key: owl_store::SnapKey) -> Result<()> {
+        let _ = self.bank.pin_snap_for_turn(turn, key)?;
+        Ok(())
+    }
+
+    /// A5：若本次释放是最后一个 holder 且 key 在设备层，先校验池槽存在。
+    fn preflight_last_snap_slot<D: owl_iface::contract::DeviceClient>(
+        &self,
+        device: &crate::running::DeviceSet<D>,
+        key: owl_store::SnapKey,
+        holder: owl_store::SnapHolder,
+    ) -> Result<()> {
+        if self.bank.state_locate(key) == Some(owl_store::Tier::Gpu)
+            && !self.bank.snap_has_other_holders(key, holder)
+            && device.dev.pool.snap_slot_of(key).is_none()
+        {
+            return Err(ModelError::Msg(format!(
+                "快照 {key:?} 最后一个 holder 释放前池内无槽(账/槽不平)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// **释放 turn 硬 pin**（A3）：最后一个 holder 才清内容。
+    pub(crate) fn release_snap_for_turn<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        turn: u64,
+        key: owl_store::SnapKey,
+    ) -> Result<()> {
+        self.preflight_last_snap_slot(device, key, owl_store::SnapHolder::Turn(turn))?;
+        let release = match self.bank.release_snap_for_turn(turn, key) {
+            Ok(r) => r,
+            Err(owl_store::StoreError::Unknown(_)) => {
+                if let Some(slot) = device.dev.pool.snap_slot_of(key) {
+                    device.clear_snap_slot(key, slot);
+                }
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.snap.release.idempotent", 1, file!(), line!());
+                });
+                owl_shared::log_warn!("snap", "release-turn-snap 幂等: {key:?} 已不在账");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(drop) = release.dropped {
+            self.finish_snap_drop(device, key, drop)?;
+        }
+        Ok(())
+    }
+
+    /// 替换 turn 的 `last_snap` pin：先 pin 新键，再释放旧键，避免中间空窗。
+    pub(crate) fn replace_turn_snap<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        turn: u64,
+        old: Option<owl_store::SnapKey>,
+        new: Option<owl_store::SnapKey>,
+    ) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        if let Some(key) = new {
+            self.pin_snap_for_turn(turn, key)?;
+        }
+        if let Some(key) = old {
+            self.release_snap_for_turn(device, turn, key)?;
+        }
+        Ok(())
+    }
+
+    /// turn 终局兜底：释放该 turn 名下所有快照 pin。
+    pub(crate) fn release_turn_snaps<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        turn: u64,
+    ) -> Result<()> {
+        for key in self.bank.turn_snap_keys(turn) {
+            self.release_snap_for_turn(device, turn, key)?;
+        }
+        Ok(())
+    }
+
+    /// **A5：store 三层账 + 设备槽对账**（返回不一致项；空 = 干净）。
+    pub(crate) fn check_snapshot_invariants<D: owl_iface::contract::DeviceClient>(
+        &self,
+        device: &crate::running::DeviceSet<D>,
+    ) -> Vec<String> {
+        let mut out = self.bank.check_snapshot_invariants();
+        for (key, tier) in self.bank.snapshot_tiers() {
+            if tier != owl_store::Tier::Gpu {
+                continue;
+            }
+            if device.dev.pool.snap_slot_of(key).is_none() {
+                out.push(format!("state=Gpu 但 rank0 无槽: {key:?}"));
+            }
+        }
+        for key in device.dev.pool.snap_keys() {
+            if self.bank.state_locate(key) != Some(owl_store::Tier::Gpu) {
+                out.push(format!(
+                    "rank0 槽有 key 但 state 非 Gpu({:?}): {key:?}",
+                    self.bank.state_locate(key)
+                ));
+            }
+        }
+        if let Some(peer) = device.peer.as_ref() {
+            for (key, tier) in self.bank.snapshot_tiers() {
+                if tier != owl_store::Tier::Gpu {
+                    continue;
+                }
+                if peer.pool.snap_slot_of(key).is_none() {
+                    out.push(format!("state=Gpu 但 rank1 无槽: {key:?}"));
+                }
+            }
+            for key in peer.pool.snap_keys() {
+                if self.bank.state_locate(key) != Some(owl_store::Tier::Gpu) {
+                    out.push(format!(
+                        "rank1 槽有 key 但 state 非 Gpu({:?}): {key:?}",
+                        self.bank.state_locate(key)
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// A5 对账日志口：不一致只 WARN + 指标，不改变 turn 结果。
+    pub(crate) fn audit_snapshot_invariants<D: owl_iface::contract::DeviceClient>(
+        &self,
+        device: &crate::running::DeviceSet<D>,
+    ) {
+        let issues = self.check_snapshot_invariants(device);
+        if issues.is_empty() {
+            return;
+        }
+        owl_shared::metrics::with_metrics_store(|m| {
+            m.counter_add(
+                "store.snap.invariant_violation",
+                issues.len() as u64,
+                file!(),
+                line!(),
+            );
+        });
+        owl_shared::log_warn!(
+            "store",
+            "快照账/槽对账不一致 {} 项: {}",
+            issues.len(),
+            issues
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ｜ ")
+        );
+    }
+
+    /// **释放会话快照引用**（A2）：最后一个 holder 才清内容。
+    pub(crate) fn release_snap_for_session<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        session_id: u64,
+        key: owl_store::SnapKey,
+    ) -> Result<()> {
+        self.preflight_last_snap_slot(device, key, owl_store::SnapHolder::Session(session_id))?;
+        let release = match self.bank.release_snap_for_session(session_id, key) {
+            Ok(r) => r,
+            Err(owl_store::StoreError::Unknown(_)) => {
+                // 键已不在账 = 旧引用；清掉可能的设备镜像槽，按幂等处理。
+                if let Some(slot) = device.dev.pool.snap_slot_of(key) {
+                    device.clear_snap_slot(key, slot);
+                }
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.snap.release.idempotent", 1, file!(), line!());
+                });
+                owl_shared::log_warn!("snap", "release-snap 幂等: {key:?} 已不在账");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(drop) = release.dropped {
+            self.finish_snap_drop(device, key, drop)?;
+        }
+        Ok(())
+    }
+
+    /// **准入替换**:整体释放一条无主快照资产(设备槽 + 宿主/盘 + 状态账)。
+    ///
+    /// A2 起有 holder 的 key 必须先走 [`Self::release_snap_for_session`]；
+    /// 本函数只接“已无 holder”的 drop 票，持 holder 调用会响亮拒。
+    ///
+    /// `force`（2026-12-04 用户裁决）：**加速面不许拒绝服务** —— 设备槽回灌
+    /// 挤兑时丢一张旧快照腾位，即便它还挂着 idle 会话的软 holder。硬面（本次
+    /// 恢复键 / 活跃 turn 的 `last_snap`）由调用方先剔除，本函数不猜。
+    pub(crate) fn drop_snap_asset_for_admit<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        key: owl_store::SnapKey,
+        force: bool,
+    ) -> Result<()> {
+        // A5：先 plan（零副作用）→ 校验设备槽 → 再 commit 删状态。
+        let planned = if force {
+            self.bank.plan_drop_snap_forced(key)
+        } else {
+            self.bank.plan_drop_snap(key)
+        };
+        let plan = match planned {
+            Ok(p) => p,
+            Err(owl_store::StoreError::Unknown(_)) => {
+                if let Some(slot) = device.dev.pool.snap_slot_of(key) {
+                    device.clear_snap_slot(key, slot);
+                }
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.snap.drop.idempotent", 1, file!(), line!());
+                });
+                owl_shared::log_warn!("snap", "drop-snap 幂等: {key:?} 已不在账，跳过");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if plan.tier == owl_store::Tier::Gpu {
+            device.dev.pool.snap_slot_of(key).ok_or_else(|| {
+                ModelError::Msg(format!(
+                    "快照 {key:?} 在设备层但池内无槽(账/槽不平);plan 已拒 commit"
+                ))
+            })?;
+        }
+        let drop = self.bank.commit_drop_snap(&plan)?;
+        self.finish_snap_drop(device, key, drop)
     }
 
     /// **快照下沉**(设备槽 → 宿主;一条 swap 搬 N 片)。
@@ -262,6 +446,38 @@ impl Memory {
         key: owl_store::SnapKey,
         slot: u32,
     ) -> Result<()> {
+        // **层层卸载**：设备快照 → Host 之前，Host 没有空槽时先把最冷
+        // Host 快照 Host→Disk；不能直接在 `plan_snap_offload` 里 Drop。
+        // 只有盘也放不下（spill 返回 false/候选耗尽）才回落到 store 的最后
+        // Drop 臂。
+        if self.bank.snap_host_free_slots()? == 0 {
+            let candidates = self.bank.snap_host_spill_candidates(&[key], 1);
+            let mut spilled = 0usize;
+            for victim in candidates {
+                let (bank, host) = (&mut self.bank, &mut self.host);
+                match crate::mem::disk_runtime::spill_snap(bank, host.disk_mut(), victim, &[]).await
+                {
+                    Ok(true) => {
+                        spilled += 1;
+                        owl_shared::log_debug!(
+                            "snap-move",
+                            "host-full:spill {victim:?} Host→Disk (target={key:?})"
+                        );
+                        if self.bank.snap_host_free_slots()? > 0 {
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if spilled == 0 {
+                owl_shared::log_warn!(
+                    "store",
+                    "快照下沉前 Host 满且无可溢写快照(target={key:?})：交给最后 Drop 臂"
+                );
+            }
+        }
         let ev0 = self.bank.snap_host_evicted_bytes();
         let (pieces, table) = self.bank.plan_snap_offload(key, slot)?;
         let table = match device
@@ -334,7 +550,9 @@ impl Memory {
             Ok(t) => t,
             Err(e) => {
                 // 台子随失败的 connector 消失 ⇒ 内容已丢 ⇒ 条目一并删
-                self.bank.abort_snap_onload(key);
+                if let Err(ae) = self.bank.abort_snap_onload(key) {
+                    owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
+                }
                 return Err(e);
             }
         };
@@ -366,21 +584,37 @@ impl Memory {
         &mut self,
         ingress: &mut crate::running::Ingress,
         device: &mut crate::running::DeviceSet<D>,
-        boot: &crate::running::BootCtx,
     ) -> Result<usize> {
-        let (old_points, old_keys, old_tail) = {
+        let (turn_id, session_id, old_points, old_keys, old_tail, cached_start) = {
             let act = ingress.active_turn()?;
             (
+                act.id,
+                act.session_id,
                 act.msg_snaps.clone(),
                 act.msg_snap_keys.clone(),
                 act.last_snap_at.zip(act.last_snap),
+                act.cached_start,
             )
         };
-        let layout = crate::msg_boundary::plan_snap_layout(
-            &old_points,
-            boot.cfg.knobs.snap_tail_keep,
-            boot.cfg.knobs.snap_session_cap,
-        );
+        let layout = {
+            // **树形布局（账本唯一产地）**：分叉边界 / 残影剪枝 / 密度降级 /
+            // 锚点缺口全在 store 算；这里给"执行副本"（本 turn 已拍的点与键）
+            // 与本轮 prefill 起点（`cached_start`）。
+            let page = device.page();
+            let prompt_end = ingress.active_turn()?.prompt_ids.len() / page * page;
+            let tail_at = old_tail
+                .map(|(at, _)| at)
+                .filter(|at| *at > prompt_end)
+                .unwrap_or(prompt_end);
+            self.bank.plan_snap_layout_over(
+                session_id,
+                page,
+                tail_at,
+                cached_start,
+                &old_points,
+                Some((&old_points, &old_keys)),
+            )
+        };
         let mut new_keys =
             crate::serve::session::carry_msg_snap_keys(&old_points, &old_keys, &layout.points);
         if let Some((at, key)) = old_tail {
@@ -393,26 +627,43 @@ impl Memory {
         let mut reclassified = 0usize;
         for i in 0..new_keys.len() {
             let Some(key) = new_keys[i] else { continue };
-            if self.bank.reclassify_snap(key, layout.roles[i]) {
+            if self
+                .bank
+                .reclassify_snap_for_session(session_id, key, layout.roles[i])
+            {
                 reclassified += 1;
             } else {
                 new_keys[i] = None;
             }
         }
+        // **锚点缺口（账本口径）**：`missing_anchors` 由 store 按"本应能拍却
+        // 没拍到"算好；这里只上报，不重算判据。
+        let missing_forks = layout.missing_anchors;
+        if missing_forks > 0 {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add(
+                    "store.snap.anchor.missing",
+                    missing_forks as u64,
+                    file!(),
+                    line!(),
+                );
+            });
+            owl_shared::log_warn!(
+                "snap",
+                "分叉锚点缺失:{missing_forks} 张（session={session_id:#x}；本应可拍却未拍到）"
+            );
+        }
         let keep: std::collections::BTreeSet<owl_store::SnapKey> =
             new_keys.iter().flatten().copied().collect();
-        let mut drop_keys: std::collections::BTreeSet<owl_store::SnapKey> =
-            std::collections::BTreeSet::new();
-        for key in old_keys.iter().flatten().copied() {
-            if !keep.contains(&key) {
-                drop_keys.insert(key);
-            }
-        }
-        if let Some((_, key)) = old_tail {
-            if !keep.contains(&key) {
-                drop_keys.insert(key);
-            }
-        }
+        // **按布局对本会话的快照库存对账**（账本规则）：引擎手里只有本 turn
+        // 的 `msg_snap_keys`，早先几轮被挤出布局的键仍挂在账本上（会话 holder）
+        // ⇒ 会以"计划外资产"身份把 KV 挤走（2026-12-03 规模实测：27 张 vs 计划 3 张）。
+        let keep_vec: Vec<owl_store::SnapKey> = keep.iter().copied().collect();
+        let drop_keys: std::collections::BTreeSet<owl_store::SnapKey> = self
+            .bank
+            .snap_inventory_excess(session_id, &keep_vec)
+            .into_iter()
+            .collect();
         let mut dropped = 0usize;
         for key in drop_keys {
             if self.bank.state_locate(key).is_none() {
@@ -424,7 +675,7 @@ impl Memory {
             // 每次 capture 都会 Replace 当前布局里的 History/Tail，最终把
             // `msg_snap_keys` 逐空。旧键已不在“尾 N + 均匀 History”集合里，
             // 其 KV 即使还在也不再是当前布局的复用边界 —— 这里直接出账。
-            self.drop_snap_asset_for_admit(device, key)?;
+            self.release_snap_for_session(device, session_id, key)?;
             dropped += 1;
         }
         // 最新实际在账的 Tail 才是尾锚点；布局中尚未拍到的尾部点不回填
@@ -436,6 +687,13 @@ impl Memory {
                 break;
             }
         }
+        // A3：last_snap 换键 ⇒ 替换 Turn pin（先 pin 新，再释放旧）。
+        self.replace_turn_snap(
+            device,
+            turn_id,
+            old_tail.map(|(_, key)| key),
+            last_actual.map(|(_, key)| key),
+        )?;
         {
             let act = ingress.active_turn_mut()?;
             act.msg_snaps = layout.points;
@@ -462,6 +720,7 @@ impl Memory {
     pub(crate) async fn displace_snap_for_admit<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
+        session_id: u64,
         key: owl_store::SnapKey,
     ) -> Result<()> {
         let durable = self.bank.snap_durability(key) == Some(owl_store::SnapDurability::Durable);
@@ -483,6 +742,12 @@ impl Memory {
                 }
                 match self.snap_offload(device, key, slot).await {
                     Ok(()) => {
+                        // A7：下沉成功后设备槽必须释放；否则 state=Host 但
+                        // pool 槽仍绑着 key，形成“槽有 key / state 非 Gpu”的半态。
+                        device.dev.pool.snap_clear_slot(slot);
+                        if let Some(pr) = device.peer.as_mut() {
+                            pr.pool.snap_clear_slot(slot);
+                        }
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("store.snap.admit.offloaded", 1, file!(), line!());
                         });
@@ -506,6 +771,17 @@ impl Memory {
                 }
             }
         }
-        self.drop_snap_asset_for_admit(device, key)
+        // A2：victim 仍被当前会话持有；释放该引用，最后一个 holder 才清内容。
+        if self.bank.snap_holder_count(key).is_some_and(|n| n > 0) {
+            if session_id == owl_store::policy::NO_SESSION {
+                owl_shared::log_warn!(
+                    "snap",
+                    "准入替换: {key:?} 有 holder 但当前无 session，跳过释放"
+                );
+                return Ok(());
+            }
+            return self.release_snap_for_session(device, session_id, key);
+        }
+        self.drop_snap_asset_for_admit(device, key, false)
     }
 }

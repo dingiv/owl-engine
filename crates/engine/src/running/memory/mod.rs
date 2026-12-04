@@ -124,11 +124,14 @@ impl Memory {
 
     /// **store 报告面**(设计卷 §2.4 / §13.4 对账口):三层 + 两腿 +
     /// 保留/弹性/可动面。服务面 `/debug` 与准入门读这里(单一真源)。
-    pub fn store_report(&self) -> owl_store::StoreReport {
+    pub fn store_report(&self) -> owl_store::StoreResult<owl_store::StoreReport> {
         self.bank.report()
     }
     /// **状态腿淘汰序预览**(诊断面;与容量调度同一份判据)。
-    pub fn snap_evict_preview(&self, limit: usize) -> Vec<owl_store::SnapEvictPreview> {
+    pub fn snap_evict_preview(
+        &self,
+        limit: usize,
+    ) -> owl_store::StoreResult<Vec<owl_store::SnapEvictPreview>> {
         self.bank.snap_evict_preview(limit)
     }
     /// **L1 会话资产只读投影**(2026-11-12 三层架构):每会话 KV 前缀长度 /

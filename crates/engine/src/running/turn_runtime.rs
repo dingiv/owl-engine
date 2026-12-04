@@ -191,6 +191,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 owl_shared::log_warn!("prefix", "中断落账失败(跳过链发布): {e}");
             }
         }
+        // A3：中断/弃置也释放本 turn 的 Turn pin；publish 已写入的
+        // 前缀仍由 session holder 保住，未发布的内容随 pin 释放回收。
+        if let Err(e) = self.memory.release_turn_snaps(&mut self.device, act.id) {
+            owl_shared::log_warn!("snap", "turn {} 中断:释放快照 pin 失败: {e}", act.id);
+        }
+        self.memory.audit_snapshot_invariants(&self.device);
         // **VLM turn 域 merged 根块显式归还**：它跨 chunk 存活（
         // `drain_turn_stale` keep），但 turn 结束必须自己还；否则 N4 每张图
         // 都会告警 2 块（vlm.merged.copy/peer）。缓存块 Owner::Cache 不动。
@@ -239,30 +245,46 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         // 链游标必须和当前 GDN 态同一边界才能补拍；否则 `capture_snap_at_cursor`
         // 只会拒绝，先在这里跳过，避免把无效 offset 塞进布局。
-        // 若链边界恰好是刚拍过的生成段 Tail，只需**重分类保护**，不重拍。
-        if at != fed {
-            let promote = act.last_snap_at == Some(at) && act.last_snap.is_some();
-            if promote {
-                self.ingress.add_active_snap_point(at)?;
+        // 若链边界恰好是刚拍过的生成段快照，只需**升级保护**，不重拍。
+        //
+        // **G7（2026-12-03）**：页中途断开时 `at < fed`，`at` 处的 GDN 态已
+        // 过去 ⇒ 不能重拍；但生成段在 `at` 处往往已有一张 `Transient` 快照
+        // （decode 逐页边界拍的）。把**它**升成 Durable 资产 —— 否则旧行为
+        // 只调 reconcile，而 reclassify 对 Transient 恒拒，“保护已有边界”
+        // 实际什么也没保（abort_promote 空转）。
+        //
+        // `at == fed` 也走同一条快路径：那里已有持久快照就是同一边界的
+        // 同内容，不必再拷一次 159 MiB。
+        let promoted = act
+            .last_snap
+            .filter(|_| act.last_snap_at == Some(at))
+            .is_some_and(|key| {
                 self.memory
-                    .reconcile_active_snap_layout(&mut self.ingress, &mut self.device, &self.boot)
-                    .await?;
-                owl_shared::metrics::with_metrics_store(|m| {
-                    m.counter_add("snap.capture.abort_promote", 1, file!(), line!());
-                });
-                owl_shared::log_debug!(
-                    "snap",
-                    "中断补拍改为保护已有边界:session={sid:#x} 链边界 {at} ≠ fed {fed}"
-                );
-            } else {
-                owl_shared::metrics::with_metrics_store(|m| {
-                    m.counter_add("snap.capture.abort_skip", 1, file!(), line!());
-                });
-                owl_shared::log_debug!(
-                    "snap",
-                    "中断补拍跳过:session={sid:#x} 链边界 {at} ≠ fed {fed}"
-                );
-            }
+                    .bank
+                    .promote_snap_durable(key, owl_store::SnapRole::Tail)
+            });
+        if promoted {
+            self.ingress.add_active_snap_point(at)?;
+            self.memory
+                .reconcile_active_snap_layout(&mut self.ingress, &mut self.device)
+                .await?;
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("snap.capture.abort_promote", 1, file!(), line!());
+            });
+            owl_shared::log_debug!(
+                "snap",
+                "中断补拍改为升级已有边界:session={sid:#x} 链边界 {at}（fed={fed}）⇒ Durable/Tail"
+            );
+            return Ok(());
+        }
+        if at != fed {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("snap.capture.abort_skip", 1, file!(), line!());
+            });
+            owl_shared::log_debug!(
+                "snap",
+                "中断补拍跳过:session={sid:#x} 链边界 {at} ≠ fed {fed}（无可用快照可升）"
+            );
             return Ok(());
         }
         self.ingress.add_active_snap_point(at)?;
@@ -274,7 +296,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             )
             .await?;
         self.memory
-            .reconcile_active_snap_layout(&mut self.ingress, &mut self.device, &self.boot)
+            .reconcile_active_snap_layout(&mut self.ingress, &mut self.device)
             .await?;
         if captured {
             let tag = if fed >= prompt_len {
@@ -310,11 +332,32 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 // 同 abort：链游标落后于 fed 时没有同边界的 GDN 态可拍。
                 // 旧代码仍会把 at 塞进布局并 reconcile，既无快照又可能淘汰
                 // 已有合法 Tail；这里只保护**确实存在**的最近生成段边界。
-                let promote = at > 0
-                    && at != act.fed
-                    && act.last_snap_at == Some(at)
-                    && act.last_snap.is_some();
-                if at > 0 && at == act.fed {
+                // **G7 同款修复（2026-12-03）**：`at < fed` 时 `at` 处往往已有
+                // 一张 Transient 生成段快照 —— 必须**升级**它，否则旧路径
+                // 的 reconcile 对 Transient 恒拒，尾锚点实际没被保护。
+                let promoted = act
+                    .last_snap
+                    .filter(|_| act.last_snap_at == Some(at))
+                    .is_some_and(|key| {
+                        self.memory
+                            .bank
+                            .promote_snap_durable(key, owl_store::SnapRole::Tail)
+                    });
+                if promoted && at != act.fed {
+                    if let Err(e) = self.ingress.add_active_snap_point(at) {
+                        owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
+                    } else if let Err(e) = self
+                        .memory
+                        .reconcile_active_snap_layout(&mut self.ingress, &mut self.device)
+                        .await
+                    {
+                        owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
+                    } else {
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
+                        });
+                    }
+                } else if at > 0 && at == act.fed {
                     if let Err(e) = self.ingress.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
                     } else {
@@ -342,30 +385,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             .reconcile_active_snap_layout(
                                 &mut self.ingress,
                                 &mut self.device,
-                                &self.boot,
                             )
                             .await
                         {
                             owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                         }
-                    }
-                } else if promote {
-                    if let Err(e) = self.ingress.add_active_snap_point(at) {
-                        owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
-                    } else if let Err(e) = self
-                        .memory
-                        .reconcile_active_snap_layout(
-                            &mut self.ingress,
-                            &mut self.device,
-                            &self.boot,
-                        )
-                        .await
-                    {
-                        owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
-                    } else {
-                        owl_shared::metrics::with_metrics_store(|m| {
-                            m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
-                        });
                     }
                 } else if at > 0 {
                     owl_shared::metrics::with_metrics_store(|m| {
@@ -442,6 +466,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 msg_snap_keys: act.msg_snap_keys.clone(),
             },
         )?;
+        // A3：会话账已收口，释放本 turn 的快照硬 pin（最后一个 holder 才清内容）。
+        self.memory.release_turn_snaps(&mut self.device, act.id)?;
+        self.memory.audit_snapshot_invariants(&self.device);
         // 链登记 / 盘索引 / 表释放 / GDN 行 / 归属下行 / N4 全部由
         // `StoreHook::Release(TurnEnd)` 统一执行（Phase 3）。
         // VLM merged 是 turn 域块（无 Drop）；必须在 N4 前逐 rank 归还。

@@ -70,7 +70,7 @@ pub enum Request {
     },
     /// 诊断快照（`/debug/vram`；引擎空闲期取，零副作用）。
     Diag {
-        reply: tokio::sync::oneshot::Sender<DiagSnapshot>,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<DiagSnapshot, String>>,
     },
 }
 
@@ -293,7 +293,7 @@ impl EngineClient {
             .await
             .map_err(|_| "引擎已退役".to_string())?;
         rx.await
-            .map_err(|_| "引擎连接中断(vram 账应答通道关闭)".to_string())
+            .map_err(|_| "引擎连接中断(vram 账应答通道关闭)".to_string())?
     }
 
     /// 每拍队列事实（零等待；泵循环写）。

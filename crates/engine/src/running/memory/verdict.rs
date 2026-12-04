@@ -20,6 +20,7 @@ impl Memory {
     ) -> Result<owl_store::Applied> {
         let active_sessions = ingress.active_session_ids();
         use owl_store::Sink;
+        let ledger0 = self.kv_ledger_brief();
         let mut a = owl_store::Applied::default();
         // ① 换出/驱逐(**两腿同单**:KV 链/叶 + GDN 快照;§30)
         for item in &verdict.out {
@@ -37,6 +38,8 @@ impl Memory {
                         }
                         // 只执行这段设备尾；即使少于计划 want（部分已在宿主），
                         // 也**绝不**回退到整链口。
+                        // 宿主满时先把冷宿主 KV 落盘（内容不丢），再下沉。
+                        let _ = self.spill_host_kv_for_offload(ingress, want, &tail).await?;
                         let plan = self
                             .bank
                             .plan_kv_offload_blocks(&tail)
@@ -73,7 +76,12 @@ impl Memory {
                         {
                             Ok(t) => t,
                             Err(e) => {
-                                self.bank.abort_offload(&blocks);
+                                if let Err(ae) = self.bank.abort_offload(&blocks) {
+                                    owl_shared::log_error!(
+                                        "store-rollback",
+                                        "回滚再失败(原错误仍上抛):{ae}"
+                                    );
+                                }
                                 return Err(e);
                             }
                         };
@@ -84,6 +92,14 @@ impl Memory {
                     Sink::Drop => match self.bank.prune_branch(*chain, (*span).max(1)) {
                         Ok(n) => a.dropped += n,
                         Err(owl_store::StoreError::Busy(_)) => a.skipped_busy += 1,
+                        // A6：同拍前一张票已把该链出账/计划后失效 ⇒ 跳过，
+                        // 不把过期 Drop 票升级成整个 turn 的 500。
+                        Err(owl_store::StoreError::Unknown(_)) => {
+                            owl_shared::metrics::with_metrics_store(|m| {
+                                m.counter_add("store.kv.drop.stale_ticket", 1, file!(), line!());
+                            });
+                            a.skipped_busy += 1;
+                        }
                         Err(e) => return Err(e.into()),
                     },
                     // **第三层(S6)**:宿主 → 磁盘(内容不丢)。
@@ -122,39 +138,45 @@ impl Memory {
                         a.snap_offloaded += 1;
                     }
                     Sink::Drop => {
-                        let slot = device.dev.pool.snap_slot_of(*key);
-                        match self.bank.drop_snap_asset(*key) {
-                            Ok(dropped) => {
-                                if let Some(path) = dropped.disk_path {
-                                    self.host.enqueue_unlink(path);
-                                }
-                            }
-                            // 已不在账 = 幂等成功(判与搬之间被别处出账)
-                            Err(owl_store::StoreError::Unknown(_)) => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                        if let Some(slot) = slot {
-                            device.dev.pool.snap_clear_slot(slot);
-                            if let Some(pr) = device.peer.as_mut() {
-                                pr.pool.snap_clear_slot(slot);
-                            }
-                        }
+                        // A5：plan 校验设备槽后再 commit；不先删 state。
+                        self.drop_snap_asset_for_admit(device, *key, false)?;
                         a.snap_dropped += 1;
                     }
                     // **第三层(S6)**:快照宿主 → 磁盘(Transient 不会走到这里 —— 判据已排除)
                     Sink::Disk => {
                         let rel = &mut self.bank;
-                        if crate::mem::disk_runtime::spill_snap(
+                        let spilled = crate::mem::disk_runtime::spill_snap(
                             rel,
                             self.host.disk_mut(),
                             *key,
                             &active_sessions,
                         )
-                        .await?
-                        {
+                        .await?;
+                        if spilled {
                             a.snap_spilled += 1;
+                        } else if self.bank.state_locate(*key)
+                            == Some(owl_store::Tier::Gpu)
+                        {
+                            // 盘写不进去（配额到顶 / 账别）⇒ **加速面先让位**：
+                            // 直接丢这一张，不允许“票搬不动”变成槽位死锁
+                            // （2026-12-04 用户裁决：资源够就必须服务）。
+                            self.drop_snap_asset_for_admit(device, *key, true)?;
+                            a.snap_dropped += 1;
+                            owl_shared::log_warn!(
+                                "store",
+                                "快照下沉盘失败 ⇒ 强制丢一张腾设备槽: {key:?}"
+                            );
                         } else {
-                            a.skipped_busy += 1;
+                            // 已在宿主/盘：只是设备镜像残留，清槽即可。
+                            if let Some(slot) = device.dev.pool.snap_slot_of(*key) {
+                                device.dev.pool.snap_clear_slot(slot);
+                                if let Some(pr) = device.peer.as_mut() {
+                                    pr.pool.snap_clear_slot(slot);
+                                }
+                                a.snap_spilled += 1;
+                            } else {
+                                a.skipped_busy += 1;
+                            }
                         }
                     }
                 },
@@ -182,7 +204,9 @@ impl Memory {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    self.bank.abort_onload(&cs, &slots);
+                    if let Err(ae) = self.bank.abort_onload(&cs, &slots) {
+                        owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
+                    }
                     return Err(e);
                 }
             };
@@ -197,6 +221,81 @@ impl Memory {
             t_stage.elapsed().as_nanos() as u64,
             crate::select::StageSrc::Verdict,
         );
+        // 三层账对账（2026-12-03）：驱逐/下沉后若留下“树说 Host/Disk、
+        // 两边都没有”的幽灵，必须在回到调用方前摘掉；否则下一次召回
+        // 才会在 `回灌前置` 整发 500。幂等、零内容搬运。
+        let moved = a.offloaded
+            + a.dropped
+            + a.spilled
+            + a.onloaded
+            + a.snap_offloaded
+            + a.snap_dropped
+            + a.snap_spilled;
+        if moved > 0 {
+            owl_shared::log_debug!(
+                "kv-move",
+                "verdict out={} in={} off={} drop={} spill={} snap_off={} snap_drop={} snap_spill={} | {} -> {}",
+                verdict.out.len(),
+                verdict.in_.len(),
+                a.offloaded,
+                a.dropped,
+                a.spilled,
+                a.snap_offloaded,
+                a.snap_dropped,
+                a.snap_spilled,
+                ledger0,
+                self.kv_ledger_brief()
+            );
+        }
+        match self.bank.reconcile_snapshot_layers(false) {
+            Ok((snap_repaired, snap_fixed)) if snap_repaired + snap_fixed > 0 => {
+                owl_shared::log_warn!(
+                    "store",
+                    "驱逐后快照配对对账:补登记 {snap_repaired} / 改层或出账 {snap_fixed}"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => owl_shared::log_warn!("store", "驱逐后快照配对对账失败(继续): {e}"),
+        }
+        let ghosts = self.bank.reconcile_host_presence()?;
+        if ghosts > 0 {
+            owl_shared::log_warn!(
+                "store",
+                "驱逐后对账:摘掉 {ghosts} 个无 Host/Disk 内容的树幽灵"
+            );
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add(
+                    "store.ledger.ghost_dropped",
+                    ghosts as u64,
+                    file!(),
+                    line!(),
+                );
+            });
+        }
+        // **离树孤儿的盘文件收尾**（2026-12-03）：树条目删了、盘上还有副本
+        // ⇒ 盘层出账 + 把路径交给 `PendingUnlinks`（engine 在下一个安全点删）。
+        // 不结算的话，80 块盘内容会永远挂在 `by_session: null` 上占预算。
+        self.settle_disk_orphans()?;
         Ok(a)
+    }
+
+    /// 结算离树孤儿并把待删路径转交宿主运行层（store 不做 I/O）。
+    pub(crate) fn settle_disk_orphans(&mut self) -> Result<()> {
+        let n = self.bank.settle_disk_orphans()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let paths = self.bank.take_disk_unlinks();
+        for p in paths {
+            self.host.enqueue_unlink(p);
+        }
+        owl_shared::metrics::with_metrics_store(|m| {
+            m.counter_add("store.disk.orphan_unlink", n as u64, file!(), line!());
+        });
+        owl_shared::log_debug!(
+            "store",
+            "离树孤儿结算:{n} 块（盘层已出账，文件交 engine 删除）"
+        );
+        Ok(())
     }
 }

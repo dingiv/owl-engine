@@ -35,13 +35,6 @@ impl<D: DeviceClient> Engine<D> {
         opts: crate::turn::TurnOpts,
     ) -> std::result::Result<(u64, u64), SubmitError> {
         let session = session.into();
-        // **同会话并发（2026-11-16 P4：引擎排队，不再硬拒）**
-        //
-        // 同会话两 turn 会共享同一份 KV/GDN 状态 ⇒ 结构性互踩，**必须串行**。
-        // 旧做法 = submit 边界硬拒（服务面用 `session_gate` 补一层串行，结果
-        // 串行契约有两个真源）。现在引擎自己保证：`startable_queue_idx()` 只
-        // 放行"会话无活跃 turn"的队首候选，同会话后继 turn 就排在队里等前一个
-        // 终了 —— 顺序优先，不插队，也不 429。
         let prompt = prompt.into();
         // **VLM 输入门**(2026-10-20 视觉接线 V5;2026-10-23 多图):
         // 单请求可带多图(按内容序),但图像 × 合批仍拒;图像 × 投机已接
@@ -492,6 +485,8 @@ impl<D: DeviceClient> Engine<D> {
                     // 可能因 BPE 接缝不同而在 tail 前失配，不能只按 prompt 长度带键。
                     // 注意：判据是 token 公共前缀，**不是 KV 命中量** ——
                     // 快照可独立驻留宿主/盘，KV 全被逐出也不清空快照资产（设计 §3.8）。
+                    // 只沿用**公共前缀内**的旧布局点（键的取舍/残影剪枝是
+                    // store 的规则，见 `Store::plan_snap_layout`）。
                     for (&at, key) in old_points.iter().zip(old_keys.iter().copied()) {
                         if at <= session_prefix {
                             candidates.push(at);
@@ -508,11 +503,26 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
-        let layout = crate::msg_boundary::plan_snap_layout(
-            &candidates,
-            self.boot.cfg.knobs.snap_tail_keep,
-            self.boot.cfg.knobs.snap_session_cap,
-        );
+        // **树形布局（账本唯一产地）**：分叉边界、残影剪枝、密度降级、
+        // 锚点缺口全在 `Store::plan_snap_layout` 里算；这里只给外部事实。
+        let prompt_end = prompt_ids.len() / page * page;
+        let matched_at = cached_hit / page * page;
+        let layout = self
+            .memory
+            .bank
+            .plan_snap_layout(session_id, page, prompt_end, matched_at, &candidates);
+        if layout.degraded {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("store.snap.density_degraded", 1, file!(), line!());
+            });
+            owl_shared::log_debug!(
+                "snap",
+                "密度降级: 间距 {} → {} 页（cap={}）",
+                self.boot.cfg.knobs.snap_density_pages,
+                layout.effective_density_pages,
+                self.boot.cfg.knobs.snap_session_cap
+            );
+        }
         let msg_snaps = layout.points;
         let msg_snap_roles = layout.roles;
         let mut msg_snap_keys: Vec<Option<owl_store::SnapKey>> = vec![None; msg_snaps.len()];
@@ -541,7 +551,11 @@ impl<D: DeviceClient> Engine<D> {
                 continue;
             };
             let role = msg_snap_roles[i];
-            if self.memory.bank.reclassify_snap(key, role) {
+            if self
+                .memory
+                .bank
+                .reclassify_snap_for_session(session_id, key, role)
+            {
                 reclassified += 1;
             } else {
                 msg_snap_keys[i] = None;
@@ -598,7 +612,7 @@ impl<D: DeviceClient> Engine<D> {
                 // 新布局的快照被挤掉。这里恢复出账；KV 侧仍按正常缓存策略
                 // 回收，不再由“快照出账”隐式决定。
                 self.memory
-                    .drop_snap_asset_for_admit(&mut self.device, key)
+                    .release_snap_for_session(&mut self.device, session_id, key)
                     .map_err(SubmitError::Engine)?;
                 evicted += 1;
             }
@@ -656,6 +670,19 @@ impl<D: DeviceClient> Engine<D> {
         let page = self.device.page1();
         let busy = self.ingress.busy_session_ids();
         let hit = self.memory.bank.match_session_prefix(prompt, page, &busy);
+        if hit.is_none() {
+            owl_shared::log_debug!(
+                "session",
+                "内容身份无命中: prompt={} tok / 空闲会话 {} 个（逐条否决见上）",
+                prompt.len(),
+                self.memory
+                    .bank
+                    .session_assets()
+                    .iter()
+                    .filter(|s| !busy.contains(&s.id))
+                    .count()
+            );
+        }
         if let Some((id, matched)) = hit {
             owl_shared::log_debug!(
                 "session",

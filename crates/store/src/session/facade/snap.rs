@@ -147,8 +147,11 @@ impl Store {
     }
 
     /// **快照三层账对账**（运行时；盘上内容补登记，Host/Disk 缺内容回退/出账）。
-    pub fn reconcile_snapshot_layers(&mut self) -> crate::StoreResult<(usize, usize)> {
-        self.rel.reconcile_snapshot_layers()
+    pub fn reconcile_snapshot_layers(
+        &mut self,
+        drop_unpaired: bool,
+    ) -> crate::StoreResult<(usize, usize)> {
+        self.rel.reconcile_snapshot_layers(drop_unpaired)
     }
 
     /// **宿主满时优先落盘的快照候选**（最冷先走；engine 执行 host→disk）。

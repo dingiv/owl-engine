@@ -35,7 +35,9 @@ impl Memory {
                 Err(e) => {
                     let pairs: Vec<(owl_store::ChainHash, u32)> =
                         p.blocks.iter().map(|(_, h, s)| (*h, *s)).collect();
-                    self.bank.abort_offload(&pairs);
+                    if let Err(ae) = self.bank.abort_offload(&pairs) {
+                        owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
+                    }
                     let patches: Vec<(usize, u32)> =
                         p.blocks.iter().map(|(i, _, slot)| (*i, *slot)).collect();
                     if let Err(pe) = self.bank.patch_block_slots(p.sid, &patches) {

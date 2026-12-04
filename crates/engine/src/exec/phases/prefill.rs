@@ -470,12 +470,28 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 「首块 + 末边界」两张 ⇒ `reuse_face` 只能退到 1 块,
             // **前缀缓存复用率 ≈ 0(等价全量重算)**。
             // 修法与 `index_every` 同源(那里早就用边界序号了,教训同源)。
-            let every = SNAP_EVERY.max(1);
-            let snap_keep = last_boundary
-                || prefill_bnd.is_multiple_of(every)
-                || msg_snap
-                || evict_snap
-                || img_end_snap;
+            // **锚点间距自适应（2026-12-03）**：`SNAP_EVERY` 是"每 N 个 chunk"，
+            // 而 chunk 是吞吐旋钮（512/1024/2048）⇒ 复用粒度被它偷偷绑死：
+            // chunk=2048 时锚点间隔 = 8192 tok，于是
+            //   · 4K 级 prompt 在末边界之前**一张锚点都没有** ⇒ 回缩/分叉请求
+            //     命中面直接裁到 0（现场 `A=a1+a2` → `A'=a1` cached=0）；
+            //   · 20K 级 prompt 只能退到 8192。
+            // 正确口径是"**槽够密就密拍**"：本次 prefill 的 chunk 数 ÷ 快照设备
+            // 槽数 = 能覆盖全程的最小间距；超过 `SNAP_EVERY` 才回落到它
+            // （长上下文维持原来的 4×chunk，不额外加 DtoH 成本）。
+            // **密度计划优先（2026-12-03）**：`submit` 已按
+            // `snap_density_pages` 把等间距点写进 `msg_snaps`（与 tail/fork
+            // 锚点同一份计划），prefill 只要在那些边界上拍就行 ——
+            // 再按 `anchor_every` 额外拍会产生**布局外的快照**（占会话资产
+            // 却不被选中复用，白白挤掉别的锚点）。
+            // 密度关闭（`snap_density_pages = 0`）时才回到旧的节奏臂。
+            let chunk = self.boot.cfg.prefill_chunk.max(1);
+            let snap_slots = self.boot.cfg.knobs.snap_device_slots.max(1);
+            let total_chunks = prompt_len.div_ceil(chunk).max(1);
+            let every = crate::exec::phases::anchor_every(total_chunks, snap_slots);
+            let cadence = self.boot.cfg.knobs.snap_density_pages == 0
+                && prefill_bnd.is_multiple_of(every);
+            let snap_keep = last_boundary || cadence || msg_snap || evict_snap || img_end_snap;
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
             // 廉价边界只攒身份/页号，不触发 D2H；下次完整召回前一次补齐。
             // `coverage_probe` 诊断档要求每边界都有索引 ⇒ 全采。

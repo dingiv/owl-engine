@@ -389,6 +389,9 @@ impl Ingress {
                 snaps.extend(s.msg_snap_keys.iter().flatten().copied());
                 snaps.extend(s.tail_snap);
             }
+            // A3：active turn 的 last_snap 是硬恢复点；即使会话布局尚未
+            // 回填，也不能在准入腾位时被当冷缓存。
+            snaps.extend(a.last_snap);
         }
         if boot.cfg.knobs.prefix_cache && device.dev.pool.geom.paged {
             if let Some(t) = self.turns.queue.iter().find(|t| t.id == turn) {

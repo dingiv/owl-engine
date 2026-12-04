@@ -1802,6 +1802,11 @@ impl StatePool {
     }
 
     /// 快照在设备槽上的位置(`None` = 不在设备层)。
+    /// 快照池当前所有设备 key（A5 对账）。
+    pub(crate) fn snap_keys(&self) -> Vec<SnapKey> {
+        self.gdn.snaps.keys.iter().flatten().copied().collect()
+    }
+
     pub(crate) fn snap_slot_of(&self, key: SnapKey) -> Option<u32> {
         self.gdn
             .snaps

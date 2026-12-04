@@ -71,10 +71,33 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             // 的 200k 前缀被下沉/搬盘，下一轮再整链回灌（TTFT 5–6s 的元凶）。
             // 准入路径始终由 `capacity_scoped` 传请求作用域保护面，绝不使用
             // 这条全链 pin —— 否则单会话零复用会重新自锁。
-            None if matches!(need.why, owl_store::NeedWhy::Idle) => owl_store::Protected {
-                chains: self.memory.bank.recent_session_chain(),
-                snaps: Vec::new(),
-            },
+            None if matches!(need.why, owl_store::NeedWhy::Idle) => {
+                // Idle 不是“只保最近一条”：所有 active/queued turn 的会话链
+                // 和 GDN 锚点都必须显式在保护面。请求期间即便后台保洁也不能
+                // 把正在生成/排队的请求资产当成冷缓存。
+                let mut chains = self.memory.bank.recent_session_chain();
+                let mut snaps = Vec::new();
+                let busy: Vec<u64> = self
+                    .ingress
+                    .turns
+                    .active
+                    .iter()
+                    .map(|a| a.session_id)
+                    .chain(self.ingress.queued_session_ids())
+                    .collect();
+                for sid in busy {
+                    if let Some(s) = self.memory.bank.session_opt(sid) {
+                        chains.extend(s.block_hashes.iter().copied());
+                        snaps.extend(s.msg_snap_keys.iter().flatten().copied());
+                        snaps.extend(s.tail_snap);
+                    }
+                }
+                chains.sort_unstable();
+                chains.dedup();
+                snaps.sort_unstable();
+                snaps.dedup();
+                owl_store::Protected { chains, snaps }
+            }
             None => {
                 let turn = self
                     .ingress
@@ -102,7 +125,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 protect.snaps.push(key);
             }
         }
-        let mut verdict = self.memory.bank.plan_need(need, &protect);
+        let mut verdict = self.memory.bank.plan_need(need, &protect)?;
         // **快照空间不足 ⇒ 成对淘汰冷会话**（KV + GDN 一起），而不是只逐
         // 快照、留下不可复用的 KV。每次淘汰后重 plan；最多试 4 个会话。
         if verdict.deny.is_some() && (need.snap_bytes > 0 || need.host_snap_slots > 0) {
@@ -131,7 +154,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                         crate::running::ExpireScope::Whole,
                     )
                     .await?;
-                verdict = self.memory.bank.plan_need(need, &protect);
+                verdict = self.memory.bank.plan_need(need, &protect)?;
                 if verdict.deny.is_none() {
                     break;
                 }
@@ -161,7 +184,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                     self.memory.bank.slots_free(),
                     need.slots
                 );
-                verdict = self.memory.bank.plan_need(need, &protect);
+                verdict = self.memory.bank.plan_need(need, &protect)?;
             }
         }
         if verdict.is_noop() {
@@ -172,10 +195,31 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         // 这行必须能回答“为什么 96 页的缺口会搬 4690 页”：
         // need / 保护链数 / 每张票的 span / 是否有 deny。
         let out_span: usize = verdict.out.iter().map(|e| e.kv_span()).sum();
+        // **逐 sink 明细**（2026-12-03）：`out=N out_span=M` 无法回答“这 M 块里
+        // 有多少真丢（Drop）、多少只是搬家（Host/Disk）”。现场就吃过这个亏：
+        // `out=3 out_span=2503` 看着像搬家，实际是两条链被 Drop。
+        let mut sinks = [0usize; 4];
+        for e in &verdict.out {
+            let i = match e.sink() {
+                owl_store::Sink::Host => 0,
+                owl_store::Sink::Disk => 1,
+                owl_store::Sink::Drop => 2,
+            };
+            sinks[i] += 1;
+        }
+        let (n_host, n_disk, n_drop) = (sinks[0], sinks[1], sinks[2]);
+        let span_of = |want: owl_store::Sink| -> usize {
+            verdict
+                .out
+                .iter()
+                .filter(|e| e.sink() == want)
+                .map(|e| e.kv_span())
+                .sum()
+        };
         if n_out > 0 || verdict.deny.is_some() {
             owl_shared::log_info!(
                 "store",
-                "腾位计划: why={:?} need_slots={} snap_bytes={} protect_chains={} protect_snaps={} in={} out={} out_span={} deny={:?}",
+                "腾位计划: why={:?} need_slots={} snap_bytes={} protect_chains={} protect_snaps={} in={} out={} out_span={} host={}({}) disk={}({}) drop={}({}) deny={:?}",
                 need.why,
                 need.slots,
                 need.snap_bytes,
@@ -184,8 +228,32 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 n_in,
                 n_out,
                 out_span,
+                n_host,
+                span_of(owl_store::Sink::Host),
+                n_disk,
+                span_of(owl_store::Sink::Disk),
+                n_drop,
+                span_of(owl_store::Sink::Drop),
                 verdict.deny
             );
+            // **逐票明细**（最多 4 张；`out=3 out_span=2503` 看不出谁在 Drop，
+            // 2026-12-03 现场就因此误判成"两条链在搬家"）。
+            let mut detail = String::new();
+            for e in verdict.out.iter().take(4) {
+                if !detail.is_empty() {
+                    detail.push_str(" | ");
+                }
+                match e.chain() {
+                    Some(c) => {
+                        detail.push_str(&format!("{:?} {:?} span={}", c, e.sink(), e.kv_span()))
+                    }
+                    None => detail.push_str(&format!("snap {:?}", e.sink())),
+                }
+            }
+            if verdict.out.len() > 4 {
+                detail.push_str(&format!(" | …+{}", verdict.out.len() - 4));
+            }
+            owl_shared::log_info!("store", "  逐票: {detail}");
             // 一张 Host 票的 span 远大于缺口 = 整链下沉放大（历史 TTFT 元凶）。
             let relief = need.slots.max(need.host_kv_slots).max(1);
             if out_span > relief.saturating_mul(4) && out_span >= 128 {

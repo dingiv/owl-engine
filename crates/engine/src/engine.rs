@@ -350,8 +350,10 @@ pub struct EngineKnobs {
     pub snap_session_device_cap: usize,
     /// **尾部连续保留张数**（`[store.gdn].snap_tail_keep`）
     pub snap_tail_keep: usize,
-    /// **宿主快照块预热数**（`[store.gdn].snap_host_prewarm`；0 = 不预热）
-    pub snap_host_prewarm: usize,
+    /// **基础快照密度**（页；`[store.gdn].snap_density_pages`；0 = 关密度）
+    pub snap_density_pages: usize,
+    /// **分叉边界钉成锚点**（`[store.gdn].snap_pin_fork`）
+    pub snap_pin_fork: bool,
     /// **显存治理占比**(`[store].vram_budget`;缺省 0.97;0 = 治理禁用)
     pub vram_budget: f64,
     /// **单值总预留 MiB**(缺省 714;含图执行/warmup/碎片)。
@@ -443,7 +445,8 @@ impl Default for EngineKnobs {
             snap_session_cap: 30,
             snap_session_device_cap: 0,
             snap_tail_keep: 12,
-            snap_host_prewarm: 0,
+            snap_density_pages: 128,
+            snap_pin_fork: true,
             vram_budget: 0.97,
             vram_activation_reserve: 714,
             raw_completion: false,
@@ -826,7 +829,8 @@ impl EngineKnobs {
             snap_session_cap: cfg.store.gdn.snap_session_cap,
             snap_session_device_cap: cfg.store.gdn.snap_session_device_cap,
             snap_tail_keep: cfg.store.gdn.snap_tail_keep,
-            snap_host_prewarm: cfg.store.gdn.snap_host_prewarm,
+            snap_density_pages: cfg.store.gdn.snap_density_pages,
+            snap_pin_fork: cfg.store.gdn.snap_pin_fork,
             vram_budget: cfg.store.vram_budget,
             vram_activation_reserve: cfg.store.vram_activation_reserve,
             raw_completion: cfg.probes.raw_completion,
@@ -1414,6 +1418,21 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     }
 }
 
+/// **按 store 名单删除 boot 淘汰文件**（engine 只做 I/O，不判断淘汰谁）。
+fn remove_planned_files<'a, K, I>(entries: I, drop: &std::collections::BTreeSet<K>) -> usize
+where
+    K: Copy + Ord + 'a,
+    I: IntoIterator<Item = (K, &'a std::path::Path)>,
+{
+    let mut removed = 0usize;
+    for (key, path) in entries {
+        if drop.contains(&key) && std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// **进执行态**(Engine 组装):host 侧账本单一,设备束 = rank0(+可选
 /// peer rank1);单卡 `EngineBuilder::run` 与双 rank `TpEngine::run` 共用。
 pub(crate) fn into_running<D: DeviceClient>(
@@ -1435,7 +1454,7 @@ pub(crate) fn into_running<D: DeviceClient>(
     // 摊到每卡;与 `weights_bytes` 的 per-card 口径一致)。
     let rank_count = if peer.is_some() { 2usize } else { 1usize };
     let draft_weights_total =
-        owl_store::book_lock(&ledger).open_bytes_by_prefixes(crate::DRAFT_WEIGHT_PREFIXES);
+        owl_store::book_lock(&ledger)?.open_bytes_by_prefixes(crate::DRAFT_WEIGHT_PREFIXES);
     let draft_weights_per_card = draft_weights_total / rank_count;
     let memory_plan = build_memory_plan(
         &boot,
@@ -1516,28 +1535,6 @@ pub(crate) fn into_running<D: DeviceClient>(
                 dev.pool.snap_bytes(),
                 b.snap_host_budget() as f64 / 1048576.0
             );
-            // **宿主落脚块预热**：把匿名零页落实，避免 prefill 槽满时在
-            // TTFT 关键路径上首次缺页（159 MiB 冷写可放大到秒级）。
-            let prewarm = cfg.knobs.snap_host_prewarm;
-            if prewarm > 0 {
-                let per = b.snap_file_bytes();
-                match b.prewarm_snap_host(prewarm) {
-                    Ok(made) => {
-                        owl_shared::metrics::with_metrics_store(|m| {
-                            m.counter_add("store.snap.host_prewarm", made as u64, file!(), line!());
-                        });
-                        owl_shared::log_info!(
-                            "boot",
-                            "快照宿主预热:目标 {prewarm} 块 · 本次新建 {made} 块 · {:.1}MiB/块",
-                            per as f64 / 1048576.0
-                        )
-                    }
-                    Err(e) => owl_shared::log_warn!(
-                        "boot",
-                        "快照宿主预热失败(继续;prefill 槽满将回退保护性丢弃): {e}"
-                    ),
-                }
-            }
         }
         // **磁盘层接线 + 启动回加载**(S6;用户 2026-10-19):配置给配额与目录 ⇒
         // 接盘(**一层一个总池**：KV 与快照共享)+ **扫目录回填账**(内容惰性读:
@@ -1604,6 +1601,14 @@ pub(crate) fn into_running<D: DeviceClient>(
             } else {
                 cfg.knobs.disk_pool_dir.clone()
             };
+            // **快照密度/锚点**在接盘前注入（布局规划器读它）。
+            b.set_snap_plan_cfg(owl_store::SnapPlanCfg {
+                density_pages: cfg.knobs.snap_density_pages,
+                device_slots: cfg.knobs.snap_device_slots,
+                tail_keep: cfg.knobs.snap_tail_keep,
+                session_cap: cfg.knobs.snap_session_cap,
+                pin_fork: cfg.knobs.snap_pin_fork,
+            });
             let attach = &mut b.attach_disk(disk_root.clone())?;
             // **S6.1:按盘上链索引重建树**(跨重启复用的真身)。
             //
@@ -1611,13 +1616,145 @@ pub(crate) fn into_running<D: DeviceClient>(
             // ③`adopt_disk_chains` 逐链重算块身份 + 按"内容文件在场"截断到连续前缀
             // ④重建条目为**非设备层**(`slot = None`)⑤盘上没被任何重建链引用的
             // 内容 = 孤儿(占配额且永远用不上)⇒ 清掉(索引文件保留:只增不删)。
-            let snap_entries =
+            let mut snap_entries =
                 crate::disk_io::scan_dir_sync::<owl_store::SnapKey>(&attach.snap_root);
-            let kv_entries = crate::disk_io::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
+            let mut kv_entries =
+                crate::disk_io::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
+            // **盘配置缩小：先按淘汰序裁到当前预算，再 adopt**（2026-12-03）。
+            //
+            // 旧行为是“全量 adopt、超预算只告警”，缩盘后 used 会一直大于
+            // budget，后续写盘永远借不到槽。这里在**内容入账之前**裁：
+            //   ① 未被任何链索引引用的孤儿（最老优先）
+            //   ② 从叶链尾向内**部分剔块**，遇到分叉点立即停手（单 child 前缀不算）
+            //   ③ 剩余快照（最老优先）
+            // **禁止整链删除**：树形前缀的根/分叉节点仍被新链引用，删掉会把
+            // 新链一起截断。KV 删到分叉点仍不够时，启动响亮失败，
+            // 不静默留一个永远写不进的盘池。
+            let idx_files =
+                crate::disk_io::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
+            // mtime 只作为 store 冷热排序的输入（越小越老）；engine 不解读。
+            let stamp = |p: &std::path::Path| -> u64 {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+                    .unwrap_or(0)
+            };
+            let mut idxs = Vec::with_capacity(idx_files.len());
+            let mut idx_stamps: Vec<u64> = Vec::with_capacity(idx_files.len());
+            for (_, p) in &idx_files {
+                let decoded = std::fs::read(p)
+                    .map_err(|e| format!("{e}"))
+                    .and_then(|bytes| {
+                        owl_store::ChainIndex::decode(&bytes).map_err(|e| format!("{e}"))
+                    });
+                match decoded {
+                    Ok(i) => {
+                        idxs.push(i);
+                        idx_stamps.push(stamp(p));
+                    }
+                    Err(e) => {
+                        owl_shared::log_warn!("store", "链索引不可用 {}:{e}", p.display());
+                    }
+                }
+            }
+            let kv_residents: Vec<owl_store::DiskResident<owl_store::ChainHash>> = kv_entries
+                .iter()
+                .map(|(k, p, _)| owl_store::DiskResident {
+                    key: *k,
+                    stamp: stamp(p),
+                })
+                .collect();
+            let snap_residents: Vec<owl_store::DiskResident<owl_store::SnapKey>> = snap_entries
+                .iter()
+                .map(|(k, p, _)| owl_store::DiskResident {
+                    key: *k,
+                    stamp: stamp(p),
+                })
+                .collect();
+
+            // **策略全在 store**：孤儿 → 叶链尾部分删（遇到分叉停手）
+            // → 剩余快照。engine 只拿 key 名单去删文件。
+            let plan = b.plan_boot_disk_trim(&idxs, &idx_stamps, &kv_residents, &snap_residents)?;
+            if !plan.drop_kv.is_empty() || !plan.drop_snap.is_empty() || plan.deficit_bytes > 0 {
+                let removed_files = remove_planned_files(
+                    kv_entries.iter().map(|(k, p, _)| (*k, p.as_path())),
+                    &plan.drop_kv,
+                ) + remove_planned_files(
+                    snap_entries.iter().map(|(k, p, _)| (*k, p.as_path())),
+                    &plan.drop_snap,
+                );
+                kv_entries.retain(|(k, _, _)| !plan.drop_kv.contains(k));
+                snap_entries.retain(|(k, _, _)| !plan.drop_snap.contains(k));
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add(
+                        "store.boot.trim_kv",
+                        plan.drop_kv.len() as u64,
+                        file!(),
+                        line!(),
+                    );
+                    m.counter_add(
+                        "store.boot.trim_snap",
+                        plan.drop_snap.len() as u64,
+                        file!(),
+                        line!(),
+                    );
+                    m.counter_add(
+                        "store.boot.trim_fork_stops",
+                        plan.fork_stops as u64,
+                        file!(),
+                        line!(),
+                    );
+                });
+                owl_shared::log_warn!(
+                    "store",
+                    "磁盘池缩小:预算 {} MiB / 实占 {} MiB ⇒ 丢弃 {} MiB（孤儿 + 链尾 {} KV + {} 快照，{} 处分叉停手，{} 文件；剩 {} MiB）",
+                    plan.budget_bytes >> 20,
+                    plan.total_bytes >> 20,
+                    plan.total_bytes.saturating_sub(plan.remaining_bytes) >> 20,
+                    plan.tail_kv_blocks,
+                    plan.tail_snapshots,
+                    plan.fork_stops,
+                    removed_files,
+                    plan.remaining_bytes >> 20
+                );
+                if plan.deficit_bytes > 0 {
+                    // **磁盘是 cache，不是单请求的 KV 池**。所有叶支线都
+                    // 停到分叉点后仍超预算，只说明缓存装不下，不允许因此
+                    // 拒绝启动——单请求只要 KV 需求 ≤ 当前显存池就必须能跑。
+                    // 超出的盘内容留到下一次写盘腾位时按 LRU/预算处理。
+                    owl_shared::metrics::with_metrics_store(|m| {
+                        m.counter_add("store.boot.disk_over_budget", 1, file!(), line!());
+                    });
+                    owl_shared::log_warn!(
+                        "store",
+                        "磁盘缓存仍超预算 {} MiB（{} > {}，缺 {} MiB；{} 处分叉停手，计划删 {} KV + {} 快照）⇒ 不阻塞启动：Disk 只是 cache，单请求资源看显存池；运行时写盘再按 LRU 腾位",
+                        plan.deficit_bytes >> 20,
+                        plan.remaining_bytes >> 20,
+                        plan.budget_bytes >> 20,
+                        plan.deficit_bytes >> 20,
+                        plan.fork_stops,
+                        plan.drop_kv.len(),
+                        plan.drop_snap.len(),
+                    );
+                }
+            }
             let (n_kv, n_snap) = (kv_entries.len(), snap_entries.len());
-            // boot 档:**不按预算裁**(预算交给索引重建之后的带保护集对账,
-            // 否则按扫描序裁会砍掉链根 ⇒ 整链重建不出来)
             let (ra, rb) = &mut b.adopt_disk_boot(kv_entries, snap_entries);
+            owl_shared::log_debug!(
+                "kv-move",
+                "boot-adopt disk_kv={} disk_snap={} tree={} kv_adopted={}/{} snap_adopted={}/{} skipped={}+{}",
+                b.disk_used_bytes(),
+                b.snap_disk_used_bytes(),
+                b.tree_len(),
+                ra.adopted,
+                n_kv,
+                rb.adopted,
+                n_snap,
+                ra.skipped.len(),
+                rb.skipped.len()
+            );
             owl_shared::log_info!(
                 "store",
                 "磁盘层:总池 {}MiB(KV 与快照共享)· 目录 {} · 回填内容 KV {}/{} 快照 {}/{} 条 · 隔离 {}+{} 条(内容惰性读回)",
@@ -1634,26 +1771,40 @@ pub(crate) fn into_running<D: DeviceClient>(
                 owl_shared::log_warn!("store", "磁盘回填隔离 {}:{why}", p.display());
             }
 
-            // 注:**boot 期一个文件都不删**(2026-11-01 用户裁决)。
-            // 清理只在"要写盘、且腾不动"的那一刻发生(`sweep_unaccounted`),
-            // 启动时连 `.tmp` 都不动 —— 此刻还不知道这一轮会用哪条链。
-            let idx_files =
-                crate::disk_io::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
-            let mut idxs = Vec::with_capacity(idx_files.len());
-            for (_, p) in &idx_files {
-                let decoded = std::fs::read(p)
-                    .map_err(|e| format!("{e}"))
-                    .and_then(|bytes| {
-                        owl_store::ChainIndex::decode(&bytes).map_err(|e| format!("{e}"))
-                    });
-                match decoded {
-                    Ok(i) => idxs.push(i),
-                    Err(e) => {
-                        owl_shared::log_warn!("store", "链索引不可用 {}:{e}", p.display());
-                    }
-                }
-            }
             let rep = &mut b.adopt_disk_chains(&idxs)?;
+            // **把磁盘链恢复成 SessionTable 账**：盘上没有 session_id，
+            // 用 tail ChainHash 派生稳定内部 id；请求进来后
+            // `match_idle_session` 才能命中盘上的 C，admission 才会把它
+            // 当可复用前缀而不是 cold。
+            let (restored, restore_skipped) = b.restore_disk_sessions(&idxs, &idx_stamps)?;
+            owl_shared::log_info!(
+                "store",
+                "boot 会话账恢复:{} 条（跳过 {restore_skipped}；盘上无 session_id，id 由 tail hash 派生）",
+                restored
+            );
+            // 链重建后做快照**层内容**对账（Host 无内容 / Disk 无文件）。
+            //
+            // **不因“无 KV 边界”在 boot 期出账**（2026-12-04 用户裁决的延伸）：
+            // 盘是 cache，快照是加速面 —— 边界 KV 可能稍后才被 adopt/重建，
+            // 先删只会丢掉可复用面。真正配对失守由召回路径兜底：
+            // `reuse_face` 要求末块有快照且 KV 在场，恢复不了就 fresh 重算。
+            let (repaired, fixed) = b.reconcile_snapshot_layers(false)?;
+            if repaired + fixed > 0 {
+                owl_shared::log_info!(
+                    "store",
+                    "boot 快照配对对账:补登记 {repaired} / 改层或出账 {fixed}"
+                );
+            }
+            owl_shared::log_debug!(
+                "kv-move",
+                "boot-rebuild chains={} blocks={} skipped={} truncated={} tree={} disk_kv={}",
+                rep.chains,
+                rep.blocks,
+                rep.skipped.len(),
+                rep.truncated.len(),
+                b.tree_len(),
+                b.disk_used_bytes()
+            );
             // **树容量对账**(2026-11-01 P1 收尾):adopt 之后树里到底留了几条、上限多少。
             // 少了 = `cache_cap` 把链根裁掉(树只能从根连续匹配 ⇒ 复用面归零),
             // 这是"盘上 3072 块却只匹到 184"这类问题的第一现场。
@@ -1664,92 +1815,6 @@ pub(crate) fn into_running<D: DeviceClient>(
                 b.tree_cap(),
                 b.slots_total(),
             );
-            {
-                let kept: std::collections::HashSet<_> = rep.kept.iter().copied().collect();
-                let orphans: Vec<owl_store::ChainHash> = b
-                    .kv_disk_resident_keys()
-                    .into_iter()
-                    .filter(|k| !kept.contains(k))
-                    .collect();
-                if !orphans.is_empty() {
-                    // **不再开箱即删**(2026-11-01 P1 收尾,踩过两次):
-                    // 链索引由 turn 收口**另写**,而内容由空转 checkpoint 写 —— 两者
-                    // 时序不同(索引可能落后/缺失/被截断),boot 期按"没被索引引用"
-                    // 就删 = **把 3 GiB 刚写好的内容连同复用面一起抹掉**
-                    // (实测:ckpt3 boot 清掉 3072 块 / 3.0 GiB ⇒ 重启召回彻底归零)。
-                    // 现口径:**只报不删** —— 盘配额由 `DiskTier` 的 LRU 负责回收
-                    // (真写不下时按最老逐),孤儿内容留在盘上顶多占配额,不会毁数据。
-                    // 想主动清就删目录(运维动作),引擎不代劳。
-                    let mut paths: Vec<std::path::PathBuf> = orphans
-                        .iter()
-                        .filter_map(|k| b.kv_disk_path_of(*k).map(|p| p.to_path_buf()))
-                        .collect();
-                    // **孤儿治理**（2026-11-28）：boot 期索引已经重建完成，
-                    // 没有被任何索引引用的内容**永远不可能再被匹配**；若盘
-                    // 已超共享预算，就按 mtime 从最老开始回收，避免孤儿长期
-                    // 占满盘、把新 checkpoint 挤掉。未超预算则保留（人工
-                    // 恢复窗口）。
-                    let mut orphan_bytes = 0u64;
-                    for p in &paths {
-                        if let Ok(md) = std::fs::metadata(p) {
-                            orphan_bytes = orphan_bytes.saturating_add(md.len());
-                        }
-                    }
-                    let used = b
-                        .disk_used_bytes()
-                        .saturating_add(b.snap_disk_used_bytes())
-                        .saturating_add(orphan_bytes as usize);
-                    let budget = cfg.knobs.disk_pool_size.saturating_mul(1024 * 1024);
-                    if used > budget && !paths.is_empty() {
-                        let target = budget.saturating_mul(9) / 10;
-                        paths.sort_by_key(|p| {
-                            std::fs::metadata(p)
-                                .and_then(|m| m.modified())
-                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                        });
-                        let (mut removed, mut freed) = (0usize, 0u64);
-                        let mut used_now = used as u64;
-                        for p in &paths {
-                            if used_now <= target as u64 {
-                                break;
-                            }
-                            let n = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                            match std::fs::remove_file(p) {
-                                Ok(()) => {
-                                    removed += 1;
-                                    freed = freed.saturating_add(n);
-                                    used_now = used_now.saturating_sub(n);
-                                }
-                                Err(e) => owl_shared::log_warn!(
-                                    "store",
-                                    "孤儿回收失败 {}: {e}",
-                                    p.display()
-                                ),
-                            }
-                        }
-                        owl_shared::log_warn!(
-                            "store",
-                            "盘上孤儿内容 {} 块 / {} MiB，盘用 {} MiB > 预算 {} MiB ⇒ 回收 {} 块 / {} MiB（剩 {} MiB）",
-                            orphans.len(),
-                            orphan_bytes >> 20,
-                            used >> 20,
-                            budget >> 20,
-                            removed,
-                            freed >> 20,
-                            used_now >> 20
-                        );
-                    } else if !orphans.is_empty() {
-                        owl_shared::log_info!(
-                            "store",
-                            "盘上孤儿内容 {} 块 / {} MiB（盘用 {} MiB ≤ 预算 {} MiB，保留待 LRU/人工恢复）",
-                            orphans.len(),
-                            orphan_bytes >> 20,
-                            used >> 20,
-                            budget >> 20
-                        );
-                    }
-                }
-            }
             owl_shared::log_info!(
                 "store",
                 "跨重启复用:索引 {} 条 ⇒ 重建 {} 链 / {} 块 · 跳过 {} · 截断 {}",
@@ -1925,6 +1990,10 @@ pub(crate) fn into_running<D: DeviceClient>(
         memory: crate::running::Memory::new(bank, crate::draft_ring::DraftRuntime::new(gdn_rows)),
         device: crate::running::DeviceSet::new(dev, peer),
         telemetry: crate::running::Telemetry::new(),
+        #[cfg(test)]
+        fault_drop_restore_after_plan: false,
+        #[cfg(test)]
+        fault_drop_capture_victim: false,
     })
 }
 
@@ -2877,20 +2946,6 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
             )));
         }
     }
-    if cfg.knobs.snap_host_prewarm > cfg.knobs.snap_device_slots {
-        return Err(owl_iface::contract::ModelError::Msg(format!(
-            "[store.gdn] snap_host_prewarm={} > snap_device_slots={} \
-             —— 预热块数不能超过设备快照槽数",
-            cfg.knobs.snap_host_prewarm, cfg.knobs.snap_device_slots
-        )));
-    }
-    if cfg.knobs.snap_host_prewarm > 0 && cfg.knobs.ram_pool_size == 0 {
-        return Err(owl_iface::contract::ModelError::Msg(
-            "[store.gdn] snap_host_prewarm > 0 但 [store].ram_pool_size = 0 \
-             —— 宿主层已关，无法预热快照落脚块"
-                .into(),
-        ));
-    }
     // **Tail 必须能全部落在设备槽（2026-11-23 现场门；仅 image_evict 档硬拒）**：
     // `snap_tail_keep` 是“最近连续保留”的语义；设备槽只有 `snap_device_slots` 个。
     // tail > snap_device_slots 时，每轮 image_evict 删除旧图后，恢复点会落在被逐到
@@ -3358,4 +3413,40 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         pool,
         graphs,
     })
+}
+
+#[cfg(test)]
+mod boot_trim_io_tests {
+    use super::*;
+
+    /// engine 的 boot 删除只按 store 名单执行：不在名单的文件一个都不动。
+    #[test]
+    fn removes_only_planned_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "owl-boot-trim-io-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, b"a").expect("写 a");
+        std::fs::write(&b, b"b").expect("写 b");
+        let drop: std::collections::BTreeSet<owl_store::ChainHash> =
+            std::collections::BTreeSet::from([owl_store::ChainHash::new(1)]);
+        let n = remove_planned_files(
+            [
+                (owl_store::ChainHash::new(1), a.as_path()),
+                (owl_store::ChainHash::new(2), b.as_path()),
+            ],
+            &drop,
+        );
+        assert_eq!(n, 1);
+        assert!(!a.exists(), "计划内文件必须删");
+        assert!(b.exists(), "计划外文件绝不能动");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

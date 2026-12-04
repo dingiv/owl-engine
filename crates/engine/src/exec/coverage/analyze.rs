@@ -411,7 +411,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // ⚠️ **只在完整召回档发信号**:廉价档的名单是**纯近期序**推出来的,不含任何
         // 注意力信息 ⇒ 拿它喂 LRFU 等于用"最近"冒充"被注意力用过"(自激回路)。
         if recall_now {
-            self.memory.bank.note_recall(&set.blocks);
+            self.memory.bank.note_recall(&set.blocks)?;
         }
         let picked: Vec<usize> = set
             .blocks

@@ -206,6 +206,99 @@ async fn mock_snap_engine(
     engine.run(loaded).await.expect("装配")
 }
 
+/// **A7 故障注入**：plan 后、begin 前删掉 restore 快照 ⇒ 本轮必须
+/// 退回 fresh 并成功，不得把 turn 弃置成 `身份未登记:快照`。
+#[cfg(test)]
+#[tokio::test]
+async fn fault_drop_restore_snapshot_falls_back_to_fresh() {
+    let mut running = mock_snap_engine(1).await;
+    let prompt = (0..48)
+        .map(|i| ((i * 13) % 997).to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (_sid, warm) = running
+        .submit_session_opts(Some(7), prompt.clone(), 8, Default::default())
+        .expect("submit warm");
+    drive_turn(&mut running, warm).await;
+
+    let (_sid, tid) = running
+        .submit_session_opts(Some(7), prompt, 8, Default::default())
+        .expect("submit fault turn");
+    running.fault_drop_restore_after_plan = true;
+    let stats = loop {
+        match running.pump().await.expect("pump fault turn") {
+            crate::turn::TurnEvent::Completed { turn, stats, .. } if turn == tid => break stats,
+            crate::turn::TurnEvent::Failed { turn, err } => {
+                panic!("fault turn {turn} 被弃置: {err}")
+            }
+            crate::turn::TurnEvent::Idle => panic!("fault turn {tid} 队列丢失"),
+            _ => {}
+        }
+    };
+    assert!(
+        !running.fault_drop_restore_after_plan,
+        "注入点未执行（没有 restore key 或 start 路径未走）"
+    );
+    assert_eq!(stats.cached_tokens, 0, "restore 被删后必须 fresh，cached=0");
+}
+
+/// **A7 故障注入**：capture 选到 victim 后、处置前删掉 victim ⇒
+/// 本次 capture 必须跳过/换 victim 后继续，不得把 turn 弃置。
+#[cfg(test)]
+#[tokio::test]
+async fn fault_drop_capture_victim_skips_and_capture_survives() {
+    let mut knobs = EngineKnobs {
+        sampler_enabled: false,
+        max_batch: 1,
+        gdn_slots: 1,
+        snap_device_slots: 2,
+        snap_tail_keep: 1,
+        ..Default::default()
+    };
+    knobs.pool_tokens = Some(512);
+    knobs.ram_pool_size = 512;
+    let cfg = EngineConfig {
+        device_ordinal: 0,
+        max_context_length_tokens: 512,
+        prefill_chunk: 512,
+        knobs,
+    };
+    let face = owl_cpu::CpuFace::mock(owl_cpu::MockLimits {
+        null_kernels: true,
+        graph_capture: true,
+        ..Default::default()
+    });
+    let mut engine = EngineBuilder::on(cfg, face).expect("构造(CPU mock)");
+    let loaded = engine
+        .loader()
+        .load_qwen35_0_8b(&asset_dir())
+        .await
+        .expect("装载");
+    let mut running = engine.run(loaded).await.expect("装配");
+    let mk = |n: usize| {
+        (0..n)
+            .map(|i| ((i * 11 + 3) % 997).to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (turn, n) in [(1usize, 48usize), (2, 80)] {
+        let (_sid, id) = running
+            .submit_session_opts(Some(7), mk(n), 8, Default::default())
+            .expect("submit warm");
+        drive_turn(&mut running, id).await;
+        eprintln!("[a7-capture] warm turn {turn} ok");
+    }
+    let (_sid, id) = running
+        .submit_session_opts(Some(7), mk(112), 8, Default::default())
+        .expect("submit capture fault");
+    running.fault_drop_capture_victim = true;
+    drive_turn(&mut running, id).await;
+    assert!(
+        !running.fault_drop_capture_victim,
+        "注入点未执行（没有 capture victim）"
+    );
+}
+
 /// **F-16 回归门**：合批档 + spec 时，decode 步的 GDN 行必须取
 /// **本步执行者**（`turns.active()` / `executing`），不能取 `active.first()`。
 ///
@@ -1128,28 +1221,6 @@ fn boot_kvmem_check_rejects_tail_over_device_snap_slots() {
     assert!(err.to_string().contains("snap_device_slots=6"), "{err}");
 }
 
-/// **宿主预热门（2026-11-25）**：预热块数不能超过设备快照槽数。
-#[cfg(test)]
-#[test]
-fn boot_kvmem_check_rejects_prewarm_over_device_snap_slots() {
-    let cfg = EngineConfig {
-        device_ordinal: 0,
-        max_context_length_tokens: 256,
-        prefill_chunk: 32,
-        knobs: EngineKnobs {
-            snap_device_slots: 4,
-            snap_host_prewarm: 5,
-            ..Default::default()
-        },
-    };
-    let err = match crate::engine::boot_kvmem_check(&cfg) {
-        Ok(()) => panic!("snap_host_prewarm > snap_device_slots 必须拒"),
-        Err(e) => e,
-    };
-    assert!(err.to_string().contains("snap_host_prewarm=5"), "{err}");
-    assert!(err.to_string().contains("snap_device_slots=4"), "{err}");
-}
-
 /// **F-02 回归门**：`[runtime] admission_on_full` 坏值必须在 `from_config`
 /// 就拒（旧实现读 env 并 `process::exit(2)`）。
 #[cfg(test)]
@@ -1228,7 +1299,11 @@ async fn failed_start_returns_gdn_row() {
             _ => {}
         }
     }
-    let held_before = running.memory.store_report().session_held_bytes;
+    let held_before = running
+        .memory
+        .store_report()
+        .expect("报告")
+        .session_held_bytes;
     assert_eq!(held_before, 0, "turn 收口后不应有会话持有面");
 
     // 同一前缀再来一轮：plan_prefix_reuse 会把复用链挂进会话表（incref）；
@@ -1243,7 +1318,7 @@ async fn failed_start_returns_gdn_row() {
         .pop_front()
         .expect("queued turn");
     assert_eq!(turn.id, tid);
-    let rows_before = running.memory.store_report().state.rows_free;
+    let rows_before = running.memory.store_report().expect("报告").state.rows_free;
 
     // 未在 ReservationLedger 注册的票 ⇒ ensure_for_len 必失败（且发生在
     // borrow_row 之后）。
@@ -1263,7 +1338,7 @@ async fn failed_start_returns_gdn_row() {
     };
     eprintln!("[f17] start_one 拒: {err}");
 
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     assert_eq!(
         rep.state.rows_free, rows_before,
         "启动失败必须归还 GDN 行（F-17）：before {rows_before}, after {}",
@@ -1475,6 +1550,48 @@ async fn memory_plan_uses_measured_graph_slab_after_capture() {
     );
 }
 
+/// **2026-12-04 用户裁决**：单请求资源够就必须服务 —— 恢复路径遇到设备槽
+/// 挤兑时先腾位（下沉 / 丢弃加速面快照），绝不返回“快照槽选择拒绝”。
+#[cfg(test)]
+#[tokio::test]
+async fn restore_slot_under_pressure_evicts_instead_of_rejecting() {
+    let mut running = mock_snap_engine(1).await;
+    let bytes = running.memory.bank.snap_bytes();
+    assert!(bytes > 0, "状态腿布局应在 boot 注册");
+    assert_eq!(running.device.snap_capacity(), 1, "本门锁死单槽");
+
+    // 旧快照占住唯一设备槽。
+    let k_old = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xA11));
+    running.memory.bank.register_snap_account(
+        k_old,
+        bytes,
+        owl_store::Tier::Gpu,
+        owl_store::SnapDurability::Durable,
+    );
+    running.device.dev.pool.snap_place(0, k_old);
+
+    // 待恢复快照在宿主：没有槽就回不来。
+    let k_restore = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xB22));
+    running.memory.bank.register_snap_account(
+        k_restore,
+        bytes,
+        owl_store::Tier::Host,
+        owl_store::SnapDurability::Durable,
+    );
+
+    let slot = running
+        .try_snap_ensure_slot(k_restore, true)
+        .await
+        .expect("槽位挤兑不是错误")
+        .expect("恢复路径必须腾出槽");
+    assert_eq!(slot, 0, "腾出的就是那一槽");
+    assert_ne!(
+        running.memory.bank.state_locate(k_old),
+        Some(owl_store::Tier::Gpu),
+        "旧快照必须离开设备槽（下沉或丢弃，总之不能占着）"
+    );
+}
+
 /// **两腿统一调度器门(engine 侧;§30)**:store 的 `plan_need` 出 `Snap{Host}` 票
 /// 之后,engine 的执行臂(`apply_verdict`)真的把设备层快照沉到宿主 ——
 /// 验的是"判据唯一 + 执行闭环",不依赖 capture 的 churn 路径。
@@ -1490,7 +1607,12 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
         "状态腿布局应在 boot 注册(snap_device_slots>0 + paged)"
     );
     assert!(
-        running.memory.bank.snap_host_free_slots() > 0,
+        running
+            .memory
+            .bank
+            .snap_host_free_slots()
+            .expect("宿主空闲")
+            > 0,
         "宿主分片应留位"
     );
     assert!(running.device.snap_capacity() > 0, "设备槽应 >= 1");
@@ -1628,12 +1750,12 @@ async fn disk_spill_and_fill_roundtrip() {
     );
     // **P2 磁盘腿入准入**：`store_facts()` 必须看见盘上余量（旧行为恒 0
     // ⇒ 超卖档配了盘也不用，宿主满 = 拒新）。单卡：盘块 = 一页 ⇒ 页数 = 槽数。
-    let facts = running.memory.store_facts();
-    let slots = running.memory.bank.kv_disk_free_slots();
+    let facts = running.memory.store_facts().expect("store 事实");
+    let slots = running.memory.bank.kv_disk_free_slots().expect("盘空闲");
     assert!(slots > 0, "盘配额应给出空位（实得 {slots}）");
     assert_eq!(facts.disk_free_pages, slots, "盘槽 → 页的折算必须一一对应");
     assert_eq!(
-        running.memory.bank.snap_disk_free_slots(),
+        running.memory.bank.snap_disk_free_slots().expect("盘空闲"),
         1,
         "24MiB / 一条"
     );
@@ -1875,9 +1997,9 @@ async fn snapshot_spill_does_not_evict_kv_when_disk_full() {
     let kv_before = running.memory.bank.kv_disk_resident_count();
     assert!(kv_before > 0, "KV 盘上应有内容");
     assert!(
-        running.memory.bank.snap_disk_free_slots() == 0,
+        running.memory.bank.snap_disk_free_slots().expect("盘空闲") == 0,
         "盘上余量应不够再放一张快照（余 {} 槽）",
-        running.memory.bank.snap_disk_free_slots()
+        running.memory.bank.snap_disk_free_slots().expect("盘空闲")
     );
 
     // 一张大快照放不下：snap 腿逐不出快照（盘上还没有），必须跨腿逐 KV。
@@ -2092,7 +2214,7 @@ async fn gdn_row_is_owned_by_the_active_turn() {
         }
     }
     assert_eq!(running.ingress.active_turn_id(), Some(tid), "turn 应仍在跑");
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     let row = rep
         .tiers
         .owners
@@ -2726,7 +2848,7 @@ async fn snapshot_victim_follows_store_order() {
     running.device.dev.pool.snap_place(0, k_a);
     assert_eq!(running.device.snap_used(), 2, "两槽已满");
 
-    let order = running.memory.bank.snap_victim_order(&[]);
+    let order = running.memory.bank.snap_victim_order(&[]).expect("淘汰序");
     assert_eq!(
         order.first(),
         Some(&k_a),
@@ -3023,7 +3145,7 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
             _ => {}
         }
     }
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     eprintln!(
         "[s2] 轮 1 后:快照 设备 {:?} / 宿主 {:?}(条, 字节)· 设备槽 {}/{}",
         rep.state.snap_gpu,
@@ -3081,7 +3203,7 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
         .restore_snap(face, gdn_slot, host_key, slot)
         .await
         .expect("恢复回灌后的快照");
-    let rep2 = running.memory.store_report();
+    let rep2 = running.memory.store_report().expect("报告");
     eprintln!(
         "[s2] 回灌后:快照 设备 {:?} / 宿主 {:?}(条, 字节)· 宿主驻留 {}B",
         rep2.state.snap_gpu,
@@ -3101,7 +3223,7 @@ async fn state_leg_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
         .store_hook(crate::store_hook::StoreHook::idle(0))
         .await
         .expect("Idle 节点");
-    let rep3 = running.memory.store_report();
+    let rep3 = running.memory.store_report().expect("报告");
     eprintln!(
         "[s2] Idle 整理后:快照 设备 {:?} / 宿主 {:?}",
         rep3.state.snap_gpu, rep3.state.snap_host
@@ -3193,7 +3315,7 @@ async fn index_probe_scenario<D: DeviceClient>(running: &mut Engine<D>, expect_n
         }
     }
     let after = running.memory.bank.index_bytes();
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     let (blocks, per_block) = running
         .memory
         .bank
@@ -3955,7 +4077,7 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut Engine<D>) {
         }
         sid
     };
-    let rep1 = running.memory.store_report();
+    let rep1 = running.memory.store_report().expect("报告");
     eprintln!(
         "[b3e] 轮 1 后:缓存 {} 块(宿主承载 {})· 宿主驻留 {:.2}MiB · 空闲槽 {}/{} · 下沉 {} 次",
         rep1.kv.cached_blocks,
@@ -3977,7 +4099,7 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut Engine<D>) {
             }
         }
     }
-    let rep2 = running.memory.store_report();
+    let rep2 = running.memory.store_report().expect("报告");
     eprintln!(
         "[b3e] 轮 2 后:缓存 {} 块(宿主承载 {})· 宿主驻留 {:.2}MiB · 下沉 {} 次/{}KiB · 空闲槽 {}",
         rep2.kv.cached_blocks,
@@ -4000,7 +4122,7 @@ async fn stage_in_scenario<D: DeviceClient>(running: &mut Engine<D>) {
             }
         }
     }
-    let rep3 = running.memory.store_report();
+    let rep3 = running.memory.store_report().expect("报告");
     let st = running.telemetry.sel.stage();
     eprintln!("[b3e] {}", st.line());
     eprintln!(
@@ -4204,7 +4326,7 @@ async fn select_27b_scenario() {
             running.telemetry.sel.prof().total_ms / bnd as f64
         );
     }
-    let rep = running.memory.store_report();
+    let rep = running.memory.store_report().expect("报告");
     let st = running.telemetry.sel.stage();
     let pt = running.telemetry.sel.partial();
     let rec = running

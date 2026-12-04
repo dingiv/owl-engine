@@ -62,7 +62,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     m.counter_add("snap.admit.replace", 1, file!(), line!());
                 });
                 self.memory
-                    .displace_snap_for_admit(&mut self.device, victim)
+                    .displace_snap_for_admit(&mut self.device, sid, victim)
                     .await?;
             }
         }
@@ -129,9 +129,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 );
             });
         }
-        // **P1-2**:本 turn 的最新边界进入显式保护面。快照面没有引用计数,
-        // 若不记在这里,下一次 Idle/Pressure 可能把它当成最冷条目搬走。
+        // **P1-2 / A3**:本 turn 的最新边界进入显式硬 pin。
+        // capture 成功后替换旧 pin：先 pin 新键，再释放旧键。
         let at = full_blocks.saturating_mul(self.device.page());
+        let (turn_id, old_snap) = {
+            let act = self.ingress.active_turn()?;
+            (act.id, act.last_snap)
+        };
+        self.memory
+            .replace_turn_snap(&mut self.device, turn_id, old_snap, Some(key))?;
         {
             let act = self.ingress.active_turn_mut()?;
             act.last_snap = Some(key);

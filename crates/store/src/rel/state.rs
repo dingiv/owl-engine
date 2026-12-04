@@ -127,7 +127,13 @@ impl Rel {
     /// 报出，避免 store 单方制造设备槽泄漏。
     ///
     /// 返回 `(补登记, 改层/出账)` 计数；多步失败走完再返回首错。
-    pub fn reconcile_snapshot_layers(&mut self) -> StoreResult<(usize, usize)> {
+    /// `drop_unpaired`：**未配对（无 KV 边界）是否直接出账**。
+    ///
+    /// - boot / idle（`true`）：快照必须与边界 KV 配对，孤儿出账；
+    /// - 驱逐收口（`false`）：只做「层内容对账」（Host 无内容 / Disk 无文件），
+    ///   不因“边界 KV 恰好不在树上”删掉一张刚沉好的快照 —— 2026-12-04
+    ///   引擎回归门抓到：apply_verdict 里无条件出账会把手工/边界的快照清空。
+    pub fn reconcile_snapshot_layers(&mut self, drop_unpaired: bool) -> StoreResult<(usize, usize)> {
         let mut repaired = 0usize;
         let mut fixed = 0usize;
         let mut first_err: Option<StoreError> = None;
@@ -180,7 +186,7 @@ impl Rel {
                     // 设备槽的最终释放归 engine；这里只让不变量报告可见。
                 }
                 Tier::Host => {
-                    if unpaired {
+                    if unpaired && drop_unpaired {
                         match self.snapshot.host.evict(key) {
                             Ok(_) | Err(StoreError::Unknown(_)) => {}
                             Err(e) => note(Err(e)),
@@ -204,7 +210,7 @@ impl Rel {
                     }
                 }
                 Tier::Disk => {
-                    if unpaired {
+                    if unpaired && drop_unpaired {
                         // `snap_disk_commit_evict` 在 Disk 是最后副本时
                         // 会同步摘掉状态账；不要在这里再 drop 一次。
                         note(self.snap_disk_commit_evict(&[key]).map(|_| ()));

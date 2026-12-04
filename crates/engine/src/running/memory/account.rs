@@ -129,25 +129,25 @@ impl Memory {
         &self,
         device: &crate::running::DeviceSet<D>,
         boot: &crate::running::BootCtx,
-    ) -> PressureSignals {
+    ) -> owl_store::StoreResult<PressureSignals> {
         let mut driver_free = device.dev.graphs.dev_ctx_face().vram_snapshot().free;
         if let Some(p) = device.peer.as_ref() {
             driver_free = driver_free.min(p.graphs.dev_ctx_face().vram_snapshot().free);
         }
-        PressureSignals {
+        Ok(PressureSignals {
             pool_free_pages: self.bank.slots_free(),
             pool_total_pages: self.bank.slots_total(),
             // 共享池：两腿看同一本余量，不能把 KV 槽与快照条相加（会双算）。
-            host_free_slots: self.bank.host_free_slots(),
+            host_free_slots: self.bank.host_free_slots()?,
             host_kv_enabled: self.bank.host_enabled(),
             host_snap_enabled: self.bank.snap_host_budget() > 0,
             host_kv_total_slots: self.bank.host_total_slots(),
             host_snap_total_slots: self.bank.snap_host_total_slots(),
-            host_kv_free_slots: self.bank.host_free_slots(),
-            host_snap_free_slots: self.bank.snap_host_free_slots(),
-            disk_free_slots: self.bank.kv_disk_free_slots() + self.bank.snap_disk_free_slots(),
-            disk_kv_free_slots: self.bank.kv_disk_free_slots(),
-            disk_snap_free_slots: self.bank.snap_disk_free_slots(),
+            host_kv_free_slots: self.bank.host_free_slots()?,
+            host_snap_free_slots: self.bank.snap_host_free_slots()?,
+            disk_free_slots: self.bank.kv_disk_free_slots()? + self.bank.snap_disk_free_slots()?,
+            disk_kv_free_slots: self.bank.kv_disk_free_slots()?,
+            disk_snap_free_slots: self.bank.snap_disk_free_slots()?,
             driver_free_bytes: driver_free,
             reserve_bytes: boot
                 .cfg
@@ -155,7 +155,7 @@ impl Memory {
                 .vram_activation_reserve
                 .saturating_sub(owl_shared::config::POOL_GRAPH_WARMUP_RESERVE_MB)
                 << 20,
-        }
+        })
     }
 
     /// **store 事实**（唯一注入面；准入/夹紧/诊断共用）。
@@ -170,7 +170,7 @@ impl Memory {
     ///
     /// ⇒ `usable = free + cache − reserve ≤ total − reserved − reserve`：
     /// 物理可用、缓存可回收、未来承诺三者同时成立才放人。
-    pub(crate) fn store_facts(&self) -> crate::sched_policy::StoreFacts {
+    pub(crate) fn store_facts(&self) -> owl_store::StoreResult<crate::sched_policy::StoreFacts> {
         let leg = self.bank.leg_stats();
         // **P0-4**：页账唯一真源 = store 的 ReservationLedger（不再读 sched_policy
         // 的影子 admitted 账）。
@@ -184,11 +184,14 @@ impl Memory {
         // TP 合并后 = world 页 —— 与宿主槽同粒度；`attach_disk` 按 `host_slot_bytes`
         // 开层）。配额接了就把它算进“能落哪儿”，否则宿主满 = 拒新（配了盘却
         // 不用 = 假容量，超卖档等于白配）。
-        let disk_free_pages = self.bank.kv_disk_block_bytes().map_or(0, |blk| {
-            let per = blk / leg.block_bytes.max(1);
-            self.bank.kv_disk_free_slots().saturating_mul(per)
-        });
-        crate::sched_policy::StoreFacts {
+        let disk_free_pages = match self.bank.kv_disk_block_bytes() {
+            Some(blk) => {
+                let per = blk / leg.block_bytes.max(1);
+                self.bank.kv_disk_free_slots()?.saturating_mul(per)
+            }
+            None => 0,
+        };
+        Ok(crate::sched_policy::StoreFacts {
             free_pages,
             cache_pages,
             reserved_pages: reserved,
@@ -196,11 +199,11 @@ impl Memory {
             // **宿主腿**（超卖档溢出面）：共享池余量按块字节折页。
             host_free_pages: self
                 .bank
-                .host_available_bytes()
+                .host_available_bytes()?
                 .checked_div(leg.block_bytes)
                 .unwrap_or(0),
             host_used_pages: leg.host_bytes.checked_div(leg.block_bytes).unwrap_or(0),
             disk_free_pages,
-        }
+        })
     }
 }
