@@ -69,6 +69,35 @@ impl KernelSpec for LayernormBf16 {
 
 pub static LAYERNORM_F32: KernelMeta = meta_of::<LayernormF32>();
 pub static LAYERNORM_F16: KernelMeta = meta_of::<LayernormF16>();
+
+/// `owl_add_layernorm_f16` —— **残差加 + LayerNorm 融合**（2026-12-07 视觉塔）。
+///
+/// 一次写两个输出：`sum`（= `Op::CallDst` 的 dest，新的残差基）+ `out`
+/// （= LN(sum)，侧输出走 `t_inout` 父块 + `join_after` 顺序边）。
+pub struct AddLayernormF16;
+
+#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.norm")]
+impl KernelSpec for AddLayernormF16 {
+    const ENTRY: &'static str = "owl_add_layernorm_f16";
+    const SRC: &'static str = "cu/vis/layernorm.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("addend", Dtype::F16, 2),
+        Param::t_in("weight", Dtype::F16, 1),
+        Param::t_in("bias", Dtype::F16, 1),
+        // dest（`Op::CallDst`）= **LN 输出**（节点值，消费者天然依赖）
+        Param::t_out("ln", Dtype::F16, 2),
+        // 侧输出 = **残差和**（父块由声明面 Uninit + 传递依赖保序）
+        Param::t_inout("sum", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::f32("eps"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static ADD_LAYERNORM_F16: KernelMeta = meta_of::<AddLayernormF16>();
 pub static LAYERNORM_BF16: KernelMeta = meta_of::<LayernormBf16>();
 
 // ============================================================================

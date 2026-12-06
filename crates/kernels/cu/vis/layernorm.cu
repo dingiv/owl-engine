@@ -125,3 +125,71 @@ extern "C" __global__ void owl_layernorm_f16(
     }
 }
 OWL_LAYERNORM_KERNEL(owl_layernorm_bf16, __nv_bfloat16, (const __nv_bfloat16* x, const __nv_bfloat16* weight, const __nv_bfloat16* bias, __nv_bfloat16* out, const int n, const float eps))
+
+// ============================================================================
+// ⑥ Add + LayerNorm 融合（2026-12-07 视觉塔性能刀）
+//
+// 塔的残差链每层两次 `x += y; ln = LayerNorm(x)`：旧路径两发核 + 一次多余的
+// `x` 全量读回。本核一次写 **两个输出**：
+//   · `sum`（= 新的残差基，下一层 residual 用）
+//   · `out`（= LN(sum)，norm2/norm1 用）
+// ⇒ 省 1 发/层（27 层 ≈ 54 发）+ 一次 [T,hidden] 读写。
+//
+// 语义与两步逐位同源：`sum` 先落 f16（与 `owl_add_f16` 同舍入），LN 从**落盘
+// 后的 sum** 读（与旧路径 LayerNorm 读 f16 sum 一致）；two-pass mean/var
+// 口径照抄 §上方（不做 E[x²]-mean²）。
+//
+// 槽序：`ln_out` 是 **dest**（`Op::CallDst` 的 O 槽 = 节点值，消费者天然依赖），
+// `sum_out` 是**侧输出**（`t_inout` 父块；它的消费者同时依赖 ln 的后继 ⇒
+// 对写者有传递依赖）。参数序与 `ops/vis.rs::AddLayernormF16` 逐字对齐。
+// ============================================================================
+extern "C" __global__ void owl_add_layernorm_f16(
+    const __half* x, const __half* addend,
+    const __half* weight, const __half* bias,
+    __half* ln_out, __half* sum_out,
+    const int n, const float eps)
+{
+    extern __shared__ float smem[];
+    const int row = blockIdx.x;
+    const __half *xin = x + (size_t)row * n;
+    const __half *ain = addend + (size_t)row * n;
+    __half *srow = sum_out + (size_t)row * n;
+    __half *y = ln_out + (size_t)row * n;
+    if (n <= 0) { return; }
+
+    // ① sum = x + addend（落 f16）+ Σ
+    float local = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        const float v = __half2float(xin[c]) + __half2float(ain[c]);
+        srow[c] = __float2half(v);
+        local += v;
+    }
+    smem[threadIdx.x] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) { smem[threadIdx.x] += smem[threadIdx.x + s]; }
+        __syncthreads();
+    }
+    const float mean = smem[0] / (float)n;
+    __syncthreads();
+
+    // ② var = Σ(sum-mean)²
+    local = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        const float d = __half2float(srow[c]) - mean;
+        local += d * d;
+    }
+    smem[threadIdx.x] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) { smem[threadIdx.x] += smem[threadIdx.x + s]; }
+        __syncthreads();
+    }
+    const float inv = rsqrtf(smem[0] / (float)n + eps);
+
+    // ③ out = (sum-mean)·inv·w + b
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        const float xn = (__half2float(srow[c]) - mean) * inv;
+        y[c] = __float2half(xn * __half2float(weight[c]) + __half2float(bias[c]));
+    }
+}

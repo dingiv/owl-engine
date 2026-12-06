@@ -83,11 +83,11 @@ pub fn table_host_bytes(t_real: usize, nt: usize) -> Vec<u8> {
 
 /// 槽序契约(LaunchMsg.args):
 /// `[T q, T k, T v, T g, T beta, T state(in/out f32 槽块), O out, T o_f32(scratch 出),
-///   sz T, sz slot, sz hv, sz nk, sz kd, sz scale_bits, sz nt]`
+///   sz T, sz slot, sz hv, sz nk, sz kd, sz scale_bits, sz nt, sz gdn_precision]`
 /// = 7 Block + 1 O + 1 Block(o_f32:f32 中间,cast 由 handler 内置核转 out)+ 7 sz。
 /// state = 槽寻址块 [slots, HV, KD, VD](slot 标量寻址;in/out 同块)。
 pub const GDN_CHUNKED_SLOTS: &str = "[T q, T k, T v, T g, T beta, T state, O out, T o_f32, \
-     sz T, sz slot, sz hv, sz nk, sz kd, sz scale_bits, sz nt]";
+     sz T, sz slot, sz hv, sz nk, sz kd, sz scale_bits, sz nt, sz gdn_precision]";
 
 /// foreign 分派谓词
 pub fn is_foreign(name: &str) -> bool {
@@ -121,50 +121,63 @@ pub mod cubins {
     }
 
     pub fn cumsum() -> Option<&'static [u8]> {
-        shaped("cumsum", false)
+        shaped("cumsum", None)
     }
     pub fn kkt() -> Option<&'static [u8]> {
-        shaped("kkt", false)
+        shaped("kkt", None)
     }
     pub fn wu() -> Option<&'static [u8]> {
-        shaped("wu", false)
+        shaped("wu", None)
     }
     pub fn h() -> Option<&'static [u8]> {
-        shaped("h", false)
+        shaped("h", None)
     }
     pub fn o() -> Option<&'static [u8]> {
-        shaped("o", false)
+        shaped("o", None)
     }
     /// solve_tril(BT=64)单核形态:merge_16x16_to_64x64_inverse
     pub fn merge() -> Option<&'static [u8]> {
-        shaped("merge", false)
+        shaped("merge", None)
     }
     /// 六核清单(装配期报告/缺件报错用)
     pub const NAMES: &[&str] = &["cumsum", "kkt", "merge", "wu", "h", "o"];
 
-    /// **TP2 形状标签**(`triton/gdn_chunked_aot.json::extra_shapes[].tag`)。
+    /// **形状标签**(`triton/gdn_chunked_aot.json::extra_shapes[].tag`)。
     ///
-    /// 为什么需要:六核把 `NK/NV` 烘成 constexpr(见模块头 ABI);TP 档 spec 按
-    /// rank 切头(`nk=8/nv=24`)⇒ 必须另有一套 cubin。标签是两边(BUILD 产物名
-    /// 与运行期查表)的**同一字面量**;仓库单测 `bt_matches_aot_config` 邻位
-    /// 钉住"表里有这条 tag"。
-    pub const TP_TAG: &str = "nk8nv24";
+    /// 为什么需要:六核把 `NK/NV` 烘成 constexpr(见模块头 ABI)⇒ 每个
+    /// `(NK,NV)` 形状必须有自己的 cubin。标签是两边(BUILD 产物名
+    /// `_<tag>` 与运行期查表)的**同一字面量**;仓库单测
+    /// `shape_tags_match_aot_config` 钉住"表里有这几条 tag"。
+    /// **主形状 = (16,48) ⇒ `None`(产物名无后缀)**。
+    pub const TAG_NK8NV24: &str = "nk8nv24";
+    pub const TAG_NK16NV32: &str = "nk16nv32";
+    /// 除主形状外**构建期一定会编**的标签(与 JSON `extra_shapes` 同源)。
+    pub const SHAPE_TAGS: &[&str] = &[TAG_NK8NV24, TAG_NK16NV32];
 
-    /// 按 `(nk, nv)` 取资产:TP2 形状 → `_<TP_TAG>` 后缀件;其余 → 主形状件。
-    /// 返回 `None` = 该核/该形状缺失(装配期响亮拒)。
-    fn shaped(name: &str, tp: bool) -> Option<&'static [u8]> {
-        if tp {
-            // 单一真源 = `TP_TAG`(配置表 + 产物名 + 查表三处同一条标签);
-            // 每次装配只调用 6 次,格式化开销可忽略。
-            asset(&format!("{name}_{TP_TAG}"))
-        } else {
-            asset(name)
+    /// `(nk, nv)` → 形状标签。主形状 `None`;**未编形状也返回 `None`**
+    /// (此处不猜标签 —— 未编形状由模型层白名单拒发,不静默落主套)。
+    pub fn tag_for(nk: usize, nv: usize) -> Option<&'static str> {
+        match (nk, nv) {
+            (16, 32) => Some(TAG_NK16NV32),
+            (8, 24) => Some(TAG_NK8NV24),
+            _ => None,
         }
     }
 
-    /// 六核取件(含形状):`tp = (nk, nv) == (8, 24)`(TP2 27B 档)
-    pub fn for_shape(name: &'static str, tp: bool) -> Option<&'static [u8]> {
-        shaped(name, tp)
+    /// 按形状标签取资产(`None` = 主形状件)。
+    /// 返回 `None` = 该核/该形状缺失(装配期响亮拒)。
+    fn shaped(name: &str, tag: Option<&str>) -> Option<&'static [u8]> {
+        match tag {
+            // 单一真源 = 标签字面量(配置表 + 产物名 + 查表三处同一条);
+            // 每次装配只调用几次,格式化开销可忽略。
+            Some(t) => asset(&format!("{name}_{t}")),
+            None => asset(name),
+        }
+    }
+
+    /// 六核取件(含形状):`tag` = [`tag_for`] 的结果。
+    pub fn for_shape(name: &'static str, tag: Option<&str>) -> Option<&'static [u8]> {
+        shaped(name, tag)
     }
 
     /// 发射常量(2026-10-11 fork-bf16 重采集:torch profiler 实测指纹,
@@ -189,20 +202,19 @@ pub mod cubins {
     }
 }
 
-/// **f16 高精度六核资产**（与 bf16 同 shape/shared；键 = `<name>_f16[_{TP_TAG}]`）。
+/// **f16 高精度六核资产**（与 bf16 同 shape/shared；键 = `<name>[_<tag>]_f16`）。
 pub mod cubins_f16 {
     fn asset(name: &str) -> Option<&'static [u8]> {
         crate::family::cubins::gdn_asset(name)
     }
-    fn shaped(name: &str, tp: bool) -> Option<&'static [u8]> {
-        if tp {
-            asset(&format!("{name}_{}_f16", super::cubins::TP_TAG))
-        } else {
-            asset(&format!("{name}_f16"))
+    fn shaped(name: &str, tag: Option<&str>) -> Option<&'static [u8]> {
+        match tag {
+            Some(t) => asset(&format!("{name}_{t}_f16")),
+            None => asset(&format!("{name}_f16")),
         }
     }
-    pub fn for_shape(name: &'static str, tp: bool) -> Option<&'static [u8]> {
-        shaped(name, tp)
+    pub fn for_shape(name: &'static str, tag: Option<&str>) -> Option<&'static [u8]> {
+        shaped(name, tag)
     }
 }
 
@@ -217,33 +229,62 @@ mod table_layout_tests {
         assert!(CFG.contains(&want), "AOT 配置里找不到 {want}(BT 漂移?)");
     }
 
-    /// **TP 形状锁**(2026-11-04):`TP_TAG` 必须真实出现在 AOT 配置的
-    /// `extra_shapes` 里 —— 否则构建期不会产出 `_<tag>` 后缀件,而运行期
-    /// 查表会静默落 None(装配期拒启)。
+    /// **形状标签锁**(2026-11-04 TP2 / 2026-12-07 Qwen4):每个
+    /// `cubins::SHAPE_TAGS` 都必须真实出现在 AOT 配置的 `extra_shapes` 里
+    /// —— 否则构建期不会产出 `_<tag>` 后缀件,而运行期查表会静默落 None
+    /// (装配期拒启)。反向也查:表里有、Rust 没认的 tag = 产物白编。
     #[test]
-    fn tp_tag_matches_aot_config() {
+    fn shape_tags_match_aot_config() {
         const CFG: &str = include_str!("../../triton/gdn_chunked_aot.json");
-        let want = format!("\"tag\": \"{}\"", super::cubins::TP_TAG);
-        assert!(
-            CFG.contains(&want),
-            "AOT 配置 extra_shapes 里找不到 {want}(TP 标签漂移?)"
-        );
+        for t in super::cubins::SHAPE_TAGS {
+            let want = format!("\"tag\": \"{t}\"");
+            assert!(CFG.contains(&want), "AOT 配置 extra_shapes 里找不到 {want}");
+        }
+        for t in super::cubins::SHAPE_TAGS {
+            assert!(
+                super::cubins::for_shape("wu", Some(t)).is_some()
+                    || super::cubins::cumsum().is_none(),
+                "tag {t} 在配置表里但产物缺失(构建期未编?)"
+            );
+        }
     }
 
-    /// **TP 形状六核齐全**(构建期真编过才判;`GDN_TRITON_BUILD=0`/`OWL_CUBIN_SKIP`
+    /// **形状标签映射自洽**(2026-12-07):`tag_for` 与 `SHAPE_TAGS` 必须同源,
+    /// 且主形状 (16,48) 不得有后缀件(它的产物名就是裸名)。
+    #[test]
+    fn tag_for_matches_shape_tags() {
+        assert_eq!(super::cubins::tag_for(16, 48), None);
+        for t in super::cubins::SHAPE_TAGS {
+            let (nk, nv) = match *t {
+                super::cubins::TAG_NK8NV24 => (8usize, 24usize),
+                super::cubins::TAG_NK16NV32 => (16, 32),
+                other => panic!("未知标签 {other} —— 加标签时同步 tag_for"),
+            };
+            assert_eq!(super::cubins::tag_for(nk, nv), Some(*t));
+        }
+        // 未编形状一律 `None`(模型层白名单会先拒发,这里保证不猜标签)
+        assert_eq!(super::cubins::tag_for(16, 16), None);
+    }
+
+    /// **每形状六核齐全**(构建期真编过才判;`GDN_TRITON_BUILD=0`/`OWL_CUBIN_SKIP`
     /// 的空表档跳过 —— 那两档整族装配期本就拒启)。
     #[test]
-    fn tp_shape_assets_present() {
+    fn tv_shape_assets_present() {
         if super::cubins::cumsum().is_none() {
             eprintln!("(skip)构建期未编 gdn 资产");
             return;
         }
-        for n in super::cubins::NAMES {
-            assert!(
-                super::cubins::for_shape(n, true).is_some(),
-                "TP 形状缺核 {n}(tag = {})",
-                super::cubins::TP_TAG
-            );
+        for tag in core::iter::once(None).chain(super::cubins::SHAPE_TAGS.iter().copied().map(Some)) {
+            for n in super::cubins::NAMES {
+                assert!(
+                    super::cubins::for_shape(n, tag).is_some(),
+                    "形状 {tag:?} 缺核 {n}"
+                );
+                assert!(
+                    super::cubins_f16::for_shape(n, tag).is_some(),
+                    "形状 {tag:?} 缺 f16 核 {n}"
+                );
+            }
         }
     }
 

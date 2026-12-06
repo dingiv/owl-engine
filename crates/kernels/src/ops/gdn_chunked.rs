@@ -173,8 +173,8 @@ mod tests {
             .enumerate()
             .map(|(i, (d, r))| Arg::block(i as u64 + 1, *d, *r))
             .collect();
-        // 标量:t, slot, nv, nk, kd, scale_bits, nt
-        for s in [512u64, slot, 32, 16, 128, 0x3f00_0000, 8] {
+        // 标量:t, slot, nv, nk, kd, scale_bits, nt, gdn_precision(0=bf16)
+        for s in [512u64, slot, 32, 16, 128, 0x3f00_0000, 8, 0] {
             v.push(Arg::U64(s));
         }
         v

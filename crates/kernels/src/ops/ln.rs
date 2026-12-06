@@ -24,6 +24,38 @@ impl KernelSpec for RmsnormF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// **`owl_rmsnorm_concat4_f16`** —— 4 条流各做 rmsnorm，**直写拼接缓冲**
+/// `[T, 4n]`（Qwen4 hyper-connection；刀 A 附刀）。
+///
+/// 与 `owl_rmsnorm_f16` **逐位一致**（同归约、同 VEC 路、同 blockDim），
+/// 只是把 5 发（4 norm + 1 concat）并成 1 发、省掉 15 MB 级的拼接往返。
+pub struct RmsnormConcat4F16;
+
+#[kernel_tags("dom.norm", "role.norm")]
+impl KernelSpec for RmsnormConcat4F16 {
+    const ENTRY: &'static str = "owl_rmsnorm_concat4_f16";
+    const SRC: &'static str = "cu/ln/rmsnorm.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x0", Dtype::F16, 2),
+        Param::t_in("x1", Dtype::F16, 2),
+        Param::t_in("x2", Dtype::F16, 2),
+        Param::t_in("x3", Dtype::F16, 2),
+        Param::t_in("a0", Dtype::F16, 1),
+        Param::t_in("a1", Dtype::F16, 1),
+        Param::t_in("a2", Dtype::F16, 1),
+        Param::t_in("a3", Dtype::F16, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::f32("eps"),
+        Param::i32("w_off"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static RMSNORM_CONCAT4_F16: KernelMeta = meta_of::<RmsnormConcat4F16>();
+
 /// `owl_rmsnorm_bf16` —— 同上(BF16 域)
 pub struct RmsnormBf16;
 

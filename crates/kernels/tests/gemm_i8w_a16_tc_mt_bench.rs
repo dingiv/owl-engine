@@ -53,8 +53,7 @@ fn f16s(v: &[u16]) -> Vec<u8> {
 fn fire(res: &mut TestRes, exec: &mut owl_kernels::device::Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;
     let entry = "owl_gemm_i8w_a16_tc_mt_f16";
-    let src =
-        <owl_kernels::ops::elems::GemmI8wA16TcMtF16 as owl_kernels::spec::KernelSpec>::SRC;
+    let src = <owl_kernels::ops::elems::GemmI8wA16TcMtF16 as owl_kernels::spec::KernelSpec>::SRC;
     let f = exec
         .load_aot(
             res,

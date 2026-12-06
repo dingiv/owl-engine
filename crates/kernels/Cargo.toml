@@ -76,6 +76,7 @@ half = { version = "2.7.1" }
 owl-cuda = { path = "../backends/cuda" }
 # 测试样板收编(#[owl_test(gpu)];同步体模式 —— 不建 runtime)
 owl-macros = { path = "../macros" }
+serde_json = "1"
 
 [dependencies]
 # **全局日志/计量单一产地**(2026-10-29 用户裁决:对 kernels 开这个口子):
@@ -91,7 +92,7 @@ owl-macros = { path = "../macros" }
 # A4 纪律:非后端 crate 引源码之家时不拖 CUDA 链接)
 # nvrtc feature 仅为 Ptx 类型(load_module 入参;纯数据包装,零运行时编译)
 cudarc = { version = "0.19", default-features = false, optional = true, features = [
-    "std", "driver", "nvrtc", "cublas", "cuda-version-from-build-system", "dynamic-loading",
+    "std", "driver", "nvrtc", "cublas", "cublaslt", "cuda-version-from-build-system", "dynamic-loading",
 ] }
 # marlin repack(compressed-tensors → marlin 布局;weight_packed LSB-first)
 rayon = { version = "1", optional = true }

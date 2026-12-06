@@ -1205,6 +1205,8 @@ pub static NC_ATTN_TILED_BF16: KernelMeta = meta_of::<NcAttnTiledBf16>();
 pub static NC_ATTN_TILED_F16: KernelMeta = meta_of::<NcAttnTiledF16>();
 pub static NC_ATTN_TILED_FP8KV_BF16: KernelMeta = meta_of::<NcAttnTiledFp8kvBf16>();
 pub static NC_ATTN_TILED_FP8KV_F16: KernelMeta = meta_of::<NcAttnTiledFp8kvF16>();
+pub static NC_ATTN_SPLIT_BF16: KernelMeta = meta_of::<NcAttnSplitBf16>();
+pub static NC_ATTN_MERGE_BF16: KernelMeta = meta_of::<NcAttnMergeBf16>();
 pub static PAGED_V2_FP8_KNHD_HD256BS32: KernelMeta = meta_of::<PagedAttnV2Fp8KnhdHd256Bs32>();
 pub static PAGED_V2_REDUCE_F16_HD256: KernelMeta = meta_of::<PagedAttnV2ReduceF16Hd256>();
 pub static K0_WRITE_FP8_KNHD: KernelMeta = meta_of::<K0WriteFp8Knhd>();
@@ -1775,6 +1777,91 @@ nc_tiled_spec!(
     "kv.draft.fp8",
     "`owl_naive_attn_nc_tiled_fp8kv_f16` —— NC 注意力 v3(fp8 前缀池;f16 自块)"
 );
+
+/// `owl_naive_attn_nc_split_bf16` —— NC 注意力 v3 的 **context split-K 段一**。
+/// 每个 `blockIdx.z` 只扫自己那段前缀页;自块只由 z=0 处理;
+/// 输出 `[nsplit, T, Hq, D+2]` 的 (m,l,acc) partial。
+pub struct NcAttnSplitBf16;
+
+#[kernel_tags(
+    "dom.attn",
+    "role.attn",
+    "feat.dflash",
+    "feat.spec",
+    "phase.propose",
+    "kv.draft.bf16"
+)]
+impl KernelSpec for NcAttnSplitBf16 {
+    const ENTRY: &'static str = "owl_naive_attn_nc_split_bf16";
+    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::BF16, 2),
+        Param::t_in("k_self", Dtype::BF16, 3),
+        Param::t_in("v_self", Dtype::BF16, 3),
+        Param::t_in("kc", Dtype::BF16, 5),
+        Param::t_in("vc", Dtype::BF16, 4),
+        Param::t_in("kv_len_p", Dtype::F32, 0),
+        Param::i32("q_heads"),
+        Param::i32("kv_heads"),
+        Param::i32("d_dim"),
+        Param::i32("page"),
+        Param::i32("x"),
+        Param::i32("ring_cap"),
+        Param::i32("nsplit"),
+        Param::t_out("partial", Dtype::F32, 4),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
+        pools::KV_DRAFT,
+        LayoutTag::Classic,
+        Dtype::BF16,
+    )];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::BF16),
+        head_dim: &[128],
+        page: &[16, 32, 64, 128],
+        grp: None,
+        tile: None,
+    };
+}
+
+/// `owl_naive_attn_nc_merge_bf16` —— split-K 段二:合并 `[nsplit,T,Hq,D+2]`
+/// partial 成 `[T,Hq·D]`(online softmax 归并)。
+pub struct NcAttnMergeBf16;
+
+#[kernel_tags(
+    "dom.attn",
+    "role.attn",
+    "feat.dflash",
+    "feat.spec",
+    "phase.propose",
+    "kv.draft.bf16"
+)]
+impl KernelSpec for NcAttnMergeBf16 {
+    const ENTRY: &'static str = "owl_naive_attn_nc_merge_bf16";
+    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("partial", Dtype::F32, 4),
+        Param::i32("nsplit"),
+        Param::i32("slots"),
+        Param::i32("q_heads"),
+        Param::i32("d_dim"),
+        Param::t_out("out", Dtype::BF16, 2),
+    ];
+    const POOL: &'static [PoolAccess] = &[];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: None,
+        head_dim: &[128],
+        page: &[],
+        grp: None,
+        tile: None,
+    };
+}
 
 /// `vllm_reshape_and_cache_f16` —— reshape_and_cache.cu(R1 补表;池声明见 POOL)
 pub struct VllmReshapeAndCacheF16;
@@ -2712,6 +2799,7 @@ pub static OWL_NAIVE_DECODE_ATTN_F16: KernelMeta = meta_of::<NaiveDecodeAttnF16>
 pub static OWL_NAIVE_DECODE_ATTN_F32: KernelMeta = meta_of::<NaiveDecodeAttnF32>();
 pub static OWL_NAIVE_ATTN_NC_F16: KernelMeta = meta_of::<NaiveAttnNcF16>();
 pub static OWL_NAIVE_ATTN_NC_BF16: KernelMeta = meta_of::<NaiveAttnNcBf16>();
+
 pub static OWL_NAIVE_ATTN_NC_FP8KV_F16: KernelMeta = meta_of::<NaiveAttnNcFp8KvF16>();
 pub static VLLM_RESHAPE_AND_CACHE_F16: KernelMeta = meta_of::<VllmReshapeAndCacheF16>();
 pub static VLLM_RESHAPE_AND_CACHE_F16_KNHD: KernelMeta = meta_of::<VllmReshapeAndCacheF16Knhd>();

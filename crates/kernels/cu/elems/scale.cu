@@ -16,20 +16,30 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
-extern "C" __global__ void owl_scale_f16(const __half* __restrict__ x,
-                                         int n,
-                                         float scale,
-                                         __half* __restrict__ out) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = __float2half(__half2float(x[i]) * scale);
+// **2026-12-06 向量化**：VEC 元素/线程；逐元素 float 乘 + 回 T，逐位同式。
+#define OWL_SCALE_KERNEL(NAME, T, VEC, TOF, FROMF) \
+extern "C" __global__ void NAME(const T* __restrict__ x, int n, float scale, T* __restrict__ out) { \
+    const size_t nn = (size_t)n; \
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x; \
+    const size_t nth = (size_t)gridDim.x * blockDim.x; \
+    const bool aligned = ((((unsigned long long)x | (unsigned long long)out) & 15ull) == 0ull); \
+    const size_t nvec = aligned ? (nn / VEC) * VEC : 0; \
+    for (size_t i = tid * VEC; i < nvec; i += nth * VEC) { \
+        const uint4 vx = *reinterpret_cast<const uint4*>(x + i); \
+        const T *hx = reinterpret_cast<const T*>(&vx); \
+        uint4 vo; \
+        T *ho = reinterpret_cast<T*>(&vo); \
+        _Pragma("unroll") \
+        for (int e = 0; e < VEC; ++e) { ho[e] = FROMF(TOF(hx[e]) * scale); } \
+        *reinterpret_cast<uint4*>(out + i) = vo; \
+    } \
+    if (aligned) { \
+        const size_t i = nvec + tid; \
+        if (i < nn) { out[i] = FROMF(TOF(x[i]) * scale); } \
+    } else { \
+        for (size_t i = tid; i < nn; i += nth) { out[i] = FROMF(TOF(x[i]) * scale); } \
+    } \
 }
 
-extern "C" __global__ void owl_scale_bf16(const __nv_bfloat16* __restrict__ x,
-                                          int n,
-                                          float scale,
-                                          __nv_bfloat16* __restrict__ out) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    out[i] = __float2bfloat16(__bfloat162float(x[i]) * scale);
-}
+OWL_SCALE_KERNEL(owl_scale_f16, __half, 8, __half2float, __float2half)
+OWL_SCALE_KERNEL(owl_scale_bf16, __nv_bfloat16, 8, __bfloat162float, __float2bfloat16)

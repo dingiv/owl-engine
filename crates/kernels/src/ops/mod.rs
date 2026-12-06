@@ -55,6 +55,9 @@ pub mod marlin;
 /// 执行面(`server::nvfp4` + `cu/nvfp4/`)才是 feature 门槛的)
 pub mod nvfp4;
 pub mod oracles;
+pub mod ple;
+pub mod qsa;
+pub mod spec;
 pub mod vis;
 pub mod xqa;
 
@@ -1030,6 +1033,22 @@ mod tests {
                 &["a", "b", "out", "m", "k", "n", "nt", "ldc", "off"],
                 &[
                     "F16x2", "F16x2", "F16x2", "U64", "U64", "U64", "U64", "U64", "U64",
+                ],
+            ),
+            // bias epilogue 臂(2026-12-07;bias = per-output-column [n_out] F16)
+            (
+                crate::family::cublas::GEMM_F16_BIAS,
+                &["a", "b", "bias", "out", "m", "k", "n", "nt"],
+                &[
+                    "F16x2", "F16x2", "F16x1", "F16x2", "U64", "U64", "U64", "U64",
+                ],
+            ),
+            // bias+GELU epilogue 臂(同槽序;epilogue 由核名选)
+            (
+                crate::family::cublas::GEMM_F16_GELU_BIAS,
+                &["a", "b", "bias", "out", "m", "k", "n", "nt"],
+                &[
+                    "F16x2", "F16x2", "F16x1", "F16x2", "U64", "U64", "U64", "U64",
                 ],
             ),
             (

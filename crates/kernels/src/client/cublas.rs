@@ -11,6 +11,8 @@ pub use super::BlockRef;
 pub const GEMM_F16: &str = crate::family::cublas::GEMM_F16;
 pub const GEMM_BF16: &str = crate::family::cublas::GEMM_BF16;
 pub const GEMM_F16_DST: &str = crate::family::cublas::GEMM_F16_DST;
+pub const GEMM_F16_BIAS: &str = crate::family::cublas::GEMM_F16_BIAS;
+pub const GEMM_F16_GELU_BIAS: &str = crate::family::cublas::GEMM_F16_GELU_BIAS;
 
 /// `parse_gemm` 取用的槽名(声明序)。
 ///
@@ -21,6 +23,8 @@ pub const GEMM_F16_DST: &str = crate::family::cublas::GEMM_F16_DST;
 pub const PARSE_SLOTS: &[&str] = &["a", "b", "out", "m", "k", "n", "nt"];
 /// **写列窗变体**的槽名(与 `GEMM_F16` 的差别 = 末两位 `ldc`/`off`)
 pub const PARSE_SLOTS_DST: &[&str] = &["a", "b", "out", "m", "k", "n", "nt", "ldc", "off"];
+/// **bias epilogue 变体**的槽名(与 `GEMM_F16` 的差别 = `b` 后插 `bias`)
+pub const PARSE_SLOTS_BIAS: &[&str] = &["a", "b", "bias", "out", "m", "k", "n", "nt"];
 
 /// 写列窗 GEMM 调用(槽序契约见 `PARSE_SLOTS_DST`)
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +40,19 @@ pub struct GemmDstCall {
     pub ldc: usize,
     /// 列窗起点(元素;`C = out + off*2B`)
     pub off: usize,
+}
+
+/// bias-epilogue GEMM 调用（槽序契约见 `PARSE_SLOTS_BIAS`）
+#[derive(Clone, Copy, Debug)]
+pub struct GemmBiasCall {
+    pub a: BlockRef,
+    pub b: BlockRef,
+    pub bias: BlockRef,
+    pub out: BlockRef,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub nt: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +83,20 @@ pub fn parse_gemm_dst(msg: &LaunchMsg) -> Result<GemmDstCall, OpError> {
         nt: s.u64("nt")? != 0,
         ldc: s.u64("ldc")? as usize,
         off: s.u64("off")? as usize,
+    })
+}
+
+pub fn parse_gemm_bias(msg: &LaunchMsg) -> Result<GemmBiasCall, OpError> {
+    let s = crate::client::NamedSlots::new(msg)?;
+    Ok(GemmBiasCall {
+        a: s.block("a")?,
+        b: s.block("b")?,
+        bias: s.block("bias")?,
+        out: s.block("out")?,
+        m: s.u64("m")? as usize,
+        k: s.u64("k")? as usize,
+        n: s.u64("n")? as usize,
+        nt: s.u64("nt")? != 0,
     })
 }
 

@@ -1,0 +1,37 @@
+// ============================================================================
+// owl 语义算子族 —— **CPU 专家行归约入口**（P1 双轨制第一块，2026-12-05）
+//
+// GPU 的 `combine_entries` 只吃 routed GEMM 的输出 [T*K, H]；CPU 腿算出的
+// 冷专家行没有入口。本核把 CPU 行按原 token 权重加回：
+//
+//   out[t,h] = routed[t,h] + Σ_{i: row[i]==t} w[i] * cpu[i,h]
+//
+// 输入约定：
+//   - routed [T,H] F16：GPU routed+shared 之后的行（只读）；
+//   - cpu [N,H] F16：CPU 腿产出的 entry 行（dispatch 序，f16 落盘）；
+//   - row [N] U32：每个 CPU entry 的 token 行；
+//   - weight [N] F32：该 entry 的路由权重（combine 同源）；
+//   - out [T,H] F16：新张量，不原地改 routed（图依赖清晰）。
+//
+// 线程 = (token, hidden 元素)；每个线程只扫 N 个 CPU 行（decode N 很小）。
+// ============================================================================
+#include <cuda_fp16.h>
+
+extern "C" __global__ void owl_moe_combine_cpu_f16(
+    const __half* __restrict__ routed,
+    const __half* __restrict__ cpu,
+    const unsigned* __restrict__ row,
+    const float* __restrict__ weight,
+    const int n, const int T, const int H,
+    __half* __restrict__ out) {
+    const int t = (int)blockIdx.x;
+    const int h = (int)blockIdx.y * (int)blockDim.x + (int)threadIdx.x;
+    if (t >= T || h >= H) return;
+    float acc = __half2float(routed[(size_t)t * H + h]);
+    for (int i = 0; i < n; ++i) {
+        if ((int)row[i] == t) {
+            acc += weight[i] * __half2float(cpu[(size_t)i * H + h]);
+        }
+    }
+    out[(size_t)t * H + h] = __float2half(acc);
+}

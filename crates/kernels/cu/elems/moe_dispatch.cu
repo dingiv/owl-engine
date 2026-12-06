@@ -1,0 +1,191 @@
+// ============================================================================
+// owl 语义算子族 —— **MoE dispatch / combine**（2026-12-04）
+//
+// Strata 的 `route → dispatch → combine` 里，router（`owl_moe_router_f32`）
+// 已经给出每 token 的 `(expert ids, weights)`；本文件负责把
+// **token×slot 的二维事实**铺平成**expert 主序的一维事实**，并在算完
+// expert 之后按 token 收回来。
+//
+// ## 为什么需要它（而不是在 Rust 里按 expert 展开）
+// Qwen4 = 256 experts × 8 slots。若按 expert 在 host 上分组，每层要一次
+// D2H 同步 + 主机排序；40 层 × 每步 = 解码延迟不可接受，而且分组顺序会
+// 随调度漂移（非确定）。本文件的两个核把分组做在**设备上**、把顺序钉成
+// **确定性**（槽号升序），host 只读一次小表（E+1 个前缀和）。
+//
+// ## 三个核
+//
+// 1. `owl_moe_offsets_f32(ids[n], off[E+1], n, E)`
+//    - 统计每个 expert 的槽数（shared 原子加，**只影响计数不影响顺序**），
+//      再由 thread 0 做前缀和 ⇒ `off[0]=0`, `off[e+1]=off[e]+count(e)`。
+//    - `off[E] == n` 当且仅当所有 id 都落在 `[0,E)`（调用方/测试据此校验；
+//      越界 id 会被**跳过**，不静默改派到 0 号 expert）。
+//
+// 2. `owl_moe_dispatch_f32(ids[n], w[n], off[E+1], out[3n], n, E, K)`
+//    - 一个 block 管一个 expert，对**槽号升序**做块级 stream compaction：
+//      `out[pos]      = token(i/K)`
+//      `out[n + pos]  = w[i]`
+//      `out[2n + i]   = pos`（`pos_of_slot`，combine 的反查表）
+//      其中 `pos = off[e] + (本 expert 内第几个命中)`。
+//    - 确定性来源：chunk 按 `start` 升序、warp 内 `__popc(mask & lanemask_lt)`、
+//      warp 间按 warp 号升序 —— 与线程调度无关。
+//
+// 3. `owl_moe_combine_f32(ye[n,H], disp[3n], y[T,H], T, K, H)`
+//    - 一行 token 一个 block；按 **slot 0..K-1** 的固定顺序读
+//      `pos = disp[2n + t*K + j]`、`w = disp[n + pos]`，累加 `w · ye[pos]`。
+//      ⇒ 加法顺序固定，不走 atomicAdd（f32 原子加的求和序不确定）。
+//
+// 约束：`E <= 1024`（shared 计数表）、`K >= 1`、`n = T*K`、`H >= 1`。
+// ============================================================================
+
+#include <cuda_fp16.h>
+#include <cstdint>
+#include <cuda_fp16.h>
+
+#define OWL_MOE_MAX_E 1024
+
+// ── ① 每 expert 计数 + 前缀和 ─────────────────────────────────────────────
+extern "C" __global__ void owl_moe_offsets_f32(
+    const float* __restrict__ ids,  // [n] 整数 f32
+    float* __restrict__ off,        // [E+1]
+    const int n, const int e) {
+    __shared__ unsigned int cnt[OWL_MOE_MAX_E];
+    const int tid = (int)threadIdx.x;
+    for (int i = tid; i < e; i += (int)blockDim.x) cnt[i] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        const int x = (int)ids[i];
+        if (x >= 0 && x < e) atomicAdd(&cnt[x], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned int s = 0u;
+        for (int i = 0; i < e; ++i) {
+            off[i] = (float)s;
+            s += cnt[i];
+        }
+        off[e] = (float)s;
+    }
+}
+
+// ── ② expert 主序铺平（块级 stream compaction，确定性）───────────────────
+extern "C" __global__ void owl_moe_dispatch_f32(
+    const float* __restrict__ ids,      // [n]
+    const float* __restrict__ weights,  // [n]
+    const float* __restrict__ off,      // [E+1]
+    float* __restrict__ out,            // [3n]: token | weight | pos_of_slot
+    unsigned* __restrict__ inv,         // [n]: 铺平位置 → entry（刀 A：GEMM 收尾散射用）
+    const int n, const int e, const int k) {
+    const int ex = (int)blockIdx.x;
+    if (ex >= e) return;
+    const int base = (int)off[ex];
+    const int end = (int)off[ex + 1];
+    if (base == end) return;  // 本 expert 无槽
+
+    __shared__ unsigned int wcnt[32];
+    __shared__ unsigned int woff[32];
+    __shared__ unsigned int chunk;
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = (int)(blockDim.x >> 5);
+    int written = 0;
+
+    for (int start = 0; start < n; start += (int)blockDim.x) {
+        const int i = start + tid;
+        const bool hit = (i < n) && ((int)ids[i] == ex);
+        const unsigned int mask = __ballot_sync(0xffffffffu, hit);
+        const int rank = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) wcnt[warp] = __popc(mask);
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int s = 0u;
+            for (int w = 0; w < nwarp; ++w) {
+                woff[w] = s;
+                s += wcnt[w];
+            }
+            chunk = s;
+        }
+        __syncthreads();
+        if (hit) {
+            const int pos = base + written + (int)woff[warp] + rank;
+            out[pos] = (float)(i / k);   // token 下标
+            out[n + pos] = weights[i];   // 路由权重
+            out[2 * n + i] = (float)pos; // 反查表（entry → 铺平位置）
+            inv[pos] = (unsigned)i;      // 正查表（铺平位置 → entry）
+        }
+        __syncthreads();
+        written += (int)chunk;
+    }
+    // 覆盖性自检留在调用方：`off[E] == n` 且每个 `pos_of_slot` 都在
+    // `[off[expert], off[expert+1])` 内（见 `moe_dispatch_*` 门）。
+}
+
+// ── ③ 按 token 收回（固定 slot 序，无 atomic）────────────────────────────
+// 两个入口：f32（参考/CPU 锚）与 f16（生产：expert GEMM 的输出 dtype）。
+// 累加恒在 f32，只换读写宽度 —— 前者给对拍用，后者给模型链路用。
+extern "C" __global__ void owl_moe_combine_f32(
+    const float* __restrict__ ye,    // [n, H] expert 输出（dispatch 序）
+    const float* __restrict__ disp,  // [3n]
+    float* __restrict__ y,           // [T, H]
+    const int t, const int k, const int h) {
+    const int n = t * k;
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    const int tid = (int)threadIdx.x;
+    for (int c = (int)(blockIdx.y * blockDim.x) + tid; c < h; c += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const int pos = (int)disp[2 * n + row * k + j];
+            const float w = disp[n + pos];
+            acc += w * ye[(size_t)pos * h + c];
+        }
+        y[(size_t)row * h + c] = acc;
+    }
+}
+
+extern "C" __global__ void owl_moe_combine_f16(
+    const __half* __restrict__ ye,   // [n, H] expert 输出（dispatch 序）
+    const float* __restrict__ disp,  // [3n]
+    __half* __restrict__ y,          // [T, H]
+    const int t, const int k, const int h) {
+    const int n = t * k;
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    const int tid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    // **8 值/线程（uint4）**（2026-12-09）：旧写法每元素 8 次 strided f16 标量读，
+    // 本核在 prefill 只有 ~305 GB/s（同形状手写带宽核可到 700+）。逐元素累加序
+    // 不变（j 外层、c 内层）⇒ **逐位一致**。
+    const int stride = nthreads * 8;
+    const int col0 = (int)blockIdx.y * stride;
+    const int nvec = h & ~7;
+    for (int c = col0 + tid * 8; c < nvec; c += stride) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < k; ++j) {
+            const int pos = (int)disp[2 * n + row * k + j];
+            const float w = disp[n + pos];
+            const uint4 v = *reinterpret_cast<const uint4*>(ye + (size_t)pos * h + c);
+            const __half* hv = reinterpret_cast<const __half*>(&v);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                acc[e] += w * __half2float(hv[e]);
+            }
+        }
+        uint4 ov;
+        __half* ho = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) ho[e] = __float2half(acc[e]);
+        *reinterpret_cast<uint4*>(y + (size_t)row * h + c) = ov;
+    }
+    // 尾部（h 非 8 的倍数）：保持标量路径
+    for (int c = nvec + col0 + tid; c < h; c += stride) {
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const int pos = (int)disp[2 * n + row * k + j];
+            const float w = disp[n + pos];
+            acc += w * __half2float(ye[(size_t)pos * h + c]);
+        }
+        y[(size_t)row * h + c] = __float2half(acc);
+    }
+}

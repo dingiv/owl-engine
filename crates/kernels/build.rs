@@ -239,17 +239,64 @@ fn symbols_of(text: &str) -> Vec<String> {
         .join("\n")
         .replace("\\\n", " ");
     let mut out: Vec<String> = Vec::new();
-    // 1) 字面核:`__global__ void NAME(`
+    // 1) 字面核:`__global__ [属性宏…] void [属性宏…] NAME(`
+    //
+    // 属性宏（`__launch_bounds__(N)` 等）可以出现在 `void` 之前或之后
+    // （2026-12-08 两条真实写法都撞到过：`__global__ void __launch_bounds__(128) name(` 与
+    // `__global__ __launch_bounds__(256) void name(`）⇒ 只认 `__global__ … void … name(`
+    // 这条结构，中间的 `__ident` / `__ident(...)` 全部按括号配平跳过。
+    fn skip_attrs<'a>(mut t: &'a str) -> &'a str {
+        loop {
+            let u = t.trim_start();
+            let id: &str = {
+                let n = u
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .count();
+                &u[..n]
+            };
+            if !id.starts_with("__") {
+                return u;
+            }
+            let after = &u[id.len()..];
+            let a = after.trim_start();
+            if !a.starts_with('(') {
+                t = after;
+                continue;
+            }
+            // 括号配平吃掉属性实参
+            let mut depth = 0usize;
+            let mut end = a.len();
+            for (i, c) in a.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            t = &a[end..];
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
     let mut rest = clean.as_str();
-    while let Some(p) = rest.find("__global__ void ") {
-        rest = &rest[p + "__global__ void ".len()..];
-        let name: String = rest
+    while let Some(p) = rest.find("__global__") {
+        rest = &rest[p + "__global__".len()..];
+        let t = skip_attrs(rest);
+        let Some(t) = t.strip_prefix("void") else { continue };
+        let t = skip_attrs(t);
+        let name: String = t
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
         // 全大写 = 宏形参(宏体里 `void NAME(...)` 形态),不是核名 —— 真核名含小写
         if !name.is_empty()
-            && rest[name.len()..].trim_start().starts_with('(')
+            && t[name.len()..].trim_start().starts_with('(')
             && name.chars().any(|c| c.is_ascii_lowercase())
         {
             out.push(name);
@@ -1166,6 +1213,9 @@ fn build_ops_table(out_dir: &std::path::Path) {
         "xqa",
         "vis",
         "nvfp4",
+        "ple",
+        "qsa",
+        "spec",
     ];
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ops_dir = root.join("src").join("ops");

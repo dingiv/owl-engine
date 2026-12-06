@@ -960,6 +960,244 @@ fn embed_i8_parity_gate() {
 }
 
 // ============================================================================
+// §6.5 Qwen4 逐元素核 / F32 GEMV 单算子台（2026-12-06）
+// ============================================================================
+
+fn bench_f16_binary(res: &mut TestRes, entry: &'static str, src: &'static str, n: usize) {
+    let a = res.blk(n * 2, "bench.add.a");
+    let b = res.blk(n * 2, "bench.add.b");
+    let o = res.blk(n * 2, "bench.add.o");
+    let ones = vec![0x3cu8; n * 2]; // f16 little-endian 0x3c00 = 1.0
+    res.up(a, &ones);
+    res.up(b, &ones);
+    let mut exec = Exec::new();
+    let f = exec
+        .load_aot(res, src, entry, OpId(owl_kernels::spec::NATIVE))
+        .expect("资产");
+    let grid = ((n as u32).div_ceil(256 * 8), 1, 1);
+    let vals = [
+        LaunchVal::Ptr(res.ptr(a)),
+        LaunchVal::Ptr(res.ptr(b)),
+        LaunchVal::Ptr(res.ptr(o)),
+        LaunchVal::U64(n as u64),
+    ];
+    let us = time_us(
+        res,
+        &mut exec,
+        &f,
+        entry,
+        grid,
+        (256, 1, 1),
+        0,
+        &vals,
+        20,
+        32,
+    );
+    let gbs = (n * 2 * 3) as f64 / (us * 1e3);
+    println!("  {entry:<28} n={n:<6} grid={grid:?} {us:8.2} µs  {gbs:7.1} GB/s");
+}
+
+fn bench_f16_unary(
+    res: &mut TestRes,
+    entry: &'static str,
+    src: &'static str,
+    n: usize,
+    scale: Option<f32>,
+) {
+    let x = res.blk(n * 2, "bench.un.x");
+    let o = res.blk(n * 2, "bench.un.o");
+    let ones = vec![0x3cu8; n * 2];
+    res.up(x, &ones);
+    let mut exec = Exec::new();
+    let f = exec
+        .load_aot(res, src, entry, OpId(owl_kernels::spec::NATIVE))
+        .expect("资产");
+    let grid = ((n as u32).div_ceil(256 * 8), 1, 1);
+    let vals = if let Some(s) = scale {
+        vec![
+            LaunchVal::Ptr(res.ptr(x)),
+            LaunchVal::I32(n as i32),
+            LaunchVal::F32(s),
+            LaunchVal::Ptr(res.ptr(o)),
+        ]
+    } else {
+        vec![
+            LaunchVal::Ptr(res.ptr(x)),
+            LaunchVal::Ptr(res.ptr(o)),
+            LaunchVal::U64(n as u64),
+        ]
+    };
+    let us = time_us(
+        res,
+        &mut exec,
+        &f,
+        entry,
+        grid,
+        (256, 1, 1),
+        0,
+        &vals,
+        20,
+        32,
+    );
+    let gbs = (n * 2 * 2) as f64 / (us * 1e3);
+    println!("  {entry:<28} n={n:<6} grid={grid:?} {us:8.2} µs  {gbs:7.1} GB/s");
+}
+
+fn bench_head_gate(res: &mut TestRes, n: usize, hd: usize) {
+    let g = res.blk(n / hd * 2, "bench.hg.g");
+    let o = res.blk(n * 2, "bench.hg.o");
+    res.up(g, &vec![0x3cu8; n / hd * 2]);
+    let mut exec = Exec::new();
+    let src = <owl_kernels::ops::elems::HeadGateExpandF16 as owl_kernels::spec::KernelSpec>::SRC;
+    let f = exec
+        .load_aot(
+            res,
+            src,
+            "owl_head_gate_expand_f16",
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("资产");
+    let grid = ((n as u32).div_ceil(256 * 8), 1, 1);
+    let vals = [
+        LaunchVal::Ptr(res.ptr(g)),
+        LaunchVal::U64(n as u64),
+        LaunchVal::U64(hd as u64),
+        LaunchVal::Ptr(res.ptr(o)),
+    ];
+    let us = time_us(
+        res,
+        &mut exec,
+        &f,
+        "owl_head_gate_expand_f16",
+        grid,
+        (256, 1, 1),
+        0,
+        &vals,
+        20,
+        32,
+    );
+    println!(
+        "  owl_head_gate_expand_f16     n={n:<6} hd={hd:<4} {us:8.2} µs  {:.1} GB/s",
+        (n * 2 + n / hd * 2) as f64 / (us * 1e3)
+    );
+}
+
+fn bench_narrow(res: &mut TestRes, outer: usize, src_dim: usize, start: usize, out_dim: usize) {
+    let src = res.blk(outer * src_dim * 2, "bench.narrow.src");
+    let o = res.blk(outer * out_dim * 2, "bench.narrow.o");
+    res.up(src, &vec![0x3cu8; outer * src_dim * 2]);
+    let mut exec = Exec::new();
+    let src_code =
+        <owl_kernels::ops::elems::NarrowStridedF16 as owl_kernels::spec::KernelSpec>::SRC;
+    let f = exec
+        .load_aot(
+            res,
+            src_code,
+            "owl_narrow_strided_f16",
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("资产");
+    let total = outer * out_dim;
+    let grid = ((total as u32).div_ceil(256 * 8), 1, 1);
+    let vals = [
+        LaunchVal::Ptr(res.ptr(src)),
+        LaunchVal::U64(outer as u64),
+        LaunchVal::U64(src_dim as u64),
+        LaunchVal::U64(start as u64),
+        LaunchVal::U64(out_dim as u64),
+        LaunchVal::Ptr(res.ptr(o)),
+    ];
+    let us = time_us(
+        res,
+        &mut exec,
+        &f,
+        "owl_narrow_strided_f16",
+        grid,
+        (256, 1, 1),
+        0,
+        &vals,
+        20,
+        32,
+    );
+    println!(
+        "  owl_narrow_strided_f16       out={total:<7} src_dim={src_dim:<5} {us:8.2} µs  {:.1} GB/s",
+        (total * 2 * 2) as f64 / (us * 1e3)
+    );
+}
+
+fn bench_matmul_nt_f32(res: &mut TestRes, n: usize, k: usize) {
+    let a = res.blk(k * 4, "bench.mm.a");
+    let b = res.blk(n * k * 4, "bench.mm.b");
+    let o = res.blk(n * 4, "bench.mm.o");
+    res.up(a, &vec![0u8; k * 4]);
+    res.up(b, &vec![0u8; n * k * 4]);
+    let mut exec = Exec::new();
+    let src = <owl_kernels::ops::elems::MatmulNtF32 as owl_kernels::spec::KernelSpec>::SRC;
+    let f = exec
+        .load_aot(
+            res,
+            src,
+            "owl_matmul_nt_f32",
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("资产");
+    let grid = ((n as u32).div_ceil(8), 1, 1);
+    let vals = [
+        LaunchVal::Ptr(res.ptr(a)),
+        LaunchVal::Ptr(res.ptr(b)),
+        LaunchVal::Ptr(res.ptr(o)),
+        LaunchVal::I32(1),
+        LaunchVal::I32(k as i32),
+        LaunchVal::I32(n as i32),
+    ];
+    let us = time_us(
+        res,
+        &mut exec,
+        &f,
+        "owl_matmul_nt_f32",
+        grid,
+        (256, 1, 1),
+        0,
+        &vals,
+        20,
+        32,
+    );
+    println!(
+        "  owl_matmul_nt_f32 m=1        n={n:<5} k={k:<5} {us:8.2} µs  {:.1} GB/s",
+        ((n * k + k + n) * 4) as f64 / (us * 1e3)
+    );
+}
+
+#[test]
+fn qwen4_vec_elems_bench() {
+    let Some(mut res) = TestRes::new() else {
+        owl_shared::testkit::report::skip("需 OWL_TEST_DEVICE=<CUDA ordinal>");
+        return;
+    };
+    println!(
+        "\n[vec-elems] CUDA ordinal = {}（20×32 发，µs/发；GB/s=逻辑读写字节/时延）",
+        res.ctx.ordinal()
+    );
+    for n in [2048usize, 8192] {
+        bench_f16_binary(&mut res, "owl_add_f16", "cu/elems/add.cu", n);
+        bench_f16_binary(&mut res, "owl_mul_f16", "cu/elems/mul.cu", n);
+        bench_f16_unary(&mut res, "owl_sigmoid_f16", "cu/elems/sigmoid.cu", n, None);
+        bench_f16_unary(&mut res, "owl_silu_f16", "cu/elems/silu.cu", n, None);
+        bench_f16_unary(
+            &mut res,
+            "owl_scale_f16",
+            "cu/elems/scale.cu",
+            n,
+            Some(0.25),
+        );
+        bench_head_gate(&mut res, n, 128);
+        bench_narrow(&mut res, 8, n * 4, n, n);
+    }
+    bench_matmul_nt_f32(&mut res, 256, 2048);
+    bench_matmul_nt_f32(&mut res, 1, 2048);
+}
+
+// ============================================================================
 // §7 台子
 // ============================================================================
 

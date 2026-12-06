@@ -5,12 +5,22 @@
 
 use crate::contract::{Bytes, Dtype, LaunchMsg, OpError, OpId};
 
-use crate::client::cublas::{parse_gemm, parse_gemm_dst, GEMM_BF16, GEMM_F16, GEMM_F16_DST};
-use crate::family::cublas::OwlCublas;
+use crate::client::cublas::{
+    parse_gemm, parse_gemm_bias, parse_gemm_dst, GEMM_BF16, GEMM_F16, GEMM_F16_BIAS,
+    GEMM_F16_DST, GEMM_F16_GELU_BIAS,
+};
+use crate::family::cublas::{CublasLt, OwlCublas};
 use crate::registry::{FamilyGuard, KernelFamily};
 
 pub struct CublasRuntime {
     blas: Option<OwlCublas>,
+    /// **cuBLASLt**（bias epilogue；2026-12-07）：句柄 + 形状计划缓存。
+    /// 与 `blas` 同源 COMPUTE 流。
+    lt: Option<CublasLt>,
+    /// Lt 专用工作区（32 MiB）：大 shape（3520 patch）下 4 MiB 会砍掉好 algo；
+    /// 与 cublas 的 4 MiB 私有槽分开（两者生命周期都 ≥ 句柄）。
+    #[allow(dead_code)]
+    lt_ws: Option<crate::device::ScratchBuf>,
     /// **私有工作区**（C1 刀1.5）：必须由 runtime **持有**到句柄销毁；
     /// 旧实现分配后丢弃 = 悬垂指针（k-probe 失败的真因候选）。
     /// 4 MiB 取代 cuBLAS 内部默认工作区（实测首 gemm 后 ~0.8 GiB 未入账）。
@@ -56,8 +66,22 @@ impl KernelFamily for CublasRuntime {
                 op: GEMM_F16.into(),
                 detail: format!("cublas set ws: {e}"),
             })?;
+        // cuBLASLt 句柄（bias epilogue 臂）：与 cublas 同一条 COMPUTE 流。
+        let lt_raw = stream.cu_stream() as usize as u64;
+        let lt = CublasLt::new(lt_raw).map_err(|e| OpError::Asset {
+            op: GEMM_F16_BIAS.into(),
+            detail: format!("cublasLt handle: {e}"),
+        })?;
+        let lt_ws = res
+            .alloc(32 << 20, "cublaslt.ws")
+            .map_err(|e| OpError::Asset {
+                op: GEMM_F16_BIAS.into(),
+                detail: format!("cublasLt ws: {e}"),
+            })?;
         Ok(FamilyGuard::boxed(CublasRuntime {
             blas: Some(blas),
+            lt: Some(lt),
+            lt_ws: Some(lt_ws),
             ws: Some(ws),
         }))
     }
@@ -68,6 +92,45 @@ impl KernelFamily for CublasRuntime {
         res: &mut dyn crate::device::DeviceRes,
         _exec: &mut crate::device::Exec,
     ) -> Result<Bytes, OpError> {
+        // **bias epilogue**（cuBLASLt；2026-12-07）：4 指针 + 4 sz
+        if msg.kernel.name == GEMM_F16_BIAS || msg.kernel.name == GEMM_F16_GELU_BIAS {
+            let call = parse_gemm_bias(msg)?;
+            let a = res.resolve(call.a.id)? + call.a.byte_offset;
+            let b = res.resolve(call.b.id)? + call.b.byte_offset;
+            let bias = res.resolve(call.bias.id)? + call.bias.byte_offset;
+            let out = res.resolve(call.out.id)? + call.out.byte_offset;
+            let (ws_ptr, ws_bytes) = match self.lt_ws.as_ref() {
+                Some(w) => (w.ptr, w.bytes),
+                None => (0, 0),
+            };
+            let lt = self.lt.as_mut().ok_or_else(|| OpError::Asset {
+                op: GEMM_F16_BIAS.into(),
+                detail: "cublasLt 句柄未装配".into(),
+            })?;
+            res.note_device("fam_ffi_launch", &msg.kernel.name, 0, &[a, b, bias, out]);
+            lt.gemm_f16_bias(
+                a,
+                b,
+                bias,
+                out,
+                call.m,
+                call.k,
+                call.n,
+                call.nt,
+                msg.kernel.name == GEMM_F16_GELU_BIAS,
+                ws_ptr,
+                ws_bytes,
+            )
+            .map_err(|e| OpError::Launch {
+                op: msg.kernel.name.clone(),
+                stage: crate::contract::Stage::Compute,
+                detail: format!(
+                    "m={} k={} n={} nt={}: {e}",
+                    call.m, call.k, call.n, call.nt
+                ),
+            })?;
+            return Ok(Bytes::new(call.out.id, msg.out_elems, Dtype::F16, 2));
+        }
         // 变体(f16/bf16/**写列窗**)按【核名】路由;线内 nt sz = cublas 转置标志
         if msg.kernel.name == GEMM_F16_DST {
             let call = parse_gemm_dst(msg)?;

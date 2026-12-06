@@ -108,6 +108,71 @@ impl KernelSpec for ConvFwdF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_gdn_conv_l2_f16` —— q/k 的 causal conv + silu + L2 norm 单发
+/// (一 warp 一 (token,k-head);归约序与 owl_gdn_l2norm_f16 同)。
+pub struct ConvL2F16;
+
+#[kernel_tags("dom.gdn", "role.attn", "phase.decode")]
+impl KernelSpec for ConvL2F16 {
+    const ENTRY: &'static str = "owl_gdn_conv_l2_f16";
+    const SRC: &'static str = "cu/gdn/gdn_conv_l2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_inout("state", Dtype::F32, 0),
+        Param::t_inout("state_out", Dtype::F32, 0),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cu_seqlens", Dtype::F32, 0),
+        Param::i32("batch"),
+        Param::i32("tokens"),
+        Param::i32("nk"),
+        Param::i32("kd"),
+        Param::f32("eps"),
+        Param::i32("silu"),
+        Param::t_out("out", Dtype::F16, 3),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// `owl_gdn_conv_replay3_f16` —— fold replay 的 q/k/v 三段 conv 单发
+/// (输出仅 q 段;k/v 段只更新 state,fold 输出丢弃)。
+pub struct ConvReplay3F16;
+
+#[kernel_tags("dom.gdn", "role.attn", "phase.decode")]
+impl KernelSpec for ConvReplay3F16 {
+    const ENTRY: &'static str = "owl_gdn_conv_replay3_f16";
+    const SRC: &'static str = "cu/gdn/gdn_conv_replay3.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x_q", Dtype::F16, 2),
+        Param::t_in("x_k", Dtype::F16, 2),
+        Param::t_in("x_v", Dtype::F16, 2),
+        Param::t_in("w_q", Dtype::F16, 2),
+        Param::t_in("w_k", Dtype::F16, 2),
+        Param::t_in("w_v", Dtype::F16, 2),
+        Param::t_inout("st_q", Dtype::F32, 0),
+        Param::t_inout("st_k", Dtype::F32, 0),
+        Param::t_inout("st_v", Dtype::F32, 0),
+        Param::t_inout("st_q_out", Dtype::F32, 0),
+        Param::t_inout("st_k_out", Dtype::F32, 0),
+        Param::t_inout("st_v_out", Dtype::F32, 0),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cu_seqlens", Dtype::F32, 0),
+        Param::i32("batch"),
+        Param::i32("dq"),
+        Param::i32("dk"),
+        Param::i32("dv"),
+        Param::i32("silu"),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 /// `owl_gdn_conv_upd_dual_f16` —— q/k 双段 conv 单发(输出单块 [batch, dq+dk])
 pub struct ConvUpdDualF16;
 
@@ -219,6 +284,8 @@ pub static L2NORM_F16: KernelMeta = meta_of::<L2NormF16>();
 pub static NORM_ACT_F16: KernelMeta = meta_of::<NormActF16>();
 pub static CONV_FWD_F16: KernelMeta = meta_of::<ConvFwdF16>();
 pub static CONV_UPD_DUAL_F16: KernelMeta = meta_of::<ConvUpdDualF16>();
+pub static CONV_REPLAY3_F16: KernelMeta = meta_of::<ConvReplay3F16>();
+pub static CONV_L2_F16: KernelMeta = meta_of::<ConvL2F16>();
 pub static RECURRENCE_VARLEN_GQA_F16: KernelMeta = meta_of::<RecurrenceVarlenGqaF16>();
 pub static DECODE_STEP_V2_F16: KernelMeta = meta_of::<DecodeStepV2F16>();
 

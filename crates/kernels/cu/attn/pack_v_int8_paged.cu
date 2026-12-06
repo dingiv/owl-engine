@@ -61,7 +61,9 @@ extern "C" __global__ void owl_v_pack_int8_prefill(
     int D,
     int page,
     __half* __restrict__ vscale,        // [nb, page, Hkv]
-    int8_t* __restrict__ v8) {          // [nb, page, Hkv, D]
+    int8_t* __restrict__ vp,            // [nb, page, Hkv, D]（池写目标）
+    __half* __restrict__ out) {         // 哑输出(槽序契约 4:输出块固定末参)
+  (void)out;
   const int lp = blockIdx.x;
   const int h = blockIdx.y;
   const int t0 = lp * page;
@@ -100,7 +102,7 @@ extern "C" __global__ void owl_v_pack_int8_prefill(
       q[j] = quant_v_i8(x[j], inv);
     }
     // slot = phys*page + key ⇒ [key, Hkv, D] 的 token 行。
-    int8_t* dst = v8 + ((long long)slot * Hkv + h) * D + lane * 8;
+    int8_t* dst = vp + ((long long)slot * Hkv + h) * D + lane * 8;
     *reinterpret_cast<uint2*>(dst) = pack_i8x8(q);
   }
 }

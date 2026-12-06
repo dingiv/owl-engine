@@ -27,11 +27,35 @@ __device__ __forceinline__ float owl_silu_f(float x) { return x / (1.0f + expf(-
 __device__ __forceinline__ float owl_sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // ---- sigmoid:σ(x)(逐元素一元)----
-#define OWL_SIGMOID_KERNEL(NAME, T, PARAMS) \
+//
+// **2026-12-06 向量化**：VEC 元素/线程；逐元素仍走同一个 `owl_sigmoid_f`
+// （expf + 除法），逐位同式。未对齐/尾部退回标量 grid-stride。
+#define OWL_SIGMOID_KERNEL(NAME, T, VEC, PARAMS) \
 extern "C" __global__ void NAME PARAMS { \
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x; \
-    if (i < n) { out[i] = owl_from_float<T>(owl_sigmoid_f(owl_to_float(x[i]))); } \
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x; \
+    const size_t nth = (size_t)gridDim.x * blockDim.x; \
+    const bool aligned = ((((unsigned long long)x | (unsigned long long)out) & 15ull) == 0ull); \
+    const size_t nvec = aligned ? (n / VEC) * VEC : 0; \
+    for (size_t i = tid * VEC; i < nvec; i += nth * VEC) { \
+        const uint4 vx = *reinterpret_cast<const uint4*>(x + i); \
+        const T *hx = reinterpret_cast<const T*>(&vx); \
+        uint4 vo; \
+        T *ho = reinterpret_cast<T*>(&vo); \
+        _Pragma("unroll") \
+        for (int e = 0; e < VEC; ++e) { \
+            ho[e] = owl_from_float<T>(owl_sigmoid_f(owl_to_float<T>(hx[e]))); \
+        } \
+        *reinterpret_cast<uint4*>(out + i) = vo; \
+    } \
+    if (aligned) { \
+        const size_t i = nvec + tid; \
+        if (i < n) { out[i] = owl_from_float<T>(owl_sigmoid_f(owl_to_float<T>(x[i]))); } \
+    } else { \
+        for (size_t i = tid; i < n; i += nth) { \
+            out[i] = owl_from_float<T>(owl_sigmoid_f(owl_to_float<T>(x[i]))); \
+        } \
+    } \
 }
 
-OWL_SIGMOID_KERNEL(owl_sigmoid_f32, float, (const float* x, float* out, const size_t n))
-OWL_SIGMOID_KERNEL(owl_sigmoid_f16, __half, (const __half* x, __half* out, const size_t n))
+OWL_SIGMOID_KERNEL(owl_sigmoid_f32, float, 4, (const float* x, float* out, const size_t n))
+OWL_SIGMOID_KERNEL(owl_sigmoid_f16, __half, 8, (const __half* x, __half* out, const size_t n))

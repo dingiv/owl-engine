@@ -1,0 +1,189 @@
+// ============================================================================
+// owl 语义算子族 —— **MoE Router（softmax → stable top-k → renormalize）**
+//
+// Qwen4（以及多数 MoE）的 gate 语义：
+//
+//   logits = x · gateᵀ            （f32 累加，权重 BF16 → 装载期铸 f32）
+//   probs  = softmax(logits)      （对全部 E 个 expert）
+//   ids    = stable top-k(probs)  （值降序；同值取**小索引**）
+//   w      = probs[ids] / Σ probs[ids]   （norm_topk_prob=1）
+//            probs[ids]                  （norm_topk_prob=0）
+//
+// 本核只吃 **logits**（GEMM 由 `owl_matmul_nt_f32` 等负责）：一行 token 一个
+// block，E 个 expert 全在 shared 里，全程 f32。
+//
+// ## 稳定性（与 torch.topk 的对拍口径）
+// 选择键 = `(float_bits(val) << 32) | ~idx` 的 u64 最大值：
+//   - exp 后概率非负 ⇒ 其 IEEE 位模式按无符号比较与数值序一致；
+//   - 同值时 `~idx` 更大者 = **索引更小**者胜。
+// 块内归约是固定树的 warp shuffle + shared，**确定性**（同输入同输出）。
+// 已选中的槽用 `chosen[]` 掩码跳过（**不能**用 -inf 掩码：负数的位模式按
+// 无符号比较反而最大，会把已选项再选一次）。
+//
+// ## 输出布局（单缓冲，免两输出记账）
+//   `out [2, T*K] f32`：**平面布局** —— `[0, T*K)` = 槽位权重（按 t*K+j），
+//   `[T*K, 2*T*K)` = expert 下标（整数 f32；`E < 2^24` 时精确）。
+//   为什么不是 `[T, 2K]` 行内交错：下游 `offsets`/`dispatch`/gather 都要
+//   **连续**的 ids / weights 数组；平面布局让它们直接切片（零拷贝），
+//   交错布局则要额外一趟 compact 核。
+//
+// 约束：`E <= 1024`（shared 上限）、`1 <= K <= 32`、`T >= 1`、block = 256。
+// ============================================================================
+
+#include <cstdint>
+
+#define OWL_ROUTER_MAX_E 1024
+#define OWL_ROUTER_MAX_K 32
+#define OWL_ROUTER_BLOCK 256
+
+__device__ __forceinline__ unsigned long long owl_router_key(float v, int idx) {
+    const unsigned int bits = __float_as_uint(v);
+    return ((unsigned long long)bits << 32) | (unsigned int)(~idx);
+}
+
+__device__ __forceinline__ void owl_router_unkey(
+    unsigned long long k, float* v, int* idx) {
+    *v = __uint_as_float((unsigned int)(k >> 32));
+    *idx = ~(int)(unsigned int)k;
+}
+
+// 块内 u64 最大值归约（固定树 ⇒ 确定性）。`hi/lo` 由调用方给 shared。
+__device__ __forceinline__ unsigned long long owl_router_block_max(
+    unsigned long long key, int tid, int nthreads, unsigned int* lo, unsigned int* hi) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o = __shfl_down_sync(0xffffffffu, key, off);
+        if (o > key) key = o;
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = nthreads >> 5;
+    if (lane == 0) {
+        lo[warp] = (unsigned int)key;
+        hi[warp] = (unsigned int)(key >> 32);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long k2 = 0ull;
+        if (lane < nwarp) k2 = ((unsigned long long)hi[lane] << 32) | lo[lane];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned long long o = __shfl_down_sync(0xffffffffu, k2, off);
+            if (o > k2) k2 = o;
+        }
+        if (lane == 0) {
+            lo[0] = (unsigned int)k2;
+            hi[0] = (unsigned int)(k2 >> 32);
+        }
+    }
+    __syncthreads();
+    const unsigned long long best = ((unsigned long long)hi[0] << 32) | lo[0];
+    __syncthreads();  // 下一轮复用 lo/hi 前先收齐
+    return best;
+}
+
+extern "C" __global__ void owl_moe_router_f32(
+    const float* __restrict__ logits,  // [T, E]
+    float* __restrict__ out,           // [T, 2K]
+    const int t, const int e, const int k, const int norm_topk) {
+    __shared__ float p[OWL_ROUTER_MAX_E];
+    __shared__ unsigned char chosen[OWL_ROUTER_MAX_E];
+    __shared__ float red[OWL_ROUTER_BLOCK / 32];
+    __shared__ unsigned int lo[32];
+    __shared__ unsigned int hi[32];
+    __shared__ float sel_val[OWL_ROUTER_MAX_K];
+    __shared__ int sel_idx[OWL_ROUTER_MAX_K];
+    __shared__ float sel_sum;
+
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = (int)(blockDim.x >> 5);
+    const float* lg = logits + (size_t)row * e;
+    // 平面布局：权重区 [T*K)、下标区 [T*K, 2T*K)
+    float* ow = out + (size_t)row * k;
+    float* oi = out + (size_t)t * k + (size_t)row * k;
+
+    for (int i = tid; i < e; i += (int)blockDim.x) chosen[i] = 0;
+
+    // ① max(logits)（块归约，f32）
+    float m = -INFINITY;
+    for (int i = tid; i < e; i += (int)blockDim.x) m = fmaxf(m, lg[i]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarp) ? red[lane] : -INFINITY;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float row_max = red[0];
+
+    // ② p = exp(logit - max)；同一份 p 既用于选择也用于权重
+    float tot = 0.0f;
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        const float v = expf(lg[i] - row_max);
+        p[i] = v;
+        tot += v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+    if (lane == 0) red[warp] = tot;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarp) ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float p_total = red[0];
+
+    // ③ 逐名次选 top-k（每轮块内取最大；选中槽用 chosen 掩码）
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = 0ull;
+        for (int i = tid; i < e; i += (int)blockDim.x) {
+            if (chosen[i]) continue;
+            const unsigned long long kk = owl_router_key(p[i], i);
+            if (kk > best) best = kk;
+        }
+        best = owl_router_block_max(best, tid, (int)blockDim.x, lo, hi);
+        float bv;
+        int bi;
+        owl_router_unkey(best, &bv, &bi);
+        if (tid == 0) {
+            if (bi < 0 || bi >= e) {  // 没有候选（E < K 的病态配置）⇒ 空槽
+                bv = 0.0f;
+                bi = 0;
+            } else {
+                chosen[bi] = 1;
+            }
+            sel_val[j] = bv;
+            sel_idx[j] = bi;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float s = 0.0f;
+        if (norm_topk) {
+            for (int q = 0; q < k; ++q) s += sel_val[q];
+        } else {
+            s = p_total;
+        }
+        sel_sum = s;
+        if (!(sel_sum > 0.0f)) sel_sum = 1.0f;  // 全零概率 ⇒ 权重 0（不写 NaN）
+    }
+    __syncthreads();
+
+    // ④ 落盘：权重 + 下标（整数 f32），两段连续
+    for (int j = tid; j < k; j += (int)blockDim.x) {
+        ow[j] = sel_val[j] / sel_sum;
+        oi[j] = (float)sel_idx[j];
+    }
+}

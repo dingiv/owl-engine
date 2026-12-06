@@ -507,7 +507,9 @@ mod tests {
         let call = sample(64);
         let msg = call.to_launch(dummy(99, 64 * 48 * 128));
         assert_eq!(msg.kernel.name, GDN_CHUNKED);
-        // 8 块(q/k/v/beta/gate/state/**tables**/out)+ 7 标量(P-6b)
+        // 8 块(q/k/v/beta/gate/state/**tables**/out)+ **8 标量**(P-6b 七件 +
+        // 7e1ed2b3 的中间量精度 `gdn_precision`—— 该 commit 只改了 client 与
+        // PARAMS,漏了这两处断言 ⇒ 2026-12-07 补齐)
         let mut blocks = 0;
         let mut scalars: Vec<u64> = Vec::new();
         for a in &msg.args {
@@ -520,8 +522,8 @@ mod tests {
         assert_eq!(blocks, 8);
         assert_eq!(
             scalars,
-            vec![64, 0, 48, 16, 128, shape(64).scale_bits(), 1],
-            "标量序/位型漂移(末位 = nt;t=64 ⇒ nt=1)"
+            vec![64, 0, 48, 16, 128, shape(64).scale_bits(), 1, 0],
+            "标量序/位型漂移(次末 = nt,t=64 ⇒ 1;末 = gdn_precision,0=bf16)"
         );
     }
 

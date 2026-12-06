@@ -83,9 +83,63 @@ impl KernelSpec for CublasGemmF16Dst {
     const DETERMINISM: Determinism = Determinism::NonDeterministic;
 }
 
+/// `cublas_gemm_f16_bias` —— **bias 进 epilogue** 的 f16 GEMM（2026-12-07）。
+///
+/// `out[m,n] = a·b + bias[m]`（bias 沿 n 广播 = row-major 视图的每列偏置）。
+/// 视觉塔的 111 发 `bias_add` 收进 GEMM 的 cuBLASLt epilogue（省一把发射 +
+/// 一波带宽：bias_add 在 3520 patch 上是纯带宽核 ~7 ms）。
+pub struct CublasGemmF16Bias;
+
+#[kernel_tags("dom.cublas", "role.gemm")]
+impl KernelSpec for CublasGemmF16Bias {
+    const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::cublas::GEMM_F16);
+    const ENTRY: &'static str = crate::family::cublas::GEMM_F16_BIAS;
+    const SRC: &'static str = "";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a", Dtype::F16, 2),
+        Param::t_in("b", Dtype::F16, 2),
+        // per-output-column 偏置（row-major 视图下的 [n_out]）
+        Param::t_in("bias", Dtype::F16, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::sz("m"),
+        Param::sz("k"),
+        Param::sz("n"),
+        Param::sz("nt"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::NonDeterministic;
+}
+
 pub static GEMM_F16: KernelMeta = meta_of::<CublasGemmF16>();
 pub static GEMM_F16_DST: KernelMeta = meta_of::<CublasGemmF16Dst>();
 pub static GEMM_BF16: KernelMeta = meta_of::<CublasGemmBf16>();
+pub static GEMM_F16_BIAS: KernelMeta = meta_of::<CublasGemmF16Bias>();
+
+/// `cublas_gemm_f16_gelu_bias` —— bias + **GELU(erf)** epilogue（槽序同 bias 臂）。
+pub struct CublasGemmF16GeluBias;
+
+#[kernel_tags("dom.cublas", "role.gemm")]
+impl KernelSpec for CublasGemmF16GeluBias {
+    const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::cublas::GEMM_F16);
+    const ENTRY: &'static str = crate::family::cublas::GEMM_F16_GELU_BIAS;
+    const SRC: &'static str = "";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a", Dtype::F16, 2),
+        Param::t_in("b", Dtype::F16, 2),
+        Param::t_in("bias", Dtype::F16, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::sz("m"),
+        Param::sz("k"),
+        Param::sz("n"),
+        Param::sz("nt"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::NonDeterministic;
+}
+
+pub static GEMM_F16_GELU_BIAS: KernelMeta = meta_of::<CublasGemmF16GeluBias>();
 
 #[cfg(test)]
 mod tests {

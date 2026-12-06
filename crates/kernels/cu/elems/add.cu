@@ -25,12 +25,40 @@ template <> __device__ __forceinline__ float owl_from_float<__half>(float x) { r
 template <> __device__ __forceinline__ float owl_from_float<__nv_bfloat16>(float x) { return __float2bfloat16(x); }
 
 // ---- add:out[i] = a[i] + b[i](残差)----
-#define OWL_ADD_KERNEL(NAME, T, PARAMS) \
+//
+// **2026-12-06 向量化**：grid 由 `lower_kernel` 按 VEC 收窄（每线程 VEC 个
+// 元素），16B 对齐走 `uint4` 主路；逐元素仍是 `float(a)+float(b)` 再回 T，
+// 与旧标量核**逐位同式**。未对齐/尾部退回标量 grid-stride。
+#define OWL_ADD_KERNEL(NAME, T, VEC, PARAMS) \
 extern "C" __global__ void NAME PARAMS { \
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x; \
-    if (i < n) { out[i] = owl_from_float<T>(owl_to_float(a[i]) + owl_to_float(b[i])); } \
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x; \
+    const size_t nth = (size_t)gridDim.x * blockDim.x; \
+    const bool aligned = ((((unsigned long long)a | (unsigned long long)b | \
+                            (unsigned long long)out) & 15ull) == 0ull); \
+    const size_t nvec = aligned ? (n / VEC) * VEC : 0; \
+    for (size_t i = tid * VEC; i < nvec; i += nth * VEC) { \
+        const uint4 va = *reinterpret_cast<const uint4*>(a + i); \
+        const uint4 vb = *reinterpret_cast<const uint4*>(b + i); \
+        const T *ha = reinterpret_cast<const T*>(&va); \
+        const T *hb = reinterpret_cast<const T*>(&vb); \
+        uint4 vo; \
+        T *ho = reinterpret_cast<T*>(&vo); \
+        _Pragma("unroll") \
+        for (int e = 0; e < VEC; ++e) { \
+            ho[e] = owl_from_float<T>(owl_to_float<T>(ha[e]) + owl_to_float<T>(hb[e])); \
+        } \
+        *reinterpret_cast<uint4*>(out + i) = vo; \
+    } \
+    if (aligned) { \
+        const size_t i = nvec + tid; \
+        if (i < n) { out[i] = owl_from_float<T>(owl_to_float<T>(a[i]) + owl_to_float<T>(b[i])); } \
+    } else { \
+        for (size_t i = tid; i < n; i += nth) { \
+            out[i] = owl_from_float<T>(owl_to_float<T>(a[i]) + owl_to_float<T>(b[i])); \
+        } \
+    } \
 }
 
-OWL_ADD_KERNEL(owl_add_f32, float, (const float* a, const float* b, float* out, const size_t n))
-OWL_ADD_KERNEL(owl_add_f16, __half, (const __half* a, const __half* b, __half* out, const size_t n))
-OWL_ADD_KERNEL(owl_add_bf16, __nv_bfloat16, (const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, const size_t n))
+OWL_ADD_KERNEL(owl_add_f32, float, 4, (const float* a, const float* b, float* out, const size_t n))
+OWL_ADD_KERNEL(owl_add_f16, __half, 8, (const __half* a, const __half* b, __half* out, const size_t n))
+OWL_ADD_KERNEL(owl_add_bf16, __nv_bfloat16, 8, (const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, const size_t n))

@@ -57,10 +57,13 @@ __device__ __forceinline__ float gdn16_warp_reduce_sum(float val) {
 #define OWL_GDN16_COLS_PER_WARP 2
 /// 快路:寄存器预取深度(2/3/4 实测 1.087/1.096/1.155 ⇒ 取 2)
 #define OWL_GDN16_PREFETCH 2
+/// 快路支持的最大行/线（= kd/32；kd ∈ {128, 256} ⇒ 4 / 8）
+#define OWL_GDN16_MAX_ROWS 8
 
 // ============================================================================
 // 快路体(2026-10-19;逐位等价于原形)
 // ============================================================================
+template <int ROWS>
 __device__ __forceinline__ void gdn_rec_cols2(
     const __half *__restrict__ q, const __half *__restrict__ k, const __half *__restrict__ v,
     const __half *__restrict__ g, const __half *__restrict__ beta,
@@ -69,7 +72,14 @@ __device__ __forceinline__ void gdn_rec_cols2(
     size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, __half *__restrict__ out) {
     constexpr int C = OWL_GDN16_COLS_PER_WARP;
     constexpr int D = OWL_GDN16_PREFETCH;
-    constexpr int ROWS_PER_LANE = 4;  // kd == 128 且 32 lane ⇒ 4 行/线(快路前提)
+    // **行/线 = kd/32**（2026-12-07 结构性放开）：旧版写死 4（= kd 128），
+    // Qwen4 的 kd=256 因此整条回落"原形体"（1.37 ms/层 ≈ 3× Strata）。
+    //
+    // ⚠️ **必须是模板常量**（不能是运行时 `kd/32`）：`s[ROWS][C]` 是寄存器数组，
+    // 动态下标会让它整体掉进 local memory —— 实测 kd=256 用运行时行数比原形体
+    // 还慢 25%（1560 vs 2106 tok/s）。
+    static_assert(ROWS == 4 || ROWS == 8, "GDN 快路只实例化 kd=128/256");
+    constexpr int rows_per_lane = ROWS;
     const int lane = threadIdx.x;
     const int warp_id = threadIdx.y;
     const int vcol0 = (blockIdx.x * OWL_GDN16_WARPS_PER_BLOCK + warp_id) * C;
@@ -97,19 +107,27 @@ __device__ __forceinline__ void gdn_rec_cols2(
     const float *st = state + ((size_t)slot * nv + (size_t)v_head_idx) * kd * vd + vcol0;
     float *st_out = state_out + ((size_t)slot * nv + (size_t)v_head_idx) * kd * vd + vcol0;
     // 状态分片:lane 持 4 个 k 行 × C 列(**寻址与原形逐字同**:r*32+lane 行)
-    float s[ROWS_PER_LANE][C];
+    float s[ROWS][C];
 #pragma unroll
-    for (int r = 0; r < ROWS_PER_LANE; ++r)
+    for (int r = 0; r < rows_per_lane; ++r) {
+#if OWL_GDN16_COLS_PER_WARP == 2
+        const float2 v2 = *reinterpret_cast<const float2*>(
+            st + (size_t)(r * 32 + lane) * vd);
+        s[r][0] = v2.x;
+        s[r][1] = v2.y;
+#else
 #pragma unroll
         for (int c = 0; c < C; ++c) s[r][c] = st[(size_t)(r * 32 + lane) * vd + c];
+#endif
+    }
 
-    __half qr[D][ROWS_PER_LANE], kr[D][ROWS_PER_LANE], vr[D][C], gr[D], br[D];
+    __half qr[D][ROWS], kr[D][ROWS], vr[D][C], gr[D], br[D];
 
 #define OWL_GDN16_LOAD(stage, tok)                                                              \
     do {                                                                                        \
         if ((tok) < seq_len) {                                                                  \
             const size_t o = (size_t)(tok) * ts_qk;                                             \
-            _Pragma("unroll") for (int r = 0; r < ROWS_PER_LANE; ++r) {                         \
+            _Pragma("unroll") for (int r = 0; r < rows_per_lane; ++r) {                         \
                 qr[stage][r] = q_base[o + (size_t)r * 32];                                      \
                 kr[stage][r] = k_base[o + (size_t)r * 32];                                      \
             }                                                                                   \
@@ -126,7 +144,7 @@ __device__ __forceinline__ void gdn_rec_cols2(
         const float beta_t = gdn16_to_float(br[stage]);                                         \
         float kv[C];                                                                            \
         _Pragma("unroll") for (int c = 0; c < C; ++c) kv[c] = 0.0f;                             \
-        _Pragma("unroll") for (int r = 0; r < ROWS_PER_LANE; ++r) {                             \
+        _Pragma("unroll") for (int r = 0; r < rows_per_lane; ++r) {                             \
             const float k_v = gdn16_to_float(kr[stage][r]);                                     \
             _Pragma("unroll") for (int c = 0; c < C; ++c) {                                     \
                 s[r][c] *= decay;                                                               \
@@ -139,7 +157,7 @@ __device__ __forceinline__ void gdn_rec_cols2(
             delta[c] = (gdn16_to_float(vr[stage][c]) - kv[c]) * beta_t;                         \
             y[c] = 0.0f;                                                                        \
         }                                                                                       \
-        _Pragma("unroll") for (int r = 0; r < ROWS_PER_LANE; ++r) {                             \
+        _Pragma("unroll") for (int r = 0; r < rows_per_lane; ++r) {                             \
             const float k_v = gdn16_to_float(kr[stage][r]);                                     \
             const float q_v = gdn16_to_float(qr[stage][r]) * q_scale;                           \
             _Pragma("unroll") for (int c = 0; c < C; ++c) {                                     \
@@ -172,9 +190,15 @@ __device__ __forceinline__ void gdn_rec_cols2(
 #undef OWL_GDN16_COMPUTE
 
 #pragma unroll
-    for (int r = 0; r < ROWS_PER_LANE; ++r)
+    for (int r = 0; r < rows_per_lane; ++r) {
+#if OWL_GDN16_COLS_PER_WARP == 2
+        *reinterpret_cast<float2*>(
+            st_out + (size_t)(r * 32 + lane) * vd) = make_float2(s[r][0], s[r][1]);
+#else
 #pragma unroll
         for (int c = 0; c < C; ++c) st_out[(size_t)(r * 32 + lane) * vd + c] = s[r][c];
+#endif
+    }
 }
 
 // ============================================================================
@@ -326,6 +350,10 @@ __device__ __forceinline__ void gdn_rec_legacy(
 /// (device 侧调不到 host fn;两边都由 `gdn_rec_geometry_matches_route` 单测钉住:
 /// 一致时只是快慢,**不一致时是错的覆盖**(legacy 的 v_idx 步长 = 8,快路的 = 16))
 __device__ __forceinline__ bool gdn_rec_fast_shape(size_t kd, size_t vd) {
+    // **kd == 128 才走快路**（2026-12-07 实测：把 kd=256 也放进快路 —— 模板化
+    // 静态索引后**与 legacy 同速**（1804~1850 vs 1804~1840 tok/s），说明 Qwen4 的
+    // gdn 1.37 ms/层 不是状态寻址问题，而是**串行递推本身的并行度上限**
+    // （nv·vd/C = 1024 warp，T 串行）。真提速要 FLA chunked 档（Qwen4 几何未编）。
     return kd == 128 && (vd % OWL_GDN16_COLS_PER_WARP) == 0;
 }
 
@@ -344,8 +372,14 @@ extern "C" __global__ void owl_gdn_recurrence_varlen_gqa_f16(
     float q_scale,
     __half *__restrict__ out) {          // [total, NV, V](末参 = 输出)
     if (gdn_rec_fast_shape(kd, vd)) {
-        gdn_rec_cols2(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv, nk, kd, vd,
-                      q_scale, out);
+        // kd 决定模板实参（ROWS = kd/32），保持状态数组的**静态索引**
+        if (kd == 128) {
+            gdn_rec_cols2<4>(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv,
+                             nk, kd, vd, q_scale, out);
+        } else {
+            gdn_rec_cols2<8>(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv,
+                             nk, kd, vd, q_scale, out);
+        }
     } else {
         gdn_rec_legacy(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv, nk, kd, vd,
                        q_scale, out);

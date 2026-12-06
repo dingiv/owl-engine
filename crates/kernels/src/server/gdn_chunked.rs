@@ -102,16 +102,21 @@ fn ensure_one(
 }
 
 /// 家族 runtime(FamilyRuntime;注册于 backends::ops M4 切换面)
+/// 一套形状的六核(键 = 核名;形状无关符号如 cast/state_transpose 只在主套)。
+type ShapeFns = HashMap<&'static str, Arc<CudaFunction>>;
+
+/// **主形状的键**(= 无后缀件)。`cubins::SHAPE_TAGS` 里的标签各自一组。
+const MAIN: &str = "";
+
 #[derive(Default)]
 pub struct GdnChunkedRuntime {
-    /// 主形状(nk=16/nv=48)六核
-    fns: HashMap<&'static str, Arc<CudaFunction>>,
-    /// **TP2 形状**(nk=8/nv=24)六核 —— FLA 核把 NK/NV 烘 constexpr,TP 档的头
-    /// 按 rank 切半 ⇒ 必须是另一套 cubin(2026-11-04;`cubins::TP_TAG`)。
-    fns_tp: HashMap<&'static str, Arc<CudaFunction>>,
-    /// f16 中间量六核（主形状 / TP 形状）
-    fns_f16: HashMap<&'static str, Arc<CudaFunction>>,
-    fns_f16_tp: HashMap<&'static str, Arc<CudaFunction>>,
+    /// 形状键 → 六核。为什么按形状分表:FLA 六核把 `NK/NV` 烘 constexpr
+    /// (见 `family::gdn_chunked` 模块头 ABI)⇒ 每个 (NK,NV) 形状必须吃
+    /// **自己那套 cubin**。键 = [`MAIN`] 或 `cubins::SHAPE_TAGS`(2026-12-07
+    /// 起多于一个标签:TP2 27B `nk8nv24` + Qwen4 单卡 `nk16nv32`)。
+    fns: HashMap<&'static str, ShapeFns>,
+    /// f16 中间量六核(同形状分组)
+    fns_f16: HashMap<&'static str, ShapeFns>,
     scratch: Scratch,
 }
 
@@ -132,7 +137,7 @@ impl KernelFamily for GdnChunkedRuntime {
         exec: &mut crate::device::Exec,
     ) -> Result<Box<dyn KernelFamily>, OpError> {
         let mut me = GdnChunkedRuntime::default();
-        // 资产取用:**构建期 AOT 自编**(缺 = 装配期拒启,见下)
+        // 五/六核符号表(主形状取件器仍用于"主套缺失"的响亮报错)
         let table: &[(&'static str, Option<&'static [u8]>, &'static str)] = &[
             (
                 "cumsum",
@@ -153,71 +158,44 @@ impl KernelFamily for GdnChunkedRuntime {
             ),
             ("o", cubins::o(), "chunk_fwd_kernel_o"),
         ];
-        let missing: Vec<&str> = table
-            .iter()
-            .filter(|(_, b, _)| b.is_none())
-            .map(|(n, _, _)| *n)
-            .collect();
-        let missing_tp: Vec<&str> = table
-            .iter()
-            .filter(|(n, _, _)| cubins::for_shape(n, true).is_none())
-            .map(|(n, _, _)| *n)
-            .collect();
-        if !missing_tp.is_empty() {
+        // **每形状一套**(主形状 + `extra_shapes` 里的标签)。缺件一次性报全:
+        // 构建期 `GDN_TRITON_BUILD=0`/`OWL_CUBIN_SKIP` 空表、或 `extra_shapes`
+        // 没编都会落这里 —— 拒启,不静默落主套(错值而非崩)。
+        let labels: Vec<Option<&'static str>> =
+            core::iter::once(None).chain(cubins::SHAPE_TAGS.iter().copied().map(Some)).collect();
+        let mut missing_bf16: Vec<String> = Vec::new();
+        let mut missing_f16: Vec<String> = Vec::new();
+        for tag in &labels {
+            let key = tag.unwrap_or(MAIN);
+            for &(name, _bytes, symbol) in table {
+                match cubins::for_shape(name, *tag) {
+                    Some(b) => {
+                        let f = exec.load_cubin(res, ASSET, b, symbol, OP)?;
+                        me.fns.entry(key).or_default().insert(name, f);
+                    }
+                    None => missing_bf16.push(format!("{key}{}{name}", if key.is_empty() { "" } else { "/" })),
+                }
+                match cubins_f16::for_shape(name, *tag) {
+                    Some(b) => {
+                        let f = exec.load_cubin(res, ASSET, b, symbol, OP)?;
+                        me.fns_f16.entry(key).or_default().insert(name, f);
+                    }
+                    None => missing_f16.push(format!("{key}{}{name}", if key.is_empty() { "" } else { "/" })),
+                }
+            }
+        }
+        if !missing_bf16.is_empty() || !missing_f16.is_empty() {
             return Err(OpError::Asset {
                 op: OP.0.to_string(),
                 detail: format!(
-                    "gdn_chunked TP 形状资产缺失 {missing_tp:?}(tag = {:?})—— 构建期 \
-                     `extra_shapes` 未编?见 triton/gdn_chunked_aot.json",
-                    cubins::TP_TAG
+                    "gdn_chunked 资产缺失 bf16={missing_bf16:?} f16={missing_f16:?}\
+                     (六核 = {:?};形状 = {:?})—— 构建期 AOT 未跑?缺省应自动自编\
+                     (需 Python+triton,`GDN_TRITON_PY` 可指解释器);`GDN_TRITON_BUILD=0`\
+                     会显式跳过 ⇒ 本族不可用。见 triton/README.md",
+                    cubins::NAMES,
+                    labels
                 ),
             });
-        }
-        let missing_f16: Vec<&str> = table
-            .iter()
-            .filter(|(n, _, _)| cubins_f16::for_shape(n, false).is_none())
-            .map(|(n, _, _)| *n)
-            .collect();
-        let missing_f16_tp: Vec<&str> = table
-            .iter()
-            .filter(|(n, _, _)| cubins_f16::for_shape(n, true).is_none())
-            .map(|(n, _, _)| *n)
-            .collect();
-        if !missing_f16.is_empty() || !missing_f16_tp.is_empty() {
-            return Err(OpError::Asset {
-                op: OP.0.to_string(),
-                detail: format!(
-                    "gdn_chunked f16 资产缺失 main={missing_f16:?} tp={missing_f16_tp:?}                     —— 构建期 `--precision f16` 未跑?"
-                ),
-            });
-        }
-        if !missing.is_empty() {
-            return Err(OpError::Asset {
-                op: OP.0.to_string(),
-                detail: format!(
-                    "gdn_chunked 资产缺失 {missing:?}(六核 = {:?})—— 构建期 AOT 未跑?\
-                     缺省应自动自编(需 Python+triton,`GDN_TRITON_PY` 可指解释器);\
-                     `GDN_TRITON_BUILD=0` 会显式跳过 ⇒ 本族不可用。见 triton/README.md",
-                    cubins::NAMES
-                ),
-            });
-        }
-        for (name, bytes, symbol) in table {
-            let bytes = bytes.expect("上方已查缺失");
-            let f = exec.load_cubin(res, ASSET, bytes, symbol, OP)?;
-            me.fns.insert(name, f);
-            // TP2 形状同一符号名进第二张表(run 期按调用形状选表)
-            let btp = cubins::for_shape(name, true).expect("上方已查缺失");
-            let ftp = exec.load_cubin(res, ASSET, btp, symbol, OP)?;
-            me.fns_tp.insert(name, ftp);
-        }
-        for (name, _bytes, symbol) in table {
-            let b = cubins_f16::for_shape(name, false).expect("上方已查 f16 缺失");
-            me.fns_f16
-                .insert(name, exec.load_cubin(res, ASSET, b, symbol, OP)?);
-            let btp = cubins_f16::for_shape(name, true).expect("上方已查 f16 TP 缺失");
-            me.fns_f16_tp
-                .insert(name, exec.load_cubin(res, ASSET, btp, symbol, OP)?);
         }
         // 构建期资产(源哈希查表;`cu/owl/cast.cu` + `cu/owl/state_transpose.cu`
         // 都已在 include_str! 闭包内)。源按入口名取自算子自托管面(R5);
@@ -236,9 +214,10 @@ impl KernelFamily for GdnChunkedRuntime {
         ] {
             for sym in syms {
                 let f = exec.load_aot(res, src, sym, OP)?;
-                // cast/state_transpose 与精度无关：两套表都装，f16 档也能取到。
-                me.fns_f16.insert(sym, f.clone());
-                me.fns.insert(sym, f);
+                // cast/state_transpose 与精度无关：两套表都装（进**主套** ——
+                // 形状无关,symbol 查表会回落 MAIN），f16 档也能取到。
+                me.fns_f16.entry(MAIN).or_default().insert(sym, f.clone());
+                me.fns.entry(MAIN).or_default().insert(sym, f);
             }
         }
         for (name, sz) in [
@@ -246,11 +225,19 @@ impl KernelFamily for GdnChunkedRuntime {
             ("h", LC::H_SHARED),
             ("o", LC::O_SHARED),
         ] {
-            Exec::set_shared_limit(me.fns.get(name).expect("刚装载"), sz)?;
-            // TP 形状的 smem 与主形状同值(编译期 `shared` 严格校验;见 AOT 脚本)
-            Exec::set_shared_limit(me.fns_tp.get(name).expect("刚装载"), sz)?;
-            Exec::set_shared_limit(me.fns_f16.get(name).expect("刚装载 f16"), sz)?;
-            Exec::set_shared_limit(me.fns_f16_tp.get(name).expect("刚装载 f16 tp"), sz)?;
+            // **每个形状都设一遍**:smem 上限是 per-function 的;各形状的
+            // `shared` 与主形状同值(AOT 脚本对 `extra_shapes` 严格校验,
+            // 不等就编译期拒用)。
+            for tag in &labels {
+                let key = tag.unwrap_or(MAIN);
+                for (tables, label) in [(&me.fns, "bf16"), (&me.fns_f16, "f16")] {
+                    let f = tables
+                        .get(key)
+                        .and_then(|m| m.get(name))
+                        .unwrap_or_else(|| panic!("刚装载: {label}/{key:?}/{name}"));
+                    Exec::set_shared_limit(f, sz)?;
+                }
+            }
         }
         Ok(FamilyGuard::boxed(me))
     }
@@ -275,30 +262,24 @@ impl KernelFamily for GdnChunkedRuntime {
         // 拆借:res / exec / self 字段三方独立可变借
         let Self {
             fns,
-            fns_tp,
             fns_f16,
-            fns_f16_tp,
             scratch: st,
         } = self;
-        // **形状选表**(2026-11-04):FLA 六核把 NK/NV 烘成 constexpr ⇒ TP2 档
-        // (nk=8/nv=24)必须用 `_nk8nv24` 那套(numerics 与原形状同源,只是
-        // 头数不同)。其它形状沿用主套。
-        let tp = (nk, hv) == (8, 24);
+        // **形状选表**:FLA 六核把 NK/NV 烘成 constexpr ⇒ 每个 (nk,nv) 形状
+        // 吃自己那套 cubin(`cubins::tag_for`);未编形状落主套(上面模型层
+        // 白名单已拒发其余形状 ⇒ 走到这里只可能是已编形状)。
+        let tag = cubins::tag_for(nk, hv).unwrap_or(MAIN);
         let f = |name: &str| -> Result<Arc<CudaFunction>, OpError> {
-            // 先查形状表(TP 档 = 六核的另一套 cubin),再回落主表 ——
-            // cast / state_transpose 等**形状无关**的符号只装在主表。
-            // `&*` = 每次调用重新借用(`&mut` 被移动进闭包会 E0382)。
-            let primary: &HashMap<&'static str, Arc<CudaFunction>> =
-                if f16_mode { &*fns_f16 } else { &*fns };
-            let shaped_map: &HashMap<&'static str, Arc<CudaFunction>> =
-                if f16_mode { &*fns_f16_tp } else { &*fns_tp };
-            let hit = shaped_map
-                .get(name)
-                .filter(|_| tp)
-                .or_else(|| primary.get(name));
+            // 先查形状表,再回落主表 —— cast / state_transpose 等**形状无关**
+            // 的符号只装在主表。`&*` = 每次调用重新借用(移动进闭包会 E0382)。
+            let tables: &HashMap<&'static str, ShapeFns> = if f16_mode { fns_f16 } else { fns };
+            let hit = tables
+                .get(tag)
+                .and_then(|m| m.get(name))
+                .or_else(|| tables.get(MAIN).and_then(|m| m.get(name)));
             hit.cloned().ok_or_else(|| OpError::Asset {
                 op: OP.0.to_string(),
-                detail: format!("符号 {name} 未装载(shape tp={tp})"),
+                detail: format!("符号 {name} 未装载(shape tag={tag:?})"),
             })
         };
 

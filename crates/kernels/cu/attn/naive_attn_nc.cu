@@ -1254,6 +1254,176 @@ __device__ __forceinline__ void nc_attn_tiled(
     }
 }
 
+
+// ============================================================================
+// v4(2026-12-08):**context split-K + merge** —— 每 CTA 只扫自己那段前缀页,
+// 总 K/V 流量不增;短 ctx 也能把 16 CTA 拉到 16×nsplit。
+// partial 布局 [nsplit, T, Hq, D+2] = (m,l,acc[D])。
+// ============================================================================
+template <typename T, typename KVT, int DPL>
+__device__ __forceinline__ void nc_attn_split(
+    const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,
+    const KVT* __restrict__ kc, const KVT* __restrict__ vc,
+    const float* __restrict__ kv_len_p,
+    int q_heads, int kv_heads, int d_dim, int page, int x, int ring_cap,
+    int nsplit, float* __restrict__ partial) {
+    const int t = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int split = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarp = nthreads >> 5;
+    const int group = q_heads / kv_heads;
+    if (nsplit != (int)gridDim.z || nsplit <= 0 || group <= 0
+        || nwarp < group || (nwarp % group) != 0) { __trap(); }
+    if (page <= 0 || page > OWL_NC_TILE_MAX_PAGE) { __trap(); }
+    if (ring_cap != 0 && ring_cap < OWL_NC_SLIDING_WINDOW + (int)gridDim.x) { __trap(); }
+    const int nsub = nwarp / group;
+    const int wq = warp % group;
+    const int sub = warp / group;
+    const int h = kvh * group + wq;
+    const int d0 = lane * DPL;
+    const int kv_len = (int)kv_len_p[0];
+    const int t_rows = (int)gridDim.x;
+    const int prefix_len = kv_len - t_rows;
+    const float scale = rsqrtf((float)d_dim);
+
+    extern __shared__ __align__(16) char s_raw[];
+    KVT* s_k = reinterpret_cast<KVT*>(s_raw);
+    KVT* s_v = s_k + (long long)page * d_dim;
+    float* s_merge = reinterpret_cast<float*>(s_v + (long long)page * d_dim);
+    float* s_acc = s_merge;
+    float* s_m = s_merge + (long long)nwarp * d_dim;
+    float* s_l = s_m + nwarp;
+
+    const T* qs = q + ((long long)t * q_heads + h) * d_dim;
+    float qd[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) qd[i] = NcConv<T>::tof(qs[d0 + i]);
+
+    float m = -3.0e38f;
+    float l = 0.0f;
+    float acc[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) acc[i] = 0.0f;
+
+    const int srow_begin =
+        (prefix_len > OWL_NC_SLIDING_WINDOW) ? (prefix_len - OWL_NC_SLIDING_WINDOW) : 0;
+    const int p0 = srow_begin / page;
+    const int p1 = (prefix_len + page - 1) / page;
+    // split 只切前缀页;自块只由 split 0 处理。
+    const int p0s = p0 + (p1 - p0) * split / nsplit;
+    const int p1s = p0 + (p1 - p0) * (split + 1) / nsplit;
+    const int jlo = sub * page / nsub;
+    const int jhi = (sub + 1) * page / nsub;
+    for (int b = p0s; b < p1s; ++b) {
+        __syncthreads();
+        nc_tile_load<KVT>(kc, vc, s_k, s_v, b, kvh, kv_heads, d_dim, page, x, ring_cap, tid,
+                          nthreads);
+        __syncthreads();
+        for (int j = jlo; j < jhi; ++j) {
+            const int srow = b * page + j;
+            if (srow < srow_begin || srow >= prefix_len) continue;
+            nc_tile_key<KVT, DPL>(s_k, s_v, (long long)j * d_dim, d0, qd, scale, m, l, acc);
+        }
+    }
+
+    if (split == 0) {
+        __syncthreads();
+        for (int e = tid; e < t_rows * d_dim; e += nthreads) {
+            const int st = e / d_dim;
+            const int d = e - st * d_dim;
+            s_k[e] = k_self[((long long)st * kv_heads + kvh) * d_dim + d];
+            s_v[e] = v_self[((long long)st * kv_heads + kvh) * d_dim + d];
+        }
+        __syncthreads();
+        const int slo = sub * t_rows / nsub;
+        const int shi = (sub + 1) * t_rows / nsub;
+        for (int j = slo; j < shi; ++j) {
+            nc_tile_key<KVT, DPL>(s_k, s_v, (long long)j * d_dim, d0, qd, scale, m, l, acc);
+        }
+    }
+
+    __syncthreads();
+    if (lane == 0) {
+        s_m[warp] = m;
+        s_l[warp] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) s_acc[(long long)warp * d_dim + d0 + i] = acc[i];
+    __syncthreads();
+    float mg = -3.0e38f;
+    for (int s2 = 0; s2 < nsub; ++s2) mg = fmaxf(mg, s_m[wq + s2 * group]);
+    float lg = 0.0f;
+    float ag[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) ag[i] = 0.0f;
+    for (int s2 = 0; s2 < nsub; ++s2) {
+        const int w = wq + s2 * group;
+        const float e = __expf(s_m[w] - mg);
+        lg += s_l[w] * e;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) ag[i] += s_acc[(long long)w * d_dim + d0 + i] * e;
+    }
+    if (sub == 0) {
+        float* dst = partial
+                   + (((long long)split * t_rows + t) * q_heads + h) * (d_dim + 2);
+        dst[0] = mg;
+        dst[1] = lg;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) dst[2 + d0 + i] = ag[i];
+    }
+}
+
+extern "C" __global__ void owl_naive_attn_nc_split_bf16(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_self,
+    const __nv_bfloat16* __restrict__ v_self, const __nv_bfloat16* __restrict__ kc,
+    const __nv_bfloat16* __restrict__ vc, const float* __restrict__ kv_len_p,
+    int q_heads, int kv_heads, int d_dim, int page, int x, int ring_cap,
+    int nsplit, float* __restrict__ partial) {
+    const int dpl = d_dim >> 5;
+    if (dpl == 4) {
+        nc_attn_split<__nv_bfloat16, __nv_bfloat16, 4>(
+            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
+            ring_cap, nsplit, partial);
+    } else if (dpl == 8) {
+        nc_attn_split<__nv_bfloat16, __nv_bfloat16, 8>(
+            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
+            ring_cap, nsplit, partial);
+    } else {
+        __trap();
+    }
+}
+
+extern "C" __global__ void owl_naive_attn_nc_merge_bf16(
+    const float* __restrict__ partial, int nsplit, int slots, int q_heads, int d_dim,
+    __nv_bfloat16* __restrict__ out) {
+    const int th = blockIdx.x;
+    const int t = th / q_heads;
+    const int h = th - t * q_heads;
+    const int stride = d_dim + 2;
+    float mg = -3.0e38f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float m = partial[(((long long)s * slots + t) * q_heads + h) * stride];
+        mg = fmaxf(mg, m);
+    }
+    float lg = 0.0f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float* p = partial + (((long long)s * slots + t) * q_heads + h) * stride;
+        lg += p[1] * __expf(p[0] - mg);
+    }
+    for (int d = threadIdx.x; d < d_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < nsplit; ++s) {
+            const float* p = partial + (((long long)s * slots + t) * q_heads + h) * stride;
+            acc += p[2 + d] * __expf(p[0] - mg);
+        }
+        out[((long long)t * q_heads + h) * d_dim + d] = __float2bfloat16(acc / lg);
+    }
+}
+
 // ---- 四个入口(与 v1/v2 同签名:PARAMS 一字不动)----
 #define OWL_NC_TILED_ENTRY(NAME, T, KVT)                                                       \
     extern "C" __global__ void NAME(                                                           \
@@ -1277,3 +1447,211 @@ OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_bf16, __nv_bfloat16, __nv_bfloat16)
 OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_f16, __half, __half)
 OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_bf16, __nv_bfloat16, unsigned char)
 OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_f16, __half, unsigned char)
+
+// ============================================================================
+// **前缀页分段版（partial + merge）**（2026-12-08）
+//
+// 动机（`crates/kernels/tests/draft_attn_nc_bench.rs` 实测）：
+//   现役 tiled 核按 (查询 token, kvh) 切 CTA，而 t 个查询 token **共享同一份前缀 KV**
+//   ⇒ 前缀被读 t 遍；且实测 t=1 与 t=5 耗时相同（ctx512 205.9 vs 206.6 µs、
+//   ctx2048 770.6 vs 756.9）⇒ 时间 100% 是「每 CTA 走完前缀页」的延迟链
+//   （每页 ≈3 µs），有效带宽只有 2.5~2.8 GB/s（按唯一 KV）。
+//
+// 本版（纯函数等价；归并序变了 ⇒ 容差对拍）：
+//   partial：grid=(nsplit, Hkv)、block=256（t 折叠后寄存器吃紧，512 放不下）
+//     · 一页 tile 供**全部 t** 复用（读量 ÷t）；
+//     · 前缀页按 split 连续切段 ⇒ 每 CTA 只走 1/nsplit 页；
+//     · 自块 t 行只由 split 0 处理（恰好一次）；
+//     · 写 part[t][split][Hkv][G][D+2]（与 QSA attn_merge 同形）。
+//   merge：grid=(T, Hq)、block=D ⇒ 跨 split LSE 归并。
+// ============================================================================
+#define OWL_NCS_MAX_T 8
+
+template <typename T, typename KVT, int DPL>
+__device__ __forceinline__ void nc_split_partial(
+    const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,
+    const KVT* __restrict__ kc, const KVT* __restrict__ vc, const float* __restrict__ kv_len_p,
+    int q_heads, int kv_heads, int d_dim, int page, int x, int ring_cap, int t_rows,
+    int nsplit, float* __restrict__ part) {
+    const int split = (int)blockIdx.x;
+    const int kvh = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarp = nthreads >> 5;
+    const int group = q_heads / kv_heads;
+    if (group <= 0 || nwarp < group || (nwarp % group) != 0) { __trap(); }
+    if (page <= 0 || page > OWL_NC_TILE_MAX_PAGE) { __trap(); }
+    if (t_rows < 1 || t_rows > OWL_NCS_MAX_T || nsplit < 1) { __trap(); }
+    const int nsub = nwarp / group;
+    const int wq = warp % group;
+    const int sub = warp / group;
+    const int d0 = lane * DPL;
+    const int kv_len = (int)kv_len_p[0];
+    const int prefix_len = kv_len - t_rows;
+    const float scale = rsqrtf((float)d_dim);
+
+    extern __shared__ __align__(16) char s_raw2[];
+    KVT* s_k = reinterpret_cast<KVT*>(s_raw2);
+    KVT* s_v = s_k + (long long)page * d_dim;
+    float* s_merge = reinterpret_cast<float*>(s_v + (long long)page * d_dim);
+    float* s_acc = s_merge;
+    float* s_m = s_merge + (long long)nwarp * d_dim;
+    float* s_l = s_m + nwarp;
+
+    // t 折叠：每个 (t, 本 warp 的头) 一套 (m,l,acc) + qd；常量界展开 ⇒ 全留寄存器
+    float qd[OWL_NCS_MAX_T][DPL];
+    float acc[OWL_NCS_MAX_T][DPL];
+    float m[OWL_NCS_MAX_T], l[OWL_NCS_MAX_T];
+#pragma unroll
+    for (int tt = 0; tt < OWL_NCS_MAX_T; ++tt) {
+        const bool ok = tt < t_rows;
+        const T* qs = q + ((long long)tt * q_heads + kvh * group + wq) * d_dim;
+        m[tt] = -3.0e38f;
+        l[tt] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) {
+            qd[tt][i] = ok ? NcConv<T>::tof(qs[d0 + i]) : 0.0f;
+            acc[tt][i] = 0.0f;
+        }
+    }
+
+    const int srow_begin =
+        (prefix_len > OWL_NC_SLIDING_WINDOW) ? (prefix_len - OWL_NC_SLIDING_WINDOW) : 0;
+    const int p0 = srow_begin / page;
+    const int p1 = (prefix_len + page - 1) / page;
+    const int nblk = (p1 > p0) ? (p1 - p0) : 0;
+    const int blo = p0 + (int)((long long)nblk * split / nsplit);
+    const int bhi = p0 + (int)((long long)nblk * (split + 1) / nsplit);
+    const int jlo = sub * page / nsub;
+    const int jhi = (sub + 1) * page / nsub;
+    for (int b = blo; b < bhi; ++b) {
+        __syncthreads();
+        nc_tile_load<KVT>(kc, vc, s_k, s_v, b, kvh, kv_heads, d_dim, page, x, ring_cap, tid,
+                          nthreads);
+        __syncthreads();
+        for (int j = jlo; j < jhi; ++j) {
+            const int srow = b * page + j;
+            if (srow < srow_begin || srow >= prefix_len) continue;
+            const long long off = (long long)j * d_dim;
+#pragma unroll
+            for (int tt = 0; tt < OWL_NCS_MAX_T; ++tt) {
+                if (tt >= t_rows) break;
+                nc_tile_key<KVT, DPL>(s_k, s_v, off, d0, qd[tt], scale, m[tt], l[tt], acc[tt]);
+            }
+        }
+    }
+
+    if (split == 0) {
+        __syncthreads();
+        for (int e = tid; e < t_rows * d_dim; e += nthreads) {
+            const int st = e / d_dim;
+            const int d = e - st * d_dim;
+            s_k[e] = k_self[((long long)st * kv_heads + kvh) * d_dim + d];
+            s_v[e] = v_self[((long long)st * kv_heads + kvh) * d_dim + d];
+        }
+        __syncthreads();
+        const int slo = sub * t_rows / nsub;
+        const int shi = (sub + 1) * t_rows / nsub;
+        for (int j = slo; j < shi; ++j) {
+            const long long off = (long long)j * d_dim;
+#pragma unroll
+            for (int tt = 0; tt < OWL_NCS_MAX_T; ++tt) {
+                if (tt >= t_rows) break;
+                nc_tile_key<KVT, DPL>(s_k, s_v, off, d0, qd[tt], scale, m[tt], l[tt], acc[tt]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int tt = 0; tt < OWL_NCS_MAX_T; ++tt) {
+        if (tt >= t_rows) break;
+        __syncthreads();
+        if (lane == 0) {
+            s_m[warp] = m[tt];
+            s_l[warp] = l[tt];
+        }
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) s_acc[(long long)warp * d_dim + d0 + i] = acc[tt][i];
+        __syncthreads();
+        float mg = -3.0e38f;
+        for (int s2 = 0; s2 < nsub; ++s2) mg = fmaxf(mg, s_m[wq + s2 * group]);
+        float lg = 0.0f;
+        float ag[DPL];
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) ag[i] = 0.0f;
+        for (int s2 = 0; s2 < nsub; ++s2) {
+            const int w = wq + s2 * group;
+            const float e = __expf(s_m[w] - mg);
+            lg += s_l[w] * e;
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) ag[i] += s_acc[(long long)w * d_dim + d0 + i] * e;
+        }
+        if (sub == 0) {
+            float* dst = part + (((long long)tt * nsplit + split) * kv_heads + kvh) * group *
+                                    (d_dim + 2) + (long long)wq * (d_dim + 2);
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) dst[d0 + i] = ag[i];
+            if (lane == 0) {
+                dst[d_dim] = mg;
+                dst[d_dim + 1] = lg;
+            }
+        }
+    }
+}
+
+template <typename T>
+// 形参不能叫 `T`（会与模板形参同名 ⇒ "parameter T is not a type name"）
+__device__ __forceinline__ void nc_split_merge(
+    const float* __restrict__ part, int n_tok, int Hq, int Hkv, int D, int nsplit,
+    T* __restrict__ out) {
+    const int t = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int d = (int)threadIdx.x;
+    if (t >= n_tok || h >= Hq || d >= D) return;
+    const int G = Hq / Hkv;
+    const int kvh = h / G;
+    const int g = h - kvh * G;
+    const long long stride = (long long)G * (D + 2);
+    float mx = -3.0e38f;
+    for (int s = 0; s < nsplit; ++s) {
+        mx = fmaxf(mx, part[(((long long)t * nsplit + s) * Hkv + kvh) * stride +
+                        (long long)g * (D + 2) + D]);
+    }
+    float l = 0.0f, a = 0.0f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float* b = part + (((long long)t * nsplit + s) * Hkv + kvh) * stride +
+                         (long long)g * (D + 2);
+        const float e = __expf(b[D] - mx);
+        l += b[D + 1] * e;
+        a = fmaf(b[d], e, a);
+    }
+    out[((long long)t * Hq + h) * D + d] = NcConv<T>::fromf((l > 0.0f) ? (a / l) : 0.0f);
+}
+
+// 注意：①宏形参名不能叫 `T`（merge 核的标量形参也叫 T，会被替换成类型）；
+// ②宏的**首参 = 完整核名**（build.rs 的 R1 符号扫描器按此约定取名字）。
+#define OWL_NC_SPLIT_PARTIAL(NAME, ELT, KVTYPE)                                                \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                    \
+        const ELT* __restrict__ q, const ELT* __restrict__ k_self,                             \
+        const ELT* __restrict__ v_self, const KVTYPE* __restrict__ kc,                         \
+        const KVTYPE* __restrict__ vc, const float* __restrict__ kv_len_p, int q_heads,        \
+        int kv_heads, int d_dim, int page, int x, int ring_cap, int t_rows, int nsplit,        \
+        float* __restrict__ part) {                                                            \
+        const int dpl = d_dim >> 5;                                                            \
+        if (dpl == 4) {                                                                        \
+            nc_split_partial<ELT, KVTYPE, 4>(q, k_self, v_self, kc, vc, kv_len_p, q_heads,     \
+                                             kv_heads, d_dim, page, x, ring_cap, t_rows,       \
+                                             nsplit, part);                                    \
+        } else if (dpl == 8) {                                                                 \
+            nc_split_partial<ELT, KVTYPE, 8>(q, k_self, v_self, kc, vc, kv_len_p, q_heads,     \
+                                             kv_heads, d_dim, page, x, ring_cap, t_rows,       \
+                                             nsplit, part);                                    \
+        } else {                                                                               \
+            __trap();                                                                          \
+        }                                                                                      \
+    }
+
+// f16 变体暂不编（无 KernelSpec ⇒ R1 会报「编出但未声明」；生产草稿池是 bf16）。
+// 需要时连同 spec 一起加。

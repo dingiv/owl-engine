@@ -283,6 +283,42 @@ fn marlin_bandwidth_27b_shapes() {
     }
 }
 
+/// **Qwen4-35B-A3B dense 主干形状**（2026-12-08）：生产档 `dense_quant=w4a16` 走 marlin，
+/// nsys 上 435 发/步、4.35 ms/步（占设备 28%）。本基准脱离图/发射器单核直测，
+/// 判定它到底是「核本体效率」还是「每发的固定成本」。
+#[ignore = "bench: Qwen4 dense 形状 marlin 带宽"]
+#[test]
+fn marlin_bandwidth_qwen4_dense() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(dev).expect("ctx");
+    ctx.bind_to_thread().unwrap();
+    let stream = ctx.default_stream();
+    // (n=out, k=in, tag, 每步发数)
+    let shapes: &[(usize, usize, &str, usize)] = &[
+        (4096, 2048, "attn q_proj", 10),
+        (2048, 4096, "attn o_proj", 10),
+        (512, 2048, "shared gate/up", 80),
+        (2048, 512, "shared down", 40),
+        (2048, 256, "hc lowrank up", 40),
+        (256, 2048, "hc lowrank down", 40),
+    ];
+    println!("{:>18} {:>4} {:>11} {:>11} {:>8} {:>9} {:>7}", "shape", "m", "µs/launch", "GB/s", "%peak", "MB/发", "By/发");
+    for &(n, k, tag, per_step) in shapes {
+        for m in [1usize, 5] {
+            let (us, gbs) = bench_shape(&ctx, &stream, n, k, m);
+            let mb = (n * k) as f64 / 2.0 / 1e6; // W4 = 0.5 B/param
+            println!(
+                "{:>18} {:>4} {:>11.1} {:>11.1} {:>7.1}% {:>9.1} ({} 发/步 ⇒ {:.2} ms/步)",
+                tag, m, us, gbs, gbs / PEAK_GBS * 100.0, mb, per_step,
+                us * per_step as f64 / 1000.0
+            );
+        }
+    }
+}
+
 ///
 /// **W4A8 int8 8-row 对拍**(2026-10-22;famp-marlin port 的硬门)。
 ///
@@ -467,8 +503,14 @@ fn marlin_tile_sweep() {
     ctx.bind_to_thread().unwrap();
     let stream = ctx.default_stream();
     let m: usize = owl_shared::env_reader::parse_or("OWL_TILE_M", 8usize);
-    let k = 5120usize;
-    for n in [17408usize, 5120usize] {
+    // Qwen4-35B-A3B dense 形状（2026-12-08 加）：k=2048、m=5、n ∈ {512 shared gate/up, 4096 attn q}
+    let q4: usize = owl_shared::env_reader::parse_or("OWL_TILE_Q4", 1usize);
+    let (k, shapes): (usize, Vec<usize>) = if q4 == 1 {
+        (2048, vec![512usize, 4096])
+    } else {
+        (5120, vec![17408usize, 5120])
+    };
+    for n in shapes {
         let a_h: Vec<u16> = vec![f16_one(); m * k];
         let b_h: Vec<i32> = vec![0x2222_2222_i32; (k / 8) * n];
         let c_h: Vec<u16> = vec![0u16; m * n];
@@ -498,8 +540,21 @@ fn marlin_tile_sweep() {
         let (z_p, _) = z.device_ptr(&stream);
         let (ws_p, _) = ws.device_ptr(&stream);
         let cu = stream.cu_stream() as usize;
-        let run = |tk: i32, tn: i32, th: &str| -> f64 {
+        let run = |tk: i32, tn: i32, th: &str| -> Option<f64> {
             std::env::set_var("MARLIN_THREADS", th);
+            // 先探一发：error 3 = 该档未实例化/形状不合 ⇒ 记 n/a（不 panic）
+            {
+                let probe = unsafe {
+                    owl_kernels::family::marlin::gemm_v2_awq_raw_cfg(
+                        a_p as *const u16, b_p as *const i32, c_p as *mut u16,
+                        s_p as *const u16, z_p as *const i32, m as i32, n as i32, k as i32,
+                        ws_p as *mut i32, G, dev as i32, cu, tk, tn,
+                    )
+                };
+                if probe.is_err() {
+                    return None;
+                }
+            }
             let launch = || unsafe {
                 owl_kernels::family::marlin::gemm_v2_awq_raw_cfg(
                     a_p as *const u16,
@@ -528,14 +583,22 @@ fn marlin_tile_sweep() {
                 launch();
             }
             stream.synchronize().unwrap();
-            t0.elapsed().as_secs_f64() * 1e6 / 50.0
+            Some(t0.elapsed().as_secs_f64() * 1e6 / 50.0)
+        };
+        let fmt = |v: Option<f64>| match v {
+            Some(x) => format!("{x:.1}"),
+            None => "n/a".to_string(),
         };
         let auto = run(-1, -1, "256");
         let c1 = run(128, 128, "256");
         let c2 = run(64, 128, "128");
         let c3 = run(128, 64, "128");
+        let c4 = run(64, 256, "256");
+        let c5 = run(128, 256, "256");
         println!(
-            "[tile-sweep] n={n} m={m} auto={auto:.1} k128n128t256={c1:.1} k64n128t128={c2:.1} k128n64t128={c3:.1}"
+            "[tile-sweep] n={n} m={m} auto={} | k128n128t256={} k64n128t128={} \
+             k128n64t128={} k64n256t256={} k128n256t256={}",
+            fmt(auto), fmt(c1), fmt(c2), fmt(c3), fmt(c4), fmt(c5)
         );
     }
 }
@@ -765,6 +828,26 @@ fn marlin_w4a8_narrow_n_sweep() {
 /// 同一份 A 用 m=1040 跑（host 会拆 1024+16）与只跑尾部 16 行，
 /// 应逐位一致；同时 m=1040 的前 1024 行应与 m=1024 单发一致。
 /// 若不一致，根因在 host 的 M-split 指针/c_tmp 复用，而非 prefill 核。
+/// **W4A8 prefill M 扫描**（2026-12-09）：引擎在 `model.quant=w4a8` +
+/// `prefill_chunk > 256` 时 ILLEGAL_ADDRESS（f16 KV 则正常）。本门把 marlin
+/// 单独按生产形状扫 m，判「崩不崩在 marlin 自己」。
+#[test]
+fn marlin_w4a8_m_prefill_sweep() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(dev).expect("ctx");
+    ctx.bind_to_thread().unwrap();
+    let stream = ctx.default_stream();
+    for (n, k) in [(4096usize, 2048usize), (2048, 512), (2048, 2048)] {
+        for m in [8usize, 64, 256, 288, 320, 512, 1024] {
+            let (us, gbs, _t) = bench_shape_a8(&ctx, &stream, n, k, m, false);
+            eprintln!("[m-sweep] n={n:5} k={k:5} m={m:5}: {us:8.1} µs {gbs:6.0} GB/s");
+        }
+    }
+}
+
 #[test]
 fn marlin_w4a8_m_split_tail_parity() {
     let Some(dev) = owl_cuda::test_device_ordinal_opt() else {

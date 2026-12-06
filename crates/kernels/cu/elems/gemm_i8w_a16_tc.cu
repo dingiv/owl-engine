@@ -32,10 +32,8 @@
 
 #define OWL_A16TC_TOK_PAD 16
 #define OWL_A16TC_K_TILE 128
-#define OWL_A16TC_A_STRIDE (OWL_A16TC_K_TILE + 8)
-#define OWL_A16TC_B_STRIDE (OWL_A16TC_K_TILE + 16)
-#define OWL_A16TC_ROWS_PER_BLOCK 64
 #define OWL_A16TC_WARPS 8
+#define OWL_A16TC_ROWS_PER_WARP 8
 
 template <typename T> __device__ __forceinline__ T owl_a16tc_from_int(int v);
 template <> __device__ __forceinline__ __half owl_a16tc_from_int<__half>(int v) {
@@ -89,24 +87,24 @@ __device__ __forceinline__ void owl_a16tc_cp_wait() {
 }
 
 // 把一帧 A/B 搬进 shared（A 只搬 tokens 行；无效 A 行由调用方一次性清零）。
-template <typename T>
+template <typename T, int ROWS_PER_BLOCK, int KTILE>
 __device__ __forceinline__ void owl_a16tc_load_tile(
-    T (*as)[OWL_A16TC_A_STRIDE],
-    signed char (*bs)[OWL_A16TC_B_STRIDE],
+    T (*as)[KTILE + 8],
+    signed char (*bs)[KTILE + 16],
     const signed char* __restrict__ w,
     const T* __restrict__ x,
     int rows, int cols, int tokens, int block_n, int k0, int kt, int tid, int nthreads) {
-    for (int idx = tid; idx < tokens * (OWL_A16TC_K_TILE / 8); idx += nthreads) {
-        const int r = idx / (OWL_A16TC_K_TILE / 8);
-        const int j = idx % (OWL_A16TC_K_TILE / 8);
+    for (int idx = tid; idx < tokens * (KTILE / 8); idx += nthreads) {
+        const int r = idx / (KTILE / 8);
+        const int j = idx % (KTILE / 8);
         const bool ok = j * 8 + 7 < kt;
         const T* src = ok ? x + (size_t)r * cols + k0 + j * 8 : x;
         owl_a16tc_cp_async_16(&as[r][j * 8], src, ok);
     }
-    for (int idx = tid; idx < OWL_A16TC_ROWS_PER_BLOCK * (OWL_A16TC_K_TILE / 16);
+    for (int idx = tid; idx < ROWS_PER_BLOCK * (KTILE / 16);
          idx += nthreads) {
-        const int r = idx / (OWL_A16TC_K_TILE / 16);
-        const int j = idx % (OWL_A16TC_K_TILE / 16);
+        const int r = idx / (KTILE / 16);
+        const int j = idx % (KTILE / 16);
         const int n = block_n + r;
         const bool ok = n < rows && j * 16 + 15 < kt;
         const signed char* src = ok ? w + (size_t)n * cols + k0 + j * 16 : w;
@@ -115,56 +113,60 @@ __device__ __forceinline__ void owl_a16tc_load_tile(
     owl_a16tc_cp_commit();
 }
 
-template <typename T, bool BF16>
+template <typename T, bool BF16, int WARPS, int KTILE>
 __device__ __forceinline__ void owl_gemm_i8w_a16_tc_body(
     const signed char* __restrict__ w,  // [rows, cols] int8
     const float* __restrict__ sw,       // [rows]
     const T* __restrict__ x,            // [tokens, cols] f16/bf16
     int rows, int cols, int tokens,
     T* __restrict__ y) {                // [tokens, rows]
-    __shared__ T as[2][OWL_A16TC_TOK_PAD][OWL_A16TC_A_STRIDE];
-    __shared__ signed char bs[2][OWL_A16TC_ROWS_PER_BLOCK][OWL_A16TC_B_STRIDE];
-    __shared__ T os[OWL_A16TC_TOK_PAD][OWL_A16TC_ROWS_PER_BLOCK];
+    constexpr int ROWS_PER_BLOCK = WARPS * OWL_A16TC_ROWS_PER_WARP;
+    constexpr int A_STRIDE = KTILE + 8;
+    constexpr int B_STRIDE = KTILE + 16;
+    __shared__ T as[2][OWL_A16TC_TOK_PAD][A_STRIDE];
+    __shared__ signed char bs[2][ROWS_PER_BLOCK][B_STRIDE];
+    __shared__ T os[OWL_A16TC_TOK_PAD][ROWS_PER_BLOCK];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int g = lane >> 2;
     const int t4 = lane & 3;
-    const int block_n = (int)blockIdx.x * OWL_A16TC_ROWS_PER_BLOCK;
-    const int warp_n = block_n + warp * 8;
+    const int block_n = (int)blockIdx.x * ROWS_PER_BLOCK;
+    const int warp_n = block_n + warp * OWL_A16TC_ROWS_PER_WARP;
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     // 无效 A 行在两个 stage 中都恒为零；只清一次，之后不再写。
-    for (int idx = tid; idx < 2 * (OWL_A16TC_TOK_PAD - tokens) * OWL_A16TC_A_STRIDE;
+    for (int idx = tid; idx < 2 * (OWL_A16TC_TOK_PAD - tokens) * A_STRIDE;
          idx += (int)blockDim.x) {
-        const int stage = idx / ((OWL_A16TC_TOK_PAD - tokens) * OWL_A16TC_A_STRIDE);
-        const int rem = idx % ((OWL_A16TC_TOK_PAD - tokens) * OWL_A16TC_A_STRIDE);
-        const int r = rem / OWL_A16TC_A_STRIDE;
-        const int j = rem % OWL_A16TC_A_STRIDE;
+        const int stage = idx / ((OWL_A16TC_TOK_PAD - tokens) * A_STRIDE);
+        const int rem = idx % ((OWL_A16TC_TOK_PAD - tokens) * A_STRIDE);
+        const int r = rem / A_STRIDE;
+        const int j = rem % A_STRIDE;
         as[stage][tokens + r][j] = owl_a16tc_from_f<T>(0.0f);
     }
     __syncthreads();
 
     int kt0 = cols;
-    if (kt0 > OWL_A16TC_K_TILE) kt0 = OWL_A16TC_K_TILE;
-    owl_a16tc_load_tile(as[0], bs[0], w, x, rows, cols, tokens, block_n, 0, kt0,
-                        tid, (int)blockDim.x);
+    if (kt0 > KTILE) kt0 = KTILE;
+    owl_a16tc_load_tile<T, ROWS_PER_BLOCK, KTILE>(as[0], bs[0], w, x, rows, cols, tokens,
+                                                 block_n, 0, kt0, tid, (int)blockDim.x);
 
     int stage = 0;
-    for (int k0 = 0; k0 < cols; k0 += OWL_A16TC_K_TILE) {
+    for (int k0 = 0; k0 < cols; k0 += KTILE) {
         int kt = cols - k0;
-        if (kt > OWL_A16TC_K_TILE) kt = OWL_A16TC_K_TILE;
+        if (kt > KTILE) kt = KTILE;
 
         owl_a16tc_cp_wait();
         __syncthreads();
 
-        const int next = k0 + OWL_A16TC_K_TILE;
+        const int next = k0 + KTILE;
         if (next < cols) {
             int nkt = cols - next;
-            if (nkt > OWL_A16TC_K_TILE) nkt = OWL_A16TC_K_TILE;
-            owl_a16tc_load_tile(as[stage ^ 1], bs[stage ^ 1], w, x, rows, cols, tokens,
-                                block_n, next, nkt, tid, (int)blockDim.x);
+            if (nkt > KTILE) nkt = KTILE;
+            owl_a16tc_load_tile<T, ROWS_PER_BLOCK, KTILE>(as[stage ^ 1], bs[stage ^ 1], w, x,
+                                                          rows, cols, tokens, block_n, next,
+                                                          nkt, tid, (int)blockDim.x);
         }
 
         for (int kk = 0; kk < kt; kk += 16) {
@@ -217,10 +219,10 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_body(
         }
     }
     __syncthreads();
-    for (int idx = tid; idx < OWL_A16TC_TOK_PAD * OWL_A16TC_ROWS_PER_BLOCK;
+    for (int idx = tid; idx < OWL_A16TC_TOK_PAD * ROWS_PER_BLOCK;
          idx += (int)blockDim.x) {
-        const int t = idx / OWL_A16TC_ROWS_PER_BLOCK;
-        const int col = idx % OWL_A16TC_ROWS_PER_BLOCK;
+        const int t = idx / ROWS_PER_BLOCK;
+        const int col = idx % ROWS_PER_BLOCK;
         const int n = block_n + col;
         if (t < tokens && n < rows) {
             y[(size_t)t * rows + n] = os[t][col];
@@ -232,14 +234,27 @@ extern "C" __global__ void owl_gemm_i8w_a16_tc_f16(
     const signed char* __restrict__ w, const float* __restrict__ sw,
     const __half* __restrict__ x, const int rows, const int cols, const int tokens,
     __half* __restrict__ y) {
-    owl_gemm_i8w_a16_tc_body<__half, false>(w, sw, x, rows, cols, tokens, y);
+    owl_gemm_i8w_a16_tc_body<__half, false, OWL_A16TC_WARPS, OWL_A16TC_K_TILE>(
+        w, sw, x, rows, cols, tokens, y);
 }
 
 extern "C" __global__ void owl_gemm_i8w_a16_tc_bf16(
     const signed char* __restrict__ w, const float* __restrict__ sw,
     const __nv_bfloat16* __restrict__ x, const int rows, const int cols, const int tokens,
     __nv_bfloat16* __restrict__ y) {
-    owl_gemm_i8w_a16_tc_body<__nv_bfloat16, true>(w, sw, x, rows, cols, tokens, y);
+    owl_gemm_i8w_a16_tc_body<__nv_bfloat16, true, OWL_A16TC_WARPS, OWL_A16TC_K_TILE>(
+        w, sw, x, rows, cols, tokens, y);
+}
+
+// **N=32 / 4 warp 变体（2026-12-06）**：与 8-warp 版逐字同算术，只把
+// 每 CTA 的权重行数 64→32。小 N（shared expert 512/2048、dense 2048）
+// 在 4080 上只有 8/32 个 CTA，GPU 大半空转；4 warp 让 CTA 数翻倍。
+extern "C" __global__ void owl_gemm_i8w_a16_tc32_f16(
+    const signed char* __restrict__ w, const float* __restrict__ sw,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    __half* __restrict__ y) {
+    // K_TILE=256：K 循环 16→8 段，shared ≈ 35 KB（仍 <48 KB 静态顶）。
+    owl_gemm_i8w_a16_tc_body<__half, false, 4, 256>(w, sw, x, rows, cols, tokens, y);
 }
 
 // ============================================================================
@@ -414,6 +429,10 @@ __device__ __forceinline__ void owl_gemm_i8w_a16_tc_mt_body(
         stage ^= 1;
     }
 
+    // **栅栏是必须的**（2026-12-04 补）：`sc.o` 与 `sc.a` 同一块 shared，
+    // 尾码写 out 会覆盖 A 而其它 warp 可能还在读 A fragment（数据竞争；
+    // FP8 兄弟核已实测到 1 元素 1 ULP 漂移，本核同结构同修）。
+    __syncthreads();
     // MMA m16n8k16：c[0..1] = row g，c[2..3] = row g+8（同一列对）。
 #pragma unroll
     for (int mt = 0; mt < OWL_A16MT_M_TILES; ++mt) {
@@ -465,3 +484,37 @@ extern "C" __global__ void owl_gemm_i8w_a16_tc_mt_bf16(
     __nv_bfloat16* __restrict__ y) {
     owl_gemm_i8w_a16_tc_mt_body<__nv_bfloat16, true>(w, sw, x, rows, cols, tokens, y);
 }
+
+// ============================================================================
+// **W8A16 多头 GEMM —— M 分块版（MT）**
+//
+// 与上面 `owl_gemm_i8w_a16_tc_*` **同一条算术**（int8 权重在 shared，MMA
+// fragment 在寄存器里展开成 f16/bf16，激活保持 f16/bf16 ⇒ 精度仍是 W8A16），
+// 唯一区别是 **M 方向分块**：上面那版把 M 钉死在 16 行，prefill 的大 m 只能
+// 退到 f16 备份权重（多 +0.75GB 且带宽翻倍）。本版让一个 CTA 一次吃
+// **BM = 64 行 token**，B tile（权重）在 shared 里服务这 64 行 —— 权重读量
+// 从 `m/16` 遍降到 `m/64` 遍。
+//
+// # Tile
+//   M = 64（4 × m16；token 数不足补零）; N = 64 行权重 / CTA（8 warp × 8 行）;
+//   K_TILE = 64 + **双缓冲 cp.async**；A shared `2×64×72`（f16/bf16）；
+//   B shared `2×64×80`（int8）；out shared `64×64`；静态 shared ≈ 36 KB
+//   ⇒ 2 block/SM（sm86 48KB 静态顶）。
+//   grid = (ceil(rows/64), ceil(tokens/64)) —— 每个 CTA 各自独占一段 M。
+//
+// 契约与 a16 版逐字相同（`sw [rows]` per-row 对称 + A 不量化 ⇒ 与 f16 备份
+// 只是 int8 权重解包的舍入差，不是 W8A8 的激活税）。
+// 约束：`cols % 16 == 0`；`tokens >= 2`；`rows > 0`。
+// ============================================================================
+
+#define OWL_A16MT_BM 64
+#define OWL_A16MT_BK 64
+#define OWL_A16MT_A_STRIDE (OWL_A16MT_BK + 8)
+#define OWL_A16MT_B_STRIDE (OWL_A16MT_BK + 16)
+// **BN = 128**（2026-12-04 单算子台定谳）：每 warp 管 2 个 n8 段 ⇒ 同一个
+// A fragment 服务 2 个 MMA，A 方向的 LDS 读按 FLOP 摊薄一半。
+// 基线（BN=64）实测 61 TFLOPS = sm89 f16 峰值 30%，且与 m 无关（69 GB/s
+// 远未触带宽墙）⇒ 瓶颈就是 A/B 的 shared 读，与 MMA 速率不匹配。
+#define OWL_A16MT_ROWS_PER_BLOCK 128
+#define OWL_A16MT_M_TILES 4
+#define OWL_A16MT_WARPS 8

@@ -122,6 +122,77 @@ extern "C" __global__ void NAME PARAMS {                                        
 }
 
 
+// ---- **rmsnorm × 4 直写拼接缓冲**（2026-12-06 刀 A 附刀）──────────────
+//
+// 用途：Qwen4 hyper-connection 的 `4×[T,H] rmsnorm → concat [T,4H]`（每层一次）。
+// 旧形态 = 4 发 rmsnorm + 1 发 concat（concat 再读 4×[T,H]、写 [T,4H]，15 MB 级
+// 往返）。本档把 5 发并成 1 发：blockIdx.y = 流号，归约/写值与 `owl_rmsnorm_f16`
+// **逐字同源**（同一 `owl_block_sum`、同一 VEC 路、同一 blockDim）⇒ **逐位一致**，
+// 只是输出地址按拼接布局落（`out[row*4n + st*n]`）。
+extern "C" __global__ void owl_rmsnorm_concat4_f16(
+    const __half* __restrict__ x0,
+    const __half* __restrict__ x1,
+    const __half* __restrict__ x2,
+    const __half* __restrict__ x3,
+    const __half* __restrict__ a0,
+    const __half* __restrict__ a1,
+    const __half* __restrict__ a2,
+    const __half* __restrict__ a3,
+    __half* __restrict__ out,     // [T, 4n]（按流号分列块）
+    const int n, const float eps, const int w_off) {
+    extern __shared__ float smem[];
+    const int row = blockIdx.x;
+    const int st = blockIdx.y;
+    const __half* x = (st == 0 ? x0 : (st == 1 ? x1 : (st == 2 ? x2 : x3)));
+    const __half* alpha = (st == 0 ? a0 : (st == 1 ? a1 : (st == 2 ? a2 : a3)));
+    const __half* xin = x + (size_t)row * n;
+    __half* y = out + (size_t)row * (size_t)(4 * n) + (size_t)st * (size_t)n;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const int VEC = (int)(16 / sizeof(__half));
+    const bool vec_ok = ((n % VEC) == 0);
+    float local = 0.0f;
+    if (vec_ok) {
+        for (int c = tid * VEC; c < n; c += stride * VEC) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(xin + c);
+            const __half* h = reinterpret_cast<const __half*>(&raw);
+#pragma unroll
+            for (int e = 0; e < VEC; ++e) {
+                const float v = owl_to_float(h[e]);
+                local += v * v;
+            }
+        }
+    } else {
+        for (int c = tid; c < n; c += stride) {
+            const float v = owl_to_float(xin[c]);
+            local += v * v;
+        }
+    }
+    const float ss = owl_block_sum<__half>(local, smem, tid, stride);
+    const float inv = rsqrtf(ss / (float)n + eps);
+    if (vec_ok) {
+        for (int c = tid * VEC; c < n; c += stride * VEC) {
+            const uint4 xr = *reinterpret_cast<const uint4*>(xin + c);
+            const uint4 ar = *reinterpret_cast<const uint4*>(alpha + c);
+            const __half* xh = reinterpret_cast<const __half*>(&xr);
+            const __half* ah = reinterpret_cast<const __half*>(&ar);
+            uint4 ov;
+            __half* oh = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+            for (int e = 0; e < VEC; ++e) {
+                const float a = w_off ? (owl_to_float(ah[e]) + 1.0f) : owl_to_float(ah[e]);
+                oh[e] = owl_from_float<__half>(owl_to_float(xh[e]) * inv * a);
+            }
+            *reinterpret_cast<uint4*>(y + c) = ov;
+        }
+    } else {
+        for (int c = tid; c < n; c += stride) {
+            const float a = w_off ? (owl_to_float(alpha[c]) + 1.0f) : owl_to_float(alpha[c]);
+            y[c] = owl_from_float<__half>(owl_to_float(xin[c]) * inv * a);
+        }
+    }
+}
+
 OWL_RMSNORM_KERNEL(owl_rmsnorm_f32, float, (const float* x, const float* alpha, float* out, const int n, const float eps, const int w_off))
 OWL_RMSNORM_KERNEL(owl_rmsnorm_f16, __half, (const __half* x, const __half* alpha, __half* out, const int n, const float eps, const int w_off))
 OWL_RMSNORM_KERNEL(owl_rmsnorm_bf16, __nv_bfloat16, (const __nv_bfloat16* x, const __nv_bfloat16* alpha, __nv_bfloat16* out, const int n, const float eps, const int w_off))

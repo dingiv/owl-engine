@@ -150,11 +150,48 @@ pub fn cu_params_of(src: &str, name: &str) -> Option<(String, &'static str)> {
         let end = clean[start..].find(')')? + start;
         return Some((clean[start..end].to_string(), "宏"));
     }
-    // 形态 3:字面核 `extern "C" __global__ void <name>(…)`
-    let anchor = format!("__global__ void {name}(");
-    let start = clean.find(&anchor)? + anchor.len();
-    let end = clean[start..].find(')')? + start;
-    Some((clean[start..end].to_string(), ""))
+    // 形态 3:字面核 `extern "C" __global__ [属性…] void [属性…] <name>(…)`
+    //
+    // 属性夹在中间的写法（`__global__ void __launch_bounds__(256) name(` / 
+    // `__global__ __launch_bounds__(256) void name(`）合法且在用 —— 2026-12-08
+    // 起本解析器按**结构**扫（与 `build.rs` 的 R1 扫描器同一判据），否则
+    // “核编得出来但门找不到入口”。
+    for (g, _) in clean.match_indices("__global__") {
+        let rest = &clean[g + "__global__".len()..];
+        let Some(v) = rest.find("void") else { continue };
+        let mut tail = &rest[v + "void".len()..];
+        // 跳过 `__launch_bounds__(…)` 一类属性（按括号组配平，最多 4 层）
+        for _ in 0..4 {
+            tail = tail.trim_start();
+            if !tail.starts_with("__") {
+                break;
+            }
+            let Some(p) = tail.find('(') else { break };
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, c) in tail[p..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(p + i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(e) = end else { break };
+            tail = &tail[e..];
+        }
+        tail = tail.trim_start();
+        let Some(after) = tail.strip_prefix(name) else { continue };
+        let Some(params) = after.strip_prefix('(') else { continue };
+        let end = params.find(')')?;
+        return Some((params[..end].to_string(), ""));
+    }
+    None
 }
 
 // ============================================================================

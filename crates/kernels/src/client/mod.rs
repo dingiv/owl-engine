@@ -191,6 +191,8 @@ pub mod marlin;
 /// NVFP4 GEMM face(feature=nvfp4,随 `arch-sm120`)
 #[cfg(feature = "nvfp4")]
 pub mod nvfp4;
+/// PLE lookup/gate/conv face (UVA host table)
+pub mod ple;
 #[cfg(feature = "xqa")]
 pub mod xqa;
 /// FlashInfer 槽序签名 + scale 编码(ungated:models 零 feature 消费方
@@ -358,6 +360,14 @@ mod tests {
                 crate::family::cublas::GEMM_F16_DST,
                 crate::client::cublas::PARSE_SLOTS_DST,
             ),
+            (
+                crate::family::cublas::GEMM_F16_BIAS,
+                crate::client::cublas::PARSE_SLOTS_BIAS,
+            ),
+            (
+                crate::family::cublas::GEMM_F16_GELU_BIAS,
+                crate::client::cublas::PARSE_SLOTS_BIAS,
+            ),
         ]);
         #[cfg(feature = "marlin")]
         cases.extend([
@@ -482,6 +492,9 @@ mod tests {
             crate::family::cublas::GEMM_BF16,
             // 写列窗臂(W-2d):有独立 PARSE_SLOTS_DST;此前漏登覆盖门
             crate::family::cublas::GEMM_F16_DST,
+            // bias epilogue 臂(2026-12-07)
+            crate::family::cublas::GEMM_F16_BIAS,
+            crate::family::cublas::GEMM_F16_GELU_BIAS,
         ]);
         #[cfg(feature = "marlin")]
         want.extend([
