@@ -147,6 +147,21 @@ engine 侧原来的 `blocks.rs` / `prefix_cache.rs` **已整文件删除**(§9.5
 - 盘层**已接线**(S6:`attach_disk` / `adopt_disk_*` / spill / fill),不再是"未接线";
 - 历史挂账清单集中在本包 `docs/devlog/memory/store.md` **§20**。
 
+### 验收场景（真机端到端）
+
+无卡单测 + 计划面台账见 `tests/README.md`；真机多会话/树形/容量墙场景：
+
+```text
+A/B/C 三会话轮转          tools/fixture/snap_recall.py perf
+树形分叉 + 叶追问         tools/fixture/snap_recall.py tree
+三池灌满后回问            tree --pressure N --pressure-tokens M
+池满不拒绝（需求 ≤ 池）    perf --ctx-tokens 50000/60000
+双会话并发门              tools/fixture/two_session_concurrency.py
+召回正确性对拍            snap_recall.py probe / probe_compare
+```
+
+场景拓扑、判据与 2026-12-04 实测数据见 `tests/README.md` §七。
+
 ### 现行 API（2026-11-18）
 
 ```text

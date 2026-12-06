@@ -407,41 +407,19 @@ impl Ingress {
                         snaps.extend(s.tail_snap);
                     }
                     if let Some(first) = t.deletion.as_ref().and_then(|d| d.first()) {
-                        // **删图轮也要保护复用前缀**（2026-11-29 真机定谳）：
-                        // leave-gap 的坐标系与旧 padded 链不同，旧实现直接跳过
-                        // 命中计算 ⇒ queued turn 的 150K 前缀不在 protect_chains
-                        // ⇒ store 为腾 96 页把整条 150K 链当一张 Host 票下沉，
-                        // 下一拍再整链 swap-in（TTFT 6s 级）。
+                        // **删图轮保护整条旧链**（2026-12-02 真机）：
+                        // leave-gap 的 PageMap 需要从根到旧尾的每一块，才能把
+                        // 删除点之后的后缀映射到新链。只保护“树命中前缀”时，
+                        // 首个缺块会把命中面截断（1846→1950→1958 前移），store
+                        // 随后把缺块后的旧段当冷缓存逐掉 ⇒ 缓存逐轮下滑、
+                        // 重算 25k+ token（15–30s）。
                         //
-                        // 保护“第一段删除之前”的旧前缀：删除检测已保证逐 token
-                        // 相同；幸存后缀只占少数页，下一拍按普通 tail 驱逐即可。
+                        // `Protected.chains` 是**软保护**：允许 Host/Disk 降级，
+                        // 只有 Drop 阶段按内容底线拒绝 —— 不会把整链钉死在 GPU。
                         let a = first.a;
                         if a > 0 && a.is_multiple_of(page) {
-                            // 先克隆命中前缀再调 `match_prefix_tagged`：后者要
-                            // `memory.bank`，不能与 `session_opt` 的借用重叠。
-                            let prefix = memory
-                                .bank
-                                .session_opt(t.session_id)
-                                .filter(|s| {
-                                    a <= s.tokens.len()
-                                        && a <= t.prompt_ids.len()
-                                        && s.tokens[..a] == t.prompt_ids[..a]
-                                })
-                                .map(|s| {
-                                    (
-                                        s.tokens[..a].to_vec(),
-                                        crate::img_evict::block_tags_pos(
-                                            a,
-                                            page,
-                                            &s.img_spans,
-                                            &s.positions,
-                                        ),
-                                    )
-                                });
-                            if let Some((tokens, tags)) = prefix {
-                                let (hit, _) = memory.bank.match_prefix_tagged(&tokens, &tags)?;
-                                let n = hit.matched_blocks.min(hit.hashes.len());
-                                chains.extend(hit.hashes[..n].iter().copied());
+                            if let Some(s) = memory.bank.session_opt(t.session_id) {
+                                chains.extend(s.block_hashes.iter().copied());
                             }
                         }
                     } else if t.positions_gap {
@@ -484,6 +462,13 @@ impl Ingress {
         }
         snaps.sort_unstable();
         snaps.dedup();
+        // **快照与边界 KV 同生共死**（2026-12-02 真机）：只保护快照键时，
+        // store 可以把它的边界 KV 块当冷缓存 Drop；下一轮整链命中缺这一块，
+        // image leave-gap 整条失效（缓存 80k → 55k，重算 25k+ token）。
+        // 保护边界块 = 允许 Host/Disk 降级，Drop 阶段不能越过它。
+        chains.extend(snaps.iter().map(|k| k.boundary()));
+        chains.sort_unstable();
+        chains.dedup();
         Ok(owl_store::Protected { chains, snaps })
     }
 }

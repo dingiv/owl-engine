@@ -117,14 +117,17 @@ snap_device_slots = 0
 snap_msg_delim = ""
 # 每会话持久快照上限（Tail + History；必须 >=1；0 不再合法）
 snap_session_cap = 30
+# 快照密度：每 N 页（1 页 = 32 token）期望一张；锚点（链尾/分叉）不受密度约束。
+# 0 = 关密度（只保留消息边界点）。装不下时规划器先放宽间距（×2）再削点。
+snap_density_pages = 128
+# 分叉边界钉成 Fork 角色（分支复用的唯一入口，最后淘汰）
+snap_pin_fork = true
 # 最近 snap_tail_keep 张连续保留；更早的点按 token 位置均匀选 History。
 # ⚠️ image_evict=true 时必须 snap_tail_keep <= snap_device_slots：否则 Tail 落宿主，
 # image_evict 的恢复点会在首 token 前回灌（实测 2.7s swap / TTFT 8s）。
 snap_tail_keep = 12
 # 单会话 GPU 快照上限（0 = 不额外限制）。
 snap_session_device_cap = 0
-# 宿主快照预热张数（0 = 不预热）。
-snap_host_prewarm = 0
 
 # ---------------------------------------------------------------------------
 # [spec] —— 投机解码

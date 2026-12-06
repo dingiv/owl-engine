@@ -3768,6 +3768,10 @@ cargo test -p owl-store --test store_e2e
 
 ### 37.3 当前未收口（明确记账）
 
+> **2026-12-02 续**：快照生命周期相关条目已由 §38 接管；本节保留为历史现场，
+> 不再作为施工清单。§38 的 A2/A3 完成后，本节 1/2/3 应逐条回填“已收口”或
+> “被哪条替代”。
+
 1. `crates/engine/src/sched/scheduler.rs` 的 image-delete 旧快照仍是单独
    `drop_snap_asset_for_admit`。它对应被删图片的旧身份，不是普通
    session 过期；尚未走统一过期入口。
@@ -3823,3 +3827,947 @@ cached_tokens = 63104 / prompt 67628
 
 这条属于 **image-gap 布局自洽**，不是 session 配对过期；保留在 §37.5 以免和
 §37.3 的未收口项混淆。
+
+---
+
+## 38. 快照生命周期与 holder 引用（2026-12-02 施工清单）
+
+> **状态：A0–A7 已完成；B0–B5 分支账已于 2026-12-03 D1 整体删除（见 §40）；B6 公共 session/branch 已撤回。** 工作树复用 `packages/owl-worktrees/hemingway-quality`
+> （不新建工作树），分支 `fix/store-snapshot-lifetime`，基线 `0e244934`。
+> 触发：`0e244934` 把一次 `身份未登记:快照` 的 500 改成 WARN + 清槽，
+> 但没有改变“快照单 owner、无引用计数”的根因；旧现场同一 key
+> `14818174666155594485` 在 turn 78/83–86/124 反复出现，说明账/槽/引擎引用
+> 已经漂移。
+>
+> **总原则：先让 store 承认“一个 key 可以有多个 holder”，再谈 drop。**
+> 不允许继续在 drop 调用点逐个补 `protected.contains(key)`；保护面是策略，
+> holder 才是生命周期不变量。
+
+### 38.1 目标模型
+
+```text
+SnapKey = 内容边界身份（可跨 session 共享）
+SnapEntry.holders = Set<SnapHolder>
+SnapHolder = Session(u64) | Turn(u64)
+
+holders 非空  ⇒ 内容不可 Drop
+holders 为空  ⇒ 才是真正的无主缓存，可 Drop
+```
+
+- `Session` holder：会话布局键 / 尾锚点（软引用，可下沉 Host/Disk）。
+- `Turn` holder：活跃 turn 的恢复点 / 正在 capture 的目标（硬 pin，
+  不可 Drop，也不可被 admission Replace）。
+- `SnapEntry.session` 只保留为报告面“主归属”，**不再承担生命周期判断**。
+- 共享 key 的 `role/depth` 仍按最新布局更新；holder 集合独立累积。
+
+### 38.2 施工顺序（一次只做一项）
+
+| 序 | 项 | 依赖 | 状态 | 最小验收 |
+|---|---|---|---|---|
+| A0 | holder 账骨架（store-only，零行为变化） | — | `[x]` | `owl-store --lib` + holder 单测 |
+| A1 | capture/carry/reclassify 接 Session holder | A0 | `[x]` | 两 session 共享 key 单测 |
+| A2 | drop 改成 release；`drop_snap` 拒绝非空 holder | A1 | `[x]` | idle A/B 共享淘汰单测 |
+| A3 | Turn holder / active restore 保护（A2 已提前接 release/rekey） | A2 | `[x]` | 两 active turn 共享恢复点 |
+| A4 | Host/Disk 淘汰统一过滤 holder | A3 | `[x]` | 共享 key 不被 Host/Disk 删 |
+| A5 | drop plan/commit + pool/state 对账 | A4 | `[x]` | 幽灵槽不再产生；`drop.idempotent=0` |
+| A6 | KV plan/apply 过度驱逐收口（同类问题，独立刀） | A5 | `[x]` | `need=1027/out_span=5216` 回放不再 500 |
+| A7 | 真机长跑压力门 | A5/A6 | `[x]` | 20 会话 × 30 轮硬门 |
+
+### 38.3 A0：holder 账骨架
+
+**状态（2026-12-02）**：已落。`SnapHolder`/`holders`/`generation` 与
+`add/remove/查询` 已进 `crates/store/src/state.rs`；`SnapEntry` 改为
+`Clone`（不再 `Copy`）；`StateStats` 新增 `snaps_held/snaps_shared/
+snaps_turn_pinned`。**未接 engine，未改任何 drop/evict 行为。**
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     242 passed
+cargo test -p owl-store           242 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过（仅存量 dead_code 警告）
+```
+
+**改动**
+
+- `crates/store/src/state.rs`：新增
+  ```text
+  enum SnapHolder { Turn(u64), Session(u64) }
+  SnapEntry.holders: BTreeSet<SnapHolder>
+  SnapEntry.generation: u64
+  ```
+- 新增只读/记账 API：
+  ```text
+  add_snap_holder(key, holder) -> bool
+  remove_snap_holder(key, holder) -> bool
+  snap_holders(key) -> Option<&BTreeSet<SnapHolder>>
+  snap_holder_count(key) -> Option<usize>
+  snap_is_shared(key) -> bool
+  ```
+- `SnapEntry` 不再 `Copy`；相关构造/测试按 `Clone` 调整。
+- **本步不改任何 drop/evict 行为**；`session` 字段仍在，旧逻辑照跑。
+
+**门**
+
+```text
+holder_add_remove_is_idempotent
+holder_set_distinguishes_session_and_turn
+holder_histogram_visible_in_state_stats
+cargo test -p owl-store --lib
+```
+
+**通过判据**：现有 240 个 store 单测不动行为全绿；新增 holder 单测通过。
+
+### 38.4 A1：Session holder 接线
+
+**状态（2026-12-02）**：已落。`register_snap_owned*` 对非零 session
+自动登记 `Session` holder；`reclassify_snap_for_session` 在 carry/reconcile
+时补登记；`detach_session` 只移除本会话 holder；`session_snap_keys` /
+`session_persistent_snap_at` / `session_live` 改按 holders 过滤。engine 的
+submit、reconcile、image-remap 三处 reclassify 已切到带 session 的口。
+
+**A1 临时安全门**（A2/A4 会收口，不是最终形态）：
+
+- `evict_candidates` 暂不把共享 key / `Turn` pin 放进全局淘汰面；
+- `admit_snap` 的 History/Tail victim 只接受“本会话唯一 holder”或 legacy 无 holder；
+- `rekey_snap` 对共享 key 返回 `false`；
+- 旧 drop 路径遇到共享 key 记 `store.snap.shared_drop_skipped` 并跳过；
+- 盘层 session 感知淘汰暂不选共享/Turn pin key。
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     248 passed
+cargo test -p owl-store           248 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+```
+
+**改动**
+
+- `register_snap_captured(...)` 同时 `add_snap_holder(key, Session(sid))`。
+- `reclassify_snap(key, role)` 增加会话参数（或新口
+  `reclassify_snap_for(session, key, role)`），submit / reconcile / layout
+  重算都走带 session 的口。
+- `AgentSession` 携带/沿用 key 的每条路径必须 `add_snap_holder`：
+  capture、`carry_msg_snap_keys`、`tail_snap` 回填、`admit_snap Touch`。
+- `detach_session(session)` 改为 `remove_snap_holder(Session(session))`，
+  不再直接把 `SnapEntry.session` 清成 `NO_SESSION`。
+- `session_snap_keys(session)` / `session_persistent_snap_at(session)` /
+  `session_live(session)` 改为按 `holders.contains(Session(session))` 过滤。
+
+**门**
+
+```text
+session_snap_keys_follow_holders_not_primary_owner
+reclassify_for_session_attaches_holder
+rekey_shared_key_is_rejected
+shared_host_snapshot_rekey_is_rejected_before_moving_content
+shared_and_turn_pinned_keys_are_not_global_evict_candidates
+admission_replace_skips_shared_victim
+re_register_adds_holder_and_bumps_generation
+```
+
+**通过判据**：A、B 共用 key；`detach(A)` 后 B 的 `session_snap_keys` 仍含 key，
+且 `snap_holders` 仍含 `Session(B)`。
+
+### 38.5 A2：drop 改 release（本刀的核心）
+
+**状态（2026-12-02）**：已落。`StateStore::drop_snap` 对非空 holder 返回
+`Busy`；新增 `drop_snap_force` 只给缓存淘汰路径（移除 holder 并返回）；
+`Rel::release_snap` / `Store::release_snap_for_session` 走“减引用，最后一个
+holder 才物理出账”。session 快照清理、zero-reuse、admission 旧布局、
+reconcile、image-delete 全部改走 release；`drop_snap_asset_for_admit`
+只留作无主/force 兜底。
+
+**A2 后仍未结案**：active turn 的 `last_snap` 还没有 `Turn` holder（A3），
+所以全局/分层 force-drop 仍可能删到一个活跃恢复点；A2 不能单独上线。
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     250 passed
+cargo test -p owl-store           250 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib snapshot_management_eviction_demo  1 passed
+```
+
+**改动**
+
+- `StateStore::drop_snap(key)` 在 `holders` 非空时返回
+  `StoreError::Busy("快照仍有 holder")`；新增 `drop_snap_unowned(key)`
+  只允许空 holder。
+- 新增语义口：
+  ```text
+  release_snap(session/turn, key) -> SnapRelease
+  SnapRelease { released: bool, dropped: Option<SnapAssetDrop>, remaining: usize }
+  drop_snap_force(key) -> (bytes, holders)   // 仅缓存淘汰 force 失效
+  ```
+  最后一个 holder 释放时才真正出账/返回盘路径；否则只减引用。
+- `Memory::drop_session_snapshots` / `drop_session_snapshots_after` 改成
+  `release_session_snapshots*`：先释放该 session 的全部 holder，再对
+  `remaining == 0` 的 key 执行物理清理。
+- `evict_queued_session_cache` 同上。
+- `protected_snaps_for_drop` 暂时保留，但**不再作为正确性依赖**；A4 后
+  降为策略提示。
+
+**门**
+
+```text
+drop_snap_refuses_holders_until_released
+release_shared_snapshot_keeps_content_until_last_holder
+snapshot_management_eviction_demo
+```
+
+**通过判据**：淘汰 A 后 B 的 key 仍在账；淘汰 B 后内容才消失；日志中
+`store.snap.drop.idempotent` 不再增长。
+
+### 38.6 A3：Turn holder / active restore 保护
+
+> A2 已提前把 admission / reconcile / image-delete 的 **release** 与共享
+> rekey 拒绝接好；本节只剩 active turn 的硬 pin 与 victim 保护。
+
+**状态（2026-12-02）**：已落。
+
+- `start_one` 在 push ActiveTurn 前 pin `restore_key`；
+- `capture_snap_at_boundary` 用 `replace_turn_snap`：先 pin 新键，再释放旧键；
+- `reconcile_active_snap_layout` 换 `last_snap` 时同步替换 Turn pin；
+- `store_state_slot` 保护所有 active `last_snap`，池内 LRU 兜底遇到 Turn pin
+  一律跳过；当前 turn 的旧 Tail 仅在 `allow_supersede` 下先释放 Turn pin；
+- `admission_protect` 纳入 active `last_snap`；
+- `complete` / `abandon_active` 走 `release_turn_snaps` 兜底释放；
+- `turn_snap_keys` / `snap_has_turn_holder` / `snap_has_any_turn_holder` 已加。
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     251 passed
+cargo test -p owl-store           251 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib idle_anchor_eviction_keeps_snapshot_prefix  1 passed
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib state_hook_slot_offload_and_resident_roundtrip  1 passed
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib snapshot_management_eviction_demo  1 passed
+```
+
+**已落清单**
+
+- `start_one`：push ActiveTurn 前 pin `restore_key`（Turn holder）。
+- `capture_snap_at_boundary`：capture 登记后立即 `replace_turn_snap`
+  （先 pin 新、后释放旧；单线程无中间空窗）。
+- `reconcile_active_snap_layout`：`last_snap` 换键同步替换 Turn pin。
+- `store_state_slot`：保护所有 active `last_snap`；池内 LRU 兜底遇到
+  Turn pin 跳过；当前 turn 旧 Tail 仅在 `allow_supersede` 下先释放。
+- `admission_protect`：纳入 active `last_snap`。
+- `complete` / `abandon_active`：`release_turn_snaps` 兜底释放本 turn 全部 pin。
+- `admit_snap`：Turn pin / 共享 victim 不选；`snap_victim_order` 已由
+  `evict_candidates` 过滤 Turn pin。
+
+**门**
+
+```text
+turn_pin_blocks_global_evict_and_keeps_session_after_release
+admission_replace_skips_shared_victim
+rekey_shared_key_is_rejected
+snapshot_management_eviction_demo
+idle_anchor_eviction_keeps_snapshot_prefix
+state_hook_slot_offload_and_resident_roundtrip
+```
+
+**待补**：两个 active turn 共享同一恢复点的真机/合批门放 A7；当前
+engine 侧只做了启动臂、capture 臂和 Turn pin 兜底释放的编译/CPU 门。
+
+### 38.7 A4：Host / Disk 层统一过滤（已落）
+
+**最终策略（比初稿更细，避免 host 满死锁）**
+
+```text
+无主                      -> Drop 允许
+唯一 Session 软 holder    -> 优先 Host/Disk；无下一层时允许 Drop（force 失效）
+共享 key（>=2 holder）    -> 永不 Drop；只可 Host/Disk
+Turn pin                  -> 永不 Drop；只可 Host/Disk
+Disk 最后一份             -> 只允许无主删除
+```
+
+`Session` 是缓存软引用：force-drop 后 engine 下一次 reclassify/reconcile
+会清残影；`Turn` 是恢复点硬 pin，任何 Drop 都不允许。
+
+**落点**
+
+- `StateStore::snap_drop_allowed(key)`：无主或单 Session holder。
+- `plan_gpu_only` / `plan_gpu_host_disk` 的 `Sink::Drop` 先过
+  `snap_drop_allowed`；Host/Disk 票不过滤软 holder。
+- `evict_snap_host_bytes` / `evict_one_snap_host` / `plan_snap_offload`
+  的 host 淘汰只选 `snap_drop_allowed` 的 key。
+- `snap_disk_plan_evict_sessions` / `..._excluding_sessions` 只选
+  **无 holder** 的盘上快照；盘副本是最后一份，不能因软引用被删。
+- `StateStore::evict_candidates` 仍排除共享/Turn pin；单 Session 软 holder
+  可进入候选。
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     252 passed
+cargo test -p owl-store           252 + 5 + 18 passed（1 ignored）
+soft_held_snapshot_prefers_host_then_drop_without_lower_tier
+host_eviction_respects_snap_role_before_lru
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+```
+
+**通过判据**：Host/Disk 压力下共享/Turn 快照只搬不删；单 Session 软
+快照有下一层时先下沉，无下一层时允许 Drop 并由 engine 清残影。
+
+### 38.8 A5：drop 顺序与 pool/state 对账（已落）
+
+**状态（2026-12-02）**：已落。
+
+- `SnapDropPlan` + `Rel::plan_drop_snap`（零副作用）/ `commit_drop_snap`
+  （复核 tier、holder 只减不增）。
+- `drop_snap_asset` 改走 plan/commit；共享/Turn pin 在 plan 阶段 `Busy`。
+- engine `drop_snap_asset_for_admit`：
+  ```text
+  plan -> 校验设备槽 -> commit -> finish(清槽/unlink)
+  ```
+  设备槽缺失时**不会先删 state**。
+- release 路径（Session / Turn holder）增加“最后一个 holder + Gpu”预检：
+  槽缺失时拒绝 release，不制造半态。
+- 新增三层对账：
+  ```text
+  StateStore::snapshot_tiers()
+  Rel::check_snapshot_invariants()       // Host/Disk 内容是否与 state 一致
+  Memory::check_snapshot_invariants()    // + rank0/rank1 pool slot 对账
+  ```
+  `complete` / `abandon_active` 调 `audit_snapshot_invariants`：不一致
+  WARN + `store.snap.invariant_violation`，不改变 turn 结果。
+- `drop.idempotent` 仍是兜底指标；A7 才把它设为硬门 0。
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     254 passed
+cargo test -p owl-store           254 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib idle_anchor_eviction_keeps_snapshot_prefix  1 passed
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib state_hook_slot_offload_and_resident_roundtrip  1 passed
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib snapshot_management_eviction_demo  1 passed
+```
+
+**门**
+
+```text
+plan_drop_snap_is_side_effect_free_and_commit_rechecks_holders
+plan_drop_snap_rejects_shared_and_invariant_reports_missing_host
+drop_snap_refuses_holders_until_released
+release_shared_snapshot_keeps_content_until_last_holder
+```
+
+**通过判据（A5 范围内）**：plan 不动账；计划后新增 holder = Busy；
+设备槽缺失时 state 保留；Host/Disk 对账能报出缺失。`drop.idempotent=0`
+留 A7 真机长跑作为硬门。
+
+### 38.9 A6：KV plan/apply 过度驱逐（已落）
+
+> 这不是快照 holder 的替代；它是 2026-12-01 复盘中仍未修的
+> `need=1027 / out_span=5216` 问题。
+
+**状态（2026-12-02）**：已落。
+
+- `plan_capacity` 出单后统一过 `sanitize_kv_tickets`：
+  - 同拍 KV 票按 `chain` 去重（同一链只留第一张）；
+  - `Host` / `Drop` 设备票总 span 封顶 `kv_goal + 64`；
+  - `Disk` 票不占设备预算（它搬的是宿主前缀，不是设备槽）；
+  - `HostPressure` 不按设备槽预算截断。
+- `apply_verdict` 的 KV `Sink::Drop`：
+  - `Busy` = 跳过；
+  - `Unknown` = 计划后链已出账 ⇒ 记
+    `store.kv.drop.stale_ticket` 并跳过，不再把过期票升级成 turn 500；
+  - 其余错误仍上抛。
+- 当前门是 store 级计划/执行门；2026-12-01 的
+  `need=1027 / out_span=5216` **真实回放**留 A7（需要真实引擎/长会话）。
+
+**实测**
+
+```text
+cargo test -p owl-store --lib     255 passed
+cargo test -p owl-store           255 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib idle_anchor_eviction_keeps_snapshot_prefix  1 passed
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib state_hook_slot_offload_and_resident_roundtrip  1 passed
+```
+
+**门**
+
+```text
+kv_tickets_are_deduped_and_device_budget_capped
+store.kv.drop.stale_ticket（计划后失效票不杀 turn）
+```
+
+**通过判据（算法级）**：同拍同链不重复出票；设备票 span 总量
+≤ `kv_goal + 64`；过期 Drop 票只跳过不 500。真实 1027/5216 回放
+在 A7 完成。
+
+### 38.10 A7：真机长跑硬门（已通过）
+
+**状态（2026-12-03）**：600 请求主体门 + 两个故障注入负例均已通过。3090 Ti TP2 / AWQ W4A8 + 外挂视觉塔 /
+DFlash2 d5 / INT8 KV / `snap_device_slots=8`；`ram_pool_size=4096MiB`、
+`disk_pool_size=8192MiB`，先干净清空盘目录再起服。
+
+**负载**
+
+```text
+20 sessions × 30 turns = 600 请求
+每会话 3 图滑窗：每轮删最老 1 张、补 1 张（owl_evict）
+20 会话混合并发，客户端 2 worker；max_concurrency=2
+每轮 max_tokens=4，random color PNG
+```
+
+```text
+20 sessions × 30 turns
+随机截图 / 图片滑窗删除（owl_evict）
+8 个设备快照槽
+Host / Disk 压力开启
+```
+
+**实测结果**
+
+```text
+requests          600 / 600
+errors            0
+elapsed           204.3s
+cache ratio       93.55%（1,529,280 / 1,634,640）
+身份未登记         0
+invariant_violation 0
+pool/state mismatch 0
+drop-snap 幂等     0
+drop.idempotent   0
+shared_drop_skipped 0
+stale_ticket      0
+no_memory         0
+弃置              0
+```
+
+磁盘/宿主确实被压到：
+
+```text
+snap_gpu   8 条
+snap_host 19 条（约 3.0GB）
+snap_disk 53 条（约 8.44GB，8192MiB 池接近满）
+```
+
+**A7 抓出并修掉的两处**
+
+1. `displace_snap_for_admit` 下沉成功后**没有清设备槽** ⇒
+   state=Host 但 pool 槽仍绑 key，`check_snapshot_invariants` 报
+   `槽有 key 但 state 非 Gpu`。修法：下沉成功后同步清 rank0/rank1 槽。
+   修复后 A7 对账不一致 = 0。
+2. `host_relieve` 遇到旧会话账里已不在树的 KV 身份时把整个 idle
+   offload 拉成 `身份未登记`。修法：`Unknown` 票跳过并记
+   `store.host.relieve_unknown`；目标是腾宿主位，不是重新校验旧身份。
+   修复后 A7 `身份未登记 = 0`、`host.relieve_unknown = 0`。
+
+**故障注入（已补，CPU mock 门）**
+
+```text
+fault_drop_restore_snapshot_falls_back_to_fresh
+  plan 后、begin 前删掉 restore key
+  => Completed，stats.cached_tokens = 0（fresh），不 Failed
+
+fault_drop_capture_victim_skips_and_capture_survives
+  capture 选到 victim 后、处置前删掉 victim
+  => capture 继续，turn Completed，不 500
+```
+
+实测：
+
+```text
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib \
+  fault_drop_restore_snapshot_falls_back_to_fresh        1 passed
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib \
+  fault_drop_capture_victim_skips_and_capture_survives   1 passed
+```
+
+### 38.10.1 B0–B5 回归（2026-12-03）
+
+A7 在 B 系列收口后重跑，验证树型分支账没有破坏生产长跑。
+
+```text
+构建: cargo build --release -p server
+      （先 uv sync --project crates/kernels，GDN Triton AOT 必需）
+档位: AWQ W4A8 + 外挂视觉塔 + DFlash2 d5 + INT8 KV
+      host 4096MiB / disk 8192MiB / snap_device_slots 8
+      max_concurrency 2 / vision.image_evict true
+负载: 20 sessions × 30 turns × 3 图滑窗 / 2 worker / max_tokens 4
+```
+
+```text
+requests          600 / 600
+errors            0
+elapsed           194.3s
+cache ratio       93.55%（1,529,280 / 1,634,640）
+身份未登记         0
+invariant_violation 0
+pool/state mismatch 0
+drop.idempotent   0
+shared_drop_skipped 0
+stale_ticket      0
+no_memory         0
+弃置              0
+host.relieve_unknown 0
+```
+
+压力结果：
+
+```text
+snap_gpu   7 条（约 1.06GB）
+snap_host 21 条（约 3.11GB）
+snap_disk 53 条（约 8.44GB）
+state snaps 80
+```
+
+日志与摘要：
+
+```text
+/tmp/owl-a7-b5-8136.log
+/tmp/a7-summary-1796238569.json
+```
+
+A7 原有 `盘层重挂丢票` WARN 122 条（旧 A7 为 120 条）仍存在，
+属于 image-gap 既有路径；本轮无 ERROR / panic / Xid。
+测试结束后已用新 release 恢复生产 8136：
+`profiles/hemingway-1.5-awq-3090_tp2-vision.local.toml`，host 13312MiB、disk 0。
+
+### 38.10.2 B6 公共协议收口后的 A7 无 session 回归（2026-12-03）
+
+公共 `session` / `branch` 字段撤回后，A7 负载不再向引擎传会话键：
+
+```text
+600/600 requests, 0 errors, 191.7s, cache 93.56%
+20 个内容身份会话，全部 branch_count=1
+身份未登记 / invariant / pool-state mismatch / drop.idempotent
+stale_ticket / no_memory / 弃置 / host.relieve_unknown 全 0
+```
+
+测试档与之前一致（3090 Ti TP2 / AWQ W4A8 / DFlash2 d5 / INT8 KV /
+host 4096MiB / disk 8192MiB / snap 8 / concurrency 2 / image_evict）。
+
+短 prompt 无 session 的内容匹配验证：
+
+```text
+122 tok prompt -> 第二轮 138 tok，cached=64
+```
+
+> 早期 B6 的 `branch` HTTP 实验已撤回：OpenAI Chat Completions 没有
+> session/branch；引擎现在按 prompt 内容匹配会话与前缀。
+
+### 38.11 文件地图
+### 38.11 文件地图
+
+```text
+crates/store/src/state.rs                 SnapEntry / holders / drop_snap
+crates/store/src/rel/snapshot.rs           register/rekey/drop 门面
+crates/store/src/rel/state.rs              release / admit / onload / offload
+crates/store/src/rel/disk.rs               disk holder 过滤
+crates/store/src/hooks.rs                  evict_candidates → Sink 约束
+crates/store/src/session/facade/snap.rs    session 语义口
+
+crates/engine/src/running/memory/eviction.rs      release_session_snapshots
+crates/engine/src/running/memory/snapshot.rs      reconcile / displace / drop 顺序
+crates/engine/src/running/admission.rs             submit 布局重算
+crates/engine/src/running/snapshot_runtime.rs     capture pin / slot
+crates/engine/src/running/store_runtime.rs        store_state_slot / recall
+crates/engine/src/sched/scheduler.rs               image-delete / cache_asset_missing
+```
+
+### 38.12 禁止事项
+
+1. 不再新增“某个 drop 调用点 + protected.contains”作为正确性修复；
+   保护面只能作为策略提示。
+2. 不允许 `drop_snap` 在 holders 非空时静默成功。
+3. 不允许把 `身份未登记` 统一吞成 skip；只有缓存资产缺失可以 fresh。
+4. 不允许共享 key 直接 `rekey`；必须返回 Busy 并让调用方走替代路径。
+5. 不允许先删 state 再找设备槽；drop 顺序必须可验证。
+6. 不提交、不 push；每项完成先跑最小门，等用户确认再进下一项。
+
+### 38.13 本轮起手式
+
+从 **A0** 开始，只改 `crates/store/src/state.rs` + 对应单测：
+
+```text
+1. SnapHolder + holders 字段 + add/remove/查询
+2. holder 单测
+3. cargo test -p owl-store --lib
+```
+
+A0 不改 engine、不改 drop 行为；A0 全绿后再开 A1。
+
+---
+
+## 39. 树型 session / 分支账（B0–B5，已删除）
+
+> **状态：B0–B5 曾完成，2026-12-03 D1 因引擎零引用且热路径空转整体删除；详见 §40。** 排期在 A5–A7 之后；A5 先把 drop
+> 一致性收口，B 系列再把 session 粒度从“链式”降到“分支式”。B0–B5 建
+> 身份与引用账、显式分支 prune、快照分支 holder/局部布局与 store 级压力门；
+> engine 按 branch 分请求仍属后续接线。
+>
+> 触发：当前 KV 的 `owners: ChainHash -> session` 是**最后登记者单值**；
+> GDN 的 `SnapEntry.session` 是主归属。两者能处理一条链，但树型 session
+> （一个会话多分支）和共享叶（多会话同一叶）会把归属/排序算错。`holders`
+> 已解决“内容不误删”，还没解决“这个资产属于哪个分支”。
+
+### 39.1 目标模型
+
+```text
+BranchId = 一条从根到叶的会话分支（opaque；内含 session + 会话内 seq）
+BranchState {
+    session: u64,          // 策略标签；可为空/只用于报告
+    leaf: ChainHash,
+    last_use: u64,
+    tail_snap: Option<SnapKey>,
+    tail_at: Option<usize>,
+    msg_snaps: Vec<usize>,
+    msg_snap_roles: Vec<SnapRole>,
+    msg_snap_keys: Vec<Option<SnapKey>>,
+}
+
+KV:
+  branches_at_leaf: BTreeMap<ChainHash, BTreeSet<BranchId>>
+  SlotPool.refs 仍是物理内容安全真源
+
+GDN:
+  SnapHolder = Branch(BranchId) | Turn(u64)
+  Session 字段只做报告/兼容，不再做生命周期真源
+```
+
+核心原则：
+
+```text
+淘汰/回收的单位 = branch（叶路径），不是 session
+共享叶 = 多个 branch 的集合；只有全部 branch 可释放时才动
+共享快照的温度 = max(所有 holder 的 last_use)
+```
+
+### 39.2 分支顺序
+
+| 序 | 项 | 依赖 | 状态 | 最小验收 |
+|---|---|---|---|---|
+| B0 | `BranchId` + `BranchState` 骨架（只建账） | A5 | `[x]` | 一 session 两分支可列出 |
+| B1 | KV 叶 ↔ branch 引用集合 | B0 | `[x]` | 共享叶 owner set 正确 |
+| B2 | branch 级 `prune_branch` | B1 | `[x]` | 回收 A1 不动 A2 |
+| B3 | 快照 holder 改 `Branch` | B2 | `[x]` | 共享快照多 branch |
+| B4 | 树型快照布局 / 淘汰温度 | B3 | `[x]` | 热分支阻止冷分支误删 |
+| B5 | 树型压力门 | B4 | `[x]` | 一 session 两分支 + 两 session 共享 |
+| B6 | 公共协议收口 | B5 | `[x]` | 无 session/branch，内容路由 A7 通过 |
+
+### 39.3 B0：BranchState 骨架（已落，2026-12-03）
+
+- `AgentSession.branches: BTreeMap<BranchId, BranchState>`；
+- `BranchState` 持 leaf / tail_snap / tail_at / msg_snaps / roles / keys / last_use；
+- `BranchId` 内含 `session + seq`，避免未来全局 `branches_at_leaf` 跨会话撞号；
+- 保留 `tail_snap` / `msg_snaps` 等 legacy 字段做当前执行态真源，
+  `sync_active_branch()` 在会话触达、链推进、前缀/图像重写、中断/turn 收口、
+  尾删、整段重建时双写分支投影；活跃分支缺失 = 显式 `EngineInvariant`；
+- 新会话 = 一条根分支；`fork_branch` 只复制账（leaf/快照指针），不复制
+  KV/GDN；`remove_branch` 只删非活跃、非根分支的元数据；
+- `rebase` 换链时作废旧分支表，只留新根分支；
+- 不改 eviction、不改 snapshot 生命周期；`SessionAssets` 新增
+  `branch_count / active_branch` 诊断字段。
+
+门（实测）：
+
+```text
+branch_registry_add_remove
+legacy_single_chain_maps_to_one_branch
+two_branches_one_session_visible
+branch_last_use_follows_session_touch
+rebase_resets_branch_table
+fork_rejects_foreign_branch
+
+cargo test -p owl-store --lib     261 passed
+```
+
+### 39.4 B1：KV 叶 ↔ branch 引用（已落，2026-12-03）
+
+- `BranchId` 下沉到 `id.rs`（content id 与 branch id 同屋，`kv` 不再反向依赖 `session`）；
+- `KvStore` 新增：
+  ```text
+  branch_leaf:       BTreeMap<BranchId, ChainHash>
+  branches_at_leaf:  BTreeMap<ChainHash, BTreeSet<BranchId>>
+  ```
+- 新口 `register_chain_owned_branch_tagged`：登记链 + 把分支当前尾挂到最后一个整块；
+  旧 `register_chain_owned*` 保留，按 `BranchId::root(session)` 兼容；
+- `Store::publish_session_chain` 走 active branch；`commit_session_prefix` 复用后重挂尾；
+- `close` / `reset_session_for_rebuild` 摘掉该会话全部分支尾引用；
+  `truncate_session_tail` 把分支尾迁到截断后的新尾；
+- 树条目离开（`drop_chain` / 容量驱逐 / `drop_entry` / prune）统一走
+  `forget_chain`，同时清 `owners` 与 `branches_at_leaf`；
+- `session_of(chain)` 降级为诊断；`EvictCandidate.branches` 携带叶上的完整
+  branch set（B2 起用做分组键）；
+- 前缀缓存关闭时不挂 branch 引用（没有树条目可挂），避免误报。
+
+门（实测）：
+
+```text
+two_sessions_shared_leaf_branch_set
+one_session_two_leaves_both_owned
+reuse_existing_leaf_adds_branch_ref
+drop_leaf_clears_branch_refs
+branch_advance_moves_leaf_ref
+clear_session_branches_removes_all
+evict_candidate_carries_branch_set
+set_branch_leaf_rejects_missing_leaf
+close_clears_kv_branch_refs
+
+cargo test -p owl-store --lib     270 passed
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+```
+
+### 39.5 B2：branch 级 prune（已落，2026-12-03）
+
+```text
+prune_branch_ref(BranchId)
+  -> 从该 branch 的 leaf 向根
+  -> 当前块还有别的 branch 尾引用（共享叶）⇒ 停
+  -> 槽 refs != 1 / 节点有孩子 ⇒ 停
+  -> 只释放这个 branch 的尾枝引用
+```
+
+命名：`KvStore`/`Rel` 已有 `prune_branch(ChainHash)`（旧按链尾），所以分支版
+落名为 `prune_branch_ref`；`Store` 的同名口也只接受非活跃分支，避免把
+legacy 当前执行链单边抽掉。
+
+- `KvStore::prune_branch_ref`：分支身份参与停止判据；
+- `KvStore::prune_session_branches` / `BlockLeg::prune_session_branches`：
+  遍历该 session 的分支（B2 的 `prune_session` 糖，旧按叶扫描口保留）；
+- `BlockLeg` 在 prune 后同步清宿主副本（与旧 `prune_branch` 同款）；
+- `Store::prune_branch_ref`：只允许非活跃分支；成功后把
+  `BranchState.leaf` 同步到剩余尾（全清 = 0），快照布局留给 B3/B4。
+
+门（实测）：
+
+```text
+prune_one_branch_keeps_sibling
+prune_shared_leaf_keeps_other_branch
+prune_stops_at_refs_gt1
+prune_unique_branch_clears_ref
+prune_session_branches_walks_all
+store_prune_branch_ref_keeps_active
+
+cargo test -p owl-store --lib     276 passed
+```
+
+### 39.6 B3：快照 holder 改 Branch（已落，2026-12-03）
+
+- `SnapHolder::Branch(BranchId)` 加入；`Turn(turn)` 仍是硬 pin；
+  `Session(u64)` 保留为旧账/测试兼容，不再承担新 capture 的生命周期；
+- `StateStore` 新增：
+  ```text
+  register_snap_owned_role_branch(...)
+  reclassify_snap_for_branch(...)
+  release_session_snap_holders(...)
+  ```
+  所有 session 过滤（`session_live` / victim / `session_snap_keys` /
+  `session_persistent_snap_at` / detach）改为 **Branch ∪ Session 并集**；
+- 生产路径：`Store::register_snap_captured` 从会话账取 active branch，调用
+  `Rel::register_snap_captured_branch`；`reclassify_snap_for_session` 同样
+  优先走分支；`Store::release_snap_for_branch` 可精确释放一个分支；
+- 会话级释放保留：`Rel::release_snap_for_session` 一次摘掉该会话的
+  Session + 全部分支，最后一个 holder 才物理出账（兼容旧 engine 淘汰路径）；
+- `snap_drop_allowed` 的软 holder 集合扩为 Session/Branch；共享快照
+  （≥2 holder）和 Turn pin 仍不可 Drop。
+
+门（实测）：
+
+```text
+branch_holder_release_keeps_sibling
+shared_snapshot_branch_set
+turn_pin_blocks_branch_release
+session_branch_union_and_detach
+session_release_covers_all_branch_holders
+branch_release_keeps_sibling_and_session_release_drops
+capture_registers_branch_holder
+
+cargo test -p owl-store --lib     283 passed
+cargo test -p owl-store           283 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+GDN_TRITON_BUILD=0 cargo test -p owl-engine --lib \
+  snapshot_management_eviction_demo / \
+  state_hook_slot_offload_and_resident_roundtrip / \
+  idle_anchor_eviction_keeps_snapshot_prefix  各 1 passed
+```
+
+### 39.7 B4：树型快照布局与温度（已落，2026-12-03）
+
+- `SnapEntry` 增加 `holder_use: BTreeMap<SnapHolder, u64>`；
+  `snap_temperature = max(所有 holder 的 use)`，release/detach 时重算；
+- `touch_snap_for_branch(branch, key)` 只抬高该分支温度；共享快照的
+  `EvictCandidate.last_use` 取温度最大值，候选同时携带 Branch 集合；
+- `BranchState::plan_snap_layout(candidates, tail_keep, cap)` 用**该分支自己的
+  候选/depth** 选 Tail/History；`uniform_select_branch` 不跨分支混算；
+- `AgentSession::plan_branch_snap_layout` / `update_branch_snap_layout`
+  支持逐分支写回布局；活跃分支同步 legacy 字段，sibling 不被覆盖；
+- `BranchState.tail_snap` / `tail_at` 保持每分支自己的最新尾锚点。
+
+> 接线边界：当前 engine 主路径仍是 legacy 单链（尚未按 branch 分请求）；
+> B4 先把 store 的分支局部布局/温度 API 与门落好，B5 压力门再验证
+> “一 session 两分支 + 两 session 共享”的端到端行为。
+
+门（实测）：
+
+```text
+tree_session_two_tail_snapshots
+shared_snapshot_hot_branch_blocks_cold_prune
+history_density_is_branch_local
+branch_temperature_reaches_evict_candidate
+
+cargo test -p owl-store --lib     287 passed
+```
+
+### 39.8 B5：树型压力门（已落，2026-12-03）
+
+- 普通整枝 Drop 加入共享叶护栏：`prune_branch(ChainHash)` 遇
+  `branches_at_leaf.len() > 1` 立即停；
+- 新增 `drop_leaf_unowned(tail)`：只有叶上**没有任何 branch 尾引用**且
+  槽 `refs == 1` 才允许 Drop（`KvStore` / `BlockLeg` / `Rel`）；有引用/活跃 = `Ok(false)`，账不变；
+- `BlockLeg` Drop 同步清宿主副本；
+- 树型压力门在 store 层组合验证：
+
+```text
+prune_child_branch_keeps_active_tail_and_kv
+  一 session 分叉 A1/A2；回收 A1 后 A2 的 tail_snap/布局/KV 保留
+
+shared_prefix_different_leaves_prune_one_keeps_other
+  A/B 共享前缀、叶不同；回收 A 的尾不动 B 的尾/共享前缀
+
+shared_leaf_requires_all_branch_release
+  共享叶：drop_leaf_unowned=0；clear A 仍不可 Drop；clear B 后才允许
+
+drop_leaf_unowned_respects_slot_refs
+  槽 refs>1（活跃表）拒 Drop；释放后才允许
+
+shared_snapshot_hot_branch_blocks_cold_prune
+  B4 的温度门：热分支 last_use 保留；冷分支释放不带走内容
+```
+
+实测：
+
+```text
+cargo test -p owl-store --lib     291 passed
+cargo test -p owl-store           291 + 5 + 18 passed（1 ignored）
+GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
+```
+
+> 接线边界：B5 完成的是 **store 级分支压力门**；engine 目前仍走 legacy
+> 单链请求路由。按 branch 分请求、把 `prune_branch_ref`/`drop_leaf_unowned`
+> 接进调度器属于后续引擎接线，不是本卷 B5 的 store 门。
+
+### 39.9 B6：公共协议撤回 session/branch（2026-12-03）
+
+**结论：OpenAI Chat Completions 不需要、也没有 `session` / `branch`。**
+
+vLLM / sglang 的前缀召回方式：
+
+```text
+vLLM   : prompt -> block hash 链 -> 全局 block 命中
+sglang : prompt -> RadixAttention 最长前缀 -> radix 节点命中
+```
+
+两者都不依赖客户端 session；分叉由内容树/radix 树自然产生。
+
+owl 的公共请求面已收口为：
+
+```text
+model / messages / max_tokens / ...（OpenAI 标准字段）
+```
+
+服务面不再读取 `session` 或 `branch`；引擎按 prompt 内容自己做：
+前缀匹配、会话内容身份匹配、GDN 边界召回。`session` 只作为引擎内部
+调度/取消标识（服务面从 Accepted 帧取得），不是客户端必填字段。
+
+B6 早期实现的 `branch` 请求字段、`Turn.branch`、branch 选择链已从
+engine 公开路径撤回；`BranchState`/`select_branch` 仅保留在 store 内部
+测试/后续自动分支研究，不参与当前 OpenAI 请求路由。
+
+A7 无 session 实测（同一 3090 TP2 / AWQ / 图像滑窗）：
+
+```text
+600/600 requests, 0 errors, 191.7s, cache 93.56%
+20 sessions（内容身份自动匹配），全部 branch_count=1
+身份未登记/invariant/drop.idempotent/stale/no_memory/弃置 全 0
+```
+
+因此当前正确口径：
+
+```text
+客户端只发标准 messages；不需要 session，不需要 branch。
+前缀召回由内容树负责，不靠客户端身份。
+```
+
+### 39.10 不做
+
+1. 不把 session id 继续当唯一 owner；`BranchId` 才是一等身份。
+2. 不把 `AgentSession.tail_snap` 单字段硬撑树型；必须升级为 branch 表。
+3. 不在 B 系列里改 drop 事务；A5 先完成 drop 一致性。
+4. 不一次改 KV + GDN；B1/B2 先 KV，B3/B4 再快照。
+
+## 40. 分支账删除与账本锁收口（2026-12-03 D1/D2）
+
+### 40.1 D1：B0–B5 分支账整体删除
+
+判据：引擎对 `BranchId` / `BranchState` / `branch_leaf` / `SnapHolder::Branch`
+**零引用**，但 `sync_active_branch` 仍在 `get_or_create`（每请求）与
+`advance_session_chain`（每次推进链）里克隆 token/位置/链账 ⇒ 纯热路径开销。
+
+已删：
+
+```text
+BranchId / BranchState / BranchSnapLayout / uniform_select_branch
+AgentSession.{branches,active_branch,next_branch} 及其全部方法
+KvStore.{branch_leaf,branches_at_leaf} 与按分支 pruned/clear/set 接口
+SnapHolder::Branch 与分支 holder 的 register/reclassify/touch/detach
+EvictCandidate.branches 与分支专用测试
+```
+
+生命周期回到**会话级 `Session` holder**；`publish_session_chain` /
+`commit_session_prefix` 不再写分支尾；`reset_session_for_rebuild` 直接
+`rebase()` + `detach_session_snaps`。对外 OpenAI 协议不变（仍只看 `messages`）。
+
+回归：`cargo test -p owl-store` = **261 lib + 5 snap_leg + 18 store_e2e**
+（分支账专项测试随功能删除；A7 长跑待真机复跑）。
+
+### 40.2 D2：`book_lock` 与 `AllocLedger` 改为可失败
+
+旧行为：`book_lock` 锁中毒时 `into_inner()` 续用并计 `hook_fail`；
+`AllocLedger::on_alloc/on_free/on_move` 返回 `()`，错误无出口。
+
+现行为：
+
+- `tier::book_lock` 返回 `StoreResult<MutexGuard<LedgerBook>>`，中毒 =
+  `Invariant`；`Store::report()` 随之返回 `StoreResult<StoreReport>`。
+- `AllocLedger::on_alloc/on_free/on_move` 返回 `Result<(), String>`，
+  `loan_state/loan_name` 返回 `Result<_, String>`；store 的 `LedgerEntry`
+  把 `StoreError` 转成字符串上抛。
+- `DeviceHandle::send_events` / `emit_moves` / `emit_free` 返回
+  `Result<(), ModelError>`；分配、归还、换层、图窗回收路径逐点 `?`。
+- 事件入口 `LedgerCell` 自身锁中毒也改为错误（不再 `into_inner` 续用）。
+- 引擎调用点（TP 合流、draft 权重统计、N4 未归还报告、turn stale 清理、
+  诊断快照）全部 `?` / 显式错误。
+
+回归：`tier::tests::book_lock_poison_is_loud`；`cargo check --workspace --tests`
+全绿；`cargo test -p owl-store` 与 `cargo test -p owl-cpu` 全绿。
+
+### 40.3 A7 复跑与候选去重（2026-12-03 收尾）
+
+A7（20 会话 × 30 轮 × 2 worker，含图滑窗）在新二进制上复跑：
+去重前 `store.host.relieve_unknown` 每 600 请求约 +40。定位到
+`KvStore::host_prune_candidates` 在多叶共享前缀时会重复返回同一祖先，
+第二次 `drop_cached` 必然是 `Unknown`；不是会话账残留。
+修法 = 候选收集用 `BTreeSet` 去重；回归
+`kv::tests::host_prune_candidates_dedupes_shared_prefix`。
+
+```text
+轮 1（去重前）  600/600, 0 err, 310.6s, cache 91.56%, relieve_unknown 40
+轮 2（去重前）  600/600, 0 err, 189.1s, cache 89.86%, relieve_unknown +41
+轮 3（去重后）  600/600, 0 err, 180.6s, cache 91.67%, relieve_unknown 0
+```
+
+第三轮硬指标：`events.hook_fail=0`、`host_duplicate_landings=0`、
+`host_drop_missing=0`，无 invariant / 身份未登记 / no_memory / stale_ticket /
+ERROR / panic。缓存抖动来自 image-gap 单会话（19 个约 93.5%，1 个 56.7%）。

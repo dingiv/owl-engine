@@ -53,8 +53,6 @@ snap_session_cap = 30
 snap_tail_keep = 2
 # 单会话 GPU 快照上限（0 = 不额外限制）；本档只有 2 槽，不额外压。
 snap_session_device_cap = 0
-# 宿主快照预热（0 = 不预热；单卡短上下文档不需要）。
-snap_host_prewarm = 0
 
 [vision]
 image_evict = true

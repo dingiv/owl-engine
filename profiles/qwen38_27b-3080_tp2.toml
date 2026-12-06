@@ -91,8 +91,6 @@ snap_session_cap = 30
 snap_session_device_cap = 8
 # 宿主快照落脚块预热：boot/idle 先把 12 块（约 1.9 GiB）落页；
 # prefill 槽满时从 free list 取热块，不在 TTFT 关键路径上首次缺页。
-# 必须 <= snap_device_slots；0 = 不预热。
-snap_host_prewarm = 12
 snap_tail_keep = 6
 
 [vision]

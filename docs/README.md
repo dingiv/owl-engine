@@ -111,13 +111,13 @@ Body documents are written in **Chinese**; this index and all meta documents
 
 ## G. Memory, KV and long context
 
-- ⬜ [`devlog/memory/store.md`](devlog/memory/store.md) — store = GPU pool → host → disk three-tier **ledger/state machine**; `plan_*` describes, engine executes I/O, `commit_*` records actual results. Current contract: `crates/store/arch.md`.
+- 🟡 [`devlog/memory/store.md`](devlog/memory/store.md) — store = GPU pool → host → disk three-tier **ledger/state machine**; `plan_*` describes, engine executes I/O, `commit_*` records actual results. Current contract: `crates/store/arch.md`. **§38** = snapshot lifetime/holder refs construction checklist (A0–A7 done); **§39** = tree-session branch ledger B0–B5, **deleted 2026-12-03** (B6 public session/branch withdrawn; lifecycle back to session holders).
 - ⬜ [`devlog/memory/spark-dual-kv-pool.md`](devlog/memory/spark-dual-kv-pool.md) — Spark dual KV pool design: full base + sliding SWA pool, llama.cpp `kv_cache_iswa` reference, phases and gates
 - ⬜ [`devlog/memory/kvmem-selection.md`](devlog/memory/kvmem-selection.md) — KVMem selection layer (B axis)
 - ⬜ [`devlog/memory/longctx-attribution.md`](devlog/memory/longctx-attribution.md) — Long-context performance attribution, round one
 - ⬜ [`devlog/memory/prefix-deletion.md`](devlog/memory/prefix-deletion.md) — Prefix-transparent deletion
 - 🟡 [`devlog/memory/image-evict-leave-gap-交接.md`](devlog/memory/image-evict-leave-gap-交接.md) — Image eviction without delta-limit rebuilds: leave-gap positions, position ledger, consolidation, phased handoff（P0-P2 核心 + 0.8B spec 门已实现；P3 27B/TP2 与 P4 consolidation 未做）
-- ✅ [`devlog/memory/2026-12-01-image-delete-prefix-reuse-复盘.md`](devlog/memory/2026-12-01-image-delete-prefix-reuse-复盘.md) — 图片无感删除/长会话前缀复用复盘（含晚复测 store 回归）：六层根因（客户端文案、模板 trim、快照锚点、KV/GDN 生命周期、store 容量、会话身份）、12 笔提交 review、N 图滑窗探针与 29 轮 99.9% 实测
+- ✅ [`devlog/memory/2026-12-01-image-delete-prefix-reuse-复盘.md`](devlog/memory/2026-12-01-image-delete-prefix-reuse-复盘.md) — 图片无感删除/长会话前缀复用复盘（含晚复测 store 回归）：六层根因（客户端文案、模板 trim、快照锚点、KV/GDN 生命周期、store 容量、会话身份）、12 笔提交 review、N 图滑窗探针与 29 轮 99.9% 实测；**快照生命周期后续清单见 `store.md §38`**
 - ⬜ [`devlog/memory/store-hook-contract.md`](devlog/memory/store-hook-contract.md) — Store hook contract: 19-point audit, Acquire/Release/Maintain + **Recall** (2026-12-01), Phase 1–4 complete; recall/expiry unified by session
 - ✅ [`devlog/memory/2026-10-27-vram-scheduling-review.md`](devlog/memory/2026-10-27-vram-scheduling-review.md) — store × engine VRAM scheduling review: MemoryPlan / Grant / Reconciliation, code findings and V0–V5 migration（V0–V5 已落地，见 `store.md` §33–§36）
 - ⬜ [`devlog/memory/kvarn-k4v4-施工文档.md`](devlog/memory/kvarn-k4v4-施工文档.md) — KVarN k4v4/g128 handoff: layout, kernels, page128 integration, phase gates
