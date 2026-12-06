@@ -333,6 +333,44 @@ impl KernelSpec for QsaIndexerSelectPagedF32 {
 
 pub static QSA_INDEXER_SELECT_PAGED_F32: KernelMeta = meta_of::<QsaIndexerSelectPagedF32>();
 
+/// `owl_qsa_indexer_select_paged_split_f16` —— **8k–16k ctx 的 W 维 split top-k**
+/// （2026-12-10）：grid=(T,S)，全局 scores + per-token 软件栅栏；T≤8。
+pub struct QsaIndexerSelectPagedSplitF16;
+
+#[kernel_tags("dom.attn", "role.attn", "phase.decode", "phase.verify")]
+impl KernelSpec for QsaIndexerSelectPagedSplitF16 {
+    const ENTRY: &'static str = "owl_qsa_indexer_select_paged_split_f16";
+    const SRC: &'static str = "cu/attn/qsa_indexer.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::F16, 3),
+        Param::t_in("k_cache", Dtype::F16, 4),
+        Param::t_in("block_table", Dtype::U32, 2),
+        Param::t_in("token_to_req", Dtype::U32, 1),
+        Param::t_in("visible", Dtype::U32, 1),
+        Param::t_in("logical_pos", Dtype::U32, 1),
+        Param::i32("T"),
+        Param::i32("G_max"),
+        Param::i32("Hq"),
+        Param::i32("D"),
+        Param::i32("budget"),
+        Param::i32("compress"),
+        Param::i32("W"),
+        Param::i32("states"),
+        Param::i32("max_pages"),
+        Param::t_in("scores", Dtype::F32, 2),
+        Param::t_in("sel", Dtype::U32, 2),
+        Param::t_in("ctr", Dtype::U32, 1),
+        Param::t_in("selection", Dtype::U32, 2),
+        Param::t_out("valid", Dtype::U32, 1),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static QSA_INDEXER_SELECT_PAGED_SPLIT_F16: KernelMeta =
+    meta_of::<QsaIndexerSelectPagedSplitF16>();
+
 /// `owl_qsa_indexer_select_paged_big_f16` —— **长上下文流式 top-k**
 /// （smem = O(候选窗口)，与 G_max 无关；ctx 262k 用）。
 pub struct QsaIndexerSelectPagedBigF16;

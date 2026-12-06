@@ -430,6 +430,8 @@ pub enum SemanticKernel {
     QsaCarryUpdate,
     /// Qwen4 QSA paged-KV：paged top-k + expand
     QsaIndexerSelectPaged,
+    /// 同上，**8k–16k ctx 的 W 维 split 档**（T≤8）
+    QsaIndexerSelectPagedSplit,
     /// 同上，**长上下文流式档**（smem 与 G 无关；ctx > 32k 用）
     QsaIndexerSelectPagedBig,
     /// Qwen4 QSA paged-KV：paged sparse attention
@@ -738,6 +740,7 @@ impl SemanticKernel {
             SemanticKernel::QsaPrepareCompressF16Out => "qsa.prepare_compress_f16out",
             SemanticKernel::QsaCarryUpdate => "qsa.carry_update",
             SemanticKernel::QsaIndexerSelectPaged => "qsa.indexer_select_paged",
+            SemanticKernel::QsaIndexerSelectPagedSplit => "qsa.indexer_select_paged_split",
             SemanticKernel::QsaIndexerSelectPagedBig => "qsa.indexer_select_paged_big",
             SemanticKernel::QsaSparseAttentionPaged => "qsa.sparse_attention_paged",
             SemanticKernel::QsaSparseAttentionPagedInt8 => "qsa.sparse_attention_paged_int8",

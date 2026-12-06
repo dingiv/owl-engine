@@ -870,30 +870,47 @@ pub fn indexer_select_paged(
         return bad("QSA select_paged: budget/compress/G_max 非法".into());
     }
     let selection = TensorOps::uninit(Dtype::U32, vec![t, w]);
-    // 长上下文（gmax > BIG_GMAX）走流式档：smem 与候选数无关。
-    let kernel = if gmax > crate::layers::qwen4_qsa::paged::BIG_GMAX {
-        SemanticKernel::QsaIndexerSelectPagedBig
+    // 8k–16k ctx（gmax 1024..4096）且 T≤8：W 维 split 档（2026-12-10）。
+    // 再长（>BIG_GMAX）走流式 big；短 ctx 走 O(G²) 小核。
+    let split = t <= 8 && (1024..=4096).contains(&gmax);
+    let (kernel, scores, sel, ctr) = if split {
+        let gb = budget / compress;
+        (
+            SemanticKernel::QsaIndexerSelectPagedSplit,
+            Some(TensorOps::uninit(Dtype::F32, vec![t, gmax])),
+            Some(TensorOps::uninit(Dtype::U32, vec![t, gb])),
+            Some(TensorOps::zeros(Dtype::U32, vec![t])),
+        )
     } else {
-        SemanticKernel::QsaIndexerSelectPaged
+        let kernel = if gmax > crate::layers::qwen4_qsa::paged::BIG_GMAX {
+            SemanticKernel::QsaIndexerSelectPagedBig
+        } else {
+            SemanticKernel::QsaIndexerSelectPaged
+        };
+        (kernel, None, None, None)
     };
-    let valid = TensorOps::call_dst(&TensorOps::uninit(Dtype::U32, vec![t]), kernel)
-    .arg(q)
-    .arg(k_cache)
-    .arg(block_table)
-    .arg(token_to_req)
-    .arg(visible)
-    .arg(logical_pos)
-    .arg_i32(t as i32)
-    .arg_i32(gmax as i32)
-    .arg_i32(hq as i32)
-    .arg_i32(d as i32)
-    .arg_i32(budget as i32)
-    .arg_i32(compress as i32)
-    .arg_i32(w as i32)
-    .arg_i32(states as i32)
-    .arg_i32(bshape[1] as i32)
-    .arg(&selection)
-    .with_shape(Dtype::U32, vec![t]);
+    let mut call = TensorOps::call_dst(&TensorOps::uninit(Dtype::U32, vec![t]), kernel)
+        .arg(q)
+        .arg(k_cache)
+        .arg(block_table)
+        .arg(token_to_req)
+        .arg(visible)
+        .arg(logical_pos)
+        .arg_i32(t as i32)
+        .arg_i32(gmax as i32)
+        .arg_i32(hq as i32)
+        .arg_i32(d as i32)
+        .arg_i32(budget as i32)
+        .arg_i32(compress as i32)
+        .arg_i32(w as i32)
+        .arg_i32(states as i32)
+        .arg_i32(bshape[1] as i32);
+    if let (Some(scores), Some(sel), Some(ctr)) = (scores.as_ref(), sel.as_ref(), ctr.as_ref()) {
+        call = call.arg(scores).arg(sel).arg(ctr);
+    }
+    let valid = call
+        .arg(&selection)
+        .with_shape(Dtype::U32, vec![t]);
     (selection, valid)
 }
 

@@ -408,6 +408,177 @@ __device__ __forceinline__ void qsa_indexer_select_paged_body(
 }
 
 
+
+// ============================================================================
+// **8k–16k paged select：W 维 split + 全局 scores/rank**（2026-12-10）
+//
+// 动机：小核 `grid=(T,1)`，T=5 只有 5 个 CTA；8k ctx 的 vis=2048 时
+// 并行名次 O(vis²)=4M 比较全压在 5 个 SM 上（3090 nsys：404 µs/层×10）。
+//
+// 本核 `grid=(T,S)`：每个 CTA 负责一段 group 打分并写全局 `scores[T,G_max]`；
+// 每个 CTA 再只对自己那段算全局名次（仍扫全部 vis 的 scores）⇒ 打分/名次
+// 都按 S 并行。三段用 per-token 原子计数做**软件栅栏**：
+//   score 完 → ctr[t] == S → 各 CTA 算自己切片的名次
+//   rank 完  → ctr[t] == 2S → split 0 展开 selection/valid
+// 只接 T≤8（grid 上限 8×8=64 CTA ≤ 68 SM，全部可驻留；不会死锁）。
+// 算术与 `qsa_indexer_select_paged_body` 逐字相同（同一 warp dot、同一
+// (score desc, g asc) 全序、同一展开/tail），门 = `qsa_indexer_big_compare`。
+// ============================================================================
+template <typename Elem>
+__device__ __forceinline__ void qsa_indexer_select_paged_split_body(
+    const Elem* __restrict__ q, const Elem* __restrict__ k_cache,
+    const int* __restrict__ block_table, const int* __restrict__ token_to_req,
+    const int* __restrict__ visible, const int* __restrict__ logical_pos,
+    int T, int G_max, int Hq, int D, int budget, int compress, int W,
+    int states, int max_pages, float* __restrict__ scores,
+    int* __restrict__ sel, unsigned int* __restrict__ ctr,
+    int* __restrict__ selection, int* __restrict__ valid) {
+    if (D > QSA_MAX_D || blockDim.x < 32 || blockDim.x > 1024 || (blockDim.x & 31) != 0) {
+        __trap();
+    }
+    const int t = blockIdx.x;
+    const int split = blockIdx.y;
+    const int nsplit = gridDim.y;
+    const int tid = threadIdx.x;
+    const int vis = min(visible[t], G_max);
+    const int gb = budget / compress;
+    const int gb_eff = (gb < vis) ? gb : vis;
+    const float scale = rsqrtf((float)D);
+    const int req = token_to_req[t];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = (int)(blockDim.x >> 5);
+
+    // 两段栅栏的 per-token 计数由模型侧 `u32 zeros` 在发射前清零（图内节点）
+    // sel 先清零：各 CTA 重复写 -1 无害；score 栅栏后才会写 rank
+    for (int i = tid; i < gb; i += (int)blockDim.x) {
+        sel[t * gb + i] = -1;
+    }
+    __syncthreads();
+
+    // 连续切片：每 CTA 负责 [g0,g1)；chunk 上取整，最后一段可短
+    const int chunk = (vis + nsplit - 1) / nsplit;
+    const int g0 = split * chunk;
+    const int g1 = min(vis, g0 + chunk);
+
+    // ── 打分（与小核同一 warp-dot 代码）──
+    for (int g = g0 + warp; g < g1; g += nwarp) {
+        const int page = g / states;
+        const int row = g % states;
+        const int phys = (req >= 0 && page < max_pages)
+                             ? block_table[req * max_pages + page]
+                             : -1;
+        if (phys < 0) {
+            if (lane == 0) {
+                scores[(long long)t * G_max + g] = QSA_NEG_INF;
+            }
+            continue;
+        }
+        const long long base = ((long long)phys * states + row) * D;
+        float kreg[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int dd = lane + 32 * i;
+            kreg[i] = (dd < D) ? qsa_to_float(k_cache[base + dd]) : 0.0f;
+        }
+        float acc = 0.0f;
+        for (int h = 0; h < Hq; ++h) {
+            const Elem* qh = q + ((long long)t * Hq + h) * D;
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int dd = lane + 32 * i;
+                if (dd >= D) break;
+                dot = fmaf(qsa_to_float(qh[dd]), kreg[i], dot);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_down_sync(0xffffffffu, dot, off);
+            }
+            dot = __shfl_sync(0xffffffffu, dot, 0);
+            acc += fmaxf(dot, 0.0f);
+        }
+        if (lane == 0) {
+            scores[(long long)t * G_max + g] = acc * scale;
+        }
+    }
+    __threadfence();
+    if (tid == 0) {
+        atomicAdd(&ctr[t], 1u);
+        while (atomicAdd(&ctr[t], 0u) < (unsigned)nsplit) {
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+
+    // ── 名次：每 CTA 只算自己切片，扫全部 vis 的 scores（总序不变）──
+    for (int g = g0 + tid; g < g1; g += (int)blockDim.x) {
+        const float sv = scores[(long long)t * G_max + g];
+        int rank = 0;
+        for (int g2 = 0; g2 < vis; ++g2) {
+            const float s2 = scores[(long long)t * G_max + g2];
+            if (s2 > sv || (s2 == sv && g2 < g)) {
+                ++rank;
+            }
+        }
+        if (rank < gb_eff) {
+            sel[t * gb + rank] = g;
+        }
+    }
+    __threadfence();
+    if (tid == 0) {
+        atomicAdd(&ctr[t], 1u);
+        while (atomicAdd(&ctr[t], 0u) < 2u * (unsigned)nsplit) {
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    if (split != 0) {
+        return;
+    }
+
+    // ── 展开/tail/valid（与小核逐字相同，只是从全局 sel 读）──
+    const int pos = logical_pos[t];
+    const int tail = compress - 1;
+    const int fill_to = (W > tail) ? (W - tail) : 0;
+    const int dense = min(gb_eff * compress, fill_to);
+    for (int i = tid; i < dense; i += (int)blockDim.x) {
+        const int s = i / compress;
+        const int j = i - s * compress;
+        const int g = sel[t * gb + s];
+        if (g < 0) {
+            selection[t * W + i] = -1;
+        } else {
+            const int idx = g * compress + j;
+            selection[t * W + i] = (idx <= pos) ? idx : -1;
+        }
+    }
+    const int complete = (pos + 1) / compress;
+    int o = dense;
+    if (tid == 0) {
+        for (int j = 0; j < compress - 1 && o < W; ++j, ++o) {
+            const int idx = complete * compress + j;
+            selection[t * W + o] = (idx <= pos) ? idx : -1;
+        }
+    }
+    __syncthreads();
+    for (int i = o + tid; i < W; i += (int)blockDim.x) {
+        selection[t * W + i] = -1;
+    }
+    int nv = 0;
+    for (int i = tid; i < W; i += (int)blockDim.x) {
+        nv += (selection[t * W + i] >= 0) ? 1 : 0;
+    }
+    __shared__ int nv_sh;
+    if (tid == 0) nv_sh = 0;
+    __syncthreads();
+    atomicAdd(&nv_sh, nv);
+    __syncthreads();
+    if (tid == 0) valid[t] = nv_sh;
+}
+
 // ============================================================================
 // 长上下文 paged select（2026-12-07）：**流式 top-k**（smem 与 G 无关）
 //
@@ -622,6 +793,34 @@ __device__ __forceinline__ void qsa_indexer_select_paged_big_body(
         }
         valid[t] = nv;
     }
+}
+
+extern "C" __global__ void owl_qsa_indexer_select_paged_split_f16(
+    const __half* __restrict__ q, const __half* __restrict__ k_cache,
+    const int* __restrict__ block_table, const int* __restrict__ token_to_req,
+    const int* __restrict__ visible, const int* __restrict__ logical_pos,
+    int T, int G_max, int Hq, int D, int budget, int compress, int W,
+    int states, int max_pages, float* __restrict__ scores,
+    int* __restrict__ sel, unsigned int* __restrict__ ctr,
+    int* __restrict__ selection, int* __restrict__ valid) {
+    qsa_indexer_select_paged_split_body<__half>(
+        q, k_cache, block_table, token_to_req, visible, logical_pos, T, G_max,
+        Hq, D, budget, compress, W, states, max_pages, scores, sel, ctr,
+        selection, valid);
+}
+
+extern "C" __global__ void owl_qsa_indexer_select_paged_split_f32(
+    const float* __restrict__ q, const float* __restrict__ k_cache,
+    const int* __restrict__ block_table, const int* __restrict__ token_to_req,
+    const int* __restrict__ visible, const int* __restrict__ logical_pos,
+    int T, int G_max, int Hq, int D, int budget, int compress, int W,
+    int states, int max_pages, float* __restrict__ scores,
+    int* __restrict__ sel, unsigned int* __restrict__ ctr,
+    int* __restrict__ selection, int* __restrict__ valid) {
+    qsa_indexer_select_paged_split_body<float>(
+        q, k_cache, block_table, token_to_req, visible, logical_pos, T, G_max,
+        Hq, D, budget, compress, W, states, max_pages, scores, sel, ctr,
+        selection, valid);
 }
 
 extern "C" __global__ void owl_qsa_indexer_select_paged_big_f16(

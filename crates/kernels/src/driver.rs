@@ -522,6 +522,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "qsa.prepare_compress_f16out" => qsa::prepare_compress_f16out(req.scalars),
         "qsa.carry_update" => qsa::carry_update(req.scalars),
         "qsa.indexer_select_paged" => qsa::indexer_select_paged(req.scalars),
+        "qsa.indexer_select_paged_split" => qsa::indexer_select_paged_split(req.scalars),
         "qsa.indexer_select_paged_big" => qsa::indexer_select_paged_big(req.scalars),
         "qsa.sparse_attention_paged" => qsa::sparse_attention_paged(req.scalars),
         "qsa.sparse_attention_paged_int8" => qsa::sparse_attention_paged_int8(req.scalars),
@@ -1877,6 +1878,31 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             grid: (t, 1, 1),
             block: (1024, 1, 1),
             smem: smem as u32,
+        })
+    }
+
+    /// **8k–16k paged top-k 的 W 维 split 档**（2026-12-10）：
+    /// `grid=(T,S)`，block=1024，smem=0；只接 T≤8、S≤8（≤64 CTA）。
+    /// 模型侧分配 `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
+    pub fn indexer_select_paged_split(scalars: &[i64]) -> KernelPick {
+        let (t, gmax) = (
+            scalars.first().copied().unwrap_or(0).max(0) as u32,
+            scalars.get(1).copied().unwrap_or(0).max(0) as usize,
+        );
+        assert!(
+            t > 0 && t <= 8 && gmax > 0,
+            "qsa.indexer_select_paged_split: 只接 T∈[1,8]（T={t}, G={gmax}）"
+        );
+        let splits = gmax.div_ceil(256).clamp(1, 8) as u32;
+        assert!(
+            t as u64 * splits as u64 <= 64,
+            "qsa.indexer_select_paged_split: T×S={} 超过 64 CTA（软件栅栏需全驻留）",
+            t as u64 * splits as u64
+        );
+        KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedSplitF16>(Shape {
+            grid: (t, splits, 1),
+            block: (1024, 1, 1),
+            smem: 0,
         })
     }
 
