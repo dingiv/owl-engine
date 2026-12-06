@@ -345,6 +345,7 @@ bootcheck.rs/cu_sig.rs  自检基建 / .cu 取证面(源文本、符号、签名
 | `docs/devlog/canon/charter.md` | 公理 A1–A6、所有权边界、借力清单 |
 | `docs/devlog/dev/{config,testing,debug-tools,profiling,fixtures}.md` | 上手干活四件套 |
 | `docs/devlog/perf/optimization-candidates.md` | 调性能前**先看这张表**(含"禁止重挖"清单) |
+| `.agents/skills/optimize-cuda/` + `codes/docs/cuda/` | 要动 CUDA 算子 / 判瓶颈主犯 / 拆 nsys-ncu 归因 |
 | `docs/devlog/perf/pitfalls-general.md` · `pitfalls-cuda.md` | 遇到怪现象先对号 |
 | `docs/devlog/graph/graph-model-seam.md` · `memory/store.md` | 改执行路径 / 状态存储前 |
 | `THIRD_PARTY.md` | 引入第三方代码 / 加 vendor / 移植上游 kernel 前 |
