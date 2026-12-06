@@ -349,27 +349,24 @@ owl_gemv_w4a16_g32_g_f16(
         const float sc = __half2float(__ushort_as_half(srow[g]));
         const int zp = (int)((zrow[g] >> zsh) & 0xFu);
         const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (base >> 1));
-        // x: 32 个 half 连成 64 B（= 2 个 uint4，合并读）。
-        // ⚠️ 不要把 uint4 局部变量 reinterpret 成 __half*（2026-12-10 定谳：
-        // 某些构建 flag 下 ptxas 会把该别名读优化掉 ⇒ 输出 NaN/垃圾）。
-        const uint4 x0 = *reinterpret_cast<const uint4*>(xrow + base);
-        const uint4 x1 = *reinterpret_cast<const uint4*>(xrow + base + 16);
+        // x：本 lane 的 **32 个 half = 64 B = 4 个 uint4**（不是 2 个！）
+        // ⚠️ 2026-12-10 定谳：旧版只读 2 个 uint4（16 half）却索引 0..31
+        // ⇒ 越界读 ⇒ hc down(256×8192) 输出溢出/NaN（LAW 探针 ±5.7e4、
+        // 51/256 非有限；转成 marlin/g32 GEMM 后正确 ⇒ 单点在本核）。
+        const uint4 xa = *reinterpret_cast<const uint4*>(xrow + base);
+        const uint4 xb = *reinterpret_cast<const uint4*>(xrow + base + 8);
+        const uint4 xc = *reinterpret_cast<const uint4*>(xrow + base + 16);
+        const uint4 xd = *reinterpret_cast<const uint4*>(xrow + base + 24);
+        const unsigned xw[16] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w,
+                                 xc.x, xc.y, xc.z, xc.w, xd.x, xd.y, xd.z, xd.w};
         __half wf[OWL_W4G_KSTEP];
         owl_w4g_expand16(wv, sc, zp, wf);
-        const unsigned xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned w2 = xw[i >> 1];
-            const __half xh = (i & 1) ? __ushort_as_half((unsigned short)(w2 >> 16))
-                                      : __ushort_as_half((unsigned short)(w2 & 0xFFFFu));
-            acc = __fmaf_rn(__half2float(wf[i]), __half2float(xh), acc);
-        }
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const unsigned w2 = xw[4 + (i >> 1)];
-            const __half xh = (i & 1) ? __ushort_as_half((unsigned short)(w2 >> 16))
-                                      : __ushort_as_half((unsigned short)(w2 & 0xFFFFu));
-            acc = __fmaf_rn(__half2float(wf[16 + i]), __half2float(xh), acc);
+        for (int i = 0; i < 32; ++i) {
+            const unsigned u = xw[i >> 1];
+            const unsigned short hb =
+                (unsigned short)((i & 1) ? (u >> 16) : (u & 0xFFFFu));
+            acc = __fmaf_rn(__half2float(wf[i]), __half2float(__ushort_as_half(hb)), acc);
         }
     }
 #pragma unroll
