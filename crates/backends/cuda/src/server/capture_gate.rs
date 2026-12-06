@@ -64,6 +64,8 @@ pub(super) fn reject_closed(cmd: Command) {
         Command::HostRelease { ack, .. } => closed!(ack),
         Command::CaptureRoute { ack, .. } => closed!(ack),
         Command::CaptureJoin { ack, .. } => closed!(ack),
+        Command::LaunchRoute { ack, .. } => closed!(ack),
+        Command::LaunchJoin { ack } => closed!(ack),
     }
 }
 
@@ -116,6 +118,8 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         Command::HostRelease { .. } => "HostRelease",
         Command::CaptureRoute { .. } => "CaptureRoute",
         Command::CaptureJoin { .. } => "CaptureJoin",
+        Command::LaunchRoute { .. } => "LaunchRoute",
+        Command::LaunchJoin { .. } => "LaunchJoin",
         Command::Batch { .. } => "Batch",
         Command::Close { .. } => "Close",
     };
@@ -171,6 +175,11 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         // 它们本就是为捕获期而生的(非捕获期由 `dispatch` 正门拒)
         Command::CaptureRoute { .. } => {}
         Command::CaptureJoin { .. } => {}
+        // 图外路由族在捕获窗内**放行**:`launch_route_to/launch_join` 捕获期
+        // 直接转图内 fork/join(`capture_route_to/capture_join`)—— 同一实现,
+        // 引擎侧不必按"是否在捕获"分两套写法(2026-12-06 刀 B)。
+        Command::LaunchRoute { .. } => {}
+        Command::LaunchJoin { .. } => {}
         // peer 面(VMM 分配/映射):要动 BAR1/映射表(host 侧动作)⇒ 捕获期结构化拒
         Command::PeerAlloc { ack, .. } => reject!(ack),
         Command::PeerImport { ack, .. } => reject!(ack),

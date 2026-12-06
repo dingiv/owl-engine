@@ -334,8 +334,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .flat_map(|f| f.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let roots = owl_models::spec::fold_tree(
-            &self.boot.model,
+        let roots = self.boot.model.fold_tree(
             &views,
             &gdns,
             &gdns,

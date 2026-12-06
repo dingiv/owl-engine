@@ -21,7 +21,7 @@ impl DecodeStepInputs {
 impl<D: DeviceClient> crate::running::Engine<D> {
     /// decode 单步执行(设备侧;host 派生量由决策面备齐)
     /// 装填本步的输入束（判据 = **槽在场**，不看宿主旋钮：槽属于图）。
-    fn decode_step_inputs(
+    async fn decode_step_inputs(
         &mut self,
         sid: u64,
         token: u32,
@@ -81,6 +81,148 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             if self.device.dev.graphs.session.has_input("xqa_pt") {
                 step_slots.push(("xqa_pt", self.xqa_pt_of(sid)));
             }
+        }
+        // **PLE（Qwen4）**：emb 查表写进图槽（槽是持久块 ⇒ 捕获安全），
+        // 槽位号走常规 f32 装填。判据 = 槽在场（与 qsa/xqa 同律）。
+        if self.device.dev.graphs.session.has_input("ple_emb") {
+            let block = self
+                .device
+                .dev
+                .graphs
+                .session
+                .input_block("ple_emb")
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "PLE: 图声明了 ple_emb 槽却取不到块".into(),
+                })?;
+            // n-gram 上下文 = 本 token 之前 `context_len` 个 token（跨 turn 用
+            // EOS 填充）。取 turn 的 prompt + 已生成 out 的**逻辑序号** `pos`。
+            let (context, need) = {
+                let act = self.ingress.active_turn()?;
+                let plen = act.prompt_ids.len();
+                let hist = |i: usize| -> Option<u32> {
+                    if i < plen {
+                        act.prompt_ids.get(i).copied()
+                    } else {
+                        act.out.get(i - plen).copied()
+                    }
+                };
+                let need = self
+                    .device
+                    .dev
+                    .ple
+                    .as_ref()
+                    .map(|p| p.context_len())
+                    .unwrap_or(0);
+                let mut ctx_ids = Vec::with_capacity(need);
+                for back in (1..=need).rev() {
+                    ctx_ids.push(if pos >= back {
+                        hist(pos - back).ok_or_else(|| ModelError::EngineInvariant {
+                            what: format!("PLE: 历史缺 token（pos={pos} back={back}）"),
+                        })?
+                    } else {
+                        // 序列起点：vLLM 的 context 初始化 = eos
+                        self.device
+                            .dev
+                            .ple
+                            .as_ref()
+                            .map(|p| p.cfg().eos_token_id)
+                            .unwrap_or(0)
+                    });
+                }
+                (ctx_ids, need)
+            };
+            let rt = self
+                .device
+                .dev
+                .ple
+                .as_ref()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "PLE: 图槽在场但引擎没有 PLE 运行时（装载面不一致）".into(),
+                })?;
+            {
+                let face = self.device.dev.graphs.session.face_mut();
+                rt.emb_into(face, &[token], &context, &block, 1).await?;
+            }
+            let _ = need;
+            step_slots.push(("ple_slots", vec![gdn_slot as f32]));
+        }
+        // **QSA（Qwen4）步表**：decode 图里的表槽逐个写（T=1，W 固定 1 槽）。
+        // 判据 = 槽在场（与 xqa/fi 同律：槽属于图，不看宿主旋钮）。
+        if self.device.dev.graphs.session.has_input("qsa_t2r") {
+            let (Some(gmax), Some(qcfg)) = (
+                self.device.dev.pool.qsa_gmax(),
+                self.device.dev.pool.qsa_page_cfg(),
+            ) else {
+                return Err(ModelError::EngineInvariant {
+                    what: "QSA 图槽在场但池未附加 QSA cache（boot 顺序错）".into(),
+                });
+            };
+            let nb = self.device.pool_nb();
+            let bt = self.memory.session(sid)?.block_table.clone();
+            let need = (pos + 1).div_ceil(qcfg.tokens_per_block);
+            if bt.len() > nb {
+                return Err(ModelError::EngineInvariant {
+                    what: format!("QSA decode: 会话块链 {} 页 > 池 {nb} 页", bt.len()),
+                });
+            }
+            if bt.len() < need {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "QSA decode: 块链 {} 页 < 本步需要 {need} 页（pos={pos}）",
+                        bt.len()
+                    ),
+                });
+            }
+            if let Some(i) = bt[..need]
+                .iter()
+                .position(|b| owl_store::is_host_placeholder(*b))
+            {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "QSA decode: 块链第 {i} 页是宿主占位符（部分驻留视图与 QSA 不兼容）"
+                    ),
+                });
+            }
+            let mut flat: Vec<f32> = vec![0.0; nb];
+            for (i, &b) in bt.iter().enumerate() {
+                flat[i] = b as f32;
+            }
+            let meta = owl_models::layers::qwen4_qsa::paged::build_metadata(
+                qcfg,
+                &[pos + 1],
+                &[0, 1],
+                &flat,
+                nb,
+            )
+            .map_err(|e| ModelError::EngineInvariant {
+                what: format!("QSA decode meta: {e}"),
+            })?;
+            // W 槽固定 1：无完成 group ⇒ work_slot = PAD（核首行即跳）
+            let pad = f32::from_bits(u32::MAX);
+            let (wseq, wgroup, wslot, wpos) = match meta.k_work.first() {
+                Some(k) => (
+                    f32::from_bits(k.seq),
+                    f32::from_bits(k.group),
+                    f32::from_bits(k.slot),
+                    (k.group * qcfg.compress as u32) as f32,
+                ),
+                None => (0.0, 0.0, pad, 0.0),
+            };
+            step_slots.push(("qsa_t2r", vec![f32::from_bits(meta.token_to_req[0])]));
+            step_slots.push(("qsa_lpos", vec![f32::from_bits(meta.logical_positions[0])]));
+            step_slots.push(("qsa_vis", vec![f32::from_bits(meta.visible_groups[0])]));
+            step_slots.push(("qsa_wseq", vec![wseq]));
+            step_slots.push(("qsa_wgroup", vec![wgroup]));
+            step_slots.push(("qsa_wslot", vec![wslot]));
+            step_slots.push(("qsa_wpos", vec![wpos]));
+            step_slots.push(("qsa_base", vec![f32::from_bits(meta.seq_base[0])]));
+            step_slots.push(("qsa_qstart", vec![0.0, f32::from_bits(meta.query_start[1])]));
+            step_slots.push((
+                "qsa_bt_u32",
+                flat.iter().map(|&b| f32::from_bits(b as u32)).collect(),
+            ));
+            step_slots.push(("qsa_bt_f32", flat.clone()));
+            let _ = gmax;
         }
         // **FI 图内臂每步 ingress**:**表四件套**(位型过线)。图里 `ctx_total`
         // 是**烘死的上界**(调度表形状),当步真值靠**表**(下面 `flashinfer_fi_plan_sync` 刷)。
@@ -209,7 +351,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // `xqa_sem` 每轮清零(KV-split 归约计数 —— 参考实现 `sem.zero_()`)。
         // 两槽只在 `decode_xqa` 开时存在于图中(否则 `step` 会报未声明槽)。
         // 图上各输入槽的当步值 → 输入束对象（S6j；见 `DecodeStepInputs`）
-        let si = self.decode_step_inputs(sid, token, pos, pos_rope, kv_slot, gdn_slot)?;
+        let si = self
+            .decode_step_inputs(sid, token, pos, pos_rope, kv_slot, gdn_slot)
+            .await?;
         let step_refs: Vec<(&str, &[f32])> = si.refs();
         // ⚙ KV 页字节差分(OWL_KV_DUMP=<pos>,一次):写前/写后各 d2h 一页 ⇒
         // **写者的足迹**直接给出块内元素序(页面连续 vs 8B 小块 strided),
@@ -346,7 +490,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // D2H;槽不在 = `read_full_logits` 自己响亮错,不静默缺行)
             if !self.device.dev.logit_dump.off() {
                 let lg = self.device.read_full_logits("logits").await?;
-                let top = crate::perf::logit_dump::LogitDump::topk_f32(&lg);
+                let (top, scan) = crate::perf::logit_dump::LogitDump::topk_f32(&lg);
                 self.device.dev.logit_dump.record(
                     "decode",
                     self.boot.seq,
@@ -354,6 +498,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     step as i64,
                     -1,
                     &top,
+                    scan,
                 )?;
             }
             let mut rng = seed_base ^ step.wrapping_mul(0xBF58476D1CE4E5B9);
@@ -363,7 +508,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let mut logits = self.device.read_full_logits("logits").await?;
             // **`[probes] logit_dump`**:id 级 top-K(在 `sample()` 修改分布**之前**)
             if !self.device.dev.logit_dump.off() {
-                let top = crate::perf::logit_dump::LogitDump::topk_f32(&logits);
+                let (top, scan) = crate::perf::logit_dump::LogitDump::topk_f32(&logits);
                 self.device.dev.logit_dump.record(
                     "decode",
                     self.boot.seq,
@@ -371,6 +516,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     step as i64,
                     -1,
                     &top,
+                    scan,
                 )?;
             }
             // 诊断:分布形状(绝对尺度 / top1-top2 gap / 候选词面)——
@@ -528,7 +674,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 不受 16 步限制;关档时连全表 D2H 都不付)
             if !self.device.dev.logit_dump.off() {
                 let lg = self.device.read_full_logits("logits").await?;
-                let top = crate::perf::logit_dump::LogitDump::topk_f32(&lg);
+                let (top, scan) = crate::perf::logit_dump::LogitDump::topk_f32(&lg);
                 self.device.dev.logit_dump.record(
                     "decode",
                     self.boot.seq,
@@ -536,6 +682,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     step as i64,
                     -1,
                     &top,
+                    scan,
                 )?;
             }
             // D1 取证:greedy 路径 logits 形状仪表(OWL_DEBUG;前 16 步,与

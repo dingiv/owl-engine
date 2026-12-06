@@ -27,7 +27,7 @@ impl GpuServer {
             let (id, host) = self.ctx_mut().host_alloc(bytes, &name)?;
             self.trace_alloc_done(id);
             self.sink.logf(
-                owl_shared::log::LVL_INFO,
+                owl_shared::log::LVL_DEBUG,
                 "host",
                 format_args!(
                     "HostAlloc id={id} {}MiB host={host:#x}(name={name};MAPPED|PORTABLE)",
@@ -53,7 +53,7 @@ impl GpuServer {
             let id = self.ctx_mut().host_attach(host, bytes, &name)?;
             self.trace_alloc_done(id);
             self.sink.logf(
-                owl_shared::log::LVL_INFO,
+                owl_shared::log::LVL_DEBUG,
                 "host",
                 format_args!(
                     "HostAttach id={id} {}MiB host={host:#x}(name={name})",

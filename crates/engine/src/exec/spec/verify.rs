@@ -135,8 +135,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .flat_map(|f| f.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let roots = owl_models::spec::fold_tree(
-            &self.device.dev.boot.model,
+        let roots = self.device.dev.boot.model.fold_tree(
             &views,
             &gdns,
             &gdns,
@@ -364,6 +363,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         bool,
         Option<Vec<f32>>,
         Option<Vec<Vec<(f32, u32)>>>,
+        Option<Vec<f32>>,
         std::time::Duration,
     )> {
         let verify_elapsed;
@@ -395,7 +395,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 m.counter_add("spec.verify.view", 1, file!(), line!());
             });
         }
-        let (ids, hidden, records, hidden_owned, row_logits, cand_rows) = if self
+        let (ids, hidden, records, hidden_owned, row_logits, cand_rows, accept) = if self
             .device
             .dev
             .graphs
@@ -542,6 +542,152 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             };
             let gdn_slot_v1 = [gdn_slot as f32];
             let gdn_cu_v = [0.0f32, target_rows as f32];
+            // **QSA verify 步表**（Qwen4）：S=rows 个独立 query（每行一个
+            // token），与 decode 的 W=1 表同构；meta 在 host 算好，图槽
+            // 每轮以 u32 位型写。无 QSA（非 Qwen4）⇒ 全空。
+            let (
+                qsa_t2r_v,
+                qsa_lpos_v,
+                qsa_vis_v,
+                qsa_wseq_v,
+                qsa_wgroup_v,
+                qsa_wslot_v,
+                qsa_wpos_v,
+                qsa_base_v,
+                qsa_qstart_v,
+                qsa_bt_u32_v,
+                qsa_bt_f32_v,
+            ) = if vg.has_input("qsa_t2r") {
+                let (Some(_gmax), Some(qcfg)) = (
+                    self.device.dev.pool.qsa_gmax(),
+                    self.device.dev.pool.qsa_page_cfg(),
+                ) else {
+                    return Err(ModelError::EngineInvariant {
+                        what: "QSA verify 图槽在场但池未附加 QSA cache（boot 顺序错）".into(),
+                    });
+                };
+                let stride = nb_pool;
+                let nb_total = bt8_f.len() / block.len();
+                if stride == 0 || nb_total < stride {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "QSA verify: bt8 宽 {nb_total} < 池 stride {stride}"
+                        ),
+                    });
+                }
+                // QSA carry 的 S = 并发序列数（单卡 = 1），不是 verify 行数：
+                // 8 行是同一序列的 q_len=8；页表只取一条链。
+                let flat = bt8_f[..stride].to_vec();
+                let seq_lens: Vec<usize> = vec![pos + block.len()];
+                let qstart: Vec<usize> = vec![0, block.len()];
+                let meta = owl_models::layers::qwen4_qsa::paged::build_metadata(
+                    qcfg,
+                    &seq_lens,
+                    &qstart,
+                    &flat,
+                    stride,
+                )
+                .map_err(|e| ModelError::EngineInvariant {
+                    what: format!("QSA verify meta: {e}"),
+                })?;
+                let pad = f32::from_bits(u32::MAX);
+                let mut wseq = vec![0.0f32; block.len()];
+                let mut wgroup = vec![0.0f32; block.len()];
+                let mut wslot = vec![pad; block.len()];
+                let mut wpos = vec![0.0f32; block.len()];
+                for (i, w) in meta.k_work.iter().take(block.len()).enumerate() {
+                    wseq[i] = f32::from_bits(w.seq);
+                    wgroup[i] = f32::from_bits(w.group);
+                    wslot[i] = f32::from_bits(w.slot);
+                    wpos[i] = (w.group * qcfg.compress as u32) as f32;
+                }
+                let bt_u32: Vec<f32> = flat.iter().map(|&b| f32::from_bits(b as u32)).collect();
+                (
+                    meta.token_to_req
+                        .iter()
+                        .map(|&v| f32::from_bits(v))
+                        .collect(),
+                    meta.logical_positions
+                        .iter()
+                        .map(|&v| f32::from_bits(v))
+                        .collect(),
+                    meta.visible_groups
+                        .iter()
+                        .map(|&v| f32::from_bits(v))
+                        .collect(),
+                    wseq,
+                    wgroup,
+                    wslot,
+                    wpos,
+                    meta.seq_base
+                        .iter()
+                        .map(|&v| f32::from_bits(v))
+                        .collect(),
+                    qstart.iter().map(|&v| f32::from_bits(v as u32)).collect(),
+                    bt_u32,
+                    flat,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+            // **PLE verify**：目标 Qwen4 的层 1 注入；emb 查表写图槽，
+            // 槽位号走常规 f32 装填（与 decode 同律）。上下文 = pos 之前
+            // `context_len` 个 token（跨 chunk 用 EOS 填充）。
+            let mut ple_slots_v: Vec<f32> = Vec::new();
+            if vg.has_input("ple_emb") {
+                let blk = vg.input_block("ple_emb").ok_or_else(|| {
+                    ModelError::EngineInvariant {
+                        what: "PLE verify: 图声明了 ple_emb 槽却取不到块".into(),
+                    }
+                })?;
+                let rt = self.device.dev.ple.as_ref().ok_or_else(|| {
+                    ModelError::EngineInvariant {
+                        what: "PLE verify: 图槽在场但引擎没有 PLE 运行时".into(),
+                    }
+                })?;
+                let (context, need) = {
+                    let act = self.ingress.active_turn()?;
+                    let plen = act.prompt_ids.len();
+                    let hist = |i: usize| -> Option<u32> {
+                        if i < plen {
+                            act.prompt_ids.get(i).copied()
+                        } else {
+                            act.out.get(i - plen).copied()
+                        }
+                    };
+                    let need = rt.context_len();
+                    let eos = rt.cfg().eos_token_id;
+                    let mut ctx_ids = Vec::with_capacity(need);
+                    for back in (1..=need).rev() {
+                        ctx_ids.push(if pos >= back {
+                            hist(pos - back).ok_or_else(|| ModelError::EngineInvariant {
+                                what: format!(
+                                    "PLE verify: 历史缺 token（pos={pos} back={back}）"
+                                ),
+                            })?
+                        } else {
+                            eos
+                        });
+                    }
+                    (ctx_ids, need)
+                };
+                let _ = need;
+                rt.emb_into(vg.face_mut(), block, &context, &blk, block.len())
+                    .await?;
+                ple_slots_v.push(gdn_slot as f32);
+            }
             let mut ins: Vec<(&str, &[f32])> = vec![
                 ("ids", ids_f.as_slice()),
                 ("pos", pos_f.as_slice()),
@@ -566,6 +712,31 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 ins.push(("fi_indices", fi_idx_v.as_slice()));
                 ins.push(("fi_indptr", fi_indptr_v.as_slice()));
                 ins.push(("fi_last_len", fi_ll_v.as_slice()));
+            }
+            if !ple_slots_v.is_empty() {
+                ins.push(("ple_slots", ple_slots_v.as_slice()));
+            }
+            // 设备端 greedy accept 的输入槽（图内消费；本步只提供草稿与预算上界）。
+            // 真正的 live 由 execute_spec_round 预算裁剪；此处取满宽，accept 的
+            // `m` 仍受 target rows 夹取，且输出消费面后续再切。
+            let spec_live_v = [(block.len().saturating_sub(1)) as f32];
+            let spec_drafts_v: Vec<f32> = block.iter().skip(1).map(|&v| v as f32).collect();
+            if vg.has_input("spec_live") {
+                ins.push(("spec_live", spec_live_v.as_slice()));
+                ins.push(("spec_drafts", spec_drafts_v.as_slice()));
+            }
+            if !qsa_t2r_v.is_empty() {
+                ins.push(("qsa_t2r", qsa_t2r_v.as_slice()));
+                ins.push(("qsa_lpos", qsa_lpos_v.as_slice()));
+                ins.push(("qsa_vis", qsa_vis_v.as_slice()));
+                ins.push(("qsa_wseq", qsa_wseq_v.as_slice()));
+                ins.push(("qsa_wgroup", qsa_wgroup_v.as_slice()));
+                ins.push(("qsa_wslot", qsa_wslot_v.as_slice()));
+                ins.push(("qsa_wpos", qsa_wpos_v.as_slice()));
+                ins.push(("qsa_base", qsa_base_v.as_slice()));
+                ins.push(("qsa_qstart", qsa_qstart_v.as_slice()));
+                ins.push(("qsa_bt_u32", qsa_bt_u32_v.as_slice()));
+                ins.push(("qsa_bt_f32", qsa_bt_f32_v.as_slice()));
             }
             // **FI plan 表同步(W4)**:单图档(`fi_plan_bake`)的 verify 图里 FI 核
             // 不带自携表 ⇒ 每轮必须由图外刷**当轮精确表**(t=depth+1,ctx=本轮总长)。
@@ -611,14 +782,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let dist_argmax = head_split && !sampler_on;
             // 分布式采样(候选式):graph 有 cand 槽时不再读 logits。
             let dist_sample = want_cand;
-            let (tok_f, row_logits, cand_rows) = {
+            let (tok_f, row_logits, cand_rows, accept) = {
                 let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
                 match peer {
                     None => {
                         // **单卡采样**(2026-10-31):有 cand 槽就只回读候选(不再读
                         // `depth1 × vocab` 行 logits)。无槽(贪心 flavor)= 原路。
                         let want_lg = sampler_on && !dist_sample;
-                        let (tok, _tokv, cd, lg) = dev
+                        let (tok, _tokv, cd, lg, accept) = dev
                             .verify_dev(
                                 &ins,
                                 fi_spec,
@@ -639,7 +810,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         } else {
                             None
                         };
-                        (tok, lg, cands)
+                        (tok, lg, cands, accept)
                     }
                     Some(p) => {
                         // 两半都校验(纪律:`join2` 等另一半到底,吞错 = 挂住)
@@ -668,8 +839,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             ),
                         )
                         .await;
-                        let (_, tv1, cd1, lg1) = r1?;
-                        let (tok0, tv0, cd0, lg0) = r0?;
+                        let (_, tv1, cd1, lg1, _acc1) = r1?;
+                        let (tok0, tv0, cd0, lg0, acc0) = r0?;
                         if dist_argmax {
                             let (a, b) = match (tv0, tv1) {
                                 (Some(a), Some(b)) => (a, b),
@@ -680,7 +851,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                                     })
                                 }
                             };
-                            (dist_argmax_merge(&a, &b, half_vocab)?, None, None)
+                            (dist_argmax_merge(&a, &b, half_vocab)?, None, None, None)
                         } else if dist_sample {
                             // **候选式采样**(2026-10-26):两 rank 各出 top-32,
                             // host 合并成全局候选(≤64),不再读 2MB 半表 logits。
@@ -696,6 +867,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                                 tok0,
                                 None,
                                 Some(merge_sample_cands(&cd0, &cd1, block.len(), half_vocab)?),
+                                None,
                             )
                         } else if head_split {
                             let (a, b) = match (lg0, lg1) {
@@ -710,9 +882,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                                 tok0,
                                 Some(crate::running::concat_head_rows(&a, &b, half_vocab)?),
                                 None,
+                                None,
                             )
                         } else {
-                            (tok0, lg0, None)
+                            (tok0, lg0, None, acc0)
                         }
                     }
                 }
@@ -810,7 +983,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             verify_elapsed = ts.elapsed();
-            (ids, hidden, records, false, row_logits, cand_rows) // 图输出槽:持久,不 free
+            (ids, hidden, records, false, row_logits, cand_rows, accept) // 图输出槽:持久,不 free
         } else {
             if view_tables.is_some() {
                 return Err(ModelError::Msg(
@@ -824,7 +997,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .verify_forward(block, pos, gdn_slot, sampler_on, vlm_delta)
                 .await?;
             verify_elapsed = ts.elapsed();
-            (ids, hidden, Vec::new(), true, row_logits, None)
+            (ids, hidden, Vec::new(), true, row_logits, None, None)
         };
         Ok((
             ids,
@@ -833,6 +1006,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             hidden_owned,
             row_logits,
             cand_rows,
+            accept,
             verify_elapsed,
         ))
     }

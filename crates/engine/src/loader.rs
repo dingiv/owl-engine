@@ -24,8 +24,7 @@ use owl_models::formats::model_source::{
 };
 use owl_models::layers::rope::Rope;
 use owl_models::layers::vision::VisionTower;
-use owl_models::model::Model;
-use owl_models::model::ModelSpec;
+use owl_models::model::{CausalModel, Model, ModelSpec};
 use owl_models::module::QuantPlan;
 use owl_models::tokenizer::Tokenizer;
 use owl_models::vlm::{Vlm, VlmCfg};
@@ -42,7 +41,7 @@ const ROPE_QWEN35: RopeFacts = RopeFacts {
 /// 已装载模型(权重在设备 + tokenizer 解析 + rope 表;[`EngineBuilder::run`]
 /// 的输入 —— EngineBuilder 见 engine.rs)
 pub struct LoadedModel {
-    pub(crate) model: Arc<Model>,
+    pub(crate) model: Arc<dyn CausalModel>,
     pub(crate) tokenizer: Tokenizer,
     pub(crate) rope: Rope,
     pub(crate) spec: ModelSpec,
@@ -55,12 +54,29 @@ pub struct LoadedModel {
     /// **视觉塔装配**(`[vision] enabled`;Some = 本档是 VLM)。
     /// 文本主干与 `model` **同一份 Arc**;塔是额外权重(每 rank 一份)。
     pub(crate) vlm: Option<std::sync::Arc<Vlm>>,
+    /// PLE 大表装载事实（`Some` = 引擎 boot 期装 pinned host 表）
+    pub(crate) ple: Option<PleLoad>,
+}
+
+/// **PLE 大表的装载事实**（2026-12-05）：`Some` = 引擎 boot 期要把
+/// `ple_embedding.ngram_embedding.shard_*` 流式装进 pinned host 段。
+///
+/// 为什么放在 rank 件而不是模型里：表不是模型层的权重（不进 `Loadable`），
+/// 它的消费者是**引擎每步的查表器**；目录是装载期事实，boot 不再解析配置。
+#[derive(Clone, Debug)]
+pub struct PleLoad {
+    pub dir: std::path::PathBuf,
+    pub cfg: owl_models::ple::config::PleCfg,
+    /// 检查点自带的 n-gram 布局（三块 I64 buffer；**真值**，不用 `synthesize`）
+    pub layout: owl_models::ple::hash::NgramLayout,
+    /// 表落地方式（`[store.ple] table`；pinned / mmap）。
+    pub table: owl_shared::config::PleTableTier,
 }
 
 /// **rank 侧模型件**(TP 装配面):`LoadedModel` 去掉 tokenizer ——
 /// tokenizer 是 host 侧唯一物(两侧各留一份纯浪费);其余件每 rank 各一份。
 pub(crate) struct RankModel {
-    pub(crate) model: Arc<Model>,
+    pub(crate) model: Arc<dyn CausalModel>,
     pub(crate) rope: Rope,
     /// **分片 spec**(形状单源;与设备池/层同源)
     pub(crate) spec: ModelSpec,
@@ -70,6 +86,8 @@ pub(crate) struct RankModel {
     pub(crate) mtp_dir: Option<std::path::PathBuf>,
     /// 视觉塔装配(Some = VLM;文本主干与 `model` 同 Arc)
     pub(crate) vlm: Option<std::sync::Arc<Vlm>>,
+    /// PLE 大表装载事实(Some = 本档 PLE 开启且检查点带表)
+    pub(crate) ple: Option<PleLoad>,
 }
 
 impl LoadedModel {
@@ -89,6 +107,7 @@ impl LoadedModel {
             quant_plan,
             mtp_dir,
             vlm,
+            ple,
         } = self;
         (
             RankModel {
@@ -98,6 +117,7 @@ impl LoadedModel {
                 quant_plan,
                 mtp_dir,
                 vlm,
+                ple,
             },
             tokenizer,
         )
@@ -105,6 +125,97 @@ impl LoadedModel {
 }
 
 /// 面向上层的模型加载器(经引擎的 face;spec 声明驱动)
+/// **CPU+GPU 协同配置**（P2；`[store.moe] cpu_*` 的引擎侧投影）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedCpuCfg {
+    pub gpu_experts: usize,
+    pub max_deferred: usize,
+    pub threads: usize,
+    pub math: owl_shared::config::MoeCpuMath,
+}
+
+/// 默认 CPU worker 数：逻辑核/2（物理核）留 1 个给 host/GPU 发射。
+fn default_cpu_threads() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (logical / 2).saturating_sub(1).max(1)
+}
+
+/// 把 CPU share 绑定到已建好的 PagedRuntime（每层一个 CpuShareLayer）。
+fn attach_cpu_share(
+    runtime: &mut owl_models::layers::moe::paged::PagedRuntime,
+    cpu: PagedCpuCfg,
+    tp_rank: usize,
+) -> Result<()> {
+    use owl_models::layers::moe::cpu_pool::{CpuExpertMath, CpuPool, CpuShareLayer};
+    use owl_models::layers::moe::paged::PagedHost;
+    use std::sync::Arc;
+
+    if cpu.gpu_experts == 0 || cpu.gpu_experts >= runtime.spec.experts {
+        return Err(ModelError::Msg(format!(
+            "[store.moe] cpu_gpu_experts={} 必须在 [1, {})",
+            cpu.gpu_experts, runtime.spec.experts
+        )));
+    }
+    if cpu.gpu_experts != runtime.spec.slots {
+        return Err(ModelError::Msg(format!(
+            "[store.moe] cpu_gpu_experts={} 必须等于 device_slots={}（GPU 子 bank 与 CPU 分界同源）",
+            cpu.gpu_experts, runtime.spec.slots
+        )));
+    }
+    // CPU 只在 TP rank0 算；rank1 仍用同一 N 槽 GPU 子 bank，CPU 区 expert
+    // 由 paged copy 从 host 搬（与 rank0 的 CPU 结果在 AR 后等价）。
+    if tp_rank != 0 {
+        return Ok(());
+    }
+    let threads = if cpu.threads == 0 {
+        default_cpu_threads()
+    } else {
+        cpu.threads
+    };
+    let math = match cpu.math {
+        owl_shared::config::MoeCpuMath::F32 => CpuExpertMath::F32,
+        owl_shared::config::MoeCpuMath::I8 => CpuExpertMath::I8,
+    };
+    let pool = Arc::new(CpuPool::new_with_math(threads, math).map_err(ModelError::Msg)?);
+    let n = runtime.layers.len();
+    for (i, layer) in runtime.layers.iter_mut().enumerate() {
+        let PagedHost::Awq(bank) = &layer.host else {
+            return Err(ModelError::Msg(
+                "[store.moe] cpu_share 第一版只接 AWQ host bank".into(),
+            ));
+        };
+        let ptrs = bank.cpu.ok_or_else(|| {
+            ModelError::Msg(format!(
+                "[store.moe] cpu_share: 层 {i} 没有 CPU host bank（K=E 别名档必须强制 resident=false）"
+            ))
+        })?;
+        // 最后一层强制 0（SGLang 同款）：避免末层 CPU 尾巴拉长整轮。
+        let max_deferred = if i + 1 == n { 0 } else { cpu.max_deferred };
+        layer.cpu_share = Some(
+            CpuShareLayer::new(
+                i,
+                Arc::clone(&pool),
+                ptrs,
+                cpu.gpu_experts,
+                max_deferred,
+                tp_rank,
+            )
+            .map_err(ModelError::Msg)?,
+        );
+    }
+    owl_shared::log_info!(
+        "boot",
+        "[store.moe] cpu_share: gpu_experts={} / threads={} / math={:?} / max_deferred={}（末层 0）",
+        cpu.gpu_experts,
+        threads,
+        cpu.math,
+        cpu.max_deferred
+    );
+    Ok(())
+}
+
 pub struct ModelLoader<'a, D: DeviceClient> {
     face: &'a mut D,
     /// **装载旋钮**(`[load]` 段;从配置来 —— 用户裁决 2026-10-19:不读 env)
@@ -126,6 +237,14 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     mmproj: Option<std::path::PathBuf>,
     /// MTP 头覆盖路径(目录或 `.gguf`;None = 检查点自带)
     mtp_override: Option<std::path::PathBuf>,
+    /// **Paged Experts 每层槽数**（None = 全驻留档；Qwen4Fp8 臂专用）。
+    paged_slots: Option<usize>,
+    /// **PLE 表落地方式**（`[store.ple] table`）。
+    ple_table: owl_shared::config::PleTableTier,
+    /// **Qwen4 lm_head 计划**（`[model] head_quant`；F16 = 关闭）。
+    head_plan: QuantPlan,
+    /// **Qwen4 稠密主干计划**（由 `[model] quant` 派生；F16 = 关闭）。
+    dense_plan: QuantPlan,
 }
 
 impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
@@ -145,6 +264,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             vision: false,
             mmproj: None,
             mtp_override: None,
+            paged_slots: None,
+            ple_table: owl_shared::config::PleTableTier::Pinned,
+            head_plan: QuantPlan::F16,
+            dense_plan: QuantPlan::F16,
         }
     }
 
@@ -204,6 +327,24 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         self
     }
 
+    /// **PLE 表落地方式**（`[store.ple] table`；pinned / mmap）。
+    pub fn ple_table(mut self, t: owl_shared::config::PleTableTier) -> Self {
+        self.ple_table = t;
+        self
+    }
+
+    /// lm_head 计划（Qwen4 专用；其它 arms 用各自显式参数）。
+    pub fn head_plan(mut self, plan: QuantPlan) -> Self {
+        self.head_plan = plan;
+        self
+    }
+
+    /// Qwen4 稠密主干计划（F16 / I8W）。
+    pub fn dense_plan(mut self, plan: QuantPlan) -> Self {
+        self.dense_plan = plan;
+        self
+    }
+
     /// **设备重排裁决**(配置三态 + 能力自述;`RepackPath::resolve` 唯一收口)。
     ///
     /// 只有 AWQ 源消费(SafeTensors/GGUF 无重排面);在源 open 期注入,
@@ -237,6 +378,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     }
 
     /// rope 表装载 ctx(同 slice 口径;rope 是 Replicate,但保持一致)
+    ///
+    /// **诊断旋钮来自 `[load]`**(2026-12-05 L4):此前 `verify`/`debug_tap`/`dump`
+    /// 三格硬编码 false ⇒ 配置里的 `[load] verify = true` 在 Qwen4 这条装载路径上
+    /// 是空转(`verify_loaded` 收 `ctx.verify`,根本没被点亮)。
     fn shard_ctx(&self, dtype: owl_models::contract::Dtype) -> owl_models::module::LoaderCtx {
         let (id, n) = self.slice;
         owl_models::module::LoaderCtx {
@@ -244,10 +389,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             shard: n,
             slice_id: id,
             device_repack: false,
-            verify: false,
-            debug_tap: false,
+            verify: self.load.verify,
+            debug_tap: self.load.debug_tap,
             staging_mb: self.load.staging_mb,
-            dump: false,
+            dump: self.load.dump,
         }
     }
 
@@ -286,11 +431,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let t_weights = std::time::Instant::now();
         load_component(self.face, &built.model, src.weights(), opts).await?;
         let t_weights = t_weights.elapsed();
-        let model = Arc::new(built.model);
+        let arc_model = Arc::new(built.model);
 
-        // Spark-X2.6：sliding 层 alt rope 是 host 计算表（不在检查点里），
+        // Qwen3.5 sliding 层 alt rope 是 host 计算表（不在检查点里），
         // 与主 rope 同一条 `eval_load` 通道装载（Model 自持）。
-        if let Some(alt) = model.alt_rope() {
+        if let Some(alt) = arc_model.alt_rope() {
             let ctx = self.shard_ctx(spec.dtype);
             owl_models::interpreters::eval_load(alt, self.face, &alt.tables(), &ctx).await?;
         }
@@ -309,18 +454,19 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let vlm = match src.vision() {
             None => None,
             Some(VisionSource::InCkpt) => {
-                self.load_vision_into(src.root(), &model, spec.dtype)
+                self.load_vision_into(src.root(), &arc_model, spec.dtype)
                     .await?
             }
             Some(VisionSource::ExternalDir(dir)) => {
-                self.load_vision_into(dir, &model, spec.dtype).await?
+                self.load_vision_into(dir, &arc_model, spec.dtype).await?
             }
             Some(VisionSource::Mmproj(text)) => {
-                self.load_vision_gguf(text, &spec, &model, spec.dtype)
+                self.load_vision_gguf(text, &spec, &arc_model, spec.dtype)
                     .await?
             }
         };
         let t_vision = t_vision.elapsed();
+        let model: Arc<dyn CausalModel> = arc_model;
 
         src.log_phases(&LoadPhases {
             open: src.open_duration(),
@@ -338,6 +484,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             quant_plan: built.quant_plan,
             mtp_dir: self.mtp_override.clone().or_else(|| src.draft_dir()),
             vlm,
+            ple: None,
         })
     }
 
@@ -368,6 +515,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 let src = self.gguf_source(dir)?;
                 self.load_source(&src, intent).await
             }
+            // Qwen4 是独立模型类型，走专用装载入口（不实现 ModelSource）。
+            crate::LoadArm::Qwen4Fp8 => self.load_qwen4(dir).await,
+            crate::LoadArm::Qwen4Awq => Err(ModelError::Msg(
+                "Qwen4 AWQ 只走 Paged Experts 装载入口（boot 的 load_shard 分派）".into(),
+            )),
         }
     }
 
@@ -544,6 +696,328 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     /// mmproj 路径解析:显式优先;缺省只在**同目录唯一候选**时自动选。
     fn resolve_mmproj(&self, text_path: &Path) -> Result<std::path::PathBuf> {
         owl_models::formats::gguf::resolve_mmproj_path(text_path, self.mmproj.as_deref())
+    }
+
+    /// **Qwen4-35B-A3B 官方 FP8 装载**（2026-12-04，engine 接流）。
+    ///
+    /// 与 `load_source` 并列：Qwen4 是独立 `Qwen4Model`，不实现
+    /// `ModelSource`（后者返回 Qwen35 `Model`）。这里直接调用模型层的
+    /// `load_qwen4_dir`（已含 TP bank / eval_load），再补 tokenizer + rope +
+    /// 引擎兼容 `ModelSpec`。
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub async fn load_qwen4(&mut self, dir: &Path) -> Result<LoadedModel> {
+        self.load_qwen4_with_ple(dir, true).await
+    }
+
+    /// **Paged Experts 档**（Qwen4 专用）：MoE 层不装载 E-bank，host store +
+    /// K 槽 + 驻留状态由本入口构建后 attach 到模型。
+    pub async fn load_qwen4_paged(
+        &mut self,
+        dir: &Path,
+        enable_ple: bool,
+        slots: usize,
+        residency: Option<f32>,
+        quant: owl_models::layers::moe::paged::PagedQuant,
+        evict: owl_shared::config::MoeEvict,
+        profile: &str,
+        heat_dump: &str,
+    ) -> Result<LoadedModel> {
+        self.load_qwen4_paged_with_cpu(
+            dir, enable_ple, slots, residency, quant, evict, profile, heat_dump, None,
+        )
+        .await
+    }
+
+    /// P2：带 CPU share 的 Paged 装载（旧签名 = CPU None，测试零改动）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_qwen4_paged_with_cpu(
+        &mut self,
+        dir: &Path,
+        enable_ple: bool,
+        slots: usize,
+        residency: Option<f32>,
+        quant: owl_models::layers::moe::paged::PagedQuant,
+        evict: owl_shared::config::MoeEvict,
+        profile: &str,
+        heat_dump: &str,
+        cpu: Option<PagedCpuCfg>,
+    ) -> Result<LoadedModel> {
+        let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
+        // `[store.moe] residency` → 每层槽数（唯一换算点：这里才知道 E）。
+        let slots = match residency {
+            None => slots,
+            Some(r) => {
+                if slots != 0 {
+                    return Err(ModelError::Msg(
+                        "[store.moe] device_slots 与 residency 只能给一个".into(),
+                    ));
+                }
+                let e = cfg.text.moe.num_experts;
+                let want = (e as f64 * r as f64).round() as usize;
+                let want = want.clamp(1, e);
+                owl_shared::log_info!(
+                    "boot",
+                    "[store.moe] residency {r:.3} × {e} experts ⇒ 每层 {want} 槽（{:.1}% 驻留）",
+                    want as f64 / e as f64 * 100.0
+                );
+                want
+            }
+        };
+        let policy = match evict {
+            owl_shared::config::MoeEvict::Lru => owl_models::layers::moe::paged::EvictPolicy::Lru,
+            owl_shared::config::MoeEvict::Lfu => owl_models::layers::moe::paged::EvictPolicy::Lfu,
+        };
+        if let Some(cpu) = cpu {
+            if cpu.max_deferred > cfg.text.moe.top_k {
+                return Err(ModelError::Msg(format!(
+                    "[store.moe] cpu_max_deferred={} > top_k={}",
+                    cpu.max_deferred, cfg.text.moe.top_k
+                )));
+            }
+        }
+        let spec = owl_models::layers::moe::paged::PagedSpec::new_with_quant(
+            cfg.text.moe.num_experts,
+            slots,
+            quant,
+        )
+        .map_err(ModelError::Msg)?
+        .with_evict(policy);
+        // `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
+        let spec = if heat_dump.trim().is_empty() {
+            spec
+        } else {
+            spec.with_heat_dump(Some(std::path::PathBuf::from(heat_dump)))
+        };
+        // `[store.moe] profile`：按路由热度放置（STRP v1；Strata 兼容）。
+        let spec = if profile.trim().is_empty() {
+            spec
+        } else {
+            let rank = read_expert_profile(
+                Path::new(profile),
+                cfg.text.num_hidden_layers,
+                cfg.text.moe.num_experts,
+            )?;
+            spec.with_rank(rank)
+        };
+        let spec = spec.with_cpu_share(cpu.is_some());
+        self.load_qwen4_impl(dir, enable_ple, Some(spec), cpu).await
+    }
+
+    /// `enable_ple = false` = P0 smoke（不装载/不注入 PLE；输出非官方语义）。
+    pub async fn load_qwen4_with_ple(
+        &mut self,
+        dir: &Path,
+        enable_ple: bool,
+    ) -> Result<LoadedModel> {
+        self.load_qwen4_impl(dir, enable_ple, None, None).await
+    }
+
+    async fn load_qwen4_impl(
+        &mut self,
+        dir: &Path,
+        enable_ple: bool,
+        paged: Option<owl_models::layers::moe::paged::PagedSpec>,
+        cpu: Option<PagedCpuCfg>,
+    ) -> Result<LoadedModel> {
+        if self.mmproj.is_some() {
+            return Err(ModelError::Msg(
+                "Qwen4 loader: mmproj 未接线（视觉塔只从检查点 model.visual.* 装；\
+                 [vision] path 不支持）"
+                    .into(),
+            ));
+        }
+        if self.vocab_split {
+            return Err(ModelError::Msg(
+                "Qwen4 loader: lm_head 词表切未接线（tp_vocab_split 请关）".into(),
+            ));
+        }
+        let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
+        let local = cfg.sharded(self.slice.0, self.slice.1)?;
+        let dtype = owl_iface::contract::Dtype::F16;
+        let ctx = self.shard_ctx(dtype);
+        let paged_for_build = paged.clone();
+        let (mut qmodel, manifest) = match paged {
+            Some(spec) => {
+                owl_models::formats::qwen4_load::load_qwen4_dir_paged_head(
+                    dir,
+                    self.face,
+                    &ctx,
+                    enable_ple,
+                    spec,
+                    self.head_plan,
+                    self.dense_plan,
+                )
+                .await?
+            }
+            None => {
+                owl_models::formats::qwen4_load::load_qwen4_dir_with_ple_head(
+                    dir,
+                    self.face,
+                    &ctx,
+                    enable_ple,
+                    self.head_plan,
+                    self.dense_plan,
+                )
+                .await?
+            }
+        };
+        if let Some(spec) = paged_for_build {
+            let mut runtime = crate::mem::expert_pool::build_qwen4_paged(
+                self.face, dir, &cfg, &local, spec, self.slice,
+            )
+            .await?;
+            if let Some(cpu) = cpu {
+                attach_cpu_share(&mut runtime, cpu, self.slice.0)?;
+            }
+            qmodel.attach_paged(runtime)?;
+        }
+        let bytes: usize = manifest
+            .entries()
+            .iter()
+            .map(|e| e.shape.iter().product::<usize>() * e.dtype.size_bytes())
+            .sum();
+        owl_shared::log_info!(
+            "boot",
+            "Qwen4 文本权重已装：{} 键 / {:.2} GiB / rank {}/{}",
+            manifest.entries().len(),
+            bytes as f64 / (1u64 << 30) as f64,
+            self.slice.0,
+            self.slice.1
+        );
+
+        // **视觉塔**(`[vision] enabled`;2026-12-07)：检查点自带 `model.visual.*`
+        // （两个 Qwen4 档都是 BF16 塔权重）。文本主干已装好 ⇒ 只补视觉段，
+        // 分片参数与主干同一 `(slice_id, shard)`（qkv/proj/MLP/merger 切，
+        // patch/pos/norm 复制）。
+        let vlm = if self.vision {
+            let raw = std::fs::read(dir.join("config.json")).map_err(|e| {
+                ModelError::Msg(format!(
+                    "Qwen4 视觉装载:config.json 读取失败({}): {e}",
+                    dir.display()
+                ))
+            })?;
+            let vcfg = VlmCfg::from_qwen4(&raw)?;
+            // **预处理契约来自检查点**（2026-12-07 真图面）：图像预处理是塔的
+            // 输入契约，不是服务面的自由参数。没有这份 config 就无法确定
+            // resize/patchify 口径 ⇒ 拒启；与塔几何或引擎实现面不一致也拒启
+            // （否则塔会静默收错形状/错归一化的像素）。
+            let pp_path = dir.join("preprocessor_config.json");
+            let pp_raw = std::fs::read(&pp_path).map_err(|e| {
+                ModelError::Msg(format!(
+                    "视觉装载:{} 读取失败({e})——图像预处理契约不可确定",
+                    pp_path.display()
+                ))
+            })?;
+            let pspec = owl_models::vlm::preprocess::Spec::from_preprocessor_json(&pp_raw)
+                .map_err(|e| ModelError::Msg(format!("视觉装载:{e}")))?;
+            let (vp, vt, vm) = (vcfg.vision.patch, vcfg.vision.temporal, vcfg.vision.merge);
+            if (pspec.patch, pspec.temporal, pspec.merge) != (vp, vt, vm) {
+                return Err(ModelError::Msg(format!(
+                    "视觉装载:config.json 的 visual 几何 patch/temporal/merge = {vp}/{vt}/{vm}，\
+                     但 preprocessor_config.json = {}/{}/{}（两边必须同源）",
+                    pspec.patch, pspec.temporal, pspec.merge
+                )));
+            }
+            if let Some(why) = pspec.unsupported_reason() {
+                return Err(ModelError::Msg(format!(
+                    "视觉装载:预处理语义超出引擎实现面（{why}）；\
+                     引擎只实现 Qwen2-VL 口径（patch16/temporal2/merge2/0.5-0.5）"
+                )));
+            }
+            owl_shared::log_info!(
+                "boot",
+                "图像预处理契约：patch={} temporal={} merge={} min_pixels={} max_pixels={} mean/std={:?}/{:?}",
+                pspec.patch,
+                pspec.temporal,
+                pspec.merge,
+                pspec.min_pixels,
+                pspec.max_pixels,
+                pspec.mean,
+                pspec.std
+            );
+            // **塔 = 每 rank 完整复制**（2026-12-07 性能定谳）：TP 切塔（qkv/proj/
+            // MLP/merger 行并行）会在每层引入 3 次 AR，3520 patch 图上 AR ≈ 50ms，
+            // 大于"头/MLP 减半"省下的算力；复制档零 AR 且两 rank 输出同源。
+            // 代价 = 塔权重 0.75 GiB/rank（3090 余量够）。
+            let tower = VisionTower::new(vcfg.vision);
+            let mut topts = LoadOpts::new(self.face, dtype).with_cfg(&self.load)?;
+            topts.shard = 1;
+            topts.slice_id = 0;
+            // **源族显式声明**：视觉段恒为 BF16 裸权重（FP8/AWQ 档都不量化塔）。
+            // 不能用 `load_from_dir` 的 `detect`：Qwen4-FP8 目录里有一枚 PLE 的
+            // `.weight_scale`（`ple_embedding.ngram_embedding.weight_scale`）⇒
+            // detect 会把它当成 pack-quantized 半套而响亮拒；目录还带 PLE 的
+            // I64 偏移表 ⇒ 必须走 `open_dir_allow_metadata`（I64/BOOL 不进索引）。
+            let src =
+                owl_models::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(dir)?;
+            let t_vision = std::time::Instant::now();
+            load_component(self.face, &tower, &src, topts).await?;
+            owl_shared::log_info!(
+                "boot",
+                "Qwen4 视觉塔已装：model.visual.* {:.2}s（每 rank 复制，无 TP 切分/AR）",
+                t_vision.elapsed().as_secs_f32()
+            );
+            Some(Arc::new(Vlm::from_tower(tower, vcfg)?))
+        } else {
+            None
+        };
+
+        // tokenizer-compat 是官方给 Jinja 生态的兼容词表；原生 tiktoken
+        // 编码器尚未接（P0 短上下文先用兼容 tokenizer.json）。
+        let tok_dir = if dir
+            .join("tokenizer-compat")
+            .join("tokenizer.json")
+            .is_file()
+        {
+            dir.join("tokenizer-compat")
+        } else {
+            dir.to_path_buf()
+        };
+        let tok_spec = owl_models::formats::qwen3_5_0_8b().tokenizer;
+        // Qwen4 走**官方分段协议**（system 段 = Reasoning effort、assistant 以
+        // `<think>`(248068) 起手、数据段 allow_special=false）；其它家族仍用
+        // `TokenizerSpec` 的前后缀对。
+        let tokenizer = Tokenizer::from_spec(&tok_dir, &tok_spec)?
+            .with_protocol(owl_models::tokenizer::Protocol::Qwen4);
+
+        let rotary_dim =
+            (local.text.qsa.head_dim as f32 * local.text.partial_rotary_factor).round() as usize;
+        let max_pos = self.max_context_length.max(rotary_dim).max(1);
+        let rope = Rope::new(
+            max_pos,
+            local.text.qsa.head_dim,
+            rotary_dim,
+            local.text.rope_theta,
+        )?;
+        let rctx = self.shard_ctx(dtype);
+        owl_models::interpreters::eval_load(&rope, self.face, &rope.tables(), &rctx).await?;
+
+        let spec = owl_models::formats::qwen4_load::compat_spec(&local, dtype, tok_spec.clone());
+        // PLE 大表的装载事实：只有 `enable_ple` 且配置带 PLE 时才给 ——
+        // 表本体（128 shard × F8）由引擎 boot 流式装进 pinned host 段。
+        let ple = match enable_ple.then(|| local.text.ple.as_ref()).flatten() {
+            None => None,
+            Some(c) => {
+                let layout = owl_models::formats::qwen4_load::load_ple_layout(dir, &cfg)?;
+                Some(PleLoad {
+                    dir: dir.to_path_buf(),
+                    cfg: c.clone(),
+                    layout,
+                    table: self.ple_table,
+                })
+            }
+        };
+        let model: Arc<dyn CausalModel> = Arc::new(qmodel);
+        Ok(LoadedModel {
+            model,
+            tokenizer,
+            rope,
+            spec,
+            quant_plan: None,
+            mtp_dir: None,
+            vlm,
+            ple,
+        })
     }
 
     /// Qwen3.5-0.8B(维度/键基座从**检查点**读:config.json 优先 + 形状
@@ -730,5 +1204,119 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             &owl_shared::metrics::MetricsFilter::new().tag_prefix("load."),
         );
         Ok(out)
+    }
+}
+
+/// **STRP v1 profile 读取**（`[store.moe] profile`；与 Strata 的
+/// `tools/make_profile.py` / `--expert-profile` 同格式）：
+///
+/// ```text
+/// magic "STRP" | u32 version=1 | u32 n_layers | u32 n_experts |
+/// u32 want | u32 n_ranked | n_ranked × (u16 layer, u16 expert)
+/// ```
+///
+/// 语义：pair 的**文件顺序 = 路由热度降序**；本函数把它折成每层一条排名
+/// （长度 n_experts，未被列出的 expert 按 id 升序补尾 —— 不静默丢）。
+/// 维度不符 / 版本不符 / pair 越界 ⇒ 响亮拒（不静默降级成"按 id 填"）。
+pub fn read_expert_profile(path: &Path, layers: usize, experts: usize) -> Result<Vec<Vec<u32>>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| ModelError::Msg(format!("profile {}: 打不开: {e}", path.display())))?;
+    let mut head = [0u8; 24];
+    f.read_exact(&mut head)
+        .map_err(|e| ModelError::Msg(format!("profile {}: 头部读失败: {e}", path.display())))?;
+    if &head[0..4] != b"STRP" {
+        return Err(ModelError::Msg(format!(
+            "profile {}: 不是 STRP v1（magic 不符）",
+            path.display()
+        )));
+    }
+    let u = |i: usize| {
+        u32::from_le_bytes([
+            head[4 + i * 4],
+            head[5 + i * 4],
+            head[6 + i * 4],
+            head[7 + i * 4],
+        ])
+    };
+    let (version, nl, ne, _want, n_ranked) = (u(0), u(1), u(2), u(3), u(4));
+    if version != 1 {
+        return Err(ModelError::Msg(format!(
+            "profile {}: 版本 {version} ≠ 1",
+            path.display()
+        )));
+    }
+    if nl as usize != layers || ne as usize != experts {
+        return Err(ModelError::Msg(format!(
+            "profile {}: {nl}×{ne} 与模型 {layers}×{experts} 不符",
+            path.display()
+        )));
+    }
+    let mut raw = vec![0u8; n_ranked as usize * 4];
+    f.read_exact(&mut raw)
+        .map_err(|e| ModelError::Msg(format!("profile {}: 排名段读失败: {e}", path.display())))?;
+    let mut rank: Vec<Vec<u32>> = vec![Vec::with_capacity(experts); layers];
+    for i in 0..n_ranked as usize {
+        let l = u16::from_le_bytes([raw[i * 4], raw[i * 4 + 1]]) as usize;
+        let e = u16::from_le_bytes([raw[i * 4 + 2], raw[i * 4 + 3]]) as usize;
+        if l >= layers || e >= experts {
+            return Err(ModelError::Msg(format!(
+                "profile {}: 第 {i} 对 (layer {l}, expert {e}) 越界",
+                path.display()
+            )));
+        }
+        if rank[l].contains(&(e as u32)) {
+            continue; // 重复 pair：首个出现位置即热度位置
+        }
+        rank[l].push(e as u32);
+    }
+    for (l, r) in rank.iter_mut().enumerate() {
+        r.truncate(experts);
+        let mut seen = vec![false; experts];
+        for &x in r.iter() {
+            seen[x as usize] = true;
+        }
+        for (e, s) in seen.iter().enumerate() {
+            if !s {
+                r.push(e as u32);
+            }
+        }
+        debug_assert_eq!(r.len(), experts, "层 {l} 排名补齐后必须 = E");
+    }
+    Ok(rank)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::read_expert_profile;
+
+    fn write_strp(path: &std::path::Path, nl: u32, ne: u32, pairs: &[(u16, u16)]) {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"STRP");
+        for x in [1u32, nl, ne, pairs.len() as u32, pairs.len() as u32] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        for (l, e) in pairs {
+            v.extend_from_slice(&l.to_le_bytes());
+            v.extend_from_slice(&e.to_le_bytes());
+        }
+        std::fs::write(path, v).unwrap();
+    }
+
+    #[test]
+    fn strp_v1_ranking_and_tail_fill() {
+        let p = std::env::temp_dir().join("owl-strp-test.bin");
+        // 层1：expert 3 最热、其次 1；层0：只有 2 被列出 ⇒ 其余按 id 升序补尾
+        write_strp(&p, 2, 4, &[(1, 3), (1, 1), (0, 2)]);
+        let r = read_expert_profile(&p, 2, 4).expect("读 profile");
+        assert_eq!(r[0], vec![2, 0, 1, 3]);
+        assert_eq!(r[1], vec![3, 1, 0, 2]);
+        // 维度不符 ⇒ 拒
+        assert!(read_expert_profile(&p, 3, 4).is_err());
+        assert!(read_expert_profile(&p, 2, 8).is_err());
+        // magic 不符 ⇒ 拒
+        std::fs::write(&p, b"NOPE").unwrap();
+        assert!(read_expert_profile(&p, 2, 4).is_err());
+        let _ = std::fs::remove_file(&p);
     }
 }

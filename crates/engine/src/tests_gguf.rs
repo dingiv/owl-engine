@@ -98,12 +98,12 @@ async fn smoke_scenario(
     eprintln!(
         "[gguf-e2e] {key} 装载 {:.2}s · 层 {} · 设备 live {:.2} GiB vs 文件 {:.2} GiB(比 {:.3})",
         t0.elapsed().as_secs_f32(),
-        loaded.model.layers.len(),
+        loaded.model.num_layers(),
         live_gib,
         file_gib,
         live_gib / file_gib
     );
-    assert_eq!(loaded.model.layers.len(), n_layers, "[{key}] 解码层数");
+    assert_eq!(loaded.model.num_layers(), n_layers, "[{key}] 解码层数");
     // **I-3 的钱行**:压缩驻留 ⇒ 设备占用不得超过文件(27B 若被解量化就是 54G)
     assert!(
         live_gib <= file_gib * 1.02,
@@ -275,7 +275,7 @@ async fn gpu_gguf_iq4xs_0_8b_vs_q4km() {
         let loaded = engine.loader().load_gguf(&path).await.expect("装载");
         let live_gib =
             owl_shared::vram::live_bytes().saturating_sub(live0) as f64 / (1u64 << 30) as f64;
-        assert_eq!(loaded.model.layers.len(), 24, "[{key}] 层数");
+        assert_eq!(loaded.model.num_layers(), 24, "[{key}] 层数");
         // 小模型有固定开销(池/norm 等 ~50 MiB)⇒ 判据 = 文件 + 64 MiB 余量,
         // 而不是百分比(0.5 GiB 的 2% 只有 10 MiB,会把正常开销判成解量化驻留)
         assert!(
@@ -572,11 +572,11 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
         .expect("rank1 分片装载");
     eprintln!(
         "[gguf-tp2] 分片装载:rank0 {g0:.2} GiB(文件 {file_gib:.2});两侧层数 {}/{}",
-        l0.model.layers.len(),
-        l1.model.layers.len()
+        l0.model.num_layers(),
+        l1.model.num_layers()
     );
-    assert_eq!(l0.model.layers.len(), layers, "rank0 解码层数");
-    assert_eq!(l1.model.layers.len(), layers, "rank1 解码层数");
+    assert_eq!(l0.model.num_layers(), layers, "rank0 解码层数");
+    assert_eq!(l1.model.num_layers(), layers, "rank1 解码层数");
     // 每 rank ≤ 文件/2 + 复制件(embed/output 约 1.7 GiB);宽上限 = 文件 × 0.72
     assert!(
         g0 <= file_gib * 0.72,

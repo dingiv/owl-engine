@@ -139,6 +139,296 @@ pub(crate) struct KvInt8Blocks {
     pub(crate) v_scale: BlockN,
 }
 
+/// Qwen4 QSA indexer 侧 cache 几何（**可选户**；不是所有模型都有）。
+///
+/// - `compressed`：每个完整 group 一行，**复用主 KV 的 block table**；
+///   每主块 `states_per_block = page_tokens/compress` 行；
+/// - `ring`：每请求固定 `ring_size` 个 raw key 槽（open group + spec），
+///   不进 prefix 快照（prefix 按整块 32 token 命中 ⇒ 边界必为 group 边界）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QsaCachePlan {
+    /// QSA 层数（= 主 KV 的 full 层数；Qwen4 = 10）。
+    pub(crate) n_layers: usize,
+    /// indexer head_dim（Qwen4 = 128）。
+    pub(crate) idx_dim: usize,
+    /// 每个主块里的压缩行数（page_tokens/compress；Qwen4 = 8）。
+    pub(crate) states_per_block: usize,
+    /// token/group（Qwen4 = 4；用于校验 ring_size）。
+    pub(crate) compress: usize,
+    /// raw ring 每请求槽数（Qwen4 = 8）。
+    pub(crate) ring_size: usize,
+    /// 最大并发请求数（ring 的 seq 维；也是 carry 的 seq 维）。
+    pub(crate) max_seqs: usize,
+    /// 压缩 cache dtype（当前接 F16）。
+    pub(crate) dtype: Dtype,
+    /// top-k 的**单请求可见 group 上界**（`ceil(max_ctx/compress)`，并核验
+    /// 48 KiB smem 能装下 —— 装不下在派生期就拒，不静默截断）。
+    pub(crate) gmax: usize,
+}
+
+impl QsaCachePlan {
+    fn validate(&self) -> Result<()> {
+        if self.n_layers == 0
+            || self.idx_dim == 0
+            || self.states_per_block == 0
+            || self.compress == 0
+            || self.ring_size == 0
+            || self.max_seqs == 0
+            || self.gmax == 0
+        {
+            return Err(ModelError::Msg("QSA cache: 几何字段必须 > 0".into()));
+        }
+        if self.ring_size < self.compress {
+            return Err(ModelError::Msg(format!(
+                "QSA cache: ring_size {} 必须 >= compress {}",
+                self.ring_size, self.compress
+            )));
+        }
+        if !matches!(self.dtype, Dtype::F16 | Dtype::BF16) {
+            return Err(ModelError::Msg(format!(
+                "QSA cache: 当前只接 F16/BF16，得到 {:?}",
+                self.dtype
+            )));
+        }
+        Ok(())
+    }
+
+    /// 每主块压缩平面字节（所有 QSA 层合计）。
+    pub(crate) fn bytes_per_block(&self) -> usize {
+        self.n_layers * self.states_per_block * self.idx_dim * elem_bytes(self.dtype)
+    }
+
+    /// ring 固定字节（所有 QSA 层合计；不入块账/prefix 快照）。
+    pub(crate) fn ring_bytes(&self) -> usize {
+        self.n_layers * self.max_seqs * self.ring_size * self.idx_dim * elem_bytes(self.dtype)
+    }
+}
+
+/// **PLE conv 状态**的几何（Qwen4 的 n-gram 侧通道；P4）。
+///
+/// 与 QSA 的 ring 同律：**固定小账**、不进 prefix 快照 —— conv 状态是
+/// "这条序列自己的进行态"，不是可共享前缀。spec 拒绝 draft 时的回滚
+/// 需要另开快照（D6），本结构只管分配与布局。
+///
+/// 槽数必须等于 `PoolGeom.gdn_slots`：GDN 的 recurrence 与 PLE 的 conv 都是
+/// **按活跃序列**的一份运行态，两者的槽表必须同源（引擎按同一个 slot 号
+/// 发两边的核）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PleStatePlan {
+    /// PLE 层数（Qwen4 = 1）。
+    pub(crate) layers: usize,
+    /// 通道数 `C = hc·H`（PLE gate/conv 的通道）。
+    pub(crate) channels: usize,
+    /// 每通道历史长度 `(K-1)·D`。
+    pub(crate) state_len: usize,
+    /// 并发序列槽数（= `gdn_slots`）。
+    pub(crate) slots: usize,
+}
+
+impl PleStatePlan {
+    fn validate(&self) -> Result<()> {
+        if self.layers == 0 || self.channels == 0 || self.state_len == 0 || self.slots == 0 {
+            return Err(ModelError::Msg(
+                "PLE state: layers/channels/state_len/slots 必须 > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 槽表必须与 GDN 同源（同一条序列在两处用同一个 slot 号）。
+    pub(crate) fn check_slots(&self, gdn_slots: usize) -> Result<()> {
+        if self.slots != gdn_slots {
+            return Err(ModelError::Msg(format!(
+                "PLE state: slots {} ≠ gdn_slots {}（两端必须同源）",
+                self.slots, gdn_slots
+            )));
+        }
+        Ok(())
+    }
+
+    /// 固定字节（f32）：`layers × slots × C × state_len × 4`。
+    pub(crate) fn bytes(&self) -> usize {
+        self.layers * self.slots * self.channels * self.state_len * std::mem::size_of::<f32>()
+    }
+}
+
+/// PLE conv 状态的实际块句柄（每 PLE 层一条 `[slots, C, state_len]` f32）。
+pub(crate) struct PleStateBank {
+    plan: PleStatePlan,
+    states: Vec<BlockN>,
+}
+
+impl PleStateBank {
+    pub(crate) async fn alloc<D: DeviceClient>(face: &mut D, plan: PleStatePlan) -> Result<Self> {
+        plan.validate()?;
+        let n = plan.slots * plan.channels * plan.state_len;
+        let mut states = Vec::with_capacity(plan.layers);
+        for l in 0..plan.layers {
+            states.push(zero_block(face, n, &format!("ple.state.{l}")).await?);
+        }
+        Ok(Self { plan, states })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.plan.bytes()
+    }
+
+    /// **清一个槽的 conv 状态**（新会话入场时与 GDN 同律）。
+    ///
+    /// PLE 的 conv 历史是**跨 token 递推**状态，和 GDN 的 rec 一样属于
+    /// "序列私有"。此前只有 `alloc` 时的零初始化、没有逐会话清零 ⇒
+    /// 同一槽被下一会话复用时，首 chunk 的 gate/conv 会读到上一会话的历史
+    /// （2026-12-05 L4：PLE 开才出现的会话间污染）。槽数由
+    /// `PleStatePlan::check_slots` 与 GDN 强制同源，所以这里按同一个 slot 清。
+    pub(crate) async fn reset_slot<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        slot: usize,
+    ) -> Result<()> {
+        if slot >= self.plan.slots {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "PLE state reset: slot {slot} 越界（slots={}）",
+                    self.plan.slots
+                ),
+            });
+        }
+        let row_elems = self.plan.channels * self.plan.state_len;
+        for (l, (bn, _)) in self.states.iter().enumerate() {
+            face.memset_zero_at(bn, slot * row_elems * 4, row_elems * 4)
+                .await
+                .map_err(|e| ModelError::EngineInvariant {
+                    what: format!("PLE state reset: 层 {l} 清零失败: {e}"),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// 每层的状态叶子：`[slots, C, state_len]` f32（核按 `slot` 索引）。
+    pub(crate) fn leaves(&self) -> Vec<TensorOps> {
+        self.states
+            .iter()
+            .map(|b| {
+                block_leaf(
+                    &b.0,
+                    vec![self.plan.slots, self.plan.channels, self.plan.state_len],
+                )
+            })
+            .collect()
+    }
+}
+
+/// QSA indexer cache 的实际块句柄。
+///
+/// **compressed** 是 `pool_layout` 的额外 piece ⇒ store 的 prefix 快照/换出
+/// 会随主 KV 块一起搬它；**ring** 是固定小张量，不做 prefix 快照。
+pub(crate) struct QsaBank {
+    plan: QsaCachePlan,
+    compressed: Vec<BlockN>,
+    ring: Vec<BlockN>,
+    /// 跨 chunk raw K tail `[max_seqs, 3, idx_dim]`（每层一块；每步原地更新）
+    carry: Vec<BlockN>,
+    /// carry 有效行数 `[max_seqs]` U32（每层一块）
+    carry_len: Vec<BlockN>,
+}
+
+impl QsaBank {
+    pub(crate) async fn alloc<D: DeviceClient>(
+        face: &mut D,
+        nb_kv: usize,
+        plan: QsaCachePlan,
+    ) -> Result<Self> {
+        plan.validate()?;
+        if nb_kv == 0 {
+            return Err(ModelError::Msg("QSA cache: nb_kv = 0".into()));
+        }
+        let c_elems = nb_kv * plan.states_per_block * plan.idx_dim;
+        let r_elems = plan.max_seqs * plan.ring_size * plan.idx_dim;
+        let carry_elems = plan.max_seqs * 3 * plan.idx_dim;
+        let mut compressed = Vec::with_capacity(plan.n_layers);
+        let mut ring = Vec::with_capacity(plan.n_layers);
+        let mut carry = Vec::with_capacity(plan.n_layers);
+        let mut carry_len = Vec::with_capacity(plan.n_layers);
+        for l in 0..plan.n_layers {
+            compressed.push(zero_block_dt(face, c_elems, plan.dtype, &format!("qsa.c.{l}")).await?);
+            ring.push(zero_block_dt(face, r_elems, plan.dtype, &format!("qsa.r.{l}")).await?);
+            carry.push(zero_block_dt(face, carry_elems, plan.dtype, &format!("qsa.k.{l}")).await?);
+            // carry_len = 有效行数；零初始化 = 首 chunk 无 tail。
+            // 存储按 F32 分配（4B 同宽；CpuFace 值域只有 f32/f16/bf16），
+            // 设备叶按 U32 声明 —— 零块位型两种 dtype 相同（全 0）。
+            carry_len
+                .push(zero_block_dt(face, plan.max_seqs, Dtype::F32, &format!("qsa.n.{l}")).await?);
+        }
+        Ok(Self {
+            plan,
+            compressed,
+            ring,
+            carry,
+            carry_len,
+        })
+    }
+
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.plan.bytes_per_block()
+    }
+
+    pub(crate) fn ring_bytes(&self) -> usize {
+        self.plan.ring_bytes()
+    }
+
+    /// store 的块布局片：每 QSA 层一个压缩平面，步长 = 每主块压缩行字节。
+    pub(crate) fn pool_pieces(&self) -> Vec<owl_store::PieceSpec> {
+        let stride = self.plan.states_per_block * self.plan.idx_dim * elem_bytes(self.plan.dtype);
+        self.compressed
+            .iter()
+            .map(|c| owl_store::PieceSpec {
+                buf: c.0.clone(),
+                stride_bytes: stride,
+            })
+            .collect()
+    }
+
+    /// **模型侧每层 cache**（`Qwen4Qsa` 的 `QsaLayerCache`；与 full 层同序）。
+    ///
+    /// 三件：compressed（随主 KV 块走）、carry / carry_len（固定小账）。
+    /// `ring` 暂留未用（owl 用 carry + 主池覆盖 open group 语义）。
+    pub(crate) fn layer_caches(
+        &self,
+        nb_kv: usize,
+    ) -> Vec<owl_models::layers::qwen4_qsa::QsaLayerCache> {
+        let p = self.plan;
+        self.compressed
+            .iter()
+            .zip(&self.carry)
+            .zip(&self.carry_len)
+            .map(|((c, k), n)| owl_models::layers::qwen4_qsa::QsaLayerCache {
+                compressed: block_leaf_dt(
+                    &c.0,
+                    vec![nb_kv, p.states_per_block, 1, p.idx_dim],
+                    p.dtype,
+                ),
+                carry: block_leaf_dt(&k.0, vec![p.max_seqs, 3, p.idx_dim], p.dtype),
+                carry_len: block_leaf_dt(&n.0, vec![p.max_seqs], Dtype::U32),
+            })
+            .collect()
+    }
+
+    /// 模型侧叶子：`(compressed [nb,states,1,dim], ring [max_seqs,ring,1,dim])`。
+    pub(crate) fn caches(&self, nb_kv: usize) -> Vec<(TensorOps, TensorOps)> {
+        let p = self.plan;
+        self.compressed
+            .iter()
+            .zip(&self.ring)
+            .map(|(c, r)| {
+                (
+                    block_leaf_dt(&c.0, vec![nb_kv, p.states_per_block, 1, p.idx_dim], p.dtype),
+                    block_leaf_dt(&r.0, vec![p.max_seqs, p.ring_size, 1, p.idx_dim], p.dtype),
+                )
+            })
+            .collect()
+    }
+}
+
 struct GdnBlocks {
     conv_q: BlockN,
     conv_k: BlockN,
@@ -322,12 +612,123 @@ pub(crate) struct StatePool {
     pub(crate) kv: KvBank,
     pub(crate) gdn: GdnBank,
     pub(crate) draft: DraftBank,
+    /// Qwen4 QSA indexer 侧 cache（可选；None = 本模型无 QSA）。
+    pub(crate) qsa: Option<QsaBank>,
+    /// PLE conv 状态（可选；None = 本模型无 PLE）。
+    pub(crate) ple: Option<PleStateBank>,
 }
 
 impl StatePool {
     /// 主 KV 池层视图(外部只读面;写只经本模块方法)。
     pub(crate) fn kvs(&self) -> &[KvBlocks] {
         self.kv.kvs()
+    }
+
+    /// 附加 QSA indexer cache（Qwen4 profile 在 `StatePool::alloc` 之后调用）。
+    ///
+    /// 压缩平面加入主 KV 的 `PoolLayout` pieces ⇒ prefix 快照/换出自动包含；
+    /// ring 是固定小账，不入块账。`n_layers` 必须等于主 KV full 层数。
+    pub(crate) async fn attach_qsa<D: DeviceClient>(
+        &mut self,
+        face: &mut D,
+        plan: QsaCachePlan,
+    ) -> Result<()> {
+        if self.qsa.is_some() {
+            return Err(ModelError::Msg("QSA cache 已附加（重复 attach）".into()));
+        }
+        if plan.n_layers != self.kv.kvs.len() {
+            return Err(ModelError::Msg(format!(
+                "QSA cache: n_layers {} ≠ 主 KV full 层数 {}",
+                plan.n_layers,
+                self.kv.kvs.len()
+            )));
+        }
+        // top-k 的 gmax 不能超过池压缩行数（否则 select 的门会拒：可见范围被池
+        // 本身截断 ⇒ 配置里 max_ctx 与池容量不一致，boot 期就该拒）。
+        let pool_rows = self.geom.nb_kv * plan.states_per_block;
+        if plan.gmax > pool_rows {
+            return Err(ModelError::Msg(format!(
+                "QSA cache: gmax {} > 池压缩行数 {pool_rows}（max_ctx 超过池容量？）",
+                plan.gmax
+            )));
+        }
+        let bank = QsaBank::alloc(face, self.geom.nb_kv, plan).await?;
+        owl_shared::log_info!(
+            "boot",
+            "QSA indexer cache: {} 层 × {} states × {} dim（块账 +{} KiB/块）, ring {} KiB",
+            plan.n_layers,
+            plan.states_per_block,
+            plan.idx_dim,
+            bank.block_bytes() / 1024,
+            bank.ring_bytes() / 1024,
+        );
+        self.qsa = Some(bank);
+        Ok(())
+    }
+
+    /// **附加 PLE conv 状态**（Qwen4 profile 在 `StatePool::alloc` 之后调用）。
+    ///
+    /// 槽表必须与 `gdn_slots` 同源（同一条序列两边共用 slot 号）；分配是
+    /// 固定小账（`layers × slots × C × state_len × 4`），不进块账/prefix。
+    pub(crate) async fn attach_ple_state<D: DeviceClient>(
+        &mut self,
+        face: &mut D,
+        plan: PleStatePlan,
+    ) -> Result<()> {
+        if self.ple.is_some() {
+            return Err(ModelError::Msg("PLE state 已附加（重复 attach）".into()));
+        }
+        plan.check_slots(self.geom.gdn_slots)?;
+        let bank = PleStateBank::alloc(face, plan).await?;
+        owl_shared::log_info!(
+            "boot",
+            "PLE conv 状态: {} 层 × {} 槽 × {} ch × {} 历史（固定 {} KiB）",
+            plan.layers,
+            plan.slots,
+            plan.channels,
+            plan.state_len,
+            bank.bytes() / 1024,
+        );
+        self.ple = Some(bank);
+        Ok(())
+    }
+
+    /// PLE 状态叶子（None = 本模型无 PLE）；每层 `[slots, C, state_len]` f32。
+    pub(crate) fn ple_states(&self) -> Option<Vec<TensorOps>> {
+        self.ple.as_ref().map(PleStateBank::leaves)
+    }
+
+    /// PLE conv 状态的固定字节账（boot 报告/预算用）。
+    pub(crate) fn ple_state_bytes(&self) -> usize {
+        self.ple.as_ref().map_or(0, PleStateBank::bytes)
+    }
+
+    /// QSA cache 叶子（None = 本模型无 QSA）；每层 `(compressed, ring)`。
+    pub(crate) fn qsa_caches(&self) -> Option<Vec<(TensorOps, TensorOps)>> {
+        self.qsa.as_ref().map(|q| q.caches(self.geom.nb_kv))
+    }
+
+    /// **QSA 每层持久 cache**（模型 `ForwardCtx.qsa_kvs` 的唯一来源）。
+    pub(crate) fn qsa_layer_caches(
+        &self,
+    ) -> Option<Vec<owl_models::layers::qwen4_qsa::QsaLayerCache>> {
+        self.qsa.as_ref().map(|q| q.layer_caches(self.geom.nb_kv))
+    }
+
+    /// **QSA 每步 metadata 的几何**（`None` = 无 QSA）。
+    pub(crate) fn qsa_page_cfg(&self) -> Option<owl_models::layers::qwen4_qsa::paged::QsaPagedCfg> {
+        self.qsa
+            .as_ref()
+            .map(|q| owl_models::layers::qwen4_qsa::paged::QsaPagedCfg {
+                tokens_per_block: q.plan.states_per_block * q.plan.compress,
+                compress: q.plan.compress,
+                ring_size: q.plan.ring_size,
+            })
+    }
+
+    /// **QSA top-k 的 gmax**（`None` = 无 QSA；派生期已过 smem 门）。
+    pub(crate) fn qsa_gmax(&self) -> Option<usize> {
+        self.qsa.as_ref().map(|q| q.plan.gmax)
     }
 
     // ── 表件写入的**接口函数**(S6e)──
@@ -934,7 +1335,7 @@ impl StatePool {
                 b
             })
             .sum();
-        total / self.geom.nb_kv.max(1)
+        total / self.geom.nb_kv.max(1) + self.qsa.as_ref().map_or(0, QsaBank::block_bytes)
     }
 
     /// **主池布局**(engine 注册给 store 的 id 级描述;设计卷 §10.3 推论 A)。
@@ -960,6 +1361,9 @@ impl StatePool {
                     stride_bytes: self.per_page_bytes(s.v_scale.0.dtype, s.v_scale.1),
                 });
             }
+        }
+        if let Some(q) = &self.qsa {
+            pieces.extend(q.pool_pieces());
         }
         owl_store::PoolLayout {
             class: owl_store::BlockClass::KvPage,
@@ -1218,6 +1622,8 @@ impl StatePool {
             kv,
             gdn,
             draft,
+            qsa: None,
+            ple: None,
         })
     }
 
@@ -1936,6 +2342,11 @@ impl StatePool {
                 let row = elems / self.geom.gdn_slots;
                 face.memset_zero_at(bn, gdn_slot * row * 4, row * 4).await?;
             }
+        }
+        // PLE conv 状态与 GDN 同槽同源（`PleStatePlan::check_slots` 强制）：
+        // 新会话入场必须一起清零，否则首 chunk 的 gate/conv 读到上一会话历史。
+        if let Some(ple) = &self.ple {
+            ple.reset_slot(face, gdn_slot).await?;
         }
         face.sync().await?;
         Ok(())
@@ -3695,5 +4106,377 @@ mod vram_budget_tests {
         // 分配项口径:一页同时装 K/V 的同形切片(16k 档 nb=528 / page=32 实测几何)
         assert_eq!(DRAFT_POOL.layer_elems(528, 32), 528 * 8 * 128 * 32);
         assert_eq!(DRAFT_POOL.layer_elems(528, 32), 17_301_504);
+    }
+}
+
+// ============================================================================
+// Qwen4 的额外状态面（QSA indexer cache + PLE conv 状态）—— **派生真源**
+// ============================================================================
+
+/// 派生所需的模型事实（**显式入参**：装载器从 `Qwen4Cfg` 拿，boot 从模型
+/// 访问器拿，两边同一份函数；不在本模块里解析 config）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Qwen4StateFacts {
+    /// 文本 hidden。
+    pub(crate) hidden: usize,
+    /// hyper-connection 流数（PLE 的 `C = hc·H`）。
+    pub(crate) hc: usize,
+    /// QSA（full attention）层数。
+    pub(crate) n_qsa_layers: usize,
+    /// indexer head_dim（Qwen4 = 128）。
+    pub(crate) idx_dim: usize,
+    /// indexer 每 group 的 token 数（Qwen4 = 4）。
+    pub(crate) compress: usize,
+    /// indexer 选中预算（Qwen4 = 2048；仅做合法性检查）。
+    pub(crate) budget: usize,
+    /// PLE 事实；`None` = 本档无 PLE（或 P0 smoke 关掉）。
+    pub(crate) ple: Option<PleStateFacts>,
+}
+
+/// PLE 的 conv 事实（来自 `PleCfg`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PleStateFacts {
+    /// short conv kernel `K`。
+    pub(crate) conv_kernel: usize,
+    /// 膨胀 `D`（= ngram_size）。
+    pub(crate) dilation: usize,
+}
+
+impl Qwen4StateFacts {
+    /// **config → facts 的唯一适配点**（官方 `Qwen4Cfg`）。
+    ///
+    /// `enable_ple = false`（P0 smoke 档）⇒ 不派生 PLE plan（与
+    /// `Qwen4Model::new_with_ple` 的开关同源语义）。
+    pub(crate) fn from_cfg(cfg: &owl_models::formats::qwen4::Qwen4Cfg, enable_ple: bool) -> Self {
+        use owl_models::formats::qwen4::LayerKind;
+        let t = &cfg.text;
+        Self {
+            hidden: t.hidden_size,
+            hc: t.hc_count,
+            n_qsa_layers: t
+                .layer_types
+                .iter()
+                .filter(|k| **k == LayerKind::IndexedAttention)
+                .count(),
+            idx_dim: t.qsa.indexer_head_dim,
+            compress: t.qsa.indexer_compress_ratio,
+            budget: t.qsa.indexer_budget,
+            ple: match (&t.ple, enable_ple) {
+                (Some(p), true) => Some(PleStateFacts {
+                    conv_kernel: p.conv_kernel_size,
+                    dilation: p.ngram_size,
+                }),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// 派生结果（boot 装配只认这两个 plan）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Qwen4ExtraState {
+    pub(crate) qsa: Option<QsaCachePlan>,
+    pub(crate) ple: Option<PleStatePlan>,
+}
+
+/// **Qwen4 额外状态面的唯一派生点**。
+///
+/// - QSA：`n_layers` = full 层数；`states_per_block = page_tokens/compress`；
+///   `ring_size = 8`（vLLM 口径，覆盖 open group + spec）；`max_seqs = gdn_slots`；
+/// - PLE：`layers = 1`、`channels = hc·hidden`、`state_len = (K-1)·D`、
+///   `slots = gdn_slots`（与 GDN 同源，`check_slots` 会再验一次）。
+///
+/// 任一整除/零值不成立 ⇒ `Err`（不做兜底猜测）。
+pub(crate) fn qwen4_extra_state(
+    f: &Qwen4StateFacts,
+    page_tokens: usize,
+    gdn_slots: usize,
+    max_ctx: usize,
+) -> Result<Qwen4ExtraState> {
+    if gdn_slots == 0 {
+        return Err(ModelError::Msg(
+            "Qwen4 额外状态: gdn_slots 必须 > 0（槽表与 GDN 同源）".into(),
+        ));
+    }
+    if page_tokens == 0 || !page_tokens.is_multiple_of(f.compress) {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 额外状态: 主块 token 数 {page_tokens} 不是 compress {} 的整倍",
+            f.compress
+        )));
+    }
+    if f.n_qsa_layers > 0 && (f.idx_dim == 0 || f.compress == 0 || f.budget == 0) {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 额外状态: QSA 事实非法（idx_dim={} compress={} budget={}）",
+            f.idx_dim, f.compress, f.budget
+        )));
+    }
+    let qsa = match f.n_qsa_layers > 0 {
+        true => {
+            // gmax 双门：上下文上界（够用）+ 48 KiB smem（装得下）—— 任一不
+            // 成立都在 boot 期拒，不留到运行时截断/崩。
+            let gmax = owl_models::layers::qwen4_qsa::paged::gmax_for_ctx(
+                max_ctx.max(1),
+                f.compress,
+                f.idx_dim,
+                f.budget,
+            )
+            .map_err(|e| ModelError::Msg(format!("Qwen4 额外状态: {e}")))?;
+            Some(QsaCachePlan {
+                n_layers: f.n_qsa_layers,
+                idx_dim: f.idx_dim,
+                states_per_block: page_tokens / f.compress,
+                compress: f.compress,
+                ring_size: 8,
+                max_seqs: gdn_slots,
+                dtype: Dtype::F16,
+                gmax,
+            })
+        }
+        false => None,
+    };
+    let ple = match f.ple {
+        Some(p) => {
+            if p.conv_kernel < 2 || p.dilation == 0 {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 额外状态: PLE conv 事实非法（K={} D={}）",
+                    p.conv_kernel, p.dilation
+                )));
+            }
+            Some(PleStatePlan {
+                layers: 1,
+                channels: f.hidden * f.hc,
+                state_len: (p.conv_kernel - 1) * p.dilation,
+                slots: gdn_slots,
+            })
+        }
+        None => None,
+    };
+    Ok(Qwen4ExtraState { qsa, ple })
+}
+
+/// boot 装配入口：把派生出的额外状态挂到池上（顺序固定：QSA → PLE）。
+pub(crate) async fn attach_qwen4_state<D: DeviceClient>(
+    pool: &mut StatePool,
+    face: &mut D,
+    extra: Qwen4ExtraState,
+) -> Result<()> {
+    if let Some(plan) = extra.qsa {
+        pool.attach_qsa(face, plan).await?;
+    }
+    if let Some(plan) = extra.ple {
+        pool.attach_ple_state(face, plan).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod qwen4_extra_state_tests {
+    use super::*;
+
+    fn facts() -> Qwen4StateFacts {
+        Qwen4StateFacts {
+            hidden: 2048,
+            hc: 4,
+            n_qsa_layers: 10,
+            idx_dim: 128,
+            compress: 4,
+            budget: 2048,
+            ple: Some(PleStateFacts {
+                conv_kernel: 4,
+                dilation: 3,
+            }),
+        }
+    }
+
+    #[test]
+    fn derives_qwen4_plans_from_facts() {
+        let e = qwen4_extra_state(&facts(), 32, 8, 8192).expect("derive");
+        let q = e.qsa.expect("qsa");
+        assert_eq!(q.n_layers, 10);
+        assert_eq!(q.idx_dim, 128);
+        // 32 token/块 ÷ 4 = 8 states/块
+        assert_eq!(q.states_per_block, 8);
+        assert_eq!(q.ring_size, 8);
+        assert_eq!(q.max_seqs, 8);
+        assert_eq!(q.dtype, Dtype::F16);
+        q.validate().expect("QSA plan 自校验");
+
+        let p = e.ple.expect("ple");
+        assert_eq!(p.layers, 1);
+        assert_eq!(p.channels, 2048 * 4);
+        // (K-1)·D = 3·3 = 9
+        assert_eq!(p.state_len, 9);
+        assert_eq!(p.slots, 8);
+        p.check_slots(8).expect("槽同源");
+        p.validate().expect("PLE plan 自校验");
+    }
+
+    /// 官方 config → facts → plans（`OWL_QWEN4_CONFIG` 门）。
+    #[test]
+    fn official_config_derives_official_plans_if_env() {
+        let Ok(path) = std::env::var("OWL_QWEN4_CONFIG") else {
+            return;
+        };
+        let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(std::path::Path::new(&path))
+            .expect("official Qwen4 config");
+        let f = Qwen4StateFacts::from_cfg(&cfg, true);
+        assert_eq!(f.hidden, 2048);
+        assert_eq!(f.hc, 4);
+        assert_eq!(f.n_qsa_layers, 10, "30 GDN + 10 QSA");
+        assert_eq!(f.idx_dim, 128);
+        assert_eq!(f.compress, 4);
+        assert_eq!(f.budget, 2048);
+        assert_eq!(
+            f.ple,
+            Some(PleStateFacts {
+                conv_kernel: 4,
+                dilation: 3
+            })
+        );
+
+        // 32 token/块 ⇒ 8 states/块；8 槽
+        let e = qwen4_extra_state(&f, 32, 8, 8192).expect("derive");
+        let q = e.qsa.expect("qsa");
+        assert_eq!((q.n_layers, q.states_per_block, q.max_seqs), (10, 8, 8));
+        let p = e.ple.expect("ple");
+        assert_eq!(
+            (p.layers, p.channels, p.state_len, p.slots),
+            (1, 8192, 9, 8)
+        );
+
+        // P0 smoke（关 PLE）⇒ 只派生 QSA
+        let f2 = Qwen4StateFacts::from_cfg(&cfg, false);
+        assert!(qwen4_extra_state(&f2, 32, 8, 8192)
+            .expect("derive")
+            .ple
+            .is_none());
+    }
+
+    #[test]
+    fn ple_disabled_yields_no_ple_plan() {
+        let mut f = facts();
+        f.ple = None;
+        let e = qwen4_extra_state(&f, 32, 4, 8192).expect("derive");
+        assert!(e.ple.is_none());
+        assert!(e.qsa.is_some());
+    }
+
+    #[test]
+    fn rejects_bad_geometry() {
+        // 主块 token 数不整除 compress
+        assert!(qwen4_extra_state(&facts(), 30, 8, 8192).is_err());
+        // 槽为 0
+        assert!(qwen4_extra_state(&facts(), 32, 0, 8192).is_err());
+        // PLE kernel < 2
+        let mut f = facts();
+        f.ple = Some(PleStateFacts {
+            conv_kernel: 1,
+            dilation: 3,
+        });
+        assert!(qwen4_extra_state(&f, 32, 8, 8192).is_err());
+        // QSA 事实非法
+        let mut f = facts();
+        f.idx_dim = 0;
+        assert!(qwen4_extra_state(&f, 32, 8, 8192).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ple_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ple_state_layout_and_bytes() {
+        let plan = PleStatePlan {
+            layers: 1,
+            channels: 8,
+            state_len: 9,
+            slots: 3,
+        };
+        let mut face = owl_cpu::CpuFace::new();
+        let bank = PleStateBank::alloc(&mut face, plan).await.expect("alloc");
+        // 1 层 × 3 槽 × 8 ch × 9 历史 × 4B = 864B
+        assert_eq!(bank.bytes(), 1 * 3 * 8 * 9 * 4);
+        let leaves = bank.leaves();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].shape().to_vec(), vec![3, 8, 9]);
+        assert_eq!(leaves[0].dtype(), Dtype::F32);
+    }
+
+    #[test]
+    fn ple_state_slots_must_match_gdn() {
+        let plan = PleStatePlan {
+            layers: 1,
+            channels: 4,
+            state_len: 6,
+            slots: 3,
+        };
+        assert!(plan.check_slots(3).is_ok());
+        let err = plan.check_slots(8).expect_err("槽表不同源必须拒");
+        assert!(err.to_string().contains("gdn_slots"), "{err}");
+    }
+
+    #[test]
+    fn ple_state_rejects_zero_geometry() {
+        for plan in [
+            PleStatePlan {
+                layers: 0,
+                channels: 8,
+                state_len: 9,
+                slots: 2,
+            },
+            PleStatePlan {
+                layers: 1,
+                channels: 0,
+                state_len: 9,
+                slots: 2,
+            },
+            PleStatePlan {
+                layers: 1,
+                channels: 8,
+                state_len: 0,
+                slots: 2,
+            },
+            PleStatePlan {
+                layers: 1,
+                channels: 8,
+                state_len: 9,
+                slots: 0,
+            },
+        ] {
+            assert!(plan.validate().is_err(), "零几何必须拒: {plan:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod qsa_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn qsa_bank_layout_and_bytes() {
+        let plan = QsaCachePlan {
+            n_layers: 2,
+            idx_dim: 8,
+            states_per_block: 8,
+            compress: 4,
+            ring_size: 8,
+            max_seqs: 2,
+            dtype: Dtype::F16,
+            gmax: 4,
+        };
+        let mut face = owl_cpu::CpuFace::new();
+        let bank = QsaBank::alloc(&mut face, 4, plan).await.expect("alloc");
+        // 2 层 × 8 states × 8 dim × 2B = 256B/块
+        assert_eq!(bank.block_bytes(), 2 * 8 * 8 * 2);
+        // 2 层 × 2 seq × 8 ring × 8 dim × 2B = 512B
+        assert_eq!(bank.ring_bytes(), 2 * 2 * 8 * 8 * 2);
+        let pieces = bank.pool_pieces();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].stride_bytes, 8 * 8 * 2);
+        let caches = bank.caches(4);
+        assert_eq!(caches.len(), 2);
+        assert_eq!(caches[0].0.shape().to_vec(), vec![4, 8, 1, 8]);
+        assert_eq!(caches[0].1.shape().to_vec(), vec![2, 8, 1, 8]);
     }
 }

@@ -648,9 +648,12 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // 捕一整套 propose/fold 图族；阶梯判据本身（`exec::spec::depth_ladder_step`）
     // 已按接受账做成双向，等图族就位即可复用。
     if inp.adaptive_depth {
-        if mode != SpecMode::Mtp {
+        // DFlash2 的 verify/fold 图族已按 `depth_candidates` 捕获；propose 图
+        // 的行宽由 DFlash2 block 固定（W = block），与 active depth 无关，
+        // 因此 allow。MTP 之外的其它草稿族仍拒。
+        if !matches!(mode, SpecMode::Mtp | SpecMode::DFlash2) {
             return Err(ModelError::Msg(format!(
-                "[spec] adaptive_depth 只服务 MTP，但当前模式 = {:?}（depth={}, draft={:?}）",
+                "[spec] adaptive_depth 只服务 MTP/DFlash2，但当前模式 = {:?}（depth={}, draft={:?}）",
                 mode, depth, inp.family
             )));
         }
@@ -1002,9 +1005,38 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 let draft_manifest =
                     owl_models::formats::load::load_from_dir(path, face, &d2, opts).await?;
                 owl_models::formats::load::manifest_mem_ledger(&draft_manifest, "draft-mem");
-                dflash_tap_ids =
-                    std::sync::Arc::new(owl_models::layers::dflash2::DRAFT_TAP_IDS.to_vec());
-                dflash_mask_token = owl_models::layers::dflash2::MASK_TOKEN_ID;
+                // **taps / mask 的唯一真源 = 草稿 config.json**（2026-12-05）：
+                // 27B 是 [5,19,33,47,61]/248070；Qwen4 是
+                // [19,23,27,31,35]/248077。硬编码家族常量会让 Qwen4 AL 静默塌陷。
+                let facts = owl_models::formats::ckpt_config::CkptConfig::read(path)?
+                    .dflash
+                    .unwrap_or_default();
+                if facts.target_layer_ids.is_empty() {
+                    return Err(ModelError::Msg(format!(
+                        "DFlash2 草稿 {} 的 dflash_config.target_layer_ids 为空",
+                        path.display()
+                    )));
+                }
+                if facts
+                    .target_layer_ids
+                    .windows(2)
+                    .any(|w| w[0] >= w[1])
+                {
+                    return Err(ModelError::Msg(format!(
+                        "DFlash2 草稿 target_layer_ids {:?} 必须严格升序",
+                        facts.target_layer_ids
+                    )));
+                }
+                dflash_tap_ids = std::sync::Arc::new(facts.target_layer_ids);
+                dflash_mask_token = facts
+                    .mask_token_id
+                    .unwrap_or(owl_models::layers::dflash2::MASK_TOKEN_ID);
+                owl_shared::log_info!(
+                    "boot",
+                    "DFlash2 taps={:?} mask={}（草稿 config 单一真源）",
+                    dflash_tap_ids,
+                    dflash_mask_token
+                );
                 owl_shared::log_info!(
                     "boot",
                     "DFlash2 草稿装载(depth={depth};1.92B BF16 激活,sglang 对齐) {:.2}s",

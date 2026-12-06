@@ -49,8 +49,9 @@ impl LogitDump {
         self.path.is_none()
     }
 
-    /// f32 全表 → top-K（值降序；非有限值剔除）。
-    pub(crate) fn topk_f32(logits: &[f32]) -> Vec<(u32, f32)> {
+    /// f32 全表 → top-K（值降序；非有限值不进 top，但**计入账**）。
+    pub(crate) fn topk_f32(logits: &[f32]) -> (Vec<(u32, f32)>, Scan) {
+        let scan = Scan::of_f32(logits);
         let mut v: Vec<(f32, u32)> = logits
             .iter()
             .enumerate()
@@ -58,19 +59,27 @@ impl LogitDump {
             .map(|(i, &x)| (x, i as u32))
             .collect();
         take_top(&mut v);
-        v.into_iter().map(|(x, i)| (i, x)).collect()
+        (v.into_iter().map(|(x, i)| (i, x)).collect(), scan)
     }
 
     /// f16 小端字节（prefill 末块的 logits 根）→ top-K。
-    pub(crate) fn topk_f16(bytes: &[u8]) -> Vec<(u32, f32)> {
-        let mut v: Vec<(f32, u32)> = bytes
+    ///
+    /// **非有限值不许静默丢**（2026-12-06 L4）：`k=0` 的现场就是"整行 NaN
+    /// 被 filter 干净 ⇒ top 为空"，而落盘里看不出任何异常 —— 账必须随行走。
+    pub(crate) fn topk_f16(bytes: &[u8]) -> (Vec<(u32, f32)>, Scan) {
+        let vals: Vec<f32> = bytes
             .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        let scan = Scan::of_f32(&vals);
+        let mut v: Vec<(f32, u32)> = vals
+            .iter()
             .enumerate()
-            .map(|(i, c)| (half::f16::from_le_bytes([c[0], c[1]]).to_f32(), i as u32))
-            .filter(|(x, _)| x.is_finite())
+            .filter(|(_, x)| x.is_finite())
+            .map(|(i, &x)| (x, i as u32))
             .collect();
         take_top(&mut v);
-        v.into_iter().map(|(x, i)| (i, x)).collect()
+        (v.into_iter().map(|(x, i)| (i, x)).collect(), scan)
     }
 
     /// 追加一行。`top` 必须已按值降序（由本模块的 topk_* 产出）。
@@ -82,6 +91,7 @@ impl LogitDump {
         step: i64,
         pos: i64,
         top: &[(u32, f32)],
+        scan: Scan,
     ) -> Result<(), ModelError> {
         let Some(path) = self.path.as_deref() else {
             return Err(ModelError::Msg(format!(
@@ -90,8 +100,15 @@ impl LogitDump {
         };
         let mut line = format!(
             "{{\"phase\":\"{phase}\",\"boot\":{boot},\"turn\":{turn},\"step\":{step},\
-             \"pos\":{pos},\"k\":{},\"top\":[",
-            top.len()
+             \"pos\":{pos},\"k\":{},\"n\":{},\"nan\":{},\"pinf\":{},\"ninf\":{},\
+             \"min\":{},\"max\":{},\"top\":[",
+            top.len(),
+            scan.n,
+            scan.nan,
+            scan.pinf,
+            scan.ninf,
+            scan.min,
+            scan.max,
         );
         for (i, (id, v)) in top.iter().enumerate() {
             if i > 0 {
@@ -109,6 +126,58 @@ impl LogitDump {
         f.write_all(line.as_bytes())
             .map_err(|e| ModelError::Msg(format!("logit_dump 写 {path} 失败: {e}")))?;
         Ok(())
+    }
+}
+
+/// **一行 logits 的有限性账**（随 `top` 一起落盘）。
+///
+/// `min/max` 只统计有限值；全非有限时给 NaN（字面量 `NaN` 不是 JSON ⇒
+/// 用 `null` 字段更稳，这里落 `"%.5"` 前先换成 `0` 并靠 `n` 判别）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scan {
+    /// 元素总数
+    pub(crate) n: usize,
+    pub(crate) nan: usize,
+    pub(crate) pinf: usize,
+    pub(crate) ninf: usize,
+    /// 有限值的最小/最大（无非有限值时是真实界）
+    pub(crate) min: f32,
+    pub(crate) max: f32,
+}
+
+impl Scan {
+    pub(crate) fn nonfinite(&self) -> usize {
+        self.nan + self.pinf + self.ninf
+    }
+
+    pub(crate) fn of_f32(v: &[f32]) -> Self {
+        let mut s = Scan {
+            n: v.len(),
+            min: f32::INFINITY,
+            max: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        for x in v {
+            match x.classify() {
+                std::num::FpCategory::Nan => s.nan += 1,
+                std::num::FpCategory::Infinite => {
+                    if *x > 0.0 {
+                        s.pinf += 1
+                    } else {
+                        s.ninf += 1
+                    }
+                }
+                _ => {
+                    s.min = s.min.min(*x);
+                    s.max = s.max.max(*x);
+                }
+            }
+        }
+        if s.nonfinite() == s.n {
+            s.min = 0.0;
+            s.max = 0.0;
+        }
+        s
     }
 }
 
@@ -141,10 +210,13 @@ mod tests {
         logits[8] = 9.25;
         logits[9] = f32::NAN;
         logits[10] = -2.0;
-        let top = LogitDump::topk_f32(&logits);
+        let (top, scan) = LogitDump::topk_f32(&logits);
         assert_eq!(top[0], (8u32, 9.25f32));
         assert_eq!(top[1], (7u32, 1.5f32));
-        assert!(!top.iter().any(|(id, _)| *id == 9), "NaN 必须被剔");
+        assert!(!top.iter().any(|(id, _)| *id == 9), "NaN 必须被剔出候选");
+        assert_eq!(scan.nan, 1, "但必须计入账（此前被静默吞掉）");
+        assert_eq!(scan.n, 300);
+        assert_eq!(scan.max, 9.25);
         assert_eq!(top.len(), LOGIT_DUMP_TOPK);
         // 降序不变式
         assert!(top.windows(2).all(|w| w[0].1 >= w[1].1));
@@ -159,14 +231,16 @@ mod tests {
             .collect();
         let a = LogitDump::topk_f16(&bytes);
         let b = LogitDump::topk_f32(&vals);
-        assert_eq!(a[0].0, b[0].0);
-        assert!((a[0].1 - b[0].1).abs() < 1e-3);
+        assert_eq!(a.0[0].0, b.0[0].0);
+        assert!((a.0[0].1 - b.0[0].1).abs() < 1e-3);
+        assert_eq!(a.1.nonfinite(), 0);
+        assert_eq!(b.1.nonfinite(), 0);
     }
 
     #[test]
     fn record_off_is_loud() {
         let d = LogitDump::from_cfg("");
-        let e = d.record("decode", 0, 1, 1, -1, &[(0, 0.0)]);
+        let e = d.record("decode", 0, 1, 1, -1, &[(0, 0.0)], Scan::default());
         assert!(e.is_err(), "关档调用必须响亮失败,不许静默托管");
     }
 }

@@ -39,9 +39,26 @@ pub struct BootSpec {
     pub model: PathBuf,
     /// 装载面事实（臂/意图由引擎自己换算 —— 白名单只在这里判）
     pub format: owl_shared::config::ModelFormat,
+    pub qwen4_ple: bool,
+    /// Paged Experts 的每层槽数（None = 未给；与 `paged_experts_residency` 二选一）。
+    pub paged_experts_slots: Option<usize>,
+    /// `[store.moe] residency`：驻留比例（装载器按 `num_experts` 换算成槽数）。
+    pub paged_experts_residency: Option<f32>,
+    /// `[store.ple] table`：PLE 表落地（pinned / mmap）。
+    pub ple_table: owl_shared::config::PleTableTier,
+    /// `[store.moe] evict`：槽驱逐策略（lru / lfu）。
+    pub moe_evict: owl_shared::config::MoeEvict,
+    /// `[store.moe] profile`：按热度放置的 STRP profile（空 = 关）。
+    pub moe_profile: String,
+    /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
+    pub moe_heat_dump: String,
+    /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
+    pub moe_cpu: Option<crate::PagedCpuCfg>,
     pub quant: owl_shared::config::QuantScheme,
     pub head_quant: owl_shared::config::HeadQuant,
     pub embed_quant: owl_shared::config::EmbedQuant,
+    /// Qwen4 稠密主干量化（F16 / I8W）。
+    pub dense_quant: owl_shared::config::DenseQuant,
     /// TP 拓扑/通信档（`TpOpts` 的换算也归引擎）
     pub tp_ar: owl_shared::config::TpArMode,
     pub tp_comm: owl_shared::config::TpCommMode,
@@ -257,7 +274,57 @@ async fn load_shard(
     let mut loader = engine
         .loader()
         .slice(rank, world)
-        .vocab_split(spec.tp_vocab_split);
+        .vocab_split(spec.tp_vocab_split)
+        .ple_table(spec.ple_table)
+        .head_plan(crate::head_plan_of(spec.head_quant))
+        .dense_plan(crate::dense_plan_of(spec.dense_quant));
+    if matches!(arm, LoadArm::Qwen4Fp8 | LoadArm::Qwen4Awq) {
+        use owl_models::layers::moe::paged::PagedQuant;
+        use owl_shared::config::QuantScheme;
+        let quant = match (arm, spec.quant) {
+            (LoadArm::Qwen4Fp8, QuantScheme::Fp8) => PagedQuant::Fp8,
+            // `w4a8` = 专家侧也走 int8 张量核（2026-12-06）；`w4a16` = 旧档基线。
+            (LoadArm::Qwen4Awq, QuantScheme::W4a8) => PagedQuant::AwqG32A8,
+            (LoadArm::Qwen4Awq, QuantScheme::W4a16) => PagedQuant::AwqG32,
+            (LoadArm::Qwen4Fp8, q) => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 FP8 档只接 quant = fp8，得到 {q:?}"
+                )));
+            }
+            (LoadArm::Qwen4Awq, q) => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 AWQ 档只接 quant = w4a8，得到 {q:?}"
+                )));
+            }
+            _ => unreachable!("外层 arm 门已限定"),
+        };
+        // 分档：给了槽数或比例 ⇒ Paged；都没给 ⇒ FP8 走全驻留档、AWQ 响亮拒。
+        let paged = spec.paged_experts_slots.is_some() || spec.paged_experts_residency.is_some();
+        return if paged {
+            loader
+                .load_qwen4_paged_with_cpu(
+                    &spec.model,
+                    spec.qwen4_ple,
+                    spec.paged_experts_slots.unwrap_or(0),
+                    spec.paged_experts_residency,
+                    quant,
+                    spec.moe_evict,
+                    &spec.moe_profile,
+                    &spec.moe_heat_dump,
+                    spec.moe_cpu,
+                )
+                .await
+        } else if matches!(arm, LoadArm::Qwen4Fp8) {
+            loader
+                .load_qwen4_with_ple(&spec.model, spec.qwen4_ple)
+                .await
+        } else {
+            Err(ModelError::Msg(
+                "Qwen4 AWQ 必须走 Paged Experts（[store.moe] enabled = true + residency|device_slots）"
+                    .into(),
+            ))
+        };
+    }
     loader.load_arm(&spec.model, arm, intent).await
 }
 

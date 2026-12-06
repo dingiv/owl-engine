@@ -243,7 +243,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // ★ **快照天然按槽位（2026-11-27）**：`DraftBank.spec_snap` 以 `gdn_slot`
         // 索引 ⇒ 本 turn 的 prep 拍的那份就是自己的那份，finish 前**不需要**任何
         // "批槽 ↔ 槽 ring" 往返搬运（旧 M2 的 store/load 两级 D2D 已删）。
-        let (ids, hidden, records, hidden_owned, row_logits, cand_rows, t_v) =
+        let (ids, hidden, records, hidden_owned, row_logits, cand_rows, accept, t_v) =
             if let Some(v) = verify {
                 (
                     v.ids,
@@ -252,6 +252,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     v.hidden_owned,
                     v.row_logits,
                     v.cand_rows,
+                    None,
                     v.elapsed,
                 )
             } else {
@@ -398,8 +399,36 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     (m, emitted, bonus)
                 }
             } // 候选式采样 / logits 老路
+        } else if let Some(a) = accept.as_ref() {
+            // **设备端 accept**：verify 图内的 `spec_accept_greedy` 已算好
+            // m/bonus/emitted（单流 greedy 档）。host 只按 32B 解码，不再
+            // 逐行比较 ids —— 这是整轮进一张图的接缝。
+            let m_dev = a.first().copied().unwrap_or(0.0) as usize;
+            // 尾轮 live < depth：verify 图本轮按满宽比较，设备 m 可能越过预算。
+            // 这种情况下退回 host 比较（只影响最后一轮，不改变正常路径）。
+            let (m, bonus, emitted) = if m_dev > live {
+                let m = (0..live).take_while(|&i| drafts[i] == ids[i]).count();
+                (m, ids[m], ids[..=m].to_vec())
+            } else {
+                let bonus = a.get(1).copied().unwrap_or(0.0) as u32;
+                let emitted: Vec<u32> = a[2..2 + m_dev + 1]
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect();
+                (m_dev, bonus, emitted)
+            };
+            if self.boot.probes.step_profile {
+                owl_shared::log_info!(
+                    "spec-accept",
+                    "pos={pos} batch={} slot={gdn_slot} live={live} m={m} device=true drafts={:?} emitted={:?}",
+                    batch,
+                    &drafts[..live.min(drafts.len())],
+                    &emitted
+                );
+            }
+            (m, emitted, bonus)
         } else {
-            // **argmax/greedy 路**:只比 target live 前 P 个 draft
+            // **argmax/greedy 路**:只比 target live 前 P 个 draft（eager fallback）
             let m = (0..live).take_while(|&i| drafts[i] == ids[i]).count();
             // **接受账原样打印（`step_profile` 门控；实测该开关不掩蔽乱码）**：
             // 用于判定"草稿本身错"还是"接受比较错位"。只在采样/贪心主路。
@@ -818,21 +847,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         } else {
             None
         };
-        // **⑦-a' 收割前移**（2026-11-27）：harvest 的 D2H 事件在 propose 之后、
-        // fold 之前记入 ⇒ 只等 propose；随后 fold/emit/prep 在 GPU 上排成
-        // 连续流水。旧形态在 fold 之后才记事件 ⇒ 白等一次 fold（单流 FIFO）。
-        let early_drafts = if let Some(p) = early_propose.take() {
-            let ts = std::time::Instant::now();
-            let lookup = self.dflash_lookup_for_tail(&emitted)?;
-            let d = self.dflash_propose_harvest(p, lookup.as_ref()).await?;
-            t_propose += ts.elapsed();
-            Some(d)
-        } else {
-            None
-        };
-        if let Some(d) = early_drafts.clone() {
-            self.ingress.tspec()?.spec_drafts_host = Some(d);
-        }
+        // **⑦-a' 收割后移**（2026-12-08）：propose 图已在 fold 前发射；
+        // 不在发射后立刻 D2H 等它，而是先把 fold/emit 的 host 工作做完，
+        // 再收割。propose 的 GPU 执行与 fold 的 host 工作重叠，少付一段
+        // 纯等待（实测 propose.harvest 1.84ms/轮）。
+        let mut early_drafts: Option<Vec<u32>> = None;
+        let mut early_pending = early_propose.take();
         // ⑥ fold(尾部:图发射异步,restore 单命令;下一轮 verify 流序
         // 排其后,GPU ~1ms 藏于前端)
         //
@@ -872,7 +892,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // **verify-split**（2026-11-27）：verify 图不写主池 ⇒ 满接受也必须用
         // fold 把已接受前缀提交回主池（pool 在 verify 后仍是 state@pos）。
         let verify_split = self.spec_verify_split(depth);
-        let need_fold = m < depth || verify_split;
+        let fused_fold = self
+            .device
+            .dev
+            .graphs
+            .verify_slot(depth, 0)
+            .is_some_and(|g| g.has_output("f0"));
+        let need_fold = (m < depth || verify_split) && !fused_fold;
         let foldable = records.len()
             == self.device.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
         if need_fold && verify_split && !foldable {
@@ -1014,6 +1040,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // = 静默错值。中段回卷法(用 `fold` 族把状态卷到边界再拍)见
         // `docs/arch/agent-服务面-设计与施工.md` §9.1(5)a —— 未做。
         let _ = sid;
+
+        // **延迟收割 early propose**：fold/emit 的 host 段已跑完，propose
+        // 图应已就绪；这里再 D2H，避免在 propose 发射后立刻阻塞。
+        if let Some(p) = early_pending.take() {
+            let ts = std::time::Instant::now();
+            let lookup = self.dflash_lookup_for_tail(&toks)?;
+            let d = self.dflash_propose_harvest(p, lookup.as_ref()).await?;
+            t_propose += ts.elapsed();
+            self.ingress.tspec()?.spec_drafts_host = Some(d.clone());
+            early_drafts = Some(d);
+        }
 
         // ⑦ extend + propose(同迭代消费 verify hidden;产出下轮草稿
         // host 账)。DFlash2 = encode + 噪声块 propose;图态 = 桶 m 一发

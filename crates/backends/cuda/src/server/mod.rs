@@ -681,8 +681,9 @@ impl GpuServer {
         // `owl_cupti_start`(零开销,二进制路径不变)。图内逐核归因的唯一
         // 来源(见 perf-framework §十一;decode/verify 走图回放 ⇒ 解释器
         // 钩子与 gpu_prof 都看不见里面)。
+        // FIXME(2026-12-05, L4 诊断):`OWL_CUPTI=1` 临时逃生门,应进 [perf] 配置。
         #[cfg(feature = "cupti")]
-        if self.sink.gpu_armed() {
+        if self.sink.gpu_armed() || std::env::var_os("OWL_CUPTI").is_some() {
             match crate::cupti::start(self.sink) {
                 Ok(()) => self.sink.logf(
                     owl_shared::log::LVL_INFO,
@@ -994,6 +995,11 @@ impl GpuServer {
                     ack.send(self.ctx_mut().capture_route_to(sid as u64))
                 }
                 Command::CaptureJoin { ack } => ack.send(self.ctx_mut().capture_join()),
+                // ★ 图外路由族(2026-12-06 刀 B):捕获期同族(转图内 fork/join)
+                Command::LaunchRoute { sid, ack } => {
+                    ack.send(self.ctx_mut().launch_route_to(sid as u64))
+                }
+                Command::LaunchJoin { ack } => ack.send(self.ctx_mut().launch_join()),
                 // **M1:捕获窗内放行 Free** —— 锚定活性回收(reclaim_capture)
                 // 的必要条件。窗内 `free_blocks` 三条路**零 CUDA 调用**:
                 // ①跨流事件栅栏本就在 `capture.is_none()` 守卫下跳过;
@@ -1156,6 +1162,13 @@ impl GpuServer {
                 ack.send(self.ctx_mut().capture_route_to(sid as u64))
             }
             Command::CaptureJoin { ack } => ack.send(self.ctx_mut().capture_join()),
+            // ★ **图外路由族**(2026-12-06 刀 B):`LaunchRoute`/`LaunchJoin` 是
+            // `CaptureRoute`/`CaptureJoin` 的运行期版 —— 捕获期转图内 fork/join
+            // 边,图外直接切流(见 `state::launch_route_to/launch_join`)。
+            Command::LaunchRoute { sid, ack } => {
+                ack.send(self.ctx_mut().launch_route_to(sid as u64))
+            }
+            Command::LaunchJoin { ack } => ack.send(self.ctx_mut().launch_join()),
             Command::GraphDestroy { graph, ack } => ack.send(self.ctx_mut().graph_destroy(graph)),
             Command::GraphLaunch { graph, ack } => ack.send(self.ctx_mut().graph_launch(graph)),
             // 理论不可达:run() 顶层已截获 Close;防御性回执
@@ -1318,10 +1331,12 @@ impl GpuServer {
             return ack.send(Err(e));
         }
         // **大额分配取证**(2026-10-20 §23.9):池 `used_high` 高出 live 基线 GB 级
-        // 时,先要知道"谁";≥256 MiB 的单笔在 info 级别点名(每 turn 至多几笔)。
+        // 时,先要知道"谁";≥16 MiB 的单笔点名。**debug 级**（2026-12-08）：
+        // 装载期 paged bank 是 40 层 × 6 段 × 128 MiB ⇒ info 档会刷 240+ 行，
+        // 把真正的装载分相账埋掉；要看时 `--log-level debug`。
         if n_bytes >= (16 << 20) {
             self.sink.logf(
-                owl_shared::log::LVL_INFO,
+                owl_shared::log::LVL_DEBUG,
                 "alloc-big",
                 format_args!(
                     "rank{} 大额分配 {:.1}MiB: name={name} elems={elems} zero={zero}",
@@ -1704,6 +1719,17 @@ impl GpuServer {
     /// **发射核心**(只入队、不 ack)—— 命令壳与 E2b 复合命令共用
     /// (单机制:不留第二套发射路径)
     fn enqueue_launch(&mut self, msg: LaunchMsg) -> Result<Bytes, ModelError> {
+        // **诊断**:逐发打印核名 + grid/block(定位 ILLEGAL_ADDRESS 首发核用;
+        // `OWL_DIAG_LAUNCH_TRACE=1`)。纯打印,零行为影响（与 `MARLIN_TIME` 同档诊断面）。
+        // 只读 env + eprintln,不改变任何发射语义。
+        if std::env::var_os("OWL_DIAG_LAUNCH_TRACE").is_some() {
+            eprintln!(
+                "[launch] {} grid=({},{},{}) block=({},{},{})",
+                msg.kernel.name,
+                msg.grid.0, msg.grid.1, msg.grid.2,
+                msg.block.0, msg.block.1, msg.block.2
+            );
+        }
         // 准入门(foreign/native 汇合点;失败 = 指名道姓的 Contract 错)
         if let Err(e) = self.admission_check(&msg) {
             return Err(ModelError::Msg(format!("[算子准入] {e}")));

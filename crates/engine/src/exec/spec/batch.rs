@@ -913,7 +913,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     })?
                     .read_output_f32("tap0")
                     .await?;
-                let (solo_ids, _, _, _, _, _, _) = self
+                let (solo_ids, _, _, _, _, _, _, _) = self
                     .verify_round(
                         &p0.block,
                         p0.pos,
@@ -1069,7 +1069,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             d => d.pool.restore_spec_snap(d.graphs.session.face_mut(), p1.gdn_slot),
                             p => p.pool.restore_spec_snap(p.graphs.session.face_mut(), p1.gdn_slot))?;
                     }
-                    let (solo1, _, _, _, _, _, _) = self
+                    let (solo1, _, _, _, _, _, _, _) = self
                         .verify_round(
                             &p1.block,
                             p1.pos,

@@ -449,6 +449,24 @@ impl DeviceClient for GpuClient {
     fn vram_snapshot(&self) -> VramSnapshot {
         self.vram.snapshot()
     }
+
+    /// host-mapped 段（委托本类型的固有方法；PLE 大表用）。
+    async fn host_alloc(&mut self, bytes: usize, name: String) -> Result<(Bytes, u64), ModelError> {
+        GpuClient::host_alloc(self, bytes, name).await
+    }
+
+    async fn host_attach(
+        &mut self,
+        host: u64,
+        bytes: usize,
+        name: String,
+    ) -> Result<Bytes, ModelError> {
+        GpuClient::host_attach(self, host, bytes, name).await
+    }
+
+    async fn host_release(&mut self, ids: Vec<u64>) -> Result<(), ModelError> {
+        GpuClient::host_release(self, ids).await
+    }
     /// **设备代际**(代际真值;与 `sm_count` 同族:纯属性查询、无 GPU 活)。
     ///
     /// 查询结果**缓存**在该句柄:契约的同步面 `op_env()` 从这里复读

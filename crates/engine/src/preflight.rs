@@ -223,19 +223,27 @@ fn draft_dir(dir: &Path) -> Result<String, String> {
         .get("quantization_config")
         .and_then(|q| q.get("format"))
         .and_then(|x| x.as_str());
-    if fmt != Some("pack-quantized") {
-        return Err(format!(
-            "草稿目录 {} 不是 W4A16 pack-quantized(quantization_config.format={fmt:?})\n\
-             —— BF16 源(z-lab 系)喂引擎 = 草稿全噪声 AL=0;生产用 syvai W4A16 系",
-            dir.display()
-        ));
-    }
     let layers = v.get("num_hidden_layers").and_then(|x| x.as_u64());
-    Ok(format!(
-        "{} ✓ DFlash2 / pack-quantized{}",
-        dir.display(),
-        layers.map(|n| format!(" / {n} 层")).unwrap_or_default()
-    ))
+    match fmt {
+        Some("pack-quantized") => Ok(format!(
+            "{} ✓ DFlash2 / pack-quantized{}",
+            dir.display(),
+            layers.map(|n| format!(" / {n} 层")).unwrap_or_default()
+        )),
+        // 2026-12-05：Qwen4 官方草稿是 BF16 原生家族（RadixArk），
+        // `dflash2_draft` 已支持未量化源（AL 实测 3.10/4.96）。旧文案
+        // “BF16 = AL 0”是 27B 早期缺陷时代的事实，已失效。
+        None => Ok(format!(
+            "{} ✓ DFlash2 / BF16 native{}（Qwen4 官方草稿；未量化源已支持）",
+            dir.display(),
+            layers.map(|n| format!(" / {n} 层")).unwrap_or_default()
+        )),
+        Some(other) => Err(format!(
+            "草稿目录 {} 的 quantization_config.format={other:?} 不支持\
+             （只接 pack-quantized 或 BF16 原生 DFlash2）",
+            dir.display()
+        )),
+    }
 }
 
 /// **MTP 头预检**（`--check` 的 `[check] draft:` 段；`spec.draft=mtp`）。

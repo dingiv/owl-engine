@@ -62,3 +62,7 @@ experiments
 *.local.toml
 # 按代际分离的构建目录(单份 `.a` 家族取最高代 ⇒ sm86/sm89 各自一份二进制)
 /target-sm89
+# Qwen4 QSA 对拍产物(生成物,不入库;生成脚本同目录):
+#   crates/models/src/layers/qwen4_qsa/{golden,kernel_case}.py
+crates/models/src/layers/qwen4_qsa/golden.json
+crates/models/src/layers/qwen4_qsa/kernel_case.json

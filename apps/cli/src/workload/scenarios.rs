@@ -1026,3 +1026,132 @@ pub(crate) fn image_sliding_window(
     })();
     Ok(report("image_sliding_window", ctx, result))
 }
+
+// ── 真图语义门（2026-12-07）：真实照片 × OpenAI data URL × 真 HTTP ──────────
+//
+// 与 `vision_chat`（合成纯色）互补：这里走**真图 → 服务端 image crate 解码 →
+// smart_resize/PIL bicubic → patchify** 全链，塔/位置/前缀缓存的输入与生产
+// 客户端逐字节同形。素材 = 仓库 `assets/images/`（与预处理指纹门同一批文件）。
+//
+// 断言只认**可判定的语义**（动物/颜色/图序），不认模型散文。
+
+/// 仓库真图 → data URL
+fn asset_url(name: &str) -> Result<String, String> {
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/images"
+    ))
+    .join(name);
+    crate::workload::png::data_url_file(&path)
+}
+
+/// 真图 1：`bird.png`（实为企鹅照片）——「看见的是企鹅/鸟」。
+pub(crate) fn real_image_animal(
+    client: &Client,
+    args: &Args,
+    pid: u32,
+    max_tokens: usize,
+) -> Result<ScenarioReport, String> {
+    let ws = Workspace::new("real_image_animal", pid, args.keep)?;
+    let mut ctx = Ctx::new(
+        client,
+        "real_image_animal",
+        Some(session(pid, "realimg")),
+        false,
+        max_tokens,
+        ws.path(),
+    );
+    ctx.system(SYS_VISION);
+    // 真图门只要一个词:关思考(否则 256 tok 预算全花在 reasoning 上,content 为空)
+    ctx.thinking(false);
+    let result = (|| -> Result<String, String> {
+        let url = asset_url("bird.png")?;
+        let reply = ctx.send(json!([
+            {"type": "text", "text": "What animal is shown in this photo? Answer with one word."},
+            image_part(&url, false),
+        ]))?;
+        // bird.png 386×271 ⇒ grid 34×22 ⇒ 187 个图像 token；< 187 说明图没进 prompt
+        ensure(
+            reply.usage.prompt_tokens >= 187,
+            format!(
+                "图像 token 未进 prompt:prompt_tokens={}（期望 ≥187）",
+                reply.usage.prompt_tokens
+            ),
+        )?;
+        ensure(
+            has(&reply, "penguin") || has(&reply, "bird"),
+            format!("没认出企鹅/鸟: {:?}", reply.text()),
+        )?;
+        Ok(format!("{:?} (prompt {} tok)", reply.text().trim(), reply.usage.prompt_tokens))
+    })();
+    Ok(report("real_image_animal", ctx, result))
+}
+
+/// 真图 2：`flower_blue.png`（实为粉色雏菊）——真实照片里的主色。
+pub(crate) fn real_image_colour(
+    client: &Client,
+    args: &Args,
+    pid: u32,
+    max_tokens: usize,
+) -> Result<ScenarioReport, String> {
+    let ws = Workspace::new("real_image_colour", pid, args.keep)?;
+    let mut ctx = Ctx::new(
+        client,
+        "real_image_colour",
+        Some(session(pid, "realimgc")),
+        false,
+        max_tokens,
+        ws.path(),
+    );
+    ctx.system(SYS_VISION);
+    ctx.thinking(false);
+    let result = (|| -> Result<String, String> {
+        let url = asset_url("flower_blue.png")?;
+        let reply = ctx.send(json!([
+            {"type": "text", "text": "What is the dominant colour of the flowers? Answer with one lowercase English colour word."},
+            image_part(&url, false),
+        ]))?;
+        ensure(
+            has(&reply, "pink") || has(&reply, "magenta") || has(&reply, "rose"),
+            format!("没认出粉色: {:?}", reply.text()),
+        )?;
+        Ok(reply.text().trim().to_string())
+    })();
+    Ok(report("real_image_colour", ctx, result))
+}
+
+/// 真图 3：两图排序（[`cat.png` = 牧羊犬, `dog.png` = 幼猫]）——
+/// 「第几张是猫」必须 = 2（图像段顺序 / 多 run m-RoPE 的判据）。
+pub(crate) fn real_image_order(
+    client: &Client,
+    args: &Args,
+    pid: u32,
+    max_tokens: usize,
+) -> Result<ScenarioReport, String> {
+    let ws = Workspace::new("real_image_order", pid, args.keep)?;
+    let mut ctx = Ctx::new(
+        client,
+        "real_image_order",
+        Some(session(pid, "realimgo")),
+        false,
+        max_tokens,
+        ws.path(),
+    );
+    ctx.system(SYS_VISION);
+    ctx.thinking(false);
+    let result = (|| -> Result<String, String> {
+        let first = asset_url("cat.png")?; // 德国牧羊犬
+        let second = asset_url("dog.png")?; // 幼猫
+        let reply = ctx.send(json!([
+            {"type": "text", "text": "Which image contains a cat? Answer with just the number 1 or 2."},
+            image_part(&first, false),
+            image_part(&second, false),
+        ]))?;
+        ensure(
+            reply.text().contains('2') && !reply.text().contains('1'),
+            format!("图序错(期望 2): {:?}", reply.text()),
+        )?;
+        Ok(reply.text().trim().to_string())
+    })();
+    Ok(report("real_image_order", ctx, result))
+}

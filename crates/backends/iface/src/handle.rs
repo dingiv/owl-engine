@@ -1160,6 +1160,30 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         async move { DeviceHandle::drain_pool_to_driver(self).await }
     }
 
+    /// **host-mapped 段**（PLE 大表；2026-12-05）。与 TP host staging 同口径：
+    /// 直通 SDK、**不进本层的设备事件账**（host 段不是设备块；段生命周期由
+    /// 分配方 `host_release` 收，未收时 GpuCtx Drop 兜底）。
+    async fn host_alloc(
+        &mut self,
+        bytes: usize,
+        name: String,
+    ) -> Result<(crate::contract::Bytes, u64), ModelError> {
+        self.inner.host_alloc(bytes, name).await
+    }
+
+    async fn host_attach(
+        &mut self,
+        host: u64,
+        bytes: usize,
+        name: String,
+    ) -> Result<crate::contract::Bytes, ModelError> {
+        self.inner.host_attach(host, bytes, name).await
+    }
+
+    async fn host_release(&mut self, ids: Vec<u64>) -> Result<(), ModelError> {
+        self.inner.host_release(ids).await
+    }
+
     fn op_env(&self) -> Option<crate::contract_vocab::OpEnv> {
         self.inner.op_env()
     }

@@ -513,6 +513,14 @@ impl DeviceClient for CpuFace {
                 self.graph_destroy(graph).await?;
                 Ok(Outcome::Done)
             }
+            // **多流路由**:CPU 面没有设备流(host 执行是单线的)⇒ 显式不支
+            // 持(**不静默 no-op**:静默放过会让"两波重叠"在 CPU 面假装成功,
+            // 而语义根本不存在)。宿主参考求值走 `Op::Route`/`Op::Join` 的
+            // 空臂(`models/src/reference.rs`),不经本面。
+            C::Route { .. } | C::Join => Err(ModelError::Msg(format!(
+                "CpuFace: {} 是设备多流路由,CPU 面没有设备流(拒绝)",
+                if matches!(cmd, C::Join) { "join" } else { "route" }
+            ))),
         }
     }
 

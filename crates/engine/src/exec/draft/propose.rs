@@ -387,7 +387,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("dflash_graph 缺席(ring={ring};档位不一致)"),
                 })?;
+        let t_read_sel = std::time::Instant::now();
         let sel = pg.read_output_f32("sel").await?;
+        crate::exec::mrec("spec.propose.read_sel", t_read_sel.elapsed());
         let out = &sel[..depth];
         if self.boot.probes.draft_trace {
             owl_shared::log_info!(
@@ -404,9 +406,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             && pg.has_output("sel")
             && pg.has_output("topk_all")
         {
+            let t_topk = std::time::Instant::now();
+            let topk = pg.read_output_f32("topk_all").await?;
+            crate::exec::mrec("spec.propose.read_topk", t_topk.elapsed());
             Some((
                 sel[depth..depth + depth * 16 * 16].to_vec(),
-                pg.read_output_f32("topk_all").await?,
+                topk,
             ))
         } else {
             None
@@ -647,7 +652,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             &anchor_t,
             &kvs,
             &rope,
-            &self.device.dev.boot.model.embed,
+            self.device.dev.boot.model.embed(),
             &kv_len_t,
             &ctx,
             if probe_on {
@@ -714,7 +719,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 &anchor_t,
                 &kvs_p,
                 rope_p,
-                &p.boot.model.embed,
+                p.boot.model.embed(),
                 &kv_len_t,
                 &ctx,
                 None,

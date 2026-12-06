@@ -389,6 +389,22 @@ pub struct ServerConfig {
     pub model_dir: PathBuf,
     /// 模型格式(`[model] format`;装载器分档的唯一判据)
     pub model_format: ModelFormat,
+    /// Qwen4 PLE 注入（仅 format=qwen4）
+    pub qwen4_ple: bool,
+    /// `[store.moe]` 每层 GPU 槽数（None = 全驻留档）
+    pub paged_experts_slots: Option<usize>,
+    /// `[store.moe]` 驻留比例（与槽数二选一；由装载器按 E 换算成槽数）
+    pub paged_experts_residency: Option<f32>,
+    /// `[store.ple]` PLE 表落地（pinned / mmap）
+    pub ple_table: owl_shared::config::PleTableTier,
+    /// `[store.moe]` 槽驱逐策略（lru / lfu）
+    pub moe_evict: owl_shared::config::MoeEvict,
+    /// `[store.moe] profile`：按热度放置（STRP v1；空 = 关）。
+    pub moe_profile: String,
+    /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
+    pub moe_heat_dump: String,
+    /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
+    pub moe_cpu: Option<owl_engine::PagedCpuCfg>,
     /// 对外模型名(`[model] name`;构造期已回退服务端缺省)
     pub model_name: String,
     /// 引擎旋钮(全量配置 engine/cuda/sampling module 的显式搬运)
@@ -519,6 +535,28 @@ impl ServerConfig {
             vision_enabled: cfg.vision.enabled,
             model_dir,
             model_format: cfg.model.format,
+            qwen4_ple: cfg.model.qwen4_ple,
+            paged_experts_slots: cfg
+                .store
+                .moe
+                .enabled
+                .then_some(cfg.store.moe.device_slots.unwrap_or(0)),
+            paged_experts_residency: cfg
+                .store
+                .moe
+                .enabled
+                .then_some(cfg.store.moe.residency)
+                .flatten(),
+            ple_table: cfg.store.ple.table,
+            moe_evict: cfg.store.moe.evict,
+            moe_profile: cfg.store.moe.profile.clone(),
+            moe_heat_dump: cfg.store.moe.heat_dump.clone(),
+            moe_cpu: cfg.store.moe.cpu_share.then_some(owl_engine::PagedCpuCfg {
+                gpu_experts: cfg.store.moe.cpu_gpu_experts,
+                max_deferred: cfg.store.moe.cpu_max_deferred,
+                threads: cfg.store.moe.cpu_threads,
+                math: cfg.store.moe.cpu_math,
+            }),
             model_name: cfg.model.name.clone().unwrap_or_else(|| {
                 Self::default_model_name(cfg.model.format, cfg.model.path.as_deref())
             }),

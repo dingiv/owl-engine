@@ -156,6 +156,24 @@ fn tag_filter_from_config(
     // GGUF 档:块型核(逐张量型去量化);其余按量化方案放行
     match cfg.model.format {
         ModelFormat::Gguf => tags.push(T::QUANT_GGUF),
+        // Qwen4：
+        // - FP8：expert kernel 无 quant.* 面（e4m3 块缩放核走 dom.elem）；
+        // - AWQ-INT4：expert nibble 核声明 `quant.w4a16` + `quant.awq`；
+        //   不放行 ⇒ boot 期 Paged 装载后第一次发射就被 tag filter 拒。
+        ModelFormat::Qwen4 => match cfg.model.quant {
+            // `w4a16`（专家只反量化）与 `w4a8`（int8 张量核）共用同一 AWQ bank：
+            // 两者的核分别声明 `quant.w4a16`/`quant.w4a8` + `quant.awq`。
+            QuantScheme::W4a8 | QuantScheme::W4a16 => {
+                // **A8 核自身带 `quant.w4a8`**（`owl_moe_quant_i8_row_f16` /
+                // `owl_moe_expert_gemm_w4a8_*`）；只放 W4A16+AWQ 会把 A8 臂
+                // 第一次发射就拒（2026-12-07 实账：prefill pump 报
+                // "tag_filter 期望 facet quant.weight … 实得 quant.w4a8"）。
+                tags.push(T::QUANT_W4A8);
+                tags.push(T::QUANT_W4A16);
+                tags.push(T::QUANT_AWQ);
+            }
+            _ => {}
+        },
         ModelFormat::Safetensors | ModelFormat::Awq => match cfg.model.quant {
             QuantScheme::W4a16 => {
                 tags.push(T::QUANT_W4A16);
@@ -173,14 +191,19 @@ fn tag_filter_from_config(
             QuantScheme::Nvfp4 => tags.push(T::QUANT_NVFP4),
             // GGUF 块型在这里不给 tag(上面的 format=Gguf 分支已放行)
             QuantScheme::Q4k | QuantScheme::Iq4 | QuantScheme::Iq3 => {}
+            QuantScheme::Fp8 => {}
         },
     }
+    let dense_q = owl_shared::config::dense_quant_of(cfg.model.quant, cfg.model.format);
     if cfg.model.head_quant == HeadQuant::RtnInt8Row {
         tags.push(T::QUANT_INT8);
         tags.push(T::FEAT_HEAD);
     }
     // 头是独立 plan:主干 W4A8/GGUF 时,int4 头仍要放行 W4A16 核。
-    if cfg.model.head_quant == HeadQuant::RtnInt4G32 {
+    if cfg.model.head_quant == HeadQuant::RtnInt4G32
+        // **稠密主干 W4**（2026-12-07）：与 expert bank / 头是独立 plan。
+        || dense_q == owl_shared::config::DenseQuant::W4a16
+    {
         tags.push(T::QUANT_W4A16);
         tags.push(T::QUANT_AWQ);
     }
@@ -250,8 +273,10 @@ unsafe impl Sync for TailEvent {}
 /// E1 事件池容量(轮转;E2 起 = 在飞等待上界的记账口)
 const EVENT_POOL_N: usize = 8;
 
-pub(super) const STREAM_H2D: StreamId = 0;
-pub(super) const STREAM_COMPUTE: StreamId = 1;
+/// H2D 搬运面(对外导出:图外路由族用它做负例/支流)
+pub const STREAM_H2D: StreamId = 0;
+/// 主计算流(图外路由的汇流点;对外导出 —— 测试/探针引它,别写数字)
+pub const STREAM_COMPUTE: StreamId = 1;
 pub(super) const STREAM_D2H: StreamId = 2;
 /// ★ **第二条计算流**(2026-10-18;B1 门 / 微批重叠的地基)。
 ///
@@ -980,6 +1005,17 @@ pub(super) struct GpuCtx {
     /// 图捕获状态机(见 graph_begin/end 的护栏注释)
     ordinal: usize,
     capture: Option<CaptureState>,
+    /// ★ **图外发射路由流**(2026-12-06 刀 B):`LaunchRoute` 切、`LaunchJoin` 收口。
+    ///
+    /// 初值 = COMPUTE(图外行为与旧版逐字相同 —— `launch_stream()` 平时读它)。
+    /// 捕获期**不使用**本字段(路由由 `CaptureState.stream` 管;捕获窗前后的
+    /// 切流会直接报错 —— 图内流由图自己记)。
+    launch_route: Arc<CudaStream>,
+    /// ★ **待合口的支流**(2026-12-06 刀 B):`LaunchRoute(非 COMPUTE)` 置位、
+    /// `LaunchJoin` 消费并清位。与 `launch_route` 分开的原因:引擎的图形态是
+    /// "fork → 支流发射 → **切回 COMPUTE**(纯切换) → 主链发射 → join",
+    /// 单一个"当前流"游标到 join 时已经指回 COMPUTE,支流身份就丢了。
+    launch_side: Option<Arc<CudaStream>>,
     /// 图引用租约(捕获窗引用集 + 存活图并集;见 [`GraphRefs`])。`RefCell`
     /// 是因为 `block_ptr` 是 `&self`(launch 解析面共用);actor 单线程持有
     /// ⇒ 无跨线程竞争
@@ -1350,6 +1386,12 @@ impl GpuCtx {
                 .map_err(|e| format!("建流({_role}): {e:?}"))?;
             streams.insert(id, s);
         }
+        // 图外路由流初值 = COMPUTE(可失败访问器:流表恒含 COMPUTE,但账房纪律
+        // 不把"必然"写成 panic —— 缺了就是初始化面失守,响亮上抛)
+        let launch_route = streams
+            .get(&STREAM_COMPUTE)
+            .ok_or_else(|| "流表缺 COMPUTE(初始化面失守)".to_string())?
+            .clone();
         // E1:三流事件池(**CU_EVENT_DISABLE_TIMING** —— 计时的 event 会拖慢
         // 且扰动时序;要计时另开探针)
         let mut event_pool = Vec::with_capacity(EVENT_POOL_N);
@@ -1371,6 +1413,8 @@ impl GpuCtx {
             srv_timing: diag.srv_timing,
             cap_prof: diag.cap_prof,
             capture: None,
+            launch_route,
+            launch_side: None,
             graph_refs: Default::default(),
             graphs: HashMap::new(),
             logged_graph_streams: std::collections::HashSet::new(),
@@ -1642,8 +1686,80 @@ impl GpuCtx {
     pub(super) fn launch_stream(&self) -> Result<Arc<CudaStream>, ModelError> {
         match &self.capture {
             Some(c) => Ok(c.stream.clone()),
-            None => Ok(self.stream(STREAM_COMPUTE)?.clone()),
+            None => Ok(self.launch_route.clone()),
         }
+    }
+
+    /// ★ **图外的发射路由切换**(2026-12-06 刀 B;`LaunchRoute` 的实现面)。
+    ///
+    /// 捕获期 → 直接转 [`Self::capture_route_to`](图内 fork 边,语义逐字相同)。
+    /// 图外三档:
+    /// - 目标 = 当前路由流:幂等;目标 = COMPUTE(即"切回主链"):**纯切换**
+    ///   (不建等待边 —— 要合口请发 `LaunchJoin`);
+    /// - 目标 = 非 COMPUTE:在 **COMPUTE** 上记一个 `DISABLE_TIMING` 事件、
+    ///   目标流等它 ⇒ 支链从此刻起与主链并行,主链不被阻塞;
+    /// - 其余(切到 H2D/D2H 再切到另一条非 COMPUTE):同样从 COMPUTE 再 fork
+    ///   一次 —— 支链只与主链对齐,不隐式与别的支链串行。
+    ///
+    /// 为何从 COMPUTE 记 fork 边而不是从"当前路由流":回到 COMPUTE 是纯切换
+    /// 且 `Join` 已把依赖还给 COMPUTE ⇒ **COMPUTE 是唯一的汇流点**(单线真源);
+    /// 否则 H2D→AUX 时会上一条 H2D→AUX 的边,而这段顺序根本没被声明。
+    pub(super) fn launch_route_to(&mut self, sid: StreamId) -> Result<(), ModelError> {
+        if self.capture.is_some() {
+            return self.capture_route_to(sid);
+        }
+        let dst = self.stream(sid)?.clone();
+        let cur = self.launch_route.clone();
+        if Arc::ptr_eq(&cur, &dst) {
+            return Ok(()); // 幂等
+        }
+        let compute = self.stream(STREAM_COMPUTE)?.clone();
+        if !Arc::ptr_eq(&dst, &compute) {
+            // 同时只允许一条支流(两条并行支链的合口顺序没有声明语 —— 别猜)
+            if let Some(side) = &self.launch_side {
+                if !Arc::ptr_eq(side, &dst) {
+                    return Err(ModelError::Msg(format!(
+                        "launch_route({sid}): 已有一条未合口的支流(先 launch_join() 再换支流;                         两条并行支链的合口语义未声明)"
+                    )));
+                }
+            }
+            let ev = compute
+                .record_event(None)
+                .map_err(|e| ModelError::Msg(format!("launch_route({sid}): 记入事件 {e:?}")))?;
+            dst.wait(&ev)
+                .map_err(|e| ModelError::Msg(format!("launch_route({sid}): 等待 {e:?}")))?;
+            self.launch_side = Some(dst.clone());
+        }
+        self.launch_route = dst;
+        Ok(())
+    }
+
+    /// ★ **图外合口**（2026-12-06 刀 B；`LaunchJoin` 的实现面）。
+    ///
+    /// 捕获期 → 转 [`Self::capture_join`]。图外 = "COMPUTE 等**待合口的支流**":
+    /// 在支流上记事件、COMPUTE 等它,路由复位 COMPUTE、支流清位。
+    /// 没有支流 ⇒ **响亮拒**（静默 no-op 会把调用方的错误藏起来 ——
+    /// 与 `capture_join` 同一条纪律）。
+    pub(super) fn launch_join(&mut self) -> Result<(), ModelError> {
+        if self.capture.is_some() {
+            return self.capture_join();
+        }
+        let side = self.launch_side.take().ok_or_else(|| {
+            ModelError::Msg(
+                "launch_join: 没有待合口的支流（图外路由一直在 COMPUTE）。\n\
+                 正确顺序:`launch_route(非 COMPUTE)` → 在支流上发射 → `launch_join()`。"
+                    .into(),
+            )
+        })?;
+        let ev = side
+            .record_event(None)
+            .map_err(|e| ModelError::Msg(format!("launch_join: 记入事件 {e:?}")))?;
+        let compute = self.stream(STREAM_COMPUTE)?.clone();
+        compute
+            .wait(&ev)
+            .map_err(|e| ModelError::Msg(format!("launch_join: 等待 {e:?}")))?;
+        self.launch_route = compute;
+        Ok(())
     }
 
     /// ★ **捕获期的发射路由切换(图内 fork)**(2026-10-18;B1 门).
@@ -1759,6 +1875,19 @@ impl GpuCtx {
             return Err(ModelError::Msg(
                 "graph_begin: 已有捕获进行中(不可嵌套/并发;先 graph_end)".to_string(),
             ));
+        }
+        // ★ 图外路由必须在 COMPUTE 才能开窗(2026-12-06 刀 B):捕获期的路由由
+        // `CaptureState.stream` 记,**不复用** `launch_route` ⇒ 若它此刻停在支流,
+        // 图外的后续发射会跑到支流上,而图却按 COMPUTE 收窗 —— 静默错位。响亮拒。
+        {
+            let compute = self.stream(STREAM_COMPUTE)?.clone();
+            if !Arc::ptr_eq(&self.launch_route, &compute) || self.launch_side.is_some() {
+                return Err(ModelError::Msg(
+                    "graph_begin: 图外发射路由停在支流上(上次 route 没 join)。\n\
+                     先 launch_join() 回 COMPUTE 再开捕获窗(否则图内外的流序错位)。"
+                        .into(),
+                ));
+            }
         }
         // 引用租约:开新窗(嵌套已在上面拒掉 ⇒ 这里清的是"上一张图已收窗"
         // 之后的窗口集;既有租约不动)

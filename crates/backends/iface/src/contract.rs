@@ -1011,6 +1011,24 @@ pub trait DeviceClient: Send {
         async { self.exec(Command::Sync).await?.into_done("sync") }
     }
 
+    /// ★ **发射路由切换**(图外多流;2026-12-06 刀 B)。
+    ///
+    /// `sid`:0=H2D · 1=COMPUTE · 2=D2H · 3=COMPUTE_AUX。语义三条:
+    /// - 切到**非 COMPUTE**:COMPUTE 记事件、目标流等它 ⇒ 支链从此刻起并行;
+    /// - 切**回 COMPUTE**:**纯切换**(不建等待边 —— 要合口发 [`Self::launch_join`]);
+    /// - 捕获期:由 server 转成图内 fork 边(`CaptureRoute` 同一实现)。
+    ///
+    /// 缺省 = 命令面(`Route`);无多流概念的后端(CPU)在 `exec` 面响亮拒。
+    fn launch_route(&mut self, sid: u8) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async move { self.exec(Command::Route { sid }).await?.into_done("route") }
+    }
+
+    /// ★ **路由合口**(COMPUTE 等当前支流;图外版):支流记事件、COMPUTE 等它,
+    /// 路由复位到 COMPUTE。
+    fn launch_join(&mut self) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async { self.exec(Command::Join).await?.into_done("join") }
+    }
+
     /// 中间块回收(E2a,2026-09-27):调用方声明这批块此后不再引用。
     /// 安全前提:回收前已收割所需数据(dtoh 回执即 COMPUTE 已排空);
     /// 图捕获期禁止(捕获块 = slab 切片,生命周期随图)。未知 id 容错
@@ -1062,6 +1080,59 @@ pub trait DeviceClient: Send {
         Self: Sized,
     {
         async move { Ok(Box::new(HeapRegion(vec![0u8; bytes])) as _) }
+    }
+
+    /// **pinned host-mapped 段分配**(UVA 别名;PLE 大表 / TP host staging)。
+    ///
+    /// 返回 `(块句柄, host 地址)`；host 地址给同进程对端 [`Self::host_attach`]。
+    /// 不依赖 P2P/BAR1；只在建图前调用。默认 = 本后端无 host-mapped 段
+    /// （CPU/mock），**结构化拒**而不是退化成普通内存（语义不同）。
+    fn host_alloc(
+        &mut self,
+        _bytes: usize,
+        _name: String,
+    ) -> impl Future<Output = Result<(Bytes, u64), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            Err(ModelError::Msg(
+                "本设备没有 host-mapped 段能力（host_alloc）；PLE 大表/TP host 通道不可用".into(),
+            ))
+        }
+    }
+
+    /// **attach 到已有 host-mapped 段**（不拥有、不 free；同进程/UVA）。
+    /// 默认 = 不支持（见 [`Self::host_alloc`]）。
+    fn host_attach(
+        &mut self,
+        _host: u64,
+        _bytes: usize,
+        _name: String,
+    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            Err(ModelError::Msg(
+                "本设备没有 host-mapped 段能力（host_attach）".into(),
+            ))
+        }
+    }
+
+    /// **host-mapped 释放**（owner 真释放；attach 侧只销账）。
+    fn host_release(
+        &mut self,
+        _ids: Vec<u64>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            Err(ModelError::Msg(
+                "本设备没有 host-mapped 段能力（host_release）".into(),
+            ))
+        }
     }
 
     /// **staging 池预热**(2026-10-27;设备侧语义见 `Command::PinnedPrewarm`)。

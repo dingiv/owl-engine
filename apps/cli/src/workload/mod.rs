@@ -6,7 +6,9 @@
 //!
 //! Suites: `core` (all resident cases), `gui` (the real GUI-agent screenshot
 //! window), `gui-capability` (ambiguous capability prompt must still call
-//! screenshot), `image-evict` (image-deletion shapes), and `all` (alias of core).
+//! screenshot), `image-evict` (image-deletion shapes), `vision-real` (real
+//! photos from `assets/images/` through the OpenAI data-URL path), and `all`
+//! (alias of core).
 
 pub mod concurrency;
 pub mod gui;
@@ -89,12 +91,13 @@ pub fn run(args: Args) -> i32 {
             | "gui"
             | "gui-capability"
             | "vision-identity"
+            | "vision-real"
             | "all"
             | "decode-prefill"
     ) {
         eprintln!(
             "[workload] 未知 suite {suite:?}(core | image-evict | gui | gui-capability | \
-             vision-identity | decode-prefill | all)"
+             vision-identity | vision-real | decode-prefill | all)"
         );
         return 2;
     }
@@ -130,6 +133,9 @@ pub fn run(args: Args) -> i32 {
             scenarios::image_delete_with_tool_round,
         ),
         ("image_sliding_window", scenarios::image_sliding_window),
+        ("real_image_animal", scenarios::real_image_animal),
+        ("real_image_colour", scenarios::real_image_colour),
+        ("real_image_order", scenarios::real_image_order),
     ];
     if suite == "gui" {
         cases.retain(|(n, _)| *n == "gui_agent_screenshots");
@@ -139,6 +145,8 @@ pub fn run(args: Args) -> i32 {
         cases.retain(|(n, _)| *n == "image_content_identity");
     } else if suite == "image-evict" {
         cases.retain(|(n, _)| n.starts_with("image_"));
+    } else if suite == "vision-real" {
+        cases.retain(|(n, _)| n.starts_with("real_image_"));
     }
     if let Some(only) = args.only.as_deref() {
         cases.retain(|(n, _)| *n == only);

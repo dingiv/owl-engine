@@ -25,11 +25,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         let warm_len = cached_start.min(window);
         let warm_start = cached_start - warm_len;
-        let (ids, positions) = {
+        let (ids, positions, prompt_ids) = {
             let act = self.ingress.active_turn()?;
             (
                 act.prompt_ids[warm_start..cached_start].to_vec(),
                 act.positions.clone(),
+                act.prompt_ids.clone(),
             )
         };
         let mut host0 = ChunkHost {
@@ -38,6 +39,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             knobs: &self.boot.cfg.knobs,
             sid,
             bt_chain,
+            prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot,
             bank: None,
@@ -54,6 +56,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             knobs: &self.boot.cfg.knobs,
             sid,
             bt_chain,
+            prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot,
             bank: None,
@@ -192,7 +195,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let [cache0, cache1] = &mut self.device.vlm_cache;
             let (prep0, prep1) = match peer {
                 None => (
-                    prepare_vlm_rank(dev, cache0, &ids, &images, &positions, cached_start, dbg)
+                    prepare_vlm_rank(
+                        dev,
+                        cache0,
+                        &ids,
+                        &images,
+                        &positions,
+                        cached_start,
+                        dbg,
+                        self.boot.cfg.knobs.vision_graph,
+                    )
                         .await?,
                     None,
                 ),
@@ -201,8 +213,26 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     // 不能先 await rank0 再 await rank1（rank0 的 AR 会等不到
                     // rank1 入队，撞 5s 自旋超时）。
                     let (r0, r1) = crate::exec::join2(
-                        prepare_vlm_rank(dev, cache0, &ids, &images, &positions, cached_start, dbg),
-                        prepare_vlm_rank(p, cache1, &ids, &images, &positions, cached_start, dbg),
+                        prepare_vlm_rank(
+                        dev,
+                        cache0,
+                        &ids,
+                        &images,
+                        &positions,
+                        cached_start,
+                        dbg,
+                        self.boot.cfg.knobs.vision_graph,
+                    ),
+                        prepare_vlm_rank(
+                            p,
+                            cache1,
+                            &ids,
+                            &images,
+                            &positions,
+                            cached_start,
+                            dbg,
+                            self.boot.cfg.knobs.vision_graph,
+                        ),
                     )
                     .await;
                     (r0?, Some(r1?))
@@ -212,7 +242,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     // 且 rank0 是关键路径。peer 备料后 D2H→H2D 广播 merged；
                     // rank0 不再跑塔/不再维护图像缓存。
                     let peer_prep =
-                        prepare_vlm_rank(p, cache1, &ids, &images, &positions, cached_start, dbg)
+                        prepare_vlm_rank(
+                            p,
+                            cache1,
+                            &ids,
+                            &images,
+                            &positions,
+                            cached_start,
+                            dbg,
+                            self.boot.cfg.knobs.vision_graph,
+                        )
                             .await?;
                     let dev_prep = broadcast_vlm_from_peer(dev, p, &peer_prep).await?;
                     (dev_prep, Some(peer_prep))
@@ -280,6 +319,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .await?;
             }
         }
+        // PLE 的 n-gram 跨块上下文源。**克隆**（与 `positions` 同口径）：
+        // 本函数后面要多次 `&mut self`，借 `ingress` 的切片活不到那里。
+        let prompt_ids: Vec<u32> = self.ingress.active_turn()?.prompt_ids.clone();
         // **KVMem 最终 query replay**:末 chunk 前拍 GDN 快照。最终召回
         // 之后要回到这里，用新视图重跑本 chunk，否则末 token 的 hidden
         // 仍是旧视图算出的（选中块进不了当前 query）。
@@ -349,6 +391,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             knobs: &self.boot.cfg.knobs,
             sid,
             bt_chain: &bt_chain,
+            prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot,
             bank: Some(&mut self.memory.bank),
@@ -365,6 +408,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             knobs: &self.boot.cfg.knobs,
             sid,
             bt_chain: &bt_chain,
+            prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot,
             bank: None, // peer:镜像路不给账房(草稿臂在本路响亮拒)
@@ -551,6 +595,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     knobs: &replay_knobs,
                     sid,
                     bt_chain: &replay_bt,
+                    prompt_ids: &prompt_ids,
                     positions: &positions_replay,
                     gdn_slot,
                     bank: None,

@@ -47,6 +47,10 @@ pub use state::DeviceSelector;
 pub use state::DiagOpts;
 /// ★ 第二条计算流 id(图内 fork/join 的目标;B1 门)—— 测试/探针引它,别写数字
 pub use state::STREAM_COMPUTE_AUX;
+/// 主计算流 id(图外路由的汇流点;`launch_route(STREAM_COMPUTE)` = 切回主链)
+pub use state::STREAM_COMPUTE;
+/// H2D 搬运面 id(负例/支流;图外路由族引它,别写数字)
+pub use state::STREAM_H2D;
 
 /// 单笔 peer 分配硬上限(192 MiB;**单源** = `owl_shared::device`;
 /// server 侧额度门与 comm 策略分档读同一份 —— 2026-10-16 C1)

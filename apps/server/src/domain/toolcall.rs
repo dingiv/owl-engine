@@ -3218,6 +3218,29 @@ mod tool_validation_tests {
         assert_eq!(s.malformed(), 0);
     }
 
+    #[test]
+    fn spark_arg_key_value_tool_body_is_accepted() {
+        let mut s = ChannelSplitter::new(false, schemas());
+        let items = s.push(
+            "<tool_call>bash<arg_key>command</arg_key><arg_value>find /tmp -type f | wc -l</arg_value></tool_call>",
+        );
+        assert!(
+            matches!(&items[0], Item::ToolCall { name, arguments, .. }
+                if name == "bash" && arguments == r#"{"command":"find /tmp -type f | wc -l"}"#),
+            "Spark arg_kv 形态应被接受: {items:?}"
+        );
+        assert_eq!(s.malformed(), 0);
+
+        // 未知工具名**不认**（与 salvage 同律：不猜不存在的工具）
+        let mut s = ChannelSplitter::new(false, schemas());
+        let items = s
+            .push("<tool_call>nope<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>");
+        assert!(
+            !matches!(&items[0], Item::ToolCall { .. }),
+            "未知工具名不得被认: {items:?}"
+        );
+    }
+
     /// 修复不能把未知标签硬塞成参数：没有可匹配的 schema 属性时仍报缺参。
     #[test]
     fn unknown_bare_tag_is_not_repaired() {

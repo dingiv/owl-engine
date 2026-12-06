@@ -201,6 +201,12 @@ impl<D: DeviceClient> Engine<D> {
                         base,
                         is_last,
                     } => {
+                        if owl_shared::env_reader::flag("OWL_QWEN4_NANPROBE") {
+                            eprintln!(
+                                "[nanprobe] dispatch Prefill t={} base={base} last={is_last}",
+                                chunk_ids.len()
+                            );
+                        }
                         // 性能面:相位定相 + 包络 span(perf-framework.md §四)。
                         // 引擎 actor = current_thread 运行时 ⇒ 单线程栈配对安全;
                         // 解释器节点钩子按 env.phase 打 tag,两者同源。
@@ -219,6 +225,9 @@ impl<D: DeviceClient> Engine<D> {
                         gdn_slot,
                         grew,
                     } => {
+                        if owl_shared::env_reader::flag("OWL_QWEN4_NANPROBE") {
+                            eprintln!("[nanprobe] dispatch Decode token={token} pos={pos} slot={kv_slot}");
+                        }
                         let saved = self.device.dev.phase();
                         self.device.set_phase(owl_models::env::EvalPhase::Decode);
                         owl_shared::timer_start!("engine.phase.decode");

@@ -338,6 +338,11 @@ pub(crate) fn merge_sample_cands(
 }
 
 pub mod phases;
+/// PLE 每步输入（emb / 状态叶子；P4 收口）
+pub mod nanprobe;
+pub mod ple;
+
+pub mod qsa;
 
 pub mod coverage;
 pub mod draft;

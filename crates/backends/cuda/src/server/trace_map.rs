@@ -181,6 +181,9 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
         // 捕获期发射路由切换(图内 fork/join;B1 门):不触流(只建图的依赖边)
         Command::CaptureRoute { .. } => E::new("capture_route", ""),
         Command::CaptureJoin { .. } => E::new("capture_join", ""),
+        // 图外路由族(2026-12-06 刀 B):不触流(只建/消费事件边)
+        Command::LaunchRoute { .. } => E::new("launch_route", ""),
+        Command::LaunchJoin { .. } => E::new("launch_join", ""),
         Command::Close { .. } => E::new("close", ""),
     }
 }

@@ -60,6 +60,22 @@ pub enum Command {
     /// 只在**有人真的要消费支链结果**时用 —— 拿它当"切流程"用会把两条链拴成
     /// 串行(`capture_route_to` 的 M5 教训同源)。
     CaptureJoin { ack: Ack<Result<(), ModelError>> },
+    /// ★ **图外的发射路由切换**(2026-12-06 刀 B)。
+    ///
+    /// `CaptureRoute` 的运行期版:同一套路由语义,但**不要求捕获期**。
+    /// - 捕获期:直接转 [`GpuCtx::capture_route_to`](crate::state)—— 图内 fork 边;
+    /// - 图外:切到非 COMPUTE 时在 COMPUTE 记事件、目标流等它(支链并行);
+    ///   切回 COMPUTE = **纯切换**(不建等待边)。
+    ///
+    /// 为何独立命令而不给 `Launch` 加流字段:`async-runtime.md` §3.2
+    /// **流不暴露给客户端**(序由意图复合、策略由 server 独占)。
+    LaunchRoute {
+        sid: u8,
+        ack: Ack<Result<(), ModelError>>,
+    },
+    /// ★ **图外合口**(2026-12-06 刀 B):支流记事件、COMPUTE 等它,路由复位。
+    /// `CaptureJoin` 的运行期版(捕获期转图内 join 边)。
+    LaunchJoin { ack: Ack<Result<(), ModelError>> },
     /// **销毁已登记图**(单图退休:LRU 驱逐 / plan `close()` 底层)。三件事:
     /// 排空回放 → 解除本图块租约(归零即解钉)→ 本图 slab 块整批移出账房
     GraphDestroy {
@@ -370,6 +386,8 @@ impl Command {
             Self::GraphAbort { .. } => "graph_abort",
             Self::CaptureRoute { .. } => "capture_route",
             Self::CaptureJoin { .. } => "capture_join",
+            Self::LaunchRoute { .. } => "launch_route",
+            Self::LaunchJoin { .. } => "launch_join",
             Self::GraphDestroy { .. } => "graph_destroy",
             Self::Alloc { .. } => "alloc",
             Self::Htod { .. } => "htod",
@@ -421,6 +439,8 @@ impl Command {
             Self::GraphAbort { ack } => ack.created_at(),
             Self::CaptureRoute { ack, .. } => ack.created_at(),
             Self::CaptureJoin { ack } => ack.created_at(),
+            Self::LaunchRoute { ack, .. } => ack.created_at(),
+            Self::LaunchJoin { ack } => ack.created_at(),
             Self::GraphDestroy { ack, .. } => ack.created_at(),
             Self::Alloc { ack, .. } => ack.created_at(),
             Self::Htod { ack, .. } => ack.created_at(),
@@ -706,5 +726,10 @@ pub fn envelope_of(cmd: DeviceCommand, ack: Ack<Result<Outcome, ModelError>>) ->
             graph,
             ack: done_ack(ack),
         },
+        DeviceCommand::Route { sid } => Command::LaunchRoute {
+            sid,
+            ack: done_ack(ack),
+        },
+        DeviceCommand::Join => Command::LaunchJoin { ack: done_ack(ack) },
     }
 }

@@ -398,24 +398,42 @@ impl GpuServer {
             }
             pending.push(staging);
         }
-        // 单 notify:全部写到位后一次性回执(保序 = H2D 流序)。
-        // ⚠️ 旧实现在此 **`let _ = e;`** —— ack 已随闭包移交 ⇒ 客户端 future
-        // **永远 pending**(无 panic、无日志)。现统一走 cell + 留痕。
-        let ack_cell = std::sync::Arc::new(std::sync::Mutex::new(ack.take()));
+        // **回放档：入队即回执**（2026-12-08 图间气泡定位）。
+        // memcpy 已按命令序 enqueue 到 `stream`，紧随其后的 GraphLaunch
+        // 同流 FIFO ⇒ 图必读到写完的槽。旧实现把 ack 挂在 copy 完成
+        // notify 上，而 copy 排在上一张图后面 ⇒ 每轮 `fill_slots` 强制
+        // 排空前一张图（`spec.verify.pre.launch` 2.89ms/轮）。
+        //
+        // 捕获窗/首建图档保留旧语义：H2D memcpy 节点引用 staging host
+        // 缓冲，缓冲生命周期跟图走。用 graph_count=0 作为“尚无已建图
+        // （正向捕获）”的闸；回放期 graph_count>0。
+        // 只对 COMPUTE 流回放期放开：输入槽与紧随的 GraphLaunch 同流 FIFO。
+        // H2D 流/装载面仍保持“写完才回执”的原契约。
+        let early_ack = !self.ctx().capture_stream()
+            && self.ctx().graph_count() > 0
+            && stream_id == crate::state::STREAM_COMPUTE as u8;
+        if early_ack {
+            if let Some(a) = ack.take() {
+                a.send(Ok(()));
+            }
+        }
+        let ack_cell = if early_ack {
+            None
+        } else {
+            Some(std::sync::Arc::new(std::sync::Mutex::new(ack.take())))
+        };
         let pool = self.pool.clone();
-        let cell = ack_cell.clone();
         let finish: Finish = Box::new(move || {
             for b in pending {
                 pool.put(b);
             }
-            if let Some(a) = cell.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                a.send(Ok(()));
+            if let Some(cell) = ack_cell {
+                if let Some(a) = cell.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    a.send(Ok(()));
+                }
             }
         });
         if let Err(e) = self.notify(&stream, finish) {
-            if let Some(a) = ack_cell.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                a.send(Err(e.clone()));
-            }
             self.notify_failed("htod_chunks", &e);
         }
     }

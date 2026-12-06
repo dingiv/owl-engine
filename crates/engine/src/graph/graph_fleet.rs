@@ -15,8 +15,8 @@ use std::sync::Arc;
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::env::EnvProvider;
 use owl_models::layers::gdn::GdnBuffers;
-use owl_models::model::Model;
-use owl_models::module::{FiPrefillCtx, ForwardCtx, KvBuffers, Module, TpCtx};
+use owl_models::model::{CausalModel, Model};
+use owl_models::module::{FiPrefillCtx, ForwardCtx, KvBuffers, TpCtx};
 use owl_models::ops::PlanNode; // `TensorOps::op()`(槽叶 → 块 id)
 use owl_models::tensor::TensorOps;
 
@@ -428,7 +428,7 @@ pub(crate) struct FleetBoot<'a> {
     /// 模型几何(hq/hkv/…/hidden/dtype;Copy)
     pub(crate) dims: ModelDims,
     pub(crate) pool: &'a StatePool,
-    pub(crate) model: Arc<Model>,
+    pub(crate) model: Arc<dyn CausalModel>,
     pub(crate) rope: owl_models::layers::rope::Rope,
     /// 引擎级 spec 运行态(模式/深度/草稿器/草稿 rope/tap 开关)
     pub(crate) spec: &'a SpecRuntime,
@@ -534,7 +534,14 @@ impl<D: DeviceClient> GraphFleet<D> {
                     // 不再按 m 桶计数；旧校验 `fold.len() == depth` 会让 adaptive
                     // 在任何 depth 上 1/depth 硬拒（MTP d3 实测 1/3）。
                     let want_fold = 1;
-                    let want_propose = depth + 1;
+                    // DFlash2 的 propose 是独立 `dflash` 图（按 ring 捕获、taps
+                    // 由 `stage_propose_taps(ring, depth)` 从当前档 verify 输出
+                    // 拷入），不走 MTP 的 `DepthGraphs.propose` 桶。
+                    let want_propose = if boot.spec.mode == crate::spec_runtime::SpecMode::DFlash2 {
+                        0
+                    } else {
+                        depth + 1
+                    };
                     if fold.len() != want_fold || propose.len() != want_propose {
                         return Err(ModelError::Msg(format!(
                             "[spec] adaptive_depth depth={depth} 图族不完整：\
@@ -979,6 +986,22 @@ impl<D: DeviceClient> GraphFleet<D> {
         let gdn_caches = pool.gdn_caches();
         let bt_leaf = pool.bt_leaf();
         let bt_swa = pool.bt_swa_leaf();
+        // **QSA（Qwen4）**：每层 cache + top-k 的 gmax。None = 本模型无 QSA
+        // （槽/接线整体不出现，图拓扑与历史逐字节一致）。
+        let qsa_kvs = pool.qsa_layer_caches();
+        let qsa_gmax = pool.qsa_gmax();
+        let qsa_on = qsa_kvs.is_some();
+        let qsa_nb = pool.geom.nb;
+        // **PLE（Qwen4）**：conv 状态叶（池）+ emb 宽度（模型层事实）。
+        let ple_states = pool.ple_states();
+        let ple_embed = boot
+            .model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+            .and_then(|m| m.ple())
+            .map(|p| p.embed_dim());
+        let ple_on = ple_embed.is_some();
+        let ple_e = ple_embed.unwrap_or(0);
         let swa_layers: Vec<bool> = (0..pool.kvs().len()).map(|i| pool.kv_is_swa(i)).collect();
         let has_swa = pool.kv_has_swa();
         let attn_v2 = pool.attn_v2_scratch();
@@ -1026,6 +1049,22 @@ impl<D: DeviceClient> GraphFleet<D> {
                 .unwrap_or_else(|| kv_slot.clone());
             let bt_swa = bt_swa.clone().unwrap_or_else(|| bt_leaf.clone());
             let gdn_slot = sc.input("gdn_slot")?;
+            // **QSA 步表**（T=1，W 固定 1 槽；无完成 group 时 work_slot=PAD ⇒
+            // 压缩核整块跳过）。形状固定 ⇒ 捕获安全；内容每步由
+            // `decode_step_inputs` 用 f32 位型写槽。
+            let qsa_t2r = sc.input_opt("qsa_t2r")?;
+            let qsa_lpos = sc.input_opt("qsa_lpos")?;
+            let qsa_vis = sc.input_opt("qsa_vis")?;
+            let qsa_wseq = sc.input_opt("qsa_wseq")?;
+            let qsa_wgroup = sc.input_opt("qsa_wgroup")?;
+            let qsa_wslot = sc.input_opt("qsa_wslot")?;
+            let qsa_wpos = sc.input_opt("qsa_wpos")?;
+            let qsa_base = sc.input_opt("qsa_base")?;
+            let qsa_qstart = sc.input_opt("qsa_qstart")?;
+            let qsa_bt_u32 = sc.input_opt("qsa_bt_u32")?;
+            let qsa_bt_f32 = sc.input_opt("qsa_bt_f32")?;
+            let ple_emb = sc.input_opt("ple_emb")?;
+            let ple_slots = sc.input_opt("ple_slots")?;
             let ts_buf = sc.input_opt("ts_buf")?;
             // **B-3d 选择层视图**(`select_decode`;方案 A):页表与上下文长走
             // **图输入槽** —— 每轮由引擎写"选中页 ++ 新生成尾部"。
@@ -1069,6 +1108,72 @@ impl<D: DeviceClient> GraphFleet<D> {
                 })
                 .collect();
             let mut ctx = ForwardCtx::model_decode(1, &pos, &kvs_step, &rp, &gdns_step);
+            let qsa_tables = match (
+                &qsa_t2r,
+                &qsa_lpos,
+                &qsa_vis,
+                &qsa_wseq,
+                &qsa_wgroup,
+                &qsa_wslot,
+                &qsa_wpos,
+                &qsa_base,
+                &qsa_qstart,
+                &qsa_bt_u32,
+                &qsa_bt_f32,
+                qsa_gmax,
+            ) {
+                (
+                    Some(t2r),
+                    Some(lpos),
+                    Some(vis),
+                    Some(wseq),
+                    Some(wgroup),
+                    Some(wslot),
+                    Some(wpos),
+                    Some(base),
+                    Some(qstart),
+                    Some(bt_u32),
+                    Some(bt_f32),
+                    Some(gmax),
+                ) => Some(owl_models::layers::qwen4_qsa::QsaStepTables {
+                    token_to_req: t2r,
+                    logical_pos: lpos,
+                    visible: vis,
+                    work_seq: wseq,
+                    work_group: wgroup,
+                    work_slot: wslot,
+                    work_pos: wpos,
+                    seq_base: base,
+                    query_start: qstart,
+                    block_table_u32: bt_u32,
+                    block_table_f32: bt_f32,
+                    gmax,
+                    // 图内 W 冻结（回放期可见量会变；缩 W 只服务 eager prefill）
+                    w_cap: None,
+                }),
+                _ => None,
+            };
+            if let Some(kv) = qsa_kvs.as_deref() {
+                ctx.qsa_kvs = Some(kv);
+            }
+            if let Some(t) = qsa_tables.as_ref() {
+                ctx.qsa_tables = Some(t);
+            }
+            let ple_run = match (
+                &ple_emb,
+                &ple_slots,
+                ple_states.as_ref().and_then(|v| v.first()),
+            ) {
+                (Some(e), Some(s), Some(st)) => Some(owl_models::layers::qwen4_ple::PleRun {
+                    emb: e.clone(),
+                    state: st.clone(),
+                    slots: s.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(r) = ple_run.as_ref() {
+                ctx.ple = Some(r);
+            }
             ctx.env = env; // 捕获期烘焙(图闭包 env 定格;回放沿用)
             ctx.ts_buf = ts_buf; // 刀D 时间戳探针(None = 关)
             ctx.attn_v2 = attn_v2.clone(); // v2 分页 decode scratch(None = v1)
@@ -1132,7 +1237,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 for (i, t) in taps.iter().enumerate() {
                     sc.output(format!("tap{i}"), t)?;
                 }
-                model.embed.lm_head_matmul(&hidden, &ctx.env.gguf)
+                model.embed().lm_head_matmul(&hidden, &ctx.env.gguf)
             } else {
                 model.forward(&ids, &ctx)
             };
@@ -1173,6 +1278,35 @@ impl<D: DeviceClient> GraphFleet<D> {
                 ];
                 if has_swa {
                     v.push(InputSlot::f32("kv_slot_swa", 1));
+                }
+                // **QSA 步表槽**（decode T=1）：W 固定 1 槽（PAD = u32::MAX ⇒
+                // 压缩核跳过），页表 [1, nb]（与 builds_metadata 的 stride 同源）。
+                if ple_on {
+                    // emb 由**窗外**查表核写槽（f16，每步 4KB）；slots 走常规
+                    // f32 装填（与 GDN 同源槽号）。槽指针稳定 ⇒ 捕获安全。
+                    v.push(InputSlot::f16("ple_emb", ple_e).shape(vec![1, ple_e]));
+                    v.push(InputSlot::f32("ple_slots", 1).rank1());
+                }
+                if qsa_on {
+                    v.push(InputSlot::u32("qsa_t2r", 1).rank1());
+                    v.push(InputSlot::u32("qsa_lpos", 1).rank1());
+                    v.push(InputSlot::u32("qsa_vis", 1).rank1());
+                    v.push(InputSlot::u32("qsa_wseq", 1).rank1());
+                    v.push(InputSlot::u32("qsa_wgroup", 1).rank1());
+                    v.push(
+                        InputSlot::u32("qsa_wslot", 1)
+                            .rank1()
+                            .init(vec![f32::from_bits(u32::MAX)]),
+                    );
+                    v.push(InputSlot::f32("qsa_wpos", 1).rank1());
+                    v.push(InputSlot::u32("qsa_base", 1).rank1());
+                    v.push(
+                        InputSlot::u32("qsa_qstart", 2)
+                            .rank1()
+                            .init(vec![0.0, f32::from_bits(1)]),
+                    );
+                    v.push(InputSlot::u32("qsa_bt_u32", qsa_nb).shape(vec![1, qsa_nb]));
+                    v.push(InputSlot::f32("qsa_bt_f32", qsa_nb).shape(vec![1, qsa_nb]));
                 }
                 if xqa_dec_sem_n > 0 {
                     v.push(InputSlot::f32("xqa_seq", 1).init(vec![0.0]));
@@ -1415,7 +1549,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             ctx.attn_v2 = Some(scratch.clone());
             ctx.v2_bt8 = Some(&bt8);
             let hidden = model.last_hidden(&ids, &ctx);
-            let logits = model.embed.lm_head_matmul(&hidden, &ctx.env.gguf);
+            let logits = model.embed().lm_head_matmul(&hidden, &ctx.env.gguf);
             sc.output("logits", &logits)?;
             // 逐行 argmax ⇒ **一发**(rows 行进 grid.y;语义与逐行逐位相同)
             let tok = owl_models::ops::argmax_f32idx_rows(&logits, vocab, batch, vocab);
@@ -1486,6 +1620,20 @@ impl<D: DeviceClient> GraphFleet<D> {
             .map(|i| pool.kv_int8_planes(i))
             .collect();
         let gdn_caches = pool.gdn_caches();
+        // **QSA（Qwen4）verify 面**：与 decode 图同源（cache + step tables）。
+        let qsa_kvs = pool.qsa_layer_caches();
+        let qsa_gmax = pool.qsa_gmax();
+        let qsa_on = qsa_kvs.is_some();
+        let qsa_nb = pool.geom.nb;
+        let ple_states = pool.ple_states();
+        let ple_embed = boot
+            .model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+            .and_then(|m| m.ple())
+            .map(|p| p.embed_dim());
+        let ple_on = ple_embed.is_some();
+        let ple_e = ple_embed.unwrap_or(0);
         // **verify-split**（2026-11-27）：verify 读主池、写 spec 状态缓冲 ⇒
         // 回卷不再需要轮首 capture（省 19MiB/槽 D2D + 其宿主 enqueue）。
         // 缓冲缺席（spec 未开）⇒ None = 旧原地。
@@ -1582,6 +1730,42 @@ impl<D: DeviceClient> GraphFleet<D> {
         } else {
             0
         };
+        // 设备端 greedy accept（单流；DP 词表切档不做，local argmax 不是全局 id）
+        let accept_on = !batch_mode && depth > 0 && !head_split;
+        let fold_on = accept_on && !env.gdn.scalar;
+        if accept_on {
+            vouts.push(OutputSlot {
+                name: "accept".into(),
+                shape: vec![rows + 4],
+                dtype: Dtype::F32,
+                layout: RowLayout::Rows,
+            });
+        }
+        if fold_on {
+            let per = if boot.model.gdn_fold_replay3() { 2 } else { 4 };
+            for i in 0..gdn_caches.len() * per {
+                let shape = if per == 2 {
+                    if i % 2 == 0 {
+                        vec![rows, dims.nk * dims.hk]
+                    } else {
+                        vec![rows, dims.nv, dims.hv]
+                    }
+                } else {
+                    match i % 4 {
+                        0 => vec![rows, dims.nk * dims.hk],
+                        1 => vec![rows, dims.nk * dims.hk],
+                        2 => vec![rows, dims.nv * dims.hv],
+                        _ => vec![rows, dims.nv, dims.hv],
+                    }
+                };
+                vouts.push(OutputSlot {
+                    name: format!("f{i}"),
+                    shape,
+                    dtype: Dtype::F16,
+                    layout: RowLayout::Rows,
+                });
+            }
+        }
         if head_split {
             vouts.push(OutputSlot {
                 name: "tokv".into(),
@@ -1649,6 +1833,45 @@ impl<D: DeviceClient> GraphFleet<D> {
                         .rank1()
                         .init((0..=batch).map(|i| (i * depth1) as f32).collect()),
                     InputSlot::f32("bt8", rows * bt_leaf_nb),
+                ];
+                if qsa_on {
+                    // QSA verify: S=rows 个独立 query（每行一个 token）。
+                    v.push(InputSlot::u32("qsa_t2r", rows).rank1());
+                    v.push(InputSlot::u32("qsa_lpos", rows).rank1());
+                    v.push(InputSlot::u32("qsa_vis", rows).rank1());
+                    v.push(InputSlot::u32("qsa_wseq", rows).rank1());
+                    v.push(InputSlot::u32("qsa_wgroup", rows).rank1());
+                    v.push(
+                        InputSlot::u32("qsa_wslot", rows)
+                            .rank1()
+                            .init(vec![f32::from_bits(u32::MAX); rows]),
+                    );
+                    v.push(InputSlot::f32("qsa_wpos", rows).rank1());
+                    v.push(InputSlot::u32("qsa_base", 1).rank1());
+                    v.push(
+                        InputSlot::u32("qsa_qstart", 2)
+                            .rank1()
+                            .init(vec![0.0, f32::from_bits(rows as u32)]),
+                    );
+                    v.push(
+                        InputSlot::u32("qsa_bt_u32", qsa_nb)
+                            .shape(vec![1, qsa_nb]),
+                    );
+                    v.push(
+                        InputSlot::f32("qsa_bt_f32", qsa_nb)
+                            .shape(vec![1, qsa_nb]),
+                    );
+                }
+                if ple_on {
+                    v.push(InputSlot::f16("ple_emb", rows * ple_e).shape(vec![rows, ple_e]));
+                    v.push(InputSlot::f32("ple_slots", 1).rank1());
+                }
+                if accept_on {
+                    v.push(InputSlot::f32("spec_live", 1).rank1().init(vec![0.0]));
+                    v.push(InputSlot::f32("spec_drafts", depth).rank1());
+                }
+                let mut v = v;
+                v.extend([
                     // XQA 面(2026-10-13 D3):seq_lens 逐轮变(u32 位型走私);
                     // 页表/掩码是常量,在槽 init 里填一次(捕获前 Htod 合法)
                     // ⚠️ **零长槽地雷**:`xqa_sem_n` 在"无 XQA 面"时为 0,
@@ -1682,7 +1905,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         .init((0..=batch).map(|i| f32::from_bits(i as u32)).collect()),
                     InputSlot::f32("fi_last_len", batch)
                         .init(vec![f32::from_bits(depth1 as u32); batch]),
-                ];
+                ]);
                 // 设备端重复惩罚槽**与候选槽同门**(`cand_on`):单卡采样档
                 // 也要这两槽(2026-10-31)。原先 god 在 `head_split` 上
                 // ⇒ 单卡采样捕获时闭包要槽、声明面没有 ⇒ 装配期响亮拒。
@@ -1737,6 +1960,21 @@ impl<D: DeviceClient> GraphFleet<D> {
             let gdn_slot = sc.input("gdn_slot")?;
             let gdn_cu = sc.input("gdn_cu")?;
             let bt8_in = sc.input("bt8")?;
+            // **QSA（Qwen4）verify 步表**：每行一个 query（S=rows），
+            // token_to_req/逻辑位/可见 group 与 work 表全部走图输入槽。
+            let qsa_t2r = sc.input_opt("qsa_t2r")?;
+            let qsa_lpos = sc.input_opt("qsa_lpos")?;
+            let qsa_vis = sc.input_opt("qsa_vis")?;
+            let qsa_wseq = sc.input_opt("qsa_wseq")?;
+            let qsa_wgroup = sc.input_opt("qsa_wgroup")?;
+            let qsa_wslot = sc.input_opt("qsa_wslot")?;
+            let qsa_wpos = sc.input_opt("qsa_wpos")?;
+            let qsa_base = sc.input_opt("qsa_base")?;
+            let qsa_qstart = sc.input_opt("qsa_qstart")?;
+            let qsa_bt_u32 = sc.input_opt("qsa_bt_u32")?;
+            let qsa_bt_f32 = sc.input_opt("qsa_bt_f32")?;
+            let ple_emb = sc.input_opt("ple_emb")?;
+            let ple_slots = sc.input_opt("ple_slots")?;
             // §三十一:v2 臂在(seqs=depth1)→ 页表 = bt8([8×nb]);
             // 回退(无 scratch)→ 单表 bt_leaf(split/chunked 语义不变)
             let kv_bt = if verify_attn_v2.is_some() {
@@ -1785,6 +2023,72 @@ impl<D: DeviceClient> GraphFleet<D> {
                 // 而不是静默写槽 0(显式依赖律)
                 None, 0, None,
             );
+            let qsa_tables = if let (
+                Some(gmax),
+                Some(t2r),
+                Some(lpos),
+                Some(vis),
+                Some(wseq),
+                Some(wgroup),
+                Some(wslot),
+                Some(wpos),
+                Some(base),
+                Some(qstart),
+                Some(bt_u32),
+                Some(bt_f32),
+            ) = (
+                qsa_gmax,
+                &qsa_t2r,
+                &qsa_lpos,
+                &qsa_vis,
+                &qsa_wseq,
+                &qsa_wgroup,
+                &qsa_wslot,
+                &qsa_wpos,
+                &qsa_base,
+                &qsa_qstart,
+                &qsa_bt_u32,
+                &qsa_bt_f32,
+            ) {
+                Some(owl_models::layers::qwen4_qsa::QsaStepTables {
+                    token_to_req: t2r,
+                    logical_pos: lpos,
+                    visible: vis,
+                    work_seq: wseq,
+                    work_group: wgroup,
+                    work_slot: wslot,
+                    work_pos: wpos,
+                    seq_base: base,
+                    query_start: qstart,
+                    block_table_u32: bt_u32,
+                    block_table_f32: bt_f32,
+                    gmax,
+                    w_cap: None, // 图内 W 冻结（同上）
+                })
+            } else {
+                None
+            };
+            if let Some(kv) = qsa_kvs.as_deref() {
+                ctx.qsa_kvs = Some(kv);
+            }
+            if let Some(t) = qsa_tables.as_ref() {
+                ctx.qsa_tables = Some(t);
+            }
+            let ple_run = match (
+                &ple_emb,
+                &ple_slots,
+                ple_states.as_ref().and_then(|v| v.first()),
+            ) {
+                (Some(e), Some(s), Some(st)) => Some(owl_models::layers::qwen4_ple::PleRun {
+                    emb: e.clone(),
+                    state: st.clone(),
+                    slots: s.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(r) = ple_run.as_ref() {
+                ctx.ple = Some(r);
+            }
             // verify-split：GDN 出态 = spec 状态缓冲（读主池、写缓冲）。
             if let Some(ref out) = gdns_out_step {
                 ctx.gdns_out = Some(out.as_slice());
@@ -1875,7 +2179,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 (h.clone(), vec![h])
             };
             let _ = &taps;
-            let logits = model_v.embed.lm_head_matmul(&hidden, &ctx.env.gguf);
+            let logits = model_v.embed().lm_head_matmul(&hidden, &ctx.env.gguf);
             // A11(2026-10-14):per-row logits 出槽 —— 投机轮的
             // **采样接受**需要各行目标分布(原先只出 argmax ⇒ spec 臂
             // 完全不采样,请求温度/top_p/seed 失效 = 事实贪心;
@@ -1886,28 +2190,48 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 逐行 argmax ⇒ **一发**（rows 行进 grid.y；与逐行逐位相同）
             let tok = owl_models::ops::argmax_f32idx_rows(&logits, vocab, rows, vocab);
             sc.output("tok", &tok)?;
-            // **分布式 argmax(2026-10-26)**:每行同时出 (max 值, 索引)
-            // ⇒ TP 词表切时两 rank 只需交换 8B/行(而非 4MB 半表 logits)。
-            // 只在贪心档消费(`spec.rs`);采样档仍读 `logits`。
-            // **2026-11-27**:改用逐行核（grid.y = rows）—— 旧的 `Concat`
-            // 只有 16 个输入槽，批 verify 的 rows=W·(depth+1) 在 W≥3 时
-            // 会按 `[rows,2]` 声明写越界（抓具表现为 capture 后 ILLEGAL_ADDRESS）。
-            if head_split {
-                let tokv = owl_models::ops::argmax_validx_rows(&logits, vocab, rows, vocab);
-                sc.output("tokv", &tokv)?;
-            }
-            if cand_on {
-                let hist = sc.input("rep_hist")?;
-                let rep = sc.input("rep_penalty")?;
-                let cand = owl_models::ops::topk32_of_logits(
-                    &logits,
-                    &hist,
-                    &rep,
-                    rows,
-                    owl_models::layers::dflash2::TOPK_NPARTS,
-                    vocab_offset,
-                );
-                sc.output("cand", &cand)?;
+            if accept_on {
+                let live = sc.input("spec_live")?;
+                let drafts = sc.input("spec_drafts")?;
+                let accept = owl_models::ops::spec_accept_greedy(&tok, &drafts, &live, rows, depth);
+                sc.output("accept", &accept)?;
+                if fold_on {
+                    let cu = accept.slice_view(rows + 2, vec![2]);
+                    let rec_views: Vec<TensorOps> = tap.borrow().clone();
+                    let gdns_in: Vec<owl_models::layers::gdn::GdnBuffers> = gdn_caches
+                        .iter()
+                        .map(|g| owl_models::layers::gdn::GdnBuffers {
+                            conv_q: g.conv_q.clone(),
+                            conv_k: g.conv_k.clone(),
+                            conv_v: g.conv_v.clone(),
+                            rec: g.rec.clone(),
+                            slots: gdn_slot.clone(),
+                        })
+                        .collect();
+                    let gdns_out: Vec<owl_models::layers::gdn::GdnBuffers> = gdns_in
+                        .iter()
+                        .map(|g| owl_models::layers::gdn::GdnBuffers {
+                            conv_q: g.conv_q.clone(),
+                            conv_k: g.conv_k.clone(),
+                            conv_v: g.conv_v.clone(),
+                            rec: g.rec.clone(),
+                            slots: gdn_slot.clone(),
+                        })
+                        .collect();
+                    let roots = model_v.fold_tree(
+                        &rec_views,
+                        &gdns_in,
+                        &gdns_out,
+                        &gdn_slot,
+                        &cu,
+                        0,
+                        depth,
+                        env.gdn.scalar,
+                    )?;
+                    for (i, r) in roots.iter().enumerate() {
+                        sc.output(format!("f{i}"), r)?;
+                    }
+                }
             }
             sc.output("hid", &hidden)?;
             for (i, t) in tap.borrow().iter().enumerate() {
@@ -1986,7 +2310,8 @@ impl<D: DeviceClient> GraphFleet<D> {
         let tp = boot.tp.clone();
         let knobs = boot.knobs;
         let mut fold_graphs = Vec::new();
-        let n_roots = pool.gdn_count() * 4;
+        let roots_per_layer = if boot.model.gdn_fold_replay3() { 2 } else { 4 };
+        let n_roots = pool.gdn_count() * roots_per_layer;
         // **单图覆盖全部 rows(2026-10-22)**:fold 的 m 只影响 record/输出视图形状
         // 与网格 tile 数(≤32 行恒 1 tile);conv/recurrence 核按设备侧 `cu=[0,rows]`
         // 截断 ⇒ 按**最大 rows + 1** 捕一张,回放时写 `cu` 即可。
@@ -2020,11 +2345,19 @@ impl<D: DeviceClient> GraphFleet<D> {
             let d = dims;
             let mut fouts = Vec::with_capacity(n_roots);
             for i in 0..n_roots {
-                let shape = match i % 4 {
-                    0 => vec![m1, d.nk * d.hk],
-                    1 => vec![m1, d.nk * d.hk],
-                    2 => vec![m1, d.nv * d.hv],
-                    _ => vec![m1, d.nv, d.hv],
+                let shape = if roots_per_layer == 2 {
+                    if i % 2 == 0 {
+                        vec![m1, d.nk * d.hk]
+                    } else {
+                        vec![m1, d.nv, d.hv]
+                    }
+                } else {
+                    match i % 4 {
+                        0 => vec![m1, d.nk * d.hk],
+                        1 => vec![m1, d.nk * d.hk],
+                        2 => vec![m1, d.nv * d.hv],
+                        _ => vec![m1, d.nv, d.hv],
+                    }
                 };
                 fouts.push(OutputSlot {
                     name: format!("f{i}"),
@@ -2096,8 +2429,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                             slots: slots.clone(),
                         })
                         .collect();
-                    let roots = owl_models::spec::fold_tree(
-                        &model_f, &rec_views, &gdns_in, &gdns_out, &slots, &cu, 0, m, scalar,
+                    let roots = model_f.fold_tree(
+                        &rec_views, &gdns_in, &gdns_out, &slots, &cu, 0, m, scalar,
                     )?;
                     for (i, r) in roots.iter().enumerate() {
                         sc.output(format!("f{i}"), r)?;
@@ -2336,7 +2669,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         &prop_pos,
                         &prop_kvs,
                         &rp_df,
-                        &model_df.embed,
+                        model_df.embed(),
                         &kv_len,
                         &ctx,
                         None,
@@ -2353,7 +2686,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         &anchor,
                         &prop_kvs,
                         &rp_df,
-                        &model_df.embed,
+                        model_df.embed(),
                         &kv_len,
                         &ctx,
                         None,
@@ -2685,7 +3018,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         &lens_ext,
                         &seq_cu,
                         &chain_refs,
-                        &model_p.embed,
+                        model_p.embed(),
                         &rp_p,
                         vocab,
                         env_p,

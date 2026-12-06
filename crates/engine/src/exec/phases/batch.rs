@@ -21,6 +21,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         owl_shared::step_gate!("engine.batch").await;
         let t_step = std::time::Instant::now();
 
+        // **PLE × 合批 decode**：每行的 n-gram 上下文要取该会话的历史 token，
+        // 合批行不带这份历史（turn 域只有单活跃）；且 conv 状态按槽推进，
+        // 拒绝/回滚未做 ⇒ 本档显式拒，Qwen4 先单并发。
+        if self.device.dev.ple.is_some() && t_rows > 1 {
+            return Err(ModelError::EngineInvariant {
+                what: format!("PLE 合批 decode（{t_rows} 行）未接：Qwen4 档先 max_concurrency=1"),
+            });
+        }
         // ── ① 页表:每行 = 会话真链(整表重写;T×nb×4B 极小)──
         let mut tables: Vec<Vec<u32>> = Vec::with_capacity(t_rows);
         for r in &rows {
@@ -172,6 +180,39 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 ctx.env = self.device.dev.env();
                 ctx.attn_v2 = Some(scratch);
                 ctx.v2_bt8 = Some(&bt8);
+                // ── QSA（Qwen4）：合批 decode 的 paged metadata ──
+                // 每行一个请求：seq_len = 该行 kv_len（含 prefix），query=[0,1..]。
+                let qsa_step = match (
+                    self.device.dev.pool.qsa_page_cfg(),
+                    self.device.dev.pool.qsa_gmax(),
+                ) {
+                    (Some(qcfg), Some(gmax)) => {
+                        let seq_lens: Vec<usize> = rows.iter().map(|r| r.kv_len).collect();
+                        let query_start: Vec<usize> = (0..=t_rows).collect();
+                        let blocks: Vec<&[u32]> =
+                            tables.iter().take(t_rows).map(|v| v.as_slice()).collect();
+                        Some(crate::exec::qsa::QsaStep::build(
+                            qcfg,
+                            &seq_lens,
+                            &query_start,
+                            &blocks,
+                            gmax,
+                        )?)
+                    }
+                    _ => None,
+                };
+                let qsa_kvs = if qsa_step.is_some() {
+                    self.device.dev.pool.qsa_layer_caches()
+                } else {
+                    None
+                };
+                if let Some(kv) = qsa_kvs.as_deref() {
+                    ctx.qsa_kvs = Some(kv);
+                }
+                let qsa_tables = qsa_step.as_ref().map(|q| q.tables());
+                if let Some(qt) = qsa_tables.as_ref() {
+                    ctx.qsa_tables = Some(qt);
+                }
                 let logits = self.device.dev.boot.model.forward(&ids, &ctx);
                 let env = self.device.dev.env();
                 let out = {

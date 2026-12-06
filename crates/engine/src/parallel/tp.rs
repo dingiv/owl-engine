@@ -227,6 +227,50 @@ async fn init_staging_header<D: DeviceClient>(
     face.sync().await
 }
 
+/// **推理后 AR 健康检查**（L4，2026-12-05）：读两个 rank 的 staging header，
+/// 有 err 就响亮失败。
+///
+/// 为什么必须有：`ar_stage.cu` 超时（5 s）/ magic 错时置 `own.err=1` 并
+/// **放弃本次 AR**（头注 D4："宁可整轮失败，不可静默出结果"）。而此前只有
+/// **装配期**查过一次 err；推理期再出错完全无人读 ⇒ 引擎把半份 reduce
+/// 当正确结果继续算（症状 = 输出变蠢、无报错、随进程相位出现）。
+pub(crate) async fn check_staging_health<D: DeviceClient>(
+    dev0: &RankDev<D>,
+    dev1: &RankDev<D>,
+) -> Result<()> {
+    let mut bad = Vec::new();
+    for (i, dev) in [dev0, dev1].into_iter().enumerate() {
+        let Some(tp_ctx) = dev.boot.tp.as_ref() else {
+            continue;
+        };
+        let Some(mut f) = dev.graphs.face_clone() else {
+            continue;
+        };
+        let h = read_staging_header(
+            &mut f,
+            &tp_ctx.own,
+            (tp_ctx.host_own != 0).then_some(tp_ctx.host_own),
+        )
+        .await?;
+        let err = u32::from_le_bytes(h[28..32].try_into().unwrap());
+        let produced = u64::from_le_bytes(h[0..8].try_into().unwrap());
+        let consumed = u64::from_le_bytes(h[8..16].try_into().unwrap());
+        eprintln!(
+            "[tp-ar] rank{i} produced={produced} consumed={consumed} err={err}"
+        );
+        if err != 0 {
+            bad.push(format!("rank{i} err={err}"));
+        }
+    }
+    if !bad.is_empty() {
+        return Err(owl_iface::contract::ModelError::Msg(format!(
+            "TP AR 健康检查失败: {}（1=stage 超时 / 2=reduce 超时 / 3=header 校验失败）",
+            bad.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// 读回 header(装配后自证用)
 async fn read_staging_header<D: DeviceClient>(
     face: &mut D,
@@ -391,6 +435,8 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
         // `free`，取 min 作为池预算；不再是“预装载 free − 1 GiB”的
         // 保守边（草稿实际 ~0.83 GiB，1 GiB 会多扣 ~0.17 GiB）。
         let (share0, share1) = crate::engine::TpPoolShare::pair();
+        // **PLE 大表**（Qwen4）：rank0 分配 + 灌入，rank1 只 attach 同一段。
+        let (ple0, ple1) = crate::engine::PleShare::pair();
         let (r0, r1) = tokio::join!(
             boot_rank(
                 face0,
@@ -399,6 +445,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 Some(ctx0),
                 baseline0,
                 Some(share0),
+                Some(ple0),
                 t_boot
             ),
             boot_rank(
@@ -408,6 +455,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 Some(ctx1),
                 baseline1,
                 Some(share1),
+                Some(ple1),
                 t_boot
             ),
         );
@@ -1089,10 +1137,10 @@ async fn handshake_staging(
             );
         }
         let (own0, h0) = face0
-            .host_alloc(bytes, "tp.host.r0")
+            .host_alloc(bytes, "tp.host.r0".into())
             .await
             .map_err(|e| ModelError::Msg(format!("TP host staging 分配失败(rank0/H0):{e}")))?;
-        let (own1, h1) = match face0.host_alloc(bytes, "tp.host.r1").await {
+        let (own1, h1) = match face0.host_alloc(bytes, "tp.host.r1".into()).await {
             Ok(v) => v,
             Err(e) => {
                 if let Err(er) = face0.host_release(vec![own0.id]).await {
@@ -1103,7 +1151,7 @@ async fn handshake_staging(
                 )));
             }
         };
-        let p0 = match face1.host_attach(h1, bytes, "tp.host.own.r1").await {
+        let p0 = match face1.host_attach(h1, bytes, "tp.host.own.r1".into()).await {
             Ok(b) => b,
             Err(e) => {
                 if let Err(er) = face0.host_release(vec![own0.id, own1.id]).await {
@@ -1114,7 +1162,7 @@ async fn handshake_staging(
                 )));
             }
         };
-        let p1 = match face1.host_attach(h0, bytes, "tp.host.peer.r1").await {
+        let p1 = match face1.host_attach(h0, bytes, "tp.host.peer.r1".into()).await {
             Ok(b) => b,
             Err(e) => {
                 if let Err(er) = face1.host_release(vec![p0.id]).await {

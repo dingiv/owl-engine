@@ -165,7 +165,7 @@ async fn cpu_construct_and_load(cfg: &OwlConfig) {
         .load_qwen35_0_8b(&asset_dir())
         .await
         .expect("装载");
-    assert_eq!(loaded.model.layers.len(), 24);
+    assert_eq!(loaded.model.num_layers(), 24);
     assert!(
         !loaded.tokenizer.encode("你好").is_empty(),
         "tokenizer 活性"
@@ -10319,7 +10319,7 @@ pub async fn gpu_mtp_kv_parity() {
                 &anchor_t,
                 &seed_view,
                 1,
-                &running.device.dev.boot.model.embed,
+                running.device.dev.boot.model.embed(),
                 &rope,
                 &[kv],
                 &[pos_t],

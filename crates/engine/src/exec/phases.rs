@@ -2,7 +2,6 @@
 use super::prefill_chunk::ChunkHost;
 use super::*;
 use owl_iface::contract::{ModelError, Shape};
-use owl_models::module::Module; // 合批 eager:整模 `forward`
 
 mod batch;
 mod begin;
@@ -51,6 +50,7 @@ async fn prepare_vlm_rank<D: DeviceClient>(
     positions: &[[i32; 3]],
     cached_start: usize,
     dbg: bool,
+    vision_graph: bool,
 ) -> Result<crate::vlm::VlmPrepared> {
     let t_total = std::time::Instant::now();
     let vlm = dev
@@ -143,42 +143,116 @@ async fn prepare_vlm_rank<D: DeviceClient>(
                 m.counter_add("vlm.cache.miss", 1, file!(), line!());
             });
             let t_tower = std::time::Instant::now();
-            let tb = vlm.tower_inputs(
-                &[img.image.grid],
-                &img.image.pixel_values,
-                owl_models::contract::Dtype::F16,
-            )?;
-            let m = vlm.tower_forward(&tb);
-            let want = [rows, hidden];
-            if m.shape() != want {
-                return Err(ModelError::Msg(format!(
-                    "VLM 塔输出形状 {:?} ≠ {want:?}(单图 grid={:?})",
-                    m.shape(),
-                    img.image.grid
-                )));
-            }
-            let dtype = m.dtype();
-            let shape = m.shape().to_vec();
-            let (b, arena) = {
-                // 缓存块归 `Owner::Cache`,不随 turn 回收;塔中间块立即归还。
-                let env = dev.env();
-                let face = dev.graphs.session.face_mut();
-                let _scope = face.scoped_ctx(
-                    owl_iface::handle::Owner::Cache,
-                    owl_iface::handle::AssetClass::Unclassified,
-                );
-                owl_models::interpreters::eval_ops_scoped_env(
-                    m.step(),
-                    face,
-                    env,
-                    dev.boot.tp.as_ref(),
-                )
-                .await?
+            let dtype = owl_models::contract::Dtype::F16;
+            let shape = vec![rows, hidden];
+            let grid3 = img.image.grid;
+            let patches = grid3.0 * grid3.1 * grid3.2;
+            // **图档资格**：复制档塔（无 AR）+ 小网格（slab 预算可控）+ 开关
+            let graphable = vision_graph
+                && vlm.tower().tp_world() == 1
+                && patches <= 1024;
+            // ① 图档命中：htod 像素 → 回放（host 固定成本 → ~1-2ms）
+            let replay = if graphable {
+                match dev.tower_graphs.map.get(&grid3) {
+                    Some(Some(g)) => Some((g.graph, g.px.clone(), g.out.clone())),
+                    _ => None,
+                }
+            } else {
+                None
             };
-            // 中间块只服务本次塔求值;根块进缓存。free 在作用域外也正确:
-            // owner 只影响分配记账,归还按块 id 结算。
-            dev.graphs.session.face_mut().free(&arena).await?;
-            tower_ms += t_tower.elapsed().as_secs_f32() * 1e3;
+            // `graph_root` = `b` 是**图内 slab 的根块**（回放产物）⇒ 下游
+            // 拷进缓存后**不可 free**（既非账上块，free 还会毁掉后续回放）。
+            let (b, _arena, graph_root) = if let Some((gid, px_leaf, out)) = replay {
+                let pxb = owl_models::layers::vision::pack_pixels(
+                    &img.image.pixel_values,
+                    owl_models::contract::Dtype::F16,
+                );
+                let face = dev.graphs.session.face_mut();
+                face.htod_batch(&[(&px_leaf, 0, &pxb)]).await?;
+                face.graph_launch(gid).await?;
+                (out, Vec::new(), true)
+            } else {
+                let tables = vlm.tower_tables(&[grid3])?;
+                let tb = vlm.tower_inputs(
+                    &[grid3],
+                    &img.image.pixel_values,
+                    owl_models::contract::Dtype::F16,
+                )?;
+                let m = vlm.tower_forward(&tb);
+                let want = [rows, hidden];
+                if m.shape() != want {
+                    return Err(ModelError::Msg(format!(
+                        "VLM 塔输出形状 {:?} ≠ {want:?}(单图 grid={:?})",
+                        m.shape(),
+                        grid3
+                    )));
+                }
+                let measure = graphable && !dev.tower_graphs.map.contains_key(&grid3);
+                if measure {
+                    // 捕获用 **plain 归约**（窗内零 free ⇒ 无"幽灵归还"）⇒
+                    // slab 需求 = **分配总和**（不是峰值）⇒ 用 meter 而非 probe。
+                    let _ = owl_shared::slab_hint::meter_take();
+                }
+                let res = {
+                    // 缓存块归 `Owner::Cache`,不随 turn 回收;塔中间块立即归还。
+                    let env = dev.env();
+                    // **塔的 AR 面按塔自己的 TP world 定**（不是主干的）：
+                    // - Qwen4 塔 = 每 rank 完整复制（`tp_world = 1`）⇒ `tp = None`：
+                    //   TP 切塔的代价是每层 3 次 AR（proj/fc2/merger，8 MB 级），
+                    //   3520 patch 实测 AR ≈ 50ms > "头/MLP 减半"省下的算力；
+                    // - 27B/Holo 塔仍是 TP 切分（`tp_world = 2`）⇒ 必须注入 `tp`
+                    //   做行并行 allreduce（否则半份 reduce 被当成结果）。
+                    let tower_tp = if vlm.tower().tp_world() > 1 {
+                        dev.boot.tp.as_ref()
+                    } else {
+                        None
+                    };
+                    let face = dev.graphs.session.face_mut();
+                    let _scope = face.scoped_ctx(
+                        owl_iface::handle::Owner::Cache,
+                        owl_iface::handle::AssetClass::Unclassified,
+                    );
+                    owl_models::interpreters::eval_ops_scoped_env(m.step(), face, env, tower_tp)
+                        .await
+                };
+                let metered = if measure {
+                    owl_shared::slab_hint::meter_take() as usize
+                } else {
+                    0
+                };
+                let (b, arena) = res?;
+                // 中间块只服务本次塔求值;根块进缓存。free 在作用域外也正确:
+                // owner 只影响分配记账,归还按块 id 结算。
+                dev.graphs.session.face_mut().free(&arena).await?;
+                // ③ 首图 eager 之后按量到的峰值捕获（后续同 grid 走①）
+                if measure {
+                    let raw = tables.leaf_bytes(&img.image.pixel_values, dtype)?;
+                    match capture_tower_graph(dev, &vlm, &tables, &raw, rows, hidden, metered).await {
+                        Ok(g) => {
+                            owl_shared::log_info!(
+                                "vlm-graph",
+                                "塔图已捕获 grid={grid3:?} patches={patches} slab={}MiB（后续同 grid 走回放）",
+                                metered.saturating_add(2 << 20) >> 20
+                            );
+                            dev.tower_graphs.map.insert(grid3, Some(g));
+                        }
+                        Err(e) => {
+                            owl_shared::log_warn!(
+                                "vlm-graph",
+                                "塔图捕获失败（回落 eager，不再重试）grid={grid3:?}: {e}"
+                            );
+                            dev.tower_graphs.map.insert(grid3, None);
+                        }
+                    }
+                }
+                (b, arena, false)
+            };
+            let t_tower_dt = t_tower.elapsed();
+            tower_ms += t_tower_dt.as_secs_f32() * 1e3;
+            // 性能框架：塔 = 逐图**新图**的设备求值墙钟（缓存命中不计）。
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.timer_record_tag("vlm.tower", t_tower_dt, file!(), line!());
+            });
             // **缓存块精确尺寸化（2026-12-01）**：塔求值的根块可能来自
             // Interp BlockPool 的 best-fit 复用（例如 23.2MiB 的容量装
             // 8.6MiB 的图），而 `VlmMergedCache` 只按逻辑 `b.len` 计费 ⇒
@@ -199,7 +273,11 @@ async fn prepare_vlm_rank<D: DeviceClient>(
                 );
                 let dst = face.alloc(dtype, rows * hidden, "vlm.cache.exact").await?;
                 face.copy_block_at(&b, 0, &dst, 0, bytes).await?;
-                face.free(&[b.id]).await?;
+                if !graph_root {
+                    // 图档根块归图的 slab（非账上块）⇒ 不能 free；它会在
+                    // 下一次回放被内核原地重写。
+                    face.free(&[b.id]).await?;
+                }
                 dst
             };
             let leaf = owl_models::TensorOps::of_block(exact.id, dtype, shape);
@@ -707,6 +785,50 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             fi,
         );
         ctx.seq_cu = Some(&seq_cu);
+        // ── QSA（Qwen4）：verify/extend 的 paged metadata ──
+        // 单请求 T 行；逻辑位 = base..base+t（selection 的 tail 只到当前步的
+        // 已接受位置 —— 未接受的草稿行由 `kv_lens` 语义挡住，不进 QSA 可见集）。
+        // PLE × spec/extend：拒绝 draft 时的 conv 状态回滚还没做（D6）⇒ T>1 拒。
+        if self.ple.is_some() && t > 1 {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "PLE + spec/extend（T={t}）需要 conv 状态回滚（D6 未做）；Qwen4 先关 spec"
+                ),
+            });
+        }
+        let qsa_step = match (self.pool.qsa_page_cfg(), self.pool.qsa_gmax()) {
+            (Some(qcfg), Some(gmax)) => {
+                // spec/extend 的 T>1 行含**未接受**草稿：compressed 行与 carry 的
+                // 回滚还没做（交接文档 §9.4-5）⇒ 先响亮拒，不赌"反正会被覆盖"。
+                if t > 1 {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "QSA + spec/extend（T={t}）需要草稿回滚（D6 未做）；Qwen4 先关 spec"
+                        ),
+                    });
+                }
+                Some(crate::exec::qsa::QsaStep::build(
+                    qcfg,
+                    &[base + t],
+                    &[0, t],
+                    &[bt_chain],
+                    gmax,
+                )?)
+            }
+            _ => None,
+        };
+        let qsa_kvs = if qsa_step.is_some() {
+            self.pool.qsa_layer_caches()
+        } else {
+            None
+        };
+        if let Some(kv) = qsa_kvs.as_deref() {
+            ctx.qsa_kvs = Some(kv);
+        }
+        let qsa_tables = qsa_step.as_ref().map(|q| q.tables());
+        if let Some(qt) = qsa_tables.as_ref() {
+            ctx.qsa_tables = Some(qt);
+        }
         ctx.env = self.env();
         // env 是值语义(相位已定住);先取出再借 face —— 否则 `env()` 的
         // `&self` 与 `face_mut()` 的可变借冲突。
@@ -729,7 +851,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         .await?;
         // 树二:lm_head + 逐行 argmax(引用树一根块,不重建整模前向)
         let hview = TensorOps::of_block(hb.id, self.pool.geom.dims.dtype, vec![t, hd]);
-        let logits = self.boot.model.embed.lm_head_matmul(&hview, &gguf);
+        let logits = self.boot.model.embed().lm_head_matmul(&hview, &gguf);
         let rows: Vec<TensorOps> = (0..t)
             .map(|r| owl_models::ops::argmax_f32idx(&logits, vocab, r * vocab))
             .collect();
@@ -908,6 +1030,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         Option<Vec<f32>>,
         Option<Vec<f32>>,
         Option<Vec<f32>>,
+        Option<Vec<f32>>,
     )> {
         // 表同步走**族虚拟算子** `flashinfer_fi_plan_sync`(2026-11-01):
         // 哑输出块必须落在**当前 face 的账本**里(verify 与 session 各一本;
@@ -927,6 +1050,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         vg.step(ins).await?;
         let t_tok = std::time::Instant::now();
         let tok = vg.read_output_f32("tok").await?;
+        let accept = if vg.has_output("accept") {
+            Some(vg.read_output_f32("accept").await?)
+        } else {
+            None
+        };
         let t_logits = std::time::Instant::now();
         let logits = if want_logits {
             Some(vg.read_output_f32("logits").await?)
@@ -961,7 +1089,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             t_end - t_tokv_after,
         );
         mrec(&format!("spec.verify.pre.all.r{rank}"), t_end - t_fi);
-        Ok((tok, tokv, cand, logits))
+        Ok((tok, tokv, cand, logits, accept))
     }
 
     /// **decode 设备半**(S4 ⑤-K3):块表重写(跨页)+ FI plan 表同步 + 会话图入队
@@ -1034,27 +1162,143 @@ mod first_generation_boundary_tests {
     }
 }
 
-#[cfg(test)]
-mod anchor_tests {
-    use super::anchor_every;
-
-    /// 短上下文：槽够 ⇒ 每 chunk 一张锚点（回缩能落到分叉点之前最近的一张）。
-    #[test]
-    fn short_context_anchors_every_chunk() {
-        assert_eq!(anchor_every(2, 8), 1, "2 个 chunk / 8 槽 ⇒ 每边界都拍");
-        assert_eq!(anchor_every(8, 8), 1);
+/// **捕获一张视觉塔 CUDA 图**（`[vision] graph`；2026-12-07）。
+///
+/// 前置：同 grid 的 eager 求值已跑过一次（`peak` = 影子 slab 的峰值活集），
+/// 像素/表字节已备齐。窗内只做 **launch + slab alloc**（输入叶是预先分配的
+/// 设备块 ⇒ 零 Htod；塔树里没有任何 host 工作）。
+///
+/// 失败语义：**窗已脏不许留尸** —— `graph_abort` 收窗，调用方回落 eager
+/// 并把该 grid 标记为"不可捕获"（不重试）。图档根块（`out`）在图的 slab 内，
+/// 回放期地址恒定。
+#[allow(clippy::too_many_arguments)]
+async fn capture_tower_graph<D: DeviceClient>(
+    dev: &mut crate::engine::RankDev<D>,
+    vlm: &std::sync::Arc<owl_models::vlm::Vlm>,
+    tables: &owl_models::layers::vision::VisionTables,
+    raw: &owl_models::layers::vision::VisionLeafBytes,
+    rows: usize,
+    hidden: usize,
+    metered: usize,
+) -> std::result::Result<crate::engine::VlmTowerGraph, ModelError> {
+    use owl_models::contract::Dtype;
+    use owl_models::TensorOps;
+    let dtype = Dtype::F16;
+    // **plain 归约**（窗内无 free）⇒ slab = 分配总和 + 2MiB 余量
+    let hint = metered.saturating_add(2 << 20);
+    if hint > (256 << 20) {
+        return Err(ModelError::Msg(format!(
+            "slab 定尺 {} MiB > 256 MiB 上限（大网格不捕获）",
+            hint >> 20
+        )));
     }
-
-    /// 中等上下文：按槽数均分（23K / chunk2048 = 12 chunk / 8 槽 ⇒ 每 2 个）。
-    #[test]
-    fn medium_context_spreads_over_slots() {
-        assert_eq!(anchor_every(12, 8), 2);
-        assert_eq!(anchor_every(16, 8), 2);
+    let elems = |shape: &[usize]| shape.iter().product::<usize>();
+    // env/tp 先取值（face 会可变借 dev.graphs）
+    let env = dev.env();
+    let tower_tp = if vlm.tower().tp_world() > 1 {
+        dev.boot.tp.as_ref()
+    } else {
+        None
+    };
+    let of = |b: &owl_iface::contract::Bytes, dt: Dtype, shape: &[usize]| -> TensorOps {
+        TensorOps::of_block(b.id, dt, shape.to_vec())
+    };
+    let (px, idx, wts, cos, sin, pos, cu) = {
+        let face = dev.graphs.session.face_mut();
+        // **System/Graph 归属**（GraphPlan 同款）：叶与图内块不归 turn，
+        // turn 收尾不会碰它们（否则被当成 turn 块回收 → 幽灵归还）。
+        let _scope = face.scoped_ctx(
+            owl_iface::handle::Owner::System,
+            owl_iface::handle::AssetClass::Graph,
+        );
+        let px = face.alloc_uninit(dtype, elems(&raw.px_shape), "vlm.g.px").await?;
+        let idx = face
+            .alloc_uninit(Dtype::F32, elems(&raw.idx_shape), "vlm.g.idx")
+            .await?;
+        let wts = face
+            .alloc_uninit(Dtype::F32, elems(&raw.wts_shape), "vlm.g.wts")
+            .await?;
+        let cos = face
+            .alloc_uninit(dtype, elems(&raw.cos_shape), "vlm.g.cos")
+            .await?;
+        let sin = face
+            .alloc_uninit(dtype, elems(&raw.sin_shape), "vlm.g.sin")
+            .await?;
+        let pos = face
+            .alloc_uninit(Dtype::F32, elems(&raw.pos_shape), "vlm.g.pos")
+            .await?;
+        let cu = face
+            .alloc_uninit(Dtype::F32, elems(&raw.cu_shape), "vlm.g.cu")
+            .await?;
+        // 表是 grid 常量：一次上传，回放期不再动；px 每图重填。
+        face.htod_batch(&[
+            (&idx, 0, &raw.idx),
+            (&wts, 0, &raw.wts),
+            (&cos, 0, &raw.cos),
+            (&sin, 0, &raw.sin),
+            (&pos, 0, &raw.pos),
+            (&cu, 0, &raw.cu),
+            (&px, 0, &raw.px),
+        ])
+        .await?;
+        (px, idx, wts, cos, sin, pos, cu)
+    };
+    let tb = tables.inputs_from_ops(
+        of(&px, dtype, &raw.px_shape),
+        of(&idx, Dtype::F32, &raw.idx_shape),
+        of(&wts, Dtype::F32, &raw.wts_shape),
+        of(&cos, dtype, &raw.cos_shape),
+        of(&sin, dtype, &raw.sin_shape),
+        of(&pos, Dtype::F32, &raw.pos_shape),
+        of(&cu, Dtype::F32, &raw.cu_shape),
+    );
+    let m = vlm.tower_forward(&tb);
+    if m.shape() != [rows, hidden] {
+        return Err(ModelError::Msg(format!(
+            "graph 捕获前形状门: {:?} ≠ [{rows},{hidden}]",
+            m.shape()
+        )));
     }
-
-    /// 长上下文：维持原节奏 4（不额外加 DtoH）。
-    #[test]
-    fn long_context_keeps_legacy_cadence() {
-        assert_eq!(anchor_every(100, 8), 4, "200K 级不与旧行为分叉");
+    owl_shared::slab_hint::set_hint(hint);
+    let face = dev.graphs.session.face_mut();
+    let _scope = face.scoped_ctx(
+        owl_iface::handle::Owner::System,
+        owl_iface::handle::AssetClass::Graph,
+    );
+    if let Err(e) = face.graph_begin().await {
+        owl_shared::slab_hint::clear_hint();
+        return Err(e);
     }
+    // plain 归约：窗内**不 free**（carved 块不可归还；scoped 归约会打账本）
+    let eval = owl_models::interpreters::eval_ops_env(&m, face, env, tower_tp).await;
+    let out = match eval {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = face.graph_abort().await;
+            owl_shared::slab_hint::clear_hint();
+            return Err(e);
+        }
+    };
+    let gid = match face.graph_end().await {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = face.graph_abort().await;
+            owl_shared::slab_hint::clear_hint();
+            return Err(e);
+        }
+    };
+    owl_shared::slab_hint::clear_hint();
+    if out.len != rows * hidden {
+        return Err(ModelError::Msg(format!(
+            "graph 捕获根块 {} 元素 ≠ rows·hidden = {}",
+            out.len,
+            rows * hidden
+        )));
+    }
+    Ok(crate::engine::VlmTowerGraph {
+        graph: gid,
+        px,
+        out,
+        rows,
+    })
 }

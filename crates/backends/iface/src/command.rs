@@ -83,6 +83,22 @@ pub enum Command {
     GraphAbort,
     /// 销毁已登记图(排空回放 → 解租约 → slab 退休)。
     GraphDestroy { graph: GraphId },
+
+    // ── 发射路由族(2026-12-06 刀 B)────────────────────────────────
+    /// **发射路由切换**(图外;`sid` = 目标流:0=H2D / 1=COMPUTE /
+    /// 2=D2H / 3=COMPUTE_AUX)。语义与捕获期的 `CaptureRoute` 一致,但
+    /// **不在捕获期也能用**:
+    ///
+    /// - 切到**非 COMPUTE** 流:在 COMPUTE 上记事件、目标流等它(⇒ 支链从
+    ///   此点起与主链并行,主链不被阻塞);
+    /// - 切**回 COMPUTE**:纯切换(不建等待边 —— 要合口请发 [`Command::Join`])。
+    ///
+    /// 为什么是命令而不是给 `Launch` 加流字段:`docs/arch/async-runtime.md`
+    /// §3.2 —— **流不暴露给客户端**(序由意图复合、策略由 server 独占)。
+    Route { sid: u8 },
+    /// **路由合口**(主链等当前支流;图外版)。在支流上记事件、COMPUTE 等它,
+    /// 路由复位到 COMPUTE。拿它当"切流程"用会把两条链拴成串行。
+    Join,
 }
 
 impl Command {
@@ -101,6 +117,8 @@ impl Command {
             Command::GraphLaunch { .. } => "graph_launch",
             Command::GraphAbort => "graph_abort",
             Command::GraphDestroy { .. } => "graph_destroy",
+            Command::Route { .. } => "route",
+            Command::Join => "join",
         }
     }
 }

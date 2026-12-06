@@ -1,0 +1,718 @@
+//! **Paged Experts 的装载与运行时构建**（2026-12-05）。
+//!
+//! 设计正本：`docs/arch/qwen4-paged-experts-设计.md`。本模块只做三件事：
+//!
+//! ```text
+//! ① host store：每层按格式切段（FP8 六段 / AWQ 九段），pinned host-mapped，
+//!    用 `Qwen4BankSource::copy_native_into` 从检查点**直写**（TP 分片由源
+//!    自己按 rank 取窗口，不经设备暂存）；
+//! ② 槽 bank：每层同形设备块（E → K），`alloc_uninit`（随后 seed）；
+//! ③ 驻留状态：res_slot / res_expert / lastuse / step / waves / step_slot /
+//!    plan / plan_count（U32 小账），并 seed 前 K 个 expert。
+//! ```
+//!
+//! 格式边界：
+//! - `Fp8`：gate/up/down 的 e4m3 字节 + 128×128 f32 scale；
+//! - `AwqG32`：gate/up/down 的 **nibble 对**（U8 视图，源是 i32 字）+
+//!   per-(out,k32) BF16 scale + int4-packed U32 zero point（沿 out 8 行/字）。
+//!
+//! 边界（与 store 的分工）：本模块只**执行**装载/分配；布局与容量由
+//! `[store.moe] device_slots` 显式声明，不做自动缩容/静默降级。
+
+use std::path::Path;
+
+use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
+use owl_models::formats::qwen4::Qwen4Cfg;
+use owl_models::formats::qwen4_load::open_qwen4_source_sharded;
+use owl_models::layers::moe::expert_gemm::F8_SCALE_BLOCK;
+use owl_models::layers::moe::paged::{
+    AwqBankTensors, AwqHostBank, PagedExpertLayer, PagedHost, PagedHostBank, PagedQuant,
+    PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
+};
+use owl_models::layers::moe::paged_cpu::{AwqHostPtrs, HostRegion};
+use owl_models::layers::moe::ExpertBankTensors;
+use owl_models::module::WeightSource;
+use owl_models::TensorOps;
+
+/// 一层的 host 段字节数（同形段复用同一函数）。
+fn part_bytes(rows: usize, cols: usize, dtype: Dtype) -> usize {
+    rows * cols * dtype.size_bytes()
+}
+
+fn scale_shape(rows: usize, cols: usize) -> (usize, usize) {
+    (rows.div_ceil(F8_SCALE_BLOCK), cols.div_ceil(F8_SCALE_BLOCK))
+}
+
+/// 检查点里的 bank 键（与 `Qwen4BankSource::parse` 的虚拟键同形）。
+fn bank_key(layer: usize, proj: &str, suffix: &str) -> String {
+    format!("model.language_model.layers.{layer}.mlp.experts.{proj}.{suffix}")
+}
+
+/// 一段 host store：分配 + 从检查点直写。
+///
+/// `copy_elems` 是**源侧原生元素数**（AWQ 的 i32 字 / bf16 scale），`bytes`
+/// 是 bank 视图的字节数（AWQ 权重以 U8 nibble 视图落 bank，二者字节等长）。
+async fn host_segment<D: DeviceClient>(
+    face: &mut D,
+    src: &impl WeightSource,
+    key: &str,
+    copy_elems: usize,
+    bytes: usize,
+    name: &str,
+) -> Result<(Bytes, u64), ModelError> {
+    let (block, addr) = face.host_alloc(bytes, name.to_string()).await?;
+    if addr == 0 {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts: {name} host_alloc 返回空地址"
+        )));
+    }
+    // SAFETY:
+    // - `addr` 是 `cuMemHostAlloc(MAPPED|PORTABLE)` 的 host 地址，长度 = bytes；
+    // - 段在本进程生命周期内常驻（owner 在 face），这里只写一次（装载期单线程）；
+    // - 区间 = [0, bytes) 已由 `bytes` 计算保证；
+    // - 写入发生在任何 GPU 读取（seed/前向）之前。
+    let dst = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, bytes) };
+    src.copy_native_into(key, 0, copy_elems, dst)?
+        .ok_or_else(|| {
+            ModelError::Msg(format!(
+                "Paged Experts: 源不支持原始字节通道（键 `{key}`）—— host store 构建失败"
+            ))
+        })?;
+    Ok((block, addr))
+}
+
+/// **K=E 全驻留直种**：检查点 → 临时 host 缓冲 → 设备槽，不建 pinned host store。
+///
+/// 为什么需要：K=E 时 host bank 只用于 boot seed，运行期 `all_resident()`
+/// 永远走设备槽；仍建 17 GiB pinned host（`cuMemHostAlloc` 一次 + 全量拷贝）
+/// 会让 4080 档启动多付 ~30-40s。临时缓冲按 segment 分配（最大 256 MiB），
+/// 拷完即释放，峰值不叠加。
+async fn seed_direct<D: DeviceClient>(
+    face: &mut D,
+    src: &impl WeightSource,
+    key: &str,
+    part_elems: usize,
+    part_bytes: usize,
+    k: usize,
+    dst: &Bytes,
+) -> Result<(), ModelError> {
+    // **CPU 零拷贝直种**（2026-12-08，用户裁决：装载期不许 CPU 拷数据/解码）：
+    // 按 expert 借源 mmap 的只读切片，一次 `htod_batch` 交给**拷贝引擎**（DMA）。
+    // 旧式"mmap→host Vec→H2D"在 pageable 上只有 ~1 GB/s（15 GiB ⇒ 15 s）。
+    let mut n_ok = 0usize;
+    {
+        let mut batch: Vec<(&Bytes, usize, &[u8])> = Vec::with_capacity(k);
+        for e in 0..k {
+            match src.raw_slice_at(key, e)? {
+                Some(sl) if sl.len() == part_bytes => {
+                    batch.push((dst, e * part_bytes, sl));
+                    n_ok += 1;
+                }
+                _ => break,
+            }
+        }
+        if n_ok == k {
+            face.htod_batch(&batch)
+                .await
+                .map_err(|e| ModelError::Msg(format!("Paged Experts: 直种 {key} 失败: {e}")))?;
+            return Ok(());
+        }
+    }
+    // 回退（派生键/分片档无法借用）：整段一次拷（仅此路径经 CPU）
+    let bytes = k * part_bytes;
+    let mut buf = vec![0u8; bytes];
+    src.copy_native_into(key, 0, part_elems * k, &mut buf)?
+        .ok_or_else(|| {
+            ModelError::Msg(format!(
+                "Paged Experts: 源不支持原始字节通道（键 `{key}`）—— 直种失败"
+            ))
+        })?;
+    face.htod_batch(&[(dst, 0, buf.as_slice())])
+        .await
+        .map_err(|e| ModelError::Msg(format!("Paged Experts: 直种 {key} 失败: {e}")))?;
+    Ok(())
+}
+
+/// 设备段：按**字节数** `alloc_uninit`（U8 承载；随后 seed，不浪费 memset）。
+async fn device_segment<D: DeviceClient>(
+    face: &mut D,
+    bytes: usize,
+    name: &str,
+) -> Result<Bytes, ModelError> {
+    face.alloc_uninit(Dtype::U8, bytes, name).await
+}
+
+/// U32 状态写入（装载期一次；`data` 长度 = 4·elems）。
+async fn upload_u32<D: DeviceClient>(
+    face: &mut D,
+    dst: &Bytes,
+    data: &[u32],
+    what: &str,
+) -> Result<(), ModelError> {
+    let raw = unsafe {
+        std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+    };
+    face.htod_batch(&[(dst, 0, raw)])
+        .await
+        .map_err(|e| ModelError::Msg(format!("Paged Experts: {what} 初始化失败: {e}")))
+}
+
+/// **seed + 读回门**：把 host 段前缀（前 K 个 expert）搬进槽，并逐段读回
+/// `min(4 KiB, 段长)` 校验。
+///
+/// 单波命中路径会**直接使用**这些字节（不搬页），所以它必须无条件可信：
+/// 抓 host_alloc / 前缀长度 / 异步序的静默错。
+async fn seed_and_probe<D: DeviceClient>(
+    face: &mut D,
+    layer: usize,
+    pairs: &[(&Bytes, &[u8], &str)],
+) -> Result<(), ModelError> {
+    {
+        const PROBE_MAX: usize = 4096;
+        for (dst, want_all, what) in pairs {
+            let probe = PROBE_MAX.min(want_all.len());
+            let mut got = vec![0u8; probe];
+            face.dtoh_at(dst, 0, &mut got).await.map_err(|e| {
+                ModelError::Msg(format!(
+                    "Paged Experts: 层 {layer} {what} seed 读回失败: {e}"
+                ))
+            })?;
+            let want = &want_all[..probe];
+            if got != want {
+                let first = got.iter().zip(want).position(|(a, b)| a != b);
+                return Err(ModelError::Msg(format!(
+                    "Paged Experts: 层 {layer} {what} slot seed 与 host store 不一致（首个差异 @{first:?}）"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// seed 输入：host 段前缀（`k` 个 expert 的字节）。
+fn prefix_bytes(addr: u64, bytes: usize) -> &'static [u8] {
+    // SAFETY：host store 常驻且已写完；调用点保证 `bytes` = k·part_bytes。
+    unsafe { std::slice::from_raw_parts(addr as *const u8, bytes) }
+}
+
+/// **槽 seed 的 host 视图**（2026-12-05 `[store.moe] profile`）：
+///
+/// - `rank = None`：槽 s ← expert s（旧行为，host 段前缀）；
+/// - `rank = Some(r)`：槽 s ← expert `r[s]`（按路由热度放置），在 host 上
+///   逐 expert 收集成连续 staging，再一次性 htod（boot 期一次性，~10 MiB/层）。
+fn slot_staging(addr: u64, part: usize, k: usize, rank: Option<&[u32]>) -> Vec<u8> {
+    match rank {
+        None => prefix_bytes(addr, k * part).to_vec(),
+        Some(r) => {
+            let mut v = Vec::with_capacity(k * part);
+            for s in 0..k {
+                let ex = r[s] as usize;
+                // SAFETY：host 段常驻；expert 段 [ex*part, ex*part+part) 在段内。
+                let src =
+                    unsafe { std::slice::from_raw_parts((addr as *const u8).add(ex * part), part) };
+                v.extend_from_slice(src);
+            }
+            v
+        }
+    }
+}
+
+/// 每层驻留状态（U32；res_slot/res_expert 初始 = 恒等，其余零）。
+async fn build_state<D: DeviceClient>(
+    face: &mut D,
+    tag: &impl Fn(&str) -> String,
+    e: usize,
+    k: usize,
+    rank: Option<&[u32]>,
+) -> Result<PagedState, ModelError> {
+    let res_slot = face.alloc(Dtype::U32, e, &tag("state.res_slot")).await?;
+    // expert → slot（u32::MAX = 不在槽里）；expert → 槽的顺序由 rank 决定。
+    let mut res_slot_v: Vec<u32> = vec![u32::MAX; e];
+    let res_expert_v: Vec<u32> = match rank {
+        None => (0..k as u32).collect(),
+        Some(r) => r[..k].to_vec(),
+    };
+    for (s, &ex) in res_expert_v.iter().enumerate() {
+        res_slot_v[ex as usize] = s as u32;
+    }
+    upload_u32(face, &res_slot, &res_slot_v, &tag("state.res_slot")).await?;
+    let res_expert = face.alloc(Dtype::U32, k, &tag("state.res_expert")).await?;
+    upload_u32(face, &res_expert, &res_expert_v, &tag("state.res_expert")).await?;
+    let lastuse = face.alloc(Dtype::U32, k, &tag("state.lastuse")).await?;
+    let step = face.alloc(Dtype::U32, 1, &tag("state.step")).await?;
+    let waves = face.alloc(Dtype::U32, e, &tag("state.waves")).await?;
+    let step_slot = face.alloc(Dtype::U32, e, &tag("state.step_slot")).await?;
+    let plan = face.alloc(Dtype::U32, 2 * k, &tag("state.plan")).await?;
+    let plan_count = face.alloc(Dtype::U32, 1, &tag("state.plan_count")).await?;
+    let hits = face.alloc(Dtype::U32, e, &tag("state.hits")).await?;
+    upload_u32(face, &hits, &vec![0u32; e], &tag("state.hits")).await?;
+    // `page[E]`：本步需搬页标记（刀 B 第二步；plan 每步整体重写，初值零即可）
+    let page = face.alloc(Dtype::U32, e, &tag("state.page")).await?;
+    upload_u32(face, &page, &vec![0u32; e], &tag("state.page")).await?;
+    // **P0 诊断**：miss 专家行数分布（16 字）+ **专家路由热度直方图**
+    // （E 字，跨步累积）；host-mapped ⇒ GPU 直接写、host 直接读（不 dtoh、
+    // 不同步）。每层 (16+E)×4 B（E=256 ⇒ 1088 B），40 层共 ~43 KB。
+    let (stat_blk, stat_host) = face
+        .host_alloc((16 + e) * 4, "state.stat".to_string())
+        .await?;
+    Ok(PagedState {
+        res_slot: TensorOps::of_block(res_slot.id, Dtype::U32, vec![e]),
+        res_expert: TensorOps::of_block(res_expert.id, Dtype::U32, vec![k]),
+        lastuse: TensorOps::of_block(lastuse.id, Dtype::U32, vec![k]),
+        step: TensorOps::of_block(step.id, Dtype::U32, vec![1]),
+        waves: TensorOps::of_block(waves.id, Dtype::U32, vec![e]),
+        step_slot: TensorOps::of_block(step_slot.id, Dtype::U32, vec![e]),
+        plan: TensorOps::of_block(plan.id, Dtype::U32, vec![2 * k]),
+        plan_count: TensorOps::of_block(plan_count.id, Dtype::U32, vec![1]),
+        hits: TensorOps::of_block(hits.id, Dtype::U32, vec![e]),
+        page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
+        stat: PagedStat {
+            tensor: TensorOps::of_block(stat_blk.id, Dtype::U32, vec![16 + e]),
+            host: stat_host as usize,
+            experts: e,
+        },
+    })
+}
+
+/// 构建整模 Paged Experts 运行时（host store + 槽 bank + 状态 + seed）。
+///
+/// `full` = 源侧全量 cfg（`intermediate` 是分片前的宽度）；`local` = 本 rank
+/// 的 cfg（`intermediate` 已按 TP 切分）。`slice = (slice_id, shard)`。
+pub(crate) async fn build_qwen4_paged<D: DeviceClient>(
+    face: &mut D,
+    dir: &Path,
+    full: &Qwen4Cfg,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+    slice: (usize, usize),
+) -> Result<PagedRuntime, ModelError> {
+    let t = &local.text;
+    let e = spec.experts;
+    let k = spec.slots;
+    if t.moe.num_experts != e {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts: PagedSpec.experts {e} ≠ cfg.num_experts {}",
+            t.moe.num_experts
+        )));
+    }
+    if k > e {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts: slots {k} > experts {e}"
+        )));
+    }
+    let src = open_qwen4_source_sharded(dir, full, slice.0, slice.1)?;
+    match spec.quant {
+        PagedQuant::Fp8 => build_fp8(face, &src, local, spec, slice).await,
+        PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => {
+            build_awq(face, &src, local, spec, slice).await
+        }
+    }
+}
+
+/// FP8 六段（e4m3 + 128×128 scale）。
+async fn build_fp8<D: DeviceClient>(
+    face: &mut D,
+    src: &impl WeightSource,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+    slice: (usize, usize),
+) -> Result<PagedRuntime, ModelError> {
+    let t = &local.text;
+    let layers = t.num_hidden_layers;
+    let h = t.hidden_size;
+    let i = t.moe.intermediate_size;
+    let (e, k) = (spec.experts, spec.slots);
+    if !h.is_multiple_of(F8_SCALE_BLOCK) || !i.is_multiple_of(F8_SCALE_BLOCK) {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts: hidden/inter 必须是 {F8_SCALE_BLOCK} 的整倍（得 {h}/{i}）"
+        )));
+    }
+
+    let (sr, sc) = scale_shape(i, h); // gate/up scale
+    let (dr, dc) = scale_shape(h, i); // down scale
+    let g_elems = e * i * h;
+    let d_elems = e * h * i;
+    let gs_elems = e * sr * sc;
+    let ds_elems = e * dr * dc;
+
+    let mut out = Vec::with_capacity(layers);
+    let mut host_total = 0usize;
+    let mut slot_total = 0usize;
+    // **装载分相计时**（2026-12-07）：bank 装载曾是 83 s 的黑盒（单卡）；
+    // 分相落日志 ⇒ 每次启动都能回答"时间去哪了"。四相互斥、累加即总账。
+    let (mut t_host, mut t_seed, mut t_probe, mut t_state) = (0f64, 0f64, 0f64, 0f64);
+
+    for l in 0..layers {
+        let tag = |what: &str| format!("paged.{what}.{l}");
+        // ── host store（6 段；直写检查点，不经设备）──
+        let (hg, g_addr) = host_segment(
+            face,
+            src,
+            &bank_key(l, "gate_proj", "weight"),
+            g_elems,
+            g_elems,
+            &tag("host.gate"),
+        )
+        .await?;
+        let (hu, u_addr) = host_segment(
+            face,
+            src,
+            &bank_key(l, "up_proj", "weight"),
+            g_elems,
+            g_elems,
+            &tag("host.up"),
+        )
+        .await?;
+        let (hd, d_addr) = host_segment(
+            face,
+            src,
+            &bank_key(l, "down_proj", "weight"),
+            d_elems,
+            d_elems,
+            &tag("host.down"),
+        )
+        .await?;
+        let (hgs, gs_addr) = host_segment(
+            face,
+            src,
+            &bank_key(l, "gate_proj", "weight_scale_inv"),
+            gs_elems,
+            gs_elems * 4,
+            &tag("host.gate_scale"),
+        )
+        .await?;
+        let (hus, us_addr) = host_segment(
+            face,
+            src,
+            &bank_key(l, "up_proj", "weight_scale_inv"),
+            gs_elems,
+            gs_elems * 4,
+            &tag("host.up_scale"),
+        )
+        .await?;
+        let (hds, ds_addr) = host_segment(
+            face,
+            src,
+            &bank_key(l, "down_proj", "weight_scale_inv"),
+            ds_elems,
+            ds_elems * 4,
+            &tag("host.down_scale"),
+        )
+        .await?;
+        host_total += g_elems * 3 + gs_elems * 2 * 4 + ds_elems * 4;
+
+        // ── 槽 bank（6 段；K 行）──
+        let kg = k * i * h;
+        let kd = k * h * i;
+        let kgs = k * sr * sc;
+        let kds = k * dr * dc;
+        let sg = device_segment(face, kg, &tag("slot.gate")).await?;
+        let su = device_segment(face, kg, &tag("slot.up")).await?;
+        let sd = device_segment(face, kd, &tag("slot.down")).await?;
+        let sgs = device_segment(face, kgs * 4, &tag("slot.gate_scale")).await?;
+        let sus = device_segment(face, kgs * 4, &tag("slot.up_scale")).await?;
+        let sds = device_segment(face, kds * 4, &tag("slot.down_scale")).await?;
+        slot_total += kg * 3 + kgs * 2 * 4 + kds * 4;
+
+        // ── seed：K 个槽（`profile` ⇒ 按热度；否则前 K 个 expert）──
+        let rank_l = spec.rank.as_ref().map(|r| r[l].as_slice());
+        // ⚠️ `slot_staging(.., part, k, ..)` 的 `part` 是**单 expert**字节数
+        // （函数内部再乘 k 拼 K 槽）。三个 scale 段此前传了 `kgs*4`/`kds*4`
+        // （已含 k）⇒ 暂存长度 = k²·scale，TP1 首次 boot 即 `htod 越界`
+        // （2026-12-07 修：块 k×16384，暂存 64×16384）。
+        let st = [
+            slot_staging(g_addr, i * h, k, rank_l),
+            slot_staging(u_addr, i * h, k, rank_l),
+            slot_staging(d_addr, h * i, k, rank_l),
+            slot_staging(gs_addr, sr * sc * 4, k, rank_l),
+            slot_staging(us_addr, sr * sc * 4, k, rank_l),
+            slot_staging(ds_addr, dr * dc * 4, k, rank_l),
+        ];
+        face.htod_batch(&[
+            (&sg, 0, &st[0]),
+            (&su, 0, &st[1]),
+            (&sd, 0, &st[2]),
+            (&sgs, 0, &st[3]),
+            (&sus, 0, &st[4]),
+            (&sds, 0, &st[5]),
+        ])
+        .await
+        .map_err(|e| ModelError::Msg(format!("Paged Experts: 层 {l} seed 失败: {e}")))?;
+
+        seed_and_probe(
+            face,
+            l,
+            &[
+                (&sg, &st[0], "gate"),
+                (&su, &st[1], "up"),
+                (&sd, &st[2], "down"),
+                (&sgs, &st[3], "gate_scale"),
+                (&sus, &st[4], "up_scale"),
+                (&sds, &st[5], "down_scale"),
+            ],
+        )
+        .await?;
+
+        let state = build_state(face, &tag, e, k, rank_l).await?;
+        out.push(PagedExpertLayer {
+            host: PagedHost::Fp8(PagedHostBank {
+                gate: TensorOps::of_block(hg.id, Dtype::F8E4M3, vec![e * i, h]),
+                up: TensorOps::of_block(hu.id, Dtype::F8E4M3, vec![e * i, h]),
+                down: TensorOps::of_block(hd.id, Dtype::F8E4M3, vec![e * h, i]),
+                gate_scale: TensorOps::of_block(hgs.id, Dtype::F32, vec![e * sr, sc]),
+                up_scale: TensorOps::of_block(hus.id, Dtype::F32, vec![e * sr, sc]),
+                down_scale: TensorOps::of_block(hds.id, Dtype::F32, vec![e * dr, dc]),
+            }),
+            slot: PagedSlot::Fp8(ExpertBankTensors {
+                gate: TensorOps::of_block(sg.id, Dtype::F8E4M3, vec![k * i, h]),
+                up: TensorOps::of_block(su.id, Dtype::F8E4M3, vec![k * i, h]),
+                down: TensorOps::of_block(sd.id, Dtype::F8E4M3, vec![k * h, i]),
+                gate_scale: TensorOps::of_block(sgs.id, Dtype::F32, vec![k * sr, sc]),
+                up_scale: TensorOps::of_block(sus.id, Dtype::F32, vec![k * sr, sc]),
+                down_scale: TensorOps::of_block(sds.id, Dtype::F32, vec![k * dr, dc]),
+            }),
+            state,
+            cpu_share: None,
+        });
+    }
+
+    owl_shared::log_info!(
+        "boot",
+        "Paged Experts(fp8): {} 层 × E{}→K{}（host {:.2} GiB / 槽 {:.2} GiB，rank {}/{}）",
+        layers,
+        e,
+        k,
+        host_total as f64 / (1u64 << 30) as f64,
+        slot_total as f64 / (1u64 << 30) as f64,
+        slice.0,
+        slice.1
+    );
+    Ok(PagedRuntime { spec, layers: out })
+}
+
+/// AWQ-INT4（g32）九段：nibble 权重 + BF16 scale + int4-packed U32 zp。
+async fn build_awq<D: DeviceClient>(
+    face: &mut D,
+    src: &impl WeightSource,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+    slice: (usize, usize),
+) -> Result<PagedRuntime, ModelError> {
+    let t = &local.text;
+    let layers = t.num_hidden_layers;
+    let h = t.hidden_size;
+    let i = t.moe.intermediate_size;
+    let (e, k) = (spec.experts, spec.slots);
+    if !h.is_multiple_of(64) || !i.is_multiple_of(64) {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts(awq): hidden/inter 必须是 64 的整倍（得 {h}/{i}）"
+        )));
+    }
+    if !i.is_multiple_of(8) || !h.is_multiple_of(8) {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts(awq): hidden/inter 必须是 8 的整倍（zp 沿 out 打包；得 {h}/{i}）"
+        )));
+    }
+
+    // 每 expert 的段字节数（`(投影, 段)` 行序 = copy 核的 blockIdx.y）。
+    let gw = i * h / 2;
+    let dw = h * i / 2;
+    let gs = i * (h / 32) * 2;
+    let ds = h * (i / 32) * 2;
+    let gz = (i / 8) * (h / 32) * 4;
+    let dz = (h / 8) * (i / 32) * 4;
+    let parts: [(&str, &str, Dtype, usize); 9] = [
+        ("gate_proj", "weight_packed", Dtype::U32, gw),
+        ("up_proj", "weight_packed", Dtype::U32, gw),
+        ("down_proj", "weight_packed", Dtype::U32, dw),
+        ("gate_proj", "weight_scale", Dtype::BF16, gs),
+        ("up_proj", "weight_scale", Dtype::BF16, gs),
+        ("down_proj", "weight_scale", Dtype::BF16, ds),
+        ("gate_proj", "weight_zero_point", Dtype::U32, gz),
+        ("up_proj", "weight_zero_point", Dtype::U32, gz),
+        ("down_proj", "weight_zero_point", Dtype::U32, dz),
+    ];
+
+    let mut out = Vec::with_capacity(layers);
+    let mut host_total = 0usize;
+    let mut slot_total = 0usize;
+    // **装载分相计时**（2026-12-07）：bank 装载曾是 83 s 的黑盒（单卡）；
+    // 分相落日志 ⇒ 每次启动都能回答"时间去哪了"。四相互斥、累加即总账。
+    let (mut t_host, mut t_seed, mut t_probe, mut t_state) = (0f64, 0f64, 0f64, 0f64);
+
+    for l in 0..layers {
+        let tag = |what: &str| format!("paged.awq.{what}.{l}");
+        let rank_l = spec.rank.as_ref().map(|r| r[l].as_slice());
+        // **K=E 且无热度重排** ⇒ host bank 只用于 seed，直种设备、免 pinned store。
+        let resident = k == e && rank_l.is_none() && !spec.cpu_share;
+        let mut host: Vec<(Bytes, u64)> = Vec::with_capacity(9);
+        if !resident {
+            let t0 = std::time::Instant::now();
+            for (proj, suffix, dtype, part) in parts {
+                let key = bank_key(l, proj, suffix);
+                let copy_elems = e * part / dtype.size_bytes();
+                host.push(host_segment(face, src, &key, copy_elems, e * part, &tag(proj)).await?);
+                host_total += e * part;
+            }
+            t_host += t0.elapsed().as_secs_f64();
+        }
+        let mut slot: Vec<Bytes> = Vec::with_capacity(9);
+        for (proj, _, _, part) in parts {
+            slot.push(device_segment(face, k * part, &tag(proj)).await?);
+            slot_total += k * part;
+        }
+        let t_seed0 = std::time::Instant::now();
+        if resident {
+            for (ix, (proj, suffix, dtype, part)) in parts.iter().enumerate() {
+                let key = bank_key(l, proj, suffix);
+                let part_elems = part / dtype.size_bytes();
+                seed_direct(face, src, &key, part_elems, *part, k, &slot[ix]).await?;
+            }
+        } else {
+            // seed：K 个槽的原始字节（nibble/scale/zp 都是纯字节搬运）；
+            // `profile` 在场时槽序 = 路由热度序（`[store.moe] profile`）。
+            let st: Vec<Vec<u8>> = host
+                .iter()
+                .zip(parts.iter())
+                .map(|((_, addr), (_, _, _, part))| slot_staging(*addr, *part, k, rank_l))
+                .collect();
+            let batch: Vec<(&Bytes, usize, &[u8])> = slot
+                .iter()
+                .zip(st.iter())
+                .map(|(s, bytes)| (s, 0, bytes.as_slice()))
+                .collect();
+            face.htod_batch(&batch).await.map_err(|e| {
+                ModelError::Msg(format!("Paged Experts(awq): 层 {l} seed 失败: {e}"))
+            })?;
+
+            let probes: Vec<(&Bytes, &[u8], &str)> = (0..slot.len())
+                .map(|ix| (&slot[ix], st[ix].as_slice(), parts[ix].0))
+                .collect();
+            let t_p0 = std::time::Instant::now();
+            seed_and_probe(face, l, &probes).await?;
+            t_probe += t_p0.elapsed().as_secs_f64();
+        }
+        t_seed += t_seed0.elapsed().as_secs_f64();
+
+        let t_st0 = std::time::Instant::now();
+        let state = build_state(face, &tag, e, k, rank_l).await?;
+        t_state += t_st0.elapsed().as_secs_f64();
+        let mk = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
+            TensorOps::of_block(slot[ix].id, dtype, vec![rows, cols])
+        };
+        let mk_host = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
+            TensorOps::of_block(host[ix].0.id, dtype, vec![rows, cols])
+        };
+        // K=E 档：host 字段只做形状占位（`all_resident()` 不读 host bank），
+        // 直接别名设备槽，避免再持有一份 17 GiB host 账。非 K=E 档仍用真实
+        // pinned host bank（copy/evict 路径需要）。
+        //
+        // CPU 腿（2026-12-08 P0）：只有非 resident 档才有独立 host bank；把
+        // 九段 host 地址一并交给 `AwqHostPtrs`，pool 的 worker 直接按 expert
+        // 切片，零额外拷贝。K=E 档目前没有 CPU 腿（后续 cpu_share 会强制
+        // resident=false 再走这里）。
+        let cpu = (!resident).then(|| AwqHostPtrs {
+            gate: HostRegion {
+                ptr: host[0].1 as usize,
+                bytes: e * gw,
+            },
+            up: HostRegion {
+                ptr: host[1].1 as usize,
+                bytes: e * gw,
+            },
+            down: HostRegion {
+                ptr: host[2].1 as usize,
+                bytes: e * dw,
+            },
+            gate_scale: HostRegion {
+                ptr: host[3].1 as usize,
+                bytes: e * gs,
+            },
+            up_scale: HostRegion {
+                ptr: host[4].1 as usize,
+                bytes: e * gs,
+            },
+            down_scale: HostRegion {
+                ptr: host[5].1 as usize,
+                bytes: e * ds,
+            },
+            gate_zp: HostRegion {
+                ptr: host[6].1 as usize,
+                bytes: e * gz,
+            },
+            up_zp: HostRegion {
+                ptr: host[7].1 as usize,
+                bytes: e * gz,
+            },
+            down_zp: HostRegion {
+                ptr: host[8].1 as usize,
+                bytes: e * dz,
+            },
+            experts: e,
+            hidden: h,
+            intermediate: i,
+        });
+        let host_bank = if resident {
+            AwqHostBank {
+                gate: mk(0, Dtype::U8, e * i, h / 2),
+                up: mk(1, Dtype::U8, e * i, h / 2),
+                down: mk(2, Dtype::U8, e * h, i / 2),
+                gate_scale: mk(3, Dtype::BF16, e * i, h / 32),
+                up_scale: mk(4, Dtype::BF16, e * i, h / 32),
+                down_scale: mk(5, Dtype::BF16, e * h, i / 32),
+                gate_zp: mk(6, Dtype::U32, e * (i / 8), h / 32),
+                up_zp: mk(7, Dtype::U32, e * (i / 8), h / 32),
+                down_zp: mk(8, Dtype::U32, e * (h / 8), i / 32),
+                cpu: None,
+            }
+        } else {
+            AwqHostBank {
+                gate: mk_host(0, Dtype::U8, e * i, h / 2),
+                up: mk_host(1, Dtype::U8, e * i, h / 2),
+                down: mk_host(2, Dtype::U8, e * h, i / 2),
+                gate_scale: mk_host(3, Dtype::BF16, e * i, h / 32),
+                up_scale: mk_host(4, Dtype::BF16, e * i, h / 32),
+                down_scale: mk_host(5, Dtype::BF16, e * h, i / 32),
+                gate_zp: mk_host(6, Dtype::U32, e * (i / 8), h / 32),
+                up_zp: mk_host(7, Dtype::U32, e * (i / 8), h / 32),
+                down_zp: mk_host(8, Dtype::U32, e * (h / 8), i / 32),
+                cpu,
+            }
+        };
+        out.push(PagedExpertLayer {
+            host: PagedHost::Awq(host_bank),
+            slot: PagedSlot::Awq(AwqBankTensors {
+                gate: mk(0, Dtype::U8, k * i, h / 2),
+                up: mk(1, Dtype::U8, k * i, h / 2),
+                down: mk(2, Dtype::U8, k * h, i / 2),
+                gate_scale: mk(3, Dtype::BF16, k * i, h / 32),
+                up_scale: mk(4, Dtype::BF16, k * i, h / 32),
+                down_scale: mk(5, Dtype::BF16, k * h, i / 32),
+                gate_zp: mk(6, Dtype::U32, k * (i / 8), h / 32),
+                up_zp: mk(7, Dtype::U32, k * (i / 8), h / 32),
+                down_zp: mk(8, Dtype::U32, k * (h / 8), i / 32),
+            }),
+            state,
+            cpu_share: None,
+        });
+    }
+
+    owl_shared::log_info!(
+        "load-bank",
+        "awq-g32 分相: host_alloc+copy {t_host:.2}s · seed {t_seed:.2}s（含 probe {t_probe:.2}s）\
+         · state {t_state:.2}s · 合计 {:.2}s",
+        t_host + t_seed + t_state
+    );
+    owl_shared::log_info!(
+        "boot",
+        "Paged Experts(awq-g32): {} 层 × E{}→K{}（host {:.2} GiB / 槽 {:.2} GiB，rank {}/{}）",
+        layers,
+        e,
+        k,
+        host_total as f64 / (1u64 << 30) as f64,
+        slot_total as f64 / (1u64 << 30) as f64,
+        slice.0,
+        slice.1
+    );
+    Ok(PagedRuntime { spec, layers: out })
+}

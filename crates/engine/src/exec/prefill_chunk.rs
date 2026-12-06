@@ -170,6 +170,11 @@ pub(crate) struct ChunkTables {
     pub gdn_slot: f32,
     /// `[0, t]`(attn/gdn 的 cu_seqlens)
     pub seq_cu: Vec<f32>,
+    /// 请求的**完整物理块链**（host；QSA metadata 的页表真源）。
+    ///
+    /// 与 `slots` 同源（`slots` 是它的逐 token 展开）；QSA 的 compressed
+    /// 平面和主池共用同一张表，因此这里必须给**全链**（含 prefix 页）。
+    pub bt: Vec<u32>,
     pub fi: Option<FiTables>,
     /// **建 FI 表时用的 `ctx_total`**(= `base_for_len + t`;单源)。
     ///
@@ -294,6 +299,7 @@ impl ChunkTables {
             lens,
             gdn_slot: gdn_slot_v as f32,
             seq_cu: vec![0.0, t as f32],
+            bt: bt_chain.to_vec(),
             fi,
         })
     }
@@ -336,6 +342,9 @@ pub(crate) struct ChunkHost<'a> {
     pub(crate) sid: u64,
     /// 本会话块链(logical → 物理页)
     pub(crate) bt_chain: &'a [u32],
+    /// 本 turn 的完整 prompt token（PLE 的 n-gram 跨块上下文取自它；
+    /// `base >= ctx_len` 时取 `[base-ctx_len, base)`，序列起点用 EOS 填充）
+    pub(crate) prompt_ids: &'a [u32],
     /// 本 turn 的逐 token 绝对位置(prompt 坐标;leave-gap 含洞)
     pub(crate) positions: &'a [[i32; 3]],
     pub(crate) gdn_slot: usize,
@@ -429,6 +438,16 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let mut t_ext = std::time::Duration::ZERO;
         let d = self.pool.geom.dims;
         let t = ids.len();
+        // **L4 NaN 尾巴探针入口**（2026-12-06）：先证明本函数真的被调用 ——
+        // ⚠️ 探针一律 `eprintln!`：`log_*!` 在未开 `owl-shared/log` feature 的
+        // 测试构建里是**编译期剔除**的（上一次 `[pf-ple]` 三次跑一次没打，就是这个）。
+        if crate::exec::nanprobe::Mode::get().on() {
+            eprintln!(
+                "[nanprobe] enq base={base} t={t} last={is_last} ple={} slot={}",
+                if self.ple.is_some() { "Some" } else { "None" },
+                host.gdn_slot
+            );
+        }
         // 2026-11-16:**此前的 INT8 末块前全设备栅栏已删除**。真根因不是
         // “末块需要 sync”，而是 `write_gdn_tables` 把每 chunk 覆写的持久
         // GDN 表写在 **H2D 流**上，前一 chunk 仍在 COMPUTE 上跑的 GDN 核会
@@ -605,6 +624,130 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             }
         }
         ctx.seq_cu = Some(&seq_cu);
+        // ── PLE（Qwen4）：本 chunk 的 n-gram 查表 ──
+        // 行号只看 token 本身 + 前 `context_len` 个 token（跨块/跨 turn 的
+        // 边界用 EOS 填充，与 vLLM 的 `context` 初始化同义）。
+        // `emb` 是**设备块**（查表核直读 pinned host 表）；`state` 是 StatePool
+        // 的 conv 状态叶，`slots` 与 GDN 同源（同一个序列槽号）。
+        let (ple_emb, ple_state, ple_slots) = match self.ple.as_ref() {
+            None => (None, None, None),
+            Some(rt) => {
+                let need = rt.context_len();
+                if host.prompt_ids.len() < base {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "PLE: 本 chunk base={base} 超 prompt 长度 {}（上下文表缺）",
+                            host.prompt_ids.len()
+                        ),
+                    });
+                }
+                let mut context: Vec<u32> = Vec::with_capacity(need);
+                if base >= need {
+                    context.extend_from_slice(&host.prompt_ids[base - need..base]);
+                } else {
+                    let eos = rt.cfg().eos_token_id;
+                    context.extend(std::iter::repeat_n(eos, need - base));
+                    context.extend_from_slice(&host.prompt_ids[..base]);
+                }
+                let emb = {
+                    let face = self.graphs.session.face_mut();
+                    rt.emb(face, ids, &context).await?
+                };
+                let state = self
+                    .pool
+                    .ple_states()
+                    .and_then(|v| v.into_iter().next())
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "PLE: 池未附加 conv 状态（qwen4_ple 与 enable_ple 不同源？）".into(),
+                    })?;
+                let slots = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[gdn_slot_v as f32]));
+                (Some(emb), Some(state), Some(slots))
+            }
+        };
+        let ple_run = match (ple_emb, ple_state, ple_slots) {
+            (Some(emb), Some(state), Some(slots)) => {
+                Some(owl_models::layers::qwen4_ple::PleRun { emb, state, slots })
+            }
+            _ => None,
+        };
+        if let Some(run) = ple_run.as_ref() {
+            ctx.ple = Some(run);
+        }
+        // ── **chunk 起点账**（`OWL_QWEN4_NANPROBE`；细节见 `exec::nanprobe`）──
+        // 一律在**本 chunk 发射之前**读：不改变计算序，只多一次 D2H。
+        if crate::exec::nanprobe::Mode::get().on() && base == 0 {
+            use crate::exec::nanprobe::{self, Mode};
+            let mode = Mode::get();
+            let mut parts: Vec<(String, owl_iface::contract::Bytes, Dtype)> = Vec::new();
+            if mode == Mode::Ple {
+                if let Some(run) = ple_run.as_ref() {
+                    for (name, t, dt) in [("ple.state", &run.state, Dtype::F32)] {
+                        if let Some(b) = nanprobe::block_of(t, dt) {
+                            parts.push((name.to_string(), b, dt));
+                        }
+                    }
+                }
+                for (gi, g) in self.pool.gdn_caches().iter().enumerate().take(2) {
+                    for (name, leaf) in [
+                        ("convq", &g.conv_q),
+                        ("convk", &g.conv_k),
+                        ("convv", &g.conv_v),
+                        ("rec", &g.rec),
+                    ] {
+                        if let Some(b) = nanprobe::block_of(leaf, Dtype::F32) {
+                            parts.push((format!("gdn{gi}.{name}"), b, Dtype::F32));
+                        }
+                    }
+                }
+            }
+            if let Some(run) = ple_run.as_ref() {
+                for (name, t, dt) in [("emb", &run.emb, Dtype::F16), ("state", &run.state, Dtype::F32)] {
+                    if let Some(b) = nanprobe::block_of(t, dt) {
+                        parts.push((name.to_string(), b, dt));
+                    }
+                }
+            }
+            let tag = format!("base={base} t={t} last={is_last} slot={gdn_slot_v}");
+            {
+                let face = self.graphs.session.face_mut();
+                let line = nanprobe::readback_line(face, &tag, &parts).await?;
+                eprintln!("{line}");
+            }
+        }
+        // ── QSA（Qwen4）：本 chunk 的 paged metadata ──
+        // history 全走分页 cache ⇒ 每 chunk 一张小表（与 GDN 表同律：host 算好、
+        // 一次打包上传，零 D2H）。
+        // 子集/驱逐视图与 QSA 语义冲突：selection 指向**全序列**逻辑位，而子集
+        // 页链换了物理映射 ⇒ 响亮拒（不赌"恰好没丢弃被选中的块"）。
+        let qsa_step = match (self.pool.qsa_page_cfg(), self.pool.qsa_gmax()) {
+            (Some(qcfg), Some(gmax)) => {
+                if past_view.is_some() {
+                    return Err(ModelError::EngineInvariant {
+                        what: "QSA 与子集/驱逐视图不兼容（selection 指向全序列逻辑位）".into(),
+                    });
+                }
+                Some(crate::exec::qsa::QsaStep::build(
+                    qcfg,
+                    &[base + t],
+                    &[0, t],
+                    &[tb.bt.as_slice()],
+                    gmax,
+                )?)
+            }
+            _ => None,
+        };
+        let qsa_kvs = if qsa_step.is_some() {
+            self.pool.qsa_layer_caches()
+        } else {
+            None
+        };
+        if let Some(kv) = qsa_kvs.as_deref() {
+            ctx.qsa_kvs = Some(kv);
+        }
+        let qsa_tables = qsa_step.as_ref().map(|q| q.tables());
+        if let Some(qt) = qsa_tables.as_ref() {
+            ctx.qsa_tables = Some(qt);
+        }
         // ── GDN 序列表(cu|coff|idx;P-6b 2026-10-15)──
         //
         // 三张 FLA 表按**本 chunk 真行数 t** 铸,写进持久槽(地址恒定 ⇒ 图可烘);
@@ -658,8 +801,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 vlm_idx = TensorOps::from_host(Dtype::F32, vec![n], &bytes);
             }
-            ctx = ctx.with_vlm_rope(&vlm_cos, &vlm_sin);
-            // cos/sin 是本 chunk 的行表 ⇒ rope 的行号也必须是本 chunk 局部号
+            ctx = ctx.with_vlm_rope(vlm_cos, vlm_sin);
+            // cos/sin = 整轮行表 ⇒ rope 的行号是**绝对 token 行号**（base+t）
             ctx.pos = Some(&vlm_pos);
             if has_image {
                 let (_, _, merged) = v.merged.as_ref().ok_or_else(|| {
@@ -680,6 +823,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let _face = self.graphs.session.face_mut();
         // P1.1:同桶图路(stride = 本 rank logits 宽;token 在收割半重算)
         let vocab = self.boot.model.logits_vocab();
+        // L4：首现层定位的 tap 层号（None = 关；只开诊断门时挂到生产根上）
+        //   `OWL_QWEN4_NANPROBE=1`    → 只读回**已物化**的生产 hidden（零额外核）
+        //   `OWL_QWEN4_NANPROBE=taps` → 再把层间 tap 挂进同一次 eval（多核，可能掩病）
+        let probe_mode = crate::exec::nanprobe::Mode::get();
+        // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后（层号 ≤ 15 才够槽）。
+        let probe_tap_ids: Option<[usize; 6]> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
+            .then_some([1, 101, 2, 102, 3, 103]);
         if is_last {
             // E3:末行设备 argmax(4B 回读,免 [T,V] 大 dtoh)。
             // E5-M5:树一 = hidden_full 根([T, hidden] 存活 → prefill
@@ -688,8 +838,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // DFlash2:同树多根(hidden + 5 taps;CSE 共享前向零额外计算)。
             // 树根 = concat(hidden, taps)(单根 scoped eval 竞技场回收照旧;
             // 块内切片消费 —— SliceView 作根丢偏移,故不走多根 plain eval)
-            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {
-                let (h, tp) =
+            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {                let (h, tp) =
                     self.boot
                         .model
                         .tapped_hidden(&ci.ids_t, &ctx, &self.spec_rt.dflash_tap_ids);
@@ -710,6 +859,19 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .arg_usize(dd)
                     .with_shape(d.dtype, vec![n * t, dd]);
                 (root, Some(tp))
+            } else if let Some(tid) = probe_tap_ids.as_ref() {
+                // **首现层定位**（2026-12-06 L4；`OWL_QWEN4_NANPROBE`）：
+                // 与生产路**同一次 eval**（concat 单根，和 DFlash2 同构）——
+                // 另起一遍前向会把设备排队全打散（实测 3/3 治好 = 赫森堡），
+                // 必须共用这一遍。tap 顺序 = [final(末层 mixed), l{tap_ids}...]。
+                let (h, tp) = self.boot.model.last_hidden_taps(&ci.ids_t, &ctx, tid);
+                let root = {
+                    let mut all: Vec<&TensorOps> = Vec::with_capacity(tp.len() + 1);
+                    all.push(&h);
+                    all.extend(tp.iter());
+                    owl_models::layers::concat_rows(&all, t, d.hidden)
+                };
+                (root, None)
             } else {
                 (self.boot.model.last_hidden(&ci.ids_t, &ctx), None)
             };
@@ -818,7 +980,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             let blks = {
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
-                let logits = self.boot.model.embed.lm_head_matmul(&hb_view, &env.gguf);
+                let logits = self.boot.model.embed().lm_head_matmul(&hb_view, &env.gguf);
                 // 崩坏排查:末行 logits top-2(id+值)——近局翻转判别
                 if host.probes.dflash_probe {
                     let bs_seq = host.boot_seq;
@@ -918,6 +1080,38 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // **`[probes] logit_dump`**:首 token 的 top-K(**带 id**)。
             // 必须在归块之前 —— prefill 末块走 eager 路，图槽只在捕获态
             // 被发布(上方),而 piece 版探针不够对拍(见 perf/logit_dump.rs 头注)。
+            // L4：readback（生产 logits/token **已物化之后**，只多一次 D2H）
+            if probe_mode.on() {
+                let seg = t * d.hidden;
+                let segs: Vec<(String, usize, usize)> = crate::exec::nanprobe::tap_names(
+                    probe_tap_ids.as_ref(),
+                )
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| (n, i * seg, seg))
+                .collect();
+                let esz = d.dtype.size_bytes();
+                let mut buf = vec![0u8; hfb.len.min(segs.len() * seg) * esz];
+                {
+                    let face = self.graphs.session.face_mut();
+                    face.dtoh(&hfb, &mut buf).await?;
+                }
+                eprintln!(
+                    "{}",
+                    crate::exec::nanprobe::line_from_slices("readback", &buf, d.dtype, &segs)
+                );
+                // PLE conv 状态**本 chunk 之后**的值：区分"NaN 来自 conv 支路"
+                // 还是"gate 支路"（conv 会把递推状态写脏，后置读不扰计算）。
+                let mut post: Vec<(String, owl_iface::contract::Bytes, Dtype)> = Vec::new();
+                if let Some(st) = self.pool.ple_states().and_then(|v| v.into_iter().next()) {
+                    if let Some(b) = crate::exec::nanprobe::block_of(&st, Dtype::F32) {
+                        post.push(("state".to_string(), b, Dtype::F32));
+                    }
+                }
+                let face = self.graphs.session.face_mut();
+                let line = crate::exec::nanprobe::readback_line(face, "ple-after", &post).await?;
+                eprintln!("{line}");
+            }
             if !self.logit_dump.off() {
                 let lb = &blks[0];
                 let esz = lb.dtype.size_bytes();
@@ -925,7 +1119,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let mut lbuf = vec![0u8; n * esz];
                 let face = self.graphs.session.face_mut();
                 face.dtoh(lb, &mut lbuf).await?;
-                let top = match esz {
+                let (top, scan) = match esz {
                     2 => crate::perf::logit_dump::LogitDump::topk_f16(&lbuf),
                     4 => {
                         let v: Vec<f32> = lbuf
@@ -940,6 +1134,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         )))
                     }
                 };
+                if scan.nonfinite() > 0 {
+                    owl_shared::log_warn!(
+                        "logit-dump",
+                        "prefill 末行 logits 非有限 {} / {}（nan={} +inf={} -inf={}）—— \
+                         候选被全部剔除 ⇒ top 只剩有限项（曾把 k=0 静默掉）",
+                        scan.nonfinite(),
+                        scan.n,
+                        scan.nan,
+                        scan.pinf,
+                        scan.ninf
+                    );
+                }
                 // turn = -1:本层无 turn 上下文,用 phase+pos 定位(每轮一行)
                 self.logit_dump.record(
                     "prefill",
@@ -948,6 +1154,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     0,
                     (base + t - 1) as i64,
                     &top,
+                    scan,
                 )?;
             }
             let mut seed_keep: Option<owl_iface::contract::Bytes> = None;
@@ -1212,8 +1419,6 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// 行统计:(FNV, RMS, max|v|)。只接受 hidden 面实际会出现的三种 dtype;
-/// 其他类型响亮 panic **仅限诊断路**(未知 dtype 不能静默算错)。
 fn row_stats(raw: &[u8], dt: Dtype) -> (u64, f32, f32) {
     let mut sum = 0f64;
     let mut mx = 0f32;

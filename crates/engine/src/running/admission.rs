@@ -65,6 +65,11 @@ impl<D: DeviceClient> Engine<D> {
             // 模型健康度鉴别(模板态病 vs 权重病)的 A/B 臂
             // §三十二:含 im_start = 上层已渲染完整 chat 模板(OpenAI 多轮
             // 面),跳过单轮 chat_wrap(整段历史塞单 user 消息 = 多轮崩根因)
+            // **协议档**（Qwen4）：单轮原始 prompt 走分段编码（脚手架段识别
+            // 控制符、数据段绝不）；已渲染模板/裸续写仍走旧面。
+            let protocol_ready = self.boot.tok.protocol().is_some()
+                && !self.boot.cfg.knobs.raw_completion
+                && !self.boot.tok.is_chat_rendered(&prompt);
             let wrapped =
                 if self.boot.cfg.knobs.raw_completion || self.boot.tok.is_chat_rendered(&prompt) {
                     prompt.clone()
@@ -87,10 +92,33 @@ impl<D: DeviceClient> Engine<D> {
             }
             // **73k prompt 前缀复用**（2026-11-26）：GUI agent 每轮重发全量
             // 历史，公共前缀通常 >69k；只 encode 新增后缀。debug 档全量对拍。
-            self.boot
-                .tok
-                .try_encode_prefix_cached(&wrapped, self.boot.probes.debug)
-                .map_err(|e| SubmitError::Engine(ModelError::Msg(format!("tokenize: {e}"))))?
+            if protocol_ready {
+                // FIXME(2026-12-06, L4 诊断):思考档应从配置来（`[model]
+                // reasoning_effort`），不是 env；先临时读 env 做 A/B（off =
+                // 直接作答，用来把"模型坏"与"在思考"分开）。
+                let effort = std::env::var("OWL_QWEN4_REASONING").ok();
+                let effort = effort
+                    .as_deref()
+                    .and_then(owl_models::protocol::ReasoningEffort::from_str)
+                    .unwrap_or(owl_models::protocol::ReasoningEffort::High);
+                self.boot.tok.try_encode_chat(
+                    &prompt,
+                    &owl_models::protocol::ChatOpts {
+                        add_generation_prompt: true,
+                        reasoning_effort: effort,
+                    },
+                )
+                    .map_err(|e| {
+                        SubmitError::Engine(ModelError::Msg(format!("tokenize(协议): {e}")))
+                    })?
+            } else {
+                self.boot
+                    .tok
+                    .try_encode_prefix_cached(&wrapped, self.boot.probes.debug)
+                    .map_err(|e| {
+                        SubmitError::Engine(ModelError::Msg(format!("tokenize: {e}")))
+                    })?
+            }
         };
         // **会话身份 = 内容身份**（原始算法 §32；2026-11-16）：
         // - 显式 `session` 键 = **粘性提示**（保留兼容；客户端声明它是哪条对话）；

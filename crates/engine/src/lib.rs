@@ -45,6 +45,7 @@ mod kernels; // 算子族装配参数下发(设备能力 ≠ 族装配)
 mod mem; // 内存/存储三层:StatePool / Store 钩子 / 磁盘执行面
 mod parallel; // 并行域:TP2 双 rank 装配
 mod perf; // 诊断/取证:dump 路径唯一构造点
+mod ple_table_loader; // PLE 20GB host 表专用装载器(锚点账)
 mod sched; // 调度域(S0 决策半):词汇 / 政策 / 选择层 / 保洁账
 mod serve; // 请求面:Session → Turn → Step + 消息边界
 mod spec; // 投机解码运行域(轮内执行在 exec/)
@@ -62,9 +63,13 @@ pub mod tests;
 /// GGUF 档 e2e 门(纯测试模块;非测试构建不编译)
 #[cfg(test)]
 pub mod tests_gguf;
+/// Qwen4 TP2 真机门(纯测试模块;非测试构建不编译)
+#[cfg(test)]
+pub mod tests_qwen4;
 
 // ── 按原可见性把域内模块挂回根(旧路径兼容)──────────────────────────
 pub use graph::graph_plan;
+pub use mem::ple_host::PleHostTable;
 pub use serve::{session, turn};
 
 pub(crate) use graph::graph_fleet;
@@ -108,7 +113,7 @@ pub const DRAFT_WEIGHT_PREFIXES: &[&str] = &[
 /// **GPU 设备面类型糖**(内核后端 + 事件账钩子):`Engine`/`TpEngine` 的
 /// 公共签名用它 —— 上层不必手写嵌套泛型(2026-10-19 步 3)。
 pub type GpuFace = DeviceHandle<owl_cuda::GpuClient>;
-pub use loader::{LoadedModel, ModelLoader};
+pub use loader::{LoadedModel, ModelLoader, PagedCpuCfg};
 
 /// lm_head 量化方案映射(**唯一点**:配置枚举 → owl_models QuantPlan;
 /// app 层不直接触碰 owl_models,新方案 = 加枚举值 + 此处加臂 +
@@ -121,6 +126,16 @@ pub fn head_plan_of(hq: owl_shared::config::HeadQuant) -> owl_models::module::Qu
         owl_shared::config::HeadQuant::RtnInt8Row => QuantPlan::I8W,
     }
 }
+/// 稠密主干量化映射（Qwen4；`F16` = 不变，`I8` = per-row int8，
+/// `W4a16` = 装载期 RTN g32-sym 四件套）。
+pub fn dense_plan_of(dq: owl_shared::config::DenseQuant) -> owl_models::module::QuantPlan {
+    use owl_models::module::QuantPlan;
+    match dq {
+        owl_shared::config::DenseQuant::F16 => QuantPlan::F16,
+        owl_shared::config::DenseQuant::W4a16 => QuantPlan::W4A16Awq,
+    }
+}
+
 /// embedding 表量化映射(P8;`None` = 检查点原表计划,`Some(I8W)` = int8)。
 pub fn embed_plan_of(eq: owl_shared::config::EmbedQuant) -> Option<owl_models::module::QuantPlan> {
     match eq {
@@ -158,6 +173,11 @@ pub enum LoadArm {
     Gguf(owl_models::formats::gguf::GgmlTy),
     /// **f16/bf16 基线**(无量化;0.8B 开发档与附属件,非生产档)
     F16Base,
+    /// **Qwen4 官方 FP8**（独立 Qwen4Model；不是 Qwen35 基线）
+    Qwen4Fp8,
+    /// **Qwen4 AWQ-INT4（g32）**：dense 主干仍是 BF16；routed experts 是
+    /// pack-quantized nibble + BF16 scale + int4 zp。只走 Paged 档。
+    Qwen4Awq,
 }
 
 /// **装载意图**(2026-11-04 clean-code):所有格式共用的旋钮捆。
@@ -217,6 +237,8 @@ impl LoadArm {
             LoadArm::NvFp4 => P::NvFp4,
             LoadArm::Gguf(ty) => P::Gguf(ty),
             LoadArm::F16Base => P::F16,
+            LoadArm::Qwen4Fp8 => P::F16,
+            LoadArm::Qwen4Awq => P::F16,
         }
     }
 
@@ -228,6 +250,8 @@ impl LoadArm {
             LoadArm::NvFp4 => "nvfp4",
             LoadArm::Gguf(_) => "gguf",
             LoadArm::F16Base => "f16/bf16",
+            LoadArm::Qwen4Fp8 => "qwen4-fp8",
+            LoadArm::Qwen4Awq => "qwen4-awq-g32",
         }
     }
 
@@ -235,9 +259,12 @@ impl LoadArm {
     pub fn decl_source(self) -> owl_models::formats::decl::DeclSource {
         match self {
             LoadArm::Gguf(_) => owl_models::formats::decl::DeclSource::Gguf,
-            LoadArm::AwqInt4 | LoadArm::AwqA8 | LoadArm::NvFp4 | LoadArm::F16Base => {
-                owl_models::formats::decl::DeclSource::Hf
-            }
+            LoadArm::AwqInt4
+            | LoadArm::AwqA8
+            | LoadArm::NvFp4
+            | LoadArm::F16Base
+            | LoadArm::Qwen4Fp8
+            | LoadArm::Qwen4Awq => owl_models::formats::decl::DeclSource::Hf,
         }
     }
 }
@@ -272,6 +299,10 @@ pub fn load_arm_of(
         (F::Awq, Q::W4a8) => Ok(LoadArm::AwqA8),
         (F::Safetensors, Q::Nvfp4) => Ok(LoadArm::NvFp4),
         (F::Safetensors, Q::W4a16) => Ok(LoadArm::F16Base),
+        (F::Qwen4, Q::Fp8) => Ok(LoadArm::Qwen4Fp8),
+        // `w4a16` = 同一 AWQ bank 的**只反量化**臂（`PagedQuant::AwqG32`；boot.rs
+        // 已有映射）。它是 W4A8 的对照档 —— 基线测量必须能起（2026-12-07）。
+        (F::Qwen4, Q::W4a8 | Q::W4a16) => Ok(LoadArm::Qwen4Awq),
         (F::Gguf, Q::Q4k) => Ok(LoadArm::Gguf(owl_models::formats::gguf::GgmlTy::Q4K)),
         (F::Gguf, Q::Iq4) => Ok(LoadArm::Gguf(owl_models::formats::gguf::GgmlTy::Iq4Nl)),
         (F::Gguf, Q::Iq3) => Ok(LoadArm::Gguf(owl_models::formats::gguf::GgmlTy::Iq3Xxs)),
@@ -320,6 +351,9 @@ pub fn quant_plan_of(
         (F::Safetensors, Q::Nvfp4) => owl_models::module::QuantPlan::NvFp4,
         // 普通 safetensors 的 W4A8 尚无独立 plan(AWQ 布局是其唯一实现)
         (F::Safetensors, Q::W4a8) => owl_models::module::QuantPlan::W4A8Awq,
+        // Qwen4 的 expert bank 固定 F8，非量化件 F16；这里只给一个合法占位。
+        (F::Qwen4, _) => owl_models::module::QuantPlan::F16,
+        (_, Q::Fp8) => owl_models::module::QuantPlan::F16,
         // 未实现/错配(validate 已拒):保持 f16 直读,不 panic
         (_, Q::Nvfp4) => owl_models::module::QuantPlan::NvFp4,
         (_, Q::Q4k | Q::Iq4 | Q::Iq3) => owl_models::module::QuantPlan::F16,

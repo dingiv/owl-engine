@@ -36,13 +36,14 @@ use owl_cuda::{DeviceSelector, GpuClient};
 use owl_iface::contract::{DeviceClient, ModelError, VramSnapshot};
 use owl_iface::handle::{AssetClass, DeviceHandle, Owner};
 use owl_models::layers::rope::Rope;
-use owl_models::model::{Model, ModelSpec};
+use owl_models::model::ModelSpec;
 
 use crate::graph_fleet::{FleetBoot, GraphFleet};
 use crate::loader::{LoadedModel, ModelLoader, RankModel};
 use crate::running::Engine;
 use crate::spec_runtime::{SpecBootInput, SpecMode, SpecRuntime};
 use crate::state::{ModelDims, StatePool};
+use owl_models::model::CausalModel;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -99,11 +100,16 @@ pub struct EngineKnobs {
     /// **视觉塔**(`[vision] enabled`):装载 `model.visual.*` + 允许 VLM 请求。
     /// 缺省 false = 纯文本路径逐字节不变(27B 视觉档显式开)。
     pub vision: bool,
+    /// **视觉塔按 grid 捕获 CUDA 图**（`[vision] graph`；缺省 true）。
+    /// 只对复制档塔 + 小网格（≤1024 patch）生效；失败自动回落 eager。
+    pub vision_graph: bool,
     /// **GGUF 视觉塔单文件**(`[vision] path`;None = 同目录唯一候选)。
     /// 仅 GGUF 档 + `vision = true` 消费。
     pub mmproj: Option<std::path::PathBuf>,
     /// lm_head 量化方案(`[model].head_quant`;boot 投影到 tag filter)
     pub head_quant: owl_shared::config::HeadQuant,
+    /// 稠密主干量化（由 `[model] quant` 派生；boot 投影到 tag filter）
+    pub dense_quant: owl_shared::config::DenseQuant,
     /// tag 过滤通配符(`[dispatch] tag_wildcard`;诊断 `*`)
     pub tag_wildcard: bool,
     /// 步级探针(诊断面;Default = 全关)
@@ -383,8 +389,10 @@ impl Default for EngineKnobs {
             load: owl_shared::config::LoadCfg::default(),
             rope: owl_shared::config::RopeCfg::default(),
             vision: false,
+            vision_graph: true,
             mmproj: None,
             head_quant: owl_shared::config::HeadQuant::Off,
+            dense_quant: owl_shared::config::DenseQuant::F16,
             tag_wildcard: false,
             probes: crate::running::StepProbes::default(),
             pool_tokens: None,
@@ -687,12 +695,14 @@ impl EngineKnobs {
             load: cfg.load.clone(),
             rope: cfg.model.rope.clone(),
             vision: cfg.vision.enabled,
+            vision_graph: cfg.vision.graph,
             mmproj: cfg
                 .vision
                 .path
                 .clone()
                 .filter(|p| !p.as_os_str().is_empty()),
             head_quant: cfg.model.head_quant,
+            dense_quant: owl_shared::config::dense_quant_of(cfg.model.quant, cfg.model.format),
             tag_wildcard: cfg.kernel.tag_wildcard,
             probes: crate::running::StepProbes::from_config(cfg),
             // ── **配置是唯一来源**(2026-10-19 统一)──
@@ -1369,7 +1379,17 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
         let live_before_pool = face.vram_snapshot().live;
         let weights_bytes = live_before_pool.saturating_sub(boot.live_at_new);
         // 设备侧装配(单卡:tp = None;双 rank 走 `TpEngine` 的同一 `boot_rank`)
-        let dev = boot_rank(face, &mut cfg, rm, None, live_before_pool, None, t_run).await?;
+        let dev = boot_rank(
+            face,
+            &mut cfg,
+            rm,
+            None,
+            live_before_pool,
+            None,
+            None,
+            t_run,
+        )
+        .await?;
         let mut engine = into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes)?;
         // **staging 预热放在就绪之前**(2026-10-27):把首次大下沉的
         // `cudaHostAlloc(≈600 ms)` 从 TTFT 关键路径搬到 boot。只在部分驻留档
@@ -2061,10 +2081,34 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) pending_dflash_tokens: usize,
     /// **草稿 ring 连续覆盖区间**（turn 域；prefill/encode 热路径逐写推进）。
     pub(crate) draft_cover: crate::draft_ring::DraftCover,
+    /// **PLE 运行时**（Qwen4：cfg + 行布局 + pinned host 表；`None` = 无 PLE）
+    pub(crate) ple: Option<crate::exec::ple::PleRuntime>,
+    /// **视觉塔的按 grid CUDA 图**（`[vision] graph`；2026-12-07）：
+    /// 小网格首图捕获，后续同 grid 只 htod 像素 + 回放。
+    pub(crate) tower_graphs: VlmTowerGraphs,
     /// **逐步 logits top-K 落盘**（`[probes] logit_dump`；空 = 关）。
     /// 放 rank 设各而不是 `StepProbes`：后者是 `Copy` 纯开关盒，String 路径
     /// 一进去就破 `Copy`（同 `spec_rt.q_dump` 先例）。
     pub(crate) logit_dump: crate::perf::logit_dump::LogitDump,
+}
+
+/// 视觉塔的 CUDA 图档：键 = `(t,h,w)`。
+///
+/// `None` = 该网格**判过不可捕获**（尺寸超限 / 捕获失败）—— 不再重试，
+/// 走 eager。值 = 已捕获图 + 稳定的像素叶与输出块（都在图的 slab 里）。
+#[derive(Default)]
+pub(crate) struct VlmTowerGraphs {
+    pub(crate) map: std::collections::HashMap<(usize, usize, usize), Option<VlmTowerGraph>>,
+}
+
+/// 一张已捕获的塔图（叶/输出块地址在图的 slab 内，回放期恒定）。
+pub(crate) struct VlmTowerGraph {
+    pub(crate) graph: owl_iface::contract::GraphId,
+    /// 像素叶（每图 htod 原位填；`[rows, patch_flat]` F16）
+    pub(crate) px: owl_iface::contract::Bytes,
+    /// 塔输出 `merged [rows/4, out_hidden]`（图的根块）
+    pub(crate) out: owl_iface::contract::Bytes,
+    pub(crate) rows: usize,
 }
 
 /// 一条待编码的 DFlash2 tap 根块（只存根 + 重建视图所需的标量）。
@@ -2085,7 +2129,7 @@ pub(crate) struct PendingDflash {
 /// 因此字段可直接读,不需要 setter —— 只读性由类型 + 构造点保证。
 pub(crate) struct RankBoot {
     /// 模型声明树
-    pub(crate) model: Arc<Model>,
+    pub(crate) model: Arc<dyn CausalModel>,
     /// rope 表(Replicate;每 rank 一份设备表)
     pub(crate) rope: Rope,
     /// **分片 spec**(形状单源;池与层同源)
@@ -2407,7 +2451,7 @@ fn boot_pool_floor(
 fn boot_post_check<D: DeviceClient>(
     spec: &crate::spec_runtime::SpecRuntime,
     graphs: &GraphFleet<D>,
-    model: &Model,
+    model: &dyn CausalModel,
 ) -> Result<()> {
     // ── DFlash2 spec × 无 verify 图 = **boot 拒启**(2026-10-14 修)──
     // DFlash2 的 verify 路径**硬依赖 verify 图**(taps 取自图的输出槽,
@@ -2689,6 +2733,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             owl_shared::config::HeadQuant::RtnInt8Row
         ),
         head_int4: cfg.knobs.head_quant == owl_shared::config::HeadQuant::RtnInt4G32,
+        dense_w4: cfg.knobs.dense_quant == owl_shared::config::DenseQuant::W4a16,
         main_kv: Some(owl_models::kernel_env::KvCaps::from_env(&env)),
         draft_kv: (spec.depth > 0)
             .then(|| owl_models::kernel_env::KvCaps::from_env(&spec.draft_env)),
@@ -3067,6 +3112,41 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
 /// 共享槽号）。两 rank 在 `boot_rank` 的**池前结算之后**交换各自的
 /// `free`，取 min 作为池预算；对端在交换前失败 = 通道关闭 ⇒ 本 rank
 /// 响亮返回（不静默用单边 free）。
+/// **PLE 大表的跨 rank 段协调**（2026-12-05）：rank0 分配 pinned host 段后
+/// 把 host 地址发给 rank1，rank1 只 `host_attach`（同进程 UVA）。
+///
+/// 与 [`TpPoolShare`] 同款 watch 通道；区别是这里传的是**地址**而不是显存数。
+pub(crate) struct PleShare {
+    tx: tokio::sync::watch::Sender<Option<u64>>,
+    rx: tokio::sync::watch::Receiver<Option<u64>>,
+}
+
+impl PleShare {
+    pub(crate) fn pair() -> (Self, Self) {
+        let (tx0, rx0) = tokio::sync::watch::channel(None::<u64>);
+        let (tx1, rx1) = tokio::sync::watch::channel(None::<u64>);
+        (Self { tx: tx0, rx: rx1 }, Self { tx: tx1, rx: rx0 })
+    }
+
+    pub(crate) fn publish(&self, host: u64) -> Result<()> {
+        self.tx
+            .send(Some(host))
+            .map_err(|_| ModelError::Msg("PLE 段协调:对端已退出".into()))
+    }
+
+    pub(crate) async fn wait(&mut self) -> Result<u64> {
+        loop {
+            if let Some(v) = *self.rx.borrow() {
+                return Ok(v);
+            }
+            self.rx
+                .changed()
+                .await
+                .map_err(|_| ModelError::Msg("PLE 段协调:对端在分配前退出".into()))?;
+        }
+    }
+}
+
 pub(crate) struct TpPoolShare {
     tx: tokio::sync::watch::Sender<Option<u64>>,
     rx: tokio::sync::watch::Receiver<Option<u64>>,
@@ -3103,6 +3183,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     tp: Option<owl_models::module::TpCtx>,
     live_baseline_per_card: u64,
     mut pool_share: Option<TpPoolShare>,
+    mut ple_share: Option<PleShare>,
     t_run: std::time::Instant,
 ) -> Result<RankDev<DeviceHandle<D>>> {
     boot_knobs_check(cfg, tp.as_ref())?;
@@ -3194,7 +3275,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     phase.mark(&mut face, "pre-pool settle").await;
     // **池骨架 = `Pool` 类**(boot 相位;不加这个上下文就会落“未分类”桶 ——
     // 可见但无用)。作用域 RAII:块分配途中任何早退都会还原上下文。
-    let pool = {
+    let mut pool = {
         let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
         StatePool::alloc(
             &mut face,
@@ -3206,7 +3287,91 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         )
         .await?
     };
+    // **Qwen4 的额外状态面**（QSA indexer cache + PLE conv 状态）：
+    // 与主 KV/GDN 池同相位挂上 —— 派生真源 = `qwen4_extra_state`，
+    // 槽表与 `gdn_slots` 同源（不同源在 `attach_ple_state` 里响亮拒）。
+    // Qwen35 走不到这里（downcast 失败 = 不附加）。
+    if let Some(q4) = rm
+        .model
+        .as_any()
+        .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+    {
+        let facts = crate::state::Qwen4StateFacts {
+            hidden: q4.hidden(),
+            hc: q4.hc(),
+            n_qsa_layers: q4.layers.iter().filter(|l| l.is_full()).count(),
+            idx_dim: q4.qsa_indexer_dim(),
+            compress: q4.qsa_indexer_compress(),
+            budget: q4.qsa_indexer_budget(),
+            ple: q4.ple().map(|p| {
+                let (k, d, _state_len) = p.conv_geom();
+                crate::state::PleStateFacts {
+                    conv_kernel: k,
+                    dilation: d,
+                }
+            }),
+        };
+        let extra = crate::state::qwen4_extra_state(
+            &facts,
+            pool.geom.page,
+            pool.geom.gdn_slots,
+            cfg.max_context_length_tokens.max(1),
+        )?;
+        {
+            let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
+            crate::state::attach_qwen4_state(&mut pool, &mut face, extra).await?;
+        }
+        // **QSA × KVMem 选择/子集视图 = 拒启**（2026-12-05）。
+        // QSA 的 selection 是**全序列逻辑位**，经页表翻物理页；选择层把页表
+        // 换成"选中页 ++ 新尾部"的视图页链 ⇒ 逻辑位与物理页错位。宁可拒启，
+        // 不赌"恰好没选中被丢弃的块"（eager 的 prefill 侧同款显式 Err）。
+        if pool.qsa_layer_caches().is_some()
+            && (cfg.knobs.select_decode || cfg.knobs.select_partial)
+        {
+            return Err(owl_iface::contract::ModelError::Msg(
+                "QSA（Qwen4）与 KVMem 选择/子集视图不兼容（selection 指向全序列逻辑位）；                 请关 [knobs] select_decode / select_partial"
+                    .into(),
+            ));
+        }
+    }
     phase.mark(&mut face, "pool(KV/GDN 状态)").await;
+
+    // ── **PLE 大表**（Qwen4；`[model] qwen4_ple = true`）──
+    // 检查点里的 128 个 shard 已是 F8_E4M3 ⇒ 装载 = 逐 shard 原始字节直拷进
+    // pinned host 段（19 GiB；查表核按 UVA 读，零显存）。
+    //
+    // TP2：rank0 分配 + 灌入，host 地址经 [`PleShare`] 发给 rank1，rank1 只
+    // `host_attach`（同进程 UVA；零第二份内存、零第二遍读盘）。两 rank 的后续
+    // 执行由 TP 汇合天然同步 ⇒ rank1 读到的是已写完的段。
+    let ple = match rm.ple.as_ref() {
+        None => None,
+        Some(load) => {
+            let rank = tp.as_ref().map(|t| t.plan.rank()).unwrap_or(0);
+            // mmap 档每 rank 各自映射，不做跨 rank 段协调；pinned 档沿用
+            // rank0 分配 → rank1 attach。
+            let (attach, publish) = if load.table == owl_shared::config::PleTableTier::Pinned {
+                let attach = if rank == 1 {
+                    match ple_share.as_mut() {
+                        Some(sh) => Some(sh.wait().await?),
+                        None => {
+                            return Err(owl_iface::contract::ModelError::Msg(
+                                "PLE 表: rank1 缺 PleShare（TP 装配未接）".into(),
+                            ))
+                        }
+                    }
+                } else {
+                    None
+                };
+                (attach, if rank == 0 { ple_share.as_ref() } else { None })
+            } else {
+                (None, None)
+            };
+            Some(
+                crate::exec::ple::PleRuntime::load(&mut face, load, attach, publish, load.table)
+                    .await?,
+            )
+        }
+    };
 
     // **MTP window 的 v2 依赖门**(2026-10-21):window 只改 draft 读，
     // 但必须走 v2 伪序列（decode T=1 / extend 多行 / chain）；缺
@@ -3393,7 +3558,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // 此刻固定面全部落位(权重 + 池 + 图 slab + 表件)⇒ 实测数字齐;
     // 装配失败 = 拒绝启动(A5.1:没有数字的项不许进预算式)。
 
-    boot_post_check(&spec, &graphs, &rm.model)?;
+    boot_post_check(&spec, &graphs, &*rm.model)?;
     let boot_env = env;
     Ok(RankDev {
         boot: RankBoot {
@@ -3406,9 +3571,11 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         },
         phase: boot_env.phase,
         spec_rt: spec,
+        ple,
         pending_dflash: Vec::new(),
         pending_dflash_tokens: 0,
         draft_cover: crate::draft_ring::DraftCover::default(),
+        tower_graphs: VlmTowerGraphs::default(),
         logit_dump: crate::perf::logit_dump::LogitDump::from_cfg(&cfg.knobs.logit_dump),
         pool,
         graphs,

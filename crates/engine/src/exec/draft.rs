@@ -378,7 +378,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             &slots_t,
             &lens_t,
             &cu_t,
-            &self.boot.model.embed,
+            self.boot.model.embed(),
             &self.boot.rope,
             env,
         );

@@ -121,6 +121,30 @@ fn drain_once(st: &State) {
         std::mem::take(&mut *v)
     };
     st.batches.fetch_add(1, Ordering::Relaxed);
+    // **顺序落盘**（2026-12-05 L4）：drain 线程每 50ms 把本批按时间序追加到文件
+    // —— 不依赖 stop() 是否被调用（进程被 kill 也留得下）。
+    if std::env::var_os("OWL_CUPTI").is_some() {
+        use std::io::Write as _;
+        let mut rows: Vec<_> = batch.clone();
+        rows.sort_by_key(|r| r.start_ns);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/owl-cupti-order.txt")
+        {
+            for r in &rows {
+                let _ = writeln!(
+                    f,
+                    "{} {} s{} g{} {}",
+                    r.start_ns,
+                    r.end_ns.saturating_sub(r.start_ns),
+                    r.stream_id,
+                    r.graph_id,
+                    cstr(&r.name)
+                );
+            }
+        }
+    }
     for r in &batch {
         let name = cstr(&r.name);
         let dur = Duration::from_nanos(r.end_ns.saturating_sub(r.start_ns));
@@ -202,6 +226,24 @@ pub fn start(sink: owl_shared::log::LogSink) -> Result<(), String> {
     Ok(())
 }
 
+/// **按时间序**吐出当前缓冲（诊断；零插桩的前提保证这条序列不扰动时序）
+pub fn dump_ordered(tag: &str) {
+    let Some(st) = STATE.get() else { return };
+    let Ok(v) = st.buf.try_lock() else { return };
+    let mut rows: Vec<KernRec> = v.clone();
+    rows.sort_by_key(|r| r.start_ns);
+    for r in rows {
+        eprintln!(
+            "[cupti] {tag} start={} dur={} s{} g{} {}",
+            r.start_ns,
+            r.end_ns.saturating_sub(r.start_ns),
+            r.stream_id,
+            r.graph_id,
+            cstr(&r.name)
+        );
+    }
+}
+
 /// 卸载(幂等):停 CUPTI → flush → 收尾排空 → join
 pub fn stop() {
     let Some(st) = STATE.get() else { return };
@@ -209,6 +251,7 @@ pub fn stop() {
         owl_cupti_flush();
         owl_cupti_stop();
     }
+    dump_ordered("final");
     st.stop.store(true, Ordering::Relaxed);
     if let Some(h) = st.worker.lock().unwrap().take() {
         let _ = h.join();
