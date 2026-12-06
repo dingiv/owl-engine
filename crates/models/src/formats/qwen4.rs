@@ -129,6 +129,11 @@ pub struct Qwen4Cfg {
     pub text: Qwen4TextCfg,
     pub vision: Option<Qwen4VisionCfg>,
     pub quant: Option<Qwen4QuantCfg>,
+    /// `config.json` **顶层**的 `image_token_id`（Qwen4 放在根级，不在
+    /// `vision_config` 里）。`--check`/装载的视觉门读它；`[vision] enabled=true`
+    /// 的前提。缺键 = `None`（由视觉门响亮拒，不在这里抢先失败：纯文本检查点
+    /// 也可能没有该键）。
+    pub image_token_id: Option<u32>,
 }
 
 impl Qwen4Cfg {
@@ -153,10 +158,15 @@ impl Qwen4Cfg {
         let text_cfg = parse_text(text)?;
         let vision = v.get("vision_config").map(parse_vision).transpose()?;
         let quant = v.get("quantization_config").map(parse_quant).transpose()?;
+        let image_token_id = v
+            .get("image_token_id")
+            .and_then(Value::as_u64)
+            .map(|x| x as u32);
         let cfg = Self {
             text: text_cfg,
             vision,
             quant,
+            image_token_id,
         };
         cfg.validate()?;
         Ok(cfg)

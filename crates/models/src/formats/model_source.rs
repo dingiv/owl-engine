@@ -254,7 +254,14 @@ impl HfFacts {
                 mismatches: Vec::new(),
                 max_pos: cfg.text.max_position_embeddings,
                 has_vision_cfg: cfg.vision.is_some(),
-                has_image_token: false,
+                // **Qwen4 的 `image_token_id` 是 config.json 的顶层键**
+                // （AWQ/FP8 两档都有：248056 / video 248057 / vision_start 248053 /
+                // vision_end 248054）。这里原先硬编码 `false` ⇒ `[vision] enabled=true`
+                // 永远被"缺 image_token_id"响亮拒（Qwen4 档注释"AWQ 目录视觉塔未随
+                // 权重提供"即由此而来；实测 AWQ 目录有 333 个 `model.visual.*` 键）。
+                // 事实源 = `Qwen4Cfg` 的同一次解析（不在这里重读 config.json，
+                // 避免 I/O 失败被 `unwrap_or_default` 吞成"没有视觉"）。
+                has_image_token: cfg.image_token_id.is_some(),
                 mtp_layers: cfg.text.mtp_layers,
             };
             let geom = DeclGeom {
