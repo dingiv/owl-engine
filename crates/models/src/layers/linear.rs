@@ -433,12 +433,16 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
         // hc up：n 向宽、k 小；g32 在 m=1/prefill 都赢 ⇒ 只留 g32
         return DenseDecodeArm::AllM;
     }
+    // **m=1 GEMV / m>1 分档**（2026-12-10 合并决议）：
+    //   - hc down / gate_up：m=1 GEMV 赢；m=5 g32 GEMM 输给 marlin ⇒ GemvOnly；
+    //   - k/v：m=1 GEMV 与 m=2..8 g32 GEMM 都赢 marlin ⇒ GemvOrGemm。
+    //
+    // 35b 的 `owl_gemv_w4a16_g32_g_f16` x 读取越界（2→4 uint4）已随合并带入；
+    // m=1 的 GEMV 现在正确，不能因为旧的 `The!!!!` NaN 把整个档关掉。
     if key.ends_with("input_mix_weight_down") || key.ends_with("gate_up_proj") {
-        // m=1 GEMV 赢；m=5 g32 GEMM 输给 marlin（台子见上表）
         return DenseDecodeArm::GemvOnly;
     }
     if key.ends_with("k_proj") || key.ends_with("v_proj") {
-        // m=1 GEMV 与 m=2..8 g32 GEMM 都赢 marlin
         return DenseDecodeArm::GemvOrGemm;
     }
     if key.ends_with("down_proj") {
