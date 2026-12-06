@@ -176,6 +176,10 @@ pub enum SemanticKernel {
     MoeExpertGemmW4a16V2F16,
     /// **dense 单矩阵 W4A16 g32 bank**（与 v2 down 同 tile body；E≡1、f16 scale）
     DenseGemmW4a16G32F16,
+    /// **dense W4A16 g32 的 m=1 GEMV**（decode 专用；窄 n 形状用它换掉 marlin）
+    DenseGemvW4a16G32F16,
+    /// 同上 **x 直读 global** 版（生产用它：实测 ≤staging 版，宽 n 追平 marlin）
+    DenseGemvW4a16G32GF16,
     /// CPU 专家行归约（P1 双轨制入口）
     MoeCombineCpuF16,
     /// **MoE grouped expert W4A16 GEMM —— 两波档**（刀 B）：寻址由
@@ -586,6 +590,8 @@ impl SemanticKernel {
                 "elems.moe_expert_gemm_w4a16_v2_f16"
             }
             SemanticKernel::DenseGemmW4a16G32F16 => "elems.dense_gemm_w4a16_g32_f16",
+            SemanticKernel::DenseGemvW4a16G32F16 => "elems.dense_gemv_w4a16_g32_f16",
+            SemanticKernel::DenseGemvW4a16G32GF16 => "elems.dense_gemv_w4a16_g32_g_f16",
             SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
 
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",

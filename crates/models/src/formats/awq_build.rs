@@ -14,7 +14,7 @@
 
 use crate::contract::ModelError;
 use crate::formats::awq::{is_a8_key, AwqSource, IdxKind, QuantForm, CACHE_CAP_BYTES};
-use crate::formats::split_merged;
+use crate::formats::split_multi;
 use crate::formats::util::marlin_eligible;
 use crate::formats::util::{bf16_par, f16_par, i32s_le_bytes, i32s_par, u16s_le_bytes};
 use crate::module::Taken;
@@ -294,16 +294,22 @@ impl AwqSource {
         // 构建产物域内拼接错序;源域 packed/scales/zp 均行主序,concat
         // 合法)。两半各自独立成型(行主序事实先取出),再按行堆叠 ——
         // 与“整个 [n1+n2, k] 矩阵一次量化”**逐位相同**(RTN 的 scale 只依赖本行)。
-        // 形态:两子各自 Ct / F16 均支持(同一 k;F16 臂 = 现场 RTN g32-sym)。
-        if let Some((b1, b2)) = split_merged(base) {
+        // 形态:各子各自 Ct / F16 均支持(同一 k;F16 臂 = 现场 RTN g32-sym)。
+        //
+        // **N 段**（2026-12-10）:同一路接 `qkv_proj` 三段（`split_multi` 是
+        // 合并键族唯一入口；`gate_up_proj`/`in_proj_qkvz` 仍两段，行为逐位不变）。
+        if let Some(bases) = split_multi(base) {
             let suffix = &key[base.len()..];
-            let Some((n1, k1, f1)) = self.linear_form(&b1) else {
-                return Ok(None);
-            };
-            let Some((n2, k2, f2)) = self.linear_form(&b2) else {
-                return Ok(None);
-            };
-            if k1 != k2 {
+            let mut forms = Vec::with_capacity(bases.len());
+            for b in &bases {
+                let Some(f) = self.linear_form(b) else {
+                    return Ok(None);
+                };
+                forms.push(f);
+            }
+            // `split_multi` 恒返回 ≥2 段 ⇒ forms 非空（结构事实，非假设）。
+            let k = forms[0].1;
+            if forms.iter().any(|(_, kx, _)| *kx != k) {
                 return Ok(None);
             }
             // 本节只管这三个数据后缀（+ g32 两伴随后缀;其余 = 层声明错)
@@ -328,21 +334,19 @@ impl AwqSource {
                     return Ok(Some(b.clone()));
                 }
             }
-            let out = n1 + n2;
-            let k = k1;
+            let out: usize = forms.iter().map(|(n, _, _)| *n).sum();
             let groups = k / 32;
-            // 源域行堆叠：两半各自成型（[rows, groups] 行主序 f16 scales + u8 zp），
+            // 源域行堆叠：各子各自成型（[rows, groups] 行主序 f16 scales + u8 zp），
             // 再按行 concat —— RTN 的 scale/zp 只依赖本行 ⇒ 与整体量化逐位同。
-            let Some((sc1, zp1)) = self.rows_scale_zp(n1, k, &f1)? else {
-                return Ok(None);
-            };
-            let Some((sc2, zp2)) = self.rows_scale_zp(n2, k, &f2)? else {
-                return Ok(None);
-            };
-            let mut sc = sc1;
-            sc.extend_from_slice(&sc2);
-            let mut zp_u8 = zp1;
-            zp_u8.extend_from_slice(&zp2);
+            let mut sc: Vec<u8> = Vec::new();
+            let mut zp_u8: Vec<u8> = Vec::new();
+            for (n, _, f) in &forms {
+                let Some((s, z)) = self.rows_scale_zp(*n, k, f)? else {
+                    return Ok(None);
+                };
+                sc.extend_from_slice(&s);
+                zp_u8.extend_from_slice(&z);
+            }
             let bytes: Vec<u8> = match suffix {
                 // g32 bank 的两件（行主序、无 marlin 置换；自研核口径）
                 ".w4_g32_scale" => sc,
@@ -363,13 +367,13 @@ impl AwqSource {
                 ".zeros" => i32s_le_bytes(&pack_marlin_z(&zp_u8, out, groups)),
                 _ => {
                     // .qweight / .packed_raw：packed 源域 [n, k/8] i32 行主序，flat concat 合法
-                    let Some(mut packed) = self.packed_words(n1, k, &f1)? else {
-                        return Ok(None);
-                    };
-                    let Some(packed2) = self.packed_words(n2, k, &f2)? else {
-                        return Ok(None);
-                    };
-                    packed.extend(packed2);
+                    let mut packed: Vec<i32> = Vec::new();
+                    for (n, _, f) in &forms {
+                        let Some(p) = self.packed_words(*n, k, f)? else {
+                            return Ok(None);
+                        };
+                        packed.extend(p);
+                    }
                     if suffix == ".packed_raw" {
                         i32s_le_bytes(&packed)
                     } else {
@@ -793,7 +797,18 @@ impl AwqSource {
         // ---- 刀2 虚拟合并键(in_proj_qkvz = row-stack(qkv, z))的 a8 分支 ----
         // 与 a16 臂同律:**源域行拼接**(scales/zp/nibble 均行主序 ⇒ concat 合法),
         // 拼完再进 a8 三件套 —— 全局因子取**合并后**尺度的 max(一层一个 a_scales)
-        if let Some((b1, b2)) = split_merged(base) {
+        //
+        // ⚠️ a8 **只支持两段**合并键：三段(`qkv_proj`)的层侧构造已限 W4A16Awq
+        // (a8 档建不出合并 Linear);若将来有人接进来，这里**响亮拒**而不
+        // 静默只拼前两段。
+        if let Some(bases) = split_multi(base) {
+            if bases.len() != 2 {
+                return Err(ModelError::Msg(format!(
+                    "awq/a8: 合并键 {base} 有 {} 段，a8 臂只支持两段",
+                    bases.len()
+                )));
+            }
+            let (b1, b2) = (bases[0].clone(), bases[1].clone());
             let Some((n1, k1, f1)) = self.linear_form(&b1) else {
                 return Err(ModelError::Msg(format!("awq/a8: 子基 {b1} 形态不可解")));
             };

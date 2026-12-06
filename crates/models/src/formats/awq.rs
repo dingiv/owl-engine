@@ -27,7 +27,7 @@
 
 use crate::contract::{Dtype, ModelError};
 use crate::formats::mmap::{copy_par, open_raw_index, Mmap, RawEntry};
-use crate::formats::split_merged;
+use crate::formats::split_multi;
 use crate::formats::util::{f32_bytes_to_f16, marlin_eligible};
 use owl_kernels::family::marlin::v2_workspace_len;
 
@@ -205,9 +205,10 @@ impl AwqSource {
             .iter()
             .find_map(|suffix| key.strip_suffix(suffix));
             let Some(base) = base else { continue };
-            if let Some((b1, b2)) = split_merged(base) {
-                add_base(&mut ranges, &b1);
-                add_base(&mut ranges, &b2);
+            if let Some(parts) = split_multi(base) {
+                for b in &parts {
+                    add_base(&mut ranges, b);
+                }
             } else {
                 add_base(&mut ranges, base);
             }
@@ -390,20 +391,25 @@ impl AwqSource {
         //   使 ignore 层与量化层走同一 GPU 通路,免特判)
         if let Some(base) = key.strip_suffix(".packed_raw") {
             // 刀2 虚拟合并:in_proj_qkvz.packed_raw = 两子基 weight_packed
-            // 行堆叠(同 k,字节拼接;要求两子均 Ct 形态 —— cyankiwi 满足)
-            if let Some((b1, b2)) = split_merged(base) {
-                if let (Some(e1), Some(e2)) = (
-                    self.index.get(&format!("{b1}.weight_packed")),
-                    self.index.get(&format!("{b2}.weight_packed")),
-                ) {
-                    // 零中间缓冲:两子基视图按序交给消费侧直写
-                    return Ok(Some(Resolved::Merged(vec![e1.clone(), e2.clone()])));
+            // 行堆叠(同 k,字节拼接;要求各子均 Ct 形态 —— cyankiwi 满足)
+            //
+            // 刀 q|k|v(2026-12-10):同一路径接**三段**合并键(`qkv_proj`);
+            // `split_multi` 是合并键族唯一入口(N 段,顺序 = 源侧行堆叠序)。
+            if let Some(bases) = split_multi(base) {
+                let parts: Option<Vec<_>> = bases
+                    .iter()
+                    .map(|b| self.index.get(&format!("{b}.weight_packed")).cloned())
+                    .collect();
+                if let Some(parts) = parts {
+                    // 零中间缓冲:各子基视图按序交给消费侧直写
+                    return Ok(Some(Resolved::Merged(parts)));
                 }
                 // **F16 兜底合并**（2026-12-08）：Qwen4 的 shared expert 在 AWQ
-                // 检查点里是裸权重（两子基都没有 weight_packed）⇒ 走 RTN 臂，
-                // 两半各自成型后按行堆叠（`linear_bytes_for` 的合并分支）。
-                if self.index.contains_key(&format!("{b1}.weight"))
-                    && self.index.contains_key(&format!("{b2}.weight"))
+                // 检查点里是裸权重（各子基都没有 weight_packed）⇒ 走 RTN 臂，
+                // 各半自成型后按行堆叠（`linear_bytes_for` 的合并分支）。
+                if bases
+                    .iter()
+                    .all(|b| self.index.contains_key(&format!("{b}.weight")))
                 {
                     let Some(__b) = self.linear_bytes_for(base, key)? else {
                         return Ok(None);
@@ -1111,6 +1117,97 @@ mod tests {
                 .is_none(),
             "目标 dtype 不支持 = Ok(None)"
         );
+    }
+
+    /// **q|k|v 三段合并键**（2026-12-10）：`qkv_proj` 的 `.packed_raw` 必须
+    /// 是**三段按序拼接**（顺序错 = q/k/v 互换，数值灾难但字节长度不变 ⇒
+    /// 只有这里与 GPU 对拍门能抓），且 `scales`/`zeros` 的元素数按合并后的
+    /// out 算。
+    #[test]
+    fn merged_packed_raw_three_way_qkv() {
+        let (o_q, o_k, o_v, k) = (512usize, 64usize, 64usize, 256usize);
+        let dir = tmp_path("awq_qkv3");
+        let mk = |out: usize, seed: u32| -> Vec<i32> {
+            (0..out * (k / 8))
+                .map(|i| (i as u32).wrapping_mul(seed) as i32 ^ 0x5a5a)
+                .collect()
+        };
+        let (pq, pk, pv) = (mk(o_q, 0x0BB6_7AE1), mk(o_k, 0x9E37_79B1), mk(o_v, 0x85EB_CA77));
+        let mk_scales = |n: usize| f32_to_bf16_bytes(&vec![0.25f32; n]);
+        let mk_zp = |n: usize| vec![0i32; n];
+        for (name, file, out, packed) in [
+            ("l.q_proj", "q.safetensors", o_q, &pq),
+            ("l.k_proj", "k.safetensors", o_k, &pk),
+            ("l.v_proj", "v.safetensors", o_v, &pv),
+        ] {
+            write_ct_named(
+                &dir,
+                file,
+                "BF16",
+                name,
+                packed,
+                &mk_scales(out * (k / 32)),
+                &mk_zp((out / 8) * (k / 32)),
+                out,
+                k,
+            );
+        }
+        let src = AwqSource::open_dir(&dir).expect("open");
+        let key = "l.qkv_proj.packed_raw";
+        match src.resolve(key).expect("源") {
+            Some(Resolved::Merged(parts)) => assert_eq!(parts.len(), 3, "必须三段"),
+            Some(Resolved::View(_)) => panic!("合并键应解析为三段 Merged 视图，得单段 View"),
+            Some(Resolved::Bytes(..)) => panic!("合并键应解析为三段 Merged 视图，得 Bytes"),
+            Some(Resolved::Zeroed) => panic!("合并键应解析为三段 Merged 视图，得 Zeroed"),
+            None => panic!("合并键应解析为三段 Merged 视图，得 None"),
+        }
+        let mut want: Vec<u8> = Vec::new();
+        for p in [&pq, &pk, &pv] {
+            for v in p.iter() {
+                want.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let n = o_q * (k / 8) + (o_k + o_v) * (k / 8);
+        assert_eq!(want.len(), n * 4);
+        // 整键 + 三段各自的起始/跨界窗口（段界顺序错 = 在此当场红）
+        let b_q = o_q * (k / 8);
+        let b_k = o_k * (k / 8);
+        for (off, len) in [
+            (0usize, n),
+            (0, 1),
+            (b_q - 2, 4),
+            (b_q, b_k),
+            (b_q + b_k - 3, 7),
+            (b_q + b_k, n - b_q - b_k),
+            (n - 5, 5),
+        ] {
+            let mut got = vec![0u8; len * 4];
+            assert!(
+                src.convert_chunk_into_bytes(key, off, len, &mut got, Dtype::U32)
+                    .expect("源")
+                    .is_some(),
+                "窗口 [{off},{}) 应可直写",
+                off + len
+            );
+            assert_eq!(got, want[off * 4..(off + len) * 4], "窗口 [{off},{}) 字节不一致", off + len);
+        }
+        // 派生件元素数（合并后 out 口径）。合并键的 `elem_len` 由**层声明**负责
+        // （源不猜：合成键没有单一 mmap 条目可量），这里只钉数据面尺寸。
+        let out = o_q + o_k + o_v;
+        assert!(
+            src.elem_len("l.qkv_proj.scales").expect("源").is_none(),
+            "合并键的 elem_len 必须 None（形状由层声明，源不猜）"
+        );
+        let sc = src
+            .linear_bytes_for("l.qkv_proj", "l.qkv_proj.scales")
+            .expect("源")
+            .expect("scales 可物化");
+        assert_eq!(sc.len(), out * (k / 32) * 2, "合并 scales 字节数");
+        let zp = src
+            .linear_bytes_for("l.qkv_proj", "l.qkv_proj.zeros")
+            .expect("源")
+            .expect("zeros 可物化");
+        assert_eq!(zp.len(), (k / 32) * (out / 8) * 4, "合并 zeros 字节数");
     }
 
     /// **scales 单遍融合**逐位对拍:融合直出字节 ≡ 原链

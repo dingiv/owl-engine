@@ -74,8 +74,40 @@ pub(crate) fn split_gate_up(base: &str) -> Option<(String, String)> {
 }
 
 /// 两段行堆叠合并键的统一入口（qkvz / gate_up）。
+///
+/// **只认两段**：三段合并（[`split_multi`] 的 `qkv_proj`）走 `split_multi` ——
+/// 两段专用调用点（a8 键族等）拿到三段键会返回 `None`，宁可响亮缺键，
+/// 不静默只拼前两段。
 pub(crate) fn split_merged(base: &str) -> Option<(String, String)> {
     split_qkvz(base).or_else(|| split_gate_up(base))
+}
+
+/// **q|k|v 三段合并键**（Qwen4 QSA 的单卡 decode 档）：
+/// `{base}qkv_proj = row-stack(q_proj, k_proj, v_proj)`。
+///
+/// 与 gate_up 同律（同 k，out 维行堆叠 = 字节拼接）：装载期按 **n 维**拼成
+/// 一条 bank，层侧 **1 发** marlin + 3 段 `narrow_strided` 切出 q/k/v
+/// （每层 −2 发；Qwen4 40 层里 10 层 QSA ⇒ decode −20 发/步）。
+/// 段长事实由层声明（`with_segments_for("qkv_proj", [q_out, k_out, v_out])`）。
+pub(crate) fn split_qkv(base: &str) -> Option<Vec<String>> {
+    // ⚠️ 顺序不能与 `in_proj_qkvz` 混：`in_proj_qkvz` 尾不是 `qkv_proj`，
+    // 而 `*_qkv_proj` 也不会被 `split_qkvz` 命中（尾字面不同）。
+    let prefix = base.strip_suffix("qkv_proj")?;
+    Some(vec![
+        format!("{prefix}q_proj"),
+        format!("{prefix}k_proj"),
+        format!("{prefix}v_proj"),
+    ])
+}
+
+/// **N 段行堆叠合并键的唯一入口**（qkvz / gate_up / qkv）。
+///
+/// 返回子基键序列（顺序 = 源侧行堆叠顺序 = 层侧 narrow 顺序）。
+pub(crate) fn split_multi(base: &str) -> Option<Vec<String>> {
+    if let Some(parts) = split_qkv(base) {
+        return Some(parts);
+    }
+    split_merged(base).map(|(a, b)| vec![a, b])
 }
 
 pub use awq::AwqSource;

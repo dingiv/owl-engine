@@ -411,8 +411,9 @@ impl Qwen4Convention {
             | "norm" => ("linear_attn.", ".weight"),
             // GDN 裸键（全仓仅有的无 .weight 后缀特例）
             "A_log" | "dt_bias" => ("linear_attn.", ""),
-            // QSA mixer
-            "q_proj" | "k_proj" | "v_proj" | "o_proj" | "q_norm" | "k_norm" => {
+            // QSA mixer（`qkv_proj` = **q|k|v 合并虚拟键**，2026-12-10：
+            // 源侧由 `split_qkv` 拆回 q_proj/k_proj/v_proj 三个检查点张量）
+            "q_proj" | "k_proj" | "v_proj" | "qkv_proj" | "o_proj" | "q_norm" | "k_norm" => {
                 ("self_attn.", ".weight")
             }
             // QSA indexer（局部键已带 `indexer.`）

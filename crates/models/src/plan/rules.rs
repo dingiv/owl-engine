@@ -69,6 +69,14 @@ pub enum SegKind {
     /// `Want.segments` 显式声明；本标记只用于让 `build_shard_pass`
     /// 走 `Dim0Seg`（分段切），**不会**由 `rule_of` 自动产生。
     VisionQKV,
+    /// **QSA q|k|v 合并键**（Qwen4 单卡 decode 档，2026-12-10）：
+    /// `qkv_proj = q_proj ⊕ k_proj ⊕ v_proj`，三段异宽
+    /// （q 是 `hq·hd·2` = q⊕gate 逐头交错；k/v 各 `hkv·hd`）。
+    ///
+    /// 段长同样由层在 `Want.segments` 声明（`ModelSpec` 里 q 带 gate、无
+    /// 这样一条三段事实）；本标记只让 `build_shard_pass` 走 `Dim0Seg`。
+    /// 生产只在 `shard == 1` 用合并臂（TP 档回落拆键三发），声明仍按全量律写。
+    QkvSeg,
 }
 
 impl SegKind {
@@ -84,6 +92,9 @@ impl SegKind {
             SegKind::GateUp => Ok(vec![spec.inter, spec.inter]),
             SegKind::VisionQKV => {
                 Err("SegKind::VisionQKV 的段长属于视觉塔 cfg，不能从 ModelSpec 展开".into())
+            }
+            SegKind::QkvSeg => {
+                Err("SegKind::QkvSeg 的段长属于 QSA 层 cfg，不能从 ModelSpec 展开".into())
             }
         }
     }
@@ -207,6 +218,13 @@ pub fn rule_of(key: &str) -> WeightRule {
         return WeightRule::UniformRow;
     }
     // ── full attention(Qwen3Next 门控)──
+    // **q|k|v 合并虚拟键**（Qwen4 单卡 decode 档；三段异宽，段长由层声明 ——
+    // 与 gate_up_proj 同律）。写在 `q_proj`/`k_proj`/`v_proj` 之前：
+    // `tail("…qkv_proj", "v_proj")` 本就因分隔符判据不成立（尾前是 `k`），
+    // 但顺序写在前免读者担心命中。
+    if tail(k, "qkv_proj") {
+        return WeightRule::SegmentedCol(SegKind::QkvSeg);
+    }
     // q_proj 的真实布局是 **per-head `[q_h, gate_h]` 交错**(见 attention.rs
     // 文件头与 vLLM qwen3_next.py 的 `view(..., heads, -1).chunk(2, -1)`)。
     // 因此只能按输出**行对**等分：每 rank 拿连续的 `2*hq/world*hd` 行。

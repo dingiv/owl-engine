@@ -188,6 +188,16 @@ pub struct Qwen4Qsa {
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
+    /// **q|k|v 合并臂**（单卡 decode 档，2026-12-10）：装载期按 **n 维**拼一条
+    /// `[q ⊕ k ⊕ v, hidden]` bank（`qkv_proj`，与 MLP `gate_up_proj` 同法），
+    /// 前向 **1 发 marlin** + 3 段 `narrow_strided` 切出 q/k/v。
+    ///
+    /// 臂存在性 = 构造期定形（Uniform `W4A16Awq` 且几何 marlin-eligible）；
+    /// **实际生效**另看 `qkv_live`（装载期按 `ctx.shard == 1` 钉 —— TP 档的
+    /// 段切另有语义，仍走三条拆键臂）。
+    qkv: Option<Linear>,
+    /// `qkv` 本次装载实际生效（layout 期钉；forward 读，热路径不查配置）
+    qkv_live: std::sync::atomic::AtomicBool,
     o_proj: Linear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
@@ -266,6 +276,15 @@ impl Qwen4Qsa {
             ),
             k_proj: Linear::new("k_proj", hkv * hd, hidden, p.of("k_proj", hkv * hd, hidden)),
             v_proj: Linear::new("v_proj", hkv * hd, hidden, p.of("v_proj", hkv * hd, hidden)),
+            // **合并臂**：只对 Uniform `W4A16Awq`（生产 Qwen4 稠密档）建 ——
+            // 源的 N 段合并器当前只覆盖 AWQ 键族（`packed_raw/scales/zeros/
+            // qweight`）；别的计划（F16 / W4A16 对称 / a8）**响亮不建**，
+            // 前向自然走拆键三发（零行为变化）。
+            qkv: matches!(p.uniform_plan(), Some(crate::module::QuantPlan::W4A16Awq)).then(|| {
+                let out = hq * hd * 2 + 2 * hkv * hd;
+                Linear::new("qkv_proj", out, hidden, p.of("qkv_proj", out, hidden))
+            }),
+            qkv_live: std::sync::atomic::AtomicBool::new(false),
             o_proj: Linear::new("o_proj", hidden, hq * hd, p.of("o_proj", hidden, hq * hd)),
             q_norm: RmsNorm::new_by_facts("q_norm", hd, eps, facts),
             k_norm: RmsNorm::new_by_facts("k_norm", hd, eps, facts),
@@ -302,6 +321,44 @@ impl Qwen4Qsa {
         TensorOps::poisoned(dtype, self.shape(tokens), detail)
     }
 
+    /// **q/k/v 主投影的唯一收口**（合并臂 / 拆键臂）。
+    ///
+    /// 合并臂（单卡 AWQ 档，见 `qkv_live`）：装载期按 n 维拼成一条
+    /// `[q ⊕ k ⊕ v, hidden]` bank ⇒ **1 发** marlin；三段按行切：
+    /// `narrow_strided(outer=tokens, src_dim=qkv_out)` —— T=1 时 `outer==1`
+    /// 走零内核 SliceView，prefill 行宽不等 ⇒ Narrow 物化一次（万发级里的 3 发）。
+    /// 段界与源侧行堆叠序一致：`[q(hq·hd·2，逐头 q|gate 交错) ⊕ k ⊕ v]`。
+    ///
+    /// 拆键臂：q/k/v 三发（TP 档与非 W4A16Awq 档的唯一路径）。
+    fn project_qkv(
+        &self,
+        xs: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> (TensorOps, TensorOps, TensorOps) {
+        if !self.qkv_live.load(std::sync::atomic::Ordering::Relaxed) {
+            return (
+                self.q_proj.forward(xs, ctx),
+                self.k_proj.forward(xs, ctx),
+                self.v_proj.forward(xs, ctx),
+            );
+        }
+        let tokens = ctx.tokens;
+        let merged = self
+            .qkv
+            .as_ref()
+            .expect("qkv_live=true 但合并 Linear 不在（构造/装载面失守）");
+        let n = merged.out_dim();
+        let qw = self.hq * self.hd * 2;
+        let kw = self.hkv * self.hd;
+        debug_assert_eq!(n, qw + 2 * kw);
+        let raw = merged.forward(xs, ctx);
+        (
+            narrow_strided(&raw, tokens, n, 0, qw, vec![tokens, qw]),
+            narrow_strided(&raw, tokens, n, qw, kw, vec![tokens, kw]),
+            narrow_strided(&raw, tokens, n, qw + kw, kw, vec![tokens, kw]),
+        )
+    }
+
     /// 主投影 + sparse attention（selection 已就绪）。
     fn forward_projected(
         &self,
@@ -321,7 +378,7 @@ impl Qwen4Qsa {
             );
         }
 
-        let q_raw = self.q_proj.forward(xs, ctx);
+        let (q_raw, k, v) = self.project_qkv(xs, ctx);
         let q = narrow_strided(
             &q_raw,
             tokens * self.hq,
@@ -338,8 +395,6 @@ impl Qwen4Qsa {
             self.hd,
             vec![tokens, self.hq * self.hd],
         );
-        let k = self.k_proj.forward(xs, ctx);
-        let v = self.v_proj.forward(xs, ctx);
 
         let q = self.q_norm.forward(&q, ctx);
         let k = self.k_norm.forward(&k, ctx);
@@ -583,11 +638,9 @@ impl Qwen4Qsa {
         }
 
         // ---- 主投影（q_raw = per-head [value|gate] 交错）----
-        let q_raw = self.q_proj.forward(xs, ctx);
+        let (q_raw, k, v) = self.project_qkv(xs, ctx);
         let q = narrow_strided(&q_raw, tokens * hq, hd * 2, 0, hd, vec![tokens, hq * hd]);
         let gate = narrow_strided(&q_raw, tokens * hq, hd * 2, hd, hd, vec![tokens, hq * hd]);
-        let k = self.k_proj.forward(xs, ctx);
-        let v = self.v_proj.forward(xs, ctx);
         let q = self.q_norm.forward(&q, ctx);
         let k = self.k_norm.forward(&k, ctx);
         let q = rope.forward_q(ctx, &q, pos, tokens, hq);
@@ -794,11 +847,32 @@ impl Module for Qwen4Qsa {
 
 impl Loadable for Qwen4Qsa {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        let mut ops = self
-            .q_proj
-            .layout(ctx)
-            .chain(self.k_proj.layout(ctx))
-            .chain(self.v_proj.layout(ctx))
+        // **合并臂生效判据**（装载期定形，forward 重读）：
+        // ① 构造期建了合并 Linear（Uniform W4A16Awq）；
+        // ② 本档真的走 marlin 量化臂（几何不 eligible ⇒ Linear 静默退 f16 拆键）；
+        // ③ **单卡**（`shard == 1`）：TP 档的 q|k|v 段切各属不同头区间，
+        //    合并键的 `Dim0Seg` 虽能表达，但源侧 N 段合并目前只按全量行交付，
+        //    TP 档留待专用施工（此处响亮走拆键三发，零风险）。
+        let merged = self
+            .qkv
+            .as_ref()
+            .filter(|l| l.is_quantized() && ctx.shard == 1);
+        self.qkv_live.store(merged.is_some(), std::sync::atomic::Ordering::Relaxed);
+        let mut ops = match merged {
+            Some(l) => {
+                let qw = self.hq * self.hd * 2;
+                let kw = self.hkv * self.hd;
+                l.layout(ctx)
+                    // 段长事实（本 rank 口径；与源侧行堆叠序一致）
+                    .with_segments_for("qkv_proj", vec![qw, kw, kw])
+            }
+            None => self
+                .q_proj
+                .layout(ctx)
+                .chain(self.k_proj.layout(ctx))
+                .chain(self.v_proj.layout(ctx)),
+        };
+        ops = ops
             .chain(self.o_proj.layout(ctx))
             .chain(self.q_norm.layout(ctx))
             .chain(self.k_norm.layout(ctx));
@@ -840,6 +914,69 @@ mod tests {
             assert!(keys.contains(&k), "缺 {k}: {keys:?}");
         }
         assert_eq!(l.heads(), (2, 1, 4));
+    }
+
+    /// **q|k|v 合并臂的声明面**（2026-12-10）：单卡 AWQ 档只声明一条
+    /// `qkv_proj`（拆键三条不许同时在册，否则权重双份装载）；TP/非量化档
+    /// 一律回落拆键三发且 `qkv_live = false`。
+    #[test]
+    fn awq_layout_merges_qkv_only_on_single_card() {
+        let ctx1 = LoaderCtx {
+            device_repack: true,
+            ..Default::default()
+        };
+        let l = Qwen4Qsa::new(16, 2, 256, 2048, 1e-6, QuantPlan::W4A16Awq);
+        let keys: Vec<String> = l
+            .layout(&ctx1)
+            .wants()
+            .iter()
+            .map(|w| w.key.clone())
+            .collect();
+        assert!(
+            keys.iter().any(|k| k == "qkv_proj.packed_raw"),
+            "合并臂缺 qkv_proj.packed_raw: {keys:?}"
+        );
+        for k in ["q_proj", "k_proj", "v_proj"] {
+            assert!(
+                !keys.iter().any(|w| w.starts_with(&format!("{k}.")) || w == k),
+                "合并臂不得再声明 {k}: {keys:?}"
+            );
+        }
+        assert!(
+            l.qkv_live.load(std::sync::atomic::Ordering::Relaxed),
+            "单卡 AWQ 档合并臂必须生效"
+        );
+
+        // TP 档（shard = 2）：回落三条拆键，合并臂不生效
+        let ctx2 = LoaderCtx {
+            shard: 2,
+            device_repack: true,
+            ..Default::default()
+        };
+        let l2 = Qwen4Qsa::new(8, 1, 256, 2048, 1e-6, QuantPlan::W4A16Awq);
+        let keys2: Vec<String> = l2
+            .layout(&ctx2)
+            .wants()
+            .iter()
+            .map(|w| w.key.clone())
+            .collect();
+        assert!(
+            !keys2.iter().any(|k| k.starts_with("qkv_proj")),
+            "TP 档不得声明合并键: {keys2:?}"
+        );
+        for k in ["q_proj", "k_proj", "v_proj"] {
+            assert!(
+                keys2.iter().any(|w| w.starts_with(&format!("{k}."))),
+                "TP 档缺 {k}: {keys2:?}"
+            );
+        }
+        assert!(!l2.qkv_live.load(std::sync::atomic::Ordering::Relaxed));
+
+        // F16 档：合并 Linear 构造期就不建（源侧不供给虚拟键）
+        let l3 = Qwen4Qsa::new(16, 2, 256, 2048, 1e-6, QuantPlan::F16);
+        let _ = l3.layout(&ctx1);
+        assert!(!l3.qkv_live.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(l3.qkv.is_none(), "F16 档不应建合并 Linear");
     }
 
     #[test]
@@ -970,5 +1107,164 @@ mod tests {
         let out = l.forward_with_selection(&xs, &ForwardCtx::minimal(2), &sel, &valid);
         assert_eq!(out.shape(), [2, 8]);
         assert!(out.is_poisoned());
+    }
+
+    /// **合并 q|k|v 对拍门**（2026-12-10，GPU + 真检查点）：
+    /// A = 一条 `qkv_proj` bank（装载期按 n 维拼接 → 单发 marlin）
+    /// B = q_proj/k_proj/v_proj 三条拆键。
+    ///
+    /// 判据 = **噪声/信号 RMS < 1e-3**：n 变 ⇒ marlin 的 `determine_exec_config`
+    /// 选不同 tile / k-slice 数 ⇒ 累加次序变，末位 f16 舍入差 1 ULP（实测量级
+    /// 10⁻⁴）；段界/拼接顺序错是 ≥10⁻¹ 量级，阈值留了 6× 余量又不漏抓。
+    ///
+    /// 跑法：`OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_AWQ=<Qwen4-35B-A3B-AWQ-INT4> \
+    ///        cargo test -p owl-models --lib gpu_merged_qkv_matches_split -- --nocapture`
+    #[tokio::test]
+    async fn gpu_merged_qkv_matches_split() {
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let Some(dir) = std::env::var_os("OWL_QWEN4_AWQ") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_AWQ 未设（AWQ-INT4 目录）");
+            return;
+        };
+        let dir = dir.to_string_lossy().to_string();
+        // 与 Qwen4-35B-A3B 同尺（hq=16, hkv=2, hd=256, hidden=2048）
+        let (hq, hkv, hd, hidden) = (16usize, 2usize, 256usize, 2048usize);
+        let (qw, kw) = (hq * hd * 2, hkv * hd);
+        // 第 3 层是 full-attention（`full_attention_interval = 4`）；该检查点里
+        // q/k/v/o 是**裸 bf16**（未 pack）⇒ 走 F16 RTN 合并臂（生产同路）。
+        let prefix = "model.language_model.layers.3.self_attn.";
+
+        /// 两条臂共用同一个 key 前缀包装（键 = 层内局部键）。
+        enum Arm<'a> {
+            Merged(&'a Linear),
+            Split(&'a Linear, &'a Linear, &'a Linear),
+        }
+        struct Prefixed<'a> {
+            arm: Arm<'a>,
+            prefix: &'a str,
+        }
+        impl crate::module::Loadable for Prefixed<'_> {
+            fn layout(&self, ctx: &LoaderCtx) -> crate::module::LoaderOps {
+                let ops = match &self.arm {
+                    Arm::Merged(l) => l.layout(ctx),
+                    Arm::Split(a, b, c) => a.layout(ctx).chain(b.layout(ctx)).chain(c.layout(ctx)),
+                };
+                let p = self.prefix.to_string();
+                ops.map_keys(move |k| format!("{p}{k}"))
+            }
+        }
+
+        let q = Linear::new("q_proj", qw, hidden, QuantPlan::W4A16Awq);
+        let k = Linear::new("k_proj", kw, hidden, QuantPlan::W4A16Awq);
+        let v = Linear::new("v_proj", kw, hidden, QuantPlan::W4A16Awq);
+        let qkv = Linear::new("qkv_proj", qw + 2 * kw, hidden, QuantPlan::W4A16Awq);
+        let _ctx_load = LoaderCtx {
+            device_repack: true,
+            ..Default::default()
+        };
+
+        let ms = [1usize, 5];
+        let mut got: Vec<Vec<Vec<f32>>> = vec![Vec::new(), Vec::new()];
+        for pi in 0..2 {
+            let mut gpu = gpu_client().await;
+            let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+            let arm = if pi == 0 {
+                Arm::Merged(&qkv)
+            } else {
+                Arm::Split(&q, &k, &v)
+            };
+            let comp = Prefixed { arm, prefix };
+            let manifest = crate::formats::load::load_from_dir(
+                std::path::Path::new(&dir),
+                &mut gpu,
+                &comp,
+                opts,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("臂 {pi} 装载失败: {e}"));
+            let keys: Vec<String> = manifest.entries().iter().map(|e| e.key.clone()).collect();
+            eprintln!("[qkv-ab] 臂{pi} 装载 {} 键", keys.len());
+            if pi == 0 {
+                assert!(
+                    keys.iter().any(|k| k.contains("self_attn.qkv_proj")),
+                    "合并臂必须声明 qkv_proj 虚拟键；实得 {keys:?}"
+                );
+            } else {
+                assert!(
+                    !keys.iter().any(|k| k.contains("qkv_proj")),
+                    "拆键臂不得出现合并键；实得 {keys:?}"
+                );
+            }
+            for &m in &ms {
+                let xb: Vec<u8> = (0..m * hidden)
+                    .flat_map(|i| {
+                        let val = ((i as f32) * 0.011).sin() * 0.6;
+                        half::f16::from_f32(val).to_le_bytes()
+                    })
+                    .collect();
+                let x = TensorOps::from_host(Dtype::F16, vec![m, hidden], &xb);
+                let fctx = ForwardCtx::minimal(m);
+                // 两臂都收成 [m, qw + 2·kw] 的参考排布（合并臂中间段未物化时
+                // 按段收取再拼；这里直接在**合并臂**上收全宽，拆键臂按段收）。
+                // 两臂都收成 [m, qw + 2·kw] 的行主序（拆键臂按 row 交错拼，
+                // 与合并臂的平铺序一致 —— m=1 时两者退化成块拼接）。
+                let flat: Vec<f32> = if pi == 0 {
+                    let raw = qkv.forward(&x, &fctx);
+                    crate::testkit::harvest_f16(&mut gpu, &raw).await
+                } else {
+                    let a = q.forward(&x, &fctx);
+                    let a = crate::testkit::harvest_f16(&mut gpu, &a).await;
+                    let b = k.forward(&x, &fctx);
+                    let b = crate::testkit::harvest_f16(&mut gpu, &b).await;
+                    let c = v.forward(&x, &fctx);
+                    let c = crate::testkit::harvest_f16(&mut gpu, &c).await;
+                    let mut out = Vec::with_capacity(m * (qw + 2 * kw));
+                    for r in 0..m {
+                        out.extend_from_slice(&a[r * qw..(r + 1) * qw]);
+                        out.extend_from_slice(&b[r * kw..(r + 1) * kw]);
+                        out.extend_from_slice(&c[r * kw..(r + 1) * kw]);
+                    }
+                    out
+                };
+                got[pi].push(flat);
+            }
+            gpu.close().await.expect("关机");
+        }
+        for (mi, &m) in ms.iter().enumerate() {
+            let (a, b) = (&got[0][mi], &got[1][mi]);
+            assert_eq!(
+                a.len(),
+                m * (qw + 2 * kw),
+                "合并臂输出宽度不符（m={m}）"
+            );
+            assert_eq!(a.len(), b.len(), "元素数不等（m={m}）");
+            let n = a.len();
+            let rms = (a.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / n as f64).sqrt();
+            let maxd = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .fold(0.0f64, f64::max);
+            let d: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .sum::<f64>()
+                / n as f64;
+            let noise = d / rms.max(1e-9);
+            let nan = a.iter().filter(|v| !v.is_finite()).count();
+            eprintln!(
+                "[qkv-ab] m={m}: 噪声/信号 RMS = {noise:.6} | max|Δ| = {maxd:.3e} | 信号 RMS = {rms:.4} | 非有限 {nan}"
+            );
+            assert_eq!(nan, 0, "合并臂输出含非有限值");
+            assert!(
+                noise < 1e-3,
+                "合并 q|k|v 与拆键偏差过大（m={m}, {noise:.6}）—— 段界/拼接错量级 ≫ 10⁻¹"
+            );
+        }
     }
 }

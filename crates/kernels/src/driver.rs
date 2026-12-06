@@ -412,6 +412,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.dense_gemm_w4a16_g32_f16" => {
             elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3))
         }
+        "elems.dense_gemv_w4a16_g32_f16" => {
+            elems::dense_gemv_w4a16_g32_f16(ax(0), ax(1))
+        }
+        "elems.dense_gemv_w4a16_g32_g_f16" => {
+            elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1))
+        }
 
         "elems.moe_expert_gemm_w4a8_f16" => {
             elems::moe_expert_gemm_w4a8(ax(0), ax(1), ax(2), ax(3), ax(4))
@@ -4137,6 +4143,37 @@ pub mod elems {
         KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32F16>(Shape {
             grid: ((rows / 32) as u32, 1, 1),
             block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **dense W4A16 g32 的 m=1 GEMV**（`owl_gemv_w4a16_g32_f16`）：
+    /// `grid = (ceil(rows/8), 1)`、block 256、`smem = cols × 2 B`（x 一行）。
+    /// 前提：`cols % 1024 == 0`（warp-step 1024 k，尾块靠 lane 界判；
+    /// 生产 2048/8192 满足）、`cols % 32 == 0`、`rows ≥ 1`。
+    pub fn dense_gemv_w4a16_g32_f16(rows: usize, cols: usize) -> KernelPick {
+        assert!(rows >= 1, "dense gemv: rows 必须 ≥ 1");
+        assert!(cols % 32 == 0, "dense gemv 要求 cols % 32 == 0（得 {cols}）");
+        assert!(
+            cols * 2 <= 48 * 1024,
+            "dense gemv: cols {cols} 的 x 行（{} B）超过 48KB smem",
+            cols * 2
+        );
+        KernelPick::of::<crate::ops::elems::DenseGemvW4a16G32F16>(Shape {
+            grid: (rows.div_ceil(8) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: (cols * 2) as u32,
+        })
+    }
+
+    /// **dense W4A16 g32 GEMV（x 直读 global 版）**：`grid=(ceil(rows/8),1)`、
+    /// block 256、无 smem（x 走 L2；实测全面不劣于 staging 版）。
+    pub fn dense_gemv_w4a16_g32_g_f16(rows: usize, cols: usize) -> KernelPick {
+        assert!(rows >= 1, "dense gemv(g): rows 必须 ≥ 1");
+        assert!(cols % 32 == 0, "dense gemv(g) 要求 cols % 32 == 0（得 {cols}）");
+        KernelPick::of::<crate::ops::elems::DenseGemvW4a16G32GF16>(Shape {
+            grid: (rows.div_ceil(8) as u32, 1, 1),
+            block: (256, 1, 1),
             smem: 0,
         })
     }
