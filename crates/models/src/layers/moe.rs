@@ -315,9 +315,6 @@ pub fn routed_forward(
     if t == 0 {
         return bad("SparseMoe: tokens 必须 >= 1".into());
     }
-    let k = spec.top_k;
-    let e = spec.num_experts;
-    let slots = t * k;
     let x2 = xs.reshape(vec![t, spec.hidden]);
     let x16 = if x2.dtype == Dtype::BF16 {
         crate::layers::cast_16(&x2, Dtype::F16)
@@ -326,10 +323,36 @@ pub fn routed_forward(
     } else {
         return bad(format!("SparseMoe: 激活只接 F16/BF16，得到 {:?}", x2.dtype));
     };
-
-    // router：F32 权重 + F32 激活。
     let x32 = cast_f16_f32(&x16);
-    let logits = router_logits(&x32, router);
+    routed_forward_pre(spec, &x16, &x32, router, bank)
+}
+
+/// 预化输入版（2026-12-09）：`x16/x32` 由调用方一次算好 —— router 与
+/// shared gate 共用同一份 f32 激活（旧版每层化两遍，80 发/步）。
+pub fn routed_forward_pre(
+    spec: MoeSpec,
+    x16: &TensorOps,
+    x32: &TensorOps,
+    router: &TensorOps,
+    bank: &ExpertBankTensors,
+) -> TensorOps {
+    let t: usize = x16.shape().first().copied().unwrap_or(0);
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, spec.hidden], detail);
+    if !spec.supports_fp8_bank() {
+        return bad(format!(
+            "SparseMoe: FP8 bank 要求 hidden/intermediate 都是 128 的整倍，得 hidden={}, inter={}",
+            spec.hidden, spec.intermediate
+        ));
+    }
+    if t == 0 {
+        return bad("SparseMoe: tokens 必须 >= 1".into());
+    }
+    let k = spec.top_k;
+    let e = spec.num_experts;
+    let slots = t * k;
+
+    // router：F32 权重 + F32 激活（x32 由调用方复用）。
+    let logits = router_logits(x32, router);
     // router 输出是**平面**布局 [2, T*K]：前段权重、后段 expert 下标。
     // （行内交错 [T,2K] 需要额外一趟 compact 核才能喂 offsets/dispatch，
     // 平面布局直接切片 —— 见 `route()` 的文档。）
@@ -449,6 +472,18 @@ fn add_shared(
     hidden: usize,
 ) -> TensorOps {
     let shared16 = crate::layers::cast_16(shared, Dtype::F16);
+    // **四节点链合一**（2026-12-09）：cast_f32_f16 + head_gate_expand +
+    // sigmoid_gate_mul + add ⇒ 一发 `owl_add_shared_gated_f16`；核内逐步
+    // 复现 f16 舍入（门 = add_shared_gated_matches_chain）。非 F16 回落旧链。
+    if shared16.dtype == Dtype::F16 && sg_logits.dtype == Dtype::F32 {
+        return TensorOps::call(SemanticKernel::AddSharedGated)
+            .arg(routed)
+            .arg(&shared16)
+            .arg(&sg_logits.reshape(vec![tokens]))
+            .arg_usize(tokens)
+            .arg_usize(hidden)
+            .with_shape(Dtype::F16, vec![tokens, hidden]);
+    }
     let sg16 = cast_f32_f16(sg_logits).reshape(vec![tokens]);
     let gate = TensorOps::call(SemanticKernel::HeadGateExpand)
         .arg(&sg16)
@@ -478,13 +513,18 @@ impl Module for SparseMoe {
         }
         let t: usize = xsh[..xsh.len() - 1].iter().product();
         let x2 = xs.reshape(vec![t, self.spec.hidden]);
+        // **一次铸边界**（2026-12-09）：router 与 shared gate 共用 x16/x32。
+        let x16 = crate::layers::cast_16(&x2, Dtype::F16);
+        let x32 = cast_f16_f32(&x16);
         let routed = match (&self.bank, self.paged.as_ref()) {
             (BankMode::Full(b), _) => {
-                routed_forward(self.spec, &x2, &self.router.decl(), &b.tensors())
+                routed_forward_pre(self.spec, &x16, &x32, &self.router.decl(), &b.tensors())
             }
             (BankMode::Paged, Some(ps)) => match ctx.paged {
                 Some(layer) => {
-                    paged::routed_forward_paged(self.spec, &x2, &self.router.decl(), layer, ps)
+                    paged::routed_forward_paged_pre(
+                        self.spec, &x16, &x32, &self.router.decl(), layer, ps,
+                    )
                 }
                 None => TensorOps::poisoned(
                     Dtype::F16,
@@ -503,9 +543,8 @@ impl Module for SparseMoe {
         }
 
         // shared expert：跟随模型 dtype；输出铸到路由核的 F16 域再相加。
+        // **x16/x32 复用**（2026-12-09）：上方路由已一次算好，这里不再重化。
         let shared = self.shared.forward(&x2, ctx);
-        let x16 = crate::layers::cast_16(&x2, Dtype::F16);
-        let x32 = cast_f16_f32(&x16);
         let sg_logits = x32.matmul_nt(&self.shared_gate.decl()); // [T,1] F32
         let y16 = if t <= 16 {
             add_shared_fused(&routed, &shared, &sg_logits, t, self.spec.hidden)
@@ -1206,6 +1245,46 @@ mod tests {
         }
         eprintln!("[add-shared] 不同 {bad}/{} 元素, max|Δ|={worst:.3e}", old.len());
         assert_eq!(bad, 0, "fused add_shared 必须与旧链逐位一致");
+    }
+
+    /// 融合收尾 `add_shared` 与旧四节点链**逐位一致**（t>16 路径）
+    #[owl_test(gpu)]
+    async fn add_shared_gated_matches_chain() {
+        use crate::testkit::{f32b, gpu_client, harvest_f16};
+        for h in [2048usize, 4usize] {
+            let t = 3usize;
+            let hb = |seed: f32| -> Vec<u8> {
+                (0..t * h)
+                    .flat_map(|i| {
+                        let v = ((i as f32 + seed) * 0.013).sin() * 2.5;
+                        half::f16::from_f32(v).to_le_bytes()
+                    })
+                    .collect()
+            };
+            let routed = TensorOps::from_host(Dtype::F16, vec![t, h], &hb(1.0));
+            let shared = TensorOps::from_host(Dtype::F16, vec![t, h], &hb(2.0));
+            let sg = TensorOps::from_host(Dtype::F32, vec![t, 1], &f32b(&[0.7, -1.3, 2.1]));
+            let chain = {
+                let sg16 = cast_f32_f16(&sg).reshape(vec![t]);
+                let gate = TensorOps::call(SemanticKernel::HeadGateExpand)
+                    .arg(&sg16)
+                    .arg_usize(t * h)
+                    .arg_usize(h)
+                    .with_shape(Dtype::F16, vec![t, h]);
+                let gated = TensorOps::call(SemanticKernel::GateMul)
+                    .arg(&gate)
+                    .arg(&shared)
+                    .arg_usize(t * h)
+                    .with_shape(Dtype::F16, vec![t, h]);
+                routed.add(&gated)
+            };
+            let fused = add_shared(&routed, &shared, &sg, t, h);
+            let mut gpu = gpu_client().await;
+            let a = harvest_f16(&mut gpu, &chain).await;
+            let b = harvest_f16(&mut gpu, &fused).await;
+            assert_eq!(a, b, "add_shared 融合与四节点链不逐位一致 (h={h})");
+            gpu.close().await.expect("gpu close");
+        }
     }
 
     #[test]

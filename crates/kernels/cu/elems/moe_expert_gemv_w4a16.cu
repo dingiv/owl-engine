@@ -181,3 +181,76 @@ extern "C" __global__ void owl_moe_expert_gemv_w4a16_f16(
         __syncthreads();
     }
 }
+
+extern "C" __global__ void owl_moe_expert_gemv_w4a16_gsrc_f16(
+    const __half* __restrict__ xe,        // [T, cols]（本档 = token 序，行由 src_row 取）
+    const float* __restrict__ off,        // [E+1]
+    const float* __restrict__ src_row,    // [n]（token 行号；gather 折进）
+    const unsigned char* __restrict__ w,  // [E*rows, cols/2] nibble
+    const unsigned short* __restrict__ s, // [E*rows, groups] bf16
+    const unsigned* __restrict__ zp,      // [E*ceil(rows/8), groups] int4-packed
+    const int n, const int rows, const int cols, const int groups, const int e,
+    const int qsplit, const int rpw, __half* __restrict__ ye) {
+    extern __shared__ unsigned char xs_raw[];
+    __half* xs = reinterpret_cast<__half*>(xs_raw);
+    __shared__ float red[OWL_W4G_WARPS * 8];
+
+    const int r = (int)blockIdx.y;
+    if (r >= n) return;
+    int lo = 0, hi = e;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((int)off[mid] <= r) lo = mid; else hi = mid;
+    }
+    const int ex = lo;
+    if ((float)r >= off[ex + 1]) return;
+
+    // blockDim.y = 每个 CTA 的「warp 行组」数；一行组 = 4 个 warp
+    // （qsplit=1 时 4 行）。增大 y 减少 CTA 数并摊薄 xe 行重复搬。
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int rows_per_row = OWL_W4G_WARPS / qsplit;
+    const int rows_per_cta = rows_per_row * (int)blockDim.y * rpw;
+    const int row0 = (int)blockIdx.x * rows_per_cta;
+    const int stid = tid + (int)threadIdx.y * (int)blockDim.x;
+    const int snthreads = (int)(blockDim.x * blockDim.y);
+
+    owl_w4g_stage(xe + (size_t)(int)src_row[r] * cols, xs, cols, stid, snthreads);
+    __syncthreads();
+
+    const int row_local = (int)threadIdx.y * rows_per_row + warp / qsplit;
+    const int q = warp % qsplit;
+    const int row_base = row0 + row_local * rpw;
+    for (int k = 0; k < rpw; ++k) {
+        const int row = row_base + k;
+        if (row >= rows) break;
+        const size_t bank_row = (size_t)ex * (size_t)rows + (size_t)row;
+        // zp 的打包行号是 **expert 内**的 out 行（每 8 行一字）
+        const unsigned* zrow =
+            zp + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups +
+            (size_t)(row >> 3) * (size_t)groups;
+        float acc = owl_w4g_lane_acc(w + bank_row * (size_t)(cols / 2),
+                                     s + bank_row * (size_t)groups, zrow, xs, cols, groups,
+                                     lane, q, qsplit, 4 * (row & 7));
+#pragma unroll
+        for (int off2 = 16; off2 > 0; off2 >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, off2);
+        if (qsplit == 1) {
+            if (lane == 0) ye[(size_t)r * rows + row] = __float2half(acc);
+        } else if (lane == 0) {
+            red[row_local * qsplit + q] = acc;
+        }
+        if (qsplit == 1) continue;
+        __syncthreads();
+        if (tid < rows_per_cta) {
+            const int rr = row0 + tid;
+            if (rr < rows) {
+                float sum = 0.0f;
+                for (int i = 0; i < qsplit; ++i) sum += red[tid * qsplit + i];
+                ye[(size_t)r * rows + rr] = __float2half(sum);
+            }
+        }
+        __syncthreads();
+    }
+}

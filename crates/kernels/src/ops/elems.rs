@@ -1403,6 +1403,38 @@ impl KernelSpec for MoeExpertGemvW4a16F16 {
 
 pub static MOE_EXPERT_GEMV_W4A16_F16: KernelMeta = meta_of::<MoeExpertGemvW4a16F16>();
 
+/// `owl_moe_expert_gemv_w4a16_gsrc_f16` —— decode GEMV 的 A 行映射版
+/// （gather 折进：A 行 r 读 `xe[src_row[r]]`；src_row 线格式 = F32 行号）
+pub struct MoeExpertGemvW4a16GsrcF16;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for MoeExpertGemvW4a16GsrcF16 {
+    const ENTRY: &'static str = "owl_moe_expert_gemv_w4a16_gsrc_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_gemv_w4a16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_in("src_row", Dtype::F32, 1),
+        Param::t_in("w", Dtype::U8, 2),
+        Param::t_in("s", Dtype::BF16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::i32("e"),
+        Param::i32("qsplit"),
+        Param::i32("rpw"),
+        Param::t_out("ye", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_EXPERT_GEMV_W4A16_GSRC_F16: KernelMeta =
+    meta_of::<MoeExpertGemvW4a16GsrcF16>();
+
 /// `owl_moe_expert_gemv_w4a16_f16scale_f16` —— 同 GEMV，scale 走 **F16**
 /// （dense g32 bank）。
 pub struct MoeExpertGemvW4a16F16Scale;
@@ -2061,6 +2093,31 @@ impl KernelSpec for HcMixGateF16 {
 
 pub static HC_MIX_GATE_F16: KernelMeta = meta_of::<HcMixGateF16>();
 
+/// `owl_hc_mix_gate_inject_f16` —— mix_gate + inject 合流（2026-12-09）：
+/// `out = (1/HC)Σ_c xn[c]·σ(up[c])`；segment 0 另写 `inj[HC,T] = 2σ(dot/HC)`
+pub struct HcMixGateInjectF16;
+
+#[kernel_tags("dom.elem", "role.elem")]
+impl KernelSpec for HcMixGateInjectF16 {
+    const ENTRY: &'static str = "owl_hc_mix_gate_inject_f16";
+    const SRC: &'static str = "cu/elems/hc_inject_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xn", Dtype::F16, 2),
+        Param::t_in("up", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_inout("inj", Dtype::F16, 2),
+        Param::sz("t"),
+        Param::sz("h"),
+        Param::sz("hc"),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HC_MIX_GATE_INJECT_F16: KernelMeta = meta_of::<HcMixGateInjectF16>();
+
 /// `owl_scale_{f16,bf16}` —— 逐元素乘常数(成对指数移位;见 `cu/elems/scale.cu`
 /// 头注:GGUF 块型 GEMM 的 F16 输出上限 65504 × BF16 草稿域 = 必须缩放)
 pub struct ScaleF16;
@@ -2099,6 +2156,50 @@ impl KernelSpec for ScaleBf16 {
 
 pub static SCALE_F16: KernelMeta = meta_of::<ScaleF16>();
 pub static SCALE_BF16: KernelMeta = meta_of::<ScaleBf16>();
+
+/// `owl_scale_silu_f16` —— 逐元素 `silu(x * scale)`（scale 落盘一次 f16，
+/// 与 `owl_scale_f16` 后接 `owl_silu_f16` 逐位一致；HC 链专用）
+pub struct ScaleSiluF16;
+
+#[kernel_tags("dom.elem", "role.elem")]
+impl KernelSpec for ScaleSiluF16 {
+    const ENTRY: &'static str = "owl_scale_silu_f16";
+    const SRC: &'static str = "cu/elems/scale_silu.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 0),
+        Param::i32("n"),
+        Param::f32("scale"),
+        Param::t_out("out", Dtype::F16, 0),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static SCALE_SILU_F16: KernelMeta = meta_of::<ScaleSiluF16>();
+
+/// `owl_add_shared_gated_f16` —— MoE shared-expert 收尾融合：
+/// `routed + shared·σ(f16(sg))`，逐位等价 cast→expand→gate_mul→add 四节点链
+pub struct AddSharedGatedF16;
+
+#[kernel_tags("dom.elem", "role.elem")]
+impl KernelSpec for AddSharedGatedF16 {
+    const ENTRY: &'static str = "owl_add_shared_gated_f16";
+    const SRC: &'static str = "cu/elems/add_shared_gated.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("routed", Dtype::F16, 2),
+        Param::t_in("shared", Dtype::F16, 2),
+        Param::t_in("sg", Dtype::F32, 1),
+        Param::sz("tokens"),
+        Param::sz("hidden"),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static ADD_SHARED_GATED_F16: KernelMeta = meta_of::<AddSharedGatedF16>();
 pub static CAST_F16_BF16: KernelMeta = meta_of::<CastF16Bf16>();
 pub static CAST_BF16_F16: KernelMeta = meta_of::<CastBf16F16>();
 pub static CONCAT_ROWS_F16: KernelMeta = meta_of::<ConcatRowsF16>();

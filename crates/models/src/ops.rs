@@ -166,6 +166,8 @@ pub enum SemanticKernel {
     MoeExpertGateUpSiluW4a16V2F16,
     /// **MoE expert W4A16 GEMV**（decode；一 warp 一行）
     MoeExpertGemvW4a16F16,
+    /// GEMV 的 A 行映射版（gather 折进 decode；src_row F32）
+    MoeExpertGemvW4a16GsrcF16,
     /// 同上，scale = F16（dense g32 bank；HC down 小矩阵）
     MoeExpertGemvW4a16F16Scale,
     /// HC down 专用：单 expert、无 off
@@ -218,6 +220,8 @@ pub enum SemanticKernel {
     HcInject,
     /// **Qwen4 HC mix gate/mean**：4 stream gate + mean（输出 [T,H]）
     HcMixGate,
+    /// HC mix_gate + inject 合流（2026-12-09；segment 0 额外写 [HC,T] 标量表）
+    HcMixGateInject,
     /// 4-stream group RMSNorm×(1+w) 直接写 [T,4H]
     HcNormConcat,
     /// 4-stream `stream[c]+block_out*injection[c]` 单核
@@ -363,6 +367,11 @@ pub enum SemanticKernel {
     CastF16Bf16,
     /// 逐元素乘常数(f16/bf16;GGUF 草稿 GEMM 的成对指数移位)
     Scale,
+    /// 逐元素 `silu(x·scale)`（scale 落盘 f16 一次；HC 链专用，逐位等价于
+    /// `Scale` 后接 `Silu`）
+    ScaleSilu,
+    /// MoE shared-expert 收尾：`routed + shared·σ(f16(sg))`（四节点链合一）
+    AddSharedGated,
     /// bf16 → f16 铸边界(草稿采样前)
     CastBf16F16,
     /// 设备侧贪心 argmax(采样;输出 [1] f32 索引数值)
@@ -590,6 +599,9 @@ impl SemanticKernel {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_f16"
             }
             SemanticKernel::MoeExpertGemvW4a16F16 => "elems.moe_expert_gemv_w4a16_f16",
+            SemanticKernel::MoeExpertGemvW4a16GsrcF16 => {
+                "elems.moe_expert_gemv_w4a16_gsrc_f16"
+            }
             SemanticKernel::MoeExpertGemvW4a16F16Scale => {
                 "elems.moe_expert_gemv_w4a16_f16scale_f16"
             }
@@ -616,6 +628,7 @@ impl SemanticKernel {
             SemanticKernel::MoePagedCombineF16 => "elems.moe_paged_combine_f16",
             SemanticKernel::HcInject => "elems.hc_inject_f16",
             SemanticKernel::HcMixGate => "elems.hc_mix_gate_f16",
+            SemanticKernel::HcMixGateInject => "elems.hc_mix_gate_inject_f16",
             SemanticKernel::HcNormConcat => "elems.hc_norm_concat_f16",
             SemanticKernel::HcCombine => "elems.hc_combine4_f16",
             SemanticKernel::SpecAcceptGreedy => "spec.accept_greedy",
@@ -691,6 +704,8 @@ impl SemanticKernel {
             SemanticKernel::TsStamp => "ops.ts_stamp",
             SemanticKernel::CastF16Bf16 => "elems.cast_f16_bf16",
             SemanticKernel::Scale => "elems.scale",
+            SemanticKernel::ScaleSilu => "elems.scale_silu",
+            SemanticKernel::AddSharedGated => "elems.add_shared_gated",
             SemanticKernel::CastBf16F16 => "elems.cast_bf16_f16",
             SemanticKernel::Argmax => "ops.argmax",
             SemanticKernel::ArgmaxVal => "ops.argmax_val",
@@ -1002,6 +1017,8 @@ fn vector_width(name: &str) -> usize {
         | "owl_silu_f16"
         | "owl_scale_f16"
         | "owl_scale_bf16"
+        | "owl_scale_silu_f16"
+        | "owl_add_shared_gated_f16"
         | "owl_head_gate_expand_f16"
         | "owl_narrow_strided_f16" => 8,
         "owl_add_f32" | "owl_mul_f32" | "owl_sigmoid_f32" | "owl_silu_f32" => 4,

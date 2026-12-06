@@ -1028,6 +1028,72 @@ pub fn moe_expert_gemv_w4a16_f16scale(
         .with_shape(Dtype::F16, vec![n, rows])
 }
 
+/// **GEMV 的 A 行映射版**（gather 折进 decode）：A 行 r 读 `xe[src_row[r]]`。
+/// 与 `moe_expert_gemv_w4a16` 比，只多了 `src_row`（F32 行号）一个槽；
+/// 几何/算术完全同源 ⇒ 与「gather + GEMV」逐位一致（门见
+/// `awq_gemv_gsrc_matches_gather`）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemv_w4a16_gsrc(
+    xe: &TensorOps,
+    off: &TensorOps,
+    src_row: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if !cols.is_multiple_of(32) || !rows.is_multiple_of(8) {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc: cols % 32 与 rows % 8 必须为 0，得 {cols}/{rows}"
+        ));
+    }
+    let groups = cols / 32;
+    let want_w = [experts * rows, cols / 2];
+    let want_s = [experts * rows, groups];
+    let want_z = [experts * rows.div_ceil(8), groups];
+    if w.shape() != want_w || scale.shape() != want_s || zp.shape() != want_z {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc: bank 形状不符（w {:?}/{want_w:?}, s {:?}/{want_s:?}, zp {:?}/{want_z:?}）",
+            w.shape(), scale.shape(), zp.shape()
+        ));
+    }
+    if xe.shape().len() != 2 || xe.shape()[1] != cols {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc: xe {:?} 末维必须是 cols={cols}",
+            xe.shape()
+        ));
+    }
+    if src_row.shape() != [n] || src_row.dtype() != Dtype::F32 {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc: src_row {:?}/{:?} 必须是 [n] F32",
+            src_row.shape(),
+            src_row.dtype()
+        ));
+    }
+    let qsplit = owl_kernels::driver::elems::gemv_w4a16_qsplit(cols);
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    TensorOps::call(SemanticKernel::MoeExpertGemvW4a16GsrcF16)
+        .arg(xe)
+        .arg(off)
+        .arg(src_row)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(qsplit as i32)
+        .arg_i32(rpw as i32)
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
 /// **MoE expert GEMV**（decode 形态；与 grouped GEMM 同语义同 bank 布局）。
 ///
 /// 每个 dispatch 行做一次单 token GEMV —— decode 时每个 expert 通常只有

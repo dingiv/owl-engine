@@ -234,6 +234,7 @@ pub(crate) fn decode_step_fused(
     eps_l2: f32,
     eps_norm: f32,
     q_scale: f32,
+    act_silu: bool,
     v2: bool,
 ) -> TensorOps {
     let op = if v2 {
@@ -264,6 +265,7 @@ pub(crate) fn decode_step_fused(
         .arg_f32(eps_l2)
         .arg_f32(eps_norm)
         .arg_f32(q_scale)
+        .arg_i32(act_silu as i32)
         .with_shape(Dtype::F16, vec![batch, nv, vd])
 }
 
@@ -1617,9 +1619,9 @@ impl GatedDeltaNet {
                 ),
             )
         };
-        // 融合核的 norm_act 只实现 silu；Qwen4 的 sigmoid 门必须走非融合臂，
-        // 不能为了发射数把族语义静默改掉。
-        let gated = if fused_decode && self.act_silu {
+        // 融合核的 norm_act 现由 `act_silu` 标量选臂（2026-12-09）：
+        // Qwen3.5 = silu，Qwen4 = sigmoid；语义显式过线，不做静默改写。
+        let gated = if fused_decode {
             let y = decode_step_fused(
                 &q_c,
                 &k_c,
@@ -1642,6 +1644,7 @@ impl GatedDeltaNet {
                 1e-6,
                 self.eps,
                 1.0 / (self.hk_dim as f32).sqrt(),
+                self.act_silu,
                 ctx.env.gdn.fused_decode_v2,
             );
             y.reshape(vec![tokens, value_dim])
@@ -1842,11 +1845,14 @@ mod tests {
     /// padding 槽;state 跨步持久。门控 OWL_TEST_DEVICE)
     #[owl_test(gpu)]
     async fn gpu_decode_step_fused_matches_host() {
-        decode_step_fused_case(false).await; // D1 v1(列并行 4B 装载)
-        decode_step_fused_case(true).await; // D1-v2(float4 行组合并装载;sglang 刺探产物)
+        // 两臂 × 两种 norm_act：silu(Qwen3.5) / sigmoid(Qwen4)
+        decode_step_fused_case(false, true).await;
+        decode_step_fused_case(true, true).await;
+        decode_step_fused_case(false, false).await;
+        decode_step_fused_case(true, false).await;
     }
 
-    async fn decode_step_fused_case(v2: bool) {
+    async fn decode_step_fused_case(v2: bool, act_silu: bool) {
         use crate::contract::DeviceClient;
         let r16 = |x: f32| half::f16::from_f32(x).to_f32();
         let hbytes = |v: &[f32]| -> Vec<u8> {
@@ -2028,14 +2034,18 @@ mod tests {
                             }
                             y[t] = yr;
                         }
-                        // norm_act(×w 非零中心 × silu(z);2026-10-03 立案定谳:
-                        // 旧链 norm_act act_silu=true = silu;本参考曾同融合核
-                        // 一起误写 sigmoid,同错相消致单测全绿盲区)
+                        // norm_act(×w 非零中心 × act(z))：act_silu 显式选臂
+                        // （silu=Qwen3.5 / sigmoid=Qwen4；2026-10-03 同错相消
+                        //  盲区的教训保留在测试全量对拍里）。
                         let nsum: f32 = y.iter().map(|v| v * v).sum();
                         let ninv = 1.0 / ((nsum / vd as f32).max(0.0) + eps_norm).sqrt();
                         for t in 0..vd {
                             let zv = r16(z[bi * value_dim + h * vd + t]);
-                            let actv = zv / (1.0 + (-zv).exp());
+                            let actv = if act_silu {
+                                zv / (1.0 + (-zv).exp())
+                            } else {
+                                1.0 / (1.0 + (-zv).exp())
+                            };
                             out_all[(bi * nv + h) * vd + t] = y[t] * ninv * r16(norm_w[t]) * actv;
                         }
                     }
@@ -2083,6 +2093,7 @@ mod tests {
                     eps_l2,
                     eps_norm,
                     q_scale,
+                    act_silu,
                     v2,
                 );
                 let got = harvest_f16(&mut gpu, &decl).await;

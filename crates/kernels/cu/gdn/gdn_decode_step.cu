@@ -61,6 +61,7 @@ extern "C" __global__ void owl_gdn_decode_step_f16(
     const __half *__restrict__ norm_w,   // [VD](×w 非零中心)
     size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
     float eps_l2, float eps_norm, float q_scale,
+    int act_silu,
     __half *__restrict__ out) {          // [B, HV·VD](末参 = 输出)
     const unsigned int d = (unsigned int)kd;
     if (d != blockDim.x || kd != vd || d == 0 || d > 128) return;
@@ -177,7 +178,8 @@ extern "C" __global__ void owl_gdn_decode_step_f16(
     __syncthreads();
     const float ninv = rsqrtf(fmaxf(warp_sums[0] / (float)vd, 0.0f) + eps_norm);
     const float zv = gdn16_to_float(z[b * value_dim + h * vd + tid]);
-    const float actv = zv / (1.0f + __expf(-zv));
+    const float actv = act_silu ? (zv / (1.0f + __expf(-zv)))
+                               : (1.0f / (1.0f + __expf(-zv)));
     out[(b * nv + h) * vd + tid] =
         gdn16_from_float(y_reg * ninv * gdn16_to_float(norm_w[tid]) * actv);
 }
@@ -211,6 +213,7 @@ extern "C" __global__ void owl_gdn_decode_step_v2_f16(
     const __half *__restrict__ norm_w,
     size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
     float eps_l2, float eps_norm, float q_scale,
+    int act_silu,
     __half *__restrict__ out) {
     const unsigned int d = (unsigned int)vd;
     if (d != blockDim.x || kd != vd || d == 0 || d > 128 || (d & 3)) return;
@@ -372,7 +375,8 @@ extern "C" __global__ void owl_gdn_decode_step_v2_f16(
     __syncthreads();
     const float ninv = rsqrtf(fmaxf(warp_sums[0] / (float)vd, 0.0f) + eps_norm);
     const float zv = gdn16_to_float(z[b * value_dim + h * vd + tid]);
-    const float actv = zv / (1.0f + __expf(-zv));
+    const float actv = act_silu ? (zv / (1.0f + __expf(-zv)))
+                               : (1.0f / (1.0f + __expf(-zv)));
     out[(b * nv + h) * vd + tid] =
         gdn16_from_float(y_reg * ninv * gdn16_to_float(norm_w[tid]) * actv);
 }

@@ -427,6 +427,9 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_expert_gate_up_silu_w4a16_v2_f16" => {
             elems::moe_expert_gate_up_silu_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
         }
+        "elems.moe_expert_gemv_w4a16_gsrc_f16" => {
+            elems::moe_expert_gemv_w4a16_gsrc_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+        }
         "elems.moe_expert_gemv_w4a16_f16" => elems::moe_expert_gemv_w4a16_f16(
             ax(0), ax(1), ax(2), ax(3), ax(4),
         ),
@@ -463,6 +466,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // aux = [t, h, hc]；grid = (t, hc, 1)
         "elems.hc_inject_f16" => elems::hc_inject(dt, ax(0), ax(2)),
         "elems.hc_mix_gate_f16" => elems::hc_mix_gate(dt, ax(0), ax(1)),
+        "elems.hc_mix_gate_inject_f16" => elems::hc_mix_gate_inject(dt, ax(0), ax(1)),
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
         "elems.moe_combine_cpu_f16" => elems::moe_combine_cpu(ax(0), ax(1), ax(2)),
@@ -486,6 +490,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "ops.topk32_merge" => ops::topk32_merge(ax(0)),
         "ops.sigmoid_gate_mul" => attn::gate_mul(dt),
         "elems.scale" => elems::scale(dt),
+        "elems.scale_silu" => elems::scale_silu(dt),
+        "elems.add_shared_gated" => elems::add_shared_gated(dt),
         "elems.cast_f16_bf16" => elems::cast_dir(false),
         "elems.cast_bf16_f16" => elems::cast_dir(true),
         "dflash.select" => dflash::select(ax(0) != 0), // aux = [bf16](输入侧;输出恒 f32)
@@ -3427,6 +3433,23 @@ pub mod elems {
         }
     }
 
+    /// MoE shared-expert 收尾：`routed + shared·σ(f16(sg))`（四节点链合一）
+    pub fn add_shared_gated(dt: DType) -> KernelPick {
+        match dt {
+            DType::F16 => KernelPick::of::<crate::ops::elems::AddSharedGatedF16>(SENTINEL_1D),
+            other => panic!("owl_add_shared_gated 只有 f16 变体(dt={other:?})"),
+        }
+    }
+
+    /// 逐元素 `silu(x * scale)`（scale 按 f16 落盘一次，逐位等价于
+    /// `scale` 核后接 `silu` 核；HC 链专用）
+    pub fn scale_silu(dt: DType) -> KernelPick {
+        match dt {
+            DType::F16 => KernelPick::of::<crate::ops::elems::ScaleSiluF16>(SENTINEL_1D),
+            other => panic!("owl_scale_silu 只有 f16 变体(dt={other:?})"),
+        }
+    }
+
     pub fn cast_f16_f32(dt: DType) -> KernelPick {
         assert!(matches!(dt, DType::F32), "cast_f16_f32 出 f32,得 {dt:?}");
         KernelPick::of::<crate::ops::elems::CastF16F32>(SENTINEL_1D)
@@ -4241,6 +4264,24 @@ pub mod elems {
         })
     }
 
+    /// MoE expert W4A16 GEMV 的 A 行映射版（gather 折进；src_row 线格式 F32）。
+    pub fn moe_expert_gemv_w4a16_gsrc_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+        experts: usize,
+    ) -> KernelPick {
+        let qsplit = 1usize;
+        let rpw = gemv_w4a16_rpw(cols);
+        let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
+        KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16GsrcF16>(Shape {
+            grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
+            block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
+            smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
     /// MoE combine（f16 生产臂）：`aux = [tokens, top_k, hidden]`。
     pub fn moe_combine_f16(tokens: usize, top_k: usize, hidden: usize) -> KernelPick {
         assert!(
@@ -4405,6 +4446,19 @@ pub mod elems {
         assert!(hc == 4, "hc_inject 融合核是 hc==4 专用（4 个累加器编译期展开）");
         KernelPick::of::<crate::ops::elems::HcInjectF16>(Shape {
             grid: (t as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// Qwen4 HC mix_gate+inject 合流：`aux=[t,h,hc]`，grid=`(t, ceil(h/512))`，
+    /// block **256**（inject 段的归约把 blockDim 写进公式 ⇒ 必须与旧 inject 一致）。
+    pub fn hc_mix_gate_inject(dt: DType, t: usize, h: usize) -> KernelPick {
+        assert!(matches!(dt, DType::F16), "hc_mix_gate_inject 仅有 f16 变体");
+        assert!(t >= 1 && h >= 1, "hc_mix_gate_inject 要求 t,h >= 1");
+        let col = 512usize;
+        KernelPick::of::<crate::ops::elems::HcMixGateInjectF16>(Shape {
+            grid: (t as u32, h.div_ceil(col) as u32, 1),
             block: (256, 1, 1),
             smem: 0,
         })

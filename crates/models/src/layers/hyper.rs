@@ -266,28 +266,58 @@ impl HyperConnection {
             (normed, xn)
         };
         let low = self.down.forward(&normed, ctx);
-        let low = scale16(&low, 1.0 / self.hc as f32).silu();
+        // scale→silu 双小核合一（2026-12-09；F16 臂，逐位等价旧链）
+        let low = if low.dtype == crate::contract::Dtype::F16 {
+            crate::layers::scale_silu16(&low, 1.0 / self.hc as f32)
+        } else {
+            scale16(&low, 1.0 / self.hc as f32).silu()
+        };
 
         // up 输出 [T, HC*H]；逐 stream 切出 gate 再与 xn 相乘。
         let up = self.up.forward(&low, ctx);
         // **融合**：4×narrow + 4×sigmoid_gate_mul + 3×add + scale（11 节点）
         // → 1 发 `owl_hc_mix_gate_f16`。语义不变，只是把逐 stream 的
         // 广播/求和收进一个核；非 F16 仍走旧链并最终毒化。
-        let mixed = if fuse {
-            TensorOps::call(SemanticKernel::HcMixGate)
-                .arg(&normed)
-                .arg(&up)
-                .arg_usize(t)
-                .arg_usize(self.hidden)
-                .arg_usize(self.hc)
-                // aux[1] = H：driver 用它算列段切分的 grid（2026-12-08）
-                .aux(&[t, self.hidden])
-                .with_shape(dt, vec![t, self.hidden])
+        // **mix_gate + inject 合流**（2026-12-09）：有 block_inject 的 HC 里，
+        // segment 0 的 CTA 用与 `owl_hc_inject_f16` **同一归约树**额外写
+        // `[HC,T]` 标量表 ⇒ 两发并一发（逐位门见 `hc_mix_inject_matches_chain`）。
+        let (mixed, fused_inj) = if fuse {
+            match self.block_inject.as_ref() {
+                Some(bw) => {
+                    let inj = TensorOps::uninit(Dtype::F16, vec![self.hc, t]);
+                    let mixed = TensorOps::call(SemanticKernel::HcMixGateInject)
+                        .arg(&normed)
+                        .arg(&up)
+                        .arg(&bw.decl())
+                        .arg(&inj)
+                        .arg_usize(t)
+                        .arg_usize(self.hidden)
+                        .arg_usize(self.hc)
+                        .aux(&[t, self.hidden, self.hc])
+                        .with_shape(dt, vec![t, self.hidden]);
+                    (mixed, Some(vec![inj; self.hc]))
+                }
+                None => (
+                    TensorOps::call(SemanticKernel::HcMixGate)
+                        .arg(&normed)
+                        .arg(&up)
+                        .arg_usize(t)
+                        .arg_usize(self.hidden)
+                        .arg_usize(self.hc)
+                        // aux[1] = H：driver 用它算列段切分的 grid（2026-12-08）
+                        .aux(&[t, self.hidden])
+                        .with_shape(dt, vec![t, self.hidden]),
+                    None,
+                ),
+            }
         } else if dt != Dtype::F16 {
-            TensorOps::poisoned(
-                dt,
-                vec![t, self.hidden],
-                format!("HyperConnection: mixed 融合只有 F16 核（得 {dt:?}）"),
+            (
+                TensorOps::poisoned(
+                    dt,
+                    vec![t, self.hidden],
+                    format!("HyperConnection: mixed 融合只有 F16 核（得 {dt:?}）"),
+                ),
+                None,
             )
         } else {
             // **通用链**（hc ≠ 4）：把 `normed [T, hc·H]` 逐 stream 窄切 →
@@ -319,14 +349,15 @@ impl HyperConnection {
             }
             // `hc > 0` 由构造期校验（`HyperConnection::new`）；此处 `?` 语义
             // 用毒值而不是 panic。
-            match acc {
+            let mixed = match acc {
                 Some(a) => scale16(&a, 1.0 / self.hc as f32),
                 None => TensorOps::poisoned(
                     dt,
                     vec![t, self.hidden],
                     "HyperConnection: hc == 0（构造期本应拒绝）",
                 ),
-            }
+            };
+            (mixed, None)
         };
 
         // block_inject:**整条**归一化拼接 [T, HC*H] → HC 个标量,再各自广播。
@@ -341,7 +372,10 @@ impl HyperConnection {
         // 4×headgate → 1 发，输出 **[HC,T] 标量表**（2026-12-09 收秩；旧版是
         // [HC,T,H] 广播平面，16.8 MB/发）。
         // 核内已按 HF 的整条 HC*H 全行点积实现（2026-12-05 修）。
-        let injection = self.block_inject.as_ref().map(|bw| {
+        let injection = if let Some(v) = fused_inj {
+            Some(v)
+        } else {
+            self.block_inject.as_ref().map(|bw| {
             let b = bw.decl();
             if fuse {
                 // **输出 [HC, T] 标量表**（2026-12-09）：每 (c,token) 一个标量，
@@ -385,7 +419,8 @@ impl HyperConnection {
                     )
                 })
                 .collect()
-        });
+            })
+        };
 
         HyperMix { mixed, injection }
     }
@@ -518,6 +553,107 @@ mod tests {
         let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
         assert!(m.injection.is_none());
         assert_eq!(m.mixed.shape(), [2, 8]);
+    }
+
+    /// `scale_silu16` 与 `scale16` 后接 `silu` **逐位一致**（scale 的 f16 落盘
+    /// 在融合核里被显式复现）。
+    #[owl_test(gpu)]
+    async fn scale_silu_matches_scale_then_silu() {
+        use crate::testkit::{gpu_client, harvest_f16};
+        const N: usize = 4096;
+        const S: f32 = 0.25;
+        let v: Vec<f32> = (0..N)
+            .map(|i| ((i as f32 * 0.017).sin() * 3.0) + ((i as f32 * 0.0031).cos() * 0.5))
+            .collect();
+        let bytes: Vec<u8> = v
+            .iter()
+            .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+            .collect();
+        let x = TensorOps::from_host(Dtype::F16, vec![1, N], &bytes);
+        let old = crate::layers::scale16(&x, S).silu();
+        let fused = crate::layers::scale_silu16(&x, S);
+        let mut gpu = gpu_client().await;
+        let a = harvest_f16(&mut gpu, &old).await;
+        let b = harvest_f16(&mut gpu, &fused).await;
+        assert_eq!(a, b, "scale_silu 与 scale→silu 不逐位一致");
+    }
+
+    /// `mi_gate+inject` 合流核与旧两核链**逐位一致**（mixed 与 inj 都比）
+    #[owl_test(gpu)]
+    async fn hc_mix_inject_matches_chain() {
+        use crate::testkit::{gpu_client, harvest_f16};
+        const T: usize = 2;
+        const H: usize = 2048;
+        const HC: usize = 4;
+        let hb = |seed: f32| -> Vec<u8> {
+            (0..T * HC * H)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.011).sin() * 2.0;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let wb = |seed: f32| -> Vec<u8> {
+            (0..HC * HC * H)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.007).cos() * 0.5;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let normed = TensorOps::from_host(Dtype::F16, vec![T, HC * H], &hb(1.0));
+        let up = TensorOps::from_host(Dtype::F16, vec![T, HC * H], &hb(2.0));
+        let w = TensorOps::from_host(Dtype::F16, vec![HC, HC * H], &wb(3.0));
+        let mixed_old = TensorOps::call(SemanticKernel::HcMixGate)
+            .arg(&normed)
+            .arg(&up)
+            .arg_usize(T)
+            .arg_usize(H)
+            .arg_usize(HC)
+            .aux(&[T, H])
+            .with_shape(Dtype::F16, vec![T, H]);
+        let inj_old = TensorOps::call(SemanticKernel::HcInject)
+            .arg(&normed)
+            .arg(&w)
+            .arg_usize(T)
+            .arg_usize(H)
+            .arg_usize(HC)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![HC, T]);
+        let inj_new = TensorOps::uninit(Dtype::F16, vec![HC, T]);
+        let mixed_new = TensorOps::call(SemanticKernel::HcMixGateInject)
+            .arg(&normed)
+            .arg(&up)
+            .arg(&w)
+            .arg(&inj_new)
+            .arg_usize(T)
+            .arg_usize(H)
+            .arg_usize(HC)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, H]);
+        let mut gpu = gpu_client().await;
+        let a = harvest_f16(&mut gpu, &mixed_old).await;
+        let ia = harvest_f16(&mut gpu, &inj_old).await;
+        // 融合核的 `inj` 是 inout 副产物：必须与 mixed **同树共享 memo**
+        // 求值（单根分两次求值会重新 alloc 一块 zero，读不到写入值）。
+        use crate::contract::DeviceClient as _;
+        let outs = crate::interpreters::eval_ops_multi(&[&mixed_new, &inj_new], &mut gpu, None)
+            .await
+            .expect("eval multi");
+        let mut mb = vec![0u8; T * H * 2];
+        gpu.dtoh(&outs[0], &mut mb).await.expect("dtoh mixed");
+        let b: Vec<f32> = mb
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        let mut ibuf = vec![0u8; HC * T * 2];
+        gpu.dtoh(&outs[1], &mut ibuf).await.expect("dtoh inj");
+        let ib: Vec<f32> = ibuf
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        assert_eq!(a, b, "mix_gate 合流与旧核不逐位一致");
+        assert_eq!(ia, ib, "inject 合流与旧核不逐位一致");
     }
 
     /// **刀 A 附刀门**：`rmsnorm_concat4` 与 4×`rmsnorm` + `concat_cols` **逐位一致**

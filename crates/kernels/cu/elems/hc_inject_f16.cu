@@ -188,3 +188,141 @@ extern "C" __global__ void __launch_bounds__(128) owl_hc_mix_gate_f16(
         out[token * h + d] = __float2half(acc * inv);
     }
 }
+
+// ============================================================================
+// `owl_hc_mix_gate_inject_f16` —— mix_gate + inject 合流（2026-12-09）
+//
+//   out[t,d]      = (1/HC)·Σ_c xn[c,t,d]·σ(up[t,c*H+d])          （全部 CTA）
+//   inj[c,t]      = 2·σ( (Σ_{s,i} xn[s,t,i]·w[c,s*H+i]) / HC )   （仅 segment 0）
+//
+// 两段都用**与旧核逐位相同的归约树**：
+//   - mix 段：每个 d 只跨 c 求和，c 序固定（与 `owl_hc_mix_gate_f16` 同式）；
+//   - inject 段：s 外层、i 内层、warp 0..nw 归约（与 `owl_hc_inject_f16` 同式），
+//     **block 必须 256**（旧 inject 的 blockDim 进公式）。
+// 结果：mix_gate + inject 两发 → 一发；inject 不再单独读整条 normed。
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256) owl_hc_mix_gate_inject_f16(
+    const __half* __restrict__ xn,   // [T, HC*H]
+    const __half* __restrict__ up,   // [T, HC*H]
+    const __half* __restrict__ w,    // [HC, HC*H]（inject 权重）
+    __half* __restrict__ inj,        // [HC, T]（inout；仅 segment 0 写）
+    size_t t, size_t h, size_t hc,
+    __half* __restrict__ out) {      // [T, H]
+    const size_t token = blockIdx.x;
+    if (token >= t) return;
+    if (hc != 4) __trap();
+    __shared__ float red[4][32];
+
+    // ---- mix gate 段（与 owl_hc_mix_gate_f16 逐位同式）----
+    const __half* u = up + token * hc * h;
+    const size_t d0 = (size_t)blockIdx.y * HC_MIX_COL;
+    if (d0 < h) {
+        size_t d1 = d0 + HC_MIX_COL;
+        if (d1 > h) d1 = h;
+        const size_t nvec = d1 & ~(size_t)7;
+        const int tid = (int)threadIdx.x;
+        const int nthreads = (int)blockDim.x;
+        const float inv = 1.0f / (float)hc;
+        for (size_t d = d0 + (size_t)tid * 8; d < nvec; d += (size_t)nthreads * 8) {
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            const __half* bx0 = xn + token * hc * h + d;
+            const __half* bu0 = u + d;
+            uint4 vx[4], vu[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const bool ok = (size_t)c < hc;
+                vx[c] = ok ? *reinterpret_cast<const uint4*>(bx0 + (size_t)c * h)
+                           : make_uint4(0, 0, 0, 0);
+                vu[c] = ok ? *reinterpret_cast<const uint4*>(bu0 + (size_t)c * h)
+                           : make_uint4(0, 0, 0, 0);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const __half* hx = reinterpret_cast<const __half*>(&vx[c]);
+                const __half* hu = reinterpret_cast<const __half*>(&vu[c]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float g = 1.0f / (1.0f + __expf(-__half2float(hu[e])));
+                    acc[e] = fmaf(__half2float(hx[e]), g, acc[e]);
+                }
+            }
+            __half* dst = out + token * h + d;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) dst[e] = __float2half(acc[e] * inv);
+        }
+        for (size_t d = (nvec > d0 ? nvec : d0) + (size_t)tid; d < d1; d += (size_t)nthreads) {
+            float acc = 0.0f;
+            for (size_t c = 0; c < hc && c < 4; ++c) {
+                const float g = 1.0f / (1.0f + __expf(-__half2float(u[c * h + d])));
+                acc = fmaf(__half2float(xn[token * hc * h + c * h + d]), g, acc);
+            }
+            out[token * h + d] = __float2half(acc * inv);
+        }
+    }
+
+    // ---- inject 段（仅 segment 0；与 owl_hc_inject_f16 逐位同式，block=256）----
+    if (blockIdx.y != 0) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t nvec_i = h & ~(size_t)7;
+    float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const __half* xrow = xn + token * hc * h;
+    for (size_t s = 0; s < hc; ++s) {
+        const __half* x = xrow + s * h;
+        const __half* ws = w + s * h;
+        const bool aligned =
+            ((((unsigned long long)x | (unsigned long long)ws) & 15ull) == 0ull);
+        if (aligned) {
+            for (size_t i = (size_t)tid * 8; i < nvec_i; i += (size_t)blockDim.x * 8) {
+                const uint4 vx = *reinterpret_cast<const uint4*>(x + i);
+                const __half* hx = reinterpret_cast<const __half*>(&vx);
+                uint4 vw[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    vw[c] = *reinterpret_cast<const uint4*>(ws + (size_t)c * hc * h + i);
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float xv = __half2float(hx[e]);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const __half* hw = reinterpret_cast<const __half*>(&vw[c]);
+                        acc4[c] = fmaf(xv, __half2float(hw[e]), acc4[c]);
+                    }
+                }
+            }
+            for (size_t i = nvec_i + (size_t)tid; i < h; i += (size_t)blockDim.x) {
+                const float xv = __half2float(x[i]);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    acc4[c] = fmaf(xv, __half2float(ws[(size_t)c * hc * h + i]), acc4[c]);
+                }
+            }
+        } else {
+            for (size_t i = (size_t)tid; i < h; i += (size_t)blockDim.x) {
+                const float xv = __half2float(x[i]);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    acc4[c] = fmaf(xv, __half2float(ws[(size_t)c * hc * h + i]), acc4[c]);
+                }
+            }
+        }
+    }
+    const int nw = ((int)blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        acc4[c] = owl_hc_warp_sum(acc4[c]);
+        if (lane == 0) red[c][warp] = acc4[c];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float inv = 1.0f / (float)hc;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float sum = 0.0f;
+            for (int i = 0; i < nw; ++i) sum += red[c][i];
+            inj[(size_t)c * t + token] = __float2half(2.0f / (1.0f + __expf(-sum * inv)));
+        }
+    }
+}

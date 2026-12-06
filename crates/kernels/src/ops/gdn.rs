@@ -266,6 +266,7 @@ impl KernelSpec for DecodeStepV2F16 {
         Param::f32("eps_l2"),
         Param::f32("eps_norm"),
         Param::f32("q_scale"),
+        Param::i32("act_silu"),
         Param::t_out("out", Dtype::F16, 3),
     ];
     const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
@@ -429,6 +430,7 @@ impl KernelSpec for GdnDecodeStepF16 {
         Param::f32("eps_l2"),
         Param::f32("eps_norm"),
         Param::f32("q_scale"),
+        Param::i32("act_silu"), // 1 = silu(Qwen3.5), 0 = sigmoid(Qwen4)
         Param::t_out("out", Dtype::F16, 3), // 层侧声明 [batch, nv, vd]
     ];
     const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];

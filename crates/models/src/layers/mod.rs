@@ -54,6 +54,18 @@ use crate::TensorOps;
 
 /// **逐元素乘常数**(f16/bf16;`2` 的幂 = 精确移位)。唯一消费者 =
 /// GGUF 块型 GEMM 的**成对指数移位**(见 `Linear::forward` 的 out_dt 臂)。
+/// `silu(x * s)` 融合（scale 按 f16 落盘一次，逐位等价 `scale16` 后接 `silu`）。
+/// 只有 F16 臂；其它 dtype 由调用方回落逐项链。
+pub(crate) fn scale_silu16(x: &TensorOps, s: f32) -> TensorOps {
+    let shape = x.shape().to_vec();
+    let n: usize = shape.iter().product();
+    TensorOps::call(crate::ops::SemanticKernel::ScaleSilu)
+        .arg(x)
+        .arg_i32(n as i32)
+        .arg_f32(s)
+        .with_shape(x.dtype, shape)
+}
+
 pub(crate) fn scale16(x: &TensorOps, s: f32) -> TensorOps {
     let shape = x.shape().to_vec();
     let n: usize = shape.iter().product();

@@ -744,7 +744,60 @@ pub fn routed_forward_paged(
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
 ) -> TensorOps {
-    routed_forward_paged_impl(spec, xs, RouteInput::Router(router), layer, paged)
+    let xsh = xs.shape().to_vec();
+    let t: usize = if xsh.is_empty() {
+        0
+    } else {
+        xsh[..xsh.len() - 1].iter().product()
+    };
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, spec.hidden], detail);
+    if xsh.is_empty() || xsh[xsh.len() - 1] != spec.hidden {
+        return bad(format!(
+            "SparseMoe(paged): xs {xsh:?} 末维必须是 hidden={}",
+            spec.hidden
+        ));
+    }
+    let x2 = xs.reshape(vec![t, spec.hidden]);
+    let x16 = if x2.dtype == Dtype::BF16 {
+        crate::layers::cast_16(&x2, Dtype::F16)
+    } else if x2.dtype == Dtype::F16 {
+        x2.clone()
+    } else {
+        return bad(format!(
+            "SparseMoe(paged): 激活只接 F16/BF16，得到 {:?}",
+            x2.dtype
+        ));
+    };
+    routed_forward_paged_impl(
+        spec,
+        &xsh,
+        &x16,
+        None,
+        RouteInput::Router(router),
+        layer,
+        paged,
+    )
+}
+
+/// **预化输入版**（2026-12-09）：`x16/x32` 由 `SparseMoe::forward` 一次算好，
+/// router 与 shared gate 共用（旧版每层化两遍 f32）。
+pub fn routed_forward_paged_pre(
+    spec: MoeSpec,
+    x16: &TensorOps,
+    x32: &TensorOps,
+    router: &TensorOps,
+    layer: &PagedExpertLayer,
+    paged: &PagedSpec,
+) -> TensorOps {
+    routed_forward_paged_impl(
+        spec,
+        x16.shape(),
+        x16,
+        Some(x32),
+        RouteInput::Router(router),
+        layer,
+        paged,
+    )
 }
 
 /// **带预计算路由的 paged 前向**（P1 CPU share 用）。
@@ -761,9 +814,35 @@ pub fn routed_forward_paged_prepared(
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
 ) -> TensorOps {
+    let xsh = xs.shape().to_vec();
+    let t: usize = if xsh.is_empty() {
+        0
+    } else {
+        xsh[..xsh.len() - 1].iter().product()
+    };
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, spec.hidden], detail);
+    if xsh.is_empty() || xsh[xsh.len() - 1] != spec.hidden {
+        return bad(format!(
+            "SparseMoe(paged): xs {xsh:?} 末维必须是 hidden={}",
+            spec.hidden
+        ));
+    }
+    let x2 = xs.reshape(vec![t, spec.hidden]);
+    let x16 = if x2.dtype == Dtype::BF16 {
+        crate::layers::cast_16(&x2, Dtype::F16)
+    } else if x2.dtype == Dtype::F16 {
+        x2.clone()
+    } else {
+        return bad(format!(
+            "SparseMoe(paged): 激活只接 F16/BF16，得到 {:?}",
+            x2.dtype
+        ));
+    };
     routed_forward_paged_impl(
         spec,
-        xs,
+        &xsh,
+        &x16,
+        None,
         RouteInput::Prepared { weights, ids },
         layer,
         paged,
@@ -781,12 +860,13 @@ enum RouteInput<'a> {
 #[allow(clippy::too_many_arguments)]
 fn routed_forward_paged_impl(
     spec: MoeSpec,
-    xs: &TensorOps,
+    xsh: &[usize],
+    x16: &TensorOps,
+    x32: Option<&TensorOps>,
     route: RouteInput<'_>,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
 ) -> TensorOps {
-    let xsh = xs.shape();
     let t: usize = if xsh.is_empty() {
         0
     } else {
@@ -842,22 +922,13 @@ fn routed_forward_paged_impl(
     };
     let single = waves == 1;
 
-    let x2 = xs.reshape(vec![t, spec.hidden]);
-    let x16 = if x2.dtype == Dtype::BF16 {
-        crate::layers::cast_16(&x2, Dtype::F16)
-    } else if x2.dtype == Dtype::F16 {
-        x2.clone()
-    } else {
-        return bad(format!(
-            "SparseMoe(paged): 激活只接 F16/BF16，得到 {:?}",
-            x2.dtype
-        ));
-    };
-
     // router（F32 权重 + F32 激活）→ 平面 [2, T·K]（权重 ‖ id）
     let (weights, ids) = match route {
         RouteInput::Router(router) => {
-            let x32 = crate::layers::moe::cast_f16_f32(&x16);
+            let x32 = match x32 {
+                Some(v) => v.clone(),
+                None => crate::layers::moe::cast_f16_f32(x16),
+            };
             let logits = crate::layers::moe::router_logits(&x32, router);
             let routed =
                 crate::layers::moe::route(&logits, t, spec.num_experts, k, spec.norm_topk_prob);
@@ -939,13 +1010,29 @@ fn routed_forward_paged_impl(
         let off = offsets(&ids, spec.num_experts, entries);
         let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
         let disp = dispatch(&ids, &weights, &off, &inv, spec.num_experts, entries, k);
-        let xe = gather(&x16, &disp, &off, entries, spec.hidden, spec.num_experts);
+        // **K=E 档也折 gather**（2026-12-09）：AWQ 的 A 行按 `disp` 的 token
+        // 段取；FP8 档没有 gsrc 核，仍走 gather。
+        let src_row = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+            .then(|| disp.slice_view(0, vec![entries]));
+        let xe = match &src_row {
+            Some(_) => x16.clone(),
+            None => gather(&x16, &disp, &off, entries, spec.hidden, spec.num_experts),
+        };
         let slot_gate = match &layer.slot {
             PagedSlot::Fp8(s) => &s.gate,
             PagedSlot::Awq(s) => &s.gate,
         };
         let ye = expert_waves(
-            &spec, layer, paged, &xe, &off, slot_gate, t, entries, None, None,
+            &spec,
+            layer,
+            paged,
+            &xe,
+            &off,
+            slot_gate,
+            t,
+            entries,
+            None,
+            src_row.as_ref(),
         );
         combine(&ye, &disp, t, k, spec.hidden)
     } else if single {
@@ -996,12 +1083,28 @@ fn routed_forward_paged_impl(
         );
         let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
         let disp = dispatch(&ids_r, &out_w, &off_t, &inv, paged.slots, entries, k);
-        let xe = gather(&x16, &disp, &off_t, entries, spec.hidden, paged.slots);
+        // decode（单波）+ AWQ：A 行由 dispatch 的 token 段给出 ⇒ 删 gather
+        let src_row = (!two_wave
+            && matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8))
+        .then(|| disp.slice_view(0, vec![entries]));
+        let xe = match &src_row {
+            Some(_) => x16.clone(), // 基址；实际行由 src_row 取
+            None => gather(&x16, &disp, &off_t, entries, spec.hidden, paged.slots),
+        };
         let ye = if two_wave {
             two_wave_waves(&spec, &layer, paged, &plan_count, &off_t, &xe, entries)
         } else {
             expert_waves(
-                &spec, &layer, &paged, &xe, &off_t, &slot_gate, t, entries, None, None,
+                &spec,
+                &layer,
+                &paged,
+                &xe,
+                &off_t,
+                &slot_gate,
+                t,
+                entries,
+                None,
+                src_row.as_ref(),
             )
         };
         combine(&ye, &disp, t, k, spec.hidden)
@@ -1522,6 +1625,9 @@ fn expert_waves(
             // （门见 `awq_gemv_matches_grouped_gemm`）。
             // 首版 decode 也走 grouped GEMM（BM=64 有补零浪费；先正确后优化）。
             let decode = t == 1;
+            // **decode A 行映射**（2026-12-09）：src_row 非空时 GEMV 直接按
+            // `src_row[r]` 取 token 行 ⇒ 删掉 gather（一发 + 一个 [n,H] 缓冲）。
+            // 只作用于 gate/up（它们的 A 是 x16）；down 的 A 是 act，另路。
             let gemm = |x: &TensorOps,
                         w: &TensorOps,
                         s: &TensorOps,
@@ -1529,17 +1635,33 @@ fn expert_waves(
                         rows: usize,
                         cols: usize| {
                 if decode {
-                    crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
-                        x,
-                        off,
-                        w,
-                        s,
-                        z,
-                        entries,
-                        rows,
-                        cols,
-                        paged.slots,
-                    )
+                    match src_row {
+                        Some(sr) => {
+                            crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
+                                x,
+                                off,
+                                sr,
+                                w,
+                                s,
+                                z,
+                                entries,
+                                rows,
+                                cols,
+                                paged.slots,
+                            )
+                        }
+                        None => crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+                            x,
+                            off,
+                            w,
+                            s,
+                            z,
+                            entries,
+                            rows,
+                            cols,
+                            paged.slots,
+                        ),
+                    }
                 } else if let Some(src) = src_row {
                     // **刀 A**：A 行由 `src_row` 给出（gather 折进 GEMM）
                     crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_gsrc(
@@ -3004,6 +3126,70 @@ mod gpu_tests {
         }
         eprintln!("[awq-gemv] GEMV vs GEMM max|diff| = {worst:.5}");
         assert!(worst <= 5e-2, "GEMV vs GEMM 差 {worst} 超线");
+    }
+
+    /// **gather 折进 GEMV 门**：`gather + gemv` 与 `gemv_gsrc` **逐位一致**
+    #[tokio::test]
+    async fn awq_gemv_gsrc_matches_gather() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 256;
+        const I: usize = 128;
+        const E: usize = 8;
+        const N: usize = 8;
+        use crate::testkit::{f32b, gpu_client};
+        let mut gpu = gpu_client().await;
+        let (_, layer) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let bank = match &layer.slot {
+            PagedSlot::Awq(b) => b,
+            _ => unreachable!(),
+        };
+        let offv: Vec<f32> = (0..=E).map(|e| e as f32).collect();
+        let off = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&offv));
+        // 两条 token 行 + 交替 src（覆盖 0/1 两种行）
+        let x: Vec<f32> = (0..2 * H)
+            .map(|i| ((i as f32 + 3.0) * 0.013).sin() * 0.5)
+            .collect();
+        let x2 = TensorOps::from_host(Dtype::F16, vec![2, H], &h16(&x));
+        let srcv: Vec<f32> = (0..N).map(|i| (i % 2) as f32).collect();
+        let src = TensorOps::from_host(Dtype::F32, vec![N], &f32b(&srcv));
+        let mut dispv = vec![0.0f32; 2 * N];
+        dispv[..N].copy_from_slice(&srcv);
+        dispv[N..].fill(1.0);
+        let disp = TensorOps::from_host(Dtype::F32, vec![2 * N], &f32b(&dispv));
+        let xe = gather(&x2, &disp, &off, N, H, E);
+        let g1 = crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+            &xe,
+            &off,
+            &bank.gate,
+            &bank.gate_scale,
+            &bank.gate_zp,
+            N,
+            I,
+            H,
+            E,
+        );
+        let g2 = crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
+            &x2,
+            &off,
+            &src,
+            &bank.gate,
+            &bank.gate_scale,
+            &bank.gate_zp,
+            N,
+            I,
+            H,
+            E,
+        );
+        let b1 = eval_ops(g1.step(), &mut gpu).await.expect("gather+gemv");
+        let b2 = eval_ops(g2.step(), &mut gpu).await.expect("gemv_gsrc");
+        let mut v1 = vec![0u8; N * I * 2];
+        let mut v2 = vec![0u8; N * I * 2];
+        gpu.dtoh(&b1, &mut v1).await.unwrap();
+        gpu.dtoh(&b2, &mut v2).await.unwrap();
+        assert_eq!(v1, v2, "gather+gemv 与 gemv_gsrc 不逐位一致");
     }
 
     /// **AWQ paged 门**：K = E（常驻，不搬页）vs K = 4（2 波搬页）逐位一致。
