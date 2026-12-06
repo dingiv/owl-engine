@@ -800,6 +800,29 @@ pub fn routed_forward_paged_pre(
     )
 }
 
+/// **带预化 logits 的 paged 前向**（2026-12-10，router + shared-gate 合流）：
+/// `logits` 是 `[T, lstride]` F32，前 `E` 列是 router logits（末列可以是 sg
+/// logit，路由不读）。合流档的调用方在 `SparseMoe::forward` 里一次算好。
+#[allow(clippy::too_many_arguments)]
+pub fn routed_forward_paged_pre_logits(
+    spec: MoeSpec,
+    x16: &TensorOps,
+    logits: &TensorOps,
+    lstride: usize,
+    layer: &PagedExpertLayer,
+    paged: &PagedSpec,
+) -> TensorOps {
+    routed_forward_paged_impl(
+        spec,
+        x16.shape(),
+        x16,
+        None,
+        RouteInput::Logits { logits, stride: lstride },
+        layer,
+        paged,
+    )
+}
+
 /// **带预计算路由的 paged 前向**（P1 CPU share 用）。
 ///
 /// `weights` / `ids` 都是 `[T·K]` F32，布局与 `route` 的输出平面相同；
@@ -851,6 +874,9 @@ pub fn routed_forward_paged_prepared(
 
 enum RouteInput<'a> {
     Router(&'a TensorOps),
+    /// **预计算 logits**（2026-12-10 router + shared-gate 合流）：`[T, stride]`
+    /// F32，前 `E` 列有效。调用方已算好（合流核一发写出 `[T, E+1]`）。
+    Logits { logits: &'a TensorOps, stride: usize },
     Prepared {
         weights: &'a TensorOps,
         ids: &'a TensorOps,
@@ -932,6 +958,20 @@ fn routed_forward_paged_impl(
             let logits = crate::layers::moe::router_logits(&x32, router);
             let routed =
                 crate::layers::moe::route(&logits, t, spec.num_experts, k, spec.norm_topk_prob);
+            (
+                routed.slice_view(0, vec![entries]),
+                routed.slice_view(entries, vec![entries]),
+            )
+        }
+        RouteInput::Logits { logits, stride } => {
+            let routed = crate::layers::moe::route_strided(
+                logits,
+                t,
+                spec.num_experts,
+                stride,
+                k,
+                spec.norm_topk_prob,
+            );
             (
                 routed.slice_view(0, vec![entries]),
                 routed.slice_view(entries, vec![entries]),

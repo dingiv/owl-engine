@@ -976,7 +976,12 @@ impl KernelSpec for MoeExpertGemvF8wF16 {
         Param::i32("nkb"),
         Param::i32("e"),
         Param::i32("qsplit"),
-        Param::i32("rpw"),
+        // FIXME(2026-12-10)：原先这里还声明了 `rpw`，但
+        // `owl_moe_expert_gemv_f8w_f16` 的形参表（gemv_f8w_f16.cu）**没有**它，
+        // 调用点也只传 6 个标量 ⇒ 每次 lowering 都撞 C2 契约断言
+        // （lower_kernel: 签名标量槽 7 != 标量参数 6）—— 全驻留 FP8 bank 的
+        // decode GEMV 一直不可发射（被 `gpu_routed_forward_matches_cpu_reference`
+        // 抓到）。以核签名为准：删掉多余声明。
         Param::t_out("ye", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -1573,6 +1578,7 @@ impl KernelSpec for MoeRouterF32 {
         Param::t_out("out", Dtype::F32, 2),
         Param::i32("t"),
         Param::i32("e"),
+        Param::i32("lstride"),
         Param::i32("k"),
         Param::i32("norm_topk"),
     ];
@@ -1582,6 +1588,33 @@ impl KernelSpec for MoeRouterF32 {
 }
 
 pub static MOE_ROUTER_F32: KernelMeta = meta_of::<MoeRouterF32>();
+
+/// `owl_moe_router_sg_f32` —— **MoE router + shared-gate 合流**（2026-12-10）。
+///
+/// 只接 decode/verify 档（`m ≤ 8`）：一发写出 `[m, e+1]`，前 e 列是 router
+/// logits、末列是 shared-gate logit。每列走 `owl_matmul_nt_f32` 的 m≤8 分支
+/// **同一份**归约（逐字节等价），门 = models `router_sg_logits_matches_two_calls`。
+pub struct RouterSgLogitsF32;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "phase.verify")]
+impl KernelSpec for RouterSgLogitsF32 {
+    const ENTRY: &'static str = "owl_moe_router_sg_f32";
+    const SRC: &'static str = "cu/elems/router_matmul.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a", Dtype::F32, 2),
+        Param::t_in("w_router", Dtype::F32, 2),
+        Param::t_in("w_sg", Dtype::F32, 2),
+        Param::t_out("out", Dtype::F32, 2),
+        Param::i32("m"),
+        Param::i32("k"),
+        Param::i32("e"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static ROUTER_SG_LOGITS_F32: KernelMeta = meta_of::<RouterSgLogitsF32>();
 
 /// `owl_moe_offsets_f32` —— 每 expert 槽数 + 前缀和（`off[E+1]`）。
 /// 计数用 shared 原子（只影响计数不影响顺序），前缀和由 thread 0 串行建，
@@ -1686,7 +1719,11 @@ impl KernelSpec for MoeAddSharedF16 {
     const PARAMS: &'static [Param] = &[
         Param::t_in("routed", Dtype::F16, 2),
         Param::t_in("shared", Dtype::F16, 2),
-        Param::t_in("sgate", Dtype::F32, 1),
+        // rank 0 = 显式阶数无关：sgate 既可能是连续 `[T]`（旧链），也可能是
+        // `[T, E+1]` logits 的末列（合流档，靠 sg_stride/sg_col 寻址）。
+        Param::t_in("sgate", Dtype::F32, 0),
+        Param::i32("sg_stride"),
+        Param::i32("sg_col"),
         Param::t_out("y", Dtype::F16, 2),
         Param::i32("t"),
         Param::i32("h"),

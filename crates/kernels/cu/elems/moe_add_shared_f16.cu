@@ -9,16 +9,24 @@
 // 这里收成一发。核内保留两次 f16 舍入点（sgate 先铸半、gate*mul 先铸半），
 // 且 sigmoid 用 `__expf` + 除法（与 `sigmoid_gate_mul_f16.cu` 同式）。
 //
-// 布局：routed/shared/y 都是 [t, h] 行主序；sgate 是 [t] F32。
+// 布局：routed/shared/y 都是 [t, h] 行主序；sgate 是 `[t * sg_stride]` 里的
+// **第 sg_col 列**（旧链：连续 `[t]` ⇒ stride=1, col=0；router + shared-gate
+// 合流档：`[t, E+1]` logits 的末列 ⇒ stride=E+1, col=E）。
 // 几何：grid = ceil(t*h / (256*8))，block = 256；16B uint4 主路 + 标量尾。
 // ============================================================================
 
 #include <cuda_fp16.h>
 
+__device__ __forceinline__ float owl_mas_sgate(
+    const float* __restrict__ sgate, int row, int stride, int col) {
+    return sgate[(size_t)row * (size_t)stride + (size_t)col];
+}
+
 extern "C" __global__ void owl_moe_add_shared_f16(
     const __half* __restrict__ routed,
     const __half* __restrict__ shared,
     const float* __restrict__ sgate,
+    const int sg_stride, const int sg_col,
     __half* __restrict__ y,
     const int t, const int h) {
     const size_t n = (size_t)t * (size_t)h;
@@ -34,7 +42,7 @@ extern "C" __global__ void owl_moe_add_shared_f16(
         for (int e = 0; e < 8; ++e) {
             const size_t j = i + (size_t)e;
             const int row = (int)(j / (size_t)h);
-            const __half sg_h = __float2half(sgate[row]);
+            const __half sg_h = __float2half(owl_mas_sgate(sgate, row, sg_stride, sg_col));
             const float g = __half2float(sg_h);
             const float denom = 1.0f + __expf(-g);
             const float sh = __half2float(hs[e]);
@@ -47,7 +55,7 @@ extern "C" __global__ void owl_moe_add_shared_f16(
     }
     for (size_t j = i; j < n; ++j) {
         const int row = (int)(j / (size_t)h);
-        const __half sg_h = __float2half(sgate[row]);
+        const __half sg_h = __float2half(owl_mas_sgate(sgate, row, sg_stride, sg_col));
         const float g = __half2float(sg_h);
         const float denom = 1.0f + __expf(-g);
         const float sh = __half2float(shared[j]);

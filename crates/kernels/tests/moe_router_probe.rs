@@ -95,6 +95,7 @@ fn fire(
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::I32(t as i32),
             LaunchVal::I32(e as i32),
+            LaunchVal::I32(e as i32), // lstride = e（连续档）
             LaunchVal::I32(k as i32),
             LaunchVal::I32(if norm { 1 } else { 0 }),
         ],
@@ -175,4 +176,86 @@ fn router_ties_break_by_smaller_index() {
     assert_eq!(ids[0], 3, "同值时必须取小索引 3");
     assert_eq!(ids[1], 5, "次名次才是 5");
     assert!((got[0] - got[1]).abs() < 1e-9, "同值两项的归一权重必须相等");
+}
+
+/// **算子级计时**（2026-12-10）：router+sg 合流 vs 两发 `matmul_nt`。
+///
+/// 服务端 decode 是 CUDA graph 回放 ⇒ host 发射税≈0，只有设备侧每节点
+/// 1~2µs；这一刀赚不赚必须在设备上直接量：裸发射 N 次 + 一次 sync。
+#[owl_test(gpu)]
+fn router_sg_launch_cost() {
+    use owl_kernels::contract::{LaunchVal, OpId};
+    use owl_kernels::spec::NATIVE;
+    let (t, e, k) = (1usize, 256usize, 2048usize);
+    let mut res = TestRes::new(owl_cuda::test_device_ordinal());
+    let mut exec = Exec::new();
+    let x = res.upload(&f32s(&lcg_f32(t * k, 7, 1.0)));
+    let w = res.upload(&f32s(&lcg_f32(e * k, 11, 0.1)));
+    let w_sg = res.upload(&f32s(&lcg_f32(k, 13, 0.1)));
+    let out = res.upload(&vec![0u8; t * (e + 1) * 4]);
+    let (px, pw, pwsg, pout) = (res.ptr(x.id), res.ptr(w.id), res.ptr(w_sg.id), res.ptr(out.id));
+
+    let f_router = exec
+        .load_aot(&mut res, <owl_kernels::ops::elems::MoeRouterF32 as owl_kernels::spec::KernelSpec>::SRC, "owl_moe_router_f32", OpId(NATIVE))
+        .expect("router 资产");
+    let f_mm = exec
+        .load_aot(&mut res, <owl_kernels::ops::elems::MatmulNtF32 as owl_kernels::spec::KernelSpec>::SRC, "owl_matmul_nt_f32", OpId(NATIVE))
+        .expect("mm 资产");
+    let f_fused = exec
+        .load_aot(&mut res, <owl_kernels::ops::elems::RouterSgLogitsF32 as owl_kernels::spec::KernelSpec>::SRC, "owl_moe_router_sg_f32", OpId(NATIVE))
+        .expect("fused 资产");
+
+    let pick_r = owl_kernels::driver::elems::moe_router_f32(t, e, 8);
+    let pick_f = owl_kernels::driver::elems::router_sg_logits_f32(t, k, e);
+
+    fn fire_router(res: &mut TestRes, exec: &mut Exec, f: &std::sync::Arc<cudarc::driver::CudaFunction>, g: (u32, u32, u32), b: (u32, u32, u32), px: u64, pout: u64, t: i32, e: i32) {
+        use owl_kernels::contract::{LaunchVal, OpId};
+        use owl_kernels::spec::NATIVE;
+        exec.launch(res, OpId(NATIVE), f, "owl_moe_router_f32", g, b, 0, &[
+            LaunchVal::Ptr(px), LaunchVal::Ptr(pout),
+            LaunchVal::I32(t), LaunchVal::I32(e), LaunchVal::I32(e),
+            LaunchVal::I32(8), LaunchVal::I32(1),
+        ]).expect("发射");
+    }
+    fn fire_mm(res: &mut TestRes, exec: &mut Exec, f: &std::sync::Arc<cudarc::driver::CudaFunction>, px: u64, pw: u64, pout: u64, t: i32, k: i32, n: i32) {
+        use owl_kernels::contract::{LaunchVal, OpId};
+        use owl_kernels::spec::NATIVE;
+        let grid = ((n as u32).div_ceil(8), t as u32, 1);
+        exec.launch(res, OpId(NATIVE), f, "owl_matmul_nt_f32", grid, (256, 1, 1), 0, &[
+            LaunchVal::Ptr(px), LaunchVal::Ptr(pw), LaunchVal::Ptr(pout),
+            LaunchVal::I32(t), LaunchVal::I32(k), LaunchVal::I32(n),
+        ]).expect("发射");
+    }
+    fn fire_fused(res: &mut TestRes, exec: &mut Exec, f: &std::sync::Arc<cudarc::driver::CudaFunction>, g: (u32, u32, u32), b: (u32, u32, u32), px: u64, pw: u64, pwsg: u64, pout: u64, t: i32, k: i32, e: i32) {
+        use owl_kernels::contract::{LaunchVal, OpId};
+        use owl_kernels::spec::NATIVE;
+        exec.launch(res, OpId(NATIVE), f, "owl_moe_router_sg_f32", g, b, 0, &[
+            LaunchVal::Ptr(px), LaunchVal::Ptr(pw), LaunchVal::Ptr(pwsg), LaunchVal::Ptr(pout),
+            LaunchVal::I32(t), LaunchVal::I32(k), LaunchVal::I32(e),
+        ]).expect("发射");
+    }
+
+    const N: usize = 400;
+    let mut bench = |name: &str, res: &mut TestRes, exec: &mut Exec, which: u8| -> f64 {
+        let mut once = |res: &mut TestRes, exec: &mut Exec| match which {
+            0 => fire_router(res, exec, &f_router, pick_r.shape.grid, pick_r.shape.block, px, pout, t as i32, e as i32),
+            1 => fire_mm(res, exec, &f_mm, px, pwsg, pout, t as i32, k as i32, 1),
+            2 => fire_fused(res, exec, &f_fused, pick_f.shape.grid, pick_f.shape.block, px, pw, pwsg, pout, t as i32, k as i32, e as i32),
+            3 => fire_mm(res, exec, &f_mm, px, pw, pout, t as i32, k as i32, e as i32),
+            _ => unreachable!(),
+        };
+        for _ in 0..20 { once(res, exec); }
+        res.stream.synchronize().expect("sync");
+        let t0 = std::time::Instant::now();
+        for _ in 0..N { once(res, exec); }
+        res.stream.synchronize().expect("sync");
+        let us = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
+        println!("[router-cost] {name}: {us:.2} µs/发（{N} 发均值）");
+        us
+    };
+    let a = bench("router logits matmul(n=256)", &mut res, &mut exec, 3);
+    let b = bench("sg matmul(n=1)", &mut res, &mut exec, 1);
+    let r = bench("route softmax+topk", &mut res, &mut exec, 0);
+    let d = bench("合流 logits(n=257)", &mut res, &mut exec, 2);
+    println!("[router-cost] 两发 logits={:.2} µs vs 合流={:.2} µs ⇒ {:+.2} µs/层 / {:+.1}%（route 另计 {:.2} µs）", a + b, d, a + b - d, ((a + b) / d - 1.0) * 100.0, r);
 }
