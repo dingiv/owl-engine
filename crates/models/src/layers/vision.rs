@@ -164,6 +164,19 @@ fn shard_local(plan: TpPlan, dim: usize, what: &str) -> Result<usize, ModelError
 ///
 /// `row_parallel` = 该 GEMM 的行并行面（`UniformRow`，AR 后加全量 bias）；
 /// 融合档把 role 标在融合节点上（复制档无 AR，标记零副作用）。
+/// **临时开发门**(2026-12-10):`OWL_VIS_I8=1` 时塔的线性层走 int8(CUTLASS GEMM +
+/// 评估期权重量化)。⚠️ 落地前必须换成配置项 `[vision] gemm = "int8"`——
+/// 引擎行为不许由环境变量决定(AGENTS 纪律);这里只是接线期的验证门。
+fn int8_gate() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("OWL_VIS_I8")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
 fn linear_bias(
     x: &TensorOps,
     w: &TensorOps,
@@ -173,6 +186,16 @@ fn linear_bias(
 ) -> TensorOps {
     // epilogue 臂只有 F16（cuBLASLt 通道）；F32 CPU 对拍档保持两步发射。
     let fused = fused && x.dtype == Dtype::F16;
+    // **int8 档**(临时门):权重评估期 per-row 量化 + CUTLASS GEMM + 反量化尾巴。
+    if fused && int8_gate() {
+        let (wq, sw) = w.quant_i8_row_w();
+        let y = x.matmul_nt_i8(&wq, &sw, b, false);
+        return if row_parallel {
+            y.with_tp_role(WeightRule::UniformRow)
+        } else {
+            y
+        };
+    }
     if fused {
         let y = x.matmul_nt_bias(w, b);
         return if row_parallel {
@@ -228,6 +251,10 @@ fn add_layernorm_fused(
 /// 且 tanh 版与 epilogue 的 erf 版不可互替 —— 切分档保持 tanh 原语义）。
 fn linear_bias_gelu(x: &TensorOps, w: &TensorOps, b: &TensorOps, fused: bool) -> TensorOps {
     let fused = fused && x.dtype == Dtype::F16;
+    if fused && int8_gate() {
+        let (wq, sw) = w.quant_i8_row_w();
+        return x.matmul_nt_i8(&wq, &sw, b, true);
+    }
     if fused {
         x.matmul_nt_bias_gelu(w, b)
     } else {
@@ -1927,6 +1954,48 @@ mod tests {
     ///
     /// 跑法：`OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_FP8=<目录> cargo test \
     ///        -p owl-models --lib qwen4_tower_smoke_gpu -- --nocapture`
+    /// **int8 链路小台子**（2026-12-10）：`matmul_nt_bias` vs
+    /// `quant_i8_row_w + matmul_nt_i8` 的数值对拍，定位量化链 bug。
+    #[tokio::test]
+    async fn i8_gemm_probe_gpu() {
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        let mut gpu = crate::testkit::gpu_client().await;
+        let (m, k, n) = (64usize, 64usize, 32usize);
+        let hb = |cnt: usize, step: f32| -> Vec<u8> {
+            (0..cnt)
+                .flat_map(|i| half::f16::from_f32(((i as f32) * step).sin() * 0.5).to_le_bytes())
+                .collect()
+        };
+        let a = TensorOps::from_host(Dtype::F16, vec![m, k], &hb(m * k, 0.017));
+        let w = TensorOps::from_host(Dtype::F16, vec![n, k], &hb(n * k, 0.031));
+        let b = TensorOps::from_host(Dtype::F16, vec![n], &vec![0u8; n * 2]);
+        let (wq, sw) = w.quant_i8_row_w();
+        let y16 = a.matmul_nt_bias(&w, &b);
+        let y8 = a.matmul_nt_i8(&wq, &sw, &b, false);
+        let v16 = crate::testkit::harvest_f16(&mut gpu, &y16).await;
+        let v8 = crate::testkit::harvest_f16(&mut gpu, &y8).await;
+        let mx16 = v16.iter().fold(0f32, |x, y| x.max(y.abs()));
+        let mx8 = v8.iter().fold(0f32, |x, y| x.max(y.abs()));
+        let d = v16
+            .iter()
+            .zip(&v8)
+            .fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+        eprintln!(
+            "[i8-probe] m={m} k={k} n={n} max16={mx16:.4} max8={mx8:.4} max|d|={d:.4} ratio={:.2}",
+            mx8 / mx16.max(1e-9)
+        );
+        eprintln!("  y16[0..4]={:?}", &v16[..4.min(v16.len())]);
+        eprintln!("  y8 [0..8]={:?}", &v8[..8.min(v8.len())]);
+        eprintln!("  y16[32..36]={:?}", &v16[32..36.min(v16.len())]);
+        let sv = crate::testkit::harvest(&mut gpu, &sw).await;
+        eprintln!("  sw[0..4]={:?} sw.len={}", &sv[..4.min(sv.len())], sv.len());
+        eprintln!("  y8 [32..36]={:?}", &v8[32..36.min(v8.len())]);
+        gpu.close().await.expect("关机");
+    }
+
     #[tokio::test]
     async fn qwen4_tower_smoke_gpu() {
         use crate::vlm::{Vlm, VlmCfg};

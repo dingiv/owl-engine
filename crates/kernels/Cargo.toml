@@ -42,6 +42,10 @@ description = "Operator dispatch + unified kernel home: .cu sources, nvrtc compi
 # half:W-2d 的 `gemm_f16_dst` 用 f16 标量(alpha/beta;CUBLAS_COMPUTE_16F 口径)
 "cublas" = ["dep:cudarc", "dep:half"]
 # Marlin W4A16(f16 激活 × u4 权重;build.rs nvcc/预编 .a + foreign-kernel)
+# 视觉塔 int8 GEMM 的 CUTLASS 宿主 TU(2026-12-10)。**按需**:开启时要求
+# `OWL_CUTLASS_INCLUDE`(缺省 /home/div/Documents/codes/repos/cutlass/include)
+# 指向**完整** CUTLASS(树内 cu/cutlass 是裁剪快照,gemm/device 为空)。
+"cutlass-i8" = []
 "marlin" = ["dep:rayon", "dep:half"]
 # FlashInfer prefill(预编 .a + foreign-kernel;E1.5 工作包)
 "flashinfer" = []

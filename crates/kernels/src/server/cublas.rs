@@ -6,8 +6,8 @@
 use crate::contract::{Bytes, Dtype, LaunchMsg, OpError, OpId};
 
 use crate::client::cublas::{
-    parse_gemm, parse_gemm_bias, parse_gemm_dst, GEMM_BF16, GEMM_F16, GEMM_F16_BIAS,
-    GEMM_F16_DST, GEMM_F16_GELU_BIAS,
+    parse_gemm, parse_gemm_bias, parse_gemm_dst, parse_gemm_i8, GEMM_BF16, GEMM_F16,
+    GEMM_F16_BIAS, GEMM_F16_DST, GEMM_F16_GELU_BIAS, I8_GEMM_C32,
 };
 use crate::family::cublas::{CublasLt, OwlCublas};
 use crate::registry::{FamilyGuard, KernelFamily};
@@ -27,6 +27,8 @@ pub struct CublasRuntime {
     /// 4MB 工作区(2026-10-22 预绑;只由 cublas 内部按指针消费,host 侧不再读)。
     #[allow(dead_code)]
     ws: Option<crate::device::ScratchBuf>,
+    /// COMPUTE 流的裸 `cudaStream_t`(视觉塔 int8 GEMM 走 CUTLASS `.a`,要裸流)。
+    stream_raw: u64,
 }
 
 impl CublasRuntime {
@@ -83,6 +85,7 @@ impl KernelFamily for CublasRuntime {
             lt: Some(lt),
             lt_ws: Some(lt_ws),
             ws: Some(ws),
+            stream_raw: lt_raw,
         }))
     }
 
@@ -92,6 +95,29 @@ impl KernelFamily for CublasRuntime {
         res: &mut dyn crate::device::DeviceRes,
         _exec: &mut crate::device::Exec,
     ) -> Result<Bytes, OpError> {
+        // **视觉塔 int8 GEMM**（CUTLASS 预编 `.a`；2026-12-10）：3 指针 + 3 sz
+        if msg.kernel.name == I8_GEMM_C32 {
+            let call = parse_gemm_i8(msg)?;
+            let x = res.resolve(call.x.id)? + call.x.byte_offset;
+            let w = res.resolve(call.w.id)? + call.w.byte_offset;
+            let c = res.resolve(call.c.id)? + call.c.byte_offset;
+            res.note_device("fam_ffi_launch", &msg.kernel.name, 0, &[x, w, c]);
+            crate::family::i8_cutlass::gemm_c32(
+                x,
+                w,
+                c,
+                call.m,
+                call.n,
+                call.k,
+                self.stream_raw,
+            )
+            .map_err(|e| OpError::Launch {
+                op: msg.kernel.name.clone(),
+                stage: crate::contract::Stage::Compute,
+                detail: e,
+            })?;
+            return Ok(Bytes::new(call.c.id, msg.out_elems, Dtype::U32, 2));
+        }
         // **bias epilogue**（cuBLASLt；2026-12-07）：4 指针 + 4 sz
         if msg.kernel.name == GEMM_F16_BIAS || msg.kernel.name == GEMM_F16_GELU_BIAS {
             let call = parse_gemm_bias(msg)?;

@@ -1376,6 +1376,7 @@ fn main() {
     // 不链接**,症状 = 运行期 undefined symbol。现改为三 feature 各自成段、
     // 各自门控(marlin 段本体原有自门控,原 early-return 是冗余且有害)。
     build_marlin();
+    build_i8_cutlass();
     build_flashinfer();
     build_nvfp4();
 }
@@ -1723,6 +1724,85 @@ fn all_files(dir: &str, out: &mut Vec<String>) {
             out.push(p.to_string_lossy().to_string());
         }
     }
+}
+
+
+/// **视觉塔 int8 GEMM 的 CUTLASS 宿主 TU**(2026-12-10;feature `cutlass-i8`)
+///
+/// 与 marlin/nvfp4 的区别:CUTLASS **头不在树内** —— owl 自带的 `cu/cutlass`
+/// 是裁剪快照(`gemm/device/` 为空、`epilogue/thread/` 只剩 activation/scale_type),
+/// 所以本 TU **按需**指向完整 CUTLASS checkout:
+/// `OWL_CUTLASS_INCLUDE`(缺省 `/home/div/Documents/codes/repos/cutlass/include`)。
+/// 只有这一个源文件吃该 include;别全局覆盖 `cu/cutlass`(marlin/nvfp4 会换头)。
+///
+/// feature 缺省**关**:没装 CUTLASS 的机器不该被拖住。
+fn build_i8_cutlass() {
+    if env::var_os("CARGO_FEATURE_CUTLASS_I8").is_none() {
+        return;
+    }
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let inc = env::var("OWL_CUTLASS_INCLUDE")
+        .unwrap_or_else(|_| "/home/div/Documents/codes/repos/cutlass/include".into());
+    assert!(
+        PathBuf::from(&inc).join("cutlass/gemm/device/gemm.h").exists(),
+        "cutlass-i8: CUTLASS 头未找到({inc});用 OWL_CUTLASS_INCLUDE 指向完整 CUTLASS 的 include 目录",
+    );
+    let src = PathBuf::from("cu/elems/i8_gemm_cutlass.cu");
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-env-changed=OWL_CUTLASS_INCLUDE");
+    let arch = single_arch();
+    let nvcc = env::var("OWL_NVCC").unwrap_or_else(|_| "nvcc".into());
+    let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
+    let lib_out = out_dir.join("libowl_i8_cutlass.a");
+    let obj = out_dir.join("i8_gemm_cutlass.o");
+    let flags = format!("i8cutlass arch={arch} nvcc={nvcc} ar={ar} inc={inc}");
+    let deps = vec![src.display().to_string()];
+    if stamp_hit(&lib_out, &deps, &flags) {
+        println!("cargo:warning=owl-kernels: libowl_i8_cutlass.a 增量命中(零 nvcc)");
+    } else {
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            src.display().to_string(),
+            "-o".into(),
+            obj.display().to_string(),
+            "-I".into(),
+            inc.clone(),
+            "-I".into(),
+            "cu".into(),
+            format!("-arch=compute_{}", arch.nvcc_num()),
+            format!("-code={}", arch.as_sm()),
+            "-O3".into(),
+            "-std=c++17".into(),
+            "-Xcompiler".into(),
+            "-fPIC".into(),
+            // 禁 -fvisibility=hidden:__global__ 模板实例跨 TU 拒链(xinfer 坑)
+            "--expt-relaxed-constexpr".into(),
+            "-static-global-template-stub=false".into(),
+        ];
+        args.extend(log_defines().iter().cloned());
+        let status = Command::new(&nvcc)
+            .args(&args)
+            .status()
+            .unwrap_or_else(|e| panic!("cutlass-i8: failed to spawn {nvcc}: {e}"));
+        assert!(status.success(), "cutlass-i8: nvcc failed for {}", src.display());
+        let _ = std::fs::remove_file(&lib_out);
+        let status = Command::new(&ar)
+            .arg("rcs")
+            .arg(&lib_out)
+            .arg(&obj)
+            .status()
+            .expect("cutlass-i8: failed to spawn ar");
+        assert!(status.success(), "cutlass-i8: ar failed");
+        stamp_write(&lib_out, &deps, &flags);
+        println!("cargo:warning=owl-kernels: built libowl_i8_cutlass.a ({arch}) from source");
+    }
+    let cuda_lib = env::var("CUDA_HOME")
+        .map(|h| PathBuf::from(h).join("lib64"))
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/cuda/lib64"));
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+    println!("cargo:rustc-link-lib=static=owl_i8_cutlass");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
 }
 
 fn build_flashinfer() {

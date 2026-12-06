@@ -131,6 +131,12 @@ pub enum SemanticKernel {
     /// W8A8 head:int8 Tensor Core(多 token;M 补到 16,aux 同 dp4a)
     GemmI8wA8TcF16,
     GemmI8wA8TcBf16,
+    /// **视觉塔 int8 GEMM(CUTLASS 预编 `.a`)**:int8×int8→**int32**(x [m,k] /
+    /// w [n,k] / c [m,n];aux = [m, n, k])。feature `cutlass-i8` 关着时运行期响亮拒。
+    I8GemmC32,
+    /// 上者的**反量化尾巴**:`y=(sa[t]·sw[r])·acc+bias(+gelu)`
+    /// (aux = [tokens, rows])。
+    I8GemmDeqF16,
     /// W8A16 head:f16/bf16 Tensor Core + 在线 int8→half 反量化
     GemmI8wA16TcF16,
     /// N=32 / 4-warp 小 N 变体（同算术；shared expert 512 行等）
@@ -577,6 +583,8 @@ impl SemanticKernel {
             SemanticKernel::GemvI8wA8Bf16 => "elems.gemv_i8w_a8_bf16",
             SemanticKernel::GemmI8wA8TcF16 => "elems.gemm_i8w_a8_tc_f16",
             SemanticKernel::GemmI8wA8TcBf16 => "elems.gemm_i8w_a8_tc_bf16",
+            SemanticKernel::I8GemmC32 => "cublas.i8_gemm_c32",
+            SemanticKernel::I8GemmDeqF16 => "elems.i8_gemm_deq_f16",
             SemanticKernel::GemmI8wA16TcF16 => "elems.gemm_i8w_a16_tc_f16",
             SemanticKernel::GemmI8wA16Tc32F16 => "elems.gemm_i8w_a16_tc32_f16",
             SemanticKernel::GemmI8wA16TcBf16 => "elems.gemm_i8w_a16_tc_bf16",

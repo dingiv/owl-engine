@@ -374,6 +374,13 @@ pub fn resolve(req: OpReq) -> KernelPick {
             elems::quant_i8_act_scale_bf16(ax(0), ax(1))
         }
         "elems.quant_i8_act_q_f16" => elems::quant_i8_act_q_f16(ax(0), ax(1)),
+        // 视觉塔 int8:反量化尾巴；aux = [tokens, rows]
+        "elems.i8_gemm_deq_f16" => elems::i8_gemm_deq_f16(ax(0), ax(1)),
+        // 视觉塔 int8:CUTLASS GEMM(foreign;形状 = FOREIGN 哨兵,家族 runtime 自管)
+        "cublas.i8_gemm_c32" => KernelPick {
+            name: crate::family::i8_cutlass::I8_GEMM_C32,
+            shape: FOREIGN,
+        },
         "elems.quant_i8_act_q_bf16" => elems::quant_i8_act_q_bf16(ax(0), ax(1)),
         "elems.gemv_i8w_a8_f16" => elems::gemv_i8w_a8_f16(ax(0), ax(1), ax(2)),
         "elems.gemv_i8w_a8_bf16" => elems::gemv_i8w_a8_bf16(ax(0), ax(1), ax(2)),
@@ -602,8 +609,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // lm_head 逐行 int8 头:源 F16/BF16 直上卡,GPU 两发(scale → q)
         "load.quant_i8_row_w_scale_bf16" => load::quant_i8_row_w_scale(),
         "load.quant_i8_row_w_q_bf16" => load::quant_i8_row_w_q(),
-        "load.quant_i8_row_w_scale_f16" => load::quant_i8_row_w_scale_f16(),
-        "load.quant_i8_row_w_q_f16" => load::quant_i8_row_w_q_f16(),
+        "load.quant_i8_row_w_scale_f16" => load::quant_i8_row_w_scale_f16(ax(0)),
+        "load.quant_i8_row_w_q_f16" => load::quant_i8_row_w_q_f16(ax(0)),
         other => panic!(
             "driver::resolve(\"{other}\"): 未登记的语义算子命名空间 —— 动作词表住 models::ops::SemanticKernel(op_id 落本表),实现住本模块分派表(两侧须同票)"
         ),
@@ -3677,6 +3684,18 @@ pub mod elems {
         })
     }
 
+    /// **视觉塔 int8 反量化尾巴**:`grid=(ceil(ceil(rows/4)/256), 8)`,
+    /// block 256;`blockIdx.y` 在 8 路间摊 tokens(核内 stride 循环)。
+    pub fn i8_gemm_deq_f16(tokens: usize, rows: usize) -> KernelPick {
+        // 一线程一元素:`grid = ceil(tokens*rows / 256)`
+        let total = tokens.saturating_mul(rows).max(1);
+        KernelPick::of::<crate::ops::elems::I8GemmDeqF16>(Shape {
+            grid: (total.div_ceil(256).max(1) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn quant_i8_act_q_f16(rows: usize, _cols: usize) -> KernelPick {
         KernelPick::of::<crate::ops::elems::QuantI8ActQF16>(Shape {
             grid: (rows.max(1) as u32, 1, 1),
@@ -4909,20 +4928,20 @@ pub mod load {
     }
 
     /// F16 源版(同几何;Hemmingway cyankiwi 头是 F16)。
-    pub fn quant_i8_row_w_scale_f16() -> KernelPick {
+    pub fn quant_i8_row_w_scale_f16(rows: usize) -> KernelPick {
         KernelPick::of::<crate::ops::load::QuantI8RowWScaleF16>(Shape {
-            grid: (1, 1, 1),
             block: (256, 1, 1),
             smem: 0,
+            ..quant_i8_row_w_grid(rows)
         })
     }
 
     /// F16 源版 q 步。
-    pub fn quant_i8_row_w_q_f16() -> KernelPick {
+    pub fn quant_i8_row_w_q_f16(rows: usize) -> KernelPick {
         KernelPick::of::<crate::ops::load::QuantI8RowWQF16>(Shape {
-            grid: (1, 1, 1),
             block: (256, 1, 1),
             smem: 0,
+            ..quant_i8_row_w_grid(rows)
         })
     }
 
