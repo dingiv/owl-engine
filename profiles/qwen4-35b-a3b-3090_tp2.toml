@@ -1,0 +1,104 @@
+# ── Qwen4-35B-A3B **AWQ-INT4(g32) / W4A8** / 双 3090 Ti 24G / TP2 / 全驻留 / f16 KV / 262144 ──
+#
+# **2026-12-07 复核：输出正常**（金标 4/4：Paris / 4+4=8 / MoE 一句话 /
+# 数字序列）。旧头记的“短上下文输出损坏（1 2 3 4 5×7 8×9 …）”未能复现 ——
+# 真因应是两处 A8 接线缺失（K=E 分支无 A8 臂 + tag filter 拒 quant.w4a8，
+# 后者会让 prefill 直接 pump 报错），已在 §7 修。
+#
+# 262K 满血档：AWQ-INT4 expert bank ≈ 9.1GiB/rank（K=E=256 全驻留）+
+# dense W4 ⇒ **f16 KV 的 262144 也放得下**（实测权重 12481 MiB +
+# KV 池 2720 MiB + reserve 1024 = 16321 / 23881 MiB）。不再需要 int8 KV：
+# 同配置 f16 vs int8 短档 decode 75.4 vs 52.4（**-30%**）。
+#
+# 实测（本文件 + TP2 + barrier-push）：prefill 2530/2908/3288 t/s
+# （512/1024/2048，chunk 2048）；decode 72/66/56/48 t/s（512…4096）。
+#
+# **2026-12-09 补充（单卡档落地时量到，双卡档同样适用）**
+# · `quant = "w4a8"` 的稠密主干由 quant 自动派生为 W4A16：①`Linear::g32_bank` —— HC
+#   低秩 `up` 拿行主序 nibble/scale/zp 走自研 `owl_dense_gemm_w4a16_g32_f16`
+#   （4.5 µs vs marlin 9.0，每步 80 发）；②shared expert 的 `gate|up` 合并成
+#   一条 `[2I,H]` bank **单发**（`Mlp::new_merged`，每步少 40 发 marlin）。
+#   实测（单卡裸解码 A/B，同请求）：每步 −0.43 ms（−2.9%）。
+# · **int8 KV 的 prefill 在 T>256 必崩**（ILLEGAL_ADDRESS，错误被粘在随后的
+#   marlin launch 上）。本档用 f16 KV + chunk 2048 不受影响；但**任何档**若把
+#   `kv_dtype = "int8"` 与 `prefill_chunk > 256` 同时开，会崩。详见单卡档
+#   `qwen4-35b-a3b-awq-3090-single.toml` 的“已知限制”三条（含 f16/chunk1024
+#   与 int8/chunk256 的取舍实测）。
+extends = ["full.toml"]
+
+[server]
+bind = "0.0.0.0:8136"
+template_path = "tokenizer-compat/chat_template.jinja"
+
+[parallel]
+mode = "tensor"
+# 型号名选卡（可移植；本机钉卡用 --site）
+device = ["3090", "3090"]
+tp_ar = "stage-reduce"
+tp_ar_f8 = true
+tp_comm = "p2p"
+tp_vocab_split = false
+
+[model]
+name = "qwen4-35b-a3b"
+path = "../../models/Qwen/Qwen4-35B-A3B-AWQ-INT4"
+format = "qwen4"
+quant = "w4a8"
+head_quant = "off"
+embed_quant = "f16"
+# 稠密主干 W4A16（装载期 RTN g32-sym；从检查点 F8 基权派生）：-949 MiB。
+# PLE（官方语义）：19.5 GiB F8 表走 **mmap**（pinned 要 +19s，mmap 0.5s 就绪）。
+qwen4_ple = true
+
+[runtime]
+max_context_length = 262144
+max_generation_length = 2048
+prefill_chunk = 2048
+max_concurrency = 1
+admission_on_full = "reject"
+ttft_on_expire = "ignore"
+
+[spec]
+draft = "dflash2"
+depth = 7
+draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
+lookup = false
+# TP2 草稿双 rank 路（草稿 spec/权重按本 rank 分片 + 草稿池几何按分片 hkv）
+tp_draft = true
+
+[vision]
+enabled = true
+graph = true
+
+[kernel]
+# int8 池不进 FI（FI 只支持 f16/fp8）：decode/verify 走 v2 自有核
+decode_arm = "v2"
+verify_arm = "v2"
+[cuda]
+graph = true
+
+[store.moe]
+enabled = true
+device_slots = 256
+# K = E 全驻留 ⇒ 不搬页
+profile = ""
+host = "pinned"
+disk_dir = ""
+
+[store]
+vram_budget = 0.98
+vram_activation_reserve = 1024
+prefix_cache = false
+ram_pool_size = 0
+disk_pool_size = 0
+
+[store.kv]
+# f16：AWQ 档在 262K 下也放得下；int8 会把短档 decode 拖慢 30%
+kv_dtype = "f16"
+
+[store.ple]
+# PLE 表 mmap：pinned 19.5GiB 要 +19s；mmap 零拷贝（首次 gather 缺页）
+table = "mmap"
+
+[store.gdn]
+snap_device_slots = 0

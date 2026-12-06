@@ -189,8 +189,11 @@ pub async fn gpu_client() -> owl_cuda::GpuClient {
     // 读一次 env 显式传入:`OWL_TRACE_RING=<N>` 开(进程内全局环,测试可直接
     // 用 `owl_cuda::trace::recent(...)` 读回 —— 含块 id 与设备地址)。
     let trace_ring = owl_shared::env_reader::parse_or("OWL_TRACE_RING", 0usize);
+    // 逐核归因（`OWL_GPU_PROF=1`；测试侧显式传入，设备路径零 env 读取）。
+    let gpu_prof = owl_shared::env_reader::flag("OWL_GPU_PROF");
     let diag = owl_cuda::DiagOpts {
         trace_ring,
+        gpu_prof,
         ..Default::default()
     };
     owl_cuda::GpuClient::spawn_with(

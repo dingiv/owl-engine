@@ -1,0 +1,16 @@
+# 站点层示例（机器本地；`*.local.toml` 已被 gitignore，不入库）。
+#
+# 用法：cp profiles/site.example.toml profiles/site.local.toml
+#       ./target/release/server -p profiles/qwen4-35b-a3b-3090-tp2.toml \
+#         --site profiles/site.local.toml
+#
+# **profile 内用型号名选卡**（`["3090","3090"]` / `["4080"]` / `["3080","3080"]`），
+# 跨机器可移植；只有多车道并行/混插对/拓扑敏感时才在本文件按本机事实钉卡
+# （BDF 或 UUID 都随机器变，不要写进 profile）。
+
+[parallel]
+device = ["3090", "3090"]
+
+# 本机钉卡示例（二选一）：
+# device = ["41:00.0", "42:00.0"]                 # PCI BDF
+# device = ["GPU-e565c505-...", "GPU-89dffb90-..."] # UUID

@@ -11,6 +11,7 @@
 //! (2026-10-12 用户律:Kernel/Spec 节点消灭,唯一算子节点 = Call。)
 
 use crate::contract::{Arg, Bytes, KernelSource, LaunchMsg};
+use std::sync::Arc;
 
 use owl_kernels::driver::OpId;
 use owl_kernels::spec::SlotSrc;
@@ -38,6 +39,10 @@ pub enum SemanticKernel {
     GdnDecodeStepV2,
     /// conv 前向(记录臂)
     GdnConvFwd,
+    /// fold replay:q/k/v 三段 conv 单发(输出仅 q 段;fold 输出丢弃)
+    GdnConvReplay3,
+    /// q/k conv + silu + L2 单发(一 warp 一 token×k-head)
+    GdnConvL2,
     /// varlen GQA 递推批核(aux = [nv, kd, vd])
     GdnRecurrence,
     /// 门控归一化 + T 批量(aux = [rows, value_dim, group_size])
@@ -72,10 +77,14 @@ pub enum SemanticKernel {
     Silu,
     /// ×(1+w) rmsnorm(行归一,cols 由 alpha 定义;标量槽 = cols/eps/w_off)
     Rmsnorm,
+    /// **4 流 rmsnorm 直写拼接**（Qwen4 HC；与 `Rmsnorm` 逐位一致，省 3 发 + 拼接往返）
+    RmsnormConcat4,
     /// 窄切物化拷贝(outer/src_dim/start/out_dim)
     Narrow,
     /// 行拼接
     Concat,
+    /// 列栈：n 份 `[T,d]` → `[T, n·d]`（PLE 的 HC 流拼接）
+    ConcatCols,
     /// gate/up 合并块的 silu_and_mul（单输入 [rows,2*inter]）
     SiluAndMulMerged,
     /// partial rope
@@ -90,6 +99,14 @@ pub enum SemanticKernel {
     Embed,
     /// int8 表查表 + per-row 反量化(P8;aux = [tokens],输出 f16)
     EmbedI8,
+
+    // ---- ple.*(n-gram embedding 侧通道;2026-11-15 P3)----
+    /// PLE 门控 + 双 RMSNorm(融合;输出 `[T, 2C]`:前半 gated、后半 conv_input)
+    PleGate,
+    /// PLE dilated depthwise conv + SiLU(prefill 单序列 chunk;state f32 原地)
+    PleConvPrefill,
+    /// 同上 decode 单步(B 序列 × 1 token)
+    PleConvStep,
 
     // ---- elems.* ----
     /// f16 → f32 铸(GDN scalar/chunked 臂层侧预铸)
@@ -116,10 +133,91 @@ pub enum SemanticKernel {
     GemmI8wA8TcBf16,
     /// W8A16 head:f16/bf16 Tensor Core + 在线 int8→half 反量化
     GemmI8wA16TcF16,
+    /// N=32 / 4-warp 小 N 变体（同算术；shared expert 512 行等）
+    GemmI8wA16Tc32F16,
     GemmI8wA16TcBf16,
     /// W8A16 的 **M 分块**版(同算术;prefill 大 m,CTA 吃 64 行 token)
     GemmI8wA16TcMtF16,
     GemmI8wA16TcMtBf16,
+    /// **FP8(e4m3) 块缩放 W8A16**(Qwen4 expert:权重 e4m3 + 128×128
+    /// `weight_scale_inv`;sm86 无 fp8 MMA ⇒ 块内反量化后走 f16 Tensor Core)
+    GemmF8wA16TcMtF16,
+    GemmF8wA16TcMtBf16,
+    /// **FP8 GEMV**（decode 形态；与 MT GEMM 同算术，带宽形态不同）
+    GemvF8wF16,
+    /// **MoE grouped expert GEMM**（prefill；grid.y = expert，token 段由 off[] 在设备上取）
+    MoeExpertGemmF8wF16,
+    /// **MoE expert GEMV**（decode；block.y = dispatch 行，expert 由 off[] 二分）
+    MoeExpertGemvF8wF16,
+    /// **MoE grouped expert W4A16 GEMM**（AWQ-INT4 g32；与 FP8 版同构，B 侧 4bit）
+    MoeExpertGemmW4a16F16,
+
+    /// MoE grouped expert **W4A8** GEMM（AWQ-INT4 × per-token int8 激活）
+    MoeExpertGemmW4A8F16,
+    /// 同上 **v2 几何**（BN=32/BK=256 + 寄存器预取 + BM=32；2026-12-09）
+    MoeExpertGemmW4A8V2F16,
+    /// 同上，两波档（bounds + slot_map）
+    MoeExpertGemmW4A8MapF16,
+    /// MoE 激活 per-token int8 量化（无全局因子）
+    MoeQuantI8RowF16,
+    /// **MoE expert gate+up+SiLU 单核融合**（verify T=2..16）
+    MoeExpertGateUpSiluW4a16F16,
+    /// 同上 **v2**（单级 smem + 寄存器预取；需 cols % 256 == 0）
+    MoeExpertGateUpSiluW4a16V2F16,
+    /// **MoE expert W4A16 GEMV**（decode；一 warp 一行）
+    MoeExpertGemvW4a16F16,
+    /// **MoE grouped expert W4A16 GEMM v2**（down 投影；BK=256 单级 + 寄存器预取）
+    MoeExpertGemmW4a16V2F16,
+    /// **dense 单矩阵 W4A16 g32 bank**（与 v2 down 同 tile body；E≡1、f16 scale）
+    DenseGemmW4a16G32F16,
+    /// CPU 专家行归约（P1 双轨制入口）
+    MoeCombineCpuF16,
+    /// **MoE grouped expert W4A16 GEMM —— 两波档**（刀 B）：寻址由
+    /// `bounds[2n]`（逐行 [start,end)，槽不必相邻）+ `slot_map[n]` 给出 ⇒
+    /// 命中/缺失两波可各自成一次发射（与 `MoeExpertGemmW4a16F16` 同算术）。
+    MoeExpertGemmW4a16MapF16,
+    /// **Paged Experts：波划分**（plan 的 miss 表 + 槽偏移 → hit/miss 两波）
+    MoeWaveSplit,
+    /// **MoE router logits**（tiled F32 NT GEMM；MoE 专用快核）
+    RouterMatmulNtF32,
+    /// **MoE router**:softmax → stable top-k → renormalize(单输出 `[T,2K]`)
+    MoeRouterF32,
+    /// MoE dispatch:每 expert 槽数 + 前缀和(`off[E+1]`)
+    MoeOffsetsF32,
+    /// MoE dispatch:expert 主序铺平(单输出 `[3n]`:token | weight | pos)
+    MoeDispatchF32,
+    /// MoE combine:按 slot 固定序收回(无 atomic)
+    MoeCombineF32,
+    /// MoE combine f16 生产臂(expert 输出 f16,累加 f32)
+    MoeCombineF16,
+    /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
+    MoePagedPlanF32,
+    /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
+    MoePagedCopy,
+    /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
+    MoePagedCopyAwq,
+    /// **Paged Experts：每波 entry → 槽号**（非本波 = K）
+    MoePagedSlotIdsF32,
+    /// **Paged Experts：slot_ids（AWQ）** —— 同核，`dep` 槽 = U8
+    MoePagedSlotIdsF32Awq,
+    /// **Paged Experts：CPU/GUP 拆分**（miss 专家按行数 ≤ rows_max 归 CPU）
+    MoePagedCpuSplit,
+    /// **Paged Experts：只 gather 命中 entry**
+    MoePagedGatherF16,
+    /// **Paged Experts：dispatch 序 → entry 原序**
+    MoePagedUnpermuteF16,
+    /// **Paged Experts：entry 原序 top-k 求和**
+    MoePagedCombineF16,
+    /// **Qwen4 HC injection**：4 stream dot + 2·sigmoid 广播（输出 [HC,T,H]）
+    HcInject,
+    /// **Qwen4 HC mix gate/mean**：4 stream gate + mean（输出 [T,H]）
+    HcMixGate,
+    /// 4-stream group RMSNorm×(1+w) 直接写 [T,4H]
+    HcNormConcat,
+    /// 4-stream `stream[c]+block_out*injection[c]` 单核
+    HcCombine,
+    /// verify 设备端 greedy 接受：target×drafts → `m/bonus/emitted`
+    SpecAcceptGreedy,
     /// **W8A8 的 M 分块版**(int8 激活 × int8 权重 → int32;int8 张量核 2×)
     GemmI8wA8TcMtF16,
     GemmI8wA8TcMtBf16,
@@ -220,6 +318,10 @@ pub enum SemanticKernel {
     /// LayerNorm(affine;视觉塔专用):mean/var 两趟 + weight/bias。
     /// 父 = x [rows,n] / weight [n] / bias [n];标量槽 = n(i32), eps(f32)
     Layernorm,
+    /// **残差加 + LayerNorm 融合**（2026-12-07 视觉塔）：一次出两个块
+    /// （`sum` = 新残差基 = `Op::CallDst` dest；`out` = LN(sum) = `t_inout` 侧输出）。
+    /// 父序 = `[x, addend, weight, bias, out_blk]`；标量槽 = `n(i32), eps(f32)`。
+    AddLayernorm,
     /// GELU(tanh 近似;视觉塔 MLP)。标量槽 = n(sz)
     GeluTanh,
     /// GELU(精确 erf;**视觉塔 merger 专用**;与 tanh 版不可互替)
@@ -287,6 +389,50 @@ pub enum SemanticKernel {
     NaiveAttnNc,
     /// 同上 fp8kv 前缀池变体
     NaiveAttnNcFp8kv,
+    /// 同上 **context split-K 段一**(输出 [nsplit,T,Hq,D+2] partial)
+    NaiveAttnNcSplit,
+    /// 同上 **split-K 段二**(合并 partial → [T,Hq·D])
+    NaiveAttnNcMerge,
+    /// Qwen4 QSA sparse GQA（selection 由 indexer 预计算）
+    QsaSparseAttention,
+    /// Qwen4 QSA indexer：4-token group 压缩 + norm + group RoPE
+    QsaCompressGroups,
+    /// Qwen4 QSA indexer：稳定 top-k + selection/valid 展开
+    QsaIndexerSelect,
+    /// Qwen4 QSA indexer：Rope 半表 → duplicated cos/sin [2,T,R]
+    QsaRopeExpand,
+    /// Qwen4 QSA paged-KV：raw K → ring
+    QsaPrepareRaw,
+    /// Qwen4 QSA paged-KV：跨 chunk group compress → compressed cache
+    QsaPrepareCompress,
+    /// 同上，输出 f16（生产 compressed cache 与主 KV 同 dtype）
+    QsaPrepareCompressF16Out,
+    /// Qwen4 QSA paged-KV：下一 chunk 的 carry tail
+    QsaCarryUpdate,
+    /// Qwen4 QSA paged-KV：paged top-k + expand
+    QsaIndexerSelectPaged,
+    /// 同上，**长上下文流式档**（smem 与 G 无关；ctx > 32k 用）
+    QsaIndexerSelectPagedBig,
+    /// Qwen4 QSA paged-KV：paged sparse attention
+    QsaSparseAttentionPaged,
+    /// Qwen4 QSA paged-KV：paged sparse attention（INT8 池；30 系主档）
+    /// prefill 张量核版（Hq16/Hkv2/D256/T>8；同 ABI）
+    /// prefill 张量核 **s8 档**（K 不反量化；Q 量化 int8）
+    QsaPrefillAttnInt8MmaS8,
+    QsaPrefillAttnInt8Mma,
+    QsaSparseAttentionPagedInt8,
+    /// Qwen4 QSA paged-KV：paged sparse attention（FP8 池；40 系主档）
+    QsaSparseAttentionPagedFp8,
+    /// INT8 decode 跨 CTA split-K 打分半（writes `part[splits,T,Hkv,G,D+2]`）
+    QsaSparseAttentionPagedInt8Split,
+    /// 同上合并半（splits + gate → out）
+    QsaSparseAttentionPagedInt8Merge,
+    /// **按 cell 分块**的 int8 decode 注意力（一次 K/V 供 G 头）
+    QsaAttnChunkInt8,
+    /// **按 cell 分块**的 FP8 decode 注意力（T=1；一次 K/V 供 G 头）
+    QsaAttnChunkFp8,
+    /// 分块核的归并半（跨 chunk LSE + gate）
+    QsaAttnMergeInt8,
     /// marlin W4A16 GEMM(四名同 runtime:AWQ 7 父 / bf16 dt / f16,driver 路由)
     MarlinW4A16,
     /// marlin W4A8 × AWQ GEMM(int8 激活 + per-token fp32 尺度;8 父块 ——
@@ -370,6 +516,8 @@ impl SemanticKernel {
             SemanticKernel::GdnDecodeStep => "gdn.decode_step",
             SemanticKernel::GdnDecodeStepV2 => "gdn.decode_step_v2",
             SemanticKernel::GdnConvFwd => "gdn.conv_fwd",
+            SemanticKernel::GdnConvReplay3 => "gdn.conv_replay3",
+            SemanticKernel::GdnConvL2 => "gdn.conv_l2",
             SemanticKernel::GdnRecurrence => "gdn.recurrence_varlen_gqa",
             SemanticKernel::GdnNormAct => "gdn.norm_act",
             SemanticKernel::GdnChunkedDelta => "gdn.chunked_delta",
@@ -383,13 +531,18 @@ impl SemanticKernel {
             SemanticKernel::Mul => "ops.mul",
             SemanticKernel::Silu => "ops.silu",
             SemanticKernel::Rmsnorm => "ops.rmsnorm",
+            SemanticKernel::RmsnormConcat4 => "ops.rmsnorm_concat4",
             SemanticKernel::Narrow => "ops.narrow",
             SemanticKernel::Concat => "ops.concat",
+            SemanticKernel::ConcatCols => "ops.concat_cols",
             SemanticKernel::Rope => "ops.rope",
             SemanticKernel::QuantInt8RowF16 => "elems.quant_int8_row_f16",
             SemanticKernel::QuantInt8RowBf16 => "elems.quant_int8_row_bf16",
             SemanticKernel::Embed => "ops.embed",
             SemanticKernel::EmbedI8 => "elems.embed_i8",
+            SemanticKernel::PleGate => "ple.gate",
+            SemanticKernel::PleConvPrefill => "ple.conv_prefill",
+            SemanticKernel::PleConvStep => "ple.conv_step",
             SemanticKernel::CastF16F32 => "elems.cast_f16_f32",
             SemanticKernel::CastF32F16 => "elems.cast_f32_f16",
             SemanticKernel::GemvDual => "elems.gemv_dual",
@@ -404,9 +557,55 @@ impl SemanticKernel {
             SemanticKernel::GemmI8wA8TcF16 => "elems.gemm_i8w_a8_tc_f16",
             SemanticKernel::GemmI8wA8TcBf16 => "elems.gemm_i8w_a8_tc_bf16",
             SemanticKernel::GemmI8wA16TcF16 => "elems.gemm_i8w_a16_tc_f16",
+            SemanticKernel::GemmI8wA16Tc32F16 => "elems.gemm_i8w_a16_tc32_f16",
             SemanticKernel::GemmI8wA16TcBf16 => "elems.gemm_i8w_a16_tc_bf16",
             SemanticKernel::GemmI8wA16TcMtF16 => "elems.gemm_i8w_a16_tc_mt_f16",
             SemanticKernel::GemmI8wA16TcMtBf16 => "elems.gemm_i8w_a16_tc_mt_bf16",
+            SemanticKernel::GemmF8wA16TcMtF16 => "elems.gemm_f8w_a16_tc_mt_f16",
+            SemanticKernel::GemmF8wA16TcMtBf16 => "elems.gemm_f8w_a16_tc_mt_bf16",
+            SemanticKernel::GemvF8wF16 => "elems.gemv_f8w_f16",
+            SemanticKernel::MoeExpertGemmF8wF16 => "elems.moe_expert_gemm_f8w_f16",
+            SemanticKernel::MoeExpertGemvF8wF16 => "elems.moe_expert_gemv_f8w_f16",
+            SemanticKernel::MoeExpertGemmW4a16F16 => "elems.moe_expert_gemm_w4a16_f16",
+            SemanticKernel::MoeExpertGemmW4a16V2F16 => {
+                "elems.moe_expert_gemm_w4a16_v2_f16"
+            }
+            SemanticKernel::DenseGemmW4a16G32F16 => "elems.dense_gemm_w4a16_g32_f16",
+            SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
+
+            SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
+            SemanticKernel::MoeExpertGemmW4A8V2F16 => "elems.moe_expert_gemm_w4a8_v2_f16",
+            SemanticKernel::MoeExpertGemmW4A8MapF16 => "elems.moe_expert_gemm_w4a8_map_f16",
+            SemanticKernel::MoeQuantI8RowF16 => "elems.moe_quant_i8_row_f16",
+            SemanticKernel::MoeExpertGateUpSiluW4a16F16 => {
+                "elems.moe_expert_gate_up_silu_w4a16_f16"
+            }
+            SemanticKernel::MoeExpertGateUpSiluW4a16V2F16 => {
+                "elems.moe_expert_gate_up_silu_w4a16_v2_f16"
+            }
+            SemanticKernel::MoeExpertGemvW4a16F16 => "elems.moe_expert_gemv_w4a16_f16",
+            SemanticKernel::MoeExpertGemmW4a16MapF16 => "moe.w4a16_map",
+            SemanticKernel::MoeWaveSplit => "moe.wave_split",
+            SemanticKernel::RouterMatmulNtF32 => "elems.router_matmul_nt_f32",
+            SemanticKernel::MoeRouterF32 => "elems.moe_router_f32",
+            SemanticKernel::MoeOffsetsF32 => "elems.moe_offsets_f32",
+            SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
+            SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
+            SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
+            SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
+            SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
+            SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
+            SemanticKernel::MoePagedSlotIdsF32 => "elems.moe_paged_slot_ids_f32",
+            SemanticKernel::MoePagedSlotIdsF32Awq => "elems.moe_paged_slot_ids_f32_awq",
+            SemanticKernel::MoePagedCpuSplit => "elems.moe_paged_cpu_split",
+            SemanticKernel::MoePagedGatherF16 => "elems.moe_paged_gather_f16",
+            SemanticKernel::MoePagedUnpermuteF16 => "elems.moe_paged_unpermute_f16",
+            SemanticKernel::MoePagedCombineF16 => "elems.moe_paged_combine_f16",
+            SemanticKernel::HcInject => "elems.hc_inject_f16",
+            SemanticKernel::HcMixGate => "elems.hc_mix_gate_f16",
+            SemanticKernel::HcNormConcat => "elems.hc_norm_concat_f16",
+            SemanticKernel::HcCombine => "elems.hc_combine4_f16",
+            SemanticKernel::SpecAcceptGreedy => "spec.accept_greedy",
             SemanticKernel::GemmI8wA8TcMtF16 => "elems.gemm_i8w_a8_tc_mt_f16",
             SemanticKernel::GemmI8wA8TcMtBf16 => "elems.gemm_i8w_a8_tc_mt_bf16",
             SemanticKernel::K0Write => "attn.k0_write",
@@ -461,6 +660,7 @@ impl SemanticKernel {
             SemanticKernel::RopeKvInsertKnhd => "attn.rope_kv_insert_knhd",
             SemanticKernel::FusedAddRmsnorm => "ln.fused_add_rmsnorm",
             SemanticKernel::Layernorm => "vis.layernorm",
+            SemanticKernel::AddLayernorm => "vis.add_layernorm",
             SemanticKernel::GeluTanh => "vis.gelu_tanh",
             SemanticKernel::GeluErf => "vis.gelu_erf",
             SemanticKernel::BiasAdd => "vis.bias_add",
@@ -493,6 +693,32 @@ impl SemanticKernel {
             SemanticKernel::DflashConv => "dflash.conv",
             SemanticKernel::NaiveAttnNc => "attn.naive_nc",
             SemanticKernel::NaiveAttnNcFp8kv => "attn.naive_nc_fp8kv",
+            SemanticKernel::NaiveAttnNcSplit => "attn.naive_nc_split",
+            SemanticKernel::NaiveAttnNcMerge => "attn.naive_nc_merge",
+            SemanticKernel::QsaSparseAttention => "qsa.sparse_attention",
+            SemanticKernel::QsaCompressGroups => "qsa.compress_groups",
+            SemanticKernel::QsaIndexerSelect => "qsa.indexer_select",
+            SemanticKernel::QsaRopeExpand => "qsa.rope_expand",
+            SemanticKernel::QsaPrepareRaw => "qsa.prepare_raw",
+            SemanticKernel::QsaPrepareCompress => "qsa.prepare_compress",
+            SemanticKernel::QsaPrepareCompressF16Out => "qsa.prepare_compress_f16out",
+            SemanticKernel::QsaCarryUpdate => "qsa.carry_update",
+            SemanticKernel::QsaIndexerSelectPaged => "qsa.indexer_select_paged",
+            SemanticKernel::QsaIndexerSelectPagedBig => "qsa.indexer_select_paged_big",
+            SemanticKernel::QsaSparseAttentionPaged => "qsa.sparse_attention_paged",
+            SemanticKernel::QsaSparseAttentionPagedInt8 => "qsa.sparse_attention_paged_int8",
+            SemanticKernel::QsaPrefillAttnInt8Mma => "qsa.prefill_attn_int8_mma",
+            SemanticKernel::QsaPrefillAttnInt8MmaS8 => "qsa.prefill_attn_int8_mma_s8",
+            SemanticKernel::QsaSparseAttentionPagedFp8 => "qsa.sparse_attention_paged_fp8",
+            SemanticKernel::QsaSparseAttentionPagedInt8Split => {
+                "qsa.sparse_attention_paged_int8_split"
+            }
+            SemanticKernel::QsaSparseAttentionPagedInt8Merge => {
+                "qsa.sparse_attention_paged_int8_merge"
+            }
+            SemanticKernel::QsaAttnChunkInt8 => "qsa.attn_chunk_int8",
+            SemanticKernel::QsaAttnChunkFp8 => "qsa.attn_chunk_fp8",
+            SemanticKernel::QsaAttnMergeInt8 => "qsa.attn_merge_int8",
             SemanticKernel::GgufQuantActF16 => "gguf.quant_act_f16",
             SemanticKernel::GgufQuantActBf16 => "gguf.quant_act_bf16",
             SemanticKernel::GgufGemm => "gguf.gemm",
@@ -585,6 +811,18 @@ pub enum Op {
     /// 消费者若在写者之前读它 ⇒ 读到上一位使用者的旧值(契约:**调用方负责**,
     /// 与 `Block` 的"数据已在"是同一条纪律的两面)。
     Uninit,
+    /// ★ **发射路由切换**(2026-12-06 刀 B;见 `TensorOps::launch_route`)。
+    ///
+    /// eval 臂 = `face.launch_route(sid)`(池化口径下入批);节点值 = `parents[0]`
+    /// 的别名(零计算、零分配)。捕获期由后端转成图内 fork 边(同一命令面)。
+    Route {
+        sid: u8,
+    },
+    /// ★ **合流**(2026-12-06 刀 B;见 `TensorOps::join_after`)。
+    ///
+    /// eval 臂 = `face.launch_join()`;`parents[0]` 只服务**发射顺序**
+    /// (支链尾部必须先在 DAG 里被访问),节点值 = `parents[1]` 的别名。
+    Join,
     /// **写入既有块**(dest = `parents[0]`)。
     ///
     /// 语义:本节点把结果写进 `parents[0]` 的(子)窗口,节点值 = **同块别名**
@@ -613,6 +851,16 @@ pub enum Op {
     /// [m,k] × (B 以 [n,k] 行主序直读)→ [m,n](nt = B 非转置存储;
     /// lm_head/tied 形态:权重保持 checkpoint 原布局,免 host 转置)
     MatmulNt,
+    /// **nt 矩阵乘 + per-output-column 偏置**（2026-12-07）：语义 =
+    /// `matmul_nt(x, w) + bias`，但走 cuBLASLt 的 **BIAS epilogue**
+    /// （零第二发核、零二次读写下）⇒ 视觉塔 111 发 `bias_add` 收进 GEMM。
+    /// parents = `[x, w, bias]`，bias 形状 = `[n_out]` F16。
+    ///
+    /// `gelu = true` ⇒ epilogue = **BIAS + GELU(erf)**（塔 MLP/merger fc1，
+    /// 再省一发 gelu；塔 MLP 配置是 tanh 近似，两者差 ≤3e-4 ≈ f16 舍入）。
+    MatmulNtBias {
+        gelu: bool,
+    },
     /// 形状重解释(纯元数据视图;元素数守恒;eval 透传父块,零拷贝)
     Reshape,
     /// 刀1:块内连续切片视图(零内核零节点派发;eval 透传父块,
@@ -632,6 +880,27 @@ pub enum Op {
     Call {
         op: SemanticKernel,
         aux: Vec<usize>,
+    },
+
+    /// **CPU share 提交**（P2；只许 eager/graph=false）。
+    ///
+    /// parents = `[x16, weights, ids]`；输出 = `[2]×[T·K]` F32
+    /// （前 weights、后 ids）的 masked 路由：CPU entry 置 0/0，GPU 继续跑。
+    /// eval 同时把 x/ids/weights 拉回 host、pool.submit；结果挂在
+    /// `EvalCtx::cpu_pending`（key = 本节点 id）等 `CpuShareFinish` 收割。
+    CpuShareSubmit {
+        share: Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        t: usize,
+        k: usize,
+        h: usize,
+    },
+    /// **CPU share 收割**：parents = `[gpu_out, submit]`；等 CPU、合并、
+    /// 上传 F16 `[T,H]`。无 CPU entry 时直接透传 gpu_out。
+    CpuShareFinish {
+        share: Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        t: usize,
+        k: usize,
+        h: usize,
     },
 
     // ---- 状态节点(唯一显式副作用;SSA 外形,物理原地由 server 解释)----
@@ -705,6 +974,32 @@ fn ceil_1d(n: usize) -> (u32, u32, u32) {
     ((n as u32).div_ceil(256), 1, 1)
 }
 
+/// 逐元素核的**每线程元素数**（2026-12-06 向量化）。
+///
+/// 只列已经改成 VEC 主路 + 标量兜底的稳定算子；未列 = 1（旧 grid 不变）。
+/// 这个表与 `.cu` 宏实例的 VEC 必须同改；`lower_kernel` 据此把 1D 哨兵
+/// grid 从 `ceil(n/256)` 收窄到 `ceil(n/(256·VEC))`。
+fn vector_width(name: &str) -> usize {
+    match name {
+        "owl_add_f16"
+        | "owl_add_bf16"
+        | "owl_mul_f16"
+        | "owl_mul_bf16"
+        | "owl_sigmoid_f16"
+        | "owl_silu_f16"
+        | "owl_scale_f16"
+        | "owl_scale_bf16"
+        | "owl_head_gate_expand_f16"
+        | "owl_narrow_strided_f16" => 8,
+        "owl_add_f32" | "owl_mul_f32" | "owl_sigmoid_f32" | "owl_silu_f32" => 4,
+        _ => 1,
+    }
+}
+
+fn auto_grid_for(name: &str, out_elems: usize) -> (u32, u32, u32) {
+    ceil_1d(out_elems.div_ceil(vector_width(name)))
+}
+
 /// lower:Add(同形二元;a/b 块等长由 server 账长校验兜底)
 /// lower:Add(同形二元;a/b 块等长由 server 账长校验兜底)
 /// n = 声明元素数(C1 维度源头单一律:只读声明 shape,不读块账长)
@@ -748,6 +1043,43 @@ pub fn lower_gemm(
     }
 }
 
+/// lower：**bias epilogue GEMM**（2026-12-07）—— 槽序
+/// `[a, b, bias, out, m, k, n, nt]`（与 `ops::cublas::CublasGemmF16Bias` 声明表同序）。
+pub fn lower_gemm_bias(
+    ins: &[Arg],
+    out: &Bytes,
+    m: usize,
+    k: usize,
+    n: usize,
+    nt: bool,
+    gelu: bool,
+) -> LaunchMsg {
+    LaunchMsg {
+        kernel: KernelSource {
+            name: if gelu {
+                owl_kernels::family::cublas::GEMM_F16_GELU_BIAS.to_string()
+            } else {
+                owl_kernels::family::cublas::GEMM_F16_BIAS.to_string()
+            },
+            source: String::new(),
+        },
+        args: vec![
+            ins[0].clone(),
+            ins[1].clone(),
+            ins[2].clone(),
+            Arg::block(out.id, out.dtype, out.rank),
+            Arg::U64(m as u64),
+            Arg::U64(k as u64),
+            Arg::U64(n as u64),
+            Arg::U64(nt as u64),
+        ],
+        grid: (0, 0, 0),
+        block: (0, 0, 0),
+        shared_mem: 0,
+        out_elems: m * n,
+    }
+}
+
 /// lower:Mul(同形逐元素乘)
 /// n = 声明元素数(C1 维度源头单一律:只读声明 shape,不读块账长)
 /// lower:Silu(一元)
@@ -775,6 +1107,16 @@ pub fn lower_matmul(ins: &[Arg], out: &Bytes, m: usize, k: usize, n: usize) -> L
 
 /// nt 变体:内核按 B [n,k] 直读(见 owl_matmul_nt_f32);网格同款
 pub fn lower_matmul_nt(ins: &[Arg], out: &Bytes, m: usize, k: usize, n: usize) -> LaunchMsg {
+    // m<=8（decode T=1 / spec verify T=depth+1）GEMV：warp/输出，
+    // blockIdx.y = token（8 warp/块，block 256）。见 matmul.cu 头注。
+    let (grid, block) = if m <= 8 {
+        (((n as u32).div_ceil(8), m as u32, 1), (256, 1, 1))
+    } else {
+        (
+            ((m as u32).div_ceil(16), (n as u32).div_ceil(16), 1),
+            (16, 16, 1),
+        )
+    };
     LaunchMsg {
         kernel: spec("owl_matmul_nt_f32"),
         args: vec![
@@ -785,8 +1127,8 @@ pub fn lower_matmul_nt(ins: &[Arg], out: &Bytes, m: usize, k: usize, n: usize) -
             Arg::I32(k as i32),
             Arg::I32(n as i32),
         ],
-        grid: ((m as u32).div_ceil(16), (n as u32).div_ceil(16), 1),
-        block: (16, 16, 1),
+        grid,
+        block,
         shared_mem: 0,
         out_elems: m * n,
     }
@@ -879,7 +1221,7 @@ pub fn lower_kernel(
     }
     let (grid, block, shared_mem) = if kernel.launch.grid == (0, 0, 0) {
         (
-            auto_grid(out_elems),
+            auto_grid_for(kernel.name, out_elems),
             kernel.launch.block,
             kernel.launch.shared_mem,
         )
@@ -928,6 +1270,28 @@ pub fn argmax_f32idx(
         .arg_i32(n as i32)
         .arg_i32(offset as i32)
         .with_shape(Dtype::F32, vec![1])
+}
+
+/// **verify 设备端 greedy 接受**：输出单块 `[rows+2]` U32，
+/// `out[0]=m`、`out[1]=bonus`、`out[2+i]=emitted[i]`。
+///
+/// `live` 是 device 标量 `[1]`（尾轮可小于 depth）；本函数只描述算子，
+/// 不读 host，因此可被 verify 图直接捕获。
+pub fn spec_accept_greedy(
+    target: &crate::tensor::TensorOps,
+    drafts: &crate::tensor::TensorOps,
+    live: &crate::tensor::TensorOps,
+    rows: usize,
+    depth: usize,
+) -> crate::tensor::TensorOps {
+    use crate::contract::Dtype;
+    crate::tensor::TensorOps::call(SemanticKernel::SpecAcceptGreedy)
+        .arg(target)
+        .arg(drafts)
+        .arg(live)
+        .arg_i32(rows as i32)
+        .arg_i32(depth as i32)
+        .with_shape(Dtype::F32, vec![rows + 4])
 }
 
 /// **逐行 top-32 候选**(K=32;分布式采样用,2026-10-26):两段 split-K,
@@ -1279,6 +1643,107 @@ mod foreign_call_lock {
                 scalars: &[],
             });
             assert_eq!(pick.name, want, "{sk:?}: op_id 应直指该档核名");
+            let m = pick.meta().expect("必须有准入声明");
+            assert_eq!(
+                m.out_dtype().map(|d| format!("{d:?}")),
+                Some(format!("{dt:?}")),
+                "{sk:?}: 声明输出 dtype"
+            );
+        }
+    }
+
+    /// **Qwen4 MoE 选择面**（2026-12-04）：expert FP8 GEMM/GEMV、router、
+    /// dispatch/combine 的 `op_id` 必须直指 driver 分派表里的核名。
+    ///
+    /// FP8 GEMM/GEMV 的 aux = `[rows, cols, tokens]`；router 的 aux =
+    /// `[tokens, experts, top_k]`；dispatch = `[experts, slots, top_k]`；
+    /// combine = `[tokens, top_k, hidden]`。
+    #[test]
+    fn qwen4_moe_selection_face_is_wired() {
+        use owl_kernels::driver::DType;
+        for (sk, dt, aux, want) in [
+            (
+                SemanticKernel::GemmF8wA16TcMtF16,
+                DType::F16,
+                &[512usize, 2048, 37][..],
+                "owl_gemm_f8w_a16_tc_mt_f16",
+            ),
+            (
+                SemanticKernel::GemmF8wA16TcMtBf16,
+                DType::BF16,
+                &[512usize, 2048, 37][..],
+                "owl_gemm_f8w_a16_tc_mt_bf16",
+            ),
+            (
+                SemanticKernel::GemvF8wF16,
+                DType::F16,
+                &[512usize, 2048, 1][..],
+                "owl_gemv_f8w_f16",
+            ),
+            (
+                SemanticKernel::MoeRouterF32,
+                DType::F32,
+                &[8usize, 256, 8][..],
+                "owl_moe_router_f32",
+            ),
+            (
+                SemanticKernel::MoeOffsetsF32,
+                DType::F32,
+                &[256usize, 64, 8][..],
+                "owl_moe_offsets_f32",
+            ),
+            (
+                SemanticKernel::MoeDispatchF32,
+                DType::F32,
+                &[256usize, 64, 8][..],
+                "owl_moe_dispatch_f32",
+            ),
+            (
+                SemanticKernel::MoeCombineF32,
+                DType::F32,
+                &[8usize, 8, 2048][..],
+                "owl_moe_combine_f32",
+            ),
+            (
+                SemanticKernel::MoeCombineF16,
+                DType::F16,
+                &[8usize, 8, 2048][..],
+                "owl_moe_combine_f16",
+            ),
+            (
+                SemanticKernel::MoeExpertGemmF8wF16,
+                DType::F16,
+                &[64usize, 512, 2048, 256][..],
+                "owl_moe_expert_gemm_f8w_f16",
+            ),
+            (
+                SemanticKernel::MoeExpertGemvF8wF16,
+                DType::F16,
+                &[8usize, 512, 2048][..],
+                "owl_moe_expert_gemv_f8w_f16",
+            ),
+            (
+                SemanticKernel::MoeExpertGemmW4a16F16,
+                DType::F16,
+                &[64usize, 512, 2048, 64, 256][..],
+                "owl_moe_expert_gemm_w4a16_f16",
+            ),
+            (
+                SemanticKernel::MoeExpertGemvW4a16F16,
+                DType::F16,
+                &[8usize, 512, 2048, 64, 256, 2][..],
+                "owl_moe_expert_gemv_w4a16_f16",
+            ),
+        ] {
+            let pick = owl_kernels::driver::resolve(OpReq {
+                op: sk.op_id(),
+                env: &env(),
+                dt,
+                shapes: &[],
+                aux,
+                scalars: &[],
+            });
+            assert_eq!(pick.name, want, "{sk:?}: op_id 应直指该核名");
             let m = pick.meta().expect("必须有准入声明");
             assert_eq!(
                 m.out_dtype().map(|d| format!("{d:?}")),

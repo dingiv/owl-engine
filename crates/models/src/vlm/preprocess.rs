@@ -31,22 +31,185 @@ pub const MERGE: usize = 2;
 pub const MIN_PIXELS: usize = 65_536;
 pub const MAX_PIXELS: usize = 16_777_216;
 
+/// **预处理契约**(`preprocessor_config.json` 的可执行投影)。
+///
+/// 为什么要有这层(2026-12-07 真图面):`patch/temporal/merge` 同时被视觉塔
+/// 几何和 patchify 消费,`mean/std` 被归一化消费。此前两边各写死 16/2/2 与
+/// 0.5/0.5 —— 检查点一旦换口径,**塔照旧收错形状/错归一化的像素而不报错**。
+/// 现在 loader 读 config 并与塔几何交叉校验,不一致 = 拒启。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spec {
+    pub patch: usize,
+    pub temporal: usize,
+    pub merge: usize,
+    /// 图像至少/至多缩放到多少像素(`size.shortest_edge`/`longest_edge`)
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    /// 逐通道归一化 `(x/255 - mean) / std`
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl Spec {
+    /// Qwen2-VL 口径(Qwen3.5-VL / Qwen4 同):patch16 / temporal2 / merge2 / 0.5-0.5。
+    pub const QWEN2VL: Self = Self {
+        patch: PATCH,
+        temporal: TEMPORAL,
+        merge: MERGE,
+        min_pixels: MIN_PIXELS,
+        max_pixels: MAX_PIXELS,
+        mean: [0.5; 3],
+        std: [0.5; 3],
+    };
+
+    /// 解析 `preprocessor_config.json`(Qwen2VL 族字段;未知字段忽略)。
+    ///
+    /// 只做形状/有限性校验;**语义支持面**由调用方(loader)与
+    /// [`Spec::QWEN2VL`] 比对后裁决(见 `Spec::unsupported_reason`)。
+    pub fn from_preprocessor_json(raw: &[u8]) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_slice(raw)
+            .map_err(|e| format!("preprocessor_config.json 不是合法 JSON: {e}"))?;
+        let num = |path: &str, val: &serde_json::Value| -> Result<usize, String> {
+            val.as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("preprocessor_config.json: {path} 缺失或非整数"))
+        };
+        let patch = num("patch_size", &v["patch_size"])?;
+        let temporal = num("temporal_patch_size", &v["temporal_patch_size"])?;
+        let merge = num("merge_size", &v["merge_size"])?;
+        let tri = |path: &str, val: &serde_json::Value| -> Result<[f32; 3], String> {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("preprocessor_config.json: {path} 缺失或非数组"))?;
+            if arr.len() != 3 {
+                return Err(format!(
+                    "preprocessor_config.json: {path} 必须 3 通道(得 {})",
+                    arr.len()
+                ));
+            }
+            let mut out = [0f32; 3];
+            for (i, x) in arr.iter().enumerate() {
+                let f = x
+                    .as_f64()
+                    .ok_or_else(|| format!("preprocessor_config.json: {path}[{i}] 非数值"))?;
+                if !f.is_finite() {
+                    return Err(format!("preprocessor_config.json: {path}[{i}] 非有限"));
+                }
+                out[i] = f as f32;
+            }
+            Ok(out)
+        };
+        let mean = tri("image_mean", &v["image_mean"])?;
+        let std = tri("image_std", &v["image_std"])?;
+        if std.iter().any(|s| *s == 0.0) {
+            return Err("preprocessor_config.json: image_std 含 0(除法会得 inf)".into());
+        }
+        // `size` 可以是 {shortest_edge,longest_edge}(Qwen2VL)或单个整数(Qwen2.5-VL 老档)
+        let (min_pixels, max_pixels) = match &v["size"] {
+            serde_json::Value::Number(n) => {
+                let n = n.as_u64().unwrap_or(MAX_PIXELS as u64) as usize;
+                (MIN_PIXELS, n)
+            }
+            s => (
+                num("size.shortest_edge", &s["shortest_edge"]).unwrap_or(MIN_PIXELS),
+                num("size.longest_edge", &s["longest_edge"]).unwrap_or(MAX_PIXELS),
+            ),
+        };
+        let spec = Self {
+            patch,
+            temporal,
+            merge,
+            min_pixels,
+            max_pixels,
+            mean,
+            std,
+        };
+        spec.check()?;
+        Ok(spec)
+    }
+
+    /// 结构校验(0 维/不可整除 = 立即拒,别让 patchify 静默切半)
+    pub fn check(&self) -> Result<(), String> {
+        if self.patch == 0 || self.temporal == 0 || self.merge == 0 {
+            return Err(format!(
+                "预处理几何非法: patch={} temporal={} merge={}",
+                self.patch, self.temporal, self.merge
+            ));
+        }
+        if self.min_pixels > self.max_pixels {
+            return Err(format!(
+                "预处理像素区间倒置: min={} > max={}",
+                self.min_pixels, self.max_pixels
+            ));
+        }
+        Ok(())
+    }
+
+    /// 本引擎**实现面**的差集:返回 `None` = 可执行,`Some(原因)` = 拒启。
+    ///
+    /// 语义支持面 = Qwen2VL 口径(逐通道仿射 + PIL bicubic + 2×2 merge)。
+    /// 归一化参数已经吃 `Spec`,所以这里只钉住会让 patchify/塔几何错位的量。
+    pub fn unsupported_reason(&self) -> Option<String> {
+        let want = Self::QWEN2VL;
+        let mut diff = Vec::new();
+        if self.patch != want.patch {
+            diff.push(format!("patch {}≠{}", self.patch, want.patch));
+        }
+        if self.temporal != want.temporal {
+            diff.push(format!("temporal {}≠{}", self.temporal, want.temporal));
+        }
+        if self.merge != want.merge {
+            diff.push(format!("merge {}≠{}", self.merge, want.merge));
+        }
+        if self.mean != want.mean || self.std != want.std {
+            diff.push(format!(
+                "mean/std {:?}/{:?} ≠ {:?}/{:?}",
+                self.mean, self.std, want.mean, want.std
+            ));
+        }
+        if diff.is_empty() {
+            None
+        } else {
+            Some(diff.join("; "))
+        }
+    }
+}
+
 /// **字节流 → VlmImage**(PNG/JPEG;其他格式由 image crate 报错)
 pub fn from_bytes(bytes: &[u8], max_pixels: usize) -> Result<VlmImage, String> {
+    from_bytes_with(bytes, &Spec::QWEN2VL, max_pixels)
+}
+
+/// **字节流 → VlmImage(显式预处理契约)**
+pub fn from_bytes_with(
+    bytes: &[u8],
+    spec: &Spec,
+    max_pixels: usize,
+) -> Result<VlmImage, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("图像解码失败(PNG/JPEG): {e}"))?;
-    from_image(img, max_pixels)
+    from_image_with(img, spec, max_pixels)
 }
 
 /// **已解码图 → VlmImage**
 pub fn from_image(img: DynamicImage, max_pixels: usize) -> Result<VlmImage, String> {
+    from_image_with(img, &Spec::QWEN2VL, max_pixels)
+}
+
+/// **已解码图 → VlmImage(显式预处理契约)**
+pub fn from_image_with(
+    img: DynamicImage,
+    spec: &Spec,
+    max_pixels: usize,
+) -> Result<VlmImage, String> {
+    spec.check()?;
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     if h == 0 || w == 0 {
         return Err("图像尺寸为 0".into());
     }
-    let (h_bar, w_bar) = smart_resize(h as usize, w as usize, max_pixels)?;
+    let (h_bar, w_bar) = smart_resize_spec(h as usize, w as usize, max_pixels, spec)?;
     let resized = resize_pil(&rgb, w_bar, h_bar);
-    let (pixel_values, grid_h, grid_w) = patchify(&resized);
+    let (pixel_values, grid_h, grid_w) = patchify(&resized, spec);
     Ok(VlmImage {
         pixel_values: pixel_values.into(),
         grid: (1, grid_h, grid_w),
@@ -64,12 +227,23 @@ pub fn smart_resize(
     width: usize,
     max_pixels: usize,
 ) -> Result<(usize, usize), String> {
+    smart_resize_spec(height, width, max_pixels, &Spec::QWEN2VL)
+}
+
+fn smart_resize_spec(
+    height: usize,
+    width: usize,
+    max_pixels: usize,
+    spec: &Spec,
+) -> Result<(usize, usize), String> {
+    // 请求上限优先(profile `[vision] max_pixels`),否则用检查点声明的 `longest_edge`
     let max_pixels = if max_pixels == 0 {
-        MAX_PIXELS
+        spec.max_pixels
     } else {
         max_pixels
     };
-    let factor = PATCH * MERGE;
+    let min_pixels = spec.min_pixels.min(max_pixels);
+    let factor = spec.patch * spec.merge;
     let (h, w) = (height as f64, width as f64);
     if h.max(w) / h.min(w) > 200.0 {
         return Err(format!("图像长宽比 {} > 200(拒绝)", h.max(w) / h.min(w)));
@@ -80,8 +254,8 @@ pub fn smart_resize(
         let beta = ((h * w) / max_pixels as f64).sqrt();
         h_bar = factor.max(((h / beta / factor as f64).floor() as usize) * factor);
         w_bar = factor.max(((w / beta / factor as f64).floor() as usize) * factor);
-    } else if h_bar * w_bar < MIN_PIXELS {
-        let beta = (MIN_PIXELS as f64 / (h * w)).sqrt();
+    } else if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels as f64 / (h * w)).sqrt();
         h_bar = ((h * beta / factor as f64).ceil() as usize) * factor;
         w_bar = ((w * beta / factor as f64).ceil() as usize) * factor;
     }
@@ -212,38 +386,41 @@ fn clamp_u8(v: f64) -> u8 {
 
 /// patchify(`Qwen2VLImageProcessorPil::patchify` 逐式):
 /// 输出序 = `(grid_h, grid_w, merge_h, merge_w, C, temporal, p, p)`。
-fn patchify(img: &RgbImage) -> (Vec<f32>, usize, usize) {
+fn patchify(img: &RgbImage, spec: &Spec) -> (Vec<f32>, usize, usize) {
     use rayon::prelude::*;
+    let (patch, temporal, merge) = (spec.patch, spec.temporal, spec.merge);
     let (h, w) = (img.height() as usize, img.width() as usize);
-    let grid_h = h / PATCH;
-    let grid_w = w / PATCH;
-    let blocks_w = grid_w / MERGE;
-    debug_assert_eq!(grid_h % MERGE, 0);
-    let patch_dim = 3 * TEMPORAL * PATCH * PATCH;
+    let grid_h = h / patch;
+    let grid_w = w / patch;
+    let blocks_w = grid_w / merge;
+    debug_assert_eq!(grid_h % merge, 0);
+    let patch_dim = 3 * temporal * patch * patch;
     // 输出按 `(grid_h, grid_w, merge_h, merge_w, C, temporal, py, px)` 排列：
-    // 一个 2×2 merge 块 = 连续 6144 个 f32，块间互不依赖。按块并行写,
-    // 每块内部仍保持原逐元素顺序 ⇒ 像素指纹逐位不变。
-    let block_len = MERGE * MERGE * 3 * TEMPORAL * PATCH * PATCH;
+    // 一个 merge 块 = 连续 `merge²·3·temporal·patch²` 个 f32，块间互不依赖。
+    // 按块并行写,每块内部仍保持原逐元素顺序 ⇒ 像素指纹逐位不变。
+    let block_len = merge * merge * 3 * temporal * patch * patch;
     let mut out = vec![0f32; grid_h * grid_w * patch_dim];
     let raw = img.as_raw();
     let width = w;
-    let norm = |v: u8| (v as f32 / 255.0 - 0.5) / 0.5;
+    let (mean, std) = (spec.mean, spec.std);
+    // 逐通道仿射（0.5/0.5 时与旧式 `(v/255-0.5)/0.5` 逐位相同）
+    let norm = |v: u8, c: usize| (v as f32 / 255.0 - mean[c]) / std[c];
     out.par_chunks_mut(block_len)
         .enumerate()
         .for_each(|(bi, dst)| {
             let bh = bi / blocks_w;
             let bw = bi % blocks_w;
             let mut o = 0usize;
-            for mh in 0..MERGE {
-                for mw in 0..MERGE {
+            for mh in 0..merge {
+                for mw in 0..merge {
                     for c in 0..3 {
-                        for _t in 0..TEMPORAL {
-                            for py in 0..PATCH {
-                                let y = (bh * MERGE + mh) * PATCH + py;
+                        for _t in 0..temporal {
+                            for py in 0..patch {
+                                let y = (bh * merge + mh) * patch + py;
                                 let row = y * width * 3;
-                                for px in 0..PATCH {
-                                    let x = (bw * MERGE + mw) * PATCH + px;
-                                    dst[o] = norm(raw[row + x * 3 + c]);
+                                for px in 0..patch {
+                                    let x = (bw * merge + mw) * patch + px;
+                                    dst[o] = norm(raw[row + x * 3 + c], c);
                                     o += 1;
                                 }
                             }
@@ -280,6 +457,50 @@ mod tests {
         let img = RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 0]));
         let v = from_image(DynamicImage::ImageRgb8(img), 0).expect("upscale");
         assert!(v.grid.1 >= PATCH && v.grid.2 >= PATCH);
+    }
+
+    /// `preprocessor_config.json` 解析 = Qwen4 检查点原字段（2026-12-07）。
+    #[test]
+    fn preprocessor_json_matches_qwen2vl_contract() {
+        let raw = br#"{
+          "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+          "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+          "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]
+        }"#;
+        let spec = Spec::from_preprocessor_json(raw).expect("parse");
+        assert_eq!(spec, Spec::QWEN2VL);
+        assert_eq!(spec.unsupported_reason(), None);
+    }
+
+    /// 不同归一化 / 几何 = 显式拒（引擎不支持的语义不许静默跑）
+    #[test]
+    fn preprocessor_json_rejects_unsupported_semantics() {
+        let raw = br#"{
+          "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+          "patch_size": 14, "temporal_patch_size": 2, "merge_size": 2,
+          "image_mean": [0.485, 0.456, 0.406], "image_std": [0.229, 0.224, 0.225]
+        }"#;
+        let spec = Spec::from_preprocessor_json(raw).expect("parse");
+        let why = spec.unsupported_reason().expect("必须拒");
+        assert!(why.contains("patch"), "{why}");
+        // 结构非法也拒：零除/std=0
+        assert!(Spec::from_preprocessor_json(br#"{"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0,0.5]}"#).is_err());
+        assert!(Spec::from_preprocessor_json(br#"{"merge_size":2}"#).is_err());
+    }
+
+    /// 逐通道 mean/std 真被消费（否则改成 0/1 会得到全等像素）
+    #[test]
+    fn mean_std_are_applied_per_channel() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 32, image::Rgb([255, 0, 128])));
+        let mut spec = Spec::QWEN2VL;
+        spec.mean = [0.0, 0.0, 0.0];
+        spec.std = [1.0, 1.0, 1.0];
+        let v = from_image_with(img, &spec, 0).expect("preprocess");
+        // 首个 patch 的首元素 = R 通道；块内顺序 (mh, mw, C, t, py, px)
+        assert!((v.pixel_values[0] - 1.0).abs() < 1e-6);
+        // 128/255 ≈ 0.502（第三通道）: 越过 R/G 两通道各 `temporal·PATCH²` 个
+        let idx_b = 2 * TEMPORAL * PATCH * PATCH;
+        assert!((v.pixel_values[idx_b] - 128.0 / 255.0).abs() < 1e-4);
     }
 }
 

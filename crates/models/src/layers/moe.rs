@@ -1,0 +1,1147 @@
+//! Qwen4 Sparse MoE（2026-12-04 接线）：
+//!
+//! ```text
+//! router (F32 权重) → route → offsets → dispatch → gather
+//!   → grouped FP8 expert GEMM/GEMV（gate/up）
+//!   → silu(gate)·up → grouped down → combine（F16）
+//!   → + sigmoid(shared_gate·x)·shared_expert
+//! ```
+//!
+//! 关键纪律：
+//! - **F32 router**（BF16 源装 F32 槽；F16 会翻转 top-k）；
+//! - expert bank 是**连续 packed F8**（loader 用 `Qwen4BankSource` 拼）；
+//! - grouped 核只有 **F16** 执行域，BF16 模型在入口/出口各一次 cast；
+//! - 缺 weight / 越界 / 几何不支持 = 毒化或结构化错误，**不静默走 Dense**。
+
+pub mod expert_gemm;
+/// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）
+pub mod paged_cpu;
+/// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
+pub mod cpu_pool;
+pub mod paged;
+
+use crate::contract::Dtype;
+use crate::layers::mlp::Mlp;
+use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, Weight};
+use crate::ops::SemanticKernel;
+use crate::plan::rules::WeightRule;
+use crate::TensorOps;
+
+/// MoE 的形状事实（全部来自 Qwen4 config；不做默认猜测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeSpec {
+    pub hidden: usize,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub intermediate: usize,
+    pub shared_intermediate: usize,
+    pub norm_topk_prob: bool,
+}
+
+impl MoeSpec {
+    pub fn new(
+        hidden: usize,
+        num_experts: usize,
+        top_k: usize,
+        intermediate: usize,
+        shared_intermediate: usize,
+        norm_topk_prob: bool,
+    ) -> Result<Self, String> {
+        if hidden == 0 {
+            return Err("MoeSpec: hidden 必须 > 0".into());
+        }
+        if num_experts == 0 {
+            return Err("MoeSpec: num_experts 必须 > 0".into());
+        }
+        if top_k == 0 || top_k > num_experts {
+            return Err(format!("MoeSpec: top_k {top_k} 必须在 [1, {num_experts}]"));
+        }
+        if intermediate == 0 || shared_intermediate == 0 {
+            return Err("MoeSpec: intermediate/shared_intermediate 必须 > 0".into());
+        }
+        Ok(Self {
+            hidden,
+            num_experts,
+            top_k,
+            intermediate,
+            shared_intermediate,
+            norm_topk_prob,
+        })
+    }
+
+    /// 当前 grouped FP8 核的几何前提（128×128 块缩放；单 expert 的行/列
+    /// 都必须是 128 的整倍）。真实 Qwen4 满足；tiny 形状只用于容器测试。
+    pub fn supports_fp8_bank(&self) -> bool {
+        const B: usize = crate::layers::moe::expert_gemm::F8_SCALE_BLOCK;
+        self.hidden.is_multiple_of(B) && self.intermediate.is_multiple_of(B)
+    }
+}
+
+/// packed expert 权重（**bank 视角**）：
+///
+/// ```text
+/// gate/up: [E·I, H] F8E4M3 + [E·I/128, H/128] F32
+/// down:    [E·H, I] F8E4M3 + [E·H/128, I/128] F32
+/// ```
+///
+/// checkpoint 是每 expert 一个张量；bank 的拼装由 Qwen4 loader 负责
+/// （虚拟键见 `layout`）。前向只认连续 bank，因此设备侧不需要指针表。
+pub struct ExpertBank {
+    gate: Weight,
+    gate_scale: Weight,
+    up: Weight,
+    up_scale: Weight,
+    down: Weight,
+    down_scale: Weight,
+}
+
+/// bank 的设备声明视图（测试/前向共用；零拷贝句柄）。
+#[derive(Clone)]
+pub struct ExpertBankTensors {
+    pub gate: TensorOps,
+    pub gate_scale: TensorOps,
+    pub up: TensorOps,
+    pub up_scale: TensorOps,
+    pub down: TensorOps,
+    pub down_scale: TensorOps,
+}
+
+impl ExpertBank {
+    pub fn new(spec: MoeSpec) -> Self {
+        let (e, h, i) = (spec.num_experts, spec.hidden, spec.intermediate);
+        let b = crate::layers::moe::expert_gemm::F8_SCALE_BLOCK;
+        Self {
+            gate: Weight::new_typed("mlp.experts.gate_proj", vec![e * i, h], Dtype::F8E4M3),
+            gate_scale: Weight::new_typed(
+                "mlp.experts.gate_proj.weight_scale_inv",
+                vec![(e * i).div_ceil(b), h.div_ceil(b)],
+                Dtype::F32,
+            ),
+            up: Weight::new_typed("mlp.experts.up_proj", vec![e * i, h], Dtype::F8E4M3),
+            up_scale: Weight::new_typed(
+                "mlp.experts.up_proj.weight_scale_inv",
+                vec![(e * i).div_ceil(b), h.div_ceil(b)],
+                Dtype::F32,
+            ),
+            down: Weight::new_typed("mlp.experts.down_proj", vec![e * h, i], Dtype::F8E4M3),
+            down_scale: Weight::new_typed(
+                "mlp.experts.down_proj.weight_scale_inv",
+                vec![(e * h).div_ceil(b), i.div_ceil(b)],
+                Dtype::F32,
+            ),
+        }
+    }
+
+    pub fn tensors(&self) -> ExpertBankTensors {
+        ExpertBankTensors {
+            gate: self.gate.decl(),
+            gate_scale: self.gate_scale.decl(),
+            up: self.up.decl(),
+            up_scale: self.up_scale.decl(),
+            down: self.down.decl(),
+            down_scale: self.down_scale.decl(),
+        }
+    }
+
+    pub fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        self.gate
+            .layout(ctx)
+            .chain(self.gate_scale.layout(ctx))
+            .chain(self.up.layout(ctx))
+            .chain(self.up_scale.layout(ctx))
+            .chain(self.down.layout(ctx))
+            .chain(self.down_scale.layout(ctx))
+            // bank 已由 `Qwen4BankSource` 按 rank 交付本地窗口（expert 主序
+            // 不能按行/列直切）⇒ 通用分片 pass 必须跳过这些虚拟键。
+            .with_rule(WeightRule::Replicate)
+    }
+}
+
+/// Qwen4 Sparse MoE：router（F32 语义）→ route → dispatch → gather →
+/// grouped FP8 expert GEMM/GEMV → combine → shared expert。
+///
+/// 专家 bank 固定走 **F16 执行域**（当前 grouped 核只有 f16）；模型若是
+/// BF16，入口/出口各一次 `bf16↔f16` 铸边界。router 权重固定 F32（避免
+/// F16 翻转 top-k），shared expert 跟随模型 plan。
+pub struct SparseMoe {
+    spec: MoeSpec,
+    router: Weight,
+    bank: BankMode,
+    /// Paged 档几何（`None` = 全驻留；与 `bank` 同步由构造器决定）。
+    paged: Option<paged::PagedSpec>,
+    shared: Mlp,
+    shared_gate: Weight,
+}
+
+/// expert 权重的两种形态：全驻留 bank / host store + K 槽（Paged）。
+enum BankMode {
+    Full(ExpertBank),
+    Paged,
+}
+
+impl SparseMoe {
+    pub fn new(spec: MoeSpec, plan: QuantPlan) -> Self {
+        Self::build(spec, plan, false, None)
+    }
+
+    /// **shared expert 合并档**（2026-12-08）：Gate/Up 拼一条 `[2I, H]` bank
+    /// 单发 GEMM + `silu_and_mul`，省一次发射（40 层 × ~10 µs/步）。
+    /// 只在 Uniform W4A16/AWQ 计划下真合并（其余计划 `Mlp` 自行回落拆键）。
+    pub fn new_merged(spec: MoeSpec, plan: QuantPlan) -> Self {
+        Self::build(spec, plan, true, None)
+    }
+
+    /// **Paged 档**：不声明/不装载 E-bank（显存只留 K 槽），前向从
+    /// `ctx.paged` 取 host store + 槽表 + 驻留状态。
+    pub fn new_paged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+        Self::build(spec, plan, false, Some(paged))
+    }
+
+    /// Paged + shared expert 合并档（生产 Qwen4 单卡档走这条）
+    pub fn new_paged_merged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+        Self::build(spec, plan, true, Some(paged))
+    }
+
+    fn build(
+        spec: MoeSpec,
+        plan: QuantPlan,
+        merge_shared: bool,
+        paged: Option<paged::PagedSpec>,
+    ) -> Self {
+        let h = spec.hidden;
+        let shared = if merge_shared {
+            Mlp::new_merged(h, spec.shared_intermediate, plan)
+        } else {
+            Mlp::new(h, spec.shared_intermediate, plan)
+        };
+        Self {
+            spec,
+            // F32 router：权重来自 BF16 源，但装载/累加保持 F32。
+            router: Weight::new_typed("mlp.gate", vec![spec.num_experts, h], Dtype::F32),
+            bank: match paged {
+                Some(_) => BankMode::Paged,
+                None => BankMode::Full(ExpertBank::new(spec)),
+            },
+            paged,
+            shared,
+            // shared gate 也是 F32（单个 logit，不能先降到 f16 再 sigmoid）。
+            shared_gate: Weight::new_typed("mlp.shared_expert_gate", vec![1, h], Dtype::F32),
+        }
+    }
+
+    pub fn paged_spec(&self) -> Option<paged::PagedSpec> {
+        self.paged.clone()
+    }
+
+    pub fn spec(&self) -> MoeSpec {
+        self.spec
+    }
+
+    /// 代码路径已接线；几何是否可跑由 [`Self::bank_supported`] 给出。
+    pub const fn wired(&self) -> bool {
+        true
+    }
+
+    pub fn bank_supported(&self) -> bool {
+        self.spec.supports_fp8_bank()
+    }
+
+    pub fn bank(&self) -> Option<ExpertBankTensors> {
+        match &self.bank {
+            BankMode::Full(b) => Some(b.tensors()),
+            BankMode::Paged => None,
+        }
+    }
+}
+
+pub(crate) fn cast_f16_f32(x: &TensorOps) -> TensorOps {
+    let n: usize = x.shape().iter().product();
+    TensorOps::call(SemanticKernel::CastF16F32)
+        .arg(x)
+        .arg_i32(n as i32)
+        .with_shape(Dtype::F32, x.shape().to_vec())
+}
+
+fn cast_f32_f16(x: &TensorOps) -> TensorOps {
+    let n: usize = x.shape().iter().product();
+    TensorOps::call(SemanticKernel::CastF32F16)
+        .arg(x)
+        .arg_i32(n as i32)
+        .with_shape(Dtype::F16, x.shape().to_vec())
+}
+
+pub(super) fn silu_mul(gate: &TensorOps, up: &TensorOps) -> TensorOps {
+    let n: usize = gate.shape().iter().product();
+    TensorOps::call(SemanticKernel::SiluAndMul)
+        .aux(&[n])
+        .arg(gate)
+        .arg(up)
+        .arg_usize(n)
+        .with_shape(gate.dtype, gate.shape().to_vec())
+}
+
+/// 路由 + expert 的纯张量核心（shared expert 在外层叠加）。
+///
+/// `router` 必须是 `[E,H] F32`；`bank` 是连续 packed bank；`xs` 只接
+/// F16/BF16（F16 是当前 grouped 核的执行域）。
+#[allow(clippy::too_many_arguments)]
+pub fn routed_forward(
+    spec: MoeSpec,
+    xs: &TensorOps,
+    router: &TensorOps,
+    bank: &ExpertBankTensors,
+) -> TensorOps {
+    let bad = |detail: String| {
+        TensorOps::poisoned(
+            Dtype::F16,
+            vec![xs.shape().first().copied().unwrap_or(0), spec.hidden],
+            detail,
+        )
+    };
+    if !spec.supports_fp8_bank() {
+        return bad(format!(
+            "SparseMoe: FP8 bank 要求 hidden/intermediate 都是 128 的整倍，得 hidden={}, inter={}",
+            spec.hidden, spec.intermediate
+        ));
+    }
+    let xsh = xs.shape();
+    if xsh.is_empty() || xsh[xsh.len() - 1] != spec.hidden {
+        return bad(format!(
+            "SparseMoe: xs {xsh:?} 末维必须是 hidden={}",
+            spec.hidden
+        ));
+    }
+    let t: usize = xsh[..xsh.len() - 1].iter().product();
+    if t == 0 {
+        return bad("SparseMoe: tokens 必须 >= 1".into());
+    }
+    let k = spec.top_k;
+    let e = spec.num_experts;
+    let slots = t * k;
+    let x2 = xs.reshape(vec![t, spec.hidden]);
+    let x16 = if x2.dtype == Dtype::BF16 {
+        crate::layers::cast_16(&x2, Dtype::F16)
+    } else if x2.dtype == Dtype::F16 {
+        x2.clone()
+    } else {
+        return bad(format!("SparseMoe: 激活只接 F16/BF16，得到 {:?}", x2.dtype));
+    };
+
+    // router：F32 权重 + F32 激活。
+    let x32 = cast_f16_f32(&x16);
+    let logits = router_logits(&x32, router);
+    // router 输出是**平面**布局 [2, T*K]：前段权重、后段 expert 下标。
+    // （行内交错 [T,2K] 需要额外一趟 compact 核才能喂 offsets/dispatch，
+    // 平面布局直接切片 —— 见 `route()` 的文档。）
+    let routed = route(&logits, t, e, k, spec.norm_topk_prob);
+    let weights = routed.slice_view(0, vec![slots]);
+    let ids = routed.slice_view(slots, vec![slots]);
+    let off = offsets(&ids, e, slots);
+    // 非 paged 链不用 `inv`（散射只服务 paged 的 down-GEMM 收尾），但 dispatch
+    // 顺手写它：给一块真块，省一个分支/一种入口。
+    let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let disp = dispatch(&ids, &weights, &off, &inv, e, slots, k);
+
+    // dispatch 序 gather：Embed 就是按 id 查表（x 当表，ids = token 下标）。
+    let token_ids = disp.slice_view(0, vec![slots]);
+    let xe = TensorOps::call(SemanticKernel::Embed)
+        .aux(&[slots])
+        .arg(&x16)
+        .arg(&token_ids)
+        .arg_usize(spec.hidden)
+        .with_shape(Dtype::F16, vec![slots, spec.hidden]);
+
+    let decode = t == 1;
+    let gemm = |x: &TensorOps, w: &TensorOps, s: &TensorOps, rows: usize, cols: usize| {
+        if decode {
+            crate::layers::moe::expert_gemm::moe_expert_gemv(x, &off, w, s, slots, rows, cols, e)
+        } else {
+            crate::layers::moe::expert_gemm::moe_expert_gemm(x, &off, w, s, slots, rows, cols, e)
+        }
+    };
+    let gate = gemm(
+        &xe,
+        &bank.gate,
+        &bank.gate_scale,
+        spec.intermediate,
+        spec.hidden,
+    );
+    let up = gemm(
+        &xe,
+        &bank.up,
+        &bank.up_scale,
+        spec.intermediate,
+        spec.hidden,
+    );
+    let act = silu_mul(&gate, &up);
+    let ye = gemm(
+        &act,
+        &bank.down,
+        &bank.down_scale,
+        spec.hidden,
+        spec.intermediate,
+    );
+
+    // down 的 in 维（intermediate）被 TP 切分 ⇒ 每 rank 只算部分和。
+    //
+    // **AR 点在 combine 之后**（2026-12-07 TP2 prefill 结构修复）：
+    // combine = `Σ_e w_e·y_e` 对 rank 线性 ⇒ `Σ_r Σ_e w_e y_e^r` 与
+    // `Σ_e w_e Σ_r y_e^r` 同值。标在 `ye`（[entries=T·K, hidden]）上会让
+    // 每次 AR 搬 **T·K·H·2B**（T=1024 ⇒ 33.5 MB，正好顶死 32 MiB 单槽 ⇒
+    // chunk ≤ 1024），标在 combine 之后只搬 `T·H·2B`（4 MB）= **少 8 倍**。
+    // shared 专家的加法在 `add_shared`（AR 之下游）⇒ 复制的 shared 不会被
+    // 重复求和。
+    combine(&ye, &disp, t, k, spec.hidden).with_tp_role(WeightRule::UniformRow)
+}
+
+/// `routed + sigmoid(shared_gate·x) · shared`：两件 shared 结果都必须
+/// 先铸到 F16（expert 路径的 dtype）。`sg_logits` 是**原始 logit**，
+/// `GateMul` 内部才做 sigmoid；调用方不要先 sigmoid（双重 sigmoid）。
+fn add_shared(
+    routed: &TensorOps,
+    shared: &TensorOps,
+    sg_logits: &TensorOps,
+    tokens: usize,
+    hidden: usize,
+) -> TensorOps {
+    let shared16 = crate::layers::cast_16(shared, Dtype::F16);
+    let sg16 = cast_f32_f16(sg_logits).reshape(vec![tokens]);
+    let gate = TensorOps::call(SemanticKernel::HeadGateExpand)
+        .arg(&sg16)
+        .arg_usize(tokens * hidden)
+        .arg_usize(hidden)
+        .with_shape(Dtype::F16, vec![tokens, hidden]);
+    let gated_shared = TensorOps::call(SemanticKernel::GateMul)
+        .arg(&gate)
+        .arg(&shared16)
+        .arg_usize(tokens * hidden)
+        .with_shape(Dtype::F16, vec![tokens, hidden]);
+    routed.add(&gated_shared)
+}
+
+impl Module for SparseMoe {
+    fn forward(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        let xsh = xs.shape();
+        if xsh.is_empty() || xsh[xsh.len() - 1] != self.spec.hidden {
+            return TensorOps::poisoned(
+                xs.dtype,
+                xsh.to_vec(),
+                format!(
+                    "SparseMoe: xs {xsh:?} 末维必须是 hidden={}",
+                    self.spec.hidden
+                ),
+            );
+        }
+        let t: usize = xsh[..xsh.len() - 1].iter().product();
+        let x2 = xs.reshape(vec![t, self.spec.hidden]);
+        let routed = match (&self.bank, self.paged.as_ref()) {
+            (BankMode::Full(b), _) => {
+                routed_forward(self.spec, &x2, &self.router.decl(), &b.tensors())
+            }
+            (BankMode::Paged, Some(ps)) => match ctx.paged {
+                Some(layer) => {
+                    paged::routed_forward_paged(self.spec, &x2, &self.router.decl(), layer, ps)
+                }
+                None => TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![t, self.spec.hidden],
+                    "SparseMoe(paged): 缺 ctx.paged（引擎未注入 host store / K 槽 / 驻留状态）",
+                ),
+            },
+            (BankMode::Paged, None) => TensorOps::poisoned(
+                Dtype::F16,
+                vec![t, self.spec.hidden],
+                "SparseMoe(paged): 构造期缺 PagedSpec（内部不一致）",
+            ),
+        };
+        if routed.is_poisoned() {
+            return routed.reshape(xsh.to_vec());
+        }
+
+        // shared expert：跟随模型 dtype；输出铸到路由核的 F16 域再相加。
+        let shared = self.shared.forward(&x2, ctx);
+        let x16 = crate::layers::cast_16(&x2, Dtype::F16);
+        let x32 = cast_f16_f32(&x16);
+        let sg_logits = x32.matmul_nt(&self.shared_gate.decl()); // [T,1] F32
+        let y16 = add_shared(&routed, &shared, &sg_logits, t, self.spec.hidden);
+        let y = if xs.dtype == Dtype::BF16 {
+            crate::layers::cast_16(&y16, Dtype::BF16)
+        } else {
+            y16
+        };
+        y.reshape(xsh.to_vec())
+    }
+}
+
+impl Loadable for SparseMoe {
+    fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        let shared = self
+            .shared
+            .layout(ctx)
+            .map_keys(|k| format!("mlp.shared_expert.{k}"));
+        let base = self.router.layout(ctx).chain(shared);
+        match &self.bank {
+            // 全驻留：bank 键（Qwen4BankSource 拼 E 份 expert）
+            BankMode::Full(b) => base
+                .chain(b.layout(ctx))
+                .chain(self.shared_gate.layout(ctx)),
+            // Paged：E-bank 不进显存，host store 由 engine 单独构建
+            BankMode::Paged => base.chain(self.shared_gate.layout(ctx)),
+        }
+    }
+}
+
+/// FeedForward 接缝：稠密路径与 Qwen4 MoE 并列。
+pub enum FeedForward {
+    Dense(Mlp),
+    SparseMoe(SparseMoe),
+}
+
+impl FeedForward {
+    pub fn dense(mlp: Mlp) -> Self {
+        Self::Dense(mlp)
+    }
+
+    pub fn moe(spec: MoeSpec, plan: QuantPlan) -> Self {
+        Self::SparseMoe(SparseMoe::new(spec, plan))
+    }
+
+    /// Paged 档：E-bank 不进显存（host store + K 槽由引擎注入）。
+    pub fn moe_paged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+        Self::SparseMoe(SparseMoe::new_paged(spec, plan, paged))
+    }
+
+    /// Paged + **shared expert 合并档**（Qwen4 单卡生产档：gate|up 一条 bank）
+    pub fn moe_paged_merged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+        Self::SparseMoe(SparseMoe::new_paged_merged(spec, plan, paged))
+    }
+
+    /// 全驻留 + shared expert 合并档
+    pub fn moe_merged(spec: MoeSpec, plan: QuantPlan) -> Self {
+        Self::SparseMoe(SparseMoe::new_merged(spec, plan))
+    }
+
+    pub fn paged_spec(&self) -> Option<paged::PagedSpec> {
+        match self {
+            Self::Dense(_) => None,
+            Self::SparseMoe(m) => m.paged_spec(),
+        }
+    }
+
+    pub fn is_moe(&self) -> bool {
+        matches!(self, Self::SparseMoe(_))
+    }
+
+    /// 真实 MoE 路由是否已接线（Dense 恒 true；MoE 需 bank 几何可跑）。
+    pub fn wired(&self) -> bool {
+        match self {
+            Self::Dense(_) => true,
+            Self::SparseMoe(m) => m.wired() && m.bank_supported(),
+        }
+    }
+}
+
+impl Module for FeedForward {
+    fn forward(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        match self {
+            Self::Dense(m) => m.forward(xs, ctx),
+            Self::SparseMoe(m) => m.forward(xs, ctx),
+        }
+    }
+}
+
+impl Loadable for FeedForward {
+    fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        match self {
+            Self::Dense(m) => m.layout(ctx),
+            Self::SparseMoe(m) => m.layout(ctx),
+        }
+    }
+}
+
+// ============================================================================
+// Router（2026-12-04）：softmax → stable top-k → renormalize
+// ============================================================================
+
+/// 路由核的几何上限（与 `owl_moe_router_f32` 的 shared 账同源）。
+pub const ROUTER_MAX_EXPERTS: usize = 1024;
+pub const ROUTER_MAX_TOP_K: usize = 32;
+
+/// 一次路由的输出（单缓冲 `[T, 2K]` 的语义视图）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteShape {
+    pub tokens: usize,
+    pub experts: usize,
+    pub top_k: usize,
+}
+
+/// 路由结果的**布局**（**平面**）：`out [2, T*K]` —— 前 `T*K` 个是槽位权重
+/// （按 `t*K + j`），后 `T*K` 个是 expert 整数下标。
+///
+/// 平面布局的动因：下游 `offsets` / `dispatch` / gather 都吃**连续**数组，
+/// 交错布局（`[T,2K]` 行内）需要额外一趟 compact 核才能切片。
+pub fn route_slots(tokens: usize, top_k: usize) -> usize {
+    tokens * top_k
+}
+
+/// 路由结果的总长度（`2·T·K`）。
+pub fn route_len(tokens: usize, top_k: usize) -> usize {
+    2 * tokens * top_k
+}
+
+/// **MoE router logits**（`x [T,H] F32 × router [E,H] F32`，tiled NT GEMM）。
+///
+/// 专用快核：64×64×16 分块 + 4×4 寄存器累加；语义与 `matmul_nt` 相同
+/// （f32 累加、nt 布局），只换求和顺序。实测 T=1024/E=256/H=2048 2.82ms→~0.2ms。
+pub fn router_logits(x32: &TensorOps, router: &TensorOps) -> TensorOps {
+    let xs = x32.shape();
+    let ws = router.shape();
+    let bad = |detail: String| {
+        TensorOps::poisoned(
+            Dtype::F32,
+            vec![
+                xs.first().copied().unwrap_or(0),
+                ws.first().copied().unwrap_or(0),
+            ],
+            detail,
+        )
+    };
+    if xs.len() != 2 || ws.len() != 2 || xs[1] != ws[1] {
+        return bad(format!(
+            "router_logits: 形状 x {xs:?} × router {ws:?}（需 [T,H] × [E,H]）"
+        ));
+    }
+    if x32.dtype != Dtype::F32 || router.dtype != Dtype::F32 {
+        return bad(format!(
+            "router_logits: 只接 F32（得 {:?}/{:?}）",
+            x32.dtype, router.dtype
+        ));
+    }
+    let (t, k) = (xs[0], xs[1]);
+    let e = ws[0];
+    // T < 128 用标量核（tiled 的 64 行 tile 在单 token 下 62/63 空转，
+    // profiler：T=1 0.167 ms vs 0.070 ms）；prefill 才走 tiled。
+    if t < 128 {
+        return x32.matmul_nt(router);
+    }
+    TensorOps::call(SemanticKernel::RouterMatmulNtF32)
+        .arg(x32)
+        .arg(router)
+        .arg_i32(t as i32)
+        .arg_i32(k as i32)
+        .arg_i32(e as i32)
+        .aux(&[t, k, e])
+        .with_shape(Dtype::F32, vec![t, e])
+}
+
+/// 声明一次 MoE 路由：`logits [T,E] f32 → out [T,2K] f32`。
+///
+/// 约束（与 driver/核同源）：`E ∈ [1,1024]`、`K ∈ [1,32]`、`tokens >= 1`。
+/// `norm_topk` = 是否在 top-k 内重新归一（Qwen4 为 true）。
+pub fn route(
+    logits: &TensorOps,
+    tokens: usize,
+    experts: usize,
+    top_k: usize,
+    norm_topk: bool,
+) -> TensorOps {
+    let ls = logits.shape();
+    let slots = route_slots(tokens, top_k);
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![2, slots], detail);
+    if experts == 0 || top_k == 0 || top_k > experts {
+        return bad(format!(
+            "route: 需要 1 <= K <= E，得 E={experts}, K={top_k}"
+        ));
+    }
+    if experts > ROUTER_MAX_EXPERTS || top_k > ROUTER_MAX_TOP_K {
+        return bad(format!(
+            "route: 核上限 E <= {ROUTER_MAX_EXPERTS}、K <= {ROUTER_MAX_TOP_K}，得 E={experts}, K={top_k}"
+        ));
+    }
+    if ls != [tokens, experts] {
+        return bad(format!("route: logits {ls:?} ≠ [{tokens},{experts}]"));
+    }
+    if logits.dtype != Dtype::F32 {
+        return bad(format!("route: logits 必须是 F32，得到 {:?}", logits.dtype));
+    }
+    TensorOps::call(SemanticKernel::MoeRouterF32)
+        .arg(logits)
+        .arg_i32(tokens as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(top_k as i32)
+        .arg_i32(if norm_topk { 1 } else { 0 })
+        .aux(&[tokens, experts, top_k])
+        .with_shape(Dtype::F32, vec![2, slots])
+}
+
+/// dispatch 单缓冲区 `[3·T·K]` 的三段语义下标（唯一布局源）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchLayout {
+    pub slots: usize,
+}
+
+impl DispatchLayout {
+    pub fn new(tokens: usize, top_k: usize) -> Self {
+        Self {
+            slots: tokens * top_k,
+        }
+    }
+    /// 铺平序的 token 下标（`[slots]`）。
+    pub fn token_off(&self) -> usize {
+        0
+    }
+    /// 铺平序的路由权重（`[slots]`）。
+    pub fn weight_off(&self) -> usize {
+        self.slots
+    }
+    /// 反查表：`slot = t*K + j → pos`（`[slots]`）。
+    pub fn pos_off(&self) -> usize {
+        2 * self.slots
+    }
+    pub fn len(&self) -> usize {
+        3 * self.slots
+    }
+}
+
+/// 每 expert 槽数 + 前缀和：`ids [slots] f32 → off [E+1] f32`。
+///
+/// `off[E] == slots` ⇔ 所有 id 都落在 `[0,E)`（router 保证；越界 id 会被
+/// 跳过而**不会**改派到 0 号 expert，调用方拿 `off[E]` 可当场发现）。
+pub fn offsets(ids: &TensorOps, experts: usize, slots: usize) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail);
+    if ids.dtype != Dtype::F32 {
+        return bad(format!(
+            "moe::offsets: ids 必须是 F32，得到 {:?}",
+            ids.dtype
+        ));
+    }
+    if ids.shape() != [slots] {
+        return bad(format!("moe::offsets: ids {:?} ≠ [{slots}]", ids.shape()));
+    }
+    if experts == 0 || experts > ROUTER_MAX_EXPERTS || slots == 0 {
+        return bad(format!(
+            "moe::offsets: 需要 1 <= E <= {ROUTER_MAX_EXPERTS}、slots >= 1（得 E={experts}, slots={slots}）"
+        ));
+    }
+    TensorOps::call(SemanticKernel::MoeOffsetsF32)
+        .arg(ids)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .aux(&[experts, slots])
+        .with_shape(Dtype::F32, vec![experts + 1])
+}
+
+/// expert 主序铺平：`ids/weights [slots] + off [E+1] → disp [3·slots]`。
+#[allow(clippy::too_many_arguments)]
+/// `inv` = 铺平位置 → entry 的反查表块（**刀 A**：down-GEMM 收尾直接散射到
+/// entry 序，省掉 `unpermute` 一发）。必填：dispatch 顺手写它（4·n 字节，
+/// 相对 disp 的 12·n 可以忽略），不用它的调用点传一块 `[slots]` U32 即可。
+pub fn dispatch(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    off: &TensorOps,
+    inv: &TensorOps,
+    experts: usize,
+    slots: usize,
+    top_k: usize,
+) -> TensorOps {
+    let layout = DispatchLayout::new(slots / top_k.max(1), top_k);
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![layout.len()], detail);
+    if top_k == 0 || slots == 0 || slots % top_k != 0 {
+        return bad(format!(
+            "moe::dispatch: slots {slots} 必须是 top_k {top_k} 的整倍"
+        ));
+    }
+    if ids.shape() != [slots] || weights.shape() != [slots] {
+        return bad(format!(
+            "moe::dispatch: ids {:?} / weights {:?} ≠ [{slots}]",
+            ids.shape(),
+            weights.shape()
+        ));
+    }
+    if off.shape() != [experts + 1] {
+        return bad(format!(
+            "moe::dispatch: off {:?} ≠ [{}]",
+            off.shape(),
+            experts + 1
+        ));
+    }
+    if ids.dtype != Dtype::F32 || weights.dtype != Dtype::F32 || off.dtype != Dtype::F32 {
+        return bad("moe::dispatch: ids/weights/off 必须是 F32".into());
+    }
+    if inv.dtype != Dtype::U32 || inv.shape() != [slots] {
+        return bad(format!(
+            "moe::dispatch: inv 必须是 U32 [{slots}]，得到 {:?} {:?}",
+            inv.dtype,
+            inv.shape()
+        ));
+    }
+    TensorOps::call(SemanticKernel::MoeDispatchF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(off)
+        .arg(inv)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(top_k as i32)
+        .aux(&[experts, slots, top_k])
+        .with_shape(Dtype::F32, vec![layout.len()])
+}
+
+/// 按 token 收回：`ye [slots,H] (dispatch 序) + disp [3·slots] → y [T,H]`。
+pub fn combine(
+    ye: &TensorOps,
+    disp: &TensorOps,
+    tokens: usize,
+    top_k: usize,
+    hidden: usize,
+) -> TensorOps {
+    let slots = tokens * top_k;
+    let out_dtype = ye.dtype;
+    let bad = |detail: String| TensorOps::poisoned(out_dtype, vec![tokens, hidden], detail);
+    if tokens == 0 || top_k == 0 || hidden == 0 {
+        return bad("moe::combine: tokens/top_k/hidden 必须 > 0".into());
+    }
+    if ye.shape() != [slots, hidden] {
+        return bad(format!(
+            "moe::combine: ye {:?} ≠ [{slots},{hidden}]",
+            ye.shape()
+        ));
+    }
+    if disp.shape() != [DispatchLayout::new(tokens, top_k).len()] {
+        return bad(format!(
+            "moe::combine: disp {:?} ≠ [{}]",
+            disp.shape(),
+            DispatchLayout::new(tokens, top_k).len()
+        ));
+    }
+    if disp.dtype != Dtype::F32 {
+        return bad("moe::combine: disp 必须是 F32(token/weight/pos)".into());
+    }
+    let kern = match ye.dtype {
+        Dtype::F32 => SemanticKernel::MoeCombineF32,
+        Dtype::F16 => SemanticKernel::MoeCombineF16,
+        other => {
+            return bad(format!("moe::combine: ye 只接 F32/F16,得到 {other:?}"));
+        }
+    };
+    TensorOps::call(kern)
+        .arg(ye)
+        .arg(disp)
+        .arg_i32(tokens as i32)
+        .arg_i32(top_k as i32)
+        .arg_i32(hidden as i32)
+        .aux(&[tokens, top_k, hidden])
+        .with_shape(out_dtype, vec![tokens, hidden])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::Dtype;
+    use crate::module::QuantPlan;
+    use crate::testkit::f32b;
+    use owl_macros::owl_test;
+
+    /// **HF 金标对拍**：路由器（`moe.py` → `Qwen4ExpTextTopKRouter`）。
+    ///
+    /// 只锁"路由"这一段（softmax → 稳定 top-k → norm_topk 归一），因为它是
+    /// Qwen4 MoE 里最容易静默跑偏的一段（K/E 边界、并列分数、归一化系数）；
+    /// expert GEMM 另有真权重门（`gpu_routed_forward_matches_cpu_reference`）。
+    ///
+    /// 门控：`OWL_HF_PARITY=1` + `OWL_TEST_DEVICE`（路由核只有设备实现）。
+    #[owl_test(gpu)]
+    async fn parity_router_matches_hf() {
+        use crate::testkit::{
+            assert_close, gpu_client, harvest, hf_python, parity_enabled, skip_note, st_read,
+            st_write, tmp_path,
+        };
+
+        if !parity_enabled() {
+            skip_note();
+            return;
+        }
+
+        // 故意让分数接近 / 有并列的趋势，压 top-k 稳定性
+        let (t, h, e, k) = (5usize, 6usize, 8usize, 3usize);
+        let x: Vec<f32> = (0..t * h)
+            .map(|i| ((i as f32 * 0.41) - 0.9).sin())
+            .collect();
+        let router: Vec<f32> = (0..e * h)
+            .map(|i| (i as f32 * 0.09).cos() * 0.7 - 0.05)
+            .collect();
+
+        let inp = tmp_path("moe_router_hf_in");
+        let outp = tmp_path("moe_router_hf_out");
+        st_write(
+            &inp,
+            &[("x", &x, vec![t, h]), ("router", &router, vec![e, h])],
+        );
+        let contract = format!(r#"{{"hidden":{h},"experts":{e},"top_k":{k},"norm_topk":true}}"#);
+        let manifest = hf_python(
+            "moe.py",
+            &[inp.to_str().unwrap(), outp.to_str().unwrap(), &contract],
+        );
+        eprintln!("[hf manifest] moe: {manifest}");
+        let want_logits = st_read(&outp, "logits");
+        let want_scores = st_read(&outp, "scores");
+        let want_idx = st_read(&outp, "indices");
+
+        // ① 转置方向：host 侧 x @ W.T 必须等于 HF logits
+        let mut logits = vec![0.0f32; t * e];
+        for r in 0..t {
+            for j in 0..e {
+                let mut acc = 0.0f32;
+                for d in 0..h {
+                    acc += x[r * h + d] * router[j * h + d];
+                }
+                logits[r * e + j] = acc;
+            }
+        }
+        assert_close(&logits, &want_logits, 1e-4, "moe.router_logits");
+
+        // ② 路由核：权重 + 专家号都必须与 HF 一致
+        let lg = TensorOps::from_host(Dtype::F32, vec![t, e], &f32b(&logits));
+        let routed = route(&lg, t, e, k, true);
+        let mut gpu = gpu_client().await;
+        let got = harvest(&mut gpu, &routed).await;
+        gpu.close().await.expect("server 关机");
+
+        let slots = t * k;
+        assert_eq!(got.len(), 2 * slots, "route 输出布局 = [2, T*K]");
+        // 前 T*K = 权重（按 t*K + j），后 T*K = 专家号（整数，f32 承载）
+        assert_close(&got[..slots], &want_scores, 1e-5, "moe.router_weights");
+        for i in 0..slots {
+            let g = got[slots + i].round();
+            let w = want_idx[i].round();
+            assert!(
+                (g - w).abs() < 0.5,
+                "moe.router_ids[{i}] {} vs {}（top-k 不稳定或顺序不同）",
+                g,
+                w
+            );
+        }
+    }
+
+    #[test]
+    fn official_layout_declares_router_bank_and_shared() {
+        let spec = MoeSpec::new(2048, 256, 8, 512, 512, true).unwrap();
+        let m = SparseMoe::new(spec, QuantPlan::F16);
+        assert!(m.wired());
+        assert!(m.bank_supported());
+        let ops = m.layout(&LoaderCtx::default());
+        let keys: Vec<&str> = ops.wants().iter().map(|w| w.key.as_str()).collect();
+        for k in [
+            "mlp.gate",
+            "mlp.experts.gate_proj",
+            "mlp.experts.gate_proj.weight_scale_inv",
+            "mlp.experts.up_proj",
+            "mlp.experts.down_proj",
+            "mlp.experts.down_proj.weight_scale_inv",
+            "mlp.shared_expert_gate",
+            "mlp.shared_expert.gate_proj",
+            "mlp.shared_expert.up_proj",
+            "mlp.shared_expert.down_proj",
+        ] {
+            assert!(keys.contains(&k), "缺布局键 {k}: {keys:?}");
+        }
+        let gate = ops
+            .wants()
+            .iter()
+            .find(|w| w.key == "mlp.experts.gate_proj")
+            .unwrap();
+        assert_eq!(gate.shape, vec![256 * 512, 2048]);
+        let gate_s = ops
+            .wants()
+            .iter()
+            .find(|w| w.key == "mlp.experts.gate_proj.weight_scale_inv")
+            .unwrap();
+        assert_eq!(gate_s.shape, vec![256 * 512 / 128, 2048 / 128]);
+    }
+
+    #[test]
+    fn spec_rejects_bad_topk() {
+        assert!(MoeSpec::new(8, 256, 0, 512, 512, true).is_err());
+        assert!(MoeSpec::new(8, 256, 257, 512, 512, true).is_err());
+        assert!(MoeSpec::new(8, 256, 8, 512, 512, true).is_ok());
+    }
+
+    #[test]
+    fn moe_path_is_wired_but_tiny_geometry_is_blocked_loudly() {
+        let m = SparseMoe::new(MoeSpec::new(8, 4, 2, 16, 16, true).unwrap(), QuantPlan::F16);
+        assert!(m.wired(), "代码路径已接线");
+        assert!(!m.bank_supported(), "tiny inter=16 不满足 128 块");
+        let xs = TensorOps::zeros(Dtype::F16, vec![2, 8]);
+        let out = m.forward(&xs, &ForwardCtx::minimal(2));
+        assert_eq!(out.shape(), [2, 8]);
+        assert!(out.is_poisoned());
+    }
+
+    #[test]
+    fn route_declares_t_2k_and_rejects_bad_geometry() {
+        let logits = TensorOps::zeros(Dtype::F32, vec![3, 256]);
+        let r = route(&logits, 3, 256, 8, true);
+        assert_eq!(r.shape(), [2, route_slots(3, 8)]);
+        assert!(!r.is_poisoned());
+
+        // K > E / logits 形状不符 / 非 F32 都必须响亮拒
+        assert!(route(&logits, 3, 256, 257, true).is_poisoned());
+        assert!(route(&logits, 4, 256, 8, true).is_poisoned());
+        let f16_logits = TensorOps::zeros(Dtype::F16, vec![3, 256]);
+        assert!(route(&f16_logits, 3, 256, 8, true).is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn gpu_routed_forward_matches_cpu_reference() {
+        use crate::formats::qwen4_ref::{MoeExpert, MoeWeights};
+        use crate::ple::fp8::f32_to_e4m3;
+        use crate::testkit::{f32b, gpu_client, gpu_enabled, harvest_f16, skip_note};
+
+        if !gpu_enabled() {
+            skip_note();
+            return;
+        }
+        let (h, i, e, k) = (128usize, 128usize, 4usize, 2usize);
+        let spec = MoeSpec::new(h, e, k, i, i, true).unwrap();
+
+        let f8 = |v: &[f32]| {
+            let bytes: Vec<u8> = v.iter().map(|&x| f32_to_e4m3(x)).collect();
+            bytes
+        };
+        let gate_v: Vec<f32> = (0..e * i * h)
+            .map(|n| ((n as f32 * 0.013).sin() * 0.17) + 0.03)
+            .collect();
+        let up_v: Vec<f32> = (0..e * i * h)
+            .map(|n| ((n as f32 * 0.017).cos() * 0.11) - 0.02)
+            .collect();
+        let down_v: Vec<f32> = (0..e * h * i)
+            .map(|n| ((n as f32 * 0.011).sin() * 0.09) + 0.01)
+            .collect();
+        let gate_s: Vec<f32> = (0..e).map(|x| 0.7 + 0.11 * x as f32).collect();
+        let up_s: Vec<f32> = (0..e).map(|x| 0.6 + 0.13 * x as f32).collect();
+        let down_s: Vec<f32> = (0..e).map(|x| 0.8 + 0.07 * x as f32).collect();
+
+        let gate = TensorOps::from_host(Dtype::F8E4M3, vec![e * i, h], &f8(&gate_v));
+        let up = TensorOps::from_host(Dtype::F8E4M3, vec![e * i, h], &f8(&up_v));
+        let down = TensorOps::from_host(Dtype::F8E4M3, vec![e * h, i], &f8(&down_v));
+        let scale = |v: &[f32], rows: usize, cols: usize| {
+            TensorOps::from_host(Dtype::F32, vec![rows, cols], &f32b(v))
+        };
+        let bank = ExpertBankTensors {
+            gate,
+            gate_scale: scale(&gate_s, e * i / 128, h / 128),
+            up,
+            up_scale: scale(&up_s, e * i / 128, h / 128),
+            down,
+            down_scale: scale(&down_s, e * h / 128, i / 128),
+        };
+        let router_v: Vec<f32> = (0..e * h)
+            .map(|n| ((n as f32 * 0.019).cos() * 0.21) - 0.04)
+            .collect();
+        let router = TensorOps::from_host(Dtype::F32, vec![e, h], &f32b(&router_v));
+
+        // CPU 真值：同一份 F16 输入 + bank 解量化。
+        let deq = |w: &[f32], s: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            let f8b = f8(w);
+            crate::formats::qwen4_fp8::dequant_block_fp8(&f8b, s, rows, cols, 128).unwrap()
+        };
+        let experts: Vec<MoeExpert> = (0..e)
+            .map(|ex| MoeExpert {
+                gate: deq(&gate_v[ex * i * h..(ex + 1) * i * h], &[gate_s[ex]], i, h),
+                up: deq(&up_v[ex * i * h..(ex + 1) * i * h], &[up_s[ex]], i, h),
+                down: deq(&down_v[ex * h * i..(ex + 1) * h * i], &[down_s[ex]], h, i),
+            })
+            .collect();
+        let weights = MoeWeights {
+            router: router_v.clone(),
+            shared_gate: vec![0.0; h],
+            shared: MoeExpert {
+                gate: vec![0.0; i * h],
+                up: vec![0.0; i * h],
+                down: vec![0.0; h * i],
+            },
+            experts,
+        };
+
+        let mut gpu = gpu_client().await;
+        for t in [1usize, 5usize] {
+            let xv: Vec<f32> = (0..t * h)
+                .map(|n| half::f16::from_f32(((n as f32 * 0.037).sin() * 0.9) + 0.05).to_f32())
+                .collect();
+            let xb: Vec<u8> = xv
+                .iter()
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+                .collect();
+            let x = TensorOps::from_host(Dtype::F16, vec![t, h], &xb);
+            let got = harvest_f16(&mut gpu, &routed_forward(spec, &x, &router, &bank)).await;
+            let mut want = Vec::with_capacity(t * h);
+            for row in xv.chunks(h) {
+                want.extend(crate::formats::qwen4_ref::moe_token(row, h, i, k, &weights).unwrap());
+            }
+            let mut max_ref = 0f32;
+            let mut max_d = 0f32;
+            for (g, w) in got.iter().zip(&want) {
+                max_ref = max_ref.max(w.abs());
+                max_d = max_d.max((g - w).abs());
+            }
+            let rel = max_d / max_ref.max(1e-30);
+            println!("[sparse-moe] t={t} max|ref|={max_ref:.4e} max|Δ|={max_d:.4e} rel={rel:.3e}");
+            assert!(rel < 3e-3, "SparseMoe t={t}: rel={rel:.3e}");
+        }
+        gpu.close().await.expect("gpu close");
+    }
+
+    #[tokio::test]
+    async fn gpu_add_shared_uses_single_sigmoid() {
+        use crate::testkit::{f32b, gpu_client, gpu_enabled, harvest_f16, skip_note};
+        if !gpu_enabled() {
+            skip_note();
+            return;
+        }
+        let (t, h) = (2usize, 4usize);
+        let half_zeros: Vec<u8> = vec![0u8; t * h * 2];
+        let one = half::f16::from_f32(1.0).to_le_bytes();
+        let ones: Vec<u8> = std::iter::repeat(one).take(t * h).flatten().collect();
+        let routed = TensorOps::from_host(Dtype::F16, vec![t, h], &half_zeros);
+        let shared = TensorOps::from_host(Dtype::F16, vec![t, h], &ones);
+        let sg = TensorOps::from_host(Dtype::F32, vec![t, 1], &f32b(&[0.0, 0.0]));
+        let mut gpu = gpu_client().await;
+        let got = harvest_f16(&mut gpu, &add_shared(&routed, &shared, &sg, t, h)).await;
+        gpu.close().await.expect("gpu close");
+        for (i, x) in got.iter().enumerate() {
+            assert!(
+                (x - 0.5).abs() < 1e-3,
+                "[{i}] {x} != 0.5（双重 sigmoid 会得到 ~0.31）"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_pipeline_declares_shapes() {
+        let (t, k, e) = (5usize, 4usize, 8usize);
+        let n = t * k;
+        let ids = TensorOps::zeros(Dtype::F32, vec![n]);
+        let w = TensorOps::zeros(Dtype::F32, vec![n]);
+        let off = offsets(&ids, e, n);
+        assert_eq!(off.shape(), [e + 1]);
+        assert!(!off.is_poisoned());
+
+        let inv = TensorOps::uninit(Dtype::U32, vec![n]);
+        let disp = dispatch(&ids, &w, &off, &inv, e, n, k);
+        let layout = DispatchLayout::new(t, k);
+        assert_eq!(disp.shape(), [layout.len()]);
+        assert_eq!(layout.token_off(), 0);
+        assert_eq!(layout.weight_off(), n);
+        assert_eq!(layout.pos_off(), 2 * n);
+        assert!(!disp.is_poisoned());
+
+        let ye = TensorOps::zeros(Dtype::F32, vec![n, 16]);
+        let y = combine(&ye, &disp, t, k, 16);
+        assert_eq!(y.shape(), [t, 16]);
+        assert!(!y.is_poisoned());
+
+        // slots 不整除 top_k ⇒ 拒
+        let inv = TensorOps::uninit(Dtype::U32, vec![n]);
+        assert!(dispatch(&ids, &w, &off, &inv, e, n, 3).is_poisoned());
+    }
+}

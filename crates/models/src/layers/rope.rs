@@ -239,18 +239,75 @@ impl Rope {
         self.rotary_dim / 2
     }
 
-    /// f32 锚链直发(Call 通路 f32 对拍挂账期间保留)
+    /// q 旋转：[T, Hq*HD] → [T, Hq*HD]（前 rotary_dim 维转，余直通）
     ///
-    /// q 旋转:[T, Hq*HD] → [T, Hq*HD](前 rotary_dim 维转,余直通)
+    /// **表源 = `ctx`**（[`Self::cos_sin_of`]）：VLM prefill 注入 m-RoPE 行表时
+    /// 用它，纯文本时退回层内静态 1D 表（两者逐元素同）。
     pub fn forward_q(
         &self,
+        ctx: &crate::module::ForwardCtx<'_>,
         q: &TensorOps,
         pos: &TensorOps,
         tokens: usize,
         q_heads: usize,
     ) -> TensorOps {
+        self.forward_q_dim(ctx, q, pos, tokens, q_heads, self.head_dim)
+    }
+
+    /// 同 [`Self::forward_q`]，但显式给 per-head 宽（Qwen4 indexer：
+    /// 主 rope 的 cos/sin 表 + indexer head_dim=128）。
+    pub fn forward_q_dim(
+        &self,
+        ctx: &crate::module::ForwardCtx<'_>,
+        q: &TensorOps,
+        pos: &TensorOps,
+        tokens: usize,
+        q_heads: usize,
+        head_dim: usize,
+    ) -> TensorOps {
+        let (cos, sin) = self.cos_sin_of(ctx);
+        self.rope_apply(&cos, &sin, q, pos, tokens, q_heads, head_dim)
+    }
+
+    /// k 旋转：[T, Hkv*HD] → [T, Hkv*HD]
+    pub fn forward_k(
+        &self,
+        ctx: &crate::module::ForwardCtx<'_>,
+        k: &TensorOps,
+        pos: &TensorOps,
+        tokens: usize,
+        kv_heads: usize,
+    ) -> TensorOps {
+        self.forward_k_dim(ctx, k, pos, tokens, kv_heads, self.head_dim)
+    }
+
+    /// 同 [`Self::forward_k`]，显式 per-head 宽。
+    pub fn forward_k_dim(
+        &self,
+        ctx: &crate::module::ForwardCtx<'_>,
+        k: &TensorOps,
+        pos: &TensorOps,
+        tokens: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> TensorOps {
+        let (cos, sin) = self.cos_sin_of(ctx);
+        self.rope_apply(&cos, &sin, k, pos, tokens, kv_heads, head_dim)
+    }
+
+    /// 旋转发射（q/k 共用；表与 pos 由调用方选定 —— 唯一发射点）。
+    fn rope_apply(
+        &self,
+        cos: &TensorOps,
+        sin: &TensorOps,
+        x: &TensorOps,
+        pos: &TensorOps,
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> TensorOps {
         // dtype 跟随 x 声明(F5;表 Weight 经 LoaderCtx 同 dtype)
-        let dt = q.dtype;
+        let dt = x.dtype;
         // rope 核声明 pos rank=2（[1,T]）；engine 的 decode pos 可能是 [1]，
         // prefill 是 [T] —— 统一只改元数据，不搬数据。
         let pos_n: usize = pos.shape().iter().product();
@@ -258,37 +315,14 @@ impl Rope {
         // f32 语义锚链同通道(名字/网格 = driver 按 dt 单源)
         TensorOps::call(SemanticKernel::Rope)
             .aux(&[tokens])
-            .arg(q)
-            .arg(&self.cos.decl())
-            .arg(&self.sin.decl())
+            .arg(x)
+            .arg(cos)
+            .arg(sin)
             .arg(&pos2)
-            .arg_usize(q_heads)
-            .arg_usize(self.head_dim)
+            .arg_usize(heads)
+            .arg_usize(head_dim)
             .arg_usize(self.rotary_dim / 2)
-            .with_shape(dt, vec![tokens, q_heads * self.head_dim])
-    }
-
-    /// k 旋转:[T, Hkv*HD] → [T, Hkv*HD]
-    pub fn forward_k(
-        &self,
-        k: &TensorOps,
-        pos: &TensorOps,
-        tokens: usize,
-        kv_heads: usize,
-    ) -> TensorOps {
-        let dt = k.dtype;
-        let pos_n: usize = pos.shape().iter().product();
-        let pos2 = pos.reshape(vec![1, pos_n]);
-        TensorOps::call(SemanticKernel::Rope)
-            .aux(&[tokens])
-            .arg(k)
-            .arg(&self.cos.decl())
-            .arg(&self.sin.decl())
-            .arg(&pos2)
-            .arg_usize(kv_heads)
-            .arg_usize(self.head_dim)
-            .arg_usize(self.rotary_dim / 2)
-            .with_shape(dt, vec![tokens, kv_heads * self.head_dim])
+            .with_shape(dt, vec![tokens, heads * head_dim])
     }
 }
 
@@ -368,7 +402,7 @@ mod tests {
             &f32b(&vec![0.3; heads * head_dim]),
         );
 
-        let out = rp.forward_q(&q, &pos, 1, heads);
+        let out = rp.forward_q(&crate::module::ForwardCtx::minimal(1), &q, &pos, 1, heads);
         assert!(!out.is_poisoned(), "rope 声明不应有毒");
         assert_eq!(out.shape(), &[1, heads * head_dim]);
 
@@ -396,6 +430,7 @@ mod tests {
         let rp = Rope::new(64, 8, 4, 10_000.0).expect("new");
         let pos = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[5.0]));
         let _ = rp.forward_q(
+            &crate::module::ForwardCtx::minimal(1),
             &TensorOps::from_host(Dtype::F32, vec![1, 16], &f32b(&[0.3; 16])),
             &pos,
             1,
@@ -452,7 +487,17 @@ mod tests {
             crate::interpreters::eval_load(&rp2, &mut gpu, &rp2.tables(), &Default::default())
                 .await
                 .expect("eval_load(gpu)");
-            let gpu_out = harvest(&mut gpu, &rp2.forward_q(&x_t, &pos_t, tokens, heads)).await;
+            let gpu_out = harvest(
+                &mut gpu,
+                &rp2.forward_q(
+                    &crate::module::ForwardCtx::minimal(tokens),
+                    &x_t,
+                    &pos_t,
+                    tokens,
+                    heads,
+                ),
+            )
+            .await;
             assert_close(&gpu_out, &want, 1e-5, "rope-gpu");
             gpu.close().await.expect("server 关机");
         }

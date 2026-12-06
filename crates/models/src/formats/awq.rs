@@ -199,6 +199,8 @@ impl AwqSource {
                 ".scales_a8",
                 ".zeros_a8",
                 ".a8_factor",
+                ".w4_g32_scale",
+                ".w4_g32_zp",
             ]
             .iter()
             .find_map(|suffix| key.strip_suffix(suffix));
@@ -309,6 +311,22 @@ impl AwqSource {
             };
             return Ok(Some(Resolved::Bytes(__b, Dtype::U32)));
         }
+        // ---- dense g32 bank 的伴随键（2026-12-08）----
+        // 装载面只对**白名单小矩阵**（`Linear::g32_bank`）声请这两个键；
+        // 数据体与 `.scales`/`.zeros` **同源不同序**（这里行主序、无 marlin 置换），
+        // 供自研 W4A16 核（`owl_dense_gemm_w4a16_g32_f16`）读取。
+        if let Some(base) = key.strip_suffix(".w4_g32_scale") {
+            let Some(__b) = self.linear_bytes_for(base, key)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Resolved::Bytes(__b, Dtype::F16)));
+        }
+        if let Some(base) = key.strip_suffix(".w4_g32_zp") {
+            let Some(__b) = self.linear_bytes_for(base, key)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Resolved::Bytes(__b, Dtype::U32)));
+        }
         // ---- P1.5-a:int8 per-row 头(packed-⌚ lm_head;源 = bf16 权重)----
         //
         // **源直供优先**(2026-12-04):训练方的原生 int-quantized 权重
@@ -381,6 +399,17 @@ impl AwqSource {
                     // 零中间缓冲:两子基视图按序交给消费侧直写
                     return Ok(Some(Resolved::Merged(vec![e1.clone(), e2.clone()])));
                 }
+                // **F16 兜底合并**（2026-12-08）：Qwen4 的 shared expert 在 AWQ
+                // 检查点里是裸权重（两子基都没有 weight_packed）⇒ 走 RTN 臂，
+                // 两半各自成型后按行堆叠（`linear_bytes_for` 的合并分支）。
+                if self.index.contains_key(&format!("{b1}.weight"))
+                    && self.index.contains_key(&format!("{b2}.weight"))
+                {
+                    let Some(__b) = self.linear_bytes_for(base, key)? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Resolved::Bytes(__b, Dtype::U32)));
+                }
             }
             if let Some(pe) = self.index.get(&format!("{base}.weight_packed")) {
                 return Ok(Some(Resolved::View(pe.clone())));
@@ -418,6 +447,8 @@ impl AwqSource {
             || key.ends_with(".qweight")
             || key.ends_with(".scales")
             || key.ends_with(".zeros")
+            || key.ends_with(".w4_g32_scale")
+            || key.ends_with(".w4_g32_zp")
             // W4A8 键族(同一份源数据的 a8 布局产物;S2)
             || key.ends_with(".qweight_a8")
             || key.ends_with(".scales_a8")
@@ -542,6 +573,21 @@ impl WeightSource for AwqSource {
     ///
     /// 只服务"原生视图"键(`resolve` = `View`):派生键(qweight/scales/zeros/
     /// fc 半拆)与合并虚拟键回退元素转换路(响亮 None —— 调用方自会回退)。
+    /// **mmap 借用**（2026-12-08）：passthrough 键（含 AWQ 的 `weight_packed`/
+    /// `weight_scale`/`weight_zero_point`）直接给源切片 ⇒ H2D 走拷贝引擎，
+    /// CPU 零 memcpy。派生键（qweight/scales/反量化 weight）返回 None（回退）。
+    fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        let Some(e) = self.index.get(key) else {
+            return Ok(None);
+        };
+        let s = e.start;
+        let n = e.nbytes;
+        match self.maps[e.map_ix].get(s..s + n) {
+            Some(sl) => Ok(Some(sl)),
+            None => Ok(None),
+        }
+    }
+
     fn copy_native_into(
         &self,
         key: &str,

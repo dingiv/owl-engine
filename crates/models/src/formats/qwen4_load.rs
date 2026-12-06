@@ -1,0 +1,696 @@
+//! Qwen4 **权重装载入口**（2026-12-04，SparseMoe bank 接流）。
+//!
+//! 这里只做三件事，保持与既有装载域分层一致：
+//!
+//! ```text
+//! config.json → Qwen4Cfg
+//! Qwen4Model::new(cfg, plan)              # 层声明 / 形状
+//! SafeTensorsSource::open_dir_allow_metadata
+//!   → Qwen4BankSource                    # per-expert → 连续 bank
+//!   → eval_load(&model, face, &src, ctx) # 既有装载解释器（零旁路）
+//! ```
+//!
+//! **不是** engine `ModelSource`：Qwen4 的模型类型与 Qwen35 `Model` 不同，
+//! engine profile 仍需另接；本入口先把 bank 拼装接进真正的 `Qwen4Model`
+//! 装载链，供 `--check` / 单机装载门 / 后续 `ModelSource` 复用。
+
+use std::path::Path;
+
+use crate::contract::{DeviceClient, Dtype, ModelError};
+use crate::module::{Taken, WeightSource};
+use crate::formats::load::eval_load;
+use crate::formats::qwen4::Qwen4Cfg;
+use crate::formats::qwen4_bank::Qwen4BankSource;
+use crate::formats::safetensors::SafeTensorsSource;
+use crate::layers::mlp::MlpAct;
+use crate::layers::moe::paged::{PagedQuant, PagedSpec};
+use crate::layers::qwen4::Qwen4Model;
+use crate::model::ModelSpec;
+use crate::module::{LoadManifest, LoaderCtx, QuantPlan};
+use crate::tokenizer::TokenizerSpec;
+
+/// bank 拼装需要的几何（全部来自 Qwen4Cfg；不猜）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4BankGeom {
+    pub layers: usize,
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub experts: usize,
+    pub block: usize,
+}
+
+impl Qwen4BankGeom {
+    pub fn from_cfg(cfg: &Qwen4Cfg) -> Result<Self, ModelError> {
+        let t = &cfg.text;
+        if t.moe.intermediate_size == 0 || t.moe.num_experts == 0 {
+            return Err(ModelError::Msg(
+                "Qwen4 loader: MoE intermediate/experts 必须 > 0".into(),
+            ));
+        }
+        if !t.hidden_size.is_multiple_of(128) || !t.moe.intermediate_size.is_multiple_of(128) {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 loader: grouped FP8 bank 要求 hidden/inter 为 128 的整倍，得 {}/{}",
+                t.hidden_size, t.moe.intermediate_size
+            )));
+        }
+        Ok(Self {
+            layers: t.num_hidden_layers,
+            hidden: t.hidden_size,
+            intermediate: t.moe.intermediate_size,
+            experts: t.moe.num_experts,
+            block: crate::layers::moe::expert_gemm::F8_SCALE_BLOCK,
+        })
+    }
+}
+
+/// 打开官方 Qwen4 目录的 **bank 源**（host；零设备分配）。
+pub fn open_qwen4_source(
+    dir: &Path,
+    cfg: &Qwen4Cfg,
+) -> Result<Qwen4BankSource<SafeTensorsSource>, ModelError> {
+    open_qwen4_source_sharded(dir, cfg, 0, 1)
+}
+
+/// **TP 版 bank 源**：本地 intermediate = full/world；源仍是全量 expert。
+pub fn open_qwen4_source_sharded(
+    dir: &Path,
+    cfg: &Qwen4Cfg,
+    slice_id: usize,
+    world: usize,
+) -> Result<Qwen4BankSource<SafeTensorsSource>, ModelError> {
+    let geom = Qwen4BankGeom::from_cfg(cfg)?;
+    if world == 0 || slice_id >= world {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 loader: slice_id={slice_id} 必须在 [0,{world})"
+        )));
+    }
+    if !geom.intermediate.is_multiple_of(world) {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 loader: intermediate {} 不能被 world {world} 整除",
+            geom.intermediate
+        )));
+    }
+    let local = geom.intermediate / world;
+    let inner = SafeTensorsSource::open_dir_allow_metadata(dir)?;
+    Qwen4BankSource::new_sharded(
+        inner,
+        "model.language_model",
+        geom.layers,
+        geom.hidden,
+        local,
+        geom.intermediate,
+        geom.experts,
+        geom.block,
+        slice_id,
+        world,
+    )
+    .map_err(ModelError::Msg)
+}
+
+
+/// **dense W4 源**（2026-12-07）：稠密主干（检查点是 BF16 裸权重）的 AWQ 派生键
+/// 走 [`crate::formats::AwqSource`] 的"裸权重 → RTN g32-sym"物化面
+/// （`.qweight/.scales/.zeros/.marlin_ws/.marlin_ctmp`）；其余键
+/// （expert bank / PLE / I8 头派生）仍归 [`Qwen4BankSource`]。
+///
+/// 为什么需要分流：`Qwen4BankSource` 只认 bank 键 + I8 派生，不认识 W4A16Awq
+/// 的五件套；而 `AwqSource` 正好有裸 F16/BF16 → AWQ 的兜底（RTN，无 observer）。
+pub struct Qwen4DenseW4Source<S> {
+    bank: Qwen4BankSource<S>,
+    dense: crate::formats::AwqSource,
+}
+
+/// W4A16Awq 的派生键后缀（`Linear::layout_arm` 的 want 集）。
+fn is_dense_w4_key(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        ".qweight",
+        ".scales",
+        ".zeros",
+        ".marlin_ws",
+        ".marlin_ctmp",
+        ".packed_raw",
+        ".packed_raw_ct",
+        ".qweight_a8",
+        ".scales_a8",
+        ".zeros_a8",
+        ".a8_factor",
+        ".marlin_ws_a8",
+        ".marlin_ctmp_a8",
+        // dense g32 bank 两件（2026-12-08）
+        ".w4_g32_scale",
+        ".w4_g32_zp",
+    ];
+    SUFFIXES.iter().any(|s| key.ends_with(s))
+}
+
+impl<S: WeightSource> WeightSource for Qwen4DenseW4Source<S> {
+    fn owns_shard(&self) -> bool {
+        self.bank.owns_shard()
+    }
+
+    fn prefetch(&self, keys: &[&str]) {
+        self.bank.prefetch(keys);
+    }
+
+    fn prefetch_per_rank(&self) -> bool {
+        self.bank.prefetch_per_rank()
+    }
+
+    fn prefetch_finish(&self) {
+        self.bank.prefetch_finish();
+    }
+
+    fn take(&self, key: &str) -> Taken<Vec<f32>> {
+        if is_dense_w4_key(key) {
+            self.dense.take(key)
+        } else {
+            self.bank.take(key)
+        }
+    }
+
+    fn take_range(&self, key: &str, offset_elems: usize, len: usize) -> Taken<Vec<f32>> {
+        if is_dense_w4_key(key) {
+            self.dense.take_range(key, offset_elems, len)
+        } else {
+            self.bank.take_range(key, offset_elems, len)
+        }
+    }
+
+    fn elem_len(&self, key: &str) -> Taken<usize> {
+        if is_dense_w4_key(key) {
+            self.dense.elem_len(key)
+        } else {
+            self.bank.elem_len(key)
+        }
+    }
+
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        if is_dense_w4_key(key) {
+            self.dense.elem_shape(key)
+        } else {
+            self.bank.elem_shape(key)
+        }
+    }
+
+    fn native_dtype(&self, key: &str) -> Taken<Dtype> {
+        if is_dense_w4_key(key) {
+            self.dense.native_dtype(key)
+        } else {
+            self.bank.native_dtype(key)
+        }
+    }
+
+    fn copy_native_into(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        if is_dense_w4_key(key) {
+            self.dense.copy_native_into(key, offset_elems, len, dst)
+        } else {
+            self.bank.copy_native_into(key, offset_elems, len, dst)
+        }
+    }
+
+    fn copy_native_many(
+        &self,
+        copies: &[crate::module::NativeCopy<'_>],
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        // 混合批按段分派（bank 与 awq 各自批量；本档两边都只会收到单侧键）。
+        let mut bank: Vec<crate::module::NativeCopy<'_>> = Vec::new();
+        let mut dense: Vec<crate::module::NativeCopy<'_>> = Vec::new();
+        for c in copies {
+            if is_dense_w4_key(c.key) {
+                dense.push(c.clone());
+            } else {
+                bank.push(c.clone());
+            }
+        }
+        if !bank.is_empty() {
+            self.bank.copy_native_many(&bank, dst)?;
+        }
+        if !dense.is_empty() {
+            self.dense.copy_native_many(&dense, dst)?;
+        }
+        Ok(Some(()))
+    }
+
+    fn convert_chunk_into_bytes(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+        dtype: Dtype,
+    ) -> Taken<()> {
+        if is_dense_w4_key(key) {
+            self.dense.convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
+        } else {
+            self.bank.convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
+        }
+    }
+}
+
+/// **dense W4 档的源构造**：bank 键归 `Qwen4BankSource`，W4 派生键归 `AwqSource`。
+pub fn open_qwen4_source_dense_w4(
+    dir: &Path,
+    cfg: &Qwen4Cfg,
+    slice_id: usize,
+    world: usize,
+) -> Result<Qwen4DenseW4Source<SafeTensorsSource>, ModelError> {
+    let bank = open_qwen4_source_sharded(dir, cfg, slice_id, world)?;
+    let dense = crate::formats::AwqSource::open_dir(dir)?;
+    Ok(Qwen4DenseW4Source { bank, dense })
+}
+
+/// **引擎 `ModelSpec` 兼容视图**（Qwen4 本地 cfg → 引擎池/图所需字段）。
+///
+/// Qwen4 的 `Qwen4Model` 不读 `ModelSpec`；引擎只靠它算 KV/GDN 池、
+/// 层型表和 logits 宽度。字段必须与本地 cfg 同尺（TP 分片后）。
+pub fn compat_spec(cfg: &Qwen4Cfg, dtype: Dtype, tokenizer: TokenizerSpec) -> ModelSpec {
+    let t = &cfg.text;
+    ModelSpec {
+        vocab: t.vocab_size,
+        head_vocab: t.vocab_size,
+        head_split: false,
+        hidden: t.hidden_size,
+        inter: t.moe.intermediate_size,
+        dtype,
+        full_heads: (t.qsa.num_heads, t.qsa.num_kv_heads, t.qsa.head_dim),
+        gdn_heads: (
+            t.gdn.num_key_heads,
+            t.gdn.key_head_dim,
+            t.gdn.num_value_heads,
+            t.gdn.value_head_dim,
+        ),
+        eps: t.rms_norm_eps,
+        layer_types: t
+            .layer_types
+            .iter()
+            .map(|k| matches!(k, crate::formats::qwen4::LayerKind::IndexedAttention))
+            .collect(),
+        layer_windows: vec![0; t.num_hidden_layers],
+        mlp_act: MlpAct::Silu,
+        qk_norm: true,
+        head_gate: false,
+        fused_qkv: false,
+        alt_rope: None,
+        tokenizer,
+        tied: false,
+    }
+}
+
+/// 官方目录装载：`config.json` + 全部权重（含 expert bank）。
+///
+/// `ctx.dtype` 是**非量化件**的目标 dtype（F16/BF16）；expert bank 固定
+/// F8，router/shared_gate 固定 F32（由层自身的 `Weight::new_typed` 钉住）。
+/// `ctx.shard > 1` 时模型用 `Qwen4Cfg::sharded` 的本地几何，bank 源按
+/// expert 窗口交付；非 bank 键走既有 `build_shard_pass`。
+pub async fn load_qwen4_dir<D: DeviceClient>(
+    dir: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    load_qwen4_dir_impl(dir, face, ctx, true, None, QuantPlan::F16, QuantPlan::F16).await
+}
+
+/// `enable_ple = false` = P0 smoke（不装载/不注入 PLE；输出非官方语义）。
+pub async fn load_qwen4_dir_with_ple<D: DeviceClient>(
+    dir: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    load_qwen4_dir_impl(dir, face, ctx, enable_ple, None, QuantPlan::F16, QuantPlan::F16).await
+}
+
+/// 同 [`load_qwen4_dir_with_ple`]，但显式给 lm_head 计划（I8W/I8W8）。
+pub async fn load_qwen4_dir_with_ple_head<D: DeviceClient>(
+    dir: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    head_plan: QuantPlan,
+    dense_plan: QuantPlan,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    load_qwen4_dir_impl(dir, face, ctx, enable_ple, None, head_plan, dense_plan).await
+}
+
+/// **Paged 档装载**：MoE 层不声明 E-bank（显存只留 K 槽）。
+///
+/// host store / 槽 bank / 驻留状态由引擎随后构建并 `attach_paged` —— 本入口
+/// 只保证「模型构造 + 非 bank 权重装载」与 paged 几何一致。
+pub async fn load_qwen4_dir_paged<D: DeviceClient>(
+    dir: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: PagedSpec,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    load_qwen4_dir_impl(dir, face, ctx, enable_ple, Some(paged), QuantPlan::F16, QuantPlan::F16).await
+}
+
+/// 同 [`load_qwen4_dir_paged`]，但显式给 lm_head 计划（I8W/I8W8）。
+pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
+    dir: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: PagedSpec,
+    head_plan: QuantPlan,
+    dense_plan: QuantPlan,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    load_qwen4_dir_impl(dir, face, ctx, enable_ple, Some(paged), head_plan, dense_plan).await
+}
+
+async fn load_qwen4_dir_impl<D: DeviceClient>(
+    dir: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: Option<PagedSpec>,
+    head_plan: QuantPlan,
+    dense_plan: QuantPlan,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    if ctx.shard == 0 || ctx.slice_id >= ctx.shard {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 loader: slice_id={} / shard={} 非法",
+            ctx.slice_id, ctx.shard
+        )));
+    }
+    if !matches!(
+        ctx.dtype,
+        crate::contract::Dtype::F16 | crate::contract::Dtype::BF16
+    ) {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 loader: 非量化件只接 F16/BF16，得 {:?}",
+            ctx.dtype
+        )));
+    }
+    let cfg = Qwen4Cfg::from_path(&dir.join("config.json"))?;
+    let want_quant = match (&cfg.quant, paged.as_ref().map(|p| p.quant)) {
+        (Some(q), _) if q.method == "fp8" => {
+            if q.weight_block != [128, 128] {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 loader: weight_block 必须是 [128,128]，得 {:?}",
+                    q.weight_block
+                )));
+            }
+            if let Some(p) = paged.as_ref() {
+                if p.quant != PagedQuant::Fp8 {
+                    return Err(ModelError::Msg(
+                        "Qwen4 loader: 检查点是 FP8，但 PagedSpec.quant 不是 Fp8".into(),
+                    ));
+                }
+            }
+            PagedQuant::Fp8
+        }
+        (Some(q), spec) if q.method == "pack-quantized" => {
+            if q.weight_block != [0, 0] || q.num_bits != 4 || q.symmetric {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 loader: pack-quantized 只接 4bit 非对称，得到 {:?}",
+                    q
+                )));
+            }
+            match spec {
+                Some(q @ (PagedQuant::AwqG32 | PagedQuant::AwqG32A8)) => q,
+                _ => {
+                    return Err(ModelError::Msg(
+                        "Qwen4 loader: AWQ(pack-quantized) 只接 Paged Experts 档（[store.moe] enabled = true）"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        (Some(q), _) => {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 loader: 只接 fp8 / pack-quantized，config 写的是 {}",
+                q.method
+            )));
+        }
+        (None, _) => {
+            return Err(ModelError::Msg(
+                "Qwen4 loader: config 缺 quantization_config（本入口只接 FP8 / AWQ 档）".into(),
+            ));
+        }
+    };
+    if let Some(p) = paged.as_ref() {
+        if p.quant != want_quant {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 loader: 检查点量化 {want_quant:?} ≠ PagedSpec {:?}",
+                p.quant
+            )));
+        }
+    }
+    let t_all = std::time::Instant::now();
+    let local_cfg = cfg.sharded(ctx.slice_id, ctx.shard)?;
+    let mut model = match paged {
+        Some(spec) => {
+            if spec.experts != local_cfg.text.moe.num_experts {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 paged: PagedSpec.experts {} ≠ cfg.num_experts {}",
+                    spec.experts, local_cfg.text.moe.num_experts
+                )));
+            }
+            Qwen4Model::new_with_ple_paged(&local_cfg, dense_plan, enable_ple, spec)?
+        }
+        None => Qwen4Model::new_with_ple(&local_cfg, dense_plan, enable_ple)?,
+    };
+    let t_model = t_all.elapsed();
+    // lm_head 量化计划（I8W）：只换头槽，embed 表仍 F16。i8q/i8s
+    // 由 `Qwen4BankSource` 按基权重 `[rows, cols]` 现派生（RTN per-row）。
+    if head_plan != QuantPlan::F16 {
+        if !matches!(head_plan, QuantPlan::I8W | QuantPlan::I8W8) {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 loader: head_plan 只接 F16/I8W/I8W8，得到 {head_plan:?}"
+            )));
+        }
+        model.embed = crate::layers::embedding::Embedding::new_untied_quant(
+            local_cfg.text.vocab_size,
+            local_cfg.text.hidden_size,
+            head_plan,
+        );
+    }
+    // 稠密 W4（2026-12-07）：W4A16Awq 的派生键归 AwqSource（裸 BF16 → RTN），
+    // bank/PLE/I8 头键仍归 Qwen4BankSource。
+    // **头最低 q8（2026-12-08 用户裁决）**：head 不走 W4/int4。
+    let dense_w4 = matches!(dense_plan, QuantPlan::W4A16Awq);
+    // dense W4 的 packed 键必须走**设备重排**（CPU 物化键不可矩形切）：
+    // 源侧只交 `{base}.packed_raw` 矩形，上卡后 CtRepack 出 marlin 布局。
+    let mut local_ctx;
+    let ctx = if dense_w4 {
+        local_ctx = *ctx;
+        local_ctx.device_repack = true;
+        &local_ctx
+    } else {
+        ctx
+    };
+    let t_src;
+    let manifest = if dense_w4 {
+        let src = open_qwen4_source_dense_w4(dir, &cfg, ctx.slice_id, ctx.shard)?;
+        t_src = t_all.elapsed();
+        eval_load(&model, face, &src, ctx).await?
+    } else {
+        let src = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
+        t_src = t_all.elapsed();
+        eval_load(&model, face, &src, ctx).await?
+    };
+    if ctx.debug_tap {
+        // 装载三段账（2026-12-06 装载性能）：model 构造 / 源索引 / 权重 eval_load。
+        eprintln!(
+            "[load-outer] model={:.2}s source_index={:.2}s eval_load={:.2}s",
+            t_model.as_secs_f32(),
+            (t_src - t_model).as_secs_f32(),
+            (t_all.elapsed() - t_src).as_secs_f32()
+        );
+    }
+    Ok((model, manifest))
+}
+
+/// **从检查点读 PLE 的 n-gram 布局三件套**（2026-12-05）。
+///
+/// 表的大表行序 = `layer_multipliers` / `ngram_heads_vocab_sizes` /
+/// `ngram_heads_offsets` 三块 I64 buffer 定义；`synthesize` 只是复算，
+/// 生产必须用**检查点真值**（复算漂移 = 行号错位、不报错只变蠢）。
+pub fn load_ple_layout(
+    dir: &Path,
+    cfg: &Qwen4Cfg,
+) -> Result<crate::ple::hash::NgramLayout, ModelError> {
+    let ple = cfg
+        .text
+        .ple
+        .as_ref()
+        .ok_or_else(|| ModelError::Msg("PLE 布局: 本档配置无 PLE".into()))?;
+    let base = format!(
+        "model.language_model.layers.{}.ple.ple_embedding",
+        ple.layer_index - 1
+    );
+    let (maps, raw) = super::mmap::open_raw_index(dir)?;
+    let mut read_i64 = |suffix: &str| -> Result<Vec<i64>, ModelError> {
+        let key = format!("{base}.{suffix}");
+        let e = raw
+            .get(&key)
+            .ok_or_else(|| ModelError::Msg(format!("PLE 布局: 检查点缺 {key}")))?;
+        if !matches!(e.dtype, safetensors::Dtype::I64) {
+            return Err(ModelError::Msg(format!(
+                "PLE 布局: {key} dtype {:?} ≠ I64",
+                e.dtype
+            )));
+        }
+        let b = maps[e.map_ix].bytes(e.start, e.nbytes);
+        Ok(b.chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().expect("8B 对齐由 chunks_exact 保证")))
+            .collect())
+    };
+    let multipliers = read_i64("layer_multipliers")?;
+    let sizes = read_i64("ngram_heads_vocab_sizes")?;
+    let offsets = read_i64("ngram_heads_offsets")?;
+    crate::ple::hash::NgramLayout::from_checkpoint(&multipliers, &sizes, &offsets, ple.ngram_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bank_geom_rejects_non_128_shapes() {
+        let cfg = Qwen4Cfg::from_json_str(
+            r#"{"text_config":{
+              "vocab_size":64,"hidden_size":120,"num_hidden_layers":1,
+              "num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,
+              "max_position_embeddings":32,"rms_norm_eps":1e-6,
+              "layer_types":["full_attention"],
+              "linear_num_key_heads":2,"linear_num_value_heads":4,
+              "linear_key_head_dim":32,"linear_value_head_dim":32,
+              "linear_conv_kernel_dim":4,"output_gate_type":"sigmoid",
+              "num_experts":4,"num_experts_per_tok":2,
+              "moe_intermediate_size":128,"shared_expert_intermediate_size":128,
+              "norm_topk_prob":true,"hc_count":2,"hc_lowrank":4,
+              "indexer_n_heads":1,"indexer_kv_heads":1,"indexer_head_dim":64,
+              "indexer_budget":8,"indexer_compress_ratio":4,
+              "partial_rotary_factor":1.0,
+              "rope_parameters":{"rope_theta":10000.0},
+              "eos_token_id":0}}"#,
+        )
+        .unwrap();
+        assert!(Qwen4BankGeom::from_cfg(&cfg).is_err());
+    }
+}
+
+#[cfg(test)]
+mod official_layout {
+    use super::*;
+    use crate::module::{Loadable, WeightSource};
+
+    /// 真机门（可选，纯 host）：官方 40 层布局的**每一个 Want** 都能在源里
+    /// 找到，且元素数与形状一致。bank 会逐 expert 检查 256 个子键。
+    ///
+    /// `OWL_QWEN4_FP8=<官方目录> cargo test -p owl-models --lib
+    ///  formats::qwen4_load::official_layout -- --nocapture`
+    #[test]
+    fn official_layout_has_no_missing_keys() {
+        let Some(dir) = std::env::var_os("OWL_QWEN4_FP8") else {
+            crate::testkit::skip_note();
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let cfg = Qwen4Cfg::from_path(&dir.join("config.json")).expect("config");
+        for (slice_id, world) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let local_cfg = cfg.sharded(slice_id, world).expect("local cfg");
+            let model = Qwen4Model::new(&local_cfg, QuantPlan::F16).expect("model");
+            let src = open_qwen4_source_sharded(&dir, &cfg, slice_id, world).expect("bank source");
+            let mut ctx = LoaderCtx::default();
+            ctx.dtype = crate::contract::Dtype::F16;
+            ctx.shard = world;
+            ctx.slice_id = slice_id;
+            let mut ops = model.layout(&ctx);
+            let spans =
+                crate::formats::shard::build_shard_pass(&mut ops, &ctx).expect("build_shard_pass");
+            let sharded = crate::formats::shard::ShardedSource::new(&src, spans);
+            let mut banks = 0usize;
+            for w in ops.wants() {
+                let want: usize = w.shape.iter().product();
+                if let Some(n) = src.check_bank(&w.key).expect("bank 子键") {
+                    banks += 1;
+                    assert_eq!(n, want, "bank {} 元素数不符", w.key);
+                } else {
+                    let got = sharded.elem_len(&w.key).expect("源 elem_len");
+                    assert_eq!(
+                        got,
+                        Some(want),
+                        "布局键 {} 缺少或元素数不符（声明 {}；shard {slice_id}/{world}）",
+                        w.key,
+                        want
+                    );
+                }
+            }
+            assert_eq!(banks, 40 * 6, "每层 6 个 bank：gate/up/down × (w,scale)");
+            println!(
+                "[qwen4-load] shard {slice_id}/{world}: {} wants / {banks} banks 全部命中",
+                ops.wants().len()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod official_load_smoke {
+    use super::*;
+    use crate::testkit::{gpu_client, gpu_enabled, skip_note};
+
+    /// 真机装载烟测（可选，重）：装**单个 TP rank** 的完整文本权重
+    /// （40 层 + bank；PLE 不在本入口）。默认不跑，避免占用 3090。
+    ///
+    /// `OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_FP8=<dir> OWL_QWEN4_LOAD=1 cargo test`
+    #[tokio::test]
+    async fn official_tp_rank_loads_full_text_weights() {
+        if std::env::var("OWL_QWEN4_LOAD").ok().as_deref() != Some("1") {
+            skip_note();
+            return;
+        }
+        let Some(dir) = std::env::var_os("OWL_QWEN4_FP8") else {
+            skip_note();
+            return;
+        };
+        if !gpu_enabled() {
+            skip_note();
+            return;
+        }
+        let dir = std::path::PathBuf::from(dir);
+        let tap = std::env::var_os("OWL_QWEN4_LOAD_TAP").is_some();
+        if tap {
+            let _ = owl_shared::log::init_logger(owl_shared::log::LogConfig {
+                level: owl_shared::log::LVL_INFO,
+                ..Default::default()
+            });
+        }
+        let mut gpu = gpu_client().await;
+        let ctx = LoaderCtx {
+            dtype: crate::contract::Dtype::F16,
+            shard: 2,
+            slice_id: 0,
+            // 诊断面（测试专用）：逐键分相与 staging 计划上屏。
+            debug_tap: tap,
+            ..Default::default()
+        };
+        let (model, manifest) = load_qwen4_dir(&dir, &mut gpu, &ctx)
+            .await
+            .expect("Qwen4 TP rank0 装载");
+        let bytes: usize = manifest
+            .entries()
+            .iter()
+            .map(|e| e.shape.iter().product::<usize>() * e.dtype.size_bytes())
+            .sum();
+        println!(
+            "[qwen4-load] rank0: {} 键 / {:.2} GiB / {} layers",
+            manifest.entries().len(),
+            bytes as f64 / (1u64 << 30) as f64,
+            model.layers.len()
+        );
+        drop(model);
+        gpu.close().await.expect("gpu close");
+    }
+}

@@ -14,7 +14,7 @@
 
 use crate::contract::ModelError;
 use crate::formats::mmap::{open_raw_index, Mmap};
-use crate::module::{Taken, WeightSource};
+use crate::module::{NativeCopy, PrefetchRange, Taken, WeightSource};
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,9 +26,12 @@ use crate::f16c::{bf16_bytes_to_f16_bytes, f32_bytes_to_f16_bytes};
 
 /// 流式权重源:mmap + 条目索引(堆上 KB 级),数据按需转换、取走即弃。
 pub struct SafeTensorsSource {
-    maps: Vec<Mmap>,
+    /// 共享给后台预取线程（mmap 本身不可 Clone；只读映射可安全共享）。
+    maps: std::sync::Arc<Vec<Mmap>>,
     /// 待取条目(take 即移除;锁只护索引,转换在锁外读映射区)
     index: Mutex<HashMap<String, Entry>>,
+    /// 后台预取线程（`prefetch` 起，`prefetch_finish` 收）。
+    prefetch: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// 张量条目(映射区内字节区间 + dtype + **形状**)
@@ -45,12 +48,13 @@ struct Entry {
 }
 
 impl Entry {
-    /// 元素宽(字节):F32=4,BF16=2
+    /// 元素宽(字节):F32=4,BF16=2,F8=1
     fn esz(&self) -> usize {
         match self.dtype {
             safetensors::Dtype::F32 => 4,
             safetensors::Dtype::BF16 => 2,
-            _ => unreachable!("open_dir 只登记 F32/BF16"),
+            safetensors::Dtype::F8_E4M3 => 1,
+            _ => unreachable!("open_dir 只登记 F32/BF16/F8_E4M3"),
         }
     }
 }
@@ -92,12 +96,39 @@ impl SafeTensorsSource {
     /// 打开目录下全部 `*.safetensors`(共享底座 [`open_raw_index`]),
     /// 叠加 f16 基线的 dtype 校验(F32/BF16)。只建映射 + 索引,零数据拷贝。
     pub fn open_dir(dir: &Path) -> Result<Self, ModelError> {
+        Self::open_dir_impl(dir, false)
+    }
+
+    /// **Qwen4 起点**：额外跳过 checkpoint 自带的 I64/I32/BOOL **元数据**
+    /// （PLE 的 ngram vocab sizes/offsets 等；它们不进权重装载面）。
+    /// 真正的权重 dtype 仍按白名单响亮拒；被跳过的键若后来被 Want 索取，
+    /// 会以“数据源缺键”在装载点响亮失败，不会被静默补零。
+    pub fn open_dir_allow_metadata(dir: &Path) -> Result<Self, ModelError> {
+        Self::open_dir_impl(dir, true)
+    }
+
+    fn open_dir_impl(dir: &Path, allow_metadata: bool) -> Result<Self, ModelError> {
         let (maps, raw) = open_raw_index(dir)?;
         let mut index = HashMap::with_capacity(raw.len());
         for (name, e) in raw {
-            if !matches!(e.dtype, safetensors::Dtype::F32 | safetensors::Dtype::BF16) {
+            // F8_E4M3: Qwen4 routed experts（block-FP8 权重本体）。
+            // 只放行 e4m3；e5m2 没有生产消费者，继续响亮拒。
+            // I32 是 AWQ 的真实权重位型（`weight_packed` / `weight_zero_point`，
+            // CT 把 8 nibble 压进一个 i32），**不是元数据**，必须进索引。
+            if !matches!(
+                e.dtype,
+                safetensors::Dtype::F32
+                    | safetensors::Dtype::BF16
+                    | safetensors::Dtype::F8_E4M3
+                    | safetensors::Dtype::I32
+            ) {
+                if allow_metadata
+                    && matches!(e.dtype, safetensors::Dtype::I64 | safetensors::Dtype::BOOL)
+                {
+                    continue;
+                }
                 return Err(ModelError::Msg(format!(
-                    "safetensors: {name} dtype {:?} 不支持(量化另立 source)",
+                    "safetensors: {name} dtype {:?} 不支持(量化另立 source；F8 只放行 e4m3)",
                     e.dtype
                 )));
             }
@@ -113,9 +144,54 @@ impl SafeTensorsSource {
             );
         }
         Ok(Self {
-            maps,
+            maps: std::sync::Arc::new(maps),
             index: Mutex::new(index),
+            prefetch: Mutex::new(None),
         })
+    }
+
+    /// 起一个后台预取线程（多个入口共用；旧线程先收尸）。
+    ///
+    /// **warm 跳过**：每个 mmap 取**首个预取窗口**做一次 `mincore`；
+    /// ≥90% resident 就认为该文件这轮已热，整文件跳过 `WILLNEED`。
+    /// cold 首窗≈0 ⇒ 照常预取。只查 33 次而不是 6 万次，避免 warm 档
+    /// syscall 税；预取本身是 best-effort，部分热文件多预取/少预取都不改
+    /// 装载语义（真正缺页仍由 CPU 拷贝现场补）。
+    fn start_prefetch(&self, mut ranges: Vec<(usize, usize, usize)>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut warm: std::collections::BTreeMap<usize, bool> = std::collections::BTreeMap::new();
+        for &(map_ix, start, len) in &ranges {
+            warm.entry(map_ix)
+                .or_insert_with(|| self.maps[map_ix].resident_ratio_range(start, len) >= 0.90);
+        }
+        ranges.retain(|(map_ix, _, _)| !warm.get(map_ix).copied().unwrap_or(false));
+        if ranges.is_empty() {
+            return;
+        }
+        let maps = std::sync::Arc::clone(&self.maps);
+        let spawned = std::thread::Builder::new()
+            .name("st-prefetch".into())
+            .spawn(move || {
+                for (map_ix, start, len) in ranges {
+                    maps[map_ix].willneed(start, len);
+                }
+            });
+        let Ok(handle) = spawned else {
+            owl_shared::log_warn!("load", "safetensors 预取线程启动失败（继续同步装载）");
+            return;
+        };
+        let Ok(mut slot) = self.prefetch.lock() else {
+            let _ = handle.join();
+            return;
+        };
+        if let Some(old) = slot.take() {
+            if old.join().is_err() {
+                owl_shared::log_warn!("load", "上一轮 safetensors 预取线程 panic（已收尸）");
+            }
+        }
+        *slot = Some(handle);
     }
 
     pub fn len(&self) -> Result<usize, ModelError> {
@@ -167,6 +243,12 @@ impl SafeTensorsSource {
                                     f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
                             }
                         }
+                        safetensors::Dtype::F8_E4M3 => {
+                            let lut = owl_kernels::ops::oracles::e4m3_lut();
+                            for (i, c) in src_slice.iter().enumerate() {
+                                dst_slice[i] = lut[*c as usize];
+                            }
+                        }
                         _ => {}
                     });
                 }
@@ -185,7 +267,13 @@ impl SafeTensorsSource {
                             f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
                     }
                 }
-                _ => unreachable!("open_dir 只登记 F32/BF16"),
+                safetensors::Dtype::F8_E4M3 => {
+                    let lut = owl_kernels::ops::oracles::e4m3_lut();
+                    for (i, c) in bytes.iter().enumerate() {
+                        converted[i] = lut[*c as usize];
+                    }
+                }
+                _ => unreachable!("open_dir 只登记 F32/BF16/F8_E4M3"),
             }
         }
         self.maps[e.map_ix].dontneed(s, nbytes);
@@ -279,48 +367,26 @@ impl SafeTensorsSource {
     }
 }
 
-impl WeightSource for SafeTensorsSource {
-    /// 天然 dtype(F32/BF16;量化另立 source)。
-    ///
-    /// **合并虚拟键**(行堆叠拼接:`in_proj_qkvz` = `in_proj_qkv` ⊕ `in_proj_z`):
-    /// 两段 dtype 相同 ⇒ 原始字节通道**可行**(每段在文件里各自连续,拼接 = 两次
-    /// memcpy),因此报那个 dtype。旧实现一律报 `None` ⇒ 虚拟键掉到 f32 元素
-    /// 通道(整键 f32 + 整键字节双份在场,且拿不到 2B 源给 NVFP4 设备打包器用)。
-    /// 两段 dtype 不一致 = 没有共同的字节语义 ⇒ 仍是 `None`(走元素通道)。
-    fn native_dtype(&self, key: &str) -> Taken<crate::contract::Dtype> {
-        if let Some((k1, _, k2, _)) = self.merged_parts(key)? {
-            if self.fc_half(key)?.is_some() {
-                return Ok(None);
-            }
-            let (Some(d1), Some(d2)) = (self.native_dtype(&k1)?, self.native_dtype(&k2)?) else {
-                return Ok(None);
-            };
-            return Ok((d1 == d2).then_some(d1));
-        }
-        if self.fc_half(key)?.is_some() {
-            return Ok(None);
-        }
-        let Some(e) = self.idx()?.get(key).cloned() else {
-            return Ok(None);
-        };
-        Ok(match e.dtype {
-            safetensors::Dtype::F32 => Some(crate::contract::Dtype::F32),
-            safetensors::Dtype::BF16 => Some(crate::contract::Dtype::BF16),
-            _ => None,
-        })
-    }
-
-    /// 原始字节直拷(mmap → dst;**纯 memcpy,零元素转换**)。
-    /// 消费完 `madvise(DONTNEED)` 归还映射页(与 convert_range 同律)。
-    ///
-    /// **合并虚拟键**按行堆叠拆两段(与 `take_range` 同一套拆法):跨界块拆成
-    /// 两次直拷 —— 拼接是纯 memcpy,没有"解码/写窄 dtype"这步。
-    fn copy_native_into(
+impl SafeTensorsSource {
+    /// **直拷但保留源页**（PLE 20.48GB 表：第二次启动直接吃页缓存）。
+    /// 与 [`WeightSource::copy_native_into`] 同语义，只跳过 `DONTNEED`。
+    pub fn copy_native_into_retain(
         &self,
         key: &str,
         offset_elems: usize,
         len: usize,
         dst: &mut [u8],
+    ) -> Taken<()> {
+        self.copy_native_into_impl(key, offset_elems, len, dst, false)
+    }
+
+    fn copy_native_into_impl(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+        release: bool,
     ) -> Taken<()> {
         if let Some((k1, n1, k2, n2)) = self.merged_parts(key)? {
             // dtype 不一的拼键没有共同字节语义(见 `native_dtype`)
@@ -339,15 +405,21 @@ impl WeightSource for SafeTensorsSource {
                 return Ok(None);
             }
             if end <= n1 {
-                return self.copy_native_into(&k1, offset_elems, len, dst);
+                return self.copy_native_into_impl(&k1, offset_elems, len, dst, release);
             }
             if offset_elems >= n1 {
-                return self.copy_native_into(&k2, offset_elems - n1, len, dst);
+                return self.copy_native_into_impl(&k2, offset_elems - n1, len, dst, release);
             }
             let head = n1 - offset_elems; // 落在子1 的元素数
             let tail = end - n1; // 落在子2 的元素数
-            self.copy_native_into(&k1, offset_elems, head, &mut dst[..head * esz])?;
-            return self.copy_native_into(&k2, 0, tail, &mut dst[head * esz..(head + tail) * esz]);
+            self.copy_native_into_impl(&k1, offset_elems, head, &mut dst[..head * esz], release)?;
+            return self.copy_native_into_impl(
+                &k2,
+                0,
+                tail,
+                &mut dst[head * esz..(head + tail) * esz],
+                release,
+            );
         }
         if self.fc_half(key)?.is_some() {
             return Ok(None);
@@ -374,7 +446,219 @@ impl WeightSource for SafeTensorsSource {
         // **大块分线程 memcpy**(公共口 `mmap::copy_par`:单线程 ~19GB/s、
         // 四线程 ~55GB/s,CPU 侧不再当墙 —— DMA 才是应然瓶颈)
         crate::formats::mmap::copy_par(src, dst);
-        self.maps[e.map_ix].dontneed(s, want);
+        if release {
+            self.maps[e.map_ix].dontneed(s, want);
+        }
+        Ok(Some(()))
+    }
+}
+
+impl WeightSource for SafeTensorsSource {
+    /// **冷盘预取**：对每个将读键的整个条目发 `MADV_WILLNEED`，让内核
+    /// 后台排队 I/O；装载循环随后从页缓存拷贝。Qwen4 bank 的 256 个
+    /// expert 子键会在此展开成 256 个物理条目（bank 源负责展开）。
+    fn prefetch(&self, keys: &[&str]) {
+        if keys.is_empty() {
+            return;
+        }
+        let Ok(idx) = self.idx() else {
+            return;
+        };
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(e) = idx.get(*key) {
+                ranges.push((e.map_ix, e.start, e.nbytes));
+            }
+        }
+        drop(idx);
+        self.start_prefetch(ranges);
+    }
+
+    /// **按窗口预取**（Qwen4 TP2）：down 只读本地列窗口，gate/up 读本 rank
+    /// 的行窗口；不再让 rank0 按全量 expert 预读一遍。越界段直接跳过
+    /// （预取是 best-effort，不改变装载语义）。
+    fn prefetch_many(&self, ranges: &[PrefetchRange<'_>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let Ok(idx) = self.idx() else {
+            return;
+        };
+        let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let Some(e) = idx.get(r.key) else {
+                continue;
+            };
+            if r.rows == 0 {
+                continue;
+            }
+            let esz = e.esz();
+            let Some(span_elems) = r
+                .rows
+                .checked_sub(1)
+                .and_then(|n| n.checked_mul(r.src_stride))
+                .and_then(|n| n.checked_add(r.row_len))
+            else {
+                continue;
+            };
+            let Some(end_elems) = r.src_offset.checked_add(span_elems) else {
+                continue;
+            };
+            let (Some(start_bytes), Some(end_bytes)) =
+                (r.src_offset.checked_mul(esz), end_elems.checked_mul(esz))
+            else {
+                continue;
+            };
+            if end_bytes > e.nbytes {
+                continue;
+            }
+            out.push((e.map_ix, e.start + start_bytes, end_bytes - start_bytes));
+        }
+        drop(idx);
+        self.start_prefetch(out);
+    }
+
+    fn prefetch_finish(&self) {
+        let Ok(mut slot) = self.prefetch.lock() else {
+            return;
+        };
+        if let Some(handle) = slot.take() {
+            if handle.join().is_err() {
+                owl_shared::log_warn!("load", "safetensors 预取线程 panic（源映射仍可用）");
+            }
+        }
+    }
+
+    fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        let Some(e) = self.idx()?.get(key).cloned() else {
+            return Ok(None);
+        };
+        let s = e.start;
+        let n = e.nbytes;
+        let map = &self.maps[e.map_ix];
+        match map.get(s..s + n) {
+            Some(sl) => Ok(Some(sl)),
+            None => Ok(None),
+        }
+    }
+
+    fn copy_native_into(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        self.copy_native_into_impl(key, offset_elems, len, dst, true)
+    }
+
+    /// 天然 dtype(F32/BF16;量化另立 source)。
+    ///
+    /// **合并虚拟键**(行堆叠拼接:`in_proj_qkvz` = `in_proj_qkv` ⊕ `in_proj_z`):
+    /// 两段 dtype 相同 ⇒ 原始字节通道**可行**(每段在文件里各自连续,拼接 = 两次
+    /// memcpy),因此报那个 dtype。旧实现一律报 `None` ⇒ 虚拟键掉到 f32 元素
+    /// 通道(整键 f32 + 整键字节双份在场,且拿不到 2B 源给 NVFP4 设备打包器用)。
+    /// 两段 dtype 不一致 = 没有共同的字节语义 ⇒ 仍是 `None`(走元素通道)。
+    fn native_dtype(&self, key: &str) -> Taken<crate::contract::Dtype> {
+        if let Some((k1, _, k2, _)) = self.merged_parts(key)? {
+            if self.fc_half(key)?.is_some() {
+                return Ok(None);
+            }
+            let (Some(d1), Some(d2)) = (self.native_dtype(&k1)?, self.native_dtype(&k2)?) else {
+                return Ok(None);
+            };
+            return Ok((d1 == d2).then_some(d1));
+        }
+        if self.fc_half(key)?.is_some() {
+            return Ok(None);
+        }
+        let Some(e) = self.idx()?.get(key).cloned() else {
+            return Ok(None);
+        };
+        Ok(match e.dtype {
+            safetensors::Dtype::F32 => Some(crate::contract::Dtype::F32),
+            safetensors::Dtype::BF16 => Some(crate::contract::Dtype::BF16),
+            safetensors::Dtype::F8_E4M3 => Some(crate::contract::Dtype::F8E4M3),
+            // AWQ pack-quantized 的 `weight_packed` / `weight_zero_point` 是
+            // I32 位型；bank 只做原始字节搬运 ⇒ 以 U32 承载（同宽同字节序）。
+            safetensors::Dtype::I32 => Some(crate::contract::Dtype::U32),
+            _ => None,
+        })
+    }
+
+    /// 原始字节直拷(mmap → dst;**纯 memcpy,零元素转换**)。
+    /// 消费完 `madvise(DONTNEED)` 归还映射页(与 convert_range 同律)。
+    ///
+    /// **合并虚拟键**按行堆叠拆两段(与 `take_range` 同一套拆法):跨界块拆成
+    /// 两次直拷 —— 拼接是纯 memcpy,没有"解码/写窄 dtype"这步。
+    /// **批量原始字节拷贝**（Qwen4 bank）：索引锁只取一次；二维窗口逐行
+    /// `memcpy`，不逐 expert 调 `DONTNEED`（旧路径 down bank 每 256B 行
+    /// 调一次 trait + madvise，40 层实测 77s；页缓存留给 TP 另一 rank）。
+    ///
+    /// 虚拟键（merged / fc_half）不在物理索引里 ⇒ 返回 `Ok(None)`，调用方
+    /// 回退到逐段 `copy_native_into`（语义不猜）。
+    fn copy_native_many(&self, copies: &[NativeCopy<'_>], dst: &mut [u8]) -> Taken<()> {
+        if copies.is_empty() {
+            return Ok(Some(()));
+        }
+        let idx = self.idx()?;
+        // 先整体验界（任何一段不成立都不写 dst，避免半成品）
+        for c in copies {
+            let Some(e) = idx.get(c.key) else {
+                return Ok(None);
+            };
+            let native = match e.dtype {
+                safetensors::Dtype::F32 => crate::contract::Dtype::F32,
+                safetensors::Dtype::BF16 => crate::contract::Dtype::BF16,
+                safetensors::Dtype::F8_E4M3 => crate::contract::Dtype::F8E4M3,
+                safetensors::Dtype::I32 => crate::contract::Dtype::U32,
+                _ => return Ok(None),
+            };
+            if native != c.dtype {
+                return Ok(None);
+            }
+            let esz = c.dtype.size_bytes();
+            let (Some(dst_elems), Some(src_span)) = (
+                c.rows.checked_mul(c.row_len),
+                c.rows
+                    .checked_sub(1)
+                    .and_then(|r| r.checked_mul(c.src_stride))
+                    .and_then(|n| n.checked_add(c.row_len)),
+            ) else {
+                return Ok(None);
+            };
+            let Some(dst_end) = c.dst_offset.checked_add(dst_elems) else {
+                return Ok(None);
+            };
+            let Some(dst_bytes) = dst_end.checked_mul(esz) else {
+                return Ok(None);
+            };
+            let Some(src_end) = c.src_offset.checked_add(src_span) else {
+                return Ok(None);
+            };
+            if dst_bytes > dst.len() || src_end.checked_mul(esz).is_none_or(|n| n > e.nbytes) {
+                return Ok(None);
+            }
+        }
+        for c in copies {
+            // 上面已验过，索引未变（本对象装载期无并发删键）
+            let Some(e) = idx.get(c.key) else {
+                return Ok(None);
+            };
+            let esz = c.dtype.size_bytes();
+            let row_bytes = c.row_len * esz;
+            let src_base = e.start + c.src_offset * esz;
+            for r in 0..c.rows {
+                let s = src_base + r * c.src_stride * esz;
+                let d = (c.dst_offset + r * c.row_len) * esz;
+                let src = &self.maps[e.map_ix][s..s + row_bytes];
+                crate::formats::mmap::copy_par(src, &mut dst[d..d + row_bytes]);
+            }
+            // **不在这里 DONTNEED**：Qwen4 two-rank 装载同一份 60GB 检查点，
+            // rank0 释放掉的页 rank1 还要从盘上再读一遍；而 60GB < 本机
+            // page cache 预算。批量口只服务 bank（19GB/rank），保留页缓存
+            // 让第二个 rank 直接命中（TP2 装载实测的主要收益之一）。
+        }
         Ok(Some(()))
     }
 
@@ -389,6 +673,13 @@ impl WeightSource for SafeTensorsSource {
             return Ok(None);
         };
         Ok(Some(e.nbytes / e.esz()))
+    }
+
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        let Some(e) = self.idx()?.get(key).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(e.shape))
     }
 
     /// 整取(F32 直读 / BF16 升位),条目即从索引移除。
@@ -500,7 +791,8 @@ impl WeightSource for SafeTensorsSource {
         if let Some((k1, n1, k2, _)) = self.merged_parts(key)? {
             let out_esz = match dtype {
                 crate::contract::Dtype::F32 => 4,
-                crate::contract::Dtype::F16 => 2,
+                crate::contract::Dtype::F16 | crate::contract::Dtype::BF16 => 2,
+                crate::contract::Dtype::F8E4M3 => 1,
                 _ => return Ok(None),
             };
             if offset_elems + len <= n1 {
@@ -550,6 +842,7 @@ impl WeightSource for SafeTensorsSource {
         let need = match dtype {
             crate::contract::Dtype::F32 => len * 4,
             crate::contract::Dtype::F16 | crate::contract::Dtype::BF16 => len * 2,
+            crate::contract::Dtype::F8E4M3 => len,
             _ => return Ok(None),
         };
         if dst.len() < need {
@@ -588,6 +881,10 @@ impl WeightSource for SafeTensorsSource {
             // BF16 全程 —— passthrough 权重原生直载,sglang 同位)
             (safetensors::Dtype::BF16, crate::contract::Dtype::BF16) => {
                 dst[..len * 2].copy_from_slice(bytes);
+            }
+            // F8 e4m3 源 → F8 e4m3 目标：位型直拷（Qwen4 expert bank 装载）
+            (safetensors::Dtype::F8_E4M3, crate::contract::Dtype::F8E4M3) => {
+                dst[..len].copy_from_slice(bytes);
             }
             // F16 源 → BF16 目标:值转换(E5-DF3 同日十四安全网;主路径 =
             // BF16 原生源直拷)

@@ -608,11 +608,28 @@ impl W4A16Source {
             }
         }
         // 2026-10-17 审查 §③:构建真失败 = **上抛**(原 `.ok()?` 压成 None ⇒ "缺键"假归因)
-        self.build_linear(base, out, k, pe, se)?;
-        Ok(self.cache_guard().0.get(key).cloned())
+        self.build_linear(base, out, k, pe, se, key)?;
+        match self.cache_guard().0.get(key) {
+            Some(b) => Ok(Some(b.clone())),
+            // **构建成功却取不到 = 两套规范**(2026-12-07 TP2 草稿 k_proj 定谳):
+            // 层侧按**分片形状**判 `marlin_eligible`(out=128 ⇒ 走反量化 `.weight`),
+            // 源侧按**全量形状**判(out=256 ⇒ 设备臂只产 `.scales`)⇒ `.weight` 从未
+            // 物化,`convert_chunk_into_bytes` 收回 `Ok(None)`,被上层 `attribution`
+            // 误报成"元素 262144 != 期望 262144"。这里**响亮拒**,不许再静默成"缺键"。
+            None => Err(ModelError::Msg(format!(
+                "w4a16: {key} 构建后仍不可取(base={base}, out={out}, k={k};\
+                 请求件未被本臂物化 —— 检查层侧/源侧 marlin_eligible 判据是否同尺)"
+            ))),
+        }
     }
 
     /// 真构建(串行;内部 rayon 饱和)
+    ///
+    /// `wanted` = 调用方**实际要的键**(`{base}.weight` / `.qweight` / `.scales`)。
+    /// 为什么需要:`marlin_eligible` 在层侧按**分片形状**求值、在源侧按**全量形状**
+    /// 求值 —— TP 下 out=128/全量 256 时两侧分道(层侧要反量化 `.weight`,源侧
+    /// 只建 marlin 件)。把"要什么"显式传进来,源侧就按请求补齐,不再靠猜。
+    #[allow(clippy::too_many_arguments)]
     fn build_linear(
         &self,
         base: &str,
@@ -620,6 +637,7 @@ impl W4A16Source {
         k: usize,
         pe: &RawEntry,
         se: &RawEntry,
+        wanted: &str,
     ) -> Result<(), ModelError> {
         let _g = self.build_guard();
         let t0 = std::time::Instant::now();
@@ -637,7 +655,21 @@ impl W4A16Source {
 
         let mut inserts: Vec<(String, Arc<[u8]>, usize)> = Vec::new();
         let device = self.device_repack.get();
+        // 分片档可能出现"全量 eligible、本 rank 不 eligible"(如 draft k_proj
+        // 全量 out=256 → 分片 out=128):此时层侧走反量化 `.weight`。设备臂只产
+        // `.scales`,故按请求额外补一份**全量反量化**字节(ShardedSource 再切窗口;
+        // 行切/列切映射都在源坐标系里,数值与单卡档同源)。
+        let want_weight = wanted.ends_with(".weight");
         if marlin_eligible(out, k) && device {
+            if want_weight {
+                let mut dst = vec![0u8; out * k * 2];
+                dequant_u4_affine_f16_bytes(&packed, &scales_f32, out, k, &mut dst);
+                inserts.push((
+                    format!("{base}.weight"),
+                    Arc::from(dst.into_boxed_slice()),
+                    out * k * 2,
+                ));
+            }
             // ---- 轻路径(device):CPU 仅产 scales;qweight 的 marlin B 由
             //      GPU repack 产出(load.rs 设备重排臂;与 awq.rs 同款)----
             let s = pack_marlin_s(&scales_f32, out, k / 128);
@@ -648,6 +680,15 @@ impl W4A16Source {
                 s.len() * 2,
             ));
         } else if marlin_eligible(out, k) {
+            if want_weight {
+                let mut dst = vec![0u8; out * k * 2];
+                dequant_u4_affine_f16_bytes(&packed, &scales_f32, out, k, &mut dst);
+                inserts.push((
+                    format!("{base}.weight"),
+                    Arc::from(dst.into_boxed_slice()),
+                    out * k * 2,
+                ));
+            }
             let mut q_buf: Vec<u8> = Vec::new();
             unpack_nibbles_into(&packed, out, k, &mut q_buf);
             let idx = self
@@ -824,9 +865,9 @@ impl WeightSource for W4A16Source {
                 let Some((out, k, _, _)) = self.linear_dims(base)? else {
                     return Ok(None);
                 };
-                if marlin_eligible(out, k) {
-                    return Ok(None);
-                }
+                // **不再按全量 eligible 门控**(2026-12-07):分片档层侧按本 rank
+                // 形状判定,可能对全量 eligible 的基线性索要反量化 `.weight`;
+                // 源侧一律可提供(反量化与切分无关)。
                 return Ok(Some(out * k));
             }
         }

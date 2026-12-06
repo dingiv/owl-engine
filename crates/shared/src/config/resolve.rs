@@ -693,6 +693,7 @@ fn format_name(f: super::ModelFormat) -> &'static str {
     match f {
         super::ModelFormat::Safetensors => "safetensors",
         super::ModelFormat::Awq => "awq",
+        super::ModelFormat::Qwen4 => "qwen4",
         super::ModelFormat::Gguf => "gguf",
     }
 }
@@ -702,6 +703,7 @@ fn quant_name(q: super::QuantScheme) -> &'static str {
         super::QuantScheme::W4a16 => "w4a16",
         super::QuantScheme::Nvfp4 => "nvfp4",
         super::QuantScheme::W4a8 => "w4a8",
+        super::QuantScheme::Fp8 => "fp8",
         super::QuantScheme::Q4k => "q4k",
         super::QuantScheme::Iq4 => "iq4",
         super::QuantScheme::Iq3 => "iq3",

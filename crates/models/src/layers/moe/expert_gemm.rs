@@ -1,0 +1,1240 @@
+//! Qwen4 expert 权重（**block-FP8**）的 GPU 矩阵乘声明面（2026-12-04）。
+//!
+//! Qwen4 官方 checkpoint 的 routed expert 权重是：
+//!
+//! ```text
+//! weight      [rows, cols]  F8_E4M3      （e4m3 位模式，不是 int8 数值）
+//! scale_inv   [ceil(rows/128), ceil(cols/128)] F32
+//! value[r,c]  = e4m3(weight[r,c]) * scale_inv[r/128, c/128]
+//! ```
+//!
+//! 本模块只做**形状/dtype 校验 + 语义声明**；算术在
+//! `elems.gemm_f8w_a16_tc_mt_{f16,bf16}`（`cu/elems/gemm_f8w_a16_tc.cu`）。
+//! 该核按 128×128 块网格取 scale（**不摊成 per-row**），sm86 上把 `e4m3`
+//! 在 MMA fragment 组装处转成 f16 并乘块缩放 —— 不落 33GB 的 f16 展开副本。
+//!
+//! 错误语义：形状/dtype 不符 ⇒ 返回毒化张量（响亮），不做隐式 cast/补零。
+
+use crate::contract::Dtype;
+use crate::ops::SemanticKernel;
+use crate::TensorOps;
+
+/// 官方 checkpoint 的块缩放粒度（`qwen4_fp8::BLOCK`）。
+pub const F8_SCALE_BLOCK: usize = 128;
+
+/// 一次 block-FP8 expert GEMM：`y[T, rows] = x[T, cols] · w[rows, cols]ᵀ`。
+///
+/// - `w`：`[rows, cols]` **F8E4M3**；
+/// - `scale`：`[ceil(rows/128), ceil(cols/128)]` **F32**（`weight_scale_inv`）；
+/// - `x`：`[tokens, cols]` **F16 / BF16**；
+/// - 返回 `[tokens, rows]`，dtype 随 `x`。
+///
+/// 约束（与核/driver 同源）：`cols % 128 == 0`、`tokens >= 1`、`rows > 0`。
+pub fn expert_gemm(w: &TensorOps, scale: &TensorOps, x: &TensorOps, tokens: usize) -> TensorOps {
+    let ws = w.shape();
+    let ss = scale.shape();
+    let xs = x.shape();
+    let out_dtype = x.dtype;
+    let bad = |detail: String| {
+        TensorOps::poisoned(
+            out_dtype,
+            vec![tokens, ws.first().copied().unwrap_or(0)],
+            detail,
+        )
+    };
+
+    if ws.len() != 2 || ws[0] == 0 {
+        return bad(format!("expert_gemm: w 必须是 [rows,cols]，得到 {ws:?}"));
+    }
+    let (rows, cols) = (ws[0], ws[1]);
+    if xs != [tokens, cols] {
+        return bad(format!(
+            "expert_gemm: x {xs:?} ≠ [tokens={tokens}, cols={cols}]"
+        ));
+    }
+    if w.dtype != Dtype::F8E4M3 {
+        return bad(format!(
+            "expert_gemm: w 必须是 F8E4M3（block-FP8），得到 {:?}",
+            w.dtype
+        ));
+    }
+    if scale.dtype != Dtype::F32 {
+        return bad(format!(
+            "expert_gemm: scale 必须是 F32，得到 {:?}",
+            scale.dtype
+        ));
+    }
+    let want_scale = [rows.div_ceil(F8_SCALE_BLOCK), cols.div_ceil(F8_SCALE_BLOCK)];
+    if ss != want_scale {
+        return bad(format!(
+            "expert_gemm: scale {ss:?} ≠ {want_scale:?}（128×128 块网格）"
+        ));
+    }
+    if !cols.is_multiple_of(F8_SCALE_BLOCK) {
+        return bad(format!(
+            "expert_gemm: cols {cols} 必须是 {F8_SCALE_BLOCK} 的整数倍（BK=64 不得跨 scale 块）"
+        ));
+    }
+    if tokens == 0 {
+        return bad("expert_gemm: tokens 必须 >= 1".into());
+    }
+    let nkb = cols / F8_SCALE_BLOCK;
+
+    // decode（单 token）走带宽形态 GEMV：MT GEMM 在 tokens=1 时只有
+    // `rows/128` 个 CTA（实测 [1024,2048] 127 µs），GEMV 按行铺满。
+    // 阈值 = 1：GEMV 的 grid.y 是 token（**每个 token 各读一遍权重**），
+    // 多 token 时必须走 MT 的分块复用（tokens=8 时 GEMV 已慢 3×）。
+    if matches!(x.dtype, Dtype::F16) && tokens == 1 {
+        let qsplit = owl_kernels::driver::elems::gemv_f8w_qsplit(cols);
+        return TensorOps::call(SemanticKernel::GemvF8wF16)
+            .arg(w)
+            .arg(scale)
+            .arg(x)
+            .arg_i32(rows as i32)
+            .arg_i32(cols as i32)
+            .arg_i32(tokens as i32)
+            .arg_i32(nkb as i32)
+            .arg_i32(qsplit as i32)
+            .aux(&[rows, cols, tokens])
+            .with_shape(out_dtype, vec![tokens, rows]);
+    }
+
+    let kern = match x.dtype {
+        Dtype::F16 => SemanticKernel::GemmF8wA16TcMtF16,
+        Dtype::BF16 => SemanticKernel::GemmF8wA16TcMtBf16,
+        other => return bad(format!("expert_gemm: 激活只接 F16/BF16，得到 {other:?}")),
+    };
+    TensorOps::call(kern)
+        .arg(w)
+        .arg(scale)
+        .arg(x)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(tokens as i32)
+        .arg_i32(nkb as i32)
+        .aux(&[rows, cols, tokens])
+        .with_shape(out_dtype, vec![tokens, rows])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f8(shape: Vec<usize>) -> TensorOps {
+        TensorOps::zeros(Dtype::F8E4M3, shape)
+    }
+
+    #[test]
+    fn declares_tokens_rows_output() {
+        let (t, rows, cols) = (5usize, 512usize, 2048usize);
+        let w = f8(vec![rows, cols]);
+        let s = TensorOps::zeros(Dtype::F32, vec![rows / 128, cols / 128]);
+        let x = TensorOps::zeros(Dtype::F16, vec![t, cols]);
+        let y = expert_gemm(&w, &s, &x, t);
+        assert_eq!(y.shape(), [t, rows]);
+        assert_eq!(y.dtype, Dtype::F16);
+        assert!(!y.is_poisoned());
+    }
+
+    #[test]
+    fn bf16_activations_select_bf16_entry() {
+        let w = f8(vec![256, 512]);
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
+        let x = TensorOps::zeros(Dtype::BF16, vec![3, 512]);
+        let y = expert_gemm(&w, &s, &x, 3);
+        assert!(!y.is_poisoned());
+        assert_eq!(y.dtype, Dtype::BF16);
+    }
+
+    #[test]
+    fn scale_grid_and_cols_are_enforced() {
+        let w = f8(vec![256, 500]); // 500 不是 128 的倍数
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
+        let x = TensorOps::zeros(Dtype::F16, vec![1, 500]);
+        let y = expert_gemm(&w, &s, &x, 1);
+        assert!(y.is_poisoned(), "cols 非 128 整倍必须拒绝");
+
+        let w = f8(vec![256, 512]);
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 8]); // 网格应为 [2,4]
+        let x = TensorOps::zeros(Dtype::F16, vec![1, 512]);
+        assert!(expert_gemm(&w, &s, &x, 1).is_poisoned());
+    }
+
+    #[test]
+    fn non_fp8_weight_is_rejected() {
+        let w = TensorOps::zeros(Dtype::I8, vec![256, 512]);
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
+        let x = TensorOps::zeros(Dtype::F16, vec![1, 512]);
+        let y = expert_gemm(&w, &s, &x, 1);
+        assert!(y.is_poisoned(), "int8 权重不能走 block-FP8 核");
+    }
+}
+
+// ============================================================================
+// **MoE grouped（bank）入口**（2026-12-04 深夜）
+// ============================================================================
+
+/// dispatch 缓冲区里 `off[E+1]` 的形状（`experts + 1`）。
+pub fn expert_offsets_len(experts: usize) -> usize {
+    experts + 1
+}
+
+fn bank_check(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+    what: &str,
+) -> Option<String> {
+    if experts == 0 || rows == 0 || cols == 0 || n == 0 {
+        return Some(format!("{what}: n/rows/cols/E 必须 > 0"));
+    }
+    if !cols.is_multiple_of(F8_SCALE_BLOCK) || !rows.is_multiple_of(F8_SCALE_BLOCK) {
+        return Some(format!(
+            "{what}: cols {cols} 与 rows {rows} 都必须是 {F8_SCALE_BLOCK} 的整倍（scale 网格）"
+        ));
+    }
+    if xe.dtype != Dtype::F16 {
+        return Some(format!("{what}: xe 必须是 F16，得到 {:?}", xe.dtype));
+    }
+    if xe.shape() != [n, cols] {
+        return Some(format!("{what}: xe {:?} ≠ [{n},{cols}]", xe.shape()));
+    }
+    if off.dtype != Dtype::F32 || off.shape() != [expert_offsets_len(experts)] {
+        return Some(format!(
+            "{what}: off {:?}/{:?} ≠ [{experts}+1] F32",
+            off.shape(),
+            off.dtype
+        ));
+    }
+    if w.dtype != Dtype::F8E4M3 || w.shape() != [experts * rows, cols] {
+        return Some(format!(
+            "{what}: w {:?}/{:?} ≠ [{}×{rows},{cols}] F8E4M3",
+            w.shape(),
+            w.dtype,
+            experts
+        ));
+    }
+    let want_scale = [experts * rows / F8_SCALE_BLOCK, cols / F8_SCALE_BLOCK];
+    if scale.dtype != Dtype::F32 || scale.shape() != want_scale {
+        return Some(format!(
+            "{what}: scale {:?}/{:?} ≠ {want_scale:?} F32",
+            scale.shape(),
+            scale.dtype
+        ));
+    }
+    None
+}
+
+/// **MoE grouped expert GEMM**（prefill 形态）：
+/// `ye[n, rows] = xe[n, cols] · bank[e, rows, cols]ᵀ`，e 由 `off` 在设备上分组。
+///
+/// `bank` 是 `[E·rows, cols]` 的 e4m3 连续块（每 expert `rows` 行），
+/// `scale` 是 `[E·rows/128, cols/128]`；token 段由 `off[e]..off[e+1]` 给。
+pub fn moe_expert_gemm(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if let Some(e) = bank_check(xe, off, w, scale, n, rows, cols, experts, "moe_expert_gemm") {
+        return bad(e);
+    }
+    TensorOps::call(SemanticKernel::MoeExpertGemmF8wF16)
+        .arg(xe)
+        .arg(off)
+        .arg(w)
+        .arg(scale)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32((cols / F8_SCALE_BLOCK) as i32)
+        .arg_i32(experts as i32)
+        .aux(&[n, rows, cols, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **MoE grouped expert W4A16 GEMM**（AWQ-INT4 g32；prefill 形态）：
+/// `ye[n, rows] = xe[n, cols] · bank[e, rows, cols]ᵀ`，e 由 `off` 在设备上分组。
+///
+/// - `w`：`[E·rows, cols/2]` **U8** nibble（LSB = 偶数列；文件里是 `q-8`
+///   的 int4 补码，核内 `^8` 还原）；
+/// - `scale`：`[E·rows, cols/32]` **BF16**；
+/// - `zp`：`[E·ceil(rows/8), cols/32]` **U32**（每 word 沿 out 压 8 个 int4）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a16(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    gemm_w4a16_impl(
+        None,
+        xe,
+        off,
+        w,
+        scale,
+        zp,
+        &no_row_map(),
+        &no_src_row(),
+        false,
+        false,
+        n,
+        rows,
+        cols,
+        experts,
+    )
+}
+
+/// **收尾散射档**（刀 A）：`dst` = entry 序的 `[n, rows]` 输出块，
+/// `row_map[row]` = 该 dispatch 行落在哪个 entry（`dispatch` 写的 `inv`）。
+/// ⇒ 省掉 `unpermute` 一发（及它的一遍 30 MB 级搬运）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a16_scatter(
+    dst: &TensorOps,
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    gemm_w4a16_impl(
+        Some(dst),
+        xe,
+        off,
+        w,
+        scale,
+        zp,
+        row_map,
+        src_row,
+        true,
+        gsrc,
+        n,
+        rows,
+        cols,
+        experts,
+    )
+}
+
+/// **A 行来源档**（刀 A；非散射）：`x[src_row[m]]` 当 A 行 —— 把 `gather`
+/// 折进 GEMM（省一发核 + 一个 [n,H] 打包缓冲）。`src_row` = `disp` 的
+/// token 段（F32 [n]，整数语义）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a16_gsrc(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    src_row: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    gemm_w4a16_impl(
+        None,
+        xe,
+        off,
+        w,
+        scale,
+        zp,
+        &no_row_map(),
+        src_row,
+        false,
+        true,
+        n,
+        rows,
+        cols,
+        experts,
+    )
+}
+
+/// "没有行映射"的占位块（4 字节；`scatter=false` 时核内不读它）。
+///
+/// 为什么不传 `nullptr`：启动参只能是块句柄（`Arg::Block`），没有空指针通道。
+pub fn no_row_map() -> TensorOps {
+    TensorOps::uninit(Dtype::U32, vec![1])
+}
+
+/// 同上，但 dtype = F32（`src_row` 槽的线格式契约是 F32）。
+pub fn no_src_row() -> TensorOps {
+    TensorOps::uninit(Dtype::F32, vec![1])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_w4a16_impl(
+    dst: Option<&TensorOps>,
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    scatter: bool,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if w.dtype != Dtype::U8 {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: w 必须是 U8 nibble，得到 {:?}",
+            w.dtype
+        ));
+    }
+    if scale.dtype != Dtype::BF16 {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: scale 必须是 BF16，得到 {:?}",
+            scale.dtype
+        ));
+    }
+    if zp.dtype != Dtype::U32 {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: zp 必须是 U32，得到 {:?}",
+            zp.dtype
+        ));
+    }
+    if !cols.is_multiple_of(32) || !rows.is_multiple_of(8) {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: cols % 32 与 rows % 8 必须为 0，得 {cols}/{rows}"
+        ));
+    }
+    let groups = cols / 32;
+    let want_w = [experts * rows, cols / 2];
+    let want_s = [experts * rows, groups];
+    let want_z = [experts * rows.div_ceil(8), groups];
+    if w.shape() != want_w {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: w {:?} ≠ {want_w:?}",
+            w.shape()
+        ));
+    }
+    if scale.shape() != want_s {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: scale {:?} ≠ {want_s:?}",
+            scale.shape()
+        ));
+    }
+    if zp.shape() != want_z {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: zp {:?} ≠ {want_z:?}",
+            zp.shape()
+        ));
+    }
+    // A 侧：`gsrc` 档 xe 是**未打包的激活**（末维 = cols，行数任意），
+    // 否则必须是已 gather 的 `[n, cols]`。
+    if gsrc {
+        if src_row.dtype != Dtype::F32 || src_row.shape().len() != 1 {
+            return bad(format!(
+                "moe_expert_gemm_w4a16: src_row 必须是 F32 [n]，得到 {:?} {:?}",
+                src_row.dtype,
+                src_row.shape()
+            ));
+        }
+        if xe.shape().last().copied() != Some(cols) {
+            return bad(format!(
+                "moe_expert_gemm_w4a16: gsrc 档 xe {:?} 末维 ≠ {cols}",
+                xe.shape()
+            ));
+        }
+    } else if xe.shape() != [n, cols] {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: xe {:?} ≠ [{n}, {cols}]",
+            xe.shape()
+        ));
+    }
+    if row_map.dtype != Dtype::U32 {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: row_map 必须是 U32，得到 {:?}",
+            row_map.dtype
+        ));
+    }
+    if scatter && row_map.shape() != [n] {
+        return bad(format!(
+            "moe_expert_gemm_w4a16: scatter 档 row_map 必须是 [{}]，得到 {:?}",
+            n,
+            row_map.shape()
+        ));
+    }
+    if let Some(d) = dst {
+        if d.dtype != Dtype::F16 || d.shape() != [n, rows] {
+            return bad(format!(
+                "moe_expert_gemm_w4a16: dst 必须是 F16 [{n}, {rows}]，得到 {:?} {:?}",
+                d.dtype,
+                d.shape()
+            ));
+        }
+    }
+    // v2（2026-12-08）：单级 smem（BK=256 = 每行整 cache line）+ 寄存器预取 + A 8 行别名；
+    // 单元基准（rows=2048/cols=512，T=5、D=34）46.3 → 30.6 µs，逐位同 v1（含 scatter/gather 两臂）。
+    // 形状不合（cols 非 256 倍数等）走 v1。
+    let k = if cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0 {
+        SemanticKernel::MoeExpertGemmW4a16V2F16
+    } else {
+        SemanticKernel::MoeExpertGemmW4a16F16
+    };
+    let node = match dst {
+        Some(d) => TensorOps::call_dst(d, k),
+        None => TensorOps::call(k),
+    };
+    node.arg(xe)
+        .arg(off)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg(row_map)
+        .arg(src_row)
+        .arg_i32(i32::from(scatter))
+        .arg_i32(i32::from(gsrc))
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **MoE grouped expert W4A16 GEMM —— 两波档**（刀 B；2026-12-06）：
+/// `ye[n, rows] = xe[n, cols] · bank[slot_map[y], rows, cols]ᵀ`，行区间由
+/// `bounds[2y]..bounds[2y+1]` **逐波给出**（槽可以不相邻）。
+///
+/// 与 [`moe_expert_gemm_w4a16`] **同一 tile body、同一算术**（逐位一致），
+/// 差别只在寻址：那个核按 `off[e]` 前缀和铺满全部槽，这个核按波表挑槽。
+/// 用途 = 命中波（权重已在 VRAM）先算、缺失波等 copy 完再算 —— 两波各自
+/// 一次发射，中间夹一条 `LaunchJoin`。
+///
+/// `slots` = 槽数 K（`bounds`/`slot_map` 的长度；map 核的 grid.y 恒取 K，
+/// 波尾的空区间由 `owl_moe_wave_split` 清零保证早退）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a16_map(
+    xe: &TensorOps,
+    bounds: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    slot_map: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    slots: usize,
+) -> TensorOps {
+    gemm_map_node(
+        xe,
+        bounds,
+        w,
+        scale,
+        zp,
+        slot_map,
+        None,
+        &no_row_map(),
+        &no_src_row(),
+        false,
+        false,
+        n,
+        rows,
+        cols,
+        slots,
+    )
+}
+
+/// 同 [`moe_expert_gemm_w4a16_map`],但**写入既有块** `dst`(节点值 = 同块别名)。
+///
+/// 用途 = 两波 GEMM 写**同一张** `ye`:两波的 dispatch 行互不相交,各写各的
+/// 行区间 ⇒ 下游 combine 一次读完(不必两波拼缓冲)。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a16_map_dst(
+    dst: &TensorOps,
+    xe: &TensorOps,
+    bounds: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    slot_map: &TensorOps,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    scatter: bool,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    slots: usize,
+) -> TensorOps {
+    gemm_map_node(
+        xe,
+        bounds,
+        w,
+        scale,
+        zp,
+        slot_map,
+        Some(dst),
+        row_map,
+        src_row,
+        scatter,
+        gsrc,
+        n,
+        rows,
+        cols,
+        slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_map_node(
+    xe: &TensorOps,
+    bounds: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    slot_map: &TensorOps,
+    dst: Option<&TensorOps>,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    scatter: bool,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    slots: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if slots == 0 || rows < 8 || !rows.is_multiple_of(8) || !cols.is_multiple_of(32) {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: 需要 slots>=1、rows%8==0 且 rows>=8、cols%32==0，得 slots={slots} rows={rows} cols={cols}"
+        ));
+    }
+    if w.dtype != Dtype::U8 || scale.dtype != Dtype::BF16 || zp.dtype != Dtype::U32 {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: bank dtype 必须是 U8/BF16/U32，得到 {:?}/{:?}/{:?}",
+            w.dtype, scale.dtype, zp.dtype
+        ));
+    }
+    if bounds.dtype != Dtype::F32 || bounds.shape() != [2 * slots] {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: bounds 必须是 F32 [{}]，得到 {:?} {:?}",
+            2 * slots,
+            bounds.dtype,
+            bounds.shape()
+        ));
+    }
+    if slot_map.dtype != Dtype::U32 || slot_map.shape() != [slots] {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: slot_map 必须是 U32 [{slots}]，得到 {:?} {:?}",
+            slot_map.dtype,
+            slot_map.shape()
+        ));
+    }
+    let groups = cols / 32;
+    let want_w = [slots * rows, cols / 2];
+    let want_s = [slots * rows, groups];
+    let want_z = [slots * rows.div_ceil(8), groups];
+    if w.shape() != want_w || scale.shape() != want_s || zp.shape() != want_z {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: 槽 bank 形状不符（w {:?}/{want_w:?}, s {:?}/{want_s:?}, zp {:?}/{want_z:?}）",
+            w.shape(),
+            scale.shape(),
+            zp.shape()
+        ));
+    }
+    if xe.dtype != Dtype::F16 || xe.shape().last().copied() != Some(cols) {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: xe 必须是 F16（末维 = cols {cols}），得到 {:?} {:?}",
+            xe.dtype,
+            xe.shape()
+        ));
+    }
+    let node = match dst {
+        Some(d) => TensorOps::call_dst(d, SemanticKernel::MoeExpertGemmW4a16MapF16),
+        None => TensorOps::call(SemanticKernel::MoeExpertGemmW4a16MapF16),
+    };
+    if row_map.dtype != Dtype::U32 {
+        return bad(format!(
+            "moe_expert_gemm_w4a16_map: row_map 必须是 U32，得到 {:?}",
+            row_map.dtype
+        ));
+    }
+    node.arg(xe)
+        .arg(bounds)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg(slot_map)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(slots as i32)
+        .arg(row_map)
+        .arg(src_row)
+        .arg_i32(i32::from(scatter))
+        .arg_i32(i32::from(gsrc))
+        .aux(&[slots, rows])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **Paged 波划分**（刀 B）：`plan`（miss 的 (expert, slot) 对）+ `off[K+1]`
+/// （dispatch 序前缀和）→ 互不相交的命中/缺失两波：`slots[n]` + `bounds[2n]`。
+///
+/// `dst` 约定 = `hit_slots`（登记表里**第一个** `t_out` 走 `SlotSrc::Out`，
+/// 其余张量槽按声明序当父依赖传 —— 与 `owl_moe_paged_plan_f32` 同律）。
+/// 尾部（`n..K`）由核内清零 ⇒ map GEMM 的固定 grid 会早退。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_wave_split(
+    plan: &TensorOps,
+    plan_count: &TensorOps,
+    off: &TensorOps,
+    hit_slots: &TensorOps,
+    hit_bounds: &TensorOps,
+    n_hit: &TensorOps,
+    miss_slots: &TensorOps,
+    miss_bounds: &TensorOps,
+    n_miss: &TensorOps,
+    slots: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::U32, vec![slots], detail);
+    if plan.dtype != Dtype::U32 || plan.shape() != [2 * slots] {
+        return bad(format!(
+            "moe_wave_split: plan 必须是 U32 [{}]，得到 {:?} {:?}",
+            2 * slots,
+            plan.dtype,
+            plan.shape()
+        ));
+    }
+    if plan_count.dtype != Dtype::U32 || plan_count.shape() != [1] {
+        return bad("moe_wave_split: plan_count 必须是 U32 [1]".into());
+    }
+    if off.dtype != Dtype::F32 || off.shape() != [slots + 1] {
+        return bad(format!(
+            "moe_wave_split: off 必须是 F32 [{}]，得到 {:?} {:?}",
+            slots + 1,
+            off.dtype,
+            off.shape()
+        ));
+    }
+    for (name, t, want) in [
+        ("hit_slots", hit_slots, Dtype::U32),
+        ("miss_slots", miss_slots, Dtype::U32),
+        ("n_hit", n_hit, Dtype::U32),
+        ("n_miss", n_miss, Dtype::U32),
+        ("hit_bounds", hit_bounds, Dtype::F32),
+        ("miss_bounds", miss_bounds, Dtype::F32),
+    ] {
+        if t.dtype != want {
+            return bad(format!(
+                "moe_wave_split: {name} 必须是 {want:?}，得到 {:?}",
+                t.dtype
+            ));
+        }
+    }
+    if hit_bounds.shape() != [2 * slots] || miss_bounds.shape() != [2 * slots] {
+        return bad("moe_wave_split: bounds 必须是 [2K]".into());
+    }
+    TensorOps::call_dst(hit_slots, SemanticKernel::MoeWaveSplit)
+        .arg(plan)
+        .arg(plan_count)
+        .arg(off)
+        .arg(hit_bounds)
+        .arg(n_hit)
+        .arg(miss_slots)
+        .arg(miss_bounds)
+        .arg(n_miss)
+        .arg_i32(slots as i32)
+        .aux(&[slots])
+        .with_shape(Dtype::U32, vec![slots])
+}
+
+/// **MoE gate+up+SiLU 单核融合**（verify T=2..16）。
+///
+/// 两个 W4A16 矩阵在同一个 K 循环里解码，A 只搬一次；输出直接是
+/// `silu(gate) ⊙ up`，不再落 gate/up 两份全局中间。形状/布局与
+/// [`moe_expert_gemm_w4a16`] 完全同源。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gate_up_silu_w4a16(
+    xe: &TensorOps,
+    off: &TensorOps,
+    wg: &TensorOps,
+    sg: &TensorOps,
+    zg: &TensorOps,
+    wu: &TensorOps,
+    su: &TensorOps,
+    zu: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    for (name, w, s, z) in [("gate", wg, sg, zg), ("up", wu, su, zu)] {
+        if w.dtype != Dtype::U8 || s.dtype != Dtype::BF16 || z.dtype != Dtype::U32 {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16: {name} dtype 必须是 U8/BF16/U32，得到 {:?}/{:?}/{:?}",
+                w.dtype, s.dtype, z.dtype
+            ));
+        }
+        if !cols.is_multiple_of(32) || !rows.is_multiple_of(8) {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16: cols % 32 与 rows % 8 必须为 0，得 {cols}/{rows}"
+            ));
+        }
+        let groups = cols / 32;
+        let want_w = [experts * rows, cols / 2];
+        let want_s = [experts * rows, groups];
+        let want_z = [experts * rows.div_ceil(8), groups];
+        if w.shape() != want_w {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16: {name}.w {:?} ≠ {want_w:?}",
+                w.shape()
+            ));
+        }
+        if s.shape() != want_s {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16: {name}.scale {:?} ≠ {want_s:?}",
+                s.shape()
+            ));
+        }
+        if z.shape() != want_z {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16: {name}.zp {:?} ≠ {want_z:?}",
+                z.shape()
+            ));
+        }
+    }
+    if xe.shape() != [n, cols] {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16: xe {:?} ≠ [{n}, {cols}]",
+            xe.shape()
+        ));
+    }
+    let groups = cols / 32;
+    // v2（2026-12-08）：单级 smem + 寄存器预取 + BK=256 整 cache line 行；
+    // 单元基准 90.7 → 56.7 µs/发（T=5、D=34），逐位同 v1。形状不合就走 v1。
+    let k = if cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0 {
+        SemanticKernel::MoeExpertGateUpSiluW4a16V2F16
+    } else {
+        SemanticKernel::MoeExpertGateUpSiluW4a16F16
+    };
+    TensorOps::call(k)
+        .arg(xe)
+        .arg(off)
+        .arg(wg)
+        .arg(sg)
+        .arg(zg)
+        .arg(wu)
+        .arg(su)
+        .arg(zu)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **MoE expert W4A16 GEMV**（decode；与 grouped GEMM 同语义同 bank 布局）。
+///
+/// 一 warp 一行、16 B/lane（32 nibble）；`grid = (ceil(rows/(4/qsplit)), n)`，
+/// `block.y` = dispatch 行，expert 由 `off[E+1]` 二分。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemv_w4a16(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if !cols.is_multiple_of(32) || !rows.is_multiple_of(8) {
+        return bad(format!(
+            "moe_expert_gemv_w4a16: cols % 32 与 rows % 8 必须为 0，得 {cols}/{rows}"
+        ));
+    }
+    let groups = cols / 32;
+    let want_w = [experts * rows, cols / 2];
+    let want_s = [experts * rows, groups];
+    let want_z = [experts * rows.div_ceil(8), groups];
+    if w.shape() != want_w || scale.shape() != want_s || zp.shape() != want_z {
+        return bad(format!(
+            "moe_expert_gemv_w4a16: bank 形状不符（w {:?}/{want_w:?}, s {:?}/{want_s:?}, zp {:?}/{want_z:?}）",
+            w.shape(), scale.shape(), zp.shape()
+        ));
+    }
+    if xe.shape() != [n, cols] {
+        return bad(format!(
+            "moe_expert_gemv_w4a16: xe {:?} ≠ [{n}, {cols}]",
+            xe.shape()
+        ));
+    }
+    let qsplit = owl_kernels::driver::elems::gemv_w4a16_qsplit(cols);
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    TensorOps::call(SemanticKernel::MoeExpertGemvW4a16F16)
+        .arg(xe)
+        .arg(off)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(qsplit as i32)
+        .arg_i32(rpw as i32)
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **MoE expert GEMV**（decode 形态；与 grouped GEMM 同语义同 bank 布局）。
+///
+/// 每个 dispatch 行做一次单 token GEMV —— decode 时每个 expert 通常只有
+/// 1~2 个 token，BM=64 的 grouped GEMM 会补零浪费 30~60×。
+pub fn moe_expert_gemv(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if let Some(e) = bank_check(xe, off, w, scale, n, rows, cols, experts, "moe_expert_gemv") {
+        return bad(e);
+    }
+    let qsplit = owl_kernels::driver::elems::gemv_f8w_qsplit(cols);
+    TensorOps::call(SemanticKernel::MoeExpertGemvF8wF16)
+        .arg(xe)
+        .arg(off)
+        .arg(w)
+        .arg(scale)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32((cols / F8_SCALE_BLOCK) as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(qsplit as i32)
+        .aux(&[n, rows, cols])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+// ============================================================================
+// **W4A8 档**（2026-12-06；AWQ-INT4 × per-token int8 激活）
+//
+// 与 W4A16 **同一 bank 布局**（`w` nibble / `s` bf16 / `zp` int4-packed 全部不动）
+// ⇒ 装载面零改动；差别只有两件：
+//   ① 激活先过 `moe_quant_i8_row`（per-token absmax/127，无全局因子）；
+//   ② GEMM 走 int8 张量核，**每个 k32 组**做一次 `f32 += s[n,g]·Σ(q-zp)a`
+//      （组缩放沿 k 变化，不能像 W8A8 那样收尾一次乘）。
+//
+// 为什么只在 prefill 选它：decode 的 M=1 是**权重带宽**形态（4bit 已经最小），
+// int8 激活不省流量，反而多一发量化核 ⇒ 收益为负。
+// ============================================================================
+
+/// MoE 激活 per-token int8 量化：`q[t,k]` + `scales[t]`。
+///
+/// 语义与 dense W4A8 的 `quant_int8_row` 逐点一致（absmax/127、RNE + 饱和），
+/// 只是没有 `mul` 全局因子（专家侧无 marlin 归一分母）。
+pub fn moe_quant_i8_row(x: &TensorOps, n: usize, cols: usize) -> (TensorOps, TensorOps) {
+    let bad = |detail: String| {
+        (
+            TensorOps::poisoned(Dtype::I8, vec![n, cols], detail.clone()),
+            TensorOps::poisoned(Dtype::F32, vec![n], detail),
+        )
+    };
+    if x.dtype != Dtype::F16 || x.shape() != [n, cols] {
+        return bad(format!(
+            "moe_quant_i8_row: x 必须是 F16 [{n}, {cols}]，得到 {:?} {:?}",
+            x.dtype,
+            x.shape()
+        ));
+    }
+    if !cols.is_multiple_of(32) || n == 0 {
+        return bad(format!("moe_quant_i8_row: cols%32 / n>0 必须成立（{cols}/{n}）"));
+    }
+    let scales = TensorOps::uninit(Dtype::F32, vec![n]);
+    let q = TensorOps::call(SemanticKernel::MoeQuantI8RowF16)
+        .arg(x)
+        .arg_i32(n as i32)
+        .arg_i32(cols as i32)
+        .arg(&scales)
+        .aux(&[n])
+        .with_shape(Dtype::I8, vec![n, cols]);
+    (q, scales)
+}
+
+/// **MoE grouped expert W4A8 GEMM**（`off` 前缀和分组；plain 档）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a8(
+    a: &TensorOps,
+    a_s: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    src_row: &TensorOps, // gsrc 档：A 行来源（否则忽略）
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    gemm_w4a8_impl(
+        None,
+        false,
+        a,
+        a_s,
+        off,
+        w,
+        scale,
+        zp,
+        &no_row_map(),
+        src_row,
+        gsrc,
+        n,
+        rows,
+        cols,
+        experts,
+    )
+}
+
+/// **两波 W4A8 GEMM**（`bounds` + `slot_map`；可写入既有块 `dst`）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemm_w4a8_map(
+    dst: Option<&TensorOps>,
+    a: &TensorOps,
+    a_s: &TensorOps,
+    bounds: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    slot_map: &TensorOps,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    scatter: bool,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    slots: usize,
+) -> TensorOps {
+    gemm_w4a8_map_impl(
+        dst, scatter, a, a_s, bounds, w, scale, zp, slot_map, row_map, src_row, gsrc, n, rows,
+        cols, slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_w4a8(
+    a: &TensorOps,
+    a_s: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    gsrc: bool,
+    tag: &str,
+) -> Option<String> {
+    // **gsrc 档**（A 行由 `src_row` 给出）：A 是**源形态**（如 [T, H]），
+    // 行数可以 < n（= T·K），核按 `src_row[m]` 取行与缩放；非 gsrc 档
+    // A 就是 dispatch 序的 [n, cols]。2026-12-07 单卡分页档实测触发。
+    let a_rows = if gsrc { a.shape().first().copied().unwrap_or(0) } else { n };
+    if a.dtype != Dtype::I8 || a.shape().last().copied() != Some(cols) || a.shape().len() != 2 {
+        return Some(format!(
+            "{tag}: 激活必须是 I8 [{{>0}}, {cols}]（gsrc={gsrc}，n={n}），得到 {:?} {:?}",
+            a.dtype,
+            a.shape()
+        ));
+    }
+    if !gsrc && a.shape() != [n, cols] {
+        return Some(format!(
+            "{tag}: 非 gsrc 档激活必须是 I8 [{n}, {cols}]，得到 {:?} {:?}",
+            a.dtype,
+            a.shape()
+        ));
+    }
+    if a_s.dtype != Dtype::F32 || a_s.shape().len() != 1 || a_s.shape()[0] < a_rows {
+        return Some(format!(
+            "{tag}: a_s 必须是 F32 [>= {n}]，得到 {:?} {:?}",
+            a_s.dtype,
+            a_s.shape()
+        ));
+    }
+    if w.dtype != Dtype::U8 || scale.dtype != Dtype::BF16 || zp.dtype != Dtype::U32 {
+        return Some(format!(
+            "{tag}: bank 必须 U8/BF16/U32，得到 {:?}/{:?}/{:?}",
+            w.dtype,
+            scale.dtype,
+            zp.dtype
+        ));
+    }
+    if !cols.is_multiple_of(64) || !rows.is_multiple_of(8) {
+        return Some(format!("{tag}: cols%64 / rows%8 必须成立（{cols}/{rows}）"));
+    }
+    let groups = cols / 32;
+    let (want_s, want_z) = ([rows, groups], [rows.div_ceil(8), groups]);
+    if scale.shape().last().copied() != Some(groups)
+        || zp.shape().last().copied() != Some(groups)
+        || scale.shape().len() != 2
+        || zp.shape().len() != 2
+    {
+        return Some(format!(
+            "{tag}: scale/zp 末维必须是 groups={groups}，得到 {:?} {:?}",
+            scale.shape(),
+            zp.shape()
+        ));
+    }
+    let _ = (want_s, want_z);
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_w4a8_impl(
+    dst: Option<&TensorOps>,
+    scatter: bool,
+    a: &TensorOps,
+    a_s: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let groups = cols / 32;
+    if let Some(e) = check_w4a8(a, a_s, w, scale, zp, n, rows, cols, gsrc, "moe_expert_gemm_w4a8") {
+        return TensorOps::poisoned(Dtype::F16, vec![n, rows], e);
+    }
+    if off.dtype != Dtype::F32 || off.shape().len() != 1 || off.shape()[0] < experts + 1 {
+        return TensorOps::poisoned(
+            Dtype::F16,
+            vec![n, rows],
+            format!(
+                "moe_expert_gemm_w4a8: off 必须是 F32 [>= E+1]，得到 {:?} {:?}",
+                off.dtype,
+                off.shape()
+            ),
+        );
+    }
+    // v2 几何（2026-12-09）：BN=32/BK=256 ⇒ 权重每行 128 B 整 cache line +
+    // 每读一遍覆盖 32 行。与 v1 **逐位同**（组内 int32 精确、组升序 f32 收尾）。
+    // 形状门：cols % 256 == 0（k 无尾块）。
+    let kern = if cols % 256 == 0 && groups % 8 == 0 {
+        SemanticKernel::MoeExpertGemmW4A8V2F16
+    } else {
+        SemanticKernel::MoeExpertGemmW4A8F16
+    };
+    let node = match dst {
+        Some(d) => TensorOps::call_dst(d, kern),
+        None => TensorOps::call(kern),
+    };
+    node.arg(a)
+        .arg(a_s)
+        .arg(off)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg(row_map)
+        .arg(src_row)
+        .arg_i32(i32::from(scatter))
+        .arg_i32(i32::from(gsrc))
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_w4a8_map_impl(
+    dst: Option<&TensorOps>,
+    scatter: bool,
+    a: &TensorOps,
+    a_s: &TensorOps,
+    bounds: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    slot_map: &TensorOps,
+    row_map: &TensorOps,
+    src_row: &TensorOps,
+    gsrc: bool,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    slots: usize,
+) -> TensorOps {
+    let groups = cols / 32;
+    if let Some(e) = check_w4a8(
+        a, a_s, w, scale, zp, n, rows, cols, gsrc, "moe_expert_gemm_w4a8_map",
+    ) {
+        return TensorOps::poisoned(Dtype::F16, vec![n, rows], e);
+    }
+    if bounds.dtype != Dtype::F32 || slot_map.dtype != Dtype::U32 {
+        return TensorOps::poisoned(
+            Dtype::F16,
+            vec![n, rows],
+            "moe_expert_gemm_w4a8_map: bounds 必须 F32 / slot_map 必须 U32".to_string(),
+        );
+    }
+    let node = match dst {
+        Some(d) => TensorOps::call_dst(d, SemanticKernel::MoeExpertGemmW4A8MapF16),
+        None => TensorOps::call(SemanticKernel::MoeExpertGemmW4A8MapF16),
+    };
+    node.arg(a)
+        .arg(a_s)
+        .arg(bounds)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg(slot_map)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(slots as i32)
+        .arg(row_map)
+        .arg(src_row)
+        .arg_i32(i32::from(scatter))
+        .arg_i32(i32::from(gsrc))
+        .aux(&[slots, rows])
+        .with_shape(Dtype::F16, vec![n, rows])
+}

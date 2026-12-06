@@ -292,7 +292,9 @@ impl AwqSource {
         // 刀2 虚拟合并:in_proj_qkvz = row-stack(in_proj_qkv, in_proj_z)。
         // **源域合并后一次构建**(marlin s/z 是全 flat 64-chunk 置换,
         // 构建产物域内拼接错序;源域 packed/scales/zp 均行主序,concat
-        // 合法)。要求两子均 Ct 形态(cyankiwi 满足;F16 兜底混态不支持)。
+        // 合法)。两半各自独立成型(行主序事实先取出),再按行堆叠 ——
+        // 与“整个 [n1+n2, k] 矩阵一次量化”**逐位相同**(RTN 的 scale 只依赖本行)。
+        // 形态:两子各自 Ct / F16 均支持(同一 k;F16 臂 = 现场 RTN g32-sym)。
         if let Some((b1, b2)) = split_merged(base) {
             let suffix = &key[base.len()..];
             let Some((n1, k1, f1)) = self.linear_form(&b1) else {
@@ -301,18 +303,14 @@ impl AwqSource {
             let Some((n2, k2, f2)) = self.linear_form(&b2) else {
                 return Ok(None);
             };
-            let (
-                QuantForm::Ct {
-                    se: se1, ze: ze1, ..
-                },
-                QuantForm::Ct {
-                    se: se2, ze: ze2, ..
-                },
-            ) = (&f1, &f2)
-            else {
-                return Ok(None);
-            };
             if k1 != k2 {
+                return Ok(None);
+            }
+            // 本节只管这三个数据后缀（+ g32 两伴随后缀;其余 = 层声明错)
+            if !matches!(
+                suffix,
+                ".scales" | ".zeros" | ".qweight" | ".packed_raw" | ".w4_g32_scale" | ".w4_g32_zp"
+            ) {
                 return Ok(None);
             }
             {
@@ -333,45 +331,49 @@ impl AwqSource {
             let out = n1 + n2;
             let k = k1;
             let groups = k / 32;
-            // 源域行堆叠:scales/zp 展开 concat([out, groups] 行主序)
-            // **scales 不拼中转**:两段 bf16 视图 + 形状索引表单遍融合直出字节
-            let sb1 = &self.maps[se1.map_ix][se1.start..se1.start + se1.nbytes];
-            let sb2 = &self.maps[se2.map_ix][se2.start..se2.start + se2.nbytes];
-            let zb1 = &self.maps[ze1.map_ix][ze1.start..ze1.start + ze1.nbytes];
-            let zb2 = &self.maps[ze2.map_ix][ze2.start..ze2.start + ze2.nbytes];
-            let mut zp_u8 = unpack_zp_ct(&i32s_par(zb1), n1, groups);
-            zp_u8.extend(unpack_zp_ct(&i32s_par(zb2), n2, groups));
-            self.maps[ze1.map_ix].dontneed(ze1.start, ze1.nbytes);
-            self.maps[ze2.map_ix].dontneed(ze2.start, ze2.nbytes);
+            // 源域行堆叠：两半各自成型（[rows, groups] 行主序 f16 scales + u8 zp），
+            // 再按行 concat —— RTN 的 scale/zp 只依赖本行 ⇒ 与整体量化逐位同。
+            let Some((sc1, zp1)) = self.rows_scale_zp(n1, k, &f1)? else {
+                return Ok(None);
+            };
+            let Some((sc2, zp2)) = self.rows_scale_zp(n2, k, &f2)? else {
+                return Ok(None);
+            };
+            let mut sc = sc1;
+            sc.extend_from_slice(&sc2);
+            let mut zp_u8 = zp1;
+            zp_u8.extend_from_slice(&zp2);
             let bytes: Vec<u8> = match suffix {
+                // g32 bank 的两件（行主序、无 marlin 置换；自研核口径）
+                ".w4_g32_scale" => sc,
+                ".w4_g32_zp" => i32s_le_bytes(&pack_zp_g32(&zp_u8, out, groups)),
+                // marlin 两件（全 flat 置换在**合并后**一次算 ⇒ 域内拼接不错序）
                 ".scales" => {
-                    let b = self.pack_scales_bytes(
-                        &[sb1, sb2],
+                    let mut dst = vec![0u8; out * groups * 2];
+                    pack_scales_into(
+                        &[&sc[..]],
                         out,
-                        k,
-                        se1.dtype == safetensors::Dtype::F16,
+                        groups,
+                        &self.scales_index(out, k),
+                        true,
+                        &mut dst,
                     );
-                    self.maps[se1.map_ix].dontneed(se1.start, se1.nbytes);
-                    self.maps[se2.map_ix].dontneed(se2.start, se2.nbytes);
-                    b
+                    dst
                 }
                 ".zeros" => i32s_le_bytes(&pack_marlin_z(&zp_u8, out, groups)),
-                ".qweight" | ".packed_raw" => {
-                    // packed 源域 [n, k/8] i32 行主序,flat concat 合法
-                    let (pe1, pe2) = match (&f1, &f2) {
-                        (QuantForm::Ct { pe: p1, .. }, QuantForm::Ct { pe: p2, .. }) => (p1, p2),
-                        _ => return Ok(None),
+                _ => {
+                    // .qweight / .packed_raw：packed 源域 [n, k/8] i32 行主序，flat concat 合法
+                    let Some(mut packed) = self.packed_words(n1, k, &f1)? else {
+                        return Ok(None);
                     };
-                    let pb1 = &self.maps[pe1.map_ix][pe1.start..pe1.start + pe1.nbytes];
-                    let pb2 = &self.maps[pe2.map_ix][pe2.start..pe2.start + pe2.nbytes];
-                    let mut packed = i32s_par(pb1);
-                    packed.extend(i32s_par(pb2));
-                    self.maps[pe1.map_ix].dontneed(pe1.start, pe1.nbytes);
-                    self.maps[pe2.map_ix].dontneed(pe2.start, pe2.nbytes);
+                    let Some(packed2) = self.packed_words(n2, k, &f2)? else {
+                        return Ok(None);
+                    };
+                    packed.extend(packed2);
                     if suffix == ".packed_raw" {
                         i32s_le_bytes(&packed)
                     } else {
-                        // host 路径:融合索引 gather(与 build_linear Ct 臂同管)
+                        // host 路径：融合索引 gather（与 build_linear Ct 臂同管）
                         let words = out * k / 8;
                         let idx = self
                             .idx_guard()
@@ -383,7 +385,42 @@ impl AwqSource {
                         i32s_le_bytes(&b_buf)
                     }
                 }
-                _ => return Ok(None),
+            };
+            let mut cache = self.cache_guard();
+            cache
+                .0
+                .insert(key.to_string(), Arc::from(bytes.into_boxed_slice()));
+            return Ok(cache.0.get(key).cloned());
+        }
+        // **g32 bank 的两个伴随键**（2026-12-08）：只为“装载期留了 g32 bank”的
+        // dense 小矩阵产出（白名单 = `Linear::g32_bank` 的构造判据）。
+        // 按需构建 —— 其余层（含全部大矩阵）零多一份显存、零额外 CPU 重排。
+        if key.ends_with(".w4_g32_scale") || key.ends_with(".w4_g32_zp") {
+            let Some((out, k, form)) = self.linear_form(base) else {
+                return Ok(None);
+            };
+            {
+                let cache = self.cache_guard();
+                if let Some(b) = cache.0.get(key) {
+                    return Ok(Some(b.clone()));
+                }
+            }
+            let shard = base.bytes().map(|b| b as usize).sum::<usize>() % self.build_locks.len();
+            let _g = self.build_guard(shard);
+            {
+                let cache = self.cache_guard();
+                if let Some(b) = cache.0.get(key) {
+                    return Ok(Some(b.clone()));
+                }
+            }
+            let groups = k / 32;
+            let Some((sc, zp_u8)) = self.rows_scale_zp(out, k, &form)? else {
+                return Ok(None);
+            };
+            let bytes: Vec<u8> = if key.ends_with(".w4_g32_scale") {
+                sc
+            } else {
+                i32s_le_bytes(&pack_zp_g32(&zp_u8, out, groups))
             };
             let mut cache = self.cache_guard();
             cache
@@ -402,6 +439,73 @@ impl AwqSource {
         }
         self.build_linear(base, out, k, form)?;
         Ok(self.cache_guard().0.get(key).cloned())
+    }
+
+    /// **单个线性的源域事实**（行主序）：`([out, groups] f16 scales, [out,
+    /// groups] u8 zp)`。
+    ///
+    /// 两个形态同一接口：Ct = 直接读检查点（bf16/f16 scale + ct i32 zp）；
+    /// F16 = 现场 RTN g32-**sym**（zp ≡ 8，与 `build_linear` 的 F16 臂同式）。
+    /// 合并（gate_up / qkvz）与 g32 伴随键都走这里 ⇒ 一份口径。
+    fn rows_scale_zp(
+        &self,
+        out: usize,
+        k: usize,
+        form: &QuantForm<'_>,
+    ) -> Taken<(Vec<u8>, Vec<u8>)> {
+        let groups = k / 32;
+        match form {
+            QuantForm::Ct { se, ze, .. } => {
+                let sb = &self.maps[se.map_ix][se.start..se.start + se.nbytes];
+                let zb = &self.maps[ze.map_ix][ze.start..ze.start + ze.nbytes];
+                let sc = pack_scales_rows_f16(&[sb], out, groups, se.dtype == safetensors::Dtype::F16);
+                let zp = unpack_zp_ct(&i32s_par(zb), out, groups);
+                self.maps[se.map_ix].dontneed(se.start, se.nbytes);
+                self.maps[ze.map_ix].dontneed(ze.start, ze.nbytes);
+                Ok(Some((sc, zp)))
+            }
+            QuantForm::F16 { we } => {
+                let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
+                let Some(w_f32) = weight_bytes_to_f32(wb, we.dtype)? else {
+                    return Ok(None);
+                };
+                self.maps[we.map_ix].dontneed(we.start, we.nbytes);
+                let scales = rtn_g32_sym_scales(&w_f32, out, k);
+                let sc = u16s_le_bytes(
+                    &scales
+                        .iter()
+                        .map(|v| half::f16::from_f32(*v).to_bits())
+                        .collect::<Vec<u16>>(),
+                );
+                Ok(Some((sc, vec![8u8; out * groups])))
+            }
+        }
+    }
+
+    /// **单个线性的 ct packed 词**（`[out, k/8] i32` 行主序，逐词 = 同行 8 个 k）。
+    /// Ct = 检查点原样；F16 = 现场 RTN g32-sym 后再打包到 ct 词序。
+    fn packed_words(&self, out: usize, k: usize, form: &QuantForm<'_>) -> Taken<Vec<i32>> {
+        match form {
+            QuantForm::Ct { pe, .. } => {
+                let pb = &self.maps[pe.map_ix][pe.start..pe.start + pe.nbytes];
+                let packed = i32s_par(pb);
+                self.maps[pe.map_ix].dontneed(pe.start, pe.nbytes);
+                Ok(Some(packed))
+            }
+            QuantForm::F16 { we } => {
+                let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
+                let Some(w_f32) = weight_bytes_to_f32(wb, we.dtype)? else {
+                    return Ok(None);
+                };
+                self.maps[we.map_ix].dontneed(we.start, we.nbytes);
+                let nib = rtn_g32_sym_packed(&w_f32, out, k);
+                let mut packed = vec![0i32; out * (k / 8)];
+                for (idx, &n) in nib.iter().enumerate() {
+                    packed[idx / 8] |= (n as i32) << (4 * (idx % 8));
+                }
+                Ok(Some(packed))
+            }
+        }
     }
 
     /// 真构建(串行;内部 rayon 饱和)。F16 形态 = checkpoint ignore 层
@@ -968,6 +1072,74 @@ pub(crate) fn pack_scales_bf16_into(
 /// **scales 源 dtype 分派**：BF16 与 F16 都按 2B 源读；旧实现只认 BF16，
 /// 遇到 F16 scale（cyankiwi Hemingway 档）会把 F16 位型当 BF16 展宽 ⇒
 /// 全模型 scales 错值，logits 退化成换行。`src_f16` 是唯一分派位。
+/// **行主序 scales（`[out, groups]` f16）**：与 `pack_scales_into` 同源读法，
+/// 但**不做 marlin 置换/转置**（身份索引）—— 自研 W4A16 核（`g32 bank`）的口径。
+///
+/// 两个消费者：① dense g32 bank 的 `{base}.w4_g32_scale`；
+/// ② 合并键（`gate_up_proj` / `qkvz`）的行堆叠中间态（再交给
+/// `pack_scales_into` 做一次全局置换 —— marlin 的 perm 是全 flat 64-chunk，
+/// 必须先拼再置换）。
+pub(crate) fn pack_scales_rows_f16(
+    parts: &[&[u8]],
+    out: usize,
+    groups: usize,
+    src_f16: bool,
+) -> Vec<u8> {
+    use rayon::prelude::*;
+    let n = out * groups;
+    let (a, b, cut) = split_scale_parts(parts, n);
+    let mut dst = vec![0u8; n * 2];
+    dst.par_chunks_mut(2).enumerate().for_each(|(i, d2)| {
+        let (src, o) = if i < cut { (a, i) } else { (b, i - cut) };
+        let bits = u16::from_le_bytes([src[o * 2], src[o * 2 + 1]]);
+        let f = if src_f16 {
+            half::f16::from_bits(bits).to_f32()
+        } else {
+            f32::from_bits((bits as u32) << 16)
+        };
+        d2.copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
+    });
+    dst
+}
+
+/// **ct-native 零点打包**（`[out/8, groups]` i32；nibble `o&7` = 行 `o`，LSB = 同块首行）。
+///
+/// 与检查点 `weight_zero_point` **同构**（专家 bank 已验证读法：
+/// `ze[(row>>3)*groups + g] >> (4*(row&7))`），也是自研 W4A16 核的 zp 口径。
+/// 与 `pack_marlin_z` 的区别 = 无转置、无 scale_perm、无 n-interleave。
+pub(crate) fn pack_zp_g32(zp: &[u8], out: usize, groups: usize) -> Vec<i32> {
+    assert_eq!(zp.len(), out * groups, "zp 长度 = out·groups");
+    assert!(out.is_multiple_of(8), "zp 按 8 行打包：out % 8 != 0");
+    let mut w = vec![0i32; (out / 8) * groups];
+    for o in 0..out {
+        for g in 0..groups {
+            let v = (zp[o * groups + g] & 0xF) as i32;
+            w[(o / 8) * groups + g] |= v << (4 * (o % 8));
+        }
+    }
+    w
+}
+
+/// 裸权重字节 → f32（RTN 输入；未支持 dtype = **响亮拒**，不静默当“缺键”）
+fn weight_bytes_to_f32(wb: &[u8], dt: safetensors::Dtype) -> Taken<Vec<f32>> {
+    Ok(Some(match dt {
+        safetensors::Dtype::BF16 => bf16_par(wb),
+        safetensors::Dtype::F16 => wb
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        safetensors::Dtype::F32 => wb
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        other => {
+            return Err(ModelError::Msg(format!(
+                "awq: 裸权重 dtype {other:?} 不支持（RTN 臂只吃 bf16/f16/f32）"
+            )))
+        }
+    }))
+}
+
 pub(crate) fn pack_scales_into(
     parts: &[&[u8]],
     out: usize,

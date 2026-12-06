@@ -30,7 +30,7 @@ request_dump_dir = "/tmp/owl_dump"
 [parallel]
 mode = "tensor"
 device = ["3080", "3080"]
-tp_ar = "ar2"
+tp_ar = "barrier-pull"
 tp_ar_f8 = true
 tp_comm = "p2p"
 tp_vocab_split = true

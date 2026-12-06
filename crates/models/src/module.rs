@@ -162,6 +162,21 @@ pub struct ForwardCtx<'a> {
     pub pos: Option<&'a TensorOps>,
     /// decode KV 直排引用(attention 用;GDN state 同款随域扩)
     pub kv: Option<&'a KvBuffers>,
+    /// **PLE 运行时输入**（Qwen4 n-gram 侧通道；`None` = 本步不注入）。
+    ///
+    /// 引擎每步填（emb = host 表查表产物；state = StatePool 的 conv 状态块；
+    /// slots = 与 GDN 同源的序列槽号）。**借用**：run 的所有权在 runner，
+    /// ctx 只透传（与 `kvs`/`gdns` 同律）。
+    pub ple: Option<&'a crate::layers::qwen4_ple::PleRun>,
+    /// **QSA 每层持久 cache**（与 `kvs` 同序：full(QSA) 层出现序；
+    /// `None` = 本模型无 QSA）。engine 从 `StatePool` 的 `QsaBank` 取叶子。
+    pub qsa_kvs: Option<&'a [crate::layers::qwen4_qsa::QsaLayerCache]>,
+    /// **QSA 每 chunk/步 metadata**（`build_metadata` 的产物，设备小表）。
+    /// `None` = 无 QSA 步表（QSA 层遇到即毒化）。
+    pub qsa_tables: Option<&'a crate::layers::qwen4_qsa::QsaStepTables<'a>>,
+    /// **本层 QSA cache**（`Qwen4Model::layer_ctx` 从 `qsa_kvs` 按 full 层序
+    /// 派生；与 `kv` 同层）。`None` = 本层不是 QSA 或 engine 未注入。
+    pub qsa_cache: Option<&'a crate::layers::qwen4_qsa::QsaLayerCache>,
     /// 位置编码层(全局一份;表经 eval_load 已是设备块。
     /// 注:类型住在 layers,此处反向引用 —— ctx 是 runner 词汇,
     /// runner 持全局 rope,与旧世界 rotary_emb 注入同一形态)
@@ -271,6 +286,9 @@ pub struct ForwardCtx<'a> {
     /// ⇒ 真实逐块注意力质量 ⇒ `coverage_curve`。设计见
     /// `docs/arch/kvmem-选择层-设计与施工.md` §8.7/§8.8。
     pub q_sink: Option<&'a std::cell::RefCell<Vec<Option<TensorOps>>>>,
+    /// **Paged Experts 的本层视图**（host store + K 槽 + 驻留状态）。
+    /// `None` = 非 paged 档 / 非 MoE 层（模型循环按层注入）。
+    pub paged: Option<&'a crate::layers::moe::paged::PagedExpertLayer>,
 }
 
 impl<'a> ForwardCtx<'a> {
@@ -298,6 +316,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host: None,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -309,6 +331,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -336,6 +359,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host: None,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -347,6 +374,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -374,6 +402,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host: None,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -385,6 +417,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -416,6 +449,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host: None,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -427,6 +464,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -461,6 +499,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host: None,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -472,6 +514,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -506,6 +549,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host: None,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -517,6 +564,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -559,6 +607,10 @@ impl<'a> ForwardCtx<'a> {
             env: crate::env::EnvProvider::default(),
             gdn_slot_host,
             gdn_tables: None,
+            ple: None,
+            qsa_kvs: None,
+            qsa_tables: None,
+            qsa_cache: None,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -570,6 +622,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
+            paged: None,
         }
     }
 
@@ -780,6 +833,40 @@ pub type Taken<T> = Result<Option<T>, ModelError>;
 /// 数据经变换/上传后随宿主消亡,源驻留随装载单调下降,主机上永远
 /// 只有"在途"的一份;同键多 Want(tied 双槽)由装载域按键分组,
 /// 一次 take 供全组)。
+/// **批量原始字节拷贝的一段**（元素口径；同一段内所有行同宽）。
+///
+/// `rows = 1` + `src_stride = row_len` 表示连续区间；`rows > 1` 表示
+/// 带源行 stride 的二维窗口（Qwen4 TP down bank 的列窗口就是这种形态）。
+/// 目标总是**紧凑行主序**：第 r 行落到 `dst_offset + r·row_len`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeCopy<'a> {
+    pub key: &'a str,
+    /// 源首元素偏移（元素，不是字节）
+    pub src_offset: usize,
+    /// 目标首元素偏移（元素，不是字节）
+    pub dst_offset: usize,
+    pub rows: usize,
+    pub row_len: usize,
+    /// 源行距（元素）；连续段取 `row_len`
+    pub src_stride: usize,
+    /// 源天然 dtype；调用方保证同一段同 dtype
+    pub dtype: Dtype,
+}
+
+/// **预取窗口**（元素口径；只描述“把哪段源页排进页缓存”）。
+///
+/// 与 `NativeCopy` 同形，但没有目标地址：TP 下每个 rank 只预取本地
+/// expert 窗口，不再让 rank0 按全量 expert 读一遍。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefetchRange<'a> {
+    pub key: &'a str,
+    pub src_offset: usize,
+    pub rows: usize,
+    pub row_len: usize,
+    /// 源行距（元素）；连续段取 `row_len`
+    pub src_stride: usize,
+}
+
 pub trait WeightSource {
     /// **源是否自己承担分片**(默认 `false` = 由 `formats::shard` 的 span
     /// 包装器翻译"目标区间 → 源区间")。
@@ -793,10 +880,39 @@ pub trait WeightSource {
         false
     }
 
+    /// **源字节借用视图**（2026-12-08）：把"源 mmap 内的只读切片"直接交给调用方，
+    /// 让 H2D 走**拷贝引擎**（DMA）而不经过 CPU memcpy。`Ok(None)` = 本键无法借用
+    /// （派生/转换产物），调用方回退到 [`Self::copy_native_into`]。
+    fn raw_slice(&self, _key: &str) -> Taken<&[u8]> {
+        Ok(None)
+    }
+
+    /// 同上，但**按 expert 取 bank 键的一段**（bank 源把 256 个 expert 拼成一个键时，
+    /// 单 expert 的切片仍可借用 ⇒ H2D 直发、CPU 零拷贝）。
+    fn raw_slice_at(&self, key: &str, _expert: usize) -> Taken<&[u8]> {
+        self.raw_slice(key)
+    }
+
     /// **装载前预取**(可选;默认 no-op)。`keys` = 本档将消费的键,顺序
     /// 与装载循环一致。mmap 源可在后台把底层区间读入页缓存,让冷盘 I/O
     /// 与 CPU 物化重叠;实现必须廉价、只读、无副作用(不得 resolve/物化)。
     fn prefetch(&self, _keys: &[&str]) {}
+
+    /// **按本地窗口预取**（默认回退到整键 `prefetch`）。
+    ///
+    /// Qwen4 TP bank 的 down 是列窗口，整键预取会把对端 rank 的列也读一遍；
+    /// mmap 源覆写本口后只对 `(key, src_offset, rows, stride)` 的源页发提示。
+    fn prefetch_many(&self, ranges: &[PrefetchRange<'_>]) {
+        for r in ranges {
+            self.prefetch(&[r.key]);
+        }
+    }
+
+    /// **所有 rank 都可预取本地窗口**（默认 false = 只有 rank0 预取全量源）。
+    /// 源若能按 `(slice_id, shard)` 精确给 range，返回 true。
+    fn prefetch_per_rank(&self) -> bool {
+        false
+    }
 
     /// 等 [`Self::prefetch`] 的后台 I/O 收口(默认 no-op)。
     fn prefetch_finish(&self) {}
@@ -814,6 +930,14 @@ pub trait WeightSource {
 
     /// 键的元素数(错误归因用:缺键 vs 长度不符;默认 `Ok(None)` = 未知)
     fn elem_len(&self, _key: &str) -> Taken<usize> {
+        Ok(None)
+    }
+
+    /// **源张量形状**（只读；`Ok(None)` = 源不提供形状）。
+    ///
+    /// 2026-12-06：Qwen4 稠密 I8W 派生键需要知道基权重 `[rows, cols]`
+    /// 才能按行量化；源侧元数据已有形状，不该在派生层猜。
+    fn elem_shape(&self, _key: &str) -> Taken<Vec<usize>> {
         Ok(None)
     }
 
@@ -840,6 +964,56 @@ pub trait WeightSource {
         _dst: &mut [u8],
     ) -> Taken<()> {
         Ok(None)
+    }
+
+    /// **批量原始字节拷贝**（Qwen4 bank 装载：一次锁/一次源页回收服务
+    /// 256 个 expert 子键，避免逐行 `copy_native_into` 的 trait/madvise 税）。
+    ///
+    /// 默认实现逐段调用 [`Self::copy_native_into`]（保持所有源可用）；
+    /// mmap 源覆写为“索引锁只取一次”，批量口不逐 expert 释放页缓存
+    /// （TP 两 rank 读同一份检查点时可直接复用）。
+    ///
+    /// `Ok(None)` = 任一段不支持（调用方回退到自己的逐段路径）。
+    fn copy_native_many(&self, copies: &[NativeCopy<'_>], dst: &mut [u8]) -> Taken<()> {
+        for c in copies {
+            let esz = c.dtype.size_bytes();
+            let (Some(row_bytes), Some(dst_elems)) =
+                (c.row_len.checked_mul(esz), c.rows.checked_mul(c.row_len))
+            else {
+                return Ok(None);
+            };
+            let Some(end_elems) = c.dst_offset.checked_add(dst_elems) else {
+                return Ok(None);
+            };
+            if end_elems.checked_mul(esz).is_none_or(|n| n > dst.len()) {
+                return Ok(None);
+            }
+            for r in 0..c.rows {
+                let Some(src) = r
+                    .checked_mul(c.src_stride)
+                    .and_then(|n| n.checked_add(c.src_offset))
+                else {
+                    return Ok(None);
+                };
+                let Some(dst_elem) = r
+                    .checked_mul(c.row_len)
+                    .and_then(|n| n.checked_add(c.dst_offset))
+                else {
+                    return Ok(None);
+                };
+                let Some(dst_off) = dst_elem.checked_mul(esz) else {
+                    return Ok(None);
+                };
+                let dst_row = &mut dst[dst_off..dst_off + row_bytes];
+                if self
+                    .copy_native_into(c.key, src, c.row_len, dst_row)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(()))
     }
 
     /// 分块转换**直写**目标缓冲(2026-09-26 二拷贝预算:转换这 1 次
@@ -898,6 +1072,9 @@ impl<S: WeightSource + ?Sized> WeightSource for std::sync::Arc<S> {
     fn elem_len(&self, key: &str) -> Taken<usize> {
         (**self).elem_len(key)
     }
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        (**self).elem_shape(key)
+    }
     fn convert_chunk_into_bytes(
         &self,
         key: &str,
@@ -907,6 +1084,27 @@ impl<S: WeightSource + ?Sized> WeightSource for std::sync::Arc<S> {
         dtype: Dtype,
     ) -> Taken<()> {
         (**self).convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
+    }
+    fn native_dtype(&self, key: &str) -> Taken<Dtype> {
+        (**self).native_dtype(key)
+    }
+    fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        (**self).raw_slice(key)
+    }
+    fn raw_slice_at(&self, key: &str, expert: usize) -> Taken<&[u8]> {
+        (**self).raw_slice_at(key, expert)
+    }
+    fn copy_native_into(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        (**self).copy_native_into(key, offset_elems, len, dst)
+    }
+    fn copy_native_many(&self, copies: &[NativeCopy<'_>], dst: &mut [u8]) -> Taken<()> {
+        (**self).copy_native_many(copies, dst)
     }
 }
 

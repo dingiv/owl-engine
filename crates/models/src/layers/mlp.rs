@@ -223,6 +223,110 @@ mod tests {
     };
     use std::collections::HashMap;
 
+    /// **合并 gate|up 验收门（GPU + 真检查点）**：同一条真实 shared expert，
+    /// 两条路径对拍 ——
+    /// A：`new_merged`（一条 `[2I, H]` W4 bank ⇒ **单发** marlin + `silu_and_mul`）；
+    /// B：拆键（`gate_proj` + `up_proj` 两发 + `silu_and_mul`）。
+    ///
+    /// 判据 = **噪声/信号 RMS < 1e-3**。为什么不要求逐位：两臂的 n 不同
+    /// （1024 vs 2×512）⇒ marlin 的 `determine_exec_config` 会选**不同 tile /
+    /// k-slice 数** ⇒ 累加次序变，末位 f16 舍入会差 1 ULP（实测 max|Δ|
+    /// = 2.4e-4 ≈ 信号 0.5 的 1 个 f16 ULP）。布局/段界错是 ≥10⁻¹ 量级，
+    /// 阈值 1e-3 留了 6× 余量又不漏抓。
+    ///
+    /// 跑法：`OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_AWQ=<Qwen4-35B-A3B-AWQ-INT4> \
+    ///        cargo test -p owl-models --lib gpu_merged_gate_up_matches_split -- --nocapture`
+    #[tokio::test]
+    async fn gpu_merged_gate_up_matches_split() {
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let Some(dir) = std::env::var_os("OWL_QWEN4_AWQ") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_AWQ 未设（AWQ-INT4 目录）");
+            return;
+        };
+        let dir = dir.to_string_lossy().to_string();
+        let (hidden, inter) = (2048usize, 512usize);
+        let prefix = "model.language_model.layers.0.mlp.shared_expert.";
+        struct Prefixed<'a>(&'a Mlp, &'a str);
+        impl crate::module::Loadable for Prefixed<'_> {
+            fn layout(&self, ctx: &LoaderCtx) -> crate::module::LoaderOps {
+                let p = self.1.to_string();
+                self.0.layout(ctx).map_keys(move |k| format!("{p}{k}"))
+            }
+        }
+        let mlp_a = Mlp::new_merged(hidden, inter, QuantPlan::W4A16Awq);
+        let mlp_b = Mlp::new(hidden, inter, QuantPlan::W4A16Awq);
+        let ms = [1usize, 5, 8];
+        let mut got: Vec<Vec<Vec<f32>>> = vec![Vec::new(), Vec::new()];
+        for (pi, mlp) in [&mlp_a, &mlp_b].into_iter().enumerate() {
+            let comp = Prefixed(mlp, prefix);
+            let mut gpu = gpu_client().await;
+            let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+            let manifest = crate::formats::load::load_from_dir(
+                std::path::Path::new(&dir),
+                &mut gpu,
+                &comp,
+                opts,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("臂 {pi} 装载失败: {e}"));
+            let keys: Vec<String> = manifest.entries().iter().map(|e| e.key.clone()).collect();
+            eprintln!("[merged-ab] 臂{pi} 装载 {} 键", keys.len());
+            if pi == 0 {
+                assert!(
+                    keys.iter()
+                        .any(|k| k.contains("shared_expert.gate_up_proj")),
+                    "合并臂必须声明 gate_up_proj 虚拟键；实得 {keys:?}"
+                );
+            } else {
+                assert!(
+                    !keys.iter().any(|k| k.contains("gate_up_proj")),
+                    "拆键臂不得出现合并键；实得 {keys:?}"
+                );
+            }
+            for &m in &ms {
+                let xb: Vec<u8> = (0..m * hidden)
+                    .flat_map(|i| {
+                        let v = ((i as f32) * 0.011).sin() * 0.6;
+                        half::f16::from_f32(half::f16::from_f32(v).to_f32()).to_le_bytes()
+                    })
+                    .collect();
+                let x = TensorOps::from_host(Dtype::F16, vec![m, hidden], &xb);
+                let decl = mlp.forward(&x, &crate::module::ForwardCtx::minimal(m));
+                let out = crate::testkit::harvest_f16(&mut gpu, &decl).await;
+                got[pi].push(out);
+            }
+            gpu.close().await.expect("关机");
+        }
+        for (mi, &m) in ms.iter().enumerate() {
+            let (a, b) = (&got[0][mi], &got[1][mi]);
+            assert_eq!(a.len(), b.len());
+            let bad = a.iter().zip(b).filter(|(x, y)| x != y).count();
+            let n = a.len();
+            let rms = (a.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / n as f64).sqrt();
+            let maxd = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .fold(0.0f64, f64::max);
+            let d: f64 =
+                a.iter().zip(b).map(|(x, y)| ((x - y) as f64).abs()).sum::<f64>() / n as f64;
+            let noise = d / rms.max(1e-9);
+            let nan = a.iter().filter(|v| !v.is_finite()).count();
+            eprintln!(
+                "[merged-ab] shared expert m={m}: 不同 {bad}/{n} 元素 | 噪声/信号 RMS = {noise:.6} | max|Δ| = {maxd:.3e} | 信号 RMS = {rms:.4} | 非有限 {nan}"
+            );
+            assert_eq!(nan, 0, "合并臂输出含非有限值");
+            assert!(
+                noise < 1e-3,
+                "合并 gate|up 与拆键偏差过大（m={m}, {noise:.6}）—— 段界/拼接错量级 ≫ 10⁻¹"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn chain_matches_host_reference() {
         let (hidden, intermediate) = (4usize, 6usize);

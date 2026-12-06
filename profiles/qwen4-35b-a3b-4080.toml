@@ -1,0 +1,84 @@
+# ── Qwen4-35B-A3B **AWQ-INT4(g32)** / 单 4080 SUPER 32G / 全驻留 K=E / DFlash2 d7 ──
+#
+# routed experts = pack-quantized nibble（4bit）+ BF16 g32 scale + int4 zp；
+# 单 rank expert bank ≈ 17.8 GiB，4080 32G 可 **K = E = 256 全驻留**（不搬页）。
+# dense 主干由 quant 派生 W4A16；embed 原样；head rtn-int8-row（最低 q8）。
+#
+# 该档走 resident 分支：跳过 plan/copy/slot_ids，仍保留 host store 用于 boot seed。
+# 单卡 4080 端口 = 8138（硬件形状统一端口）。
+#
+# ⚠️ 该档与 owl 的 8138 档共用卡（AGENTS：ComfyUI/owl 互斥），起机前确认卡空闲。
+extends = ["full.toml"]
+
+[server]
+bind = "0.0.0.0:8138"
+template_path = "tokenizer-compat/chat_template.jinja"
+
+[parallel]
+mode = "single"
+# 型号名选卡（可移植；本机钉卡用 --site）
+device = ["4080"]
+
+[model]
+name = "qwen4-35b-a3b"
+path = "../../models/Qwen/Qwen4-35B-A3B-AWQ-INT4"
+format = "qwen4"
+quant = "w4a8"
+# W8A16 per-row int8 head：Qwen4BankSource 从 F16 基权重现派生 i8q/i8s。
+head_quant = "rtn-int8-row"
+# 稠密主干由 [model] quant 派生（qwen4 + w4a16/w4a8 ⇒ W4A16）；不再有
+# `dense_quant` 覆盖键。W4 额外解锁 HC 低秩 up 的 g32 bank、shared expert
+# gate|up 合并；改量化档后重跑质量门/文本门。
+embed_quant = "f16"
+# PLE 注入：Qwen4 的 20B n-gram 表（host，不占显存）。
+qwen4_ple = true
+
+[runtime]
+max_context_length = 8192
+max_generation_length = 128
+prefill_chunk = 2048
+max_concurrency = 1
+admission_on_full = "reject"
+ttft_on_expire = "ignore"
+
+[spec]
+# Qwen4-35B-A3B-Dflash2：5 层 BF16 草稿，taps [19,23,27,31,35]，mask 248077；
+# verify 需要图（[cuda] graph = true）。
+draft = "dflash2"
+depth = 7
+draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
+lookup = false
+
+[vision]
+enabled = false
+graph = true
+
+[cuda]
+graph = true
+
+[store]
+vram_budget = 0.98
+vram_activation_reserve = 1024
+prefix_cache = false
+ram_pool_size = 0
+disk_pool_size = 0
+
+[store.moe]
+# 32G：expert bank 全驻留（K = E）。
+enabled = true
+device_slots = 256
+host = "pinned"
+evict = "lru"
+profile = ""
+
+[store.ple]
+# PLE 表 mmap：pinned 19GiB 要 +19s；mmap 零拷贝（首次 gather 缺页）。
+table = "mmap"
+
+[store.kv]
+kv_dtype = "fp8"
+# DFlash2 草稿池必须 BF16（与检查点/执行域一致）
+draft_kv_dtype = "bf16"
+
+[store.gdn]
+snap_device_slots = 0

@@ -263,6 +263,81 @@ impl TensorOps {
         }
     }
 
+    /// ★ **发射路由切换节点**(2026-12-06 刀 B):求值时发一条
+    /// `DeviceClient::launch_route(sid)`,并把父块**原样透传**(节点值 = 父块别名)。
+    ///
+    /// 序语义 = 节点在 DAG 里的位置:把它放在"要换流的那段发射之前"即可
+    /// (典型用法:当 `copy` 的 `dep` 参数)。`sid`:0=H2D · 1=COMPUTE ·
+    /// 2=D2H · 3=COMPUTE_AUX(与后端 `state::STREAM_*` 同源)。
+    ///
+    /// ⚠️ 它**不建等待边**(切回 COMPUTE 是纯切换);"主链等支流"用 [`Self::join`]。
+    pub fn launch_route(&self, sid: u8) -> TensorOps {
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(self.clone()),
+                std::sync::Arc::new(self.clone()),
+            ],
+            depth: 0,
+            op: crate::ops::Op::Route { sid },
+            dtype: self.dtype,
+            shape: self.shape.clone(),
+            args: vec![],
+            err: None,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
+    /// ★ **换流节点（带顺序锚）**(2026-12-06 刀 B):先求值 `after`(建立发射顺序),
+    /// 再发 `DeviceClient::launch_route(sid)`,节点值 = **`self` 的别名**。
+    ///
+    /// 用途 = 「支流发完 → 切回 COMPUTE → 继续发射」这一段:切回本身**不建等待边**
+    /// (纯切换),但它的**命令位置**决定后续发射落在哪条流 —— 所以必须锚在
+    /// 支流那条命令之后。
+    pub fn route_after(&self, after: &TensorOps, sid: u8) -> TensorOps {
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(after.clone()),
+                std::sync::Arc::new(self.clone()),
+            ],
+            depth: 0,
+            op: crate::ops::Op::Route { sid },
+            dtype: self.dtype,
+            shape: self.shape.clone(),
+            args: vec![],
+            err: None,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
+    /// ★ **合流节点**(2026-12-06 刀 B):先求值 `after`(建立发射顺序),
+    /// 再发一条 `DeviceClient::launch_join()`(COMPUTE 等当前支流并复位路由),
+    /// 节点值 = **`value` 的别名**。
+    ///
+    /// 为什么两个父:`after` 只服务**顺序**(DAG 里必须有一条边把支链的尾部
+    /// 拴在 join 之前);`value` 才是值面透传(通常就是支链之外的同一块,
+    /// 比如 `xe`)。
+    pub fn join_after(&self, after: &TensorOps) -> TensorOps {
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(after.clone()),
+                std::sync::Arc::new(self.clone()),
+            ],
+            depth: 0,
+            op: crate::ops::Op::Join,
+            dtype: self.dtype,
+            shape: self.shape.clone(),
+            args: vec![],
+            err: None,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
     /// **写入既有块的语义调用**(dest = `dst`;返回节点值 = 同块别名)。
     ///
     /// 之后按普通 `Call` 的写法链式追加**输入**与标量(不含 dest —— 它已是
@@ -343,6 +418,103 @@ impl TensorOps {
             },
             dtype: Dtype::F32,
             shape: vec![],
+            args: vec![],
+            err: None,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
+    /// **CPU share 提交节点**（P2；图捕获档禁用）。
+    ///
+    /// parents = `[x16, weights, ids]`；输出 = `[2·T·K]` F32（masked
+    /// weights ‖ ids）。eval 在 host 上下载 x/route、pool.submit，并把
+    /// pending 结果挂在 `EvalCtx` 上等 [`Self::cpu_share_finish`]。
+    pub fn cpu_share_submit(
+        share: std::sync::Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        x16: &TensorOps,
+        weights: &TensorOps,
+        ids: &TensorOps,
+        t: usize,
+        k: usize,
+        h: usize,
+    ) -> TensorOps {
+        let entries = t * k;
+        let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![2 * entries], detail);
+        if x16.shape() != [t, h] || x16.dtype() != Dtype::F16 {
+            return bad(format!(
+                "cpu_share_submit: x16 {:?}/{:?} ≠ F16 [{t},{h}]",
+                x16.shape(),
+                x16.dtype()
+            ));
+        }
+        if weights.shape() != [entries] || ids.shape() != [entries] {
+            return bad(format!(
+                "cpu_share_submit: weights {:?} / ids {:?} 必须是 [{entries}]",
+                weights.shape(),
+                ids.shape()
+            ));
+        }
+        if weights.dtype() != Dtype::F32 || ids.dtype() != Dtype::F32 {
+            return bad(format!(
+                "cpu_share_submit: weights/ids 必须 F32，得 {:?}/{:?}",
+                weights.dtype(),
+                ids.dtype()
+            ));
+        }
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(x16.clone()),
+                std::sync::Arc::new(weights.clone()),
+                std::sync::Arc::new(ids.clone()),
+            ],
+            depth: 0,
+            op: crate::ops::Op::CpuShareSubmit { share, t, k, h },
+            dtype: Dtype::F32,
+            shape: vec![2 * entries],
+            args: vec![],
+            err: None,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
+    /// **CPU share 收割节点**（P2；parents = `[gpu_out, submit]`）。
+    pub fn cpu_share_finish(
+        share: std::sync::Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        gpu_out: &TensorOps,
+        submit: &TensorOps,
+        t: usize,
+        k: usize,
+        h: usize,
+    ) -> TensorOps {
+        let entries = t * k;
+        let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, h], detail);
+        if gpu_out.shape() != [t, h] || gpu_out.dtype() != Dtype::F16 {
+            return bad(format!(
+                "cpu_share_finish: gpu_out {:?}/{:?} ≠ F16 [{t},{h}]",
+                gpu_out.shape(),
+                gpu_out.dtype()
+            ));
+        }
+        if submit.shape() != [2 * entries] {
+            return bad(format!(
+                "cpu_share_finish: submit {:?} 必须是 [{}]",
+                submit.shape(),
+                2 * entries
+            ));
+        }
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(gpu_out.clone()),
+                std::sync::Arc::new(submit.clone()),
+            ],
+            depth: 0,
+            op: crate::ops::Op::CpuShareFinish { share, t, k, h },
+            dtype: Dtype::F16,
+            shape: vec![t, h],
             args: vec![],
             err: None,
             label: None,
@@ -498,6 +670,77 @@ impl TensorOps {
         self.join(Op::MatmulNt, Some(b), meta, vec![])
     }
 
+    /// **nt 矩阵乘 + 输出列偏置**（`x @ w^T + bias`；2026-12-07）。
+    ///
+    /// 语义与 `self.matmul_nt(w).bias_add(bias)` 逐元素同，执行走
+    /// cuBLASLt 的 BIAS epilogue（一次 GEMM 出结果，无第二发核/二次读写）。
+    /// `bias` 形状必须 = `[b.shape[0]]`（每输出列一个 F16）。
+    pub fn matmul_nt_bias(&self, b: &TensorOps, bias: &TensorOps) -> TensorOps {
+        self.matmul_nt_bias_impl(b, bias, false)
+    }
+
+    /// `matmul_nt_bias` + epilogue GELU（cuBLASLt `GELU_BIAS`；塔 MLP/merger fc1）。
+    pub fn matmul_nt_bias_gelu(&self, b: &TensorOps, bias: &TensorOps) -> TensorOps {
+        self.matmul_nt_bias_impl(b, bias, true)
+    }
+
+    fn matmul_nt_bias_impl(&self, b: &TensorOps, bias: &TensorOps, gelu: bool) -> TensorOps {
+        if let Some(e) = self.shape_rule(b, "matmul_nt_bias", |a, b| a.last() == b.last()) {
+            return self.poisoned_local(e);
+        }
+        let (Some(n), Ok(_)) = (b.shape.first().copied(), self.dim_last()) else {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_bias: 空形状(self {:?} / b {:?},需 rank ≥ 1)",
+                    self.shape, b.shape
+                ),
+            });
+        };
+        if bias.shape != [n] {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_bias: bias 形状 {:?} ≠ [n_out={n}]（每输出列一个偏置）",
+                    bias.shape
+                ),
+            });
+        }
+        if bias.dtype != self.dtype {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_bias: bias dtype {:?} ≠ self {:?}（epilogue 同 dtype）",
+                    bias.dtype, self.dtype
+                ),
+            });
+        }
+        let mut shape = self.shape.clone();
+        let last = shape.len() - 1;
+        shape[last] = n;
+        let err = self
+            .err
+            .clone()
+            .or_else(|| b.err.clone())
+            .or_else(|| bias.err.clone());
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(self.clone()),
+                std::sync::Arc::new(b.clone()),
+                std::sync::Arc::new(bias.clone()),
+            ],
+            depth: self.depth.max(b.depth).max(bias.depth) + 1,
+            op: Op::MatmulNtBias { gelu },
+            dtype: self.dtype,
+            shape,
+            args: vec![],
+            err,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
     pub fn add(&self, b: &TensorOps) -> TensorOps {
         if let Some(e) = self.shape_rule(b, "add", |a, b| a == b) {
             return self.poisoned_local(e);
@@ -591,6 +834,54 @@ impl TensorOps {
                 KernelArg::I32(w_off as i32),
             ],
         )
+    }
+
+    /// **4 流 rmsnorm → 拼接缓冲**（Qwen4 HC；刀 A 附刀，2026-12-06）。
+    ///
+    /// `out[t, st*H + c] = rmsnorm(x_{st})[t, c]`，与 4 次 [`Self::rmsnorm`] +
+    /// `concat_cols` **逐位一致**（同一归约/同一 blockDim），但只发 1 个核、
+    /// 不落中间 [T,H] 四份、不读一遍拼接源。
+    pub fn rmsnorm_concat4(
+        xs: [&TensorOps; 4],
+        alphas: [&TensorOps; 4],
+        eps: f32,
+        w_off: bool,
+    ) -> TensorOps {
+        let t = xs[0].shape()[0];
+        let h: usize = alphas[0].shape().iter().product();
+        let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, 4 * h], detail);
+        for i in 0..4 {
+            if xs[i].dtype != Dtype::F16 || xs[i].shape() != [t, h] {
+                return bad(format!(
+                    "rmsnorm_concat4: x{i} 必须是 F16 [{t},{h}]，得到 {:?} {:?}",
+                    xs[i].dtype,
+                    xs[i].shape()
+                ));
+            }
+            if alphas[i].dtype != Dtype::F16 || alphas[i].shape() != [h] {
+                return bad(format!(
+                    "rmsnorm_concat4: a{i} 必须是 F16 [{h}]，得到 {:?} {:?}",
+                    alphas[i].dtype,
+                    alphas[i].shape()
+                ));
+            }
+        }
+        let mut node = TensorOps::call(SemanticKernel::RmsnormConcat4)
+            .arg(xs[0])
+            .arg(xs[1])
+            .arg(xs[2])
+            .arg(xs[3])
+            .arg(alphas[0])
+            .arg(alphas[1])
+            .arg(alphas[2])
+            .arg(alphas[3])
+            .arg_i32(h as i32)
+            .arg_f32(eps)
+            .arg_i32(w_off as i32)
+            .aux(&[t, h])
+            .with_shape(Dtype::F16, vec![t, 4 * h]);
+        node.tp_role = crate::plan::rules::WeightRule::Replicate;
+        node
     }
 
     /// LayerNorm(affine;**视觉塔专用**):y = (x−mean)·rsqrt(var+eps)·w + b。

@@ -230,6 +230,18 @@ fn reduce_rec(
         Op::Zeros => itp.zeros(t.dtype, &t.shape),
         Op::Matmul => itp.matmul(&ins[0], &ins[1], t.dtype, &t.shape),
         Op::MatmulNt => itp.matmul_nt(&ins[0], &ins[1], t.dtype, &t.shape),
+        // bias epilogue 的 CPU 参考面 = matmul_nt + 行广播加（同语义两条路；
+        // gelu 档再叠一次精确 erf GELU —— 与 cuBLASLt 的 epilogue 同式）
+        Op::MatmulNtBias { gelu } => {
+            let y = itp.matmul_nt(&ins[0], &ins[1], t.dtype, &t.shape)?;
+            let cols = t.shape[1];
+            let y = itp.bias_add(&y, &ins[2], cols)?;
+            if *gelu {
+                itp.gelu_erf(&y)
+            } else {
+                Ok(y)
+            }
+        }
         // 纯算子动作(2026-10-12 瘦身):Op::Call 枚举臂 —— CPU 解释器
         // match 同一词表落 host 实现(硬件无关动作契约的 CPU 面)
         Op::Call {
@@ -314,6 +326,80 @@ fn reduce_rec(
                 sz(3, "out_dim"),
             )
         }
+        // PLE 门控(P3;纯函数 — 语义真源同 `crate::ple::math::ple_gate`)
+        Op::Call {
+            op: SemanticKernel::PleGate,
+            ..
+        } => {
+            let sz = |i: usize, what: &str| match t.args.get(i) {
+                Some(KernelArg::Bits(v)) => *v as usize,
+                other => panic!("ple_gate 标量槽 {i}({what})期望 sz,实得 {other:?}"),
+            };
+            let eps = match t.args.get(3) {
+                Some(KernelArg::F32(v)) => *v,
+                other => panic!("ple_gate 标量槽 3 期望 f32 eps,实得 {other:?}"),
+            };
+            let (tokens, h, hc) = (sz(0, "T"), sz(1, "H"), sz(2, "hc"));
+            let g = crate::ple::math::ple_gate(
+                &ins[0].f32,
+                &ins[1].f32,
+                &ins[2].f32,
+                &ins[3].f32,
+                &ins[4].f32,
+                &ins[5].f32,
+                hc,
+                h,
+                eps,
+            )?;
+            debug_assert_eq!(g.gated.len(), tokens * hc * h, "ple_gate 行数");
+            let mut out = g.gated;
+            out.extend_from_slice(&g.conv_input);
+            Ok(Value {
+                f32: out,
+                shape: t.shape.clone(),
+            })
+        }
+        // PLE short conv：只读状态，不模拟原地推进（state 写回只在 GPU/引擎路径）
+        Op::Call {
+            op: SemanticKernel::PleConvPrefill,
+            ..
+        } => {
+            let sz = |i: usize, what: &str| match t.args.get(i) {
+                Some(KernelArg::Bits(v)) => *v as usize,
+                other => panic!("ple_conv_prefill 标量槽 {i}({what})期望 sz,实得 {other:?}"),
+            };
+            let (n, c, k, d, sl) = (
+                sz(0, "T"),
+                sz(1, "C"),
+                sz(2, "K"),
+                sz(3, "D"),
+                sz(4, "state_len"),
+            );
+            Ok(Value {
+                f32: ple_conv_prefill_ref(&ins[0], &ins[1], &ins[2], &ins[3], n, c, k, d, sl)?,
+                shape: t.shape.clone(),
+            })
+        }
+        Op::Call {
+            op: SemanticKernel::PleConvStep,
+            ..
+        } => {
+            let sz = |i: usize, what: &str| match t.args.get(i) {
+                Some(KernelArg::Bits(v)) => *v as usize,
+                other => panic!("ple_conv_step 标量槽 {i}({what})期望 sz,实得 {other:?}"),
+            };
+            let (n, c, k, d, sl) = (
+                sz(0, "B"),
+                sz(1, "C"),
+                sz(2, "K"),
+                sz(3, "D"),
+                sz(4, "state_len"),
+            );
+            Ok(Value {
+                f32: ple_conv_step_ref(&ins[0], &ins[1], &ins[2], &ins[3], n, c, k, d, sl)?,
+                shape: t.shape.clone(),
+            })
+        }
         Op::Call {
             op: SemanticKernel::GeluTanh,
             ..
@@ -393,7 +479,22 @@ fn reduce_rec(
         Op::Call { op, .. } => Err(ModelError::Msg(format!(
             "CPU 参考解释器未覆盖动作 {op:?}(server/引擎路径实现)"
         ))),
+        // CPU share 是 host-op（依赖 pinned host bank + pool），CPU 参考面
+        // 没有这套执行体 ⇒ 结构化拒绝，绝不静默当恒等。
+        Op::CpuShareSubmit { .. } | Op::CpuShareFinish { .. } => Err(ModelError::Msg(
+            "CPU 参考解释器不支持 CpuShare host-op（仅 eager 引擎路径）".into(),
+        )),
         Op::SlotWrite => itp.slot_write(&ins[0]),
+        // **换流/合流**(刀 B):宿主参考面没有设备流 —— 纯值透传
+        // (`Route` = 父块别名;`Join` = 第二个父的别名,`ins[0]` 只为求值顺序)。
+        Op::Route { .. } => Ok(Value {
+            f32: ins[1].f32.clone(),
+            shape: t.shape.clone(),
+        }),
+        Op::Join => Ok(Value {
+            f32: ins[1].f32.clone(),
+            shape: t.shape.clone(),
+        }),
         // scratch 分配(内容未定义;CPU 面给零,便于确定性对拍)
         Op::Uninit => itp.zeros(t.dtype, &t.shape),
         // 写入既有块(dest = parents[0]):CPU 面只做别名透传 —— host 解释器
@@ -406,10 +507,25 @@ fn reduce_rec(
             f32: ins[0].f32.clone(),
             shape: t.shape.clone(),
         }),
-        Op::SliceView { .. } => Ok(Value {
-            f32: ins[0].f32.clone(),
-            shape: t.shape.clone(),
-        }),
+        // 块内连续切片(读语义):必须真的按 offset 切 —— 旧实现只换形状
+        // 不切数据,offset != 0 时静默返回父块(PLE 层门当场抓到)。
+        Op::SliceView { offset_elems } => {
+            let offset = *offset_elems;
+            let n: usize = t.shape.iter().product();
+            let end = offset
+                .checked_add(n)
+                .ok_or_else(|| ModelError::Msg("SliceView: offset + 元素数溢出".into()))?;
+            if end > ins[0].f32.len() {
+                return Err(ModelError::Msg(format!(
+                    "SliceView: [{offset}, {end}) 越出父块 {}",
+                    ins[0].f32.len()
+                )));
+            }
+            Ok(Value {
+                f32: ins[0].f32[offset..end].to_vec(),
+                shape: t.shape.clone(),
+            })
+        }
         Op::Block { id } => itp.block(*id, t.dtype, &t.shape),
     }?;
     // ── Tap:After 窗口(CPU 无池块,block_id = NO_POOL 哨兵)──
@@ -936,4 +1052,80 @@ impl Interpreter for CpuInterpreter {
             shape: vec![rows, heads, head_dim],
         })
     }
+}
+
+// ============================================================================
+// §PLE short conv（参考面；只读状态，不模拟原地推进）
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn ple_conv_prefill_ref(
+    x: &Value,
+    w: &Value,
+    state: &Value,
+    slots: &Value,
+    n: usize,
+    c: usize,
+    k: usize,
+    d: usize,
+    state_len: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let slot = slots.f32.first().copied().unwrap_or(-1.0);
+    if slot < 0.0 {
+        return Ok(vec![0.0; n * c]);
+    }
+    let slot = slot as usize;
+    let mut out = vec![0.0f32; n * c];
+    for t in 0..n {
+        for ch in 0..c {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                let h = t + kk * d;
+                let v = if h < state_len {
+                    state.f32[(slot * c + ch) * state_len + h]
+                } else {
+                    x.f32[(h - state_len) * c + ch]
+                };
+                acc += w.f32[ch * k + kk] * v;
+            }
+            out[t * c + ch] = acc / (1.0 + (-acc).exp());
+        }
+    }
+    Ok(out)
+}
+
+fn ple_conv_step_ref(
+    x: &Value,
+    w: &Value,
+    state: &Value,
+    slots: &Value,
+    n: usize,
+    c: usize,
+    k: usize,
+    d: usize,
+    state_len: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let mut out = vec![0.0f32; n * c];
+    for b in 0..n {
+        let slot = slots.f32.get(b).copied().unwrap_or(-1.0);
+        if slot < 0.0 {
+            continue;
+        }
+        let slot = slot as usize;
+        let xt_row = &x.f32[b * c..(b + 1) * c];
+        for ch in 0..c {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                let tap = kk * d;
+                let v = if tap < state_len {
+                    state.f32[(slot * c + ch) * state_len + tap]
+                } else {
+                    xt_row[ch]
+                };
+                acc += w.f32[ch * k + kk] * v;
+            }
+            out[b * c + ch] = acc / (1.0 + (-acc).exp());
+        }
+    }
+    Ok(out)
 }

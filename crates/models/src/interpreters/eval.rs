@@ -10,12 +10,14 @@
 //! 但互不依赖 —— 新变体(图捕获回放、量化装载、其他平台)另起文件。
 
 use crate::contract::{Bytes, Dtype, ModelError};
+use crate::layers::moe::cpu_pool::{CpuJob, CpuPool, CpuShareLayer};
 use crate::ops::Op;
 use crate::tensor::TensorOps;
 use owl_iface::command::Command as DevCommand;
-use owl_iface::contract::Arg;
+use owl_iface::contract::{Arg, UpStream};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use super::observe::{BlockRef, BlockStats, NodeEvent, Tap, Want};
 use super::planner::BlockPool;
@@ -160,9 +162,13 @@ fn builtin_class(op: &Op) -> &'static str {
         Op::Block { .. } => "block",
         Op::Reshape | Op::SliceView { .. } => "view",
         Op::SlotWrite => "slot_write",
-        Op::Matmul | Op::MatmulNt => "gemm",
+        Op::Route { .. } => "route",
+        Op::Join => "join",
+        Op::Matmul | Op::MatmulNt | Op::MatmulNtBias { .. } => "gemm",
         Op::Call { .. } => "call",
         Op::Uninit => "uninit",
+        Op::CpuShareSubmit { .. } => "cpu_share_submit",
+        Op::CpuShareFinish { .. } => "cpu_share_finish",
         Op::CallDst { .. } => "call_dst",
         #[allow(unreachable_patterns)]
         _ => "other",
@@ -259,6 +265,7 @@ where
             env,
             pool: None,
             tp: tp.cloned(),
+            cpu_pending: std::collections::HashMap::new(),
         };
         let root = match _eval_rec(t, &mut ctx).await {
             Ok(r) => r,
@@ -344,6 +351,7 @@ where
             env,
             pool: (pool_budget > 0).then(|| BlockPool::new(pool_budget)),
             tp: tp.cloned(),
+            cpu_pending: std::collections::HashMap::new(),
         };
         let r = _eval_rec(t, &mut ctx).await;
         // 池**无论成败都要抽干**:错误路径不抽 = 缓存块被遗弃而 server 仍认
@@ -408,6 +416,7 @@ where
             env,
             pool: None,
             tp: tp.cloned(),
+            cpu_pending: std::collections::HashMap::new(),
         };
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
@@ -516,6 +525,7 @@ where
             env,
             pool: (pool_budget > 0).then(|| BlockPool::new(pool_budget)),
             tp: tp.cloned(),
+            cpu_pending: std::collections::HashMap::new(),
         };
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
@@ -632,12 +642,159 @@ where
             perf,
             pool: None,
             tp: None,
+            cpu_pending: std::collections::HashMap::new(),
         };
         _eval_rec(t, &mut ctx).await
     })
 }
 
 /// 求值上下文(CSE 备忘录 + 后端句柄 + 观测者)
+/// **律检查（诊断面，2026-12-06）**：`OWL_LAW_KERNELS` = 逗号分隔的核名前缀。
+///
+/// 命中前缀 ⇒ 发射后**立刻**回读输出，数非有限并打印（含 min/max 与块 id）。
+/// 为什么需要它：`KernelSpec::LAWS` 里写着 `Law::OutputFinite`，但
+/// `Exec::sample_stats` **一个调用者都没有** —— 律只写在声明里，运行期从不判。
+/// L4 的 NaN 需要"第一个产非有限的核"这个事实，光看层输出只能二分。
+///
+/// 代价 = 命中核的一次 D2H（只用于诊断，前缀精确到 `ple.` 这种粒度）。
+/// 前缀命中判定（`OWL_LAW_KERNELS`；缺省空 = 全关）。
+fn law_prefixes() -> &'static [String] {
+    use std::sync::OnceLock;
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        owl_shared::env_reader::str_or("OWL_LAW_KERNELS", "")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn law_hits(name: &str) -> bool {
+    law_prefixes().iter().any(|p| name.starts_with(p.as_str()))
+}
+
+/// 诊断：命中律检查的核，输出块用**零初始化**分配。
+///
+/// 判据用途：坏跑里 conv 输出「全 NaN」有两种可能 ——
+/// (a) 核没写这块（几何/发射坏了）⇒ 零化后读到**全 0**；
+/// (b) 核写了 NaN（输入/权重脏）⇒ 零化后仍**全 NaN**。
+fn law_zero_for(name: &str) -> bool {
+    owl_shared::env_reader::flag("OWL_LAW_ZERO") && law_hits(name)
+}
+
+async fn law_check<D: crate::contract::DeviceClient>(
+    ctx: &mut EvalCtx<'_, D>,
+    name: &str,
+    out: &Bytes,
+    n_elems: usize,
+    dtype: Dtype,
+    geom: Option<(usize, usize, usize, usize, usize)>, // (gx,gy,by,elems_out,ins)
+    parents: &[(Bytes, Dtype, usize)],
+) -> Result<(), ModelError> {
+    if !law_hits(name) {
+        return Ok(());
+    }
+    let esz = dtype.size_bytes();
+    let n_bytes = out.len.min(n_elems) * esz;
+    if n_bytes == 0 {
+        return Ok(());
+    }
+    ctx.flush_batch().await?;
+    let mut buf = vec![0u8; n_bytes];
+    ctx.face.dtoh(out, &mut buf).await?;
+    let mut nonfinite = 0usize;
+    let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut first_bad: Option<(usize, f32)> = None;
+    for (i, c) in buf.chunks_exact(esz).enumerate() {
+        let v = match dtype {
+            Dtype::F16 => half::f16::from_le_bytes([c[0], c[1]]).to_f32(),
+            Dtype::BF16 => half::bf16::from_le_bytes([c[0], c[1]]).to_f32(),
+            Dtype::F32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+            _ => return Ok(()),
+        };
+        if v.is_finite() {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        } else {
+            nonfinite += 1;
+            if first_bad.is_none() {
+                first_bad = Some((i, v));
+            }
+        }
+    }
+    let g = match geom {
+        Some((gx, gy, by, eo, ni)) => {
+            format!(" grid=({gx},{gy}) block.y={by} 期望行数={eo} 入参={ni}")
+        }
+        None => String::new(),
+    };
+    let head: Vec<String> = buf
+        .chunks_exact(esz)
+        .take(3)
+        .map(|c| match dtype {
+            Dtype::F16 => format!("{:.3e}", half::f16::from_le_bytes([c[0], c[1]]).to_f32()),
+            Dtype::F32 => format!("{:.3e}", f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            _ => "-".into(),
+        })
+        .collect();
+    if nonfinite > 0 {
+        let (i, v) = first_bad.unwrap_or((0, 0.0));
+        eprintln!(
+            "[law] **{name}** 输出非有限 {nonfinite}/{}（首 idx={i} val={v}；有限值 [{mn:.2e},{mx:.2e}]；blk={}；head={head:?}{g}）",
+            n_elems, out.id
+        );
+    } else {
+        eprintln!(
+            "[law] {name} 输出有限 [{mn:.2e},{mx:.2e}]（{} elems，blk={}；head={head:?}{g}）",
+            n_elems, out.id
+        );
+    }
+    // ── 输入块账（命中即打；用来分辨"输入脏"还是"输出没写对"）──
+    if nonfinite > 0 {
+        let mut line = String::from("[law]   入参:");
+        for (i, (b, dt, nelem)) in parents.iter().enumerate() {
+            // 权重/常量叶子的句柄 `len` 恒 0（线格式只带 dtype/rank）⇒ 元素数
+            // 必须取**声明 shape**，不能用块句柄。
+            let n_el = *nelem;
+            if n_el == 0 || n_el > (1 << 22) {
+                line.push_str(&format!(" #{i}(skip n={n_el})"));
+                continue;
+            }
+            let esz = dt.size_bytes();
+            let mut ib = vec![0u8; n_el * esz];
+            ctx.flush_batch().await?;
+            ctx.face.dtoh(b, &mut ib).await?;
+            let mut nf = 0usize;
+            let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut head = Vec::new();
+            for (k, c) in ib.chunks_exact(esz).enumerate() {
+                let v = match dt {
+                    Dtype::F16 => half::f16::from_le_bytes([c[0], c[1]]).to_f32(),
+                    Dtype::BF16 => half::bf16::from_le_bytes([c[0], c[1]]).to_f32(),
+                    Dtype::F32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    _ => f32::NAN,
+                };
+                if v.is_finite() {
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                } else {
+                    nf += 1;
+                }
+                if k < 3 {
+                    head.push(format!("{v:.3e}"));
+                }
+            }
+            line.push_str(&format!(
+                " #{i}({dt:?} {n_el} elems blk={} 非有限={nf} [{mn:.2e},{mx:.2e}] head={head:?})",
+                b.id
+            ));
+        }
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
 struct EvalCtx<'a, D> {
     face: &'a mut D,
     memo: std::collections::HashMap<u64, Bytes>,
@@ -668,6 +825,16 @@ struct EvalCtx<'a, D> {
     /// [`TensorOps::tp_role`](crate::tensor::TensorOps::tp_role) 标记统一追加
     /// allreduce(层只给标记,不构造通信节点 —— 用户裁决 2026-10-17)。
     tp: Option<crate::module::TpCtx>,
+    /// **CPU share pending**（P2）：key = `CpuShareSubmit` 节点 id。
+    /// submit 把 CPU job 挂这里，finish 收割；只活在单次 eval 内。
+    cpu_pending: std::collections::HashMap<u64, CpuPending>,
+}
+
+/// 一次 CPU share 提交的待收割账。
+struct CpuPending {
+    pool: Arc<CpuPool>,
+    /// `(token_row, route_weight)`，序 = job 提交序 / 每个 job 的 out 行序。
+    rows: Vec<(u32, f32)>,
 }
 
 impl<'a, D> EvalCtx<'a, D>
@@ -739,6 +906,27 @@ where
     /// 这条判据不改变**顺序承诺**:两条路的命令序都与源码顺序一致。
     async fn emit_launch(&mut self, msg: owl_iface::contract::LaunchMsg) -> Result<(), ModelError> {
         emit_launch_pooled(self.face, self.pool.is_some(), msg).await
+    }
+
+    /// **换流**(刀 B):与 [`Self::emit_launch`] 同档 —— 池化入口入批
+    /// (批内保序 ⇒ 换流点不丢),否则一次往返。
+    async fn emit_route(&mut self, sid: u8) -> Result<(), ModelError> {
+        if self.pool.is_some() {
+            self.face.queue(DevCommand::Route { sid })?;
+            Ok(())
+        } else {
+            self.face.launch_route(sid).await
+        }
+    }
+
+    /// **合流**(刀 B):同 [`Self::emit_route`]。
+    async fn emit_join(&mut self) -> Result<(), ModelError> {
+        if self.pool.is_some() {
+            self.face.queue(DevCommand::Join)?;
+            Ok(())
+        } else {
+            self.face.launch_join().await
+        }
     }
 
     /// 输出块获取(**块池面**;P1″):命中池 = **零命令**复用死块;
@@ -911,6 +1099,217 @@ fn count_pending(root: &TensorOps) -> std::collections::HashMap<u64, usize> {
 }
 
 /// DAG 求值入口(装箱:async 递归要求;'b 短借用 reborrow)。
+/// **CPU share 提交**（P2）：下载 x/route → pool.submit → 上传 masked route。
+async fn eval_cpu_submit<D: crate::contract::DeviceClient>(
+    ctx: &mut EvalCtx<'_, D>,
+    node_id: u64,
+    share: &CpuShareLayer,
+    t: usize,
+    k: usize,
+    h: usize,
+    vals: &[Bytes],
+    weights_off: usize,
+    ids_off: usize,
+) -> Result<Bytes, ModelError> {
+    if vals.len() != 3 {
+        return Err(ModelError::Msg(format!(
+            "CpuShareSubmit: parents={}（需要 [x16, weights, ids]）",
+            vals.len()
+        )));
+    }
+    let entries = t
+        .checked_mul(k)
+        .ok_or_else(|| ModelError::Msg("CpuShareSubmit: T·K 溢出".into()))?;
+    let x_len = t
+        .checked_mul(h)
+        .ok_or_else(|| ModelError::Msg("CpuShareSubmit: T·H 溢出".into()))?;
+
+    // 先排空累积批：下面的 dtoh 是单条命令，队列非空会被命令面拒。
+    ctx.flush_batch().await?;
+    let mut xb = vec![0u8; x_len * 2];
+    ctx.face.dtoh(&vals[0], &mut xb).await?;
+    let mut wb = vec![0u8; entries * 4];
+    ctx.face.dtoh_at(&vals[1], weights_off, &mut wb).await?;
+    let mut ib = vec![0u8; entries * 4];
+    ctx.face.dtoh_at(&vals[2], ids_off, &mut ib).await?;
+
+    let mut x = Vec::with_capacity(x_len);
+    for c in xb.chunks_exact(2) {
+        x.push(half::f16::from_le_bytes([c[0], c[1]]).to_f32());
+    }
+    let mut weights = Vec::with_capacity(entries);
+    for c in wb.chunks_exact(4) {
+        weights.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let mut ids = Vec::with_capacity(entries);
+    for c in ib.chunks_exact(4) {
+        ids.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    }
+
+    let mut masked_w = weights.clone();
+    let mut masked_ids = ids.clone();
+    let mut by_expert: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+
+    // CPU 只 rank0；最后一层 max_deferred=0 ⇒ 全部留给 GPU（GPU 子 bank
+    // 仍可通过 copy 把 host 上的 expert 搬进来）。
+    if share.tp_rank == 0 && share.max_deferred > 0 {
+        let mut deferred = vec![0usize; t];
+        for (i, &id) in ids.iter().enumerate() {
+            if !id.is_finite() || id < 0.0 {
+                continue;
+            }
+            let expert = id as usize;
+            if expert < share.gpu_experts {
+                continue;
+            }
+            let row = i / k;
+            if row >= t || deferred[row] >= share.max_deferred {
+                continue;
+            }
+            deferred[row] += 1;
+            // GPU 侧用 dummy 0 + weight 0：当前 combine 对 -1 会读未初始化
+            // 的 dispatch 位置，不能像 SGLang 那样直接置 -1。
+            masked_w[i] = 0.0;
+            masked_ids[i] = 0.0;
+            by_expert.entry(expert).or_default().push(i);
+        }
+    }
+
+    let mut pending_rows = Vec::new();
+    let mut jobs = Vec::new();
+    if !by_expert.is_empty() {
+        let x_arc = Arc::new(x);
+        for (expert, entries_of_expert) in by_expert {
+            let token_rows: Vec<usize> = entries_of_expert.iter().map(|&i| i / k).collect();
+            for &i in &entries_of_expert {
+                pending_rows.push(((i / k) as u32, weights[i]));
+            }
+            let job = CpuJob::new(
+                share.layer,
+                expert,
+                share.ptrs,
+                Arc::clone(&x_arc),
+                token_rows,
+            )
+            .map_err(ModelError::Msg)?;
+            jobs.push(job);
+        }
+        share.pool.submit(jobs).map_err(ModelError::Msg)?;
+        ctx.cpu_pending.insert(
+            node_id,
+            CpuPending {
+                pool: Arc::clone(&share.pool),
+                rows: pending_rows,
+            },
+        );
+    }
+
+    let mut packed = Vec::with_capacity(2 * entries * 4);
+    for v in masked_w.iter().chain(&masked_ids) {
+        packed.extend_from_slice(&v.to_le_bytes());
+    }
+    let shape = vec![2 * entries];
+    let b = ctx
+        .face
+        .htod_on(
+            UpStream::Compute,
+            Dtype::F32,
+            &shape,
+            &packed,
+            "cpu-share.mask",
+        )
+        .await?;
+    ctx.track_new(b.id);
+    Ok(b)
+}
+
+/// **CPU share 收割**（P2）：等 CPU → GPU out + Σ weight·cpu → F16。
+async fn eval_cpu_finish<D: crate::contract::DeviceClient>(
+    ctx: &mut EvalCtx<'_, D>,
+    _share: &CpuShareLayer,
+    t: usize,
+    k: usize,
+    h: usize,
+    vals: &[Bytes],
+    submit_id: u64,
+) -> Result<Bytes, ModelError> {
+    let Some(pending) = ctx.cpu_pending.remove(&submit_id) else {
+        // 没有 CPU job（rank1 / max_deferred=0 / 全 GPU）：透传 GPU 结果。
+        return Ok(vals[0].clone());
+    };
+    let done = pending.pool.wait().map_err(ModelError::Msg)?;
+    if done.is_empty() {
+        return Ok(vals[0].clone());
+    }
+    if vals.len() != 2 {
+        return Err(ModelError::Msg(format!(
+            "CpuShareFinish: parents={}（需要 [gpu_out, submit]）",
+            vals.len()
+        )));
+    }
+    let n = t
+        .checked_mul(h)
+        .ok_or_else(|| ModelError::Msg("CpuShareFinish: T·H 溢出".into()))?;
+    ctx.flush_batch().await?;
+    let mut gb = vec![0u8; n * 2];
+    ctx.face.dtoh(&vals[0], &mut gb).await?;
+    let mut out = Vec::with_capacity(n);
+    for c in gb.chunks_exact(2) {
+        out.push(half::f16::from_le_bytes([c[0], c[1]]).to_f32());
+    }
+
+    let mut cursor = 0usize;
+    for d in done {
+        if d.token_rows.len() * h != d.out.len() {
+            return Err(ModelError::Msg(format!(
+                "CpuShareFinish: job({}) 输出 {} 行×{h} ≠ {}",
+                d.expert,
+                d.token_rows.len(),
+                d.out.len()
+            )));
+        }
+        for (row, chunk) in d.token_rows.iter().zip(d.out.chunks_exact(h)) {
+            let Some(&(pending_row, w)) = pending.rows.get(cursor) else {
+                return Err(ModelError::Msg("CpuShareFinish: pending 行数不足".into()));
+            };
+            cursor += 1;
+            if pending_row as usize != *row {
+                return Err(ModelError::Msg(format!(
+                    "CpuShareFinish: pending row {pending_row} ≠ job row {row}"
+                )));
+            }
+            let base = *row * h;
+            for (c, &v) in chunk.iter().enumerate() {
+                out[base + c] += w * v;
+            }
+        }
+    }
+    if cursor != pending.rows.len() {
+        return Err(ModelError::Msg(format!(
+            "CpuShareFinish: pending 行数 {} ≠ 收割 {cursor}",
+            pending.rows.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(n * 2);
+    for v in out {
+        bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+    }
+    let shape = vec![t, h];
+    let b = ctx
+        .face
+        .htod_on(
+            UpStream::Compute,
+            Dtype::F16,
+            &shape,
+            &bytes,
+            "cpu-share.out",
+        )
+        .await?;
+    ctx.track_new(b.id);
+    Ok(b)
+}
+
 fn _eval_rec<'a, 'b, D>(
     t: &'a TensorOps,
     ctx: &'b mut EvalCtx<'a, D>,
@@ -1051,6 +1450,22 @@ where
             ctx.track_new(b.id);
             b
         }
+        // **CPU share host-op**（P2；只许 eager/graph=false）。
+        Op::CpuShareSubmit { share, t: tt, k, h } => {
+            // weights/ids 通常是 route 平面 `[2,T·K]` 的 SliceView；
+            // `vals` 是整块句柄，dtoh 必须显式带上切片字节偏移。
+            let off = |p: &TensorOps| match &p.op {
+                Op::SliceView { offset_elems } => *offset_elems * Dtype::F32.size_bytes(),
+                _ => 0,
+            };
+            let (woff, ioff) = (off(&t.parents[1]), off(&t.parents[2]));
+            eval_cpu_submit(ctx, t.id, share, *tt, *k, *h, &vals, woff, ioff).await?
+        }
+        Op::CpuShareFinish { share, t: tt, k, h } => {
+            // parents[1] = submit；用它做 pending key（也是顺序边）。
+            let submit_id = t.parents[1].id;
+            eval_cpu_finish(ctx, share, *tt, *k, *h, &vals, submit_id).await?
+        }
         // 裸块叶:事实取本节点声明(dtype + 阶数)
         Op::Block { id } => Bytes::new(*id, 0, dtype, shape.len() as u8),
         // 纯元数据视图:透传父块(零拷贝)—— 但**事实面按本节点视图重定形**
@@ -1065,8 +1480,18 @@ where
             ctx.track_alias(vals[0].id);
             vals[0].clone().view(dtype, shape.len() as u8)
         }
-        Op::Matmul | Op::MatmulNt => {
+        Op::Matmul | Op::MatmulNt | Op::MatmulNtBias { .. } => {
             let (m, n) = (shape[0], shape[1]);
+            let (with_bias, bias_gelu) = match t.op {
+                Op::MatmulNtBias { gelu } => (true, gelu),
+                _ => (false, false),
+            };
+            if with_bias && t.parents.len() != 3 {
+                return Err(ModelError::Msg(format!(
+                    "matmul_nt_bias: parents {} ≠ 3（x/w/bias）",
+                    t.parents.len()
+                )));
+            }
             // k = 内维 = x 声明 shape 末维(C1:只读声明 shape;原取 ins[0].len
             // 在多行 [m,k] 时越界读 —— 此 bug 被"历届测试都单行"掩盖)
             // k = 内维 = x 声明 shape 末维(C1:只读声明 shape;原取 ins[0].len
@@ -1088,10 +1513,25 @@ where
                 // gemm 侧 cm 约定:m = n_out(权重行)/ n = T(2026-09-26 修正:
                 // 原误传 (m=T, n=n_out),T=1 即 B 操作数越界读 → ILLEGAL_ADDRESS)
                 // bf16 臂(E5-DF3 同日十四;DFlash2 草稿非量化投影)
-                let nt = matches!(t.op, Op::MatmulNt);
-                let msg = crate::ops::lower_gemm(&ins, &out, n, k, m, nt, dtype == Dtype::BF16);
+                let nt = matches!(t.op, Op::MatmulNt | Op::MatmulNtBias { .. });
+                let msg = if with_bias {
+                    if dtype != Dtype::F16 {
+                        return Err(ModelError::Msg(format!(
+                            "matmul_nt_bias: 只接 F16（cuBLASLt bias epilogue），得 {dtype:?}"
+                        )));
+                    }
+                    crate::ops::lower_gemm_bias(&ins, &out, n, k, m, nt, bias_gelu)
+                } else {
+                    crate::ops::lower_gemm(&ins, &out, n, k, m, nt, dtype == Dtype::BF16)
+                };
                 ctx.emit_launch(msg).await?;
+                law_check(ctx, "gemm", &out, m * n, dtype, None, &[]).await?;
             } else {
+                if with_bias {
+                    return Err(ModelError::Msg(
+                        "matmul_nt_bias: 非 F16 无 native 臂（仅 cuBLASLt 通道）".into(),
+                    ));
+                }
                 let msg = if matches!(t.op, Op::MatmulNt) {
                     crate::ops::lower_matmul_nt(&ins, &out, m, k, n)
                 } else {
@@ -1199,6 +1639,11 @@ where
                     }
                 }
             }
+            let pick_geom = (
+                pick.shape.grid.0 as usize,
+                pick.shape.grid.1 as usize,
+                pick.shape.block.1 as usize,
+            );
             if ctx.env.diag.resolve_trace {
                 owl_shared::log_debug!(
                     "interp-call",
@@ -1248,7 +1693,7 @@ where
                     b
                 }
                 None => ctx
-                    .alloc_out(dtype, n_elems, false, class)
+                    .alloc_out(dtype, n_elems, law_zero_for(class), class)
                     .await?
                     .view(dtype, shape.len() as u8),
             };
@@ -1267,10 +1712,47 @@ where
                 l.lap("interp.host.seg.lower");
             }
             ctx.emit_launch(msg).await?;
+            let parent_blocks: Vec<(Bytes, Dtype, usize)> = vals
+                .iter()
+                .zip(t.parents.iter())
+                .map(|(b, p)| (b.clone(), p.dtype, p.shape.iter().product::<usize>()))
+                .collect();
+            law_check(
+                ctx,
+                class,
+                &out,
+                n_elems,
+                dtype,
+                Some((
+                    pick_geom.0,
+                    pick_geom.1,
+                    pick_geom.2,
+                    n_elems,
+                    slot_ins.len(),
+                )),
+                &parent_blocks,
+            )
+            .await?;
             if let Some(l) = lap.as_mut() {
                 l.lap("interp.host.seg.launch");
             }
             out
+        }
+        // ★ **发射路由切换**(2026-12-06 刀 B):零计算、零分配;值 = 父块别名。
+        // 池化口径下与 launch 同批入队(`queue` 保序 ⇒ 换流点在批里也精确);
+        // 未池化 = 一条 `exec` 往返(与 `launch` 同档)。
+        Op::Route { sid } => {
+            ctx.emit_route(*sid).await?;
+            // 两父:`[0]` = 顺序锚(可指向支流命令),`[1]` = 值透传;单父时两者同块。
+            ctx.track_alias(vals[1].id);
+            vals[1].clone()
+        }
+        // ★ **合流**(刀 B):`vals[0]` 只为发射顺序而求值(支链尾部),
+        // 值面透传 `vals[1]`。
+        Op::Join => {
+            ctx.emit_join().await?;
+            ctx.track_alias(vals[1].id);
+            vals[1].clone()
         }
         Op::SlotWrite => {
             ctx.track_alias(vals[0].id);

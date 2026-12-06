@@ -312,12 +312,11 @@ where
         crate::formats::shard::build_shard_pass(&mut want, ctx)?
     };
     // 冷盘预取(2026-10-24):单卡档把全部将读源区间交给源的预取口,
-    // 让页缓存 I/O 与后续 CPU 物化重叠。分片档先不预取(会读到别的 rank
-    // 的区间);源默认 no-op,只有 mmap 源覆写。
-    // 单卡(1) 或 TP2 的 rank0(0):只让 rank0 预取**全量**源区间
-    // 一次(两 rank 的切片并集 = 全量),rank1 直接吃 rank0 填的页缓存;
-    // 若两 rank 都预取会读 2× 数据,反而更慢。
-    if ctx.shard == 1 || ctx.slice_id == 0 {
+    // 让页缓存 I/O 与后续 CPU 物化重叠。分片档默认只让 rank0 预取
+    // **全量**源区间(rank1 吃页缓存);但源若能按 `(slice_id, shard)`
+    // 精确给本地窗口(`prefetch_per_rank`),并行时两个 rank 各预取自己
+    // 的那一份(不会读对端列/行)。
+    if ctx.shard == 1 || ctx.slice_id == 0 || src.prefetch_per_rank() {
         let keys: Vec<&str> = want.wants().iter().map(|w| w.key.as_str()).collect();
         src.prefetch(&keys);
     }
@@ -330,6 +329,7 @@ where
         None
     }; // 观测:ctx.debug_tap 门控,缺省零开销
     let t0 = std::time::Instant::now();
+    let t_prefetch = t0.elapsed();
     let load_result = eval_want(
         &want,
         face,
@@ -339,9 +339,20 @@ where
         ctx.staging_mb,
     )
     .await;
+    let t_keys = t0.elapsed();
     // 预取线程必须在装载返回前收口(装载后不得继续占盘/占线程);
     // 错误也 join,避免后台线程在失败路径上泄漏。
     src.prefetch_finish();
+    if ctx.debug_tap {
+        // **分相账**（2026-12-06 装载性能）：prefetch 发起 / 键循环 / 预取 join。
+        // 三者的和 ≈ 装载 wall；`prefetch_join` 大 = 后台 pread 与 mmap 读重复。
+        eprintln!(
+            "[load-phase] prefetch_issue={:.2}s keys={:.2}s prefetch_join={:.2}s",
+            t_prefetch.as_secs_f32(),
+            t_keys.as_secs_f32(),
+            (t0.elapsed() - t_keys).as_secs_f32()
+        );
+    }
     let manifest = load_result?;
     // 上载栅栏:全部 DMA 落定后方可进入计算域(upload_pinned 入队即回执,
     // 完成语义由本栅栏一次总代价兜底)
@@ -1113,6 +1124,52 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                     .map_err(|e| {
                         ModelError::Msg(format!("Weight '{}': 复合上传 + 发射 {e}", w.key))
                     })?;
+            }
+            // **cast 臂自检**（2026-12-05 L4）：`verify` 档下回读 cast 产物，
+            // 与"源 raw 在 CPU 上同式转换"的结果逐字节比。
+            //
+            // 为什么必须有：此前本臂 `csum: 0`（"设备变换产物与 staged(raw) 不可比"）
+            // ⇒ `verify_loaded` 直接跳过 ⇒ **这台臂的权重从来没被校验过**。
+            // 若 H2D 与 cast 之间的设备端事件序有洞，坏的是权重本身，而校验
+            // 什么都不会说（症状 = 输出变蠢、进程间随机，实测 ~1/2）。
+            if verify {
+                let mut want = vec![0u8; n * esz];
+                src.copy_native_into(&w.key, 0, n, &mut want)?
+                    .ok_or_else(|| {
+                        ModelError::Msg(format!(
+                            "Weight '{}': cast 自检回读源失败（无原生字节通道）",
+                            w.key
+                        ))
+                    })?;
+                // bf16 源 → f16 目标（本臂唯一允许的转换；RNE）
+                let mut expect = vec![0u8; n * 2];
+                for i in 0..n {
+                    let bits = u16::from_le_bytes([want[i * 2], want[i * 2 + 1]]);
+                    let h = half::bf16::from_bits(bits).to_f32();
+                    expect[i * 2..i * 2 + 2]
+                        .copy_from_slice(&half::f16::from_f32(h).to_bits().to_le_bytes());
+                }
+                let mut got = vec![0u8; n * 2];
+                face.dtoh(&out_bytes, &mut got).await.map_err(|e| {
+                    ModelError::Msg(format!("Weight '{}': cast 自检回读失败: {e}", w.key))
+                })?;
+                // 只容忍 1 ulp 以内的 f16 舍入差（real 差异仍然报）
+                let ulp_ok = got.chunks_exact(2).zip(expect.chunks_exact(2)).all(|(g, e)| {
+                    let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
+                    let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
+                    (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
+                });
+                if !ulp_ok {
+                    let pos = got
+                        .iter()
+                        .zip(&expect)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    return Err(ModelError::Msg(format!(
+                        "Weight '{}': **cast 臂产物与源不符**（首个差异字节 {pos}；                         这一臂此前 csum=0 从未被校验）",
+                        w.key
+                    )));
+                }
             }
         }
         // ② **超槽键流式**:段 ≤ 槽;输入切片 → 段输出槽 → D2D 贴回目标块中段
@@ -2320,9 +2377,11 @@ impl LoadTap for StderrTap {
             .iter()
             .map(|(n, d)| format!("{n}={:.1}ms", d.as_secs_f64() * 1e3))
             .collect();
-        owl_shared::log_info!(
-            "load",
-            "{:<46} {:>9}B wall={:>7.1}ms spans={:>7.1}ms [{}]",
+        // **stderr 直出**（2026-12-06）：本探针只在 `[load] debug_tap` 打开时
+        // 走；而 `log_info!` 在未开 `owl-shared/log` feature 的测试构建里是
+        // 编译期剔除的（装载分相因此一直"看不见"）。诊断面用 eprintln 直出。
+        eprintln!(
+            "[load] {:<46} {:>9}B wall={:>7.1}ms spans={:>7.1}ms [{}]",
             rec.key,
             rec.bytes,
             rec.wall.as_secs_f64() * 1e3,
@@ -2440,6 +2499,13 @@ fn attribution<S: WeightSource + ?Sized>(src: &S, key: &str, n: usize) -> ModelE
     // **错误报告期不许再失败**(2026-10-17 审查 §③-N1):`elem_len` 现返回 `Taken`,
     // 但这里已在造错误消息 ⇒ 探测失败退化为"归因不可用",绝不叠第二个错误
     match src.elem_len(key).unwrap_or(None) {
+        // 长度相等却落到这里 = 源**拒绝该区间**(`Ok(None)`),不是形状问题。
+        // 旧文案两个数一样(`元素 262144 != 期望 262144`)会把人往形状门引
+        // —— 2026-12-07 TP2 草稿 k_proj 实案:真因是源侧根本没物化该件。
+        Some(l) if l == n => ModelError::Msg(format!(
+            "Weight '{key}': 源拒绝该区间(长度 {n} 与声明一致;`Ok(None)` = 源无此件/越界,\
+             非长度不符 —— 查源侧该键的物化臂)"
+        )),
         Some(l) => ModelError::Msg(format!("Weight '{key}': 元素 {l} != 期望 {n}")),
         None => ModelError::Msg(format!("Weight '{key}': 数据源缺键")),
     }

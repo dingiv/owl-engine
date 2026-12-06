@@ -30,12 +30,18 @@ pub mod decoder;
 pub mod dflash2;
 pub mod embedding;
 pub mod gdn;
+pub mod hyper;
 /// 前缀无感删除的 KV 基元(Δ 表 + 池内 K 原地重转)
 pub mod layernorm;
 pub mod linear;
 pub mod mlp;
+pub mod moe;
 pub mod mrope;
 pub mod mtp;
+pub mod ple;
+pub mod qwen4;
+pub mod qwen4_ple;
+pub mod qwen4_qsa;
 pub mod rmsnorm;
 pub mod rope;
 pub mod vision;
@@ -155,6 +161,38 @@ pub fn concat_rows(inputs: &[&TensorOps], r: usize, d: usize) -> TensorOps {
         .arg_usize(r)
         .arg_usize(d)
         .with_shape(dt, vec![n * r, d])
+}
+
+/// **列栈**：n 份同形 `[t, d]` → `[t, n·d]`（逐 token 拼列）。
+///
+/// 用途 = PLE 注入前的 4 条 HC 残差流拼接（`C = hc·H`）。行栈是
+/// [`concat_rows`]；两者索引不同，别混。
+pub fn concat_cols(inputs: &[&TensorOps], t: usize, d: usize) -> TensorOps {
+    let n = inputs.len();
+    assert!(
+        (1..=crate::kernel::CONCAT_ROWS_SLOTS).contains(&n),
+        "concat_cols: arity 封顶 {},得 {n}",
+        crate::kernel::CONCAT_ROWS_SLOTS
+    );
+    let dt = inputs[0].dtype;
+    if dt != crate::tensor::Dtype::F16 {
+        // f32 语义锚链没有本核（生产 PLE 注入是 F16；CPU 参考走
+        // `reference.rs` 的 op 级求值，不经模型注入面）—— 响亮拒绝，
+        // 不静默返回错序数据。
+        return TensorOps::poisoned(
+            dt,
+            vec![t, n * d],
+            format!("concat_cols: 只接 F16（CPU 锚链请在 reference.rs 走 op 级求值），得到 {dt:?}"),
+        );
+    }
+    let mut k = TensorOps::call(crate::ops::SemanticKernel::ConcatCols);
+    for i in 0..crate::kernel::CONCAT_ROWS_SLOTS {
+        k = k.arg(inputs.get(i).copied().unwrap_or(inputs[0]));
+    }
+    k.arg_usize(n)
+        .arg_usize(t)
+        .arg_usize(d)
+        .with_shape(dt, vec![t, n * d])
 }
 
 /// 层级行栈(T > 8:组内 8 栈一层,组间再栈一层;T ≤ 64 = 单层嵌套,

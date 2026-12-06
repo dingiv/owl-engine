@@ -75,6 +75,7 @@
 //! | vision | image_evict | bool / false(**前缀无感删除**:图像段打标记 ⇒ 页对齐 + 删除即位置帧平移,需 `[store] prefix_cache`) |
 //! | vision | image_evict_pad | str / "。"(图像段页对齐 pad 词;必须恰 1 token;空 = 自动) |
 //! | vision | max_pixels / path | usize 0 / Option None(图像预处理像素封顶 / 视觉塔权重路径) |
+//! | vision | graph | bool / **true**(视觉塔按 grid 捕获 CUDA 图:小网格首图捕获、后续 htod+回放) |
 //! | ~~store~~ | *(prefill_align_tail / snap_msg_boundary / snap_evict_anchor 2026-11-16 退役：删键**默认开**，门由消费者/几何导出)* |
 //! | ~~store.gdn~~ | *(snap_decode_stride / snap_msg_min_gap / snap_msg_min_span 2026-11-17 退役；snap_msg_recent / snap_structural_reserve 2026-11-18 v4 退役 —— 统一为 `snap_session_cap` + `snap_tail_keep`)* |
 //! | store | ram_pool_size | usize / 0(**宿主总池**,KV 与快照共享;0 = 关层) |
@@ -171,6 +172,9 @@ pub enum ModelFormat {
     Safetensors,
     /// AWQ pack-quantized 检查点
     Awq,
+    /// Qwen4 官方 block-FP8 目录（routed experts FP8 + PLE host）
+    #[serde(rename = "qwen4")]
+    Qwen4,
     /// GGUF 单文件
     Gguf,
 }
@@ -193,46 +197,53 @@ pub enum ParallelMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TpArMode {
-    /// 两核:v1 `stage`(写本端槽)+ `reduce`(读对端槽)
+    /// **两核**：`stage`(写本端槽) → `reduce`(读对端槽)；载荷不限
+    #[serde(rename = "stage-reduce")]
     #[default]
-    V1,
-    /// 非 fp8 载荷走单核融合(`owl_comm_ar_fused_*`);fp8 载荷仍 v1 两核
-    Fused,
-    /// 非 fp8 小包(≤256KiB)走 barrier-only AR-2;其余落 `Fused` / v1
-    Ar2,
-    /// AR-2 的 **push** 变体：本端把载荷写到对端槽（P2P store），再从
-    /// **本端**槽读回；与 `Ar2` 的 pull（写本端、读对端）相对。
+    StageReduce,
+    /// **单核融合**（stage+reduce 同核 + 尾部 rendezvous）；fp8 载荷仍走两核
+    #[serde(rename = "fused-rendezvous")]
+    FusedRendezvous,
+    /// **单核 barrier-only，pull**（写本端槽、读对端槽）；非 fp8 小包 ≤256KiB
+    #[serde(rename = "barrier-pull")]
+    BarrierPull,
+    /// **单核 barrier-only，push**（写对端槽、读本端槽；P2P store）；
+    /// 与 `BarrierPull` 相对。
     /// 目的：让两卡同时向对方发数据，减少对端读延迟与“一卡等另一卡”。
     /// **实测（2026-11-17，3090 TP2/d5/136k）：与 pull 中性（95.3 vs 94.6 t/s，
     /// 6.07 vs 6.13 J/tok）**；需 `PROT_READWRITE` peer alias。
-    /// ⚠️ **3080 对勿开**（P2P 写方向风险；保持 `ar2` pull）。
-    Ar2Push,
+    /// ⚠️ **3080 对勿开**（P2P 写方向风险；保持 `barrier-pull`）。
+    #[serde(rename = "barrier-push")]
+    BarrierPush,
 }
 
 impl TpArMode {
     /// 拓扑字符串(日志/`--print-config` 自证)
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::V1 => "v1",
-            Self::Fused => "fused",
-            Self::Ar2 => "ar2",
-            Self::Ar2Push => "ar2push",
+            Self::StageReduce => "stage-reduce",
+            Self::FusedRendezvous => "fused-rendezvous",
+            Self::BarrierPull => "barrier-pull",
+            Self::BarrierPush => "barrier-push",
         }
     }
 
     /// 融合核是否在场(`Fused`/`Ar2` 都自带 fused 回落)
     pub const fn uses_fused(self) -> bool {
-        matches!(self, Self::Fused | Self::Ar2 | Self::Ar2Push)
+        matches!(
+            self,
+            Self::FusedRendezvous | Self::BarrierPull | Self::BarrierPush
+        )
     }
 
     /// barrier-only AR-2 是否在场
     pub const fn uses_ar2(self) -> bool {
-        matches!(self, Self::Ar2 | Self::Ar2Push)
+        matches!(self, Self::BarrierPull | Self::BarrierPush)
     }
 
     /// AR-2 是否走 push（写对端槽、读本端槽）
     pub const fn uses_ar2_push(self) -> bool {
-        matches!(self, Self::Ar2Push)
+        matches!(self, Self::BarrierPush)
     }
 }
 
@@ -356,9 +367,8 @@ pub enum HeadQuant {
     /// 关闭(untied lm_head 保持 f16 直读;对照系)
     #[default]
     Off,
-    /// 装载期现场 RTN int4 g32 对称(zp≡8,marlin kU4;检查点不动)。
-    /// 质量†:HyperQwen GPTQ 口径 +0.6%PPL/GSM8K 不变;本地 RTN g32
-    /// 口径 A/B 恒等门已过(prose/数学逐字同,竖式同错=模型固有)
+    /// **已禁用（2026-12-08 用户裁决）**：lm_head 最低 q8，禁止 int4。
+    /// 枚举保留以解析历史配置文件，配置门会响亮拒绝。
     RtnInt4G32,
     /// **per-row 对称 int8**(P1.5-a,2026-10-20):`s_o = absmax/127`,
     /// `q = RN-even(w/s)`;装载期现算。m=1 走 `owl_gemv_i8w_bf16`
@@ -368,6 +378,22 @@ pub enum HeadQuant {
     RtnInt8Row,
     // 预留:GptqInt4G128(需自采 hidden states 产量化,另案)、
     // RtnInt8G128(中间档)——加值时同步 loader 映射与质量门台账
+}
+
+/// **稠密主干量化方案**（内部派生，**不是配置键**）。
+///
+/// 唯一真源 = `[model] quant`：Qwen4 + `w4a16`/`w4a8` ⇒ 稠密主干
+/// `W4a16`；其余 ⇒ `F16`。不再提供 `[model] dense_quant` 覆盖键 ——
+/// 该键曾让 `quant=w4a16` 的档实际跑 F16/I8。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DenseQuant {
+    #[default]
+    F16,
+    /// **W4A16（AWQ g32-sym，装载期 RTN）**：稠密主干（BF16 裸权重）在装载期
+    /// 现算 nibble + g32 scale，走既有 marlin kU4 核族；显存/每 token 读取
+    /// 约为 I8 的 1/2、F16 的 1/4。
+    W4a16,
 }
 
 /// **embedding 表量化方案**(model.embed_quant;P8 2026-10-22)。
@@ -384,6 +410,18 @@ pub enum EmbedQuant {
     /// per-row 对称 int8(q/s 派生键;装载期 RTN)
     I8,
 }
+
+/// 稠密主干计划由 `[model] quant` 派生（唯一真源；不再有 `dense_quant` 配置键）。
+pub fn dense_quant_of(quant: QuantScheme, format: ModelFormat) -> DenseQuant {
+    if format == ModelFormat::Qwen4
+        && matches!(quant, QuantScheme::W4a16 | QuantScheme::W4a8)
+    {
+        DenseQuant::W4a16
+    } else {
+        DenseQuant::F16
+    }
+}
+
 
 /// **主干量化方案**(model.quant;2026-10-17 由 `w4a8: bool` 升格 ——
 /// 量化方案是一等配置面,同 [`HeadQuant`] 先例)。
@@ -427,6 +465,9 @@ pub enum QuantScheme {
     /// `docs/arch/W4A8-算子家族-设计与施工.md`。
     #[serde(rename = "w4a8")]
     W4a8,
+    /// Qwen4 官方 FP8（只配 format = "qwen4"；expert bank 128×128 block scale）
+    #[serde(rename = "fp8")]
+    Fp8,
     // 加新方案 = 枚举值 + loader 映射(engine::quant_plan_of)+ 质量门台账;
     // **不要先加"未实现"的占位值**(2026-10-27 剪:w8a8i/w8a8f/w8a8 三个
     // 占位值只换来一条恒拒的 validate 分支)。
@@ -641,7 +682,7 @@ pub struct ParallelCfg {
     pub tp_ar: TpArMode,
     /// **TP 卡间通信通道**(2026-11-04;`p2p` | `host`)。
     /// `host` = pinned host-mapped 中转,专供**没有 P2P 驱动**的环境;
-    /// 与 `tp_ar` 正交(但当前 host 只支持 `tp_ar = "v1"`)。
+    /// 与 `tp_ar` 正交(但当前 host 只支持 `tp_ar = "stage-reduce"`)。
     #[serde(default)]
     pub tp_comm: TpCommMode,
 }
@@ -653,7 +694,7 @@ impl Default for ParallelCfg {
             device: Vec::new(),
             tp_ar_f8: false,
             tp_vocab_split: false,
-            tp_ar: TpArMode::V1,
+            tp_ar: TpArMode::StageReduce,
             tp_comm: TpCommMode::P2p,
         }
     }
@@ -735,6 +776,13 @@ pub struct VisionCfg {
     pub image_evict: bool,
     /// 图像段页对齐 pad 词(**必须恰 1 token**;空串 = 自动 `。`→` `→`\\n`)。
     pub image_evict_pad: String,
+    /// **视觉塔按 grid 捕获 CUDA 图**（2026-12-07，缺省 **true**）。
+    ///
+    /// 小网格（≤1024 patch）首次 eager 求值后捕获一张图，后续同 grid 的图片
+    /// 只 htod 像素 + 回放（host 固定成本 → ~0.6ms）；大图仍 eager。只对
+    /// **复制档塔**（`tp_world == 1`）生效；捕获失败自动回落 eager（该 grid
+    /// 标记不重试）。图根块归图的 slab，拷贝进缓存后**不 free**。
+    pub graph: bool,
 }
 
 impl Default for VisionCfg {
@@ -745,6 +793,7 @@ impl Default for VisionCfg {
             max_pixels: 0,
             image_evict: false,
             image_evict_pad: "。".to_string(),
+            graph: true,
         }
     }
 }
@@ -778,6 +827,11 @@ pub struct ModelCfg {
     /// `engine::quant_plan_of`)。**只作用于主干层** —— lm_head / 草稿 /
     /// mtp 各自独立 plan(选层排除在本仓是结构性的,不需要名字正则)。
     pub quant: QuantScheme,
+    /// Qwen4 PLE 注入（仅 `format = "qwen4"` 有意义；默认开）。
+    /// `false` = P0 smoke（不装载/不注入 PLE；输出非官方语义，仅接线门）。
+    /// **表的位置**（pinned / mmap / 磁盘）在 `[store.ple]`，不在本段。
+    #[serde(default = "default_true")]
+    pub qwen4_ple: bool,
 }
 
 /// **`vram_activation_reserve` 中属于图执行/warmup 的派生部分**(MiB)。
@@ -933,6 +987,10 @@ pub struct StoreCfg {
     pub kv: StoreKvCfg,
     /// GDN 行几何 + 状态快照子域（`[store.gdn]`）。
     pub gdn: StoreGdnCfg,
+    /// **MoE expert 权重的分层**（`[store.moe]`）：device 槽 → host → disk。
+    pub moe: StoreMoeCfg,
+    /// **PLE(n-gram) 表的位置**（`[store.ple]`）：pinned host / mmap。
+    pub ple: StorePleCfg,
 }
 
 impl Default for StoreCfg {
@@ -947,6 +1005,146 @@ impl Default for StoreCfg {
             no_reclaim: false,
             kv: StoreKvCfg::default(),
             gdn: StoreGdnCfg::default(),
+            moe: StoreMoeCfg::default(),
+            ple: StorePleCfg::default(),
+        }
+    }
+}
+
+/// **MoE expert 权重的分层**（`[store.moe]`；2026-12-05 用户裁决：expert 分层
+/// 归 store 子域，与 KV/GDN 同构）。
+///
+/// 当前实现 = 每层 `device_slots` 个 GPU 槽 + **全部** expert 常驻 pinned
+/// host（`host = "pinned"`）；不活跃 expert 由设备端 LRU 驱逐，miss 时 copy 核
+/// 直接读 host UVA。`mmap` 与磁盘层是路线图（见
+/// `docs/arch/qwen4-paged-experts-设计.md` §12.4.1），**未接线 ⇒ 拒启**。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StoreMoeCfg {
+    /// 开 Paged Experts（原 `[model] paged_experts`；Qwen4 专用）。
+    pub enabled: bool,
+    /// 每层 GPU 槽数（**与 `residency` 二选一**；1..=1024；E 上限 1024）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_slots: Option<usize>,
+    /// **专家驻留比例**（`(0,1]`；与 `device_slots` 二选一）。
+    ///
+    /// `residency = 0.8` ⇒ 每层 `round(E × 0.8)` 个槽驻留显存，其余留在 pinned host 层
+    /// —— 这是"显存放多少 / 内存放多少"的语义旋钮（对标 Strata 的 `--expert-cache N`
+    /// 槽数口径：`6400 / (40×256) = 0.625`）。绝对槽数留给需要精确对拍的场合；
+    /// 日常调参用比例，换模型/换 E 时不用重算。
+    ///
+    /// 不做"自动缩容到显存装得下"：装不下就由 boot 的显存账**响亮拒**（静默夹会让
+    /// 报出的驻留率对应不存在的槽）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency: Option<f32>,
+    /// host 层：`pinned`（pinned host UVA；当前唯一实现）。
+    /// `mmap` / `off` 是路线图，未接线 ⇒ boot 响亮拒（不做静默降级）。
+    pub host: String,
+    /// 磁盘层目录（空 = 关；非空 = 磁盘 tier，未接线 ⇒ 拒启）。
+    pub disk_dir: String,
+    /// 槽驱逐策略：`lru`（纯近期）| `lfu`（频率 + 近期；在线计数，带老化）。
+    pub evict: MoeEvict,
+    /// **按热度放置的 profile 文件**（空 = 关）：STRP v1 格式（Strata 兼容），
+    /// 每行一个 (layer, expert) 按路由频率降序。boot 时用它决定哪些 expert
+    /// 先占满 K 个槽（替代"按 id 顺序填前缀"）。
+    ///
+    /// 为什么：单卡 K<E 时，按 id 填 160 槽 ⇒ 每 chunk 每层缺 96 个 expert 全被
+    /// 路由到（≈6.7 GB/chunk 搬页）；按热度填 ⇒ 只缺冷专家（同卡对照
+    /// Strata 只搬 ~9 个/层/chunk）。2026-12-05 单卡实测差 4.7×。
+    pub profile: String,
+    /// **在线热度档落点**（空 = 关）：给路径 ⇒ 前填步末按本机真实路由统计
+    /// 写 STRP v1 文件（与 `[store.moe] profile` 同格式、同一族读写）。
+    /// 工作流：先全驻留跑一段真实流量 → 得到热度档 → 下次用 `profile = 该档`
+    /// 配 `residency < 1` 装载（热度放置）。
+    #[serde(default)]
+    pub heat_dump: String,
+    /// **CPU+GPU 协同**（P2；默认关）：SGLang KT 式 submit→GPU→sync。
+    /// 第一版硬要求 `[cuda] graph = false`。
+    #[serde(default)]
+    pub cpu_share: bool,
+    /// 前 N 个 expert 留 GPU；N < E，且必须等于 `device_slots`。
+    #[serde(default)]
+    pub cpu_gpu_experts: usize,
+    /// 每 token 最多推几个 expert 给 CPU；最后一层强制 0。
+    #[serde(default)]
+    pub cpu_max_deferred: usize,
+    /// CPU pool worker 数；0 = 物理核数-1（由引擎按机器算）。
+    #[serde(default)]
+    pub cpu_threads: usize,
+    /// CPU 数值路径：f32（严格）| i8（快，相对误差 ~0.6%）。
+    #[serde(default)]
+    pub cpu_math: MoeCpuMath,
+}
+
+/// `[store.moe] evict` 的取值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoeEvict {
+    /// 纯 LRU（lastuse 最小者先走；2026-12-05 前的唯一行为）。
+    Lru,
+    /// 频率优先：受害者 = `(hits 最小, lastuse 最小)`；hits 每 1024 步减半。
+    Lfu,
+}
+
+/// `[store.moe] cpu_math`：CPU 腿的数值路径。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoeCpuMath {
+    /// AVX2 f32（严格口径；CPU share 的默认）
+    #[default]
+    F32,
+    /// AVX2 per-group int8（~2×；相对误差 ~0.6%，仅冷 expert opt-in）
+    I8,
+}
+
+impl Default for StoreMoeCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device_slots: None,
+            residency: None,
+            host: "pinned".into(),
+            disk_dir: String::new(),
+            evict: MoeEvict::Lru,
+            profile: String::new(),
+            heat_dump: String::new(),
+            cpu_share: false,
+            cpu_gpu_experts: 0,
+            cpu_max_deferred: 0,
+            cpu_threads: 0,
+            cpu_math: MoeCpuMath::F32,
+        }
+    }
+}
+
+/// **PLE 表的落地方式**（`[store.ple] table`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PleTableTier {
+    /// 一整块 pinned host-mapped 段（UVA；GPU 查表核直读）。
+    Pinned,
+    /// 检查点 shard 的只读 mmap（page cache 支撑；host gather + H2D）。
+    Mmap,
+}
+
+/// **PLE(n-gram) 表的位置**（`[store.ple]`；2026-12-05）。
+///
+/// `pinned` = 47.68 GiB pinned 段（不可换出）；`mmap` = 文件映射
+/// （页可回收，host gather 每步 2–4 MiB H2D）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorePleCfg {
+    /// `pinned` | `mmap`。
+    pub table: PleTableTier,
+    /// 磁盘层目录（空 = 关；非空 = 磁盘 tier，未接线 ⇒ 拒启）。
+    pub disk_dir: String,
+}
+
+impl Default for StorePleCfg {
+    fn default() -> Self {
+        Self {
+            table: PleTableTier::Pinned,
+            disk_dir: String::new(),
         }
     }
 }
@@ -2391,6 +2589,10 @@ const OPTIONAL_SCHEMA_KEYS: &[&str] = &[
     "server.template_path",
     "spec.draft_path",
     "vision.path",
+    // `Option<usize>` + skip_serializing_if = None ⇒ 不在 schema 里，
+    // 但 Paged Experts 档必须显式给（`[store.moe] enabled = true` 时）。
+    "store.moe.device_slots",
+    "store.moe.residency",
 ];
 
 /// 递归比对:文件里有、schema 没有的键 = 多配（Option 键豁免）。
@@ -2581,12 +2783,12 @@ fn reject_retired_keys(v: &toml::Value) -> Result<(), String> {
         (
             "parallel",
             "tp_ar_fused",
-            "2026-10-27 单键化:改用 `[parallel] tp_ar = \"v1\" | \"fused\" | \"ar2\"`",
+            "2026-10-27 单键化:改用 `[parallel] tp_ar = \"stage-reduce\" | \"fused-rendezvous\" | \"barrier-pull\" | \"barrier-push\"`",
         ),
         (
             "parallel",
             "tp_ar2",
-            "2026-10-27 单键化:改用 `[parallel] tp_ar = \"v1\" | \"fused\" | \"ar2\"`",
+            "2026-10-27 单键化:改用 `[parallel] tp_ar = \"stage-reduce\" | \"fused-rendezvous\" | \"barrier-pull\" | \"barrier-push\"`",
         ),
     ];
     for (module, key, hint) in RETIRED {
@@ -3283,7 +3485,7 @@ impl OwlConfig {
             crate::device::DeviceSpec::parse(d)
                 .map_err(|e| format!("[parallel] device = {d:?}: {e}"))?;
         }
-        if par.tp_ar != TpArMode::V1 && par.mode != ParallelMode::Tensor {
+        if par.tp_ar != TpArMode::StageReduce && par.mode != ParallelMode::Tensor {
             return Err(format!(
                 "[parallel] tp_ar = \"{}\" 需 mode = \"tensor\"(单卡档无 TP 通信,档位无效)",
                 par.tp_ar.as_str()
@@ -3295,9 +3497,9 @@ impl OwlConfig {
                 par.tp_comm.as_str()
             ));
         }
-        if par.tp_comm == TpCommMode::Host && par.tp_ar != TpArMode::V1 {
+        if par.tp_comm == TpCommMode::Host && par.tp_ar != TpArMode::StageReduce {
             return Err(format!(
-                "[parallel] tp_comm = \"host\" 当前只支持 tp_ar = \"v1\"(实得 \"{}\");\
+                "[parallel] tp_comm = \"host\" 当前只支持 tp_ar = \"stage-reduce\"(实得 \"{}\");\
                  fused/ar2 的 host 腿尚未验收,响亮拒启",
                 par.tp_ar.as_str()
             ));
@@ -3323,6 +3525,23 @@ impl OwlConfig {
             }
             // NVFP4 是权重+激活的块缩放格式(白名单族之一;safetensors 目录)
             (ModelFormat::Safetensors, QuantScheme::Nvfp4) => {}
+            (ModelFormat::Qwen4, QuantScheme::Fp8) => {}
+            // Qwen4 AWQ-INT4（g32）：routed experts 预量化；dense 主干 BF16。
+            // 只与 [store.moe] enabled 组合（全驻留 AWQ 未接线）。
+            // `w4a16` = 同一 AWQ bank、专家 GEMM 只做反量化（`PagedQuant::AwqG32`，
+            // boot 已有该映射）—— 它是 W4A8 的对照档，基线测量必须能起。
+            (ModelFormat::Qwen4, QuantScheme::W4a8 | QuantScheme::W4a16) => {}
+            (ModelFormat::Qwen4, q) => {
+                return Err(format!(
+                    "[model] format = \"qwen4\" 的 quant 只认 fp8 / w4a8 / w4a16，实得 {q:?}"
+                ));
+            }
+            (_, QuantScheme::Fp8) => {
+                return Err(format!(
+                    "[model] quant = \"fp8\" 只配 format = \"qwen4\"（Qwen4 官方 FP8），实得 format = {:?}",
+                    self.model.format
+                ));
+            }
             (_, QuantScheme::Nvfp4) => {
                 return Err(format!(
                     "[model] quant = \"nvfp4\" 只配 format = \"safetensors\"(NVFP4 块缩放权重),实得 format = {:?}",
@@ -3338,6 +3557,114 @@ impl OwlConfig {
             }
             _ => {}
         }
+        // **MoE expert 分层**（`[store.moe]`）：显式声明设备槽；host/disk
+        // 只接已实现的档位，未接线的值**响亮拒**（不做静默降级）。
+        if self.store.moe.enabled {
+            if self.model.format != ModelFormat::Qwen4
+                || !matches!(
+                    self.model.quant,
+                    QuantScheme::Fp8 | QuantScheme::W4a8 | QuantScheme::W4a16
+                )
+            {
+                return Err(format!(
+                    "[store.moe] enabled 只配 format = \"qwen4\" + quant = \"fp8\"|\"w4a8\"|\"w4a16\"，实得 {:?}/{:?}",
+                    self.model.format, self.model.quant
+                ));
+            }
+            match (self.store.moe.device_slots, self.store.moe.residency) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "[store.moe] device_slots 与 residency 是同一件事的两种写法，只能给一个"
+                            .to_string(),
+                    );
+                }
+                (Some(k), None) if (1..=1024).contains(&k) => {}
+                (Some(k), None) => {
+                    return Err(format!("[store.moe] device_slots = {k} 必须在 [1,1024]"));
+                }
+                (None, Some(r)) if r > 0.0 && r <= 1.0 && r.is_finite() => {}
+                (None, Some(r)) => {
+                    return Err(format!(
+                        "[store.moe] residency = {r} 必须在 (0,1]（= 驻留显存的专家比例）"
+                    ));
+                }
+                (None, None) => {
+                    return Err(
+                        "[store.moe] enabled = true 必须给 residency（比例）或 device_slots（绝对槽数）"
+                            .to_string(),
+                    );
+                }
+            }
+        } else if self.store.moe.device_slots.is_some() || self.store.moe.residency.is_some() {
+            return Err(
+                "[store.moe] device_slots / residency 只在 enabled = true 时有效（不静默忽略）"
+                    .to_string(),
+            );
+        }
+        if self.store.moe.host != "pinned" {
+            return Err(format!(
+                "[store.moe] host = {:?} 未接线（只接 \"pinned\"；mmap/off 是路线图）",
+                self.store.moe.host
+            ));
+        }
+        if !self.store.moe.disk_dir.is_empty() {
+            return Err(
+                "[store.moe] disk_dir 非空 = 磁盘层，未接线（当前 host 装全部 expert）".to_string(),
+            );
+        }
+        // CPU+GPU 协同（P2）：第一版只接 eager；GPU 子 bank 必须显式给槽数，
+        // 且 GPU expert 数必须等于槽数（否则 CPU 分界和 paged copy 各说各话）。
+        if self.store.moe.cpu_share {
+            if self.cuda.graph {
+                return Err(
+                    "[store.moe] cpu_share = true 要求 [cuda] graph = false（层内 host submit/sync 不能进图）"
+                        .to_string(),
+                );
+            }
+            if self.store.moe.cpu_gpu_experts == 0 {
+                return Err("[store.moe] cpu_share 必须给 cpu_gpu_experts > 0".to_string());
+            }
+            if self.store.moe.cpu_threads > 256 {
+                return Err(format!(
+                    "[store.moe] cpu_threads = {} 超过 256",
+                    self.store.moe.cpu_threads
+                ));
+            }
+            if !self.store.moe.profile.is_empty() {
+                return Err(
+                    "[store.moe] cpu_share 第一版不支持 profile（GPU 子 bank 必须按 id 前 N 放置）"
+                        .to_string(),
+                );
+            }
+        } else if self.store.moe.cpu_gpu_experts != 0
+            || self.store.moe.cpu_max_deferred != 0
+            || self.store.moe.cpu_threads != 0
+            || self.store.moe.cpu_math != MoeCpuMath::F32
+        {
+            return Err("[store.moe] cpu_* 只在 cpu_share = true 时有效（不静默忽略）".to_string());
+        }
+        if !self.store.ple.disk_dir.is_empty() {
+            return Err("[store.ple] disk_dir 非空 = 磁盘层，未接线".to_string());
+        }
+        // AWQ 没有全驻留臂：必须开 store.moe（否则会到装载期才报）。
+        if self.model.format == ModelFormat::Qwen4
+            && self.model.quant == QuantScheme::W4a8
+            && !self.store.moe.enabled
+        {
+            return Err(
+                "[model] qwen4 + w4a8 只接 Paged Experts：[store.moe] enabled = true".to_string(),
+            );
+        }
+
+        // **lm_head 精度下限（2026-12-08 用户裁决）**：最低 q8（int8/F16），
+        // 禁止 int4。枚举保留给历史配置解析，但配置门一律拒。
+        if matches!(self.model.head_quant, HeadQuant::RtnInt4G32) {
+            return Err(
+                "[model] head_quant = rtn-int4-g32 已禁用：lm_head 最低 q8（int8/F16）"
+                    .to_string(),
+            );
+        }
+
         // **头/表量化 × 骨架源的约束**(2026-10-28 review):
         //
         // `lm_head.i8q/i8s`(以及表的 q/s)是 **AWQ 源装载期现算的派生键**
@@ -3345,8 +3672,15 @@ impl OwlConfig {
         // 旧行为:整条量化链在 safetensors 档被**静默忽略**(loader 里写死 F16),
         // 配了跟没配一样;现在配置面真生效 ⇒ 必须在 boot 前把配不出来的组合拒掉,
         // 不能让它跑到装载期才报“缺键”。
-        if matches!(self.model.format, ModelFormat::Safetensors) {
-            if !matches!(self.model.head_quant, HeadQuant::Off) {
+        if matches!(
+            self.model.format,
+            ModelFormat::Safetensors | ModelFormat::Qwen4
+        ) {
+            // Qwen4 的 `Qwen4BankSource` 从 F16 基权重现派生 i8q/i8s
+            // （2026-12-06）；只放行 per-row int8，其余头方案仍要 AWQ 源。
+            let qwen4_i8_head = self.model.format == ModelFormat::Qwen4
+                && matches!(self.model.head_quant, HeadQuant::RtnInt8Row);
+            if !matches!(self.model.head_quant, HeadQuant::Off) && !qwen4_i8_head {
                 return Err(format!(
                     "[model] head_quant = {:?} 需要 AWQ 源(AWQ 源装载期从 bf16 现算 `lm_head.i8q/i8s`),\
                      format = \"safetensors\" 没有这两个派生键 —— 请设 head_quant = \"off\"\
@@ -4051,27 +4385,32 @@ mod retired_pool_keys {
 mod tp_ar_tests {
     use super::*;
 
-    /// `tp_ar` 三档:缺省 v1;非 v1 需 TP;字面量严格(打错 = 拒启)。
+    /// `tp_ar` 四档:缺省 stage-reduce;非缺省需 TP;字面量严格(打错 = 拒启)。
     #[test]
-    fn tp_ar_defaults_to_v1_and_requires_tensor() {
+    fn tp_ar_defaults_to_stage_reduce_and_requires_tensor() {
         let c = OwlConfig::from_toml_str("[runtime]\nmax_context_length = 128\n").expect("解析");
-        assert_eq!(c.parallel.tp_ar, TpArMode::V1, "缺省必须 v1(逐字节旧行为)");
-        let e = OwlConfig::from_toml_str("[parallel]\ntp_ar = \"ar2\"\n").expect_err("单卡必须拒");
+        assert_eq!(
+            c.parallel.tp_ar,
+            TpArMode::StageReduce,
+            "缺省必须 stage-reduce(逐字节旧行为)"
+        );
+        let e = OwlConfig::from_toml_str("[parallel]\ntp_ar = \"barrier-pull\"\n")
+            .expect_err("单卡必须拒");
         assert!(e.contains("tensor"), "拒语应点名 tensor: {e}");
         let c = OwlConfig::from_toml_str(
-            "[parallel]\nmode = \"tensor\"\ndevice = [\"41:00.0\", \"42:00.0\"]\ntp_ar = \"ar2\"\n",
+            "[parallel]\nmode = \"tensor\"\ndevice = [\"41:00.0\", \"42:00.0\"]\ntp_ar = \"barrier-pull\"\n",
         )
-        .expect("TP2 + ar2 合法");
-        assert_eq!(c.parallel.tp_ar, TpArMode::Ar2);
+        .expect("TP2 + barrier-pull 合法");
+        assert_eq!(c.parallel.tp_ar, TpArMode::BarrierPull);
         assert!(c.parallel.tp_ar.uses_fused() && c.parallel.tp_ar.uses_ar2());
-        assert!(!TpArMode::V1.uses_fused() && !TpArMode::Fused.uses_ar2());
+        assert!(!TpArMode::StageReduce.uses_fused() && !TpArMode::FusedRendezvous.uses_ar2());
         let c = OwlConfig::from_toml_str(
-            "[parallel]\nmode = \"tensor\"\ndevice = [\"41:00.0\", \"42:00.0\"]\ntp_ar = \"ar2push\"\n",
+            "[parallel]\nmode = \"tensor\"\ndevice = [\"41:00.0\", \"42:00.0\"]\ntp_ar = \"barrier-push\"\n",
         )
-        .expect("TP2 + ar2push 合法");
-        assert_eq!(c.parallel.tp_ar, TpArMode::Ar2Push);
+        .expect("TP2 + barrier-push 合法");
+        assert_eq!(c.parallel.tp_ar, TpArMode::BarrierPush);
         assert!(c.parallel.tp_ar.uses_ar2() && c.parallel.tp_ar.uses_ar2_push());
-        assert!(!TpArMode::Ar2.uses_ar2_push() && !TpArMode::V1.uses_ar2_push());
+        assert!(!TpArMode::BarrierPull.uses_ar2_push() && !TpArMode::StageReduce.uses_ar2_push());
     }
 
     /// 旧四布尔(含已退役的 push / one_stage)必须**响亮拒**,不留第二套接口。
@@ -4108,10 +4447,10 @@ mod tp_comm_tests {
         .expect("TP2 + host 合法");
         assert_eq!(c.parallel.tp_comm, TpCommMode::Host);
         let e = OwlConfig::from_toml_str(
-            "[parallel]\nmode = \"tensor\"\ndevice = [\"41:00.0\", \"42:00.0\"]\ntp_comm = \"host\"\ntp_ar = \"fused\"\n",
+            "[parallel]\nmode = \"tensor\"\ndevice = [\"41:00.0\", \"42:00.0\"]\ntp_comm = \"host\"\ntp_ar = \"fused-rendezvous\"\n",
         )
         .expect_err("host+fused 暂拒");
-        assert!(e.contains("v1"), "拒语应点名 v1: {e}");
+        assert!(e.contains("stage-reduce"), "拒语应点名 stage-reduce: {e}");
         assert!(OwlConfig::from_toml_str("[parallel]\ntp_comm = \"shm\"\n").is_err());
     }
 }

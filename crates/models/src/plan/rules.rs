@@ -230,6 +230,16 @@ pub fn rule_of(key: &str) -> WeightRule {
     if tail(k, "in_proj_qkvz") {
         return WeightRule::SegmentedCol(SegKind::QKVZ);
     }
+    // Qwen4 / GGUF split 臂：`in_proj_qkv` = q|k|v（层声明段长），
+    // `in_proj_z` = V 输出。缺这两条会静默落 Replicate，TP 时源全量
+    // 与本地 head 形状对不上。
+    if tail(k, "in_proj_qkv") {
+        // 与 conv1d 同构的 q|k|v 三段；段长由 GDN 层在 Want.segments 声明。
+        return WeightRule::SegmentedCol(SegKind::ConvQKV);
+    }
+    if tail(k, "in_proj_z") {
+        return WeightRule::UniformCol;
+    }
     if tail(k, "in_proj_a") || tail(k, "in_proj_b") {
         return WeightRule::PerHead;
     }

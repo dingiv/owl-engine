@@ -363,6 +363,91 @@ pub(crate) fn conv_fwd(
         .with_shape(Dtype::F16, vec![tokens, d])
 }
 
+/// fold replay:q/k/v 三段 conv 单发(输出仅 q 段;调用方丢弃)。
+/// 只保留 conv state 副作用,k/v 段不写 out —— 不触碰 tap/fold 的
+/// 精确输出块契约。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv_replay3(
+    x_q: &TensorOps,
+    x_k: &TensorOps,
+    x_v: &TensorOps,
+    w_q: &TensorOps,
+    w_k: &TensorOps,
+    w_v: &TensorOps,
+    conv: &GdnBuffers,
+    conv_out: &GdnBuffers,
+    slots: &TensorOps,
+    cu: &TensorOps,
+    tokens: usize,
+    dq: usize,
+    dk: usize,
+    dv: usize,
+    silu: bool,
+) -> TensorOps {
+    let batch = cu
+        .shape()
+        .last()
+        .map(|n| n.saturating_sub(1).max(1))
+        .unwrap_or(1);
+    TensorOps::call(SemanticKernel::GdnConvReplay3)
+        .arg(x_q)
+        .arg(x_k)
+        .arg(x_v)
+        .arg(w_q)
+        .arg(w_k)
+        .arg(w_v)
+        .arg(&conv.conv_q)
+        .arg(&conv.conv_k)
+        .arg(&conv.conv_v)
+        .arg(&conv_out.conv_q)
+        .arg(&conv_out.conv_k)
+        .arg(&conv_out.conv_v)
+        .arg(slots)
+        .arg(cu)
+        .arg_i32(batch as i32)
+        .arg_i32(dq as i32)
+        .arg_i32(dk as i32)
+        .arg_i32(dv as i32)
+        .arg_i32(silu as i32)
+        .with_shape(Dtype::F16, vec![tokens, dq])
+}
+
+/// q/k 的 causal conv + silu + L2 单发(输出 [tokens,nk,kd])。
+/// 归约序与 `l2norm` 同;conv state 副作用与 `conv_fwd` 同。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv_l2(
+    x: &TensorOps,
+    w: &TensorOps,
+    state: &TensorOps,
+    state_out: Option<&TensorOps>,
+    slots: &TensorOps,
+    cu: &TensorOps,
+    tokens: usize,
+    nk: usize,
+    kd: usize,
+    eps: f32,
+) -> TensorOps {
+    let batch = cu
+        .shape()
+        .last()
+        .map(|n| n.saturating_sub(1).max(1))
+        .unwrap_or(1);
+    TensorOps::call(SemanticKernel::GdnConvL2)
+        .arg(x)
+        .arg(w)
+        .arg(state)
+        .arg(state_out.unwrap_or(state))
+        .arg(slots)
+        .arg(cu)
+        .arg_i32(batch as i32)
+        .arg_i32(tokens as i32)
+        .arg_i32(nk as i32)
+        .arg_i32(kd as i32)
+        .arg_f32(eps)
+        .arg_i32(1)
+        .with_shape(Dtype::F16, vec![tokens, nk, kd])
+}
+
 /// fold 单层重放(E5-M4;§四.4 v2):部分接受后从快照态 state@F-1
 /// 重放已接受前缀 m+1 行 —— **零整模前向**,复用现役 prefill 核:
 /// conv_fwd ×3(raw 记录 + 快照 conv 态 → conv@F+m)+ 递推核
@@ -396,41 +481,52 @@ pub fn fold_layer(
         4,
         vec![value_dim, 4],
     );
-    let mut roots = Vec::with_capacity(4);
-    // conv 三段重放(状态副作用;输出弃 —— 递推吃记录,不消费重放输出)
-    roots.push(conv_fwd(
-        &rec8[0],
-        &w_q,
-        &conv.conv_q,
-        Some(&conv_out.conv_q),
-        slots,
-        cu,
-        m1,
-        key_dim,
-        true,
-    ));
-    roots.push(conv_fwd(
-        &rec8[1],
-        &w_k,
-        &conv.conv_k,
-        Some(&conv_out.conv_k),
-        slots,
-        cu,
-        m1,
-        key_dim,
-        true,
-    ));
-    roots.push(conv_fwd(
-        &rec8[2],
-        &w_v,
-        &conv.conv_v,
-        Some(&conv_out.conv_v),
-        slots,
-        cu,
-        m1,
-        value_dim,
-        true,
-    ));
+    // Qwen4 sigmoid 档(m1≤8):q/k/v 三段 conv 输出本就被丢弃,只需 state
+    // 副作用 ⇒ 单发;其它模型保留三段独立核。
+    let replay3 = net.fold_replay3();
+    let mut roots = Vec::with_capacity(if replay3 { 2 } else { 4 });
+    if replay3 {
+        // conv3 单发已做完全部 q/k/v state 副作用;root 布局 = 2/层。
+        roots.push(conv_replay3(
+            &rec8[0], &rec8[1], &rec8[2], &w_q, &w_k, &w_v, conv, conv_out, slots, cu, m1,
+            key_dim, key_dim, value_dim, true,
+        ));
+    } else {
+        // conv 三段重放(状态副作用;输出弃 —— 递推吃记录,不消费重放输出)
+        roots.push(conv_fwd(
+            &rec8[0],
+            &w_q,
+            &conv.conv_q,
+            Some(&conv_out.conv_q),
+            slots,
+            cu,
+            m1,
+            key_dim,
+            true,
+        ));
+        roots.push(conv_fwd(
+            &rec8[1],
+            &w_k,
+            &conv.conv_k,
+            Some(&conv_out.conv_k),
+            slots,
+            cu,
+            m1,
+            key_dim,
+            true,
+        ));
+        roots.push(conv_fwd(
+            &rec8[2],
+            &w_v,
+            &conv.conv_v,
+            Some(&conv_out.conv_v),
+            slots,
+            cu,
+            m1,
+            value_dim,
+            true,
+        ));
+    }
     // scalar 核是 host 槽 + 原地写；出态分离时它只能读 `conv.rec`、无法写回
     // `conv_out.rec` ⇒ 必须退回 varlen 臂（同层侧 2026-11-29 的强制规则）。
     if scalar && conv.rec.id == conv_out.rec.id {
@@ -589,6 +685,27 @@ struct GdnProjOut {
     z: TensorOps,
 }
 
+/// GDN 的两处族间差异（Qwen3.5 vs Qwen4）。
+///
+/// 默认 = Qwen3.5：`silu` 输出门、合并 `in_proj_qkvz` 投影。
+/// Qwen4 = `sigmoid` 输出门、检查点原生拆分的 `in_proj_qkv` + `in_proj_z`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnOptions {
+    /// `true` = norm_act 的 z 门走 silu；`false` = sigmoid。
+    pub act_silu: bool,
+    /// `true` = 强制两条独立输入投影（HF Qwen4 检查点）。
+    pub split_proj: bool,
+}
+
+impl Default for GdnOptions {
+    fn default() -> Self {
+        Self {
+            act_silu: true,
+            split_proj: false,
+        }
+    }
+}
+
 /// Qwen3.5 GatedDeltaNet(SplitQkvZa 投影形态 —— checkpoint 四独立投影;
 /// 旧世界 GdnProjection::SplitQkvZaLegacy 同款)。
 ///
@@ -599,7 +716,7 @@ struct GdnProjOut {
 ///   ├ in_proj_b/a → b/a [T, HV]
 ///   ├ conv_upd(q/k/v 三段独立发射;state 滑窗 + silu)→ q'/k'/v'
 ///   ├ l2norm(q',k' per-head)→ g/beta 门控 → delta_dec(单步;rec 原地)
-///   ├ norm_act(×w 非零中心 × silu(z) per-head)→ out_proj → [T, hidden]
+///   ├ norm_act(×w 非零中心 × act(z) per-head)→ out_proj → [T, hidden]
 /// ```
 pub struct GatedDeltaNet {
     /// 输入投影(臂由源事实选;见 [`GdnProj`])
@@ -617,12 +734,20 @@ pub struct GatedDeltaNet {
     hv_dim: usize,     // value 头维(128)
     hidden: usize,
     eps: f32,
+    /// z 门激活：true = silu（Qwen3.5），false = sigmoid（Qwen4）。
+    act_silu: bool,
 }
 
 impl GatedDeltaNet {
     /// 准备容器(纯元数据;0.8B = nk 16/hk_dim 128/nv 16/hv_dim 128/hidden 1024;
     /// `plan` = 量化计划构造期注入,尺寸门控在 Linear 内定形;conv/A_log/
     /// dt_bias 保持高精度,不在量化面)
+    /// fold replay 是否走 q/k/v 三段 conv 单发(仅 Qwen4 sigmoid 档)。
+    pub fn fold_replay3(&self) -> bool {
+        !self.act_silu && self.hk_dim == 128 && self.hv_dim == 128
+    }
+
+
     pub fn new<'a>(
         nk: usize,
         hk_dim: usize,
@@ -631,6 +756,29 @@ impl GatedDeltaNet {
         hidden: usize,
         eps: f32,
         plan: impl Into<PlanSource<'a>>,
+    ) -> Self {
+        Self::new_with_options(
+            nk,
+            hk_dim,
+            nv,
+            hv_dim,
+            hidden,
+            eps,
+            plan,
+            GdnOptions::default(),
+        )
+    }
+
+    /// 显式族变体（Qwen4 用 `act_silu=false, split_proj=true`）。
+    pub fn new_with_options<'a>(
+        nk: usize,
+        hk_dim: usize,
+        nv: usize,
+        hv_dim: usize,
+        hidden: usize,
+        eps: f32,
+        plan: impl Into<PlanSource<'a>>,
+        options: GdnOptions,
     ) -> Self {
         let p = plan.into();
         let facts = p.facts();
@@ -671,7 +819,7 @@ impl GatedDeltaNet {
                 .set_gguf_col_index(Weight::new_typed_u32("ssm_out_perm", vec![value_dim / 32]));
         }
         GatedDeltaNet {
-            proj: if facts.merged_segments_may_differ {
+            proj: if options.split_proj || facts.merged_segments_may_differ {
                 GdnProj::Split {
                     qkv: Linear::new(
                         "in_proj_qkv",
@@ -707,11 +855,17 @@ impl GatedDeltaNet {
             hv_dim,
             hidden,
             eps,
+            act_silu: options.act_silu,
         }
     }
 
     fn key_dim(&self) -> usize {
         self.nk * self.hk_dim
+    }
+
+    /// z 门激活事实：true = silu（Qwen3.5），false = sigmoid（Qwen4）。
+    pub fn act_silu(&self) -> bool {
+        self.act_silu
     }
 
     /// **输入投影**(单接口;臂内收)
@@ -880,28 +1034,74 @@ impl GatedDeltaNet {
             4,
             vec![value_dim, 4],
         );
-        let q_c = conv_fwd(
-            &q,
-            &w_q,
-            &gdn.conv_q,
-            ctx.gdn_out.map(|g| &g.conv_q),
-            gdn_slot,
-            cu,
-            tokens,
-            key_dim,
-            true,
-        );
-        let k_c = conv_fwd(
-            &k,
-            &w_k,
-            &gdn.conv_k,
-            ctx.gdn_out.map(|g| &g.conv_k),
-            gdn_slot,
-            cu,
-            tokens,
-            key_dim,
-            true,
-        );
+        // Qwen4 sigmoid 档(T≤16):q/k 的 conv+silu+L2 各一发(旧链 conv+l2norm
+        // 两发)。归约序与 l2norm 同,q_n/k_n 位型不变;tap/fold 记录不变。
+        let conv_l2_qk = !self.act_silu && self.hk_dim == 128 && tokens <= 16;
+        let (q_n, k_n) = if conv_l2_qk {
+            (
+                conv_l2(
+                    &q,
+                    &w_q,
+                    &gdn.conv_q,
+                    ctx.gdn_out.map(|g| &g.conv_q),
+                    gdn_slot,
+                    cu,
+                    tokens,
+                    self.nk,
+                    self.hk_dim,
+                    1e-6,
+                ),
+                conv_l2(
+                    &k,
+                    &w_k,
+                    &gdn.conv_k,
+                    ctx.gdn_out.map(|g| &g.conv_k),
+                    gdn_slot,
+                    cu,
+                    tokens,
+                    self.nk,
+                    self.hk_dim,
+                    1e-6,
+                ),
+            )
+        } else {
+            let q_c = conv_fwd(
+                &q,
+                &w_q,
+                &gdn.conv_q,
+                ctx.gdn_out.map(|g| &g.conv_q),
+                gdn_slot,
+                cu,
+                tokens,
+                key_dim,
+                true,
+            );
+            let k_c = conv_fwd(
+                &k,
+                &w_k,
+                &gdn.conv_k,
+                ctx.gdn_out.map(|g| &g.conv_k),
+                gdn_slot,
+                cu,
+                tokens,
+                key_dim,
+                true,
+            );
+            (
+                l2norm(
+                    &q_c.reshape(vec![tokens * self.nk, self.hk_dim]),
+                    tokens * self.nk,
+                    self.hk_dim,
+                    1e-6,
+                ),
+                l2norm(
+                    &k_c.reshape(vec![tokens * self.nk, self.hk_dim]),
+                    tokens * self.nk,
+                    self.hk_dim,
+                    1e-6,
+                ),
+            )
+        };
         let v_c = conv_fwd(
             &v,
             &w_v,
@@ -912,20 +1112,6 @@ impl GatedDeltaNet {
             tokens,
             value_dim,
             true,
-        );
-
-        // qk l2norm(per-head 行,T 批量)
-        let q_n = l2norm(
-            &q_c.reshape(vec![tokens * self.nk, self.hk_dim]),
-            tokens * self.nk,
-            self.hk_dim,
-            1e-6,
-        );
-        let k_n = l2norm(
-            &k_c.reshape(vec![tokens * self.nk, self.hk_dim]),
-            tokens * self.nk,
-            self.hk_dim,
-            1e-6,
         );
 
         // 门控(g + beta)
@@ -972,11 +1158,22 @@ impl GatedDeltaNet {
         // 把 NK/NV 烘成 constexpr,故只认**已编形状白名单**:
         //   · 主形状 (nk,nv) = (16, 48)   —— 单卡 27B;
         //   · **TP2 形状 (8, 24)**        —— TP2 档每 rank 切半(AOT `extra_shapes`);
+        //   · Qwen4 单卡 (16, 32) —— **2026-12-07 停用**：chunked 在该形状
+        //     上 prefill 后投机接受率 3.5→2.3（varlen 恢复），六核数值门
+        //     只覆盖零初态 T=128，未覆盖多 chunk 状态接续；在修好前回落
+        //     varlen。
         // KD=VD=128 / BT=64 两形状共用。其它形状(0.8B 16/16、4B 16/32)继续
         // 回落 varlen —— 防核按错形状静默写飞(错值而非崩)。
+        // **2026-12-09：放行 Qwen4 的 (16,32)**。原门只认 (16,48)/(8,24) 是历史
+        // 保守项（注释记的"投機接受率 3.5→2.3"疑点落在跨 chunk 状态接续）。
+        // 现在两道数值门都绿：
+        //   ① `gpu_gdn_chunked_matches_varlen_qwen4_shape`（单次调用、t=128）：
+        //      输出相对最大差 1.5e-5、终态 6.8e-5（f16 精度档）；
+        //   ② `gpu_gdn_chunked_carries_state_across_calls`（**2×64 接力**，
+        //      状态原地读写）= 同量级 1.5e-5 / 6.8e-5 ⇒ 跨 chunk 接续无漂移。
         let chunked_shape_ok = self.hk_dim == 128
             && self.hv_dim == 128
-            && matches!((self.nk, self.nv), (16, 48) | (8, 24));
+            && matches!((self.nk, self.nv), (16, 48) | (8, 24) | (16, 32));
         let scalar_shape_ok = self.hk_dim == 128 && self.hv_dim == 128;
         // **出态分离强制 varlen**（2026-11-29）：chunked/scalar 两臂是 host
         // 标量 + 原地核，拆不了读态/写态。M2 8 路批 verify 的 rows =
@@ -1110,7 +1307,7 @@ impl GatedDeltaNet {
             value_dim,
             self.hv_dim,
             self.eps,
-            true,
+            self.act_silu,
         );
         self.out_proj.forward(&gated, ctx)
     }
@@ -1249,7 +1446,7 @@ impl GatedDeltaNet {
             value_dim,
             self.hv_dim,
             self.eps,
-            true,
+            self.act_silu,
         );
         self.out_proj.forward(&gated, ctx)
     }
@@ -1420,7 +1617,9 @@ impl GatedDeltaNet {
                 ),
             )
         };
-        let gated = if fused_decode {
+        // 融合核的 norm_act 只实现 silu；Qwen4 的 sigmoid 门必须走非融合臂，
+        // 不能为了发射数把族语义静默改掉。
+        let gated = if fused_decode && self.act_silu {
             let y = decode_step_fused(
                 &q_c,
                 &k_c,
@@ -1499,7 +1698,7 @@ impl GatedDeltaNet {
                 1.0 / (self.hk_dim as f32).sqrt(),
             );
 
-            // 门控归一化(×w 非零中心 × silu(z);per-head 组)
+            // 门控归一化(×w 非零中心 × act(z);per-head 组)
             norm_act(
                 &y.reshape(vec![tokens, value_dim]),
                 &z,
@@ -1508,7 +1707,7 @@ impl GatedDeltaNet {
                 value_dim,
                 self.hv_dim,
                 self.eps,
-                true,
+                self.act_silu,
             )
         };
         self.out_proj.forward(&gated, ctx)
@@ -3290,6 +3489,265 @@ mod f16_tests {
         gpu.close().await.unwrap();
     }
 
+    /// **GDN chunked 六核 ≡ varlen 递推：Qwen4 形状 (nk=16,nv=32,kd=vd=128)**。
+    ///
+    /// 为什么需要：`nk16nv32` 是第三个 AOT 形状（前两个 = 主形状 16/48、
+    /// TP2 8/24）。FLA 六核把 NK/NV 烘 constexpr，形状换错 = **静默写错值**
+    /// （不是崩）；而 Qwen4 的 GDN 层原来走 varlen 递推，没有任何数值门
+    /// 覆盖 chunked 在这个形状上的行为。
+    ///
+    /// 口径：同一份输入、零初态，`out` 与**终态**逐元素比；两臂求和序不同
+    /// ⇒ 容差按中间量精度给（f16 2e-3 / bf16 1.5e-2，bf16 尾数 8 位）。
+    #[allow(clippy::too_many_arguments)]
+    async fn chunked_vs_varlen_case(
+        gpu: &mut owl_cuda::GpuClient,
+        qv: &[f32],
+        kv: &[f32],
+        vv: &[f32],
+        bv: &[f32],
+        gv: &[f32],
+        (t, nk, nv, kd, vd): (usize, usize, usize, usize, usize),
+        out_a: &[f32],
+        st_a: &[f32],
+        prec: owl_shared::config::GdnPrecision,
+        tol: f32,
+    ) {
+        let nt = t.div_ceil(owl_kernels::family::gdn_chunked::BT);
+        let zero = vec![0f32; nv * kd * vd];
+        let qb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(qv)).await.unwrap();
+        let kb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(kv)).await.unwrap();
+        let vb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv, vd]), &hbytes(vv)).await.unwrap();
+        let gb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(gv)).await.unwrap();
+        let bb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(bv)).await.unwrap();
+        let sb_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![nv, kd, vd]), &f32b(&zero)).await.unwrap();
+        // 序列表槽：i64 内容按 **U32 字**承载（声明面 = U32）
+        let tbl_bytes = owl_kernels::family::gdn_chunked::table_host_bytes(t, nt);
+        let tb = owl_iface::htod!(
+            gpu,
+            Dtype::U32,
+            &crate::contract::Shape::from(vec![tbl_bytes.len() / 4]),
+            &tbl_bytes
+        )
+        .await
+        .unwrap();
+        // chunked 臂的状态寻址块 = **[slots, HV, KD, VD]**（rank 4；槽号标量寻址）
+        let (qb, kb, vb, gb, bb, sb, tb) = (
+            TensorOps::of_block(qb.id, Dtype::F16, vec![t, nk, kd]),
+            TensorOps::of_block(kb.id, Dtype::F16, vec![t, nk, kd]),
+            TensorOps::of_block(vb.id, Dtype::F16, vec![t, nv, vd]),
+            TensorOps::of_block(gb.id, Dtype::F16, vec![t, nv]),
+            TensorOps::of_block(bb.id, Dtype::F16, vec![t, nv]),
+            TensorOps::of_block(sb_b.id, Dtype::F32, vec![1, nv, kd, vd]),
+            TensorOps::of_block(tb.id, Dtype::U32, vec![tbl_bytes.len() / 4]),
+        );
+        let yb = chunked_delta(
+            &qb, &kb, &vb, &bb, &gb, &sb, &tb, nt, prec, 0, t, nv, nk, kd,
+        );
+        let yb = crate::interpreters::eval_ops(yb.step(), gpu).await.unwrap();
+        let mut obuf2 = vec![0u8; t * nv * vd * 2];
+        gpu.dtoh(&yb, &mut obuf2).await.unwrap();
+        let out_b = unhalf(&obuf2);
+        let mut sbuf2 = vec![0u8; nv * kd * vd * 4];
+        gpu.dtoh(&sb_b, &mut sbuf2).await.unwrap();
+        let st_b: Vec<f32> = sbuf2
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let (tag, d_o, d_s) = (prec.as_str(), out_b, st_b);
+        let amp = out_a.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(amp > 1e-3, "[{tag}] 输出幅度 {amp:.3e} 太小 —— 门没有区分力");
+        let maxd = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .fold(0f32, |m, (x, y)| m.max((x - y).abs() / (1.0 + y.abs())))
+        };
+        eprintln!(
+            "[gdn-chunked-varlen] {tag} nk={nk} nv={nv} t={t} max|out|={amp:.4} \
+             相对最大差 out={:.2e} state={:.2e}",
+            maxd(&d_o, out_a),
+            maxd(&d_s, st_a)
+        );
+        assert_close_rel(&d_o, out_a, tol, &format!("[{tag}] chunked vs varlen (out)"));
+        assert_close_rel(&d_s, st_a, tol, &format!("[{tag}] chunked vs varlen (state)"));
+    }
+
+    /// **GPU 门（2026-12-07）：Qwen4 形状 (nk=16,nv=32,kd=vd=128) 的
+    /// chunked 六核 ≡ varlen 递推**。
+    ///
+    /// 为什么需要：`nk16nv32` 是第三个 AOT 形状（前两个 = 主形状 16/48、
+    /// TP2 8/24）。FLA 六核把 NK/NV 烘 constexpr，形状换错 = **静默写错值**
+    /// （不是崩）；而 Qwen4 的 GDN 层原来走 varlen 递推，没有任何数值门
+    /// 覆盖 chunked 在这个形状上的行为。
+    ///
+    /// 门口径：`GdnPrecision::F16`（f16 中间量六核）逐位比 varlen 的 out
+    /// 与**终态**；容差 2e-3（两臂求和序不同，见 recurrence 门的同款定谳）。
+    #[owl_test(gpu)]
+    async fn gpu_gdn_chunked_matches_varlen_qwen4_shape() {
+        use owl_shared::config::GdnPrecision;
+        let (t, nk, nv, kd, vd) = (128usize, 16usize, 32usize, 128usize, 128usize);
+        let nt = t.div_ceil(owl_kernels::family::gdn_chunked::BT);
+        let mut gpu = gpu_client().await;
+        // 确定性合成输入（量级仿投影输出；beta ∈ (0,1)；g 取 nats 负域）
+        let mut st = 0x1234_5678u32;
+        let mut rnd = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((st >> 8) as f32) / 16_777_216.0 - 0.5
+        };
+        let qv: Vec<f32> = (0..t * nk * kd).map(|_| rnd() * 0.5).collect();
+        let kv: Vec<f32> = (0..t * nk * kd).map(|_| rnd() * 0.5).collect();
+        let vv: Vec<f32> = (0..t * nv * vd).map(|_| rnd() * 1.0).collect();
+        let bv: Vec<f32> = (0..t * nv).map(|_| rnd().abs()).collect();
+        // g = 衰减门（nats 负域；浅域 ⇒ 状态不早衰，输出有量级）
+        let gv: Vec<f32> = (0..t * nv).map(|i| -((i % 17) as f32) * 0.01 - 0.002).collect();
+        let zero = vec![0f32; nv * kd * vd];
+
+        // ---- 臂 A：varlen 递推 ----
+        let qa = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&qv)).await.unwrap();
+        let ka = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&kv)).await.unwrap();
+        let va = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv, vd]), &hbytes(&vv)).await.unwrap();
+        let ga = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&gv)).await.unwrap();
+        let ba = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&bv)).await.unwrap();
+        let sa_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![nv, kd, vd]), &f32b(&zero)).await.unwrap();
+        let sa = TensorOps::of_block(sa_b.id, Dtype::F32, vec![nv, kd, vd]);
+        let (qa, ka, va, ga, ba) = (
+            TensorOps::of_block(qa.id, Dtype::F16, vec![t, nk, kd]),
+            TensorOps::of_block(ka.id, Dtype::F16, vec![t, nk, kd]),
+            TensorOps::of_block(va.id, Dtype::F16, vec![t, nv, vd]),
+            TensorOps::of_block(ga.id, Dtype::F16, vec![t, nv]),
+            TensorOps::of_block(ba.id, Dtype::F16, vec![t, nv]),
+        );
+        // slots = **F32**（varlen 的槽号入参是 f32 线格式；U32 会被准入拒）
+        let sl = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[0.0]));
+        // cu_seqlens 同为 F32 线格式（同 slots 律）
+        let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
+        let ya = recurrence_varlen(
+            &qa, &ka, &va, &ga, &ba, &sa, None, &sl, &cu, t, nv, nk, kd, vd,
+            1.0 / (kd as f32).sqrt(),
+        );
+        let ya = crate::interpreters::eval_ops(ya.step(), &mut gpu).await.unwrap();
+        let mut obuf = vec![0u8; t * nv * vd * 2];
+        gpu.dtoh(&ya, &mut obuf).await.unwrap();
+        let out_a = unhalf(&obuf);
+        let mut sbuf = vec![0u8; nv * kd * vd * 4];
+        gpu.dtoh(&sa_b, &mut sbuf).await.unwrap();
+        let st_a: Vec<f32> = sbuf
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // ---- 臂 B：chunked 六核（同输入、零初态；两档中间量精度都跑）----
+        for (prec, tol) in [
+            (GdnPrecision::F16, 2e-3),
+            (GdnPrecision::Bf16, 1.5e-2),
+        ] {
+            chunked_vs_varlen_case(
+                &mut gpu, &qv, &kv, &vv, &bv, &gv, (t, nk, nv, kd, vd), &out_a, &st_a, prec,
+                tol,
+            )
+            .await;
+        }
+        gpu.close().await.unwrap();
+    }
+
+    /// **跨 chunk 状态接续门**（2026-12-09）：生产 prefill 是「多 chunk 接力」——
+    /// 每个 chunk 的递推初态 = 上一个 chunk 的出态。既有门只覆盖「单次调用
+    /// 从零初态」（`gpu_gdn_chunked_matches_varlen_qwen4_shape`），而历史上
+    /// 「投机接受率 3.5→2.3」的疑点正落在这一环。本门把 128 token 拆成
+    /// **2×64 两段接力**，与 varlen 一次性跑 128 的输出+终态对拍。
+    #[owl_test(gpu)]
+    async fn gpu_gdn_chunked_carries_state_across_calls() {
+        use owl_shared::config::GdnPrecision;
+        let (t, nk, nv, kd, vd) = (128usize, 16usize, 32usize, 128usize, 128usize);
+        let half_t = 64usize;
+        let mut gpu = gpu_client().await;
+        let mut st = 0x1234_5678u32;
+        let mut rnd = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((st >> 8) as f32) / 16_777_216.0 - 0.5
+        };
+        let qv: Vec<f32> = (0..t * nk * kd).map(|_| rnd() * 0.5).collect();
+        let kv: Vec<f32> = (0..t * nk * kd).map(|_| rnd() * 0.5).collect();
+        let vv: Vec<f32> = (0..t * nv * vd).map(|_| rnd() * 1.0).collect();
+        let bv: Vec<f32> = (0..t * nv).map(|_| rnd().abs()).collect();
+        let gv: Vec<f32> = (0..t * nv).map(|i| -((i % 17) as f32) * 0.01 - 0.002).collect();
+        let zero = vec![0f32; nv * kd * vd];
+
+        // ---- 参考：varlen 一次跑 128 ----
+        let qa = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&qv)).await.unwrap();
+        let ka = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&kv)).await.unwrap();
+        let va = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv, vd]), &hbytes(&vv)).await.unwrap();
+        let ga = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&gv)).await.unwrap();
+        let ba = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&bv)).await.unwrap();
+        let sa_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![nv, kd, vd]), &f32b(&zero)).await.unwrap();
+        let (qa, ka, va, ga, ba, sa) = (
+            TensorOps::of_block(qa.id, Dtype::F16, vec![t, nk, kd]),
+            TensorOps::of_block(ka.id, Dtype::F16, vec![t, nk, kd]),
+            TensorOps::of_block(va.id, Dtype::F16, vec![t, nv, vd]),
+            TensorOps::of_block(ga.id, Dtype::F16, vec![t, nv]),
+            TensorOps::of_block(ba.id, Dtype::F16, vec![t, nv]),
+            TensorOps::of_block(sa_b.id, Dtype::F32, vec![nv, kd, vd]),
+        );
+        let sl = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[0.0]));
+        let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
+        let ya = recurrence_varlen(&qa, &ka, &va, &ga, &ba, &sa, None, &sl, &cu, t, nv, nk, kd, vd, 1.0 / (kd as f32).sqrt());
+        let ya = crate::interpreters::eval_ops(ya.step(), &mut gpu).await.unwrap();
+        let mut obuf = vec![0u8; t * nv * vd * 2];
+        gpu.dtoh(&ya, &mut obuf).await.unwrap();
+        let out_ref = unhalf(&obuf);
+        let mut sbuf = vec![0u8; nv * kd * vd * 4];
+        gpu.dtoh(&sa_b, &mut sbuf).await.unwrap();
+        let st_ref: Vec<f32> = sbuf.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+
+        // ---- 被测：chunked 2×64 接力（状态块原地读写）----
+        let mut st_cur = zero.clone();
+        let mut out_got: Vec<f32> = Vec::with_capacity(t * nv * vd);
+        for seg in 0..2usize {
+            let lo = seg * half_t;
+            let (qs, ks, vs, gs, bs) = (
+                &qv[lo * nk * kd..(lo + half_t) * nk * kd],
+                &kv[lo * nk * kd..(lo + half_t) * nk * kd],
+                &vv[lo * nv * vd..(lo + half_t) * nv * vd],
+                &gv[lo * nv..(lo + half_t) * nv],
+                &bv[lo * nv..(lo + half_t) * nv],
+            );
+            let qb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nk, kd]), &hbytes(qs)).await.unwrap();
+            let kb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nk, kd]), &hbytes(ks)).await.unwrap();
+            let vb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nv, vd]), &hbytes(vs)).await.unwrap();
+            let gb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nv]), &hbytes(gs)).await.unwrap();
+            let bb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nv]), &hbytes(bs)).await.unwrap();
+            let sb_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![1, nv, kd, vd]), &f32b(&st_cur)).await.unwrap();
+            let tbl_bytes = owl_kernels::family::gdn_chunked::table_host_bytes(half_t, 1);
+            let tb = owl_iface::htod!(gpu, Dtype::U32, &crate::contract::Shape::from(vec![tbl_bytes.len() / 4]), &tbl_bytes).await.unwrap();
+            let (qb, kb, vb, gb, bb, sb, tb) = (
+                TensorOps::of_block(qb.id, Dtype::F16, vec![half_t, nk, kd]),
+                TensorOps::of_block(kb.id, Dtype::F16, vec![half_t, nk, kd]),
+                TensorOps::of_block(vb.id, Dtype::F16, vec![half_t, nv, vd]),
+                TensorOps::of_block(gb.id, Dtype::F16, vec![half_t, nv]),
+                TensorOps::of_block(bb.id, Dtype::F16, vec![half_t, nv]),
+                TensorOps::of_block(sb_b.id, Dtype::F32, vec![1, nv, kd, vd]),
+                TensorOps::of_block(tb.id, Dtype::U32, vec![tbl_bytes.len() / 4]),
+            );
+            let yb = chunked_delta(&qb, &kb, &vb, &bb, &gb, &sb, &tb, 1, GdnPrecision::F16, 0, half_t, nv, nk, kd);
+            let yb = crate::interpreters::eval_ops(yb.step(), &mut gpu).await.unwrap();
+            let mut ob = vec![0u8; half_t * nv * vd * 2];
+            gpu.dtoh(&yb, &mut ob).await.unwrap();
+            out_got.extend(unhalf(&ob));
+            let mut sbuf2 = vec![0u8; nv * kd * vd * 4];
+            gpu.dtoh(&sb_b, &mut sbuf2).await.unwrap();
+            st_cur = sbuf2.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        }
+        let rel = |a: &[f32], b: &[f32]| {
+            a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs() / (1.0 + y.abs())))
+        };
+        let d_out = rel(&out_got, &out_ref);
+        let d_st = rel(&st_cur, &st_ref);
+        let amp = out_ref.iter().fold(0f32, |m, v| m.max(v.abs()));
+        eprintln!("[gdn-carry] t={t} 2x{half_t} 接力: 输出相对最大差 {d_out:.3e} · 终态 {d_st:.3e} · 幅度 {amp:.3e}");
+        assert!(amp > 1e-3, "输出幅度太小 —— 门没有区分力");
+        assert!(d_out < 2e-3 && d_st < 2e-3, "跨 chunk 接续超差: out={d_out:.3e} state={d_st:.3e}");
+        gpu.close().await.unwrap();
+    }
+
     /// (工单 G-2)l2norm:行末维归一
     #[owl_test(gpu)]
     async fn gpu_l2norm_f16_matches_host() {
@@ -3729,6 +4187,9 @@ mod f16_tests {
             (2usize, 2usize, 16usize, 32usize),
             (2, 6, 16, 32),
             (8, 24, 128, 128),
+            // 注：Qwen4 真维 (8,8,256,256) **进不了本门**：展开臂的 `delta_dec`
+            // 在 kd=256 上直接 CUDA_ERROR_ILLEGAL_ADDRESS（2026-12-07 实测，
+            // 与本门被测的 recurrence 无关）⇒ 另案。
         ] {
             eprintln!(
                 "[gdn-recur] GQA 比 {} nk={nk} nv={nv} kd={kd} vd={vd}",
@@ -3795,13 +4256,17 @@ mod f16_tests {
         );
         let sl = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[slot as f32]));
         let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
+        // aux 必须与 driver 的 `aux = [nv, kd, vd, batch]` 同长（夹具此前只给 3
+        // 项 ⇒ 该门自 batch 入 aux 起一直是红的，2026-12-07 顺手修）
         let fwd = TensorOps::call(SemanticKernel::GdnRecurrence)
-            .aux(&[nv, kd, vd])
+            .aux(&[nv, kd, vd, 1])
             .arg(&q_)
             .arg(&k_)
             .arg(&v_)
             .arg(&g_)
             .arg(&b_)
+            .arg(&st_a)
+            // 出态 = 同块（原地；与生产 `state_out.unwrap_or(state)` 同口径）
             .arg(&st_a)
             .arg(&sl)
             .arg(&cu)

@@ -239,6 +239,41 @@ impl HfFacts {
     ) -> Result<Self, ModelError> {
         // **架构感知在声明期**：未知架构在这里就拒；`--check` 与 boot 同源。
         let family = family::detect(dir)?;
+        if family.name() == "qwen4" {
+            // Qwen4 的声明面走自己的 config/compat_spec（不是 Qwen35
+            // ModelSpec::from_ckpt 的 intermediate_size 口径）。
+            let cfg = crate::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
+            let local = cfg.sharded(shard.0, shard.1)?;
+            let spec = crate::formats::qwen4_load::compat_spec(
+                &local,
+                crate::contract::Dtype::F16,
+                crate::formats::qwen3_5_0_8b().tokenizer,
+            );
+            let report = SpecReport {
+                keys_base: "model.language_model.".into(),
+                mismatches: Vec::new(),
+                max_pos: cfg.text.max_position_embeddings,
+                has_vision_cfg: cfg.vision.is_some(),
+                has_image_token: false,
+                mtp_layers: cfg.text.mtp_layers,
+            };
+            let geom = DeclGeom {
+                hidden: spec.hidden,
+                n_layers: spec.layer_types.len(),
+                n_full: spec.layer_types.iter().filter(|f| **f).count(),
+                n_kv_heads: spec.full_heads.1,
+                head_dim: spec.full_heads.2,
+                vocab: spec.vocab,
+                max_pos: report.max_pos,
+            };
+            return Ok(Self {
+                dir: dir.to_path_buf(),
+                family,
+                spec,
+                report,
+                geom,
+            });
+        }
         let owned_preset = family.preset();
         let preset = owned_preset.as_ref().unwrap_or(preset);
         let (spec, report) = ModelSpec::from_ckpt(dir, SpecSource::family(preset))?;
@@ -864,12 +899,7 @@ fn build_hf_rope(
     // —— 由上面的门（`max_context_length > facts.max_pos` ⇒ 拒）守着。
     // `pos_cap ≥ max_context_length` 由调用方保证（= 1.5×），所以表恒覆盖
     // 正常会话与 image leave-gap 两侧。
-    Rope::new(
-        pos_cap,
-        head_dim,
-        facts.rotary_dim,
-        facts.theta,
-    )
+    Rope::new(pos_cap, head_dim, facts.rotary_dim, facts.theta)
 }
 
 /// **形状分片换算**(唯一产地;`shard = 1` 恒等)。

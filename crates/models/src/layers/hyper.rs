@@ -1,0 +1,969 @@
+//! Qwen4 Hyper-Connection（gated residual，4 条 residual stream）。
+//!
+//! 与 Qwen3.5 的标准 pre-norm 层不同，Qwen4 检查点**没有**
+//! `input_layernorm` / `post_attention_layernorm`；norm 由本模块的
+//! `hc_norm` 承担。层间状态不是 `[T, hidden]`，而是 4 份 `[T, hidden]`
+//! 的 residual stream。
+//!
+//! ```text
+//! stream[c] [T,H]
+//!   → hc_norm (group=H, ×(1+w))
+//!   → down: [lowrank, HC*H] 的列切片，逐 stream 相乘后求和
+//!   → / HC → SiLU → up: [HC*H, lowrank]
+//!   → 每个 stream 的 sigmoid gate × xn[c] → 求平均 = mixed [T,H]
+//!
+//! block_inject: [HC, HC*H] → 每个 stream 一个标量
+//!   → 2*sigmoid(logit / HC) → 广播成 [T,H] 的 injection[c]
+//! ```
+//!
+//! 本层是**新模型族**的容器，不修改现有稠密 `DecoderLayer`。第一版
+//! 使用现有 `rmsnorm` / `matmul_nt` / `sigmoid` / `HeadGateExpand` 组合，
+//! 不新增融合核；后续再收 `grouped_rmsnorm` / `hc_gate_mix`。
+//!
+//! dtype 纪律：生产首版 F16；`HeadGateExpand` 目前只有 F16 核，BF16 路径
+//! 会显式毒化而不是静默走错核。
+
+use crate::contract::Dtype;
+use crate::layers::{narrow_strided, scale16};
+use crate::layers::linear::Linear;
+use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, Weight};
+use crate::ops::SemanticKernel;
+use crate::TensorOps;
+
+/// HC 的三种落点：attention 前、MLP 前、全模型最终 mixer。
+///
+/// **全局 mixer 没有 `block_inject`**；它的 `mix` 只产出单流 `mixed`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HyperRole {
+    Attention,
+    Mlp,
+    Final,
+}
+
+impl HyperRole {
+    fn norm_key(self) -> &'static str {
+        match self {
+            Self::Attention => "attn_hyper_connection.hc_norm",
+            Self::Mlp => "mlp_hyper_connection.hc_norm",
+            Self::Final => "hyper_connection_mixer.hc_norm",
+        }
+    }
+
+    fn down_key(self) -> &'static str {
+        match self {
+            Self::Attention => "attn_hyper_connection.input_mix_weight_down",
+            Self::Mlp => "mlp_hyper_connection.input_mix_weight_down",
+            Self::Final => "hyper_connection_mixer.input_mix_weight_down",
+        }
+    }
+
+    fn up_key(self) -> &'static str {
+        match self {
+            Self::Attention => "attn_hyper_connection.input_mix_weight_up",
+            Self::Mlp => "mlp_hyper_connection.input_mix_weight_up",
+            Self::Final => "hyper_connection_mixer.input_mix_weight_up",
+        }
+    }
+
+    fn block_key(self) -> Option<&'static str> {
+        match self {
+            Self::Attention => Some("attn_hyper_connection.block_inject_weight"),
+            Self::Mlp => Some("mlp_hyper_connection.block_inject_weight"),
+            Self::Final => None,
+        }
+    }
+}
+
+/// 一次 HC mix 的产物。
+pub struct HyperMix {
+    /// 送进 mixer/FFN 的单流 `[T, H]`
+    pub mixed: TensorOps,
+    /// 每个 stream 的 injection `[T, H]`；最终 mixer 为 `None`
+    pub injection: Option<Vec<TensorOps>>,
+}
+
+/// 4-stream gated residual 容器。
+pub struct HyperConnection {
+    role: HyperRole,
+    hc_norm: Weight,
+    /// **低秩 down/up 走 `Linear`**（2026-12-08）：F16 `matmul_nt` 让这两件每 token
+    /// 读 640 MB（40 层 × 2 block × 8 MB）；`W4A16` 计划把它们量化成 marlin
+    /// g128 ⇒ 1/4 字节。形状 eligible（lowrank%256、width%128）。
+    down: Linear,
+    up: Linear,
+    block_inject: Option<Weight>,
+    hc: usize,
+    hidden: usize,
+    lowrank: usize,
+    eps: f32,
+}
+
+impl HyperConnection {
+    /// 纯形状构造；`weight dtype` 跟随 LoaderCtx（不在这里钉 F16）。
+    pub fn new(
+        role: HyperRole,
+        hc: usize,
+        hidden: usize,
+        lowrank: usize,
+        eps: f32,
+        plan: QuantPlan,
+    ) -> Self {
+        assert!(hc > 1, "HyperConnection: hc 必须 > 1");
+        assert!(
+            hidden > 0 && lowrank > 0,
+            "HyperConnection: hidden/lowrank > 0"
+        );
+        assert!(eps.is_finite() && eps > 0.0, "HyperConnection: eps 非法");
+        let width = hc * hidden;
+        Self {
+            role,
+            hc_norm: Weight::new(role.norm_key(), vec![width]),
+            // 低秩件按计划走（`W4A16` ⇒ marlin g128；其余计划回落 F16）：
+            // `Linear::new` 内部按 `marlin_eligible` 分流，形状不符自动留 F16。
+            down: Linear::new(role.down_key(), lowrank, width, plan),
+            up: Linear::new(role.up_key(), width, lowrank, plan),
+            block_inject: role.block_key().map(|k| Weight::new(k, vec![hc, width])),
+            hc,
+            hidden,
+            lowrank,
+            eps,
+        }
+    }
+
+    pub fn hc(&self) -> usize {
+        self.hc
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn lowrank(&self) -> usize {
+        self.lowrank
+    }
+
+    pub fn role(&self) -> HyperRole {
+        self.role
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.hc_norm.is_loaded()
+            && self.down.is_loaded()
+            && self.up.is_loaded()
+            && self.block_inject.as_ref().is_none_or(Weight::is_loaded)
+    }
+
+    fn shape_error(&self, streams: &[TensorOps]) -> Option<String> {
+        if streams.len() != self.hc {
+            return Some(format!(
+                "HyperConnection: streams {} ≠ hc {}",
+                streams.len(),
+                self.hc
+            ));
+        }
+        let Some(first) = streams.first() else {
+            return Some("HyperConnection: streams 为空".into());
+        };
+        if first.shape().len() != 2 {
+            return Some(format!(
+                "HyperConnection: stream shape {:?} 必须是 [T, H]",
+                first.shape()
+            ));
+        }
+        let want = vec![first.shape()[0], self.hidden];
+        for (i, s) in streams.iter().enumerate() {
+            if s.shape() != want.as_slice() {
+                return Some(format!(
+                    "HyperConnection: stream[{i}] shape {:?} ≠ {:?}",
+                    s.shape(),
+                    want
+                ));
+            }
+            if s.dtype != first.dtype {
+                return Some(format!(
+                    "HyperConnection: stream[{i}] dtype {:?} ≠ {:?}",
+                    s.dtype, first.dtype
+                ));
+            }
+        }
+        None
+    }
+
+    fn poison_mix(&self, streams: &[TensorOps], detail: String) -> HyperMix {
+        let (t, dt) = streams
+            .first()
+            .map(|s| (s.shape().first().copied().unwrap_or(0), s.dtype))
+            .unwrap_or((0, Dtype::F16));
+        let mixed = TensorOps::poisoned(dt, vec![t, self.hidden], detail.clone());
+        let injection = self.block_inject.as_ref().map(|_| {
+            (0..self.hc)
+                .map(|_| TensorOps::poisoned(dt, vec![t, self.hidden], detail.clone()))
+                .collect()
+        });
+        HyperMix { mixed, injection }
+    }
+
+    /// `GatedResidual.mix`：4 条 `[T,H]` stream → `mixed [T,H]` + injection。
+    pub fn mix(&self, streams: &[TensorOps], ctx: &crate::module::ForwardCtx) -> HyperMix {
+        if let Some(e) = self.shape_error(streams) {
+            return self.poison_mix(streams, e);
+        }
+        let first = &streams[0];
+        let t = first.shape()[0];
+        let dt = first.dtype;
+        let width = self.hc * self.hidden;
+        // **融合核的几何前提**（2026-12-06 质量面定谳）：`owl_hc_mix_gate_f16` /
+        // `owl_hc_inject_f16` 内部是 `c < hc && c < 4` 的循环 ⇒ **只覆盖 4 条流**，
+        // hc>4 会**静默少算**（除数仍用 hc）、hc<4 在旧调用侧还会越界。
+        // 所以"用不用融合核"由这一处判：hc≠4 一律走通用链（语义等价，逐 stream 展开）。
+        const FUSED_HC: usize = 4;
+        let fuse = dt == Dtype::F16 && self.hc == FUSED_HC;
+
+        let norm_w = self.hc_norm.decl();
+
+        // 4-stream norm + concat：F16 档单核直接写 [T,4H]；非 F16 仍走
+        // 4×rmsnorm + concat（融合核只有 F16）。
+        let (normed, xn): (TensorOps, Vec<TensorOps>) = if dt == Dtype::F16 && self.hc == 4 {
+            let normed = TensorOps::call(SemanticKernel::HcNormConcat)
+                .arg(&streams[0])
+                .arg(&streams[1])
+                .arg(&streams[2])
+                .arg(&streams[3])
+                .arg(&norm_w)
+                .arg_i32(t as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.hc as i32)
+                .arg_f32(self.eps)
+                .aux(&[t, self.hidden, self.hc])
+                .with_shape(dt, vec![t, self.hc * self.hidden]);
+            let xn = (0..self.hc)
+                .map(|c| {
+                    narrow_strided(
+                        &normed,
+                        t,
+                        self.hc * self.hidden,
+                        c * self.hidden,
+                        self.hidden,
+                        vec![t, self.hidden],
+                    )
+                })
+                .collect();
+            (normed, xn)
+        } else {
+            let mut xn = Vec::with_capacity(self.hc);
+            for c in 0..self.hc {
+                let w = narrow_strided(
+                    &norm_w,
+                    1,
+                    width,
+                    c * self.hidden,
+                    self.hidden,
+                    vec![self.hidden],
+                );
+                xn.push(streams[c].rmsnorm(&w, self.eps, true));
+            }
+            let normed = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
+            (normed, xn)
+        };
+        let low = self.down.forward(&normed, ctx);
+        let low = scale16(&low, 1.0 / self.hc as f32).silu();
+
+        // up 输出 [T, HC*H]；逐 stream 切出 gate 再与 xn 相乘。
+        let up = self.up.forward(&low, ctx);
+        // **融合**：4×narrow + 4×sigmoid_gate_mul + 3×add + scale（11 节点）
+        // → 1 发 `owl_hc_mix_gate_f16`。语义不变，只是把逐 stream 的
+        // 广播/求和收进一个核；非 F16 仍走旧链并最终毒化。
+        let mixed = if fuse {
+            TensorOps::call(SemanticKernel::HcMixGate)
+                .arg(&normed)
+                .arg(&up)
+                .arg_usize(t)
+                .arg_usize(self.hidden)
+                .arg_usize(self.hc)
+                // aux[1] = H：driver 用它算列段切分的 grid（2026-12-08）
+                .aux(&[t, self.hidden])
+                .with_shape(dt, vec![t, self.hidden])
+        } else if dt != Dtype::F16 {
+            TensorOps::poisoned(
+                dt,
+                vec![t, self.hidden],
+                format!("HyperConnection: mixed 融合只有 F16 核（得 {dt:?}）"),
+            )
+        } else {
+            // **通用链**（hc ≠ 4）：把 `normed [T, hc·H]` 逐 stream 窄切 →
+            // ×sigmoid(up 的对应列段) → 求和 → /hc（与融合核同式）。
+            let mut acc: Option<TensorOps> = None;
+            for c in 0..self.hc {
+                let xc = narrow_strided(
+                    &normed,
+                    t,
+                    width,
+                    c * self.hidden,
+                    self.hidden,
+                    vec![t, self.hidden],
+                );
+                let gate = narrow_strided(
+                    &up,
+                    t,
+                    width,
+                    c * self.hidden,
+                    self.hidden,
+                    vec![t, self.hidden],
+                )
+                .sigmoid();
+                let term = xc.mul(&gate);
+                acc = Some(match acc {
+                    Some(a) => a.add(&term),
+                    None => term,
+                });
+            }
+            // `hc > 0` 由构造期校验（`HyperConnection::new`）；此处 `?` 语义
+            // 用毒值而不是 panic。
+            match acc {
+                Some(a) => scale16(&a, 1.0 / self.hc as f32),
+                None => TensorOps::poisoned(
+                    dt,
+                    vec![t, self.hidden],
+                    "HyperConnection: hc == 0（构造期本应拒绝）",
+                ),
+            }
+        };
+
+        // block_inject:**整条**归一化拼接 [T, HC*H] → HC 个标量,再各自广播。
+        //
+        // HF 语义(`Qwen4ExpTextGatedResidual.forward`):
+        //     injection = 2·sigmoid( block_inject_weight(hyper_input_normed) / hc )
+        // 其中 `block_inject_weight` 是 `nn.Linear(hc*H, hc)`,**每个 stream 一个
+        // 输出行**,输入是拼好的整条 normed。
+        //
+        // F16 走 `owl_hc_inject_f16` 融合核（溯源 Strata `gr.hpp`/`fused_gr.cu`
+        // 的 gr_read inject 段）：4×matmul + 4×scale + 4×sigmoid + 4×scale +
+        // 4×headgate → 1 发，输出 **[HC,T] 标量表**（2026-12-09 收秩；旧版是
+        // [HC,T,H] 广播平面，16.8 MB/发）。
+        // 核内已按 HF 的整条 HC*H 全行点积实现（2026-12-05 修）。
+        let injection = self.block_inject.as_ref().map(|bw| {
+            let b = bw.decl();
+            if fuse {
+                // **输出 [HC, T] 标量表**（2026-12-09）：每 (c,token) 一个标量，
+                // 广播交给 `hc_combine4` 在寄存器里做 —— 旧版把它写成
+                // [HC,T,H] 的 16.8 MB 平面，是 `hc_inject` 25.7 ms 的主因。
+                let out = TensorOps::call(SemanticKernel::HcInject)
+                    .arg(&normed)
+                    .arg(&b)
+                    .arg_usize(t)
+                    .arg_usize(self.hidden)
+                    .arg_usize(self.hc)
+                    .aux(&[t, self.hidden, self.hc])
+                    .with_shape(dt, vec![self.hc, t]);
+                // 四个句柄指向**同一张 [HC,T]** 标量表：核按 `c*T` 自行取行，
+                // 不再需要 per-stream 的 [T] 视图（那样反而丢掉 rank 2）。
+                return vec![out; self.hc];
+            }
+            if dt == Dtype::F16 {
+                // **通用链**（hc ≠ 4）：整条 `normed` 一行点积 → [T,hc] → /hc →
+                // sigmoid → ×2 → 按列广播（融合核只是把这串收成 1 发）。
+                let logits = normed.matmul_nt(&b);
+                let g = scale16(&scale16(&logits, 1.0 / self.hc as f32).sigmoid(), 2.0);
+                return (0..self.hc)
+                    .map(|c| {
+                        let gc = narrow_strided(&g, t, self.hc, c, 1, vec![t, 1]);
+                        TensorOps::call(SemanticKernel::HeadGateExpand)
+                            .arg(&gc)
+                            .arg_usize(t * self.hidden)
+                            .arg_usize(self.hidden)
+                            .with_shape(dt, vec![t, self.hidden])
+                    })
+                    .collect();
+            }
+            // 非 F16：injection 广播只有 F16 核；逐 stream 响亮毒化。
+            (0..self.hc)
+                .map(|_| {
+                    TensorOps::poisoned(
+                        dt,
+                        vec![t, self.hidden],
+                        "HyperConnection: injection 广播目前只有 F16 核",
+                    )
+                })
+                .collect()
+        });
+
+        HyperMix { mixed, injection }
+    }
+
+    /// `GatedResidual.combine`：`stream[c] += block_out * injection[c]`。
+    pub fn combine(
+        &self,
+        streams: &[TensorOps],
+        block_out: &TensorOps,
+        injection: &[TensorOps],
+    ) -> Vec<TensorOps> {
+        if let Some(e) = self.shape_error(streams) {
+            return vec![TensorOps::poisoned(Dtype::F16, vec![0, self.hidden], e); self.hc];
+        }
+        let t = streams[0].shape()[0];
+        let want = vec![t, self.hidden];
+        if block_out.shape() != want.as_slice() || injection.len() != self.hc {
+            let e = format!(
+                "HyperConnection.combine: block_out {:?} / injection {} 不符（期望 {:?} / {}）",
+                block_out.shape(),
+                injection.len(),
+                want,
+                self.hc
+            );
+            return vec![TensorOps::poisoned(streams[0].dtype, want, e); self.hc];
+        }
+        // 融合臂的 injection 是 **每 (c,token) 一个标量**（形状 `[HC,T]`）；
+        // 通用臂（hc≠4）仍用 [T,H] 平面广播。二者按 injection[0] 的形状区分。
+        if streams[0].dtype == Dtype::F16
+            && self.hc == 4
+            && injection.iter().all(|x| x.shape() == [self.hc, t])
+        {
+            let out = TensorOps::call(SemanticKernel::HcCombine)
+                .arg(&streams[0])
+                .arg(&streams[1])
+                .arg(&streams[2])
+                .arg(&streams[3])
+                .arg(block_out)
+                .arg(&injection[0])
+                .arg_i32(t as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.hc as i32)
+                .aux(&[t, self.hidden, self.hc])
+                .with_shape(streams[0].dtype, vec![self.hc, t, self.hidden]);
+            return (0..self.hc)
+                .map(|c| out.slice_view(c * t * self.hidden, vec![t, self.hidden]))
+                .collect();
+        }
+        (0..self.hc)
+            .map(|c| {
+                if injection[c].shape() != want.as_slice() {
+                    return TensorOps::poisoned(
+                        streams[c].dtype,
+                        want.clone(),
+                        format!(
+                            "HyperConnection.combine: injection[{c}] shape {:?} ≠ {:?}",
+                            injection[c].shape(),
+                            want
+                        ),
+                    );
+                }
+                streams[c].add(&block_out.mul(&injection[c]))
+            })
+            .collect()
+    }
+}
+
+impl Loadable for HyperConnection {
+    fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        let mut ops = self
+            .hc_norm
+            .layout(ctx)
+            .chain(self.down.layout(ctx))
+            .chain(self.up.layout(ctx));
+        if let Some(b) = &self.block_inject {
+            ops = ops.chain(b.layout(ctx));
+        }
+        ops
+    }
+}
+
+/// 仅作为 `Module` 的外部形状占位；Qwen4 的 4-stream 入口走
+/// [`HyperConnection::mix`] / [`HyperConnection::combine`]，不走单流 `Module`。
+impl Module for HyperConnection {
+    fn forward(&self, _xs: &TensorOps, _ctx: &ForwardCtx) -> TensorOps {
+        TensorOps::poisoned(
+            Dtype::F16,
+            vec![0, self.hidden],
+            "HyperConnection: 请使用 mix/combine（4-stream 入口），单流 Module 不适用",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owl_macros::owl_test;
+
+    #[test]
+    fn shapes_and_roles() {
+        let h = HyperConnection::new(HyperRole::Attention, 4, 8, 2, 1e-6, QuantPlan::F16);
+        assert_eq!((h.hc(), h.hidden(), h.lowrank()), (4, 8, 2));
+        assert!(h.block_inject.is_some());
+        let f = HyperConnection::new(HyperRole::Final, 4, 8, 2, 1e-6, QuantPlan::F16);
+        assert!(f.block_inject.is_none());
+    }
+
+    #[test]
+    fn mix_and_combine_shapes() {
+        let h = HyperConnection::new(HyperRole::Attention, 4, 8, 2, 1e-6, QuantPlan::F16);
+        let streams: Vec<_> = (0..4)
+            .map(|_| TensorOps::zeros(Dtype::F16, vec![2, 8]))
+            .collect();
+        let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
+        assert_eq!(m.mixed.shape(), [2, 8]);
+        let inj = m.injection.expect("attention HC 有 injection");
+        assert_eq!(inj.len(), 4);
+        assert!(inj.iter().all(|x| x.shape() == [4, 2]));
+        let out = h.combine(&streams, &TensorOps::zeros(Dtype::F16, vec![2, 8]), &inj);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|x| x.shape() == [2, 8]));
+    }
+
+    #[test]
+    fn final_has_no_injection() {
+        let h = HyperConnection::new(HyperRole::Final, 4, 8, 2, 1e-6, QuantPlan::F16);
+        let streams: Vec<_> = (0..4)
+            .map(|_| TensorOps::zeros(Dtype::F16, vec![2, 8]))
+            .collect();
+        let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
+        assert!(m.injection.is_none());
+        assert_eq!(m.mixed.shape(), [2, 8]);
+    }
+
+    /// **刀 A 附刀门**：`rmsnorm_concat4` 与 4×`rmsnorm` + `concat_cols` **逐位一致**
+    /// （同一归约/同一 blockDim；见 `cu/ln/rmsnorm.cu::owl_rmsnorm_concat4_f16`）。
+    #[owl_test(gpu)]
+    async fn rmsnorm_concat4_matches_4x_rmsnorm() {
+        use crate::testkit::{gpu_client, harvest_f16};
+        const T: usize = 5;
+        const H: usize = 2048;
+        const HC: usize = 4;
+        fn f16b(v: &[f32]) -> Vec<u8> {
+            v.iter()
+                .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+                .collect()
+        }
+        let mut gpu = gpu_client().await;
+        let xs: Vec<TensorOps> = (0..HC)
+            .map(|c| {
+                let v: Vec<f32> = (0..T * H)
+                    .map(|i| ((i as f32 + c as f32 * 1.7) * 0.013).sin() * 0.7)
+                    .collect();
+                TensorOps::from_host(Dtype::F16, vec![T, H], &f16b(&v))
+            })
+            .collect();
+        let alphas: Vec<TensorOps> = (0..HC)
+            .map(|c| {
+                let v: Vec<f32> = (0..H)
+                    .map(|i| ((i + c * 11) as f32 * 0.07).cos() * 0.1 + 0.9)
+                    .collect();
+                TensorOps::from_host(Dtype::F16, vec![H], &f16b(&v))
+            })
+            .collect();
+        let xn: Vec<TensorOps> = (0..HC)
+            .map(|c| xs[c].rmsnorm(&alphas[c], 1e-6, true))
+            .collect();
+        let old = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), T, H);
+        let fused = TensorOps::rmsnorm_concat4(
+            [&xs[0], &xs[1], &xs[2], &xs[3]],
+            [&alphas[0], &alphas[1], &alphas[2], &alphas[3]],
+            1e-6,
+            true,
+        );
+        assert!(!fused.is_poisoned(), "fused 毒化: {:?}", fused.err);
+        let a = harvest_f16(&mut gpu, &old).await;
+        let b = harvest_f16(&mut gpu, &fused).await;
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        let first = a.iter().zip(&b).position(|(x, y)| x != y);
+        eprintln!("[rmsnorm-concat4] T={T} H={H} HC={HC}: max|diff| = {worst:.8} first_bad = {first:?}");
+        if let Some(i) = first {
+            let (t, col) = (i / (4 * H), i % (4 * H));
+            eprintln!(
+                "  first_bad: token {t} stream {} col {}: old={} fused={}",
+                col / H,
+                col % H,
+                a[i],
+                b[i]
+            );
+        }
+        assert_eq!(a, b, "rmsnorm_concat4 与 4×rmsnorm+concat 不逐位一致");
+    }
+
+    /// **融合核 vs 纯 f32 参考（hc = 4，官方 Qwen4 几何）** —— 2026-12-06 质量面补。
+    ///
+    /// 为什么必须有：`owl_hc_mix_gate_f16`/`owl_hc_inject_f16` 是 hc=4 专用的
+    /// 融合核，而原有参考门用 hc=2（走通用链）⇒ **融合核本身从未被参考对拍过**。
+    /// 合并 paged 分支后 prefill top-1 在 " Paris"/"Paris" 之间翻转、差值 ~1.0，
+    /// 必须先回答"融合核算错了吗"。
+    #[owl_test(gpu)]
+    async fn numeric_matches_qwen4_reference_hc4() {
+        use crate::formats::qwen4_ref::{hyper_mix, HyperWeights};
+        use crate::interpreters::eval_load;
+        use crate::module::LoaderCtx;
+        use crate::testkit::{gpu_client, harvest_f16, Src};
+
+        fn f16b(v: &[f32]) -> Vec<u8> {
+            v.iter()
+                .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+                .collect()
+        }
+
+        // 官方几何（HC=4），dim 取小值以便 f32 参考可算。
+        let (hc, hidden, lowrank, rows) = (4usize, 8usize, 4usize, 3usize);
+        let width = hc * hidden;
+        let norm: Vec<f32> = (0..width).map(|i| (i as f32 * 0.17).sin() * 0.4).collect();
+        let down: Vec<f32> = (0..lowrank * width)
+            .map(|i| (i as f32 * 0.11).cos() * 0.3)
+            .collect();
+        let up: Vec<f32> = (0..width * lowrank)
+            .map(|i| (i as f32 * 0.07).sin() * 0.5)
+            .collect();
+        let inject: Vec<f32> = (0..hc * width)
+            .map(|i| ((i as f32 * 0.037).sin() * 0.6) - 0.1)
+            .collect();
+        let streams_f: Vec<Vec<f32>> = (0..hc)
+            .map(|c| {
+                (0..rows * hidden)
+                    .map(|i| ((i + c * 7) as f32 * 0.23).sin() + 0.2)
+                    .collect()
+            })
+            .collect();
+
+        let mut gpu = gpu_client().await;
+        let h = HyperConnection::new(HyperRole::Attention, hc, hidden, lowrank, 1e-6, QuantPlan::F16);
+        let src = Src::from([
+            ("attn_hyper_connection.hc_norm".to_string(), norm.clone()),
+            (
+                "attn_hyper_connection.input_mix_weight_down".to_string(),
+                down.clone(),
+            ),
+            (
+                "attn_hyper_connection.input_mix_weight_up".to_string(),
+                up.clone(),
+            ),
+            (
+                "attn_hyper_connection.block_inject_weight".to_string(),
+                inject.clone(),
+            ),
+        ]);
+        eval_load(
+            &h,
+            &mut gpu,
+            &src,
+            &LoaderCtx {
+                dtype: Dtype::F16,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval_load HC");
+
+        let streams: Vec<TensorOps> = streams_f
+            .iter()
+            .map(|v| TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(v)))
+            .collect();
+        let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
+        let mixed = harvest_f16(&mut gpu, &m.mixed).await;
+        let inj_nodes = m.injection.expect("attention HC injection");
+        // 融合档的 injection 是 `[hc,T]` 标量表（2026-12-09 收秩）：4 个句柄是
+        // 同一张张量，回读一次即得整表（不再有 slice_view 偏移语义）。
+        assert!(inj_nodes.iter().all(|x| x.shape() == [hc, rows]));
+        let got = harvest_f16(&mut gpu, &inj_nodes[0]).await;
+        let got_inj: Vec<Vec<f32>> = (0..hc)
+            .map(|c| (0..rows).map(|r| got[c * rows + r]).collect())
+            .collect();
+
+        let mut flat = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            for c in 0..hc {
+                flat.extend_from_slice(&streams_f[c][r * hidden..(r + 1) * hidden]);
+            }
+        }
+        let weights = HyperWeights {
+            hc_norm: norm,
+            down,
+            up,
+            block_inject: Some(inject),
+        };
+        let want = hyper_mix(&flat, hc, hidden, lowrank, 1e-6, &weights).expect("ref mix");
+        for (i, (g, w)) in mixed.iter().zip(&want.mixed).enumerate() {
+            assert!((g - w).abs() < 3e-3, "hc4 mixed[{i}] {g} vs {w}");
+        }
+        for c in 0..hc {
+            for r in 0..rows {
+                let g = got_inj[c][r];
+                let w = want.injection[r * hc + c];
+                assert!((g - w).abs() < 3e-3, "hc4 inj[{c}][{r}] {g} vs {w}");
+            }
+        }
+    }
+    /// F16 GPU 面 vs `qwen4_ref` 的纯 f32 参考（HC mix + injection + combine）。
+    ///
+    /// CPU face 没有 F16 rmsnorm/matmul 语义锚，故本门走真实设备；
+    /// 未设 `OWL_TEST_DEVICE` 时由 `owl_test(gpu)` 跳过。
+    #[owl_test(gpu)]
+    async fn numeric_matches_qwen4_reference() {
+        use crate::formats::qwen4_ref::{hyper_combine, hyper_mix, HyperWeights};
+        use crate::interpreters::eval_load;
+        use crate::module::LoaderCtx;
+        use crate::testkit::{gpu_client, harvest_f16, Src};
+
+        fn f16b(v: &[f32]) -> Vec<u8> {
+            v.iter()
+                .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+                .collect()
+        }
+
+        let (hc, hidden, lowrank, rows) = (4usize, 4usize, 2usize, 2usize);
+        let width = hc * hidden;
+        let norm: Vec<f32> = (0..width).map(|i| (i as f32 * 0.17).sin() * 0.4).collect();
+        let down: Vec<f32> = (0..lowrank * width)
+            .map(|i| (i as f32 * 0.11).cos() * 0.3)
+            .collect();
+        let up: Vec<f32> = (0..width * lowrank)
+            .map(|i| (i as f32 * 0.07).sin() * 0.5)
+            .collect();
+        let inject: Vec<f32> = (0..hc * width)
+            .map(|i| ((i as f32 * 0.13) - 0.4).cos() * 0.35)
+            .collect();
+        let streams_f: Vec<Vec<f32>> = (0..hc)
+            .map(|c| {
+                (0..rows * hidden)
+                    .map(|i| ((i + c * 7) as f32 * 0.23).sin() + 0.2)
+                    .collect()
+            })
+            .collect();
+
+        let mut gpu = gpu_client().await;
+        let h = HyperConnection::new(HyperRole::Attention, hc, hidden, lowrank, 1e-6, QuantPlan::F16);
+        let src = Src::from([
+            ("attn_hyper_connection.hc_norm".to_string(), norm.clone()),
+            (
+                "attn_hyper_connection.input_mix_weight_down".to_string(),
+                down.clone(),
+            ),
+            (
+                "attn_hyper_connection.input_mix_weight_up".to_string(),
+                up.clone(),
+            ),
+            (
+                "attn_hyper_connection.block_inject_weight".to_string(),
+                inject.clone(),
+            ),
+        ]);
+        eval_load(
+            &h,
+            &mut gpu,
+            &src,
+            &LoaderCtx {
+                dtype: Dtype::F16,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval_load HC");
+
+        let streams: Vec<TensorOps> = streams_f
+            .iter()
+            .map(|v| TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(v)))
+            .collect();
+        let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
+        let mixed = harvest_f16(&mut gpu, &m.mixed).await;
+        let inj_nodes = m.injection.expect("attention HC injection");
+        assert_eq!(inj_nodes.len(), hc);
+        assert!(inj_nodes.iter().all(|x| x.shape() == [hc, rows]));
+        let rv = harvest_f16(&mut gpu, &inj_nodes[0]).await;
+
+        let mut flat = Vec::with_capacity(rows * width);
+        for r in 0..rows {
+            for c in 0..hc {
+                flat.extend_from_slice(&streams_f[c][r * hidden..(r + 1) * hidden]);
+            }
+        }
+        let weights = HyperWeights {
+            hc_norm: norm,
+            down,
+            up,
+            block_inject: Some(inject),
+        };
+        let want = hyper_mix(&flat, hc, hidden, lowrank, 1e-6, &weights).expect("ref mix");
+        for (i, (g, w)) in mixed.iter().zip(&want.mixed).enumerate() {
+            assert!((g - w).abs() < 3e-3, "mixed[{i}] {g} vs {w}");
+        }
+        for c in 0..hc {
+            for r in 0..rows {
+                let g = rv[c * rows + r];
+                let w = want.injection[r * hc + c];
+                assert!((g - w).abs() < 3e-3, "inj[{c}][{r}] {g} vs {w}");
+            }
+        }
+
+        // combine 走核直发：`h.combine` 返回的是 `[hc,t,H]` 的 SliceView，而
+        // SliceView 作**求值根**（D2H 回读）会丢偏移（老坑）⇒ 整块回读再索引。
+        let block: Vec<f32> = (0..rows * hidden)
+            .map(|i| ((i as f32 * 0.31) - 0.6).cos() * 0.7)
+            .collect();
+        let block_node = TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(&block));
+        let raw_comb = TensorOps::call(SemanticKernel::HcCombine)
+            .arg(&streams[0]).arg(&streams[1]).arg(&streams[2]).arg(&streams[3])
+            .arg(&block_node)
+            .arg(&inj_nodes[0])
+            .arg_i32(rows as i32).arg_i32(hidden as i32).arg_i32(hc as i32)
+            .aux(&[rows, hidden, hc])
+            .with_shape(Dtype::F16, vec![hc, rows, hidden]);
+        let cv = harvest_f16(&mut gpu, &raw_comb).await;
+        let want_combine =
+            hyper_combine(&flat, &block, &want.injection, hc, hidden).expect("ref combine");
+        for c in 0..hc {
+            for r in 0..rows {
+                for d in 0..hidden {
+                    let w = want_combine[r * width + c * hidden + d];
+                    let g = cv[(c * rows + r) * hidden + d];
+                    assert!((g - w).abs() < 4e-3, "combine[{c}][{r},{d}] {g} vs {w}");
+                }
+            }
+        }
+        gpu.close().await.expect("server 关机");
+    }
+
+    /// **HF 金标对拍**（`hyper.py` → transformers `Qwen4ExpTextGatedResidual`）。
+    ///
+    /// 覆盖 Qwen4 与 Qwen3.5 最大的结构差异：4-stream gated residual。
+    /// 输出两路都验：`mixed`（主 mixer）+ `injection`（每 (c,token) 一个标量，
+    /// 2026-12-09 起设备侧就是 `[HC,T]`，不再广播成 [T,H]）。
+    ///
+    /// 门控：`OWL_HF_PARITY=1`（与其它层一致）+ `OWL_TEST_DEVICE`（F16 设备面）。
+    #[owl_test(gpu)]
+    async fn parity_matches_hf() {
+        use crate::interpreters::eval_load;
+        use crate::module::LoaderCtx;
+        use crate::testkit::{
+            assert_close, gpu_client, harvest_f16, hf_python, parity_enabled, skip_note, st_read,
+            st_write, tmp_path, Src,
+        };
+
+        if !parity_enabled() {
+            skip_note();
+            return;
+        }
+
+        fn f16b(v: &[f32]) -> Vec<u8> {
+            v.iter()
+                .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+                .collect()
+        }
+
+        let (hc, hidden, lowrank, rows) = (4usize, 4usize, 3usize, 3usize);
+        let width = hc * hidden;
+        let eps = 1e-6f32;
+        // 确定性伪随机权重（幅度压小，避免 silu/sigmoid 饱和掩盖差异）
+        let norm: Vec<f32> = (0..width).map(|i| (i as f32 * 0.17).sin() * 0.4).collect();
+        let down: Vec<f32> = (0..lowrank * width)
+            .map(|i| (i as f32 * 0.11).cos() * 0.3)
+            .collect();
+        let up: Vec<f32> = (0..width * lowrank)
+            .map(|i| (i as f32 * 0.07).sin() * 0.5)
+            .collect();
+        let block: Vec<f32> = (0..hc * width)
+            .map(|i| (i as f32 * 0.05).cos() * 0.6)
+            .collect();
+        let streams_f: Vec<Vec<f32>> = (0..hc)
+            .map(|c| {
+                (0..rows * hidden)
+                    .map(|i| ((i + c * 7) as f32 * 0.23).sin() + 0.2)
+                    .collect()
+            })
+            .collect();
+        // [T, C*H] 行主序 = 4 条 stream 按 stream-major 拼接
+        let mut x = vec![0.0f32; rows * width];
+        for c in 0..hc {
+            for r in 0..rows {
+                for d in 0..hidden {
+                    x[r * width + c * hidden + d] = streams_f[c][r * hidden + d];
+                }
+            }
+        }
+
+        let inp = tmp_path("hyper_hf_in");
+        let outp = tmp_path("hyper_hf_out");
+        st_write(
+            &inp,
+            &[
+                ("x", &x, vec![rows, width]),
+                ("hc_norm", &norm, vec![width]),
+                ("down", &down, vec![lowrank, width]),
+                ("up", &up, vec![width, lowrank]),
+                ("block", &block, vec![hc, width]),
+            ],
+        );
+        let manifest = hf_python(
+            "hyper.py",
+            &[
+                inp.to_str().unwrap(),
+                outp.to_str().unwrap(),
+                &format!(r#"{{"hidden":{hidden},"hc":{hc},"lowrank":{lowrank},"eps":{eps:?}}}"#),
+            ],
+        );
+        eprintln!("[hf manifest] hyper: {manifest}");
+        let want_mixed = st_read(&outp, "mixed");
+        let want_injection = st_read(&outp, "injection");
+
+        let mut gpu = gpu_client().await;
+        let h = HyperConnection::new(HyperRole::Attention, hc, hidden, lowrank, eps, QuantPlan::F16);
+        let src = Src::from([
+            ("attn_hyper_connection.hc_norm".to_string(), norm.clone()),
+            (
+                "attn_hyper_connection.input_mix_weight_down".to_string(),
+                down.clone(),
+            ),
+            (
+                "attn_hyper_connection.input_mix_weight_up".to_string(),
+                up.clone(),
+            ),
+            (
+                "attn_hyper_connection.block_inject_weight".to_string(),
+                block.clone(),
+            ),
+        ]);
+        eval_load(
+            &h,
+            &mut gpu,
+            &src,
+            &LoaderCtx {
+                dtype: Dtype::F16,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("eval_load HC");
+
+        let streams: Vec<TensorOps> = streams_f
+            .iter()
+            .map(|v| TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(v)))
+            .collect();
+        let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
+        let got_mixed = harvest_f16(&mut gpu, &m.mixed).await;
+        assert_close(&got_mixed, &want_mixed, 3e-3, "hyper.mixed");
+
+        let inj = m.injection.clone().expect("Attention 档必须有 injection");
+        assert_eq!(inj.len(), hc);
+        // HF 给的是 [T, C] 的标量；设备侧是广播后的 [T,H] ⇒ 逐行比同一标量
+        for (c, t) in inj.iter().enumerate() {
+            let got = harvest_f16(&mut gpu, t).await;
+            for r in 0..rows {
+                let want = want_injection[r * hc + c];
+                for d in 0..hidden {
+                    let g = got[r * hidden + d];
+                    assert!(
+                        (g - want).abs() <= 3e-3,
+                        "hyper.injection[{c}][{r},{d}] {g} vs {want}"
+                    );
+                }
+            }
+        }
+        gpu.close().await.expect("server 关机");
+    }
+
+    #[test]
+    fn bad_stream_count_poisons() {
+        let h = HyperConnection::new(HyperRole::Mlp, 4, 8, 2, 1e-6, QuantPlan::F16);
+        let one = vec![TensorOps::zeros(Dtype::F16, vec![2, 8])];
+        let m = h.mix(&one, &crate::module::ForwardCtx::minimal(2));
+        assert!(m.mixed.shape() == [2, 8]);
+        assert!(m.injection.is_some());
+    }
+}

@@ -155,6 +155,86 @@ fn shard_local(plan: TpPlan, dim: usize, what: &str) -> Result<usize, ModelError
         .map_err(|e| ModelError::Msg(format!("视觉塔 TP（{what}）: {e}")))
 }
 
+/// 线性 + 输出列偏置的**唯一发射点**。
+///
+/// - **复制档**（`tp_world == 1`）：走 cuBLASLt 的 BIAS epilogue
+///   （`matmul_nt_bias`，一次 GEMM 出结果；2026-12-07 视觉塔性能刀）；
+/// - **TP 切分档**（world > 1）：必须保持 `matmul_nt → AR → bias_add` 的
+///   次序 —— bias 在 AR **之前**加会被乘 world（vision.rs 顶部已有此律）。
+///
+/// `row_parallel` = 该 GEMM 的行并行面（`UniformRow`，AR 后加全量 bias）；
+/// 融合档把 role 标在融合节点上（复制档无 AR，标记零副作用）。
+fn linear_bias(
+    x: &TensorOps,
+    w: &TensorOps,
+    b: &TensorOps,
+    fused: bool,
+    row_parallel: bool,
+) -> TensorOps {
+    // epilogue 臂只有 F16（cuBLASLt 通道）；F32 CPU 对拍档保持两步发射。
+    let fused = fused && x.dtype == Dtype::F16;
+    if fused {
+        let y = x.matmul_nt_bias(w, b);
+        return if row_parallel {
+            y.with_tp_role(WeightRule::UniformRow)
+        } else {
+            y
+        };
+    }
+    let y = x.matmul_nt(w);
+    let y = if row_parallel {
+        y.with_tp_role(WeightRule::UniformRow)
+    } else {
+        y
+    };
+    y.bias_add(b)
+}
+
+/// **残差加 + LayerNorm 融合**（2026-12-07）：返回 `(ln, sum)`。
+///
+/// - `ln` = 节点值（`Op::CallDst` 的 dest）⇒ 消费者天然依赖本节点；
+/// - `sum` = **侧输出块**（`t_inout`，内核一并写入）= 新的残差基。它的消费者
+///   （下一层的 fused add+LN）同时依赖 `ln` 的后继 ⇒ 对写者有**结构化的
+///   传递依赖**，不需要额外顺序边。
+///
+/// 语义与 `x.add(a)` + `LayerNorm(x+a)` 逐位同（`sum` 先落 f16 再被 LN 读，
+/// 与旧两步的舍入点一致）。只接 F16（GPU 核）；F32 CPU 对拍走两步。
+fn add_layernorm_fused(
+    x: &TensorOps,
+    addend: &TensorOps,
+    w: &TensorOps,
+    b: &TensorOps,
+    eps: f32,
+    rows: usize,
+    cols: usize,
+) -> (TensorOps, TensorOps) {
+    let ln = TensorOps::uninit(Dtype::F16, vec![rows, cols]);
+    let sum = TensorOps::uninit(Dtype::F16, vec![rows, cols]);
+    let node = TensorOps::call_dst(&ln, SemanticKernel::AddLayernorm)
+        .arg(x)
+        .arg(addend)
+        .arg(w)
+        .arg(b)
+        .arg(&sum)
+        .arg_i32(cols as i32)
+        .arg_f32(eps)
+        .with_shape(Dtype::F16, vec![rows, cols]);
+    (node, sum)
+}
+
+/// 线性 + 偏置 + **GELU 融合**（cuBLASLt `GELU_BIAS` epilogue）。
+///
+/// 复制档一次发射出 `gelu(x·w + b)`；TP 切分档走三步（bias 在 AR 之后，
+/// 且 tanh 版与 epilogue 的 erf 版不可互替 —— 切分档保持 tanh 原语义）。
+fn linear_bias_gelu(x: &TensorOps, w: &TensorOps, b: &TensorOps, fused: bool) -> TensorOps {
+    let fused = fused && x.dtype == Dtype::F16;
+    if fused {
+        x.matmul_nt_bias_gelu(w, b)
+    } else {
+        x.matmul_nt(w).bias_add(b).gelu_tanh()
+    }
+}
+
 // ============================================================================
 // §1 host 表(纯函数;逐元素可与 HF `vision_utils` 对拍)
 // ============================================================================
@@ -297,41 +377,70 @@ impl VisionTables {
     /// 而 `idx`/`wts`/`pos`/`cu` 恒 f32 —— 线契约如此声明(`vis.pos_embed` 的索引/权重、
     /// `ops.rope` 的 pos、`vis.attn_full` 的 cu_seqlens 都是 F32 槽)。
     pub fn inputs(&self, px: &[f32], dtype: Dtype) -> Result<VisionInputs, ModelError> {
+        let raw = self.leaf_bytes(px, dtype)?;
+        Ok(self.inputs_from_ops(
+            TensorOps::from_host(dtype, raw.px_shape.clone(), &raw.px),
+            TensorOps::from_host(Dtype::F32, raw.idx_shape.clone(), &raw.idx),
+            TensorOps::from_host(Dtype::F32, raw.wts_shape.clone(), &raw.wts),
+            TensorOps::from_host(dtype, raw.cos_shape.clone(), &raw.cos),
+            TensorOps::from_host(dtype, raw.sin_shape.clone(), &raw.sin),
+            TensorOps::from_host(Dtype::F32, raw.pos_shape.clone(), &raw.pos),
+            TensorOps::from_host(Dtype::F32, raw.cu_shape.clone(), &raw.cu),
+        ))
+    }
+
+    /// **host 字节面**（图捕获/预上传用）：所有输入叶的字节 + 形状。
+    ///
+    /// `inputs()` = 本函数 + 7 个 `from_host`（同源两条路：图捕获档要求
+    /// 图内**零 Htod**，叶由引擎预上传 + htod_batch 原位填）。
+    pub fn leaf_bytes(
+        &self,
+        px: &[f32],
+        dtype: Dtype,
+    ) -> Result<VisionLeafBytes, ModelError> {
         let flat = self.cfg.patch_flat();
         if px.len() != self.rows * flat {
             return Err(ModelError::Msg(format!(
-                "VisionTables::inputs: pixel_values 长 {} ≠ rows·patch_flat = {}",
+                "VisionTables::leaf_bytes: pixel_values 长 {} ≠ rows·patch_flat = {}",
                 px.len(),
                 self.rows * flat
             )));
         }
         let cast = |v: &[f32], dt: Dtype| -> Vec<u8> { pack(v, dt) };
-        let px_t = TensorOps::from_host(dtype, vec![self.rows, flat], &cast(px, dtype));
-        let idx =
-            TensorOps::from_host(Dtype::F32, vec![self.rows, 4], &cast(&self.idx, Dtype::F32));
-        let wts =
-            TensorOps::from_host(Dtype::F32, vec![self.rows, 4], &cast(&self.wts, Dtype::F32));
-        let cos = TensorOps::from_host(
-            dtype,
-            vec![self.rows, self.cfg.half()],
-            &cast(&self.cos, dtype),
-        );
-        let sin = TensorOps::from_host(
-            dtype,
-            vec![self.rows, self.cfg.half()],
-            &cast(&self.sin, dtype),
-        );
-        // ⚠️ `pos` 按 **rank 2** 声明(`owl_rope_half_partial_*` 的线契约是 [tokens, 1];
-        // 核内线性取 `pos[t]`)—— 文本侧 caller 传的是 rank 1,属既存不一致,已记台账。
-        let pos =
-            TensorOps::from_host(Dtype::F32, vec![self.rows, 1], &cast(&self.pos, Dtype::F32));
-        let cu = TensorOps::from_host(
-            Dtype::F32,
-            vec![self.n_seq + 1],
-            &cast(&self.cu, Dtype::F32),
-        );
-        Ok(VisionInputs {
-            px: px_t,
+        Ok(VisionLeafBytes {
+            px: cast(px, dtype),
+            px_shape: vec![self.rows, flat],
+            idx: cast(&self.idx, Dtype::F32),
+            idx_shape: vec![self.rows, 4],
+            wts: cast(&self.wts, Dtype::F32),
+            wts_shape: vec![self.rows, 4],
+            cos: cast(&self.cos, dtype),
+            cos_shape: vec![self.rows, self.cfg.half()],
+            sin: cast(&self.sin, dtype),
+            sin_shape: vec![self.rows, self.cfg.half()],
+            // ⚠️ `pos` 按 **rank 2** 声明(`owl_rope_half_partial_*` 的线契约是 [tokens, 1];
+            // 核内线性取 `pos[t]`)—— 文本侧 caller 传的是 rank 1,属既存不一致,已记台账。
+            pos: cast(&self.pos, Dtype::F32),
+            pos_shape: vec![self.rows, 1],
+            cu: cast(&self.cu, Dtype::F32),
+            cu_shape: vec![self.n_seq + 1],
+        })
+    }
+
+    /// 由**已有叶**装配前向输入（捕获档：叶是设备块；普通档：`from_host` 叶）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn inputs_from_ops(
+        &self,
+        px: TensorOps,
+        idx: TensorOps,
+        wts: TensorOps,
+        cos: TensorOps,
+        sin: TensorOps,
+        pos: TensorOps,
+        cu: TensorOps,
+    ) -> VisionInputs {
+        VisionInputs {
+            px,
             idx,
             wts,
             cos,
@@ -341,7 +450,7 @@ impl VisionTables {
             rows: self.rows,
             n_seq: self.n_seq,
             cfg: self.cfg,
-        })
+        }
     }
 }
 
@@ -370,6 +479,30 @@ fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
         weights[k] = (1.0 - (src - floor - k as f32).abs()).max(0.0);
     }
     (taps, weights)
+}
+
+/// `pixel_values` → 目标 dtype 字节（图捕获档每图只重打这一份）。
+pub fn pack_pixels(px: &[f32], dtype: Dtype) -> Vec<u8> {
+    pack(px, dtype)
+}
+
+/// 塔输入叶的 **host 字节**（预上传 / 图捕获档；`VisionTables::leaf_bytes`）。
+#[derive(Clone, Debug)]
+pub struct VisionLeafBytes {
+    pub px: Vec<u8>,
+    pub px_shape: Vec<usize>,
+    pub idx: Vec<u8>,
+    pub idx_shape: Vec<usize>,
+    pub wts: Vec<u8>,
+    pub wts_shape: Vec<usize>,
+    pub cos: Vec<u8>,
+    pub cos_shape: Vec<usize>,
+    pub sin: Vec<u8>,
+    pub sin_shape: Vec<usize>,
+    pub pos: Vec<u8>,
+    pub pos_shape: Vec<usize>,
+    pub cu: Vec<u8>,
+    pub cu_shape: Vec<usize>,
 }
 
 /// 塔的前向输入叶(host 表已上传;`rows`/`n_seq`/`cfg` 为标量事实)
@@ -426,7 +559,8 @@ impl VisionPatchEmbed {
 
     fn forward(&self, px: &TensorOps, cfg: &VisionCfg) -> TensorOps {
         let w = self.w.decl().reshape(vec![cfg.hidden, self.patch_flat]);
-        px.matmul_nt(&w).bias_add(&self.b.decl())
+        // patch_embed 恒复制（不切）⇒ 恒可融合 epilogue
+        linear_bias(px, &w, &self.b.decl(), true, false)
     }
 }
 
@@ -447,6 +581,8 @@ pub struct VisionAttention {
     local_heads: usize,
     head_dim: usize,
     half: usize,
+    /// 复制档（world=1）⇒ GEMM 可带 BIAS epilogue（见 `linear_bias`）
+    fused_bias: bool,
 }
 
 impl VisionAttention {
@@ -468,6 +604,7 @@ impl VisionAttention {
             local_heads,
             head_dim,
             half: cfg.half(),
+            fused_bias: plan.world() == 1,
         })
     }
 
@@ -489,7 +626,7 @@ impl VisionAttention {
             self.head_dim,
             self.half,
         );
-        let qkv = x.matmul_nt(&self.qkv_w.decl()).bias_add(&self.qkv_b.decl());
+        let qkv = linear_bias(x, &self.qkv_w.decl(), &self.qkv_b.decl(), self.fused_bias, false);
         let dt = qkv.dtype;
         // 三段列切（q/k/v 各 `local_hidden` 宽；源维 = 3·local_hidden）
         let part = |start: usize| -> TensorOps {
@@ -515,11 +652,11 @@ impl VisionAttention {
         let v = v.reshape(vec![n, h, hd]);
         let scale = 1.0f32 / (hd as f32).sqrt();
         let attn = q.attn_full(&k, &v, &tb.cu, tb.n_seq, scale);
-        let y = attn.reshape(vec![n, h * hd]).matmul_nt(&self.proj_w.decl());
         // **AR 在 bias 之前**：proj 是行并行 ⇒ 输出是部分和；先 allreduce，
         // 再由每个 rank 加同一份全量 bias。bias 若先加会被 AR 求和放大 world 倍。
-        y.with_tp_role(WeightRule::UniformRow)
-            .bias_add(&self.proj_b.decl())
+        // （复制档 fused_bias 时无 AR ⇒ 直接走 BIAS epilogue。）
+        let y = attn.reshape(vec![n, h * hd]);
+        linear_bias(&y, &self.proj_w.decl(), &self.proj_b.decl(), self.fused_bias, true)
     }
 }
 
@@ -532,6 +669,8 @@ pub struct VisionMlp {
     fc1_b: Weight,
     fc2_w: Weight,
     fc2_b: Weight,
+    /// 复制档（world=1）⇒ GEMM 可带 BIAS epilogue
+    fused_bias: bool,
 }
 
 impl VisionMlp {
@@ -542,6 +681,7 @@ impl VisionMlp {
             fc1_b: Weight::new("mlp.linear_fc1.bias", vec![local_inter]),
             fc2_w: Weight::new("mlp.linear_fc2.weight", vec![cfg.hidden, local_inter]),
             fc2_b: Weight::new("mlp.linear_fc2.bias", vec![cfg.hidden]),
+            fused_bias: plan.world() == 1,
         })
     }
 
@@ -553,10 +693,9 @@ impl VisionMlp {
     }
 
     fn forward(&self, x: &TensorOps) -> TensorOps {
-        let h = x.matmul_nt(&self.fc1_w.decl()).bias_add(&self.fc1_b.decl());
-        let y = h.gelu_tanh().matmul_nt(&self.fc2_w.decl());
-        y.with_tp_role(WeightRule::UniformRow)
-            .bias_add(&self.fc2_b.decl())
+        // fc1：复制档 = **BIAS+GELU 单发 epilogue**；切分档 = bias_add + tanh 两步
+        let h = linear_bias_gelu(x, &self.fc1_w.decl(), &self.fc1_b.decl(), self.fused_bias);
+        linear_bias(&h, &self.fc2_w.decl(), &self.fc2_b.decl(), self.fused_bias, true)
     }
 }
 
@@ -592,6 +731,30 @@ impl VisionBlock {
         let m = self.mlp.forward(&self.norm2.forward(&x, &ctx));
         x.add(&m)
     }
+
+    /// LN1 前归一（塔首层/非融合档用）
+    fn norm1_forward(&self, x: &TensorOps, rows: usize) -> TensorOps {
+        self.norm1
+            .forward(x, &crate::module::ForwardCtx::minimal(rows))
+    }
+
+    /// 注意力段（输入已是 LN 后）
+    fn attn_part(&self, ln: &TensorOps, tb: &VisionInputs) -> TensorOps {
+        self.attn.forward(ln, tb)
+    }
+
+    /// MLP 段（输入已是 LN 后）
+    fn mlp_part(&self, ln: &TensorOps) -> TensorOps {
+        self.mlp.forward(ln)
+    }
+
+    fn norm2_ref(&self) -> &LayerNorm {
+        &self.norm2
+    }
+
+    fn norm1_ref(&self) -> &LayerNorm {
+        &self.norm1
+    }
 }
 
 /// merger:LN(1152) → `view(-1, 4608)` → fc1 → **GELU(erf)** → fc2 ⇒ `[n/4, out_hidden]`。
@@ -607,6 +770,8 @@ pub struct VisionMerger {
     fc2_b: Weight,
     hidden: usize,
     merged_dim: usize,
+    /// 复制档（world=1）⇒ GEMM 可带 BIAS epilogue
+    fused_bias: bool,
 }
 
 impl VisionMerger {
@@ -630,6 +795,7 @@ impl VisionMerger {
             fc2_b: Weight::new("merger.linear_fc2.bias", vec![cfg.out_hidden]),
             hidden: cfg.hidden,
             merged_dim: merged,
+            fused_bias: plan.world() == 1,
         })
     }
 
@@ -646,11 +812,16 @@ impl VisionMerger {
         let y = self.norm.forward(x, &ctx);
         let n_merged = rows / (self.merged_dim / self.hidden);
         let y = y.reshape(vec![n_merged, self.merged_dim]);
-        let h = y.matmul_nt(&self.fc1_w.decl()).bias_add(&self.fc1_b.decl());
-        // ⚠️ **精确 erf GELU**(与 block MLP 的 tanh 版不同)
-        let y = h.gelu_erf().matmul_nt(&self.fc2_w.decl());
-        y.with_tp_role(WeightRule::UniformRow)
-            .bias_add(&self.fc2_b.decl())
+        // ⚠️ **精确 erf GELU**(与 block MLP 的 tanh 版不同)——
+        // cuBLASLt 的 GELU epilogue 就是 erf ⇒ 复制档单发且逐语义精确。
+        let h = if self.fused_bias && y.dtype == Dtype::F16 {
+            y.matmul_nt_bias_gelu(&self.fc1_w.decl(), &self.fc1_b.decl())
+        } else {
+            let h = linear_bias(&y, &self.fc1_w.decl(), &self.fc1_b.decl(), self.fused_bias, false);
+            h.gelu_erf()
+        };
+        let y = h;
+        linear_bias(&y, &self.fc2_w.decl(), &self.fc2_b.decl(), self.fused_bias, true)
     }
 }
 
@@ -770,10 +941,51 @@ impl VisionTower {
         let pos = self.pos_embed.decl().pos_embed_bilinear(&tb.idx, &tb.wts);
         let mut h = h0.add(&pos);
         // ③ ×depth:block(LN → attn → LN → mlp)
+        //
+        // **add+LN 融合流水**（2026-12-07）：每层的"残差加"与**紧随其后的
+        // LayerNorm** 合成一发（`owl_add_layernorm_f16`，一次写 sum+norm）：
+        // 层内 `x+attn` 配 norm2，跨层 `x+mlp` 配下一层 norm1 ⇒ 每层省 2 发
+        // （末层只省 norm2，末残差用普通 add）。
+        let rows = tb.rows;
+        let hidden = cfg.hidden;
+        let fuse_ln = tb.px.dtype == Dtype::F16;
         let mut blocks = Vec::with_capacity(cfg.depth);
-        for blk in &self.blocks {
-            h = blk.forward(&h, tb);
-            blocks.push(h.clone());
+        if !fuse_ln || self.blocks.is_empty() {
+            for blk in &self.blocks {
+                h = blk.forward(&h, tb);
+                blocks.push(h.clone());
+            }
+        } else {
+            let mut ln = self.blocks[0].norm1_forward(&h, rows);
+            for (i, blk) in self.blocks.iter().enumerate() {
+                let a = blk.attn_part(&ln, tb);
+                let (ln2, x1) = add_layernorm_fused(
+                    &h,
+                    &a,
+                    &blk.norm2_ref().weight_decl(),
+                    &blk.norm2_ref().bias_decl(),
+                    blk.norm2_ref().eps(),
+                    rows,
+                    hidden,
+                );
+                let m = blk.mlp_part(&ln2);
+                if let Some(next) = self.blocks.get(i + 1) {
+                    let (ln1, x2) = add_layernorm_fused(
+                        &x1,
+                        &m,
+                        &next.norm1_ref().weight_decl(),
+                        &next.norm1_ref().bias_decl(),
+                        next.norm1_ref().eps(),
+                        rows,
+                        hidden,
+                    );
+                    h = x2;
+                    ln = ln1;
+                } else {
+                    h = x1.add(&m);
+                }
+                blocks.push(h.clone());
+            }
         }
         // ④ merger(注意:merger 自己内含 LN;pre_merger = 归一前 hidden)
         let merged = self.merger.forward(&h, tb.rows);
@@ -1701,5 +1913,436 @@ mod tests {
         assert!(format!("{e}").contains("完全平方"), "{e}");
         cfg.num_pos = 4;
         assert_eq!(cfg.grid_side().expect("4 = 2²"), 2);
+    }
+
+    /// **Qwen4 视觉装配冒烟**（2026-12-07，视觉接线第一刀）。
+    ///
+    /// 真权重（`OWL_QWEN4_FP8` 目录的 `model.visual.*`，BF16）+ **合成像素**
+    /// ⇒ 走引擎同一条装配面：`VlmCfg::from_qwen4` → `VisionTower::new_tp` →
+    /// `Vlm::from_tower` → `tower_inputs/tower_forward` → `inputs`（m-RoPE/行号）。
+    ///
+    /// 判据：`merged [rows/4, out_hidden]`、逐元素有限、非全零，且
+    /// `inputs()` 的占位-token 数 == 塔行数（HF `masked_scatter` 同一不变量）。
+    /// 数值对拍门在 4B 金标档（塔与 Qwen3.5-VL 几何逐字段相同）。
+    ///
+    /// 跑法：`OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_FP8=<目录> cargo test \
+    ///        -p owl-models --lib qwen4_tower_smoke_gpu -- --nocapture`
+    #[tokio::test]
+    async fn qwen4_tower_smoke_gpu() {
+        use crate::vlm::{Vlm, VlmCfg};
+        let Some(dir) = std::env::var_os("OWL_QWEN4_FP8") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_FP8 未设");
+            return;
+        };
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        let dir = PathBuf::from(dir);
+        let raw = std::fs::read(dir.join("config.json")).expect("config.json");
+        // 装配超参（config.json 单源；防手抄漂移）
+        let vcfg = VlmCfg::from_qwen4(&raw).expect("VlmCfg::from_qwen4");
+        assert_eq!(
+            (
+                vcfg.vision.depth,
+                vcfg.vision.hidden,
+                vcfg.vision.out_hidden
+            ),
+            (27, 1152, 2048)
+        );
+        assert_eq!(
+            (vcfg.vision.heads, vcfg.vision.merge, vcfg.vision.num_pos),
+            (16, 2, 2304)
+        );
+        assert_eq!(vcfg.hidden, 2048, "塔 out_hidden = 文本 hidden");
+        assert_eq!(vcfg.image_token, 248056);
+        assert_eq!(vcfg.mrope.half(), 32, "rotary 64 → half 32");
+        assert!(vcfg.text_spec.is_none(), "Qwen4 文本主干由引擎持有");
+
+        // 合成图：t=1,h=4,w=6 ⇒ 24 patch ⇒ merged 6 行
+        let grid = vec![(1usize, 4usize, 6usize)];
+        let tower = VisionTower::new_tp(vcfg.vision, TpPlan::single()).expect("塔构造");
+        let mut gpu = crate::testkit::gpu_client().await;
+        let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+        // 视觉段 = BF16 裸权重：直接开 SafeTensors 源（Qwen4-FP8 目录里的
+        // PLE `.weight_scale` 会让 `detect` 误判成 pack-quantized 半套；
+        // PLE 的 I64 偏移表须走 allow_metadata 不进索引）。
+        let src = crate::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(&dir)
+            .expect("视觉源打开");
+        crate::formats::load::load_component(&mut gpu, &tower, &src, opts)
+            .await
+            .expect("Qwen4 model.visual.* 装载");
+        let vlm = Vlm::from_tower(tower, vcfg).expect("Vlm::from_tower");
+        assert!(vlm.tower().is_loaded(), "塔权重必须装齐");
+
+        let tables = VisionTables::build(&grid, vlm.cfg().vision).expect("tables");
+        let px: Vec<f32> = (0..tables.rows * vlm.cfg().vision.patch_flat())
+            .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+            .collect();
+        let tb = vlm
+            .tower_inputs(&grid, &px, Dtype::F16)
+            .expect("tower_inputs");
+        let m = vlm.tower_forward(&tb);
+        assert_eq!(
+            m.shape(),
+            vec![tables.rows / 4, vlm.cfg().vision.out_hidden],
+            "merged = [rows/4, out_hidden]"
+        );
+        let v = crate::testkit::harvest_f16(&mut gpu, &m).await;
+        assert_eq!(v.len(), tables.rows / 4 * vlm.cfg().vision.out_hidden);
+        assert!(
+            v.iter().all(|x| x.is_finite()),
+            "塔输出必须有限（NaN/Inf = 装载或核错）"
+        );
+        assert!(
+            v.iter().any(|x| x.abs() > 1e-3),
+            "塔输出不应全零（果真跑了塔，不是零块）"
+        );
+
+        // 引擎 prepare_vlm_rank 的同一条 host 面：占位 token 数必须 == 塔行数
+        let ids = vec![vlm.cfg().image_token; tables.rows / 4];
+        let ins = vlm
+            .inputs(&ids, &grid, &[], Dtype::F16)
+            .expect("Vlm::inputs(占位/m-RoPE/行号)");
+        assert_eq!(ins.tokens, ids.len());
+        assert_eq!(
+            ins.idx_host,
+            (0..ids.len()).map(|i| i as f32).collect::<Vec<f32>>(),
+            "行号表 = 0..n（HF masked_scatter 同序）"
+        );
+        assert_eq!(ins.cos.shape(), vec![ids.len(), 32]);
+        eprintln!(
+            "[qwen4-vis] grid={grid:?} merged={:?} max|·|={:.4}",
+            m.shape(),
+            v.iter().fold(0f32, |a, x| a.max(x.abs()))
+        );
+        gpu.close().await.expect("关机");
+    }
+
+    /// **Qwen4 塔性能剖析**（2026-12-07）：用内置性能框架（`OWL_GPU_PROF=1`
+    /// 的逐核设备时 `gpu.<核名>` + metrics epoch）给出算子级热点。
+    ///
+    /// 三个网格：小图 (1,8,8)=64 patch、中图 (1,32,32)=1024、真实截图量级
+    /// (1,44,80)=3520 patch（1280×704 / 16）⇒ merged 16 / 256 / 880 行。
+    ///
+    /// 跑法：
+    /// ```text
+    /// OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_FP8=<dir> OWL_GPU_PROF=1 \
+    ///   cargo test -p owl-models --lib qwen4_tower_perf_gpu -- --nocapture
+    /// ```
+    /// ⚠️ `OWL_GPU_PROF` 每发射同步 ⇒ 墙钟 = Σ核时 + 每次 ~10µs 底噪；热点
+    /// 排序有效，绝对吞吐看无剖析档（e2e 门的 prefill 墙钟）。
+    #[tokio::test]
+    async fn qwen4_tower_perf_gpu() {
+        use crate::vlm::{Vlm, VlmCfg};
+        use owl_shared::metrics::{MetricsFilter, MetricsSort};
+        let Some(dir) = std::env::var_os("OWL_QWEN4_FP8") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_FP8 未设");
+            return;
+        };
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        // 剖析档（逐核）可选：不开只打墙钟（真实吞吐）。
+        let prof = owl_shared::env_reader::flag("OWL_GPU_PROF");
+        let _ = owl_shared::metrics::init_metrics(owl_shared::metrics::MetricsStore::new());
+        let dir = PathBuf::from(dir);
+        let raw = std::fs::read(dir.join("config.json")).expect("config.json");
+        let vcfg = VlmCfg::from_qwen4(&raw).expect("VlmCfg::from_qwen4");
+        let tower = VisionTower::new(vcfg.vision);
+        let mut gpu = crate::testkit::gpu_client().await;
+        let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+        let src = crate::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(&dir)
+            .expect("视觉源");
+        crate::formats::load::load_component(&mut gpu, &tower, &src, opts)
+            .await
+            .expect("塔装载");
+        let vlm = Vlm::from_tower(tower, vcfg).expect("from_tower");
+
+        // **RTT 分账**：400 次 alloc / free（无核）vs 400 节点链。
+        {
+            let t = std::time::Instant::now();
+            let mut bs = Vec::with_capacity(400);
+            for _ in 0..400 {
+                bs.push(
+                    gpu.alloc(Dtype::F16, 1024, "micro.alloc")
+                        .await
+                        .expect("alloc"),
+                );
+            }
+            let ta = t.elapsed();
+            let ids: Vec<u64> = bs.iter().map(|b| b.id).collect();
+            let t = std::time::Instant::now();
+            gpu.free(&ids).await.expect("free");
+            let tf = t.elapsed();
+            eprintln!(
+                "[vis-perf] RTT：400 alloc={:.1}ms（{:.1}µs/次）· 400 free={:.1}ms（{:.1}µs/次）",
+                ta.as_secs_f64() * 1e3,
+                ta.as_secs_f64() * 1e6 / 400.0,
+                tf.as_secs_f64() * 1e3,
+                tf.as_secs_f64() * 1e6 / 400.0
+            );
+        }
+        // **逐节点底噪标定**：400 个 add 节点（GPU 时≈0）⇒ eval 墙钟 / 节点。
+        {
+            let one = TensorOps::from_host(Dtype::F16, vec![1024], &vec![0u8; 2048]);
+            let mut x = TensorOps::from_host(Dtype::F16, vec![1024], &vec![0u8; 2048]);
+            for _ in 0..400 {
+                x = x.add(&one);
+            }
+            let t = std::time::Instant::now();
+            let _ = crate::testkit::harvest_f16(&mut gpu, &x).await;
+            eprintln!(
+                "[vis-perf] 底噪：400 节点 eval = {:.1}ms ⇒ {:.1}µs/节点",
+                t.elapsed().as_secs_f64() * 1e3,
+                t.elapsed().as_secs_f64() * 1e6 / 400.0
+            );
+        }
+
+        let grids: [GridThw; 3] = [(1, 44, 80), (1, 8, 8), (1, 32, 32)];
+        for grid in grids {
+            let tables = VisionTables::build(&[grid], vlm.cfg().vision).expect("tables");
+            let px: Vec<f32> = (0..tables.rows * vlm.cfg().vision.patch_flat())
+                .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                .collect();
+            let tb = vlm.tower_inputs(&[grid], &px, Dtype::F16).expect("inputs");
+            // 预热（lazy 初始化/cuBLAS 句柄等不进统计）
+            let m = vlm.tower_forward(&tb);
+            let _ = crate::testkit::harvest_f16(&mut gpu, &m).await;
+            let epoch = owl_shared::metrics::with_metrics_store(|s| s.mark_epoch())
+                .expect("metrics 未 init");
+            let reps = 2usize;
+            // 两档 eval：plain（无块池）vs scoped+BlockPool（生产路径）。
+            let n_out = vlm.cfg().vision.out_hidden * tables.rows / 4;
+            let mut walls = [0f64; 2];
+            for (mi, scoped) in [false, true].into_iter().enumerate() {
+                let env = crate::env::EnvProvider::default();
+                let t0 = std::time::Instant::now();
+                let mut t_decl = 0f64;
+                let mut t_eval = 0f64;
+                for _ in 0..reps {
+                    let ta = std::time::Instant::now();
+                    let m = vlm.tower_forward(&tb);
+                    t_decl += ta.elapsed().as_secs_f64();
+                    let tb2 = std::time::Instant::now();
+                    let bytes = if scoped {
+                        let (b, arena) =
+                            crate::interpreters::eval_ops_scoped_env(&m, &mut gpu, env, None)
+                                .await
+                                .expect("scoped eval");
+                        gpu.free(&arena).await.expect("free arena");
+                        b
+                    } else {
+                        crate::interpreters::eval_ops(m.step(), &mut gpu)
+                            .await
+                            .expect("eval")
+                    };
+                    t_eval += tb2.elapsed().as_secs_f64();
+                    let mut buf = vec![0u8; n_out * 2];
+                    gpu.dtoh(&bytes, &mut buf).await.expect("dtoh");
+                }
+                walls[mi] = t0.elapsed().as_secs_f64() / reps as f64;
+                eprintln!(
+                    "[vis-perf] {} decl={:.2}ms eval={:.2}ms ⇒ {:.1}ms/iter",
+                    if scoped { "scoped+" } else { "plain " },
+                    t_decl * 1e3 / reps as f64,
+                    t_eval * 1e3 / reps as f64,
+                    walls[mi] * 1e3
+                );
+            }
+            let wall = walls[1];
+            let rows = tables.rows;
+            if !prof {
+                eprintln!(
+                    "[vis-perf] grid={grid:?} patches={rows} merged={} ⇒ 墙钟 {:.1}ms/iter（无剖析）",
+                    rows / 4,
+                    wall * 1e3
+                );
+                continue;
+            }
+            let reports = owl_shared::metrics::with_metrics_store(|s| {
+                s.collect_since_epoch(
+                    MetricsFilter::new()
+                        .tag_prefix("gpu.")
+                        .since(epoch)
+                        .sort(MetricsSort::TotalDesc)
+                        .min_count(1),
+                )
+            })
+            .unwrap_or_default();
+            let total: f64 = reports.iter().map(|r| r.total.as_secs_f64()).sum();
+            eprintln!(
+                "[vis-perf] grid={grid:?} patches={rows} merged={} ⇒ 墙钟 {:.1}ms/iter · Σ核时 {:.1}ms · {} 个核 tag",
+                rows / 4,
+                wall * 1e3,
+                total * 1e3,
+                reports.len()
+            );
+            for r in reports.iter().take(16) {
+                eprintln!(
+                    "    {:<42} n={:<3} tot={:>7.2}ms avg={:>6.1}µs ({:.1}%)",
+                    r.tag,
+                    r.count,
+                    r.total.as_secs_f64() * 1e3,
+                    r.avg.as_secs_f64() * 1e6,
+                    100.0 * r.total.as_secs_f64() / total.max(1e-9),
+                );
+            }
+        }
+        gpu.close().await.expect("关机");
+    }
+
+    /// **bias-epilogue GEMM 数值门**（2026-12-07）：`matmul_nt_bias` 必须与
+    /// `matmul_nt + bias_add` 逐元素同（f16 容差），覆盖视觉塔的两种形状
+    /// （`[T,1152]×[1152,3456]`、`[T,4304]×[4304,1152]`）。
+    #[tokio::test]
+    async fn matmul_nt_bias_matches_bias_add_gpu() {
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        let mut gpu = crate::testkit::gpu_client().await;
+        let f16b = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+                .collect()
+        };
+        // **逐发成本 A/B**（同形状、同流；各自 N 发后 sync 一次）
+        {
+            let (t, k, n) = (3520usize, 1152usize, 3456usize);
+            let x = TensorOps::from_host(
+                Dtype::F16,
+                vec![t, k],
+                &f16b(&vec![0.01; t * k]),
+            );
+            let w = TensorOps::from_host(Dtype::F16, vec![n, k], &f16b(&vec![0.001; n * k]));
+            let b = TensorOps::from_host(Dtype::F16, vec![n], &f16b(&vec![0.1; n]));
+            let fused = x.matmul_nt_bias(&w, &b);
+            let split = x.matmul_nt(&w).bias_add(&b);
+            let reps = 20usize;
+            for (name, node) in [("fused", &fused), ("split", &split)] {
+                // warmup（首个 Lt 调用含启发式）
+                let _ = crate::interpreters::eval_ops(node.step(), &mut gpu)
+                    .await
+                    .expect("warm");
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    let _ = crate::interpreters::eval_ops(node.step(), &mut gpu)
+                        .await
+                        .expect("eval");
+                }
+                gpu.sync().await.expect("sync");
+                eprintln!(
+                    "[vis-gemm-bias] {name}: x{t}x{k}x{n} · {:.1}µs/发（含 host 发射）",
+                    t0.elapsed().as_secs_f64() * 1e6 / reps as f64
+                );
+            }
+        }
+        let cases: [(usize, usize, usize); 3] = [(24, 1152, 3456), (64, 1152, 1152), (352, 4608, 2048)];
+        for (t, k, n) in cases {
+            let x: Vec<f32> = (0..t * k).map(|i| ((i as f32) * 0.013).sin() * 0.4).collect();
+            let w: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.007).cos() * 0.05).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin() * 0.2).collect();
+            let xt = TensorOps::from_host(Dtype::F16, vec![t, k], &f16b(&x));
+            let wt = TensorOps::from_host(Dtype::F16, vec![n, k], &f16b(&w));
+            let bt = TensorOps::from_host(Dtype::F16, vec![n], &f16b(&b));
+            let fused = xt.matmul_nt_bias(&wt, &bt);
+            let split = xt.matmul_nt(&wt).bias_add(&bt);
+            let a = crate::testkit::harvest_f16(&mut gpu, &fused).await;
+            let c = crate::testkit::harvest_f16(&mut gpu, &split).await;
+            assert_eq!(a.len(), c.len());
+            let (max_d, max_ref) = a
+                .iter()
+                .zip(&c)
+                .fold((0f32, 0f32), |(m, r), (x, y)| {
+                    ((*x - *y).abs().max(m), y.abs().max(r))
+                });
+            eprintln!(
+                "[vis-gemm-bias] t={t} k={k} n={n} max|Δ|={max_d:.3e} max|ref|={max_ref:.3e}"
+            );
+            // cuBLAS 与 cuBLASLt 的累加序可不同 ⇒ 相对判据（f16 输入/输出）
+            assert!(
+                max_d <= 2e-2 * max_ref.max(1.0),
+                "matmul_nt_bias ≠ bias_add: max|Δ|={max_d:.3e} / ref={max_ref:.3e}"
+            );
+        }
+        gpu.close().await.expect("关机");
+    }
+
+    /// **融合门**（2026-12-07）：`matmul_nt_bias_gelu` vs `bias_add + gelu_erf`、
+    /// `add_layernorm` vs `add + layernorm`，逐元素对拍（f16 容差）。
+    #[tokio::test]
+    async fn vision_fusions_match_two_step_gpu() {
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        let mut gpu = crate::testkit::gpu_client().await;
+        let f16b = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+                .collect()
+        };
+        let maxdiff = |a: &[f32], b: &[f32]| -> (f32, f32) {
+            a.iter().zip(b).fold((0f32, 0f32), |(m, r), (x, y)| {
+                ((*x - *y).abs().max(m), y.abs().max(r))
+            })
+        };
+        // ① GELU epilogue：erf 版（与 cuBLASLt 同式）vs 两步
+        {
+            let (t, k, n) = (352usize, 1152usize, 4304usize);
+            let x = TensorOps::from_host(Dtype::F16, vec![t, k], &f16b(
+                &(0..t * k).map(|i| ((i as f32) * 0.011).sin() * 0.8).collect::<Vec<_>>(),
+            ));
+            let w = TensorOps::from_host(Dtype::F16, vec![n, k], &f16b(
+                &(0..n * k).map(|i| ((i as f32) * 0.003).cos() * 0.03).collect::<Vec<_>>(),
+            ));
+            let b = TensorOps::from_host(Dtype::F16, vec![n], &f16b(
+                &(0..n).map(|i| ((i as f32) * 0.07).sin() * 0.2).collect::<Vec<_>>(),
+            ));
+            let fused = x.matmul_nt_bias_gelu(&w, &b);
+            let split = x.matmul_nt(&w).bias_add(&b).gelu_erf();
+            let a = crate::testkit::harvest_f16(&mut gpu, &fused).await;
+            let c = crate::testkit::harvest_f16(&mut gpu, &split).await;
+            let (d, r) = maxdiff(&a, &c);
+            eprintln!("[vis-fuse] gelu_epilogue max|Δ|={d:.3e} ref={r:.3e}");
+            assert!(d <= 2e-2 * r.max(1.0), "gelu epilogue 超容差: {d:.3e}/{r:.3e}");
+        }
+        // ② add+LN 融合：两个输出分别对拍
+        {
+            let (t, n) = (352usize, 1152usize);
+            let x = TensorOps::from_host(Dtype::F16, vec![t, n], &f16b(
+                &(0..t * n).map(|i| ((i as f32) * 0.009).sin() * 0.6).collect::<Vec<_>>(),
+            ));
+            let a = TensorOps::from_host(Dtype::F16, vec![t, n], &f16b(
+                &(0..t * n).map(|i| ((i as f32) * 0.013).cos() * 0.4).collect::<Vec<_>>(),
+            ));
+            let w = TensorOps::from_host(Dtype::F16, vec![n], &f16b(
+                &(0..n).map(|i| 0.9 + ((i as f32) * 0.05).sin() * 0.1).collect::<Vec<_>>(),
+            ));
+            let b = TensorOps::from_host(Dtype::F16, vec![n], &f16b(
+                &(0..n).map(|i| ((i as f32) * 0.03).sin() * 0.05).collect::<Vec<_>>(),
+            ));
+            let (ln, sum) = add_layernorm_fused(&x, &a, &w, &b, 1e-6, t, n);
+            let s2 = x.add(&a);
+            let ln2 = s2.layernorm(&w, &b, 1e-6);
+            // ⚠️ 侧输出块必须与**写者同一棵树**求值（`sum` 是 Uninit 节点，
+            // 单独 harvest 会重新分配一块未初始化块）⇒ 多根共享 memo。
+            let blocks = crate::interpreters::eval_ops_multi(&[&ln, &sum], &mut gpu, None)
+                .await
+                .expect("eval multi");
+            let (got_ln, got_sum) = (blocks[0].clone(), blocks[1].clone());
+            let got_ln = crate::testkit::harvest_f16(&mut gpu, &TensorOps::of_block(got_ln.id, Dtype::F16, vec![t, n])).await;
+            let got_sum = crate::testkit::harvest_f16(&mut gpu, &TensorOps::of_block(got_sum.id, Dtype::F16, vec![t, n])).await;
+            let want_ln = crate::testkit::harvest_f16(&mut gpu, &ln2).await;
+            let want_sum = crate::testkit::harvest_f16(&mut gpu, &s2).await;
+            let (d1, r1) = maxdiff(&got_sum, &want_sum);
+            let (d2, r2) = maxdiff(&got_ln, &want_ln);
+            eprintln!("[vis-fuse] add_ln sum max|Δ|={d1:.3e} ln max|Δ|={d2:.3e} ref={r1:.3e}/{r2:.3e}");
+            assert!(d1 <= 2e-2 * r1.max(1.0), "add+LN 的 sum 超容差: {d1:.3e}");
+            assert!(d2 <= 2e-2 * r2.max(1.0), "add+LN 的 ln 超容差: {d2:.3e}");
+        }
+        gpu.close().await.expect("关机");
     }
 }

@@ -59,6 +59,19 @@ impl Mmap {
 }
 
 impl Mmap {
+    /// **只读字节切片**（`[start, start+len)`；越界 = panic —— 调用方只传
+    /// 索引表里的 `start/nbytes`，越界即索引损坏，属编程错误）。
+    pub(crate) fn bytes(&self, start: usize, len: usize) -> &[u8] {
+        assert!(
+            start.checked_add(len).is_some_and(|e| e <= self.len),
+            "Mmap::bytes 越界: start={start} len={len} file={}",
+            self.len
+        );
+        // SAFETY: 区间已校验落在只读映射内；返回切片生命周期绑 `&self`
+        // （映射在 `self` 存活期内不变）。
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), len) }
+    }
+
     /// **后台预取一段区间**（`pread` 填充页缓存；与 `madvise(WILLNEED)`
     /// 不同，`pread` 的可控队列深度更稳定，冷盘实测 ~2.1GB/s/流）。
     /// 只读、可重入；错误由调用方记账，不改变映射内容。
@@ -77,6 +90,54 @@ impl Mmap {
             off += got;
         }
         Ok(())
+    }
+
+    /// **提示内核预读一段区间**（异步；不阻塞、不拷贝）。冷盘装载时
+    /// 先把后续 bank 的源页排进 I/O 队列，CPU 拷贝与磁盘读取重叠。
+    /// 页已在缓存时是廉价 no-op。
+    pub fn willneed(&self, start: usize, len: usize) {
+        let page = 4096usize;
+        let s = start / page * page;
+        let e = (start + len).div_ceil(page) * page;
+        let (a, b) = (s.min(self.len), e.min(self.len));
+        if a < b {
+            unsafe {
+                libc::madvise(
+                    self.ptr.as_ptr().add(a) as *mut _,
+                    b - a,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    }
+
+    /// **一段区间的 resident 页占比**（`mincore`；warm 时跳过 `WILLNEED`）。
+    ///
+    /// 只查真正要预取的窗口（Qwen4 bank 的一个 expert part），避免
+    /// “文件里 PLE/视觉页没读、整文件占比偏低 ⇒ 误判 cold”的假阴性。
+    /// `mincore` 失败按 0（保守走预取）。
+    pub fn resident_ratio_range(&self, start: usize, len: usize) -> f32 {
+        let page = 4096usize;
+        let s = start / page * page;
+        let e = (start.saturating_add(len)).div_ceil(page) * page;
+        let (a, b) = (s.min(self.len), e.min(self.len));
+        let pages = (b - a) / page;
+        if pages == 0 {
+            return 1.0;
+        }
+        let mut vec = vec![0u8; pages];
+        let rc = unsafe {
+            libc::mincore(
+                self.ptr.as_ptr().add(a) as *mut _,
+                b - a,
+                vec.as_mut_ptr() as *mut _,
+            )
+        };
+        if rc != 0 {
+            return 0.0;
+        }
+        let resident = vec.iter().filter(|b| **b & 1 != 0).count();
+        resident as f32 / pages as f32
     }
 
     /// 归还已消费区间映射页(页对齐向下/向上取整;只读私有映射,
@@ -169,7 +230,14 @@ pub(crate) fn copy_par(src: &[u8], dst: &mut [u8]) {
     let dst = &mut dst[..src.len()];
     const PAR_THRESHOLD: usize = 8 << 20;
     if src.len() >= PAR_THRESHOLD {
-        let chunk = src.len().div_ceil(4);
+        // 2026-12-06 装载性能：4 线程 → min(核数, 8)。`[load] debug_tap` 里
+        // `raw_copy` 是 TP2 冷载第二大头（单 rank 6.9–15s / 19GB 权重），
+        // 而这段是纯 memcpy（页缓存 → pinned），线程数直接换带宽。
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let chunk = src.len().div_ceil(threads);
         let ds: Vec<&mut [u8]> = dst.chunks_mut(chunk).collect();
         let ss: Vec<&[u8]> = src.chunks(chunk).collect();
         std::thread::scope(|sc| {

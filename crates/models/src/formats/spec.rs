@@ -309,15 +309,8 @@ impl ModelSpec {
             .or_else(|| gf("layer_norm_eps"))
             .unwrap_or(1e-6);
         // 激活是模型事实（Spark 的 hidden_act = gelu = exact erf；Qwen = silu）。
-        // **qk_norm 检测必须扫层，不能只看 layer 0**（2026-12-04 主干现场）：
-        // Qwen3.8 是 hybrid（layer 0 = GDN，根本没有 `self_attn`），旧检测
-        // 恒 false ⇒ 不装 q_norm，而 attention 层的融合插池核仍引用它 ⇒
-        // 执行期「Weight 'q_norm': 未装载」整 turn 弃置。
-        // 扫到任一层的 `.self_attn.q_norm.weight` 即为真（层数上界 128）。
-        let qk_norm = (0..128).any(|i| {
-            has(&format!("{base}layers.{i}.self_attn.q_norm.weight"))
-                || has(&format!("{base}layers.{i}.self_attn.q_norm.weight_packed"))
-        });
+        let qk_norm = has(&format!("{base}layers.0.self_attn.q_norm.weight"))
+            || has(&format!("{base}layers.0.self_attn.q_norm.weight_packed"));
         // Spark 的 per-head 标量门是独立 g_proj；Qwen 把 per-dim gate
         // 内联在 q_proj 输出里（无 g_proj 键）。
         let head_gate = has(&format!("{base}layers.0.self_attn.g_proj.weight"))
@@ -567,11 +560,12 @@ mod tests {
         };
         let raw = owl_shared::file_loader::read(d.join("config.json")).expect("config.json");
         let cfg = crate::vlm::VlmCfg::from_json(&raw).expect("VlmCfg::from_json");
+        let spec = cfg.text_spec.as_ref().expect("4B-VL 整装档 text_spec");
         let (got, rep) = ModelSpec::from_ckpt(
             &d,
             SpecSource {
-                dtype: cfg.text_spec.dtype,
-                tokenizer: &cfg.text_spec.tokenizer,
+                dtype: spec.dtype,
+                tokenizer: &spec.tokenizer,
             },
         )
         .expect("from_ckpt(4B)");
@@ -586,6 +580,6 @@ mod tests {
             rep.mismatches
         );
         assert_eq!(rep.keys_base, "model.language_model.");
-        assert_same(&got, &cfg.text_spec, "4B-VL");
+        assert_same(&got, spec, "4B-VL");
     }
 }

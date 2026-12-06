@@ -57,6 +57,8 @@ pub struct DflashFacts {
     pub conv_kernel_size: Option<usize>,
     pub selector_rank: Option<usize>,
     pub selector_top_k: Option<usize>,
+    /// `dflash_config.mask_token_id`（Qwen4 草稿 = 248077；27B 家族 = 248070）
+    pub mask_token_id: Option<u32>,
     /// 草稿注意力滑窗(`dflash_config.sliding_window`;DFlash2 环容量单源)
     pub sliding_window: Option<usize>,
     pub target_layer_ids: Vec<usize>,
@@ -120,6 +122,10 @@ impl CkptConfig {
             conv_kernel_size: u(d, "conv_kernel_size"),
             selector_rank: u(d, "selector_rank"),
             selector_top_k: u(d, "selector_top_k"),
+            mask_token_id: d
+                .get("mask_token_id")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as u32),
             sliding_window: u(d, "sliding_window"),
             target_layer_ids: d
                 .get("target_layer_ids")

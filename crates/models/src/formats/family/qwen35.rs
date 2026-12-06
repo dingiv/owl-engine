@@ -83,8 +83,7 @@ impl HfFamily for Qwen35Family {
         let conv = Qwen35Convention::new(base);
         // 表长按本档预算裁（与 Spark 同律；`alt_rope = None` 的档是恒等）。
         let spec = crate::formats::model_source::capped_spec(spec, intent.rope_cap);
-        let model =
-            Model::new_with_embed(&spec, conv, intent.quant, intent.head, intent.embed)?;
+        let model = Model::new_with_embed(&spec, conv, intent.quant, intent.head, intent.embed)?;
         Ok(SourceModel {
             model,
             quant_plan: Some(intent.quant),
@@ -463,6 +462,30 @@ pub fn draft_is_quantized(dir: &Path) -> Result<bool, ModelError> {
     ))
 }
 
+/// 草稿 `fc` 是否随层一起量化。
+///
+/// 读 `quantization_config.ignore`：`quant_dflash2.py --fc-bits 16` 会写
+/// `re:.*\.fc$`，此时源里只有 `fc.weight`（无 `weight_packed`）⇒ 走
+/// `DraftFc::F16T`（层仍 W4A16）。无法解析/无 ignore ⇒ 视为已量化。
+fn draft_fc_quantized(dir: &Path) -> bool {
+    let Ok(txt) = std::fs::read_to_string(dir.join("config.json")) else {
+        return true;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return true;
+    };
+    let ignored = v
+        .pointer("/quantization_config/ignore")
+        .and_then(|x| x.as_array())
+        .is_some_and(|a| {
+            a.iter().any(|x| {
+                x.as_str()
+                    .is_some_and(|s| s.contains("fc") && s.contains(".*"))
+            })
+        });
+    !ignored
+}
+
 /// **草稿执行 dtype 单源**(权重 / 激活 / 草稿池三处同一判据)= **恒 BF16**。
 ///
 /// 为什么恒 BF16(2026-10-19 深夜**定谳**;推翻了同日早些时候的"未量化族走 F16"):
@@ -522,10 +545,15 @@ pub fn dflash2_draft(
     } else {
         crate::module::QuantPlan::F16
     };
+    let raw_fc_quantized = !is_q || draft_fc_quantized(dir);
     // dt = 草稿执行 dtype 单源(恒 BF16 —— 理由见 `draft_exec_dt`)
     let dt = draft_exec_dt();
-    Ok(crate::layers::dflash2::DFlash2Draft::from_spec(
-        &spec, plan, dt, kv_dt,
+    Ok(crate::layers::dflash2::DFlash2Draft::from_spec_fc(
+        &spec,
+        plan,
+        dt,
+        kv_dt,
+        raw_fc_quantized,
     ))
 }
 
@@ -570,11 +598,13 @@ pub fn dflash2_draft_sharded(
     } else {
         crate::module::QuantPlan::F16
     };
-    Ok(crate::layers::dflash2::DFlash2Draft::from_spec(
+    let raw_fc_quantized = !is_q || draft_fc_quantized(dir);
+    Ok(crate::layers::dflash2::DFlash2Draft::from_spec_fc(
         &spec,
         plan,
         draft_exec_dt(),
         kv_dt,
+        raw_fc_quantized,
     ))
 }
 

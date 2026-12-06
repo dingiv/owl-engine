@@ -19,22 +19,75 @@ fn has_f16c() -> bool {
     *DET.get_or_init(|| std::arch::is_x86_feature_detected!("f16c"))
 }
 
+
+/// **并行分段阈值**（元素数；≥ 它就按核数切段并行转换）。
+///
+/// 2026-12-06 装载性能：`[load] debug_tap` 实测 convert 相在 TP2 冷载里
+/// 占 **54%**（单 rank 9.7s / 18.1s），其中 `embed_tokens`（970MiB BF16）
+/// 单键 3.26s —— F16C 每轮 4 元素单线程，吞吐只有内存带宽的 ~1/10。
+/// 转换是纯数据处理（无状态、无 I/O 顺序），分段并行是零风险加速。
+const PAR_MIN_ELEMS: usize = 1 << 20; // 1M 元素（BF16/F16 各 2MiB）
+
+/// 分段并行（`f` 收 (src 段, dst 段)）。段按元素对齐，尾段由 `f` 自己处理。
+fn par_chunks(
+    src: &[u8],
+    dst: &mut [u8],
+    elem_bytes_in: usize,
+    elem_bytes_out: usize,
+    f: impl Fn(&[u8], &mut [u8]) + Sync,
+) {
+    let n = src.len() / elem_bytes_in;
+    let threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .clamp(1, 16);
+    if n < PAR_MIN_ELEMS || threads <= 1 {
+        f(src, dst);
+        return;
+    }
+    let per = n.div_ceil(threads).max(1);
+    let (si, di) = (per * elem_bytes_in, per * elem_bytes_out);
+    let f = &f;
+    // 段按元素对齐；每段独立转换（`f` 自带尾部落回标量）。
+    std::thread::scope(|sc| {
+        let mut s_rest = src;
+        let mut d_rest = dst;
+        while !s_rest.is_empty() {
+            let sn = si.min(s_rest.len());
+            let sn = sn - sn % elem_bytes_in; // 元素对齐
+            let dn = sn / elem_bytes_in * elem_bytes_out;
+            let (s_chunk, s_next) = s_rest.split_at(sn);
+            let (d_chunk, d_next) = d_rest.split_at_mut(dn);
+            s_rest = s_next;
+            d_rest = d_next;
+            sc.spawn(move || f(s_chunk, d_chunk));
+        }
+        // 尾段（元素对齐后通常为空；有则本线程转）
+        if !s_rest.is_empty() {
+            f(s_rest, d_rest);
+        }
+    });
+}
+
 /// bf16 字节 → f16 字节(4 宽 F16C;非 x86 / 无 f16c 回退标量 half)
 #[inline]
 pub fn bf16_bytes_to_f16_bytes(src: &[u8], dst: &mut [u8]) {
     debug_assert!(dst.len() >= src.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_f16c() {
-            // SAFETY:运行时已探明 f16c;src/dst 不重叠,按 2 字节配对
-            unsafe { bf16_to_f16_f16c(src, dst) };
-            return;
+    let one = |s: &[u8], d: &mut [u8]| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_f16c() {
+                // SAFETY:运行时已探明 f16c;src/dst 不重叠,按 2 字节配对
+                unsafe { bf16_to_f16_f16c(s, d) };
+                return;
+            }
         }
-    }
-    for (i, c) in src.chunks_exact(2).enumerate() {
-        let f = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
-        dst[i * 2..i * 2 + 2].copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
-    }
+        for (i, c) in s.chunks_exact(2).enumerate() {
+            let f = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+            d[i * 2..i * 2 + 2].copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
+        }
+    };
+    par_chunks(src, dst, 2, 2, one);
 }
 
 /// f16 字节 → bf16 字节(E5-DF3 同日十四;装载器 BF16 want 安全网 ——
@@ -123,6 +176,18 @@ pub fn f32_slice_to_f16_bytes(src: &[f32], dst: &mut [u8]) {
 /// 本口按字节读、用 `_mm_loadu_ps` 载入 ⇒ 与对齐无关,零拷贝零中间缓冲。
 #[inline]
 pub fn f32_bytes_to_f16_bytes(src: &[u8], dst: &mut [u8]) {
+    debug_assert!(dst.len() >= (src.len() / 4) * 2);
+    if src.len() / 4 >= PAR_MIN_ELEMS {
+        let one = |s: &[u8], d: &mut [u8]| f32_bytes_to_f16_bytes_serial(s, d);
+        par_chunks(src, dst, 4, 2, one);
+        return;
+    }
+    f32_bytes_to_f16_bytes_serial(src, dst)
+}
+
+/// 单线程 f32 字节 → f16 字节（`f32_bytes_to_f16_bytes` 的串行内核）。
+#[inline]
+fn f32_bytes_to_f16_bytes_serial(src: &[u8], dst: &mut [u8]) {
     debug_assert!(dst.len() >= (src.len() / 4) * 2);
     #[cfg(target_arch = "x86_64")]
     {
@@ -237,6 +302,57 @@ mod tests {
             let f = f32::from_bits((b as u32) << 16);
             let want = half::f16::from_f32(f).to_le_bytes();
             assert_eq!(&got[i * 2..i * 2 + 2], &want, "elem {i} (bf16 {b:#06x})");
+        }
+    }
+
+    /// **并行分段与串行逐位一致**（2026-12-06 装载性能收口）。
+    ///
+    /// 并行只在 ≥ [`PAR_MIN_ELEMS`] 时启用（小张量走原路），所以必须用
+    /// **大 buffer** 把并行分支逼出来：2M 元素 = 8MiB(BF16) / 8MiB(F32)。
+    /// 判据 = 与 `half::f16::from_f32`（RNE）**逐 u16 相等**，且分段边界
+    /// 两侧值都不错位（乱序/越界会立刻炸在这里）。
+    #[test]
+    fn parallel_matches_serial_bitwise() {
+        let n = (PAR_MIN_ELEMS * 2) + 3; // 非整段倍数 ⇒ 覆盖尾段
+        let src: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let f = (i as f32 * 0.00037).sin() * 1e3;
+                half::bf16::from_f32(f).to_le_bytes()
+            })
+            .collect();
+        let mut got = vec![0u8; n * 2];
+        bf16_bytes_to_f16_bytes(&src, &mut got);
+        for i in 0..n {
+            // bf16 位型 → f32 是**左移 16 位**（不是 f16 解释），再 RNE 落 f16。
+            let b = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+            let want = half::f16::from_f32(f32::from_bits((b as u32) << 16))
+                .to_bits()
+                .to_le_bytes();
+            assert_eq!(
+                got[i * 2..i * 2 + 2].to_vec(),
+                want.to_vec(),
+                "bf16→f16 idx={i} 并行产物与标量不符"
+            );
+        }
+
+        let n32 = (PAR_MIN_ELEMS * 2) + 3;
+        let src32: Vec<u8> = (0..n32)
+            .flat_map(|i| ((i as f32 * 0.00021).cos() * 500.0).to_le_bytes())
+            .collect();
+        let mut got32 = vec![0u8; n32 * 2];
+        f32_bytes_to_f16_bytes(&src32, &mut got32);
+        for i in 0..n32 {
+            let f = f32::from_le_bytes([
+                src32[i * 4],
+                src32[i * 4 + 1],
+                src32[i * 4 + 2],
+                src32[i * 4 + 3],
+            ]);
+            assert_eq!(
+                got32[i * 2..i * 2 + 2].to_vec(),
+                half::f16::from_f32(f).to_bits().to_le_bytes().to_vec(),
+                "f32→f16 idx={i} 并行产物与标量不符"
+            );
         }
     }
 

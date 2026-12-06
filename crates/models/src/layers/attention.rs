@@ -719,8 +719,8 @@ impl Attention {
                 )
             });
             if self.head_gate {
-                let q = rope.forward_q(&q_raw, pos, tokens, self.hq);
-                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                let q = rope.forward_q(ctx, &q_raw, pos, tokens, self.hq);
+                let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
                 (q, gate, k)
             } else if self.qk_norm {
                 let q = TensorOps::call(SemanticKernel::NormRope)
@@ -753,6 +753,7 @@ impl Attention {
             } else {
                 // Spark-X2.6：没有 qk-norm，只做 partial/rotate-half RoPE。
                 let q = rope.forward_q(
+                    ctx,
                     &narrow_strided(
                         &q_raw,
                         tokens * self.hq,
@@ -765,7 +766,7 @@ impl Attention {
                     tokens,
                     self.hq,
                 );
-                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
                 (q, gate, k)
             }
         } else {
@@ -803,8 +804,8 @@ impl Attention {
             } else {
                 k
             };
-            let q = rope.forward_q(&q, pos, tokens, self.hq);
-            let k = rope.forward_k(&k, pos, tokens, self.hkv);
+            let q = rope.forward_q(ctx, &q, pos, tokens, self.hq);
+            let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
             (q, gate, k)
         };
         // B 轴探针:挂出 post-RoPE Q(非融合/f32 锚链臂;槽空 = 零开销)
@@ -2261,8 +2262,8 @@ impl Attention {
                 )
             });
             if self.head_gate {
-                let q = rope.forward_q(&q_raw, pos, tokens, self.hq);
-                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                let q = rope.forward_q(ctx, &q_raw, pos, tokens, self.hq);
+                let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
                 (q, gate, k)
             } else if self.qk_norm {
                 let q = TensorOps::call(SemanticKernel::NormRope)
@@ -2294,6 +2295,7 @@ impl Attention {
                 (q, gate, k)
             } else {
                 let q = rope.forward_q(
+                    ctx,
                     &narrow_strided(
                         &q_raw,
                         tokens * self.hq,
@@ -2306,7 +2308,7 @@ impl Attention {
                     tokens,
                     self.hq,
                 );
-                let k = rope.forward_k(&k, pos, tokens, self.hkv);
+                let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
                 (q, gate, k)
             }
         } else {
@@ -2343,8 +2345,8 @@ impl Attention {
             } else {
                 k
             };
-            let q = rope.forward_q(&q, pos, tokens, self.hq);
-            let k = rope.forward_k(&k, pos, tokens, self.hkv);
+            let q = rope.forward_q(ctx, &q, pos, tokens, self.hq);
+            let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
             (q, gate, k)
         };
         // B 轴探针:挂出 post-RoPE Q(prefill 的 T-token 块 = 覆盖率探针主供料;

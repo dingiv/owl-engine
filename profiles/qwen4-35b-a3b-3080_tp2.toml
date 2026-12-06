@@ -1,0 +1,84 @@
+# ── Qwen4-35B-A3B **AWQ-INT4(g32)** / 双 3080 20G / TP2 / 全驻留 K=256 ─────
+#
+# routed experts = pack-quantized nibble（4bit）+ BF16 g32 scale + int4 zp；
+# 单 rank expert bank ≈ 9.1 GiB ⇒ 20G 卡可 **K = E = 256 全驻留**（不搬页）。
+# dense 主干 / embed / lm_head 仍是 BF16（检查点原样）。
+#
+# 与 FP8 paged 档（qwen4-35b-a3b-paged-3090-tp2.toml）的差异：
+# - path 指 AWQ 检查点；quant = "w4a8"（装载臂 = Qwen4Awq，只走 paged）；
+# - [store.moe] device_slots = 256 = 全驻留 ⇒ resident 分支（无 plan/copy）；
+# - 3080 对：01:00(x8) / C1:00(x16)。
+#
+# 设计/门：docs/arch/qwen4-paged-experts-设计.md；实测见 docs/bench/。
+
+extends = ["full.toml"]
+
+[server]
+bind = "0.0.0.0:8137"
+template_path = "tokenizer-compat/chat_template.jinja"
+
+[parallel]
+mode = "tensor"
+# 型号名选卡（可移植；本机钉卡用 --site）
+device = ["3080", "3080"]
+tp_ar = "stage-reduce"
+# AR 载荷 fp8（≥256KB 才走；decode 档持平）。2026-12-07 实测 Qwen4 TP2：
+# query 1687 tok prefill 2808 → **3185 t/s（+13%）**，decode 84/49（1k/2k ctx）不变。
+tp_ar_f8 = true
+tp_comm = "p2p"
+tp_vocab_split = false
+
+[model]
+name = "qwen4-35b-a3b"
+path = "../../models/Qwen/Qwen4-35B-A3B-AWQ-INT4"
+format = "qwen4"
+quant = "w4a8"
+head_quant = "off"
+embed_quant = "f16"
+# PLE 引擎输入未接（与 FP8 paged 档同一缺口）
+qwen4_ple = false
+
+[runtime]
+max_context_length = 8192
+max_generation_length = 256
+# 2026-12-07：AR 点从「每波 down 输出 [T·K,H]」挪到「combine 之后 [T,H]」
+# （MoE 层，1/8 字节）⇒ 32 MiB 单槽对 chunk 的约束从 1024 放到 4096。
+# 2048 实测稳（prose 1687 单 chunk 3185 t/s）；4096 未验（activation 峰值待测）。
+prefill_chunk = 2048
+max_concurrency = 1
+admission_on_full = "reject"
+ttft_on_expire = "ignore"
+
+[spec]
+depth = 0
+
+[vision]
+# Qwen4 视觉塔（2026-12-07 接线并翻档）：true = 装载检查点 `model.visual.*`
+# （BF16，**每 rank 完整复制**、无 TP/AR，约 +0.75 GiB/rank）并放行图像请求。
+# 小网格另有按 grid 的 CUDA 图回放（`[vision] graph`，~0.5ms/图）。
+# 预处理契约由检查点 `preprocessor_config.json` 决定（loader 交叉校验，不符拒启）。
+enabled = true
+
+[cuda]
+graph = true
+
+[store.moe]
+enabled = true
+device_slots = 256
+# K = E 全驻留 ⇒ 不搬页，热度 profile 无意义（schema 要求本键显式在档）
+profile = ""
+host = "pinned"
+disk_dir = ""
+
+[store]
+vram_budget = 0.98
+vram_activation_reserve = 1024
+prefix_cache = false
+ram_pool_size = 0
+disk_pool_size = 0
+
+[store.kv]
+kv_dtype = "f16"
+
+[store.gdn]
+snap_device_slots = 0

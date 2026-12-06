@@ -155,8 +155,10 @@ pub struct VlmCfg {
     pub video_token: Option<u32>,
     /// 检查点文本段前缀(`model.language_model`)
     pub text_prefix: String,
-    /// 文本主干结构参数(config.json:text_config 直译;`Vlm::new` 消费)
-    pub text_spec: ModelSpec,
+    /// 文本主干结构参数(config.json:text_config 直译;`Vlm::new` 消费)。
+    /// **`None`** = 文本主干不由本对象装配（Qwen4：`Qwen4Model` 由引擎装载器
+    /// 独立装好；本对象只承载塔 + 位置/占位事实）。
+    pub text_spec: Option<ModelSpec>,
 }
 
 impl VlmCfg {
@@ -313,7 +315,102 @@ impl VlmCfg {
             image_token,
             video_token,
             text_prefix: "model.language_model".into(),
-            text_spec,
+            text_spec: Some(text_spec),
+        })
+    }
+
+    /// **Qwen4 装配档**（2026-12-07）：塔 + m-RoPE + 占位 token 的事实面。
+    ///
+    /// 与 [`Self::from_json`] 的差异（全部源自 Qwen4 检查点结构，不是省略）：
+    /// - 文本主干是 `Qwen4Model`（QSA/GDN/MoE/HC），**不是** Qwen3.5 的
+    ///   `ModelSpec` ⇒ `text_spec = None`（文本权重由引擎装载器负责）；
+    /// - Qwen4 文本配置没有 `intermediate_size`（MoE 档），无法构造 `ModelSpec`；
+    /// - m-RoPE 与 Qwen3.5 同谱（`rope_parameters.mrope_section` +
+    ///   `mrope_interleaved = true`），复用 [`MropeCfg`]（interleaved 频率重组）。
+    ///
+    /// 三处装配互证与 `from_json` 同律：塔宽 = 文本 hidden、段和 = half、
+    /// 占位 token 在场；任一不成立 = 响亮拒。
+    pub fn from_qwen4(cfg_text: &[u8]) -> Result<VlmCfg, ModelError> {
+        let v: serde_json::Value = serde_json::from_slice(cfg_text)
+            .map_err(|e| ModelError::Msg(format!("Qwen4 vlm config.json 解析: {e}")))?;
+        let text = v
+            .get("text_config")
+            .ok_or_else(|| ModelError::Msg("Qwen4 config.json 无 text_config".into()))?;
+        let g = |k: &str| -> Result<usize, ModelError> {
+            text.get(k)
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .ok_or_else(|| ModelError::Msg(format!("Qwen4 text_config 缺 {k}")))
+        };
+        let rope = text.get("rope_parameters");
+        let gp = |k: &str| -> Result<f32, ModelError> {
+            rope.and_then(|r| r.get(k))
+                .or_else(|| text.get(k))
+                .and_then(|x| x.as_f64())
+                .map(|x| x as f32)
+                .ok_or_else(|| ModelError::Msg(format!("Qwen4 rope_parameters 缺 {k}")))
+        };
+        let vision = VisionCfg::from_json(cfg_text)?;
+        let head_dim = g("head_dim")?;
+        let rotary_dim = (head_dim as f32 * gp("partial_rotary_factor")?).round() as usize;
+        // interleaved 频率重组（`slice(offset, section*3, 3)`）是 [`MropeCfg`]
+        // 的唯一实现；非 interleaved 的 Qwen4 变体 = 未接（响亮拒，不猜）。
+        let interleaved = rope
+            .and_then(|r| r.get("mrope_interleaved"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if !interleaved {
+            return Err(ModelError::Msg(
+                "Qwen4 vlm: 只接 rope_parameters.mrope_interleaved = true（非 interleaved 未接）"
+                    .into(),
+            ));
+        }
+        let sections = rope
+            .and_then(|r| r.get("mrope_section"))
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| ModelError::Msg("Qwen4 rope_parameters 缺 mrope_section".into()))?
+            .iter()
+            .map(|x| {
+                x.as_u64().map(|n| n as usize).ok_or_else(|| {
+                    ModelError::Msg(format!("mrope_section 元素须为非负整数,实得 {x}"))
+                })
+            })
+            .collect::<Result<Vec<usize>, ModelError>>()?;
+        if sections.len() != 3 {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mrope_section 需三网格 [T,H,W],实得 {sections:?}"
+            )));
+        }
+        let hidden = g("hidden_size")?;
+        if vision.out_hidden != hidden {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 塔 out_hidden {} ≠ 文本 hidden {}(装配不成立)",
+                vision.out_hidden, hidden
+            )));
+        }
+        let image_token = v
+            .get("image_token_id")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| ModelError::Msg("Qwen4 config.json 缺 image_token_id".into()))?
+            as u32;
+        let video_token = v
+            .get("video_token_id")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32);
+        Ok(VlmCfg {
+            mrope: MropeCfg::new(
+                [sections[0], sections[1], sections[2]],
+                rotary_dim,
+                gp("rope_theta")?,
+                vision.merge,
+            )?,
+            vision,
+            hidden,
+            layers: g("num_hidden_layers")?,
+            image_token,
+            video_token,
+            text_prefix: String::new(),
+            text_spec: None,
         })
     }
 
@@ -381,7 +478,7 @@ impl VlmCfg {
             // GGUF 文本主干用 `GgufConvention`；本字段只服务 `Vlm::new` 的
             // HF 装配，`from_model` 路径不读它。
             text_prefix: String::new(),
-            text_spec,
+            text_spec: Some(text_spec),
         })
     }
 }
@@ -416,41 +513,37 @@ impl VlmInputs {
     /// **chunk 切片**(引擎 prefill 每块用):返回
     /// `(cos, sin, idx, pos, has_image)`。
     ///
-    /// `base..base+t` 是 prompt 行号区间;行号表/余弦表按行切;`pos` 是
-    /// **本 chunk 局部行号 0..n**(rope 核按 `pos[t]` 索引 cos/sin 行表,
-    /// 不能传全局 `base+t`);`has_image` = 本块含 ≥1 个视觉占位(`idx >= 0`),
-    /// 否则调用方跳过 `image_scatter`(省一次无意义的全 `-1` 扫描)。
+    /// **表契约 = 整轮 m-RoPE 表 + 绝对行号**（2026-12-07 统一）：
+    /// `cos/sin` 是 `inputs_from_positions` 期上传的**整轮** `[L, half]` 表
+    /// （与 [`VlmRequest::bind`] 同一份真源），`pos[t] = base + t` 是**绝对
+    /// token 行号** —— rope 核按 `pos` 取行，行号与表行一一对应。
+    ///
+    /// 为什么不再按 chunk 切表（旧口径 = 局部 `[n, half]` + 局部 pos）：
+    /// Qwen4 的 indexer 压缩键用 **group 首 token 的绝对行号**（`work_pos`）
+    /// 做 RoPE，跨 chunk 边界的 group 首 token 落在上一块 ⇒ 局部表里没有
+    /// 那一行。整轮表让"局部/跨块"两种行号都落在同一张表上（同一轮表总量
+    /// 不变：chunk 切片之和 = L 行）。
+    ///
+    /// `has_image` = 本块含 ≥1 个视觉占位(`idx >= 0`)，否则调用方跳过
+    /// `image_scatter`(省一次无意义的全 `-1` 扫描)。
     pub fn chunk_tables(
         &self,
         base: usize,
         t: usize,
-    ) -> (TensorOps, TensorOps, TensorOps, TensorOps, bool) {
+    ) -> (&TensorOps, &TensorOps, TensorOps, TensorOps, bool) {
         let lo = base.min(self.tokens);
         let hi = base.saturating_add(t).min(self.tokens);
         let n = hi.saturating_sub(lo);
-        let pack = |v: &[f32]| -> Vec<u8> {
-            match self.dtype {
-                Dtype::F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-                Dtype::F16 => v
-                    .iter()
-                    .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
-                    .collect(),
-                other => unreachable!("VlmInputs::chunk_tables: dtype {other:?}"),
-            }
-        };
-        let cos = &self.cos_host[lo * self.half..hi * self.half];
-        let sin = &self.sin_host[lo * self.half..hi * self.half];
         let idx = &self.idx_host[lo..hi];
         let has_image = idx.iter().any(|&x| x >= 0.0);
         let idx_bytes: Vec<u8> = idx.iter().flat_map(|x| x.to_le_bytes()).collect();
-        // **rope 的 pos 必须相对本 chunk 的行表**(2026-10-23):
-        // `chunk_tables` 的 cos/sin 是 `[n, half]` 行表，核按 `pos[t]` 取行；
-        // 若 pos 仍传全局 `base+t`，第二个 chunk 起会越出本 chunk 表
-        // （首 chunk 恰好 base=0 而正确，多 chunk 全错）。
-        let pos_bytes: Vec<u8> = (0..n).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        // 绝对行号：rope 核按 `pos[t]` 索引整轮表的行。
+        let pos_bytes: Vec<u8> = (0..n)
+            .flat_map(|i| ((lo + i) as f32).to_le_bytes())
+            .collect();
         (
-            TensorOps::from_host(self.dtype, vec![n, self.half], &pack(cos)),
-            TensorOps::from_host(self.dtype, vec![n, self.half], &pack(sin)),
+            &self.cos,
+            &self.sin,
             TensorOps::from_host(Dtype::F32, vec![n], &idx_bytes),
             TensorOps::from_host(Dtype::F32, vec![n], &pos_bytes),
             has_image,
@@ -458,11 +551,19 @@ impl VlmInputs {
     }
 }
 
-/// Qwen3.5 系 VLM = 视觉塔 + 文本主干(装配,零机制)
+/// 视觉装配 = 视觉塔 + 装配超参(+ **Qwen3.5 整装档**的文本主干句柄)。
+///
+/// 两种档位共用同一容器（接口唯一）：
+/// - **整装档**（`new`/`load`/`from_model`）：塔 + 文本主干 `Arc<Model>`；
+/// - **塔档**（`from_tower`；Qwen4）：只持有塔与位置/占位事实，文本主干
+///   （`Qwen4Model`）由引擎装载器独立持有 —— 引擎只消费
+///   `cfg()/hidden()/tower_inputs/tower_forward/inputs_with_positions`。
 pub struct Vlm {
     tower: VisionTower,
-    /// 文本主干(**与引擎共享**;`from_model` 用它接引擎已装好的量化/分片模型)
-    model: Arc<Model>,
+    /// 文本主干（整装档 Some；塔档 None）
+    model: Option<Arc<Model>>,
+    /// 塔输出宽（= 文本 hidden；装配互证的唯一真值）
+    hidden: usize,
     cfg: VlmCfg,
 }
 
@@ -490,22 +591,49 @@ impl Vlm {
         plan: impl Into<PlanSource<'a>>,
         head_plan: impl Into<PlanSource<'a>>,
     ) -> Result<Vlm, ModelError> {
-        let spec = &cfg.text_spec;
+        let spec = cfg.text_spec.as_ref().ok_or_else(|| {
+            ModelError::Msg(
+                "Vlm::new_tp: 本档无 text_spec（Qwen4 装配档请用 Vlm::from_tower + 引擎装载器）"
+                    .into(),
+            )
+        })?;
         if cfg.vision.out_hidden != spec.hidden {
             return Err(ModelError::Msg(format!(
                 "Vlm::new: 塔 out_hidden {} ≠ 文本 hidden {}(装配不成立)",
                 cfg.vision.out_hidden, spec.hidden
             )));
         }
+        let hidden = spec.hidden;
         Ok(Vlm {
             tower: VisionTower::new_tp(cfg.vision, tp)?,
-            model: Arc::new(Model::new(
+            model: Some(Arc::new(Model::new(
                 spec,
                 Qwen35Convention::new(&cfg.text_prefix),
                 plan,
                 head_plan,
-            )?),
+            )?)),
+            hidden,
+            cfg,
+        })
+    }
 
+    /// **塔档装配**（2026-12-07；Qwen4）：文本主干由引擎独立持有，
+    /// 本对象只承载塔 + 装配超参（`cfg` 自带 hidden/占位 token/m-RoPE）。
+    ///
+    /// 装配互证：`cfg.vision.out_hidden == cfg.hidden`（`from_qwen4` 已查，
+    /// 这里再按实际塔查一遍 —— 两个入口不互相假定）。
+    pub fn from_tower(tower: VisionTower, cfg: VlmCfg) -> Result<Vlm, ModelError> {
+        if cfg.vision.out_hidden != cfg.hidden {
+            return Err(ModelError::Msg(format!(
+                "Vlm::from_tower: 塔 out_hidden {} ≠ 文本 hidden {}(装配不成立)",
+                cfg.vision.out_hidden, cfg.hidden
+            )));
+        }
+        let hidden = cfg.hidden;
+        Ok(Vlm {
+            tower,
+            model: None,
+            hidden,
             cfg,
         })
     }
@@ -527,17 +655,27 @@ impl Vlm {
                 model.hidden()
             )));
         }
-        Ok(Vlm { tower, model, cfg })
+        let hidden = model.hidden();
+        Ok(Vlm {
+            tower,
+            model: Some(model),
+            hidden,
+            cfg,
+        })
     }
 
     /// 引擎共享的文本主干(同一份 `Arc`;调用方不得重新 `Arc::new`)
-    pub fn model_arc(&self) -> Arc<Model> {
-        Arc::clone(&self.model)
+    pub fn model_arc(&self) -> Result<Arc<Model>, ModelError> {
+        self.model.clone().ok_or_else(|| {
+            ModelError::Msg("Vlm::model_arc: 本档无文本主干（塔档；主干由引擎持有）".into())
+        })
     }
 
-    /// 文本主干只读视图
-    pub fn model(&self) -> &Model {
-        &self.model
+    /// 文本主干只读视图（塔档 = 响亮拒）
+    pub fn model(&self) -> Result<&Model, ModelError> {
+        self.model.as_deref().ok_or_else(|| {
+            ModelError::Msg("Vlm::model: 本档无文本主干（塔档；主干由引擎持有）".into())
+        })
     }
 
     /// 视觉塔只读视图（引擎判 TP world / 诊断用）。
@@ -610,11 +748,23 @@ impl Vlm {
     }
 
     pub fn hidden(&self) -> usize {
-        self.model.hidden()
+        self.hidden
     }
 
-    pub fn vocab_size(&self) -> usize {
-        self.model.vocab_size()
+    /// 文本词表宽（塔档 = 响亮拒：词表归主干的 tokenizer/spec）
+    pub fn vocab_size(&self) -> Result<usize, ModelError> {
+        self.model
+            .as_ref()
+            .map(|m| m.vocab_size())
+            .ok_or_else(|| ModelError::Msg("Vlm::vocab_size: 本档无文本主干（塔档）".into()))
+    }
+
+    /// 塔的 host 表（按网格；图捕获档要自己拿 `leaf_bytes`/`inputs_from_ops`）。
+    pub fn tower_tables(
+        &self,
+        grids: &[GridThw],
+    ) -> Result<crate::layers::vision::VisionTables, ModelError> {
+        crate::layers::vision::VisionTables::build(grids, self.cfg.vision)
     }
 
     /// 塔叶(前向输入;`px` = [rows, patch_flat] host f32)。塔的 interp /
@@ -673,11 +823,11 @@ impl Vlm {
         } else {
             let tb = self.tower_inputs(grids, px, Dtype::F16)?;
             let m = self.tower_forward(&tb);
-            if m.shape.last().copied() != Some(self.model.hidden()) {
+            if m.shape.last().copied() != Some(self.hidden()) {
                 return Err(ModelError::Msg(format!(
                     "Vlm::prepare: 塔输出宽 {:?} ≠ 文本 hidden {}",
                     m.shape,
-                    self.model.hidden()
+                    self.hidden()
                 )));
             }
             Some(m)
@@ -698,12 +848,27 @@ impl Vlm {
                 "Vlm::prefill_logits: ctx 缺 VLM 注入(需 VlmRequest::bind;宁拒不错)".into(),
             ));
         }
-        Ok(self.model.forward(ids, ctx))
+        match &self.model {
+            Some(m) => Ok(m.forward(ids, ctx)),
+            None => Err(ModelError::Msg(
+                "Vlm::prefill_logits: 本档无文本主干（塔档；用引擎的 model 前向）".into(),
+            )),
+        }
     }
 
     /// 文本一步(logits [L, vocab];decode 步同用 —— 注入面 None ✓)
+    ///
+    /// 塔档（Qwen4）没有主干 ⇒ 返回**毒化张量**（求值期响亮失败，
+    /// 不静默产出假 logits）。
     pub fn text_logits(&self, ids: &TensorOps, ctx: &ForwardCtx<'_>) -> TensorOps {
-        self.model.forward(ids, ctx)
+        match &self.model {
+            Some(m) => m.forward(ids, ctx),
+            None => TensorOps::poisoned(
+                Dtype::F16,
+                vec![ctx.tokens, self.cfg.hidden],
+                "Vlm::text_logits: 本档无文本主干（塔档；主干由引擎持有）",
+            ),
+        }
     }
 
     /// 一步的 host 表(位置号 + 行号 + m-RoPE 表)。
@@ -857,7 +1022,11 @@ impl Loadable for Vlm {
     /// 两段键各归其位:文本走 [`KeyConvention`](`model.language_model.*`),
     /// 塔自带 `model.visual.*` 前缀(见 `VisionTower::layout`)。
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        self.model.layout(ctx).chain(self.tower.layout(ctx))
+        // 塔档（Qwen4）：文本段不归本对象（引擎装载器自理）⇒ 只声明视觉段。
+        match &self.model {
+            Some(m) => m.layout(ctx).chain(self.tower.layout(ctx)),
+            None => self.tower.layout(ctx),
+        }
     }
 }
 
@@ -883,17 +1052,18 @@ mod tests {
             tokens: 4,
             delta: 3,
         };
-        let (_, _, _, pos, has) = ins.chunk_tables(1, 2);
+        let (cos, _, _, pos, has) = ins.chunk_tables(1, 2);
         assert!(has, "chunk 1..3 含 idx=0");
+        assert_eq!(cos.shape(), vec![4, 2], "整轮表（不按 chunk 切）");
         let mut face = owl_cpu::CpuFace::new();
         let got = harvest(&mut face, &pos).await;
-        assert_eq!(got, vec![0.0, 1.0], "chunk pos 必须从 0 起(局部行号)");
+        assert_eq!(got, vec![1.0, 2.0], "pos = 绝对 token 行号");
         let (_, _, _, _, no) = ins.chunk_tables(0, 1);
         assert!(!no, "chunk 0..1 全文本");
         let (_, _, _, pos, tail) = ins.chunk_tables(3, 8);
         assert!(tail, "越界钳到 tokens");
         let got = harvest(&mut face, &pos).await;
-        assert_eq!(got, vec![0.0], "尾块 pos 同样从 0 起");
+        assert_eq!(got, vec![3.0], "尾块 pos 同样是绝对行号");
     }
 
     /// **27B 真实 config.json 的 VLM 超参可解析**(纯 JSON,不装权重/不占卡)。
@@ -944,7 +1114,7 @@ mod tests {
             (24, 1024, 2560)
         );
         assert_eq!(c.mrope.half(), 32, "rotary_dim 64 → half 32");
-        let s = &c.text_spec;
+        let s = c.text_spec.as_ref().expect("整装档 text_spec");
         assert_eq!(s.vocab, 248320);
         assert_eq!(s.hidden, 2560);
         assert_eq!(s.inter, 9216);
@@ -1059,10 +1229,11 @@ mod tests {
     ) {
         use crate::layers::gdn::GdnBuffers;
         use crate::module::KvBuffers;
-        let (hq, hkv, hd) = c.text_spec.full_heads;
+        let spec = c.text_spec.as_ref().expect("整装档 text_spec");
+        let (hq, hkv, hd) = spec.full_heads;
         let _ = hq;
         let _ = hd;
-        let (nk, hk_dim, nv, hv_dim) = c.text_spec.gdn_heads;
+        let (nk, hk_dim, nv, hv_dim) = spec.gdn_heads;
         let key_dim = nk * hk_dim;
         let value_dim = nv * hv_dim;
         let bt_data: Vec<u8> = (0..nb).flat_map(|i| (i as f32).to_le_bytes()).collect();
@@ -1072,8 +1243,8 @@ mod tests {
         )
         .await
         .expect("恒等块表");
-        let n_full = c.text_spec.layer_types.iter().filter(|&&f| f).count();
-        let n_gdn = c.text_spec.layer_types.len() - n_full;
+        let n_full = spec.layer_types.iter().filter(|&&f| f).count();
+        let n_gdn = spec.layer_types.len() - n_full;
         let mut kvs = Vec::new();
         for _ in 0..n_full {
             kvs.push(KvBuffers {
@@ -1202,7 +1373,8 @@ mod tests {
         }
 
         let c = vlm.cfg();
-        let (hq, _hkv, hd) = c.text_spec.full_heads;
+        let spec = c.text_spec.as_ref().expect("整装档 text_spec");
+        let (hq, _hkv, hd) = spec.full_heads;
         let rp = Rope::new(262_144, hd, 64, 10_000_000.0).expect("rope");
         crate::interpreters::eval_load(
             &rp,
@@ -1265,7 +1437,7 @@ mod tests {
         let ctx = req.bind(base);
         let logits = vlm.prefill_logits(&ids, &ctx).expect("prefill(须带注入面)");
         let row = crate::testkit::harvest_f16(&mut gpu, &logits).await;
-        let last = &row[(l - 1) * c.text_spec.vocab..l * c.text_spec.vocab];
+        let last = &row[(l - 1) * spec.vocab..l * spec.vocab];
         let (arg, maxv) = last
             .iter()
             .enumerate()
@@ -1281,7 +1453,7 @@ mod tests {
             "logits 必须有限(不许毒值/NaN)"
         );
         eprintln!("[vlm] 文本 prefill 冒烟:argmax = {arg}, max logit = {maxv:.3}");
-        assert!(arg < c.text_spec.vocab, "argmax 落词表内");
+        assert!(arg < spec.vocab, "argmax 落词表内");
 
         // decode 两步(生产面:v2 scratch + qkv 融合插池)
         let scratch = v2_scratch(&mut gpu, hq, hd, nb.max(2), 32).await;
@@ -1377,8 +1549,9 @@ mod tests {
             .expect("Vlm::load(4B)");
         eprintln!("[e2e] 4B 整装 {:.1}s", t0.elapsed().as_secs_f64());
         let c = vlm.cfg();
-        let vocab = c.text_spec.vocab;
-        let (hq, _hkv, hd) = c.text_spec.full_heads;
+        let spec = c.text_spec.as_ref().expect("整装档 text_spec");
+        let vocab = spec.vocab;
+        let (hq, _hkv, hd) = spec.full_heads;
         let rp = Rope::new(262_144, hd, 64, 10_000_000.0).expect("rope");
         crate::interpreters::eval_load(
             &rp,
@@ -1397,8 +1570,7 @@ mod tests {
         )
         .await
         .expect("rope 表(f16)");
-        let tok = crate::formats::qwen35::load_tokenizer(&dir, &c.text_spec.tokenizer)
-            .expect("tokenizer");
+        let tok = crate::formats::qwen35::load_tokenizer(&dir, &spec.tokenizer).expect("tokenizer");
 
         let json =
             std::fs::read_to_string(golden.with_extension("json")).expect("金标 sidecar json");

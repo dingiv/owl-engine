@@ -172,6 +172,128 @@ impl ModelSpec {
 }
 
 // ============================================================================
+// §1b CausalModel:引擎只认的声明面（2026-12-04，Qwen4 接流）
+// ============================================================================
+
+/// 引擎持有的**文本主干声明面**：Qwen35 `Model` 与 Qwen4 `Qwen4Model`
+/// 都实现它。引擎只读 `embed / 层数 / forward / last_hidden / taps`，
+/// 不直接摸具体模型字段。
+///
+/// `Send + Sync`：`LoadedModel`/`RankBoot` 以 `Arc<dyn CausalModel>` 跨
+/// rank 共享（与既有 `Arc<Model>` 同律；A3 同步隔离仍由执行面保证）。
+pub trait CausalModel: Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    /// Qwen35 专属面（DFlash/MTP/spec fold）；Qwen4 返回 None。
+    fn as_qwen35(&self) -> Option<&Model> {
+        None
+    }
+    /// fold replay 的 root 布局:true = 每层 2 根(conv3 单发 + 递推),
+    /// false = 旧 4 根(conv q/k/v + 递推)。
+    fn gdn_fold_replay3(&self) -> bool {
+        false
+    }
+
+    fn embed(&self) -> &Embedding;
+    fn num_layers(&self) -> usize;
+    fn vocab_size(&self) -> usize;
+    fn logits_vocab(&self) -> usize;
+    fn forward(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;
+    fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;
+    /// DFlash2 层输出 taps（Qwen35 专属；Qwen4 返回空/毒化）。
+    fn tapped_hidden(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+        tap_ids: &[usize],
+    ) -> (TensorOps, Vec<TensorOps>);
+    /// 诊断 taps；无 tap 能力的模型返回空（调用方只在 spec 档消费）。
+    fn last_hidden_taps(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+        tap_ids: &[usize],
+    ) -> (TensorOps, Vec<TensorOps>);
+
+    /// **spec fold**：从快照态重放已接受前缀（Qwen3.5 / Qwen4 各自实现）。
+    ///
+    /// 默认 = 响亮拒；有 GDN 层的模型必须实现，否则 spec 图装配期失败。
+    #[allow(clippy::too_many_arguments)]
+    fn fold_tree(
+        &self,
+        _rec: &[TensorOps],
+        _gdns_in: &[crate::layers::gdn::GdnBuffers],
+        _gdns_out: &[crate::layers::gdn::GdnBuffers],
+        _slots: &TensorOps,
+        _cu: &TensorOps,
+        _slot_host: usize,
+        _m: usize,
+        _scalar: bool,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        Err(ModelError::Msg(
+            "spec fold: 当前模型不支持 fold_tree（未实现 CausalModel::fold_tree）".into(),
+        ))
+    }
+}
+
+impl CausalModel for Model {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_qwen35(&self) -> Option<&Model> {
+        Some(self)
+    }
+    fn embed(&self) -> &Embedding {
+        &self.embed
+    }
+    fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+    fn vocab_size(&self) -> usize {
+        Model::vocab_size(self)
+    }
+    fn logits_vocab(&self) -> usize {
+        Model::logits_vocab(self)
+    }
+    fn forward(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        Module::forward(self, ids, ctx)
+    }
+    fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        Model::last_hidden(self, ids, ctx)
+    }
+    fn tapped_hidden(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+        tap_ids: &[usize],
+    ) -> (TensorOps, Vec<TensorOps>) {
+        Model::tapped_hidden(self, ids, ctx, tap_ids)
+    }
+    fn last_hidden_taps(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+        tap_ids: &[usize],
+    ) -> (TensorOps, Vec<TensorOps>) {
+        Model::last_hidden_taps(self, ids, ctx, tap_ids)
+    }
+    fn fold_tree(
+        &self,
+        rec: &[TensorOps],
+        gdns_in: &[crate::layers::gdn::GdnBuffers],
+        gdns_out: &[crate::layers::gdn::GdnBuffers],
+        slots: &TensorOps,
+        cu: &TensorOps,
+        slot_host: usize,
+        m: usize,
+        scalar: bool,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        crate::spec::fold_tree(
+            self, rec, gdns_in, gdns_out, slots, cu, slot_host, m, scalar,
+        )
+    }
+}
+
+// ============================================================================
 // §2 Model:主干容器(纯声明)
 // ============================================================================
 
@@ -376,6 +498,10 @@ impl Model {
             trace_gate: ctx.trace_gate,
             gdn_slot_host: ctx.gdn_slot_host,
             gdn_tables: ctx.gdn_tables,
+            ple: ctx.ple,
+            qsa_kvs: None,
+            qsa_tables: ctx.qsa_tables,
+            qsa_cache: ctx.qsa_kvs.and_then(|s| s.get(kvi)),
             ts_buf: ctx.ts_buf.clone(),
             attn_v2: ctx.attn_v2.clone(),
             prefill_split: ctx.prefill_split.clone(),
@@ -383,6 +509,7 @@ impl Model {
             xqa: ctx.xqa.clone(),
             vlm_image: ctx.vlm_image,
             vlm_rope: ctx.vlm_rope,
+            paged: ctx.paged,
             q_sink: ctx.q_sink,
         }
     }
@@ -1010,7 +1137,7 @@ mod tests {
         let gdns: Vec<GdnBuffers> = (0..3).map(gdn_buf).collect();
         let rp = Rope::new(64, HD, HD, 10_000.0).expect("rope");
         let ctx = ForwardCtx::model_decode(1, &pos, &kvs, &rp, &gdns);
-        let logits = model.forward(&ids, &ctx);
+        let logits = crate::module::Module::forward(&model, &ids, &ctx);
         assert!(
             !logits.is_poisoned(),
             "整模声明不应有毒(缺依赖会沿分支毒化)"
@@ -1438,7 +1565,7 @@ mod tests {
                 })
                 .collect();
             let ctx = ForwardCtx::model_decode(1, &pos_t, &kvs_step, &rp, &gdns_step);
-            let logits = model.forward(&ids, &ctx);
+            let logits = crate::module::Module::forward(&model, &ids, &ctx);
             let got = crate::testkit::harvest(&mut gpu, &logits).await;
             let want = host.step(id, pos, slot as usize, kv_len as usize);
             assert_close(&got, &want, 1e-4, &format!("model-step{si}"));
@@ -1494,7 +1621,7 @@ mod tests {
             })
             .collect();
         let ctx = ForwardCtx::model_decode(t, &pos_t, &kvs_step, rp, &gdns_step);
-        let logits = model.forward(&ids, &ctx);
+        let logits = crate::module::Module::forward(model, &ids, &ctx);
         crate::testkit::harvest(gpu, &logits).await
     }
 
@@ -1698,7 +1825,7 @@ mod tests {
             t, &pos_t, &kvs_step, rp, &gdns_step, &slots_t, &lens_t, &gslot_t, None, 0, None,
         );
         ctx.seq_cu = Some(&cu);
-        let logits = model.forward(&ids, &ctx);
+        let logits = crate::module::Module::forward(model, &ids, &ctx);
         crate::testkit::harvest_f16(gpu, &logits).await
     }
 
@@ -2444,7 +2571,11 @@ mod tests {
         let ctx_c = ForwardCtx::model_prefill(
             t_len, &pos_all, &kvs_c, &rp, &gdns_c, &slots_all, &lens_all, &gdn_slot, None, 0, None,
         );
-        let got_all = crate::testkit::harvest(&mut gpu, &model.forward(&ids_all, &ctx_c)).await;
+        let got_all = crate::testkit::harvest(
+            &mut gpu,
+            &crate::module::Module::forward(&model, &ids_all, &ctx_c),
+        )
+        .await;
         let mut host2 = HostModel::new(checkpoint_src());
         for t in 0..t_len {
             let want = host2.step2(ids[t], t as f32, t, t + 1, 0);

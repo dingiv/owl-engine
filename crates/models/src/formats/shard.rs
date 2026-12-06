@@ -341,6 +341,10 @@ impl<S: WeightSource + ?Sized> WeightSource for ShardedSource<'_, S> {
         }
     }
 
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        self.inner.elem_shape(key)
+    }
+
     fn native_dtype(&self, key: &str) -> Taken<Dtype> {
         self.inner.native_dtype(key)
     }
@@ -371,8 +375,18 @@ impl<S: WeightSource + ?Sized> WeightSource for ShardedSource<'_, S> {
             if b1 > dst.len() {
                 return Ok(None);
             }
-            self.inner
-                .copy_native_into(key, src_off, n, &mut dst[b0..b1])?;
+            // 🔴 **内层 `Ok(None)` 必须上抛**(2026-12-06 L4 定谳):
+            // `Ok(None)` = "这一段没写"。旧实现 `?` 只传 Result、把 None 丢掉，
+            // 然后返回 `Ok(Some(()))` —— **谎报成功**，调用方拿到的 `dst` 是
+            // 上一个键的残留（实测 = PLE conv1d 里装着 value_proj 的头 64KB），
+            // 直接 DMA 上卡成了权重。静默错值比崩溃更贵：整模型 NaN 才暴露。
+            if self
+                .inner
+                .copy_native_into(key, src_off, n, &mut dst[b0..b1])?
+                .is_none()
+            {
+                return Ok(None);
+            }
             tgt_elem += n;
         }
         Ok(Some(()))
@@ -450,8 +464,14 @@ impl<S: WeightSource + ?Sized> WeightSource for ShardedSource<'_, S> {
                     "{key}: 段 {si}/{n_seg} src_off={src_off} n={n}"
                 );
             }
-            self.inner
-                .convert_chunk_into_bytes(key, src_off, n, &mut dst[b0..b1], dtype)?;
+            // 同上：内层 `Ok(None)` = 本段未写 ⇒ 必须上抛（不许谎报成功）。
+            if self
+                .inner
+                .convert_chunk_into_bytes(key, src_off, n, &mut dst[b0..b1], dtype)?
+                .is_none()
+            {
+                return Ok(None);
+            }
             tgt_elem += n;
         }
         owl_shared::log_debug!("load-rearrange", "{key}: {n_seg} 段读完");
@@ -603,6 +623,133 @@ mod tests {
             got, want_ref,
             "{key}(slice {slice_id}/{shard}): 分片读 ≠ 先全量后切"
         );
+    }
+
+    /// **内层 `Ok(None)` 必须上抛**（2026-12-06 L4 定谳；AGENTS.md
+    /// "不允许丢弃一个可失败的函数的返回值"）。
+    ///
+    /// 判例：`ple.conv1d.weight` 被键名规则误判成行切 ⇒ span 给 rank1 的源
+    /// 窗口整个越过张量尾 ⇒ 内层如实 `Ok(None)`。旧实现 `?` 只传 Result、
+    /// 把 None 丢掉再返回 `Ok(Some(()))` —— **谎报成功**，`dst` 里是上一个键
+    /// 的残留（实测装的是 `ple.value_proj` 的头 64KB），DMA 上卡即"权重"。
+    /// 本门在两个原始字节/元素通道上都锁死：内层没写 ⇒ 本层也必须是 None。
+    #[test]
+    fn inner_none_is_propagated_not_swallowed() {
+        /// 只对**一个键**声明 span（窗口越过源尾），内层如实报缺。
+        struct Nope;
+        impl WeightSource for Nope {
+            fn take(&self, _k: &str) -> Taken<Vec<f32>> {
+                Ok(None)
+            }
+            fn elem_len(&self, _k: &str) -> Taken<usize> {
+                Ok(Some(4))
+            }
+            fn native_dtype(&self, _k: &str) -> Taken<Dtype> {
+                Ok(Some(Dtype::F32))
+            }
+            fn copy_native_into(
+                &self,
+                _k: &str,
+                _off: usize,
+                _len: usize,
+                _dst: &mut [u8],
+            ) -> Taken<()> {
+                Ok(None) // = "这段我没写"
+            }
+            fn convert_chunk_into_bytes(
+                &self,
+                _k: &str,
+                _off: usize,
+                _len: usize,
+                _dst: &mut [u8],
+                _dt: Dtype,
+            ) -> Taken<()> {
+                Ok(None)
+            }
+        }
+        // 手工 span：目标 4 元素，源窗口 [4, 8)（源只有 4 个 ⇒ 越界）
+        let span = SourceSpan::Rows { row_start: 1, rows: 1 };
+        let mut spans = HashMap::new();
+        spans.insert(
+            "k".to_string(),
+            SpanEntry {
+                span,
+                src_row_width: 4,
+                tgt_row_width: 4,
+                src_elems: 8, // 谎称源有 8 个（真实 4）⇒ rank 窗口越过源尾
+                tgt_elems: 4,
+            },
+        );
+        let sharded = ShardedSource::new(&Nope, spans);
+        let mut dst = vec![0xAAu8; 16];
+        let got = sharded
+            .copy_native_into("k", 0, 4, &mut dst)
+            .expect("Result 层不许炸");
+        assert_eq!(got, None, "内层没写 ⇒ 必须上抛 None（旧实现谎报 Some(())）");
+        assert_eq!(dst, vec![0xAAu8; 16], "且不许声称写过（dst 未被触碰）");
+        let got = sharded
+            .convert_chunk_into_bytes("k", 0, 4, &mut dst, Dtype::F32)
+            .expect("Result 层不许炸");
+        assert_eq!(got, None, "元素通道同律");
+    }
+
+    /// **层声明缺失 ⇒ 装载必须响亮失败**（不是把残留 DMA 上卡）。
+    ///
+    /// 复现 2026-12-06 的漂移形态：层声明的是**全量形状**（PLE：不随 TP 切），
+    /// 而键名规则表说是行切 ⇒ `inflate` 反推全量 = 2×、`plan_span` 给 rank1
+    /// 的窗口越过源尾。`build_shard_pass` 的 ③ 门（分片形状自洽）**看不见**
+    /// 这种漂移（inflate/plan_span 互为逆运算），唯一能发现它的地方是**源**。
+    /// 这里锁死：读该 rank 的窗口 ⇒ `Ok(None)` ⇒ 装载器（`fill_native_chunks`
+    /// 等）会以 `attribution` 响亮报错，而不是静默拿到垃圾权重。
+    #[test]
+    fn rule_drift_against_source_is_loud_not_silent() {
+        // 源里真实 8 个元素（= PLE conv1d 的真实体量）
+        let key = "model.language_model.layers.1.ple.conv1d.weight";
+        let full: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let mut src = MemSource {
+            data: HashMap::new(),
+        };
+        src.data.insert(key.to_string(), full.clone());
+        // 层声明**全量** [8]（PLE 的真实形态：不切），键名规则却判行切 ⇒
+        // inflate 反推成 16、rank1 窗口 = [8, 16)（源外）。
+        let mut w = want(key, vec![8]);
+        let ctx = LoaderCtx {
+            dtype: Dtype::F32,
+            shard: 2,
+            slice_id: 1,
+            ..Default::default()
+        };
+        let mut ops = LoaderOps::want(w.clone());
+        // 规则表对该键的默认判定（= 事故成因）
+        let rule = rule_of(key);
+        assert!(
+            matches!(rule, WeightRule::SegmentedCol(_)),
+            "键名规则表对 `{key}` 仍会判行切（{rule:?}）—— 这正是层必须显式声明 Replicate 的原因"
+        );
+        // 用规则默认（无层覆盖）：pass 会接受（自洽），但源读必然越界
+        let spans = build_shard_pass(&mut ops, &ctx).expect("自洽漂移：pass 不报");
+        let sharded = ShardedSource::new(&src, spans);
+        // 目标元素数（分片后）
+        w = ops.wants()[0].clone();
+        let n: usize = w.shape.iter().product();
+        let mut dst = vec![0u8; n * 4];
+        let got = sharded
+            .copy_native_into(key, 0, n, &mut dst)
+            .expect("Result 层不许炸");
+        assert_eq!(
+            got, None,
+            "源窗口越界 ⇒ 必须 None（调用方据此响亮失败：不许静默拿到未初始化权重）"
+        );
+        // 对照：层**显式声明 Replicate** ⇒ 无切分、读全量，正确
+        let mut w2 = want(key, vec![8]);
+        w2.rule = Some(WeightRule::Replicate);
+        let mut ops2 = LoaderOps::want(w2);
+        let spans2 = build_shard_pass(&mut ops2, &ctx).expect("Replicate: 空表");
+        assert!(spans2.is_empty(), "Replicate 不进 span 表（直通源）");
+        let sharded2 = ShardedSource::new(&src, spans2);
+        // MemSource 只有元素通道 ⇒ 用 `take_range` 验"直通全量"
+        let got2 = t(sharded2.take_range(key, 0, 8));
+        assert_eq!(got2, full, "Replicate 路必须直通读全量（不切）");
     }
 
     /// **P1.5-a 派生键 × 层声明规则**:`lm_head.i8q`/`.i8s` 的切分完全靠

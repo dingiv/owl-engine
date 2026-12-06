@@ -79,6 +79,9 @@ pub struct FeatureCaps {
     /// lm_head 是否 W4A16(AWQ)int4;与主干 W4A8/GGUF 共存时,
     /// 允许集必须并入 `quant.w4a16`(头与主干是两个独立 plan)
     pub head_int4: bool,
+    /// **稠密主干**是否 W4A16(AWQ)int4（由 `[model] quant` 派生；
+    /// 2026-12-07）：与 expert bank / 头是三个独立 plan。
+    pub dense_w4: bool,
     /// 主 KV 池事实（None = 用当前 env；引擎 boot 显式给）
     pub main_kv: Option<KvCaps>,
     /// 草稿 KV 池事实（spec.depth>0 时给；None = 无草稿）
@@ -134,7 +137,7 @@ impl KernelSelectionEnv {
         }
         // 头是独立 plan:主干 W4A8/GGUF 时,int4 头仍要放行 W4A16 核
         // (`marlin_gemm_w4a16_awq`);主干 W4A16 时重复 push 无副作用。
-        if features.head_int4 {
+        if features.head_int4 || features.dense_w4 {
             tags.push(KernelTag::QUANT_W4A16);
             tags.push(KernelTag::QUANT_AWQ);
         }

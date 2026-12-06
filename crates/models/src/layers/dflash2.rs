@@ -227,6 +227,11 @@ pub struct DfAttn {
     /// **草稿池 ring 槽数**(0 = 线性全池;>0 = 逻辑位 `% ring_cap`)。
     /// 由引擎按 `draft_ring_slots(page)` 设置(检查点滑窗 2048 + 自块 8)。
     ring_cap: usize,
+    /// **分段注意力的 part 暂存**（2026-12-08）：装配期建**一份**、跨图复用。
+    /// 若按 `.with_shape()` 现声明，引擎会**每张捕获图各备一份**（实测 5 层 × N 图
+    /// = 126 MiB，把 24G 卡的池余量吃穿 ⇒ 自动池拒启）。这里固定 t=8/nsplit=16，
+    /// 单层 1.06 MiB（5 层共 5.3 MiB）；核只用前 t·nsplit 段。
+    split_part: TensorOps,
 }
 
 // accessor 面(q_proj/k_proj/v_proj/o_proj/q_norm/k_norm 当前臂未引用)
@@ -245,6 +250,11 @@ impl DfAttn {
     ) -> Self {
         // 计划 = 逐键来源(Uniform 臂忽略键);层内局部键是**声明面事实**
         let p = plan.into();
+        // 分段注意力暂存：t ≤ 8、nsplit = 16（与 forward 里的常量一致）
+        let split_part = TensorOps::uninit(
+            Dtype::F32,
+            vec![8 * 16 * hkv * (hq / hkv.max(1)) * (hd + 2)],
+        );
         Self {
             // 草稿的 `q_proj` 无门控(out = hq·hd)；主模型 gated `q_proj`
             // 是 per-head `[q_h, gate_h]` 交错，两者都按 `UniformCol` 切 out
@@ -273,6 +283,7 @@ impl DfAttn {
             dt,
             kv_dt,
             ring_cap: 0,
+            split_part,
         }
     }
 
@@ -399,6 +410,45 @@ impl DfAttn {
         let (page, x) = Self::pool_geom(kv);
         let row_q = self.hq * self.hd;
         let _row_kv = self.hkv * self.hd;
+        // **context split-K**(2026-12-08):短块 + BF16 池 → 每 CTA 只扫一段
+        // 前缀页,总 K/V 流量不增;四个 split 把 16 CTA 拉到 64 CTA。
+        // 长 ctx 同样受益(每 CTA 页数变少,不是 q-head 重读)。
+        let group = self.hq / self.hkv.max(1);
+        let nsplit = if self.dt == Dtype::BF16
+            && self.kv_dt == Dtype::BF16
+            && self.hd == 128
+            && t <= 16
+            && group == 8 // Qwen4 draft 16H/2KV;27B 32H/8KV 保持单核待门
+        {
+            4usize.min(group)
+        } else {
+            1
+        };
+        if nsplit > 1 {
+            let partial = TensorOps::call(SemanticKernel::NaiveAttnNcSplit)
+                .arg(&q)
+                .arg(&k.reshape(vec![t, self.hkv, self.hd]))
+                .arg(&v.reshape(vec![t, self.hkv, self.hd]))
+                .arg(&kv.k_cache)
+                .arg(&kv.v_cache)
+                .arg(kv_len_t)
+                .arg_i32(self.hq as i32)
+                .arg_i32(self.hkv as i32)
+                .arg_i32(self.hd as i32)
+                .arg_i32(page as i32)
+                .arg_i32(x as i32)
+                .arg_i32(self.ring_cap as i32)
+                .arg_i32(nsplit as i32)
+                .with_shape(Dtype::F32, vec![nsplit, t, self.hq, self.hd + 2]);
+            let y = TensorOps::call(SemanticKernel::NaiveAttnNcMerge)
+                .arg(&partial)
+                .arg_i32(nsplit as i32)
+                .arg_i32(t as i32)
+                .arg_i32(self.hq as i32)
+                .arg_i32(self.hd as i32)
+                .with_shape(self.dt, vec![t, row_q]);
+            return self.o_proj.forward(&y, ctx);
+        }
         // 非因果块注意力(naive NC 核:自块直读零 launch 内依赖;生产 FI
         // kNonCausal 变体挂 DF-4,KV 全走池 + wr 依赖边)
         // v2:grid (T, Hq) × block (hd) —— block-per-head flash 式
@@ -871,7 +921,28 @@ impl DFlash2Draft {
         dt: Dtype,
         kv_dt: Dtype,
     ) -> Self {
-        Self::new_with_plan_dt(
+        Self::from_spec_fc(
+            spec,
+            plan,
+            dt,
+            kv_dt,
+            matches!(plan, QuantPlan::W4A16),
+        )
+    }
+
+    /// 同 [`Self::from_spec`]，但显式声明 `fc` 是否量化。
+    ///
+    /// W4A16 草稿可只量化层内 q/k/v/o + MLP，`fc` 保持 BF16（检查点有
+    /// `fc.weight` 而无 `fc.weight_packed`）；`fc` 20 MB 级，保留 BF16
+    /// 对显存无感，却避开 fused fc 的 4-bit 误差。
+    pub fn from_spec_fc(
+        spec: &crate::model::ModelSpec,
+        plan: QuantPlan,
+        dt: Dtype,
+        kv_dt: Dtype,
+        fc_quant: bool,
+    ) -> Self {
+        Self::new_with_plan_dt_fc(
             spec.hidden,
             spec.inter,
             spec.full_heads.0,
@@ -883,6 +954,7 @@ impl DFlash2Draft {
             plan,
             dt,
             kv_dt,
+            fc_quant,
         )
     }
 
@@ -903,8 +975,29 @@ impl DFlash2Draft {
         dt: Dtype,
         kv_dt: Dtype,
     ) -> Self {
+        Self::new_with_plan_dt_fc(
+            hidden, inter, hq, hkv, hd, n_layers, eps, vocab, plan, dt, kv_dt,
+            matches!(plan, QuantPlan::W4A16),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_plan_dt_fc(
+        hidden: usize,
+        inter: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        n_layers: usize,
+        eps: f32,
+        vocab: usize,
+        plan: QuantPlan,
+        dt: Dtype,
+        kv_dt: Dtype,
+        fc_quant: bool,
+    ) -> Self {
         let fc = match plan {
-            QuantPlan::W4A16 => DraftFc::Q(
+            QuantPlan::W4A16 if fc_quant => DraftFc::Q(
                 (0..n_layers)
                     .map(|i| Linear::new(fc_key(i), hidden, hidden, QuantPlan::W4A16))
                     .collect(),

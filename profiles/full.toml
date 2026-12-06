@@ -53,8 +53,8 @@ max_concurrency = 1
 mode = "single"
 # 卡位：BDF / UUID / 名字子串；禁 CUDA 序号。空 = 自动挑空闲卡。
 device = []
-# TP allreduce 拓扑：v1 | fused | ar2
-tp_ar = "v1"
+# TP allreduce 拓扑：stage-reduce | fused-rendezvous | barrier-pull | barrier-push
+tp_ar = "stage-reduce"
 # TP AR 载荷使用 fp8
 tp_ar_f8 = false
 # TP 通信通道：p2p | host
@@ -78,6 +78,8 @@ quant = "w4a16"
 head_quant = "rtn-int8-row"
 # embedding 表量化：f16 | i8
 embed_quant = "f16"
+# Qwen4 PLE 注入（仅 format="qwen4"；P0 smoke 档显式关）
+qwen4_ple = true
 
 [model.rope]
 # YaRN 外推；只对 GGUF 档生效（1.0 = 关）
@@ -103,6 +105,34 @@ disk_pool_dir = ""
 # 前缀缓存（跨 turn / 跨会话复用）
 prefix_cache = true
 no_reclaim = false
+
+# MoE expert 分层：device 槽 → host → disk
+[store.moe]
+# 开 Paged Experts（Qwen4 专用；开时必须给 device_slots）
+enabled = false
+# host 层：pinned（当前唯一实现；mmap/off 未接线）
+host = "pinned"
+# 磁盘层目录（空 = 关；非空未接线）
+disk_dir = ""
+# 槽驱逐策略：lru（纯近期）| lfu（频率+近期）
+evict = "lru"
+# 按热度放置的 STRP 档（空 = 关；非空 = 装载期按该档排名填 K 个槽）
+profile = ""
+# 在线热度档落点（空 = 关；非空 = 前填步末写 STRP v1，供下次按热度放置）
+heat_dump = ""
+# CPU+GPU 协同（P2；默认关；开时必须 [cuda] graph=false + cpu_gpu_experts==device_slots）
+cpu_share = false
+cpu_gpu_experts = 0
+cpu_max_deferred = 0
+cpu_threads = 0
+cpu_math = "f32"
+
+# PLE(n-gram) 表的位置
+[store.ple]
+# pinned（47.7 GiB pinned 段）| mmap（检查点 shard 只读映射 + host gather）
+table = "pinned"
+# 磁盘层目录（空 = 关；非空未接线）
+disk_dir = ""
 
 [store.kv]
 # 主 KV 池 dtype：f16 | fp8 | int8

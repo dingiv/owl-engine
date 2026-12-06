@@ -97,11 +97,13 @@ mod tests {
     ///   ⑤ 单 **4080 SUPER**(Ada sm_89 / 32G)/ 27B AWQ-INT4 **a8**,与①同形换卡
     ///      (2026-10-30)。**需 sm_89 二进制**(`--no-default-features --features arch-sm89`):
     ///      单份 `.a` 家族取最高代 ⇒ 30 系与 40 系不混在一份构建里。
+    ///   ⑥ 双 3090 Ti TP2 / **Qwen4-35B-A3B 官方 FP8**(Qwen4 专用 loader;
+    ///      P0 smoke 档 `qwen4_ple=false`,PLE P4 落地后改回 true)。
     /// 其余形状一律用 `--set` 临时覆盖,不再落成新文件(历史 28 个入口档的
     /// 收敛记录见 `roadmap.local/profiles-consolidation-2026-10-24.md`)。
     /// `full.toml` = 全量模板(构成底座,不是档位)、`parts/**` = 组件,不计入。
     #[test]
-    fn 入口档面只允许三个常驻档() {
+    fn 入口档面只允许六个常驻档() {
         let names = profile_names();
         let mut got: Vec<&str> = names
             .iter()
@@ -117,6 +119,7 @@ mod tests {
                 "qwen38_27b-4080",
                 "qwen38_27b-gguf-iq3_3090",
                 "qwen38_27b-gguf_3090",
+                "qwen4-35b-a3b-3090-tp2",
             ],
             "档面膨胀了:要新形状请用 `--set` 覆盖,不要新增入口档"
         );

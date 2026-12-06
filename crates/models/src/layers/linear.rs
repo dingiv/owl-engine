@@ -373,6 +373,53 @@ pub(crate) fn gguf_quant_gemm(
         .with_shape(Dtype::F16, vec![m, out_dim])
 }
 
+/// **dense g32 bank 的三件**（与自研 W4A16 核一一对应）。
+///
+/// 键族（**行主序、无 marlin 置换**——与 `.scales`/`.zeros` 的 marlin 布局不通用）：
+/// - `{base}.packed_raw`：U32 `[out, in/8]`（ct 词 = 同行 8 个 k；LSB = 偶 k）。
+///   与 marlin 设备重排臂**同一源键**（字节零重排），只是布局走 `Direct`；
+/// - `{base}.w4_g32_scale`：F16 `[out, in/32]`（身份序，`pack_scales_rows_f16`）；
+/// - `{base}.w4_g32_zp`：U32 `[out/8, in/32]`（ct-native nibble 打包，`pack_zp_g32`）。
+struct G32Bank {
+    q: Weight,
+    s: Weight,
+    z: Weight,
+}
+
+impl G32Bank {
+    fn new(key: &'static str, out_dim: usize, in_dim: usize) -> Self {
+        Self {
+            q: Weight::new_typed(key, vec![out_dim, in_dim / 8], Dtype::U32),
+            // 装载面（`pack_scales_into` / `pack_scales_rows_f16`）**恒写 f16 字节**
+            // ⇒ 槽 dtype 钉死 F16（不跟 `LoaderCtx.dtype` 漂 —— 那会让 bf16
+            // 整模档声明 BF16 而内容是 f16，静默 15× 量级错）。
+            s: Weight::new_typed(key, vec![out_dim, in_dim / 32], Dtype::F16),
+            z: Weight::new_typed(key, vec![out_dim / 8, in_dim / 32], Dtype::U32),
+        }
+    }
+}
+
+/// **dense g32 bank 的白名单**（构造期一次定形；`QuantPlan::W4A16Awq` 专用）。
+///
+/// 只给“marlin 在它上面浪费”的小矩阵留：判据 = 自研 v2 核的形状前提
+/// (`rows % 32 == 0`、`cols % 256 == 0`、`groups % 8 == 0`) + 地址白名单。
+///
+/// 为什么不用“out·in ≤ 阈值”通用判据：实测 `hc down`(256×8192) 虽然小，
+/// 但只有 8 个输出 tile（列向 8192 级流水）⇒ 我们 22.8 µs vs marlin 16.1
+/// **反而慢**（需 k-split 另立项）；能稳定赢的是 **n 向宽、k 小**的
+/// `hc up`(8192×256)：3.8 vs 9.0 µs（`moe_expert_down_bench`）。
+/// ⇒ 白名单按**键义**列举（新增消费者必须先上单元台量）。
+fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
+    let shapes_ok = out_dim.is_multiple_of(32)
+        && in_dim.is_multiple_of(256)
+        && (in_dim / 32).is_multiple_of(8);
+    if !shapes_ok {
+        return false;
+    }
+    // HC 低秩 up：n 向宽、k = lowrank（生产 8192×256）
+    key.ends_with("input_mix_weight_up")
+}
+
 pub struct Linear {
     /// 权重槽 [out, in](检查点原生布局,零转置)
     w: Weight,
@@ -433,6 +480,19 @@ pub struct Linear {
     /// HF 臂(`matmul` 声明随激活)本就不错,`cast_16` 同 dtype 直通 ⇒
     /// 统一挂上无成本。缺省 `None` = 既有一切档位逐字节不变。
     out_dt: Option<Dtype>,
+    /// **dense g32 bank**(2026-12-08):装载期把 AWQ g32 的三件
+    /// (nibble / 行主序 f16 scale / ct-native zp) **原样留一份**，供自研
+    /// `owl_dense_gemm_w4a16_g32_f16` 直吃 —— 免 marlin 的
+    /// 置换/转置/持久发射几何。
+    ///
+    /// 只有**白名单小矩阵**有（见 [`g32_bank_eligible`]）：marlin 在这些
+    /// 形状上只有 4 个输出 tile（每 SM 4 warp）⇒ 我们 1.4~2.4× 更快；
+    /// 大矩阵继续 marlin（它的 auto 配置已是实例表顶点）。
+    /// 生效事实记在 `g32_live`（`shard > 1` 档回落 marlin —— zp 的行数
+    /// 与 out 不成比例，行切会错位；生产 g32 档 = 单卡）。
+    g32_bank: Option<G32Bank>,
+    /// `g32_bank` **本次装载实际生效**（layout 期按 `ctx.shard` 钉；forward 读）
+    g32_live: std::sync::atomic::AtomicBool,
 }
 
 impl Linear {
@@ -442,6 +502,12 @@ impl Linear {
     /// 消费者:MTP 的 `fc` 融合路径要按块臂走 `forward`(而非裸 `matmul_nt`)。
     pub fn is_gguf(&self) -> bool {
         self.gguf_ty.is_some()
+    }
+
+    /// 装载态判据（HC 等「组合件」的 is_loaded 用）：主权重在位即可；
+    /// 量化档的派生槽由装载期一次成对写入（见 `Linear::layout`）。
+    pub fn is_loaded(&self) -> bool {
+        self.w.is_loaded()
     }
 
     pub fn weight_decl(&self) -> TensorOps {
@@ -474,6 +540,8 @@ impl Linear {
             gguf_col_index: None,
             tp_role: crate::plan::rules::rule_of(key),
             out_dt: None,
+            g32_bank: None,
+            g32_live: std::sync::atomic::AtomicBool::new(false),
         };
         let eligible = crate::formats::util::marlin_eligible(out_dim, in_dim);
         match plan {
@@ -727,6 +795,11 @@ impl Linear {
         ));
         self.ctmp = Some(Weight::new_typed_u32(key, vec![1]));
         self.quant_group = Some(g);
+        // dense 小矩阵额外留一份 **g32 bank**（行主序原样，自研 W4A16 核直吃）；
+        // 白名单外零变化（marlin 四件套照旧）
+        if g32_bank_eligible(key, self.out_dim, self.in_dim) {
+            self.g32_bank = Some(G32Bank::new(key, self.out_dim, self.in_dim));
+        }
     }
 
     /// **W4A8 × AWQ 定形**(S2;构造期私有):与 `quantize_awq32` **同尺寸**
@@ -816,6 +889,47 @@ impl Module for Linear {
 impl Linear {
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
     pub(crate) fn forward_inner(&self, xs: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
+        // ---- **dense g32 bank 臂**（2026-12-08；与 v2 专家核同 tile body）----
+        //
+        // 形状律：A 必须是 2 维 `[m, in]`（HC 低秩件的调用形状）。m 任意
+        // （核内按 8 行分块循环）；激活必须 F16（核写 half*）。
+        if self.g32_live.load(std::sync::atomic::Ordering::Relaxed) {
+            let g = self
+                .g32_bank
+                .as_ref()
+                .expect("g32_live=true 但 g32_bank 不在（构造/装载面失守）");
+            let sh = xs.shape();
+            if sh.len() != 2 {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![self.out_dim],
+                    format!("g32 dense GEMM: 激活形状必须 2 维 [m, in]，实得 {sh:?}"),
+                );
+            }
+            if xs.dtype != Dtype::F16 {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![sh[0], self.out_dim],
+                    format!(
+                        "g32 dense GEMM: 激活 dtype 只支持 F16（核写 half*），实得 {:?}",
+                        xs.dtype
+                    ),
+                );
+            }
+            let m = sh[0];
+            let groups = self.in_dim / 32;
+            return TensorOps::call(SemanticKernel::DenseGemmW4a16G32F16)
+                .arg(xs)
+                .arg(&g.q.decl())
+                .arg(&g.s.decl())
+                .arg(&g.z.decl())
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(groups as i32)
+                .aux(&[m, self.out_dim, self.in_dim, groups])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]);
+        }
         // ---- **W8A16 臂**(per-row int8 权重;f16 激活)----
         //
         // 核选择与 int8 头同一套（driver 资格门是唯一判据）。
@@ -834,6 +948,12 @@ impl Linear {
                 .max(1);
             let a16tc =
                 owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(self.out_dim, self.in_dim, m);
+            let tc32 = a16tc
+                && owl_kernels::driver::elems::gemm_i8w_a16_tc32_eligible(
+                    self.out_dim,
+                    self.in_dim,
+                    m,
+                );
             let tc_mt = !a16tc
                 && owl_kernels::driver::elems::gemm_i8w_a16_tc_mt_eligible(
                     self.out_dim,
@@ -897,14 +1017,15 @@ impl Linear {
                     .aux(&[self.out_dim, self.in_dim, m])
                     .with_shape(xs.dtype, vec![m, self.out_dim]);
             }
-            let kern = match (xs.dtype, a16tc, tc_mt) {
-                (Dtype::BF16, true, _) => SemanticKernel::GemmI8wA16TcBf16,
-                (Dtype::F16, true, _) => SemanticKernel::GemmI8wA16TcF16,
-                (Dtype::BF16, false, true) => SemanticKernel::GemmI8wA16TcMtBf16,
-                (Dtype::F16, false, true) => SemanticKernel::GemmI8wA16TcMtF16,
-                (Dtype::BF16, false, false) => SemanticKernel::GemvI8wBf16,
-                (Dtype::F16, false, false) => SemanticKernel::GemvI8wF16,
-                (other, _, _) => {
+            let kern = match (xs.dtype, a16tc, tc32, tc_mt) {
+                (Dtype::BF16, true, _, _) => SemanticKernel::GemmI8wA16TcBf16,
+                (Dtype::F16, true, true, _) => SemanticKernel::GemmI8wA16Tc32F16,
+                (Dtype::F16, true, false, _) => SemanticKernel::GemmI8wA16TcF16,
+                (Dtype::BF16, false, _, true) => SemanticKernel::GemmI8wA16TcMtBf16,
+                (Dtype::F16, false, _, true) => SemanticKernel::GemmI8wA16TcMtF16,
+                (Dtype::BF16, false, _, false) => SemanticKernel::GemvI8wBf16,
+                (Dtype::F16, false, _, false) => SemanticKernel::GemvI8wF16,
+                (other, _, _, _) => {
                     return TensorOps::poisoned(
                         Dtype::F16,
                         vec![m, self.out_dim],
@@ -1153,6 +1274,33 @@ impl Linear {
                 .chain(ctmp.layout_as(format!("{base}.marlin_ctmp"), ctx))
                 .chain(fac.layout_as(format!("{base}.a8_factor"), ctx));
         }
+        // ---- **dense g32 bank 臂**（2026-12-08；白名单小矩阵）----
+        //
+        // 三件都是**行主序原样**：nibble 直接复用 marlin 臂的同一源键
+        // `{base}.packed_raw`（Layout::Direct = 字节零重排，设备/CPU 两面通吃），
+        // 只把想要键改成 `w4_g32_scale` / `w4_g32_zp`（源侧行主序产出）。
+        // ⇒ 免 marlin 那份（同字节、同大小），且**无重排核**。
+        //
+        // `shard > 1` 回落 marlin：zp 的行数是 `out/8`（与 out 不成比例），
+        // 行切会错位 —— 生产 g32 档 = 单卡；TP2 保持既有 marlin 路径不变。
+        if let Some(g) = &self.g32_bank {
+            if ctx.shard == 1 {
+                self.g32_live
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let base = self.w.key();
+                return g
+                    .q
+                    .layout_as(format!("{base}.packed_raw"), ctx)
+                    .chain(g.s.layout_as(format!("{base}.w4_g32_scale"), ctx))
+                    .chain(g.z.layout_as(format!("{base}.w4_g32_zp"), ctx));
+            }
+            owl_shared::log_info!(
+                "boot",
+                "g32 bank 不生效（shard={}）：{} 回落 marlin",
+                ctx.shard,
+                self.w.key()
+            );
+        }
         match (self.quant_group, (&self.qw, &self.sc, &self.ws, &self.ctmp)) {
             (Some(_g), (Some(qw), Some(sc), Some(ws), Some(ctmp))) => {
                 let base = self.w.key();
@@ -1360,6 +1508,131 @@ mod tests {
             assert!(
                 noise < 1e-2,
                 "a8 与 a16 偏差过大(m={m}, {noise:.5})—— 布局/接线级错误距此量级 ≫ 10⁻¹"
+            );
+        }
+    }
+
+    /// **dense g32 bank 验收门（GPU + 真检查点）**：同一条真实 HC `up` 层，
+    /// 两条**同源同字节**的路径对拍 ——
+    /// A：`g32 bank`（装载面留行主序 nibble/scale/zp，forward 走
+    /// `owl_dense_gemm_w4a16_g32_f16`）；
+    /// B：marlin（设备重排 + `MarlinW4A16` —— 仓库既有路径）。
+    ///
+    /// 两臂读**同一份** checkpoint 张量（B 臂用 `map_keys` 把局部键
+    /// `ref_up` 改写成 A 臂的真键），所以差值只剩「布局 + 累加顺序」。
+    /// 判据 = 噪声/信号 RMS（两臂都是 W4A16 g32 ⇒ 只差求和次序，理论上
+    /// ~1e-6；布局级错误量级 ≥ 10⁻¹）。
+    ///
+    /// 跑法：`OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_AWQ=<Qwen4-35B-A3B-AWQ-INT4> \
+    ///        cargo test -p owl-models --lib gpu_g32_bank_matches_marlin -- --nocapture`
+    #[tokio::test]
+    async fn gpu_g32_bank_matches_marlin_on_real_hc_up() {
+        use crate::module::QuantPlan;
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let Some(dir) = std::env::var_os("OWL_QWEN4_AWQ") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_AWQ 未设（AWQ-INT4 目录）");
+            return;
+        };
+        let dir = dir.to_string_lossy().to_string();
+        // 生产形状：hc lowrank up = [width=hc·H=8192, lowrank=256]（n 向宽、k 小）
+        let (out_dim, in_dim) = (8192usize, 256usize);
+        let prefix = "model.language_model.layers.0.";
+        struct Prefixed<'a>(&'a Linear, String, Option<&'static str>);
+        impl crate::module::Loadable for Prefixed<'_> {
+            fn layout(&self, ctx: &LoaderCtx) -> crate::module::LoaderOps {
+                let p = self.1.clone();
+                // B 臂：本地假键 `ref_up` → 真键（**同一份源字节**，只换布局）
+                let real = self.2;
+                self.0.layout(ctx).map_keys(move |k| match real {
+                    Some(r) => format!("{p}{}", k.replace("ref_up", r)),
+                    None => format!("{p}{k}"),
+                })
+            }
+        }
+        // A = g32（白名单键）；B = marlin（非白名单键 + 键改写）
+        let lin_a = Linear::new("attn_hyper_connection.input_mix_weight_up", out_dim, in_dim, QuantPlan::W4A16Awq);
+        let lin_b = Linear::new("ref_up", out_dim, in_dim, QuantPlan::W4A16Awq);
+        assert!(
+            lin_a.g32_bank.is_some() && lin_b.g32_bank.is_none(),
+            "构造面：A 必须有 g32 bank、B 不得有（白名单判据）"
+        );
+        let ms = [1usize, 5, 8];
+        let mut got: Vec<Vec<Vec<f32>>> = vec![Vec::new(), Vec::new()];
+        for (pi, (lin, is_ref)) in [(&lin_a, false), (&lin_b, true)].into_iter().enumerate() {
+            let comp = Prefixed(
+                lin,
+                prefix.to_string(),
+                if is_ref {
+                    Some("attn_hyper_connection.input_mix_weight_up")
+                } else {
+                    None
+                },
+            );
+            let mut gpu = gpu_client().await;
+            let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+            let manifest = crate::formats::load::load_from_dir(
+                std::path::Path::new(&dir),
+                &mut gpu,
+                &comp,
+                opts,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("臂 {pi} 装载失败: {e}"));
+            let keys: Vec<String> = manifest.entries().iter().map(|e| e.key.clone()).collect();
+            eprintln!("[g32-ab] 臂{pi}(ref={is_ref}) 装载 {} 键: {keys:?}", keys.len());
+            if !is_ref {
+                for suf in [".w4_g32_scale", ".w4_g32_zp"] {
+                    assert!(keys.iter().any(|k| k.ends_with(suf)), "g32 臂缺键 {suf}");
+                }
+                assert!(
+                    !keys.iter().any(|k| k.ends_with(".marlin_ws")),
+                    "g32 臂不应该再要 marlin 四件套（白跑一分显存/CPU）"
+                );
+            }
+            for &m in &ms {
+                let xs: Vec<f32> = (0..m * in_dim)
+                    .map(|i| half::f16::from_f32(((i as f32) * 0.017).sin() * 0.7).to_f32())
+                    .collect();
+                let xb: Vec<u8> = xs
+                    .iter()
+                    .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+                    .collect();
+                let x = TensorOps::from_host(Dtype::F16, vec![m, in_dim], &xb);
+                let decl = lin.forward(&x, &crate::module::ForwardCtx::minimal(m));
+                let out = crate::testkit::harvest_f16(&mut gpu, &decl).await;
+                got[pi].push(out);
+            }
+            gpu.close().await.expect("关机");
+        }
+        for (mi, &m) in ms.iter().enumerate() {
+            let (ga, ma) = (&got[0][mi], &got[1][mi]);
+            assert_eq!(ga.len(), ma.len());
+            let n = ga.len();
+            let rms = (ga.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / n as f64).sqrt();
+            let maxd = ga
+                .iter()
+                .zip(ma)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .fold(0.0f64, f64::max);
+            let d: f64 = ga
+                .iter()
+                .zip(ma)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .sum::<f64>()
+                / n as f64;
+            let noise = d / rms.max(1e-9);
+            let nan = ga.iter().filter(|v| !v.is_finite()).count();
+            eprintln!(
+                "[g32-ab] 真实 hc up m={m}: 噪声/信号 RMS = {noise:.6} | max|Δ| = {maxd:.3e} | 信号 RMS = {rms:.4} | 非有限 {nan}"
+            );
+            assert_eq!(nan, 0, "g32 输出含非有限值");
+            assert!(
+                noise < 1e-3,
+                "g32 vs marlin 偏差过大（m={m}, {noise:.6}）—— 布局/接线级错误量级 ≫ 10⁻¹"
             );
         }
     }
