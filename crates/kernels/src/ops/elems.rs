@@ -1100,6 +1100,68 @@ impl KernelSpec for DenseGemmW4a16G32F16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_gemv_w4a16_g32_f16` —— **W4A16 g32 的 m=1 专用 GEMV**（2026-12-10）。
+///
+/// 为什么单独一个核：marlin 是 persistent GEMM（`blocks = sms`，
+/// 工作量 = `(n/tile_n)×ceil(m/16)`），m=1 时窄 n 形状只有 2–16 个 tile
+/// ⇒ 84 个 SM 里 2–10% 有活（实测 `hc down 256×8192` 只有 77 GB/s = 7.6% 峰值），
+/// 且我们这条 FFI 面没有 split-k ⇒ 深 k 切不开。
+/// 本核 = 一行一 warp（骨架与 `gemv_i8w_f16` 同族，lm_head 用它跑到 945 GB/s）：
+/// 每 lane 16 B = 32 nibble = **恰好一个 g32 组** ⇒ scale/zp 各一次，
+/// x 先落 shared 块内共用，fp32 累加 + 5 步 warp 归约。
+///
+/// 实测（`dense_w4_gemv_bench`，m=1）：k/v 512×2048 **4.33 µs vs marlin 8.61（2.0×）**、
+/// hc down 256×8192 **8.49 vs 14.41（1.7×）**、shared gate_up 5.45 vs 6.31；
+/// 宽 n（8192/4096/2048×4096）不如 marlin ⇒ 分派只在窄 n 形状用它。
+pub struct DenseGemvW4a16G32F16;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemvW4a16G32F16 {
+    const ENTRY: &'static str = "owl_gemv_w4a16_g32_f16";
+    const SRC: &'static str = "cu/elems/dense_gemv_w4a16_g32.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::U32, 2),   // [rows, cols/8] nibble（LSB = 偶 k）
+        Param::t_in("s", Dtype::F16, 2),   // [rows, groups]
+        Param::t_in("zp", Dtype::U32, 2),  // [ceil(rows/8), groups]
+        Param::t_in("x", Dtype::F16, 2),   // [tokens, cols]
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::t_out("y", Dtype::F16, 2),  // [tokens, rows]
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMV_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemvW4a16G32F16>();
+
+/// `owl_gemv_w4a16_g32_g_f16` —— 同上的 **x 直读 global** 版（2026-12-10 定谳：
+/// 把 x 灌 shared 是纯浪费 —— 每 block 灌整行、block 越多放大越多，
+/// hc down 实测 8.58 µs；去掉 staging 后 **5.98 µs**，且宽 n 也追平 marlin：
+/// in_proj_z 7.33 vs 8.02、o/out 7.78 vs 8.07、in_proj_qkv 14.53 vs 14.64）。
+/// x 只有几 KB、全部 block 读同一份 ⇒ 住 L2；warp 内 lane 的 32 half 连成 64 B。
+pub struct DenseGemvW4a16G32GF16;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemvW4a16G32GF16 {
+    const ENTRY: &'static str = "owl_gemv_w4a16_g32_g_f16";
+    const SRC: &'static str = "cu/elems/dense_gemv_w4a16_g32.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMV_W4A16_G32_G_F16: KernelMeta = meta_of::<DenseGemvW4a16G32GF16>();
+
 pub static DENSE_GEMM_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemmW4a16G32F16>();
 
 /// `owl_moe_expert_gemm_w4a16_map_f16` —— **两波 GEMM** 档（刀 B，2026-12-05）：
