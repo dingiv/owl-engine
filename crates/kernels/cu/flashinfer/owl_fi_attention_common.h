@@ -129,28 +129,42 @@ static cudaError_t owl_fi_launch(Params& params, OwlOut* tmp_v, float* tmp_s,
       params, tmp_v, tmp_s, /*enable_pdl=*/false, stream);
 }
 
-/// 按 plan 的 cta_tile_q + 运行期 hd 分派(与旧版同构)
+/// 按 plan 的 cta_tile_q + 运行期 hd 分派。
+///
+/// **编译面白名单(2026-12-06 编译提速)**:上游 `DISPATCH_*` 宏会把
+/// `SAME_KV_STRIDES{2} × CTA_TILE_Q{128,64,32,16} × HEAD_DIM{64,128,256,512}`
+/// = **32 套** FA2 模板体塞进**每条臂**的 TU(ptxas/cicc 分钟级,单 TU RSS >1 GB)。
+/// owl 的生产形状只有两维需要:
+///   * K/V **恒同布局** ⇒ `same_kv_strides` 恒 true(唯一调用点写死;false 分支从未进过执行面);
+///   * `head_dim ∈ {128, 256}`(4B 塔 / 27B·0.8B;hd 64/512 无模型走 FI)。
+/// ⇒ 只实例化 `4 × 1 × 1 = 4` 套/TU。实测 fp8 臂 136 s → 32 s、f16 臂 60 s → 23 s。
+///
+/// **不是静默降级**:越界一律响亮处置(日志 + 非零返回码),与上游 default 同律;
+/// 需要新形状时**加一行白名单**(同时受这里和 `owl_fi_run_impl` 的返回码保护)。
 template <typename Params>
 static cudaError_t owl_fi_dispatch(Params& params, OwlOut* tmp_v, float* tmp_s,
                                    uint32_t cta_tile_q, int32_t head_dim, bool same_kv_strides,
                                    cudaStream_t stream) {
-  // 注:两个 DISPATCH 宏的 default 分支都会 FLASHINFER_ERROR(抛异常)⇒
-  // 走到这里必然赋值;初始值只为编译器。（不设"未赋值即成功"的兜底 —— 那会把
-  // 真错吞成静默 no-op）
-  cudaError_t st = cudaSuccess;
-  if (same_kv_strides) {
-    DISPATCH_CTA_TILE_Q(cta_tile_q, CTA_TILE_Q, {
-      DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-        st = owl_fi_launch<true, CTA_TILE_Q, HEAD_DIM>(params, tmp_v, tmp_s, stream);
-      });
-    });
-  } else {
-    DISPATCH_CTA_TILE_Q(cta_tile_q, CTA_TILE_Q, {
-      DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-        st = owl_fi_launch<false, CTA_TILE_Q, HEAD_DIM>(params, tmp_v, tmp_s, stream);
-      });
-    });
+  if (!same_kv_strides) {
+    // 唯一调用点写死 true ⇒ 走到这里 = ABI 被改过;绝不允许静默挑一条错臂
+    OWL_LOG_ERROR("owl-fi", "[dispatch] same_kv_strides=false 未编入(白名单只有 true)");
+    return cudaErrorNotSupported;
   }
+  cudaError_t st = cudaErrorInvalidValue;
+  DISPATCH_CTA_TILE_Q(cta_tile_q, CTA_TILE_Q, {
+    switch (head_dim) {
+      case 128:
+        st = owl_fi_launch<true, CTA_TILE_Q, 128>(params, tmp_v, tmp_s, stream);
+        break;
+      case 256:
+        st = owl_fi_launch<true, CTA_TILE_Q, 256>(params, tmp_v, tmp_s, stream);
+        break;
+      default:
+        OWL_LOG_ERROR("owl-fi", "[dispatch] head_dim=%d 未编入(白名单 128/256)", (int)head_dim);
+        st = cudaErrorNotSupported;
+        break;
+    }
+  });
   return st;
 }
 

@@ -65,6 +65,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/kernels/attention-port.md`](devlog/kernels/attention-port.md) — attention-rs kernel port initiative
 - ⬜ [`devlog/kernels/long-ctx-attention.md`](devlog/kernels/long-ctx-attention.md) — Long-context attention: paged-family port route
 - ⬜ [`devlog/kernels/prefill-attention-swap.md`](devlog/kernels/prefill-attention-swap.md) — prefill attention kernel swap: candidates and unit tests
+- ✅ [`devlog/kernels/compile-speed-fi-tu-split-2026-12-06.md`](devlog/kernels/compile-speed-fi-tu-split-2026-12-06.md) — FI/FA2 编译提速：模板白名单(32→4 套/TU)+ 按 head_dim 拆 TU；FI+FA2 阶段墙钟 183.7→35 s(5.2×)，运行时零回撤（SASS/探针/e2e 三重实证）
 - ✅ [`devlog/kernels/fp16-pv-prefill-2026-11-02.md`](devlog/kernels/fp16-pv-prefill-2026-11-02.md) — FlashInfer FP16-PV prefill: sm86 GeForce, +20~26% f16 / +12~20% fp8 kernel, +6.5~7.5% 60k e2e
 - ⬜ [`devlog/kernels/int8-kv-attention-project.md`](devlog/kernels/int8-kv-attention-project.md) — INT8 KV × Attention project: pth-flash-attn route + FlashInfer int8 route, shared cache/writer/planner, gates
 - ⬜ [`devlog/kernels/fi-fp16-accum.md`](devlog/kernels/fi-fp16-accum.md) — FI prefill half-precision accumulate (`fi-fp16acc`): 30-series attention arithmetic width

@@ -1703,13 +1703,21 @@ fn build_flashinfer() {
         // FA2 源在 `cu/flash_attn/vendor/`；CUTLASS 是**独立的共享家族**
         // `cu/cutlass/`（workspace CUTLASS 4.8.0 **裁剪快照**:只留 sm120 块缩放
         // 那一条计算路 + FA2 的类型面;口径与重裁法见 `cu/cutlass/TRIMMED.md`）。
+        // 2026-12-06 **FA2 按 head_dim 拆 TU**:调度口(零 vendor 头)+ 两臂。
         let src_fa2 = "cu/flash_attn/owl_fa2.cu";
+        let src_fa2_hd64 = "cu/flash_attn/owl_fa2_hd64.cu";
+        let src_fa2_hd96 = "cu/flash_attn/owl_fa2_hd96.cu";
+        let src_fa2_abi = "cu/flash_attn/owl_fa2_abi.h";
+        let src_fa2_common = "cu/flash_attn/owl_fa2_common.h";
         let fa2_src = "cu/flash_attn/vendor/flash_attn/src";
         let fa2_cutlass = "cu/cutlass/include";
         let fa2_compat = "cu/flash_attn/compat";
         let fi_include =
             env::var("FLASHINFER_INCLUDE").unwrap_or_else(|_| "cu/flashinfer/include".into());
-        for f in [src_f16, src_fp8, src_fp8mma, src_ragged, src_hdr, src_fa2] {
+        for f in [
+            src_f16, src_fp8, src_fp8mma, src_ragged, src_hdr, src_fa2, src_fa2_hd64,
+            src_fa2_hd96, src_fa2_abi, src_fa2_common,
+        ] {
             println!("cargo:rerun-if-changed={f}");
         }
         println!("cargo:rerun-if-changed={fi_include}");
@@ -1758,6 +1766,10 @@ fn build_flashinfer() {
             src_ragged.to_string(),
             src_hdr.to_string(),
             src_fa2.to_string(),
+            src_fa2_hd64.to_string(),
+            src_fa2_hd96.to_string(),
+            src_fa2_abi.to_string(),
+            src_fa2_common.to_string(),
         ];
         all_files(&fi_include, &mut deps);
         all_files(fa2_src, &mut deps);
@@ -1812,9 +1824,11 @@ fn build_flashinfer() {
                 args.extend(log_flags.iter().cloned());
                 jobs.push((src.to_string(), obj, args));
             }
-            // FA2 hdim96（72 维输入；vLLM 原版 run_mha_fwd_hdim96）
-            let obj_fa2 = fi_dir.join("owl_fa2.o");
-            let fa2_args = vec![
+            // FA2（vLLM vendored）：**三个 TU**（2026-12-06 拆解提速）
+            //   调度口        —— 不 include vendor 头（~0.9 s）
+            //   hd64 / hd96  —— 各只实例化一个头宽（并行，各 ~34 s）
+            // 合并 TU 时代：单 TU 50.6 s / 4.3 GB RSS。
+            let fa2_common_flags: Vec<String> = vec![
                 "-O3".into(),
                 "-std=c++17".into(),
                 format!("-arch={}", fi_arch.as_sm()),
@@ -1826,12 +1840,32 @@ fn build_flashinfer() {
                 format!("-I{fa2_compat}"),
                 format!("-I{fa2_src}"),
                 format!("-I{fa2_cutlass}"),
-                "-c".into(),
-                src_fa2.to_string(),
-                "-o".into(),
-                obj_fa2.to_str().unwrap().to_string(),
             ];
-            jobs.push((src_fa2.to_string(), obj_fa2, fa2_args));
+            for (src, name, needs_vendor) in [
+                (src_fa2, "owl_fa2", false),
+                (src_fa2_hd64, "owl_fa2_hd64", true),
+                (src_fa2_hd96, "owl_fa2_hd96", true),
+            ] {
+                let obj = fi_dir.join(format!("{name}.o"));
+                let mut args: Vec<String> = if needs_vendor {
+                    fa2_common_flags.clone()
+                } else {
+                    // 调度口只要 cuda_runtime + 原型头
+                    vec![
+                        "-O3".into(),
+                        "-std=c++17".into(),
+                        format!("-arch={}", fi_arch.as_sm()),
+                        format!("-I{}", PathBuf::from(src).parent().unwrap().display()),
+                    ]
+                };
+                args.extend([
+                    "-c".into(),
+                    src.to_string(),
+                    "-o".into(),
+                    obj.to_str().unwrap().to_string(),
+                ]);
+                jobs.push((src.to_string(), obj, args));
+            }
             parallel_for(&jobs, |(src, _, args)| {
                 let status = std::process::Command::new(&nvcc_m)
                     .args(args)
@@ -1850,7 +1884,7 @@ fn build_flashinfer() {
             assert!(status.success(), "flashinfer: ar failed");
             stamp_write(&lib, &deps, &flags);
             println!(
-                "cargo:warning=owl-kernels: built libowl_flashinfer.a from source (in-tree FI {} TU + vLLM FA2 hdim96)",
+                "cargo:warning=owl-kernels: built libowl_flashinfer.a from source (in-tree FI {} TU + vLLM FA2 3 TU)",
                 if fi_arch >= Arch::Sm89 { "4" } else { "3" }
             );
         }
