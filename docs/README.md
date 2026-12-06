@@ -38,6 +38,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/canon/charter.md`](devlog/canon/charter.md) — **Charter**: axioms A1/A2, ownership boundaries, borrowed materials
 - ⬜ [`devlog/canon/requirements.md`](devlog/canon/requirements.md) — Requirements specification (inherited from the frozen xinfer baseline)
 - ⬜ [`devlog/canon/async-runtime.md`](devlog/canon/async-runtime.md) — Async model: four-layer architecture + declarative tensors
+- ⬜ [`devlog/models/moe-routing-strata-inspired.md`](devlog/models/moe-routing-strata-inspired.md) — MoE 条件 FFN 与专家分层：Strata 的 route → dispatch → combine、per-layer expert cache、lookahead 与 profile 启示
 - ✅ [`arch/服务的线程与循环模型.md`](arch/服务的线程与循环模型.md) — **线程与循环正本**:6 类线程(main/tokio · engine-executor · 每 rank 设备 server · 派发线程 · 装载期 runtime)+ 6 个循环的**粒度与退出条件**;步边界两项状态检查(停服 watch / `sink.is_closed()`);关停一条路径 + 三种退出码;刻意不做的五件事
 
 ## B. Graph execution and capture
@@ -81,6 +82,10 @@ Body documents are written in **Chinese**; this index and all meta documents
 ## E. Models, formats, loading, vision
 
 - ⬜ [`devlog/models/candle-api-mapping.md`](devlog/models/candle-api-mapping.md) — candle Tensor API → owl translation map
+- ⬜ [`arch/qwen4-35b-a3b-core-design.md`](arch/qwen4-35b-a3b-core-design.md) — Qwen4-35B-A3B 核心架构设计：40 层 GDN/QSA + HC + MoE + PLE，2×3090 FP8 首版与 2×3080 分层路线
+- 🟡 [`devlog/models/qwen4-ngram-ple.md`](devlog/models/qwen4-ngram-ple.md) — Qwen4 n-gram PLE 参考移植与 P0–P3 结果；P4（loader/层接线/spec 回滚）未做
+- 🟢 [`devlog/models/qwen4-moe-fp8-kernels.md`](devlog/models/qwen4-moe-fp8-kernels.md) — Qwen4 MoE 数值核：FP8(e4m3) 128×128 块缩放 W8A16 GEMM/GEMV、router（stable top-k）、dispatch/combine；验收门 + 单算子台 + 已知性能缺口
+- 🟢 [`devlog/models/qwen4-loader-bank-bulk.md`](devlog/models/qwen4-loader-bank-bulk.md) — Qwen4 loader：bank 批量拷贝（down TP 列窗口不再逐行调 trait）+ 后台 MADV_WILLNEED；单 rank 89.3→7.0s、TP2 并行 warm 9.9s / cold 31.1s，CPU 只搬运、F8 原字节直上卡
 - ⬜ [`devlog/models/interpreter-env.md`](devlog/models/interpreter-env.md) — Interpreter EnvProvider design and parameter enumeration
 - ⬜ [`devlog/models/interpreter-tap.md`](devlog/models/interpreter-tap.md) — Interpreter node-level tap
 - ⬜ [`devlog/models/loader-interpreter.md`](devlog/models/loader-interpreter.md) — Loader as model interpreter
@@ -92,6 +97,7 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/models/vision-wiring.md`](devlog/models/vision-wiring.md) — Vision tower × engine/serving wiring
 - ⬜ [`devlog/models/vision-multi-image-handoff-20261024.md`](devlog/models/vision-multi-image-handoff-20261024.md) — Vision multi-image handoff: FA2 convergence, 4B MTP restore_spec_snap blocker
 - ⬜ [`devlog/models/model-hot-swap.md`](devlog/models/model-hot-swap.md) — Model hot-swap proposal
+- ⬜ [`devlog/models/spark-x2.6-4b-接入与对拍.md`](devlog/models/spark-x2.6-4b-接入与对拍.md) — Spark-X2.6-4B onboarding: dense 27 sliding + 9 full, fused qkv, state-free prefix cache, 32k full-pool hit
 - ⬜ [`devlog/models/lora-lifecycle.md`](devlog/models/lora-lifecycle.md) — LoRA lifecycle proposal
 
 ## F. Speculative decoding
@@ -111,7 +117,8 @@ Body documents are written in **Chinese**; this index and all meta documents
 
 ## G. Memory, KV and long context
 
-- 🟡 [`devlog/memory/store.md`](devlog/memory/store.md) — store = GPU pool → host → disk three-tier **ledger/state machine**; `plan_*` describes, engine executes I/O, `commit_*` records actual results. Current contract: `crates/store/arch.md`. **§38** = snapshot lifetime/holder refs construction checklist (A0–A7 done); **§39** = tree-session branch ledger B0–B5, **deleted 2026-12-03** (B6 public session/branch withdrawn; lifecycle back to session holders).
+- ⬜ [`devlog/memory/store.md`](devlog/memory/store.md) — store = GPU pool → host → disk three-tier **ledger/state machine**; `plan_*` describes, engine executes I/O, `commit_*` records actual results. Current contract: `crates/store/arch.md`.
+- ⬜ [`devlog/memory/spark-dual-kv-pool.md`](devlog/memory/spark-dual-kv-pool.md) — Spark dual KV pool design: full base + sliding SWA pool, llama.cpp `kv_cache_iswa` reference, phases and gates
 - ⬜ [`devlog/memory/kvmem-selection.md`](devlog/memory/kvmem-selection.md) — KVMem selection layer (B axis)
 - ⬜ [`devlog/memory/longctx-attribution.md`](devlog/memory/longctx-attribution.md) — Long-context performance attribution, round one
 - ⬜ [`devlog/memory/prefix-deletion.md`](devlog/memory/prefix-deletion.md) — Prefix-transparent deletion

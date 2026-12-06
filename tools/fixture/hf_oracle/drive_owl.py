@@ -84,7 +84,7 @@ def parse_probes(log_path: str, offset: int) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--api", default="http://127.0.0.1:8138")
-    ap.add_argument("--model", default="qwen3.8-27b-awq")
+    ap.add_argument("--model", default="spark-x2.6-4b")
     ap.add_argument("--log", required=True, help="服务端日志文件(探针来源)")
     ap.add_argument("--outdir", default="/tmp")
     ap.add_argument("--tag", required=True)

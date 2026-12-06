@@ -4,7 +4,7 @@
 它回答的是"差在哪一步、差多大、差在哪个变量上"，而不是"模型好不好"。
 
 立档案例：`docs/devlog/kernels/swa-decode-分区重叠-立案与修复.md`
-（2026-12-03 长文 near-tie 分叉案 → 定谳为 decode v2 滑窗分区重叠）。
+（2026-12-03，Spark-X2.6-4B 长文 near-tie 分叉 → 定谳为 decode v2 滑窗分区重叠）。
 
 ## 文件
 
@@ -38,7 +38,7 @@
 
 ```bash
 P=<带 transformers 的 python>       # 工作区惯例:/tmp/spark-oracle/bin/python
-S=<HF 快照目录>                      # 例:../../models/Qwen/Qwen3.8-27B
+S=<HF 快照目录>                      # 例:../../models/XHToken/Spark-X2.6-4B
 
 # 1) owl 侧采样(n 由 reps×~10 + pad 精调;1 个 newline = 1 token)
 #    --logit-dump = 服务端 [probes] logit_dump 的**同一个路径**
