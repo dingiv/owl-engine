@@ -430,6 +430,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_expert_gemv_w4a16_f16" => elems::moe_expert_gemv_w4a16_f16(
             ax(0), ax(1), ax(2), ax(3), ax(4),
         ),
+        "elems.moe_expert_gemv_w4a16_f16scale_f16" => {
+            elems::moe_expert_gemv_w4a16_f16scale_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+        }
+        "elems.hc_down_gemv_w4a16_f16scale_f16" => {
+            elems::hc_down_gemv_w4a16_f16scale_f16(ax(0), ax(1), ax(2), ax(3))
+        }
         "elems.moe_expert_gemv_f8w_f16" => elems::moe_expert_gemv_f8w_f16(ax(0), ax(1), ax(2)),
         "elems.gemm_f8w_a16_tc_mt_bf16" => {
             elems::gemm_f8w_a16_tc_mt_bf16(ax(0), ax(1), ax(2))
@@ -442,6 +448,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
+        "elems.moe_add_shared_f16" => elems::moe_add_shared_f16(ax(0), ax(1)),
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0)),
@@ -4189,6 +4196,51 @@ pub mod elems {
         })
     }
 
+    /// HC down 专用 f16-scale GEMV：`aux = [n, rows, cols, groups]`。
+    pub fn hc_down_gemv_w4a16_f16scale_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+    ) -> KernelPick {
+        assert!(
+            cols.is_multiple_of(64) && groups == cols / 32,
+            "HC down f16scale GEMV: cols % 64 与 groups=cols/32 必须成立（得 {cols}/{groups}）"
+        );
+        let qsplit = 4usize;
+        // qsplit=4 时 rpw 必须为 1：核内 reduce 按 row 一一对应。
+        let rpw = 1usize;
+        let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
+        KernelPick::of::<crate::ops::elems::HcDownGemvW4a16F16Scale>(Shape {
+            grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
+            block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
+            smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
+    /// f16-scale g32 GEMV（HC down 小矩阵）：`aux = [n, rows, cols, groups, E]`。
+    /// qsplit 固定 4（每 row 4 warp + CTA 内 reduce）；生产 HC down 用。
+    pub fn moe_expert_gemv_w4a16_f16scale_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+        experts: usize,
+    ) -> KernelPick {
+        assert!(
+            cols.is_multiple_of(64) && groups == cols / 32,
+            "W4A16 f16scale GEMV: cols % 64 与 groups=cols/32 必须成立（得 {cols}/{groups}）"
+        );
+        let qsplit = 4usize;
+        let rpw = gemv_w4a16_rpw(cols);
+        let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
+        KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16F16Scale>(Shape {
+            grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
+            block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
+            smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
     /// MoE combine（f16 生产臂）：`aux = [tokens, top_k, hidden]`。
     pub fn moe_combine_f16(tokens: usize, top_k: usize, hidden: usize) -> KernelPick {
         assert!(
@@ -4198,6 +4250,16 @@ pub mod elems {
         KernelPick::of::<crate::ops::elems::MoeCombineF16>(Shape {
             // 8 值/线程（uint4）：每 CTA 装 256×8 列（2026-12-09；核内同改）
             grid: (tokens as u32, hidden.div_ceil(256 * 8) as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// MoE shared-expert epilogue：`aux = [tokens, hidden]`。
+    pub fn moe_add_shared_f16(tokens: usize, hidden: usize) -> KernelPick {
+        assert!(tokens >= 1 && hidden >= 1, "MoeAddShared 几何必须 > 0");
+        KernelPick::of::<crate::ops::elems::MoeAddSharedF16>(Shape {
+            grid: ((tokens * hidden).div_ceil(256 * 8) as u32, 1, 1),
             block: (256, 1, 1),
             smem: 0,
         })

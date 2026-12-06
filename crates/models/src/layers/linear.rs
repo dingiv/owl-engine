@@ -416,8 +416,12 @@ fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     if !shapes_ok {
         return false;
     }
-    // HC 低秩 up：n 向宽、k = lowrank（生产 8192×256）
-    key.ends_with("input_mix_weight_up")
+    // 2026-12-10 实测（marlin_bw_bench qwen4_dense，4080 81:00）：
+    //   hc lowrank up [2048,256]：marlin 3.7–3.9 µs vs g32 4.68 µs
+    //   ⇒ g32 反而慢 ~0.8 µs/发（80 发/步 ≈ 0.06 ms/步），且多一份权重。
+    // 曾经的白名单（input_mix_weight_up）已撤；g32 只留作实验/未来形状。
+    let _ = (key, out_dim, in_dim);
+    false
 }
 
 pub struct Linear {

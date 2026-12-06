@@ -1403,6 +1403,65 @@ impl KernelSpec for MoeExpertGemvW4a16F16 {
 
 pub static MOE_EXPERT_GEMV_W4A16_F16: KernelMeta = meta_of::<MoeExpertGemvW4a16F16>();
 
+/// `owl_moe_expert_gemv_w4a16_f16scale_f16` —— 同 GEMV，scale 走 **F16**
+/// （dense g32 bank）。
+pub struct MoeExpertGemvW4a16F16Scale;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "phase.verify")]
+impl KernelSpec for MoeExpertGemvW4a16F16Scale {
+    const ENTRY: &'static str = "owl_moe_expert_gemv_w4a16_f16scale_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_gemv_w4a16_f16scale.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::i32("e"),
+        Param::i32("qsplit"),
+        Param::i32("rpw"),
+        Param::t_out("ye", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_EXPERT_GEMV_W4A16_F16SCALE: KernelMeta =
+    meta_of::<MoeExpertGemvW4a16F16Scale>();
+
+/// `owl_hc_down_gemv_w4a16_f16scale_f16` —— 单 expert、无 off 的 f16-scale GEMV。
+pub struct HcDownGemvW4a16F16Scale;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "phase.verify")]
+impl KernelSpec for HcDownGemvW4a16F16Scale {
+    const ENTRY: &'static str = "owl_hc_down_gemv_w4a16_f16scale_f16";
+    const SRC: &'static str = "cu/elems/hc_down_gemv_w4a16_f16scale.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::i32("qsplit"),
+        Param::i32("rpw"),
+        Param::t_out("ye", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HC_DOWN_GEMV_W4A16_F16SCALE: KernelMeta =
+    meta_of::<HcDownGemvW4a16F16Scale>();
+
 /// `owl_moe_router_f32` —— **MoE router**：softmax → stable top-k → renormalize。
 ///
 /// 输入 = 已算好的 logits `[T,E]` f32（gate GEMM 由 `owl_matmul_nt_f32` 等
@@ -1521,6 +1580,29 @@ impl KernelSpec for MoeCombineF16 {
 }
 
 pub static MOE_COMBINE_F16: KernelMeta = meta_of::<MoeCombineF16>();
+
+/// `owl_moe_add_shared_f16` —— MoE shared-expert epilogue 单发：
+/// `y = routed + half(half(shared * sigmoid(half(sgate))))`。
+pub struct MoeAddSharedF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode", "phase.verify")]
+impl KernelSpec for MoeAddSharedF16 {
+    const ENTRY: &'static str = "owl_moe_add_shared_f16";
+    const SRC: &'static str = "cu/elems/moe_add_shared_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("routed", Dtype::F16, 2),
+        Param::t_in("shared", Dtype::F16, 2),
+        Param::t_in("sgate", Dtype::F32, 1),
+        Param::t_out("y", Dtype::F16, 2),
+        Param::i32("t"),
+        Param::i32("h"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_ADD_SHARED_F16: KernelMeta = meta_of::<MoeAddSharedF16>();
 
 // ============================================================================
 // Paged Experts（2026-12-05；host store → K 槽 → 设备端 LRU/波次）

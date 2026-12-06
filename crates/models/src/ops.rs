@@ -166,6 +166,10 @@ pub enum SemanticKernel {
     MoeExpertGateUpSiluW4a16V2F16,
     /// **MoE expert W4A16 GEMV**（decode；一 warp 一行）
     MoeExpertGemvW4a16F16,
+    /// 同上，scale = F16（dense g32 bank；HC down 小矩阵）
+    MoeExpertGemvW4a16F16Scale,
+    /// HC down 专用：单 expert、无 off
+    HcDownGemvW4a16F16Scale,
     /// **MoE grouped expert W4A16 GEMM v2**（down 投影；BK=256 单级 + 寄存器预取）
     MoeExpertGemmW4a16V2F16,
     /// **dense 单矩阵 W4A16 g32 bank**（与 v2 down 同 tile body；E≡1、f16 scale）
@@ -190,6 +194,8 @@ pub enum SemanticKernel {
     MoeCombineF32,
     /// MoE combine f16 生产臂(expert 输出 f16,累加 f32)
     MoeCombineF16,
+    /// MoE shared-expert epilogue:routed + shared*sigmoid(sgate) 单发
+    MoeAddSharedF16,
     /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
     MoePagedPlanF32,
     /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
@@ -584,6 +590,12 @@ impl SemanticKernel {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_f16"
             }
             SemanticKernel::MoeExpertGemvW4a16F16 => "elems.moe_expert_gemv_w4a16_f16",
+            SemanticKernel::MoeExpertGemvW4a16F16Scale => {
+                "elems.moe_expert_gemv_w4a16_f16scale_f16"
+            }
+            SemanticKernel::HcDownGemvW4a16F16Scale => {
+                "elems.hc_down_gemv_w4a16_f16scale_f16"
+            }
             SemanticKernel::MoeExpertGemmW4a16MapF16 => "moe.w4a16_map",
             SemanticKernel::MoeWaveSplit => "moe.wave_split",
             SemanticKernel::RouterMatmulNtF32 => "elems.router_matmul_nt_f32",
@@ -592,6 +604,7 @@ impl SemanticKernel {
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
             SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
+            SemanticKernel::MoeAddSharedF16 => "elems.moe_add_shared_f16",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",

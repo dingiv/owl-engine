@@ -134,8 +134,8 @@ impl Mlp {
     }
 }
 
-impl Module for Mlp {
-    fn forward(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+impl Mlp {
+    pub(crate) fn forward_gate_up(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         if let Some(gu) = &self.gate_up {
             let both = gu.forward(xs, ctx);
             let rows = both.shape()[0];
@@ -164,7 +164,7 @@ impl Module for Mlp {
                     gate.gelu_erf().mul(&up)
                 }
             };
-            return self.down_proj.forward(&h, ctx);
+            return h;
         }
         let (gp, up) = match (&self.gate_proj, &self.up_proj) {
             (Some(g), Some(u)) => (g, u),
@@ -191,7 +191,21 @@ impl Module for Mlp {
             MlpAct::Silu => gate.silu().mul(&up),
             MlpAct::GeluErf => gate.gelu_erf().mul(&up),
         };
-        self.down_proj.forward(&h, ctx)
+        h
+    }
+}
+
+impl Mlp {
+    /// 只做 down（供 shared expert 的 g32 down 分流复用）。
+    pub(crate) fn forward_down(&self, h: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        self.down_proj.forward(h, ctx)
+    }
+}
+
+impl Module for Mlp {
+    fn forward(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        let h = self.forward_gate_up(xs, ctx);
+        self.forward_down(&h, ctx)
     }
 }
 

@@ -199,8 +199,19 @@ fn dense_g32_matches_expert_entry_bitwise() {
         (8192, 256, 1024, "hc up prefill chunk 1024"),
         (2048, 256, 5, "hc up 旧估"),
         (2048, 512, 5, "shared down 形状（非白名单，仅口径检验）"),
+        (1024, 2048, 5, "shared gate_up 形状"),
+        (256, 8192, 5, "hc down 形状"),
+        (2048, 8192, 5, "o_proj 形状"),
+        (8192, 2048, 5, "q_proj 形状"),
+        (6144, 2048, 5, "gdn qkv 形状"),
     ];
+    let only = std::env::var("OWL_DENSE_G32_CASE").ok();
     for &(rows, cols, n, tag) in cases {
+        if let Some(f) = &only {
+            if !tag.contains(f.as_str()) {
+                continue;
+            }
+        }
         let (maxd, bad, us) = check_shape(&ctx, rows, cols, n);
         eprintln!(
             "[dense-g32] {tag:28} rows={rows:4} cols={cols:4} n={n}: 不同 {bad}/{} 元素, max|Δ|={maxd:.3e}, dense {us:.2} µs",
@@ -208,4 +219,95 @@ fn dense_g32_matches_expert_entry_bitwise() {
         );
         assert_eq!(bad, 0, "{tag}: dense 入口与专家入口不逐位同（f16/bf16 scale 解码或接线错）");
     }
+}
+
+// ============================================================================
+// **HC down 专用 GEMV 探针**（2026-12-10）：g32 bank + f16 scale，
+// 一 warp 一行；形状 [rows=256, cols=2048]，m=5。
+// 对照：marlin `hc lowrank down` 12.8 µs/发（marlin_bw_bench）。
+// ============================================================================
+
+#[test]
+fn hc_down_gemv_f16scale_bench() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(ord).expect("ctx");
+    ctx.bind_to_thread().expect("bind");
+    let stream = ctx.default_stream();
+    const SRC: &str = include_str!("../cu/elems/moe_expert_gemv_w4a16_f16scale.cu");
+    const ENTRY: &str = "owl_moe_expert_gemv_w4a16_f16scale_f16";
+    let src = SRC.replace("#include <cstdint>", "typedef unsigned int uint32_t;");
+    let f = compile(&ctx, &src, ENTRY);
+    let cols = owl_shared::env_reader::parse_or("OWL_HC_DOWN_COLS", 8192usize);
+    let rows = owl_shared::env_reader::parse_or("OWL_HC_DOWN_ROWS", 256usize);
+    let n = 5usize;
+    let groups = cols / 32;
+    let w: Vec<u8> = (0..rows * cols / 2).map(|i| (i as u8).wrapping_mul(37) ^ 0x5A).collect();
+    let s: Vec<u16> = vec![0x3C00u16; rows * groups]; // f16 1.0
+    let zp: Vec<u32> = (0..rows.div_ceil(8) * groups)
+        .map(|i| (i as u32).wrapping_mul(0x1111_1111) ^ 0x0707_0707)
+        .collect();
+    let x: Vec<u16> = (0..n * cols)
+        .map(|i| half::f16::from_f32(((i % 61) as f32 / 61.0) - 0.5).to_bits())
+        .collect();
+    let off = vec![0f32, 16f32];
+    let mut d_w = unsafe { stream.alloc::<u8>(w.len()) }.unwrap();
+    let mut d_s = unsafe { stream.alloc::<u16>(s.len()) }.unwrap();
+    let mut d_z = unsafe { stream.alloc::<u32>(zp.len()) }.unwrap();
+    let mut d_x = unsafe { stream.alloc::<u16>(x.len()) }.unwrap();
+    let mut d_o = unsafe { stream.alloc::<f32>(2) }.unwrap();
+    let mut d_y = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    stream.memcpy_htod(&w, &mut d_w).unwrap();
+    stream.memcpy_htod(&s, &mut d_s).unwrap();
+    stream.memcpy_htod(&zp, &mut d_z).unwrap();
+    stream.memcpy_htod(&x, &mut d_x).unwrap();
+    stream.memcpy_htod(&off, &mut d_o).unwrap();
+    let (wp, _) = d_w.device_ptr(&stream);
+    let (sp, _) = d_s.device_ptr(&stream);
+    let (zp_, _) = d_z.device_ptr(&stream);
+    let (xp, _) = d_x.device_ptr(&stream);
+    let (op, _) = d_o.device_ptr(&stream);
+    let (yp, _) = d_y.device_ptr(&stream);
+
+    let qsplit = owl_shared::env_reader::parse_or(
+        "OWL_HC_DOWN_QSPLIT",
+        owl_kernels::driver::elems::gemv_w4a16_qsplit(cols),
+    );
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    let rows_y = owl_shared::env_reader::parse_or("OWL_HC_DOWN_ROWSY", 4usize);
+    let rows_per_cta = (4 / qsplit) * rows_y * rpw;
+    let cfg = LaunchConfig {
+        grid_dim: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
+        block_dim: (128, rows_y as u32, 1),
+        shared_mem_bytes: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+    };
+    let (ni, ri, ci, gi, ei, qi, pi) = (
+        n as i32, rows as i32, cols as i32, groups as i32, 1i32, qsplit as i32, rpw as i32,
+    );
+    let launch = || unsafe {
+        stream
+            .launch_builder(&f)
+            .arg(&xp).arg(&op).arg(&wp).arg(&sp).arg(&zp_)
+            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei).arg(&qi).arg(&pi)
+            .arg(&yp)
+            .launch(cfg)
+            .expect("gemv launch");
+    };
+    for _ in 0..5 { launch(); }
+    stream.synchronize().unwrap();
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 { launch(); }
+        stream.synchronize().unwrap();
+        best = best.min(t0.elapsed().as_secs_f64());
+    }
+    let us = best * 1e6 / 200.0;
+    let bytes = (rows * cols / 2 + rows * groups * 2 + rows.div_ceil(8) * groups * 4) as f64;
+    eprintln!(
+        "[hc-down-gemv] rows={rows} cols={cols} n={n}: {us:.2} µs/发, {:.1} GB/s (marlin 12.8 µs)",
+        bytes / (us * 1e-6) / 1e9
+    );
 }

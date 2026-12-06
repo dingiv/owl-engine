@@ -913,6 +913,121 @@ pub fn moe_expert_gemv_w4a16(
         .with_shape(Dtype::F16, vec![n, rows])
 }
 
+/// **HC down 专用 f16-scale g32 GEMV**（无 off、单 expert）：
+/// `xe [n, cols] F16`、`w [rows, cols/8] U32`、`s [rows, groups] F16`、
+/// `zp [rows/8, groups] U32`；qsplit 固定 4。
+#[allow(clippy::too_many_arguments)]
+pub fn hc_down_gemv_w4a16_f16scale(
+    xe: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    groups: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if w.dtype != Dtype::U32 || scale.dtype != Dtype::F16 || zp.dtype != Dtype::U32 {
+        return bad(format!(
+            "hc_down_gemv_w4a16_f16scale: dtype 必须是 U32/F16/U32，得到 {:?}/{:?}/{:?}",
+            w.dtype, scale.dtype, zp.dtype
+        ));
+    }
+    if w.shape() != [rows, cols / 8]
+        || scale.shape() != [rows, groups]
+        || zp.shape() != [rows.div_ceil(8), groups]
+    {
+        return bad(format!(
+            "hc_down_gemv_w4a16_f16scale: bank 形状不符（w {:?}, s {:?}, zp {:?}）",
+            w.shape(),
+            scale.shape(),
+            zp.shape()
+        ));
+    }
+    if xe.shape() != [n, cols] {
+        return bad(format!(
+            "hc_down_gemv_w4a16_f16scale: xe {:?} ≠ [{n}, {cols}]",
+            xe.shape()
+        ));
+    }
+    // qsplit=4 时每个 row 组只算 1 行：核内 reduce 的 `tid < rows_per_cta`
+    // 才与 row 一一对应（rpw>1 会读未初始化的 red 槽）。
+    let rpw = 1usize;
+    TensorOps::call(SemanticKernel::HcDownGemvW4a16F16Scale)
+        .arg(xe)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(4)
+        .arg_i32(rpw as i32)
+        .aux(&[n, rows, cols, groups])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **f16-scale g32 GEMV**（2026-12-10；HC down 小矩阵）：
+/// dense g32 bank 的 `q/sc/zp`，scale 是 **F16**（不是 expert bank 的 BF16）。
+/// 形状 `w [E*rows, cols/8] U32`、`s [E*rows, groups] F16`、`zp [E*rows/8, groups] U32`。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemv_w4a16_f16scale(
+    xe: &TensorOps,
+    off: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    groups: usize,
+    experts: usize,
+    qsplit: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if w.dtype != Dtype::U32 || scale.dtype != Dtype::F16 || zp.dtype != Dtype::U32 {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_f16scale: dtype 必须是 U32/F16/U32，得到 {:?}/{:?}/{:?}",
+            w.dtype, scale.dtype, zp.dtype
+        ));
+    }
+    let want_w = [experts * rows, cols / 8];
+    let want_s = [experts * rows, groups];
+    let want_z = [experts * rows.div_ceil(8), groups];
+    if w.shape() != want_w || scale.shape() != want_s || zp.shape() != want_z {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_f16scale: bank 形状不符（w {:?}/{want_w:?}, s {:?}/{want_s:?}, zp {:?}/{want_z:?}）",
+            w.shape(),
+            scale.shape(),
+            zp.shape()
+        ));
+    }
+    if xe.shape() != [n, cols] {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_f16scale: xe {:?} ≠ [{n}, {cols}]",
+            xe.shape()
+        ));
+    }
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    TensorOps::call(SemanticKernel::MoeExpertGemvW4a16F16Scale)
+        .arg(xe)
+        .arg(off)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(qsplit as i32)
+        .arg_i32(rpw as i32)
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
 /// **MoE expert GEMV**（decode 形态；与 grouped GEMM 同语义同 bank 布局）。
 ///
 /// 每个 dispatch 行做一次单 token GEMV —— decode 时每个 expert 通常只有

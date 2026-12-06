@@ -1569,10 +1569,12 @@ fn expert_waves(
                 }
             };
             // verify（T=2..16，且未启用 A 行映射）：gate/up 在同一 K 循环里
-            // 解码，直接出 silu(gate)⊙up；纯 decode 仍走 GEMV，prefill 走原 grouped。
+            // 解码，直接出 silu(gate)⊙up；prefill 走原 grouped。
+            // 2026-12-10 S1 最小 A/B：T=1 也先复用同一融合核（grouped 形态
+            // 会补零到 8 行，但少一发、少读一遍 A；若端到端不占优再写专用 GEMV）。
             // `gsrc`（刀 A）需要按 `src_row` 取 A 行，融合核只吃连续 `xe`，
             // 因此该档回退到分开臂。
-            let act = if t > 1 && t <= 16 && src_row.is_none() {
+            let act = if t >= 1 && t <= 16 && src_row.is_none() {
                 crate::layers::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
                     xe,
                     off,

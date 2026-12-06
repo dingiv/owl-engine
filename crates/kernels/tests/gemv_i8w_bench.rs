@@ -1078,6 +1078,7 @@ fn gemm_i8w_a16_tc_bench() {
     println!("\n═══ W8A16 f16 Tensor Core(int8 权重 + 寄存器反量化 + f16 MMA)");
     bench_a16_tc(&mut res, 64, 512, 8, true);
     let rows = owl_shared::env_reader::parse_or("OWL_A16TC_ROWS", 124160usize);
+    let cols = owl_shared::env_reader::parse_or("OWL_A16TC_COLS", 5120usize);
     let tokens = owl_shared::env_reader::parse_or("OWL_A16TC_TOKENS", 8usize);
-    bench_a16_tc(&mut res, rows, 5120, tokens, false);
+    bench_a16_tc(&mut res, rows, cols, tokens, false);
 }
