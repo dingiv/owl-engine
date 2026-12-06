@@ -208,9 +208,9 @@ impl Tokenizer {
 
     /// **prompt 是否已是完整 chat 模板文本**（服务层先渲染模板、再交引擎）。
     ///
-    /// 引擎侧原本只认 Qwen 的 `<|im_start|>`；Spark 的模板标记是
-    /// `<｜start▁of▁sentence｜>` ⇒ 会被二次 `chat_wrap`（实测首 token 全错）。
-    /// 判据改用本模型 `ChatFormat` 的 `im_open`，与家族声明同源。
+    /// 不能拿某个族的具体标记当判据（别的族标记不同 ⇒ 会被二次 `chat_wrap`，
+    /// 实测首 token 全错）。判据用本模型 `ChatFormat` 的 `im_open`，
+    /// 与家族声明同源。
     pub fn is_chat_rendered(&self, text: &str) -> bool {
         text.contains(&self.fmt.im_open) || text.contains(&self.fmt.assistant_open)
     }

@@ -7,7 +7,7 @@
 //! | [`w4a16`] | W4A16 量化源(ct pack-quantized → marlin 懒物化;g128-sym) | [`w4a16::W4A16Source`] |
 //! | [`kind`] | 起点格式探测(目录嗅探,零数据拷贝) | [`kind::detect`] |
 //! | [`spec`] | 起点维度事实(config.json 优先 + 形状兜底) | [`spec::ModelSpec`](crate::model::ModelSpec) |
-//! | [`family`] | 模型族策略（Qwen35 / Spark；具体实现住 `family/`） | [`family::HfFamily`] |
+//! | [`family`] | 模型族策略（具体实现住 `family/`） | [`family::HfFamily`] |
 //! | [`load`] | 装载域解释器(Loadable::layout → 取数/变换/物化/流水) | [`load::load_from_dir`] |
 //! | [`awq_build`] | AWQ 源的**字节物化面**(缓存取用口/打包器;自 awq.rs 拆出) | [`awq_build`] |
 //! | [`util`] | **格式无关共享助手**(marlin 谓词 / 位型转换;两源同用,不得寄生于某一源) | [`util::marlin_eligible`] |
@@ -26,7 +26,7 @@ pub(crate) mod awq_build;
 pub mod ckpt_config;
 /// **检查点声明面**(源无关;`--check` 单一路径的接口;2026-11-04 clean-code)
 pub mod decl;
-/// **模型族策略**（Qwen35 / Spark；具体实现住 `family/`）
+/// **模型族策略**（具体实现住 `family/`）
 pub mod family;
 /// **GGUF 起点族**(2026-10-19;容器解析 + 元数据 + 内嵌词表 + 键约定 + 块字节源)
 pub mod gguf;
@@ -41,8 +41,6 @@ pub mod safetensors;
 pub mod shard;
 /// **源精度轴**(2026-10-28 装载管线 P1):`SrcDtype` + `decode_to_f32`
 pub mod source;
-/// **Spark-X2.6-4B 起点族**（XHToken Spark2_5；虚拟 qkv/gate + 双 rope）
-pub mod spark;
 pub mod spec;
 /// **目标格式变换面**(P1):`Transform` / `SlotDecl` / `Place` / `NvFp4Pack`
 pub mod transform;
@@ -76,6 +74,5 @@ pub use kind::{detect, CheckpointKind, Detection, QuantScheme};
 pub use load::{eval_load, load_component, load_from_dir, open_source, LoadOpts};
 pub use qwen35::{hybrid_3to1, load_tokenizer, qwen3_5_0_8b, qwen3_8_27b, Qwen35Convention};
 pub use safetensors::SafeTensorsSource;
-pub use spark::{spark_windows, spark_x2_6_4b, SparkConvention, SparkSource};
 pub use util::{marlin_eligible, marlin_n_pack};
 pub use w4a16::W4A16Source;

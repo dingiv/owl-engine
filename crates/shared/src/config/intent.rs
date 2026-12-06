@@ -421,98 +421,6 @@ pub const QWEN38_4B: ModelProfile = ModelProfile {
 ///
 /// ⚠️ `calibrated = false`:权重字节为 f16 参数量的保守上界(1.6 GiB),
 /// 只在 `context="max"` 时提供保守解;真机数字以 `[vram-gov] live=` 为准。
-/// **Spark-X2.6-4B**（XHToken；Spark2_5 dense 36 层 / 28 sliding + 8 full /
-/// hidden 2560 / GQA 16:4 / hd 256 / vocab 131072 tied / 1M native）。
-///
-/// 这是**新模型族**，不是 Qwen3.5：KV 层数 = 36（sliding 层也要占池），
-/// `gdn_slot_elems = 0`。F16 基线权重 ≈ 8.2GB；4080 32G 上 32k 上下文
-/// 约 4.5GB KV，余量充足。
-pub const SPARK_X26_4B: ModelProfile = ModelProfile {
-    key: "spark-x2.6-4b",
-    aliases: &["spark-x2.6", "spark-x26-4b", "spark4b"],
-    format: ModelFormat::Safetensors,
-    quant: QuantScheme::W4a16,
-    head_quant: HeadQuant::Off,
-    geom: ModelGeom {
-        hidden: 2560,
-        n_layers: 36,
-        n_full: 36,
-        n_kv_heads: 4,
-        head_dim: 256,
-        vocab: 131_072,
-        max_pos: 1_048_576,
-        gdn_slot_elems: 0,
-    },
-    // BF16 源 8.22GB → F16 同宽；加运行底价取 8.3GiB 保守值。
-    weights_base_bytes: 8_300 << 20,
-    weights_base_tp2_bytes: 0,
-    draft_weights_bytes: 0,
-    draft_weights_tp2_bytes: 0,
-    vision_weights_bytes: 0,
-    draft: None,
-    calibrated: false,
-};
-
-/// **Spark-X2.6-4B INT4**（官方 compressed-tensors 混合精度 → owl 整形布局）。
-///
-/// 源仓 `XHToken/Spark-X2.6-4B-INT4`：W4 pack g32 非对称（qkv 融合 + mlp）+
-/// W8 int（out_proj / lm_head）；owl 侧经
-/// `tools/awq-forge/scripts/reshape_spark_int4.py` 拆开 qkv、反量化 out_proj、
-/// 丢弃独立 lm_head 后，按 `format = awq`（CT pack-quantized）装载。
-pub const SPARK_X26_4B_INT4: ModelProfile = ModelProfile {
-    key: "spark-x2.6-4b-int4",
-    aliases: &["spark-x26-4b-int4", "spark4b-int4"],
-    format: ModelFormat::Awq,
-    quant: QuantScheme::W4a16,
-    // 官方 INT4 的独立 lm_head 是 int8；owl 侧按 per-row int8（Q8 封顶）。
-    head_quant: HeadQuant::RtnInt8Row,
-    geom: ModelGeom {
-        hidden: 2560,
-        n_layers: 36,
-        n_full: 36,
-        n_kv_heads: 4,
-        head_dim: 256,
-        vocab: 131_072,
-        max_pos: 1_048_576,
-        gdn_slot_elems: 0,
-    },
-    // 整形产物 ≈3.2GiB（W4 主体 + out_proj/embed f16）；取 3.6GiB 保守值。
-    weights_base_bytes: 3_600 << 20,
-    weights_base_tp2_bytes: 0,
-    draft_weights_bytes: 0,
-    draft_weights_tp2_bytes: 0,
-    vision_weights_bytes: 0,
-    draft: None,
-    calibrated: false,
-};
-
-pub const SPARK_X26_4B_INT4_W4A8: ModelProfile = ModelProfile {
-    key: "spark-x2.6-4b-int4-w4a8",
-    aliases: &["spark-x26-4b-int4-w4a8", "spark4b-int4-w4a8"],
-    format: ModelFormat::Awq,
-    quant: QuantScheme::W4a8,
-    // 官方 INT4 的独立 lm_head 是 int8；owl 侧按 per-row int8（Q8 封顶）。
-    head_quant: HeadQuant::RtnInt8Row,
-    geom: ModelGeom {
-        hidden: 2560,
-        n_layers: 36,
-        n_full: 36,
-        n_kv_heads: 4,
-        head_dim: 256,
-        vocab: 131_072,
-        max_pos: 1_048_576,
-        gdn_slot_elems: 0,
-    },
-    // 整形产物 ≈3.2GiB（W4 主体 + out_proj/embed f16）；取 3.6GiB 保守值。
-    weights_base_bytes: 3_600 << 20,
-    weights_base_tp2_bytes: 0,
-    draft_weights_bytes: 0,
-    draft_weights_tp2_bytes: 0,
-    vision_weights_bytes: 0,
-    draft: None,
-    calibrated: false,
-};
-
 pub const QWEN35_08B: ModelProfile = ModelProfile {
     key: "qwen3.5-0.8b",
     aliases: &["0.8b", "dev-08b"],
@@ -543,12 +451,6 @@ pub const MODELS: &[ModelProfile] = &[
     QWEN38_27B_AWQ,
     QWEN38_4B,
     QWEN35_08B,
-    SPARK_X26_4B,
-    SPARK_X26_4B_INT4,
-    /// **同模型的 W4A8 变体**（2026-12-04）：权重同 W4（同一份整形产物），
-    /// 激活走 per-token int8 + `marlin_gemm_w4a8_awq`（kS8×kU4，int8 张量核）
-    /// ⇒ prefill 的 GEMM 峰值翻倍。out_proj 仍是官方 int8（逐键 plan 钉住）。
-    SPARK_X26_4B_INT4_W4A8,
 ];
 
 /// 模型键 → 档(主键或别名;未命中 = Err 带清单)

@@ -1504,14 +1504,6 @@ impl SourceFacts {
         vhead_tiled_columns: false,
         tp_rank_shard: false,
     };
-    /// **Spark-X2.6 (HF safetensors)**:norm 是 ×w（文件已是 gamma，不是
-    /// Qwen 的零中心 ×(1+w)）；融合键同型、无 v-head 重排。
-    pub const SPARK_HF: SourceFacts = SourceFacts {
-        norm_baked_plus_one: true,
-        merged_segments_may_differ: false,
-        vhead_tiled_columns: false,
-        tp_rank_shard: false,
-    };
     /// GGUF 起点族(norm 已 +1;逐张量型 ⇒ 融合键分段独立;tiled v-head 列序)
     pub const GGUF: SourceFacts = SourceFacts {
         norm_baked_plus_one: true,

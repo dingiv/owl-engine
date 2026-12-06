@@ -3,15 +3,15 @@
 //! 这里不是“格式源”（见 [`crate::formats::model_source`]），而是**同一 HF
 //! 目录格式下的架构差异**：
 //!
-//! - 声明预设（Spark 的 tokenizer/dtype/几何）；
-//! - 键约定（Qwen35 / Spark）；
-//! - 权重源包装（Spark 的融合 qkv / 标量 gate 虚拟键）；
-//! - `PlanSource` 的源事实（Spark norm 已 ×w）；
-//! - rope 事实（Spark full 层 64/θ5e6，sliding 层 256/θ1e4）；
-//! - 装载意图能力门（Spark 只接 F16 基线）。
+//! - 声明预设（族的 tokenizer/dtype/几何）；
+//! - 键约定（Qwen35）；
+//! - 权重源包装（族的融合键虚拟键）；
+//! - `PlanSource` 的源事实（族的 norm 约定）；
+//! - rope 事实（族的 θ/维度）；
+//! - 装载意图能力门。
 //!
-//! `HfDirSource` 只持 `Box<dyn HfFamily>`，不再枚举 `HfFamily::Spark`/
-//! `HfFamily::Qwen35`；新增模型族 = 在 `family/` 下加一个实现并在
+//! `HfDirSource` 只持 `Box<dyn HfFamily>`，不再枚举具体族；
+//! 新增模型族 = 在 `family/` 下加一个实现并在
 //! [`from_config`] 的注册表里登记，不改装载主干。
 
 use std::path::Path;
@@ -23,14 +23,12 @@ use crate::model::ModelSpec;
 use crate::module::{SourceFacts, WeightSource};
 
 pub mod qwen35;
-pub mod spark;
 
 pub use qwen35::Qwen35Family;
-pub use spark::SparkFamily;
 
 /// **HF 模型族策略**（对象安全；`HfDirSource` 持 trait object）。
 pub trait HfFamily: Send + Sync {
-    /// 诊断名（`qwen35` / `spark2_5`）。
+    /// 诊断名（`qwen35`）。
     fn name(&self) -> &'static str;
 
     /// 是否是本族（只看 `config.json` 的模型事实，不看目录名）。
@@ -78,7 +76,7 @@ pub trait HfFamily: Send + Sync {
 
 /// **族注册表**（唯一分派点；新增族只改这里 + 一个 `family/*.rs`）。
 fn registry() -> Vec<Box<dyn HfFamily>> {
-    vec![Box::new(SparkFamily), Box::new(Qwen35Family)]
+    vec![Box::new(Qwen35Family)]
 }
 
 /// **架构感知器**：从已解析的 `config.json` 选族。
@@ -96,7 +94,7 @@ pub fn from_config(config: &serde_json::Value) -> Result<Box<dyn HfFamily>, Mode
         .and_then(|v| v.as_str())
         .unwrap_or("<missing>");
     Err(ModelError::Msg(format!(
-        "未知模型架构 model_type={model_type:?}；当前只支持 qwen3_5 / spark2_5。 \
+        "未知模型架构 model_type={model_type:?}；当前只支持 qwen3_5。 \
          新增架构请在 crates/models/src/formats/family/ 下实现 HfFamily 并登记注册表"
     )))
 }
@@ -116,10 +114,6 @@ mod tests {
 
     #[test]
     fn registry_selects_family_from_config_model_type() {
-        let spark = from_config(&serde_json::json!({ "model_type": "spark2_5" })).expect("Spark");
-        assert_eq!(spark.name(), "spark2_5");
-        assert!(spark.preset().is_some(), "Spark 必须自带给声明预设");
-
         let qwen = from_config(&serde_json::json!({ "model_type": "qwen3_5" })).expect("Qwen");
         assert_eq!(qwen.name(), "qwen35");
         assert!(qwen.preset().is_none(), "Qwen 沿用调用方档位预设");
@@ -133,6 +127,5 @@ mod tests {
         };
         assert!(err.to_string().contains("未知模型架构"), "{err}");
         assert!(err.to_string().contains("qwen3_5"), "{err}");
-        assert!(err.to_string().contains("spark2_5"), "{err}");
     }
 }

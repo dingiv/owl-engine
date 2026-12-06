@@ -91,7 +91,6 @@ Body documents are written in **Chinese**; this index and all meta documents
 - ⬜ [`devlog/models/vision-wiring.md`](devlog/models/vision-wiring.md) — Vision tower × engine/serving wiring
 - ⬜ [`devlog/models/vision-multi-image-handoff-20261024.md`](devlog/models/vision-multi-image-handoff-20261024.md) — Vision multi-image handoff: FA2 convergence, 4B MTP restore_spec_snap blocker
 - ⬜ [`devlog/models/model-hot-swap.md`](devlog/models/model-hot-swap.md) — Model hot-swap proposal
-- ⬜ [`devlog/models/spark-x2.6-4b-接入与对拍.md`](devlog/models/spark-x2.6-4b-接入与对拍.md) — Spark-X2.6-4B onboarding: dense 27 sliding + 9 full, fused qkv, state-free prefix cache, 32k full-pool hit
 - ⬜ [`devlog/models/lora-lifecycle.md`](devlog/models/lora-lifecycle.md) — LoRA lifecycle proposal
 
 ## F. Speculative decoding
@@ -112,7 +111,6 @@ Body documents are written in **Chinese**; this index and all meta documents
 ## G. Memory, KV and long context
 
 - 🟡 [`devlog/memory/store.md`](devlog/memory/store.md) — store = GPU pool → host → disk three-tier **ledger/state machine**; `plan_*` describes, engine executes I/O, `commit_*` records actual results. Current contract: `crates/store/arch.md`. **§38** = snapshot lifetime/holder refs construction checklist (A0–A7 done); **§39** = tree-session branch ledger B0–B5, **deleted 2026-12-03** (B6 public session/branch withdrawn; lifecycle back to session holders).
-- ⬜ [`devlog/memory/spark-dual-kv-pool.md`](devlog/memory/spark-dual-kv-pool.md) — Spark dual KV pool design: full base + sliding SWA pool, llama.cpp `kv_cache_iswa` reference, phases and gates
 - ⬜ [`devlog/memory/kvmem-selection.md`](devlog/memory/kvmem-selection.md) — KVMem selection layer (B axis)
 - ⬜ [`devlog/memory/longctx-attribution.md`](devlog/memory/longctx-attribution.md) — Long-context performance attribution, round one
 - ⬜ [`devlog/memory/prefix-deletion.md`](devlog/memory/prefix-deletion.md) — Prefix-transparent deletion
