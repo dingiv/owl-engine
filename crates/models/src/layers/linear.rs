@@ -399,39 +399,52 @@ impl G32Bank {
     }
 }
 
-/// **decode 分派档**（m≤8 用哪个核；`AllM` = 连 prefill 也走 g32）。
+/// **dense W4 decode 分派档**（m≤8 用哪个核；`AllM` = 连 prefill 也走 g32）。
+/// 与 `[kernel] decode_arm`（注意力臂）是两个概念，故用 `DenseDecodeArm`。
 ///
-/// 判据 = 单元台子实测（`dense_w4_gemv_bench`，2026-12-10）：
-/// GEMV 赢窄 n、g32 GEMM 赢 `down_proj` 与 `hc up`、宽 n 留给 marlin。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodeArm {
+/// 判据 = 单元台子实测（`dense_w4_gemv_bench`，2026-12-10，3080）：
+/// **m=1 GEMV 赢 ≠ m=2..8 g32 GEMM 也赢**。三档分开表达：
+///
+/// | 键 | m=1 | m=5 marlin | m=5 g32 | 档 |
+/// |---|---:|---:|---:|---|
+/// | hc down 256×8192 | 9.96 | **18.26** | 27.07 | `GemvOnly` |
+/// | shared gate_up 1024×2048 | 6.37 | **7.82** | 8.46 | `GemvOnly` |
+/// | k/v 512×2048 | 5.14 | 10.87 | **8.35** | `GemvOrGemm` |
+/// | shared down 2048×512 | 5.06 | 5.77 | **3.99** | `Gemm8` |
+///
+/// 宽 n（in_proj_qkv/in_z/qkv/o）留给 marlin。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenseDecodeArm {
     /// 不分派（始终 marlin）
     None,
-    /// m=1 走 GEMV、2≤m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
-    Gemv,
+    /// **仅 m=1** 走 g32 GEMV；m>1 回 marlin（**双 bank**）
+    GemvOnly,
     /// m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
     Gemm8,
+    /// m=1 走 g32 GEMV、2≤m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
+    GemvOrGemm,
     /// 全 m 走 g32 GEMM（hc up：g32 全面赢 marlin ⇒ 不留 marlin bank）
     AllM,
 }
 
 /// 键 → decode 档（构造期一次定形；白名单与分派同源）。
-fn decode_arm_of(key: &str) -> DecodeArm {
+fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
     if key.ends_with("input_mix_weight_up") {
         // hc up：n 向宽、k 小；g32 在 m=1/prefill 都赢 ⇒ 只留 g32
-        return DecodeArm::AllM;
+        return DenseDecodeArm::AllM;
     }
-    if key.ends_with("input_mix_weight_down")
-        || key.ends_with("k_proj")
-        || key.ends_with("v_proj")
-        || key.ends_with("gate_up_proj")
-    {
-        return DecodeArm::Gemv;
+    if key.ends_with("input_mix_weight_down") || key.ends_with("gate_up_proj") {
+        // m=1 GEMV 赢；m=5 g32 GEMM 输给 marlin（台子见上表）
+        return DenseDecodeArm::GemvOnly;
+    }
+    if key.ends_with("k_proj") || key.ends_with("v_proj") {
+        // m=1 GEMV 与 m=2..8 g32 GEMM 都赢 marlin
+        return DenseDecodeArm::GemvOrGemm;
     }
     if key.ends_with("down_proj") {
-        return DecodeArm::Gemm8;
+        return DenseDecodeArm::Gemm8;
     }
-    DecodeArm::None
+    DenseDecodeArm::None
 }
 
 /// **dense g32 bank 的白名单**（构造期一次定形；`QuantPlan::W4A16Awq` 专用）。
@@ -462,14 +475,16 @@ fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     if key.ends_with("input_mix_weight_up") {
         return true;
     }
-    // **decode 分派档**（`dense_w4_gemv_bench` 实测判决，3090 Ti）：
-    //   - GEMV 赢 marlin：hc down(256×8192) 5.98 vs 14.60、k/v(512×2048)
-    //     3.55 vs 8.72、shared gate_up(1024×2048) 4.18 vs 6.37；
-    //   - g32 GEMM 赢 marlin：shared down(2048×512) 3.27 vs 4.66（全 m）。
+    // **decode 分派档**（`dense_w4_gemv_bench` 实测判决；3080 复测见
+    // `2026-12-10-decode-算子链-ncu审计-3080.md`）：
+    //   - m=1 GEMV 赢 marlin：hc down(256×8192)、k/v(512×2048)、
+    //     shared gate_up(1024×2048)；
+    //   - m=5 g32 GEMM 只对 k/v 与 shared down 赢；hc down / shared gate_up
+    //     m=5 输给 marlin ⇒ 用 `GemvOnly` 在 m>1 回 marlin。
     // 宽 n（in_proj_qkv/in_z/qkv/o）marlin 仍最快或持平 ⇒ 不入白名单。
     matches!(
-        decode_arm_of(key),
-        DecodeArm::Gemv | DecodeArm::Gemm8
+        dense_decode_arm_of(key),
+        DenseDecodeArm::GemvOnly | DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm
     )
 }
 
@@ -546,8 +561,8 @@ pub struct Linear {
     g32_bank: Option<G32Bank>,
     /// `g32_bank` **本次装载实际生效**（layout 期按 `ctx.shard` 钉；forward 读）
     g32_live: std::sync::atomic::AtomicBool,
-    /// **decode 分派档**（构造期按键定形；见 [`DecodeArm`]）
-    decode_arm: DecodeArm,
+    /// **dense W4 decode 分派档**（构造期按键定形；见 [`DenseDecodeArm`]）
+    dense_decode_arm: DenseDecodeArm,
 }
 
 impl Linear {
@@ -597,7 +612,7 @@ impl Linear {
             out_dt: None,
             g32_bank: None,
             g32_live: std::sync::atomic::AtomicBool::new(false),
-            decode_arm: decode_arm_of(key),
+            dense_decode_arm: dense_decode_arm_of(key),
         };
         let eligible = crate::formats::util::marlin_eligible(out_dim, in_dim);
         match plan {
@@ -965,10 +980,11 @@ impl Linear {
             .product::<usize>()
             .max(1);
         let use_g32 = self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
-            && match self.decode_arm {
-                DecodeArm::AllM => true,
-                DecodeArm::Gemv | DecodeArm::Gemm8 => m_any <= 8,
-                DecodeArm::None => false,
+            && match self.dense_decode_arm {
+                DenseDecodeArm::AllM => true,
+                DenseDecodeArm::GemvOnly => m_any == 1,
+                DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m_any <= 8,
+                DenseDecodeArm::None => false,
             };
         if use_g32 {
             let g = self
@@ -997,7 +1013,12 @@ impl Linear {
             let groups = self.in_dim / 32;
             // **m=1 专用 GEMV**（窄 n 形状：k/v 2.0×、hc down 1.7× vs marlin；
             // g32 GEMM 在 m=1 反而慢，见台子 `dense_w4_gemv_bench`）
-            if m == 1 && self.decode_arm == DecodeArm::Gemv {
+            if m == 1
+                && matches!(
+                    self.dense_decode_arm,
+                    DenseDecodeArm::GemvOnly | DenseDecodeArm::GemvOrGemm
+                )
+            {
                 return TensorOps::call(SemanticKernel::DenseGemvW4a16G32GF16)
                     .arg(&g.q.decl())
                     .arg(&g.s.decl())
@@ -1387,7 +1408,7 @@ impl Linear {
                 // ⇒ 再把 marlin 三件（CtRepack B / scales / zeros）也声明上。
                 // 两处都读同一个源键 `{base}.packed_raw`（一个 Direct 一个 CtRepack），
                 // 装载器按"同键全 Want 原子成组"逐 want 处理 ⇒ 源只多读一遍。
-                if self.decode_arm == DecodeArm::AllM {
+                if self.dense_decode_arm == DenseDecodeArm::AllM {
                     return g32;
                 }
                 let (Some(qw), Some(sc), Some(ws), Some(ctmp)) =
@@ -1520,6 +1541,66 @@ mod tests {
         tmp_path, Src,
     };
     use std::collections::HashMap;
+
+    /// **dense decode 分派表**（2026-12-10）：key × 臂必须显式钉死，
+    /// 防止新增层键静默落 `None`，也防止把“m=1 GEMV 赢”误外推到 m=2..8。
+    #[test]
+    fn dense_decode_arm_table_is_explicit() {
+        let cases = [
+            (
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up",
+                DenseDecodeArm::AllM,
+            ),
+            (
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down",
+                DenseDecodeArm::GemvOnly,
+            ),
+            (
+                "model.language_model.layers.0.mlp.gate_up_proj",
+                DenseDecodeArm::GemvOnly,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.k_proj",
+                DenseDecodeArm::GemvOrGemm,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.v_proj",
+                DenseDecodeArm::GemvOrGemm,
+            ),
+            (
+                "model.language_model.layers.0.mlp.down_proj",
+                DenseDecodeArm::Gemm8,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_proj",
+                DenseDecodeArm::None,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.o_proj",
+                DenseDecodeArm::None,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_qkv",
+                DenseDecodeArm::None,
+            ),
+        ];
+        for (key, want) in cases {
+            assert_eq!(dense_decode_arm_of(key), want, "key={key}");
+        }
+    }
+
+    /// g32 bank 只给 decode 档留；宽 n 的 q/o/qkv 不得静默开户。
+    #[test]
+    fn dense_g32_bank_is_scoped_to_decode_arms() {
+        assert!(g32_bank_eligible("x.input_mix_weight_up", 8192, 256));
+        assert!(g32_bank_eligible("x.input_mix_weight_down", 256, 8192));
+        assert!(g32_bank_eligible("x.gate_up_proj", 1024, 2048));
+        assert!(g32_bank_eligible("x.k_proj", 512, 2048));
+        assert!(g32_bank_eligible("x.down_proj", 2048, 512));
+        assert!(!g32_bank_eligible("x.q_proj", 8192, 2048));
+        assert!(!g32_bank_eligible("x.o_proj", 2048, 8192));
+        assert!(!g32_bank_eligible("x.in_proj_qkv", 6144, 2048));
+    }
 
     /// **W4A8 验收门(S2;GPU + 真检查点)**:同一条真实 AWQ 层,两条 plan
     /// (`W4A16Awq` ↔ `W4A8Awq`)**同输入对拍** —— 走全链:装载(a8 键族 /

@@ -99,7 +99,7 @@
 //! | dispatch | gdn_chunked | bool / **true**(定谳;形状门自动回落) |
 //! | dispatch | gdn_scalar | flag / false |
 //! | dispatch | resolve_trace / host_argmax / ts_probe | flag / false |
-//! | kernel | verify_arm / decode_arm | **单值枚举** / "v2" 缺省(fi、xqa、prefill 为候选;decode 无 prefill) |
+//! | kernel | verify_arm / decode_arm | **单值枚举** / "owlv2" 缺省(fi、xqa 为候选;decode 无 prefill) |
 //! | kernel | gguf_mmvq_l2_mib | usize / **4**(0 = 关;GGUF 小 n 装得进 L2 ⇒ 让 MMVQ 赢) |
 //! | kernel | gguf_tile / gguf_cublas / gguf_mmq2 / gguf_mmq / gguf_smem | bool / 全 true |
 //! | kernel | fi_cuda_graph | bool / false(图档瓦;FI 臂的配套件) |
@@ -1726,29 +1726,27 @@ impl Default for LoadCfg {
 /// 配置（实测截获，见路线图 §9.1）。枚举把「想要哪个臂」这件事收成一个值，
 /// 层内只做**线性尝试**（本级能力门不满足 → 下一级），不再有优先级坑。
 ///
-/// 取值（`serde` 小写串）：`v2`(缺省) ·  `fi` ·  `xqa` ·  `prefill`。
+/// 取值（`serde` 小写串）：`owlv2`(缺省) ·  `fi` ·  `xqa`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VerifyArm {
-    /// v2 伪序列臂（T=depth+1 行各自一条页链；长 ctx 实测最慢但零附加前提）
+    /// owl v2 伪序列臂（T=depth+1 行各自一条页链；长 ctx 实测最慢但零附加前提）
     #[default]
-    V2,
+    #[serde(rename = "owlv2")]
+    OwlV2,
     /// FI 断点臂（图内单发 + plan 表窗外刷；**需 `fi_plan_bake`**）
     Fi,
     /// XQA spec-dec 臂（kNHD fp8 池；feature `xqa`）
     Xqa,
-    /// 预填族（qo_len=T 单遍；不走 v2，也不走 FI）
-    Prefill,
 }
 
 impl VerifyArm {
     /// 日志/自证行用短名（与 `attn.arm.verify.*` 的标签同字）
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::V2 => "v2",
+            Self::OwlV2 => "owlv2",
             Self::Fi => "fi",
             Self::Xqa => "xqa",
-            Self::Prefill => "prefill",
         }
     }
 
@@ -1760,18 +1758,19 @@ impl VerifyArm {
 
 /// **decode(T=1)注意力臂**（同律:单值、有序、互斥）。
 ///
-/// 取值：`v2`(缺省，= 分页 **v2 主核 + LSE 归并**）· `fi`（需 `fi_plan_bake`）· `xqa`。
+/// 取值：`owlv2`(缺省，= 分页 **owl v2 主核 + LSE 归并**）· `fi`（需 `fi_plan_bake`）· `xqa`。
 ///
 /// ⚠️ 缺省档**曾经叫 `prefill`**（历史日志标签"prefill族"的遗留）—— 那是错名：
 /// 该臂跑的是 `owl_paged_attention_v2*` + reduce 的 **decode 形状核**，
 /// 与 prefill 族（qo_len=T 单遍）毫无关系。2026-10-21 随单键化一并正名
-/// （与 [`VerifyArm::V2`] 同名同义:同一个 v2 分页族）。
+/// （与 [`VerifyArm::OwlV2`] 同名同义:同一个 v2 分页族）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DecodeArm {
-    /// v2 分页主核（flash-decoding:partials + LSE 归并；缺省）
+    /// owl v2 分页主核（flash-decoding:partials + LSE 归并；缺省）
     #[default]
-    V2,
+    #[serde(rename = "owlv2")]
+    OwlV2,
     /// FI 图内臂（session 图分段捕获；**需 `fi_plan_bake`**）
     Fi,
     /// XQA 裸 decode 臂（kNHD fp8 池；feature `xqa`）
@@ -1782,7 +1781,7 @@ impl DecodeArm {
     /// 日志/自证行用短名（与 `attn.arm.decode.*` 的标签同字）
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::V2 => "v2",
+            Self::OwlV2 => "owlv2",
             Self::Fi => "fi",
             Self::Xqa => "xqa",
         }
@@ -1902,7 +1901,7 @@ pub struct KernelCfg {
     /// 「两个开关谁先命中」。
     ///
     /// 取值(次序 = 图层尝试序，每级都在**能力门**不满足时显式落下一级):
-    /// - `"v2"`(缺省)·  `"fi"` · `"xqa"` · `"prefill"`
+    /// - `"owlv2"`(缺省)·  `"fi"` · `"xqa"`
     ///
     /// 能力门:FI 需 `fi_plan_bake` 在场(否则拒启);XQA 需 feature `xqa` + kNHD fp8 池(否则落 v2)。
     #[serde(default)]
@@ -1910,7 +1909,7 @@ pub struct KernelCfg {
     /// decode(T=1)走的注意力臂 —— 同上，同样**单键**。
     ///
     /// 旧面 = `decode_fi` / `decode_xqa` 两个布尔(同为「谁先命中」语义)。
-    /// 取值:`"v2"`(缺省，分页 v2 主核 + LSE 归并)· `"fi"`(需 `fi_plan_bake`)· `"xqa"`。
+    /// 取值:`"owlv2"`(缺省，分页 owl v2 主核 + LSE 归并)· `"fi"`(需 `fi_plan_bake`)· `"xqa"`。
     #[serde(default)]
     pub decode_arm: DecodeArm,
     /// **decode 走"单图烘 plan"**(2026-10-18 图档单图 W3):
@@ -2430,8 +2429,8 @@ impl Default for KernelCfg {
             int8_verify_pack4: true,
             gguf_mmvq_l2_mib: default_gguf_mmvq_l2_mib(),
             force_naive_prefill: false,
-            verify_arm: VerifyArm::V2,
-            decode_arm: DecodeArm::V2,
+            verify_arm: VerifyArm::OwlV2,
+            decode_arm: DecodeArm::OwlV2,
             // piecewise 段驱动件:**缺省关**(2026-10-15 立项;A/B 先证机制
             // 零回归,定谱后再翻默认 —— 同 verify_xqa 的翻法)
             fi_plan: FiPlanMode::HostSync,
@@ -3819,9 +3818,9 @@ impl OwlConfig {
         // **逐行视图页表**(`exec/spec.rs::verify_view_tables`)。第一版只实现
         // v2 臂;FI/XQA 的逐行页表未实现 ⇒ 响亮拒,不静默跑错。
         if self.kvmem.select_partial {
-            if !matches!(self.kernel.decode_arm, DecodeArm::V2) {
+            if !matches!(self.kernel.decode_arm, DecodeArm::OwlV2) {
                 return Err(
-                    "[kvmem] select_partial = true 目前只支持 [kernel] decode_arm = \"v2\":\
+                    "[kvmem] select_partial = true 目前只支持 [kernel] decode_arm = \"owlv2\":\
                      FI/XQA 的页表直接读会话链,遇宿主占位符会 CUDA 700 + 上下文毒化。\
                      请改 v2(或关 select_partial)。"
                         .to_string(),
@@ -4077,14 +4076,21 @@ mod tests {
     /// ③`fi` 臂缺 `fi_plan_bake` 拒启(不是静默补上界)。
     #[test]
     fn attn_arm_is_single_valued() {
-        use VerifyArm::{Fi, Prefill as VPre, Xqa, V2};
+        use VerifyArm::{Fi, OwlV2, Xqa};
         let arm =
             |t: &str| -> VerifyArm { toml::from_str::<KernelCfg>(t).expect("解析").verify_arm };
-        assert_eq!(arm(""), V2, "缺省 = v2(生产基线零变化)");
-        assert_eq!(arm("verify_arm = \"v2\""), V2);
+        assert_eq!(arm(""), OwlV2, "缺省 = owlv2(生产基线零变化)");
+        assert_eq!(arm("verify_arm = \"owlv2\""), OwlV2);
         assert_eq!(arm("verify_arm = \"fi\""), Fi);
         assert_eq!(arm("verify_arm = \"xqa\""), Xqa);
-        assert_eq!(arm("verify_arm = \"prefill\""), VPre);
+        // 旧臂名已退役：`v2` 改成 `owlv2`，`prefill` 不是 verify 臂。
+        for old in ["[kernel]\ndecode_arm = \"v2\"\n", "[kernel]\nverify_arm = \"prefill\"\n"] {
+            let e = OwlConfig::from_toml_str(old).expect_err("旧臂名必须拒启");
+            assert!(
+                e.contains("unknown variant"),
+                "旧臂名拒语应点 unknown variant: {e}"
+            );
+        }
         // 旧面:三布尔键已被 deny_unknown_fields 拒绝(响亮,不是静默忽略)
         for old in [
             "verify_v2 = false",
@@ -4097,10 +4103,10 @@ mod tests {
         }
         // decode 侧同律
         assert_eq!(
-            toml::from_str::<KernelCfg>("decode_arm = \"v2\"")
+            toml::from_str::<KernelCfg>("decode_arm = \"owlv2\"")
                 .expect("解析")
                 .decode_arm,
-            DecodeArm::V2
+            DecodeArm::OwlV2
         );
         // `fi` 臂 = 图内臂 + 窗外刷表 ⇒ 缺上界拒启(不静默补)
         let e = OwlConfig::from_toml_str("[kernel]\nverify_arm = \"fi\"\n")
@@ -4125,21 +4131,21 @@ mod tests {
         let base = "[kvmem]\nselect_partial = true\nselect_decode = true\n\
                     [spec]\ndepth = 7\n";
         OwlConfig::from_toml_str(&format!(
-            "{base}[kernel]\nverify_arm = \"v2\"\ndecode_arm = \"v2\"\n"
+            "{base}[kernel]\nverify_arm = \"owlv2\"\ndecode_arm = \"owlv2\"\n"
         ))
         .expect("partial + spec + v2/v2 = 合规(视图化 verify)");
         OwlConfig::from_toml_str(&format!(
-            "{base}[kernel]\nverify_arm = \"fi\"\ndecode_arm = \"v2\"\n\
+            "{base}[kernel]\nverify_arm = \"fi\"\ndecode_arm = \"owlv2\"\n\
              fi_plan = \"baked\"\nfi_cuda_graph = true\n"
         ))
         .expect("partial + spec + fi verify = 合规(2026-10-27 接通视图链)");
         let e = OwlConfig::from_toml_str(&format!(
-            "{base}[kernel]\nverify_arm = \"v2\"\ndecode_arm = \"fi\"\n\
+            "{base}[kernel]\nverify_arm = \"owlv2\"\ndecode_arm = \"fi\"\n\
              fi_plan = \"baked\"\nfi_cuda_graph = true\n"
         ))
         .expect_err("partial + spec + fi decode 必须拒启");
         assert!(
-            e.contains("v2") && e.contains("select_partial"),
+            e.contains("owlv2") && e.contains("select_partial"),
             "拒语要可行动: {e}"
         );
         // 关掉投机 = 合法(实测 8192 decode 40.2 t/s)

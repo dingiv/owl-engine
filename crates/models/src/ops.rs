@@ -200,8 +200,6 @@ pub enum SemanticKernel {
     MoeCombineF32,
     /// MoE combine f16 生产臂(expert 输出 f16,累加 f32)
     MoeCombineF16,
-    /// MoE shared-expert epilogue:routed + shared*sigmoid(sgate) 单发
-    MoeAddSharedF16,
     /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
     MoePagedPlanF32,
     /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
@@ -622,7 +620,6 @@ impl SemanticKernel {
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
             SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
-            SemanticKernel::MoeAddSharedF16 => "elems.moe_add_shared_f16",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",

@@ -67,13 +67,14 @@ lookup = false
 tp_draft = true
 
 [vision]
-enabled = true
-graph = true
+# 文本档：AWQ 目录的视觉塔未随权重提供（check 会拒 vision=on）。
+enabled = false
+graph = false
 
 [kernel]
 # int8 池不进 FI（FI 只支持 f16/fp8）：decode/verify 走 v2 自有核
-decode_arm = "v2"
-verify_arm = "v2"
+decode_arm = "owlv2"
+verify_arm = "owlv2"
 [cuda]
 graph = true
 

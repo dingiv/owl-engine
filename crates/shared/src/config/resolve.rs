@@ -324,8 +324,8 @@ pub fn apply(value: &mut Value, origins: &mut Origins) -> Result<Option<ResolveM
             );
             b.set("kernel.fi_cuda_graph", false.into(), "intent.graphs = off");
             b.set("kernel.fi_plan", "host-sync".into(), "intent.graphs = off");
-            b.set("kernel.decode_arm", "v2".into(), "intent.graphs = off");
-            b.set("kernel.verify_arm", "v2".into(), "intent.graphs = off");
+            b.set("kernel.decode_arm", "owlv2".into(), "intent.graphs = off");
+            b.set("kernel.verify_arm", "owlv2".into(), "intent.graphs = off");
             false
         }
         GraphIntent::Auto => {
@@ -353,10 +353,10 @@ pub fn apply(value: &mut Value, origins: &mut Origins) -> Result<Option<ResolveM
                     );
                     b.set("kernel.fi_cuda_graph", false.into(), "graphs=auto 降级");
                     b.set("kernel.fi_plan", "host-sync".into(), "graphs=auto 降级");
-                    b.set("kernel.decode_arm", "v2".into(), "graphs=auto 降级");
+                    b.set("kernel.decode_arm", "owlv2".into(), "graphs=auto 降级");
                     b.set(
                         "kernel.verify_arm",
-                        "v2".into(),
+                        "owlv2".into(),
                         "graphs=auto 降级:verify 回 v2",
                     );
                     false
@@ -364,7 +364,7 @@ pub fn apply(value: &mut Value, origins: &mut Origins) -> Result<Option<ResolveM
                 None => {
                     b.set("cuda.graph", true.into(), "graphs=auto");
                     b.set("cuda.graph", true.into(), "graphs=auto");
-                    // **单键臂**(2026-10-21):"v2" = 分页 v2 主核;prefill 桶已退役
+                    // **单键臂**(2026-10-21):"owlv2" = 分页 owl v2 主核;prefill 桶已退役
                     b.set(
                         "kernel.decode_arm",
                         "fi".into(),
@@ -379,7 +379,7 @@ pub fn apply(value: &mut Value, origins: &mut Origins) -> Result<Option<ResolveM
                     } else {
                         b.set(
                             "kernel.verify_arm",
-                            "v2".into(),
+                            "owlv2".into(),
                             "graphs=auto:无投机 ⇒ verify 臂不影响,留 v2",
                         );
                     }
@@ -846,9 +846,9 @@ mode = "greedy"
         assert!(!c.kvmem.select_decode && !c.kvmem.select_partial);
         assert!(!c.kvmem.index && !c.kvmem.pool_overcommit);
 
-        // 臂:decode=FI + 图,verify=V2(派生器口径;与仓库档的 fi-graph 不同形)
+        // 臂:decode=FI + 图,verify=OwlV2(派生器口径;与仓库档的 fi-graph 不同形)
         assert_eq!(c.kernel.decode_arm, crate::config::DecodeArm::Fi);
-        assert_eq!(c.kernel.verify_arm, crate::config::VerifyArm::V2);
+        assert_eq!(c.kernel.verify_arm, crate::config::VerifyArm::OwlV2);
         assert!(c.kernel.fi_cuda_graph, "graphs=auto ⇒ 开图");
         assert!(c.kernel.fi_plan.bakes());
         assert!(c.kernel.gdn_chunked);

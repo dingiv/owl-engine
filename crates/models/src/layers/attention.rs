@@ -538,7 +538,7 @@ impl Attention {
             && tokens <= 16
             && !matches!(
                 varm,
-                owl_shared::config::VerifyArm::Fi | owl_shared::config::VerifyArm::Prefill
+                owl_shared::config::VerifyArm::Fi
             )
         {
             if let (Some(s2), Some(bt8)) = (ctx.attn_v2.as_ref(), ctx.v2_bt8.as_ref()) {
@@ -2375,7 +2375,7 @@ impl Attention {
                 );
             }
             PrefillArm::VerifyV2 { pol, s2, bt8 } => {
-                note_arm("attn.arm.verify.v2");
+                note_arm("attn.arm.verify.owlv2");
                 owl_shared::log_debug!(
                     "verify-v2",
                     "臂触发 tokens={tokens} nparts={} nb={}",
@@ -4355,7 +4355,7 @@ mod owl_port_tests {
         // 两臂 ctx 预构造(KvBuffers 非 Clone → 各自借用同一份池)
         let mut ctx_v2 = ForwardCtx::attn_prefill(t_len, &pos, &kv, &rp, &slots, &lens);
         let mut env_v2 = fp8_env();
-        env_v2.attn.verify_arm = owl_shared::config::VerifyArm::V2;
+        env_v2.attn.verify_arm = owl_shared::config::VerifyArm::OwlV2;
         ctx_v2.env = env_v2;
         ctx_v2.attn_v2 = Some(v2);
         ctx_v2.v2_bt8 = Some(&bt8);

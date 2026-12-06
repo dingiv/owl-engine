@@ -420,50 +420,6 @@ pub fn routed_forward_pre(
 /// `routed + sigmoid(shared_gate·x) · shared`：两件 shared 结果都必须
 /// 先铸到 F16（expert 路径的 dtype）。`sg_logits` 是**原始 logit**，
 /// `GateMul` 内部才做 sigmoid；调用方不要先 sigmoid（双重 sigmoid）。
-/// **shared-expert epilogue 单发**（2026-12-10；M1）：
-/// `routed + half(half(shared * sigmoid(half(sgate))))`。
-///
-/// 只接 F16；BF16 / 其它 dtype 由调用方回旧链。核内保留旧链的两次
-/// f16 舍入点（sgate 先铸半、gate*mul 先铸半），所以是逐位等价候选。
-fn add_shared_fused(
-    routed: &TensorOps,
-    shared: &TensorOps,
-    sg_logits: &TensorOps,
-    tokens: usize,
-    hidden: usize,
-) -> TensorOps {
-    if routed.dtype != Dtype::F16 || shared.dtype != Dtype::F16 || sg_logits.dtype != Dtype::F32 {
-        return TensorOps::poisoned(
-            Dtype::F16,
-            vec![tokens, hidden],
-            format!(
-                "add_shared_fused: 只接 routed/shared F16 + sgate F32，得到 {:?}/{:?}/{:?}",
-                routed.dtype, shared.dtype, sg_logits.dtype
-            ),
-        );
-    }
-    if routed.shape() != [tokens, hidden] || shared.shape() != [tokens, hidden] {
-        return TensorOps::poisoned(
-            Dtype::F16,
-            vec![tokens, hidden],
-            format!(
-                "add_shared_fused: routed {:?} / shared {:?} ≠ [{tokens}, {hidden}]",
-                routed.shape(),
-                shared.shape()
-            ),
-        );
-    }
-    let sg = sg_logits.reshape(vec![tokens]);
-    TensorOps::call(SemanticKernel::MoeAddSharedF16)
-        .arg(routed)
-        .arg(shared)
-        .arg(&sg)
-        .arg_i32(tokens as i32)
-        .arg_i32(hidden as i32)
-        .aux(&[tokens, hidden])
-        .with_shape(Dtype::F16, vec![tokens, hidden])
-}
-
 fn add_shared(
     routed: &TensorOps,
     shared: &TensorOps,
@@ -546,11 +502,7 @@ impl Module for SparseMoe {
         // **x16/x32 复用**（2026-12-09）：上方路由已一次算好，这里不再重化。
         let shared = self.shared.forward(&x2, ctx);
         let sg_logits = x32.matmul_nt(&self.shared_gate.decl()); // [T,1] F32
-        let y16 = if t <= 16 {
-            add_shared_fused(&routed, &shared, &sg_logits, t, self.spec.hidden)
-        } else {
-            add_shared(&routed, &shared, &sg_logits, t, self.spec.hidden)
-        };
+        let y16 = add_shared(&routed, &shared, &sg_logits, t, self.spec.hidden);
         let y = if xs.dtype == Dtype::BF16 {
             crate::layers::cast_16(&y16, Dtype::BF16)
         } else {
@@ -1201,50 +1153,6 @@ mod tests {
                 "[{i}] {x} != 0.5（双重 sigmoid 会得到 ~0.31）"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn gpu_add_shared_fused_matches_old() {
-        use crate::testkit::{f32b, gpu_client, gpu_enabled, harvest_f16, skip_note};
-        if !gpu_enabled() {
-            skip_note();
-            return;
-        }
-        let (t, h) = (5usize, 32usize);
-        let routed_v: Vec<f32> = (0..t * h)
-            .map(|i| half::f16::from_f32(((i as f32 * 0.017).sin() * 0.7) - 0.1).to_f32())
-            .collect();
-        let shared_v: Vec<f32> = (0..t * h)
-            .map(|i| half::f16::from_f32(((i as f32 * 0.031).cos() * 0.9) + 0.2).to_f32())
-            .collect();
-        let routed_b: Vec<u8> = routed_v
-            .iter()
-            .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
-            .collect();
-        let shared_b: Vec<u8> = shared_v
-            .iter()
-            .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
-            .collect();
-        let sg_v: Vec<f32> = (0..t).map(|i| (i as f32 - 1.5) * 1.7).collect();
-        let routed = TensorOps::from_host(Dtype::F16, vec![t, h], &routed_b);
-        let shared = TensorOps::from_host(Dtype::F16, vec![t, h], &shared_b);
-        let sg = TensorOps::from_host(Dtype::F32, vec![t, 1], &f32b(&sg_v));
-        let mut gpu = gpu_client().await;
-        let old = harvest_f16(&mut gpu, &add_shared(&routed, &shared, &sg, t, h)).await;
-        let new = harvest_f16(&mut gpu, &add_shared_fused(&routed, &shared, &sg, t, h)).await;
-        gpu.close().await.expect("gpu close");
-        let mut bad = 0usize;
-        let mut worst = 0f32;
-        for (a, b) in old.iter().zip(&new) {
-            let ha = half::f16::from_f32(*a).to_bits();
-            let hb = half::f16::from_f32(*b).to_bits();
-            if ha != hb {
-                bad += 1;
-                worst = worst.max((a - b).abs());
-            }
-        }
-        eprintln!("[add-shared] 不同 {bad}/{} 元素, max|Δ|={worst:.3e}", old.len());
-        assert_eq!(bad, 0, "fused add_shared 必须与旧链逐位一致");
     }
 
     /// 融合收尾 `add_shared` 与旧四节点链**逐位一致**（t>16 路径）

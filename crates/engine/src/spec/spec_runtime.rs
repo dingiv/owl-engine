@@ -1116,7 +1116,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             // 每行一条 MTP 页链、长 ctx 下远比 chunked prefill 的
             // per-query 全历史扫描便宜。只影响草稿 env,主 verify 仍按
             // 自己的 dispatch.verify_v2/FI 档。
-            env.attn.verify_arm = owl_shared::config::VerifyArm::V2;
+            env.attn.verify_arm = owl_shared::config::VerifyArm::OwlV2;
             (None, 0, env)
         }
         Some(SpecMode::DFlash2) => {

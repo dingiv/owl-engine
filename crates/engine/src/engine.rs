@@ -3066,10 +3066,10 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
     if cfg.knobs.select_partial {
         if !matches!(
             cfg.knobs.env.attn.decode_arm,
-            owl_shared::config::DecodeArm::V2
+            owl_shared::config::DecodeArm::OwlV2
         ) {
             return Err(owl_iface::contract::ModelError::Msg(
-                "boot: `[kvmem] select_partial = true` 只支持 decode_arm = v2 \
+                "boot: `[kvmem] select_partial = true` 只支持 decode_arm = owlv2 \
                  (FI/XQA 页表读会话链,遇宿主占位符 = CUDA 700)"
                     .into(),
             ));
@@ -3439,7 +3439,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             return Err(owl_iface::contract::ModelError::Msg(format!(
                 "[kernel] 请求的注意力臂无法成立:{} —— 若不拒,运行期会**静默回落 v2** \
                  而 boot 摘要仍打印请求值(= A/B 假绿)。处置:把 \
-                 `[kernel] decode_arm/verify_arm` 改成 \"v2\",或把池/几何改成该臂\
+                 `[kernel] decode_arm/verify_arm` 改成 \"owlv2\",或把池/几何改成该臂\
                  支持的样子(XQA = fp8 池 + hd256 + page32 + GQA 组 6;FI = fp8 池 + \
                  `fi_plan = \"baked\"` + 图档)。",
                 miss.join(" / ")

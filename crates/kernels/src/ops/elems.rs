@@ -1675,28 +1675,7 @@ impl KernelSpec for MoeCombineF16 {
 
 pub static MOE_COMBINE_F16: KernelMeta = meta_of::<MoeCombineF16>();
 
-/// `owl_moe_add_shared_f16` —— MoE shared-expert epilogue 单发：
-/// `y = routed + half(half(shared * sigmoid(half(sgate))))`。
-pub struct MoeAddSharedF16;
 
-#[kernel_tags("dom.elem", "role.elem", "phase.decode", "phase.verify")]
-impl KernelSpec for MoeAddSharedF16 {
-    const ENTRY: &'static str = "owl_moe_add_shared_f16";
-    const SRC: &'static str = "cu/elems/moe_add_shared_f16.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("routed", Dtype::F16, 2),
-        Param::t_in("shared", Dtype::F16, 2),
-        Param::t_in("sgate", Dtype::F32, 1),
-        Param::t_out("y", Dtype::F16, 2),
-        Param::i32("t"),
-        Param::i32("h"),
-    ];
-    const LAWS: &'static [Law] = &[Law::OutputFinite];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-
-pub static MOE_ADD_SHARED_F16: KernelMeta = meta_of::<MoeAddSharedF16>();
 
 // ============================================================================
 // Paged Experts（2026-12-05；host store → K 槽 → 设备端 LRU/波次）

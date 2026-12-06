@@ -276,7 +276,7 @@ coverage_analyze_every = 0
 # ---------------------------------------------------------------------------
 [kernel]
 qkv_fuse = true
-verify_arm = "v2"
+verify_arm = "owlv2"
 decode_arm = "fi"
 # baked | host-sync
 fi_plan = "baked"

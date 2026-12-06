@@ -457,7 +457,6 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
-        "elems.moe_add_shared_f16" => elems::moe_add_shared_f16(ax(0), ax(1)),
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0)),
@@ -4333,15 +4332,6 @@ pub mod elems {
         })
     }
 
-    /// MoE shared-expert epilogue：`aux = [tokens, hidden]`。
-    pub fn moe_add_shared_f16(tokens: usize, hidden: usize) -> KernelPick {
-        assert!(tokens >= 1 && hidden >= 1, "MoeAddShared 几何必须 > 0");
-        KernelPick::of::<crate::ops::elems::MoeAddSharedF16>(Shape {
-            grid: ((tokens * hidden).div_ceil(256 * 8) as u32, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
     // ---- Paged Experts（2026-12-05）----
     /// `owl_moe_paged_plan_f32`：单 block（1024 线程；thread 0 串行落户）。
