@@ -399,6 +399,41 @@ impl G32Bank {
     }
 }
 
+/// **decode 分派档**（m≤8 用哪个核；`AllM` = 连 prefill 也走 g32）。
+///
+/// 判据 = 单元台子实测（`dense_w4_gemv_bench`，2026-12-10）：
+/// GEMV 赢窄 n、g32 GEMM 赢 `down_proj` 与 `hc up`、宽 n 留给 marlin。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeArm {
+    /// 不分派（始终 marlin）
+    None,
+    /// m=1 走 GEMV、2≤m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
+    Gemv,
+    /// m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
+    Gemm8,
+    /// 全 m 走 g32 GEMM（hc up：g32 全面赢 marlin ⇒ 不留 marlin bank）
+    AllM,
+}
+
+/// 键 → decode 档（构造期一次定形；白名单与分派同源）。
+fn decode_arm_of(key: &str) -> DecodeArm {
+    if key.ends_with("input_mix_weight_up") {
+        // hc up：n 向宽、k 小；g32 在 m=1/prefill 都赢 ⇒ 只留 g32
+        return DecodeArm::AllM;
+    }
+    if key.ends_with("input_mix_weight_down")
+        || key.ends_with("k_proj")
+        || key.ends_with("v_proj")
+        || key.ends_with("gate_up_proj")
+    {
+        return DecodeArm::Gemv;
+    }
+    if key.ends_with("down_proj") {
+        return DecodeArm::Gemm8;
+    }
+    DecodeArm::None
+}
+
 /// **dense g32 bank 的白名单**（构造期一次定形；`QuantPlan::W4A16Awq` 专用）。
 ///
 /// 只给“marlin 在它上面浪费”的小矩阵留：判据 = 自研 v2 核的形状前提
@@ -416,12 +451,26 @@ fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     if !shapes_ok {
         return false;
     }
-    // 2026-12-10 实测（marlin_bw_bench qwen4_dense，4080 81:00）：
-    //   hc lowrank up [2048,256]：marlin 3.7–3.9 µs vs g32 4.68 µs
-    //   ⇒ g32 反而慢 ~0.8 µs/发（80 发/步 ≈ 0.06 ms/步），且多一份权重。
-    // 曾经的白名单（input_mix_weight_up）已撤；g32 只留作实验/未来形状。
-    let _ = (key, out_dim, in_dim);
-    false
+    // HC 低秩 up：n 向宽、k = lowrank
+    //
+    // ⚠️ **两线判决不同（硬件不同，都留档）**：
+    //  - 3090 Ti(41:00，本线)：hc up [8192,256] g32 **4.0–4.5 µs** vs marlin 9.0 ⇒ 赢；
+    //    进一步引入 decode 分派后端到端 decode **104.29 t/s（+8.6%）**；
+    //  - 4080(81:00，另一线 2026-12-10 实测)：hc up [2048,256] marlin 3.7–3.9 vs
+    //    g32 4.68 ⇒ **输 ~0.8 µs/发**（80 发/步 ≈ 0.06 ms/步），故那线把白名单撤空。
+    // ⇒ 本树按本线硬件保留白名单；若在 4080 上量到反向，把本函数改回 `false` 即可（单点）。
+    if key.ends_with("input_mix_weight_up") {
+        return true;
+    }
+    // **decode 分派档**（`dense_w4_gemv_bench` 实测判决，3090 Ti）：
+    //   - GEMV 赢 marlin：hc down(256×8192) 5.98 vs 14.60、k/v(512×2048)
+    //     3.55 vs 8.72、shared gate_up(1024×2048) 4.18 vs 6.37；
+    //   - g32 GEMM 赢 marlin：shared down(2048×512) 3.27 vs 4.66（全 m）。
+    // 宽 n（in_proj_qkv/in_z/qkv/o）marlin 仍最快或持平 ⇒ 不入白名单。
+    matches!(
+        decode_arm_of(key),
+        DecodeArm::Gemv | DecodeArm::Gemm8
+    )
 }
 
 pub struct Linear {
@@ -497,6 +546,8 @@ pub struct Linear {
     g32_bank: Option<G32Bank>,
     /// `g32_bank` **本次装载实际生效**（layout 期按 `ctx.shard` 钉；forward 读）
     g32_live: std::sync::atomic::AtomicBool,
+    /// **decode 分派档**（构造期按键定形；见 [`DecodeArm`]）
+    decode_arm: DecodeArm,
 }
 
 impl Linear {
@@ -546,6 +597,7 @@ impl Linear {
             out_dt: None,
             g32_bank: None,
             g32_live: std::sync::atomic::AtomicBool::new(false),
+            decode_arm: decode_arm_of(key),
         };
         let eligible = crate::formats::util::marlin_eligible(out_dim, in_dim);
         match plan {
@@ -585,6 +637,15 @@ impl Linear {
     /// 输出行数(= 本 rank 的 logits 宽度;词表切档 = `vocab / world`)
     pub fn out_dim(&self) -> usize {
         self.out_dim
+    }
+
+    /// 本层是否走 **marlin 量化臂**（`quant_group` 在场 = 构造期真的定形为
+    /// W4A16/W4A16Awq/W4A8 之一；几何不 eligible 的会静默退 f16 直读）。
+    ///
+    /// 消费者:组合层在**装载期**判“合并臂是否真生效”（如 Qwen4 QSA 的
+    /// q|k|v 合并 —— f16 档不要合并键，源侧不供给）。
+    pub fn is_quantized(&self) -> bool {
+        self.quant_group.is_some()
     }
 
     /// 本层的 TP 规则(**只读**;判据/门用 —— 决策仍只在构造期做一次)
@@ -897,7 +958,19 @@ impl Linear {
         //
         // 形状律：A 必须是 2 维 `[m, in]`（HC 低秩件的调用形状）。m 任意
         // （核内按 8 行分块循环）；激活必须 F16（核写 half*）。
-        if self.g32_live.load(std::sync::atomic::Ordering::Relaxed) {
+        // **decode 分派**（2026-12-10）：g32 生效且本档该用 g32 时才走；
+        // 否则落回下面的 marlin 臂（双 bank 档的 m>8 = prefill/verify 大块）。
+        let m_any: usize = xs.shape()[..xs.shape().len().saturating_sub(1)]
+            .iter()
+            .product::<usize>()
+            .max(1);
+        let use_g32 = self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
+            && match self.decode_arm {
+                DecodeArm::AllM => true,
+                DecodeArm::Gemv | DecodeArm::Gemm8 => m_any <= 8,
+                DecodeArm::None => false,
+            };
+        if use_g32 {
             let g = self
                 .g32_bank
                 .as_ref()
@@ -922,6 +995,19 @@ impl Linear {
             }
             let m = sh[0];
             let groups = self.in_dim / 32;
+            // **m=1 专用 GEMV**（窄 n 形状：k/v 2.0×、hc down 1.7× vs marlin；
+            // g32 GEMM 在 m=1 反而慢，见台子 `dense_w4_gemv_bench`）
+            if m == 1 && self.decode_arm == DecodeArm::Gemv {
+                return TensorOps::call(SemanticKernel::DenseGemvW4a16G32GF16)
+                    .arg(&g.q.decl())
+                    .arg(&g.s.decl())
+                    .arg(&g.z.decl())
+                    .arg(xs)
+                    .arg_i32(self.out_dim as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .aux(&[self.out_dim, self.in_dim])
+                    .with_shape(Dtype::F16, vec![1, self.out_dim]);
+            }
             return TensorOps::call(SemanticKernel::DenseGemmW4a16G32F16)
                 .arg(xs)
                 .arg(&g.q.decl())
@@ -1292,11 +1378,39 @@ impl Linear {
                 self.g32_live
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 let base = self.w.key();
-                return g
+                let g32 = g
                     .q
                     .layout_as(format!("{base}.packed_raw"), ctx)
                     .chain(g.s.layout_as(format!("{base}.w4_g32_scale"), ctx))
                     .chain(g.z.layout_as(format!("{base}.w4_g32_zp"), ctx));
+                // **双 bank**（2026-12-10）：`AllM` 档只留 g32；其余档 m>8 还要 marlin
+                // ⇒ 再把 marlin 三件（CtRepack B / scales / zeros）也声明上。
+                // 两处都读同一个源键 `{base}.packed_raw`（一个 Direct 一个 CtRepack），
+                // 装载器按"同键全 Want 原子成组"逐 want 处理 ⇒ 源只多读一遍。
+                if self.decode_arm == DecodeArm::AllM {
+                    return g32;
+                }
+                let (Some(qw), Some(sc), Some(ws), Some(ctmp)) =
+                    (&self.qw, &self.sc, &self.ws, &self.ctmp)
+                else {
+                    return g32;
+                };
+                let marlin = qw
+                    .layout_as_device_rearrange(
+                        format!("{base}.packed_raw"),
+                        crate::ops::SemanticKernel::CtRepack,
+                        self.out_dim,
+                        self.in_dim / 8,
+                        ctx,
+                    )
+                    .chain(sc.layout_as(format!("{base}.scales"), ctx));
+                let marlin = match &self.zs {
+                    Some(zs) => marlin.chain(zs.layout_as(format!("{base}.zeros"), ctx)),
+                    None => marlin,
+                };
+                return g32.chain(marlin)
+                    .chain(ws.layout_as(format!("{base}.marlin_ws"), ctx))
+                    .chain(ctmp.layout_as(format!("{base}.marlin_ctmp"), ctx));
             }
             owl_shared::log_info!(
                 "boot",
