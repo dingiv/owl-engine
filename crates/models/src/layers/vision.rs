@@ -2101,7 +2101,15 @@ mod tests {
         }
 
         let grids: [GridThw; 3] = [(1, 44, 80), (1, 8, 8), (1, 32, 32)];
+        // 剖析时只跑一个网格（nsys/ncu 抓单轨迹用）：`OWL_VIS_PERF_GRID=44x80`。
+        // 缺省 = 三个网格全跑（与原行为一致）。
+        let only_grid = std::env::var("OWL_VIS_PERF_GRID").ok();
         for grid in grids {
+            if let Some(want) = only_grid.as_deref() {
+                if want != format!("{}x{}", grid.1, grid.2) {
+                    continue;
+                }
+            }
             let tables = VisionTables::build(&[grid], vlm.cfg().vision).expect("tables");
             let px: Vec<f32> = (0..tables.rows * vlm.cfg().vision.patch_flat())
                 .map(|i| ((i as f32) * 0.017).sin() * 0.5)
