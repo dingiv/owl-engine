@@ -453,6 +453,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
             elems::router_matmul_nt_f32(ax(0), ax(1), ax(2))
         }
         "elems.moe_router_f32" => elems::moe_router_f32(ax(0), ax(1), ax(2)),
+        // aux = [m, k, e]；只接 m ≤ 8（decode/verify）
+        "elems.router_sg_logits_f32" => elems::router_sg_logits_f32(ax(0), ax(1), ax(2)),
         "elems.moe_offsets_f32" => elems::moe_offsets_f32(ax(0)),
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
@@ -4601,6 +4603,21 @@ pub mod elems {
         KernelPick::of::<crate::ops::elems::MoeRouterF32>(Shape {
             grid: (tokens as u32, 1, 1),
             block: (MOE_ROUTER_BLOCK, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_router_sg_f32`：`aux = [m, k, e]`；**只接 m ≤ 8**
+    /// （decode/verify 档；prefill 才走 tiled router + 单独 sg 两发）。
+    /// 8 warp/块，`blockIdx.y` = token ⇒ grid = (ceil((e+1)/8), m)。
+    pub fn router_sg_logits_f32(m: usize, k: usize, e: usize) -> KernelPick {
+        assert!(
+            (1..=8).contains(&m) && k >= 1 && e >= 1,
+            "router+sg 合流核要求 m ∈ [1, 8]、k >= 1、e >= 1（得 m={m}, k={k}, e={e}）"
+        );
+        KernelPick::of::<crate::ops::elems::RouterSgLogitsF32>(Shape {
+            grid: ((e + 1).div_ceil(8) as u32, m as u32, 1),
+            block: (256, 1, 1),
             smem: 0,
         })
     }

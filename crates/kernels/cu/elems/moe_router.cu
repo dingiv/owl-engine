@@ -82,10 +82,14 @@ __device__ __forceinline__ unsigned long long owl_router_block_max(
     return best;
 }
 
+// ## `lstride`（2026-12-10）
+//   行跨步 = logits 的**行距**（≥ e）。router + shared-gate 合流后 logits 是
+//   `[T, E+1]`（末列是 sg logit），本核只读前 E 列 ⇒ 行距 E+1 ≠ E。
+//   旧契约（行距 = e）等价于 `lstride = e`，历史调用全传 e。
 extern "C" __global__ void owl_moe_router_f32(
-    const float* __restrict__ logits,  // [T, E]
+    const float* __restrict__ logits,  // [T, lstride]，前 E 列有效
     float* __restrict__ out,           // [T, 2K]
-    const int t, const int e, const int k, const int norm_topk) {
+    const int t, const int e, const int lstride, const int k, const int norm_topk) {
     __shared__ float p[OWL_ROUTER_MAX_E];
     __shared__ unsigned char chosen[OWL_ROUTER_MAX_E];
     __shared__ float red[OWL_ROUTER_BLOCK / 32];
@@ -101,7 +105,7 @@ extern "C" __global__ void owl_moe_router_f32(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarp = (int)(blockDim.x >> 5);
-    const float* lg = logits + (size_t)row * e;
+    const float* lg = logits + (size_t)row * (size_t)lstride;
     // 平面布局：权重区 [T*K)、下标区 [T*K, 2T*K)
     float* ow = out + (size_t)row * k;
     float* oi = out + (size_t)t * k + (size_t)row * k;

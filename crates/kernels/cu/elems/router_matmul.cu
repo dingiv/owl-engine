@@ -30,6 +30,52 @@
 #define OWL_RMM_THREADS 256
 #define OWL_RMM_STRIDE (OWL_RMM_BM + 4)
 
+// ============================================================================
+// **MoE router + shared-gate 合流**（2026-12-10）
+//
+// 动机：decode/verify（m ≤ 8）每层发两次 `owl_matmul_nt_f32`（router [E] +
+// shared gate [1]），40 层 = 80 发/步，两次的数据只有权重行不同 —— 合一发，
+// 输出末列 = shared gate logit。
+//
+// **逐位等价**：本核的每一列都走 `matmul.cu` 的 m≤8 分支**同一份**算术
+// （warp/输出、`lane*4` 起点、float4 四通道累加、shuffle_xor 16..1 树）；
+// 列之间的唯一差别是权重行指针（第 e 列取 `w_sg` 的第 0 行），没有任何
+// 跨列共享算术 ⇒ `out[:, 0..e]` 与 router 单发、`out[:, e]` 与 sg 单发
+// **逐字节相同**。门 = models `router_sg_logits_matches_two_calls`。
+//
+// 契约：`a [m,k] F32` · `w_router [e,k] F32` · `w_sg [1,k] F32` ·
+//       `out [m,e+1] F32` · i32 m/k/e；**m ≤ 8**（driver 选核时断言）。
+// grid = (ceil((e+1)/8), m)，block = 256（8 warp/块，blockIdx.y = token）。
+// ============================================================================
+extern "C" __global__ void owl_moe_router_sg_f32(
+    const float* __restrict__ a,          // [m, k]
+    const float* __restrict__ w_router,   // [e, k]
+    const float* __restrict__ w_sg,       // [1, k]
+    float* __restrict__ out,              // [m, e+1]
+    const int m, const int k, const int e) {
+    // m > 8 走不到本核（driver pick 断言）；这里只守 blockIdx.y 越界。
+    const int tok = (int)blockIdx.y;
+    if (tok >= m) return;
+    const int n = e + 1;
+    const int lane = (int)(threadIdx.x & 31u);
+    const int col = (int)(threadIdx.x >> 5) + (int)blockIdx.x * (int)(blockDim.x >> 5);
+    if (col >= n) return;
+    const float* at = a + (size_t)tok * k;
+    const float* brow = (col < e) ? (w_router + (size_t)col * k) : w_sg;
+    float acc = 0.0f;
+    int p = lane * 4;
+    for (; p + 4 <= k; p += 32 * 4) {
+        const float4 va = *reinterpret_cast<const float4*>(at + p);
+        const float4 vb = *reinterpret_cast<const float4*>(brow + p);
+        acc += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+    }
+    for (; p < k; p += 32) acc += at[p] * brow[p];
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[(size_t)tok * n + col] = acc;
+}
+
 extern "C" __global__ void owl_router_matmul_nt_f32(
     const float* __restrict__ a,   // [m, k]
     const float* __restrict__ b,   // [n, k]

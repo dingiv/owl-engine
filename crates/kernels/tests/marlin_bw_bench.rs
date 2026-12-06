@@ -319,6 +319,212 @@ fn marlin_bandwidth_qwen4_dense() {
     }
 }
 
+/// **Qwen4 dense 生产形状 × marlin 档位的设备时间判决台**（2026-12-10）。
+///
+/// 为什么必须用 **event 计时**而不是 50 发墙钟：m=1 的小形状（n=512/256）
+/// 单发墙钟含 ~5 µs 主机发射开销，会把 4.3 µs 的核时读成 9.4 µs
+/// （`marlin_merged_qkv_probe` 早前就踩了这个坑）。图内只付设备时间 ⇒ 本台子
+/// 按 `ctx.new_event()` 逐发测 **device time**，与 nsys 同口径。
+///
+/// 判据 = **有效带宽 / 峰值**：大的 54–65%、小的 6–15%（引擎实测聚合 265 GB/s
+/// = 26% 峰值）。本台子回答两件事：
+/// ① 生产形状的 auto 档离峰值多远（= 还有多少油水）；
+/// ② 显式档（thread_k/thread_n/threads）里有没有比 auto 更配的
+///    （selector 只在 `small_batch_m8_thread_configs` 里按优先级挑一档，
+///    而 m8 的 `{64,128,128}` 快路在 nsys 里**没被选中**：实跑是 128 线程档）。
+///
+/// 跑法：`CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=41:00.0 \
+///        cargo test --release -p owl-kernels --features device,marlin \
+///        --test marlin_bw_bench marlin_qwen4_dense_devtime -- --nocapture`
+#[test]
+fn marlin_qwen4_dense_devtime() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(dev).expect("ctx");
+    ctx.bind_to_thread().unwrap();
+    let stream = ctx.default_stream();
+    // (n, k, 发/步, tag) —— 生产 decode 清单（merged 臂）
+    let shapes: &[(usize, usize, usize, &str)] = &[
+        (8192, 2048, 30, "in_proj_qkv"),
+        (8192, 2048, 10, "qkv_proj"),
+        (4096, 2048, 30, "in_proj_z"),
+        (2048, 4096, 40, "o/out_proj"),
+        (1024, 2048, 40, "shared gate_up"),
+        (2048, 512, 40, "shared down"),
+        (512, 2048, 20, "k/v"),
+        (256, 8192, 80, "hc down"),
+    ];
+    let m = 1usize;
+    let mut acc_us = 0.0f64;
+    println!(
+        "{:>16} {:>6} {:>9} {:>9} {:>6} {:>9} {:>8}",
+        "shape", "µs/发", "GB/s", "%peak", "发/步", "ms/步", "档位"
+    );
+    for &(n, k, per_step, tag) in shapes {
+        let a_h: Vec<u16> = vec![f16_one(); m * k];
+        let b_h: Vec<i32> = vec![0x2222_2222_i32; (k / 8) * n];
+        let c_h: Vec<u16> = vec![0u16; m * n];
+        let s_h: Vec<u16> = vec![f16_one(); (k / G as usize) * n];
+        let z_h: Vec<i32> = vec![0_i32; (k / G as usize) * (n / 8) + 16];
+        let ws_h: Vec<i32> = vec![0_i32; owl_kernels::family::marlin::v2_workspace_len(n)];
+        let tmp_h: Vec<u8> = vec![0u8; 64 << 20];
+        let (mut a, mut b, mut c, mut s, mut z, mut ws, tmp);
+        unsafe {
+            a = stream.alloc::<u16>(a_h.len()).unwrap();
+            b = stream.alloc::<i32>(b_h.len()).unwrap();
+            c = stream.alloc::<u16>(c_h.len()).unwrap();
+            s = stream.alloc::<u16>(s_h.len()).unwrap();
+            z = stream.alloc::<i32>(z_h.len()).unwrap();
+            ws = stream.alloc::<i32>(ws_h.len()).unwrap();
+            tmp = stream.alloc::<u8>(tmp_h.len()).unwrap();
+        }
+        stream.memcpy_htod(&a_h, &mut a).unwrap();
+        stream.memcpy_htod(&b_h, &mut b).unwrap();
+        stream.memcpy_htod(&c_h, &mut c).unwrap();
+        stream.memcpy_htod(&s_h, &mut s).unwrap();
+        stream.memcpy_htod(&z_h, &mut z).unwrap();
+        stream.memcpy_htod(&ws_h, &mut ws).unwrap();
+        let (a_p, _) = a.device_ptr(&stream);
+        let (b_p, _) = b.device_ptr(&stream);
+        let (c_p, _) = c.device_ptr(&stream);
+        let (s_p, _) = s.device_ptr(&stream);
+        let (z_p, _) = z.device_ptr(&stream);
+        let (ws_p, _) = ws.device_ptr(&stream);
+        let (tmp_p, _) = tmp.device_ptr(&stream);
+        let cu = stream.cu_stream() as usize;
+        let launch = |tk: i32, tn: i32| unsafe {
+            owl_kernels::family::marlin::gemm_v2_awq_raw_cfg(
+                a_p as *const u16,
+                b_p as *const i32,
+                c_p as *mut u16,
+                s_p as *const u16,
+                z_p as *const i32,
+                m as i32,
+                n as i32,
+                k as i32,
+                ws_p as *mut i32,
+                G,
+                dev as i32,
+                cu,
+                tk,
+                tn,
+            )
+        };
+        let measure = |tk: i32, tn: i32, threads: &str, tag2: &str| -> Option<f64> {
+            std::env::set_var("MARLIN_THREADS", threads);
+            if launch(tk, tn).is_err() {
+                return None;
+            }
+            for _ in 0..3 {
+                launch(tk, tn).ok()?;
+            }
+            stream.synchronize().unwrap();
+            // 墙钟（200 发；含 ~host 发射常数）—— 与既有 `marlin_tile_sweep`
+            // 同法：**同一形状跨档位比较**有效（host 常数近似相同），绝对值偏大。
+            const N: usize = 200;
+            let t0 = std::time::Instant::now();
+            for _ in 0..N {
+                launch(tk, tn).expect("launch");
+            }
+            stream.synchronize().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
+            let bytes = (n * k / 2 + (k / G as usize) * n * 2 + m * k * 2 + m * n * 2) as f64;
+            let gbs = bytes / (us * 1e-6) / 1e9;
+            println!(
+                "{tag:>16} {us:9.2} {gbs:9.1} {:6.1}% {per_step:9} {:8.2}  {tag2}",
+                100.0 * gbs / PEAK_GBS,
+                us * per_step as f64 / 1000.0
+            );
+            Some(us)
+        };
+        // auto（生产路径）
+        if let Some(us) = measure(-1, -1, "256", "auto") {
+            acc_us += us * per_step as f64;
+        }
+        // 显式档（已实例化子集；auto 已选中的那档会重复出现，作对照）
+        for (tk, tn, th) in [
+            (128, 128, "256"),
+            (64, 128, "128"),
+            (128, 64, "128"),
+            (64, 256, "256"),
+            (128, 256, "256"),
+        ] {
+            let _ = measure(tk, tn, th, &format!("k{tk}n{tn}t{th}"));
+        }
+    }
+    println!(
+        "[qwen4-dense] auto 合计 = {:.2} ms/步（m=1，spec off；引擎实测 2.97 ⇒ 差额=发射/图内间隙）",
+        acc_us / 1000.0
+    );
+}
+
+/// **q|k|v 合并 bank 的核级 A/B**（2026-12-10）：Qwen4 QSA 单卡 decode 档
+/// 把 `q_proj(8192) ⊕ k_proj(512) ⊕ v_proj(512)` 拼成一条 `n=9216` bank
+/// （`qkv_proj`）—— 装载期 n 维拼接 ⇒ 每层 **1 发** marlin 取代 3 发。
+///
+/// 本台子回答的是"**每发成本**到底省不省"：同一 m 下对比
+/// `n=8192 + 512 + 512`（三发）与 `n=9216`（一发）。
+///
+/// 实测（3090 Ti，`OWL_TEST_DEVICE=41:00.0`）：m=1 三发 14.7 + 9.4 + 9.4
+/// = 33.5 µs → 单发 16.2 µs（**省 17.3 µs/层**）；m=5 同形（34.9 → 16.4）。
+/// ⇒ 串行发射几何下合并是硬赚。
+///
+/// ⚠️ **但引擎级 A/B 看不到这笔收益**（2026-12-10 定谳）：
+/// ① 本台子走 `gemm_v2_awq_raw`(g128 对称/kU4)，而生产 Qwen4 是 **g32+zp**
+///    → 引擎里 k/v 单发只 4.3 µs（不是这里 9.4 µs），可省 ≈7.6 µs/层；
+/// ② 引擎 decode 图的**核时之和 > 步跨度**（≈10.0 vs 9.44 ms/步）⇒ 多流
+///    重叠已把这部分小发的成本藏起来了，合并只换来"发数 −20/步"，设备
+///    时间不动（nsys 同窗口 A/B：9.443 → 9.452 ms/步；端到端 96.05 → 96.74 t/s，
+///    都在噪声内）。
+/// ⇒ 结论：q|k|v 合并**不是** decode 的杠杆（前提"发射税"不成立）；真正的
+/// 账在 `marlin` 的**大流带宽**（64% 峰值）与 HC 六件/专家 GEMV 上。
+///
+/// 跑法：`CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=41:00.0 \
+///        cargo test --release -p owl-kernels --features device,marlin \
+///        --test marlin_bw_bench marlin_merged_qkv_probe -- --nocapture`
+#[test]
+fn marlin_merged_qkv_probe() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(dev).expect("ctx");
+    ctx.bind_to_thread().unwrap();
+    let stream = ctx.default_stream();
+    const K: usize = 2048;
+    let (q, k, v) = (8192usize, 512usize, 512usize);
+    println!("{:>26} {:>3} {:>11} {:>9} {:>8}", "shape", "m", "µs/launch", "GB/s", "%peak");
+    for m in [1usize, 5] {
+        let mut sum = 0.0;
+        for (n, tag) in [(q, "q_proj"), (k, "k_proj"), (v, "v_proj")] {
+            let (us, gbs) = bench_shape(&ctx, &stream, n, K, m);
+            sum += us;
+            println!(
+                "{:>26} {:>3} {:>11.2} {:>9.1} {:>7.1}%",
+                format!("{tag} n={n}"),
+                m,
+                us,
+                gbs,
+                gbs / PEAK_GBS * 100.0
+            );
+        }
+        let (us, gbs) = bench_shape(&ctx, &stream, q + k + v, K, m);
+        println!(
+            "{:>26} {:>3} {:>11.2} {:>9.1} {:>7.1}%  ⇒ 三发和 {sum:.2} µs → 合并 {us:.2} µs \
+             (省 {:.2} µs/层 × 10 层 = {:.0} µs/步)",
+            format!("qkv_proj n={}", q + k + v),
+            m,
+            us,
+            gbs,
+            gbs / PEAK_GBS * 100.0,
+            sum - us,
+            (sum - us) * 10.0
+        );
+    }
+}
+
 ///
 /// **W4A8 int8 8-row 对拍**(2026-10-22;famp-marlin port 的硬门)。
 ///

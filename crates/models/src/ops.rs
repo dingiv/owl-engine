@@ -190,6 +190,8 @@ pub enum SemanticKernel {
     MoeWaveSplit,
     /// **MoE router logits**（tiled F32 NT GEMM；MoE 专用快核）
     RouterMatmulNtF32,
+    /// **MoE router + shared-gate 合流**（m ≤ 8：一发 `[T,E+1]`，末列 = sg logit）
+    RouterSgLogitsF32,
     /// **MoE router**:softmax → stable top-k → renormalize(单输出 `[T,2K]`)
     MoeRouterF32,
     /// MoE dispatch:每 expert 槽数 + 前缀和(`off[E+1]`)
@@ -615,6 +617,7 @@ impl SemanticKernel {
             SemanticKernel::MoeExpertGemmW4a16MapF16 => "moe.w4a16_map",
             SemanticKernel::MoeWaveSplit => "moe.wave_split",
             SemanticKernel::RouterMatmulNtF32 => "elems.router_matmul_nt_f32",
+            SemanticKernel::RouterSgLogitsF32 => "elems.router_sg_logits_f32",
             SemanticKernel::MoeRouterF32 => "elems.moe_router_f32",
             SemanticKernel::MoeOffsetsF32 => "elems.moe_offsets_f32",
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
