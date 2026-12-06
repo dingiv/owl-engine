@@ -421,12 +421,23 @@ fn decode_arm_of(key: &str) -> DecodeArm {
         // hc up：n 向宽、k 小；g32 在 m=1/prefill 都赢 ⇒ 只留 g32
         return DecodeArm::AllM;
     }
+    // ⚠️ **FIXME（2026-12-10，bitexact 基准）**：`Gemv` 档在本基准上**数值坏**
+    // —— LAW 探针（`OWL_LAW_KERNELS=owl_gemv_w4a16_g32_g_f16`）抓到
+    // `input_mix_weight_down`（256×8192）输出 51/256 非有限、有限值达 ±5.7e4
+    // （f16 溢出量级；输入 x / scale 均有限，zp/w 字节块尺寸与口径都与 g32 GEMM 一致），
+    // 而**同一份核**在旧线（`backup/qwen4-35b-a3b-pre-bitexact`）上正确、
+    // 合成 bank 的 parity 门两棵树都过 ⇒ 差异在"真实 bank 的解释面"，
+    // 尚未定位（下一步：把两棵树里 hc down 的 bank 首行字节 dump 出来对比）。
+    // 兜底：先回落 marlin（本基准实测正确）；定位后把下面这段恢复成 Gemv 即可。
+    //   if key.ends_with("input_mix_weight_down")
+    //       || key.ends_with("k_proj") || key.ends_with("v_proj")
+    //       || key.ends_with("gate_up_proj") { return DecodeArm::Gemv; }
     if key.ends_with("input_mix_weight_down")
         || key.ends_with("k_proj")
         || key.ends_with("v_proj")
         || key.ends_with("gate_up_proj")
     {
-        return DecodeArm::Gemv;
+        return DecodeArm::None;
     }
     if key.ends_with("down_proj") {
         return DecodeArm::Gemm8;

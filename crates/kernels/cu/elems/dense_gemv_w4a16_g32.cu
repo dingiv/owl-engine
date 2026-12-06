@@ -349,20 +349,27 @@ owl_gemv_w4a16_g32_g_f16(
         const float sc = __half2float(__ushort_as_half(srow[g]));
         const int zp = (int)((zrow[g] >> zsh) & 0xFu);
         const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (base >> 1));
-        // x: 32 个 half 连成 64 B（= 2 个 uint4，合并读）
+        // x: 32 个 half 连成 64 B（= 2 个 uint4，合并读）。
+        // ⚠️ 不要把 uint4 局部变量 reinterpret 成 __half*（2026-12-10 定谳：
+        // 某些构建 flag 下 ptxas 会把该别名读优化掉 ⇒ 输出 NaN/垃圾）。
         const uint4 x0 = *reinterpret_cast<const uint4*>(xrow + base);
         const uint4 x1 = *reinterpret_cast<const uint4*>(xrow + base + 16);
-        const __half* xh = reinterpret_cast<const __half*>(&x0);
-        const __half* xh2 = reinterpret_cast<const __half*>(&x1);
         __half wf[OWL_W4G_KSTEP];
         owl_w4g_expand16(wv, sc, zp, wf);
+        const unsigned xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            acc = __fmaf_rn(__half2float(wf[i]), __half2float(xh[i]), acc);
+            const unsigned w2 = xw[i >> 1];
+            const __half xh = (i & 1) ? __ushort_as_half((unsigned short)(w2 >> 16))
+                                      : __ushort_as_half((unsigned short)(w2 & 0xFFFFu));
+            acc = __fmaf_rn(__half2float(wf[i]), __half2float(xh), acc);
         }
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            acc = __fmaf_rn(__half2float(wf[16 + i]), __half2float(xh2[i]), acc);
+            const unsigned w2 = xw[4 + (i >> 1)];
+            const __half xh = (i & 1) ? __ushort_as_half((unsigned short)(w2 >> 16))
+                                      : __ushort_as_half((unsigned short)(w2 & 0xFFFFu));
+            acc = __fmaf_rn(__half2float(wf[16 + i]), __half2float(xh), acc);
         }
     }
 #pragma unroll
