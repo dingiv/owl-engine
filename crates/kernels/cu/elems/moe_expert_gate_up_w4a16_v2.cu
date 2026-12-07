@@ -283,7 +283,7 @@ __device__ __forceinline__ void gu2_body(
                 // A：8 行别名 ⇒ 高 8 行与低 8 行同一批值（结果丢弃）
 #if OWL_GU2_A_GLOBAL
                 const int kg = k0 + kk + 2 * t4;
-                const int arow = (gsrc && (m + g) < n) ? (int)src_row[m + g] : (m + g);
+                const int arow = (GSRC && (m + g) < n) ? (int)src_row[m + g] : (m + g);
                 const bool okg = (m + g) < n && (kg + 9) < cols;
                 const int grow = (src_row && (m + g) < n) ? (int)src_row[m + g] : (m + g);
                 const uint32_t* ax = okg ? reinterpret_cast<const uint32_t*>(

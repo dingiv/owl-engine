@@ -146,8 +146,10 @@ fn hc_up_mix_gate_and_bench() {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
+        // driver 几何：t<=16 时 col=256（B 6c 的一列一线程路径），不是 512。
+        let mix_col = if t <= 16 { 256usize } else { 512usize };
         let cfg_mix = LaunchConfig {
-            grid_dim: (t as u32, (H as f32 / 512.0).ceil() as u32, 1),
+            grid_dim: (t as u32, H.div_ceil(mix_col) as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };

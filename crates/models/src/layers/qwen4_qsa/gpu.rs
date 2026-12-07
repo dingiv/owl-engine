@@ -1619,7 +1619,7 @@ pub fn sparse_attention_paged_auto(
                 // 默认走 **s8 档**（K 不反量化 ⇒ staging 省 4×，台子 1.70× vs 标量；
                 // Q 量化 int8 的数值改动由 probe + 金标把守）。f16-mma 档
                 // （`QsaPrefillAttnInt8Mma`）留在注册表里作 A/B 备选。
-                TensorOps::call(SemanticKernel::QsaPrefillAttnInt8MmaS8)
+                TensorOps::call(SemanticKernel::QsaPrefillAttnStrataI8V3)
                     .arg(q)
                     .arg(k)
                     .arg(&planes.k_scale)

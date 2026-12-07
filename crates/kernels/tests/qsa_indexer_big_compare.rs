@@ -216,7 +216,7 @@ fn qsa_indexer_big_matches_small_2048() {
     let mut scores = unsafe { stream.alloc::<f32>(T * GMAX) }.unwrap();
     let mut sel = unsafe { stream.alloc::<i32>(T * GB) }.unwrap();
     let mut ctr = unsafe { stream.alloc::<u32>(T) }.unwrap();
-    let smem_s = (4 * (2 * GMAX + D + GB)) as u32;
+    let smem_s = (4 * (2 * GMAX + D + GB + HQ * D)) as u32;
     let smem_b = ((2 * 4096 + 2048) * 4 + 16) as u32;
 
     for _ in 0..5 {

@@ -13,12 +13,12 @@
 //! - grouped 核只有 **F16** 执行域，BF16 模型在入口/出口各一次 cast；
 //! - 缺 weight / 越界 / 几何不支持 = 毒化或结构化错误，**不静默走 Dense**。
 
-pub mod expert_gemm;
-/// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）
-pub mod paged_cpu;
 /// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
 pub mod cpu_pool;
+pub mod expert_gemm;
 pub mod paged;
+/// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）
+pub mod paged_cpu;
 
 use crate::contract::Dtype;
 use crate::layers::mlp::Mlp;
@@ -547,6 +547,30 @@ impl Module for SparseMoe {
         // 与旧 sg 单发**逐字节相同**（核内同一份 m≤8 归约）。
         // prefill（T > 8）保旧两发（tiled 核 + 标量核，节点不是瓶颈）。
         let e = self.spec.num_experts;
+        // **shared expert 第二 stream**（2026-12-11；Strata f_moe 同形）：
+        // Fused + decode/verify（T ≤ 8）时，shared gate_up + plain down 在 AUX
+        // 上与 router/routed MoE 并行。fork 锚在 `x16`（cast 之后、router 之前）
+        // ⇒ shared 分支连 router 的 0.3 ms 也能盖住；`x16` 的“切回 COMPUTE”
+        // 只做 host 侧路由切换（不建等待边），router/routed 仍可在 COMPUTE 上
+        // 立刻开跑。真正的 GPU 边只有入口 fork 与出口 join。
+        //
+        // 图捕获纪律（2026-12-11 定谳）：每层都要重新 fork —— `capture_join`
+        // 会把已收口的支流从 `involved` 摘掉；否则第二层 AUX 不依赖新输入。
+        // 口径门：`graph_multistream_repeat_gate`（两段同形，o1=19）。
+        let overlap = self.fusion == MoeFusion::Fused && t <= 8;
+        let mut shared_side: Option<(TensorOps, TensorOps)> = None;
+        let x16 = if overlap {
+            let aux = x2.route_after(&x16, paged::SID_COMPUTE_AUX);
+            let h = self.shared.forward_gate_up(&aux, ctx);
+            let sd = self.shared.forward_down(&h, ctx);
+            if sd.is_poisoned() {
+                return sd.reshape(xsh.to_vec());
+            }
+            shared_side = Some((sd.clone(), h));
+            x16.route_after(&sd, paged::SID_COMPUTE)
+        } else {
+            x16
+        };
         let fused = if t <= 8 {
             let lg = router_sg_logits_f16(&x16, &self.router.decl(), &self.shared_gate.decl());
             if lg.is_poisoned() {
@@ -612,47 +636,57 @@ impl Module for SparseMoe {
         // 所以两档各自写一遍 sg 来源，不做“先算 sg 再分支”的合并。
         // sg 的来源随路由档：合流档 = `[T, E+1]` 的末列（stride=E+1, col=E），
         // 旧档 = 单独一发 `[T,1]`（stride=1, col=0）。
-        let y16 = match self.fusion {
-            MoeFusion::Fused => {
-                let h = self.shared.forward_gate_up(&x2, ctx);
-                let (sg_logits, sg_stride, sg_col) = match &fused {
-                    Some(lg) => (lg.clone(), e + 1, e),
-                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
-                };
-                match self.shared.forward_down_add_shared(
-                    &h,
-                    &routed,
-                    &sg_logits,
-                    sg_stride,
-                    sg_col,
-                ) {
-                    Some(y) => y,
-                    None => add_shared(
+        let y16 = if let Some((sd, h)) = shared_side {
+            // join 必须**进入 add_shared 的祖先链**（不能把 join 当死端节点）：
+            // `join_after` 的值 = shared_down 别名，且它保证 join 命令先于
+            // add_shared 发射。2026-12-11 的 `!!!!` 就是 join 没进消费链。
+            //
+            // `h` 是 AUX 上的 gate_up 中间块：down 之后没有值消费者，但最后一个
+            // 读它的 down 还在 AUX 上 ⇒ 必须钉到 join，防止 slab 分配器把它复用
+            // 给 join 之前的主链核（跨流 UAF）。
+            let lg = fused.as_ref().expect("overlap 需要 fused logits");
+            let joined = sd.join_after_keep(&routed, &[&h]);
+            add_shared(&routed, &joined, lg, e + 1, e, t, self.spec.hidden)
+        } else {
+            match self.fusion {
+                MoeFusion::Fused => {
+                    let h = self.shared.forward_gate_up(&x2, ctx);
+                    let (sg_logits, sg_stride, sg_col) = match &fused {
+                        Some(lg) => (lg.clone(), e + 1, e),
+                        None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                    };
+                    match self
+                        .shared
+                        .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
+                    {
+                        Some(y) => y,
+                        None => add_shared(
+                            &routed,
+                            &self.shared.forward_down(&h, ctx),
+                            &sg_logits,
+                            sg_stride,
+                            sg_col,
+                            t,
+                            self.spec.hidden,
+                        ),
+                    }
+                }
+                MoeFusion::Off => {
+                    let shared = self.shared.forward(&x2, ctx);
+                    let (sg_logits, sg_stride, sg_col) = match &fused {
+                        Some(lg) => (lg.clone(), e + 1, e),
+                        None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                    };
+                    add_shared(
                         &routed,
-                        &self.shared.forward_down(&h, ctx),
+                        &shared,
                         &sg_logits,
                         sg_stride,
                         sg_col,
                         t,
                         self.spec.hidden,
-                    ),
+                    )
                 }
-            }
-            MoeFusion::Off => {
-                let shared = self.shared.forward(&x2, ctx);
-                let (sg_logits, sg_stride, sg_col) = match &fused {
-                    Some(lg) => (lg.clone(), e + 1, e),
-                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
-                };
-                add_shared(
-                    &routed,
-                    &shared,
-                    &sg_logits,
-                    sg_stride,
-                    sg_col,
-                    t,
-                    self.spec.hidden,
-                )
             }
         };
         let y = if xs.dtype == Dtype::BF16 {
@@ -840,11 +874,7 @@ pub fn router_logits(x32: &TensorOps, router: &TensorOps) -> TensorOps {
 /// m≤8 分支**同一份**归约 ⇒ 前 E 列与 `router_logits`、末列与
 /// `x.matmul_nt(sg)` **逐字节相同**（门：`router_sg_logits_matches_two_calls`）。
 /// 不合用档（T > 8）由调用方保旧两发——本函数响亮拒绝，不做静默回退。
-pub fn router_sg_logits(
-    x32: &TensorOps,
-    router: &TensorOps,
-    shared_gate: &TensorOps,
-) -> TensorOps {
+pub fn router_sg_logits(x32: &TensorOps, router: &TensorOps, shared_gate: &TensorOps) -> TensorOps {
     let xs = x32.shape();
     let ws = router.shape();
     let ss = shared_gate.shape();
@@ -905,7 +935,9 @@ pub fn router_sg_logits_f16(
     let ss = shared_gate.shape();
     let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![1, 1], detail);
     if xs.len() != 2 || ws.len() != 2 || ss.len() != 2 || ss != [1, xs[1]] || ws[1] != xs[1] {
-        return bad(format!("router_sg_logits_f16: 形状不符 x {xs:?} / w {ws:?} / sg {ss:?}"));
+        return bad(format!(
+            "router_sg_logits_f16: 形状不符 x {xs:?} / w {ws:?} / sg {ss:?}"
+        ));
     }
     let (t, k) = (xs[0], xs[1]);
     let e = ws[0];
@@ -974,7 +1006,11 @@ pub fn route_strided_off(
     let bad2 = |detail: String| {
         (
             bad(detail),
-            TensorOps::poisoned(Dtype::F32, vec![experts + 1], String::from("route: off 未产出")),
+            TensorOps::poisoned(
+                Dtype::F32,
+                vec![experts + 1],
+                String::from("route: off 未产出"),
+            ),
         )
     };
     if experts == 0 || top_k == 0 || top_k > experts {
@@ -1478,14 +1514,15 @@ mod tests {
         let router_v: Vec<f32> = (0..e * h)
             .map(|n| ((n as f32 * 0.019).cos() * 0.21) - 0.04)
             .collect();
-        let sg_v: Vec<f32> = (0..h).map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02).collect();
+        let sg_v: Vec<f32> = (0..h)
+            .map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02)
+            .collect();
         let mut gpu = gpu_client().await;
         for t in [1usize, 5, 8] {
             let xb: Vec<u8> = (0..t)
                 .flat_map(|k| {
-                    xv.iter().map(move |v| {
-                        half::f16::from_f32(*v + 0.001 * k as f32).to_le_bytes()
-                    })
+                    xv.iter()
+                        .map(move |v| half::f16::from_f32(*v + 0.001 * k as f32).to_le_bytes())
                 })
                 .flatten()
                 .collect();
@@ -1619,7 +1656,6 @@ mod tests {
         );
     }
 
-
     /// 融合收尾 `add_shared` 与旧四节点链**逐位一致**（t>16 路径）
     #[owl_test(gpu)]
     async fn add_shared_gated_matches_chain() {
@@ -1707,7 +1743,9 @@ mod bench_router_sg {
         let router_v: Vec<f32> = (0..e * h)
             .map(|n| ((n as f32 * 0.019).cos() * 0.21) - 0.04)
             .collect();
-        let sg_v: Vec<f32> = (0..h).map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02).collect();
+        let sg_v: Vec<f32> = (0..h)
+            .map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02)
+            .collect();
         let mut gpu = gpu_client().await;
         for t in [1usize, 5] {
             let xb: Vec<u8> = vec![0u8; t * h * 2];
@@ -1721,24 +1759,41 @@ mod bench_router_sg {
             for _ in 0..40 {
                 let r = router_logits(&x32, &router);
                 let sg = x32.matmul_nt(&sg_w);
-                r_sum = Some(match r_sum { Some(a) => a.add(&r), None => r });
-                s_sum = Some(match s_sum { Some(a) => a.add(&sg), None => sg });
+                r_sum = Some(match r_sum {
+                    Some(a) => a.add(&r),
+                    None => r,
+                });
+                s_sum = Some(match s_sum {
+                    Some(a) => a.add(&sg),
+                    None => sg,
+                });
             }
             // B：40 层合流
             let mut f_sum: Option<TensorOps> = None;
             for _ in 0..40 {
                 let f = router_sg_logits(&x32, &router, &sg_w);
-                f_sum = Some(match f_sum { Some(a) => a.add(&f), None => f });
+                f_sum = Some(match f_sum {
+                    Some(a) => a.add(&f),
+                    None => f,
+                });
             }
             let (r_sum, s_sum, f_sum) = (r_sum.unwrap(), s_sum.unwrap(), f_sum.unwrap());
             // 预热
-            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu).await.expect("eval");
+            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
             let t0 = std::time::Instant::now();
-            let _ = crate::interpreters::eval_ops(r_sum.step(), &mut gpu).await.expect("eval");
-            let _ = crate::interpreters::eval_ops(s_sum.step(), &mut gpu).await.expect("eval");
+            let _ = crate::interpreters::eval_ops(r_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
+            let _ = crate::interpreters::eval_ops(s_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
             let d_two = t0.elapsed();
             let t0 = std::time::Instant::now();
-            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu).await.expect("eval");
+            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
             let d_fused = t0.elapsed();
             eprintln!(
                 "[bench-router-sg] t={t} 40 层 两发={:.3} ms / 合流={:.3} ms ⇒ {:+.1}%",

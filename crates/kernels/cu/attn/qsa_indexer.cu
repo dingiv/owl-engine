@@ -24,12 +24,76 @@
 // [budget 个 group token 槽][compress-1 个 tail 槽]，-1 可出现在任意槽。
 // ============================================================================
 #include <cuda_fp16.h>
+#if defined(__CUDACC_RTC__)
+typedef unsigned int uint32_t;
+#else
+#include <cstdint>
+#endif
 
 #define QSA_MAX_D 256
 #define QSA_NEG_INF (-3.0e38f)
 
 __device__ __forceinline__ float qsa_to_float(float x) { return x; }
 __device__ __forceinline__ float qsa_to_float(__half x) { return __half2float(x); }
+
+// 2026-12-12：top-k 的**精确基数阈值**。把 float 映射成保序 u32
+// （负数是 ~bits，正数是 bits|sign），于是“按 score 降序”=“按 key 降序”，
+// 同分仍按 group index 升序由第二关键字（g）裁决。
+__device__ __forceinline__ unsigned qsa_order_key(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    const unsigned b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// 2026-12-12：f16×f16 → f32 的 m16n8k16 MMA。indexer 的 q/k 本来就是 f16；
+// f16 乘积在 f32 里精确，tensor core 只改变**求和次序**（不是数值精度）。
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define QSA_IDX_TC 1
+#else
+#define QSA_IDX_TC 0
+#endif
+__device__ __forceinline__ void qsa_mma_f16(float* c, const uint32_t* a, const uint32_t* b) {
+#if QSA_IDX_TC
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void)c; (void)a; (void)b;
+    __trap();
+#endif
+}
+
+// 块内 exclusive scan（v 个元素，最多 1024 线程）。返回值 = 本线程之前的和。
+__device__ __forceinline__ int qsa_block_excl_scan(int v, int* s_warp) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) s_warp[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        const int w = s_warp[lane];
+        int z = w;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            if (lane >= o) z += y;
+        }
+        s_warp[lane] = z - w;
+        if (lane == 31) s_warp[32] = z;
+    }
+    __syncthreads();
+    const int r = s_warp[warp] + x - v;
+    __syncthreads();
+    return r;
+}
 
 template <typename Elem>
 __device__ __forceinline__ void qsa_compress_groups_body(
@@ -262,100 +326,223 @@ __device__ __forceinline__ void qsa_indexer_select_paged_body(
 
     extern __shared__ float sh[];
     float* scores = sh;                  // [G_max]
-    int* used = (int*)(scores + G_max);  // [G_max]
-    float* red = (float*)(used + G_max); // [D]
+    int* used = (int*)(scores + G_max);  // [G_max]（top-k 候选槽）
+    float* red = (float*)(used + G_max); // [D]（旧树归约遗留，现不用）
     int* sel = (int*)(red + D);          // [gb]
 
-    if (d == 0) {
-        for (int g = 0; g < G_max; ++g) {
-            scores[g] = QSA_NEG_INF;
-            used[g] = 0;
-        }
-    }
-    __syncthreads();
-
-    // 2026-12-05：打分改成 **warp 分工**（g = warp, warp+nwarp, …），每个 warp
-    // 自己把 Hq 个 head 的 dot 跑完（warp shuffle 归约）——**零 block 同步**。
-    // 旧版每 (g,h) 一次 D 步 smem 树归约（每 group ≈ Hq×(log2(D)+2) 次
-    // `__syncthreads`），在 T=1024 chunk 上实测 7.2–11.8 ms/层，是整个
-    // indexer 472 ms（prefill GPU 16%）的全部来源。
-    // 语义不变：scores[g] = Σ_h relu(q_h·k_g) · scale；top-k 与展开仍逐字保留。
+    // 2026-12-12：Q 一次搬入 smem；生产几何（Hq=4/D=128）走 **f16 tensor core**
+    // 块打分，其余几何保留原 f32 warp-dot 路径。TC 的 f16 乘积在 f32 里精确，
+    // 只改变求和次序；`qsa_indexer_big_compare` 的 small/big/split 逐位门把守。
     const int lane = d & 31;
     const int warp = d >> 5;
     const int nwarp = (int)(blockDim.x >> 5);
-    for (int g = warp; g < vis; g += nwarp) {
+
+    auto group_row = [&](int g) -> long long {
         const int page = g / states;
         const int row = g % states;
         const int phys = (req >= 0 && page < max_pages)
                              ? block_table[req * max_pages + page]
                              : -1;
-        if (phys < 0) {
-            if (lane == 0) {
-                scores[g] = QSA_NEG_INF;
+        return (phys >= 0) ? ((long long)phys * states + row) : -1;
+    };
+
+    auto scalar_scores = [&]() {
+        float* q_s = (float*)(sel + gb);  // [Hq*D]
+        for (int i = d; i < Hq * D; i += (int)blockDim.x) {
+            q_s[i] = qsa_to_float(q[(long long)t * Hq * D + i]);
+        }
+        __syncthreads();
+        for (int g = warp; g < vis; g += nwarp) {
+            const long long base = group_row(g);
+            if (base < 0) {
+                if (lane == 0) scores[g] = QSA_NEG_INF;
+                continue;
             }
-            continue;
-        }
-        const long long base = ((long long)phys * states + row) * D;
-        // **k 行先取进寄存器**（2026-12-08）：原来 4 个 head 各把同一行 k 读一遍
-        // （每 lane 每 head 4 次 2B 载入 ⇒ 每 group 16 次），而这里的串行链正是
-        // 每 group 的 k 载入延迟 ⇒ 把行读一次、heads 复用。同值同 FMA 序 ⇒ 逐位不变。
-        float kreg[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int dd = lane + 32 * i;
-            kreg[i] = (dd < D) ? qsa_to_float(k_cache[base + dd]) : 0.0f;
-        }
-        float acc = 0.0f;
-        for (int h = 0; h < Hq; ++h) {
-            const Elem* qh = q + ((long long)t * Hq + h) * D;
-            float dot = 0.0f;
+            float kreg[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int dd = lane + 32 * i;
-                if (dd >= D) break;
-                dot = fmaf(qsa_to_float(qh[dd]), kreg[i], dot);
+                kreg[i] = (dd < D) ? qsa_to_float(k_cache[base * D + dd]) : 0.0f;
             }
+            float acc = 0.0f;
+            for (int h = 0; h < Hq; ++h) {
+                const float* qh = q_s + h * D;
+                float dot = 0.0f;
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_down_sync(0xffffffffu, dot, off);
+                for (int i = 0; i < 8; ++i) {
+                    const int dd = lane + 32 * i;
+                    if (dd >= D) break;
+                    dot = fmaf(qh[dd], kreg[i], dot);
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_down_sync(0xffffffffu, dot, off);
+                }
+                dot = __shfl_sync(0xffffffffu, dot, 0);
+                acc += fmaxf(dot, 0.0f);
             }
-            dot = __shfl_sync(0xffffffffu, dot, 0);
-            acc += fmaxf(dot, 0.0f);
+            if (lane == 0) scores[g] = acc * scale;
         }
-        if (lane == 0) {
-            scores[g] = acc * scale;
+    };
+
+    if constexpr (QSA_IDX_TC && sizeof(Elem) == 2) {
+        if (Hq == 4 && D == 128) {
+            // ---- f16 MMA：CTA=1 query；16 warp 各吃 8-group n-tile ----
+            __half* q_h = (__half*)(sel + gb);  // [4*128]
+            for (int i = d; i < Hq * D; i += (int)blockDim.x) {
+                q_h[i] = q[(long long)t * Hq * D + i];
+            }
+            __syncthreads();
+            const int gid = lane >> 2;   // 0..7：K 的 8 个 block 列 / C 的行组
+            const int t4 = lane & 3;
+            uint32_t qa0[8], qa2[8];
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                qa0[ks] = 0;
+                qa2[ks] = 0;
+            }
+            if (gid < 4) {
+                const __half* qr = q_h + gid * D;
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    qa0[ks] = *reinterpret_cast<const uint32_t*>(qr + ks * 16 + 2 * t4);
+                    qa2[ks] = *reinterpret_cast<const uint32_t*>(qr + ks * 16 + 8 + 2 * t4);
+                }
+            }
+            const int n_tiles = (vis + 7) / 8;
+            for (int nt = warp; nt < n_tiles; nt += nwarp) {
+                const int gbase = nt * 8;
+                const int glane = gbase + gid;
+                const long long row = (glane < vis) ? group_row(glane) : -1;
+                const __half* kb = (row >= 0) ? (reinterpret_cast<const __half*>(k_cache) + row * D)
+                                              : nullptr;
+                float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    uint32_t b[2] = {0u, 0u};
+                    if (kb) {
+                        b[0] = *reinterpret_cast<const uint32_t*>(kb + ks * 16 + 2 * t4);
+                        b[1] = *reinterpret_cast<const uint32_t*>(kb + ks * 16 + 8 + 2 * t4);
+                    }
+                    const uint32_t a[4] = {qa0[ks], 0u, qa2[ks], 0u};
+                    qsa_mma_f16(c, a, b);
+                }
+                float v0 = fmaxf(c[0], 0.0f);
+                float v1 = fmaxf(c[1], 0.0f);
+#pragma unroll
+                for (int off = 4; off <= 8; off <<= 1) {
+                    v0 += __shfl_xor_sync(0xffffffffu, v0, off);
+                    v1 += __shfl_xor_sync(0xffffffffu, v1, off);
+                }
+                if (gid == 0) {
+                    const int g0 = gbase + 2 * t4;
+                    const int g1 = g0 + 1;
+                    scores[g0] = (g0 < vis && group_row(g0) >= 0) ? v0 * scale : QSA_NEG_INF;
+                    scores[g1] = (g1 < vis && group_row(g1) >= 0) ? v1 * scale : QSA_NEG_INF;
+                }
+            }
+        } else {
+            scalar_scores();
         }
+    } else {
+        scalar_scores();
     }
     __syncthreads();  // scores[] 交给 top-k（thread 0）
 
-    // ── top-k：**并行名次**（2026-12-07 结构性重写）──────────────────
+    // ── top-k：**精确基数阈值 + 候选集内名次**（2026-12-12，Strata 思路）──
     //
-    // 旧形态 = thread 0 的选择排序：`gb × vis` 次串行比较
-    // （gb = budget/compress = 512、vis ≈ ctx/compress ⇒ 512×227 ≈ 116k 次/查询，
-    // 907 查询 × 4 head ⇒ 整个 indexer 2.7 ms/层）。既然"名次"由**全序**
-    // (score 降序, 同分取 g 小) 唯一确定，就可以并行算：
-    //   rank[g] = #{g' : score[g'] > score[g] || (== && g' < g)}
-    // 一次 O(vis²/blockDim) 覆盖（227²/1024 ≈ 50 次/线程），`sel[rank] = g`。
-    // **逐位等价**（同一全序、同一展开序），只是把串行换成并行。
-    // 另外把选择数从 `budget/compress` 夹到 `vis`：可见 group 不够时,
-    // 多出来的 512−227 轮全是"选空"。
+    // 旧形态 O(vis²/blockDim) 的并行名次在 8k（vis=2048）仍是 indexer 的
+    // 主成本：每查询每线程扫 2048 个分数。这里改用 Strata 的 radix select：
+    //   ① 4 趟 8-bit 直方图找“第 gb 大的 key”阈值（O(4·vis)）；
+    //   ② 只把 key > thr（以及恰好等于 thr 的前 eq_budget 个，按 g 升序）
+    //      收进候选数组，ncand == gb；
+    //   ③ 候选数组内仍按原全序 (score 降序, g 升序) 算 rank，写 sel[rank]。
+    // 这样选择集合、选择顺序、展开顺序都与旧核**逐位一致**，只是把
+    // O(vis²) 降到 O(4·vis + gb²/blockDim)。`used` 数组此时只作候选槽。
     const int gb_eff = (gb < vis) ? gb : vis;
+    int* cand = used;
+    __shared__ int s_hist[256];
+    __shared__ int s_scan[33];
+    __shared__ int s_digit, s_above, s_ncand;
     for (int s = d; s < gb; s += (int)blockDim.x) {
         sel[s] = -1;
     }
     __syncthreads();
-    for (int g = d; g < vis; g += (int)blockDim.x) {
-        const float sv = scores[g];
-        int rank = 0;
-        for (int g2 = 0; g2 < vis; ++g2) {
-            const float s2 = scores[g2];
-            if (s2 > sv || (s2 == sv && g2 < g)) {
-                ++rank;
+    if (vis <= gb) {
+        for (int g = d; g < vis; g += (int)blockDim.x) {
+            cand[g] = g;
+        }
+        if (d == 0) s_ncand = vis;
+        __syncthreads();
+    } else {
+        unsigned prefix = 0u;
+        int above = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = d; i < 256; i += (int)blockDim.x) s_hist[i] = 0;
+            __syncthreads();
+            const unsigned hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
+            for (int g = d; g < vis; g += (int)blockDim.x) {
+                const unsigned k = qsa_order_key(scores[g]);
+                if ((k & hi_mask) == (prefix & hi_mask)) {
+                    atomicAdd(&s_hist[(k >> shift) & 255u], 1);
+                }
+            }
+            __syncthreads();
+            if (d == 0) {
+                int cum = above;
+                int digit = 255;
+                for (; digit > 0; --digit) {
+                    if (cum + s_hist[digit] >= gb) break;
+                    cum += s_hist[digit];
+                }
+                s_digit = digit;
+                s_above = cum;
+            }
+            __syncthreads();
+            prefix |= (unsigned)s_digit << shift;
+            above = s_above;
+            __syncthreads();
+        }
+        const unsigned thr = prefix;
+        const int eq_budget = gb - above;
+        // 等值 tie 按 g 升序取前 eq_budget 个：连续区间 + 块内前缀和。
+        const int per = (vis + (int)blockDim.x - 1) / (int)blockDim.x;
+        const int b0 = d * per;
+        const int b1 = (b0 + per < vis) ? b0 + per : vis;
+        int eq_local = 0;
+        for (int g = b0; g < b1; ++g) {
+            if (qsa_order_key(scores[g]) == thr) ++eq_local;
+        }
+        for (int i = d; i < 33; i += (int)blockDim.x) s_scan[i] = 0;
+        __syncthreads();
+        const int eq_before = qsa_block_excl_scan(eq_local, s_scan);
+        if (d == 0) s_ncand = 0;
+        __syncthreads();
+        int eq_seen = 0;
+        for (int g = b0; g < b1; ++g) {
+            const unsigned k = qsa_order_key(scores[g]);
+            bool take = (k > thr);
+            if (k == thr) {
+                if (eq_before + eq_seen < eq_budget) take = true;
+                ++eq_seen;
+            }
+            if (take) {
+                const int pos = atomicAdd(&s_ncand, 1);
+                cand[pos] = g;
             }
         }
-        if (rank < gb_eff) {
-            sel[rank] = g;
+        __syncthreads();
+    }
+    for (int i = d; i < s_ncand; i += (int)blockDim.x) {
+        const int g = cand[i];
+        const float sv = scores[g];
+        int rank = 0;
+        for (int j = 0; j < s_ncand; ++j) {
+            const int g2 = cand[j];
+            const float s2 = scores[g2];
+            if (s2 > sv || (s2 == sv && g2 < g)) ++rank;
         }
+        sel[rank] = g;
     }
     __syncthreads();
     // **并行展开**（2026-12-08 ncu 定谳）：旧形是 `if (d == 0)` 单线程串行写 W 个槽

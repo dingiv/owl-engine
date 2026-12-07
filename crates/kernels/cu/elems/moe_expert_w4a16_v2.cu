@@ -286,7 +286,8 @@ __device__ __forceinline__ void gud_body(
     const __half* __restrict__ add_routed,
     const float* __restrict__ add_sg,
     int sg_stride, int sg_col,
-    __half* __restrict__ ye) {
+    __half* __restrict__ ye,
+    int k_begin, int k_end, float* __restrict__ part) {
     __shared__ unsigned char bs[GUD_BN][GUD_WSTRIDE];
     __shared__ __half as[GUD_ABM][GUD_ASTRIDE];
 
@@ -307,10 +308,10 @@ __device__ __forceinline__ void gud_body(
         float c[4] = {};
 
         uint4 p[GUD_WCHUNKS / GUD_THREADS], pa[GUD_ACHUNKS / GUD_THREADS];
-        gud_fetch(p, we, rows, cols, block_n, 0, tid);
-        gud_fetch_a(pa, xe, cols, m, cnt, 0, tid, src);
+        gud_fetch(p, we, rows, cols, block_n, k_begin, tid);
+        gud_fetch_a(pa, xe, cols, m, cnt, k_begin, tid, src);
 
-        for (int k0 = 0; k0 < cols; k0 += GUD_BK) {
+        for (int k0 = k_begin; k0 < k_end; k0 += GUD_BK) {
             __syncthreads();
 #pragma unroll
             for (int cch = 0; cch < (GUD_WCHUNKS / GUD_THREADS); ++cch) {
@@ -329,7 +330,7 @@ __device__ __forceinline__ void gud_body(
             __syncthreads();
 
             // 下一级进寄存器（延迟由本级的 32 步 mma 覆盖）
-            if (k0 + GUD_BK < cols) {
+            if (k0 + GUD_BK < k_end) {
                 gud_fetch(p, we, rows, cols, block_n, k0 + GUD_BK, tid);
                 gud_fetch_a(pa, xe, cols, m, cnt, k0 + GUD_BK, tid, src);
             }
@@ -388,10 +389,15 @@ __device__ __forceinline__ void gud_body(
                 const size_t dst = rmap ? (size_t)rmap[row] : (size_t)row;
                 const size_t base = dst * (size_t)rows + (size_t)col;
                 const size_t ridx = (size_t)row * (size_t)rows + (size_t)col;
-                ye[base] = gud_epi<ASG>(c[0], add_routed, add_sg,
-                                        sg_stride, sg_col, row, ridx);
-                ye[base + 1] = gud_epi<ASG>(c[1], add_routed, add_sg,
-                                            sg_stride, sg_col, row, ridx + 1);
+                if (part) {
+                    part[ridx] = c[0];
+                    part[ridx + 1] = c[1];
+                } else {
+                    ye[base] = gud_epi<ASG>(c[0], add_routed, add_sg,
+                                            sg_stride, sg_col, row, ridx);
+                    ye[base + 1] = gud_epi<ASG>(c[1], add_routed, add_sg,
+                                                sg_stride, sg_col, row, ridx + 1);
+                }
             }
         }
     }
@@ -532,7 +538,7 @@ extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_moe_expert_gemm_w4
     gud_body<0, 0>(xe, we, se, ze, n, rows, cols, groups, start, stop,
                    (scatter && row_map) ? row_map : nullptr,
                    (gsrc && src_row) ? src_row : nullptr,
-                   nullptr, nullptr, 0, 0, ye);
+                   nullptr, nullptr, 0, 0, ye, 0, cols, nullptr);
 }
 
 // ② dense 单矩阵（`hc up` 等装载期留了 g32 bank 的小矩阵；scale = **f16**）
@@ -555,7 +561,7 @@ extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_dense_gemm_w4a16_g
                              nullptr, nullptr, 0, 0, ye);
     } else {
         gud_body<1, 0>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
-                       nullptr, nullptr, 0, 0, ye);
+                       nullptr, nullptr, 0, 0, ye, 0, cols, nullptr);
     }
 }
 
@@ -581,6 +587,61 @@ owl_dense_gemm_w4a16_g32_add_shared_f16(
                              routed, sg, sg_stride, sg_col, ye);
     } else {
         gud_body<1, 1>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
-                       routed, sg, sg_stride, sg_col, ye);
+                       routed, sg, sg_stride, sg_col, ye, 0, cols, nullptr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// **split-K dense g32 GEMM + f32 部分和归约**（2026-12-11，小形状 Marlin 替代）
+//
+// 病：hc down 256×8192 在 dense g32 GEMM 只有 8 个 CTA（rows/32），
+// m=5 实测 23.9µs；Marlin 9.87µs。K 向切 ksplit 份后 CTA 数 ×8，
+// 每份权重只读 1/8，部分和落 f32 workspace，再由 reduce 核按 split 升序
+// 求和写回 f16（HC down 可挂 scale·silu）。
+//
+// partial 布局 = [ksplit][n][rows] f32；reduce 输入同布局。
+// 前提：cols % (ksplit * GUD_BK) == 0（hc 8192/8=1024、gate 2048/4=512）。
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float gud_silu_f(float t) {
+    return t / (1.0f + __expf(-t));
+}
+
+extern "C" __global__ void __launch_bounds__(GUD_THREADS)
+owl_dense_gemm_w4a16_g32_ksplit_f16(
+    const __half* __restrict__ xe,
+    const unsigned int* __restrict__ w,
+    const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ zp,
+    const int n, const int rows, const int cols, const int groups,
+    const int ksplit, float* __restrict__ part) {
+    if (n <= 0 || ksplit <= 0) return;
+    const int kseg = cols / ksplit;
+    const int k0 = (int)blockIdx.y * kseg;
+    const int k1 = k0 + kseg;
+    float* pb = part + (size_t)blockIdx.y * (size_t)n * (size_t)rows;
+    const unsigned char* wb = reinterpret_cast<const unsigned char*>(w);
+    gud_body<1, 0>(xe, wb, s, zp, n, rows, cols, groups, 0, n,
+                   nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr,
+                   k0, k1, pb);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+owl_dense_gemm_w4a16_g32_ksplit_reduce_f16(
+    const float* __restrict__ part, const int n, const int rows,
+    const int ksplit, const int mode, const float escale,
+    __half* __restrict__ y) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    const int total = n * rows;
+    if (idx >= total) return;
+    float sum = 0.0f;
+    for (int q = 0; q < ksplit; ++q)
+        sum += part[(size_t)q * (size_t)total + (size_t)idx];
+    if (mode == 1) {
+        // 与旧链三次 f16 舍入一致：GEMV 落 f16 → scale → silu
+        const __half h0 = __float2half(sum);
+        const float t = __half2float(__float2half(__half2float(h0) * escale));
+        y[idx] = __float2half(gud_silu_f(t));
+    } else {
+        y[idx] = __float2half(sum);
     }
 }

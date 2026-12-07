@@ -137,6 +137,22 @@ pub(super) fn issue_launch(
         )));
     }
 
+    // 2.45 **QSA indexer 的 shared carveout**（2026-12-11）：
+    // 该核动态 smem ~23KB，默认 32KB carveout ⇒ 1 CTA/SM；block=1024 的
+    // 32 warp 全挤在一个 barrier 上（ncu：69% barrier stall）。把 carveout
+    // 提到 100%，block=512 时可 2 CTA/SM（仍 32 warp/SM），barrier 只等
+    // 16 warp。属性按函数持久，重复 set 幂等。
+    if msg.kernel.name == "owl_qsa_indexer_select_paged_f16" {
+        use cudarc::driver::sys::CUfunction_attribute_enum as Attr;
+        func.set_attribute(Attr::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100)
+            .map_err(|e| {
+                ModelError::Msg(format!(
+                    "launch({}): set PREFERRED_SHARED_MEMORY_CARVEOUT=100 失败: {e:?}",
+                    msg.kernel.name
+                ))
+            })?;
+    }
+
     // 2.5 opt-in 通道(2026-10-02 接通,原挂账):动态 smem > 默认顶 48KB
     // 时设 MAX_DYNAMIC_SHARED_SIZE_BYTES(守卫已保证 ≤ 设备 opt-in 上限)。
     // 长 ctx paged v1 的 logits smem 契约(8B/token)在 ctx > 6k 后即越

@@ -124,9 +124,10 @@ fn dense_g32_add_shared_matches_chain() {
         stream
             .launch_builder(&f_new)
             .arg(&xp).arg(&wp).arg(&sp).arg(&zp_)
+            .arg(&n).arg(&rows).arg(&cols).arg(&groups)
             .arg(&rp).arg(&sgp)
             .arg(&(SG_STRIDE as i32)).arg(&(SG_COL as i32))
-            .arg(&n).arg(&rows).arg(&cols).arg(&groups).arg(&newp)
+            .arg(&newp)
             .launch(cfg).expect("fused");
     }
     stream.synchronize().unwrap();

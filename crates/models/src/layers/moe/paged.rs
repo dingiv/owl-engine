@@ -1362,9 +1362,9 @@ fn routed_forward_paged_impl(
 
 /// **COMPUTE_AUX 流号**（与 `owl_cuda::state::STREAM_COMPUTE_AUX` 同源;
 /// 线上只有 u8 —— 防枚举漂移,见 `cuda/src/command.rs` 的 `CaptureRoute`)。
-const SID_COMPUTE_AUX: u8 = 3;
+pub(crate) const SID_COMPUTE_AUX: u8 = 3;
 /// COMPUTE 流号（切回主链；同源 `STREAM_COMPUTE`）
-const SID_COMPUTE: u8 = 1;
+pub(crate) const SID_COMPUTE: u8 = 1;
 
 /// **两波 GEMM**（刀 B；2026-12-06）：命中波先算，`LaunchJoin` 后缺失波再算，
 /// 两波写**同一张** `ye`（dispatch 行互不相交）。

@@ -1722,13 +1722,20 @@ impl GpuCtx {
                         "launch_route({sid}): 已有一条未合口的支流(先 launch_join() 再换支流;                         两条并行支链的合口语义未声明)"
                     )));
                 }
+                // ★ **已有 fork：这是纯切回支流**（2026-12-12）。
+                // 旧实现每次 `launch_route(AUX)` 都从 COMPUTE 记一条新 fork 边
+                // ⇒ 先 fork(AUX) → 切回 COMPUTE 发 propose → 再切 AUX 发 fold
+                // 时，fold 会被拴在 propose 之后，重叠完全失效。
+                // 语义与捕获期 `capture_route_to` 同律：一条支流只 fork 一次，
+                // join 之前来回切都是纯切换。
+            } else {
+                let ev = compute
+                    .record_event(None)
+                    .map_err(|e| ModelError::Msg(format!("launch_route({sid}): 记入事件 {e:?}")))?;
+                dst.wait(&ev)
+                    .map_err(|e| ModelError::Msg(format!("launch_route({sid}): 等待 {e:?}")))?;
+                self.launch_side = Some(dst.clone());
             }
-            let ev = compute
-                .record_event(None)
-                .map_err(|e| ModelError::Msg(format!("launch_route({sid}): 记入事件 {e:?}")))?;
-            dst.wait(&ev)
-                .map_err(|e| ModelError::Msg(format!("launch_route({sid}): 等待 {e:?}")))?;
-            self.launch_side = Some(dst.clone());
         }
         self.launch_route = dst;
         Ok(())
@@ -1821,6 +1828,12 @@ impl GpuCtx {
     /// 在当前路由流上记事件,**origin 等它**,并把路由切回 origin。
     /// 语义 = “主链从这里开始依赖支链的当前点”—— 只在**真的有人要消费支链结果**时用;
     /// 用它去"切流程"会把两条链拴成串行(见 `capture_route_to` 的 ⚠️)。
+    ///
+    /// ⚠️ **join 后把支流从 `involved` 摘掉**(2026-12-11):`involved` 的含义是
+    /// "本窗已经建过 fork 边的流"。join 之后这条支流的这一段已经收口;下一段
+    /// `capture_route_to` 必须**重新记 fork 事件**,否则第二段 AUX 工作不依赖
+    /// 主链的新输入 —— 实测 40 层 shared expert 输出 `!!!!`(口径门:
+    /// `graph_multistream_repeat_gate` 两段同形,o1 期望 19、缺边得 11)。
     pub(super) fn capture_join(&mut self) -> Result<(), ModelError> {
         // ★ **统一语义(2026-10-18 §39 修)**:join = **"origin 等支流的当前链尾"** ——
         // 与"当前路由在哪条流"**无关**。取 `involved` 里最后一条非 origin 流。
@@ -1863,6 +1876,9 @@ impl GpuCtx {
             .wait(&ev)
             .map_err(|e| ModelError::Msg(format!("capture_join: 等待 {e:?}")))?;
         if let Some(c) = self.capture.as_mut() {
+            // 这一段支流已收口 ⇒ 从 "已建 fork 边" 集合摘掉。下一次切到同一条
+            // 流时必须重新记 fork 事件(见本函数头 ⚠️)。
+            c.involved.retain(|s| !Arc::ptr_eq(s, &target));
             c.stream = origin;
         }
         Ok(())

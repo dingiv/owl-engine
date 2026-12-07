@@ -1196,6 +1196,59 @@ pub static DENSE_GEMV_W4A16_G32_G_SILU_F16: KernelMeta =
 
 pub static DENSE_GEMM_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemmW4a16G32F16>();
 
+/// `owl_dense_gemm_w4a16_g32_ksplit_f16` —— dense g32 GEMM 的 **K 向切分**档
+/// （2026-12-11，小形状 Marlin 替代）。`part[ksplit, n, rows]` F32 部分和；
+/// 由 [`DenseGemmW4a16G32KsplitReduceF16`] 按 split 升序求和并写回。
+pub struct DenseGemmW4a16G32KsplitF16;
+
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemmW4a16G32KsplitF16 {
+    const ENTRY: &'static str = "owl_dense_gemm_w4a16_g32_ksplit_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a16_v2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::i32("ksplit"),
+        Param::t_out("part", Dtype::F32, 3),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMM_W4A16_G32_KSPLIT_F16: KernelMeta =
+    meta_of::<DenseGemmW4a16G32KsplitF16>();
+
+/// split-K 部分和归约；`mode=1` 时挂 HC down 的 scale·silu（三次 f16 舍入）。
+pub struct DenseGemmW4a16G32KsplitReduceF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemmW4a16G32KsplitReduceF16 {
+    const ENTRY: &'static str = "owl_dense_gemm_w4a16_g32_ksplit_reduce_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a16_v2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("part", Dtype::F32, 3),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("ksplit"),
+        Param::i32("mode"),
+        Param::f32("escale"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMM_W4A16_G32_KSPLIT_REDUCE_F16: KernelMeta =
+    meta_of::<DenseGemmW4a16G32KsplitReduceF16>();
+
 /// `owl_dense_gemm_w4a16_g32_add_shared_f16` —— **dense g32 GEMM + add_shared_gated
 /// epilogue**（F2b，2026-12-10；MoE shared-down 专用）。
 ///

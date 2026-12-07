@@ -1256,7 +1256,7 @@ fn qsa_indexer_dump() {
         t as i32, gmax as i32, hq as i32, d as i32, budget as i32, compress as i32, w as i32,
     );
     let (si, mpi) = (states as i32, max_pages as i32);
-    let smem = 4 * (2 * gmax + d + gb) as u32;
+    let smem = (4 * (2 * gmax + d + gb + hq * d)) as u32;
     let launch = || unsafe {
         stream
             .launch_builder(&f)
@@ -1354,6 +1354,24 @@ fn compile_prefill_mma_s8(ctx: &std::sync::Arc<CudaContext>) -> cudarc::driver::
         .expect("module(qsa_prefill_attn_mma_s8)")
         .load_function("owl_qsa_prefill_attn_int8_mma_s8_f16")
         .expect("fn(qsa_prefill_attn_int8_mma_s8_f16)")
+}
+
+/// Strata i8v3 结构档（2026-12-12）。
+fn compile_prefill_strata(ctx: &std::sync::Arc<CudaContext>) -> cudarc::driver::CudaFunction {
+    let src = include_str!("../cu/attn/qsa_prefill_attn_strata_i8v3.cu");
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(
+        src,
+        cudarc::nvrtc::CompileOptions {
+            arch: Some("compute_86"),
+            include_paths: vec!["/usr/local/cuda/include".into()],
+            ..Default::default()
+        },
+    )
+    .expect("nvrtc(qsa_prefill_attn_strata_i8v3)");
+    ctx.load_module(ptx)
+        .expect("module(qsa_prefill_attn_strata_i8v3)")
+        .load_function("owl_qsa_prefill_attn_strata_i8v3_f16")
+        .expect("fn(qsa_prefill_attn_strata_i8v3_f16)")
 }
 
 /// 与 `owl_reshape_and_cache_int8.cu::quant_i8` 逐字同式（含 C 截断）。
@@ -1695,6 +1713,34 @@ fn qsa_int8_case(ord: usize, t: usize, w: usize, seed: u32) {
         }
         eprintln!("[qsa_int8-mma-s8] T={t} s8 档 vs CPU: max_abs={sabs:.3e} at {sat}");
         assert!(sabs < 3.0e-2, "s8 档超差: {sabs} at {sat}");
+        // ---- Strata i8v3 结构档（grid=(T,Hkv), 128 线程）----
+        let fst = compile_prefill_strata(&ctx);
+        stream.memset_zeros(&mut dout).unwrap();
+        unsafe {
+            stream
+                .launch_builder(&fst)
+                .arg(&qp).arg(&k8p).arg(&ksp).arg(&v8p).arg(&vsp).arg(&gp)
+                .arg(&sp).arg(&valp).arg(&btp).arg(&rqp).arg(&sp)
+                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
+                .arg(&pi).arg(&mpi).arg(&op)
+                .launch(LaunchConfig {
+                    grid_dim: (t as u32, hkv as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .expect("launch strata i8v3");
+        }
+        let mut tb = vec![0u16; t * hq * d];
+        stream.memcpy_dtoh(&dout, &mut tb).unwrap();
+        let tgot: Vec<f32> = tb.into_iter().map(|x| half::f16::from_bits(x).to_f32()).collect();
+        let mut tabs = 0.0f32;
+        let mut tat = 0usize;
+        for (i, (gg, ww)) in tgot.iter().zip(&want_cpu).enumerate() {
+            let e = (gg - ww).abs();
+            if e > tabs { tabs = e; tat = i; }
+        }
+        eprintln!("[qsa_int8-strata] T={t} 结构档 vs CPU: max_abs={tabs:.3e} at {tat}");
+        assert!(tabs < 3.0e-2, "Strata i8v3 档超差: {tabs} at {tat}");
     }
 
     // 量化误差 vs 未量化池（同一 CPU 语义）—— 不是自证，是量化档位的质量账。
@@ -2506,7 +2552,7 @@ fn qsa_indexer_big_matches_cpu() {
             // 小核同几何对拍（big 必须逐元素相同）
             let mut small = vec![0i32; t * w];
             let mut sval = vec![0i32; t];
-            let smem_small = (4 * (2 * gmax + d + gb)) as u32;
+            let smem_small = (4 * (2 * gmax + d + gb + 16 * d)) as u32;
             launch_select(
                 &f_small, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d,
                 budget, compress, states, max_pages, &mut small, &mut sval, smem_small,

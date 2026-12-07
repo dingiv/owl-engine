@@ -419,6 +419,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.dense_gemm_w4a16_g32_f16" => {
             elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3))
         }
+        "elems.dense_gemm_w4a16_g32_ksplit_f16" => {
+            elems::dense_gemm_w4a16_g32_ksplit_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+        }
+        "elems.dense_gemm_w4a16_g32_ksplit_reduce_f16" => {
+            elems::dense_gemm_w4a16_g32_ksplit_reduce_f16(ax(0), ax(1), ax(2))
+        }
         "elems.dense_gemm_w4a16_g32_add_shared_f16" => {
             // 几何同 `_f16`（同 tile body）⇒ 只换入口名
             let mut p = elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3));
@@ -562,6 +568,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // prefill 张量核版（同 ABI；模型侧按 Hq/Hkv/D/T 形状门选臂）
         "qsa.prefill_attn_int8_mma" => qsa::prefill_attn_int8_mma(req.scalars),
         "qsa.prefill_attn_int8_mma_s8" => qsa::prefill_attn_int8_mma_s8(req.scalars),
+        "qsa.prefill_attn_strata_i8v3" => qsa::prefill_attn_strata_i8v3(req.scalars),
         "qsa.attn_chunk_int8" => qsa::qsa_attn_chunk_int8(req.scalars),
         "qsa.attn_chunk_fp8" => qsa::qsa_attn_chunk_fp8(req.scalars),
         "qsa.attn_merge_int8" => qsa::qsa_attn_merge_int8(req.scalars),
@@ -1875,9 +1882,9 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         })
     }
 
-    /// paged top-k：grid=T，block=D，dynamic smem = 4·(2G_max + D + gb)。
+    /// paged top-k：grid=T，block=512，dynamic smem = 4·(2G_max + D + gb + Hq·D)。
     pub fn indexer_select_paged(scalars: &[i64]) -> KernelPick {
-        let (t, gmax, _hq, d, budget, compress) = (
+        let (t, gmax, hq, d, budget, compress) = (
             scalars.first().copied().unwrap_or(0).max(0) as u32,
             scalars.get(1).copied().unwrap_or(0).max(0) as usize,
             scalars.get(2).copied().unwrap_or(0).max(0) as usize,
@@ -1903,14 +1910,16 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             "qsa.indexer_select_paged: D={d} 必须 >= 32（一 warp 打分；D<32 会核内死循环）"
         );
         let gb = budget / compress;
-        let smem = 4u64 * (2 * gmax as u64 + d as u64 + gb as u64);
+        // 2026-12-12：score 段的 Q 一次搬入 f32 smem（旧码每 group 重读）；
+        // 8k 生产几何 20.5KB，仍远低于 92KB 上限。
+        let smem = 4u64 * (2 * gmax as u64 + d as u64 + gb as u64 + hq as u64 * d as u64);
         assert!(
             smem <= QSA_TOPK_SMEM_CAP,
             "qsa.indexer_select_paged: smem {smem}B > {QSA_TOPK_SMEM_CAP}B（G_max={gmax}, D={d}, gb={gb}）"
         );
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedF16>(Shape {
             grid: (t, 1, 1),
-            block: (1024, 1, 1),
+            block: (512, 1, 1),
             smem: smem as u32,
         })
     }
@@ -2041,6 +2050,18 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         KernelPick::of::<crate::ops::qsa::QsaPrefillAttnInt8MmaS8>(Shape {
             grid: (t, 1, 1),
             block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// prefill 张量核 **Strata i8v3 结构档**：`grid = (T, Hkv)`、block 128
+    /// （一 CTA 一 token × 一个 KV 头；每 warp 独占 64 维 + cp.async 双缓冲）。
+    pub fn prefill_attn_strata_i8v3(scalars: &[i64]) -> KernelPick {
+        let t = scalars.first().copied().unwrap_or(0).max(0) as u32;
+        assert!(t > 0, "qsa.prefill_attn_strata_i8v3: T 必须 ≥ 1");
+        KernelPick::of::<crate::ops::qsa::QsaPrefillAttnStrataI8V3>(Shape {
+            grid: (t, 2, 1),
+            block: (128, 1, 1),
             smem: 0,
         })
     }
@@ -4259,6 +4280,47 @@ pub mod elems {
         KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32F16>(Shape {
             grid: ((rows / 32) as u32, 1, 1),
             block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **dense g32 GEMM 的 split-K 档**：`aux=[n,rows,cols,groups,ksplit]`。
+    /// `grid=(rows/32, ksplit)`、block 128；部分和写 `[ksplit,n,rows]` F32。
+    pub fn dense_gemm_w4a16_g32_ksplit_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+        ksplit: usize,
+    ) -> KernelPick {
+        assert!(n >= 1, "dense g32 ksplit: n 必须 ≥ 1");
+        assert!(ksplit >= 1, "dense g32 ksplit: ksplit 必须 ≥ 1");
+        assert!(rows % 32 == 0, "dense g32 ksplit 要求 rows % 32 == 0");
+        assert!(cols % 256 == 0, "dense g32 ksplit 要求 cols % 256 == 0");
+        assert_eq!(groups, cols / 32, "dense g32 ksplit: groups = cols/32");
+        assert!(
+            cols % (ksplit * 256) == 0,
+            "dense g32 ksplit: cols({cols}) 必须是 ksplit*256({}) 的倍数",
+            ksplit * 256
+        );
+        KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32KsplitF16>(Shape {
+            grid: ((rows / 32) as u32, ksplit as u32, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// split-K 部分和归约：`aux=[n,rows,ksplit]`、block 256。
+    pub fn dense_gemm_w4a16_g32_ksplit_reduce_f16(
+        n: usize,
+        rows: usize,
+        ksplit: usize,
+    ) -> KernelPick {
+        assert!(n >= 1 && rows >= 1 && ksplit >= 1);
+        let total = n * rows;
+        KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32KsplitReduceF16>(Shape {
+            grid: (total.div_ceil(256) as u32, 1, 1),
+            block: (256, 1, 1),
             smem: 0,
         })
     }

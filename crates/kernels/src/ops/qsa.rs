@@ -733,6 +733,59 @@ impl KernelSpec for QsaPrefillAttnInt8MmaS8 {
 
 pub static QSA_PREFILL_ATTN_INT8_MMA_S8: KernelMeta =
     meta_of::<QsaPrefillAttnInt8MmaS8>();
+
+/// `owl_qsa_prefill_attn_strata_i8v3_f16` —— **Strata i8v3 结构移植档**
+/// （2026-12-12）：grid=(T,Hkv)、4 warp/CTA、每 warp 独占 64 维、cp.async
+/// 双缓冲、CH=32 cell；score 用 owl 的单次 int8 MMA，PV 用 P 三字节拆分 +
+/// V int8 原样。ABI 与 s8 档完全一致。
+pub struct QsaPrefillAttnStrataI8V3;
+
+#[kernel_tags(
+    "dom.attn",
+    "role.attn",
+    "phase.prefill",
+    "kv.main.int8"
+)]
+impl KernelSpec for QsaPrefillAttnStrataI8V3 {
+    const ENTRY: &'static str = "owl_qsa_prefill_attn_strata_i8v3_f16";
+    const SRC: &'static str = "cu/attn/qsa_prefill_attn_strata_i8v3.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::F16, 3),
+        Param::t_in("k", Dtype::I8, 1),
+        Param::t_in("kscale", Dtype::F16, 1),
+        Param::t_in("v", Dtype::I8, 1),
+        Param::t_in("vscale", Dtype::F16, 1),
+        Param::t_in("gate", Dtype::F16, 3),
+        Param::t_in("selection", Dtype::U32, 2),
+        Param::t_in("valid", Dtype::U32, 1),
+        Param::t_in("block_table", Dtype::F32, 2),
+        Param::t_in("token_to_req", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::U32, 0),
+        Param::i32("T"),
+        Param::i32("Hq"),
+        Param::i32("Hkv"),
+        Param::i32("D"),
+        Param::i32("W"),
+        Param::i32("page"),
+        Param::i32("max_pages"),
+        Param::t_out("out", Dtype::F16, 3),
+    ];
+    const POOL: &'static [PoolAccess] =
+        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: ShapeFamily = ShapeFamily {
+        kv_dtype: Some(Dtype::I8),
+        head_dim: &[256],
+        page: &[32],
+        grp: None,
+        tile: None,
+    };
+}
+
+pub static QSA_PREFILL_ATTN_STRATA_I8V3: KernelMeta =
+    meta_of::<QsaPrefillAttnStrataI8V3>();
 /// `owl_qsa_sparse_attention_paged_int8_split` —— INT8 decode 的跨 CTA split-K
 /// 打分半：每 (t,kvh,split) 写 partial_out + m/l 到 `part`。
 pub struct QsaSparseAttentionPagedInt8Split;
