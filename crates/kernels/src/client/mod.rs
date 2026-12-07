@@ -384,6 +384,10 @@ mod tests {
                 crate::client::marlin::PARSE_SLOTS_AWQ,
             ),
             (
+                crate::family::marlin::GEMM_W4A16_AWQ_SCALE_SILU,
+                crate::client::marlin::PARSE_SLOTS_AWQ_SCALE,
+            ),
+            (
                 crate::family::marlin::GEMM_W4A8_AWQ,
                 crate::client::marlin::PARSE_SLOTS_W4A8,
             ),
@@ -501,6 +505,7 @@ mod tests {
             crate::family::marlin::GEMM_W4A16,
             crate::family::marlin::GEMM_W4A16_BF16,
             crate::family::marlin::GEMM_W4A16_AWQ,
+            crate::family::marlin::GEMM_W4A16_AWQ_SCALE_SILU,
             crate::family::marlin::GEMM_W4A8_AWQ,
         ]);
         #[cfg(feature = "flashinfer")]

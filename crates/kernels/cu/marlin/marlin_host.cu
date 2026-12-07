@@ -455,6 +455,13 @@ int marlin_mm(const void* A, const void* B, void* C, void* c_tmp, void* b_s,
     thread_k = thread_tfg.thread_k;
     thread_n = thread_tfg.thread_n;
     int blocks = sms * exec_cfg.blocks_per_sm;
+    // 小 n 形状（HC down n=256 / k/v n=512）不要铺满 SM：n_tiles 很小，
+    // blocks=sms 会把 K 切得过碎，全局 reduce/锁开销反超并行收益。
+    // 3090/3080 台子：n=256,k=8192,m=5，grid 16 = 10.9 µs vs 68 = 18.2 µs，
+    // 读字节相同（1.33 MB），纯粹是切碎后的 reduce 成本。
+    // （2026-12-10 随 feat/marlin-epi 从 qwen4-B 薅来；也是 epi 逐位门成立的前提 ——
+    //   两条路必须同 K 切分，否则 f32 归约序不同、末位不一致。）
+    if (prob_m <= 16 && prob_n <= 512 && blocks > 16) blocks = 16;
     if (exec_cfg.blocks_per_sm > 1)
       max_shared_mem_new = max_shared_mem / exec_cfg.blocks_per_sm - 1024;
 

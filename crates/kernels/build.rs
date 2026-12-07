@@ -1377,6 +1377,7 @@ fn main() {
     // 各自门控(marlin 段本体原有自门控,原 early-return 是冗余且有害)。
     build_marlin();
     build_i8_cutlass();
+    build_marlin_epi();
     build_flashinfer();
     build_nvfp4();
 }
@@ -1504,6 +1505,19 @@ const MARLIN_HEADERS: &[&str] = &[
     "cu/marlin/vllm_marlin/dequant.h",
 ];
 
+/// 隔离版 Marlin（HC down scale_silu）编译期依赖头。
+const MARLIN_EPI_HEADERS: &[&str] = &[
+    "cu/marlin/vllm_marlin/marlin.cuh",
+    "cu/marlin/vllm_marlin/marlin_dtypes.cuh",
+    "cu/marlin/vllm_marlin/marlin_mma.h",
+    "cu/marlin/vllm_marlin/dequant.h",
+    "cu/marlin/vllm_marlin/core/scalar_type.hpp",
+    "cu/marlin_epi/vllm_marlin_epi/marlin_epi_kernel.h",
+    "cu/marlin_epi/vllm_marlin_epi/marlin_template_epi.h",
+    "cu/marlin_epi/vllm_marlin_epi/marlin_epi_selector.h",
+    "cu/marlin_epi/vllm_marlin_epi/marlin_epi.h",
+];
+
 /// **selector ⊆ 实例化**门(2026-10-13)。
 ///
 /// `marlin_host.cu` 的 `get_marlin_kernel` 靠 `#include "kernel_selector.h"`
@@ -1511,7 +1525,7 @@ const MARLIN_HEADERS: &[&str] = &[
 /// **链接期** undefined hidden symbol(实测踩过;E5-DF3 同款"新旧分支混链")。
 /// 本门在**构建期**把两边的 `Marlin<...>` 变体集抽出来比对,selector 引用
 /// 而未实例化 ⇒ 直接拒构建(带首个缺失变体)。
-fn check_marlin_selector(sources: &[PathBuf]) {
+fn check_marlin_selector(selector: &str, sources: &[PathBuf]) {
     fn variants(text: &str) -> std::collections::BTreeSet<String> {
         let mut set = std::collections::BTreeSet::new();
         let bytes = text.as_bytes();
@@ -1533,7 +1547,7 @@ fn check_marlin_selector(sources: &[PathBuf]) {
         }
         set
     }
-    let sel = std::fs::read_to_string("cu/marlin/vllm_marlin/kernel_selector.h").expect("selector");
+    let sel = std::fs::read_to_string(selector).expect("selector");
     let want = variants(&sel);
     let mut have = std::collections::BTreeSet::new();
     for src in sources {
@@ -1633,7 +1647,7 @@ fn build_marlin() {
             let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
             // ⚠️ `force` 不进指纹(一次性旁路,不是构建输入;进了会导致
             // "用 FORCE_BUILD 跑过一次之后,普通构建反而重编")
-            check_marlin_selector(&sources);
+            check_marlin_selector("cu/marlin/vllm_marlin/kernel_selector.h", &sources);
             let flags = format!(
                 "marlin arch={arch} nvcc={nvcc_m} ar={ar} log={} dev={}",
                 log_enabled(),
@@ -1709,6 +1723,124 @@ fn build_marlin() {
         println!("cargo:rustc-link-lib=dylib=stdc++");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
     }
+}
+
+
+/// **隔离版 Marlin**（2026-12-10，HC down scale_silu）。
+///
+/// 独立静态库 `libmarlin_epi.a` + 独立命名空间 `marlin_epi`；原
+/// `libmarlin.a` 的源列表/selector/实例不变。selector 只列 HC down 会命中的
+/// f16 × kU4 × group_blocks=2 变体，构建期仍走 selector ⊆ 实例化门。
+fn build_marlin_epi() {
+    if env::var_os("CARGO_FEATURE_MARLIN").is_none() {
+        return;
+    }
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    for h in MARLIN_EPI_HEADERS {
+        println!("cargo:rerun-if-changed={h}");
+    }
+    println!("cargo:rerun-if-env-changed=MARLIN_FORCE_BUILD");
+    println!("cargo:rerun-if-env-changed=MARLIN_NVCC");
+    let force = env::var("MARLIN_FORCE_BUILD").ok().as_deref() == Some("1");
+    let obj_dir = out_dir.join("marlin_epi");
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    let lib_out = out_dir.join("libmarlin_epi.a");
+    let arch = single_arch();
+    let nvcc_m = env::var("MARLIN_NVCC").unwrap_or_else(|_| "nvcc".into());
+    let base = PathBuf::from("cu/marlin_epi");
+    let sources = [
+        base.join("marlin_epi_host.cu"),
+        base.join("vllm_marlin_epi/sm80_kernel_float16_u4_epi.cu"),
+    ];
+    for src in &sources {
+        println!("cargo:rerun-if-changed={}", src.display());
+    }
+    let includes = [
+        PathBuf::from("cu"),
+        PathBuf::from("cu/marlin/vllm_marlin"),
+        PathBuf::from("cu/marlin/vllm_marlin/shim"),
+        base.join("vllm_marlin_epi"),
+    ];
+    let log_flags = log_defines();
+    let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
+    check_marlin_selector(
+        "cu/marlin_epi/vllm_marlin_epi/marlin_epi_selector.h",
+        &sources,
+    );
+    let flags = format!(
+        "marlin_epi arch={arch} nvcc={nvcc_m} ar={ar} log={} dev={}",
+        log_enabled(),
+        std::env::var_os("OWL_LOG_DEVICE").is_some()
+    );
+    let mut deps: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+    deps.extend(MARLIN_EPI_HEADERS.iter().map(|h| h.to_string()));
+    if !force && stamp_hit(&lib_out, &deps, &flags) {
+        println!("cargo:warning=owl-kernels: libmarlin_epi.a 增量命中(零 nvcc)");
+    } else {
+        let jobs: Vec<(PathBuf, PathBuf, Vec<String>)> = sources
+            .iter()
+            .map(|src| {
+                let obj = obj_dir.join(src.file_name().unwrap()).with_extension("o");
+                let mut args = vec![
+                    "-c".to_string(),
+                    src.to_str().unwrap().to_string(),
+                    "-o".to_string(),
+                    obj.to_str().unwrap().to_string(),
+                ];
+                for inc in &includes {
+                    args.push("-I".into());
+                    args.push(inc.to_str().unwrap().to_string());
+                }
+                args.extend(log_flags.iter().cloned());
+                args.extend([
+                    format!("-arch=compute_{}", arch.nvcc_num()),
+                    format!("-code={}", arch.as_sm()),
+                    "-O3".into(),
+                    "-std=c++17".into(),
+                    "-Xcompiler".into(),
+                    "-fPIC".into(),
+                    "--expt-relaxed-constexpr".into(),
+                    "-static-global-template-stub=false".into(),
+                    "-Xcudafe".into(),
+                    "--diag_suppress=20236".into(),
+                ]);
+                (src.clone(), obj, args)
+            })
+            .collect();
+        parallel_for(&jobs, |(src, _, args)| {
+            let status = Command::new(&nvcc_m)
+                .args(args)
+                .status()
+                .unwrap_or_else(|e| panic!("marlin_epi: failed to spawn {nvcc_m}: {e}"));
+            assert!(
+                status.success(),
+                "marlin_epi: nvcc failed for {}",
+                src.display()
+            );
+        });
+        let objs: Vec<PathBuf> = jobs.into_iter().map(|(_, obj, _)| obj).collect();
+        let _ = std::fs::remove_file(&lib_out);
+        let mut cmd = Command::new(&ar);
+        cmd.arg("rcs").arg(lib_out.to_str().unwrap());
+        for o in &objs {
+            cmd.arg(o.to_str().unwrap());
+        }
+        let status = cmd.status().expect("marlin_epi: failed to spawn ar");
+        assert!(status.success(), "marlin_epi: ar failed");
+        stamp_write(&lib_out, &deps, &flags);
+        println!(
+            "cargo:warning=owl-kernels: built libmarlin_epi.a ({arch}) from source"
+        );
+    }
+    let cuda_lib = env::var("CUDA_HOME")
+        .map(|h| PathBuf::from(h).join("lib64"))
+        .unwrap_or_else(|_| PathBuf::from("/usr/local/cuda/lib64"));
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+    println!("cargo:rustc-link-lib=static=marlin_epi");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
 }
 
 /// 递归列目录下所有文件(指纹/追踪用;零 walkdir 依赖)

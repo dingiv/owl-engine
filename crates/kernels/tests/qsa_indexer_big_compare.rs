@@ -133,7 +133,7 @@ fn launch_split(
     let (ctrp, _) = ctr.device_ptr(stream);
     let (op, _) = out.device_ptr(stream);
     let (vp, _) = val.device_ptr(stream);
-    let splits = (GMAX.div_ceil(256)).clamp(1, 8) as u32;
+    let splits = ((64 / T).min(10)).max(1) as u32;
     unsafe {
         stream
             .launch_builder(f)
@@ -160,7 +160,7 @@ fn launch_split(
             .launch(LaunchConfig {
                 grid_dim: (T as u32, splits, 1),
                 block_dim: (1024, 1, 1),
-                shared_mem_bytes: 0,
+                shared_mem_bytes: (GMAX * 4 + HQ * D * 4) as u32,
             })
             .expect("launch split");
     }

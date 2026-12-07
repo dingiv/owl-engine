@@ -24,7 +24,6 @@
 // ============================================================================
 
 #include <cuda_fp16.h>
-#include <cstdint>
 
 #define OWL_W4G_WARPS 4
 #define OWL_W4G_LANES 32

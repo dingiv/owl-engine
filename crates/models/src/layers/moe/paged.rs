@@ -57,6 +57,112 @@ pub struct PagedSpec {
     pub cpu_share: bool,
 }
 
+/// **MoE 分派臂**：由构造期的 `MoeSpec`/`PagedSpec`/`PagedQuant` 决定，
+/// 不再在 forward 里用 `t`/`src_row.is_none()` 临时猜。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateUpArm {
+    /// t=1：expert GEMV（AWQ 用 gsrc 版，省 gather）
+    Gemv,
+    /// t∈[2,16]：fused gate/up+SiLU（AWQ，A 行连续）
+    Fused,
+    /// t∈[2,16]：fused gate/up+SiLU + `src_row` gather（生产 AWQ g32 路径）
+    FusedGsrc,
+    /// 其它：gate GEMM + up GEMM + silu
+    Separate,
+}
+
+/// **down 分派臂**。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownArm {
+    /// t=1：expert GEMV
+    Gemv,
+    /// t∈[2,16]：grouped W4A16 GEMM
+    Gemm,
+    /// t>16 且 A8 档：W4A8 grouped
+    W4a8,
+    /// 其它：原 grouped GEMM
+    Grouped,
+}
+
+/// **构造期 MoE 分派表**（Qwen4 单卡档的真实形态由 `MoeSpec/PagedSpec` 唯一决定）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeDispatch {
+    pub use_src_row: bool,
+    pub gate_up_small: GateUpArm,
+    pub gate_up_mid: GateUpArm,
+    pub gate_up_large: GateUpArm,
+    pub down_small: DownArm,
+    pub down_mid: DownArm,
+    pub down_large: DownArm,
+}
+
+impl MoeDispatch {
+    /// 由构造期几何/量化自动生成；不做运行时试探。
+    pub fn for_model(spec: &MoeSpec, paged: &PagedSpec) -> Self {
+        let awq = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8);
+        let a8 = matches!(paged.quant, PagedQuant::AwqG32A8);
+        let cols = spec.hidden;
+        let rows = spec.intermediate;
+        let groups = cols / 32;
+        let fused_geom = cols % 256 == 0
+            && groups % 8 == 0
+            && rows % 32 == 0
+            && cols > 0
+            && groups > 0;
+        // W4A16 fused 核只吃 AWQ/BF16 scale；FP8 走分开的 FP8 GEMM。
+        let gate_up_mid = if awq && fused_geom {
+            GateUpArm::FusedGsrc
+        } else {
+            GateUpArm::Separate
+        };
+        Self {
+            use_src_row: awq,
+            gate_up_small: GateUpArm::Gemv,
+            gate_up_mid,
+            gate_up_large: GateUpArm::Separate,
+            down_small: DownArm::Gemv,
+            down_mid: DownArm::Gemm,
+            down_large: if a8 { DownArm::W4a8 } else { DownArm::Grouped },
+        }
+    }
+
+    pub fn gate_up(&self, t: usize) -> GateUpArm {
+        if t <= 1 {
+            self.gate_up_small
+        } else if t <= 16 {
+            self.gate_up_mid
+        } else {
+            self.gate_up_large
+        }
+    }
+
+    pub fn down(&self, t: usize) -> DownArm {
+        if t <= 1 {
+            self.down_small
+        } else if t <= 16 {
+            self.down_mid
+        } else {
+            self.down_large
+        }
+    }
+}
+
+impl std::fmt::Display for MoeDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "src_row={} | gate/up: m1={:?} m2..16={:?} m>16={:?} | down: m1={:?} m2..16={:?} m>16={:?}",
+            self.use_src_row,
+            self.gate_up_small,
+            self.gate_up_mid,
+            self.gate_up_large,
+            self.down_small,
+            self.down_mid,
+            self.down_large
+        )
+    }
+}
+
 /// 槽驱逐策略（与 `[store.moe] evict` 一一对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictPolicy {
@@ -776,6 +882,7 @@ pub fn routed_forward_paged(
         RouteInput::Router(router),
         layer,
         paged,
+        false,
     )
 }
 
@@ -788,6 +895,7 @@ pub fn routed_forward_paged_pre(
     router: &TensorOps,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -797,6 +905,7 @@ pub fn routed_forward_paged_pre(
         RouteInput::Router(router),
         layer,
         paged,
+        fused,
     )
 }
 
@@ -811,6 +920,7 @@ pub fn routed_forward_paged_pre_logits(
     lstride: usize,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -820,6 +930,7 @@ pub fn routed_forward_paged_pre_logits(
         RouteInput::Logits { logits, stride: lstride },
         layer,
         paged,
+        fused,
     )
 }
 
@@ -869,6 +980,7 @@ pub fn routed_forward_paged_prepared(
         RouteInput::Prepared { weights, ids },
         layer,
         paged,
+        false,
     )
 }
 
@@ -892,6 +1004,7 @@ fn routed_forward_paged_impl(
     route: RouteInput<'_>,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     let t: usize = if xsh.is_empty() {
         0
@@ -948,6 +1061,10 @@ fn routed_forward_paged_impl(
     };
     let single = waves == 1;
 
+    // **off 复用**（2026-12-10）：Router/Logits 档由 route 核顺手写 off[E+1]，
+    // 下面 all_resident 分支直接用它（省一发；与 offsets 核逐位同值）。
+    let mut off_fused: Option<TensorOps> = None;
+
     // router（F32 权重 + F32 激活）→ 平面 [2, T·K]（权重 ‖ id）
     let (weights, ids) = match route {
         RouteInput::Router(router) => {
@@ -964,7 +1081,7 @@ fn routed_forward_paged_impl(
             )
         }
         RouteInput::Logits { logits, stride } => {
-            let routed = crate::layers::moe::route_strided(
+            let (routed, _off_unused) = crate::layers::moe::route_strided_off(
                 logits,
                 t,
                 spec.num_experts,
@@ -972,6 +1089,7 @@ fn routed_forward_paged_impl(
                 k,
                 spec.norm_topk_prob,
             );
+            let _ = &off_fused; // 暂不使用（见施工单 §11：接线错过一次，已回滚）
             (
                 routed.slice_view(0, vec![entries]),
                 routed.slice_view(entries, vec![entries]),
@@ -1047,7 +1165,13 @@ fn routed_forward_paged_impl(
         // K = E：槽表即全量 bank ⇒ 不落户/不搬页（plan/copy 全省）。
         // dispatch/GEMM/combine 与 `routed_forward` 同一组节点 ⇒ FP8 档与
         // 全驻留 **逐位一致**（门在 gpu_tests::paged_all_resident_matches_full）。
-        let off = offsets(&ids, spec.num_experts, entries);
+        // **off 复用**（2026-12-10）：route 与自己同一节点输出块的第三段
+        // （真输出 ⇒ 分配器跟踪得到，不会像 inout 参数那样被踩）；
+        // 仅在 ids **未被 cpu_share mask** 时可用。
+        let off = match (&off_fused, &cpu_finish) {
+            (Some(o), None) => o.clone(),
+            _ => offsets(&ids, spec.num_experts, entries),
+        };
         let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
         let disp = dispatch(&ids, &weights, &off, &inv, spec.num_experts, entries, k);
         // **K=E 档也折 gather**（2026-12-09）：AWQ 的 A 行按 `disp` 的 token
@@ -1073,6 +1197,7 @@ fn routed_forward_paged_impl(
             entries,
             None,
             src_row.as_ref(),
+            fused,
         );
         combine(&ye, &disp, t, k, spec.hidden)
     } else if single {
@@ -1145,6 +1270,7 @@ fn routed_forward_paged_impl(
                 entries,
                 None,
                 src_row.as_ref(),
+                fused,
             )
         };
         combine(&ye, &disp, t, k, spec.hidden)
@@ -1203,6 +1329,7 @@ fn routed_forward_paged_impl(
                 entries,
                 merge,
                 src_row.as_ref(),
+                false,   // 多波档 = prefill（t 大）⇒ 不走 F6 快路
             );
             merged_t = {
                 unpermute(
@@ -1547,6 +1674,7 @@ fn expert_waves(
     entries: usize,
     merge: Option<(&TensorOps, &TensorOps)>, // (merged, inv) ⇒ down GEMM 收尾散射
     src_row: Option<&TensorOps>,             // Some ⇒ A 行由 src_row 给出（免 gather）
+    fused: bool,                             // MoeFusion::Fused（F6 快路）
 ) -> TensorOps {
     match &layer.slot {
         PagedSlot::Fp8(slot) => {
@@ -1730,13 +1858,21 @@ fn expert_waves(
                     )
                 }
             };
-            // verify（T=2..16，且未启用 A 行映射）：gate/up 在同一 K 循环里
-            // 解码，直接出 silu(gate)⊙up；prefill 走原 grouped。
-            // 2026-12-10 S1 最小 A/B：T=1 也先复用同一融合核（grouped 形态
-            // 会补零到 8 行，但少一发、少读一遍 A；若端到端不占优再写专用 GEMV）。
-            // `gsrc`（刀 A）需要按 `src_row` 取 A 行，融合核只吃连续 `xe`，
-            // 因此该档回退到分开臂。
-            let act = if t >= 1 && t <= 16 && src_row.is_none() {
+            // **构造期分派表**（MoeSpec/PagedSpec/Quant 自动生成）：
+            // T=1 → GEMV+silu；T=2..16 AWQ → fused-v2 + src_row；>16 → grouped。
+            // 不再用 `src_row.is_none()` 把中等档静默踢回两发。
+            let dispatch = MoeDispatch::for_model(spec, paged);
+            let gate_up_arm = dispatch.gate_up(t);
+            let fused_gsrc = matches!(gate_up_arm, GateUpArm::FusedGsrc);
+            let fused = matches!(gate_up_arm, GateUpArm::Fused | GateUpArm::FusedGsrc);
+            if fused_gsrc && src_row.is_none() {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![entries, spec.hidden],
+                    "SparseMoe(paged): dispatch=FusedGsrc 但 src_row 缺失（构造期 plan 失守）",
+                );
+            }
+            let act = if fused {
                 crate::layers::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
                     xe,
                     off,
@@ -1750,6 +1886,7 @@ fn expert_waves(
                     spec.intermediate,
                     spec.hidden,
                     paged.slots,
+                    if fused_gsrc { src_row } else { None },
                 )
             } else {
                 let gate = gemm(
@@ -1831,6 +1968,7 @@ fn expert_waves(
         }
     }
 }
+
 
 #[cfg(test)]
 mod gpu_tests {
@@ -2899,6 +3037,7 @@ mod gpu_tests {
             I,
             H,
             E,
+            None,
         );
         let sep_b = eval_ops(sep.step(), &mut gpu).await.expect("sep");
         let fus_b = eval_ops(fused.step(), &mut gpu).await.expect("fused");
@@ -2987,6 +3126,7 @@ mod gpu_tests {
             I,
             H,
             E,
+            None,
         );
         let sep_b = eval_ops(act.step(), &mut gpu).await.expect("eval act sep");
         let fus_b = eval_ops(act_fused.step(), &mut gpu)
@@ -3273,6 +3413,74 @@ mod gpu_tests {
         gpu.dtoh(&ab, &mut want).await.unwrap();
         gpu.dtoh(&bb, &mut got).await.unwrap();
         assert_eq!(want, got, "AWQ: K=E 常驻 vs K={K} 多波不逐位一致");
+    }
+
+    /// **fused gsrc 逐位门**：AWQ 生产路径的 fused gate/up + src_row 必须与
+    /// `gate gsrc GEMM + up gsrc GEMM + silu_mul` 逐位一致。
+    #[tokio::test]
+    async fn awq_fused_gsrc_matches_separate() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 256;
+        const I: usize = 128;
+        const E: usize = 8;
+        const T: usize = 3;
+        const TOPK: usize = 2;
+        const N: usize = T * TOPK; // 6 entries
+        let mut gpu = testkit::gpu_client().await;
+        let (_, layer) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let slot = match &layer.slot {
+            PagedSlot::Awq(b) => b,
+            _ => panic!("awq_fixture 必须产出 Awq slot"),
+        };
+        let x: Vec<f32> = (0..T * H)
+            .map(|i| ((i as f32 + 13.0) * 0.017).sin() * 0.4)
+            .collect();
+        let xt = TensorOps::from_host(Dtype::F16, vec![T, H], &h16(&x));
+        // 3 个 active expert，各 2 entries；src_row 把 entry 映射回 3 个 token。
+        let mut off = vec![0f32; E + 1];
+        for e in 0..E {
+            off[e + 1] = if e < 3 { ((e + 1) * 2) as f32 } else { N as f32 };
+        }
+        let off_t = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&off));
+        let src_v: Vec<f32> = (0..N).map(|i| (i % T) as f32).collect();
+        let src_t = TensorOps::from_host(Dtype::F32, vec![N], &f32b(&src_v));
+        use crate::layers::moe::expert_gemm::{
+            moe_expert_gate_up_silu_w4a16, moe_expert_gemm_w4a16_gsrc,
+        };
+        let gate = moe_expert_gemm_w4a16_gsrc(
+            &xt, &off_t, &slot.gate, &slot.gate_scale, &slot.gate_zp, &src_t, N, I, H, E,
+        );
+        let up = moe_expert_gemm_w4a16_gsrc(
+            &xt, &off_t, &slot.up, &slot.up_scale, &slot.up_zp, &src_t, N, I, H, E,
+        );
+        let sep = silu_mul(&gate, &up);
+        let fused = moe_expert_gate_up_silu_w4a16(
+            &xt,
+            &off_t,
+            &slot.gate,
+            &slot.gate_scale,
+            &slot.gate_zp,
+            &slot.up,
+            &slot.up_scale,
+            &slot.up_zp,
+            N,
+            I,
+            H,
+            E,
+            Some(&src_t),
+        );
+        assert!(!sep.is_poisoned(), "separate 毒化: {:?}", sep.err);
+        assert!(!fused.is_poisoned(), "fused gsrc 毒化: {:?}", fused.err);
+        let a = eval_ops(sep.step(), &mut gpu).await.expect("sep");
+        let b = eval_ops(fused.step(), &mut gpu).await.expect("fused");
+        let mut av = vec![0u8; N * I * 2];
+        let mut bv = vec![0u8; N * I * 2];
+        gpu.dtoh(&a, &mut av).await.unwrap();
+        gpu.dtoh(&b, &mut bv).await.unwrap();
+        assert_eq!(av, bv, "fused gsrc 与 separate gsrc+silu 必须逐位一致");
     }
 
     /// **W4A8 单 GEMM 探针**（临时诊断）：E=1 / rows=8 / cols=64，权重点积可手算。
@@ -5012,5 +5220,36 @@ mod gpu_tests {
             "[cpu-share] P2 host-op T={T} K={K} E={E} N={N}: max|Δ|={worst:.4e} / ref {max_ref:.4e}"
         );
         assert!(worst <= 2e-3, "P2 host-op 差 {worst:.4e} > 2e-3");
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    /// Qwen4-35B-A3B 的构造期事实：E=256/K=8/H=2048/I=512、AWQ g32、K=E 全驻留。
+    /// 分派必须自动落到：m1=GEMV、m2..16=fused-gsrc、m>16=separate/grouped。
+    #[test]
+    fn qwen4_awq_dispatch_is_automatic() {
+        let spec = MoeSpec::new(2048, 256, 8, 512, 512, true).unwrap();
+        let paged = PagedSpec::new_awq(256, 256).unwrap();
+        let d = MoeDispatch::for_model(&spec, &paged);
+        assert!(d.use_src_row, "AWQ 必须启用 src_row");
+        assert_eq!(d.gate_up(1), GateUpArm::Gemv);
+        assert_eq!(d.gate_up(5), GateUpArm::FusedGsrc);
+        assert_eq!(d.gate_up(1024), GateUpArm::Separate);
+        assert_eq!(d.down(1), DownArm::Gemv);
+        assert_eq!(d.down(5), DownArm::Gemm);
+        assert_eq!(d.down(1024), DownArm::Grouped);
+    }
+
+    #[test]
+    fn fp8_never_selects_w4a16_fused() {
+        let spec = MoeSpec::new(2048, 256, 8, 512, 512, true).unwrap();
+        let paged = PagedSpec::new(256, 256).unwrap();
+        let d = MoeDispatch::for_model(&spec, &paged);
+        assert!(!d.use_src_row);
+        assert_eq!(d.gate_up(5), GateUpArm::Separate);
+        assert_eq!(d.gate_up(1024), GateUpArm::Separate);
     }
 }

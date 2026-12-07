@@ -49,6 +49,35 @@ impl KernelSpec for MarlinGemmW4a16Awq {
     const SELFCHECK: Option<&'static dyn crate::bootcheck::BootCheck> = None;
 }
 
+/// `marlin_gemm_w4a16_awq_scale_silu` —— 隔离版 AWQ 臂 + 最终 C 写回
+/// `f16(silu(f16(C*scale)))`（HC down 的 per-output epilogue）。
+pub struct MarlinGemmW4a16AwqScaleSilu;
+
+#[kernel_tags("dom.marlin", "role.gemm", "quant.w4a16", "quant.awq")]
+impl KernelSpec for MarlinGemmW4a16AwqScaleSilu {
+    const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::marlin::GEMM_W4A16);
+    const ENTRY: &'static str = crate::family::marlin::GEMM_W4A16_AWQ_SCALE_SILU;
+    const SRC: &'static str = "";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a", Dtype::F16, 2),
+        Param::t_in("b", Dtype::U32, 2),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::t_in("scales", Dtype::F16, 2),
+        Param::t_in("zeros", Dtype::U32, 2),
+        Param::t_in("ws", Dtype::U32, 1),
+        Param::t_in("c_tmp", Dtype::U32, 1),
+        Param::sz("m"),
+        Param::sz("k"),
+        Param::sz("n"),
+        Param::sz("groupsize"),
+        Param::f32("scale"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SELFCHECK: Option<&'static dyn crate::bootcheck::BootCheck> = None;
+}
+
 /// `marlin_gemm_w4a8_awq` —— **W4A8 × AWQ 非对称**臂:int8 激活(已量化) ×
 /// kU4 零偏权重。槽序 = AWQ 臂的 `zeros` 之后插 `a_scales`(per-token fp32 `[M,1]`,
 /// 激活量化核产出、全局因子已折入)。权重侧与 W4A16 同布局(零 repack)。
@@ -148,6 +177,8 @@ impl KernelSpec for MarlinGemmW4a16F16 {
 }
 
 pub static W4A16_AWQ: KernelMeta = meta_of::<MarlinGemmW4a16Awq>();
+pub static W4A16_AWQ_SCALE_SILU: KernelMeta =
+    meta_of::<MarlinGemmW4a16AwqScaleSilu>();
 pub static W4A16_BF16: KernelMeta = meta_of::<MarlinGemmW4a16Bf16>();
 pub static W4A16_F16: KernelMeta = meta_of::<MarlinGemmW4a16F16>();
 pub static W4A8_AWQ: KernelMeta = meta_of::<MarlinGemmW4a8Awq>();

@@ -695,7 +695,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             }
             crate::exec::mrec("spec.prep.ple", t_ple0.elapsed());
             crate::exec::mrec("spec.prep.build", t_pre0.elapsed());
-            let t_fill0 = std::time::Instant::now();
             crate::exec::mrec("spec.prep.arrays", t_arr0.elapsed());
             let mut ins: Vec<(&str, &[f32])> = vec![
                 ("ids", ids_f.as_slice()),

@@ -567,9 +567,168 @@ pub struct Linear {
     g32_live: std::sync::atomic::AtomicBool,
     /// **dense W4 decode 分派档**（构造期按键定形；见 [`DenseDecodeArm`]）
     dense_decode_arm: DenseDecodeArm,
+    /// **Marlin 最终 C 写回 scale_silu epilogue**（HC down；`Some(scale)`）。
+    /// 只对 AWQ Marlin 臂生效；m=1 的 g32 GEMV 仍走外部 scale_silu。
+    marlin_scale_silu: Option<f32>,
 }
 
 impl Linear {
+    /// **g32 bank 三件套**（`q/s/zp`）—— 仅当本层 g32 生效时可用。
+    pub(crate) fn g32_bank_tensors(&self) -> Option<(TensorOps, TensorOps, TensorOps)> {
+        if !self.g32_live.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.g32_bank
+            .as_ref()
+            .map(|b| (b.q.decl(), b.s.decl(), b.z.decl()))
+    }
+
+    /// **scale·silu epilogue 版 GEMV**（2026-12-10，HC down 专用）。
+    /// 适用：g32 生效 + `t == 1` + 激活 F16 + 维度吻合；否则返回 `None`
+    /// 让调用方原路回落（不静默改语义）。
+    pub(crate) fn forward_g32_silu(
+        &self,
+        xs: &TensorOps,
+        _ctx: &ForwardCtx,
+        escale: f32,
+    ) -> Option<TensorOps> {
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        if sh.len() != 2 || sh[0] != 1 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+            return None;
+        }
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemvW4a16G32GSiluF16)
+                .arg(&q)
+                .arg(&s)
+                .arg(&z)
+                .arg(xs)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_f32(escale)
+                .aux(&[self.out_dim, self.in_dim])
+                .with_shape(Dtype::F16, vec![1, self.out_dim]),
+        )
+    }
+
+    /// **add_shared_gated epilogue 版 dense g32 GEMM**（F2b，2026-12-10；MoE
+    /// shared-down 专用）。
+    ///
+    /// 语义 = `add_shared(cast_16(g32_gemm(xs)), routed, sg)` —— 核内复现旧
+    /// 四节点链的三次 f16 舍入（`gud_epi`）⇒ **逐位**等价，省 1 发 + 一次
+    /// `[T,H]` 往返。适用：g32 生效 + 本 m 档本来就该走 g32 **GEMM**
+    /// （`GEMV` 档不接 epilogue，回 `None` 走旧链）+ 三个张量形状/dtype 吻合；
+    /// 否则返回 `None` 让调用方原路回落（不静默改语义）。
+    pub(crate) fn forward_g32_add_shared(
+        &self,
+        xs: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+    ) -> Option<TensorOps> {
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        if sh.len() != 2 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+            return None;
+        }
+        let m = sh[0];
+        // 本 m 档是否落在 g32 **GEMM**（而不是 GEMV / marlin）——与
+        // `forward_inner` 的 `use_g32` + GEMV 分支同源判据。
+        let gemm = match self.dense_decode_arm {
+            DenseDecodeArm::AllM => true,
+            DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
+            DenseDecodeArm::GemvOnly => m == 1,
+            DenseDecodeArm::None => false,
+        };
+        let rs = routed.shape();
+        let gs = sg.shape();
+        if !gemm
+            || rs.len() != 2
+            || rs[0] != m
+            || rs[1] != self.out_dim
+            || routed.dtype != Dtype::F16
+            || gs.len() != 2
+            || gs[0] != m
+            || gs[1] != sg_stride
+            || sg_col >= sg_stride
+            || sg.dtype != Dtype::F32
+        {
+            return None;
+        }
+        let groups = self.in_dim / 32;
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemmW4a16G32AddSharedF16)
+                .arg(xs)
+                .arg(&q)
+                .arg(&s)
+                .arg(&z)
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(groups as i32)
+                .arg(routed)
+                .arg(sg)
+                .arg_i32(sg_stride as i32)
+                .arg_i32(sg_col as i32)
+                .aux(&[m, self.out_dim, self.in_dim, groups])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
+    }
+
+    /// **HC up + mix 单核**（F3，2026-12-10）：`out[t,d] = (1/4)·Σ_c xn[c,t,d]·σ(up)`
+    /// 其中 `up = xs · W^T` 在本核内算、**不落盘**。逐位等价旧链
+    /// `dense_gemm_w4a16_g32(up) → hc_mix_gate_inject`（门 `hc_up_mix_matches_chain`）。
+    ///
+    /// 适用：g32 生效 + 本层是 `AllM` 档（hc up 白名单）+ `hc == 4` +
+    /// `in_dim == 256`（hc_lowrank）+ `out_dim == hc·h` + `m ≤ 16` + 两个张量
+    /// 形状/dtype 吻合；否则 `None` 让调用方走旧链。
+    pub(crate) fn forward_g32_up_mix(
+        &self,
+        xs: &TensorOps,
+        xn: &TensorOps,
+        winj: &TensorOps,
+        hidden: usize,
+    ) -> Option<(TensorOps, TensorOps)> {
+        const HC: usize = 4;
+        if self.dense_decode_arm != DenseDecodeArm::AllM || self.in_dim != 256 {
+            return None;
+        }
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        let nh = xn.shape();
+        if sh.len() != 2
+            || sh[1] != self.in_dim
+            || sh[0] < 1
+            || sh[0] > 16
+            || xs.dtype != Dtype::F16
+            || self.out_dim != HC * hidden
+            || nh != [sh[0], HC * hidden]
+            || xn.dtype != Dtype::F16
+        {
+            return None;
+        }
+        let m = sh[0];
+        let nj = winj.shape();
+        if nj != [HC, HC * hidden] || winj.dtype != Dtype::F16 {
+            return None;
+        }
+        let inj = TensorOps::uninit(Dtype::F16, vec![HC, m]);
+        let out = TensorOps::call(SemanticKernel::HcUpMix)
+            .arg(xs)
+            .arg(&q)
+            .arg(&s)
+            .arg(&z)
+            .arg(xn)
+            .arg(winj)
+            .arg_i32(m as i32)
+            .arg_i32(hidden as i32)
+            .arg(&inj)
+            .aux(&[m, hidden])
+            .with_shape(Dtype::F16, vec![m, hidden]);
+        Some((out, inj))
+    }
+
     /// 权重槽叶子声明(刀3a':gdn b/a 直发自研 gemv 需绕过 Linear::forward
     /// 的 cublas 臂;仅 f16 直读态合法 —— 量化态调用方须走 forward)
     /// 本层是否走 **GGUF 量化块臂**(计划面 `QuantPlan::Gguf(_)` ⇒ 槽 = 块字节)。
@@ -617,6 +776,7 @@ impl Linear {
             g32_bank: None,
             g32_live: std::sync::atomic::AtomicBool::new(false),
             dense_decode_arm: dense_decode_arm_of(key),
+            marlin_scale_silu: None,
         };
         let eligible = crate::formats::util::marlin_eligible(out_dim, in_dim);
         match plan {
@@ -971,6 +1131,20 @@ impl Module for Linear {
 }
 
 impl Linear {
+    /// 给 HC down 挂隔离版 Marlin scale_silu epilogue。
+    pub(crate) fn set_marlin_scale_silu(&mut self, scale: f32) {
+        self.marlin_scale_silu = Some(scale);
+    }
+
+    /// 本层该次调用是否由 Marlin epilogue 完成 scale_silu：
+    /// 仅 AWQ Marlin 臂（zs 在场）且不是 m=1 的 g32 GEMV 档。
+    pub(crate) fn marlin_scale_silu_applies(&self, t: usize) -> bool {
+        self.marlin_scale_silu.is_some()
+            && self.quant_group.is_some()
+            && self.zs.is_some()
+            && !(self.dense_decode_arm == DenseDecodeArm::GemvOnly && t == 1)
+    }
+
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
     pub(crate) fn forward_inner(&self, xs: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
         // ---- **dense g32 bank 臂**（2026-12-08；与 v2 专家核同 tile body）----
@@ -1283,16 +1457,27 @@ impl Linear {
             };
             let xs: &TensorOps = xs_aligned.as_ref().unwrap_or(xs);
             let bf16_act = xs.dtype == Dtype::BF16;
+            // **epilogue 只在本次调用确实走 Marlin 时挂**：m=1 且 g32 GEMV
+            // 档可用时上面已返回；若 g32 因故不可用而回落 Marlin，则这里
+            // 必须与 `HyperConnection` 的同一判据一致地**不挂** epilogue，
+            // 由外层补 `scale_silu`，避免双重 scale/silu。
+            let epi = self.marlin_scale_silu_applies(m);
             // marlin 臂(2026-10-12 三形态归一 Call):语义动作声明,
             // 名字路由归 driver(zs 在场 = AWQ 7 父;dt = BF16 → bf16 臂)
             let marlin = match self.zs.as_ref() {
-                Some(z) => TensorOps::call(SemanticKernel::MarlinW4A16)
-                    .arg(xs)
-                    .arg(&qw.decl())
-                    .arg(&sc.decl())
-                    .arg(&z.decl())
-                    .arg(&ws.decl())
-                    .arg(&ctmp.decl()),
+                Some(z) => {
+                    let call = if epi {
+                        TensorOps::call(SemanticKernel::MarlinW4A16ScaleSilu)
+                    } else {
+                        TensorOps::call(SemanticKernel::MarlinW4A16)
+                    };
+                    call.arg(xs)
+                        .arg(&qw.decl())
+                        .arg(&sc.decl())
+                        .arg(&z.decl())
+                        .arg(&ws.decl())
+                        .arg(&ctmp.decl())
+                }
                 None => TensorOps::call(SemanticKernel::MarlinW4A16)
                     .arg(xs)
                     .arg(&qw.decl())
@@ -1304,11 +1489,19 @@ impl Linear {
                 .arg_usize(m)
                 .arg_usize(self.in_dim)
                 .arg_usize(n_pack)
-                .arg_usize(g)
-                .with_shape(
-                    if bf16_act { Dtype::BF16 } else { Dtype::F16 },
-                    vec![m, n_pack],
-                );
+                .arg_usize(g);
+            let marlin = if epi {
+                marlin.arg_f32(
+                    self.marlin_scale_silu
+                        .expect("epi=true 蕴含 marlin_scale_silu=Some"),
+                )
+            } else {
+                marlin
+            };
+            let marlin = marlin.with_shape(
+                if bf16_act { Dtype::BF16 } else { Dtype::F16 },
+                vec![m, n_pack],
+            );
             return narrow_strided(&marlin, m, n_pack, 0, self.out_dim, vec![m, self.out_dim]);
         }
         xs.matmul_nt(&self.w.decl())
@@ -1838,6 +2031,169 @@ mod tests {
                 "g32 vs marlin 偏差过大（m={m}, {noise:.6}）—— 布局/接线级错误量级 ≫ 10⁻¹"
             );
         }
+    }
+
+    /// **F3 金标（GPU + 真检查点）**：同一份真实 HC `up` bank / 同一份
+    /// `low`+`normed`+`winj`，两条路径**逐字节**对拍 ——
+    ///   A（旧链）：`forward(low)` → `up [T,4H]` → `HcMixGateInject` → mixed + inj
+    ///   B（新核）：`forward_g32_up_mix(low, normed, winj)` → 单发
+    /// 判据 = **0 差异**（不是噪声比）：两路都应当复现同一套 f16 舍入与同序累加。
+    ///
+    /// 跑法：
+    /// `OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_AWQ=<Qwen4-35B-A3B-AWQ-INT4> \
+    ///  cargo test -p owl-models --lib gpu_hc_up_mix_matches_chain -- --nocapture`
+    #[tokio::test]
+    async fn gpu_hc_up_mix_matches_chain() {
+        use crate::module::QuantPlan;
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let Some(dir) = std::env::var_os("OWL_QWEN4_AWQ") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_AWQ 未设（AWQ-INT4 目录）");
+            return;
+        };
+        let dir = dir.to_string_lossy().to_string();
+        const H: usize = 2048;
+        const HC: usize = 4;
+        const K: usize = 256; // hc_lowrank
+        let (out_dim, in_dim) = (HC * H, K);
+        let prefix = "model.language_model.layers.0.";
+        struct Prefixed<'a>(&'a Linear, String);
+        impl crate::module::Loadable for Prefixed<'_> {
+            fn layout(&self, ctx: &LoaderCtx) -> crate::module::LoaderOps {
+                let p = self.1.clone();
+                self.0.layout(ctx).map_keys(move |k| format!("{p}{k}"))
+            }
+        }
+        let lin = Linear::new(
+            "attn_hyper_connection.input_mix_weight_up",
+            out_dim,
+            in_dim,
+            QuantPlan::W4A16Awq,
+        );
+        assert!(lin.g32_bank.is_some(), "构造面：up 必须有 g32 bank");
+        let comp = Prefixed(&lin, prefix.to_string());
+        let mut gpu = gpu_client().await;
+        let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+        crate::formats::load::load_from_dir(
+            std::path::Path::new(&dir),
+            &mut gpu,
+            &comp,
+            opts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("装载失败: {e}"));
+
+        for &m in &[1usize, 5, 8] {
+            let r16 = |x: f32| half::f16::from_f32(x).to_f32();
+            let low: Vec<u8> = (0..m * K)
+                .flat_map(|i| {
+                    half::f16::from_f32(r16(((i as f32) * 0.013).sin() * 0.7)).to_le_bytes()
+                })
+                .collect();
+            let xn: Vec<u8> = (0..m * HC * H)
+                .flat_map(|i| {
+                    half::f16::from_f32(r16(((i as f32) * 0.007).cos() * 0.9)).to_le_bytes()
+                })
+                .collect();
+            let wj: Vec<u8> = (0..HC * HC * H)
+                .flat_map(|i| {
+                    half::f16::from_f32(r16(((i as f32) * 0.003).sin() * 0.02)).to_le_bytes()
+                })
+                .collect();
+            let x = TensorOps::from_host(Dtype::F16, vec![m, K], &low);
+            let normed = TensorOps::from_host(Dtype::F16, vec![m, HC * H], &xn);
+            let winj = TensorOps::from_host(Dtype::F16, vec![HC, HC * H], &wj);
+
+            // A：旧链两发
+            let ctx = crate::module::ForwardCtx::minimal(m);
+            let up = lin.forward(&x, &ctx);
+            let inj_a = TensorOps::uninit(Dtype::F16, vec![HC, m]);
+            let mix_a = TensorOps::call(SemanticKernel::HcMixGateInject)
+                .arg(&normed)
+                .arg(&up)
+                .arg(&winj)
+                .arg(&inj_a)
+                .arg_usize(m)
+                .arg_usize(H)
+                .arg_usize(HC)
+                .aux(&[m, H, HC])
+                .with_shape(Dtype::F16, vec![m, H]);
+            let a_mix = crate::testkit::harvest_f16(&mut gpu, &mix_a).await;
+            let a_inj = crate::testkit::harvest_f16(&mut gpu, &inj_a).await;
+
+            // B：新核单发
+            let pick = owl_kernels::driver::elems::hc_up_mix_f16(m, H);
+            eprintln!("[f3-golden] pick {} grid={:?} block={:?} smem={}", pick.name, pick.shape.grid, pick.shape.block, pick.shape.smem);
+            let (mix_b, inj_b) = lin
+                .forward_g32_up_mix(&x, &normed, &winj, H)
+                .expect("F3 快路应当适用（g32 + AllM + k=256 + hc=4）");
+            let b_mix = crate::testkit::harvest_f16(&mut gpu, &mix_b).await;
+            let b_inj = crate::testkit::harvest_f16(&mut gpu, &inj_b).await;
+
+            let bad_mix = a_mix
+                .iter()
+                .zip(&b_mix)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            let bad_inj = a_inj
+                .iter()
+                .zip(&b_inj)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            let maxd = a_mix
+                .iter()
+                .zip(&b_mix)
+                .map(|(p, q)| ((p - q) as f64).abs())
+                .fold(0.0f64, f64::max);
+            eprintln!(
+                "[f3-golden] m={m}: mixed 不同 {bad_mix}/{} max|Δ|={maxd:.3e} · inj 不同 {bad_inj}/{}",
+                m * H,
+                HC * m
+            );
+            // **落盘给 HF 金标**（python 侧用同一套输入公式重算参考值）
+            {
+                use std::io::Write;
+                let dir = std::path::Path::new("/tmp/f3golden");
+                std::fs::create_dir_all(dir).expect("mkdir /tmp/f3golden");
+                let mut wf = |name: &str, vals: &[half::f16]| {
+                    let mut f = std::fs::File::create(dir.join(name)).expect("create");
+                    for v in vals {
+                        f.write_all(&v.to_le_bytes()).expect("write");
+                    }
+                };
+                let hv = |vals: &[f32]| -> Vec<half::f16> {
+                    vals.iter().map(|x| half::f16::from_f32(*x)).collect()
+                };
+                let lo: Vec<f32> = (0..m * K)
+                    .map(|i| r16(((i as f32) * 0.013).sin() * 0.7))
+                    .collect();
+                let xn_f: Vec<f32> = (0..m * HC * H)
+                    .map(|i| r16(((i as f32) * 0.007).cos() * 0.9))
+                    .collect();
+                let wj_f: Vec<f32> = (0..HC * HC * H)
+                    .map(|i| r16(((i as f32) * 0.003).sin() * 0.02))
+                    .collect();
+                wf(&format!("low_m{m}.f16"), &hv(&lo));
+                wf(&format!("xn_m{m}.f16"), &hv(&xn_f));
+                wf(&format!("wj_m{m}.f16"), &hv(&wj_f));
+                let b_mix_h: Vec<half::f16> =
+                    b_mix.iter().map(|x| half::f16::from_f32(*x)).collect();
+                let b_inj_h: Vec<half::f16> =
+                    b_inj.iter().map(|x| half::f16::from_f32(*x)).collect();
+                wf(&format!("mixed_new_m{m}.f16"), &b_mix_h);
+                wf(&format!("inj_new_m{m}.f16"), &b_inj_h);
+                let a_mix_h: Vec<half::f16> =
+                    a_mix.iter().map(|x| half::f16::from_f32(*x)).collect();
+                wf(&format!("mixed_old_m{m}.f16"), &a_mix_h);
+                eprintln!("[f3-golden] m={m} 已落盘 /tmp/f3golden");
+            }
+            assert_eq!(bad_mix, 0, "F3 mixed 与旧链不逐字节同（m={m}）");
+            assert_eq!(bad_inj, 0, "F3 inj 与旧链不逐字节同（m={m}）");
+        }
+        gpu.close().await.expect("关机");
     }
 
     /// **W4A8 接线门(零 GPU)**:plan → 声明面(a8 键族 want)→ 前向面

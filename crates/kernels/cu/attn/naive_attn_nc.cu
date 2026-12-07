@@ -1139,6 +1139,49 @@ __device__ __forceinline__ void nc_tile_key(
     for (int i = 0; i < DPL; ++i) acc[i] = acc[i] * resc + p * NcTileConv<KVT>::tof(vraw[i]);
 }
 
+// **self 块的 T 直存版 key**（2026-12-10）：split 核把自块 K/V stage 到 shared
+// 复用 `nc_tile_key`；当 KVT 是池字节（fp8=1B）而模型是 bf16(2B) 时，
+// `s_k[e] = k_self[...]` 会**静默窄化**成 1 字节（e4m3 解码后全错）。
+// 本函数按 T 存/读，等价于 non-split 核直读 global 的语义。
+template <typename T, int DPL>
+__device__ __forceinline__ void nc_tile_key_t(
+    const T* __restrict__ s_k, const T* __restrict__ s_v, long long off, int d0,
+    const float* qd, float scale, float& m, float& l, float* acc) {
+    T raw[DPL];
+    const T* kp = s_k + off + d0;
+    if (DPL * (int)sizeof(T) == 8) {
+        *reinterpret_cast<uint2*>(raw) = *reinterpret_cast<const uint2*>(kp);
+    } else if (DPL * (int)sizeof(T) == 16) {
+        *reinterpret_cast<uint4*>(raw) = *reinterpret_cast<const uint4*>(kp);
+    } else {
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) raw[i] = kp[i];
+    }
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) dot += qd[i] * NcConv<T>::tof(raw[i]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    const float ds = dot * scale;
+    const float m_new = fmaxf(m, ds);
+    const float resc = __expf(m - m_new);
+    const float p = __expf(ds - m_new);
+    l = l * resc + p;
+    m = m_new;
+    T vraw[DPL];
+    const T* vp = s_v + off + d0;
+    if (DPL * (int)sizeof(T) == 8) {
+        *reinterpret_cast<uint2*>(vraw) = *reinterpret_cast<const uint2*>(vp);
+    } else if (DPL * (int)sizeof(T) == 16) {
+        *reinterpret_cast<uint4*>(vraw) = *reinterpret_cast<const uint4*>(vp);
+    } else {
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) vraw[i] = vp[i];
+    }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) acc[i] = acc[i] * resc + p * NcConv<T>::tof(vraw[i]);
+}
+
 template <typename T, typename KVT, int DPL>
 __device__ __forceinline__ void nc_attn_tiled(
     const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,
@@ -1332,17 +1375,37 @@ __device__ __forceinline__ void nc_attn_split(
 
     if (split == 0) {
         __syncthreads();
-        for (int e = tid; e < t_rows * d_dim; e += nthreads) {
-            const int st = e / d_dim;
-            const int d = e - st * d_dim;
-            s_k[e] = k_self[((long long)st * kv_heads + kvh) * d_dim + d];
-            s_v[e] = v_self[((long long)st * kv_heads + kvh) * d_dim + d];
-        }
-        __syncthreads();
-        const int slo = sub * t_rows / nsub;
-        const int shi = (sub + 1) * t_rows / nsub;
-        for (int j = slo; j < shi; ++j) {
-            nc_tile_key<KVT, DPL>(s_k, s_v, (long long)j * d_dim, d0, qd, scale, m, l, acc);
+        if (sizeof(KVT) == sizeof(T)) {
+            // bf16 池：自块与池同宽，直接 stage 进池槽（旧行为，逐位不变）
+            for (int e = tid; e < t_rows * d_dim; e += nthreads) {
+                const int st = e / d_dim;
+                const int d = e - st * d_dim;
+                s_k[e] = k_self[((long long)st * kv_heads + kvh) * d_dim + d];
+                s_v[e] = v_self[((long long)st * kv_heads + kvh) * d_dim + d];
+            }
+            __syncthreads();
+            const int slo = sub * t_rows / nsub;
+            const int shi = (sub + 1) * t_rows / nsub;
+            for (int j = slo; j < shi; ++j) {
+                nc_tile_key<KVT, DPL>(s_k, s_v, (long long)j * d_dim, d0, qd, scale, m, l, acc);
+            }
+        } else {
+            // fp8 池：自块仍是模型 dtype(bf16) ⇒ 另开 T 直存区（merge 区之后），
+            // 否则 bf16→u8 会静默窄化（= 本 bug 的根因）。
+            T* s_kt = reinterpret_cast<T*>(s_merge + (long long)nwarp * (d_dim + 2));
+            T* s_vt = s_kt + (long long)t_rows * d_dim;
+            for (int e = tid; e < t_rows * d_dim; e += nthreads) {
+                const int st = e / d_dim;
+                const int d = e - st * d_dim;
+                s_kt[e] = k_self[((long long)st * kv_heads + kvh) * d_dim + d];
+                s_vt[e] = v_self[((long long)st * kv_heads + kvh) * d_dim + d];
+            }
+            __syncthreads();
+            const int slo = sub * t_rows / nsub;
+            const int shi = (sub + 1) * t_rows / nsub;
+            for (int j = slo; j < shi; ++j) {
+                nc_tile_key_t<T, DPL>(s_kt, s_vt, (long long)j * d_dim, d0, qd, scale, m, l, acc);
+            }
         }
     }
 
@@ -1390,6 +1453,30 @@ extern "C" __global__ void owl_naive_attn_nc_split_bf16(
             ring_cap, nsplit, partial);
     } else if (dpl == 8) {
         nc_attn_split<__nv_bfloat16, __nv_bfloat16, 8>(
+            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
+            ring_cap, nsplit, partial);
+    } else {
+        __trap();
+    }
+}
+
+// ---- fp8 前缀池的 split 变体(2026-12-10):KVT=unsigned char(e4m3 字节) ----
+// 与 bf16 split 同体、同 partial 布局;KVT 仅换 `nc_tile_load`/`NcTileConv` 的
+// 解释面(见 NcTileConv<unsigned char>)。dp8 档:前缀池 e4m3 是 bf16 的一半带宽,
+// 却因为没有 split 臂而只能走单块 non-split(实测 185 µs/发 vs split 11.8 µs)。
+extern "C" __global__ void owl_naive_attn_nc_split_fp8kv_bf16(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_self,
+    const __nv_bfloat16* __restrict__ v_self, const unsigned char* __restrict__ kc,
+    const unsigned char* __restrict__ vc, const float* __restrict__ kv_len_p,
+    int q_heads, int kv_heads, int d_dim, int page, int x, int ring_cap,
+    int nsplit, float* __restrict__ partial) {
+    const int dpl = d_dim >> 5;
+    if (dpl == 4) {
+        nc_attn_split<__nv_bfloat16, unsigned char, 4>(
+            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
+            ring_cap, nsplit, partial);
+    } else if (dpl == 8) {
+        nc_attn_split<__nv_bfloat16, unsigned char, 8>(
             q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
             ring_cap, nsplit, partial);
     } else {

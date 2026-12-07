@@ -131,6 +131,13 @@ extern "C" __global__ void owl_hc_inject_f16(
 #ifndef HC_MIX_COL
 #define HC_MIX_COL 512
 #endif
+// mix+inject 合流核的列段：**一列一线程**（2026-12-10）。
+// 旧 8 列/线程 + 512 列/CTA ⇒ H=2048 时每 token 只有 64 个活跃线程
+// （4 CTA × 64），全图仅 ~40 warp；本档 256 列/CTA、256 线程全活，
+// 每 token 8 CTA ⇒ 320 warp。每 d 的 c 求和序/舍入点不变 ⇒ 逐位一致。
+#ifndef HC_MIX_INJ_COL
+#define HC_MIX_INJ_COL 256
+#endif
 
 extern "C" __global__ void __launch_bounds__(128) owl_hc_mix_gate_f16(
     const __half* __restrict__ xn,  // [T, HC*H]（拼接缓冲）
@@ -214,49 +221,66 @@ extern "C" __global__ void __launch_bounds__(256) owl_hc_mix_gate_inject_f16(
     __shared__ float red[4][32];
 
     // ---- mix gate 段（与 owl_hc_mix_gate_f16 逐位同式）----
+    // decode/verify（T≤16）：一列一线程，256 列/CTA，填满 256 线程；
+    // prefill（T>16）：保留旧 **8 列/线程 / 512 列/CTA** 的向量路径
+    // （大批 token 时 CTA 已足够多，uint4 合并读更省指令）。
+    // 两条路的每个 d 都只跨 c 顺序求和，舍入点相同 ⇒ 逐位一致。
     const __half* u = up + token * hc * h;
-    const size_t d0 = (size_t)blockIdx.y * HC_MIX_COL;
+    const size_t col = (t > 16) ? 512 : HC_MIX_INJ_COL;
+    const size_t d0 = (size_t)blockIdx.y * col;
     if (d0 < h) {
-        size_t d1 = d0 + HC_MIX_COL;
+        size_t d1 = d0 + col;
         if (d1 > h) d1 = h;
-        const size_t nvec = d1 & ~(size_t)7;
         const int tid = (int)threadIdx.x;
         const int nthreads = (int)blockDim.x;
         const float inv = 1.0f / (float)hc;
-        for (size_t d = d0 + (size_t)tid * 8; d < nvec; d += (size_t)nthreads * 8) {
-            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            const __half* bx0 = xn + token * hc * h + d;
-            const __half* bu0 = u + d;
-            uint4 vx[4], vu[4];
+        if (t > 16) {
+            const size_t nvec = d1 & ~(size_t)7;
+            for (size_t d = d0 + (size_t)tid * 8; d < nvec; d += (size_t)nthreads * 8) {
+                float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                const __half* bx0 = xn + token * hc * h + d;
+                const __half* bu0 = u + d;
+                uint4 vx[4], vu[4];
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const bool ok = (size_t)c < hc;
-                vx[c] = ok ? *reinterpret_cast<const uint4*>(bx0 + (size_t)c * h)
-                           : make_uint4(0, 0, 0, 0);
-                vu[c] = ok ? *reinterpret_cast<const uint4*>(bu0 + (size_t)c * h)
-                           : make_uint4(0, 0, 0, 0);
-            }
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const __half* hx = reinterpret_cast<const __half*>(&vx[c]);
-                const __half* hu = reinterpret_cast<const __half*>(&vu[c]);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const float g = 1.0f / (1.0f + __expf(-__half2float(hu[e])));
-                    acc[e] = fmaf(__half2float(hx[e]), g, acc[e]);
+                for (int c = 0; c < 4; ++c) {
+                    vx[c] = *reinterpret_cast<const uint4*>(bx0 + (size_t)c * h);
+                    vu[c] = *reinterpret_cast<const uint4*>(bu0 + (size_t)c * h);
                 }
-            }
-            __half* dst = out + token * h + d;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) dst[e] = __float2half(acc[e] * inv);
-        }
-        for (size_t d = (nvec > d0 ? nvec : d0) + (size_t)tid; d < d1; d += (size_t)nthreads) {
-            float acc = 0.0f;
-            for (size_t c = 0; c < hc && c < 4; ++c) {
-                const float g = 1.0f / (1.0f + __expf(-__half2float(u[c * h + d])));
-                acc = fmaf(__half2float(xn[token * hc * h + c * h + d]), g, acc);
+                for (int c = 0; c < 4; ++c) {
+                    const __half* hx = reinterpret_cast<const __half*>(&vx[c]);
+                    const __half* hu = reinterpret_cast<const __half*>(&vu[c]);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float g = 1.0f / (1.0f + __expf(-__half2float(hu[e])));
+                        acc[e] = fmaf(__half2float(hx[e]), g, acc[e]);
+                    }
+                }
+                __half* dst = out + token * h + d;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dst[e] = __float2half(acc[e] * inv);
             }
-            out[token * h + d] = __float2half(acc * inv);
+            for (size_t d = (nvec > d0 ? nvec : d0) + (size_t)tid; d < d1;
+                 d += (size_t)nthreads) {
+                float acc = 0.0f;
+                for (size_t c = 0; c < hc && c < 4; ++c) {
+                    const float g = 1.0f / (1.0f + __expf(-__half2float(u[c * h + d])));
+                    acc = fmaf(__half2float(xn[token * hc * h + c * h + d]), g, acc);
+                }
+                out[token * h + d] = __float2half(acc * inv);
+            }
+        } else {
+            for (size_t d = d0 + (size_t)tid; d < d1; d += (size_t)nthreads) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float g =
+                        1.0f / (1.0f + __expf(-__half2float(u[(size_t)c * h + d])));
+                    acc = fmaf(__half2float(xn[token * hc * h + (size_t)c * h + d]), g,
+                               acc);
+                }
+                out[token * h + d] = __float2half(acc * inv);
+            }
         }
     }
 

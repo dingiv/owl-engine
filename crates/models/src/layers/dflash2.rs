@@ -414,18 +414,32 @@ impl DfAttn {
         // 前缀页,总 K/V 流量不增;四个 split 把 16 CTA 拉到 64 CTA。
         // 长 ctx 同样受益(每 CTA 页数变少,不是 q-head 重读)。
         let group = self.hq / self.hkv.max(1);
+        // 2026-12-10：fp8 前缀池的 split 臂（`NaiveAttnNcSplitFp8kv`）已实现，
+        // 但实测接受率 1.62 vs 1.95（同 KV 的非 split 档）⇒ **待 parity 门**，
+        // 暂不启用（先只放 bf16 池；核保留可单测）。见
+        // roadmap.local/2026-12-10-draft-fp8-kv-现状与施工单.md §8。
+        // TEMP parity probe(2026-12-10)：fp8 池强制走 fp8 split 核但 nsplit=1
+        // （等价于 non-split 的单块语义）⇒ 若接受率回到 1.95，说明 KVT 解释面
+        // 正确、问题在 multi-split；否则是核内算术。
         let nsplit = if self.dt == Dtype::BF16
-            && self.kv_dt == Dtype::BF16
+            && matches!(self.kv_dt, Dtype::BF16 | Dtype::F8E4M3)
             && self.hd == 128
             && t <= 16
             && group == 8 // Qwen4 draft 16H/2KV;27B 32H/8KV 保持单核待门
         {
+            // 2026-12-10 ncu：grid (t,hkv,nsplit)=40 块 / 84 SM ⇒ waves=0.48；
+            // 但实测 nsplit=8 **灾难性变慢**（decode 13 t/s）——前缀页少时有空 split，
+            // merge 端 l→0/NaN，draft 全废。**保持 4**（详见施工单 §9）。
             4usize.min(group)
         } else {
             1
         };
         if nsplit > 1 {
-            let partial = TensorOps::call(SemanticKernel::NaiveAttnNcSplit)
+            let partial = TensorOps::call(if self.kv_dt == Dtype::F8E4M3 {
+                SemanticKernel::NaiveAttnNcSplitFp8kv
+            } else {
+                SemanticKernel::NaiveAttnNcSplit
+            })
                 .arg(&q)
                 .arg(&k.reshape(vec![t, self.hkv, self.hd]))
                 .arg(&v.reshape(vec![t, self.hkv, self.hd]))

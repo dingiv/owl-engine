@@ -171,6 +171,8 @@ pub struct SparseMoe {
     paged: Option<paged::PagedSpec>,
     shared: Mlp,
     shared_gate: Weight,
+    /// 融合档（构造期定形；见 [`MoeFusion`]）
+    fusion: MoeFusion,
 }
 
 /// expert 权重的两种形态：全驻留 bank / host store + K 槽（Paged）。
@@ -180,6 +182,12 @@ enum BankMode {
 }
 
 impl SparseMoe {
+    /// **选融合档**（链式；构造期一次定形）。默认 `MoeFusion::Off`。
+    pub fn with_fusion(mut self, fusion: MoeFusion) -> Self {
+        self.fusion = fusion;
+        self
+    }
+
     pub fn new(spec: MoeSpec, plan: QuantPlan) -> Self {
         Self::build(spec, plan, false, None)
     }
@@ -226,6 +234,8 @@ impl SparseMoe {
             shared,
             // shared gate 也是 F32（单个 logit，不能先降到 f16 再 sigmoid）。
             shared_gate: Weight::new_typed("mlp.shared_expert_gate", vec![1, h], Dtype::F32),
+            // 默认老路；Qwen4 装配处用 `.with_fusion(MoeFusion::Fused)` 打开快速路
+            fusion: MoeFusion::Off,
         }
     }
 
@@ -497,6 +507,22 @@ fn add_shared(
     routed.add(&gated_shared)
 }
 
+/// **MoE 快速路选择（构造期定形，运行期零分支翻档）**
+///
+/// 2026-12-10 用户裁决：**老路必须原样保留**，快速路只给 Qwen4-35B-A3B
+/// （`format=qwen4`）的装配处开。任何新融合都只能加在 `Fused` 分支里，
+/// 不得改动 `Off` 分支的节点图 —— 这样 Qwen3.8-27B / 其它 MoE 模型的行为
+/// 与提交前逐字一致（可随时用 `with_fusion(MoeFusion::Off)` 回退）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MoeFusion {
+    /// 老路（默认）：route→offsets→dispatch→gsrc×2→down→combine→add_shared
+    #[default]
+    Off,
+    /// Qwen4-35B-A3B 快速路：在这里逐步加融合节点（当前与 Off 同图，
+    /// 差异只在后续刀：route 写 off / gate|up 合一 / combine+add_shared 合一）
+    Fused,
+}
+
 impl Module for SparseMoe {
     fn forward(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         let xsh = xs.shape();
@@ -522,7 +548,7 @@ impl Module for SparseMoe {
         // prefill（T > 8）保旧两发（tiled 核 + 标量核，节点不是瓶颈）。
         let e = self.spec.num_experts;
         let fused = if t <= 8 {
-            let lg = router_sg_logits(&x32, &self.router.decl(), &self.shared_gate.decl());
+            let lg = router_sg_logits_f16(&x16, &self.router.decl(), &self.shared_gate.decl());
             if lg.is_poisoned() {
                 return lg.reshape(xsh.to_vec());
             }
@@ -546,6 +572,7 @@ impl Module for SparseMoe {
                         e + 1,
                         layer,
                         ps,
+                        self.fusion == MoeFusion::Fused,
                     ),
                     None => paged::routed_forward_paged_pre(
                         self.spec,
@@ -554,6 +581,7 @@ impl Module for SparseMoe {
                         &self.router.decl(),
                         layer,
                         ps,
+                        self.fusion == MoeFusion::Fused,
                     ),
                 },
                 None => TensorOps::poisoned(
@@ -574,22 +602,59 @@ impl Module for SparseMoe {
 
         // shared expert：跟随模型 dtype；输出铸到路由核的 F16 域再相加。
         // **x16/x32 复用**（2026-12-09）：上方路由已一次算好，这里不再重化。
-        let shared = self.shared.forward(&x2, ctx);
+        //
+        // **F2b 融合**（2026-12-10）：Fused 档先算 gate_up，再试「shared-down +
+        // add_shared 合成一发」（g32 epilogue，逐位等价旧链）；不适用（非 g32
+        // 档 / m 越窗 / dtype 不符）就原路 `forward_down → add_shared`。
+        //
+        // **Off 档必须逐字保留旧图的建节序**（共享专家 → sg → add_shared）：
+        // 用户裁决“老路原样保留”是包括节点的**创建次序**（影响块复用/行号），
+        // 所以两档各自写一遍 sg 来源，不做“先算 sg 再分支”的合并。
         // sg 的来源随路由档：合流档 = `[T, E+1]` 的末列（stride=E+1, col=E），
         // 旧档 = 单独一发 `[T,1]`（stride=1, col=0）。
-        let (sg_logits, sg_stride, sg_col) = match &fused {
-            Some(lg) => (lg.clone(), e + 1, e),
-            None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+        let y16 = match self.fusion {
+            MoeFusion::Fused => {
+                let h = self.shared.forward_gate_up(&x2, ctx);
+                let (sg_logits, sg_stride, sg_col) = match &fused {
+                    Some(lg) => (lg.clone(), e + 1, e),
+                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                };
+                match self.shared.forward_down_add_shared(
+                    &h,
+                    &routed,
+                    &sg_logits,
+                    sg_stride,
+                    sg_col,
+                ) {
+                    Some(y) => y,
+                    None => add_shared(
+                        &routed,
+                        &self.shared.forward_down(&h, ctx),
+                        &sg_logits,
+                        sg_stride,
+                        sg_col,
+                        t,
+                        self.spec.hidden,
+                    ),
+                }
+            }
+            MoeFusion::Off => {
+                let shared = self.shared.forward(&x2, ctx);
+                let (sg_logits, sg_stride, sg_col) = match &fused {
+                    Some(lg) => (lg.clone(), e + 1, e),
+                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                };
+                add_shared(
+                    &routed,
+                    &shared,
+                    &sg_logits,
+                    sg_stride,
+                    sg_col,
+                    t,
+                    self.spec.hidden,
+                )
+            }
         };
-        let y16 = add_shared(
-            &routed,
-            &shared,
-            &sg_logits,
-            sg_stride,
-            sg_col,
-            t,
-            self.spec.hidden,
-        );
         let y = if xs.dtype == Dtype::BF16 {
             crate::layers::cast_16(&y16, Dtype::BF16)
         } else {
@@ -635,6 +700,14 @@ impl FeedForward {
     /// Paged 档：E-bank 不进显存（host store + K 槽由引擎注入）。
     pub fn moe_paged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
         Self::SparseMoe(SparseMoe::new_paged(spec, plan, paged))
+    }
+
+    /// 转发融合档到内部 `SparseMoe`（非 MoE 的稠密层不受影响）。
+    pub fn with_moe_fusion(self, fusion: MoeFusion) -> Self {
+        match self {
+            Self::SparseMoe(m) => Self::SparseMoe(m.with_fusion(fusion)),
+            other => other,
+        }
     }
 
     /// Paged + **shared expert 合并档**（Qwen4 单卡生产档：gate|up 一条 bank）
@@ -820,6 +893,36 @@ pub fn router_sg_logits(
         .with_shape(Dtype::F32, vec![t, e + 1])
 }
 
+/// **router + shared-gate（f16 激活版）**：直接吃 `x16`，省掉 `cast_f16_f32` 一发
+/// 与一半读字节；与 f32 版**逐位等价**（f16→f32 是精确提升，归约次序相同）。
+pub fn router_sg_logits_f16(
+    x16: &TensorOps,
+    router: &TensorOps,
+    shared_gate: &TensorOps,
+) -> TensorOps {
+    let xs = x16.shape();
+    let ws = router.shape();
+    let ss = shared_gate.shape();
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![1, 1], detail);
+    if xs.len() != 2 || ws.len() != 2 || ss.len() != 2 || ss != [1, xs[1]] || ws[1] != xs[1] {
+        return bad(format!("router_sg_logits_f16: 形状不符 x {xs:?} / w {ws:?} / sg {ss:?}"));
+    }
+    let (t, k) = (xs[0], xs[1]);
+    let e = ws[0];
+    if !(1..=8).contains(&t) {
+        return bad(format!("router_sg_logits_f16: 只接 T ∈ [1,8]，得 T={t}"));
+    }
+    TensorOps::call(SemanticKernel::RouterSgLogitsF16)
+        .arg(x16)
+        .arg(router)
+        .arg(shared_gate)
+        .arg_i32(t as i32)
+        .arg_i32(k as i32)
+        .arg_i32(e as i32)
+        .aux(&[t, k, e])
+        .with_shape(Dtype::F32, vec![t, e + 1])
+}
+
 /// 声明一次 MoE 路由：`logits [T,E] f32 → out [T,2K] f32`。
 ///
 /// 约束（与 driver/核同源）：`E ∈ [1,1024]`、`K ∈ [1,32]`、`tokens >= 1`。
@@ -847,33 +950,63 @@ pub fn route_strided(
     top_k: usize,
     norm_topk: bool,
 ) -> TensorOps {
+    let (all, _off) = route_strided_off(logits, tokens, experts, lstride, top_k, norm_topk);
+    if all.is_poisoned() {
+        return all;
+    }
+    all.slice_view(0, vec![2, route_slots(tokens, top_k)])
+}
+
+/// 同 [`route_strided`]，额外返回核内顺手写好的 `off[E+1]`
+/// （`off[e]` = expert e 的起始槽，`off[E]` = slots；与 `offsets` 核逐位同值）。
+pub fn route_strided_off(
+    logits: &TensorOps,
+    tokens: usize,
+    experts: usize,
+    lstride: usize,
+    top_k: usize,
+    norm_topk: bool,
+) -> (TensorOps, TensorOps) {
     let ls = logits.shape();
     let slots = route_slots(tokens, top_k);
     let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![2, slots], detail);
+    // 毒化时 off 也一起毒化（调用方 `is_poisoned` 会短路，不会读到它）
+    let bad2 = |detail: String| {
+        (
+            bad(detail),
+            TensorOps::poisoned(Dtype::F32, vec![experts + 1], String::from("route: off 未产出")),
+        )
+    };
     if experts == 0 || top_k == 0 || top_k > experts {
-        return bad(format!(
+        return bad2(format!(
             "route: 需要 1 <= K <= E，得 E={experts}, K={top_k}"
         ));
     }
     if experts > ROUTER_MAX_EXPERTS || top_k > ROUTER_MAX_TOP_K {
-        return bad(format!(
+        return bad2(format!(
             "route: 核上限 E <= {ROUTER_MAX_EXPERTS}、K <= {ROUTER_MAX_TOP_K}，得 E={experts}, K={top_k}"
         ));
     }
     if ls.len() != 2 || ls[0] != tokens || ls[1] != lstride {
-        return bad(format!(
+        return bad2(format!(
             "route: logits {ls:?} ≠ [{tokens},{lstride}]（行跨步 = 声明的列数）"
         ));
     }
     if lstride < experts {
-        return bad(format!(
+        return bad2(format!(
             "route: lstride={lstride} < experts={experts}（前 E 列必须装得下）"
         ));
     }
     if logits.dtype != Dtype::F32 {
-        return bad(format!("route: logits 必须是 F32，得到 {:?}", logits.dtype));
+        return bad2(format!("route: logits 必须是 F32，得到 {:?}", logits.dtype));
     }
-    TensorOps::call(SemanticKernel::MoeRouterF32)
+    // **offsets 折进 route**（2026-12-10）：核顺手写 `off[E+1]`
+    // （off[e]=起始槽、off[E]=slots），与独立 `offsets` 核逐位同值。
+
+    // **单缓冲三段**（2026-12-10）：weights ‖ ids ‖ off 同一节点输出块，
+    // off 才是**真输出**（不再用 inout 参数 —— 那样分配器跟踪不到，会被踩）。
+    let total = 2 * slots + experts + 1;
+    let routed = TensorOps::call(SemanticKernel::MoeRouterF32)
         .arg(logits)
         .arg_i32(tokens as i32)
         .arg_i32(experts as i32)
@@ -881,7 +1014,9 @@ pub fn route_strided(
         .arg_i32(top_k as i32)
         .arg_i32(if norm_topk { 1 } else { 0 })
         .aux(&[tokens, experts, top_k])
-        .with_shape(Dtype::F32, vec![2, slots])
+        .with_shape(Dtype::F32, vec![total]);
+    let off = routed.slice_view(2 * slots, vec![experts + 1]);
+    (routed, off)
 }
 
 /// dispatch 单缓冲区 `[3·T·K]` 的三段语义下标（唯一布局源）。
