@@ -126,12 +126,16 @@ impl HyperConnection {
         );
         assert!(eps.is_finite() && eps > 0.0, "HyperConnection: eps 非法");
         let width = hc * hidden;
+        let mut down = Linear::new(role.down_key(), lowrank, width, plan);
+        // HC down 的 scale_silu 可折进隔离版 Marlin 最终 C 写回；
+        // 仅 AWQ Marlin 臂生效，m=1 的 g32 GEMV 仍走外部 scale_silu。
+        down.set_marlin_scale_silu(1.0 / hc as f32);
         Self {
             role,
             hc_norm: Weight::new(role.norm_key(), vec![width]),
             // 低秩件按计划走（`W4A16` ⇒ marlin g128；其余计划回落 F16）：
             // `Linear::new` 内部按 `marlin_eligible` 分流，形状不符自动留 F16。
-            down: Linear::new(role.down_key(), lowrank, width, plan),
+            down,
             up: Linear::new(role.up_key(), width, lowrank, plan),
             block_inject: role.block_key().map(|k| Weight::new(k, vec![hc, width])),
             hc,
@@ -311,8 +315,11 @@ impl HyperConnection {
             Some(v) => v,
             None => {
                 let d = self.down.forward(&normed, ctx);
-                // scale→silu 双小核合一（2026-12-09；F16 臂，逐位等价旧链）
-                if d.dtype == crate::contract::Dtype::F16 {
+                // **marlin epi 档**（feat/marlin-epi，2026-12-10 从 B 卷薅来）：
+                // AWQ Marlin 臂的 scale_silu 已在 GEMM epilogue 内做完 ⇒ 不再补核。
+                if self.down.marlin_scale_silu_applies(t) {
+                    d
+                } else if d.dtype == crate::contract::Dtype::F16 {
                     crate::layers::scale_silu16(&d, inv_hc)
                 } else {
                     scale16(&d, inv_hc).silu()

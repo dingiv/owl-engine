@@ -8,6 +8,7 @@ use crate::contract::{LaunchMsg, OpError};
 pub use super::BlockRef;
 pub use crate::family::marlin::GEMM_W4A16;
 pub use crate::family::marlin::GEMM_W4A16_AWQ;
+pub use crate::family::marlin::GEMM_W4A16_AWQ_SCALE_SILU;
 pub use crate::family::marlin::GEMM_W4A16_BF16;
 pub use crate::family::marlin::GEMM_W4A8_AWQ;
 
@@ -21,6 +22,9 @@ pub const SIG_AWQ: &str = "T,T,O,T,T,T,T,sz,sz,sz,sz";
 /// W4A8 × AWQ 臂签名(kU4 has_zp + int8 激活:zeros 后插 `a_scales`,
 /// 8 Block + 4 sz)。A 槽 = 字节承载(U8 线事实;int8 语义在核侧)
 pub const SIG_W4A8: &str = "T,T,O,T,T,T,T,T,sz,sz,sz,sz";
+
+/// AWQ + scale_silu epilogue 签名：与 AWQ 同 7 Block + 4 sz，末尾加 f32 scale。
+pub const SIG_AWQ_SCALE: &str = "T,T,O,T,T,T,T,sz,sz,sz,sz,F32Bits";
 
 /// `parse_gemm`(f16/bf16 臂)取用的槽名(声明序) —— F3 成对律;
 /// `client::tests::parse_slots_are_exactly_declared` 逐字锁死。
@@ -50,6 +54,22 @@ pub const PARSE_SLOTS_AWQ: &[&str] = &[
     "k",
     "n",
     "groupsize",
+];
+
+/// `parse_gemm_awq_scale` 取用的槽名（AWQ + scale）。
+pub const PARSE_SLOTS_AWQ_SCALE: &[&str] = &[
+    "a",
+    "b",
+    "out",
+    "scales",
+    "zeros",
+    "ws",
+    "c_tmp",
+    "m",
+    "k",
+    "n",
+    "groupsize",
+    "scale",
 ];
 
 /// `parse_gemm_w4a8_awq` 取用的槽名 —— 同律(W4A8 臂再插 `a_scales`)。
@@ -152,6 +172,13 @@ pub fn parse_gemm_awq(msg: &LaunchMsg) -> Result<MarlinCall, OpError> {
         groupsize: s.u64("groupsize")? as i32,
         bf16: false,
     })
+}
+
+/// AWQ + scale_silu epilogue 解析：AWQ 槽 + 末尾 `scale` f32。
+pub fn parse_gemm_awq_scale(msg: &LaunchMsg) -> Result<(MarlinCall, f32), OpError> {
+    let call = parse_gemm_awq(msg)?;
+    let s = crate::client::NamedSlots::new(msg)?;
+    Ok((call, s.f32("scale")?))
 }
 
 /// W4A8 × AWQ 臂解析(kU4 has_zp **且** int8 激活:**7 Block** = AWQ 槽表后
