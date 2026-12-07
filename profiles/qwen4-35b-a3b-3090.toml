@@ -91,9 +91,9 @@ disk_pool_size = 0
 kv_dtype = "int8"
 
 [store.ple]
-# **pinned**（2026-12-11 实测，4080 同族）：mmap 每步 PLE gather 缺页
-# 1.6–2.2 ms（propose→verify 之间的 host 空档主因）；pinned 后 ~0.15 ms
-# （decode +24% / prefill ×2）。代价 = boot +~38 s、~19.5 GiB pinned host。
+# **pinned**（2026-12-10 随 A 卷 8488ff47 薅入）：mmap 每步 PLE gather 缺页
+# 1.6–2.2 ms（propose→verify 之间的 host 空档主因）；pinned 后 ~0.15 ms。
+# 代价 = boot +~38 s、~19.5 GiB pinned host（本机 108 GB 可承受）。
 table = "pinned"
 
 [store.gdn]

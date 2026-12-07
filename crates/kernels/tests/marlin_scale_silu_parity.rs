@@ -95,5 +95,12 @@ fn marlin_scale_silu_epi_matches_chain() {
     stream.synchronize().unwrap();
     let bad = refv.iter().zip(&got).filter(|(a, b)| a != b).count();
     eprintln!("[marlin-epi] scale_silu 不同 {bad}/{} 元素", refv.len());
+    for i in [0usize, 1, 2, 255, 256, 257, 1023, 1279] {
+        eprintln!(
+            "[marlin-epi]   i={i} ref={:.6} got={:.6}",
+            half::f16::from_bits(refv[i]).to_f32(),
+            half::f16::from_bits(got[i]).to_f32()
+        );
+    }
     assert_eq!(bad, 0, "Marlin scale_silu epilogue 与旧链不逐位一致");
 }

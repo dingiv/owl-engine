@@ -190,4 +190,30 @@ extern "C" __global__ void owl_moe_router_f32(
         ow[j] = sel_val[j] / sel_sum;
         oi[j] = (float)sel_idx[j];
     }
+
+    // ⑤ **offsets 折进本核**（2026-12-10）：ids 已在 shared，直方图 + 前缀和
+    // 只会算出与 `owl_moe_offsets_f32` **逐位相同**的整数（计数 → 升序前缀和），
+    // 下游 dispatch/gather 直接用 ⇒ 每步省一发。
+    // off[e] = 起始槽，off[E] = slots。
+    // off 段写在**同一输出缓冲**的第三段（off[e]=起始槽、off[E]=slots）
+    float* off = out + (size_t)2 * (size_t)t * (size_t)k;
+    // 计数**并行**（每线程管 e/blockDim 个 expert，各扫 k 次），
+    // 前缀和仍由 thread0 串行做（e ≤ 1024 个加法，~0.3µs），
+    // 与 `owl_moe_offsets_f32` 的整数结果逐位相同。
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        int cnt = 0;
+        for (int j = 0; j < k; ++j) {
+            if (sel_idx[j] == i) ++cnt;
+        }
+        p[i] = (float)cnt;   // 复用共享 p[]（概率已用完）
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int i = 0; i < e; ++i) {
+            off[i] = (float)acc;
+            acc += (int)p[i];
+        }
+        off[e] = (float)acc;
+    }
 }

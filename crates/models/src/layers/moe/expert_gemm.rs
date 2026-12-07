@@ -853,6 +853,14 @@ pub fn moe_expert_gate_up_silu_w4a16(
             "moe_expert_gate_up_silu_w4a16: src_row 只接 v2 几何（cols%256 / groups%8 / rows%32）"
         ));
     }
+    // **gsrc 档**（B 卷的分派表会走这里）：本卷的 gsrc 是**独立入口**
+    // `..._v2_gsrc_f16`（同一份 `gu2_body<1>` 模板，编译期内联），不是给
+    // v2 入口加运行期 flag —— 参数表不同，混用会静默错位。
+    if let Some(src) = src_row {
+        return moe_expert_gate_up_silu_w4a16_gsrc(
+            xe, off, src, wg, sg, zg, wu, su, zu, n, rows, cols, experts,
+        );
+    }
     let k = if v2 {
         SemanticKernel::MoeExpertGateUpSiluW4a16V2F16
     } else {
@@ -879,6 +887,59 @@ pub fn moe_expert_gate_up_silu_w4a16(
         call = call.arg(src).arg_i32(gsrc as i32);
     }
     call.aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **gate|up|SiLU 单核 + A 行 gather**（F6，2026-12-10）：与
+/// [`moe_expert_gate_up_silu_w4a16`] 同算术同几何，只是 A 行由 `src_row` 取
+/// （刀 A 的「gather 折进 GEMM」档）⇒ Qwen4 decode/verify 从
+/// `gsrc×2 + silu_mul`（3 发）降到 **1 发**，且 x 行只 stage 一次。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gate_up_silu_w4a16_gsrc(
+    xe: &TensorOps,
+    off: &TensorOps,
+    src_row: &TensorOps,
+    wg: &TensorOps,
+    sg: &TensorOps,
+    zg: &TensorOps,
+    wu: &TensorOps,
+    su: &TensorOps,
+    zu: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if src_row.dtype != Dtype::F32 || src_row.shape() != [n] {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16_gsrc: src_row 需 F32 [{n}]，得到 {:?} {:?}",
+            src_row.dtype,
+            src_row.shape()
+        ));
+    }
+    if cols % 256 != 0 || (cols / 32) % 8 != 0 || rows % 32 != 0 {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16_gsrc: 形状前提不成立（cols={cols} rows={rows}）"
+        ));
+    }
+    let groups = cols / 32;
+    TensorOps::call(SemanticKernel::MoeExpertGateUpSiluW4a16V2GsrcF16)
+        .arg(xe)
+        .arg(off)
+        .arg(src_row)
+        .arg(wg)
+        .arg(sg)
+        .arg(zg)
+        .arg(wu)
+        .arg(su)
+        .arg(zu)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .aux(&[n, rows, cols, groups, experts])
         .with_shape(Dtype::F16, vec![n, rows])
 }
 

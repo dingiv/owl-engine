@@ -882,6 +882,7 @@ pub fn routed_forward_paged(
         RouteInput::Router(router),
         layer,
         paged,
+        false,
     )
 }
 
@@ -894,6 +895,7 @@ pub fn routed_forward_paged_pre(
     router: &TensorOps,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -903,6 +905,7 @@ pub fn routed_forward_paged_pre(
         RouteInput::Router(router),
         layer,
         paged,
+        fused,
     )
 }
 
@@ -917,6 +920,7 @@ pub fn routed_forward_paged_pre_logits(
     lstride: usize,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -926,6 +930,7 @@ pub fn routed_forward_paged_pre_logits(
         RouteInput::Logits { logits, stride: lstride },
         layer,
         paged,
+        fused,
     )
 }
 
@@ -975,6 +980,7 @@ pub fn routed_forward_paged_prepared(
         RouteInput::Prepared { weights, ids },
         layer,
         paged,
+        false,
     )
 }
 
@@ -998,6 +1004,7 @@ fn routed_forward_paged_impl(
     route: RouteInput<'_>,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     let t: usize = if xsh.is_empty() {
         0
@@ -1054,6 +1061,10 @@ fn routed_forward_paged_impl(
     };
     let single = waves == 1;
 
+    // **off 复用**（2026-12-10）：Router/Logits 档由 route 核顺手写 off[E+1]，
+    // 下面 all_resident 分支直接用它（省一发；与 offsets 核逐位同值）。
+    let mut off_fused: Option<TensorOps> = None;
+
     // router（F32 权重 + F32 激活）→ 平面 [2, T·K]（权重 ‖ id）
     let (weights, ids) = match route {
         RouteInput::Router(router) => {
@@ -1070,7 +1081,7 @@ fn routed_forward_paged_impl(
             )
         }
         RouteInput::Logits { logits, stride } => {
-            let routed = crate::layers::moe::route_strided(
+            let (routed, _off_unused) = crate::layers::moe::route_strided_off(
                 logits,
                 t,
                 spec.num_experts,
@@ -1078,6 +1089,7 @@ fn routed_forward_paged_impl(
                 k,
                 spec.norm_topk_prob,
             );
+            let _ = &off_fused; // 暂不使用（见施工单 §11：接线错过一次，已回滚）
             (
                 routed.slice_view(0, vec![entries]),
                 routed.slice_view(entries, vec![entries]),
@@ -1153,7 +1165,13 @@ fn routed_forward_paged_impl(
         // K = E：槽表即全量 bank ⇒ 不落户/不搬页（plan/copy 全省）。
         // dispatch/GEMM/combine 与 `routed_forward` 同一组节点 ⇒ FP8 档与
         // 全驻留 **逐位一致**（门在 gpu_tests::paged_all_resident_matches_full）。
-        let off = offsets(&ids, spec.num_experts, entries);
+        // **off 复用**（2026-12-10）：route 与自己同一节点输出块的第三段
+        // （真输出 ⇒ 分配器跟踪得到，不会像 inout 参数那样被踩）；
+        // 仅在 ids **未被 cpu_share mask** 时可用。
+        let off = match (&off_fused, &cpu_finish) {
+            (Some(o), None) => o.clone(),
+            _ => offsets(&ids, spec.num_experts, entries),
+        };
         let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
         let disp = dispatch(&ids, &weights, &off, &inv, spec.num_experts, entries, k);
         // **K=E 档也折 gather**（2026-12-09）：AWQ 的 A 行按 `disp` 的 token
@@ -1179,6 +1197,7 @@ fn routed_forward_paged_impl(
             entries,
             None,
             src_row.as_ref(),
+            fused,
         );
         combine(&ye, &disp, t, k, spec.hidden)
     } else if single {
@@ -1251,6 +1270,7 @@ fn routed_forward_paged_impl(
                 entries,
                 None,
                 src_row.as_ref(),
+                fused,
             )
         };
         combine(&ye, &disp, t, k, spec.hidden)
@@ -1309,6 +1329,7 @@ fn routed_forward_paged_impl(
                 entries,
                 merge,
                 src_row.as_ref(),
+                false,   // 多波档 = prefill（t 大）⇒ 不走 F6 快路
             );
             merged_t = {
                 unpermute(
@@ -1653,6 +1674,7 @@ fn expert_waves(
     entries: usize,
     merge: Option<(&TensorOps, &TensorOps)>, // (merged, inv) ⇒ down GEMM 收尾散射
     src_row: Option<&TensorOps>,             // Some ⇒ A 行由 src_row 给出（免 gather）
+    fused: bool,                             // MoeFusion::Fused（F6 快路）
 ) -> TensorOps {
     match &layer.slot {
         PagedSlot::Fp8(slot) => {
@@ -1946,6 +1968,7 @@ fn expert_waves(
         }
     }
 }
+
 
 #[cfg(test)]
 mod gpu_tests {

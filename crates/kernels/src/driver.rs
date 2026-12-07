@@ -419,12 +419,21 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.dense_gemm_w4a16_g32_f16" => {
             elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3))
         }
-        // aux = [n, rows, cols, groups]；grid=(rows/32,1,1)
         "elems.dense_gemm_w4a16_g32_add_shared_f16" => {
-            elems::dense_gemm_w4a16_g32_add_shared_f16(ax(0), ax(1), ax(2), ax(3))
+            // 几何同 `_f16`（同 tile body）⇒ 只换入口名
+            let mut p = elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3));
+            p.name = "owl_dense_gemm_w4a16_g32_add_shared_f16";
+            p
         }
         "elems.dense_gemv_w4a16_g32_f16" => {
             elems::dense_gemv_w4a16_g32_f16(ax(0), ax(1))
+        }
+        "elems.dense_gemv_w4a16_g32_g_silu_f16" => {
+            // 几何同 `_g`，但 x 走 shared staging ⇒ smem = cols*2
+            let mut p = elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1));
+            p.name = "owl_gemv_w4a16_g32_g_silu_f16";
+            p.shape.smem = (ax(1) * 2) as u32;
+            p
         }
         "elems.dense_gemv_w4a16_g32_g_f16" => {
             elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1))
@@ -443,6 +452,13 @@ pub fn resolve(req: OpReq) -> KernelPick {
         }
         "elems.moe_expert_gate_up_silu_w4a16_v2_f16" => {
             elems::moe_expert_gate_up_silu_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+        }
+        "elems.moe_expert_gate_up_silu_w4a16_v2_gsrc_f16" => {
+            // 几何同 v2（同 tile body）⇒ 只换入口名
+            let mut p =
+                elems::moe_expert_gate_up_silu_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4));
+            p.name = "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16";
+            p
         }
         "elems.moe_expert_gemv_w4a16_gsrc_f16" => {
             elems::moe_expert_gemv_w4a16_gsrc_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
@@ -466,6 +482,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_router_f32" => elems::moe_router_f32(ax(0), ax(1), ax(2)),
         // aux = [m, k, e]；只接 m ≤ 8（decode/verify）
         "elems.router_sg_logits_f32" => elems::router_sg_logits_f32(ax(0), ax(1), ax(2)),
+        "elems.router_sg_logits_f16" => elems::router_sg_logits_f16(ax(0), ax(1), ax(2)),
         "elems.moe_offsets_f32" => elems::moe_offsets_f32(ax(0)),
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
@@ -485,6 +502,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.hc_inject_f16" => elems::hc_inject(dt, ax(0), ax(2)),
         "elems.hc_mix_gate_f16" => elems::hc_mix_gate(dt, ax(0), ax(1)),
         "elems.hc_mix_gate_inject_f16" => elems::hc_mix_gate_inject(dt, ax(0), ax(1)),
+        "elems.hc_up_mix_f16" => elems::hc_up_mix_f16(ax(0), ax(1)), // aux = [t, h]
+        "elems.hc_combine_norm_f16" => elems::hc_combine_norm_f16(ax(0), ax(1), ax(2)),
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
         "elems.moe_combine_cpu_f16" => elems::moe_combine_cpu(ax(0), ax(1), ax(2)),
@@ -525,6 +544,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "dflash.conv" => dflash::conv(dt),
         "attn.naive_nc" => attn::naive_nc(dt, false, req.shapes, req.scalars),
         "attn.naive_nc_split" => attn::naive_nc_split(req.shapes, req.scalars),
+        "attn.naive_nc_split_fp8kv" => attn::naive_nc_split_fp8kv(req.shapes, req.scalars),
         "attn.naive_nc_merge" => attn::naive_nc_merge(req.scalars),
         "qsa.sparse_attention" => qsa::sparse_attention(req.shapes),
         "qsa.compress_groups" => qsa::compress_groups(req.shapes),
@@ -1907,11 +1927,9 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             t > 0 && t <= 8 && gmax > 0,
             "qsa.indexer_select_paged_split: 只接 T∈[1,8]（T={t}, G={gmax}）"
         );
-        // 网格波数驱动（2026-12-10 NCU）：vis=2048/T=5 原来 S=8 ⇒ 40 CTA，
-        // 只有 0.59 wave（68 SM），DRAM 1.17%、SM 36%、math/scoreboard stall
-        // 占主。S=10 ⇒ 50 CTA/0.74 wave，核 63.4→60.7 µs；S=12 在 8k 更快
-        // 但短 vis 回退。按 gmax 分档：长窗（≥2048）S=12，短窗仍 S=10；
-        // selection 逐位不变（只是多切几段），没有 AL 风险。
+        // 网格波数驱动（2026-12-10 NCU，随 B 卷 QSA S12 薅入）：vis=2048/T=5 原来
+        // S=8 ⇒ 40 CTA（0.59 wave）；按 gmax 分档后长窗 S=12、短窗 S=10。
+        // selection 逐位不变（只是多切几段）。
         let cap = if gmax >= 2048 { 12 } else { 10 };
         let splits = ((64 / t as usize).min(cap)).max(1) as u32;
         assert!(
@@ -1919,8 +1937,7 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             "qsa.indexer_select_paged_split: T×S={} 超过 64 CTA（软件栅栏需全驻留）",
             t as u64 * splits as u64
         );
-        // smem = q_s[Hq*D] f32 + scores[t,0..vis) f32。
-        // q 一次搬入、score 段只读 smem；名次段也只读 smem。
+        // smem = q_s[Hq*D] f32（一次搬入）+ sv_all[G_max] f32
         let hq = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
         let d = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
         let smem = gmax * 4 + hq * d * 4;
@@ -2849,6 +2866,31 @@ pub mod attn {
         assert!(hq > 0 && hkv > 0 && hq % hkv == 0, "naive_nc_split 几何非法");
         KernelPick {
             name: "owl_naive_attn_nc_split_bf16",
+            shape: Shape {
+                grid: (t, hkv, nsplit),
+                block: (hd * 4, 1, 1),
+                smem: smem as u32,
+            },
+        }
+    }
+
+    /// 同上，**fp8 前缀池**档：几何/网格与 bf16 档相同，只有池元素 1 B
+    /// ⇒ K/V 页 staging 的 shared 减半（`2·page·hd·1`）。
+    pub fn naive_nc_split_fp8kv(shapes: &[Vec<usize>], scalars: &[i64]) -> KernelPick {
+        let t = shapes.first().and_then(|s| s.first().copied()).unwrap_or(1) as u32;
+        let hq = scalars.first().copied().unwrap_or(1) as u32;
+        let hkv = scalars.get(1).copied().unwrap_or(1).max(1) as u32;
+        let hd = scalars.get(2).copied().unwrap_or(128).max(1) as u32;
+        let page = scalars.get(3).copied().unwrap_or(32).max(1) as u32;
+        let nsplit = scalars.get(6).copied().unwrap_or(1).max(1) as u32;
+        let nwarp = ((hd / 32) * 4).max(1) as u64;
+        // 池页 staging（e4m3 1B）+ merge 区 + **self 的 bf16 直存区**（K/V 各 t·hd）
+        let smem = 2 * page as u64 * hd as u64
+            + nwarp * (hd as u64 + 2) * 4
+            + 2 * 2 * t as u64 * hd as u64;
+        assert!(hq > 0 && hkv > 0 && hq % hkv == 0, "naive_nc_split_fp8kv 几何非法");
+        KernelPick {
+            name: "owl_naive_attn_nc_split_fp8kv_bf16",
             shape: Shape {
                 grid: (t, hkv, nsplit),
                 block: (hd * 4, 1, 1),
@@ -4413,6 +4455,30 @@ pub mod elems {
         })
     }
 
+    /// **HC combine4 + norm_concat 单核**（F1a）：`aux = [t, h, hc]`。
+    /// `grid = (t, hc)`、block 256（归约树与 `hc_norm_concat` 同 blockDim）。
+    pub fn hc_combine_norm_f16(t: usize, h: usize, hc: usize) -> KernelPick {
+        assert!(hc == 4, "hc combine+norm 只接 hc == 4（得 {hc}）");
+        assert!(t >= 1 && h % 8 == 0, "几何不成立 t={t} h={h}");
+        KernelPick::of::<crate::ops::elems::HcCombineNormF16>(Shape {
+            grid: (t as u32, hc as u32, 1),
+            block: (256, 1, 1),
+            smem: 32, // (256/32) 个 warp 槽 × 4 B
+        })
+    }
+
+    /// **HC up + mix 单核**（F3，2026-12-10）：`aux = [t, h]`。
+    /// `grid = (h/32, 1)`、block 128（一个 CTA = 4 条 stream 的同一 32 列段）。
+    pub fn hc_up_mix_f16(t: usize, h: usize) -> KernelPick {
+        assert!(h % 32 == 0, "hc up+mix 要求 h % 32 == 0（得 {h}）");
+        assert!(t >= 1 && t <= 16, "hc up+mix 只接 t ≤ 16（得 {t}）");
+        KernelPick::of::<crate::ops::elems::HcUpMixF16>(Shape {
+            grid: ((h / 32) as u32, 1, 1),
+            block: (256, 1, 1),   // warps 0–3 = up+mix，warps 4–7 = inject（并发）
+            smem: 0,
+        })
+    }
+
     /// MoE combine（f16 生产臂）：`aux = [tokens, top_k, hidden]`。
     pub fn moe_combine_f16(tokens: usize, top_k: usize, hidden: usize) -> KernelPick {
         assert!(
@@ -4698,6 +4764,19 @@ pub mod elems {
         KernelPick::of::<crate::ops::elems::MoeRouterF32>(Shape {
             grid: (tokens as u32, 1, 1),
             block: (MOE_ROUTER_BLOCK, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_router_sg_f16`：几何与 f32 版相同（只换激活 dtype）。
+    pub fn router_sg_logits_f16(m: usize, k: usize, e: usize) -> KernelPick {
+        assert!(
+            (1..=8).contains(&m) && k >= 1 && e >= 1,
+            "router+sg(f16) 要求 m ∈ [1,8]、k/e >= 1（得 m={m}, k={k}, e={e}）"
+        );
+        KernelPick::of::<crate::ops::elems::RouterSgLogitsF16>(Shape {
+            grid: ((e + 1).div_ceil(8) as u32, m as u32, 1),
+            block: (256, 1, 1),
             smem: 0,
         })
     }

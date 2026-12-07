@@ -12,7 +12,6 @@
 //    旧链 = 4×mul + 4×add = 8 个 kernel；本核一次写 [4,T,H]。
 // ============================================================================
 #include <cuda_fp16.h>
-#include <cstdint>
 
 // ---- 4 stream norm：grid=(T,4)，block=256；dynamic smem = warps*4 B ----
 extern "C" __global__ void owl_hc_norm_concat_f16(
@@ -126,5 +125,125 @@ extern "C" __global__ void owl_hc_combine4_f16(
         const float in = __half2float(inrow[base / H]);
         const __half prod = __float2half(bf * in);
         y[base] = __float2half(sf + __half2float(prod));
+    }
+}
+
+// ============================================================================
+// ③ `owl_hc_combine_norm_f16` —— **combine4 + norm_concat 单核**（F1a，2026-12-10）
+//
+// 旧链两发（每个 HC 边界一对）：
+//   ① `owl_hc_combine4_f16`：`res[c] = f16(s_c + f16(f16(block_out)·f16(inj[c,t])))`
+//      ⇒ 写 [4,T,H]（T=8 时 128 KB），
+//   ② `owl_hc_norm_concat_f16`：把 res[c] 整行读回来做 group RMSNorm×(1+α)
+//      ⇒ 写 normed [T,4H]。
+// 本核：grid=(T,4) —— 一个 CTA 拥有 (token, stream) 的**整行** ⇒ combine 的结果
+// 留在寄存器里直接做归约，res 仍写回（下游 combine 还要它），normed 顺带写出。
+//
+// 逐位要点（与两个旧核**同式**）：
+//   - combine：prod 先铸 f16、再相加铸 f16（旧链的两次舍入）；
+//   - norm：Σv² 按 (col = tid·8, +stride·8) 次序 f32 累加 → warp xor 归约 →
+//     smem 每 warp 一槽 → warp0 再 xor → `inv = rsqrtf(Σ/H + eps)`；
+//     写 = `f16( f16(combined) · inv · (1+α) )`。
+// 前提：`hc == 4`、`H % 8 == 0`；block = 256（归约树与旧核同 blockDim）。
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256)
+owl_hc_combine_norm_f16(
+    const __half* __restrict__ s0,
+    const __half* __restrict__ s1,
+    const __half* __restrict__ s2,
+    const __half* __restrict__ s3,
+    const __half* __restrict__ block_out,
+    const __half* __restrict__ inj,     // [HC, T]
+    const __half* __restrict__ alpha,   // [HC*H]（norm 权重，逐 stream 段）
+    const int T, const int H, const int hc,
+    const float eps,
+    __half* __restrict__ res_out,       // [HC, T, H]（inout：combine 结果照写）
+    __half* __restrict__ out) {         // [T, HC*H]（normed）
+    extern __shared__ float smem[];
+    const int c = (int)blockIdx.y;
+    if (c >= hc || hc != 4) __trap();
+    const int t = (int)blockIdx.x;
+    const __half* s = (c == 0) ? s0 : (c == 1) ? s1 : (c == 2) ? s2 : s3;
+    const __half* inrow = inj + (size_t)c * T;
+    __half* res = res_out + (size_t)c * (size_t)T * (size_t)H;
+    __half* y = out + (size_t)t * (size_t)(hc * H) + (size_t)c * H;
+    const __half* a = alpha + (size_t)c * H;
+    const __half* xin = s + (size_t)t * H;
+    const __half* bin = block_out + (size_t)t * H;
+    const float iv = __half2float(inrow[t]);
+
+    const int tid = (int)threadIdx.x;
+    const int stride = blockDim.x;
+    constexpr int VEC = 8;
+    // 单趟：combine（两次 f16 舍入）→ 写 res → 累加 Σv²
+    __half hold[VEC];
+    float local = 0.0f;
+    int nchunks = 0;
+    if ((H % VEC) == 0) {
+        for (int col = tid * VEC; col < H; col += stride * VEC) {
+            const uint4 sraw = *reinterpret_cast<const uint4*>(xin + col);
+            const uint4 braw = *reinterpret_cast<const uint4*>(bin + col);
+            const __half* hs = reinterpret_cast<const __half*>(&sraw);
+            const __half* hb = reinterpret_cast<const __half*>(&braw);
+            uint4 o;
+            __half* oh = reinterpret_cast<__half*>(&o);
+#pragma unroll
+            for (int e = 0; e < VEC; ++e) {
+                const __half prod = __float2half(__half2float(hb[e]) * iv);
+                oh[e] = __float2half(__half2float(hs[e]) + __half2float(prod));
+                const float v = __half2float(oh[e]);
+                local += v * v;
+            }
+            *reinterpret_cast<uint4*>(res + (size_t)t * H + col) = o;
+            if (nchunks == 0) {
+#pragma unroll
+                for (int e = 0; e < VEC; ++e) hold[e] = oh[e];
+            }
+            ++nchunks;
+        }
+    } else {
+        for (int col = tid; col < H; col += stride) {
+            const __half prod = __float2half(__half2float(bin[col]) * iv);
+            const __half v = __float2half(__half2float(xin[col]) + __half2float(prod));
+            res[(size_t)t * H + col] = v;
+            local += __half2float(v) * __half2float(v);
+        }
+        nchunks = 99;  // 非 8 对齐 ⇒ 第二趟重读
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local += __shfl_xor_sync(0xffffffffu, local, off);
+    }
+    if ((tid & 31) == 0) smem[tid >> 5] = local;
+    __syncthreads();
+    if ((tid >> 5) == 0) {
+        const int nw = (stride + 31) >> 5;
+        float v = ((tid & 31) < nw) ? smem[tid & 31] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, off);
+        }
+        if ((tid & 31) == 0) smem[0] = v;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(smem[0] / (float)H + eps);
+    if ((H % VEC) == 0) {
+        {
+            for (int col = tid * VEC; col < H; col += stride * VEC) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(res + (size_t)t * H + col);
+                const __half* h = reinterpret_cast<const __half*>(&raw);
+                uint4 o;
+                __half* oh = reinterpret_cast<__half*>(&o);
+#pragma unroll
+                for (int e = 0; e < VEC; ++e) {
+                    const float w = 1.0f + __half2float(a[col + e]);
+                    oh[e] = __float2half(__half2float(h[e]) * inv * w);
+                }
+                *reinterpret_cast<uint4*>(y + col) = o;
+            }
+        }
+    } else {
+        for (int col = tid; col < H; col += stride) {
+            const float w = 1.0f + __half2float(a[col]);
+            y[col] = __float2half(__half2float(res[(size_t)t * H + col]) * inv * w);
+        }
     }
 }

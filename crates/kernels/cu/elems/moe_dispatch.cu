@@ -38,7 +38,6 @@
 // ============================================================================
 
 #include <cuda_fp16.h>
-#include <cstdint>
 #include <cuda_fp16.h>
 
 #define OWL_MOE_MAX_E 1024

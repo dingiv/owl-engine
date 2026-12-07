@@ -1206,6 +1206,7 @@ pub static NC_ATTN_TILED_F16: KernelMeta = meta_of::<NcAttnTiledF16>();
 pub static NC_ATTN_TILED_FP8KV_BF16: KernelMeta = meta_of::<NcAttnTiledFp8kvBf16>();
 pub static NC_ATTN_TILED_FP8KV_F16: KernelMeta = meta_of::<NcAttnTiledFp8kvF16>();
 pub static NC_ATTN_SPLIT_BF16: KernelMeta = meta_of::<NcAttnSplitBf16>();
+pub static NC_ATTN_SPLIT_FP8KV_BF16: KernelMeta = meta_of::<NcAttnSplitFp8kvBf16>();
 pub static NC_ATTN_MERGE_BF16: KernelMeta = meta_of::<NcAttnMergeBf16>();
 pub static PAGED_V2_FP8_KNHD_HD256BS32: KernelMeta = meta_of::<PagedAttnV2Fp8KnhdHd256Bs32>();
 pub static PAGED_V2_REDUCE_F16_HD256: KernelMeta = meta_of::<PagedAttnV2ReduceF16Hd256>();
@@ -1827,6 +1828,54 @@ impl KernelSpec for NcAttnSplitBf16 {
     };
 }
 
+/// `owl_naive_attn_nc_split_fp8kv_bf16` —— 同上，**fp8 前缀池**变体
+/// （KVT = e4m3 字节；partial 布局/合并核与 bf16 档共用）。
+pub struct NcAttnSplitFp8kvBf16;
+
+#[kernel_tags(
+    "dom.attn",
+    "role.attn",
+    "feat.dflash",
+    "feat.spec",
+    "phase.propose",
+    "kv.draft.fp8"
+)]
+impl KernelSpec for NcAttnSplitFp8kvBf16 {
+    const ENTRY: &'static str = "owl_naive_attn_nc_split_fp8kv_bf16";
+    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::BF16, 2),
+        Param::t_in("k_self", Dtype::BF16, 3),
+        Param::t_in("v_self", Dtype::BF16, 3),
+        Param::t_in("kc", Dtype::U32, 1),
+        Param::t_in("vc", Dtype::U32, 1),
+        Param::t_in("kv_len_p", Dtype::F32, 0),
+        Param::i32("q_heads"),
+        Param::i32("kv_heads"),
+        Param::i32("d_dim"),
+        Param::i32("page"),
+        Param::i32("x"),
+        Param::i32("ring_cap"),
+        Param::i32("nsplit"),
+        Param::t_out("partial", Dtype::F32, 4),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
+        pools::KV_DRAFT,
+        LayoutTag::Classic,
+        Dtype::F8E4M3,
+    )];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::F8E4M3),
+        head_dim: &[128],
+        page: &[16, 32, 64, 128],
+        grp: None,
+        tile: None,
+    };
+}
+
 /// `owl_naive_attn_nc_merge_bf16` —— split-K 段二:合并 `[nsplit,T,Hq,D+2]`
 /// partial 成 `[T,Hq·D]`(online softmax 归并)。
 pub struct NcAttnMergeBf16;
@@ -1837,7 +1886,8 @@ pub struct NcAttnMergeBf16;
     "feat.dflash",
     "feat.spec",
     "phase.propose",
-    "kv.draft.bf16"
+    // 2026-12-10：合并核只碰 partial(f32) 与输出(草稿 dtype)，**不读 KV 池**
+    // ⇒ 不绑 kv.draft 档位（bf16 / fp8 草稿池共用同一发）。
 )]
 impl KernelSpec for NcAttnMergeBf16 {
     const ENTRY: &'static str = "owl_naive_attn_nc_merge_bf16";

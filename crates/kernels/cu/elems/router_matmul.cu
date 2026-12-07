@@ -23,6 +23,7 @@
 // ============================================================================
 
 #include <cstdint>
+#include <cuda_fp16.h>
 
 #define OWL_RMM_BM 64
 #define OWL_RMM_BN 64
@@ -70,6 +71,42 @@ extern "C" __global__ void owl_moe_router_sg_f32(
         acc += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
     }
     for (; p < k; p += 32) acc += at[p] * brow[p];
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) out[(size_t)tok * n + col] = acc;
+}
+
+// ============================================================================
+// **router + shared-gate（f16 激活版）**（2026-12-10，融合 F7 的第一半）
+//
+// 动机：`SparseMoe::forward` 已经算出 `x16`，但老的合流核吃 `x32`
+// （= cast_f16_f32(x16)）⇒ 多一发 cast + 多读一倍字节。
+// 本核直接吃 f16：**逐位等价**，因为 `cast_f16_f32` 是精确提升（无舍入），
+// 核内 `__half2float` 得到同一个 f32；归约次序与 `owl_moe_router_sg_f32` 完全一致。
+// ============================================================================
+extern "C" __global__ void owl_moe_router_sg_f16(
+    const __half* __restrict__ a,         // [m, k]（f16 激活）
+    const float* __restrict__ w_router,   // [e, k]
+    const float* __restrict__ w_sg,       // [1, k]
+    float* __restrict__ out,              // [m, e+1]
+    const int m, const int k, const int e) {
+    const int tok = (int)blockIdx.y;
+    if (tok >= m) return;
+    const int n = e + 1;
+    const int lane = (int)(threadIdx.x & 31u);
+    const int col = (int)(threadIdx.x >> 5) + (int)blockIdx.x * (int)(blockDim.x >> 5);
+    if (col >= n) return;
+    const __half* at = a + (size_t)tok * k;
+    const float* brow = (col < e) ? (w_router + (size_t)col * k) : w_sg;
+    float acc = 0.0f;
+    int p = lane * 4;
+    for (; p + 4 <= k; p += 32 * 4) {
+        const float4 vb = *reinterpret_cast<const float4*>(brow + p);
+        acc += __half2float(at[p + 0]) * vb.x + __half2float(at[p + 1]) * vb.y
+             + __half2float(at[p + 2]) * vb.z + __half2float(at[p + 3]) * vb.w;
+    }
+    for (; p < k; p += 32) acc += __half2float(at[p]) * brow[p];
     for (int off = 16; off > 0; off >>= 1) {
         acc += __shfl_xor_sync(0xffffffffu, acc, off);
     }

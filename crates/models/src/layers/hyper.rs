@@ -83,6 +83,15 @@ pub struct HyperMix {
 }
 
 /// 4-stream gated residual 容器。
+/// **HC 融合档**（构造期定形；默认 Off = 老路逐字不变）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HcFusion {
+    #[default]
+    Off,
+    /// Qwen4-35B-A3B 快速路：down 的 scale+silu 折进 GEMV epilogue（−1 发/层）
+    Fused,
+}
+
 pub struct HyperConnection {
     role: HyperRole,
     hc_norm: Weight,
@@ -96,6 +105,8 @@ pub struct HyperConnection {
     hidden: usize,
     lowrank: usize,
     eps: f32,
+    /// 融合档（见 [`HcFusion`]）
+    fusion: HcFusion,
 }
 
 impl HyperConnection {
@@ -131,7 +142,14 @@ impl HyperConnection {
             hidden,
             lowrank,
             eps,
+            fusion: HcFusion::Off,
         }
+    }
+
+    /// 选融合档（构造期；链式）
+    pub fn with_fusion(mut self, fusion: HcFusion) -> Self {
+        self.fusion = fusion;
+        self
     }
 
     pub fn hc(&self) -> usize {
@@ -269,17 +287,63 @@ impl HyperConnection {
             let normed = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
             (normed, xn)
         };
-        let low = self.down.forward(&normed, ctx);
-        // scale→silu：HC down 的 Marlin 臂已在 epilogue 做完（feat/marlin-epi）；
-        // g32 GEMV / 非 AWQ 档仍走外部融合核。
-        let low = if self.down.marlin_scale_silu_applies(t) {
-            low
-        } else if low.dtype == crate::contract::Dtype::F16 {
-            crate::layers::scale_silu16(&low, 1.0 / self.hc as f32)
+        self.finish_mix(&normed, &xn, t, dt, ctx)
+    }
+
+    /// mix 的**后半段**（normed → down/silu → up+mix+inject）。
+    /// 抽出来是为了让 F1a（`mix_after_combine`，combine+norm 单核）复用同一条尾巴。
+    fn finish_mix(
+        &self,
+        normed: &TensorOps,
+        xn: &[TensorOps],
+        t: usize,
+        dt: Dtype,
+        ctx: &crate::module::ForwardCtx,
+    ) -> HyperMix {
+        // 融合档判据（F16 + hc==4）；hc≠4 一律走通用链（语义等价）。
+        let fuse = dt == Dtype::F16 && self.hc == 4;
+        let width = self.hc * self.hidden;
+        let inv_hc = 1.0 / self.hc as f32;
+        // **融合档**：down 的 scale+silu 折进 GEMV epilogue（核内复现旧链
+        // 三次 f16 舍入 ⇒ 逐字节等价），省掉一发 `scale_silu` 与一次写回/重读。
+        let fused_low = if self.fusion == HcFusion::Fused {
+            self.down.forward_g32_silu(&normed, ctx, inv_hc)
         } else {
-            scale16(&low, 1.0 / self.hc as f32).silu()
+            None
+        };
+        let low = match fused_low {
+            Some(v) => v,
+            None => {
+                let d = self.down.forward(&normed, ctx);
+                // **marlin epi 档**（feat/marlin-epi，2026-12-10 从 B 卷薅来）：
+                // AWQ Marlin 臂的 scale_silu 已在 GEMM epilogue 内做完 ⇒ 不再补核。
+                if self.down.marlin_scale_silu_applies(t) {
+                    d
+                } else if d.dtype == crate::contract::Dtype::F16 {
+                    crate::layers::scale_silu16(&d, inv_hc)
+                } else {
+                    scale16(&d, inv_hc).silu()
+                }
+            }
         };
 
+        // **F3（2026-12-10）**：up 与 mix+inject 合成**一发**（`owl_hc_up_mix_f16`）——
+        // up 的 fragment 不落盘，`d` 的 4-stream 求和落在同一 CTA；
+        // inject 由同一 block 的另一组 warp 并发做（归约树与旧核逐位同）。
+        // 门：`gpu_hc_up_mix_matches_chain`（真检查点 + 真几何，mixed/inj 双 0 差异）。
+        if fuse && self.hc == 4 {
+            if let Some(bw) = self.block_inject.as_ref() {
+                if let Some((mixed, inj)) =
+                    self.up.forward_g32_up_mix(&low, &normed, &bw.decl(), self.hidden)
+                {
+                // 4 个句柄指向同一张 [HC,T] 标量表（与 HcInject 档同约定）
+                    return HyperMix {
+                        mixed,
+                        injection: Some(vec![inj; self.hc]),
+                    };
+                }
+            }
+        }
         // up 输出 [T, HC*H]；逐 stream 切出 gate 再与 xn 相乘。
         let up = self.up.forward(&low, ctx);
         // **融合**：4×narrow + 4×sigmoid_gate_mul + 3×add + scale（11 节点）
@@ -430,6 +494,66 @@ impl HyperConnection {
         };
 
         HyperMix { mixed, injection }
+    }
+
+    /// **F1a（2026-12-10）**：`combine4 → norm_concat` 合成**一发**再走 mix 尾巴。
+    /// 返回 `(mix, 本块 combine 出的 4 条 stream)` —— 后者下游 `combine` 还要用
+    /// （残差），所以核里照写，只是 norm 不再回读。
+    /// 不适用（非 F16 / hc≠4 / injection 不是 [HC,T] / 非 Fused 档）⇒ `None`。
+    pub fn mix_after_combine(
+        &self,
+        streams: &[TensorOps],
+        block_out: &TensorOps,
+        injection: &[TensorOps],
+        ctx: &crate::module::ForwardCtx,
+    ) -> Option<(HyperMix, Vec<TensorOps>)> {
+        if self.fusion != HcFusion::Fused || self.hc != 4 || streams.len() != 4 {
+            return None;
+        }
+        let first = &streams[0];
+        let t = first.shape()[0];
+        let dt = first.dtype;
+        if dt != Dtype::F16 || self.shape_error(streams).is_some() {
+            return None;
+        }
+        if injection.len() != 4 || injection.iter().any(|x| x.shape() != [self.hc, t]) {
+            return None;
+        }
+        if block_out.shape() != [t, self.hidden] || block_out.dtype != Dtype::F16 {
+            return None;
+        }
+        let res = TensorOps::uninit(Dtype::F16, vec![self.hc, t, self.hidden]);
+        let normed = TensorOps::call(SemanticKernel::HcCombineNorm)
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
+            .arg(block_out)
+            .arg(&injection[0])
+            .arg(&self.hc_norm.decl())
+            .arg_i32(t as i32)
+            .arg_i32(self.hidden as i32)
+            .arg_i32(self.hc as i32)
+            .arg_f32(self.eps)
+            .arg(&res)
+            .aux(&[t, self.hidden, self.hc])
+            .with_shape(dt, vec![t, self.hc * self.hidden]);
+        let xn: Vec<TensorOps> = (0..self.hc)
+            .map(|c| {
+                crate::layers::narrow_strided(
+                    &normed,
+                    t,
+                    self.hc * self.hidden,
+                    c * self.hidden,
+                    self.hidden,
+                    vec![t, self.hidden],
+                )
+            })
+            .collect();
+        let out: Vec<TensorOps> = (0..self.hc)
+            .map(|c| res.slice_view(c * t * self.hidden, vec![t, self.hidden]))
+            .collect();
+        Some((self.finish_mix(&normed, &xn, t, dt, ctx), out))
     }
 
     /// `GatedResidual.combine`：`stream[c] += block_out * injection[c]`。

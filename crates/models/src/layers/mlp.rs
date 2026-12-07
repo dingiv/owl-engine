@@ -201,19 +201,20 @@ impl Mlp {
         self.down_proj.forward(h, ctx)
     }
 
-    /// **down + add_shared 融合**（F2 第一片）：g32 档返回 Some；
-    /// 其余形状/计划返回 None，调用方回落旧 `forward_down` + `add_shared`。
-    pub(crate) fn forward_down_add(
+    /// **down + add_shared_gated 融合拍**（F2b，2026-12-10；MoE shared expert）。
+    /// `h` = 本层 gate_up 的输出（`forward_gate_up`），返回 `None` = 本档不适用
+    /// （非 g32/mini-batch 档外的 m、dtype 不符等）⇒ 调用方照旧 `forward_down`
+    /// 再 `add_shared`。逐位等价由 `Linear::forward_g32_add_shared` 保证。
+    pub(crate) fn forward_down_add_shared(
         &self,
         h: &TensorOps,
         routed: &TensorOps,
         sg: &TensorOps,
         sg_stride: usize,
         sg_col: usize,
-        t: usize,
     ) -> Option<TensorOps> {
         self.down_proj
-            .g32_down_add_shared(h, routed, sg, sg_stride, sg_col, t)
+            .forward_g32_add_shared(h, routed, sg, sg_stride, sg_col)
     }
 }
 

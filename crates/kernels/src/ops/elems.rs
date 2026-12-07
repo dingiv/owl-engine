@@ -1166,14 +1166,44 @@ impl KernelSpec for DenseGemvW4a16G32GF16 {
 }
 
 pub static DENSE_GEMV_W4A16_G32_G_F16: KernelMeta = meta_of::<DenseGemvW4a16G32GF16>();
+/// `owl_gemv_w4a16_g32_g_silu_f16` —— 同上 **+ scale·silu epilogue**
+/// （2026-12-10，HC down 专用：干掉链上 `owl_scale_silu_f16` 一发；
+/// 核内复现旧链三次 f16 舍入 ⇒ 与旧链逐字节相同）。
+pub struct DenseGemvW4a16G32GSiluF16;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemvW4a16G32GSiluF16 {
+    const ENTRY: &'static str = "owl_gemv_w4a16_g32_g_silu_f16";
+    const SRC: &'static str = "cu/elems/dense_gemv_w4a16_g32.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::f32("escale"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMV_W4A16_G32_G_SILU_F16: KernelMeta =
+    meta_of::<DenseGemvW4a16G32GSiluF16>();
+
 
 pub static DENSE_GEMM_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemmW4a16G32F16>();
 
-/// `owl_dense_gemm_w4a16_g32_add_shared_f16` —— F2 第一片（2026-12-10）：
-/// shared expert down（W4A16 g32）+ `add_shared_gated` 单核。
-/// `ye[t,r] = routed[t,r] + f16(f16(down[t,r])/(1+exp(-f16(sg[t]))))`；
-/// 三次 f16 舍入与 `add_shared_gated.cu` 逐式一致，down 的 mma/K 序与
-/// `DenseGemmW4a16G32F16` 相同（同一 `gud_body`）。
+/// `owl_dense_gemm_w4a16_g32_add_shared_f16` —— **dense g32 GEMM + add_shared_gated
+/// epilogue**（F2b，2026-12-10；MoE shared-down 专用）。
+///
+/// 语义 = `dense_gemm → cast_16(f16) → add_shared_gated` 旧链的**逐位**复现：
+/// 写回点按 `y = f16(routed + f16( f16(acc) / (1+exp(-f16(sg))) ))` 三次 f16
+/// 舍入（见 `.cu` 的 `gud_epi`）。除 epilogue 外与
+/// [`DenseGemmW4a16G32F16`] **同一份 tile body**、同几何。
+/// 多余入参：`routed`（[n, rows] f16）、`sg`（[n, sg_stride] f32 的 `sg_col` 列）。
 pub struct DenseGemmW4a16G32AddSharedF16;
 
 #[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
@@ -1185,14 +1215,15 @@ impl KernelSpec for DenseGemmW4a16G32AddSharedF16 {
         Param::t_in("w", Dtype::U32, 2),
         Param::t_in("s", Dtype::F16, 2),
         Param::t_in("zp", Dtype::U32, 2),
-        Param::t_in("routed", Dtype::F16, 2),
-        Param::t_in("sg", Dtype::F32, 2),
-        Param::i32("sg_stride"),
-        Param::i32("sg_col"),
         Param::i32("n"),
         Param::i32("rows"),
         Param::i32("cols"),
         Param::i32("groups"),
+        Param::t_in("routed", Dtype::F16, 2),
+        // 可以是连续 `[T,1]`，也可以是 `[T,E+1]` 的末列（路线合流档）。
+        Param::t_in("sg", Dtype::F32, 2),
+        Param::i32("sg_stride"),
+        Param::i32("sg_col"),
         Param::t_out("ye", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -1307,6 +1338,41 @@ impl KernelSpec for MoeExpertGateUpSiluW4a16V2F16 {
 
 pub static MOE_EXPERT_GATE_UP_SILU_W4A16_V2_F16: KernelMeta =
     meta_of::<MoeExpertGateUpSiluW4a16V2F16>();
+
+/// `owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16` —— **同核的 A 行 gather 档**
+/// （2026-12-10 F6）。同一份 `gu2_body<1>`（编译期内联）⇒ 与 ① **逐位同**；
+/// 只多一个 `src_row`（刀 A 的 gather 折进 GEMM），于是 Qwen4 decode/verify
+/// 也能用「gate|up|SiLU 一发」而不是 `gsrc×2 + silu_mul`。
+pub struct MoeExpertGateUpSiluW4a16V2GsrcF16;
+
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for MoeExpertGateUpSiluW4a16V2GsrcF16 {
+    const ENTRY: &'static str = "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_gate_up_w4a16_v2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_in("src_row", Dtype::F32, 1),
+        Param::t_in("wg", Dtype::U8, 2),
+        Param::t_in("sg", Dtype::BF16, 2),
+        Param::t_in("zg", Dtype::U32, 2),
+        Param::t_in("wu", Dtype::U8, 2),
+        Param::t_in("su", Dtype::BF16, 2),
+        Param::t_in("zu", Dtype::U32, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::i32("e"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_EXPERT_GATE_UP_SILU_W4A16_V2_GSRC_F16: KernelMeta =
+    meta_of::<MoeExpertGateUpSiluW4a16V2GsrcF16>();
 
 pub static MOE_EXPERT_GEMM_W4A16_MAP_F16: KernelMeta = meta_of::<MoeExpertGemmW4a16MapF16>();
 
@@ -1538,6 +1604,7 @@ impl KernelSpec for MoeExpertGemvW4a16GsrcF16 {
 pub static MOE_EXPERT_GEMV_W4A16_GSRC_F16: KernelMeta =
     meta_of::<MoeExpertGemvW4a16GsrcF16>();
 
+
 /// `owl_moe_expert_gemv_w4a16_f16scale_f16` —— 同 GEMV，scale 走 **F16**
 /// （dense g32 bank）。
 pub struct MoeExpertGemvW4a16F16Scale;
@@ -1611,7 +1678,8 @@ impl KernelSpec for MoeRouterF32 {
     const SRC: &'static str = "cu/elems/moe_router.cu";
     const PARAMS: &'static [Param] = &[
         Param::t_in("logits", Dtype::F32, 2),
-        Param::t_out("out", Dtype::F32, 2),
+        // 单缓冲三段：weights [slots] ‖ ids [slots] ‖ off [E+1]
+        Param::t_out("out", Dtype::F32, 1),
         Param::i32("t"),
         Param::i32("e"),
         Param::i32("lstride"),
@@ -1651,6 +1719,30 @@ impl KernelSpec for RouterSgLogitsF32 {
 }
 
 pub static ROUTER_SG_LOGITS_F32: KernelMeta = meta_of::<RouterSgLogitsF32>();
+/// `owl_moe_router_sg_f16` —— 同上，**f16 激活**版（省掉 `cast_f16_f32` 一发；
+/// 与 f32 版逐位等价，因为 f16→f32 是精确提升）。
+pub struct RouterSgLogitsF16;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "phase.verify")]
+impl KernelSpec for RouterSgLogitsF16 {
+    const ENTRY: &'static str = "owl_moe_router_sg_f16";
+    const SRC: &'static str = "cu/elems/router_matmul.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a", Dtype::F16, 2),
+        Param::t_in("w_router", Dtype::F32, 2),
+        Param::t_in("w_sg", Dtype::F32, 2),
+        Param::t_out("out", Dtype::F32, 2),
+        Param::i32("m"),
+        Param::i32("k"),
+        Param::i32("e"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static ROUTER_SG_LOGITS_F16: KernelMeta = meta_of::<RouterSgLogitsF16>();
+
 
 /// `owl_moe_offsets_f32` —— 每 expert 槽数 + 前缀和（`off[E+1]`）。
 /// 计数用 shared 原子（只影响计数不影响顺序），前缀和由 thread 0 串行建，
@@ -2206,6 +2298,74 @@ pub static HC_MIX_GATE_F16: KernelMeta = meta_of::<HcMixGateF16>();
 
 /// `owl_hc_mix_gate_inject_f16` —— mix_gate + inject 合流（2026-12-09）：
 /// `out = (1/HC)Σ_c xn[c]·σ(up[c])`；segment 0 另写 `inj[HC,T] = 2σ(dot/HC)`
+pub struct HcCombineNormF16;
+
+/// `owl_hc_combine_norm_f16` —— **HC combine4 + 4-stream norm_concat 单核**
+/// （F1a，2026-12-10）。grid=(T,4)：一个 CTA 拥有 (token, stream) 的整行 ⇒
+/// combine 的结果留在寄存器里直接做 group RMSNorm，省掉一次 `[4,T,H]` 回读
+/// 与一发 `owl_hc_norm_concat_f16`（res 仍照写，下游 combine 还要它）。
+/// 逐位同旧两核（combine 两次 f16 舍入 + 同归约树/同 blockDim）。
+/// 前提：`hc == 4`、`H % 8 == 0`（生产 2048 ✓）。
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for HcCombineNormF16 {
+    const ENTRY: &'static str = "owl_hc_combine_norm_f16";
+    const SRC: &'static str = "cu/elems/hc_fused.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("s0", Dtype::F16, 2),
+        Param::t_in("s1", Dtype::F16, 2),
+        Param::t_in("s2", Dtype::F16, 2),
+        Param::t_in("s3", Dtype::F16, 2),
+        Param::t_in("block_out", Dtype::F16, 2),
+        Param::t_in("inj", Dtype::F16, 2),
+        Param::t_in("alpha", Dtype::F16, 1),
+        Param::i32("t"),
+        Param::i32("h"),
+        Param::i32("hc"),
+        Param::f32("eps"),
+        Param::t_inout("res_out", Dtype::F16, 3),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HC_COMBINE_NORM_F16: KernelMeta = meta_of::<HcCombineNormF16>();
+
+pub struct HcUpMixF16;
+
+/// `owl_hc_up_mix_f16` —— **HC up（W4A16 g32）+ mix 单核**（F3，2026-12-10）。
+///
+/// 旧链 `dense_gemm_w4a16_g32(up [4H,k]) → hc_mix_gate_inject` 两发（+ inject 侧同核）；
+/// 本核把 up 的 fragment 留在寄存器里直接做
+/// `out[t,d] = (1/4)·Σ_c xn[c,t,d]·σ(f16(up))` ⇒ `[T,4H]` 中间张量不落盘，
+/// 且 `d` 的求和域（4 条 stream 的同列段）落在同一 CTA 内。
+/// 逐位等价（up 侧同 tile body、mix 侧同 sigma/fma 序）。
+/// 前提：`k == 256`（hc_lowrank）、`hc == 4`、`h % 32 == 0`、`t ≤ 16`。
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for HcUpMixF16 {
+    const ENTRY: &'static str = "owl_hc_up_mix_f16";
+    const SRC: &'static str = "cu/elems/hc_up_mix.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("low", Dtype::F16, 2),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("xn", Dtype::F16, 2),
+        Param::t_in("winj", Dtype::F16, 2),
+        Param::i32("t"),
+        Param::i32("h"),
+        // inj 是**写出的 inout 参数**（与 HcMixGateInject 同形）：节点输出只有 out
+        Param::t_inout("inj", Dtype::F16, 2),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HC_UP_MIX_F16: KernelMeta = meta_of::<HcUpMixF16>();
+
 pub struct HcMixGateInjectF16;
 
 #[kernel_tags("dom.elem", "role.elem")]

@@ -66,6 +66,31 @@ __device__ __forceinline__ unsigned int gud_pair(
     return *reinterpret_cast<const unsigned int*>(&o);
 }
 
+// ---------------------------------------------------------------------------
+// **add_shared_gated epilogue（F2b，2026-12-10）**
+//
+// 把 `owl_add_shared_gated_f16` 折进 GEMM 的写回点：省 1 发 + 一次 [T,H]
+// 往返。与 `cu/elems/add_shared_gated.cu` **逐式同源**的三次 f16 舍入：
+//   ① g    = f16(sg[tok])                       （sgate 先铸 f16）
+//   ② sh   = f16(acc)                           （GEMM 结果落 f16）
+//   ③ term = f16(sh / (1 + expf(-g)))           （gate_mul 的除法 + f16）
+//   ④ y    = f16(routed[tok,col] + term)        （add 的 f16）
+// `ASG=0` 时只做 ② ⇒ 与旧入口逐位同（编译期常量折叠，无运行期分支）。
+// `ridx` = routed 的**按 token** 索引（`tok*rows+col`），与写回槽各自独立
+// （grouped 档 row_map 会让写回槽 ≠ token 行；ASG 只在 dense 档开）。
+template <int ASG>
+__device__ __forceinline__ __half gud_epi(
+    float acc, const __half* __restrict__ routed, const float* __restrict__ sg,
+    int sg_stride, int sg_col, int tok, size_t ridx) {
+    const __half sh = __float2half(acc);
+    if (!ASG) return sh;
+    const float g = __half2float(
+        __float2half(sg[(size_t)tok * (size_t)sg_stride + (size_t)sg_col]));
+    const float term =
+        __half2float(__float2half(__half2float(sh) / (1.0f + __expf(-g))));
+    return __float2half(__half2float(routed[ridx]) + term);
+}
+
 // 一级权重 → 寄存器（越界行零填充，与 v1 的 cp.async size=0 同语义）
 __device__ __forceinline__ void gud_fetch(
     uint4* p, const unsigned char* __restrict__ w, int rows, int cols,
@@ -115,13 +140,16 @@ __device__ __forceinline__ void gud_fetch_a(
 #define GUD_DBM 16
 #define GUD_DSTRIDE (GUD_BK + 8)   // 264 halves：`4·row` 错开 bank
 
-template <int SC_BF16>
+template <int SC_BF16, int ASG>
 __device__ __forceinline__ void gud_body_dense(
     const __half* __restrict__ xe,
     const unsigned char* __restrict__ we,
     const unsigned short* __restrict__ se,
     const unsigned* __restrict__ ze,
     int n, int rows, int cols, int groups,
+    const __half* __restrict__ add_routed,
+    const float* __restrict__ add_sg,
+    int sg_stride, int sg_col,
     __half* __restrict__ ye) {
     __shared__ __half wsum[GUD_BN][GUD_DSTRIDE];
     __shared__ float s_sc[GUD_BN][GUD_GROUPS];
@@ -234,16 +262,19 @@ __device__ __forceinline__ void gud_body_dense(
             for (int rh = 0; rh < 2; ++rh) {
                 const int rloc = g + rh * 8;
                 if (rloc < cnt && col + 1 < rows) {
-                    const int row = m + rloc;
-                    ye[(size_t)row * rows + col] = __float2half(c[2 * rh]);
-                    ye[(size_t)row * rows + col + 1] = __float2half(c[2 * rh + 1]);
+                    const int row = m + rloc;   // token（routed 的行）
+                    const size_t base = (size_t)row * (size_t)rows + (size_t)col;
+                    ye[base] = gud_epi<ASG>(c[2 * rh], add_routed, add_sg,
+                                            sg_stride, sg_col, row, base);
+                    ye[base + 1] = gud_epi<ASG>(c[2 * rh + 1], add_routed, add_sg,
+                                                sg_stride, sg_col, row, base + 1);
                 }
             }
         }
     }
 }
 
-template <int SC_BF16, bool ADD_SHARED>
+template <int SC_BF16, int ASG>
 __device__ __forceinline__ void gud_body(
     const __half* __restrict__ xe,
     const unsigned char* __restrict__ we,
@@ -252,10 +283,10 @@ __device__ __forceinline__ void gud_body(
     int n, int rows, int cols, int groups, int start, int stop,
     const unsigned* __restrict__ row_map,
     const float* __restrict__ src_row,
-    __half* __restrict__ ye,
     const __half* __restrict__ add_routed,
     const float* __restrict__ add_sg,
-    int sg_stride, int sg_col) {
+    int sg_stride, int sg_col,
+    __half* __restrict__ ye) {
     __shared__ unsigned char bs[GUD_BN][GUD_WSTRIDE];
     __shared__ __half as[GUD_ABM][GUD_ASTRIDE];
 
@@ -353,28 +384,14 @@ __device__ __forceinline__ void gud_body(
         {
             const int col = block_n + warp * 8 + t4 * 2;
             if (g < cnt && col + 1 < rows) {
-                const int row = m + g;
+                const int row = m + g;                  // token（routed 的行）
                 const size_t dst = rmap ? (size_t)rmap[row] : (size_t)row;
-                if constexpr (ADD_SHARED) {
-                    // F2 down+add_shared epilogue：逐步复现
-                    // add_shared_gated.cu 的三次 f16 舍入。
-                    const float gf = __half2float(__float2half(
-                        add_sg[(size_t)row * (size_t)sg_stride + (size_t)sg_col]));
-                    const float denom = 1.0f + __expf(-gf);
-                    const __half sh0 = __float2half(c[0]);
-                    const __half sh1 = __float2half(c[1]);
-                    const float t0 = __half2float(
-                        __float2half(__half2float(sh0) / denom));
-                    const float t1 = __half2float(
-                        __float2half(__half2float(sh1) / denom));
-                    ye[dst * rows + col] = __float2half(
-                        __half2float(add_routed[dst * rows + col]) + t0);
-                    ye[dst * rows + col + 1] = __float2half(
-                        __half2float(add_routed[dst * rows + col + 1]) + t1);
-                } else {
-                    ye[dst * rows + col] = __float2half(c[0]);
-                    ye[dst * rows + col + 1] = __float2half(c[1]);
-                }
+                const size_t base = dst * (size_t)rows + (size_t)col;
+                const size_t ridx = (size_t)row * (size_t)rows + (size_t)col;
+                ye[base] = gud_epi<ASG>(c[0], add_routed, add_sg,
+                                        sg_stride, sg_col, row, ridx);
+                ye[base + 1] = gud_epi<ASG>(c[1], add_routed, add_sg,
+                                            sg_stride, sg_col, row, ridx + 1);
             }
         }
     }
@@ -512,10 +529,10 @@ extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_moe_expert_gemm_w4
     const unsigned short* se = s + (size_t)ex * rows * (size_t)groups;
     const unsigned* ze = zp + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
 
-    gud_body<0, false>(xe, we, se, ze, n, rows, cols, groups, start, stop,
-                       (scatter && row_map) ? row_map : nullptr,
-                       (gsrc && src_row) ? src_row : nullptr, ye,
-                       nullptr, nullptr, 0, 0);
+    gud_body<0, 0>(xe, we, se, ze, n, rows, cols, groups, start, stop,
+                   (scatter && row_map) ? row_map : nullptr,
+                   (gsrc && src_row) ? src_row : nullptr,
+                   nullptr, nullptr, 0, 0, ye);
 }
 
 // ② dense 单矩阵（`hc up` 等装载期留了 g32 bank 的小矩阵；scale = **f16**）
@@ -534,35 +551,36 @@ extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_dense_gemm_w4a16_g
     // `cols == BK`（生产 hc up: k=256）走**单级 k 专用 body**（权重只装一次；
     // prefill 的 m=chunk 不再重读 B）。其余形状仍走通用 body（行为不变）。
     if (cols == GUD_BK) {
-        gud_body_dense<1>(xe, wb, s, zp, n, rows, cols, groups, ye);
+        gud_body_dense<1, 0>(xe, wb, s, zp, n, rows, cols, groups,
+                             nullptr, nullptr, 0, 0, ye);
     } else {
-        gud_body<1, false>(xe, wb, s, zp, n, rows, cols, groups, 0, n,
-                           nullptr, nullptr, ye, nullptr, nullptr, 0, 0);
+        gud_body<1, 0>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
+                       nullptr, nullptr, 0, 0, ye);
     }
 }
 
-// ============================================================================
-// F2 first slice（2026-12-10）：shared expert **down + add_shared** 融合。
-//
-//   ye[t,r] = routed[t,r] + f16( f16(down[t,r]) / (1+exp(-f16(sg[t]))) )
-//
-// 与 `owl_add_shared_gated_f16` 的三次 f16 舍入逐式一致；down 的 mma/K 序
-// 与旧 `owl_dense_gemm_w4a16_g32_f16` 完全相同（同一 `gud_body`）。
-// 只接 cols != GUD_BK 的形状（生产 shared down: 2048×512, T=5）。
-// ============================================================================
+// ③ dense 单矩阵 **+ add_shared_gated epilogue**（F2b，2026-12-10；MoE shared-down）
+//    与 ② 同 tile body、同算术；只把写回点的 `__float2half(acc)` 换成
+//    `gud_epi<1>`（= dense_gemm → cast_16 → add_shared_gated 旧链的逐位复现）。
+//    `routed` = [n, rows]、`sg` = [n, sg_stride] 的 `sg_col` 列（路线合流档）。
 extern "C" __global__ void __launch_bounds__(GUD_THREADS)
 owl_dense_gemm_w4a16_g32_add_shared_f16(
     const __half* __restrict__ xe,
     const unsigned int* __restrict__ w,
     const unsigned short* __restrict__ s,
     const unsigned* __restrict__ zp,
+    const int n, const int rows, const int cols, const int groups,
     const __half* __restrict__ routed,
     const float* __restrict__ sg,
     const int sg_stride, const int sg_col,
-    const int n, const int rows, const int cols, const int groups,
     __half* __restrict__ ye) {
-    if (n <= 0 || cols == GUD_BK) return;
+    if (n <= 0) return;
     const unsigned char* wb = reinterpret_cast<const unsigned char*>(w);
-    gud_body<1, true>(xe, wb, s, zp, n, rows, cols, groups, 0, n,
-                      nullptr, nullptr, ye, routed, sg, sg_stride, sg_col);
+    if (cols == GUD_BK) {
+        gud_body_dense<1, 1>(xe, wb, s, zp, n, rows, cols, groups,
+                             routed, sg, sg_stride, sg_col, ye);
+    } else {
+        gud_body<1, 1>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
+                       routed, sg, sg_stride, sg_col, ye);
+    }
 }
