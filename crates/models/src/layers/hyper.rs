@@ -507,12 +507,16 @@ impl HyperConnection {
         injection: &[TensorOps],
         ctx: &crate::module::ForwardCtx,
     ) -> Option<(HyperMix, Vec<TensorOps>)> {
-        if self.fusion != HcFusion::Fused || self.hc != 4 || streams.len() != 4 {
-            return None;
-        }
         let first = &streams[0];
         let t = first.shape()[0];
         let dt = first.dtype;
+        // F1a 的 `res_out` 是 t_inout（不是节点真输出）：eager 解释器不会按
+        // 节点活性回收它。T=2048 时单层 [4,T,2048] F16 = 32 MiB，40 层全挂到
+        // turn 末就是 1.25 GiB ⇒ 2048 chunk prefill 必 OOM。该融合只服务
+        // decode/verify 的小 T；prefill 回落 `combine4 + norm_concat` 真输出链。
+        if self.fusion != HcFusion::Fused || self.hc != 4 || streams.len() != 4 || t > 8 {
+            return None;
+        }
         if dt != Dtype::F16 || self.shape_error(streams).is_some() {
             return None;
         }
