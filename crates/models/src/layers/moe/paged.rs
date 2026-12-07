@@ -1081,7 +1081,7 @@ fn routed_forward_paged_impl(
             )
         }
         RouteInput::Logits { logits, stride } => {
-            let (routed, _off_unused) = crate::layers::moe::route_strided_off(
+            let (routed, off) = crate::layers::moe::route_strided_off(
                 logits,
                 t,
                 spec.num_experts,
@@ -1089,7 +1089,15 @@ fn routed_forward_paged_impl(
                 k,
                 spec.norm_topk_prob,
             );
-            let _ = &off_fused; // 暂不使用（见施工单 §11：接线错过一次，已回滚）
+            // ⚠️ **off 复用第二次失败**（2026-12-10 夜，实测）：把 route 第三段的
+            // **切片视图**当 off 喂 dispatch/slot_ids ⇒ 输出立刻退化成 "!!!!"
+            // （AL=1.00 → spec 降级，decode 168→122 t/s；图账确实 −40，是错的快）。
+            // 与上一次同根因：**分配器只跟踪节点的声明输出**，视图的 block 是整块，
+            // 下游怎么消费都不改它的回收时机 ⇒ 尾巴被别的节点踩。
+            // ⇒ 要省这一发，必须让 off 成为**独立节点的真输出**（`MoeRouterOffF32`
+            // 那条路），不能用「同一节点的第三段切片」。
+            let (_, _off_unused) = (routed.clone(), off);
+            let _ = &off_fused;
             (
                 routed.slice_view(0, vec![entries]),
                 routed.slice_view(entries, vec![entries]),

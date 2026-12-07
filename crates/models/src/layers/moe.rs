@@ -1000,8 +1000,11 @@ pub fn route_strided_off(
     if logits.dtype != Dtype::F32 {
         return bad2(format!("route: logits 必须是 F32，得到 {:?}", logits.dtype));
     }
-    // **offsets 折进 route**（2026-12-10）：核顺手写 `off[E+1]`
-    // （off[e]=起始槽、off[E]=slots），与独立 `offsets` 核逐位同值。
+    // **⚠️ off 返回值是 API 陷阱（2026-12-10 两次实证）**：核内 off 的直方图
+    // **只统计本 CTA 的 token**，而发射几何是 grid=(T,1) ⇒ T>1 时 off 只含
+    // 最后一个 token 的计数（实测直接退化成 "!!!!"）。**不要消费第二个返回值**；
+    // 要 off 就继续用 `offsets(&ids, ...)` 那一发。单 CTA 版（grid=(1,1)）会在
+    // T=5 时把 5 个 top-k 串行（≈40 µs），比两发更贵。
 
     // **单缓冲三段**（2026-12-10）：weights ‖ ids ‖ off 同一节点输出块，
     // off 才是**真输出**（不再用 inout 参数 —— 那样分配器跟踪不到，会被踩）。
