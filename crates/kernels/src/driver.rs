@@ -423,11 +423,26 @@ pub fn resolve(req: OpReq) -> KernelPick {
             elems::dense_gemv_w4a16_g32_f16(ax(0), ax(1))
         }
         "elems.dense_gemv_w4a16_g32_g_silu_f16" => {
-            // 几何同 `_g`，但 x 走 shared staging ⇒ smem = cols*2
-            let mut p = elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1));
-            p.name = "owl_gemv_w4a16_g32_g_silu_f16";
-            p.shape.smem = (ax(1) * 2) as u32;
-            p
+            // 2026-12-12：HC down 走 **WPR × x 直读** 档（抄 Strata `q4_gemv.cu:16`
+            // 的 k 切分 + `q4_gemv.cu:34` 的“x 不进 shared”）。旧 `_g_silu` 仍把 x
+            // 灌 shared（hc down 16 KB × 32 block = 512 KB/发，权重才 1 MB）。
+            let (rows, cols) = (ax(0), ax(1));
+            match elems::dense_gemv_w4a16_g32_g_silu_wpr(cols) {
+                Some(wpr) => KernelPick::of::<
+                    crate::ops::elems::DenseGemvW4a16G32GSiluWprF16,
+                >(Shape {
+                    grid: (rows.div_ceil(8 / wpr as usize) as u32, 1, 1),
+                    block: (256, 1, 1),
+                    smem: 0,
+                }),
+                None => {
+                    // 几何同 `_g`，但 x 走 shared staging ⇒ smem = cols*2
+                    let mut p = elems::dense_gemv_w4a16_g32_g_f16(rows, cols);
+                    p.name = "owl_gemv_w4a16_g32_g_silu_f16";
+                    p.shape.smem = (cols * 2) as u32;
+                    p
+                }
+            }
         }
         "elems.dense_gemv_w4a16_g32_g_f16" => {
             elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1))
@@ -4333,6 +4348,25 @@ pub mod elems {
             block: (256, 1, 1),
             smem: (cols * 2) as u32,
         })
+    }
+
+    /// **dense g32 GEMV(silu) 的 WPR 档选型**（2026-12-12；抄 Strata `q4_gemv.cu:16`
+    /// 的 k 切分 + `q4_gemv.cu:34` 的"x 不进 shared"）。
+    ///
+    /// 返回 `Some(wpr)` ⇒ 用 `owl_gemv_w4a16_g32_g_silu_wpr_f16`（wpr 在核内同式定档）;
+    /// `None` ⇒ 留 `_g_silu_f16`（x staging 版）。
+    ///
+    /// 判据全来自台子 `tests/gemv_w4a16_g32_gwpr_gate.rs`（同 harness A/B，µs/发）:
+    /// `hc down 256×8192` 9.13→**4.85** · `512×2048` 4.72→**3.66** ·
+    /// `1024×2048` 5.93→**4.47** · `2048×4096` 13.66→**9.21** ·
+    /// `8192×2048` 21.63→**17.69** · `2048×512` 4.87→5.82（**更慢** ⇒ cols<1024 不给）。
+    pub fn dense_gemv_w4a16_g32_g_silu_wpr(cols: usize) -> Option<u32> {
+        if cols < 1024 || !cols.is_multiple_of(32) {
+            return None;
+        }
+        // 与 `.cu::owl_w4g_gwpr_from_cols` 同式（改一处必须改另一处）
+        let wpr = if cols >= 8192 { 4u32 } else { 2 };
+        cols.is_multiple_of(wpr as usize * 32).then_some(wpr)
     }
 
     /// **dense W4A16 g32 GEMV（x 直读 global 版）**：`grid=(ceil(rows/8),1)`、

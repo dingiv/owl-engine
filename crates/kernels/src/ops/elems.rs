@@ -1244,6 +1244,87 @@ impl KernelSpec for DenseGemvW4a16G32GSiluF16 {
 pub static DENSE_GEMV_W4A16_G32_G_SILU_F16: KernelMeta =
     meta_of::<DenseGemvW4a16G32GSiluF16>();
 
+/// `owl_gemv_w4a16_g32_g_silu_wpr_f16` —— 同上 **+ WPR k 切分 + x 直读**（2026-12-12）
+///
+/// 抄作对象 = `repos/Strata/engine/src/q4lite/q4_gemv.cu:16 k_s8_split`（WPR 部分）
+/// 与 `q4_gemv.cu:34`（x 不进 shared）：WPR 个 warp 共担一行沿 K 切、
+/// 部分和按 sub 升序经 smem 合并；签名与 `_g_silu_f16` **逐字相同** ⇒ driver 只换名字。
+pub struct DenseGemvW4a16G32GSiluWprF16;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemvW4a16G32GSiluWprF16 {
+    const ENTRY: &'static str = "owl_gemv_w4a16_g32_g_silu_wpr_f16";
+    const SRC: &'static str = "cu/elems/dense_gemv_w4a16_g32.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::f32("escale"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMV_W4A16_G32_G_SILU_WPR_F16: KernelMeta =
+    meta_of::<DenseGemvW4a16G32GSiluWprF16>();
+
+/// `owl_gemv_w4a16_g32_gwpr{,_silu}_f16` —— 同上两档的 **显式 wpr 版**
+/// （台子 `tests/gemv_w4a16_g32_gwpr_gate.rs` 扫档用；生产选 `..._g_silu_wpr_f16`）。
+macro_rules! dense_gemv_g32_gwpr_spec {
+    ($name:ident, $entry:literal, $silu:literal) => {
+        pub struct $name;
+        #[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
+        impl KernelSpec for $name {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = "cu/elems/dense_gemv_w4a16_g32.cu";
+            const PARAMS: &'static [Param] = if $silu {
+                &[
+                    Param::t_in("w", Dtype::U32, 2),
+                    Param::t_in("s", Dtype::F16, 2),
+                    Param::t_in("zp", Dtype::U32, 2),
+                    Param::t_in("x", Dtype::F16, 2),
+                    Param::i32("rows"),
+                    Param::i32("cols"),
+                    Param::i32("wpr"),
+                    Param::f32("escale"),
+                    Param::t_out("y", Dtype::F16, 2),
+                ]
+            } else {
+                &[
+                    Param::t_in("w", Dtype::U32, 2),
+                    Param::t_in("s", Dtype::F16, 2),
+                    Param::t_in("zp", Dtype::U32, 2),
+                    Param::t_in("x", Dtype::F16, 2),
+                    Param::i32("rows"),
+                    Param::i32("cols"),
+                    Param::i32("wpr"),
+                    Param::t_out("y", Dtype::F16, 2),
+                ]
+            };
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+dense_gemv_g32_gwpr_spec!(DenseGemvW4a16G32GwprF16, "owl_gemv_w4a16_g32_gwpr_f16", false);
+dense_gemv_g32_gwpr_spec!(
+    DenseGemvW4a16G32GwprSiluF16,
+    "owl_gemv_w4a16_g32_gwpr_silu_f16",
+    true
+);
+
+pub static DENSE_GEMV_W4A16_G32_GWPR_F16: KernelMeta =
+    meta_of::<DenseGemvW4a16G32GwprF16>();
+pub static DENSE_GEMV_W4A16_G32_GWPR_SILU_F16: KernelMeta =
+    meta_of::<DenseGemvW4a16G32GwprSiluF16>();
+
 
 pub static DENSE_GEMM_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemmW4a16G32F16>();
 

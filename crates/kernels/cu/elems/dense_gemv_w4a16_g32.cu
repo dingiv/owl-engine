@@ -430,3 +430,134 @@ owl_gemv_w4a16_g32_g_f16(
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
     if (lane == 0) y[(size_t)token * rows + row] = __float2half(acc);
 }
+
+// ---------------------------------------------------------------------------
+// **WPR + x 直读 global 档**（2026-12-12）—— 抄 Strata `q4_gemv.cu:16 k_s8_split`
+//
+// 上面 `_wpr_f16` 的门诊结论（2026-12-10 实测 hc down 8.5 → 12.5 µs）**不是 k 切分
+// 的错**，是它仍把 x 灌 shared：每 block 灌一整行（hc down 16 KB × block 数），
+// 权重才 1 MB ⇒ 流量 +50%，block 越多放大越多。Strata 的做法里 x 从不进 shared
+// （`q4_gemv.cu:34` 直接 `float4` 读全局），靠"x 只有几 KB ⇒ 天然住 L2"。
+//
+// 本档 = `_g_f16` 的 x 直读姿势 + `_wpr_f16` 的 k 切分收尾（定序、无 atomic）。
+// 语义与 `_g_f16` **同**（同 `(q−zp)·s` 先舍入 f16 的算术）；差别只有 f32 求和
+// 顺序（k 分段）⇒ 门用 2e-4 相对容差，不是逐位门。
+//
+// 约束：`cols % (wpr * 32) == 0`（生产 2048/8192 × wpr∈{2,4} 满足）。
+// ---------------------------------------------------------------------------
+/// lane 负责的 32 个 k（`2 × uint4` 于旧版是错的：32 个 half = 4 × uint4）。
+__device__ __forceinline__ float owl_w4g_g_split_lane(
+    const unsigned char* __restrict__ wrow, const unsigned short* __restrict__ srow,
+    const unsigned* __restrict__ zrow, const __half* __restrict__ xrow,
+    const int base, const float sc, const int zp) {
+    const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (base >> 1));
+    const uint4 xa = *reinterpret_cast<const uint4*>(xrow + base);
+    const uint4 xb = *reinterpret_cast<const uint4*>(xrow + base + 8);
+    const uint4 xc = *reinterpret_cast<const uint4*>(xrow + base + 16);
+    const uint4 xd = *reinterpret_cast<const uint4*>(xrow + base + 24);
+    const unsigned xw[16] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w,
+                             xc.x, xc.y, xc.z, xc.w, xd.x, xd.y, xd.z, xd.w};
+    __half wf[OWL_W4G_KSTEP];
+    owl_w4g_expand16(wv, sc, zp, wf);
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < OWL_W4G_KSTEP; ++i) {
+        const unsigned u = xw[i >> 1];
+        const unsigned short hb = (unsigned short)((i & 1) ? (u >> 16) : (u & 0xFFFFu));
+        acc = __fmaf_rn(__half2float(wf[i]), __half2float(__ushort_as_half(hb)), acc);
+    }
+    return acc;
+}
+
+/// **wpr 的生产选档**（drv 侧 `dense_gemv_w4a16_g32_g_silu_wpr` 必须同式）:
+/// hc down 是这张表的唯一消费者 —— cols ≥ 8192 用 4（每 warp 2 个 lane-step），
+/// 其余用 2；cols < 1024 不给本核（拆给 2 个 warp 只剩 1 步，反而不如一行一 warp）。
+__device__ __forceinline__ int owl_w4g_gwpr_from_cols(const int cols) {
+    return cols >= 8192 ? 4 : 2;
+}
+
+template <bool SILU>
+__device__ __forceinline__ void owl_w4g_gwpr_body(
+    const unsigned int* __restrict__ w, const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ z, const __half* __restrict__ x,
+    const int rows, const int cols, const int wpr, const float escale,
+    __half* __restrict__ y) {
+    __shared__ float part[OWL_W4G_WARPS];
+    const int token = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int rpb = OWL_W4G_WARPS / wpr;
+    const int sub = warp % wpr;
+    const int row = blockIdx.x * rpb + warp / wpr;
+    const int groups = cols >> 5;
+    const int kseg = cols / wpr;
+    const __half* xrow = x + (size_t)token * cols;
+    float acc = 0.0f;
+    if (row < rows) {
+        const unsigned char* wrow =
+            reinterpret_cast<const unsigned char*>(w) + (size_t)row * (cols / 2);
+        const unsigned short* srow = s + (size_t)row * groups;
+        const unsigned* zrow = z + (size_t)(row >> 3) * groups;
+        const int zsh = 4 * (row & 7);
+        const int kb = sub * kseg;
+        for (int base = kb + lane * OWL_W4G_KSTEP; base < kb + kseg;
+             base += 32 * OWL_W4G_KSTEP) {
+            const int g = base >> 5;
+            acc += owl_w4g_g_split_lane(
+                wrow, srow, zrow, xrow, base, __half2float(__ushort_as_half(srow[g])),
+                (int)((zrow[g] >> zsh) & 0xFu));
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) part[warp] = acc;
+    __syncthreads();
+    if (warp < rpb && lane == 0) {
+        float v = 0.0f;
+        for (int q = 0; q < wpr; ++q) v += part[warp * wpr + q];  // 定序（sub 升序）
+        const int rr = blockIdx.x * rpb + warp;
+        if (rr < rows) {
+            if (SILU) {
+                // 旧链三次 f16 舍入逐字复现（GEMV 落盘 → scale → silu，见 `_g_silu` 头注）
+                const __half h0 = __float2half(v);
+                const float t = __half2float(__float2half(__half2float(h0) * escale));
+                y[(size_t)token * rows + rr] = __float2half(owl_w4g_silu_f(t));
+            } else {
+                y[(size_t)token * rows + rr] = __float2half(v);
+            }
+        }
+    }
+}
+
+/// 纯 GEMV 版（对应 `owl_gemv_w4a16_g32_g_f16`；wpr 由调用方显式给，供台子扫档）。
+extern "C" __global__ void __launch_bounds__(OWL_W4G_WARPS * 32)
+owl_gemv_w4a16_g32_gwpr_f16(
+    const unsigned int* __restrict__ w, const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ z, const __half* __restrict__ x,
+    const int rows, const int cols, const int wpr,
+    __half* __restrict__ y) {
+    owl_w4g_gwpr_body<false>(w, s, z, x, rows, cols, wpr, 0.0f, y);
+}
+
+/// `scale·silu` epilogue 版（对应 `owl_gemv_w4a16_g32_g_silu_f16`；wpr 显式）。
+extern "C" __global__ void __launch_bounds__(OWL_W4G_WARPS * 32)
+owl_gemv_w4a16_g32_gwpr_silu_f16(
+    const unsigned int* __restrict__ w, const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ z, const __half* __restrict__ x,
+    const int rows, const int cols, const int wpr, const float escale,
+    __half* __restrict__ y) {
+    owl_w4g_gwpr_body<true>(w, s, z, x, rows, cols, wpr, escale, y);
+}
+
+/// **生产入口**：签名与 `owl_gemv_w4a16_g32_g_silu_f16` **逐字相同**（7 张量/标量 +
+/// 输出），wpr 在核内按 `owl_w4g_gwpr_from_cols` 定 ⇒ driver 只换入口名即可，
+/// 模型侧零改动（与 `dense_gemm_w4a16_g32_add_shared_f16` 同款 name-swap）。
+extern "C" __global__ void __launch_bounds__(OWL_W4G_WARPS * 32)
+owl_gemv_w4a16_g32_g_silu_wpr_f16(
+    const unsigned int* __restrict__ w, const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ z, const __half* __restrict__ x,
+    const int rows, const int cols, const float escale,
+    __half* __restrict__ y) {
+    owl_w4g_gwpr_body<true>(w, s, z, x, rows, cols, owl_w4g_gwpr_from_cols(cols),
+                            escale, y);
+}
