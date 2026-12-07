@@ -1996,6 +1996,169 @@ mod tests {
         }
     }
 
+    /// **F3 金标（GPU + 真检查点）**：同一份真实 HC `up` bank / 同一份
+    /// `low`+`normed`+`winj`，两条路径**逐字节**对拍 ——
+    ///   A（旧链）：`forward(low)` → `up [T,4H]` → `HcMixGateInject` → mixed + inj
+    ///   B（新核）：`forward_g32_up_mix(low, normed, winj)` → 单发
+    /// 判据 = **0 差异**（不是噪声比）：两路都应当复现同一套 f16 舍入与同序累加。
+    ///
+    /// 跑法：
+    /// `OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_AWQ=<Qwen4-35B-A3B-AWQ-INT4> \
+    ///  cargo test -p owl-models --lib gpu_hc_up_mix_matches_chain -- --nocapture`
+    #[tokio::test]
+    async fn gpu_hc_up_mix_matches_chain() {
+        use crate::module::QuantPlan;
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let Some(dir) = std::env::var_os("OWL_QWEN4_AWQ") else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_AWQ 未设（AWQ-INT4 目录）");
+            return;
+        };
+        let dir = dir.to_string_lossy().to_string();
+        const H: usize = 2048;
+        const HC: usize = 4;
+        const K: usize = 256; // hc_lowrank
+        let (out_dim, in_dim) = (HC * H, K);
+        let prefix = "model.language_model.layers.0.";
+        struct Prefixed<'a>(&'a Linear, String);
+        impl crate::module::Loadable for Prefixed<'_> {
+            fn layout(&self, ctx: &LoaderCtx) -> crate::module::LoaderOps {
+                let p = self.1.clone();
+                self.0.layout(ctx).map_keys(move |k| format!("{p}{k}"))
+            }
+        }
+        let lin = Linear::new(
+            "attn_hyper_connection.input_mix_weight_up",
+            out_dim,
+            in_dim,
+            QuantPlan::W4A16Awq,
+        );
+        assert!(lin.g32_bank.is_some(), "构造面：up 必须有 g32 bank");
+        let comp = Prefixed(&lin, prefix.to_string());
+        let mut gpu = gpu_client().await;
+        let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
+        crate::formats::load::load_from_dir(
+            std::path::Path::new(&dir),
+            &mut gpu,
+            &comp,
+            opts,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("装载失败: {e}"));
+
+        for &m in &[1usize, 5, 8] {
+            let r16 = |x: f32| half::f16::from_f32(x).to_f32();
+            let low: Vec<u8> = (0..m * K)
+                .flat_map(|i| {
+                    half::f16::from_f32(r16(((i as f32) * 0.013).sin() * 0.7)).to_le_bytes()
+                })
+                .collect();
+            let xn: Vec<u8> = (0..m * HC * H)
+                .flat_map(|i| {
+                    half::f16::from_f32(r16(((i as f32) * 0.007).cos() * 0.9)).to_le_bytes()
+                })
+                .collect();
+            let wj: Vec<u8> = (0..HC * HC * H)
+                .flat_map(|i| {
+                    half::f16::from_f32(r16(((i as f32) * 0.003).sin() * 0.02)).to_le_bytes()
+                })
+                .collect();
+            let x = TensorOps::from_host(Dtype::F16, vec![m, K], &low);
+            let normed = TensorOps::from_host(Dtype::F16, vec![m, HC * H], &xn);
+            let winj = TensorOps::from_host(Dtype::F16, vec![HC, HC * H], &wj);
+
+            // A：旧链两发
+            let ctx = crate::module::ForwardCtx::minimal(m);
+            let up = lin.forward(&x, &ctx);
+            let inj_a = TensorOps::uninit(Dtype::F16, vec![HC, m]);
+            let mix_a = TensorOps::call(SemanticKernel::HcMixGateInject)
+                .arg(&normed)
+                .arg(&up)
+                .arg(&winj)
+                .arg(&inj_a)
+                .arg_usize(m)
+                .arg_usize(H)
+                .arg_usize(HC)
+                .aux(&[m, H, HC])
+                .with_shape(Dtype::F16, vec![m, H]);
+            let a_mix = crate::testkit::harvest_f16(&mut gpu, &mix_a).await;
+            let a_inj = crate::testkit::harvest_f16(&mut gpu, &inj_a).await;
+
+            // B：新核单发
+            let pick = owl_kernels::driver::elems::hc_up_mix_f16(m, H);
+            eprintln!("[f3-golden] pick {} grid={:?} block={:?} smem={}", pick.name, pick.shape.grid, pick.shape.block, pick.shape.smem);
+            let (mix_b, inj_b) = lin
+                .forward_g32_up_mix(&x, &normed, &winj, H)
+                .expect("F3 快路应当适用（g32 + AllM + k=256 + hc=4）");
+            let b_mix = crate::testkit::harvest_f16(&mut gpu, &mix_b).await;
+            let b_inj = crate::testkit::harvest_f16(&mut gpu, &inj_b).await;
+
+            let bad_mix = a_mix
+                .iter()
+                .zip(&b_mix)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            let bad_inj = a_inj
+                .iter()
+                .zip(&b_inj)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            let maxd = a_mix
+                .iter()
+                .zip(&b_mix)
+                .map(|(p, q)| ((p - q) as f64).abs())
+                .fold(0.0f64, f64::max);
+            eprintln!(
+                "[f3-golden] m={m}: mixed 不同 {bad_mix}/{} max|Δ|={maxd:.3e} · inj 不同 {bad_inj}/{}",
+                m * H,
+                HC * m
+            );
+            // **落盘给 HF 金标**（python 侧用同一套输入公式重算参考值）
+            {
+                use std::io::Write;
+                let dir = std::path::Path::new("/tmp/f3golden");
+                std::fs::create_dir_all(dir).expect("mkdir /tmp/f3golden");
+                let mut wf = |name: &str, vals: &[half::f16]| {
+                    let mut f = std::fs::File::create(dir.join(name)).expect("create");
+                    for v in vals {
+                        f.write_all(&v.to_le_bytes()).expect("write");
+                    }
+                };
+                let hv = |vals: &[f32]| -> Vec<half::f16> {
+                    vals.iter().map(|x| half::f16::from_f32(*x)).collect()
+                };
+                let lo: Vec<f32> = (0..m * K)
+                    .map(|i| r16(((i as f32) * 0.013).sin() * 0.7))
+                    .collect();
+                let xn_f: Vec<f32> = (0..m * HC * H)
+                    .map(|i| r16(((i as f32) * 0.007).cos() * 0.9))
+                    .collect();
+                let wj_f: Vec<f32> = (0..HC * HC * H)
+                    .map(|i| r16(((i as f32) * 0.003).sin() * 0.02))
+                    .collect();
+                wf(&format!("low_m{m}.f16"), &hv(&lo));
+                wf(&format!("xn_m{m}.f16"), &hv(&xn_f));
+                wf(&format!("wj_m{m}.f16"), &hv(&wj_f));
+                let b_mix_h: Vec<half::f16> =
+                    b_mix.iter().map(|x| half::f16::from_f32(*x)).collect();
+                let b_inj_h: Vec<half::f16> =
+                    b_inj.iter().map(|x| half::f16::from_f32(*x)).collect();
+                wf(&format!("mixed_new_m{m}.f16"), &b_mix_h);
+                wf(&format!("inj_new_m{m}.f16"), &b_inj_h);
+                let a_mix_h: Vec<half::f16> =
+                    a_mix.iter().map(|x| half::f16::from_f32(*x)).collect();
+                wf(&format!("mixed_old_m{m}.f16"), &a_mix_h);
+                eprintln!("[f3-golden] m={m} 已落盘 /tmp/f3golden");
+            }
+            assert_eq!(bad_mix, 0, "F3 mixed 与旧链不逐字节同（m={m}）");
+            assert_eq!(bad_inj, 0, "F3 inj 与旧链不逐字节同（m={m}）");
+        }
+        gpu.close().await.expect("关机");
+    }
+
     /// **W4A8 接线门(零 GPU)**:plan → 声明面(a8 键族 want)→ 前向面
     /// (量化 → a8 GEMM 的节点链)。这条门锁的是"层把 a8 档接对了",
     /// 数值正确性在 kernels 侧已有(§S1d 对拍 + a8 repack 逐位门)。

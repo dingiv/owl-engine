@@ -2319,7 +2319,8 @@ impl KernelSpec for HcUpMixF16 {
         Param::t_in("winj", Dtype::F16, 2),
         Param::i32("t"),
         Param::i32("h"),
-        Param::t_out("inj", Dtype::F16, 2),
+        // inj 是**写出的 inout 参数**（与 HcMixGateInject 同形）：节点输出只有 out
+        Param::t_inout("inj", Dtype::F16, 2),
         Param::t_out("out", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];

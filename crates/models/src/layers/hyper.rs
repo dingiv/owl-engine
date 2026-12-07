@@ -304,6 +304,23 @@ impl HyperConnection {
             }
         };
 
+        // **F3（2026-12-10）**：up 与 mix+inject 合成**一发**（`owl_hc_up_mix_f16`）——
+        // up 的 fragment 不落盘，`d` 的 4-stream 求和落在同一 CTA；
+        // inject 由同一 block 的另一组 warp 并发做（归约树与旧核逐位同）。
+        // 门：`gpu_hc_up_mix_matches_chain`（真检查点 + 真几何，mixed/inj 双 0 差异）。
+        if fuse && self.hc == 4 {
+            if let Some(bw) = self.block_inject.as_ref() {
+                if let Some((mixed, inj)) =
+                    self.up.forward_g32_up_mix(&low, &normed, &bw.decl(), self.hidden)
+                {
+                // 4 个句柄指向同一张 [HC,T] 标量表（与 HcInject 档同约定）
+                    return HyperMix {
+                        mixed,
+                        injection: Some(vec![inj; self.hc]),
+                    };
+                }
+            }
+        }
         // up 输出 [T, HC*H]；逐 stream 切出 gate 再与 xn 相乘。
         let up = self.up.forward(&low, ctx);
         // **融合**：4×narrow + 4×sigmoid_gate_mul + 3×add + scale（11 节点）

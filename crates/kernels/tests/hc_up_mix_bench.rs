@@ -78,7 +78,13 @@ fn hc_up_mix_gate_and_bench() {
     let rows = HC * H; // up 输出行数（4H）
     let groups = K / 32; // 8
     let w = nibbles(rows * K / 2, 0x1234);
-    let s = vec![0x3800u16; rows * groups]; // f16 ~0.5 量级的 scale 占位
+    // **非平凡 scale**（2026-12-10：金标发现常数 scale 掩盖行索引错——台子必须变化）
+    let s: Vec<u16> = (0..rows * groups)
+        .map(|i| {
+            let f = 0.002 + ((i % 37) as f32) * 0.0009;
+            half::f16::from_f32(f).to_bits()
+        })
+        .collect();
     let zp = nibbles(rows.div_ceil(8) * groups, 0x5678)
         .iter()
         .map(|&b| b as u32)
