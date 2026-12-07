@@ -1602,43 +1602,6 @@ impl KernelSpec for MoeExpertGemvW4a16GsrcF16 {
 pub static MOE_EXPERT_GEMV_W4A16_GSRC_F16: KernelMeta =
     meta_of::<MoeExpertGemvW4a16GsrcF16>();
 
-/// `owl_moe_expert_down_combine_w4a16_f16` —— **down + combine 单核**（F5，2026-12-10）。
-///
-/// 并行轴重构：grid = (rows 瓦片, **token**)，每个 CTA 拥有某 token 全部 K 个
-/// entry 的同一 rows 瓦片 ⇒ combine 的归约域落在 CTA 内，`[T·K, H]` 中间张量
-/// **不落盘**。累加序（j 升序 f32、GEMM 内 lane_acc→warp 归约、落 f16）与旧链
-/// `gemv(down) → owl_moe_combine_f16` **逐位一致**。
-/// 资格：`qsplit == 1`（cols ≤ 512 的窄 down）且 `rpw ≤ 4`。
-pub struct MoeExpertDownCombineW4a16F16;
-
-#[kernel_tags("dom.elem", "role.gemv", "phase.decode", "quant.w4a16", "quant.awq")]
-impl KernelSpec for MoeExpertDownCombineW4a16F16 {
-    const ENTRY: &'static str = "owl_moe_expert_down_combine_w4a16_f16";
-    const SRC: &'static str = "cu/elems/moe_expert_gemv_w4a16.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("xe", Dtype::F16, 2),
-        Param::t_in("off", Dtype::F32, 1),
-        Param::t_in("disp", Dtype::F32, 1),
-        Param::t_in("w", Dtype::U8, 2),
-        Param::t_in("s", Dtype::BF16, 2),
-        Param::t_in("zp", Dtype::U32, 2),
-        Param::i32("n"),
-        Param::i32("t"),
-        Param::i32("k"),
-        Param::i32("rows"),
-        Param::i32("cols"),
-        Param::i32("groups"),
-        Param::i32("e"),
-        Param::i32("rpw"),
-        Param::t_out("y", Dtype::F16, 2),
-    ];
-    const LAWS: &'static [Law] = &[Law::OutputFinite];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-
-pub static MOE_EXPERT_DOWN_COMBINE_W4A16_F16: KernelMeta =
-    meta_of::<MoeExpertDownCombineW4a16F16>();
 
 /// `owl_moe_expert_gemv_w4a16_f16scale_f16` —— 同 GEMV，scale 走 **F16**
 /// （dense g32 bank）。

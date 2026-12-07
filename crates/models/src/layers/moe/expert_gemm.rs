@@ -909,53 +909,6 @@ pub fn moe_expert_gate_up_silu_w4a16_gsrc(
         .with_shape(Dtype::F16, vec![n, rows])
 }
 
-/// **down + combine 单核**（F5，2026-12-10）：`y[T,H] = Σ_j w_j·f16(dot)`
-/// （j 升序 f32），逐位等价 `gemv(down) → owl_moe_combine_f16` 旧链。
-/// 并行轴 = (rows 瓦片, token)：combine 的归约域整个落在 CTA 内。
-#[allow(clippy::too_many_arguments)]
-pub fn moe_expert_down_combine_w4a16(
-    act: &TensorOps,
-    off: &TensorOps,
-    disp: &TensorOps,
-    w: &TensorOps,
-    scale: &TensorOps,
-    zp: &TensorOps,
-    n: usize,
-    t: usize,
-    k: usize,
-    rows: usize,
-    cols: usize,
-    experts: usize,
-) -> TensorOps {
-    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, rows], detail);
-    if act.shape() != [n, cols] || n != t * k {
-        return bad(format!(
-            "moe_expert_down_combine: act {:?} ≠ [{n}, {cols}]（n={n} ≠ t·k={}）",
-            act.shape(),
-            t * k
-        ));
-    }
-    let groups = cols / 32;
-    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
-    TensorOps::call(SemanticKernel::MoeExpertDownCombineW4a16F16)
-        .arg(act)
-        .arg(off)
-        .arg(disp)
-        .arg(w)
-        .arg(scale)
-        .arg(zp)
-        .arg_i32(n as i32)
-        .arg_i32(t as i32)
-        .arg_i32(k as i32)
-        .arg_i32(rows as i32)
-        .arg_i32(cols as i32)
-        .arg_i32(groups as i32)
-        .arg_i32(experts as i32)
-        .arg_i32(rpw as i32)
-        .aux(&[n, t, k, rows, cols, experts])
-        .with_shape(Dtype::F16, vec![t, rows])
-}
-
 /// **MoE expert W4A16 GEMV**（decode；与 grouped GEMM 同语义同 bank 布局）。
 ///
 /// 一 warp 一行、16 B/lane（32 nibble）；`grid = (ceil(rows/(4/qsplit)), n)`，

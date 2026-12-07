@@ -29,8 +29,6 @@
 #define OWL_W4G_LANES 32
 #define OWL_W4G_CHUNK 32  // 每 lane 16 B = 32 个 nibble
 #define OWL_W4G_XPAD 32
-// down+combine 单核的每 warp 行数上限（驱动侧 rpw ≤ 4）
-#define OWL_DC_RPW_MAX 4
 
 __device__ __forceinline__ float owl_w4g_bf16(unsigned short bits) {
     return __uint_as_float((unsigned int)bits << 16);
@@ -253,100 +251,5 @@ extern "C" __global__ void owl_moe_expert_gemv_w4a16_gsrc_f16(
             }
         }
         __syncthreads();
-    }
-}
-
-// ============================================================================
-// **down + combine 单核**（2026-12-10 F5；Qwen4 decode/verify）
-//
-// 旧链两发：
-//   ① `owl_moe_expert_gemv_w4a16`：grid=(rows 瓦片, entries)，写 `ye[pos, :]`
-//      ⇒ [T·K, H] 一次全局往返；
-//   ② `owl_moe_combine_f16`：grid=(T, H 瓦片)，每 token 按 j=0..K-1 读 8 个
-//      entry 行做 `acc += w_j · f16(ye[pos_j])`。
-//
-// **并行轴重构**（不是"epilogue 搬家"）：本核 grid=(rows 瓦片, **token**)，把
-// combine 的归约域整个搬进 CTA —— 一个 CTA 同时拥有「某 token 的全部 K 个
-// entry」的同一 rows 瓦片，于是
-//   - `[T·K, H]` 中间张量**不再落盘**（写一次即最终结果）；
-//   - 权重字节不变（仍按 entry 读同一批行，K=8 时 4MB/L2 可容纳）；
-//   - 累加序与 `owl_moe_combine_f16` **同为 j 升序 f32**，且 GEMM 仍逐 entry
-//     走 `owl_w4g_lane_acc` + warp 归约（同式）⇒ **逐位一致**。
-//
-// 契约：`disp [3n]`（n = t·k；`disp[n+pos]` = 该 entry 的权重，
-//       `disp[2n + tok·k + j]` = token tok 的第 j 个 entry 位置）、`off [E+1]`。
-// 只接 `qsplit == 1`（窄 cols；driver 资格门保证）。
-// ============================================================================
-extern "C" __global__ void owl_moe_expert_down_combine_w4a16_f16(
-    const __half* __restrict__ xe,        // [n, cols]（dispatch 序）
-    const float* __restrict__ off,        // [E+1]
-    const float* __restrict__ disp,       // [3n]
-    const unsigned char* __restrict__ w,  // [E*rows, cols/2] nibble
-    const unsigned short* __restrict__ s, // [E*rows, groups] bf16
-    const unsigned* __restrict__ zp,      // [E*ceil(rows/8), groups]
-    const int n, const int t, const int k,
-    const int rows, const int cols, const int groups, const int e,
-    const int rpw, __half* __restrict__ y) {
-    extern __shared__ unsigned char xs_raw[];
-    __half* xs = reinterpret_cast<__half*>(xs_raw);
-
-    const int tok = (int)blockIdx.y;
-    if (tok >= t) return;
-    const int tid = (int)threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int rows_per_row = OWL_W4G_WARPS;          // qsplit == 1
-    const int rows_per_cta = rows_per_row * (int)blockDim.y * rpw;
-    const int row0 = (int)blockIdx.x * rows_per_cta;
-    const int row_local = (int)threadIdx.y * rows_per_row + warp;
-    const int stid = tid + (int)threadIdx.y * (int)blockDim.x;
-    const int snthreads = (int)(blockDim.x * blockDim.y);
-
-    float comb[OWL_DC_RPW_MAX];
-#pragma unroll
-    for (int i = 0; i < OWL_DC_RPW_MAX; ++i) comb[i] = 0.0f;
-
-    for (int j = 0; j < k; ++j) {
-        const int pos = (int)disp[2 * n + tok * k + j];
-        const float wj = disp[n + pos];
-        // 该 entry 的专家（dispatch 序按 expert 分块 ⇒ 二分）
-        int lo = 0, hi = e;
-        while (lo + 1 < hi) {
-            const int mid = (lo + hi) >> 1;
-            if ((int)off[mid] <= pos) lo = mid; else hi = mid;
-        }
-        const int ex = lo;
-        if ((float)pos >= off[ex + 1]) continue;
-
-        __syncthreads();  // 上一轮的 xs 读完
-        owl_w4g_stage(xe + (size_t)pos * cols, xs, cols, stid, snthreads);
-        __syncthreads();
-
-        for (int kk = 0; kk < rpw; ++kk) {
-            const int row = row0 + row_local * rpw + kk;
-            if (row >= rows) break;
-            const size_t bank_row = (size_t)ex * (size_t)rows + (size_t)row;
-            const unsigned* zrow =
-                zp + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups +
-                (size_t)(row >> 3) * (size_t)groups;
-            float acc = owl_w4g_lane_acc(w + bank_row * (size_t)(cols / 2),
-                                         s + bank_row * (size_t)groups, zrow, xs,
-                                         cols, groups, lane, 0, 1, 4 * (row & 7));
-#pragma unroll
-            for (int off2 = 16; off2 > 0; off2 >>= 1)
-                acc += __shfl_down_sync(0xffffffffu, acc, off2);
-            if (lane == 0) {
-                // 旧链：down 先落 f16，combine 再读 f16 ⇒ 这里同样先舍一次
-                const __half y16 = __float2half(acc);
-                comb[kk] += wj * __half2float(y16);
-            }
-        }
-    }
-
-    if (lane == 0) {
-        for (int kk = 0; kk < rpw && kk < OWL_DC_RPW_MAX; ++kk) {
-            const int row = row0 + row_local * rpw + kk;
-            if (row < rows) y[(size_t)tok * rows + row] = __float2half(comb[kk]);
-        }
     }
 }

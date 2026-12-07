@@ -46,9 +46,11 @@ typedef unsigned int uint32_t;
 #ifndef OWL_GU2_A_GLOBAL
 #define OWL_GU2_A_GLOBAL 0
 #endif
-// 反量化走 half2（prmt/加 1024 技巧 + hsub2/hmul2，无 I2F）；舍入与标量路**逐位一致**
+// 反量化走 half2（1024 技巧 + hsub2/hmul2，无 I2F）；舍入与标量路**逐位一致**
+// （2026-12-10 台子实测：t=5 生产几何 24.97 → 21.82 µs/发，−12.6%；
+//   同台子 `[check]` 与旧链 gate→up→silu_and_mul 逐字节 0 差异 ⇒ 默认开）
 #ifndef OWL_GU2_DEQ_H2
-#define OWL_GU2_DEQ_H2 0
+#define OWL_GU2_DEQ_H2 1
 #endif
 
 __device__ __forceinline__ float gu2_bf16_to_f(unsigned short bits) {

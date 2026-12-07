@@ -176,8 +176,6 @@ pub enum SemanticKernel {
     MoeExpertGemmW4a16V2F16,
     /// **gate|up|SiLU 单核的 A 行 gather 档**（F6，2026-12-10；与 v2 逐位同）
     MoeExpertGateUpSiluW4a16V2GsrcF16,
-    /// **down + combine 单核**（F5，2026-12-10；并行轴重构，逐位等价旧两发）
-    MoeExpertDownCombineW4a16F16,
     /// **dense 单矩阵 W4A16 g32 bank**（与 v2 down 同 tile body；E≡1、f16 scale）
     DenseGemmW4a16G32F16,
     /// **同上 + add_shared_gated epilogue**（F2b；MoE shared-down 专用，
@@ -606,9 +604,6 @@ impl SemanticKernel {
             }
             SemanticKernel::MoeExpertGateUpSiluW4a16V2GsrcF16 => {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_gsrc_f16"
-            }
-            SemanticKernel::MoeExpertDownCombineW4a16F16 => {
-                "elems.moe_expert_down_combine_w4a16_f16"
             }
             SemanticKernel::DenseGemmW4a16G32F16 => "elems.dense_gemm_w4a16_g32_f16",
             SemanticKernel::DenseGemmW4a16G32AddSharedF16 => {
