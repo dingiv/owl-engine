@@ -16,3 +16,5 @@ pub(super) mod ple_host;
 pub(super) mod ple_table;
 pub(super) mod state;
 pub(super) mod store_hook;
+
+pub(crate) mod ple_gguf;

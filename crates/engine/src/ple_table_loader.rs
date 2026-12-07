@@ -165,6 +165,31 @@ impl PleTableLoader {
         mode: owl_shared::config::PleTableTier,
     ) -> Result<(PleTable, PleTableLoadReport), ModelError> {
         let t_total = Instant::now();
+        // **GGUF 档**（2026-12-13）：表内嵌在 gguf 里（IQ4_NL 块），
+        // 零分配 / 零拷贝 —— 每步 host gather 行字节 + 设备解量化。
+        if let Some(first) = &load.gguf {
+            let t = Instant::now();
+            let table = super::mem::ple_gguf::GgufPleTable::open(first, load.cfg.head_dim())?;
+            let rows = table.rows();
+            let dim = table.dim();
+            let need = load.layout.padded_rows(load.cfg.vocab_pad_divisor)?;
+            if rows < need {
+                return Err(ModelError::Msg(format!(
+                    "PLE(gguf): 表 {rows} 行 < 布局需要 {need} 行"
+                )));
+            }
+            let report = PleTableLoadReport {
+                rows,
+                dim,
+                shards: load.cfg.split_ngram_parts,
+                workers: 0,
+                bytes: table.bytes(),
+                open_s: t.elapsed().as_secs_f32(),
+                total_s: t_total.elapsed().as_secs_f32(),
+                ..Default::default()
+            };
+            return Ok((PleTable::Gguf(table), report));
+        }
         let cfg = &load.cfg;
         let padded = load.layout.padded_rows(cfg.vocab_pad_divisor)?;
         let dim = cfg.head_dim();

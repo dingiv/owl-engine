@@ -66,6 +66,9 @@ pub struct LoadedModel {
 #[derive(Clone, Debug)]
 pub struct PleLoad {
     pub dir: std::path::PathBuf,
+    /// **GGUF 档**：`Some(首片)` ⇒ 表在 gguf 里（`per_layer_token_embd`，IQ4_NL），
+    /// 装载器走 `GgufPleTable`（零分配，每步 host gather 行字节 + 设备解量化）。
+    pub gguf: Option<std::path::PathBuf>,
     pub cfg: owl_models::ple::config::PleCfg,
     /// 检查点自带的 n-gram 布局（三块 I64 buffer；**真值**，不用 `synthesize`）
     pub layout: owl_models::ple::hash::NgramLayout,
@@ -1099,20 +1102,36 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let ple = match enable_ple.then(|| local.text.ple.as_ref()).flatten() {
             None => None,
             Some(c) => {
-                let hf = src.hf_dir().map_err(|_| {
-                    ModelError::Msg(
-                        "Qwen4 GGUF: PLE 表尚未接（IQ4_NL 内嵌在 GGUF，需按行 lazy mmap）\
-                         —— 首版点火请 `enable_ple = false`"
-                            .into(),
-                    )
-                })?;
-                let layout = owl_models::formats::qwen4_load::load_ple_layout(hf, &cfg)?;
-                Some(PleLoad {
-                    dir: hf.to_path_buf(),
-                    cfg: c.clone(),
-                    layout,
-                    table: self.ple_table,
-                })
+                // **GGUF 档**：布局来自文件 KV（三块 I64 权威事实），表本体
+                // 留在 mmap 里（`GgufPleTable`），不读全表、不进显存。
+                if let Some(g) = &gguf_src {
+                    let layout = g.kv().ngram_layout()?;
+                    eprintln!(
+                        "[gguf-ple] 表内嵌：{} 行 × {} 维 IQ4_NL（host mmap，按行 gather + 设备解量化）",
+                        g.ple_facts()?.0,
+                        g.ple_facts()?.1
+                    );
+                    Some(PleLoad {
+                        dir: dir.to_path_buf(),
+                        gguf: match src {
+                            Qwen4Src::Gguf(p) => Some(p.to_path_buf()),
+                            _ => None,
+                        },
+                        cfg: c.clone(),
+                        layout,
+                        table: self.ple_table,
+                    })
+                } else {
+                    let hf = src.hf_dir()?;
+                    let layout = owl_models::formats::qwen4_load::load_ple_layout(hf, &cfg)?;
+                    Some(PleLoad {
+                        dir: hf.to_path_buf(),
+                        gguf: None,
+                        cfg: c.clone(),
+                        layout,
+                        table: self.ple_table,
+                    })
+                }
             }
         };
         let model: Arc<dyn CausalModel> = Arc::new(qmodel);

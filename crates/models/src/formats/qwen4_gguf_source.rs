@@ -60,6 +60,44 @@ impl Qwen4GgufSource {
         &self.set
     }
 
+    /// **PLE 大表的事实**：`(rows, dim, ty, row_bytes)`（`per_layer_token_embd`）。
+    ///
+    /// 物理表 160,003,584 行（128 分片 × 1,250,028，尾部 padding 498 行）；
+    /// 逻辑行都落在前面 ⇒ 按 `id * row_bytes` 线性寻址。
+    pub fn ple_facts(&self) -> Result<(u64, usize, crate::formats::gguf::GgmlTy, usize), ModelError> {
+        let name = "per_layer_token_embd.weight";
+        let (_, t) = self
+            .set
+            .tensor(name)
+            .ok_or_else(|| ModelError::Msg(format!("Qwen4 GGUF: 缺 PLE 表 {name}")))?;
+        let (be, bb) = t.ty.block();
+        let inner = t.inner() as usize;
+        if !inner.is_multiple_of(be) {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 GGUF: PLE 表内维 {inner} 非块宽 {be} 整倍"
+            )));
+        }
+        Ok((t.rows(), inner, t.ty, inner / be * bb))
+    }
+
+    /// **PLE 表的一段行字节**（`[lo, hi)`，零拷贝；供每步 host gather）。
+    pub fn ple_rows_bytes(&self, lo: u64, hi: u64) -> Result<&[u8], ModelError> {
+        let name = "per_layer_token_embd.weight";
+        let (rows, _dim, _ty, row_bytes) = self.ple_facts()?;
+        if hi > rows || lo > hi {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 GGUF: PLE 行区间 [{lo}, {hi}) 越界（共 {rows} 行）"
+            )));
+        }
+        let all = self
+            .set
+            .tensor_bytes(name)
+            .ok_or_else(|| ModelError::Msg("Qwen4 GGUF: PLE 表无字节".into()))?;
+        let (a, b) = (lo as usize * row_bytes, hi as usize * row_bytes);
+        all.get(a..b)
+            .ok_or_else(|| ModelError::Msg("Qwen4 GGUF: PLE 行区间越界（字节）".into()))
+    }
+
     /// **预热专家 bank 的源页**（`WILLNEED`；零 CPU 拷贝、非阻塞）。
     ///
     /// 为什么要有：bank 是 16.25 GiB 的**冷盘**读取，直接 DMA 实测 0.73 GB/s

@@ -311,6 +311,47 @@ impl PleRuntime {
     ) -> Result<(), ModelError> {
         let dim = self.table.dim();
         let n_ids = rows.len();
+        // **GGUF 档**（2026-12-13）：表是 IQ4_NL 块 ⇒ host 只搬行字节，
+        // 反量化在设备核 `gguf.dequant_rows`（与 embed 查表同一条核）。
+        if let Some(t) = self.table.gguf() {
+            use owl_models::contract::DeviceClient as _;
+            let n_ids = rows.len();
+            let rb = t.row_bytes();
+            let mut raw = vec![0u8; n_ids * rb];
+            t.gather_blocks(rows, &mut raw)?;
+            let tbl = face
+                .htod(
+                    Dtype::U8,
+                    &Shape::from(vec![n_ids, rb]),
+                    &raw,
+                    "ple.blocks",
+                )
+                .await?;
+            // 子表行号 = 0..n（F32 承载，与 `dequant_rows` 的 ids 槽同口径）
+            let sub_ids: Vec<f32> = (0..n_ids as u32).map(|v| v as f32).collect();
+            let ids_b: Vec<u8> = sub_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let idt = face
+                .htod(Dtype::F32, &Shape::from(vec![n_ids]), &ids_b, "ple.ids.sub")
+                .await?;
+            let out_t = TensorOps::of_block(out.id, Dtype::F16, vec![n_ids, dim]);
+            let tbl_t = TensorOps::of_block(tbl.id, Dtype::U8, vec![n_ids, rb]);
+            let ids_t = TensorOps::of_block(idt.id, Dtype::F32, vec![n_ids]);
+            let y = TensorOps::call_dst(
+                &out_t,
+                owl_models::ops::SemanticKernel::GgufDequantRows,
+            )
+                .arg(&tbl_t)
+                .arg(&ids_t)
+                .arg_i32(dim as i32)
+                .arg_i32(n_ids as i32)
+                .arg_i32(n_ids as i32)
+                .aux(&[t.ty().code() as usize, n_ids, dim])
+                .with_shape(Dtype::F16, vec![n_ids, dim]);
+            owl_models::interpreters::eval_ops(&y, face)
+                .await
+                .map_err(|e| ModelError::Msg(format!("PLE(gguf) 解量化: {e}")))?;
+            return Ok(());
+        }
         if let PleTable::Mmap(t) = &self.table {
             // mmap 档：host gather → f16 → htod 进目标槽（每步 2–4 MiB）。
             let mut buf = vec![0u8; n_ids * dim * 2];
@@ -472,6 +513,7 @@ mod tests {
         };
         let load = PleLoad {
             dir: dir.clone(),
+            gguf: None,
             cfg: ple_cfg.clone(),
             layout: layout.clone(),
             table: mode,

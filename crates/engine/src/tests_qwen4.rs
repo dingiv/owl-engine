@@ -440,10 +440,14 @@ fn gpu_qwen4_gguf_canary() {
                     c.knobs.raw_completion = false;
                     let t0 = std::time::Instant::now();
                     let mut e = EngineBuilder::new(c).expect("engine");
+                    // PLE 默认开（GGUF 内嵌 IQ4_NL 表已接）；`OWL_QWEN4_PLE=0` 消融。
+                    let ple_on =
+                        std::env::var("OWL_QWEN4_PLE").ok().as_deref() != Some("0");
                     let loaded = e
                         .loader()
                         .slice(0, 1)
-                        .load_qwen4_gguf(&first, false)
+                        .ple_table(owl_shared::config::PleTableTier::Mmap)
+                        .load_qwen4_gguf(&first, ple_on)
                         .await
                         .expect("GGUF 装载");
                     eprintln!(
