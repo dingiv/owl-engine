@@ -547,6 +547,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "qsa.sparse_attention_paged_fp8" => qsa::sparse_attention_paged_fp8(req.scalars),
         "attn.naive_nc_fp8kv" => attn::naive_nc(dt, true, req.shapes, req.scalars),
         "marlin.w4a16" => marlin::w4a16(req.shapes, dt),
+        "marlin.w4a16_scale_silu" => marlin::w4a16_scale_silu(),
         "marlin.w4a8_awq" => marlin::w4a8_awq(),
         "attn.fi_prefill" => attn::fi_prefill(req.env, false),
         "attn.fi_prefill_fp8kv" => attn::fi_prefill(req.env, true),
@@ -5256,6 +5257,14 @@ pub mod marlin {
         };
         KernelPick {
             name,
+            shape: FOREIGN,
+        }
+    }
+
+    /// AWQ + 最终 C 写回 scale_silu epilogue（HC down；feat/marlin-epi）。
+    pub fn w4a16_scale_silu() -> KernelPick {
+        KernelPick {
+            name: crate::family::marlin::GEMM_W4A16_AWQ_SCALE_SILU,
             shape: FOREIGN,
         }
     }

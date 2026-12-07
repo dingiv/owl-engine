@@ -458,6 +458,8 @@ pub enum SemanticKernel {
     QsaAttnMergeInt8,
     /// marlin W4A16 GEMM(四名同 runtime:AWQ 7 父 / bf16 dt / f16,driver 路由)
     MarlinW4A16,
+    /// 同 AWQ + 最终 C 写回 scale_silu epilogue（HC down）
+    MarlinW4A16ScaleSilu,
     /// marlin W4A8 × AWQ GEMM(int8 激活 + per-token fp32 尺度;8 父块 ——
     /// W4A8 线,2026-10-16:层侧按档位/选层显式声明而非常见于两档)
     MarlinW4A8Awq,
@@ -779,6 +781,7 @@ impl SemanticKernel {
             SemanticKernel::GgufQuantActTiledF16 => "gguf.quant_act_f16_tiled",
             SemanticKernel::GgufQuantActTiledBf16 => "gguf.quant_act_bf16_tiled",
             SemanticKernel::MarlinW4A16 => "marlin.w4a16",
+            SemanticKernel::MarlinW4A16ScaleSilu => "marlin.w4a16_scale_silu",
             SemanticKernel::MarlinW4A8Awq => "marlin.w4a8_awq",
             SemanticKernel::FiPrefill => "attn.fi_prefill",
             SemanticKernel::FiPrefillFp8kv => "attn.fi_prefill_fp8kv",

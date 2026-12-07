@@ -959,6 +959,27 @@ mod tests {
                 ],
             ),
             (
+                crate::family::marlin::GEMM_W4A16_AWQ_SCALE_SILU,
+                &[
+                    "a",
+                    "b",
+                    "out",
+                    "scales",
+                    "zeros",
+                    "ws",
+                    "c_tmp",
+                    "m",
+                    "k",
+                    "n",
+                    "groupsize",
+                    "scale",
+                ],
+                &[
+                    "F16x2", "U32x2", "F16x2", "F16x2", "U32x2", "U32x1", "U32x1", "U64", "U64",
+                    "U64", "U64", "F32",
+                ],
+            ),
+            (
                 crate::family::marlin::GEMM_W4A8_AWQ,
                 &[
                     "a",

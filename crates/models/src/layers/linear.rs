@@ -574,6 +574,9 @@ pub struct Linear {
     g32_live: std::sync::atomic::AtomicBool,
     /// **dense W4 decode 分派档**（构造期按键定形；见 [`DenseDecodeArm`]）
     dense_decode_arm: DenseDecodeArm,
+    /// **Marlin 最终 C 写回 scale_silu epilogue**（HC down；`Some(scale)`）。
+    /// 只对 AWQ Marlin 臂生效；m=1 的 g32 GEMV 仍走外部 scale_silu。
+    marlin_scale_silu: Option<f32>,
 }
 
 impl Linear {
@@ -624,6 +627,7 @@ impl Linear {
             g32_bank: None,
             g32_live: std::sync::atomic::AtomicBool::new(false),
             dense_decode_arm: dense_decode_arm_of(key),
+            marlin_scale_silu: None,
         };
         let eligible = crate::formats::util::marlin_eligible(out_dim, in_dim);
         match plan {
@@ -1028,6 +1032,20 @@ impl Linear {
         )
     }
 
+    /// 给 HC down 挂隔离版 Marlin scale_silu epilogue。
+    pub(crate) fn set_marlin_scale_silu(&mut self, scale: f32) {
+        self.marlin_scale_silu = Some(scale);
+    }
+
+    /// 本层该次调用是否由 Marlin epilogue 完成 scale_silu：
+    /// 仅 AWQ Marlin 臂（zs 在场）且不是 m=1 的 g32 GEMV 档。
+    pub(crate) fn marlin_scale_silu_applies(&self, t: usize) -> bool {
+        self.marlin_scale_silu.is_some()
+            && self.quant_group.is_some()
+            && self.zs.is_some()
+            && !(self.dense_decode_arm == DenseDecodeArm::GemvOnly && t == 1)
+    }
+
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
     pub(crate) fn forward_inner(&self, xs: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
         // ---- **dense g32 bank 臂**（2026-12-08；与 v2 专家核同 tile body）----
@@ -1340,16 +1358,27 @@ impl Linear {
             };
             let xs: &TensorOps = xs_aligned.as_ref().unwrap_or(xs);
             let bf16_act = xs.dtype == Dtype::BF16;
+            // **epilogue 只在本次调用确实走 Marlin 时挂**：m=1 且 g32 GEMV
+            // 档可用时上面已返回；若 g32 因故不可用而回落 Marlin，则这里
+            // 必须与 `HyperConnection` 的同一判据一致地**不挂** epilogue，
+            // 由外层补 `scale_silu`，避免双重 scale/silu。
+            let epi = self.marlin_scale_silu_applies(m);
             // marlin 臂(2026-10-12 三形态归一 Call):语义动作声明,
             // 名字路由归 driver(zs 在场 = AWQ 7 父;dt = BF16 → bf16 臂)
             let marlin = match self.zs.as_ref() {
-                Some(z) => TensorOps::call(SemanticKernel::MarlinW4A16)
-                    .arg(xs)
-                    .arg(&qw.decl())
-                    .arg(&sc.decl())
-                    .arg(&z.decl())
-                    .arg(&ws.decl())
-                    .arg(&ctmp.decl()),
+                Some(z) => {
+                    let call = if epi {
+                        TensorOps::call(SemanticKernel::MarlinW4A16ScaleSilu)
+                    } else {
+                        TensorOps::call(SemanticKernel::MarlinW4A16)
+                    };
+                    call.arg(xs)
+                        .arg(&qw.decl())
+                        .arg(&sc.decl())
+                        .arg(&z.decl())
+                        .arg(&ws.decl())
+                        .arg(&ctmp.decl())
+                }
                 None => TensorOps::call(SemanticKernel::MarlinW4A16)
                     .arg(xs)
                     .arg(&qw.decl())
@@ -1361,11 +1390,19 @@ impl Linear {
                 .arg_usize(m)
                 .arg_usize(self.in_dim)
                 .arg_usize(n_pack)
-                .arg_usize(g)
-                .with_shape(
-                    if bf16_act { Dtype::BF16 } else { Dtype::F16 },
-                    vec![m, n_pack],
-                );
+                .arg_usize(g);
+            let marlin = if epi {
+                marlin.arg_f32(
+                    self.marlin_scale_silu
+                        .expect("epi=true 蕴含 marlin_scale_silu=Some"),
+                )
+            } else {
+                marlin
+            };
+            let marlin = marlin.with_shape(
+                if bf16_act { Dtype::BF16 } else { Dtype::F16 },
+                vec![m, n_pack],
+            );
             return narrow_strided(&marlin, m, n_pack, 0, self.out_dim, vec![m, self.out_dim]);
         }
         xs.matmul_nt(&self.w.decl())

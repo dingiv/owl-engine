@@ -3,7 +3,9 @@
 
 use crate::contract::{Bytes, Dtype, LaunchMsg, OpError, OpId, Stage};
 
-use crate::client::marlin::{parse_gemm, GEMM_W4A16_AWQ, GEMM_W4A8_AWQ};
+use crate::client::marlin::{
+    parse_gemm, GEMM_W4A16_AWQ, GEMM_W4A16_AWQ_SCALE_SILU, GEMM_W4A8_AWQ,
+};
 use crate::family::marlin;
 use crate::registry::{FamilyGuard, KernelFamily};
 
@@ -36,6 +38,9 @@ impl KernelFamily for MarlinRuntime {
         // 8 块(int8 激活;独立 FFI);f16/bf16 走 6 块通用臂
         if msg.kernel.name == GEMM_W4A16_AWQ {
             return self.run_awq(msg, res, exec);
+        }
+        if msg.kernel.name == GEMM_W4A16_AWQ_SCALE_SILU {
+            return self.run_awq_scale_silu(msg, res, exec);
         }
         if msg.kernel.name == GEMM_W4A8_AWQ {
             return self.run_w4a8_awq(msg, res, exec);
@@ -166,6 +171,58 @@ impl MarlinRuntime {
             if call.bf16 { Dtype::BF16 } else { Dtype::F16 },
             2,
         ))
+    }
+
+    /// AWQ + 最终 C 写回 scale_silu epilogue（HC down）。
+    fn run_awq_scale_silu(
+        &mut self,
+        msg: &LaunchMsg,
+        res: &mut dyn crate::device::DeviceRes,
+        _exec: &mut crate::device::Exec,
+    ) -> Result<Bytes, OpError> {
+        let (call, scale) = crate::client::marlin::parse_gemm_awq_scale(msg)?;
+        let r = |b: &crate::client::marlin::BlockRef| res.resolve(b.id).map(|p| p + b.byte_offset);
+        let a = r(&call.a)?;
+        let b = r(&call.b)?;
+        let out = r(&call.out)?;
+        let scales = r(&call.scales)?;
+        let zeros = r(call.zeros.as_ref().ok_or_else(|| OpError::Contract {
+            op: msg.kernel.name.clone(),
+            field: "zeros",
+            expect: "AWQ scale_silu 臂必带 zeros 槽".into(),
+            got: "无".into(),
+        })?)?;
+        let ws = r(&call.ws)?;
+        let c_tmp = r(&call.c_tmp)?;
+        check_pack_sizes(&msg.kernel.name, &call, res)?;
+        let dev = res.device_ordinal()?;
+        let stream = res.stream()?;
+        res.note_device("fam_ffi_launch", &msg.kernel.name, 0, &[a, b, out]);
+        let (m, n, k) = call.ffi_mnk();
+        let rr = unsafe {
+            marlin::gemm_v2_awq_scale_silu_raw(
+                a as *const u16,
+                b as *const i32,
+                out as *mut u16,
+                scales as *const u16,
+                zeros as *const i32,
+                c_tmp as *const std::ffi::c_void,
+                m,
+                n,
+                k,
+                ws as *mut i32,
+                call.groupsize,
+                dev,
+                stream.cu_stream() as usize,
+                scale,
+            )
+        };
+        rr.map_err(|e| OpError::Launch {
+            op: msg.kernel.name.clone(),
+            stage: Stage::Compute,
+            detail: format!("err {e}: {}", marlin::v2_err_str(e)),
+        })?;
+        Ok(Bytes::new(call.out.id, msg.out_elems, Dtype::F16, 2))
     }
 
     /// **W4A8 × AWQ 臂**(7 块 = AWQ 槽表后插 `a_scales`;int8 已量化激活 +
