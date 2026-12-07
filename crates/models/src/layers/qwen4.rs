@@ -26,7 +26,7 @@ use crate::layers::attention::Attention;
 use crate::layers::embedding::Embedding;
 use crate::layers::gdn::{GatedDeltaNet, GdnOptions};
 use crate::layers::hyper::HyperConnection;
-use crate::layers::moe::{paged, FeedForward, MoeSpec};
+use crate::layers::moe::{paged, FeedForward, MoeSpec, MoeFusion};
 use crate::layers::ple::PleLayer;
 use crate::layers::qwen4_ple::{self as qwen4_ple, PleRun};
 use crate::layers::qwen4_qsa::{Qwen4Qsa, Qwen4QsaIndexerCfg};
@@ -379,7 +379,8 @@ impl Qwen4Model {
                 t.hc_lowrank,
                 t.rms_norm_eps,
                 hc_plan,
-            );
+            )
+            .with_fusion(crate::layers::hyper::HcFusion::Fused);
             let mlp_hc = HyperConnection::new(
                 crate::layers::hyper::HyperRole::Mlp,
                 t.hc_count,
@@ -387,7 +388,8 @@ impl Qwen4Model {
                 t.hc_lowrank,
                 t.rms_norm_eps,
                 hc_plan,
-            );
+             )
+            .with_fusion(crate::layers::hyper::HcFusion::Fused);
             let mixer = match kind {
                 LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
                     t.gdn.num_key_heads,
@@ -425,8 +427,11 @@ impl Qwen4Model {
             // （2026-12-08；2026-12-08 → 2026-12-08 收窄：`Mlp::new_merged`
             // 只在 Uniform W4A16/AWQ 计划下真合并，其余计划自行回落拆键）
             let ffn = match paged.clone() {
-                Some(ps) => FeedForward::moe_paged_merged(moe, plan, ps),
-                None => FeedForward::moe_merged(moe, plan),
+                // **Qwen4-35B-A3B 快速路**（2026-12-10）：MoE 层融合档只在这里开，
+                // 老路（MoeFusion::Off）保持给其它模型/回退用。
+                Some(ps) => FeedForward::moe_paged_merged(moe, plan, ps)
+                    .with_moe_fusion(MoeFusion::Fused),
+                None => FeedForward::moe_merged(moe, plan).with_moe_fusion(MoeFusion::Fused),
             };
             layers.push(Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn));
         }

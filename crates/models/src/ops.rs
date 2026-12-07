@@ -176,10 +176,15 @@ pub enum SemanticKernel {
     MoeExpertGemmW4a16V2F16,
     /// **dense 单矩阵 W4A16 g32 bank**（与 v2 down 同 tile body；E≡1、f16 scale）
     DenseGemmW4a16G32F16,
+    /// **同上 + add_shared_gated epilogue**（F2b；MoE shared-down 专用，
+    /// 逐位等于 `dense_gemm → cast_16 → add_shared_gated` 旧链）
+    DenseGemmW4a16G32AddSharedF16,
     /// **dense W4A16 g32 的 m=1 GEMV**（decode 专用；窄 n 形状用它换掉 marlin）
     DenseGemvW4a16G32F16,
     /// 同上 **x 直读 global** 版（生产用它：实测 ≤staging 版，宽 n 追平 marlin）
     DenseGemvW4a16G32GF16,
+    /// 同上 **+ scale·silu epilogue**（HC down 专用，逐位等价旧链）
+    DenseGemvW4a16G32GSiluF16,
     /// CPU 专家行归约（P1 双轨制入口）
     MoeCombineCpuF16,
     /// **MoE grouped expert W4A16 GEMM —— 两波档**（刀 B）：寻址由
@@ -192,6 +197,8 @@ pub enum SemanticKernel {
     RouterMatmulNtF32,
     /// **MoE router + shared-gate 合流**（m ≤ 8：一发 `[T,E+1]`，末列 = sg logit）
     RouterSgLogitsF32,
+    /// 同上，**f16 激活**版（省掉 `cast_f16_f32` 一发；逐位等价）
+    RouterSgLogitsF16,
     /// **MoE router**:softmax → stable top-k → renormalize(单输出 `[T,2K]`)
     MoeRouterF32,
     /// MoE dispatch:每 expert 槽数 + 前缀和(`off[E+1]`)
@@ -410,6 +417,8 @@ pub enum SemanticKernel {
     NaiveAttnNcFp8kv,
     /// 同上 **context split-K 段一**(输出 [nsplit,T,Hq,D+2] partial)
     NaiveAttnNcSplit,
+    /// 同上 **split-K 段一（fp8 前缀池）**——KVT = e4m3 字节
+    NaiveAttnNcSplitFp8kv,
     /// 同上 **split-K 段二**(合并 partial → [T,Hq·D])
     NaiveAttnNcMerge,
     /// Qwen4 QSA sparse GQA（selection 由 indexer 预计算）
@@ -592,8 +601,14 @@ impl SemanticKernel {
                 "elems.moe_expert_gemm_w4a16_v2_f16"
             }
             SemanticKernel::DenseGemmW4a16G32F16 => "elems.dense_gemm_w4a16_g32_f16",
+            SemanticKernel::DenseGemmW4a16G32AddSharedF16 => {
+                "elems.dense_gemm_w4a16_g32_add_shared_f16"
+            }
             SemanticKernel::DenseGemvW4a16G32F16 => "elems.dense_gemv_w4a16_g32_f16",
             SemanticKernel::DenseGemvW4a16G32GF16 => "elems.dense_gemv_w4a16_g32_g_f16",
+            SemanticKernel::DenseGemvW4a16G32GSiluF16 => {
+                "elems.dense_gemv_w4a16_g32_g_silu_f16"
+            }
             SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
 
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
@@ -620,6 +635,7 @@ impl SemanticKernel {
             SemanticKernel::MoeWaveSplit => "moe.wave_split",
             SemanticKernel::RouterMatmulNtF32 => "elems.router_matmul_nt_f32",
             SemanticKernel::RouterSgLogitsF32 => "elems.router_sg_logits_f32",
+            SemanticKernel::RouterSgLogitsF16 => "elems.router_sg_logits_f16",
             SemanticKernel::MoeRouterF32 => "elems.moe_router_f32",
             SemanticKernel::MoeOffsetsF32 => "elems.moe_offsets_f32",
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
@@ -730,6 +746,7 @@ impl SemanticKernel {
             SemanticKernel::NaiveAttnNc => "attn.naive_nc",
             SemanticKernel::NaiveAttnNcFp8kv => "attn.naive_nc_fp8kv",
             SemanticKernel::NaiveAttnNcSplit => "attn.naive_nc_split",
+            SemanticKernel::NaiveAttnNcSplitFp8kv => "attn.naive_nc_split_fp8kv",
             SemanticKernel::NaiveAttnNcMerge => "attn.naive_nc_merge",
             SemanticKernel::QsaSparseAttention => "qsa.sparse_attention",
             SemanticKernel::QsaCompressGroups => "qsa.compress_groups",

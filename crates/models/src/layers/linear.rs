@@ -570,6 +570,109 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// **g32 bank 三件套**（`q/s/zp`）—— 仅当本层 g32 生效时可用。
+    pub(crate) fn g32_bank_tensors(&self) -> Option<(TensorOps, TensorOps, TensorOps)> {
+        if !self.g32_live.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.g32_bank
+            .as_ref()
+            .map(|b| (b.q.decl(), b.s.decl(), b.z.decl()))
+    }
+
+    /// **scale·silu epilogue 版 GEMV**（2026-12-10，HC down 专用）。
+    /// 适用：g32 生效 + `t == 1` + 激活 F16 + 维度吻合；否则返回 `None`
+    /// 让调用方原路回落（不静默改语义）。
+    pub(crate) fn forward_g32_silu(
+        &self,
+        xs: &TensorOps,
+        _ctx: &ForwardCtx,
+        escale: f32,
+    ) -> Option<TensorOps> {
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        if sh.len() != 2 || sh[0] != 1 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+            return None;
+        }
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemvW4a16G32GSiluF16)
+                .arg(&q)
+                .arg(&s)
+                .arg(&z)
+                .arg(xs)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_f32(escale)
+                .aux(&[self.out_dim, self.in_dim])
+                .with_shape(Dtype::F16, vec![1, self.out_dim]),
+        )
+    }
+
+    /// **add_shared_gated epilogue 版 dense g32 GEMM**（F2b，2026-12-10；MoE
+    /// shared-down 专用）。
+    ///
+    /// 语义 = `add_shared(cast_16(g32_gemm(xs)), routed, sg)` —— 核内复现旧
+    /// 四节点链的三次 f16 舍入（`gud_epi`）⇒ **逐位**等价，省 1 发 + 一次
+    /// `[T,H]` 往返。适用：g32 生效 + 本 m 档本来就该走 g32 **GEMM**
+    /// （`GEMV` 档不接 epilogue，回 `None` 走旧链）+ 三个张量形状/dtype 吻合；
+    /// 否则返回 `None` 让调用方原路回落（不静默改语义）。
+    pub(crate) fn forward_g32_add_shared(
+        &self,
+        xs: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+    ) -> Option<TensorOps> {
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        if sh.len() != 2 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+            return None;
+        }
+        let m = sh[0];
+        // 本 m 档是否落在 g32 **GEMM**（而不是 GEMV / marlin）——与
+        // `forward_inner` 的 `use_g32` + GEMV 分支同源判据。
+        let gemm = match self.dense_decode_arm {
+            DenseDecodeArm::AllM => true,
+            DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
+            DenseDecodeArm::GemvOnly => m == 1,
+            DenseDecodeArm::None => false,
+        };
+        let rs = routed.shape();
+        let gs = sg.shape();
+        if !gemm
+            || rs.len() != 2
+            || rs[0] != m
+            || rs[1] != self.out_dim
+            || routed.dtype != Dtype::F16
+            || gs.len() != 2
+            || gs[0] != m
+            || gs[1] != sg_stride
+            || sg_col >= sg_stride
+            || sg.dtype != Dtype::F32
+        {
+            return None;
+        }
+        let groups = self.in_dim / 32;
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemmW4a16G32AddSharedF16)
+                .arg(xs)
+                .arg(&q)
+                .arg(&s)
+                .arg(&z)
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(groups as i32)
+                .arg(routed)
+                .arg(sg)
+                .arg_i32(sg_stride as i32)
+                .arg_i32(sg_col as i32)
+                .aux(&[m, self.out_dim, self.in_dim, groups])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
+    }
+
     /// 权重槽叶子声明(刀3a':gdn b/a 直发自研 gemv 需绕过 Linear::forward
     /// 的 cublas 臂;仅 f16 直读态合法 —— 量化态调用方须走 forward)
     /// 本层是否走 **GGUF 量化块臂**(计划面 `QuantPlan::Gguf(_)` ⇒ 槽 = 块字节)。

@@ -83,6 +83,15 @@ pub struct HyperMix {
 }
 
 /// 4-stream gated residual 容器。
+/// **HC 融合档**（构造期定形；默认 Off = 老路逐字不变）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HcFusion {
+    #[default]
+    Off,
+    /// Qwen4-35B-A3B 快速路：down 的 scale+silu 折进 GEMV epilogue（−1 发/层）
+    Fused,
+}
+
 pub struct HyperConnection {
     role: HyperRole,
     hc_norm: Weight,
@@ -96,6 +105,8 @@ pub struct HyperConnection {
     hidden: usize,
     lowrank: usize,
     eps: f32,
+    /// 融合档（见 [`HcFusion`]）
+    fusion: HcFusion,
 }
 
 impl HyperConnection {
@@ -127,7 +138,14 @@ impl HyperConnection {
             hidden,
             lowrank,
             eps,
+            fusion: HcFusion::Off,
         }
+    }
+
+    /// 选融合档（构造期；链式）
+    pub fn with_fusion(mut self, fusion: HcFusion) -> Self {
+        self.fusion = fusion;
+        self
     }
 
     pub fn hc(&self) -> usize {
@@ -265,12 +283,25 @@ impl HyperConnection {
             let normed = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
             (normed, xn)
         };
-        let low = self.down.forward(&normed, ctx);
-        // scale→silu 双小核合一（2026-12-09；F16 臂，逐位等价旧链）
-        let low = if low.dtype == crate::contract::Dtype::F16 {
-            crate::layers::scale_silu16(&low, 1.0 / self.hc as f32)
+        let inv_hc = 1.0 / self.hc as f32;
+        // **融合档**：down 的 scale+silu 折进 GEMV epilogue（核内复现旧链
+        // 三次 f16 舍入 ⇒ 逐字节等价），省掉一发 `scale_silu` 与一次写回/重读。
+        let fused_low = if self.fusion == HcFusion::Fused {
+            self.down.forward_g32_silu(&normed, ctx, inv_hc)
         } else {
-            scale16(&low, 1.0 / self.hc as f32).silu()
+            None
+        };
+        let low = match fused_low {
+            Some(v) => v,
+            None => {
+                let d = self.down.forward(&normed, ctx);
+                // scale→silu 双小核合一（2026-12-09；F16 臂，逐位等价旧链）
+                if d.dtype == crate::contract::Dtype::F16 {
+                    crate::layers::scale_silu16(&d, inv_hc)
+                } else {
+                    scale16(&d, inv_hc).silu()
+                }
+            }
         };
 
         // up 输出 [T, HC*H]；逐 stream 切出 gate 再与 xn 相乘。

@@ -113,6 +113,63 @@ owl_gemv_w4a16_g32_f16(
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
     if (lane == 0) y[(size_t)token * rows + row] = __float2half(acc);
 }
+// ---------------------------------------------------------------------------
+// **同一 GEMV + scale·silu epilogue**（2026-12-10，HC down 用）
+//
+// 干掉 HC 链上的 `owl_scale_silu_f16` 一发 + 一次 [T,rows] 写回/重读。
+//
+// **逐位等价**：旧链 = GEMV 落 f16 → scale 核 `f16(f16(x)·s)` → silu 核
+// `f16(silu(t))`（见 scale_silu.cu:37-38 的两处舍入点）。这里在寄存器里
+// 复现同一顺序的三次 f16 舍入，所以输出与旧链**逐字节相同**。
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float owl_w4g_silu_f(float t) {
+    return t / (1.0f + __expf(-t));
+}
+
+extern "C" __global__ void __launch_bounds__(OWL_W4G_WARPS * 32)
+owl_gemv_w4a16_g32_g_silu_f16(
+    const unsigned int* __restrict__ w, const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ z, const __half* __restrict__ x,
+    const int rows, const int cols, const float escale,
+    __half* __restrict__ y) {
+    extern __shared__ __half xs[];   // cols 个 half（driver 给 smem = cols*2）
+    const int token = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row = blockIdx.x * OWL_W4G_WARPS + warp;
+    const int groups = cols >> 5;
+    const __half* xrow = x + (size_t)token * cols;
+    for (int j = tid; j < cols; j += (int)blockDim.x) xs[j] = xrow[j];
+    __syncthreads();
+    if (row >= rows) return;
+    const unsigned char* wrow =
+        reinterpret_cast<const unsigned char*>(w) + (size_t)row * (cols / 2);
+    const unsigned short* srow = s + (size_t)row * groups;
+    const unsigned* zrow = z + (size_t)(row >> 3) * groups;
+    const int zsh = 4 * (row & 7);
+    float acc = 0.0f;
+    for (int base = lane * OWL_W4G_KSTEP; base < cols; base += 32 * OWL_W4G_KSTEP) {
+        const int g = base >> 5;
+        const float sc = __half2float(__ushort_as_half(srow[g]));
+        const int zp = (int)((zrow[g] >> zsh) & 0xFu);
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (base >> 1));
+        __half wf[OWL_W4G_KSTEP];
+        owl_w4g_expand16(wv, sc, zp, wf);
+#pragma unroll
+        for (int i = 0; i < OWL_W4G_KSTEP; ++i) {
+            acc = __fmaf_rn(__half2float(wf[i]), __half2float(xs[base + i]), acc);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        // 旧链三次 f16 舍入（GEMV 落盘 → scale 落盘 → silu 落盘）
+        const __half h0 = __float2half(acc);
+        const float t = __half2float(__float2half(__half2float(h0) * escale));
+        y[(size_t)token * rows + row] = __float2half(owl_w4g_silu_f(t));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 2 ≤ m ≤ 8：权重读一遍服务 TOK_N 个 token（verify / propose 主路）
