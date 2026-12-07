@@ -787,6 +787,7 @@ pub fn moe_expert_gate_up_silu_w4a16(
     rows: usize,
     cols: usize,
     experts: usize,
+    src_row: Option<&TensorOps>,
 ) -> TensorOps {
     let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
     for (name, w, s, z) in [("gate", wg, sg, zg), ("up", wu, su, zu)] {
@@ -824,7 +825,20 @@ pub fn moe_expert_gate_up_silu_w4a16(
             ));
         }
     }
-    if xe.shape() != [n, cols] {
+    if let Some(sr) = src_row {
+        if xe.shape().len() != 2 || xe.shape()[1] != cols {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16(gsrc): xe {:?} 末维必须是 cols={cols}",
+                xe.shape()
+            ));
+        }
+        if sr.shape() != [n] {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16(gsrc): src_row {:?} ≠ [{n}]",
+                sr.shape()
+            ));
+        }
+    } else if xe.shape() != [n, cols] {
         return bad(format!(
             "moe_expert_gate_up_silu_w4a16: xe {:?} ≠ [{n}, {cols}]",
             xe.shape()
@@ -833,7 +847,21 @@ pub fn moe_expert_gate_up_silu_w4a16(
     let groups = cols / 32;
     // v2（2026-12-08）：单级 smem + 寄存器预取 + BK=256 整 cache line 行；
     // 单元基准 90.7 → 56.7 µs/发（T=5、D=34），逐位同 v1。形状不合就走 v1。
-    let k = if cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0 {
+    let v2 = cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0;
+    if src_row.is_some() && !v2 {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16: src_row 只接 v2 几何（cols%256 / groups%8 / rows%32）"
+        ));
+    }
+    // **gsrc 档**（B 卷的分派表会走这里）：本卷的 gsrc 是**独立入口**
+    // `..._v2_gsrc_f16`（同一份 `gu2_body<1>` 模板，编译期内联），不是给
+    // v2 入口加运行期 flag —— 参数表不同，混用会静默错位。
+    if let Some(src) = src_row {
+        return moe_expert_gate_up_silu_w4a16_gsrc(
+            xe, off, src, wg, sg, zg, wu, su, zu, n, rows, cols, experts,
+        );
+    }
+    let k = if v2 {
         SemanticKernel::MoeExpertGateUpSiluW4a16V2F16
     } else {
         SemanticKernel::MoeExpertGateUpSiluW4a16F16

@@ -1918,16 +1918,24 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             t > 0 && t <= 8 && gmax > 0,
             "qsa.indexer_select_paged_split: 只接 T∈[1,8]（T={t}, G={gmax}）"
         );
-        let splits = gmax.div_ceil(256).clamp(1, 8) as u32;
+        // 网格波数驱动（2026-12-10 NCU，随 B 卷 QSA S12 薅入）：vis=2048/T=5 原来
+        // S=8 ⇒ 40 CTA（0.59 wave）；按 gmax 分档后长窗 S=12、短窗 S=10。
+        // selection 逐位不变（只是多切几段）。
+        let cap = if gmax >= 2048 { 12 } else { 10 };
+        let splits = ((64 / t as usize).min(cap)).max(1) as u32;
         assert!(
             t as u64 * splits as u64 <= 64,
             "qsa.indexer_select_paged_split: T×S={} 超过 64 CTA（软件栅栏需全驻留）",
             t as u64 * splits as u64
         );
+        // smem = q_s[Hq*D] f32（一次搬入）+ sv_all[G_max] f32
+        let hq = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
+        let d = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
+        let smem = gmax * 4 + hq * d * 4;
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedSplitF16>(Shape {
             grid: (t, splits, 1),
             block: (1024, 1, 1),
-            smem: 0,
+            smem: smem as u32,
         })
     }
 

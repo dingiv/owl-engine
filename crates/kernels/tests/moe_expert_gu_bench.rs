@@ -130,6 +130,7 @@ fn moe_expert_gu_bench() {
     let mut d_zg = unsafe { stream.alloc::<u32>(E * (I / 8) * groups) }.unwrap();
     let mut d_zu = unsafe { stream.alloc::<u32>(E * (I / 8) * groups) }.unwrap();
     let mut d_y = unsafe { stream.alloc::<u16>(64 * I) }.unwrap();
+    let mut d_src = unsafe { stream.alloc::<f32>(1) }.unwrap();
 
     let wg: Vec<u8> = (0..E * I * (H / 2)).map(|i| (i as u8) ^ 0x5A).collect();
     let sg: Vec<u16> = (0..E * I * groups)
@@ -156,6 +157,7 @@ fn moe_expert_gu_bench() {
     let (zgp, _) = d_zg.device_ptr(&stream);
     let (zup, _) = d_zu.device_ptr(&stream);
     let (yp, _) = d_y.device_ptr(&stream);
+    let (srcp, _) = d_src.device_ptr(&stream);
 
     // 把 n 个 entry 均摊到前 d 个专家 ⇒ off
     let mut set_off = |stream: &Arc<cudarc::driver::CudaStream>, d: usize, n: usize| {
@@ -229,19 +231,33 @@ fn moe_expert_gu_bench() {
         let occ = f.occupancy_max_active_blocks_per_multiprocessor(nthreads as u32, 0, None).unwrap_or(0);
         let gx = (I / bn) as u32;
         let launch = |n: i32, e: i32| unsafe {
-            stream
-                .launch_builder(&f)
-                .arg(&xp).arg(&op)
-                .arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&wup).arg(&sup).arg(&zup)
-                .arg(&n).arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&e)
-                .arg(&yp)
-                .launch(LaunchConfig {
-                    grid_dim: (gx, e as u32, 1),
-                    block_dim: (nthreads as u32, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-                .expect("launch");
+            let cfg = LaunchConfig {
+                grid_dim: (gx, e as u32, 1),
+                block_dim: (nthreads as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            if k.v2 {
+                stream
+                    .launch_builder(&f)
+                    .arg(&xp).arg(&op)
+                    .arg(&wgp).arg(&sgp).arg(&zgp)
+                    .arg(&wup).arg(&sup).arg(&zup)
+                    .arg(&n).arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&e)
+                    .arg(&srcp).arg(&0i32)
+                    .arg(&yp)
+                    .launch(cfg)
+                    .expect("launch");
+            } else {
+                stream
+                    .launch_builder(&f)
+                    .arg(&xp).arg(&op)
+                    .arg(&wgp).arg(&sgp).arg(&zgp)
+                    .arg(&wup).arg(&sup).arg(&zup)
+                    .arg(&n).arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&e)
+                    .arg(&yp)
+                    .launch(cfg)
+                    .expect("launch");
+            }
         };
         let timed = |n: i32, e: i32| -> f64 {
             for _ in 0..5 {
