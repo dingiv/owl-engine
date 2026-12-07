@@ -446,6 +446,18 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_expert_gate_up_silu_w4a16_v2_f16" => {
             elems::moe_expert_gate_up_silu_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
         }
+        "elems.moe_expert_gate_up_silu_w4a16_v2_gsrc_f16" => {
+            // 几何同 v2（同 tile body）⇒ 只换入口名
+            let mut p =
+                elems::moe_expert_gate_up_silu_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4));
+            p.name = "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16";
+            p
+        }
+        "elems.moe_expert_down_combine_w4a16_f16" => {
+            elems::moe_expert_down_combine_w4a16_f16(
+                ax(0), ax(1), ax(2), ax(3), ax(4), ax(5),
+            )
+        }
         "elems.moe_expert_gemv_w4a16_gsrc_f16" => {
             elems::moe_expert_gemv_w4a16_gsrc_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
         }
@@ -4381,6 +4393,33 @@ pub mod elems {
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16GsrcF16>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
+            block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
+            smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
+    /// MoE **down + combine 单核**（F5，2026-12-10）：`aux = [n, t, k, rows, cols, experts]`。
+    /// `grid = (rows 瓦片, t)`、block (128, 4)、smem = x 行（同 GEMV staging）。
+    /// 资格：`qsplit == 1`（窄 cols）且 `rpw ≤ 4`（核内 `comb[]` 上限）。
+    pub fn moe_expert_down_combine_w4a16_f16(
+        n: usize,
+        t: usize,
+        k: usize,
+        rows: usize,
+        cols: usize,
+        experts: usize,
+    ) -> KernelPick {
+        let qsplit = gemv_w4a16_qsplit(cols);
+        let rpw = gemv_w4a16_rpw(cols);
+        assert_eq!(qsplit, 1, "down+combine 只接 qsplit==1（cols={cols}）");
+        assert!(rpw <= 4, "down+combine 只接 rpw<=4（得 {rpw}）");
+        assert!(
+            n == t * k && t >= 1 && k >= 1 && rows >= 1 && experts >= 1,
+            "down+combine 几何不成立: n={n} t={t} k={k}"
+        );
+        let rows_per_cta = 4 * GEMV_W4A16_ROWS_Y * rpw;
+        KernelPick::of::<crate::ops::elems::MoeExpertDownCombineW4a16F16>(Shape {
+            grid: (rows.div_ceil(rows_per_cta) as u32, t as u32, 1),
             block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
             smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
         })

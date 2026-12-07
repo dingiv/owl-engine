@@ -111,17 +111,18 @@ __device__ __forceinline__ void gu2_fetch(
     }
 }
 
-// A（激活）一级：8 行 × BK halves
+// A（激活）一级：8 行 × BK halves（`src_row` 非空时按 token 行 gather）
 __device__ __forceinline__ void gu2_fetch_a(
     uint4* pa, const __half* __restrict__ x, int cols, int m_base,
-    int m_count, int k0, int tid) {
+    int m_count, int k0, int tid, const float* __restrict__ src_row) {
 #pragma unroll
     for (int c = 0; c < (GU2_ACHUNKS / GU2_THREADS); ++c) {
         const int idx = tid + c * GU2_THREADS;
         const int r = idx / (GU2_BK / 8);
         const int j = idx % (GU2_BK / 8);
         const bool ok = r < m_count;
-        const __half* src = ok ? x + (size_t)(m_base + r) * cols + k0 + j * 8 : x;
+        const int arow = (src_row && ok) ? (int)src_row[m_base + r] : (m_base + r);
+        const __half* src = ok ? x + (size_t)arow * cols + k0 + j * 8 : x;
         pa[c] = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
     }
 }
@@ -133,9 +134,11 @@ __device__ __forceinline__ void gu2_fetch_a(
 #ifndef GU2_MIN_CTA
 #define GU2_MIN_CTA 4
 #endif
-extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_expert_gate_up_silu_w4a16_v2_f16(
-    const __half* __restrict__ xe,
-    const float* __restrict__ off,
+// 入口体（模板化：`GSRC` = A 行来自 `src_row` 的 gather 而非连续行）
+template <int GSRC>
+__device__ __forceinline__ void gu2_body(
+    const __half* __restrict__ xe,        // [n, cols] 或 [T, cols]（GSRC）
+    const float* __restrict__ off,        // [E+1]
     const unsigned char* __restrict__ wg,
     const unsigned short* __restrict__ sg,
     const unsigned* __restrict__ zg,
@@ -143,6 +146,7 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
     const unsigned short* __restrict__ su,
     const unsigned* __restrict__ zu,
     const int n, const int rows, const int cols, const int groups, const int e,
+    const float* __restrict__ src_row,
     __half* __restrict__ y) {
     __shared__ unsigned char bs0[GU2_BN][GU2_WSTRIDE];
     __shared__ unsigned char bs1[GU2_BN][GU2_WSTRIDE];
@@ -185,7 +189,7 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
         uint4 p0[2], p1[2], pa[GU2_ACHUNKS / GU2_THREADS];
         gu2_fetch(p0, p1, wge, wue, rows, cols, block_n, 0, tid);
 #if !OWL_GU2_A_GLOBAL
-        gu2_fetch_a(pa, xe, cols, m, cnt, 0, tid);
+        gu2_fetch_a(pa, xe, cols, m, cnt, 0, tid, GSRC ? src_row : nullptr);
 #endif
 
         for (int k0 = 0; k0 < cols; k0 += GU2_BK) {
@@ -214,7 +218,8 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
             if (k0 + GU2_BK < cols) {
                 gu2_fetch(p0, p1, wge, wue, rows, cols, block_n, k0 + GU2_BK, tid);
 #if !OWL_GU2_A_GLOBAL
-                gu2_fetch_a(pa, xe, cols, m, cnt, k0 + GU2_BK, tid);
+                gu2_fetch_a(pa, xe, cols, m, cnt, k0 + GU2_BK, tid,
+                            GSRC ? src_row : nullptr);
 #endif
             }
 
@@ -277,8 +282,9 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
 #if OWL_GU2_A_GLOBAL
                 const int kg = k0 + kk + 2 * t4;
                 const bool okg = (m + g) < n && (kg + 9) < cols;
+                const int grow = (src_row && (m + g) < n) ? (int)src_row[m + g] : (m + g);
                 const uint32_t* ax = okg ? reinterpret_cast<const uint32_t*>(
-                    &xe[(size_t)(m + g) * cols + kg]) : nullptr;
+                    &xe[(size_t)grow * cols + kg]) : nullptr;
                 const uint32_t a0 = ax ? ax[0] : 0u;
                 const uint32_t a2 = ax ? ax[4] : 0u;
 #else
@@ -308,4 +314,36 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
             }
         }
     }
+}
+
+// ============================================================================
+// 两个入口（同一份 `gu2_body`，编译期内联 ⇒ 两档逐位同）
+//   ① `..._v2_f16`      ：A 行 = 连续 dispatch 序（旧行为，一字未变）
+//   ② `..._v2_gsrc_f16` ：A 行 = `src_row` gather（刀 A 的「gather 折进 GEMM」档；
+//                         2026-12-10 F6：让 Qwen4 decode/verify 也能吃
+//                         gate|up|silu 单核，而不是 gsrc×2 + silu_mul）
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
+owl_moe_expert_gate_up_silu_w4a16_v2_f16(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    __half* __restrict__ y) {
+    gu2_body<0>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
+                nullptr, y);
+}
+
+extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
+owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const float* __restrict__ src_row,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    __half* __restrict__ y) {
+    gu2_body<1>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
+                src_row, y);
 }

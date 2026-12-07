@@ -572,6 +572,7 @@ impl Module for SparseMoe {
                         e + 1,
                         layer,
                         ps,
+                        self.fusion == MoeFusion::Fused,
                     ),
                     None => paged::routed_forward_paged_pre(
                         self.spec,
@@ -580,6 +581,7 @@ impl Module for SparseMoe {
                         &self.router.decl(),
                         layer,
                         ps,
+                        self.fusion == MoeFusion::Fused,
                     ),
                 },
                 None => TensorOps::poisoned(

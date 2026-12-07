@@ -776,6 +776,7 @@ pub fn routed_forward_paged(
         RouteInput::Router(router),
         layer,
         paged,
+        false,
     )
 }
 
@@ -788,6 +789,7 @@ pub fn routed_forward_paged_pre(
     router: &TensorOps,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -797,6 +799,7 @@ pub fn routed_forward_paged_pre(
         RouteInput::Router(router),
         layer,
         paged,
+        fused,
     )
 }
 
@@ -811,6 +814,7 @@ pub fn routed_forward_paged_pre_logits(
     lstride: usize,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -820,6 +824,7 @@ pub fn routed_forward_paged_pre_logits(
         RouteInput::Logits { logits, stride: lstride },
         layer,
         paged,
+        fused,
     )
 }
 
@@ -869,6 +874,7 @@ pub fn routed_forward_paged_prepared(
         RouteInput::Prepared { weights, ids },
         layer,
         paged,
+        false,
     )
 }
 
@@ -892,6 +898,7 @@ fn routed_forward_paged_impl(
     route: RouteInput<'_>,
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
+    fused: bool,
 ) -> TensorOps {
     let t: usize = if xsh.is_empty() {
         0
@@ -1073,7 +1080,7 @@ fn routed_forward_paged_impl(
             PagedSlot::Fp8(s) => &s.gate,
             PagedSlot::Awq(s) => &s.gate,
         };
-        let ye = expert_waves(
+        let (ye, already) = expert_waves(
             &spec,
             layer,
             paged,
@@ -1084,8 +1091,15 @@ fn routed_forward_paged_impl(
             entries,
             None,
             src_row.as_ref(),
+            fused,
+            Some(&disp),
+            k,
         );
-        combine(&ye, &disp, t, k, spec.hidden)
+        if already {
+            ye
+        } else {
+            combine(&ye, &disp, t, k, spec.hidden)
+        }
     } else if single {
         // ★ **两波档（刀 B；2026-12-06）**：AWQ + prefill 形态下,本波必然
         // "一部分槽命中(权重已在 VRAM)、一部分缺失(要从 host 搬)"。
@@ -1156,7 +1170,11 @@ fn routed_forward_paged_impl(
                 entries,
                 None,
                 src_row.as_ref(),
+                fused,
+                Some(&disp),
+                k,
             )
+            .0
         };
         combine(&ye, &disp, t, k, spec.hidden)
     } else {
@@ -1203,7 +1221,7 @@ fn routed_forward_paged_impl(
             // 多波的对拍**不逐位一致**（未定位），先只留 A 侧 `src_row`。
             let _ = (&inv, &merged_t);
             let merge: Option<(&TensorOps, &TensorOps)> = None;
-            let ye = expert_waves(
+            let (ye, _already) = expert_waves(
                 &spec,
                 &layer,
                 &paged,
@@ -1214,6 +1232,9 @@ fn routed_forward_paged_impl(
                 entries,
                 merge,
                 src_row.as_ref(),
+                false,   // 多波档 = prefill（t 大）⇒ 不走 decode 快路
+                None,
+                k,
             );
             merged_t = {
                 unpermute(
@@ -1558,7 +1579,10 @@ fn expert_waves(
     entries: usize,
     merge: Option<(&TensorOps, &TensorOps)>, // (merged, inv) ⇒ down GEMM 收尾散射
     src_row: Option<&TensorOps>,             // Some ⇒ A 行由 src_row 给出（免 gather）
-) -> TensorOps {
+    fused: bool,                             // MoeFusion::Fused（F5/F6 快路）
+    disp: Option<&TensorOps>,                // F5：down+combine 单核需要 disp
+    k: usize,                                // top_k
+) -> (TensorOps, bool) /* (输出, 是否已 combine) */ {
     match &layer.slot {
         PagedSlot::Fp8(slot) => {
             let decode = t == 1;
@@ -1581,12 +1605,15 @@ fn expert_waves(
             // AR 标在 combine 之后（`routed_forward_paged` 尾部）—— 见同函数
             // 上方注释：本输出是 [entries, hidden] 的每波部分和，标在这里
             // 会白搬 8 倍字节。
-            gemm(
-                &act,
-                &slot.down,
-                &slot.down_scale,
-                spec.hidden,
-                spec.intermediate,
+            (
+                gemm(
+                    &act,
+                    &slot.down,
+                    &slot.down_scale,
+                    spec.hidden,
+                    spec.intermediate,
+                ),
+                false,
             )
         }
         PagedSlot::Awq(slot) => {
@@ -1660,14 +1687,17 @@ fn expert_waves(
                 // down 的 A 是**中间结果**（dispatch 序）⇒ 重新量化一次；
                 // 不能再套 `src_row`（那是给从 x16 取 A 行的 gate/up 用的）。
                 let (dq, dqs) = moe_quant_i8_row(&act, entries, spec.intermediate);
-                return g(
-                    &dq,
-                    &dqs,
-                    &slot.down,
-                    &slot.down_scale,
-                    &slot.down_zp,
-                    spec.hidden,
-                    spec.intermediate,
+                return (
+                    g(
+                        &dq,
+                        &dqs,
+                        &slot.down,
+                        &slot.down_scale,
+                        &slot.down_zp,
+                        spec.hidden,
+                        spec.intermediate,
+                        false,
+                    ),
                     false,
                 );
             }
@@ -1762,6 +1792,25 @@ fn expert_waves(
                     spec.hidden,
                     paged.slots,
                 )
+            } else if t >= 1 && t <= 16 && fused {
+                // **F6（2026-12-10）**：带 A 行 gather 的 gate|up|SiLU 单核 ——
+                // 3 发（gsrc×2 + silu_mul）→ 1 发，x 行只 stage 一次。
+                let sr = src_row.expect("fused gate_up 档必须带 src_row");
+                crate::layers::moe::expert_gemm::moe_expert_gate_up_silu_w4a16_gsrc(
+                    xe,
+                    off,
+                    sr,
+                    slot_gate,
+                    &slot.gate_scale,
+                    &slot.gate_zp,
+                    &slot.up,
+                    &slot.up_scale,
+                    &slot.up_zp,
+                    entries,
+                    spec.intermediate,
+                    spec.hidden,
+                    paged.slots,
+                )
             } else {
                 let gate = gemm(
                     xe,
@@ -1807,6 +1856,32 @@ fn expert_waves(
                 // ⚠️ down 的 A 是**中间结果 `act`（dispatch 序）**，不能再套
                 // `src_row`（token 映射）—— 那是给"从 x16 取 A 行"的 gate/up 用的。
                 None => {
+                    // **F5（2026-12-10）**：down+combine 单核 —— 并行轴从
+                    // (rows 瓦片, entry) 换成 (rows 瓦片, **token**)，combine 的
+                    // 归约域整个落进 CTA ⇒ `[T·K, H]` 中间张量不落盘、少一发。
+                    // 逐位等价（同 lane_acc/同 warp 归约/同 j 升序 f32 累加）。
+                    // 资格：AWQ + 窄 down（qsplit==1、rpw≤4）+ t ≤ 8 + 有 disp。
+                    if fused && t == 1 && cols_narrow(spec.intermediate) {
+                        if let Some(d) = disp {
+                            return (
+                                crate::layers::moe::expert_gemm::moe_expert_down_combine_w4a16(
+                                    &act,
+                                    off,
+                                    d,
+                                    &slot.down,
+                                    &slot.down_scale,
+                                    &slot.down_zp,
+                                    entries,
+                                    t,
+                                    k,
+                                    spec.hidden,
+                                    spec.intermediate,
+                                    paged.slots,
+                                ),
+                                true,
+                            );
+                        }
+                    }
                     // **decode T=1 的 down 也必须走 GEMV**（2026-12-05）：
                     // 旧代码这里无条件用 BM=64 grouped GEMM ⇒ 单 token 补零
                     // 63 行，单层 0.92 ms/token（nsys 5080 发 / 127 token）。
@@ -1838,9 +1913,15 @@ fn expert_waves(
                 }
             };
             // 同上：AR 标在 combine 之后（`routed_forward_paged` 尾部）
-            out
+            (out, false)
         }
     }
+}
+
+/// down 的窄形状判据（与 `driver::elems::gemv_w4a16_rpw` 同源）：
+/// cols ≤ 512 ⇒ qsplit=1 且 rpw=2 ⇒ down+combine 单核的资格。
+fn cols_narrow(inter: usize) -> bool {
+    inter <= 512 && inter % 32 == 0
 }
 
 #[cfg(test)]

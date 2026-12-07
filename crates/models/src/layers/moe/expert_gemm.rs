@@ -856,6 +856,106 @@ pub fn moe_expert_gate_up_silu_w4a16(
         .with_shape(Dtype::F16, vec![n, rows])
 }
 
+/// **gate|up|SiLU 单核 + A 行 gather**（F6，2026-12-10）：与
+/// [`moe_expert_gate_up_silu_w4a16`] 同算术同几何，只是 A 行由 `src_row` 取
+/// （刀 A 的「gather 折进 GEMM」档）⇒ Qwen4 decode/verify 从
+/// `gsrc×2 + silu_mul`（3 发）降到 **1 发**，且 x 行只 stage 一次。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gate_up_silu_w4a16_gsrc(
+    xe: &TensorOps,
+    off: &TensorOps,
+    src_row: &TensorOps,
+    wg: &TensorOps,
+    sg: &TensorOps,
+    zg: &TensorOps,
+    wu: &TensorOps,
+    su: &TensorOps,
+    zu: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if src_row.dtype != Dtype::F32 || src_row.shape() != [n] {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16_gsrc: src_row 需 F32 [{n}]，得到 {:?} {:?}",
+            src_row.dtype,
+            src_row.shape()
+        ));
+    }
+    if cols % 256 != 0 || (cols / 32) % 8 != 0 || rows % 32 != 0 {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16_gsrc: 形状前提不成立（cols={cols} rows={rows}）"
+        ));
+    }
+    let groups = cols / 32;
+    TensorOps::call(SemanticKernel::MoeExpertGateUpSiluW4a16V2GsrcF16)
+        .arg(xe)
+        .arg(off)
+        .arg(src_row)
+        .arg(wg)
+        .arg(sg)
+        .arg(zg)
+        .arg(wu)
+        .arg(su)
+        .arg(zu)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
+/// **down + combine 单核**（F5，2026-12-10）：`y[T,H] = Σ_j w_j·f16(dot)`
+/// （j 升序 f32），逐位等价 `gemv(down) → owl_moe_combine_f16` 旧链。
+/// 并行轴 = (rows 瓦片, token)：combine 的归约域整个落在 CTA 内。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_down_combine_w4a16(
+    act: &TensorOps,
+    off: &TensorOps,
+    disp: &TensorOps,
+    w: &TensorOps,
+    scale: &TensorOps,
+    zp: &TensorOps,
+    n: usize,
+    t: usize,
+    k: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, rows], detail);
+    if act.shape() != [n, cols] || n != t * k {
+        return bad(format!(
+            "moe_expert_down_combine: act {:?} ≠ [{n}, {cols}]（n={n} ≠ t·k={}）",
+            act.shape(),
+            t * k
+        ));
+    }
+    let groups = cols / 32;
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    TensorOps::call(SemanticKernel::MoeExpertDownCombineW4a16F16)
+        .arg(act)
+        .arg(off)
+        .arg(disp)
+        .arg(w)
+        .arg(scale)
+        .arg(zp)
+        .arg_i32(n as i32)
+        .arg_i32(t as i32)
+        .arg_i32(k as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(rpw as i32)
+        .aux(&[n, t, k, rows, cols, experts])
+        .with_shape(Dtype::F16, vec![t, rows])
+}
+
 /// **MoE expert W4A16 GEMV**（decode；与 grouped GEMM 同语义同 bank 布局）。
 ///
 /// 一 warp 一行、16 B/lane（32 nibble）；`grid = (ceil(rows/(4/qsplit)), n)`，
