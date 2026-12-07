@@ -496,6 +496,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.hc_mix_gate_f16" => elems::hc_mix_gate(dt, ax(0), ax(1)),
         "elems.hc_mix_gate_inject_f16" => elems::hc_mix_gate_inject(dt, ax(0), ax(1)),
         "elems.hc_up_mix_f16" => elems::hc_up_mix_f16(ax(0), ax(1)), // aux = [t, h]
+        "elems.hc_combine_norm_f16" => elems::hc_combine_norm_f16(ax(0), ax(1), ax(2)),
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
         "elems.moe_combine_cpu_f16" => elems::moe_combine_cpu(ax(0), ax(1), ax(2)),
@@ -4391,6 +4392,18 @@ pub mod elems {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
             block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
             smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
+    /// **HC combine4 + norm_concat 单核**（F1a）：`aux = [t, h, hc]`。
+    /// `grid = (t, hc)`、block 256（归约树与 `hc_norm_concat` 同 blockDim）。
+    pub fn hc_combine_norm_f16(t: usize, h: usize, hc: usize) -> KernelPick {
+        assert!(hc == 4, "hc combine+norm 只接 hc == 4（得 {hc}）");
+        assert!(t >= 1 && h % 8 == 0, "几何不成立 t={t} h={h}");
+        KernelPick::of::<crate::ops::elems::HcCombineNormF16>(Shape {
+            grid: (t as u32, hc as u32, 1),
+            block: (256, 1, 1),
+            smem: 32, // (256/32) 个 warp 槽 × 4 B
         })
     }
 

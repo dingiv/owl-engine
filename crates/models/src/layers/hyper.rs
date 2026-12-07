@@ -283,6 +283,22 @@ impl HyperConnection {
             let normed = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
             (normed, xn)
         };
+        self.finish_mix(&normed, &xn, t, dt, ctx)
+    }
+
+    /// mix 的**后半段**（normed → down/silu → up+mix+inject）。
+    /// 抽出来是为了让 F1a（`mix_after_combine`，combine+norm 单核）复用同一条尾巴。
+    fn finish_mix(
+        &self,
+        normed: &TensorOps,
+        xn: &[TensorOps],
+        t: usize,
+        dt: Dtype,
+        ctx: &crate::module::ForwardCtx,
+    ) -> HyperMix {
+        // 融合档判据（F16 + hc==4）；hc≠4 一律走通用链（语义等价）。
+        let fuse = dt == Dtype::F16 && self.hc == 4;
+        let width = self.hc * self.hidden;
         let inv_hc = 1.0 / self.hc as f32;
         // **融合档**：down 的 scale+silu 折进 GEMV epilogue（核内复现旧链
         // 三次 f16 舍入 ⇒ 逐字节等价），省掉一发 `scale_silu` 与一次写回/重读。
@@ -471,6 +487,66 @@ impl HyperConnection {
         };
 
         HyperMix { mixed, injection }
+    }
+
+    /// **F1a（2026-12-10）**：`combine4 → norm_concat` 合成**一发**再走 mix 尾巴。
+    /// 返回 `(mix, 本块 combine 出的 4 条 stream)` —— 后者下游 `combine` 还要用
+    /// （残差），所以核里照写，只是 norm 不再回读。
+    /// 不适用（非 F16 / hc≠4 / injection 不是 [HC,T] / 非 Fused 档）⇒ `None`。
+    pub fn mix_after_combine(
+        &self,
+        streams: &[TensorOps],
+        block_out: &TensorOps,
+        injection: &[TensorOps],
+        ctx: &crate::module::ForwardCtx,
+    ) -> Option<(HyperMix, Vec<TensorOps>)> {
+        if self.fusion != HcFusion::Fused || self.hc != 4 || streams.len() != 4 {
+            return None;
+        }
+        let first = &streams[0];
+        let t = first.shape()[0];
+        let dt = first.dtype;
+        if dt != Dtype::F16 || self.shape_error(streams).is_some() {
+            return None;
+        }
+        if injection.len() != 4 || injection.iter().any(|x| x.shape() != [self.hc, t]) {
+            return None;
+        }
+        if block_out.shape() != [t, self.hidden] || block_out.dtype != Dtype::F16 {
+            return None;
+        }
+        let res = TensorOps::uninit(Dtype::F16, vec![self.hc, t, self.hidden]);
+        let normed = TensorOps::call(SemanticKernel::HcCombineNorm)
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
+            .arg(block_out)
+            .arg(&injection[0])
+            .arg(&self.hc_norm.decl())
+            .arg_i32(t as i32)
+            .arg_i32(self.hidden as i32)
+            .arg_i32(self.hc as i32)
+            .arg_f32(self.eps)
+            .arg(&res)
+            .aux(&[t, self.hidden, self.hc])
+            .with_shape(dt, vec![t, self.hc * self.hidden]);
+        let xn: Vec<TensorOps> = (0..self.hc)
+            .map(|c| {
+                crate::layers::narrow_strided(
+                    &normed,
+                    t,
+                    self.hc * self.hidden,
+                    c * self.hidden,
+                    self.hidden,
+                    vec![t, self.hidden],
+                )
+            })
+            .collect();
+        let out: Vec<TensorOps> = (0..self.hc)
+            .map(|c| res.slice_view(c * t * self.hidden, vec![t, self.hidden]))
+            .collect();
+        Some((self.finish_mix(&normed, &xn, t, dt, ctx), out))
     }
 
     /// `GatedResidual.combine`：`stream[c] += block_out * injection[c]`。

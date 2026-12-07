@@ -2296,6 +2296,40 @@ pub static HC_MIX_GATE_F16: KernelMeta = meta_of::<HcMixGateF16>();
 
 /// `owl_hc_mix_gate_inject_f16` —— mix_gate + inject 合流（2026-12-09）：
 /// `out = (1/HC)Σ_c xn[c]·σ(up[c])`；segment 0 另写 `inj[HC,T] = 2σ(dot/HC)`
+pub struct HcCombineNormF16;
+
+/// `owl_hc_combine_norm_f16` —— **HC combine4 + 4-stream norm_concat 单核**
+/// （F1a，2026-12-10）。grid=(T,4)：一个 CTA 拥有 (token, stream) 的整行 ⇒
+/// combine 的结果留在寄存器里直接做 group RMSNorm，省掉一次 `[4,T,H]` 回读
+/// 与一发 `owl_hc_norm_concat_f16`（res 仍照写，下游 combine 还要它）。
+/// 逐位同旧两核（combine 两次 f16 舍入 + 同归约树/同 blockDim）。
+/// 前提：`hc == 4`、`H % 8 == 0`（生产 2048 ✓）。
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for HcCombineNormF16 {
+    const ENTRY: &'static str = "owl_hc_combine_norm_f16";
+    const SRC: &'static str = "cu/elems/hc_fused.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("s0", Dtype::F16, 2),
+        Param::t_in("s1", Dtype::F16, 2),
+        Param::t_in("s2", Dtype::F16, 2),
+        Param::t_in("s3", Dtype::F16, 2),
+        Param::t_in("block_out", Dtype::F16, 2),
+        Param::t_in("inj", Dtype::F16, 2),
+        Param::t_in("alpha", Dtype::F16, 1),
+        Param::i32("t"),
+        Param::i32("h"),
+        Param::i32("hc"),
+        Param::f32("eps"),
+        Param::t_inout("res_out", Dtype::F16, 3),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HC_COMBINE_NORM_F16: KernelMeta = meta_of::<HcCombineNormF16>();
+
 pub struct HcUpMixF16;
 
 /// `owl_hc_up_mix_f16` —— **HC up（W4A16 g32）+ mix 单核**（F3，2026-12-10）。

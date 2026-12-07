@@ -237,6 +237,8 @@ pub enum SemanticKernel {
     HcMixGateInject,
     /// **HC up（g32）+ mix 单核**（F3）：up fragment 不落盘，逐位等价旧两发
     HcUpMix,
+    /// **HC combine4 + 4-stream norm_concat 单核**（F1a）
+    HcCombineNorm,
     /// 4-stream group RMSNorm×(1+w) 直接写 [T,4H]
     HcNormConcat,
     /// 4-stream `stream[c]+block_out*injection[c]` 单核
@@ -661,6 +663,7 @@ impl SemanticKernel {
             SemanticKernel::HcMixGate => "elems.hc_mix_gate_f16",
             SemanticKernel::HcMixGateInject => "elems.hc_mix_gate_inject_f16",
             SemanticKernel::HcUpMix => "elems.hc_up_mix_f16",
+            SemanticKernel::HcCombineNorm => "elems.hc_combine_norm_f16",
             SemanticKernel::HcNormConcat => "elems.hc_norm_concat_f16",
             SemanticKernel::HcCombine => "elems.hc_combine4_f16",
             SemanticKernel::SpecAcceptGreedy => "spec.accept_greedy",

@@ -257,9 +257,20 @@ impl Qwen4DecoderLayer {
                 self.attn_hc.hc()
             ];
         };
-        let after_attn = self.attn_hc.combine(streams, &attn_out, &attn_inj);
-
-        let ffn_hc = self.mlp_hc.mix(&after_attn, ctx);
+        // **F1a（2026-12-10）**：`attn.combine4` 与 `mlp.mix` 的 4-stream norm
+        // 合成一发（一个 CTA 拥有 (token, stream) 整行 ⇒ combine 结果不回读）。
+        // 不适用就原路两发（HW 融合档关闭 / 非 F16 / hc≠4）。
+        let (ffn_hc, after_attn) =
+            match self
+                .mlp_hc
+                .mix_after_combine(streams, &attn_out, &attn_inj, ctx)
+            {
+                Some((h, res)) => (h, res),
+                None => {
+                    let s = self.attn_hc.combine(streams, &attn_out, &attn_inj);
+                    (self.mlp_hc.mix(&s, ctx), s)
+                }
+            };
         let ffn_out = self.ffn.forward(&ffn_hc.mixed, ctx);
         let Some(ffn_inj) = ffn_hc.injection else {
             return vec![
