@@ -278,6 +278,22 @@ async fn load_shard(
         .ple_table(spec.ple_table)
         .head_plan(crate::head_plan_of(spec.head_quant))
         .dense_plan(crate::dense_plan_of(spec.dense_quant));
+    // **Qwen4 GGUF**（2026-12-13）：同一个 `format = gguf` 家族里按**文件架构**分家 ——
+    // `qwen4exp` 走独立模型（HC/GDN-qkv-gate/QSA/PLE 全不同），其余走通用 GGUF 源。
+    // 探针只读首片 KV（~ms）；不匹配则原路继续。
+    if matches!(arm, LoadArm::Gguf(_)) {
+        let arch = owl_models::formats::gguf::Gguf::open(&spec.model)
+            .and_then(|g| g.arch().map(|a| a.to_string()))
+            .map_err(|e| ModelError::Msg(format!("GGUF 架构探针（{}）: {e}", spec.model.display())))?;
+        if arch == "qwen4exp" {
+            owl_shared::log_info!(
+                "boot",
+                "[gguf] 架构 {arch} ⇒ Qwen4 GGUF 直读（PLE={}）",
+                spec.qwen4_ple
+            );
+            return loader.load_qwen4_gguf(&spec.model, spec.qwen4_ple).await;
+        }
+    }
     if matches!(arm, LoadArm::Qwen4Fp8 | LoadArm::Qwen4Awq) {
         use owl_models::layers::moe::paged::PagedQuant;
         use owl_shared::config::QuantScheme;
