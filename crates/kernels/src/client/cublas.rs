@@ -13,6 +13,9 @@ pub const GEMM_BF16: &str = crate::family::cublas::GEMM_BF16;
 pub const GEMM_F16_DST: &str = crate::family::cublas::GEMM_F16_DST;
 pub const GEMM_F16_BIAS: &str = crate::family::cublas::GEMM_F16_BIAS;
 pub const GEMM_F16_GELU_BIAS: &str = crate::family::cublas::GEMM_F16_GELU_BIAS;
+pub const I8_GEMM_C32: &str = crate::family::i8_cutlass::I8_GEMM_C32;
+pub const GEMM_FP8_BIAS: &str = crate::family::cublas::GEMM_FP8_BIAS;
+pub const GEMM_FP8_GELU_BIAS: &str = crate::family::cublas::GEMM_FP8_GELU_BIAS;
 
 /// `parse_gemm` 取用的槽名(声明序)。
 ///
@@ -25,6 +28,10 @@ pub const PARSE_SLOTS: &[&str] = &["a", "b", "out", "m", "k", "n", "nt"];
 pub const PARSE_SLOTS_DST: &[&str] = &["a", "b", "out", "m", "k", "n", "nt", "ldc", "off"];
 /// **bias epilogue 变体**的槽名(与 `GEMM_F16` 的差别 = `b` 后插 `bias`)
 pub const PARSE_SLOTS_BIAS: &[&str] = &["a", "b", "bias", "out", "m", "k", "n", "nt"];
+/// **int8 GEMM(视觉塔)** 的槽名:`x` 激活 / `w` 权重 / `c` int32 输出 + 三形状。
+pub const PARSE_SLOTS_I8: &[&str] = &["x", "w", "c", "m", "n", "k"];
+/// **fp8 GEMM(视觉塔)** 的槽名 = bias 臂 + 末位 `alpha`(f32)。
+pub const PARSE_SLOTS_FP8: &[&str] = &["a", "b", "bias", "out", "m", "k", "n", "alpha"];
 
 /// 写列窗 GEMM 调用(槽序契约见 `PARSE_SLOTS_DST`)
 #[derive(Clone, Copy, Debug)]
@@ -110,5 +117,60 @@ pub fn parse_gemm(msg: &LaunchMsg) -> Result<GemmCall, OpError> {
         k: s.u64("k")? as usize,
         n: s.u64("n")? as usize,
         nt: s.u64("nt")? != 0,
+    })
+}
+
+/// fp8 GEMM 调用（槽序契约见 `PARSE_SLOTS_FP8`；A/B = e4m3，C/D = f16）。
+#[derive(Clone, Copy, Debug)]
+pub struct GemmFp8Call {
+    pub a: BlockRef,
+    pub b: BlockRef,
+    pub bias: BlockRef,
+    pub out: BlockRef,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    /// = sA·sW（两个固定量程的乘积）
+    pub alpha: f32,
+}
+
+pub fn parse_gemm_fp8(msg: &LaunchMsg) -> Result<GemmFp8Call, OpError> {
+    let s = crate::client::NamedSlots::new(msg)?;
+    Ok(GemmFp8Call {
+        a: s.block("a")?,
+        b: s.block("b")?,
+        bias: s.block("bias")?,
+        out: s.block("out")?,
+        m: s.u64("m")? as usize,
+        k: s.u64("k")? as usize,
+        n: s.u64("n")? as usize,
+        alpha: s.f32("alpha")?,
+    })
+}
+
+/// int8 GEMM 调用(槽序契约见 `PARSE_SLOTS_I8`)。
+#[derive(Clone, Copy, Debug)]
+pub struct GemmI8Call {
+    /// 激活 `[m,k]` I8
+    pub x: BlockRef,
+    /// 权重 `[n,k]` I8
+    pub w: BlockRef,
+    /// int32 累加输出 `[m,n]`
+    pub c: BlockRef,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+}
+
+pub fn parse_gemm_i8(msg: &LaunchMsg) -> Result<GemmI8Call, OpError> {
+    let s = crate::client::NamedSlots::new(msg)?;
+    Ok(GemmI8Call {
+        x: s.block("x")?,
+        w: s.block("w")?,
+        c: s.block("c")?,
+        // .cu 是 int32_t ⇒ 表/线都用 i32 槽(用 u64 会在下游 mismatch)
+        m: s.i32("m")?.max(0) as usize,
+        n: s.i32("n")?.max(0) as usize,
+        k: s.i32("k")?.max(0) as usize,
     })
 }

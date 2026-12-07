@@ -66,7 +66,16 @@ async fn run_mode(
         Some(k) => e0
             .loader()
             .slice(0, 2)
-            .load_qwen4_paged(dir, false, k)
+            .load_qwen4_paged(
+                dir,
+                false,
+                k,
+                None,
+                owl_models::layers::moe::paged::PagedQuant::AwqG32,
+                owl_shared::config::MoeEvict::Lru,
+                "",
+                "",
+            )
             .await
             .expect("rank0 paged 装载"),
         None => e0
@@ -85,7 +94,16 @@ async fn run_mode(
         Some(k) => e1
             .loader()
             .slice(1, 2)
-            .load_qwen4_paged(dir, false, k)
+            .load_qwen4_paged(
+                dir,
+                false,
+                k,
+                None,
+                owl_models::layers::moe::paged::PagedQuant::AwqG32,
+                owl_shared::config::MoeEvict::Lru,
+                "",
+                "",
+            )
             .await
             .expect("rank1 paged 装载"),
         None => e1

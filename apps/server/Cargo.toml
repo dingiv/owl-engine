@@ -49,6 +49,8 @@ arch-sm75 = ["owl-engine/arch-sm75"]
 arch-sm86 = ["owl-engine/arch-sm86"]
 arch-sm89 = ["owl-engine/arch-sm89"]
 arch-sm120 = ["owl-engine/arch-sm120"]
+# 视觉塔 int8 GEMM(CUTLASS `.a`;需 OWL_CUTLASS_INCLUDE 指向完整 CUTLASS)
+cutlass-i8 = ["owl-engine/cutlass-i8"]
 # FP16-PV 累加档(只对 sm_86 构建开;**已进缺省**,见文件头 default)
 fi-fp16pv = ["owl-engine/fi-fp16pv"]
 stepgate = ["owl-shared/stepgate"]

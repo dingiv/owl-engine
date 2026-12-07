@@ -670,6 +670,223 @@ impl TensorOps {
         self.join(Op::MatmulNt, Some(b), meta, vec![])
     }
 
+    /// **int8 GEMM + 反量化**（视觉塔 int8 档；2026-12-10）。
+    ///
+    /// 语义 = `matmul_nt_bias` 的 int8 权重版：
+    /// `y[t,r] = (sa[t]·sw[r])·Σ_k qx[t,k]·w[r,k] + bias[r]`，`gelu=true` 时
+    /// 再套 erf GELU。四发：per-token 激活 scale → 激活 i8 → CUTLASS int8
+    /// GEMM（**int32** 出）→ 反量化尾巴（bias/gelu 都在这一步）。
+    ///
+    /// - `w`：`I8 [n,k]`（per-row 对称量化）
+    /// - `sw`：`F32 [n]`（每输出行的 scale）
+    /// - `bias`：`F16 [n]`（**必填**；塔的线性层都带 bias）
+    ///
+    /// feature `cutlass-i8` 关着时运行期响亮拒（不静默回落 f16）。
+    pub fn matmul_nt_i8(
+        &self,
+        w: &TensorOps,
+        sw: &TensorOps,
+        bias: &TensorOps,
+        gelu: bool,
+    ) -> TensorOps {
+        if self.dtype != Dtype::F16 {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("matmul_nt_i8: 只接 F16 激活,实得 {:?}", self.dtype),
+            });
+        }
+        let (Ok(k), Some(n)) = (self.dim_last(), w.shape.first().copied()) else {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("matmul_nt_i8: 形状不成立(self {:?} / w {:?})", self.shape, w.shape),
+            });
+        };
+        let m: usize = self.shape[..self.shape.len() - 1].iter().product::<usize>().max(1);
+        let sa = Self::call(SemanticKernel::QuantI8ActScaleF16)
+            .arg(self)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(Dtype::F32, vec![m]);
+        let qx = Self::call(SemanticKernel::QuantI8ActQF16)
+            .arg(self)
+            .arg(&sa)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(Dtype::I8, vec![m, k]);
+        let c = Self::call(SemanticKernel::I8GemmC32)
+            .arg(&qx)
+            .arg(w)
+            .arg_i32(m as i32)
+            .arg_i32(n as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, n, k])
+            .with_shape(Dtype::U32, vec![m, n]);
+        let y = Self::call(SemanticKernel::I8GemmDeqF16)
+            .arg(&c)
+            .arg(&sa)
+            .arg(sw)
+            .arg(bias)
+            .arg_i32(m as i32)
+            .arg_i32(n as i32)
+            .arg_i32(i32::from(gelu))
+            .aux(&[m, n])
+            .with_shape(Dtype::F16, vec![m, n]);
+        let mut shape = self.shape.clone();
+        let last = shape.len() - 1;
+        shape[last] = n;
+        y.with_shape(Dtype::F16, shape)
+    }
+
+    /// **f16 → fp8(e4m3) 量化铸**（视觉塔 fp8 档；2026-12-11）。
+    ///
+    /// 语义：`q = satfinite_e4m3(x · inv_scale)`；`inv_scale = 448 / 量程`。
+    /// 量程是**声明期常量**（e4m3 是浮点格式 ⇒ 正常数区间的相对精度与量程
+    /// 无关；固定量程省掉 amax 归约核）。输出 1 B/元素 `F8E4M3`。
+    pub fn cast_fp8(&self, inv_scale: f32) -> TensorOps {
+        if self.dtype != Dtype::F16 {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("cast_fp8: 只接 F16 激活,实得 {:?}", self.dtype),
+            });
+        }
+        let n: usize = self.shape.iter().product();
+        let shape = self.shape.clone();
+        Self::call(SemanticKernel::CastFp8)
+            .arg(self)
+            .arg_i32(n as i32)
+            .arg_f32(inv_scale)
+            .with_shape(Dtype::F8E4M3, shape)
+    }
+
+    /// **fp8(e4m3) nt GEMM + bias[+gelu] epilogue**（视觉塔 fp8 档；2026-12-11）。
+    ///
+    /// 语义 = `matmul_nt_bias` 的 fp8 版：
+    /// `y[t,r] = alpha·Σ_k qx[t,k]·qw[r,k] + bias[r]`，`gelu=true` 时再套
+    /// erf GELU。`alpha = sA·sW`（固定量程乘积）。
+    ///
+    /// - `w`：`F16 [n,k]`（内部按 `inv_w` 铸成 e4m3）
+    /// - `bias`：`F16 [n]`（塔的线性层都带 bias）
+    ///
+    /// 三发：激活铸 fp8 → 权重铸 fp8 → cuBLASLt fp8 GEMM（A/B = e4m3、
+    /// C/D = f16，bias/gelu 在 epilogue）。两次铸都在声明期定死量程，
+    /// 权重每轮重铸（≈权重体积/带宽）；装载期烘焙是后续收编项。
+    pub fn matmul_nt_fp8(
+        &self,
+        w: &TensorOps,
+        bias: &TensorOps,
+        alpha: f32,
+        inv_act: f32,
+        inv_w: f32,
+        gelu: bool,
+    ) -> TensorOps {
+        // 权重可以是**装载期已烘好的 e4m3**（视觉塔 `.fp8` 伴生件）或 F16
+        // （评估期现铸；测试/小矩阵路径）。
+        if self.dtype != Dtype::F16 || !matches!(w.dtype, Dtype::F16 | Dtype::F8E4M3) {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_fp8: 激活须 F16、权重 F16/F8E4M3,实得 {:?}/{:?}",
+                    self.dtype, w.dtype
+                ),
+            });
+        }
+        let (Some(n), Some(k)) = (w.shape.first().copied(), w.shape.get(1).copied()) else {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("matmul_nt_fp8: 权重形状不成立 {:?}", w.shape),
+            });
+        };
+        if self.dim_last().ok() != Some(k) {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_fp8: 内维不匹配(self {:?} / w {:?})",
+                    self.shape, w.shape
+                ),
+            });
+        }
+        if bias.shape != [n] || bias.dtype != Dtype::F16 {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_fp8: bias 需 F16 [{n}]（每输出列一个偏置），实得 {:?} {:?}",
+                    bias.dtype, bias.shape
+                ),
+            });
+        }
+        let qx = self.cast_fp8(inv_act);
+        let qw = if w.dtype == Dtype::F8E4M3 {
+            w.clone()
+        } else {
+            w.cast_fp8(inv_w)
+        };
+        let mut shape = self.shape.clone();
+        let last = shape.len() - 1;
+        shape[last] = n;
+        let err = self
+            .err
+            .clone()
+            .or_else(|| w.err.clone())
+            .or_else(|| bias.err.clone());
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(qx.clone()),
+                std::sync::Arc::new(qw.clone()),
+                std::sync::Arc::new(bias.clone()),
+            ],
+            depth: qx.depth.max(qw.depth).max(bias.depth) + 1,
+            op: Op::MatmulNtFp8 { gelu, alpha },
+            dtype: Dtype::F16,
+            shape,
+            args: vec![],
+            err,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
+    /// **权重 per-row 对称 int8 量化**（视觉塔 int8 档；2026-12-10）。
+    ///
+    /// 语义：`scale[r] = amax(w[r,:]) / 127`（amax=0 时 scale=1），
+    /// `q[r,c] = round(w[r,c]/scale[r])`（RN-even）。两发核（scale → q）。
+    /// 返回 `(q: I8 [rows,cols], s: F32 [rows])`；只接 2-D F16 权重。
+    ///
+    /// ⚠️ 当前是**评估期**量化（每轮塔前向一次，全塔 ≈1.6 ms 带宽成本）；
+    /// 装载期量化（`.i8q/.i8s` 权重对）是后续收编项。
+    pub fn quant_i8_row_w(&self) -> (TensorOps, TensorOps) {
+        let (Some(rows), Some(cols)) = (self.shape.first().copied(), self.shape.get(1).copied()) else {
+            let p = self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("quant_i8_row_w: 只接 2-D 权重,实得 {:?}", self.shape),
+            });
+            return (p.clone(), p);
+        };
+        if self.dtype != Dtype::F16 {
+            let p = self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("quant_i8_row_w: 只接 F16 权重,实得 {:?}", self.dtype),
+            });
+            return (p.clone(), p);
+        }
+        let s = Self::call(SemanticKernel::QuantI8RowWScaleF16)
+            .arg(self)
+            .arg_i32(rows as i32)
+            .arg_i32(cols as i32)
+            .aux(&[rows, cols])
+            .with_shape(Dtype::F32, vec![rows]);
+        let q = Self::call(SemanticKernel::QuantI8RowWQF16)
+            .arg(self)
+            .arg(&s)
+            .arg_i32(rows as i32)
+            .arg_i32(cols as i32)
+            .aux(&[rows, cols])
+            .with_shape(Dtype::I8, vec![rows, cols]);
+        (q, s)
+    }
+
     /// **nt 矩阵乘 + 输出列偏置**（`x @ w^T + bias`；2026-12-07）。
     ///
     /// 语义与 `self.matmul_nt(w).bias_add(bias)` 逐元素同，执行走

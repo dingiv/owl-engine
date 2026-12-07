@@ -18,6 +18,8 @@ pub mod comm;
 pub mod cubins;
 /// cuBLAS:族身份零门;**OwlCublas 封装**随 feature=cublas(cudarc 绑定)
 pub mod cublas;
+/// 视觉塔 int8 GEMM 宿主面(CUTLASS `.a`;feature `cutlass-i8`)
+pub mod i8_cutlass;
 /// FlashInfer:族身份 + workspace 常量 + FFI 声明(零依赖,零门)
 pub mod flashinfer;
 /// GDN chunked AOT cubin + 发射常量(零门)

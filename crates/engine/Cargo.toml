@@ -38,6 +38,8 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 owl-macros = { path = "../macros" }
 
 [features]
+# 视觉塔 int8 GEMM(feature 链:server → engine → kernels)
+cutlass-i8 = ["owl-kernels/cutlass-i8"]
 # **代际/内核旋钮转发**（2026-11-16 P3）：server 不再直接依赖 `owl-cuda`
 # （它只经 `owl-engine` 拿设备面），但构建期代际选择必须还能一路透传到
 # `owl-kernels`（单源）—— 所以由本 crate 代转一层。

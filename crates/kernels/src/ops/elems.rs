@@ -2649,6 +2649,49 @@ impl KernelSpec for CastF32F16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_cast_fp8_f16` —— **f16 → FP8 e4m3** 量化铸（视觉塔 fp8 GEMM；
+/// `q = satfinite_e4m3(x·inv_scale)`，固定量程理由见 .cu 头）。
+pub struct CastFp8F16;
+
+#[kernel_tags("dom.elem", "role.elem", "quant.fp8", "feat.vision", "phase.prefill")]
+impl KernelSpec for CastFp8F16 {
+    const ENTRY: &'static str = "owl_cast_fp8_f16";
+    const SRC: &'static str = "cu/elems/cast_fp8.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 0),
+        Param::i32("n"),
+        // 量化乘数 = 448/量程（f32；随 tap 一起走线，图内常量）
+        Param::f32("inv_scale"),
+        Param::t_out("out", Dtype::F8E4M3, 0),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static CAST_FP8_F16: KernelMeta = meta_of::<CastFp8F16>();
+
+/// `owl_cast_fp8_bf16` —— **BF16 → FP8 e4m3**（装载期设备铸臂；视觉塔权重源
+/// 是 BF16 checkpoint，CPU 只搬原始字节、量化在 GPU）。
+pub struct CastFp8Bf16;
+
+#[kernel_tags("dom.elem", "role.elem", "quant.fp8", "feat.vision")]
+impl KernelSpec for CastFp8Bf16 {
+    const ENTRY: &'static str = "owl_cast_fp8_bf16";
+    const SRC: &'static str = "cu/elems/cast_fp8.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::BF16, 0),
+        Param::i32("n"),
+        Param::f32("inv_scale"),
+        Param::t_out("out", Dtype::F8E4M3, 0),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static CAST_FP8_BF16: KernelMeta = meta_of::<CastFp8Bf16>();
+
 /// `owl_embed_f32` —— embed_f32.cu(R1 补表)
 pub struct EmbedF32;
 
@@ -3080,6 +3123,38 @@ impl KernelSpec for KvScoreAcc {
 pub static OWL_KVSCORE_LOGITS_F16: KernelMeta = meta_of::<KvScoreLogitsF16>();
 pub static OWL_KVSCORE_MAXSUM: KernelMeta = meta_of::<KvScoreMaxSum>();
 pub static OWL_KVSCORE_ACC: KernelMeta = meta_of::<KvScoreAcc>();
+
+// ── 视觉塔 int8 档(2026-12-10)───────────────────────────────────────────────
+/// `owl_i8_gemm_deq_f16` —— int8 GEMM 的**反量化尾巴**:
+/// `y[t,r] = (sa[t]·sw[r])·acc[t,r] + bias[r]`,gelu=1 时再套 erf GELU。
+///
+/// 为什么两步:CUTLASS 2.x 默认 epilogue 在 `int32` 累加时只允许 int4/int8 输出
+/// (`default_epilogue_tensor_op.h` static_assert);出 f16 需 visitor/EVT。
+/// 当前路线 = `owl_i8_gemm_c32`(CUTLASS,预编)→ 本核。
+pub struct I8GemmDeqF16;
+
+#[kernel_tags("dom.elem", "role.elem", "quant.int8", "feat.vision", "phase.prefill")]
+impl KernelSpec for I8GemmDeqF16 {
+    const ENTRY: &'static str = "owl_i8_gemm_deq_f16";
+    const SRC: &'static str = "cu/elems/i8_gemm_deq.cu";
+    const PARAMS: &'static [Param] = &[
+        // int32 累加器:表里没有 I32 变体,U32 = 4B 载体(逐元素语义见 .cu)
+        Param::t_in("acc", Dtype::U32, 2),
+        Param::t_out("y", Dtype::F16, 2),
+        Param::t_in("sa", Dtype::F32, 1),
+        Param::t_in("sw", Dtype::F32, 1),
+        Param::t_in("bias", Dtype::F16, 1),
+        Param::i32("tokens"),
+        Param::i32("rows"),
+        Param::i32("gelu"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static I8_GEMM_DEQ_F16: KernelMeta = meta_of::<I8GemmDeqF16>();
+
 
 #[cfg(test)]
 mod tests {

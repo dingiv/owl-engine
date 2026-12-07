@@ -58,6 +58,18 @@ pub const GEMM_F16_BIAS: &str = "cublas_gemm_f16_bias";
 /// 两者差 ≤3e-4，f16 舍入量级；merger 本来就是 erf ⇒ 逐语义精确）。
 pub const GEMM_F16_GELU_BIAS: &str = "cublas_gemm_f16_gelu_bias";
 
+/// **FP8(e4m3) GEMM + bias epilogue**（2026-12-11；视觉塔 fp8 档）。
+///
+/// 槽序 = `GEMM_F16_BIAS` + 末位 `alpha`（f32）：
+/// `[T a(e4m3), T b(e4m3), T bias(f16), T out(f16), sz m, sz k, sz n, f32 alpha]`。
+/// 语义：`out[m,n] = alpha · a·b + bias[m]`；`alpha = sA·sW`（两个固定量程的
+/// 乘积，host 标量）—— **不设 A/B scale 指针**（e4m3 是浮点格式，量程只影响
+/// 钳位/次正规，不影响正常数的相对精度）。
+pub const GEMM_FP8_BIAS: &str = "cublas_gemm_fp8_bias";
+
+/// **FP8(e4m3) GEMM + bias + GELU(erf) epilogue**（槽序同 [`GEMM_FP8_BIAS`]）。
+pub const GEMM_FP8_GELU_BIAS: &str = "cublas_gemm_fp8_gelu_bias";
+
 /// foreign 分派谓词(server handle_launch 前置检查)
 pub fn is_foreign(name: &str) -> bool {
     name == GEMM_F16
@@ -294,10 +306,11 @@ impl Drop for LtPlan {
 pub struct CublasLt {
     handle: lt::cublasLtHandle_t,
     stream: lt::cudaStream_t,
-    /// 键含 **epilogue**（BIAS / GELU_BIAS 是两张不同的计划）
-    plans: std::collections::HashMap<(usize, usize, usize, bool, u32), LtPlan>,
+    /// 键含 **epilogue** 与 **A/B 数据类型**（f16/fp8 是两套布局；
+    /// BIAS / GELU_BIAS 是两张不同计划）
+    plans: std::collections::HashMap<(usize, usize, usize, bool, u32, u8), LtPlan>,
     /// FIFO 驱逐序（形状数 = O(不同 token 数)；上限防描述符泄漏）
-    order: std::collections::VecDeque<(usize, usize, usize, bool, u32)>,
+    order: std::collections::VecDeque<(usize, usize, usize, bool, u32, u8)>,
 }
 
 /// SAFETY：句柄/描述符只在 `CublasRuntime`（server 单线程 actor）内使用；
@@ -358,16 +371,17 @@ impl CublasLt {
         n: usize,
         nt: bool,
         epilogue: u32,
+        dt: u8,
         ws_bytes: usize,
     ) -> Result<&LtPlan, String> {
-        let key = (m, k, n, nt, epilogue);
+        let key = (m, k, n, nt, epilogue, dt);
         if !self.plans.contains_key(&key) {
             if self.order.len() >= Self::MAX_PLANS {
                 if let Some(old) = self.order.pop_front() {
                     self.plans.remove(&old); // Drop ⇒ 销毁描述符
                 }
             }
-            let p = self.make_plan(m, k, n, nt, epilogue, ws_bytes)?;
+            let p = self.make_plan(m, k, n, nt, epilogue, dt, ws_bytes)?;
             self.plans.insert(key, p);
             self.order.push_back(key);
         }
@@ -389,6 +403,7 @@ impl CublasLt {
         n: usize,
         nt: bool,
         epilogue: u32,
+        dt: u8,
         ws_bytes: usize,
     ) -> Result<LtPlan, String> {
         use lt::cublasLtMatmulDescAttributes_t as A;
@@ -412,11 +427,22 @@ impl CublasLt {
                     return Err(e);
                 }
             }
-            let mk = |rows: u64, cols: u64, ld: i64| -> Result<lt::cublasLtMatrixLayout_t, String> {
+            // dt：0 = f16（A/B 同宽 2B）；1 = fp8 e4m3（1B，仅 A/B；C/D 仍 f16）
+            let ab_dt = if dt == 1 {
+                lt::cudaDataType_t::CUDA_R_8F_E4M3
+            } else {
+                lt::cudaDataType_t::CUDA_R_16F
+            };
+            // A/B 用 `ab_dt`（f16 或 fp8）；**C/D 恒 f16**（fp8 只进不出）。
+            let mk = |dtype: lt::cudaDataType_t,
+                      rows: u64,
+                      cols: u64,
+                      ld: i64|
+             -> Result<lt::cublasLtMatrixLayout_t, String> {
                 let mut d: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
                 let st = lt::cublasLtMatrixLayoutCreate(
                     &mut d,
-                    lt::cudaDataType_t::CUDA_R_16F,
+                    dtype,
                     rows,
                     cols,
                     ld,
@@ -432,9 +458,9 @@ impl CublasLt {
                 (m as u64, k as u64, m as i64)
             };
             let (a_desc, b_desc, c_desc) = match (
-                mk(a_rows, a_cols, a_ld),
-                mk(k as u64, n as u64, k as i64),
-                mk(m as u64, n as u64, m as i64),
+                mk(ab_dt, a_rows, a_cols, a_ld),
+                mk(ab_dt, k as u64, n as u64, k as i64),
+                mk(lt::cudaDataType_t::CUDA_R_16F, m as u64, n as u64, m as i64),
             ) {
                 (Ok(a), Ok(b), Ok(c)) => (a, b, c),
                 (a, b, c) => {
@@ -522,7 +548,7 @@ impl CublasLt {
         } else {
             lt::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS as u32
         };
-        let p = self.plan(m, k, n, nt, epilogue, ws_bytes)?;
+        let p = self.plan(m, k, n, nt, epilogue, 0, ws_bytes)?;
         if p.ws > ws_bytes {
             return Err(format!(
                 "cublasLt algo 需要 {} B workspace > 预钉 {ws_bytes} B",
@@ -565,6 +591,82 @@ impl CublasLt {
             );
             if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                 return Err(format!("cublasLtMatmul: {st:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// **FP8(e4m3) GEMM + bias[+gelu] epilogue**（2026-12-11；视觉塔 fp8 档）。
+    ///
+    /// 布局同 [`Self::gemm_f16_bias`]（A = 权重 `[m,k]`、B = 激活 `[n,k]`、
+    /// C/D = `[m,n]`），A/B 换成 e4m3（1B）；`alpha` = 两个固定量程的乘积
+    /// （host 标量），**不设 A/B scale 指针**。
+    ///
+    /// # Safety 语义
+    /// 越界值由 .cu 侧 SATFINITE 钳到 ±448（广播前），量化乘数由调用方给；
+    /// 本函数不做数值校验（与 f16 臂同律：错误只可能是形状/句柄）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_fp8_bias(
+        &mut self,
+        a: u64,
+        b: u64,
+        bias: u64,
+        out: u64,
+        m: usize,
+        k: usize,
+        n: usize,
+        alpha: f32,
+        gelu: bool,
+        ws: u64,
+        ws_bytes: usize,
+    ) -> Result<(), String> {
+        let handle = self.handle;
+        let stream = self.stream;
+        let epilogue: u32 = if gelu {
+            lt::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_GELU_BIAS as u32
+        } else {
+            lt::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS as u32
+        };
+        let p = self.plan(m, k, n, true, epilogue, 1, ws_bytes)?;
+        if p.ws > ws_bytes {
+            return Err(format!(
+                "cublasLt(fp8) algo 需要 {} B workspace > 预钉 {ws_bytes} B",
+                p.ws
+            ));
+        }
+        unsafe {
+            let st = lt::cublasLtMatmulDescSetAttribute(
+                p.op,
+                lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                &bias as *const u64 as *const core::ffi::c_void,
+                std::mem::size_of::<u64>(),
+            );
+            if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                return Err(format!("BIAS_POINTER(fp8): {st:?}"));
+            }
+            let beta: f32 = 0.0;
+            let ws_ptr = if ws == 0 { std::ptr::null_mut() } else { ws as *mut core::ffi::c_void };
+            // 操作数序同 f16 臂：**A = 权重**（`b` 形参）、**B = 激活**（`a`）。
+            let st = lt::cublasLtMatmul(
+                handle,
+                p.op,
+                &alpha as *const f32 as *const core::ffi::c_void,
+                b as *const core::ffi::c_void,
+                p.a,
+                a as *const core::ffi::c_void,
+                p.b,
+                &beta as *const f32 as *const core::ffi::c_void,
+                out as *const core::ffi::c_void,
+                p.c,
+                out as *mut core::ffi::c_void,
+                p.c,
+                &p.algo,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+            if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                return Err(format!("cublasLtMatmul(fp8): {st:?}"));
             }
         }
         Ok(())
