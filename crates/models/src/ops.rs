@@ -375,6 +375,10 @@ pub enum SemanticKernel {
     TsStamp,
     /// f16 → bf16 铸边界(草稿装载)
     CastF16Bf16,
+    /// **f16 → fp8 e4m3 量化铸**（视觉塔 fp8 档；标量槽 = n(i32), inv_scale(f32)）
+    CastFp8,
+    /// **bf16 → fp8 e4m3 量化铸**（装载期设备铸臂；源 = BF16 checkpoint）
+    CastFp8Bf16,
     /// 逐元素乘常数(f16/bf16;GGUF 草稿 GEMM 的成对指数移位)
     Scale,
     /// 逐元素 `silu(x·scale)`（scale 落盘 f16 一次；HC 链专用，逐位等价于
@@ -719,6 +723,8 @@ impl SemanticKernel {
             SemanticKernel::QuantI8RowWQF16 => "load.quant_i8_row_w_q_f16",
             SemanticKernel::TsStamp => "ops.ts_stamp",
             SemanticKernel::CastF16Bf16 => "elems.cast_f16_bf16",
+            SemanticKernel::CastFp8 => "elems.cast_fp8_f16",
+            SemanticKernel::CastFp8Bf16 => "elems.cast_fp8_bf16",
             SemanticKernel::Scale => "elems.scale",
             SemanticKernel::ScaleSilu => "elems.scale_silu",
             SemanticKernel::AddSharedGated => "elems.add_shared_gated",
@@ -906,6 +912,15 @@ pub enum Op {
     MatmulNtBias {
         gelu: bool,
     },
+    /// **fp8(e4m3) nt GEMM + bias[+gelu] epilogue**（2026-12-11；视觉塔 fp8 档）。
+    ///
+    /// parents = `[qx(e4m3), qw(e4m3), bias(f16)]`；语义 =
+    /// `out[T,F] = alpha·qx·qw + bias`（`alpha = sA·sW`，两个固定量程的乘积）。
+    /// 量化超参在声明期定死（常量），不走配置 —— 量程是数值语义的一部分。
+    MatmulNtFp8 {
+        gelu: bool,
+        alpha: f32,
+    },
     /// 形状重解释(纯元数据视图;元素数守恒;eval 透传父块,零拷贝)
     Reshape,
     /// 刀1:块内连续切片视图(零内核零节点派发;eval 透传父块,
@@ -1037,7 +1052,8 @@ fn vector_width(name: &str) -> usize {
         | "owl_scale_silu_f16"
         | "owl_add_shared_gated_f16"
         | "owl_head_gate_expand_f16"
-        | "owl_narrow_strided_f16" => 8,
+        | "owl_narrow_strided_f16"
+        | "owl_cast_fp8_f16" => 8,
         "owl_add_f32" | "owl_mul_f32" | "owl_sigmoid_f32" | "owl_silu_f32" => 4,
         _ => 1,
     }
@@ -1082,6 +1098,44 @@ pub fn lower_gemm(
             Arg::U64(k as u64),
             Arg::U64(n as u64),
             Arg::U64(nt as u64),
+        ],
+        grid: (0, 0, 0),
+        block: (0, 0, 0),
+        shared_mem: 0,
+        out_elems: m * n,
+    }
+}
+
+/// lower：**fp8 GEMM（bias/gelu epilogue）** —— 槽序
+/// `[a, b, bias, out, m, k, n, alpha]`（与 `ops::cublas::CublasGemmFp8Bias` 同序；
+/// `m` = 输出列数（权重行）、`n` = token 数 —— 与 `lower_gemm_bias` 同约定）。
+pub fn lower_gemm_fp8(
+    ins: &[Arg],
+    out: &Bytes,
+    m: usize,
+    k: usize,
+    n: usize,
+    alpha: f32,
+    gelu: bool,
+) -> LaunchMsg {
+    LaunchMsg {
+        kernel: KernelSource {
+            name: if gelu {
+                owl_kernels::family::cublas::GEMM_FP8_GELU_BIAS.to_string()
+            } else {
+                owl_kernels::family::cublas::GEMM_FP8_BIAS.to_string()
+            },
+            source: String::new(),
+        },
+        args: vec![
+            ins[0].clone(),
+            ins[1].clone(),
+            ins[2].clone(),
+            Arg::block(out.id, out.dtype, out.rank),
+            Arg::U64(m as u64),
+            Arg::U64(k as u64),
+            Arg::U64(n as u64),
+            Arg::F32(alpha),
         ],
         grid: (0, 0, 0),
         block: (0, 0, 0),

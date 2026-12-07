@@ -233,6 +233,8 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     rope_pos_cap: usize,
     /// 视觉塔(`[vision] enabled`;false = 纯文本路径逐字节不变)
     vision: bool,
+    /// 视觉塔线性层 GEMM 档（`[vision] gemm`;F16 = cuBLASLt f16）
+    vision_gemm: owl_models::layers::vision::VisionGemm,
     /// GGUF 视觉塔单文件(`[vision] path`;None = 同目录唯一候选)
     mmproj: Option<std::path::PathBuf>,
     /// MTP 头覆盖路径(目录或 `.gguf`;None = 检查点自带)
@@ -262,6 +264,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             max_context_length: 0,
             rope_pos_cap: 0,
             vision: false,
+            vision_gemm: owl_models::layers::vision::VisionGemm::F16,
             mmproj: None,
             mtp_override: None,
             paged_slots: None,
@@ -307,6 +310,14 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     /// 缺省 false = 纯文本路径逐字节不变。
     pub fn vision(mut self, on: bool) -> Self {
         self.vision = on;
+        self
+    }
+
+    /// **视觉塔线性层 GEMM 档**(`[vision] gemm`；f16 / int8 / fp8)。
+    /// 缺省 F16 = f16 cuBLASLt（逐字节旧行为）。int8 需构建 feature
+    /// `cutlass-i8`（缺核 = 跑期响亮拒）；fp8 走 cuBLASLt e4m3（无额外 feature）。
+    pub fn vision_gemm(mut self, gemm: owl_models::layers::vision::VisionGemm) -> Self {
+        self.vision_gemm = gemm;
         self
     }
 
@@ -633,7 +644,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 dir.display()
             ))
         })?;
-        let vcfg = VlmCfg::from_json(&raw)?;
+        let vcfg = {
+            let mut c = VlmCfg::from_json(&raw)?;
+            c.vision.gemm = self.vision_gemm;
+            c
+        };
         let plan = owl_models::plan::tp::TpPlan::new(self.slice.0, self.slice.1)
             .map_err(ModelError::Msg)?;
         let tower = VisionTower::new_tp(vcfg.vision, plan)?;
@@ -672,7 +687,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let mm = owl_models::formats::gguf::Gguf::open(&path).map_err(|e| {
             ModelError::Msg(format!("GGUF 视觉塔:打开 {} 失败: {e}", path.display()))
         })?;
-        let vcfg = VlmCfg::from_gguf(text, &mm, text_spec.clone())?;
+        let vcfg = {
+            let mut c = VlmCfg::from_gguf(text, &mm, text_spec.clone())?;
+            c.vision.gemm = self.vision_gemm;
+            c
+        };
         let plan = owl_models::plan::tp::TpPlan::new(self.slice.0, self.slice.1)
             .map_err(ModelError::Msg)?;
         let tower = VisionTower::new_tp(vcfg.vision, plan)?;
@@ -896,7 +915,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                     dir.display()
                 ))
             })?;
-            let vcfg = VlmCfg::from_qwen4(&raw)?;
+            let vcfg = {
+                let mut c = VlmCfg::from_qwen4(&raw)?;
+                c.vision.gemm = self.vision_gemm;
+                c
+            };
             // **预处理契约来自检查点**（2026-12-07 真图面）：图像预处理是塔的
             // 输入契约，不是服务面的自由参数。没有这份 config 就无法确定
             // resize/patchify 口径 ⇒ 拒启；与塔几何或引擎实现面不一致也拒启

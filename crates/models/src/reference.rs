@@ -230,6 +230,13 @@ fn reduce_rec(
         Op::Zeros => itp.zeros(t.dtype, &t.shape),
         Op::Matmul => itp.matmul(&ins[0], &ins[1], t.dtype, &t.shape),
         Op::MatmulNt => itp.matmul_nt(&ins[0], &ins[1], t.dtype, &t.shape),
+        // fp8 GEMM：CPU 参考面**不实现**（e4m3 铸 + 固定量程是 GPU 数值语义；
+        // 需要 CPU 对拍时走 f16 臂）。响亮拒，不静默回落 f16。
+        Op::MatmulNtFp8 { .. } => {
+            return Err(ModelError::Msg(
+                "CPU 参考面不实现 fp8 GEMM（GPU-only 门；对拍请用 f16 臂）".into(),
+            ))
+        }
         // bias epilogue 的 CPU 参考面 = matmul_nt + 行广播加（同语义两条路；
         // gelu 档再叠一次精确 erf GELU —— 与 cuBLASLt 的 epilogue 同式）
         Op::MatmulNtBias { gelu } => {

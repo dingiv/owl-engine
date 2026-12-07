@@ -210,6 +210,10 @@ max_pixels = 0
 image_evict = false
 # 图像段页对齐 pad 词（必须恰 1 token）
 image_evict_pad = "。"
+# 视觉塔按 grid 捕获 CUDA 图（小网格；失败自动回落 eager）
+graph = true
+# 视觉塔线性层 GEMM 档：f16 | int8（需 cutlass-i8 feature）| fp8（e4m3/cuBLASLt）
+gemm = "f16"
 
 # ---------------------------------------------------------------------------
 # [sampling] —— 采样

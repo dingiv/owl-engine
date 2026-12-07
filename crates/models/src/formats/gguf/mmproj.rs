@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 
 use crate::contract::ModelError;
-use crate::layers::vision::VisionCfg;
+use crate::layers::vision::{VisionCfg, VisionGemm};
 use crate::module::{Taken, WeightSource};
 
 use super::dequant::dequant_all;
@@ -233,6 +233,7 @@ pub fn vision_cfg(g: &Gguf) -> Result<VisionCfg, ModelError> {
         merge,
         in_channels,
         eps,
+        gemm: VisionGemm::F16,
     };
     // `num_position_embeddings` 必须是非零完全平方(否则插值表边长不可定)
     cfg.grid_side().map_err(|e| ctx(e.to_string()))?;

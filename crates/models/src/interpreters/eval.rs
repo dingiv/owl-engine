@@ -164,7 +164,7 @@ fn builtin_class(op: &Op) -> &'static str {
         Op::SlotWrite => "slot_write",
         Op::Route { .. } => "route",
         Op::Join => "join",
-        Op::Matmul | Op::MatmulNt | Op::MatmulNtBias { .. } => "gemm",
+        Op::Matmul | Op::MatmulNt | Op::MatmulNtBias { .. } | Op::MatmulNtFp8 { .. } => "gemm",
         Op::Call { .. } => "call",
         Op::Uninit => "uninit",
         Op::CpuShareSubmit { .. } => "cpu_share_submit",
@@ -1479,6 +1479,26 @@ where
         Op::SliceView { .. } => {
             ctx.track_alias(vals[0].id);
             vals[0].clone().view(dtype, shape.len() as u8)
+        }
+        Op::MatmulNtFp8 { gelu, alpha } => {
+            // parents = [qx(e4m3), qw(e4m3), bias(f16)]；shape = [tokens, feats]
+            let (m_tok, n_feat) = (shape[0], shape[1]);
+            let k = t.parents[0].shape.last().copied().unwrap_or(0);
+            if dtype != Dtype::F16 {
+                return Err(ModelError::Msg(format!(
+                    "matmul_nt_fp8: 只出 F16（cuBLASLt fp8→f16），得 {dtype:?}"
+                )));
+            }
+            let out = ctx
+                .alloc_out(dtype, m_tok * n_feat, false, class)
+                .await?
+                .view(dtype, shape.len() as u8);
+            owl_shared::slab_hint::probe_name(out.id, class);
+            ctx.track_new(out.id);
+            let msg = crate::ops::lower_gemm_fp8(&ins, &out, n_feat, k, m_tok, *alpha, *gelu);
+            ctx.emit_launch(msg).await?;
+            law_check(ctx, "gemm_fp8", &out, m_tok * n_feat, dtype, None, &[]).await?;
+            out
         }
         Op::Matmul | Op::MatmulNt | Op::MatmulNtBias { .. } => {
             let (m, n) = (shape[0], shape[1]);

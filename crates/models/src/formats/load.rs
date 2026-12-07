@@ -496,9 +496,17 @@ impl LoadStaging {
                 Layout::DeviceRearrange { rows, cols, .. } => {
                     Some((&mut nostream, StageArm::RawIn, rows * cols * 4))
                 }
-                // 设备 cast 臂:want F16 而源天然 BF16 ⇒ 原始字节上卡落槽(2B/元素)
-                Layout::Direct if w.dtype == Dtype::F16 && native == Some(Dtype::BF16) => {
-                    Some((&mut stream, StageArm::RawIn, n * 2))
+                // 设备 cast 臂:目标 F16/F8E4M3 且源有原生字节通道 ⇒ 原始字节上卡落槽
+                // （fp8 目标 = 视觉塔 `.fp8` 伴生件；CPU 只搬原始字节）
+                Layout::Direct
+                    if matches!(
+                        (w.dtype, native),
+                        (Dtype::F16, Some(Dtype::BF16))
+                            | (Dtype::F8E4M3, Some(Dtype::BF16) | Some(Dtype::F16))
+                    ) =>
+                {
+                    let src_esz = native.map(|d| d.size_bytes()).unwrap_or(2);
+                    Some((&mut stream, StageArm::RawIn, n * src_esz))
                 }
                 _ => None,
             };
@@ -714,12 +722,23 @@ fn cast_msg<D: DeviceClient>(
     out: &crate::contract::Bytes,
     elems: usize,
     key: &str,
+    src_dt: crate::contract::Dtype,
 ) -> Result<crate::contract::LaunchMsg, ModelError> {
     use crate::contract::{Arg, Dtype, KernelSource, LaunchMsg};
     let env = face
         .op_env()
         .ok_or_else(|| ModelError::Msg(format!("Weight '{key}': 设备 cast 需 GPU 环境")))?;
-    let op = crate::ops::SemanticKernel::CastBf16F16;
+    // 目标 f16 ⇒ bf16→f16；目标 fp8 ⇒ 源按 dtype 选 bf16/f16 入口
+    let op = match (out.dtype, src_dt) {
+        (Dtype::F16, _) => crate::ops::SemanticKernel::CastBf16F16,
+        (Dtype::F8E4M3, Dtype::BF16) => crate::ops::SemanticKernel::CastFp8Bf16,
+        (Dtype::F8E4M3, Dtype::F16) => crate::ops::SemanticKernel::CastFp8,
+        (o, s) => {
+            return Err(ModelError::Msg(format!(
+                "Weight '{key}': 设备铸臂不接 {s:?} → {o:?}"
+            )))
+        }
+    };
     let pick = owl_kernels::driver::resolve(owl_kernels::driver::OpReq {
         op: op.op_id(),
         env: &env,
@@ -734,14 +753,18 @@ fn cast_msg<D: DeviceClient>(
                 name: pick.name.to_string(),
                 source: crate::kernel::source(pick.name).to_string(),
             },
-            // 参数序 = elems.cast_bf16_f16 线契约:(x: BF16, n: i32, out: F16)
-            args: vec![
-                Arg::block(raw, Dtype::BF16, 1),
-                Arg::I32(i32::try_from(elems).map_err(|_| {
+            args: {
+                let n = Arg::I32(i32::try_from(elems).map_err(|_| {
                     ModelError::Msg(format!("Weight '{key}': 元素数 {elems} 超 i32"))
-                })?),
-                Arg::block(out.id, Dtype::F16, 1),
-            ],
+                })?);
+                let mut a = vec![Arg::block(raw, src_dt, 1), n];
+                // fp8 铸额外带量化乘数（448/量程；与视觉塔常量同源）
+                if out.dtype == Dtype::F8E4M3 {
+                    a.push(Arg::F32(448.0 / crate::layers::vision::FP8_W_RANGE));
+                }
+                a.push(Arg::block(out.id, out.dtype, 1));
+                a
+            },
             // 哨兵展开(全零 grid = runtime 自持;native 路展开规则 =
             // `models::ops::auto_grid` —— 手发 LaunchMsg 必须自己展开)
             grid: if pick.shape.grid == (0, 0, 0) {
@@ -988,10 +1011,20 @@ async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
     // —— 实测 CPU 转换 bf16→f16 仅 ~2.2GB/s(debug),是全载最大单相。
     // ⚠️ 设备转换臂是 **GPU-only**(要 BF16 设备块 + cast 核)⇒ 必须看面能力;
     // CpuFace 的 alloc 只认 F32/F16(2026-10-16 由 L2 等价门当场抓出)
-    if face.device_kernels()
-        && w.dtype == crate::contract::Dtype::F16
-        && src.native_dtype(&w.key)? == Some(crate::contract::Dtype::BF16)
-    {
+    //
+    // 2026-12-11：目标扩到 **F8E4M3**（视觉塔 `.fp8` 伴生件）—— 源 BF16/F16
+    // 原始字节上卡，设备核 `owl_cast_fp8_{bf16,f16}` 直接写 fp8 块；
+    // **CPU 侧零元素级量化**（AGENTS：装载期不许 CPU 拷数据/解码）。
+    let native = src.native_dtype(&w.key)?;
+    let castable = matches!(
+        (w.dtype, native),
+        (crate::contract::Dtype::F16, Some(crate::contract::Dtype::BF16))
+            | (
+                crate::contract::Dtype::F8E4M3,
+                Some(crate::contract::Dtype::BF16) | Some(crate::contract::Dtype::F16)
+            )
+    );
+    if face.device_kernels() && castable {
         return load_direct_device_cast(face, w, src, n, tap, staging, verify).await;
     }
     let esz = w.dtype.size_bytes();
@@ -1094,7 +1127,10 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
     staging: &mut LoadStaging,
     verify: bool,
 ) -> Result<LoadEntry, ModelError> {
-    let esz = Dtype::BF16.size_bytes();
+    let src_dt = src
+        .native_dtype(&w.key)?
+        .ok_or_else(|| ModelError::Msg(format!("Weight '{}': 设备铸臂要求源有原生字节通道", w.key)))?;
+    let esz = src_dt.size_bytes();
     let mut probe = KeyProbe::start(tap, &w.key, n * esz);
     let mut csum = 0xcbf29ce484222325u64;
     // 目标块(永久产物)。记名:`wt.<键名>`(与 cpu-cast 臂同律)。
@@ -1110,10 +1146,12 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
     match staging.acquire(face, StageArm::RawIn, n * esz).await? {
         // ① 整键入槽(常见路:键 ≤ 槽)
         Some(slot) => {
-            let chunks =
-                fill_native_chunks(face, src, &w.key, 0, n, &mut probe, verify, &mut csum).await?;
-            let in_bytes = crate::contract::Bytes::new(slot.id, n, Dtype::BF16, 1);
-            let msg = cast_msg(face, slot.id, &out_bytes, n, &w.key)?;
+            let chunks = fill_native_chunks(
+                face, src, &w.key, 0, n, &mut probe, verify, &mut csum, src_dt,
+            )
+            .await?;
+            let in_bytes = crate::contract::Bytes::new(slot.id, n, src_dt, 1);
+            let msg = cast_msg(face, slot.id, &out_bytes, n, &w.key, src_dt)?;
             {
                 let _s = probe.span("cast_enqueue");
                 // **E3 复合口**:搬运 + 发射一次走 —— 两段之间的序 = 设备端事件
@@ -1141,24 +1179,52 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                             w.key
                         ))
                     })?;
-                // bf16 源 → f16 目标（本臂唯一允许的转换；RNE）
-                let mut expect = vec![0u8; n * 2];
-                for i in 0..n {
-                    let bits = u16::from_le_bytes([want[i * 2], want[i * 2 + 1]]);
-                    let h = half::bf16::from_bits(bits).to_f32();
-                    expect[i * 2..i * 2 + 2]
-                        .copy_from_slice(&half::f16::from_f32(h).to_bits().to_le_bytes());
+                // 源原生值 → 目标 dtype 的预期字节（f16: RNE；fp8: RN-even+饱和）
+                let src_of = |i: usize| -> f32 {
+                    match src_dt {
+                        Dtype::BF16 => half::bf16::from_bits(u16::from_le_bytes([
+                            want[i * 2],
+                            want[i * 2 + 1],
+                        ]))
+                        .to_f32(),
+                        Dtype::F16 => {
+                            half::f16::from_bits(u16::from_le_bytes([want[i * 2], want[i * 2 + 1]]))
+                                .to_f32()
+                        }
+                        other => unreachable!("设备铸臂源 dtype {other:?}"),
+                    }
+                };
+                let out_esz = w.dtype.size_bytes();
+                let mut expect = vec![0u8; n * out_esz];
+                match w.dtype {
+                    Dtype::F16 => {
+                        for i in 0..n {
+                            expect[i * 2..i * 2 + 2]
+                                .copy_from_slice(&half::f16::from_f32(src_of(i)).to_bits().to_le_bytes());
+                        }
+                    }
+                    Dtype::F8E4M3 => {
+                        let inv = 448.0f32 / crate::layers::vision::FP8_W_RANGE;
+                        for i in 0..n {
+                            expect[i] = crate::ple::fp8::f32_to_e4m3(src_of(i) * inv);
+                        }
+                    }
+                    other => unreachable!("设备铸臂目标 dtype {other:?}"),
                 }
-                let mut got = vec![0u8; n * 2];
+                let mut got = vec![0u8; n * out_esz];
                 face.dtoh(&out_bytes, &mut got).await.map_err(|e| {
                     ModelError::Msg(format!("Weight '{}': cast 自检回读失败: {e}", w.key))
                 })?;
-                // 只容忍 1 ulp 以内的 f16 舍入差（real 差异仍然报）
-                let ulp_ok = got.chunks_exact(2).zip(expect.chunks_exact(2)).all(|(g, e)| {
-                    let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
-                    let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
-                    (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
-                });
+                // f16 只容忍 1 ulp 舍入差；fp8 **逐字节**（RN-even 已由
+                // `fp8_cast_bit_parity_gpu` 双证 host/device 同式）
+                let ulp_ok = match w.dtype {
+                    Dtype::F16 => got.chunks_exact(2).zip(expect.chunks_exact(2)).all(|(g, e)| {
+                        let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
+                        let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
+                        (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
+                    }),
+                    _ => got == expect,
+                };
                 if !ulp_ok {
                     let pos = got
                         .iter()
@@ -1210,12 +1276,13 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
             let mut off = 0usize;
             while off < n {
                 let seg = seg_cap.min(n - off);
-                let chunks =
-                    fill_native_chunks(face, src, &w.key, off, seg, &mut probe, verify, &mut csum)
-                        .await?;
+                let chunks = fill_native_chunks(
+                    face, src, &w.key, off, seg, &mut probe, verify, &mut csum, src_dt,
+                )
+                .await?;
                 let seg_out = crate::contract::Bytes::new(seg_slot.id, seg, w.dtype, 1);
-                let in_bytes = crate::contract::Bytes::new(in_slot.id, seg, Dtype::BF16, 1);
-                let msg = cast_msg(face, in_slot.id, &seg_out, seg, &w.key)?;
+                let in_bytes = crate::contract::Bytes::new(in_slot.id, seg, src_dt, 1);
+                let msg = cast_msg(face, in_slot.id, &seg_out, seg, &w.key, src_dt)?;
                 // 复合:段搬运 + cast 一次走(设备端序);贴回在 COMPUTE 同流,
                 // 与 cast 天然有序;下一段/下一键的输入槽复写由复合口的
                 // **写等读前置等待**(H2D ← COMPUTE 尾)罩住 —— 全程零 host 排空
@@ -1259,6 +1326,7 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
 /// 原始 bf16 字节分块**填充** pinned 租约(不上传 —— 块表交给复合口一次带走)。
 /// 源元素区间 `[src_off, src_off+len_total)`;每块 = `CHUNK_BYTES` 粒。
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn fill_native_chunks<D: DeviceClient, S: WeightSource + ?Sized>(
     face: &mut D,
     src: &S,
@@ -1268,8 +1336,9 @@ async fn fill_native_chunks<D: DeviceClient, S: WeightSource + ?Sized>(
     probe: &mut KeyProbe<'_>,
     verify: bool,
     csum: &mut u64,
+    src_dt: Dtype,
 ) -> Result<Vec<crate::contract::UpChunk>, ModelError> {
-    let esz = Dtype::BF16.size_bytes();
+    let esz = src_dt.size_bytes();
     let chunk_elems = (CHUNK_BYTES / esz).max(1);
     let mut chunks = Vec::new();
     let mut off = 0usize;

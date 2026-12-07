@@ -89,6 +89,11 @@ facet = "quant.head"
 desc = "INT8 权重量化（per-row / lm_head）"
 
 [[tag]]
+id = "quant.fp8"
+facet = "quant.weight"
+desc = "FP8 e4m3 量化（视觉塔：固定量程铸 + cuBLASLt GEMM）"
+
+[[tag]]
 id = "quant.nvfp4"
 facet = "quant.weight"
 desc = "NVFP4 块缩放量化（e2m1 数据 + e4m3/16 缩放）"

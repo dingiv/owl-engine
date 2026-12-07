@@ -2613,6 +2613,49 @@ impl KernelSpec for CastF32F16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_cast_fp8_f16` —— **f16 → FP8 e4m3** 量化铸（视觉塔 fp8 GEMM；
+/// `q = satfinite_e4m3(x·inv_scale)`，固定量程理由见 .cu 头）。
+pub struct CastFp8F16;
+
+#[kernel_tags("dom.elem", "role.elem", "quant.fp8", "feat.vision", "phase.prefill")]
+impl KernelSpec for CastFp8F16 {
+    const ENTRY: &'static str = "owl_cast_fp8_f16";
+    const SRC: &'static str = "cu/elems/cast_fp8.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 0),
+        Param::i32("n"),
+        // 量化乘数 = 448/量程（f32；随 tap 一起走线，图内常量）
+        Param::f32("inv_scale"),
+        Param::t_out("out", Dtype::F8E4M3, 0),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static CAST_FP8_F16: KernelMeta = meta_of::<CastFp8F16>();
+
+/// `owl_cast_fp8_bf16` —— **BF16 → FP8 e4m3**（装载期设备铸臂；视觉塔权重源
+/// 是 BF16 checkpoint，CPU 只搬原始字节、量化在 GPU）。
+pub struct CastFp8Bf16;
+
+#[kernel_tags("dom.elem", "role.elem", "quant.fp8", "feat.vision")]
+impl KernelSpec for CastFp8Bf16 {
+    const ENTRY: &'static str = "owl_cast_fp8_bf16";
+    const SRC: &'static str = "cu/elems/cast_fp8.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::BF16, 0),
+        Param::i32("n"),
+        Param::f32("inv_scale"),
+        Param::t_out("out", Dtype::F8E4M3, 0),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static CAST_FP8_BF16: KernelMeta = meta_of::<CastFp8Bf16>();
+
 /// `owl_embed_f32` —— embed_f32.cu(R1 补表)
 pub struct EmbedF32;
 

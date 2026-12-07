@@ -508,6 +508,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.add_shared_gated" => elems::add_shared_gated(dt),
         "elems.cast_f16_bf16" => elems::cast_dir(false),
         "elems.cast_bf16_f16" => elems::cast_dir(true),
+        "elems.cast_fp8_f16" => elems::cast_fp8(),
+        "elems.cast_fp8_bf16" => elems::cast_fp8_bf16(),
         "dflash.select" => dflash::select(ax(0) != 0), // aux = [bf16](输入侧;输出恒 f32)
         // aux = [rows];名字出自声明表单源(两档 = 两个 op_id)
         "elems.quant_int8_row_f16" => {
@@ -3462,6 +3464,16 @@ pub mod elems {
             },
             shape: SENTINEL_1D,
         }
+    }
+
+    /// **f16 → fp8 e4m3 量化铸**（视觉塔 fp8 档；`cu/elems/cast_fp8.cu`）
+    pub fn cast_fp8() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::CastFp8F16>(SENTINEL_1D)
+    }
+
+    /// **bf16 → fp8 e4m3 量化铸**（装载期设备铸臂；BF16 权重源）
+    pub fn cast_fp8_bf16() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::CastFp8Bf16>(SENTINEL_1D)
     }
 
     /// 逐元素乘常数(F16 / BF16;成对指数移位,见 `cu/elems/scale.cu`)

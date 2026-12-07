@@ -156,7 +156,16 @@ fn paged_bench() {
                                 } else {
                                     e0.loader()
                                         .slice(0, 2)
-                                        .load_qwen4_paged(&dir, false, slots)
+                                        .load_qwen4_paged(
+                                            &dir,
+                                            false,
+                                            slots,
+                                            None,
+                                            owl_models::layers::moe::paged::PagedQuant::AwqG32,
+                                            owl_shared::config::MoeEvict::Lru,
+                                            "",
+                                            "",
+                                        )
                                         .await
                                 }
                             })
@@ -175,7 +184,16 @@ fn paged_bench() {
                                 } else {
                                     e1.loader()
                                         .slice(1, 2)
-                                        .load_qwen4_paged(&dir, false, slots)
+                                        .load_qwen4_paged(
+                                            &dir,
+                                            false,
+                                            slots,
+                                            None,
+                                            owl_models::layers::moe::paged::PagedQuant::AwqG32,
+                                            owl_shared::config::MoeEvict::Lru,
+                                            "",
+                                            "",
+                                        )
                                         .await
                                 }
                             })

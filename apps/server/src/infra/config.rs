@@ -885,6 +885,13 @@ pub fn check_report(r: &ResolvedConfig) -> Result<CheckReport, String> {
     // ── 臂摘要 ──
     let prefill = "eager";
     let decode = c.kernel.decode_arm.as_str();
+    // 视觉塔开关 + 线性层 GEMM 档（`[vision] gemm`；int8 需构建 feature cutlass-i8）
+    let vision_arm = match (c.vision.enabled, c.vision.gemm) {
+        (false, _) => "off",
+        (true, owl_shared::config::VisionGemm::F16) => "on(f16)",
+        (true, owl_shared::config::VisionGemm::Int8) => "on(int8)",
+        (true, owl_shared::config::VisionGemm::Fp8) => "on(fp8)",
+    };
     out.push_str(&format!(
         "[check] arms: prefill={prefill} decode={decode} gdn={} spec=depth{}({:?}) reuse={} batch={} vision={}\n",
         if c.kernel.gdn_chunked { "chunked" } else { "scalar" },
@@ -892,7 +899,7 @@ pub fn check_report(r: &ResolvedConfig) -> Result<CheckReport, String> {
         c.spec.draft,
         if c.store.prefix_cache { format!("snap{}", c.store.gdn.snap_device_slots) } else { "off".into() },
         c.runtime.max_batch,
-        if c.vision.enabled { "on" } else { "off" },
+        vision_arm,
     ));
     if c.vision.enabled {
         if c.spec.depth > 0 {

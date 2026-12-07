@@ -103,6 +103,9 @@ pub struct EngineKnobs {
     /// **视觉塔按 grid 捕获 CUDA 图**（`[vision] graph`；缺省 true）。
     /// 只对复制档塔 + 小网格（≤1024 patch）生效；失败自动回落 eager。
     pub vision_graph: bool,
+    /// **视觉塔线性层 GEMM 档**（`[vision] gemm`；缺省 f16）。
+    /// int8 = CUTLASS + 评估期量化（只对复制档塔生效；需 `cutlass-i8`）。
+    pub vision_gemm: owl_shared::config::VisionGemm,
     /// **GGUF 视觉塔单文件**(`[vision] path`;None = 同目录唯一候选)。
     /// 仅 GGUF 档 + `vision = true` 消费。
     pub mmproj: Option<std::path::PathBuf>,
@@ -390,6 +393,7 @@ impl Default for EngineKnobs {
             rope: owl_shared::config::RopeCfg::default(),
             vision: false,
             vision_graph: true,
+            vision_gemm: owl_shared::config::VisionGemm::F16,
             mmproj: None,
             head_quant: owl_shared::config::HeadQuant::Off,
             dense_quant: owl_shared::config::DenseQuant::F16,
@@ -696,6 +700,7 @@ impl EngineKnobs {
             rope: cfg.model.rope.clone(),
             vision: cfg.vision.enabled,
             vision_graph: cfg.vision.graph,
+            vision_gemm: cfg.vision.gemm,
             mmproj: cfg
                 .vision
                 .path
@@ -1355,6 +1360,11 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
                     .saturating_add(self.cfg.knobs.gap_reserve),
             )
             .vision(self.cfg.knobs.vision)
+            .vision_gemm(match self.cfg.knobs.vision_gemm {
+                owl_shared::config::VisionGemm::F16 => owl_models::layers::vision::VisionGemm::F16,
+                owl_shared::config::VisionGemm::Int8 => owl_models::layers::vision::VisionGemm::Int8,
+                owl_shared::config::VisionGemm::Fp8 => owl_models::layers::vision::VisionGemm::Fp8,
+            })
             .mmproj(self.cfg.knobs.mmproj.clone())
     }
 

@@ -739,6 +739,115 @@ impl TensorOps {
         y.with_shape(Dtype::F16, shape)
     }
 
+    /// **f16 → fp8(e4m3) 量化铸**（视觉塔 fp8 档；2026-12-11）。
+    ///
+    /// 语义：`q = satfinite_e4m3(x · inv_scale)`；`inv_scale = 448 / 量程`。
+    /// 量程是**声明期常量**（e4m3 是浮点格式 ⇒ 正常数区间的相对精度与量程
+    /// 无关；固定量程省掉 amax 归约核）。输出 1 B/元素 `F8E4M3`。
+    pub fn cast_fp8(&self, inv_scale: f32) -> TensorOps {
+        if self.dtype != Dtype::F16 {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("cast_fp8: 只接 F16 激活,实得 {:?}", self.dtype),
+            });
+        }
+        let n: usize = self.shape.iter().product();
+        let shape = self.shape.clone();
+        Self::call(SemanticKernel::CastFp8)
+            .arg(self)
+            .arg_i32(n as i32)
+            .arg_f32(inv_scale)
+            .with_shape(Dtype::F8E4M3, shape)
+    }
+
+    /// **fp8(e4m3) nt GEMM + bias[+gelu] epilogue**（视觉塔 fp8 档；2026-12-11）。
+    ///
+    /// 语义 = `matmul_nt_bias` 的 fp8 版：
+    /// `y[t,r] = alpha·Σ_k qx[t,k]·qw[r,k] + bias[r]`，`gelu=true` 时再套
+    /// erf GELU。`alpha = sA·sW`（固定量程乘积）。
+    ///
+    /// - `w`：`F16 [n,k]`（内部按 `inv_w` 铸成 e4m3）
+    /// - `bias`：`F16 [n]`（塔的线性层都带 bias）
+    ///
+    /// 三发：激活铸 fp8 → 权重铸 fp8 → cuBLASLt fp8 GEMM（A/B = e4m3、
+    /// C/D = f16，bias/gelu 在 epilogue）。两次铸都在声明期定死量程，
+    /// 权重每轮重铸（≈权重体积/带宽）；装载期烘焙是后续收编项。
+    pub fn matmul_nt_fp8(
+        &self,
+        w: &TensorOps,
+        bias: &TensorOps,
+        alpha: f32,
+        inv_act: f32,
+        inv_w: f32,
+        gelu: bool,
+    ) -> TensorOps {
+        // 权重可以是**装载期已烘好的 e4m3**（视觉塔 `.fp8` 伴生件）或 F16
+        // （评估期现铸；测试/小矩阵路径）。
+        if self.dtype != Dtype::F16 || !matches!(w.dtype, Dtype::F16 | Dtype::F8E4M3) {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_fp8: 激活须 F16、权重 F16/F8E4M3,实得 {:?}/{:?}",
+                    self.dtype, w.dtype
+                ),
+            });
+        }
+        let (Some(n), Some(k)) = (w.shape.first().copied(), w.shape.get(1).copied()) else {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!("matmul_nt_fp8: 权重形状不成立 {:?}", w.shape),
+            });
+        };
+        if self.dim_last().ok() != Some(k) {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_fp8: 内维不匹配(self {:?} / w {:?})",
+                    self.shape, w.shape
+                ),
+            });
+        }
+        if bias.shape != [n] || bias.dtype != Dtype::F16 {
+            return self.poisoned_local(LazyError {
+                at_depth: self.depth + 1,
+                detail: format!(
+                    "matmul_nt_fp8: bias 需 F16 [{n}]（每输出列一个偏置），实得 {:?} {:?}",
+                    bias.dtype, bias.shape
+                ),
+            });
+        }
+        let qx = self.cast_fp8(inv_act);
+        let qw = if w.dtype == Dtype::F8E4M3 {
+            w.clone()
+        } else {
+            w.cast_fp8(inv_w)
+        };
+        let mut shape = self.shape.clone();
+        let last = shape.len() - 1;
+        shape[last] = n;
+        let err = self
+            .err
+            .clone()
+            .or_else(|| w.err.clone())
+            .or_else(|| bias.err.clone());
+        TensorOps {
+            id: next_id(),
+            parents: vec![
+                std::sync::Arc::new(qx.clone()),
+                std::sync::Arc::new(qw.clone()),
+                std::sync::Arc::new(bias.clone()),
+            ],
+            depth: qx.depth.max(qw.depth).max(bias.depth) + 1,
+            op: Op::MatmulNtFp8 { gelu, alpha },
+            dtype: Dtype::F16,
+            shape,
+            args: vec![],
+            err,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
     /// **权重 per-row 对称 int8 量化**（视觉塔 int8 档；2026-12-10）。
     ///
     /// 语义：`scale[r] = amax(w[r,:]) / 127`（amax=0 时 scale=1），

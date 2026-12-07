@@ -53,6 +53,59 @@ pub struct VisionCfg {
     /// LayerNorm eps(HF `vision_config` 缺省 1e-6;GGUF mmproj 从
     /// `clip.vision.attention.layer_norm_epsilon` 读)
     pub eps: f32,
+    /// 塔线性层 GEMM 档（从 `[vision] gemm` 注入；缺省 F16 = 逐字节旧行为）。
+    /// 只影响**复制档**（`tp_world == 1`）的 fused epilogue 路径。
+    pub gemm: VisionGemm,
+}
+
+/// **视觉塔线性层 GEMM 档**（`[vision] gemm`）。
+///
+/// 2026-12-11：接线期的 `OWL_VIS_I8` env 门收编为显式配置（AGENTS 纪律：
+/// 引擎行为不许由环境变量决定）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisionGemm {
+    /// f16 cuBLASLt（BIAS/GELU epilogue；缺省）
+    #[default]
+    F16,
+    /// int8 CUTLASS GEMM + per-row 权重量化 + 反量化尾巴（需 `cutlass-i8`；
+    /// 2026-12-11 A/B：GEMM 达标但被量化/反量化+节点数吃平，保留为实验档）
+    Int8,
+    /// **fp8(e4m3) cuBLASLt**（固定量程铸 + alpha=sA·sW，一次发射；
+    /// 视觉塔 2026-12-11 定案走这条）
+    Fp8,
+}
+
+/// **fp8 固定量程**（e4m3 满量程 ±448）。
+///
+/// e4m3 是浮点格式：正常数区间的相对精度与量程无关 ⇒ 固定量程只影响
+/// **越界钳位（SATFINITE）与次正规下界**，换来省掉每线性一发 amax 归约。
+/// - 激活 512：塔内 LN/注意力/MLP 输出量级的 10× 以上余量；
+/// - 权重 16：Qwen4 塔 GEMM 权重实测 amax = 1.19（`mlp.linear_fc2`），
+///   16 = 13× 余量（换 checkpoint 也够）。
+pub const FP8_ACT_RANGE: f32 = 512.0;
+pub const FP8_W_RANGE: f32 = 16.0;
+/// 铸核乘数 = 448 / 量程。
+pub const FP8_INV_ACT: f32 = 448.0 / FP8_ACT_RANGE;
+pub const FP8_INV_W: f32 = 448.0 / FP8_W_RANGE;
+/// GEMM 的 alpha = sA·sW（两量程乘积；见 `matmul_nt_fp8`）。
+pub const FP8_ALPHA: f32 = (FP8_ACT_RANGE / 448.0) * (FP8_W_RANGE / 448.0);
+
+/// **fp8 权重伴生件**（装载期烘焙；键 = `{base}.fp8`）。
+///
+/// `Weight.key` 是 `&'static str`（零分配热路径），键名在构造期一次性定型
+/// ⇒ 用 `Box::leak`（全塔 112 条 × ~40 B，进程生命周期常量）。
+/// 源侧派生见 `formats::safetensors::convert_chunk_into_bytes` 的 `.fp8` 臂。
+fn fp8_sidecar(base: &str, shape: Vec<usize>) -> Weight {
+    let key: &'static str = Box::leak(format!("{base}.fp8").into_boxed_str());
+    Weight::new_typed(key, shape, Dtype::F8E4M3)
+}
+
+/// 线性层权重选择：fp8 档且有伴生件 ⇒ 用已烘焙的 e4m3；否则 f16 原件。
+fn linear_weight(base: &Weight, side: &Option<Weight>, gemm: VisionGemm) -> TensorOps {
+    match (side, gemm) {
+        (Some(q), VisionGemm::Fp8) => q.decl(),
+        _ => base.decl(),
+    }
 }
 
 impl VisionCfg {
@@ -87,6 +140,7 @@ impl VisionCfg {
             merge: g("spatial_merge_size")?,
             in_channels: g("in_channels")?,
             eps,
+            gemm: VisionGemm::F16,
         })
     }
 
@@ -104,6 +158,7 @@ impl VisionCfg {
             merge: 2,
             in_channels: 3,
             eps: 1e-6,
+            gemm: VisionGemm::F16,
         }
     }
 
@@ -164,30 +219,31 @@ fn shard_local(plan: TpPlan, dim: usize, what: &str) -> Result<usize, ModelError
 ///
 /// `row_parallel` = 该 GEMM 的行并行面（`UniformRow`，AR 后加全量 bias）；
 /// 融合档把 role 标在融合节点上（复制档无 AR，标记零副作用）。
-/// **临时开发门**(2026-12-10):`OWL_VIS_I8=1` 时塔的线性层走 int8(CUTLASS GEMM +
-/// 评估期权重量化)。⚠️ 落地前必须换成配置项 `[vision] gemm = "int8"`——
-/// 引擎行为不许由环境变量决定(AGENTS 纪律);这里只是接线期的验证门。
-fn int8_gate() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("OWL_VIS_I8")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    })
-}
-
+/// `int8` = 配置 `[vision] gemm = "int8"`（只对复制档生效；权重评估期
+/// per-row 量化 + CUTLASS GEMM + 反量化尾巴）。
 fn linear_bias(
     x: &TensorOps,
     w: &TensorOps,
     b: &TensorOps,
     fused: bool,
     row_parallel: bool,
+    gemm: VisionGemm,
 ) -> TensorOps {
     // epilogue 臂只有 F16（cuBLASLt 通道）；F32 CPU 对拍档保持两步发射。
     let fused = fused && x.dtype == Dtype::F16;
-    // **int8 档**(临时门):权重评估期 per-row 量化 + CUTLASS GEMM + 反量化尾巴。
-    if fused && int8_gate() {
+    // **fp8 档**（`[vision] gemm = "fp8"`）：固定量程铸就 + cuBLASLt fp8 GEMM
+    // （一次发射，bias/gelu 在 epilogue；alpha = sA·sW）。
+    if fused && gemm == VisionGemm::Fp8 {
+        let y = x.matmul_nt_fp8(w, b, FP8_ALPHA, FP8_INV_ACT, FP8_INV_W, false);
+        return if row_parallel {
+            y.with_tp_role(WeightRule::UniformRow)
+        } else {
+            y
+        };
+    }
+    // **int8 档**（`[vision] gemm = "int8"`）：权重评估期 per-row 量化 +
+    // CUTLASS GEMM + 反量化尾巴。
+    if fused && gemm == VisionGemm::Int8 {
         let (wq, sw) = w.quant_i8_row_w();
         let y = x.matmul_nt_i8(&wq, &sw, b, false);
         return if row_parallel {
@@ -249,9 +305,18 @@ fn add_layernorm_fused(
 ///
 /// 复制档一次发射出 `gelu(x·w + b)`；TP 切分档走三步（bias 在 AR 之后，
 /// 且 tanh 版与 epilogue 的 erf 版不可互替 —— 切分档保持 tanh 原语义）。
-fn linear_bias_gelu(x: &TensorOps, w: &TensorOps, b: &TensorOps, fused: bool) -> TensorOps {
+fn linear_bias_gelu(
+    x: &TensorOps,
+    w: &TensorOps,
+    b: &TensorOps,
+    fused: bool,
+    gemm: VisionGemm,
+) -> TensorOps {
     let fused = fused && x.dtype == Dtype::F16;
-    if fused && int8_gate() {
+    if fused && gemm == VisionGemm::Fp8 {
+        return x.matmul_nt_fp8(w, b, FP8_ALPHA, FP8_INV_ACT, FP8_INV_W, true);
+    }
+    if fused && gemm == VisionGemm::Int8 {
         let (wq, sw) = w.quant_i8_row_w();
         return x.matmul_nt_i8(&wq, &sw, b, true);
     }
@@ -557,6 +622,8 @@ pub struct VisionInputs {
 /// 只把 qkv/proj/MLP/merger 并行化，patch_embed 保持单卡全量。
 pub struct VisionPatchEmbed {
     w: Weight,
+    /// fp8 档的装载期量化权重（键 `patch_embed.proj.weight.fp8`；仅 Fp8 档在场）
+    wq: Option<Weight>,
     b: Weight,
     patch_flat: usize,
 }
@@ -575,19 +642,40 @@ impl VisionPatchEmbed {
                     cfg.patch,
                 ],
             ),
+            wq: (cfg.gemm == VisionGemm::Fp8).then(|| {
+                fp8_sidecar(
+                    "patch_embed.proj.weight",
+                    vec![
+                        cfg.hidden,
+                        cfg.in_channels,
+                        cfg.temporal,
+                        cfg.patch,
+                        cfg.patch,
+                    ],
+                )
+            }),
             b: Weight::new("patch_embed.proj.bias", vec![cfg.hidden]),
             patch_flat: cfg.patch_flat(),
         }
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.w.is_loaded() && self.b.is_loaded()
+        self.w.is_loaded()
+            && self.b.is_loaded()
+            && self.wq.as_ref().is_none_or(|q| q.is_loaded())
     }
 
     fn forward(&self, px: &TensorOps, cfg: &VisionCfg) -> TensorOps {
-        let w = self.w.decl().reshape(vec![cfg.hidden, self.patch_flat]);
+        let w = linear_weight(&self.w, &self.wq, cfg.gemm).reshape(vec![cfg.hidden, self.patch_flat]);
         // patch_embed 恒复制（不切）⇒ 恒可融合 epilogue
-        linear_bias(px, &w, &self.b.decl(), true, false)
+        linear_bias(
+            px,
+            &w,
+            &self.b.decl(),
+            true,
+            false,
+            cfg.gemm,
+        )
     }
 }
 
@@ -601,8 +689,12 @@ impl VisionPatchEmbed {
 ///   **全量 bias**（bias 不能在 AR 前加，否则会被乘 world）。
 pub struct VisionAttention {
     qkv_w: Weight,
+    /// fp8 档伴生件（`attn.qkv.weight.fp8`；仅 Fp8 档在场）
+    qkv_wq: Option<Weight>,
     qkv_b: Weight,
     proj_w: Weight,
+    /// fp8 档伴生件（`attn.proj.weight.fp8`）
+    proj_wq: Option<Weight>,
     proj_b: Weight,
     local_hidden: usize,
     local_heads: usize,
@@ -610,6 +702,8 @@ pub struct VisionAttention {
     half: usize,
     /// 复制档（world=1）⇒ GEMM 可带 BIAS epilogue（见 `linear_bias`）
     fused_bias: bool,
+    /// `[vision] gemm`（只对复制档生效）
+    gemm: VisionGemm,
 }
 
 impl VisionAttention {
@@ -622,7 +716,13 @@ impl VisionAttention {
                 "视觉塔 TP：attention 分片宽 {local_hidden} ≠ 分片头 {local_heads} × head_dim {head_dim}"
             )));
         }
+        let fp8 = cfg.gemm == VisionGemm::Fp8;
         Ok(VisionAttention {
+            qkv_wq: fp8.then(|| {
+                fp8_sidecar("attn.qkv.weight", vec![3 * local_hidden, cfg.hidden])
+            }),
+            proj_wq: fp8
+                .then(|| fp8_sidecar("attn.proj.weight", vec![cfg.hidden, local_hidden])),
             qkv_w: Weight::new("attn.qkv.weight", vec![3 * local_hidden, cfg.hidden]),
             qkv_b: Weight::new("attn.qkv.bias", vec![3 * local_hidden]),
             proj_w: Weight::new("attn.proj.weight", vec![cfg.hidden, local_hidden]),
@@ -632,6 +732,7 @@ impl VisionAttention {
             head_dim,
             half: cfg.half(),
             fused_bias: plan.world() == 1,
+            gemm: cfg.gemm,
         })
     }
 
@@ -640,6 +741,8 @@ impl VisionAttention {
             && self.qkv_b.is_loaded()
             && self.proj_w.is_loaded()
             && self.proj_b.is_loaded()
+            && self.qkv_wq.as_ref().is_none_or(|q| q.is_loaded())
+            && self.proj_wq.as_ref().is_none_or(|q| q.is_loaded())
     }
 
     /// `x [n, hidden]` + 表 ⇒ `[n, hidden]`
@@ -653,7 +756,14 @@ impl VisionAttention {
             self.head_dim,
             self.half,
         );
-        let qkv = linear_bias(x, &self.qkv_w.decl(), &self.qkv_b.decl(), self.fused_bias, false);
+        let qkv = linear_bias(
+            x,
+            &linear_weight(&self.qkv_w, &self.qkv_wq, self.gemm),
+            &self.qkv_b.decl(),
+            self.fused_bias,
+            false,
+            self.gemm,
+        );
         let dt = qkv.dtype;
         // 三段列切（q/k/v 各 `local_hidden` 宽；源维 = 3·local_hidden）
         let part = |start: usize| -> TensorOps {
@@ -683,7 +793,14 @@ impl VisionAttention {
         // 再由每个 rank 加同一份全量 bias。bias 若先加会被 AR 求和放大 world 倍。
         // （复制档 fused_bias 时无 AR ⇒ 直接走 BIAS epilogue。）
         let y = attn.reshape(vec![n, h * hd]);
-        linear_bias(&y, &self.proj_w.decl(), &self.proj_b.decl(), self.fused_bias, true)
+        linear_bias(
+            &y,
+            &linear_weight(&self.proj_w, &self.proj_wq, self.gemm),
+            &self.proj_b.decl(),
+            self.fused_bias,
+            true,
+            self.gemm,
+        )
     }
 }
 
@@ -693,22 +810,34 @@ impl VisionAttention {
 /// fc2 先 AR 再加全量 bias。
 pub struct VisionMlp {
     fc1_w: Weight,
+    /// fp8 档伴生件（`mlp.linear_fc1.weight.fp8`）
+    fc1_wq: Option<Weight>,
     fc1_b: Weight,
     fc2_w: Weight,
+    /// fp8 档伴生件（`mlp.linear_fc2.weight.fp8`）
+    fc2_wq: Option<Weight>,
     fc2_b: Weight,
     /// 复制档（world=1）⇒ GEMM 可带 BIAS epilogue
     fused_bias: bool,
+    /// `[vision] gemm`（只对复制档生效）
+    gemm: VisionGemm,
 }
 
 impl VisionMlp {
     pub fn new_tp(cfg: &VisionCfg, plan: TpPlan) -> Result<Self, ModelError> {
         let local_inter = shard_local(plan, cfg.intermediate, "mlp.intermediate")?;
+        let fp8 = cfg.gemm == VisionGemm::Fp8;
         Ok(VisionMlp {
+            fc1_wq: fp8
+                .then(|| fp8_sidecar("mlp.linear_fc1.weight", vec![local_inter, cfg.hidden])),
+            fc2_wq: fp8
+                .then(|| fp8_sidecar("mlp.linear_fc2.weight", vec![cfg.hidden, local_inter])),
             fc1_w: Weight::new("mlp.linear_fc1.weight", vec![local_inter, cfg.hidden]),
             fc1_b: Weight::new("mlp.linear_fc1.bias", vec![local_inter]),
             fc2_w: Weight::new("mlp.linear_fc2.weight", vec![cfg.hidden, local_inter]),
             fc2_b: Weight::new("mlp.linear_fc2.bias", vec![cfg.hidden]),
             fused_bias: plan.world() == 1,
+            gemm: cfg.gemm,
         })
     }
 
@@ -717,12 +846,27 @@ impl VisionMlp {
             && self.fc1_b.is_loaded()
             && self.fc2_w.is_loaded()
             && self.fc2_b.is_loaded()
+            && self.fc1_wq.as_ref().is_none_or(|q| q.is_loaded())
+            && self.fc2_wq.as_ref().is_none_or(|q| q.is_loaded())
     }
 
     fn forward(&self, x: &TensorOps) -> TensorOps {
         // fc1：复制档 = **BIAS+GELU 单发 epilogue**；切分档 = bias_add + tanh 两步
-        let h = linear_bias_gelu(x, &self.fc1_w.decl(), &self.fc1_b.decl(), self.fused_bias);
-        linear_bias(&h, &self.fc2_w.decl(), &self.fc2_b.decl(), self.fused_bias, true)
+        let h = linear_bias_gelu(
+            x,
+            &linear_weight(&self.fc1_w, &self.fc1_wq, self.gemm),
+            &self.fc1_b.decl(),
+            self.fused_bias,
+            self.gemm,
+        );
+        linear_bias(
+            &h,
+            &linear_weight(&self.fc2_w, &self.fc2_wq, self.gemm),
+            &self.fc2_b.decl(),
+            self.fused_bias,
+            true,
+            self.gemm,
+        )
     }
 }
 
@@ -792,13 +936,19 @@ impl VisionBlock {
 pub struct VisionMerger {
     norm: LayerNorm,
     fc1_w: Weight,
+    /// fp8 档伴生件（`merger.linear_fc1.weight.fp8`）
+    fc1_wq: Option<Weight>,
     fc1_b: Weight,
     fc2_w: Weight,
+    /// fp8 档伴生件（`merger.linear_fc2.weight.fp8`）
+    fc2_wq: Option<Weight>,
     fc2_b: Weight,
     hidden: usize,
     merged_dim: usize,
     /// 复制档（world=1）⇒ GEMM 可带 BIAS epilogue
     fused_bias: bool,
+    /// `[vision] gemm`（只对复制档生效）
+    gemm: VisionGemm,
 }
 
 impl VisionMerger {
@@ -813,6 +963,10 @@ impl VisionMerger {
                 cfg.hidden,
                 cfg.eps(),
             ),
+            fc1_wq: (cfg.gemm == VisionGemm::Fp8)
+                .then(|| fp8_sidecar("merger.linear_fc1.weight", vec![local_merged, merged])),
+            fc2_wq: (cfg.gemm == VisionGemm::Fp8)
+                .then(|| fp8_sidecar("merger.linear_fc2.weight", vec![cfg.out_hidden, local_merged])),
             fc1_w: Weight::new("merger.linear_fc1.weight", vec![local_merged, merged]),
             fc1_b: Weight::new("merger.linear_fc1.bias", vec![local_merged]),
             fc2_w: Weight::new(
@@ -823,6 +977,7 @@ impl VisionMerger {
             hidden: cfg.hidden,
             merged_dim: merged,
             fused_bias: plan.world() == 1,
+            gemm: cfg.gemm,
         })
     }
 
@@ -832,6 +987,8 @@ impl VisionMerger {
             && self.fc1_b.is_loaded()
             && self.fc2_w.is_loaded()
             && self.fc2_b.is_loaded()
+            && self.fc1_wq.as_ref().is_none_or(|q| q.is_loaded())
+            && self.fc2_wq.as_ref().is_none_or(|q| q.is_loaded())
     }
 
     fn forward(&self, x: &TensorOps, rows: usize) -> TensorOps {
@@ -841,14 +998,28 @@ impl VisionMerger {
         let y = y.reshape(vec![n_merged, self.merged_dim]);
         // ⚠️ **精确 erf GELU**(与 block MLP 的 tanh 版不同)——
         // cuBLASLt 的 GELU epilogue 就是 erf ⇒ 复制档单发且逐语义精确。
-        let h = if self.fused_bias && y.dtype == Dtype::F16 {
+        let h = if self.fused_bias && y.dtype == Dtype::F16 && self.gemm != VisionGemm::Fp8 {
             y.matmul_nt_bias_gelu(&self.fc1_w.decl(), &self.fc1_b.decl())
         } else {
-            let h = linear_bias(&y, &self.fc1_w.decl(), &self.fc1_b.decl(), self.fused_bias, false);
+            let h = linear_bias(
+                &y,
+                &linear_weight(&self.fc1_w, &self.fc1_wq, self.gemm),
+                &self.fc1_b.decl(),
+                self.fused_bias,
+                false,
+                self.gemm,
+            );
             h.gelu_erf()
         };
         let y = h;
-        linear_bias(&y, &self.fc2_w.decl(), &self.fc2_b.decl(), self.fused_bias, true)
+        linear_bias(
+            &y,
+            &linear_weight(&self.fc2_w, &self.fc2_wq, self.gemm),
+            &self.fc2_b.decl(),
+            self.fused_bias,
+            true,
+            self.gemm,
+        )
     }
 }
 
@@ -1031,7 +1202,11 @@ impl VisionTower {
 impl Loadable for VisionPatchEmbed {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
         // patch_embed 小件，保持复制（vLLM 同款）。
-        self.w.layout(ctx).chain(self.b.layout(ctx))
+        let mut ops = self.w.layout(ctx);
+        if let Some(q) = &self.wq {
+            ops = ops.chain(q.layout(ctx));
+        }
+        ops.chain(self.b.layout(ctx))
     }
 }
 
@@ -1039,29 +1214,45 @@ impl Loadable for VisionAttention {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
         // qkv 是 q⊕k⊕v 三段，每段各自按头等分；连续切 3·hidden 会切错。
         let qkv_segs = vec![self.local_hidden; 3];
-        self.qkv_w
+        let mut ops = self
+            .qkv_w
             .layout(ctx)
             .with_rule(WeightRule::SegmentedCol(SegKind::VisionQKV))
-            .with_segments(qkv_segs.clone())
+            .with_segments(qkv_segs.clone());
+        if let Some(q) = &self.qkv_wq {
+            ops = ops.chain(
+                q.layout(ctx)
+                    .with_rule(WeightRule::SegmentedCol(SegKind::VisionQKV))
+                    .with_segments(qkv_segs.clone()),
+            );
+        }
+        let mut ops = ops
             .chain(
                 self.qkv_b
                     .layout(ctx)
                     .with_rule(WeightRule::SegmentedCol(SegKind::VisionQKV))
                     .with_segments(qkv_segs),
             )
-            .chain(self.proj_w.layout(ctx).with_rule(WeightRule::UniformRow))
-            .chain(self.proj_b.layout(ctx).with_rule(WeightRule::Replicate))
+            .chain(self.proj_w.layout(ctx).with_rule(WeightRule::UniformRow));
+        if let Some(q) = &self.proj_wq {
+            ops = ops.chain(q.layout(ctx).with_rule(WeightRule::UniformRow));
+        }
+        ops.chain(self.proj_b.layout(ctx).with_rule(WeightRule::Replicate))
     }
 }
 
 impl Loadable for VisionMlp {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        self.fc1_w
-            .layout(ctx)
-            .with_rule(WeightRule::UniformCol)
-            .chain(self.fc1_b.layout(ctx).with_rule(WeightRule::UniformCol))
-            .chain(self.fc2_w.layout(ctx).with_rule(WeightRule::UniformRow))
-            .chain(self.fc2_b.layout(ctx).with_rule(WeightRule::Replicate))
+        let mut ops = self.fc1_w.layout(ctx).with_rule(WeightRule::UniformCol);
+        if let Some(q) = &self.fc1_wq {
+            ops = ops.chain(q.layout(ctx).with_rule(WeightRule::UniformCol));
+        }
+        let mut ops = ops.chain(self.fc1_b.layout(ctx).with_rule(WeightRule::UniformCol));
+        ops = ops.chain(self.fc2_w.layout(ctx).with_rule(WeightRule::UniformRow));
+        if let Some(q) = &self.fc2_wq {
+            ops = ops.chain(q.layout(ctx).with_rule(WeightRule::UniformRow));
+        }
+        ops.chain(self.fc2_b.layout(ctx).with_rule(WeightRule::Replicate))
     }
 }
 
@@ -1077,12 +1268,17 @@ impl Loadable for VisionBlock {
 
 impl Loadable for VisionMerger {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        self.norm
-            .layout(ctx)
-            .chain(self.fc1_w.layout(ctx).with_rule(WeightRule::UniformCol))
-            .chain(self.fc1_b.layout(ctx).with_rule(WeightRule::UniformCol))
-            .chain(self.fc2_w.layout(ctx).with_rule(WeightRule::UniformRow))
-            .chain(self.fc2_b.layout(ctx).with_rule(WeightRule::Replicate))
+        let mut ops = self.norm.layout(ctx);
+        ops = ops.chain(self.fc1_w.layout(ctx).with_rule(WeightRule::UniformCol));
+        if let Some(q) = &self.fc1_wq {
+            ops = ops.chain(q.layout(ctx).with_rule(WeightRule::UniformCol));
+        }
+        ops = ops.chain(self.fc1_b.layout(ctx).with_rule(WeightRule::UniformCol));
+        ops = ops.chain(self.fc2_w.layout(ctx).with_rule(WeightRule::UniformRow));
+        if let Some(q) = &self.fc2_wq {
+            ops = ops.chain(q.layout(ctx).with_rule(WeightRule::UniformRow));
+        }
+        ops.chain(self.fc2_b.layout(ctx).with_rule(WeightRule::Replicate))
     }
 }
 
@@ -1108,6 +1304,18 @@ mod tests {
     use crate::formats::shard::build_shard_pass;
     use crate::testkit::{assert_close, f32_of, st_read, Src};
     use owl_macros::owl_test;
+
+    /// **测试夹具**：`OWL_VIS_GEMM=int8` 把塔切 int8 档（A/B 对拍用）。
+    ///
+    /// 生产开关是配置 `[vision] gemm`（引擎装载期注入 `VisionCfg.gemm`）；
+    /// 测试允许 env 夹具（AGENTS 豁免），但 env 不进入引擎行为。
+    fn apply_test_gemm(vcfg: &mut crate::vlm::VlmCfg) {
+        match std::env::var("OWL_VIS_GEMM").as_deref() {
+            Ok("int8") => vcfg.vision.gemm = VisionGemm::Int8,
+            Ok("fp8") => vcfg.vision.gemm = VisionGemm::Fp8,
+            _ => {}
+        }
+    }
     use std::path::{Path, PathBuf};
 
     /// TP2 视觉塔的**装载形状门**：qkv/proj/MLP/merger 按层侧分片形状声明，
@@ -1129,6 +1337,7 @@ mod tests {
             merge: 2,
             in_channels: 3,
             eps: 1e-6,
+            gemm: VisionGemm::F16,
         };
         let merged = cfg.hidden * cfg.merge * cfg.merge;
         for rank in 0..2 {
@@ -1229,6 +1438,7 @@ mod tests {
             merge: 2,
             in_channels: 3,
             eps: 1e-6,
+            gemm: VisionGemm::F16,
         };
         let grid = vec![(1usize, 4usize, 4usize)];
         let tables = VisionTables::build(&grid, cfg).unwrap();
@@ -1963,6 +2173,13 @@ mod tests {
             return;
         }
         let mut gpu = crate::testkit::gpu_client().await;
+        // `cutlass-i8` 关着时 int8 臂跑期响亮拒 —— 台子按"跳过"记账
+        // （不让"没开 feature"变成红门）。
+        if !owl_kernels::family::i8_cutlass::available() {
+            owl_shared::testkit::report::skip("cutlass-i8 未构建（int8 台子跳过）");
+            gpu.close().await.expect("关机");
+            return;
+        }
         let (m, k, n) = (64usize, 64usize, 32usize);
         let hb = |cnt: usize, step: f32| -> Vec<u8> {
             (0..cnt)
@@ -1996,6 +2213,134 @@ mod tests {
         gpu.close().await.expect("关机");
     }
 
+    /// **fp8 铸位型对拍**（2026-12-11）：设备核 `owl_cast_fp8_f16` vs 装载期
+    /// host 量化 `ple::fp8::f32_to_e4m3` —— **逐字节相等**（RN-even + 饱和）。
+    ///
+    /// 为什么必须有：装载期烘焙（`.fp8` 伴生件）与评估期现铸是同一语义的
+    /// 两条路；rounding 差一位就会让"同一 checkpoint 两种装载方式"数值漂移，
+    /// 且只在真机对拍时才显形。
+    #[tokio::test]
+    async fn fp8_cast_bit_parity_gpu() {
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        let mut gpu = crate::testkit::gpu_client().await;
+        let n = 4096usize;
+        // 覆盖量程两端 + 次正规 + 负数（用确定性伪随机）
+        let vals: Vec<f32> = (0..n)
+            .map(|i| {
+                let x = ((i as f32) * 0.618_034).fract() * 2.0 - 1.0;
+                x * if i % 3 == 0 { 1.0 } else if i % 3 == 1 { 0.01 } else { 400.0 }
+            })
+            .collect();
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
+        let x = TensorOps::from_host(Dtype::F16, vec![n], &bytes);
+        let q = x.cast_fp8(FP8_INV_W);
+        let qb = crate::interpreters::eval_ops(q.step(), &mut gpu)
+            .await
+            .expect("eval cast");
+        let mut got = vec![0u8; n];
+        gpu.dtoh(&qb, &mut got).await.expect("dtoh");
+        let mut bad = 0usize;
+        for (i, v) in vals.iter().enumerate() {
+            let want = crate::ple::fp8::f32_to_e4m3(half::f16::from_f32(*v).to_f32() * FP8_INV_W);
+            if got[i] != want {
+                if bad < 8 {
+                    eprintln!("[fp8-parity] i={i} v={v} got={:#04x} want={:#04x}", got[i], want);
+                }
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0, "设备铸与 host 量化有 {bad} 处位型失配");
+        gpu.close().await.expect("关机");
+    }
+
+    /// **fp8 GEMM 台子**（2026-12-11）：固定小矩阵 vs f16 bias 臂对拍。
+    ///
+    /// 对拍口径：`alpha·inv_act·inv_w == 1`（量程一致）⇒ 差异只剩 e4m3 舍入。
+    #[tokio::test]
+    async fn fp8_gemm_probe_gpu() {
+        if !crate::testkit::gpu_enabled() {
+            crate::testkit::skip_note();
+            return;
+        }
+        let mut gpu = crate::testkit::gpu_client().await;
+        let (m, k, n) = (64usize, 128usize, 32usize);
+        let hb = |cnt: usize, step: f32| -> Vec<u8> {
+            (0..cnt)
+                .flat_map(|i| half::f16::from_f32(((i as f32) * step).sin() * 0.5).to_le_bytes())
+                .collect()
+        };
+        let a = TensorOps::from_host(Dtype::F16, vec![m, k], &hb(m * k, 0.017));
+        let w = TensorOps::from_host(Dtype::F16, vec![n, k], &hb(n * k, 0.031));
+        let b = TensorOps::from_host(Dtype::F16, vec![n], &vec![0u8; n * 2]);
+        let y16 = a.matmul_nt_bias(&w, &b);
+        let y8 = a.matmul_nt_fp8(&w, &b, FP8_ALPHA, FP8_INV_ACT, FP8_INV_W, false);
+        let v16 = crate::testkit::harvest_f16(&mut gpu, &y16).await;
+        let v8 = crate::testkit::harvest_f16(&mut gpu, &y8).await;
+        let mx16 = v16.iter().fold(0f32, |x, y| x.max(y.abs()));
+        let mx8 = v8.iter().fold(0f32, |x, y| x.max(y.abs()));
+        let bad = v8.iter().filter(|v| !v.is_finite()).count();
+        let d = v16
+            .iter()
+            .zip(&v8)
+            .fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+        let rel = v16
+            .iter()
+            .zip(&v8)
+            .fold(0f32, |x, (p, q)| x.max((p - q).abs() / p.abs().max(1e-3)));
+        let rows_bad: Vec<usize> = (0..m)
+            .map(|r| (0..n).filter(|c| !v8[r * n + c].is_finite()).count())
+            .collect();
+        eprintln!(
+            "[fp8-probe] m={m} k={k} n={n} max16={mx16:.4} max8={mx8:.4} nonfinite={bad} max|d|={d:.4} maxrel={rel:.4}"
+        );
+        eprintln!("[fp8-probe] first-row bad={} tail rows bad={:?}", rows_bad[0], &rows_bad[m.saturating_sub(4)..]);
+        eprintln!("[fp8-probe] v8[0..8]={:?}", &v8[..8.min(v8.len())]);
+        // 受控台子：x=0.25、w=1、alpha=1、inv=1 ⇒ y = k*0.25（e4m3 两值都精确）
+        {
+            let (mm, kk, nn) = (64usize, 128usize, 32usize);
+            let hx: Vec<u8> = (0..mm * kk).flat_map(|_| half::f16::from_f32(0.25).to_le_bytes()).collect();
+            let hw: Vec<u8> = (0..nn * kk).flat_map(|_| half::f16::from_f32(1.0).to_le_bytes()).collect();
+            let x = TensorOps::from_host(Dtype::F16, vec![mm, kk], &hx);
+            let w2 = TensorOps::from_host(Dtype::F16, vec![nn, kk], &hw);
+            let b2 = TensorOps::from_host(Dtype::F16, vec![nn], &vec![0u8; nn * 2]);
+            // 标定：x = [0.25, 0.5, 1, 2, 4] 重复；inv=1 与 inv=2 各看一次位型
+            let vals = [0.25f32, 0.5, 1.0, 2.0, 4.0];
+            let hx2: Vec<u8> = (0..mm * kk)
+                .flat_map(|i| half::f16::from_f32(vals[i % vals.len()]).to_le_bytes())
+                .collect();
+            let xr = TensorOps::from_host(Dtype::F16, vec![mm, kk], &hx2);
+            for inv in [1.0f32, 2.0] {
+                let qx = xr.cast_fp8(inv);
+                let qb = crate::interpreters::eval_ops(qx.step(), &mut gpu)
+                    .await
+                    .expect("eval cast");
+                let mut raw = vec![0u8; mm * kk];
+                gpu.dtoh(&qb, &mut raw).await.expect("dtoh cast");
+                eprintln!(
+                    "[fp8-probe] inv={inv} qx[0..5]={:?}（期望 inv=1: 0x28,0x30,0x38,0x40,0x48）",
+                    &raw[..5]
+                );
+            }
+            let y = x.matmul_nt_fp8(&w2, &b2, 1.0, 1.0, 1.0, false);
+            let v = crate::testkit::harvest_f16(&mut gpu, &y).await;
+            eprintln!("[fp8-probe] 受控 y[0..4]={:?}（期望 32.0）", &v[..4.min(v.len())]);
+        }
+        assert_eq!(bad, 0, "fp8 输出必须有限");
+        // 判据：最大绝对误差 ≤ 5%·max|v16|（逐元素 rel 在近零处无意义）
+        assert!(
+            d <= 0.05 * mx16.max(1e-3),
+            "fp8 max|d|={d} 超 5%·max16={:.4}",
+            0.05 * mx16
+        );
+        gpu.close().await.expect("关机");
+    }
+
     #[tokio::test]
     async fn qwen4_tower_smoke_gpu() {
         use crate::vlm::{Vlm, VlmCfg};
@@ -2010,7 +2355,8 @@ mod tests {
         let dir = PathBuf::from(dir);
         let raw = std::fs::read(dir.join("config.json")).expect("config.json");
         // 装配超参（config.json 单源；防手抄漂移）
-        let vcfg = VlmCfg::from_qwen4(&raw).expect("VlmCfg::from_qwen4");
+        let mut vcfg = VlmCfg::from_qwen4(&raw).expect("VlmCfg::from_qwen4");
+        apply_test_gemm(&mut vcfg);
         assert_eq!(
             (
                 vcfg.vision.depth,
@@ -2118,7 +2464,8 @@ mod tests {
         let _ = owl_shared::metrics::init_metrics(owl_shared::metrics::MetricsStore::new());
         let dir = PathBuf::from(dir);
         let raw = std::fs::read(dir.join("config.json")).expect("config.json");
-        let vcfg = VlmCfg::from_qwen4(&raw).expect("VlmCfg::from_qwen4");
+        let mut vcfg = VlmCfg::from_qwen4(&raw).expect("VlmCfg::from_qwen4");
+        apply_test_gemm(&mut vcfg);
         let tower = VisionTower::new(vcfg.vision);
         let mut gpu = crate::testkit::gpu_client().await;
         let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);

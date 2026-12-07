@@ -783,6 +783,39 @@ pub struct VisionCfg {
     /// **复制档塔**（`tp_world == 1`）生效；捕获失败自动回落 eager（该 grid
     /// 标记不重试）。图根块归图的 slab，拷贝进缓存后**不 free**。
     pub graph: bool,
+    /// **视觉塔线性层 GEMM 档**（2026-12-11，缺省 `f16`）。
+    ///
+    /// `int8` = CUTLASS int8 GEMM + per-row 权重量化（评估期）+ per-token 激活
+    /// 量化 + 反量化尾巴。只在带 `cutlass-i8` feature 的构建里可用（缺核 = 跑期
+    /// 响亮拒，不静默回落）；只对**复制档塔**（`tp_world == 1`）生效。
+    pub gemm: VisionGemm,
+}
+
+/// **视觉塔线性层 GEMM 档**（`[vision] gemm`）。
+///
+/// 2026-12-11：原接线期的 `OWL_VIS_I8` env 门收编为配置枚举 —— 引擎行为
+/// 必须由配置显式声明（AGENTS 纪律），env 只许出现在测试夹具里。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisionGemm {
+    /// f16 cuBLASLt（BIAS/GELU epilogue；缺省 = 逐字节旧行为）
+    #[default]
+    F16,
+    /// int8 CUTLASS（`cutlass-i8` feature；权重 per-row 对称量化；实验档）
+    Int8,
+    /// **fp8 e4m3 cuBLASLt**（固定量程铸 + `alpha=sA·sW`；2026-12-11 定案档）
+    Fp8,
+}
+
+impl VisionGemm {
+    /// 日志/`--print-config` 用的稳定词形（与 TOML 取值逐字一致）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Int8 => "int8",
+            Self::Fp8 => "fp8",
+        }
+    }
 }
 
 impl Default for VisionCfg {
@@ -794,6 +827,7 @@ impl Default for VisionCfg {
             image_evict: false,
             image_evict_pad: "。".to_string(),
             graph: true,
+            gemm: VisionGemm::F16,
         }
     }
 }

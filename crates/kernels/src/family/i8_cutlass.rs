@@ -57,6 +57,11 @@ pub fn gemm_c32(
 }
 
 /// feature 关闭时的响亮拒绝(调用方不该走到;走到了就是构建档错)。
+/// 本二进制是否构建了 `cutlass-i8`（测试/预检用；false ⇒ 运行期响亮拒）。
+pub const fn available() -> bool {
+    cfg!(feature = "cutlass-i8")
+}
+
 #[cfg(not(feature = "cutlass-i8"))]
 pub fn gemm_c32(
     _x: u64,

@@ -52,6 +52,9 @@ lookup = false
 [vision]
 enabled = false
 graph = true
+# 视觉塔线性层 fp8（e4m3/cuBLASLt；权重装载期烘焙 `.fp8` 伴生件）
+# 4080 = Ada（原生 fp8）；真机 VQA 金标 8/8+4/4（2026-12-11，AWQ 目录）。
+gemm = "fp8"
 
 [cuda]
 graph = true

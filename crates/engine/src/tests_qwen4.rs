@@ -306,6 +306,7 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
                             &dir,
                             true,
                             64,
+                            None, // residency
                             // `OWL_QWEN4_PAGED_QUANT=w4a8` = 专家侧 int8 张量核；
                             // 缺省 w4a16（旧档基线）。
                             match std::env::var("OWL_QWEN4_PAGED_QUANT").ok().as_deref() {
@@ -425,6 +426,13 @@ fn cfg(ordinal: usize) -> EngineConfig {
     if let Ok(v) = std::env::var("OWL_QWEN4_VIS_GRAPH") {
         knobs.vision_graph = v != "0";
     }
+    // 视觉塔线性层 GEMM 档（生产走 `[vision] gemm`；这里只是测试夹具）：
+    // `OWL_QWEN4_VIS_GEMM=int8` ⇒ CUTLASS int8（需 feature `cutlass-i8`）。
+    match std::env::var("OWL_QWEN4_VIS_GEMM").ok().as_deref() {
+        Some("int8") => knobs.vision_gemm = owl_shared::config::VisionGemm::Int8,
+        Some("fp8") => knobs.vision_gemm = owl_shared::config::VisionGemm::Fp8,
+        _ => {}
+    }
     knobs.pool_tokens = Some(4096);
     knobs.gdn_slots = 1;
     knobs.ram_pool_size = 32;
@@ -493,6 +501,7 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                                     &dir,
                                     ple,
                                     k,
+                                    None, // residency（P2：None = 不设驻留比）
                                     paged_quant,
                                     owl_shared::config::MoeEvict::Lru,
                                     "",
@@ -528,6 +537,7 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                                     &dir,
                                     ple,
                                     k,
+                                    None, // residency（P2：None = 不设驻留比）
                                     paged_quant,
                                     owl_shared::config::MoeEvict::Lru,
                                     "",
@@ -559,7 +569,16 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                 .loader()
                 .slice(0, 2)
                 .ple_table(ple_table)
-                .load_qwen4_paged(&dir, ple, k, paged_quant, owl_shared::config::MoeEvict::Lru, "", "")
+                .load_qwen4_paged(
+                    &dir,
+                    ple,
+                    k,
+                    None, // residency
+                    paged_quant,
+                    owl_shared::config::MoeEvict::Lru,
+                    "",
+                    "",
+                )
                 .await
                 .expect("rank0 装载"),
             None => e0
@@ -576,7 +595,16 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                 .loader()
                 .slice(1, 2)
                 .ple_table(ple_table)
-                .load_qwen4_paged(&dir, ple, k, paged_quant, owl_shared::config::MoeEvict::Lru, "", "")
+                .load_qwen4_paged(
+                    &dir,
+                    ple,
+                    k,
+                    None, // residency
+                    paged_quant,
+                    owl_shared::config::MoeEvict::Lru,
+                    "",
+                    "",
+                )
                 .await
                 .expect("rank1 装载"),
             None => e1
@@ -838,8 +866,10 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
                     &dir,
                     ple,
                     k,
+                    None, // residency
                     quant,
                     owl_shared::config::MoeEvict::Lru,
+                    "",
                     "",
                 )
                 .await
@@ -859,8 +889,10 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
                         &dir,
                         ple,
                         k,
+                        None, // residency
                         quant,
                         owl_shared::config::MoeEvict::Lru,
+                        "",
                         "",
                     )
                     .await

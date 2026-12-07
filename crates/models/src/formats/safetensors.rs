@@ -466,7 +466,9 @@ impl WeightSource for SafeTensorsSource {
         };
         let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(e) = idx.get(*key) {
+            // `.fp8` 派生键不占源页：按 base 键预取（同一份源数据）
+            let key = key.strip_suffix(".fp8").unwrap_or(key);
+            if let Some(e) = idx.get(key) {
                 ranges.push((e.map_ix, e.start, e.nbytes));
             }
         }
@@ -530,6 +532,9 @@ impl WeightSource for SafeTensorsSource {
     }
 
     fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        if let Some(base) = key.strip_suffix(".fp8") {
+            return self.raw_slice(base);
+        }
         let Some(e) = self.idx()?.get(key).cloned() else {
             return Ok(None);
         };
@@ -549,6 +554,10 @@ impl WeightSource for SafeTensorsSource {
         len: usize,
         dst: &mut [u8],
     ) -> Taken<()> {
+        // `.fp8` 派生键：原始字节 = base（设备铸臂读它；CPU 不量化）
+        if let Some(base) = key.strip_suffix(".fp8") {
+            return self.copy_native_into(base, offset_elems, len, dst);
+        }
         self.copy_native_into_impl(key, offset_elems, len, dst, true)
     }
 
@@ -560,6 +569,10 @@ impl WeightSource for SafeTensorsSource {
     /// 通道(整键 f32 + 整键字节双份在场,且拿不到 2B 源给 NVFP4 设备打包器用)。
     /// 两段 dtype 不一致 = 没有共同的字节语义 ⇒ 仍是 `None`(走元素通道)。
     fn native_dtype(&self, key: &str) -> Taken<crate::contract::Dtype> {
+        // `.fp8` 派生键的**原始字节** = base 键（设备铸臂据此上卡）
+        if let Some(base) = key.strip_suffix(".fp8") {
+            return self.native_dtype(base);
+        }
         if let Some((k1, _, k2, _)) = self.merged_parts(key)? {
             if self.fc_half(key)?.is_some() {
                 return Ok(None);
@@ -663,6 +676,9 @@ impl WeightSource for SafeTensorsSource {
     }
 
     fn elem_len(&self, key: &str) -> Taken<usize> {
+        if let Some(base) = key.strip_suffix(".fp8") {
+            return self.elem_len(base);
+        }
         if let Some((_, n1, _, n2)) = self.merged_parts(key)? {
             return Ok(Some(n1 + n2));
         }
@@ -676,6 +692,9 @@ impl WeightSource for SafeTensorsSource {
     }
 
     fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        if let Some(base) = key.strip_suffix(".fp8") {
+            return self.elem_shape(base);
+        }
         let Some(e) = self.idx()?.get(key).cloned() else {
             return Ok(None);
         };
@@ -754,6 +773,40 @@ impl WeightSource for SafeTensorsSource {
         dst: &mut [u8],
         dtype: crate::contract::Dtype,
     ) -> Taken<()> {
+        // **`.fp8` 派生键**（2026-12-11；视觉塔装载期量化）：
+        // 键 = `{base}.fp8`，语义 = `satfinite_e4m3(round_even(v·448/FP8_W_RANGE))`
+        // —— 与设备核 `owl_cast_fp8_f16` 同口径（RN-even + 饱和）。
+        // 实现 = 先按 F16 取 base 区间（复用全部源 dtype 臂），再逐元素量化。
+        if let Some(base) = key.strip_suffix(".fp8") {
+            if dtype != crate::contract::Dtype::F8E4M3 {
+                return Ok(None);
+            }
+            if dst.len() < len {
+                return Err(ModelError::Msg(format!(
+                    "safetensors::convert_chunk_into_bytes(.fp8): dst {}B < 需 {len}B",
+                    dst.len()
+                )));
+            }
+            let mut tmp = vec![0u8; len * 2];
+            if self
+                .convert_chunk_into_bytes(
+                    base,
+                    offset_elems,
+                    len,
+                    &mut tmp,
+                    crate::contract::Dtype::F16,
+                )?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let inv = 448.0f32 / crate::layers::vision::FP8_W_RANGE;
+            for i in 0..len {
+                let h = half::f16::from_le_bytes([tmp[i * 2], tmp[i * 2 + 1]]);
+                dst[i] = crate::ple::fp8::f32_to_e4m3(h.to_f32() * inv);
+            }
+            return Ok(Some(()));
+        }
         // **fc 列半拆虚拟键**(2026-10-28):行内去交织 + 目标 dtype 转换
         if let Some((e, high)) = self.fc_half(key)? {
             let Some(v) = self.fc_half_range(&e, high, offset_elems, len) else {
