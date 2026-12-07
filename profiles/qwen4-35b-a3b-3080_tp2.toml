@@ -21,7 +21,11 @@ template_path = "tokenizer-compat/chat_template.jinja"
 mode = "tensor"
 # 型号名选卡（可移植；本机钉卡用 --site）
 device = ["3080", "3080"]
-tp_ar = "stage-reduce"
+# **barrier-pull**（2026-12-11 实测）：decode 小包（T=1，≤256KiB）走单核 AR2
+# （barrier-only pull），prefill 大包仍走 fp8 载荷腿。
+# 3080 TP2：decode 67.2 → **73.6 t/s（+10%）**，prefill 持平（3522 vs 3535）。
+# ⚠️ 不要用 barrier-push（3080 对 P2P 写方向风险，schema 注已标）。
+tp_ar = "barrier-pull"
 # AR 载荷 fp8（≥256KB 才走；decode 档持平）。2026-12-07 实测 Qwen4 TP2：
 # query 1687 tok prefill 2808 → **3185 t/s（+13%）**，decode 84/49（1k/2k ctx）不变。
 tp_ar_f8 = true
@@ -35,11 +39,13 @@ format = "qwen4"
 quant = "w4a8"
 head_quant = "off"
 embed_quant = "f16"
-# PLE 引擎输入未接（与 FP8 paged 档同一缺口）
-qwen4_ple = false
+# PLE 是模型语义的一部分（关闭 = 另一个模型：draft 对齐崩，实测 AL 1.47→1.61）；
+# 引擎输入面已接（2026-12-11 复核），表走 pinned（继承 full.toml）。
+qwen4_ple = true
 
 [runtime]
-max_context_length = 8192
+# 16384：std 五点矩阵最长 8192 token + 256 生成需要余量（旧 8192 会拒 8192 点）。
+max_context_length = 16384
 max_generation_length = 256
 # 2026-12-07：AR 点从「每波 down 输出 [T·K,H]」挪到「combine 之后 [T,H]」
 # （MoE 层，1/8 字节）⇒ 32 MiB 单槽对 chunk 的约束从 1024 放到 4096。
@@ -50,7 +56,13 @@ admission_on_full = "reject"
 ttft_on_expire = "ignore"
 
 [spec]
-depth = 0
+# DFlash2 图态投机（TP2 需 tp_draft=true 的双 rank 草稿路）。
+# 实测（PLE on + barrier-pull）：decode 77.9 t/s（平均），spec off 63.8。
+draft = "dflash2"
+depth = 7
+draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
+lookup = false
+tp_draft = true
 
 [vision]
 # Qwen4 视觉塔（2026-12-07 接线并翻档）：true = 装载检查点 `model.visual.*`
