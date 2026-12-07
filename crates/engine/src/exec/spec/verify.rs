@@ -387,8 +387,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // `verify_view_tables` 只读 bank/sel;有洞 + 有视图 = 逐行表,
         // 无洞 = None(旧 dense 路径逐字不变)。
         let page = self.device.page1();
+        let t_vt0 = std::time::Instant::now();
         let view_tables =
             self.verify_view_tables(sid, pos, block.len(), page, self.device.pool_nb())?;
+        crate::exec::mrec("spec.prep.vt", t_vt0.elapsed());
         if view_tables.is_some() {
             // 证据面:本轮回真的走了逐行视图(而不是 dense 表)。
             owl_shared::metrics::with_metrics_store(|m| {
@@ -403,6 +405,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             .is_some()
         {
             let nb_pool = self.device.pool_nb();
+            let t_pre0 = std::time::Instant::now();
             let vg = self.device.dev.graphs.verify_mut(depth)?;
             let ts = std::time::Instant::now();
             let bt_chain = {
@@ -428,6 +431,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             }
             // **视图化 verify**:有洞时用逐行视图表;无洞时用旧 dense 表
             // (8 伪序列共享会话链,逐字不变)。
+            let t_arr0 = std::time::Instant::now();
             let (slots_f, lens_f, bt8_f) = if let Some(v) = &view_tables {
                 (v.slots.clone(), v.lens.clone(), v.bt8.clone())
             } else {
@@ -646,6 +650,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 槽位号走常规 f32 装填（与 decode 同律）。上下文 = pos 之前
             // `context_len` 个 token（跨 chunk 用 EOS 填充）。
             let mut ple_slots_v: Vec<f32> = Vec::new();
+            let t_ple0 = std::time::Instant::now();
             if vg.has_input("ple_emb") {
                 let blk = vg.input_block("ple_emb").ok_or_else(|| {
                     ModelError::EngineInvariant {
@@ -688,6 +693,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .await?;
                 ple_slots_v.push(gdn_slot as f32);
             }
+            crate::exec::mrec("spec.prep.ple", t_ple0.elapsed());
+            crate::exec::mrec("spec.prep.build", t_pre0.elapsed());
+            crate::exec::mrec("spec.prep.arrays", t_arr0.elapsed());
             let mut ins: Vec<(&str, &[f32])> = vec![
                 ("ids", ids_f.as_slice()),
                 ("pos", pos_f.as_slice()),
