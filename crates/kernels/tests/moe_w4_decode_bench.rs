@@ -110,8 +110,8 @@ fn moe_w4_decode_t1_bench() {
             )
         })
         .collect();
-    let rpw_gu = owl_kernels::driver::elems::gemv_w4a16_rpw(H);
-    let rpw_dn = owl_kernels::driver::elems::gemv_w4a16_rpw(I);
+    let rpw_gu = owl_kernels::driver::elems::gemv_w4a16_rpw(H, 8, H);
+    let rpw_dn = owl_kernels::driver::elems::gemv_w4a16_rpw(I, 8, H);
 
     let gu_pick = owl_kernels::driver::elems::moe_expert_gemv_w4a16_f16(N, I, H, H / 32, E);
     let dn_pick = owl_kernels::driver::elems::moe_expert_gemv_w4a16_f16(N, H, I, I / 32, E);

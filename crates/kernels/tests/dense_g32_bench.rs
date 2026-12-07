@@ -275,7 +275,7 @@ fn hc_down_gemv_f16scale_bench() {
         "OWL_HC_DOWN_QSPLIT",
         owl_kernels::driver::elems::gemv_w4a16_qsplit(cols),
     );
-    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols, n, rows);
     let rows_y = owl_shared::env_reader::parse_or("OWL_HC_DOWN_ROWSY", 4usize);
     let rows_per_cta = (4 / qsplit) * rows_y * rpw;
     let cfg = LaunchConfig {

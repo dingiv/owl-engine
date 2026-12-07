@@ -427,13 +427,33 @@ pub fn routed_forward_pre_logits(
         spec.hidden,
     );
     let act = silu_mul(&gate, &up);
-    let ye = gemm(
-        &act,
-        &bank.down,
-        &bank.down_scale,
-        spec.hidden,
-        spec.intermediate,
-    );
+    // **混合臂**（2026-12-12）：t≤8 时 **只把 down 换成零补零的 GEMV**。
+    // 判据：decode 窗 CUPTI（无 prefill 污染）显示 verify 的 down 落在
+    // `moe_expert_gemm_w4a16_v2`（BM=64 tile，5 真行 + 59 补零行，40 发/步 ≈1.0 ms），
+    // 而 GEMV 族同几何是 539 GB/s（38.9 µs/层）。gate|up 保持原路（它们走
+    // Fused 档的 `gu_silu` 融合核，不能被这条替掉 —— 上一版把三路一起放宽
+    // 到 t≤8 就是丢了这个融合核才回归 5%）。
+    let down_narrow = t <= 8 && t > 1;
+    let ye = if down_narrow {
+        crate::layers::moe::expert_gemm::moe_expert_gemv(
+            &act,
+            &off,
+            &bank.down,
+            &bank.down_scale,
+            slots,
+            spec.hidden,
+            spec.intermediate,
+            e,
+        )
+    } else {
+        gemm(
+            &act,
+            &bank.down,
+            &bank.down_scale,
+            spec.hidden,
+            spec.intermediate,
+        )
+    };
 
     // down 的 in 维（intermediate）被 TP 切分 ⇒ 每 rank 只算部分和。
     //
@@ -557,7 +577,10 @@ impl Module for SparseMoe {
         // 图捕获纪律（2026-12-11 定谳）：每层都要重新 fork —— `capture_join`
         // 会把已收口的支流从 `involved` 摘掉；否则第二层 AUX 不依赖新输入。
         // 口径门：`graph_multistream_repeat_gate`（两段同形，o1=19）。
-        let overlap = self.fusion == MoeFusion::Fused && t <= 8;
+        // F8a（GDN conv3）与 verify 的 shared AUX 在 3090 图捕获下会撞
+        // 「q/k inout 缓冲被 slab 提前复用」⇒ verify（t>1）只走 COMPUTE；
+        // decode（t=1）没有 F8a，保留 shared AUX 重叠。
+        let overlap = self.fusion == MoeFusion::Fused && t == 1;
         let mut shared_side: Option<(TensorOps, TensorOps)> = None;
         let x16 = if overlap {
             let aux = x2.route_after(&x16, paged::SID_COMPUTE_AUX);
@@ -1036,8 +1059,11 @@ pub fn route_strided_off(
     if logits.dtype != Dtype::F32 {
         return bad2(format!("route: logits 必须是 F32，得到 {:?}", logits.dtype));
     }
-    // **offsets 折进 route**（2026-12-10）：核顺手写 `off[E+1]`
-    // （off[e]=起始槽、off[E]=slots），与独立 `offsets` 核逐位同值。
+    // **⚠️ off 返回值是 API 陷阱（2026-12-10 两次实证）**：核内 off 的直方图
+    // **只统计本 CTA 的 token**，而发射几何是 grid=(T,1) ⇒ T>1 时 off 只含
+    // 最后一个 token 的计数（实测直接退化成 "!!!!"）。**不要消费第二个返回值**；
+    // 要 off 就继续用 `offsets(&ids, ...)` 那一发。单 CTA 版（grid=(1,1)）会在
+    // T=5 时把 5 个 top-k 串行（≈40 µs），比两发更贵。
 
     // **单缓冲三段**（2026-12-10）：weights ‖ ids ‖ off 同一节点输出块，
     // off 才是**真输出**（不再用 inout 参数 —— 那样分配器跟踪不到，会被踩）。

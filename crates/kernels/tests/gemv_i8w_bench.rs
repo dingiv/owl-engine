@@ -544,8 +544,9 @@ fn gemv_i8w_mt_bench() {
     };
     let rows = owl_shared::env_reader::parse_or("OWL_MT_ROWS", 124160usize);
     let tokens = owl_shared::env_reader::parse_or("OWL_MT_TOKENS", 8usize);
-    println!("\n═══ 多 token 快路(tokens={tokens};旧核 vs 权重只读一遍;rows={rows})");
-    bench_mt(&mut res, rows, 5120, tokens);
+    let cols = owl_shared::env_reader::parse_or("OWL_MT_COLS", 5120usize);
+    println!("\n═══ 多 token 快路(tokens={tokens};旧核 vs 权重只读一遍;rows={rows} cols={cols})");
+    bench_mt(&mut res, rows, cols, tokens);
 }
 
 /// **W8A8 head A/B**:per-token int8 激活量化 + dp4a 多头 GEMV。

@@ -43,6 +43,8 @@ pub enum SemanticKernel {
     GdnConvReplay3,
     /// q/k conv + silu + L2 单发(一 warp 一 token×k-head)
     GdnConvL2,
+    /// **q|k|v 三段 conv 单发**（F8a）：x 走基址+stride，9 发变 1 发
+    GdnConv3,
     /// varlen GQA 递推批核(aux = [nv, kd, vd])
     GdnRecurrence,
     /// 门控归一化 + T 批量(aux = [rows, value_dim, group_size])
@@ -572,6 +574,7 @@ impl SemanticKernel {
             SemanticKernel::GdnConvFwd => "gdn.conv_fwd",
             SemanticKernel::GdnConvReplay3 => "gdn.conv_replay3",
             SemanticKernel::GdnConvL2 => "gdn.conv_l2",
+            SemanticKernel::GdnConv3 => "gdn.conv3",
             SemanticKernel::GdnRecurrence => "gdn.recurrence_varlen_gqa",
             SemanticKernel::GdnNormAct => "gdn.norm_act",
             SemanticKernel::GdnChunkedDelta => "gdn.chunked_delta",

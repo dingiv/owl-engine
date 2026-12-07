@@ -128,6 +128,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "gdn.decode_step_v2" => gdn::decode_step_v2(dt, ax(0), ax(1), ax(2), ax(3)),
         "gdn.conv_replay3" => gdn::conv_replay3(req.scalars),
         "gdn.conv_l2" => gdn::conv_l2(req.scalars),
+        "gdn.conv3" => gdn::conv3(req.scalars),
         "gdn.conv_fwd" => gdn::conv_fwd(
             dt,
             ax(0),
@@ -1372,6 +1373,21 @@ pub mod gdn {
 
     /// conv_l2:q/k 的 causal conv + silu + L2 单发。
     /// scalars = [batch, tokens, nk, kd, silu];grid = (ceil(tokens*nk/8), batch)。
+    /// **q|k|v 三段 conv 单发**（F8a）：`scalars = [batch, tokens, nk, kd, nv, vd]`。
+    /// grid = (ceil(tokens·max(nk,nv)/8), 3, batch)、block 256（一 warp 一 (token,head)）。
+    pub fn conv3(scalars: &[i64]) -> KernelPick {
+        let batch = scalars.first().copied().unwrap_or(1).max(1) as u32;
+        let tokens = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
+        let nk = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
+        let nv = scalars.get(4).copied().unwrap_or(0).max(0) as usize;
+        let rows = tokens.saturating_mul(nk.max(nv)).max(1);
+        KernelPick::of::<crate::ops::gdn::Conv3F16>(Shape {
+            grid: (rows.div_ceil(8) as u32, 3, batch),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn conv_l2(scalars: &[i64]) -> KernelPick {
         let batch = scalars.first().copied().unwrap_or(1).max(1) as u32;
         let tokens = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
@@ -1399,13 +1415,20 @@ pub mod gdn {
         })
     }
 
+    /// 快路每 CTA 覆盖的 v 列数 = `.cu` 的 `WARPS_PER_BLOCK · COLS_PER_WARP`。
+    /// **改 .cu 宏必须同步这里**（单测 `gdn_rec_geometry_matches_route` 钉住映射）。
+    const GDN_REC_FAST_COLS: usize = GDN_REC_WARPS * 4;
+    /// 快路 blockDim.y（= `.cu` 的 `OWL_GDN16_WARPS_PER_BLOCK`）。
+    const GDN_REC_WARPS: usize = 4;
+
     /// recurrence_varlen_gqa:批前向递推(工单 G;**仅 f16 变体**)。
     ///
     /// **2026-10-19 布局重写(P1.4)**:核内两条路 ——
     /// · **快路**(`recurrence_varlen_gqa_fast`):一个 warp 管 2 个相邻 v 列、
-    ///   无 shared/无 barrier、g/beta 每 head 只取一次 ⇒ 实测 1.61×
-    ///   (`tools/gdn-rec-probe.cu`,逐位相同);grid.x = `ceil(vd/16)`;
-    /// · **原形**:kd≠128 或 vd 为奇(快路的索引前提)⇒ 逐字旧实现;
+    ///   g/beta 每 head 只取一次 ⇒ 实测 1.61×(`tools/gdn-rec-probe.cu`,逐位相同);
+    ///   grid.x = `ceil(vd/(8·C))`;2026-12-10 夜起状态存取经 smem **CTA 级合并**
+    ///   （每块 2 个 barrier；列块必须整块覆盖）;
+    /// · **原形**:kd≠128 或 vd 不是 8·C 的整数倍 ⇒ 逐字旧实现;
     ///   grid.x = `ceil(vd/8)`,shared 契约 = `(4·kd + 4)·4B`。
     ///
     /// ⚠️ 两处的步长不同(16 vs 8)⇒ **判据必须与核内 `gdn_rec_fast_shape` 同源**;
@@ -1415,8 +1438,12 @@ pub mod gdn {
     /// 不一致不是"性能差一点",而是**覆盖错位**(legacy 的列步长 = 8,快路 = 16)
     /// ⇒ 由单测 `gdn_rec_geometry_matches_route` 钉住。
     pub fn recurrence_varlen_gqa_fast(kd: usize, vd: usize) -> bool {
-        // **必须与核内 `gdn_rec_fast_shape` 逐字同源**：kd == 128 且 vd 偶。
-        kd == 128 && vd.is_multiple_of(2)
+        // **必须与核内 `gdn_rec_fast_shape` 逐字同源**：kd == 128 且 vd 是
+        // 每 CTA 列块（`GDN_REC_FAST_COLS`）的整数倍。
+        // 2026-12-10 夜：`vd % 2 == 0` 收紧成 `vd % (8·C) == 0` —— 快路的状态
+        // 存取已是 **CTA 级合并**（smem 换手 + `__syncthreads`），列块必须整块
+        // 覆盖；不整除回落 legacy（无 barrier，近似列块安全）。
+        kd == 128 && vd.is_multiple_of(GDN_REC_FAST_COLS)
     }
 
     pub fn recurrence_varlen_gqa(
@@ -1435,11 +1462,12 @@ pub mod gdn {
             // grid.y = batch × nv(核内 seq_head = blockIdx.y,按 seq_idx = seq_head/nv
             // 取 slots[seq_idx];单序列时与旧形逐位一致)
             grid: (
-                vd.div_ceil(if fast { 16 } else { 8 }) as u32,
+                vd.div_ceil(if fast { GDN_REC_FAST_COLS } else { 8 }) as u32,
                 (nv * batch.max(1)) as u32,
                 1,
             ),
-            block: (32, 8, 1),
+            // 快路 block.y = FAST_WARPS；legacy 一 warp 一列 ⇒ 保持 8
+            block: (32, if fast { GDN_REC_WARPS } else { 8 } as u32, 1),
             smem: ((4 * kd + 4) * 4) as u32,
         })
     }
@@ -4413,13 +4441,44 @@ pub mod elems {
     /// 4 ⇒ 每 CTA 16 行，CTA 数 /4、xe 行重复搬 /4（T=1 decode 小批量）。
     pub const GEMV_W4A16_ROWS_Y: usize = 4;
 
-    /// 每 warp 串行处理的行数；窄 down（cols=512）用 4 把 CTA 数从
-    /// 2048 压回 512（与 gate 同级），x staged 只搬一次。
-    pub const GEMV_W4A16_RPW_WIDE: usize = 2;
-    pub const GEMV_W4A16_RPW_NARROW: usize = 2;
-    pub fn gemv_w4a16_rpw(cols: usize) -> usize {
-        if cols <= 512 { GEMV_W4A16_RPW_NARROW } else { GEMV_W4A16_RPW_WIDE }
+    /// 每 warp 串行处理的行数（**qsplit=1 档**：每行一个 warp，rpw 行共享
+    /// 一次 x staging 与一次权重流水）。
+    ///
+    /// **2026-12-11 tqLLM R×T 复盘后的重扫**（台子
+    /// `crates/kernels/tests/moe_gemv_rxt_probe.rs`，变体**逐字节相同**）：
+    /// 每 CTA 行数 R = 4·blockDim.y·rpw，R 越大 x staging 越摊薄、权重流水越深；
+    /// 但 R 过大则波数掉到 <1（n=8 档）反而掉速。
+    ///   gate|up（cols=2048，权重 41.9 MB/发 n=40）：R=32 68.28 µs →
+    ///   **R=64 63.86**（−6.5%）；n=8：20.49 → 19.87。
+    ///   down（cols=512，21.0 MB/发 n=40）：R=32 53.33 → **R=128 38.77**
+    ///   （**−27%**）；n=8：13.49 → 11.45（−15%）。
+    pub const GEMV_W4A16_RPW_WIDE: usize = 4; // R = 4·4·4 = 64
+    pub const GEMV_W4A16_RPW_NARROW: usize = 8; // R = 4·4·8 = 128
+    /// `rows` = out 维（决定 grid.x）。两条保守守卫（台子只量了 Qwen4 两档）：
+    /// · **n<8**（非 Qwen4 拓扑）⇒ 回落旧值 2；
+    /// · **grid.x = ceil(rows/R) < 8** ⇒ rpw 逐半回退（R 越大 CTA 越稀，
+    ///   小 rows 的模型如 MoE rows=256 用 R=64 会只剩 4 个 x 块）。
+    pub fn gemv_w4a16_rpw(cols: usize, n: usize, rows: usize) -> usize {
+        if n < 8 {
+            return 2;
+        }
+        let tuned = if cols <= 512 {
+            GEMV_W4A16_RPW_NARROW
+        } else {
+            GEMV_W4A16_RPW_WIDE
+        };
+        let mut rpw = tuned;
+        while rpw > 2 && rows / (4 * GEMV_W4A16_ROWS_Y * rpw) < 8 {
+            rpw /= 2;
+        }
+        rpw
     }
+
+    /// qsplit=4 档（f16scale GEMV）的 rpw：核内跨 warp reduce 用
+    /// `red[OWL_W4G_WARPS*8]`（32 槽），索引 = rows_per_cta·qsplit = 4·Y·rpw
+    /// ⇒ **rows_per_cta·qsplit ≤ 32** 是硬上界（rpw=2、Y=4 时正好 32，压线）。
+    /// 与 qsplit=1 档的 rpw 分开，别混用（混用 = 共享内存越界读）。
+    pub const GEMV_W4A16_RPW_QSPLIT4: usize = 2;
 
     /// AWQ GEMV 的 qsplit（每 warp 至少铺满 32×32 nibble = 1024 列）。
     pub fn gemv_w4a16_qsplit(cols: usize) -> usize {
@@ -4444,7 +4503,7 @@ pub mod elems {
         );
         assert!(rows > 0 && n >= 1 && experts >= 1);
         let qsplit = gemv_w4a16_qsplit(cols);
-        let rpw = gemv_w4a16_rpw(cols);
+        let rpw = gemv_w4a16_rpw(cols, n, rows);
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16F16>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
@@ -4490,7 +4549,8 @@ pub mod elems {
             "W4A16 f16scale GEMV: cols % 64 与 groups=cols/32 必须成立（得 {cols}/{groups}）"
         );
         let qsplit = 4usize;
-        let rpw = gemv_w4a16_rpw(cols);
+        // qsplit=4 ⇒ rpw 必须走 qsplit4 档（red[32] 容量约束，见常量注释）
+        let rpw = GEMV_W4A16_RPW_QSPLIT4;
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16F16Scale>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
@@ -4508,7 +4568,7 @@ pub mod elems {
         experts: usize,
     ) -> KernelPick {
         let qsplit = 1usize;
-        let rpw = gemv_w4a16_rpw(cols);
+        let rpw = gemv_w4a16_rpw(cols, n, rows);
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16GsrcF16>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
@@ -5226,7 +5286,7 @@ mod tests {
         let p = gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1);
         assert_eq!(p.name, "owl_gdn_recurrence_varlen_gqa_f16");
         assert_eq!(p.shape.grid, (8, 16, 1), "快路:ceil(128/16)");
-        assert_eq!(p.shape.block, (32, 8, 1));
+        assert_eq!(p.shape.block, (32, 4, 1));
         assert_eq!(p.shape.smem, (4 * 128 + 4) * 4);
     }
 
@@ -5240,6 +5300,8 @@ mod tests {
             (128usize, 128usize, true, 8u32), // 27B TP2 每 rank nv=24 · 4 行/线
             (128, 64, true, 4),               // 假设的窄 v 维(vd 偶数)
             (128, 1, false, 1),               // vd 奇 ⇒ 回落 legacy
+            (128, 8, false, 1),               // 2026-12-10:非 8·C 整块 ⇒ legacy
+            (128, 48, true, 3),               // 8·C 整块(48 = 16·3)
             (64, 128, false, 16),             // kd≠128 ⇒ 回落 legacy
             (128, 256, true, 16),
         ];
