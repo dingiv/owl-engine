@@ -128,6 +128,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "gdn.decode_step_v2" => gdn::decode_step_v2(dt, ax(0), ax(1), ax(2), ax(3)),
         "gdn.conv_replay3" => gdn::conv_replay3(req.scalars),
         "gdn.conv_l2" => gdn::conv_l2(req.scalars),
+        "gdn.conv3" => gdn::conv3(req.scalars),
         "gdn.conv_fwd" => gdn::conv_fwd(
             dt,
             ax(0),
@@ -1356,6 +1357,21 @@ pub mod gdn {
 
     /// conv_l2:q/k 的 causal conv + silu + L2 单发。
     /// scalars = [batch, tokens, nk, kd, silu];grid = (ceil(tokens*nk/8), batch)。
+    /// **q|k|v 三段 conv 单发**（F8a）：`scalars = [batch, tokens, nk, kd, nv, vd]`。
+    /// grid = (ceil(tokens·max(nk,nv)/8), 3, batch)、block 256（一 warp 一 (token,head)）。
+    pub fn conv3(scalars: &[i64]) -> KernelPick {
+        let batch = scalars.first().copied().unwrap_or(1).max(1) as u32;
+        let tokens = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
+        let nk = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
+        let nv = scalars.get(4).copied().unwrap_or(0).max(0) as usize;
+        let rows = tokens.saturating_mul(nk.max(nv)).max(1);
+        KernelPick::of::<crate::ops::gdn::Conv3F16>(Shape {
+            grid: (rows.div_ceil(8) as u32, 3, batch),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn conv_l2(scalars: &[i64]) -> KernelPick {
         let batch = scalars.first().copied().unwrap_or(1).max(1) as u32;
         let tokens = scalars.get(1).copied().unwrap_or(0).max(0) as usize;

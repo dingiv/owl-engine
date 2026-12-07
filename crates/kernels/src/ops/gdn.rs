@@ -287,6 +287,53 @@ pub static CONV_FWD_F16: KernelMeta = meta_of::<ConvFwdF16>();
 pub static CONV_UPD_DUAL_F16: KernelMeta = meta_of::<ConvUpdDualF16>();
 pub static CONV_REPLAY3_F16: KernelMeta = meta_of::<ConvReplay3F16>();
 pub static CONV_L2_F16: KernelMeta = meta_of::<ConvL2F16>();
+
+/// `owl_gdn_conv3_f16` —— **q|k|v 三段 conv 单发**（F8a，2026-12-10）。
+/// x 走「基址 + 行跨距 + 段偏移」（qkv 的列偏移 0/kd/2kd）、权重走 `conv1d` 的
+/// 行段偏移 ⇒ 每 GDN 层 9 发（6 narrow + 3 conv）变 1 发。
+/// 逐位同 `owl_gdn_conv_l2_f16`（q/k，含 L2）与 `owl_gdn_conv_fwd_f16`（v，silu）。
+/// 前提：`kd == vd`、`act_silu == false`（Qwen4 sigmoid 档）。
+pub struct Conv3F16;
+
+#[kernel_tags("dom.gdn", "role.elem", "phase.decode")]
+impl KernelSpec for Conv3F16 {
+    const ENTRY: &'static str = "owl_gdn_conv3_f16";
+    const SRC: &'static str = "cu/gdn/gdn_conv_l2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        // 与 `ConvL2F16` 同律：state/state_out 都是 **t_inout rank0**（out==in 时
+        // 传同一块 ⇒ 绑定器去重，声明面必须照抄旧核），slots/cu 也 rank0。
+        Param::t_inout("st_q", Dtype::F32, 0),
+        Param::t_inout("stq_out", Dtype::F32, 0),
+        Param::t_inout("st_k", Dtype::F32, 0),
+        Param::t_inout("stk_out", Dtype::F32, 0),
+        Param::t_inout("st_v", Dtype::F32, 0),
+        Param::t_inout("stv_out", Dtype::F32, 0),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cu", Dtype::F32, 0),
+        Param::i32("batch"),
+        Param::i32("tokens"),
+        Param::i32("nk"),
+        Param::i32("kd"),
+        Param::i32("nv"),
+        Param::i32("vd"),
+        Param::i32("stride"),
+        Param::f32("eps"),
+        // **三段各写独立缓冲**：q/k 由调用方给块（inout），v 是节点输出。
+        // 切片视图不行 —— verify 的 tap 把 q_n/k_n/v_c 当 step 输出，
+        // 视图的 block 是整块 ⇒ 撞「归约 ≠ 声明」门。
+        Param::t_inout("out_q", Dtype::F16, 3),
+        Param::t_inout("out_k", Dtype::F16, 3),
+        Param::t_out("out_v", Dtype::F16, 3),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static CONV3_F16: KernelMeta = meta_of::<Conv3F16>();
 pub static RECURRENCE_VARLEN_GQA_F16: KernelMeta = meta_of::<RecurrenceVarlenGqaF16>();
 pub static DECODE_STEP_V2_F16: KernelMeta = meta_of::<DecodeStepV2F16>();
 

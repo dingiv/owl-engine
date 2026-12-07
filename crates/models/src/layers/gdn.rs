@@ -414,6 +414,63 @@ pub(crate) fn conv_replay3(
         .with_shape(Dtype::F16, vec![tokens, dq])
 }
 
+/// **q|k|v 三段 conv 单发**（F8a，2026-12-10）：`x` 是 qkv 的**基址**
+/// （`stride` = 行宽），q/k/v 段由核内列偏移 0/kd/2kd 取；权重同理走
+/// `conv1d` 的行段偏移 ⇒ 每层省 6 个 narrow + 2 发 conv。
+/// 返回 `(q_n, k_n, v_c)`：q_n/k_n 是 `qk_out` 的两段切片，v_c 是核的节点输出。
+/// 前提：`kd == vd`、`act_silu == false`（Qwen4 sigmoid 档）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv3(
+    x: &TensorOps,
+    w: &TensorOps,
+    conv: &GdnBuffers,
+    conv_out: Option<&GdnBuffers>,
+    slots: &TensorOps,
+    cu: &TensorOps,
+    tokens: usize,
+    nk: usize,
+    kd: usize,
+    nv: usize,
+    vd: usize,
+    stride: usize,
+    eps: f32,
+) -> (TensorOps, TensorOps, TensorOps) {
+    let batch = cu
+        .shape()
+        .last()
+        .map(|n| n.saturating_sub(1).max(1))
+        .unwrap_or(1);
+    let v = TensorOps::uninit(Dtype::F16, vec![tokens, nv, vd]);
+    // 三段各写**独立缓冲**（tap 把 q_n/k_n/v_c 当 step 输出；切片视图的 block
+    // 是整块 ⇒ 会撞「归约 ≠ 声明」门）：q/k 走 inout，v 是节点输出。
+    let q_buf = TensorOps::uninit(Dtype::F16, vec![tokens, nk, kd]);
+    let k_buf = TensorOps::uninit(Dtype::F16, vec![tokens, nk, kd]);
+    let v = TensorOps::call(SemanticKernel::GdnConv3)
+        .arg(x)
+        .arg(w)
+        .arg(&conv.conv_q)
+        .arg(conv_out.map(|g| &g.conv_q).unwrap_or(&conv.conv_q))
+        .arg(&conv.conv_k)
+        .arg(conv_out.map(|g| &g.conv_k).unwrap_or(&conv.conv_k))
+        .arg(&conv.conv_v)
+        .arg(conv_out.map(|g| &g.conv_v).unwrap_or(&conv.conv_v))
+        .arg(slots)
+        .arg(cu)
+        .arg_i32(batch as i32)
+        .arg_i32(tokens as i32)
+        .arg_i32(nk as i32)
+        .arg_i32(kd as i32)
+        .arg_i32(nv as i32)
+        .arg_i32(vd as i32)
+        .arg_i32(stride as i32)
+        .arg_f32(eps)
+        .arg(&q_buf)
+        .arg(&k_buf)
+        .aux(&[batch, tokens, nk, kd, nv, vd])
+        .with_shape(Dtype::F16, vec![tokens, nv, vd]);
+    (q_buf, k_buf, v)
+}
+
 /// q/k 的 causal conv + silu + L2 单发(输出 [tokens,nk,kd])。
 /// 归约序与 `l2norm` 同;conv state 副作用与 `conv_fwd` 同。
 #[allow(clippy::too_many_arguments)]
@@ -1039,7 +1096,35 @@ impl GatedDeltaNet {
         // Qwen4 sigmoid 档(T≤16):q/k 的 conv+silu+L2 各一发(旧链 conv+l2norm
         // 两发)。归约序与 l2norm 同,q_n/k_n 位型不变;tap/fold 记录不变。
         let conv_l2_qk = !self.act_silu && self.hk_dim == 128 && tokens <= 16;
-        let (q_n, k_n) = if conv_l2_qk {
+        // **F8a（2026-12-10）**：q|k|v 三段 conv 单发 —— 直接吃 `pr.qkv` 基址 + 行跨距，
+        // 权重走 `conv1d` 的行段偏移 ⇒ 每层省 2 发 conv（权重 narrow 仍在旧臂里）。
+        // 门 = `gdn_conv3_gate`（q/k/v + 三份 conv state 全 0 差异）。
+        // 三段各写**独立缓冲**：verify 的 tap 把 q_n/k_n/v_c 当 step 输出，
+        // 切片视图的 block 是整块 ⇒ 会撞「归约 ≠ 声明」门。
+        // 只在「出态分离」档（verify：`ctx.gdn_out` 在场）启用 —— 解码档
+        // state 进出是同一块（绑定器会去重，槽数对不上）。
+        let conv3_all = if conv_l2_qk && self.hk_dim == self.hv_dim && ctx.gdn_out.is_some() {
+            Some(conv3(
+                &pr.qkv,
+                &self.conv_w.decl(),
+                gdn,
+                ctx.gdn_out,
+                gdn_slot,
+                cu,
+                tokens,
+                self.nk,
+                self.hk_dim,
+                self.nv,
+                self.hv_dim,
+                pr.qkv_w,
+                1e-6,
+            ))
+        } else {
+            None
+        };
+        let (q_n, k_n) = if let Some((q3, k3, _)) = &conv3_all {
+            (q3.clone(), k3.clone())
+        } else if conv_l2_qk {
             (
                 conv_l2(
                     &q,
@@ -1104,17 +1189,20 @@ impl GatedDeltaNet {
                 ),
             )
         };
-        let v_c = conv_fwd(
-            &v,
-            &w_v,
-            &gdn.conv_v,
-            ctx.gdn_out.map(|g| &g.conv_v),
-            gdn_slot,
-            cu,
-            tokens,
-            value_dim,
-            true,
-        );
+        let v_c = match conv3_all {
+            Some((_, _, v3)) => v3,
+            None => conv_fwd(
+                &v,
+                &w_v,
+                &gdn.conv_v,
+                ctx.gdn_out.map(|g| &g.conv_v),
+                gdn_slot,
+                cu,
+                tokens,
+                value_dim,
+                true,
+            ),
+        };
 
         // 门控(g + beta)
         let g = gating_g(
