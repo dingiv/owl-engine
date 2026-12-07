@@ -578,6 +578,11 @@ impl Gguf {
             .resident_ratio_range((self.data_offset + t.offset) as usize, t.nbytes as usize)
     }
 
+    /// **同步预读一段文件区间**（绝对偏移；多线程预取时由调用方切段）。
+    pub fn readahead_range(&self, off: usize, len: usize) {
+        let _ = self.map.readahead(off, len);
+    }
+
     /// **同步预读**（`pread` 填页缓存；~2.1 GB/s/流，可多线程并行）。
     pub fn readahead(&self, ix: usize) -> std::io::Result<()> {
         let t = &self.tensors[ix];

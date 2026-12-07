@@ -1337,6 +1337,32 @@ mod gguf_gpu {
                 let v = crate::testkit::harvest_f16(&mut gpu, &yi).await;
                 want[i * rows..(i + 1) * rows].copy_from_slice(&v);
             }
+            // **per-entry 臂**（decode 档）：route = 0..n（slot == entry），
+            // 与逐专家稠密 GEMM 也必须**逐位相等**（同一核体同一 dot 序）。
+            {
+                use crate::layers::moe::expert_gemm::expert_gguf_gemm_entry;
+                let route_bytes: Vec<u8> = (0..n as u32)
+                    .flat_map(|i| (i as f32).to_le_bytes())
+                    .collect();
+                let route = TensorOps::from_host(Dtype::F32, vec![n], &route_bytes);
+                let y = expert_gguf_gemm_entry(
+                    &bank_t, ef.ty, &route, None, &xq, n, rows, k, k, 0, rows,
+                );
+                let got_e = crate::testkit::harvest_f16(&mut gpu, &y).await;
+                let mut md = 0f32;
+                for (i, (g, w)) in got_e[..n * rows].iter().zip(&want).enumerate() {
+                    let d = (g - w).abs();
+                    if d > md {
+                        md = d;
+                    }
+                    let _ = i;
+                }
+                eprintln!("[gguf-expert] layer0.{proj} per-entry vs dense max|Δ| = {md:.3e}");
+                assert!(
+                    md == 0.0,
+                    "layer0.{proj}: per-entry 档与逐专家稠密 GEMM 不逐位相等（{md:.3e}）"
+                );
+            }
             // **gsrc 臂**（A 行 gather）：xq 按 token 行量化，entry 取 src_row[e] 的行
             {
                 let toks = n; // 3 行 token 池，4 条 entry 复用之（含非恒等序）

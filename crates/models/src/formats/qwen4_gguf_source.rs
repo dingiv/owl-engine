@@ -157,6 +157,37 @@ impl Qwen4GgufSource {
         (n, bytes)
     }
 
+    /// **并行预读 PLE 大表**（`pread` 填页缓存；4 流聚合 ~2 GB/s）。
+    ///
+    /// 为什么要：GGUF 档 PLE 是 **mmap 按行 gather**，每行一次缺页实测 ~100 µs
+    /// （512-token prefill 要 8192 行 ⇒ +0.8 s；实测 prefill 482 vs PLE-off 1885 t/s）。
+    /// 开机预热整表（11.5 GiB，~5 s，与 bank DMA 重叠）后，缺页退化为页缓存命中。
+    ///
+    /// 返回 (字节数, 是否被跳过[已热])。
+    pub fn prefetch_ple_parallel(&self, threads: usize) -> (usize, bool) {
+        let name = "per_layer_token_embd.weight";
+        let Some((shard, off, bytes)) = self.set.tensor_span3(name) else {
+            return (0, true);
+        };
+        if self.set.resident_ratio(name) > 0.98 {
+            return (0, true);
+        }
+        let set = &self.set;
+        let threads = threads.max(1);
+        let chunk = bytes.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for i in 0..threads {
+                let a = off + i * chunk;
+                let b = (off + (i + 1) * chunk).min(off + bytes);
+                if a >= b {
+                    continue;
+                }
+                sc.spawn(move || set.readahead_at(shard, a, b - a));
+            }
+        });
+        (bytes, false)
+    }
+
     /// 专家源页 resident 占比（诊断：1.0 = 已热）
     pub fn experts_resident_ratio(&self) -> f32 {
         let mut sum = 0f32;

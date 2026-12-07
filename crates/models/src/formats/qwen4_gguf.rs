@@ -175,6 +175,25 @@ impl GgufSet {
         }
     }
 
+    /// 按名的**文件区间**（片号、文件偏移、字节数）：预取按片并行时用。
+    pub fn tensor_span3(&self, name: &str) -> Option<(usize, usize, usize)> {
+        let (no, ix) = self.by_name.get(name)?;
+        let g = &self.shards[*no as usize];
+        let t = &g.tensors[*ix];
+        Some((
+            *no as usize,
+            (g.data_offset + t.offset) as usize,
+            t.nbytes as usize,
+        ))
+    }
+
+    /// 按 (片, 区间) 同步预读（多线程并行时由调用方分片）。
+    pub fn readahead_at(&self, shard: usize, off: usize, len: usize) {
+        if let Some(g) = self.shards.get(shard) {
+            let _ = g.readahead_range(off, len);
+        }
+    }
+
     /// 按名**同步预读**（`pread` 填页缓存；~0.55 GB/s/流冷盘，可多线程并行）。
     /// 名字不存在 ⇒ 静默跳过（预取是提示）。
     pub fn readahead(&self, name: &str) {

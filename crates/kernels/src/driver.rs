@@ -197,6 +197,14 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // 两个 op_id 各一档:输出恒 U8 ⇒ `dt` 载不了输入档(与 QuantInt8Row* 同律)
         "gguf.quant_act_f16" => gguf::quant_act(DType::F16, ax(0), ax(1)),
         "gguf.quant_act_bf16" => gguf::quant_act(DType::BF16, ax(0), ax(1)),
+        // **专家 GEMM（per-entry 档，decode）**:aux = [ty, entries, rows]
+        "gguf.expert_gemm_entry" => gguf::expert_gemm_entry(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!("driver::resolve(\"gguf.expert_gemm_entry\"): 未知 ggml 型码 {}", ax(0))
+            }),
+            ax(1),
+            ax(2),
+        ),
         // **专家 GEMM**（2026-12-13；槽间接 MMVQ）:aux = [ty, entries, rows]
         "gguf.expert_gemm" => gguf::expert_gemm(
             crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
@@ -928,6 +936,27 @@ pub mod gguf {
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmQ4K>(shape),
             other => panic!(
                 "owl_gguf_expert_gemm: {} 未移植（已移植 = IQ4_XS/Q4_K；加型 = wrapper + spec + 本行）",
+                other.name()
+            ),
+        }
+    }
+
+    /// **per-entry 专家 GEMM**（decode 档）：`grid = (ceil(rows/n_warps), entries)`，
+    /// 每条 entry 读自己的槽号 —— 比 grouped 档（grid.y = 槽数 256）省掉两百多列空 CTA。
+    pub fn expert_gemm_entry(ty: GgmlTy, entries: usize, rows: usize) -> KernelPick {
+        let (grid, block) = fam::gemm_geom(entries, rows);
+        let shape = Shape {
+            grid,
+            block,
+            smem: 0,
+        };
+        match ty {
+            GgmlTy::Iq4Xs => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryIq4Xs>(shape)
+            }
+            GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ4K>(shape),
+            other => panic!(
+                "owl_gguf_expert_gemm_entry: {} 未移植（已移植 = IQ4_XS/Q4_K）",
                 other.name()
             ),
         }

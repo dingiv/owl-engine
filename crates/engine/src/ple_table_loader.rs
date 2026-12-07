@@ -178,6 +178,12 @@ impl PleTableLoader {
                     "PLE(gguf): 表 {rows} 行 < 布局需要 {need} 行"
                 )));
             }
+            // 设备暂存：单步最大行数 = 预填块 × PLE 头数（Qwen4：chunk 1024 × 16）。
+            // 开机期分配（turn 之外）；给 4× 余量覆盖 verify/投机行。
+            let heads = load.cfg.ngram_heads().max(1);
+            // 单步最大行数 = chunk × heads；chunk 取 4096（配置上限）⇒ 给足余量。
+            let cap_rows = (4096usize * heads).max(1024);
+            table.alloc_staging(face, cap_rows).await?;
             let report = PleTableLoadReport {
                 rows,
                 dim,

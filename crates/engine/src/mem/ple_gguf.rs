@@ -17,6 +17,15 @@ use std::path::Path;
 use owl_iface::contract::ModelError;
 use owl_models::formats::qwen4_gguf_source::Qwen4GgufSource;
 
+/// **每步复用的设备暂存**（2026-12-13：早先每步 `htod` 都新分配
+/// `ple.blocks`/`ple.ids.sub` ⇒ 一轮 32 token 泄漏 65 块，N4 未归还清单报警）。
+#[derive(Clone)]
+pub(crate) struct PleStaging {
+    pub(crate) blocks: owl_iface::contract::Bytes,
+    pub(crate) ids: owl_iface::contract::Bytes,
+    pub(crate) cap_rows: usize,
+}
+
 /// GGUF 版 PLE 表句柄（自有 mmap；`Drop` = munmap）。
 pub(crate) struct GgufPleTable {
     src: Qwen4GgufSource,
@@ -24,6 +33,8 @@ pub(crate) struct GgufPleTable {
     dim: usize,
     row_bytes: usize,
     ty: owl_models::formats::gguf::GgmlTy,
+    /// 设备暂存（**只增不减**；行数变大时重分配一次）。
+    staging: std::sync::Mutex<Option<PleStaging>>,
 }
 
 impl GgufPleTable {
@@ -36,12 +47,31 @@ impl GgufPleTable {
                 "PLE(gguf): 表宽 {got_dim} ≠ cfg.head_dim {dim}"
             )));
         }
+        // **开机预热整表**（2026-12-13 性能第一步）：PLE 是 mmap 按行 gather，
+        // 每行一次缺页实测 ~100 µs ⇒ 512-token prefill 8192 行 ≈ +0.8 s
+        // （实测 prefill 482 vs PLE-off 1885 t/s）。这里把整表 pread 进页缓存，
+        // 与随后的专家 bank DMA 重叠（那时磁盘空闲）。
+        {
+            let t = std::time::Instant::now();
+            let (bytes, skipped) = src.prefetch_ple_parallel(4);
+            if skipped {
+                eprintln!("[gguf-ple] 表已在页缓存（跳过预热）");
+            } else {
+                eprintln!(
+                    "[gguf-ple] 预热 {:.2} GiB / {:.2}s（{:.2} GB/s，页缓存）",
+                    bytes as f64 / (1u64 << 30) as f64,
+                    t.elapsed().as_secs_f64(),
+                    bytes as f64 / 1e9 / t.elapsed().as_secs_f64().max(1e-9)
+                );
+            }
+        }
         Ok(Self {
             src,
             rows,
             dim: got_dim,
             row_bytes,
             ty,
+            staging: std::sync::Mutex::new(None),
         })
     }
 
@@ -59,6 +89,52 @@ impl GgufPleTable {
     }
     pub(crate) fn bytes(&self) -> usize {
         self.rows as usize * self.row_bytes
+    }
+
+    /// 取（必要时扩容）设备暂存：`blocks[cap, row_bytes]` U8 + `ids[cap]` F32（0..cap）。
+    /// **开机期分配设备暂存**（必须在 turn 之外：`face.alloc*` 的块挂在
+    /// 当前 turn 名下、turn 结束即回收 —— 在 decode 里分配会得到"下一 turn
+    /// 已被释放"的句柄，表现为整轮空输出 + N4 未归还清单报警）。
+    ///
+    /// `cap_rows` = 单步最大行数（`chunk × heads`）；超了**响亮拒**
+    /// （不静默扩容：turn 内扩容同样会挂到 turn 账上）。
+    pub(crate) async fn alloc_staging<D: owl_iface::contract::DeviceClient>(
+        &self,
+        face: &mut D,
+        cap_rows: usize,
+    ) -> Result<(), ModelError> {
+        use owl_iface::contract::Dtype;
+        let cap = cap_rows.next_power_of_two().max(64);
+        let blocks = face
+            .alloc_uninit(Dtype::U8, cap * self.row_bytes, "ple.blocks")
+            .await?;
+        let ids = face.alloc_uninit(Dtype::F32, cap, "ple.ids.sub").await?;
+        let ident: Vec<u8> = (0..cap as u32)
+            .flat_map(|v| (v as f32).to_le_bytes())
+            .collect();
+        face.htod_borrowed(&ids, 0, &ident).await?;
+        let mut g = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(PleStaging {
+            blocks,
+            ids,
+            cap_rows: cap,
+        });
+        Ok(())
+    }
+
+    /// 取已分配的暂存（行数超容量 ⇒ 响亮拒，见 [`Self::alloc_staging`]）。
+    pub(crate) fn staging_for(&self, rows: usize) -> Result<PleStaging, ModelError> {
+        let g = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(s) if s.cap_rows >= rows => Ok(s.clone()),
+            Some(s) => Err(ModelError::Msg(format!(
+                "PLE(gguf): 本步 {rows} 行 > 暂存容量 {} 行（chunk×heads 超出开机预算）",
+                s.cap_rows
+            ))),
+            None => Err(ModelError::Msg(
+                "PLE(gguf): 设备暂存未分配（boot 期 alloc_staging 缺失）".into(),
+            )),
+        }
     }
 
     /// **按行号 gather 原始块字节**（`ids.len() × row_bytes`，零解码）。

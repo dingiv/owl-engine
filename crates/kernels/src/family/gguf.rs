@@ -259,6 +259,10 @@ pub const EXPERT_GEMM_SRC: &str = "cu/gguf/gguf_expert.cu";
 pub const EXPERT_GEMM_IQ4XS: &str = "owl_gguf_expert_gemm_iq4xs";
 /// 专家 GEMM 入口（Q4_K；Qwen4 routed down）
 pub const EXPERT_GEMM_Q4K: &str = "owl_gguf_expert_gemm_q4k";
+/// **per-entry 专家 GEMM 入口**（decode 档：grid.y = entries）
+pub const EXPERT_GEMM_ENTRY_IQ4XS: &str = "owl_gguf_expert_gemm_entry_iq4xs";
+/// 同上（Q4_K）
+pub const EXPERT_GEMM_ENTRY_Q4K: &str = "owl_gguf_expert_gemm_entry_q4k";
 
 /// GEMM 入口(q8_0)
 pub const GEMM_Q8_0: &str = "owl_gguf_gemm_q8_0";

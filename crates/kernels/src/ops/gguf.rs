@@ -115,6 +115,46 @@ gguf_gemm_spec!(GgufGemmIq1S, crate::family::gguf::GEMM_Iq1S);
 pub struct GgufExpertGemmIq4Xs;
 /// `owl_gguf_expert_gemm_q4k` —— 专家 GEMM（Q4_K）
 pub struct GgufExpertGemmQ4K;
+/// **per-entry 档**（decode）：`owl_gguf_expert_gemm_entry_iq4xs`
+pub struct GgufExpertGemmEntryIq4Xs;
+/// **per-entry 档**（decode）：`owl_gguf_expert_gemm_entry_q4k`
+pub struct GgufExpertGemmEntryQ4K;
+
+const EXPERT_GEMM_ENTRY_PARAMS: &[Param] = &[
+    Param::t_in("weights", Dtype::U8, 2),
+    Param::t_in("xq", Dtype::U8, 2),
+    // entry → 专家/槽号（F32 承载；全驻留档 slot == expert）
+    Param::t_in("route", Dtype::F32, 1),
+    Param::t_in("src_row", Dtype::F32, 1),
+    Param::t_out("out", Dtype::F16, 2),
+    Param::i32("entries"),
+    Param::i32("rows"),
+    Param::i32("k"),
+    Param::i32("k_padded"),
+    Param::i32("out_off"),
+    Param::i32("out_ld"),
+    Param::i32("gsrc"),
+];
+
+macro_rules! gguf_expert_gemm_entry_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::EXPERT_GEMM_SRC;
+            const PARAMS: &'static [Param] = EXPERT_GEMM_ENTRY_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntryIq4Xs,
+    crate::family::gguf::EXPERT_GEMM_ENTRY_IQ4XS
+);
+gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ4K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q4K);
 
 const EXPERT_GEMM_PARAMS: &[Param] = &[
     // 槽 bank：二维字节块（逐槽整块；槽内行宽由型定）
@@ -687,6 +727,8 @@ pub static GEMM_IQ1S: KernelMeta = meta_of::<GgufGemmIq1S>();
 // **专家 GEMM**（槽间接 MMVQ；2026-12-13）：Qwen4 routed expert
 pub static EXPERT_GEMM_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmIq4Xs>();
 pub static EXPERT_GEMM_Q4K: KernelMeta = meta_of::<GgufExpertGemmQ4K>();
+pub static EXPERT_GEMM_ENTRY_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmEntryIq4Xs>();
+pub static EXPERT_GEMM_ENTRY_Q4K: KernelMeta = meta_of::<GgufExpertGemmEntryQ4K>();
 
 pub static QUANT_ACT_F16: KernelMeta = meta_of::<GgufQuantActF16>();
 pub static QUANT_ACT_BF16: KernelMeta = meta_of::<GgufQuantActBf16>();

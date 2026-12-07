@@ -99,6 +99,66 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_body(
 // Qwen4 UD-IQ4_XS 实测:routed expert 的 gate/up = IQ4_XS、down = Q4_K
 // (40 层同型,见 `qwen4_gguf::tests` 的 [expert-ty] 断言)。
 
+// ---------------------------------------------------------------------------
+// **per-entry 档**（2026-12-13，decode 提速）：grid.y = **entries**（T×top_k），
+// 每条 entry 读自己的槽号（route[entry]）—— 全驻留档 slot == expert id。
+//
+// 为什么：grouped 档的 grid.y = **槽数**（Qwen4 = 256），而 decode 一步只有
+// `top_k`=8 条 entry ⇒ 256×ceil(rows/8) 个 CTA 里只有 8 列有活，其余立即
+// return —— 实测每发 70 µs（q4k，2048 行 × 8 专家 ≈ 18.9 MB，带宽地板 ~24 µs）。
+// ---------------------------------------------------------------------------
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_expert_gemm_entry_body(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route,          // [entries] 专家号（全驻留 ⇒ 槽号）
+    const float * __restrict__ src_row,        // [entries]（gsrc=0 时不读）
+    __half * __restrict__ out,
+    int entries, int rows, int k, int k_padded, int out_off, int out_ld, int gsrc) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int n_warps = blockDim.y;
+    const int row = blockIdx.x * n_warps + warp;
+    const int entry = blockIdx.y;
+    if (row >= rows || entry >= entries) {
+        return;
+    }
+    const unsigned slot = (unsigned) route[entry];
+    const size_t weight_blocks_per_row = k / qk;
+    const size_t slot_bytes = (size_t) rows * weight_blocks_per_row * sizeof(block_q_t);
+    const void * __restrict__ wslot =
+        reinterpret_cast<const char *>(weights) + (size_t) slot * slot_bytes;
+    const int arow = gsrc ? (int) src_row[entry] : entry;
+    const block_q8_1 * __restrict__ in =
+        reinterpret_cast<const block_q8_1 *>(xq) + (size_t) arow * (k_padded / QK8_1);
+    const float value = owl_gguf_expert_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+        wslot, in, row, k, k_padded);
+    if (lane == 0) {
+        out[(size_t) entry * out_ld + out_off + row] = __float2half(value);
+    }
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_entry_iq4xs(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry_body<QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+                                    vec_dot_iq4_xs_q8_1>(weights, xq, route, src_row, out,
+                                                         entries, rows, k, k_padded, out_off,
+                                                         out_ld, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_entry_q4k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry_body<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
+                                    vec_dot_q4_K_q8_1>(weights, xq, route, src_row, out,
+                                                       entries, rows, k, k_padded, out_off,
+                                                       out_ld, gsrc);
+}
+
 extern "C" __global__ void owl_gguf_expert_gemm_iq4xs(
     const void * __restrict__ weights, const void * __restrict__ xq,
     const float * __restrict__ off, const float * __restrict__ src_row,

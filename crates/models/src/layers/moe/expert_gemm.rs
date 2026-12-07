@@ -222,6 +222,67 @@ pub fn expert_gguf_gemm(
         .with_shape(Dtype::F16, vec![entries, out_ld])
 }
 
+/// **GGUF 专家 GEMM · per-entry 档**（decode）：每条 entry 读自己的槽号（`route`）。
+///
+/// 与 [`expert_gguf_gemm`] 的差别只有网格：grouped 档 `grid.y = 槽数`（Qwen4=256，
+/// decode 一步只有 8 条 entry ⇒ 96% 的空 CTA），本档 `grid.y = entries`。
+/// 全驻留档 `slot == expert`，故 `route` 直接喂路由 id。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_gemm_entry(
+    bank: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    route: &TensorOps,
+    src_row: Option<&TensorOps>,
+    xq: &TensorOps,
+    entries: usize,
+    rows: usize,
+    k: usize,
+    k_padded: usize,
+    out_off: usize,
+    out_ld: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![entries, out_ld], detail);
+    let (be, bb) = ty.block();
+    let row_bytes = k / be * bb;
+    let bs = bank.shape();
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+        return bad(format!(
+            "expert_gguf_gemm_entry: bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
+            bank.dtype
+        ));
+    }
+    if route.shape() != [entries] || route.dtype() != Dtype::F32 {
+        return bad(format!(
+            "expert_gguf_gemm_entry: route {:?}/{:?} 必须是 [{entries}] F32",
+            route.shape(),
+            route.dtype()
+        ));
+    }
+    let xs = xq.shape();
+    if xs != [entries, k_padded / 32 * 36] {
+        return bad(format!(
+            "expert_gguf_gemm_entry: xq {xs:?} ≠ [{entries}, {}]",
+            k_padded / 32 * 36
+        ));
+    }
+    let none = TensorOps::uninit(Dtype::F32, vec![1]);
+    let sr = src_row.unwrap_or(&none);
+    TensorOps::call(SemanticKernel::GgufExpertGemmEntry)
+        .arg(bank)
+        .arg(xq)
+        .arg(route)
+        .arg(sr)
+        .arg_i32(entries as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(k_padded as i32)
+        .arg_i32(out_off as i32)
+        .arg_i32(out_ld as i32)
+        .arg_i32(src_row.map_or(0, |_| 1))
+        .aux(&[ty.code() as usize, entries, rows])
+        .with_shape(Dtype::F16, vec![entries, out_ld])
+}
+
 /// **GGUF 激活 → q8_1**（专家 GEMM 的喂料手；与稠密臂同一核同一形状口径）。
 pub fn gguf_quant_act_f16(x: &TensorOps, entries: usize, k: usize) -> TensorOps {
     TensorOps::call(SemanticKernel::GgufQuantActF16)

@@ -500,6 +500,8 @@ pub enum SemanticKernel {
     /// 逐 entry 形态 —— `weights` = 槽 bank（逐槽整块）、`slot_of_entry` 给
     /// entry→槽、激活 = dispatch 序 q8_1。块型住 `aux[0]`（ggml 型码）。
     GgufExpertGemm,
+    /// **per-entry 专家 GEMM**（decode 档：grid.y = entries；route 给每条的槽号）
+    GgufExpertGemmEntry,
     /// **GGUF 权重复用 GEMM**(prefill;W-2):同一 warp 一行权重算 `TILE_MT`
     /// 个 token —— 与 [`Self::GgufGemm`] 同槽序,只是调度不同(门:
     /// 两臂**位级相同**)
@@ -808,6 +810,7 @@ impl SemanticKernel {
             SemanticKernel::GgufQuantActBf16 => "gguf.quant_act_bf16",
             SemanticKernel::GgufGemm => "gguf.gemm",
             SemanticKernel::GgufExpertGemm => "gguf.expert_gemm",
+            SemanticKernel::GgufExpertGemmEntry => "gguf.expert_gemm_entry",
             SemanticKernel::GgufGemmTile => "gguf.gemm_tile",
             SemanticKernel::GgufGemmSmem => "gguf.gemm_smem",
             SemanticKernel::GgufMmq => "gguf.mmq",

@@ -1308,6 +1308,7 @@ fn routed_forward_paged_impl(
             paged,
             &xe,
             &off,
+            Some(&ids),
             slot_gate,
             t,
             entries,
@@ -1381,6 +1382,7 @@ fn routed_forward_paged_impl(
                 &paged,
                 &xe,
                 &off_t,
+                Some(&ids),
                 &slot_gate,
                 t,
                 entries,
@@ -1440,6 +1442,7 @@ fn routed_forward_paged_impl(
                 &paged,
                 &xe,
                 &off,
+                Some(&ids_r),
                 &slot_gate,
                 t,
                 entries,
@@ -1786,6 +1789,9 @@ fn expert_waves(
     paged: &PagedSpec,
     xe: &TensorOps,
     off: &TensorOps,
+    // 每 entry 的专家号（F32；全驻留档 slot == expert）。GGUF 的 per-entry 档
+    // 用它直接定位槽；其它档不用。
+    route: Option<&TensorOps>,
     slot_gate: &TensorOps,
     t: usize,
     entries: usize,
@@ -1807,6 +1813,12 @@ fn expert_waves(
                 );
             };
             let sr = src_row;
+            // ⚠ **per-entry 档暂未接**（2026-12-13）：核本身已与稠密 GEMM **逐位 0 差**
+            // （门 `gpu_gguf_expert_gemm_matches_per_expert_dense` 的 per-entry 臂），
+            // 但**槽号表必须是 dispatch 序**（`off[]` 的排序结果），当前拿到的 `ids`
+            // 是原始路由序 —— 直接当槽号用会让 entry/槽错位（层金标 1.16）。
+            // 正确接法：dispatch 后取 `id_to_slot`（或 slot_ids 的 U32 输出）再喂 route。
+            let _ = route;
             let gemm = |xq: &TensorOps,
                         w: &TensorOps,
                         ty: crate::formats::gguf::GgmlTy,

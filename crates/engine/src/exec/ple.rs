@@ -315,27 +315,17 @@ impl PleRuntime {
         // 反量化在设备核 `gguf.dequant_rows`（与 embed 查表同一条核）。
         if let Some(t) = self.table.gguf() {
             use owl_models::contract::DeviceClient as _;
+            let t_probe = std::time::Instant::now();
             let n_ids = rows.len();
             let rb = t.row_bytes();
             let mut raw = vec![0u8; n_ids * rb];
             t.gather_blocks(rows, &mut raw)?;
-            let tbl = face
-                .htod(
-                    Dtype::U8,
-                    &Shape::from(vec![n_ids, rb]),
-                    &raw,
-                    "ple.blocks",
-                )
-                .await?;
-            // 子表行号 = 0..n（F32 承载，与 `dequant_rows` 的 ids 槽同口径）
-            let sub_ids: Vec<f32> = (0..n_ids as u32).map(|v| v as f32).collect();
-            let ids_b: Vec<u8> = sub_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let idt = face
-                .htod(Dtype::F32, &Shape::from(vec![n_ids]), &ids_b, "ple.ids.sub")
-                .await?;
+            // **暂存复用**（boot 期已分配）：ids 只填一次，每步只传行字节。
+            let st = t.staging_for(n_ids)?;
+            face.htod_borrowed(&st.blocks, 0, &raw).await?;
             let out_t = TensorOps::of_block(out.id, Dtype::F16, vec![n_ids, dim]);
-            let tbl_t = TensorOps::of_block(tbl.id, Dtype::U8, vec![n_ids, rb]);
-            let ids_t = TensorOps::of_block(idt.id, Dtype::F32, vec![n_ids]);
+            let tbl_t = TensorOps::of_block(st.blocks.id, Dtype::U8, vec![st.cap_rows, rb]);
+            let ids_t = TensorOps::of_block(st.ids.id, Dtype::F32, vec![st.cap_rows]);
             let y = TensorOps::call_dst(
                 &out_t,
                 owl_models::ops::SemanticKernel::GgufDequantRows,
@@ -350,6 +340,12 @@ impl PleRuntime {
             owl_models::interpreters::eval_ops(&y, face)
                 .await
                 .map_err(|e| ModelError::Msg(format!("PLE(gguf) 解量化: {e}")))?;
+            if owl_shared::env_reader::flag("OWL_PLE_TIMING") {
+                eprintln!(
+                    "[ple-timing] n={n_ids} 行 {:.3} ms",
+                    t_probe.elapsed().as_secs_f64() * 1e3
+                );
+            }
             return Ok(());
         }
         if let PleTable::Mmap(t) = &self.table {
