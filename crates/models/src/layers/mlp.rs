@@ -200,6 +200,21 @@ impl Mlp {
     pub(crate) fn forward_down(&self, h: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         self.down_proj.forward(h, ctx)
     }
+
+    /// **down + add_shared 融合**（F2 第一片）：g32 档返回 Some；
+    /// 其余形状/计划返回 None，调用方回落旧 `forward_down` + `add_shared`。
+    pub(crate) fn forward_down_add(
+        &self,
+        h: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+        t: usize,
+    ) -> Option<TensorOps> {
+        self.down_proj
+            .g32_down_add_shared(h, routed, sg, sg_stride, sg_col, t)
+    }
 }
 
 impl Module for Mlp {

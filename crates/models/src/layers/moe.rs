@@ -574,22 +574,38 @@ impl Module for SparseMoe {
 
         // shared expert：跟随模型 dtype；输出铸到路由核的 F16 域再相加。
         // **x16/x32 复用**（2026-12-09）：上方路由已一次算好，这里不再重化。
-        let shared = self.shared.forward(&x2, ctx);
+        //
+        // **F2 第一片（2026-12-10）**：down 的 g32 epilogue 直接做
+        // `routed + f16(down_f16·σ(f16(sg)))`，省 `add_shared` 一发与
+        // shared 中间写读。g32 档不可用/ T>8 时回落旧 `forward` + add_shared。
+        let shared_h = self.shared.forward_gate_up(&x2, ctx);
         // sg 的来源随路由档：合流档 = `[T, E+1]` 的末列（stride=E+1, col=E），
         // 旧档 = 单独一发 `[T,1]`（stride=1, col=0）。
         let (sg_logits, sg_stride, sg_col) = match &fused {
             Some(lg) => (lg.clone(), e + 1, e),
             None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
         };
-        let y16 = add_shared(
+        let y16 = if let Some(y) = self.shared.forward_down_add(
+            &shared_h,
             &routed,
-            &shared,
             &sg_logits,
             sg_stride,
             sg_col,
             t,
-            self.spec.hidden,
-        );
+        ) {
+            y
+        } else {
+            let shared = self.shared.forward_down(&shared_h, ctx);
+            add_shared(
+                &routed,
+                &shared,
+                &sg_logits,
+                sg_stride,
+                sg_col,
+                t,
+                self.spec.hidden,
+            )
+        };
         let y = if xs.dtype == Dtype::BF16 {
             crate::layers::cast_16(&y16, Dtype::BF16)
         } else {

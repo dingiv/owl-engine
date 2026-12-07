@@ -356,13 +356,20 @@ fn marlin_qwen4_dense_devtime() {
         (512, 2048, 20, "k/v"),
         (256, 8192, 80, "hc down"),
     ];
-    let m = 1usize;
+    let m: usize = std::env::var("MARLIN_M")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let only = std::env::var("MARLIN_ONLY").unwrap_or_default();
     let mut acc_us = 0.0f64;
     println!(
         "{:>16} {:>6} {:>9} {:>9} {:>6} {:>9} {:>8}",
         "shape", "µs/发", "GB/s", "%peak", "发/步", "ms/步", "档位"
     );
     for &(n, k, per_step, tag) in shapes {
+        if !only.is_empty() && !tag.contains(&only) {
+            continue;
+        }
         let a_h: Vec<u16> = vec![f16_one(); m * k];
         let b_h: Vec<i32> = vec![0x2222_2222_i32; (k / 8) * n];
         let c_h: Vec<u16> = vec![0u16; m * n];

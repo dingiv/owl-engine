@@ -266,3 +266,110 @@ fn moe_expert_down_bench() {
         assert_eq!(diff, 0, "v2 必须与 v1 逐位一致（同一 k 序、同一 f16 舍入）");
     }
 }
+
+/// **gate/up 形状 v2 单核探针**（2026-12-10）：rows=512(I)、cols=2048(H)、
+/// E=256、T=5/Top8=40 entries、D=34 active experts。生产 verify 里
+/// `owl_moe_expert_gemm_w4a16_v2_f16` 80 发/轮就是这个形状（gate 与 up 各一发）。
+#[test]
+fn moe_v2_gu_shape_probe() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(ord).expect("ctx");
+    ctx.bind_to_thread().expect("bind");
+    let stream = ctx.default_stream();
+    let bn16 = std::env::var("MOE_BN16").ok().as_deref() == Some("1");
+    let bk = std::env::var("MOE_BK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+    let src: &'static str = if bn16 || bk != 256 {
+        let mut src = SRC_V2.to_string();
+        if bn16 {
+            src = src
+                .replace("#define GUD_BN 32", "#define GUD_BN 16")
+                .replace("#define GUD_THREADS 128", "#define GUD_THREADS 64");
+        }
+        src = src.replace("#define GUD_BK 256", &format!("#define GUD_BK {bk}"));
+        Box::leak(src.into_boxed_str())
+    } else {
+        SRC_V2
+    };
+    let f = compile(&ctx, src, ENTRY_V2);
+
+    const ROWS: usize = 512;
+    const COLS: usize = 2048;
+    const E: usize = 256;
+    const GROUPS: usize = COLS / 32;
+    const N: usize = 40;
+    const D: usize = 34;
+
+    let x: Vec<u16> = (0..N * COLS)
+        .map(|i| half::f16::from_f32(((i % 89) as f32 / 89.0) - 0.5).to_bits())
+        .collect();
+    let w: Vec<u8> = (0..E * ROWS * (COLS / 2)).map(|i| (i as u8) ^ 0xA5).collect();
+    let s: Vec<u16> = (0..E * ROWS * GROUPS)
+        .map(|i| half::bf16::from_f32(0.01 + (i % 7) as f32 * 1e-4).to_bits())
+        .collect();
+    let z = vec![0x7070_7070u32; E * (ROWS / 8) * GROUPS];
+    let mut off_h = vec![0f32; E + 1];
+    let mut acc = 0usize;
+    for e in 0..E {
+        if e < D {
+            acc += N / D + if e < N % D { 1 } else { 0 };
+        }
+        off_h[e + 1] = acc as f32;
+    }
+    let mut d_x = unsafe { stream.alloc::<u16>(x.len()) }.unwrap();
+    let mut d_off = unsafe { stream.alloc::<f32>(off_h.len()) }.unwrap();
+    let mut d_w = unsafe { stream.alloc::<u8>(w.len()) }.unwrap();
+    let mut d_s = unsafe { stream.alloc::<u16>(s.len()) }.unwrap();
+    let mut d_z = unsafe { stream.alloc::<u32>(z.len()) }.unwrap();
+    let mut d_rm = unsafe { stream.alloc::<u32>(64) }.unwrap();
+    let mut d_sr = unsafe { stream.alloc::<f32>(64) }.unwrap();
+    let mut d_y = unsafe { stream.alloc::<u16>(64 * ROWS) }.unwrap();
+    stream.memcpy_htod(&x, &mut d_x).unwrap();
+    stream.memcpy_htod(&off_h, &mut d_off).unwrap();
+    stream.memcpy_htod(&w, &mut d_w).unwrap();
+    stream.memcpy_htod(&s, &mut d_s).unwrap();
+    stream.memcpy_htod(&z, &mut d_z).unwrap();
+    stream.memcpy_htod(&vec![0u32; 64], &mut d_rm).unwrap();
+    stream.memcpy_htod(&vec![0f32; 64], &mut d_sr).unwrap();
+    let (xp, _) = d_x.device_ptr(&stream);
+    let (op, _) = d_off.device_ptr(&stream);
+    let (wp, _) = d_w.device_ptr(&stream);
+    let (sp, _) = d_s.device_ptr(&stream);
+    let (zp, _) = d_z.device_ptr(&stream);
+    let (rmp, _) = d_rm.device_ptr(&stream);
+    let (srp, _) = d_sr.device_ptr(&stream);
+    let (yp, _) = d_y.device_ptr(&stream);
+    let launch = || unsafe {
+        stream
+            .launch_builder(&f)
+            .arg(&xp).arg(&op).arg(&wp).arg(&sp).arg(&zp)
+            .arg(&(N as i32)).arg(&(ROWS as i32)).arg(&(COLS as i32))
+            .arg(&(GROUPS as i32)).arg(&(D as i32))
+            .arg(&rmp).arg(&srp).arg(&yp)
+            .arg(&0i32).arg(&0i32)
+            .launch(LaunchConfig {
+                grid_dim: ((ROWS / if bn16 { 16 } else { 32 }) as u32, D as u32, 1),
+                block_dim: (if bn16 { 64 } else { 128 }, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .expect("launch");
+    };
+    for _ in 0..5 { launch(); }
+    stream.synchronize().unwrap();
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 { launch(); }
+        stream.synchronize().unwrap();
+        best = best.min(t0.elapsed().as_secs_f64());
+    }
+    let us = best * 1e6 / 100.0;
+    eprintln!(
+        "[moe-gu] v2 rows={ROWS} cols={COLS} E={E} T=5/D={D}: {us:.2} µs/发; \
+         字节 {:.2} MB ⇒ {:.1} GB/s",
+        D as f64 * (ROWS * COLS / 2) as f64 / 1e6,
+        D as f64 * (ROWS * COLS / 2) as f64 / (us * 1e-6) / 1e9
+    );
+}

@@ -114,14 +114,15 @@ __device__ __forceinline__ void gu2_fetch(
 // A（激活）一级：8 行 × BK halves
 __device__ __forceinline__ void gu2_fetch_a(
     uint4* pa, const __half* __restrict__ x, int cols, int m_base,
-    int m_count, int k0, int tid) {
+    int m_count, int k0, int tid, const float* __restrict__ src_row, int gsrc) {
 #pragma unroll
     for (int c = 0; c < (GU2_ACHUNKS / GU2_THREADS); ++c) {
         const int idx = tid + c * GU2_THREADS;
         const int r = idx / (GU2_BK / 8);
         const int j = idx % (GU2_BK / 8);
         const bool ok = r < m_count;
-        const __half* src = ok ? x + (size_t)(m_base + r) * cols + k0 + j * 8 : x;
+        const int arow = (gsrc && ok) ? (int)src_row[m_base + r] : (m_base + r);
+        const __half* src = ok ? x + (size_t)arow * cols + k0 + j * 8 : x;
         pa[c] = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
     }
 }
@@ -143,6 +144,7 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
     const unsigned short* __restrict__ su,
     const unsigned* __restrict__ zu,
     const int n, const int rows, const int cols, const int groups, const int e,
+    const float* __restrict__ src_row, const int gsrc,
     __half* __restrict__ y) {
     __shared__ unsigned char bs0[GU2_BN][GU2_WSTRIDE];
     __shared__ unsigned char bs1[GU2_BN][GU2_WSTRIDE];
@@ -185,7 +187,7 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
         uint4 p0[2], p1[2], pa[GU2_ACHUNKS / GU2_THREADS];
         gu2_fetch(p0, p1, wge, wue, rows, cols, block_n, 0, tid);
 #if !OWL_GU2_A_GLOBAL
-        gu2_fetch_a(pa, xe, cols, m, cnt, 0, tid);
+        gu2_fetch_a(pa, xe, cols, m, cnt, 0, tid, src_row, gsrc);
 #endif
 
         for (int k0 = 0; k0 < cols; k0 += GU2_BK) {
@@ -214,7 +216,7 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
             if (k0 + GU2_BK < cols) {
                 gu2_fetch(p0, p1, wge, wue, rows, cols, block_n, k0 + GU2_BK, tid);
 #if !OWL_GU2_A_GLOBAL
-                gu2_fetch_a(pa, xe, cols, m, cnt, k0 + GU2_BK, tid);
+                gu2_fetch_a(pa, xe, cols, m, cnt, k0 + GU2_BK, tid, src_row, gsrc);
 #endif
             }
 
@@ -276,9 +278,10 @@ extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA) owl_moe_e
                 // A：8 行别名 ⇒ 高 8 行与低 8 行同一批值（结果丢弃）
 #if OWL_GU2_A_GLOBAL
                 const int kg = k0 + kk + 2 * t4;
+                const int arow = (gsrc && (m + g) < n) ? (int)src_row[m + g] : (m + g);
                 const bool okg = (m + g) < n && (kg + 9) < cols;
                 const uint32_t* ax = okg ? reinterpret_cast<const uint32_t*>(
-                    &xe[(size_t)(m + g) * cols + kg]) : nullptr;
+                    &xe[(size_t)arow * cols + kg]) : nullptr;
                 const uint32_t a0 = ax ? ax[0] : 0u;
                 const uint32_t a2 = ax ? ax[4] : 0u;
 #else

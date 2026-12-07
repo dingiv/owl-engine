@@ -787,6 +787,7 @@ pub fn moe_expert_gate_up_silu_w4a16(
     rows: usize,
     cols: usize,
     experts: usize,
+    src_row: Option<&TensorOps>,
 ) -> TensorOps {
     let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
     for (name, w, s, z) in [("gate", wg, sg, zg), ("up", wu, su, zu)] {
@@ -824,7 +825,20 @@ pub fn moe_expert_gate_up_silu_w4a16(
             ));
         }
     }
-    if xe.shape() != [n, cols] {
+    if let Some(sr) = src_row {
+        if xe.shape().len() != 2 || xe.shape()[1] != cols {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16(gsrc): xe {:?} 末维必须是 cols={cols}",
+                xe.shape()
+            ));
+        }
+        if sr.shape() != [n] {
+            return bad(format!(
+                "moe_expert_gate_up_silu_w4a16(gsrc): src_row {:?} ≠ [{n}]",
+                sr.shape()
+            ));
+        }
+    } else if xe.shape() != [n, cols] {
         return bad(format!(
             "moe_expert_gate_up_silu_w4a16: xe {:?} ≠ [{n}, {cols}]",
             xe.shape()
@@ -833,12 +847,21 @@ pub fn moe_expert_gate_up_silu_w4a16(
     let groups = cols / 32;
     // v2（2026-12-08）：单级 smem + 寄存器预取 + BK=256 整 cache line 行；
     // 单元基准 90.7 → 56.7 µs/发（T=5、D=34），逐位同 v1。形状不合就走 v1。
-    let k = if cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0 {
+    let v2 = cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0;
+    if src_row.is_some() && !v2 {
+        return bad(format!(
+            "moe_expert_gate_up_silu_w4a16: src_row 只接 v2 几何（cols%256 / groups%8 / rows%32）"
+        ));
+    }
+    let k = if v2 {
         SemanticKernel::MoeExpertGateUpSiluW4a16V2F16
     } else {
         SemanticKernel::MoeExpertGateUpSiluW4a16F16
     };
-    TensorOps::call(k)
+    let gsrc = src_row.is_some();
+    let placeholder = no_src_row();
+    let src = src_row.unwrap_or(&placeholder);
+    let mut call = TensorOps::call(k)
         .arg(xe)
         .arg(off)
         .arg(wg)
@@ -851,8 +874,11 @@ pub fn moe_expert_gate_up_silu_w4a16(
         .arg_i32(rows as i32)
         .arg_i32(cols as i32)
         .arg_i32(groups as i32)
-        .arg_i32(experts as i32)
-        .aux(&[n, rows, cols, groups, experts])
+        .arg_i32(experts as i32);
+    if v2 {
+        call = call.arg(src).arg_i32(gsrc as i32);
+    }
+    call.aux(&[n, rows, cols, groups, experts])
         .with_shape(Dtype::F16, vec![n, rows])
 }
 

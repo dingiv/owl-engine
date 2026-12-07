@@ -362,6 +362,19 @@ impl Qwen4Model {
             t.moe.norm_topk_prob,
         )
         .map_err(|e| ModelError::Msg(format!("Qwen4Model: {e}")))?;
+        if let Some(ps) = &paged {
+            owl_shared::log_info!(
+                "boot",
+                "[moe-dispatch] E={} K={} H={} I={} quant={} resident={} | {}",
+                moe.num_experts,
+                moe.top_k,
+                moe.hidden,
+                moe.intermediate,
+                ps.quant.label(),
+                ps.all_resident(),
+                paged::MoeDispatch::for_model(&moe, ps)
+            );
+        }
 
         let gdn_options = GdnOptions {
             act_silu: t.gdn.output_gate_type == "silu",

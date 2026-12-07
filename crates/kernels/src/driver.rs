@@ -412,6 +412,10 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.dense_gemm_w4a16_g32_f16" => {
             elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3))
         }
+        // aux = [n, rows, cols, groups]；grid=(rows/32,1,1)
+        "elems.dense_gemm_w4a16_g32_add_shared_f16" => {
+            elems::dense_gemm_w4a16_g32_add_shared_f16(ax(0), ax(1), ax(2), ax(3))
+        }
         "elems.dense_gemv_w4a16_g32_f16" => {
             elems::dense_gemv_w4a16_g32_f16(ax(0), ax(1))
         }
@@ -1882,8 +1886,8 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
     }
 
     /// **8k–16k paged top-k 的 W 维 split 档**（2026-12-10）：
-    /// `grid=(T,S)`，block=1024，smem=0；只接 T≤8、S≤8（≤64 CTA）。
-    /// 模型侧分配 `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
+    /// `grid=(T,S)`，block=1024，smem=G_max×4 B（名次段缓存 scores[t]）；
+    /// 只接 T≤8、S≤8（≤64 CTA）。模型侧分配 `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
     pub fn indexer_select_paged_split(scalars: &[i64]) -> KernelPick {
         let (t, gmax) = (
             scalars.first().copied().unwrap_or(0).max(0) as u32,
@@ -1893,16 +1897,27 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             t > 0 && t <= 8 && gmax > 0,
             "qsa.indexer_select_paged_split: 只接 T∈[1,8]（T={t}, G={gmax}）"
         );
-        let splits = gmax.div_ceil(256).clamp(1, 8) as u32;
+        // 网格波数驱动（2026-12-10 NCU）：vis=2048/T=5 原来 S=8 ⇒ 40 CTA，
+        // 只有 0.59 wave（68 SM），DRAM 1.17%、SM 36%、math/scoreboard stall
+        // 占主。S=10 ⇒ 50 CTA/0.74 wave，核 63.4→60.7 µs；S=12 在 8k 更快
+        // 但短 vis 回退。按 gmax 分档：长窗（≥2048）S=12，短窗仍 S=10；
+        // selection 逐位不变（只是多切几段），没有 AL 风险。
+        let cap = if gmax >= 2048 { 12 } else { 10 };
+        let splits = ((64 / t as usize).min(cap)).max(1) as u32;
         assert!(
             t as u64 * splits as u64 <= 64,
             "qsa.indexer_select_paged_split: T×S={} 超过 64 CTA（软件栅栏需全驻留）",
             t as u64 * splits as u64
         );
+        // smem = q_s[Hq*D] f32 + scores[t,0..vis) f32。
+        // q 一次搬入、score 段只读 smem；名次段也只读 smem。
+        let hq = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
+        let d = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
+        let smem = gmax * 4 + hq * d * 4;
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedSplitF16>(Shape {
             grid: (t, splits, 1),
             block: (1024, 1, 1),
-            smem: 0,
+            smem: smem as u32,
         })
     }
 
@@ -4174,6 +4189,26 @@ pub mod elems {
         })
     }
 
+    /// **shared down + add_shared 融合**（F2 第一片）：`aux=[n,rows,cols,groups]`。    /// **shared down + add_shared 融合**（F2 第一片）：`aux=[n,rows,cols,groups]`。
+    /// 只接 `cols != 256` 的通用 body（生产 shared down 2048×512）。
+    pub fn dense_gemm_w4a16_g32_add_shared_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+    ) -> KernelPick {
+        assert!(n >= 1, "dense g32 add_shared: n 必须 ≥ 1");
+        assert!(cols != 256, "dense g32 add_shared: 只接 cols != 256（得 {cols}）");
+        assert!(cols % 256 == 0, "dense g32 add_shared 要求 cols % 256 == 0");
+        assert!(groups == cols / 32 && groups % 8 == 0);
+        assert!(rows % 32 == 0, "dense g32 add_shared 要求 rows % 32 == 0");
+        KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32AddSharedF16>(Shape {
+            grid: ((rows / 32) as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// **dense W4A16 g32 的 m=1 GEMV**（`owl_gemv_w4a16_g32_f16`）：
     /// `grid = (ceil(rows/8), 1)`、block 256、`smem = cols × 2 B`（x 一行）。
     /// 前提：`cols % 1024 == 0`（warp-step 1024 k，尾块靠 lane 界判；
@@ -4506,12 +4541,14 @@ pub mod elems {
         })
     }
 
-    /// Qwen4 HC mix_gate+inject 合流：`aux=[t,h,hc]`，grid=`(t, ceil(h/512))`，
+    /// Qwen4 HC mix_gate+inject 合流：`aux=[t,h,hc]`，grid=`(t, ceil(h/col))`，
     /// block **256**（inject 段的归约把 blockDim 写进公式 ⇒ 必须与旧 inject 一致）。
+    /// decode/verify T≤16：col=256、一列一线程（旧 512×8 只有 64 活跃线程/CTA）；
+    /// prefill T>16：col=512、保留旧 8 列/线程向量路。
     pub fn hc_mix_gate_inject(dt: DType, t: usize, h: usize) -> KernelPick {
         assert!(matches!(dt, DType::F16), "hc_mix_gate_inject 仅有 f16 变体");
         assert!(t >= 1 && h >= 1, "hc_mix_gate_inject 要求 t,h >= 1");
-        let col = 512usize;
+        let col = if t <= 16 { 256usize } else { 512usize };
         KernelPick::of::<crate::ops::elems::HcMixGateInjectF16>(Shape {
             grid: (t as u32, h.div_ceil(col) as u32, 1),
             block: (256, 1, 1),

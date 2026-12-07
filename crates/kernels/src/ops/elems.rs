@@ -1169,6 +1169,40 @@ pub static DENSE_GEMV_W4A16_G32_G_F16: KernelMeta = meta_of::<DenseGemvW4a16G32G
 
 pub static DENSE_GEMM_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemmW4a16G32F16>();
 
+/// `owl_dense_gemm_w4a16_g32_add_shared_f16` —— F2 第一片（2026-12-10）：
+/// shared expert down（W4A16 g32）+ `add_shared_gated` 单核。
+/// `ye[t,r] = routed[t,r] + f16(f16(down[t,r])/(1+exp(-f16(sg[t]))))`；
+/// 三次 f16 舍入与 `add_shared_gated.cu` 逐式一致，down 的 mma/K 序与
+/// `DenseGemmW4a16G32F16` 相同（同一 `gud_body`）。
+pub struct DenseGemmW4a16G32AddSharedF16;
+
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemmW4a16G32AddSharedF16 {
+    const ENTRY: &'static str = "owl_dense_gemm_w4a16_g32_add_shared_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a16_v2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("routed", Dtype::F16, 2),
+        Param::t_in("sg", Dtype::F32, 2),
+        Param::i32("sg_stride"),
+        Param::i32("sg_col"),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::t_out("ye", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMM_W4A16_G32_ADD_SHARED_F16: KernelMeta =
+    meta_of::<DenseGemmW4a16G32AddSharedF16>();
+
 /// `owl_moe_expert_gemm_w4a16_map_f16` —— **两波 GEMM** 档（刀 B，2026-12-05）：
 /// 与上面的 grouped GEMM 同算术，但取 `bounds[2n]`（每行 [start,end)，槽可不相邻）
 /// + `slot_map[n]`（波内行 → 槽号），于是「命中波」不必等 miss 的 copy。
@@ -1262,6 +1296,8 @@ impl KernelSpec for MoeExpertGateUpSiluW4a16V2F16 {
         Param::i32("cols"),
         Param::i32("groups"),
         Param::i32("e"),
+        Param::t_in("src_row", Dtype::F32, 1),
+        Param::i32("gsrc"),
         Param::t_out("y", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];

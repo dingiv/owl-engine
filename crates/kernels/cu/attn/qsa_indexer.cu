@@ -449,10 +449,21 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
     const int warp = tid >> 5;
     const int nwarp = (int)(blockDim.x >> 5);
 
+    // 动态 smem 两块：q_s[Hq*D] + sv_all[G_max]。
+    // q 在旧码里位于 group 循环内部 ⇒ 每个 CTA 每层把同一份 q 重读
+    // (vis/S) 遍，NCU 的 long_scoreboard 15% 有它一份。这里一次搬入
+    // f32 smem，score 段只读 smem；f16→f32 只做一次，算术序不变。
+    extern __shared__ float sh_float[];
+    float* q_s = sh_float;
+    float* sv_all = sh_float + (size_t)Hq * (size_t)D;
+
     // 两段栅栏的 per-token 计数由模型侧 `u32 zeros` 在发射前清零（图内节点）
     // sel 先清零：各 CTA 重复写 -1 无害；score 栅栏后才会写 rank
     for (int i = tid; i < gb; i += (int)blockDim.x) {
         sel[t * gb + i] = -1;
+    }
+    for (int i = tid; i < Hq * D; i += (int)blockDim.x) {
+        q_s[i] = qsa_to_float(q[(long long)t * Hq * D + i]);
     }
     __syncthreads();
 
@@ -483,13 +494,12 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
         }
         float acc = 0.0f;
         for (int h = 0; h < Hq; ++h) {
-            const Elem* qh = q + ((long long)t * Hq + h) * D;
             float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int dd = lane + 32 * i;
                 if (dd >= D) break;
-                dot = fmaf(qsa_to_float(qh[dd]), kreg[i], dot);
+                dot = fmaf(q_s[h * D + dd], kreg[i], dot);
             }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -502,6 +512,10 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
             scores[(long long)t * G_max + g] = acc * scale;
         }
     }
+    // 计数前必须块内同步：tid0 的 threadfence 只覆盖它自己的写，其它 warp
+    // 若还在写 scores，先放行计数会让别的 CTA 读到未写完的分数（2026-12-10
+    // 加 smem 缓存后暴露；原全局读也有同一窗口，只是小概率）。
+    __syncthreads();
     __threadfence();
     if (tid == 0) {
         atomicAdd(&ctr[t], 1u);
@@ -513,19 +527,48 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
     __threadfence();
 
     // ── 名次：每 CTA 只算自己切片，扫全部 vis 的 scores（总序不变）──
-    for (int g = g0 + tid; g < g1; g += (int)blockDim.x) {
-        const float sv = scores[(long long)t * G_max + g];
+    // **本 CTA 内缓存**（2026-12-10 第二刀）：旧式每个 g 线程都从全局重扫
+    // vis 条 scores ⇒ 每 CTA O(vis²) 次 4 B 读（vis=2048 时 ~2 MiB/CTA，
+    // 40 CTA/层 ~80 MiB）；而 scores[t] 只有 vis×4 B。先整体搬进 smem
+    // （≤16 KiB），名次段零全局读。拷贝不改任何位型，selection 逐位不变。
+    for (int i = tid; i < vis; i += (int)blockDim.x) {
+        sv_all[i] = scores[(long long)t * G_max + i];
+    }
+    __syncthreads();
+    // 名次段每 4 个线程共管一个 g：各自扫 1/4 的 vis，整数计数用
+    // shfl 合并（和 = 全扫，秩完全不变）。旧映射只有前 gb 个线程干活，
+    // 1024 线程里只用了 1/4。
+    constexpr int RANK_TPG = 4;
+    const int rank_lane = tid & (RANK_TPG - 1);
+    const int rank_group = tid / RANK_TPG;
+    const int rank_groups = (int)(blockDim.x / RANK_TPG);
+    // ⚠️ shfl 的 mask 是整 warp：不能只让「有 g 的线程」进循环，否则
+    // vis 很小时部分 lane 不参与 `__shfl_down_sync(0xffffffff,…)` ⇒ 未定义/
+    // 挂死。统一跑 ceil(chunk/rank_groups) 轮；多出的线程拿最后一个 g
+    // 计算但丢弃结果，保证整 warp 同进同出。
+    const int rank_iters = (g1 > g0)
+                               ? (g1 - g0 + rank_groups - 1) / rank_groups
+                               : 0;
+    for (int it = 0; it < rank_iters; ++it) {
+        const int g = g0 + rank_group + it * rank_groups;
+        const bool active = g < g1;
+        const int gg = active ? g : (g1 - 1);
+        const float sv = sv_all[gg];
         int rank = 0;
-        for (int g2 = 0; g2 < vis; ++g2) {
-            const float s2 = scores[(long long)t * G_max + g2];
-            if (s2 > sv || (s2 == sv && g2 < g)) {
+        for (int g2 = rank_lane; g2 < vis; g2 += RANK_TPG) {
+            const float s2 = sv_all[g2];
+            if (s2 > sv || (s2 == sv && g2 < gg)) {
                 ++rank;
             }
         }
-        if (rank < gb_eff) {
-            sel[t * gb + rank] = g;
+        rank += __shfl_down_sync(0xffffffffu, rank, 2);
+        rank += __shfl_down_sync(0xffffffffu, rank, 1);
+        if (active && rank_lane == 0 && rank < gb_eff) {
+            sel[t * gb + rank] = gg;
         }
     }
+    // 同上：sel 的所有写者必须先落盘，tid0 才能放行展开段。
+    __syncthreads();
     __threadfence();
     if (tid == 0) {
         atomicAdd(&ctr[t], 1u);

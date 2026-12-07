@@ -442,6 +442,13 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
     if key.ends_with("input_mix_weight_down") || key.ends_with("gate_up_proj") {
         return DenseDecodeArm::GemvOnly;
     }
+    // **qkv_proj 是 q|k|v 合并键**（Qwen4 QSA 单卡档）：m=1 走 g32 GEMV
+    // 仍最快；m=5 verify 的 g32 GEMM（23 µs）输给 Marlin（~16.5 µs）⇒
+    // 必须用 GemvOnly，不能落进下面 k/v 的 `GemvOrGemm`。
+    // （旧 `ends_with("v_proj")` 会把 qkv_proj 误判成 v_proj。）
+    if key.ends_with("qkv_proj") {
+        return DenseDecodeArm::GemvOnly;
+    }
     if key.ends_with("k_proj") || key.ends_with("v_proj") {
         return DenseDecodeArm::GemvOrGemm;
     }
@@ -971,6 +978,56 @@ impl Module for Linear {
 }
 
 impl Linear {
+    /// **shared down + add_shared 融合**（F2 第一片，2026-12-10）：
+    /// 仅 shared down 的 g32 档（`Gemm8`、m≤8、cols≠256）走；其余返回
+    /// `None`，调用方回落 `forward_down` + `add_shared` 旧链。
+    pub(crate) fn g32_down_add_shared(
+        &self,
+        h: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+        t: usize,
+    ) -> Option<TensorOps> {
+        if !self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
+            || !matches!(self.dense_decode_arm, DenseDecodeArm::Gemm8)
+            || t == 0
+            || t > 8
+            || self.in_dim == 256
+            || !self.in_dim.is_multiple_of(256)
+            || !self.out_dim.is_multiple_of(32)
+            || h.dtype != Dtype::F16
+            || routed.dtype != Dtype::F16
+            || sg.dtype != Dtype::F32
+            || h.shape() != [t, self.in_dim]
+            || routed.shape() != [t, self.out_dim]
+            || sg.shape() != [t, sg_stride]
+            || sg_col >= sg_stride
+        {
+            return None;
+        }
+        let bank = self.g32_bank.as_ref()?;
+        let groups = self.in_dim / 32;
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemmW4a16G32AddSharedF16)
+                .arg(h)
+                .arg(&bank.q.decl())
+                .arg(&bank.s.decl())
+                .arg(&bank.z.decl())
+                .arg(routed)
+                .arg(sg)
+                .arg_i32(sg_stride as i32)
+                .arg_i32(sg_col as i32)
+                .arg_i32(t as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(groups as i32)
+                .aux(&[t, self.out_dim, self.in_dim, groups])
+                .with_shape(Dtype::F16, vec![t, self.out_dim]),
+        )
+    }
+
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
     pub(crate) fn forward_inner(&self, xs: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
         // ---- **dense g32 bank 臂**（2026-12-08；与 v2 专家核同 tile body）----
@@ -1564,6 +1621,10 @@ mod tests {
                 DenseDecodeArm::GemvOnly,
             ),
             (
+                "model.language_model.layers.0.self_attn.qkv_proj",
+                DenseDecodeArm::GemvOnly,
+            ),
+            (
                 "model.language_model.layers.0.self_attn.k_proj",
                 DenseDecodeArm::GemvOrGemm,
             ),
@@ -1599,6 +1660,7 @@ mod tests {
         assert!(g32_bank_eligible("x.input_mix_weight_up", 8192, 256));
         assert!(g32_bank_eligible("x.input_mix_weight_down", 256, 8192));
         assert!(g32_bank_eligible("x.gate_up_proj", 1024, 2048));
+        assert!(g32_bank_eligible("x.qkv_proj", 9216, 2048));
         assert!(g32_bank_eligible("x.k_proj", 512, 2048));
         assert!(g32_bank_eligible("x.down_proj", 2048, 512));
         assert!(!g32_bank_eligible("x.q_proj", 8192, 2048));
