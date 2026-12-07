@@ -29,6 +29,11 @@
 #define OWL_W4G_LANES 32
 #define OWL_W4G_CHUNK 32  // 每 lane 16 B = 32 个 nibble
 #define OWL_W4G_XPAD 32
+/// **在飞权重块数**（2026-12-11）：1 = 旧形（先算后取）；2 = 现役（算一块、取下一块）；
+/// 3 = 主循环一次发两块 load（2 块在飞）。算术逐位不变（同一份 tile 宏）。
+#ifndef OWL_W4G_PF
+#define OWL_W4G_PF 2
+#endif
 
 __device__ __forceinline__ float owl_w4g_bf16(unsigned short bits) {
     return __uint_as_float((unsigned int)bits << 16);
@@ -75,29 +80,52 @@ __device__ __forceinline__ float owl_w4g_lane_acc(
     int base = q0 + lane * OWL_W4G_CHUNK;
     uint4 cur = make_uint4(0, 0, 0, 0);
     if (base < q1) cur = *reinterpret_cast<const uint4*>(wrow + base / 2);
+    // 一块的算术（唯一一份：各在飞深度共用 ⇒ 逐位一致）
+#define OWL_W4G_TILE(blk, b0)                                                          \
+    do {                                                                               \
+        const unsigned char* b = reinterpret_cast<const unsigned char*>(&(blk));        \
+        const int g = (b0) / OWL_W4G_CHUNK;                                            \
+        const float sk = owl_w4g_bf16(srow[g]);                                         \
+        const int z = (int)((zrow[g] >> zshift) & 0xFu);                                \
+        float part = 0.0f;                                                              \
+        _Pragma("unroll") for (int i = 0; i < 16; ++i) {                                \
+            const int lo = (int)(b[i] & 0xF) - z;                                       \
+            const int hi = (int)(b[i] >> 4) - z;                                        \
+            const int h = (b0) + 2 * i;                                                 \
+            const __half2 xv = *reinterpret_cast<const __half2*>(&xs[h + ((h >> 5) << 1)]); \
+            part = __fmaf_rn((float)lo, __low2float(xv), part);                         \
+            part = __fmaf_rn((float)hi, __high2float(xv), part);                        \
+        }                                                                               \
+        acc = __fmaf_rn(part, sk, acc);                                                 \
+    } while (0)
+
+#if OWL_W4G_PF >= 3
+    // 两块在飞：一次发 base / base+step 两条 LDG，再各算一块。
+    uint4 c0 = make_uint4(0, 0, 0, 0), c1 = make_uint4(0, 0, 0, 0);
+    if (base < q1) c0 = *reinterpret_cast<const uint4*>(wrow + base / 2);
+    if (base + step < q1) c1 = *reinterpret_cast<const uint4*>(wrow + (base + step) / 2);
+    for (; base + step < q1; base += 2 * step) {
+        uint4 c2 = make_uint4(0, 0, 0, 0), c3 = make_uint4(0, 0, 0, 0);
+        const int nb = base + 2 * step;
+        if (nb < q1) c2 = *reinterpret_cast<const uint4*>(wrow + nb / 2);
+        if (nb + step < q1) c3 = *reinterpret_cast<const uint4*>(wrow + (nb + step) / 2);
+        OWL_W4G_TILE(c0, base);
+        OWL_W4G_TILE(c1, base + step);
+        c0 = c2;
+        c1 = c3;
+    }
+    if (base < q1) OWL_W4G_TILE(c0, base);
+    if (base + step < q1) OWL_W4G_TILE(c1, base + step);
+#else
     for (; base < q1; base += step) {
         uint4 nxt = make_uint4(0, 0, 0, 0);
         const int nbase = base + step;
         if (nbase < q1) nxt = *reinterpret_cast<const uint4*>(wrow + nbase / 2);
-        const unsigned char* b = reinterpret_cast<const unsigned char*>(&cur);
-        const int g = base / OWL_W4G_CHUNK;
-        const float sk = owl_w4g_bf16(srow[g]);
-        const int z = (int)((zrow[g] >> zshift) & 0xFu);
-        float part = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int lo = (int)(b[i] & 0xF) - z;
-            const int hi = (int)(b[i] >> 4) - z;
-            const int h = base + 2 * i;
-            // **成对读（2026-12-10）**：pad 改 2/32 ⇒ 偏移恒偶、4 B 对齐 ⇒ 一次
-            // `__half2` 读替代两次标量 half 读（bank 序仍跨 lane 无冲突：步长 34 half）。
-            const __half2 xv = *reinterpret_cast<const __half2*>(&xs[h + ((h >> 5) << 1)]);
-            part = __fmaf_rn((float)lo, __low2float(xv), part);
-            part = __fmaf_rn((float)hi, __high2float(xv), part);
-        }
-        acc = __fmaf_rn(part, sk, acc);
+        OWL_W4G_TILE(cur, base);
         cur = nxt;
     }
+#endif
+#undef OWL_W4G_TILE
     return acc;
 }
 

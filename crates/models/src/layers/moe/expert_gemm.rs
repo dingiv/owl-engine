@@ -976,7 +976,7 @@ pub fn moe_expert_gemv_w4a16(
         ));
     }
     let qsplit = owl_kernels::driver::elems::gemv_w4a16_qsplit(cols);
-    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols, n, rows);
     TensorOps::call(SemanticKernel::MoeExpertGemvW4a16F16)
         .arg(xe)
         .arg(off)
@@ -1091,7 +1091,8 @@ pub fn moe_expert_gemv_w4a16_f16scale(
             xe.shape()
         ));
     }
-    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    // qsplit=4 档：rpw 必须与 driver pick 同一常量（red[32] 容量约束）
+    let rpw = owl_kernels::driver::elems::GEMV_W4A16_RPW_QSPLIT4;
     TensorOps::call(SemanticKernel::MoeExpertGemvW4a16F16Scale)
         .arg(xe)
         .arg(off)
@@ -1156,7 +1157,7 @@ pub fn moe_expert_gemv_w4a16_gsrc(
         ));
     }
     let qsplit = owl_kernels::driver::elems::gemv_w4a16_qsplit(cols);
-    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols);
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols, n, rows);
     TensorOps::call(SemanticKernel::MoeExpertGemvW4a16GsrcF16)
         .arg(xe)
         .arg(off)

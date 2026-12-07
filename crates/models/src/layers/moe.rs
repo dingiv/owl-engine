@@ -427,13 +427,33 @@ pub fn routed_forward_pre_logits(
         spec.hidden,
     );
     let act = silu_mul(&gate, &up);
-    let ye = gemm(
-        &act,
-        &bank.down,
-        &bank.down_scale,
-        spec.hidden,
-        spec.intermediate,
-    );
+    // **混合臂**（2026-12-12）：t≤8 时 **只把 down 换成零补零的 GEMV**。
+    // 判据：decode 窗 CUPTI（无 prefill 污染）显示 verify 的 down 落在
+    // `moe_expert_gemm_w4a16_v2`（BM=64 tile，5 真行 + 59 补零行，40 发/步 ≈1.0 ms），
+    // 而 GEMV 族同几何是 539 GB/s（38.9 µs/层）。gate|up 保持原路（它们走
+    // Fused 档的 `gu_silu` 融合核，不能被这条替掉 —— 上一版把三路一起放宽
+    // 到 t≤8 就是丢了这个融合核才回归 5%）。
+    let down_narrow = t <= 8 && t > 1;
+    let ye = if down_narrow {
+        crate::layers::moe::expert_gemm::moe_expert_gemv(
+            &act,
+            &off,
+            &bank.down,
+            &bank.down_scale,
+            slots,
+            spec.hidden,
+            spec.intermediate,
+            e,
+        )
+    } else {
+        gemm(
+            &act,
+            &bank.down,
+            &bank.down_scale,
+            spec.hidden,
+            spec.intermediate,
+        )
+    };
 
     // down 的 in 维（intermediate）被 TP 切分 ⇒ 每 rank 只算部分和。
     //
