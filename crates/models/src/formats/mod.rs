@@ -43,6 +43,8 @@ pub mod qwen4;
 pub mod qwen4_bank;
 pub mod qwen4_fp8;
 pub mod qwen4_load;
+pub mod qwen4_gguf;
+pub mod qwen4_gguf_source;
 pub mod qwen4_manifest;
 pub mod qwen4_ref;
 pub mod safetensors;

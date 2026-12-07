@@ -204,8 +204,15 @@ pub mod cubins {
 
 /// **f16 高精度六核资产**（与 bf16 同 shape/shared；键 = `<name>[_<tag>]_f16`）。
 pub mod cubins_f16 {
+    // 单包 `cargo check -p owl-models`（未统一 `device` feature 时）也要能编 ——
+    // 与上面 `cubins::asset` 同形：无 device 就等于"本档无资产"（`Option` 语义已定）。
+    #[cfg(feature = "device")]
     fn asset(name: &str) -> Option<&'static [u8]> {
         crate::family::cubins::gdn_asset(name)
+    }
+    #[cfg(not(feature = "device"))]
+    fn asset(_name: &str) -> Option<&'static [u8]> {
+        None
     }
     fn shaped(name: &str, tag: Option<&str>) -> Option<&'static [u8]> {
         match tag {

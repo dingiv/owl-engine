@@ -205,6 +205,15 @@ impl KvTable {
         let v = self.u64(key)?;
         u32::try_from(v).map_err(|_| format!("键 `{key}` 超 u32 域({v})"))
     }
+    /// `ARRAY` 的长度（**不物化元素**；`tokenizer.ggml.tokens` 有 24.8 万项）。
+    pub fn array_len(&self, key: &str) -> Result<Option<usize>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(GgufValue::Array(v)) => Ok(Some(v.len())),
+            Some(v) => Err(format!("键 `{key}` 不是数组（得 {}）", v.type_name())),
+        }
+    }
+
     pub fn opt_u32(&self, key: &str) -> Result<Option<u32>, String> {
         match self.opt_u64(key)? {
             None => Ok(None),
@@ -551,6 +560,29 @@ impl Gguf {
         let t = &self.tensors[ix];
         let s = (self.data_offset + t.offset) as usize;
         &self.map[s..s + t.nbytes as usize]
+    }
+
+    /// **提示内核预读一个张量**（`madvise(WILLNEED)`；零 CPU 拷贝，
+    /// 异步、不阻塞）。装载前把大张量先排进 I/O 队列 —— GGUF 的专家 bank
+    /// （16 GiB）冷盘直接 DMA 只有 0.7 GB/s，预读后走页缓存。
+    pub fn willneed(&self, ix: usize) {
+        let t = &self.tensors[ix];
+        self.map
+            .willneed((self.data_offset + t.offset) as usize, t.nbytes as usize);
+    }
+
+    /// 该张量区间的 resident 页占比（`mincore`；warm 时跳过预取）。
+    pub fn resident_ratio(&self, ix: usize) -> f32 {
+        let t = &self.tensors[ix];
+        self.map
+            .resident_ratio_range((self.data_offset + t.offset) as usize, t.nbytes as usize)
+    }
+
+    /// **同步预读**（`pread` 填页缓存；~2.1 GB/s/流，可多线程并行）。
+    pub fn readahead(&self, ix: usize) -> std::io::Result<()> {
+        let t = &self.tensors[ix];
+        self.map
+            .readahead((self.data_offset + t.offset) as usize, t.nbytes as usize)
     }
 
     /// 架构名(`general.architecture`;**必须在场** —— 无它无法选键面/超参)

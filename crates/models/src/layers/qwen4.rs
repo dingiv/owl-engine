@@ -357,6 +357,24 @@ impl Qwen4Model {
         enable_ple: bool,
         paged: Option<paged::PagedSpec>,
     ) -> Result<Self, ModelError> {
+        Self::new_full_src(cfg, plan, enable_ple, paged)
+    }
+
+    /// **逐键计划档**（GGUF）：`src` 在每个构造点按**完整键**被查询。
+    ///
+    /// 已接通全部吃计划的构造器：HC（down/up）、GDN（in_proj_qkv/z/a/b、out_proj、
+    /// conv1d）、QSA（qkv/o、indexer）、MoE（shared expert 的 gate/up/down，
+    /// `impl Into<PlanSource>`）、最终 HC 与 embed/head 保持 F16（键不在 layers.* 下）。
+    ///
+    /// **构造期尾声响亮拒**：逐键表里"模型问过但源没有"的键非空 ⇒ `Err`
+    /// （禁静默落 F16：那会让显存账静默失真，且数值错得无声无息）。
+    pub fn new_full_src<'a>(
+        cfg: &Qwen4Cfg,
+        src: impl Into<crate::module::PlanSource<'a>>,
+        enable_ple: bool,
+        paged: Option<paged::PagedSpec>,
+    ) -> Result<Self, ModelError> {
+        let src = src.into();
         let t = &cfg.text;
         if t.gdn.num_key_heads == 0 || t.gdn.num_value_heads % t.gdn.num_key_heads != 0 {
             return Err(ModelError::Msg(format!(
@@ -392,27 +410,29 @@ impl Qwen4Model {
             split_proj: true,
         };
         let mut layers = Vec::with_capacity(t.layer_types.len());
-        for kind in &t.layer_types {
+        for (i, kind) in t.layer_types.iter().enumerate() {
             // HC 低秩件跟随主干计划（Uniform 档：quant=w4* ⇒ 稠密 W4A16/marlin g128；
             // 形状 eligible ⇒ 每 token 从 640 MB 降到 160 MB）。
-            let hc_plan = plan;
-            let attn_hc = HyperConnection::new(
+            let ls = src.at_layer(i);
+            let attn_hc = HyperConnection::new_src(
                 crate::layers::hyper::HyperRole::Attention,
+                Some(i),
                 t.hc_count,
                 t.hidden_size,
                 t.hc_lowrank,
                 t.rms_norm_eps,
-                hc_plan,
+                ls,
             )
             .with_fusion(crate::layers::hyper::HcFusion::Fused);
-            let mlp_hc = HyperConnection::new(
+            let mlp_hc = HyperConnection::new_src(
                 crate::layers::hyper::HyperRole::Mlp,
+                Some(i),
                 t.hc_count,
                 t.hidden_size,
                 t.hc_lowrank,
                 t.rms_norm_eps,
-                hc_plan,
-             )
+                ls,
+            )
             .with_fusion(crate::layers::hyper::HcFusion::Fused);
             let mixer = match kind {
                 LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
@@ -422,7 +442,7 @@ impl Qwen4Model {
                     t.gdn.value_head_dim,
                     t.hidden_size,
                     t.rms_norm_eps,
-                    plan,
+                    ls,
                     gdn_options,
                 )),
                 LayerKind::IndexedAttention => {
@@ -442,7 +462,7 @@ impl Qwen4Model {
                         t.qsa.head_dim,
                         t.hidden_size,
                         t.rms_norm_eps,
-                        plan,
+                        ls,
                         Some(qsa_indexer),
                     )?)
                 }
@@ -453,9 +473,9 @@ impl Qwen4Model {
             let ffn = match paged.clone() {
                 // **Qwen4-35B-A3B 快速路**（2026-12-10）：MoE 层融合档只在这里开，
                 // 老路（MoeFusion::Off）保持给其它模型/回退用。
-                Some(ps) => FeedForward::moe_paged_merged(moe, plan, ps)
+                Some(ps) => FeedForward::moe_paged_merged(moe, ls, ps)
                     .with_moe_fusion(MoeFusion::Fused),
-                None => FeedForward::moe_merged(moe, plan).with_moe_fusion(MoeFusion::Fused),
+                None => FeedForward::moe_merged(moe, ls).with_moe_fusion(MoeFusion::Fused),
             };
             layers.push(Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn));
         }
@@ -499,11 +519,37 @@ impl Qwen4Model {
             }
             _ => (None, None),
         };
+        // **构造期尾声：未解析键响亮拒**（唯一消费点 —— 装载器不再自己判一遍）。
+        let miss = src.take_unresolved();
+        if !miss.is_empty() {
+            return Err(ModelError::Msg(format!(
+                "Qwen4Model: 计划表未解析键 {} 个（模型问过、源里没有；前 8：{:?}）",
+                miss.len(),
+                &miss[..miss.len().min(8)]
+            )));
+        }
+        // **embed / lm_head 走计划定形**（2026-12-13）：GGUF 档里 `token_embd` /
+        // `output` 本来就是量化块（Q5_K/Q6_K）⇒ 表槽 = **块字节**、查表/头 GEMM
+        // 在核内解量化（Qwen3.8-27B GGUF 的老路，`Model::new` 同源）。
+        // 早先硬编码 `new_untied`（F16 表）⇒ 装载期 CPU 整表解量化 **24 s**
+        // （708M 元素 ×2），是 61 s 启动的头号开销。
+        let conv = Qwen4Convention::new("model.language_model");
+        let embed = Embedding::new_untied_head_two_plans(
+            t.vocab_size,
+            t.vocab_size,
+            t.hidden_size,
+            src.at(
+                &crate::module::KeyConvention::embed_key(&conv, "weight"),
+                t.vocab_size,
+                t.hidden_size,
+            ),
+            src.head(t.vocab_size, t.hidden_size),
+        )?;
         Ok(Self {
-            embed: Embedding::new_untied(t.vocab_size, t.hidden_size),
+            embed,
             layers,
             final_hc,
-            keys: Qwen4Convention::new("model.language_model"),
+            keys: conv,
             hidden: t.hidden_size,
             hc: t.hc_count,
             vocab: t.vocab_size,

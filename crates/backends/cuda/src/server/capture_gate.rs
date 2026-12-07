@@ -27,6 +27,7 @@ pub(super) fn reject_closed(cmd: Command) {
         Command::MemsetZero { ack, .. } => closed!(ack),
         Command::Htod { ack, .. } => closed!(ack),
         Command::HtodChunk { ack, .. } => closed!(ack),
+        Command::HtodRaw { ack, .. } => closed!(ack),
         Command::HtodChunks { ack, .. } => closed!(ack),
         Command::AllocPinned { ack, .. } => closed!(ack),
         Command::PinnedPrewarm { ack, .. } => closed!(ack),
@@ -78,6 +79,7 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
     }
     let name = |c: &Command| match c {
         // E2 复合(分相计时标签;与 Command::kind() 同名单一真源)
+        Command::HtodRaw { .. } => "htod_raw",
         Command::DeviceSmCount { .. } => "device_sm_count",
         Command::DeviceArch { .. } => "device_arch",
         Command::BlockLedgerDump { .. } => "block_ledger_dump",
@@ -141,6 +143,7 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         Command::MemsetZero { ack, .. } => reject!(ack),
         Command::Htod { ack, .. } => reject!(ack),
         Command::HtodChunk { ack, .. } => reject!(ack),
+        Command::HtodRaw { ack, .. } => reject!(ack),
         Command::HtodChunks { ack, .. } => reject!(ack),
         Command::AllocPinned { ack, .. } => reject!(ack),
         Command::PinnedPrewarm { ack, .. } => reject!(ack),

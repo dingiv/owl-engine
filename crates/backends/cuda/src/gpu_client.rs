@@ -741,6 +741,28 @@ impl DeviceClient for GpuClient {
     /// **落 COMPUTE 流**(2026-10-17):与 trait 默认实现同口径(那里逐段走
     /// `upload_pinned_on(Compute)`;此前本覆写硬写 H2D = 两套规范)。语义面 =
     /// 搬入的内容随后就被计算读(参数面/存储搬回),同流 FIFO 即结构性有序。
+    /// **零拷贝 H2D（借用直发）**：直接把 `src` 的地址交给服务端
+    /// `memcpyHtoDAsync`，回执前同步流 ⇒ 返回时 `src` 已读完。CPU 零拷贝。
+    async fn htod_borrowed(
+        &mut self,
+        block: &Bytes,
+        offset_bytes: usize,
+        src: &[u8],
+    ) -> Result<(), ModelError> {
+        let id = block.id;
+        let host_ptr = src.as_ptr() as usize;
+        let len_bytes = src.len();
+        self.submit(move |ack| Command::HtodRaw {
+            block: id,
+            offset_bytes,
+            host_ptr,
+            len_bytes,
+            stream: STREAM_COMPUTE as u8,
+            ack,
+        })?
+        .await
+    }
+
     async fn htod_batch(&mut self, writes: &[(&Bytes, usize, &[u8])]) -> Result<(), ModelError> {
         let writes: Vec<(u64, usize, Vec<u8>)> = writes
             .iter()

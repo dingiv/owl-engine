@@ -197,6 +197,14 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // 两个 op_id 各一档:输出恒 U8 ⇒ `dt` 载不了输入档(与 QuantInt8Row* 同律)
         "gguf.quant_act_f16" => gguf::quant_act(DType::F16, ax(0), ax(1)),
         "gguf.quant_act_bf16" => gguf::quant_act(DType::BF16, ax(0), ax(1)),
+        // **专家 GEMM**（2026-12-13；槽间接 MMVQ）:aux = [ty, entries, rows]
+        "gguf.expert_gemm" => gguf::expert_gemm(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!("driver::resolve(\"gguf.expert_gemm\"): 未知 ggml 型码 {}", ax(0))
+            }),
+            ax(1),
+            ax(2),
+        ),
         // tiled 变体(v-head 列序;表 = `blk.N.ssm_out.perm` 虚拟键)
         "gguf.quant_act_f16_tiled" => gguf::quant_act_tiled(DType::F16, ax(0), ax(1)),
         "gguf.quant_act_bf16_tiled" => gguf::quant_act_tiled(DType::BF16, ax(0), ax(1)),
@@ -899,6 +907,29 @@ pub mod gguf {
             DType::F16 => KernelPick::of::<crate::ops::gguf::GgufQuantActF16Tiled>(shape),
             DType::BF16 => KernelPick::of::<crate::ops::gguf::GgufQuantActBf16Tiled>(shape),
             other => panic!("owl_gguf_quant_act_tiled 只有 f16/bf16 变体(dt={other:?})"),
+        }
+    }
+
+    /// **专家 GEMM**（2026-12-13；Qwen4 GGUF 点火）：槽间接 MMVQ。
+    /// 几何与分组专家族**同一布局**：`grid = (ceil(rows / n_warps), slots)`
+    /// （`n` = 槽数），一槽一支流处理自己的 entry 区间。
+    ///
+    /// 只列**有门**的型（Qwen4 UD-IQ4_XS：gate/up = IQ4_XS、down = Q4_K）。
+    /// 其余型 = 未移植 ⇒ 响亮 panic（禁静默回落 f32 参考）。
+    pub fn expert_gemm(ty: GgmlTy, n: usize, rows: usize) -> KernelPick {
+        let (grid, block) = fam::gemm_geom(n, rows);
+        let shape = Shape {
+            grid,
+            block,
+            smem: 0,
+        };
+        match ty {
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmIq4Xs>(shape),
+            GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmQ4K>(shape),
+            other => panic!(
+                "owl_gguf_expert_gemm: {} 未移植（已移植 = IQ4_XS/Q4_K；加型 = wrapper + spec + 本行）",
+                other.name()
+            ),
         }
     }
 
@@ -4624,7 +4655,11 @@ pub mod elems {
     pub fn hc_mix_gate_inject(dt: DType, t: usize, h: usize) -> KernelPick {
         assert!(matches!(dt, DType::F16), "hc_mix_gate_inject 仅有 f16 变体");
         assert!(t >= 1 && h >= 1, "hc_mix_gate_inject 要求 t,h >= 1");
-        let col = 512usize;
+        // ⚠ **列段宽必须与核内一致**（2026-12-12 定位）：核里 `col = (t > 16) ? 512 : 256`
+        // （decode/verify 档一列一线程；prefill 档 8 列/线程），grid.y 若固定按 512
+        // 算，t ≤ 16 时只覆盖前 h/2 列 ⇒ 另一半 `mixed` 仍是 uninit（TP2 上
+        // `up_mix` 不可用、落本核时 = 整段乱码）。
+        let col = if t > 16 { 512usize } else { 256usize };
         KernelPick::of::<crate::ops::elems::HcMixGateInjectF16>(Shape {
             grid: (t as u32, h.div_ceil(col) as u32, 1),
             block: (256, 1, 1),

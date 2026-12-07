@@ -819,7 +819,23 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             spec.with_rank(rank)
         };
         let spec = spec.with_cpu_share(cpu.is_some());
-        self.load_qwen4_impl(dir, enable_ple, Some(spec), cpu).await
+        self.load_qwen4_impl(Qwen4Src::Dir(dir), enable_ple, Some(spec), cpu)
+            .await
+    }
+
+    /// **Qwen4 GGUF 档**（2026-12-13，点火入口）：单文件（可 split）直读，
+    /// 专家全驻留（K=E，槽 bank = 3D 专家张量原样字节）。
+    ///
+    /// `first_shard` = `…-00001-of-0000N.gguf`（或目录：自动挑首片）。
+    /// 同目录须有 tokenizer（`tokenizer-compat/tokenizer.json` 或 `tokenizer.json`，
+    /// `ms download Qwen/Qwen4-35B-A3B --include "tokenizer*" …` 即可补齐）。
+    pub async fn load_qwen4_gguf(
+        &mut self,
+        first_shard: &Path,
+        enable_ple: bool,
+    ) -> Result<LoadedModel> {
+        self.load_qwen4_impl(Qwen4Src::Gguf(first_shard), enable_ple, None, None)
+            .await
     }
 
     /// `enable_ple = false` = P0 smoke（不装载/不注入 PLE；输出非官方语义）。
@@ -828,16 +844,17 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         dir: &Path,
         enable_ple: bool,
     ) -> Result<LoadedModel> {
-        self.load_qwen4_impl(dir, enable_ple, None, None).await
+        self.load_qwen4_impl(Qwen4Src::Dir(dir), enable_ple, None, None).await
     }
 
     async fn load_qwen4_impl(
         &mut self,
-        dir: &Path,
+        src: Qwen4Src<'_>,
         enable_ple: bool,
         paged: Option<owl_models::layers::moe::paged::PagedSpec>,
         cpu: Option<PagedCpuCfg>,
     ) -> Result<LoadedModel> {
+        let dir = src.tokenizer_dir();
         if self.mmproj.is_some() {
             return Err(ModelError::Msg(
                 "Qwen4 loader: mmproj 未接线（视觉塔只从检查点 model.visual.* 装；\
@@ -850,12 +867,56 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 "Qwen4 loader: lm_head 词表切未接线（tp_vocab_split 请关）".into(),
             ));
         }
-        let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
+        // **源分家**（2026-12-13）：HF 目录 = config.json；GGUF = 文件 KV（`to_qwen4_cfg`）。
+        let gguf_src = match src {
+            Qwen4Src::Gguf(p) => Some(std::sync::Arc::new(
+                owl_models::formats::qwen4_gguf_source::Qwen4GgufSource::open(p)?,
+            )),
+            Qwen4Src::Dir(_) => None,
+        };
+        let cfg = match (&gguf_src, src) {
+            (Some(g), _) => g.kv().to_qwen4_cfg()?,
+            (None, Qwen4Src::Dir(d)) => {
+                owl_models::formats::qwen4::Qwen4Cfg::from_path(&d.join("config.json"))?
+            }
+            (None, Qwen4Src::Gguf(_)) => unreachable!("gguf_src 与 src 同源"),
+        };
         let local = cfg.sharded(self.slice.0, self.slice.1)?;
         let dtype = owl_iface::contract::Dtype::F16;
         let ctx = self.shard_ctx(dtype);
         let paged_for_build = paged.clone();
-        let (mut qmodel, manifest) = match paged {
+        // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
+        let gguf_spec = match &gguf_src {
+            Some(g) => Some(owl_models::formats::qwen4_load::qwen4_gguf_paged_spec(g)?),
+            None => None,
+        };
+        // **专家 bank 的源页并行预读**（GGUF）：16.25 GiB 冷盘单流只有
+        // 0.55–0.7 GB/s（页错误串行）⇒ 24 s；4 流聚合 2.2 GB/s（本盘实测天花板）
+        // ⇒ 与主干装载重叠后约 7–8 s，之后 DMA 走页缓存。
+        // 预读 = `pread` 填页缓存（I/O 提示，**不进数据通路**）；DMA 仍是
+        // `htod_borrowed`（零 CPU 拷贝）。
+        // **后台预读**：与主干装载并行（主干 ~7 s，预取 ~3.6 s ⇒ 完全掩盖）
+        let prefetch_handle = gguf_src.as_ref().map(|g| {
+            let g = std::sync::Arc::clone(g);
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                let (n, bytes) = g.prefetch_experts_parallel(4);
+                eprintln!(
+                    "[gguf-prefetch] {n} 个专家张量预读 {:.2} GiB / {:.2}s（{:.2} GB/s，resident={:.2}）",
+                    bytes as f64 / (1u64 << 30) as f64,
+                    t0.elapsed().as_secs_f64(),
+                    bytes as f64 / 1e9 / t0.elapsed().as_secs_f64().max(1e-9),
+                    g.experts_resident_ratio()
+                );
+            })
+        });
+        let (mut qmodel, manifest) = if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
+            owl_models::formats::qwen4_load::load_qwen4_gguf_from(
+                g, self.face, &ctx, enable_ple, Some(spec.clone()),
+            )
+            .await?
+        } else {
+            match paged {
             Some(spec) => {
                 owl_models::formats::qwen4_load::load_qwen4_dir_paged_head(
                     dir,
@@ -879,8 +940,24 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 )
                 .await?
             }
+            }
         };
-        if let Some(spec) = paged_for_build {
+        if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
+            // 预读线程必须在 DMA 前收口（否则 DMA 与预读抢 I/O）
+            if let Some(h) = prefetch_handle {
+                let tj = std::time::Instant::now();
+                let _ = h.join();
+                eprintln!("[gguf-prefetch] join {:.2}s", tj.elapsed().as_secs_f64());
+            }
+            // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）
+            let tb = std::time::Instant::now();
+            let runtime = crate::mem::expert_pool::build_qwen4_paged_gguf(
+                self.face, g, &local, spec.clone(),
+            )
+            .await?;
+            eprintln!("[gguf-bank] 建 bank+attach 前耗时 {:.2}s", tb.elapsed().as_secs_f64());
+            qmodel.attach_paged(runtime)?;
+        } else if let Some(spec) = paged_for_build {
             let mut runtime = crate::mem::expert_pool::build_qwen4_paged(
                 self.face, dir, &cfg, &local, spec, self.slice,
             )
@@ -909,10 +986,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         // 分片参数与主干同一 `(slice_id, shard)`（qkv/proj/MLP/merger 切，
         // patch/pos/norm 复制）。
         let vlm = if self.vision {
-            let raw = std::fs::read(dir.join("config.json")).map_err(|e| {
+            let hf = src.hf_dir()?;
+            let raw = std::fs::read(hf.join("config.json")).map_err(|e| {
                 ModelError::Msg(format!(
                     "Qwen4 视觉装载:config.json 读取失败({}): {e}",
-                    dir.display()
+                    hf.display()
                 ))
             })?;
             let vcfg = {
@@ -924,7 +1002,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // 输入契约，不是服务面的自由参数。没有这份 config 就无法确定
             // resize/patchify 口径 ⇒ 拒启；与塔几何或引擎实现面不一致也拒启
             // （否则塔会静默收错形状/错归一化的像素）。
-            let pp_path = dir.join("preprocessor_config.json");
+            let pp_path = hf.join("preprocessor_config.json");
             let pp_raw = std::fs::read(&pp_path).map_err(|e| {
                 ModelError::Msg(format!(
                     "视觉装载:{} 读取失败({e})——图像预处理契约不可确定",
@@ -971,10 +1049,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // `.weight_scale`（`ple_embedding.ngram_embedding.weight_scale`）⇒
             // detect 会把它当成 pack-quantized 半套而响亮拒；目录还带 PLE 的
             // I64 偏移表 ⇒ 必须走 `open_dir_allow_metadata`（I64/BOOL 不进索引）。
-            let src =
-                owl_models::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(dir)?;
+            let tsrc =
+                owl_models::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(hf)?;
             let t_vision = std::time::Instant::now();
-            load_component(self.face, &tower, &src, topts).await?;
+            load_component(self.face, &tower, &tsrc, topts).await?;
             owl_shared::log_info!(
                 "boot",
                 "Qwen4 视觉塔已装：model.visual.* {:.2}s（每 rank 复制，无 TP 切分/AR）",
@@ -1021,9 +1099,16 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let ple = match enable_ple.then(|| local.text.ple.as_ref()).flatten() {
             None => None,
             Some(c) => {
-                let layout = owl_models::formats::qwen4_load::load_ple_layout(dir, &cfg)?;
+                let hf = src.hf_dir().map_err(|_| {
+                    ModelError::Msg(
+                        "Qwen4 GGUF: PLE 表尚未接（IQ4_NL 内嵌在 GGUF，需按行 lazy mmap）\
+                         —— 首版点火请 `enable_ple = false`"
+                            .into(),
+                    )
+                })?;
+                let layout = owl_models::formats::qwen4_load::load_ple_layout(hf, &cfg)?;
                 Some(PleLoad {
-                    dir: dir.to_path_buf(),
+                    dir: hf.to_path_buf(),
                     cfg: c.clone(),
                     layout,
                     table: self.ple_table,
@@ -1235,6 +1320,37 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
 ///
 /// ```text
 /// magic "STRP" | u32 version=1 | u32 n_layers | u32 n_experts |
+/// **Qwen4 的权重来源**（2026-12-13）：HF 目录 vs GGUF 单文件（可 split）。
+#[derive(Clone, Copy, Debug)]
+pub enum Qwen4Src<'a> {
+    /// HF / AWQ / FP8 目录（`config.json` + safetensors）
+    Dir(&'a Path),
+    /// GGUF 首片文件（tokenizer 取**同目录**；视觉/PLE 表仍需 HF 目录）
+    Gguf(&'a Path),
+}
+
+impl Qwen4Src<'_> {
+    /// tokenizer 所在目录（GGUF 与 `.gguf` 同目录）。
+    fn tokenizer_dir(&self) -> &Path {
+        match self {
+            Self::Dir(p) => p,
+            Self::Gguf(p) => p.parent().unwrap_or(Path::new(".")),
+        }
+    }
+
+    /// 需要 HF 目录的件（视觉塔 / PLE 表）用的目录；GGUF 档**响亮拒**。
+    fn hf_dir(&self) -> Result<&Path> {
+        match self {
+            Self::Dir(p) => Ok(p),
+            Self::Gguf(_) => Err(ModelError::Msg(
+                "Qwen4 GGUF: 本件需要 HF 目录（视觉塔走 `model.visual.*`、PLE 表是 safetensors \
+                 分片），GGUF 档请关掉对应开关（首版点火 = 纯文本 + PLE off）"
+                    .into(),
+            )),
+        }
+    }
+}
+
 /// u32 want | u32 n_ranked | n_ranked × (u16 layer, u16 expert)
 /// ```
 ///

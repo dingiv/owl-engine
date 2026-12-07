@@ -1086,6 +1086,14 @@ impl GpuServer {
                 stream,
                 ack,
             } => self.handle_htod_chunk(block, offset_bytes, data, stream, ack),
+            Command::HtodRaw {
+                block,
+                offset_bytes,
+                host_ptr,
+                len_bytes,
+                stream,
+                ack,
+            } => self.handle_htod_raw(block, offset_bytes, host_ptr, len_bytes, stream, ack),
             Command::AllocPinned { bytes, name, ack } => self.handle_alloc_pinned(bytes, name, ack),
             Command::PinnedPrewarm { bytes, seg, ack } => {
                 self.handle_pinned_prewarm(bytes, seg, ack)

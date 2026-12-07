@@ -101,6 +101,60 @@ gguf_gemm_spec!(GgufGemmIq2Xs, crate::family::gguf::GEMM_Iq2Xs);
 gguf_gemm_spec!(GgufGemmIq2S, crate::family::gguf::GEMM_Iq2S);
 gguf_gemm_spec!(GgufGemmIq1S, crate::family::gguf::GEMM_Iq1S);
 
+// ---- **专家 GEMM（槽间接 MMVQ）**（2026-12-13；Qwen4 GGUF 点火）----------
+//
+// 槽序与 `.cu` 实例逐参对位：
+//   `weights[U8,2]` = **槽 bank**〔`slots·rows`, `row_bytes`〕（逐槽整块）
+//   `xq[U8,2]`      = dispatch 序的 q8_1 激活〔`entries`, `k_padded/32`〕
+//   `off[F32,1]`    = 〔`slots+1`〕分组派发区间（本族统一接口）
+//   `src_row[F32,1]`= 〔`entries`〕A 行 gather（`gsrc=0` 时不读）
+//   `out[F16,2]`    = 〔`entries`, `out_ld`〕；`out_off` 选列窗
+//   标量：n(=slots), entries, rows, k, k_padded, out_off, out_ld, gsrc
+
+/// `owl_gguf_expert_gemm_iq4xs` —— 专家 GEMM（IQ4_XS）
+pub struct GgufExpertGemmIq4Xs;
+/// `owl_gguf_expert_gemm_q4k` —— 专家 GEMM（Q4_K）
+pub struct GgufExpertGemmQ4K;
+
+const EXPERT_GEMM_PARAMS: &[Param] = &[
+    // 槽 bank：二维字节块（逐槽整块；槽内行宽由型定）
+    Param::t_in("weights", Dtype::U8, 2),
+    // dispatch 序的 q8_1 激活
+    Param::t_in("xq", Dtype::U8, 2),
+    // 分组派发区间（`off[slot]..off[slot+1]`）
+    Param::t_in("off", Dtype::F32, 1),
+    // A 行 gather（可空 = entry 自身行）
+    Param::t_in("src_row", Dtype::F32, 1),
+    Param::t_out("out", Dtype::F16, 2),
+    Param::i32("n"),
+    Param::i32("entries"),
+    Param::i32("rows"),
+    Param::i32("k"),
+    Param::i32("k_padded"),
+    Param::i32("out_off"),
+    Param::i32("out_ld"),
+    // `gsrc` = A 行 gather 开关（运行时标量；本仓无空指针通道）
+    Param::i32("gsrc"),
+];
+
+macro_rules! gguf_expert_gemm_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::EXPERT_GEMM_SRC;
+            const PARAMS: &'static [Param] = EXPERT_GEMM_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            // 纯读：槽 bank / q8_1 缓冲均在池，核内零分配
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gguf_expert_gemm_spec!(GgufExpertGemmIq4Xs, crate::family::gguf::EXPERT_GEMM_IQ4XS);
+gguf_expert_gemm_spec!(GgufExpertGemmQ4K, crate::family::gguf::EXPERT_GEMM_Q4K);
+
 // ---- **head 版 int8-MMA MMQ**(W-2f;设计 §二十二)---------------------------
 //
 // 槽序与 `.cu` 实例逐参对位:
@@ -630,6 +684,9 @@ pub static GEMM_IQ2XXS: KernelMeta = meta_of::<GgufGemmIq2Xxs>();
 pub static GEMM_IQ2XS: KernelMeta = meta_of::<GgufGemmIq2Xs>();
 pub static GEMM_IQ2S: KernelMeta = meta_of::<GgufGemmIq2S>();
 pub static GEMM_IQ1S: KernelMeta = meta_of::<GgufGemmIq1S>();
+// **专家 GEMM**（槽间接 MMVQ；2026-12-13）：Qwen4 routed expert
+pub static EXPERT_GEMM_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmIq4Xs>();
+pub static EXPERT_GEMM_Q4K: KernelMeta = meta_of::<GgufExpertGemmQ4K>();
 
 pub static QUANT_ACT_F16: KernelMeta = meta_of::<GgufQuantActF16>();
 pub static QUANT_ACT_BF16: KernelMeta = meta_of::<GgufQuantActBf16>();

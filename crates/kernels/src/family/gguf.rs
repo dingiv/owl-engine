@@ -253,6 +253,13 @@ pub const GEMM_SRC: &str = "cu/gguf/gguf_gemm.cu";
 /// 激活量化源的资产 id
 pub const QUANT_SRC: &str = "cu/gguf/gguf_quant.cu";
 
+/// **专家 GEMM 资产 id**（2026-12-13；槽间接 MMVQ，Qwen4 GGUF 点火）
+pub const EXPERT_GEMM_SRC: &str = "cu/gguf/gguf_expert.cu";
+/// 专家 GEMM 入口（IQ4_XS；Qwen4 routed gate/up）
+pub const EXPERT_GEMM_IQ4XS: &str = "owl_gguf_expert_gemm_iq4xs";
+/// 专家 GEMM 入口（Q4_K；Qwen4 routed down）
+pub const EXPERT_GEMM_Q4K: &str = "owl_gguf_expert_gemm_q4k";
+
 /// GEMM 入口(q8_0)
 pub const GEMM_Q8_0: &str = "owl_gguf_gemm_q8_0";
 /// GEMM 入口(Q4_K)

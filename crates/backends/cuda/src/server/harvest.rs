@@ -438,6 +438,55 @@ impl GpuServer {
         }
     }
 
+    /// **零拷贝 H2D（借用直发 + 同步回执）**（2026-12-13）。
+    ///
+    /// 契约：`host_ptr..host_ptr+len` 在**本函数返回前**有效（调用方 await 本命令；
+    /// 服务端在 ack 前 `cuStreamSynchronize`，故回执即"已读完"）。
+    pub(super) fn handle_htod_raw(
+        &mut self,
+        block: u64,
+        offset_bytes: usize,
+        host_ptr: usize,
+        len_bytes: usize,
+        stream_id: u8,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        if host_ptr == 0 || len_bytes == 0 {
+            return ack.send(Err(ModelError::Msg(
+                "htod_raw: host_ptr/len 非法（空指针或零长）".into(),
+            )));
+        }
+        let stream = match self.ctx().stream(stream_id as u64) {
+            Ok(s) => s.clone(),
+            Err(e) => return ack.send(Err(e)),
+        };
+        if let Err(e) = self
+            .ctx()
+            .check_range(block, offset_bytes, len_bytes, "htod-raw")
+        {
+            return ack.send(Err(e));
+        }
+        if let Err(e) = self.ctx_mut().wait_zeroing(block, stream_id as u64) {
+            return ack.send(Err(e));
+        }
+        let dptr = match self.ctx().block_ptr(block, &stream) {
+            Ok((p, _)) => p,
+            Err(e) => return ack.send(Err(e)),
+        };
+        // SAFETY：借用契约见函数注（调用方 await 到回执）。
+        let src = unsafe { std::slice::from_raw_parts(host_ptr as *const u8, len_bytes) };
+        if let Err(e) = unsafe {
+            memcpy_htod_async(dptr + offset_bytes as u64, src, stream.cu_stream())
+        } {
+            return ack.send(Err(ModelError::Msg(format!("htod raw async: {e:?}"))));
+        }
+        // **借用安全**：同步流 ⇒ 回执时驱动/设备已读完 host 缓冲
+        if let Err(e) = stream.synchronize() {
+            return ack.send(Err(ModelError::Msg(format!("htod raw sync: {e:?}"))));
+        }
+        ack.send(Ok(()));
+    }
+
     pub(super) fn handle_htod_chunk(
         &mut self,
         block: u64,

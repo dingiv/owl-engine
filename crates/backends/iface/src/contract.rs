@@ -910,6 +910,39 @@ pub trait DeviceClient: Send {
         }
     }
 
+    /// **零拷贝 H2D（借用直发；同步语义）**（2026-12-13）。
+    ///
+    /// 与 [`Self::htod_batch`] 的区别：**调用方不交出所有权** —— GPU 面直接拿
+    /// `src` 的 host 地址发 `memcpyHtoDAsync`，CPU 零拷贝；回执前服务端
+    /// `cuStreamSynchronize` ⇒ 返回时 `src` 已可安全释放（借用契约由本方法的
+    /// "await 到完成"保证）。
+    ///
+    /// 为什么需要（实测）：16 GiB 的专家 bank 走 `htod_batch` 时，客户端
+    /// `to_vec` 一次 + 服务端 pinned staging 再拷一次 ⇒ **32 GiB 的 CPU memcpy**
+    /// （GGUF 装载 34 s 的地板就是这个，不是磁盘也不是 PCIe）。
+    ///
+    /// 缺省实现 = pinned 租约 + 拷贝（语义等价；只有 GPU 面能真零拷贝）。
+    fn htod_borrowed(
+        &mut self,
+        block: &Bytes,
+        offset_bytes: usize,
+        src: &[u8],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        let dst = block.clone();
+        let off = offset_bytes;
+        let len = src.len();
+        let owned = src.to_vec();
+        async move {
+            let mut lease = self.alloc_pinned(len, "iface:htod_borrowed").await?;
+            lease.slice_bytes_mut()[..len].copy_from_slice(&owned);
+            self.upload_pinned_on(UpStream::Compute, lease, &dst, off, len)
+                .await
+        }
+    }
+
     /// **swap = 一条原子命令**(设计卷 §15;2026-10-16):N 片一次提交、一次 ack。
     ///
     /// 语义:

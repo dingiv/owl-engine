@@ -31,6 +31,7 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
             .collect()
     };
     match cmd {
+        Command::HtodRaw { stream, .. } => E::new("htod_raw", stream_label(*stream)),
         Command::DeviceSmCount { .. } => E::new("device_sm_count", ""),
         Command::DeviceArch { .. } => E::new("device_arch", ""),
         Command::BlockLedgerDump { .. } => E::new("block_ledger_dump", ""),
@@ -199,7 +200,9 @@ pub(super) fn cmd_stream(c: &Command) -> u8 {
         Command::Htod { stream, .. } => 1u8 << (*stream as usize),
         // **上传落点流由命令自述**(2026-10-17):参数面走 COMPUTE(同流有序),
         // 批量面走 H2D(重叠优先);记账/审计据此上屏
-        Command::HtodChunk { stream, .. } | Command::HtodChunks { stream, .. } => {
+        Command::HtodChunk { stream, .. }
+        | Command::HtodChunks { stream, .. }
+        | Command::HtodRaw { stream, .. } => {
             1u8 << (*stream as usize)
         }
         Command::UploadPinned { stream, .. } => 1u8 << (*stream as usize),

@@ -181,6 +181,20 @@ pub enum Command {
         stream: u8,
         ack: Ack<Result<(), ModelError>>,
     },
+    /// host(原指针) → device **零拷贝直发**（2026-12-13；装载期大张量）。
+    ///
+    /// 与 [`Command::HtodChunks`] 的差别：后者在客户端 `to_vec` + 服务端 pinned
+    /// staging 各拷一次（16 GiB → 32 GiB CPU memcpy）；本命令直接把调用方的
+    /// host 指针交给 `memcpyHtoDAsync`，**CPU 零拷贝**，并在回执前同步流
+    /// （借用安全：返回即 src 可释放）。
+    HtodRaw {
+        block: u64,
+        offset_bytes: usize,
+        host_ptr: usize,
+        len_bytes: usize,
+        stream: u8,
+        ack: Ack<Result<(), ModelError>>,
+    },
     /// host → device **批量分块写入**(S1):decode 每步多槽装填合一次
     /// 命令/一次往返 —— 保序协议不变(单 ack = 全部写完,launch 才发);
     /// server 逐写池化码头 + H2D 流序,末尾单 notify
@@ -401,6 +415,7 @@ impl Command {
             Self::UploadAndLaunch { .. } => "upload_and_launch",
             Self::LaunchAndHarvest { .. } => "launch_and_harvest",
             Self::HtodChunk { .. } => "htod_chunk",
+            Self::HtodRaw { .. } => "htod_raw",
             Self::HtodChunks { .. } => "htod_chunks",
             Self::AllocPinned { .. } => "alloc_pinned",
             Self::PinnedPrewarm { .. } => "pinned_prewarm",
@@ -454,6 +469,7 @@ impl Command {
             Self::LaunchAndHarvest { ack, .. } => ack.created_at(),
             Self::MemsetZero { ack, .. } => ack.created_at(),
             Self::HtodChunk { ack, .. } => ack.created_at(),
+            Self::HtodRaw { ack, .. } => ack.created_at(),
             Self::HtodChunks { ack, .. } => ack.created_at(),
             Self::AllocPinned { ack, .. } => ack.created_at(),
             Self::PinnedPrewarm { ack, .. } => ack.created_at(),

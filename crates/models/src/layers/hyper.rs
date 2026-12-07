@@ -26,6 +26,7 @@
 use crate::contract::Dtype;
 use crate::layers::{narrow_strided, scale16};
 use crate::layers::linear::Linear;
+use crate::module::PlanSource;
 use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, Weight};
 use crate::ops::SemanticKernel;
 use crate::TensorOps;
@@ -119,6 +120,27 @@ impl HyperConnection {
         eps: f32,
         plan: QuantPlan,
     ) -> Self {
+        // 旧档：全模型同一定形依据（`QuantPlan` 经 From 直落 Uniform 臂）
+        Self::new_src(role, None, hc, hidden, lowrank, eps, plan)
+    }
+
+    /// **逐键计划档**（GGUF）：`layer = Some(i)` ⇒ 用完整键问选择器；
+    /// `None` ⇒ 模块级单件（head / final mixer，键无 `layers.N.` 前缀）。
+    pub fn new_src<'a>(
+        role: HyperRole,
+        layer: Option<usize>,
+        hc: usize,
+        hidden: usize,
+        lowrank: usize,
+        eps: f32,
+        src: impl Into<PlanSource<'a>>,
+    ) -> Self {
+        let src = match layer {
+            // 层内件：绑定层号后 `of()` 自动拼全键
+            Some(i) => src.into().at_layer(i),
+            // 模块级单件（head / final mixer）：键无 `layers.N.`，用第 0 层占位
+            None => src.into(),
+        };
         assert!(hc > 1, "HyperConnection: hc 必须 > 1");
         assert!(
             hidden > 0 && lowrank > 0,
@@ -126,7 +148,9 @@ impl HyperConnection {
         );
         assert!(eps.is_finite() && eps > 0.0, "HyperConnection: eps 非法");
         let width = hc * hidden;
-        let mut down = Linear::new(role.down_key(), lowrank, width, plan);
+        let down_plan = src.of(role.down_key(), lowrank, width);
+        let up_plan = src.of(role.up_key(), width, lowrank);
+        let mut down = Linear::new(role.down_key(), lowrank, width, down_plan);
         // HC down 的 scale_silu 可折进隔离版 Marlin 最终 C 写回；
         // 仅 AWQ Marlin 臂生效，m=1 的 g32 GEMV 仍走外部 scale_silu。
         down.set_marlin_scale_silu(1.0 / hc as f32);
@@ -136,7 +160,7 @@ impl HyperConnection {
             // 低秩件按计划走（`W4A16` ⇒ marlin g128；其余计划回落 F16）：
             // `Linear::new` 内部按 `marlin_eligible` 分流，形状不符自动留 F16。
             down,
-            up: Linear::new(role.up_key(), width, lowrank, plan),
+            up: Linear::new(role.up_key(), width, lowrank, up_plan),
             block_inject: role.block_key().map(|k| Weight::new(k, vec![hc, width])),
             hc,
             hidden,

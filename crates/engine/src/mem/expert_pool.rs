@@ -26,8 +26,8 @@ use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::formats::qwen4_load::open_qwen4_source_sharded;
 use owl_models::layers::moe::expert_gemm::F8_SCALE_BLOCK;
 use owl_models::layers::moe::paged::{
-    AwqBankTensors, AwqHostBank, PagedExpertLayer, PagedHost, PagedHostBank, PagedQuant,
-    PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
+    AwqBankTensors, AwqHostBank, GgufBankTensors, GgufHostBank, PagedExpertLayer, PagedHost,
+    PagedHostBank, PagedQuant, PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
 };
 use owl_models::layers::moe::paged_cpu::{AwqHostPtrs, HostRegion};
 use owl_models::layers::moe::ExpertBankTensors;
@@ -306,7 +306,130 @@ pub(crate) async fn build_qwen4_paged<D: DeviceClient>(
         PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => {
             build_awq(face, &src, local, spec, slice).await
         }
+        PagedQuant::Gguf(_) => Err(ModelError::Msg(
+            "Paged Experts: GGUF 档必须走 `build_qwen4_paged_gguf`（源是 Qwen4GgufSource，\
+             不是 AWQ 目录）"
+                .into(),
+        )),
     }
+}
+
+/// **GGUF 档的 Paged Experts 构建**（2026-12-13；Qwen4 GGUF 点火）。
+///
+/// 形态 = **K=E 全驻留**：槽 bank 的每件就是整张 3D 专家张量的原样字节
+/// （GGML 专家是最外维 ⇒ `[E·rows, row_bytes]` 逐槽整块，已由源侧
+/// `expert_facts` 断言连续性），播种 = 一次 `htod_batch` 的 DMA 搬运，
+/// **零解量化、零 CPU 拷贝**。
+///
+/// 搬页档（K<E）尚未移植：`PagedSpec::new_with_quant` 已在构造期拒。
+pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
+    face: &mut D,
+    src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+) -> Result<PagedRuntime, ModelError> {
+    let t = &local.text;
+    let layers_n = t.num_hidden_layers;
+    let h = t.hidden_size;
+    let i = t.moe.intermediate_size;
+    let (e, k) = (spec.experts, spec.slots);
+    let PagedQuant::Gguf(_tys) = spec.quant else {
+        return Err(ModelError::Msg("build_qwen4_paged_gguf: 本档不是 GGUF".into()));
+    };
+    if t.moe.num_experts != e {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts(gguf): PagedSpec.experts {e} ≠ cfg.num_experts {}",
+            t.moe.num_experts
+        )));
+    }
+    if k != e {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts(gguf): 只接 K=E 全驻留（得 slots {k} < experts {e}）"
+        )));
+    }
+    let kv = src.kv();
+    let mut out = Vec::with_capacity(layers_n);
+    let mut slot_total = 0usize;
+    let (mut t_alloc, mut t_htod, mut t_state, mut t_map) = (0f64, 0f64, 0f64, 0f64);
+    for l in 0..layers_n {
+        let tag = |what: &str| format!("paged.gguf.{what}.{l}");
+        // 三投影的整张 3D 字节（= 槽 bank 的逐槽整块序列）
+        let mut parts: Vec<(Bytes, usize, usize, TensorOps)> = Vec::with_capacity(3);
+        for (proj, rows, cols) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
+            let tm = std::time::Instant::now();
+            let ef = kv.expert_facts(src.set(), l, proj)?;
+            if ef.ff != rows || ef.inner != cols || ef.experts != e {
+                return Err(ModelError::Msg(format!(
+                    "Paged Experts(gguf): 层 {l} {proj} 几何 {}×{}×E{} ≠ 期望 {rows}×{cols}×E{e}",
+                    ef.ff, ef.inner, ef.experts
+                )));
+            }
+            t_map += tm.elapsed().as_secs_f64();
+            let all = src.set().tensor_bytes(&ef.phys).ok_or_else(|| {
+                ModelError::Msg(format!("Paged Experts(gguf): 层 {l} {proj} 无字节"))
+            })?;
+            let want = e * ef.expert_bytes;
+            if all.len() != want {
+                return Err(ModelError::Msg(format!(
+                    "Paged Experts(gguf): 层 {l} {proj} 字节 {} ≠ E{e} × {}/专家 = {want}",
+                    all.len(),
+                    ef.expert_bytes
+                )));
+            }
+            let t0 = std::time::Instant::now();
+            let blk = device_segment(face, want, &tag(proj)).await?;
+            t_alloc += t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            // **零拷贝 DMA**（2026-12-13）：把 mmap 的地址直接交给
+            // `memcpyHtoDAsync`（`htod_borrowed`，回执前同步流）。
+            // 旧路 `htod_batch` 会「客户端 to_vec + 服务端 pinned staging 拷贝」
+            // 各来一次 —— 16 GiB 的 bank 就是 32 GiB 的 CPU memcpy，实测 34 s
+            // （0.47 GB/s）；本路只剩磁盘读 + PCIe，CPU 零拷贝。
+            const PIECE: usize = 64 << 20;
+            let mut off = 0usize;
+            while off < all.len() {
+                let n = PIECE.min(all.len() - off);
+                face.htod_borrowed(&blk, off, &all[off..off + n])
+                    .await
+                    .map_err(|err| {
+                        ModelError::Msg(format!(
+                            "Paged Experts(gguf): 层 {l} {proj} 播种失败（@{off}）: {err}"
+                        ))
+                    })?;
+                off += n;
+            }
+            t_htod += t1.elapsed().as_secs_f64();
+            slot_total += want;
+            let t_ops = TensorOps::of_block(blk.id, Dtype::U8, vec![e * rows, ef.row_bytes]);
+            parts.push((blk, rows, ef.row_bytes, t_ops));
+        }
+        let ts = std::time::Instant::now();
+        let state = build_state(face, &tag, e, k, None).await?;
+        t_state += ts.elapsed().as_secs_f64();
+        let [g, u, d] = [&parts[0], &parts[1], &parts[2]];
+        out.push(PagedExpertLayer {
+            // K=E：host 字段只做形状占位（`all_resident()` 不读 host bank）
+            host: PagedHost::Gguf(GgufHostBank {
+                gate: g.3.clone(),
+                up: u.3.clone(),
+                down: d.3.clone(),
+            }),
+            slot: PagedSlot::Gguf(GgufBankTensors {
+                gate: g.3.clone(),
+                up: u.3.clone(),
+                down: d.3.clone(),
+            }),
+            state,
+            cpu_share: None,
+        });
+    }
+    // 分相直出（测试构建里 `log_info!` 被编译期剔除 ⇒ 装载账必须 eprintln）
+    eprintln!(
+        "[gguf-bank] {layers_n} 层 × E{e}→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
+         · state {t_state:.2}s · map {t_map:.2}s",
+        slot_total as f64 / (1u64 << 30) as f64
+    );
+    Ok(PagedRuntime { spec, layers: out })
 }
 
 /// FP8 六段（e4m3 + 128×128 scale）。

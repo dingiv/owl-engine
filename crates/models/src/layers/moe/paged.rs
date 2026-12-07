@@ -99,6 +99,19 @@ pub struct MoeDispatch {
 impl MoeDispatch {
     /// 由构造期几何/量化自动生成；不做运行时试探。
     pub fn for_model(spec: &MoeSpec, paged: &PagedSpec) -> Self {
+        // GGUF 档：一条 entry 一发 MMVQ（`expert_gguf_gemm`），不参与
+        // AWQ/FP8 的融合/gather 分派 —— 表只用于日志与断言。
+        if matches!(paged.quant, PagedQuant::Gguf(_)) {
+            return Self {
+                use_src_row: false,
+                gate_up_small: GateUpArm::Separate,
+                gate_up_mid: GateUpArm::Separate,
+                gate_up_large: GateUpArm::Separate,
+                down_small: DownArm::Grouped,
+                down_mid: DownArm::Grouped,
+                down_large: DownArm::Grouped,
+            };
+        }
         let awq = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8);
         let a8 = matches!(paged.quant, PagedQuant::AwqG32A8);
         let cols = spec.hidden;
@@ -185,6 +198,40 @@ pub enum PagedQuant {
     /// AWQ-INT4 g32 × **per-token int8 激活**（W4A8；prefill 走 int8 张量核，
     /// decode 仍回 W4A16 GEMV —— 权重带宽形态上 int8 激活无收益）
     AwqG32A8,
+    /// **GGUF 块字节**（2026-12-13，Qwen4 GGUF 点火）：权重 = 槽内整块
+    /// GGUF 块字节（零解量化驻留），GEMM = `gguf.expert_gemm`（槽间接 MMVQ）。
+    /// 三投影各自带型（Qwen4 实测 gate/up = IQ4_XS、down = Q4_K）。
+    Gguf(GgufExpertTys),
+}
+
+/// GGUF 专家三投影的块型（逐投影可异型；同槽序与 `PagedSlot::Gguf` 一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GgufExpertTys {
+    pub gate: crate::formats::gguf::GgmlTy,
+    pub up: crate::formats::gguf::GgmlTy,
+    pub down: crate::formats::gguf::GgmlTy,
+}
+
+impl GgufExpertTys {
+    /// 单型档（三投影同型；RTN/AWQ 式档位的缺省）
+    pub fn uniform(ty: crate::formats::gguf::GgmlTy) -> Self {
+        Self {
+            gate: ty,
+            up: ty,
+            down: ty,
+        }
+    }
+    /// 单投影的整槽字节数（`rows` = 该投影的输出行数，`k` = 内维）
+    pub fn slot_bytes(&self, which: usize, rows: usize, k: usize) -> usize {
+        let ty = match which {
+            0 => self.gate,
+            1 => self.up,
+            _ => self.down,
+        };
+        let (be, bb) = ty.block();
+        assert!(k.is_multiple_of(be), "GGUF 专家: k {k} 非块宽 {be} 整倍");
+        rows * (k / be * bb)
+    }
 }
 
 impl PagedQuant {
@@ -193,6 +240,11 @@ impl PagedQuant {
             Self::Fp8 => "fp8-block128",
             Self::AwqG32 => "awq-g32-asym",
             Self::AwqG32A8 => "awq-g32-asym-a8",
+            Self::Gguf(t) => match (t.gate == t.up, t.gate == t.down) {
+                (true, true) => "gguf-block",
+                (true, false) => "gguf-block(g/u=同型,d=异型)",
+                (false, _) => "gguf-block(三投影各异型)",
+            },
         }
     }
 }
@@ -236,6 +288,12 @@ impl PagedSpec {
         if slots > experts {
             return Err(format!(
                 "PagedSpec: slots {slots} > experts {experts}（槽多于 expert 没有意义）"
+            ));
+        }
+        if matches!(quant, PagedQuant::Gguf(_)) && slots != experts {
+            return Err(format!(
+                "PagedSpec: GGUF 档目前只接 **K=E 全驻留**（得 slots {slots} < experts {experts}）\
+                 —— 搬页核（MoePagedCopyGguf）尚未移植,请先把 slots 设为 {experts}"
             ));
         }
         Ok(Self {
@@ -302,6 +360,7 @@ pub struct AwqHostBank {
 pub enum PagedHost {
     Fp8(PagedHostBank),
     Awq(AwqHostBank),
+    Gguf(GgufHostBank),
 }
 
 impl PagedHost {
@@ -309,6 +368,10 @@ impl PagedHost {
         match self {
             Self::Fp8(_) => PagedQuant::Fp8,
             Self::Awq(_) => PagedQuant::AwqG32,
+            // 型在 `PagedSpec.quant` 里（host 不需要再带一份）
+            Self::Gguf(_) => PagedQuant::Gguf(GgufExpertTys::uniform(
+                crate::formats::gguf::GgmlTy::Q4K,
+            )),
         }
     }
 }
@@ -474,6 +537,24 @@ pub fn write_heat_profile(path: &std::path::Path, hist: &[Vec<u32>]) -> std::io:
 pub enum PagedSlot {
     Fp8(crate::layers::moe::ExpertBankTensors),
     Awq(AwqBankTensors),
+    /// **GGUF 块字节槽 bank**（三件；`[slots·rows, row_bytes]` U8 逐槽整块）
+    Gguf(GgufBankTensors),
+}
+
+/// GGUF 槽 bank（K 行；每件 = `[slots·rows, row_bytes]` U8，逐槽整块）。
+#[derive(Clone)]
+pub struct GgufBankTensors {
+    pub gate: TensorOps,
+    pub up: TensorOps,
+    pub down: TensorOps,
+}
+
+/// GGUF host store（三件；布局与槽 bank 同形，K=E 档可别名到设备槽）。
+#[derive(Clone)]
+pub struct GgufHostBank {
+    pub gate: TensorOps,
+    pub up: TensorOps,
+    pub down: TensorOps,
 }
 
 /// AWQ 槽 bank（K 行；布局与 host store 同形）。
@@ -552,6 +633,9 @@ pub fn copy(
                 match slot {
                     PagedSlot::Fp8(_) => PagedQuant::Fp8,
                     PagedSlot::Awq(_) => PagedQuant::AwqG32,
+                    PagedSlot::Gguf(_) => PagedQuant::Gguf(GgufExpertTys::uniform(
+                        crate::formats::gguf::GgmlTy::Q4K,
+                    )),
                 }
             ),
         ),
@@ -752,6 +836,15 @@ pub fn slot_ids(
     let kern = match p.quant {
         PagedQuant::Fp8 => SemanticKernel::MoePagedSlotIdsF32,
         PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => SemanticKernel::MoePagedSlotIdsF32Awq,
+        // large-but-unreachable：GGUF 只接 K=E（`all_resident` 分支不过这里）
+        PagedQuant::Gguf(_) => {
+            return TensorOps::poisoned(
+                Dtype::F32,
+                vec![entries],
+                "SparseMoe(paged/gguf): 本档不搬页（只接 K=E），slot_ids 不应被调用"
+                    .to_string(),
+            )
+        }
     };
     TensorOps::call(kern)
         .arg(ids)
@@ -1050,6 +1143,28 @@ fn routed_forward_paged_impl(
                 ));
             }
         }
+        PagedQuant::Gguf(tys) => {
+            // 卡宽 ≡ 块宽（`vec_dot` 逐块读 ⇒ 内维必须是块宽整倍）
+            for (name, ty, k) in [
+                ("gate", tys.gate, spec.hidden),
+                ("up", tys.up, spec.hidden),
+                ("down", tys.down, spec.intermediate),
+            ] {
+                let (be, _) = ty.block();
+                if !k.is_multiple_of(be) {
+                    return bad(format!(
+                        "SparseMoe(paged/gguf): {name} 内维 {k} 不是 {} 块宽 {be} 的整倍",
+                        ty.name()
+                    ));
+                }
+            }
+            if paged.slots != spec.num_experts {
+                return bad(format!(
+                    "SparseMoe(paged/gguf): 只接 K=E 全驻留（slots {} ≠ experts {}）",
+                    paged.slots, spec.num_experts
+                ));
+            }
+        }
     }
 
     let k = spec.top_k;
@@ -1185,6 +1300,7 @@ fn routed_forward_paged_impl(
         let slot_gate = match &layer.slot {
             PagedSlot::Fp8(s) => &s.gate,
             PagedSlot::Awq(s) => &s.gate,
+            PagedSlot::Gguf(s) => &s.gate,
         };
         let ye = expert_waves(
             &spec,
@@ -1439,6 +1555,7 @@ fn slot_bank_gate(layer: &PagedExpertLayer) -> TensorOps {
     match &layer.slot {
         PagedSlot::Fp8(s) => s.gate.clone(),
         PagedSlot::Awq(s) => s.gate.clone(),
+        PagedSlot::Gguf(s) => s.gate.clone(),
     }
 }
 
@@ -1677,6 +1794,37 @@ fn expert_waves(
     fused: bool,                             // MoeFusion::Fused（F6 快路）
 ) -> TensorOps {
     match &layer.slot {
+        // **GGUF 块字节档**（2026-12-13）：一 entry 一发 MMVQ，三发成一条链：
+        //   xq = q8_1(xe) → gate/up（同 xq）→ silu_mul → q8_1(act) → down
+        // 权重零解量化驻留；`off[]` 是分组派发区间（一槽一支流）。
+        PagedSlot::Gguf(slot) => {
+            use crate::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+            let PagedQuant::Gguf(tys) = paged.quant else {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![entries, spec.hidden],
+                    "GGUF 槽 bank 与 PagedSpec.quant 不一致（构造期失守）".to_string(),
+                );
+            };
+            let sr = src_row;
+            let gemm = |xq: &TensorOps,
+                        w: &TensorOps,
+                        ty: crate::formats::gguf::GgmlTy,
+                        rows: usize,
+                        cols: usize,
+                        sr: Option<&TensorOps>| {
+                expert_gguf_gemm(
+                    w, ty, off, sr, xq, entries, rows, cols, cols, paged.slots, 0, rows,
+                )
+            };
+            let xq = gguf_quant_act_f16(xe, entries, spec.hidden);
+            let gate = gemm(&xq, &slot.gate, tys.gate, spec.intermediate, spec.hidden, sr);
+            let up = gemm(&xq, &slot.up, tys.up, spec.intermediate, spec.hidden, sr);
+            let act = silu_mul(&gate, &up);
+            // down 的 A 是中间结果（dispatch 序）⇒ 重新量化；不再套 src_row
+            let xq2 = gguf_quant_act_f16(&act, entries, spec.intermediate);
+            gemm(&xq2, &slot.down, tys.down, spec.hidden, spec.intermediate, None)
+        }
         PagedSlot::Fp8(slot) => {
             let decode = t == 1;
             let gemm = |x: &TensorOps, wt: &TensorOps, s: &TensorOps, rows: usize, cols: usize| {
@@ -5241,6 +5389,79 @@ mod dispatch_tests {
         assert_eq!(d.down(1), DownArm::Gemv);
         assert_eq!(d.down(5), DownArm::Gemm);
         assert_eq!(d.down(1024), DownArm::Grouped);
+    }
+
+    /// **GGUF 档的构造期律**（2026-12-13）：只接 K=E；分派表不掺 AWQ 融合；
+    /// 声明面 `routed_forward_paged` 不毒化且形状正确。
+    #[test]
+    fn gguf_paged_is_all_resident_and_declares_cleanly() {
+        use crate::formats::gguf::GgmlTy;
+        let tys = GgufExpertTys {
+            gate: GgmlTy::Iq4Xs,
+            up: GgmlTy::Iq4Xs,
+            down: GgmlTy::Q4K,
+        };
+        // K=E ⇒ 可建；K<E ⇒ 构造期响亮拒（搬页核未移植）
+        assert!(PagedSpec::new_with_quant(8, 8, PagedQuant::Gguf(tys)).is_ok());
+        let err = PagedSpec::new_with_quant(8, 2, PagedQuant::Gguf(tys))
+            .err()
+            .expect("K<E 必须拒");
+        assert!(err.contains("K=E"), "{err}");
+        // 分派表：一律 Separate/Grouped、不启用 src_row（日志/断言面）
+        let spec = MoeSpec::new(2048, 8, 2, 512, 512, true).unwrap();
+        let paged = PagedSpec::new_with_quant(8, 8, PagedQuant::Gguf(tys)).unwrap();
+        let d = MoeDispatch::for_model(&spec, &paged);
+        assert!(!d.use_src_row);
+        assert_eq!(d.gate_up(5), GateUpArm::Separate);
+        assert_eq!(d.down(1024), DownArm::Grouped);
+
+        // 声明面：全驻留 Gguf 档的 routed_forward_paged 应干净（不毒化）
+        let (h, i, e) = (2048usize, 512usize, 8usize);
+        let rb = |ty: GgmlTy, k: usize, rows: usize| {
+            let (be, bb) = ty.block();
+            (rows * (k / be * bb), k / be * bb)
+        };
+        let (g_elems, g_rb) = rb(tys.gate, h, i);
+        let (u_elems, u_rb) = rb(tys.up, h, i);
+        let (dn_elems, d_rb) = rb(tys.down, i, h);
+        let bank = GgufBankTensors {
+            gate: TensorOps::zeros(Dtype::U8, vec![g_elems, g_rb]),
+            up: TensorOps::zeros(Dtype::U8, vec![u_elems, u_rb]),
+            down: TensorOps::zeros(Dtype::U8, vec![dn_elems, d_rb]),
+        };
+        let state = PagedState {
+            res_slot: TensorOps::zeros(Dtype::U32, vec![e]),
+            res_expert: TensorOps::zeros(Dtype::U32, vec![e]),
+            lastuse: TensorOps::zeros(Dtype::U32, vec![e]),
+            step: TensorOps::zeros(Dtype::U32, vec![1]),
+            waves: TensorOps::zeros(Dtype::U32, vec![e]),
+            step_slot: TensorOps::zeros(Dtype::U32, vec![e]),
+            plan: TensorOps::zeros(Dtype::U32, vec![2 * e]),
+            plan_count: TensorOps::zeros(Dtype::U32, vec![1]),
+            hits: TensorOps::zeros(Dtype::U32, vec![e]),
+            page: TensorOps::zeros(Dtype::U32, vec![e]),
+            stat: PagedStat {
+                tensor: TensorOps::zeros(Dtype::U32, vec![16 + e]),
+                host: 0,
+                experts: e,
+            },
+        };
+        let layer = PagedExpertLayer {
+            host: PagedHost::Gguf(GgufHostBank {
+                gate: bank.gate.clone(),
+                up: bank.up.clone(),
+                down: bank.down.clone(),
+            }),
+            slot: PagedSlot::Gguf(bank),
+            state,
+            cpu_share: None,
+        };
+        let t = 3usize;
+        let xs = TensorOps::zeros(Dtype::F16, vec![t, h]);
+        let router = TensorOps::zeros(Dtype::F32, vec![e, h]);
+        let y = routed_forward_paged(spec, &xs, &router, &layer, &paged);
+        assert!(!y.is_poisoned(), "GGUF 全驻留声明面毒化: {:?}", y.err);
+        assert_eq!(y.shape(), [t, h], "输出形状");
     }
 
     #[test]

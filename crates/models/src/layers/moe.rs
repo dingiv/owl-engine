@@ -22,7 +22,7 @@ pub mod paged;
 
 use crate::contract::Dtype;
 use crate::layers::mlp::Mlp;
-use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, Weight};
+use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, Weight};
 use crate::ops::SemanticKernel;
 use crate::plan::rules::WeightRule;
 use crate::TensorOps;
@@ -188,31 +188,39 @@ impl SparseMoe {
         self
     }
 
-    pub fn new(spec: MoeSpec, plan: QuantPlan) -> Self {
+    pub fn new<'a>(spec: MoeSpec, plan: impl Into<crate::module::PlanSource<'a>>) -> Self {
         Self::build(spec, plan, false, None)
     }
 
     /// **shared expert 合并档**（2026-12-08）：Gate/Up 拼一条 `[2I, H]` bank
     /// 单发 GEMM + `silu_and_mul`，省一次发射（40 层 × ~10 µs/步）。
     /// 只在 Uniform W4A16/AWQ 计划下真合并（其余计划 `Mlp` 自行回落拆键）。
-    pub fn new_merged(spec: MoeSpec, plan: QuantPlan) -> Self {
+    pub fn new_merged<'a>(spec: MoeSpec, plan: impl Into<crate::module::PlanSource<'a>>) -> Self {
         Self::build(spec, plan, true, None)
     }
 
     /// **Paged 档**：不声明/不装载 E-bank（显存只留 K 槽），前向从
     /// `ctx.paged` 取 host store + 槽表 + 驻留状态。
-    pub fn new_paged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+    pub fn new_paged<'a>(
+        spec: MoeSpec,
+        plan: impl Into<crate::module::PlanSource<'a>>,
+        paged: paged::PagedSpec,
+    ) -> Self {
         Self::build(spec, plan, false, Some(paged))
     }
 
     /// Paged + shared expert 合并档（生产 Qwen4 单卡档走这条）
-    pub fn new_paged_merged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+    pub fn new_paged_merged<'a>(
+        spec: MoeSpec,
+        plan: impl Into<crate::module::PlanSource<'a>>,
+        paged: paged::PagedSpec,
+    ) -> Self {
         Self::build(spec, plan, true, Some(paged))
     }
 
-    fn build(
+    fn build<'a>(
         spec: MoeSpec,
-        plan: QuantPlan,
+        plan: impl Into<crate::module::PlanSource<'a>>,
         merge_shared: bool,
         paged: Option<paged::PagedSpec>,
     ) -> Self {
@@ -693,12 +701,16 @@ impl FeedForward {
         Self::Dense(mlp)
     }
 
-    pub fn moe(spec: MoeSpec, plan: QuantPlan) -> Self {
+    pub fn moe<'a>(spec: MoeSpec, plan: impl Into<crate::module::PlanSource<'a>>) -> Self {
         Self::SparseMoe(SparseMoe::new(spec, plan))
     }
 
     /// Paged 档：E-bank 不进显存（host store + K 槽由引擎注入）。
-    pub fn moe_paged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+    pub fn moe_paged<'a>(
+        spec: MoeSpec,
+        plan: impl Into<crate::module::PlanSource<'a>>,
+        paged: paged::PagedSpec,
+    ) -> Self {
         Self::SparseMoe(SparseMoe::new_paged(spec, plan, paged))
     }
 
@@ -711,12 +723,16 @@ impl FeedForward {
     }
 
     /// Paged + **shared expert 合并档**（Qwen4 单卡生产档：gate|up 一条 bank）
-    pub fn moe_paged_merged(spec: MoeSpec, plan: QuantPlan, paged: paged::PagedSpec) -> Self {
+    pub fn moe_paged_merged<'a>(
+        spec: MoeSpec,
+        plan: impl Into<crate::module::PlanSource<'a>>,
+        paged: paged::PagedSpec,
+    ) -> Self {
         Self::SparseMoe(SparseMoe::new_paged_merged(spec, plan, paged))
     }
 
     /// 全驻留 + shared expert 合并档
-    pub fn moe_merged(spec: MoeSpec, plan: QuantPlan) -> Self {
+    pub fn moe_merged<'a>(spec: MoeSpec, plan: impl Into<crate::module::PlanSource<'a>>) -> Self {
         Self::SparseMoe(SparseMoe::new_merged(spec, plan))
     }
 

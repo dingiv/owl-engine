@@ -1,0 +1,120 @@
+// ============================================================================
+// owl GGUF 族:**专家 GEMM(槽间接 MMVQ)**(2026-12-13;Qwen4 GGUF 点火)
+//
+// 与 `gguf_gemm.cu` 的 `owl_gguf_mmvq_body` **同体同算术**(同一 `vec_dot_q_cuda`
+// 调用序、同一归约序 ⇒ 同权重同输入逐位可复现),只多一层**槽间接**:
+//
+//   entry（= dispatch 序里的一条「token×专家」路由）──slot_of_entry[]──► 槽
+//   权重 = 槽 bank 里该槽的整块 `[rows, row_bytes]`（GGUF 块字节原样）
+//   激活 = 同一 entry 行的 q8_1 块（`xe` 已按 dispatch 序 gather 过）
+//
+// 为什么用「一 entry 一发」而不是把 E 个专家塞进一个 tile:槽 bank 是
+// **逐槽整块**(`blk.N.ffn_*_exps` 的 3D 张量按 expert 连续切片,已验证
+// `nbytes == E×ff×row_bytes`),而 GGUF 的 `vec_dot` 逐行读权重块 ——
+// 把专家的行区间拼进同一 tile 只是多一层整数运算,对每条 entry 仍要重读
+// 自己专家的全部行。故最小正确形态 = 每 entry 读自己专家(见设计 §6.5
+// 与 §7 R2;prefill 的按专家分组复用 = 后续优化,不改本 ABI)。
+//
+// # 发射契约(声明面 `ops/gguf.rs::GgufExpertGemm*` 逐参对位)
+//
+//   grid  = (ceil(rows / n_warps), slots);block = (32, n_warps, 1)
+//   lane = threadIdx.x;warp = threadIdx.y;n_warps = blockDim.y
+//   slot = blockIdx.y;本槽的 entry 区间 = `off[slot]..off[slot+1]`(dispatch 序)
+//   输出行 = blockIdx.x * n_warps + warp
+//   `out[e * out_ld + out_off + row] = dot(槽权重行 row, 激活行 src_row[e] | e)`
+//
+// `off[]` = 本族**统一的分组派发接口**(与 `moe_expert_gemm_w4a16_v2` 同槽序);
+// `src_row` 在场时激活行 = `src_row[e]`(免 gather),否则 = `e`;**输出恒按
+// entry 序写**(与 gsrc 族同律:两个 entry 可指向同一 token 行)。
+// `out_off/out_ld` 与稠密臂同义。
+// ============================================================================
+#include "gguf.cuh"
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ float owl_gguf_expert_dot(
+    const void * __restrict__ wslot, // 本槽的权重整块 [rows, row_bytes]
+    const block_q8_1 * __restrict__ in, int row, int k, int k_padded) {
+    const int lane = threadIdx.x;
+    const int weight_blocks_per_row = k / qk;
+    const int input_blocks_per_row = k_padded / QK8_1;
+    const block_q_t * __restrict__ weight_row =
+        reinterpret_cast<const block_q_t *>(wslot) + (size_t) row * weight_blocks_per_row;
+    float acc = 0.0f;
+    const int blocks_per_iter = vdr * WARP_SIZE / qi;
+    for (int k_block = lane / (qi / vdr); k_block < weight_blocks_per_row;
+         k_block += blocks_per_iter) {
+        const int input_block = k_block * (qk / QK8_1);
+        const int quant_index = vdr * (lane % (qi / vdr));
+        acc += vec_dot_q_cuda(&weight_row[k_block], &in[input_block], quant_index);
+    }
+    return warp_reduce_sum(acc);
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_expert_gemm_body(
+    const void * __restrict__ weights,            // [slots, rows, row_bytes]
+    const void * __restrict__ xq,                 // [entries, k_padded/32] q8_1
+    const float * __restrict__ off,               // [slots+1]
+    const float * __restrict__ src_row,           // [entries]（gsrc=0 时不读）
+    __half * __restrict__ out,
+    int n, int entries, int rows, int k, int k_padded, int out_off, int out_ld,
+    int gsrc) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int n_warps = blockDim.y;
+    const int row = blockIdx.x * n_warps + warp;
+    const int slot = blockIdx.y;
+    if (row >= rows || slot >= n) {
+        return;
+    }
+    const int start = (int) off[slot];
+    const int stop = min((int) off[slot + 1], entries);
+    if (start >= stop) {
+        return;
+    }
+    // 槽块 = rows × (k/qk) 个块（块宽由型定 ⇒ 编译期常量）
+    const size_t weight_blocks_per_row = k / qk;
+    const size_t slot_bytes = (size_t) rows * weight_blocks_per_row * sizeof(block_q_t);
+    const void * __restrict__ wslot =
+        reinterpret_cast<const char *>(weights) + (size_t) slot * slot_bytes;
+    const int input_blocks_per_row = k_padded / QK8_1;
+    // 输出行恒 = **entry 序**（dispatch 序），`src_row` 只选 A 行 ——
+    // 与 `moe_expert_gate_up_w4a16_v2_gsrc` 同律（两个 entry 可同一 token）。
+    // `gsrc` 是**运行时标量**（本仓没有空指针通道，见 `no_src_row` 注）；
+    // 取 0 时根本不读 `src_row`（与 gsrc 族的模板旗标同语义）。
+    for (int e = start; e < stop; ++e) {
+        const int arow = gsrc ? (int) src_row[e] : e;
+        const block_q8_1 * __restrict__ in =
+            reinterpret_cast<const block_q8_1 *>(xq) + (size_t) arow * input_blocks_per_row;
+        const float value = owl_gguf_expert_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+            wslot, in, row, k, k_padded);
+        if (lane == 0) {
+            out[(size_t) e * out_ld + out_off + row] = __float2half(value);
+        }
+    }
+}
+
+// ---- 实例集(只列**有门**的型;加型 = 加一个 wrapper + 一条声明 + driver 一行) ----
+
+// Qwen4 UD-IQ4_XS 实测:routed expert 的 gate/up = IQ4_XS、down = Q4_K
+// (40 层同型,见 `qwen4_gguf::tests` 的 [expert-ty] 断言)。
+
+extern "C" __global__ void owl_gguf_expert_gemm_iq4xs(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ off, const float * __restrict__ src_row,
+    __half * __restrict__ out, int n, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_body<QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+                              vec_dot_iq4_xs_q8_1>(weights, xq, off, src_row, out, n, entries,
+                                                   rows, k, k_padded, out_off, out_ld, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_q4k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ off, const float * __restrict__ src_row,
+    __half * __restrict__ out, int n, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_body<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
+                              vec_dot_q4_K_q8_1>(weights, xq, off, src_row, out, n, entries,
+                                                 rows, k, k_padded, out_off, out_ld, gsrc);
+}

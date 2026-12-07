@@ -510,6 +510,75 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     Ok((model, manifest))
 }
 
+use crate::formats::qwen4_gguf_source::Qwen4GgufSource;
+
+/// **GGUF 档装载**（2026-12-12）：单文件（可 split 多片）直接进 `Qwen4Model`。
+///
+/// 源类型 = [`crate::formats::qwen4_gguf_source::Qwen4GgufSource`]。
+///
+/// 与目录档的区别**只在源与计划**：
+/// - 源 = [`Qwen4GgufSource`]（块字节原样 + 行置换 + 值变换，零解量化驻留）；
+/// - 计划 = `PlanSource::keyed(&src, LlamaFamily("model.language_model"), facts)`
+///   （逐张量型；`norm_baked_plus_one` 实测为真、`merged_segments_may_differ` 真）。
+///
+/// 构造期尾声：`src.take_unresolved()` 非空 ⇒ **响亮拒**（构造器自担）。
+pub async fn load_qwen4_gguf_dir<D: DeviceClient>(
+    first_shard: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: Option<PagedSpec>,
+) -> Result<(Qwen4Model, LoadManifest, Qwen4GgufSource), ModelError> {
+    let src = Qwen4GgufSource::open(first_shard)?;
+    let out = load_qwen4_gguf_from(&src, face, ctx, enable_ple, paged).await?;
+    Ok((out.0, out.1, src))
+}
+
+/// 同上，但源**已打开**（引擎侧还要用同一份 mmap 播种专家 bank ⇒ 一次开、两处用）。
+pub async fn load_qwen4_gguf_from<D: DeviceClient>(
+    src: &Qwen4GgufSource,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: Option<PagedSpec>,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    use crate::module::{LlamaFamily, PlanSource, SourceFacts};
+
+    let cfg = src.kv().to_qwen4_cfg()?;
+    let keys = LlamaFamily::new("model.language_model");
+    // **源事实 = GGUF 族**（2026-12-13）：`vhead_tiled_columns` 必须为真 ——
+    // 文件里 `ssm_out` 的内维是 ggml tiled 序，GDN 据它索要激活侧列序表
+    // （`ssm_out_perm`，见 `GatedDeltaNet::new` 的 `need_col_perm`）。
+    // 漏了这一条 = ssm_out 吃错列序，输出**整体乱码**（点火首跑的实案）。
+    //
+    // `norm_baked_plus_one` **故意置 false**：源在 `take()` 里已把 HC norm 的
+    // `+1` 还原成 HF 值（与 `ssm_a` 同族的值变换）⇒ 模型侧按 HF 语义走。
+    let facts = SourceFacts {
+        norm_baked_plus_one: false,
+        ..SourceFacts::GGUF
+    };
+    let plan = PlanSource::keyed(src, &keys, facts);
+    let model = Qwen4Model::new_full_src(&cfg, plan, enable_ple, paged)?;
+    let manifest = eval_load(&model, face, src, ctx).await?;
+    Ok((model, manifest))
+}
+
+/// **GGUF 档的 Paged Experts 规格**（2026-12-13）：类型取**文件事实**
+/// （Qwen4 实测 gate/up = IQ4_XS、down = Q4_K），槽数 = 专家数（K=E 全驻留）。
+pub fn qwen4_gguf_paged_spec(
+    src: &Qwen4GgufSource,
+) -> Result<PagedSpec, ModelError> {
+    use crate::layers::moe::paged::{GgufExpertTys, PagedQuant};
+    let kv = src.kv();
+    let tys = GgufExpertTys {
+        gate: kv.expert_facts(src.set(), 0, "gate")?.ty,
+        up: kv.expert_facts(src.set(), 0, "up")?.ty,
+        down: kv.expert_facts(src.set(), 0, "down")?.ty,
+    };
+    PagedSpec::new_with_quant(kv.expert_count, kv.expert_count, PagedQuant::Gguf(tys))
+        .map_err(ModelError::Msg)
+}
+
 /// **从检查点读 PLE 的 n-gram 布局三件套**（2026-12-05）。
 ///
 /// 表的大表行序 = `layer_multipliers` / `ngram_heads_vocab_sizes` /
@@ -692,5 +761,235 @@ mod official_load_smoke {
         );
         drop(model);
         gpu.close().await.expect("gpu close");
+    }
+}
+
+/// **GGUF 上卡冒烟**（2026-12-12；`OWL_QWEN4_GGUF_DIR=<UD-IQ4_XS 目录>` 时真跑）。
+///
+/// 只验"**权重落卡 + 每个 want 都落地 + 无未解析键**"，不做前向（前向要等
+/// 专家 `PagedQuant::Gguf` 臂）；`enable_ple=false` + `paged` 先绕开 E-bank 与 PLE 表。
+#[cfg(test)]
+mod gguf_gpu {
+    use super::*;
+    use owl_macros::owl_test;
+
+    fn first_shard() -> Option<std::path::PathBuf> {
+        let dir = std::env::var("OWL_QWEN4_GGUF_DIR").ok()?;
+        std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains("-00001-of-"))
+    }
+
+    #[owl_test(gpu)]
+    async fn gpu_gguf_expert_gemm_matches_per_expert_dense() {
+        // **专家 GEMM（槽间接 MMVQ）与逐专家稠密 GEMM 逐值相等**（2026-12-13）
+        //
+        // 两臂同一核体同一 `vec_dot` 序 ⇒ 判据是 **逐位相同**（差 = 0），
+        // 不是 allclose；任何非零差就是槽偏移/行窗/out_off 接错。
+            use crate::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+        use crate::ops::SemanticKernel;
+        use crate::TensorOps;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let (set, kv) = (src.set(), src.kv());
+        // 层 0：gate = IQ4_XS（Qwen4 routed 实测型）、down = Q4_K
+        for proj in ["gate", "down"] {
+            let ef = kv.expert_facts(set, 0, proj).expect("专家事实");
+            let picks = [0usize, 5, 7, 3];
+            let (rows, k) = (ef.ff, ef.inner);
+            // 槽 bank = 四个专家的连续整块拼接（= 3D 张量的行切片）
+            let mut bank = Vec::with_capacity(picks.len() * ef.expert_bytes);
+            let mut want_blocks: Vec<&[u8]> = Vec::new();
+            for e in picks {
+                let (b, _) = kv.expert_slice(set, 0, proj, e).expect("切片");
+                bank.extend_from_slice(b);
+                want_blocks.push(b);
+            }
+            // 激活：4 条 entry（f16 先舍入，与生产同口径）
+            let xv: Vec<f32> = (0..picks.len() * k)
+                .map(|i| half::f16::from_f32((i as f32 * 0.013_7).cos() * 1.1).to_f32())
+                .collect();
+            let xb: Vec<u8> = xv
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                .collect();
+            let n = picks.len();
+            let x = TensorOps::from_host(Dtype::F16, vec![n, k], &xb);
+            let xq = gguf_quant_act_f16(&x, n, k);
+            let bank_t = TensorOps::from_host(
+                Dtype::U8,
+                vec![n * rows, ef.row_bytes],
+                &bank,
+            );
+            // 分组派发区间：一 entry 一槽（slot i 持有 picks[i] 的整块）
+            let off_bytes: Vec<u8> = (0..=n as u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+            let off_t = TensorOps::from_host(Dtype::F32, vec![n + 1], &off_bytes);
+            let mut gpu = crate::testkit::gpu_client().await;
+            // 专家臂：同一张 [n, 2*rows] 输出的**两个列窗**各来一发
+            // （out_off 语义 = 稠密臂同义：`out[entry*out_ld + out_off + row]`）
+            let ld = 2 * rows;
+            let mut got = Vec::with_capacity(2 * n * ld);
+            for off in [0usize, rows] {
+                let y = expert_gguf_gemm(
+                    &bank_t, ef.ty, &off_t, None, &xq, n, rows, k, k, n, off, ld,
+                );
+                got.extend(crate::testkit::harvest_f16(&mut gpu, &y).await);
+            }
+            // 参考臂：逐专家稠密 GEMM（m=1，该 entry 的 xq 行）
+            let mut want = vec![0f32; n * rows];
+            for (i, blk) in want_blocks.iter().enumerate() {
+                let w = TensorOps::from_host(Dtype::U8, vec![rows, ef.row_bytes], blk);
+                // 该 entry 的 q8_1 行（量化是行局部 ⇒ 与整批逐位一致）
+                let xi = x.slice_view(i * k, vec![1, k]);
+                let xqi = gguf_quant_act_f16(&xi, 1, k);
+                let yi = TensorOps::call(SemanticKernel::GgufGemm)
+                    .arg(&w)
+                    .arg(&xqi)
+                    .arg_i32(1)
+                    .arg_i32(rows as i32)
+                    .arg_i32(k as i32)
+                    .arg_i32(k as i32)
+                    .arg_i32(0)
+                    .arg_i32(rows as i32)
+                    .aux(&[ef.ty.code() as usize, 1, rows])
+                    .with_shape(Dtype::F16, vec![1, rows]);
+                let v = crate::testkit::harvest_f16(&mut gpu, &yi).await;
+                want[i * rows..(i + 1) * rows].copy_from_slice(&v);
+            }
+            // **gsrc 臂**（A 行 gather）：xq 按 token 行量化，entry 取 src_row[e] 的行
+            {
+                let toks = n; // 3 行 token 池，4 条 entry 复用之（含非恒等序）
+                let map = [2usize, 0, 1, 2];
+                let map_bytes: Vec<u8> =
+                    map.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
+                let src_row = TensorOps::from_host(Dtype::F32, vec![n], &map_bytes);
+                let xq_tok = gguf_quant_act_f16(&x.slice_view(0, vec![toks, k]), toks, k);
+                let y = expert_gguf_gemm(
+                    &bank_t,
+                    ef.ty,
+                    &off_t,
+                    Some(&src_row),
+                    &xq_tok,
+                    n,
+                    rows,
+                    k,
+                    k,
+                    n,
+                    0,
+                    rows,
+                );
+                let got_g = crate::testkit::harvest_f16(&mut gpu, &y).await;
+                for (i, tok) in map.iter().enumerate() {
+                    let w = TensorOps::from_host(
+                        Dtype::U8,
+                        vec![rows, ef.row_bytes],
+                        want_blocks[i],
+                    );
+                    let xqi = gguf_quant_act_f16(&x.slice_view(tok * k, vec![1, k]), 1, k);
+                    let yi = TensorOps::call(SemanticKernel::GgufGemm)
+                        .arg(&w)
+                        .arg(&xqi)
+                        .arg_i32(1)
+                        .arg_i32(rows as i32)
+                        .arg_i32(k as i32)
+                        .arg_i32(k as i32)
+                        .arg_i32(0)
+                        .arg_i32(rows as i32)
+                        .aux(&[ef.ty.code() as usize, 1, rows])
+                        .with_shape(Dtype::F16, vec![1, rows]);
+                    let v = crate::testkit::harvest_f16(&mut gpu, &yi).await;
+                    for j in 0..rows {
+                        let d = (got_g[i * rows + j] - v[j]).abs();
+                        assert!(
+                            d == 0.0,
+                            "layer0.{proj} gsrc: entry {i}(src_row {tok}) 行 {j} 差 {d:.3e}"
+                        );
+                    }
+                }
+                eprintln!("[gguf-expert] layer0.{proj} gsrc(src_row) 逐位一致 ✓");
+            }
+            gpu.close().await.expect("server 关机");
+            let mut maxd = 0f32;
+            let mut worst = 0usize;
+            for w in 0..2usize {
+                let off = w * rows;
+                for i in 0..n {
+                    for j in 0..rows {
+                        let g = got[w * n * ld + i * ld + off + j];
+                        let x = want[i * rows + j];
+                        let d = (g - x).abs();
+                        if d > maxd {
+                            maxd = d;
+                            worst = i * rows + j;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[gguf-expert] layer0.{proj} {} {}×{}（两列窗）: expert-slot vs dense max|Δ| = {:.3e} @ {worst}",
+                ef.ty.name(),
+                rows,
+                k,
+                maxd
+            );
+            assert!(
+                maxd == 0.0,
+                "layer0.{proj}: 专家槽间接与逐专家稠密 GEMM 不逐位相等（max|Δ| {maxd:.3e} @ {worst}）"
+            );
+        }
+    }
+
+    #[owl_test(gpu)]
+    async fn gpu_load_qwen4_gguf_lands_every_want() {
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let mut gpu = crate::testkit::gpu_client().await;
+        let ctx = LoaderCtx {
+            dtype: Dtype::F16,
+            shard: 1,
+            slice_id: 0,
+            ..Default::default()
+        };
+        // 单卡全量专家（paged 先只声明槽表，不装 bank）
+        let paged = PagedSpec::new(256, 256).expect("PagedSpec");
+        let (model, manifest, _src) =
+            load_qwen4_gguf_dir(&first, &mut gpu, &ctx, false, Some(paged))
+                .await
+                .unwrap_or_else(|e| panic!("GGUF 装载失败: {e}"));
+        let n = manifest.entries().len();
+        assert!(n > 100, "装载条目过少（{n}）——有键被静默跳过?");
+        assert_eq!(model.layers.len(), 40);
+        // 字节账：全量主干（专家 bank 不在本表）应 > 9 GB
+        let mut bytes = 0u64;
+        let mut merged: Option<Vec<usize>> = None;
+        for e in manifest.entries() {
+            let numel: u64 = e.shape.iter().map(|&d| d as u64).product();
+            bytes += numel * e.dtype.size_bytes() as u64;
+            if e.key.contains("layers.3.self_attn.indexer.index_qk_proj") {
+                merged = Some(e.shape.clone());
+            }
+        }
+        eprintln!(
+            "[gguf-load] 落卡 {n} 条 / {:.2} GB；index_qk_proj 合并键 shape={:?}",
+            bytes as f64 / 1e9,
+            merged
+        );
+        assert!(bytes > 3_400_000_000 && bytes < 4_000_000_000, "落卡字节 {bytes} 不在主干量级（~3.7 GB）——档位/键面变了?");
+        assert!(
+            !manifest.entries().iter().any(|e| e.key.contains(".mlp.experts.")),
+            "paged 档的 routed experts 不进 Linear 装载表（应交给 bank）"
+        );
+        assert_eq!(
+            merged.as_deref(),
+            Some(&[640usize, 2048][..]),
+            "index_qk_proj = q(320 行) ⊕ k(320 行) 的行拼接"
+        );
     }
 }

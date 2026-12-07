@@ -419,6 +419,11 @@ impl Qwen4Convention {
             // GDN mixer（Qwen4 检查点是拆分投影，不是虚拟合并键）
             "in_proj_qkv" | "in_proj_z" | "in_proj_b" | "in_proj_a" | "out_proj" | "conv1d"
             | "norm" => ("linear_attn.", ".weight"),
+            // GGUF 档的 `ssm_out` **内维列序表**（激活侧置换；见
+            // `Linear::set_gguf_col_index` + 源侧虚拟键 `ssm_out_perm`）。
+            // 与 `out_proj` 同层同子模块 ⇒ 键面同前缀，后缀 `.weight` 只为
+            // 与其它权重的键形一致（表是 U32，dtype 由 `Weight::new_typed_u32` 定）。
+            "ssm_out_perm" => ("linear_attn.", ".weight"),
             // GDN 裸键（全仓仅有的无 .weight 后缀特例）
             "A_log" | "dt_bias" => ("linear_attn.", ""),
             // QSA mixer（`qkv_proj` = **q|k|v 合并虚拟键**，2026-12-10：

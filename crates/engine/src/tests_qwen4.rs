@@ -298,13 +298,16 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
                         c.knobs.env.kv.quant, c.knobs.env.kv.page, c.knobs.pool_tokens
                     );
                     let mut e = EngineBuilder::new(c).expect("engine");
+                    // `OWL_QWEN4_PLE=0` = 关 PLE（消融：Qwen4 的 PLE 是 n-gram 记忆注入，
+                    // 关掉后输出**不是官方语义** —— 用来 A/B 定位"是 PLE 缺还是主干错"）。
+                    let ple_on = std::env::var("OWL_QWEN4_PLE").ok().as_deref() != Some("0");
                     let loaded = e
                         .loader()
                         .slice(0, 1)
                         .ple_table(owl_shared::config::PleTableTier::Mmap)
                         .load_qwen4_paged(
                             &dir,
-                            true,
+                            ple_on,
                             64,
                             None, // residency
                             // `OWL_QWEN4_PAGED_QUANT=w4a8` = 专家侧 int8 张量核；
@@ -384,6 +387,146 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
         .expect("起测试线程")
         .join()
         .expect("AWQ/FP8 金标门失败");
+}
+
+/// **Qwen4 GGUF 点火门**（2026-12-13）：单卡 + 专家 K=E 全驻留 + PLE off。
+///
+/// 这是 GGUF 线第一次真机前向：权重 = GGUF 块字节（零解量化），专家 GEMM =
+/// `gguf.expert_gemm`（槽间接 MMVQ）。金标片段与 AWQ/FP8 档同源。
+///
+/// ```text
+/// OWL_QWEN4_GGUF_DIR=<.../UD-IQ4_XS> OWL_QWEN4_TP_DEV_A=41:00.0 \
+///   GDN_TRITON_PY=<...> cargo test -p owl-engine --lib gpu_qwen4_gguf_canary -- --nocapture
+/// ```
+#[test]
+fn gpu_qwen4_gguf_canary() {
+    let Some(oa) = dev("OWL_QWEN4_TP_DEV_A") else {
+        owl_shared::testkit::report::skip("需 OWL_QWEN4_TP_DEV_A（一张空闲卡）");
+        return;
+    };
+    let Some(dir) = std::env::var_os("OWL_QWEN4_GGUF_DIR") else {
+        owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设（GGUF 档目录）");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    // 首片（`*-00001-of-*`）；单文件档直接用目录里唯一的 .gguf
+    let first = std::fs::read_dir(&dir)
+        .expect("读 GGUF 目录")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "gguf").unwrap_or(false))
+        .min_by_key(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+        .expect("GGUF 目录里没有 .gguf");
+    if std::env::var_os("OWL_QWEN4_REASONING").is_none() {
+        std::env::set_var("OWL_QWEN4_REASONING", "off");
+    }
+    let cases: [(&str, &[&str]); 3] = [
+        ("What is 17 * 23?", &["391"]),
+        ("用一句话解释什么是梯度下降", &["梯度", "优化"]),
+        ("The capital of France is", &["Paris"]),
+    ];
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("rt")
+                .block_on(async move {
+                    let mut c = cfg(oa);
+                    c.knobs.raw_completion = false;
+                    let t0 = std::time::Instant::now();
+                    let mut e = EngineBuilder::new(c).expect("engine");
+                    let loaded = e
+                        .loader()
+                        .slice(0, 1)
+                        .load_qwen4_gguf(&first, false)
+                        .await
+                        .expect("GGUF 装载");
+                    eprintln!(
+                        "[gguf-boot] 装载+就绪 {:.1}s（first={}）",
+                        t0.elapsed().as_secs_f32(),
+                        first.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    let mut running: Engine<_> = e.run(loaded).await.expect("run");
+                    let gen: usize = std::env::var("OWL_QWEN4_CANARY_GEN")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(24);
+                    // **测速档**（`OWL_QWEN4_GGUF_BENCH=1`）：只跑一条 prompt、
+                    // 不判金标片段，打印 decode 速度与全文（核是否在解码路径上
+                    // 的现场证据 = nsys 的 `owl_gguf_expert_gemm_*` 计数）。
+                    if std::env::var("OWL_QWEN4_GGUF_BENCH").ok().as_deref() == Some("1") {
+                        let prompt = std::env::var("OWL_QWEN4_PROMPT")
+                            .unwrap_or_else(|_| "The capital of France is".into());
+                        let t1 = std::time::Instant::now();
+                        let (_, turn) = running
+                            .submit_session_ex(Some(7), prompt, gen, true)
+                            .expect("submit bench");
+                        let mut text = String::new();
+                        let mut ntok = 0usize;
+                        let mut t_first = None;
+                        loop {
+                            match running.pump().await.expect("pump") {
+                                TurnEvent::Token { turn: t, delta } if t == turn => {
+                                    if t_first.is_none() {
+                                        t_first = Some(t1.elapsed().as_secs_f64());
+                                    }
+                                    ntok += 1;
+                                    text.push_str(&delta)
+                                }
+                                TurnEvent::Completed { turn: t, .. } if t == turn => break,
+                                TurnEvent::Failed { turn: t, err } => panic!("t{t} 失败: {err}"),
+                                TurnEvent::Idle => panic!("bench turn 丢失"),
+                                _ => {}
+                            }
+                        }
+                        let ttft = t_first.unwrap_or(0.0);
+                        let total = t1.elapsed().as_secs_f64();
+                        let dec = if ntok > 1 { (ntok - 1) as f64 / (total - ttft) } else { 0.0 };
+                        eprintln!(
+                            "[gguf-bench] gen={ntok} TTFT={ttft:.3}s 总={total:.2}s ⇒ decode **{dec:.1} tok/s**"
+                        );
+                        eprintln!("[gguf-bench] text={text:?}");
+                        running.shutdown_tp().await.ok();
+                        return;
+                    }
+                    for (i, (prompt, needles)) in cases.iter().enumerate() {
+                        let (_, turn) = running
+                            .submit_session_ex(Some((i + 1) as u64), *prompt, gen, false)
+                            .expect("submit");
+                        let mut text = String::new();
+                        loop {
+                            match running.pump().await.expect("pump") {
+                                TurnEvent::Token { turn: t, delta } if t == turn => {
+                                    text.push_str(&delta)
+                                }
+                                TurnEvent::Completed { turn: t, .. } if t == turn => break,
+                                TurnEvent::Failed { turn: t, err } => panic!("t{t} 失败: {err}"),
+                                TurnEvent::Idle => panic!("turn {turn} 队列丢失"),
+                                _ => {}
+                            }
+                        }
+                        eprintln!("[gguf-canary] prompt={prompt:?} → {text:?}");
+                        for n in needles.iter() {
+                            assert!(
+                                text.contains(n),
+                                "[gguf-canary] prompt={prompt:?} 缺片段 {n:?}（实得 {text:?}）"
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "[gguf-canary] 三 prompt 合计 {:.2}s（gen={gen}，含装载）",
+                        t0.elapsed().as_secs_f32()
+                    );
+                })
+        })
+        .expect("起测试线程")
+        .join()
+        .expect("GGUF 点火门失败");
 }
 
 fn cfg(ordinal: usize) -> EngineConfig {
