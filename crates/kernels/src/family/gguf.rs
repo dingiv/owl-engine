@@ -1138,6 +1138,12 @@ pub const fn rows_entry_for(ty: GgmlTy) -> Option<&'static str> {
 pub const fn rows_threads(ty: GgmlTy) -> usize {
     match ty {
         GgmlTy::Q6K => 64,
+        // **Q5_K 的块解量化是 64 线程协作**（`tid/16` × `tid%16`，一块 4×16=64 线程，
+        // 每线程写 `y[64·il + 2·ir]`/`+1` 与 `+32`/`+33`）—— `gguf.cuh` 头注原文
+        // "assume 64 threads"。按 32 线程发（2026-12-13 前的 `_ => 32`）⇒
+        // **每块只写了前 128 个元素**，后半段是槽里的未初始化值：
+        // 实测 embed 查表 rel 0.64、与表几乎零相关（整模从首 token 崩的直因）。
+        GgmlTy::Q5K => 64,
         // Q2_K/Q3_K 的块解量化按 `tid/32`、`tid/4` 分工 ⇒ 需 64 线程
         GgmlTy::Q2K | GgmlTy::Q3K => 64,
         _ => 32,

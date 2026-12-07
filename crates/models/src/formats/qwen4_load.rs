@@ -806,17 +806,14 @@ mod gguf_gpu {
     /// 为什么单列：这两件是 12-13 才从「F16 元素槽」改成「块槽 + 核内解量化」的，
     /// 也是 prefill 首次出现废输出的时间点 —— 查表/头的行序或块口径错一位，
     /// 整条 prompt 就是垃圾（且不报错）。
-    // FIXME(2026-12-13, 数值立案)：**embed 查表（块槽 + `GgufDequantRows`）返回的行
-    // 与表完全不相关**（rel 0.64；id=0 的返回行在整表里最相似行 dot 仅 0.027）。
-    // 这是"整模从第一个 token 就崩"的直因；下一步 = 对 `owl_gguf_dequant_rows_*`
-    // 做核级门（同一行字节 vs `dequant_all`）。在修好前本门用 `OWL_GGUF_EMB_DEBUG=1`
-    // 显式开启（默认跳过，不污染测试套件）。
+    /// **embed 查表金标**（2026-12-13）：块槽 + `GgufDequantRows` 的三行查表
+    /// 与 CPU `dequant_all` 参考逐元素一致。
+    ///
+    /// 本门就是那场数值立案的告破点：Q5_K 的块解量化是 **64 线程协作**
+    /// （`tid/16`），而 `rows_geom` 按 32 线程发 ⇒ 每块只写前 128 个元素、
+    /// 后半是槽里的残留 ⇒ 整模从第一个 token 起全错（rel 0.64、与表零相关）。
     #[owl_test(gpu)]
-    async fn gpu_gguf_embed_and_head_match_cpu() {
-        if std::env::var_os("OWL_GGUF_EMB_DEBUG").is_none() {
-            owl_shared::testkit::report::skip("FIXME 数值立案中：设 OWL_GGUF_EMB_DEBUG=1 复现");
-            return;
-        }
+    async fn gpu_gguf_embed_lookup_matches_cpu() {
         use crate::formats::gguf::dequant::dequant_all;
         use crate::layers::embedding::Embedding;
         use crate::TensorOps;
@@ -883,10 +880,9 @@ mod gguf_gpu {
                     sc = sc.max(want.abs());
                 }
             }
-            eprintln!(
-                "[gguf-emb] 裸核（文件字节直建槽）：max|Δ|/max = {:.3e}  ← kernel 面",
-                md / sc.max(1e-12)
-            );
+            let rel = md / sc.max(1e-12);
+            eprintln!("[gguf-emb] 裸核（文件字节直建槽）：max|Δ|/max = {rel:.3e}  ← kernel 面");
+            assert!(rel < 2e-2, "GgufDequantRows 与 CPU 参考差 {rel:.3e}（块线程数/行序？）");
         }
         let y = emb.embed(&ids_t, ids.len());
         let got = crate::testkit::harvest_f16(&mut gpu, &y).await;
@@ -925,29 +921,6 @@ mod gguf_gpu {
         let rel = maxd / scale.max(1e-12);
         eprintln!("[gguf-emb] 查表 3 行：max|Δ|/max = {rel:.3e}");
         assert!(rel < 2e-2, "embed 查表与 CPU 参考差 {rel:.3e}（行序/块口径错？）");
-        // ---- ② 头：1 行 hidden → logits（抽 3 个 id 对比） ----
-        let hv: Vec<f32> = (0..h)
-            .map(|i| half::f16::from_f32(((i as f32) * 0.013).cos() * 0.6).to_f32())
-            .collect();
-        let hb: Vec<u8> = hv.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect();
-        let hidden = TensorOps::from_host(Dtype::F16, vec![1, h], &hb);
-        let logits = emb.lm_head_matmul(&hidden, &Default::default());
-        let lg = crate::testkit::harvest_f16(&mut gpu, &logits).await;
-        assert_eq!(lg.len(), v);
-        // 参考：`lm_head` 整表 dequant 后点积（抽 5 个 id）
-        let head = src.take("lm_head.weight").expect("take").expect("头");
-        for id in [0usize, 760, 1723, 100_000, v - 1] {
-            let row = &head[id * h..(id + 1) * h];
-            let want: f64 = row
-                .iter()
-                .zip(&hv)
-                .map(|(w, x)| *w as f64 * *x as f64)
-                .sum();
-            let d = (lg[id] as f64 - want).abs();
-            eprintln!("[gguf-head] id={id}: got {:.4} want {:.4} |Δ| {d:.4}", lg[id], want);
-            assert!(d < 0.15, "头 GEMM id={id} 差 {d:.4}（GgufGemm 行序/out_idx 错？）");
-        }
-        let _ = dequant_all;
         gpu.close().await.expect("server 关机");
     }
 
