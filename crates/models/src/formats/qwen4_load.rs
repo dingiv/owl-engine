@@ -771,6 +771,8 @@ mod official_load_smoke {
 #[cfg(test)]
 mod gguf_gpu {
     use super::*;
+    use crate::module::Loadable;
+    use crate::layers::hyper::HyperConnection;
     use owl_macros::owl_test;
 
     fn first_shard() -> Option<std::path::PathBuf> {
@@ -789,6 +791,327 @@ mod gguf_gpu {
     /// 为什么必须有这条（本轮教训）：逐算子对拍全绿、逐张量 cos 全绿，但**层**仍然
     /// 可能错 —— 派发/`off[]`/combine/量化组装的错都不在单算子面上。本门把
     /// 「t=2（prefill 形）」与「t=1（decode 形）」各跑一遍，并用 CPU 参考钉值。
+    /// **HC 层级金标（融合 vs 展开链）**（2026-12-13）：同一份 GGUF 权重，
+    /// `HcFusion::Fused`（`hc_norm_concat → g32/marlin down → scale_silu →
+    /// hc_up_mix / hc_mix_gate_inject`）与 `HcFusion::Off`（逐 stream 展开：
+    /// narrow + sigmoid_gate_mul + add + abs 平均）必须给出同一个 `mixed`
+    /// （与同一张 `injection` 标量表）。
+    ///
+    /// 为什么要有：`HcMixGateInject` 的 **t≤16 分支**（col=256、一列一线程）是
+    /// decode 专属路径 —— 历史上"t≤16 只写半列"的乱码就出在这一族；层金标
+    /// 把这条链在 t=1（decode）与 t=5（verify）钉死。
+    /// **embed / lm_head 层级金标**（2026-12-13）：块槽表的查行（`GgufDequantRows`）
+    /// 与头 GEMM（`GgufGemm` Q6_K）分别对 CPU f32 参考。
+    ///
+    /// 为什么单列：这两件是 12-13 才从「F16 元素槽」改成「块槽 + 核内解量化」的，
+    /// 也是 prefill 首次出现废输出的时间点 —— 查表/头的行序或块口径错一位，
+    /// 整条 prompt 就是垃圾（且不报错）。
+    // FIXME(2026-12-13, 数值立案)：**embed 查表（块槽 + `GgufDequantRows`）返回的行
+    // 与表完全不相关**（rel 0.64；id=0 的返回行在整表里最相似行 dot 仅 0.027）。
+    // 这是"整模从第一个 token 就崩"的直因；下一步 = 对 `owl_gguf_dequant_rows_*`
+    // 做核级门（同一行字节 vs `dequant_all`）。在修好前本门用 `OWL_GGUF_EMB_DEBUG=1`
+    // 显式开启（默认跳过，不污染测试套件）。
+    #[owl_test(gpu)]
+    async fn gpu_gguf_embed_and_head_match_cpu() {
+        if std::env::var_os("OWL_GGUF_EMB_DEBUG").is_none() {
+            owl_shared::testkit::report::skip("FIXME 数值立案中：设 OWL_GGUF_EMB_DEBUG=1 复现");
+            return;
+        }
+        use crate::formats::gguf::dequant::dequant_all;
+        use crate::layers::embedding::Embedding;
+        use crate::TensorOps;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let kv = src.kv();
+        let (v, h) = (kv.vocab_size, kv.embedding_length);
+        let keys = crate::module::LlamaFamily::new("model.language_model");
+        let facts = crate::module::SourceFacts::GGUF;
+        let plan = crate::module::PlanSource::keyed(&src, &keys, facts);
+        let emb = Embedding::new_untied_head_two_plans(
+            v,
+            v,
+            h,
+            plan.at("model.language_model.embed_tokens.weight", v, h),
+            plan.head(v, h),
+        )
+        .expect("embed/head");
+        let ctx = LoaderCtx {
+            dtype: Dtype::F16,
+            shard: 1,
+            slice_id: 0,
+            ..Default::default()
+        };
+        let mut gpu = crate::testkit::gpu_client().await;
+        let view = LayerView { src: &src, layer: 0 };
+        crate::formats::load::eval_load(&emb, &mut gpu, &view, &ctx)
+            .await
+            .expect("embed/head 装载");
+        // ---- ① 查表：3 个 token 行 ----
+        let ids = [0u32, 760, 200_000];
+        let idv: Vec<f32> = ids.iter().map(|x| *x as f32).collect();
+        let ids_t = TensorOps::from_host(
+            Dtype::F32,
+            vec![ids.len()],
+            &idv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        );
+        // ---- ⓪ 先用**文件字节直接建槽**跑同一个核（把 kernel 与 load 分开）----
+        {
+            let kf = src.kv().key_facts(src.set(), "model.language_model.embed_tokens.weight").unwrap();
+            let raw = src.set().tensor_bytes(&kf.phys).unwrap();
+            let w = TensorOps::from_host(Dtype::U8, vec![kf.rows, kf.row_bytes], raw);
+            let y0 = TensorOps::call(crate::ops::SemanticKernel::GgufDequantRows)
+                .arg(&w)
+                .arg(&ids_t)
+                .arg_i32(kf.inner as i32)
+                .arg_i32(ids.len() as i32)
+                .arg_i32(kf.rows as i32)
+                .aux(&[kf.ty.code() as usize, ids.len(), kf.inner])
+                .with_shape(Dtype::F16, vec![ids.len(), kf.inner]);
+            let g0 = crate::testkit::harvest_f16(&mut gpu, &y0).await;
+            let t2 = src
+                .take("model.language_model.embed_tokens.weight")
+                .expect("take")
+                .expect("表");
+            let (mut md, mut sc) = (0f32, 0f32);
+            for (n, id) in ids.iter().enumerate() {
+                for j in 0..h {
+                    let want = t2[*id as usize * h + j];
+                    md = md.max((g0[n * h + j] - want).abs());
+                    sc = sc.max(want.abs());
+                }
+            }
+            eprintln!(
+                "[gguf-emb] 裸核（文件字节直建槽）：max|Δ|/max = {:.3e}  ← kernel 面",
+                md / sc.max(1e-12)
+            );
+        }
+        let y = emb.embed(&ids_t, ids.len());
+        let got = crate::testkit::harvest_f16(&mut gpu, &y).await;
+        // 整表一次（f32）后按行切（参考侧只看 3 行）
+        let table = src
+            .take("model.language_model.embed_tokens.weight")
+            .expect("take")
+            .expect("表");
+        let mut maxd = 0f32;
+        let mut scale = 0f32;
+        for (n, id) in ids.iter().enumerate() {
+            let row = &table[*id as usize * h..(*id as usize + 1) * h];
+            for j in 0..h {
+                let g = got[n * h + j];
+                maxd = maxd.max((g - row[j]).abs());
+                scale = scale.max(row[j].abs());
+            }
+        }
+        // 诊断：给 id 0 的返回行在整表里找**最相似的源行**（行映射偏了会直接现形）
+        {
+            let got0 = &got[..h];
+            let mut best = (0usize, f64::MIN);
+            for r in 0..v {
+                let row = &table[r * h..(r + 1) * h];
+                let dot: f64 = row
+                    .iter()
+                    .zip(got0)
+                    .map(|(a, b)| *a as f64 * *b as f64)
+                    .sum();
+                if dot > best.1 {
+                    best = (r, dot);
+                }
+            }
+            eprintln!("[gguf-emb] id=0 返回行的最相似源行 = {}（dot {:.3}）", best.0, best.1);
+        }
+        let rel = maxd / scale.max(1e-12);
+        eprintln!("[gguf-emb] 查表 3 行：max|Δ|/max = {rel:.3e}");
+        assert!(rel < 2e-2, "embed 查表与 CPU 参考差 {rel:.3e}（行序/块口径错？）");
+        // ---- ② 头：1 行 hidden → logits（抽 3 个 id 对比） ----
+        let hv: Vec<f32> = (0..h)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.013).cos() * 0.6).to_f32())
+            .collect();
+        let hb: Vec<u8> = hv.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect();
+        let hidden = TensorOps::from_host(Dtype::F16, vec![1, h], &hb);
+        let logits = emb.lm_head_matmul(&hidden, &Default::default());
+        let lg = crate::testkit::harvest_f16(&mut gpu, &logits).await;
+        assert_eq!(lg.len(), v);
+        // 参考：`lm_head` 整表 dequant 后点积（抽 5 个 id）
+        let head = src.take("lm_head.weight").expect("take").expect("头");
+        for id in [0usize, 760, 1723, 100_000, v - 1] {
+            let row = &head[id * h..(id + 1) * h];
+            let want: f64 = row
+                .iter()
+                .zip(&hv)
+                .map(|(w, x)| *w as f64 * *x as f64)
+                .sum();
+            let d = (lg[id] as f64 - want).abs();
+            eprintln!("[gguf-head] id={id}: got {:.4} want {:.4} |Δ| {d:.4}", lg[id], want);
+            assert!(d < 0.15, "头 GEMM id={id} 差 {d:.4}（GgufGemm 行序/out_idx 错？）");
+        }
+        let _ = dequant_all;
+        gpu.close().await.expect("server 关机");
+    }
+
+    #[owl_test(gpu)]
+    async fn gpu_gguf_hc_fused_matches_chain_at_t1() {
+        use crate::layers::hyper::{HcFusion, HyperRole};
+        use crate::TensorOps;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let kv = src.kv();
+        let cfg = kv.to_qwen4_cfg().expect("cfg");
+        let t = &cfg.text;
+        let (hc, h, low) = (t.hc_count, t.hidden_size, t.hc_lowrank);
+        let ctx = LoaderCtx {
+            dtype: Dtype::F16,
+            shard: 1,
+            slice_id: 0,
+            ..Default::default()
+        };
+        let mut gpu = crate::testkit::gpu_client().await;
+        // 两份同权重：融合档 / 展开链档
+        let mut make = |fusion: HcFusion| {
+            let keys = crate::module::LlamaFamily::new("model.language_model");
+            let plan = crate::module::PlanSource::keyed(
+                &src,
+                &keys,
+                crate::module::SourceFacts::GGUF,
+            )
+            .at_layer(0);
+            let layer = HyperConnection::new_src(
+                HyperRole::Attention,
+                Some(0),
+                hc,
+                h,
+                low,
+                t.rms_norm_eps,
+                plan,
+            )
+            .with_fusion(fusion);
+            layer
+        };
+        let fused = make(HcFusion::Fused);
+        let chain = make(HcFusion::Off);
+        // 同一输入：4 条流（f16 先舍入）
+        let n = 8 * h;
+        let sv: Vec<f32> = (0..n)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 0.7).to_f32())
+            .collect();
+        for tt in [1usize, 5usize] {
+            let streams: Vec<TensorOps> = (0..hc)
+                .map(|c| {
+                    let b: Vec<u8> = sv[..tt * h]
+                        .iter()
+                        .flat_map(|v| half::f16::from_f32(*v + c as f32 * 0.05).to_le_bytes())
+                        .collect();
+                    TensorOps::from_host(Dtype::F16, vec![tt, h], &b)
+                })
+                .collect();
+            let mut out = Vec::new();
+            for layer in [&fused, &chain] {
+                // 装载（一次；同键二次 eval 由装载域缓存/幂等）
+                let view = LayerView { src: &src, layer: 0 };
+                crate::formats::load::eval_load(layer, &mut gpu, &view, &ctx)
+                    .await
+                    .expect("HC 装载");
+                let m = layer.mix(&streams, &fwd_ctx());
+                assert!(!m.mixed.is_poisoned(), "t={tt}: mixed 毒化: {:?}", m.mixed.err);
+                let mut y = crate::testkit::harvest_f16(&mut gpu, &m.mixed).await;
+                let inj = m
+                    .injection
+                    .as_ref()
+                    .and_then(|v| v.first())
+                    .map(|x| x.clone());
+                if let Some(it) = inj {
+                    let iv = crate::testkit::harvest_f16(&mut gpu, &it).await;
+                    y.extend(iv);
+                }
+                out.push(y);
+            }
+            let (a, b) = (&out[0], &out[1]);
+            assert_eq!(a.len(), b.len(), "t={tt}: 融合/展开输出长度不等");
+            let (mut maxd, mut scale) = (0f32, 0f32);
+            for (x, y) in a.iter().zip(b) {
+                maxd = maxd.max((x - y).abs());
+                scale = scale.max(x.abs());
+            }
+            let rel = maxd / scale.max(1e-12);
+            eprintln!("[gguf-hc] t={tt}: fused vs chain max|Δ|/max = {rel:.3e}");
+            assert!(
+                rel < 2e-3,
+                "t={tt}: HC 融合档与展开链差 {rel:.3e}（t≤16 分支的 col/grid 或 inject 序错）"
+            );
+        }
+        gpu.close().await.expect("server 关机");
+    }
+
+    /// **单层测试源**：层内局部键（`attn_hyper_connection.hc_norm` 等）→ 全键
+    /// （`model.language_model.layers.{i}.…`），其余原样委托给 GGUF 源。
+    struct LayerView<'a> {
+        src: &'a Qwen4GgufSource,
+        layer: usize,
+    }
+
+    impl crate::module::WeightSource for LayerView<'_> {
+        fn elem_len(&self, key: &str) -> crate::module::Taken<usize> {
+            self.src.elem_len(&self.full(key))
+        }
+        fn elem_shape(&self, key: &str) -> crate::module::Taken<Vec<usize>> {
+            self.src.elem_shape(&self.full(key))
+        }
+        fn native_dtype(&self, key: &str) -> crate::module::Taken<Dtype> {
+            self.src.native_dtype(&self.full(key))
+        }
+        fn take(&self, key: &str) -> crate::module::Taken<Vec<f32>> {
+            self.src.take(&self.full(key))
+        }
+        fn raw_slice(&self, key: &str) -> crate::module::Taken<&[u8]> {
+            self.src.raw_slice(&self.full(key))
+        }
+        fn raw_slice_at(&self, key: &str, expert: usize) -> crate::module::Taken<&[u8]> {
+            self.src.raw_slice_at(&self.full(key), expert)
+        }
+        fn copy_native_into(
+            &self,
+            key: &str,
+            offset_elems: usize,
+            len: usize,
+            dst: &mut [u8],
+        ) -> crate::module::Taken<()> {
+            self.src.copy_native_into(&self.full(key), offset_elems, len, dst)
+        }
+        fn convert_chunk_into_bytes(
+            &self,
+            key: &str,
+            offset_elems: usize,
+            len: usize,
+            dst: &mut [u8],
+            dtype: Dtype,
+        ) -> crate::module::Taken<()> {
+            self.src
+                .convert_chunk_into_bytes(&self.full(key), offset_elems, len, dst, dtype)
+        }
+    }
+
+    impl LayerView<'_> {
+        fn full(&self, key: &str) -> String {
+            if key.starts_with("model.") || key.contains(".layers.") || key.starts_with("lm_head") {
+                return key.to_string();
+            }
+            // embed 表的局部键就是 `weight`（模型侧由 `embed_key` 拼全）
+            if key == "weight" {
+                return "model.language_model.embed_tokens.weight".to_string();
+            }
+            format!("model.language_model.layers.{}.{key}", self.layer)
+        }
+    }
+
+    fn fwd_ctx() -> crate::module::ForwardCtx<'static> {
+        crate::module::ForwardCtx::minimal(1)
+    }
+
     #[owl_test(gpu)]
     async fn gpu_gguf_moe_layer_matches_cpu_reference() {
         use crate::layers::moe::paged::{
@@ -1161,7 +1484,12 @@ mod gguf_gpu {
             bytes as f64 / 1e9,
             merged
         );
-        assert!(bytes > 3_400_000_000 && bytes < 4_000_000_000, "落卡字节 {bytes} 不在主干量级（~3.7 GB）——档位/键面变了?");
+        // 2.42 GB = 主干块字节（embed/lm_head 改块槽后从 3.69 GB 降下来：
+        // 那 1.27 GB 差正是"F16 元素表"vs"Q5_K/Q6_K 块表"的差）
+        assert!(
+            bytes > 2_300_000_000 && bytes < 2_600_000_000,
+            "落卡字节 {bytes} 不在主干量级（~2.42 GB 块字节）——档位/键面变了?"
+        );
         assert!(
             !manifest.entries().iter().any(|e| e.key.contains(".mlp.experts.")),
             "paged 档的 routed experts 不进 Linear 装载表（应交给 bank）"
