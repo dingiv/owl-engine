@@ -75,8 +75,11 @@ evict = "lru"
 profile = ""
 
 [store.ple]
-# PLE 表 mmap：pinned 19GiB 要 +19s；mmap 零拷贝（首次 gather 缺页）。
-table = "mmap"
+# **pinned**（2026-12-11 实测）：mmap 档每步 PLE gather 缺页 ≈1.6–2.2 ms
+# （propose→verify 之间的 host 空档主因）；pinned 后 0.16 ms。
+# 实测（4080 / 512→128 / greedy）：decode 130 → **160 t/s（+24%）**，
+# prefill 1.9–2.6k → **5.1k t/s**；代价 = boot +~38 s、19 GiB pinned host。
+table = "pinned"
 
 [store.kv]
 kv_dtype = "fp8"
