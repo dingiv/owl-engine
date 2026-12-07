@@ -495,6 +495,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.hc_inject_f16" => elems::hc_inject(dt, ax(0), ax(2)),
         "elems.hc_mix_gate_f16" => elems::hc_mix_gate(dt, ax(0), ax(1)),
         "elems.hc_mix_gate_inject_f16" => elems::hc_mix_gate_inject(dt, ax(0), ax(1)),
+        "elems.hc_up_mix_f16" => elems::hc_up_mix_f16(ax(0), ax(1)), // aux = [t, h]
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
         "elems.moe_combine_cpu_f16" => elems::moe_combine_cpu(ax(0), ax(1), ax(2)),
@@ -4390,6 +4391,18 @@ pub mod elems {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
             block: (128, GEMV_W4A16_ROWS_Y as u32, 1),
             smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
+    /// **HC up + mix 单核**（F3，2026-12-10）：`aux = [t, h]`。
+    /// `grid = (h/32, 1)`、block 128（一个 CTA = 4 条 stream 的同一 32 列段）。
+    pub fn hc_up_mix_f16(t: usize, h: usize) -> KernelPick {
+        assert!(h % 32 == 0, "hc up+mix 要求 h % 32 == 0（得 {h}）");
+        assert!(t >= 1 && t <= 16, "hc up+mix 只接 t ≤ 16（得 {t}）");
+        KernelPick::of::<crate::ops::elems::HcUpMixF16>(Shape {
+            grid: ((h / 32) as u32, 1, 1),
+            block: (256, 1, 1),   // warps 0–3 = up+mix，warps 4–7 = inject（并发）
+            smem: 0,
         })
     }
 

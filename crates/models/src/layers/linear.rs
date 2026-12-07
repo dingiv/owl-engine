@@ -673,6 +673,59 @@ impl Linear {
         )
     }
 
+    /// **HC up + mix 单核**（F3，2026-12-10）：`out[t,d] = (1/4)·Σ_c xn[c,t,d]·σ(up)`
+    /// 其中 `up = xs · W^T` 在本核内算、**不落盘**。逐位等价旧链
+    /// `dense_gemm_w4a16_g32(up) → hc_mix_gate_inject`（门 `hc_up_mix_matches_chain`）。
+    ///
+    /// 适用：g32 生效 + 本层是 `AllM` 档（hc up 白名单）+ `hc == 4` +
+    /// `in_dim == 256`（hc_lowrank）+ `out_dim == hc·h` + `m ≤ 16` + 两个张量
+    /// 形状/dtype 吻合；否则 `None` 让调用方走旧链。
+    pub(crate) fn forward_g32_up_mix(
+        &self,
+        xs: &TensorOps,
+        xn: &TensorOps,
+        winj: &TensorOps,
+        hidden: usize,
+    ) -> Option<(TensorOps, TensorOps)> {
+        const HC: usize = 4;
+        if self.dense_decode_arm != DenseDecodeArm::AllM || self.in_dim != 256 {
+            return None;
+        }
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        let nh = xn.shape();
+        if sh.len() != 2
+            || sh[1] != self.in_dim
+            || sh[0] < 1
+            || sh[0] > 16
+            || xs.dtype != Dtype::F16
+            || self.out_dim != HC * hidden
+            || nh != [sh[0], HC * hidden]
+            || xn.dtype != Dtype::F16
+        {
+            return None;
+        }
+        let m = sh[0];
+        let nj = winj.shape();
+        if nj != [HC, HC * hidden] || winj.dtype != Dtype::F16 {
+            return None;
+        }
+        let inj = TensorOps::uninit(Dtype::F16, vec![HC, m]);
+        let out = TensorOps::call(SemanticKernel::HcUpMix)
+            .arg(xs)
+            .arg(&q)
+            .arg(&s)
+            .arg(&z)
+            .arg(xn)
+            .arg(winj)
+            .arg_i32(m as i32)
+            .arg_i32(hidden as i32)
+            .arg(&inj)
+            .aux(&[m, hidden])
+            .with_shape(Dtype::F16, vec![m, hidden]);
+        Some((out, inj))
+    }
+
     /// 权重槽叶子声明(刀3a':gdn b/a 直发自研 gemv 需绕过 Linear::forward
     /// 的 cublas 臂;仅 f16 直读态合法 —— 量化态调用方须走 forward)
     /// 本层是否走 **GGUF 量化块臂**(计划面 `QuantPlan::Gguf(_)` ⇒ 槽 = 块字节)。

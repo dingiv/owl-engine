@@ -2296,6 +2296,39 @@ pub static HC_MIX_GATE_F16: KernelMeta = meta_of::<HcMixGateF16>();
 
 /// `owl_hc_mix_gate_inject_f16` —— mix_gate + inject 合流（2026-12-09）：
 /// `out = (1/HC)Σ_c xn[c]·σ(up[c])`；segment 0 另写 `inj[HC,T] = 2σ(dot/HC)`
+pub struct HcUpMixF16;
+
+/// `owl_hc_up_mix_f16` —— **HC up（W4A16 g32）+ mix 单核**（F3，2026-12-10）。
+///
+/// 旧链 `dense_gemm_w4a16_g32(up [4H,k]) → hc_mix_gate_inject` 两发（+ inject 侧同核）；
+/// 本核把 up 的 fragment 留在寄存器里直接做
+/// `out[t,d] = (1/4)·Σ_c xn[c,t,d]·σ(f16(up))` ⇒ `[T,4H]` 中间张量不落盘，
+/// 且 `d` 的求和域（4 条 stream 的同列段）落在同一 CTA 内。
+/// 逐位等价（up 侧同 tile body、mix 侧同 sigma/fma 序）。
+/// 前提：`k == 256`（hc_lowrank）、`hc == 4`、`h % 32 == 0`、`t ≤ 16`。
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for HcUpMixF16 {
+    const ENTRY: &'static str = "owl_hc_up_mix_f16";
+    const SRC: &'static str = "cu/elems/hc_up_mix.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("low", Dtype::F16, 2),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("xn", Dtype::F16, 2),
+        Param::t_in("winj", Dtype::F16, 2),
+        Param::i32("t"),
+        Param::i32("h"),
+        Param::t_out("inj", Dtype::F16, 2),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static HC_UP_MIX_F16: KernelMeta = meta_of::<HcUpMixF16>();
+
 pub struct HcMixGateInjectF16;
 
 #[kernel_tags("dom.elem", "role.elem")]
