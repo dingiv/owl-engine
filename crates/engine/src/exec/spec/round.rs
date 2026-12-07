@@ -549,6 +549,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // B4 自适应降级态机(§6.24;DFlash2 专属 —— 同步机制走 dflash encode)
         // 2026-10-12 深夜重放 + 滚动 AL 窗口:连击 streak 会被"偶发 m=1"
         // 破解(随机域 AL≈1.1 时 9.3 t/s 案),窗口均值 < 盈亏线即降级
+        // **相位细分（2026-12-12 拆账）**：accept 本体（采样/接受判定）到此为止
+        mrec("spec.acc.acc", t_acc0.elapsed());
+        let t_book0 = std::time::Instant::now();
         let degraded_now;
         if degrade_on
             && self.device.dev.spec_rt.tap_count() > 0
@@ -737,6 +740,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         } else {
             degraded_now = self.ingress.tspec_ref()?.spec_degraded;
         }
+        // **相位细分**：降级/AL/探测记账
+        mrec("spec.acc.book", t_book0.elapsed());
         mrec(
             if batch {
                 "spec.accept.batch"
@@ -745,6 +750,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             },
             t_acc0.elapsed(),
         );
+        // **相位细分**：accept 之后到 emit 之前（含 fold/快照决策与事件合并）
+        let t_em0 = std::time::Instant::now();
         // P0 修(2026-10-12):降级态在 emit 循环前定格 —— 预算/EOS 会在
         // 循环内 complete()(active 被取走),循环后触 tspec() = panic
         // mcnt("spec.pos.last", ...) 在 metrics 段(pos+m+1 gauge)
@@ -1185,6 +1192,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 break; // eos/预算:余段作废
             }
         }
+        mrec("spec.fin.pre_emit", t_em0.elapsed());
         mrec("spec.emit", ts.elapsed());
         // ⚠️ **不许覆盖**:预算尽时 `sample_and_emit` 已把终态 Completed 压入
         // 本队列(它同时返回 Token),直接赋值 = 丢掉 Completed → actor 永不
@@ -1206,6 +1214,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .spec_rt
                 .set_last_round_ms(t_all.as_secs_f32() * 1000.0);
         }
+        mrec("spec.fin.tail", t_em0.elapsed());   // accept 之后 → 轮末（含 emit）
         mrec("spec.round", t_all);
         mrec("spec.verify", t_verify);
         if t_snap > std::time::Duration::ZERO {
