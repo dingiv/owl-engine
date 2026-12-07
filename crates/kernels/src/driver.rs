@@ -3642,6 +3642,9 @@ pub mod elems {
             "gemv_i8w 要求 cols % 16 == 0(每 lane 16 B 对齐),得 {cols}"
         );
         assert!(tokens > 0, "gemv_i8w 的 tokens 必须 > 0");
+        if gemv_i8w_split_eligible(cols) {
+            return gemv_i8w_split(rows, cols, tokens, true);
+        }
         if gemv_i8w_mt_eligible(rows, tokens) {
             return if tokens == GEMV_I8W_MT7_TOK_TILE {
                 gemv_i8w_mt7_bf16(rows, cols, tokens)
@@ -3662,6 +3665,9 @@ pub mod elems {
             "gemv_i8w 要求 cols % 16 == 0(每 lane 16 B 对齐),得 {cols}"
         );
         assert!(tokens > 0, "gemv_i8w 的 tokens 必须 > 0");
+        if gemv_i8w_split_eligible(cols) {
+            return gemv_i8w_split(rows, cols, tokens, false);
+        }
         if gemv_i8w_mt_eligible(rows, tokens) {
             return if tokens == GEMV_I8W_MT7_TOK_TILE {
                 gemv_i8w_mt7(rows, cols, tokens)
@@ -3674,6 +3680,56 @@ pub mod elems {
             block: (256, 1, 1),
             smem: (cols * 2) as u32,
         })
+    }
+
+    /// **k 切分档资格**（2026-12-12，抄 Strata `q4_gemv.cu:16 k_s8_split`;见 `.cu` 头注）。
+    ///
+    /// 两个条件都是**几何硬约束**,不是启发式:
+    /// - `cols % 256 == 0`:一个 superblock = 256 个 k（`uint2` 8 int8/lane × 32 lane）;
+    /// - `cols >= 1024`（`nsb >= 4`）:更窄的矩阵拆给 2~4 个 warp 只剩 1 次循环,
+    ///   反而把"一行一 warp"的合并读打碎 ⇒ 交回旧核。
+    pub fn gemv_i8w_split_eligible(cols: usize) -> bool {
+        cols.is_multiple_of(256) && cols >= 1024
+    }
+
+    /// **本次 int8 GEMV 是否带 `tokens` 槽**(模型侧唯一判据 —— 不许再另立规则)。
+    ///
+    /// m=1 也要带:split 档的签名统一有 `tokens`(`grid.y` 按 token tile 分)。
+    /// 三者必须同步 = `gemv_i8w{,_bf16}` 的选核 + 本谓词 + `.cu` 签名。
+    pub fn gemv_i8w_needs_tokens(rows: usize, cols: usize, tokens: usize) -> bool {
+        gemv_i8w_split_eligible(cols) || gemv_i8w_mt_eligible(rows, tokens)
+    }
+
+    /// k 切分档的 cu 侧几何（改 `.cu` 头注常量必须同步）:
+    /// `nsb>=16→WPR=4`、`nsb>=4→WPR=2`（`q4_gemv.cu:93-95` 的 `launch<>` 同规则）;
+    /// `NT=1`（decode m=1，无 token 循环）/ `NT=8`（2..8 用 `t<nt` 裁，9.. 由 grid.y 分 tile）。
+    fn gemv_i8w_split(rows: usize, cols: usize, tokens: usize, bf16: bool) -> KernelPick {
+        let nsb = cols >> 8;
+        let wpr = if nsb >= 16 { 4usize } else { 2 };
+        let nt = if tokens == 1 { 1usize } else { 8 };
+        let rpb = 4 / wpr;
+        let shape = Shape {
+            grid: (
+                rows.div_ceil(rpb) as u32,
+                tokens.div_ceil(nt) as u32,
+                1,
+            ),
+            block: (128, 1, 1),
+            // `part_sum[4][NT]`（WPR>1 的定序合并区）
+            smem: (4 * nt * 4) as u32,
+        };
+        use crate::ops::elems as e;
+        match (bf16, wpr, nt) {
+            (false, 2, 1) => KernelPick::of::<e::GemvI8wSplitW2Nt1F16>(shape),
+            (false, 2, 8) => KernelPick::of::<e::GemvI8wSplitW2Nt8F16>(shape),
+            (false, 4, 1) => KernelPick::of::<e::GemvI8wSplitW4Nt1F16>(shape),
+            (false, 4, 8) => KernelPick::of::<e::GemvI8wSplitW4Nt8F16>(shape),
+            (true, 2, 1) => KernelPick::of::<e::GemvI8wSplitW2Nt1Bf16>(shape),
+            (true, 2, 8) => KernelPick::of::<e::GemvI8wSplitW2Nt8Bf16>(shape),
+            (true, 4, 1) => KernelPick::of::<e::GemvI8wSplitW4Nt1Bf16>(shape),
+            (true, 4, 8) => KernelPick::of::<e::GemvI8wSplitW4Nt8Bf16>(shape),
+            _ => unreachable!("gemv_i8w_split: wpr∈{{2,4}} / nt∈{{1,8}} 之外的分支"),
+        }
     }
 
     /// 多 token int8 GEMV 的 cu 侧几何镜像(改 `.cu` 头注常量必须同步)。

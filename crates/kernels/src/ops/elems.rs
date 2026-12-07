@@ -589,6 +589,57 @@ impl KernelSpec for GemvI8wMt7Bf16 {
 
 pub static GEMV_I8W_MT7_BF16: KernelMeta = meta_of::<GemvI8wMt7Bf16>();
 
+/// `owl_gemv_i8w_split_w{2,4}_nt{1,8}_{f16,bf16}` —— **k 切分档**（2026-12-12）。
+///
+/// 抄作对象 = `repos/Strata/engine/src/q4lite/q4_gemv.cu:16 k_s8_split<WPR,UNR,NT>`：
+/// WPR 个 warp 共担一行（沿 K 的 256 元素 superblock 切，`sb = part; sb += WPR`）、
+/// 部分和按**固定顺序**经 smem 合并、NT 个 token 共享同一份权重读、
+/// 8 int8/lane（`uint2`）、UNR=8 条 load 在飞、**x 不进 shared**（直读 global）。
+///
+/// 语义与 `owl_gemv_i8w_mt_*` **同**（`y` 末参、`tokens` 标量裁）；差别只有
+/// f32 求和顺序（Strata 自述 "differs only by the float summation order"）
+/// ⇒ 门是 1e-3 相对容差（`tests/gemv_i8w_split_gate.rs`），不是逐位门。
+macro_rules! gemv_i8w_split_spec {
+    ($name:ident, $entry:literal, $ty:ident) => {
+        pub struct $name;
+        #[kernel_tags("dom.elem", "role.gemv", "quant.int8", "feat.head", "phase.decode")]
+        impl KernelSpec for $name {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = "cu/elems/gemv_i8w_split.cu";
+            const PARAMS: &'static [Param] = &[
+                Param::t_in("w", Dtype::I8, 2),
+                Param::t_in("scale", Dtype::F32, 1),
+                Param::t_in("x", Dtype::$ty, 2),
+                Param::i32("rows"),
+                Param::i32("cols"),
+                Param::i32("tokens"),
+                Param::t_out("y", Dtype::$ty, 2),
+            ];
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gemv_i8w_split_spec!(GemvI8wSplitW2Nt1F16, "owl_gemv_i8w_split_w2_nt1_f16", F16);
+gemv_i8w_split_spec!(GemvI8wSplitW2Nt8F16, "owl_gemv_i8w_split_w2_nt8_f16", F16);
+gemv_i8w_split_spec!(GemvI8wSplitW4Nt1F16, "owl_gemv_i8w_split_w4_nt1_f16", F16);
+gemv_i8w_split_spec!(GemvI8wSplitW4Nt8F16, "owl_gemv_i8w_split_w4_nt8_f16", F16);
+gemv_i8w_split_spec!(GemvI8wSplitW2Nt1Bf16, "owl_gemv_i8w_split_w2_nt1_bf16", BF16);
+gemv_i8w_split_spec!(GemvI8wSplitW2Nt8Bf16, "owl_gemv_i8w_split_w2_nt8_bf16", BF16);
+gemv_i8w_split_spec!(GemvI8wSplitW4Nt1Bf16, "owl_gemv_i8w_split_w4_nt1_bf16", BF16);
+gemv_i8w_split_spec!(GemvI8wSplitW4Nt8Bf16, "owl_gemv_i8w_split_w4_nt8_bf16", BF16);
+
+pub static GEMV_I8W_SPLIT_W2_NT1_F16: KernelMeta = meta_of::<GemvI8wSplitW2Nt1F16>();
+pub static GEMV_I8W_SPLIT_W2_NT8_F16: KernelMeta = meta_of::<GemvI8wSplitW2Nt8F16>();
+pub static GEMV_I8W_SPLIT_W4_NT1_F16: KernelMeta = meta_of::<GemvI8wSplitW4Nt1F16>();
+pub static GEMV_I8W_SPLIT_W4_NT8_F16: KernelMeta = meta_of::<GemvI8wSplitW4Nt8F16>();
+pub static GEMV_I8W_SPLIT_W2_NT1_BF16: KernelMeta = meta_of::<GemvI8wSplitW2Nt1Bf16>();
+pub static GEMV_I8W_SPLIT_W2_NT8_BF16: KernelMeta = meta_of::<GemvI8wSplitW2Nt8Bf16>();
+pub static GEMV_I8W_SPLIT_W4_NT1_BF16: KernelMeta = meta_of::<GemvI8wSplitW4Nt1Bf16>();
+pub static GEMV_I8W_SPLIT_W4_NT8_BF16: KernelMeta = meta_of::<GemvI8wSplitW4Nt8Bf16>();
+
 // ============================================================================
 // W8A8 head:per-token 激活量化 + dp4a 多 token GEMV(2026-10-22)
 // ============================================================================

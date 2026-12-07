@@ -441,7 +441,8 @@ impl Embedding {
                 .arg_i32(h.rows as i32)
                 .arg_i32(self.d_dim as i32);
             // 多 token 核多一个 tokens 标量槽;driver 的几何门是唯一判据,模型侧不另立。
-            let mt = !a16tc && owl_kernels::driver::elems::gemv_i8w_mt_eligible(h.rows, tokens);
+            let mt = !a16tc
+                && owl_kernels::driver::elems::gemv_i8w_needs_tokens(h.rows, self.d_dim, tokens);
             let call = if mt || a16tc {
                 call.arg_i32(tokens as i32)
             } else {

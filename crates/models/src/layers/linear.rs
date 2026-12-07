@@ -1324,7 +1324,7 @@ impl Linear {
             };
             let gemv_mt = !a16tc
                 && !tc_mt
-                && owl_kernels::driver::elems::gemv_i8w_mt_eligible(self.out_dim, m);
+                && owl_kernels::driver::elems::gemv_i8w_needs_tokens(self.out_dim, self.in_dim, m);
             let call = TensorOps::call(kern)
                 .arg(&q.decl())
                 .arg(&s.decl())
