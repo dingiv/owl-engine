@@ -772,6 +772,13 @@ mod tests {
             ("model.language_model.layers.1.ple.value_proj.weight", 0.98),
             ("model.language_model.layers.1.ple.conv1d.weight", 0.98),
             ("model.language_model.layers.3.attn_hyper_connection.hc_norm.weight", 0.999),
+            // 路由件（tiny，但错一位就选错专家）
+            ("model.language_model.layers.0.mlp.gate.weight", 0.999),
+            ("model.language_model.layers.0.mlp.shared_expert_gate.weight", 0.999),
+            // 模块级最终 HC（每 token 一次，错了全盘皆错）
+            ("model.language_model.hyper_connection_mixer.hc_norm.weight", 0.999),
+            ("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", 0.98),
+            ("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", 0.98),
             ("model.language_model.embed_tokens.weight", 0.98),
             ("lm_head.weight", 0.999),
         ];

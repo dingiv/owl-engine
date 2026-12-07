@@ -782,6 +782,186 @@ mod gguf_gpu {
             .find(|p| p.to_string_lossy().contains("-00001-of-"))
     }
 
+    /// **MoE 层级金标**（2026-12-13）：GGUF 专家槽 bank + `routed_forward_paged_prepared`
+    /// 的整条 MoE 链（q8_1 激活 → 专家 GEMM → silu → down → 加权 combine），
+    /// 与**独立 CPU f32 参考**（同一份 GGUF 字节 dequant 后手算）对拍。
+    ///
+    /// 为什么必须有这条（本轮教训）：逐算子对拍全绿、逐张量 cos 全绿，但**层**仍然
+    /// 可能错 —— 派发/`off[]`/combine/量化组装的错都不在单算子面上。本门把
+    /// 「t=2（prefill 形）」与「t=1（decode 形）」各跑一遍，并用 CPU 参考钉值。
+    #[owl_test(gpu)]
+    async fn gpu_gguf_moe_layer_matches_cpu_reference() {
+        use crate::layers::moe::paged::{
+            GgufBankTensors, GgufExpertTys, GgufHostBank, PagedExpertLayer, PagedHost,
+            PagedQuant, PagedSpec, PagedState, PagedStat,
+        };
+        use crate::layers::moe::MoeSpec;
+        use crate::layers::moe::paged::routed_forward_paged_prepared;
+        use crate::TensorOps;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let kv = src.kv();
+        let (h, i) = (kv.embedding_length, kv.expert_ff);
+        let projs = ["gate", "up", "down"];
+        // 只取 4 个专家（K=E=4）—— 一张卡上秒级复现，不碰 16 GiB 全量 bank
+        let picks = [0usize, 3, 7, 200];
+        let tys = GgufExpertTys {
+            gate: kv.expert_facts(src.set(), 0, "gate").unwrap().ty,
+            up: kv.expert_facts(src.set(), 0, "up").unwrap().ty,
+            down: kv.expert_facts(src.set(), 0, "down").unwrap().ty,
+        };
+        // 槽 bank = 4 个专家的整块（[4·rows, row_bytes]）
+        let mut parts: Vec<(Vec<u8>, usize, usize)> = Vec::new(); // (bytes, rows, row_bytes)
+        for proj in projs {
+            let ef = kv.expert_facts(src.set(), 0, proj).unwrap();
+            let mut buf = Vec::with_capacity(picks.len() * ef.expert_bytes);
+            for e in picks {
+                let (b, _) = kv.expert_slice(src.set(), 0, proj, e).expect("切片");
+                buf.extend_from_slice(b);
+            }
+            parts.push((buf, ef.ff, ef.row_bytes));
+        }
+        let (gb, g_rows, g_rb) = (&parts[0].0, parts[0].1, parts[0].2);
+        let (ub, u_rows, u_rb) = (&parts[1].0, parts[1].1, parts[1].2);
+        let (db, d_rows, d_rb) = (&parts[2].0, parts[2].1, parts[2].2);
+        let bank = GgufBankTensors {
+            gate: TensorOps::from_host(Dtype::U8, vec![picks.len() * g_rows, g_rb], gb),
+            up: TensorOps::from_host(Dtype::U8, vec![picks.len() * u_rows, u_rb], ub),
+            down: TensorOps::from_host(Dtype::U8, vec![picks.len() * d_rows, d_rb], db),
+        };
+        let e = picks.len();
+        let spec = MoeSpec::new(h, e, 2, i, i, true).expect("MoeSpec");
+        let paged = PagedSpec::new_with_quant(e, e, PagedQuant::Gguf(tys)).expect("spec");
+        let state = PagedState {
+            res_slot: TensorOps::zeros(Dtype::U32, vec![e]),
+            res_expert: TensorOps::zeros(Dtype::U32, vec![e]),
+            lastuse: TensorOps::zeros(Dtype::U32, vec![e]),
+            step: TensorOps::zeros(Dtype::U32, vec![1]),
+            waves: TensorOps::zeros(Dtype::U32, vec![e]),
+            step_slot: TensorOps::zeros(Dtype::U32, vec![e]),
+            plan: TensorOps::zeros(Dtype::U32, vec![2 * e]),
+            plan_count: TensorOps::zeros(Dtype::U32, vec![1]),
+            hits: TensorOps::zeros(Dtype::U32, vec![e]),
+            page: TensorOps::zeros(Dtype::U32, vec![e]),
+            stat: PagedStat {
+                tensor: TensorOps::zeros(Dtype::U32, vec![16 + e]),
+                host: 0,
+                experts: e,
+            },
+        };
+        let layer = PagedExpertLayer {
+            host: PagedHost::Gguf(GgufHostBank {
+                gate: bank.gate.clone(),
+                up: bank.up.clone(),
+                down: bank.down.clone(),
+            }),
+            slot: crate::layers::moe::paged::PagedSlot::Gguf(bank),
+            state,
+            cpu_share: None,
+        };
+        // CPU 参考：4 个专家的三投影 f32（同一份 GGUF 字节，走源的元素通道）
+        let mut wr: Vec<[Vec<f32>; 3]> = Vec::new();
+        for e in picks {
+            let mut row = Vec::new();
+            for proj in projs {
+                let key = format!(
+                    "model.language_model.layers.0.mlp.experts.{e}.{proj}_proj.weight"
+                );
+                row.push(src.take(&key).expect("take").expect("专家张量"));
+            }
+            let [g, u, d]: [Vec<f32>; 3] = row.try_into().expect("三投影");
+            wr.push([g, u, d]);
+        }
+        let mut gpu = crate::testkit::gpu_client().await;
+        for t in [2usize, 1usize] {
+            // 每个 token 两条路由（top_k=2），权重固定
+            let ids: Vec<f32> = (0..t).flat_map(|k| [0.0f32, (1 + k % 2) as f32]).collect();
+            let ws: Vec<f32> = (0..t).flat_map(|k| [0.75f32, 0.25]).collect();
+            // 激活：f16 先舍入（与生产同口径）
+            let xv: Vec<f32> = (0..t * h)
+                .map(|n| half::f16::from_f32(((n as f32) * 0.017).sin() * 0.5).to_f32())
+                .collect();
+            let xb: Vec<u8> = xv
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                .collect();
+            let xs = TensorOps::from_host(Dtype::F16, vec![t, h], &xb);
+            let wid = TensorOps::from_host(Dtype::F32, vec![t * 2], &{
+                let mut b = Vec::new();
+                for w in &ws {
+                    b.extend_from_slice(&w.to_le_bytes());
+                }
+                b
+            });
+            let iid = TensorOps::from_host(Dtype::F32, vec![t * 2], &{
+                let mut b = Vec::new();
+                for v in &ids {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b
+            });
+            let y = routed_forward_paged_prepared(spec, &xs, &wid, &iid, &layer, &paged);
+            assert!(!y.is_poisoned(), "t={t}: MoE 声明毒化: {:?}", y.err);
+            let got = crate::testkit::harvest_f16(&mut gpu, &y).await;
+            assert_eq!(got.len(), t * h);
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "t={t}: 输出含非有限值（decode 档 NaN 现象的单层复现）"
+            );
+            // CPU 参考（f32）
+            let mut want = vec![0f64; t * h];
+            for k in 0..t {
+                for slot in 0..2usize {
+                    let ent = k * 2 + slot;
+                    let eix = ids[ent] as usize;
+                    let wgt = ws[ent] as f64;
+                    let [g, u, d] = &wr[eix];
+                    // act = silu(g·x) * (u·x)
+                    let mut act = vec![0f64; i];
+                    for r in 0..i {
+                        let mut gr = 0f64;
+                        let mut ur = 0f64;
+                        for c in 0..h {
+                            let x = xv[k * h + c] as f64;
+                            gr += g[r * h + c] as f64 * x;
+                            ur += u[r * h + c] as f64 * x;
+                        }
+                        act[r] = (gr / (1.0 + (-gr).exp())) * ur;
+                    }
+                    for r in 0..h {
+                        let mut acc = 0f64;
+                        for c in 0..i {
+                            acc += d[r * i + c] as f64 * act[c];
+                        }
+                        want[k * h + r] += wgt * acc;
+                    }
+                }
+            }
+            let (mut maxd, mut scale, mut worst) = (0f64, 0f64, 0usize);
+            for n in 0..t * h {
+                let g = got[n] as f64;
+                let dd = (g - want[n]).abs();
+                if dd > maxd {
+                    maxd = dd;
+                    worst = n;
+                }
+                scale = scale.max(want[n].abs());
+            }
+            let rel = maxd / scale.max(1e-12);
+            eprintln!(
+                "[gguf-moe-layer] t={t}: max|Δ|/max = {rel:.3e}（@ {worst}）"
+            );
+            assert!(
+                rel < 6e-2,
+                "t={t}: MoE 层输出与 CPU 参考差 {rel:.3e}（超 q8_1 量化噪声量级）"
+            );
+        }
+        gpu.close().await.expect("server 关机");
+    }
+
     #[owl_test(gpu)]
     async fn gpu_gguf_expert_gemm_matches_per_expert_dense() {
         // **专家 GEMM（槽间接 MMVQ）与逐专家稠密 GEMM 逐值相等**（2026-12-13）
