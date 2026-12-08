@@ -186,6 +186,12 @@ mtp_window = 0
 mtp_sink = 64
 mtp_window_min_ctx = 0
 mtp_ring = false
+# GGUF MTP 草稿的**头子集档**（只服务 Qwen4 内建 MTP；2026-12-13 W22）
+#   auto = 出厂档：ASCII(id<64k) ∪ CJK/假名/谚文全留（≈52% 行 / 207 MiB，中英都能草）
+#   en   = 纯英/代码档：只留 ASCII(id<64k)（≈26% 行 / 102 MiB，中文几乎草不出来）
+#   full = 关子集：草稿步用全表头（W22 之前的行为，每轮多读 ~0.5 ms）
+# 子集只影响「能草出什么」，接受侧 target 仍全表 ⇒ 不改变输出正确性。
+mtp_draft_vocab = "auto"
 # 自适应深度（仅 MTP）
 adaptive_depth = false
 depth_min = 3

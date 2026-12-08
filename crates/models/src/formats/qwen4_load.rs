@@ -1760,6 +1760,152 @@ mod gguf_gpu {
         }
     }
 
+    /// **gate|up 一发 ≡ 旧四发（逐位）**（2026-12-13 W23 = 施工单 §40.3-B）。
+    ///
+    /// 新臂把 gate MMVQ / up MMVQ / `silu_and_mul` / `quant_act` 四发合成一发
+    /// （act 的 q8_1 直接出）。判据 = **逐位相同**：q8_1 块含 `d`（块内 max）、
+    /// `sum`、32 个 `q` 三面，任何一处接错（silu 的 f16 舍入点、块归约树、
+    /// 槽二分、gsrc 行映射）都会当场红。
+    ///
+    /// 两臂：①恒等派发（prefill/verify 形）；②`src_row` 非恒等 + `xq_rows=1`
+    /// （decode 形：8 条 entry 共用一个 token 行）。
+    #[owl_test(gpu)]
+    async fn gpu_gguf_expert_gu_disp_matches_four_launches() {
+        use crate::layers::moe::expert_gemm::{
+            expert_gguf_gemm_disp, expert_gguf_gemm_gu_disp, gguf_quant_act_f16,
+        };
+        use crate::ops::SemanticKernel;
+        use crate::TensorOps;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        // U8 模板：声明求值 + 原字节 dtoh（q8_1 三面整体比较）
+        async fn harvest_u8(
+            face: &mut impl crate::contract::DeviceClient,
+            t: &TensorOps,
+        ) -> Vec<u8> {
+            assert_eq!(t.dtype, Dtype::U8, "harvest_u8: 声明必须 U8");
+            let n: usize = t.shape().iter().product();
+            let bytes = crate::interpreters::eval_ops(t.step(), face)
+                .await
+                .expect("eval");
+            let mut buf = vec![0u8; n];
+            face.dtoh(&bytes, &mut buf).await.expect("dtoh");
+            buf
+        }
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let (set, kv) = (src.set(), src.kv());
+        let trunk = kv.trunk_layers();
+        let mut gpu = crate::testkit::gpu_client().await;
+        for layer in [0usize, trunk] {
+            let efg = kv.expert_facts(set, layer, "gate").expect("gate 专家事实");
+            let efu = kv.expert_facts(set, layer, "up").expect("up 专家事实");
+            assert_eq!((efg.ff, efg.inner), (efu.ff, efu.inner), "gate/up 几何必须相同");
+            let (rows, k) = (efg.ff, efg.inner);
+            assert_eq!(rows % 32, 0, "本门要求 rows 为 32 整块");
+            // gate / up 取**不同**专家（增一次槽号错位的机会，归因更强）
+            let gate_picks = [0usize, 5, 7, 3];
+            let up_picks = [1usize, 6, 2, 4];
+            let bank_of = |proj: &str, picks: &[usize]| {
+                let mut bank = Vec::new();
+                for e in picks {
+                    let (b, _) = kv.expert_slice(set, layer, proj, *e).expect("切片");
+                    bank.extend_from_slice(b);
+                }
+                bank
+            };
+            let n = gate_picks.len();
+            let gate_bank = TensorOps::from_host(
+                Dtype::U8,
+                vec![n * rows, efg.row_bytes],
+                &bank_of("gate", &gate_picks),
+            );
+            let up_bank = TensorOps::from_host(
+                Dtype::U8,
+                vec![n * rows, efu.row_bytes],
+                &bank_of("up", &up_picks),
+            );
+            let off_bytes: Vec<u8> =
+                (0..=n as u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+            let off_t = TensorOps::from_host(Dtype::F32, vec![n + 1], &off_bytes);
+            // 激活 4 行（f16 先舍入，与生产同口径）
+            let xv: Vec<f32> = (0..n * k)
+                .map(|i| half::f16::from_f32((i as f32 * 0.013_7).cos() * 1.1).to_f32())
+                .collect();
+            let xb: Vec<u8> = xv
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                .collect();
+            let x = TensorOps::from_host(Dtype::F16, vec![n, k], &xb);
+            let xq = gguf_quant_act_f16(&x, n, k);
+            // 参考臂 = 旧四发（按生产调用同参）
+            let ref_xq2 = |xq: &TensorOps, sr: Option<&TensorOps>, xq_rows: usize| {
+                let g = expert_gguf_gemm_disp(
+                    &gate_bank, efg.ty, &off_t, sr, xq, n, xq_rows, rows, k, k, n, 0, rows,
+                );
+                let u = expert_gguf_gemm_disp(
+                    &up_bank, efu.ty, &off_t, sr, xq, n, xq_rows, rows, k, k, n, 0, rows,
+                );
+                let act = TensorOps::call(SemanticKernel::SiluAndMul)
+                    .aux(&[n * rows])
+                    .arg(&g)
+                    .arg(&u)
+                    .arg_usize(n * rows)
+                    .with_shape(Dtype::F16, vec![n, rows]);
+                gguf_quant_act_f16(&act, n, rows)
+            };
+            // 臂①：恒等派发（无 src_row）
+            {
+                let got_t = expert_gguf_gemm_gu_disp(
+                    &gate_bank, &up_bank, efg.ty, &off_t, None, &xq, n, n, rows, k, k, n,
+                );
+                let got = harvest_u8(&mut gpu, &got_t).await;
+                let want_t = ref_xq2(&xq, None, n);
+                let want = harvest_u8(&mut gpu, &want_t).await;
+                assert_eq!(got.len(), want.len(), "字节数必须相等");
+                let diffs = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                eprintln!(
+                    "[gguf-gu] layer {layer}.{} {}×{} 恒等派发: 差异字节 {diffs}/{}",
+                    efg.ty.name(),
+                    rows,
+                    k,
+                    got.len()
+                );
+                assert_eq!(diffs, 0, "layer {layer}: gate|up 一发与旧四发不逐位相等（{diffs} 字节）");
+            }
+            // 臂②：`src_row` 非恒等 + xq_rows = 1（decode 形：8 entry 共用一行）
+            {
+                let map = [2usize, 0, 1, 2];
+                let map_bytes: Vec<u8> =
+                    map.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
+                let src_row = TensorOps::from_host(Dtype::F32, vec![n], &map_bytes);
+                let xq_tok = gguf_quant_act_f16(&x.slice_view(0, vec![n, k]), n, k);
+                let got_t = expert_gguf_gemm_gu_disp(
+                    &gate_bank,
+                    &up_bank,
+                    efg.ty,
+                    &off_t,
+                    Some(&src_row),
+                    &xq_tok,
+                    n,
+                    n,
+                    rows,
+                    k,
+                    k,
+                    n,
+                );
+                let got = harvest_u8(&mut gpu, &got_t).await;
+                let want_t = ref_xq2(&xq_tok, Some(&src_row), n);
+                let want = harvest_u8(&mut gpu, &want_t).await;
+                let diffs = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                eprintln!("[gguf-gu] layer {layer} src_row 非恒等: 差异字节 {diffs}");
+                assert_eq!(diffs, 0, "layer {layer}: gsrc 臂不逐位相等（{diffs} 字节）");
+            }
+        }
+        gpu.close().await.expect("server 关机");
+    }
+
     /// **GGUF MTP 落卡门**（2026-12-13 W19）：同一份源、同一条 paged 面，
     /// `build_mtp = true` 必须把 MTP 的稠密件（front + 一层 QSA + 两处 HC +
     /// shared expert）**全部落卡**，且字节账增量落在 **30–60 MB**（这些件在 GGUF 里

@@ -442,6 +442,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 face0,
                 &mut cfg0,
                 rm0,
+                None, // 子集头不行走 TP（Qwen4 MTP × TP 本就拒启）
                 Some(ctx0),
                 baseline0,
                 Some(share0),
@@ -452,6 +453,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 face1,
                 &mut cfg1,
                 rm1,
+                None,
                 Some(ctx1),
                 baseline1,
                 Some(share1),

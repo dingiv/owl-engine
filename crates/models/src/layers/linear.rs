@@ -69,6 +69,8 @@ pub(crate) const GGUF_CUBLAS_MIN_M: usize = 64;
 /// **MMQ2 81 µs(m=8..64 近乎恒定)**;m=2 时 MMVQ 66 µs 仍胜 ⇒ 交叉点 ≈ 4。
 /// 详见 `family::gguf::MMQ2_SMALL_M` 的实测表。decode(m=1)不变。
 pub(crate) const GGUF_MMQ2_MIN_M: usize = owl_kernels::family::gguf::MMQ2_SMALL_M;
+/// 大权重档（≥ 64 M 元素）在 m ≥ 2 就走 mmq2（判据见 `mmq2_ok_any_m` 注）。
+pub(crate) const GGUF_MMQ2_BIG_ELEMS: usize = 64 << 20;
 
 // int8-MMA MMQ 开关(`[dispatch] gguf_mmq2`;缺省开)。
 // 原 `OWL_GGUF_MMQ2` env(2026-10-21 收编⇒`env.gguf.mmq2`)。
@@ -148,12 +150,22 @@ pub(crate) fn gguf_quant_gemm(
     // 为什么排在 cuBLAS 臂之前:同机同形状实测本臂 **103 TFLOPS 等效**
     // (llama.cpp)对 cuBLAS 的 66,而且**省掉"权重→f16 解量化"那 10.4%**
     // (设计 §21.2)。`OWL_GGUF_MMQ2=0` 一键回退。
-    if m >= GGUF_MMQ2_MIN_M
+    // **大权重档把 mmq2 的 m 门槛降到 2**（2026-12-13 W21）：depth=1 的 verify
+    // 是 m=2，落在 `MMQ2_SMALL_M(4)` 以下 ⇒ MMVQ 按 `grid.y=m` **每 token 各读
+    // 一遍权重**。对 `output.weight`（Q6_K 508 M 元素 = 340 MB）这一遍就是
+    // 0.46 ms ⇒ m=2 白读 340 MB。而 `hc_*_up`（2 M 元素、grid 仅 32 列 CTA）
+    // 是**延迟受限**，降门槛更慢（实测 12.21→12.98 ms）⇒ 只放"够大"的权重。
+    let mmq2_ready = if out_dim.saturating_mul(k) >= GGUF_MMQ2_BIG_ELEMS && m >= 2 {
+        owl_kernels::family::gguf::mmq2_ok_any_m(ty, m, out_dim, k)
+    } else {
+        owl_kernels::family::gguf::mmq2_ok(ty, m, out_dim, k)
+    };
+    if m >= GGUF_MMQ2_MIN_M.min(if mmq2_ready && out_dim * k >= GGUF_MMQ2_BIG_ELEMS { 2 } else { GGUF_MMQ2_MIN_M })
         // 激活 ∈ {F16, BF16}(BF16 = DFlash2 草稿域;量化手有 `*_bf16` 变体)
         && matches!(xs.dtype, Dtype::F16 | Dtype::BF16)
         && col_index.is_none()
         && arms.mmq2
-        && owl_kernels::family::gguf::mmq2_ok(ty, m, out_dim, k)
+        && mmq2_ready
     {
         use owl_kernels::family::gguf as famg;
         let bf16 = xs.dtype == Dtype::BF16;
@@ -742,6 +754,12 @@ impl Linear {
     /// 消费者:MTP 的 `fc` 融合路径要按块臂走 `forward`(而非裸 `matmul_nt`)。
     pub fn is_gguf(&self) -> bool {
         self.gguf_ty.is_some()
+    }
+
+    /// 本层的 GGUF 块型（`None` = 非块槽）。**只给需要"绕过 Linear 直接读块"的
+    /// 消费者**（例：MTP 草稿子集头要按行拷块字节建小表）。
+    pub fn gguf_ty(&self) -> Option<crate::formats::gguf::GgmlTy> {
+        self.gguf_ty
     }
 
     /// 装载态判据（HC 等「组合件」的 is_loaded 用）：主权重在位即可；

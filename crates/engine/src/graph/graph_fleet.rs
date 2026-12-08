@@ -112,6 +112,9 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     /// **2.45 ms/轮**（占巡查轮 24%），而 GPU 只有 ~0.5 ms。桶形图把主机价
     /// 摊成一次回放 + 一张小表装填。
     pub qwen4_mtp: Vec<Option<GraphPlan<D>>>,
+    /// **草稿步的子集头**（2026-12-13 W22；`None` = 用全表头）。
+    /// 捕获期烘进 `qwen4_mtp` 图的闭包；eager 路从这里取。
+    pub qwen4_head_subset: Option<crate::exec::qwen4_mtp::DraftHeadSubset>,
 }
 /// **臂事实**(2026-10-19 审查):boot 自证行原先只报"**面**登记"(`FI 节点登记=true`),
 /// 而**臂**由 models 侧顺序决定 —— 两者可以不一致(实测:flavor `verify_fi=true`
@@ -446,6 +449,8 @@ pub(crate) struct FleetBoot<'a> {
     pub(crate) rope: owl_models::layers::rope::Rope,
     /// 引擎级 spec 运行态(模式/深度/草稿器/草稿 rope/tap 开关)
     pub(crate) spec: &'a SpecRuntime,
+    /// 分词器（只读；`None` = TP 档 / 测试面）：草稿子集头的脚本判据用它。
+    pub(crate) tok: Option<&'a owl_models::tokenizer::Tokenizer>,
     /// boot 旋钮(no_graph/ts_probe/capture_slab/debug)
     pub(crate) knobs: &'a EngineKnobs,
     /// **开池前图 slab 预留**(MiB;与 `engine::planned_graph_slab_mb` 同源)。
@@ -635,12 +640,27 @@ impl<D: DeviceClient> GraphFleet<D> {
                 dflash_select.push(ds);
             }
         }
+        // ③b.3 **草稿子集头**（W22）：图捕获**之前**建好（图要把它烘进去）。
+        let mut qwen4_head_subset: Option<crate::exec::qwen4_mtp::DraftHeadSubset> = None;
+        if boot.spec.is_qwen4_mtp() {
+            qwen4_head_subset =
+                Self::build_draft_head_subset(&mut session, &boot).await?;
+        }
         // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：t ∈ {1,2}。
         // 与 MTP 的 attach 面同源（pool.mtp_qsa_cache / mtp_kv_leaf 在捕获期烘进图）。
-        let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> = vec![None, None, None];
+        // index = t ∈ 1..=3（0 不用）
+        let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> =
+            (0..4).map(|_| None).collect();
         if boot.spec.is_qwen4_mtp() {
-            for t in [1usize, 2] {
-                let g = Self::plan_qwen4_mtp_step(&mut extra_faces, &boot, t0, t).await?;
+            for t in [1usize, 2, 3] {
+                let g = Self::plan_qwen4_mtp_step(
+                    &mut extra_faces,
+                    &boot,
+                    t0,
+                    t,
+                    qwen4_head_subset.as_ref(),
+                )
+                .await?;
                 if g.is_some() {
                     owl_shared::log_info!("boot", "Qwen4 MTP 草稿步图捕获(t={t})");
                 }
@@ -892,6 +912,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             dflash,
             dflash_select,
             qwen4_mtp,
+            qwen4_head_subset,
         })
     }
 
@@ -2947,7 +2968,137 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
     }
 
-    /// **③b.4 Qwen4 内建 MTP 的草稿步图**（W20 §38.10；`t` = 本步行数）。
+    /// **③b.3 草稿子集头**（W22）：按"脚本判据"从 tokenizer 选 token，把头的
+    /// 对应**块字节行**拷进一张小表（`[n_sub, row_bytes]` U8）。
+    ///
+    /// 判据（与 Strata `tools/draft_vocab.py` 同精神，实现简化）：
+    /// 保留 **纯 ASCII** 的 token、**含 CJK/假名/谚文**的 token、以及 **special/added**
+    /// token —— 前两类覆盖英中（Strata #137 的教训：只留英文时中文几乎不可草），
+    /// 其余脚本（西里尔/阿拉伯…）不保 ⇒ 那些语言只会"草不出来"，**不影响正确性**。
+    ///
+    /// 为什么必须逐 run 拷：子集 id 稀疏（成百上千段），`copy_block_at` 一次一段；
+    /// 段数 ~1e4 × 15 µs ≈ 0.15 s（boot 可接受）。
+    async fn build_draft_head_subset(
+        session: &mut GraphPlan<D>,
+        boot: &FleetBoot<'_>,
+    ) -> Result<Option<crate::exec::qwen4_mtp::DraftHeadSubset>> {
+        use crate::exec::qwen4_mtp::{DraftHeadSubset, select_draft_vocab};
+        let q4 = match boot
+            .model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+        {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        // 档位来自 `[spec] mtp_draft_vocab`（单一事实源；零 env）：
+        // `full` = 关子集，草稿步用全表头（W22 之前的行为，逐位一致）。
+        let vocab_mode = boot.spec.mtp_draft_vocab();
+        if vocab_mode == owl_shared::config::MtpDraftVocab::Full {
+            owl_shared::log_info!("boot", "草稿子集头: mtp_draft_vocab=full ⇒ 用全表头");
+            return Ok(None);
+        }
+        let Some((head, ty, k)) = q4.embed.head_gguf() else {
+            owl_shared::log_info!("boot", "草稿子集头: 头表不是 GGUF 块槽 ⇒ 用全表头");
+            return Ok(None);
+        };
+        let (rows, row_bytes) = (head.shape()[0], head.shape()[1]);
+        let t0 = std::time::Instant::now();
+        let Some(tok) = boot.tok else {
+            return Ok(None);
+        };
+        let ids = match select_draft_vocab(tok, q4.vocab_size(), boot.spec.mtp_draft_vocab()) {
+            Ok(v) => v,
+            Err(e) => {
+                owl_shared::log_warn!("boot", "草稿子集头: 选子集失败({e}) ⇒ 用全表头");
+                return Ok(None);
+            }
+        };
+        if ids.len() < DraftHeadSubset::MIN_ROWS {
+            owl_shared::log_warn!(
+                "boot",
+                "草稿子集头: 子集只有 {} 行（< {}）⇒ 用全表头",
+                ids.len(),
+                DraftHeadSubset::MIN_ROWS
+            );
+            return Ok(None);
+        }
+        // 连续 run 合并（相邻 id 直接连段），一段一次 D2D
+        let mut runs: Vec<(usize, usize)> = Vec::new(); // (start, len) in ids-array index
+        for (i, _) in ids.iter().enumerate() {
+            match runs.last_mut() {
+                Some((st, ln)) if *st + *ln == i && ids[i] == ids[i - 1] + 1 => *ln += 1,
+                _ => runs.push((i, 1)),
+            }
+        }
+        let n_sub = ids.len();
+        let head_blk = match head.op() {
+            owl_models::ops::Op::Block { id } => {
+                owl_iface::contract::Bytes::new(*id, 0, Dtype::U8, 2)
+            }
+            _ => {
+                owl_shared::log_warn!("boot", "草稿子集头: 头表不是块叶 ⇒ 用全表头");
+                return Ok(None);
+            }
+        };
+        let bank = session
+            .face_mut()
+            .alloc_uninit(Dtype::U8, n_sub * row_bytes, "qwen4.draft_head_subset")
+            .await?;
+        let bank_view = TensorOps::of_block(bank.id, Dtype::U8, vec![n_sub, row_bytes]);
+        {
+            let face = session.face_mut();
+            for (st, ln) in &runs {
+                // 源 = 头表第 ids[*st] 行；目标 = bank 第 *st 行
+                face.copy_block_at(
+                    &head_blk,
+                    ids[*st] as usize * row_bytes,
+                    &bank,
+                    *st * row_bytes,
+                    ln * row_bytes,
+                )
+                .await
+                .map_err(|e| ModelError::EngineInvariant {
+                    what: format!(
+                        "草稿子集头: 拷行段失败 (id {} 起 {ln} 行): {e}",
+                        ids[*st]
+                    ),
+                })?;
+            }
+        }
+        // 单槽区间常量块（`expert_gguf_gemm` 的 off = {0,1}）
+        let off = session
+            .face_mut()
+            .htod(
+                Dtype::F32,
+                &vec![2],
+                &[0.0f32, 1.0]
+                    .iter()
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+                "qwen4.draft_head_off",
+            )
+            .await?;
+        eprintln!(
+            "[draft-head-subset] {n_sub} 行 / {:.1} MiB（表 {rows} 行 {:.0} MiB 的 {:.0}%）、{}\
+             段 D2D、{:.2}s",
+            (n_sub * row_bytes) as f64 / (1u64 << 20) as f64,
+            (rows * row_bytes) as f64 / (1u64 << 20) as f64,
+            100.0 * n_sub as f64 / rows as f64,
+            runs.len(),
+            t0.elapsed().as_secs_f32()
+        );
+        Ok(Some(DraftHeadSubset {
+            bank: bank_view,
+            ty,
+            rows: n_sub,
+            row_to_id: ids,
+            off: TensorOps::of_block(off.id, Dtype::F32, vec![2]),
+            k,
+        }))
+    }
+
+    /// **③b.4 Qwen4 内建 MTP 的草稿步图**（W20 §38.10；`t` = 本步行数 = m+1 ≤ depth+1）。
     ///
     /// 语义与 `Engine::qwen4_mtp_steps` 的 eager 版**逐位同源**（同一套算子声明），
     /// 只是把 ~100 个节点的主机价摊成一次回放：
@@ -2965,6 +3116,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         boot: &FleetBoot<'_>,
         _t0: T,
         t: usize,
+        sub: Option<&crate::exec::qwen4_mtp::DraftHeadSubset>,
     ) -> Result<Option<GraphPlan<D>>> {
         let pool = boot.pool;
         let dims = boot.dims;
@@ -2988,6 +3140,8 @@ impl<D: DeviceClient> GraphFleet<D> {
             owl_shared::log_warn!("boot", "Qwen4 MTP 草稿步图(t={t}) face 耗尽 → eager");
             return Ok(None);
         };
+        // 子集头随图捕获（`sub` 的 bank/off 都是持久块 ⇒ 图里烘死）
+        let sub_ref = sub.cloned();
         let mut pins = vec![
             InputSlot::f16("h", t * cols).shape(vec![t, cols]),
             InputSlot::f32("tok_ext", t).rank1(),
@@ -3021,12 +3175,22 @@ impl<D: DeviceClient> GraphFleet<D> {
             tp,
             GraphPlanDesc {
                 inputs: pins,
-                outputs: vec![OutputSlot {
-                    name: "tok".into(),
-                    shape: vec![1, 1],
-                    dtype: Dtype::F32,
-                    layout: RowLayout::Rows,
-                }],
+                outputs: vec![
+                    OutputSlot {
+                        name: "tok".into(),
+                        shape: vec![1, 1],
+                        dtype: Dtype::F32,
+                        layout: RowLayout::Rows,
+                    },
+                    // 链步的 h 接力（`res_hc`，= llama.cpp `t_h_nextn`）：
+                    // depth>1 的下一步直接从这里 D2D 拷末行，不落 host。
+                    OutputSlot {
+                        name: "res_hc".into(),
+                        shape: vec![t, cols],
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    },
+                ],
                 capture: !knobs.no_graph,
                 slab_fixed: fixed_slab_mb(knobs).is_some(),
                 slab_mb: fixed_slab_mb(knobs),
@@ -3103,9 +3267,24 @@ impl<D: DeviceClient> GraphFleet<D> {
                 let out = mtp.forward_streams(&h, &e, &ctx)?;
                 let yw = out.y.shape()[1];
                 let last_y = out.y.slice_view((t - 1) * yw, vec![1, yw]);
-                let logits = q4.embed().lm_head_matmul(&last_y, &env.gguf);
-                let tok = owl_models::ops::argmax_f32idx(&logits, vocab, 0);
-                sc.output("tok", &tok)
+                // **子集头**（在时）：只给子集行打分，输出的是**子集下标**
+                // （host 侧用 `row_to_id` 映回 token）。与 eager 路同源。
+                let (logits, n_rows) = match sub_ref.as_ref() {
+                    Some(s) => {
+                        use owl_models::layers::moe::expert_gemm::{
+                            expert_gguf_gemm, gguf_quant_act_f16,
+                        };
+                        let xq = gguf_quant_act_f16(&last_y, 1, s.k);
+                        let y = expert_gguf_gemm(
+                            &s.bank, s.ty, &s.off, None, &xq, 1, s.rows, s.k, s.k, 1, 0, s.rows,
+                        );
+                        (y, s.rows)
+                    }
+                    None => (q4.embed().lm_head_matmul(&last_y, &env.gguf), vocab),
+                };
+                let tok = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
+                sc.output("tok", &tok)?;
+                sc.output("res_hc", &out.h)
             },
         )
         .await?;

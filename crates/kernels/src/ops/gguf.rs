@@ -130,6 +130,12 @@ pub struct GgufExpertGemmQ5K;
 pub struct GgufExpertGemmEntryQ5K;
 /// dispatch 序 per-entry 档（Q5_K）：`owl_gguf_expert_gemm_disp_q5k`
 pub struct GgufExpertGemmDispQ5K;
+/// 专家 GEMM（Q6_K；草稿子集头按单槽 bank 复用）
+pub struct GgufExpertGemmQ6K;
+/// per-entry 档（Q6_K）
+pub struct GgufExpertGemmEntryQ6K;
+/// dispatch 序 per-entry 档（Q6_K）
+pub struct GgufExpertGemmDispQ6K;
 
 const EXPERT_GEMM_ENTRY_PARAMS: &[Param] = &[
     Param::t_in("weights", Dtype::U8, 2),
@@ -167,6 +173,7 @@ gguf_expert_gemm_entry_spec!(
 );
 gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ4K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q4K);
 gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ5K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q5K);
+gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ6K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q6K);
 
 const EXPERT_GEMM_PARAMS: &[Param] = &[
     // 槽 bank：二维字节块（逐槽整块；槽内行宽由型定）
@@ -207,6 +214,7 @@ macro_rules! gguf_expert_gemm_spec {
 gguf_expert_gemm_spec!(GgufExpertGemmIq4Xs, crate::family::gguf::EXPERT_GEMM_IQ4XS);
 gguf_expert_gemm_spec!(GgufExpertGemmQ4K, crate::family::gguf::EXPERT_GEMM_Q4K);
 gguf_expert_gemm_spec!(GgufExpertGemmQ5K, crate::family::gguf::EXPERT_GEMM_Q5K);
+gguf_expert_gemm_spec!(GgufExpertGemmQ6K, crate::family::gguf::EXPERT_GEMM_Q6K);
 // dispatch 序 per-entry 档：**参数表与 grouped 完全同形**（槽号从 `off[]` 来，
 // 不需要 `route`）—— 因此直接复用 `EXPERT_GEMM_PARAMS` 与同一个 spec 宏。
 gguf_expert_gemm_spec!(
@@ -215,6 +223,67 @@ gguf_expert_gemm_spec!(
 );
 gguf_expert_gemm_spec!(GgufExpertGemmDispQ4K, crate::family::gguf::EXPERT_GEMM_DISP_Q4K);
 gguf_expert_gemm_spec!(GgufExpertGemmDispQ5K, crate::family::gguf::EXPERT_GEMM_DISP_Q5K);
+gguf_expert_gemm_spec!(GgufExpertGemmDispQ6K, crate::family::gguf::EXPERT_GEMM_DISP_Q6K);
+
+// ---- **gate|up 一发（silu + 激活量化烘在内）**（2026-12-13 W23 = §40.3-B）----
+//
+// 槽序与 `.cu` 实例逐参对位：
+//   `wg/wu[U8,2]` = **两个槽 bank**（同几何同型；gate / up）
+//   `xq[U8,2]`    = dispatch 序的 q8_1 激活（gate/up 共享）
+//   `off[F32,1]`  = 〔`slots+1`〕分组派发区间
+//   `src_row[F32,1]` = 〔`entries`〕A 行 gather（`gsrc=0` 时不读）
+//   `xq_out[U8,2]` = **act 的 q8_1**〔`entries`, `rows/32` 块〕—— 直接喂 down
+//   标量：n(=slots), entries, rows, k, k_padded, gsrc
+
+/// `owl_gguf_expert_gemm_gu_disp_iq4xs` —— gate|up 一发（IQ4_XS）
+pub struct GgufExpertGemmGuDispIq4Xs;
+/// 同上（Q4_K）
+pub struct GgufExpertGemmGuDispQ4K;
+/// 同上（Q5_K）
+pub struct GgufExpertGemmGuDispQ5K;
+/// 同上（Q6_K）
+pub struct GgufExpertGemmGuDispQ6K;
+
+const EXPERT_GU_PARAMS: &[Param] = &[
+    // gate 槽 bank
+    Param::t_in("wg", Dtype::U8, 2),
+    // up 槽 bank（与 gate 同几何同型）
+    Param::t_in("wu", Dtype::U8, 2),
+    Param::t_in("xq", Dtype::U8, 2),
+    Param::t_in("off", Dtype::F32, 1),
+    Param::t_in("src_row", Dtype::F32, 1),
+    // 输出 = act 的 q8_1 块（`rows/32` 块/entry）
+    Param::t_out("xq_out", Dtype::U8, 2),
+    Param::i32("n"),
+    Param::i32("entries"),
+    Param::i32("rows"),
+    Param::i32("k"),
+    Param::i32("k_padded"),
+    Param::i32("gsrc"),
+];
+
+macro_rules! gguf_expert_gu_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::EXPERT_GEMM_SRC;
+            const PARAMS: &'static [Param] = EXPERT_GU_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            // 纯读：两个 bank / q8_1 缓冲均在池，核内零分配
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuDispIq4Xs,
+    crate::family::gguf::EXPERT_GU_DISP_IQ4XS
+);
+gguf_expert_gu_spec!(GgufExpertGemmGuDispQ4K, crate::family::gguf::EXPERT_GU_DISP_Q4K);
+gguf_expert_gu_spec!(GgufExpertGemmGuDispQ5K, crate::family::gguf::EXPERT_GU_DISP_Q5K);
+gguf_expert_gu_spec!(GgufExpertGemmGuDispQ6K, crate::family::gguf::EXPERT_GU_DISP_Q6K);
 
 // ---- **head 版 int8-MMA MMQ**(W-2f;设计 §二十二)---------------------------
 //
@@ -873,6 +942,14 @@ pub static EXPERT_GEMM_DISP_Q4K: KernelMeta = meta_of::<GgufExpertGemmDispQ4K>()
 pub static EXPERT_GEMM_Q5K: KernelMeta = meta_of::<GgufExpertGemmQ5K>();
 pub static EXPERT_GEMM_ENTRY_Q5K: KernelMeta = meta_of::<GgufExpertGemmEntryQ5K>();
 pub static EXPERT_GEMM_DISP_Q5K: KernelMeta = meta_of::<GgufExpertGemmDispQ5K>();
+pub static EXPERT_GEMM_Q6K: KernelMeta = meta_of::<GgufExpertGemmQ6K>();
+pub static EXPERT_GEMM_ENTRY_Q6K: KernelMeta = meta_of::<GgufExpertGemmEntryQ6K>();
+pub static EXPERT_GEMM_DISP_Q6K: KernelMeta = meta_of::<GgufExpertGemmDispQ6K>();
+/// **gate|up 一发**（2026-12-13 W23 = §40.3-B）
+pub static EXPERT_GU_DISP_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmGuDispIq4Xs>();
+pub static EXPERT_GU_DISP_Q4K: KernelMeta = meta_of::<GgufExpertGemmGuDispQ4K>();
+pub static EXPERT_GU_DISP_Q5K: KernelMeta = meta_of::<GgufExpertGemmGuDispQ5K>();
+pub static EXPERT_GU_DISP_Q6K: KernelMeta = meta_of::<GgufExpertGemmGuDispQ6K>();
 
 // 专家 MMA 档（2026-12-13 W3）
 pub static EXPERT_MMQ_IQ4XS: KernelMeta = meta_of::<GgufExpertMmqIq4Xs>();

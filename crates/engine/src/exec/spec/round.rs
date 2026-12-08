@@ -853,6 +853,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 纯等待（实测 propose.harvest 1.84ms/轮）。
         let mut early_drafts: Option<Vec<u32>> = None;
         let mut early_pending = early_propose.take();
+        // **Qwen4 MTP 的 ⑦-a 试过并撤回**（2026-12-13 W20）：草稿图与 fold 同在
+        // COMPUTE 流 ⇒ fold 之后收割等的是 **fold 的 GPU 时长**（实测 read 1.05→1.21 ms，
+        // 反而更贵）。真要藏这段得用 side stream + event，`DeviceClient` 没有该接口。
         // ⑥ fold(尾部:图发射异步,restore 单命令;下一轮 verify 流序
         // 排其后,GPU ~1ms 藏于前端)
         //

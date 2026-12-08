@@ -318,6 +318,24 @@ impl Embedding {
     /// nt 直读原始 [vocab, D] 布局(matmul_nt;零转置;untied 用独立槽)。
     /// C1:untied 量化臂经 Linear::forward_inner(marlin GEMV/GEMM;
     /// f16 臂 = 原语义 matmul_nt,零行为变更)
+    /// **头表的 GGUF 块面**：`(块视图 [rows, row_bytes] U8, 型, k)`。
+    ///
+    /// 消费者 = MTP 草稿的**子集头**（Strata `draft_vocab.bin` 同款）：按行拷块
+    /// 字节进一张小表，草稿步只读子集行。`None` = 非块槽（f16 表/tied 未装载）。
+    pub fn head_gguf(&self) -> Option<(TensorOps, crate::formats::gguf::GgmlTy, usize)> {
+        match self.lm_head.as_ref() {
+            // **untied：型取头自己的**（`self.gguf_ty` 说的是**表**：Qwen4 GGUF 的
+            // `token_embd` = Q5_K 而 `output.weight` = Q6_K —— 拿错型 ⇒ 行宽
+            // 1680 vs 1408，装载期就炸）
+            Some(l) => {
+                let ty = l.gguf_ty()?;
+                Some((l.weight_decl(), ty, self.d_dim))
+            }
+            // tied：表兼头（同一块槽、同一型）
+            None => Some((self.w.decl(), self.gguf_ty?, self.d_dim)),
+        }
+    }
+
     pub fn lm_head_matmul(&self, hidden: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
         // ⚠️ **分支键 = `lm_head.is_none()`(tied 事实),不是 `gguf_ty`**
         // (2026-10-19 27B 实测定谳):`gguf_ty` 说的是"**表**是不是量化块",

@@ -739,6 +739,7 @@ impl EngineKnobs {
                 mtp_sink: cfg.spec.mtp_sink,
                 mtp_window_min_ctx: cfg.spec.mtp_window_min_ctx,
                 mtp_ring: cfg.spec.mtp_ring,
+                mtp_draft_vocab: cfg.spec.mtp_draft_vocab,
                 adaptive_depth: cfg.spec.adaptive_depth,
                 depth_min: cfg.spec.depth_min,
                 depth_switch_ctx: cfg.spec.depth_switch_ctx,
@@ -886,6 +887,8 @@ pub struct DraftCfg {
     pub mtp_window_min_ctx: usize,
     /// MTP 草稿 KV 物理环(T5;仅 MTP + window>0)
     pub mtp_ring: bool,
+    /// **GGUF MTP 草稿的头子集档**(`[spec] mtp_draft_vocab`;只服务 Qwen4 内建 MTP)
+    pub mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
     /// 自适应 depth（仅 MTP；两档图族 boot 期预捕获）
     pub adaptive_depth: bool,
     /// 自适应档下限 depth
@@ -932,6 +935,7 @@ impl Default for DraftCfg {
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
             mtp_ring: false,
+            mtp_draft_vocab: owl_shared::config::MtpDraftVocab::Auto,
             adaptive_depth: false,
             depth_min: 3,
             depth_switch_ctx: 49152,
@@ -1402,6 +1406,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             face,
             &mut cfg,
             rm,
+            Some(&tokenizer),
             None,
             live_before_pool,
             None,
@@ -2752,6 +2757,9 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
                 .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
                 .and_then(|m| m.mtp.as_ref().map(|t| t.h_cols()))
                 .unwrap_or(0),
+            // **草稿头子集档**（`[spec] mtp_draft_vocab`）：boot 建子集头时消费；
+            // `full` = 关子集（W22 之前的行为）。
+            mtp_draft_vocab: cfg.knobs.draft.mtp_draft_vocab,
             model: &rm.model,
         },
     )
@@ -2848,7 +2856,7 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRun
                 n += d + 1; // propose 族
             }
             if spec.is_qwen4_mtp() {
-                n += 2; // 草稿步桶形图（t=1 / t=2）
+                n += 3; // 草稿步桶形图（t = 1..=3）
             }
         }
         if crate::state::M2_BATCH_VERIFY && slots > 1 {
@@ -3221,6 +3229,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     mut face: DeviceHandle<D>,
     cfg: &mut EngineConfig,
     rm: RankModel,
+    tok: Option<&owl_models::tokenizer::Tokenizer>,
     tp: Option<owl_models::module::TpCtx>,
     live_baseline_per_card: u64,
     mut pool_share: Option<TpPoolShare>,
@@ -3591,9 +3600,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     } else {
         1
     };
-    // Qwen4 内建 MTP：草稿步的桶形图（t=1 / t=2）。depth>1 未接线（W6）⇒ 只 2 张。
+    // Qwen4 内建 MTP：草稿步的桶形图（t = m+1 ∈ {1,2,3}，depth ≤ 2）。
     let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
-        2
+        3
     } else {
         0
     };
@@ -3613,6 +3622,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             model: std::sync::Arc::clone(&rm.model),
             rope: rm.rope.clone(),
             spec: &spec,
+            tok,
             knobs: &cfg.knobs,
             planned_slab_mb: planned_graph_slab_mb(cfg, &spec),
         },

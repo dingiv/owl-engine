@@ -1185,6 +1185,12 @@ fn routed_forward_paged_impl(
     // share + Fused 档 ⇒ `route + offsets + dispatch` 一发（核内单 CTA）。
     // 老路（t > 1 / 非全驻留 / Off 档）逐字不变。
     // `norm_topk == 0` 的 f32 求和树不可复现（见核头注）⇒ 该档回落三发链。
+    //
+    // ⚠️ **t > 1 不要扩到本档**（2026-12-13 W23 台子实测，`moe_front_bench`
+    // 多 token 档）：single-CTA 串行做 t 个 token 的 E×E 名次扫，每多一个 token
+    // 线性 +5.5 µs/层，而三发链的 route 是 grid=(t,1) **并行**多 CTA、
+    // 三发总价对 t=1..4 恒定 8.8 µs ⇒ t=2 反而 **+3.1 µs/层（+0.12 ms/轮）**。
+    // 施工单 §40.3-C 的"verify 白付两发"前提不成立，已回滚。
     let use_front = fused
         && t == 1
         && paged.all_resident()
@@ -1974,27 +1980,56 @@ fn expert_waves(
                 }
             };
             let xq = gguf_quant_act_f16(a_src, a_rows, spec.hidden);
-            let gate = gemm(
-                &xq,
-                &slot.gate,
-                tys.gate,
-                spec.intermediate,
-                spec.hidden,
-                sr,
-                a_rows,
-            );
-            let up = gemm(
-                &xq,
-                &slot.up,
-                tys.up,
-                spec.intermediate,
-                spec.hidden,
-                sr,
-                a_rows,
-            );
-            let act = silu_mul(&gate, &up);
-            // down 的 A 是中间结果（dispatch 序）⇒ 重新量化；不再套 src_row
-            let xq2 = gguf_quant_act_f16(&act, entries, spec.intermediate);
+            // **gate|up 一发（silu + 量化烘在内）**（2026-12-13 W23 = §40.3-B）：
+            // 旧路四发（gate MMVQ / up MMVQ / silu_mul / quant_act）里的后三发
+            // 只搬 8 KB、成本全是每发的斜坡+排空 ⇒ 合成一发（省 3 发/层/步，
+            // 两条权重流在同一 k 循环里交织）。
+            // 只在 **disp 档**（槽号由 `off[]` 二分，`entries ≤ slots`）且
+            // 型相等/已实例化/rows 整块时启用；否则回旧四发路（不静默改语义）。
+            let fused_gu = disp
+                && crate::layers::moe::expert_gemm::gu_disp_supported(
+                    tys.gate,
+                    tys.up,
+                    spec.intermediate,
+                );
+            let xq2 = if fused_gu {
+                crate::layers::moe::expert_gemm::expert_gguf_gemm_gu_disp(
+                    &slot.gate,
+                    &slot.up,
+                    tys.gate,
+                    off,
+                    sr,
+                    &xq,
+                    entries,
+                    a_rows,
+                    spec.intermediate,
+                    spec.hidden,
+                    spec.hidden,
+                    paged.slots,
+                )
+            } else {
+                let gate = gemm(
+                    &xq,
+                    &slot.gate,
+                    tys.gate,
+                    spec.intermediate,
+                    spec.hidden,
+                    sr,
+                    a_rows,
+                );
+                let up = gemm(
+                    &xq,
+                    &slot.up,
+                    tys.up,
+                    spec.intermediate,
+                    spec.hidden,
+                    sr,
+                    a_rows,
+                );
+                let act = silu_mul(&gate, &up);
+                // down 的 A 是中间结果（dispatch 序）⇒ 重新量化；不再套 src_row
+                gguf_quant_act_f16(&act, entries, spec.intermediate)
+            };
             gemm(
                 &xq2,
                 &slot.down,

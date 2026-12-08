@@ -273,6 +273,50 @@ pub const EXPERT_GEMM_Q5K: &str = "owl_gguf_expert_gemm_q5k";
 pub const EXPERT_GEMM_ENTRY_Q5K: &str = "owl_gguf_expert_gemm_entry_q5k";
 /// dispatch 序 per-entry 档（Q5_K）
 pub const EXPERT_GEMM_DISP_Q5K: &str = "owl_gguf_expert_gemm_disp_q5k";
+/// 专家 GEMM 入口（Q6_K；**草稿子集头**按单槽 bank 复用本族）
+pub const EXPERT_GEMM_Q6K: &str = "owl_gguf_expert_gemm_q6k";
+/// per-entry 档（Q6_K）
+pub const EXPERT_GEMM_ENTRY_Q6K: &str = "owl_gguf_expert_gemm_entry_q6k";
+/// dispatch 序 per-entry 档（Q6_K）
+pub const EXPERT_GEMM_DISP_Q6K: &str = "owl_gguf_expert_gemm_disp_q6k";
+
+// ---- **gate|up 一发（含 silu + 激活量化）**（2026-12-13 W23 = §40.3-B）----
+//
+// 一发 = gate 权重 + up 权重 + 同一份 q8_1 激活 → act 的 **q8_1**：
+// 省掉 up 一发 + `silu_and_mul` 一发 + `quant_act` 一发（每层每步 4→1 发），
+// 且两条权重流在同一 k 循环里交织（延迟互掩）。
+
+/// gate|up 一发入口（IQ4_XS；Qwen4 routed gate/up 生产型）
+pub const EXPERT_GU_DISP_IQ4XS: &str = "owl_gguf_expert_gemm_gu_disp_iq4xs";
+/// 同上（Q4_K）
+pub const EXPERT_GU_DISP_Q4K: &str = "owl_gguf_expert_gemm_gu_disp_q4k";
+/// 同上（Q5_K；MTP 块）
+pub const EXPERT_GU_DISP_Q5K: &str = "owl_gguf_expert_gemm_gu_disp_q5k";
+/// 同上（Q6_K）
+pub const EXPERT_GU_DISP_Q6K: &str = "owl_gguf_expert_gemm_gu_disp_q6k";
+
+/// **gate|up 一发的发射几何**（唯一产地；`.cu` 头注 = 同一契约）：
+/// `grid = (rows/32, entries)`、`block = (32, 8)` ——
+/// 一个 CTA 覆盖**恰好 32 行**（= 一个 q8_1 块）以完成块内 max/sum 归约。
+///
+/// `rows % 32 != 0` 是本档的硬约束（模型侧有门 ⇒ 不整除就回四发路）。
+pub const GU_WARPS: u32 = 8;
+/// q8_1 块的元素数（= CTA 覆盖的行数；与 `QK8_1` 同值，不随型变）
+pub const GU_BLOCK_ROWS: usize = 32;
+
+/// gate|up 一发的几何（picker 用；纯函数，零设备）
+pub const fn expert_gu_geom(entries: usize, rows: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let gx = (rows as u32).div_ceil(GU_BLOCK_ROWS as u32);
+    let mut gx = gx;
+    if gx == 0 {
+        gx = 1;
+    }
+    let mut gy = entries as u32;
+    if gy == 0 {
+        gy = 1;
+    }
+    ((gx, gy, 1), (32, GU_WARPS, 1))
+}
 
 /// **专家 MMA 档资产 id**（2026-12-13 W3；`mul_mat_q` 的 MoE 分支，见 P5）
 pub const EXPERT_MMQ_SRC: &str = "cu/gguf/gguf_expert_mmq.cu";
@@ -736,8 +780,20 @@ pub const MMQ2_TINY_J: usize = 8;
 /// ④ `k % 128 == 0`(激活块 128 值)
 /// ⑤ 激活 dtype ∈ {F16, BF16}(BF16 = DFlash2 草稿执行域;量化手有对应变体)
 pub const fn mmq2_ok(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
+    m >= MMQ2_SMALL_M && mmq2_ok_any_m(ty, m, n, k)
+}
+
+/// **几何门（不含 m 下限）** —— 给"大权重档在 m=2 也值得走 mmq2"用。
+///
+/// 判据的来由（2026-12-13 W21）：投机 verify 在 depth=1 时是 **m=2**，
+/// 落在 `MMQ2_SMALL_M(4)` 以下 ⇒ 稠密 GEMM 走 MMVQ（`grid.y = m`，
+/// **每个 token 各读一遍权重**）。对 `output.weight`（Q6_K，508 M 元素）
+/// 而言这一遍就是 340 MB ⇒ m=2 白读 340 MB，而 40 层 `hc_*_up`（每张 2 M
+/// 元素）的 MMVQ 是**延迟受限**（grid 只有 n/8 = 32 列 CTA），降门槛反而更慢
+/// （实测 `GGUF_TILE_MIN_M=2` 让 round 12.21 → 12.98 ms，已回滚）。
+/// ⇒ 只在"权重够大（≥ 64 M 元素）且 grid 够宽"时才放 m=2 进 mmq2。
+pub const fn mmq2_ok_any_m(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
     mmq2_entry_for(ty, m).is_some()
-        && m >= MMQ2_SMALL_M
         && n.is_multiple_of(mmq2_i(m))
         && k.is_multiple_of(MMQ2_QK)
 }

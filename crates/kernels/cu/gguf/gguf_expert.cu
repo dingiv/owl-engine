@@ -140,6 +140,17 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_entry_body(
 // **Q5_K 档**（2026-12-13 W20）：Qwen4 GGUF 的 **MTP 块**（`blk.{trunk}`）三件
 // 专家都是 Q5_K（主干是 IQ4_XS/Q4_K）⇒ 本族必须有 Q5_K 实例，否则草稿层
 // 的 MoE 当场响亮拒（`owl_gguf_expert_gemm_disp: Q5_K 未移植`）。
+extern "C" __global__ void owl_gguf_expert_gemm_entry_q6k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry_body<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+                                    vec_dot_q6_K_q8_1>(weights, xq, route, src_row, out,
+                                                       entries, rows, k, k_padded, out_off,
+                                                       out_ld, gsrc);
+}
+
 extern "C" __global__ void owl_gguf_expert_gemm_entry_q5k(
     const void * __restrict__ weights, const void * __restrict__ xq,
     const float * __restrict__ route, const float * __restrict__ src_row,
@@ -171,6 +182,16 @@ extern "C" __global__ void owl_gguf_expert_gemm_entry_q4k(
                                     vec_dot_q4_K_q8_1>(weights, xq, route, src_row, out,
                                                        entries, rows, k, k_padded, out_off,
                                                        out_ld, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_q6k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ off, const float * __restrict__ src_row,
+    __half * __restrict__ out, int n, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_body<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+                              vec_dot_q6_K_q8_1>(weights, xq, off, src_row, out, n, entries,
+                                                 rows, k, k_padded, out_off, out_ld, gsrc);
 }
 
 extern "C" __global__ void owl_gguf_expert_gemm_q5k(
@@ -258,6 +279,16 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_disp_body(
     }
 }
 
+extern "C" __global__ void owl_gguf_expert_gemm_disp_q6k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ off, const float * __restrict__ src_row,
+    __half * __restrict__ out, int n, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_disp_body<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+                                   vec_dot_q6_K_q8_1>(weights, xq, off, src_row, out, n, entries,
+                                                      rows, k, k_padded, out_off, out_ld, gsrc);
+}
+
 extern "C" __global__ void owl_gguf_expert_gemm_disp_q5k(
     const void * __restrict__ weights, const void * __restrict__ xq,
     const float * __restrict__ off, const float * __restrict__ src_row,
@@ -286,4 +317,174 @@ extern "C" __global__ void owl_gguf_expert_gemm_disp_q4k(
     owl_gguf_expert_gemm_disp_body<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
                                    vec_dot_q4_K_q8_1>(weights, xq, off, src_row, out, n, entries,
                                                       rows, k, k_padded, out_off, out_ld, gsrc);
+}
+
+// ---------------------------------------------------------------------------
+// **gate|up 一发（含 silu + 激活量化）**（2026-12-13 W23 = 施工单 §40.3-B）
+//
+// 对标 Strata `gu_fused`（40.7 发 × 20.9 µs/轮）。我们此前每层每步要发
+// **4 发**：gate MMVQ → up MMVQ → silu_mul → quant_act；前三发读同一份
+// `q8_1` 激活、后两发只搬 8 KB，实际成本全是**每发的斜坡+排空**（一发
+// 4.5 MB 权重的 launch 里 ~6 µs 是固定价）。合成一发 = 固定价只付一次，
+// 且 gate/up 两个权重流在同一个 k 循环里**交织**（两条独立累加链 ⇒
+// 访存延迟互相掩盖），实测/预期 −0.3~0.4 ms/轮（§40.3-B）。
+//
+// ABI 与语义：
+//   * 槽号 = `upper_bound(off, entry) - 1`（与 `disp` 档同律，零新张量）
+//   * `wg` / `wu` = **两个独立槽 bank**（同几何、同块型；生产档 gate == up 型）
+//   * 输出 `xq_out` = **act 的 q8_1**（`[entries, rows/32]` 块）—— 直接喂 down
+//   * act 的算术必须与参考路**逐位同源**：`silu(g)⊙u` 在 f32 上算完
+//     **过一道 f16 舍入**（参考路把它写成 f16 再量化）⇒ 本核也 `__float2half`
+//     再转回 f32 参与块内 max/sum 归约。
+//
+// 发射契约：
+//   grid = (rows/32, entries)、block = (32, 8)
+//   一个 CTA 覆盖**恰好 32 行**（= 一个 q8_1 块），8 个 warp 各算 4 行；
+//   算完的 act 落 `s_act[32]`（f32），`warp 0` 按 `quantize_q8_1` **同式**
+//   （lanes 元素一一对应、同 `warp_reduce_*` 归约树）写 `d`/`sum`/`q`。
+//   `rows % 32 != 0` = 调用方违约（模型侧有门），尾行按 0（与上游同）。
+// ---------------------------------------------------------------------------
+// `OWL_GU_WARPS` = blockDim.y；每 CTA 固定 32 行（q8_1 块的元素数）。
+static const int OWL_GU_WARPS = 8;
+static const int OWL_GU_BLOCK_ROWS = 32;
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ float2 owl_gguf_expert_gu_dot(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const block_q8_1 * __restrict__ in, int row, int k, int k_padded) {
+    const int lane = threadIdx.x;
+    const int weight_blocks_per_row = k / qk;
+    const block_q_t * __restrict__ g_row =
+        reinterpret_cast<const block_q_t *>(wg) + (size_t) row * weight_blocks_per_row;
+    const block_q_t * __restrict__ u_row =
+        reinterpret_cast<const block_q_t *>(wu) + (size_t) row * weight_blocks_per_row;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    const int blocks_per_iter = vdr * WARP_SIZE / qi;
+    for (int k_block = lane / (qi / vdr); k_block < weight_blocks_per_row;
+         k_block += blocks_per_iter) {
+        const int input_block = k_block * (qk / QK8_1);
+        const int quant_index = vdr * (lane % (qi / vdr));
+        // 两个 dot **各自**保持与单发档完全相同的累加序（逐位可复现）
+        acc_g += vec_dot_q_cuda(&g_row[k_block], &in[input_block], quant_index);
+        acc_u += vec_dot_q_cuda(&u_row[k_block], &in[input_block], quant_index);
+    }
+    return make_float2(warp_reduce_sum(acc_g), warp_reduce_sum(acc_u));
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_expert_gu_disp_body(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ off,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int n_warps = blockDim.y;
+    const int entry = blockIdx.y;
+    if (entry >= entries) {
+        return;
+    }
+    // 槽号 = upper_bound(off, entry) - 1
+    int lo = 0;
+    int hi = n;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((int) off[mid] <= entry) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const unsigned slot = (unsigned) lo;
+    const size_t weight_blocks_per_row = k / qk;
+    const size_t slot_bytes = (size_t) rows * weight_blocks_per_row * sizeof(block_q_t);
+    const void * __restrict__ gslot =
+        reinterpret_cast<const char *>(wg) + (size_t) slot * slot_bytes;
+    const void * __restrict__ uslot =
+        reinterpret_cast<const char *>(wu) + (size_t) slot * slot_bytes;
+    const int arow = gsrc ? (int) src_row[entry] : entry;
+    const block_q8_1 * __restrict__ in =
+        reinterpret_cast<const block_q8_1 *>(xq) + (size_t) arow * (k_padded / QK8_1);
+    const int base_row = blockIdx.x * OWL_GU_BLOCK_ROWS;
+    __shared__ float s_act[OWL_GU_BLOCK_ROWS];
+    for (int r = warp; r < OWL_GU_BLOCK_ROWS; r += n_warps) {
+        const int row = base_row + r;
+        float2 v = make_float2(0.0f, 0.0f);
+        if (row < rows) {
+            v = owl_gguf_expert_gu_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+                gslot, uslot, in, row, k, k_padded);
+        }
+        if (lane == 0) {
+            // **两道 f16 舍入都要过**：参考路把 gate/up 各自写成 f16（MMVQ 的输出
+            // 就是 `__float2half`），silu 再从 f16 读；act 也落 f16 后由量化核
+            // 读回。少了其中任一道 = 尾数低位差 ⇒ 块内 max/sum 偶发不同。
+            const float g = __half2float(__float2half(v.x));
+            const float u = __half2float(__float2half(v.y));
+            // 与 `owl_silu_and_mul_f16` 同式（g/(1+e^-g)*u，f32 中间 → f16）
+            const float act = (g / (1.0f + expf(-g))) * u;
+            s_act[r] = __half2float(__float2half(act));
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        // 一段 = 一个 q8_1 块；lane ↔ 元素（与 `quantize_q8_1` 的 for 无别：
+        // 同 32 元素、同 warp_reduce_max/sum 树、同 d/sum 落点）
+        const int iqs = lane;
+        const int row = base_row + iqs;
+        const float xi = row < rows ? s_act[iqs] : 0.0f;
+        float amax = fabsf(xi);
+        float sum = xi;
+        amax = warp_reduce_max(amax);
+        sum = warp_reduce_sum(sum);
+        const float d = amax / 127;
+        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+        block_q8_1 * y = reinterpret_cast<block_q8_1 *>(xq_out) +
+                         (size_t) entry * (rows / QK8_1) + blockIdx.x;
+        y->qs[iqs] = q;
+        if (iqs == 0) {
+            reinterpret_cast<half &>(y->ds.x) = __float2half(d);
+            reinterpret_cast<half &>(y->ds.y) = __float2half(sum);
+        }
+    }
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_iq4xs(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ off,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+                                 vec_dot_iq4_xs_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
+                                                      entries, rows, k, k_padded, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_q4k(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ off,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
+                                 vec_dot_q4_K_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
+                                                    entries, rows, k, k_padded, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_q5k(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ off,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+                                 vec_dot_q5_K_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
+                                                    entries, rows, k, k_padded, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_q6k(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ off,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+                                 vec_dot_q6_K_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
+                                                    entries, rows, k, k_padded, gsrc);
 }

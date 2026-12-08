@@ -1575,6 +1575,45 @@ impl SpecDraft {
     }
 }
 
+/// **GGUF MTP 草稿的头子集档**(`[spec] mtp_draft_vocab`;2026-12-13 W22)。
+///
+/// 背景：草稿步每轮要对全词表算一次 argmax ⇒ 读 340 MB 头权重（0.61 ms）。
+/// 子集头只读被选中的行（Strata 的 `draft_vocab.bin` 同款），接受侧 target
+/// 仍是全表 ⇒ **只影响「能草出什么」，不影响输出正确性**。
+///
+/// 只服务 **Qwen4 内建 MTP**（GGUF 自带 `blk.N.nextn.*`）；其它草稿族/无草稿
+/// 写了非 `auto` = boot 拒（不静默忽略）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MtpDraftVocab {
+    /// **出厂档**（≈52% 行 / 207 MiB）：`ASCII 且 id < 64k` ∪ **CJK/假名/谚文全留**。
+    /// 英文/代码与中文都能草（中文 AL 实测 0.72）；比 `en` 档只贵 ~0.04 ms/轮。
+    #[default]
+    Auto,
+    /// **纯英/代码档**（≈26% 行 / 102 MiB，= Strata `draft_vocab_en.bin`）：
+    /// 只留 `ASCII 且 id < 64k`。中文几乎草不出来（AL≈1.0 ⇒ 中文负载≈无投机）。
+    En,
+    /// **关掉子集**：草稿步用全表头（≈398 MiB 行字节；草稿读回多 ~0.5 ms/轮）。
+    /// 等价于 W22 之前的行为（逐位一致）。
+    Full,
+}
+
+impl MtpDraftVocab {
+    /// 缺省 `auto` 是否要点名（日志/文档用）
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// boot 日志用的短名
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto(ascii≤64k ∪ CJK 全留)",
+            Self::En => "en(纯 ASCII≤64k)",
+            Self::Full => "full(全表头,关子集)",
+        }
+    }
+}
+
 /// **DFlash2 选择器 walk 的"读哪一行"策略**(`[probes] dflash_walk`;
 /// 2026-11-03 S0 AL 消融旋钮)。
 ///
@@ -1670,6 +1709,10 @@ pub struct SpecCfg {
     /// 容量 = `max(min_ctx, sink + window + depth + page)`(页对齐)：
     /// 短 ctx 仍保留完整历史，长 ctx 只覆盖当前读集，**不改变读集**。
     pub mtp_ring: bool,
+    /// **GGUF MTP 草稿的头子集档**(2026-12-13)：草稿步只给子集行打分。
+    /// 只服务 Qwen4 内建 MTP；`full` = 关子集（W22 之前的行为）。
+    /// 子集只影响草稿分布，**不影响输出正确性**（接受侧 target 仍全表）。
+    pub mtp_draft_vocab: MtpDraftVocab,
     /// **自适应 depth(仅 MTP)**：短 ctx 用 `depth`，长 ctx 回 `depth_min`。
     /// 两档都必须在 boot 期预捕获 verify/fold/propose 图族；运行期只换图引用，
     /// 禁止在线重捕。缺省 false（旧档逐字节不变）。
@@ -2445,6 +2488,7 @@ impl Default for SpecCfg {
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
             mtp_ring: false,
+            mtp_draft_vocab: MtpDraftVocab::Auto,
             adaptive_depth: false,
             depth_min: 3,
             depth_switch_ctx: 49152,
@@ -4466,6 +4510,37 @@ mod tp_ar_tests {
                 .expect_err("退役键必须拒");
             assert!(e.contains("退役"), "{key} 拒语应点名退役: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mtp_draft_vocab_tests {
+    use super::*;
+
+    /// `[spec] mtp_draft_vocab` 三档：缺省 `auto`；字面量严格；退役/打错 = 拒。
+    #[test]
+    fn mtp_draft_vocab_defaults_to_auto_and_parses_three_modes() {
+        let c = OwlConfig::from_toml_str("[runtime]\nmax_context_length = 128\n").expect("解析");
+        assert_eq!(
+            c.spec.mtp_draft_vocab,
+            MtpDraftVocab::Auto,
+            "缺省必须 auto（≡ W22 的 52% 出厂档）"
+        );
+        assert!(c.spec.mtp_draft_vocab.is_auto());
+        for (lit, want) in [
+            ("auto", MtpDraftVocab::Auto),
+            ("en", MtpDraftVocab::En),
+            ("full", MtpDraftVocab::Full),
+        ] {
+            let c = OwlConfig::from_toml_str(&format!(
+                "[spec]\nmtp_draft_vocab = \"{lit}\"\n"
+            ))
+            .unwrap_or_else(|e| panic!("{lit} 应可解析: {e}"));
+            assert_eq!(c.spec.mtp_draft_vocab, want, "{lit}");
+        }
+        let e = OwlConfig::from_toml_str("[spec]\nmtp_draft_vocab = \"cjk\"\n")
+            .expect_err("未知字面量必须拒");
+        assert!(e.contains("mtp_draft_vocab"), "拒语应点名键: {e}");
     }
 }
 

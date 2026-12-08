@@ -253,12 +253,17 @@ pub(crate) struct SpecRuntime {
     /// **走格消融臂自检失败的一次性告警位**（`dflash_walk != conditional`）：
     /// host 条件走格与设备 `sel` 对不上 ⇒ 该臂 AL 不可归因，只嚷一次。
     pub walk_warned: bool,
+    /// **本步发射的草稿步长**（Qwen4 MTP 图档；0 = 无待收割）。
+    /// 发射置 t、读回清 0 —— 一次发射一次收割，防重复 launch 写花 KV。
+    pub qwen4_mtp_pending: usize,
     /// **Qwen4 MTP 的 `h` 出口宽度**（`hc*hidden`；0 = 本档不是 Qwen4 MTP）。
     ///
     /// 为什么要这一个数就够：Qwen4 的 MTP 头住在**主模型里**（`Qwen4Model.mtp`，
     /// GGUF 自带 `blk.40.nextn.*`），草稿面不另装检查点 ⇒ 引擎需要的只有
     /// 「图要开 `mtp_h` 输出槽、宽多少」这一个事实；其余几何/权重都在模型侧。
     pub qwen4_mtp_h: usize,
+    /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；缺省 `auto`）。
+    pub mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
 }
 
 impl SpecRuntime {
@@ -270,6 +275,12 @@ impl SpecRuntime {
     /// `mtp_h` 的列宽（`hc*hidden`；0 = 本档无此出口）。
     pub(crate) fn qwen4_mtp_h_cols(&self) -> usize {
         self.qwen4_mtp_h
+    }
+
+    /// 草稿头子集档（`[spec] mtp_draft_vocab`；唯一消费者 = boot 的
+    /// `build_draft_head_subset`）。
+    pub(crate) fn mtp_draft_vocab(&self) -> owl_shared::config::MtpDraftVocab {
+        self.mtp_draft_vocab
     }
 }
 
@@ -562,6 +573,9 @@ pub(crate) struct SpecBootInput<'a> {
     /// **Qwen4 内建 MTP 的 `h` 出口宽度**（`hc*hidden`；0 = 本档不是 Qwen4 MTP）。
     /// 由 boot 在**模型装好之后**从 `Qwen4Model.mtp` 取（草稿头住在主模型里）。
     pub(crate) qwen4_mtp_h: usize,
+    /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；只服务 Qwen4 MTP）。
+    /// 子集选择在 boot 的 `build_draft_head_subset` 里消费（图捕获之前）。
+    pub(crate) mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
     /// **主模型 Arc**（Qwen4 MTP 的草稿头住在模型里 ⇒ 草稿器持同一 Arc，
     /// 每步 `downcast_ref::<Qwen4Model>()` 取 `mtp`）。
     pub(crate) model: &'a Arc<dyn owl_models::model::CausalModel>,
@@ -805,6 +819,29 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             "boot",
             "DFlash2 walk = {:?}（AL 消融：绕过设备核条件格 walk，收割面 host 按同一分数表重新走格；设备 sel 槽仅作对照）",
             inp.dflash_walk
+        );
+    }
+    // **草稿头子集档只服务 Qwen4 内建 MTP**（2026-12-13 W22）：
+    // `auto` 是缺省（旧档逐字不变；非 Qwen4 档不建子集 = 全表头），
+    // 但**显式 opt-in 的 `en` 落到非 Qwen4 MTP 档就是白写** ⇒ 响亮拒（不静默忽略）。
+    if inp.mtp_draft_vocab != owl_shared::config::MtpDraftVocab::Auto {
+        if mode != SpecMode::Mtp {
+            return Err(ModelError::Msg(format!(
+                "[spec] mtp_draft_vocab={:?} 只服务 MTP，当前模式 = {:?}（depth={}, draft={:?}）",
+                inp.mtp_draft_vocab, mode, depth, inp.family
+            )));
+        }
+        if inp.qwen4_mtp_h == 0 && inp.mtp_draft_vocab == owl_shared::config::MtpDraftVocab::En {
+            return Err(ModelError::Msg(
+                "[spec] mtp_draft_vocab=en 只服务 Qwen4 内建 MTP（GGUF `blk.N.nextn.*`）；\
+                 本档草稿头不是 Qwen4 模型 → 子集不生效，请删掉该键"
+                    .into(),
+            ));
+        }
+        owl_shared::log_info!(
+            "boot",
+            "草稿头子集档 = {}",
+            inp.mtp_draft_vocab.label()
         );
     }
     if mtp_window.active() {
@@ -1301,7 +1338,9 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         q_cfg_warned: false,
         last_round_ms: 0.0,
         walk_warned: false,
+        qwen4_mtp_pending: 0,
         qwen4_mtp_h: inp.qwen4_mtp_h,
+        mtp_draft_vocab: inp.mtp_draft_vocab,
     })
 }
 

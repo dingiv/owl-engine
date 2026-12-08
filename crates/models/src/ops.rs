@@ -507,6 +507,9 @@ pub enum SemanticKernel {
     GgufExpertGemmEntry,
     /// **dispatch 序 per-entry 专家 GEMM**（grid.y = entries；槽号由 `off[]` 二分）
     GgufExpertGemmDisp,
+    /// **专家 gate|up 一发**（2026-12-13 W23）：两个槽 bank + 一份 q8_1 激活
+    /// → act 的 **q8_1**（silu 与量化烘在核内；省 3 发/层/步）
+    GgufExpertGemmGuDisp,
     /// **QSA fp8 prefill 张量核档**（`mma.m16n8k16`；warp 档的头号替代）
     QsaPrefillAttnFp8Mma,
     /// **GGUF 专家 MMA 档**（`mul_mat_q` 的 MoE 分支；prefill 专家专用）
@@ -830,6 +833,7 @@ impl SemanticKernel {
             SemanticKernel::GgufExpertGemm => "gguf.expert_gemm",
             SemanticKernel::GgufExpertGemmEntry => "gguf.expert_gemm_entry",
             SemanticKernel::GgufExpertGemmDisp => "gguf.expert_gemm_disp",
+            SemanticKernel::GgufExpertGemmGuDisp => "gguf.expert_gemm_gu_disp",
             SemanticKernel::GgufExpertMmq => "gguf.expert_mmq",
             SemanticKernel::GgufExpertMmqJt => "gguf.expert_mmq_jt",
             SemanticKernel::GgufExpertMmqJtb => "gguf.expert_mmq_jtb",
