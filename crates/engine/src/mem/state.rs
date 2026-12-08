@@ -256,17 +256,89 @@ impl PleStatePlan {
 pub(crate) struct PleStateBank {
     plan: PleStatePlan,
     states: Vec<BlockN>,
+    /// **快照缓冲**（每层一条 `snap_slots × 行宽`；2026-12-13）。
+    ///
+    /// 为什么必须有：PLE conv 状态是**逐槽常驻**的序列历史（`[slots, C, K-1]`），
+    /// 与 GDN 的 conv/rec 同级 —— 前缀命中时 `restore_snap` 只回灌 GDN 的话，
+    /// 复用轮的 PLE gate/conv 会读到**上一任序列**的历史 ⇒ 同 prompt 两次不同文
+    /// （实测：`prefix_cache` + `snap_device_slots>0` 时 `cached_tokens>0` 但输出不逐位）。
+    /// 槽号与 GDN 同源（`PleStatePlan::check_slots`），所以两边同一个 `idx`。
+    snaps: Vec<BlockN>,
+    /// 快照槽数（= `snap_device_slots`；0 = 无快照池 ⇒ 快照缓冲不分配）
+    snap_slots: usize,
 }
 
 impl PleStateBank {
-    pub(crate) async fn alloc<D: DeviceClient>(face: &mut D, plan: PleStatePlan) -> Result<Self> {
+    /// `snap_slots` = 引擎的快照槽数（`[store.gdn] snap_device_slots`）。
+    pub(crate) async fn alloc<D: DeviceClient>(
+        face: &mut D,
+        plan: PleStatePlan,
+        snap_slots: usize,
+    ) -> Result<Self> {
         plan.validate()?;
         let n = plan.slots * plan.channels * plan.state_len;
         let mut states = Vec::with_capacity(plan.layers);
         for l in 0..plan.layers {
             states.push(zero_block(face, n, &format!("ple.state.{l}")).await?);
         }
-        Ok(Self { plan, states })
+        let mut snaps = Vec::with_capacity(plan.layers);
+        for l in 0..plan.layers {
+            // 空快照池 ⇒ 不分配（0 元素块 = 分配器拒），调用方按 `snap_slots>0` 用
+            if snap_slots > 0 {
+                snaps.push(
+                    zero_block(
+                        face,
+                        snap_slots * plan.channels * plan.state_len,
+                        &format!("ple.snap.{l}"),
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(Self {
+            plan,
+            states,
+            snaps,
+            snap_slots,
+        })
+    }
+
+    /// 每槽一行的元素数（`C × (K-1)`）。
+    fn row_elems(&self) -> usize {
+        self.plan.channels * self.plan.state_len
+    }
+
+    /// **快照片规格**（快照池布局的一部分；与 GDN 的片并列）。
+    pub(crate) fn snap_pieces(&self) -> Vec<(BlockN, usize)> {
+        let row_bytes = self.row_elems() * 4;
+        self.snaps.iter().map(|b| (b.clone(), row_bytes)).collect()
+    }
+
+    /// 一条快照的 PLE 字节（布局对账用）。
+    pub(crate) fn snap_bytes(&self) -> usize {
+        self.snaps.len() * self.row_elems() * 4
+    }
+
+    /// 拍摄：会话槽 `gdn_slot` 的状态行 → 快照槽 `idx` 的行。
+    fn snap_copies(
+        &self,
+        gdn_slot: usize,
+        idx: usize,
+        capture: bool,
+    ) -> Vec<(Bytes, usize, Bytes, usize, usize)> {
+        let row = self.row_elems() * 4;
+        self.states
+            .iter()
+            .zip(&self.snaps)
+            .map(|(st, sn)| {
+                let (src, so, dst, doff) = if capture {
+                    (st.0.clone(), gdn_slot * row, sn.0.clone(), idx * row)
+                } else {
+                    (sn.0.clone(), idx * row, st.0.clone(), gdn_slot * row)
+                };
+                (src, so, dst, doff, row)
+            })
+            .collect()
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -411,6 +483,21 @@ impl QsaBank {
                 carry_len: block_leaf_dt(&n.0, vec![p.max_seqs], Dtype::U32),
             })
             .collect()
+    }
+
+    /// 快照/清零面用的计划（只读）。
+    pub(crate) fn plan(&self) -> QsaCachePlan {
+        self.plan
+    }
+
+    /// 逐层 carry 原始块（`[max_seqs,3,idx_dim]`）。
+    pub(crate) fn carry_bufs(&self) -> &[BlockN] {
+        &self.carry
+    }
+
+    /// 逐层 carry_len 原始块（`[max_seqs]` U32）。
+    pub(crate) fn carry_len_bufs(&self) -> &[BlockN] {
+        &self.carry_len
     }
 
     /// 模型侧叶子：`(compressed [nb,states,1,dim], ring [max_seqs,ring,1,dim])`。
@@ -686,7 +773,8 @@ impl StatePool {
             return Err(ModelError::Msg("PLE state 已附加（重复 attach）".into()));
         }
         plan.check_slots(self.geom.gdn_slots)?;
-        let bank = PleStateBank::alloc(face, plan).await?;
+        let snap_slots = self.gdn.snaps.keys.len();
+        let bank = PleStateBank::alloc(face, plan, snap_slots).await?;
         owl_shared::log_info!(
             "boot",
             "PLE conv 状态: {} 层 × {} 槽 × {} ch × {} 历史（固定 {} KiB）",
@@ -697,6 +785,51 @@ impl StatePool {
             bank.bytes() / 1024,
         );
         self.ple = Some(bank);
+        Ok(())
+    }
+
+    /// **QSA 跨 chunk raw-K carry 的按 seq 清零**（2026-12-13）。
+    ///
+    /// 为什么必须做：`carry/carry_len`（`[S,3,idx_dim]`）是**逐 seq 常驻**的
+    /// open-group 尾巴，**不进快照**；而前缀复用按整块（page=32）命中，
+    /// `compress | page` ⇒ 命中点必定是 group 边界 ⇒ 该处正确值就是**空**。
+    /// 不清的话，复用轮的第一个压缩组会吃到**上一轮/上一任序列**的尾 K
+    /// ⇒ 目标 hidden 微变（argmax 多数不变 ⇒ 看着"没错"，但文本不逐位）。
+    /// 实测：`prefix_cache=true` + `snap_device_slots>0` 时同 prompt 两次不同文，
+    /// 修掉快照缺 PLE 后仍复现 ⇒ 就是这个尾巴。
+    ///
+    /// 只清 `seq` 那一行（`[seq]` 的 carry_len + `[seq,3,d]` 的 carry），
+    /// 并发档下不碰别的序列。
+    pub(crate) async fn reset_qsa_carry<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        seq: usize,
+    ) -> Result<()> {
+        let Some(q) = &self.qsa else {
+            return Ok(());
+        };
+        let p = q.plan();
+        if seq >= p.max_seqs {
+            return Err(ModelError::EngineInvariant {
+                what: format!("QSA carry reset: seq {seq} 越界（max_seqs={}）", p.max_seqs),
+            });
+        }
+        let carry_row = 3 * p.idx_dim * p.dtype.size_bytes();
+        for (l, carry) in q.carry_bufs().iter().enumerate() {
+            face.memset_zero_at(&carry.0, seq * carry_row, carry_row)
+                .await
+                .map_err(|e| ModelError::EngineInvariant {
+                    what: format!("QSA carry reset: 层 {l} carry 清零失败: {e}"),
+                })?;
+        }
+        // `carry_len`：每 seq 一个 U32
+        for (l, n) in q.carry_len_bufs().iter().enumerate() {
+            face.memset_zero_at(&n.0, seq * 4, 4)
+                .await
+                .map_err(|e| ModelError::EngineInvariant {
+                    what: format!("QSA carry reset: 层 {l} carry_len 清零失败: {e}"),
+                })?;
+        }
         Ok(())
     }
 
@@ -1845,6 +1978,16 @@ impl StatePool {
     /// fp8 档(`[spec] draft_kv_fp8`)= **U32 扁平字节账**(元素数 = 字节/4;
     /// 与主池/DFlash2 池同一承载律)—— 叶子注解必须跟着走,否则 L3 事实面
     /// 会把"U32 字节账"当成元素账(旧实现恒传 `dims.dtype` = 注解撒谎)。
+    /// GDN 层数（0 = 纯 attention 模型 ⇒ 无逐槽状态）。boot 门/预算诊断用。
+    pub(crate) fn gdn_layer_count(&self) -> usize {
+        self.gdn.gdns.len()
+    }
+
+    /// PLE conv 状态是否在场（Qwen4 档）。
+    pub(crate) fn has_ple_state(&self) -> bool {
+        self.ple.is_some()
+    }
+
     pub(crate) fn mtp_kv_leaf(&self) -> Option<(TensorOps, TensorOps)> {
         let mk = self.draft.mtp_kvs.as_ref()?;
         if self.draft.fp8 {
@@ -2357,7 +2500,8 @@ impl StatePool {
     /// 片规格(逐 (层,quad);槽内偏移由 store 的 `plan_snap_*` 按
     /// `dev_off = 槽 × 行宽` 算 —— 布局本身与槽无关)。
     pub(crate) fn snap_pieces_at(&self, _slot: u32) -> Vec<owl_store::PieceSpec> {
-        self.gdn
+        let mut pieces: Vec<owl_store::PieceSpec> = self
+            .gdn
             .snaps
             .bufs
             .iter()
@@ -2366,7 +2510,18 @@ impl StatePool {
                 buf: b.0.clone(),
                 stride_bytes: *rb,
             })
-            .collect()
+            .collect();
+        // PLE conv 状态与 GDN 同槽同源 ⇒ 同一条快照里必须一起搬
+        // （缺它 = 前缀复用的输出不逐位，见 `PleStateBank.snaps` 注）。
+        if let Some(ple) = &self.ple {
+            pieces.extend(ple.snap_pieces().into_iter().map(|(b, rb)| {
+                owl_store::PieceSpec {
+                    buf: b.0.clone(),
+                    stride_bytes: rb,
+                }
+            }));
+        }
+        pieces
     }
 
     /// **状态腿设备布局**(boot 注册给 store;§25.2):快照 = 一种"块"
@@ -2381,7 +2536,8 @@ impl StatePool {
 
     /// 一条快照的字节(Σ 行宽;布局真源)。
     pub(crate) fn snap_bytes(&self) -> usize {
-        self.gdn.snaps.row_bytes.iter().sum()
+        self.gdn.snaps.row_bytes.iter().sum::<usize>()
+            + self.ple.as_ref().map_or(0, PleStateBank::snap_bytes)
     }
 
     /// 标记槽上放的是哪张快照(拍摄/回灌落位后)。
@@ -2598,6 +2754,11 @@ impl StatePool {
                 ));
             }
         }
+        // **PLE conv 状态同拍**（Qwen4）：它与 GDN 同槽同源、同样是序列历史，
+        // 只拍 GDN 会让前缀复用轮的 PLE gate/conv 读到上一任序列。
+        if let Some(ple) = &self.ple {
+            copies.extend(ple.snap_copies(gdn_slot, idx, true));
+        }
         face.copy_batch(copies.as_slice()).await?;
         self.snap_place(slot, key);
         Ok(())
@@ -2647,6 +2808,10 @@ impl StatePool {
                     row * 4,
                 ));
             }
+        }
+        // GDN 与 PLE 同一条快照 ⇒ 恢复也必须一起（缺 PLE = 复用轮状态被污染）
+        if let Some(ple) = &self.ple {
+            copies.extend(ple.snap_copies(gdn_slot, idx, false));
         }
         face.copy_batch(copies.as_slice()).await?;
         self.gdn.snap_tick += 1;
@@ -4491,13 +4656,19 @@ mod ple_state_tests {
             slots: 3,
         };
         let mut face = owl_cpu::CpuFace::new();
-        let bank = PleStateBank::alloc(&mut face, plan).await.expect("alloc");
+        // `snap_slots = 2` ⇒ 每层再一条 `2 × 8 × 9` 的快照缓冲（快照片）
+        let bank = PleStateBank::alloc(&mut face, plan, 2).await.expect("alloc");
         // 1 层 × 3 槽 × 8 ch × 9 历史 × 4B = 864B
         assert_eq!(bank.bytes(), 1 * 3 * 8 * 9 * 4);
         let leaves = bank.leaves();
         assert_eq!(leaves.len(), 1);
         assert_eq!(leaves[0].shape().to_vec(), vec![3, 8, 9]);
         assert_eq!(leaves[0].dtype(), Dtype::F32);
+        // 快照片：每槽一行（8 × 9 × 4B = 288B）；一条快照 = 288B
+        assert_eq!(bank.snap_bytes(), 1 * 8 * 9 * 4);
+        let pieces = bank.snap_pieces();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].1, 8 * 9 * 4);
     }
 
     #[test]

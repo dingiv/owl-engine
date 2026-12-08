@@ -1903,6 +1903,23 @@ pub(crate) fn into_running<D: DeviceClient>(
     // **V0/V1:计划与准入账交叉校验**（plan 投影必须与 Rel::open 的入参逐字一致）。
     bank.attach_memory_plan(memory_plan.clone())?;
 
+    // **KV 前缀复用的 boot 门**（2026-12-13 §42）：混合模型（GDN/PLE 逐槽状态）
+    // 的复用**必须有状态快照** —— 命中点要恢复 GDN conv/rec + PLE conv，否则
+    // 状态对不上 ⇒ 复用轮的输出与重算不一致（实测：`prefix_cache=true` +
+    // `snap_device_slots=0` 时 `cached_tokens` 恒 0，引擎每轮自己放弃复用，
+    // 客户端以为开了缓存、实际全量重灌 —— 与 `image_evict` 同一类"静默失约"）。
+    if cfg.knobs.prefix_cache && cfg.knobs.snap_device_slots == 0 {
+        let hybrid = dev.pool.gdn_layer_count() > 0 || dev.pool.has_ple_state();
+        if hybrid {
+            return Err(ModelError::Msg(
+                "[store] prefix_cache = true 在混合模型（GDN/PLE 逐槽状态）上需要 \
+                 [store.gdn] snap_device_slots > 0：命中点必须恢复 GDN/PLE 状态，\
+                 否则复用不可用（每轮全量重灌）且同 prompt 输出不逐位。\
+                 推荐 snap_device_slots = 2~4 + ram_pool_size >= 1024（快照沉淀到宿主）"
+                    .into(),
+            ));
+        }
+    }
     // **前缀无感删除的 boot 门**(2026-10-23;2026-10-26 只保留 leave-gap):
     // 开了就必须具备执行面 —— ① 视觉塔(图像段识别 / m-RoPE 位置自证)
     // ② 分页池(f16 或 fp8-e4m3)③ 前缀缓存(按内容取回旧链)。

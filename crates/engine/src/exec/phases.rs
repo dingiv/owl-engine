@@ -554,6 +554,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // 前缀命中:恢复边界快照到会话格(免重灌;GDN 态对齐)
             let face = self.graphs.session.face_mut();
             self.pool.restore_snap(face, gdn_slot, key, slot).await?;
+            // **QSA carry 按 seq 清零**（2026-12-13）：`carry/carry_len` 是
+            // open-group 的 raw-K 尾巴，**不进快照**；而前缀命中按整块(32)命中、
+            // `compress | page` ⇒ 命中点必是 group 边界 ⇒ 正确值就是空。
+            // 不清 = 复用轮第一个压缩组吃到上一轮/上一任序列的尾 K ⇒
+            // 同 prompt 两次输出不逐位（`prefix_cache` + 快照池档实测）。
+            self.pool.reset_qsa_carry(face, gdn_slot).await?;
             // ★ **草稿池：沿用或清零**（§10.5 定谳 + §10.18 沿用判定）。
             //
             // 前缀命中的 turn 只 prefill `[cached, prompt)` ⇒ 草稿 KV 的
