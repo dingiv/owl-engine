@@ -51,6 +51,7 @@
 namespace owl_mmq2 {
 
 constexpr int BLK = 128;  // 每 CTA 线程数(每线程 4 值 ⇒ 512 值/CTA/行)
+// 2026-12-13 试过 256（CTA 数减半）：整机 5527 → 5460 tok/s，无收益 ⇒ 回到 128。
 
 /// 组内(shfl 8 线程 = 32 值)归约最大绝对值
 __device__ __forceinline__ float group_amax(float amax) {

@@ -1689,6 +1689,39 @@ impl KernelSpec for MoeRouterF32 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_cast_f32_u32` —— f32 → u32（整数前缀和转 int32 边界表用）。
+pub struct CastF32U32;
+#[kernel_tags("dom.elem", "role.elem", "phase.decode", "phase.prefill")]
+impl KernelSpec for CastF32U32 {
+    const ENTRY: &'static str = "owl_cast_f32_u32";
+    const SRC: &'static str = "cu/elems/cast.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F32, 1),
+        Param::i32("n"),
+        Param::t_out("out", Dtype::U32, 1),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static CAST_F32_U32: KernelMeta = meta_of::<CastF32U32>();
+
+/// `owl_arange_u32` —— 0..n-1 恒等表（专家 MMA 的 `ids_dst`）。
+pub struct ArangeU32;
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill")]
+impl KernelSpec for ArangeU32 {
+    const ENTRY: &'static str = "owl_arange_u32";
+    const SRC: &'static str = "cu/elems/cast.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_out("out", Dtype::U32, 1),
+        Param::i32("n"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static ARANGE_U32: KernelMeta = meta_of::<ArangeU32>();
+
 pub static MOE_ROUTER_F32: KernelMeta = meta_of::<MoeRouterF32>();
 
 /// `owl_moe_router_sg_f32` —— **MoE router + shared-gate 合流**（2026-12-10）。

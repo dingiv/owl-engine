@@ -731,6 +731,58 @@ impl KernelSpec for QsaPrefillAttnInt8MmaS8 {
     };
 }
 
+
+/// `owl_qsa_prefill_attn_fp8_mma_f16` —— **fp8 KV 的 prefill 张量核版**（2026-12-13 W4）。
+///
+/// 与 [`QsaPrefillAttnInt8MmaF16`] 同体（score/PV 都走 `mma.m16n8k16`），
+/// 只把 K/V 读入从「int8 × per-32 组 scale」换成「e4m3 裸字节 → half」——
+/// fp8 池没有 scale 平面，所以**本 spec 少 kscale/vscale 两个参数**。
+pub struct QsaPrefillAttnFp8MmaF16;
+
+#[kernel_tags(
+    "dom.attn",
+    "role.attn",
+    "phase.prefill",
+    "kv.main.fp8"
+)]
+impl KernelSpec for QsaPrefillAttnFp8MmaF16 {
+    const ENTRY: &'static str = "owl_qsa_prefill_attn_fp8_mma_f16";
+    const SRC: &'static str = "cu/attn/qsa_prefill_attn_mma_fp8.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::F16, 3),
+        Param::t_in("k", Dtype::U32, 1),
+        Param::t_in("v", Dtype::U32, 1),
+        Param::t_in("gate", Dtype::F16, 3),
+        Param::t_in("selection", Dtype::U32, 2),
+        Param::t_in("valid", Dtype::U32, 1),
+        Param::t_in("block_table", Dtype::F32, 2),
+        Param::t_in("token_to_req", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::U32, 0),
+        Param::i32("T"),
+        Param::i32("Hq"),
+        Param::i32("Hkv"),
+        Param::i32("D"),
+        Param::i32("W"),
+        Param::i32("page"),
+        Param::i32("max_pages"),
+        Param::t_out("out", Dtype::F16, 3),
+    ];
+    const POOL: &'static [PoolAccess] =
+        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::F8E4M3)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: ShapeFamily = ShapeFamily {
+        kv_dtype: Some(Dtype::F8E4M3),
+        head_dim: &[256],
+        page: &[32],
+        grp: None,
+        tile: None,
+    };
+}
+
+pub static QSA_PREFILL_ATTN_FP8_MMA_F16: KernelMeta =
+    meta_of::<QsaPrefillAttnFp8MmaF16>();
 pub static QSA_PREFILL_ATTN_INT8_MMA_S8: KernelMeta =
     meta_of::<QsaPrefillAttnInt8MmaS8>();
 /// `owl_qsa_sparse_attention_paged_int8_split` —— INT8 decode 的跨 CTA split-K

@@ -502,6 +502,20 @@ pub enum SemanticKernel {
     GgufExpertGemm,
     /// **per-entry 专家 GEMM**（decode 档：grid.y = entries；route 给每条的槽号）
     GgufExpertGemmEntry,
+    /// **dispatch 序 per-entry 专家 GEMM**（grid.y = entries；槽号由 `off[]` 二分）
+    GgufExpertGemmDisp,
+    /// **QSA fp8 prefill 张量核档**（`mma.m16n8k16`；warp 档的头号替代）
+    QsaPrefillAttnFp8Mma,
+    /// **GGUF 专家 MMA 档**（`mul_mat_q` 的 MoE 分支；prefill 专家专用）
+    GgufExpertMmq,
+    /// 专家 MMA **列内循环版**（P7；`grid=(rows/I,1,slots)`，空 CTA 归零）
+    GgufExpertMmqJt,
+    /// **专家 MMA 多 J 分档档**（P8）：核内按专家行数选 J（72/136/208）
+    GgufExpertMmqJtb,
+    /// f32 → u32（整数边界表）
+    CastF32U32,
+    /// 0..n-1 恒等表（专家 MMA 的 `ids_dst`）
+    ArangeU32,
     /// **GGUF 权重复用 GEMM**(prefill;W-2):同一 warp 一行权重算 `TILE_MT`
     /// 个 token —— 与 [`Self::GgufGemm`] 同槽序,只是调度不同(门:
     /// 两臂**位级相同**)
@@ -811,6 +825,13 @@ impl SemanticKernel {
             SemanticKernel::GgufGemm => "gguf.gemm",
             SemanticKernel::GgufExpertGemm => "gguf.expert_gemm",
             SemanticKernel::GgufExpertGemmEntry => "gguf.expert_gemm_entry",
+            SemanticKernel::GgufExpertGemmDisp => "gguf.expert_gemm_disp",
+            SemanticKernel::GgufExpertMmq => "gguf.expert_mmq",
+            SemanticKernel::GgufExpertMmqJt => "gguf.expert_mmq_jt",
+            SemanticKernel::GgufExpertMmqJtb => "gguf.expert_mmq_jtb",
+            SemanticKernel::QsaPrefillAttnFp8Mma => "qsa.prefill_attn_fp8_mma",
+            SemanticKernel::CastF32U32 => "elems.cast_f32_u32",
+            SemanticKernel::ArangeU32 => "elems.arange_u32",
             SemanticKernel::GgufGemmTile => "gguf.gemm_tile",
             SemanticKernel::GgufGemmSmem => "gguf.gemm_smem",
             SemanticKernel::GgufMmq => "gguf.mmq",

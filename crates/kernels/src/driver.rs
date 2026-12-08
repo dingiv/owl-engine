@@ -197,10 +197,47 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // 两个 op_id 各一档:输出恒 U8 ⇒ `dt` 载不了输入档(与 QuantInt8Row* 同律)
         "gguf.quant_act_f16" => gguf::quant_act(DType::F16, ax(0), ax(1)),
         "gguf.quant_act_bf16" => gguf::quant_act(DType::BF16, ax(0), ax(1)),
+        // **专家 MMA 列内循环版**（P7）:aux = [ty, rows, m_pad, slots, j]
+        "gguf.expert_mmq_jt" => gguf::expert_mmq_jt(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!("driver::resolve(\"gguf.expert_mmq_jt\"): 未知 ggml 型码 {}", ax(0))
+            }),
+            ax(1),
+            ax(2),
+            ax(3),
+            ax(4),
+        ),
+        // **专家 MMA 多 J 分档档**（2026-12-13 W14）:aux = [ty, rows, m_pad, slots]
+        "gguf.expert_mmq_jtb" => gguf::expert_mmq_jtb(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!("driver::resolve(\"gguf.expert_mmq_jtb\"): 未知 ggml 型码 {}", ax(0))
+            }),
+            ax(1),
+            ax(3),
+        ),
+        // **专家 MMA 档**（2026-12-13 W3）:aux = [ty, rows, m_pad, slots, j]
+        "gguf.expert_mmq" => gguf::expert_mmq(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!("driver::resolve(\"gguf.expert_mmq\"): 未知 ggml 型码 {}", ax(0))
+            }),
+            ax(1),
+            ax(2),
+            ax(3),
+            ax(4),
+        ),
         // **专家 GEMM（per-entry 档，decode）**:aux = [ty, entries, rows]
         "gguf.expert_gemm_entry" => gguf::expert_gemm_entry(
             crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
                 panic!("driver::resolve(\"gguf.expert_gemm_entry\"): 未知 ggml 型码 {}", ax(0))
+            }),
+            ax(1),
+            ax(2),
+        ),
+        // **专家 GEMM（dispatch 序 per-entry 档）**:aux = [ty, entries, rows]
+        // 槽号由核内 `upper_bound(off, entry)` 得出 ⇒ 与 grouped 档**同 aux 编码**。
+        "gguf.expert_gemm_disp" => gguf::expert_gemm_disp(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!("driver::resolve(\"gguf.expert_gemm_disp\"): 未知 ggml 型码 {}", ax(0))
             }),
             ax(1),
             ax(2),
@@ -495,6 +532,9 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.router_matmul_nt_f32" => {
             elems::router_matmul_nt_f32(ax(0), ax(1), ax(2))
         }
+        // **cast f32→u32 / arange u32**（专家 MMA 的两个小适配，2026-12-13 W3）
+        "elems.cast_f32_u32" => elems::cast_f32_u32(ax(0)),
+        "elems.arange_u32" => elems::arange_u32(ax(0)),
         "elems.moe_router_f32" => elems::moe_router_f32(ax(0), ax(1), ax(2)),
         // aux = [m, k, e]；只接 m ≤ 8（decode/verify）
         "elems.router_sg_logits_f32" => elems::router_sg_logits_f32(ax(0), ax(1), ax(2)),
@@ -578,6 +618,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // prefill 张量核版（同 ABI；模型侧按 Hq/Hkv/D/T 形状门选臂）
         "qsa.prefill_attn_int8_mma" => qsa::prefill_attn_int8_mma(req.scalars),
         "qsa.prefill_attn_int8_mma_s8" => qsa::prefill_attn_int8_mma_s8(req.scalars),
+        // fp8 KV 的 prefill 张量核版（同几何：grid=(T,1)、block 256）
+        "qsa.prefill_attn_fp8_mma" => qsa::prefill_attn_fp8_mma(req.scalars),
         "qsa.attn_chunk_int8" => qsa::qsa_attn_chunk_int8(req.scalars),
         "qsa.attn_chunk_fp8" => qsa::qsa_attn_chunk_fp8(req.scalars),
         "qsa.attn_merge_int8" => qsa::qsa_attn_merge_int8(req.scalars),
@@ -957,6 +999,136 @@ pub mod gguf {
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ4K>(shape),
             other => panic!(
                 "owl_gguf_expert_gemm_entry: {} 未移植（已移植 = IQ4_XS/Q4_K）",
+                other.name()
+            ),
+        }
+    }
+
+    /// **dispatch 序 per-entry 专家 GEMM**（2026-12-13 W1）：`grid = (ceil(rows/n_warps), entries)`，
+    /// 槽号由核内 `upper_bound(off, entry)` 得出 —— 与 grouped 档**同参数表、同输出序**，
+    /// 只把「256 列空 CTA」换成「一 entry 一列」。
+    ///
+    /// 台子定谳（`gguf_expert_bench`，生产形状 entries=8）：
+    /// gate/up 28.4→7.7 µs、down 99.7→10.4 µs（grouped 档的 grid.y = 256 槽，
+    /// decode 一步只有 8 条 entry ⇒ 248 列 CTA 立即 return 但照付发射/调度价）。
+    pub fn expert_gemm_disp(ty: GgmlTy, entries: usize, rows: usize) -> KernelPick {
+        let (grid, block) = fam::gemm_geom(entries, rows);
+        let shape = Shape {
+            grid,
+            block,
+            smem: 0,
+        };
+        match ty {
+            GgmlTy::Iq4Xs => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispIq4Xs>(shape)
+            }
+            GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispQ4K>(shape),
+            other => panic!(
+                "owl_gguf_expert_gemm_disp: {} 未移植（已移植 = IQ4_XS/Q4_K）",
+                other.name()
+            ),
+        }
+    }
+
+    /// **专家 MMA 多 J 分档版**（P8）：`grid = (rows/I, 1, slots)`，核内按本专家的
+    /// 行数选 J（72 / 136 / 208）⇒ 热专家的权重块**只读一遍**。
+    /// smem 取三档最大（J=208）；三档占用率本来都是 1 CTA/SM，分档不掉档。
+    pub fn expert_mmq_jtb(ty: GgmlTy, rows: usize, slots: usize) -> KernelPick {
+        use crate::family::gguf as famg;
+        let shape = Shape {
+            grid: (
+                rows.div_ceil(famg::EXPERT_MMQ_I).max(1) as u32,
+                1,
+                slots.max(1) as u32,
+            ),
+            block: (32, 8, 1),
+            smem: famg::mmq2_smem_for(ty, famg::EXPERT_MMQ_JTB_J_MAX) as u32,
+        };
+        match ty {
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtbIq4Xs>(shape),
+            GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtbQ4K>(shape),
+            other => panic!("owl_gguf_expert_mmq_jtb: {} 未实例化（只 IQ4_XS/Q4_K）", other.name()),
+        }
+    }
+
+    /// **专家 MMA 列内循环版**（P7）：`grid = (rows/I, 1, slots)` —— 每 CTA 自己
+    /// 循环该专家的所有 m-tile ⇒ **零空 CTA**（见 `gguf_expert_mmq_jt.cu` 头注）。
+    pub fn expert_mmq_jt(
+        ty: GgmlTy,
+        rows: usize,
+        m_pad: usize,
+        slots: usize,
+        j: usize,
+    ) -> KernelPick {
+        let shape = Shape {
+            grid: (
+                rows.div_ceil(crate::family::gguf::EXPERT_MMQ_I).max(1) as u32,
+                1,
+                slots.max(1) as u32,
+            ),
+            block: (32, 8, 1),
+            smem: crate::family::gguf::mmq2_smem_for(ty, j) as u32,
+        };
+        let _ = m_pad;
+        use crate::family::gguf as famg;
+        match (ty, j) {
+            (GgmlTy::Iq4Xs, famg::EXPERT_MMQ_J_MID) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtIq4XsJ72>(shape)
+            }
+            (GgmlTy::Q4K, famg::EXPERT_MMQ_J_MID) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtQ4KJ72>(shape)
+            }
+            (GgmlTy::Iq4Xs, famg::EXPERT_MMQ_J_XL) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtIq4Xs>(shape)
+            }
+            (GgmlTy::Q4K, famg::EXPERT_MMQ_J_XL) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtQ4K>(shape)
+            }
+            (other, jj) => panic!(
+                "owl_gguf_expert_mmq_jt: {} 未实例化（已实例化 = IQ4_XS/Q4_K × J{{72,208}}；得 j={jj}）",
+                other.name()
+            ),
+        }
+    }
+
+    /// **专家 MMA 档**（2026-12-13 W3）：`grid = (rows/I, m_pad/J, slots)`。
+    /// 走 `vendor2` 的 MoE 分支（P5/P5b：J=48 / 136 档 stream_k=false）。
+    /// `j` 由调用方按 `count_est` 选（`family::gguf::expert_mmq_j`）。
+    pub fn expert_mmq(ty: GgmlTy, rows: usize, m_pad: usize, slots: usize, j: usize) -> KernelPick {
+        let (grid, block) = crate::family::gguf::expert_mmq_geom(rows, m_pad, slots, j);
+        let shape = Shape {
+            grid,
+            block,
+            smem: crate::family::gguf::mmq2_smem_for(ty, j) as u32,
+        };
+        use crate::family::gguf as famg;
+        match (ty, j) {
+            (GgmlTy::Iq4Xs, famg::EXPERT_MMQ_J) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqIq4Xs>(shape)
+            }
+            (GgmlTy::Q4K, famg::EXPERT_MMQ_J) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqQ4K>(shape)
+            }
+            (GgmlTy::Iq4Xs, famg::EXPERT_MMQ_J_MID) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqIq4XsJ72>(shape)
+            }
+            (GgmlTy::Q4K, famg::EXPERT_MMQ_J_MID) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqQ4KJ72>(shape)
+            }
+            (GgmlTy::Iq4Xs, famg::EXPERT_MMQ_J_XL) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqIq4XsJ208>(shape)
+            }
+            (GgmlTy::Q4K, famg::EXPERT_MMQ_J_XL) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqQ4KJ208>(shape)
+            }
+            (GgmlTy::Iq4Xs, famg::EXPERT_MMQ_J_LARGE) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqIq4XsJ136>(shape)
+            }
+            (GgmlTy::Q4K, famg::EXPERT_MMQ_J_LARGE) => {
+                KernelPick::of::<crate::ops::gguf::GgufExpertMmqQ4KJ136>(shape)
+            }
+            (other, jj) => panic!(
+                "owl_gguf_expert_mmq: {} 未实例化（已实例化 = IQ4_XS/Q4_K × J{{48,72,136}}；得 j={jj}）",
                 other.name()
             ),
         }
@@ -2099,6 +2271,17 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let t = scalars.first().copied().unwrap_or(0).max(0) as u32;
         assert!(t > 0, "qsa.prefill_attn_int8_mma_s8: T 必须 ≥ 1");
         KernelPick::of::<crate::ops::qsa::QsaPrefillAttnInt8MmaS8>(Shape {
+            grid: (t, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **fp8 KV 的 prefill 张量核版**：几何与 int8 mma 档相同（`grid=(T,1)`、block 256）。
+    pub fn prefill_attn_fp8_mma(scalars: &[i64]) -> KernelPick {
+        let t = scalars.first().copied().unwrap_or(0).max(0) as u32;
+        assert!(t > 0, "qsa.prefill_attn_fp8_mma: T 必须 ≥ 1");
+        KernelPick::of::<crate::ops::qsa::QsaPrefillAttnFp8MmaF16>(Shape {
             grid: (t, 1, 1),
             block: (256, 1, 1),
             smem: 0,
@@ -4794,6 +4977,24 @@ pub mod elems {
             grid: (m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1),
             block: (256, 1, 1),
             smem,
+        })
+    }
+
+    /// `owl_cast_f32_u32` / `owl_arange_u32`：**一维逐元**（`i = blockIdx.x·256 + tid`）
+    /// ⇒ grid 必须按 **256** 铺，不是 1024（写错只会盖住前 1/4，且在小用例里
+    /// 看不出来 —— 实测把 `ids` 尾部留成垃圾后，prefill 直接 CUDA 700）。
+    pub fn cast_f32_u32(n: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::CastF32U32>(Shape {
+            grid: (n.div_ceil(256).max(1) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+    pub fn arange_u32(n: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::ArangeU32>(Shape {
+            grid: (n.div_ceil(256).max(1) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
         })
     }
 

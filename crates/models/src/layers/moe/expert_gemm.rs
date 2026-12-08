@@ -283,6 +283,311 @@ pub fn expert_gguf_gemm_entry(
         .with_shape(Dtype::F16, vec![entries, out_ld])
 }
 
+/// **GGUF 专家 GEMM · dispatch 序 per-entry 档**（2026-12-13 W1；生产档）。
+///
+/// 参数表与 [`expert_gguf_gemm`] **完全同形**（`off[]` 就是槽区间前缀和），
+/// 差别只有两处：
+/// - 网格：`grid.y = entries`（不是槽数 256）—— 台子实测 production 形状
+///   entries=8 时 gate/up 28.4→7.7 µs、down 99.7→10.4 µs；
+/// - 核内槽号：`upper_bound(off, entry) - 1`，因此**不需要** dispatch 序的
+///   `route` 张量，也就没有"原始路由序当槽号用"那类错位风险。
+///
+/// 输出语义与 grouped 档**逐位相同**：行 = dispatch 序 entry，列 = out 段。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_gemm_disp(
+    bank: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    off: &TensorOps,
+    src_row: Option<&TensorOps>,
+    xq: &TensorOps,
+    entries: usize,
+    rows: usize,
+    k: usize,
+    k_padded: usize,
+    slots: usize,
+    out_off: usize,
+    out_ld: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![entries, out_ld], detail);
+    let (be, bb) = ty.block();
+    let row_bytes = k / be * bb;
+    let bs = bank.shape();
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+        return bad(format!(
+            "expert_gguf_gemm_disp: bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
+            bank.dtype
+        ));
+    }
+    if off.shape() != [slots + 1] || off.dtype() != Dtype::F32 {
+        return bad(format!(
+            "expert_gguf_gemm_disp: off {:?}/{:?} 必须是 [{}] F32",
+            off.shape(),
+            off.dtype(),
+            slots + 1
+        ));
+    }
+    if entries == 0 || rows == 0 || slots == 0 {
+        return bad("expert_gguf_gemm_disp: slots/entries/rows 必须 > 0".into());
+    }
+    if out_off + rows > out_ld {
+        return bad(format!(
+            "expert_gguf_gemm_disp: 输出窗 {out_off}+{rows} 越过 out_ld {out_ld}"
+        ));
+    }
+    let xs = xq.shape();
+    let want_xq = [entries, k_padded / 32 * 36];
+    if xs != want_xq || xq.dtype != Dtype::U8 {
+        return bad(format!(
+            "expert_gguf_gemm_disp: xq {xs:?}/{:?} ≠ {want_xq:?} U8（q8_1）",
+            xq.dtype
+        ));
+    }
+    let none = TensorOps::uninit(Dtype::F32, vec![1]);
+    let sr = src_row.unwrap_or(&none);
+    TensorOps::call(SemanticKernel::GgufExpertGemmDisp)
+        .arg(bank)
+        .arg(xq)
+        .arg(off)
+        .arg(sr)
+        .arg_i32(slots as i32)
+        .arg_i32(entries as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(k_padded as i32)
+        .arg_i32(out_off as i32)
+        .arg_i32(out_ld as i32)
+        .arg_i32(src_row.map_or(0, |_| 1))
+        // aux = [型码, **entries**, rows]（网格第二维 = entries；driver 只读这两个）
+        .aux(&[ty.code() as usize, entries, rows])
+        .with_shape(Dtype::F16, vec![entries, out_ld])
+}
+
+/// **GGUF 专家 GEMM · MMA 档**（2026-12-13 W3；prefill 专用）。
+///
+/// 内核 = `vendor2` 的 `mul_mat_q` **MoE 分支**（`ids_dst` + `expert_bounds`）：
+/// 每专家精确行区间、权重槽基址、`grid=(rows/I, m_pad/J, slots)`；
+/// 计数不足的 m-tile 在核内早退 ⇒ **不需要 padding**。
+///
+/// 与 grouped 标量档的差别只有算术：MMA 走 int8 张量核 + q8_1_mmq 激活
+/// （`owl_mmq2_quant_q8_1_{d4,ds4}`），⇒ **非逐位**，判据取 MMA 量化噪声量级。
+///
+/// `bounds` = route 的 `off[]` 取整（int32）；`ids` = dispatch 行恒等表
+/// （本仓输出就是 dispatch 序）。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_mmq(
+    bank: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    xq: &TensorOps,
+    bounds: &TensorOps,
+    ids: &TensorOps,
+    entries: usize,
+    m_pad: usize,
+    rows: usize,
+    k: usize,
+    slots: usize,
+    j: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![entries, rows], detail);
+    let (be, bb) = ty.block();
+    if !k.is_multiple_of(be) {
+        return bad(format!("expert_gguf_mmq: k {k} 不是块宽 {be} 的整倍"));
+    }
+    let row_bytes = k / be * bb;
+    let bs = bank.shape();
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] != slots * rows {
+        return bad(format!(
+            "expert_gguf_mmq: bank {bs:?}/{:?} ≠ [{slots}·{rows}, {row_bytes}] U8",
+            bank.dtype
+        ));
+    }
+    if bounds.shape() != [slots + 1] || bounds.dtype != Dtype::U32 {
+        return bad(format!(
+            "expert_gguf_mmq: bounds {:?}/{:?} 必须是 [{}] U32",
+            bounds.shape(),
+            bounds.dtype,
+            slots + 1
+        ));
+    }
+    if ids.shape() != [m_pad] || ids.dtype != Dtype::U32 {
+        return bad(format!(
+            "expert_gguf_mmq: ids {:?}/{:?} 必须是 [{m_pad}] U32（= m_pad，尾 tile 会读到 entries 之后）",
+            ids.shape(),
+            ids.dtype
+        ));
+    }
+    use owl_kernels::family::gguf as famg;
+    let want_xq = [k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES];
+    if xq.shape() != want_xq || xq.dtype != Dtype::U8 {
+        return bad(format!("expert_gguf_mmq: xq {:?} ≠ {want_xq:?}", xq.shape()));
+    }
+    TensorOps::call(SemanticKernel::GgufExpertMmq)
+        .arg(bank)
+        .arg(xq)
+        .arg(bounds)
+        .arg(ids)
+        .arg_i32(slots as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(m_pad as i32)
+        .aux(&[ty.code() as usize, rows, m_pad, slots, j])
+        // 输出按 **m_pad** 行铺（尾 tile 的散射行落在 entries 之后），
+        // 只把前 `entries` 行交出去。
+        .with_shape(Dtype::F16, vec![m_pad, rows])
+        .slice_view(0, vec![entries, rows])
+}
+
+/// **GGUF 激活 → q8_1_mmq**（MMQ 布局：`[k/128][m_pad]`，144 B/128 值）。
+///
+/// DS/D 布局按型：`Q4_K/Q5_K` 要 `ds4`（带 sum 抵消 min 偏移），
+/// 其余（`Q8_0/Q6_K/IQ4_XS…`）走 `d4`——与 `linear.rs` 的 dense 臂同判据。
+pub fn gguf_quant_act_mmq(
+    x: &TensorOps,
+    entries: usize,
+    m_pad: usize,
+    k: usize,
+    ty: crate::formats::gguf::GgmlTy,
+) -> TensorOps {
+    use owl_kernels::family::gguf as famg;
+    let kern = match ty {
+        crate::formats::gguf::GgmlTy::Q4K | crate::formats::gguf::GgmlTy::Q5K => {
+            SemanticKernel::GgufMmq2QuantDs4
+        }
+        _ => SemanticKernel::GgufMmq2QuantD4,
+    };
+    TensorOps::call(kern)
+        .arg(x)
+        .arg_i32(m_pad as i32)
+        .arg_i32(entries as i32)
+        .arg_i32(k as i32)
+        .aux(&[entries, k])
+        .with_shape(
+            Dtype::U8,
+            vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+        )
+}
+
+/// **专家 MMA · 列内循环版**（P7，2026-12-13）：同 ABI/同语义，
+/// 但 `grid=(rows/I, 1, slots)` —— 每 CTA 自己循环该专家的 m-tile（`jt`），
+/// 空 CTA 归零。与 [`expert_gguf_mmq`] **逐位相同**（同一 tile body、同一顺序）。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_mmq_jt(
+    bank: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    xq: &TensorOps,
+    bounds: &TensorOps,
+    ids: &TensorOps,
+    entries: usize,
+    m_pad: usize,
+    rows: usize,
+    k: usize,
+    slots: usize,
+    j: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![entries, rows], detail);
+    let (be, bb) = ty.block();
+    if !k.is_multiple_of(be) {
+        return bad(format!("expert_gguf_mmq_jt: k {k} 不是块宽 {be} 的整倍"));
+    }
+    let row_bytes = k / be * bb;
+    let bs = bank.shape();
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] != slots * rows {
+        return bad(format!("expert_gguf_mmq_jt: bank {bs:?} 形状不符"));
+    }
+    let want_xq = {
+        use owl_kernels::family::gguf as famg;
+        [k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES]
+    };
+    if xq.shape() != want_xq || xq.dtype != Dtype::U8 {
+        return bad(format!("expert_gguf_mmq_jt: xq {:?} ≠ {want_xq:?}", xq.shape()));
+    }
+    if ids.shape() != [m_pad] || ids.dtype != Dtype::U32 {
+        return bad(format!("expert_gguf_mmq_jt: ids 必须是 [{m_pad}] U32"));
+    }
+    TensorOps::call(SemanticKernel::GgufExpertMmqJt)
+        .arg(bank)
+        .arg(xq)
+        .arg(bounds)
+        .arg(ids)
+        .arg_i32(slots as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(m_pad as i32)
+        .aux(&[ty.code() as usize, rows, m_pad, slots, j])
+        .with_shape(Dtype::F16, vec![m_pad, rows])
+        .slice_view(0, vec![entries, rows])
+}
+
+/// **专家 MMA · 多 J 分档版**（P8，2026-12-13）：同 ABI/同语义，但**核内**按本专家
+/// 实际行数选列窗 J（72 / 136 / 208）⇒ 热专家的权重块只读一遍（P7 会按 J 重读）。
+/// 与 [`expert_gguf_mmq_jt`] **逐位相同**（J 只划分列窗，不改沿 k 的累加序）。
+///
+/// ⚠️ `m_pad` 必须按**最大档**（`EXPERT_MMQ_JTB_J_MAX`）留足：任意分档的列窗都会
+/// 整窗读 J 行 A/ids，尾窗会越过 `entries`（生产调用方用
+/// `expert_mmq_m_pad(entries, EXPERT_MMQ_JTB_J_MAX)`）。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_mmq_jtb(
+    bank: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    xq: &TensorOps,
+    bounds: &TensorOps,
+    ids: &TensorOps,
+    entries: usize,
+    m_pad: usize,
+    rows: usize,
+    k: usize,
+    slots: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![entries, rows], detail);
+    let (be, bb) = ty.block();
+    if !k.is_multiple_of(be) {
+        return bad(format!("expert_gguf_mmq_jtb: k {k} 不是块宽 {be} 的整倍"));
+    }
+    let row_bytes = k / be * bb;
+    let bs = bank.shape();
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] != slots * rows {
+        return bad(format!("expert_gguf_mmq_jtb: bank {bs:?} 形状不符"));
+    }
+    let want_xq = {
+        use owl_kernels::family::gguf as famg;
+        [k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES]
+    };
+    if xq.shape() != want_xq || xq.dtype != Dtype::U8 {
+        return bad(format!("expert_gguf_mmq_jtb: xq {:?} ≠ {want_xq:?}", xq.shape()));
+    }
+    if ids.shape() != [m_pad] || ids.dtype != Dtype::U32 {
+        return bad(format!("expert_gguf_mmq_jtb: ids 必须是 [{m_pad}] U32"));
+    }
+    TensorOps::call(SemanticKernel::GgufExpertMmqJtb)
+        .arg(bank)
+        .arg(xq)
+        .arg(bounds)
+        .arg(ids)
+        .arg_i32(slots as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(m_pad as i32)
+        .aux(&[ty.code() as usize, rows, m_pad, slots])
+        .with_shape(Dtype::F16, vec![m_pad, rows])
+        .slice_view(0, vec![entries, rows])
+}
+
+/// **off[]（F32 前缀和）→ int32 边界表**（专家 MMA 用；一步一发）。
+pub fn expert_gguf_bounds(off: &TensorOps, slots: usize) -> TensorOps {
+    TensorOps::call(SemanticKernel::CastF32U32)
+        .arg(off)
+        .arg_i32((slots + 1) as i32)
+        .aux(&[slots + 1])
+        .with_shape(Dtype::U32, vec![slots + 1])
+}
+
+/// **dispatch 行恒等表**（`ids_dst`；本仓输出就是 dispatch 序）。
+pub fn expert_gguf_ids(entries: usize) -> TensorOps {
+    TensorOps::call(SemanticKernel::ArangeU32)
+        .arg_i32(entries as i32)
+        .aux(&[entries])
+        .with_shape(Dtype::U32, vec![entries])
+}
+
 /// **GGUF 激活 → q8_1**（专家 GEMM 的喂料手；与稠密臂同一核同一形状口径）。
 pub fn gguf_quant_act_f16(x: &TensorOps, entries: usize, k: usize) -> TensorOps {
     TensorOps::call(SemanticKernel::GgufQuantActF16)

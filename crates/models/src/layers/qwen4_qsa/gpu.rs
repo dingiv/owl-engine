@@ -1472,6 +1472,78 @@ pub fn sparse_attention_paged_fp8(
         .with_shape(Dtype::F16, vec![t, hq, d])
 }
 
+/// **fp8 KV 的 prefill 张量核档**（2026-12-13 W4）。
+///
+/// 与 [`sparse_attention_paged_fp8`]（warp 档）**同语义**，只把 score/PV 换
+/// `mma.m16n8k16`；形状门与 int8 的 mma 档同款：`Hq==16 && Hkv==2 && D==256 && T>8`
+/// （decode 仍走 chunk 核，narrow 形状回 warp 档）。
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attention_paged_fp8_mma(
+    q: &TensorOps,
+    k: &TensorOps,
+    v: &TensorOps,
+    gate: &TensorOps,
+    selection: &TensorOps,
+    valid: &TensorOps,
+    block_table: &TensorOps,
+    token_to_req: &TensorOps,
+    dep: &TensorOps,
+    t: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    page: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, hq, d], detail);
+    let bs = block_table.shape();
+    if q.shape() != [t, hq, d]
+        || gate.shape() != [t, hq, d]
+        || selection.shape() != [t, w]
+        || valid.shape() != [t]
+        || token_to_req.shape() != [t]
+        || bs.len() != 2
+    {
+        return bad(format!(
+            "QSA fp8 mma: 形状不符 q {:?} gate {:?} sel {:?} valid {:?} bt {:?} t2r {:?}",
+            q.shape(),
+            gate.shape(),
+            selection.shape(),
+            valid.shape(),
+            bs,
+            token_to_req.shape()
+        ));
+    }
+    let page_bytes = hkv * d * page;
+    for (name, x) in [("k", k), ("v", v)] {
+        if x.dtype != Dtype::U32 || x.shape().len() != 1 {
+            return bad(format!("QSA fp8 mma: {name} 必须是扁平 U32 字节叶"));
+        }
+        let bytes = numel(x) * 4;
+        if bytes == 0 || bytes % page_bytes != 0 {
+            return bad(format!("QSA fp8 mma: {name} 字节数不是页几何的整数倍"));
+        }
+    }
+    TensorOps::call(SemanticKernel::QsaPrefillAttnFp8Mma)
+        .arg(q)
+        .arg(k)
+        .arg(v)
+        .arg(gate)
+        .arg(selection)
+        .arg(valid)
+        .arg(block_table)
+        .arg(token_to_req)
+        .arg(dep)
+        .arg_i32(t as i32)
+        .arg_i32(hq as i32)
+        .arg_i32(hkv as i32)
+        .arg_i32(d as i32)
+        .arg_i32(w as i32)
+        .arg_i32(page as i32)
+        .arg_i32(bs[1] as i32)
+        .with_shape(Dtype::F16, vec![t, hq, d])
+}
+
 /// **档位派发单点**：按池实况（`env.kv.quant` + scale 面在场性）选 QSA 臂。
 ///
 /// 为什么不在调用方 `match`：QSA 的臂选择与池叶形态（f16 classic 视图 /
@@ -1686,6 +1758,28 @@ pub fn sparse_attention_paged_auto(
                     w,
                     page,
                     block_table.shape().get(1).copied().unwrap_or(0),
+                );
+            }
+            // **prefill 走张量核档**（2026-12-13 W4）：warp 档在 2048-token
+            // chunk 上占设备账 24.2%，同机 int8 档换 mma 曾拿 1.38×。
+            // 形状门与 int8 mma 档一致；不满足则回 warp 档（不静默改语义）。
+            if t > 8 && d == 256 && hq == 16 && hkv == 2 {
+                return sparse_attention_paged_fp8_mma(
+                    q,
+                    k,
+                    v,
+                    gate,
+                    selection,
+                    valid,
+                    block_table,
+                    token_to_req,
+                    dep,
+                    t,
+                    hq,
+                    hkv,
+                    d,
+                    w,
+                    page,
                 );
             }
             sparse_attention_paged_fp8(

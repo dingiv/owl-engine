@@ -1804,7 +1804,9 @@ fn expert_waves(
         //   xq = q8_1(xe) → gate/up（同 xq）→ silu_mul → q8_1(act) → down
         // 权重零解量化驻留；`off[]` 是分组派发区间（一槽一支流）。
         PagedSlot::Gguf(slot) => {
-            use crate::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+            use crate::layers::moe::expert_gemm::{
+                expert_gguf_gemm, expert_gguf_gemm_disp, gguf_quant_act_f16,
+            };
             let PagedQuant::Gguf(tys) = paged.quant else {
                 return TensorOps::poisoned(
                     Dtype::F16,
@@ -1813,21 +1815,121 @@ fn expert_waves(
                 );
             };
             let sr = src_row;
-            // ⚠ **per-entry 档暂未接**（2026-12-13）：核本身已与稠密 GEMM **逐位 0 差**
-            // （门 `gpu_gguf_expert_gemm_matches_per_expert_dense` 的 per-entry 臂），
-            // 但**槽号表必须是 dispatch 序**（`off[]` 的排序结果），当前拿到的 `ids`
-            // 是原始路由序 —— 直接当槽号用会让 entry/槽错位（层金标 1.16）。
-            // 正确接法：dispatch 后取 `id_to_slot`（或 slot_ids 的 U32 输出）再喂 route。
+            // **dispatch 序 per-entry 档**（2026-12-13 W1；生产档）：`grid.y = entries`，
+            // 槽号由核内 `upper_bound(off, entry)` 得出 —— 与 grouped 档同参数表、
+            // 同输出序（dispatch 序），只是把「256 列空 CTA」换成「一条 entry 一列」。
+            //
+            // 台子定谳（`crates/kernels/tests/gguf_expert_bench.rs`，生产形状 entries=8）：
+            // gate/up 28.4→7.7 µs、down 99.7→10.4 µs；grouped 档在 decode 下
+            // 96.9% 的 CTA 属于空槽（一步只有 8 条 entry）。
+            //
+            // 判据：**entries ≤ 槽数** 才走本档 —— prefill（entries = T·K，可上万）
+            // 仍用 grouped：一列 CTA 顺序吃自己的 entry，权重行在 L1/L2 里复用。
+            let disp = paged.all_resident() && entries <= paged.slots;
+            // **prefill 走 MMA 档**（2026-12-13 W3）：`entries > slots` 时 grouped
+            // 标量档每发只有 4.1 TFLOPS（每条 entry 重读整行权重），而
+            // `mul_mat_q` 的 MoE 分支按专家 tile 吃权重（dense prefill 同族档）。
+            // 判据 = 型已实例化 + 几何整除；缺一回落 grouped（**不静默改语义**）。
+            let mma = !disp
+                && owl_kernels::family::gguf::expert_mmq_ok(
+                    tys.gate,
+                    spec.intermediate,
+                    spec.hidden,
+                )
+                && owl_kernels::family::gguf::expert_mmq_ok(
+                    tys.down,
+                    spec.hidden,
+                    spec.intermediate,
+                );
             let _ = route;
+            if mma {
+                use crate::layers::moe::expert_gemm::{
+                    expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq_jt,
+                    expert_gguf_mmq_jtb, gguf_quant_act_mmq,
+                };
+                // **多 J 分档档（P8，2026-12-13 W14）**：核内按本专家行数选列窗
+                // （72/136/208），热专家的权重块只读一遍。P7 的单 J 档在
+                // `col_diff > J` 时会把该专家的权重 tile 整块重读 —— 台子 + nsys
+                // 定谳生产总流量是下限的 1.78×（每发双峰 305…856 µs）。
+                // `m_pad` 必须按**最大档**留足（尾窗整窗读 J 行 A/ids）。
+                let m_pad = owl_kernels::family::gguf::expert_mmq_m_pad(
+                    entries,
+                    owl_kernels::family::gguf::EXPERT_MMQ_JTB_J_MAX,
+                );
+                let bounds = expert_gguf_bounds(off, paged.slots);
+                let ids = expert_gguf_ids(m_pad);
+                // **激活只量化一次**（2026-12-13 W8）：gate 与 up 共享同一个 `xe`、
+                // 同一型（IQ4_XS）⇒ 一次 q8_1_mmq 够用。
+                let xq_gate = gguf_quant_act_mmq(xe, entries, m_pad, spec.hidden, tys.gate);
+                // **按型选档**（2026-12-13 W14 实测）：IQ4_XS 的 compute 权较轻
+                // （台子标定 0.706×）⇒ 多 J 分档是净赚（gate/up 设备账 86.5→75.0 ms）；
+                // Q4_K（down）compute 权更重 ⇒ 分档反而亏（35.4→42.2 ms）⇒ 保持 J=72。
+                // 两条档位用**同一个 m_pad**（按最大档留足）：jt 档多拿的余量无害。
+                let run = |w: &TensorOps, ty, rows: usize, cols: usize| {
+                    if ty == crate::formats::gguf::GgmlTy::Iq4Xs {
+                        expert_gguf_mmq_jtb(
+                            w, ty, &xq_gate, &bounds, &ids, entries, m_pad, rows, cols,
+                            paged.slots,
+                        )
+                    } else {
+                        expert_gguf_mmq_jt(
+                            w, ty, &xq_gate, &bounds, &ids, entries, m_pad, rows, cols,
+                            paged.slots,
+                            owl_kernels::family::gguf::EXPERT_MMQ_J_MID,
+                        )
+                    }
+                };
+                let gate = run(&slot.gate, tys.gate, spec.intermediate, spec.hidden);
+                let up = run(&slot.up, tys.up, spec.intermediate, spec.hidden);
+                let act = silu_mul(&gate, &up);
+                // down 的 A 是中间结果（dispatch 序）⇒ 重新量化一次
+                let xq_down =
+                    gguf_quant_act_mmq(&act, entries, m_pad, spec.intermediate, tys.down);
+                // down 按型选档（同 `run` 的律）：IQ4_XS 走多档，其余保持 J=72。
+                return if tys.down == crate::formats::gguf::GgmlTy::Iq4Xs {
+                    expert_gguf_mmq_jtb(
+                        &slot.down,
+                        tys.down,
+                        &xq_down,
+                        &bounds,
+                        &ids,
+                        entries,
+                        m_pad,
+                        spec.hidden,
+                        spec.intermediate,
+                        paged.slots,
+                    )
+                } else {
+                    expert_gguf_mmq_jt(
+                        &slot.down,
+                        tys.down,
+                        &xq_down,
+                        &bounds,
+                        &ids,
+                        entries,
+                        m_pad,
+                        spec.hidden,
+                        spec.intermediate,
+                        paged.slots,
+                        owl_kernels::family::gguf::EXPERT_MMQ_J_MID,
+                    )
+                };
+            }
             let gemm = |xq: &TensorOps,
                         w: &TensorOps,
                         ty: crate::formats::gguf::GgmlTy,
                         rows: usize,
                         cols: usize,
                         sr: Option<&TensorOps>| {
-                expert_gguf_gemm(
-                    w, ty, off, sr, xq, entries, rows, cols, cols, paged.slots, 0, rows,
-                )
+                if disp {
+                    expert_gguf_gemm_disp(
+                        w, ty, off, sr, xq, entries, rows, cols, cols, paged.slots, 0, rows,
+                    )
+                } else {
+                    expert_gguf_gemm(
+                        w, ty, off, sr, xq, entries, rows, cols, cols, paged.slots, 0, rows,
+                    )
+                }
             };
             let xq = gguf_quant_act_f16(xe, entries, spec.hidden);
             let gate = gemm(&xq, &slot.gate, tys.gate, spec.intermediate, spec.hidden, sr);

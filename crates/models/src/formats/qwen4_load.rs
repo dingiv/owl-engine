@@ -806,6 +806,217 @@ mod gguf_gpu {
     /// 为什么单列：这两件是 12-13 才从「F16 元素槽」改成「块槽 + 核内解量化」的，
     /// 也是 prefill 首次出现废输出的时间点 —— 查表/头的行序或块口径错一位，
     /// 整条 prompt 就是垃圾（且不报错）。
+    /// **专家 MMA 档 vs 稠密 MMQ2**（2026-12-13 W3）—— 开锁第一门。
+    ///
+    /// 用 `slots = 1` 把 MoE 分支退化成稠密矩阵乘：`bounds = [0, m]`、
+    /// `ids = 0..m-1`。此时专家档与现役 dense `GgufMmq2` 应当**逐位相同**
+    /// （同一 `mul_mat_q` 体、同 int8 累加序；J 不同只影响 y-tile 划分，不改
+    /// 每个输出元素的累加顺序）。**任何非零差 = 参数映射接错**（权重槽基址 /
+    /// bounds / ids / ncols_y / stride_col_dst），先在这里抓到，别等整模。
+    #[owl_test(gpu)]
+    async fn gpu_gguf_expert_mmq_matches_dense_mmq2() {
+        use crate::layers::moe::expert_gemm::expert_gguf_mmq;
+        use crate::ops::SemanticKernel;
+        use crate::TensorOps;
+        use owl_kernels::family::gguf as famg;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let (set, kv) = (src.set(), src.kv());
+        let ef = kv.expert_facts(set, 0, "gate").expect("专家事实");
+        let (rows, k) = (ef.ff, ef.inner);
+        let (blk, _) = kv.expert_slice(set, 0, "gate", 0).expect("专家 0 切片");
+        let bank = TensorOps::from_host(Dtype::U8, vec![rows, ef.row_bytes], blk);
+        let m = 48usize; // < J*2，仍能吃满一个 48 行 tile
+        let xb: Vec<u8> = (0..m * k)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 1.2).to_le_bytes())
+            .flat_map(|b| b)
+            .collect();
+        let x = TensorOps::from_host(Dtype::F16, vec![m, k], &xb);
+        let mut gpu = crate::testkit::gpu_client().await;
+
+        // ① 稠密档（现役路径）：J 由 m 选（48 → 64）
+        let m_pad_dense = famg::mmq2_xq_tokens(m);
+        let xq_d = TensorOps::call(SemanticKernel::GgufMmq2QuantD4)
+            .arg(&x)
+            .arg_i32(m_pad_dense as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(
+                Dtype::U8,
+                vec![k / famg::MMQ2_QK, m_pad_dense * famg::MMQ2_Q8_1_BLOCK_BYTES],
+            );
+        let y_dense = TensorOps::call(SemanticKernel::GgufMmq2)
+            .arg(&bank)
+            .arg(&xq_d)
+            .arg_i32(rows as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[ef.ty.code() as usize, m, rows])
+            .with_shape(Dtype::F16, vec![m, rows]);
+
+        // ② 专家档（slots=1）
+        for j in [famg::EXPERT_MMQ_J, famg::EXPERT_MMQ_J_LARGE, famg::EXPERT_MMQ_J_XL] {
+        let m_pad = famg::expert_mmq_m_pad(m, j);
+        let xq_e = TensorOps::call(SemanticKernel::GgufMmq2QuantD4)
+            .arg(&x)
+            .arg_i32(m_pad as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(
+                Dtype::U8,
+                vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+            );
+        let bounds_bytes: Vec<u8> = [0u32, m as u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let bounds = TensorOps::from_host(Dtype::U32, vec![2], &bounds_bytes);
+        let ids_bytes: Vec<u8> = (0..m_pad as u32).flat_map(|v| v.to_le_bytes()).collect();
+        let ids = TensorOps::from_host(Dtype::U32, vec![m_pad], &ids_bytes);
+        let y_expert = expert_gguf_mmq(
+            &bank, ef.ty, &xq_e, &bounds, &ids, m, m_pad, rows, k, 1, j,
+        );
+
+        let a = crate::testkit::harvest_f16(&mut gpu, &y_dense).await;
+        let b = crate::testkit::harvest_f16(&mut gpu, &y_expert).await;
+        let md = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        let mx = a.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
+        eprintln!(
+            "[gguf-expert-mmq] {} slots=1 J={j} vs dense mmq2: max|Δ|/max = {:.3e}",
+            ef.ty.name(),
+            md / mx
+        );
+        assert!(
+            md / mx < 3e-3,
+            "专家 MMA 档与稠密 MMQ2 不一致（J={j}，{:.3e}）—— 参数映射接错",
+            md / mx
+        );
+        }
+    }
+
+    /// **专家 MMA 列内循环版（P7）vs 现役档**：同 ABI、同 tile body、同顺序 ⇒
+    /// **逐位相同**。这里刻意造 **多 tile** 的分布（4 专家、entries=1024 ⇒
+    /// 每专家 ~256 行 > J=208 ⇒ `jt` 循环跑 2 圈），把循环边界也钉住。
+    #[owl_test(gpu)]
+    async fn gpu_gguf_expert_mmq_jt_matches_base() {
+        use crate::layers::moe::expert_gemm::{
+            expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq, expert_gguf_mmq_jt,
+            gguf_quant_act_mmq,
+        };
+        use crate::TensorOps;
+        use owl_kernels::family::gguf as famg;
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let src = Qwen4GgufSource::open(&first).expect("open source");
+        let (set, kv) = (src.set(), src.kv());
+        let slots = 4usize;
+        let picks = [0usize, 3, 7, 200];
+        let entries = 1024usize; // ⇒ 每专家 256 行，> J=208 ⇒ 2 个 m-tile
+        let j = famg::EXPERT_MMQ_J_XL;
+        let m_pad = famg::expert_mmq_m_pad(entries, j);
+        // 只测 gate（IQ4_XS）：down 的 K 不同，本门验的是循环/散射，与型无关
+        let ef = kv.expert_facts(set, 0, "gate").expect("专家事实");
+        let (rows, k) = (ef.ff, ef.inner);
+        let mut bank = Vec::with_capacity(slots * ef.expert_bytes);
+        for e in picks {
+            let (b, _) = kv.expert_slice(set, 0, "gate", e).expect("切片");
+            bank.extend_from_slice(b);
+        }
+        let bank = TensorOps::from_host(Dtype::U8, vec![slots * rows, ef.row_bytes], &bank);
+        // bounds：4 段各 256 行（均匀，正好吃满 2 个 tile）
+        let bounds_bytes: Vec<u8> = (0..=slots as u32)
+            .flat_map(|i| (i * (entries as u32 / slots as u32)).to_le_bytes())
+            .collect();
+        let bounds = TensorOps::from_host(Dtype::U32, vec![slots + 1], &bounds_bytes);
+        let ids_bytes: Vec<u8> = (0..m_pad as u32).flat_map(|v| v.to_le_bytes()).collect();
+        let ids = TensorOps::from_host(Dtype::U32, vec![m_pad], &ids_bytes);
+        let xb: Vec<u8> = (0..entries * k)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 1.2).to_le_bytes())
+            .flat_map(|b| b)
+            .collect();
+        let x = TensorOps::from_host(Dtype::F16, vec![entries, k], &xb);
+        let xq = gguf_quant_act_mmq(&x, entries, m_pad, k, ef.ty);
+        let mut gpu = crate::testkit::gpu_client().await;
+        let a = crate::testkit::harvest_f16(
+            &mut gpu,
+            &expert_gguf_mmq(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j),
+        )
+        .await;
+        let b = crate::testkit::harvest_f16(
+            &mut gpu,
+            &expert_gguf_mmq_jt(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j),
+        )
+        .await;
+        let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!(
+            "[gguf-expert-mmq-jt] 4 专家 × 256 行（2 个 m-tile）vs 现役档: max|Δ| = {md:.3e}"
+        );
+        assert_eq!(md, 0.0, "列内循环版与现役档不逐位相等（{md:.3e}）");
+
+        // ── **P8 多 J 分档（2026-12-13 W14）**：核内按专家行数选 72/136/208。
+        // 两套分布：①均匀 256 行（走 J=208 列窗循环 2 圈）；
+        //            ②混合 60/100/180/684 行（一路踩过 72 / 136 / 208 单窗 / 208 循环
+        //              四个分支）——J 只划分列窗，不改沿 k 的累加序 ⇒ 必须**逐位相同**。
+        use crate::layers::moe::expert_gemm::expert_gguf_mmq_jtb;
+        let mut bad_cases: Vec<(&str, f32)> = Vec::new();
+        for (tag, cuts) in [
+            ("uniform-256", vec![0u32, 256, 512, 768, 1024]),
+            ("mixed-60/100/180/684", vec![0u32, 60, 160, 340, 1024]),
+            ("mixed-120/170/60/674", vec![0u32, 120, 290, 350, 1024]),
+            // 单档隔离：只让 4 号专家有 c 行（前三个空槽直接早退）
+            ("only-c60", vec![0u32, 0, 0, 0, 60]),
+            ("only-c100", vec![0u32, 0, 0, 0, 100]),
+            ("only-c120", vec![0u32, 0, 0, 0, 120]),
+            ("only-c170", vec![0u32, 0, 0, 0, 170]),
+            ("only-c250", vec![0u32, 0, 0, 0, 250]),
+            ("only-c72", vec![0u32, 0, 0, 0, 72]),
+            ("only-c73", vec![0u32, 0, 0, 0, 73]),
+        ] {
+            let bounds_bytes: Vec<u8> = cuts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bounds = TensorOps::from_host(Dtype::U32, vec![slots + 1], &bounds_bytes);
+            // 基准档也用**同一份 cuts**（第一轮拿旧 bounds 比是台子自身的错）
+            let bc = crate::testkit::harvest_f16(
+                &mut gpu,
+                &expert_gguf_mmq(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j),
+            )
+            .await;
+            let c = crate::testkit::harvest_f16(
+                &mut gpu,
+                &expert_gguf_mmq_jtb(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots),
+            )
+            .await;
+            // **只比"写过的行"**：`bounds[slots]` 之后的行没有任何专家覆盖 ⇒ 输出
+            // 仍是池里的残留（两档残留不同 ⇒ 假 inf）。本门只钉数值一致性，不比垃圾。
+            let written = (*cuts.last().unwrap() as usize) * rows;
+            let md2 = bc[..written]
+                .iter()
+                .zip(&c[..written])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            eprintln!("[gguf-expert-mmq-jtb] {tag} vs 现役档: max|Δ| = {md2:.3e}");
+            bad_cases.push((tag, md2));
+        }
+        let bad: Vec<_> = bad_cases.iter().filter(|(_, d)| *d != 0.0).collect();
+        assert!(bad.is_empty(), "多 J 分档版与现役档不逐位相等: {bad:?}");
+    }
+
+    /// **embed 查表金标**（2026-12-13）：块槽 + `GgufDequantRows` 的三行查表
+    /// 与 CPU `dequant_all` 参考逐元素一致。
+    ///
+    /// 本门就是那场数值立案的告破点：Q5_K 的块解量化是 **64 线程协作**
+    /// （`tid/16`），而 `rows_geom` 按 32 线程发 ⇒ 每块只写前 128 个元素、
+    /// 后半是槽里的残留 ⇒ 整模从第一个 token 起全错（rel 0.64、与表零相关）。
     /// **embed 查表金标**（2026-12-13）：块槽 + `GgufDequantRows` 的三行查表
     /// 与 CPU `dequant_all` 参考逐元素一致。
     ///
@@ -1172,7 +1383,13 @@ mod gguf_gpu {
             wr.push([g, u, d]);
         }
         let mut gpu = crate::testkit::gpu_client().await;
-        for t in [2usize, 1usize] {
+        // t=64：entries = 128 > slots(4) ⇒ **走 MMA 档**（2026-12-13 W3）；
+        // CPU 参考在 t=64 仍秒级，t 再大就变成分钟级（f64 标量）。
+        // t=256：entries=512（每专家 128 行 = **2.67 个 J=48 tile**）⇒ 多 tile 路径；
+        // CPU 参考在这里太慢（f64 标量 O(t·2·i·h)），只查有限性 + 与 t=64 的同段比较。
+        // t=192：entries=384 / slots=4 ⇒ count_est=96 ⇒ **J=136 档**（P5b），
+        // 这一档必须过数值门（f64 参考在 t=192 约数秒）。
+        for t in [2usize, 1usize, 64usize, 192usize] {
             // 每个 token 两条路由（top_k=2），权重固定
             let ids: Vec<f32> = (0..t).flat_map(|k| [0.0f32, (1 + k % 2) as f32]).collect();
             let ws: Vec<f32> = (0..t).flat_map(|k| [0.75f32, 0.25]).collect();
@@ -1207,6 +1424,10 @@ mod gguf_gpu {
                 got.iter().all(|v| v.is_finite()),
                 "t={t}: 输出含非有限值（decode 档 NaN 现象的单层复现）"
             );
+            if t > 256 {
+                eprintln!("[gguf-moe-layer] t={t}: 只查有限性（CPU 参考过慢）");
+                continue;
+            }
             // CPU 参考（f32）
             let mut want = vec![0f64; t * h];
             for k in 0..t {
@@ -1361,6 +1582,42 @@ mod gguf_gpu {
                 assert!(
                     md == 0.0,
                     "layer0.{proj}: per-entry 档与逐专家稠密 GEMM 不逐位相等（{md:.3e}）"
+                );
+            }
+            // **dispatch 序 per-entry 臂**（2026-12-13 W1；生产档）：槽号由核内
+            // `upper_bound(off, entry)` 得出。判据 = 与 **grouped 档同一张 off**
+            // 逐位相等（off 取**非恒等**分组：[0,2,3,4] ⇒ slot0 ← entry 0,1；
+            // slot1 ← entry 2；slot2 ← entry 3；slot3 空），这样二分表、槽偏移、
+            // 输出行序三处同时受检；而 grouped 档与逐专家稠密 GEMM 的逐位等价
+            // 已由上面的臂钉住（传递链：dense ≡ grouped ≡ disp）。
+            {
+                use crate::layers::moe::expert_gemm::expert_gguf_gemm_disp;
+                // slots = 4（bank 就是 4 个专家块）；off = [0,2,3,4,4] ⇒
+                // slot0 ← entry 0,1；slot1 ← entry 2；slot2 ← entry 3；slot3 空
+                let off_bytes: Vec<u8> = [0f32, 2.0, 3.0, 4.0, 4.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let off_disp = TensorOps::from_host(Dtype::F32, vec![5], &off_bytes);
+                let y_g = expert_gguf_gemm(
+                    &bank_t, ef.ty, &off_disp, None, &xq, n, rows, k, k, 4, 0, rows,
+                );
+                let want_g = crate::testkit::harvest_f16(&mut gpu, &y_g).await;
+                let y_d = expert_gguf_gemm_disp(
+                    &bank_t, ef.ty, &off_disp, None, &xq, n, rows, k, k, 4, 0, rows,
+                );
+                let got_d = crate::testkit::harvest_f16(&mut gpu, &y_d).await;
+                let md = got_d
+                    .iter()
+                    .zip(&want_g)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                eprintln!(
+                    "[gguf-expert] layer0.{proj} disp(off 二分) vs grouped(同 off) max|Δ| = {md:.3e}"
+                );
+                assert!(
+                    md == 0.0,
+                    "layer0.{proj}: dispatch 序 per-entry 档与 grouped 档不逐位相等（{md:.3e}）"
                 );
             }
             // **gsrc 臂**（A 行 gather）：xq 按 token 行量化，entry 取 src_row[e] 的行

@@ -119,6 +119,11 @@ pub struct GgufExpertGemmQ4K;
 pub struct GgufExpertGemmEntryIq4Xs;
 /// **per-entry 档**（decode）：`owl_gguf_expert_gemm_entry_q4k`
 pub struct GgufExpertGemmEntryQ4K;
+/// **dispatch 序 per-entry 档**（槽号由 `off[]` 二分得出）：
+/// `owl_gguf_expert_gemm_disp_iq4xs`
+pub struct GgufExpertGemmDispIq4Xs;
+/// 同上（Q4_K）：`owl_gguf_expert_gemm_disp_q4k`
+pub struct GgufExpertGemmDispQ4K;
 
 const EXPERT_GEMM_ENTRY_PARAMS: &[Param] = &[
     Param::t_in("weights", Dtype::U8, 2),
@@ -194,6 +199,13 @@ macro_rules! gguf_expert_gemm_spec {
 
 gguf_expert_gemm_spec!(GgufExpertGemmIq4Xs, crate::family::gguf::EXPERT_GEMM_IQ4XS);
 gguf_expert_gemm_spec!(GgufExpertGemmQ4K, crate::family::gguf::EXPERT_GEMM_Q4K);
+// dispatch 序 per-entry 档：**参数表与 grouped 完全同形**（槽号从 `off[]` 来，
+// 不需要 `route`）—— 因此直接复用 `EXPERT_GEMM_PARAMS` 与同一个 spec 宏。
+gguf_expert_gemm_spec!(
+    GgufExpertGemmDispIq4Xs,
+    crate::family::gguf::EXPERT_GEMM_DISP_IQ4XS
+);
+gguf_expert_gemm_spec!(GgufExpertGemmDispQ4K, crate::family::gguf::EXPERT_GEMM_DISP_Q4K);
 
 // ---- **head 版 int8-MMA MMQ**(W-2f;设计 §二十二)---------------------------
 //
@@ -710,6 +722,123 @@ impl KernelSpec for GgufQuantActBf16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// **专家 MMA 档**（2026-12-13 W3）：`owl_gguf_expert_mmq_iq4xs`。
+///
+/// 内核 = `vendor2` 的 `mul_mat_q` **MoE 分支**（`ids_dst` + `expert_bounds`）：
+/// 每专家精确行区间 + 权重槽基址 + 输出散射，`grid=(rows/I, m_pad/J, slots)`。
+pub struct GgufExpertMmqIq4Xs;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqQ4K;
+/// 列内循环版（P7；J=72 档，est ≤ 72 时用）
+pub struct GgufExpertMmqJtIq4XsJ72;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqJtQ4KJ72;
+/// **多 J 分档版**（P8；核内按专家行数选 72/136/208）（IQ4_XS）
+pub struct GgufExpertMmqJtbIq4Xs;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqJtbQ4K;
+/// **列内循环版**（P7；J=208，`grid=(rows/I,1,slots)`）
+pub struct GgufExpertMmqJtIq4Xs;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqJtQ4K;
+/// 试验档（J=208；P5b）
+pub struct GgufExpertMmqIq4XsJ208;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqQ4KJ208;
+/// 中 count 档（J=72；P5b）
+pub struct GgufExpertMmqIq4XsJ72;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqQ4KJ72;
+/// 大 count 档（J=136；P5b）
+pub struct GgufExpertMmqIq4XsJ136;
+/// 同上（Q4_K）
+pub struct GgufExpertMmqQ4KJ136;
+
+const EXPERT_MMQ_PARAMS: &[Param] = &[
+    // 槽 bank：逐槽整块（与 MMVQ 专家核同布局）
+    Param::t_in("weights", Dtype::U8, 2),
+    // MMQ 激活：`[k/128][m_pad]`，由 `owl_mmq2_quant_q8_1_{d4,ds4}` 产出
+    Param::t_in("xq", Dtype::U8, 2),
+    // 每槽 dispatch 行区间（int32 前缀和）
+    Param::t_in("bounds", Dtype::U32, 1),
+    // dispatch 行 → 输出行（本仓 = 恒等）
+    Param::t_in("ids", Dtype::U32, 1),
+    Param::t_out("out", Dtype::F16, 2),
+    Param::i32("slots"),
+    Param::i32("rows"),
+    Param::i32("k"),
+    Param::i32("m_pad"),
+];
+
+macro_rules! gguf_expert_mmq_jt_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm", "phase.prefill")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::EXPERT_MMQ_JT_SRC;
+            const PARAMS: &'static [Param] = EXPERT_MMQ_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+macro_rules! gguf_expert_mmq_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm", "phase.prefill")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::EXPERT_MMQ_SRC;
+            const PARAMS: &'static [Param] = EXPERT_MMQ_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+macro_rules! gguf_expert_mmq_jtb_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm", "phase.prefill")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::EXPERT_MMQ_JTB_SRC;
+            const PARAMS: &'static [Param] = EXPERT_MMQ_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gguf_expert_mmq_spec!(GgufExpertMmqIq4Xs, crate::family::gguf::EXPERT_MMQ_IQ4XS);
+gguf_expert_mmq_spec!(GgufExpertMmqQ4K, crate::family::gguf::EXPERT_MMQ_Q4K);
+gguf_expert_mmq_jt_spec!(
+    GgufExpertMmqJtIq4XsJ72,
+    crate::family::gguf::EXPERT_MMQ_JT_IQ4XS_J72
+);
+gguf_expert_mmq_jt_spec!(GgufExpertMmqJtQ4KJ72, crate::family::gguf::EXPERT_MMQ_JT_Q4K_J72);
+gguf_expert_mmq_jt_spec!(GgufExpertMmqJtIq4Xs, crate::family::gguf::EXPERT_MMQ_JT_IQ4XS);
+gguf_expert_mmq_jt_spec!(GgufExpertMmqJtQ4K, crate::family::gguf::EXPERT_MMQ_JT_Q4K);
+gguf_expert_mmq_jtb_spec!(GgufExpertMmqJtbIq4Xs, crate::family::gguf::EXPERT_MMQ_JTB_IQ4XS);
+gguf_expert_mmq_jtb_spec!(GgufExpertMmqJtbQ4K, crate::family::gguf::EXPERT_MMQ_JTB_Q4K);
+gguf_expert_mmq_spec!(
+    GgufExpertMmqIq4XsJ208,
+    crate::family::gguf::EXPERT_MMQ_IQ4XS_J208
+);
+gguf_expert_mmq_spec!(GgufExpertMmqQ4KJ208, crate::family::gguf::EXPERT_MMQ_Q4K_J208);
+gguf_expert_mmq_spec!(
+    GgufExpertMmqIq4XsJ72,
+    crate::family::gguf::EXPERT_MMQ_IQ4XS_J72
+);
+gguf_expert_mmq_spec!(GgufExpertMmqQ4KJ72, crate::family::gguf::EXPERT_MMQ_Q4K_J72);
+gguf_expert_mmq_spec!(
+    GgufExpertMmqIq4XsJ136,
+    crate::family::gguf::EXPERT_MMQ_IQ4XS_J136
+);
+gguf_expert_mmq_spec!(GgufExpertMmqQ4KJ136, crate::family::gguf::EXPERT_MMQ_Q4K_J136);
+
 pub static GEMM_Q8_0: KernelMeta = meta_of::<GgufGemmQ8_0>();
 pub static GEMM_Q4K: KernelMeta = meta_of::<GgufGemmQ4K>();
 pub static GEMM_Q5K: KernelMeta = meta_of::<GgufGemmQ5K>();
@@ -729,6 +858,26 @@ pub static EXPERT_GEMM_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmIq4Xs>();
 pub static EXPERT_GEMM_Q4K: KernelMeta = meta_of::<GgufExpertGemmQ4K>();
 pub static EXPERT_GEMM_ENTRY_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmEntryIq4Xs>();
 pub static EXPERT_GEMM_ENTRY_Q4K: KernelMeta = meta_of::<GgufExpertGemmEntryQ4K>();
+// dispatch 序 per-entry 档（2026-12-13 W1）：生产 decode 档
+pub static EXPERT_GEMM_DISP_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmDispIq4Xs>();
+pub static EXPERT_GEMM_DISP_Q4K: KernelMeta = meta_of::<GgufExpertGemmDispQ4K>();
+
+// 专家 MMA 档（2026-12-13 W3）
+pub static EXPERT_MMQ_IQ4XS: KernelMeta = meta_of::<GgufExpertMmqIq4Xs>();
+pub static EXPERT_MMQ_Q4K: KernelMeta = meta_of::<GgufExpertMmqQ4K>();
+pub static EXPERT_MMQ_JT_IQ4XS_J72: KernelMeta = meta_of::<GgufExpertMmqJtIq4XsJ72>();
+pub static EXPERT_MMQ_JT_Q4K_J72: KernelMeta = meta_of::<GgufExpertMmqJtQ4KJ72>();
+pub static EXPERT_MMQ_JT_IQ4XS: KernelMeta = meta_of::<GgufExpertMmqJtIq4Xs>();
+pub static EXPERT_MMQ_JT_Q4K: KernelMeta = meta_of::<GgufExpertMmqJtQ4K>();
+/// **多 J 分档版**（P8；2026-12-13 W14）
+pub static EXPERT_MMQ_JTB_IQ4XS: KernelMeta = meta_of::<GgufExpertMmqJtbIq4Xs>();
+pub static EXPERT_MMQ_JTB_Q4K: KernelMeta = meta_of::<GgufExpertMmqJtbQ4K>();
+pub static EXPERT_MMQ_IQ4XS_J208: KernelMeta = meta_of::<GgufExpertMmqIq4XsJ208>();
+pub static EXPERT_MMQ_Q4K_J208: KernelMeta = meta_of::<GgufExpertMmqQ4KJ208>();
+pub static EXPERT_MMQ_IQ4XS_J72: KernelMeta = meta_of::<GgufExpertMmqIq4XsJ72>();
+pub static EXPERT_MMQ_Q4K_J72: KernelMeta = meta_of::<GgufExpertMmqQ4KJ72>();
+pub static EXPERT_MMQ_IQ4XS_J136: KernelMeta = meta_of::<GgufExpertMmqIq4XsJ136>();
+pub static EXPERT_MMQ_Q4K_J136: KernelMeta = meta_of::<GgufExpertMmqQ4KJ136>();
 
 pub static QUANT_ACT_F16: KernelMeta = meta_of::<GgufQuantActF16>();
 pub static QUANT_ACT_BF16: KernelMeta = meta_of::<GgufQuantActBf16>();

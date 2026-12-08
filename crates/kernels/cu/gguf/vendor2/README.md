@@ -11,6 +11,9 @@
 > | P2 | `mmq.cuh` | 内核 + `mul_mat_q_process_tile` + `write_back_{mma,dp4a}` 的 `dst`:`float*` → `__half*`(+`__float2half`),fixup 分支强转 | 本仓输出 f16 `[m,n]` 行主序,与上游 `dst[col*stride+row]` 布局逐位相同 ⇒ 省 f32 中间缓冲 |
 > | **P2b** | `mmq.cuh` | `mul_mat_q_process_tile`:`tile_y` 装载循环的 `by0[l]` 加 `l < J*MMQ_TILE_Y_K` 守卫(循环按 `nthreads` 取整,J=8/16 时越 896/768 B);超界格写 0 | 本仓 y 是**精确尺寸**的独立缓冲(非上游大 arena)⇒ 末 k 块读出缓冲尾。短 ctx 时落进同段 slab 无害;**长 ctx / 虚拟化档分配布局一变就踩未映射页 ⇒ CUDA 700 + 上下文毒化**(compute-sanitizer 实证,2026-10-21) |
 > | P3 | (无) | StreamK 取上游"tiles 效率 ≥90%"形态(一维 `grid=ntiles`、`tmp_fixup=nullptr`) | 零 fixup 核、零新机制 |
+| **P5** | `mmq-config-ampere.cuh` | IQ4_XS / Q4_K 的 **J=48 / 72 / 136 / 208 四档**（48 改值；72/136/208 是新增空档） `stream_k` 由 `true` 改 **`false`**（72、136 是表里空档，新增行） | `mul_mat_q` 的 **MoE 分支**（`ids_dst` + `expert_bounds`，`mmq.cuh:1021`）只在 `!stream_k` 时编译；而本仓 MMQ 分派（`mmq2_j`）**只产 8/16/64/128/256，永不选 48** ⇒ 这处改动对 dense 路径零影响，换来专家 GEMM 能复用 llama.cpp 自己的"按专家精确行区间 + 权重槽基址 + 输出散射"MMA 通路（2026-12-13 W3；prefill 专家 1239→546 ms） |
+| ~~P5c~~ | `mmq-config-ampere.cuh` | 曾试 IQ4_XS 的 **J=104 / 176** 加密空档 | **已撤**：生产 nsys 实测加密到 5 档无额外收益（gate/up 82.0 ms vs 3 档 81.3），且配置表缺档会静默落兜底（结果错值，由 `only-c100` 用例抓到）（2026-12-13 W14） |
+| **P7** | （本目录零改动） | `cu/gguf/gguf_expert_mmq_jt.cu` **派生**自 `mmq.cuh:1001-1062` 的 `!stream_k` 分支：照抄 offset/ids/tile 调用，把 `jt = blockIdx.y` 换成设备侧 `for (jt…)` 循环 | 专家 GEMM 的 `grid.y` 只能按 `ceil(m_pad/J)` 铺，而每专家只有 `entries/slots` 行 ⇒ 327k CTA 里只有 4k 有活（**3.2/3.4 ms 每发全是空 CTA 调度价**）。改成 `grid=(rows/I,1,slots)` 后空 CTA 归零：q4k 137.4→50.8 ms、iq4xs 117.7→96.3 ms（2026-12-13 W6）。**改的是我们的文件，vendor2 一字未动** |
 | **P4** | `mmq-config-ampere.cuh` | J=8 档 `256,1,128,8` → `128,2,64,8`（I=64 / 128 线程 / occupancy 2）；新增 IQ4_XS/IQ3_S/IQ3_XXS/Q3_K/IQ2_S/IQ2_XS 的 J=256 行（I=128 / 256 线程 / occupancy 1） | J=8 小 m 档铺满 SM（2026-11-30 复位）；J=256 把 2048 chunk 的反量化 16→8 次/m-tile（113k prefill 1186→均值1266 t/s）。J64/J128 原行未动 |
 >
 > 其余逐字未改。

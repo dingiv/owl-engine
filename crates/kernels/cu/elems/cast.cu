@@ -34,3 +34,16 @@ extern "C" __global__ void owl_cast_bf16_f16(const __nv_bfloat16 *__restrict__ x
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half(__bfloat162float(x[i]));
 }
+
+// **f32 → u32**（2026-12-13 W3）：路线 `off[]` 是 F32，而 MMQ 的 MoE 分支要
+// `int32` 边界表 ⇒ 每步一发把 dispatch 前缀和转成整数（值恒为整数，截断无损）。
+extern "C" __global__ void owl_cast_f32_u32(const float *__restrict__ x, int n, unsigned *__restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (unsigned) x[i];
+}
+
+// **0..n-1 恒等表**（u32）：专家 MMA 的 `ids_dst`（dispatch 行 → 输出行）。
+extern "C" __global__ void owl_arange_u32(unsigned *__restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = (unsigned) i;
+}

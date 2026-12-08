@@ -263,6 +263,131 @@ pub const EXPERT_GEMM_Q4K: &str = "owl_gguf_expert_gemm_q4k";
 pub const EXPERT_GEMM_ENTRY_IQ4XS: &str = "owl_gguf_expert_gemm_entry_iq4xs";
 /// 同上（Q4_K）
 pub const EXPERT_GEMM_ENTRY_Q4K: &str = "owl_gguf_expert_gemm_entry_q4k";
+/// **dispatch 序 per-entry 专家 GEMM**（槽号由 `off[]` 二分得出，无需 route 张量）
+pub const EXPERT_GEMM_DISP_IQ4XS: &str = "owl_gguf_expert_gemm_disp_iq4xs";
+/// 同上（Q4_K）
+pub const EXPERT_GEMM_DISP_Q4K: &str = "owl_gguf_expert_gemm_disp_q4k";
+
+/// **专家 MMA 档资产 id**（2026-12-13 W3；`mul_mat_q` 的 MoE 分支，见 P5）
+pub const EXPERT_MMQ_SRC: &str = "cu/gguf/gguf_expert_mmq.cu";
+/// 列内循环版资产 id（P7）
+pub const EXPERT_MMQ_JT_SRC: &str = "cu/gguf/gguf_expert_mmq_jt.cu";
+/// **多 J 分档版**资产 id（P8；2026-12-13 W14）
+pub const EXPERT_MMQ_JTB_SRC: &str = "cu/gguf/gguf_expert_mmq_jtb.cu";
+/// 多 J 分档版入口（IQ4_XS）
+pub const EXPERT_MMQ_JTB_IQ4XS: &str = "owl_gguf_expert_mmq_jtb_iq4xs";
+/// 多 J 分档版入口（Q4_K）
+pub const EXPERT_MMQ_JTB_Q4K: &str = "owl_gguf_expert_mmq_jtb_q4k";
+/// 多 J 分档的**最大档**（smem 按它取；见 `gguf_expert_mmq_jtb.cu` 头注）
+pub const EXPERT_MMQ_JTB_J_MAX: usize = 208;
+/// 专家 MMA 入口（IQ4_XS）
+pub const EXPERT_MMQ_IQ4XS: &str = "owl_gguf_expert_mmq_iq4xs";
+/// 专家 MMA 入口（Q4_K）
+pub const EXPERT_MMQ_Q4K: &str = "owl_gguf_expert_mmq_q4k";
+/// 专家 MMA 入口（IQ4_XS，J=136 档）
+pub const EXPERT_MMQ_IQ4XS_J136: &str = "owl_gguf_expert_mmq_iq4xs_j136";
+/// 列内循环版入口（P7；IQ4_XS，J=72）
+pub const EXPERT_MMQ_JT_IQ4XS_J72: &str = "owl_gguf_expert_mmq_jt_iq4xs_j72";
+/// 列内循环版入口（P7；Q4_K，J=72）
+pub const EXPERT_MMQ_JT_Q4K_J72: &str = "owl_gguf_expert_mmq_jt_q4k_j72";
+/// 专家 MMA **列内循环版**入口（P7；IQ4_XS，J=208）
+pub const EXPERT_MMQ_JT_IQ4XS: &str = "owl_gguf_expert_mmq_jt_iq4xs";
+/// 同上（Q4_K）
+pub const EXPERT_MMQ_JT_Q4K: &str = "owl_gguf_expert_mmq_jt_q4k";
+/// 专家 MMA 入口（Q4_K，J=136 档）
+pub const EXPERT_MMQ_Q4K_J136: &str = "owl_gguf_expert_mmq_q4k_j136";
+/// 专家 MMA 的 J（A 行 tile 宽）—— **必须是 P5 里 stream_k=false 的那一档**
+pub const EXPERT_MMQ_J: usize = 48;
+/// 专家 MMA 的 I（权重行 tile 宽；与 P5 配置行一致）
+pub const EXPERT_MMQ_I: usize = 128;
+/// 中 count 档的 J（P5b；表里空档）
+pub const EXPERT_MMQ_J_MID: usize = 72;
+/// 大 count 档的 J（P5b；表里空档）
+pub const EXPERT_MMQ_J_LARGE: usize = 136;
+/// 试验档 J=208（空档）
+pub const EXPERT_MMQ_J_XL: usize = 208;
+/// 试验档入口（IQ4_XS）
+pub const EXPERT_MMQ_IQ4XS_J208: &str = "owl_gguf_expert_mmq_iq4xs_j208";
+/// 试验档入口（Q4_K）
+pub const EXPERT_MMQ_Q4K_J208: &str = "owl_gguf_expert_mmq_q4k_j208";
+
+/// 中档入口（IQ4_XS）
+pub const EXPERT_MMQ_IQ4XS_J72: &str = "owl_gguf_expert_mmq_iq4xs_j72";
+/// 中档入口（Q4_K）
+pub const EXPERT_MMQ_Q4K_J72: &str = "owl_gguf_expert_mmq_q4k_j72";
+
+/// **按每专家行数估选 J**（2026-12-13 W3b，实测定档）。
+///
+/// 背景：`grid.y = ceil(m_pad/J)`，而每个专家实际只有
+/// `est = entries/slots` 行 ⇒ 其余列全是**空 CTA**（每列 CTA 只做一次早退，
+/// 但一发里这样的列有几十上百个，实测占整发时间的 **60~80%**）。
+///
+/// 台子/nsys 定谳（chunk ≤ 2048 ⇒ `est ≤ 64`）：
+/// J=48 阶梯 → 925 ms、J=136 → 733 ms、**J=208 → 694 ms**（2048-token chunk）。
+/// J 越大列数越少（空 CTA 越少），代价是单 tile 里没用的行变多（每次只有
+/// `est` 行有效）—— 在本档的空 CTA 主导区里，前者压倒后者。
+///
+/// 所以：`est ≤ 208`（覆盖 chunk ≤ 2048·top_k 的全部生产形态）一律走 208；
+/// 更大的 `est`（超长 chunk）才回落到 136 以免 tile 太肥。
+pub const fn expert_mmq_j(entries: usize, slots: usize) -> usize {
+    if slots == 0 {
+        return EXPERT_MMQ_J_LARGE;
+    }
+    if entries / slots <= EXPERT_MMQ_J_XL {
+        EXPERT_MMQ_J_XL
+    } else {
+        EXPERT_MMQ_J_LARGE
+    }
+}
+
+/// **专家 MMA 的几何**：`grid = (ceil(rows/I), ceil(m_pad/J), slots)`、`block = (32,8)`。
+///
+/// `m_pad` = `expert_mmq_m_pad(entries, j)`（激活缓冲的行数）。
+pub fn expert_mmq_geom(
+    rows: usize,
+    m_pad: usize,
+    slots: usize,
+    j: usize,
+) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let gx = rows.div_ceil(EXPERT_MMQ_I).max(1) as u32;
+    let gy = m_pad.div_ceil(j.max(1)).max(1) as u32;
+    ((gx, gy, slots.max(1) as u32), (32, 8, 1))
+}
+
+/// 专家 MMA 的适用判据（缺一回退 grouped 标量档）。
+pub const fn expert_mmq_ok(ty: GgmlTy, rows: usize, k: usize) -> bool {
+    matches!(ty, GgmlTy::Iq4Xs | GgmlTy::Q4K)
+        && rows.is_multiple_of(EXPERT_MMQ_I)
+        && k.is_multiple_of(MMQ2_QK)
+}
+
+/// **列内循环版（P7）的 J 选择**（2026-12-13 W7）。
+///
+/// P7 之后不再有空 CTA，于是"tile 里没用的行"重新成为主税：
+/// 每专家实际 `est = entries/slots` 行，J 越大白算越多。
+/// ⇒ `est ≤ 72` 走 **J=72**（chunk ≤ 2048 的生产形态 est=64 ⇒ waste 1.125×，
+/// 对比 J=208 的 3.25×）；更大的 est 才用 208。
+pub const fn expert_mmq_jt_j(entries: usize, slots: usize) -> usize {
+    if slots == 0 {
+        return EXPERT_MMQ_J_MID;
+    }
+    if entries / slots <= EXPERT_MMQ_J_MID {
+        EXPERT_MMQ_J_MID
+    } else {
+        EXPERT_MMQ_J_XL
+    }
+}
+
+/// 激活/输出缓冲的补齐行数（**比 `mmq2_xq_tokens` 多留一个 tile**）。
+///
+/// 为什么多一个 tile：每个专家只占 `off[z]..off[z+1]` 这一段，但核的最后一个
+/// m-tile 会**整窗读 J 行**（`tile_y` 无条件装 J 行）⇒ 末端专家会读到
+/// `off[z+1] + J - 1` 行。缓冲按 `ceil(entries/J)·J` 铺就会越界（实测
+/// 512-token prefill 直接 CUDA 700）。多留一个 J 的余量即可，多出来的行
+/// 由量化核写 0、输出行丢弃（`combine` 只读前 `entries` 行）。
+pub const fn expert_mmq_m_pad(entries: usize, j: usize) -> usize {
+    (entries.div_ceil(j) + 1) * j
+}
 
 /// GEMM 入口(q8_0)
 pub const GEMM_Q8_0: &str = "owl_gguf_gemm_q8_0";
@@ -452,7 +577,7 @@ pub const MMQ2_QK: usize = 128;
 /// smem 的 X 面字节(X tile:I × sram_stride × 4;四种型的 sram_stride 都是 76)
 pub const MMQ2_SMEM_X: usize = MMQ2_I * 76 * 4;
 
-/// J=256 入口（M2 原型；仅 `m % 256 == 0` 时启用）。
+/// J=256 入口（`m % 256 == 0` 时启用）。
 pub const fn mmq2_entry_j256(ty: GgmlTy) -> Option<&'static str> {
     Some(match ty {
         GgmlTy::Iq4Xs => MMQ2_IQ4XS_J256,
@@ -789,7 +914,7 @@ pub const fn mmq2_j_for(ty: GgmlTy, m: usize) -> usize {
 
 /// **激活量化的几何**:`grid = (n_tokens, ceil(k/(4·BLK)), 1)`、`block = (BLK,1,1)`
 pub fn mmq2_quant_geom(m: usize, k: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
-    const BLK: usize = 128;
+    const BLK: usize = 128;  // 与 `gguf_mmq2.cu::BLK` 同步（256 档实测无收益）
     let gy = k.div_ceil(4 * BLK).max(1) as u32;
     // 行向 = **m_pad**(尾行写零;见 `mmq2_xq_tokens`)
     ((mmq2_xq_tokens(m).max(1) as u32, gy, 1), (BLK as u32, 1, 1))
