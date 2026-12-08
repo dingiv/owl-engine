@@ -1121,6 +1121,21 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 "acquire target_pos={pos} draft_pos={draft_pos} src=eager"
             );
             d
+        } else if let Some(q4) = self
+            .device
+            .dev
+            .spec_rt
+            .drafter
+            .as_ref()
+            .and_then(|d| d.qwen4_mtp_arc())
+        {
+            // **Qwen4 内建 MTP 的首轮**：吃 prefill 末 chunk 的 `mtp_h` 末行
+            // （=`h@(pos-1)`）配对 anchor ⇒ 真草稿（llama.cpp `pending_h` catch-up）。
+            // 缺种子（整段命中前缀缓存等）⇒ 显式降级 = anchor 重复。
+            let ts = std::time::Instant::now();
+            let d = self.qwen4_mtp_propose_first(q4, token, pos).await?;
+            spent = ts.elapsed();
+            d
         } else if self.device.dev.spec_rt.has_drafter() {
             let ts = std::time::Instant::now();
             self.propose_first(token, pos, depth).await?;

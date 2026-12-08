@@ -153,3 +153,110 @@ impl QsaStep {
         }
     }
 }
+
+/// **一步 QSA 表的 host 向量**（图档填槽 / eager `from_host` 共用一份）。
+///
+/// 与 [`QsaStep`] 的差别：那个是**已经上传**的设备小表；这个只是 host 数值，
+/// 由调用方决定装填方式（图输入槽 / `from_host`）。
+pub(crate) struct QsaStepHost {
+    pub(crate) gmax: usize,
+    pub(crate) t2r: Vec<u32>,
+    pub(crate) lpos: Vec<u32>,
+    pub(crate) vis: Vec<u32>,
+    pub(crate) wseq: Vec<u32>,
+    pub(crate) wgroup: Vec<u32>,
+    pub(crate) wslot: Vec<u32>,
+    pub(crate) wpos: Vec<f32>,
+    pub(crate) base: Vec<u32>,
+    pub(crate) qstart: Vec<u32>,
+    /// 物理页表（长度 = 传入的 stride；不足补 0）
+    pub(crate) bt: Vec<u32>,
+    pub(crate) w_cap: Option<usize>,
+}
+
+/// 构造一步的 QSA host 表。
+///
+/// `work_pad = Some(n)` ⇒ 把 `work_*` **补齐到 n 项**（图输入槽是定宽的），
+/// 空位按 decode/verify 图的约定写 `wslot = u32::MAX`（核首行即跳）。
+pub(crate) fn qsa_step_host(
+    cfg: QsaPagedCfg,
+    seq_lens: &[usize],
+    query_start: &[usize],
+    blocks: &[&[u32]],
+    gmax: usize,
+    work_pad: Option<usize>,
+) -> Result<QsaStepHost, ModelError> {
+    if blocks.len() != seq_lens.len() {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "QSA 步表: blocks {} ≠ seq_lens {}",
+                blocks.len(),
+                seq_lens.len()
+            ),
+        });
+    }
+    let stride = blocks.iter().map(|b| b.len()).max().unwrap_or(0);
+    if stride == 0 {
+        return Err(ModelError::EngineInvariant {
+            what: "QSA 步表: 物理块链为空（paged 池必须有页）".into(),
+        });
+    }
+    let mut flat: Vec<f32> = Vec::with_capacity(seq_lens.len() * stride);
+    for (s, b) in blocks.iter().enumerate() {
+        let need = seq_lens[s].div_ceil(cfg.tokens_per_block);
+        if b.len() < need {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "QSA 步表: seq {s} 需要 {need} 页（len {} / page {}），块链只有 {}",
+                    seq_lens[s],
+                    cfg.tokens_per_block,
+                    b.len()
+                ),
+            });
+        }
+        flat.extend(b.iter().map(|&x| x as f32));
+        flat.resize((s + 1) * stride, 0.0);
+    }
+    let meta = build_metadata(cfg, seq_lens, query_start, &flat, stride).map_err(|e| {
+        ModelError::EngineInvariant {
+            what: format!("QSA meta: {e}"),
+        }
+    })?;
+    let mut wseq: Vec<u32> = meta.k_work.iter().map(|k| k.seq).collect();
+    let mut wgroup: Vec<u32> = meta.k_work.iter().map(|k| k.group).collect();
+    let mut wslot: Vec<u32> = meta.k_work.iter().map(|k| k.slot).collect();
+    let mut wpos: Vec<f32> = meta
+        .k_work
+        .iter()
+        .map(|k| (k.group * cfg.compress as u32) as f32)
+        .collect();
+    if let Some(n) = work_pad {
+        if wseq.len() > n {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "QSA 步表: 工作项 {} 超过定宽槽 {n}（本步 query 数不够覆盖完成的 group）",
+                    wseq.len()
+                ),
+            });
+        }
+        wseq.resize(n, 0);
+        wgroup.resize(n, 0);
+        wslot.resize(n, u32::MAX);
+        wpos.resize(n, 0.0);
+    }
+    let max_vis = meta.visible_groups.iter().copied().max().unwrap_or(0) as usize;
+    Ok(QsaStepHost {
+        gmax,
+        t2r: meta.token_to_req,
+        lpos: meta.logical_positions,
+        vis: meta.visible_groups,
+        wseq,
+        wgroup,
+        wslot,
+        wpos,
+        base: meta.seq_base,
+        qstart: meta.query_start,
+        bt: flat.iter().map(|&x| x as u32).collect(),
+        w_cap: Some(max_vis.saturating_mul(cfg.compress as usize)),
+    })
+}

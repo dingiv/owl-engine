@@ -27,6 +27,9 @@ use crate::module::{PlanTable, QuantPlan, Taken, WeightSource};
 pub struct Qwen4GgufSource {
     set: GgufSet,
     kv: Qwen4GgufKv,
+    /// **主 GGUF 首片路径**（2026-12-13 W15d）：MTP 头就在**本文件**里
+    /// （`blk.<n>.nextn.*`），`draft_dir()` 要用它把"检查点自带 MTP"告诉引擎。
+    path: std::path::PathBuf,
     /// 需行置换的键 → **整段物化一次**的字节（置换后）；其余键不走这里。
     permuted: Mutex<HashMap<String, std::sync::Arc<Vec<u8>>>>,
     /// 模型问过但 GGUF 里没有的键（构造期尾声**响亮拒**）。
@@ -42,10 +45,22 @@ impl Qwen4GgufSource {
         Ok(Self {
             set,
             kv,
+            path: first_shard.to_path_buf(),
             permuted: Mutex::new(HashMap::new()),
             unresolved: Mutex::new(Vec::new()),
             col_perm: std::sync::OnceLock::new(),
         })
+    }
+
+    /// **MTP 层数**（2026-12-13 W15d）：`blk.<n>.nextn.*` 就在**本文件**里
+    /// ⇒ `> 0` 时引擎可把主文件当草稿检查点（`spec.draft = "mtp"`）。
+    pub fn mtp_layers(&self) -> usize {
+        self.kv.mtp_layers
+    }
+
+    /// 主 GGUF 首片路径（配 [`Self::mtp_layers`] 一起交给引擎当 `mtp_dir`）。
+    pub fn main_path(&self) -> &std::path::Path {
+        &self.path
     }
 
     /// 取走"模型问过但 GGUF 没有"的键（构造期尾声消费）。
@@ -501,6 +516,13 @@ impl WeightSource for Qwen4GgufSource {
         // `indexer.{q,k}_norm` 同样被烘焙 +1（对拍：不减 1 时 cos 0.63–0.98）。
         // `ssm_norm`（linear_attn.norm）**不烘焙**（cos=1.000 原样）。
         let minus_one = key.contains(".hc_norm")
+            // **MTP 输入面两个 RMS**（2026-12-13 W20 定谳）：`nextn.hnorm` /
+            // `nextn.enorm` 同样被转换器烘焙 +1（逐张量对拍：got[0]=0.8882 vs
+            // HF −0.1118 ⇒ got = 1 + HF）。模型侧 `MtpFront` 走
+            // `rmsnorm(..., w_off=true)` = ×(1+w) ⇒ 不还原 = γ 变 **2+w**，
+            // 草稿输入整体偏 ⇒ AL 只剩 0.4（端到端只是"草稿不太准"，极难归因）。
+            || kf.phys.ends_with("nextn.hnorm.weight")
+            || kf.phys.ends_with("nextn.enorm.weight")
             || kf.phys.ends_with("attn_q_norm.weight")
             || kf.phys.ends_with("attn_k_norm.weight")
             || kf.phys.ends_with("indexer.q_norm.weight")
@@ -852,6 +874,86 @@ mod tests {
             ("lm_head.weight", 0.999),
         ];
         let mut bad = Vec::new();
+        // **MTP 头（blk.{trunk}.nextn.*）**：GGUF 名字与 HF 名字**不同族**
+        // （HF = `mtp.pre_fc_norm_hidden` / `mtp.fc_hidden` / `mtp.layers.0.*`），
+        // 所以单独走一张 (owl 键, HF 键, cos 下限) 表。这四件是草稿分布的
+        // 直接乘数：norm 少减一个 1 / eh_proj 半拆错 ⇒ 草稿整体偏，而端到端
+        // 只是"AL 低"，极难归因（2026-12-13 W20 就是这么悬着的）。
+        let mtp_cases: &[(&str, &str, f64)] = &[
+            ("mtp.nextn.hnorm", "mtp.pre_fc_norm_hidden.weight", 0.999),
+            ("mtp.nextn.enorm", "mtp.pre_fc_norm_embedding.weight", 0.999),
+            (
+                "mtp.hyper_connection_mixer.hc_norm",
+                "mtp.hyper_connection_mixer.hc_norm.weight",
+                0.999,
+            ),
+            (
+                "mtp.layers.0.attn_hyper_connection.hc_norm",
+                "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+                0.999,
+            ),
+            (
+                "mtp.layers.0.mlp_hyper_connection.hc_norm",
+                "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+                0.999,
+            ),
+            (
+                "mtp.layers.0.self_attn.q_norm",
+                "mtp.layers.0.self_attn.q_norm.weight",
+                0.999,
+            ),
+            (
+                "mtp.layers.0.self_attn.indexer.q_layernorm",
+                "mtp.layers.0.self_attn.indexer.q_layernorm.weight",
+                0.999,
+            ),
+            ("mtp.layers.0.mlp.gate", "mtp.layers.0.mlp.gate.weight", 0.999),
+            (
+                "mtp.layers.0.mlp.shared_expert_gate",
+                "mtp.layers.0.mlp.shared_expert_gate.weight",
+                0.999,
+            ),
+        ];
+        for (key, hf_key, min_cos) in mtp_cases {
+            let Some((want, _)) = fp8_read(&hf, hf_key) else {
+                eprintln!("[cos] {hf_key}: HF 侧缺失 ⇒ 跳过");
+                continue;
+            };
+            let got = match src.take(key) {
+                Ok(Some(v)) => v,
+                other => {
+                    eprintln!("[cos] {key}: 源取数 {other:?} ⇒ 跳过（键面另行门）");
+                    continue;
+                }
+            };
+            if got.len() != want.len() {
+                bad.push(format!(
+                    "{key}: 元素数 {} ≠ HF {}",
+                    got.len(),
+                    want.len()
+                ));
+                continue;
+            }
+            let dot: f64 = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| *a as f64 * *b as f64)
+                .sum();
+            let na: f64 = got.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = want.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let cos = if na > 0.0 && nb > 0.0 { dot / (na * nb) } else { 1.0 };
+            let mean = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
+            eprintln!(
+                "[cos-mtp] {key}: cos={cos:.6}（HF {hf_key}）got[0..4]={:?} mean={:.4} | want[0..4]={:?} mean={:.4}",
+                &got[..4.min(got.len())],
+                mean(&got),
+                &want[..4.min(want.len())],
+                mean(&want)
+            );
+            if cos < *min_cos {
+                bad.push(format!("{key}: cos {cos:.6} < {min_cos}"));
+            }
+        }
         for (key, min_cos) in cases {
             let Some((want, wshape)) = fp8_read(&hf, key) else {
                 eprintln!("[cos] {key}: HF 侧缺失 ⇒ 跳过");

@@ -1176,11 +1176,23 @@ fn routed_forward_paged_impl(
     };
     let single = waves == 1;
 
-    // **off 复用**（2026-12-10）：Router/Logits 档由 route 核顺手写 off[E+1]，
-    // 下面 all_resident 分支直接用它（省一发；与 offsets 核逐位同值）。
-    let mut off_fused: Option<TensorOps> = None;
+    // **route 顺手写的 off 不能用**（施工清单 §12.2）：`owl_moe_router_f32` 是
+    // grid=(T,1) 一 token 一 CTA，它写的 off 只是**本 CTA** 的直方图
+    // （T>1 时是"最后一个 CTA 的计数"）。decode（t==1）改由下面的
+    // `owl_moe_front_f32` 单 CTA 直接产出 off/disp；其余档走 `offsets` 一发。
+
+    // **MoE 前奏三合一**（2026-12-13 W16）：decode（t == 1）+ 全驻留 + 无 CPU
+    // share + Fused 档 ⇒ `route + offsets + dispatch` 一发（核内单 CTA）。
+    // 老路（t > 1 / 非全驻留 / Off 档）逐字不变。
+    // `norm_topk == 0` 的 f32 求和树不可复现（见核头注）⇒ 该档回落三发链。
+    let use_front = fused
+        && t == 1
+        && paged.all_resident()
+        && layer.cpu_share.is_none()
+        && spec.norm_topk_prob;
 
     // router（F32 权重 + F32 激活）→ 平面 [2, T·K]（权重 ‖ id）
+    let mut front: Option<(TensorOps, TensorOps, TensorOps, TensorOps)> = None;
     let (weights, ids) = match route {
         RouteInput::Router(router) => {
             let x32 = match x32 {
@@ -1196,19 +1208,33 @@ fn routed_forward_paged_impl(
             )
         }
         RouteInput::Logits { logits, stride } => {
-            let (routed, _off_unused) = crate::layers::moe::route_strided_off(
-                logits,
-                t,
-                spec.num_experts,
-                stride,
-                k,
-                spec.norm_topk_prob,
-            );
-            let _ = &off_fused; // 暂不使用（见施工单 §11：接线错过一次，已回滚）
-            (
-                routed.slice_view(0, vec![entries]),
-                routed.slice_view(entries, vec![entries]),
-            )
+            if use_front {
+                let (w, i, off, disp) = crate::layers::moe::front_route_dispatch(
+                    logits,
+                    stride,
+                    spec.num_experts,
+                    k,
+                    spec.norm_topk_prob,
+                );
+                if w.is_poisoned() {
+                    return bad(format!("SparseMoe(paged/front): {:?}", w.err));
+                }
+                front = Some((w.clone(), i.clone(), off, disp));
+                (w, i)
+            } else {
+                let (routed, _off_unused) = crate::layers::moe::route_strided_off(
+                    logits,
+                    t,
+                    spec.num_experts,
+                    stride,
+                    k,
+                    spec.norm_topk_prob,
+                );
+                (
+                    routed.slice_view(0, vec![entries]),
+                    routed.slice_view(entries, vec![entries]),
+                )
+            }
         }
         RouteInput::Prepared { weights, ids } => {
             if weights.shape() != [entries] || ids.shape() != [entries] {
@@ -1280,19 +1306,27 @@ fn routed_forward_paged_impl(
         // K = E：槽表即全量 bank ⇒ 不落户/不搬页（plan/copy 全省）。
         // dispatch/GEMM/combine 与 `routed_forward` 同一组节点 ⇒ FP8 档与
         // 全驻留 **逐位一致**（门在 gpu_tests::paged_all_resident_matches_full）。
-        // **off 复用**（2026-12-10）：route 与自己同一节点输出块的第三段
-        // （真输出 ⇒ 分配器跟踪得到，不会像 inout 参数那样被踩）；
-        // 仅在 ids **未被 cpu_share mask** 时可用。
-        let off = match (&off_fused, &cpu_finish) {
-            (Some(o), None) => o.clone(),
-            _ => offsets(&ids, spec.num_experts, entries),
+        // **前奏三合一档**（2026-12-13 W16）：off/disp 由 `owl_moe_front_f32`
+        // 同一发写出（单 CTA ⇒ 直方图全局；与三发链逐位同值）。
+        // 老路（Off 档 / t > 1 / 有 cpu_share）仍走 offsets + dispatch。
+        let (off, disp) = match (&front, &cpu_finish) {
+            (Some((_, _, o, d)), None) => (o.clone(), d.clone()),
+            _ => {
+                let off = offsets(&ids, spec.num_experts, entries);
+                let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
+                let disp = dispatch(&ids, &weights, &off, &inv, spec.num_experts, entries, k);
+                (off, disp)
+            }
         };
-        let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
-        let disp = dispatch(&ids, &weights, &off, &inv, spec.num_experts, entries, k);
         // **K=E 档也折 gather**（2026-12-09）：AWQ 的 A 行按 `disp` 的 token
         // 段取；FP8 档没有 gsrc 核，仍走 gather。
-        let src_row = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
-            .then(|| disp.slice_view(0, vec![entries]));
+        // **GGUF per-entry 档也折 gather**（2026-12-13 W16）：MMVQ 的 A 行 =
+        // `src_row[entry]` ⇒ 只量化 `t` 行（decode t=1 时 1 行），gather 那发
+        // 与 `[entries,H]` 打包缓冲统统省掉（逐位不变：同一行的 q8_1 相同）。
+        let gguf_disp = matches!(paged.quant, PagedQuant::Gguf(_)) && entries <= paged.slots;
+        let src_row = (matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+            || gguf_disp)
+        .then(|| disp.slice_view(0, vec![entries]));
         let xe = match &src_row {
             Some(_) => x16.clone(),
             None => gather(&x16, &disp, &off, entries, spec.hidden, spec.num_experts),
@@ -1915,15 +1949,23 @@ fn expert_waves(
                     )
                 };
             }
+            // **A 行由 `src_row` 给出时只量化 `t` 行**（2026-12-13 W16）：decode
+            // t=1 ⇒ 1 行（8 条 entry 共用同一个 token 行），prefill 不带
+            // src_row ⇒ 仍 `entries` 行。gate/up 共享同一份 q8_1。
+            let (a_src, a_rows) = match sr {
+                Some(_) => (xe, t),
+                None => (xe, entries),
+            };
             let gemm = |xq: &TensorOps,
                         w: &TensorOps,
                         ty: crate::formats::gguf::GgmlTy,
                         rows: usize,
                         cols: usize,
-                        sr: Option<&TensorOps>| {
+                        sr: Option<&TensorOps>,
+                        xq_rows: usize| {
                 if disp {
                     expert_gguf_gemm_disp(
-                        w, ty, off, sr, xq, entries, rows, cols, cols, paged.slots, 0, rows,
+                        w, ty, off, sr, xq, entries, xq_rows, rows, cols, cols, paged.slots, 0, rows,
                     )
                 } else {
                     expert_gguf_gemm(
@@ -1931,13 +1973,37 @@ fn expert_waves(
                     )
                 }
             };
-            let xq = gguf_quant_act_f16(xe, entries, spec.hidden);
-            let gate = gemm(&xq, &slot.gate, tys.gate, spec.intermediate, spec.hidden, sr);
-            let up = gemm(&xq, &slot.up, tys.up, spec.intermediate, spec.hidden, sr);
+            let xq = gguf_quant_act_f16(a_src, a_rows, spec.hidden);
+            let gate = gemm(
+                &xq,
+                &slot.gate,
+                tys.gate,
+                spec.intermediate,
+                spec.hidden,
+                sr,
+                a_rows,
+            );
+            let up = gemm(
+                &xq,
+                &slot.up,
+                tys.up,
+                spec.intermediate,
+                spec.hidden,
+                sr,
+                a_rows,
+            );
             let act = silu_mul(&gate, &up);
             // down 的 A 是中间结果（dispatch 序）⇒ 重新量化；不再套 src_row
             let xq2 = gguf_quant_act_f16(&act, entries, spec.intermediate);
-            gemm(&xq2, &slot.down, tys.down, spec.hidden, spec.intermediate, None)
+            gemm(
+                &xq2,
+                &slot.down,
+                tys.down,
+                spec.hidden,
+                spec.intermediate,
+                None,
+                entries,
+            )
         }
         PagedSlot::Fp8(slot) => {
             let decode = t == 1;

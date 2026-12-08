@@ -209,6 +209,9 @@ pub enum SemanticKernel {
     RouterSgLogitsF16,
     /// **MoE router**:softmax → stable top-k → renormalize(单输出 `[T,2K]`)
     MoeRouterF32,
+    /// **MoE 前奏三合一**（2026-12-13 W16）：route + offsets + dispatch 一发
+    /// （单输出 `[2K | E+1 | 3K]`；**只接 t == 1**，见核头注）
+    MoeFrontF32,
     /// MoE dispatch:每 expert 槽数 + 前缀和(`off[E+1]`)
     MoeOffsetsF32,
     /// MoE dispatch:expert 主序铺平(单输出 `[3n]`:token | weight | pos)
@@ -680,6 +683,7 @@ impl SemanticKernel {
             SemanticKernel::RouterSgLogitsF32 => "elems.router_sg_logits_f32",
             SemanticKernel::RouterSgLogitsF16 => "elems.router_sg_logits_f16",
             SemanticKernel::MoeRouterF32 => "elems.moe_router_f32",
+            SemanticKernel::MoeFrontF32 => "elems.moe_front_f32",
             SemanticKernel::MoeOffsetsF32 => "elems.moe_offsets_f32",
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
@@ -1846,6 +1850,13 @@ mod foreign_call_lock {
                 DType::F32,
                 &[8usize, 256, 8][..],
                 "owl_moe_router_f32",
+            ),
+            // **前奏三合一**（2026-12-13 W16）：aux = [e, k]；grid 恒 (1,1,1)
+            (
+                SemanticKernel::MoeFrontF32,
+                DType::F32,
+                &[256usize, 8][..],
+                "owl_moe_front_f32",
             ),
             (
                 SemanticKernel::MoeOffsetsF32,

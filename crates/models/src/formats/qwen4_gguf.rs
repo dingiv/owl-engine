@@ -1196,11 +1196,61 @@ impl Qwen4GgufKv {
             }
             _ => {}
         }
+        // ── **MTP 块**（2026-12-13 W19：GGUF 自带草稿；`blk.{bc-1}`）──────────
+        //
+        // 语义锚 = llama.cpp `qwen4exp.cpp::graph_mtp`（2026-12-13 读源码定谳）：
+        //   h_norm = groupedRMS(h[hc][H], nextn.hnorm)   （gamma 转换器已折成 1+w）
+        //   e_norm = RMS(emb(t), nextn.enorm) 再 repeat 到 hc 条
+        //   res_hc = eh_proj @ concat(e_norm, h_norm)     **逐 stream**（in = 2H）
+        //   → hc_mix(attn) → QSA → combine → hc_mix(ffn) → MoE → combine
+        //   → flat = res_hc（下一步的 h）+ head_mix(=hc_head_*) → 共享 output
+        //
+        // 键面（owl 侧）：
+        // - `mtp.nextn.{hnorm,enorm,eh_proj}` → `blk.{last}.nextn.*`
+        // - `mtp.hyper_connection_mixer.*`（head mix = `HyperConnection::Final`）
+        //   → `blk.{last}.nextn.hc_head_{norm,up,down}`
+        // - `mtp.layers.0.*` → `blk.{last}.*`（MTP 就是一层 Qwen4：QSA+MoE+HC）
+        if let Some(rest) = k.strip_prefix("mtp.nextn.") {
+            let last = self.trunk_layers();
+            return Some(GgufName::g(&format!("blk.{last}.nextn.{rest}"), last, None));
+        }
+        if let Some(rest) = k.strip_prefix("mtp.hyper_connection_mixer.") {
+            let last = self.trunk_layers();
+            let n = match rest {
+                "hc_norm" => "hc_head_norm",
+                "input_mix_weight_up" => "hc_head_up",
+                "input_mix_weight_down" => "hc_head_down",
+                _ => return None,
+            };
+            return Some(GgufName::g(&format!("blk.{last}.nextn.{n}"), last, None));
+        }
+        if let Some(rest) = k.strip_prefix("mtp.layers.0.") {
+            let last = self.trunk_layers();
+            // 逐层语法**单源**复用（attn/HC/MoE/专家/裸局部键全在此）
+            return self.gguf_name_of(&format!("layers.{last}.{rest}"));
+        }
         // 逐层
         let rest = k.strip_prefix("layers.")?;
         let (i_str, local) = rest.split_once('.')?;
         let i: usize = i_str.parse().ok()?;
         let map = |n: &str| Some(GgufName::g(&format!("blk.{i}.{n}"), i, None));
+        // **MTP 块**（`i == trunk_layers()`）的两个**模块级**键族：front 的
+        // `nextn.*` 与 head mix 的 `hyper_connection_mixer.*`（llama.cpp 把它们
+        // 挂在 MTP 块内，名字是 `blk.40.nextn.*`）。
+        if i == self.trunk_layers() {
+            if let Some(rest) = local.strip_prefix("nextn.") {
+                return map(&format!("nextn.{rest}"));
+            }
+            if let Some(rest) = local.strip_prefix("hyper_connection_mixer.") {
+                let n = match rest {
+                    "hc_norm" => "hc_head_norm",
+                    "input_mix_weight_up" => "hc_head_up",
+                    "input_mix_weight_down" => "hc_head_down",
+                    _ => return None,
+                };
+                return map(&format!("nextn.{n}"));
+            }
+        }
         // ① 带前缀的已知键（HF 全名/层内带子前缀）
         let prefixed = match local {
             "linear_attn.in_proj_qkv" => Some(map("attn_qkv_gate")),
@@ -1760,6 +1810,188 @@ mod tests {
         // 头数不符 ⇒ 响拒
         kv.ple_head_offsets.truncate(15);
         assert!(kv.validate().is_err());
+    }
+
+    /// **MTP 键面门**（2026-12-13 W19）：真文件下 `gguf_name_of`/`key_facts`
+    /// 必须把 owl 侧的全部 MTP 键解析到 `blk.40.*`，且几何/型与 llama.cpp
+    /// `graph_mtp` 的用法一致。
+    ///
+    /// 为什么先钉键面：MTP 草稿的装载面是"最后一次机会"（模型构造完源就释放），
+    /// 键错一个就是 boot 期"缺键"——AWQ 线就是在 `mtp.pre_fc_norm_hidden` 上现形的。
+    #[test]
+    fn gguf_mtp_key_face_resolves_on_real_file() {
+        let Ok(dir) = std::env::var("OWL_QWEN4_GGUF_DIR") else {
+            return; // 未设 = 跳过（仓里不放 32GB 资产）
+        };
+        let first = std::fs::read_dir(&dir)
+            .expect("读目录")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains("-00001-of-"))
+            .unwrap_or_else(|| panic!("目录里没有 -00001-of- 分片: {dir}"));
+        let set = GgufSet::open_any(&first).expect("打开分片组");
+        let kv = Qwen4GgufKv::read(&set).expect("读 KV");
+        assert_eq!(kv.mtp_layers, 1);
+        let last = kv.trunk_layers(); // = 40
+        // (owl 键, 期望物理名, rows, inner, 原生?)
+        // (owl 键, 期望物理名, rows, inner, 原生?) —— 1-D 张量按 KeyFacts 约定
+        // 记 (rows=1, inner=n)。
+        let cases: &[(&str, &str, usize, usize, bool)] = &[
+            // 输入面（原生 F32/F16/BF16 元素通道）
+            ("mtp.nextn.hnorm", "blk.40.nextn.hnorm.weight", 1, 8192, true),
+            ("mtp.nextn.enorm", "blk.40.nextn.enorm.weight", 1, 2048, true),
+            // eh_proj = [2H, H] 逐 stream 用（in = concat(e_norm, h_norm)）
+            ("mtp.nextn.eh_proj", "blk.40.nextn.eh_proj.weight", 2048, 4096, false),
+            // 输出面（head mix = HyperConnection::Final）
+            (
+                "mtp.hyper_connection_mixer.hc_norm",
+                "blk.40.nextn.hc_head_norm.weight",
+                1,
+                8192,
+                true,
+            ),
+            (
+                "mtp.hyper_connection_mixer.input_mix_weight_up",
+                "blk.40.nextn.hc_head_up.weight",
+                8192,
+                256,
+                false,
+            ),
+            (
+                "mtp.hyper_connection_mixer.input_mix_weight_down",
+                "blk.40.nextn.hc_head_down.weight",
+                256,
+                8192,
+                false,
+            ),
+            // MTP 层本体（与主干同语法：QSA + HC + MoE）
+            ("mtp.layers.0.self_attn.q_proj", "blk.40.attn_q.weight", 8192, 2048, false),
+            ("mtp.layers.0.self_attn.k_proj", "blk.40.attn_k.weight", 512, 2048, false),
+            ("mtp.layers.0.self_attn.v_proj", "blk.40.attn_v.weight", 512, 2048, false),
+            ("mtp.layers.0.self_attn.o_proj", "blk.40.attn_output.weight", 2048, 4096, false),
+            ("mtp.layers.0.self_attn.q_norm", "blk.40.attn_q_norm.weight", 1, 256, true),
+            ("mtp.layers.0.self_attn.k_norm", "blk.40.attn_k_norm.weight", 1, 256, true),
+            (
+                "mtp.layers.0.self_attn.indexer.q_proj",
+                "blk.40.indexer.q_proj.weight",
+                512,
+                2048,
+                true,
+            ),
+            (
+                "mtp.layers.0.self_attn.indexer.k_proj",
+                "blk.40.indexer.k_proj.weight",
+                128,
+                2048,
+                true,
+            ),
+            ("mtp.layers.0.mlp.gate", "blk.40.ffn_gate_inp.weight", 256, 2048, true),
+            (
+                "mtp.layers.0.mlp.shared_expert_gate",
+                "blk.40.ffn_gate_inp_shexp.weight",
+                1,
+                2048,
+                true,
+            ),
+            (
+                "mtp.layers.0.mlp.shared_expert.gate_proj",
+                "blk.40.ffn_gate_shexp.weight",
+                512,
+                2048,
+                false,
+            ),
+            (
+                "mtp.layers.0.mlp.shared_expert.up_proj",
+                "blk.40.ffn_up_shexp.weight",
+                512,
+                2048,
+                false,
+            ),
+            (
+                "mtp.layers.0.mlp.shared_expert.down_proj",
+                "blk.40.ffn_down_shexp.weight",
+                2048,
+                512,
+                false,
+            ),
+            (
+                "mtp.layers.0.attn_hyper_connection.hc_norm",
+                "blk.40.hc_attn_norm.weight",
+                1,
+                8192,
+                true,
+            ),
+            (
+                "mtp.layers.0.attn_hyper_connection.input_mix_weight_up",
+                "blk.40.hc_attn_up.weight",
+                8192,
+                256,
+                false,
+            ),
+            (
+                "mtp.layers.0.attn_hyper_connection.input_mix_weight_down",
+                "blk.40.hc_attn_down_inject.weight",
+                260,
+                8192,
+                false,
+            ),
+            (
+                "mtp.layers.0.mlp_hyper_connection.hc_norm",
+                "blk.40.hc_ffn_norm.weight",
+                1,
+                8192,
+                true,
+            ),
+            (
+                "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up",
+                "blk.40.hc_ffn_up.weight",
+                8192,
+                256,
+                false,
+            ),
+            (
+                "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down",
+                "blk.40.hc_ffn_down_inject.weight",
+                260,
+                8192,
+                false,
+            ),
+            // 路由专家（3D 块字节：rows = ff，inner = H）
+            (
+                "mtp.layers.0.mlp.experts.0.gate_proj",
+                "blk.40.ffn_gate_exps.weight",
+                512,
+                2048,
+                false,
+            ),
+        ];
+        for &(key, phys, rows, inner, native) in cases {
+            let g = kv
+                .gguf_name_of(key)
+                .unwrap_or_else(|| panic!("未映射的 MTP 键 {key}"));
+            assert_eq!(g.phys_name(), phys, "{key}: 物理名");
+            let kf = kv
+                .key_facts(&set, key)
+                .unwrap_or_else(|e| panic!("{key}: key_facts 失败: {e}"));
+            assert_eq!(kf.phys, phys, "{key}: KeyFacts.phys");
+            assert_eq!((kf.rows, kf.inner), (rows, inner), "{key}: 几何");
+            assert_eq!(kf.native, native, "{key}: 原生/块字节通道");
+            // 段键在 MTP 层必须**不**命中（只有 hc_*_down_inject 会命中）
+            if key.contains("down_inject") {
+                let sp = kv.seg_hit(key, last);
+                assert!(sp.is_some(), "{key}: down|inject 应走段键");
+            }
+        }
+        // 专家：e=7 的行窗起点 = 7·ff（3D 展平）
+        let kf = kv
+            .key_facts(&set, "mtp.layers.0.mlp.experts.7.down_proj")
+            .expect("专家 down key_facts");
+        assert_eq!(kf.rows, 2048, "down 的行数 = hidden");
+        assert_eq!(kf.start, 7 * 2048, "专家行窗起点 = e·ff");
+        eprintln!(
+            "[gguf-mtp] 键面 {} 项全部解析到 blk.{last}（含专家行窗）✓",
+            cases.len()
+        );
     }
 
     /// **真文件清单门**（M1b）：`OWL_QWEN4_GGUF_DIR=<UD-IQ4_XS 目录>` 时逐名对拍。

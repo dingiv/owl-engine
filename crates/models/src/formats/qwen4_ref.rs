@@ -208,6 +208,107 @@ pub fn hyper_combine(
     Ok(out)
 }
 
+// ============================================================================
+// **Qwen4 MTP 头**（2026-12-13 W19：GGUF 自带草稿 `blk.40.nextn.*`）
+//
+// 语义锚 = llama.cpp `src/models/qwen4exp.cpp::graph_mtp`（读源码定谳，
+// 注意与 AWQ 施工单的早期假设不同）：
+//
+// ```text
+//   h_norm = groupedRMS(h[hc][H], nextn.hnorm)      # 每条 stream 各自归一，gamma=(1+w)
+//   e_norm = RMS(emb(t), nextn.enorm)  → repeat 到 hc 条
+//   res_hc = eh_proj @ concat(e_norm[H], h_norm_c[H])   # **逐 stream**，in = 2H
+//   → hc_mix(attn) → QSA → combine → hc_mix(ffn) → MoE → combine
+//   → flat(= res_hc，下一步的 h) + head_mix(hc_head_*) → 共享 output
+// ```
+//
+// ⇒ GGUF 的 `nextn.eh_proj` 是**一个** `[H, 2H]` 张量（不是 AWQ 的
+// `fc_embedding`/`fc_hidden` 两份）；参考实现只做"逐 stream 拼 + 一次 GEMM"，
+// 与 llama.cpp 的图同构。
+// ============================================================================
+
+/// MTP 输入面权重（GGUF 口径）。
+#[derive(Debug, Clone)]
+pub struct MtpFrontWeights {
+    /// `[hc*hidden]`：每条 stream 的组权重（组宽 = hidden），gamma = 1+w
+    pub norm_hidden: Vec<f32>,
+    /// `[hidden]`：embedding 侧 gamma（1+w）
+    pub norm_embedding: Vec<f32>,
+    /// `[hidden, 2*hidden]`（out, in）：in = concat(e_norm, h_norm_c)
+    pub eh_proj: Vec<f32>,
+}
+
+/// MTP 输入面：`(h [hc*hidden], e [hidden]) → streams [hc*hidden]`。
+pub fn mtp_front(
+    h: &[f32],
+    e: &[f32],
+    hc: usize,
+    hidden: usize,
+    eps: f32,
+    w: &MtpFrontWeights,
+) -> Result<Vec<f32>, ModelError> {
+    let width = hc * hidden;
+    if hc == 0 || hidden == 0 || h.len() != width || e.len() != hidden {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 MTP front: h={} e={}，期望 {width}/{hidden}",
+            h.len(),
+            e.len()
+        )));
+    }
+    if w.norm_hidden.len() != width
+        || w.norm_embedding.len() != hidden
+        || w.eh_proj.len() != hidden * 2 * hidden
+    {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 MTP front: 权重形状不符（norm_hidden {} / norm_embedding {} / eh_proj {}）",
+            w.norm_hidden.len(),
+            w.norm_embedding.len(),
+            w.eh_proj.len()
+        )));
+    }
+    // 组 RMSNorm（1+w）：h 逐 stream、e 一条
+    let hn = rms_norm_grouped(h, &w.norm_hidden, 1, width, hidden, eps)?;
+    let en = rms_norm_grouped(e, &w.norm_embedding, 1, hidden, hidden, eps)?;
+    let mut cat = vec![0.0f32; 2 * hidden];
+    let mut out = vec![0.0f32; width];
+    for c in 0..hc {
+        cat[..hidden].copy_from_slice(&en);
+        cat[hidden..].copy_from_slice(&hn[c * hidden..(c + 1) * hidden]);
+        let y = linear(&cat, &w.eh_proj, 1, 2 * hidden, hidden)?;
+        out[c * hidden..(c + 1) * hidden].copy_from_slice(&y);
+    }
+    Ok(out)
+}
+
+/// **MTP 单步**（attn/ffn 本体由调用方给：服务侧 = draft QSA / MoE）。
+///
+/// 顺序与 `graph_mtp` 逐句对应：
+/// `attn_mix → attn → combine → ffn_mix → ffn → combine → head_mix`。
+/// 返回 `(flat, y)`：`flat` = 下一步链步的 `h`，`y` = 喂共享 lm_head 的 hidden。
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_layer(
+    streams: &[f32],
+    hc: usize,
+    hidden: usize,
+    lowrank: usize,
+    eps: f32,
+    attn_hc: &HyperWeights,
+    mlp_hc: &HyperWeights,
+    head_hc: &HyperWeights,
+    attn: impl Fn(&[f32]) -> Result<Vec<f32>, ModelError>,
+    ffn: impl Fn(&[f32]) -> Result<Vec<f32>, ModelError>,
+) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+    let am = hyper_mix(streams, hc, hidden, lowrank, eps, attn_hc)?;
+    let attn_out = attn(&am.mixed)?;
+    let s1 = hyper_combine(streams, &attn_out, &am.injection, hc, hidden)?;
+    let fm = hyper_mix(&s1, hc, hidden, lowrank, eps, mlp_hc)?;
+    let ffn_out = ffn(&fm.mixed)?;
+    let s2 = hyper_combine(&s1, &ffn_out, &fm.injection, hc, hidden)?;
+    // 全局 head mixer：**无** block_inject（`hyper_mix` 按 None 给 injection=1）
+    let hm = hyper_mix(&s2, hc, hidden, lowrank, eps, head_hc)?;
+    Ok((s2, hm.mixed))
+}
+
 #[derive(Debug, Clone)]
 pub struct MoeExpert {
     /// `[inter, hidden]`
@@ -383,6 +484,146 @@ mod tests {
                 up: vec![0.0; 8],
                 block_inject: None,
             }
+        )
+        .is_err());
+    }
+
+    // ── MTP 头（GGUF 口径：单个 eh_proj + 逐 stream 拼接）───────────────────
+
+    fn hc_w(hc: usize, hidden: usize, lowrank: usize, inject: bool, seed: f32) -> HyperWeights {
+        let width = hc * hidden;
+        let mut k = seed;
+        let mut gen = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    k += 0.37;
+                    ((k + i as f32 * 0.013).sin()) * 0.05
+                })
+                .collect()
+        };
+        HyperWeights {
+            hc_norm: gen(width),
+            down: gen(lowrank * width),
+            up: gen(width * lowrank),
+            block_inject: inject.then(|| gen(hc * width)),
+        }
+    }
+
+    /// **eh_proj 是"逐 stream 拼一次 GEMM"**（与 llama.cpp `graph_mtp` 同构）：
+    /// `streams[c] = eh_proj @ cat(e_norm, h_norm_c)`。
+    ///
+    /// 判据：与"手工按列半拆成两个 GEMM 再相加"逐位相等（f32 同一累加序）。
+    #[test]
+    fn mtp_front_concats_enorm_hnorm_per_stream() {
+        let (hc, hidden) = (4usize, 3usize);
+        let width = hc * hidden;
+        let mut k = 0.11f32;
+        let mut gen = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    k += 0.23;
+                    ((k * 0.7 + i as f32 * 0.05).cos()) * 0.4
+                })
+                .collect()
+        };
+        let w = MtpFrontWeights {
+            norm_hidden: gen(width),
+            norm_embedding: {
+                // embedding 侧 gamma = 1+w ⇒ 用"以 0 为中心"的量验证 1+w 生效
+                let v: Vec<f32> = (0..hidden).map(|i| -0.3 + 0.05 * i as f32).collect();
+                v
+            },
+            eh_proj: gen(hidden * 2 * hidden),
+        };
+        let h: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.31).sin()) * 0.5).collect();
+        let e: Vec<f32> = (0..hidden).map(|i| 0.2 + 0.1 * i as f32).collect();
+        let got = mtp_front(&h, &e, hc, hidden, 1e-6, &w).expect("front");
+
+        // 手工参考：同一份 norm + 列半拆 + 相加
+        let hn = rms_norm_grouped(&h, &w.norm_hidden, 1, width, hidden, 1e-6).unwrap();
+        let en = rms_norm_grouped(&e, &w.norm_embedding, 1, hidden, hidden, 1e-6).unwrap();
+        for c in 0..hc {
+            let mut want = vec![0.0f32; hidden];
+            for o in 0..hidden {
+                let mut acc = 0.0f32;
+                for i in 0..hidden {
+                    acc = en[i].mul_add(w.eh_proj[o * 2 * hidden + i], acc);
+                }
+                for i in 0..hidden {
+                    acc = hn[c * hidden + i].mul_add(w.eh_proj[o * 2 * hidden + hidden + i], acc);
+                }
+                want[o] = acc;
+            }
+            for o in 0..hidden {
+                assert_eq!(
+                    got[c * hidden + o].to_bits(),
+                    want[o].to_bits(),
+                    "stream {c} 维 {o}: 拼接 GEMM 与列半拆不等"
+                );
+            }
+        }
+        // gamma = 1+w：把 norm_embedding 设为 -1 ⇒ (1+w)=0 ⇒ e_norm 全零
+        let mut w2 = w.clone();
+        w2.norm_embedding = vec![-1.0; hidden];
+        let got2 = mtp_front(&h, &e, hc, hidden, 1e-6, &w2).expect("front2");
+        let hn2 = rms_norm_grouped(&h, &w2.norm_hidden, 1, width, hidden, 1e-6).unwrap();
+        for c in 0..hc {
+            for o in 0..hidden {
+                let mut acc = 0.0f32;
+                for i in 0..hidden {
+                    acc = hn2[c * hidden + i].mul_add(w.eh_proj[o * 2 * hidden + hidden + i], acc);
+                }
+                assert_eq!(got2[c * hidden + o].to_bits(), acc.to_bits(), "1+w 未生效");
+            }
+        }
+        // 形状拒启
+        assert!(mtp_front(&h[..3], &e, hc, hidden, 1e-6, &w).is_err());
+        assert!(mtp_front(&h, &e[..1], hc, hidden, 1e-6, &w).is_err());
+    }
+
+    /// **零 block 恒等 + head_mix 是"门控均值"**：`mtp_layer` 在 attn/ffn 都返回
+    /// 全零、`block_inject` 缺省时，`flat` 必须 == 输入 streams（逐位），
+    /// 且 `y` == `hyper_mix(streams).mixed`（无 inject 的命令）。
+    #[test]
+    fn mtp_layer_zero_blocks_are_identity_and_head_mix() {
+        let (hc, hidden, lowrank) = (2usize, 4usize, 3usize);
+        let width = hc * hidden;
+        let streams: Vec<f32> = (0..width).map(|i| 0.1 * i as f32 - 0.4).collect();
+        let attn_hc = hc_w(hc, hidden, lowrank, true, 0.13);
+        let mlp_hc = hc_w(hc, hidden, lowrank, true, 0.51);
+        let head_hc = hc_w(hc, hidden, lowrank, false, 0.77);
+        // 入参 = `mixed`（单行 [1, hidden]）⇒ 返回同宽全零即"零 block"
+        let zero = |x: &[f32]| Ok(vec![0.0f32; x.len()]);
+        let (flat, y) = mtp_layer(
+            &streams,
+            hc,
+            hidden,
+            lowrank,
+            1e-6,
+            &attn_hc,
+            &mlp_hc,
+            &head_hc,
+            zero,
+            zero,
+        )
+        .expect("mtp_layer");
+        assert_eq!(flat, streams, "零 block ⇒ flat == 输入（逐位）");
+        let want = hyper_mix(&streams, hc, hidden, lowrank, 1e-6, &head_hc).unwrap();
+        assert_eq!(y, want.mixed, "head_mix 必须等于 hyper_mix(Final)");
+        assert!(want.injection.iter().all(|v| *v == 1.0), "全局 mixer 无 inject");
+        // 形状拒启（attn 返回错行数）
+        let bad = |x: &[f32]| Ok(vec![0.0f32; x.len() + 1]);
+        assert!(mtp_layer(
+            &streams,
+            hc,
+            hidden,
+            lowrank,
+            1e-6,
+            &attn_hc,
+            &mlp_hc,
+            &head_hc,
+            bad,
+            zero,
         )
         .is_err());
     }

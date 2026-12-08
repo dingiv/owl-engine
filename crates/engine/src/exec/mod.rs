@@ -360,6 +360,8 @@ pub mod mtp_ring;
 pub mod mtp_window;
 pub mod prefill_chunk;
 pub mod proposal_q;
+/// **Qwen4 内建 MTP**（`blk.N.nextn.*`）的草稿步（W20/W5）
+pub mod qwen4_mtp;
 pub mod spec;
 
 /// 本轮块指纹（仅执行域内部使用）。

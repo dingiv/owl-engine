@@ -1662,6 +1662,35 @@ impl KernelSpec for HcDownGemvW4a16F16Scale {
 pub static HC_DOWN_GEMV_W4A16_F16SCALE: KernelMeta =
     meta_of::<HcDownGemvW4a16F16Scale>();
 
+/// `owl_moe_front_f32` —— **MoE 前奏三合一**（2026-12-13 W16）：
+/// route + offsets + dispatch 一发（**只接 t == 1**）。
+///
+/// 单输出 `[2K | E+1 | 3K]` f32：权重 ‖ 下标 ‖ off ‖ disp。
+/// 只接 decode 的物理原因见 `.cu` 头注（route 核是 grid=(T,1)，一 token 一
+/// CTA ⇒ 顺手写的直方图在多 token 下不是全局的；本核单 CTA 串行做完整前奏）。
+/// 约束：`E <= 1024`、`1 <= K <= 32`、block = 256、t = 1。
+pub struct MoeFrontF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeFrontF32 {
+    const ENTRY: &'static str = "owl_moe_front_f32";
+    const SRC: &'static str = "cu/elems/moe_front.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("logits", Dtype::F32, 2),
+        // 单缓冲四段：weights [K] ‖ ids [K] ‖ off [E+1] ‖ disp [3K]
+        Param::t_out("out", Dtype::F32, 1),
+        Param::i32("e"),
+        Param::i32("lstride"),
+        Param::i32("k"),
+        Param::i32("norm_topk"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_FRONT_F32: KernelMeta = meta_of::<MoeFrontF32>();
+
 /// `owl_moe_router_f32` —— **MoE router**：softmax → stable top-k → renormalize。
 ///
 /// 输入 = 已算好的 logits `[T,E]` f32（gate GEMM 由 `owl_matmul_nt_f32` 等
@@ -2943,6 +2972,33 @@ impl KernelSpec for RopeHalfPartialF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_rope_half_partial_f16_split` —— decode 小 t 的 head 切分档（同 ABI，
+/// 几何 `grid=(tokens, hs, 1)`，核按 `gridDim.y` 自行分段；2026-12-13 W15）
+pub struct RopeHalfPartialF16Split;
+
+#[kernel_tags("dom.elem", "role.rope")]
+impl KernelSpec for RopeHalfPartialF16Split {
+    const ENTRY: &'static str = "owl_rope_half_partial_f16_split";
+    const SRC: &'static str = "cu/elems/rope_f32.cu";
+    const PARAMS: &'static [Param] = RopeHalfPartialF16::PARAMS;
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// `owl_rope_half_partial_f32_split` —— 同上（f32 档）
+pub struct RopeHalfPartialF32Split;
+
+#[kernel_tags("dom.elem", "role.rope")]
+impl KernelSpec for RopeHalfPartialF32Split {
+    const ENTRY: &'static str = "owl_rope_half_partial_f32_split";
+    const SRC: &'static str = "cu/elems/rope_f32.cu";
+    const PARAMS: &'static [Param] = RopeHalfPartialF32::PARAMS;
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 /// `owl_rope_half_partial_f32` —— rope_f32.cu(R1 补表)
 pub struct RopeHalfPartialF32;
 
@@ -3066,6 +3122,8 @@ pub static OWL_EMBED_F32: KernelMeta = meta_of::<EmbedF32>();
 pub static OWL_NARROW_STRIDED_F32: KernelMeta = meta_of::<NarrowStridedF32>();
 pub static OWL_ROPE_HALF_PARTIAL_F16: KernelMeta = meta_of::<RopeHalfPartialF16>();
 pub static OWL_ROPE_HALF_PARTIAL_F32: KernelMeta = meta_of::<RopeHalfPartialF32>();
+pub static OWL_ROPE_HALF_PARTIAL_F16_SPLIT: KernelMeta = meta_of::<RopeHalfPartialF16Split>();
+pub static OWL_ROPE_HALF_PARTIAL_F32_SPLIT: KernelMeta = meta_of::<RopeHalfPartialF32Split>();
 pub static OWL_DEROPE_HALF_PARTIAL_F16: KernelMeta = meta_of::<DeropeHalfPartialF16>();
 pub static OWL_DEROPE_HALF_PARTIAL_F32: KernelMeta = meta_of::<DeropeHalfPartialF32>();
 pub static PROBE_TS_F16: KernelMeta = meta_of::<ProbeTsF16>();

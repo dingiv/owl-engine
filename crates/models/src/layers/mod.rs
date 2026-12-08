@@ -40,6 +40,7 @@ pub mod mrope;
 pub mod mtp;
 pub mod ple;
 pub mod qwen4;
+pub mod qwen4_mtp;
 pub mod qwen4_ple;
 pub mod qwen4_qsa;
 pub mod rmsnorm;

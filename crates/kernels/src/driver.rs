@@ -536,6 +536,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.cast_f32_u32" => elems::cast_f32_u32(ax(0)),
         "elems.arange_u32" => elems::arange_u32(ax(0)),
         "elems.moe_router_f32" => elems::moe_router_f32(ax(0), ax(1), ax(2)),
+        // aux = [e, k]；**只接 t == 1**（decode 前奏三合一，2026-12-13 W16）
+        "elems.moe_front_f32" => elems::moe_front_f32(ax(0), ax(1)),
         // aux = [m, k, e]；只接 m ≤ 8（decode/verify）
         "elems.router_sg_logits_f32" => elems::router_sg_logits_f32(ax(0), ax(1), ax(2)),
         "elems.router_sg_logits_f16" => elems::router_sg_logits_f16(ax(0), ax(1), ax(2)),
@@ -976,8 +978,9 @@ pub mod gguf {
         match ty {
             GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmIq4Xs>(shape),
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmQ4K>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmQ5K>(shape),
             other => panic!(
-                "owl_gguf_expert_gemm: {} 未移植（已移植 = IQ4_XS/Q4_K；加型 = wrapper + spec + 本行）",
+                "owl_gguf_expert_gemm: {} 未移植（已移植 = IQ4_XS/Q4_K/Q5_K；加型 = wrapper + spec + 本行）",
                 other.name()
             ),
         }
@@ -997,8 +1000,9 @@ pub mod gguf {
                 KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryIq4Xs>(shape)
             }
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ4K>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ5K>(shape),
             other => panic!(
-                "owl_gguf_expert_gemm_entry: {} 未移植（已移植 = IQ4_XS/Q4_K）",
+                "owl_gguf_expert_gemm_entry: {} 未移植（已移植 = IQ4_XS/Q4_K/Q5_K）",
                 other.name()
             ),
         }
@@ -1023,8 +1027,9 @@ pub mod gguf {
                 KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispIq4Xs>(shape)
             }
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispQ4K>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispQ5K>(shape),
             other => panic!(
-                "owl_gguf_expert_gemm_disp: {} 未移植（已移植 = IQ4_XS/Q4_K）",
+                "owl_gguf_expert_gemm_disp: {} 未移植（已移植 = IQ4_XS/Q4_K/Q5_K）",
                 other.name()
             ),
         }
@@ -5011,6 +5016,23 @@ pub mod elems {
         })
     }
 
+    /// `owl_moe_front_f32`：**MoE 前奏三合一**（route + offsets + dispatch，
+    /// 2026-12-13 W16）。grid = (1,1,1) —— 单 CTA 串行做完整个前奏，直方图
+    /// 天然是全局的（t == 1 才有意义，见 `.cu` 头注）。
+    pub fn moe_front_f32(experts: usize, top_k: usize) -> KernelPick {
+        assert!(
+            moe_router_eligible(experts, top_k),
+            "MoE front 要求 E ∈ [1, {MOE_ROUTER_MAX_E}]、K ∈ [1, {MOE_ROUTER_MAX_K}]（得 E={experts}, K={top_k}）"
+        );
+        // 单 CTA、8 warp（per-warp 窗口 ⇒ 热路径无 `__syncthreads`；
+        // 单 warp 版实测更慢：延迟无处隐藏）。
+        KernelPick::of::<crate::ops::elems::MoeFrontF32>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// `owl_moe_router_sg_f16`：几何与 f32 版相同（只换激活 dtype）。
     pub fn router_sg_logits_f16(m: usize, k: usize, e: usize) -> KernelPick {
         assert!(
@@ -5193,6 +5215,24 @@ pub mod elems {
 
     /// half 部分旋转(rope;一 token 一 block,block 128)
     pub fn rope(dt: DType, tokens: usize) -> KernelPick {
+        // **decode 小 t 的 head 切分档**（2026-12-13 W15）：基线核 `grid=(tokens,1)`
+        // ⇒ decode（t≤8）只有 8 个 CTA、6.5 µs 里几乎全是延迟。`tokens ≤ 8` 时
+        // 换 `..._split` 档并把 head 铺到 `gridDim.y`（核侧自分段、同 ABI、逐位同值）。
+        if tokens <= 8 {
+            let name = match dt {
+                DType::F16 => "owl_rope_half_partial_f16_split",
+                DType::F32 => "owl_rope_half_partial_f32_split",
+                _ => dt_name("rope", dt),
+            };
+            return KernelPick {
+                name,
+                shape: Shape {
+                    grid: (tokens as u32, 8, 1),
+                    block: (128, 1, 1),
+                    smem: 0,
+                },
+            };
+        }
         KernelPick {
             name: dt_name("rope", dt),
             shape: Shape {

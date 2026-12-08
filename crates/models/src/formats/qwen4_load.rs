@@ -529,8 +529,21 @@ pub async fn load_qwen4_gguf_dir<D: DeviceClient>(
     enable_ple: bool,
     paged: Option<PagedSpec>,
 ) -> Result<(Qwen4Model, LoadManifest, Qwen4GgufSource), ModelError> {
+    load_qwen4_gguf_dir_ex(first_shard, face, ctx, enable_ple, paged, false).await
+}
+
+/// 同上 + **建 MTP 头**（`build_mtp = true` ⇒ boot 期多装 ≈546 MiB 草稿权重）。
+pub async fn load_qwen4_gguf_dir_ex<D: DeviceClient>(
+    first_shard: &Path,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: Option<PagedSpec>,
+    build_mtp: bool,
+) -> Result<(Qwen4Model, LoadManifest, Qwen4GgufSource), ModelError> {
     let src = Qwen4GgufSource::open(first_shard)?;
-    let out = load_qwen4_gguf_from(&src, face, ctx, enable_ple, paged).await?;
+    let out =
+        load_qwen4_gguf_from_ex(&src, face, ctx, enable_ple, paged, build_mtp).await?;
     Ok((out.0, out.1, src))
 }
 
@@ -541,6 +554,18 @@ pub async fn load_qwen4_gguf_from<D: DeviceClient>(
     ctx: &LoaderCtx,
     enable_ple: bool,
     paged: Option<PagedSpec>,
+) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+    load_qwen4_gguf_from_ex(src, face, ctx, enable_ple, paged, false).await
+}
+
+/// 同上 + **建 MTP 头**（2026-12-13 W19；`build_mtp` 必须在 `eval_load` 之前）。
+pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
+    src: &Qwen4GgufSource,
+    face: &mut D,
+    ctx: &LoaderCtx,
+    enable_ple: bool,
+    paged: Option<PagedSpec>,
+    build_mtp: bool,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
     use crate::module::{LlamaFamily, PlanSource, SourceFacts};
 
@@ -558,9 +583,39 @@ pub async fn load_qwen4_gguf_from<D: DeviceClient>(
         ..SourceFacts::GGUF
     };
     let plan = PlanSource::keyed(src, &keys, facts);
-    let model = Qwen4Model::new_full_src(&cfg, plan, enable_ple, paged)?;
+    let mut model = Qwen4Model::new_full_src(&cfg, plan, enable_ple, paged.clone())?;
+    if build_mtp {
+        // **MTP 必须在此之前构造**：`eval_load` 之后源就释放了，没有第二次机会。
+        //
+        // ⚠️ **MTP 的专家块型与主干不同**（施工单 §34.2 实测：主干
+        // gate/up = IQ4_XS、down = Q4_K，而 MTP 的 `blk.40.ffn_*_exps` 三件
+        // 都是 **Q5_K**）⇒ 它的 `PagedSpec.quant` 必须**从 MTP 块自己的
+        // 张量事实**派生，不能沿用主干的（否则核按 Q4_K 的 288 B/行去读
+        // Q5_K 的 352 B/行 bank —— 装载期形状门当场拒）。
+        let mtp_paged = qwen4_gguf_mtp_paged_spec(src)?;
+        model.build_mtp(&cfg, plan, Some(&mtp_paged))?;
+    }
     let manifest = eval_load(&model, face, src, ctx).await?;
     Ok((model, manifest))
+}
+
+/// **MTP 块的专家规格**（W20/W4）：类型取 **MTP 块自己**的张量事实。
+///
+/// Qwen4 GGUF 实测：主干 gate/up = IQ4_XS、down = Q4_K，而 `blk.{trunk}` 的
+/// 三件**都是 Q5_K** ⇒ 两者不能共用一个 `PagedSpec`（核的行宽由它定）。
+pub fn qwen4_gguf_mtp_paged_spec(
+    src: &Qwen4GgufSource,
+) -> Result<PagedSpec, ModelError> {
+    use crate::layers::moe::paged::{GgufExpertTys, PagedQuant};
+    let kv = src.kv();
+    let trunk = kv.trunk_layers();
+    let tys = GgufExpertTys {
+        gate: kv.expert_facts(src.set(), trunk, "gate")?.ty,
+        up: kv.expert_facts(src.set(), trunk, "up")?.ty,
+        down: kv.expert_facts(src.set(), trunk, "down")?.ty,
+    };
+    PagedSpec::new_with_quant(kv.expert_count, kv.expert_count, PagedQuant::Gguf(tys))
+        .map_err(ModelError::Msg)
 }
 
 /// **GGUF 档的 Paged Experts 规格**（2026-12-13）：类型取**文件事实**
@@ -1494,16 +1549,18 @@ mod gguf_gpu {
         };
         let src = Qwen4GgufSource::open(&first).expect("open source");
         let (set, kv) = (src.set(), src.kv());
-        // 层 0：gate = IQ4_XS（Qwen4 routed 实测型）、down = Q4_K
-        for proj in ["gate", "down"] {
-            let ef = kv.expert_facts(set, 0, proj).expect("专家事实");
+        // 层 0：gate = IQ4_XS（Qwen4 routed 实测型）、down = Q4_K；
+        // **MTP 块（blk.{trunk}）三件都是 Q5_K**（2026-12-13 W20 补的实例，同门）。
+        let trunk = kv.trunk_layers();
+        for (layer, proj) in [(0usize, "gate"), (0, "down"), (trunk, "gate"), (trunk, "down")] {
+            let ef = kv.expert_facts(set, layer, proj).expect("专家事实");
             let picks = [0usize, 5, 7, 3];
             let (rows, k) = (ef.ff, ef.inner);
             // 槽 bank = 四个专家的连续整块拼接（= 3D 张量的行切片）
             let mut bank = Vec::with_capacity(picks.len() * ef.expert_bytes);
             let mut want_blocks: Vec<&[u8]> = Vec::new();
             for e in picks {
-                let (b, _) = kv.expert_slice(set, 0, proj, e).expect("切片");
+                let (b, _) = kv.expert_slice(set, layer, proj, e).expect("切片");
                 bank.extend_from_slice(b);
                 want_blocks.push(b);
             }
@@ -1604,7 +1661,7 @@ mod gguf_gpu {
                 );
                 let want_g = crate::testkit::harvest_f16(&mut gpu, &y_g).await;
                 let y_d = expert_gguf_gemm_disp(
-                    &bank_t, ef.ty, &off_disp, None, &xq, n, rows, k, k, 4, 0, rows,
+                    &bank_t, ef.ty, &off_disp, None, &xq, n, n, rows, k, k, 4, 0, rows,
                 );
                 let got_d = crate::testkit::harvest_f16(&mut gpu, &y_d).await;
                 let md = got_d
@@ -1703,7 +1760,72 @@ mod gguf_gpu {
         }
     }
 
+    /// **GGUF MTP 落卡门**（2026-12-13 W19）：同一份源、同一条 paged 面，
+    /// `build_mtp = true` 必须把 MTP 的稠密件（front + 一层 QSA + 两处 HC +
+    /// shared expert）**全部落卡**，且字节账增量落在 **30–60 MB**（这些件在 GGUF 里
+    /// 是 **Q5_K 块字节**不是 F16：attn_q 11.5 + attn_output 5.8 + eh_proj 5.8 +
+    /// hc_up×4 5.8 + hc_down_inject×2 5.8 + indexer 2.5 + 其余 ≈ 37 MB）。
+    /// 256 个路由专家**不在**这张表（与主干同走 paged bank）。
     #[owl_test(gpu)]
+    async fn gpu_load_qwen4_gguf_with_mtp_lands_every_want() {
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let mut gpu = crate::testkit::gpu_client().await;
+        let ctx = LoaderCtx {
+            dtype: Dtype::F16,
+            shard: 1,
+            slice_id: 0,
+            ..Default::default()
+        };
+        let paged = PagedSpec::new(256, 256).expect("PagedSpec");
+        let t0 = std::time::Instant::now();
+        let (model, manifest, _src) =
+            load_qwen4_gguf_dir_ex(&first, &mut gpu, &ctx, false, Some(paged), true)
+                .await
+                .unwrap_or_else(|e| panic!("GGUF+MTP 装载失败: {e}"));
+        assert!(model.mtp.is_some(), "build_mtp 之后 model.mtp 必须在场");
+        let mbytes = |keys: &dyn Fn(&str) -> bool| -> u64 {
+            manifest
+                .entries()
+                .iter()
+                .filter(|e| keys(&e.key))
+                .map(|e| {
+                    let numel: u64 = e.shape.iter().map(|&d| d as u64).product();
+                    numel * e.dtype.size_bytes() as u64
+                })
+                .sum()
+        };
+        let mtp_b = mbytes(&|k| k.contains("nextn.") || k.contains("layers.40."));
+        let all_b = mbytes(&|_| true);
+        eprintln!(
+            "[gguf-mtp-load] 落卡 {:.2} GB（其中 MTP {:.1} MB）· {} 条 · {:.1}s",
+            all_b as f64 / 1e9,
+            mtp_b as f64 / 1e6,
+            manifest.entries().len(),
+            t0.elapsed().as_secs_f32()
+        );
+        assert!(
+            mtp_b > 30_000_000 && mtp_b < 60_000_000,
+            "MTP 落卡字节 {mtp_b} 不在量级（Q5_K 块字节 ≈37 MB，路由专家走 bank）"
+        );
+        // MTP 的三组键都要真落地
+        for needle in [
+            "mtp.nextn.eh_proj",
+            "mtp.nextn.hnorm",
+            "layers.40.self_attn.q_proj",
+            "layers.40.mlp.shared_expert.gate_proj",
+            "layers.40.attn_hyper_connection.hc_norm",
+        ] {
+            assert!(
+                manifest.entries().iter().any(|e| e.key.contains(needle)),
+                "MTP 键 {needle} 未落卡"
+            );
+        }
+        gpu.close().await.expect("gpu close");
+    }
+
     async fn gpu_load_qwen4_gguf_lands_every_want() {
         let Some(first) = first_shard() else {
             owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");

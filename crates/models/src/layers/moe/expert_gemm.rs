@@ -294,6 +294,7 @@ pub fn expert_gguf_gemm_entry(
 ///
 /// 输出语义与 grouped 档**逐位相同**：行 = dispatch 序 entry，列 = out 段。
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn expert_gguf_gemm_disp(
     bank: &TensorOps,
     ty: crate::formats::gguf::GgmlTy,
@@ -301,6 +302,9 @@ pub fn expert_gguf_gemm_disp(
     src_row: Option<&TensorOps>,
     xq: &TensorOps,
     entries: usize,
+    // q8_1 激活的**行数**：`src_row` 在场时 A 行 = `src_row[entry]` ⇒ 只需
+    // `t` 行（decode t=1 就 1 行；2026-12-13 W16）；不在场时必须 = entries。
+    xq_rows: usize,
     rows: usize,
     k: usize,
     k_padded: usize,
@@ -335,11 +339,21 @@ pub fn expert_gguf_gemm_disp(
         ));
     }
     let xs = xq.shape();
-    let want_xq = [entries, k_padded / 32 * 36];
+    let want_xq = [xq_rows, k_padded / 32 * 36];
     if xs != want_xq || xq.dtype != Dtype::U8 {
         return bad(format!(
-            "expert_gguf_gemm_disp: xq {xs:?}/{:?} ≠ {want_xq:?} U8（q8_1）",
+            "expert_gguf_gemm_disp: xq {xs:?}/{:?} ≠ {want_xq:?} U8（q8_1；src_row 在场时可只给 t 行）",
             xq.dtype
+        ));
+    }
+    if src_row.is_none() && xq_rows != entries {
+        return bad(format!(
+            "expert_gguf_gemm_disp: 无 src_row 时 xq_rows 必须 = entries（得 {xq_rows} ≠ {entries}）"
+        ));
+    }
+    if xq_rows == 0 || xq_rows > entries {
+        return bad(format!(
+            "expert_gguf_gemm_disp: xq_rows 需 ∈ [1, entries]（得 {xq_rows}, entries={entries}）"
         ));
     }
     let none = TensorOps::uninit(Dtype::F32, vec![1]);

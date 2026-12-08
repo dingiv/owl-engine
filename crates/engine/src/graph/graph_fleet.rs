@@ -106,6 +106,12 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     /// 两半候选合并核 + selector 全在设备侧,输出 = select 单缓冲(前 K = drafts)。
     /// index 与 [`Self::dflash`] 同 ring;None = 回落 host 合并 + eager select。
     pub dflash_select: Vec<Option<GraphPlan<D>>>,
+    /// **Qwen4 内建 MTP 的草稿步图**（W20 §38.10；index = 步长 t ∈ {1,2}）。
+    ///
+    /// 为什么必须进图：草稿步在 eager 路是 ~100 个节点 × ~20 µs 主机价 =
+    /// **2.45 ms/轮**（占巡查轮 24%），而 GPU 只有 ~0.5 ms。桶形图把主机价
+    /// 摊成一次回放 + 一张小表装填。
+    pub qwen4_mtp: Vec<Option<GraphPlan<D>>>,
 }
 /// **臂事实**(2026-10-19 审查):boot 自证行原先只报"**面**登记"(`FI 节点登记=true`),
 /// 而**臂**由 models 侧顺序决定 —— 两者可以不一致(实测:flavor `verify_fi=true`
@@ -224,6 +230,11 @@ impl<D: DeviceClient> GraphFleet<D> {
             .as_mut()
     }
 
+    /// **Qwen4 MTP 草稿步图**（`t` = 本步行数；None = 未捕获/非该档）。
+    pub(crate) fn qwen4_mtp_step_mut(&mut self, t: usize) -> Option<&mut GraphPlan<D>> {
+        self.qwen4_mtp.get_mut(t).and_then(|g| g.as_mut())
+    }
+
     /// fold 桶（rows = 1..=depth+1；桶下标 = rows-1）。
     ///
     /// `rows = depth+1` = verify 满接受（anchor + 全部草稿）；图按
@@ -290,6 +301,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             record_close(&mut first, g.close().await);
         }
         for g in self.dflash_select.iter_mut().flatten() {
+            record_close(&mut first, g.close().await);
+        }
+        for g in self.qwen4_mtp.iter_mut().flatten() {
             record_close(&mut first, g.close().await);
         }
         match first {
@@ -621,6 +635,18 @@ impl<D: DeviceClient> GraphFleet<D> {
                 dflash_select.push(ds);
             }
         }
+        // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：t ∈ {1,2}。
+        // 与 MTP 的 attach 面同源（pool.mtp_qsa_cache / mtp_kv_leaf 在捕获期烘进图）。
+        let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> = vec![None, None, None];
+        if boot.spec.is_qwen4_mtp() {
+            for t in [1usize, 2] {
+                let g = Self::plan_qwen4_mtp_step(&mut extra_faces, &boot, t0, t).await?;
+                if g.is_some() {
+                    owl_shared::log_info!("boot", "Qwen4 MTP 草稿步图捕获(t={t})");
+                }
+                qwen4_mtp[t] = g;
+            }
+        }
         // ③b.5 **多路 spec verify 图族**（M2；index = 批宽 W，T=W·depth1）。
         // 仅生产 depth、无词表切、max_batch≥2 时捕获；失败/缺席 ⇒ 该宽回落。
         // **为什么按宽各捕一张**：图行数 / 记录槽 / 注意力 scratch 都已定形，
@@ -865,6 +891,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             spec_batch_verify,
             dflash,
             dflash_select,
+            qwen4_mtp,
         })
     }
 
@@ -1019,6 +1046,10 @@ impl<D: DeviceClient> GraphFleet<D> {
         // tapped_hidden 零额外计算,
         // 仅多 5 个 [1,hidden] 输出槽写;非 dflash 走原 forward(拓扑不变)
         let decode_taps = boot.spec.dflash_tap_count > 0;
+        // **Qwen4 MTP 的 `h` 出口**（W20/W1）:verify 层的末层 4-stream 残差
+        // (final mixer **之前**)是下一链步的种子。裸 decode 也要 —— 首轮
+        // 草稿器探测路会拿单步 h 做草稿。0 = 本档非 Qwen4 MTP。
+        let mtp_h_cols = boot.spec.qwen4_mtp_h_cols();
         let fi_kcv: (Vec<TensorOps>, Vec<TensorOps>) = kv_caches.iter().cloned().unzip();
         // **滑窗层的环页表**(boot 期写死的位型块;静态内容 ⇒ 不必图输入槽,
         // 直接按块地址烘)。`None` = 本档无滑窗层(Qwen 等);有滑窗层但缺块 ⇒
@@ -1232,7 +1263,19 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
             // B4:降级期取数面 —— tapped_hidden 拿末层 hidden + 5 层 taps
             // (零额外前向;l m_head 与 forward 同式)。非 dflash 原路(位等价)
-            let tree = if decode_taps {
+            // **W20/W1**:Qwen4 MTP 档额外走 `last_hidden_with_mtp_h`（同一条前向
+            // 的两个出口）⇒ 多一个 `mtp_h` 输出槽；与 taps 互斥（一个档只有一族）。
+            let tree = if mtp_h_cols > 0 {
+                let q4 = model
+                    .as_any()
+                    .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                    .ok_or_else(|| owl_iface::contract::ModelError::Msg(
+                        "decode 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
+                    ))?;
+                let (hidden, h_hc) = q4.last_hidden_with_mtp_h(&ids, &ctx);
+                sc.output("mtp_h", &h_hc)?;
+                model.embed().lm_head_matmul(&hidden, &ctx.env.gguf)
+            } else if decode_taps {
                 let (hidden, taps) = model.tapped_hidden(&ids, &ctx, tap_ids.as_slice());
                 for (i, t) in taps.iter().enumerate() {
                     sc.output(format!("tap{i}"), t)?;
@@ -1396,6 +1439,15 @@ impl<D: DeviceClient> GraphFleet<D> {
                             layout: RowLayout::Rows,
                         });
                     }
+                }
+                if mtp_h_cols > 0 {
+                    // MTP 种子:末层 4-stream 残差（final mixer 之前）[1, hc*H]
+                    o.push(OutputSlot {
+                        name: "mtp_h".into(),
+                        shape: vec![1, mtp_h_cols],
+                        dtype: dims.dtype,
+                        layout: RowLayout::Rows,
+                    });
                 }
                 o
             },
@@ -1789,6 +1841,17 @@ impl<D: DeviceClient> GraphFleet<D> {
         // —— DFlash2 模式的主路径(子路径二分开关已于 2026-10-27 退役)
         let dflash_taps = boot.spec.dflash_tap_count > 0;
         let dflash_tap_decl = dflash_taps;
+        // **Qwen4 MTP 的 `h` 种子出口**（W20/W1）：verify 图回传末层 4-stream
+        // 残差（final mixer **之前**）`[rows, hc*H]`。与 DFlash2 taps 互斥。
+        let mtp_h_cols = boot.spec.qwen4_mtp_h_cols();
+        if mtp_h_cols > 0 {
+            vouts.push(OutputSlot {
+                name: "mtp_h".into(),
+                shape: vec![rows, mtp_h_cols],
+                dtype: dims.dtype,
+                layout: RowLayout::Rows,
+            });
+        }
         if dflash_taps {
             for i in 0..5 {
                 vouts.push(OutputSlot {
@@ -2166,7 +2229,20 @@ impl<D: DeviceClient> GraphFleet<D> {
                 std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             ctx.gdn_tap = Some(tap.clone());
             let vocab = model_v.logits_vocab();
-            let (hidden, taps) = if dflash_tap_decl {
+            let (hidden, taps) = if mtp_h_cols > 0 {
+                // W20/W1：Qwen4 MTP —— 同一条前向两个出口。`hid` 仍是 final mix
+                // 之后（既有消费者：extend 的 hiddens），`mtp_h` 是 mixer **之前**
+                // 的 4-stream 残差（MTP 的 hnorm 要逐 stream 归一，均值不能用）。
+                let q4 = model_v
+                    .as_any()
+                    .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                    .ok_or_else(|| owl_iface::contract::ModelError::Msg(
+                        "verify 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
+                    ))?;
+                let (h, h_hc) = q4.last_hidden_with_mtp_h(&ids, &ctx);
+                sc.output("mtp_h", &h_hc)?;
+                (h.clone(), vec![h])
+            } else if dflash_tap_decl {
                 let (h, t) = model_v.tapped_hidden(&ids, &ctx, tap_ids.as_slice());
                 if dflash_taps {
                     for (i, t) in t.iter().enumerate() {
@@ -2866,6 +2942,177 @@ impl<D: DeviceClient> GraphFleet<D> {
                     "boot",
                     "select 图降级({other:?})→ 回落 host 合并 + eager select"
                 );
+                Ok(None)
+            }
+        }
+    }
+
+    /// **③b.4 Qwen4 内建 MTP 的草稿步图**（W20 §38.10；`t` = 本步行数）。
+    ///
+    /// 语义与 `Engine::qwen4_mtp_steps` 的 eager 版**逐位同源**（同一套算子声明），
+    /// 只是把 ~100 个节点的主机价摊成一次回放：
+    ///
+    /// ```text
+    /// h[t, hc·H] + tok_ext[t] → MtpFront（组RMS + 逐 stream eh_proj）
+    ///   → 一层 Qwen4（HC → QSA（草稿池 KV + indexer cache）→ combine → HC → MoE → combine）
+    ///   → HC head_mix → 末行 lm_head → argmax = 草稿
+    /// ```
+    ///
+    /// 输入槽 = 草稿池的 K/V 叶（捕获期烘死）+ 每步小表（位型过线）；
+    /// 输出 = `tok`（末行 argmax）。`res_hc` 不进图 —— depth>1 的链步未接线（W6）。
+    async fn plan_qwen4_mtp_step(
+        extra_faces: &mut Vec<D>,
+        boot: &FleetBoot<'_>,
+        _t0: T,
+        t: usize,
+    ) -> Result<Option<GraphPlan<D>>> {
+        let pool = boot.pool;
+        let dims = boot.dims;
+        let knobs = boot.knobs;
+        let tp = boot.tp.clone();
+        // 草稿池面：KV 叶 + indexer cache + gmax（boot 期已备齐，缺 = 只 skit）
+        let Some((kc, vc)) = pool.mtp_kv_leaf() else {
+            return Ok(None);
+        };
+        let Some(qsa_cache) = pool.qsa_mtp_cache() else {
+            return Ok(None);
+        };
+        let gmax = pool.qsa_mtp_gmax().unwrap_or(0);
+        let nb = pool.geom.nb;
+        let cols = boot.spec.qwen4_mtp_h_cols();
+        let vocab = boot.model.logits_vocab();
+        let env = boot.spec.draft_env;
+        let model = Arc::clone(&boot.model);
+        let rope = boot.rope.clone();
+        let Some(face) = extra_faces.pop() else {
+            owl_shared::log_warn!("boot", "Qwen4 MTP 草稿步图(t={t}) face 耗尽 → eager");
+            return Ok(None);
+        };
+        let mut pins = vec![
+            InputSlot::f16("h", t * cols).shape(vec![t, cols]),
+            InputSlot::f32("tok_ext", t).rank1(),
+            InputSlot::f32("pos_ext", t).rank1(),
+            InputSlot::f32("slots_ext", t).rank1(),
+            InputSlot::f32("lens_ext", t).rank1(),
+            // QSA 步表（与 decode/verify 图同名同义；u32 走 f32 位型）
+            InputSlot::u32("qsa_t2r", t).rank1(),
+            InputSlot::u32("qsa_lpos", t).rank1(),
+            InputSlot::u32("qsa_vis", t).rank1(),
+            // 工作项定宽 = t（每行最多完成 1 个 group；空位写 wslot = u32::MAX）
+            InputSlot::u32("qsa_wseq", t).rank1(),
+            InputSlot::u32("qsa_wgroup", t).rank1(),
+            InputSlot::u32("qsa_wslot", t)
+                .rank1()
+                .init(vec![f32::from_bits(u32::MAX); t]),
+            InputSlot::f32("qsa_wpos", t).rank1(),
+            InputSlot::u32("qsa_base", 1).rank1(),
+            InputSlot::u32("qsa_qstart", 2)
+                .rank1()
+                .init(vec![0.0, f32::from_bits(t as u32)]),
+            // 页表宽 = 池宽（链短于池宽时补 0；build_metadata 只读有效页）
+            InputSlot::u32("qsa_bt_u32", nb).shape(vec![1, nb]),
+            InputSlot::f32("qsa_bt_f32", nb).shape(vec![1, nb]),
+        ];
+        // 图槽恒为 [1, len]（PlanCtx 的声明形）⇒ 闭包里 reshape 回 [t]
+        pins.shrink_to_fit();
+        let (g, outcome) = GraphPlan::plan(
+            face,
+            env,
+            tp,
+            GraphPlanDesc {
+                inputs: pins,
+                outputs: vec![OutputSlot {
+                    name: "tok".into(),
+                    shape: vec![1, 1],
+                    dtype: Dtype::F32,
+                    layout: RowLayout::Rows,
+                }],
+                capture: !knobs.no_graph,
+                slab_fixed: fixed_slab_mb(knobs).is_some(),
+                slab_mb: fixed_slab_mb(knobs),
+                debug_probe: knobs.probes.debug,
+                reclaim_capture: true,
+                warmup: true,
+            },
+            move |sc: &PlanCtx| -> Result<()> {
+                let h = sc.input("h")?.reshape(vec![t, cols]);
+                let tok_t = sc.input("tok_ext")?.reshape(vec![t]);
+                let pos_t = sc.input("pos_ext")?.reshape(vec![t]);
+                let slots_t = sc.input("slots_ext")?.reshape(vec![t]);
+                let lens_t = sc.input("lens_ext")?.reshape(vec![t]);
+                let t2r = sc.input("qsa_t2r")?.reshape(vec![t]);
+                let lpos = sc.input("qsa_lpos")?.reshape(vec![t]);
+                let vis = sc.input("qsa_vis")?.reshape(vec![t]);
+                let wseq = sc.input("qsa_wseq")?.reshape(vec![t]);
+                let wgroup = sc.input("qsa_wgroup")?.reshape(vec![t]);
+                let wslot = sc.input("qsa_wslot")?.reshape(vec![t]);
+                let wpos = sc.input("qsa_wpos")?.reshape(vec![t]);
+                let qbase = sc.input("qsa_base")?;
+                let qstart = sc.input("qsa_qstart")?;
+                let bt_u32 = sc.input("qsa_bt_u32")?;
+                let bt_f32 = sc.input("qsa_bt_f32")?;
+                let tables = owl_models::layers::qwen4_qsa::QsaStepTables {
+                    token_to_req: &t2r,
+                    logical_pos: &lpos,
+                    visible: &vis,
+                    work_seq: &wseq,
+                    work_group: &wgroup,
+                    work_slot: &wslot,
+                    work_pos: &wpos,
+                    seq_base: &qbase,
+                    query_start: &qstart,
+                    block_table_u32: &bt_u32,
+                    block_table_f32: &bt_f32,
+                    gmax,
+                    // 图档冻结 W = budget + compress - 1（与 decode 图同律）
+                    w_cap: None,
+                };
+                let kv = KvBuffers {
+                    k_cache: kc.clone(),
+                    v_cache: vc.clone(),
+                    slots: slots_t.clone(),
+                    kv_lens: lens_t.clone(),
+                    block_tables: bt_f32.clone(),
+
+                    int8: None,
+                };
+                let q4 = model
+                    .as_any()
+                    .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                    .ok_or_else(|| ModelError::Msg("Qwen4 MTP 步图: 主模型不是 Qwen4".into()))?;
+                let mtp = q4
+                    .mtp
+                    .as_ref()
+                    .ok_or_else(|| ModelError::Msg("Qwen4 MTP 步图: 模型未建 MTP 头".into()))?;
+                let mut ctx = ForwardCtx::minimal(t);
+                ctx.kind = if t == 1 {
+                    owl_models::module::StepKind::Decode
+                } else {
+                    owl_models::module::StepKind::Prefill
+                };
+                ctx.pos = Some(&pos_t);
+                ctx.kv = Some(&kv);
+                ctx.kv_slots = Some(&slots_t);
+                ctx.kv_lens = Some(&lens_t);
+                ctx.qsa_tables = Some(&tables);
+                ctx.qsa_cache = Some(&qsa_cache);
+                ctx.rope = Some(&rope);
+                ctx.env = env;
+                ctx.paged = mtp.paged_layer();
+                let e = owl_models::module::Module::forward(q4.embed(), &tok_t, &ctx);
+                let out = mtp.forward_streams(&h, &e, &ctx)?;
+                let yw = out.y.shape()[1];
+                let last_y = out.y.slice_view((t - 1) * yw, vec![1, yw]);
+                let logits = q4.embed().lm_head_matmul(&last_y, &env.gguf);
+                let tok = owl_models::ops::argmax_f32idx(&logits, vocab, 0);
+                sc.output("tok", &tok)
+            },
+        )
+        .await?;
+        match outcome {
+            PlanOutcome::Captured => Ok(Some(g)),
+            other => {
+                owl_shared::log_info!("boot", "Qwen4 MTP 步图(t={t}) 降级({other:?}) → eager");
                 Ok(None)
             }
         }

@@ -32,7 +32,7 @@ pub(crate) struct PendingPropose {
 /// `ring.table(pages)` 的值是**物理环页号**；调用方仍按绝对位置
 /// `bt[p/page] * page + p%page` 取 slot，所以写核/读核不需要第二套
 /// 地址语义。ring 档不再调用 `ensure_for_len`，也不向 leg_mtp 归还。
-fn mtp_table_for_session(
+pub(in crate::exec) fn mtp_table_for_session(
     bank: &mut crate::session::Store,
     ring: Option<MtpRingPlan>,
     page: usize,

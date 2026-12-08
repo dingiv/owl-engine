@@ -1035,6 +1035,81 @@ pub fn route_strided_off(
     (routed, off)
 }
 
+/// **MoE 前奏三合一**（2026-12-13 W16）：`route + offsets + dispatch` **一发**。
+///
+/// 只接 **`tokens == 1`**（decode）。物理原因：`MoeRouterF32` 是 grid=(T,1)
+/// 的一 token 一 CTA 发射，它顺手写的 `off` 在多 token 下只是"最后一个 CTA
+/// 的计数"（2026-12-10 两次 off 复用失败的真正原因，见融合清单 §12.2）。
+/// 本档改由**单 CTA 串行**做完整个前奏 ⇒ 直方图天然全局。
+///
+/// 返回 `(weights, ids, off, disp)`，四个切片都落在**同一节点输出块**里：
+/// `[0,K) | [K,2K) | [2K,2K+E+1) | [2K+E+1,+3K)`。值与三发链**逐位相等**
+/// （门 `moe_front_matches_three_launches`）。
+pub fn front_route_dispatch(
+    logits: &TensorOps,
+    lstride: usize,
+    experts: usize,
+    top_k: usize,
+    norm_topk: bool,
+) -> (TensorOps, TensorOps, TensorOps, TensorOps) {
+    let slots = top_k; // tokens == 1
+    let total = 2 * slots + (experts + 1) + 3 * slots;
+    let bad = |detail: String| {
+        let p = |n: usize| TensorOps::poisoned(Dtype::F32, vec![n], detail.clone());
+        (
+            p(slots),
+            p(slots),
+            p(experts + 1),
+            p(3 * slots),
+        )
+    };
+    if logits.dtype != Dtype::F32 {
+        return bad(format!("moe::front: logits 必须是 F32，得 {:?}", logits.dtype));
+    }
+    let ls = logits.shape();
+    if ls.len() != 2 || ls[0] != 1 || ls[1] != lstride {
+        return bad(format!(
+            "moe::front: logits {ls:?} ≠ [1,{lstride}]（只接 t == 1）"
+        ));
+    }
+    if lstride < experts {
+        return bad(format!(
+            "moe::front: lstride={lstride} < experts={experts}（前 E 列必须装得下）"
+        ));
+    }
+    if !norm_topk {
+        // 见 `owl_moe_front_f32` 头注：`norm_topk == 0` 的权重 = p/p_total，
+        // 而 p_total 是全部 E 个概率的 f32 和（加法不结合）⇒ 单 warp 换归约树
+        // 会差最后几位。该档**响亮拒**，调用方回落到三发链。
+        return bad(
+            "moe::front: 只接 norm_topk == 1（norm_topk=0 的 p_total 求和树不可复现）\n\
+             ⇒ 调用方应回落 route + offsets + dispatch 三发链"
+                .into(),
+        );
+    }
+    if experts == 0 || experts > ROUTER_MAX_EXPERTS || top_k == 0 || top_k > ROUTER_MAX_TOP_K {
+        return bad(format!(
+            "moe::front: 要求 E ∈ [1,{ROUTER_MAX_EXPERTS}]、K ∈ [1,{ROUTER_MAX_TOP_K}]（得 E={experts}, K={top_k}）"
+        ));
+    }
+    let out = TensorOps::call(SemanticKernel::MoeFrontF32)
+        .arg(logits)
+        .arg_i32(experts as i32)
+        .arg_i32(lstride as i32)
+        .arg_i32(top_k as i32)
+        .arg_i32(if norm_topk { 1 } else { 0 })
+        .aux(&[experts, top_k])
+        .with_shape(Dtype::F32, vec![total]);
+    if out.is_poisoned() {
+        return (out.clone(), out.clone(), out.clone(), out);
+    }
+    let weights = out.slice_view(0, vec![slots]);
+    let ids = out.slice_view(slots, vec![slots]);
+    let off = out.slice_view(2 * slots, vec![experts + 1]);
+    let disp = out.slice_view(2 * slots + experts + 1, vec![3 * slots]);
+    (weights, ids, off, disp)
+}
+
 /// dispatch 单缓冲区 `[3·T·K]` 的三段语义下标（唯一布局源）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchLayout {
@@ -1579,6 +1654,74 @@ mod tests {
             route_strided(&strided, t, e, e, k, true).is_poisoned(),
             "lstride 与声明列数不符必须响亮拒"
         );
+    }
+
+    /// **前奏三合一 vs 三发链逐位门**（2026-12-13 W16）。
+    ///
+    /// 判据：`front_route_dispatch`（`owl_moe_front_f32`，单 CTA）写出的
+    /// weights / ids / off / disp 与 `route_strided_off` + `offsets` +
+    /// `dispatch` 三发链**逐位相等**（老路是 decode 前的生产口径）。
+    /// 覆盖三种几何：E=256（Qwen4 生产）、E=8（无重复 expert）、E=1024（核上限）。
+    ///
+    /// 收割口径：两边各**一次**整块收割（`harvest` 是"只评该节点的子树"，
+    /// 分片多次收割会被 slab 复用串味 —— 本门第一版就踩过，见 §12.2 的教训）。
+    #[tokio::test]
+    async fn gpu_moe_front_matches_three_launches() {
+        use crate::testkit::{f32b, gpu_client, gpu_enabled, harvest, skip_note};
+        if !gpu_enabled() {
+            skip_note();
+            return;
+        }
+        let mut gpu = gpu_client().await;
+        for (e, k) in [(256usize, 8usize), (8, 2), (1024, 8)] {
+            // 同一批 logits：`[1, e+1]`（末列是 shared-gate，路由不许读）
+            let mut logits: Vec<f32> = (0..e)
+                .map(|n| ((n as f32 * 0.017).sin() * 1.7) - 0.2)
+                .collect();
+            logits.push(9.0);
+            let lg = TensorOps::from_host(Dtype::F32, vec![1, e + 1], &f32b(&logits));
+
+            // 一发档：一次整块收割（`[2K | E+1 | 3K]`）
+            let (wf, _idf, _offf, _dispf) = front_route_dispatch(&lg, e + 1, e, k, true);
+            assert!(!wf.is_poisoned(), "front 毒化: {:?}", wf.err);
+            let total = 2 * k + (e + 1) + 3 * k;
+            let fv = harvest(&mut gpu, &wf.slice_view(0, vec![total])).await;
+
+            // 三发链：routed（`[2K | E+1]`）+ disp（`[3K]`）各一次整块
+            let (routed, _off3) = route_strided_off(&lg, 1, e, e + 1, k, true);
+            let w3 = routed.slice_view(0, vec![k]);
+            let i3 = routed.slice_view(k, vec![k]);
+            let inv = TensorOps::uninit(Dtype::U32, vec![k]);
+            let off3 = offsets(&i3, e, k);
+            let d3 = dispatch(&i3, &w3, &off3, &inv, e, k, k);
+            let rv = harvest(&mut gpu, &routed).await;
+            let ov = harvest(&mut gpu, &off3).await;
+            let dv = harvest(&mut gpu, &d3).await;
+
+            let cmp = |name: &str, a: &[f32], b: &[f32]| {
+                assert_eq!(a.len(), b.len(), "{name}(E={e}): 长度");
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{name}[{i}] 不逐位相等（E={e}, K={k}）: front {x} vs chain {y}"
+                    );
+                }
+            };
+            cmp("weights|ids", &fv[..2 * k], &rv[..2 * k]);
+            cmp("off", &fv[2 * k..2 * k + e + 1], &ov);
+            cmp("disp", &fv[2 * k + e + 1..], &dv);
+            eprintln!("[front] E={e} K={k}: weights/ids/off/disp 逐位相等 ✓");
+        }
+        // `norm_topk = 0` 的 p_total 求和树不可复现 ⇒ 必须响亮拒（不是静默改语义）
+        let lg = TensorOps::from_host(Dtype::F32, vec![1, 9], &f32b(&[0.0; 9]));
+        let (pw, _, _, _) = front_route_dispatch(&lg, 9, 8, 2, false);
+        assert!(pw.is_poisoned(), "norm_topk=0 必须拒");
+        // t > 1 ⇒ 拒（核只接单 token）
+        let lg2 = TensorOps::from_host(Dtype::F32, vec![2, 9], &f32b(&[0.0; 18]));
+        let (pw2, _, _, _) = front_route_dispatch(&lg2, 9, 8, 2, true);
+        assert!(pw2.is_poisoned(), "t>1 必须拒");
+        gpu.close().await.expect("gpu close");
     }
 
     /// `add_shared` 的 sg 跨步读取逐位（合流档走 `[T,E+1]` 末列）。

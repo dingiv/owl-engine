@@ -138,3 +138,75 @@ extern "C" __global__ void owl_derope_half_partial_f16(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// **按 head 切分档**（2026-12-13 W15）：decode 只有 `tokens` 个 CTA（8 发），
+// 32 KB 的活被 8 个 SM 拖着走（实测 6.5 µs ≈ 纯延迟）。本档把 head 维铺到
+// `blockIdx.y`（= `gridDim.y` 份，无需新参数 ⇒ 与基线档**同 ABI**），
+// 让 decode 也用满 SM。**逐元素同式**（同一 lane 算同一 pair）⇒ 逐位不变。
+//
+// 契约：`grid=(tokens, hs, 1)`；本核按 `ceil(heads/hs)` 自行分段。
+extern "C" __global__ void owl_rope_half_partial_f16_split(
+    const __half* x, const __half* cos_t, const __half* sin_t, const float* pos,
+    size_t heads, size_t head_dim, size_t half, __half* out) {
+    const unsigned int t = blockIdx.x;
+    const unsigned int hs = gridDim.y;
+    const unsigned int chunk = (unsigned int) ((heads + hs - 1) / hs);
+    const unsigned int h0 = blockIdx.y * chunk;
+    const unsigned int h1 = (h0 + chunk < heads) ? (h0 + chunk) : (unsigned int) heads;
+    if (h0 >= h1) {
+        return;
+    }
+    const unsigned int p = (unsigned int) pos[t];
+    const __half* c = cos_t + (unsigned long long) p * half;
+    const __half* s = sin_t + (unsigned long long) p * half;
+    for (unsigned int idx = threadIdx.x; idx < (h1 - h0) * half; idx += blockDim.x) {
+        const unsigned int h = h0 + idx / half;
+        const unsigned int i = idx % half;
+        const __half* xs = x + ((unsigned long long) t * heads + h) * head_dim;
+        __half* od = out + ((unsigned long long) t * heads + h) * head_dim;
+        const float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
+        const float cf = __half2float(c[i]), sf = __half2float(s[i]);
+        od[i] = __float2half(a * cf - b * sf);
+        od[i + half] = __float2half(b * cf + a * sf);
+    }
+    for (unsigned int h = h0; h < h1; ++h) {
+        const __half* xs = x + ((unsigned long long) t * heads + h) * head_dim;
+        __half* od = out + ((unsigned long long) t * heads + h) * head_dim;
+        for (unsigned int d = 2 * (unsigned int) half + threadIdx.x; d < head_dim; d += blockDim.x) {
+            od[d] = xs[d];   // partial:旋转维之外直通
+        }
+    }
+}
+
+extern "C" __global__ void owl_rope_half_partial_f32_split(
+    const float* x, const float* cos_t, const float* sin_t, const float* pos,
+    size_t heads, size_t head_dim, size_t half, float* out) {
+    const unsigned int t = blockIdx.x;
+    const unsigned int hs = gridDim.y;
+    const unsigned int chunk = (unsigned int) ((heads + hs - 1) / hs);
+    const unsigned int h0 = blockIdx.y * chunk;
+    const unsigned int h1 = (h0 + chunk < heads) ? (h0 + chunk) : (unsigned int) heads;
+    if (h0 >= h1) {
+        return;
+    }
+    const unsigned int p = (unsigned int) pos[t];
+    const float* c = cos_t + (unsigned long long) p * half;
+    const float* s = sin_t + (unsigned long long) p * half;
+    for (unsigned int idx = threadIdx.x; idx < (h1 - h0) * half; idx += blockDim.x) {
+        const unsigned int h = h0 + idx / half;
+        const unsigned int i = idx % half;
+        const float* xs = x + ((unsigned long long) t * heads + h) * head_dim;
+        float* od = out + ((unsigned long long) t * heads + h) * head_dim;
+        const float a = xs[i], b = xs[i + half];
+        od[i] = a * c[i] - b * s[i];
+        od[i + half] = b * c[i] + a * s[i];
+    }
+    for (unsigned int h = h0; h < h1; ++h) {
+        const float* xs = x + ((unsigned long long) t * heads + h) * head_dim;
+        float* od = out + ((unsigned long long) t * heads + h) * head_dim;
+        for (unsigned int d = 2 * (unsigned int) half + threadIdx.x; d < head_dim; d += blockDim.x) {
+            od[d] = xs[d];
+        }
+    }
+}

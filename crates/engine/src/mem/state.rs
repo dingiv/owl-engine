@@ -614,6 +614,13 @@ pub(crate) struct StatePool {
     pub(crate) draft: DraftBank,
     /// Qwen4 QSA indexer 侧 cache（可选；None = 本模型无 QSA）。
     pub(crate) qsa: Option<QsaBank>,
+    /// **Qwen4 MTP 草稿层的 QSA indexer cache**（1 层；`None` = 本档无 Qwen4 MTP）。
+    ///
+    /// 为什么必须**独立一份**：草稿层读写的 KV 是 `draft.mtp_kvs`（草稿池），
+    /// 而主池的 `qsa` 是按**主 KV 页**索引的 —— 两者是两套物理页。
+    /// 但两者的页号空间同尺（`mtp_pages == geom.nb` 时）⇒ 同一页号又是同一
+    /// 压缩行，由 `attach_qsa_mtp` 显式断言（施工单 §37.5-2）。
+    pub(crate) qsa_mtp: Option<QsaBank>,
     /// PLE conv 状态（可选；None = 本模型无 PLE）。
     pub(crate) ple: Option<PleStateBank>,
 }
@@ -713,6 +720,84 @@ impl StatePool {
         &self,
     ) -> Option<Vec<owl_models::layers::qwen4_qsa::QsaLayerCache>> {
         self.qsa.as_ref().map(|q| q.layer_caches(self.geom.nb_kv))
+    }
+
+    /// **挂上 Qwen4 MTP 草稿层的 QSA cache（1 层）**（2026-12-13 W20 / W2）。
+    ///
+    /// 前置：主池已 attach_qsa（同 `idx_dim`/`compress` 语义）、草稿 KV 池在场
+    /// （`spec.draft=mtp` ⇒ `DraftBank::mtp_kvs`）。页号空间必须与草稿 KV 池
+    /// **逐页同尺**（`mtp_pages == geom.nb_kv`）—— 否则“同一页号 ⇒ 同一压缩行”
+    /// 不成立，压缩行长与 KV 行会错位（静默毒化，不崩）。
+    pub(crate) async fn attach_qsa_mtp<D: DeviceClient>(
+        &mut self,
+        face: &mut D,
+        plan: QsaCachePlan,
+    ) -> Result<()> {
+        if self.qsa_mtp.is_some() {
+            return Err(ModelError::Msg(
+                "QSA(mtp): 已 attach 过（幂等拒）".into(),
+            ));
+        }
+        if plan.n_layers != 1 {
+            return Err(ModelError::Msg(format!(
+                "QSA(mtp): 草稿层只有 1 层，plan.n_layers = {}",
+                plan.n_layers
+            )));
+        }
+        if self.draft.mtp_kvs.is_none() {
+            return Err(ModelError::Msg(
+                "QSA(mtp): 草稿 KV 池不在场（spec.draft 不是 mtp？）".into(),
+            ));
+        }
+        if self.draft.mtp_pages != self.geom.nb_kv {
+            return Err(ModelError::Msg(format!(
+                "QSA(mtp): 草稿 KV 页数 {} ≠ 主池页数 {}（压缩行与 KV 行不同尺）",
+                self.draft.mtp_pages, self.geom.nb_kv
+            )));
+        }
+        let pool_rows = self.geom.nb_kv * plan.states_per_block;
+        if plan.gmax > pool_rows {
+            return Err(ModelError::Msg(format!(
+                "QSA(mtp): gmax {} > 草稿压缩行数 {pool_rows}",
+                plan.gmax
+            )));
+        }
+        let bank = QsaBank::alloc(face, self.draft.mtp_pages, plan).await?;
+        owl_shared::log_info!(
+            "boot",
+            "QSA(mtp) indexer cache: 1 层 × {} states × {} dim（块账 +{} KiB）, ring {} KiB",
+            plan.states_per_block,
+            plan.idx_dim,
+            bank.block_bytes() / 1024,
+            bank.ring_bytes() / 1024,
+        );
+        self.qsa_mtp = Some(bank);
+        Ok(())
+    }
+
+    /// **草稿层的 QSA cache 叶子**（`ForwardCtx.qsa_cache` 的唯一来源）。
+    pub(crate) fn qsa_mtp_cache(&self) -> Option<owl_models::layers::qwen4_qsa::QsaLayerCache> {
+        let bank = self.qsa_mtp.as_ref()?;
+        bank.layer_caches(self.draft.mtp_pages)
+            .into_iter()
+            .next()
+    }
+
+    /// 草稿层的 QSA 步表几何（`compress`/`ring` 取草稿自己的 indexer 事实）。
+    pub(crate) fn qsa_mtp_page_cfg(
+        &self,
+    ) -> Option<owl_models::layers::qwen4_qsa::paged::QsaPagedCfg> {
+        let q = self.qsa_mtp.as_ref()?;
+        Some(owl_models::layers::qwen4_qsa::paged::QsaPagedCfg {
+            tokens_per_block: q.plan.states_per_block * q.plan.compress,
+            compress: q.plan.compress,
+            ring_size: q.plan.ring_size,
+        })
+    }
+
+    /// 草稿层的 QSA top-k `gmax`（派生期已过 smem 门）。
+    pub(crate) fn qsa_mtp_gmax(&self) -> Option<usize> {
+        self.qsa_mtp.as_ref().map(|q| q.plan.gmax)
     }
 
     /// **QSA 每步 metadata 的几何**（`None` = 无 QSA）。
@@ -1623,6 +1708,7 @@ impl StatePool {
             gdn,
             draft,
             qsa: None,
+            qsa_mtp: None,
             ple: None,
         })
     }

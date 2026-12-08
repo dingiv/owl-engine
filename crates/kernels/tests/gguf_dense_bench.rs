@@ -38,6 +38,8 @@ enum Ty {
     Q5K,
     Q6K,
     Q4K,
+    /// 2026-12-13 W15c：**量化档对照**用（专家就是 IQ4_XS；稠密主干不是）
+    Iq4Xs,
 }
 
 impl Ty {
@@ -48,6 +50,7 @@ impl Ty {
             Ty::Q5K => (256, 176, "owl_gguf_gemm_q5k"),
             Ty::Q6K => (256, 210, "owl_gguf_gemm_q6k"),
             Ty::Q4K => (256, 144, "owl_gguf_gemm_q4k"),
+            Ty::Iq4Xs => (256, 136, "owl_gguf_gemm_iq4xs"),
         }
     }
     fn name(self) -> &'static str {
@@ -56,6 +59,7 @@ impl Ty {
             Ty::Q5K => "q5k",
             Ty::Q6K => "q6k",
             Ty::Q4K => "q4k",
+            Ty::Iq4Xs => "iq4xs",
         }
     }
 }
@@ -136,7 +140,7 @@ fn gguf_dense_bench() {
         ("lm_head output", Ty::Q6K, 248320, 2048, 1),
     ];
     let filter = std::env::var("OWL_BENCH_SHAPE").ok();
-    let fns: Vec<Option<CudaFunction>> = [Ty::Q8_0, Ty::Q5K, Ty::Q6K, Ty::Q4K]
+    let fns: Vec<Option<CudaFunction>> = [Ty::Q8_0, Ty::Q5K, Ty::Q6K, Ty::Q4K, Ty::Iq4Xs]
         .iter()
         .map(|t| {
             let needed = shapes.iter().any(|s| s.1 == *t);
@@ -149,6 +153,7 @@ fn gguf_dense_bench() {
             Ty::Q5K => 1,
             Ty::Q6K => 2,
             Ty::Q4K => 3,
+            Ty::Iq4Xs => 4,
         };
         fns[i].as_ref().expect("fn")
     };
@@ -157,6 +162,13 @@ fn gguf_dense_bench() {
         "\n{:<26}{:>6}{:>7}{:>9}{:>10}{:>9}{:>9}{:>10}{:>9}{:>8}{:>8}",
         "shape", "n(out)", "k(in)", "发/步", "MMVQµs", "GB/s", "%peakh", "ms/步", "变体µs", "变体", "变体 ms"
     );
+    // **量化档对照**（2026-12-13 W15c）：同 n/k 换成 IQ4_XS 的 µs 与字节 ⇒ 直接回答
+    // "把稠密主干从 q8_0/q5k/q6k 换成 IQ4_XS 能省多少 decode 时间"。
+    let iq_ff = if shapes.iter().any(|s| s.1 != Ty::Iq4Xs) {
+        Some(compile_from(&ctx, SRC, "gguf_gemm.cu", Ty::Iq4Xs.geom().2))
+    } else {
+        None
+    };
     let mut tot_ms = 0f64;
     for &(tag, ty, n, k, per_step) in shapes {
         if let Some(f) = &filter {
@@ -205,6 +217,46 @@ fn gguf_dense_bench() {
         let gbs = wbytes as f64 / (us * 1e3);
         let ms = us * per_step as f64 / 1000.0;
         tot_ms += ms;
+        if let Some(f) = &iq_ff {
+            let i_nw = std::env::var("OWL_BENCH_NWARPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(N_WARPS);
+            let ig = ((n.div_ceil(i_nw)) as u32, 1u32, 1u32);
+            let (ibe, ibb, _) = Ty::Iq4Xs.geom();
+            let i_row = k / ibe * ibb;
+            let i_wbytes = n * i_row;
+            let mut d_iw = unsafe { stream.alloc::<u8>(i_wbytes) }.unwrap();
+            stream.memcpy_htod(&vec![0x5Au8; i_wbytes], &mut d_iw).unwrap();
+            let (iwp, _) = d_iw.device_ptr(&stream);
+            let mut d_io = unsafe { stream.alloc::<u16>(n) }.unwrap();
+            let (iyp, _) = d_io.device_ptr(&stream);
+            let iq_us = time_us(&stream, 200, || unsafe {
+                stream
+                    .launch_builder(f)
+                    .arg(&iwp)
+                    .arg(&xp)
+                    .arg(&iyp)
+                    .arg(&m_i)
+                    .arg(&n_i)
+                    .arg(&k_i)
+                    .arg(&k_i)
+                    .arg(&zero_i)
+                    .arg(&n_i)
+                    .launch(LaunchConfig {
+                        grid_dim: ig,
+                        block_dim: (32, i_nw as u32, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .expect("launch iq4xs");
+            });
+            eprintln!(
+                "     ↳ 换 IQ4_XS: {iq_us:6.2} µs/发（{:.0}→{:.0} MB/发，省 {:+.2} ms/步）",
+                wbytes as f64 / 1e6,
+                i_wbytes as f64 / 1e6,
+                (us - iq_us) * per_step as f64 / 1000.0
+            );
+        }
         eprintln!(
             "{:<26}{:>6}{:>7}{:>9}{:>10.2}{:>9.0}{:>9.0}{:>10.3}{:>9.2}{:>8}{:>8.3}",
             format!("{tag} [{}]", ty.name()),

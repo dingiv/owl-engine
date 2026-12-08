@@ -1348,8 +1348,17 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
                 .max_context_length_tokens
                 .saturating_add(self.cfg.knobs.gap_reserve)
         );
+        // **Qwen4 内建 MTP 头**（GGUF `blk.N.nextn.*`）：只在选了 mtp 族且
+        // 有深度时建（建了不跑 = 白占 37 MB）。`auto` 也建 —— 它会在 spec
+        // 裁决里落 Mtp（Qwen35 的 MTp 走外部 mtp_dir，不受影响）。
+        let want_qwen4_mtp = self.cfg.knobs.draft.depth > 0
+            && !matches!(
+                self.cfg.knobs.draft.family,
+                owl_shared::config::SpecDraft::Dflash2
+            );
         ModelLoader::new(&mut self.face, self.cfg.knobs.load.clone())
             .mtp_override(self.cfg.knobs.draft.mtp_dir.clone())
+            .build_mtp(want_qwen4_mtp)
             .rope(
                 self.cfg.knobs.rope.clone(),
                 self.cfg.max_context_length_tokens,
@@ -2032,7 +2041,12 @@ pub(crate) fn into_running<D: DeviceClient>(
 /// 每个 active depth 需要 fold(depth 张)+ propose(depth+1 张) + verify(1 张)；
 /// 自适应档两档 = 各自的 fold/propose + 两张 verify。另加 DFlash2 单图 1 张。
 /// 第一张 verify 用 `vface`，其余从本预算里领 ⇒ 预算只算**额外** verify。
-fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize {
+fn fleet_faces(
+    depths: &[usize],
+    dflash_rings: usize,
+    m2_slots: usize,
+    qwen4_mtp_buckets: usize,
+) -> usize {
     // DFlash2 propose + 切档收割图(刀3;非 DFlash2/未切档 = 0)
     // + M2 合批族：**每个批宽各一张批 verify 图 + 一张同宽直折图**
     //   （S3 清理后 per-ring verify/fold 已删；宽度 = {1, 2, max}）。
@@ -2047,6 +2061,8 @@ fn fleet_faces(depths: &[usize], dflash_rings: usize, m2_slots: usize) -> usize 
     // 批宽族：{1,2,max} 各 2 张（verify + 直折 fold）
     let n_widths = if slots > 2 { 3 } else { 2 };
     n += n_widths * 2;
+    // **Qwen4 内建 MTP 的草稿步图**（t = 1..=depth+1 各一张；W20 §38.10）
+    n += qwen4_mtp_buckets;
     n
 }
 
@@ -2727,6 +2743,16 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             load: cfg.knobs.load.clone(),
             // 草稿环境基底(已合入目标几何/硬件档;草稿只覆盖 hd/grp)
             base_env: env,
+            // **Qwen4 内建 MTP**（`blk.nextn.*` 已在模型里）：草稿头不另装检查点，
+            // 只需一个事实 —— `mtp_h` 出口宽度（`hc*hidden`；0 = 非 Qwen4 MTP）。
+            // 模型在 spec 装载**之前**已装好（`rm.model`）⇒ 此处 direct 取事实。
+            qwen4_mtp_h: rm
+                .model
+                .as_any()
+                .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                .and_then(|m| m.mtp.as_ref().map(|t| t.h_cols()))
+                .unwrap_or(0),
+            model: &rm.model,
         },
     )
     .await?;
@@ -2816,8 +2842,13 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRun
         for d in spec.depth_candidates() {
             n += 1; // verify
             n += 1; // fold（单图覆盖全部 rows）
-            if spec.mode == SpecMode::Mtp {
+            // Qwen4 内建 MTP 的草稿步是 **eager**（未入图，L0 阶段）⇒ 不预留
+            // propose 图族；否则每档白扣 (d+1)×64 MiB 的捕获 slab。
+            if spec.mode == SpecMode::Mtp && !spec.is_qwen4_mtp() {
                 n += d + 1; // propose 族
+            }
+            if spec.is_qwen4_mtp() {
+                n += 2; // 草稿步桶形图（t=1 / t=2）
             }
         }
         if crate::state::M2_BATCH_VERIFY && slots > 1 {
@@ -3331,6 +3362,49 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
             crate::state::attach_qwen4_state(&mut pool, &mut face, extra).await?;
         }
+        // ── **Qwen4 MTP 草稿层的 QSA 资源（1 层）**（2026-12-13 W20 / W2）──
+        //
+        // 草稿层与主干的 QSA **同一套核**（`Qwen4Qsa::forward`）⇒ 必须备齐
+        // `ctx.{kv, qsa_cache, qsa_tables}` 三件；KV 来自 `DraftBank::mtp_kvs`
+        // （spec 档已分配），这里补 indexer 侧 cache。indexer cache 与 attention
+        // cache 的**页号空间同尺**由 `attach_qsa_mtp` 断言（施工单 §37.5-2）。
+        if spec.is_qwen4_mtp() {
+            let mtp = q4.mtp.as_ref().ok_or_else(|| {
+                owl_iface::contract::ModelError::Msg(
+                    "spec.draft=mtp 但模型未建 MTP 头（装载时 build_mtp=false？）".into(),
+                )
+            })?;
+            let ix = mtp.indexer_cfg().ok_or_else(|| {
+                owl_iface::contract::ModelError::Msg(
+                    "Qwen4 MTP 层没有 QSA indexer（MTP 必须是 QSA 形态）".into(),
+                )
+            })?;
+            if pool.geom.page % ix.compress != 0 {
+                return Err(owl_iface::contract::ModelError::Msg(format!(
+                    "QSA(mtp): 主块 token 数 {} 不是草稿 compress {} 的整倍",
+                    pool.geom.page, ix.compress
+                )));
+            }
+            let gmax = owl_models::layers::qwen4_qsa::paged::gmax_for_ctx(
+                cfg.max_context_length_tokens.max(1),
+                ix.compress,
+                ix.dim,
+                ix.budget,
+            )
+            .map_err(|e| owl_iface::contract::ModelError::Msg(format!("QSA(mtp): {e}")))?;
+            let plan = crate::state::QsaCachePlan {
+                n_layers: 1,
+                idx_dim: ix.dim,
+                states_per_block: pool.geom.page / ix.compress,
+                compress: ix.compress,
+                ring_size: 8,
+                max_seqs: pool.geom.gdn_slots,
+                dtype: owl_iface::contract::Dtype::F16,
+                gmax,
+            };
+            let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
+            pool.attach_qsa_mtp(&mut face, plan).await?;
+        }
         // **QSA × KVMem 选择/子集视图 = 拒启**（2026-12-05）。
         // QSA 的 selection 是**全序列逻辑位**，经页表翻物理页；选择层把页表
         // 换成"选中页 ++ 新尾部"的视图页链 ⇒ 逻辑位与物理页错位。宁可拒启，
@@ -3517,8 +3591,14 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     } else {
         1
     };
+    // Qwen4 内建 MTP：草稿步的桶形图（t=1 / t=2）。depth>1 未接线（W6）⇒ 只 2 张。
+    let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
+        2
+    } else {
+        0
+    };
     let extra_faces: Vec<DeviceHandle<D>> =
-        (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots))
+        (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots, qwen4_mtp_buckets))
             .filter_map(|_| face.face_clone())
             .collect();
     let mut graphs = GraphFleet::assemble(

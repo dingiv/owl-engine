@@ -250,6 +250,9 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     head_plan: QuantPlan,
     /// **Qwen4 稠密主干计划**（由 `[model] quant` 派生；F16 = 关闭）。
     dense_plan: QuantPlan,
+    /// **Qwen4 GGUF 内建 MTP 头**（`[spec] draft = mtp`/auto ⇒ 建；
+    /// `eval_load` **之前**构造 —— 源释放后没有第二次机会）。
+    build_mtp: bool,
 }
 
 impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
@@ -274,7 +277,15 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             ple_table: owl_shared::config::PleTableTier::Pinned,
             head_plan: QuantPlan::F16,
             dense_plan: QuantPlan::F16,
+            build_mtp: false,
         }
+    }
+
+    /// **建 Qwen4 内建 MTP 头**（`blk.N.nextn.*`）。只在 `[spec] draft = mtp`
+    /// 或 auto 且配置有深度的档打开 —— 建了不跑投机 = 白占 37 MB 显存。
+    pub fn build_mtp(mut self, on: bool) -> Self {
+        self.build_mtp = on;
+        self
     }
 
     /// MTP 头覆盖(`[model].mtp_dir`;None = 检查点自带)
@@ -914,8 +925,15 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             })
         });
         let (mut qmodel, manifest) = if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
-            owl_models::formats::qwen4_load::load_qwen4_gguf_from(
-                g, self.face, &ctx, enable_ple, Some(spec.clone()),
+            // **MTP 头**（`blk.N.nextn.*`）在这里就建：`eval_load` 之后源释放，
+            // 没有第二次装载机会（施工单 §37.5-4）。
+            owl_models::formats::qwen4_load::load_qwen4_gguf_from_ex(
+                g,
+                self.face,
+                &ctx,
+                enable_ple,
+                Some(spec.clone()),
+                self.build_mtp,
             )
             .await?
         } else {
@@ -960,6 +978,46 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             .await?;
             eprintln!("[gguf-bank] 建 bank+attach 前耗时 {:.2}s", tb.elapsed().as_secs_f64());
             qmodel.attach_paged(runtime)?;
+            // ── **MTP 草稿层的第二份 K=E bank**（W20/W4）──
+            //
+            // 必须**在这里**建：源（`Qwen4GgufSource`）与 MTP 的 `PagedSpec`
+            // 都在手，且 `Qwen4Mtp` 是唯一消费者。不建 ⇒ 草稿前向缺专家
+            // （`experts_ready()` 会响亮拒，不是静默垃圾）。
+            if self.build_mtp {
+                // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
+                // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
+                let mtp_spec = owl_models::formats::qwen4_load::qwen4_gguf_mtp_paged_spec(g)?;
+                let declared = qmodel
+                    .mtp
+                    .as_ref()
+                    .and_then(|m| m.paged_spec())
+                    .ok_or_else(|| {
+                        ModelError::Msg(
+                            "MTP 专家 bank: build_mtp=true 但 MTP 未建 / 未声明 paged 专家"
+                                .into(),
+                        )
+                    })?;
+                if declared.quant != mtp_spec.quant {
+                    return Err(ModelError::Msg(format!(
+                        "MTP 专家 bank: 模型声明 {:?} ≠ 文件事实 {:?}",
+                        declared.quant, mtp_spec.quant
+                    )));
+                }
+                // MTP 块号 = trunk 层数（GGUF `blk.{trunk}`；block_count 已含它）
+                let mtp_layer = qmodel.layers.len();
+                let tmb = std::time::Instant::now();
+                let rt = crate::mem::expert_pool::build_qwen4_mtp_bank_gguf(
+                    self.face, g, &local, mtp_spec, mtp_layer,
+                )
+                .await?;
+                eprintln!(
+                    "[gguf-bank.mtp] 建 bank 耗时 {:.2}s（1 层，K=E）",
+                    tmb.elapsed().as_secs_f64()
+                );
+                if let Some(m) = qmodel.mtp.as_mut() {
+                    m.attach_paged(rt)?;
+                }
+            }
         } else if let Some(spec) = paged_for_build {
             let mut runtime = crate::mem::expert_pool::build_qwen4_paged(
                 self.face, dir, &cfg, &local, spec, self.slice,
@@ -1135,13 +1193,22 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             }
         };
         let model: Arc<dyn CausalModel> = Arc::new(qmodel);
+        // **MTP 头事实**（2026-12-13 W15d 立案）：本 GGUF 的 `blk.40.nextn.*`
+        // 就是 MTP 草稿层（`Qwen4GgufSource::mtp_layers() > 0`），但**草稿面还没接**
+        // `qwen4exp`（`gguf spec: 架构 qwen4exp 未接通`）⇒ 现在**不能**把主文件当
+        // `mtp_dir` 报出去：`spec.draft = "auto"` 会挑 mtp 然后装配失败（实测把
+        // 默认档直接弄崩）。待草稿面接通后改一行 = 这里换成
+        // `gguf_src.filter(mtp_layers>0).map(main_path)`。
+        //
+        // 为什么这是 decode 的头号杠杆：没有草稿器 ⇒ **AL = 1.00**（`/debug/metrics`
+        // 的 `decode.step` 计数 = 生成 token 数），若接通 MTP 拿到 AL≈2 就是 +100% t/s。
         Ok(LoadedModel {
             model,
             tokenizer,
             rope,
             spec,
             quant_plan: None,
-            mtp_dir: None,
+            mtp_dir: self.mtp_override.clone(),
             vlm,
             ple,
         })

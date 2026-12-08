@@ -267,6 +267,12 @@ pub const EXPERT_GEMM_ENTRY_Q4K: &str = "owl_gguf_expert_gemm_entry_q4k";
 pub const EXPERT_GEMM_DISP_IQ4XS: &str = "owl_gguf_expert_gemm_disp_iq4xs";
 /// 同上（Q4_K）
 pub const EXPERT_GEMM_DISP_Q4K: &str = "owl_gguf_expert_gemm_disp_q4k";
+/// 专家 GEMM 入口（Q5_K；**Qwen4 MTP 块**的三件专家都是这一型）
+pub const EXPERT_GEMM_Q5K: &str = "owl_gguf_expert_gemm_q5k";
+/// per-entry 档（Q5_K）
+pub const EXPERT_GEMM_ENTRY_Q5K: &str = "owl_gguf_expert_gemm_entry_q5k";
+/// dispatch 序 per-entry 档（Q5_K）
+pub const EXPERT_GEMM_DISP_Q5K: &str = "owl_gguf_expert_gemm_disp_q5k";
 
 /// **专家 MMA 档资产 id**（2026-12-13 W3；`mul_mat_q` 的 MoE 分支，见 P5）
 pub const EXPERT_MMQ_SRC: &str = "cu/gguf/gguf_expert_mmq.cu";

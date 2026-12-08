@@ -378,6 +378,11 @@ impl Qwen4Convention {
         Self { base: base.into() }
     }
 
+    /// 键前缀（`model.language_model`）。MTP 等容器要复制一份同一约定。
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// `layers.*` 之外的全局件（最终 HC mixer）。
     pub fn global_key(&self, local: &str) -> String {
         format!("{}.{local}.weight", self.base)

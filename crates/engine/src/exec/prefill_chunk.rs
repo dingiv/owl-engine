@@ -838,7 +838,25 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // DFlash2:同树多根(hidden + 5 taps;CSE 共享前向零额外计算)。
             // 树根 = concat(hidden, taps)(单根 scoped eval 竞技场回收照旧;
             // 块内切片消费 —— SliceView 作根丢偏移,故不走多根 plain eval)
-            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {                let (h, tp) =
+            // **Qwen4 MTP**：同一条前向的第二出口 = 末层 4-stream 残差（final mixer
+            // **之前**）。它既是本轮 `prefill extend` 的输入，末 chunk 的最后一行
+            // 还会作为 `propose_first` 的种子（`h@(pos-1)`）留在 `seed_hidden` 里。
+            let qmtp = self.spec_rt.is_qwen4_mtp();
+            let mut mtp_h_full: Option<TensorOps> = None;
+            let (hidden_full, prefill_taps) = if qmtp {
+                let q4 = self
+                    .boot
+                    .model
+                    .as_any()
+                    .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                    .filter(|m| m.mtp.is_some())
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "prefill: spec.draft=mtp 但模型未建 MTP 头".into(),
+                    })?;
+                let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
+                mtp_h_full = Some(hh);
+                (last, None)
+            } else if self.spec_rt.tap_count() > 0 {                let (h, tp) =
                     self.boot
                         .model
                         .tapped_hidden(&ci.ids_t, &ctx, &self.spec_rt.dflash_tap_ids);
@@ -877,9 +895,37 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             };
             let d_model = hidden_full.shape()[1];
             let ld = live_diag_begin(host.probes.live_diag);
-            let r_eval = self.eval_root_and_q(&hidden_full, cov_sink.as_ref()).await;
+            // Qwen4 MTP:两根一次求值（共享同一条前向）。覆盖率探针 × 两根未接线
+            // —— 该组合是纯诊断，响亮拒，不静默丢一根。
+            let (hfb, arena1, cov_q, mtp_h_blk) = if let Some(hh) = mtp_h_full.as_ref() {
+                if cov_sink.is_some() {
+                    return Err(ModelError::Msg(
+                        "prefill: 覆盖率探针 × Qwen4 MTP（两根）未接线；请关 select_partial".into(),
+                    ));
+                }
+                let roots: [&TensorOps; 2] = [&hidden_full, hh];
+                let env = self.env();
+                let face = self.graphs.session.face_mut();
+                let outs = owl_models::interpreters::eval_ops_multi_scoped_env(
+                    &roots,
+                    face,
+                    env,
+                    self.boot.tp.as_ref(),
+                )
+                .await;
+                let outs = outs?;
+                if outs.len() != 2 {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!("prefill(Qwen4 MTP): 根数 {} ≠ 2", outs.len()),
+                    });
+                }
+                (outs[0].clone(), Vec::new(), None, Some(outs[1].clone()))
+            } else {
+                let r = self.eval_root_and_q(&hidden_full, cov_sink.as_ref()).await;
+                let (b, a, q) = r?;
+                (b, a, q, None)
+            };
             live_diag_end(ld, base, t);
-            let (hfb, arena1, cov_q) = r_eval?;
             // Q 回读(探针档;设备块当场 free;分析在块边界事件后做)
             if let Some(qs) = cov_q {
                 if let Some(sel) = host.sel.as_deref_mut() {
@@ -1075,6 +1121,24 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 self.prefill_extend(bank, sid, &hfb, t - 1, ids, base)
                     .await?;
             }
+            // **Qwen4 MTP 的 prefill extend**（2026-12-13 W20 续）：把本 chunk 的
+            // `(h_p, x_{p+1}) @ p+1` 灌进草稿 KV —— 没有这一步，草稿层的 attention
+            // 看到的是「前 pos 行全零、visible 却是 pos+1」的表（AL 0.45 的真因）。
+            if let Some(mh) = mtp_h_blk.as_ref() {
+                if let Some(qd) = self
+                    .spec_rt
+                    .drafter
+                    .as_ref()
+                    .and_then(|d| d.qwen4_mtp_arc())
+                {
+                    let ts = std::time::Instant::now();
+                    let sid2 = host.sid;
+                    let bank2 = host.bank_mut()?;
+                    self.qwen4_mtp_extend_chunk(bank2, sid2, &qd, mh, t, ids, base)
+                        .await?;
+                    mrec("prefill.mtp.extend", ts.elapsed());
+                }
+            }
             // S4 ⑤-K3 分相:**末块 token 回读移出本函数**(收割半 `prefill_harvest`)
             // —— 入队半必须零同步(TP 镜像块契约:对端 stage 未入队时读数 = AR 死锁)。
             // **`[probes] logit_dump`**:首 token 的 top-K(**带 id**)。
@@ -1178,6 +1242,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 } else {
                     face.free(&[hb.id]).await?;
                 }
+                // Qwen4 MTP 的种子 = 本 chunk 的 **mtp_h 整块**（`[T, hc*H]`）：
+                // `propose_first` 取它的**末行**（`h@(pos-1)`）配对 anchor。
+                // 与 Qwen35 的 `[1,hidden]` 互斥（两族不同档）。
+                if let Some(mh) = mtp_h_blk.clone() {
+                    seed_keep = Some(mh);
+                }
                 if !keep_hfb {
                     face.free(&[hfb.id]).await?;
                 }
@@ -1199,7 +1269,23 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 && self.spec_rt.tap_count() == 0
                 && base <= BISECT_ROW
                 && BISECT_ROW < base + t;
-            let (tree, prefill_taps) = if bisect_on {
+            // **Qwen4 MTP**（中间块）：同一条前向的第二出口 = `mtp_h`（见末块注）。
+            let qmtp_mid = self.spec_rt.is_qwen4_mtp();
+            let mut mtp_h_mid: Option<TensorOps> = None;
+            let (tree, prefill_taps) = if qmtp_mid {
+                let q4 = self
+                    .boot
+                    .model
+                    .as_any()
+                    .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                    .filter(|m| m.mtp.is_some())
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "prefill: spec.draft=mtp 但模型未建 MTP 头".into(),
+                    })?;
+                let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
+                mtp_h_mid = Some(hh);
+                (last, None)
+            } else if bisect_on {
                 // 诊断：与生产 `last_hidden` **逐式同源**（含 F16 的
                 // fused_add_rmsnorm 原地路）；只额外克隆 l0..l4。单根
                 // concat 求值，避免多 root 改变批/发射边界。
@@ -1294,9 +1380,35 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 (self.boot.model.last_hidden(&ci.ids_t, &ctx), None)
             };
             let ld = live_diag_begin(host.probes.live_diag);
-            let r_eval = self.eval_root_and_q(&tree, cov_sink.as_ref()).await;
+            let (b, arena, cov_q, mtp_h_blk) = if let Some(hh) = mtp_h_mid.as_ref() {
+                if cov_sink.is_some() {
+                    return Err(ModelError::Msg(
+                        "prefill: 覆盖率探针 × Qwen4 MTP（两根）未接线；请关 select_partial".into(),
+                    ));
+                }
+                let roots: [&TensorOps; 2] = [&tree, hh];
+                let env = self.env();
+                let face = self.graphs.session.face_mut();
+                let outs = owl_models::interpreters::eval_ops_multi_scoped_env(
+                    &roots,
+                    face,
+                    env,
+                    self.boot.tp.as_ref(),
+                )
+                .await;
+                let outs = outs?;
+                if outs.len() != 2 {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!("prefill(Qwen4 MTP): 根数 {} ≠ 2", outs.len()),
+                    });
+                }
+                (outs[0].clone(), Vec::new(), None, Some(outs[1].clone()))
+            } else {
+                let r = self.eval_root_and_q(&tree, cov_sink.as_ref()).await;
+                let (b, a, q) = r?;
+                (b, a, q, None)
+            };
             live_diag_end(ld, base, t);
-            let (b, arena, cov_q) = r_eval?;
             if let Some(qs) = cov_q {
                 if let Some(sel) = host.sel.as_deref_mut() {
                     let (pl, pc) = sel.analysis_pair();
@@ -1379,10 +1491,29 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     let bank = host.bank_mut()?;
                     self.prefill_extend(bank, sid, &b, t - 1, ids, base).await?;
                     t_ext += ts.elapsed();
+                } else if let Some(mh) = mtp_h_blk.as_ref() {
+                    // **Qwen4 MTP 的 prefill extend**（中间块；见末块注）
+                    if let Some(qd) = self
+                        .spec_rt
+                        .drafter
+                        .as_ref()
+                        .and_then(|d| d.qwen4_mtp_arc())
+                    {
+                        let ts = std::time::Instant::now();
+                        let sid2 = host.sid;
+                    let bank2 = host.bank_mut()?;
+                    self.qwen4_mtp_extend_chunk(bank2, sid2, &qd, mh, t, ids, base)
+                        .await?;
+                        t_ext += ts.elapsed();
+                    }
                 }
                 let face = self.graphs.session.face_mut();
                 if !keep_b {
                     face.free(&[b.id]).await?;
+                }
+                // `mtp_h` 是第二根（multi_scoped 不回收根）⇒ 显式还
+                if let Some(mh) = mtp_h_blk.as_ref() {
+                    face.free(&[mh.id]).await?;
                 }
                 face.free(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
             }

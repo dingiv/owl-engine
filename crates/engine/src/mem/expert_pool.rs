@@ -328,6 +328,35 @@ pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
     local: &Qwen4Cfg,
     spec: PagedSpec,
 ) -> Result<PagedRuntime, ModelError> {
+    build_qwen4_paged_gguf_layers(face, src, local, spec, None).await
+}
+
+/// **MTP 草稿层的专家 bank（第二份 K=E）**（2026-12-13 W20 / W4）。
+///
+/// 形态与主干**完全同路**（`build_qwen4_paged_gguf` 的单层版）：MTP 的 256 个
+/// 路由专家在 GGUF 里就是 `blk.{trunk}.ffn_{gate,up,down}_exps`，行/字节/类型
+/// 逐项由 `expert_facts` 给。不建 bank ⇒ 前向**静默缺专家**（施工单 §37.5-5）。
+///
+/// 只建 1 层（`PagedRuntime.layers.len() == 1`，`Qwen4Mtp::attach_paged` 会验）。
+pub(crate) async fn build_qwen4_mtp_bank_gguf<D: DeviceClient>(
+    face: &mut D,
+    src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+    mtp_layer: usize,
+) -> Result<PagedRuntime, ModelError> {
+    build_qwen4_paged_gguf_layers(face, src, local, spec, Some(mtp_layer)).await
+}
+
+/// 共用体：`mtp_layer = None` ⇒ 主干全部 `num_hidden_layers` 层；
+/// `Some(l)` ⇒ **只建那一层**（MTP，GGUF 的 `blk.{trunk}`）。
+async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
+    face: &mut D,
+    src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+    mtp_layer: Option<usize>,
+) -> Result<PagedRuntime, ModelError> {
     let t = &local.text;
     let layers_n = t.num_hidden_layers;
     let h = t.hidden_size;
@@ -348,10 +377,15 @@ pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
         )));
     }
     let kv = src.kv();
-    let mut out = Vec::with_capacity(layers_n);
+    // 本次要建的层号：主干 = 0..n；MTP = 单层（`blk.{trunk}`）
+    let layer_ids: Vec<usize> = match mtp_layer {
+        Some(l) => vec![l],
+        None => (0..layers_n).collect(),
+    };
+    let mut out = Vec::with_capacity(layer_ids.len());
     let mut slot_total = 0usize;
     let (mut t_alloc, mut t_htod, mut t_state, mut t_map) = (0f64, 0f64, 0f64, 0f64);
-    for l in 0..layers_n {
+    for l in layer_ids {
         let tag = |what: &str| format!("paged.gguf.{what}.{l}");
         // 三投影的整张 3D 字节（= 槽 bank 的逐槽整块序列）
         let mut parts: Vec<(Bytes, usize, usize, TensorOps)> = Vec::with_capacity(3);
@@ -425,8 +459,13 @@ pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
     }
     // 分相直出（测试构建里 `log_info!` 被编译期剔除 ⇒ 装载账必须 eprintln）
     eprintln!(
-        "[gguf-bank] {layers_n} 层 × E{e}→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
+        "[gguf-bank{}] {} 层 × E{e}→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
          · state {t_state:.2}s · map {t_map:.2}s",
+        match mtp_layer {
+            Some(l) => format!(".mtp{l}"),
+            None => String::new(),
+        },
+        out.len(),
         slot_total as f64 / (1u64 << 30) as f64
     );
     Ok(PagedRuntime { spec, layers: out })

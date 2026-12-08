@@ -1126,6 +1126,20 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         t_propose += ts.elapsed();
                         self.ingress.tspec()?.spec_drafts_host = Some(d);
                     }
+                } else if let Some(q4) = self
+                    .device
+                    .dev
+                    .spec_rt
+                    .drafter
+                    .as_ref()
+                    .and_then(|d| d.qwen4_mtp_arc())
+                {
+                    // **Qwen4 内建 MTP**（W20/W5）：extend 步（+ depth>1 的链步）
+                    // 直接吃 verify 图的 `mtp_h` 槽；无 propose 图（先跑通 L0）。
+                    let ts = std::time::Instant::now();
+                    let d = self.qwen4_mtp_propose_round(q4, m, &toks, pos, depth).await?;
+                    t_propose += ts.elapsed();
+                    self.ingress.tspec()?.spec_drafts_host = Some(d);
                 } else if self.device.dev.graphs.has_propose(depth) {
                     let ts = std::time::Instant::now();
                     let d = self.propose_graph_step(m, &toks, pos, depth).await?;

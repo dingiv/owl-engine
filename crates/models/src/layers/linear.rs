@@ -135,6 +135,13 @@ pub(crate) fn gguf_quant_gemm(
         }
         other => (xs, other),
     };
+    // **m ≤ 8 verify GEMM 已试并撤回**（2026-12-13 W17 负结果）：
+    // 自写"一个 warp 一行权重 × m 行"的 MMVQ 扩展档（`gguf_gemm_m8.cu`）在
+    // **台子上**比"逐行 MMVQ × m"省 25~57%，但台子的对照基座本身是错的
+    // （grid.y 该是 m 却给了 1 ⇒ 只读一遍权重），真机一挂就现形：
+    // `spec.verify.step` **15.65 → 17.80 ms**、e2e 投机档 104/110 → 98/109 t/s。
+    // ⇒ int8-MMA 的 `mmq2_*_j8` 在本机 verify 形状上仍是**最快档**（它读一遍
+    // 权重走张量核，自写 MMVQ 扩展只有 ~443 GB/s）。别再写第二版 MMVQ 扩展。
     // **head 版 int8-MMA MMQ**(W-2f;§21 之后的唯一大杠杆):权重块字节直读 +
     // 激活量化成 `block_q8_1_mmq` ⇒ `mma.sync.m16n8k16.s8`。
     //

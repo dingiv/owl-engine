@@ -137,6 +137,20 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_entry_body(
     }
 }
 
+// **Q5_K 档**（2026-12-13 W20）：Qwen4 GGUF 的 **MTP 块**（`blk.{trunk}`）三件
+// 专家都是 Q5_K（主干是 IQ4_XS/Q4_K）⇒ 本族必须有 Q5_K 实例，否则草稿层
+// 的 MoE 当场响亮拒（`owl_gguf_expert_gemm_disp: Q5_K 未移植`）。
+extern "C" __global__ void owl_gguf_expert_gemm_entry_q5k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry_body<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+                                    vec_dot_q5_K_q8_1>(weights, xq, route, src_row, out,
+                                                       entries, rows, k, k_padded, out_off,
+                                                       out_ld, gsrc);
+}
+
 extern "C" __global__ void owl_gguf_expert_gemm_entry_iq4xs(
     const void * __restrict__ weights, const void * __restrict__ xq,
     const float * __restrict__ route, const float * __restrict__ src_row,
@@ -157,6 +171,16 @@ extern "C" __global__ void owl_gguf_expert_gemm_entry_q4k(
                                     vec_dot_q4_K_q8_1>(weights, xq, route, src_row, out,
                                                        entries, rows, k, k_padded, out_off,
                                                        out_ld, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_q5k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ off, const float * __restrict__ src_row,
+    __half * __restrict__ out, int n, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_body<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+                              vec_dot_q5_K_q8_1>(weights, xq, off, src_row, out, n, entries,
+                                                 rows, k, k_padded, out_off, out_ld, gsrc);
 }
 
 extern "C" __global__ void owl_gguf_expert_gemm_iq4xs(
@@ -232,6 +256,16 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_disp_body(
     if (lane == 0) {
         out[(size_t) entry * out_ld + out_off + row] = __float2half(value);
     }
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_disp_q5k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ off, const float * __restrict__ src_row,
+    __half * __restrict__ out, int n, int entries, int rows, int k, int k_padded,
+    int out_off, int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_disp_body<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+                                   vec_dot_q5_K_q8_1>(weights, xq, off, src_row, out, n, entries,
+                                                      rows, k, k_padded, out_off, out_ld, gsrc);
 }
 
 extern "C" __global__ void owl_gguf_expert_gemm_disp_iq4xs(
