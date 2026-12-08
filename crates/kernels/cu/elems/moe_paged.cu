@@ -38,7 +38,7 @@
 #define OWL_PAGED_MAX_E 1024
 #define OWL_PAGED_MAX_K 1024
 /// copy 核的行内分段数（grid.x = E × SPLIT；见核内注释）
-#define OWL_PAGED_COPY_SPLIT 4
+#define OWL_PAGED_COPY_SPLIT 16
 
 // ── ① 设备端落户（单 block；thread 0 串行写状态，计数走 shared 原子）──────
 //
@@ -155,7 +155,10 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
         for (int i = 0; i < need_n; ++i) {
             const int x = order[i];
             const int s = (int)res_slot[x];
-            if (s >= 0 && s < k && !used[s]) {
+            // **双向一致才认命中**（2026-12-12）：多波档的空闲槽改嫁时若漏清旧
+            // `res_slot`，下一轮单波会在这里把「槽里是别人的权重」当成命中。
+            // 多波 ① 早已双向校验；单波这条也补上，状态脏时按 miss 重建。
+            if (s >= 0 && s < k && ((int)res_expert[s] == x) && !used[s]) {
                 used[s] = 1;
                 waves[x] = 0u;
                 step_slot[x] = (unsigned)s;
@@ -270,6 +273,13 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             const int x = nnew_list[i];
             if (fi < nfree) {
                 const int s = free_slots[fi++];
+                // **空闲槽改嫁必须清旧主**（2026-12-12）：旧 expert 本步未路由，
+                // 但它的 `res_slot` 仍指着 s；不清就会在下一步被单波误认命中
+                // （实测：prefill 多波 → decode 前几 token 后突然换专家，输出分叉）。
+                const unsigned old = res_expert[s];
+                if (old != 0xFFFFFFFFu && (int)old < e && (int)old != x) {
+                    res_slot[old] = 0xFFFFFFFFu;
+                }
                 res_slot[x] = (unsigned)s;
                 res_expert[s] = (unsigned)x;
                 step_slot[x] = (unsigned)s;
@@ -423,7 +433,10 @@ extern "C" __global__ void owl_moe_paged_copy(
     // 切成 4 段 + 4 深展开 ⇒ 在途字节 ×4，目标贴近链路带宽（~20 GB/s）。
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    const unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
+    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
+    chunk = (chunk + 15ull) & ~15ull;
     const unsigned long long lo = (unsigned long long)part * chunk;
     const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
     if (lo >= hi) return;
@@ -705,7 +718,10 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
 
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    const unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
+    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
+    chunk = (chunk + 15ull) & ~15ull;
     const unsigned long long lo = (unsigned long long)part * chunk;
     const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
     if (lo >= hi) return;
@@ -728,5 +744,176 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
     for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
          i += (unsigned long long)nthreads) {
         dst[i] = src[i];
+    }
+}
+
+// ── ⑨ AWQ 九段 **ring 复制**（2026-12-12 第二刀）────────────────────────
+//
+// 与 `owl_moe_paged_copy_awq` 同九段/同分段/同 16B 路径；差别只在**源**：
+// 源是 host 的 `experts[batch*R + slot]`，目标是 ring 的第 `slot` 行。
+// 不读 plan/waves/state —— 供 prefill 的 ring 批处理用（copy(batch+1)
+// 与 GEMM(batch) 在两条流上重叠）。
+extern "C" __global__ void owl_moe_paged_copy_awq_ring(
+    const unsigned* __restrict__ experts,   // [P] host expert ids
+    const __half* __restrict__ dep,         // 不解引用：执行边（流路由）
+    const unsigned char* __restrict__ hg,
+    const unsigned char* __restrict__ hu,
+    const unsigned char* __restrict__ hd,
+    const unsigned char* __restrict__ hgs,
+    const unsigned char* __restrict__ hus,
+    const unsigned char* __restrict__ hds,
+    const unsigned char* __restrict__ hgz,
+    const unsigned char* __restrict__ huz,
+    const unsigned char* __restrict__ hdz,
+    unsigned char* __restrict__ dg,
+    unsigned char* __restrict__ du,
+    unsigned char* __restrict__ dd,
+    unsigned char* __restrict__ dgs,
+    unsigned char* __restrict__ dus,
+    unsigned char* __restrict__ dds,
+    unsigned char* __restrict__ dgz,
+    unsigned char* __restrict__ duz,
+    unsigned char* __restrict__ ddz,
+    const unsigned long long bg,
+    const unsigned long long bu,
+    const unsigned long long bd,
+    const unsigned long long bgs,
+    const unsigned long long bus,
+    const unsigned long long bds,
+    const unsigned long long bgz,
+    const unsigned long long buz,
+    const unsigned long long bdz,
+    const int e, const int batch, const int count, const int r, const int ring_off) {
+    const int local = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
+    const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
+    if (local >= count) return;
+    const int ex = (int)experts[(size_t)batch * (size_t)count + (size_t)local];
+    const int slot = ring_off + local;
+    if (ex < 0 || ex >= e) return;
+
+    const unsigned char* src;
+    unsigned char* dst;
+    unsigned long long bytes;
+    switch (blockIdx.y) {
+        case 0: src = hg;  dst = dg;  bytes = bg;  break;
+        case 1: src = hu;  dst = du;  bytes = bu;  break;
+        case 2: src = hd;  dst = dd;  bytes = bd;  break;
+        case 3: src = hgs; dst = dgs; bytes = bgs; break;
+        case 4: src = hus; dst = dus; bytes = bus; break;
+        case 5: src = hds; dst = dds; bytes = bds; break;
+        case 6: src = hgz; dst = dgz; bytes = bgz; break;
+        case 7: src = huz; dst = duz; bytes = buz; break;
+        default: src = hdz; dst = ddz; bytes = bdz; break;
+    }
+    if (bytes == 0) return;
+    src += (unsigned long long)ex * bytes;
+    dst += (unsigned long long)slot * bytes;
+
+    const int tid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
+    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
+    chunk = (chunk + 15ull) & ~15ull;
+    const unsigned long long lo = (unsigned long long)part * chunk;
+    const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
+    if (lo >= hi) return;
+    const unsigned long long stride = 16ull * (unsigned long long)nthreads;
+    unsigned long long off = lo + (unsigned long long)tid * 16ull;
+    for (; off + 4ull * stride <= hi; off += 4ull * stride) {
+        const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
+        const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+        const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+        const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+        *reinterpret_cast<uint4*>(dst + off) = a;
+        *reinterpret_cast<uint4*>(dst + off + stride) = b;
+        *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
+        *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+    }
+    for (; off + 16ull <= hi; off += stride)
+        *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
+    for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
+         i += (unsigned long long)nthreads)
+        dst[i] = src[i];
+}
+
+// ── ⑨b ring 的 **bounds 感知 silu·mul**（2026-12-12）────────────────────
+//
+// `expert_waves_map` 每批只写 bounds 覆盖的行，但普通 `owl_silu_and_mul_f16`
+// 会对整个 [entries, I] 再算一遍 —— R=8 时 8 批 = 8 倍冗余。本核只遍历
+// 本批 `slot_map[y]` 的 [start,end) 行；空槽早退。算术与
+// `owl_silu_and_mul_f16` 逐位相同（half2 + float 中间）。
+extern "C" __global__ void owl_moe_paged_silu_mul_map_f16(
+    const __half* __restrict__ g,
+    const __half* __restrict__ u,
+    const float* __restrict__ bounds,   // [2*slots] 每槽 [start,end)
+    const unsigned* __restrict__ slot_map, // [slots]
+    __half* __restrict__ out,
+    const int n, const int rows, const int slots) {
+    const int y = (int)blockIdx.y;
+    if (y >= slots) return;
+    if (slot_map[y] >= (unsigned)slots) return;
+    const int start = (int)bounds[2 * y];
+    const int end = (int)bounds[2 * y + 1];
+    if (start >= end || start >= n) return;
+    const int stop = (end < n) ? end : n;
+    const int stride = (int)blockDim.x * 2;
+    for (int m = start; m < stop; ++m) {
+        for (int c = (int)blockIdx.x * stride + (int)threadIdx.x * 2; c + 1 < rows; c += (int)gridDim.x * stride) {
+            const __half2 gv = *reinterpret_cast<const __half2*>(g + (size_t)m * rows + c);
+            const __half2 uv = *reinterpret_cast<const __half2*>(u + (size_t)m * rows + c);
+            const float2 gf = __half22float2(gv);
+            const float2 uf = __half22float2(uv);
+            float2 r;
+            r.x = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
+            r.y = (gf.y / (1.0f + expf(-gf.y))) * uf.y;
+            *reinterpret_cast<__half2*>(out + (size_t)m * rows + c) = __floats2half2_rn(r.x, r.y);
+        }
+    }
+}
+
+// ── ⑩ ring/prefill 的 bounds + slot_map 生成（2026-12-12 第二刀）────────
+//
+// mode 0（resident）：`experts` = res_expert[K]，逐槽校验 res_slot；
+//                     valid → bounds=off[expert]，slot_map=槽号。
+// mode 1（host batch）：`experts` = host_experts[P]；本批
+//                     [batch*count, +count) 映到 ring 的
+//                     [ring_off, ring_off+count) 半区；其余槽空。
+// 输出 `bounds[2*s]` 与 `slot_map[s]`；空槽两值都清零，map GEMM 早退。
+extern "C" __global__ void owl_moe_paged_map_from_list(
+    const unsigned* __restrict__ experts,
+    const unsigned* __restrict__ res_slot,
+    const float* __restrict__ off,
+    float* __restrict__ bounds,
+    unsigned* __restrict__ slots,
+    const int n, const int s, const int batch, const int count,
+    const int ring_off, const int mode) {
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= s) return;
+    int ex = -1;
+    int slot = -1;
+    if (mode == 0) {
+        if (i < n) {
+            ex = (int)experts[i];
+            if (ex >= 0 && res_slot[ex] == (unsigned)i) slot = i;
+        }
+    } else {
+        const int local = i - ring_off;
+        if (local >= 0 && local < count) {
+            const int j = batch * count + local;
+            if (j < n) {
+                ex = (int)experts[j];
+                slot = i;
+            }
+        }
+    }
+    if (slot >= 0 && ex >= 0) {
+        bounds[2 * i] = off[ex];
+        bounds[2 * i + 1] = off[ex + 1];
+        slots[i] = (unsigned)slot;
+    } else {
+        bounds[2 * i] = 0.0f;
+        bounds[2 * i + 1] = 0.0f;
+        slots[i] = 0u;
     }
 }

@@ -497,6 +497,9 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0)),
+        "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0)),
+        "elems.moe_paged_map_from_list" => elems::moe_paged_map_from_list(ax(0)),
+        "elems.moe_paged_silu_mul_map_f16" => elems::moe_paged_silu_mul_map(ax(0), ax(1)),
         "elems.moe_paged_slot_ids_f32" => elems::moe_paged_slot_ids_f32(ax(0), ax(1) != 0),
         "elems.moe_paged_slot_ids_f32_awq" => {
             elems::moe_paged_slot_ids_f32_awq(ax(0), ax(1) != 0)
@@ -4224,12 +4227,13 @@ pub mod elems {
     }
 
     /// **MoE expert W4A8 两波 GEMM**：grid.y = 波内行数（`waves`）。
+    /// 几何 = v2（BM32/BN32/block128），与 grouped v2 同 body。
     pub fn w4a8_map(shapes: &[Vec<usize>], waves: usize, rows: usize) -> KernelPick {
         assert!(waves >= 1 && rows >= 8, "w4a8_map: waves/rows 非法");
         let _ = shapes;
         KernelPick::of::<crate::ops::elems::MoeExpertGemmW4a8MapF16>(Shape {
-            grid: (rows.div_ceil(GEMM_I8W_A16_TC_MT_BN) as u32, waves as u32, 1),
-            block: (256, 1, 1),
+            grid: (rows.div_ceil(32) as u32, waves as u32, 1),
+            block: (128, 1, 1),
             smem: 0,
         })
     }
@@ -4639,7 +4643,9 @@ pub mod elems {
 
     /// `owl_moe_paged_copy`：grid = (E × SPLIT, 6)
     /// （6 = 三段权重 + 三段 scale；SPLIT = 行内 4 段，抬在途 load）。
-    pub const MOE_PAGED_COPY_SPLIT: usize = 4;
+    /// ⚠️ 必须与 `cu/elems/moe_paged.cu` 的 `OWL_PAGED_COPY_SPLIT` 同值：
+    /// grid.x 用它算，核内用它算 part；只改一边会静默只搬一部分槽。
+    pub const MOE_PAGED_COPY_SPLIT: usize = 16;
 
     pub fn moe_paged_copy(experts: usize) -> KernelPick {
         assert!(
@@ -4661,6 +4667,42 @@ pub mod elems {
         );
         KernelPick::of::<crate::ops::elems::MoePagedCopyAwq>(Shape {
             grid: ((experts * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_map_from_list`：128 thread/block，grid = ceil(s/128)。
+    pub fn moe_paged_map_from_list(slots: usize) -> KernelPick {
+        assert!(
+            (1..=MOE_PAGED_MAX_K).contains(&slots),
+            "MoE paged map 要求 s ∈ [1,{MOE_PAGED_MAX_K}]（得 {slots}）"
+        );
+        KernelPick::of::<crate::ops::elems::MoePagedMapFromList>(Shape {
+            grid: (slots.div_ceil(128) as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_silu_mul_map_f16`：grid=(ceil(rows/512), slots)，block 256。
+    pub fn moe_paged_silu_mul_map(rows: usize, slots: usize) -> KernelPick {
+        assert!(rows > 0 && slots > 0, "silu_mul_map: rows/slots 非法");
+        KernelPick::of::<crate::ops::elems::MoePagedSiluMulMapF16>(Shape {
+            grid: (rows.div_ceil(512) as u32, slots as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_copy_awq_ring`：grid = (R × SPLIT, 9)。
+    pub fn moe_paged_copy_awq_ring(ring_slots: usize) -> KernelPick {
+        assert!(
+            (1..=MOE_PAGED_MAX_K).contains(&ring_slots),
+            "MoE paged copy(awq ring) 要求 R ∈ [1,{MOE_PAGED_MAX_K}]（得 {ring_slots}）"
+        );
+        KernelPick::of::<crate::ops::elems::MoePagedCopyAwqRing>(Shape {
+            grid: ((ring_slots * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
             block: (256, 1, 1),
             smem: 0,
         })

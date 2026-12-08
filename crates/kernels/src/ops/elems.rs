@@ -1510,7 +1510,7 @@ pub struct MoeExpertGemmW4a8MapF16;
 #[kernel_tags("dom.elem", "role.gemm", "phase.prefill", "quant.w4a8", "quant.awq")]
 impl KernelSpec for MoeExpertGemmW4a8MapF16 {
     const ENTRY: &'static str = "owl_moe_expert_gemm_w4a8_map_f16";
-    const SRC: &'static str = "cu/elems/moe_expert_w4a8.cu";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a8_v2.cu";
     const PARAMS: &'static [Param] = &[
         Param::t_in("xe", Dtype::I8, 2),
         Param::t_in("xs", Dtype::F32, 1),
@@ -2035,6 +2035,96 @@ impl KernelSpec for MoePagedCopyAwq {
 }
 
 pub static MOE_PAGED_COPY_AWQ: KernelMeta = meta_of::<MoePagedCopyAwq>();
+
+/// `owl_moe_paged_copy_awq_ring` —— 第二刀：按 host expert 列表把 AWQ 九段
+/// 复制到 ring 的第 `slot` 行；不碰 plan/state。
+pub struct MoePagedCopyAwqRing;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedCopyAwqRing {
+    const ENTRY: &'static str = "owl_moe_paged_copy_awq_ring";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("experts", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::F16, 0),
+        Param::t_in("host_gate", Dtype::U8, 0),
+        Param::t_in("host_up", Dtype::U8, 0),
+        Param::t_in("host_down", Dtype::U8, 0),
+        Param::t_in("host_gate_scale", Dtype::BF16, 0),
+        Param::t_in("host_up_scale", Dtype::BF16, 0),
+        Param::t_in("host_down_scale", Dtype::BF16, 0),
+        Param::t_in("host_gate_zp", Dtype::U32, 0),
+        Param::t_in("host_up_zp", Dtype::U32, 0),
+        Param::t_in("host_down_zp", Dtype::U32, 0),
+        Param::t_out("ring_gate", Dtype::U8, 0),
+        Param::t_inout("ring_up", Dtype::U8, 0),
+        Param::t_inout("ring_down", Dtype::U8, 0),
+        Param::t_inout("ring_gate_scale", Dtype::BF16, 0),
+        Param::t_inout("ring_up_scale", Dtype::BF16, 0),
+        Param::t_inout("ring_down_scale", Dtype::BF16, 0),
+        Param::t_inout("ring_gate_zp", Dtype::U32, 0),
+        Param::t_inout("ring_up_zp", Dtype::U32, 0),
+        Param::t_inout("ring_down_zp", Dtype::U32, 0),
+        Param::sz("bg"), Param::sz("bu"), Param::sz("bd"),
+        Param::sz("bgs"), Param::sz("bus"), Param::sz("bds"),
+        Param::sz("bgz"), Param::sz("buz"), Param::sz("bdz"),
+        Param::i32("e"), Param::i32("batch"), Param::i32("count"), Param::i32("r"),
+        Param::i32("ring_off"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_COPY_AWQ_RING: KernelMeta = meta_of::<MoePagedCopyAwqRing>();
+
+/// `owl_moe_paged_map_from_list` —— 第二刀：resident 槽 / host batch 的
+/// `bounds[2s] + slot_map[s]` 生成（空槽清零，map GEMM 早退）。
+pub struct MoePagedMapFromList;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedMapFromList {
+    const ENTRY: &'static str = "owl_moe_paged_map_from_list";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("experts", Dtype::U32, 1),
+        Param::t_in("res_slot", Dtype::U32, 1),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_out("bounds", Dtype::F32, 1),
+        Param::t_inout("slots", Dtype::U32, 1),
+        Param::i32("n"), Param::i32("s"), Param::i32("batch"),
+        Param::i32("count"), Param::i32("ring_off"), Param::i32("mode"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_MAP_FROM_LIST: KernelMeta = meta_of::<MoePagedMapFromList>();
+
+/// `owl_moe_paged_silu_mul_map_f16` —— 只对本批 bounds 内的行做 silu(g)⊙u。
+pub struct MoePagedSiluMulMapF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedSiluMulMapF16 {
+    const ENTRY: &'static str = "owl_moe_paged_silu_mul_map_f16";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("g", Dtype::F16, 2),
+        Param::t_in("u", Dtype::F16, 2),
+        Param::t_in("bounds", Dtype::F32, 1),
+        Param::t_in("slot_map", Dtype::U32, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("slots"),
+    ];
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_SILU_MUL_MAP_F16: KernelMeta = meta_of::<MoePagedSiluMulMapF16>();
+
+
+
+
 
 /// `owl_moe_paged_slot_ids_f32_awq` —— 同 `MoePagedSlotIdsF32`，`dep` 槽换
 /// U8（AWQ 的 copy 输出是 nibble 块）。执行边只取指针，核完全同一份。

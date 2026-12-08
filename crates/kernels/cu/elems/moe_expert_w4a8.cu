@@ -312,33 +312,6 @@ extern "C" __global__ void owl_moe_expert_gemm_w4a8_f16(
     }
 }
 
-/// 两波档（`bounds[2*y]` + `slot_map[y]`；与 `_w4a16_map` 同 wrapper）。
-extern "C" __global__ void owl_moe_expert_gemm_w4a8_map_f16(
-    const signed char* __restrict__ xe, const float* __restrict__ xs,
-    const float* __restrict__ bounds, const unsigned char* __restrict__ w,
-    const unsigned short* __restrict__ s, const unsigned* __restrict__ zp,
-    const unsigned* __restrict__ slot_map, const int n, const int rows, const int cols,
-    const int groups, const int e, const unsigned* __restrict__ row_map,
-    const float* __restrict__ src_row, __half* __restrict__ ye, const int scatter,
-    const int gsrc) {
-    const int y = (int)blockIdx.y;
-    const int ex = (int)slot_map[y];
-    if (ex >= e) return;
-    const int start = (int)bounds[2 * y];
-    const int end = (int)bounds[2 * y + 1];
-    if (start >= end || start >= n) return;
-    const int stop = (end < n) ? end : n;
-    const unsigned char* we = w + (size_t)ex * rows * (size_t)(cols / 2);
-    const unsigned short* se = s + (size_t)ex * rows * (size_t)groups;
-    const unsigned* ze = zp + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
-    const int block_n = (int)blockIdx.x * OWL_W8_BN;
-    for (int m = start; m < stop; m += OWL_W8_BM) {
-        const int cnt = min(OWL_W8_BM, stop - m);
-        owl_w4a8_tile_body(we, se, ze, xe, xs, rows, cols, groups, m, cnt, block_n, ye,
-                           scatter ? row_map : nullptr, gsrc ? src_row : nullptr);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // per-token int8 激活量化（MoE 用；**无全局因子** —— 与 dense W4A8 的
 // `quant_int8_row` 同量化式，只是不需要 marlin 的 int16 归一化因子）。
