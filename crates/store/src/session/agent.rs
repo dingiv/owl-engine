@@ -102,8 +102,17 @@ pub struct AgentSession {
     pub position_epoch: u32,
     /// E5:LRU 逐出账(SessionTable.tick 触达时间;越小越老)
     /// MTP 草稿链块链(E5-M2b):独立页池的第二链;mtp 模式由
-    /// propose 路径 ensure_for_len,与 target 链同步跨 turn 存续
+    /// propose 路径 ensure_for_len,与 target 链同步跨 turn 存续。
+    ///
+    /// ⚠️ **例外:临时会话(`ephemeral`)turn 末即还**（2026-12-13）——
+    /// 草稿链页池只有一条满 ctx 的量（`mtp_pages = nb`），而它不可按内容
+    /// 复用（依赖 hidden）⇒ 客户端没给会话 id 的请求留着它毫无用处，只会
+    /// 把池吃干（实测 3 个 ~2k turn 后 `mtp 链:KV 块池纯分配不足`，之后
+    /// 每个请求都失败）。见 `StatePool::mtp_block_bytes` 与 §41.7。
     pub mtp_block_table: Vec<u32>,
+    /// **临时会话**（客户端 `submit(session=None)` 自动开的）：本 turn 收尾
+    /// 即还草稿链（target 链仍交缓存面，供内容身份跨请求命中）。
+    pub ephemeral: bool,
     // (S2b:GDN 行不再是会话资源 —— 行随 **turn** 借还,见 `ActiveTurn.gdn_slot`
     //  与 `StateStore::{borrow_row, return_row}`;会话只剩身份 + token 历史)
     /// E5:LRU 触达时间(SessionTable.tick;越小越老,逐出候选)
@@ -154,6 +163,7 @@ impl AgentSession {
             block_hashes: Vec::new(),
             local_chain: false,
             mtp_block_table: Vec::new(),
+            ephemeral: false,
             last_use: 0,
             tail_snap: None,
             tail_at: None,

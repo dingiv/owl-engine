@@ -53,6 +53,7 @@ use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
 use owl_models::TensorOps;
 
 use crate::graph_plan::f32b;
+use owl_models::ops::PlanNode as _;
 use crate::Result;
 
 
@@ -1011,6 +1012,72 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             rope: &rope,
             tp: tp.as_ref(),
         };
+        // ── ① **洞行播种**（位置 `base`，2026-12-13 修）──────────────────────
+        //
+        // 位置 `base` 的草稿 KV 行需要 `(h_{base-1}, x_base)` 配对：
+        // * 首 chunk(base=0)：`h_{-1}` 不存在（llama.cpp 同样从 pos=1 起链）；
+        // * 后续 chunk：上一 chunk 的末行 h 不在本函数手里（跨 chunk 接力未做）。
+        //
+        // **旧实现直接跳过这一行 ⇒ 它永远是池里上一任页的内容**（草稿链页在会话
+        // 之间复用，池只在 boot 期清零）。草稿的 attention 按 `lens = pos+1`
+        // 把这一行**读进去**，脏值量级又随 boot 的页分配顺序变 ⇒
+        // **同一 prompt/深度下 AL 跨 boot 不可复现**（实测 0.869 vs 0.947，
+        // 而目标输出逐位相同 ⇒ 不确定的只是草稿）。
+        //
+        // 这里用 `h = 0` 给它播种：确定性、量级同分布（首 chunk 的 h_{-1} 本来就是 0），
+        // 且只需一行（t=1、`want_token=false`，多一次 K/V 写 + 一次 MTP 前向）。
+        // 正解 = 跨 chunk 接力（llama.cpp `pending_h`，W24 待办）：把上一 chunk
+        // 末行 h 与本 chunk 首 token 拼成一行，届时本步可以删掉。
+        let zero_h = TensorOps::zeros(io.dtype, vec![1, io.cols]);
+        // ── ①a **新链起点：把 indexer 的 carry 尾巴清零**（2026-12-13）────
+        //
+        // `qsa_mtp` 的 `carry/carry_len`（跨 chunk raw-K tail，`[S,3,idx_dim]`）
+        // 是**池内常驻小账**：boot 时清零，但**跨会话复用**（per seq 槽）。
+        // 不清就继承上一任会话的尾 K ⇒ 索引器选出不同的压缩组 ⇒ 草稿不同。
+        // 实测同 boot 内同一 prompt：先跑代码 0.932、再跑中文后变 0.882
+        // （目标输出逐位不变 ⇒ 脏的只是草稿）；跨 boot 的 0.932/0.855 同源。
+        //
+        // 判据 = **本会话的草稿链是新建的**（`mtp_block_table` 为空）：此时草稿
+        // 与上一任会话没有任何关系，carry 必须从 0 起步；显式会话的第二轮起
+        // 保留链（carry 是上一轮的尾，本来就该继承）。
+        let fresh_chain = bank
+            .session(sid)
+            .map(|s| s.mtp_block_table.is_empty())
+            .unwrap_or(true);
+        if fresh_chain {
+            for t in [&io.qsa.carry_len, &io.qsa.carry] {
+                let n: usize = t.shape().iter().product();
+                let bytes = n * t.dtype().size_bytes();
+                let blk = match t.op() {
+                    owl_models::ops::Op::Block { id } => Bytes::new(*id, bytes, Dtype::U8, 2),
+                    _ => {
+                        return Err(ModelError::EngineInvariant {
+                            what: "Qwen4 MTP extend: carry 不是池块叶（池契约变更？）".into(),
+                        })
+                    }
+                };
+                self.graphs
+                    .session
+                    .face_mut()
+                    .memset_zero(&blk, bytes)
+                    .await?;
+            }
+            crate::exec::mcnt("prefill.mtp.extend.fresh", 1);
+        }
+        let (_tok_hole, res_hole) = draft_steps(
+            self.graphs.session.face_mut(),
+            &st,
+            &io,
+            None,
+            &zero_h,
+            &ids[0..1],
+            base,
+            false,
+        )
+        .await?;
+        self.graphs.session.face_mut().free(&[res_hole.id]).await?;
+        crate::exec::mcnt("prefill.mtp.extend.hole", 1);
+        // ── ② 本 chunk 的 `(h_p, x_{p+1}) @ p+1` ────────────────────────────
         let (_tok, res) = draft_steps(
             self.graphs.session.face_mut(),
             &st,

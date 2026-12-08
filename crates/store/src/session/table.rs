@@ -198,6 +198,10 @@ impl SessionTable {
     /// ⇒ 建会话不再有"格耗尽"这条路,也不再需要"LRU 逐出会话"来腾格。
     /// 能挂多少会话只受**缓存面 + 宿主预算**约束(§2.3 的目标形态)。
     pub fn get_or_create(&mut self, id: Option<u64>) -> Result<(u64, &mut AgentSession)> {
+        // **临时会话**（`id == None` = 客户端没给会话 id ⇒ 不会有下一轮）：
+        // turn 收尾要连草稿链一起还（草稿链不可按内容复用，留着只会把
+        // 单链容量的 MTP 页池吃干）。显式 id 的会话照旧跨 turn 保留。
+        let ephemeral = id.is_none();
         let id = id.unwrap_or_else(|| {
             let id = self.next_id;
             self.next_id += 1;
@@ -211,7 +215,11 @@ impl SessionTable {
         let s = self
             .sessions
             .entry(id)
-            .or_insert_with(|| AgentSession::new(id, 0));
+            .or_insert_with(|| {
+                let mut fresh = AgentSession::new(id, 0);
+                fresh.ephemeral = ephemeral;
+                fresh
+            });
         s.last_use = tick;
         self.next_id = next.max(id + 1);
         Ok((id, s))

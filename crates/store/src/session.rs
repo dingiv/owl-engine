@@ -1037,14 +1037,43 @@ impl Store {
     /// `block_table`；所有块回到 store 缓存面，下一轮按内容命中。
     pub fn release_turn_table(&mut self, session_id: u64) -> Result<()> {
         let mut table = Vec::new();
+        // **临时会话的草稿链也在这里还**（2026-12-13）：
+        // 草稿链（`mtp_block_table`）跨 turn 保留只对"还会有下一轮"的会话有意义；
+        // 客户端没给会话 id 的请求不会再有下一轮，留着它 = 单链容量的 MTP 页池
+        // 被一条条死链吃干（实测 3 个 ~2k turn 后每个请求都 `mtp 链:KV 块池
+        // 纯分配不足`）。target 链仍照旧交缓存面（内容身份可跨请求命中）。
+        let mut mtp_table = Vec::new();
+        let mut ephemeral = false;
         if let Some(s) = self.sessions.get_mut(session_id) {
             table = std::mem::take(&mut s.block_table);
             // `block_hashes` 保留到下一次复用：它是 session-local
             // 前缀命中的加速账，不持有设备槽，也不参与准入保护面。
             s.chain.reset();
             s.local_chain = false;
+            if s.ephemeral {
+                ephemeral = true;
+                mtp_table = std::mem::take(&mut s.mtp_block_table);
+            }
         }
-        self.rel.release_table(&mut table)?;
+        if let Err(e) = self.rel.release_table(&mut table) {
+            // 失败时把未动的表放回会话（下次 close/burn 还能重试）—— 与
+            // `release_session_chains` 同律，且**不许**顺手丢掉已经摘下的 MTP 表。
+            if let Some(s) = self.sessions.get_mut(session_id) {
+                s.block_table = table;
+                if ephemeral {
+                    s.mtp_block_table = mtp_table;
+                }
+            }
+            return Err(e.into());
+        }
+        if ephemeral {
+            if let Err(e) = self.release_mtp_table(&mut mtp_table) {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.mtp_block_table = mtp_table;
+                }
+                return Err(e);
+            }
+        }
         Ok(())
     }
 

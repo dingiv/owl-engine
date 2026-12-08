@@ -139,6 +139,54 @@ fn reset_session_for_rebuild_replaces_account() {
     assert_eq!(bank.sessions.mtp_free_slots(), mtp_before, "MTP 链归还");
 }
 
+/// **临时会话 turn 末连草稿链一起还**（2026-12-13 §41.7）：`get_or_create(None)`
+/// 的会话不会有下一轮 ⇒ 草稿链（单链容量的独立页池，且不可按内容复用）必须
+/// 在本 turn 收尾归还；显式 id 的会话（真对话）照旧跨 turn 保留。
+#[test]
+fn release_turn_table_drops_ephemeral_mtp_chain_only() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let mtp_before = bank.sessions.mtp_free_slots();
+
+    // ① 临时会话（客户端没给会话 id）
+    let (eid, s) = bank.sessions.get_or_create(None).expect("建临时会话");
+    assert!(s.ephemeral, "None ⇒ 临时会话");
+    bank.rel
+        .ensure_for_len_unreserved(&mut s.block_table, 24)
+        .expect("target 块");
+    bank.ensure_mtp_for_len(eid, 9).expect("mtp 块");
+    assert!(bank.sessions.mtp_free_slots() < mtp_before, "mtp 已占用");
+    bank.release_turn_table(eid).expect("turn 末归还");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        mtp_before,
+        "临时会话的草稿链必须在 turn 末归还（否则单链池会被死链吃干）"
+    );
+    assert!(
+        bank.sessions.session(eid).expect("临时会话仍在账").mtp_block_table.is_empty(),
+        "草稿链表清空"
+    );
+
+    // ② 显式会话（真对话）：草稿链跨 turn 保留（下一轮续写要用）
+    let (sid, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    assert!(!s.ephemeral, "Some(id) ⇒ 非临时");
+    bank.rel
+        .ensure_for_len_unreserved(&mut s.block_table, 24)
+        .expect("target 块");
+    bank.ensure_mtp_for_len(sid, 9).expect("mtp 块");
+    let used = bank.sessions.mtp_free_slots();
+    assert!(used < mtp_before, "mtp 已占用");
+    bank.release_turn_table(sid).expect("turn 末归还");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        used,
+        "显式会话的草稿链不许在 turn 末归还（续写质量靠它）"
+    );
+    assert!(
+        !bank.sessions.session(sid).expect("显式会话在账").mtp_block_table.is_empty(),
+        "显式会话草稿链表保留"
+    );
+}
+
 #[test]
 fn close_releases_both_chains() {
     let mut bank = bank_of(plan(64, 8, true, false));
