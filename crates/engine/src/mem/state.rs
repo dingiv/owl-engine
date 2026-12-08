@@ -1295,6 +1295,17 @@ pub(crate) struct FiTableBlocks {
 /// 图/scratch/快照三件都由此门控，避免关档时为批族预留显存。
 pub(crate) const M2_BATCH_VERIFY: bool = true;
 
+/// **Qwen4 内建 MTP 的 spec 深度上限**（`t = depth+1` 的草稿步图桶数同源）。
+///
+/// 为什么钉上限:一条草稿链每步都要**写一行 KV 到未来位置**，而
+/// `prepare_compress` 会把每个压缩组（`compress=4`）写死 ⇒ 链行落在组末位
+/// 的那一步必须跳过（`draft_steps` 的压缩组门）。**depth = compress** 是
+/// "一整组"的深度（4 步链 + 1 行 extend ⇒ 满载 m=4，verify 5 行）；再深每轮
+/// 至少跳过一步、verify 成本继续线性涨。
+///
+/// 图桶数同源 = `t ∈ 1..=MAX_DEPTH+1`（`fleet_faces` / `assemble` 都读它）。
+pub(crate) const QWEN4_MTP_MAX_DEPTH: usize = 4;
+
 /// DFlash2 草稿池几何(**state.rs 内单源**;数值来源 = z-lab 检查点家族定形
 /// = 5 层 × 8 KV 头 × hd128)。预算项与分配项都必须从这里派生 ——
 /// 原两处各写一遍(`5*2*8*128*2` 逐 token 项 / `(8,128,5)` 分配项)。

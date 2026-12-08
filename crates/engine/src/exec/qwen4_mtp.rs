@@ -618,9 +618,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 唯一不可逆的副作用是**压缩组**（`prepare_compress` 完成组即写死）——
         // 链行恰好是某组末位时这一组会拿脏数据 ⇒ 这种轮**跳过链步**（少一枚草稿，
         // 但每轮的 KV/压缩面逐位干净，不需要快照回滚）。
-        if depth > 2 {
+        if depth > crate::state::QWEN4_MTP_MAX_DEPTH {
             return Err(ModelError::Msg(format!(
-                "Qwen4 MTP: depth={depth} 未接（图桶 t≤3；先跑 depth ≤ 2）"
+                "Qwen4 MTP: depth={depth} 超过上限 {}（一条压缩组 = 4 步链；                 深度空间见 `state::QWEN4_MTP_MAX_DEPTH`）",
+                crate::state::QWEN4_MTP_MAX_DEPTH
             )));
         }
         if toks.len() != m + 1 {

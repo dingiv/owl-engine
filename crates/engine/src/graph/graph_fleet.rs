@@ -646,13 +646,17 @@ impl<D: DeviceClient> GraphFleet<D> {
             qwen4_head_subset =
                 Self::build_draft_head_subset(&mut session, &boot).await?;
         }
-        // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：t ∈ {1,2}。
+        // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：`t = m+1`，
+        // 覆盖到**满载轮**（`m = depth`）⇒ 桶数 = depth+2（含 t=1 的链步）。
         // 与 MTP 的 attach 面同源（pool.mtp_qsa_cache / mtp_kv_leaf 在捕获期烘进图）。
-        // index = t ∈ 1..=3（0 不用）
+        // index = t ∈ 1..=buckets（0 不用）；face 不够时该桶降级 eager（有 WARN）。
+        let buckets = (boot.spec.depth().max(1) + 1)
+            .min(crate::state::QWEN4_MTP_MAX_DEPTH + 1)
+            .max(3);
         let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> =
-            (0..4).map(|_| None).collect();
+            (0..=buckets).map(|_| None).collect();
         if boot.spec.is_qwen4_mtp() {
-            for t in [1usize, 2, 3] {
+            for t in 1..=buckets {
                 let g = Self::plan_qwen4_mtp_step(
                     &mut extra_faces,
                     &boot,

@@ -3600,9 +3600,11 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     } else {
         1
     };
-    // Qwen4 内建 MTP：草稿步的桶形图（t = m+1 ∈ {1,2,3}，depth ≤ 2）。
+    // Qwen4 内建 MTP：草稿步的桶形图（t = m+1 ∈ 1..=depth+1）。
+    // `t = depth+1` 是**满载轮**（verify 全接受）的 extend 行数 ⇒ 桶数跟 depth 走；
+    // depth 上限由 `state::QWEN4_MTP_MAX_DEPTH` 钉死（核/图/页链的公共上限）。
     let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
-        3
+        (spec.depth().max(1) + 1).min(crate::state::QWEN4_MTP_MAX_DEPTH + 1).max(3)
     } else {
         0
     };

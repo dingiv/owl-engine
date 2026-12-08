@@ -844,6 +844,17 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             inp.mtp_draft_vocab.label()
         );
     }
+    // **Qwen4 内建 MTP 的 depth 上限**（2026-12-13）：一条压缩组 = 4 步链，
+    // 再深每轮至少跳一步且 verify 成本继续线性涨 ⇒ depth>4 = boot 拒
+    // （不是运行期才发现：图桶只捕到 t = MAX_DEPTH+1）。
+    if mode == SpecMode::Mtp && inp.qwen4_mtp_h > 0 && depth > crate::state::QWEN4_MTP_MAX_DEPTH {
+        return Err(ModelError::Msg(format!(
+            "[spec] depth={depth} 超过 Qwen4 MTP 上限 {}（图桶只捕到 t = {}；见 \
+             `state::QWEN4_MTP_MAX_DEPTH`）",
+            crate::state::QWEN4_MTP_MAX_DEPTH,
+            crate::state::QWEN4_MTP_MAX_DEPTH + 1
+        )));
+    }
     if mtp_window.active() {
         if mode != SpecMode::Mtp {
             return Err(ModelError::Msg(format!(
