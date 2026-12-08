@@ -41,6 +41,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 perf = ["owl-shared/perf"]
 log = ["owl-shared/log"]
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 # 样例的 async 运行时(CPU face 即测即用;GPU face 经 owl-cuda actor 消化阻塞)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }

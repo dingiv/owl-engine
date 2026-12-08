@@ -483,6 +483,7 @@ async fn build_fp8<D: DeviceClient>(
             state,
             ring: None,
             cpu_share: None,
+            cpu_bridge: None,
         });
     }
 
@@ -497,7 +498,11 @@ async fn build_fp8<D: DeviceClient>(
         slice.0,
         slice.1
     );
-    Ok(PagedRuntime { spec, layers: out })
+    Ok(PagedRuntime {
+        spec,
+        layers: out,
+        cpu_bridge: None,
+    })
 }
 
 /// AWQ-INT4（g32）九段：nibble 权重 + BF16 scale + int4-packed U32 zp。
@@ -790,6 +795,7 @@ async fn build_awq<D: DeviceClient>(
             state,
             ring,
             cpu_share: None,
+            cpu_bridge: None,
         });
     }
 
@@ -810,5 +816,9 @@ async fn build_awq<D: DeviceClient>(
         slice.0,
         slice.1
     );
-    Ok(PagedRuntime { spec, layers: out })
+    Ok(PagedRuntime {
+        spec,
+        layers: out,
+        cpu_bridge: None,
+    })
 }

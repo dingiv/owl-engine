@@ -223,8 +223,15 @@ pub enum SemanticKernel {
     MoeCombineF32,
     /// MoE combine f16 生产臂(expert 输出 f16,累加 f32)
     MoeCombineF16,
+    /// 单波 paged 的 CPU-miss 掩码 combine（跳过 route_w==0，不读未初始化 pos）
+    MoePagedCombineMaskedF16,
     /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
     MoePagedPlanF32,
+    MoeWaitFlagU32,
+    /// graph 内发布 CPU-miss 请求（host-mapped req/ids/x）
+    MoeCpuPublish,
+    /// graph 内等待 CPU 完成（done >= req，动态 target）
+    MoeCpuWaitU32,
     /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
     MoePagedCopy,
     /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
@@ -631,16 +638,12 @@ impl SemanticKernel {
             SemanticKernel::MoeExpertGemmF8wF16 => "elems.moe_expert_gemm_f8w_f16",
             SemanticKernel::MoeExpertGemvF8wF16 => "elems.moe_expert_gemv_f8w_f16",
             SemanticKernel::MoeExpertGemmW4a16F16 => "elems.moe_expert_gemm_w4a16_f16",
-            SemanticKernel::MoeExpertGemmW4a16V2F16 => {
-                "elems.moe_expert_gemm_w4a16_v2_f16"
-            }
+            SemanticKernel::MoeExpertGemmW4a16V2F16 => "elems.moe_expert_gemm_w4a16_v2_f16",
             SemanticKernel::MoeExpertGateUpSiluW4a16V2GsrcF16 => {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_gsrc_f16"
             }
             SemanticKernel::DenseGemmW4a16G32F16 => "elems.dense_gemm_w4a16_g32_f16",
-            SemanticKernel::DenseGemmW4a16G32KsplitF16 => {
-                "elems.dense_gemm_w4a16_g32_ksplit_f16"
-            }
+            SemanticKernel::DenseGemmW4a16G32KsplitF16 => "elems.dense_gemm_w4a16_g32_ksplit_f16",
             SemanticKernel::DenseGemmW4a16G32KsplitReduceF16 => {
                 "elems.dense_gemm_w4a16_g32_ksplit_reduce_f16"
             }
@@ -649,9 +652,7 @@ impl SemanticKernel {
             }
             SemanticKernel::DenseGemvW4a16G32F16 => "elems.dense_gemv_w4a16_g32_f16",
             SemanticKernel::DenseGemvW4a16G32GF16 => "elems.dense_gemv_w4a16_g32_g_f16",
-            SemanticKernel::DenseGemvW4a16G32GSiluF16 => {
-                "elems.dense_gemv_w4a16_g32_g_silu_f16"
-            }
+            SemanticKernel::DenseGemvW4a16G32GSiluF16 => "elems.dense_gemv_w4a16_g32_g_silu_f16",
             SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
 
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
@@ -665,15 +666,11 @@ impl SemanticKernel {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_f16"
             }
             SemanticKernel::MoeExpertGemvW4a16F16 => "elems.moe_expert_gemv_w4a16_f16",
-            SemanticKernel::MoeExpertGemvW4a16GsrcF16 => {
-                "elems.moe_expert_gemv_w4a16_gsrc_f16"
-            }
+            SemanticKernel::MoeExpertGemvW4a16GsrcF16 => "elems.moe_expert_gemv_w4a16_gsrc_f16",
             SemanticKernel::MoeExpertGemvW4a16F16Scale => {
                 "elems.moe_expert_gemv_w4a16_f16scale_f16"
             }
-            SemanticKernel::HcDownGemvW4a16F16Scale => {
-                "elems.hc_down_gemv_w4a16_f16scale_f16"
-            }
+            SemanticKernel::HcDownGemvW4a16F16Scale => "elems.hc_down_gemv_w4a16_f16scale_f16",
             SemanticKernel::MoeExpertGemmW4a16MapF16 => "moe.w4a16_map",
             SemanticKernel::MoeWaveSplit => "moe.wave_split",
             SemanticKernel::RouterMatmulNtF32 => "elems.router_matmul_nt_f32",
@@ -684,7 +681,11 @@ impl SemanticKernel {
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
             SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
+            SemanticKernel::MoePagedCombineMaskedF16 => "elems.moe_combine_masked_f16",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
+            SemanticKernel::MoeWaitFlagU32 => "elems.moe_wait_flag_u32",
+            SemanticKernel::MoeCpuPublish => "elems.moe_cpu_publish_f32",
+            SemanticKernel::MoeCpuWaitU32 => "elems.moe_cpu_wait_u32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
             SemanticKernel::MoePagedCopyAwqRing => "elems.moe_paged_copy_awq_ring",

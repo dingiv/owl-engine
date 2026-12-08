@@ -54,6 +54,8 @@ pub struct BootSpec {
     pub moe_heat_dump: String,
     /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
     pub moe_ring_slots: usize,
+    /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
+    pub moe_adaptive: owl_models::layers::moe::paged::AdaptiveCfg,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<crate::PagedCpuCfg>,
     pub quant: owl_shared::config::QuantScheme,
@@ -304,7 +306,7 @@ async fn load_shard(
         let paged = spec.paged_experts_slots.is_some() || spec.paged_experts_residency.is_some();
         return if paged {
             loader
-                .load_qwen4_paged_with_cpu(
+                .load_qwen4_paged_with_cpu_adaptive(
                     &spec.model,
                     spec.qwen4_ple,
                     spec.paged_experts_slots.unwrap_or(0),
@@ -315,6 +317,7 @@ async fn load_shard(
                     &spec.moe_heat_dump,
                     spec.moe_ring_slots,
                     spec.moe_cpu,
+                    spec.moe_adaptive,
                 )
                 .await
         } else if matches!(arm, LoadArm::Qwen4Fp8) {

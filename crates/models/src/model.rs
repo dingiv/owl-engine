@@ -197,6 +197,12 @@ pub trait CausalModel: Send + Sync {
     fn num_layers(&self) -> usize;
     fn vocab_size(&self) -> usize;
     fn logits_vocab(&self) -> usize;
+    /// **turn 末热度档落盘**（P0，2026-12-13）：有 paged experts 且开了
+    /// `[store.moe] heat_dump` 的模型在这里把累积路由热度写成 STRP。
+    /// 默认 no-op；不改变 forward / 图。失败由调用方记 WARN，不杀 turn。
+    fn flush_expert_profile(&self) -> Result<(), ModelError> {
+        Ok(())
+    }
     fn forward(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;
     fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;
     /// DFlash2 层输出 taps（Qwen35 专属；Qwen4 返回空/毒化）。

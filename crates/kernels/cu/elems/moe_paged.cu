@@ -684,9 +684,42 @@ extern "C" __global__ void owl_moe_paged_combine_f16(
         for (int j = 0; j < k; ++j) {
             const int ent = row * k + j;
             const float w = weights[ent];
+            // CPU-miss entry（weight=0）不参与 GPU combine；它的 merged/pos
+            // 本来就没有被 dispatch 写过，跳过也避免 0 * uninit = NaN。
+            if (w == 0.0f) continue;
             acc += w * __half2float(merged[(size_t)ent * (size_t)h + (size_t)c]);
         }
         y[(size_t)row * (size_t)h + (size_t)c] = __float2half(acc);
+    }
+}
+
+// ── ⑦b CPU-miss 掩码版 slot-order combine ─────────────────────────────
+//
+// 单波 paged 档用的是 slot-order `owl_moe_combine_f16`：它先读
+// `disp[2n + row*k + j]` 再读权重。CPU entry 的 id 被置 -1 后 dispatch
+// 不会给它的 pos 赋值，旧 combine 会读未初始化 pos → NaN（实测 "!!!!"）。
+// 本核先看 route weight：0 直接跳过，不读 pos；只有 GPU hit entry 才走
+// 原 slot-order 累加。加法序与 `owl_moe_combine_f16` 相同。
+extern "C" __global__ void owl_moe_combine_masked_f16(
+    const __half* __restrict__ ye,        // [n, H] dispatch 序
+    const float* __restrict__ disp,       // [3n]
+    const float* __restrict__ route_w,    // [n] entry 原序；CPU entry = 0
+    __half* __restrict__ y,               // [T, H]
+    const int t, const int k, const int h) {
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    const int n = t * k;
+    const int tid = (int)threadIdx.x;
+    for (int c = (int)(blockIdx.y * blockDim.x) + tid; c < h; c += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const int ent = row * k + j;
+            if (route_w[ent] == 0.0f) continue;
+            const int pos = (int)disp[2 * n + ent];
+            const float w = disp[n + pos];
+            acc += w * __half2float(ye[(size_t)pos * h + c]);
+        }
+        y[(size_t)row * h + c] = __float2half(acc);
     }
 }
 
@@ -783,15 +816,26 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
             const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
             if (lo < hi) {
                 unsigned long long off = lo + (unsigned long long)tid * 16ull;
-                for (; off + 4ull * stride <= hi; off += 4ull * stride) {
-                    const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
-                    const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
-                    const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
-                    const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
-                    *reinterpret_cast<uint4*>(dst + off) = a;
-                    *reinterpret_cast<uint4*>(dst + off + stride) = b;
-                    *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
-                    *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+                // P1: 8 in-flight 16B host reads per thread.  With SPLIT=16 the
+                // per-CTA chunk is 8*stride, so this loop covers it in one pass;
+                // the old 4-load loop left only half the chunk in flight.
+                for (; off + 8ull * stride <= hi; off += 8ull * stride) {
+                    const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(src + off));
+                    const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+                    const uint4 a2 = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+                    const uint4 a3 = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+                    const uint4 a4 = __ldg(reinterpret_cast<const uint4*>(src + off + 4ull * stride));
+                    const uint4 a5 = __ldg(reinterpret_cast<const uint4*>(src + off + 5ull * stride));
+                    const uint4 a6 = __ldg(reinterpret_cast<const uint4*>(src + off + 6ull * stride));
+                    const uint4 a7 = __ldg(reinterpret_cast<const uint4*>(src + off + 7ull * stride));
+                    *reinterpret_cast<uint4*>(dst + off) = a0;
+                    *reinterpret_cast<uint4*>(dst + off + stride) = a1;
+                    *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = a2;
+                    *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = a3;
+                    *reinterpret_cast<uint4*>(dst + off + 4ull * stride) = a4;
+                    *reinterpret_cast<uint4*>(dst + off + 5ull * stride) = a5;
+                    *reinterpret_cast<uint4*>(dst + off + 6ull * stride) = a6;
+                    *reinterpret_cast<uint4*>(dst + off + 7ull * stride) = a7;
                 }
                 for (; off + 16ull <= hi; off += stride) {
                     *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
@@ -977,4 +1021,103 @@ extern "C" __global__ void owl_moe_paged_map_from_list(
         bounds[2 * i + 1] = 0.0f;
         slots[i] = 0u;
     }
+}
+
+// ── ⑩ graph 内等待宿主 flag（CPU 协同的地基）────────────────────────────
+//
+// CPU pool 写完 mapped 结果后把 flag 递增；图谱里的这个 kernel 自旋等待。
+// 它不碰 host API，因此可被 CUDA Graph 捕获；单线程读 volatile host UVA。
+extern "C" __global__ void owl_moe_wait_flag_u32(
+    const unsigned* __restrict__ flag,
+    const int target,
+    const int max_spins,
+    unsigned* __restrict__ done) {
+    if (threadIdx.x != 0) return;
+    volatile const unsigned* p = flag;
+    int spins = 0;
+    while ((int)(*p) < target) {
+        __nanosleep(64);
+        if (max_spins > 0 && ++spins >= max_spins) break;
+    }
+    done[0] = ((int)(*p) >= target) ? 1u : 0u;
+}
+
+// ── ⑪ CPU-miss 协同 publish（graph 内，一条 CTA）────────────────────────
+//
+// 输入本轮 route 平面 + x；输出：
+//   masked 设备路（CPU entry 的 weight/id 置 0 ⇒ GPU 只跑 resident hit）
+//   host 数组（expert / row / weight / x）给持久 CPU pool；
+//   最后把 host 序号 req +1。CPU 写 done >= req 后，图内 wait 解开。
+//
+// `weight` 对 CPU entry 保留真实权重（combine 核用），GPU entry 写 0；
+// `parts` 只由 CPU 写，因此 GPU entry 的旧值不会被消费。
+extern "C" __global__ void owl_moe_cpu_publish_f32(
+    const float* __restrict__ ids,
+    const float* __restrict__ weights,
+    const __half* __restrict__ x,
+    float* __restrict__ masked,
+    unsigned* __restrict__ h_expert,
+    unsigned* __restrict__ h_row,
+    float* __restrict__ h_weight,
+    float* __restrict__ h_x,
+    unsigned* __restrict__ h_n,
+    unsigned* __restrict__ h_req,
+    const int n,
+    const int k,
+    const int t,
+    const int h,
+    const int gpu_experts,
+    const int experts) {
+    const int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    for (int i = tid; i < n; i += (int)blockDim.x * (int)gridDim.x) {
+        const int ex = (int)ids[i];
+        const bool valid = ex >= 0 && ex < experts;
+        const bool cpu = valid && ex >= gpu_experts;
+        const int row = (k > 0) ? (i / k) : 0;
+        h_expert[i] = (unsigned)(valid ? ex : 0);
+        h_row[i] = (unsigned)row;
+        h_weight[i] = cpu ? weights[i] : 0.0f;
+        masked[i] = cpu ? 0.0f : weights[i];
+        // -1 = CPU entry：plan 忽略、slot_ids 映到 K、dispatch 不铺平。
+        // 单波 combine 走 `owl_moe_combine_masked_f16`（先看 route_w==0
+        // 跳过，不读未初始化 pos），所以这里可以安全用 -1。
+        masked[n + i] = cpu ? -1.0f : ids[i];
+    }
+    for (int i = tid; i < t * h; i += (int)blockDim.x * (int)gridDim.x) {
+        h_x[i] = __half2float(x[i]);
+    }
+    // 每个写者先做系统级 fence，再让 thread 0 递增 req：CPU 看到 req 时
+    // host 数组已完整。单 dispatcher/单 writer ⇒ 不需要 system atomic。
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        h_n[0] = (unsigned)n;
+        __threadfence_system();
+        volatile unsigned* r = h_req;
+        *r = *r + 1u;
+    }
+}
+
+// ── ⑫ 图内等待动态 target（req/done 都来自 host-mapped 账）──────────────
+//
+// `dep` 只建立“hit GEMM 之后再等”的数据边（不读）。target 每次回放从
+// host 的 req 读 ⇒ 同一张 captured graph 可重复使用，不需要改标量参数。
+extern "C" __global__ void owl_moe_cpu_wait_u32(
+    const __half* __restrict__ dep,
+    const unsigned* __restrict__ done,
+    const unsigned* __restrict__ req,
+    const int max_spins,
+    unsigned* __restrict__ ok) {
+    (void)dep;
+    if (threadIdx.x != 0) return;
+    volatile const unsigned* d = done;
+    volatile const unsigned* r = req;
+    const unsigned target = *r;
+    int spins = 0;
+    while (*d < target) {
+        __nanosleep(64);
+        if (max_spins > 0 && ++spins >= max_spins) break;
+    }
+    __threadfence_system();
+    ok[0] = (*d >= target) ? 1u : 0u;
 }

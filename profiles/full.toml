@@ -122,8 +122,15 @@ profile = ""
 heat_dump = ""
 # 第二刀：prefill ring 槽数（每层 R 个 host expert 的复制中转；0 = 关）
 ring_slots = 0
+# turn 边界 decayed-LFU 重平衡（P1；默认关；开 = 每 turn 末最多换 adapt_swaps 个/层）
+adaptive = false
+adapt_swaps = 4
+adapt_decay = 0.7
+adapt_min_gain = 1.5
 # CPU+GPU 协同（P2；默认关；开时必须 [cuda] graph=false + cpu_gpu_experts==device_slots）
 cpu_share = false
+# graph 内 CPU-miss 桥（2026-12-13；默认关；必须 graph=true）
+cpu_bridge = false
 cpu_gpu_experts = 0
 cpu_max_deferred = 0
 cpu_threads = 0

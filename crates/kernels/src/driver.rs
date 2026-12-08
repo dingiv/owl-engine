@@ -494,7 +494,11 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
+        "elems.moe_combine_masked_f16" => elems::moe_combine_masked(ax(0), ax(1)),
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
+        "elems.moe_wait_flag_u32" => elems::moe_wait_flag_u32(),
+        "elems.moe_cpu_publish_f32" => elems::moe_cpu_publish(),
+        "elems.moe_cpu_wait_u32" => elems::moe_cpu_wait(),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0), ax(1)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0), ax(1)),
         "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0)),
@@ -1410,7 +1414,11 @@ pub mod gdn {
         let dq = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
         let dk = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
         let dv = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
-        let ctas = dq.div_ceil(256).max(dk.div_ceil(256)).max(dv.div_ceil(256)).max(1);
+        let ctas = dq
+            .div_ceil(256)
+            .max(dk.div_ceil(256))
+            .max(dv.div_ceil(256))
+            .max(1);
         KernelPick::of::<crate::ops::gdn::ConvReplay3F16>(Shape {
             grid: (ctas as u32, batch, 3),
             block: (256, 1, 1),
@@ -1796,14 +1804,14 @@ pub mod qsa {
     }
 
     /// QSA top-k 的 dynamic smem 上限（2026-12-07：48KiB → 92KiB）。
-///
-/// 核内 `scores/used` 是 dynamic smem，48KiB 是**旧的自限**（未用 opt-in）；
-/// `Exec::launch` 在 `shared_mem > 49152` 时会 `cuFuncSetAttribute` 到实际需求，
-/// sm_70+ 全系每 block 的 dynamic smem 上限 ≥ 96KiB ⇒ 92KiB 安全。
-/// 这把 ctx 上限从 ~23k 推到 ~45k；再长要换 radix/bitonic top-k。
-pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
+    ///
+    /// 核内 `scores/used` 是 dynamic smem，48KiB 是**旧的自限**（未用 opt-in）；
+    /// `Exec::launch` 在 `shared_mem > 49152` 时会 `cuFuncSetAttribute` 到实际需求，
+    /// sm_70+ 全系每 block 的 dynamic smem 上限 ≥ 96KiB ⇒ 92KiB 安全。
+    /// 这把 ctx 上限从 ~23k 推到 ~45k；再长要换 radix/bitonic top-k。
+    pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
 
-/// indexer top-k：grid=T，block=D；dynamic smem = 4·(2G + D + gb)。
+    /// indexer top-k：grid=T，block=D；dynamic smem = 4·(2G + D + gb)。
     ///
     /// 上限 = [`QSA_TOPK_SMEM_CAP`]（>48K 由 `Exec::launch` 按函数 opt-in；
     /// 92KiB 在 sm_70+ 全系设备的 dynamic smem 上限内）。再长需 radix/bitonic。
@@ -2151,8 +2159,14 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let n_chunks = w.div_ceil(64);
         let g = hq / hkv.max(1);
         let smem = 4 * (g * d + g * 64) + 8 * 64;
-        assert!(t > 0 && hkv > 0 && d == 256 && w > 0, "qsa.attn_chunk_int8 几何非法");
-        assert!(smem <= 48 * 1024, "qsa.attn_chunk_int8 smem {smem}B > 48KiB");
+        assert!(
+            t > 0 && hkv > 0 && d == 256 && w > 0,
+            "qsa.attn_chunk_int8 几何非法"
+        );
+        assert!(
+            smem <= 48 * 1024,
+            "qsa.attn_chunk_int8 smem {smem}B > 48KiB"
+        );
         KernelPick::of::<crate::ops::qsa::QsaAttnChunkInt8>(Shape {
             grid: (n_chunks, hkv, t),
             block: (d, 1, 1),
@@ -2171,7 +2185,10 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let n_chunks = w.div_ceil(64);
         let g = hq / hkv.max(1);
         let smem = 4 * (g * d + g * 64) + 8 * 64;
-        assert!(t > 0 && hkv > 0 && d == 256 && w > 0, "qsa.attn_chunk_fp8 几何非法");
+        assert!(
+            t > 0 && hkv > 0 && d == 256 && w > 0,
+            "qsa.attn_chunk_fp8 几何非法"
+        );
         assert!(smem <= 48 * 1024, "qsa.attn_chunk_fp8 smem {smem}B > 48KiB");
         KernelPick::of::<crate::ops::qsa::QsaAttnChunkFp8>(Shape {
             grid: (n_chunks, hkv, t),
@@ -2205,7 +2222,10 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let g = (hq / hkv.max(1)) as u64;
         let chunk = ((w as usize + splits - 1) / splits) as u64;
         let smem = 4 * (g * chunk + 2 * g * d as u64 + g * 8 + g);
-        assert!(t > 0 && hkv > 0 && d == 256 && splits >= 1, "int8 split 几何非法");
+        assert!(
+            t > 0 && hkv > 0 && d == 256 && splits >= 1,
+            "int8 split 几何非法"
+        );
         assert!(smem <= 48 * 1024, "int8 split smem {smem}B > 48KiB");
         KernelPick::of::<crate::ops::qsa::QsaSparseAttentionPagedInt8Split>(Shape {
             grid: (t, hkv, splits as u32),
@@ -2246,7 +2266,6 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             smem: 0,
         })
     }
-
 }
 
 pub mod attn {
@@ -2924,7 +2943,10 @@ pub mod attn {
         let nsplit = scalars.get(6).copied().unwrap_or(1).max(1) as u32;
         let nwarp = ((hd / 32) * 4).max(1) as u64;
         let smem = 2 * page as u64 * hd as u64 * 2 + nwarp * (hd as u64 + 2) * 4;
-        assert!(hq > 0 && hkv > 0 && hq % hkv == 0, "naive_nc_split 几何非法");
+        assert!(
+            hq > 0 && hkv > 0 && hq % hkv == 0,
+            "naive_nc_split 几何非法"
+        );
         KernelPick {
             name: "owl_naive_attn_nc_split_bf16",
             shape: Shape {
@@ -2949,7 +2971,10 @@ pub mod attn {
         let smem = 2 * page as u64 * hd as u64
             + nwarp * (hd as u64 + 2) * 4
             + 2 * 2 * t as u64 * hd as u64;
-        assert!(hq > 0 && hkv > 0 && hq % hkv == 0, "naive_nc_split_fp8kv 几何非法");
+        assert!(
+            hq > 0 && hkv > 0 && hq % hkv == 0,
+            "naive_nc_split_fp8kv 几何非法"
+        );
         KernelPick {
             name: "owl_naive_attn_nc_split_fp8kv_bf16",
             shape: Shape {
@@ -4174,11 +4199,7 @@ pub mod elems {
 
     /// **两波 W4A16 GEMM**（刀 B）：几何同 grouped GEMM，但 grid.y = 波内行数
     /// （`waves`），寻址走 bounds/slot_map。
-    pub fn w4a16_map(
-        shapes: &[Vec<usize>],
-        waves: usize,
-        rows: usize,
-    ) -> KernelPick {
+    pub fn w4a16_map(shapes: &[Vec<usize>], waves: usize, rows: usize) -> KernelPick {
         assert!(waves >= 1 && rows >= 8, "w4a16_map: waves/rows 非法");
         let _ = shapes;
         KernelPick::of::<crate::ops::elems::MoeExpertGemmW4a16MapF16>(Shape {
@@ -4187,7 +4208,6 @@ pub mod elems {
             smem: 0,
         })
     }
-
 
     /// **MoE expert W4A8 GEMM**（A = per-token int8；几何与 W4A16 同）。
     /// **W4A8 grouped v2 几何**（2026-12-09）：`grid = (rows/32, E)`、block 128。
@@ -4288,12 +4308,18 @@ pub mod elems {
         groups: usize,
         experts: usize,
     ) -> KernelPick {
-        assert!(cols % 256 == 0, "MoE down v2 要求 cols % 256 == 0（得 {cols}）");
+        assert!(
+            cols % 256 == 0,
+            "MoE down v2 要求 cols % 256 == 0（得 {cols}）"
+        );
         assert!(
             groups == cols / 32 && groups % 8 == 0,
             "MoE down v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
-        assert!(rows % 32 == 0, "MoE down v2 要求 rows % 32 == 0（得 {rows}）");
+        assert!(
+            rows % 32 == 0,
+            "MoE down v2 要求 rows % 32 == 0（得 {rows}）"
+        );
         assert!(n >= 1 && experts >= 1, "MoE down v2 要求 n>=1, E>=1");
         KernelPick::of::<crate::ops::elems::MoeExpertGemmW4a16V2F16>(Shape {
             grid: ((rows / 32) as u32, experts as u32, 1),
@@ -4312,7 +4338,10 @@ pub mod elems {
         groups: usize,
     ) -> KernelPick {
         assert!(n >= 1, "dense g32: n 必须 ≥ 1");
-        assert!(cols % 256 == 0, "dense g32 要求 cols % 256 == 0（得 {cols}）");
+        assert!(
+            cols % 256 == 0,
+            "dense g32 要求 cols % 256 == 0（得 {cols}）"
+        );
         assert!(
             groups == cols / 32 && groups % 8 == 0,
             "dense g32: groups {groups} ≠ cols/32 或不是 8 的倍数"
@@ -4375,7 +4404,10 @@ pub mod elems {
         groups: usize,
     ) -> KernelPick {
         assert!(n >= 1, "dense g32 add_shared: n 必须 ≥ 1");
-        assert!(cols != 256, "dense g32 add_shared: 只接 cols != 256（得 {cols}）");
+        assert!(
+            cols != 256,
+            "dense g32 add_shared: 只接 cols != 256（得 {cols}）"
+        );
         assert!(cols % 256 == 0, "dense g32 add_shared 要求 cols % 256 == 0");
         assert!(groups == cols / 32 && groups % 8 == 0);
         assert!(rows % 32 == 0, "dense g32 add_shared 要求 rows % 32 == 0");
@@ -4392,7 +4424,10 @@ pub mod elems {
     /// 生产 2048/8192 满足）、`cols % 32 == 0`、`rows ≥ 1`。
     pub fn dense_gemv_w4a16_g32_f16(rows: usize, cols: usize) -> KernelPick {
         assert!(rows >= 1, "dense gemv: rows 必须 ≥ 1");
-        assert!(cols % 32 == 0, "dense gemv 要求 cols % 32 == 0（得 {cols}）");
+        assert!(
+            cols % 32 == 0,
+            "dense gemv 要求 cols % 32 == 0（得 {cols}）"
+        );
         assert!(
             cols * 2 <= 48 * 1024,
             "dense gemv: cols {cols} 的 x 行（{} B）超过 48KB smem",
@@ -4409,7 +4444,10 @@ pub mod elems {
     /// block 256、无 smem（x 走 L2；实测全面不劣于 staging 版）。
     pub fn dense_gemv_w4a16_g32_g_f16(rows: usize, cols: usize) -> KernelPick {
         assert!(rows >= 1, "dense gemv(g): rows 必须 ≥ 1");
-        assert!(cols % 32 == 0, "dense gemv(g) 要求 cols % 32 == 0（得 {cols}）");
+        assert!(
+            cols % 32 == 0,
+            "dense gemv(g) 要求 cols % 32 == 0（得 {cols}）"
+        );
         KernelPick::of::<crate::ops::elems::DenseGemvW4a16G32GF16>(Shape {
             grid: (rows.div_ceil(8) as u32, 1, 1),
             block: (256, 1, 1),
@@ -4426,12 +4464,18 @@ pub mod elems {
         groups: usize,
         experts: usize,
     ) -> KernelPick {
-        assert!(cols % 256 == 0, "MoE GU v2 要求 cols % 256 == 0（得 {cols}）");
+        assert!(
+            cols % 256 == 0,
+            "MoE GU v2 要求 cols % 256 == 0（得 {cols}）"
+        );
         assert!(
             groups == cols / 32 && groups % 8 == 0,
             "MoE GU v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
-        assert!(rows.is_multiple_of(32), "MoE GU v2 要求 rows % 32 == 0（得 {rows}）");
+        assert!(
+            rows.is_multiple_of(32),
+            "MoE GU v2 要求 rows % 32 == 0（得 {rows}）"
+        );
         assert!(n >= 1 && experts >= 1, "MoE GU v2 要求 n>=1, E>=1");
         KernelPick::of::<crate::ops::elems::MoeExpertGateUpSiluW4a16V2F16>(Shape {
             grid: ((rows / 32) as u32, experts as u32, 1),
@@ -4609,7 +4653,7 @@ pub mod elems {
         assert!(t >= 1 && t <= 16, "hc up+mix 只接 t ≤ 16（得 {t}）");
         KernelPick::of::<crate::ops::elems::HcUpMixF16>(Shape {
             grid: ((h / 32) as u32, 1, 1),
-            block: (256, 1, 1),   // warps 0–3 = up+mix，warps 4–7 = inject（并发）
+            block: (256, 1, 1), // warps 0–3 = up+mix，warps 4–7 = inject（并发）
             smem: 0,
         })
     }
@@ -4628,8 +4672,34 @@ pub mod elems {
         })
     }
 
-
     // ---- Paged Experts（2026-12-05）----
+    /// `owl_moe_wait_flag_u32`：单 warp，thread 0 自旋 host-mapped flag。
+    pub fn moe_wait_flag_u32() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeWaitFlagU32>(Shape {
+            grid: (1, 1, 1),
+            block: (32, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_cpu_publish_f32`：单 CTA（host 数组 + req 单写者）。
+    pub fn moe_cpu_publish() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeCpuPublish>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_cpu_wait_u32`：单 warp，thread 0 等 done >= req。
+    pub fn moe_cpu_wait() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeCpuWaitU32>(Shape {
+            grid: (1, 1, 1),
+            block: (32, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// `owl_moe_paged_plan_f32`：单 block（1024 线程；thread 0 串行落户）。
     pub const MOE_PAGED_MAX_E: usize = 1024;
     pub const MOE_PAGED_MAX_K: usize = 1024;
@@ -4806,7 +4876,10 @@ pub mod elems {
     /// block 256。见 `cu/elems/hc_inject_f16.cu` 头注（溯源 Strata gr.hpp）。
     pub fn hc_inject(dt: DType, t: usize, hc: usize) -> KernelPick {
         assert!(matches!(dt, DType::F16), "owl_hc_inject 仅有 f16 变体");
-        assert!(hc == 4, "hc_inject 融合核是 hc==4 专用（4 个累加器编译期展开）");
+        assert!(
+            hc == 4,
+            "hc_inject 融合核是 hc==4 专用（4 个累加器编译期展开）"
+        );
         KernelPick::of::<crate::ops::elems::HcInjectF16>(Shape {
             grid: (t as u32, 1, 1),
             block: (256, 1, 1),
@@ -4843,13 +4916,24 @@ pub mod elems {
         })
     }
 
+    /// 单波 paged 的 CPU-miss 掩码 combine：`aux=[T,H]`，grid=(T, ceil(H/256))。
+    pub fn moe_combine_masked(t: usize, h: usize) -> KernelPick {
+        assert!(t > 0 && h > 0, "moe_combine_masked: T/H 必须 > 0");
+        KernelPick::of::<crate::ops::elems::MoePagedCombineMaskedF16>(Shape {
+            grid: (t as u32, h.div_ceil(256) as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// CPU 专家行归约：`aux=[n,H,T]`，grid=(T, ceil(H/256))。
     pub fn moe_combine_cpu(n: usize, h: usize, t: usize) -> KernelPick {
         assert!(n >= 1 && h > 0 && t > 0, "moe_combine_cpu: n/h/t 必须 > 0");
         KernelPick::of::<crate::ops::elems::MoeCombineCpuF16>(Shape {
             grid: (t as u32, h.div_ceil(256) as u32, 1),
             block: (256, 1, 1),
-            smem: 0,
+            // row[n] U32 + weight[n] F32 的 CTA 级缓存
+            smem: (n * 8) as u32,
         })
     }
 

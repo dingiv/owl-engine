@@ -20,18 +20,22 @@
 //! QSA 的真正 indexer/sparse attention 由平行任务先做 CPU 参考；本层暂时用
 //! `Qwen4Mixer::Full(Attention)` 保持形状可编译，**不声称它是 QSA**。
 
-use crate::contract::{Dtype, ModelError};
+use crate::contract::{Bytes, DeviceClient, Dtype, ModelError};
+use crate::env::EnvProvider;
 use crate::formats::qwen4::{LayerKind, Qwen4Cfg, Qwen4Convention};
 use crate::layers::attention::Attention;
 use crate::layers::embedding::Embedding;
 use crate::layers::gdn::{GatedDeltaNet, GdnOptions};
 use crate::layers::hyper::HyperConnection;
-use crate::layers::moe::{paged, FeedForward, MoeSpec, MoeFusion};
+use crate::layers::moe::{paged, FeedForward, MoeFusion, MoeSpec};
 use crate::layers::ple::PleLayer;
 use crate::layers::qwen4_ple::{self as qwen4_ple, PleRun};
 use crate::layers::qwen4_qsa::{Qwen4Qsa, Qwen4QsaIndexerCfg};
 use crate::model::CausalModel;
-use crate::module::{ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan};
+use crate::module::{
+    ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, TpCtx,
+};
+use crate::ops::Op;
 use crate::TensorOps;
 
 /// Qwen4 token mixer。
@@ -260,17 +264,16 @@ impl Qwen4DecoderLayer {
         // **F1a（2026-12-10）**：`attn.combine4` 与 `mlp.mix` 的 4-stream norm
         // 合成一发（一个 CTA 拥有 (token, stream) 整行 ⇒ combine 结果不回读）。
         // 不适用就原路两发（HW 融合档关闭 / 非 F16 / hc≠4）。
-        let (ffn_hc, after_attn) =
-            match self
-                .mlp_hc
-                .mix_after_combine(streams, &attn_out, &attn_inj, ctx)
-            {
-                Some((h, res)) => (h, res),
-                None => {
-                    let s = self.attn_hc.combine(streams, &attn_out, &attn_inj);
-                    (self.mlp_hc.mix(&s, ctx), s)
-                }
-            };
+        let (ffn_hc, after_attn) = match self
+            .mlp_hc
+            .mix_after_combine(streams, &attn_out, &attn_inj, ctx)
+        {
+            Some((h, res)) => (h, res),
+            None => {
+                let s = self.attn_hc.combine(streams, &attn_out, &attn_inj);
+                (self.mlp_hc.mix(&s, ctx), s)
+            }
+        };
         let ffn_out = self.ffn.forward(&ffn_hc.mixed, ctx);
         let Some(ffn_inj) = ffn_hc.injection else {
             return vec![
@@ -306,6 +309,66 @@ impl Loadable for Qwen4DecoderLayer {
 ///
 /// [`Self::blockers`] 把未完成项显式列出；[`Module::forward`] 在任一阻断项
 /// 在场时**响亮毒化**，不允许把占位路径当成能跑的 Qwen4。
+/// **P1 host 热度账**（只住 host；不参与 forward/图捕获）。
+#[derive(Default)]
+struct AdaptiveState {
+    /// 衰减后的每层每 expert 热度。
+    heat: Vec<Vec<f32>>,
+    /// 上一次读到的累计 hist（GPU plan 只增；差分用）。
+    prev: Vec<Vec<u32>>,
+}
+
+/// 一层在 turn 末读回的驻留快照。
+struct AdaptiveSnap {
+    res_slot: Vec<u32>,
+    res_expert: Vec<u32>,
+    lastuse: Vec<u32>,
+    res_slot_b: Bytes,
+    res_expert_b: Bytes,
+}
+
+fn block_handle(t: &TensorOps) -> Result<Bytes, ModelError> {
+    match &t.op {
+        Op::Block { id } => {
+            let elems = t.shape().iter().product();
+            Ok(Bytes::new(*id, elems, t.dtype(), t.shape().len() as u8))
+        }
+        other => Err(ModelError::Msg(format!(
+            "adaptive: 期望物化块句柄，得到 {other:?}"
+        ))),
+    }
+}
+
+fn decode_u32(
+    blob: &[u8],
+    off: usize,
+    n: usize,
+    layer: usize,
+    what: &str,
+) -> Result<Vec<u32>, ModelError> {
+    let end = off
+        .checked_add(n * 4)
+        .ok_or_else(|| ModelError::Msg(format!("adaptive: 层 {layer} {what} 偏移溢出")))?;
+    if end > blob.len() {
+        return Err(ModelError::Msg(format!(
+            "adaptive: 层 {layer} {what} 越界 off={off} n={n} blob={}",
+            blob.len()
+        )));
+    }
+    Ok(blob[off..end]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
+fn encode_u32(v: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
 pub struct Qwen4Model {
     pub embed: Embedding,
     pub layers: Vec<Qwen4DecoderLayer>,
@@ -323,6 +386,8 @@ pub struct Qwen4Model {
     /// **Paged Experts 运行时**（host store + K 槽 + 驻留状态；装载期 attach）。
     /// `None` = 全驻留档（或 paged 档尚未 attach —— `blockers()` 会拦）。
     paged: Option<paged::PagedRuntime>,
+    /// P1 turn 边界重平衡的 host 热度账。
+    adaptive: std::sync::Mutex<AdaptiveState>,
 }
 
 impl Qwen4Model {
@@ -376,13 +441,17 @@ impl Qwen4Model {
         if let Some(ps) = &paged {
             owl_shared::log_info!(
                 "boot",
-                "[moe-dispatch] E={} K={} H={} I={} quant={} resident={} | {}",
+                "[moe-dispatch] E={} K={} H={} I={} quant={} resident={} adaptive={} swaps={} decay={} gain={} | {}",
                 moe.num_experts,
                 moe.top_k,
                 moe.hidden,
                 moe.intermediate,
                 ps.quant.label(),
                 ps.all_resident(),
+                ps.adaptive.enabled,
+                ps.adaptive.swaps,
+                ps.adaptive.decay,
+                ps.adaptive.min_gain,
                 paged::MoeDispatch::for_model(&moe, ps)
             );
         }
@@ -412,7 +481,7 @@ impl Qwen4Model {
                 t.hc_lowrank,
                 t.rms_norm_eps,
                 hc_plan,
-             )
+            )
             .with_fusion(crate::layers::hyper::HcFusion::Fused);
             let mixer = match kind {
                 LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
@@ -453,8 +522,9 @@ impl Qwen4Model {
             let ffn = match paged.clone() {
                 // **Qwen4-35B-A3B 快速路**（2026-12-10）：MoE 层融合档只在这里开，
                 // 老路（MoeFusion::Off）保持给其它模型/回退用。
-                Some(ps) => FeedForward::moe_paged_merged(moe, plan, ps)
-                    .with_moe_fusion(MoeFusion::Fused),
+                Some(ps) => {
+                    FeedForward::moe_paged_merged(moe, plan, ps).with_moe_fusion(MoeFusion::Fused)
+                }
                 None => FeedForward::moe_merged(moe, plan).with_moe_fusion(MoeFusion::Fused),
             };
             layers.push(Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn));
@@ -511,6 +581,7 @@ impl Qwen4Model {
             ple,
             ple_layer,
             paged: None,
+            adaptive: std::sync::Mutex::new(AdaptiveState::default()),
         })
     }
 
@@ -551,6 +622,204 @@ impl Qwen4Model {
 
     pub fn paged_spec(&self) -> Option<paged::PagedSpec> {
         self.layers.iter().find_map(|l| l.ffn.paged_spec())
+    }
+
+    /// **P1：turn 边界 decayed-LFU 重平衡**。
+    ///
+    /// 安全点 = turn end（调用方保证图/流已收口）。本方法只做：
+    /// 1. 一次 `dtoh_batch` 读回全部层的 `res_slot/res_expert/lastuse`（小账，~100 KiB）；
+    /// 2. 读 host-mapped 累计 hist，压成 decayed heat；
+    /// 3. host 选 hot-missing / cold-resident 配对（`select_swaps`）；
+    /// 4. H2D 更新驻留表 + 用现有 AWQ copy 核把 hot expert 九段搬进 victim 槽。
+    ///
+    /// 不在图内、不改 plan 核；搬页与下一轮 forward 同 COMPUTE 流 FIFO。
+    /// 失败向上抛，由调用方决定是否只 WARN（当前 turn 已收口，不应回滚）。
+    pub async fn rebalance_expert_cache<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        env: EnvProvider,
+        tp: Option<&TpCtx>,
+    ) -> Result<usize, ModelError> {
+        let Some(pr) = self.paged.as_ref() else {
+            return Ok(0);
+        };
+        let cfg = pr.spec.adaptive;
+        if !cfg.enabled || pr.spec.all_resident() || pr.layers.is_empty() {
+            return Ok(0);
+        }
+        let Some(moe) = self.layers.iter().find_map(|l| l.ffn.moe_spec()) else {
+            return Ok(0);
+        };
+        let e = pr.spec.experts;
+        let k = pr.spec.slots;
+        if moe.num_experts != e {
+            return Err(ModelError::Msg(format!(
+                "adaptive: MoE experts {} ≠ PagedSpec.experts {e}",
+                moe.num_experts
+            )));
+        }
+
+        // ── ① 一次批量 D2H：全层 res_slot / res_expert / lastuse ──
+        let mut pieces: Vec<(Bytes, usize, usize)> = Vec::with_capacity(pr.layers.len() * 3);
+        for (li, l) in pr.layers.iter().enumerate() {
+            if l.state.stat.experts != e {
+                return Err(ModelError::Msg(format!(
+                    "adaptive: 层 {li} stat.experts {} ≠ {e}",
+                    l.state.stat.experts
+                )));
+            }
+            pieces.push((block_handle(&l.state.res_slot)?, 0, e * 4));
+            pieces.push((block_handle(&l.state.res_expert)?, 0, k * 4));
+            pieces.push((block_handle(&l.state.lastuse)?, 0, k * 4));
+        }
+        let refs: Vec<(&Bytes, usize, usize)> =
+            pieces.iter().map(|(b, off, len)| (b, *off, *len)).collect();
+        let blob = face.dtoh_batch(&refs).await?;
+        let mut snaps: Vec<AdaptiveSnap> = Vec::with_capacity(pr.layers.len());
+        let mut off = 0usize;
+        for (li, _l) in pr.layers.iter().enumerate() {
+            let rs = decode_u32(&blob, off, e, li, "res_slot")?;
+            off += e * 4;
+            let re = decode_u32(&blob, off, k, li, "res_expert")?;
+            off += k * 4;
+            let lu = decode_u32(&blob, off, k, li, "lastuse")?;
+            off += k * 4;
+            snaps.push(AdaptiveSnap {
+                res_slot: rs,
+                res_expert: re,
+                lastuse: lu,
+                res_slot_b: pieces[li * 3].0.clone(),
+                res_expert_b: pieces[li * 3 + 1].0.clone(),
+            });
+        }
+
+        // D2H 有读语义（先排空 COMPUTE），此后 host-mapped hist 是稳定的。
+        let Some(hist) = pr.read_hist() else {
+            return Ok(0);
+        };
+        if hist.len() != pr.layers.len() || hist.iter().any(|h| h.len() != e) {
+            return Err(ModelError::Msg(format!(
+                "adaptive: hist 形状 {} 层 ≠ paged {} 层 / E {e}",
+                hist.len(),
+                pr.layers.len()
+            )));
+        }
+
+        // ── ② decay + 差分（锁只覆盖纯 host 账，不跨 await）──
+        let heat: Vec<Vec<f32>> = {
+            let mut st = self
+                .adaptive
+                .lock()
+                .map_err(|_| ModelError::Msg("adaptive: host 热度账锁 poisoned".to_string()))?;
+            let shape_ok = st.heat.len() == hist.len()
+                && st.heat.iter().zip(&hist).all(|(h, c)| h.len() == c.len());
+            if !shape_ok {
+                st.heat = hist
+                    .iter()
+                    .map(|row| row.iter().map(|&x| x as f32).collect())
+                    .collect();
+                st.prev = hist.clone();
+            } else {
+                for (li, row) in hist.iter().enumerate() {
+                    for (ei, &cur) in row.iter().enumerate() {
+                        let delta = cur.saturating_sub(st.prev[li][ei]) as f32;
+                        st.heat[li][ei] = st.heat[li][ei] * cfg.decay + delta;
+                    }
+                }
+                st.prev = hist;
+            }
+            st.heat.clone()
+        };
+
+        // ── ③ host 选 swap（每层独立；不碰设备）──
+        let plans: Vec<Vec<paged::ExpertSwap>> = (0..pr.layers.len())
+            .map(|li| {
+                paged::select_swaps(
+                    &heat[li],
+                    &snaps[li].res_expert,
+                    &snaps[li].lastuse,
+                    cfg.swaps,
+                    cfg.min_gain,
+                )
+            })
+            .collect();
+        let mut swapped = 0usize;
+        let mut writes: Vec<(Bytes, usize, Vec<u8>)> = Vec::new();
+        let mut roots: Vec<TensorOps> = Vec::new();
+        let dep = TensorOps::from_host(Dtype::F16, vec![1, 1], &[0u8; 2]);
+        for (li, sws) in plans.iter().enumerate() {
+            if sws.is_empty() {
+                continue;
+            }
+            let snap = &mut snaps[li];
+            let mut plan_u32: Vec<u32> = Vec::with_capacity(sws.len() * 2);
+            for sw in sws {
+                let slot = sw.slot as usize;
+                let cold = sw.cold as usize;
+                let hot = sw.hot as usize;
+                if slot >= k || cold >= e || hot >= e {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive: 层 {li} swap 越界 hot={hot} cold={cold} slot={slot}"
+                    )));
+                }
+                // 读回后到搬页前没有其他读者；失配 = 账已脏，响亮拒。
+                if snap.res_expert[slot] != sw.cold || snap.res_slot[cold] as usize != slot {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive: 层 {li} 槽表不一致 slot={slot} expect={} got={} res_slot[cold]={}",
+                        sw.cold, snap.res_expert[slot], snap.res_slot[cold]
+                    )));
+                }
+                snap.res_slot[hot] = sw.slot;
+                snap.res_slot[cold] = u32::MAX;
+                snap.res_expert[slot] = sw.hot;
+                plan_u32.push(sw.hot);
+                plan_u32.push(sw.slot);
+            }
+            writes.push((snap.res_slot_b.clone(), 0, encode_u32(&snap.res_slot)));
+            writes.push((snap.res_expert_b.clone(), 0, encode_u32(&snap.res_expert)));
+            let plan_b = encode_u32(&plan_u32);
+            let plan_t = TensorOps::from_host(Dtype::U32, vec![plan_u32.len()], &plan_b);
+            let cnt_t =
+                TensorOps::from_host(Dtype::U32, vec![1], &(sws.len() as u32).to_le_bytes());
+            roots.push(paged::copy_awq_from_plan(
+                &pr.spec,
+                &moe,
+                &pr.layers[li],
+                &plan_t,
+                &cnt_t,
+                &dep,
+                sws.len(),
+            ));
+            swapped += sws.len();
+        }
+        if swapped == 0 {
+            owl_shared::log_info!(
+                "paged",
+                "adaptive: 0 swaps（候选 {}，hist 已更新；gain≥{:.2} decay={:.2}）",
+                plans.iter().map(Vec::len).sum::<usize>(),
+                cfg.min_gain,
+                cfg.decay
+            );
+            return Ok(0);
+        }
+
+        // ── ④ H2D 表 + 搬页（同 COMPUTE 流；下一轮 forward 天然在后）──
+        let wrefs: Vec<(&Bytes, usize, &[u8])> = writes
+            .iter()
+            .map(|(b, o, d)| (b, *o, d.as_slice()))
+            .collect();
+        face.htod_batch(&wrefs).await?;
+        let rrefs: Vec<&TensorOps> = roots.iter().collect();
+        crate::interpreters::eval_ops_multi_scoped_env(&rrefs, face, env, tp).await?;
+        owl_shared::log_info!(
+            "paged",
+            "adaptive: turn 末换入 {swapped} 个 expert（{} 层，swaps/层≤{}，gain≥{:.2}，decay={:.2}）",
+            plans.iter().filter(|p| !p.is_empty()).count(),
+            cfg.swaps,
+            cfg.min_gain,
+            cfg.decay
+        );
+        Ok(swapped)
     }
 
     pub fn hidden(&self) -> usize {
@@ -785,24 +1054,6 @@ impl Qwen4Model {
         // 这里纯 host 读，不 dtoh 不同步）。只在前填报、且只报"行数 ≤ 26"这一档
         // —— 那是 CPU 腿的盈亏平衡点（搬页 195 µs/专家 vs 7.5 µs/行）。
         if let Some(pr) = self.paged.as_ref() {
-            // **在线热度档**（`[store.moe] heat_dump`）：给了路径就把每层每专家
-            // 的路由行数累积写成 STRP v1（下一次可用 `profile = 该档` 做热度
-            // 放置）。写入是整模一次（首层触发），host 直读、零 dtoh。
-            if let Some(path) = pr.spec.heat_dump.as_ref() {
-                if ctx.tokens >= 2 {
-                    if let Some(hist) = pr.read_hist() {
-                        if let Err(e) =
-                            crate::layers::moe::paged::write_heat_profile(path, &hist)
-                        {
-                            owl_shared::log_info!(
-                                "paged",
-                                "heat_dump {} 写入失败: {e}",
-                                path.display()
-                            );
-                        }
-                    }
-                }
-            }
             if ctx.tokens >= 2 {
                 if let Some((n_miss, rows_miss, per)) = pr.read_stat() {
                     let (_, n_cpu, rows_cpu) = per[2]; // th = 26
@@ -847,7 +1098,12 @@ impl Qwen4Model {
         self.final_hidden_from_streams(&streams, ctx.tokens, ctx)
     }
 
-    fn final_hidden_from_streams(&self, streams: &[TensorOps], tokens: usize, ctx: &ForwardCtx) -> TensorOps {
+    fn final_hidden_from_streams(
+        &self,
+        streams: &[TensorOps],
+        tokens: usize,
+        ctx: &ForwardCtx,
+    ) -> TensorOps {
         let mixed = self.final_hc.mix(streams, ctx);
         if mixed.injection.is_some() {
             return TensorOps::poisoned(
@@ -870,9 +1126,7 @@ impl Qwen4Model {
         if tap_ids.is_empty() {
             return (self.last_hidden(ids, ctx), Vec::new());
         }
-        let invalid = tap_ids
-            .iter()
-            .any(|id| *id >= self.layers.len())
+        let invalid = tap_ids.iter().any(|id| *id >= self.layers.len())
             || tap_ids.windows(2).any(|w| w[0] >= w[1]);
         if invalid {
             return (
@@ -936,7 +1190,6 @@ impl CausalModel for Qwen4Model {
             .is_some_and(|n| n.fold_replay3())
     }
 
-
     fn embed(&self) -> &Embedding {
         &self.embed
     }
@@ -955,6 +1208,20 @@ impl CausalModel for Qwen4Model {
 
     fn forward(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         Module::forward(self, ids, ctx)
+    }
+
+    fn flush_expert_profile(&self) -> Result<(), ModelError> {
+        let Some(pr) = self.paged.as_ref() else {
+            return Ok(());
+        };
+        let Some(path) = pr.spec.heat_dump.as_ref() else {
+            return Ok(());
+        };
+        let Some(hist) = pr.read_hist() else {
+            return Ok(());
+        };
+        crate::layers::moe::paged::write_heat_profile(path, &hist)
+            .map_err(|e| ModelError::Msg(format!("heat_dump {} 写入失败: {e}", path.display())))
     }
 
     fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {

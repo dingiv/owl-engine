@@ -14,6 +14,8 @@
 //! - 缺 weight / 越界 / 几何不支持 = 毒化或结构化错误，**不静默走 Dense**。
 
 /// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
+pub mod cpu_bridge;
+pub mod cpu_row_pool;
 pub mod cpu_pool;
 pub mod expert_gemm;
 pub mod paged;
@@ -781,6 +783,14 @@ impl FeedForward {
         match self {
             Self::Dense(_) => None,
             Self::SparseMoe(m) => m.paged_spec(),
+        }
+    }
+
+    /// Paged 重平衡需要 MoE 几何（hidden/intermediate/top_k）。
+    pub fn moe_spec(&self) -> Option<MoeSpec> {
+        match self {
+            Self::Dense(_) => None,
+            Self::SparseMoe(m) => Some(m.spec()),
         }
     }
 
