@@ -452,3 +452,24 @@ shuffle 归约。
 | 代码 decode | 99.5 | **103.8 tok/s** |
 
 剩余最大项仍是 `owl_moe_expert_gemm_w4a16_f16`（verify ~23 ms）。
+
+## 8. 单 3090 驻留比实测（2026-12-12）
+
+`[store.moe] residency` / `device_slots` 均已接线；K<E 时建 pinned host
+store，按 STRP 热度档 seed 前 K 槽，miss 由设备端搬页。单 3090 Ti 41:00
+（DFlash2 d4 / graph=true / 65k / chunk4096 / 热度档）实测：
+
+| K | 8k prefill | 8k decode | 32k prefill | 32k decode |
+|---:|---:|---:|---:|---:|
+| 192 | 3643 t/s | 79.3 | 3260 t/s | 63.6 |
+| **224** | **3901 t/s** | **84.2** | **3412 t/s** | **72.6** |
+| 240 | 3973 t/s | 67.9 | 3452 t/s | 57.8 |
+| K=E | 4705 t/s（chunk 2048） | 163 | —（65k 需 chunk 1024） | — |
+
+K=224 是 24G 单卡 65k 的甜点；chunk 6144 无增益，8192 被 3.0 GiB 瞬态
+顶穿。空闲槽改嫁漏清 `res_slot[old]` 的真 bug 已修，并加
+`plan_multi_wave_clears_free_slot_residency` 门。2026-12-12 深夜复核：
+K=224 在 65k 短/长 prompt 均输出正常；**`ring_slots>0` 的 global staging
+在 `max_context>65536` 时会脏 paged 输出**，262K 档必须 `ring_slots=0`
+（K=224/R=0 实测 260k prompt 完成、200k 标记召回通过）。定位与下一步见
+`packages/owl-worktrees/roadmap.local/2026-12-12-ring-prefill-接线-交接.md`。

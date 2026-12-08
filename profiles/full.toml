@@ -120,6 +120,8 @@ evict = "lru"
 profile = ""
 # 在线热度档落点（空 = 关；非空 = 前填步末写 STRP v1，供下次按热度放置）
 heat_dump = ""
+# 第二刀：prefill ring 槽数（每层 R 个 host expert 的复制中转；0 = 关）
+ring_slots = 0
 # CPU+GPU 协同（P2；默认关；开时必须 [cuda] graph=false + cpu_gpu_experts==device_slots）
 cpu_share = false
 cpu_gpu_experts = 0
