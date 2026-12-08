@@ -8,6 +8,7 @@
 | 性能 / 分账 | `ctxladder.py`、`prefill-account.sh`、`prefill_account.py`、`nsys-decode-account.sh`、`nsys_decode_account.py`、`tp-ab-std.sh`、`vram_timeline.py` |
 | KVMem 门 | `kvmem_visibility_gate.py`、`kvmem_ttft_gate.py`、`kvmem_material_gate.py`、`kvmem_repro_sparse_prefill.sh`、`kv_footprint.py` |
 | GPU 探针 | `ar-*.cu`、`p2p-*.cu`、`vmm-*.cu`、`gdn-rec-probe.cu`、`nccl-ar-probe.cu`、`nvfp4/`(NVFP4 立项期判定集:算力天花板/布局校准/数值门/手写 GEMM 对照) |
+| **真实 Agent 追问** | `pi_agent_gguf_e2e.py`（用**真的 `pi` CLI** 打真服务：5 轮工具回路 write/read/edit + 会话续写；从 `--mode json` 事件流取 `usage.{input,output,cacheRead}`，从 server 日志的 `turn N 指标: ttft=… cache=c/p` 取**引擎侧 TTFT 真值**与命中率） |
 | **GGUF 档 HTTP 端到端** | `gguf_e2e.py`（**标准库**黑盒：health/models、三金标、usage 口径、**逐字复现**、SSE 同文、多轮+cached_tokens、长输出、投机轮账、突发、`/debug/vram`、坏请求 4xx、生成上限夹紧；`--expect-cached` 验 KV 前缀复用） |
 | 双会话并发 | `two_session_concurrency.py`（HTTP 黑盒：P0 冷启/P1 重发/P2 跨会话/P3 增长/P4 召回/P5 终局；主机+磁盘两层下沉与召回）；`run-cli-decode-prefill.sh`（**CLI 黑盒**：一 decode 一 prefill，真并发/队列两种形态，解码侧冻结门）；`concurrency_contract.py`（C2 到达瞬态 / C3 双流相位矩阵 / C4 恢复 / C5 churn；SSE 相邻到达间隔 + usage token 口径） |
 | 启动 / 跑批 | `serve-w4a16-3090.sh`、`run-agent-workload.sh`、`run-dflash-longctx-probe.sh`、`run-nsys-dflash.sh` |
