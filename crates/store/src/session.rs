@@ -213,6 +213,13 @@ pub struct Store {
     sessions: SessionStore,
     /// target 链门面(块腿 = `rel.leg`;预算/准入账同屋)
     rel: Rel,
+    /// **内容身份复用开关**（`[store] prefix_cache`；boot 定型）。
+    ///
+    /// 唯一消费者 = `release_turn_table` 的草稿链归还判据：开着 ⇒ 空闲会话
+    /// 可能被**内容身份**重新捡起（`match_idle_session`）⇒ 草稿链必须保留；
+    /// 关着 ⇒ 会话永不复用（HTTP 无状态档）⇒ 临时会话的草稿链 turn 末即还
+    /// （单链容量的 MTP 页池不容许死链堆积，见 §41.7）。
+    prefix_reuse: bool,
 }
 
 impl Store {
@@ -890,6 +897,7 @@ impl Store {
         Ok(Self {
             sessions: SessionStore::new(MtpStore::new(leg_mtp, mtp_ring)),
             rel,
+            prefix_reuse: plan.prefix_cache,
         })
     }
 
@@ -1050,7 +1058,11 @@ impl Store {
             // 前缀命中的加速账，不持有设备槽，也不参与准入保护面。
             s.chain.reset();
             s.local_chain = false;
-            if s.ephemeral {
+            // 归还判据 = **本会话不会被再用**：临时会话（客户端没给 id）
+            // 且内容身份复用关着。开着 prefix_cache 时空闲会话可能被
+            // `match_idle_session` 按内容重新捡起 ⇒ 草稿链要留着（续写质量）；
+            // 那种档位下的容量问题由准入侧 `reserve_mtp_chain` 兜（腾位/响亮拒）。
+            if s.ephemeral && !self.prefix_reuse {
                 ephemeral = true;
                 mtp_table = std::mem::take(&mut s.mtp_block_table);
             }

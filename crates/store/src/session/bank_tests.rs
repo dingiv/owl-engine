@@ -185,6 +185,26 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
         !bank.sessions.session(sid).expect("显式会话在账").mtp_block_table.is_empty(),
         "显式会话草稿链表保留"
     );
+
+    // ③ 开着内容身份复用（prefix_cache）时：临时会话也可能被
+    //    `match_idle_session` 按内容重新捡起 ⇒ 草稿链**必须保留**。
+    let mut reuse = bank_of(plan(64, 8, true, true));
+    let before = reuse.sessions.mtp_free_slots();
+    let (rid, s) = reuse.sessions.get_or_create(None).expect("建临时会话");
+    assert!(s.ephemeral);
+    reuse
+        .rel
+        .ensure_for_len_unreserved(&mut s.block_table, 24)
+        .expect("target 块");
+    reuse.ensure_mtp_for_len(rid, 9).expect("mtp 块");
+    let used = reuse.sessions.mtp_free_slots();
+    assert!(used < before);
+    reuse.release_turn_table(rid).expect("turn 末归还");
+    assert_eq!(
+        reuse.sessions.mtp_free_slots(),
+        used,
+        "prefix_cache 开着时草稿链不许在 turn 末归还（空闲会话可能被内容身份重新捡起）"
+    );
 }
 
 #[test]

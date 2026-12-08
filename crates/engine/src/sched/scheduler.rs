@@ -1372,6 +1372,53 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
+        // **草稿链同拍预留**（2026-12-13 §41.7）。
+        //
+        // 为什么要在准入就预留：MTP 草稿链走**独立页池**（`CachePolicy::Off`，
+        // 一条满 ctx 的量），它不参与 target 的 LRU/下沉 ⇒ 池子吃干发生在
+        // **decode 中途**，客户端看到的是 `out 0`（pump 错误），请求已经跑了一半。
+        // 这里按本 turn 的 target（prompt + 生成长）一次性预留；失败 = 走同一套
+        // 强制腾位（关 idle 会话会**连带还掉它们的草稿链**，见
+        // `AgentSession::ephemeral` / `release_turn_table`）后重试一次；
+        // 仍失败 = **准入拒**（带清楚的数量账，而不是中途炸）。
+        self.reserve_mtp_chain(turn, session_id, target).await?;
+        Ok(())
+    }
+
+    /// **MTP 草稿链的准入预留**（`ensure_start_chain` 的尾部；纯 store 面，零设备）。
+    ///
+    /// 覆盖量 = 本 turn 的 target + `depth`（链步最多写 depth-1 行到未来位置）
+    /// + 一页（tail 取整）。`ring` 档不领页（表由环形映射维护）⇒ 跳过。
+    async fn reserve_mtp_chain(&mut self, turn: u64, session_id: u64, target: usize) -> Result<()> {
+        let spec = &self.device.dev.spec_rt;
+        if !spec.is_qwen4_mtp() || spec.mtp_ring().is_some() || spec.depth() == 0 {
+            return Ok(());
+        }
+        let page = self.device.page1().max(1);
+        let depth = spec.depth();
+        let cover = target + depth + page;
+        let need_pages = cover.div_ceil(page);
+        if let Err(first) = self.memory.bank.ensure_mtp_for_len(session_id, cover) {
+            // 一次强制腾位：关 idle 会话会还它们的草稿链（临时会话更是 turn 末即还）。
+            let (_n, freed) = self
+                .memory
+                .evict_cold_sessions(&mut self.device, &self.ingress, need_pages, session_id)
+                .await;
+            self.memory.sync_pool_account(&self.ingress)?;
+            owl_shared::log_warn!(
+                "store",
+                "turn {turn} 起点:草稿链预留失败 ⇒ 强制腾位后重试（释放 {freed} 槽；原错: {first}）"
+            );
+            self.memory
+                .bank
+                .ensure_mtp_for_len(session_id, cover)
+                .map_err(|second| {
+                    ModelError::Msg(format!(
+                        "容量不足：草稿链需 {need_pages} 页（cover {cover} tok / 页 {page}）                         但池腾位后仍不足 —— {second}。\
+                         缩小 max_context_length，或让客户端复用会话 id（临时会话每 turn 都新建草稿链）"
+                    ))
+                })?;
+        }
         Ok(())
     }
 
