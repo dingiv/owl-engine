@@ -1092,6 +1092,10 @@ pub struct StoreMoeCfg {
     /// 配 `residency < 1` 装载（热度放置）。
     #[serde(default)]
     pub heat_dump: String,
+    /// **第二刀：prefill ring 槽数**（每层 R 个 host expert 的复制中转；
+    /// 0 = 关，生产默认 0）。R=2..4 时额外 ~139..278 MiB @40 层。
+    #[serde(default)]
+    pub ring_slots: usize,
     /// **CPU+GPU 协同**（P2；默认关）：SGLang KT 式 submit→GPU→sync。
     /// 第一版硬要求 `[cuda] graph = false`。
     #[serde(default)]
@@ -1143,6 +1147,7 @@ impl Default for StoreMoeCfg {
             profile: String::new(),
             heat_dump: String::new(),
             cpu_share: false,
+            ring_slots: 0,
             cpu_gpu_experts: 0,
             cpu_max_deferred: 0,
             cpu_threads: 0,

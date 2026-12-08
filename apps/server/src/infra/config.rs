@@ -403,6 +403,8 @@ pub struct ServerConfig {
     pub moe_profile: String,
     /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
     pub moe_heat_dump: String,
+    /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
+    pub moe_ring_slots: usize,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<owl_engine::PagedCpuCfg>,
     /// 对外模型名(`[model] name`;构造期已回退服务端缺省)
@@ -551,6 +553,7 @@ impl ServerConfig {
             moe_evict: cfg.store.moe.evict,
             moe_profile: cfg.store.moe.profile.clone(),
             moe_heat_dump: cfg.store.moe.heat_dump.clone(),
+            moe_ring_slots: cfg.store.moe.ring_slots,
             moe_cpu: cfg.store.moe.cpu_share.then_some(owl_engine::PagedCpuCfg {
                 gpu_experts: cfg.store.moe.cpu_gpu_experts,
                 max_deferred: cfg.store.moe.cpu_max_deferred,

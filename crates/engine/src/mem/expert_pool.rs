@@ -27,7 +27,7 @@ use owl_models::formats::qwen4_load::open_qwen4_source_sharded;
 use owl_models::layers::moe::expert_gemm::F8_SCALE_BLOCK;
 use owl_models::layers::moe::paged::{
     AwqBankTensors, AwqHostBank, PagedExpertLayer, PagedHost, PagedHostBank, PagedQuant,
-    PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
+    PagedRing, PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
 };
 use owl_models::layers::moe::paged_cpu::{AwqHostPtrs, HostRegion};
 use owl_models::layers::moe::ExpertBankTensors;
@@ -170,19 +170,28 @@ async fn seed_and_probe<D: DeviceClient>(
     {
         const PROBE_MAX: usize = 4096;
         for (dst, want_all, what) in pairs {
+            // 首/中/尾三窗：只查首 4KB 会漏掉 expert 1..K-1 的槽 seed
+            // （2026-12-12 K<E real-AWQ 乱码定位：首个 expert 永远是对的）。
             let probe = PROBE_MAX.min(want_all.len());
-            let mut got = vec![0u8; probe];
-            face.dtoh_at(dst, 0, &mut got).await.map_err(|e| {
-                ModelError::Msg(format!(
-                    "Paged Experts: 层 {layer} {what} seed 读回失败: {e}"
-                ))
-            })?;
-            let want = &want_all[..probe];
-            if got != want {
-                let first = got.iter().zip(want).position(|(a, b)| a != b);
-                return Err(ModelError::Msg(format!(
-                    "Paged Experts: 层 {layer} {what} slot seed 与 host store 不一致（首个差异 @{first:?}）"
-                )));
+            let mut offs = vec![0usize];
+            if want_all.len() > 2 * probe {
+                offs.push((want_all.len() - probe) / 2);
+                offs.push(want_all.len() - probe);
+            }
+            for off in offs {
+                let mut got = vec![0u8; probe];
+                face.dtoh_at(dst, off, &mut got).await.map_err(|e| {
+                    ModelError::Msg(format!(
+                        "Paged Experts: 层 {layer} {what} seed 读回失败 @{off}: {e}"
+                    ))
+                })?;
+                let want = &want_all[off..off + probe];
+                if got != want {
+                    let first = got.iter().zip(want).position(|(a, b)| a != b);
+                    return Err(ModelError::Msg(format!(
+                        "Paged Experts: 层 {layer} {what} slot seed 与 host store 不一致（off={off} 首个差异 @{first:?}）"
+                    )));
+                }
             }
         }
     }
@@ -472,6 +481,7 @@ async fn build_fp8<D: DeviceClient>(
                 down_scale: TensorOps::of_block(sds.id, Dtype::F32, vec![k * dr, dc]),
             }),
             state,
+            ring: None,
             cpu_share: None,
         });
     }
@@ -533,6 +543,38 @@ async fn build_awq<D: DeviceClient>(
         ("down_proj", "weight_zero_point", Dtype::U32, dz),
     ];
 
+    // **全局 ring staging（2026-12-12）**：R 个槽只分配一次，所有层共用；
+    // 每层 prefill 前把该层 host expert copy 进同一份 bank，算完覆盖给下一层。
+    // 旧实现每层一份 R 槽 ⇒ 40×R×1.8MiB（R=32 时 2.3GiB），纯属重复。
+    let ring_r = if spec.ring_slots > 0 && k < e {
+        spec.ring_slots.min(k)
+    } else {
+        0
+    };
+    let ring_shared: Option<AwqBankTensors> = if ring_r > 0 {
+        let mut seg = Vec::with_capacity(9);
+        for (proj, _, _, part) in parts {
+            seg.push(device_segment(face, ring_r * part, &format!("paged.ring.global.{proj}")).await?);
+        }
+        let mk_ring = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
+            TensorOps::of_block(seg[ix].id, dtype, vec![rows, cols])
+        };
+        Some(AwqBankTensors {
+            gate: mk_ring(0, Dtype::U8, ring_r * i, h / 2),
+            up: mk_ring(1, Dtype::U8, ring_r * i, h / 2),
+            down: mk_ring(2, Dtype::U8, ring_r * h, i / 2),
+            gate_scale: mk_ring(3, Dtype::BF16, ring_r * i, h / 32),
+            up_scale: mk_ring(4, Dtype::BF16, ring_r * i, h / 32),
+            down_scale: mk_ring(5, Dtype::BF16, ring_r * h, i / 32),
+            gate_zp: mk_ring(6, Dtype::U32, ring_r * (i / 8), h / 32),
+            up_zp: mk_ring(7, Dtype::U32, ring_r * (i / 8), h / 32),
+            down_zp: mk_ring(8, Dtype::U32, ring_r * (h / 8), i / 32),
+        })
+    } else {
+        None
+    };
+
+
     let mut out = Vec::with_capacity(layers);
     let mut host_total = 0usize;
     let mut slot_total = 0usize;
@@ -555,6 +597,39 @@ async fn build_awq<D: DeviceClient>(
                 host_total += e * part;
             }
             t_host += t0.elapsed().as_secs_f64();
+        }
+        // **host store 抽样门**（2026-12-12）：K<E 时 expert >K 只在搬页时首次
+        // 被读；若整 bank 拷贝的 TP/布局口有暗错，只有长 prompt 才会暴露成
+        // “输出与 K=E 分叉”。装载期抽 0 / K / E−1 三个 expert，逐段与源
+        // `raw_slice_at` 比对；源不支持借片（shard>1/派生键）则跳过。
+        if !resident {
+            for (ix, (proj, suffix, dtype, part)) in parts.iter().enumerate() {
+                let key = bank_key(l, proj, suffix);
+                for ex in [0usize, k, e - 1] {
+                    if ex >= e {
+                        continue;
+                    }
+                    let Some(srcb) = src.raw_slice_at(&key, ex)? else {
+                        continue;
+                    };
+                    if srcb.len() != *part {
+                        continue;
+                    }
+                    let got = unsafe {
+                        std::slice::from_raw_parts(
+                            (host[ix].1 as *const u8).add(ex * *part),
+                            *part,
+                        )
+                    };
+                    if got != srcb {
+                        let first = got.iter().zip(srcb).position(|(a, b)| a != b);
+                        return Err(ModelError::Msg(format!(
+                            "Paged Experts(awq): 层 {l} {proj}.{suffix} expert {ex} host store 与源不一致（首个差异 @{first:?}，字节 {part}，源宽 {}）",
+                            srcb.len()
+                        )));
+                    }
+                }
+            }
         }
         let mut slot: Vec<Bytes> = Vec::with_capacity(9);
         for (proj, _, _, part) in parts {
@@ -679,6 +754,26 @@ async fn build_awq<D: DeviceClient>(
                 cpu,
             }
         };
+        // **第二刀 ring**：只分配 R 个槽的九段；host expert 列表 = rank 的
+        // 后半段（无 rank = K..E）。内容由 `copy_ring_awq` 按批写入。
+        let ring = if !resident && ring_r > 0 {
+            let host_ids: Vec<u32> = match rank_l {
+                Some(rank) => rank[k..e].to_vec(),
+                None => (k..e).map(|x| x as u32).collect(),
+            };
+            let hb = face
+                .alloc(Dtype::U32, host_ids.len(), &tag("ring.host_experts"))
+                .await?;
+            upload_u32(face, &hb, &host_ids, &tag("ring.host_experts")).await?;
+            Some(PagedRing {
+                // 同块 clone：所有层共用这一份 staging bank。
+                awq: ring_shared.clone().expect("ring bank"),
+                host_experts: TensorOps::of_block(hb.id, Dtype::U32, vec![host_ids.len()]),
+                slots: ring_r,
+            })
+        } else {
+            None
+        };
         out.push(PagedExpertLayer {
             host: PagedHost::Awq(host_bank),
             slot: PagedSlot::Awq(AwqBankTensors {
@@ -693,6 +788,7 @@ async fn build_awq<D: DeviceClient>(
                 down_zp: mk(8, Dtype::U32, k * (h / 8), i / 32),
             }),
             state,
+            ring,
             cpu_share: None,
         });
     }

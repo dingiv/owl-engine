@@ -742,7 +742,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         heat_dump: &str,
     ) -> Result<LoadedModel> {
         self.load_qwen4_paged_with_cpu(
-            dir, enable_ple, slots, residency, quant, evict, profile, heat_dump, None,
+            dir, enable_ple, slots, residency, quant, evict, profile, heat_dump, 0, None,
         )
         .await
     }
@@ -759,6 +759,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         evict: owl_shared::config::MoeEvict,
         profile: &str,
         heat_dump: &str,
+        ring_slots: usize,
         cpu: Option<PagedCpuCfg>,
     ) -> Result<LoadedModel> {
         let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
@@ -818,7 +819,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             )?;
             spec.with_rank(rank)
         };
-        let spec = spec.with_cpu_share(cpu.is_some());
+        let spec = spec.with_ring_slots(ring_slots).with_cpu_share(cpu.is_some());
         self.load_qwen4_impl(dir, enable_ple, Some(spec), cpu).await
     }
 

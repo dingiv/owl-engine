@@ -52,6 +52,8 @@ pub struct BootSpec {
     pub moe_profile: String,
     /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
     pub moe_heat_dump: String,
+    /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
+    pub moe_ring_slots: usize,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<crate::PagedCpuCfg>,
     pub quant: owl_shared::config::QuantScheme,
@@ -311,6 +313,7 @@ async fn load_shard(
                     spec.moe_evict,
                     &spec.moe_profile,
                     &spec.moe_heat_dump,
+                    spec.moe_ring_slots,
                     spec.moe_cpu,
                 )
                 .await

@@ -229,6 +229,11 @@ pub enum SemanticKernel {
     MoePagedCopy,
     /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
     MoePagedCopyAwq,
+    /// **Paged Experts：host → ring**（AWQ 九段；第二刀）
+    MoePagedCopyAwqRing,
+    /// **Paged Experts：resident/host batch 的 bounds + slot_map**
+    MoePagedMapFromList,
+    MoePagedSiluMulMapF16,
     /// **Paged Experts：每波 entry → 槽号**（非本波 = K）
     MoePagedSlotIdsF32,
     /// **Paged Experts：slot_ids（AWQ）** —— 同核，`dep` 槽 = U8
@@ -682,6 +687,9 @@ impl SemanticKernel {
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
+            SemanticKernel::MoePagedCopyAwqRing => "elems.moe_paged_copy_awq_ring",
+            SemanticKernel::MoePagedMapFromList => "elems.moe_paged_map_from_list",
+            SemanticKernel::MoePagedSiluMulMapF16 => "elems.moe_paged_silu_mul_map_f16",
             SemanticKernel::MoePagedSlotIdsF32 => "elems.moe_paged_slot_ids_f32",
             SemanticKernel::MoePagedSlotIdsF32Awq => "elems.moe_paged_slot_ids_f32_awq",
             SemanticKernel::MoePagedCpuSplit => "elems.moe_paged_cpu_split",
