@@ -8,6 +8,7 @@
 | 性能 / 分账 | `ctxladder.py`、`prefill-account.sh`、`prefill_account.py`、`nsys-decode-account.sh`、`nsys_decode_account.py`、`tp-ab-std.sh`、`vram_timeline.py` |
 | KVMem 门 | `kvmem_visibility_gate.py`、`kvmem_ttft_gate.py`、`kvmem_material_gate.py`、`kvmem_repro_sparse_prefill.sh`、`kv_footprint.py` |
 | GPU 探针 | `ar-*.cu`、`p2p-*.cu`、`vmm-*.cu`、`gdn-rec-probe.cu`、`nccl-ar-probe.cu`、`nvfp4/`(NVFP4 立项期判定集:算力天花板/布局校准/数值门/手写 GEMM 对照) |
+| **GGUF 档 HTTP 端到端** | `gguf_e2e.py`（**标准库**黑盒：health/models、三金标、usage 口径、**逐字复现**、SSE 同文、多轮+cached_tokens、长输出、投机轮账、突发、`/debug/vram`、坏请求 4xx、生成上限夹紧；`--expect-cached` 验 KV 前缀复用） |
 | 双会话并发 | `two_session_concurrency.py`（HTTP 黑盒：P0 冷启/P1 重发/P2 跨会话/P3 增长/P4 召回/P5 终局；主机+磁盘两层下沉与召回）；`run-cli-decode-prefill.sh`（**CLI 黑盒**：一 decode 一 prefill，真并发/队列两种形态，解码侧冻结门）；`concurrency_contract.py`（C2 到达瞬态 / C3 双流相位矩阵 / C4 恢复 / C5 churn；SSE 相邻到达间隔 + usage token 口径） |
 | 启动 / 跑批 | `serve-w4a16-3090.sh`、`run-agent-workload.sh`、`run-dflash-longctx-probe.sh`、`run-nsys-dflash.sh` |
 | **跨实现数值对拍** | `hf_oracle/`（owl 逐步 logits × HF 参考三件套：`drive_owl.py` / `oracle_hf.py` / `diff_steps.py` / `redact.py`；含 residual 单变量变体臂与阈值括号法。见其 README 与 `docs/devlog/kernels/swa-decode-分区重叠-立案与修复.md`） |
