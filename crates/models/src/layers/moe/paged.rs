@@ -560,13 +560,14 @@ pub fn copy(
     dep: &TensorOps,
     wave: usize,
     single: bool,
+    max_miss: usize,
 ) -> TensorOps {
     match (&layer.host, &layer.slot) {
         (PagedHost::Fp8(h), PagedSlot::Fp8(s)) => {
-            copy_fp8(p, spec, layer, h, s, plan_count, dep, wave, single)
+            copy_fp8(p, spec, layer, h, s, plan_count, dep, wave, single, max_miss)
         }
         (PagedHost::Awq(h), PagedSlot::Awq(s)) => {
-            copy_awq(p, spec, layer, h, s, plan_count, dep, wave, single)
+            copy_awq(p, spec, layer, h, s, plan_count, dep, wave, single, max_miss)
         }
         (host, slot) => TensorOps::poisoned(
             Dtype::F8E4M3,
@@ -595,6 +596,7 @@ fn copy_fp8(
     dep: &TensorOps,
     wave: usize,
     single: bool,
+    max_miss: usize,
 ) -> TensorOps {
     let st = &layer.state;
     let (h, i) = (spec.hidden, spec.intermediate);
@@ -631,7 +633,7 @@ fn copy_fp8(
         .arg_i32(p.slots as i32)
         .arg_i32(wave as i32)
         .arg_i32(if single { 0 } else { 1 })
-        .aux(&[p.experts])
+        .aux(&[p.experts, max_miss.max(1)])
         .with_shape(Dtype::F8E4M3, slot.gate.shape().to_vec())
 }
 
@@ -647,6 +649,7 @@ fn copy_awq(
     dep: &TensorOps,
     wave: usize,
     single: bool,
+    max_miss: usize,
 ) -> TensorOps {
     let st = &layer.state;
     let (h, i) = (spec.hidden, spec.intermediate);
@@ -693,7 +696,7 @@ fn copy_awq(
         .arg_i32(p.slots as i32)
         .arg_i32(wave as i32)
         .arg_i32(if single { 0 } else { 1 })
-        .aux(&[p.experts])
+        .aux(&[p.experts, max_miss.max(1)])
         .with_shape(Dtype::U8, slot.gate.shape().to_vec())
 }
 
@@ -1409,7 +1412,12 @@ fn routed_forward_paged_impl(
         //
         // 逐位判据:两波同一 tile body/同一算术,且覆盖的 dispatch 行互不相交、
         // 并集 = 全槽 ⇒ 与单波 GEMM 逐位一致（门 `awq_two_wave_matches_single_wave`）。
-        let two_wave = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8) && t >= 2;
+        // 2026-12-13：two_wave 只给 **prefill**（t>16）。decode/verify 的 T=2..16
+        // 走单波 `expert_waves`（FusedGsrc/grouped），不再为每层付
+        // `expert_waves_map` 的 bounds/slot_map 税；两波本是为大 chunk 的
+        // copy/GEMM 重叠，decode 的 copy 量撑不起这笔固定开销。
+        let two_wave = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+            && t > 16;
         let plan_count = plan(paged, &ids, layer, entries);
         // copy 的 dep 是不解引用的执行边：单波用 x16（同 dtype/rank，零分配）。
         // 两波档把它换成 `launch_route` 节点 ⇒ 发射序 = plan → 换流 → copy,
@@ -1419,7 +1427,7 @@ fn routed_forward_paged_impl(
         } else {
             x16.clone()
         };
-        let slot_gate = copy(paged, &spec, layer, &plan_count, &fork, 0, true);
+        let slot_gate = copy(paged, &spec, layer, &plan_count, &fork, 0, true, entries);
         // 切回 COMPUTE（纯切换、不建等待边）—— 挂在 slot_ids 的 dep 位,
         // 保证它在 copy 之后、计算链之前被求值。
         let dep = if two_wave {
@@ -1477,7 +1485,7 @@ fn routed_forward_paged_impl(
         // 逐位正确但**实测中性**（每层 copy 7 ms vs 安全段 GEMM 3 ms，窗口装不下），
         // 刀 A 的 `src_row` 化之后与它互斥（A 行不再打包），故按纪律删掉，不留死码。
         for w in 0..waves {
-            let slot_gate = copy(paged, &spec, layer, &plan_count, &dep, w, false);
+            let slot_gate = copy(paged, &spec, layer, &plan_count, &dep, w, false, paged.experts);
             let out_w = TensorOps::uninit(Dtype::F32, vec![entries]);
             let ids_r = slot_ids(
                 paged,
@@ -1696,7 +1704,7 @@ fn wave0_overlapped(
     );
     // ② 支流：wave 1 的搬页（目标槽此刻已算完）
     let fork = victim.launch_route(SID_COMPUTE_AUX);
-    let copy1 = copy(paged, spec, layer, plan_count, &fork, 1, false);
+    let copy1 = copy(paged, spec, layer, plan_count, &fork, 1, false, paged.experts);
     // ③ 切回 COMPUTE（纯切换；锚在 copy 之后才保证后续发射落在主链）
     let xe_safe = xe.route_after(&copy1, SID_COMPUTE);
     // ④ 安全段（与 copy 并行）

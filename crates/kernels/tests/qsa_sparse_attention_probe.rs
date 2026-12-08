@@ -2517,6 +2517,11 @@ fn qsa_indexer_big_matches_cpu() {
     let f_small = module
         .load_function("owl_qsa_indexer_select_paged_f16")
         .expect("small f16");
+    f_big.set_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        73744,
+    )
+    .expect("opt-in big smem");
 
     let (t, hq, d, budget, compress, states) = (5usize, 4usize, 128usize, 64usize, 4usize, 1usize);
     let gb = budget / compress;
@@ -2533,7 +2538,7 @@ fn qsa_indexer_big_matches_cpu() {
         let pos = vec![pos_v as i32; t];
         let mut got = vec![0i32; t * w];
         let mut gval = vec![0i32; t];
-        let smem_big = ((2 * 4096 + 2048) * 4 + 16) as u32;
+        let smem_big = ((4 * 4096 + 2048) * 4 + 16) as u32;
         launch_select(
             &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
             compress, states, max_pages, &mut got, &mut gval, smem_big,
@@ -2573,7 +2578,7 @@ fn qsa_indexer_big_matches_cpu() {
     let pos = vec![pos_v as i32; t];
     let mut got = vec![0i32; t * w];
     let mut gval = vec![0i32; t];
-    let smem_big = ((2 * 4096 + 2048) * 4 + 16) as u32;
+    let smem_big = ((4 * 4096 + 2048) * 4 + 16) as u32;
     launch_select(
         &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
         compress, states, gmax, &mut got, &mut gval, smem_big,
@@ -2605,7 +2610,7 @@ fn qsa_indexer_big_matches_cpu() {
         let req = vec![0i32; t];
         let mut got = vec![0i32; t * w];
         let mut gval = vec![0i32; t];
-        let smem_big = ((2 * 4096 + 2048) * 4 + 16) as u32;
+        let smem_big = ((4 * 4096 + 2048) * 4 + 16) as u32;
         launch_select(
             &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
             compress, states, gmax, &mut got, &mut gval, smem_big,

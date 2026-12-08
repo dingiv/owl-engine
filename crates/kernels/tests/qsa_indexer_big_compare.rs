@@ -160,7 +160,7 @@ fn launch_split(
             .launch(LaunchConfig {
                 grid_dim: (T as u32, splits, 1),
                 block_dim: (1024, 1, 1),
-                shared_mem_bytes: (GMAX * 4 + HQ * D * 4) as u32,
+                shared_mem_bytes: (HQ * D * 4) as u32,
             })
             .expect("launch split");
     }
@@ -176,6 +176,12 @@ fn qsa_indexer_big_matches_small_2048() {
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
     let (fs, fb, fp) = compile(&ctx);
+    // big 核 2026-12-12 起 smem = (4·CAP + TILE)·4 + 16 = 73744 B > 48K ⇒ opt-in
+    fb.set_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        73744,
+    )
+    .expect("opt-in big smem");
 
     // 确定性数据：q/k 都是 f16 位型；k_cache 是 group keys。
     let qh: Vec<u16> = (0..T * HQ * D)
@@ -217,7 +223,7 @@ fn qsa_indexer_big_matches_small_2048() {
     let mut sel = unsafe { stream.alloc::<i32>(T * GB) }.unwrap();
     let mut ctr = unsafe { stream.alloc::<u32>(T) }.unwrap();
     let smem_s = (4 * (2 * GMAX + D + GB + HQ * D)) as u32;
-    let smem_b = ((2 * 4096 + 2048) * 4 + 16) as u32;
+    let smem_b = ((4 * 4096 + 2048) * 4 + 16) as u32;
 
     for _ in 0..5 {
         launch(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s);

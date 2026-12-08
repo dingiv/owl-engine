@@ -117,6 +117,51 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
         if (x >= 0 && x < e) atomicAdd(&cnt[x], 1u);
     }
     __syncthreads();
+
+    // **无 miss 快速路**（2026-12-13）：decode 绝大多数步所有 routed expert
+    // 都在槽里。旧路径仍由 thread 0 串行扫 E/K、清三张表、走 LRU 分支，
+    // 每层 ~48 µs；这里用全 block 并行确认"全命中"，然后并行刷新
+    // waves/step_slot/page/lastuse，直接返回。只有真的 miss 才落回串行落户。
+    __shared__ int s_all_hit;
+    __shared__ unsigned s_ns;
+    if (tid == 0) s_all_hit = 1;
+    __syncthreads();
+    int bad = 0;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        const int x = (int)ids[i];
+        const int s = (x >= 0 && x < e) ? (int)res_slot[x] : -1;
+        if (!(s >= 0 && s < k && (int)res_expert[s] == x)) bad = 1;
+    }
+    if (bad) atomicExch(&s_all_hit, 0);
+    __syncthreads();
+    if (s_all_hit && policy == 0) {
+        if (tid == 0) {
+            const unsigned ns = step[0] + 1u;
+            step[0] = ns;
+            s_ns = ns;
+            plan_count[0] = 0;
+            stat[0] = 0u;
+            stat[1] = 0u;
+            for (int i = 0; i < 4; ++i) {
+                stat[2 + 2 * i] = 0u;
+                stat[3 + 2 * i] = 0u;
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += (int)blockDim.x) {
+            const int x = (int)ids[i];
+            const int s = (int)res_slot[x];
+            waves[x] = 0u;
+            step_slot[x] = (unsigned)s;
+            page[x] = 0u;
+            lastuse[s] = s_ns;
+        }
+        for (int x = tid; x < e; x += (int)blockDim.x) {
+            if (cnt[x] != 0u) stat[16 + x] += cnt[x];
+        }
+        return;
+    }
+
     if (tid != 0) return;
 
     // 需要的 expert（升序；确定性）
@@ -393,74 +438,80 @@ extern "C" __global__ void owl_moe_paged_copy(
     const unsigned long long bds,
     const int e, const int k, const int wave, const int mode) {
     // grid.x = E × SPLIT：x = expert 维，part = 行内第几段
-    const int x = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
     const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
-    int eidx;
-    int slot;
-    if (mode == 0) {
-        const unsigned c = plan_count[0];
-        if ((unsigned)x >= c) return;
-        eidx = (int)plan[2 * x];
-        slot = (int)plan[2 * x + 1];
-    } else {
-        eidx = x;
-        if (eidx >= e) return;
-        if ((int)waves[eidx] != wave) return;
-        // **驻留感知**（刀 B 第二步）：本步不需要搬页的 expert 直接跳过 ——
-        // 槽里已是它的权重（`ow_moe_paged_plan` 的 page 标记）。
-        if (page[eidx] == 0u) return;
-        slot = (int)step_slot[eidx];
-    }
-    if (eidx < 0 || slot < 0 || slot >= k) return;
-
-    const unsigned char* src;
-    unsigned char* dst;
-    unsigned long long bytes;
-    switch (blockIdx.y) {
-        case 0: src = hg;  dst = dg;  bytes = bg;  break;
-        case 1: src = hu;  dst = du;  bytes = bu;  break;
-        case 2: src = hd;  dst = dd;  bytes = bd;  break;
-        case 3: src = hgs; dst = dgs; bytes = bgs; break;
-        case 4: src = hus; dst = dus; bytes = bus; break;
-        default: src = hds; dst = dds; bytes = bds; break;
-    }
-    if (bytes == 0) return;
-    src += (unsigned long long)eidx * bytes;
-    dst += (unsigned long long)slot * bytes;
-
-    // **行内再切 SPLIT 块**：每 (expert, tensor) 一个 block 时，单 block 的
-    // 512 KiB 顺序循环只有 1 条在途 load/线程（PCIe 延迟受限，实测 ~6 GB/s）。
-    // 切成 4 段 + 4 深展开 ⇒ 在途字节 ×4，目标贴近链路带宽（~20 GB/s）。
+    const int xstep = (int)(gridDim.x / OWL_PAGED_COPY_SPLIT);
+    int x = (int)(blockIdx.x / OWL_PAGED_COPY_SPLIT);
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
-    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
-    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
-    chunk = (chunk + 15ull) & ~15ull;
-    const unsigned long long lo = (unsigned long long)part * chunk;
-    const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
-    if (lo >= hi) return;
-
     const unsigned long long stride = 16ull * (unsigned long long)nthreads;
-    unsigned long long off = lo + (unsigned long long)tid * 16ull;
-    for (; off + 4ull * stride <= hi; off += 4ull * stride) {
-        const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
-        const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
-        const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
-        const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
-        *reinterpret_cast<uint4*>(dst + off) = a;
-        *reinterpret_cast<uint4*>(dst + off + stride) = b;
-        *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
-        *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+    while (true) {
+        int eidx;
+        int slot;
+        if (mode == 0) {
+            const unsigned c = plan_count[0];
+            if ((unsigned)x >= c) return;
+            eidx = (int)plan[2 * x];
+            slot = (int)plan[2 * x + 1];
+        } else {
+            eidx = x;
+            if (eidx >= e) return;
+            // 驻留感知：本波不搬/已驻留的 expert 跳过
+            if ((int)waves[eidx] != wave || page[eidx] == 0u) {
+                x += xstep;
+                if (x >= e) return;
+                continue;
+            }
+            slot = (int)step_slot[eidx];
+        }
+        if (eidx < 0 || slot < 0 || slot >= k) {
+            if (mode != 0) return;
+            x += xstep;
+            continue;
+        }
+
+        const unsigned char* src;
+        unsigned char* dst;
+        unsigned long long bytes;
+        switch (blockIdx.y) {
+            case 0: src = hg;  dst = dg;  bytes = bg;  break;
+            case 1: src = hu;  dst = du;  bytes = bu;  break;
+            case 2: src = hd;  dst = dd;  bytes = bd;  break;
+            case 3: src = hgs; dst = dgs; bytes = bgs; break;
+            case 4: src = hus; dst = dus; bytes = bus; break;
+            default: src = hds; dst = dds; bytes = bds; break;
+        }
+        if (bytes != 0) {
+            src += (unsigned long long)eidx * bytes;
+            dst += (unsigned long long)slot * bytes;
+            unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+            chunk = (chunk + 15ull) & ~15ull;
+            const unsigned long long lo = (unsigned long long)part * chunk;
+            const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
+            if (lo < hi) {
+                unsigned long long off = lo + (unsigned long long)tid * 16ull;
+                for (; off + 4ull * stride <= hi; off += 4ull * stride) {
+                    const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
+                    const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+                    const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+                    const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+                    *reinterpret_cast<uint4*>(dst + off) = a;
+                    *reinterpret_cast<uint4*>(dst + off + stride) = b;
+                    *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
+                    *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+                }
+                for (; off + 16ull <= hi; off += stride) {
+                    *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
+                }
+                for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
+                     i += (unsigned long long)nthreads) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+        if (mode != 0) return;
+        x += xstep;
     }
-    for (; off + 16ull <= hi; off += stride) {
-        *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
-    }
-    // 尾字节（scale 段可能不是 16B 的整倍）
-    for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
-         i += (unsigned long long)nthreads) {
-        dst[i] = src[i];
-    }
+
 }
 
 // ── ③ 每波 entry → 槽号 ─────────────────────────────────────────────────
@@ -679,72 +730,82 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
     const unsigned long long buz,
     const unsigned long long bdz,
     const int e, const int k, const int wave, const int mode) {
-    const int x = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
     const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
-    int eidx;
-    int slot;
-    if (mode == 0) {
-        const unsigned c = plan_count[0];
-        if ((unsigned)x >= c) return;
-        eidx = (int)plan[2 * x];
-        slot = (int)plan[2 * x + 1];
-    } else {
-        eidx = x;
-        if (eidx >= e) return;
-        if ((int)waves[eidx] != wave) return;
-        // **驻留感知**（刀 B 第二步）：本步不需要搬页的 expert 直接跳过
-        if (page[eidx] == 0u) return;
-        slot = (int)step_slot[eidx];
-    }
-    if (eidx < 0 || slot < 0 || slot >= k) return;
-
-    const unsigned char* src;
-    unsigned char* dst;
-    unsigned long long bytes;
-    switch (blockIdx.y) {
-        case 0: src = hg;  dst = dg;  bytes = bg;  break;
-        case 1: src = hu;  dst = du;  bytes = bu;  break;
-        case 2: src = hd;  dst = dd;  bytes = bd;  break;
-        case 3: src = hgs; dst = dgs; bytes = bgs; break;
-        case 4: src = hus; dst = dus; bytes = bus; break;
-        case 5: src = hds; dst = dds; bytes = bds; break;
-        case 6: src = hgz; dst = dgz; bytes = bgz; break;
-        case 7: src = huz; dst = duz; bytes = buz; break;
-        default: src = hdz; dst = ddz; bytes = bdz; break;
-    }
-    if (bytes == 0) return;
-    src += (unsigned long long)eidx * bytes;
-    dst += (unsigned long long)slot * bytes;
-
+    const int xstep = (int)(gridDim.x / OWL_PAGED_COPY_SPLIT);
+    int x = (int)(blockIdx.x / OWL_PAGED_COPY_SPLIT);
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
-    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
-    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
-    chunk = (chunk + 15ull) & ~15ull;
-    const unsigned long long lo = (unsigned long long)part * chunk;
-    const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
-    if (lo >= hi) return;
-
     const unsigned long long stride = 16ull * (unsigned long long)nthreads;
-    unsigned long long off = lo + (unsigned long long)tid * 16ull;
-    for (; off + 4ull * stride <= hi; off += 4ull * stride) {
-        const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
-        const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
-        const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
-        const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
-        *reinterpret_cast<uint4*>(dst + off) = a;
-        *reinterpret_cast<uint4*>(dst + off + stride) = b;
-        *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
-        *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+    while (true) {
+        int eidx;
+        int slot;
+        if (mode == 0) {
+            const unsigned c = plan_count[0];
+            if ((unsigned)x >= c) return;
+            eidx = (int)plan[2 * x];
+            slot = (int)plan[2 * x + 1];
+        } else {
+            eidx = x;
+            if (eidx >= e) return;
+            if ((int)waves[eidx] != wave || page[eidx] == 0u) {
+                x += xstep;
+                if (x >= e) return;
+                continue;
+            }
+            slot = (int)step_slot[eidx];
+        }
+        if (eidx < 0 || slot < 0 || slot >= k) {
+            if (mode != 0) return;
+            x += xstep;
+            continue;
+        }
+
+        const unsigned char* src;
+        unsigned char* dst;
+        unsigned long long bytes;
+        switch (blockIdx.y) {
+            case 0: src = hg;  dst = dg;  bytes = bg;  break;
+            case 1: src = hu;  dst = du;  bytes = bu;  break;
+            case 2: src = hd;  dst = dd;  bytes = bd;  break;
+            case 3: src = hgs; dst = dgs; bytes = bgs; break;
+            case 4: src = hus; dst = dus; bytes = bus; break;
+            case 5: src = hds; dst = dds; bytes = bds; break;
+            case 6: src = hgz; dst = dgz; bytes = bgz; break;
+            case 7: src = huz; dst = duz; bytes = buz; break;
+            default: src = hdz; dst = ddz; bytes = bdz; break;
+        }
+        if (bytes != 0) {
+            src += (unsigned long long)eidx * bytes;
+            dst += (unsigned long long)slot * bytes;
+            unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+            chunk = (chunk + 15ull) & ~15ull;
+            const unsigned long long lo = (unsigned long long)part * chunk;
+            const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
+            if (lo < hi) {
+                unsigned long long off = lo + (unsigned long long)tid * 16ull;
+                for (; off + 4ull * stride <= hi; off += 4ull * stride) {
+                    const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
+                    const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+                    const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+                    const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+                    *reinterpret_cast<uint4*>(dst + off) = a;
+                    *reinterpret_cast<uint4*>(dst + off + stride) = b;
+                    *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
+                    *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+                }
+                for (; off + 16ull <= hi; off += stride) {
+                    *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
+                }
+                for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
+                     i += (unsigned long long)nthreads) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+        if (mode != 0) return;
+        x += xstep;
     }
-    for (; off + 16ull <= hi; off += stride) {
-        *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
-    }
-    for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
-         i += (unsigned long long)nthreads) {
-        dst[i] = src[i];
-    }
+
 }
 
 // ── ⑨ AWQ 九段 **ring 复制**（2026-12-12 第二刀）────────────────────────

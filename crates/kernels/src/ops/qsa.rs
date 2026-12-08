@@ -333,8 +333,9 @@ impl KernelSpec for QsaIndexerSelectPagedF32 {
 
 pub static QSA_INDEXER_SELECT_PAGED_F32: KernelMeta = meta_of::<QsaIndexerSelectPagedF32>();
 
-/// `owl_qsa_indexer_select_paged_split_f16` —— **8k–16k ctx 的 W 维 split top-k**
-/// （2026-12-10）：grid=(T,S)，全局 scores + per-token 软件栅栏；T≤8。
+/// `owl_qsa_indexer_select_paged_split_f16` —— **T≤8 的 group 维多 CTA top-k**
+/// （2026-12-13 长档化）：grid=(T,S)，全局 scores + radix + per-token 软件栅栏；
+/// G_max 可到 262K，decode/verify 不再需要按上下文分图桶。
 pub struct QsaIndexerSelectPagedSplitF16;
 
 #[kernel_tags("dom.attn", "role.attn", "phase.decode", "phase.verify")]

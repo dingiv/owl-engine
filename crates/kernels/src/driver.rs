@@ -495,8 +495,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
-        "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0)),
-        "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0)),
+        "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0), ax(1)),
+        "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0), ax(1)),
         "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0)),
         "elems.moe_paged_map_from_list" => elems::moe_paged_map_from_list(ax(0)),
         "elems.moe_paged_silu_mul_map_f16" => elems::moe_paged_silu_mul_map(ax(0), ax(1)),
@@ -1955,9 +1955,10 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         })
     }
 
-    /// **8k–16k paged top-k 的 W 维 split 档**（2026-12-10）：
-    /// `grid=(T,S)`，block=1024，smem=G_max×4 B（名次段缓存 scores[t]）；
-    /// 只接 T≤8、S≤8（≤64 CTA）。模型侧分配 `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
+    /// **T≤8 的 group 维 split top-k**（2026-12-13 长档化）：
+    /// `grid=(T,S)`，block=1024，smem=Hq·D·4 B；全局 scores + split0 radix，
+    /// G_max 可到 262K。只接 T≤8、S≤12（T×S≤64 CTA）。模型侧分配
+    /// `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
     pub fn indexer_select_paged_split(scalars: &[i64]) -> KernelPick {
         let (t, gmax) = (
             scalars.first().copied().unwrap_or(0).max(0) as u32,
@@ -1977,10 +1978,17 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             "qsa.indexer_select_paged_split: T×S={} 超过 64 CTA（软件栅栏需全驻留）",
             t as u64 * splits as u64
         );
-        // smem = q_s[Hq*D] f32（一次搬入）+ sv_all[G_max] f32
+        // smem = q_s[Hq*D] f32（一次搬入）；rank 已改 radix，不再缓存 sv_all[G_max]
         let hq = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
         let d = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
-        let smem = gmax * 4 + hq * d * 4;
+        let budget = scalars.get(4).copied().unwrap_or(0).max(0) as usize;
+        let compress = scalars.get(5).copied().unwrap_or(0).max(1) as usize;
+        let gb = budget / compress;
+        assert!(
+            gb <= 1024,
+            "qsa.indexer_select_paged_split: gb={gb} > 1024（split shared sel/tmp 上限）"
+        );
+        let smem = hq * d * 4;
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedSplitF16>(Shape {
             grid: (t, splits, 1),
             block: (1024, 1, 1),
@@ -2006,10 +2014,11 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             t > 0 && gmax > 0 && d >= 32 && budget % compress == 0,
             "qsa.indexer_select_paged_big: T/G_max/D/budget 非法（T={t}, G={gmax}, D={d}）"
         );
-        // smem 布局 = cs[CAP] + ci[CAP]（各 f32/int 4B）+ ts[TILE] + ncnt[1]
+        // smem 布局 = cs[CAP] + ci[CAP] + ts[TILE] + tmp_s/tmp_i[CAP] + ncnt[1]
+        // （2026-12-12：bitonic 全域排序 → radix top-k，多 2·CAP 临时槽）
         const CAP: u64 = 4096;
         const TILE: u64 = 2048;
-        let smem = (2 * CAP + TILE) * 4 + 16;
+        let smem = (4 * CAP + TILE) * 4 + 16;
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedBigF16>(Shape {
             grid: (t, 1, 1),
             block: (1024, 1, 1),
@@ -4647,26 +4656,28 @@ pub mod elems {
     /// grid.x 用它算，核内用它算 part；只改一边会静默只搬一部分槽。
     pub const MOE_PAGED_COPY_SPLIT: usize = 16;
 
-    pub fn moe_paged_copy(experts: usize) -> KernelPick {
+    pub fn moe_paged_copy(experts: usize, max_miss: usize) -> KernelPick {
         assert!(
             (1..=MOE_PAGED_MAX_E).contains(&experts),
             "MoE paged copy 要求 E ∈ [1,{MOE_PAGED_MAX_E}]（得 {experts}）"
         );
+        let slots = max_miss.clamp(1, experts);
         KernelPick::of::<crate::ops::elems::MoePagedCopy>(Shape {
-            grid: ((experts * MOE_PAGED_COPY_SPLIT) as u32, 6, 1),
+            grid: ((slots * MOE_PAGED_COPY_SPLIT) as u32, 6, 1),
             block: (256, 1, 1),
             smem: 0,
         })
     }
 
     /// `owl_moe_paged_copy_awq`：grid = (E × SPLIT, 9)（AWQ 三件套 × 3 投影）。
-    pub fn moe_paged_copy_awq(experts: usize) -> KernelPick {
+    pub fn moe_paged_copy_awq(experts: usize, max_miss: usize) -> KernelPick {
         assert!(
             (1..=MOE_PAGED_MAX_E).contains(&experts),
             "MoE paged copy(awq) 要求 E ∈ [1,{MOE_PAGED_MAX_E}]（得 {experts}）"
         );
+        let slots = max_miss.clamp(1, experts);
         KernelPick::of::<crate::ops::elems::MoePagedCopyAwq>(Shape {
-            grid: ((experts * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
+            grid: ((slots * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
             block: (256, 1, 1),
             smem: 0,
         })

@@ -822,6 +822,13 @@ pub fn indexer_select_paged(
     w_cap: Option<usize>, // Some(可见 token 上界) ⇒ W 按实际可见缩（结构性提速）
 ) -> (TensorOps, TensorOps) {
     let w = w_for(budget, compress, w_cap);
+    // **本步实际 gmax**：w_cap 是 host 已知的可见 token 上界（prefill/eager），
+    // 直接换算出可见 group 上界；图档 w_cap=None ⇒ 仍用池上限（图内形状冻结）。
+    // 这避免 262K 池的短 prompt 被强制塞进长上下文 big 核（bitonic CAP=4096）。
+    let gmax_k = match w_cap {
+        Some(cap) if compress > 0 && cap > 0 => cap.div_ceil(compress).clamp(1, gmax),
+        _ => gmax,
+    };
     let kshape = k_cache.shape();
     let bshape = block_table.shape();
     let bad = |detail: String| {
@@ -870,19 +877,21 @@ pub fn indexer_select_paged(
         return bad("QSA select_paged: budget/compress/G_max 非法".into());
     }
     let selection = TensorOps::uninit(Dtype::U32, vec![t, w]);
-    // 8k–16k ctx（gmax 1024..4096）且 T≤8：W 维 split 档（2026-12-10）。
-    // 再长（>BIG_GMAX）走流式 big；短 ctx 走 O(G²) 小核。
-    let split = t <= 8 && (1024..=4096).contains(&gmax);
+    // T≤8：group 维 split 档（2026-12-13 长档化，全局 scores + radix）。
+    // 再长/大 gb 才回退流式 big；短 ctx 小核留给 T>8 的 eager prefill。
+    // T≤8（decode/verify）统一走 group 维 split + 全局 scores + radix；
+    // 该档 G_max 可到 262K，不再需要按上下文分图桶。gb>1024 才回退 big。
+    let gb = budget / compress;
+    let split = t <= 8 && gb <= 1024;
     let (kernel, scores, sel, ctr) = if split {
-        let gb = budget / compress;
         (
             SemanticKernel::QsaIndexerSelectPagedSplit,
-            Some(TensorOps::uninit(Dtype::F32, vec![t, gmax])),
+            Some(TensorOps::uninit(Dtype::F32, vec![t, gmax_k])),
             Some(TensorOps::uninit(Dtype::U32, vec![t, gb])),
             Some(TensorOps::zeros(Dtype::U32, vec![t])),
         )
     } else {
-        let kernel = if gmax > crate::layers::qwen4_qsa::paged::BIG_GMAX {
+        let kernel = if gmax_k > crate::layers::qwen4_qsa::paged::BIG_GMAX {
             SemanticKernel::QsaIndexerSelectPagedBig
         } else {
             SemanticKernel::QsaIndexerSelectPaged
@@ -897,7 +906,7 @@ pub fn indexer_select_paged(
         .arg(visible)
         .arg(logical_pos)
         .arg_i32(t as i32)
-        .arg_i32(gmax as i32)
+        .arg_i32(gmax_k as i32)
         .arg_i32(hq as i32)
         .arg_i32(d as i32)
         .arg_i32(budget as i32)
