@@ -141,8 +141,12 @@ kv_dtype = "fp8"
 draft_kv_dtype = "bf16"
 
 [store.gdn]
-# GDN 快照设备槽数（0 = 关闭快照池；prefix_cache=true 时命中率会结构性下降）
-snap_device_slots = 0
+# GDN/PLE 快照设备槽数（0 = 关闭快照池）。
+# ⚠️ 混合模型（Qwen4：GDN×21 + PLE×1；Qwen3.8 系列：GDN）**必须 > 0**：
+# 前缀复用的命中点要恢复逐槽状态（GDN conv/rec + PLE conv），没有快照槽 ⇒
+# 复用恒 0（每轮全量重灌）⇒ `prefix_cache = true` 时 boot 期**响亮拒**
+# （见 engine.rs 的 "KV 前缀复用的 boot 门"）。纯 attention 模型不受此限。
+snap_device_slots = 2
 # 消息开启标记覆盖（空 = 模型 ChatFormat.im_open）
 snap_msg_delim = ""
 # 每会话持久快照上限（Tail + History；必须 >=1；0 不再合法）
