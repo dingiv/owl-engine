@@ -457,6 +457,34 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // E2b:活跃会话块链 + GDN 格(逻辑位 → 物理槽由块表换算)
         // 块链/gdn 槽 = 主机侧事实(唯一取值点:调用方从账房取好传入)
         let (bt_chain, gdn_slot_v) = (host.bt_chain.to_vec(), host.gdn_slot);
+        // **新序列起点：把 QSA 的跨 chunk raw-K carry 清零**（2026-12-13）。
+        //
+        // `carry/carry_len` 是**池内常驻小账**（boot 清零、跨会话复用）。新序列
+        // （`base == 0` = 本 turn 从位置 0 起，没有前缀复用）若不清，`prepare_compress`
+        // 会把**上一任会话的尾 3 个 raw K** 补进本序列的第一个压缩组 ⇒ 目标侧
+        // hidden 轻微不同（argmax 通常不变 ⇒ 输出看着一样，但 `mtp_h` 变 ⇒
+        // **草稿 AL 随 boot/前序请求摇摆**：实测同一 prompt 0.886~0.932）。
+        // 前缀复用档（`base > 0`）的 carry 应 = 恢复前缀的尾 3 行，本刀没做
+        // 重算（要 3 行 raw K gather），先留 FIXME。
+        // FIXME(prefix-reuse): base > 0 时 carry 应从前缀恢复面的尾 3 行重算。
+        if base == 0 {
+            if let Some(caches) = self.pool.qsa_layer_caches() {
+                for c in caches {
+                    crate::exec::zero_pool_block(
+                        self.graphs.session.face_mut(),
+                        &c.carry_len,
+                        "prefill/qsa.carry_len",
+                    )
+                    .await?;
+                    crate::exec::zero_pool_block(
+                        self.graphs.session.face_mut(),
+                        &c.carry,
+                        "prefill/qsa.carry",
+                    )
+                    .await?;
+                }
+            }
+        }
         // ── host 侧输入表**唯一取值点**(见 [`ChunkTables`])──
         // **B-3e-2 第 3 项**:部分驻留档下,本 chunk 的"过去" = **子集页链**
         // (选中块 ++ 新生成尾部)—— 因为被踢出工作集的块已沉到宿主,会话链上

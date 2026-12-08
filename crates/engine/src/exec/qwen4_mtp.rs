@@ -53,7 +53,6 @@ use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
 use owl_models::TensorOps;
 
 use crate::graph_plan::f32b;
-use owl_models::ops::PlanNode as _;
 use crate::Result;
 
 
@@ -1045,22 +1044,16 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .map(|s| s.mtp_block_table.is_empty())
             .unwrap_or(true);
         if fresh_chain {
-            for t in [&io.qsa.carry_len, &io.qsa.carry] {
-                let n: usize = t.shape().iter().product();
-                let bytes = n * t.dtype().size_bytes();
-                let blk = match t.op() {
-                    owl_models::ops::Op::Block { id } => Bytes::new(*id, bytes, Dtype::U8, 2),
-                    _ => {
-                        return Err(ModelError::EngineInvariant {
-                            what: "Qwen4 MTP extend: carry 不是池块叶（池契约变更？）".into(),
-                        })
-                    }
-                };
-                self.graphs
-                    .session
-                    .face_mut()
-                    .memset_zero(&blk, bytes)
-                    .await?;
+            // `compressed`（[nb, states, 1, idx_dim] 的压缩组键）同样是池内常驻、
+            // 逐页复用：本会话只写自己覆盖到的组，未覆盖的组是上一任会话的键 ⇒
+            // indexer 的选择会受污染。新链起点整片清零（256 KB 量级，一次 memset）。
+            for t in [&io.qsa.carry_len, &io.qsa.carry, &io.qsa.compressed] {
+                crate::exec::zero_pool_block(
+                    self.graphs.session.face_mut(),
+                    t,
+                    "qwen4-mtp/carry",
+                )
+                .await?;
             }
             crate::exec::mcnt("prefill.mtp.extend.fresh", 1);
         }

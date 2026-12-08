@@ -245,6 +245,35 @@ pub(crate) fn u32s_as_f32(v: &[u32]) -> Vec<f32> {
     v.iter().map(|x| f32::from_bits(*x)).collect()
 }
 
+/// **把一块池张量整块清零**（设备 memset；`Bytes` 由块 id 现拼）。
+///
+/// 为什么要有这个口：QSA 的 `carry/carry_len`（跨 chunk raw-K tail）与
+/// `compressed`（压缩组键）都是**池内常驻小账** —— boot 时清零，但**跨会话
+/// 复用**。新序列必须从 0 起步，否则 `prepare_compress` 会把**上一任会话的
+/// 尾 K** 补进本序列的第一个压缩组：目标侧 hidden 轻微不同（argmax 通常不变，
+/// 但 `mtp_h` 变 ⇒ 草稿 AL 随 boot/前序请求摇摆，实测 0.886~0.932）。
+///
+/// 语义 = "清零这一块"；非池块叶 = 结构失守，**响亮拒**（不静默跳过）。
+pub(crate) async fn zero_pool_block<D: DeviceClient>(
+    face: &mut D,
+    t: &TensorOps,
+    what: &str,
+) -> Result<()> {
+    use owl_models::ops::PlanNode as _;
+    let n: usize = t.shape().iter().product();
+    let bytes = n * t.dtype().size_bytes();
+    let id = match t.op() {
+        owl_models::ops::Op::Block { id } => *id,
+        _ => {
+            return Err(ModelError::EngineInvariant {
+                what: format!("zero_pool_block({what}): 不是池块叶（池契约变更？）"),
+            })
+        }
+    };
+    face.memset_zero(&Bytes::new(id, bytes, Dtype::U8, 2), bytes)
+        .await
+}
+
 /// **手工 join 两 future**(S4 ⑤-K3):引擎 lib **不依赖 async 运行时/组合器**
 /// (只有 owl-* + half)—— 两 rank 的设备半必须**并发推进**(见
 /// `phases.rs` 的 TP 驱动注:单边先行会让对端的 AR 撞 5s 自旋超时)。
