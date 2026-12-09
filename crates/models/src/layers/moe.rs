@@ -590,7 +590,19 @@ impl Module for SparseMoe {
         // F8a（GDN conv3）与 verify 的 shared AUX 在 3090 图捕获下会撞
         // 「q/k inout 缓冲被 slab 提前复用」⇒ verify（t>1）只走 COMPUTE；
         // decode（t=1）没有 F8a，保留 shared AUX 重叠。
-        let overlap = self.fusion == MoeFusion::Fused && t == 1;
+        //
+        // ⚠ **2026-12-13 合并定谳：本重叠**暂时关闭**（B 卷的这条快路与
+        // 合并后的 route/graph 记账相互踩）。现场：GGUF 4080 档 decode 第一步即
+        // ILLEGAL_ADDRESS；`compute-sanitizer --tool memcheck` 报 **use-after-free**
+        //（2,304 B 块由 `free_blocks` 归还后被 `cuMemcpyDtoHAsync` 读）—— 即
+        // 出口 `join_after_keep` 的寿命契约没盖住 "AUX 支流的 intermediate 块
+        // 被主链复用"。关 `prefix_cache` / 关 spec 都能复现，`B 卷 tip` 前后
+        // 二分锁定在此（C 卷单合干净：8.72 ms/步）。
+        // 重开条件：AUX 支流块的寿命单独立案（不能只靠 join 的祖先链），
+        // 并补一个 decode 的逐位 + sanitizer 门（与 `graph_multistream_repeat_gate`
+        // 同形）。在那之前 decode 走 D 的 COMPUTE 原路（≈ B 之前的行为）。
+        const SHARED_AUX_OVERLAP: bool = false;
+        let overlap = SHARED_AUX_OVERLAP && self.fusion == MoeFusion::Fused && t == 1;
         let mut shared_side: Option<(TensorOps, TensorOps)> = None;
         let x16 = if overlap {
             let aux = x2.route_after(&x16, paged::SID_COMPUTE_AUX);

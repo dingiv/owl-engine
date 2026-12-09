@@ -936,6 +936,7 @@ impl Qwen4Model {
             vlm_rope: ctx.vlm_rope,
             q_sink: ctx.q_sink,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1144,7 +1145,9 @@ impl Qwen4Model {
         if tap_ids.is_empty() {
             return (self.last_hidden(ids, ctx), Vec::new());
         }
-        let invalid = tap_ids.iter().any(|id| *id >= self.layers.len())
+        let invalid = tap_ids
+            .iter()
+            .any(|id| *id >= self.layers.len())
             || tap_ids.windows(2).any(|w| w[0] >= w[1]);
         if invalid {
             return (

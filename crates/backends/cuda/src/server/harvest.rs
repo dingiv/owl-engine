@@ -649,7 +649,7 @@ impl GpuServer {
 
     /// 批读 issue 相:逐段校验 + 顺序 memcpy 进**一块**码头(单 ack 保序)。
     pub(super) fn try_dtoh_batch(
-        &self,
+        &mut self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         pieces: &[(u64, usize, usize)],
         total: usize,
@@ -674,6 +674,8 @@ impl GpuServer {
                 )));
             }
             let (dptr, _) = self.ctx().block_ptr(*id, stream)?;
+            // 同 `try_dtoh`：批量读同样把“最后读者”记在 D2H 流上。
+            self.ctx_mut().note_d2h_src(*id);
             unsafe {
                 memcpy_dtoh_async(
                     &mut staging.slice_bytes_mut()[cursor..cursor + len],
@@ -1151,7 +1153,7 @@ impl GpuServer {
     /// **唯一执行路径**:`off_bytes = 0` 即老的整块前缀读(`Command::Dtoh`)。
     /// 返回码头(随 finish 存活至搬运完成后由派发线程释放)。
     pub(super) fn try_dtoh(
-        &self,
+        &mut self,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         id: u64,
         off_bytes: usize,
@@ -1168,6 +1170,24 @@ impl GpuServer {
             )));
         }
         let (dptr, _) = self.ctx().block_ptr(id, stream)?;
+        // **记账：这块的“最后读者”在本流（D2H）**（2026-12-13）。
+        // 回收方（`free_blocks_inner`）据此插 D2H 尾栅栏 —— 否则 free_async
+        // 落在分配流（COMPUTE），与本次拷贝无先后 ⇒ 池可在拷贝在飞时回收并
+        // 原址重发（跳流 UAF）。**只是布尔戳，不产生同步**。
+        self.ctx_mut().note_d2h_src(id);
+        // **定位打点**（2026-12-13 合并期）：读端点名 —— 谁读、读多少、块的身份。
+        // 任务：把「free 与 pending D2H 交叉」的那一对块名钉死（块名可能来自池内
+        // 首次分配 ⇒ 与 shape/want 一起看）。
+        if let Some(e) = self.ctx().block_entry(id) {
+            self.sink.logf(
+                owl_shared::log::LVL_DEBUG,
+                "d2h-src",
+                format_args!(
+                    "读块 id={id} name={:?} shape={:?} dtype={:?} off={off_bytes} want={want_bytes}",
+                    e.name, e.shape, e.dtype
+                ),
+            );
+        }
         // 码头池化(S1):收割路径同样高频(token 4B/步;logits 大块另计)。
         // 容量按 **want_bytes**(偏移读只要这一段;池 take 以尺寸为键)
         let mut staging: Box<dyn owl_iface::contract::PinnedRegion + Send> =

@@ -14,6 +14,19 @@ description: owl 引擎的 CUDA 算子优化操作手册:先把测量坑排掉,�
 > 绝对路径前缀:`/home/div/Documents/codes/docs/cuda/`(从本 skill 目录出发是 `../../../../../docs/cuda/`)。
 > 本 skill 只写**操作顺序、判据与负结果**;数字与推导看原文。
 
+### 深读文件(本目录,按需展开)
+
+| 文件 | 什么时候读 |
+|---|---|
+| `01-toolchain.md` | 先搞清这台机器上 ncu/nsys/CUPTI/SASS/DCGM 各在哪、怎么提权、十条常用命令 |
+| `02-ncu.md` | 单核归因:section 选择、六本账怎么读、**PM Sampling 时间轴**、roofline、常用 metrics、坑 |
+| `03-nsys-cupti.md` | 整轮时间线、`--cuda-graph-trace=node`、sqlite 查询、nsys+ncu 合成"时间占用图" |
+| `04-optimization-techniques.md` | 按瓶颈类别的手段总表(访存/并行/指令/同步/融合/布局/算法) + 本仓负结果库 |
+| `05-case-studies.md` | 本仓真实案例(GDN/MoE/HC/marlin/row-warp/QSA/MTP)与工程坑 |
+| `06-hardware-limits.md` | 3090Ti/3080/4080 的峰值、roofline 常数、字节账、自己校准的方法 |
+
+**规则:没有判据不动手。** 先 `05` 查同型,再 `04` 选手段,用 `01–03` 取数,用 `06` 算分母。
+
 ---
 
 ## 0. 什么时候用 / 不用

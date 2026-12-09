@@ -43,7 +43,8 @@ owl_dense_multimat_g32_f16(
     if ((int)blockIdx.x * GUD_BN >= rows) return;   // 本矩阵的尾 tile
     gud_body<1, 0>(a_tab[mi], (const unsigned char*)w_tab[mi], s_tab[mi], z_tab[mi],
                    n_tab[mi], rows, cols_tab[mi], grp_tab[mi], 0, n_tab[mi],
-                   nullptr, nullptr, nullptr, nullptr, 0, 0, y_tab[mi]);
+                   nullptr, nullptr, nullptr, nullptr, 0, 0, y_tab[mi],
+                   0, cols_tab[mi], nullptr);   // k_begin/k_end/part（2026-12-13 签名）
 }
 "#;
 

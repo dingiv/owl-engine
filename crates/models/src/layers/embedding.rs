@@ -522,7 +522,7 @@ impl Embedding {
             // (设计 §11.5 ②;与 `Linear` 的 GGUF 臂**同一实现**)
             None => match self.gguf_ty {
                 Some(ty) => {
-                    gguf_quant_gemm(&self.w, ty, hidden, self.vocab, self.d_dim, None, arms)
+                    gguf_quant_gemm(&self.w, ty, hidden, self.vocab, self.d_dim, None, arms, None)
                 }
                 None => hidden.matmul_nt(&self.w.decl()),
             },

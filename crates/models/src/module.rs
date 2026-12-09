@@ -289,9 +289,54 @@ pub struct ForwardCtx<'a> {
     /// **Paged Experts 的本层视图**（host store + K 槽 + 驻留状态）。
     /// `None` = 非 paged 档 / 非 MoE 层（模型循环按层注入）。
     pub paged: Option<&'a crate::layers::moe::paged::PagedExpertLayer>,
+    /// **GGUF 激活量化的跨投影缓存**（2026-12-13；抄 Strata
+    /// `hy4flash_gguf/mat.cu:79` "Cache one quantized image per staged
+    /// activation for reuse across projections"）。
+    ///
+    /// 为什么：decode（m=1）里同一份激活常被多个投影读 —— q/k/v 同一份、gate/up
+    /// 同一份、o_proj 与 down 各自一份。逐投影各发一次 `owl_gguf_quant_act_f16`
+    /// 实测 **488 发/步 × 1.05 µs ≈ 0.51 ms（6.5%）**，几乎全是 launch 税。
+    ///
+    /// 键 = `(激活块 id, 激活元素数, k, 臂)`；**只缓存 m ≤ 16**（decode/verify 口径：
+    /// prefill 宽度大且一次性，缓存只增显存）。命中即复用同一个 `xq` 节点 ⇒
+    /// **不发射量化核**；DAG 里多消费者共享一个节点 = 该块的寿命被各消费者撑住。
+    ///
+    /// ⚠️ 用 `Mutex` 而不是 `RefCell`：`ForwardCtx` 以 `&` 跨 `.await` 传，
+    /// 必须 `Sync`。单 rank 单线程，锁竞争为零（每 GEMM 一次 ~20 ns）。
+    pub gguf_q8: std::sync::Mutex<
+        std::collections::HashMap<(u64, usize, usize, u8), TensorOps>,
+    >,
 }
 
 impl<'a> ForwardCtx<'a> {
+    /// **GGUF 激活量化缓存命中**（见 [`Self::gguf_q8`] 字段注）。
+    /// `arm`：0 = F16、1 = BF16（量化核按激活 dtype 分臂；tiled 臂不缓存）。
+    pub fn gguf_q8_get(&self, x: &TensorOps, m: usize, k: usize, arm: u8) -> Option<TensorOps> {
+        // 键里的 `id` = 节点 id（`TensorOps::join` 的 `next_id()`，**全局唯一**：
+        // 视图也是独立节点、独立 id）⇒ 不会把不同切片混成一份。
+        if m > 16 {
+            return None;
+        }
+        let g = self
+            .gguf_q8
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        g.get(&(x.id, m, k, arm)).cloned()
+    }
+
+    /// 记入缓存（见 [`Self::gguf_q8`] 字段注）。`m > 16` 静默跳过（口径声明
+    /// 在上层 `cacheable` 判据里，这里只做二次保险）。
+    pub fn gguf_q8_put(&self, x: &TensorOps, m: usize, k: usize, arm: u8, q: &TensorOps) {
+        if m > 16 {
+            return;
+        }
+        let mut g = self
+            .gguf_q8
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        g.insert((x.id, m, k, arm), q.clone());
+    }
+
     /// 最小 ctx(无动态依赖;mlp/rmsnorm/linear/embedding 测试用)
     pub fn minimal(tokens: usize) -> Self {
         Self {
@@ -328,6 +373,7 @@ impl<'a> ForwardCtx<'a> {
             v2_bt8: None,
             xqa: None,
             gdn_tap: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
             vlm_image: None,
             vlm_rope: None,
             q_sink: None,
@@ -381,6 +427,7 @@ impl<'a> ForwardCtx<'a> {
             trace_gate: self.trace_gate,
             q_sink: self.q_sink,
             paged,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -424,6 +471,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -467,6 +515,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -514,6 +563,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -564,6 +614,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -614,6 +665,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -672,6 +724,7 @@ impl<'a> ForwardCtx<'a> {
             vlm_rope: None,
             q_sink: None,
             paged: None,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 

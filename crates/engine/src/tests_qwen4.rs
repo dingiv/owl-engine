@@ -584,6 +584,11 @@ fn cfg(ordinal: usize) -> EngineConfig {
     knobs.gdn_slots = 1;
     knobs.ram_pool_size = 32;
     knobs.snap_device_slots = 0;
+    // 本门是**纯解码/金标**档，不跑 prefix reuse；而 `prefix_cache = true`（缺省）
+    // 在混合模型上与 `snap_device_slots = 0` 互斥 —— boot 会按设计响亮拒
+    // （`[store] prefix_cache … 需要 snap_device_slots > 0`，见 `00becd8e`）。
+    // 复用面另有 E2E 门（`qwen4-gguf` HTTP `reuse`），此处显式关掉以避免门互撞。
+    knobs.prefix_cache = false;
     if let Ok(p) = std::env::var("OWL_LOGIT_DUMP") {
         knobs.logit_dump = p;
     }

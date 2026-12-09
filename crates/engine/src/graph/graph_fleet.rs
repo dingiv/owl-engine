@@ -2286,6 +2286,30 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 逐行 argmax ⇒ **一发**（rows 行进 grid.y；与逐行逐位相同）
             let tok = owl_models::ops::argmax_f32idx_rows(&logits, vocab, rows, vocab);
             sc.output("tok", &tok)?;
+            // **分布式 argmax（2026-10-26）**：每行同时出（max 值, 索引）
+            // ⇒ TP 词表切时两 rank 只需交换 8B/行（而非 4MB 半表 logits）。
+            // 槽在 `head_split` 时已声明 ⇒ 此处必须同步发射，否则回放后
+            // `read_output_f32("tokv")` 无块（"无输出 tokv(先 step)"）。
+            if head_split {
+                let tokv = owl_models::ops::argmax_validx_rows(&logits, vocab, rows, vocab);
+                sc.output("tokv", &tokv)?;
+            }
+            // **候选槽**：与 `vouts`/输入槽同门（`cand_on`）—— 声明了槽就必须
+            // 有节点填它（2026-12-07 回归：Qwen4 重构误删 tokv/cand 两条发射，
+            // 词表切档（Qwen3.8-27B TP2）与单卡采样档全部在首请求被响亮拒）。
+            if cand_on {
+                let hist = sc.input("rep_hist")?;
+                let rep = sc.input("rep_penalty")?;
+                let cand = owl_models::ops::topk32_of_logits(
+                    &logits,
+                    &hist,
+                    &rep,
+                    rows,
+                    owl_models::layers::dflash2::TOPK_NPARTS,
+                    vocab_offset,
+                );
+                sc.output("cand", &cand)?;
+            }
             if accept_on {
                 let live = sc.input("spec_live")?;
                 let drafts = sc.input("spec_drafts")?;

@@ -517,6 +517,7 @@ impl Model {
             vlm_rope: ctx.vlm_rope,
             paged: ctx.paged,
             q_sink: ctx.q_sink,
+            gguf_q8: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 

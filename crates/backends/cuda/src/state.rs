@@ -1029,6 +1029,18 @@ pub(super) struct GpuCtx {
     next_graph: GraphId,
     /// 块账房:id → 块条目(账长/账本身份/dtype/shape)
     blocks: HashMap<u64, BlockEntry>,
+    /// **被 D2H 拷贝读过的源块 id**（2026-12-13 合并期定位）。
+    ///
+    /// 为什么需要: `free_async` 落「块自身分配流」，而 `memcpy_dtoh_async` 跑在
+    /// **D2H 流** —— 两条流之间没有边（`fence_targets` 的危险集合只列了「分配流
+    /// ≠ COMPUTE」的那半边，隐含假设「读者都在 COMPUTE」）。harvest 恰好是那个
+    /// 例外读者 ⇒ 池可在拷贝在飞时回收并原址重发 = **跳流 UAF**（compute-sanitizer
+    /// 现场：2,304 B 块被 free 后仍被 `cuMemcpyDtoHAsync` 读）。
+    ///
+    /// 只服务**回收钉序**：命中集合的块在 `free_blocks_inner` 里插一道「D2H 尾事件 →
+    /// 待释放流 等它」的镜像栅栏（命中面≈1 块/步：token；turn 末：logits）。
+    /// 不参与任何语义、不钉块、不占显存。
+    d2h_srcs: std::collections::HashSet<u64>,
     next_block: u64,
     /// **peer 账(TP2 S1;G5 门)**:本端分配的 peer 映射字节
     /// (真实占本卡 FB ⇒ 计入 `vram::live`)
@@ -1422,6 +1434,7 @@ impl GpuCtx {
             logged_graph_streams: std::collections::HashSet::new(),
             next_graph: 1,
             blocks: HashMap::new(),
+            d2h_srcs: std::collections::HashSet::new(),
             next_block: 1,
             peer_shared_bytes: 0,
             peer_alias_bytes: 0,
@@ -2560,6 +2573,12 @@ impl GpuCtx {
     /// 块账长(字节口径;账长校验 + **准入哨兵**用 —— 哨兵侧
     /// `Result → Option` 降级:探测不该炸,真解析的拒绝仍在
     /// `block_ptr`/`assert_ledger`)
+    /// 块的**身份事实**（诊断用：名字=分配调用点、形状、dtype）。
+    /// 注意池复用下名字保留**首次分配**的那次（见 [`BlockEntry::name`]）。
+    pub(super) fn block_entry(&self, id: u64) -> Option<&BlockEntry> {
+        self.blocks.get(&id)
+    }
+
     pub(super) fn block_len(&self, id: u64) -> Result<usize, ModelError> {
         assert_ledger(id, self.ledger)?;
         Ok(self
@@ -2771,6 +2790,59 @@ impl GpuCtx {
                 self.sink.count("srv.count.free_fence_skip", 1);
             }
         }
+        // ── **D2H 读者面栅栏**（2026-12-13 合并期定谳；见 `d2h_srcs` 字段注）──
+        //
+        // 现场（4080 / sm89 / spec off）：decode 第一步 `graph_launch` 报
+        // CUDA_ERROR_ILLEGAL_ADDRESS；`compute-sanitizer --tool memcheck`：
+        //   Use-after-free on allocation of size 2,304 bytes
+        //   read  : cuMemcpyDtoHAsync ← handle_dtoh（harvest）
+        //   freed : cuMemFreeAsync    ← free_blocks（Free 命令）
+        // 二分：合并前的单一分支同样可复现 ⇒ **老洞**；合并只是把它的后果从
+        // “静默读到旧值”放大成“硬崩”（分配/回收节奏变了，池更快原址重发）。
+        //
+        // 修法 = **镜像栅栏**（与 `fence_targets` 的读者侧对称）：
+        //   D2H 尾记一个事件 → 待释放流 wait 它 ⇒ free_async 被钉在
+        //   “此前已发起的全部拷贝”之后。**只对命中过 Dtoh 的块做**（≈1 块/步），
+        //   且不产生任何「COMPUTE 等生产者」的反向边 ⇒ 主链并行度不变。
+        if let Some((targets, facts)) = self.d2h_reader_fence(ids) {
+            self.sink.count("srv.count.free_d2h_fence", 1);
+            // **点名**：这块是谁分配的（name = 分配调用点）+ 形状/账长。
+            // 名字/形状足够定到 engine 侧的回读调用点（tok / logits / accept / …）。
+            self.sink.logf(
+                owl_shared::log::LVL_DEBUG,
+                "free-d2h",
+                format_args!(
+                    "回收了**正被 D2H 拷贝读过**的块(已插 D2H 尾栅栏;块事实:{facts})"
+                ),
+            );
+            match self.streams.get(&STREAM_D2H).cloned() {
+                Some(d2h) => match d2h.record_event(None) {
+                    Ok(ev) => {
+                        for st in &targets {
+                            // 家规：可失败返回值不吞 —— 降级为可见事件（与 free-fence 同律）
+                            if let Err(e) = st.wait(&ev) {
+                                self.sink.logf(
+                                    owl_shared::log::LVL_WARN,
+                                    "free-d2h",
+                                    format_args!("D2H 栅栏 wait 失败(已降级): {e:?}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => self.sink.logf(
+                        owl_shared::log::LVL_WARN,
+                        "free-d2h",
+                        format_args!("D2H 栅栏 event 创建失败(本次回收无钉序): {e:?}"),
+                    ),
+                },
+                None => self.sink.logf(
+                    owl_shared::log::LVL_WARN,
+                    "free-d2h",
+                    format_args!("流表缺 D2H(初始化面失守): 本次回收无钉序"),
+                ),
+            }
+        }
+
         let mut n = 0;
         let mut freed_bytes: i64 = 0;
         for id in ids {
@@ -2832,6 +2904,10 @@ impl GpuCtx {
                 }
             }
         }
+        // 已回收的块不再记“被 D2H 读过”（id 不复用，防误钉）。
+        for id in ids {
+            self.d2h_srcs.remove(id);
+        }
         owl_shared::vram::live_add(-freed_bytes);
         self.vram.live_add(-freed_bytes);
         n
@@ -2840,6 +2916,70 @@ impl GpuCtx {
     /// 回收栅栏的目标流(去重;2026-10-14 定向化):
     /// - 默认(新语义):只有**分配流 ≠ COMPUTE** 的 Owned 块需要钉序;
     /// - `sync_bit::FENCE`(旧行为):任一 Owned 块 ⇒ H2D + D2H 都等。
+    // ============================================================================
+    // §  D2H 读者面（2026-12-13 合并期定谳）
+    // ============================================================================
+
+    /// 记账：某块刚被 D2H 拷贝**读**过（issue 相调用；与 `Command::Dtoh`
+    /// 同一咽喉）。只置戳，不做任何同步。
+    pub(super) fn note_d2h_src(&mut self, id: u64) {
+        // 块已不在账房 = 引擎读了个死块（另一种错；`block_len/block_ptr`
+        // 会响亮拒）。这里只为“还活着的块”记账。
+        if self.blocks.contains_key(&id) {
+            self.d2h_srcs.insert(id);
+        }
+    }
+
+    /// 块被 Dtoh 读过 ⇒ 它的最后一次读在 **D2H 流**上。
+    ///
+    /// 返回 `(待释放流列表, 命中块的事实串)`；事实串含 **name/shape/bytes** ——
+    /// 名字是分配调用点（见 [`BlockEntry::name`]），正是“谁造的这块”的答案。
+    fn d2h_reader_fence(&self, ids: &[u64]) -> Option<(Vec<Arc<CudaStream>>, String)> {
+        let hit: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.d2h_srcs.contains(id))
+            .collect();
+        if hit.is_empty() {
+            return None;
+        }
+        // 待钉序的流 = 本批“即将 free 的那些块”各自的分配流 + 恒含 COMPUTE
+        // （`free_async` 落分配流 ⇒ 只要分配流等了，free 就排在拷贝之后）。
+        let mut targets: Vec<Arc<CudaStream>> = self.fence_owns_free_streams(&hit);
+        if let Some(c) = self.streams.get(&STREAM_COMPUTE) {
+            if !targets.iter().any(|p| Arc::ptr_eq(p, c)) {
+                targets.push(c.clone());
+            }
+        }
+        let mut facts = String::new();
+        for id in &hit {
+            let Some(e) = self.blocks.get(id) else { continue };
+            facts.push_str(&format!(
+                "\n  id={id} name={:?} shape={:?} dtype={:?} bytes={}",
+                e.name, e.shape, e.dtype, e.bytes
+            ));
+        }
+        Some((targets, facts))
+    }
+
+    /// 本批要 free 的块的**自身分配流**（Owned 才有；Carved/Peer/HostMapped 不在这里
+    /// free，交给各自的生命周期口）。与 [`Self::fence_targets`] 的区别：那里只挑
+    /// 「分配流 ≠ COMPUTE」的那一半（“谁分配谁释放”的旧律），这里要**全部**。
+    fn fence_owns_free_streams(&self, ids: &[u64]) -> Vec<Arc<CudaStream>> {
+        let mut out: Vec<Arc<CudaStream>> = Vec::new();
+        for id in ids {
+            let Some(e) = self.blocks.get(id) else { continue };
+            let Block::Owned(slice) = &e.block else {
+                continue;
+            };
+            let st = slice.stream();
+            if !out.iter().any(|p| Arc::ptr_eq(p, st)) {
+                out.push(st.clone());
+            }
+        }
+        out
+    }
+
     fn fence_targets(&self, ids: &[u64]) -> Vec<Arc<CudaStream>> {
         let mut out: Vec<Arc<CudaStream>> = Vec::new();
         let compute = self.streams.get(&STREAM_COMPUTE);

@@ -103,6 +103,8 @@ pub(crate) fn gguf_quant_gemm(
     in_dim: usize,
     col_index: Option<&Weight>,
     arms: &crate::env::GgufEnv,
+    // **激活量化缓存的宿主**（`None` = 本调用点不参与复用，例如 lm_head 单发）。
+    act_ctx: Option<&crate::module::ForwardCtx<'_>>,
 ) -> TensorOps {
     // 形状律:xs = [.., in](空形状 = 声明失守 ⇒ **毒化**,不 panic)
     if xs.shape().is_empty() {
@@ -354,16 +356,41 @@ pub(crate) fn gguf_quant_gemm(
         }
     };
     let xq_row = k / 32 * crate::formats::gguf::Q8_1_BLOCK_BYTES; // q8_1 块 = half2 ds(2+2) + qs(32) = 36B
-    let act_call = match col_index {
-        // 槽序对位 `.cu`:tiled 变体把表插在 x 与输出之间
-        Some(t) => TensorOps::call(act).arg(xs).arg(&t.decl()),
-        None => TensorOps::call(act).arg(xs),
+    // **跨投影复用量化像**（2026-12-13；抄 Strata `hy4flash_gguf/mat.cu:79`）：
+    // decode 里 q/k/v 读同一份激活、gate/up 读同一份 —— 逐投影各量化一次是纯
+    // launch 税（实测 488 发/步 × 1.05 µs）。命中就不发射量化核，直接把同一个
+    // `xq` 节点挂给第二个消费者（DAG 多消费者 = 该块寿命被撑住）。
+    //
+    // 口径：只缓存 `m ≤ 16` 且 **无列序表**（tiled 臂的量化核带置换表，
+    // 键里没有表身份 ⇒ 不缓存；prefill 宽度大且一次性 ⇒ 不缓存）。
+    let build_xq = || {
+        let act_call = match col_index {
+            // 槽序对位 `.cu`:tiled 变体把表插在 x 与输出之间
+            Some(t) => TensorOps::call(act).arg(xs).arg(&t.decl()),
+            None => TensorOps::call(act).arg(xs),
+        };
+        act_call
+            .arg_i32(k as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(Dtype::U8, vec![m, xq_row])
     };
-    let xq = act_call
-        .arg_i32(k as i32)
-        .arg_i32(k as i32)
-        .aux(&[m, k])
-        .with_shape(Dtype::U8, vec![m, xq_row]);
+    let arm_id: u8 = match xs.dtype {
+        Dtype::BF16 => 1,
+        _ => 0,
+    };
+    let cacheable = col_index.is_none() && m <= 16;
+    let xq = match act_ctx.filter(|_| cacheable) {
+        Some(c) => match c.gguf_q8_get(xs, m, k, arm_id) {
+            Some(hit) => hit,
+            None => {
+                let q = build_xq();
+                c.gguf_q8_put(xs, m, k, arm_id, &q);
+                q
+            }
+        },
+        None => build_xq(),
+    };
     // **调度分派**(W-2,设计 §十六):prefill(m ≥ 8)走**权重复用臂** ——
     // 一行权重算一窗 token,权重流量 ÷ `TILE_MT`;decode 仍 MMVQ(本来就只该
     // 读一遍权重)。两臂**位级相同**(同一 `vec_dot` 序 + 同一 warp reduce;
@@ -1247,7 +1274,7 @@ impl Module for Linear {
             other => (xs.clone(), other),
         };
         // 小 n 判据的阈值走**配置**(`[kernel] gguf_mmvq_l2_mib`;ctx 里带)
-        let y = self.forward_inner(&xs, &ctx.env.gguf);
+        let y = self.forward_inner_cached(&xs, &ctx.env.gguf, Some(ctx));
         let y = match out_dt {
             Some(dt) if self.gguf_ty.is_some() => {
                 let b = crate::layers::cast_16(&y, dt);
@@ -1279,7 +1306,20 @@ impl Linear {
     }
 
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
+    /// **不参与激活量化复用**（无 ctx）—— 生产 `Linear::forward` 走
+    /// [`Self::forward_inner_cached`]。
     pub(crate) fn forward_inner(&self, xs: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
+        self.forward_inner_cached(xs, arms, None)
+    }
+
+    /// 同上 + **GGUF 激活量化复用宿主**（`Some(ctx)` ⇒ 命中缓存时省一发
+    /// `owl_gguf_quant_act_f16`；见 `ForwardCtx::gguf_q8` 字段注）。
+    pub(crate) fn forward_inner_cached(
+        &self,
+        xs: &TensorOps,
+        arms: &crate::env::GgufEnv,
+        act_ctx: Option<&crate::module::ForwardCtx<'_>>,
+    ) -> TensorOps {
         // ---- **dense g32 bank 臂**（2026-12-08；与 v2 专家核同 tile body）----
         //
         // 形状律：A 必须是 2 维 `[m, in]`（HC 低秩件的调用形状）。m 任意
@@ -1535,6 +1575,7 @@ impl Linear {
                 self.in_dim,
                 self.gguf_col_index.as_ref(),
                 arms,
+                act_ctx,
             );
         }
         // ---- W4A8 × AWQ 臂(S2):激活量化 → a8 GEMM ----
