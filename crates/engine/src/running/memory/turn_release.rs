@@ -87,7 +87,7 @@ impl Memory {
         turn: u64,
     ) -> Result<()> {
         let (n, bytes) = self
-            .drain_turn_stale(ingress, device, turn, "turn_end")
+            .drain_turn_stale(ingress, device, turn, "turn_end", None, &[])
             .await?;
         if n == 0 {
             return Ok(());
@@ -111,6 +111,10 @@ impl Memory {
     /// 判据(不动长命面):只碰 `Owner::Turn(t)` —— 权重/池/图/会话各有归属,
     /// 且调用点保证此刻上一 chunk 的前向已全部入队(同流 free 保序)。
     ///
+    /// `only` = 只结清某一个 rank（PP 乒乓档用：两张卡的"安全时刻"不同 ——
+    /// 首段的 D2H 才排空 COMPUTE，末段的 H2D 才整流对端）；
+    /// `keep_extra` = 调用方要在飞保住的块（乒乓档的管道载荷）。
+    ///
     /// 返回 `(块数, 字节)`。
     pub(crate) async fn drain_turn_stale<D: owl_iface::contract::DeviceClient>(
         &mut self,
@@ -118,6 +122,8 @@ impl Memory {
         device: &mut crate::running::DeviceSet<D>,
         turn: u64,
         tag: &'static str,
+        only: Option<u8>,
+        keep_extra: &[u64],
     ) -> Result<(usize, usize)> {
         let owner = owl_iface::handle::Owner::Turn(turn);
         // **例外集:本 turn 内跨相位存活的块**。
@@ -147,10 +153,16 @@ impl Memory {
         if let Some(p) = device.peer.as_mut() {
             keep.extend(p.pending_dflash.iter().map(|p| p.root.id));
         }
+        // **调用方声明的在飞块**（PP 乒乓：管道里的首段出口块下一拍才 D2H）。
+        keep.extend_from_slice(keep_extra);
         // **逐 rank 分账**:两 rank 共用一本账,但块在**各自的 server** 块表里 ——
         // 把 rank1 的 id 交给 rank0 的 server = 找不到 ⇒ 静默漏(实测 434/1010)。
         let mut total = (0usize, 0usize);
-        for rank in 0..2u8 {
+        let ranks = match only {
+            Some(r) => r..r.saturating_add(1),
+            None => 0..2u8,
+        };
+        for rank in ranks {
             let (ids, bytes) = {
                 let cell = self.bank.ledger_cell();
                 let mut b = owl_store::book_lock(&cell)?;

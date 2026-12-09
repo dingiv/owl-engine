@@ -555,6 +555,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // **本 chunk 的设备输入束**(S6i):叶子全是池缓冲的视图(地址归池),
         // 由 `ChunkInputs::build` 一次备齐 —— 执行函数不再逐行摊 9 个 let。
         let ci = ChunkInputs::build(&self.pool, &tb, t, bt_leaf);
+        // **M4（chunk 流水）**：本 chunk 用哪一份 A/B 持久表槽（FI 四件 + GDN 序列表）。
+        // 每 chunk 翻一次；下一 chunk 写另一份 ⇒ 上一 chunk 仍在飞的核读的是旧份
+        // （没有这条，去掉 chunk 边界同步就会读到被覆写的表 —— 见施工单 §M4 的隔离实验）。
+        let prefill_buf = self.pool.next_prefill_buf();
         // FlashInfer 表四件套(i32 设备;OWL_FLASHINFER=1 时非空,E1.5):
         // q_cu=[0,T] / indices=块链 / indptr=[0,nb] / last_len=末页有效数。
         // ⚠️ 预物化(eval 往返同步)而非 from_host 叶子:Htod 在 H2D 流、
@@ -568,7 +572,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // P-3:表件写**持久槽**(槽归 `KvBank` 所有 ⇒ 写入动作由它封装;
             // 单条批量命令 + 回执即落地 = 无跨流竞态)
             let face = self.graphs.session.face_mut();
-            fi_leaves = self.pool.write_fi_tables(face, ft).await?;
+            fi_leaves = self.pool.write_fi_tables(face, ft, prefill_buf).await?;
             let (kcs, vcs): (Vec<TensorOps>, Vec<TensorOps>) = self
                 .pool
                 .kv_fi_leaves()
@@ -793,7 +797,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let gdn_tbl = {
             let face = self.graphs.session.face_mut();
             let nt = t.div_ceil(owl_models::kernel::GDN_BT).max(1);
-            self.pool.write_gdn_tables(face, t, nt).await?
+            self.pool.write_gdn_tables(face, t, nt, prefill_buf).await?
         };
         let gdn_tables = gdn_tbl.as_ref().map(|g| owl_models::module::GdnTableSlot {
             table: &g.leaf,

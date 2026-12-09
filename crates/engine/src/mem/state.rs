@@ -713,6 +713,9 @@ pub(crate) struct StatePool {
     pub(crate) qsa_mtp: Option<QsaBank>,
     /// PLE conv 状态（可选；None = 本模型无 PLE）。
     pub(crate) ple: Option<PleStateBank>,
+    /// **chunk 流水用的 A/B 槽指针**（0/1 交替；`next_prefill_buf()` 取并翻转）。
+    /// 现在管：FI 表四件 + GDN 序列表（每 chunk 覆写的持久槽）。
+    prefill_buf: std::cell::Cell<u8>,
 }
 
 impl StatePool {
@@ -1019,13 +1022,26 @@ impl StatePool {
         })
     }
 
+    /// **M4（chunk 流水）**：本 chunk 用哪一份 A/B 持久表槽 —— 取当前值并翻转。
+    ///
+    /// 为什么需要：FI 表四件与 GDN 序列表都是**每 chunk 覆写的持久槽**。M4 之后
+    /// 「处理 chunk c 时 c−1 的末段可能仍在飞」，写同一份就会踩在飞 kernel 的读面上
+    /// （隔离实验：删掉 chunk 边界同步后立刻 `末块缺 logits`）。两份交替 ⇒ 写新读旧。
+    pub(crate) fn next_prefill_buf(&self) -> usize {
+        let b = self.prefill_buf.get() as usize;
+        self.prefill_buf.set((b ^ 1) as u8);
+        b
+    }
+
     /// FI 表四件写入(见 [`KvBank::write_fi_tables`])。
+    /// `buf` = 本轮用哪一份（A/B；调用方每 chunk 交替，见 `StatePool::next_prefill_buf`）。
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
         &self,
         face: &mut D,
         fi: &crate::exec::prefill_chunk::FiTables,
+        buf: usize,
     ) -> Result<FiTableLeaves> {
-        self.kv.write_fi_tables(face, fi).await
+        self.kv.write_fi_tables(face, fi, buf).await
     }
 
     /// GDN 序列表写入(见 [`KvBank::write_gdn_tables`])。
@@ -1034,8 +1050,9 @@ impl StatePool {
         face: &mut D,
         t_real: usize,
         nt: usize,
+        buf: usize,
     ) -> Result<Option<GdnTableSlotOwned>> {
-        self.kv.write_gdn_tables(face, t_real, nt).await
+        self.kv.write_gdn_tables(face, t_real, nt, buf).await
     }
 }
 
@@ -1229,10 +1246,12 @@ impl KvBank {
     /// = 4 次往返同步)。
     ///
     /// 返回四件叶子(形状随本 chunk 实际用量;`nb_used` 只影响 indices 声明宽)。
+    /// `buf` = 本轮用哪一份 A/B 槽（见 [`StatePool::next_prefill_buf`]）。
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
         &self,
         face: &mut D,
         fi: &crate::exec::prefill_chunk::FiTables,
+        buf: usize,
     ) -> Result<FiTableLeaves> {
         let fb = self
             .fi_tables
@@ -1257,18 +1276,18 @@ impl KvBank {
         face.write_blocks_f32_on(
             owl_iface::contract::UpStream::Compute,
             &[
-                (&fb.q_cu, 0, w_q_cu.as_slice()),
-                (&fb.indices, 0, w_idx.as_slice()),
-                (&fb.indptr, 0, w_ind.as_slice()),
-                (&fb.last_len, 0, w_ll.as_slice()),
+                (&fb.q_cu[buf], 0, w_q_cu.as_slice()),
+                (&fb.indices[buf], 0, w_idx.as_slice()),
+                (&fb.indptr[buf], 0, w_ind.as_slice()),
+                (&fb.last_len[buf], 0, w_ll.as_slice()),
             ],
         )
         .await?;
         Ok(FiTableLeaves {
-            q_cu: TensorOps::of_block(fb.q_cu.id, Dtype::U32, vec![2]),
-            indices: TensorOps::of_block(fb.indices.id, Dtype::U32, vec![fi.nb_used]),
-            indptr: TensorOps::of_block(fb.indptr.id, Dtype::U32, vec![2]),
-            last_len: TensorOps::of_block(fb.last_len.id, Dtype::U32, vec![1]),
+            q_cu: TensorOps::of_block(fb.q_cu[buf].id, Dtype::U32, vec![2]),
+            indices: TensorOps::of_block(fb.indices[buf].id, Dtype::U32, vec![fi.nb_used]),
+            indptr: TensorOps::of_block(fb.indptr[buf].id, Dtype::U32, vec![2]),
+            last_len: TensorOps::of_block(fb.last_len[buf].id, Dtype::U32, vec![1]),
         })
     }
 
@@ -1289,6 +1308,7 @@ impl KvBank {
         face: &mut D,
         t_real: usize,
         nt: usize,
+        buf: usize,
     ) -> Result<Option<GdnTableSlotOwned>> {
         let Some(gt) = self.gdn_tables.as_ref() else {
             return Ok(None);
@@ -1311,14 +1331,14 @@ impl KvBank {
         // sync 遮住了这条跨流竞态；2026-11-16 改为同流写，删掉 sync）。
         face.write_block_f32_on(
             owl_iface::contract::UpStream::Compute,
-            &gt.table,
+            &gt.table[buf],
             0,
             &f32bits,
         )
         .await?;
         Ok(Some(GdnTableSlotOwned {
             leaf: TensorOps::of_block(
-                gt.table.id,
+                gt.table[buf].id,
                 Dtype::U32,
                 vec![owl_models::kernel::gdn_table_bytes(nt) / 4],
             ),
@@ -1402,8 +1422,12 @@ pub(crate) struct DraftBank {
 
 /// GDN 序列表持久槽(P-6b;见 [`StatePool::gdn_tables`])
 pub(crate) struct GdnTableBlocks {
-    /// `cu|coff|idx` 三件同块(布局 = `owl_models::layers::gdn::gdn_table_*`,单源在 kernels::family)
-    pub table: Bytes,
+    /// `cu|coff|idx` 三件同块(布局 = `owl_models::layers::gdn::gdn_table_*`,单源在 kernels::family)。
+    ///
+    /// **两份（A/B 交替）**：本表每 chunk 覆写持久槽；M4 结构（chunk 流水：处理 c 时
+    /// c−1 的末段可能仍在飞）要求"写下一份、读上一份"互不踩 —— 见 §M4 的隔离实验
+    /// （去掉 chunk 边界同步后只写一份会立刻读到被覆写的表）。
+    pub table: [Bytes; 2],
     /// 块数上限(`seq_tokens.div_ceil(BT)`;超界即结构性拒)
     pub nt_cap: usize,
 }
@@ -1412,14 +1436,14 @@ pub(crate) struct GdnTableBlocks {
 /// `Clone` = 4 个块句柄的复制(零拷贝;调用方拿去持有时用)
 #[derive(Clone)]
 pub(crate) struct FiTableBlocks {
-    /// `[0, T]`(u32 位型,f32 账)
-    pub q_cu: Bytes,
-    /// 本会话页链(容量 = 池页数;每 chunk 写前 `nb_used` 项)
-    pub indices: Bytes,
-    /// `[0, nb_used]`
-    pub indptr: Bytes,
-    /// 末页有效 token 数
-    pub last_len: Bytes,
+    /// `[0, T]`(u32 位型,f32 账)。**两份 A/B**（同 `GdnTableBlocks` 的理由：chunk 流水）
+    pub q_cu: [Bytes; 2],
+    /// 本会话页链(容量 = 池页数;每 chunk 写前 `nb_used` 项)。**两份**
+    pub indices: [Bytes; 2],
+    /// `[0, nb_used]`。**两份**
+    pub indptr: [Bytes; 2],
+    /// 末页有效 token 数。**两份**
+    pub last_len: [Bytes; 2],
     /// **SWA 环页表位型块**(`[nb,page]` 容量的下标;值 = `i % swa_pages`)。
     ///
     /// 与 `bt_swa` 同式但**不同编码**:`bt_swa` 是 F32 数值表(native v2 读),
@@ -1938,6 +1962,7 @@ impl StatePool {
             qsa: None,
             qsa_mtp: None,
             ple: None,
+            prefill_buf: std::cell::Cell::new(0),
         })
     }
 
@@ -3720,9 +3745,10 @@ impl KvBank {
             let nt_cap = seq_tokens.div_ceil(owl_models::kernel::GDN_BT).max(1);
             let bytes = owl_models::kernel::gdn_table_bytes(nt_cap);
             Some(GdnTableBlocks {
-                table: face
-                    .alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table")
-                    .await?,
+                table: [
+                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.a").await?,
+                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.b").await?,
+                ],
                 nt_cap,
             })
         } else {
@@ -3750,10 +3776,22 @@ impl KvBank {
                 None
             };
             Some(FiTableBlocks {
-                q_cu: face.alloc(Dtype::F32, 2, "fi.q_cu").await?,
-                indices: face.alloc(Dtype::F32, nb, "fi.indices").await?,
-                indptr: face.alloc(Dtype::F32, 2, "fi.indptr").await?,
-                last_len: face.alloc(Dtype::F32, 1, "fi.last_len").await?,
+                q_cu: [
+                    face.alloc(Dtype::F32, 2, "fi.q_cu.a").await?,
+                    face.alloc(Dtype::F32, 2, "fi.q_cu.b").await?,
+                ],
+                indices: [
+                    face.alloc(Dtype::F32, nb, "fi.indices.a").await?,
+                    face.alloc(Dtype::F32, nb, "fi.indices.b").await?,
+                ],
+                indptr: [
+                    face.alloc(Dtype::F32, 2, "fi.indptr.a").await?,
+                    face.alloc(Dtype::F32, 2, "fi.indptr.b").await?,
+                ],
+                last_len: [
+                    face.alloc(Dtype::F32, 1, "fi.last_len.a").await?,
+                    face.alloc(Dtype::F32, 1, "fi.last_len.b").await?,
+                ],
                 ring,
                 nb_cap: nb,
             })

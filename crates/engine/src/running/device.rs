@@ -23,6 +23,55 @@ pub struct DeviceSet<D: DeviceClient> {
     pub(crate) stages: usize,
     /// **段间 hand-off**（仅 PP；`None` = 单卡/TP）。
     pub(crate) link: Option<crate::parallel::link::StageLink>,
+    /// **prefill 乒乓**（仅 PP；两级都 `None` = 单卡/TP 或管道空）。
+    ///
+    /// 两级的原因（2026-12-16 实测定谳）：只把「末段入队」延后一个 chunk、
+    /// D2H 仍留在**同一拍**时，host 会**阻塞在 D2H 上等首段算完**（首段设备
+    /// 时间 ≈92 ms > 本拍剩余 host 工作 0）⇒ 设备重叠了（nsys 同忙 0→51 ms）
+    /// 而 `prefill.enq.wall` 不变（204 vs 204.6）。把 D2H 也延后一拍，它才有
+    /// 93 ms 的 host 工作（上一拍末段的入队）垫在中间 ⇒ 等待≈0。
+    pub(crate) pp_ready: Option<PpPipe>,
+    pub(crate) pp_inflight: Option<PpInflight>,
+}
+
+/// **prefill 乒乓的在飞载荷**（M4 步②；2026-12-16）。
+///
+/// 语义：首段（`peer` 位）已算完 chunk `c`、4 条 HC 流已 D2H 回 host，
+/// 但末段（`dev` 位 = head 侧）**还没入队** —— 下一次 `execute_prefill`
+/// 才消费它。这样 `[stage1(c−1) 入队]` 与 `[stage0(c) 入队 + 算]` 叠在
+/// 同一段时间里，而串行档是 `stage0(c−1) → handoff → stage1(c−1) → stage0(c)`。
+///
+/// 身份字段（`turn`/`sid`/`gdn_slot`）不是装饰：载荷只在同一 turn 的相邻
+/// chunk 之间有义，换 turn 的滞留载荷意味着上一 turn 被弃置 ⇒ 由调用点
+/// 显式处置（响亮告警 + 弃置，绝不静默当成新 turn 的输入）。
+pub(crate) struct PpPipe {
+    /// 段间载荷（4 条流，直接喂 `ChunkHost::hc_in`；每流 F16 `[t, hidden]`）。
+    pub(crate) hs: Vec<owl_models::TensorOps>,
+    /// 本 chunk 的行数（= `chunk_ids.len()`）。
+    pub(crate) t: usize,
+    /// 本 chunk 的 token（末段入队要用：位置/页链/草稿影子都从它推）。
+    pub(crate) chunk_ids: Vec<u32>,
+    pub(crate) base: usize,
+    pub(crate) turn: u64,
+    pub(crate) sid: u64,
+    pub(crate) gdn_slot: usize,
+}
+
+/// **PP 乒乓的第一级**：首段（末段之前那段）的出口块**还在设备上**，等下一拍
+/// 的 `dtoh` 才读回 host（M4 步②；2026-12-16）。
+///
+/// 为什么不在产出它的那一拍就读：`dtoh` 必须排空 COMPUTE（= 等首段算完
+/// ≈92 ms），放在产出拍 = 100% 暴露；放在下一拍，前面有上一段入队的
+/// ≈93 ms host 工作垫着，等待才≈0。
+pub(crate) struct PpInflight {
+    /// 首段出口的 4 个设备块（`ChunkHost::hc_out` 收集的 `Bytes`）。
+    pub(crate) blocks: Vec<owl_iface::contract::Bytes>,
+    pub(crate) t: usize,
+    pub(crate) chunk_ids: Vec<u32>,
+    pub(crate) base: usize,
+    pub(crate) turn: u64,
+    pub(crate) sid: u64,
+    pub(crate) gdn_slot: usize,
 }
 
 impl<D: DeviceClient> DeviceSet<D> {
@@ -33,6 +82,8 @@ impl<D: DeviceClient> DeviceSet<D> {
             vlm_cache: [VlmMergedCache::default(), VlmMergedCache::default()],
             stages: 1,
             link: None,
+            pp_ready: None,
+            pp_inflight: None,
         }
     }
 
@@ -52,6 +103,8 @@ impl<D: DeviceClient> DeviceSet<D> {
             vlm_cache: [VlmMergedCache::default(), VlmMergedCache::default()],
             stages: 2,
             link: Some(link),
+            pp_ready: None,
+            pp_inflight: None,
         }
     }
 

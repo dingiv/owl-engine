@@ -70,6 +70,7 @@ mod transfer;
 mod turn_runtime;
 
 pub use device::DeviceSet;
+pub(crate) use device::{PpInflight, PpPipe};
 pub use ingress::Ingress;
 pub use memory::Memory;
 pub(crate) use pool_runtime::PoolRuntime;
