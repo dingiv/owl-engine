@@ -17,7 +17,6 @@
 use std::path::Path;
 
 use crate::contract::{DeviceClient, Dtype, ModelError};
-use crate::module::{Taken, WeightSource};
 use crate::formats::load::eval_load;
 use crate::formats::qwen4::Qwen4Cfg;
 use crate::formats::qwen4_bank::Qwen4BankSource;
@@ -27,6 +26,7 @@ use crate::layers::moe::paged::{PagedQuant, PagedSpec};
 use crate::layers::qwen4::Qwen4Model;
 use crate::model::ModelSpec;
 use crate::module::{LoadManifest, LoaderCtx, QuantPlan};
+use crate::module::{Taken, WeightSource};
 use crate::tokenizer::TokenizerSpec;
 
 /// bank 拼装需要的几何（全部来自 Qwen4Cfg；不猜）。
@@ -106,7 +106,6 @@ pub fn open_qwen4_source_sharded(
     )
     .map_err(ModelError::Msg)
 }
-
 
 /// **dense W4 源**（2026-12-07）：稠密主干（检查点是 BF16 裸权重）的 AWQ 派生键
 /// 走 [`crate::formats::AwqSource`] 的"裸权重 → RTN g32-sym"物化面
@@ -247,9 +246,11 @@ impl<S: WeightSource> WeightSource for Qwen4DenseW4Source<S> {
         dtype: Dtype,
     ) -> Taken<()> {
         if is_dense_w4_key(key) {
-            self.dense.convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
+            self.dense
+                .convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
         } else {
-            self.bank.convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
+            self.bank
+                .convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
         }
     }
 }
@@ -324,7 +325,16 @@ pub async fn load_qwen4_dir_with_ple<D: DeviceClient>(
     ctx: &LoaderCtx,
     enable_ple: bool,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(dir, face, ctx, enable_ple, None, QuantPlan::F16, QuantPlan::F16).await
+    load_qwen4_dir_impl(
+        dir,
+        face,
+        ctx,
+        enable_ple,
+        None,
+        QuantPlan::F16,
+        QuantPlan::F16,
+    )
+    .await
 }
 
 /// 同 [`load_qwen4_dir_with_ple`]，但显式给 lm_head 计划（I8W/I8W8）。
@@ -350,7 +360,16 @@ pub async fn load_qwen4_dir_paged<D: DeviceClient>(
     enable_ple: bool,
     paged: PagedSpec,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(dir, face, ctx, enable_ple, Some(paged), QuantPlan::F16, QuantPlan::F16).await
+    load_qwen4_dir_impl(
+        dir,
+        face,
+        ctx,
+        enable_ple,
+        Some(paged),
+        QuantPlan::F16,
+        QuantPlan::F16,
+    )
+    .await
 }
 
 /// 同 [`load_qwen4_dir_paged`]，但显式给 lm_head 计划（I8W/I8W8）。
@@ -363,7 +382,16 @@ pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
     head_plan: QuantPlan,
     dense_plan: QuantPlan,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(dir, face, ctx, enable_ple, Some(paged), head_plan, dense_plan).await
+    load_qwen4_dir_impl(
+        dir,
+        face,
+        ctx,
+        enable_ple,
+        Some(paged),
+        head_plan,
+        dense_plan,
+    )
+    .await
 }
 
 async fn load_qwen4_dir_impl<D: DeviceClient>(
@@ -455,9 +483,17 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
                     spec.experts, local_cfg.text.moe.num_experts
                 )));
             }
-            Qwen4Model::new_with_ple_paged(&local_cfg, dense_plan, enable_ple, spec)?
+            Qwen4Model::new_with_ple_paged_mtp(
+                &local_cfg,
+                dense_plan,
+                enable_ple,
+                Some(spec),
+                ctx.mtp,
+            )?
         }
-        None => Qwen4Model::new_with_ple(&local_cfg, dense_plan, enable_ple)?,
+        None => {
+            Qwen4Model::new_with_ple_paged_mtp(&local_cfg, dense_plan, enable_ple, None, ctx.mtp)?
+        }
     };
     let t_model = t_all.elapsed();
     // lm_head 量化计划（I8W）：只换头槽，embed 表仍 F16。i8q/i8s
@@ -669,6 +705,7 @@ mod official_load_smoke {
         }
         let mut gpu = gpu_client().await;
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: crate::contract::Dtype::F16,
             shard: 2,
             slice_id: 0,

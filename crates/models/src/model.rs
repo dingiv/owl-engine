@@ -214,6 +214,26 @@ pub trait CausalModel: Send + Sync {
         tap_ids: &[usize],
     ) -> (TensorOps, Vec<TensorOps>);
 
+    /// **Qwen4 MTP 的两个输出**（同一次前向、同一棵树）：
+    /// `hidden` = final HC mixer 之后（喂 lm_head），
+    /// `h` = **final mixer 之前**的 HC 残差展平 `[T, hc*H]`（MTP 的 `t_h_nextn`）。
+    ///
+    /// 默认 `None`（无 MTP 面的模型）。实现必须复用同一遍 stream 计算 ——
+    /// 两次前向会让引擎付双倍 prefill/verify。
+    fn last_hidden_and_h(
+        &self,
+        _ids: &TensorOps,
+        _ctx: &ForwardCtx,
+    ) -> Option<(TensorOps, TensorOps)> {
+        None
+    }
+
+    /// MTP 的 `h` 宽度倍数（1 = 无 MTP；Qwen4 = hc）。图/verify 的 `hid` 槽
+    /// 宽度与 seed 形状都读这一处。
+    fn mtp_hc(&self) -> usize {
+        1
+    }
+
     /// **spec fold**：从快照态重放已接受前缀（Qwen3.5 / Qwen4 各自实现）。
     ///
     /// 默认 = 响亮拒；有 GDN 层的模型必须实现，否则 spec 图装配期失败。
@@ -1967,6 +1987,7 @@ mod tests {
         let src = checkpoint_src();
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };
@@ -2179,6 +2200,7 @@ mod tests {
         let src = checkpoint_src();
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };
@@ -2370,6 +2392,7 @@ mod tests {
         let src = checkpoint_src();
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };

@@ -107,6 +107,9 @@ struct BankKey {
     layer: usize,
     proj: Proj,
     part: Part,
+    /// **MTP 头的专家 bank**（`mtp.layers.0.mlp.experts.*`）：与主层 0 的
+    /// bank 共用形状/账户之前必须靠这一位区分物理键。
+    mtp: bool,
 }
 
 /// I8W 派生键：`{base}.i8q` / `{base}.i8s` → `(base, is_scale)`。
@@ -227,15 +230,21 @@ impl<S: WeightSource> Qwen4BankSource<S> {
     }
 
     fn parse(&self, key: &str) -> Option<BankKey> {
-        let tail = key
-            .strip_prefix(self.prefix.as_str())?
-            .strip_prefix(".layers.")?;
-        let (layer_s, rest) = tail.split_once('.')?;
-        let layer: usize = layer_s.parse().ok()?;
-        if layer >= self.layers {
-            return None;
-        }
-        let rest = rest.strip_prefix("mlp.experts.")?;
+        // Qwen4 的 MTP 头是检查点里的字面 `mtp.layers.0.` 前缀；与主模型
+        // 共用一个 bank 源时，靠 `mtp` 位区分物理键（层号都是 0）。
+        let (layer, mtp, rest) = if let Some(rest) = key.strip_prefix("mtp.layers.0.mlp.experts.") {
+            (0usize, true, rest)
+        } else {
+            let tail = key
+                .strip_prefix(self.prefix.as_str())?
+                .strip_prefix(".layers.")?;
+            let (layer_s, rest) = tail.split_once('.')?;
+            let layer: usize = layer_s.parse().ok()?;
+            if layer >= self.layers {
+                return None;
+            }
+            (layer, false, rest.strip_prefix("mlp.experts.")?)
+        };
         let (proj_s, rest) = rest.split_once('.')?;
         let proj = Proj::parse(proj_s)?;
         let part = match rest {
@@ -246,7 +255,12 @@ impl<S: WeightSource> Qwen4BankSource<S> {
             "weight_zero_point" => Part::AwqZ,
             _ => return None,
         };
-        Some(BankKey { layer, proj, part })
+        Some(BankKey {
+            layer,
+            proj,
+            part,
+            mtp,
+        })
     }
 
     fn part_len(&self, key: BankKey) -> usize {
@@ -274,6 +288,14 @@ impl<S: WeightSource> Qwen4BankSource<S> {
             Proj::Up => "up_proj",
             Proj::Down => "down_proj",
         };
+        if bank.mtp {
+            return format!(
+                "mtp.layers.0.mlp.experts.{}.{}.{}",
+                expert,
+                proj,
+                bank.part.suffix()
+            );
+        }
         format!(
             "{}.layers.{}.mlp.experts.{}.{}.{}",
             self.prefix,
@@ -895,6 +917,38 @@ mod tests {
 
     fn bank(src: Bytes) -> Qwen4BankSource<Bytes> {
         Qwen4BankSource::new(src, "model.language_model", 1, H, I, E, 128).unwrap()
+    }
+
+    #[test]
+    fn mtp_expert_bank_keys() {
+        let b = Qwen4BankSource::new(
+            Bytes(HashMap::new()),
+            "model.language_model",
+            1,
+            H,
+            I,
+            E,
+            128,
+        )
+        .unwrap();
+        // bank 虚拟键**不带 expert id**（物理键才带，由 part_key 拼）。
+        let k = b
+            .parse("mtp.layers.0.mlp.experts.gate_proj.weight_packed")
+            .expect("mtp 键应可解析");
+        assert!(k.mtp);
+        assert_eq!(k.layer, 0);
+        assert_eq!(
+            b.part_key(k, 3),
+            "mtp.layers.0.mlp.experts.3.gate_proj.weight_packed"
+        );
+        let mk = b
+            .parse("model.language_model.layers.0.mlp.experts.gate_proj.weight_packed")
+            .expect("主层键应可解析");
+        assert!(!mk.mtp);
+        assert_eq!(
+            b.part_key(mk, 3),
+            "model.language_model.layers.0.mlp.experts.3.gate_proj.weight_packed"
+        );
     }
 
     #[test]

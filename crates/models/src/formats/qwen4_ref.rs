@@ -228,6 +228,95 @@ pub struct MoeWeights {
     pub experts: Vec<MoeExpert>,
 }
 
+/// **Qwen4 MTP 的输入面权重**（llama.cpp `graph_mtp`: hnorm/enorm/eh_proj）。
+///
+/// 语义（本机 AWQ 实测）：`pre_fc_norm_*` 是**原始 w，×（1+w）**；
+/// `fc_embedding/fc_hidden` 是 `eh_proj` 的列半拆：对每条 HC stream c，
+/// `streams[c] = fc_embedding @ enorm(e) + fc_hidden @ hnorm_c`。
+#[derive(Debug, Clone)]
+pub struct MtpFrontWeights {
+    /// `[hc*hidden]`（每条 stream 的组权重，组宽 = hidden）
+    pub norm_hidden: Vec<f32>,
+    /// `[hidden]`
+    pub norm_embedding: Vec<f32>,
+    /// `[hidden, hidden]`（out, in）
+    pub fc_embedding: Vec<f32>,
+    /// `[hidden, hidden]`（out, in）
+    pub fc_hidden: Vec<f32>,
+}
+
+/// MTP 输入面：`(h [hc*hidden], e [hidden]) -> streams [hc*hidden]`。
+pub fn mtp_front(
+    h: &[f32],
+    e: &[f32],
+    hc: usize,
+    hidden: usize,
+    eps: f32,
+    w: &MtpFrontWeights,
+) -> Result<Vec<f32>, ModelError> {
+    let width = hc * hidden;
+    if hc == 0 || h.len() != width || e.len() != hidden {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 MTP front: h={} e={}，期望 {width}/{hidden}",
+            h.len(),
+            e.len()
+        )));
+    }
+    if w.norm_hidden.len() != width
+        || w.norm_embedding.len() != hidden
+        || w.fc_embedding.len() != hidden * hidden
+        || w.fc_hidden.len() != hidden * hidden
+    {
+        return Err(ModelError::Msg("Qwen4 MTP front: 权重形状不符".into()));
+    }
+    // 逐 stream 的组 RMSNorm（1+w）；embedding 侧一条 norm 再广播到 hc 条。
+    let hn = rms_norm_grouped(h, &w.norm_hidden, 1, width, hidden, eps)?;
+    let en = rms_norm_grouped(e, &w.norm_embedding, 1, hidden, hidden, eps)?;
+    let e_term = linear(&en, &w.fc_embedding, 1, hidden, hidden)?;
+    let mut out = vec![0.0f32; width];
+    for c in 0..hc {
+        let hterm = linear(
+            &hn[c * hidden..(c + 1) * hidden],
+            &w.fc_hidden,
+            1,
+            hidden,
+            hidden,
+        )?;
+        for i in 0..hidden {
+            out[c * hidden + i] = e_term[i] + hterm[i];
+        }
+    }
+    Ok(out)
+}
+
+/// **MTP 单步**（不含 attention 本体；`attn`/`ffn` 由调用方给，
+/// 服务侧 `attn` = draft QSA、`ffn` = MoE+shared）。
+///
+/// 顺序 = llama.cpp `graph_mtp`：
+/// `front → attn_mix → attn → combine → ffn_mix → ffn → combine → head_mix`。
+pub fn mtp_layer(
+    streams: &[f32],
+    hc: usize,
+    hidden: usize,
+    lowrank: usize,
+    eps: f32,
+    attn_hc: &HyperWeights,
+    mlp_hc: &HyperWeights,
+    head_hc: &HyperWeights,
+    attn: impl Fn(&[f32]) -> Result<Vec<f32>, ModelError>,
+    ffn: impl Fn(&[f32]) -> Result<Vec<f32>, ModelError>,
+) -> Result<Vec<f32>, ModelError> {
+    let am = hyper_mix(streams, hc, hidden, lowrank, eps, attn_hc)?;
+    let attn_out = attn(&am.mixed)?;
+    let s1 = hyper_combine(streams, &attn_out, &am.injection, hc, hidden)?;
+    let fm = hyper_mix(&s1, hc, hidden, lowrank, eps, mlp_hc)?;
+    let ffn_out = ffn(&fm.mixed)?;
+    let s2 = hyper_combine(&s1, &ffn_out, &fm.injection, hc, hidden)?;
+    // 全局 head mixer：无 block_inject（`hyper_mix` 已按 None 返回 inject=1）。
+    let hm = hyper_mix(&s2, hc, hidden, lowrank, eps, head_hc)?;
+    Ok(hm.mixed)
+}
+
 fn expert_forward(
     x: &[f32],
     w: &MoeExpert,
@@ -366,6 +455,90 @@ mod tests {
         for (a, b) in got.iter().zip(want.iter()) {
             assert!((a - b).abs() < 1e-6, "got {a} want {b}");
         }
+    }
+
+    #[test]
+    fn mtp_front_splits_eh_proj_and_uses_w_off() {
+        let (hc, hidden) = (2usize, 2usize);
+        let width = hc * hidden;
+        let h = [1.0f32, 2.0, 3.0, 4.0];
+        let e = [5.0f32, 6.0];
+        // norm 权重全 0 ⇒ ×(1+w) = ×1；fc_e=0、fc_h=I ⇒ streams_c = hnorm_c。
+        let w = MtpFrontWeights {
+            norm_hidden: vec![0.0; width],
+            norm_embedding: vec![0.0; hidden],
+            fc_embedding: vec![0.0; hidden * hidden],
+            fc_hidden: vec![1.0, 0.0, 0.0, 1.0],
+        };
+        let got = mtp_front(&h, &e, hc, hidden, 1e-6, &w).unwrap();
+        let hn = rms_norm_grouped(&h, &w.norm_hidden, 1, width, hidden, 1e-6).unwrap();
+        for i in 0..width {
+            assert!((got[i] - hn[i]).abs() < 1e-6, "got {:?} want {:?}", got, hn);
+        }
+        // 反过来：fc_e=I、fc_h=0 ⇒ 每条 stream 都等于广播的 enorm(e)。
+        let w2 = MtpFrontWeights {
+            fc_embedding: vec![1.0, 0.0, 0.0, 1.0],
+            fc_hidden: vec![0.0; hidden * hidden],
+            ..w
+        };
+        let got2 = mtp_front(&h, &e, hc, hidden, 1e-6, &w2).unwrap();
+        let en = rms_norm_grouped(&e, &w2.norm_embedding, 1, hidden, hidden, 1e-6).unwrap();
+        for c in 0..hc {
+            for i in 0..hidden {
+                assert!((got2[c * hidden + i] - en[i]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn mtp_layer_zero_blocks_are_identity_and_head_mix_is_gated_mean() {
+        let (hc, hidden, lowrank) = (2usize, 2usize, 2usize);
+        let width = hc * hidden;
+        let streams = [1.0f32, 2.0, 3.0, 4.0];
+        let zero_hc = HyperWeights {
+            hc_norm: vec![0.0; width],
+            down: vec![0.0; lowrank * width],
+            up: vec![0.0; width * lowrank],
+            block_inject: Some(vec![0.0; hc * width]),
+        };
+        let head_hc = HyperWeights {
+            block_inject: None,
+            ..zero_hc.clone()
+        };
+        let out = mtp_layer(
+            &streams,
+            hc,
+            hidden,
+            lowrank,
+            1e-6,
+            &zero_hc,
+            &zero_hc,
+            &head_hc,
+            |_| Ok(vec![0.0; hidden]),
+            |_| Ok(vec![0.0; hidden]),
+        )
+        .unwrap();
+        // 与直接把 head_hc 用在同一 streams 上的 hyper_mix 同值。
+        let want = hyper_mix(&streams, hc, hidden, lowrank, 1e-6, &head_hc).unwrap();
+        assert_eq!(out, want.mixed);
+    }
+
+    #[test]
+    fn mtp_front_rejects_bad_shapes() {
+        let w = MtpFrontWeights {
+            norm_hidden: vec![0.0; 4],
+            norm_embedding: vec![0.0; 2],
+            fc_embedding: vec![0.0; 4],
+            fc_hidden: vec![0.0; 4],
+        };
+        // h 长度不足
+        assert!(mtp_front(&[1.0, 2.0], &[1.0, 2.0], 2, 2, 1e-6, &w).is_err());
+        // 权重缺一半
+        let bad = MtpFrontWeights {
+            fc_hidden: vec![0.0; 2],
+            ..w
+        };
+        assert!(mtp_front(&[1.0, 2.0, 3.0, 4.0], &[1.0, 2.0], 2, 2, 1e-6, &bad).is_err());
     }
 
     #[test]

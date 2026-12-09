@@ -3,8 +3,8 @@
 //! M4 落地:fold 树构建(§四.4 v2)—— 部分接受后从快照态重放已接受
 //! 前缀,**零整模前向**(复用现役 prefill 核消费 verify 图的 GDN 记录)。
 
-use crate::contract::ModelError;
-use crate::layers::gdn::{fold_layer, GdnBuffers};
+use crate::contract::{Dtype, ModelError};
+use crate::layers::gdn::{fold_layer, recurrence_varlen4, GdnBuffers, GdnRec4};
 use crate::model::Model;
 use crate::tensor::TensorOps;
 
@@ -60,7 +60,51 @@ pub fn fold_tree(
     }
     let m1 = m + 1;
     let _ = m1; // cu 由调用方供给(图 = 输入槽;eager = from_host)
+
+    // **4 层一组**（2026-12-13）：只在快路 + replay3 且各层几何一致时启用；
+    // 否则逐层（行为逐字不变）。判据与 `driver::recurrence4` 同源。
+    // 几何从记录形状取（`q_n [m1,nk,kd]`、`v_c [m1,nv,hv]`），不碰层私字段。
+    let mut dims: Option<(usize, usize, usize, usize)> = None;
+    let mut groupable = !scalar;
+    let mut gchk = 0usize;
+    for layer in &model.layers {
+        if layer.is_full() {
+            continue;
+        }
+        let net = layer
+            .gdn_mixer()
+            .ok_or_else(|| ModelError::Msg("fold_tree: GDN 层缺 mixer".into()))?;
+        if !net.fold_replay3() {
+            groupable = false;
+        }
+        let qn = rec[gchk * REC_PER_LAYER + 3].shape();
+        let vc = rec[gchk * REC_PER_LAYER + 5].shape();
+        if qn.len() != 3 || vc.len() != 3 || qn[2] != 128 || (vc[1] * vc[2]) % 32 != 0 {
+            groupable = false;
+        } else {
+            let d = (vc[1], qn[1], qn[2], vc[2]); // (nv, nk, kd, hv)
+            match dims {
+                None => dims = Some(d),
+                Some(x) if x != d => groupable = false,
+                _ => {}
+            }
+        }
+        gchk += 1;
+    }
+
     let mut roots = Vec::with_capacity(4 * n_gdn);
+    // 分组条目：(q_n, k_n, v_c, g, beta, state_in, state_out, out)
+    type Entry = (
+        TensorOps,
+        TensorOps,
+        TensorOps,
+        TensorOps,
+        TensorOps,
+        TensorOps,
+        TensorOps,
+        TensorOps,
+    );
+    let mut grouped: Vec<Entry> = Vec::new();
     let mut gi = 0usize;
     for layer in &model.layers {
         if layer.is_full() {
@@ -69,9 +113,10 @@ pub fn fold_tree(
         let net = layer
             .gdn_mixer()
             .ok_or_else(|| ModelError::Msg("fold_tree: GDN 层缺 mixer".into()))?;
-        roots.extend(fold_layer(
+        let rec8 = &rec[gi * REC_PER_LAYER..(gi + 1) * REC_PER_LAYER];
+        let r = fold_layer(
             net,
-            &rec[gi * REC_PER_LAYER..(gi + 1) * REC_PER_LAYER],
+            rec8,
             &gdns_in[gi],
             &gdns_out[gi],
             slots,
@@ -79,13 +124,66 @@ pub fn fold_tree(
             cu,
             m1,
             scalar,
-        ));
+        );
+        if groupable {
+            // `fold_layer` 的末根 = 逐层递推；分组档丢弃它，只留 conv 重放根。
+            for root in r.iter().take(r.len().saturating_sub(1)) {
+                roots.push(root.clone());
+            }
+            let vc_shape = rec8[5].shape();
+            let out = TensorOps::uninit(Dtype::F16, vec![m1, vc_shape[1], vc_shape[2]]);
+            grouped.push((
+                rec8[3].clone(),
+                rec8[4].clone(),
+                rec8[5].clone(),
+                rec8[6].clone(),
+                rec8[7].clone(),
+                gdns_in[gi].rec.clone(),
+                gdns_out[gi].rec.clone(),
+                out,
+            ));
+        } else {
+            roots.extend(r);
+        }
         gi += 1;
     }
     if gi != n_gdn {
         return Err(ModelError::Msg(format!(
             "fold_tree: 模型 GDN 层数 {gi} ≠ 状态组 {n_gdn}"
         )));
+    }
+    if groupable {
+        let (nv, nk, kd, hv) = dims
+            .ok_or_else(|| ModelError::Msg("fold_tree: 分组档缺 GDN 几何（无 GDN 层？）".into()))?;
+        let vd = hv; // 每 head 的 v 维（不是 nv*hv！单层核的 vd 就是这个）
+        let q_scale = 1.0 / (kd as f32).sqrt();
+        for chunk in grouped.chunks(4) {
+            let mut four = chunk.to_vec();
+            while four.len() < 4 {
+                four.push(four.last().expect("chunk 非空").clone());
+            }
+            let g = [0usize, 1, 2, 3].map(|i| GdnRec4 {
+                q: &four[i].0,
+                k: &four[i].1,
+                v: &four[i].2,
+                g: &four[i].3,
+                beta: &four[i].4,
+                state: &four[i].5,
+                state_out: Some(&four[i].6),
+                out: &four[i].7,
+            });
+            roots.push(recurrence_varlen4(
+                g,
+                slots,
+                cu,
+                nv,
+                nk,
+                kd,
+                vd,
+                q_scale,
+                chunk.len(),
+            ));
+        }
     }
     Ok(roots)
 }

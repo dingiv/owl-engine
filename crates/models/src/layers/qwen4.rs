@@ -26,12 +26,15 @@ use crate::layers::attention::Attention;
 use crate::layers::embedding::Embedding;
 use crate::layers::gdn::{GatedDeltaNet, GdnOptions};
 use crate::layers::hyper::HyperConnection;
-use crate::layers::moe::{paged, FeedForward, MoeSpec, MoeFusion};
+use crate::layers::moe::{paged, FeedForward, MoeFusion, MoeSpec};
 use crate::layers::ple::PleLayer;
+use crate::layers::qwen4_mtp::{MtpFront, Qwen4Mtp};
 use crate::layers::qwen4_ple::{self as qwen4_ple, PleRun};
-use crate::layers::qwen4_qsa::{Qwen4Qsa, Qwen4QsaIndexerCfg};
+use crate::layers::qwen4_qsa::{QsaLayerCache, Qwen4Qsa, Qwen4QsaIndexerCfg};
 use crate::model::CausalModel;
-use crate::module::{ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan};
+use crate::module::{
+    ForwardCtx, KeyConvention, KvBuffers, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan,
+};
 use crate::TensorOps;
 
 /// Qwen4 token mixer。
@@ -161,6 +164,11 @@ impl Qwen4DecoderLayer {
         self.ffn.is_moe()
     }
 
+    /// 旁路层（MTP）的 paged 专家档：ffn 的 `PagedSpec`。
+    pub fn ffn_paged_spec(&self) -> Option<paged::PagedSpec> {
+        self.ffn.paged_spec()
+    }
+
     /// QSA indexer 的几何（非 QSA 层 = None）；状态面派生用。
     pub fn qsa_indexer_cfg(&self) -> Option<Qwen4QsaIndexerCfg> {
         match &self.mixer {
@@ -260,17 +268,16 @@ impl Qwen4DecoderLayer {
         // **F1a（2026-12-10）**：`attn.combine4` 与 `mlp.mix` 的 4-stream norm
         // 合成一发（一个 CTA 拥有 (token, stream) 整行 ⇒ combine 结果不回读）。
         // 不适用就原路两发（HW 融合档关闭 / 非 F16 / hc≠4）。
-        let (ffn_hc, after_attn) =
-            match self
-                .mlp_hc
-                .mix_after_combine(streams, &attn_out, &attn_inj, ctx)
-            {
-                Some((h, res)) => (h, res),
-                None => {
-                    let s = self.attn_hc.combine(streams, &attn_out, &attn_inj);
-                    (self.mlp_hc.mix(&s, ctx), s)
-                }
-            };
+        let (ffn_hc, after_attn) = match self
+            .mlp_hc
+            .mix_after_combine(streams, &attn_out, &attn_inj, ctx)
+        {
+            Some((h, res)) => (h, res),
+            None => {
+                let s = self.attn_hc.combine(streams, &attn_out, &attn_inj);
+                (self.mlp_hc.mix(&s, ctx), s)
+            }
+        };
         let ffn_out = self.ffn.forward(&ffn_hc.mixed, ctx);
         let Some(ffn_inj) = ffn_hc.injection else {
             return vec![
@@ -323,6 +330,13 @@ pub struct Qwen4Model {
     /// **Paged Experts 运行时**（host store + K 槽 + 驻留状态；装载期 attach）。
     /// `None` = 全驻留档（或 paged 档尚未 attach —— `blockers()` 会拦）。
     paged: Option<paged::PagedRuntime>,
+    /// **MTP 头**（`spec.draft = mtp` 档才构造；装载期与主权重同一源）。
+    mtp: Option<Qwen4Mtp>,
+    /// **MTP 草稿子集头行数**（Strata `--mtp-vocab` 同构；0 = 全表）。
+    /// 只作用于草稿的 argmax（正确性仍由 target 全表 verify）。
+    mtp_head_rows: usize,
+    /// **MTP 的专家 runtime**（paged K=E；与主层分开，避免层号撞车）。
+    mtp_paged: Option<paged::PagedRuntime>,
 }
 
 impl Qwen4Model {
@@ -337,7 +351,7 @@ impl Qwen4Model {
         plan: QuantPlan,
         enable_ple: bool,
     ) -> Result<Self, ModelError> {
-        Self::new_full(cfg, plan, enable_ple, None)
+        Self::new_full(cfg, plan, enable_ple, None, false)
     }
 
     /// **Paged 档构造**：`paged = Some(spec)` ⇒ MoE 层走 host store + K 槽，
@@ -348,7 +362,20 @@ impl Qwen4Model {
         enable_ple: bool,
         paged: paged::PagedSpec,
     ) -> Result<Self, ModelError> {
-        Self::new_full(cfg, plan, enable_ple, Some(paged))
+        Self::new_full(cfg, plan, enable_ple, Some(paged), false)
+    }
+
+    /// **装载入口档**：paged/全驻留二选一 + 是否同时构造 MTP 头
+    /// （唯一真源 = 引擎 `spec.draft = mtp`；`eval_load` 之前必须建好，
+    /// 否则 MTP 的 `mtp.*` 权重没有第二次装载机会）。
+    pub fn new_with_ple_paged_mtp(
+        cfg: &Qwen4Cfg,
+        plan: QuantPlan,
+        enable_ple: bool,
+        paged: Option<paged::PagedSpec>,
+        build_mtp: bool,
+    ) -> Result<Self, ModelError> {
+        Self::new_full(cfg, plan, enable_ple, paged, build_mtp)
     }
 
     fn new_full(
@@ -356,6 +383,7 @@ impl Qwen4Model {
         plan: QuantPlan,
         enable_ple: bool,
         paged: Option<paged::PagedSpec>,
+        build_mtp: bool,
     ) -> Result<Self, ModelError> {
         let t = &cfg.text;
         if t.gdn.num_key_heads == 0 || t.gdn.num_value_heads % t.gdn.num_key_heads != 0 {
@@ -412,7 +440,7 @@ impl Qwen4Model {
                 t.hc_lowrank,
                 t.rms_norm_eps,
                 hc_plan,
-             )
+            )
             .with_fusion(crate::layers::hyper::HcFusion::Fused);
             let mixer = match kind {
                 LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
@@ -453,12 +481,93 @@ impl Qwen4Model {
             let ffn = match paged.clone() {
                 // **Qwen4-35B-A3B 快速路**（2026-12-10）：MoE 层融合档只在这里开，
                 // 老路（MoeFusion::Off）保持给其它模型/回退用。
-                Some(ps) => FeedForward::moe_paged_merged(moe, plan, ps)
-                    .with_moe_fusion(MoeFusion::Fused),
+                Some(ps) => {
+                    FeedForward::moe_paged_merged(moe, plan, ps).with_moe_fusion(MoeFusion::Fused)
+                }
                 None => FeedForward::moe_merged(moe, plan).with_moe_fusion(MoeFusion::Fused),
             };
             layers.push(Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn));
         }
+
+        // **MTP 头**（llama.cpp graph_mtp 同构）：一层 QSA+MoE 的 4-stream 层
+        // + fc_e/fc_h 输入面 + 全局 head mixer。全驻留（不走 paged）。
+        let mtp = if build_mtp {
+            if t.mtp_layers == 0 {
+                return Err(ModelError::Msg(
+                    "Qwen4Model: spec.draft = mtp 但检查点 mtp_num_hidden_layers = 0".into(),
+                ));
+            }
+            // MTP 的 **稠密件**（attn/HC/fc/head）在检查点里是 bf16 稠密
+            // （键无 `_packed`）；只有路由专家是 W4A16 ⇒ 稠密件一律 F16 计划。
+            let mtp_dense = QuantPlan::F16;
+            let attn_hc = HyperConnection::new(
+                crate::layers::hyper::HyperRole::Attention,
+                t.hc_count,
+                t.hidden_size,
+                t.hc_lowrank,
+                t.rms_norm_eps,
+                mtp_dense,
+            )
+            .with_fusion(crate::layers::hyper::HcFusion::Fused);
+            let mlp_hc = HyperConnection::new(
+                crate::layers::hyper::HyperRole::Mlp,
+                t.hc_count,
+                t.hidden_size,
+                t.hc_lowrank,
+                t.rms_norm_eps,
+                mtp_dense,
+            )
+            .with_fusion(crate::layers::hyper::HcFusion::Fused);
+            let idx_rotary = (t.qsa.head_dim as f32 * t.qsa.partial_rotary_factor).round() as usize;
+            let qsa_indexer = Qwen4QsaIndexerCfg {
+                heads: t.qsa.indexer_n_heads,
+                kv_heads: t.qsa.indexer_kv_heads,
+                dim: t.qsa.indexer_head_dim,
+                compress: t.qsa.indexer_compress_ratio,
+                budget: t.qsa.indexer_budget,
+                rotary_dim: idx_rotary,
+            };
+            let mixer = Qwen4Mixer::Qsa(Qwen4Qsa::new_with_indexer(
+                t.qsa.num_heads,
+                t.qsa.num_kv_heads,
+                t.qsa.head_dim,
+                t.hidden_size,
+                t.rms_norm_eps,
+                mtp_dense,
+                Some(qsa_indexer),
+            )?);
+            // **MTP 的专家 bank 走 paged K=E（all-resident）**（施工单 §16）：
+            // paged W4A16 核以 `slots` 为 bank 容量、`slot_id = e` 寻址 ⇒
+            // `slots = E` 就是完整的 device bank（≈0.5 GB），不必给
+            // `ExpertBank` 新增 W4A16 分支。runtime 由引擎单独 build/attach。
+            let mtp_paged = paged::PagedSpec {
+                experts: moe.num_experts,
+                slots: moe.num_experts,
+                quant: paged.as_ref().map(|p| p.quant).ok_or_else(|| {
+                    ModelError::Msg(
+                        "Qwen4 MTP: 需要 paged 专家档（AWQ/FP8 paged）才能构造专家 bank".into(),
+                    )
+                })?,
+                evict: paged::EvictPolicy::Lru,
+                rank: None,
+                heat_dump: None,
+                cpu_share: false,
+            };
+            let ffn = FeedForward::moe_paged_merged(moe, plan, mtp_paged)
+                .with_moe_fusion(MoeFusion::Fused);
+            let layer = Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn);
+            let front = MtpFront::new(t.hc_count, t.hidden_size, t.rms_norm_eps, mtp_dense);
+            Some(Qwen4Mtp::new(
+                front,
+                layer,
+                t.hc_count,
+                t.hidden_size,
+                t.hc_lowrank,
+                t.rms_norm_eps,
+            ))
+        } else {
+            None
+        };
 
         let final_hc = HyperConnection::new(
             crate::layers::hyper::HyperRole::Final,
@@ -499,6 +608,7 @@ impl Qwen4Model {
             }
             _ => (None, None),
         };
+        let mtp_is_some = mtp.is_some();
         Ok(Self {
             embed: Embedding::new_untied(t.vocab_size, t.hidden_size),
             layers,
@@ -511,6 +621,16 @@ impl Qwen4Model {
             ple,
             ple_layer,
             paged: None,
+            mtp,
+            // 草稿子集头（**草稿专用近似**，不参与 target 的 argmax）：
+            //   - 65536（Strata 默认）vs 全表：41:00 d2 上 P1 0.352 vs 0.341、
+            //     propose 1.34 vs 3.03 ms/轮 ⇒ 全表无收益（0 = 全表）。
+            //   - 32768 vs 65536：P1 0.653 vs 0.660、P2 0.453 vs 0.469（噪声内），
+            //     propose 1.34 vs 1.51 ms/轮（head 每发 143→71 µs）。
+            // ⇒ 取 32768；若换到 tail-heavy 语料（CJK/稀有 token 多）出现
+            //   接受率下滑，先退回 65536 复测（单常量，无其它面依赖）。
+            mtp_head_rows: if mtp_is_some { 32768 } else { 0 },
+            mtp_paged: None,
         })
     }
 
@@ -551,6 +671,449 @@ impl Qwen4Model {
 
     pub fn paged_spec(&self) -> Option<paged::PagedSpec> {
         self.layers.iter().find_map(|l| l.ffn.paged_spec())
+    }
+
+    /// **MTP 前向**（草稿链单步）：`h` = target 末层 HC 残差、`e` = 下一
+    /// token embedding、selection/valid = draft QSA 的 indexer 选择。
+    /// 返回 head_mix 后的 `[T, hidden]`。
+    ///
+    /// **`ctx.paged` 由本函数强制指向 MTP 自己的专家 bank**（施工单 §16）：
+    /// `ForwardCtx` 不可 Clone，调用方给的 ctx 只提供 KV/GDN/步表等共享面；
+    /// 主模型的 `paged` 在这里一定被替换掉——否则 MTP 的 MoE 会读主模型的槽
+    /// 表（槽里是别的专家）。bank 未 attach = 装载期违约，响亮拒。
+    pub fn forward_mtp(
+        &self,
+        h: &TensorOps,
+        e: &TensorOps,
+        ctx: &crate::module::ForwardCtx<'_>,
+        selection: &TensorOps,
+        valid: &TensorOps,
+    ) -> Result<crate::layers::qwen4_mtp::MtpOut, ModelError> {
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("Qwen4Model: 本档无 MTP 头".into()))?;
+        let layer = self.mtp_paged_layer().ok_or_else(|| {
+            ModelError::Msg(
+                "Qwen4Model: MTP 专家 bank 未 attach（装载期漏了 build_qwen4_mtp_paged）".into(),
+            )
+        })?;
+        let ctx = ctx.with_paged(Some(layer));
+        mtp.forward_with_selection(h, e, &ctx, selection, valid)
+    }
+
+    /// 本档是否带 MTP 头（`spec.draft = mtp` 且检查点有 `mtp.*`）。
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// 草稿子集头行数（0 = 全表；>0 时只 argmax 前 N 行）。
+    pub fn mtp_head_rows(&self) -> usize {
+        self.mtp_head_rows.min(self.vocab)
+    }
+
+    /// 草稿 logits 的实际行数（cap>0 ⇒ cap；否则全表）。
+    fn mtp_logits_rows(&self) -> usize {
+        let cap = self.mtp_head_rows();
+        if cap > 0 {
+            cap
+        } else {
+            self.vocab
+        }
+    }
+
+    /// 设置草稿子集头行数（A/B/诊断面；`0` = 全表）。
+    pub fn set_mtp_head_rows(&mut self, rows: usize) {
+        self.mtp_head_rows = rows.min(self.vocab);
+    }
+
+    /// **MTP 的两个输出（同一棵树）**：见 `CausalModel::last_hidden_and_h`。
+    pub fn hidden_and_h(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> Option<(TensorOps, TensorOps)> {
+        self.mtp.as_ref()?;
+        let streams = self.forward_streams(ids, ctx);
+        let hidden = self.final_hidden_from_streams(&streams, ctx.tokens, ctx);
+        let h = self.hc_residual(&streams, ctx.tokens);
+        Some((hidden, h))
+    }
+
+    /// **MTP 草稿链的一步前向**（extend 块或链步；QSA paged 路径）。
+    ///
+    /// `h` = target HC 残差 `[T, hc*H]`、`e` = 输入 token embedding `[T, H]`，
+    /// `base_pos` = 本步首个 query 的绝对位置（draft KV 里的逻辑位置）。
+    /// 表/槽位/位置**由本函数**按 `draft.blocks` 现建（host 小表，零 D2H），
+    /// 与主模型的 `exec::qsa` 共用 `QsaStepOwned` 单一物化点。
+    ///
+    /// **图档**（表/pos/slots 全部来自图输入槽）走
+    /// [`Self::mtp_draft_step_tables`]；本函数只是它的 eager 装填壳。
+    pub fn mtp_draft_step(
+        &self,
+        h: &TensorOps,
+        e: &TensorOps,
+        base_pos: usize,
+        draft: &crate::layers::qwen4_mtp::MtpDraftCache<'_>,
+        rope: &crate::layers::rope::Rope,
+        env: crate::env::EnvProvider,
+    ) -> Result<crate::layers::qwen4_mtp::MtpOut, ModelError> {
+        let tokens = e.shape()[0];
+        if h.shape().len() != 2 || h.shape()[0] != tokens || h.shape()[1] != self.hc * self.hidden {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_draft_step: h 形状 {:?}，期望 [{tokens}, {}]",
+                h.shape(),
+                self.hc * self.hidden
+            )));
+        }
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("Qwen4Model: 本档无 MTP 头".into()))?;
+        let ix = mtp.indexer_cfg().ok_or_else(|| {
+            ModelError::Msg("Qwen4Model: MTP 层没有 QSA indexer（草稿链不可用）".into())
+        })?;
+        let page = env.kv.page;
+        if page == 0 {
+            return Err(ModelError::Msg(
+                "Qwen4 mtp_draft_step: env.kv.page = 0（草稿 KV 未按 paged 建）".into(),
+            ));
+        }
+        let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let seq_len = base_pos + tokens;
+        let step = crate::layers::qwen4_qsa::QsaStepOwned::build(
+            crate::layers::qwen4_qsa::paged::QsaPagedCfg {
+                tokens_per_block: page,
+                compress: ix.compress,
+                ring_size: 8,
+            },
+            &[seq_len],
+            &[0, tokens],
+            &[draft.blocks],
+            draft.gmax,
+        )?;
+        let slots: Vec<f32> = (base_pos..base_pos + tokens)
+            .map(|p| (draft.blocks[p / page] * page as u32 + (p % page) as u32) as f32)
+            .collect();
+        let lens: Vec<f32> = (0..tokens).map(|i| (base_pos + i + 1) as f32).collect();
+        let posv: Vec<f32> = (base_pos..base_pos + tokens).map(|p| p as f32).collect();
+        let slots_t = TensorOps::from_host(Dtype::F32, vec![tokens], &f32b(&slots));
+        let lens_t = TensorOps::from_host(Dtype::F32, vec![tokens], &f32b(&lens));
+        let pos_t = TensorOps::from_host(Dtype::F32, vec![tokens], &f32b(&posv));
+        let tables = step.tables();
+        let step_in = crate::layers::qwen4_mtp::MtpStepTensors {
+            pos: &pos_t,
+            slots: &slots_t,
+            lens: &lens_t,
+            tables,
+        };
+        self.mtp_draft_step_tables(h, e, &step_in, draft.kv, draft.cache, rope, env)
+    }
+
+    /// **MTP 一步前向（表驱动）**：pos/slots/lens 与 QSA 小表全部是
+    /// `TensorOps`（完整图输入槽 / 设备缓冲），本函数**不建 host 表**。
+    ///
+    /// 因果边：本步的 K/V 由 `forward_streams` 内的 K0 写核先落池，indexer
+    /// select / attention 从同一池读 ⇒ **写后读**在树序里天然成立。
+    pub fn mtp_draft_step_tables(
+        &self,
+        h: &TensorOps,
+        e: &TensorOps,
+        step: &crate::layers::qwen4_mtp::MtpStepTensors<'_>,
+        kv: &KvBuffers,
+        cache: &QsaLayerCache,
+        rope: &crate::layers::rope::Rope,
+        env: crate::env::EnvProvider,
+    ) -> Result<crate::layers::qwen4_mtp::MtpOut, ModelError> {
+        let tokens = e.shape()[0];
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("Qwen4Model: 本档无 MTP 头".into()))?;
+        let layer = self.mtp_paged_layer().ok_or_else(|| {
+            ModelError::Msg(
+                "Qwen4Model: MTP 专家 bank 未 attach（装载期漏了 build_qwen4_mtp_paged）".into(),
+            )
+        })?;
+        if h.shape().len() != 2 || h.shape()[0] != tokens || h.shape()[1] != self.hc * self.hidden {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_draft_step_tables: h 形状 {:?}，期望 [{tokens}, {}]",
+                h.shape(),
+                self.hc * self.hidden
+            )));
+        }
+        let flat_len = |t: &TensorOps| t.shape().iter().product::<usize>();
+        for (name, t) in [
+            ("pos", step.pos),
+            ("slots", step.slots),
+            ("lens", step.lens),
+        ] {
+            if flat_len(t) != tokens {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 mtp_draft_step_tables: {name} 形状 {:?}，期望 {tokens} 个元素",
+                    t.shape()
+                )));
+            }
+        }
+        if flat_len(step.tables.token_to_req) != tokens
+            || flat_len(step.tables.logical_pos) != tokens
+            || flat_len(step.tables.visible) != tokens
+        {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_draft_step_tables: QSA 表 token 列数与 {tokens} 不符（t2r {:?} / lpos {:?} / vis {:?}）",
+                step.tables.token_to_req.shape(),
+                step.tables.logical_pos.shape(),
+                step.tables.visible.shape()
+            )));
+        }
+        // `w == 0` 是合法档（本步没有 group 边界 ⇒ 不压缩；prepare 核不发）。
+        let w = flat_len(step.tables.work_seq);
+        if flat_len(step.tables.work_group) != w
+            || flat_len(step.tables.work_slot) != w
+            || flat_len(step.tables.work_pos) != w
+        {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_draft_step_tables: work 表宽度不齐（seq {w} / group {:?} / slot {:?} / pos {:?}）",
+                step.tables.work_group.shape(),
+                step.tables.work_slot.shape(),
+                step.tables.work_pos.shape()
+            )));
+        }
+        let mut ctx = ForwardCtx::minimal(tokens);
+        // **恒用 Prefill 词形**：QSA 层的槽表在 Prefill 档读 `ctx.kv_slots`
+        // （Decode 档读 `kv.slots`，而草稿 KV 的 slots 是装载期占位张量）。
+        // 这里 T=1 的链步也走同一形，语义仍是"本步 1 个 query 写 1 行"。
+        ctx.kind = crate::module::StepKind::Prefill;
+        ctx.pos = Some(step.pos);
+        ctx.rope = Some(rope);
+        ctx.kv = Some(kv);
+        ctx.kv_slots = Some(step.slots);
+        ctx.kv_lens = Some(step.lens);
+        ctx.qsa_cache = Some(cache);
+        ctx.qsa_tables = Some(&step.tables);
+        ctx.env = env;
+        ctx.paged = Some(layer);
+        mtp.forward_streams(h, e, &ctx)
+    }
+
+    /// **MTP 草稿链（propose_ext 同构）**：extend 块（已接受 m+1 行）写 KV
+    /// 并给出链种子，此后 `depth-1` 个 decode 形链步自反馈。
+    ///
+    /// - `tokens[i]` = 第 i 行要预测下一 token 的输入 token（左移一位语义，
+    ///   与 legacy `MtpPredictor::propose_ext` 同：token = `t_{F+i+1}`）；
+    /// - `hiddens[i]` = 同一行的 target **HC 残差** `[m1, hc*H]`；
+    /// - `base_pos` = 第 0 行的绝对位置（= F）；
+    /// - 返回 `[depth, 1]` F32 草稿 token（行 i = d_{i+1}）。
+    ///
+    /// 因果：extend 的末行输出（`res_hc` 与 head_mix）先于链步；每个链步的
+    /// K/V 由该步自己的 K0 写核落池，indexer/attention 从同一池读 ⇒ 写后读。
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_propose_ext(
+        &self,
+        tokens: &TensorOps,
+        hiddens: &TensorOps,
+        base_pos: usize,
+        depth: usize,
+        draft: &crate::layers::qwen4_mtp::MtpDraftCache<'_>,
+        rope: &crate::layers::rope::Rope,
+        env: crate::env::EnvProvider,
+    ) -> Result<TensorOps, ModelError> {
+        if depth == 0 {
+            return Err(ModelError::Msg(
+                "Qwen4 mtp_propose_ext: depth 必须 > 0".into(),
+            ));
+        }
+        let m1 = tokens.shape()[0];
+        if m1 == 0 || hiddens.shape() != [m1, self.hc * self.hidden] {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_propose_ext: tokens {:?} / hiddens {:?} 形状不符（期望 [m1] / [m1, {}]）",
+                tokens.shape(),
+                hiddens.shape(),
+                self.hc * self.hidden
+            )));
+        }
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("Qwen4Model: 本档无 MTP 头".into()))?;
+        let ix = mtp.indexer_cfg().ok_or_else(|| {
+            ModelError::Msg("Qwen4Model: MTP 层没有 QSA indexer（草稿链不可用）".into())
+        })?;
+        let page = env.kv.page;
+        if page == 0 {
+            return Err(ModelError::Msg(
+                "Qwen4 mtp_propose_ext: env.kv.page = 0（草稿 KV 未按 paged 建）".into(),
+            ));
+        }
+        let cfg = crate::layers::qwen4_qsa::paged::QsaPagedCfg {
+            tokens_per_block: page,
+            compress: ix.compress,
+            ring_size: 8,
+        };
+        let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        // 每步的 host 表 + 位置/槽位张量（owner 先建完，再借出视图）。
+        let mut owners: Vec<crate::layers::qwen4_qsa::QsaStepOwned> = Vec::with_capacity(depth);
+        let mut pos_t: Vec<TensorOps> = Vec::with_capacity(depth);
+        let mut slots_t: Vec<TensorOps> = Vec::with_capacity(depth);
+        let mut lens_t: Vec<TensorOps> = Vec::with_capacity(depth);
+        let mut push_step = |owners: &mut Vec<_>,
+                             pos_t: &mut Vec<TensorOps>,
+                             slots_t: &mut Vec<TensorOps>,
+                             lens_t: &mut Vec<TensorOps>,
+                             base: usize,
+                             t: usize|
+         -> Result<(), ModelError> {
+            let step = crate::layers::qwen4_qsa::QsaStepOwned::build(
+                cfg,
+                &[base + t],
+                &[0, t],
+                &[draft.blocks],
+                draft.gmax,
+            )?;
+            let slots: Vec<f32> = (base..base + t)
+                .map(|p| (draft.blocks[p / page] * page as u32 + (p % page) as u32) as f32)
+                .collect();
+            let lens: Vec<f32> = (0..t).map(|i| (base + i + 1) as f32).collect();
+            let posv: Vec<f32> = (base..base + t).map(|p| p as f32).collect();
+            owners.push(step);
+            pos_t.push(TensorOps::from_host(Dtype::F32, vec![t], &f32b(&posv)));
+            slots_t.push(TensorOps::from_host(Dtype::F32, vec![t], &f32b(&slots)));
+            lens_t.push(TensorOps::from_host(Dtype::F32, vec![t], &f32b(&lens)));
+            Ok(())
+        };
+        push_step(
+            &mut owners,
+            &mut pos_t,
+            &mut slots_t,
+            &mut lens_t,
+            base_pos,
+            m1,
+        )?;
+        for j in 1..depth {
+            push_step(
+                &mut owners,
+                &mut pos_t,
+                &mut slots_t,
+                &mut lens_t,
+                base_pos + m1 + (j - 1),
+                1,
+            )?;
+        }
+        let steps: Vec<crate::layers::qwen4_mtp::MtpStepTensors<'_>> = (0..depth)
+            .map(|i| crate::layers::qwen4_mtp::MtpStepTensors {
+                pos: &pos_t[i],
+                slots: &slots_t[i],
+                lens: &lens_t[i],
+                tables: owners[i].tables(),
+            })
+            .collect();
+        self.mtp_propose_ext_tables(
+            tokens,
+            hiddens,
+            &steps[0],
+            &steps[1..],
+            depth,
+            draft.kv,
+            draft.cache,
+            rope,
+            env,
+        )
+    }
+
+    /// **MTP 草稿链（表驱动）**：extend 与 K−1 链步的全部输入面都是
+    /// `TensorOps`（propose 图的一次捕获、每轮填槽）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_propose_ext_tables(
+        &self,
+        tokens: &TensorOps,
+        hiddens: &TensorOps,
+        ext: &crate::layers::qwen4_mtp::MtpStepTensors<'_>,
+        chain: &[crate::layers::qwen4_mtp::MtpStepTensors<'_>],
+        depth: usize,
+        kv: &KvBuffers,
+        cache: &QsaLayerCache,
+        rope: &crate::layers::rope::Rope,
+        env: crate::env::EnvProvider,
+    ) -> Result<TensorOps, ModelError> {
+        if depth == 0 {
+            return Err(ModelError::Msg(
+                "Qwen4 mtp_propose_ext_tables: depth 必须 > 0".into(),
+            ));
+        }
+        let m1 = tokens.shape()[0];
+        if m1 == 0 || hiddens.shape() != [m1, self.hc * self.hidden] {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_propose_ext_tables: tokens {:?} / hiddens {:?} 形状不符（期望 [m1] / [m1, {}]）",
+                tokens.shape(),
+                hiddens.shape(),
+                self.hc * self.hidden
+            )));
+        }
+        if chain.len() != depth - 1 {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 mtp_propose_ext_tables: chain {} ≠ depth-1 = {}",
+                chain.len(),
+                depth - 1
+            )));
+        }
+        let emb = self.embed.embed(tokens, m1);
+        let out = self.mtp_draft_step_tables(hiddens, &emb, ext, kv, cache, rope, env)?;
+        // extend 末行 = 链种子（`res_hc` 展平给下一步；head_mix 给 lm_head）
+        let mut h = out.h.slice_view(
+            (m1 - 1) * self.hc * self.hidden,
+            vec![1, self.hc * self.hidden],
+        );
+        let mut logits = self.embed.lm_head_matmul_cap(
+            &out.y
+                .slice_view((m1 - 1) * self.hidden, vec![1, self.hidden]),
+            &env.gguf,
+            self.mtp_head_rows,
+        );
+        let mut tok = crate::ops::argmax_f32idx(&logits, self.mtp_logits_rows(), 0);
+        let mut drafts = vec![tok.clone()];
+        for step in chain {
+            let e = self.embed.embed(&tok, 1);
+            let o = self.mtp_draft_step_tables(&h, &e, step, kv, cache, rope, env)?;
+            logits = self
+                .embed
+                .lm_head_matmul_cap(&o.y, &env.gguf, self.mtp_head_rows);
+            tok = crate::ops::argmax_f32idx(&logits, self.mtp_logits_rows(), 0);
+            drafts.push(tok.clone());
+            h = o.h;
+        }
+        let refs: Vec<&TensorOps> = drafts.iter().collect();
+        Ok(crate::layers::concat_rows(&refs, 1, 1))
+    }
+
+    /// **MTP 的 paged 层视图**（runtime 的 layer 0）。`Qwen4Model::forward_mtp`
+    /// 内部自动注入（`ForwardCtx::with_paged`），外部只在诊断/探针时需要。
+    pub fn mtp_paged_layer(&self) -> Option<&paged::PagedExpertLayer> {
+        self.mtp_paged.as_ref().and_then(|rt| rt.layers.first())
+    }
+
+    /// **MTP 的 paged 专家档**（K=E 全驻留；`None` = 无 MTP 档）。
+    pub fn mtp_paged_spec(&self) -> Option<paged::PagedSpec> {
+        self.mtp.as_ref().and_then(|m| m.paged_spec())
+    }
+
+    /// **MTP 专家 runtime attach**（装载期，主 attach 之后）。
+    pub fn attach_mtp_paged(&mut self, runtime: paged::PagedRuntime) -> Result<(), ModelError> {
+        if self.mtp_paged.is_some() {
+            return Err(ModelError::Msg(
+                "Qwen4Model: MTP Paged Experts 已 attach（重复）".into(),
+            ));
+        }
+        let want = self.mtp_paged_spec().ok_or_else(|| {
+            ModelError::Msg("Qwen4Model: 本档无 MTP paged 专家（拒绝 attach）".into())
+        })?;
+        if want != runtime.spec {
+            return Err(ModelError::Msg(format!(
+                "Qwen4Model: attach 的 MTP PagedSpec {:?} ≠ 构造期 {want:?}",
+                runtime.spec
+            )));
+        }
+        self.mtp_paged = Some(runtime);
+        Ok(())
     }
 
     pub fn hidden(&self) -> usize {
@@ -791,9 +1354,7 @@ impl Qwen4Model {
             if let Some(path) = pr.spec.heat_dump.as_ref() {
                 if ctx.tokens >= 2 {
                     if let Some(hist) = pr.read_hist() {
-                        if let Err(e) =
-                            crate::layers::moe::paged::write_heat_profile(path, &hist)
-                        {
+                        if let Err(e) = crate::layers::moe::paged::write_heat_profile(path, &hist) {
                             owl_shared::log_info!(
                                 "paged",
                                 "heat_dump {} 写入失败: {e}",
@@ -841,13 +1402,24 @@ impl Qwen4Model {
         (streams, taps)
     }
 
+    /// **MTP 的 `h` 输入**：末层 4 条 HC stream 拼成 `[T, hc*hidden]`
+    /// （`final_hc` mixer **之前**，llama.cpp `graph_mtp` 同语义）。
+    pub fn hc_residual(&self, streams: &[TensorOps], tokens: usize) -> TensorOps {
+        crate::layers::concat_cols(&streams.iter().collect::<Vec<_>>(), tokens, self.hidden)
+    }
+
     /// 最终 HC 混合（其 `hc_norm` 就是检查点的最终 norm，pre-lm_head）。
     pub fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         let streams = self.forward_streams(ids, ctx);
         self.final_hidden_from_streams(&streams, ctx.tokens, ctx)
     }
 
-    fn final_hidden_from_streams(&self, streams: &[TensorOps], tokens: usize, ctx: &ForwardCtx) -> TensorOps {
+    fn final_hidden_from_streams(
+        &self,
+        streams: &[TensorOps],
+        tokens: usize,
+        ctx: &ForwardCtx,
+    ) -> TensorOps {
         let mixed = self.final_hc.mix(streams, ctx);
         if mixed.injection.is_some() {
             return TensorOps::poisoned(
@@ -870,9 +1442,7 @@ impl Qwen4Model {
         if tap_ids.is_empty() {
             return (self.last_hidden(ids, ctx), Vec::new());
         }
-        let invalid = tap_ids
-            .iter()
-            .any(|id| *id >= self.layers.len())
+        let invalid = tap_ids.iter().any(|id| *id >= self.layers.len())
             || tap_ids.windows(2).any(|w| w[0] >= w[1]);
         if invalid {
             return (
@@ -936,7 +1506,6 @@ impl CausalModel for Qwen4Model {
             .is_some_and(|n| n.fold_replay3())
     }
 
-
     fn embed(&self) -> &Embedding {
         &self.embed
     }
@@ -979,6 +1548,22 @@ impl CausalModel for Qwen4Model {
         self.tapped_hidden_impl(ids, ctx, tap_ids)
     }
 
+    fn last_hidden_and_h(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> Option<(TensorOps, TensorOps)> {
+        self.hidden_and_h(ids, ctx)
+    }
+
+    fn mtp_hc(&self) -> usize {
+        if self.mtp.is_some() {
+            self.hc
+        } else {
+            1
+        }
+    }
+
     fn fold_tree(
         &self,
         rec: &[TensorOps],
@@ -1005,15 +1590,54 @@ impl CausalModel for Qwen4Model {
             )));
         }
         let m1 = m + 1;
+        // **4 层一组**（2026-12-13）：同 `spec::fold_tree` 的判据；非快路/replay3
+        // 逐层回退（行为逐字不变）。
+        let mut dims: Option<(usize, usize, usize, usize)> = None;
+        let mut groupable = !scalar;
+        let mut gchk = 0usize;
+        for layer in &self.layers {
+            let Some(net) = layer.gdn_mixer() else {
+                continue;
+            };
+            if !net.fold_replay3() {
+                groupable = false;
+            }
+            let qn = rec[gchk * per + 3].shape();
+            let vc = rec[gchk * per + 5].shape();
+            if qn.len() != 3 || vc.len() != 3 || qn[2] != 128 || (vc[1] * vc[2]) % 32 != 0 {
+                groupable = false;
+            } else {
+                let d = (vc[1], qn[1], qn[2], vc[2]);
+                match dims {
+                    None => dims = Some(d),
+                    Some(x) if x != d => groupable = false,
+                    _ => {}
+                }
+            }
+            gchk += 1;
+        }
+
+        type Entry = (
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+        );
+        let mut grouped: Vec<Entry> = Vec::new();
         let mut roots = Vec::with_capacity(4 * n_gdn);
         let mut gi = 0usize;
         for layer in &self.layers {
             let Some(net) = layer.gdn_mixer() else {
                 continue;
             };
-            roots.extend(crate::layers::gdn::fold_layer(
+            let rec8 = &rec[gi * per..(gi + 1) * per];
+            let r = crate::layers::gdn::fold_layer(
                 net,
-                &rec[gi * per..(gi + 1) * per],
+                rec8,
                 &gdns_in[gi],
                 &gdns_out[gi],
                 slots,
@@ -1021,8 +1645,58 @@ impl CausalModel for Qwen4Model {
                 cu,
                 m1,
                 scalar,
-            ));
+            );
+            if groupable {
+                for root in r.iter().take(r.len().saturating_sub(1)) {
+                    roots.push(root.clone());
+                }
+                let vc_shape = rec8[5].shape();
+                let out = TensorOps::uninit(Dtype::F16, vec![m1, vc_shape[1], vc_shape[2]]);
+                grouped.push((
+                    rec8[3].clone(),
+                    rec8[4].clone(),
+                    rec8[5].clone(),
+                    rec8[6].clone(),
+                    rec8[7].clone(),
+                    gdns_in[gi].rec.clone(),
+                    gdns_out[gi].rec.clone(),
+                    out,
+                ));
+            } else {
+                roots.extend(r);
+            }
             gi += 1;
+        }
+        if groupable {
+            let (nv, nk, kd, hv) =
+                dims.ok_or_else(|| ModelError::Msg("Qwen4 fold_tree: 分组档缺 GDN 几何".into()))?;
+            for chunk in grouped.chunks(4) {
+                let mut four = chunk.to_vec();
+                while four.len() < 4 {
+                    four.push(four.last().expect("chunk 非空").clone());
+                }
+                let g = [0usize, 1, 2, 3].map(|i| crate::layers::gdn::GdnRec4 {
+                    q: &four[i].0,
+                    k: &four[i].1,
+                    v: &four[i].2,
+                    g: &four[i].3,
+                    beta: &four[i].4,
+                    state: &four[i].5,
+                    state_out: Some(&four[i].6),
+                    out: &four[i].7,
+                });
+                roots.push(crate::layers::gdn::recurrence_varlen4(
+                    g,
+                    slots,
+                    cu,
+                    nv,
+                    nk,
+                    kd,
+                    hv,
+                    1.0 / (kd as f32).sqrt(),
+                    chunk.len(),
+                ));
+            }
         }
         if gi != n_gdn {
             return Err(ModelError::Msg(format!(
@@ -1046,6 +1720,9 @@ impl Loadable for Qwen4Model {
         // `layers.{id-1}.ple.{key_proj,value_proj,norm_*,conv1d}`）。
         if let (Some(ple), Some(i)) = (self.ple.as_ref(), self.ple_layer) {
             ops = ops.chain(ple.layout(ctx).map_keys(|k| self.keys.layer_key(i, k)));
+        }
+        if let Some(mtp) = self.mtp.as_ref() {
+            ops = ops.chain(mtp.layout(ctx));
         }
         ops.chain(
             self.final_hc
