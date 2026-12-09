@@ -115,6 +115,9 @@ extern "C" __global__ void owl_v_append_int8_paged(
     int Hkv,
     int D,
     int page,
+    // token 跨距（2026-12-14 刀 narrow⑥）：v 可直读合并 qkv 输出 —— 每 token 的行距
+    // = 合并全宽，列偏移由 `slice_view` 烘进指针。紧排档传 `Hkv*D`，与旧码同一寻址。
+    int v_stride,
     __half* __restrict__ vscale,        // [nb, page, Hkv]
     int8_t* __restrict__ v8,            // [nb, page, Hkv, D]
     const __half* __restrict__ dep,     // 树序依赖边(不解引用)
@@ -131,7 +134,7 @@ extern "C" __global__ void owl_v_append_int8_paged(
   if (slot < 0) {
     return;
   }
-  const long long row = ((long long)t * Hkv + h) * D;
+  const long long row = (long long)t * v_stride + (long long)h * D;
   float x[8];
   float amax = 0.0f;
 #pragma unroll

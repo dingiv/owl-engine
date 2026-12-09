@@ -334,23 +334,37 @@ impl Qwen4Qsa {
     /// 段界与源侧行堆叠序一致：`[q(hq·hd·2，逐头 q|gate 交错) ⊕ k ⊕ v]`。
     ///
     /// 拆键臂：q/k/v 三发（TP 档与非 W4A16Awq 档的唯一路径）。
-    fn project_qkv(&self, xs: &TensorOps, ctx: &ForwardCtx) -> (TensorOps, TensorOps, TensorOps) {
+    /// 投影输出的 (q 段, k 来源, v 段)。
+    ///
+    /// **k 不再物化**（2026-12-14 刀 narrow③）：合并 qkv 档直接给出 `raw` 与
+    /// 两级几何，由 [`Self::k_normed`] 用 `owl_rmsnorm_strided_f16`（`grp = hkv`）
+    /// 按 `t·n + h·hd + qw` 直读 ⇒ 每层省一发 `owl_narrow_strided_f16`。
+    /// 拆三发档 `k_proj` 的输出本来就是紧排 `[tokens, kv·hd]`（等价于
+    /// `grp=hkv, tok_stride=kv·hd, off=0`），同一条路，不物化。
+    fn project_qkv(
+        &self,
+        xs: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> (QSource, KSource, VSource) {
+        let kw = self.hkv * self.hd;
         if !self.qkv_live.load(std::sync::atomic::Ordering::Relaxed) {
-            // **GGUF 异构组批**（2026-12-13 W26）：q|k|v 读同一个 `xs`、同 (型,k)、
-            // n 各不同（8192/512/512）⇒ **一发**（n 与输出段偏移逐 z 给）。
-            // 不适用（非 GGUF / m>8 / 型不一致）就逐条原路。
-            return match crate::layers::linear::gguf_group_gemm_hetero(
-                &[&self.q_proj, &self.k_proj, &self.v_proj],
-                xs,
-                &ctx.env.gguf,
-            ) {
-                Some(g) => (g[0].clone(), g[1].clone(), g[2].clone()),
-                None => (
-                    self.q_proj.forward(xs, ctx),
-                    self.k_proj.forward(xs, ctx),
-                    self.v_proj.forward(xs, ctx),
-                ),
-            }
+            return (
+                QSource {
+                    src: self.q_proj.forward(xs, ctx),
+                    tok_stride: self.hq * self.hd * 2,
+                    width: self.hq * self.hd * 2,
+                },
+                KSource {
+                    src: self.k_proj.forward(xs, ctx),
+                    tok_stride: kw,
+                    off: 0,
+                },
+                VSource {
+                    src: self.v_proj.forward(xs, ctx),
+                    tok_stride: kw,
+                    off: 0,
+                },
+            );
         }
         let tokens = ctx.tokens;
         let merged = self
@@ -359,14 +373,35 @@ impl Qwen4Qsa {
             .expect("qkv_live=true 但合并 Linear 不在（构造/装载面失守）");
         let n = merged.out_dim();
         let qw = self.hq * self.hd * 2;
-        let kw = self.hkv * self.hd;
         debug_assert_eq!(n, qw + 2 * kw);
         let raw = merged.forward(xs, ctx);
         (
-            narrow_strided(&raw, tokens, n, 0, qw, vec![tokens, qw]),
-            narrow_strided(&raw, tokens, n, qw, kw, vec![tokens, kw]),
-            narrow_strided(&raw, tokens, n, qw + kw, kw, vec![tokens, kw]),
+            QSource {
+                src: raw.clone(),
+                tok_stride: n,
+                width: n,
+            },
+            KSource {
+                src: raw.clone(),
+                tok_stride: n,
+                off: qw,
+            },
+            // **v 不物化**（2026-12-14 刀 narrow⑥）：写核按「token 跨距 + 列偏移」直读，
+            // 偏移由 `slice_view` 烘进指针（`Arg::BlockSlice`），跨距由新形参给。
+            VSource {
+                src: raw,
+                tok_stride: n,
+                off: qw + kw,
+            },
         )
+    }
+
+    /// k 归一（直读两级几何；`[tokens·hkv, hd]` → `[tokens, hkv·hd]`）。
+    fn k_normed(&self, k: &KSource, ctx: &ForwardCtx, tokens: usize) -> TensorOps {
+        let rows = tokens * self.hkv;
+        self.k_norm
+            .forward_tiled(&k.src, rows, self.hkv, k.tok_stride, self.hd, k.off)
+            .reshape(vec![tokens, self.hkv * self.hd])
     }
 
     /// 主投影 + sparse attention（selection 已就绪）。
@@ -388,32 +423,46 @@ impl Qwen4Qsa {
             );
         }
 
-        let (q_raw, k, v) = self.project_qkv(xs, ctx);
+        let (q_src, k_src, v) = self.project_qkv(xs, ctx);
         let q = narrow_strided(
-            &q_raw,
+            &q_src.src,
             tokens * self.hq,
-            self.hd * 2,
+            q_src.tok_stride,
             0,
             self.hd,
             vec![tokens, self.hq * self.hd],
         );
         let gate = narrow_strided(
-            &q_raw,
+            &q_src.src,
             tokens * self.hq,
-            self.hd * 2,
+            q_src.tok_stride,
             self.hd,
             self.hd,
             vec![tokens, self.hq * self.hd],
         );
 
         let q = self.q_norm.forward(&q, ctx);
-        let k = self.k_norm.forward(&k, ctx);
+        let k = self.k_normed(&k_src, ctx, tokens);
         let q = rope.forward_q(ctx, &q, pos, tokens, self.hq);
         let k = rope.forward_k(ctx, &k, pos, tokens, self.hkv);
 
         let q3 = q.reshape(vec![tokens, self.hq, self.hd]);
         let k3 = k.reshape(vec![tokens, self.hkv, self.hd]);
-        let v3 = v.reshape(vec![tokens, self.hkv, self.hd]);
+        // 非 paged 档的 V 走稠密注意力（按紧排 `[tokens, hkv, hd]` 读，不吃跨距）
+        // ⇒ 这里必须物化成紧排视图：`off` 为 0 时就是纯 reshape。
+        let v3 = if v.off == 0 && v.tok_stride == self.hkv * self.hd {
+            v.src.reshape(vec![tokens, self.hkv, self.hd])
+        } else {
+            narrow_strided(
+                &v.src,
+                tokens,
+                v.tok_stride,
+                v.off,
+                self.hkv * self.hd,
+                vec![tokens, self.hkv * self.hd],
+            )
+            .reshape(vec![tokens, self.hkv, self.hd])
+        };
         let g3 = gate.reshape(vec![tokens, self.hq, self.hd]);
         let y3 = qsa_gpu::sparse_attention(&q3, &k3, &v3, &g3, selection, valid);
         let y = y3.reshape(vec![tokens, self.hq * self.hd]);
@@ -647,18 +696,106 @@ impl Qwen4Qsa {
             ));
         }
 
-        // ---- 主投影（q_raw = per-head [value|gate] 交错）----
-        let (q_raw, k, v) = self.project_qkv(xs, ctx);
-        let q = narrow_strided(&q_raw, tokens * hq, hd * 2, 0, hd, vec![tokens, hq * hd]);
-        let gate = narrow_strided(&q_raw, tokens * hq, hd * 2, hd, hd, vec![tokens, hq * hd]);
-        let q = self.q_norm.forward(&q, ctx);
-        let k = self.k_norm.forward(&k, ctx);
+        // ---- 主投影（合并档 = 一份 `[tokens, 9216]`，q/k/v 全部直读）----
+        let (q_src, k_src, v) = self.project_qkv(xs, ctx);
+        // **k 直读合并投影输出**（2026-12-14 刀 narrow③）：两级寻址
+        // `t·n + h·hd + qw` 交给 strided norm ⇒ 每层省一发 narrow。
+        // A/B 开关（默认真）：`false` = 旧路（先 narrow 成紧排再 norm）。
+        const K_TILED: bool = true;
+        let k = if K_TILED {
+            self.k_normed(&k_src, ctx, tokens)
+        } else {
+            let kw = hkv * hd;
+            let k_tight = narrow_strided(&k_src.src, tokens, k_src.tok_stride, k_src.off, kw, vec![tokens, kw]);
+            self.k_norm.forward(&k_tight, ctx)
+        };
+        // **q 直读打包 q_raw 的前半段**（2026-12-14 刀 narrow②）：`q_raw` 的行 = `[q | gate]`，
+        // q 只需 `[0, hd)`。旧路 = 一发 `narrow_strided` 物化拷贝后再 norm；
+        // 新路 = `owl_rmsnorm_strided_f16` 按 `(src_stride=2·hd, src_off=0)` 直读
+        // —— 同一归约路/同一 blockDim ⇒ 与旧路**逐位一致**
+        // （门：`crates/kernels/tests/rmsnorm_strided_parity.rs`，VEC/标量两路全 0 差异）。
+        //
+        // **A/B 开关**（2026-12-14）：`false` = 走旧 narrow + 紧排 norm。
+        // 实测定谳：开/关在**同一 build** 上给出完全相同的随机池 `tok/轮 2.625 / rounds 144 /
+        // widen 12`（4 次、两次 boot）⇒ 这一刀**不改**数值；而跨 build 的
+        // `tok/轮 2.746↔2.625`、`widen 2↔12` 与开关无关（草稿侧的时序敏感，
+        // 见总账 §4.2.8 的待查项），不能拿它当判据。
+        // 真判据：①`rmsnorm_strided_parity`（核级 VEC/标量全 0 差异）
+        //        ②rep-prompt 逐字节门 `851afb49d0d2209f`（含本核的 e2e 路径）。
+        // **q 直读**（2026-12-14 刀 narrow⑦）：行 = `(token, head)`、每行 2·hd 宽
+        // （前 hd 是 q）⇒ 两级寻址 `t·tok_stride + h·2·hd` 交给 tiled norm，
+        // **打包 q_raw 也不再物化**（gate 由 merge 核三级寻址直读）。
+        const Q_STRIDED: bool = true;
+        let q = if Q_STRIDED {
+            self.q_norm
+                .forward_tiled(&q_src.src, tokens * hq, hq, q_src.tok_stride, hd * 2, 0)
+                .reshape(vec![tokens, hq * hd])
+        } else {
+            let q_tight = narrow_strided(
+                &q_src.src,
+                tokens * hq,
+                q_src.tok_stride,
+                0,
+                hd,
+                vec![tokens, hq * hd],
+            );
+            self.q_norm.forward(&q_tight, ctx)
+        };
+        // **gate 直读打包 q_raw**（2026-12-14 刀3）：q_raw 是 per-head [q|gate] 交错，
+        // chunk int8 档的 merge 核已带 (gstride, gof) ⇒ 不必窄切（省 1 发/层）。
+        //
+        // 判据**必须**用 `chunk_eligible`（与派发器同一函数）：
+        // ① 目标侧 int8 chunk 档 = 唯一支持打包 gate 的臂；
+        // ② **草稿侧 MTP 走 fp8 池** ⇒ 同一 `forward_paged` 也会被调到，
+        //    若这里无条件 Some，派发器会响亮毒化（`gate_packed 只接 chunk int8 档`）
+        //    ⇒ 该轮图捕获失效、退回慢路径（历史症状：round 10.46→11.9ms、
+        //    逐字节门 851afb49…→b1b8f699…）。
+        //
+        // 取址口径已由台子钉死（`crates/kernels/tests/qsa_chunk_attn_bench.rs::
+        // qsa_merge_gate_layout_parity`，2026-12-14）：紧排 (d,0) 与打包 (2d,d)
+        // 的 merge 输出**逐 bit 相同**，而错位摆法 100% 不同（门有灵敏度）。
+        // **注意 `Q_STRIDED=false` 时 gate 仍走打包路径**：两条路都只需 q_raw 的来源
+        // 几何（不再物化 q_raw ⇒ 旧 q 路自己 narrow 出紧排 q，与 gate 无关）。
+        let gate_packed: Option<(usize, usize, usize)> = qsa_gpu::chunk_eligible(
+            env.quant, tokens, hq, hkv, hd,
+        )
+        .then_some((q_src.tok_stride, 2 * hd, hd));
+        let gate = if gate_packed.is_some() {
+            q_src.src.clone()
+        } else {
+            narrow_strided(&q_src.src, tokens * hq, 2 * hd, hd, hd, vec![tokens, hq * hd])
+        };
         let q = rope.forward_q(ctx, &q, pos, tokens, hq);
         let k = rope.forward_k(ctx, &k, pos, tokens, hkv);
         let q3 = q.reshape(vec![tokens, hq, hd]);
         let k3 = k.reshape(vec![tokens, hkv, hd]);
-        let v3 = v.reshape(vec![tokens, hkv, hd]);
-        let g3 = gate.reshape(vec![tokens, hq, hd]);
+        // **v 直读**（2026-12-14 刀 narrow⑥）：列偏移烘进视图指针（零拷贝零节点），
+        // 行距由写核的新形参 `v_stride` 走。`V_DIRECT=false` = 旧路（物化紧排）。
+        const V_DIRECT: bool = true;
+        let (v3, v_stride) = if V_DIRECT {
+            (v.src.slice_view(v.off, vec![tokens, hkv, hd]), v.tok_stride)
+        } else {
+            // Narrow 核的 dst 声明必须是 rank 2（线格式事实），形状再 reshape。
+            let tight = narrow_strided(
+                &v.src,
+                tokens,
+                v.tok_stride,
+                v.off,
+                hkv * hd,
+                vec![tokens, hkv * hd],
+            )
+            .reshape(vec![tokens, hkv, hd]);
+            (tight, hkv * hd)
+        };
+        // 打包档：g3 保持 [tokens, hq, 2·hd]（核内按 gstride/gof 取 gate 列）；
+        // 紧排档：旧的 [tokens, hq, hd]。
+        // 直读档 gate 就是**整份投影输出**（宽度 = `q_src.width`），rank-3 声明按
+        // `[tokens, 1, width]`（spec 的 `gate` 是 3 阶；总元素数必须对上）。
+        let g3 = if gate_packed.is_some() {
+            gate.reshape(vec![tokens, 1, q_src.width])
+        } else {
+            gate.reshape(vec![tokens, hq, hd])
+        };
 
         // ---- ① K/V 落主池（写者按档位分家；输出 = 树序依赖边）----
         // f16 = 一个 K0 写核写 K+V；int8 = K-only 写（带 8 组 scale）+ V
@@ -675,7 +812,8 @@ impl Qwen4Qsa {
                 .arg(&kv.v_cache)
                 .arg(slots)
                 .arg_i32((hkv * hd) as i32)
-                .arg_i32((hkv * hd) as i32)
+                // value 的 token 跨距（合并档 = 合并全宽；拆档 = kv·hd）
+                .arg_i32(v_stride as i32)
                 .arg_i32(hkv as i32)
                 .arg_i32(hd as i32)
                 .arg_i32(page as i32)
@@ -708,6 +846,8 @@ impl Qwen4Qsa {
                     .arg_i32(hkv as i32)
                     .arg_i32(hd as i32)
                     .arg_i32(page as i32)
+                    // v 的 token 跨距（合并档 = 合并全宽；拆档 = kv·hd）
+                    .arg_i32(v_stride as i32)
                     .arg(&planes.v_scale)
                     .arg(&kv.v_cache)
                     .arg(&kw)
@@ -725,11 +865,22 @@ impl Qwen4Qsa {
         let k_rows = ix.kv_heads * ix.dim;
         let total = q_rows + k_rows;
         let qk = index_qk.forward(xs, ctx);
-        let q_idx = narrow_strided(&qk, tokens, total, 0, q_rows, vec![tokens, q_rows]);
+        // **indexer q 段直读**（2026-12-14 刀 narrow④）：`qk = [tokens, q_rows+k_rows]`，
+        // q 的每行 = `(t, head)`，基址 `t·total + h·dim`（两级）⇒ 交给 strided norm，
+        // 省一发 narrow。k 段仍物化（`prepare_compress`/`carry_update` 的契约是
+        // 紧排 `[tokens, k_rows]`）。
         let k_idx = narrow_strided(&qk, tokens, total, q_rows, k_rows, vec![tokens, k_rows]);
-        let q_flat = q_idx.reshape(vec![tokens * ix.heads, ix.dim]);
-        let q_normed = idx_q_norm.forward(&q_flat, ctx);
-        let q_normed = q_normed.reshape(vec![tokens, q_rows]);
+        // A/B 开关（默认真）：`false` = 旧路（先 narrow q 段再 norm）。
+        const IDX_Q_TILED: bool = true;
+        let q_normed = if IDX_Q_TILED {
+            idx_q_norm
+                .forward_tiled(&qk, tokens * ix.heads, ix.heads, total, ix.dim, 0)
+                .reshape(vec![tokens, q_rows])
+        } else {
+            let q_idx = narrow_strided(&qk, tokens, total, 0, q_rows, vec![tokens, q_rows]);
+            let q_flat = q_idx.reshape(vec![tokens * ix.heads, ix.dim]);
+            idx_q_norm.forward(&q_flat, ctx).reshape(vec![tokens, q_rows])
+        };
         let q_rot = rope.forward_q_dim(ctx, &q_normed, pos, tokens, ix.heads, ix.dim);
         let q3i = q_rot.reshape(vec![tokens, ix.heads, ix.dim]);
 
@@ -834,6 +985,7 @@ impl Qwen4Qsa {
             // 投机接受率 3.5→2.1）。2026-12-07 回退。
             ix.budget,
             page,
+            gate_packed,
         );
         if y3.is_poisoned() {
             return fail("Qwen4Qsa::forward_paged: sparse_attention_paged 声明毒化".into());
@@ -841,6 +993,43 @@ impl Qwen4Qsa {
         let y = y3.reshape(vec![tokens, hq * hd]);
         self.o_proj.forward(&y, ctx)
     }
+}
+
+/// **q 的直读来源**（2026-12-14 刀 narrow⑦）：行 = `(token, head)`，每行 `2·hd`
+/// 宽（前 `hd` 是 q、后 `hd` 是 gate），源行基址 = `t·tok_stride + h·2·hd`。
+///
+/// 合并 qkv 档：`tok_stride` = 合并全宽（q 段在列 `[0, qw)`）；
+/// 拆三发档：`tok_stride` = `2·qk 宽`（`q_proj` 输出本身就是紧排打包）。
+/// 两档都**不物化** q_raw：q 走 tiled norm、gate 走 merge 核的三级寻址。
+pub(crate) struct QSource {
+    pub src: TensorOps,
+    /// 每 token 的源行跨距（合并档 = 合并全宽 `n`；拆三发档 = `2·hq·hd`）
+    pub tok_stride: usize,
+    /// 源每 token 的元素数（= 节点声明宽度；gate 的 rank-3 声明要用它）
+    pub width: usize,
+}
+
+/// **k 的直读来源**（2026-12-14 刀 narrow③）：行 = `(token, head)`，
+/// 源行基址 = `t·tok_stride + h·hd + off`（`grp` 恒为 `hkv`）。
+///
+/// 合并 qkv 档：`src` = 合并输出 `[tokens, 9216]`、`tok_stride = 9216`、`off = qw`；
+/// 拆三发档：`src` = `k_proj` 输出 `[tokens, kv·hd]`、`tok_stride = kv·hd`、`off = 0`。
+/// 两档都**不物化** k（旧路 = 一发 `owl_narrow_strided_f16`/层）。
+pub(crate) struct KSource {
+    pub src: TensorOps,
+    pub tok_stride: usize,
+    pub off: usize,
+}
+
+/// **v 的直读来源**（2026-12-14 刀 narrow⑥）：写核按 `t·tok_stride + h·hd` 寻址，
+/// 列偏移 `off` 由 `slice_view` 烘进指针 ⇒ 每层省一发 narrow。
+///
+/// 合并 qkv 档：`tok_stride = 合并全宽`、`off = qw + kw`；
+/// 拆三发档：`tok_stride = kw`、`off = 0`（等价于紧排）。
+pub(crate) struct VSource {
+    pub src: TensorOps,
+    pub tok_stride: usize,
+    pub off: usize,
 }
 
 /// indexer 行宽（`budget + compress - 1`）；无 indexer = 0（只用于毒值形状）。

@@ -822,13 +822,6 @@ pub fn indexer_select_paged(
     w_cap: Option<usize>, // Some(可见 token 上界) ⇒ W 按实际可见缩（结构性提速）
 ) -> (TensorOps, TensorOps) {
     let w = w_for(budget, compress, w_cap);
-    // **本步实际 gmax**：w_cap 是 host 已知的可见 token 上界（prefill/eager），
-    // 直接换算出可见 group 上界；图档 w_cap=None ⇒ 仍用池上限（图内形状冻结）。
-    // 这避免 262K 池的短 prompt 被强制塞进长上下文 big 核（bitonic CAP=4096）。
-    let gmax_k = match w_cap {
-        Some(cap) if compress > 0 && cap > 0 => cap.div_ceil(compress).clamp(1, gmax),
-        _ => gmax,
-    };
     let kshape = k_cache.shape();
     let bshape = block_table.shape();
     let bad = |detail: String| {
@@ -877,21 +870,19 @@ pub fn indexer_select_paged(
         return bad("QSA select_paged: budget/compress/G_max 非法".into());
     }
     let selection = TensorOps::uninit(Dtype::U32, vec![t, w]);
-    // T≤8：group 维 split 档（2026-12-13 长档化，全局 scores + radix）。
-    // 再长/大 gb 才回退流式 big；短 ctx 小核留给 T>8 的 eager prefill。
-    // T≤8（decode/verify）统一走 group 维 split + 全局 scores + radix；
-    // 该档 G_max 可到 262K，不再需要按上下文分图桶。gb>1024 才回退 big。
-    let gb = budget / compress;
-    let split = t <= 8 && gb <= 1024;
+    // 8k–16k ctx（gmax 1024..4096）且 T≤8：W 维 split 档（2026-12-10）。
+    // 再长（>BIG_GMAX）走流式 big；短 ctx 走 O(G²) 小核。
+    let split = t <= 8 && (1024..=4096).contains(&gmax);
     let (kernel, scores, sel, ctr) = if split {
+        let gb = budget / compress;
         (
             SemanticKernel::QsaIndexerSelectPagedSplit,
-            Some(TensorOps::uninit(Dtype::F32, vec![t, gmax_k])),
+            Some(TensorOps::uninit(Dtype::F32, vec![t, gmax])),
             Some(TensorOps::uninit(Dtype::U32, vec![t, gb])),
             Some(TensorOps::zeros(Dtype::U32, vec![t])),
         )
     } else {
-        let kernel = if gmax_k > crate::layers::qwen4_qsa::paged::BIG_GMAX {
+        let kernel = if gmax > crate::layers::qwen4_qsa::paged::BIG_GMAX {
             SemanticKernel::QsaIndexerSelectPagedBig
         } else {
             SemanticKernel::QsaIndexerSelectPaged
@@ -906,7 +897,7 @@ pub fn indexer_select_paged(
         .arg(visible)
         .arg(logical_pos)
         .arg_i32(t as i32)
-        .arg_i32(gmax_k as i32)
+        .arg_i32(gmax as i32)
         .arg_i32(hq as i32)
         .arg_i32(d as i32)
         .arg_i32(budget as i32)
@@ -1176,6 +1167,11 @@ pub fn sparse_attention_paged_int8_chunk(
     v: &TensorOps,
     vscale: &TensorOps,
     gate: &TensorOps,
+    // gate 的 (token 跨距, 行跨距, 列偏移)：
+    //   紧排 = (0, d, 0)；打包 q_raw = (0, 2·d, d)；合并投影直读 = (n, 2·d, d)
+    gtok_stride: usize,
+    gstride: usize,
+    gof: usize,
     selection: &TensorOps,
     valid: &TensorOps,
     block_table: &TensorOps,
@@ -1193,13 +1189,17 @@ pub fn sparse_attention_paged_int8_chunk(
     // （`qsa_chunk_attn_bench` 以 T=8 对 warp 核逐 bit 对拍通过），旧门钉 T==1
     // 与派发器的 `t <= 8` 互相矛盾 ⇒ T=5 的 verify 档整轮毒化（装配期报
     // "sparse_attention_paged 声明毒化"）。多行上限与派发器一致。
-    if t == 0 || t > 8 || hq % hkv != 0 || d != 256 || w == 0 || hq / hkv > 8 {
+    if t == 0 || t > QSA_CHUNK_MAX_T || hq % hkv != 0 || d != 256 || w == 0 || hq / hkv > 8 {
         return bad(format!(
-            "QSA chunk 核几何非法：T={t}（接 1..=8）Hq={hq} Hkv={hkv} D={d} W={w}"
+            "QSA chunk 核几何非法：T={t}（接 1..={QSA_CHUNK_MAX_T}）Hq={hq} Hkv={hkv} D={d} W={w}"
         ));
     }
     let g = hq / hkv;
     let n_chunks = w.div_ceil(64);
+    // **取址标量必须从形参走**（2026-12-14 刀3 定谳）：这两个形参早先是死的——
+    // merge 调用处写死了 `(d, 0)`。站点改成打包直读后，merge 仍按紧排读，
+    // 读到的"gate"其实是 q 半段（数值仍有界，不报错、只错几个 token 的 argmax）。
+    debug_assert!(gstride >= d && gof + d <= gstride);
     let part = TensorOps::call(SemanticKernel::QsaAttnChunkInt8)
         .arg(q)
         .arg(k)
@@ -1227,8 +1227,40 @@ pub fn sparse_attention_paged_int8_chunk(
         .arg_i32(hkv as i32)
         .arg_i32(d as i32)
         .arg_i32(n_chunks as i32)
+        // gate 取址 = (token 跨距, 行跨距, 列偏移)。
+        .arg_i32(gstride as i32)
+        .arg_i32(gof as i32)
+        .arg_i32(gtok_stride as i32)
         .with_shape(Dtype::F16, vec![t, hq, d])
 }
+
+
+/// **chunk int8 注意力是否可用的唯一判据**（2026-12-14）。
+///
+/// 调用点（`qwen4_qsa.rs`）用它决定「gate 要不要打包直读」，派发器用它决定
+/// 「走不走 chunk 核」——**两处必须同一函数**，否则会出现「按打包喂、按 warp 读」
+/// 的地址错位（这类错位在 torch 金标里表现为整段乱码，很难定位）。
+pub(crate) fn chunk_eligible(quant: KvQuant, t: usize, hq: usize, hkv: usize, d: usize) -> bool {
+    matches!(quant, KvQuant::Int8)
+        && t > 0
+        && t <= QSA_CHUNK_MAX_T
+        && d == 256
+        && hkv > 0
+        && hq % hkv == 0
+        && hq / hkv <= 8
+}
+
+/// **QSA int8 chunk 注意力的行数上限**（2026-12-13 长窗口）。
+///
+/// 核体（`owl_qsa_attn_chunk_int8`）**本来就对 T 通用**：`blockIdx.z = t`、
+/// `int T` 形参、merge 侧 `blockIdx.x = t`，smem 与 T 无关
+/// （`driver::qsa_attn_chunk_int8` 的 `smem = 4*(g*d+g*64)+8*64`）⇒ 原先的
+/// `t <= 8` 是**验证策略界**（`qsa_chunk_attn_bench` 只对拍到 T=8），不是容量界。
+/// 长窗口（T=9..）原先掉进 `QsaPrefillAttnInt8MmaS8`（prefill 张量核）⇒ 实测
+/// verify 11.4 → 23.3 ms/轮（+12ms，30 层 ≈ 400µs/层）。抬到结构上限后
+/// T=9..16 走同一套 chunk 核；正确性由端到端逐字节门把守
+/// （t=9 时与 T=3 的贪心输出必须逐字节同）。
+const QSA_CHUNK_MAX_T: usize = owl_shared::config::SPEC_VERIFY_ROWS_MAX - 1;
 
 /// **FP8 KV：按 cell 分块的 decode 注意力（T ≤ 8）**（2026-12-08）。
 ///
@@ -1309,6 +1341,10 @@ pub fn sparse_attention_paged_fp8_chunk(
         .arg_i32(hkv as i32)
         .arg_i32(d as i32)
         .arg_i32(n_chunks as i32)
+        // fp8 chunk 档也走同一个 merge 核：gate 紧排（打包/直读档只在 int8 chunk 上接）
+        .arg_i32(d as i32)
+        .arg_i32(0)
+        .arg_i32(0) // gtok_stride = 0（单级寻址）
         .with_shape(Dtype::F16, vec![t, hq, d])
 }
 
@@ -1485,78 +1521,6 @@ pub fn sparse_attention_paged_fp8(
         .with_shape(Dtype::F16, vec![t, hq, d])
 }
 
-/// **fp8 KV 的 prefill 张量核档**（2026-12-13 W4）。
-///
-/// 与 [`sparse_attention_paged_fp8`]（warp 档）**同语义**，只把 score/PV 换
-/// `mma.m16n8k16`；形状门与 int8 的 mma 档同款：`Hq==16 && Hkv==2 && D==256 && T>8`
-/// （decode 仍走 chunk 核，narrow 形状回 warp 档）。
-#[allow(clippy::too_many_arguments)]
-pub fn sparse_attention_paged_fp8_mma(
-    q: &TensorOps,
-    k: &TensorOps,
-    v: &TensorOps,
-    gate: &TensorOps,
-    selection: &TensorOps,
-    valid: &TensorOps,
-    block_table: &TensorOps,
-    token_to_req: &TensorOps,
-    dep: &TensorOps,
-    t: usize,
-    hq: usize,
-    hkv: usize,
-    d: usize,
-    w: usize,
-    page: usize,
-) -> TensorOps {
-    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, hq, d], detail);
-    let bs = block_table.shape();
-    if q.shape() != [t, hq, d]
-        || gate.shape() != [t, hq, d]
-        || selection.shape() != [t, w]
-        || valid.shape() != [t]
-        || token_to_req.shape() != [t]
-        || bs.len() != 2
-    {
-        return bad(format!(
-            "QSA fp8 mma: 形状不符 q {:?} gate {:?} sel {:?} valid {:?} bt {:?} t2r {:?}",
-            q.shape(),
-            gate.shape(),
-            selection.shape(),
-            valid.shape(),
-            bs,
-            token_to_req.shape()
-        ));
-    }
-    let page_bytes = hkv * d * page;
-    for (name, x) in [("k", k), ("v", v)] {
-        if x.dtype != Dtype::U32 || x.shape().len() != 1 {
-            return bad(format!("QSA fp8 mma: {name} 必须是扁平 U32 字节叶"));
-        }
-        let bytes = numel(x) * 4;
-        if bytes == 0 || bytes % page_bytes != 0 {
-            return bad(format!("QSA fp8 mma: {name} 字节数不是页几何的整数倍"));
-        }
-    }
-    TensorOps::call(SemanticKernel::QsaPrefillAttnFp8Mma)
-        .arg(q)
-        .arg(k)
-        .arg(v)
-        .arg(gate)
-        .arg(selection)
-        .arg(valid)
-        .arg(block_table)
-        .arg(token_to_req)
-        .arg(dep)
-        .arg_i32(t as i32)
-        .arg_i32(hq as i32)
-        .arg_i32(hkv as i32)
-        .arg_i32(d as i32)
-        .arg_i32(w as i32)
-        .arg_i32(page as i32)
-        .arg_i32(bs[1] as i32)
-        .with_shape(Dtype::F16, vec![t, hq, d])
-}
-
 /// **档位派发单点**：按池实况（`env.kv.quant` + scale 面在场性）选 QSA 臂。
 ///
 /// 为什么不在调用方 `match`：QSA 的臂选择与池叶形态（f16 classic 视图 /
@@ -1582,7 +1546,18 @@ pub fn sparse_attention_paged_auto(
     w: usize,
     budget: usize,
     page: usize,
+    // **gate 打包/直读**（2026-12-14）：Some((token 跨距, 行跨距, 列偏移)) ⇒ gate
+    // 直读打包 `q_raw`（token 跨距 0）或合并 qkv 输出（token 跨距 = 合并全宽），
+    // 省掉调用方一发 `narrow_strided`。只有 chunk int8 档支持（别的臂按紧排读）。
+    gate_packed: Option<(usize, usize, usize)>,
 ) -> TensorOps {
+    if gate_packed.is_some() && !chunk_eligible(quant, t, hq, hkv, d) {
+        return TensorOps::poisoned(
+            Dtype::F16,
+            vec![t, hq, d],
+            String::from("gate_packed 只接 chunk int8 档（判据 chunk_eligible）"),
+        );
+    }
     match quant {
         KvQuant::None => {
             if k.dtype != Dtype::F16 || v.dtype != Dtype::F16 {
@@ -1625,7 +1600,7 @@ pub fn sparse_attention_paged_auto(
             // ⇒ 条件钉 G==4，Qwen4 走原 warp 核；split-K 的真正价值在长 selection。
             // **T=1 decode 走按 cell 分块的核**（2026-12-08）：一次 K/V 供 G 头，
             // vis 128→2048 恒定 68 µs（warp 核 95→191）。多行/prefill 仍走 warp 核。
-            Some(planes) if t <= 8 && hq % hkv == 0 && hq / hkv <= 8 && d == 256 => {
+            Some(planes) if t <= QSA_CHUNK_MAX_T && hq % hkv == 0 && hq / hkv <= 8 && d == 256 => {
                 return sparse_attention_paged_int8_chunk(
                     q,
                     k,
@@ -1633,6 +1608,11 @@ pub fn sparse_attention_paged_auto(
                     v,
                     &planes.v_scale,
                     gate,
+                    // 紧排 = (0, d, 0)；打包/直读档由调用点经 `gate_packed` 传
+                    // (tok_stride, 2·d, d) ⇒ 省一发 narrow（q_raw 也不必物化）。
+                    gate_packed.map(|(t, _, _)| t).unwrap_or(0),
+                    gate_packed.map(|(_, a, _)| a).unwrap_or(d),
+                    gate_packed.map(|(_, _, b)| b).unwrap_or(0),
                     selection,
                     valid,
                     block_table,
@@ -1704,7 +1684,7 @@ pub fn sparse_attention_paged_auto(
                 // 默认走 **s8 档**（K 不反量化 ⇒ staging 省 4×，台子 1.70× vs 标量；
                 // Q 量化 int8 的数值改动由 probe + 金标把守）。f16-mma 档
                 // （`QsaPrefillAttnInt8Mma`）留在注册表里作 A/B 备选。
-                TensorOps::call(SemanticKernel::QsaPrefillAttnStrataI8V3)
+                TensorOps::call(SemanticKernel::QsaPrefillAttnInt8MmaS8)
                     .arg(q)
                     .arg(k)
                     .arg(&planes.k_scale)
@@ -1771,28 +1751,6 @@ pub fn sparse_attention_paged_auto(
                     w,
                     page,
                     block_table.shape().get(1).copied().unwrap_or(0),
-                );
-            }
-            // **prefill 走张量核档**（2026-12-13 W4）：warp 档在 2048-token
-            // chunk 上占设备账 24.2%，同机 int8 档换 mma 曾拿 1.38×。
-            // 形状门与 int8 mma 档一致；不满足则回 warp 档（不静默改语义）。
-            if t > 8 && d == 256 && hq == 16 && hkv == 2 {
-                return sparse_attention_paged_fp8_mma(
-                    q,
-                    k,
-                    v,
-                    gate,
-                    selection,
-                    valid,
-                    block_table,
-                    token_to_req,
-                    dep,
-                    t,
-                    hq,
-                    hkv,
-                    d,
-                    w,
-                    page,
                 );
             }
             sparse_attention_paged_fp8(

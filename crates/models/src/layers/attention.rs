@@ -1442,6 +1442,8 @@ impl Attention {
             .arg_i32(self.hkv as i32)
             .arg_i32(self.hd as i32)
             .arg_i32(pol.page as i32)
+            // v 的行距（紧排 = Hkv·D）
+            .arg_i32((self.hkv * self.hd) as i32)
             .arg(&planes.v_scale)
             .arg(&kv.v_cache)
             .arg(&wr)
@@ -1638,6 +1640,8 @@ impl Attention {
             .arg_i32(self.hkv as i32)
             .arg_i32(self.hd as i32)
             .arg_i32(pol.page as i32)
+            // v 的行距（紧排 = Hkv·D）
+            .arg_i32((self.hkv * self.hd) as i32)
             .arg(&planes.v_scale)
             .arg(&kv.v_cache)
             .arg(&wr)
@@ -1818,6 +1822,8 @@ impl Attention {
             .arg_i32(self.hkv as i32)
             .arg_i32(self.hd as i32)
             .arg_i32(pol.page as i32)
+            // v 的行距（紧排 = Hkv·D）
+            .arg_i32((self.hkv * self.hd) as i32)
             .arg(&planes.v_scale)
             .arg(&kv.v_cache)
             .with_shape(Dtype::F16, vec![1]);

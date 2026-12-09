@@ -1660,21 +1660,38 @@ __device__ __forceinline__ void qsa_attn_chunk_body(
     const int n_here = min(QSA_CELL_CHUNK, nv - c0);
     const float scale = rsqrtf((float)D);
 
-    // 2-cell 预取：先发两个 K 的 16B 载入，再做两组 dot/reduce。
-    for (int base = warp; base < QSA_CELL_CHUNK; base += 2 * nwarp) {
+    // **4-cell 预取**（2026-12-13 长窗口）：K 的取数是**跨页 gather**（每个 cell
+    // 一条 block_table 项 → 随机物理位），单次延迟 ~600cyc；旧版 2 深 = 64 个 cell
+    // 要 4 轮「载入→算分」的依赖链，纯延迟界。4 深让 4 个 gather 同时在飞，
+    // 轮数 4→2。判据见 `docs/cuda/`：这类核在 smem/带宽都富余时只吃 ILP。
+    for (int base = warp; base < QSA_CELL_CHUNK; base += 4 * nwarp) {
         const int cA = base;
         const int cB = base + nwarp;
+        const int cC = base + 2 * nwarp;
+        const int cD = base + 3 * nwarp;
         const bool vA = cA < n_here;
         const bool vB = cB < QSA_CELL_CHUNK && cB < n_here;
+        const bool vC = cC < QSA_CELL_CHUNK && cC < n_here;
+        const bool vD = cD < QSA_CELL_CHUNK && cD < n_here;
         const long long rA = vA ? srow[cA] : -1;
         const long long rB = vB ? srow[cB] : -1;
-        float kA[8], kB[8];
+        const long long rC = vC ? srow[cC] : -1;
+        const long long rD = vD ? srow[cD] : -1;
+        float kA[8], kB[8], kC[8], kD[8];
+        // 四个 gather **先全部发出**，再进算分（顺序写在这里，别让编译器插进去）
         if (rA >= 0) qsa_load8_cell<KV_MODE>(k, kscale, rA, kvh, Hkv, D, lane * 8, kA);
         if (rB >= 0) qsa_load8_cell<KV_MODE>(k, kscale, rB, kvh, Hkv, D, lane * 8, kB);
+        if (rC >= 0) qsa_load8_cell<KV_MODE>(k, kscale, rC, kvh, Hkv, D, lane * 8, kC);
+        if (rD >= 0) qsa_load8_cell<KV_MODE>(k, kscale, rD, kvh, Hkv, D, lane * 8, kD);
         if (cB < QSA_CELL_CHUNK) {
             qsa_score_two(kA, kB, sq, sp, cA, cB, vA && rA >= 0, vB && rB >= 0, lane, G, scale);
         } else {
             qsa_score_cell(kA, sq, sp, cA, vA && rA >= 0, lane, G, scale);
+        }
+        if (cD < QSA_CELL_CHUNK) {
+            qsa_score_two(kC, kD, sq, sp, cC, cD, vC && rC >= 0, vD && rD >= 0, lane, G, scale);
+        } else if (cC < QSA_CELL_CHUNK) {
+            qsa_score_cell(kC, sq, sp, cC, vC && rC >= 0, lane, G, scale);
         }
     }
     __syncthreads();
@@ -1702,6 +1719,28 @@ __device__ __forceinline__ void qsa_attn_chunk_body(
 #pragma unroll
     for (int h = 0; h < 8; ++h) acc[h] = 0.0f;
     int c = 0;
+    // **8-cell 预取**（同上：V 也是跨页 gather；旧版 4 深 = 16 轮依赖链）
+    for (; c + 8 <= n_here; c += 8) {
+        const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+        const long long r4 = srow[c + 4], r5 = srow[c + 5], r6 = srow[c + 6], r7 = srow[c + 7];
+        if ((r0 | r1 | r2 | r3 | r4 | r5 | r6 | r7) < 0) break;
+        const float v0 = qsa_load_v_cell<KV_MODE>(v, vscale, r0, kvh, Hkv, D, tid);
+        const float v1 = qsa_load_v_cell<KV_MODE>(v, vscale, r1, kvh, Hkv, D, tid);
+        const float v2 = qsa_load_v_cell<KV_MODE>(v, vscale, r2, kvh, Hkv, D, tid);
+        const float v3 = qsa_load_v_cell<KV_MODE>(v, vscale, r3, kvh, Hkv, D, tid);
+        const float v4 = qsa_load_v_cell<KV_MODE>(v, vscale, r4, kvh, Hkv, D, tid);
+        const float v5 = qsa_load_v_cell<KV_MODE>(v, vscale, r5, kvh, Hkv, D, tid);
+        const float v6 = qsa_load_v_cell<KV_MODE>(v, vscale, r6, kvh, Hkv, D, tid);
+        const float v7 = qsa_load_v_cell<KV_MODE>(v, vscale, r7, kvh, Hkv, D, tid);
+        qsa_fold_cell(acc, spt + (size_t)c * 8, v0, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 1) * 8, v1, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 2) * 8, v2, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 3) * 8, v3, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 4) * 8, v4, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 5) * 8, v5, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 6) * 8, v6, G);
+        qsa_fold_cell(acc, spt + (size_t)(c + 7) * 8, v7, G);
+    }
     for (; c + 4 <= n_here; c += 4) {
         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
         if ((r0 | r1 | r2 | r3) < 0) break;
@@ -1752,10 +1791,18 @@ extern "C" __global__ __launch_bounds__(256) void owl_qsa_attn_chunk_fp8(
                            token_to_req, T, Hq, Hkv, D, W, page, max_pages, n_chunks, part);
 }
 
+// `gstride/gof`：gate 可以**不是**紧排的 [T,Hq,D] —— 长窗口一轮的 q_raw 是
+// `[T, Hq, 2·D]`（q | gate 逐 head 交错），gate 只需列偏移 D、行跨距 2·D。
+// 加这两个标量后本核直读打包缓冲 ⇒ 调用方省掉一发 `narrow_strided`
+// （每轮 40 发 ≈ 56 µs）。`gstride == D && goff == 0` 时与旧码**逐位同**。
 extern "C" __global__ void owl_qsa_attn_merge_int8(
     const float* __restrict__ part,     // [n_chunks, Hkv, G, D+2]
-    const __half* __restrict__ gate,    // [T, Hq, D]
-    int T, int Hq, int Hkv, int D, int n_chunks,
+    const __half* __restrict__ gate,    // 紧排 [T,Hq,D] / 打包 [T,Hq,2D] / 合并投影 [T,n]
+    int T, int Hq, int Hkv, int D, int n_chunks, int gstride, int gof,
+    // **token 跨距**（2026-12-14 刀 narrow⑦）：`gtok_stride != 0` 时门列读址 =
+    // `t·gtok_stride + h·gstride + gof + d`（gate 直读**合并 qkv 输出**，
+    // 不必先物化打包 `q_raw`）；`0` = 旧的两级（`(t·Hq+h)·gstride`）。
+    int gtok_stride,
     __half* __restrict__ out) {         // [T, Hq, D]
     const int t = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
@@ -1778,7 +1825,10 @@ extern "C" __global__ void owl_qsa_attn_merge_int8(
         a = fmaf(part[base + d], e, a);
     }
     const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    const float gt = __half2float(gate[((size_t)t * Hq + h) * D + d]);
+    const long long gbase = (gtok_stride != 0)
+        ? (long long)t * gtok_stride + (long long)h * gstride + gof
+        : (long long)(t * Hq + h) * gstride + gof;
+    const float gt = __half2float(gate[(size_t)gbase + d]);
     const float y = a * inv / (1.0f + __expf(-gt));
     out[((size_t)t * Hq + h) * D + d] = __float2half(y);
 }
