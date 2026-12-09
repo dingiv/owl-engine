@@ -255,6 +255,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             };
             let ops = model.layout(&ctx);
 

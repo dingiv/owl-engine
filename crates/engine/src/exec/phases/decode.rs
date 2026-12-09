@@ -373,10 +373,86 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 必须与**当步真 ctx** 对应(实测症状:输出 64 个空 token)。
         // 条件 = 档位在场 + 本图确实带 FI 输入槽(臂身份自证,不猜)。
         let fi_bake = self.boot.cfg.knobs.fi_plan_bake;
-        let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
-        crate::exec::mirror2!(dev, peer,
-            d => d.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof),
-            p => p.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof))?;
+        // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：跨 turn 对比逐层状态，定位首个分歧层。
+        if let Some(_t) = std::env::var_os("OWL_DIAG_LAYER_FNV") {
+            let act = self.ingress.active_turn()?;
+            if act.out.len() == 1 {
+                let tag = format!("T{}", act.id);
+                self.device
+                    .probe_layer_fnv_all(&self.memory, sid, kv_slot, gdn_slot, &tag)
+                    .await?;
+            }
+        }
+        if self.device.is_pipeline() {
+            // **PP（2026-12-13 M2）**：顺序两段 + 段间 hand-off。
+            // `dev` = 首段（PLE 查表/step 输入表都在这一面），`peer` = 末段
+            // （head/采样/输出）；读面三个自适口已经把输出路由到 peer。
+            let crate::running::DeviceSet { dev, peer, link, .. } = &mut self.device;
+            let last = peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                what: "decode: PP 档缺末段（peer）".into(),
+            })?;
+            let link = link.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                what: "decode: PP 档缺 StageLink".into(),
+            })?;
+            // ① 首段（dev）
+            dev.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof)
+                .await?;
+            // ② 段间：dev 图输出 h{i} → pinned host → peer 图输入叶
+            //
+            // ⚠️ **必须逐流「send→recv」**：`StageLink` 的中转缓冲只有**一份**
+            // （单条流）。先发完全部 send 再 recv = 后一条 send 覆盖前一条 ⇒
+            // 四个输入叶全拿到最后一条流（h3）。2026-12-13 M2 的 decode 分叉
+            // 根因就在此（prefill 无羔：那边每次 send 后立刻 `from_host` 拷贝）。
+            let streams = link.streams();
+            for i in 0..streams {
+                let name = format!("h{i}");
+                let src = dev
+                    .graphs
+                    .session
+                    .output_block(&name)
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: format!("decode: 首段图无输出槽 {name}"),
+                    })?;
+                link.send(dev.graphs.session.face_mut(), &src, 1).await?;
+                let dst = last
+                    .graphs
+                    .session
+                    .input_block(&name)
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: format!("decode: 末段图无输入槽 {name}"),
+                    })?;
+                link.recv(last.graphs.session.face_mut(), &dst, 1).await?;
+                // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：段间 h = 首段末层输出，
+                // 跨轮对比定位首个分歧层。
+                if let Some(_t) = std::env::var_os("OWL_DIAG_LAYER_FNV") {
+                    let act = self.ingress.active_turn()?;
+                    if act.out.len() == 1 {
+                        let mut buf = vec![0u8; link.cols() * 2];
+                        last.graphs
+                            .session
+                            .face_mut()
+                            .dtoh_at(&dst, 0, &mut buf)
+                            .await?;
+                        let p = format!("/tmp/kdbg/h{}-T{}.bin", i, act.id);
+                        std::fs::write(&p, &buf)
+                            .map_err(|e| ModelError::Msg(format!("probe 落盘 {p}: {e}")))?;
+                    }
+                }
+            }
+            // ③ 末段：图上只有它自己声明的 f32 槽（PLE/qsa 表在首段，不喂它）
+            let refs_last: Vec<(&str, &[f32])> = step_refs
+                .iter()
+                .filter(|(n, _)| last.graphs.session.has_input(n))
+                .map(|(n, v)| (*n, *v))
+                .collect();
+            last.decode_dev(&refs_last, grow_bt.as_deref(), fi_bake, pos, sid, prof)
+                .await?;
+        } else {
+            let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+            crate::exec::mirror2!(dev, peer,
+                d => d.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof),
+                p => p.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof))?;
+        }
         if bt_write {
             self.memory.host.set_bt_owner(Some(decode_turn));
         }
@@ -479,7 +555,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let use_cand = sampler_on
             && eff_sampler.topk > 0
             && eff_sampler.topk <= 32
-            && self.device.dev.graphs.session.has_output("cand");
+            && self.device.has_output("cand");
         let nt = if sampler_on && use_cand {
             let cs = self.device.read_session_cands().await?.ok_or_else(|| {
                 ModelError::EngineInvariant {
@@ -744,13 +820,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     })
                     .0 as u32
             } else {
+                // **PP**：token 在末段（`read_output_f32` 自适路由）。
                 let tok_f = self
                     .device
-                    .dev
-                    .graphs
-                    .session
                     .read_output_f32("token")
-                    .await?;
+                    .await?
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "decode: 会话图无 token 输出（末段未 step？）".into(),
+                    })?;
                 tok_f[0] as u32
             }
         };

@@ -465,6 +465,9 @@ pub(crate) struct FleetBoot<'a> {
     /// **开池前图 slab 预留**(MiB;与 `engine::planned_graph_slab_mb` 同源)。
     /// 捕获后对账必须比这个,不能比固定历史常数 —— 图族计数/单图档已配置化。
     pub(crate) planned_slab_mb: u64,
+    /// **段角色**（Layer Split；2026-12-13 M2）：`Whole` = 整模（单卡/TP 原路），
+    /// `First` = 只算前半段（出口 = 4 条 HC 流），`Last` = 从 4 条流续算到 head。
+    pub(crate) role: owl_models::layers::qwen4::StageRole,
 }
 
 impl<D: DeviceClient> GraphFleet<D> {
@@ -1034,6 +1037,21 @@ impl<D: DeviceClient> GraphFleet<D> {
         // `vocab_size()` 仍是词表全量(embed/tokenizer 面用)。
         let vocab = boot.model.logits_vocab();
         let knobs = boot.knobs;
+        let stage_role = boot.role;
+        // **段事实**（PP）：hc 条流 × hidden = 段间载荷的行宽。
+        // `Last` 必须有 Qwen4 的 hc 几何（其它模型 v1 不接层切）。
+        let hc_facts = boot
+            .model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+            .map(|m| (m.hc(), m.hidden()));
+        if stage_role != owl_models::layers::qwen4::StageRole::Whole && hc_facts.is_none() {
+            return Err(owl_iface::contract::ModelError::Msg(
+                "decode 图: layer split 只接 Qwen4（hc 几何缺失）".into(),
+            ));
+        }
+        let hc_n = hc_facts.map(|(hc, _)| hc).unwrap_or(0);
+        let hc_cols = hc_facts.map(|(hc, h)| hc * h).unwrap_or(0);
         // **候选槽**(2026-10-26;2026-10-31 扩到单卡):
         // - 词表切档:恒捕获 —— topk32 每轮 ~60µs/rank(0.2–0.4%),换来
         //   "请求级 temp>0 在 greedy flavor 上也不再回退 4MB logits";
@@ -1312,7 +1330,34 @@ impl<D: DeviceClient> GraphFleet<D> {
             // (零额外前向;l m_head 与 forward 同式)。非 dflash 原路(位等价)
             // **W20/W1**:Qwen4 MTP 档额外走 `last_hidden_with_mtp_h`（同一条前向
             // 的两个出口）⇒ 多一个 `mtp_h` 输出槽；与 taps 互斥（一个档只有一族）。
-            let tree = if mtp_h_cols > 0 {
+            // **段入口（Last）**：4 条 h 槽 → `ctx.hc`（模型在 forward_streams
+            // 起点消费；head 路径、mtp_h 出口、图拓扑都不分叉）。
+            let hc_in: Option<Vec<TensorOps>> =
+                if stage_role == owl_models::layers::qwen4::StageRole::Last {
+                    Some(
+                        (0..hc_n)
+                            .map(|i| sc.input(&format!("h{i}")))
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                } else {
+                    None
+                };
+            if let Some(v) = hc_in.as_ref() {
+                ctx.hc = Some(v.as_slice());
+            }
+            // **段出口（First）**：只出 4 条流（无 head/token）。整模路径逐字不变。
+            let tree = if stage_role == owl_models::layers::qwen4::StageRole::First {
+                let streams = model.streams_from_ids(&ids, &ctx)?;
+                // **每流落成独立块**：HC 融合路径的 4 条流是**同一块**的视图
+                // （`block.len = hc*hidden`），而输出槽的落账/段间 D2H 按块首
+                // 读 —— 视图会让 h1..h3 读到别人的列。`concat_rows` 单入 =
+                // 逐字节拷贝（f16 恒等），4 行 × 8 KiB/步，成本可忽略。
+                for (i, s) in streams.iter().enumerate() {
+                    let one = owl_models::layers::concat_rows(&[s], ctx.tokens, dims.hidden);
+                    sc.output(format!("h{i}"), &one)?;
+                }
+                return Ok(());
+            } else if mtp_h_cols > 0 {
                 let q4 = model
                     .as_any()
                     .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
@@ -1366,6 +1411,14 @@ impl<D: DeviceClient> GraphFleet<D> {
                     InputSlot::f32("kv_slot", 1),
                     InputSlot::f32("gdn_slot", 1).init(vec![0.0]),
                 ];
+                // **段入口槽**（PP 末段）：4 条 HC 流（f16，[1, hidden]）。
+                // 首段/整模不出现 ⇒ 图拓扑与历史逐字节一致。
+                if stage_role == owl_models::layers::qwen4::StageRole::Last {
+                    let h = hc_cols / hc_n.max(1);
+                    for i in 0..hc_n {
+                        v.push(InputSlot::f16(format!("h{i}"), h).shape(vec![1, h]));
+                    }
+                }
                 if has_swa {
                     v.push(InputSlot::f32("kv_slot_swa", 1));
                 }
@@ -1454,7 +1507,17 @@ impl<D: DeviceClient> GraphFleet<D> {
                 }
                 v
             },
-            outputs: {
+            outputs: if stage_role == owl_models::layers::qwen4::StageRole::First {
+                // **首段（PP）**：只产 4 条 HC 流（无 head/token）。
+                (0..hc_n)
+                    .map(|i| OutputSlot {
+                        name: format!("h{i}"),
+                        shape: vec![1, dims.hidden],
+                        dtype: dims.dtype,
+                        layout: RowLayout::Rows,
+                    })
+                    .collect()
+            } else {
                 let mut o = vec![
                     OutputSlot {
                         name: "logits".into(),

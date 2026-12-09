@@ -67,6 +67,9 @@ pub mod tests_gguf;
 /// Qwen4 TP2 真机门(纯测试模块;非测试构建不编译)
 #[cfg(test)]
 pub mod tests_qwen4;
+/// Qwen4 **Layer Split（PP）** 真机门（M3：两段快照/前缀复用/turn 弃置）
+#[cfg(test)]
+pub mod tests_qwen4_pp;
 
 // ── 按原可见性把域内模块挂回根(旧路径兼容)──────────────────────────
 pub use graph::graph_plan;

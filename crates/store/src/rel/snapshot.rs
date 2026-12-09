@@ -22,7 +22,13 @@ pub struct SnapshotStore {
     /// peer 快照布局（TP）。
     pub(crate) layout_peer: Option<PoolLayout>,
     /// 一条快照的全量字节（布局注册后定谳）。
+    ///
+    /// **两段（Layer Split）** = 两段各自切片之和（见
+    /// `Rel::attach_snap_layout_staged`）；`(首段, 末段)` 存一份供诊断/对账，
+    /// 单段档为 `None`。
     pub(crate) bytes: usize,
+    /// 两段各自的单条字节（`Some` ⇒ 流水线档；`None` ⇒ 单段/TP）。
+    pub(crate) stage_slot_bytes: Option<(usize, usize)>,
 }
 
 impl SnapshotStore {
@@ -34,6 +40,7 @@ impl SnapshotStore {
             layout: None,
             layout_peer: None,
             bytes: 0,
+            stage_slot_bytes: None,
         }
     }
 

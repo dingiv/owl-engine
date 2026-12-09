@@ -445,7 +445,9 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 baseline0,
                 Some(share0),
                 Some(ple0),
-                t_boot
+                t_boot,
+                owl_models::layers::qwen4::StageRole::Whole,
+                None,
             ),
             boot_rank(
                 face1,
@@ -456,7 +458,9 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 baseline1,
                 Some(share1),
                 Some(ple1),
-                t_boot
+                t_boot,
+                owl_models::layers::qwen4::StageRole::Whole,
+                None,
             ),
         );
         let (dev0, dev1) = match (r0, r1) {
@@ -538,6 +542,8 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
             Some(r1.dev),
             self.ledger,
             self.weights_per_card,
+            1, // TP：两 rank 是镜像，不是流水线段
+            None,
         )
         .await
     }

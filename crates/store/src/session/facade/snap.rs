@@ -197,6 +197,18 @@ impl Store {
     pub fn attach_snap_layout(&mut self, layout: crate::PoolLayout) -> crate::StoreResult<u64> {
         self.rel.attach_snap_layout(layout)
     }
+    /// 两段（Layer Split）快照账：本段布局 + 对端段单条字节。
+    pub fn attach_snap_layout_staged(
+        &mut self,
+        layout: crate::PoolLayout,
+        peer_slot_bytes: usize,
+    ) -> crate::StoreResult<u64> {
+        self.rel.attach_snap_layout_staged(layout, peer_slot_bytes)
+    }
+    /// 两段快照的单条字节 `(首段, 末段)`（`None` = 单段/TP 档）。
+    pub fn snap_stage_bytes(&self) -> Option<(usize, usize)> {
+        self.rel.snap_stage_bytes()
+    }
     /// 挂接 peer 快照布局。
     pub fn attach_snap_layout_peer(
         &mut self,

@@ -89,6 +89,15 @@ fn single_arch() -> Arch {
     *selected_archs().last().expect("selected_archs 至少一项")
 }
 
+/// **Triton AOT 的编译代际**（2026-12-13）：多代际 fatbin 时取**最低**代际。
+///
+/// 为什么取最低：Triton 的 AOT 产物（`GDN_ASSETS`）是一份 cubin 表，按代际
+/// 分家要改资产键；而 CUDA 的 **minor 向前兼容**（同 major）允许 sm_86 的
+/// SASS 在 sm_89 上跑 —— 取最低即一份产物覆盖 8.x 全家。单代际构建不受影响。
+fn triton_arch() -> Arch {
+    *selected_archs().first().expect("selected_archs 至少一项")
+}
+
 /// 代际集的 `sm_XX` 形(日志/错误/资产申报用)
 fn archs_sm(archs: &[Arch]) -> String {
     archs
@@ -876,7 +885,7 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
 
     // 代际 = **Cargo feature**(`arch-smXX`;单份 `.a` 取最高代)
     // AOT 只编译不发射 ⇒ `--device none` 下靠这个数字定 SASS 代际。
-    let gdn_arch = single_arch();
+    let gdn_arch = triton_arch();
     let py = env::var("GDN_TRITON_PY").unwrap_or_else(|_| {
         // 本 crate 自己的 uv 环境(`uv sync --project crates/kernels`;声明见
         // crates/kernels/pyproject.toml:triton==3.7.1 + CPU torch)

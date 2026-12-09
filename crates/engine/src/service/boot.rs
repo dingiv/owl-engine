@@ -103,6 +103,7 @@ pub async fn assemble(
     spec: &BootSpec,
     devices: &Devices,
 ) -> Result<(crate::Engine<crate::GpuFace>, Booted)> {
+    let pipeline = spec.devices.parallel.mode == owl_shared::config::ParallelMode::Pipeline;
     let t0 = std::time::Instant::now();
     let world = devices.world();
     // **装载白名单在此判死**（非白名单组合 = boot 期拒，不等到装载到一半才报缺键）；
@@ -130,13 +131,17 @@ pub async fn assemble(
         c
     };
     let mut phase_used: Option<u64> = None;
-    let running = match world {
+    let running = if pipeline {
+        // **Layer Split（pipeline）**（2026-12-13 M2）：两段装配（首段/末段）。
+        assemble_pipeline(spec, devices, arm, &intent).await?
+    } else {
+    match world {
         // ── 单卡档（装载 = 恒等分片，与 TP 走同一个 load_shard）──────────
         1 => {
             let mut engine = EngineBuilder::new(engine_cfg(devices.device()))?;
             vram_phase("engine:context", engine.mem_info().await, &mut phase_used);
             owl_shared::log_info!("boot", "设备绑定 {:.2}s", t0.elapsed().as_secs_f32());
-            let model = load_shard(spec, arm, &intent, &mut engine, 0, 1).await?;
+            let model = load_shard(spec, arm, &intent, &mut engine, 0, 1, None).await?;
             owl_shared::log_info!(
                 "boot",
                 "权重/tokenizer/rope 装载 {:.2}s",
@@ -160,8 +165,8 @@ pub async fn assemble(
             let mut engine1 =
                 EngineBuilder::new_with_ledger(engine_cfg(ord[1]), engine0.ledger_cell(), 1)?;
             let (join0, join1) = std::thread::scope(|scope| {
-                let h0 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine0, 0, 2, "rank0"));
-                let h1 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine1, 1, 2, "rank1"));
+                let h0 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine0, 0, 2, None, "rank0"));
+                let h1 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine1, 1, 2, None, "rank1"));
                 (h0.join(), h1.join())
             });
             let model0 = join0.map_err(|_| ModelError::Msg("TP rank0 装载线程 panic".into()))??;
@@ -205,6 +210,7 @@ pub async fn assemble(
                 "设备束 world = {n} 不受支持(单卡 1 / TP 2;config 层守门漏了)"
             )))
         }
+    }
     };
     // 调试门武装：**必须在 run 之后**（boot 期 warmup/图捕获也跑解释器，
     // 若一开始就 Single 会自锁；见 `owl_shared::stepgate` 模块头纪律 1）。
@@ -249,6 +255,7 @@ fn load_rank(
     engine: &mut EngineBuilder<owl_cuda::GpuClient>,
     rank: usize,
     world: usize,
+    stage: Option<owl_models::formats::qwen4::StageRange>,
     tag: &'static str,
 ) -> Result<LoadedModel> {
     let t = std::time::Instant::now();
@@ -256,7 +263,7 @@ fn load_rank(
         .enable_all()
         .build()
         .map_err(|e| ModelError::Msg(format!("TP {tag} loader runtime: {e}")))?;
-    let out = rt.block_on(load_shard(spec, arm, intent, engine, rank, world));
+    let out = rt.block_on(load_shard(spec, arm, intent, engine, rank, world, stage));
     owl_shared::log_info!(
         "boot",
         "TP2 {tag} 装载 {:.2}s{}",
@@ -274,9 +281,12 @@ async fn load_shard(
     engine: &mut EngineBuilder<owl_cuda::GpuClient>,
     rank: usize,
     world: usize,
+    // **流水线段**（PP；`None` = 整模/TP）。
+    stage: Option<owl_models::formats::qwen4::StageRange>,
 ) -> Result<LoadedModel> {
     let mut loader = engine
         .loader()
+        .stage(stage)
         .slice(rank, world)
         .vocab_split(spec.tp_vocab_split)
         .ple_table(spec.ple_table)
@@ -371,4 +381,129 @@ fn vram_phase(tag: &str, info: Result<(u64, u64)>, last: &mut Option<u64>) {
         }
         Err(e) => eprintln!("[vram-phase] {tag}: 查询失败({e})"),
     }
+}
+
+/// **Layer Split（PP）两段装配**（2026-12-13 M2）。
+///
+/// 段序：`ord[0]` = 首段（层 0..K），`ord[1]` = 末段（K..L，head/草稿）。
+/// 主位 = 末段（`DeviceSet.dev`）—— logits/token/采样/step 输入表都不必改。
+async fn assemble_pipeline(
+    spec: &BootSpec,
+    devices: &Devices,
+    arm: LoadArm,
+    intent: &LoadIntent,
+) -> Result<crate::Engine<crate::GpuFace>> {
+    use owl_models::formats::qwen4::StageRange;
+
+    // **投机分卡 = M5**（2026-12-13）：PP v1 只跑无投机档。spec 的图族/草稿链
+    // 归属要先分卡（verify/fold/propose/MTp）—— 未接线前必须响亮拒，
+    // 不许“cfg 说 depth>0、执行面按 Off 跑”的静默失配。
+    if spec.engine.knobs.draft.depth > 0 {
+        return Err(ModelError::Msg(format!(
+            "[pp] layer split v1 只跑无投机档（spec.depth={}）：投机分卡在 M5。\
+             请把 [spec].depth 设为 0",
+            spec.engine.knobs.draft.depth
+        )));
+    }
+    if spec.format != owl_shared::config::ModelFormat::Gguf {
+        return Err(ModelError::Msg(format!(
+            "[pp] layer split v1 只接 format = \"gguf\"（实得 {:?}）",
+            spec.format
+        )));
+    }
+    let ord = devices.ordinals();
+    if ord.len() != 2 {
+        return Err(ModelError::Msg(format!(
+            "[pp] layer split 需要 2 张卡（得 {}）",
+            ord.len()
+        )));
+    }
+    // 层数探测（GGUF KV；~ms，零权重）
+    let l = {
+        let src = owl_models::formats::qwen4_gguf_source::Qwen4GgufSource::open(&spec.model)
+            .map_err(|e| ModelError::Msg(format!("[pp] GGUF 探测失败: {e}")))?;
+        let l = src.kv().trunk_layers();
+        if l == 0 {
+            return Err(ModelError::Msg("[pp] GGUF trunk_layers = 0".into()));
+        }
+        l
+    };
+    let k = match &spec.devices.parallel.layer_split {
+        owl_shared::config::LayerSplit::At(v) if v.len() == 1 => v[0],
+        owl_shared::config::LayerSplit::At(_) => {
+            return Err(ModelError::Msg(
+                "[pp] layer_split v1 只接 1 个切点（2 段）".into(),
+            ))
+        }
+        // `auto`（M2 临时）：按层数对半；M3 再换成按 free/字节账的搜索。
+        owl_shared::config::LayerSplit::Auto => l / 2,
+    };
+    if k < 4 || l - k < 4 {
+        return Err(ModelError::Msg(format!(
+            "[pp] layer_split = {k} 越界：两段各至少 4 层（QSA 每 4 层一个），L={l}"
+        )));
+    }
+    let stage_first = StageRange::new(0, k)?;
+    let stage_last = StageRange::new(k, l - k)?;
+    eprintln!(
+        "[pp] layer split: layers 0-{} (ord {}) + {}-{} (ord {})",
+        k - 1,
+        ord[0],
+        k,
+        l - 1,
+        ord[1]
+    );
+
+    let mut cfg_first = spec.engine.clone();
+    cfg_first.device_ordinal = ord[0];
+    // 首段没有草稿面（verify/fold/propose/MTP 全在末段）。
+    cfg_first.knobs.draft.depth = 0;
+    let mut cfg_last = spec.engine.clone();
+    cfg_last.device_ordinal = ord[1];
+
+    let mut engine_first = EngineBuilder::new(cfg_first)?;
+    let mut engine_last = EngineBuilder::new_with_ledger(cfg_last, engine_first.ledger_cell(), 1)?;
+    let t_load = std::time::Instant::now();
+    let (join_first, join_last) = std::thread::scope(|scope| {
+        let hf = scope.spawn(|| {
+            load_rank(
+                spec,
+                arm,
+                intent,
+                &mut engine_first,
+                0,
+                1,
+                Some(stage_first),
+                "pp-first",
+            )
+        });
+        let hl = scope.spawn(|| {
+            load_rank(
+                spec,
+                arm,
+                intent,
+                &mut engine_last,
+                0,
+                1,
+                Some(stage_last),
+                "pp-last",
+            )
+        });
+        (hf.join(), hl.join())
+    });
+    let model_first = join_first.map_err(|_| ModelError::Msg("pp 首段装载线程 panic".into()))??;
+    let model_last = join_last.map_err(|_| ModelError::Msg("pp 末段装载线程 panic".into()))??;
+    owl_shared::log_info!(
+        "boot",
+        "layer split 分段装载(首段 ord {} / 末段 ord {}):{:.2}s",
+        ord[0],
+        ord[1],
+        t_load.elapsed().as_secs_f32()
+    );
+    crate::parallel::pp::assemble(
+        vec![engine_last, engine_first],
+        vec![model_last, model_first],
+        spec.devices.parallel.stage_wait_ms,
+    )
+    .await
 }

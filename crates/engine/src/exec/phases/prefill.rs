@@ -49,6 +49,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             vlm: None,
             draft_runs: &[],
             draft_compact: true,
+            hc_in: None,
+            hc_out: None,
         };
         let mut host1 = ChunkHost {
             boot_seq: self.boot.seq,
@@ -66,6 +68,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             vlm: None,
             draft_runs: &[],
             draft_compact: true,
+            hc_in: None,
+            hc_out: None,
         };
         let t = std::time::Instant::now();
         let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
@@ -400,6 +404,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             vlm: vlm0,
             draft_runs: &draft_runs,
             draft_compact,
+            hc_in: None,
+            hc_out: None,
         };
         let mut host1 = ChunkHost {
             boot_seq: self.boot.seq,
@@ -417,6 +423,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             vlm: vlm1,
             draft_runs: &draft_runs,
             draft_compact,
+            hc_in: None,
+            hc_out: None,
         };
         // ── ① 两 rank **并发**入队半(同一份设备侧代码,各自 rank 束)──────
         // ⚠️ 必须并发:单边先行 ⇒ 对端 AR 自旋 5s 超时 + 游标永久失步
@@ -424,6 +432,49 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let boot_seq = host0.boot_seq;
         let t_enq_wall = std::time::Instant::now();
         let tail0 = {
+            if self.device.is_pipeline() {
+                // **PP（2026-12-13 M2）**：首段（dev）先算 → 4 条流经 pinned
+                // host → 末段（peer）续算。tail（末行 logits/token）只在末段。
+                let hidden = self.device.dev.pool.geom.dims.hidden;
+                let t = chunk_ids.len();
+                let crate::running::DeviceSet { dev, peer, link, .. } = &mut self.device;
+                let last = peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "prefill: PP 档缺末段（peer）".into(),
+                })?;
+                let link = link.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "prefill: PP 档缺 StageLink".into(),
+                })?;
+                let streams = link.streams();
+                // **M4 度量（2026-12-16）**：串行两段的成本拆分 = stage0 / handoff / stage1。
+                // 它是"乒乓能赚多少"的分母；判据：prefill 提升 ≥10% 才保留乒乓（§5 M4）。
+                let mut hc_blocks: Vec<owl_iface::contract::Bytes> = Vec::new();
+                host0.hc_out = Some(&mut hc_blocks);
+                let t_s0 = std::time::Instant::now();
+                dev.prefill_chunk_enqueue(&mut host0, &chunk_ids, base, is_last)
+                    .await?;
+                host0.hc_out = None;
+                mrec("pp.pf.stage0", t_s0.elapsed());
+                let t_link = std::time::Instant::now();
+                let mut hs: Vec<TensorOps> = Vec::with_capacity(streams);
+                for b in hc_blocks.iter() {
+                    link.send(dev.graphs.session.face_mut(), b, t).await?;
+                    let bytes = link.payload_bytes(t)?;
+                    hs.push(TensorOps::from_host(
+                        owl_models::contract::Dtype::F16,
+                        vec![t, hidden],
+                        bytes,
+                    ));
+                }
+                mrec("pp.pf.handoff", t_link.elapsed());
+                host1.hc_in = Some(hs.as_slice());
+                let t_s1 = std::time::Instant::now();
+                let tail = last
+                    .prefill_chunk_enqueue(&mut host1, &chunk_ids, base, is_last)
+                    .await?;
+                host1.hc_in = None;
+                mrec("pp.pf.stage1", t_s1.elapsed());
+                tail
+            } else {
             let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
             match peer {
                 None => {
@@ -444,6 +495,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     }
                     tail0
                 }
+            }
             }
         };
         let enq_wall = t_enq_wall.elapsed();
@@ -604,6 +656,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     vlm: vlm_replay,
                     draft_runs: &replay_runs,
                     draft_compact: replay_compact,
+                    hc_in: None,
+                    hc_out: None,
                 };
                 self.device
                     .dev

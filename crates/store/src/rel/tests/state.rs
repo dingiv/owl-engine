@@ -928,3 +928,47 @@ fn reconcile_drops_unpaired_host_snapshot() {
     assert!(r.snapshot.state.locate(orphan).is_none(), "状态账已消");
     assert!(r.snapshot.host.get(orphan).is_none(), "宿主副本已消");
 }
+
+/// **两段（Layer Split）快照账**（2026-12-14 M3）：一条快照 = 两段切片之和。
+///
+/// 判据：`snap_bytes()`/`snap_file_bytes()` 含末段那半；`(首段,末段)` 诊断口
+/// 与入参一致；单段档 `stage_slot_bytes == None`。为什么必须：只按首段记会让
+/// 账**少一半**（与单卡不可比），宿主腿一落地就装不下 —— 属静默失约。
+#[test]
+fn staged_snap_layout_accounts_both_stages() {
+    let mut i = inputs();
+    i.host_bytes = 16 << 20;
+    let mut r = Rel::open(
+        i,
+        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        kv_cfg(64, 32),
+        cell_for(&i),
+    )
+    .expect("装配");
+    let layout = |epoch: u64| crate::leg::PoolLayout {
+        class: crate::leg::BlockClass::GdnRow,
+        epoch,
+        pieces: vec![crate::leg::PieceSpec {
+            buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
+            stride_bytes: BLOCK_BYTES,
+        }],
+    };
+    // 单段档：账 = 本段，诊断口 None。
+    r.attach_snap_layout(layout(1)).expect("单段布局");
+    assert_eq!(r.snap_bytes(), BLOCK_BYTES, "单段：一条 = 本段");
+    assert_eq!(r.snap_stage_bytes(), None, "单段档不出两段诊断口");
+    // 两段档：首段 BLOCK_BYTES + 末段 3/4 ⇒ 账 = 和（world = 1）。
+    let far = BLOCK_BYTES / 4 * 3;
+    r.attach_snap_layout_staged(layout(2), far).expect("两段布局");
+    assert_eq!(r.snap_bytes(), BLOCK_BYTES + far, "两段：一条 = 两段之和");
+    assert_eq!(
+        r.snap_stage_bytes(),
+        Some((BLOCK_BYTES, far)),
+        "两段诊断口 = (首段,末段)"
+    );
+    assert_eq!(
+        r.snap_file_bytes(),
+        BLOCK_BYTES + far,
+        "一条快照的总字节（world=1）随之翻倍的口径必须含末段"
+    );
+}

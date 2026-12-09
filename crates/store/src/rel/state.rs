@@ -1116,9 +1116,36 @@ impl Rel {
     /// **注册状态腿的设备布局**(boot 一次;§25.2):快照 = 一种"块"
     /// (槽 × 片),片 = 每个 (层,quad) 一行宽缓冲。
     pub fn attach_snap_layout(&mut self, layout: crate::leg::PoolLayout) -> StoreResult<u64> {
-        let bytes = layout.slot_bytes();
-        if bytes == 0 {
+        self.attach_snap_layout_with(layout, 0)
+    }
+
+    /// **Layer Split（两段）快照账**：本段布局 + 对端段的额外字节。
+    ///
+    /// 口径（2026-12-14 M3）：一条快照 = **两段各自切片之和**（PP 无宿主/盘平面 ⇒
+    /// `world = 1`）。宿主的块粒度/`snap_file_bytes()`/下沉预算都按这个总数算 ——
+    /// 只按首段记会让账**少一半**（与单卡不可比，且宿主腿一旦落地就装不下）。
+    /// `layout` 仍记本段（主位）那套句柄；两段的**执行**各自用本段的设备槽
+    /// （引擎侧 `mirror2` 逐段拍/灌），与这本账无关。
+    pub fn attach_snap_layout_staged(
+        &mut self,
+        layout: crate::leg::PoolLayout,
+        peer_slot_bytes: usize,
+    ) -> StoreResult<u64> {
+        self.attach_snap_layout_with(layout, peer_slot_bytes)
+    }
+
+    fn attach_snap_layout_with(
+        &mut self,
+        layout: crate::leg::PoolLayout,
+        extra_bytes: usize,
+    ) -> StoreResult<u64> {
+        let own = layout.slot_bytes();
+        if own == 0 {
             return Err(StoreError::Invariant("状态腿布局单块字节为 0".into()));
+        }
+        let bytes = own.saturating_add(extra_bytes);
+        if bytes == 0 {
+            return Err(StoreError::Invariant("状态腿布局单条字节为 0".into()));
         }
         // 宿主层的块粒度 = 一条快照 × world 平面(建 host 时未知,故此处重建:预算不变)
         let budget = self.snapshot.host.budget_bytes();
@@ -1129,6 +1156,7 @@ impl Rel {
         let epoch = layout.epoch;
         self.snapshot.layout = Some(layout);
         self.snapshot.bytes = bytes;
+        self.snapshot.stage_slot_bytes = (extra_bytes > 0).then_some((own, extra_bytes));
         Ok(epoch)
     }
 
@@ -1149,6 +1177,13 @@ impl Rel {
     /// 一条快照的字节(布局未注册 = 0)。
     pub fn snap_bytes(&self) -> usize {
         self.snapshot.bytes
+    }
+
+    /// **两段快照的单条字节 `(首段, 末段)`**（`None` = 单段/TP 档）。
+    ///
+    /// 引擎用它做两段对账（两段槽数必须相等；每段字节相乘即总量）。
+    pub fn snap_stage_bytes(&self) -> Option<(usize, usize)> {
+        self.snapshot.stage_slot_bytes
     }
 
     /// **快照新拍进入设备层的落账口**(单源;引擎在 `capture` 后只调这一个)。

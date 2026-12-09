@@ -84,6 +84,18 @@ pub fn resolve_devices(par: &ParallelCfg, min_free_ratio: f64) -> Result<Devices
                 picked.iter().map(|r| r.uuid.clone()).collect(),
             )
         }
+        ParallelMode::Pipeline => {
+            // 层切：列表序 = stage 序（stage0 跑首层段，stage1 跑末段 + head）。
+            let picked = pick_distinct(&specs, 2, min_free_ratio)?;
+            eprintln!(
+                "[boot] 选卡(pipeline 档, device={:?}):stage0 = ordinal {} → {};stage1 = ordinal {} → {}",
+                par.device, picked[0].ordinal, picked[0].uuid, picked[1].ordinal, picked[1].uuid
+            );
+            Devices::new(
+                picked.iter().map(|r| r.ordinal).collect(),
+                picked.iter().map(|r| r.uuid.clone()).collect(),
+            )
+        }
     }
 }
 

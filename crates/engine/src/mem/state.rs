@@ -1560,6 +1560,27 @@ fn fixed_terms(
     })
 }
 
+/// **`alloc_nb` 的两条判据**（纯函数，2026-12-13 B1）。
+///
+/// - `nb ≤ planned`（本段自算上限，超预算分配必 OOM）；
+/// - `nb ≥ floor`（非超卖档 = `ceil(seq_tokens/page)`；两段取 min 后装不下
+///   上下文 = 两卡显存差太大，必须响亮拒而不是让首个请求撞墙）。
+fn check_nb(nb: usize, planned: usize, floor: usize, seq_tokens: usize) -> Result<()> {
+    if nb < floor {
+        return Err(ModelError::Msg(format!(
+            "流水线池: 两段取 min 后 nb={nb} 页 < 本段上下文下限 {floor} 页\
+             （seq_tokens={seq_tokens}）—— 两卡显存差太大装不下 max_context_length；\
+             修法：降 [runtime].max_context_length，或让两段层数/量化更均衡"
+        )));
+    }
+    if nb > planned {
+        return Err(ModelError::Msg(format!(
+            "流水线池: 给定 nb={nb} 页 > 本段预算上限 {planned} 页（不允许超预算分配）"
+        )));
+    }
+    Ok(())
+}
+
 impl StatePool {
     /// **单逻辑块(页)的设备字节**(账/搬运长度真源,坑册 §42):Σ 全注意力层
     /// (k+v) 每页实占字节。fp8 池以 U32 承载(1B/elem)⇒ 元素数 ÷4、元素宽 ×4
@@ -1832,6 +1853,54 @@ impl StatePool {
         prefill_chunk: usize,
     ) -> Result<StatePool> {
         let ctx = AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?;
+        Self::alloc_ctx(face, ctx).await
+    }
+
+    /// **本段池的 nb 规划**（纯 host，零设备动作；2026-12-13 B1）。
+    ///
+    /// 单一产地：`alloc` 内部也走 `AllocCtx::build`；流水线 boot 先各段
+    /// `plan_nb` → 交换取 `min` → [`Self::alloc_nb`] 按 min 分配（块号可共享）。
+    pub(crate) fn plan_nb(
+        dims: ModelDims,
+        layer_types: &[bool],
+        layer_windows: &[usize],
+        plan: &PoolPlan,
+        prefill_chunk: usize,
+    ) -> Result<usize> {
+        Ok(AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?.geom.nb)
+    }
+
+    /// **按外界给的 `nb` 分配**（流水线：两段都按 `min(nb_i)` 分配）。
+    ///
+    /// 两条判据（响亮拒，不静默夹）：
+    /// - `nb ≤ 本段自算上限`（否则必然 OOM）；
+    /// - `nb ≥ 本段上下文下限`（非超卖档 = `ceil(seq_tokens/page)`；否则
+    ///   两段取 min 后装不下 `max_context_length` —— 这是"两卡不等"的典型失败）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn alloc_nb<D: DeviceClient>(
+        face: &mut D,
+        dims: ModelDims,
+        layer_types: &[bool],
+        layer_windows: &[usize],
+        plan: &PoolPlan,
+        prefill_chunk: usize,
+        nb: usize,
+    ) -> Result<StatePool> {
+        let mut ctx = AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?;
+        let page = ctx.geom.page.max(1);
+        let floor = if ctx.plan.pool_overcommit {
+            1
+        } else {
+            ctx.seq_tokens.div_ceil(page)
+        };
+        check_nb(nb, ctx.geom.nb, floor, ctx.seq_tokens)?;
+        ctx.geom.nb = nb;
+        ctx.geom.nb_kv = nb;
+        Self::alloc_ctx(face, ctx).await
+    }
+
+    /// 池分配实体（`alloc` / `alloc_nb` 共用；`ctx.geom.nb` 已定）。
+    async fn alloc_ctx<D: DeviceClient>(face: &mut D, ctx: AllocCtx<'_>) -> Result<StatePool> {
         let t = std::time::Instant::now();
         let kv = KvBank::alloc(face, &ctx).await?;
         owl_shared::log_info!(
@@ -1845,7 +1914,7 @@ impl StatePool {
         let gdn = GdnBank::alloc(face, &ctx).await?;
         let draft = DraftBank::alloc(face, &ctx).await?;
         // 池 dtype 标签随实报(原硬写 "kv f16" 在 fp8 档说谎 —— 2026-10-13)
-        let kv_label = match plan.kv {
+        let kv_label = match ctx.plan.kv {
             owl_models::env::KvQuant::Fp8E4M3 => "kv fp8 e4m3",
             owl_models::env::KvQuant::Fp8E5M2 => "kv fp8 e5m2",
             owl_models::env::KvQuant::Int8 => "kv int8 (K int8 / V token-major / no shadow)",
@@ -4818,5 +4887,25 @@ mod qsa_cache_tests {
         assert_eq!(caches.len(), 2);
         assert_eq!(caches[0].0.shape().to_vec(), vec![4, 8, 1, 8]);
         assert_eq!(caches[0].1.shape().to_vec(), vec![2, 8, 1, 8]);
+    }
+}
+
+#[cfg(test)]
+mod pp_nb_tests {
+    use super::check_nb;
+
+    /// **两段取 min 的两条判据**（2026-12-13 B1）：低于上下文下限 / 高于本段
+    /// 预算上限都必须拒；合法区间必须放行。
+    #[test]
+    fn nb_bounds_are_loud() {
+        let planned = 64;
+        let floor = 32;
+        assert!(check_nb(32, planned, floor, 1024).is_ok(), "下限 = 合法");
+        assert!(check_nb(64, planned, floor, 1024).is_ok(), "上限 = 合法");
+
+        let e = check_nb(31, planned, floor, 1024).expect_err("低于下限必须拒");
+        assert!(e.to_string().contains("上下文下限"), "{e}");
+        let e = check_nb(65, planned, floor, 1024).expect_err("高于上限必须拒");
+        assert!(e.to_string().contains("预算上限"), "{e}");
     }
 }

@@ -11,9 +11,18 @@ use owl_models::ops::PlanNode;
 
 /// 执行设备域（单卡 = 1 rank；TP = 2 rank）。
 pub struct DeviceSet<D: DeviceClient> {
+    /// **主 rank**：单卡 = 唯一；TP = rank0；**PP = 末段**（head 侧）。
+    ///
+    /// 为什么 PP 把末段放主位：logits/token/采样/step 输入表都天然读 `dev`
+    /// ⇒ 段切分不必改任何读面；首段放 `peer`（只产 4 条流）。
     pub(crate) dev: RankDev<D>,
+    /// 次 rank：TP = rank1（镜像）；PP = 首段。
     pub(crate) peer: Option<RankDev<D>>,
     pub(crate) vlm_cache: [VlmMergedCache; 2],
+    /// **流水线段数**（1 = 单卡/TP；2 = PP）。
+    pub(crate) stages: usize,
+    /// **段间 hand-off**（仅 PP；`None` = 单卡/TP）。
+    pub(crate) link: Option<crate::parallel::link::StageLink>,
 }
 
 impl<D: DeviceClient> DeviceSet<D> {
@@ -22,7 +31,33 @@ impl<D: DeviceClient> DeviceSet<D> {
             dev,
             peer,
             vlm_cache: [VlmMergedCache::default(), VlmMergedCache::default()],
+            stages: 1,
+            link: None,
         }
+    }
+
+    /// **PP 装配**（首段 = dev，末段 = peer）。
+    ///
+    /// 为什么首段放主位：**PLE 的每步查表写槽**、KV 页表重写、step 输入表
+    /// 都是 `dev` 面；把它们保持原样，代价只是 logits/token 的读面改成
+    /// “PP 时读 peer”（见 [`Self::read_full_logits`] 等三个自适口）。
+    pub(crate) fn new_pipeline(
+        first: RankDev<D>,
+        last: RankDev<D>,
+        link: crate::parallel::link::StageLink,
+    ) -> Self {
+        Self {
+            dev: first,
+            peer: Some(last),
+            vlm_cache: [VlmMergedCache::default(), VlmMergedCache::default()],
+            stages: 2,
+            link: Some(link),
+        }
+    }
+
+    /// 是否流水线档（两段）。
+    pub(crate) fn is_pipeline(&self) -> bool {
+        self.stages > 1
     }
 }
 
@@ -103,6 +138,10 @@ impl<D: DeviceClient> DeviceSet<D> {
     /// ⚠️ **P1.1 词表切档下 `logits` 是半表**（本 rank 宽度 = `logits_vocab()`）；
     /// 要全表请用 [`Self::read_full_logits`]（唯一的“半表→全表”出口）。
     pub async fn read_output_f32(&mut self, name: &str) -> Result<Option<Vec<f32>>> {
+        // **PP**：输出（token/logits/cand）都在**末段**（peer）⇒ 自适路由。
+        if self.is_pipeline() {
+            return self.read_peer_output_f32(name).await;
+        }
         if !self.dev.graphs.session.has_output(name) {
             return Ok(None);
         }
@@ -132,6 +171,14 @@ impl<D: DeviceClient> DeviceSet<D> {
     ///   (与 merge 同一布局,索引已全局)。此前单卡没有这条路 ⇒ 采样档每步回读
     ///   整行(verify 是 `depth1` 行)logits,实测 **-25%** 解码。
     pub(crate) async fn read_session_cands(&mut self) -> Result<Option<Vec<Vec<(f32, u32)>>>> {
+        if self.is_pipeline() {
+            let peer = self.peer.as_mut().ok_or_else(|| {
+                owl_iface::contract::ModelError::EngineInvariant {
+                    what: "PP: 缺末段（peer）".into(),
+                }
+            })?;
+            return Self::cands_of(peer).await;
+        }
         if !self.dev.graphs.session.has_output("cand") {
             return Ok(None);
         }
@@ -145,6 +192,10 @@ impl<D: DeviceClient> DeviceSet<D> {
         Ok(Some(crate::exec::merge_sample_cands(&a, &b, 1, half)?))
     }
     pub(crate) async fn read_full_logits(&mut self, name: &str) -> Result<Vec<f32>> {
+        // **PP**：logits 只在末段；读面自适（调用点零改动）。
+        if self.is_pipeline() {
+            return self.read_peer_full_logits(name).await;
+        }
         let a = self.dev.graphs.session.read_output_f32(name).await?;
         if !self.head_split_active() {
             return Ok(a);
@@ -170,6 +221,37 @@ impl<D: DeviceClient> DeviceSet<D> {
         }
         Ok(Some(p.graphs.session.read_output_f32(name).await?))
     }
+    /// 会话图是否有某输出槽（PP 路由到末段）。
+    pub(crate) fn has_output(&self, name: &str) -> bool {
+        if self.is_pipeline() {
+            self.peer
+                .as_ref()
+                .is_some_and(|p| p.graphs.session.has_output(name))
+        } else {
+            self.dev.graphs.session.has_output(name)
+        }
+    }
+
+    /// **末段（peer）的全表 logits**（PP；无词表切 —— PP v1 拒 `tp_vocab_split`）。
+    pub(crate) async fn read_peer_full_logits(&mut self, name: &str) -> Result<Vec<f32>> {
+        let p = self
+            .peer
+            .as_mut()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "PP: 缺末段（peer）—— logits 读不到".into(),
+            })?;
+        p.graphs.session.read_output_f32(name).await
+    }
+
+    /// 单个 rank 的候选表解析（PP 的末段 / 单卡共用）。
+    async fn cands_of(r: &mut RankDev<D>) -> Result<Option<Vec<Vec<(f32, u32)>>>> {
+        if !r.graphs.session.has_output("cand") {
+            return Ok(None);
+        }
+        let a = r.graphs.session.read_output_f32("cand").await?;
+        Ok(Some(crate::exec::parse_local_cands(&a)))
+    }
+
     /// 切"合批 spec 是否可用"（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
     /// 顺带清 `batch_verify_disabled` 闩锁（否则上一臂的防呆门会污染下一臂）。
     pub fn set_batch_spec_enabled(&mut self, on: bool) {
@@ -689,7 +771,136 @@ impl<D: DeviceClient> DeviceSet<D> {
     }
 }
 
+/// ## ⚠️ 临时诊断面（A6 定位，2026-12-15；**A6 结案时整段删除**）：
+/// 一步结束后**一次性**回读：每 QSA 层 "本 turn 全链 K 页" 的 FNV + 每 GDN 层
+/// conv_v/rec 的 slot 行 FNV → stderr。跨进程对拍 ⇒ 首个不同的层。
+/// **非掩蔽**：只在步末 D2H（不是每 launch），不会像 law/taps 那样把竞态压掉。
+async fn probe_layer_fnv<D: DeviceClient>(
+    r: &mut RankDev<D>,
+    memory: &crate::running::Memory,
+    sid: u64,
+    kv_slot: u32,
+    gdn_slot: usize,
+    side: &str,
+    tag: &str,
+) -> Result<()> {
+    use owl_models::ops::Op;
+    let geom = &r.pool.geom;
+    let page = geom.page.max(1);
+    let esize = if geom.is_fp8() || geom.is_int8() {
+        1
+    } else {
+        geom.dims.dtype.size_bytes()
+    };
+    let row_bytes = geom.dims.hkv * geom.dims.hd * esize;
+    let page_bytes = row_bytes * page;
+    let chain = {
+        let s = memory.bank.session(sid)?;
+        s.block_table.clone()
+    };
+    if let Ok(txt) = std::env::var("OWL_DIAG_LAYER_FNV") {
+        let _ = std::fs::write(
+            format!("/tmp/kdbg/bt-{side}-{tag}.txt"),
+            format!("{txt} {:?}\n", chain),
+        );
+    }
+    let fnv = |b: &[u8]| {
+        b.iter().fold(0xcbf29ce484222325u64, |a, &x| {
+            (a ^ x as u64).wrapping_mul(0x100000001b3)
+        })
+    };
+    // **已写满的中段页**（整页 32 行都由本轮写入 ⇒ 不含陈旧尾巴）：
+    // 若它们跨轮就不同 ⇒ 分歧在本层之前（输入侧），而不是"本层自己的输出"。
+    // **全链每页**都要比（A6 要的是"首个不同的层"，页级粒度越高越灵敏）
+    let mut probes: Vec<(String, u32)> = Vec::new();
+    for (pi, b) in chain.iter().enumerate() {
+        probes.push((format!("p{pi}"), *b));
+    }
+    let _ = kv_slot;
+    for (kvi, (k, _v)) in r.pool.kv_caches().iter().enumerate() {
+        let mut total = 0xcbf29ce484222325u64;
+        let Op::Block { id } = k.op() else { continue };
+        let src = owl_iface::contract::Bytes::new(
+            *id,
+            page_bytes / 4,
+            owl_iface::contract::Dtype::U32,
+            0,
+        );
+        for (_ptag, blk) in probes.iter() {
+            let mut buf = vec![0u8; page_bytes];
+            r.graphs
+                .session
+                .face_mut()
+                .dtoh_at(&src, *blk as usize * page_bytes, &mut buf)
+                .await?;
+            total = (total ^ fnv(&buf)).wrapping_mul(0x100000001b3);
+        }
+        eprintln!("[a6L] {tag} {side} k{kvi} fnv={total:016x} pages={}", probes.len());
+    }
+    // **QSA 池内容**（compressed / carry）：判定"漂移是写侧变了还是读侧变错地址"。
+    if let Some(q) = r.pool.qsa_layer_caches() {
+        for (i, l) in q.iter().enumerate() {
+            for (tag2, t) in [("cmp", &l.compressed), ("car", &l.carry), ("carlen", &l.carry_len)] {
+                let Op::Block { id } = t.op() else { continue };
+                let n: usize = t.shape().iter().product();
+                let nb = n * t.dtype().size_bytes();
+                let src = owl_iface::contract::Bytes::new(
+                    *id,
+                    nb / 4,
+                    owl_iface::contract::Dtype::U32,
+                    0,
+                );
+                let mut buf = vec![0u8; nb];
+                r.graphs
+                    .session
+                    .face_mut()
+                    .dtoh_at(&src, 0, &mut buf)
+                    .await?;
+                eprintln!("[a1] {tag} {side} q{i}/{tag2} fnv={:016x}", fnv(&buf));
+                if i == 0 && tag2 == "cmp" {
+                    // 池原文 + 块表落盘：离线核对"读者地址 ⊂ 写者地址"
+                    let _ = std::fs::write(format!("/tmp/kdbg/cmp-{side}-{tag}.bin"), &buf);
+                }
+            }
+        }
+    }
+    for (gi, g) in r.pool.gdn_caches().iter().enumerate() {
+        for (name, t) in [("cv", &g.conv_v), ("rec", &g.rec)] {
+            let Op::Block { id } = t.op() else { continue };
+            let shape = t.shape().to_vec();
+            let row_elems: usize = shape[1..].iter().product();
+            let n = row_elems * t.dtype().size_bytes();
+            let src = owl_iface::contract::Bytes::new(*id, n / 4, t.dtype(), 0);
+            let mut buf = vec![0u8; n];
+            r.graphs
+                .session
+                .face_mut()
+                .dtoh_at(&src, gdn_slot * n, &mut buf)
+                .await?;
+            eprintln!("[a1] {tag} {side} g{gi}/{name} fnv={:016x}", fnv(&buf));
+        }
+    }
+    Ok(())
+}
+
 impl<D: DeviceClient> DeviceSet<D> {
+    /// **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：逐 rank 把当前槽的 K 页 + GDN 状态打 stderr
+    /// 并落 `fnv`/块表 —— A1/A6/A7 定位「首个分歧层」用；关档零成本。
+    pub(crate) async fn probe_layer_fnv_all(
+        &mut self,
+        memory: &crate::running::Memory,
+        sid: u64,
+        kv_slot: u32,
+        gdn_slot: usize,
+        tag: &str,
+    ) -> Result<()> {
+        probe_layer_fnv(&mut self.dev, memory, sid, kv_slot, gdn_slot, "dev", tag).await?;
+        if let Some(p) = self.peer.as_mut() {
+            probe_layer_fnv(p, memory, sid, kv_slot, gdn_slot, "peer", tag).await?;
+        }
+        Ok(())
+    }
+
     /// **prefill 收割半(主 rank)**:读 token + 记账 + seed 落地(host 写只在主 rank)
     pub(crate) async fn harvest_prefill(
         &mut self,
@@ -699,7 +910,18 @@ impl<D: DeviceClient> DeviceSet<D> {
         boot_seq: u64,
     ) -> Result<Option<u32>> {
         let Some(t) = tail else { return Ok(None) };
-        let h = self.dev.prefill_harvest(t, true).await?;
+        // **PP**：tail 由末段（peer）产出 ⇒ 收割也在末段。
+        let h = if self.is_pipeline() {
+            self.peer
+                .as_mut()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "PP: 缺末段（peer）—— prefill tail 收不到".into(),
+                })?
+                .prefill_harvest(t, true)
+                .await?
+        } else {
+            self.dev.prefill_harvest(t, true).await?
+        };
         // P1.1:词表切档的设备 token 只是**半表局部** argmax ⇒ 用发布进会话图槽的
         // 末行半表(两 rank)拼接出全表,host argmax 重算。
         // 未切档 = 设备 token 原值(逐字节等价)。

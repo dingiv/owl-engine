@@ -84,6 +84,18 @@ pub struct BankPlan {
     /// **TP world**(2026-10-20):宿主腿每条链占 `world` 个平面
     /// (单卡 1;双 rank 2 ⇒ 单链宿主字节 = world × 单页,**预算语义不变**)。
     pub world: usize,
+    /// **流水线段数**（PP；2026-12-13 B1）：1 = 单段 / TP 双 rank 镜像；
+    /// 2 = layer split（两块设备池）。
+    ///
+    /// 为什么 store 要知道：块账（`Rel`/`BlockLeg`）是**单本**的，而
+    /// 双段的宿主腿/盘腿要各自一本 —— 未接线前必须在这里**响亮拒**，
+    /// 不能拿单本的字节数去算两段的预算。
+    pub stages: usize,
+    /// **每段每页字节**（`stages > 1` 时长度必须 == `stages`；空 = 单段）。
+    ///
+    /// `block_bytes` 仍是**保守口径**（= 两者 max），预算/宿主账用它；
+    /// 本字段只给诊断与“两段差多少显存”的账（v1 两段 `nb` 取 min）。
+    pub stage_block_bytes: Vec<usize>,
 }
 
 /// **同会话前缀查询的产物**（`Store::session_prefix_hit`）。
@@ -220,9 +232,57 @@ pub struct Store {
     /// 关着 ⇒ 会话永不复用（HTTP 无状态档）⇒ 临时会话的草稿链 turn 末即还
     /// （单链容量的 MTP 页池不容许死链堆积，见 §41.7）。
     prefix_reuse: bool,
+    /// **每段每页字节**（PP；空 = 单段）。只读诊断面（见 [`BankPlan`]）。
+    stage_block_bytes: Vec<usize>,
+}
+
+/// **双段（layer split）的账本边界**（2026-12-13 B1；纯校验，可单测）。
+///
+/// 块账是单本的；宿主腿/盘腿/TP 平面都假定“一条链 = 一本账”。双段要么两本账，
+/// 要么两段同 `nb` 且只用设备池 —— v1 选后者，未接线的组合必须在这里响亮拒。
+fn check_stage_accounting(plan: &BankPlan) -> Result<()> {
+    if plan.stages <= 1 {
+        return Ok(());
+    }
+    if plan.world > 1 {
+        return Err(ModelError::Msg(format!(
+            "store: stages={} × world={} 未接线（TP×PP 组合）；双段必须是 world = 1",
+            plan.stages, plan.world
+        )));
+    }
+    if plan.host_bytes > 0 {
+        return Err(ModelError::Msg(format!(
+            "store: stages={} 时宿主腿未接线（host_bytes={}）；\
+             layer split v1 只接设备池，请把 store.ram_pool_size 设为 0",
+            plan.stages, plan.host_bytes
+        )));
+    }
+    if plan.stage_block_bytes.len() != plan.stages {
+        return Err(ModelError::Msg(format!(
+            "store: stages={} 但 stage_block_bytes 长了 {}（两段必须各报一页字节）",
+            plan.stages,
+            plan.stage_block_bytes.len()
+        )));
+    }
+    // 块账只描述**主位（首段）**那本腿；`stage_block_bytes` 里第 0 项必须与它一致，
+    // 其余段只作诊断（两段每页字节天然不同：各自只含本段层）。
+    let primary = plan.stage_block_bytes.first().copied().unwrap_or(0);
+    if plan.block_bytes != primary {
+        return Err(ModelError::Msg(format!(
+            "store: block_bytes={} ≠ stage_block_bytes[0]={}（块账口径 = 主位池；\
+             其余段只作诊断，不能拿来当保守上限 —— 会与 per-token 预算矛盾）",
+            plan.block_bytes, primary
+        )));
+    }
+    Ok(())
 }
 
 impl Store {
+    /// **每段每页字节**（PP；单段/TP = 空）。诊断/预算口径（见 [`BankPlan`]）。
+    pub fn stage_block_bytes(&self) -> &[usize] {
+        &self.stage_block_bytes
+    }
+
     /// 只读：按 id 取会话账（唯一语义入口）。
     pub fn session(&self, id: u64) -> Result<&AgentSession> {
         self.sessions.session(id)
@@ -851,6 +911,7 @@ impl Store {
         mtp_layout: Option<PoolLayout>,
         ledger: crate::SharedLedger,
     ) -> Result<Self> {
+        check_stage_accounting(&plan)?;
         // **缓存容量 = 整池**(2026-10-22 用户令:删 `prefix_cache_share`)。
         // 前缀缓存可以持有全部设备页 + 宿主槽;新请求进来时按
         // `KvStore::ensure_for_len` 逐出设备叶 → 宿主,宿主不够再走磁盘。
@@ -898,6 +959,7 @@ impl Store {
             sessions: SessionStore::new(MtpStore::new(leg_mtp, mtp_ring)),
             rel,
             prefix_reuse: plan.prefix_cache,
+            stage_block_bytes: plan.stage_block_bytes,
         })
     }
 

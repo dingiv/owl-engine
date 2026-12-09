@@ -40,7 +40,7 @@ const SMALL_TAIL_ALIGN_SKIP_PAGES: usize = 4;
 /// 尾块合并的**档位安全上限**：128 只给 1024 块档（3080 现役；1024+128
 /// 的激活工作区仍在 20G 稳定线内）。2048 档继续 0 —— 2048+512 会贴 OOM 边，
 /// 不拿 3090/大块档做未经复测的越界。
-fn prefill_tail_merge_for(chunk_cfg: usize) -> usize {
+pub(crate) fn prefill_tail_merge_for(chunk_cfg: usize) -> usize {
     if chunk_cfg <= 1024 {
         crate::engine::PREFILL_TAIL_MERGE
     } else {

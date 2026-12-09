@@ -205,6 +205,42 @@ pub trait CausalModel: Send + Sync {
     }
     fn forward(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;
     fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;
+    /// **段入口（PP）：ids → 本段末的 4 条 HC 流**（不 mix、不算 head）。
+    ///
+    /// 默认 = 响亮拒（只有实现过层切的模型能当 pipeline 的段）。
+    fn streams_from_ids(
+        &self,
+        _ids: &TensorOps,
+        _ctx: &ForwardCtx,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        Err(ModelError::Msg(
+            "当前模型不支持层切段（CausalModel::streams_from_ids 未实现）".into(),
+        ))
+    }
+
+    /// **段入口（PP）：从上一段的 4 条 HC 流继续**，返回本段末的 4 条流。
+    fn streams_from_hc(
+        &self,
+        _hc: &[TensorOps],
+        _ctx: &ForwardCtx,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        Err(ModelError::Msg(
+            "当前模型不支持层切段（CausalModel::streams_from_hc 未实现）".into(),
+        ))
+    }
+
+    /// **末段出口（PP）：4 条 HC 流 → final HC 混合后的 hidden**（lm_head 之前）。
+    fn hidden_from_streams(
+        &self,
+        _hc: &[TensorOps],
+        _tokens: usize,
+        _ctx: &ForwardCtx,
+    ) -> Result<TensorOps, ModelError> {
+        Err(ModelError::Msg(
+            "当前模型不支持层切段（CausalModel::hidden_from_streams 未实现）".into(),
+        ))
+    }
+
     /// DFlash2 层输出 taps（Qwen35 专属；Qwen4 返回空/毒化）。
     fn tapped_hidden(
         &self,
@@ -480,6 +516,7 @@ impl Model {
         gi: usize,
     ) -> ForwardCtx<'a> {
         ForwardCtx {
+            hc: None,
             tokens: ctx.tokens,
             kind: ctx.kind,
             pos: ctx.pos,

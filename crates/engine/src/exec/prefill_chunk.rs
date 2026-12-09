@@ -365,6 +365,10 @@ pub(crate) struct ChunkHost<'a> {
     /// 本 turn 是否剔除了图片/pad（true = 禁止走整 chunk 延迟 encode；
     /// 延迟账只存 target base，compact base 不同）。
     pub(crate) draft_compact: bool,
+    /// **段入口（PP）**：`Some` ⇒ 本 chunk 从这 `hc_count` 条流继续（stage1）。
+    pub(crate) hc_in: Option<&'a [TensorOps]>,
+    /// **段出口（PP）**：`Some` ⇒ stage0 把本 chunk 末的 4 条流写进这里（不跑 head）。
+    pub(crate) hc_out: Option<&'a mut Vec<Bytes>>,
 }
 
 impl ChunkHost<'_> {
@@ -859,8 +863,55 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         //   `OWL_QWEN4_NANPROBE=taps` → 再把层间 tap 挂进同一次 eval（多核，可能掩病）
         let probe_mode = crate::exec::nanprobe::Mode::get();
         // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后（层号 ≤ 15 才够槽）。
-        let probe_tap_ids: Option<[usize; 6]> =
-            (probe_mode == crate::exec::nanprobe::Mode::Taps).then_some([1, 101, 2, 102, 3, 103]);
+        let probe_tap_ids: Option<[usize; 6]> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
+            .then_some([1, 101, 2, 102, 3, 103]);
+        // **段入口/出口（PP；2026-12-13 M2）**：
+        // - stage1：`host.hc_in` = 上一段 4 条流 → `ctx.hc`（模型从流起）；
+        // - stage0：本 chunk 走 `streams_from_ids`，把 4 条流交给 caller
+        //   （hand-off），**不跑 head**。
+        if host.hc_in.is_some() {
+            ctx.hc = host.hc_in;
+        }
+        if self.role == owl_models::layers::qwen4::StageRole::First {
+            if host.hc_in.is_some() {
+                return Err(ModelError::Msg(
+                    "prefill: 首段不应同时收到段入口流（hc_in）".into(),
+                ));
+            }
+            let streams = self.boot.model.streams_from_ids(&ci.ids_t, &ctx)?;
+            // **每流落成独立块**（同图侧）：HC 融合把 4 条流写成同一块的 4 个
+            // 视图，直接当根求值会 4 次拿到**同一段列**（段间载荷全成 stream0）。
+            let ones: Vec<TensorOps> = streams
+                .iter()
+                .map(|s| owl_models::layers::concat_rows(&[s], t, d.hidden))
+                .collect();
+            let roots: Vec<&TensorOps> = ones.iter().collect();
+            let env = self.env();
+            let face = self.graphs.session.face_mut();
+            let outs = owl_models::interpreters::eval_ops_multi_scoped_env(
+                &roots,
+                face,
+                env,
+                self.boot.tp.as_ref(),
+            )
+            .await?;
+            if outs.len() != streams.len() {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "prefill 首段: 根数 {} ≠ 流数 {}",
+                        outs.len(),
+                        streams.len()
+                    ),
+                });
+            }
+            let slot = host.hc_out.as_deref_mut().ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: "prefill 首段: caller 未给 hc_out（段间 hand-off 无处落）".into(),
+                }
+            })?;
+            *slot = outs;
+            return Ok(None);
+        }
         if is_last {
             // E3:末行设备 argmax(4B 回读,免 [T,V] 大 dtoh)。
             // E5-M5:树一 = hidden_full 根([T, hidden] 存活 → prefill

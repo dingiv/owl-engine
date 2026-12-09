@@ -1328,6 +1328,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 staging_mb: inp.load.staging_mb,
                 dump: false,
                 mtp: false,
+                stage: None,
             };
             owl_models::interpreters::eval_load(&dr, face, &dr.tables(), &ctx).await?;
             Some(Arc::new(dr))
