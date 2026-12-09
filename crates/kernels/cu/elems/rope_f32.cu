@@ -138,3 +138,54 @@ extern "C" __global__ void owl_derope_half_partial_f16(
         }
     }
 }
+
+// ── q/k 双路 rope（2026-12-13）：同 `owl_rope_half_partial_f16` 的逐元素算式，
+//    一次发射写 q 与 k（Qwen4 全层每层两发 → 一发）。逐位相等由单元台子
+//    `rope_dual_bench` 钉住（同 cos/sin/pos/head_dim，q/k 各用自己的 heads）。
+// 前提：block = tokens、blockDim = 128、pos 为 [tokens]（f32 数值过线）。
+extern "C" __global__ void owl_rope_half_partial_dual_f16(
+    const __half* xq, const __half* xk,
+    const __half* cos_t, const __half* sin_t, const float* pos,
+    size_t q_heads, size_t k_heads, size_t head_dim, size_t half,
+    __half* oq, __half* ok) {
+    const unsigned int t = blockIdx.x;
+    const unsigned int p = (unsigned int)pos[t];
+    const __half* c = cos_t + (unsigned long long)p * half;
+    const __half* s = sin_t + (unsigned long long)p * half;
+    // q 段
+    for (unsigned int idx = threadIdx.x; idx < q_heads * half; idx += blockDim.x) {
+        const unsigned int h = idx / half;
+        const unsigned int i = idx % half;
+        const __half* xs = xq + ((unsigned long long)t * q_heads + h) * head_dim;
+        __half* od = oq + ((unsigned long long)t * q_heads + h) * head_dim;
+        const float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
+        const float cf = __half2float(c[i]), sf = __half2float(s[i]);
+        od[i] = __float2half(a * cf - b * sf);
+        od[i + half] = __float2half(b * cf + a * sf);
+    }
+    for (unsigned int h = 0; h < q_heads; ++h) {
+        const __half* xs = xq + ((unsigned long long)t * q_heads + h) * head_dim;
+        __half* od = oq + ((unsigned long long)t * q_heads + h) * head_dim;
+        for (unsigned int d = 2 * half + threadIdx.x; d < head_dim; d += blockDim.x) {
+            od[d] = xs[d];
+        }
+    }
+    // k 段（同式，独立 heads）
+    for (unsigned int idx = threadIdx.x; idx < k_heads * half; idx += blockDim.x) {
+        const unsigned int h = idx / half;
+        const unsigned int i = idx % half;
+        const __half* xs = xk + ((unsigned long long)t * k_heads + h) * head_dim;
+        __half* od = ok + ((unsigned long long)t * k_heads + h) * head_dim;
+        const float a = __half2float(xs[i]), b = __half2float(xs[i + half]);
+        const float cf = __half2float(c[i]), sf = __half2float(s[i]);
+        od[i] = __float2half(a * cf - b * sf);
+        od[i + half] = __float2half(b * cf + a * sf);
+    }
+    for (unsigned int h = 0; h < k_heads; ++h) {
+        const __half* xs = xk + ((unsigned long long)t * k_heads + h) * head_dim;
+        __half* od = ok + ((unsigned long long)t * k_heads + h) * head_dim;
+        for (unsigned int d = 2 * half + threadIdx.x; d < head_dim; d += blockDim.x) {
+            od[d] = xs[d];
+        }
+    }
+}

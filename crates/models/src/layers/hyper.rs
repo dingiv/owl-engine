@@ -24,8 +24,8 @@
 //! 会显式毒化而不是静默走错核。
 
 use crate::contract::Dtype;
-use crate::layers::{narrow_strided, scale16};
 use crate::layers::linear::Linear;
+use crate::layers::{narrow_strided, scale16};
 use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, Weight};
 use crate::ops::SemanticKernel;
 use crate::TensorOps;
@@ -334,9 +334,10 @@ impl HyperConnection {
         if fuse && self.hc == 4 {
             if let Some(bw) = self.block_inject.as_ref() {
                 if let Some((mixed, inj)) =
-                    self.up.forward_g32_up_mix(&low, &normed, &bw.decl(), self.hidden)
+                    self.up
+                        .forward_g32_up_mix(&low, &normed, &bw.decl(), self.hidden)
                 {
-                // 4 个句柄指向同一张 [HC,T] 标量表（与 HcInject 档同约定）
+                    // 4 个句柄指向同一张 [HC,T] 标量表（与 HcInject 档同约定）
                     return HyperMix {
                         mixed,
                         injection: Some(vec![inj; self.hc]),
@@ -447,49 +448,49 @@ impl HyperConnection {
             Some(v)
         } else {
             self.block_inject.as_ref().map(|bw| {
-            let b = bw.decl();
-            if fuse {
-                // **输出 [HC, T] 标量表**（2026-12-09）：每 (c,token) 一个标量，
-                // 广播交给 `hc_combine4` 在寄存器里做 —— 旧版把它写成
-                // [HC,T,H] 的 16.8 MB 平面，是 `hc_inject` 25.7 ms 的主因。
-                let out = TensorOps::call(SemanticKernel::HcInject)
-                    .arg(&normed)
-                    .arg(&b)
-                    .arg_usize(t)
-                    .arg_usize(self.hidden)
-                    .arg_usize(self.hc)
-                    .aux(&[t, self.hidden, self.hc])
-                    .with_shape(dt, vec![self.hc, t]);
-                // 四个句柄指向**同一张 [HC,T]** 标量表：核按 `c*T` 自行取行，
-                // 不再需要 per-stream 的 [T] 视图（那样反而丢掉 rank 2）。
-                return vec![out; self.hc];
-            }
-            if dt == Dtype::F16 {
-                // **通用链**（hc ≠ 4）：整条 `normed` 一行点积 → [T,hc] → /hc →
-                // sigmoid → ×2 → 按列广播（融合核只是把这串收成 1 发）。
-                let logits = normed.matmul_nt(&b);
-                let g = scale16(&scale16(&logits, 1.0 / self.hc as f32).sigmoid(), 2.0);
-                return (0..self.hc)
-                    .map(|c| {
-                        let gc = narrow_strided(&g, t, self.hc, c, 1, vec![t, 1]);
-                        TensorOps::call(SemanticKernel::HeadGateExpand)
-                            .arg(&gc)
-                            .arg_usize(t * self.hidden)
-                            .arg_usize(self.hidden)
-                            .with_shape(dt, vec![t, self.hidden])
+                let b = bw.decl();
+                if fuse {
+                    // **输出 [HC, T] 标量表**（2026-12-09）：每 (c,token) 一个标量，
+                    // 广播交给 `hc_combine4` 在寄存器里做 —— 旧版把它写成
+                    // [HC,T,H] 的 16.8 MB 平面，是 `hc_inject` 25.7 ms 的主因。
+                    let out = TensorOps::call(SemanticKernel::HcInject)
+                        .arg(&normed)
+                        .arg(&b)
+                        .arg_usize(t)
+                        .arg_usize(self.hidden)
+                        .arg_usize(self.hc)
+                        .aux(&[t, self.hidden, self.hc])
+                        .with_shape(dt, vec![self.hc, t]);
+                    // 四个句柄指向**同一张 [HC,T]** 标量表：核按 `c*T` 自行取行，
+                    // 不再需要 per-stream 的 [T] 视图（那样反而丢掉 rank 2）。
+                    return vec![out; self.hc];
+                }
+                if dt == Dtype::F16 {
+                    // **通用链**（hc ≠ 4）：整条 `normed` 一行点积 → [T,hc] → /hc →
+                    // sigmoid → ×2 → 按列广播（融合核只是把这串收成 1 发）。
+                    let logits = normed.matmul_nt(&b);
+                    let g = scale16(&scale16(&logits, 1.0 / self.hc as f32).sigmoid(), 2.0);
+                    return (0..self.hc)
+                        .map(|c| {
+                            let gc = narrow_strided(&g, t, self.hc, c, 1, vec![t, 1]);
+                            TensorOps::call(SemanticKernel::HeadGateExpand)
+                                .arg(&gc)
+                                .arg_usize(t * self.hidden)
+                                .arg_usize(self.hidden)
+                                .with_shape(dt, vec![t, self.hidden])
+                        })
+                        .collect();
+                }
+                // 非 F16：injection 广播只有 F16 核；逐 stream 响亮毒化。
+                (0..self.hc)
+                    .map(|_| {
+                        TensorOps::poisoned(
+                            dt,
+                            vec![t, self.hidden],
+                            "HyperConnection: injection 广播目前只有 F16 核",
+                        )
                     })
-                    .collect();
-            }
-            // 非 F16：injection 广播只有 F16 核；逐 stream 响亮毒化。
-            (0..self.hc)
-                .map(|_| {
-                    TensorOps::poisoned(
-                        dt,
-                        vec![t, self.hidden],
-                        "HyperConnection: injection 广播目前只有 F16 核",
-                    )
-                })
-                .collect()
+                    .collect()
             })
         };
 
@@ -836,7 +837,9 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         let first = a.iter().zip(&b).position(|(x, y)| x != y);
-        eprintln!("[rmsnorm-concat4] T={T} H={H} HC={HC}: max|diff| = {worst:.8} first_bad = {first:?}");
+        eprintln!(
+            "[rmsnorm-concat4] T={T} H={H} HC={HC}: max|diff| = {worst:.8} first_bad = {first:?}"
+        );
         if let Some(i) = first {
             let (t, col) = (i / (4 * H), i % (4 * H));
             eprintln!(
@@ -891,7 +894,14 @@ mod tests {
             .collect();
 
         let mut gpu = gpu_client().await;
-        let h = HyperConnection::new(HyperRole::Attention, hc, hidden, lowrank, 1e-6, QuantPlan::F16);
+        let h = HyperConnection::new(
+            HyperRole::Attention,
+            hc,
+            hidden,
+            lowrank,
+            1e-6,
+            QuantPlan::F16,
+        );
         let src = Src::from([
             ("attn_hyper_connection.hc_norm".to_string(), norm.clone()),
             (
@@ -912,6 +922,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 ..Default::default()
             },
@@ -996,7 +1007,14 @@ mod tests {
             .collect();
 
         let mut gpu = gpu_client().await;
-        let h = HyperConnection::new(HyperRole::Attention, hc, hidden, lowrank, 1e-6, QuantPlan::F16);
+        let h = HyperConnection::new(
+            HyperRole::Attention,
+            hc,
+            hidden,
+            lowrank,
+            1e-6,
+            QuantPlan::F16,
+        );
         let src = Src::from([
             ("attn_hyper_connection.hc_norm".to_string(), norm.clone()),
             (
@@ -1017,6 +1035,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 ..Default::default()
             },
@@ -1066,10 +1085,15 @@ mod tests {
             .collect();
         let block_node = TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(&block));
         let raw_comb = TensorOps::call(SemanticKernel::HcCombine)
-            .arg(&streams[0]).arg(&streams[1]).arg(&streams[2]).arg(&streams[3])
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
             .arg(&block_node)
             .arg(&inj_nodes[0])
-            .arg_i32(rows as i32).arg_i32(hidden as i32).arg_i32(hc as i32)
+            .arg_i32(rows as i32)
+            .arg_i32(hidden as i32)
+            .arg_i32(hc as i32)
             .aux(&[rows, hidden, hc])
             .with_shape(Dtype::F16, vec![hc, rows, hidden]);
         let cv = harvest_f16(&mut gpu, &raw_comb).await;
@@ -1170,7 +1194,14 @@ mod tests {
         let want_injection = st_read(&outp, "injection");
 
         let mut gpu = gpu_client().await;
-        let h = HyperConnection::new(HyperRole::Attention, hc, hidden, lowrank, eps, QuantPlan::F16);
+        let h = HyperConnection::new(
+            HyperRole::Attention,
+            hc,
+            hidden,
+            lowrank,
+            eps,
+            QuantPlan::F16,
+        );
         let src = Src::from([
             ("attn_hyper_connection.hc_norm".to_string(), norm.clone()),
             (
@@ -1191,6 +1222,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 ..Default::default()
             },

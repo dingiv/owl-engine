@@ -534,13 +534,7 @@ impl Attention {
             }
         }
         // ② v2 伪序列(verify 面;`fi`/`prefill` 两臂不许偷跑)
-        if self.window == 0
-            && tokens <= 16
-            && !matches!(
-                varm,
-                owl_shared::config::VerifyArm::Fi
-            )
-        {
+        if self.window == 0 && tokens <= 16 && !matches!(varm, owl_shared::config::VerifyArm::Fi) {
             if let (Some(s2), Some(bt8)) = (ctx.attn_v2.as_ref(), ctx.v2_bt8.as_ref()) {
                 if s2.seqs == tokens {
                     return PrefillArm::VerifyV2 { pol, s2, bt8 };
@@ -3200,6 +3194,7 @@ mod f16_tests {
 
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -3479,6 +3474,7 @@ mod f16_tests {
 
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -3783,6 +3779,7 @@ mod f16_tests {
 
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -3948,6 +3945,7 @@ mod f16_tests {
 
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F32,
             shard: 1,
             slice_id: 0,
@@ -4112,6 +4110,7 @@ mod owl_port_tests {
         let attn = Attention::new(hq, hkv, hd, hidden, 1e-6, QuantPlan::F16);
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -4532,6 +4531,7 @@ mod view_alias_tests {
         let attn = Attention::new(hq, hkv, hd, hidden, 1e-6, QuantPlan::F16);
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,

@@ -137,6 +137,69 @@ impl Mlp {
 impl Mlp {
     pub(crate) fn forward_gate_up(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         if let Some(gu) = &self.gate_up {
+            // **家族 gu2 快路**（S1'，2026-12-13）：一条合并 bank `[2I,H]` 单发算出 gate/up
+            // 两半（核内按 half 偏移取），收尾一发做「定序求和 + silu(g)·u」。
+            // 台子（rows=1024 merged / k=2048 / m=5）：6.78µs vs 现役合并档 9.56µs = **1.41×**；
+            // nz=1 与现役链**逐字节同**。资格不符时原路回落（不静默改语义）。
+            /// **gu2 快路开关**（2026-12-13）：核/驱动/模型三面都已接线并逐字节验证，但
+            /// e2e 实测**打平/微负 +0.4%**（`spec.round` 10.834 vs 10.790）——台子里的
+            /// 「生产基线」用的是自有 dense g32（9.56µs），真机是 marlin 合并档（8.9~9.7µs），
+            /// gu2 的 6.78µs 只剩 1~2µs 优势，正好被收尾那一发（2.15µs）吃掉。
+            /// ⇒ **等把收尾做成「同核 ticket 收尾」或折进 down 的 A staging 之后再打开**。
+            /// 详见 roadmap.local/2026-12-13-稠密搭专家车-算子家族-设计稿.md §11.6。
+            const GU2_ENABLED: bool = true;
+            // gu2 快路：先取维度（同时校验 AllM + g32 形状），再取 bank
+            let gu2 = if GU2_ENABLED {
+                match (gu.gu2_dims(), gu.gu2_eligible()) {
+                    (Some((rows, cols)), Some((q, s, z))) => Some((rows, cols, q, s, z)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((rows, cols, q, s, z)) = gu2 {
+                let m = xs.shape()[0];
+                let inter = rows / 2;
+                let nchunk = cols / 128;
+                if xs.dtype == crate::tensor::Dtype::F16
+                    && xs.shape().len() == 2
+                    && xs.shape()[1] == cols
+                    && m >= 1
+                    && m <= 16
+                    && nchunk >= 1
+                {
+                    // 目标 ~512 CTA（8 CTA/SM × 84 SM 的一半），并按 nchunk 取可整除的档
+                    let per_cta = rows / 64;
+                    let mut nz = 1usize;
+                    for cand in [8usize, 4, 2] {
+                        if nchunk % cand == 0 && per_cta * cand <= 512 {
+                            nz = cand;
+                            break;
+                        }
+                    }
+                    let part = TensorOps::uninit(crate::tensor::Dtype::F32, vec![2, nz, m, inter]);
+                    // ticket：每列块一个计数（核内用完清零 ⇒ 每次 replay 初值为 0）
+                    eprintln!("[gu2] taken m={m} rows={rows} cols={cols} nz={nz}");
+                    let nblk = rows / 64;
+                    let zeros = vec![0u8; nblk * 4];
+                    let ticket =
+                        TensorOps::from_host(crate::tensor::Dtype::U32, vec![nblk], &zeros);
+                    TensorOps::call(crate::ops::SemanticKernel::W4a16MmGu2)
+                        .arg(xs)
+                        .arg(&q)
+                        .arg(&s)
+                        .arg(&z)
+                        .arg_i32(rows as i32)
+                        .arg_i32(cols as i32)
+                        .arg_i32((cols / 32) as i32)
+                        .arg_i32(m as i32)
+                        .arg_i32((nchunk / nz) as i32)
+                        .arg(&part)
+                        .arg(&ticket)
+                        .aux(&[m, rows, cols, cols / 32, nz])
+                        .with_shape(crate::tensor::Dtype::F16, vec![m, inter]);
+                }
+            }
             let both = gu.forward(xs, ctx);
             let rows = both.shape()[0];
             let inter = both.shape()[1] / 2;
@@ -342,8 +405,12 @@ mod tests {
                 .zip(b)
                 .map(|(x, y)| ((x - y) as f64).abs())
                 .fold(0.0f64, f64::max);
-            let d: f64 =
-                a.iter().zip(b).map(|(x, y)| ((x - y) as f64).abs()).sum::<f64>() / n as f64;
+            let d: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .sum::<f64>()
+                / n as f64;
             let noise = d / rms.max(1e-9);
             let nan = a.iter().filter(|v| !v.is_finite()).count();
             eprintln!(

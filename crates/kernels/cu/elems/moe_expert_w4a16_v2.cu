@@ -34,15 +34,33 @@
 #include <cuda_fp16.h>
 typedef unsigned int uint32_t;
 
+// 紧凑 grid（见 MoE 入口的映射说明；驱动按 `n < e` 选 grid.y = n）
+#ifndef GUD_COMPACT
+#define GUD_COMPACT 0
+#endif
+// 最小驻留 block 数（寄存器上限旋钮；0 = 不指定）。ncu 判据：down 被
+// **寄存器限到 7 block/SM**（smem 可容 10）⇒ 占用率 47%，33% stall 在 smem scoreboard。
+#ifndef GUD_MINBLOCKS
+#define GUD_MINBLOCKS 0
+#endif
+#ifndef GUD_BN
 #define GUD_BN 32
+#endif
+// BK 可编译期覆写（台子扫参用：down 形状 k=512 单级 vs 两级）
+#ifndef GUD_BK
 #define GUD_BK 256   // 128 B/行 = 整 cache line；smem 8.6 KB ⇒ 6~7 CTA/SM
+#endif
 #define GUD_GROUPS (GUD_BK / 32)
 #define GUD_WSTRIDE (GUD_BK / 2 + 16)
+#ifndef GUD_ABM
 #define GUD_ABM 8
+#endif
 #define GUD_ASTRIDE (GUD_BK + 8)
 #define GUD_ACHUNKS (GUD_ABM * (GUD_BK / 8))
 #define GUD_WCHUNKS (GUD_BN * (GUD_BK / 32))
+#ifndef GUD_THREADS
 #define GUD_THREADS 128
+#endif
 
 __device__ __forceinline__ float gud_bf16_to_f(unsigned short bits) {
     return __uint_as_float((unsigned int)bits << 16);
@@ -140,6 +158,7 @@ __device__ __forceinline__ void gud_fetch_a(
 #define GUD_DBM 16
 #define GUD_DSTRIDE (GUD_BK + 8)   // 264 halves：`4·row` 错开 bank
 
+#if GUD_BK <= 256
 template <int SC_BF16, int ASG>
 __device__ __forceinline__ void gud_body_dense(
     const __half* __restrict__ xe,
@@ -273,6 +292,8 @@ __device__ __forceinline__ void gud_body_dense(
         }
     }
 }
+
+#endif // GUD_BK <= 256（dense body 的 smem 随 BK 放大：BK=512 会超 48 KiB）
 
 template <int SC_BF16, int ASG>
 __device__ __forceinline__ void gud_body(
@@ -507,7 +528,13 @@ __device__ __forceinline__ void gud_body_bk1(
 }
 
 // ① MoE grouped（生产 down 投影；scale = bf16）
+#if GUD_MINBLOCKS > 0
+extern "C" __global__ void __launch_bounds__(GUD_THREADS, GUD_MINBLOCKS)
+owl_moe_expert_gemm_w4a16_v2_f16(
+#else
 extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_moe_expert_gemm_w4a16_v2_f16(
+#endif
+
     const __half* __restrict__ xe,
     const float* __restrict__ off,
     const unsigned char* __restrict__ w,
@@ -517,8 +544,11 @@ extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_moe_expert_gemm_w4
     const unsigned* __restrict__ row_map,
     const float* __restrict__ src_row,
     __half* __restrict__ ye,
-    const int scatter, const int gsrc) {
-    const int ex = (int)blockIdx.y;
+    const int scatter_mode, const int gsrc) {
+    const bool scatter = (scatter_mode == 1);
+    const bool use_ids = (scatter_mode == 2);
+    // ids 作业表（scatter_mode=2：grid.y=n，ids 走 src_row 通道；down 的 src_row 本就不用）
+    const int ex = use_ids ? (int)src_row[blockIdx.y] : (int)blockIdx.y;
     if (ex >= e) return;
     const int start = (int)off[ex];
     const int end = (int)off[ex + 1];
@@ -535,10 +565,43 @@ extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_moe_expert_gemm_w4
                    nullptr, nullptr, 0, 0, ye);
 }
 
+#if GUD_COMPACT == 2
+// **ids 作业表档（台子验证用入口）**：grid.y = entries，ex 直接读 router ids。
+// 与生产入口同一 body/算术；差别只在 ex 的来源（O(1)，不做 O(E) 扫描）。
+extern "C" __global__ void __launch_bounds__(GUD_THREADS)
+owl_moe_expert_gemm_w4a16_v2_ids_f16(
+    const __half* __restrict__ xe,
+    const float* __restrict__ off,
+    const unsigned char* __restrict__ w,
+    const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ zp,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    const unsigned* __restrict__ row_map,
+    const float* __restrict__ src_row,
+    const float* __restrict__ expert_ids,
+    __half* __restrict__ ye,
+    const int scatter, const int gsrc) {
+    const int ex = (int)expert_ids[blockIdx.y];
+    if (ex >= e) return;
+    const int start = (int)off[ex];
+    const int end = (int)off[ex + 1];
+    if (start >= end || start >= n) return;
+    const int stop = (end < n) ? end : n;
+    const unsigned char* we = w + (size_t)ex * rows * (size_t)(cols / 2);
+    const unsigned short* se = s + (size_t)ex * rows * (size_t)groups;
+    const unsigned* ze = zp + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
+    gud_body<0, 0>(xe, we, se, ze, n, rows, cols, groups, start, stop,
+                   (scatter && row_map) ? row_map : nullptr,
+                   (gsrc && src_row) ? src_row : nullptr,
+                   nullptr, nullptr, 0, 0, ye);
+}
+#endif
+
 // ② dense 单矩阵（`hc up` 等装载期留了 g32 bank 的小矩阵；scale = **f16**）
 //    A 行 = 调用形状的 token 数（decode 5 / prefill chunk），按 8 行分块循环。
 // ⚠️ `w` 的线 dtype 是 **U32**（装载面的 nibble bank 与 marlin 臂共用同一源键
 // `{base}.packed_raw`，槽声明 = U32 `[rows, cols/8]`）；核内按字节看。
+#if GUD_BK <= 256
 extern "C" __global__ void __launch_bounds__(GUD_THREADS) owl_dense_gemm_w4a16_g32_f16(
     const __half* __restrict__ xe,
     const unsigned int* __restrict__ w,
@@ -584,3 +647,5 @@ owl_dense_gemm_w4a16_g32_add_shared_f16(
                        routed, sg, sg_stride, sg_col, ye);
     }
 }
+
+#endif // GUD_BK <= 256：dense 入口（缺 BK=512 档；down 走本文件 MoE 入口，dense 恒 256）

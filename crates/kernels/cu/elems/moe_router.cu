@@ -88,8 +88,10 @@ __device__ __forceinline__ unsigned long long owl_router_block_max(
 //   旧契约（行距 = e）等价于 `lstride = e`，历史调用全传 e。
 extern "C" __global__ void owl_moe_router_f32(
     const float* __restrict__ logits,  // [T, lstride]，前 E 列有效
-    float* __restrict__ out,           // [T, 2K]
-    const int t, const int e, const int lstride, const int k, const int norm_topk) {
+    int* __restrict__ scratch,         // cnt[E] | ticket[E]（use_scratch=1 时用；自清）
+    float* __restrict__ out,           // [T, 2K]（O 槽必须末位张量）
+    const int t, const int e, const int lstride, const int k, const int norm_topk,
+    const int use_scratch) {
     __shared__ float p[OWL_ROUTER_MAX_E];
     __shared__ unsigned char chosen[OWL_ROUTER_MAX_E];
     __shared__ float red[OWL_ROUTER_BLOCK / 32];
@@ -161,18 +163,12 @@ extern "C" __global__ void owl_moe_router_f32(
         int bi;
         owl_router_unkey(best, &bv, &bi);
         if (tid == 0) {
-            if (bi < 0 || bi >= e) {  // 没有候选（E < K 的病态配置）⇒ 空槽
-                bv = 0.0f;
-                bi = 0;
-            } else {
-                chosen[bi] = 1;
-            }
+            if (bi < 0 || bi >= e) { bv = 0.0f; bi = 0; } else { chosen[bi] = 1; }
             sel_val[j] = bv;
             sel_idx[j] = bi;
         }
         __syncthreads();
     }
-
     if (tid == 0) {
         float s = 0.0f;
         if (norm_topk) {
@@ -197,9 +193,38 @@ extern "C" __global__ void owl_moe_router_f32(
     // off[e] = 起始槽，off[E] = slots。
     // off 段写在**同一输出缓冲**的第三段（off[e]=起始槽、off[E]=slots）
     float* off = out + (size_t)2 * (size_t)t * (size_t)k;
-    // 计数**并行**（每线程管 e/blockDim 个 expert，各扫 k 次），
-    // 前缀和仍由 thread0 串行做（e ≤ 1024 个加法，~0.3µs），
-    // 与 `owl_moe_offsets_f32` 的整数结果逐位相同。
+    // **T>1 的全局 off（2026-12-13）**：旧版只统计本 CTA 的 token ⇒ 只能 T=1。
+    // use_scratch=1 时走「全局 cnt + ticket」：各 CTA 原子加本 token 的 k 个 id，
+    // `__threadfence()` 后抢票；第 t 个 CTA 做 E 步串行前缀并**自清** scratch。
+    // 整数计数与前缀序 ⇒ 与 `owl_moe_offsets_f32` 逐位相同。
+    if (use_scratch && scratch != nullptr) {
+        int* sc = scratch;                 // cnt[E] | ticket[E]
+        for (int j = tid; j < k; j += (int)blockDim.x) {
+            atomicAdd(&sc[sel_idx[j]], 1);
+        }
+        __threadfence();
+        __syncthreads();
+        __shared__ int ticket_old;
+        if (tid == 0) ticket_old = atomicAdd(&sc[e], 1);
+        __syncthreads();
+        if (ticket_old == t - 1) {
+            // 先把全局计数搬到 shared（并行），前缀仍串行 —— 否则 winner 的
+            // 256 次**串行全局读**（每读 ~20ns 依赖）会把这一发拖到 +5µs。
+            for (int i = tid; i < e; i += (int)blockDim.x) p[i] = (float)sc[i];
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                for (int i = 0; i < e; ++i) {
+                    off[i] = (float)acc;
+                    acc += (int)p[i];
+                }
+                off[e] = (float)acc;
+            }
+            for (int i = tid; i <= e; i += (int)blockDim.x) sc[i] = 0;  // 自清（并行）
+        }
+        return;
+    }
+    // 旧路（T=1 正确；T>1 只含本 CTA —— 模型仍调 offsets）
     for (int i = tid; i < e; i += (int)blockDim.x) {
         int cnt = 0;
         for (int j = 0; j < k; ++j) {

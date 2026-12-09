@@ -42,6 +42,7 @@
 
 #define OWL_MOE_MAX_E 1024
 
+
 // ── ① 每 expert 计数 + 前缀和 ─────────────────────────────────────────────
 extern "C" __global__ void owl_moe_offsets_f32(
     const float* __restrict__ ids,  // [n] 整数 f32
@@ -159,6 +160,42 @@ extern "C" __global__ void owl_moe_combine_f16(
     const int stride = nthreads * 8;
     const int col0 = (int)blockIdx.y * stride;
     const int nvec = h & ~7;
+    // **K=8 直线档**（生产 top_k 恒 8，2026-12-13）：先把 8 条 (pos,w) 全取出来，
+    // 再发 8 个独立的 uint4 载入 —— 通用写法的 `for j` 每轮都要先读 disp 才能算
+    // 地址，8 次载入被串成一条依赖链（本核只有 t 个块，延迟全暴露）。实测
+    // 2.96 → 2.50 µs/层（台子 `moe_control_bench`），累加序不变 ⇒ 逐位一致。
+    if (k == 8) {
+        int pos[8];
+        float w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            pos[j] = (int)disp[2 * n + row * 8 + j];
+            w[j] = disp[n + pos[j]];
+        }
+        for (int c = col0 + tid * 8; c < nvec; c += stride) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint4 v = *reinterpret_cast<const uint4*>(ye + (size_t)pos[j] * h + c);
+                const __half* hv = reinterpret_cast<const __half*>(&v);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] += w[j] * __half2float(hv[e]);
+            }
+            uint4 ov;
+            __half* ho = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) ho[e] = __float2half(acc[e]);
+            *reinterpret_cast<uint4*>(y + (size_t)row * h + c) = ov;
+        }
+        for (int c = nvec + col0 + tid; c < h; c += stride) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc += w[j] * __half2float(ye[(size_t)pos[j] * h + c]);
+            y[(size_t)row * h + c] = __float2half(acc);
+        }
+        return;
+    }
+    // 通用档（k ≠ 8）：保持原写法
     for (int c = col0 + tid * 8; c < nvec; c += stride) {
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int j = 0; j < k; ++j) {
@@ -187,4 +224,100 @@ extern "C" __global__ void owl_moe_combine_f16(
         }
         y[(size_t)row * h + c] = __float2half(acc);
     }
+}
+
+// ── ③ **单 CTA 融合**：直方图 + 前缀（off）+ 铺平（out/inv）一发（2026-12-13）
+// 动机：offsets（2.5µs）+ dispatch（1.7µs）→ 一发（省一次 launch + 一遍 ids 读）。
+// off 是**节点的真输出**（O 槽末位）；out/inv 按 `t_out` 槽由调用方给块
+// （同 `MoeWaveSplit` 的可用先例）。单 CTA + 串行 perm（n = T·K ≤ 64）⇒
+// 与两发的**输出逐字节相同**（整数直方图、i 升序 compaction）。
+extern "C" __global__ void owl_moe_dispatch_off_f32(
+    const float* __restrict__ ids,      // [n]
+    const float* __restrict__ weights,  // [n]
+    float* __restrict__ out,            // [3n]（token | weight | pos）
+    unsigned* __restrict__ inv,         // [n]（铺平位置 → entry）
+    float* __restrict__ off,            // [E+1]（O 槽，末位张量）
+    const int n, const int e, const int k) {
+    __shared__ unsigned int cnt[OWL_MOE_MAX_E];
+    __shared__ unsigned int curs[OWL_MOE_MAX_E];
+    __shared__ float s_ids[64];
+    __shared__ float s_w[64];
+    const int tid = (int)threadIdx.x;
+    for (int i = tid; i < e; i += (int)blockDim.x) cnt[i] = 0u;
+    // ids/weights 先并行搬 shared（n ≤ 64；串行全局读会每次 ~20ns → +5µs）
+    for (int i = tid; i < n && i < 64; i += (int)blockDim.x) {
+        s_ids[i] = ids[i];
+        s_w[i] = weights[i];
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        const int x = (int)((i < 64) ? s_ids[i] : ids[i]);
+        if (x >= 0 && x < e) atomicAdd(&cnt[x], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned int acc = 0u;
+        for (int i = 0; i < e; ++i) {
+            curs[i] = acc;
+            off[i] = (float)acc;
+            acc += cnt[i];
+        }
+        off[e] = (float)acc;
+        // 铺平：i 升序 ⇒ pos = off[id] + 之前同 id 的条数（= 游标自增）
+        for (int i = 0; i < n && i < 64; ++i) {
+            const int ex = (int)s_ids[i];
+            if (ex < 0 || ex >= e) continue;   // 越界 id 与旧核一致：不铺平
+            const unsigned int pos = curs[ex]++;
+            out[pos] = (float)(i / k);
+            out[n + pos] = s_w[i];
+            out[2 * n + i] = (float)pos;
+            inv[pos] = (unsigned int)i;
+        }
+    }
+}
+
+// ── ④ **rank 版 plan**：off 直接按「更小 id 的条数」算、perm 直接按排名写（2026-12-13）
+// 避开单 CTA 的**串行前缀/串行 perm**：n ≤ 64 时全部并行（每线程扫 n 次）。
+// 语义与 offsets+dispatch 逐字节相同：
+//   off[e] = #{i | id_i < e}；pos_i = #{j | id_j < id_i 或 (id_j==id_i 且 j<i)}。
+extern "C" __global__ void owl_moe_rank_plan_f32(
+    const float* __restrict__ ids,
+    const float* __restrict__ weights,
+    float* __restrict__ disp,       // [3n]
+    unsigned* __restrict__ inv,     // [n]
+    float* __restrict__ off,        // [E+1]（O 槽，末位）
+    const int n, const int e, const int k) {
+    __shared__ float s_ids[64];
+    __shared__ float s_w[64];
+    const int tid = (int)threadIdx.x;
+    for (int i = tid; i < n && i < 64; i += (int)blockDim.x) {
+        s_ids[i] = ids[i];
+        s_w[i] = weights[i];
+    }
+    __syncthreads();
+    if (tid < n && tid < 64) {
+        const float my = s_ids[tid];
+        const int ex = (int)my;
+        if (ex >= 0 && ex < e) {
+            int rank = 0;
+            for (int j = 0; j < n && j < 64; ++j) {
+                const float oj = s_ids[j];
+                if (oj < my || (oj == my && j < tid)) ++rank;
+            }
+            const unsigned int pos = (unsigned int)rank;
+            disp[pos] = (float)(tid / k);
+            disp[n + pos] = s_w[tid];
+            disp[2 * n + tid] = (float)pos;
+            inv[pos] = (unsigned int)tid;
+        }
+    }
+    if (tid < e) {
+        const float ee = (float)tid;
+        int c = 0;
+        for (int j = 0; j < n && j < 64; ++j) {
+            if (s_ids[j] < ee) ++c;
+        }
+        off[tid] = (float)c;
+    }
+    if (tid == 0) off[e] = (float)n;
 }

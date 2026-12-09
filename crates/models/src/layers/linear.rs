@@ -462,9 +462,8 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
 /// `hc up`(8192×256)：3.8 vs 9.0 µs（`moe_expert_down_bench`）。
 /// ⇒ 白名单按**键义**列举（新增消费者必须先上单元台量）。
 fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
-    let shapes_ok = out_dim.is_multiple_of(32)
-        && in_dim.is_multiple_of(256)
-        && (in_dim / 32).is_multiple_of(8);
+    let shapes_ok =
+        out_dim.is_multiple_of(32) && in_dim.is_multiple_of(256) && (in_dim / 32).is_multiple_of(8);
     if !shapes_ok {
         return false;
     }
@@ -674,6 +673,31 @@ impl Linear {
                 .aux(&[m, self.out_dim, self.in_dim, groups])
                 .with_shape(Dtype::F16, vec![m, self.out_dim]),
         )
+    }
+
+    /// **家族 gu2 资格口**（S1'，2026-12-13）：`AllM` 档 + g32 bank + 形状可 K 切分。
+    /// 返回 `(q, s, z)`（合并 bank `[2I, H]`：gate 行 [0,I)、up 行 [I,2I)）。
+    /// 合并 bank 的两维（`2I` 与 `k`）：gu2 快路要用，故显式暴露。
+    ///
+    /// **不要求 AllM**（2026-12-13 修）：shared `gate_up_proj` 的分派档是 `GemvOnly`
+    /// （m=1 走 GEMV、m>1 走 marlin），但它的 **g32 bank 是有的**（白名单命中）；
+    /// gu2 本身就是「m≤16 的 g32 GEMM」，只要 bank 在场就该能走 ⇒ 资格判据留在
+    /// `gu2_eligible()` 的 `g32_bank_tensors()` 上。
+    pub(crate) fn gu2_dims(&self) -> Option<(usize, usize)> {
+        if self.in_dim % 128 != 0 || self.out_dim % 64 != 0 {
+            return None;
+        }
+        Some((self.out_dim, self.in_dim))
+    }
+
+    pub(crate) fn gu2_eligible(&self) -> Option<(TensorOps, TensorOps, TensorOps)> {
+        if self.dense_decode_arm != DenseDecodeArm::AllM {
+            return None;
+        }
+        if self.in_dim % 128 != 0 || self.out_dim % 64 != 0 {
+            return None;
+        }
+        self.g32_bank_tensors()
     }
 
     /// **HC up + mix 单核**（F3，2026-12-10）：`out[t,d] = (1/4)·Σ_c xn[c,t,d]·σ(up)`
@@ -1596,11 +1620,10 @@ impl Linear {
                 self.g32_live
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 let base = self.w.key();
-                let g32 = g
-                    .q
-                    .layout_as(format!("{base}.packed_raw"), ctx)
-                    .chain(g.s.layout_as(format!("{base}.w4_g32_scale"), ctx))
-                    .chain(g.z.layout_as(format!("{base}.w4_g32_zp"), ctx));
+                let g32 =
+                    g.q.layout_as(format!("{base}.packed_raw"), ctx)
+                        .chain(g.s.layout_as(format!("{base}.w4_g32_scale"), ctx))
+                        .chain(g.z.layout_as(format!("{base}.w4_g32_zp"), ctx));
                 // **双 bank**（2026-12-10）：`AllM` 档只留 g32；其余档 m>8 还要 marlin
                 // ⇒ 再把 marlin 三件（CtRepack B / scales / zeros）也声明上。
                 // 两处都读同一个源键 `{base}.packed_raw`（一个 Direct 一个 CtRepack），
@@ -1626,7 +1649,8 @@ impl Linear {
                     Some(zs) => marlin.chain(zs.layout_as(format!("{base}.zeros"), ctx)),
                     None => marlin,
                 };
-                return g32.chain(marlin)
+                return g32
+                    .chain(marlin)
                     .chain(ws.layout_as(format!("{base}.marlin_ws"), ctx))
                     .chain(ctmp.layout_as(format!("{base}.marlin_ctmp"), ctx));
             }
@@ -1950,7 +1974,12 @@ mod tests {
             }
         }
         // A = g32（白名单键）；B = marlin（非白名单键 + 键改写）
-        let lin_a = Linear::new("attn_hyper_connection.input_mix_weight_up", out_dim, in_dim, QuantPlan::W4A16Awq);
+        let lin_a = Linear::new(
+            "attn_hyper_connection.input_mix_weight_up",
+            out_dim,
+            in_dim,
+            QuantPlan::W4A16Awq,
+        );
         let lin_b = Linear::new("ref_up", out_dim, in_dim, QuantPlan::W4A16Awq);
         assert!(
             lin_a.g32_bank.is_some() && lin_b.g32_bank.is_none(),
@@ -1979,7 +2008,10 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("臂 {pi} 装载失败: {e}"));
             let keys: Vec<String> = manifest.entries().iter().map(|e| e.key.clone()).collect();
-            eprintln!("[g32-ab] 臂{pi}(ref={is_ref}) 装载 {} 键: {keys:?}", keys.len());
+            eprintln!(
+                "[g32-ab] 臂{pi}(ref={is_ref}) 装载 {} 键: {keys:?}",
+                keys.len()
+            );
             if !is_ref {
                 for suf in [".w4_g32_scale", ".w4_g32_zp"] {
                     assert!(keys.iter().any(|k| k.ends_with(suf)), "g32 臂缺键 {suf}");
@@ -2077,14 +2109,9 @@ mod tests {
         let comp = Prefixed(&lin, prefix.to_string());
         let mut gpu = gpu_client().await;
         let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
-        crate::formats::load::load_from_dir(
-            std::path::Path::new(&dir),
-            &mut gpu,
-            &comp,
-            opts,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("装载失败: {e}"));
+        crate::formats::load::load_from_dir(std::path::Path::new(&dir), &mut gpu, &comp, opts)
+            .await
+            .unwrap_or_else(|e| panic!("装载失败: {e}"));
 
         for &m in &[1usize, 5, 8] {
             let r16 = |x: f32| half::f16::from_f32(x).to_f32();
@@ -2126,7 +2153,10 @@ mod tests {
 
             // B：新核单发
             let pick = owl_kernels::driver::elems::hc_up_mix_f16(m, H);
-            eprintln!("[f3-golden] pick {} grid={:?} block={:?} smem={}", pick.name, pick.shape.grid, pick.shape.block, pick.shape.smem);
+            eprintln!(
+                "[f3-golden] pick {} grid={:?} block={:?} smem={}",
+                pick.name, pick.shape.grid, pick.shape.block, pick.shape.smem
+            );
             let (mix_b, inj_b) = lin
                 .forward_g32_up_mix(&x, &normed, &winj, H)
                 .expect("F3 快路应当适用（g32 + AllM + k=256 + hc=4）");
@@ -2207,6 +2237,7 @@ mod tests {
 
         // ---- ① 声明面:键族与 dtype(设备重排档 = 生产默认) ----
         let ctx = LoaderCtx {
+            mtp: false,
             device_repack: true,
             ..Default::default()
         };
@@ -2233,6 +2264,7 @@ mod tests {
         );
         // CPU 档换键
         let ctx_cpu = LoaderCtx {
+            mtp: false,
             device_repack: false,
             ..Default::default()
         };

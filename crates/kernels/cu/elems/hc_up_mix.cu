@@ -1,74 +1,70 @@
 // ============================================================================
-// owl 语义算子族 —— **HC up（W4A16 g32）+ mix 单核**（2026-12-10，F3）
+// owl 语义算子族 —— **HC up（W4A16 g32）+ mix 单核（v4，2026-12-13 起为生产实现）**
 //
-// 旧链（每 HC 块 2 发）：
-//   ① `owl_dense_gemm_w4a16_g32_f16`：up = low[T,256] · Wup^T，Wup [4H,256]
-//      ⇒ 写 [T, 4H]（T=5 时 80 KB），
-//   ② `owl_hc_mix_gate_inject_f16`：out[t,d] = (1/4)·Σ_c xn[c,t,d]·σ(up[t,c·H+d])
-//      ⇒ 再把 ① 的 [T,4H] 整块读回来。
+// 台子账见 roadmap.local §38：v1 8.5~9.0µs → 本实现 5.6~5.9µs（1.45~1.6×），
+// 与旧链（gemm+mix+inject）**逐字节相同**（台子门 v3/v4 均 0 差异）。
 //
-// 本核把两发并成 **一发**（`up` 的 fragment **不落盘**）：
-//   grid = (H/32)  ← 一个 CTA 负责 **4 条 stream 的同一 32 列段**
-//   block = **256**（8 warp）：
-//     warps 0–3 = up+mix（与 ① 的 tile 同骨架，名字 barrier 1）
-//     warps 4–7 = inject 归约（名字 barrier 2）
-//   两组**并发**、写各自的输出（`out[T,H]` / `inj[HC,T]`），互不等待。
-//   inject 段用 4 个 warp **模拟旧的 8 个 warp**（每线程带 lo/hi 两个累加器，
-//   对应旧 tid 与 tid+128；smem 槽 2w / 2w+1，最后仍按 0..7 顺序求和）
-//   ⇒ 与 `owl_hc_inject_f16`（block 256）**逐位相同**。
+// 相对 v2（7.42µs，逐字节）的四处改动，**算术逐位不变**：
 //
-// 分件帐（3080，生产几何 t=5）：up_gemm 6.99 + mix 3.0 + inject 5.09 µs；
-// 并发后 = max(GEMM+mix, inject) + launch ≈ 9.5~10 µs ⇒ 每个 HC 块 −5 µs。
-// 关键：`d` 的求和域（4 条 stream 的同列）必须落在同一 CTA 内 —— 旧 ② 的
-// CTA 只覆盖一条 stream（grid.x = H/32 但 up 的行按 stream 分段），跨 CTA
-// 就只能读全局。这里把「列段」当并行轴、把 stream 当**循环**，于是
-//   - `low` 行只 stage 一次（旧 ① 里每 CTA 也要 stage 一次，但只有 1/4 的
-//     CTA 数量 ⇒ 本核 low 读量 = 旧的 1/4）；
-//   - 权重字节不变（4 条 stream × 32 行 × k/2，全 bank 一遍）；
-//   - `up` 的 [T,4H] 写 + 读**整个消失**。
+// ① **16 warp / 512 线程**：v1/v2 的 CTA 只有 4 个 GEMM warp（1 warp/调度器），
+//    dequant/mma 的每条 LDS→mma 依赖链都无处藏（探针：每 stream dequant 1700 +
+//    mma 870 cyc）。v4 把 warp 拆成 (stream c, 8 列组 cg) = 4×4 = 16 warp
+//    （4 warp/调度器），每 warp 的 dequant/mma 都是 v2 的 1/4。
+//    每 warp 的 smem 缓冲 = 8 行 × (128+8) halves（k 分两半滚，行跨度 136 halves
+//    ⇒ 8 行落 bank 4g、4 个 t4 落 +0..3，mma 的 B 读 32 个 lane 全无冲突）。
+// ② **dequant 走 f16 半精度**：`(q−zp)·s` 里 (q−zp) 是 ≤15 的整数（f16 精确），
+//    再乘 f16 的 s ⇒ **一次 f16 舍入 = 与旧链 f32 乘再舍入逐位相同**。
+//    所以 nibble→half2 用 256 项 LUT（1 条 LDS，省掉 2 条 quarter-rate 的 I2F），
+//    再 `__hsub2` / `__hmul2`（全速），把 dequant 从「quarter-rate 转换」里救出来。
 //
-// 算术逐位同旧链：
-//   - up 侧与 `owl_dense_gemm_w4a16_g32_f16` 的 cols==BK 档（`gud_body_dense`）
-//     同式：`(q−zp)·s` 一次 f16 舍入、k 升序、mma.m16n8k16 同序、末次 f16；
-//   - mix 侧与 `owl_hc_mix_gate_f16` 同式：`g = 1/(1+expf(-f32(u)))`、
-//     `acc = fmaf(f32(xn), g, acc)`（c 升序）、`out = f16(acc · 1/HC)`。
-//   门 = `hc_up_mix_matches_chain`（旧链 up→mix 逐字节）。
+// mix：mma 的 fragment 约定与 v2 同（lane 的 cc[0..3] = token g/g+8 × 列 2t4/2t4+1），
+// 先 f16 舍入写 `up_s[c][col][t]`（复用 `asbuf` 的 smem 空间，靠一次 __syncthreads 隔开）
+// 再由 160 个线程按 **c 升序** 读 4 条 stream 做 σ/fma ⇒ 与旧链同序。
 //
-// 前提：`H % 32 == 0`、`k(lowrank) == 256`、`hc == 4`、`t ≤ 16`（单 m-tile）。
+// inject：与 v2 同 —— 独立 CTA（任务 = (c, token)，128 线程 8 槽归约树逐位同），
+// grid = h/32 + 4·t（t=5 ⇒ 84 CTA = 84 SM）。
+//
+// 前提：`H % 32 == 0`、`hc == 4`、`k == 256`、`t ≤ 16`。
 // ============================================================================
 #include <cuda_fp16.h>
 typedef unsigned int uint32_t;
 
-#define HUM_HC 4
-#define HUM_THREADS 256
-#define HUM_GEMM_THREADS 128
-#define HUM_BN 32            // 每条 stream 的输出列宽（= 一个 CTA 的列段）
-#define HUM_BK 256           // k = hc_lowrank
-#define HUM_GROUPS (HUM_BK / 32)
-#define HUM_WSTRIDE (HUM_BK / 2 + 16)
-#define HUM_DBM 16
-#define HUM_DSTRIDE (HUM_BK + 8)
-#define HUM_WCHUNKS (HUM_BN * (HUM_BK / 32))
+#define HUM4_HC 4
+#define HUM4_BN 32
+#define HUM4_THREADS 512
+#define HUM4_BK 256
+#define HUM4_KH 128                       // 每次滚 k 的一半
+#define HUM4_CS 34                        // 每个 32-k chunk 的跨度（17 words，奇数）
+#define HUM4_S (4 * HUM4_CS)              // 每行跨度 136 halves：bank = 4g + 17·chunk + t4
+                                          // ⇒ 32 个 (g,chunk) 组合落 32 个不同 bank
+#define HUM4_DBM 16
+#define HUM4_DSTRIDE (HUM4_BK + 8)
+#define HUM4_TMAX 16
+#define HUM4_UP_C 33                      // up_s 的 c 跨度（33×18 = 297 words ⇒ bank +9）
+#define HUM4_UP_T 18
 
-// 与旧的 g32 装载面同式（dense g32 bank：scale 是 f16 位型、nibble = 无符号 q）
-__device__ __forceinline__ float hum_sc(unsigned short bits) {
-    return __half2float(__ushort_as_half(bits));
+#ifdef HUM4_PROBE
+#define HUM4_STAMP(slot)                                                     \
+    do {                                                                     \
+        if (blockIdx.x == 0 && tid == 0) {                                   \
+            unsigned long long now = clock64();                              \
+            ((unsigned*)inj)[slot] = (unsigned)(now - hum4_t_prev);          \
+            hum4_t_prev = now;                                               \
+        }                                                                    \
+    } while (0)
+#else
+#define HUM4_STAMP(slot) do { } while (0)
+#endif
+
+// f16(1024+q) 的位型 = 0x6400 + q（q ≤ 15 时指数恒定、尾数恰好是 q）⇒ 两个 nibble
+// 一次加法定型：(0x6400+q1)<<16 | (0x6400+q0) = (byte&0xF | (byte&0xF0)<<12) + 0x64006400
+__device__ __forceinline__ __half2 hum4_q1024(unsigned byte) {
+    const unsigned v = (byte & 0xFu) | ((byte & 0xF0u) << 12);
+    const unsigned bits = v + 0x64006400u;
+    return *reinterpret_cast<const __half2*>(&bits);
 }
 
-__device__ __forceinline__ unsigned int hum_pair(
-    const unsigned char* p, float s, int zp) {
-    const int b = (int)(*p);
-    const int q0 = ((b & 0xF) - zp);
-    const int q1 = (((b >> 4) & 0xF) - zp);
-    const __half2 o = __floats2half2_rn((float)q0 * s, (float)q1 * s);
-    return *reinterpret_cast<const unsigned int*>(&o);
-}
-
-// 命名 barrier（PTX `bar.sync <id>, <count>`）：两组各 128 线程，互不干扰
-__device__ __forceinline__ void hum_bar1() { asm volatile("bar.sync 1, 128;" ::: "memory"); }
-__device__ __forceinline__ void hum_bar2() { asm volatile("bar.sync 2, 128;" ::: "memory"); }
-
-extern "C" __global__ void __launch_bounds__(HUM_THREADS)
+extern "C" __global__ void __launch_bounds__(HUM4_THREADS)
 owl_hc_up_mix_f16(
     const __half* __restrict__ low,       // [T, BK]
     const unsigned int* __restrict__ w,   // [HC*H, BK/8] U32（nibble bank）
@@ -79,192 +75,234 @@ owl_hc_up_mix_f16(
     const int t, const int h,
     __half* __restrict__ inj,             // [HC, T]
     __half* __restrict__ out) {           // [T, H]
-    __shared__ __half wsum[HUM_BN][HUM_DSTRIDE];
-    __shared__ float s_sc[HUM_BN][HUM_GROUPS];
-    __shared__ int s_zp[HUM_BN][HUM_GROUPS];
-    __shared__ __half as[HUM_DBM][HUM_DSTRIDE];
+    __shared__ __half asbuf[HUM4_DBM][HUM4_DSTRIDE];   // 8.25 KB（后半复用为 up_s）
+    __shared__ __half wsum[16][8][HUM4_S];             // 34.8 KB
+    __shared__ unsigned lut[1];                        // （已废：改整数位型技巧，留位对齐）
+    __shared__ float ired[8];
 
-    const int tid_all = (int)threadIdx.x;
-    const int block_n = (int)blockIdx.x * HUM_BN;   // 列段（0..h-32）
-    if (block_n >= h || t <= 0) return;
+    const int nb = h / HUM4_BN;
+    const int bx = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (t <= 0) return;
+#ifdef HUM4_PROBE
+    unsigned long long hum4_t_prev = clock64();
+    unsigned long long hum4_t0 = hum4_t_prev;
+#endif
 
-    // ---- warps 4–7：inject 归约（与 `owl_hc_inject_f16` 的 256-thread 树逐位同）----
-    if (tid_all >= HUM_GEMM_THREADS) {
-        const int token = (int)blockIdx.x;   // 每 token 一个 CTA 做 inject
-        if (token >= t) return;
-        __shared__ float ired[HUM_HC][8];
-        const int tid = tid_all - HUM_GEMM_THREADS;    // 0..127
+    // ---- 独立 CTA：inject 任务 (c, token)（与 v1/v2 逐位同的 128 线程树）----
+    if (bx >= nb) {
+#ifdef HUM4_NO_INJ
+        return;
+#endif
+        const int task = bx - nb;
+        if (task >= HUM4_HC * t || tid >= 128) return;
+        const int ci = task % HUM4_HC;
+        const int token = task / HUM4_HC;
         const int lane = tid & 31;
-        const int warp = tid >> 5;                      // 0..3（模拟旧 8 个 warp）
+        const int warp = tid >> 5;                      // 0..3
         const size_t nvec = (size_t)h & ~(size_t)7;
-        float acc[2][HUM_HC];
+        float acc[2] = {0.0f, 0.0f};
+        const __half* wc = winj + (size_t)ci * (size_t)(HUM4_HC * h);
 #pragma unroll
-        for (int v = 0; v < 2; ++v)
-#pragma unroll
-            for (int c = 0; c < HUM_HC; ++c) acc[v][c] = 0.0f;
-        // 旧 block 256 ⇒ 元素 i = u*8 + k*2048；本组 128 线程各带 u = tid 与 tid+128
-#pragma unroll
-        for (int s = 0; s < HUM_HC; ++s) {
-            const __half* xrow = xn + (size_t)token * (size_t)(HUM_HC * h) + (size_t)s * h;
-            const __half* ws = winj + (size_t)s * h;
+        for (int si = 0; si < HUM4_HC; ++si) {
+            const __half* xrow =
+                xn + (size_t)token * (size_t)(HUM4_HC * h) + (size_t)si * h;
+            const __half* ws = wc + (size_t)si * h;
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
                 const size_t u = (size_t)tid + (size_t)v * 128u;
                 for (size_t i = u * 8; i < nvec; i += (size_t)256 * 8) {
                     const uint4 vx = *reinterpret_cast<const uint4*>(xrow + i);
-                    const __half* hx = reinterpret_cast<const __half*>(&vx);
+                    const uint4 vw = *reinterpret_cast<const uint4*>(ws + i);
+                    const __half2* px = reinterpret_cast<const __half2*>(&vx);
+                    const __half2* pw = reinterpret_cast<const __half2*>(&vw);
 #pragma unroll
-                    for (int c = 0; c < HUM_HC; ++c) {
-                        const uint4 vw = *reinterpret_cast<const uint4*>(
-                            ws + (size_t)c * (size_t)HUM_HC * h + i);
-                        const __half* hw = reinterpret_cast<const __half*>(&vw);
-#pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            acc[v][c] = fmaf(__half2float(hx[e]),
-                                             __half2float(hw[e]), acc[v][c]);
-                        }
+                    for (int e = 0; e < 4; ++e) {
+                        const __half2 hx = px[e];
+                        const __half2 hw = pw[e];
+                        acc[v] = fmaf(__low2float(hx), __low2float(hw), acc[v]);
+                        acc[v] = fmaf(__high2float(hx), __high2float(hw), acc[v]);
                     }
                 }
                 for (size_t i = nvec + u; i < (size_t)h; i += (size_t)256) {
-                    const float xv = __half2float(xrow[i]);
-#pragma unroll
-                    for (int c = 0; c < HUM_HC; ++c) {
-                        acc[v][c] = fmaf(xv, __half2float(ws[(size_t)c * (size_t)HUM_HC * h + i]),
-                                         acc[v][c]);
-                    }
+                    acc[v] = fmaf(__half2float(xrow[i]), __half2float(ws[i]), acc[v]);
                 }
             }
         }
-        // warp 归约（与旧同序）+ 槽位 2w / 2w+1
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
+            float a = acc[v];
 #pragma unroll
-            for (int c = 0; c < HUM_HC; ++c) {
-                float a = acc[v][c];
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
-                if (lane == 0) ired[c][2 * warp + v] = a;
-            }
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+            if (lane == 0) ired[2 * warp + v] = a;
         }
-        hum_bar2();
+        asm volatile("bar.sync 1, 128;" ::: "memory");
         if (tid == 0) {
-            const float inv = 1.0f / (float)HUM_HC;
-#pragma unroll
-            for (int c = 0; c < HUM_HC; ++c) {
-                float sum = 0.0f;
-                for (int i = 0; i < 8; ++i) sum += ired[c][i];
-                inj[(size_t)c * (size_t)t + token] =
-                    __float2half(2.0f / (1.0f + __expf(-sum * inv)));
-            }
+            const float inv = 1.0f / (float)HUM4_HC;
+            float sum = 0.0f;
+            for (int i = 0; i < 8; ++i) sum += ired[i];
+            inj[(size_t)ci * (size_t)t + token] =
+                __float2half(2.0f / (1.0f + __expf(-sum * inv)));
         }
         return;
     }
 
-    // ---- warps 0–3：up + mix ----
-    const int tid = tid_all;
+    const int block_n = bx * HUM4_BN;
+
+    // ① （LUT 已由 hum4_q1024 的整数技巧替代）
+    (void)lut;
+
+    // ② low 的 LDG 先发（寄存器），再发权重（避免「STS 等 DRAM」把后面的 LDG 堵住）
+    const int lr = tid >> 5;          // 行（token）
+    const int lj = tid & 31;          // 每行 32 个 uint4
+    uint4 vlow = make_uint4(0, 0, 0, 0);
+    if (lr < t) vlow = *reinterpret_cast<const uint4*>(low + (size_t)lr * HUM4_BK +
+                                                       (size_t)lj * 8);
+
+    // ③ warp = (stream c, 8 列组)；lane = (warp 内行 g, k-half 内的 chunk qh)
+    const int warp = tid >> 5;        // 0..15
     const int lane = tid & 31;
-    const int warp = tid >> 5;          // 0..3
-    const int g = lane >> 2;
-    const int t4 = lane & 3;
+    const int c = warp & 3;
+    const int cg = warp >> 2;         // 0..3
+    const int g = lane >> 2;          // 0..7（8 列之一）
+    const int qh = lane & 3;          // k-half 内 4 个 32-k chunk 之一
+    const int t4 = qh;                // mma fragment 的 (k = 2·t4) 与输出列 2·t4 同一 lane
 
-    const unsigned char* wb = reinterpret_cast<const unsigned char*>(w);
+    const int dcol = block_n + cg * 8 + g;
+    const int wn = c * h + dcol;
+    const unsigned char* wb = reinterpret_cast<const unsigned char*>(w) +
+                              (size_t)wn * (HUM4_BK / 2);
 
-    // ① A（low）一次落 smem：16 行 × 256 halves（高行补零）
-    {
-        const int H8 = HUM_BK / 8;                  // 每行 32 个 uint4
-        for (int c = 0; c < HUM_DBM * H8 / HUM_GEMM_THREADS; ++c) {
-            const int idx = tid + c * HUM_GEMM_THREADS;
-            const int r = idx / H8;
-            const int j = idx % H8;
-            const bool ok = r < t;
-            *reinterpret_cast<uint4*>(&as[r][j * 8]) =
-                ok ? *reinterpret_cast<const uint4*>(low + (size_t)r * HUM_BK + (size_t)j * 8)
-                   : make_uint4(0, 0, 0, 0);
+    // 两个 k-half 的权重 + scale/zp 全预取
+    uint4 raw[2];
+    float sc[2];
+    int zpv[2];
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        raw[hh] = *reinterpret_cast<const uint4*>(wb + (size_t)hh * 64 + (size_t)qh * 16);
+        // chunk 的字节偏移 = hh·64 + qh·16 ⇒ k = 128hh + 32qh ⇒ g32 组号 = 4hh + qh
+        const int grp = 4 * hh + qh;
+        sc[hh] = __half2float(__ushort_as_half(s[(size_t)wn * 8 + grp]));
+        zpv[hh] = (int)((zp[(size_t)(wn >> 3) * 8 + grp] >> (4 * (wn & 7))) & 0xFu);
+    }
+
+    // ③' mix 的 xn 预取：mix 段 1582cyc 全是这 4 条冷 DRAM 读，提前发就全藏住
+    const int nmix = t * HUM4_BN;
+    int mix_tt = 0, mix_d = 0;
+    unsigned xp[4] = {0u, 0u, 0u, 0u};
+    if (tid < nmix) {
+        mix_tt = tid / HUM4_BN;
+        mix_d = block_n + (tid % HUM4_BN);
+        const __half* px = xn + (size_t)mix_tt * (size_t)(HUM4_HC * h) + mix_d;
+#pragma unroll
+        for (int ci = 0; ci < HUM4_HC; ++ci) {
+            xp[ci] = *reinterpret_cast<const unsigned*>(px + (size_t)ci * h);
         }
     }
 
-    // ② 逐 stream：wsum 展开 → mma → mix 累加（c 升序，与旧链同序）
-    float mix[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // (token g / g+8) × (col 2t4 / +1)
+    HUM4_STAMP(0);   // ① LDG 发射（low + 权重 + scale/zp + mix 的 xn）
+    // ④ low 落 smem（l 行 × 32 chunk，一行 256 halves = 32×16B）
+    if (lr < t) {
+        __half* dst = &asbuf[lr][lj * 8];
+        dst[0] = __ushort_as_half((unsigned short)(vlow.x & 0xFFFFu));
+        dst[1] = __ushort_as_half((unsigned short)(vlow.x >> 16));
+        dst[2] = __ushort_as_half((unsigned short)(vlow.y & 0xFFFFu));
+        dst[3] = __ushort_as_half((unsigned short)(vlow.y >> 16));
+        dst[4] = __ushort_as_half((unsigned short)(vlow.z & 0xFFFFu));
+        dst[5] = __ushort_as_half((unsigned short)(vlow.z >> 16));
+        dst[6] = __ushort_as_half((unsigned short)(vlow.w & 0xFFFFu));
+        dst[7] = __ushort_as_half((unsigned short)(vlow.w >> 16));
+    }
+    __syncthreads();   // LUT + low 就绪
+    HUM4_STAMP(1);   // ② bar（等 low LDG 回来 + LUT）
+
     const int a_row = (lane & 7) + ((lane >> 3) & 1) * 8;
     const int a_kh = (lane >> 4) * 8;
-    const unsigned a_base = (unsigned)__cvta_generic_to_shared(&as[a_row][a_kh]);
+    const unsigned a_base = (unsigned)__cvta_generic_to_shared(&asbuf[a_row][a_kh]);
 
-    for (int c = 0; c < HUM_HC; ++c) {
-        const int row0 = c * h + block_n;       // bank 行（全局）
-        const int bn = warp * 8 + g;            // 本 lane 的行（段内局部）
-        const int wn = row0 + bn;
-        hum_bar1();
-        if (t4 == 0) {
+    __half* wrow = &wsum[warp][g][0];
+    float cc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
 #pragma unroll
-            for (int q = 0; q < HUM_GROUPS; ++q) {
-                s_sc[bn][q] = hum_sc(s[(size_t)wn * HUM_GROUPS + q]);
-                s_zp[bn][q] =
-                    (int)((zp[(size_t)(wn >> 3) * HUM_GROUPS + q] >> (4 * (wn & 7))) & 0xFu);
+    for (int hh = 0; hh < 2; ++hh) {
+        __syncwarp();
+        // dequant：本 lane 的 16 B = 32 个 nibble → 32 个 halves，写 wsum[warp][g][32·qh + 2b]
+        {
+            // 减 (1024 + zp)：f16 在 [1024,2047] 区间内 ulp = 1，两整数相减精确
+            const __half2 hzp = __floats2half2_rn((float)(1024 + zpv[hh]),
+                                                 (float)(1024 + zpv[hh]));
+            const __half2 hs = __floats2half2_rn(sc[hh], sc[hh]);
+            const unsigned* words = reinterpret_cast<const unsigned*>(&raw[hh]);
+#pragma unroll
+            for (int b = 0; b < 16; ++b) {
+                const unsigned byte = (words[b >> 2] >> (8 * (b & 3))) & 0xFFu;
+                const __half2 q2 = hum4_q1024(byte);
+                const __half2 d = __hmul2(__hsub2(q2, hzp), hs);
+                *reinterpret_cast<__half2*>(&wrow[HUM4_CS * qh + 2 * b]) = d;
             }
         }
-        hum_bar1();
-        // 权重展开（每 lane 2 组 × 16 字节）
+        __syncwarp();
+        // 8 步 mma（k 升序；A 在 asbuf 的该 half 段）
 #pragma unroll
-        for (int hq = 0; hq < 2; ++hq) {
-            const int q = 2 * t4 + hq;
-            unsigned char raw[16];
-            *reinterpret_cast<uint4*>(raw) = *reinterpret_cast<const uint4*>(
-                wb + (size_t)wn * (HUM_BK / 2) + (size_t)q * 16);
-            unsigned* dst = reinterpret_cast<unsigned*>(&wsum[bn][q * 32]);
-            const float sc = s_sc[bn][q];
-            const int zpp = s_zp[bn][q];
-#pragma unroll
-            for (int b = 0; b < 16; ++b) dst[b] = hum_pair(&raw[b], sc, zpp);
-        }
-        hum_bar1();
-
-        float cc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int kk = 0; kk < HUM_BK; kk += 16) {
+        for (int kk = 0; kk < HUM4_KH; kk += 16) {
             uint32_t a0, a1, a2, a3;
             asm volatile(
                 "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                 : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                : "r"(a_base + (unsigned)kk * 2u));
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&wsum[bn][kk + 2 * t4]);
-            const uint32_t b1 =
-                *reinterpret_cast<const uint32_t*>(&wsum[bn][kk + 2 * t4 + 8]);
+                : "r"(a_base + (unsigned)(hh * HUM4_KH + kk) * 2u));
+            const int kb = (kk >> 5) * HUM4_CS + (kk & 31);   // chunk 有 2 halves 的间隙
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&wrow[kb + 2 * t4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&wrow[kb + 2 * t4 + 8]);
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                 : "+f"(cc[0]), "+f"(cc[1]), "+f"(cc[2]), "+f"(cc[3])
                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
         }
-
-        // ③ mix 累加：本 lane 的两行 × 两列（`col + 1 < h` 与旧 GEMM 同界）
-        const int col = block_n + warp * 8 + t4 * 2;
-#pragma unroll
-        for (int rh = 0; rh < 2; ++rh) {
-            const int rloc = g + rh * 8;
-            if (rloc < t && col + 1 < h) {
-                const __half* xrow = xn + (size_t)rloc * (size_t)(HUM_HC * h) + (size_t)c * h;
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const float u16 = __half2float(__float2half(cc[2 * rh + e]));
-                    const float gate = 1.0f / (1.0f + __expf(-u16));
-                    mix[2 * rh + e] =
-                        fmaf(__half2float(xrow[col + e]), gate, mix[2 * rh + e]);
-                }
-            }
-        }
     }
+    __syncwarp();
+    HUM4_STAMP(3);   // ③ 两个 k-half 的 dequant + mma
 
-    // ④ 写回：out = f16(acc · 1/HC)（与 `owl_hc_mix_gate_f16` 同式）
+    // ⑤ 等全部 warp 读完 asbuf，再把它当 up_s 用
+    __syncthreads();
+    HUM4_STAMP(4);
+    __half* up_s = &asbuf[0][0];
     {
-        const int col = block_n + warp * 8 + t4 * 2;
-        const float inv = 1.0f / (float)HUM_HC;
+        const int col = cg * 8 + t4 * 2;
 #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
             const int rloc = g + rh * 8;
-            if (rloc < t && col + 1 < h) {
-                out[(size_t)rloc * h + col] = __float2half(mix[2 * rh] * inv);
-                out[(size_t)rloc * h + col + 1] = __float2half(mix[2 * rh + 1] * inv);
+            if (rloc < t && block_n + col + 1 < h) {
+                up_s[((size_t)c * HUM4_UP_C + col) * HUM4_UP_T + rloc] =
+                    __float2half(cc[2 * rh]);
+                up_s[((size_t)c * HUM4_UP_C + col + 1) * HUM4_UP_T + rloc] =
+                    __float2half(cc[2 * rh + 1]);
             }
         }
     }
+    __syncthreads();
+    HUM4_STAMP(5);   // ④ up 落 smem
+
+    // ⑥ gate + mix（c 升序 fma，与旧链同序）
+    if (tid < nmix) {
+        const int col = tid % HUM4_BN;
+        const float inv = 1.0f / (float)HUM4_HC;
+        float acc = 0.0f;
+#pragma unroll
+        for (int ci = 0; ci < HUM4_HC; ++ci) {
+            const float u =
+                __half2float(up_s[((size_t)ci * HUM4_UP_C + col) * HUM4_UP_T + mix_tt]);
+            const float gate = 1.0f / (1.0f + __expf(-u));
+            const float xv =
+                __half2float(__ushort_as_half((unsigned short)(xp[ci] & 0xFFFFu)));
+            acc = fmaf(xv, gate, acc);
+        }
+        out[(size_t)mix_tt * h + mix_d] = __float2half(acc * inv);
+    }
+    HUM4_STAMP(6);   // ⑤ gate + mix
+#ifdef HUM4_PROBE
+    if (blockIdx.x == 0 && tid == 0) {
+        ((unsigned*)inj)[13] = (unsigned)(clock64() - hum4_t0);
+    }
+#endif
 }
