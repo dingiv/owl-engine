@@ -1418,7 +1418,13 @@ async fn host_relief_evicts_snapshots_before_kv() {
         .collect();
     assert_eq!(snaps, vec![Sink::Disk], "宿主快照应先溢盘：{:?}", v.out);
     assert!(
-        !v.out.iter().any(|o| matches!(o, EvictOut::Kv { sink: Sink::Drop, .. })),
+        !v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Kv {
+                sink: Sink::Drop,
+                ..
+            }
+        )),
         "有快照可让位时不许丢 KV：{:?}",
         v.out
     );
@@ -1444,7 +1450,13 @@ async fn host_relief_evicts_snapshots_before_kv() {
         .collect();
     assert_eq!(snaps, vec![Sink::Drop], "无盘位 ⇒ 丢快照：{:?}", v.out);
     assert!(
-        !v.out.iter().any(|o| matches!(o, EvictOut::Kv { sink: Sink::Drop, .. })),
+        !v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Kv {
+                sink: Sink::Drop,
+                ..
+            }
+        )),
         "快照让位后不许再丢 KV：{:?}",
         v.out
     );

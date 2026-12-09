@@ -154,7 +154,11 @@ fn gate_up_silu_kernel_bench() {
     stream.memcpy_htod(&zu, &mut d_zu).unwrap();
 
     let f_old = compile(&ctx, SRC_V2, "owl_moe_expert_gemm_w4a16_v2_f16");
-    let f_new = compile(&ctx, SRC_GU, "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16");
+    let f_new = compile(
+        &ctx,
+        SRC_GU,
+        "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16",
+    );
     let f_silu = compile(&ctx, SRC_SILU, "owl_silu_and_mul_f16");
 
     for &t in &[5usize, 1usize] {
@@ -206,12 +210,21 @@ fn gate_up_silu_kernel_bench() {
         let launch_old = |f: &CudaFunction| unsafe {
             stream
                 .launch_builder(f)
-                .arg(&xp).arg(&ofp).arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
-                .arg(&gp)          // row_map（scatter=0 不读）
-                .arg(&srp)         // src_row
-                .arg(&gp)          // 占位 ye（真值在下一行 args 覆盖）
-                .arg(&si).arg(&zi)
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&wgp)
+                .arg(&sgp)
+                .arg(&zgp)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
+                .arg(&gp) // row_map（scatter=0 不读）
+                .arg(&srp) // src_row
+                .arg(&gp) // 占位 ye（真值在下一行 args 覆盖）
+                .arg(&si)
+                .arg(&zi)
                 .launch(cfg_gu)
                 .expect("gu gate");
         };
@@ -219,29 +232,70 @@ fn gate_up_silu_kernel_bench() {
         unsafe {
             stream
                 .launch_builder(&f_old)
-                .arg(&xp).arg(&ofp).arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
-                .arg(&gp).arg(&srp).arg(&gp).arg(&si).arg(&zi)
-                .launch(cfg_gu).expect("gate");
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&wgp)
+                .arg(&sgp)
+                .arg(&zgp)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
+                .arg(&gp)
+                .arg(&srp)
+                .arg(&gp)
+                .arg(&si)
+                .arg(&zi)
+                .launch(cfg_gu)
+                .expect("gate");
             stream
                 .launch_builder(&f_old)
-                .arg(&xp).arg(&ofp).arg(&wup).arg(&sup).arg(&zup)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
-                .arg(&gp).arg(&srp).arg(&up_).arg(&si).arg(&zi)
-                .launch(cfg_gu).expect("up");
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&wup)
+                .arg(&sup)
+                .arg(&zup)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
+                .arg(&gp)
+                .arg(&srp)
+                .arg(&up_)
+                .arg(&si)
+                .arg(&zi)
+                .launch(cfg_gu)
+                .expect("up");
             stream
                 .launch_builder(&f_silu)
-                .arg(&gp).arg(&up_).arg(&act_elems).arg(&ap)
-                .launch(cfg_silu).expect("silu");
+                .arg(&gp)
+                .arg(&up_)
+                .arg(&act_elems)
+                .arg(&ap)
+                .launch(cfg_silu)
+                .expect("silu");
             // ② 新档（1 发）
             stream
                 .launch_builder(&f_new)
-                .arg(&xp).arg(&ofp).arg(&srp)
-                .arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&wup).arg(&sup).arg(&zup)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&srp)
+                .arg(&wgp)
+                .arg(&sgp)
+                .arg(&zgp)
+                .arg(&wup)
+                .arg(&sup)
+                .arg(&zup)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
                 .arg(&np)
-                .launch(cfg_gu).expect("fused");
+                .launch(cfg_gu)
+                .expect("fused");
             stream.synchronize().unwrap();
         }
         // 质量门
@@ -260,30 +314,71 @@ fn gate_up_silu_kernel_bench() {
         let old_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_old)
-                .arg(&xp).arg(&ofp).arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
-                .arg(&gp).arg(&srp).arg(&gp).arg(&si).arg(&zi)
-                .launch(cfg_gu).expect("gate");
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&wgp)
+                .arg(&sgp)
+                .arg(&zgp)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
+                .arg(&gp)
+                .arg(&srp)
+                .arg(&gp)
+                .arg(&si)
+                .arg(&zi)
+                .launch(cfg_gu)
+                .expect("gate");
             stream
                 .launch_builder(&f_old)
-                .arg(&xp).arg(&ofp).arg(&wup).arg(&sup).arg(&zup)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
-                .arg(&gp).arg(&srp).arg(&up_).arg(&si).arg(&zi)
-                .launch(cfg_gu).expect("up");
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&wup)
+                .arg(&sup)
+                .arg(&zup)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
+                .arg(&gp)
+                .arg(&srp)
+                .arg(&up_)
+                .arg(&si)
+                .arg(&zi)
+                .launch(cfg_gu)
+                .expect("up");
             stream
                 .launch_builder(&f_silu)
-                .arg(&gp).arg(&up_).arg(&act_elems).arg(&ap)
-                .launch(cfg_silu).expect("silu");
+                .arg(&gp)
+                .arg(&up_)
+                .arg(&act_elems)
+                .arg(&ap)
+                .launch(cfg_silu)
+                .expect("silu");
         });
         let new_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_new)
-                .arg(&xp).arg(&ofp).arg(&srp)
-                .arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&wup).arg(&sup).arg(&zup)
-                .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
+                .arg(&xp)
+                .arg(&ofp)
+                .arg(&srp)
+                .arg(&wgp)
+                .arg(&sgp)
+                .arg(&zgp)
+                .arg(&wup)
+                .arg(&sup)
+                .arg(&zup)
+                .arg(&nn)
+                .arg(&rows_gu)
+                .arg(&cols_gu)
+                .arg(&ggroups)
+                .arg(&ei)
                 .arg(&np)
-                .launch(cfg_gu).expect("fused");
+                .launch(cfg_gu)
+                .expect("fused");
         });
         // 非零门：路由没生效（off 全 0 / 早退）时输出全 0 ⇒ 台子会量到"空转 21 µs"
         {
@@ -315,17 +410,32 @@ fn gate_up_silu_kernel_bench() {
                 ("MIN_CTA=6", &["GU2_MIN_CTA=6"][..]),
                 ("A_GLOBAL=1", &["OWL_GU2_A_GLOBAL=1"][..]),
             ] {
-                let f =
-                    compile_with(&ctx, SRC_GU, "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16", defs);
+                let f = compile_with(
+                    &ctx,
+                    SRC_GU,
+                    "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16",
+                    defs,
+                );
                 let us = time_us(&stream, || unsafe {
                     stream
                         .launch_builder(&f)
-                        .arg(&xp).arg(&ofp).arg(&srp)
-                        .arg(&wgp).arg(&sgp).arg(&zgp)
-                        .arg(&wup).arg(&sup).arg(&zup)
-                        .arg(&nn).arg(&rows_gu).arg(&cols_gu).arg(&ggroups).arg(&ei)
+                        .arg(&xp)
+                        .arg(&ofp)
+                        .arg(&srp)
+                        .arg(&wgp)
+                        .arg(&sgp)
+                        .arg(&zgp)
+                        .arg(&wup)
+                        .arg(&sup)
+                        .arg(&zup)
+                        .arg(&nn)
+                        .arg(&rows_gu)
+                        .arg(&cols_gu)
+                        .arg(&ggroups)
+                        .arg(&ei)
                         .arg(&np)
-                        .launch(cfg_gu).expect("gu sweep");
+                        .launch(cfg_gu)
+                        .expect("gu sweep");
                 });
                 eprintln!("[sweep] {tag:14} {us:7.2} µs");
             }

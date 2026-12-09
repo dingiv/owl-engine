@@ -143,14 +143,22 @@ pub fn render_segments(msgs: &[Msg<'_>], opts: &ChatOpts) -> Vec<EncodeSegment> 
     // 思考 + 给档"才没有，那条组合在文本路径不会出现）⇒ 用户自带 system 时
     // 会出现两条 system turn，与官方一致。
     let instruction = reasoning_instruction(opts.reasoning_effort);
-    segs.push(EncodeSegment::sp(format!("{}{}\n", tok::IM_START, "system")));
+    segs.push(EncodeSegment::sp(format!(
+        "{}{}\n",
+        tok::IM_START,
+        "system"
+    )));
     segs.push(EncodeSegment::dt(instruction));
     segs.push(EncodeSegment::sp(format!("{}\n", tok::IM_END)));
 
     for m in msgs {
         match m.role {
             Role::System => {
-                segs.push(EncodeSegment::sp(format!("{}{}\n", tok::IM_START, "system")));
+                segs.push(EncodeSegment::sp(format!(
+                    "{}{}\n",
+                    tok::IM_START,
+                    "system"
+                )));
                 segs.push(EncodeSegment::dt(m.content));
                 segs.push(EncodeSegment::sp(format!("{}\n", tok::IM_END)));
             }
@@ -247,7 +255,7 @@ mod tests {
             248045, 846, 198, // <|im_start|> user \n
             7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29,
             248046, 198, // <|im_end|> \n
-            248045, 74455, 198, // <|im_start|> assistant \n
+            248045, 74455, 198,    // <|im_start|> assistant \n
             248068, // <think>
         ];
         assert_eq!(ids, want, "官方 ID 门失败");
@@ -255,9 +263,7 @@ mod tests {
         // user 数据段恰好落在 [16, 30)
         assert_eq!(
             &ids[16..30],
-            &[
-                7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29
-            ]
+            &[7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29]
         );
     }
 

@@ -344,33 +344,33 @@ fn qsa_indexer_paged_matches_hf_fixture() {
         let (statesi, pagesi) = (states as i32, max_pages as i32);
         let t_bench = std::time::Instant::now();
         for _ in 0..50 {
-        unsafe {
-            stream
-                .launch_builder(&f_paged)
-                .arg(&qp)
-                .arg(&kcp)
-                .arg(&btp)
-                .arg(&rqp)
-                .arg(&vsp)
-                .arg(&psp)
-                .arg(&ti)
-                .arg(&gmax)
-                .arg(&hqi)
-                .arg(&di)
-                .arg(&budgeti)
-                .arg(&compressi)
-                .arg(&wi)
-                .arg(&statesi)
-                .arg(&pagesi)
-                .arg(&selp)
-                .arg(&vp)
-                .launch(LaunchConfig {
-                    grid_dim: (t as u32, 1, 1),
-                    block_dim: (1024, 1, 1),
-                    shared_mem_bytes: shared_bytes as u32,
-                })
-                .expect("launch paged");
-        }
+            unsafe {
+                stream
+                    .launch_builder(&f_paged)
+                    .arg(&qp)
+                    .arg(&kcp)
+                    .arg(&btp)
+                    .arg(&rqp)
+                    .arg(&vsp)
+                    .arg(&psp)
+                    .arg(&ti)
+                    .arg(&gmax)
+                    .arg(&hqi)
+                    .arg(&di)
+                    .arg(&budgeti)
+                    .arg(&compressi)
+                    .arg(&wi)
+                    .arg(&statesi)
+                    .arg(&pagesi)
+                    .arg(&selp)
+                    .arg(&vp)
+                    .launch(LaunchConfig {
+                        grid_dim: (t as u32, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: shared_bytes as u32,
+                    })
+                    .expect("launch paged");
+            }
         }
         stream.synchronize().expect("bench sync");
         println!(

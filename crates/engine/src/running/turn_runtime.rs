@@ -382,10 +382,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         }
                         if let Err(e) = self
                             .memory
-                            .reconcile_active_snap_layout(
-                                &mut self.ingress,
-                                &mut self.device,
-                            )
+                            .reconcile_active_snap_layout(&mut self.ingress, &mut self.device)
                             .await
                         {
                             owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
@@ -512,6 +509,25 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 准入账同步(S3b §23.2):turn 生死 = 保留额生死
         self.memory.close_admission(&mut self.ingress, act.id);
         released?;
+        // P0: turn 末热度档落盘（paged experts + `heat_dump` 才生效）。
+        // 诊断性 I/O；失败不改 turn 结果，但必须显式出声。
+        if let Err(e) = self.device.dev.boot.model.flush_expert_profile() {
+            owl_shared::log_warn!("paged", "turn {} 热度档落盘失败: {e}", act.id);
+        }
+        // P1: turn 边界 decayed-LFU 重平衡（Qwen4 paged + 显式 adaptive 才生效）。
+        // 失败只 WARN：turn 已收口，旧槽表仍自洽；下一 turn 继续用旧表。
+        let model = std::sync::Arc::clone(&self.device.dev.boot.model);
+        if let Some(q4) = model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+        {
+            let env = self.device.dev.env();
+            let tp = self.device.dev.boot.tp.clone();
+            let face = self.device.dev.graphs.session.face_mut();
+            if let Err(e) = q4.rebalance_expert_cache(face, env, tp.as_ref()).await {
+                owl_shared::log_warn!("paged", "turn {} adaptive 重平衡失败: {e}", act.id);
+            }
+        }
         owl_shared::log_info!(
             "ttft",
             "turn {} end: tail={:?} total_setup_release={:?}",

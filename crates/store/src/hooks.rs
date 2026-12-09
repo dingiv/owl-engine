@@ -712,10 +712,9 @@ pub fn plan_gpu_host_disk(
                     .into_iter()
                     .filter(|c| c.tier == Tier::Host && c.snap.is_some())
                     .filter(|c| {
-                        c.snap
-                            .is_some_and(|k| {
-                                state.snap_durability(k) != Some(SnapDurability::Transient)
-                            })
+                        c.snap.is_some_and(|k| {
+                            state.snap_durability(k) != Some(SnapDurability::Transient)
+                        })
                     })
                     .collect();
                 snap_cands = order_snap_victims(policy, snap_cands, state)?;
@@ -1144,16 +1143,8 @@ pub fn plan_gpu_host_disk(
     // **诊断（低频）**：有设备叶候选、零 Host 票、却走了 Drop —— 说明轮一
     // 的"宿主余位"判据与轮二的候选面不一致。这一行直接给出三个数：
     // 候选首条的设备块数 / 轮一入场余位 / 当前余位（2026-12-03 fork 现场）。
-    let n_host_tickets = v
-        .out
-        .iter()
-        .filter(|o| o.sink() == Sink::Host)
-        .count();
-    let n_drop_tickets = v
-        .out
-        .iter()
-        .filter(|o| o.sink() == Sink::Drop)
-        .count();
+    let n_host_tickets = v.out.iter().filter(|o| o.sink() == Sink::Host).count();
+    let n_drop_tickets = v.out.iter().filter(|o| o.sink() == Sink::Drop).count();
     if n_host_tickets == 0 && n_drop_tickets > 0 && diag_cands.0 > 0 {
         owl_shared::log_info!(
             "store",

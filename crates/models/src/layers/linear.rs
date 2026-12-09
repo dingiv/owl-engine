@@ -438,6 +438,8 @@ pub(crate) enum DenseDecodeArm {
     None,
     /// **仅 m=1** 走 g32 GEMV；m>1 回 marlin（**双 bank**）
     GemvOnly,
+    /// m=1 走 g32 GEMV；2≤m≤8 走 **g32 split-K GEMM + reduce**；m>8 回 marlin
+    GemvKsplit,
     /// m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
     Gemm8,
     /// m=1 走 g32 GEMV、2≤m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
@@ -458,7 +460,17 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
     //
     // 35b 的 `owl_gemv_w4a16_g32_g_f16` x 读取越界（2→4 uint4）已随合并带入；
     // m=1 的 GEMV 现在正确，不能因为旧的 `The!!!!` NaN 把整个档关掉。
-    if key.ends_with("input_mix_weight_down") || key.ends_with("gate_up_proj") {
+    if key.ends_with("input_mix_weight_down") {
+        return DenseDecodeArm::GemvOnly;
+    }
+    if key.ends_with("gate_up_proj") {
+        return DenseDecodeArm::GemvKsplit;
+    }
+    // **qkv_proj 是 q|k|v 合并键**（Qwen4 QSA 单卡档）：m=1 走 g32 GEMV
+    // 仍最快；m=5 verify 的 g32 GEMM（23 µs）输给 Marlin（~16.5 µs）⇒
+    // 必须用 GemvOnly，不能落进下面 k/v 的 `GemvOrGemm`。
+    // （旧 `ends_with("v_proj")` 会把 qkv_proj 误判成 v_proj。）
+    if key.ends_with("qkv_proj") {
         return DenseDecodeArm::GemvOnly;
     }
     if key.ends_with("k_proj") || key.ends_with("v_proj") {
@@ -506,7 +518,10 @@ fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     // 宽 n（in_proj_qkv/in_z/qkv/o）marlin 仍最快或持平 ⇒ 不入白名单。
     matches!(
         dense_decode_arm_of(key),
-        DenseDecodeArm::GemvOnly | DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm
+        DenseDecodeArm::GemvOnly
+            | DenseDecodeArm::GemvKsplit
+            | DenseDecodeArm::Gemm8
+            | DenseDecodeArm::GemvOrGemm
     )
 }
 
@@ -601,9 +616,9 @@ impl Linear {
             .map(|b| (b.q.decl(), b.s.decl(), b.z.decl()))
     }
 
-    /// **scale·silu epilogue 版 GEMV**（2026-12-10，HC down 专用）。
-    /// 适用：g32 生效 + `t == 1` + 激活 F16 + 维度吻合；否则返回 `None`
-    /// 让调用方原路回落（不静默改语义）。
+    /// **scale·silu epilogue 版 GEMV / split-K GEMM**（2026-12-10/11，HC down）。
+    /// m=1 走一行一 warp GEMV；2≤m≤8 走 g32 split-K + reduce（reduce 核内
+    /// 复现旧链三次 f16 舍入）；其余返回 `None` 让调用方回落 marlin。
     pub(crate) fn forward_g32_silu(
         &self,
         xs: &TensorOps,
@@ -612,21 +627,24 @@ impl Linear {
     ) -> Option<TensorOps> {
         let (q, s, z) = self.g32_bank_tensors()?;
         let sh = xs.shape();
-        if sh.len() != 2 || sh[0] != 1 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+        if sh.len() != 2 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
             return None;
         }
-        Some(
-            TensorOps::call(SemanticKernel::DenseGemvW4a16G32GSiluF16)
-                .arg(&q)
-                .arg(&s)
-                .arg(&z)
-                .arg(xs)
-                .arg_i32(self.out_dim as i32)
-                .arg_i32(self.in_dim as i32)
-                .arg_f32(escale)
-                .aux(&[self.out_dim, self.in_dim])
-                .with_shape(Dtype::F16, vec![1, self.out_dim]),
-        )
+        if sh[0] == 1 {
+            return Some(
+                TensorOps::call(SemanticKernel::DenseGemvW4a16G32GSiluF16)
+                    .arg(&q)
+                    .arg(&s)
+                    .arg(&z)
+                    .arg(xs)
+                    .arg_i32(self.out_dim as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .arg_f32(escale)
+                    .aux(&[self.out_dim, self.in_dim])
+                    .with_shape(Dtype::F16, vec![1, self.out_dim]),
+            );
+        }
+        self.forward_g32_ksplit_banked(&q, &s, &z, xs, sh[0], 1, escale)
     }
 
     /// **add_shared_gated epilogue 版 dense g32 GEMM**（F2b，2026-12-10；MoE
@@ -655,6 +673,7 @@ impl Linear {
         // `forward_inner` 的 `use_g32` + GEMV 分支同源判据。
         let gemm = match self.dense_decode_arm {
             DenseDecodeArm::AllM => true,
+            DenseDecodeArm::GemvKsplit => m <= 8,
             DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
             DenseDecodeArm::GemvOnly => m == 1,
             DenseDecodeArm::None => false,
@@ -770,6 +789,71 @@ impl Linear {
             .aux(&[m, hidden])
             .with_shape(Dtype::F16, vec![m, hidden]);
         Some((out, inj))
+    }
+
+    /// split-K 的 **F32 部分和**（不归约）。HC down 的 F3 会直接吃它。
+    fn g32_ksplit_part(
+        &self,
+        q: &TensorOps,
+        s: &TensorOps,
+        z: &TensorOps,
+        xs: &TensorOps,
+        m: usize,
+    ) -> Option<(TensorOps, usize)> {
+        if !(2..=8).contains(&m)
+            || self.out_dim % 32 != 0
+            || self.in_dim % 256 != 0
+            || (self.in_dim / 32) % 8 != 0
+        {
+            return None;
+        }
+        let sh = xs.shape();
+        if sh.len() != 2 || sh[0] != m || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+            return None;
+        }
+        let ksplit = if self.in_dim >= 8192 { 16 } else { 8 };
+        if self.in_dim % (ksplit * 256) != 0 {
+            return None;
+        }
+        let groups = self.in_dim / 32;
+        let part = TensorOps::call(SemanticKernel::DenseGemmW4a16G32KsplitF16)
+            .arg(xs)
+            .arg(q)
+            .arg(s)
+            .arg(z)
+            .arg_i32(m as i32)
+            .arg_i32(self.out_dim as i32)
+            .arg_i32(self.in_dim as i32)
+            .arg_i32(groups as i32)
+            .arg_i32(ksplit as i32)
+            .aux(&[m, self.out_dim, self.in_dim, groups, ksplit])
+            .with_shape(Dtype::F32, vec![ksplit, m, self.out_dim]);
+        Some((part, ksplit))
+    }
+
+    /// **g32 split-K GEMM + reduce**（2026-12-11，小形状 Marlin 替代）。
+    fn forward_g32_ksplit_banked(
+        &self,
+        q: &TensorOps,
+        s: &TensorOps,
+        z: &TensorOps,
+        xs: &TensorOps,
+        m: usize,
+        mode: i32,
+        escale: f32,
+    ) -> Option<TensorOps> {
+        let (part, ksplit) = self.g32_ksplit_part(q, s, z, xs, m)?;
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemmW4a16G32KsplitReduceF16)
+                .arg(&part)
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(ksplit as i32)
+                .arg_i32(mode)
+                .arg_f32(escale)
+                .aux(&[m, self.out_dim, ksplit])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
     }
 
     /// 权重槽叶子声明(刀3a':gdn b/a 直发自研 gemv 需绕过 Linear::forward
@@ -1210,6 +1294,7 @@ impl Linear {
             && match self.dense_decode_arm {
                 DenseDecodeArm::AllM => true,
                 DenseDecodeArm::GemvOnly => m_any == 1,
+                DenseDecodeArm::GemvKsplit => m_any <= 8,
                 DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m_any <= 8,
                 DenseDecodeArm::None => false,
             };
@@ -1243,7 +1328,9 @@ impl Linear {
             if m == 1
                 && matches!(
                     self.dense_decode_arm,
-                    DenseDecodeArm::GemvOnly | DenseDecodeArm::GemvOrGemm
+                    DenseDecodeArm::GemvOnly
+                        | DenseDecodeArm::GemvKsplit
+                        | DenseDecodeArm::GemvOrGemm
                 )
             {
                 return TensorOps::call(SemanticKernel::DenseGemvW4a16G32GF16)
@@ -1255,6 +1342,14 @@ impl Linear {
                     .arg_i32(self.in_dim as i32)
                     .aux(&[self.out_dim, self.in_dim])
                     .with_shape(Dtype::F16, vec![1, self.out_dim]);
+            }
+            if self.dense_decode_arm == DenseDecodeArm::GemvKsplit {
+                let q = g.q.decl();
+                let sc = g.s.decl();
+                let z = g.z.decl();
+                if let Some(y) = self.forward_g32_ksplit_banked(&q, &sc, &z, xs, m, 0, 0.0) {
+                    return y;
+                }
             }
             return TensorOps::call(SemanticKernel::DenseGemmW4a16G32F16)
                 .arg(xs)
@@ -1803,6 +1898,10 @@ mod tests {
             ),
             (
                 "model.language_model.layers.0.mlp.gate_up_proj",
+                DenseDecodeArm::GemvKsplit,
+            ),
+            (
+                "model.language_model.layers.0.self_attn.qkv_proj",
                 DenseDecodeArm::GemvOnly,
             ),
             (
@@ -1841,6 +1940,7 @@ mod tests {
         assert!(g32_bank_eligible("x.input_mix_weight_up", 8192, 256));
         assert!(g32_bank_eligible("x.input_mix_weight_down", 256, 8192));
         assert!(g32_bank_eligible("x.gate_up_proj", 1024, 2048));
+        assert!(g32_bank_eligible("x.qkv_proj", 9216, 2048));
         assert!(g32_bank_eligible("x.k_proj", 512, 2048));
         assert!(g32_bank_eligible("x.down_proj", 2048, 512));
         assert!(!g32_bank_eligible("x.q_proj", 8192, 2048));

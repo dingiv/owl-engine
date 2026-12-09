@@ -181,11 +181,7 @@ pub fn from_bytes(bytes: &[u8], max_pixels: usize) -> Result<VlmImage, String> {
 }
 
 /// **字节流 → VlmImage(显式预处理契约)**
-pub fn from_bytes_with(
-    bytes: &[u8],
-    spec: &Spec,
-    max_pixels: usize,
-) -> Result<VlmImage, String> {
+pub fn from_bytes_with(bytes: &[u8], spec: &Spec, max_pixels: usize) -> Result<VlmImage, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("图像解码失败(PNG/JPEG): {e}"))?;
     from_image_with(img, spec, max_pixels)
 }

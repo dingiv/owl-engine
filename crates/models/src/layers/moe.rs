@@ -14,7 +14,9 @@
 //! - 缺 weight / 越界 / 几何不支持 = 毒化或结构化错误，**不静默走 Dense**。
 
 /// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
+pub mod cpu_bridge;
 pub mod cpu_pool;
+pub mod cpu_row_pool;
 pub mod expert_gemm;
 pub mod paged;
 /// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）
@@ -575,6 +577,33 @@ impl Module for SparseMoe {
         // 与旧 sg 单发**逐字节相同**（核内同一份 m≤8 归约）。
         // prefill（T > 8）保旧两发（tiled 核 + 标量核，节点不是瓶颈）。
         let e = self.spec.num_experts;
+        // **shared expert 第二 stream**（2026-12-11；Strata f_moe 同形）：
+        // Fused + decode/verify（T ≤ 8）时，shared gate_up + plain down 在 AUX
+        // 上与 router/routed MoE 并行。fork 锚在 `x16`（cast 之后、router 之前）
+        // ⇒ shared 分支连 router 的 0.3 ms 也能盖住；`x16` 的“切回 COMPUTE”
+        // 只做 host 侧路由切换（不建等待边），router/routed 仍可在 COMPUTE 上
+        // 立刻开跑。真正的 GPU 边只有入口 fork 与出口 join。
+        //
+        // 图捕获纪律（2026-12-11 定谳）：每层都要重新 fork —— `capture_join`
+        // 会把已收口的支流从 `involved` 摘掉；否则第二层 AUX 不依赖新输入。
+        // 口径门：`graph_multistream_repeat_gate`（两段同形，o1=19）。
+        // F8a（GDN conv3）与 verify 的 shared AUX 在 3090 图捕获下会撞
+        // 「q/k inout 缓冲被 slab 提前复用」⇒ verify（t>1）只走 COMPUTE；
+        // decode（t=1）没有 F8a，保留 shared AUX 重叠。
+        let overlap = self.fusion == MoeFusion::Fused && t == 1;
+        let mut shared_side: Option<(TensorOps, TensorOps)> = None;
+        let x16 = if overlap {
+            let aux = x2.route_after(&x16, paged::SID_COMPUTE_AUX);
+            let h = self.shared.forward_gate_up(&aux, ctx);
+            let sd = self.shared.forward_down(&h, ctx);
+            if sd.is_poisoned() {
+                return sd.reshape(xsh.to_vec());
+            }
+            shared_side = Some((sd.clone(), h));
+            x16.route_after(&sd, paged::SID_COMPUTE)
+        } else {
+            x16
+        };
         let fused = if t <= 8 {
             let lg = router_sg_logits_f16(&x16, &self.router.decl(), &self.shared_gate.decl());
             if lg.is_poisoned() {
@@ -640,44 +669,57 @@ impl Module for SparseMoe {
         // 所以两档各自写一遍 sg 来源，不做“先算 sg 再分支”的合并。
         // sg 的来源随路由档：合流档 = `[T, E+1]` 的末列（stride=E+1, col=E），
         // 旧档 = 单独一发 `[T,1]`（stride=1, col=0）。
-        let y16 = match self.fusion {
-            MoeFusion::Fused => {
-                let h = self.shared.forward_gate_up(&x2, ctx);
-                let (sg_logits, sg_stride, sg_col) = match &fused {
-                    Some(lg) => (lg.clone(), e + 1, e),
-                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
-                };
-                match self
-                    .shared
-                    .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
-                {
-                    Some(y) => y,
-                    None => add_shared(
+        let y16 = if let Some((sd, h)) = shared_side {
+            // join 必须**进入 add_shared 的祖先链**（不能把 join 当死端节点）：
+            // `join_after` 的值 = shared_down 别名，且它保证 join 命令先于
+            // add_shared 发射。2026-12-11 的 `!!!!` 就是 join 没进消费链。
+            //
+            // `h` 是 AUX 上的 gate_up 中间块：down 之后没有值消费者，但最后一个
+            // 读它的 down 还在 AUX 上 ⇒ 必须钉到 join，防止 slab 分配器把它复用
+            // 给 join 之前的主链核（跨流 UAF）。
+            let lg = fused.as_ref().expect("overlap 需要 fused logits");
+            let joined = sd.join_after_keep(&routed, &[&h]);
+            add_shared(&routed, &joined, lg, e + 1, e, t, self.spec.hidden)
+        } else {
+            match self.fusion {
+                MoeFusion::Fused => {
+                    let h = self.shared.forward_gate_up(&x2, ctx);
+                    let (sg_logits, sg_stride, sg_col) = match &fused {
+                        Some(lg) => (lg.clone(), e + 1, e),
+                        None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                    };
+                    match self
+                        .shared
+                        .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
+                    {
+                        Some(y) => y,
+                        None => add_shared(
+                            &routed,
+                            &self.shared.forward_down(&h, ctx),
+                            &sg_logits,
+                            sg_stride,
+                            sg_col,
+                            t,
+                            self.spec.hidden,
+                        ),
+                    }
+                }
+                MoeFusion::Off => {
+                    let shared = self.shared.forward(&x2, ctx);
+                    let (sg_logits, sg_stride, sg_col) = match &fused {
+                        Some(lg) => (lg.clone(), e + 1, e),
+                        None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                    };
+                    add_shared(
                         &routed,
-                        &self.shared.forward_down(&h, ctx),
+                        &shared,
                         &sg_logits,
                         sg_stride,
                         sg_col,
                         t,
                         self.spec.hidden,
-                    ),
+                    )
                 }
-            }
-            MoeFusion::Off => {
-                let shared = self.shared.forward(&x2, ctx);
-                let (sg_logits, sg_stride, sg_col) = match &fused {
-                    Some(lg) => (lg.clone(), e + 1, e),
-                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
-                };
-                add_shared(
-                    &routed,
-                    &shared,
-                    &sg_logits,
-                    sg_stride,
-                    sg_col,
-                    t,
-                    self.spec.hidden,
-                )
             }
         };
         let y = if xs.dtype == Dtype::BF16 {
@@ -757,6 +799,14 @@ impl FeedForward {
         match self {
             Self::Dense(_) => None,
             Self::SparseMoe(m) => m.paged_spec(),
+        }
+    }
+
+    /// Paged 重平衡需要 MoE 几何（hidden/intermediate/top_k）。
+    pub fn moe_spec(&self) -> Option<MoeSpec> {
+        match self {
+            Self::Dense(_) => None,
+            Self::SparseMoe(m) => Some(m.spec()),
         }
     }
 

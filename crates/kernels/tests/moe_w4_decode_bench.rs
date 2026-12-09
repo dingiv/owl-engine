@@ -230,12 +230,12 @@ fn moe_w4_decode_t1_bench() {
     let down_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
     // 权重字节：每 expert 的 nibble + scale + zp（gate 一发）
-    let gu_mib = (ACTIVE * I * (H / 2) + ACTIVE * I * (H / 32) * 2 + ACTIVE * (I / 8) * (H / 32) * 4)
-        as f64
-        / (1024.0 * 1024.0);
-    let dn_mib = (ACTIVE * H * (I / 2) + ACTIVE * H * (I / 32) * 2 + ACTIVE * (H / 8) * (I / 32) * 4)
-        as f64
-        / (1024.0 * 1024.0);
+    let gu_mib =
+        (ACTIVE * I * (H / 2) + ACTIVE * I * (H / 32) * 2 + ACTIVE * (I / 8) * (H / 32) * 4) as f64
+            / (1024.0 * 1024.0);
+    let dn_mib =
+        (ACTIVE * H * (I / 2) + ACTIVE * H * (I / 32) * 2 + ACTIVE * (H / 8) * (I / 32) * 4) as f64
+            / (1024.0 * 1024.0);
     eprintln!(
         "[decode-moe] T=1 K=8 active={ACTIVE}/{E} gate {gate_us:.2}us ({gu_mib:.2}MiB ⇒ {:.0}GB/s) | down {down_us:.2}us ({dn_mib:.2}MiB ⇒ {:.0}GB/s) | gate+up+down ~{:.2}us",
         gu_mib * 1024.0 * 1024.0 / (gate_us * 1e-6) / 1e9,

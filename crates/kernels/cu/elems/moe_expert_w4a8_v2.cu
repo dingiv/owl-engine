@@ -255,3 +255,123 @@ extern "C" __global__ void __launch_bounds__(W8V2_THREADS) owl_moe_expert_gemm_w
         __syncthreads();   // 下一轮 m 复用 as/bs 前收口
     }
 }
+
+// 两波/ring 的 bounds+slot_map 版：与 v2 grouped 同 body/同算术，只把
+// (ex, start, end) 的来源换成 (slot_map[y], bounds[2y], bounds[2y+1])。
+extern "C" __global__ void __launch_bounds__(W8V2_THREADS) owl_moe_expert_gemm_w4a8_map_f16(
+    const signed char* __restrict__ xe, const float* __restrict__ xs,
+    const float* __restrict__ bounds, const unsigned char* __restrict__ w,
+    const unsigned short* __restrict__ s, const unsigned* __restrict__ zp,
+    const unsigned* __restrict__ slot_map, const int n, const int rows, const int cols,
+    const int groups, const int e, const unsigned* __restrict__ row_map,
+    const float* __restrict__ src_row, __half* __restrict__ ye, const int scatter,
+    const int gsrc) {
+    __shared__ signed char bs[W8V2_BN][W8V2_STRIDE];
+    __shared__ signed char as[W8V2_BM][W8V2_STRIDE];
+    __shared__ float ss[W8V2_GROUPS][W8V2_BN];
+
+    const int y = (int)blockIdx.y;
+    const int ex = (int)slot_map[y];
+    if (ex >= e) return;
+    if (cols % W8V2_BK != 0 || (cols / 32) % W8V2_GROUPS != 0) return;  // 结构契约
+    const int start = (int)bounds[2 * y];
+    const int end = (int)bounds[2 * y + 1];
+    if (start >= end || start >= n) return;
+    const int stop = (end < n) ? end : n;
+
+    const unsigned char* we = w + (size_t)ex * rows * (size_t)(cols / 2);
+    const unsigned short* se = s + (size_t)ex * rows * (size_t)groups;
+    const unsigned* ze = zp + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int block_n = (int)blockIdx.x * W8V2_BN;
+    const int bn = warp * 8 + g;          // 本 lane 的 B 行（局部）
+    // ⚠️ 两个可选映射必须按**协议旗标**门控（v1 的 wrapper 同律）：
+    // `scatter=0` 时 `row_map` 是占位块（内容无意义）⇒ 无条件用它会把所有行
+    // 散写到同一目标行（2026-12-09 台子当场抓到：只有 row 0 有值）。
+    const float* src = gsrc ? src_row : nullptr;
+    const unsigned* rmap = scatter ? row_map : nullptr;
+
+    for (int m = start; m < stop; m += W8V2_BM) {
+        const int cnt = min(W8V2_BM, stop - m);
+        float acc[2][4] = {};             // [m16 tile][(row g/ g+8) × (2t4 / 2t4+1)]
+        // 第 0 级装载 + 落盘
+        {
+            W8V2Stage st;
+            w8v2_fetch(st, we, xe, rows, cols, block_n, 0, m, cnt, tid, src);
+            w8v2_store(st, bs, as, ss, se, ze, rows, groups, block_n, 0, tid);
+            __syncthreads();
+        }
+        for (int k0 = 0; k0 < cols; k0 += W8V2_BK) {
+            // 下一级先进寄存器（延迟由本级的 64 步 mma 覆盖）
+            W8V2Stage nst;
+            const int next = k0 + W8V2_BK;
+            if (next < cols) {
+                w8v2_fetch(nst, we, xe, rows, cols, block_n, next, m, cnt, tid, src);
+            }
+            // 本级：8 个 k32 组 × 2 个 m16 tile
+            const int col = block_n + warp * 8 + t4 * 2;
+#pragma unroll
+            for (int j = 0; j < W8V2_GROUPS; ++j) {
+                const unsigned b0 = w8v2_ld4(&bs[bn][j * 32 + t4 * 4]);
+                const unsigned b1 = w8v2_ld4(&bs[bn][j * 32 + 16 + t4 * 4]);
+                const float e0 = ss[j][warp * 8 + t4 * 2];
+                const float e1 = ss[j][warp * 8 + t4 * 2 + 1];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    if (mt * 16 >= cnt) continue;
+                    const int a0 = w8v2_ld4(&as[mt * 16 + g][j * 32 + t4 * 4]);
+                    const int a1 = w8v2_ld4(&as[mt * 16 + g + 8][j * 32 + t4 * 4]);
+                    const int a2 = w8v2_ld4(&as[mt * 16 + g][j * 32 + 16 + t4 * 4]);
+                    const int a3 = w8v2_ld4(&as[mt * 16 + g + 8][j * 32 + 16 + t4 * 4]);
+                    int c[4] = {0, 0, 0, 0};
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                        : "r"((unsigned)a0), "r"((unsigned)a1), "r"((unsigned)a2),
+                          "r"((unsigned)a3), "r"(b0), "r"(b1));
+                    // C fragment：c[0..1] = 行 g、列 2t4/2t4+1；c[2..3] = 行 g+8
+                    acc[mt][0] += e0 * (float)c[0];
+                    acc[mt][1] += e1 * (float)c[1];
+                    acc[mt][2] += e0 * (float)c[2];
+                    acc[mt][3] += e1 * (float)c[3];
+                }
+            }
+            if (next < cols) {
+                __syncthreads();   // 本级的 as/bs 读完
+                w8v2_store(nst, bs, as, ss, se, ze, rows, groups, block_n, next, tid);
+                __syncthreads();
+            }
+        }
+        // 收尾：× per-token 激活尺度 → f16；行/列双守卫（scatter 走 row_map）
+        const int col = block_n + warp * 8 + t4 * 2;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int t0 = mt * 16 + g;
+            const int t1 = t0 + 8;
+            const float a0 = (t0 < cnt)
+                                 ? xs[src ? (int)src[m + t0] : (m + t0)]
+                                 : 0.0f;
+            const float a1 = (t1 < cnt)
+                                 ? xs[src ? (int)src[m + t1] : (m + t1)]
+                                 : 0.0f;
+            // 两列各自守卫（末列 block 可能只覆盖到 rows-1）
+            if (t0 < cnt) {
+                const size_t r0 = rmap ? (size_t)rmap[m + t0] : (size_t)(m + t0);
+                if (col < rows) ye[r0 * rows + col] = __float2half(acc[mt][0] * a0);
+                if (col + 1 < rows) ye[r0 * rows + col + 1] = __float2half(acc[mt][1] * a0);
+            }
+            if (t1 < cnt) {
+                const size_t r1 = rmap ? (size_t)rmap[m + t1] : (size_t)(m + t1);
+                if (col < rows) ye[r1 * rows + col] = __float2half(acc[mt][2] * a1);
+                if (col + 1 < rows) ye[r1 * rows + col + 1] = __float2half(acc[mt][3] * a1);
+            }
+        }
+        __syncthreads();   // 下一轮 m 复用 as/bs 前收口
+    }
+}

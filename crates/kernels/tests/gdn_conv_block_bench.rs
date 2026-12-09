@@ -74,8 +74,15 @@ fn gdn_conv_fwd_block_sweep() {
             let fire = || unsafe {
                 stream
                     .launch_builder(&f)
-                    .arg(&px).arg(&pw).arg(&pst).arg(&pst).arg(&psl).arg(&pcu)
-                    .arg(&b_i).arg(&d_i).arg(&s_i)
+                    .arg(&px)
+                    .arg(&pw)
+                    .arg(&pst)
+                    .arg(&pst)
+                    .arg(&psl)
+                    .arg(&pcu)
+                    .arg(&b_i)
+                    .arg(&d_i)
+                    .arg(&s_i)
                     .arg(&po)
                     .launch(LaunchConfig {
                         grid_dim: ((d as u32).div_ceil(blk), tiles, 1),
@@ -84,12 +91,16 @@ fn gdn_conv_fwd_block_sweep() {
                     })
                     .expect("launch");
             };
-            for _ in 0..20 { fire(); }
+            for _ in 0..20 {
+                fire();
+            }
             stream.synchronize().unwrap();
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let t0 = std::time::Instant::now();
-                for _ in 0..200 { fire(); }
+                for _ in 0..200 {
+                    fire();
+                }
                 stream.synchronize().unwrap();
                 best = best.min(t0.elapsed().as_secs_f64());
             }
@@ -97,7 +108,10 @@ fn gdn_conv_fwd_block_sweep() {
             let mut got = vec![0u16; len * d];
             stream.memcpy_dtoh(&dout, &mut got).unwrap();
             let same = match &ref_out {
-                None => { ref_out = Some(got.clone()); true }
+                None => {
+                    ref_out = Some(got.clone());
+                    true
+                }
                 Some(r) => r == &got,
             };
             let gx = (d as u32).div_ceil(blk);

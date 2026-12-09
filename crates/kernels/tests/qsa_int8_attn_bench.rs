@@ -159,7 +159,11 @@ fn run(
     let (ti, hqi, hkvi, di, wi) = (t as i32, hq as i32, hkv as i32, d as i32, w as i32);
     let (pi, mpi) = (page as i32, n_pages as i32);
     let cfg = LaunchConfig {
-        grid_dim: if mma { (t as u32, 1, 1) } else { (t as u32, hq.div_ceil(8) as u32, 1) },
+        grid_dim: if mma {
+            (t as u32, 1, 1)
+        } else {
+            (t as u32, hq.div_ceil(8) as u32, 1)
+        },
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };

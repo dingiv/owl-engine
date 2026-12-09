@@ -503,6 +503,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.dense_gemm_w4a16_g32_f16" => {
             elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3))
         }
+        "elems.dense_gemm_w4a16_g32_ksplit_f16" => {
+            elems::dense_gemm_w4a16_g32_ksplit_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+        }
+        "elems.dense_gemm_w4a16_g32_ksplit_reduce_f16" => {
+            elems::dense_gemm_w4a16_g32_ksplit_reduce_f16(ax(0), ax(1), ax(2))
+        }
         "elems.dense_gemm_w4a16_g32_add_shared_f16" => {
             // 几何同 `_f16`（同 tile body）⇒ 只换入口名
             let mut p = elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3));
@@ -594,9 +600,16 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
+        "elems.moe_combine_masked_f16" => elems::moe_combine_masked(ax(0), ax(1)),
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
-        "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0)),
-        "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0)),
+        "elems.moe_wait_flag_u32" => elems::moe_wait_flag_u32(),
+        "elems.moe_cpu_publish_f32" => elems::moe_cpu_publish(),
+        "elems.moe_cpu_wait_u32" => elems::moe_cpu_wait(),
+        "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0), ax(1)),
+        "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0), ax(1)),
+        "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0)),
+        "elems.moe_paged_map_from_list" => elems::moe_paged_map_from_list(ax(0)),
+        "elems.moe_paged_silu_mul_map_f16" => elems::moe_paged_silu_mul_map(ax(0), ax(1)),
         "elems.moe_paged_slot_ids_f32" => elems::moe_paged_slot_ids_f32(ax(0), ax(1) != 0),
         "elems.moe_paged_slot_ids_f32_awq" => {
             elems::moe_paged_slot_ids_f32_awq(ax(0), ax(1) != 0)
@@ -679,6 +692,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "qsa.prefill_attn_int8_mma_s8" => qsa::prefill_attn_int8_mma_s8(req.scalars),
         // fp8 KV 的 prefill 张量核版（同几何：grid=(T,1)、block 256）
         "qsa.prefill_attn_fp8_mma" => qsa::prefill_attn_fp8_mma(req.scalars),
+        // Strata i8v3 结构档（grid=(T,Hkv)、block 128）
+        "qsa.prefill_attn_strata_i8v3" => qsa::prefill_attn_strata_i8v3(req.scalars),
         "qsa.attn_chunk_int8" => qsa::qsa_attn_chunk_int8(req.scalars),
         "qsa.attn_chunk_fp8" => qsa::qsa_attn_chunk_fp8(req.scalars),
         "qsa.attn_merge_int8" => qsa::qsa_attn_merge_int8(req.scalars),
@@ -2334,9 +2349,9 @@ pub mod qsa {
         })
     }
 
-    /// paged top-k：grid=T，block=D，dynamic smem = 4·(2G_max + D + gb)。
+    /// paged top-k：grid=T，block=512，dynamic smem = 4·(2G_max + D + gb + Hq·D)。
     pub fn indexer_select_paged(scalars: &[i64]) -> KernelPick {
-        let (t, gmax, _hq, d, budget, compress) = (
+        let (t, gmax, hq, d, budget, compress) = (
             scalars.first().copied().unwrap_or(0).max(0) as u32,
             scalars.get(1).copied().unwrap_or(0).max(0) as usize,
             scalars.get(2).copied().unwrap_or(0).max(0) as usize,
@@ -2362,21 +2377,24 @@ pub mod qsa {
             "qsa.indexer_select_paged: D={d} 必须 >= 32（一 warp 打分；D<32 会核内死循环）"
         );
         let gb = budget / compress;
-        let smem = 4u64 * (2 * gmax as u64 + d as u64 + gb as u64);
+        // 2026-12-12：score 段的 Q 一次搬入 f32 smem（旧码每 group 重读）；
+        // 8k 生产几何 20.5KB，仍远低于 92KB 上限。
+        let smem = 4u64 * (2 * gmax as u64 + d as u64 + gb as u64 + hq as u64 * d as u64);
         assert!(
             smem <= QSA_TOPK_SMEM_CAP,
             "qsa.indexer_select_paged: smem {smem}B > {QSA_TOPK_SMEM_CAP}B（G_max={gmax}, D={d}, gb={gb}）"
         );
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedF16>(Shape {
             grid: (t, 1, 1),
-            block: (1024, 1, 1),
+            block: (512, 1, 1),
             smem: smem as u32,
         })
     }
 
-    /// **8k–16k paged top-k 的 W 维 split 档**（2026-12-10）：
-    /// `grid=(T,S)`，block=1024，smem=0；只接 T≤8、S≤8（≤64 CTA）。
-    /// 模型侧分配 `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
+    /// **T≤8 的 group 维 split top-k**（2026-12-13 长档化）：
+    /// `grid=(T,S)`，block=1024，smem=Hq·D·4 B；全局 scores + split0 radix，
+    /// G_max 可到 262K。只接 T≤8、S≤12（T×S≤64 CTA）。模型侧分配
+    /// `scores[T,G_max]` / `sel[T,gb]` / `ctr[T]`。
     pub fn indexer_select_paged_split(scalars: &[i64]) -> KernelPick {
         let (t, gmax) = (
             scalars.first().copied().unwrap_or(0).max(0) as u32,
@@ -2396,10 +2414,17 @@ pub mod qsa {
             "qsa.indexer_select_paged_split: T×S={} 超过 64 CTA（软件栅栏需全驻留）",
             t as u64 * splits as u64
         );
-        // smem = q_s[Hq*D] f32（一次搬入）+ sv_all[G_max] f32
+        // smem = q_s[Hq*D] f32（一次搬入）；rank 已改 radix，不再缓存 sv_all[G_max]
         let hq = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
         let d = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
-        let smem = gmax * 4 + hq * d * 4;
+        let budget = scalars.get(4).copied().unwrap_or(0).max(0) as usize;
+        let compress = scalars.get(5).copied().unwrap_or(0).max(1) as usize;
+        let gb = budget / compress;
+        assert!(
+            gb <= 1024,
+            "qsa.indexer_select_paged_split: gb={gb} > 1024（split shared sel/tmp 上限）"
+        );
+        let smem = hq * d * 4;
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedSplitF16>(Shape {
             grid: (t, splits, 1),
             block: (1024, 1, 1),
@@ -2425,10 +2450,11 @@ pub mod qsa {
             t > 0 && gmax > 0 && d >= 32 && budget % compress == 0,
             "qsa.indexer_select_paged_big: T/G_max/D/budget 非法（T={t}, G={gmax}, D={d}）"
         );
-        // smem 布局 = cs[CAP] + ci[CAP]（各 f32/int 4B）+ ts[TILE] + ncnt[1]
+        // smem 布局 = cs[CAP] + ci[CAP] + ts[TILE] + tmp_s/tmp_i[CAP] + ncnt[1]
+        // （2026-12-12：bitonic 全域排序 → radix top-k，多 2·CAP 临时槽）
         const CAP: u64 = 4096;
         const TILE: u64 = 2048;
-        let smem = (2 * CAP + TILE) * 4 + 16;
+        let smem = (4 * CAP + TILE) * 4 + 16;
         KernelPick::of::<crate::ops::qsa::QsaIndexerSelectPagedBigF16>(Shape {
             grid: (t, 1, 1),
             block: (1024, 1, 1),
@@ -2511,6 +2537,18 @@ pub mod qsa {
         KernelPick::of::<crate::ops::qsa::QsaPrefillAttnFp8MmaF16>(Shape {
             grid: (t, 1, 1),
             block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// prefill 张量核 **Strata i8v3 结构档**：`grid = (T, Hkv)`、block 128
+    /// （一 CTA 一 token × 一个 KV 头；每 warp 独占 64 维 + cp.async 双缓冲）。
+    pub fn prefill_attn_strata_i8v3(scalars: &[i64]) -> KernelPick {
+        let t = scalars.first().copied().unwrap_or(0).max(0) as u32;
+        assert!(t > 0, "qsa.prefill_attn_strata_i8v3: T 必须 ≥ 1");
+        KernelPick::of::<crate::ops::qsa::QsaPrefillAttnStrataI8V3>(Shape {
+            grid: (t, 2, 1),
+            block: (128, 1, 1),
             smem: 0,
         })
     }
@@ -4709,12 +4747,13 @@ pub mod elems {
     }
 
     /// **MoE expert W4A8 两波 GEMM**：grid.y = 波内行数（`waves`）。
+    /// 几何 = v2（BM32/BN32/block128），与 grouped v2 同 body。
     pub fn w4a8_map(shapes: &[Vec<usize>], waves: usize, rows: usize) -> KernelPick {
         assert!(waves >= 1 && rows >= 8, "w4a8_map: waves/rows 非法");
         let _ = shapes;
         KernelPick::of::<crate::ops::elems::MoeExpertGemmW4a8MapF16>(Shape {
-            grid: (rows.div_ceil(GEMM_I8W_A16_TC_MT_BN) as u32, waves as u32, 1),
-            block: (256, 1, 1),
+            grid: (rows.div_ceil(32) as u32, waves as u32, 1),
+            block: (128, 1, 1),
             smem: 0,
         })
     }
@@ -4806,6 +4845,70 @@ pub mod elems {
         );
         assert!(rows % 32 == 0, "dense g32 要求 rows % 32 == 0（得 {rows}）");
         KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32F16>(Shape {
+            grid: ((rows / 32) as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **dense g32 GEMM 的 split-K 档**：`aux=[n,rows,cols,groups,ksplit]`。
+    /// `grid=(rows/32, ksplit)`、block 128；部分和写 `[ksplit,n,rows]` F32。
+    pub fn dense_gemm_w4a16_g32_ksplit_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+        ksplit: usize,
+    ) -> KernelPick {
+        assert!(n >= 1, "dense g32 ksplit: n 必须 ≥ 1");
+        assert!(ksplit >= 1, "dense g32 ksplit: ksplit 必须 ≥ 1");
+        assert!(rows % 32 == 0, "dense g32 ksplit 要求 rows % 32 == 0");
+        assert!(cols % 256 == 0, "dense g32 ksplit 要求 cols % 256 == 0");
+        assert_eq!(groups, cols / 32, "dense g32 ksplit: groups = cols/32");
+        assert!(
+            cols % (ksplit * 256) == 0,
+            "dense g32 ksplit: cols({cols}) 必须是 ksplit*256({}) 的倍数",
+            ksplit * 256
+        );
+        KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32KsplitF16>(Shape {
+            grid: ((rows / 32) as u32, ksplit as u32, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// split-K 部分和归约：`aux=[n,rows,ksplit]`、block 256。
+    pub fn dense_gemm_w4a16_g32_ksplit_reduce_f16(
+        n: usize,
+        rows: usize,
+        ksplit: usize,
+    ) -> KernelPick {
+        assert!(n >= 1 && rows >= 1 && ksplit >= 1);
+        let total = n * rows;
+        KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32KsplitReduceF16>(Shape {
+            grid: (total.div_ceil(256) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **shared down + add_shared 融合**（F2 第一片）：`aux=[n,rows,cols,groups]`。    /// **shared down + add_shared 融合**（F2 第一片）：`aux=[n,rows,cols,groups]`。
+    /// 只接 `cols != 256` 的通用 body（生产 shared down 2048×512）。
+    pub fn dense_gemm_w4a16_g32_add_shared_f16(
+        n: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+    ) -> KernelPick {
+        assert!(n >= 1, "dense g32 add_shared: n 必须 ≥ 1");
+        assert!(
+            cols != 256,
+            "dense g32 add_shared: 只接 cols != 256（得 {cols}）"
+        );
+        assert!(cols % 256 == 0, "dense g32 add_shared 要求 cols % 256 == 0");
+        assert!(groups == cols / 32 && groups % 8 == 0);
+        assert!(rows % 32 == 0, "dense g32 add_shared 要求 rows % 32 == 0");
+        KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32AddSharedF16>(Shape {
             grid: ((rows / 32) as u32, 1, 1),
             block: (128, 1, 1),
             smem: 0,
@@ -5139,6 +5242,33 @@ pub mod elems {
     }
 
     // ---- Paged Experts（2026-12-05）----
+    /// `owl_moe_wait_flag_u32`：单 warp，thread 0 自旋 host-mapped flag。
+    pub fn moe_wait_flag_u32() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeWaitFlagU32>(Shape {
+            grid: (1, 1, 1),
+            block: (32, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_cpu_publish_f32`：单 CTA（host 数组 + req 单写者）。
+    pub fn moe_cpu_publish() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeCpuPublish>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_cpu_wait_u32`：单 warp，thread 0 等 done >= req。
+    pub fn moe_cpu_wait() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeCpuWaitU32>(Shape {
+            grid: (1, 1, 1),
+            block: (32, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// `owl_moe_paged_plan_f32`：单 block（1024 线程；thread 0 串行落户）。
     pub const MOE_PAGED_MAX_E: usize = 1024;
     pub const MOE_PAGED_MAX_K: usize = 1024;
@@ -5161,28 +5291,68 @@ pub mod elems {
 
     /// `owl_moe_paged_copy`：grid = (E × SPLIT, 6)
     /// （6 = 三段权重 + 三段 scale；SPLIT = 行内 4 段，抬在途 load）。
-    pub const MOE_PAGED_COPY_SPLIT: usize = 4;
+    /// ⚠️ 必须与 `cu/elems/moe_paged.cu` 的 `OWL_PAGED_COPY_SPLIT` 同值：
+    /// grid.x 用它算，核内用它算 part；只改一边会静默只搬一部分槽。
+    pub const MOE_PAGED_COPY_SPLIT: usize = 16;
 
-    pub fn moe_paged_copy(experts: usize) -> KernelPick {
+    pub fn moe_paged_copy(experts: usize, max_miss: usize) -> KernelPick {
         assert!(
             (1..=MOE_PAGED_MAX_E).contains(&experts),
             "MoE paged copy 要求 E ∈ [1,{MOE_PAGED_MAX_E}]（得 {experts}）"
         );
+        let slots = max_miss.clamp(1, experts);
         KernelPick::of::<crate::ops::elems::MoePagedCopy>(Shape {
-            grid: ((experts * MOE_PAGED_COPY_SPLIT) as u32, 6, 1),
+            grid: ((slots * MOE_PAGED_COPY_SPLIT) as u32, 6, 1),
             block: (256, 1, 1),
             smem: 0,
         })
     }
 
     /// `owl_moe_paged_copy_awq`：grid = (E × SPLIT, 9)（AWQ 三件套 × 3 投影）。
-    pub fn moe_paged_copy_awq(experts: usize) -> KernelPick {
+    pub fn moe_paged_copy_awq(experts: usize, max_miss: usize) -> KernelPick {
         assert!(
             (1..=MOE_PAGED_MAX_E).contains(&experts),
             "MoE paged copy(awq) 要求 E ∈ [1,{MOE_PAGED_MAX_E}]（得 {experts}）"
         );
+        let slots = max_miss.clamp(1, experts);
         KernelPick::of::<crate::ops::elems::MoePagedCopyAwq>(Shape {
-            grid: ((experts * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
+            grid: ((slots * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_map_from_list`：128 thread/block，grid = ceil(s/128)。
+    pub fn moe_paged_map_from_list(slots: usize) -> KernelPick {
+        assert!(
+            (1..=MOE_PAGED_MAX_K).contains(&slots),
+            "MoE paged map 要求 s ∈ [1,{MOE_PAGED_MAX_K}]（得 {slots}）"
+        );
+        KernelPick::of::<crate::ops::elems::MoePagedMapFromList>(Shape {
+            grid: (slots.div_ceil(128) as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_silu_mul_map_f16`：grid=(ceil(rows/512), slots)，block 256。
+    pub fn moe_paged_silu_mul_map(rows: usize, slots: usize) -> KernelPick {
+        assert!(rows > 0 && slots > 0, "silu_mul_map: rows/slots 非法");
+        KernelPick::of::<crate::ops::elems::MoePagedSiluMulMapF16>(Shape {
+            grid: (rows.div_ceil(512) as u32, slots as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_copy_awq_ring`：grid = (R × SPLIT, 9)。
+    pub fn moe_paged_copy_awq_ring(ring_slots: usize) -> KernelPick {
+        assert!(
+            (1..=MOE_PAGED_MAX_K).contains(&ring_slots),
+            "MoE paged copy(awq ring) 要求 R ∈ [1,{MOE_PAGED_MAX_K}]（得 {ring_slots}）"
+        );
+        KernelPick::of::<crate::ops::elems::MoePagedCopyAwqRing>(Shape {
+            grid: ((ring_slots * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
             block: (256, 1, 1),
             smem: 0,
         })
@@ -5286,8 +5456,10 @@ pub mod elems {
         })
     }
 
-    /// Qwen4 HC mix_gate+inject 合流：`aux=[t,h,hc]`，grid=`(t, ceil(h/512))`，
+    /// Qwen4 HC mix_gate+inject 合流：`aux=[t,h,hc]`，grid=`(t, ceil(h/col))`，
     /// block **256**（inject 段的归约把 blockDim 写进公式 ⇒ 必须与旧 inject 一致）。
+    /// decode/verify T≤16：col=256、一列一线程（旧 512×8 只有 64 活跃线程/CTA）；
+    /// prefill T>16：col=512、保留旧 8 列/线程向量路。
     pub fn hc_mix_gate_inject(dt: DType, t: usize, h: usize) -> KernelPick {
         assert!(matches!(dt, DType::F16), "hc_mix_gate_inject 仅有 f16 变体");
         assert!(t >= 1 && h >= 1, "hc_mix_gate_inject 要求 t,h >= 1");
@@ -5318,13 +5490,24 @@ pub mod elems {
         })
     }
 
+    /// 单波 paged 的 CPU-miss 掩码 combine：`aux=[T,H]`，grid=(T, ceil(H/256))。
+    pub fn moe_combine_masked(t: usize, h: usize) -> KernelPick {
+        assert!(t > 0 && h > 0, "moe_combine_masked: T/H 必须 > 0");
+        KernelPick::of::<crate::ops::elems::MoePagedCombineMaskedF16>(Shape {
+            grid: (t as u32, h.div_ceil(256) as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// CPU 专家行归约：`aux=[n,H,T]`，grid=(T, ceil(H/256))。
     pub fn moe_combine_cpu(n: usize, h: usize, t: usize) -> KernelPick {
         assert!(n >= 1 && h > 0 && t > 0, "moe_combine_cpu: n/h/t 必须 > 0");
         KernelPick::of::<crate::ops::elems::MoeCombineCpuF16>(Shape {
             grid: (t as u32, h.div_ceil(256) as u32, 1),
             block: (256, 1, 1),
-            smem: 0,
+            // row[n] U32 + weight[n] F32 的 CTA 级缓存
+            smem: (n * 8) as u32,
         })
     }
 

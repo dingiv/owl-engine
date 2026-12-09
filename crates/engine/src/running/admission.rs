@@ -101,13 +101,15 @@ impl<D: DeviceClient> Engine<D> {
                     .as_deref()
                     .and_then(owl_models::protocol::ReasoningEffort::from_str)
                     .unwrap_or(owl_models::protocol::ReasoningEffort::High);
-                self.boot.tok.try_encode_chat(
-                    &prompt,
-                    &owl_models::protocol::ChatOpts {
-                        add_generation_prompt: true,
-                        reasoning_effort: effort,
-                    },
-                )
+                self.boot
+                    .tok
+                    .try_encode_chat(
+                        &prompt,
+                        &owl_models::protocol::ChatOpts {
+                            add_generation_prompt: true,
+                            reasoning_effort: effort,
+                        },
+                    )
                     .map_err(|e| {
                         SubmitError::Engine(ModelError::Msg(format!("tokenize(协议): {e}")))
                     })?
@@ -115,9 +117,7 @@ impl<D: DeviceClient> Engine<D> {
                 self.boot
                     .tok
                     .try_encode_prefix_cached(&wrapped, self.boot.probes.debug)
-                    .map_err(|e| {
-                        SubmitError::Engine(ModelError::Msg(format!("tokenize: {e}")))
-                    })?
+                    .map_err(|e| SubmitError::Engine(ModelError::Msg(format!("tokenize: {e}"))))?
             }
         };
         // **会话身份 = 内容身份**（原始算法 §32；2026-11-16）：
@@ -535,10 +535,13 @@ impl<D: DeviceClient> Engine<D> {
         // 锚点缺口全在 `Store::plan_snap_layout` 里算；这里只给外部事实。
         let prompt_end = prompt_ids.len() / page * page;
         let matched_at = cached_hit / page * page;
-        let layout = self
-            .memory
-            .bank
-            .plan_snap_layout(session_id, page, prompt_end, matched_at, &candidates);
+        let layout = self.memory.bank.plan_snap_layout(
+            session_id,
+            page,
+            prompt_end,
+            matched_at,
+            &candidates,
+        );
         if layout.degraded {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.snap.density_degraded", 1, file!(), line!());

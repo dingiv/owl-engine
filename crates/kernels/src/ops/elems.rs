@@ -1257,8 +1257,7 @@ impl KernelSpec for DenseGemvW4a16G32GSiluF16 {
 }
 
 pub static DENSE_GEMV_W4A16_G32_G_SILU_F16: KernelMeta = meta_of::<DenseGemvW4a16G32GSiluF16>();
-
-/// `owl_gemv_w4a16_g32_g_silu_wpr_f16` —— 同上 **+ WPR k 切分 + x 直读**（2026-12-12）
+// `owl_gemv_w4a16_g32_g_silu_wpr_f16` —— 同上 **+ WPR k 切分 + x 直读**（2026-12-12）
 ///
 /// 抄作对象 = `repos/Strata/engine/src/q4lite/q4_gemv.cu:16 k_s8_split`（WPR 部分）
 /// 与 `q4_gemv.cu:34`（x 不进 shared）：WPR 个 warp 共担一行沿 K 切、
@@ -1341,8 +1340,59 @@ dense_gemv_g32_gwpr_spec!(
 pub static DENSE_GEMV_W4A16_G32_GWPR_F16: KernelMeta = meta_of::<DenseGemvW4a16G32GwprF16>();
 pub static DENSE_GEMV_W4A16_G32_GWPR_SILU_F16: KernelMeta =
     meta_of::<DenseGemvW4a16G32GwprSiluF16>();
-
 pub static DENSE_GEMM_W4A16_G32_F16: KernelMeta = meta_of::<DenseGemmW4a16G32F16>();
+
+/// `owl_dense_gemm_w4a16_g32_ksplit_f16` —— dense g32 GEMM 的 **K 向切分**档
+/// （2026-12-11，小形状 Marlin 替代）。`part[ksplit, n, rows]` F32 部分和；
+/// 由 [`DenseGemmW4a16G32KsplitReduceF16`] 按 split 升序求和并写回。
+pub struct DenseGemmW4a16G32KsplitF16;
+
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemmW4a16G32KsplitF16 {
+    const ENTRY: &'static str = "owl_dense_gemm_w4a16_g32_ksplit_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a16_v2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("xe", Dtype::F16, 2),
+        Param::t_in("w", Dtype::U32, 2),
+        Param::t_in("s", Dtype::F16, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("groups"),
+        Param::i32("ksplit"),
+        Param::t_out("part", Dtype::F32, 3),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMM_W4A16_G32_KSPLIT_F16: KernelMeta = meta_of::<DenseGemmW4a16G32KsplitF16>();
+
+/// split-K 部分和归约；`mode=1` 时挂 HC down 的 scale·silu（三次 f16 舍入）。
+pub struct DenseGemmW4a16G32KsplitReduceF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode", "quant.w4a16", "quant.awq")]
+impl KernelSpec for DenseGemmW4a16G32KsplitReduceF16 {
+    const ENTRY: &'static str = "owl_dense_gemm_w4a16_g32_ksplit_reduce_f16";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a16_v2.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("part", Dtype::F32, 3),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("ksplit"),
+        Param::i32("mode"),
+        Param::f32("escale"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static DENSE_GEMM_W4A16_G32_KSPLIT_REDUCE_F16: KernelMeta =
+    meta_of::<DenseGemmW4a16G32KsplitReduceF16>();
 
 /// `owl_dense_gemm_w4a16_g32_add_shared_f16` —— **dense g32 GEMM + add_shared_gated
 /// epilogue**（F2b，2026-12-10；MoE shared-down 专用）。
@@ -1475,6 +1525,8 @@ impl KernelSpec for MoeExpertGateUpSiluW4a16V2F16 {
         Param::i32("cols"),
         Param::i32("groups"),
         Param::i32("e"),
+        Param::t_in("src_row", Dtype::F32, 1),
+        Param::i32("gsrc"),
         Param::t_out("y", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -1603,7 +1655,7 @@ pub struct MoeExpertGemmW4a8MapF16;
 #[kernel_tags("dom.elem", "role.gemm", "phase.prefill", "quant.w4a8", "quant.awq")]
 impl KernelSpec for MoeExpertGemmW4a8MapF16 {
     const ENTRY: &'static str = "owl_moe_expert_gemm_w4a8_map_f16";
-    const SRC: &'static str = "cu/elems/moe_expert_w4a8.cu";
+    const SRC: &'static str = "cu/elems/moe_expert_w4a8_v2.cu";
     const PARAMS: &'static [Param] = &[
         Param::t_in("xe", Dtype::I8, 2),
         Param::t_in("xs", Dtype::F32, 1),
@@ -1802,8 +1854,7 @@ impl KernelSpec for HcDownGemvW4a16F16Scale {
 }
 
 pub static HC_DOWN_GEMV_W4A16_F16SCALE: KernelMeta = meta_of::<HcDownGemvW4a16F16Scale>();
-
-/// `owl_moe_front_f32` —— **MoE 前奏三合一**（2026-12-13 W16）：
+// `owl_moe_front_f32` —— **MoE 前奏三合一**（2026-12-13 W16）：
 /// route + offsets + dispatch 一发（**只接 t == 1**）。
 ///
 /// 单输出 `[2K | E+1 | 3K]` f32：权重 ‖ 下标 ‖ off ‖ disp。
@@ -1831,8 +1882,7 @@ impl KernelSpec for MoeFrontF32 {
 }
 
 pub static MOE_FRONT_F32: KernelMeta = meta_of::<MoeFrontF32>();
-
-/// `owl_moe_router_f32` —— **MoE router**：softmax → stable top-k → renormalize。
+// `owl_moe_router_f32` —— **MoE router**：softmax → stable top-k → renormalize。
 ///
 /// 输入 = 已算好的 logits `[T,E]` f32（gate GEMM 由 `owl_matmul_nt_f32` 等
 /// 负责）；单输出 `[T,2K]` f32（`[0,K)` 权重、`[K,2K)` experts 整数下标）。
@@ -2153,6 +2203,78 @@ impl KernelSpec for MoePagedPlanF32 {
 
 pub static MOE_PAGED_PLAN_F32: KernelMeta = meta_of::<MoePagedPlanF32>();
 
+/// `owl_moe_wait_flag_u32` —— graph 内等待 host-mapped U32 flag（CPU 协同）。
+pub struct MoeWaitFlagU32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeWaitFlagU32 {
+    const ENTRY: &'static str = "owl_moe_wait_flag_u32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("flag", Dtype::U32, 1),
+        Param::i32("target"),
+        Param::i32("max_spins"),
+        Param::t_out("done", Dtype::U32, 1),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_WAIT_FLAG_U32: KernelMeta = meta_of::<MoeWaitFlagU32>();
+
+/// `owl_moe_cpu_publish_f32` —— graph 内发布 CPU-miss 请求。
+/// 输出 masked route（设备）+ host expert/row/weight/x；最后递增 host req。
+pub struct MoeCpuPublish;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeCpuPublish {
+    const ENTRY: &'static str = "owl_moe_cpu_publish_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_out("masked", Dtype::F32, 1),
+        Param::t_inout("h_expert", Dtype::U32, 1),
+        Param::t_inout("h_row", Dtype::U32, 1),
+        Param::t_inout("h_weight", Dtype::F32, 1),
+        Param::t_inout("h_x", Dtype::F32, 2),
+        Param::t_inout("h_n", Dtype::U32, 1),
+        Param::t_inout("h_req", Dtype::U32, 1),
+        Param::i32("n"),
+        Param::i32("k"),
+        Param::i32("t"),
+        Param::i32("h"),
+        Param::i32("gpu_experts"),
+        Param::i32("experts"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_CPU_PUBLISH: KernelMeta = meta_of::<MoeCpuPublish>();
+
+/// `owl_moe_cpu_wait_u32` —— graph 内等 host-mapped `done >= req`。
+/// `dep` 只建立执行边（hit GEMM 之后再等），不读。
+pub struct MoeCpuWaitU32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeCpuWaitU32 {
+    const ENTRY: &'static str = "owl_moe_cpu_wait_u32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("dep", Dtype::F16, 2),
+        Param::t_in("done", Dtype::U32, 1),
+        Param::t_in("req", Dtype::U32, 1),
+        Param::i32("max_spins"),
+        Param::t_out("ok", Dtype::U32, 1),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_CPU_WAIT_U32: KernelMeta = meta_of::<MoeCpuWaitU32>();
+
 /// `owl_moe_paged_copy` —— host → 槽（gate/up/down × 权重/scale 六段）。
 /// `mode 0` = 单波按 plan miss 表；`mode 1` = 多波搬本波全部 expert。
 pub struct MoePagedCopy;
@@ -2258,6 +2380,105 @@ impl KernelSpec for MoePagedCopyAwq {
 }
 
 pub static MOE_PAGED_COPY_AWQ: KernelMeta = meta_of::<MoePagedCopyAwq>();
+
+/// `owl_moe_paged_copy_awq_ring` —— 第二刀：按 host expert 列表把 AWQ 九段
+/// 复制到 ring 的第 `slot` 行；不碰 plan/state。
+pub struct MoePagedCopyAwqRing;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedCopyAwqRing {
+    const ENTRY: &'static str = "owl_moe_paged_copy_awq_ring";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("experts", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::F16, 0),
+        Param::t_in("host_gate", Dtype::U8, 0),
+        Param::t_in("host_up", Dtype::U8, 0),
+        Param::t_in("host_down", Dtype::U8, 0),
+        Param::t_in("host_gate_scale", Dtype::BF16, 0),
+        Param::t_in("host_up_scale", Dtype::BF16, 0),
+        Param::t_in("host_down_scale", Dtype::BF16, 0),
+        Param::t_in("host_gate_zp", Dtype::U32, 0),
+        Param::t_in("host_up_zp", Dtype::U32, 0),
+        Param::t_in("host_down_zp", Dtype::U32, 0),
+        Param::t_out("ring_gate", Dtype::U8, 0),
+        Param::t_inout("ring_up", Dtype::U8, 0),
+        Param::t_inout("ring_down", Dtype::U8, 0),
+        Param::t_inout("ring_gate_scale", Dtype::BF16, 0),
+        Param::t_inout("ring_up_scale", Dtype::BF16, 0),
+        Param::t_inout("ring_down_scale", Dtype::BF16, 0),
+        Param::t_inout("ring_gate_zp", Dtype::U32, 0),
+        Param::t_inout("ring_up_zp", Dtype::U32, 0),
+        Param::t_inout("ring_down_zp", Dtype::U32, 0),
+        Param::sz("bg"),
+        Param::sz("bu"),
+        Param::sz("bd"),
+        Param::sz("bgs"),
+        Param::sz("bus"),
+        Param::sz("bds"),
+        Param::sz("bgz"),
+        Param::sz("buz"),
+        Param::sz("bdz"),
+        Param::i32("e"),
+        Param::i32("batch"),
+        Param::i32("count"),
+        Param::i32("r"),
+        Param::i32("ring_off"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_COPY_AWQ_RING: KernelMeta = meta_of::<MoePagedCopyAwqRing>();
+
+/// `owl_moe_paged_map_from_list` —— 第二刀：resident 槽 / host batch 的
+/// `bounds[2s] + slot_map[s]` 生成（空槽清零，map GEMM 早退）。
+pub struct MoePagedMapFromList;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedMapFromList {
+    const ENTRY: &'static str = "owl_moe_paged_map_from_list";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("experts", Dtype::U32, 1),
+        Param::t_in("res_slot", Dtype::U32, 1),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_out("bounds", Dtype::F32, 1),
+        Param::t_inout("slots", Dtype::U32, 1),
+        Param::i32("n"),
+        Param::i32("s"),
+        Param::i32("batch"),
+        Param::i32("count"),
+        Param::i32("ring_off"),
+        Param::i32("mode"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_MAP_FROM_LIST: KernelMeta = meta_of::<MoePagedMapFromList>();
+
+/// `owl_moe_paged_silu_mul_map_f16` —— 只对本批 bounds 内的行做 silu(g)⊙u。
+pub struct MoePagedSiluMulMapF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedSiluMulMapF16 {
+    const ENTRY: &'static str = "owl_moe_paged_silu_mul_map_f16";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("g", Dtype::F16, 2),
+        Param::t_in("u", Dtype::F16, 2),
+        Param::t_in("bounds", Dtype::F32, 1),
+        Param::t_in("slot_map", Dtype::U32, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("slots"),
+    ];
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_SILU_MUL_MAP_F16: KernelMeta = meta_of::<MoePagedSiluMulMapF16>();
 
 /// `owl_moe_paged_slot_ids_f32_awq` —— 同 `MoePagedSlotIdsF32`，`dep` 槽换
 /// U8（AWQ 的 copy 输出是 nibble 块）。执行边只取指针，核完全同一份。
@@ -2410,6 +2631,30 @@ impl KernelSpec for MoePagedCombineF16 {
 }
 
 pub static MOE_PAGED_COMBINE_F16: KernelMeta = meta_of::<MoePagedCombineF16>();
+
+/// `owl_moe_combine_masked_f16` —— 单波 paged 的 CPU-miss 掩码 combine。
+/// route_w==0 的 entry 在读取未初始化 `disp pos` **之前**跳过。
+pub struct MoePagedCombineMaskedF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoePagedCombineMaskedF16 {
+    const ENTRY: &'static str = "owl_moe_combine_masked_f16";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("ye", Dtype::F16, 2),
+        Param::t_in("disp", Dtype::F32, 1),
+        Param::t_in("route_w", Dtype::F32, 1),
+        Param::t_out("y", Dtype::F16, 2),
+        Param::i32("t"),
+        Param::i32("k"),
+        Param::i32("h"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_COMBINE_MASKED_F16: KernelMeta = meta_of::<MoePagedCombineMaskedF16>();
 pub static ADD_F16: KernelMeta = meta_of::<AddF16>();
 pub static ADD_BF16: KernelMeta = meta_of::<AddBf16>();
 pub static SIGMOID_F16: KernelMeta = meta_of::<SigmoidF16>();
@@ -2527,6 +2772,7 @@ impl KernelSpec for MoeCombineCpuF16 {
         Param::t_in("cpu", Dtype::F16, 2),
         Param::t_in("row", Dtype::U32, 1),
         Param::t_in("weight", Dtype::F32, 1),
+        Param::t_in("dep", Dtype::U32, 1),
         Param::i32("n"),
         Param::i32("t"),
         Param::i32("h"),

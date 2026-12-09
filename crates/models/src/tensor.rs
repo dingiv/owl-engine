@@ -321,12 +321,27 @@ impl TensorOps {
     /// 拴在 join 之前);`value` 才是值面透传(通常就是支链之外的同一块,
     /// 比如 `xe`)。
     pub fn join_after(&self, after: &TensorOps) -> TensorOps {
+        self.join_after_keep(after, &[])
+    }
+
+    /// **合流 + 活性钉子**（2026-12-11；跨流图分配器的安全边）。
+    ///
+    /// `keep` 里的节点只作为 `Join` 的额外父节点被求值（值面仍透传 `self`）。
+    /// 用途 = 支流上的中间块在 `down` 之后就没有值消费者了，但它的最后一个
+    /// **GPU 写者/读者**还在 AUX 上；图 slab 分配器只按 DAG 活性回收，可能把
+    /// 该块复用给主链上 join 之前的核（跨流 UAF ⇒ 实测 shared expert 输出
+    /// `!`）。把这些中间块挂到 join 上，等于把它们的活性延长到 join 之后。
+    ///
+    /// 纪律：只挂**支流中间块**，不要把大输出重复挂一遍（多一条父边只多
+    /// 一次 visit，不产生发射；但会让块晚一个节点回收）。
+    pub fn join_after_keep(&self, after: &TensorOps, keep: &[&TensorOps]) -> TensorOps {
+        let mut parents = Vec::with_capacity(2 + keep.len());
+        parents.push(std::sync::Arc::new(after.clone()));
+        parents.push(std::sync::Arc::new(self.clone()));
+        parents.extend(keep.iter().map(|t| std::sync::Arc::new((*t).clone())));
         TensorOps {
             id: next_id(),
-            parents: vec![
-                std::sync::Arc::new(after.clone()),
-                std::sync::Arc::new(self.clone()),
-            ],
+            parents,
             depth: 0,
             op: crate::ops::Op::Join,
             dtype: self.dtype,

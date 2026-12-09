@@ -45,10 +45,10 @@ pub use gpu_client::GpuClient;
 pub use server::GpuServer;
 pub use state::DeviceSelector;
 pub use state::DiagOpts;
-/// ★ 第二条计算流 id(图内 fork/join 的目标;B1 门)—— 测试/探针引它,别写数字
-pub use state::STREAM_COMPUTE_AUX;
 /// 主计算流 id(图外路由的汇流点;`launch_route(STREAM_COMPUTE)` = 切回主链)
 pub use state::STREAM_COMPUTE;
+/// ★ 第二条计算流 id(图内 fork/join 的目标;B1 门)—— 测试/探针引它,别写数字
+pub use state::STREAM_COMPUTE_AUX;
 /// H2D 搬运面 id(负例/支流;图外路由族引它,别写数字)
 pub use state::STREAM_H2D;
 

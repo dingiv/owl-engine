@@ -87,8 +87,8 @@ async fn saturate_device(
     .expect("注册布局");
     let mut chains = Vec::new();
     for base in 0..slots {
-        let toks: Vec<u32> = ((base * 4000) as u32..(base * 4000) as u32 + PAGE_TOKENS as u32)
-            .collect();
+        let toks: Vec<u32> =
+            ((base * 4000) as u32..(base * 4000) as u32 + PAGE_TOKENS as u32).collect();
         let mut table = Vec::new();
         l.ensure_for_len(&mut table, toks.len()).expect("块表");
         l.register_chain(&toks, &table).expect("登记");
@@ -112,7 +112,14 @@ fn room(host_kv: usize, host_snap: usize, disk_kv: usize, disk_snap: usize) -> R
     }
 }
 
-fn snap(state: &mut StateStore, raw: u64, tier: Tier, dur: SnapDurability, role: SnapRole, session: u64) -> SnapKey {
+fn snap(
+    state: &mut StateStore,
+    raw: u64,
+    tier: Tier,
+    dur: SnapDurability,
+    role: SnapRole,
+    session: u64,
+) -> SnapKey {
     let k = SnapKey::at_boundary(ChainHash::new(raw));
     state.register_snap_owned_role(k, BLOCK_BYTES, tier, dur, session, PAGE_TOKENS, role);
     k
@@ -145,8 +152,22 @@ async fn s01_stacked_pressure_drops_snapshots_never_denies() {
     let (kv, _chains) = saturate_device(&mut face, 2, BLOCK_BYTES * 2).await;
     let mut state = StateStore::new(1, 0);
     // 宿主两张可用快照（软 holder ⇒ 允许 Drop）。
-    snap(&mut state, 0xA1, Tier::Host, SnapDurability::Durable, SnapRole::History, 7);
-    snap(&mut state, 0xA2, Tier::Host, SnapDurability::Durable, SnapRole::Tail, 7);
+    snap(
+        &mut state,
+        0xA1,
+        Tier::Host,
+        SnapDurability::Durable,
+        SnapRole::History,
+        7,
+    );
+    snap(
+        &mut state,
+        0xA2,
+        Tier::Host,
+        SnapDurability::Durable,
+        SnapRole::Tail,
+        7,
+    );
 
     // 宿主满、盘满、KV 也要 1 槽。
     let v = plan_capacity(
@@ -164,17 +185,18 @@ async fn s01_stacked_pressure_drops_snapshots_never_denies() {
     assert!(v.deny.is_none(), "有可丢面就不许 deny：{:?}", v.deny);
     assert!(!v.out.is_empty(), "必须有票");
     assert!(
-        !v.out
-            .iter()
-            .any(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Disk, .. })),
+        !v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Snap {
+                sink: owl_store::Sink::Disk,
+                ..
+            }
+        )),
         "盘位 0 不得出 Snap::Disk：{:?}",
         v.out
     );
     // 快照先于 KV 被逐（KV 是恢复面）。
-    let first_kv = v
-        .out
-        .iter()
-        .position(|o| matches!(o, EvictOut::Kv { .. }));
+    let first_kv = v.out.iter().position(|o| matches!(o, EvictOut::Kv { .. }));
     let last_snap = v
         .out
         .iter()
@@ -193,8 +215,22 @@ async fn s02_no_snapshot_disk_ticket_without_disk_room() {
     let (kv, _chains) = saturate_device(&mut face, 1, BLOCK_BYTES * 2).await;
     let mut state = StateStore::new(1, 0);
     // 宿主有快照、宿主已满、盘位 0。
-    snap(&mut state, 0xB1, Tier::Host, SnapDurability::Durable, SnapRole::History, 9);
-    snap(&mut state, 0xB2, Tier::Host, SnapDurability::Durable, SnapRole::History, 9);
+    snap(
+        &mut state,
+        0xB1,
+        Tier::Host,
+        SnapDurability::Durable,
+        SnapRole::History,
+        9,
+    );
+    snap(
+        &mut state,
+        0xB2,
+        Tier::Host,
+        SnapDurability::Durable,
+        SnapRole::History,
+        9,
+    );
 
     let v = plan_capacity(
         &kv,
@@ -209,16 +245,24 @@ async fn s02_no_snapshot_disk_ticket_without_disk_room() {
     dump_plan("S02", &v);
 
     assert!(
-        !v.out
-            .iter()
-            .any(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Disk, .. })),
+        !v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Snap {
+                sink: owl_store::Sink::Disk,
+                ..
+            }
+        )),
         "盘位 0 不得出 Snap::Disk（执行必作废）：{:?}",
         v.out
     );
     assert!(
-        v.out
-            .iter()
-            .any(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Drop, .. })),
+        v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Snap {
+                sink: owl_store::Sink::Drop,
+                ..
+            }
+        )),
         "盘位 0 时快照只能 Drop：{:?}",
         v.out
     );
@@ -271,9 +315,13 @@ async fn s03_snap_slot_pressure_drops_snaps_only() {
         v.out
     );
     assert!(
-        v.out
-            .iter()
-            .any(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Drop, .. })),
+        v.out.iter().any(|o| matches!(
+            o,
+            EvictOut::Snap {
+                sink: owl_store::Sink::Drop,
+                ..
+            }
+        )),
         "必须逐快照：{:?}",
         v.out
     );
@@ -287,8 +335,22 @@ async fn s04_transient_is_dropped_first_and_never_offloaded() {
     let mut face = CpuFace::new();
     let (kv, _chains) = saturate_device(&mut face, 2, BLOCK_BYTES * 4).await;
     let mut state = StateStore::new(1, 0);
-    let t = snap(&mut state, 0xD1, Tier::Gpu, SnapDurability::Transient, SnapRole::History, 11);
-    let h = snap(&mut state, 0xD2, Tier::Gpu, SnapDurability::Durable, SnapRole::History, 11);
+    let t = snap(
+        &mut state,
+        0xD1,
+        Tier::Gpu,
+        SnapDurability::Transient,
+        SnapRole::History,
+        11,
+    );
+    let h = snap(
+        &mut state,
+        0xD2,
+        Tier::Gpu,
+        SnapDurability::Durable,
+        SnapRole::History,
+        11,
+    );
 
     // 宿主有位：Durable 应该 Host，Transient 只能 Drop，且顺序在前。
     let v = plan_capacity(
@@ -303,17 +365,22 @@ async fn s04_transient_is_dropped_first_and_never_offloaded() {
     .expect("plan_capacity");
     dump_plan("S04", &v);
 
-    let idx_t = v.out.iter().position(
-        |o| matches!(o, EvictOut::Snap { key, .. } if *key == t),
-    );
-    let idx_h = v.out.iter().position(
-        |o| matches!(o, EvictOut::Snap { key, .. } if *key == h),
-    );
+    let idx_t = v
+        .out
+        .iter()
+        .position(|o| matches!(o, EvictOut::Snap { key, .. } if *key == t));
+    let idx_h = v
+        .out
+        .iter()
+        .position(|o| matches!(o, EvictOut::Snap { key, .. } if *key == h));
     if let Some(i) = idx_t {
         assert!(
             matches!(
                 v.out[i],
-                EvictOut::Snap { sink: owl_store::Sink::Drop, .. }
+                EvictOut::Snap {
+                    sink: owl_store::Sink::Drop,
+                    ..
+                }
             ),
             "Transient 只能 Drop：{:?}",
             v.out[i]
@@ -433,8 +500,16 @@ async fn s06_victim_order_is_history_then_tail_then_fork() {
         host_snap_slots: 0,
         why: NeedWhy::Grow,
     };
-    let v = plan_capacity(&kv, &state, &LruPolicy, need, &[], &[], room(0, BLOCK_BYTES * 8, 0, 0))
-        .expect("plan_capacity");
+    let v = plan_capacity(
+        &kv,
+        &state,
+        &LruPolicy,
+        need,
+        &[],
+        &[],
+        room(0, BLOCK_BYTES * 8, 0, 0),
+    )
+    .expect("plan_capacity");
     dump_plan("S06", &v);
 
     let order: Vec<SnapKey> = v
@@ -472,13 +547,33 @@ async fn s07_plan_is_deterministic_for_identical_state() {
         );
     }
     let need = Need::kv(2, NeedWhy::Grow);
-    let a = plan_capacity(&kv, &state, &LruPolicy, need, &[], &[], room(0, BLOCK_BYTES * 8, 0, 0))
-        .expect("plan A");
-    let b = plan_capacity(&kv, &state, &LruPolicy, need, &[], &[], room(0, BLOCK_BYTES * 8, 0, 0))
-        .expect("plan B");
+    let a = plan_capacity(
+        &kv,
+        &state,
+        &LruPolicy,
+        need,
+        &[],
+        &[],
+        room(0, BLOCK_BYTES * 8, 0, 0),
+    )
+    .expect("plan A");
+    let b = plan_capacity(
+        &kv,
+        &state,
+        &LruPolicy,
+        need,
+        &[],
+        &[],
+        room(0, BLOCK_BYTES * 8, 0, 0),
+    )
+    .expect("plan B");
     dump_plan("S07-a", &a);
     dump_plan("S07-b", &b);
-    assert_eq!(format!("{:?}", a.out), format!("{:?}", b.out), "计划必须稳定");
+    assert_eq!(
+        format!("{:?}", a.out),
+        format!("{:?}", b.out),
+        "计划必须稳定"
+    );
     assert_eq!(a.deny, b.deny);
 }
 
@@ -493,33 +588,74 @@ async fn s08_every_ticket_has_an_executable_tier() {
     let mut face = CpuFace::new();
     let (kv, _chains) = saturate_device(&mut face, 2, BLOCK_BYTES * 2).await;
     let mut state = StateStore::new(1, 0);
-    snap(&mut state, 0x71, Tier::Host, SnapDurability::Durable, SnapRole::History, 31);
-    snap(&mut state, 0x72, Tier::Gpu, SnapDurability::Durable, SnapRole::History, 31);
+    snap(
+        &mut state,
+        0x71,
+        Tier::Host,
+        SnapDurability::Durable,
+        SnapRole::History,
+        31,
+    );
+    snap(
+        &mut state,
+        0x72,
+        Tier::Gpu,
+        SnapDurability::Durable,
+        SnapRole::History,
+        31,
+    );
 
-    for (disk_snap, disk_kv, host_kv, host_snap) in
-        [(0usize, 0usize, 0usize, 0usize), (2, 2, 2, 2)]
+    for (disk_snap, disk_kv, host_kv, host_snap) in [(0usize, 0usize, 0usize, 0usize), (2, 2, 2, 2)]
     {
         let r = room(host_kv, host_snap, disk_kv, disk_snap);
-        let v = plan_capacity(&kv, &state, &LruPolicy, Need::kv(1, NeedWhy::Grow), &[], &[], r)
-            .expect("plan_capacity");
+        let v = plan_capacity(
+            &kv,
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            r,
+        )
+        .expect("plan_capacity");
         dump_plan(&format!("S08-d{disk_snap}"), &v);
         let n_disk_snap = v
             .out
             .iter()
-            .filter(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Disk, .. }))
+            .filter(|o| {
+                matches!(
+                    o,
+                    EvictOut::Snap {
+                        sink: owl_store::Sink::Disk,
+                        ..
+                    }
+                )
+            })
             .count();
         let kv_disk_span: usize = v
             .out
             .iter()
             .filter_map(|o| match o {
-                EvictOut::Kv { sink: owl_store::Sink::Disk, span, .. } => Some(*span),
+                EvictOut::Kv {
+                    sink: owl_store::Sink::Disk,
+                    span,
+                    ..
+                } => Some(*span),
                 _ => None,
             })
             .sum();
         let n_host_snap = v
             .out
             .iter()
-            .filter(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Host, .. }))
+            .filter(|o| {
+                matches!(
+                    o,
+                    EvictOut::Snap {
+                        sink: owl_store::Sink::Host,
+                        ..
+                    }
+                )
+            })
             .count();
         assert!(
             n_disk_snap <= r.disk_snap_slots,
@@ -541,8 +677,16 @@ async fn s08_every_ticket_has_an_executable_tier() {
         );
     }
     // 顺带：宿主满+盘满时 deny 必须是 None（有可丢面）。
-    let v = plan_capacity(&kv, &state, &LruPolicy, Need::kv(1, NeedWhy::Grow), &[], &[], room(0, 0, 0, 0))
-        .expect("plan_capacity");
+    let v = plan_capacity(
+        &kv,
+        &state,
+        &LruPolicy,
+        Need::kv(1, NeedWhy::Grow),
+        &[],
+        &[],
+        room(0, 0, 0, 0),
+    )
+    .expect("plan_capacity");
     dump_plan("S08-z", &v);
     assert!(v.deny.is_none(), "可丢面存在却 deny：{:?}", v.deny);
 }
@@ -704,7 +848,15 @@ async fn s11_disk_tickets_never_overcommit_room() {
     let disk = v
         .out
         .iter()
-        .filter(|o| matches!(o, EvictOut::Snap { sink: owl_store::Sink::Disk, .. }))
+        .filter(|o| {
+            matches!(
+                o,
+                EvictOut::Snap {
+                    sink: owl_store::Sink::Disk,
+                    ..
+                }
+            )
+        })
         .count();
     assert_eq!(disk, 1, "盘位 1 ⇒ 最多一张 Disk 票：{:?}", v.out);
     let deny = v.deny.as_deref().unwrap_or("");
@@ -750,8 +902,5 @@ async fn s12_noop_and_deny_are_explicit() {
     assert!(denied.out.is_empty(), "无票可出：{:?}", denied.out);
     let why = denied.deny.as_deref().unwrap_or("");
     assert!(why.contains("短"), "deny 必须报缺口数字：{why}");
-    assert!(
-        why.contains("KV 需求 1 槽"),
-        "deny 必须说明需求方：{why}"
-    );
+    assert!(why.contains("KV 需求 1 槽"), "deny 必须说明需求方：{why}");
 }

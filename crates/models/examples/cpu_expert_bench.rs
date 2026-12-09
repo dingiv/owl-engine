@@ -55,9 +55,27 @@ fn main() {
     let (gw, gs, gz) = mk(inter, hidden, 1);
     let (uw, us, uz) = mk(inter, hidden, 2);
     let (dw, ds, dz) = mk(hidden, inter, 3);
-    let gate = AwqExpert { w: &gw, scale: &gs, zp: &gz, rows: inter, cols: hidden };
-    let up = AwqExpert { w: &uw, scale: &us, zp: &uz, rows: inter, cols: hidden };
-    let down = AwqExpert { w: &dw, scale: &ds, zp: &dz, rows: hidden, cols: inter };
+    let gate = AwqExpert {
+        w: &gw,
+        scale: &gs,
+        zp: &gz,
+        rows: inter,
+        cols: hidden,
+    };
+    let up = AwqExpert {
+        w: &uw,
+        scale: &us,
+        zp: &uz,
+        rows: inter,
+        cols: hidden,
+    };
+    let down = AwqExpert {
+        w: &dw,
+        scale: &ds,
+        zp: &dz,
+        rows: hidden,
+        cols: inter,
+    };
 
     eprintln!(
         "[cpu-moe] rayon threads={} · 单专家 nibble+scale+zp = {:.2} MiB",
@@ -66,7 +84,11 @@ fn main() {
     );
     for nrows in [1usize, 4, 8, 16, 32, 64] {
         let xs: Vec<Vec<f32>> = (0..nrows)
-            .map(|r| (0..hidden).map(|i| ((i + r) as f32 * 0.013).sin()).collect())
+            .map(|r| {
+                (0..hidden)
+                    .map(|i| ((i + r) as f32 * 0.013).sin())
+                    .collect()
+            })
             .collect();
         let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
         // warmup

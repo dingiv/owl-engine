@@ -138,9 +138,7 @@ async fn r1_fork_join_outside_capture() {
     c.launch_route(STREAM_COMPUTE_AUX as u8)
         .await
         .expect("fork 到 AUX(图外)");
-    c.launch(add_msg(&b, &b, &b_mid, N))
-        .await
-        .expect("k2(AUX)");
+    c.launch(add_msg(&b, &b, &b_mid, N)).await.expect("k2(AUX)");
     // 切回 COMPUTE(纯切换,不等)—— 这正是引擎的真实形状
     c.launch_route(owl_cuda::STREAM_COMPUTE as u8)
         .await

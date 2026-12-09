@@ -24,8 +24,11 @@ fn hc_mix_gate_gate_and_bench() {
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
     let src: &str = Box::leak(
-        SRC.replace("#include <cstdint>", "typedef unsigned int uint32_t; typedef unsigned long long uint64_t;")
-            .into_boxed_str(),
+        SRC.replace(
+            "#include <cstdint>",
+            "typedef unsigned int uint32_t; typedef unsigned long long uint64_t;",
+        )
+        .into_boxed_str(),
     );
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         src,
@@ -67,7 +70,12 @@ fn hc_mix_gate_gate_and_bench() {
         let mut l = || unsafe {
             stream
                 .launch_builder(&f)
-                .arg(&xp).arg(&up_).arg(&ti).arg(&hi).arg(&hci).arg(&op)
+                .arg(&xp)
+                .arg(&up_)
+                .arg(&ti)
+                .arg(&hi)
+                .arg(&hci)
+                .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, gx, 1),
                     block_dim: (block, 1, 1),
@@ -75,7 +83,9 @@ fn hc_mix_gate_gate_and_bench() {
                 })
                 .expect("launch");
         };
-        for _ in 0..5 { l(); }
+        for _ in 0..5 {
+            l();
+        }
         stream.synchronize().unwrap();
         let mut got = vec![0u16; T * H];
         stream.memcpy_dtoh(&out, &mut got).unwrap();
@@ -102,7 +112,9 @@ fn hc_mix_gate_gate_and_bench() {
         let mut best = f64::MAX;
         for _ in 0..5 {
             let t0 = std::time::Instant::now();
-            for _ in 0..200 { l(); }
+            for _ in 0..200 {
+                l();
+            }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64());
         }

@@ -36,6 +36,24 @@
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    /// C AVX2/FMA row-range kernel (`cpu_avx2.c`); 0 = ok, -1 = bad geometry.
+    fn owl_awq_gemv_i8_range(
+        w: *const u8,
+        scale: *const u16,
+        zp: *const u32,
+        rows: i32,
+        cols: i32,
+        qx: *const i8,
+        xs: *const f32,
+        xsum: *const i32,
+        r0: i32,
+        r1: i32,
+        y: *mut f32,
+    ) -> i32;
+}
+
 /// 一段 pinned host 内存（`host_alloc` 的返回地址）。
 ///
 /// `ptr` 用 `usize` 而不是裸指针：`CpuJob` 要跨线程发送，裸指针不实现
@@ -255,7 +273,7 @@ impl QuantAct {
         self.cols
     }
 
-    fn row(&self, r: usize) -> (&[i8], &[f32], &[i32]) {
+    pub(crate) fn row(&self, r: usize) -> (&[i8], &[f32], &[i32]) {
         let groups = self.cols / 32;
         (
             &self.x[r * self.cols..(r + 1) * self.cols],
@@ -435,15 +453,79 @@ impl<'a> AwqExpert<'a> {
         act_row: usize,
         y: &mut [f32],
     ) -> Result<(), String> {
-        let (x, scales, sums) = self.check_i8(act, act_row, y)?;
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            for (row, slot) in y.iter_mut().enumerate() {
-                *slot = unsafe { self.dot_row_i8_avx2(row, x, scales, sums) };
-            }
-            return Ok(());
+        self.gemv_i8_range_serial(act, act_row, 0, self.rows, y)
+    }
+
+    /// **C AVX2 行区间 GEMV**（2026-12-13）：`y[r0..r1]`，其余行不动。
+    ///
+    /// AMD EPYC（Zen 3）只有 AVX2/FMA（无 AVX-512/VNNI）；C 核按 4 个输出行共享
+    /// 一份 qx，权重预取，行区间可交给多个 pool worker 并行。C 不可用/几何
+    /// 不合法时回退到 Rust AVX2/标量路径，不静默跳过。
+    pub fn gemv_i8_range_serial(
+        &self,
+        act: &QuantAct,
+        act_row: usize,
+        r0: usize,
+        r1: usize,
+        y: &mut [f32],
+    ) -> Result<(), String> {
+        if r0 > r1 || r1 > self.rows {
+            return Err(format!(
+                "AwqExpert::gemv_i8_range: [{r0},{r1}) 越界（rows={}）",
+                self.rows
+            ));
         }
-        self.gemv_i8_scalar_with(y, x, scales, sums);
+        self.gemv_i8_rows_into(act, act_row, r0, r1, &mut y[r0..r1])
+    }
+
+    /// **C AVX2 行区间 GEMV，输出写成局部 `[0, r1-r0)`**。
+    ///
+    /// `y` 只覆盖本区间（行并行时每个 worker 拿一段 `par_chunks_mut`），
+    /// 不要求调用方持有完整 `[rows]` 缓冲。权重行仍按全局 `[r0,r1)` 寻址。
+    pub fn gemv_i8_rows_into(
+        &self,
+        act: &QuantAct,
+        act_row: usize,
+        r0: usize,
+        r1: usize,
+        y: &mut [f32],
+    ) -> Result<(), String> {
+        if r0 > r1 || r1 > self.rows || y.len() != r1 - r0 {
+            return Err(format!(
+                "AwqExpert::gemv_i8_rows_into: 区间 [{r0},{r1}) / y.len()={} / rows={} 不合法",
+                y.len(),
+                self.rows
+            ));
+        }
+        let (x, scales, sums) = self.check_i8_act(act, act_row)?;
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let rc = unsafe {
+                owl_awq_gemv_i8_range(
+                    self.w.as_ptr(),
+                    self.scale.as_ptr(),
+                    self.zp.as_ptr(),
+                    self.rows as i32,
+                    self.cols as i32,
+                    x.as_ptr(),
+                    scales.as_ptr(),
+                    sums.as_ptr(),
+                    r0 as i32,
+                    r1 as i32,
+                    y.as_mut_ptr(),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            return Err(format!(
+                "AwqExpert::gemv_i8_rows_into: C 核拒绝几何 rows={} cols={} [{r0},{r1})",
+                self.rows, self.cols
+            ));
+        }
+        for (j, row) in (r0..r1).enumerate() {
+            y[j] = unsafe { self.dot_row_i8_avx2(row, x, scales, sums) };
+        }
         Ok(())
     }
 
@@ -452,6 +534,21 @@ impl<'a> AwqExpert<'a> {
         act: &'b QuantAct,
         act_row: usize,
         y: &[f32],
+    ) -> Result<(&'b [i8], &'b [f32], &'b [i32]), String> {
+        if y.len() != self.rows {
+            return Err(format!(
+                "AwqExpert::gemv_i8: y.len()={} ≠ rows {}",
+                y.len(),
+                self.rows
+            ));
+        }
+        self.check_i8_act(act, act_row)
+    }
+
+    fn check_i8_act<'b>(
+        &self,
+        act: &'b QuantAct,
+        act_row: usize,
     ) -> Result<(&'b [i8], &'b [f32], &'b [i32]), String> {
         if act.cols != self.cols {
             return Err(format!(
@@ -463,13 +560,6 @@ impl<'a> AwqExpert<'a> {
             return Err(format!(
                 "AwqExpert::gemv_i8: act_row {act_row} 越界（rows={}）",
                 act.rows
-            ));
-        }
-        if y.len() != self.rows {
-            return Err(format!(
-                "AwqExpert::gemv_i8: y.len()={} ≠ rows {}",
-                y.len(),
-                self.rows
             ));
         }
         self.check()?;
@@ -897,6 +987,62 @@ mod tests {
                 (3 * hidden * inter / 2) as f64 / (1u64 << 20) as f64
             );
         }
+    }
+
+    /// **i8/C AVX2 吞吐门**（EPYC 74F3 目标档）：H=2048 / I=512，一行激活。
+    /// 跑法：`cargo test -p owl-models --lib -- --nocapture cpu_expert_i8_bench`
+    #[test]
+    fn cpu_expert_i8_bench() {
+        let (hidden, inter) = (2048usize, 512usize);
+        let mk = |rows: usize, cols: usize, seed: usize| {
+            let g = cols / 32;
+            (
+                nibbles(rows * (cols / 2), seed),
+                bf16s(
+                    &(0..rows * g)
+                        .map(|i| 0.004 + (i % 7) as f32 * 0.001)
+                        .collect::<Vec<_>>(),
+                ),
+                zpw(rows, g, seed),
+            )
+        };
+        let (gw, gs, gz) = mk(inter, hidden, 1);
+        let (uw, us, uz) = mk(inter, hidden, 2);
+        let (dw, ds, dz) = mk(hidden, inter, 3);
+        let gate = AwqExpert {
+            w: &gw,
+            scale: &gs,
+            zp: &gz,
+            rows: inter,
+            cols: hidden,
+        };
+        let up = AwqExpert {
+            w: &uw,
+            scale: &us,
+            zp: &uz,
+            rows: inter,
+            cols: hidden,
+        };
+        let down = AwqExpert {
+            w: &dw,
+            scale: &ds,
+            zp: &dz,
+            rows: hidden,
+            cols: inter,
+        };
+        let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.013).sin()).collect();
+        let reps = 10;
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            let _ = awq_expert_forward_i8_serial(gate, up, down, &[&x]).expect("i8 forward");
+        }
+        let dt = t.elapsed().as_secs_f64() / reps as f64;
+        let macs = 3.0 * (hidden * inter) as f64;
+        eprintln!(
+            "[cpu-moe-i8] rows=1: {:.3} ms/专家 → {:.1} GFLOPS（C AVX2 path）",
+            dt * 1e3,
+            macs * 2.0 / dt / 1e9
+        );
     }
 
     /// **整段前向门**：形状互检 + 输出有限（silu/down 链路跑通）。

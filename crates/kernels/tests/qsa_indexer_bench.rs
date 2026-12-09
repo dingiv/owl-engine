@@ -89,7 +89,9 @@ fn qsa_indexer_paged_block_bench() {
     let (si, mpi) = (states as i32, pages as i32);
     let smem = (4 * (2 * g + d + gb)) as u32;
 
-    let launch = |block: u32, out: &mut cudarc::driver::CudaSlice<i32>, valid: &mut cudarc::driver::CudaSlice<i32>| {
+    let launch = |block: u32,
+                  out: &mut cudarc::driver::CudaSlice<i32>,
+                  valid: &mut cudarc::driver::CudaSlice<i32>| {
         stream.memset_zeros(out).unwrap();
         stream.memset_zeros(valid).unwrap();
         unsafe {
@@ -145,10 +147,23 @@ fn qsa_indexer_paged_block_bench() {
                          valid: &mut cudarc::driver::CudaSlice<i32>| unsafe {
                 stream
                     .launch_builder(&f)
-                    .arg(&qp).arg(&kp).arg(&btp).arg(&rqp).arg(&vp).arg(&pp)
-                    .arg(&ti2).arg(&gi).arg(&hqi).arg(&di).arg(&bi).arg(&ci)
-                    .arg(&wi).arg(&si).arg(&mpi)
-                    .arg(out).arg(valid)
+                    .arg(&qp)
+                    .arg(&kp)
+                    .arg(&btp)
+                    .arg(&rqp)
+                    .arg(&vp)
+                    .arg(&pp)
+                    .arg(&ti2)
+                    .arg(&gi)
+                    .arg(&hqi)
+                    .arg(&di)
+                    .arg(&bi)
+                    .arg(&ci)
+                    .arg(&wi)
+                    .arg(&si)
+                    .arg(&mpi)
+                    .arg(out)
+                    .arg(valid)
                     .launch(LaunchConfig {
                         grid_dim: (tt as u32, 1, 1),
                         block_dim: (block, 1, 1),
@@ -156,16 +171,23 @@ fn qsa_indexer_paged_block_bench() {
                     })
                     .expect("launch");
             };
-            for _ in 0..5 { l(&mut dsel, &mut dval); }
+            for _ in 0..5 {
+                l(&mut dsel, &mut dval);
+            }
             stream.synchronize().unwrap();
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let t0 = std::time::Instant::now();
-                for _ in 0..50 { l(&mut dsel, &mut dval); }
+                for _ in 0..50 {
+                    l(&mut dsel, &mut dval);
+                }
                 stream.synchronize().unwrap();
                 best = best.min(t0.elapsed().as_secs_f64());
             }
-            println!("[qsa-indexer-bench] block={block:5} T={tt} ⇒ {:7.1} µs/launch", best * 1e6 / 50.0);
+            println!(
+                "[qsa-indexer-bench] block={block:5} T={tt} ⇒ {:7.1} µs/launch",
+                best * 1e6 / 50.0
+            );
         }
     }
 

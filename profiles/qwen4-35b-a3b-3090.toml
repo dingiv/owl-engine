@@ -111,9 +111,18 @@ lookup = false
 # 单卡也全驻留（dense W4 + head i8 之后 21.2 GiB / 24 GiB）⇒ 免 host bank，
 # 装载快且省 17 GiB pinned。
 enabled = true
-device_slots = 256
+# 驻留比例（1.0 = K=E 全驻留）；与 device_slots 二选一。长上下文档用
+# `residency = 0.875`（K=224）把 32 个冷 expert 放 pinned host。
+residency = 1.0
 host = "pinned"
 evict = "lru"
 # K = E 全驻留 ⇒ 不搬页
 profile = ""
 disk_dir = ""
+# **容量档（可选，2026-12-12 实测）**：K<E 时建 pinned host store，按 profile
+# 热度放置 + 设备端搬页。24G 单卡 65k + chunk4096 的实测甜点 = 0.875（224 槽）：
+#   --set store.moe.residency=0.875
+#   --set store.moe.profile=profiles/qwen4-35b-a3b.expert-profile.bin
+#   --set runtime.prefill_chunk=4096
+# 8k prefill 3901 t/s / TTFT 2.10s / decode 84.2；纯速度仍选上面的 K=E。
+# 比例写法 `store.moe.residency = 0.875` 与 device_slots 二选一。

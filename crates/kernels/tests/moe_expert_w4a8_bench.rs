@@ -66,7 +66,9 @@ fn run_shape(
     let off: Vec<f32> = (0..=e).map(|i| (i * per_expert) as f32).collect();
     // 幅值取"小整数档"（同 `marlin_bw_bench` 的 A8 口径）：|a| ≤ 3、scale ~1e-2、
     // bf16 scale ~1e-3 ⇒ 结果 O(1)，不会把 f16 打爆成 inf（那样比较无意义）。
-    let a: Vec<i8> = (0..n * cols).map(|i| ((i * 13 + 7) % 7) as i32 as i8 - 3).collect();
+    let a: Vec<i8> = (0..n * cols)
+        .map(|i| ((i * 13 + 7) % 7) as i32 as i8 - 3)
+        .collect();
     let a_s: Vec<f32> = (0..n).map(|i| 0.02 + (i % 37) as f32 * 0.001).collect();
     let w: Vec<u8> = (0..rows * cols / 2 * e)
         .map(|i| ((i * 7 + 3) % 256) as u8)
@@ -223,7 +225,9 @@ fn run_shape(
         best * 1e6 / 50.0
     };
     // v2 自比（确定性/竞态检查）：再跑一遍到 y1 并比对
-    stream.memcpy_htod(&vec![0x7E00u16; n * rows], &mut d_y1).unwrap();
+    stream
+        .memcpy_htod(&vec![0x7E00u16; n * rows], &mut d_y1)
+        .unwrap();
     launch2(y1p as u64, zero, zero);
     stream.synchronize().unwrap();
     let mut g3 = vec![0u16; n * rows];
@@ -271,7 +275,11 @@ fn run_shape(
             .filter(|(_, v)| **v > 0)
             .map(|(i, v)| (i, *v))
             .collect();
-        eprintln!("[w4a8-v2] 差异格数 = {}（前 10: {:?}）", hot.len(), &hot[..hot.len().min(10)]);
+        eprintln!(
+            "[w4a8-v2] 差异格数 = {}（前 10: {:?}）",
+            hot.len(),
+            &hot[..hot.len().min(10)]
+        );
         let mut rows_bad: Vec<usize> = (0..n)
             .filter(|&r| (0..rows).any(|c| g1[r * rows + c] != g2[r * rows + c]))
             .collect();
@@ -302,9 +310,9 @@ fn moe_expert_w4a8_v2_debug_mask() {
     ctx.bind_to_thread().expect("bind");
     let f1 = compile(&ctx, &nvrtc_ready(SRC_V1_RAW), E_V1);
     let f2 = compile(&ctx, &nvrtc_ready(SRC_V2_RAW), E_V2);
-    run_shape(&ctx, &f1, &f2, 32, 256, 1, 32, 32);   // 1 个 k-tile
-    run_shape(&ctx, &f1, &f2, 32, 512, 1, 32, 32);   // 2 个 k-tile
-    run_shape(&ctx, &f1, &f2, 32, 2048, 1, 32, 32);  // 8 个 k-tile、单 CTA
+    run_shape(&ctx, &f1, &f2, 32, 256, 1, 32, 32); // 1 个 k-tile
+    run_shape(&ctx, &f1, &f2, 32, 512, 1, 32, 32); // 2 个 k-tile
+    run_shape(&ctx, &f1, &f2, 32, 2048, 1, 32, 32); // 8 个 k-tile、单 CTA
     run_shape(&ctx, &f1, &f2, 512, 2048, 1, 32, 32); // 8 k-tile × 16 列块
     run_shape(&ctx, &f1, &f2, 512, 2048, 1, 1024, 1024); // 同上、n 大
 }
@@ -322,11 +330,19 @@ fn moe_expert_w4a8_v2_cpu_reference() {
     let (rows, cols, e, n) = (32usize, 256usize, 1usize, 4usize);
     let groups = cols / G;
     let off: Vec<f32> = (0..=e).map(|i| (i * n / e) as f32).collect();
-    let a: Vec<i8> = (0..n * cols).map(|i| (((i * 29 + 5) % 251) as i32 - 125) as i8).collect();
+    let a: Vec<i8> = (0..n * cols)
+        .map(|i| (((i * 29 + 5) % 251) as i32 - 125) as i8)
+        .collect();
     let a_s: Vec<f32> = (0..n).map(|i| 0.01 + i as f32 * 0.003).collect();
-    let nib: Vec<u8> = (0..rows * cols).map(|i| ((i * 11 + 3) % 16) as u8).collect();
-    let zpv: Vec<u8> = (0..rows * groups).map(|i| ((i * 7 + 1) % 16) as u8).collect();
-    let sf: Vec<f32> = (0..rows * groups).map(|i| 0.004 + (i % 9) as f32 * 0.002).collect();
+    let nib: Vec<u8> = (0..rows * cols)
+        .map(|i| ((i * 11 + 3) % 16) as u8)
+        .collect();
+    let zpv: Vec<u8> = (0..rows * groups)
+        .map(|i| ((i * 7 + 1) % 16) as u8)
+        .collect();
+    let sf: Vec<f32> = (0..rows * groups)
+        .map(|i| 0.004 + (i % 9) as f32 * 0.002)
+        .collect();
     // 打包成生产布局
     let mut w = vec![0u8; rows * cols / 2];
     for r in 0..rows {
@@ -347,7 +363,10 @@ fn moe_expert_w4a8_v2_cpu_reference() {
             zp[(r / 8) * groups + g] |= v << (4 * (r % 8));
         }
     }
-    let s: Vec<u16> = sf.iter().map(|v| half::bf16::from_f32(*v).to_bits()).collect();
+    let s: Vec<u16> = sf
+        .iter()
+        .map(|v| half::bf16::from_f32(*v).to_bits())
+        .collect();
     // CPU 参考（与语义式逐字同）
     let mut want = vec![0f32; n * rows];
     for t in 0..n {
@@ -402,17 +421,51 @@ fn moe_expert_w4a8_v2_cpu_reference() {
     unsafe {
         stream
             .launch_builder(&f1)
-            .arg(&ap).arg(&asp).arg(&op).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
-            .arg(&rmp).arg(&srp).arg(&y1p).arg(&zero).arg(&zero)
-            .launch(LaunchConfig { grid_dim: (rows.div_ceil(128) as u32, e as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            .arg(&ap)
+            .arg(&asp)
+            .arg(&op)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
+            .arg(&rmp)
+            .arg(&srp)
+            .arg(&y1p)
+            .arg(&zero)
+            .arg(&zero)
+            .launch(LaunchConfig {
+                grid_dim: (rows.div_ceil(128) as u32, e as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .unwrap();
         stream
             .launch_builder(&f2)
-            .arg(&ap).arg(&asp).arg(&op).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
-            .arg(&rmp).arg(&srp).arg(&y2p).arg(&zero).arg(&zero)
-            .launch(LaunchConfig { grid_dim: (rows.div_ceil(32) as u32, e as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+            .arg(&ap)
+            .arg(&asp)
+            .arg(&op)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
+            .arg(&rmp)
+            .arg(&srp)
+            .arg(&y2p)
+            .arg(&zero)
+            .arg(&zero)
+            .launch(LaunchConfig {
+                grid_dim: (rows.div_ceil(32) as u32, e as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .unwrap();
     }
     stream.synchronize().unwrap();
@@ -463,7 +516,9 @@ fn moe_expert_a8_vs_a16_prefill() {
     let n = e * per_expert;
     let groups = cols / G;
     let off: Vec<f32> = (0..=e).map(|i| (i * per_expert) as f32).collect();
-    let a8: Vec<i8> = (0..n * cols).map(|i| ((i * 13 + 7) % 7) as i32 as i8 - 3).collect();
+    let a8: Vec<i8> = (0..n * cols)
+        .map(|i| ((i * 13 + 7) % 7) as i32 as i8 - 3)
+        .collect();
     let a16: Vec<u16> = (0..n * cols)
         .map(|i| half::f16::from_f32((((i * 13 + 7) % 7) as f32 - 3.0) * 0.01).to_bits())
         .collect();
@@ -510,22 +565,49 @@ fn moe_expert_a8_vs_a16_prefill() {
     let (yp, _) = d_y.device_ptr(&stream);
     let (ni, ri, ci, gi, ei) = (n as i32, rows as i32, cols as i32, groups as i32, e as i32);
     let zero = 0i32;
-    let cfg8 = LaunchConfig { grid_dim: (rows.div_ceil(32) as u32, e as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-    let cfg16 = LaunchConfig { grid_dim: (rows.div_ceil(32) as u32, e as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+    let cfg8 = LaunchConfig {
+        grid_dim: (rows.div_ceil(32) as u32, e as u32, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let cfg16 = LaunchConfig {
+        grid_dim: (rows.div_ceil(32) as u32, e as u32, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
     let time8 = |yy: u64| {
         let mut lg = |y: u64| unsafe {
-            stream.launch_builder(&f8)
-                .arg(&a8p).arg(&asp).arg(&op).arg(&wp).arg(&sp).arg(&zp_)
-                .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
-                .arg(&rmp).arg(&srp).arg(&y).arg(&zero).arg(&zero)
-                .launch(cfg8).expect("a8");
+            stream
+                .launch_builder(&f8)
+                .arg(&a8p)
+                .arg(&asp)
+                .arg(&op)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp_)
+                .arg(&ni)
+                .arg(&ri)
+                .arg(&ci)
+                .arg(&gi)
+                .arg(&ei)
+                .arg(&rmp)
+                .arg(&srp)
+                .arg(&y)
+                .arg(&zero)
+                .arg(&zero)
+                .launch(cfg8)
+                .expect("a8");
         };
-        for _ in 0..3 { lg(yy); }
+        for _ in 0..3 {
+            lg(yy);
+        }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..5 {
             let t0 = std::time::Instant::now();
-            for _ in 0..20 { lg(yy); }
+            for _ in 0..20 {
+                lg(yy);
+            }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64());
         }
@@ -533,18 +615,36 @@ fn moe_expert_a8_vs_a16_prefill() {
     };
     let time16 = |yy: u64| {
         let mut lg = |y: u64| unsafe {
-            stream.launch_builder(&f16k)
-                .arg(&a16p).arg(&op).arg(&wp).arg(&sp).arg(&zp_)
-                .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
-                .arg(&rmp).arg(&srp).arg(&y).arg(&zero).arg(&zero)
-                .launch(cfg16).expect("a16");
+            stream
+                .launch_builder(&f16k)
+                .arg(&a16p)
+                .arg(&op)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp_)
+                .arg(&ni)
+                .arg(&ri)
+                .arg(&ci)
+                .arg(&gi)
+                .arg(&ei)
+                .arg(&rmp)
+                .arg(&srp)
+                .arg(&y)
+                .arg(&zero)
+                .arg(&zero)
+                .launch(cfg16)
+                .expect("a16");
         };
-        for _ in 0..3 { lg(yy); }
+        for _ in 0..3 {
+            lg(yy);
+        }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..5 {
             let t0 = std::time::Instant::now();
-            for _ in 0..20 { lg(yy); }
+            for _ in 0..20 {
+                lg(yy);
+            }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64());
         }
@@ -578,7 +678,7 @@ fn moe_expert_w4a8_v2_matches_v1() {
     // prefill：T=1024 × top-8 ⇒ 8192 gathered rows / 256 专家 = 32 行/专家
     run_shape(&ctx, &f1, &f2, 512, 2048, 256, 8192, 32); // gate/up
     run_shape(&ctx, &f1, &f2, 2048, 512, 256, 8192, 32); // down
-    // decode：T=5 × D=34 entries（每专家 1 行）
+                                                         // decode：T=5 × D=34 entries（每专家 1 行）
     run_shape(&ctx, &f1, &f2, 512, 2048, 34, 34, 1);
     run_shape(&ctx, &f1, &f2, 2048, 512, 34, 34, 1);
 }

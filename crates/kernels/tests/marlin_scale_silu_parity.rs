@@ -23,7 +23,11 @@ fn marlin_scale_silu_epi_matches_chain() {
         },
     )
     .expect("nvrtc");
-    let f_silu = ctx.load_module(ptx).expect("mod").load_function("owl_scale_silu_f16").expect("fn");
+    let f_silu = ctx
+        .load_module(ptx)
+        .expect("mod")
+        .load_function("owl_scale_silu_f16")
+        .expect("fn");
 
     const M: usize = 5;
     const N: usize = 256;
@@ -33,7 +37,9 @@ fn marlin_scale_silu_epi_matches_chain() {
     let a_h: Vec<u16> = (0..M * K)
         .map(|i| half::f16::from_f32(((i % 61) as f32 / 61.0) - 0.5).to_bits())
         .collect();
-    let b_h: Vec<i32> = (0..(K / 8) * N).map(|i| (i as i32).wrapping_mul(0x2222_2222)).collect();
+    let b_h: Vec<i32> = (0..(K / 8) * N)
+        .map(|i| (i as i32).wrapping_mul(0x2222_2222))
+        .collect();
     let s_h: Vec<u16> = (0..(K / G) * N)
         .map(|i| half::f16::from_f32(0.002 + (i % 17) as f32 * 1e-4).to_bits())
         .collect();
@@ -71,21 +77,50 @@ fn marlin_scale_silu_epi_matches_chain() {
     let dev = ord as i32;
     unsafe {
         owl_kernels::family::marlin::gemm_v2_awq_raw(
-            ap as *const u16, bp as *const i32, c0p as *mut u16,
-            sp as *const u16, zp as *const i32, tmpp as *const std::ffi::c_void,
-            M as i32, N as i32, K as i32, wsp as *mut i32, G as i32, dev, cu,
-        ).expect("old marlin");
-        stream.launch_builder(&f_silu)
-            .arg(&c0p).arg(&((M * N) as i32)).arg(&SCALE).arg(&c1p)
+            ap as *const u16,
+            bp as *const i32,
+            c0p as *mut u16,
+            sp as *const u16,
+            zp as *const i32,
+            tmpp as *const std::ffi::c_void,
+            M as i32,
+            N as i32,
+            K as i32,
+            wsp as *mut i32,
+            G as i32,
+            dev,
+            cu,
+        )
+        .expect("old marlin");
+        stream
+            .launch_builder(&f_silu)
+            .arg(&c0p)
+            .arg(&((M * N) as i32))
+            .arg(&SCALE)
+            .arg(&c1p)
             .launch(LaunchConfig {
                 grid_dim: (((M * N).div_ceil(256 * 8)) as u32, 1, 1),
-                block_dim: (256, 1, 1), shared_mem_bytes: 0,
-            }).expect("scale_silu");
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .expect("scale_silu");
         owl_kernels::family::marlin::gemm_v2_awq_scale_silu_raw(
-            ap as *const u16, bp as *const i32, c0p as *mut u16,
-            sp as *const u16, zp as *const i32, tmpp as *const std::ffi::c_void,
-            M as i32, N as i32, K as i32, wsp as *mut i32, G as i32, dev, cu, SCALE,
-        ).expect("epi marlin");
+            ap as *const u16,
+            bp as *const i32,
+            c0p as *mut u16,
+            sp as *const u16,
+            zp as *const i32,
+            tmpp as *const std::ffi::c_void,
+            M as i32,
+            N as i32,
+            K as i32,
+            wsp as *mut i32,
+            G as i32,
+            dev,
+            cu,
+            SCALE,
+        )
+        .expect("epi marlin");
     }
     stream.synchronize().unwrap();
     let mut refv = vec![0u16; M * N];

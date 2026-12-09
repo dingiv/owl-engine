@@ -77,10 +77,7 @@ pub trait HfFamily: Send + Sync {
 
 /// **族注册表**（唯一分派点；新增族只改这里 + 一个 `family/*.rs`）。
 fn registry() -> Vec<Box<dyn HfFamily>> {
-    vec![
-        Box::new(Qwen35Family),
-        Box::new(qwen4::Qwen4Family),
-    ]
+    vec![Box::new(Qwen35Family), Box::new(qwen4::Qwen4Family)]
 }
 
 /// **架构感知器**：从已解析的 `config.json` 选族。

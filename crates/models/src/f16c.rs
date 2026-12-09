@@ -19,7 +19,6 @@ fn has_f16c() -> bool {
     *DET.get_or_init(|| std::arch::is_x86_feature_detected!("f16c"))
 }
 
-
 /// **并行分段阈值**（元素数；≥ 它就按核数切段并行转换）。
 ///
 /// 2026-12-06 装载性能：`[load] debug_tap` 实测 convert 相在 TP2 冷载里

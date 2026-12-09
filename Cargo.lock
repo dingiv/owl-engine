@@ -741,6 +741,7 @@ name = "owl-models"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "cc",
  "futures-util",
  "half",
  "image",

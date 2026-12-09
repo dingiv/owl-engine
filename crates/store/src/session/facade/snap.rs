@@ -250,7 +250,6 @@ impl Store {
         self.rel.snap_victim_order(protect)
     }
 
-
     /// GDN 行字节。
     pub fn row_bytes(&self) -> usize {
         self.rel.row_bytes()
@@ -316,7 +315,11 @@ impl Store {
     ///   释放后无 holder 的由 engine 走 `release_snap_for_session` 整体出账；
     /// - `Transient` 不动（生成段回滚面，自限）；
     /// - 别的会话/共享 holder 持有的键不在此列（跨会话共享是合法资产）。
-    pub fn snap_inventory_excess(&self, session: u64, keep: &[crate::SnapKey]) -> Vec<crate::SnapKey> {
+    pub fn snap_inventory_excess(
+        &self,
+        session: u64,
+        keep: &[crate::SnapKey],
+    ) -> Vec<crate::SnapKey> {
         let keep: std::collections::BTreeSet<crate::SnapKey> = keep.iter().copied().collect();
         self.rel
             .session_snap_keys(session)
@@ -331,11 +334,7 @@ impl Store {
     /// 页中途断开时最后一个完整页边界的状态已过去，不能重拍；但生成段
     /// 往往在那里留了一张 Transient 快照 —— 升级它，而不是丢掉这一整段。
     /// 返回 `false` = 键已不在账（无锚点可救）。
-    pub fn promote_snap_durable(
-        &mut self,
-        key: crate::SnapKey,
-        role: crate::SnapRole,
-    ) -> bool {
+    pub fn promote_snap_durable(&mut self, key: crate::SnapKey, role: crate::SnapRole) -> bool {
         self.rel.promote_snap_durable(key, role)
     }
 

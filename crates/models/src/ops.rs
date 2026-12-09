@@ -193,6 +193,10 @@ pub enum SemanticKernel {
     MoeExpertGateUpSiluW4a16V2GsrcF16,
     /// **dense 单矩阵 W4A16 g32 bank**（与 v2 down 同 tile body；E≡1、f16 scale）
     DenseGemmW4a16G32F16,
+    /// **dense g32 的 split-K 档**（小形状；部分和 F32，reduce 核归约）
+    DenseGemmW4a16G32KsplitF16,
+    /// split-K 部分和归约（mode=1 挂 scale·silu）
+    DenseGemmW4a16G32KsplitReduceF16,
     /// **同上 + add_shared_gated epilogue**（F2b；MoE shared-down 专用，
     /// 逐位等于 `dense_gemm → cast_16 → add_shared_gated` 旧链）
     DenseGemmW4a16G32AddSharedF16,
@@ -239,12 +243,24 @@ pub enum SemanticKernel {
     MoeCombineF32,
     /// MoE combine f16 生产臂(expert 输出 f16,累加 f32)
     MoeCombineF16,
+    /// 单波 paged 的 CPU-miss 掩码 combine（跳过 route_w==0，不读未初始化 pos）
+    MoePagedCombineMaskedF16,
     /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
     MoePagedPlanF32,
+    MoeWaitFlagU32,
+    /// graph 内发布 CPU-miss 请求（host-mapped req/ids/x）
+    MoeCpuPublish,
+    /// graph 内等待 CPU 完成（done >= req，动态 target）
+    MoeCpuWaitU32,
     /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
     MoePagedCopy,
     /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
     MoePagedCopyAwq,
+    /// **Paged Experts：host → ring**（AWQ 九段；第二刀）
+    MoePagedCopyAwqRing,
+    /// **Paged Experts：resident/host batch 的 bounds + slot_map**
+    MoePagedMapFromList,
+    MoePagedSiluMulMapF16,
     /// **Paged Experts：每波 entry → 槽号**（非本波 = K）
     MoePagedSlotIdsF32,
     /// **Paged Experts：slot_ids（AWQ）** —— 同核，`dep` 槽 = U8
@@ -487,6 +503,8 @@ pub enum SemanticKernel {
     /// prefill 张量核版（Hq16/Hkv2/D256/T>8；同 ABI）
     /// prefill 张量核 **s8 档**（K 不反量化；Q 量化 int8）
     QsaPrefillAttnInt8MmaS8,
+    /// prefill 张量核 **Strata i8v3 结构档**（grid=(T,Hkv)、cp.async、CH32）
+    QsaPrefillAttnStrataI8V3,
     QsaPrefillAttnInt8Mma,
     QsaSparseAttentionPagedInt8,
     /// Qwen4 QSA paged-KV：paged sparse attention（FP8 池；40 系主档）
@@ -672,6 +690,10 @@ impl SemanticKernel {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_gsrc_f16"
             }
             SemanticKernel::DenseGemmW4a16G32F16 => "elems.dense_gemm_w4a16_g32_f16",
+            SemanticKernel::DenseGemmW4a16G32KsplitF16 => "elems.dense_gemm_w4a16_g32_ksplit_f16",
+            SemanticKernel::DenseGemmW4a16G32KsplitReduceF16 => {
+                "elems.dense_gemm_w4a16_g32_ksplit_reduce_f16"
+            }
             SemanticKernel::DenseGemmW4a16G32AddSharedF16 => {
                 "elems.dense_gemm_w4a16_g32_add_shared_f16"
             }
@@ -712,9 +734,16 @@ impl SemanticKernel {
             SemanticKernel::W4a16MmGu2Finish => "elems.w4a16_mm_gu2_finish_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
             SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
+            SemanticKernel::MoePagedCombineMaskedF16 => "elems.moe_combine_masked_f16",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
+            SemanticKernel::MoeWaitFlagU32 => "elems.moe_wait_flag_u32",
+            SemanticKernel::MoeCpuPublish => "elems.moe_cpu_publish_f32",
+            SemanticKernel::MoeCpuWaitU32 => "elems.moe_cpu_wait_u32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
+            SemanticKernel::MoePagedCopyAwqRing => "elems.moe_paged_copy_awq_ring",
+            SemanticKernel::MoePagedMapFromList => "elems.moe_paged_map_from_list",
+            SemanticKernel::MoePagedSiluMulMapF16 => "elems.moe_paged_silu_mul_map_f16",
             SemanticKernel::MoePagedSlotIdsF32 => "elems.moe_paged_slot_ids_f32",
             SemanticKernel::MoePagedSlotIdsF32Awq => "elems.moe_paged_slot_ids_f32_awq",
             SemanticKernel::MoePagedCpuSplit => "elems.moe_paged_cpu_split",
@@ -838,6 +867,7 @@ impl SemanticKernel {
             SemanticKernel::QsaSparseAttentionPagedInt8 => "qsa.sparse_attention_paged_int8",
             SemanticKernel::QsaPrefillAttnInt8Mma => "qsa.prefill_attn_int8_mma",
             SemanticKernel::QsaPrefillAttnInt8MmaS8 => "qsa.prefill_attn_int8_mma_s8",
+            SemanticKernel::QsaPrefillAttnStrataI8V3 => "qsa.prefill_attn_strata_i8v3",
             SemanticKernel::QsaSparseAttentionPagedFp8 => "qsa.sparse_attention_paged_fp8",
             SemanticKernel::QsaSparseAttentionPagedInt8Split => {
                 "qsa.sparse_attention_paged_int8_split"

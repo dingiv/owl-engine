@@ -305,14 +305,23 @@ fn marlin_bandwidth_qwen4_dense() {
         (2048, 256, "hc lowrank up", 40),
         (256, 2048, "hc lowrank down", 40),
     ];
-    println!("{:>18} {:>4} {:>11} {:>11} {:>8} {:>9} {:>7}", "shape", "m", "µs/launch", "GB/s", "%peak", "MB/发", "By/发");
+    println!(
+        "{:>18} {:>4} {:>11} {:>11} {:>8} {:>9} {:>7}",
+        "shape", "m", "µs/launch", "GB/s", "%peak", "MB/发", "By/发"
+    );
     for &(n, k, tag, per_step) in shapes {
         for m in [1usize, 5] {
             let (us, gbs) = bench_shape(&ctx, &stream, n, k, m);
             let mb = (n * k) as f64 / 2.0 / 1e6; // W4 = 0.5 B/param
             println!(
                 "{:>18} {:>4} {:>11.1} {:>11.1} {:>7.1}% {:>9.1} ({} 发/步 ⇒ {:.2} ms/步)",
-                tag, m, us, gbs, gbs / PEAK_GBS * 100.0, mb, per_step,
+                tag,
+                m,
+                us,
+                gbs,
+                gbs / PEAK_GBS * 100.0,
+                mb,
+                per_step,
                 us * per_step as f64 / 1000.0
             );
         }
@@ -502,7 +511,10 @@ fn marlin_merged_qkv_probe() {
     let stream = ctx.default_stream();
     const K: usize = 2048;
     let (q, k, v) = (8192usize, 512usize, 512usize);
-    println!("{:>26} {:>3} {:>11} {:>9} {:>8}", "shape", "m", "µs/launch", "GB/s", "%peak");
+    println!(
+        "{:>26} {:>3} {:>11} {:>9} {:>8}",
+        "shape", "m", "µs/launch", "GB/s", "%peak"
+    );
     for m in [1usize, 5] {
         let mut sum = 0.0;
         for (n, tag) in [(q, "q_proj"), (k, "k_proj"), (v, "v_proj")] {
@@ -759,9 +771,20 @@ fn marlin_tile_sweep() {
             {
                 let probe = unsafe {
                     owl_kernels::family::marlin::gemm_v2_awq_raw_cfg(
-                        a_p as *const u16, b_p as *const i32, c_p as *mut u16,
-                        s_p as *const u16, z_p as *const i32, m as i32, n as i32, k as i32,
-                        ws_p as *mut i32, G, dev as i32, cu, tk, tn,
+                        a_p as *const u16,
+                        b_p as *const i32,
+                        c_p as *mut u16,
+                        s_p as *const u16,
+                        z_p as *const i32,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        ws_p as *mut i32,
+                        G,
+                        dev as i32,
+                        cu,
+                        tk,
+                        tn,
                     )
                 };
                 if probe.is_err() {
@@ -811,7 +834,12 @@ fn marlin_tile_sweep() {
         println!(
             "[tile-sweep] n={n} m={m} auto={} | k128n128t256={} k64n128t128={} \
              k128n64t128={} k64n256t256={} k128n256t256={}",
-            fmt(auto), fmt(c1), fmt(c2), fmt(c3), fmt(c4), fmt(c5)
+            fmt(auto),
+            fmt(c1),
+            fmt(c2),
+            fmt(c3),
+            fmt(c4),
+            fmt(c5)
         );
     }
 }

@@ -1616,7 +1616,10 @@ pub fn moe_expert_gate_up_silu_w4a16(
     } else {
         SemanticKernel::MoeExpertGateUpSiluW4a16F16
     };
-    TensorOps::call(k)
+    let gsrc = src_row.is_some();
+    let placeholder = no_src_row();
+    let src = src_row.unwrap_or(&placeholder);
+    let mut call = TensorOps::call(k)
         .arg(xe)
         .arg(off)
         .arg(wg)
@@ -1629,8 +1632,11 @@ pub fn moe_expert_gate_up_silu_w4a16(
         .arg_i32(rows as i32)
         .arg_i32(cols as i32)
         .arg_i32(groups as i32)
-        .arg_i32(experts as i32)
-        .aux(&[n, rows, cols, groups, experts])
+        .arg_i32(experts as i32);
+    if v2 {
+        call = call.arg(src).arg_i32(gsrc as i32);
+    }
+    call.aux(&[n, rows, cols, groups, experts])
         .with_shape(Dtype::F16, vec![n, rows])
 }
 

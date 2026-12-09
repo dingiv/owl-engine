@@ -10,7 +10,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 
 const SRC: &str = include_str!("../cu/elems/moe_expert_gate_up_w4a16_v2.cu");
 const H: usize = 2048;
@@ -21,7 +23,10 @@ const K: usize = 8;
 fn compile(ctx: &Arc<CudaContext>, b: usize, th: usize) -> CudaFunction {
     let src = SRC
         .replace("#define GU2_BN 32", &format!("#define GU2_BN {b}"))
-        .replace("#define GU2_THREADS 128", &format!("#define GU2_THREADS {th}"));
+        .replace(
+            "#define GU2_THREADS 128",
+            &format!("#define GU2_THREADS {th}"),
+        );
     assert!(src.contains(&format!("#define GU2_BN {b}")));
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         src,
@@ -86,10 +91,7 @@ fn gu2_tile_sweep() {
     }
     off[E] = acc as f32;
 
-    let wg = up(
-        &stream,
-        &nibbles(E * I * H / 2, 0x1111),
-    );
+    let wg = up(&stream, &nibbles(E * I * H / 2, 0x1111));
     let wu = up(&stream, &nibbles(E * I * H / 2, 0x2222));
     let sg = up(&stream, &vec![0x3A00u16; E * I * groups]);
     let su = up(&stream, &vec![0x3B00u16; E * I * groups]);

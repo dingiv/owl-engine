@@ -385,7 +385,8 @@ impl PleRuntime {
                     "PLE 探针: 只支持 pinned 档（GPU 查表路）；mmap 档走 host gather".into(),
                 ));
             };
-            self.probe_emb(face, rows, &ids, &ids_bytes, out, host).await?;
+            self.probe_emb(face, rows, &ids, &ids_bytes, out, host)
+                .await?;
         }
         Ok(())
     }

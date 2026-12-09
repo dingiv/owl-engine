@@ -115,7 +115,10 @@ fn concat_cols_matches_reference() {
     }
     // 驱动选档：d=2048 ⇒ 向量档；d=33 ⇒ 单元素档
     use owl_kernels::driver::DType;
-    for (d, want) in [(2048i64, "owl_concat_cols_v8_f16"), (33, "owl_concat_cols_f16")] {
+    for (d, want) in [
+        (2048i64, "owl_concat_cols_v8_f16"),
+        (33, "owl_concat_cols_f16"),
+    ] {
         let scalars = [n as i64, 5i64, d];
         let pick = owl_kernels::driver::elems::concat_cols(DType::F16, &scalars);
         assert_eq!(pick.name, want, "driver 选档 d={d}");
@@ -136,15 +139,28 @@ fn concat_cols_bench() {
     let ptrs: Vec<u64> = ins.iter().map(|b| res.ptr(b.id)).collect();
     let p_out = res.ptr(out.id);
     for per in [1usize, 8] {
-        let entry = if per == 1 { "owl_concat_cols_f16" } else { "owl_concat_cols_v8_f16" };
+        let entry = if per == 1 {
+            "owl_concat_cols_f16"
+        } else {
+            "owl_concat_cols_v8_f16"
+        };
         let src: &'static str = if per == 1 {
             <owl_kernels::ops::elems::ConcatColsF16 as owl_kernels::spec::KernelSpec>::SRC
         } else {
             <owl_kernels::ops::elems::ConcatColsV8F16 as owl_kernels::spec::KernelSpec>::SRC
         };
-        let f = exec.load_aot(&mut res, src, entry, owl_kernels::contract::OpId(owl_kernels::spec::NATIVE)).expect("装载");
+        let f = exec
+            .load_aot(
+                &mut res,
+                src,
+                entry,
+                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+            )
+            .expect("装载");
         let mut args = Vec::new();
-        for i in 0..16 { args.push(LaunchVal::Ptr(ptrs[i.min(n - 1)])); }
+        for i in 0..16 {
+            args.push(LaunchVal::Ptr(ptrs[i.min(n - 1)]));
+        }
         args.push(LaunchVal::U64(n as u64));
         args.push(LaunchVal::U64(t as u64));
         args.push(LaunchVal::U64(h as u64));
@@ -154,10 +170,23 @@ fn concat_cols_bench() {
         let mut best = f64::MAX;
         for _ in 0..12 {
             let t0 = std::time::Instant::now();
-            exec.launch(&mut res, owl_kernels::contract::OpId(owl_kernels::spec::NATIVE), &f, entry, grid, (256, 1, 1), 0, &args).expect("发射");
+            exec.launch(
+                &mut res,
+                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+                &f,
+                entry,
+                grid,
+                (256, 1, 1),
+                0,
+                &args,
+            )
+            .expect("发射");
             res.stream.synchronize().expect("sync");
             best = best.min(t0.elapsed().as_secs_f64() * 1e3);
         }
-        println!("[concat-cols-bench] {entry}: {best:.3} ms/发 ({:.1} GB/s 读+写)", 2.0 * (t * n * h * 2) as f64 / best / 1e6);
+        println!(
+            "[concat-cols-bench] {entry}: {best:.3} ms/发 ({:.1} GB/s 读+写)",
+            2.0 * (t * n * h * 2) as f64 / best / 1e6
+        );
     }
 }

@@ -105,7 +105,6 @@ fn launch(
     }
 }
 
-
 #[allow(clippy::too_many_arguments)]
 fn launch_split(
     stream: &Arc<cudarc::driver::CudaStream>,
@@ -160,7 +159,7 @@ fn launch_split(
             .launch(LaunchConfig {
                 grid_dim: (T as u32, splits, 1),
                 block_dim: (1024, 1, 1),
-                shared_mem_bytes: (GMAX * 4 + HQ * D * 4) as u32,
+                shared_mem_bytes: (HQ * D * 4) as u32,
             })
             .expect("launch split");
     }
@@ -176,6 +175,12 @@ fn qsa_indexer_big_matches_small_2048() {
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
     let (fs, fb, fp) = compile(&ctx);
+    // big 核 2026-12-12 起 smem = (4·CAP + TILE)·4 + 16 = 73744 B > 48K ⇒ opt-in
+    fb.set_attribute(
+        cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+        73744,
+    )
+    .expect("opt-in big smem");
 
     // 确定性数据：q/k 都是 f16 位型；k_cache 是 group keys。
     let qh: Vec<u16> = (0..T * HQ * D)
@@ -216,14 +221,32 @@ fn qsa_indexer_big_matches_small_2048() {
     let mut scores = unsafe { stream.alloc::<f32>(T * GMAX) }.unwrap();
     let mut sel = unsafe { stream.alloc::<i32>(T * GB) }.unwrap();
     let mut ctr = unsafe { stream.alloc::<u32>(T) }.unwrap();
-    let smem_s = (4 * (2 * GMAX + D + GB)) as u32;
-    let smem_b = ((2 * 4096 + 2048) * 4 + 16) as u32;
+    let smem_s = (4 * (2 * GMAX + D + GB + HQ * D)) as u32;
+    let smem_b = ((4 * 4096 + 2048) * 4 + 16) as u32;
 
     for _ in 0..5 {
-        launch(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s);
-        launch(&stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b);
+        launch(
+            &stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s,
+        );
+        launch(
+            &stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b,
+        );
         stream.memset_zeros(&mut ctr).unwrap();
-        launch_split(&stream, &fp, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut scores, &mut sel, &mut ctr, &mut out_p, &mut val_p);
+        launch_split(
+            &stream,
+            &fp,
+            &dq,
+            &dk,
+            &dbt,
+            &dt2r,
+            &dvis,
+            &dpos,
+            &mut scores,
+            &mut sel,
+            &mut ctr,
+            &mut out_p,
+            &mut val_p,
+        );
     }
     stream.synchronize().unwrap();
     let mut s = vec![0i32; T * W];
@@ -247,7 +270,9 @@ fn qsa_indexer_big_matches_small_2048() {
     for _ in 0..5 {
         let t0 = Instant::now();
         for _ in 0..20 {
-            launch(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s);
+            launch(
+                &stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s,
+            );
         }
         stream.synchronize().unwrap();
         best_s = best_s.min(t0.elapsed().as_secs_f64() * 1e6 / 20.0);
@@ -256,7 +281,9 @@ fn qsa_indexer_big_matches_small_2048() {
     for _ in 0..5 {
         let t0 = Instant::now();
         for _ in 0..20 {
-            launch(&stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b);
+            launch(
+                &stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b,
+            );
         }
         stream.synchronize().unwrap();
         best_b = best_b.min(t0.elapsed().as_secs_f64() * 1e6 / 20.0);
@@ -266,7 +293,21 @@ fn qsa_indexer_big_matches_small_2048() {
         let t0 = Instant::now();
         for _ in 0..20 {
             stream.memset_zeros(&mut ctr).unwrap();
-            launch_split(&stream, &fp, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut scores, &mut sel, &mut ctr, &mut out_p, &mut val_p);
+            launch_split(
+                &stream,
+                &fp,
+                &dq,
+                &dk,
+                &dbt,
+                &dt2r,
+                &dvis,
+                &dpos,
+                &mut scores,
+                &mut sel,
+                &mut ctr,
+                &mut out_p,
+                &mut val_p,
+            );
         }
         stream.synchronize().unwrap();
         best_p = best_p.min(t0.elapsed().as_secs_f64() * 1e6 / 20.0);

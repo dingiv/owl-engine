@@ -38,7 +38,7 @@
 #define OWL_PAGED_MAX_E 1024
 #define OWL_PAGED_MAX_K 1024
 /// copy 核的行内分段数（grid.x = E × SPLIT；见核内注释）
-#define OWL_PAGED_COPY_SPLIT 4
+#define OWL_PAGED_COPY_SPLIT 16
 
 // ── ① 设备端落户（单 block；thread 0 串行写状态，计数走 shared 原子）──────
 //
@@ -117,6 +117,51 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
         if (x >= 0 && x < e) atomicAdd(&cnt[x], 1u);
     }
     __syncthreads();
+
+    // **无 miss 快速路**（2026-12-13）：decode 绝大多数步所有 routed expert
+    // 都在槽里。旧路径仍由 thread 0 串行扫 E/K、清三张表、走 LRU 分支，
+    // 每层 ~48 µs；这里用全 block 并行确认"全命中"，然后并行刷新
+    // waves/step_slot/page/lastuse，直接返回。只有真的 miss 才落回串行落户。
+    __shared__ int s_all_hit;
+    __shared__ unsigned s_ns;
+    if (tid == 0) s_all_hit = 1;
+    __syncthreads();
+    int bad = 0;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        const int x = (int)ids[i];
+        const int s = (x >= 0 && x < e) ? (int)res_slot[x] : -1;
+        if (!(s >= 0 && s < k && (int)res_expert[s] == x)) bad = 1;
+    }
+    if (bad) atomicExch(&s_all_hit, 0);
+    __syncthreads();
+    if (s_all_hit && policy == 0) {
+        if (tid == 0) {
+            const unsigned ns = step[0] + 1u;
+            step[0] = ns;
+            s_ns = ns;
+            plan_count[0] = 0;
+            stat[0] = 0u;
+            stat[1] = 0u;
+            for (int i = 0; i < 4; ++i) {
+                stat[2 + 2 * i] = 0u;
+                stat[3 + 2 * i] = 0u;
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += (int)blockDim.x) {
+            const int x = (int)ids[i];
+            const int s = (int)res_slot[x];
+            waves[x] = 0u;
+            step_slot[x] = (unsigned)s;
+            page[x] = 0u;
+            lastuse[s] = s_ns;
+        }
+        for (int x = tid; x < e; x += (int)blockDim.x) {
+            if (cnt[x] != 0u) stat[16 + x] += cnt[x];
+        }
+        return;
+    }
+
     if (tid != 0) return;
 
     // 需要的 expert（升序；确定性）
@@ -155,7 +200,10 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
         for (int i = 0; i < need_n; ++i) {
             const int x = order[i];
             const int s = (int)res_slot[x];
-            if (s >= 0 && s < k && !used[s]) {
+            // **双向一致才认命中**（2026-12-12）：多波档的空闲槽改嫁时若漏清旧
+            // `res_slot`，下一轮单波会在这里把「槽里是别人的权重」当成命中。
+            // 多波 ① 早已双向校验；单波这条也补上，状态脏时按 miss 重建。
+            if (s >= 0 && s < k && ((int)res_expert[s] == x) && !used[s]) {
                 used[s] = 1;
                 waves[x] = 0u;
                 step_slot[x] = (unsigned)s;
@@ -270,6 +318,13 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             const int x = nnew_list[i];
             if (fi < nfree) {
                 const int s = free_slots[fi++];
+                // **空闲槽改嫁必须清旧主**（2026-12-12）：旧 expert 本步未路由，
+                // 但它的 `res_slot` 仍指着 s；不清就会在下一步被单波误认命中
+                // （实测：prefill 多波 → decode 前几 token 后突然换专家，输出分叉）。
+                const unsigned old = res_expert[s];
+                if (old != 0xFFFFFFFFu && (int)old < e && (int)old != x) {
+                    res_slot[old] = 0xFFFFFFFFu;
+                }
                 res_slot[x] = (unsigned)s;
                 res_expert[s] = (unsigned)x;
                 step_slot[x] = (unsigned)s;
@@ -383,71 +438,80 @@ extern "C" __global__ void owl_moe_paged_copy(
     const unsigned long long bds,
     const int e, const int k, const int wave, const int mode) {
     // grid.x = E × SPLIT：x = expert 维，part = 行内第几段
-    const int x = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
     const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
-    int eidx;
-    int slot;
-    if (mode == 0) {
-        const unsigned c = plan_count[0];
-        if ((unsigned)x >= c) return;
-        eidx = (int)plan[2 * x];
-        slot = (int)plan[2 * x + 1];
-    } else {
-        eidx = x;
-        if (eidx >= e) return;
-        if ((int)waves[eidx] != wave) return;
-        // **驻留感知**（刀 B 第二步）：本步不需要搬页的 expert 直接跳过 ——
-        // 槽里已是它的权重（`ow_moe_paged_plan` 的 page 标记）。
-        if (page[eidx] == 0u) return;
-        slot = (int)step_slot[eidx];
-    }
-    if (eidx < 0 || slot < 0 || slot >= k) return;
-
-    const unsigned char* src;
-    unsigned char* dst;
-    unsigned long long bytes;
-    switch (blockIdx.y) {
-        case 0: src = hg;  dst = dg;  bytes = bg;  break;
-        case 1: src = hu;  dst = du;  bytes = bu;  break;
-        case 2: src = hd;  dst = dd;  bytes = bd;  break;
-        case 3: src = hgs; dst = dgs; bytes = bgs; break;
-        case 4: src = hus; dst = dus; bytes = bus; break;
-        default: src = hds; dst = dds; bytes = bds; break;
-    }
-    if (bytes == 0) return;
-    src += (unsigned long long)eidx * bytes;
-    dst += (unsigned long long)slot * bytes;
-
-    // **行内再切 SPLIT 块**：每 (expert, tensor) 一个 block 时，单 block 的
-    // 512 KiB 顺序循环只有 1 条在途 load/线程（PCIe 延迟受限，实测 ~6 GB/s）。
-    // 切成 4 段 + 4 深展开 ⇒ 在途字节 ×4，目标贴近链路带宽（~20 GB/s）。
+    const int xstep = (int)(gridDim.x / OWL_PAGED_COPY_SPLIT);
+    int x = (int)(blockIdx.x / OWL_PAGED_COPY_SPLIT);
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    const unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
-    const unsigned long long lo = (unsigned long long)part * chunk;
-    const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
-    if (lo >= hi) return;
-
     const unsigned long long stride = 16ull * (unsigned long long)nthreads;
-    unsigned long long off = lo + (unsigned long long)tid * 16ull;
-    for (; off + 4ull * stride <= hi; off += 4ull * stride) {
-        const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
-        const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
-        const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
-        const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
-        *reinterpret_cast<uint4*>(dst + off) = a;
-        *reinterpret_cast<uint4*>(dst + off + stride) = b;
-        *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
-        *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+    while (true) {
+        int eidx;
+        int slot;
+        if (mode == 0) {
+            const unsigned c = plan_count[0];
+            if ((unsigned)x >= c) return;
+            eidx = (int)plan[2 * x];
+            slot = (int)plan[2 * x + 1];
+        } else {
+            eidx = x;
+            if (eidx >= e) return;
+            // 驻留感知：本波不搬/已驻留的 expert 跳过
+            if ((int)waves[eidx] != wave || page[eidx] == 0u) {
+                x += xstep;
+                if (x >= e) return;
+                continue;
+            }
+            slot = (int)step_slot[eidx];
+        }
+        if (eidx < 0 || slot < 0 || slot >= k) {
+            if (mode != 0) return;
+            x += xstep;
+            continue;
+        }
+
+        const unsigned char* src;
+        unsigned char* dst;
+        unsigned long long bytes;
+        switch (blockIdx.y) {
+            case 0: src = hg;  dst = dg;  bytes = bg;  break;
+            case 1: src = hu;  dst = du;  bytes = bu;  break;
+            case 2: src = hd;  dst = dd;  bytes = bd;  break;
+            case 3: src = hgs; dst = dgs; bytes = bgs; break;
+            case 4: src = hus; dst = dus; bytes = bus; break;
+            default: src = hds; dst = dds; bytes = bds; break;
+        }
+        if (bytes != 0) {
+            src += (unsigned long long)eidx * bytes;
+            dst += (unsigned long long)slot * bytes;
+            unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+            chunk = (chunk + 15ull) & ~15ull;
+            const unsigned long long lo = (unsigned long long)part * chunk;
+            const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
+            if (lo < hi) {
+                unsigned long long off = lo + (unsigned long long)tid * 16ull;
+                for (; off + 4ull * stride <= hi; off += 4ull * stride) {
+                    const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
+                    const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+                    const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+                    const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+                    *reinterpret_cast<uint4*>(dst + off) = a;
+                    *reinterpret_cast<uint4*>(dst + off + stride) = b;
+                    *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
+                    *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+                }
+                for (; off + 16ull <= hi; off += stride) {
+                    *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
+                }
+                for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
+                     i += (unsigned long long)nthreads) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+        if (mode != 0) return;
+        x += xstep;
     }
-    for (; off + 16ull <= hi; off += stride) {
-        *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
-    }
-    // 尾字节（scale 段可能不是 16B 的整倍）
-    for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
-         i += (unsigned long long)nthreads) {
-        dst[i] = src[i];
-    }
+
 }
 
 // ── ③ 每波 entry → 槽号 ─────────────────────────────────────────────────
@@ -620,9 +684,42 @@ extern "C" __global__ void owl_moe_paged_combine_f16(
         for (int j = 0; j < k; ++j) {
             const int ent = row * k + j;
             const float w = weights[ent];
+            // CPU-miss entry（weight=0）不参与 GPU combine；它的 merged/pos
+            // 本来就没有被 dispatch 写过，跳过也避免 0 * uninit = NaN。
+            if (w == 0.0f) continue;
             acc += w * __half2float(merged[(size_t)ent * (size_t)h + (size_t)c]);
         }
         y[(size_t)row * (size_t)h + (size_t)c] = __float2half(acc);
+    }
+}
+
+// ── ⑦b CPU-miss 掩码版 slot-order combine ─────────────────────────────
+//
+// 单波 paged 档用的是 slot-order `owl_moe_combine_f16`：它先读
+// `disp[2n + row*k + j]` 再读权重。CPU entry 的 id 被置 -1 后 dispatch
+// 不会给它的 pos 赋值，旧 combine 会读未初始化 pos → NaN（实测 "!!!!"）。
+// 本核先看 route weight：0 直接跳过，不读 pos；只有 GPU hit entry 才走
+// 原 slot-order 累加。加法序与 `owl_moe_combine_f16` 相同。
+extern "C" __global__ void owl_moe_combine_masked_f16(
+    const __half* __restrict__ ye,        // [n, H] dispatch 序
+    const float* __restrict__ disp,       // [3n]
+    const float* __restrict__ route_w,    // [n] entry 原序；CPU entry = 0
+    __half* __restrict__ y,               // [T, H]
+    const int t, const int k, const int h) {
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    const int n = t * k;
+    const int tid = (int)threadIdx.x;
+    for (int c = (int)(blockIdx.y * blockDim.x) + tid; c < h; c += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const int ent = row * k + j;
+            if (route_w[ent] == 0.0f) continue;
+            const int pos = (int)disp[2 * n + ent];
+            const float w = disp[n + pos];
+            acc += w * __half2float(ye[(size_t)pos * h + c]);
+        }
+        y[(size_t)row * h + c] = __float2half(acc);
     }
 }
 
@@ -666,24 +763,138 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
     const unsigned long long buz,
     const unsigned long long bdz,
     const int e, const int k, const int wave, const int mode) {
-    const int x = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
     const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
-    int eidx;
-    int slot;
-    if (mode == 0) {
-        const unsigned c = plan_count[0];
-        if ((unsigned)x >= c) return;
-        eidx = (int)plan[2 * x];
-        slot = (int)plan[2 * x + 1];
-    } else {
-        eidx = x;
-        if (eidx >= e) return;
-        if ((int)waves[eidx] != wave) return;
-        // **驻留感知**（刀 B 第二步）：本步不需要搬页的 expert 直接跳过
-        if (page[eidx] == 0u) return;
-        slot = (int)step_slot[eidx];
+    const int xstep = (int)(gridDim.x / OWL_PAGED_COPY_SPLIT);
+    int x = (int)(blockIdx.x / OWL_PAGED_COPY_SPLIT);
+    const int tid = (int)threadIdx.x;
+    const int nthreads = (int)blockDim.x;
+    const unsigned long long stride = 16ull * (unsigned long long)nthreads;
+    while (true) {
+        int eidx;
+        int slot;
+        if (mode == 0) {
+            const unsigned c = plan_count[0];
+            if ((unsigned)x >= c) return;
+            eidx = (int)plan[2 * x];
+            slot = (int)plan[2 * x + 1];
+        } else {
+            eidx = x;
+            if (eidx >= e) return;
+            if ((int)waves[eidx] != wave || page[eidx] == 0u) {
+                x += xstep;
+                if (x >= e) return;
+                continue;
+            }
+            slot = (int)step_slot[eidx];
+        }
+        if (eidx < 0 || slot < 0 || slot >= k) {
+            if (mode != 0) return;
+            x += xstep;
+            continue;
+        }
+
+        const unsigned char* src;
+        unsigned char* dst;
+        unsigned long long bytes;
+        switch (blockIdx.y) {
+            case 0: src = hg;  dst = dg;  bytes = bg;  break;
+            case 1: src = hu;  dst = du;  bytes = bu;  break;
+            case 2: src = hd;  dst = dd;  bytes = bd;  break;
+            case 3: src = hgs; dst = dgs; bytes = bgs; break;
+            case 4: src = hus; dst = dus; bytes = bus; break;
+            case 5: src = hds; dst = dds; bytes = bds; break;
+            case 6: src = hgz; dst = dgz; bytes = bgz; break;
+            case 7: src = huz; dst = duz; bytes = buz; break;
+            default: src = hdz; dst = ddz; bytes = bdz; break;
+        }
+        if (bytes != 0) {
+            src += (unsigned long long)eidx * bytes;
+            dst += (unsigned long long)slot * bytes;
+            unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+            chunk = (chunk + 15ull) & ~15ull;
+            const unsigned long long lo = (unsigned long long)part * chunk;
+            const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
+            if (lo < hi) {
+                unsigned long long off = lo + (unsigned long long)tid * 16ull;
+                // P1: 8 in-flight 16B host reads per thread.  With SPLIT=16 the
+                // per-CTA chunk is 8*stride, so this loop covers it in one pass;
+                // the old 4-load loop left only half the chunk in flight.
+                for (; off + 8ull * stride <= hi; off += 8ull * stride) {
+                    const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(src + off));
+                    const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+                    const uint4 a2 = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+                    const uint4 a3 = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+                    const uint4 a4 = __ldg(reinterpret_cast<const uint4*>(src + off + 4ull * stride));
+                    const uint4 a5 = __ldg(reinterpret_cast<const uint4*>(src + off + 5ull * stride));
+                    const uint4 a6 = __ldg(reinterpret_cast<const uint4*>(src + off + 6ull * stride));
+                    const uint4 a7 = __ldg(reinterpret_cast<const uint4*>(src + off + 7ull * stride));
+                    *reinterpret_cast<uint4*>(dst + off) = a0;
+                    *reinterpret_cast<uint4*>(dst + off + stride) = a1;
+                    *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = a2;
+                    *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = a3;
+                    *reinterpret_cast<uint4*>(dst + off + 4ull * stride) = a4;
+                    *reinterpret_cast<uint4*>(dst + off + 5ull * stride) = a5;
+                    *reinterpret_cast<uint4*>(dst + off + 6ull * stride) = a6;
+                    *reinterpret_cast<uint4*>(dst + off + 7ull * stride) = a7;
+                }
+                for (; off + 16ull <= hi; off += stride) {
+                    *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
+                }
+                for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
+                     i += (unsigned long long)nthreads) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+        if (mode != 0) return;
+        x += xstep;
     }
-    if (eidx < 0 || slot < 0 || slot >= k) return;
+
+}
+
+// ── ⑨ AWQ 九段 **ring 复制**（2026-12-12 第二刀）────────────────────────
+//
+// 与 `owl_moe_paged_copy_awq` 同九段/同分段/同 16B 路径；差别只在**源**：
+// 源是 host 的 `experts[batch*R + slot]`，目标是 ring 的第 `slot` 行。
+// 不读 plan/waves/state —— 供 prefill 的 ring 批处理用（copy(batch+1)
+// 与 GEMM(batch) 在两条流上重叠）。
+extern "C" __global__ void owl_moe_paged_copy_awq_ring(
+    const unsigned* __restrict__ experts,   // [P] host expert ids
+    const __half* __restrict__ dep,         // 不解引用：执行边（流路由）
+    const unsigned char* __restrict__ hg,
+    const unsigned char* __restrict__ hu,
+    const unsigned char* __restrict__ hd,
+    const unsigned char* __restrict__ hgs,
+    const unsigned char* __restrict__ hus,
+    const unsigned char* __restrict__ hds,
+    const unsigned char* __restrict__ hgz,
+    const unsigned char* __restrict__ huz,
+    const unsigned char* __restrict__ hdz,
+    unsigned char* __restrict__ dg,
+    unsigned char* __restrict__ du,
+    unsigned char* __restrict__ dd,
+    unsigned char* __restrict__ dgs,
+    unsigned char* __restrict__ dus,
+    unsigned char* __restrict__ dds,
+    unsigned char* __restrict__ dgz,
+    unsigned char* __restrict__ duz,
+    unsigned char* __restrict__ ddz,
+    const unsigned long long bg,
+    const unsigned long long bu,
+    const unsigned long long bd,
+    const unsigned long long bgs,
+    const unsigned long long bus,
+    const unsigned long long bds,
+    const unsigned long long bgz,
+    const unsigned long long buz,
+    const unsigned long long bdz,
+    const int e, const int batch, const int count, const int r, const int ring_off) {
+    const int local = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
+    const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
+    if (local >= count) return;
+    const int ex = (int)experts[(size_t)batch * (size_t)count + (size_t)local];
+    const int slot = ring_off + local;
+    if (ex < 0 || ex >= e) return;
 
     const unsigned char* src;
     unsigned char* dst;
@@ -700,16 +911,18 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
         default: src = hdz; dst = ddz; bytes = bdz; break;
     }
     if (bytes == 0) return;
-    src += (unsigned long long)eidx * bytes;
+    src += (unsigned long long)ex * bytes;
     dst += (unsigned long long)slot * bytes;
 
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    const unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
+    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
+    chunk = (chunk + 15ull) & ~15ull;
     const unsigned long long lo = (unsigned long long)part * chunk;
     const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
     if (lo >= hi) return;
-
     const unsigned long long stride = 16ull * (unsigned long long)nthreads;
     unsigned long long off = lo + (unsigned long long)tid * 16ull;
     for (; off + 4ull * stride <= hi; off += 4ull * stride) {
@@ -722,11 +935,189 @@ extern "C" __global__ void owl_moe_paged_copy_awq(
         *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
         *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
     }
-    for (; off + 16ull <= hi; off += stride) {
+    for (; off + 16ull <= hi; off += stride)
         *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
-    }
     for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
-         i += (unsigned long long)nthreads) {
+         i += (unsigned long long)nthreads)
         dst[i] = src[i];
+}
+
+// ── ⑨b ring 的 **bounds 感知 silu·mul**（2026-12-12）────────────────────
+//
+// `expert_waves_map` 每批只写 bounds 覆盖的行，但普通 `owl_silu_and_mul_f16`
+// 会对整个 [entries, I] 再算一遍 —— R=8 时 8 批 = 8 倍冗余。本核只遍历
+// 本批 `slot_map[y]` 的 [start,end) 行；空槽早退。算术与
+// `owl_silu_and_mul_f16` 逐位相同（half2 + float 中间）。
+extern "C" __global__ void owl_moe_paged_silu_mul_map_f16(
+    const __half* __restrict__ g,
+    const __half* __restrict__ u,
+    const float* __restrict__ bounds,   // [2*slots] 每槽 [start,end)
+    const unsigned* __restrict__ slot_map, // [slots]
+    __half* __restrict__ out,
+    const int n, const int rows, const int slots) {
+    const int y = (int)blockIdx.y;
+    if (y >= slots) return;
+    if (slot_map[y] >= (unsigned)slots) return;
+    const int start = (int)bounds[2 * y];
+    const int end = (int)bounds[2 * y + 1];
+    if (start >= end || start >= n) return;
+    const int stop = (end < n) ? end : n;
+    const int stride = (int)blockDim.x * 2;
+    for (int m = start; m < stop; ++m) {
+        for (int c = (int)blockIdx.x * stride + (int)threadIdx.x * 2; c + 1 < rows; c += (int)gridDim.x * stride) {
+            const __half2 gv = *reinterpret_cast<const __half2*>(g + (size_t)m * rows + c);
+            const __half2 uv = *reinterpret_cast<const __half2*>(u + (size_t)m * rows + c);
+            const float2 gf = __half22float2(gv);
+            const float2 uf = __half22float2(uv);
+            float2 r;
+            r.x = (gf.x / (1.0f + expf(-gf.x))) * uf.x;
+            r.y = (gf.y / (1.0f + expf(-gf.y))) * uf.y;
+            *reinterpret_cast<__half2*>(out + (size_t)m * rows + c) = __floats2half2_rn(r.x, r.y);
+        }
     }
+}
+
+// ── ⑩ ring/prefill 的 bounds + slot_map 生成（2026-12-12 第二刀）────────
+//
+// mode 0（resident）：`experts` = res_expert[K]，逐槽校验 res_slot；
+//                     valid → bounds=off[expert]，slot_map=槽号。
+// mode 1（host batch）：`experts` = host_experts[P]；本批
+//                     [batch*count, +count) 映到 ring 的
+//                     [ring_off, ring_off+count) 半区；其余槽空。
+// 输出 `bounds[2*s]` 与 `slot_map[s]`；空槽两值都清零，map GEMM 早退。
+extern "C" __global__ void owl_moe_paged_map_from_list(
+    const unsigned* __restrict__ experts,
+    const unsigned* __restrict__ res_slot,
+    const float* __restrict__ off,
+    float* __restrict__ bounds,
+    unsigned* __restrict__ slots,
+    const int n, const int s, const int batch, const int count,
+    const int ring_off, const int mode) {
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= s) return;
+    int ex = -1;
+    int slot = -1;
+    if (mode == 0) {
+        if (i < n) {
+            ex = (int)experts[i];
+            if (ex >= 0 && res_slot[ex] == (unsigned)i) slot = i;
+        }
+    } else {
+        const int local = i - ring_off;
+        if (local >= 0 && local < count) {
+            const int j = batch * count + local;
+            if (j < n) {
+                ex = (int)experts[j];
+                slot = i;
+            }
+        }
+    }
+    if (slot >= 0 && ex >= 0) {
+        bounds[2 * i] = off[ex];
+        bounds[2 * i + 1] = off[ex + 1];
+        slots[i] = (unsigned)slot;
+    } else {
+        bounds[2 * i] = 0.0f;
+        bounds[2 * i + 1] = 0.0f;
+        slots[i] = 0u;
+    }
+}
+
+// ── ⑩ graph 内等待宿主 flag（CPU 协同的地基）────────────────────────────
+//
+// CPU pool 写完 mapped 结果后把 flag 递增；图谱里的这个 kernel 自旋等待。
+// 它不碰 host API，因此可被 CUDA Graph 捕获；单线程读 volatile host UVA。
+extern "C" __global__ void owl_moe_wait_flag_u32(
+    const unsigned* __restrict__ flag,
+    const int target,
+    const int max_spins,
+    unsigned* __restrict__ done) {
+    if (threadIdx.x != 0) return;
+    volatile const unsigned* p = flag;
+    int spins = 0;
+    while ((int)(*p) < target) {
+        __nanosleep(64);
+        if (max_spins > 0 && ++spins >= max_spins) break;
+    }
+    done[0] = ((int)(*p) >= target) ? 1u : 0u;
+}
+
+// ── ⑪ CPU-miss 协同 publish（graph 内，一条 CTA）────────────────────────
+//
+// 输入本轮 route 平面 + x；输出：
+//   masked 设备路（CPU entry 的 weight/id 置 0 ⇒ GPU 只跑 resident hit）
+//   host 数组（expert / row / weight / x）给持久 CPU pool；
+//   最后把 host 序号 req +1。CPU 写 done >= req 后，图内 wait 解开。
+//
+// `weight` 对 CPU entry 保留真实权重（combine 核用），GPU entry 写 0；
+// `parts` 只由 CPU 写，因此 GPU entry 的旧值不会被消费。
+extern "C" __global__ void owl_moe_cpu_publish_f32(
+    const float* __restrict__ ids,
+    const float* __restrict__ weights,
+    const __half* __restrict__ x,
+    float* __restrict__ masked,
+    unsigned* __restrict__ h_expert,
+    unsigned* __restrict__ h_row,
+    float* __restrict__ h_weight,
+    float* __restrict__ h_x,
+    unsigned* __restrict__ h_n,
+    unsigned* __restrict__ h_req,
+    const int n,
+    const int k,
+    const int t,
+    const int h,
+    const int gpu_experts,
+    const int experts) {
+    const int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    for (int i = tid; i < n; i += (int)blockDim.x * (int)gridDim.x) {
+        const int ex = (int)ids[i];
+        const bool valid = ex >= 0 && ex < experts;
+        const bool cpu = valid && ex >= gpu_experts;
+        const int row = (k > 0) ? (i / k) : 0;
+        h_expert[i] = (unsigned)(valid ? ex : 0);
+        h_row[i] = (unsigned)row;
+        h_weight[i] = cpu ? weights[i] : 0.0f;
+        masked[i] = cpu ? 0.0f : weights[i];
+        // -1 = CPU entry：plan 忽略、slot_ids 映到 K、dispatch 不铺平。
+        // 单波 combine 走 `owl_moe_combine_masked_f16`（先看 route_w==0
+        // 跳过，不读未初始化 pos），所以这里可以安全用 -1。
+        masked[n + i] = cpu ? -1.0f : ids[i];
+    }
+    for (int i = tid; i < t * h; i += (int)blockDim.x * (int)gridDim.x) {
+        h_x[i] = __half2float(x[i]);
+    }
+    // 每个写者先做系统级 fence，再让 thread 0 递增 req：CPU 看到 req 时
+    // host 数组已完整。单 dispatcher/单 writer ⇒ 不需要 system atomic。
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        h_n[0] = (unsigned)n;
+        __threadfence_system();
+        volatile unsigned* r = h_req;
+        *r = *r + 1u;
+    }
+}
+
+// ── ⑫ 图内等待动态 target（req/done 都来自 host-mapped 账）──────────────
+//
+// `dep` 只建立“hit GEMM 之后再等”的数据边（不读）。target 每次回放从
+// host 的 req 读 ⇒ 同一张 captured graph 可重复使用，不需要改标量参数。
+extern "C" __global__ void owl_moe_cpu_wait_u32(
+    const __half* __restrict__ dep,
+    const unsigned* __restrict__ done,
+    const unsigned* __restrict__ req,
+    const int max_spins,
+    unsigned* __restrict__ ok) {
+    (void)dep;
+    if (threadIdx.x != 0) return;
+    volatile const unsigned* d = done;
+    volatile const unsigned* r = req;
+    const unsigned target = *r;
+    int spins = 0;
+    while (*d < target) {
+        __nanosleep(64);
+        if (max_spins > 0 && ++spins >= max_spins) break;
+    }
+    __threadfence_system();
+    ok[0] = (*d >= target) ? 1u : 0u;
 }

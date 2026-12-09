@@ -1451,6 +1451,8 @@ mod gguf_gpu {
             }),
             slot: crate::layers::moe::paged::PagedSlot::Gguf(bank),
             state,
+            ring: None,
+            cpu_bridge: None,
             cpu_share: None,
         };
         // CPU 参考：4 个专家的三投影 f32（同一份 GGUF 字节，走源的元素通道）

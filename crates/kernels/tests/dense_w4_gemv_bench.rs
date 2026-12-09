@@ -141,39 +141,47 @@ fn dense_w4_gemv_parity() {
         let (yp, _) = d_y.device_ptr(&stream);
         let (rows_i, cols_i, m_i) = (rows as i32, cols as i32, m as i32);
         if m == 1 {
-            unsafe { stream
-                .launch_builder(&f_m1)
-                .arg(&wp)
-                .arg(&sp)
-                .arg(&zp)
-                .arg(&xp)
-                .arg(&rows_i)
-                .arg(&cols_i)
-                .arg(&yp)
-                .launch(LaunchConfig {
-                    grid_dim: ((rows.div_ceil(8)) as u32, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: (cols * 2) as u32,
-                })
-                .expect("gemv m1"); }
+            unsafe {
+                stream
+                    .launch_builder(&f_m1)
+                    .arg(&wp)
+                    .arg(&sp)
+                    .arg(&zp)
+                    .arg(&xp)
+                    .arg(&rows_i)
+                    .arg(&cols_i)
+                    .arg(&yp)
+                    .launch(LaunchConfig {
+                        grid_dim: ((rows.div_ceil(8)) as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: (cols * 2) as u32,
+                    })
+                    .expect("gemv m1");
+            }
         } else {
-            let (f, tok) = if m <= 7 { (&f_mt7, 7usize) } else { (&f_mt8, 8usize) };
-            unsafe { stream
-                .launch_builder(f)
-                .arg(&wp)
-                .arg(&sp)
-                .arg(&zp)
-                .arg(&xp)
-                .arg(&rows_i)
-                .arg(&cols_i)
-                .arg(&m_i)
-                .arg(&yp)
-                .launch(LaunchConfig {
-                    grid_dim: ((rows / 32) as u32, m.div_ceil(tok) as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: (tok * (512 + 32) * 4) as u32,
-                })
-                .expect("gemv mt"); }
+            let (f, tok) = if m <= 7 {
+                (&f_mt7, 7usize)
+            } else {
+                (&f_mt8, 8usize)
+            };
+            unsafe {
+                stream
+                    .launch_builder(f)
+                    .arg(&wp)
+                    .arg(&sp)
+                    .arg(&zp)
+                    .arg(&xp)
+                    .arg(&rows_i)
+                    .arg(&cols_i)
+                    .arg(&m_i)
+                    .arg(&yp)
+                    .launch(LaunchConfig {
+                        grid_dim: ((rows / 32) as u32, m.div_ceil(tok) as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: (tok * (512 + 32) * 4) as u32,
+                    })
+                    .expect("gemv mt");
+            }
         }
         stream.synchronize().unwrap();
         // 诊断：m=1 也走一次 MT8（定位"MT body 本身"vs"token 维"）
@@ -181,8 +189,14 @@ fn dense_w4_gemv_parity() {
             unsafe {
                 stream
                     .launch_builder(&f_mt8)
-                    .arg(&wp).arg(&sp).arg(&zp).arg(&xp)
-                    .arg(&rows_i).arg(&cols_i).arg(&m_i).arg(&yp)
+                    .arg(&wp)
+                    .arg(&sp)
+                    .arg(&zp)
+                    .arg(&xp)
+                    .arg(&rows_i)
+                    .arg(&cols_i)
+                    .arg(&m_i)
+                    .arg(&yp)
                     .launch(LaunchConfig {
                         grid_dim: ((rows / 32) as u32, 1, 1),
                         block_dim: (256, 1, 1),
@@ -193,13 +207,23 @@ fn dense_w4_gemv_parity() {
             stream.synchronize().unwrap();
             let mut g1 = vec![0u16; rows];
             stream.memcpy_dtoh(&d_y, &mut g1).unwrap();
-            let g1: Vec<f32> = g1.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
-            let d1 = want.iter().zip(&g1).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let g1: Vec<f32> = g1
+                .iter()
+                .map(|b| half::f16::from_bits(*b).to_f32())
+                .collect();
+            let d1 = want
+                .iter()
+                .zip(&g1)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
             eprintln!("[w4g-parity] 诊断 MT8(tok=1): max|Δ|={d1:.3e}");
         }
         let mut got = vec![0u16; m * rows];
         stream.memcpy_dtoh(&d_y, &mut got).unwrap();
-        let got: Vec<f32> = got.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
+        let got: Vec<f32> = got
+            .iter()
+            .map(|b| half::f16::from_bits(*b).to_f32())
+            .collect();
         let maxd = want
             .iter()
             .zip(&got)
@@ -282,39 +306,47 @@ fn dense_w4_gemv_vs_marlin() {
             let (rows_i, cols_i, m_i) = (rows as i32, cols as i32, m as i32);
             let launch = || {
                 if m == 1 {
-                    unsafe { stream
-                        .launch_builder(&f_m1)
-                        .arg(&wp)
-                        .arg(&sp)
-                        .arg(&zp)
-                        .arg(&xp)
-                        .arg(&rows_i)
-                        .arg(&cols_i)
-                        .arg(&yp)
-                        .launch(LaunchConfig {
-                            grid_dim: ((rows.div_ceil(8)) as u32, 1, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: (cols * 2) as u32,
-                        })
-                        .expect("gemv m1"); }
+                    unsafe {
+                        stream
+                            .launch_builder(&f_m1)
+                            .arg(&wp)
+                            .arg(&sp)
+                            .arg(&zp)
+                            .arg(&xp)
+                            .arg(&rows_i)
+                            .arg(&cols_i)
+                            .arg(&yp)
+                            .launch(LaunchConfig {
+                                grid_dim: ((rows.div_ceil(8)) as u32, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: (cols * 2) as u32,
+                            })
+                            .expect("gemv m1");
+                    }
                 } else {
-                    let (f, tok) = if m <= 7 { (&f_mt7, 7usize) } else { (&f_mt8, 8usize) };
-                    unsafe { stream
-                        .launch_builder(f)
-                        .arg(&wp)
-                        .arg(&sp)
-                        .arg(&zp)
-                        .arg(&xp)
-                        .arg(&rows_i)
-                        .arg(&cols_i)
-                        .arg(&m_i)
-                        .arg(&yp)
-                        .launch(LaunchConfig {
-                            grid_dim: ((rows / 32) as u32, m.div_ceil(tok) as u32, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: (tok * (512 + 32) * 4) as u32,
-                        })
-                        .expect("gemv mt"); }
+                    let (f, tok) = if m <= 7 {
+                        (&f_mt7, 7usize)
+                    } else {
+                        (&f_mt8, 8usize)
+                    };
+                    unsafe {
+                        stream
+                            .launch_builder(f)
+                            .arg(&wp)
+                            .arg(&sp)
+                            .arg(&zp)
+                            .arg(&xp)
+                            .arg(&rows_i)
+                            .arg(&cols_i)
+                            .arg(&m_i)
+                            .arg(&yp)
+                            .launch(LaunchConfig {
+                                grid_dim: ((rows / 32) as u32, m.div_ceil(tok) as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: (tok * (512 + 32) * 4) as u32,
+                            })
+                            .expect("gemv mt");
+                    }
                 }
             };
             for _ in 0..5 {
@@ -341,8 +373,13 @@ fn dense_w4_gemv_vs_marlin() {
                 let fire_g = || unsafe {
                     stream
                         .launch_builder(&f_g)
-                        .arg(&wp).arg(&sp).arg(&zp).arg(&xp)
-                        .arg(&rows_i).arg(&cols_i).arg(&yp)
+                        .arg(&wp)
+                        .arg(&sp)
+                        .arg(&zp)
+                        .arg(&xp)
+                        .arg(&rows_i)
+                        .arg(&cols_i)
+                        .arg(&yp)
                         .launch(LaunchConfig {
                             grid_dim: (rows.div_ceil(8) as u32, 1, 1),
                             block_dim: (256, 1, 1),
@@ -350,12 +387,16 @@ fn dense_w4_gemv_vs_marlin() {
                         })
                         .expect("g-ver");
                 };
-                for _ in 0..5 { fire_g(); }
+                for _ in 0..5 {
+                    fire_g();
+                }
                 stream.synchronize().unwrap();
                 let mut bg = f64::MAX;
                 for _ in 0..5 {
                     let t0 = std::time::Instant::now();
-                    for _ in 0..100 { fire_g(); }
+                    for _ in 0..100 {
+                        fire_g();
+                    }
                     stream.synchronize().unwrap();
                     bg = bg.min(t0.elapsed().as_secs_f64());
                 }
@@ -370,8 +411,14 @@ fn dense_w4_gemv_vs_marlin() {
                     let fire = |wpr: i32| unsafe {
                         stream
                             .launch_builder(&f_w)
-                            .arg(&wp).arg(&sp).arg(&zp).arg(&xp)
-                            .arg(&rows_i2).arg(&cols_i2).arg(&wpr).arg(&yp)
+                            .arg(&wp)
+                            .arg(&sp)
+                            .arg(&zp)
+                            .arg(&xp)
+                            .arg(&rows_i2)
+                            .arg(&cols_i2)
+                            .arg(&wpr)
+                            .arg(&yp)
                             .launch(LaunchConfig {
                                 grid_dim: (rows.div_ceil(rpb) as u32, 1, 1),
                                 block_dim: (256, 1, 1),
@@ -380,12 +427,16 @@ fn dense_w4_gemv_vs_marlin() {
                             .expect("wpr");
                     };
                     let _ = wpr_i;
-                    for _ in 0..5 { fire(wpr); }
+                    for _ in 0..5 {
+                        fire(wpr);
+                    }
                     stream.synchronize().unwrap();
                     let mut b3 = f64::MAX;
                     for _ in 0..5 {
                         let t0 = std::time::Instant::now();
-                        for _ in 0..100 { fire(wpr); }
+                        for _ in 0..100 {
+                            fire(wpr);
+                        }
                         stream.synchronize().unwrap();
                         b3 = b3.min(t0.elapsed().as_secs_f64());
                     }
@@ -398,8 +449,14 @@ fn dense_w4_gemv_vs_marlin() {
                 let fire = || unsafe {
                     stream
                         .launch_builder(&f_gemm)
-                        .arg(&xp).arg(&wp).arg(&sp).arg(&zp)
-                        .arg(&m_i).arg(&rows_i).arg(&cols_i).arg(&(groups as i32))
+                        .arg(&xp)
+                        .arg(&wp)
+                        .arg(&sp)
+                        .arg(&zp)
+                        .arg(&m_i)
+                        .arg(&rows_i)
+                        .arg(&cols_i)
+                        .arg(&(groups as i32))
                         .arg(&yp)
                         .launch(LaunchConfig {
                             grid_dim: ((rows / 32) as u32, 1, 1),
@@ -408,12 +465,16 @@ fn dense_w4_gemv_vs_marlin() {
                         })
                         .expect("g32 gemm");
                 };
-                for _ in 0..5 { fire(); }
+                for _ in 0..5 {
+                    fire();
+                }
                 stream.synchronize().unwrap();
                 let mut b2 = f64::MAX;
                 for _ in 0..5 {
                     let t0 = std::time::Instant::now();
-                    for _ in 0..100 { fire(); }
+                    for _ in 0..100 {
+                        fire();
+                    }
                     stream.synchronize().unwrap();
                     b2 = b2.min(t0.elapsed().as_secs_f64());
                 }
@@ -429,7 +490,9 @@ fn dense_w4_gemv_vs_marlin() {
 
 /// marlin auto 同形状（同 harness 计时；口径 = g32+zp）
 fn marlin_us(rows: usize, cols: usize, m: usize) -> f64 {
-    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else { return f64::NAN };
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        return f64::NAN;
+    };
     use cudarc::driver::DevicePtr as _;
     let ctx = CudaContext::new(ord).expect("ctx");
     ctx.bind_to_thread().expect("bind");

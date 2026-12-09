@@ -1105,11 +1105,16 @@ fn disk_backed_chain_drop_does_not_count_as_host_missing() {
     // 对照：没有盘副本的 unbound 条目被删 ⇒ 必须计数（真账漂）。
     let other: Vec<u32> = (500..532).collect();
     let mut t2 = Vec::new();
-    r.ensure_for_len_unreserved(&mut t2, other.len()).expect("块表");
+    r.ensure_for_len_unreserved(&mut t2, other.len())
+        .expect("块表");
     r.register_chain(&other, &t2).expect("登记");
     r.release_table(&mut t2).expect("归还");
     let tail2 = r.leg.tail_hash(&other, 1).expect("尾身份");
-    r.leg.put_host(tail2, crate::host::HostBlock::from_bytes(vec![5u8; BLOCK_BYTES]))
+    r.leg
+        .put_host(
+            tail2,
+            crate::host::HostBlock::from_bytes(vec![5u8; BLOCK_BYTES]),
+        )
         .expect("落宿主");
     r.leg.host_take(tail2).expect("模拟内容丢失");
     let before2 = r.leg.host_drop_missing();
@@ -1219,17 +1224,28 @@ fn disk_backed_rebind_still_drops_stale_host_copy() {
     let plan = r.kv_disk_plan_spill(tail).expect("盘写计划");
     r.kv_disk_commit_spill(&plan).expect("盘记账");
     r.leg
-        .put_host(tail, crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]))
+        .put_host(
+            tail,
+            crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
+        )
         .expect("陈旧宿主副本");
 
     let mut t2 = Vec::new();
-    r.ensure_for_len_unreserved(&mut t2, tokens.len()).expect("块表");
+    r.ensure_for_len_unreserved(&mut t2, tokens.len())
+        .expect("块表");
     let before = r.leg.host_drop_missing();
     r.register_chain(&tokens, &t2).expect("同身份重绑");
     r.release_table(&mut t2).expect("归还");
 
-    assert!(!r.leg.host_contains(tail), "陈旧宿主副本必须丢，否则下次重复落地");
-    assert_eq!(r.leg.host_duplicate_landings(), 0, "重绑不得留下重复落地指纹");
+    assert!(
+        !r.leg.host_contains(tail),
+        "陈旧宿主副本必须丢，否则下次重复落地"
+    );
+    assert_eq!(
+        r.leg.host_duplicate_landings(),
+        0,
+        "重绑不得留下重复落地指纹"
+    );
     assert_eq!(
         r.leg.host_drop_missing(),
         before,
@@ -1266,27 +1282,32 @@ fn host_spill_never_evicts_the_request_own_prefix_to_disk() {
             }],
         })
         .expect("布局");
-    r.attach_disk("/tmp/owl-disk-test-protect-spill").expect("接盘");
+    r.attach_disk("/tmp/owl-disk-test-protect-spill")
+        .expect("接盘");
 
     // 请求者的链（4 块）整条在宿主；另一条冷链（2 块）也在宿主 ⇒ 宿主 2 块装不下。
     let mine: Vec<u32> = (0..128).collect();
     let other: Vec<u32> = (9000..9064).collect();
     let mut t = Vec::new();
     r.ensure_for_len_unreserved(&mut t, mine.len()).expect("表");
-    r.register_chain_owned_tagged(&mine, &t, 1, &[]).expect("登记");
+    r.register_chain_owned_tagged(&mine, &t, 1, &[])
+        .expect("登记");
     r.release_table(&mut t).expect("归还");
     let tail_mine = r.leg.tail_hash(&mine, 4).expect("我的尾");
     let mut t2 = Vec::new();
-    r.ensure_for_len_unreserved(&mut t2, other.len()).expect("表");
-    r.register_chain_owned_tagged(&other, &t2, 2, &[]).expect("登记");
+    r.ensure_for_len_unreserved(&mut t2, other.len())
+        .expect("表");
+    r.register_chain_owned_tagged(&other, &t2, 2, &[])
+        .expect("登记");
     r.release_table(&mut t2).expect("归还");
     let tail_other = r.leg.tail_hash(&other, 2).expect("冷尾");
 
     for (tail, n) in [(tail_mine, 4usize), (tail_other, 2usize)] {
         for h in r.leg.chain_blocks(tail).into_iter().take(n) {
-            let _ = r
-                .leg
-                .put_host(h, crate::host::HostBlock::from_bytes(vec![1u8; BLOCK_BYTES]));
+            let _ = r.leg.put_host(
+                h,
+                crate::host::HostBlock::from_bytes(vec![1u8; BLOCK_BYTES]),
+            );
         }
     }
 
@@ -1362,14 +1383,22 @@ fn plan_need_counts_spare_host_buffers_as_available() {
     let tail = r.leg.tail_hash(&a, 4).expect("尾");
     for h in r.leg.chain_blocks(tail) {
         r.leg
-            .put_host(h, crate::host::HostBlock::from_bytes(vec![3u8; BLOCK_BYTES]))
+            .put_host(
+                h,
+                crate::host::HostBlock::from_bytes(vec![3u8; BLOCK_BYTES]),
+            )
             .expect("入宿主");
     }
     for h in r.leg.chain_blocks(tail) {
-        r.leg.evict_host_copy(h).expect("逐宿主副本（缓冲进空转表）");
+        r.leg
+            .evict_host_copy(h)
+            .expect("逐宿主副本（缓冲进空转表）");
     }
     assert_eq!(r.leg.host_used_bytes(), 0);
-    assert!(r.leg.host_free_bytes() >= 4 * BLOCK_BYTES, "空转表应有 4 块");
+    assert!(
+        r.leg.host_free_bytes() >= 4 * BLOCK_BYTES,
+        "空转表应有 4 块"
+    );
 
     // 计划面可用量 = 预算余量 + 空转缓冲；旧口径只看前者 ⇒ 这里会读到 0。
     let spare = r.host_spare_bytes().expect("可用量");

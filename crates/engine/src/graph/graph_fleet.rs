@@ -1929,11 +1929,12 @@ impl<D: DeviceClient> GraphFleet<D> {
                     v.push(InputSlot::u32("qsa_vis", rows).rank1());
                     v.push(InputSlot::u32("qsa_wseq", rows).rank1());
                     v.push(InputSlot::u32("qsa_wgroup", rows).rank1());
-                    v.push(
-                        InputSlot::u32("qsa_wslot", rows)
-                            .rank1()
-                            .init(vec![f32::from_bits(u32::MAX); rows]),
-                    );
+                    v.push(InputSlot::u32("qsa_wslot", rows).rank1().init(vec![
+                        f32::from_bits(
+                            u32::MAX
+                        );
+                        rows
+                    ]));
                     v.push(InputSlot::f32("qsa_wpos", rows).rank1());
                     v.push(InputSlot::u32("qsa_base", 1).rank1());
                     v.push(
@@ -1941,14 +1942,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                             .rank1()
                             .init(vec![0.0, f32::from_bits(rows as u32)]),
                     );
-                    v.push(
-                        InputSlot::u32("qsa_bt_u32", qsa_nb)
-                            .shape(vec![1, qsa_nb]),
-                    );
-                    v.push(
-                        InputSlot::f32("qsa_bt_f32", qsa_nb)
-                            .shape(vec![1, qsa_nb]),
-                    );
+                    v.push(InputSlot::u32("qsa_bt_u32", qsa_nb).shape(vec![1, qsa_nb]));
+                    v.push(InputSlot::f32("qsa_bt_f32", qsa_nb).shape(vec![1, qsa_nb]));
                 }
                 if ple_on {
                     v.push(InputSlot::f16("ple_emb", rows * ple_e).shape(vec![rows, ple_e]));
@@ -2530,9 +2525,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                             slots: slots.clone(),
                         })
                         .collect();
-                    let roots = model_f.fold_tree(
-                        &rec_views, &gdns_in, &gdns_out, &slots, &cu, 0, m, scalar,
-                    )?;
+                    let roots = model_f
+                        .fold_tree(&rec_views, &gdns_in, &gdns_out, &slots, &cu, 0, m, scalar)?;
                     for (i, r) in roots.iter().enumerate() {
                         sc.output(format!("f{i}"), r)?;
                     }

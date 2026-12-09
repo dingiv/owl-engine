@@ -1089,10 +1089,32 @@ pub struct StoreMoeCfg {
     /// 配 `residency < 1` 装载（热度放置）。
     #[serde(default)]
     pub heat_dump: String,
+    /// **第二刀：prefill ring 槽数**（每层 R 个 host expert 的复制中转；
+    /// 0 = 关，生产默认 0）。R=2..4 时额外 ~139..278 MiB @40 层。
+    #[serde(default)]
+    pub ring_slots: usize,
+    /// **turn 边界 decayed-LFU 重平衡**（P1；默认关）。
+    /// 开 = 每 turn 末读 host-mapped 路由热度和 `res_expert`，把热度显著
+    /// 更高但未驻留的 expert 换进冷 resident 槽。
+    #[serde(default)]
+    pub adaptive: bool,
+    /// 每层每 turn 最多换入几个 expert（1..=64）。
+    #[serde(default = "default_adapt_swaps")]
+    pub adapt_swaps: usize,
+    /// 热度衰减系数（(0,1]；每 turn 一次）。
+    #[serde(default = "default_adapt_decay")]
+    pub adapt_decay: f32,
+    /// 换入阈值：hot > cold × (1 + min_gain) 才换。
+    #[serde(default = "default_adapt_min_gain")]
+    pub adapt_min_gain: f32,
     /// **CPU+GPU 协同**（P2；默认关）：SGLang KT 式 submit→GPU→sync。
     /// 第一版硬要求 `[cuda] graph = false`。
     #[serde(default)]
     pub cpu_share: bool,
+    /// **graph 内 CPU-miss 协同**（2026-12-13；默认关）：host-mapped
+    /// req/done + 持久 CpuPool；必须保持 `[cuda] graph = true`。
+    #[serde(default)]
+    pub cpu_bridge: bool,
     /// 前 N 个 expert 留 GPU；N < E，且必须等于 `device_slots`。
     #[serde(default)]
     pub cpu_gpu_experts: usize,
@@ -1115,6 +1137,18 @@ pub enum MoeEvict {
     Lru,
     /// 频率优先：受害者 = `(hits 最小, lastuse 最小)`；hits 每 1024 步减半。
     Lfu,
+}
+
+fn default_adapt_swaps() -> usize {
+    4
+}
+
+fn default_adapt_decay() -> f32 {
+    0.7
+}
+
+fn default_adapt_min_gain() -> f32 {
+    1.5
 }
 
 /// `[store.moe] cpu_math`：CPU 腿的数值路径。
@@ -1140,6 +1174,12 @@ impl Default for StoreMoeCfg {
             profile: String::new(),
             heat_dump: String::new(),
             cpu_share: false,
+            cpu_bridge: false,
+            ring_slots: 0,
+            adaptive: false,
+            adapt_swaps: default_adapt_swaps(),
+            adapt_decay: default_adapt_decay(),
+            adapt_min_gain: default_adapt_min_gain(),
             cpu_gpu_experts: 0,
             cpu_max_deferred: 0,
             cpu_threads: 0,
@@ -3690,6 +3730,33 @@ impl OwlConfig {
                     .to_string(),
             );
         }
+        if self.store.moe.adaptive {
+            if self.store.moe.cpu_share || self.store.moe.cpu_bridge {
+                return Err(
+                    "[store.moe] adaptive 与 cpu_share 不能同时开（CPU 腿要求 GPU 子 bank 固定为前 N 个 expert）"
+                        .to_string(),
+                );
+            }
+            if !(1..=64).contains(&self.store.moe.adapt_swaps) {
+                return Err(format!(
+                    "[store.moe] adapt_swaps = {} 必须在 [1,64]",
+                    self.store.moe.adapt_swaps
+                ));
+            }
+            if !(self.store.moe.adapt_decay > 0.0 && self.store.moe.adapt_decay <= 1.0) {
+                return Err(format!(
+                    "[store.moe] adapt_decay = {} 必须在 (0,1]",
+                    self.store.moe.adapt_decay
+                ));
+            }
+            if !(self.store.moe.adapt_min_gain >= 0.0 && self.store.moe.adapt_min_gain.is_finite())
+            {
+                return Err(format!(
+                    "[store.moe] adapt_min_gain = {} 必须 >= 0 且有限",
+                    self.store.moe.adapt_min_gain
+                ));
+            }
+        }
         if self.store.moe.host != "pinned" {
             return Err(format!(
                 "[store.moe] host = {:?} 未接线（只接 \"pinned\"；mmap/off 是路线图）",
@@ -3703,6 +3770,9 @@ impl OwlConfig {
         }
         // CPU+GPU 协同（P2）：第一版只接 eager；GPU 子 bank 必须显式给槽数，
         // 且 GPU expert 数必须等于槽数（否则 CPU 分界和 paged copy 各说各话）。
+        if self.store.moe.cpu_share && self.store.moe.cpu_bridge {
+            return Err("[store.moe] cpu_share 与 cpu_bridge 只能开一个".to_string());
+        }
         if self.store.moe.cpu_share {
             if self.cuda.graph {
                 return Err(
@@ -3725,12 +3795,43 @@ impl OwlConfig {
                         .to_string(),
                 );
             }
+        } else if self.store.moe.cpu_bridge {
+            if !self.cuda.graph {
+                return Err(
+                    "[store.moe] cpu_bridge = true 要求 [cuda] graph = true（桥本身不破图）"
+                        .to_string(),
+                );
+            }
+            if self.store.moe.cpu_gpu_experts == 0 {
+                return Err("[store.moe] cpu_bridge 必须给 cpu_gpu_experts > 0".to_string());
+            }
+            if self.store.moe.cpu_max_deferred != 0 {
+                return Err(
+                    "[store.moe] cpu_bridge 不吃 cpu_max_deferred（必须为 0；CPU 区全由桥接）"
+                        .to_string(),
+                );
+            }
+            if self.store.moe.cpu_threads > 256 {
+                return Err(format!(
+                    "[store.moe] cpu_threads = {} 超过 256",
+                    self.store.moe.cpu_threads
+                ));
+            }
+            if !self.store.moe.profile.is_empty() {
+                return Err(
+                    "[store.moe] cpu_bridge 第一版不支持 profile（GPU 子 bank 按 id 前 N 放置）"
+                        .to_string(),
+                );
+            }
         } else if self.store.moe.cpu_gpu_experts != 0
             || self.store.moe.cpu_max_deferred != 0
             || self.store.moe.cpu_threads != 0
             || self.store.moe.cpu_math != MoeCpuMath::F32
         {
-            return Err("[store.moe] cpu_* 只在 cpu_share = true 时有效（不静默忽略）".to_string());
+            return Err(
+                "[store.moe] cpu_* 只在 cpu_share / cpu_bridge = true 时有效（不静默忽略）"
+                    .to_string(),
+            );
         }
         if !self.store.ple.disk_dir.is_empty() {
             return Err("[store.ple] disk_dir 非空 = 磁盘层，未接线".to_string());

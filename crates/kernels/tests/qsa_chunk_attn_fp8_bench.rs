@@ -34,7 +34,7 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
         cudarc::nvrtc::CompileOptions {
             arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
-                        ..Default::default()
+            ..Default::default()
         },
     )
     .expect("nvrtc");
@@ -146,10 +146,22 @@ fn qsa_chunk_attn_fp8_bench() {
         let run_new = || unsafe {
             stream
                 .launch_builder(&f_chunk)
-                .arg(&qp).arg(&kp).arg(&vp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&nci).arg(&partp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&nci)
+                .arg(&partp)
                 .launch(LaunchConfig {
                     grid_dim: (n_chunks as u32, HKV as u32, T as u32),
                     block_dim: (D as u32, 1, 1),
@@ -158,8 +170,14 @@ fn qsa_chunk_attn_fp8_bench() {
                 .expect("launch chunk");
             stream
                 .launch_builder(&f_merge)
-                .arg(&partp).arg(&gp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&nci).arg(&op)
+                .arg(&partp)
+                .arg(&gp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&nci)
+                .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, HQ as u32, 1),
                     block_dim: (D as u32, 1, 1),
@@ -170,10 +188,22 @@ fn qsa_chunk_attn_fp8_bench() {
         let run_chunk = || unsafe {
             stream
                 .launch_builder(&f_chunk)
-                .arg(&qp).arg(&kp).arg(&vp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&nci).arg(&partp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&nci)
+                .arg(&partp)
                 .launch(LaunchConfig {
                     grid_dim: (n_chunks as u32, HKV as u32, T as u32),
                     block_dim: (D as u32, 1, 1),
@@ -184,8 +214,14 @@ fn qsa_chunk_attn_fp8_bench() {
         let run_merge = || unsafe {
             stream
                 .launch_builder(&f_merge)
-                .arg(&partp).arg(&gp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&nci).arg(&op)
+                .arg(&partp)
+                .arg(&gp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&nci)
+                .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, HQ as u32, 1),
                     block_dim: (D as u32, 1, 1),
@@ -196,10 +232,23 @@ fn qsa_chunk_attn_fp8_bench() {
         let run_ref = || unsafe {
             stream
                 .launch_builder(&f_ref)
-                .arg(&qp).arg(&kp).arg(&vp).arg(&gp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp).arg(&selp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&orp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&gp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&selp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&orp)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, (HQ as u32).div_ceil(8), 1),
                     block_dim: (256, 1, 1),
@@ -233,10 +282,14 @@ fn qsa_chunk_attn_fp8_bench() {
 
         // 批量发射、一次 sync：去掉每次 launch+sync 的主机往返，测 GPU 稳态。
         let batch = |run: &dyn Fn()| {
-            for _ in 0..10 { run(); }
+            for _ in 0..10 {
+                run();
+            }
             stream.synchronize().unwrap();
             let t0 = Instant::now();
-            for _ in 0..100 { run(); }
+            for _ in 0..100 {
+                run();
+            }
             stream.synchronize().unwrap();
             t0.elapsed().as_secs_f64() * 1e6 / 100.0
         };

@@ -226,7 +226,9 @@ impl<D: DeviceClient> Engine<D> {
                         grew,
                     } => {
                         if owl_shared::env_reader::flag("OWL_QWEN4_NANPROBE") {
-                            eprintln!("[nanprobe] dispatch Decode token={token} pos={pos} slot={kv_slot}");
+                            eprintln!(
+                                "[nanprobe] dispatch Decode token={token} pos={pos} slot={kv_slot}"
+                            );
                         }
                         let saved = self.device.dev.phase();
                         self.device.set_phase(owl_models::env::EvalPhase::Decode);

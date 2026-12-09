@@ -462,7 +462,8 @@ impl AwqSource {
             QuantForm::Ct { se, ze, .. } => {
                 let sb = &self.maps[se.map_ix][se.start..se.start + se.nbytes];
                 let zb = &self.maps[ze.map_ix][ze.start..ze.start + ze.nbytes];
-                let sc = pack_scales_rows_f16(&[sb], out, groups, se.dtype == safetensors::Dtype::F16);
+                let sc =
+                    pack_scales_rows_f16(&[sb], out, groups, se.dtype == safetensors::Dtype::F16);
                 let zp = unpack_zp_ct(&i32s_par(zb), out, groups);
                 self.maps[se.map_ix].dontneed(se.start, se.nbytes);
                 self.maps[ze.map_ix].dontneed(ze.start, ze.nbytes);

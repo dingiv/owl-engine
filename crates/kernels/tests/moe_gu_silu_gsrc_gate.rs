@@ -35,10 +35,10 @@ fn compile(ctx: &Arc<CudaContext>, src: &str, entry: &str) -> CudaFunction {
 
 /// 合成 dispatch 台账：`n` entries、`t` tokens × `k` slots、`e` 专家。
 struct Layout {
-    ids: Vec<f32>,     // [n] 专家 id
-    off: Vec<f32>,     // [e+1]
-    src_row: Vec<f32>, // [n] entry → token
-    disp: Vec<f32>,    // [3n]
+    ids: Vec<f32>,      // [n] 专家 id
+    off: Vec<f32>,      // [e+1]
+    src_row: Vec<f32>,  // [n] entry → token
+    disp: Vec<f32>,     // [3n]
     pos_of: Vec<usize>, // (token, slot) → entry pos（2n 段）
 }
 
@@ -67,7 +67,7 @@ fn layout(t: usize, k: usize, e: usize) -> Layout {
     }
     let mut disp = vec![0f32; 3 * n];
     for pos in 0..n {
-        disp[n + pos] = w_entry[pos];   // per-entry 权重
+        disp[n + pos] = w_entry[pos]; // per-entry 权重
     }
     for (tsp, &pos) in pos_of.iter().enumerate() {
         disp[2 * n + tsp] = pos as f32; // (token, slot) → entry
@@ -104,7 +104,9 @@ fn bf16_ones(len: usize, k: f32) -> Vec<u16> {
 }
 
 fn f16_vals(len: usize, f: impl Fn(usize) -> f32) -> Vec<u16> {
-    (0..len).map(|i| half::f16::from_f32(f(i)).to_bits()).collect()
+    (0..len)
+        .map(|i| half::f16::from_f32(f(i)).to_bits())
+        .collect()
 }
 
 #[test]
@@ -119,7 +121,11 @@ fn gate_up_silu_gsrc_matches_gathered() {
     eprintln!("[f5f6] device = {}", ctx.name().unwrap_or_default());
 
     let f_plain = compile(&ctx, SRC_GU, "owl_moe_expert_gate_up_silu_w4a16_v2_f16");
-    let f_gsrc = compile(&ctx, SRC_GU, "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16");
+    let f_gsrc = compile(
+        &ctx,
+        SRC_GU,
+        "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16",
+    );
 
     // ── ① gate|up|SiLU：gsrc 档 vs gather 档 ──
     // 生产几何（Qwen4：hidden=2048、shared intermediate=512）
@@ -131,15 +137,20 @@ fn gate_up_silu_gsrc_matches_gathered() {
     let wu = rand_nibbles(e * rows * cols / 2, 0x9abc);
     let sg = bf16_ones(e * rows * groups, 0.004);
     let su = bf16_ones(e * rows * groups, 0.006);
-    let zg = rand_nibbles(e * rows.div_ceil(8) * groups, 0x5555).iter().map(|&b| b as u32).collect::<Vec<u32>>();
-    let zu = rand_nibbles(e * rows.div_ceil(8) * groups, 0xaaaa).iter().map(|&b| b as u32).collect::<Vec<u32>>();
+    let zg = rand_nibbles(e * rows.div_ceil(8) * groups, 0x5555)
+        .iter()
+        .map(|&b| b as u32)
+        .collect::<Vec<u32>>();
+    let zu = rand_nibbles(e * rows.div_ceil(8) * groups, 0xaaaa)
+        .iter()
+        .map(|&b| b as u32)
+        .collect::<Vec<u32>>();
     // x：token 序 [t, cols]；gathered 版按 src_row 展开成 [n, cols]
     let x_tok = f16_vals(t * cols, |i| ((i % 53) as f32 / 53.0) - 0.5);
     let mut x_gat = vec![0u16; n * cols];
     for pos in 0..n {
         let tok = lay.src_row[pos] as usize;
-        x_gat[pos * cols..(pos + 1) * cols]
-            .copy_from_slice(&x_tok[tok * cols..(tok + 1) * cols]);
+        x_gat[pos * cols..(pos + 1) * cols].copy_from_slice(&x_tok[tok * cols..(tok + 1) * cols]);
     }
 
     let mut d_xg = unsafe { stream.alloc::<u16>(n * cols) }.unwrap();
@@ -186,19 +197,38 @@ fn gate_up_silu_gsrc_matches_gathered() {
     unsafe {
         stream
             .launch_builder(&f_plain)
-            .arg(&xg).arg(&ofp)
-            .arg(&wgp).arg(&sgp).arg(&zgp)
-            .arg(&wup).arg(&sup).arg(&zup)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
+            .arg(&xg)
+            .arg(&ofp)
+            .arg(&wgp)
+            .arg(&sgp)
+            .arg(&zgp)
+            .arg(&wup)
+            .arg(&sup)
+            .arg(&zup)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
             .arg(&y1p)
             .launch(cfg)
             .expect("plain gu");
         stream
             .launch_builder(&f_gsrc)
-            .arg(&xt).arg(&ofp).arg(&srp)
-            .arg(&wgp).arg(&sgp).arg(&zgp)
-            .arg(&wup).arg(&sup).arg(&zup)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
+            .arg(&xt)
+            .arg(&ofp)
+            .arg(&srp)
+            .arg(&wgp)
+            .arg(&sgp)
+            .arg(&zgp)
+            .arg(&wup)
+            .arg(&sup)
+            .arg(&zup)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
             .arg(&y2p)
             .launch(cfg)
             .expect("gsrc gu");
@@ -213,11 +243,11 @@ fn gate_up_silu_gsrc_matches_gathered() {
     let maxd = v1
         .iter()
         .zip(v2.iter())
-        .map(|(a, b)| {
-            (half::f16::from_bits(*a).to_f32() - half::f16::from_bits(*b).to_f32()).abs()
-        })
+        .map(|(a, b)| (half::f16::from_bits(*a).to_f32() - half::f16::from_bits(*b).to_f32()).abs())
         .fold(0f32, f32::max);
-    eprintln!("[f5f6] gate_up+silu gsrc: 不同 {bad}/{} max|Δ|={maxd:.3e}", n * rows);
+    eprintln!(
+        "[f5f6] gate_up+silu gsrc: 不同 {bad}/{} max|Δ|={maxd:.3e}",
+        n * rows
+    );
     assert_eq!(bad, 0, "gate_up_silu 的 gsrc 档与 gather 档不逐字节同");
-
 }

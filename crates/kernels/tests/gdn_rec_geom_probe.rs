@@ -21,7 +21,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use half::f16;
 
 const SRC: &str = include_str!("../cu/gdn/gdn_recurrence.cu");
@@ -49,7 +51,11 @@ impl Geom {
     }
 }
 
-const BASE: Geom = Geom { warps: 8, cols: 2, prefetch: 2 };
+const BASE: Geom = Geom {
+    warps: 8,
+    cols: 2,
+    prefetch: 2,
+};
 
 fn patched_src(g: Geom) -> String {
     // 按**宏名**改值（生产默认值会漂，硬编码匹配文本会假红）
@@ -186,7 +192,10 @@ impl Case {
             self.g.device_ptr(stream).0,
             self.beta.device_ptr(stream).0,
         );
-        let (sp, sop) = (self.state.device_ptr(stream).0, self.state_out.device_ptr(stream).0);
+        let (sp, sop) = (
+            self.state.device_ptr(stream).0,
+            self.state_out.device_ptr(stream).0,
+        );
         let (slp, cup, op) = (
             self.slots.device_ptr(stream).0,
             self.cu.device_ptr(stream).0,
@@ -261,17 +270,48 @@ fn gdn_rec_geometry_sweep() {
     let ctx = CudaContext::new(ord).expect("ctx");
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
-    eprintln!("[gdn-rec-sweep] device = {}", ctx.name().unwrap_or_default());
+    eprintln!(
+        "[gdn-rec-sweep] device = {}",
+        ctx.name().unwrap_or_default()
+    );
 
     let geoms = [
-        BASE,                                          // 8×2×2（改前现役）
-        Geom { warps: 4, cols: 4, prefetch: 2 },
-        Geom { warps: 4, cols: 4, prefetch: 1 },
-        Geom { warps: 4, cols: 4, prefetch: 3 },
-        Geom { warps: 8, cols: 4, prefetch: 2 },
-        Geom { warps: 2, cols: 4, prefetch: 2 },
-        Geom { warps: 4, cols: 2, prefetch: 2 },
-        Geom { warps: 8, cols: 2, prefetch: 1 },
+        BASE, // 8×2×2（改前现役）
+        Geom {
+            warps: 4,
+            cols: 4,
+            prefetch: 2,
+        },
+        Geom {
+            warps: 4,
+            cols: 4,
+            prefetch: 1,
+        },
+        Geom {
+            warps: 4,
+            cols: 4,
+            prefetch: 3,
+        },
+        Geom {
+            warps: 8,
+            cols: 4,
+            prefetch: 2,
+        },
+        Geom {
+            warps: 2,
+            cols: 4,
+            prefetch: 2,
+        },
+        Geom {
+            warps: 4,
+            cols: 2,
+            prefetch: 2,
+        },
+        Geom {
+            warps: 8,
+            cols: 2,
+            prefetch: 1,
+        },
     ];
     let tlist = [1usize, 2, 5, 8];
 
@@ -279,7 +319,14 @@ fn gdn_rec_geometry_sweep() {
     let cases: Vec<Case> = tlist.iter().map(|t| Case::new(&stream, *t)).collect();
 
     let dump = std::env::var("OWL_GDN_REF_DUMP").is_ok();
-    println!("\n═══ 参考（{}）", if dump { "落盘模式" } else { "现役 8×2×2" });
+    println!(
+        "\n═══ 参考（{}）",
+        if dump {
+            "落盘模式"
+        } else {
+            "现役 8×2×2"
+        }
+    );
     let mut refs: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
     for case in cases.iter() {
         case.fire(&stream, &f_base, BASE, false);
@@ -294,7 +341,11 @@ fn gdn_rec_geometry_sweep() {
             let mut blob = o.clone();
             blob.extend_from_slice(&s);
             std::fs::write(&path, &blob).expect("dump ref");
-            println!("  T={}: 落盘 {path}（{} B）sum={sum:.6e}", case.t, blob.len());
+            println!(
+                "  T={}: 落盘 {path}（{} B）sum={sum:.6e}",
+                case.t,
+                blob.len()
+            );
         } else if let Ok(want) = std::fs::read(&path) {
             let mut blob = o.clone();
             blob.extend_from_slice(&s);
@@ -453,9 +504,17 @@ fn gdn_rec_micro_split() {
     let nf = n as u64;
     let two: u32 = 2;
 
-    let mut run = |name: &str, fname: &str, grid: (u32, u32, u32), block: (u32, u32, u32), f: &dyn Fn(&cudarc::driver::CudaFunction)| {
+    let mut run = |name: &str,
+                   fname: &str,
+                   grid: (u32, u32, u32),
+                   block: (u32, u32, u32),
+                   f: &dyn Fn(&cudarc::driver::CudaFunction)| {
         let fun = m.load_function(fname).expect("fn");
-        let cfg = LaunchConfig { grid_dim: grid, block_dim: block, shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: grid,
+            block_dim: block,
+            shared_mem_bytes: 0,
+        };
         let _ = two;
         for _ in 0..8 {
             f(&fun);
@@ -470,27 +529,71 @@ fn gdn_rec_micro_split() {
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 256.0);
         }
-        println!("  {name:<22} grid={:?} block={:?}  {best:>8.2} µs", (grid.0, grid.1), (block.0, block.1));
+        println!(
+            "  {name:<22} grid={:?} block={:?}  {best:>8.2} µs",
+            (grid.0, grid.1),
+            (block.0, block.1)
+        );
         let _ = cfg;
     };
 
     println!("\n═══ 微核拆账（state 2 MB，几何同生产 grid=(8,32) block=(32,8)）");
-    run("empty", "probe_empty", (8, 32, 1), (32, 8, 1), &|f| unsafe {
-        stream.launch_builder(f).arg(&sp).arg(&sop).launch(LaunchConfig { grid_dim: (8, 32, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 }).unwrap();
-    });
-    for (name, fname, need_st) in [("ld(8B/线)", "probe_ld", true), ("ldst(8B/线)", "probe_ldst", false)] {
+    run(
+        "empty",
+        "probe_empty",
+        (8, 32, 1),
+        (32, 8, 1),
+        &|f| unsafe {
+            stream
+                .launch_builder(f)
+                .arg(&sp)
+                .arg(&sop)
+                .launch(LaunchConfig {
+                    grid_dim: (8, 32, 1),
+                    block_dim: (32, 8, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        },
+    );
+    for (name, fname, need_st) in [
+        ("ld(8B/线)", "probe_ld", true),
+        ("ldst(8B/线)", "probe_ldst", false),
+    ] {
         let _ = need_st;
         let fun = m.load_function(fname).expect("fn");
-        let cfg = LaunchConfig { grid_dim: (8, 32, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (8, 32, 1),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
         for _ in 0..8 {
-            unsafe { stream.launch_builder(&fun).arg(&sp).arg(&sop).arg(&kd).arg(&vd).launch(cfg).unwrap(); }
+            unsafe {
+                stream
+                    .launch_builder(&fun)
+                    .arg(&sp)
+                    .arg(&sop)
+                    .arg(&kd)
+                    .arg(&vd)
+                    .launch(cfg)
+                    .unwrap();
+            }
         }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..3 {
             let t0 = std::time::Instant::now();
             for _ in 0..256 {
-                unsafe { stream.launch_builder(&fun).arg(&sp).arg(&sop).arg(&kd).arg(&vd).launch(cfg).unwrap(); }
+                unsafe {
+                    stream
+                        .launch_builder(&fun)
+                        .arg(&sp)
+                        .arg(&sop)
+                        .arg(&kd)
+                        .arg(&vd)
+                        .launch(cfg)
+                        .unwrap();
+                }
             }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 256.0);
@@ -500,16 +603,36 @@ fn gdn_rec_micro_split() {
     // 合并拷贝（grid.y=1、grid.x 扫几档）
     for gx in [256u32, 512, 1024] {
         let fun = m.load_function("probe_copy").expect("fn");
-        let cfg = LaunchConfig { grid_dim: (gx, 1, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (gx, 1, 1),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
         for _ in 0..8 {
-            unsafe { stream.launch_builder(&fun).arg(&sp).arg(&sop).arg(&nf).launch(cfg).unwrap(); }
+            unsafe {
+                stream
+                    .launch_builder(&fun)
+                    .arg(&sp)
+                    .arg(&sop)
+                    .arg(&nf)
+                    .launch(cfg)
+                    .unwrap();
+            }
         }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..3 {
             let t0 = std::time::Instant::now();
             for _ in 0..256 {
-                unsafe { stream.launch_builder(&fun).arg(&sp).arg(&sop).arg(&nf).launch(cfg).unwrap(); }
+                unsafe {
+                    stream
+                        .launch_builder(&fun)
+                        .arg(&sp)
+                        .arg(&sop)
+                        .arg(&nf)
+                        .launch(cfg)
+                        .unwrap();
+                }
             }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 256.0);
@@ -631,16 +754,38 @@ fn gdn_rec_store_shapes() {
         ("16B 行段（smem 目标形）", "p_st_rowseg", (8, 32)),
     ] {
         let f = m.load_function(fname).expect("fn");
-        let cfg = LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (grid.0, grid.1, 1),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
         for _ in 0..8 {
-            unsafe { stream.launch_builder(&f).arg(&sp).arg(&sop).arg(&kd).arg(&vd).launch(cfg).unwrap(); }
+            unsafe {
+                stream
+                    .launch_builder(&f)
+                    .arg(&sp)
+                    .arg(&sop)
+                    .arg(&kd)
+                    .arg(&vd)
+                    .launch(cfg)
+                    .unwrap();
+            }
         }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..3 {
             let t0 = std::time::Instant::now();
             for _ in 0..256 {
-                unsafe { stream.launch_builder(&f).arg(&sp).arg(&sop).arg(&kd).arg(&vd).launch(cfg).unwrap(); }
+                unsafe {
+                    stream
+                        .launch_builder(&f)
+                        .arg(&sp)
+                        .arg(&sop)
+                        .arg(&kd)
+                        .arg(&vd)
+                        .launch(cfg)
+                        .unwrap();
+                }
             }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 256.0);
@@ -736,16 +881,38 @@ fn gdn_rec_load_shapes() {
         ("ldst 转置 [v][k] 4B 合并", "q_ldst_transposed", (8, 32)),
     ] {
         let f = m.load_function(fname).expect("fn");
-        let cfg = LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (32, 8, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig {
+            grid_dim: (grid.0, grid.1, 1),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
         for _ in 0..8 {
-            unsafe { stream.launch_builder(&f).arg(&sp).arg(&sop).arg(&kd).arg(&vd).launch(cfg).unwrap(); }
+            unsafe {
+                stream
+                    .launch_builder(&f)
+                    .arg(&sp)
+                    .arg(&sop)
+                    .arg(&kd)
+                    .arg(&vd)
+                    .launch(cfg)
+                    .unwrap();
+            }
         }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..3 {
             let t0 = std::time::Instant::now();
             for _ in 0..256 {
-                unsafe { stream.launch_builder(&f).arg(&sp).arg(&sop).arg(&kd).arg(&vd).launch(cfg).unwrap(); }
+                unsafe {
+                    stream
+                        .launch_builder(&f)
+                        .arg(&sp)
+                        .arg(&sop)
+                        .arg(&kd)
+                        .arg(&vd)
+                        .launch(cfg)
+                        .unwrap();
+                }
             }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64() * 1e6 / 256.0);

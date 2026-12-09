@@ -190,10 +190,7 @@ impl KernelFamily for CublasRuntime {
             .map_err(|e| OpError::Launch {
                 op: msg.kernel.name.clone(),
                 stage: crate::contract::Stage::Compute,
-                detail: format!(
-                    "m={} k={} n={} nt={}: {e}",
-                    call.m, call.k, call.n, call.nt
-                ),
+                detail: format!("m={} k={} n={} nt={}: {e}", call.m, call.k, call.n, call.nt),
             })?;
             return Ok(Bytes::new(call.out.id, msg.out_elems, Dtype::F16, 2));
         }

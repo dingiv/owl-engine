@@ -106,7 +106,13 @@ fn xorshift(s: &mut u64) -> u64 {
 }
 
 impl Case {
-    fn new(stream: &Arc<CudaStream>, label: &'static str, n: usize, rows: usize, cols: usize) -> Self {
+    fn new(
+        stream: &Arc<CudaStream>,
+        label: &'static str,
+        n: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Self {
         let groups = cols / 32;
         // 权重 = 确定性伪随机 nibble（解包路径与真权重同；值不影响时延）
         let wbytes = E * rows * cols / 2;
@@ -199,7 +205,14 @@ impl Case {
     }
 }
 
-fn time_us(stream: &Arc<CudaStream>, c: &Case, f: &CudaFunction, y: usize, rpw: usize, m: usize) -> f64 {
+fn time_us(
+    stream: &Arc<CudaStream>,
+    c: &Case,
+    f: &CudaFunction,
+    y: usize,
+    rpw: usize,
+    m: usize,
+) -> f64 {
     for _ in 0..4 {
         c.fire(stream, f, y, rpw);
     }
@@ -278,7 +291,11 @@ fn moe_gemv_r_sweep() {
                 us,
                 wbytes / (us * 1e3),
                 g / 84.0,
-                if got == refb { "✓ 全等" } else { "✗ 不同" }
+                if got == refb {
+                    "✓ 全等"
+                } else {
+                    "✗ 不同"
+                }
             );
         }
     }
@@ -306,7 +323,11 @@ fn moe_gemv_pf_compare() {
         let case = Case::new(&stream, label, n, rows, cols);
         let wbytes = (case.uniq_e * rows * cols / 2) as f64;
         // 生产 rpw 规则（n>=8、rows/R>=8）：wide→4、narrow→8
-        let (y, rpw) = if cols <= 512 { (4usize, 8usize) } else { (4, 4) };
+        let (y, rpw) = if cols <= 512 {
+            (4usize, 8usize)
+        } else {
+            (4, 4)
+        };
         let mut row = format!("  {label:<8} n={n:<3} R={:<3}", 4 * y * rpw);
         let mut ok = true;
         for (tag, f) in [("pf2", &f2), ("pf3", &f3)] {
@@ -334,7 +355,11 @@ fn moe_gemv_pf_compare() {
         if a != b {
             ok = false;
         }
-        row.push_str(if ok { "  ✓ 逐字节同" } else { "  ✗ 不同" });
+        row.push_str(if ok {
+            "  ✓ 逐字节同"
+        } else {
+            "  ✗ 不同"
+        });
         println!("{row}");
     }
 }

@@ -304,9 +304,7 @@ impl SessionTable {
             } else {
                 MATCH_TAIL_TOLERANCE
             };
-            if n < min_tokens
-                || (n + tail_tol < shorter && !at_image && !long_image_continuation)
-            {
+            if n < min_tokens || (n + tail_tol < shorter && !at_image && !long_image_continuation) {
                 owl_shared::log_debug!(
                     "session",
                     "身份匹配否决: session={:#x} n={} ref_len={} prompt_len={} shorter={} tol={}{}",
@@ -316,7 +314,11 @@ impl SessionTable {
                     prompt.len(),
                     shorter,
                     tail_tol,
-                    if n < min_tokens { " (低于一页下限)" } else { "" }
+                    if n < min_tokens {
+                        " (低于一页下限)"
+                    } else {
+                        ""
+                    }
                 );
                 continue;
             }
@@ -328,7 +330,9 @@ impl SessionTable {
             let better = match best {
                 None => true,
                 Some((_, bn, bl, bexact)) => {
-                    n > bn || (n == bn && exact && !bexact) || (n == bn && exact == bexact && s.last_use > bl)
+                    n > bn
+                        || (n == bn && exact && !bexact)
+                        || (n == bn && exact == bexact && s.last_use > bl)
                 }
             };
             if better {
@@ -510,7 +514,8 @@ mod truncation_tests {
         let mut other_tail = a1.clone();
         other_tail.extend(3000..3500); // a3：等长换尾
         assert!(
-            t.match_prefix(&other_tail, 32, &Default::default()).is_none(),
+            t.match_prefix(&other_tail, 32, &Default::default())
+                .is_none(),
             "换尾分叉不是同一会话"
         );
     }

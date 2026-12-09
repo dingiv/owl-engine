@@ -970,8 +970,10 @@ impl<D: DeviceClient> Engine<D> {
         if self.fault_drop_restore_after_plan {
             self.fault_drop_restore_after_plan = false;
             if let Some(key) = restore_key {
-                if let Err(e) = self.memory
-                    .drop_snap_asset_for_admit(&mut self.device, key, false) {
+                if let Err(e) = self
+                    .memory
+                    .drop_snap_asset_for_admit(&mut self.device, key, false)
+                {
                     owl_shared::log_warn!("test", "故障注入:删 restore key 失败: {e}");
                 }
             }
@@ -1350,7 +1352,10 @@ impl<D: DeviceClient> Engine<D> {
                             "store",
                             "turn {turn} 起点分配二次失败且本轮零复用 ⇒ 释放会话 {session_id:#x} \
                              旧链（{} 块）再强制腾位",
-                            self.memory.session(session_id).map(|s| s.block_hashes.len()).unwrap_or(0)
+                            self.memory
+                                .session(session_id)
+                                .map(|s| s.block_hashes.len())
+                                .unwrap_or(0)
                         );
                         self.memory.bank.reset_session_for_rebuild(session_id)?;
                     }

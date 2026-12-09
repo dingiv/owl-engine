@@ -22,15 +22,28 @@ extern "C" __global__ void owl_moe_combine_cpu_f16(
     const __half* __restrict__ cpu,
     const unsigned* __restrict__ row,
     const float* __restrict__ weight,
+    const unsigned* __restrict__ dep,
     const int n, const int T, const int H,
     __half* __restrict__ out) {
+    (void)dep;
+    // row/weight 是 host-mapped：每个线程读一遍会变成 2048×n 次 PCIe
+    // 标量读（2026-12-13 实测把 CPU 协同拖成串行）。每个 CTA 只读一次到
+    // shared，块内复用。
+    extern __shared__ unsigned char smem[];
+    unsigned* srow = reinterpret_cast<unsigned*>(smem);
+    float* sw = reinterpret_cast<float*>(srow + n);
+    for (int i = (int)threadIdx.x; i < n; i += (int)blockDim.x) {
+        srow[i] = row[i];
+        sw[i] = weight[i];
+    }
+    __syncthreads();
     const int t = (int)blockIdx.x;
     const int h = (int)blockIdx.y * (int)blockDim.x + (int)threadIdx.x;
     if (t >= T || h >= H) return;
     float acc = __half2float(routed[(size_t)t * H + h]);
     for (int i = 0; i < n; ++i) {
-        if ((int)row[i] == t) {
-            acc += weight[i] * __half2float(cpu[(size_t)i * H + h]);
+        if ((int)srow[i] == t) {
+            acc += sw[i] * __half2float(cpu[(size_t)i * H + h]);
         }
     }
     out[(size_t)t * H + h] = __float2half(acc);
