@@ -105,7 +105,6 @@ fn launch(
     }
 }
 
-
 #[allow(clippy::too_many_arguments)]
 fn launch_split(
     stream: &Arc<cudarc::driver::CudaStream>,
@@ -226,10 +225,28 @@ fn qsa_indexer_big_matches_small_2048() {
     let smem_b = ((4 * 4096 + 2048) * 4 + 16) as u32;
 
     for _ in 0..5 {
-        launch(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s);
-        launch(&stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b);
+        launch(
+            &stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s,
+        );
+        launch(
+            &stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b,
+        );
         stream.memset_zeros(&mut ctr).unwrap();
-        launch_split(&stream, &fp, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut scores, &mut sel, &mut ctr, &mut out_p, &mut val_p);
+        launch_split(
+            &stream,
+            &fp,
+            &dq,
+            &dk,
+            &dbt,
+            &dt2r,
+            &dvis,
+            &dpos,
+            &mut scores,
+            &mut sel,
+            &mut ctr,
+            &mut out_p,
+            &mut val_p,
+        );
     }
     stream.synchronize().unwrap();
     let mut s = vec![0i32; T * W];
@@ -253,7 +270,9 @@ fn qsa_indexer_big_matches_small_2048() {
     for _ in 0..5 {
         let t0 = Instant::now();
         for _ in 0..20 {
-            launch(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s);
+            launch(
+                &stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_s, &mut val_s, smem_s,
+            );
         }
         stream.synchronize().unwrap();
         best_s = best_s.min(t0.elapsed().as_secs_f64() * 1e6 / 20.0);
@@ -262,7 +281,9 @@ fn qsa_indexer_big_matches_small_2048() {
     for _ in 0..5 {
         let t0 = Instant::now();
         for _ in 0..20 {
-            launch(&stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b);
+            launch(
+                &stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b, smem_b,
+            );
         }
         stream.synchronize().unwrap();
         best_b = best_b.min(t0.elapsed().as_secs_f64() * 1e6 / 20.0);
@@ -272,7 +293,21 @@ fn qsa_indexer_big_matches_small_2048() {
         let t0 = Instant::now();
         for _ in 0..20 {
             stream.memset_zeros(&mut ctr).unwrap();
-            launch_split(&stream, &fp, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut scores, &mut sel, &mut ctr, &mut out_p, &mut val_p);
+            launch_split(
+                &stream,
+                &fp,
+                &dq,
+                &dk,
+                &dbt,
+                &dt2r,
+                &dvis,
+                &dpos,
+                &mut scores,
+                &mut sel,
+                &mut ctr,
+                &mut out_p,
+                &mut val_p,
+            );
         }
         stream.synchronize().unwrap();
         best_p = best_p.min(t0.elapsed().as_secs_f64() * 1e6 / 20.0);

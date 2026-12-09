@@ -668,7 +668,10 @@ mod tests {
             }
         }
         // 手工 span：目标 4 元素，源窗口 [4, 8)（源只有 4 个 ⇒ 越界）
-        let span = SourceSpan::Rows { row_start: 1, rows: 1 };
+        let span = SourceSpan::Rows {
+            row_start: 1,
+            rows: 1,
+        };
         let mut spans = HashMap::new();
         spans.insert(
             "k".to_string(),

@@ -845,9 +845,12 @@ fn partially_hosted_leaf_keeps_lru_priority() {
             .expect("A 尾段入宿主");
     }
     assert_eq!(r.leg.carrier_of(tail_a), Ok(Carrier::Host));
-    assert!(r.leg.chain_blocks(tail_a).iter().take(2).all(|h| {
-        matches!(r.leg.carrier_of(*h), Ok(Carrier::Device(_)))
-    }));
+    assert!(r
+        .leg
+        .chain_blocks(tail_a)
+        .iter()
+        .take(2)
+        .all(|h| { matches!(r.leg.carrier_of(*h), Ok(Carrier::Device(_))) }));
 
     // 压力票只要 2 槽：LRU 应先搬 A 的设备前缀；修前会把 A 跳过、先搬 B。
     let v = r
@@ -943,24 +946,32 @@ fn partially_hosted_device_prefix_goes_to_host_not_drop() {
     let a = toks(256);
     let mut ta = Vec::new();
     r.ensure_for_len_unreserved(&mut ta, a.len()).expect("A 表");
-    r.register_chain_owned_tagged(&a, &ta, 1, &[]).expect("A 登记");
+    r.register_chain_owned_tagged(&a, &ta, 1, &[])
+        .expect("A 登记");
     r.release_table(&mut ta).expect("A 归还");
     let tail_a = r.leg.tail_hash(&a, 8).expect("A 尾");
     for h in r.leg.chain_blocks(tail_a).iter().skip(2) {
         r.leg
-            .put_host(*h, crate::host::HostBlock::from_bytes(vec![0x11; BLOCK_BYTES]))
+            .put_host(
+                *h,
+                crate::host::HostBlock::from_bytes(vec![0x11; BLOCK_BYTES]),
+            )
             .expect("A 尾入宿主");
     }
     // B：6 块全在宿主（现场那条被搬盘的链）。
     let b: Vec<u32> = (9000..9192).collect();
     let mut tb = Vec::new();
     r.ensure_for_len_unreserved(&mut tb, b.len()).expect("B 表");
-    r.register_chain_owned_tagged(&b, &tb, 2, &[]).expect("B 登记");
+    r.register_chain_owned_tagged(&b, &tb, 2, &[])
+        .expect("B 登记");
     r.release_table(&mut tb).expect("B 归还");
     let tail_b = r.leg.tail_hash(&b, 6).expect("B 尾");
     for h in r.leg.chain_blocks(tail_b) {
         r.leg
-            .put_host(h, crate::host::HostBlock::from_bytes(vec![0x22; BLOCK_BYTES]))
+            .put_host(
+                h,
+                crate::host::HostBlock::from_bytes(vec![0x22; BLOCK_BYTES]),
+            )
             .expect("B 入宿主");
     }
     let free = r.leg.slots_free();

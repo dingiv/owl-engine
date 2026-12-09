@@ -2052,9 +2052,19 @@ impl GpuCtx {
         };
         // ★ 逐核普查（一次/图）——归因用；按发数降序
         {
-            let mut v: Vec<(String, u32)> = cap.nodes.per_kernel.iter().map(|(k, n)| (k.clone(), *n)).collect();
+            let mut v: Vec<(String, u32)> = cap
+                .nodes
+                .per_kernel
+                .iter()
+                .map(|(k, n)| (k.clone(), *n))
+                .collect();
             v.sort_by(|a, b| b.1.cmp(&a.1));
-            let top: String = v.iter().take(28).map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(" ");
+            let top: String = v
+                .iter()
+                .take(28)
+                .map(|(k, n)| format!("{k}={n}"))
+                .collect::<Vec<_>>()
+                .join(" ");
             owl_shared::log_info!("census", "[capnode] {} 条 · {}", v.len(), top);
         }
         owl_shared::metrics::with_metrics_store(|st| {

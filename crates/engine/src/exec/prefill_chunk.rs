@@ -701,7 +701,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
             }
             if let Some(run) = ple_run.as_ref() {
-                for (name, t, dt) in [("emb", &run.emb, Dtype::F16), ("state", &run.state, Dtype::F32)] {
+                for (name, t, dt) in [
+                    ("emb", &run.emb, Dtype::F16),
+                    ("state", &run.state, Dtype::F32),
+                ] {
                     if let Some(b) = nanprobe::block_of(t, dt) {
                         parts.push((name.to_string(), b, dt));
                     }
@@ -828,8 +831,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         //   `OWL_QWEN4_NANPROBE=taps` → 再把层间 tap 挂进同一次 eval（多核，可能掩病）
         let probe_mode = crate::exec::nanprobe::Mode::get();
         // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后（层号 ≤ 15 才够槽）。
-        let probe_tap_ids: Option<[usize; 6]> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
-            .then_some([1, 101, 2, 102, 3, 103]);
+        let probe_tap_ids: Option<[usize; 6]> =
+            (probe_mode == crate::exec::nanprobe::Mode::Taps).then_some([1, 101, 2, 102, 3, 103]);
         if is_last {
             // E3:末行设备 argmax(4B 回读,免 [T,V] 大 dtoh)。
             // E5-M5:树一 = hidden_full 根([T, hidden] 存活 → prefill
@@ -838,7 +841,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // DFlash2:同树多根(hidden + 5 taps;CSE 共享前向零额外计算)。
             // 树根 = concat(hidden, taps)(单根 scoped eval 竞技场回收照旧;
             // 块内切片消费 —— SliceView 作根丢偏移,故不走多根 plain eval)
-            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {                let (h, tp) =
+            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {
+                let (h, tp) =
                     self.boot
                         .model
                         .tapped_hidden(&ci.ids_t, &ctx, &self.spec_rt.dflash_tap_ids);
@@ -1083,13 +1087,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // L4：readback（生产 logits/token **已物化之后**，只多一次 D2H）
             if probe_mode.on() {
                 let seg = t * d.hidden;
-                let segs: Vec<(String, usize, usize)> = crate::exec::nanprobe::tap_names(
-                    probe_tap_ids.as_ref(),
-                )
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| (n, i * seg, seg))
-                .collect();
+                let segs: Vec<(String, usize, usize)> =
+                    crate::exec::nanprobe::tap_names(probe_tap_ids.as_ref())
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, n)| (n, i * seg, seg))
+                        .collect();
                 let esz = d.dtype.size_bytes();
                 let mut buf = vec![0u8; hfb.len.min(segs.len() * seg) * esz];
                 {

@@ -202,7 +202,13 @@ pub static GEMM_FP8_GELU_BIAS: KernelMeta = meta_of::<CublasGemmFp8GeluBias>();
 /// 运行期 `gemm_c32` 响亮拒绝)。
 pub struct I8GemmC32;
 
-#[kernel_tags("dom.cublas", "role.gemm", "quant.int8", "feat.vision", "phase.prefill")]
+#[kernel_tags(
+    "dom.cublas",
+    "role.gemm",
+    "quant.int8",
+    "feat.vision",
+    "phase.prefill"
+)]
 impl KernelSpec for I8GemmC32 {
     const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::cublas::GEMM_F16);
     const ENTRY: &'static str = crate::family::i8_cutlass::I8_GEMM_C32;

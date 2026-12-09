@@ -3,9 +3,7 @@
 
 use crate::contract::{Bytes, Dtype, LaunchMsg, OpError, OpId, Stage};
 
-use crate::client::marlin::{
-    parse_gemm, GEMM_W4A16_AWQ, GEMM_W4A16_AWQ_SCALE_SILU, GEMM_W4A8_AWQ,
-};
+use crate::client::marlin::{parse_gemm, GEMM_W4A16_AWQ, GEMM_W4A16_AWQ_SCALE_SILU, GEMM_W4A8_AWQ};
 use crate::family::marlin;
 use crate::registry::{FamilyGuard, KernelFamily};
 

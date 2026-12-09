@@ -382,10 +382,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         }
                         if let Err(e) = self
                             .memory
-                            .reconcile_active_snap_layout(
-                                &mut self.ingress,
-                                &mut self.device,
-                            )
+                            .reconcile_active_snap_layout(&mut self.ingress, &mut self.device)
                             .await
                         {
                             owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");

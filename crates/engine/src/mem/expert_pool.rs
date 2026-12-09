@@ -26,8 +26,8 @@ use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::formats::qwen4_load::open_qwen4_source_sharded;
 use owl_models::layers::moe::expert_gemm::F8_SCALE_BLOCK;
 use owl_models::layers::moe::paged::{
-    AwqBankTensors, AwqHostBank, PagedExpertLayer, PagedHost, PagedHostBank, PagedQuant,
-    PagedRing, PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
+    AwqBankTensors, AwqHostBank, PagedExpertLayer, PagedHost, PagedHostBank, PagedQuant, PagedRing,
+    PagedRuntime, PagedSlot, PagedSpec, PagedStat, PagedState,
 };
 use owl_models::layers::moe::paged_cpu::{AwqHostPtrs, HostRegion};
 use owl_models::layers::moe::ExpertBankTensors;
@@ -559,7 +559,9 @@ async fn build_awq<D: DeviceClient>(
     let ring_shared: Option<AwqBankTensors> = if ring_r > 0 {
         let mut seg = Vec::with_capacity(9);
         for (proj, _, _, part) in parts {
-            seg.push(device_segment(face, ring_r * part, &format!("paged.ring.global.{proj}")).await?);
+            seg.push(
+                device_segment(face, ring_r * part, &format!("paged.ring.global.{proj}")).await?,
+            );
         }
         let mk_ring = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
             TensorOps::of_block(seg[ix].id, dtype, vec![rows, cols])
@@ -578,7 +580,6 @@ async fn build_awq<D: DeviceClient>(
     } else {
         None
     };
-
 
     let mut out = Vec::with_capacity(layers);
     let mut host_total = 0usize;
@@ -621,10 +622,7 @@ async fn build_awq<D: DeviceClient>(
                         continue;
                     }
                     let got = unsafe {
-                        std::slice::from_raw_parts(
-                            (host[ix].1 as *const u8).add(ex * *part),
-                            *part,
-                        )
+                        std::slice::from_raw_parts((host[ix].1 as *const u8).add(ex * *part), *part)
                     };
                     if got != srcb {
                         let first = got.iter().zip(srcb).position(|(a, b)| a != b);

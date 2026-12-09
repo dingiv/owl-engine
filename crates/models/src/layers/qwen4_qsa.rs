@@ -330,11 +330,7 @@ impl Qwen4Qsa {
     /// 段界与源侧行堆叠序一致：`[q(hq·hd·2，逐头 q|gate 交错) ⊕ k ⊕ v]`。
     ///
     /// 拆键臂：q/k/v 三发（TP 档与非 W4A16Awq 档的唯一路径）。
-    fn project_qkv(
-        &self,
-        xs: &TensorOps,
-        ctx: &ForwardCtx,
-    ) -> (TensorOps, TensorOps, TensorOps) {
+    fn project_qkv(&self, xs: &TensorOps, ctx: &ForwardCtx) -> (TensorOps, TensorOps, TensorOps) {
         if !self.qkv_live.load(std::sync::atomic::Ordering::Relaxed) {
             return (
                 self.q_proj.forward(xs, ctx),
@@ -857,7 +853,8 @@ impl Loadable for Qwen4Qsa {
             .qkv
             .as_ref()
             .filter(|l| l.is_quantized() && ctx.shard == 1);
-        self.qkv_live.store(merged.is_some(), std::sync::atomic::Ordering::Relaxed);
+        self.qkv_live
+            .store(merged.is_some(), std::sync::atomic::Ordering::Relaxed);
         let mut ops = match merged {
             Some(l) => {
                 let qw = self.hq * self.hd * 2;
@@ -938,7 +935,9 @@ mod tests {
         );
         for k in ["q_proj", "k_proj", "v_proj"] {
             assert!(
-                !keys.iter().any(|w| w.starts_with(&format!("{k}.")) || w == k),
+                !keys
+                    .iter()
+                    .any(|w| w.starts_with(&format!("{k}.")) || w == k),
                 "合并臂不得再声明 {k}: {keys:?}"
             );
         }
@@ -1236,11 +1235,7 @@ mod tests {
         }
         for (mi, &m) in ms.iter().enumerate() {
             let (a, b) = (&got[0][mi], &got[1][mi]);
-            assert_eq!(
-                a.len(),
-                m * (qw + 2 * kw),
-                "合并臂输出宽度不符（m={m}）"
-            );
+            assert_eq!(a.len(), m * (qw + 2 * kw), "合并臂输出宽度不符（m={m}）");
             assert_eq!(a.len(), b.len(), "元素数不等（m={m}）");
             let n = a.len();
             let rms = (a.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / n as f64).sqrt();

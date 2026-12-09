@@ -81,7 +81,7 @@ fn conv3_matches_chain() {
     let conv_dim = 2 * NK * KD + NV * VD;
     let w = f16s(conv_dim * 4, 0x1111); // conv1d 权重 [conv_dim, 4]
     let x_base = f16s(TOK * STRIDE, 0x2222); // qkv 基址 [TOK, stride]
-    // 旧链吃的是**各段连续**视图（narrow 物化后的结果）
+                                             // 旧链吃的是**各段连续**视图（narrow 物化后的结果）
     let seg_q = f16s(TOK * KD, 0x2222); // 占位（下面按 x_base 切）
     let _ = seg_q;
     // 段总宽 = heads×dim（q/k = 2048，v = 4096），不是单 head 宽
@@ -173,8 +173,8 @@ fn conv3_matches_chain() {
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    let vdim = (NV * VD) as i32;  // conv_fwd 吃的是**段宽**（v 视图行宽）
-    // ⚠️ 设备地址加法必须落成**具名局部**（临时引用会在语句尾被复用）
+    let vdim = (NV * VD) as i32; // conv_fwd 吃的是**段宽**（v 视图行宽）
+                                 // ⚠️ 设备地址加法必须落成**具名局部**（临时引用会在语句尾被复用）
     let wq_off = wp;
     let wk_off = wp + (NK * KD) as u64 * 8;
     let wv_off = wp + (2 * NK * KD) as u64 * 8;
@@ -187,20 +187,32 @@ fn conv3_matches_chain() {
             let _ = seg;
             stream
                 .launch_builder(&f_l2)
-                .arg(&xp).arg(&woff)
-                .arg(&st).arg(&sto)
-                .arg(&slp).arg(&cup)
-                .arg(&batch).arg(&tokens).arg(&nk).arg(&kd).arg(&eps).arg(&1i32)
+                .arg(&xp)
+                .arg(&woff)
+                .arg(&st)
+                .arg(&sto)
+                .arg(&slp)
+                .arg(&cup)
+                .arg(&batch)
+                .arg(&tokens)
+                .arg(&nk)
+                .arg(&kd)
+                .arg(&eps)
+                .arg(&1i32)
                 .arg(&op)
                 .launch(cfg_l2)
                 .expect("conv_l2");
         }
         stream
             .launch_builder(&f_fwd)
-            .arg(&xvp).arg(&wv_off)
-            .arg(&osvp).arg(&osvp)
-            .arg(&slp).arg(&cup)
-            .arg(&batch).arg(&vdim)
+            .arg(&xvp)
+            .arg(&wv_off)
+            .arg(&osvp)
+            .arg(&osvp)
+            .arg(&slp)
+            .arg(&cup)
+            .arg(&batch)
+            .arg(&vdim)
             .arg(&1i32)
             .arg(&ovp)
             .launch(cfg_fwd)
@@ -208,14 +220,27 @@ fn conv3_matches_chain() {
         // 新：三段单发
         stream
             .launch_builder(&f_new)
-            .arg(&xbp).arg(&wp)
-            .arg(&nsqp).arg(&nsqp)
-            .arg(&nskp).arg(&nskp)
-            .arg(&nsvp).arg(&nsvp)
-            .arg(&slp).arg(&cup)
-            .arg(&batch).arg(&tokens).arg(&nk).arg(&kd).arg(&nv).arg(&vd)
-            .arg(&(STRIDE as i32)).arg(&eps)
-            .arg(&nqp).arg(&nkp).arg(&nvp)
+            .arg(&xbp)
+            .arg(&wp)
+            .arg(&nsqp)
+            .arg(&nsqp)
+            .arg(&nskp)
+            .arg(&nskp)
+            .arg(&nsvp)
+            .arg(&nsvp)
+            .arg(&slp)
+            .arg(&cup)
+            .arg(&batch)
+            .arg(&tokens)
+            .arg(&nk)
+            .arg(&kd)
+            .arg(&nv)
+            .arg(&vd)
+            .arg(&(STRIDE as i32))
+            .arg(&eps)
+            .arg(&nqp)
+            .arg(&nkp)
+            .arg(&nvp)
             .launch(cfg_new)
             .expect("conv3");
     }
@@ -316,9 +341,21 @@ fn conv3_matches_chain() {
     let badq = bad(&a, &oq_new);
     let badk = bad(&b, &ok_new);
     let badv = bad(&av, &ov_new);
-    let badsq = oq.iter().zip(&nq).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-    let badsk = ok.iter().zip(&nk2).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-    let badsv = ov.iter().zip(&nv2).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let badsq = oq
+        .iter()
+        .zip(&nq)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
+    let badsk = ok
+        .iter()
+        .zip(&nk2)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
+    let badsv = ov
+        .iter()
+        .zip(&nv2)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
     eprintln!(
         "[f8a] q 不同 {badq}/{} · k 不同 {badk}/{} · v 不同 {badv}/{} · state(q/k/v) 不同 {badsq}/{badsk}/{badsv}",
         TOK * NK * KD,

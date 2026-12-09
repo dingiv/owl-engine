@@ -105,7 +105,10 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
         },
     )
     .expect("nvrtc");
-    ctx.load_module(ptx).expect("module").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
 }
 
 #[test]
@@ -142,8 +145,12 @@ fn w4_dequant_probe() {
     let run = |mode: i32| unsafe {
         stream
             .launch_builder(&f)
-            .arg(&bp).arg(&sp).arg(&zp)
-            .arg(&(ROWS as i32)).arg(&(K as i32)).arg(&mode)
+            .arg(&bp)
+            .arg(&sp)
+            .arg(&zp)
+            .arg(&(ROWS as i32))
+            .arg(&(K as i32))
+            .arg(&mode)
             .arg(&op)
             .launch(LaunchConfig {
                 grid_dim: (ROWS as u32, 1, 1),

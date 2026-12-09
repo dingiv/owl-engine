@@ -250,6 +250,4 @@ impl SnapshotStore {
     pub fn snap_host_free_bytes(&self) -> usize {
         self.host.free_bytes()
     }
-
-
 }

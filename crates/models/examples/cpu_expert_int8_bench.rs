@@ -55,14 +55,36 @@ fn main() {
     let (gw, gs, gz) = mk(inter, hidden, 1);
     let (uw, us, uz) = mk(inter, hidden, 2);
     let (dw, ds, dz) = mk(hidden, inter, 3);
-    let gate = AwqExpert { w: &gw, scale: &gs, zp: &gz, rows: inter, cols: hidden };
-    let up = AwqExpert { w: &uw, scale: &us, zp: &uz, rows: inter, cols: hidden };
-    let down = AwqExpert { w: &dw, scale: &ds, zp: &dz, rows: hidden, cols: inter };
+    let gate = AwqExpert {
+        w: &gw,
+        scale: &gs,
+        zp: &gz,
+        rows: inter,
+        cols: hidden,
+    };
+    let up = AwqExpert {
+        w: &uw,
+        scale: &us,
+        zp: &uz,
+        rows: inter,
+        cols: hidden,
+    };
+    let down = AwqExpert {
+        w: &dw,
+        scale: &ds,
+        zp: &dz,
+        rows: hidden,
+        cols: inter,
+    };
 
     eprintln!("[cpu-i8] H={hidden} I={inter} · per-group int8");
     for nrows in [1usize, 8, 32] {
         let xs: Vec<Vec<f32>> = (0..nrows)
-            .map(|r| (0..hidden).map(|i| ((i + r * 17) as f32 * 0.013).sin()).collect())
+            .map(|r| {
+                (0..hidden)
+                    .map(|i| ((i + r * 17) as f32 * 0.013).sin())
+                    .collect()
+            })
             .collect();
         let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
         let f32_out = awq_expert_forward_serial(gate, up, down, &refs).expect("f32");

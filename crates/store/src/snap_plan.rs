@@ -193,9 +193,7 @@ pub fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
             .copied()
             .filter(|at| {
                 let at = at / page * page;
-                at >= matched
-                    && at <= tail_at
-                    && have.binary_search(&at).is_err()
+                at >= matched && at <= tail_at && have.binary_search(&at).is_err()
             })
             .count()
     } else {
@@ -316,7 +314,12 @@ mod tests {
         }
     }
 
-    fn plan_of(cfg: &SnapPlanCfg, tail_pages: usize, candidates: &[usize], forks: &[usize]) -> SnapPlan {
+    fn plan_of(
+        cfg: &SnapPlanCfg,
+        tail_pages: usize,
+        candidates: &[usize],
+        forks: &[usize],
+    ) -> SnapPlan {
         plan(
             cfg,
             &SnapPlanInput {
@@ -457,22 +460,20 @@ mod tests {
     #[test]
     fn invalid_inputs_yield_empty_plan() {
         let cfg = SnapPlanCfg::default();
-        assert!(
-            plan(
-                &cfg,
-                &SnapPlanInput {
-                    page: 0,
-                    tail_at: 100,
-                    matched: 0,
-                    candidates: &[32],
-                    forks: &[],
-                    have: &[],
-                    budget_slots: 0,
-                }
-            )
-            .points
-            .is_empty()
-        );
+        assert!(plan(
+            &cfg,
+            &SnapPlanInput {
+                page: 0,
+                tail_at: 100,
+                matched: 0,
+                candidates: &[32],
+                forks: &[],
+                have: &[],
+                budget_slots: 0,
+            }
+        )
+        .points
+        .is_empty());
         assert!(plan_of(&cfg, 0, &[], &[]).points.is_empty(), "尾 = 0");
         let p = plan(
             &cfg,

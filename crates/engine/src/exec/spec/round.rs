@@ -411,10 +411,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 (m, ids[m], ids[..=m].to_vec())
             } else {
                 let bonus = a.get(1).copied().unwrap_or(0.0) as u32;
-                let emitted: Vec<u32> = a[2..2 + m_dev + 1]
-                    .iter()
-                    .map(|&v| v as u32)
-                    .collect();
+                let emitted: Vec<u32> = a[2..2 + m_dev + 1].iter().map(|&v| v as u32).collect();
                 (m_dev, bonus, emitted)
             };
             if self.boot.probes.step_profile {

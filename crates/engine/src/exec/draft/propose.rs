@@ -409,10 +409,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let t_topk = std::time::Instant::now();
             let topk = pg.read_output_f32("topk_all").await?;
             crate::exec::mrec("spec.propose.read_topk", t_topk.elapsed());
-            Some((
-                sel[depth..depth + depth * 16 * 16].to_vec(),
-                topk,
-            ))
+            Some((sel[depth..depth + depth * 16 * 16].to_vec(), topk))
         } else {
             None
         };

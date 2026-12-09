@@ -41,28 +41,68 @@ struct Knobs {
 
 impl Default for Knobs {
     fn default() -> Self {
-        Self { bk: 128, nw: 1, warps: 4, v2: false, v2_ag: false, v2_h2: false, v2_cta: 4, stages: 2, stub_deq: false, a_global: false, nomma: false, nob: false, noa: false }
+        Self {
+            bk: 128,
+            nw: 1,
+            warps: 4,
+            v2: false,
+            v2_ag: false,
+            v2_h2: false,
+            v2_cta: 4,
+            stages: 2,
+            stub_deq: false,
+            a_global: false,
+            nomma: false,
+            nob: false,
+            noa: false,
+        }
     }
 }
 
-fn compile_kernel(ctx: &Arc<CudaContext>, src: &'static str, entry: &str, k: Knobs) -> CudaFunction {
+fn compile_kernel(
+    ctx: &Arc<CudaContext>,
+    src: &'static str,
+    entry: &str,
+    k: Knobs,
+) -> CudaFunction {
     // nvrtc 找不到 libstdc++ 头：本核只需要 uint32_t，去掉 <cstdint> 后自给
     let src: &str = Box::leak(
         src.replace("#include <cstdint>", "typedef unsigned int uint32_t;")
-            .replace("#define OWL_GU_BK 128", &format!("#define OWL_GU_BK {}", k.bk))
-            .replace("#define OWL_GU_NW 1", &format!("#define OWL_GU_NW {}", k.nw))
-            .replace("#define OWL_GU_STAGES 2", &format!("#define OWL_GU_STAGES {}", k.stages))
+            .replace(
+                "#define OWL_GU_BK 128",
+                &format!("#define OWL_GU_BK {}", k.bk),
+            )
+            .replace(
+                "#define OWL_GU_NW 1",
+                &format!("#define OWL_GU_NW {}", k.nw),
+            )
+            .replace(
+                "#define OWL_GU_STAGES 2",
+                &format!("#define OWL_GU_STAGES {}", k.stages),
+            )
             .replace(
                 "#define OWL_GU_A_GLOBAL 0",
-                if k.a_global { "#define OWL_GU_A_GLOBAL 1" } else { "#define OWL_GU_A_GLOBAL 0" },
+                if k.a_global {
+                    "#define OWL_GU_A_GLOBAL 1"
+                } else {
+                    "#define OWL_GU_A_GLOBAL 0"
+                },
             )
             .replace(
                 "#define OWL_GU_NOMMA 0",
-                if k.nomma { "#define OWL_GU_NOMMA 1" } else { "#define OWL_GU_NOMMA 0" },
+                if k.nomma {
+                    "#define OWL_GU_NOMMA 1"
+                } else {
+                    "#define OWL_GU_NOMMA 0"
+                },
             )
             .replace(
                 "#define OWL_GU_NOB 0",
-                if k.nob { "#define OWL_GU_NOB 1" } else { "#define OWL_GU_NOB 0" },
+                if k.nob {
+                    "#define OWL_GU_NOB 1"
+                } else {
+                    "#define OWL_GU_NOB 0"
+                },
             )
             .replace(
                 "#define GU2_MIN_CTA 4",
@@ -70,11 +110,19 @@ fn compile_kernel(ctx: &Arc<CudaContext>, src: &'static str, entry: &str, k: Kno
             )
             .replace(
                 "#define OWL_GU2_A_GLOBAL 0",
-                if k.v2_ag { "#define OWL_GU2_A_GLOBAL 1" } else { "#define OWL_GU2_A_GLOBAL 0" },
+                if k.v2_ag {
+                    "#define OWL_GU2_A_GLOBAL 1"
+                } else {
+                    "#define OWL_GU2_A_GLOBAL 0"
+                },
             )
             .replace(
                 "#define OWL_GU2_DEQ_H2 0",
-                if k.v2_h2 { "#define OWL_GU2_DEQ_H2 1" } else { "#define OWL_GU2_DEQ_H2 0" },
+                if k.v2_h2 {
+                    "#define OWL_GU2_DEQ_H2 1"
+                } else {
+                    "#define OWL_GU2_DEQ_H2 0"
+                },
             )
             .replace(
                 "#define OWL_GU_WARPS 4",
@@ -82,7 +130,11 @@ fn compile_kernel(ctx: &Arc<CudaContext>, src: &'static str, entry: &str, k: Kno
             )
             .replace(
                 "#define OWL_GU_NOA 0",
-                if k.noa { "#define OWL_GU_NOA 1" } else { "#define OWL_GU_NOA 0" },
+                if k.noa {
+                    "#define OWL_GU_NOA 1"
+                } else {
+                    "#define OWL_GU_NOA 0"
+                },
             )
             .replace(
                 "    const int b = (int)(*p);",
@@ -103,7 +155,10 @@ fn compile_kernel(ctx: &Arc<CudaContext>, src: &'static str, entry: &str, k: Kno
         },
     )
     .expect("nvrtc");
-    ctx.load_module(ptx).expect("module").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
 }
 
 #[test]
@@ -115,7 +170,10 @@ fn moe_expert_gu_bench() {
     let ctx = CudaContext::new(ord).expect("ctx");
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
-    eprintln!("[moe-gu] device ordinal {ord} = {}", ctx.name().unwrap_or_default());
+    eprintln!(
+        "[moe-gu] device ordinal {ord} = {}",
+        ctx.name().unwrap_or_default()
+    );
     const H: usize = 2048;
     const I: usize = 512;
     const E: usize = 256;
@@ -175,17 +233,34 @@ fn moe_expert_gu_bench() {
     eprintln!("[moe-gu] Qwen4 形状 I=512 H=2048 E=256；带宽按 936 GB/s 定标");
     if std::env::var("OWL_GU_PROFILE").ok().as_deref() == Some("1") {
         // ncu 专用：BK=128 + T=5/entries=40/D=34 的单发（grid.y=256 生产形状）
-        let f = compile_kernel(&ctx, SRC_V1, ENTRY, Knobs { a_global: true, ..Default::default() });
+        let f = compile_kernel(
+            &ctx,
+            SRC_V1,
+            ENTRY,
+            Knobs {
+                a_global: true,
+                ..Default::default()
+            },
+        );
         set_off(&stream, 34, 40);
         let gx = (I / 32) as u32;
         let (n, e) = (40i32, E as i32);
         unsafe {
             stream
                 .launch_builder(&f)
-                .arg(&xp).arg(&op)
-                .arg(&wgp).arg(&sgp).arg(&zgp)
-                .arg(&wup).arg(&sup).arg(&zup)
-                .arg(&n).arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&e)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&wgp)
+                .arg(&sgp)
+                .arg(&zgp)
+                .arg(&wup)
+                .arg(&sup)
+                .arg(&zup)
+                .arg(&n)
+                .arg(&(I as i32))
+                .arg(&(H as i32))
+                .arg(&(groups as i32))
+                .arg(&e)
                 .arg(&yp)
                 .launch(LaunchConfig {
                     grid_dim: (gx, e as u32, 1),
@@ -204,31 +279,142 @@ fn moe_expert_gu_bench() {
     // NOMMA 只抽掉张量核；NOB 只抽掉权重字节。
     let variants: &[(String, Knobs)] = &[
         ("baseline v1 BK=128".into(), Knobs::default()),
-        ("v2 单级+预取 BK=256".into(), Knobs { v2: true, bk: 256, ..Default::default() }),
-        ("v2 +minCTA=5".into(), Knobs { v2: true, v2_cta: 5, ..Default::default() }),
-        ("v2 +minCTA=6".into(), Knobs { v2: true, v2_cta: 6, ..Default::default() }),
-        ("v2 +minCTA=8".into(), Knobs { v2: true, v2_cta: 8, ..Default::default() }),
-
-        ("BK=256 +A_global".into(), Knobs { bk: 256, a_global: true, ..Default::default() }),
-        ("BK=512 +A_global".into(), Knobs { bk: 512, a_global: true, ..Default::default() }),
-        ("BK=256 +A_global s3".into(), Knobs { bk: 256, a_global: true, stages: 3, ..Default::default() }),
-        ("NW=2 (BN=64) BK=128".into(), Knobs { nw: 2, ..Default::default() }),
-        ("NW=2 (BN=64) BK=64".into(), Knobs { nw: 2, bk: 64, ..Default::default() }),
-        ("NW=4 (BN=128) BK=64".into(), Knobs { nw: 4, bk: 64, ..Default::default() }),
-        ("W=8 NW=1 (BN=64)".into(), Knobs { warps: 8, ..Default::default() }),
-        ("W=4 NW=1 BK=256".into(), Knobs { bk: 256, ..Default::default() }),
-        ("NW=1 no-mma".into(), Knobs { nomma: true, ..Default::default() }),
-        ("NW=1 no-B".into(), Knobs { nob: true, ..Default::default() }),
-        ("NW=1 no-A".into(), Knobs { noa: true, ..Default::default() }),
-        ("NW=1 stub-deq".into(), Knobs { stub_deq: true, ..Default::default() }),
+        (
+            "v2 单级+预取 BK=256".into(),
+            Knobs {
+                v2: true,
+                bk: 256,
+                ..Default::default()
+            },
+        ),
+        (
+            "v2 +minCTA=5".into(),
+            Knobs {
+                v2: true,
+                v2_cta: 5,
+                ..Default::default()
+            },
+        ),
+        (
+            "v2 +minCTA=6".into(),
+            Knobs {
+                v2: true,
+                v2_cta: 6,
+                ..Default::default()
+            },
+        ),
+        (
+            "v2 +minCTA=8".into(),
+            Knobs {
+                v2: true,
+                v2_cta: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "BK=256 +A_global".into(),
+            Knobs {
+                bk: 256,
+                a_global: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "BK=512 +A_global".into(),
+            Knobs {
+                bk: 512,
+                a_global: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "BK=256 +A_global s3".into(),
+            Knobs {
+                bk: 256,
+                a_global: true,
+                stages: 3,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=2 (BN=64) BK=128".into(),
+            Knobs {
+                nw: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=2 (BN=64) BK=64".into(),
+            Knobs {
+                nw: 2,
+                bk: 64,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=4 (BN=128) BK=64".into(),
+            Knobs {
+                nw: 4,
+                bk: 64,
+                ..Default::default()
+            },
+        ),
+        (
+            "W=8 NW=1 (BN=64)".into(),
+            Knobs {
+                warps: 8,
+                ..Default::default()
+            },
+        ),
+        (
+            "W=4 NW=1 BK=256".into(),
+            Knobs {
+                bk: 256,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=1 no-mma".into(),
+            Knobs {
+                nomma: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=1 no-B".into(),
+            Knobs {
+                nob: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=1 no-A".into(),
+            Knobs {
+                noa: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "NW=1 stub-deq".into(),
+            Knobs {
+                stub_deq: true,
+                ..Default::default()
+            },
+        ),
     ];
     let mut out_by_variant: Vec<(String, Vec<u16>)> = Vec::new();
     for (label, k) in variants {
-        let (src, entry) = if k.v2 { (SRC_V2, ENTRY_V2) } else { (SRC_V1, ENTRY) };
+        let (src, entry) = if k.v2 {
+            (SRC_V2, ENTRY_V2)
+        } else {
+            (SRC_V1, ENTRY)
+        };
         let f = compile_kernel(&ctx, src, entry, *k);
         let bn = if k.v2 { 32 } else { 8 * k.nw * k.warps };
         let nthreads = 32 * k.warps;
-        let occ = f.occupancy_max_active_blocks_per_multiprocessor(nthreads as u32, 0, None).unwrap_or(0);
+        let occ = f
+            .occupancy_max_active_blocks_per_multiprocessor(nthreads as u32, 0, None)
+            .unwrap_or(0);
         let gx = (I / bn) as u32;
         let launch = |n: i32, e: i32| unsafe {
             let cfg = LaunchConfig {
@@ -239,21 +425,40 @@ fn moe_expert_gu_bench() {
             if k.v2 {
                 stream
                     .launch_builder(&f)
-                    .arg(&xp).arg(&op)
-                    .arg(&wgp).arg(&sgp).arg(&zgp)
-                    .arg(&wup).arg(&sup).arg(&zup)
-                    .arg(&n).arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&e)
-                    .arg(&srcp).arg(&0i32)
+                    .arg(&xp)
+                    .arg(&op)
+                    .arg(&wgp)
+                    .arg(&sgp)
+                    .arg(&zgp)
+                    .arg(&wup)
+                    .arg(&sup)
+                    .arg(&zup)
+                    .arg(&n)
+                    .arg(&(I as i32))
+                    .arg(&(H as i32))
+                    .arg(&(groups as i32))
+                    .arg(&e)
+                    .arg(&srcp)
+                    .arg(&0i32)
                     .arg(&yp)
                     .launch(cfg)
                     .expect("launch");
             } else {
                 stream
                     .launch_builder(&f)
-                    .arg(&xp).arg(&op)
-                    .arg(&wgp).arg(&sgp).arg(&zgp)
-                    .arg(&wup).arg(&sup).arg(&zup)
-                    .arg(&n).arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&e)
+                    .arg(&xp)
+                    .arg(&op)
+                    .arg(&wgp)
+                    .arg(&sgp)
+                    .arg(&zgp)
+                    .arg(&wup)
+                    .arg(&sup)
+                    .arg(&zup)
+                    .arg(&n)
+                    .arg(&(I as i32))
+                    .arg(&(H as i32))
+                    .arg(&(groups as i32))
+                    .arg(&e)
                     .arg(&yp)
                     .launch(cfg)
                     .expect("launch");
@@ -323,8 +528,14 @@ fn moe_expert_gu_bench() {
                     worst = worst.max((fx - fy).abs());
                 }
             }
-            eprintln!("[moe-gu] 对拍 {ta} vs {tb}: 不同 {diff}/{} 元素, max|Δ|={worst:.3e}", a.len());
-            assert_eq!(diff, 0, "变体必须与基线逐位一致（同一 k 序、同一 f16 舍入）");
+            eprintln!(
+                "[moe-gu] 对拍 {ta} vs {tb}: 不同 {diff}/{} 元素, max|Δ|={worst:.3e}",
+                a.len()
+            );
+            assert_eq!(
+                diff, 0,
+                "变体必须与基线逐位一致（同一 k 序、同一 f16 舍入）"
+            );
         }
     }
 }
@@ -421,7 +632,11 @@ extern "C" __global__ void owl_gu_dp4a_probe(
         },
     )
     .expect("nvrtc");
-    let f = ctx.load_module(ptx).expect("mod").load_function("owl_gu_dp4a_probe").expect("fn");
+    let f = ctx
+        .load_module(ptx)
+        .expect("mod")
+        .load_function("owl_gu_dp4a_probe")
+        .expect("fn");
 
     const H: usize = 2048;
     const I: usize = 512;
@@ -442,17 +657,29 @@ extern "C" __global__ void owl_gu_dp4a_probe(
     let mut off = unsafe { stream.alloc::<i32>(E + 1) }.unwrap();
     let mut y = unsafe { stream.alloc::<u16>(T * I) }.unwrap();
     let w: Vec<u8> = (0..E * I * (H / 2)).map(|i| (i as u8) ^ 0x5A).collect();
-    let sc: Vec<u16> = (0..E * I * groups).map(|i| half::bf16::from_f32(0.01 + (i % 7) as f32 * 1e-4).to_bits()).collect();
+    let sc: Vec<u16> = (0..E * I * groups)
+        .map(|i| half::bf16::from_f32(0.01 + (i % 7) as f32 * 1e-4).to_bits())
+        .collect();
     stream.memcpy_htod(&w, &mut q0).unwrap();
     stream.memcpy_htod(&w, &mut q1).unwrap();
     stream.memcpy_htod(&sc, &mut s0).unwrap();
     stream.memcpy_htod(&sc, &mut s1).unwrap();
-    stream.memcpy_htod(&vec![8u8; E * I * groups], &mut z0).unwrap();
-    stream.memcpy_htod(&vec![8u8; E * I * groups], &mut z1).unwrap();
-    stream.memcpy_htod(&vec![7i8; T * I * (H / 2)], &mut xe).unwrap();
-    stream.memcpy_htod(&vec![5i8; T * I * (H / 2)], &mut xo).unwrap();
+    stream
+        .memcpy_htod(&vec![8u8; E * I * groups], &mut z0)
+        .unwrap();
+    stream
+        .memcpy_htod(&vec![8u8; E * I * groups], &mut z1)
+        .unwrap();
+    stream
+        .memcpy_htod(&vec![7i8; T * I * (H / 2)], &mut xe)
+        .unwrap();
+    stream
+        .memcpy_htod(&vec![5i8; T * I * (H / 2)], &mut xo)
+        .unwrap();
     stream.memcpy_htod(&vec![0.01f32; T], &mut dx).unwrap();
-    stream.memcpy_htod(&vec![0i32; T * groups], &mut sumx).unwrap();
+    stream
+        .memcpy_htod(&vec![0i32; T * groups], &mut sumx)
+        .unwrap();
     let mut offv = vec![0i32; E + 1];
     for e in 0..E {
         offv[e + 1] = (e < D) as i32 * T as i32;
@@ -473,9 +700,21 @@ extern "C" __global__ void owl_gu_dp4a_probe(
     let launch = || unsafe {
         stream
             .launch_builder(&f)
-            .arg(&qp0).arg(&qp1).arg(&sp0).arg(&sp1).arg(&zp0).arg(&zp1)
-            .arg(&xep).arg(&xop).arg(&dxp).arg(&sxp).arg(&ofp)
-            .arg(&(I as i32)).arg(&(H as i32)).arg(&(groups as i32)).arg(&(E as i32))
+            .arg(&qp0)
+            .arg(&qp1)
+            .arg(&sp0)
+            .arg(&sp1)
+            .arg(&zp0)
+            .arg(&zp1)
+            .arg(&xep)
+            .arg(&xop)
+            .arg(&dxp)
+            .arg(&sxp)
+            .arg(&ofp)
+            .arg(&(I as i32))
+            .arg(&(H as i32))
+            .arg(&(groups as i32))
+            .arg(&(E as i32))
             .arg(&yp)
             .launch(LaunchConfig {
                 grid_dim: ((I / 4) as u32, E as u32, 1),
@@ -484,12 +723,16 @@ extern "C" __global__ void owl_gu_dp4a_probe(
             })
             .expect("launch");
     };
-    for _ in 0..5 { launch(); }
+    for _ in 0..5 {
+        launch();
+    }
     stream.synchronize().unwrap();
     let mut best = f64::MAX;
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
-        for _ in 0..100 { launch(); }
+        for _ in 0..100 {
+            launch();
+        }
         stream.synchronize().unwrap();
         best = best.min(t0.elapsed().as_secs_f64());
     }

@@ -534,13 +534,7 @@ impl Attention {
             }
         }
         // ② v2 伪序列(verify 面;`fi`/`prefill` 两臂不许偷跑)
-        if self.window == 0
-            && tokens <= 16
-            && !matches!(
-                varm,
-                owl_shared::config::VerifyArm::Fi
-            )
-        {
+        if self.window == 0 && tokens <= 16 && !matches!(varm, owl_shared::config::VerifyArm::Fi) {
             if let (Some(s2), Some(bt8)) = (ctx.attn_v2.as_ref(), ctx.v2_bt8.as_ref()) {
                 if s2.seqs == tokens {
                     return PrefillArm::VerifyV2 { pol, s2, bt8 };

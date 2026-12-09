@@ -1,4 +1,4 @@
-//! F2 第一片逐位门：shared down（W4A16 g32）epilogue `add_shared` 
+//! F2 第一片逐位门：shared down（W4A16 g32）epilogue `add_shared`
 //! vs 旧 `owl_dense_gemm_w4a16_g32_f16` + `owl_add_shared_gated_f16`。
 //!
 //! 跑法：
@@ -107,14 +107,27 @@ fn dense_g32_add_shared_matches_chain() {
     unsafe {
         stream
             .launch_builder(&f_old)
-            .arg(&xp).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&n).arg(&rows).arg(&cols).arg(&groups).arg(&shp)
-            .launch(cfg).expect("old dense");
+            .arg(&xp)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&n)
+            .arg(&rows)
+            .arg(&cols)
+            .arg(&groups)
+            .arg(&shp)
+            .launch(cfg)
+            .expect("old dense");
         stream
             .launch_builder(&f_add)
-            .arg(&rp).arg(&shp).arg(&sgp)
-            .arg(&(SG_STRIDE as i32)).arg(&(SG_COL as i32))
-            .arg(&T).arg(&ROWS).arg(&refp)
+            .arg(&rp)
+            .arg(&shp)
+            .arg(&sgp)
+            .arg(&(SG_STRIDE as i32))
+            .arg(&(SG_COL as i32))
+            .arg(&T)
+            .arg(&ROWS)
+            .arg(&refp)
             .launch(LaunchConfig {
                 grid_dim: (((T * ROWS).div_ceil(256 * 8)) as u32, 1, 1),
                 block_dim: (256, 1, 1),
@@ -123,12 +136,21 @@ fn dense_g32_add_shared_matches_chain() {
             .expect("add_shared");
         stream
             .launch_builder(&f_new)
-            .arg(&xp).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&n).arg(&rows).arg(&cols).arg(&groups)
-            .arg(&rp).arg(&sgp)
-            .arg(&(SG_STRIDE as i32)).arg(&(SG_COL as i32))
+            .arg(&xp)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&n)
+            .arg(&rows)
+            .arg(&cols)
+            .arg(&groups)
+            .arg(&rp)
+            .arg(&sgp)
+            .arg(&(SG_STRIDE as i32))
+            .arg(&(SG_COL as i32))
             .arg(&newp)
-            .launch(cfg).expect("fused");
+            .launch(cfg)
+            .expect("fused");
     }
     stream.synchronize().unwrap();
     let mut a = vec![0u16; T * ROWS];
@@ -152,5 +174,3 @@ fn dense_g32_add_shared_matches_chain() {
     }
     assert_eq!(bad, 0, "F2 down+add_shared 与旧链不逐位一致");
 }
-
-

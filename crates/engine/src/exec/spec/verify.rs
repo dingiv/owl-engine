@@ -574,9 +574,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let nb_total = bt8_f.len() / block.len();
                 if stride == 0 || nb_total < stride {
                     return Err(ModelError::EngineInvariant {
-                        what: format!(
-                            "QSA verify: bt8 宽 {nb_total} < 池 stride {stride}"
-                        ),
+                        what: format!("QSA verify: bt8 宽 {nb_total} < 池 stride {stride}"),
                     });
                 }
                 // QSA carry 的 S = 并发序列数（单卡 = 1），不是 verify 行数：
@@ -585,11 +583,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let seq_lens: Vec<usize> = vec![pos + block.len()];
                 let qstart: Vec<usize> = vec![0, block.len()];
                 let meta = owl_models::layers::qwen4_qsa::paged::build_metadata(
-                    qcfg,
-                    &seq_lens,
-                    &qstart,
-                    &flat,
-                    stride,
+                    qcfg, &seq_lens, &qstart, &flat, stride,
                 )
                 .map_err(|e| ModelError::EngineInvariant {
                     what: format!("QSA verify meta: {e}"),
@@ -623,10 +617,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     wgroup,
                     wslot,
                     wpos,
-                    meta.seq_base
-                        .iter()
-                        .map(|&v| f32::from_bits(v))
-                        .collect(),
+                    meta.seq_base.iter().map(|&v| f32::from_bits(v)).collect(),
                     qstart.iter().map(|&v| f32::from_bits(v as u32)).collect(),
                     bt_u32,
                     flat,
@@ -652,16 +643,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let mut ple_slots_v: Vec<f32> = Vec::new();
             let t_ple0 = std::time::Instant::now();
             if vg.has_input("ple_emb") {
-                let blk = vg.input_block("ple_emb").ok_or_else(|| {
-                    ModelError::EngineInvariant {
+                let blk = vg
+                    .input_block("ple_emb")
+                    .ok_or_else(|| ModelError::EngineInvariant {
                         what: "PLE verify: 图声明了 ple_emb 槽却取不到块".into(),
-                    }
-                })?;
-                let rt = self.device.dev.ple.as_ref().ok_or_else(|| {
-                    ModelError::EngineInvariant {
-                        what: "PLE verify: 图槽在场但引擎没有 PLE 运行时".into(),
-                    }
-                })?;
+                    })?;
+                let rt =
+                    self.device
+                        .dev
+                        .ple
+                        .as_ref()
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: "PLE verify: 图槽在场但引擎没有 PLE 运行时".into(),
+                        })?;
                 let (context, need) = {
                     let act = self.ingress.active_turn()?;
                     let plen = act.prompt_ids.len();
@@ -678,9 +672,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     for back in (1..=need).rev() {
                         ctx_ids.push(if pos >= back {
                             hist(pos - back).ok_or_else(|| ModelError::EngineInvariant {
-                                what: format!(
-                                    "PLE verify: 历史缺 token（pos={pos} back={back}）"
-                                ),
+                                what: format!("PLE verify: 历史缺 token（pos={pos} back={back}）"),
                             })?
                         } else {
                             eos

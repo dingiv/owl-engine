@@ -47,7 +47,15 @@ fn mk_z(rows: usize, cols: usize) -> Vec<u32> {
         .map(|i| ((i as u32).wrapping_mul(0x9E37_79B1)) & 0x8888_8888)
         .collect()
 }
-fn cpu_ref(w: &[u8], s: &[u16], z: &[u32], x: &[u16], rows: usize, cols: usize, m: usize) -> Vec<f32> {
+fn cpu_ref(
+    w: &[u8],
+    s: &[u16],
+    z: &[u32],
+    x: &[u16],
+    rows: usize,
+    cols: usize,
+    m: usize,
+) -> Vec<f32> {
     let groups = cols / 32;
     let mut y = vec![0f32; m * rows];
     for t in 0..m {
@@ -103,37 +111,65 @@ fn run_ksplit(
     let (yp, _) = d_y.device_ptr(stream);
     let fk = compile(ctx, "owl_dense_gemm_w4a16_g32_ksplit_f16");
     let fr = compile(ctx, "owl_dense_gemm_w4a16_g32_ksplit_reduce_f16");
-    let (rows_i, cols_i, m_i, groups_i, ks_i, mode_i) =
-        (rows as i32, cols as i32, m as i32, groups as i32, ksplit as i32, if silu { 1i32 } else { 0i32 });
+    let (rows_i, cols_i, m_i, groups_i, ks_i, mode_i) = (
+        rows as i32,
+        cols as i32,
+        m as i32,
+        groups as i32,
+        ksplit as i32,
+        if silu { 1i32 } else { 0i32 },
+    );
     let fire = || unsafe {
         stream
             .launch_builder(&fk)
-            .arg(&xp).arg(&wp).arg(&sp).arg(&zp)
-            .arg(&m_i).arg(&rows_i).arg(&cols_i).arg(&groups_i)
-            .arg(&ks_i).arg(&pp)
+            .arg(&xp)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp)
+            .arg(&m_i)
+            .arg(&rows_i)
+            .arg(&cols_i)
+            .arg(&groups_i)
+            .arg(&ks_i)
+            .arg(&pp)
             .launch(LaunchConfig {
                 grid_dim: ((rows / 32) as u32, ksplit as u32, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
-            }).unwrap();
+            })
+            .unwrap();
         stream
             .launch_builder(&fr)
-            .arg(&pp).arg(&m_i).arg(&rows_i).arg(&ks_i)
-            .arg(&mode_i).arg(&escale).arg(&yp)
+            .arg(&pp)
+            .arg(&m_i)
+            .arg(&rows_i)
+            .arg(&ks_i)
+            .arg(&mode_i)
+            .arg(&escale)
+            .arg(&yp)
             .launch(LaunchConfig {
                 grid_dim: ((m * rows).div_ceil(256) as u32, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
-            }).unwrap();
+            })
+            .unwrap();
     };
-    for _ in 0..5 { fire(); }
+    for _ in 0..5 {
+        fire();
+    }
     stream.synchronize().unwrap();
     let mut best = f64::MAX;
     for _ in 0..5 {
-        let start = ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).unwrap();
-        let end = ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).unwrap();
+        let start = ctx
+            .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
+            .unwrap();
+        let end = ctx
+            .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
+            .unwrap();
         start.record(stream).unwrap();
-        for _ in 0..100 { fire(); }
+        for _ in 0..100 {
+            fire();
+        }
         end.record(stream).unwrap();
         best = best.min(start.elapsed_ms(&end).unwrap() as f64 * 1e3 / 100.0);
     }
@@ -161,8 +197,15 @@ fn dense_g32_ksplit_parity() {
         .collect();
     let want = cpu_ref(&w, &s, &z, &x, rows, cols, m);
     let (got, _) = run_ksplit(&ctx, &stream, rows, cols, m, ksplit, false, 0.0);
-    let got: Vec<f32> = got.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
-    let d = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let got: Vec<f32> = got
+        .iter()
+        .map(|b| half::f16::from_bits(*b).to_f32())
+        .collect();
+    let d = want
+        .iter()
+        .zip(&got)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
     let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
     eprintln!("[g32-ksplit parity] max|Δ|={d:.3e} rel={:.2e}", d / scale);
     assert!(d / scale < 2e-3, "g32 ksplit 数值门失败");
@@ -177,20 +220,23 @@ fn dense_g32_ksplit_devtime() {
     let ctx = CudaContext::new(ord).expect("ctx");
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
-    let shapes: &[(usize, usize, &str)] = &[
-        (1024, 2048, "shared gate_up"),
-        (256, 8192, "hc down"),
-    ];
+    let shapes: &[(usize, usize, &str)] = &[(1024, 2048, "shared gate_up"), (256, 8192, "hc down")];
     for &(rows, cols, tag) in shapes {
         let bytes = (rows * cols / 2 + rows * (cols / 32) * 2) as f64;
         let ksplit = if cols >= 8192 { 16 } else { 8 };
         let (_, us) = run_ksplit(&ctx, &stream, rows, cols, 5, ksplit, false, 0.0);
         let gbs = bytes / (us * 1e-6) / 1e9;
-        eprintln!("{tag:>16} ksplit{ksplit} {us:7.2} {gbs:9.1} {:8.1}%", 100.0 * gbs / 1008.0);
+        eprintln!(
+            "{tag:>16} ksplit{ksplit} {us:7.2} {gbs:9.1} {:8.1}%",
+            100.0 * gbs / 1008.0
+        );
         if tag == "hc down" {
             let (_, us) = run_ksplit(&ctx, &stream, rows, cols, 5, ksplit, true, 0.25);
             let gbs = bytes / (us * 1e-6) / 1e9;
-            eprintln!("{tag:>16} ksplit{ksplit} {us:7.2} {gbs:9.1} {:8.1}% silu", 100.0 * gbs / 1008.0);
+            eprintln!(
+                "{tag:>16} ksplit{ksplit} {us:7.2} {gbs:9.1} {:8.1}% silu",
+                100.0 * gbs / 1008.0
+            );
         }
     }
 }

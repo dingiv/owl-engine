@@ -523,8 +523,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         }
         // **宿主快照块回补**：turn 已收尾，这里没有首 token 在等；每次只补
         // 两块，避免把 1.2 GiB 的落页成本一次塞进尾延迟。
-        if release.kind == ReleaseKind::TurnEnd {
-        }
+        if release.kind == ReleaseKind::TurnEnd {}
         Ok(StoreOutcome::default())
     }
 

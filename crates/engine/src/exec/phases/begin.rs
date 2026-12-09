@@ -109,11 +109,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             None => true,
             Some(i) => {
                 let k = &self.boot.cfg.knobs;
-                let view_only = matches!(k.env.attn.decode_arm, owl_shared::config::DecodeArm::OwlV2)
-                    && matches!(
-                        k.env.attn.verify_arm,
-                        owl_shared::config::VerifyArm::OwlV2 | owl_shared::config::VerifyArm::Fi
-                    );
+                let view_only =
+                    matches!(k.env.attn.decode_arm, owl_shared::config::DecodeArm::OwlV2)
+                        && matches!(
+                            k.env.attn.verify_arm,
+                            owl_shared::config::VerifyArm::OwlV2
+                                | owl_shared::config::VerifyArm::Fi
+                        );
                 if !view_only {
                     return Err(ModelError::EngineInvariant {
                         what: format!(

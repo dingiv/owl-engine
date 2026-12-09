@@ -173,13 +173,25 @@ fn moe_expert_gu_bandwidth() {
         let mut l = || unsafe {
             stream
                 .launch_builder(&f_ref)
-                .arg(&w0p).arg(&n4).arg(&outp)
-                .launch(LaunchConfig { grid_dim: (gx, 1, 1), block_dim: (bd, 1, 1), shared_mem_bytes: 0 })
+                .arg(&w0p)
+                .arg(&n4)
+                .arg(&outp)
+                .launch(LaunchConfig {
+                    grid_dim: (gx, 1, 1),
+                    block_dim: (bd, 1, 1),
+                    shared_mem_bytes: 0,
+                })
                 .expect("launch");
             stream
                 .launch_builder(&f_ref)
-                .arg(&w1p).arg(&n4).arg(&outp)
-                .launch(LaunchConfig { grid_dim: (gx, 1, 1), block_dim: (bd, 1, 1), shared_mem_bytes: 0 })
+                .arg(&w1p)
+                .arg(&n4)
+                .arg(&outp)
+                .launch(LaunchConfig {
+                    grid_dim: (gx, 1, 1),
+                    block_dim: (bd, 1, 1),
+                    shared_mem_bytes: 0,
+                })
                 .expect("launch");
         };
         let us = time(&mut l, 100);
@@ -193,8 +205,12 @@ fn moe_expert_gu_bandwidth() {
         let mut l = || unsafe {
             stream
                 .launch_builder(&f_tile)
-                .arg(&w0p).arg(&w1p)
-                .arg(&(I as i32)).arg(&(H as i32)).arg(&(bk as i32)).arg(&outp)
+                .arg(&w0p)
+                .arg(&w1p)
+                .arg(&(I as i32))
+                .arg(&(H as i32))
+                .arg(&(bk as i32))
+                .arg(&outp)
                 .launch(LaunchConfig {
                     grid_dim: ((I / 32) as u32, D as u32, 1),
                     block_dim: (128, 1, 1),
@@ -208,8 +224,8 @@ fn moe_expert_gu_bandwidth() {
 
     // ③ down 投影形状（rows=2048 out, cols=512 k）：生产档 vs 候选档
     {
-        const DR: usize = 2048;   // down 的输出行（H）
-        const DC: usize = 512;    // down 的 K（intermediate）
+        const DR: usize = 2048; // down 的输出行（H）
+        const DC: usize = 512; // down 的 K（intermediate）
         let db = 2.0 * D as f64 * (DR * DC / 2) as f64; // 两个 bank？down 只有一个矩阵
         let db1 = D as f64 * (DR * DC / 2) as f64;
         let _ = db;
@@ -219,8 +235,12 @@ fn moe_expert_gu_bandwidth() {
             let mut l = || unsafe {
                 stream
                     .launch_builder(&f_dyn)
-                    .arg(&w0p).arg(&w1p)
-                    .arg(&(DR as i32)).arg(&(DC as i32)).arg(&(bn as i32)).arg(&(bk as i32))
+                    .arg(&w0p)
+                    .arg(&w1p)
+                    .arg(&(DR as i32))
+                    .arg(&(DC as i32))
+                    .arg(&(bn as i32))
+                    .arg(&(bk as i32))
                     .arg(&outp)
                     .launch(LaunchConfig {
                         grid_dim: ((DR / bn) as u32, D as u32, 1),

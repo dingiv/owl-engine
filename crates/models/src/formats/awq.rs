@@ -1132,7 +1132,11 @@ mod tests {
                 .map(|i| (i as u32).wrapping_mul(seed) as i32 ^ 0x5a5a)
                 .collect()
         };
-        let (pq, pk, pv) = (mk(o_q, 0x0BB6_7AE1), mk(o_k, 0x9E37_79B1), mk(o_v, 0x85EB_CA77));
+        let (pq, pk, pv) = (
+            mk(o_q, 0x0BB6_7AE1),
+            mk(o_k, 0x9E37_79B1),
+            mk(o_v, 0x85EB_CA77),
+        );
         let mk_scales = |n: usize| f32_to_bf16_bytes(&vec![0.25f32; n]);
         let mk_zp = |n: usize| vec![0i32; n];
         for (name, file, out, packed) in [
@@ -1189,7 +1193,12 @@ mod tests {
                 "窗口 [{off},{}) 应可直写",
                 off + len
             );
-            assert_eq!(got, want[off * 4..(off + len) * 4], "窗口 [{off},{}) 字节不一致", off + len);
+            assert_eq!(
+                got,
+                want[off * 4..(off + len) * 4],
+                "窗口 [{off},{}) 字节不一致",
+                off + len
+            );
         }
         // 派生件元素数（合并后 out 口径）。合并键的 `elem_len` 由**层声明**负责
         // （源不猜：合成键没有单一 mmap 条目可量），这里只钉数据面尺寸。

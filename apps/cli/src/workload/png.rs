@@ -160,8 +160,7 @@ pub fn data_url_png(w: u32, h: u32, rgb: (u8, u8, u8)) -> String {
 /// 真图不生成、不重编码:客户端字节流就当 OpenAI 载荷体（PNG/JPEG 都可，
 /// 由服务端 `image` crate 解码）。
 pub fn data_url_file(path: &std::path::Path) -> Result<String, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("读图片 {} 失败: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("读图片 {} 失败: {e}", path.display()))?;
     Ok(format!("data:image/png;base64,{}", base64(&bytes)))
 }
 

@@ -171,33 +171,59 @@ fn hc_up_mix_gate_and_bench() {
         let gemm_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_gemm)
-                .arg(&lp).arg(&wp).arg(&sp).arg(&zpp)
-                .arg(&ti).arg(&rows_i).arg(&(K as i32)).arg(&gi)
+                .arg(&lp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zpp)
+                .arg(&ti)
+                .arg(&rows_i)
+                .arg(&(K as i32))
+                .arg(&gi)
                 .arg(&up)
-                .launch(cfg_gemm).expect("up gemm t");
+                .launch(cfg_gemm)
+                .expect("up gemm t");
         });
         let mix_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_mix)
-                .arg(&xp).arg(&up).arg(&wjp).arg(&i1p)
-                .arg(&tu).arg(&hu).arg(&hcu)
+                .arg(&xp)
+                .arg(&up)
+                .arg(&wjp)
+                .arg(&i1p)
+                .arg(&tu)
+                .arg(&hu)
+                .arg(&hcu)
                 .arg(&rp)
-                .launch(cfg_mix).expect("mix t");
+                .launch(cfg_mix)
+                .expect("mix t");
         });
         let um_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_new)
-                .arg(&lp).arg(&wp).arg(&sp).arg(&zpp).arg(&xp).arg(&wjp)
-                .arg(&ti).arg(&hi).arg(&i2p).arg(&np)
-                .launch(cfg_new).expect("up_mix t");
+                .arg(&lp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zpp)
+                .arg(&xp)
+                .arg(&wjp)
+                .arg(&ti)
+                .arg(&hi)
+                .arg(&i2p)
+                .arg(&np)
+                .launch(cfg_new)
+                .expect("up_mix t");
         });
         let inj_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_inj)
-                .arg(&xp).arg(&wjp)
-                .arg(&tu).arg(&hu).arg(&hcu)
+                .arg(&xp)
+                .arg(&wjp)
+                .arg(&tu)
+                .arg(&hu)
+                .arg(&hcu)
                 .arg(&i2p)
-                .launch(cfg_inj).expect("inject t");
+                .launch(cfg_inj)
+                .expect("inject t");
         });
         eprintln!("[f3] t={t} 分件: up_gemm {gemm_us:.2} + mix_inject {mix_us:.2} = {:.2} | up_mix+inject 单发 {um_us:.2}（inject 单独 {inj_us:.2}）",
                   gemm_us + mix_us);
@@ -205,24 +231,46 @@ fn hc_up_mix_gate_and_bench() {
         let old_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_gemm)
-                .arg(&lp).arg(&wp).arg(&sp).arg(&zpp)
-                .arg(&ti).arg(&rows_i).arg(&(K as i32)).arg(&gi)
+                .arg(&lp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zpp)
+                .arg(&ti)
+                .arg(&rows_i)
+                .arg(&(K as i32))
+                .arg(&gi)
                 .arg(&up)
-                .launch(cfg_gemm).expect("up gemm");
+                .launch(cfg_gemm)
+                .expect("up gemm");
             stream
                 .launch_builder(&f_mix)
-                .arg(&xp).arg(&up).arg(&wjp).arg(&i1p)
-                .arg(&tu).arg(&hu).arg(&hcu)
+                .arg(&xp)
+                .arg(&up)
+                .arg(&wjp)
+                .arg(&i1p)
+                .arg(&tu)
+                .arg(&hu)
+                .arg(&hcu)
                 .arg(&rp)
-                .launch(cfg_mix).expect("mix_inject");
+                .launch(cfg_mix)
+                .expect("mix_inject");
         });
         // 新链（**单发**：up+mix 与 inject 并发在两个 warp 组）
         let new_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_new)
-                .arg(&lp).arg(&wp).arg(&sp).arg(&zpp).arg(&xp).arg(&wjp)
-                .arg(&ti).arg(&hi).arg(&i2p).arg(&np)
-                .launch(cfg_new).expect("up_mix");
+                .arg(&lp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zpp)
+                .arg(&xp)
+                .arg(&wjp)
+                .arg(&ti)
+                .arg(&hi)
+                .arg(&i2p)
+                .arg(&np)
+                .launch(cfg_new)
+                .expect("up_mix");
         });
         stream.synchronize().unwrap();
 

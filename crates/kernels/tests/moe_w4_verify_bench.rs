@@ -74,7 +74,11 @@ fn moe_w4_verify_t8_bench() {
     // 64 个 active expert，各 1 个 dispatch 行：off = [0,1,...,64,64...]
     let mut off_h = vec![0f32; E + 1];
     for e in 0..E {
-        off_h[e + 1] = if e < ACTIVE { (e + 1) as f32 } else { SLOTS as f32 };
+        off_h[e + 1] = if e < ACTIVE {
+            (e + 1) as f32
+        } else {
+            SLOTS as f32
+        };
     }
     let off = res.upload(&{
         let mut b = Vec::new();

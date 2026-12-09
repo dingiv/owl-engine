@@ -205,7 +205,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         dbg,
                         self.boot.cfg.knobs.vision_graph,
                     )
-                        .await?,
+                    .await?,
                     None,
                 ),
                 Some(p) if vision_tp => {
@@ -214,15 +214,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     // rank1 入队，撞 5s 自旋超时）。
                     let (r0, r1) = crate::exec::join2(
                         prepare_vlm_rank(
-                        dev,
-                        cache0,
-                        &ids,
-                        &images,
-                        &positions,
-                        cached_start,
-                        dbg,
-                        self.boot.cfg.knobs.vision_graph,
-                    ),
+                            dev,
+                            cache0,
+                            &ids,
+                            &images,
+                            &positions,
+                            cached_start,
+                            dbg,
+                            self.boot.cfg.knobs.vision_graph,
+                        ),
                         prepare_vlm_rank(
                             p,
                             cache1,
@@ -241,18 +241,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     // **peer 权威塔**：rank1 tower 实测更快（83 vs 192ms），
                     // 且 rank0 是关键路径。peer 备料后 D2H→H2D 广播 merged；
                     // rank0 不再跑塔/不再维护图像缓存。
-                    let peer_prep =
-                        prepare_vlm_rank(
-                            p,
-                            cache1,
-                            &ids,
-                            &images,
-                            &positions,
-                            cached_start,
-                            dbg,
-                            self.boot.cfg.knobs.vision_graph,
-                        )
-                            .await?;
+                    let peer_prep = prepare_vlm_rank(
+                        p,
+                        cache1,
+                        &ids,
+                        &images,
+                        &positions,
+                        cached_start,
+                        dbg,
+                        self.boot.cfg.knobs.vision_graph,
+                    )
+                    .await?;
                     let dev_prep = broadcast_vlm_from_peer(dev, p, &peer_prep).await?;
                     (dev_prep, Some(peer_prep))
                 }
@@ -533,8 +532,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let snap_slots = self.boot.cfg.knobs.snap_device_slots.max(1);
             let total_chunks = prompt_len.div_ceil(chunk).max(1);
             let every = crate::exec::phases::anchor_every(total_chunks, snap_slots);
-            let cadence = self.boot.cfg.knobs.snap_density_pages == 0
-                && prefill_bnd.is_multiple_of(every);
+            let cadence =
+                self.boot.cfg.knobs.snap_density_pages == 0 && prefill_bnd.is_multiple_of(every);
             let snap_keep = last_boundary || cadence || msg_snap || evict_snap || img_end_snap;
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
             // 廉价边界只攒身份/页号，不触发 D2H；下次完整召回前一次补齐。

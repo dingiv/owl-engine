@@ -547,8 +547,8 @@ pub fn fold_layer(
     if replay3 {
         // conv3 单发已做完全部 q/k/v state 副作用;root 布局 = 2/层。
         roots.push(conv_replay3(
-            &rec8[0], &rec8[1], &rec8[2], &w_q, &w_k, &w_v, conv, conv_out, slots, cu, m1,
-            key_dim, key_dim, value_dim, true,
+            &rec8[0], &rec8[1], &rec8[2], &w_q, &w_k, &w_v, conv, conv_out, slots, cu, m1, key_dim,
+            key_dim, value_dim, true,
         ));
     } else {
         // conv 三段重放(状态副作用;输出弃 —— 递推吃记录,不消费重放输出)
@@ -805,7 +805,6 @@ impl GatedDeltaNet {
     pub fn fold_replay3(&self) -> bool {
         !self.act_silu && self.hk_dim == 128 && self.hv_dim == 128
     }
-
 
     pub fn new<'a>(
         nk: usize,
@@ -3613,12 +3612,54 @@ mod f16_tests {
     ) {
         let nt = t.div_ceil(owl_kernels::family::gdn_chunked::BT);
         let zero = vec![0f32; nv * kd * vd];
-        let qb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(qv)).await.unwrap();
-        let kb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(kv)).await.unwrap();
-        let vb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv, vd]), &hbytes(vv)).await.unwrap();
-        let gb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(gv)).await.unwrap();
-        let bb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(bv)).await.unwrap();
-        let sb_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![nv, kd, vd]), &f32b(&zero)).await.unwrap();
+        let qb = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nk, kd]),
+            &hbytes(qv)
+        )
+        .await
+        .unwrap();
+        let kb = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nk, kd]),
+            &hbytes(kv)
+        )
+        .await
+        .unwrap();
+        let vb = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv, vd]),
+            &hbytes(vv)
+        )
+        .await
+        .unwrap();
+        let gb = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv]),
+            &hbytes(gv)
+        )
+        .await
+        .unwrap();
+        let bb = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv]),
+            &hbytes(bv)
+        )
+        .await
+        .unwrap();
+        let sb_b = owl_iface::htod!(
+            gpu,
+            Dtype::F32,
+            &crate::contract::Shape::from(vec![nv, kd, vd]),
+            &f32b(&zero)
+        )
+        .await
+        .unwrap();
         // 序列表槽：i64 内容按 **U32 字**承载（声明面 = U32）
         let tbl_bytes = owl_kernels::family::gdn_chunked::table_host_bytes(t, nt);
         let tb = owl_iface::htod!(
@@ -3654,7 +3695,10 @@ mod f16_tests {
             .collect();
         let (tag, d_o, d_s) = (prec.as_str(), out_b, st_b);
         let amp = out_a.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!(amp > 1e-3, "[{tag}] 输出幅度 {amp:.3e} 太小 —— 门没有区分力");
+        assert!(
+            amp > 1e-3,
+            "[{tag}] 输出幅度 {amp:.3e} 太小 —— 门没有区分力"
+        );
         let maxd = |a: &[f32], b: &[f32]| {
             a.iter()
                 .zip(b)
@@ -3666,8 +3710,18 @@ mod f16_tests {
             maxd(&d_o, out_a),
             maxd(&d_s, st_a)
         );
-        assert_close_rel(&d_o, out_a, tol, &format!("[{tag}] chunked vs varlen (out)"));
-        assert_close_rel(&d_s, st_a, tol, &format!("[{tag}] chunked vs varlen (state)"));
+        assert_close_rel(
+            &d_o,
+            out_a,
+            tol,
+            &format!("[{tag}] chunked vs varlen (out)"),
+        );
+        assert_close_rel(
+            &d_s,
+            st_a,
+            tol,
+            &format!("[{tag}] chunked vs varlen (state)"),
+        );
     }
 
     /// **GPU 门（2026-12-07）：Qwen4 形状 (nk=16,nv=32,kd=vd=128) 的
@@ -3697,16 +3751,60 @@ mod f16_tests {
         let vv: Vec<f32> = (0..t * nv * vd).map(|_| rnd() * 1.0).collect();
         let bv: Vec<f32> = (0..t * nv).map(|_| rnd().abs()).collect();
         // g = 衰减门（nats 负域；浅域 ⇒ 状态不早衰，输出有量级）
-        let gv: Vec<f32> = (0..t * nv).map(|i| -((i % 17) as f32) * 0.01 - 0.002).collect();
+        let gv: Vec<f32> = (0..t * nv)
+            .map(|i| -((i % 17) as f32) * 0.01 - 0.002)
+            .collect();
         let zero = vec![0f32; nv * kd * vd];
 
         // ---- 臂 A：varlen 递推 ----
-        let qa = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&qv)).await.unwrap();
-        let ka = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&kv)).await.unwrap();
-        let va = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv, vd]), &hbytes(&vv)).await.unwrap();
-        let ga = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&gv)).await.unwrap();
-        let ba = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&bv)).await.unwrap();
-        let sa_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![nv, kd, vd]), &f32b(&zero)).await.unwrap();
+        let qa = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nk, kd]),
+            &hbytes(&qv)
+        )
+        .await
+        .unwrap();
+        let ka = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nk, kd]),
+            &hbytes(&kv)
+        )
+        .await
+        .unwrap();
+        let va = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv, vd]),
+            &hbytes(&vv)
+        )
+        .await
+        .unwrap();
+        let ga = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv]),
+            &hbytes(&gv)
+        )
+        .await
+        .unwrap();
+        let ba = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv]),
+            &hbytes(&bv)
+        )
+        .await
+        .unwrap();
+        let sa_b = owl_iface::htod!(
+            gpu,
+            Dtype::F32,
+            &crate::contract::Shape::from(vec![nv, kd, vd]),
+            &f32b(&zero)
+        )
+        .await
+        .unwrap();
         let sa = TensorOps::of_block(sa_b.id, Dtype::F32, vec![nv, kd, vd]);
         let (qa, ka, va, ga, ba) = (
             TensorOps::of_block(qa.id, Dtype::F16, vec![t, nk, kd]),
@@ -3720,10 +3818,25 @@ mod f16_tests {
         // cu_seqlens 同为 F32 线格式（同 slots 律）
         let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
         let ya = recurrence_varlen(
-            &qa, &ka, &va, &ga, &ba, &sa, None, &sl, &cu, t, nv, nk, kd, vd,
+            &qa,
+            &ka,
+            &va,
+            &ga,
+            &ba,
+            &sa,
+            None,
+            &sl,
+            &cu,
+            t,
+            nv,
+            nk,
+            kd,
+            vd,
             1.0 / (kd as f32).sqrt(),
         );
-        let ya = crate::interpreters::eval_ops(ya.step(), &mut gpu).await.unwrap();
+        let ya = crate::interpreters::eval_ops(ya.step(), &mut gpu)
+            .await
+            .unwrap();
         let mut obuf = vec![0u8; t * nv * vd * 2];
         gpu.dtoh(&ya, &mut obuf).await.unwrap();
         let out_a = unhalf(&obuf);
@@ -3735,12 +3848,18 @@ mod f16_tests {
             .collect();
 
         // ---- 臂 B：chunked 六核（同输入、零初态；两档中间量精度都跑）----
-        for (prec, tol) in [
-            (GdnPrecision::F16, 2e-3),
-            (GdnPrecision::Bf16, 1.5e-2),
-        ] {
+        for (prec, tol) in [(GdnPrecision::F16, 2e-3), (GdnPrecision::Bf16, 1.5e-2)] {
             chunked_vs_varlen_case(
-                &mut gpu, &qv, &kv, &vv, &bv, &gv, (t, nk, nv, kd, vd), &out_a, &st_a, prec,
+                &mut gpu,
+                &qv,
+                &kv,
+                &vv,
+                &bv,
+                &gv,
+                (t, nk, nv, kd, vd),
+                &out_a,
+                &st_a,
+                prec,
                 tol,
             )
             .await;
@@ -3768,16 +3887,60 @@ mod f16_tests {
         let kv: Vec<f32> = (0..t * nk * kd).map(|_| rnd() * 0.5).collect();
         let vv: Vec<f32> = (0..t * nv * vd).map(|_| rnd() * 1.0).collect();
         let bv: Vec<f32> = (0..t * nv).map(|_| rnd().abs()).collect();
-        let gv: Vec<f32> = (0..t * nv).map(|i| -((i % 17) as f32) * 0.01 - 0.002).collect();
+        let gv: Vec<f32> = (0..t * nv)
+            .map(|i| -((i % 17) as f32) * 0.01 - 0.002)
+            .collect();
         let zero = vec![0f32; nv * kd * vd];
 
         // ---- 参考：varlen 一次跑 128 ----
-        let qa = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&qv)).await.unwrap();
-        let ka = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nk, kd]), &hbytes(&kv)).await.unwrap();
-        let va = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv, vd]), &hbytes(&vv)).await.unwrap();
-        let ga = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&gv)).await.unwrap();
-        let ba = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![t, nv]), &hbytes(&bv)).await.unwrap();
-        let sa_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![nv, kd, vd]), &f32b(&zero)).await.unwrap();
+        let qa = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nk, kd]),
+            &hbytes(&qv)
+        )
+        .await
+        .unwrap();
+        let ka = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nk, kd]),
+            &hbytes(&kv)
+        )
+        .await
+        .unwrap();
+        let va = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv, vd]),
+            &hbytes(&vv)
+        )
+        .await
+        .unwrap();
+        let ga = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv]),
+            &hbytes(&gv)
+        )
+        .await
+        .unwrap();
+        let ba = owl_iface::htod!(
+            gpu,
+            Dtype::F16,
+            &crate::contract::Shape::from(vec![t, nv]),
+            &hbytes(&bv)
+        )
+        .await
+        .unwrap();
+        let sa_b = owl_iface::htod!(
+            gpu,
+            Dtype::F32,
+            &crate::contract::Shape::from(vec![nv, kd, vd]),
+            &f32b(&zero)
+        )
+        .await
+        .unwrap();
         let (qa, ka, va, ga, ba, sa) = (
             TensorOps::of_block(qa.id, Dtype::F16, vec![t, nk, kd]),
             TensorOps::of_block(ka.id, Dtype::F16, vec![t, nk, kd]),
@@ -3788,14 +3951,35 @@ mod f16_tests {
         );
         let sl = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[0.0]));
         let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
-        let ya = recurrence_varlen(&qa, &ka, &va, &ga, &ba, &sa, None, &sl, &cu, t, nv, nk, kd, vd, 1.0 / (kd as f32).sqrt());
-        let ya = crate::interpreters::eval_ops(ya.step(), &mut gpu).await.unwrap();
+        let ya = recurrence_varlen(
+            &qa,
+            &ka,
+            &va,
+            &ga,
+            &ba,
+            &sa,
+            None,
+            &sl,
+            &cu,
+            t,
+            nv,
+            nk,
+            kd,
+            vd,
+            1.0 / (kd as f32).sqrt(),
+        );
+        let ya = crate::interpreters::eval_ops(ya.step(), &mut gpu)
+            .await
+            .unwrap();
         let mut obuf = vec![0u8; t * nv * vd * 2];
         gpu.dtoh(&ya, &mut obuf).await.unwrap();
         let out_ref = unhalf(&obuf);
         let mut sbuf = vec![0u8; nv * kd * vd * 4];
         gpu.dtoh(&sa_b, &mut sbuf).await.unwrap();
-        let st_ref: Vec<f32> = sbuf.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let st_ref: Vec<f32> = sbuf
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
 
         // ---- 被测：chunked 2×64 接力（状态块原地读写）----
         let mut st_cur = zero.clone();
@@ -3809,14 +3993,63 @@ mod f16_tests {
                 &gv[lo * nv..(lo + half_t) * nv],
                 &bv[lo * nv..(lo + half_t) * nv],
             );
-            let qb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nk, kd]), &hbytes(qs)).await.unwrap();
-            let kb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nk, kd]), &hbytes(ks)).await.unwrap();
-            let vb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nv, vd]), &hbytes(vs)).await.unwrap();
-            let gb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nv]), &hbytes(gs)).await.unwrap();
-            let bb = owl_iface::htod!(gpu, Dtype::F16, &crate::contract::Shape::from(vec![half_t, nv]), &hbytes(bs)).await.unwrap();
-            let sb_b = owl_iface::htod!(gpu, Dtype::F32, &crate::contract::Shape::from(vec![1, nv, kd, vd]), &f32b(&st_cur)).await.unwrap();
+            let qb = owl_iface::htod!(
+                gpu,
+                Dtype::F16,
+                &crate::contract::Shape::from(vec![half_t, nk, kd]),
+                &hbytes(qs)
+            )
+            .await
+            .unwrap();
+            let kb = owl_iface::htod!(
+                gpu,
+                Dtype::F16,
+                &crate::contract::Shape::from(vec![half_t, nk, kd]),
+                &hbytes(ks)
+            )
+            .await
+            .unwrap();
+            let vb = owl_iface::htod!(
+                gpu,
+                Dtype::F16,
+                &crate::contract::Shape::from(vec![half_t, nv, vd]),
+                &hbytes(vs)
+            )
+            .await
+            .unwrap();
+            let gb = owl_iface::htod!(
+                gpu,
+                Dtype::F16,
+                &crate::contract::Shape::from(vec![half_t, nv]),
+                &hbytes(gs)
+            )
+            .await
+            .unwrap();
+            let bb = owl_iface::htod!(
+                gpu,
+                Dtype::F16,
+                &crate::contract::Shape::from(vec![half_t, nv]),
+                &hbytes(bs)
+            )
+            .await
+            .unwrap();
+            let sb_b = owl_iface::htod!(
+                gpu,
+                Dtype::F32,
+                &crate::contract::Shape::from(vec![1, nv, kd, vd]),
+                &f32b(&st_cur)
+            )
+            .await
+            .unwrap();
             let tbl_bytes = owl_kernels::family::gdn_chunked::table_host_bytes(half_t, 1);
-            let tb = owl_iface::htod!(gpu, Dtype::U32, &crate::contract::Shape::from(vec![tbl_bytes.len() / 4]), &tbl_bytes).await.unwrap();
+            let tb = owl_iface::htod!(
+                gpu,
+                Dtype::U32,
+                &crate::contract::Shape::from(vec![tbl_bytes.len() / 4]),
+                &tbl_bytes
+            )
+            .await
+            .unwrap();
             let (qb, kb, vb, gb, bb, sb, tb) = (
                 TensorOps::of_block(qb.id, Dtype::F16, vec![half_t, nk, kd]),
                 TensorOps::of_block(kb.id, Dtype::F16, vec![half_t, nk, kd]),
@@ -3826,24 +4059,49 @@ mod f16_tests {
                 TensorOps::of_block(sb_b.id, Dtype::F32, vec![1, nv, kd, vd]),
                 TensorOps::of_block(tb.id, Dtype::U32, vec![tbl_bytes.len() / 4]),
             );
-            let yb = chunked_delta(&qb, &kb, &vb, &bb, &gb, &sb, &tb, 1, GdnPrecision::F16, 0, half_t, nv, nk, kd);
-            let yb = crate::interpreters::eval_ops(yb.step(), &mut gpu).await.unwrap();
+            let yb = chunked_delta(
+                &qb,
+                &kb,
+                &vb,
+                &bb,
+                &gb,
+                &sb,
+                &tb,
+                1,
+                GdnPrecision::F16,
+                0,
+                half_t,
+                nv,
+                nk,
+                kd,
+            );
+            let yb = crate::interpreters::eval_ops(yb.step(), &mut gpu)
+                .await
+                .unwrap();
             let mut ob = vec![0u8; half_t * nv * vd * 2];
             gpu.dtoh(&yb, &mut ob).await.unwrap();
             out_got.extend(unhalf(&ob));
             let mut sbuf2 = vec![0u8; nv * kd * vd * 4];
             gpu.dtoh(&sb_b, &mut sbuf2).await.unwrap();
-            st_cur = sbuf2.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            st_cur = sbuf2
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
         }
         let rel = |a: &[f32], b: &[f32]| {
-            a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs() / (1.0 + y.abs())))
+            a.iter()
+                .zip(b)
+                .fold(0f32, |m, (x, y)| m.max((x - y).abs() / (1.0 + y.abs())))
         };
         let d_out = rel(&out_got, &out_ref);
         let d_st = rel(&st_cur, &st_ref);
         let amp = out_ref.iter().fold(0f32, |m, v| m.max(v.abs()));
         eprintln!("[gdn-carry] t={t} 2x{half_t} 接力: 输出相对最大差 {d_out:.3e} · 终态 {d_st:.3e} · 幅度 {amp:.3e}");
         assert!(amp > 1e-3, "输出幅度太小 —— 门没有区分力");
-        assert!(d_out < 2e-3 && d_st < 2e-3, "跨 chunk 接续超差: out={d_out:.3e} state={d_st:.3e}");
+        assert!(
+            d_out < 2e-3 && d_st < 2e-3,
+            "跨 chunk 接续超差: out={d_out:.3e} state={d_st:.3e}"
+        );
         gpu.close().await.unwrap();
     }
 

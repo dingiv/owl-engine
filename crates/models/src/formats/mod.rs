@@ -37,8 +37,8 @@ pub mod load;
 pub mod mmap;
 /// **模型源统一个口**(`ModelSource`;装载流只认接口,不认格式;2026-11-04 clean-code)
 pub mod model_source;
-pub mod qwen35;
 pub mod ple_mmap;
+pub mod qwen35;
 pub mod qwen4;
 pub mod qwen4_bank;
 pub mod qwen4_fp8;

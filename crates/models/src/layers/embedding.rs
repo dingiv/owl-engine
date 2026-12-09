@@ -253,13 +253,8 @@ impl Embedding {
             // **层声明规则覆盖**(与 `Linear::layout` 同律):键表默认
             // `Replicate`(lm_head 不切),词表切档必须显式覆盖成 `UniformCol`
             // —— 否则两 rank 读同一段。
-            let ops = h.q.layout_as_i8_row(
-                "lm_head.weight",
-                h.rows,
-                self.d_dim,
-                &h.s,
-                ctx,
-            );
+            let ops =
+                h.q.layout_as_i8_row("lm_head.weight", h.rows, self.d_dim, &h.s, ctx);
             return Some(if h.rule != crate::plan::rules::rule_of("lm_head") {
                 ops.with_rule(h.rule)
             } else {

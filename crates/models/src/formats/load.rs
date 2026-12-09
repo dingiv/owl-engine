@@ -747,35 +747,35 @@ fn cast_msg<D: DeviceClient>(
         aux: &[],
         scalars: &[],
     });
-    let msg =
-        LaunchMsg {
-            kernel: KernelSource {
-                name: pick.name.to_string(),
-                source: crate::kernel::source(pick.name).to_string(),
-            },
-            args: {
-                let n = Arg::I32(i32::try_from(elems).map_err(|_| {
+    let msg = LaunchMsg {
+        kernel: KernelSource {
+            name: pick.name.to_string(),
+            source: crate::kernel::source(pick.name).to_string(),
+        },
+        args: {
+            let n =
+                Arg::I32(i32::try_from(elems).map_err(|_| {
                     ModelError::Msg(format!("Weight '{key}': 元素数 {elems} 超 i32"))
                 })?);
-                let mut a = vec![Arg::block(raw, src_dt, 1), n];
-                // fp8 铸额外带量化乘数（448/量程；与视觉塔常量同源）
-                if out.dtype == Dtype::F8E4M3 {
-                    a.push(Arg::F32(448.0 / crate::layers::vision::FP8_W_RANGE));
-                }
-                a.push(Arg::block(out.id, out.dtype, 1));
-                a
-            },
-            // 哨兵展开(全零 grid = runtime 自持;native 路展开规则 =
-            // `models::ops::auto_grid` —— 手发 LaunchMsg 必须自己展开)
-            grid: if pick.shape.grid == (0, 0, 0) {
-                crate::ops::auto_grid(elems)
-            } else {
-                pick.shape.grid
-            },
-            block: pick.shape.block,
-            shared_mem: pick.shape.smem,
-            out_elems: elems,
-        };
+            let mut a = vec![Arg::block(raw, src_dt, 1), n];
+            // fp8 铸额外带量化乘数（448/量程；与视觉塔常量同源）
+            if out.dtype == Dtype::F8E4M3 {
+                a.push(Arg::F32(448.0 / crate::layers::vision::FP8_W_RANGE));
+            }
+            a.push(Arg::block(out.id, out.dtype, 1));
+            a
+        },
+        // 哨兵展开(全零 grid = runtime 自持;native 路展开规则 =
+        // `models::ops::auto_grid` —— 手发 LaunchMsg 必须自己展开)
+        grid: if pick.shape.grid == (0, 0, 0) {
+            crate::ops::auto_grid(elems)
+        } else {
+            pick.shape.grid
+        },
+        block: pick.shape.block,
+        shared_mem: pick.shape.smem,
+        out_elems: elems,
+    };
     Ok(msg)
 }
 
@@ -1018,11 +1018,13 @@ async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
     let native = src.native_dtype(&w.key)?;
     let castable = matches!(
         (w.dtype, native),
-        (crate::contract::Dtype::F16, Some(crate::contract::Dtype::BF16))
-            | (
-                crate::contract::Dtype::F8E4M3,
-                Some(crate::contract::Dtype::BF16) | Some(crate::contract::Dtype::F16)
-            )
+        (
+            crate::contract::Dtype::F16,
+            Some(crate::contract::Dtype::BF16)
+        ) | (
+            crate::contract::Dtype::F8E4M3,
+            Some(crate::contract::Dtype::BF16) | Some(crate::contract::Dtype::F16)
+        )
     );
     if face.device_kernels() && castable {
         return load_direct_device_cast(face, w, src, n, tap, staging, verify).await;
@@ -1127,9 +1129,9 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
     staging: &mut LoadStaging,
     verify: bool,
 ) -> Result<LoadEntry, ModelError> {
-    let src_dt = src
-        .native_dtype(&w.key)?
-        .ok_or_else(|| ModelError::Msg(format!("Weight '{}': 设备铸臂要求源有原生字节通道", w.key)))?;
+    let src_dt = src.native_dtype(&w.key)?.ok_or_else(|| {
+        ModelError::Msg(format!("Weight '{}': 设备铸臂要求源有原生字节通道", w.key))
+    })?;
     let esz = src_dt.size_bytes();
     let mut probe = KeyProbe::start(tap, &w.key, n * esz);
     let mut csum = 0xcbf29ce484222325u64;
@@ -1199,8 +1201,9 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                 match w.dtype {
                     Dtype::F16 => {
                         for i in 0..n {
-                            expect[i * 2..i * 2 + 2]
-                                .copy_from_slice(&half::f16::from_f32(src_of(i)).to_bits().to_le_bytes());
+                            expect[i * 2..i * 2 + 2].copy_from_slice(
+                                &half::f16::from_f32(src_of(i)).to_bits().to_le_bytes(),
+                            );
                         }
                     }
                     Dtype::F8E4M3 => {
@@ -1218,11 +1221,16 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                 // f16 只容忍 1 ulp 舍入差；fp8 **逐字节**（RN-even 已由
                 // `fp8_cast_bit_parity_gpu` 双证 host/device 同式）
                 let ulp_ok = match w.dtype {
-                    Dtype::F16 => got.chunks_exact(2).zip(expect.chunks_exact(2)).all(|(g, e)| {
-                        let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
-                        let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
-                        (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
-                    }),
+                    Dtype::F16 => got
+                        .chunks_exact(2)
+                        .zip(expect.chunks_exact(2))
+                        .all(|(g, e)| {
+                            let gv =
+                                half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
+                            let ev =
+                                half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
+                            (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
+                        }),
                     _ => got == expect,
                 };
                 if !ulp_ok {
@@ -1565,9 +1573,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             ],
             rows,
         );
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
         let msg = launch(
             q_op,
             vec![
@@ -1579,9 +1585,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             ],
             n,
         );
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
         // 源块在本臂内复用完毕;栅栏后立即归还(否则 1.2GB/rank 常驻挤 KV 池)
         face.sync().await?;
         face.free(&[raw.id])

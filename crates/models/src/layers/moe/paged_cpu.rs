@@ -1009,9 +1009,27 @@ mod tests {
         let (gw, gs, gz) = mk(inter, hidden, 1);
         let (uw, us, uz) = mk(inter, hidden, 2);
         let (dw, ds, dz) = mk(hidden, inter, 3);
-        let gate = AwqExpert { w: &gw, scale: &gs, zp: &gz, rows: inter, cols: hidden };
-        let up = AwqExpert { w: &uw, scale: &us, zp: &uz, rows: inter, cols: hidden };
-        let down = AwqExpert { w: &dw, scale: &ds, zp: &dz, rows: hidden, cols: inter };
+        let gate = AwqExpert {
+            w: &gw,
+            scale: &gs,
+            zp: &gz,
+            rows: inter,
+            cols: hidden,
+        };
+        let up = AwqExpert {
+            w: &uw,
+            scale: &us,
+            zp: &uz,
+            rows: inter,
+            cols: hidden,
+        };
+        let down = AwqExpert {
+            w: &dw,
+            scale: &ds,
+            zp: &dz,
+            rows: hidden,
+            cols: inter,
+        };
         let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.013).sin()).collect();
         let reps = 10;
         let t = std::time::Instant::now();

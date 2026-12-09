@@ -34,7 +34,11 @@ fn draft_attn_nc_bench() {
         },
     )
     .expect("nvrtc");
-    let f = ctx.load_module(ptx).expect("mod").load_function(ENTRY).expect("fn");
+    let f = ctx
+        .load_module(ptx)
+        .expect("mod")
+        .load_function(ENTRY)
+        .expect("fn");
     let ptx2 = cudarc::nvrtc::compile_ptx_with_opts(
         SRC,
         cudarc::nvrtc::CompileOptions {
@@ -45,8 +49,12 @@ fn draft_attn_nc_bench() {
     )
     .expect("nvrtc split");
     let m2 = ctx.load_module(ptx2).expect("mod2");
-    let f_sp = m2.load_function("owl_naive_attn_nc_split_bf16").expect("split");
-    let f_mg = m2.load_function("owl_naive_attn_nc_split_merge_bf16").expect("merge");
+    let f_sp = m2
+        .load_function("owl_naive_attn_nc_split_bf16")
+        .expect("split");
+    let f_mg = m2
+        .load_function("owl_naive_attn_nc_split_merge_bf16")
+        .expect("merge");
 
     // DFlash2 草稿几何（生产档）：hd=128、hkv=2、group=8（hq=16）、page=8
     const HD: usize = 128;
@@ -85,7 +93,11 @@ fn draft_attn_nc_bench() {
 
     let nwarp = 4 * (HD / 32); // block = 4·hd
     let smem = 2 * PAGE * HD * 2 + nwarp * (HD + 2) * 4;
-    eprintln!("[draft-nc] block={} smem={} B；几何 hd={HD} hkv={HKV} group={group} page={PAGE}", nwarp * 32, smem);
+    eprintln!(
+        "[draft-nc] block={} smem={} B；几何 hd={HD} hkv={HKV} group={group} page={PAGE}",
+        nwarp * 32,
+        smem
+    );
     for ctx_len in [512usize, 2048] {
         // kv_len = prefix + t_rows（自块 t 行恒可见）
         for t in [1usize, 5] {
@@ -96,8 +108,18 @@ fn draft_attn_nc_bench() {
             let mut l = || unsafe {
                 stream
                     .launch_builder(&f)
-                    .arg(&qp).arg(&ksp).arg(&vsp).arg(&kcp).arg(&vcp).arg(&klp)
-                    .arg(&hq).arg(&hkv).arg(&hd).arg(&page).arg(&xx).arg(&ring)
+                    .arg(&qp)
+                    .arg(&ksp)
+                    .arg(&vsp)
+                    .arg(&kcp)
+                    .arg(&vcp)
+                    .arg(&klp)
+                    .arg(&hq)
+                    .arg(&hkv)
+                    .arg(&hd)
+                    .arg(&page)
+                    .arg(&xx)
+                    .arg(&ring)
                     .arg(&op)
                     .launch(LaunchConfig {
                         grid_dim: (t as u32, HKV as u32, 1),
@@ -106,18 +128,23 @@ fn draft_attn_nc_bench() {
                     })
                     .expect("launch");
             };
-            for _ in 0..5 { l(); }
+            for _ in 0..5 {
+                l();
+            }
             stream.synchronize().unwrap();
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let t0 = std::time::Instant::now();
-                for _ in 0..50 { l(); }
+                for _ in 0..50 {
+                    l();
+                }
                 stream.synchronize().unwrap();
                 best = best.min(t0.elapsed().as_secs_f64());
             }
             let us = best * 1e6 / 50.0;
             // ── 分段版（partial + merge）同形状对比 + 容差对拍 ──
-            let mut dpart_ = unsafe { stream.alloc::<f32>(8 * 48 * HKV * group * (HD + 2)) }.unwrap();
+            let mut dpart_ =
+                unsafe { stream.alloc::<f32>(8 * 48 * HKV * group * (HD + 2)) }.unwrap();
             let mut dsp = unsafe { stream.alloc::<u16>(8 * HQ * HD) }.unwrap();
             let (pp_, _) = dpart_.device_ptr(&stream);
             let (spp, _) = dsp.device_ptr(&stream);
@@ -129,9 +156,20 @@ fn draft_attn_nc_bench() {
                 let mut l2 = || unsafe {
                     stream
                         .launch_builder(&f_sp)
-                        .arg(&qp).arg(&ksp).arg(&vsp).arg(&kcp).arg(&vcp).arg(&klp)
-                        .arg(&hq).arg(&hkv).arg(&hd).arg(&page).arg(&xx).arg(&ring)
-                        .arg(&tr).arg(&ns)
+                        .arg(&qp)
+                        .arg(&ksp)
+                        .arg(&vsp)
+                        .arg(&kcp)
+                        .arg(&vcp)
+                        .arg(&klp)
+                        .arg(&hq)
+                        .arg(&hkv)
+                        .arg(&hd)
+                        .arg(&page)
+                        .arg(&xx)
+                        .arg(&ring)
+                        .arg(&tr)
+                        .arg(&ns)
                         .arg(&pp_)
                         .launch(LaunchConfig {
                             grid_dim: (ns as u32, HKV as u32, 1),
@@ -141,7 +179,12 @@ fn draft_attn_nc_bench() {
                         .expect("partial");
                     stream
                         .launch_builder(&f_mg)
-                        .arg(&pp_).arg(&tr).arg(&hq).arg(&hkv).arg(&hd).arg(&ns)
+                        .arg(&pp_)
+                        .arg(&tr)
+                        .arg(&hq)
+                        .arg(&hkv)
+                        .arg(&hd)
+                        .arg(&ns)
                         .arg(&spp)
                         .launch(LaunchConfig {
                             grid_dim: (t as u32, HQ as u32, 1),
@@ -150,12 +193,16 @@ fn draft_attn_nc_bench() {
                         })
                         .expect("merge");
                 };
-                for _ in 0..5 { l2(); }
+                for _ in 0..5 {
+                    l2();
+                }
                 stream.synchronize().unwrap();
                 let mut best2 = f64::MAX;
                 for _ in 0..5 {
                     let t0 = std::time::Instant::now();
-                    for _ in 0..50 { l2(); }
+                    for _ in 0..50 {
+                        l2();
+                    }
                     stream.synchronize().unwrap();
                     best2 = best2.min(t0.elapsed().as_secs_f64());
                 }

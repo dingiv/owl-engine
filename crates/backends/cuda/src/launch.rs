@@ -144,13 +144,16 @@ pub(super) fn issue_launch(
     // 16 warp。属性按函数持久，重复 set 幂等。
     if msg.kernel.name == "owl_qsa_indexer_select_paged_f16" {
         use cudarc::driver::sys::CUfunction_attribute_enum as Attr;
-        func.set_attribute(Attr::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100)
-            .map_err(|e| {
-                ModelError::Msg(format!(
-                    "launch({}): set PREFERRED_SHARED_MEMORY_CARVEOUT=100 失败: {e:?}",
-                    msg.kernel.name
-                ))
-            })?;
+        func.set_attribute(
+            Attr::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            100,
+        )
+        .map_err(|e| {
+            ModelError::Msg(format!(
+                "launch({}): set PREFERRED_SHARED_MEMORY_CARVEOUT=100 失败: {e:?}",
+                msg.kernel.name
+            ))
+        })?;
     }
 
     // 2.5 opt-in 通道(2026-10-02 接通,原挂账):动态 smem > 默认顶 48KB

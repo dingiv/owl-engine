@@ -1362,7 +1362,9 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             .vision(self.cfg.knobs.vision)
             .vision_gemm(match self.cfg.knobs.vision_gemm {
                 owl_shared::config::VisionGemm::F16 => owl_models::layers::vision::VisionGemm::F16,
-                owl_shared::config::VisionGemm::Int8 => owl_models::layers::vision::VisionGemm::Int8,
+                owl_shared::config::VisionGemm::Int8 => {
+                    owl_models::layers::vision::VisionGemm::Int8
+                }
                 owl_shared::config::VisionGemm::Fp8 => owl_models::layers::vision::VisionGemm::Fp8,
             })
             .mmproj(self.cfg.knobs.mmproj.clone())

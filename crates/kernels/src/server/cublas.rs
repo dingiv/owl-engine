@@ -7,8 +7,8 @@ use crate::contract::{Bytes, Dtype, LaunchMsg, OpError, OpId};
 
 use crate::client::cublas::{
     parse_gemm, parse_gemm_bias, parse_gemm_dst, parse_gemm_fp8, parse_gemm_i8, GEMM_BF16,
-    GEMM_F16, GEMM_F16_BIAS, GEMM_F16_DST, GEMM_F16_GELU_BIAS, GEMM_FP8_BIAS,
-    GEMM_FP8_GELU_BIAS, I8_GEMM_C32,
+    GEMM_F16, GEMM_F16_BIAS, GEMM_F16_DST, GEMM_F16_GELU_BIAS, GEMM_FP8_BIAS, GEMM_FP8_GELU_BIAS,
+    I8_GEMM_C32,
 };
 use crate::family::cublas::{CublasLt, OwlCublas};
 use crate::registry::{FamilyGuard, KernelFamily};
@@ -103,16 +103,8 @@ impl KernelFamily for CublasRuntime {
             let w = res.resolve(call.w.id)? + call.w.byte_offset;
             let c = res.resolve(call.c.id)? + call.c.byte_offset;
             res.note_device("fam_ffi_launch", &msg.kernel.name, 0, &[x, w, c]);
-            crate::family::i8_cutlass::gemm_c32(
-                x,
-                w,
-                c,
-                call.m,
-                call.n,
-                call.k,
-                self.stream_raw,
-            )
-            .map_err(|e| OpError::Launch {
+            crate::family::i8_cutlass::gemm_c32(x, w, c, call.m, call.n, call.k, self.stream_raw)
+                .map_err(|e| OpError::Launch {
                 op: msg.kernel.name.clone(),
                 stage: crate::contract::Stage::Compute,
                 detail: e,
@@ -190,10 +182,7 @@ impl KernelFamily for CublasRuntime {
             .map_err(|e| OpError::Launch {
                 op: msg.kernel.name.clone(),
                 stage: crate::contract::Stage::Compute,
-                detail: format!(
-                    "m={} k={} n={} nt={}: {e}",
-                    call.m, call.k, call.n, call.nt
-                ),
+                detail: format!("m={} k={} n={} nt={}: {e}", call.m, call.k, call.n, call.nt),
             })?;
             return Ok(Bytes::new(call.out.id, msg.out_elems, Dtype::F16, 2));
         }

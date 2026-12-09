@@ -77,7 +77,9 @@ fn combine_norm_matches_chain() {
 
     for &t in &[5usize, 1usize, 8usize] {
         let plane = t * H;
-        let s: Vec<Vec<u16>> = (0..HC).map(|c| vals(plane, 0x1000 + c as u64 * 7)).collect();
+        let s: Vec<Vec<u16>> = (0..HC)
+            .map(|c| vals(plane, 0x1000 + c as u64 * 7))
+            .collect();
         let bo = vals(plane, 0xBEEF);
         let inj = vals(HC * t, 0xCAFE);
         let alpha = vals(HC * H, 0x5150);
@@ -130,17 +132,29 @@ fn combine_norm_matches_chain() {
         let old_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_cmb)
-                .arg(&s0).arg(&s1).arg(&s2).arg(&s3)
-                .arg(&bop).arg(&injp)
-                .arg(&ti).arg(&hi).arg(&hci)
+                .arg(&s0)
+                .arg(&s1)
+                .arg(&s2)
+                .arg(&s3)
+                .arg(&bop)
+                .arg(&injp)
+                .arg(&ti)
+                .arg(&hi)
+                .arg(&hci)
                 .arg(&ro)
                 .launch(cfg_cmb)
                 .expect("combine4");
             stream
                 .launch_builder(&f_norm)
-                .arg(&ro).arg(&r1).arg(&r2).arg(&r3)
+                .arg(&ro)
+                .arg(&r1)
+                .arg(&r2)
+                .arg(&r3)
                 .arg(&alp)
-                .arg(&ti).arg(&hi).arg(&hci).arg(&eps)
+                .arg(&ti)
+                .arg(&hi)
+                .arg(&hci)
+                .arg(&eps)
                 .arg(&no)
                 .launch(cfg_norm)
                 .expect("norm_concat");
@@ -148,10 +162,19 @@ fn combine_norm_matches_chain() {
         let new_us = time_us(&stream, || unsafe {
             stream
                 .launch_builder(&f_new)
-                .arg(&s0).arg(&s1).arg(&s2).arg(&s3)
-                .arg(&bop).arg(&injp).arg(&alp)
-                .arg(&ti).arg(&hi).arg(&hci).arg(&eps)
-                .arg(&rn).arg(&nn)
+                .arg(&s0)
+                .arg(&s1)
+                .arg(&s2)
+                .arg(&s3)
+                .arg(&bop)
+                .arg(&injp)
+                .arg(&alp)
+                .arg(&ti)
+                .arg(&hi)
+                .arg(&hci)
+                .arg(&eps)
+                .arg(&rn)
+                .arg(&nn)
                 .launch(cfg_new)
                 .expect("combine_norm");
         });
@@ -173,13 +196,21 @@ fn combine_norm_matches_chain() {
             for c in 0..HC {
                 let rb = c * plane;
                 let nb = c * H;
-                let sum: f32 = (0..H).map(|i| { let v = f(ro_h[rb + i]); v * v }).sum();
+                let sum: f32 = (0..H)
+                    .map(|i| {
+                        let v = f(ro_h[rb + i]);
+                        v * v
+                    })
+                    .sum();
                 let inv = 1.0f32 / (sum / H as f32 + 1e-6).sqrt();
                 let mut hit = 0usize;
                 for i in 0..H {
                     let want = f(no_h[nb + i]);
-                    let got = half::f16::from_f32(f(ro_h[rb + i]) * inv * (1.0 + f(alpha[nb + i]))).to_f32();
-                    if (want - got).abs() < 1e-3 { hit += 1; }
+                    let got = half::f16::from_f32(f(ro_h[rb + i]) * inv * (1.0 + f(alpha[nb + i])))
+                        .to_f32();
+                    if (want - got).abs() < 1e-3 {
+                        hit += 1;
+                    }
                 }
                 eprintln!("[f1a-ck] c={c}: 旧路自洽 {hit}/{H}");
                 if c == 1 {
@@ -213,20 +244,28 @@ fn combine_norm_matches_chain() {
         for c in 0..HC {
             for tt in 0..t {
                 let base = tt * HC * H + c * H;
-                let d = (0..H)
-                    .filter(|i| no_h[base + i] != nn_h[base + i])
-                    .count();
+                let d = (0..H).filter(|i| no_h[base + i] != nn_h[base + i]).count();
                 if d > 0 && tt == 0 {
                     // 自洽检查：用 new 的 res 反推 inv，看 new 的 normed 是不是
                     // 「自己的 res × inv × (1+α)」
                     let f = |v: u16| half::f16::from_bits(v).to_f32();
-                    let sum: f32 = (0..H).map(|i| { let v = f(rn_h[base + i]); v * v }).sum();
+                    let sum: f32 = (0..H)
+                        .map(|i| {
+                            let v = f(rn_h[base + i]);
+                            v * v
+                        })
+                        .sum();
                     let inv = 1.0f32 / (sum / H as f32 + 1e-6).sqrt();
                     let mut hit = 0usize;
                     for i in 0..H {
                         let want = f(nn_h[base + i]);
-                        let got = half::f16::from_f32(f(rn_h[base + i]) * inv * (1.0 + f(alpha[c * H + i]))).to_f32();
-                        if (want - got).abs() < 1e-3 { hit += 1; }
+                        let got = half::f16::from_f32(
+                            f(rn_h[base + i]) * inv * (1.0 + f(alpha[c * H + i])),
+                        )
+                        .to_f32();
+                        if (want - got).abs() < 1e-3 {
+                            hit += 1;
+                        }
                     }
                     eprintln!("[f1a]   t={tt} c={c}: 自洽 {hit}/{H}（inv 由 new res 反推）");
                     let f = |v: u16| half::f16::from_bits(v).to_f32();

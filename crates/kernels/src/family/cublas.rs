@@ -421,7 +421,11 @@ impl CublasLt {
             let ta: u32 = u32::from(nt);
             let tb: u32 = 0;
             let epi: u32 = epilogue;
-            for (attr, v) in [(A::CUBLASLT_MATMUL_DESC_TRANSA, ta), (A::CUBLASLT_MATMUL_DESC_TRANSB, tb), (A::CUBLASLT_MATMUL_DESC_EPILOGUE, epi)] {
+            for (attr, v) in [
+                (A::CUBLASLT_MATMUL_DESC_TRANSA, ta),
+                (A::CUBLASLT_MATMUL_DESC_TRANSB, tb),
+                (A::CUBLASLT_MATMUL_DESC_EPILOGUE, epi),
+            ] {
                 if let Err(e) = Self::set_u32(op, attr, v) {
                     let _ = lt::cublasLtMatmulDescDestroy(op);
                     return Err(e);
@@ -440,13 +444,7 @@ impl CublasLt {
                       ld: i64|
              -> Result<lt::cublasLtMatrixLayout_t, String> {
                 let mut d: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
-                let st = lt::cublasLtMatrixLayoutCreate(
-                    &mut d,
-                    dtype,
-                    rows,
-                    cols,
-                    ld,
-                );
+                let st = lt::cublasLtMatrixLayoutCreate(&mut d, dtype, rows, cols, ld);
                 if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                     return Err(format!("MatrixLayoutCreate({rows}x{cols},ld={ld}): {st:?}"));
                 }
@@ -464,7 +462,11 @@ impl CublasLt {
             ) {
                 (Ok(a), Ok(b), Ok(c)) => (a, b, c),
                 (a, b, c) => {
-                    let _ = (a.map(|x| lt::cublasLtMatrixLayoutDestroy(x)), b.map(|x| lt::cublasLtMatrixLayoutDestroy(x)), c.map(|x| lt::cublasLtMatrixLayoutDestroy(x)));
+                    let _ = (
+                        a.map(|x| lt::cublasLtMatrixLayoutDestroy(x)),
+                        b.map(|x| lt::cublasLtMatrixLayoutDestroy(x)),
+                        c.map(|x| lt::cublasLtMatrixLayoutDestroy(x)),
+                    );
                     let _ = lt::cublasLtMatmulDescDestroy(op);
                     return Err("cublasLt MatrixLayoutCreate 失败".into());
                 }
@@ -473,7 +475,9 @@ impl CublasLt {
             let st = lt::cublasLtMatmulPreferenceCreate(&mut pref);
             if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                 let _ = lt::cublasLtMatmulDescDestroy(op);
-                for d in [a_desc, b_desc, c_desc] { let _ = lt::cublasLtMatrixLayoutDestroy(d); }
+                for d in [a_desc, b_desc, c_desc] {
+                    let _ = lt::cublasLtMatrixLayoutDestroy(d);
+                }
                 return Err(format!("MatmulPreferenceCreate: {st:?}"));
             }
             let ws_limit = ws_bytes as u64;
@@ -486,7 +490,9 @@ impl CublasLt {
             if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                 let _ = lt::cublasLtMatmulPreferenceDestroy(pref);
                 let _ = lt::cublasLtMatmulDescDestroy(op);
-                for d in [a_desc, b_desc, c_desc] { let _ = lt::cublasLtMatrixLayoutDestroy(d); }
+                for d in [a_desc, b_desc, c_desc] {
+                    let _ = lt::cublasLtMatrixLayoutDestroy(d);
+                }
                 return Err(format!("PreferenceSetAttribute: {st:?}"));
             }
             let mut res: lt::cublasLtMatmulHeuristicResult_t = std::mem::zeroed();
@@ -504,9 +510,14 @@ impl CublasLt {
                 &mut got,
             );
             let _ = lt::cublasLtMatmulPreferenceDestroy(pref);
-            if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS || got < 1 || res.state != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                || got < 1
+                || res.state != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            {
                 let _ = lt::cublasLtMatmulDescDestroy(op);
-                for d in [a_desc, b_desc, c_desc] { let _ = lt::cublasLtMatrixLayoutDestroy(d); }
+                for d in [a_desc, b_desc, c_desc] {
+                    let _ = lt::cublasLtMatrixLayoutDestroy(d);
+                }
                 return Err(format!(
                     "AlgoGetHeuristic: status={st:?} got={got} algo_state={:?}",
                     res.state
@@ -567,7 +578,11 @@ impl CublasLt {
             }
             let alpha: f32 = 1.0;
             let beta: f32 = 0.0;
-            let ws_ptr = if ws == 0 { std::ptr::null_mut() } else { ws as *mut core::ffi::c_void };
+            let ws_ptr = if ws == 0 {
+                std::ptr::null_mut()
+            } else {
+                ws as *mut core::ffi::c_void
+            };
             // ⚠️ 操作数序与 `gemm_ex` 对齐：**A = 权重**（`b` 形参，transa=T），
             // **B = 激活**（`a` 形参，transb=N）。反了不会报错 —— 会拿权重当
             // 激活算出同形状垃圾（2026-12-07 数值门抓到）。
@@ -645,7 +660,11 @@ impl CublasLt {
                 return Err(format!("BIAS_POINTER(fp8): {st:?}"));
             }
             let beta: f32 = 0.0;
-            let ws_ptr = if ws == 0 { std::ptr::null_mut() } else { ws as *mut core::ffi::c_void };
+            let ws_ptr = if ws == 0 {
+                std::ptr::null_mut()
+            } else {
+                ws as *mut core::ffi::c_void
+            };
             // 操作数序同 f16 臂：**A = 权重**（`b` 形参）、**B = 激活**（`a`）。
             let st = lt::cublasLtMatmul(
                 handle,

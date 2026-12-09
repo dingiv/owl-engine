@@ -1037,11 +1037,8 @@ pub(crate) fn image_sliding_window(
 
 /// 仓库真图 → data URL
 fn asset_url(name: &str) -> Result<String, String> {
-    let path = std::path::Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../assets/images"
-    ))
-    .join(name);
+    let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/images"))
+        .join(name);
     crate::workload::png::data_url_file(&path)
 }
 
@@ -1082,7 +1079,11 @@ pub(crate) fn real_image_animal(
             has(&reply, "penguin") || has(&reply, "bird"),
             format!("没认出企鹅/鸟: {:?}", reply.text()),
         )?;
-        Ok(format!("{:?} (prompt {} tok)", reply.text().trim(), reply.usage.prompt_tokens))
+        Ok(format!(
+            "{:?} (prompt {} tok)",
+            reply.text().trim(),
+            reply.usage.prompt_tokens
+        ))
     })();
     Ok(report("real_image_animal", ctx, result))
 }

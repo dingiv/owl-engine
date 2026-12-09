@@ -18,7 +18,14 @@ const GB: usize = BUDGET / COMPRESS;
 const STATES: usize = 32;
 const BLOCKS: usize = 2048;
 const GMAX: usize = BLOCKS * STATES; // 65536
-const SPLITS: usize = { let s = 64 / T; if s < 12 { s } else { 12 } };
+const SPLITS: usize = {
+    let s = 64 / T;
+    if s < 12 {
+        s
+    } else {
+        12
+    }
+};
 
 fn compile(ctx: &Arc<CudaContext>) -> (CudaFunction, CudaFunction) {
     let src = include_str!("../cu/attn/qsa_indexer.cu");
@@ -33,18 +40,27 @@ fn compile(ctx: &Arc<CudaContext>) -> (CudaFunction, CudaFunction) {
     .expect("nvrtc(qsa_indexer)");
     let module = ctx.load_module(ptx).expect("module");
     (
-        module.load_function("owl_qsa_indexer_select_paged_big_f16").expect("big"),
-        module.load_function("owl_qsa_indexer_select_paged_split_f16").expect("split"),
+        module
+            .load_function("owl_qsa_indexer_select_paged_big_f16")
+            .expect("big"),
+        module
+            .load_function("owl_qsa_indexer_select_paged_split_f16")
+            .expect("split"),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn launch_big(
-    stream: &Arc<cudarc::driver::CudaStream>, f: &CudaFunction,
-    q: &cudarc::driver::CudaSlice<u16>, k: &cudarc::driver::CudaSlice<u16>,
-    bt: &cudarc::driver::CudaSlice<i32>, t2r: &cudarc::driver::CudaSlice<i32>,
-    vis: &cudarc::driver::CudaSlice<i32>, pos: &cudarc::driver::CudaSlice<i32>,
-    sel: &mut cudarc::driver::CudaSlice<i32>, val: &mut cudarc::driver::CudaSlice<i32>,
+    stream: &Arc<cudarc::driver::CudaStream>,
+    f: &CudaFunction,
+    q: &cudarc::driver::CudaSlice<u16>,
+    k: &cudarc::driver::CudaSlice<u16>,
+    bt: &cudarc::driver::CudaSlice<i32>,
+    t2r: &cudarc::driver::CudaSlice<i32>,
+    vis: &cudarc::driver::CudaSlice<i32>,
+    pos: &cudarc::driver::CudaSlice<i32>,
+    sel: &mut cudarc::driver::CudaSlice<i32>,
+    val: &mut cudarc::driver::CudaSlice<i32>,
 ) {
     let (qp, _) = q.device_ptr(stream);
     let (kp, _) = k.device_ptr(stream);
@@ -55,26 +71,48 @@ fn launch_big(
     let (selp, _) = sel.device_ptr(stream);
     let (valp, _) = val.device_ptr(stream);
     unsafe {
-        stream.launch_builder(f)
-            .arg(&qp).arg(&kp).arg(&btp).arg(&t2rp).arg(&visp).arg(&posp)
-            .arg(&(T as i32)).arg(&(GMAX as i32)).arg(&(HQ as i32)).arg(&(D as i32))
-            .arg(&(BUDGET as i32)).arg(&(COMPRESS as i32)).arg(&(W as i32))
-            .arg(&(STATES as i32)).arg(&(BLOCKS as i32)).arg(&selp).arg(&valp)
+        stream
+            .launch_builder(f)
+            .arg(&qp)
+            .arg(&kp)
+            .arg(&btp)
+            .arg(&t2rp)
+            .arg(&visp)
+            .arg(&posp)
+            .arg(&(T as i32))
+            .arg(&(GMAX as i32))
+            .arg(&(HQ as i32))
+            .arg(&(D as i32))
+            .arg(&(BUDGET as i32))
+            .arg(&(COMPRESS as i32))
+            .arg(&(W as i32))
+            .arg(&(STATES as i32))
+            .arg(&(BLOCKS as i32))
+            .arg(&selp)
+            .arg(&valp)
             .launch(LaunchConfig {
-                grid_dim: (T as u32, 1, 1), block_dim: (1024, 1, 1),
+                grid_dim: (T as u32, 1, 1),
+                block_dim: (1024, 1, 1),
                 shared_mem_bytes: 73744,
-            }).expect("launch big");
+            })
+            .expect("launch big");
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn launch_split(
-    stream: &Arc<cudarc::driver::CudaStream>, f: &CudaFunction,
-    q: &cudarc::driver::CudaSlice<u16>, k: &cudarc::driver::CudaSlice<u16>,
-    bt: &cudarc::driver::CudaSlice<i32>, t2r: &cudarc::driver::CudaSlice<i32>,
-    vis: &cudarc::driver::CudaSlice<i32>, pos: &cudarc::driver::CudaSlice<i32>,
-    scores: &mut cudarc::driver::CudaSlice<f32>, sel: &mut cudarc::driver::CudaSlice<i32>,
-    ctr: &mut cudarc::driver::CudaSlice<u32>, out: &mut cudarc::driver::CudaSlice<i32>,
+    stream: &Arc<cudarc::driver::CudaStream>,
+    f: &CudaFunction,
+    q: &cudarc::driver::CudaSlice<u16>,
+    k: &cudarc::driver::CudaSlice<u16>,
+    bt: &cudarc::driver::CudaSlice<i32>,
+    t2r: &cudarc::driver::CudaSlice<i32>,
+    vis: &cudarc::driver::CudaSlice<i32>,
+    pos: &cudarc::driver::CudaSlice<i32>,
+    scores: &mut cudarc::driver::CudaSlice<f32>,
+    sel: &mut cudarc::driver::CudaSlice<i32>,
+    ctr: &mut cudarc::driver::CudaSlice<u32>,
+    out: &mut cudarc::driver::CudaSlice<i32>,
     val: &mut cudarc::driver::CudaSlice<i32>,
 ) {
     stream.memset_zeros(ctr).unwrap();
@@ -90,25 +128,45 @@ fn launch_split(
     let (op, _) = out.device_ptr(stream);
     let (vp, _) = val.device_ptr(stream);
     unsafe {
-        stream.launch_builder(f)
-            .arg(&qp).arg(&kp).arg(&btp).arg(&t2rp).arg(&visp).arg(&posp)
-            .arg(&(T as i32)).arg(&(GMAX as i32)).arg(&(HQ as i32)).arg(&(D as i32))
-            .arg(&(BUDGET as i32)).arg(&(COMPRESS as i32)).arg(&(W as i32))
-            .arg(&(STATES as i32)).arg(&(BLOCKS as i32))
-            .arg(&sp).arg(&selp).arg(&ctrp).arg(&op).arg(&vp)
+        stream
+            .launch_builder(f)
+            .arg(&qp)
+            .arg(&kp)
+            .arg(&btp)
+            .arg(&t2rp)
+            .arg(&visp)
+            .arg(&posp)
+            .arg(&(T as i32))
+            .arg(&(GMAX as i32))
+            .arg(&(HQ as i32))
+            .arg(&(D as i32))
+            .arg(&(BUDGET as i32))
+            .arg(&(COMPRESS as i32))
+            .arg(&(W as i32))
+            .arg(&(STATES as i32))
+            .arg(&(BLOCKS as i32))
+            .arg(&sp)
+            .arg(&selp)
+            .arg(&ctrp)
+            .arg(&op)
+            .arg(&vp)
             .launch(LaunchConfig {
-                grid_dim: (T as u32, SPLITS as u32, 1), block_dim: (1024, 1, 1),
+                grid_dim: (T as u32, SPLITS as u32, 1),
+                block_dim: (1024, 1, 1),
                 shared_mem_bytes: (HQ * D * 4) as u32,
-            }).expect("launch split");
+            })
+            .expect("launch split");
     }
 }
 
 fn lcg_half(n: usize, seed: u32) -> Vec<u16> {
     let mut x = seed;
-    (0..n).map(|_| {
-        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-        half::f16::from_f32(((x >> 8) as f32 / 16777216.0 - 0.5) * 0.3).to_bits()
-    }).collect()
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            half::f16::from_f32(((x >> 8) as f32 / 16777216.0 - 0.5) * 0.3).to_bits()
+        })
+        .collect()
 }
 
 #[test]
@@ -153,9 +211,24 @@ fn long_split_matches_big() {
     let mut sel = unsafe { stream.alloc::<i32>(T * GB) }.unwrap();
     let mut ctr = unsafe { stream.alloc::<u32>(T) }.unwrap();
 
-    launch_big(&stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b);
-    launch_split(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos,
-                 &mut scores, &mut sel, &mut ctr, &mut out_s, &mut val_s);
+    launch_big(
+        &stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b,
+    );
+    launch_split(
+        &stream,
+        &fs,
+        &dq,
+        &dk,
+        &dbt,
+        &dt2r,
+        &dvis,
+        &dpos,
+        &mut scores,
+        &mut sel,
+        &mut ctr,
+        &mut out_s,
+        &mut val_s,
+    );
     stream.synchronize().unwrap();
     let mut b = vec![0i32; T * W];
     let mut s = vec![0i32; T * W];
@@ -171,14 +244,29 @@ fn long_split_matches_big() {
     let iters = 10;
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_big(&stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b);
+        launch_big(
+            &stream, &fb, &dq, &dk, &dbt, &dt2r, &dvis, &dpos, &mut out_b, &mut val_b,
+        );
     }
     stream.synchronize().unwrap();
     let big_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
     let t1 = Instant::now();
     for _ in 0..iters {
-        launch_split(&stream, &fs, &dq, &dk, &dbt, &dt2r, &dvis, &dpos,
-                     &mut scores, &mut sel, &mut ctr, &mut out_s, &mut val_s);
+        launch_split(
+            &stream,
+            &fs,
+            &dq,
+            &dk,
+            &dbt,
+            &dt2r,
+            &dvis,
+            &dpos,
+            &mut scores,
+            &mut sel,
+            &mut ctr,
+            &mut out_s,
+            &mut val_s,
+        );
     }
     stream.synchronize().unwrap();
     let split_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;

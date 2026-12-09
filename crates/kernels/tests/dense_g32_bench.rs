@@ -49,7 +49,7 @@ fn check_shape(ctx: &Arc<CudaContext>, rows: usize, cols: usize, n: usize) -> (f
     // scale = 1.0（两种编码**同值** ⇒ 解码口径差异会被逐位对拍抓住）
     let s_exp: Vec<u16> = vec![0x3F80u16; rows * groups]; // bf16 1.0
     let s_den: Vec<u16> = vec![0x3C00u16; rows * groups]; // f16 1.0
-    // zp：混合值（0..15），检验 nibble 抽取
+                                                          // zp：混合值（0..15），检验 nibble 抽取
     let zp: Vec<u32> = (0..rows.div_ceil(8) * groups)
         .map(|i| (i as u32).wrapping_mul(0x1111_1111) ^ 0x0707_0707)
         .collect();
@@ -74,8 +74,12 @@ fn check_shape(ctx: &Arc<CudaContext>, rows: usize, cols: usize, n: usize) -> (f
     stream.memcpy_htod(&s_den, &mut d_sd).unwrap();
     stream.memcpy_htod(&zp, &mut d_z).unwrap();
     stream.memcpy_htod(&off, &mut d_off).unwrap();
-    stream.memcpy_htod(&vec![0u32; n.max(1)], &mut d_rm).unwrap();
-    stream.memcpy_htod(&vec![0f32; n.max(1)], &mut d_sr).unwrap();
+    stream
+        .memcpy_htod(&vec![0u32; n.max(1)], &mut d_rm)
+        .unwrap();
+    stream
+        .memcpy_htod(&vec![0f32; n.max(1)], &mut d_sr)
+        .unwrap();
 
     let (xp, _) = d_x.device_ptr(&stream);
     let (wp, _) = d_w.device_ptr(&stream);
@@ -217,7 +221,10 @@ fn dense_g32_matches_expert_entry_bitwise() {
             "[dense-g32] {tag:28} rows={rows:4} cols={cols:4} n={n}: 不同 {bad}/{} 元素, max|Δ|={maxd:.3e}, dense {us:.2} µs",
             n * rows
         );
-        assert_eq!(bad, 0, "{tag}: dense 入口与专家入口不逐位同（f16/bf16 scale 解码或接线错）");
+        assert_eq!(
+            bad, 0,
+            "{tag}: dense 入口与专家入口不逐位同（f16/bf16 scale 解码或接线错）"
+        );
     }
 }
 
@@ -244,7 +251,9 @@ fn hc_down_gemv_f16scale_bench() {
     let rows = owl_shared::env_reader::parse_or("OWL_HC_DOWN_ROWS", 256usize);
     let n = 5usize;
     let groups = cols / 32;
-    let w: Vec<u8> = (0..rows * cols / 2).map(|i| (i as u8).wrapping_mul(37) ^ 0x5A).collect();
+    let w: Vec<u8> = (0..rows * cols / 2)
+        .map(|i| (i as u8).wrapping_mul(37) ^ 0x5A)
+        .collect();
     let s: Vec<u16> = vec![0x3C00u16; rows * groups]; // f16 1.0
     let zp: Vec<u32> = (0..rows.div_ceil(8) * groups)
         .map(|i| (i as u32).wrapping_mul(0x1111_1111) ^ 0x0707_0707)
@@ -284,23 +293,43 @@ fn hc_down_gemv_f16scale_bench() {
         shared_mem_bytes: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
     };
     let (ni, ri, ci, gi, ei, qi, pi) = (
-        n as i32, rows as i32, cols as i32, groups as i32, 1i32, qsplit as i32, rpw as i32,
+        n as i32,
+        rows as i32,
+        cols as i32,
+        groups as i32,
+        1i32,
+        qsplit as i32,
+        rpw as i32,
     );
     let launch = || unsafe {
         stream
             .launch_builder(&f)
-            .arg(&xp).arg(&op).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei).arg(&qi).arg(&pi)
+            .arg(&xp)
+            .arg(&op)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
+            .arg(&qi)
+            .arg(&pi)
             .arg(&yp)
             .launch(cfg)
             .expect("gemv launch");
     };
-    for _ in 0..5 { launch(); }
+    for _ in 0..5 {
+        launch();
+    }
     stream.synchronize().unwrap();
     let mut best = f64::MAX;
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
-        for _ in 0..200 { launch(); }
+        for _ in 0..200 {
+            launch();
+        }
         stream.synchronize().unwrap();
         best = best.min(t0.elapsed().as_secs_f64());
     }

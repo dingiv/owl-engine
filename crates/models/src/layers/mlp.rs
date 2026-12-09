@@ -342,8 +342,12 @@ mod tests {
                 .zip(b)
                 .map(|(x, y)| ((x - y) as f64).abs())
                 .fold(0.0f64, f64::max);
-            let d: f64 =
-                a.iter().zip(b).map(|(x, y)| ((x - y) as f64).abs()).sum::<f64>() / n as f64;
+            let d: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| ((x - y) as f64).abs())
+                .sum::<f64>()
+                / n as f64;
             let noise = d / rms.max(1e-9);
             let nan = a.iter().filter(|v| !v.is_finite()).count();
             eprintln!(

@@ -177,8 +177,7 @@ impl KernelSpec for MarlinGemmW4a16F16 {
 }
 
 pub static W4A16_AWQ: KernelMeta = meta_of::<MarlinGemmW4a16Awq>();
-pub static W4A16_AWQ_SCALE_SILU: KernelMeta =
-    meta_of::<MarlinGemmW4a16AwqScaleSilu>();
+pub static W4A16_AWQ_SCALE_SILU: KernelMeta = meta_of::<MarlinGemmW4a16AwqScaleSilu>();
 pub static W4A16_BF16: KernelMeta = meta_of::<MarlinGemmW4a16Bf16>();
 pub static W4A16_F16: KernelMeta = meta_of::<MarlinGemmW4a16F16>();
 pub static W4A8_AWQ: KernelMeta = meta_of::<MarlinGemmW4a8Awq>();

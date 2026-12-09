@@ -2196,7 +2196,12 @@ impl Weight {
             "i8 头 q 槽形状 {:?} 与源 {rows}x{cols} 不符(需 [rows, cols])",
             self.shape
         );
-        assert_eq!(s.shape, vec![rows], "i8 头 s 槽形状 {:?} 需 [rows={rows}]", s.shape);
+        assert_eq!(
+            s.shape,
+            vec![rows],
+            "i8 头 s 槽形状 {:?} 需 [rows={rows}]",
+            s.shape
+        );
         self.dtype
             .store(dtype_code(Dtype::I8), std::sync::atomic::Ordering::Relaxed);
         s.dtype

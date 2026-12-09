@@ -288,7 +288,9 @@ fn symbols_of(text: &str) -> Vec<String> {
     while let Some(p) = rest.find("__global__") {
         rest = &rest[p + "__global__".len()..];
         let t = skip_attrs(rest);
-        let Some(t) = t.strip_prefix("void") else { continue };
+        let Some(t) = t.strip_prefix("void") else {
+            continue;
+        };
         let t = skip_attrs(t);
         let name: String = t
             .chars()
@@ -1725,7 +1727,6 @@ fn build_marlin() {
     }
 }
 
-
 /// **隔离版 Marlin**（2026-12-10，HC down scale_silu）。
 ///
 /// 独立静态库 `libmarlin_epi.a` + 独立命名空间 `marlin_epi`；原
@@ -1828,9 +1829,7 @@ fn build_marlin_epi() {
         let status = cmd.status().expect("marlin_epi: failed to spawn ar");
         assert!(status.success(), "marlin_epi: ar failed");
         stamp_write(&lib_out, &deps, &flags);
-        println!(
-            "cargo:warning=owl-kernels: built libmarlin_epi.a ({arch}) from source"
-        );
+        println!("cargo:warning=owl-kernels: built libmarlin_epi.a ({arch}) from source");
     }
     let cuda_lib = env::var("CUDA_HOME")
         .map(|h| PathBuf::from(h).join("lib64"))
@@ -1857,7 +1856,6 @@ fn all_files(dir: &str, out: &mut Vec<String>) {
         }
     }
 }
-
 
 /// **视觉塔 int8 GEMM 的 CUTLASS 宿主 TU**(2026-12-10;feature `cutlass-i8`)
 ///
@@ -1916,7 +1914,11 @@ fn build_i8_cutlass() {
             .args(&args)
             .status()
             .unwrap_or_else(|e| panic!("cutlass-i8: failed to spawn {nvcc}: {e}"));
-        assert!(status.success(), "cutlass-i8: nvcc failed for {}", src.display());
+        assert!(
+            status.success(),
+            "cutlass-i8: nvcc failed for {}",
+            src.display()
+        );
         let _ = std::fs::remove_file(&lib_out);
         let status = Command::new(&ar)
             .arg("rcs")
@@ -1977,8 +1979,16 @@ fn build_flashinfer() {
         let fi_include =
             env::var("FLASHINFER_INCLUDE").unwrap_or_else(|_| "cu/flashinfer/include".into());
         for f in [
-            src_f16, src_fp8, src_fp8mma, src_ragged, src_hdr, src_fa2, src_fa2_hd64,
-            src_fa2_hd96, src_fa2_abi, src_fa2_common,
+            src_f16,
+            src_fp8,
+            src_fp8mma,
+            src_ragged,
+            src_hdr,
+            src_fa2,
+            src_fa2_hd64,
+            src_fa2_hd96,
+            src_fa2_abi,
+            src_fa2_common,
         ] {
             println!("cargo:rerun-if-changed={f}");
         }

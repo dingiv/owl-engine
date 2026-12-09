@@ -1248,7 +1248,9 @@ pub fn moe_quant_i8_row(x: &TensorOps, n: usize, cols: usize) -> (TensorOps, Ten
         ));
     }
     if !cols.is_multiple_of(32) || n == 0 {
-        return bad(format!("moe_quant_i8_row: cols%32 / n>0 必须成立（{cols}/{n}）"));
+        return bad(format!(
+            "moe_quant_i8_row: cols%32 / n>0 必须成立（{cols}/{n}）"
+        ));
     }
     let scales = TensorOps::uninit(Dtype::F32, vec![n]);
     let q = TensorOps::call(SemanticKernel::MoeQuantI8RowF16)
@@ -1338,7 +1340,11 @@ fn check_w4a8(
     // **gsrc 档**（A 行由 `src_row` 给出）：A 是**源形态**（如 [T, H]），
     // 行数可以 < n（= T·K），核按 `src_row[m]` 取行与缩放；非 gsrc 档
     // A 就是 dispatch 序的 [n, cols]。2026-12-07 单卡分页档实测触发。
-    let a_rows = if gsrc { a.shape().first().copied().unwrap_or(0) } else { n };
+    let a_rows = if gsrc {
+        a.shape().first().copied().unwrap_or(0)
+    } else {
+        n
+    };
     if a.dtype != Dtype::I8 || a.shape().last().copied() != Some(cols) || a.shape().len() != 2 {
         return Some(format!(
             "{tag}: 激活必须是 I8 [{{>0}}, {cols}]（gsrc={gsrc}，n={n}），得到 {:?} {:?}",
@@ -1363,9 +1369,7 @@ fn check_w4a8(
     if w.dtype != Dtype::U8 || scale.dtype != Dtype::BF16 || zp.dtype != Dtype::U32 {
         return Some(format!(
             "{tag}: bank 必须 U8/BF16/U32，得到 {:?}/{:?}/{:?}",
-            w.dtype,
-            scale.dtype,
-            zp.dtype
+            w.dtype, scale.dtype, zp.dtype
         ));
     }
     if !cols.is_multiple_of(64) || !rows.is_multiple_of(8) {
@@ -1407,7 +1411,18 @@ fn gemm_w4a8_impl(
     experts: usize,
 ) -> TensorOps {
     let groups = cols / 32;
-    if let Some(e) = check_w4a8(a, a_s, w, scale, zp, n, rows, cols, gsrc, "moe_expert_gemm_w4a8") {
+    if let Some(e) = check_w4a8(
+        a,
+        a_s,
+        w,
+        scale,
+        zp,
+        n,
+        rows,
+        cols,
+        gsrc,
+        "moe_expert_gemm_w4a8",
+    ) {
         return TensorOps::poisoned(Dtype::F16, vec![n, rows], e);
     }
     if off.dtype != Dtype::F32 || off.shape().len() != 1 || off.shape()[0] < experts + 1 {
@@ -1473,7 +1488,16 @@ fn gemm_w4a8_map_impl(
 ) -> TensorOps {
     let groups = cols / 32;
     if let Some(e) = check_w4a8(
-        a, a_s, w, scale, zp, n, rows, cols, gsrc, "moe_expert_gemm_w4a8_map",
+        a,
+        a_s,
+        w,
+        scale,
+        zp,
+        n,
+        rows,
+        cols,
+        gsrc,
+        "moe_expert_gemm_w4a8_map",
     ) {
         return TensorOps::poisoned(Dtype::F16, vec![n, rows], e);
     }

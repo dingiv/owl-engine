@@ -274,7 +274,8 @@ mod table_layout_tests {
             eprintln!("(skip)构建期未编 gdn 资产");
             return;
         }
-        for tag in core::iter::once(None).chain(super::cubins::SHAPE_TAGS.iter().copied().map(Some)) {
+        for tag in core::iter::once(None).chain(super::cubins::SHAPE_TAGS.iter().copied().map(Some))
+        {
             for n in super::cubins::NAMES {
                 assert!(
                     super::cubins::for_shape(n, tag).is_some(),

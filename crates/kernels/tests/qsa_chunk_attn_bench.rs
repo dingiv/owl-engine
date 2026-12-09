@@ -32,11 +32,14 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
         cudarc::nvrtc::CompileOptions {
             arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
-                        ..Default::default()
+            ..Default::default()
         },
     )
     .expect("nvrtc");
-    ctx.load_module(ptx).expect("module").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
 }
 
 #[test]
@@ -85,8 +88,12 @@ fn qsa_chunk_attn_bench() {
     let gv: Vec<u16> = (0..T * HQ * D)
         .map(|i| half::f16::from_f32(((i * 53 % 89) as f32 / 89.0 - 0.5) * 2.0).to_bits())
         .collect();
-    let kv: Vec<i8> = (0..NB * PAGE * HKV * D).map(|i| ((i * 13 % 255) as i32 - 127) as i8).collect();
-    let vv: Vec<i8> = (0..NB * PAGE * HKV * D).map(|i| ((i * 17 % 255) as i32 - 127) as i8).collect();
+    let kv: Vec<i8> = (0..NB * PAGE * HKV * D)
+        .map(|i| ((i * 13 % 255) as i32 - 127) as i8)
+        .collect();
+    let vv: Vec<i8> = (0..NB * PAGE * HKV * D)
+        .map(|i| ((i * 17 % 255) as i32 - 127) as i8)
+        .collect();
     let ksv: Vec<u16> = (0..NB * PAGE * HKV * 8)
         .map(|_| half::f16::from_f32(0.01).to_bits())
         .collect();
@@ -133,10 +140,24 @@ fn qsa_chunk_attn_bench() {
         let run_new = || unsafe {
             stream
                 .launch_builder(&f_chunk)
-                .arg(&qp).arg(&kp).arg(&ksp).arg(&vp).arg(&vsp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&nci).arg(&partp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&ksp)
+                .arg(&vp)
+                .arg(&vsp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&nci)
+                .arg(&partp)
                 .launch(LaunchConfig {
                     grid_dim: (n_chunks as u32, HKV as u32, T as u32),
                     block_dim: (D as u32, 1, 1),
@@ -145,8 +166,14 @@ fn qsa_chunk_attn_bench() {
                 .expect("chunk");
             stream
                 .launch_builder(&f_merge)
-                .arg(&partp).arg(&gp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&nci).arg(&op)
+                .arg(&partp)
+                .arg(&gp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&nci)
+                .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, HQ as u32, 1),
                     block_dim: (D as u32, 1, 1),
@@ -157,9 +184,25 @@ fn qsa_chunk_attn_bench() {
         let run_ref = || unsafe {
             stream
                 .launch_builder(&f_ref)
-                .arg(&qp).arg(&kp).arg(&ksp).arg(&vp).arg(&vsp).arg(&gp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp).arg(&selp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi).arg(&pi).arg(&mpi).arg(&orp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&ksp)
+                .arg(&vp)
+                .arg(&vsp)
+                .arg(&gp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&selp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&orp)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, HQ as u32, 1),
                     block_dim: (256, 1, 1),

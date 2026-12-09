@@ -255,9 +255,7 @@ pub(crate) async fn check_staging_health<D: DeviceClient>(
         let err = u32::from_le_bytes(h[28..32].try_into().unwrap());
         let produced = u64::from_le_bytes(h[0..8].try_into().unwrap());
         let consumed = u64::from_le_bytes(h[8..16].try_into().unwrap());
-        eprintln!(
-            "[tp-ar] rank{i} produced={produced} consumed={consumed} err={err}"
-        );
+        eprintln!("[tp-ar] rank{i} produced={produced} consumed={consumed} err={err}");
         if err != 0 {
             bad.push(format!("rank{i} err={err}"));
         }

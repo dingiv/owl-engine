@@ -474,9 +474,8 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
 /// `hc up`(8192×256)：3.8 vs 9.0 µs（`moe_expert_down_bench`）。
 /// ⇒ 白名单按**键义**列举（新增消费者必须先上单元台量）。
 fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
-    let shapes_ok = out_dim.is_multiple_of(32)
-        && in_dim.is_multiple_of(256)
-        && (in_dim / 32).is_multiple_of(8);
+    let shapes_ok =
+        out_dim.is_multiple_of(32) && in_dim.is_multiple_of(256) && (in_dim / 32).is_multiple_of(8);
     if !shapes_ok {
         return false;
     }
@@ -765,11 +764,7 @@ impl Linear {
             return None;
         }
         let sh = xs.shape();
-        if sh.len() != 2
-            || sh[0] != m
-            || sh[1] != self.in_dim
-            || xs.dtype != Dtype::F16
-        {
+        if sh.len() != 2 || sh[0] != m || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
             return None;
         }
         let ksplit = if self.in_dim >= 8192 { 16 } else { 8 };
@@ -1302,9 +1297,7 @@ impl Linear {
                 let q = g.q.decl();
                 let sc = g.s.decl();
                 let z = g.z.decl();
-                if let Some(y) = self.forward_g32_ksplit_banked(
-                    &q, &sc, &z, xs, m, 0, 0.0,
-                ) {
+                if let Some(y) = self.forward_g32_ksplit_banked(&q, &sc, &z, xs, m, 0, 0.0) {
                     return y;
                 }
             }
@@ -1697,11 +1690,10 @@ impl Linear {
                 self.g32_live
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 let base = self.w.key();
-                let g32 = g
-                    .q
-                    .layout_as(format!("{base}.packed_raw"), ctx)
-                    .chain(g.s.layout_as(format!("{base}.w4_g32_scale"), ctx))
-                    .chain(g.z.layout_as(format!("{base}.w4_g32_zp"), ctx));
+                let g32 =
+                    g.q.layout_as(format!("{base}.packed_raw"), ctx)
+                        .chain(g.s.layout_as(format!("{base}.w4_g32_scale"), ctx))
+                        .chain(g.z.layout_as(format!("{base}.w4_g32_zp"), ctx));
                 // **双 bank**（2026-12-10）：`AllM` 档只留 g32；其余档 m>8 还要 marlin
                 // ⇒ 再把 marlin 三件（CtRepack B / scales / zeros）也声明上。
                 // 两处都读同一个源键 `{base}.packed_raw`（一个 Direct 一个 CtRepack），
@@ -1727,7 +1719,8 @@ impl Linear {
                     Some(zs) => marlin.chain(zs.layout_as(format!("{base}.zeros"), ctx)),
                     None => marlin,
                 };
-                return g32.chain(marlin)
+                return g32
+                    .chain(marlin)
                     .chain(ws.layout_as(format!("{base}.marlin_ws"), ctx))
                     .chain(ctmp.layout_as(format!("{base}.marlin_ctmp"), ctx));
             }
@@ -2056,7 +2049,12 @@ mod tests {
             }
         }
         // A = g32（白名单键）；B = marlin（非白名单键 + 键改写）
-        let lin_a = Linear::new("attn_hyper_connection.input_mix_weight_up", out_dim, in_dim, QuantPlan::W4A16Awq);
+        let lin_a = Linear::new(
+            "attn_hyper_connection.input_mix_weight_up",
+            out_dim,
+            in_dim,
+            QuantPlan::W4A16Awq,
+        );
         let lin_b = Linear::new("ref_up", out_dim, in_dim, QuantPlan::W4A16Awq);
         assert!(
             lin_a.g32_bank.is_some() && lin_b.g32_bank.is_none(),
@@ -2085,7 +2083,10 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("臂 {pi} 装载失败: {e}"));
             let keys: Vec<String> = manifest.entries().iter().map(|e| e.key.clone()).collect();
-            eprintln!("[g32-ab] 臂{pi}(ref={is_ref}) 装载 {} 键: {keys:?}", keys.len());
+            eprintln!(
+                "[g32-ab] 臂{pi}(ref={is_ref}) 装载 {} 键: {keys:?}",
+                keys.len()
+            );
             if !is_ref {
                 for suf in [".w4_g32_scale", ".w4_g32_zp"] {
                     assert!(keys.iter().any(|k| k.ends_with(suf)), "g32 臂缺键 {suf}");
@@ -2183,14 +2184,9 @@ mod tests {
         let comp = Prefixed(&lin, prefix.to_string());
         let mut gpu = gpu_client().await;
         let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
-        crate::formats::load::load_from_dir(
-            std::path::Path::new(&dir),
-            &mut gpu,
-            &comp,
-            opts,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("装载失败: {e}"));
+        crate::formats::load::load_from_dir(std::path::Path::new(&dir), &mut gpu, &comp, opts)
+            .await
+            .unwrap_or_else(|e| panic!("装载失败: {e}"));
 
         for &m in &[1usize, 5, 8] {
             let r16 = |x: f32| half::f16::from_f32(x).to_f32();
@@ -2232,7 +2228,10 @@ mod tests {
 
             // B：新核单发
             let pick = owl_kernels::driver::elems::hc_up_mix_f16(m, H);
-            eprintln!("[f3-golden] pick {} grid={:?} block={:?} smem={}", pick.name, pick.shape.grid, pick.shape.block, pick.shape.smem);
+            eprintln!(
+                "[f3-golden] pick {} grid={:?} block={:?} smem={}",
+                pick.name, pick.shape.grid, pick.shape.block, pick.shape.smem
+            );
             let (mix_b, inj_b) = lin
                 .forward_g32_up_mix(&x, &normed, &winj, H)
                 .expect("F3 快路应当适用（g32 + AllM + k=256 + hc=4）");

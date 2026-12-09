@@ -404,8 +404,7 @@ impl KernelSpec for QsaIndexerSelectPagedBigF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
-pub static QSA_INDEXER_SELECT_PAGED_BIG_F16: KernelMeta =
-    meta_of::<QsaIndexerSelectPagedBigF16>();
+pub static QSA_INDEXER_SELECT_PAGED_BIG_F16: KernelMeta = meta_of::<QsaIndexerSelectPagedBigF16>();
 
 /// `owl_qsa_indexer_select_paged_big_f32` —— 同上的 f32 入口（探针/fixture）。
 pub struct QsaIndexerSelectPagedBigF32;
@@ -438,9 +437,7 @@ impl KernelSpec for QsaIndexerSelectPagedBigF32 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
-pub static QSA_INDEXER_SELECT_PAGED_BIG_F32: KernelMeta =
-    meta_of::<QsaIndexerSelectPagedBigF32>();
-
+pub static QSA_INDEXER_SELECT_PAGED_BIG_F32: KernelMeta = meta_of::<QsaIndexerSelectPagedBigF32>();
 
 pub static QSA_PREPARE_RAW_F16: KernelMeta = meta_of::<QsaPrepareRawF16>();
 pub static QSA_PREPARE_COMPRESS_F16: KernelMeta = meta_of::<QsaPrepareCompressF16>();
@@ -634,12 +631,7 @@ pub static QSA_SPARSE_ATTENTION_PAGED_WARP_INT8: KernelMeta =
 /// 且 `T>8`（decode 仍走 warp 核的 split-K 臂）。
 pub struct QsaPrefillAttnInt8MmaF16;
 
-#[kernel_tags(
-    "dom.attn",
-    "role.attn",
-    "phase.prefill",
-    "kv.main.int8"
-)]
+#[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]
 impl KernelSpec for QsaPrefillAttnInt8MmaF16 {
     const ENTRY: &'static str = "owl_qsa_prefill_attn_int8_mma_f16";
     const SRC: &'static str = "cu/attn/qsa_prefill_attn_mma.cu";
@@ -678,8 +670,7 @@ impl KernelSpec for QsaPrefillAttnInt8MmaF16 {
     };
 }
 
-pub static QSA_PREFILL_ATTN_INT8_MMA_F16: KernelMeta =
-    meta_of::<QsaPrefillAttnInt8MmaF16>();
+pub static QSA_PREFILL_ATTN_INT8_MMA_F16: KernelMeta = meta_of::<QsaPrefillAttnInt8MmaF16>();
 
 /// `owl_qsa_prefill_attn_int8_mma_s8_f16` —— **s8 档**（2026-12-09）：score 用
 /// `mma.m16n8k32.s32.s8.s8.s32`（k32 正好 = K 的一个缩放组 ⇒ **K 不反量化**，
@@ -688,12 +679,7 @@ pub static QSA_PREFILL_ATTN_INT8_MMA_F16: KernelMeta =
 /// 台子：W=1024 时 5.20（标量）→ 3.75（f16 mma）→ **3.06 ms（1.70×）**。
 pub struct QsaPrefillAttnInt8MmaS8;
 
-#[kernel_tags(
-    "dom.attn",
-    "role.attn",
-    "phase.prefill",
-    "kv.main.int8"
-)]
+#[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]
 impl KernelSpec for QsaPrefillAttnInt8MmaS8 {
     const ENTRY: &'static str = "owl_qsa_prefill_attn_int8_mma_s8_f16";
     const SRC: &'static str = "cu/attn/qsa_prefill_attn_mma_s8.cu";
@@ -732,8 +718,7 @@ impl KernelSpec for QsaPrefillAttnInt8MmaS8 {
     };
 }
 
-pub static QSA_PREFILL_ATTN_INT8_MMA_S8: KernelMeta =
-    meta_of::<QsaPrefillAttnInt8MmaS8>();
+pub static QSA_PREFILL_ATTN_INT8_MMA_S8: KernelMeta = meta_of::<QsaPrefillAttnInt8MmaS8>();
 
 /// `owl_qsa_prefill_attn_strata_i8v3_f16` —— **Strata i8v3 结构移植档**
 /// （2026-12-12）：grid=(T,Hkv)、4 warp/CTA、每 warp 独占 64 维、cp.async
@@ -741,12 +726,7 @@ pub static QSA_PREFILL_ATTN_INT8_MMA_S8: KernelMeta =
 /// V int8 原样。ABI 与 s8 档完全一致。
 pub struct QsaPrefillAttnStrataI8V3;
 
-#[kernel_tags(
-    "dom.attn",
-    "role.attn",
-    "phase.prefill",
-    "kv.main.int8"
-)]
+#[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]
 impl KernelSpec for QsaPrefillAttnStrataI8V3 {
     const ENTRY: &'static str = "owl_qsa_prefill_attn_strata_i8v3_f16";
     const SRC: &'static str = "cu/attn/qsa_prefill_attn_strata_i8v3.cu";
@@ -785,8 +765,7 @@ impl KernelSpec for QsaPrefillAttnStrataI8V3 {
     };
 }
 
-pub static QSA_PREFILL_ATTN_STRATA_I8V3: KernelMeta =
-    meta_of::<QsaPrefillAttnStrataI8V3>();
+pub static QSA_PREFILL_ATTN_STRATA_I8V3: KernelMeta = meta_of::<QsaPrefillAttnStrataI8V3>();
 /// `owl_qsa_sparse_attention_paged_int8_split` —— INT8 decode 的跨 CTA split-K
 /// 打分半：每 (t,kvh,split) 写 partial_out + m/l 到 `part`。
 pub struct QsaSparseAttentionPagedInt8Split;
@@ -962,7 +941,6 @@ impl KernelSpec for QsaAttnChunkInt8 {
 
 pub static QSA_ATTN_CHUNK_INT8: KernelMeta = meta_of::<QsaAttnChunkInt8>();
 
-
 /// **FP8 KV：按 cell 分块**的 QSA decode 注意力（T=1；一次 K/V 读供 G 头）。
 pub struct QsaAttnChunkFp8;
 
@@ -988,8 +966,11 @@ impl KernelSpec for QsaAttnChunkFp8 {
         Param::i32("n_chunks"),
         Param::t_out("part", Dtype::F32, 1),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::F8E4M3)];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
+        pools::KV_MAIN,
+        LayoutTag::Knhd,
+        Dtype::F8E4M3,
+    )];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -1003,8 +984,6 @@ impl KernelSpec for QsaAttnChunkFp8 {
 }
 
 pub static QSA_ATTN_CHUNK_FP8: KernelMeta = meta_of::<QsaAttnChunkFp8>();
-
-
 
 /// 上面的归并半：跨 chunk log-sum-exp + gate → f16 out。
 pub struct QsaAttnMergeInt8;

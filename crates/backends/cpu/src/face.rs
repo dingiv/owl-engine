@@ -519,7 +519,11 @@ impl DeviceClient for CpuFace {
             // 空臂(`models/src/reference.rs`),不经本面。
             C::Route { .. } | C::Join => Err(ModelError::Msg(format!(
                 "CpuFace: {} 是设备多流路由,CPU 面没有设备流(拒绝)",
-                if matches!(cmd, C::Join) { "join" } else { "route" }
+                if matches!(cmd, C::Join) {
+                    "join"
+                } else {
+                    "route"
+                }
             ))),
         }
     }

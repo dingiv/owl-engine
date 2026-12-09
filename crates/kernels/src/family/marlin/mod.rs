@@ -424,7 +424,11 @@ pub unsafe fn gemm_v2_awq_scale_silu_raw(
         stream,
         scale,
     );
-    if err == 0 { Ok(()) } else { Err(err) }
+    if err == 0 {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 /// **配置可注**的 AWQ GEMM(2026-10-19;只为**台子**)—— 与 [`gemm_v2_awq_raw`]

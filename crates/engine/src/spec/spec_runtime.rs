@@ -1017,11 +1017,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                         path.display()
                     )));
                 }
-                if facts
-                    .target_layer_ids
-                    .windows(2)
-                    .any(|w| w[0] >= w[1])
-                {
+                if facts.target_layer_ids.windows(2).any(|w| w[0] >= w[1]) {
                     return Err(ModelError::Msg(format!(
                         "DFlash2 草稿 target_layer_ids {:?} 必须严格升序",
                         facts.target_layer_ids

@@ -447,11 +447,7 @@ pub const QWEN35_08B: ModelProfile = ModelProfile {
     calibrated: false,
 };
 
-pub const MODELS: &[ModelProfile] = &[
-    QWEN38_27B_AWQ,
-    QWEN38_4B,
-    QWEN35_08B,
-];
+pub const MODELS: &[ModelProfile] = &[QWEN38_27B_AWQ, QWEN38_4B, QWEN35_08B];
 
 /// 模型键 → 档(主键或别名;未命中 = Err 带清单)
 pub fn model_profile(key: &str) -> Result<&'static ModelProfile, String> {

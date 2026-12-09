@@ -381,9 +381,14 @@ fn qsa_paged_op_tables_match_cu_signature() {
     // INT8 档：声明面 ⇔ `.cu` 形参逐位互证（op_tables 的全量表门当前被
     // GGUF 族的两处存量红挡住，故这里给 QSA int8 一条本地机检）。
     let src = owl_kernels::cu_sig::cu_text("cu/attn/qsa_sparse_attention.cu");
-    let actual = owl_kernels::cu_sig::parse_cu_sig(&src, "owl_qsa_sparse_attention_paged_warp_int8")
-        .expect("int8 入口在 .cu 里");
-    assert_eq!(attn8.args_str().replace('O', "T"), actual, "int8 声明面与 .cu 签名不符");
+    let actual =
+        owl_kernels::cu_sig::parse_cu_sig(&src, "owl_qsa_sparse_attention_paged_warp_int8")
+            .expect("int8 入口在 .cu 里");
+    assert_eq!(
+        attn8.args_str().replace('O', "T"),
+        actual,
+        "int8 声明面与 .cu 签名不符"
+    );
 }
 
 #[test]
@@ -647,9 +652,9 @@ fn qsa_sparse_attention_paged_matches_hf_fixture() {
             stream.memset_zeros(&mut dout).expect("zero out");
             let grid_warp = (t as u32, (hq as u32).div_ceil(8), 1);
             let mut time_one = |func: &cudarc::driver::CudaFunction,
-                            grid: (u32, u32, u32),
-                            block: (u32, u32, u32),
-                            rep: usize| {
+                                grid: (u32, u32, u32),
+                                block: (u32, u32, u32),
+                                rep: usize| {
                 let mut best = f64::MAX;
                 for _ in 0..rep {
                     stream.memset_zeros(&mut dout).expect("zero out");
@@ -1044,7 +1049,9 @@ fn qsa_paged_warp_ab() {
     // ——2026-12-07 修）。取 W-4，两段（group + tail）都被覆盖。
     let bi = get(4, w - 4) as i32;
 
-    let run = |func: &cudarc::driver::CudaFunction, grid: (u32, u32, u32), block: (u32, u32, u32)| {
+    let run = |func: &cudarc::driver::CudaFunction,
+               grid: (u32, u32, u32),
+               block: (u32, u32, u32)| {
         unsafe {
             stream
                 .launch_builder(func)
@@ -1066,7 +1073,11 @@ fn qsa_paged_warp_ab() {
                 .arg(&pi)
                 .arg(&mpi)
                 .arg(&op)
-                .launch(LaunchConfig { grid_dim: grid, block_dim: block, shared_mem_bytes: 0 })
+                .launch(LaunchConfig {
+                    grid_dim: grid,
+                    block_dim: block,
+                    shared_mem_bytes: 0,
+                })
                 .expect("launch");
         }
     };
@@ -1078,9 +1089,23 @@ fn qsa_paged_warp_ab() {
         unsafe {
             stream
                 .launch_builder(&f_new)
-                .arg(&qp).arg(&kp).arg(&vp).arg(&gp).arg(&sp).arg(&valp)
-                .arg(&btp).arg(&rqp).arg(&sp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi).arg(&bi).arg(&pi).arg(&mpi)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&gp)
+                .arg(&sp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&sp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&bi)
+                .arg(&pi)
+                .arg(&mpi)
                 .arg(&op)
                 .launch(LaunchConfig {
                     // 生产形状（driver 的 `sparse_attention_paged`）：一 block 一 head，
@@ -1101,7 +1126,10 @@ fn qsa_paged_warp_ab() {
         if a != b {
             ndiff += 1;
         }
-        let (fa, fb) = (half::f16::from_bits(*a).to_f32(), half::f16::from_bits(*b).to_f32());
+        let (fa, fb) = (
+            half::f16::from_bits(*a).to_f32(),
+            half::f16::from_bits(*b).to_f32(),
+        );
         max_abs = max_abs.max((fa - fb).abs());
     }
 
@@ -1111,9 +1139,23 @@ fn qsa_paged_warp_ab() {
         unsafe {
             stream
                 .launch_builder(&f_tok8)
-                .arg(&qp).arg(&kp).arg(&vp).arg(&gp).arg(&sp).arg(&valp)
-                .arg(&btp).arg(&rqp).arg(&sp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi).arg(&bi).arg(&pi).arg(&mpi)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&gp)
+                .arg(&sp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&sp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&bi)
+                .arg(&pi)
+                .arg(&mpi)
                 .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: ((t as u32).div_ceil(8), hq as u32, 1),
@@ -1130,27 +1172,27 @@ fn qsa_paged_warp_ab() {
         if a != b {
             ndiff_tok8 += 1;
         }
-        let (fa, fb) = (half::f16::from_bits(*a).to_f32(), half::f16::from_bits(*b).to_f32());
+        let (fa, fb) = (
+            half::f16::from_bits(*a).to_f32(),
+            half::f16::from_bits(*b).to_f32(),
+        );
         max_abs_tok8 = max_abs_tok8.max((fa - fb).abs());
     }
 
-    let mut best = |func: &cudarc::driver::CudaFunction, grid: (u32, u32, u32), block: (u32, u32, u32)| {
-        let mut best = f64::MAX;
-        for _ in 0..6 {
-            let t0 = std::time::Instant::now();
-            run(func, grid, block);
-            stream.synchronize().unwrap();
-            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
-        }
-        best
-    };
+    let mut best =
+        |func: &cudarc::driver::CudaFunction, grid: (u32, u32, u32), block: (u32, u32, u32)| {
+            let mut best = f64::MAX;
+            for _ in 0..6 {
+                let t0 = std::time::Instant::now();
+                run(func, grid, block);
+                stream.synchronize().unwrap();
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            best
+        };
     let ms_old = best(&f_old, (t as u32, hq as u32, 1), (d as u32, 1, 1));
     let ms_new = best(&f_new, (t as u32, hq as u32, 1), (256, 1, 1));
-    let ms_tok8 = best(
-        &f_tok8,
-        ((t as u32).div_ceil(8), hq as u32, 1),
-        (256, 1, 1),
-    );
+    let ms_tok8 = best(&f_tok8, ((t as u32).div_ceil(8), hq as u32, 1), (256, 1, 1));
     eprintln!(
         "[qsa-paged-ab] T={t} Hq={hq} D={d} W={w}: warp bits 不同 {ndiff}/{} max_abs={max_abs:.2e} | \
          旧档 {ms_old:.2} ms / warp 档 {ms_new:.2} ms = {:.1}x",
@@ -1205,7 +1247,10 @@ fn qsa_indexer_dump() {
         .expect("fn");
 
     let envn = |k: &str, def: usize| -> usize {
-        std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(def)
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(def)
     };
     let (t, gmax, hq, d, budget, compress) = (
         envn("IDX_T", 8),
@@ -1253,17 +1298,36 @@ fn qsa_indexer_dump() {
     let (selp, _) = dsel.device_ptr(&stream);
     let (valp, _) = dval.device_ptr(&stream);
     let (ti, gmi, hqi, di, bi, ci, wi) = (
-        t as i32, gmax as i32, hq as i32, d as i32, budget as i32, compress as i32, w as i32,
+        t as i32,
+        gmax as i32,
+        hq as i32,
+        d as i32,
+        budget as i32,
+        compress as i32,
+        w as i32,
     );
     let (si, mpi) = (states as i32, max_pages as i32);
     let smem = (4 * (2 * gmax + d + gb + hq * d)) as u32;
     let launch = || unsafe {
         stream
             .launch_builder(&f)
-            .arg(&qp).arg(&kp).arg(&btp).arg(&rqp).arg(&visp).arg(&posp)
-            .arg(&ti).arg(&gmi).arg(&hqi).arg(&di).arg(&bi).arg(&ci).arg(&wi)
-            .arg(&si).arg(&mpi)
-            .arg(&selp).arg(&valp)
+            .arg(&qp)
+            .arg(&kp)
+            .arg(&btp)
+            .arg(&rqp)
+            .arg(&visp)
+            .arg(&posp)
+            .arg(&ti)
+            .arg(&gmi)
+            .arg(&hqi)
+            .arg(&di)
+            .arg(&bi)
+            .arg(&ci)
+            .arg(&wi)
+            .arg(&si)
+            .arg(&mpi)
+            .arg(&selp)
+            .arg(&valp)
             .launch(LaunchConfig {
                 grid_dim: (t as u32, 1, 1),
                 block_dim: (d as u32, 1, 1),
@@ -1318,7 +1382,6 @@ fn compile_paged_warp_int8(ctx: &std::sync::Arc<CudaContext>) -> cudarc::driver:
         .load_function("owl_qsa_sparse_attention_paged_warp_int8")
         .expect("fn(qsa_sparse_attention_paged_warp_int8)")
 }
-
 
 /// 张量核 prefill 版（`qsa_prefill_attn_mma.cu`）。
 fn compile_prefill_mma(ctx: &std::sync::Arc<CudaContext>) -> cudarc::driver::CudaFunction {
@@ -1695,21 +1758,46 @@ fn qsa_int8_case(ord: usize, t: usize, w: usize, seed: u32) {
         unsafe {
             stream
                 .launch_builder(&fs8)
-                .arg(&qp).arg(&k8p).arg(&ksp).arg(&v8p).arg(&vsp).arg(&gp)
-                .arg(&sp).arg(&valp).arg(&btp).arg(&rqp).arg(&sp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&op)
-                .launch(LaunchConfig { grid_dim: (t as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .arg(&qp)
+                .arg(&k8p)
+                .arg(&ksp)
+                .arg(&v8p)
+                .arg(&vsp)
+                .arg(&gp)
+                .arg(&sp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&sp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&op)
+                .launch(LaunchConfig {
+                    grid_dim: (t as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
                 .expect("launch mma s8");
         }
         let mut sb = vec![0u16; t * hq * d];
         stream.memcpy_dtoh(&dout, &mut sb).unwrap();
-        let sgot: Vec<f32> = sb.into_iter().map(|x| half::f16::from_bits(x).to_f32()).collect();
+        let sgot: Vec<f32> = sb
+            .into_iter()
+            .map(|x| half::f16::from_bits(x).to_f32())
+            .collect();
         let mut sabs = 0.0f32;
         let mut sat = 0usize;
         for (i, (gg, ww)) in sgot.iter().zip(&want_cpu).enumerate() {
             let e = (gg - ww).abs();
-            if e > sabs { sabs = e; sat = i; }
+            if e > sabs {
+                sabs = e;
+                sat = i;
+            }
         }
         eprintln!("[qsa_int8-mma-s8] T={t} s8 档 vs CPU: max_abs={sabs:.3e} at {sat}");
         assert!(sabs < 3.0e-2, "s8 档超差: {sabs} at {sat}");
@@ -1719,10 +1807,25 @@ fn qsa_int8_case(ord: usize, t: usize, w: usize, seed: u32) {
         unsafe {
             stream
                 .launch_builder(&fst)
-                .arg(&qp).arg(&k8p).arg(&ksp).arg(&v8p).arg(&vsp).arg(&gp)
-                .arg(&sp).arg(&valp).arg(&btp).arg(&rqp).arg(&sp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&op)
+                .arg(&qp)
+                .arg(&k8p)
+                .arg(&ksp)
+                .arg(&v8p)
+                .arg(&vsp)
+                .arg(&gp)
+                .arg(&sp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&sp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: (t as u32, hkv as u32, 1),
                     block_dim: (128, 1, 1),
@@ -1732,12 +1835,18 @@ fn qsa_int8_case(ord: usize, t: usize, w: usize, seed: u32) {
         }
         let mut tb = vec![0u16; t * hq * d];
         stream.memcpy_dtoh(&dout, &mut tb).unwrap();
-        let tgot: Vec<f32> = tb.into_iter().map(|x| half::f16::from_bits(x).to_f32()).collect();
+        let tgot: Vec<f32> = tb
+            .into_iter()
+            .map(|x| half::f16::from_bits(x).to_f32())
+            .collect();
         let mut tabs = 0.0f32;
         let mut tat = 0usize;
         for (i, (gg, ww)) in tgot.iter().zip(&want_cpu).enumerate() {
             let e = (gg - ww).abs();
-            if e > tabs { tabs = e; tat = i; }
+            if e > tabs {
+                tabs = e;
+                tat = i;
+            }
         }
         eprintln!("[qsa_int8-strata] T={t} 结构档 vs CPU: max_abs={tabs:.3e} at {tat}");
         assert!(tabs < 3.0e-2, "Strata i8v3 档超差: {tabs} at {tat}");
@@ -1755,67 +1864,67 @@ fn qsa_int8_case(ord: usize, t: usize, w: usize, seed: u32) {
     // ⚠️ 跨档对照只对 T≤8 有约束力：`_warp_f16` 核的 **prefill（T>8）路径**
     // 自身与 CPU 语义不符（2026-12-09 立案，另案修；Qwen4 生产只走 int8 档）。
     if t <= 8 {
-    let mut kf_pool = vec![0u16; nb * page * hkv * d];
-    let mut vf_pool = vec![0u16; nb * page * hkv * d];
-    let mut dkf = unsafe { stream.alloc::<u16>(kf_pool.len()) }.unwrap();
-    let mut dvf = unsafe { stream.alloc::<u16>(vf_pool.len()) }.unwrap();
-    for ti in 0..t {
-        let phys = bt[ti / page] as usize;
-        let off = ti % page;
-        for hh in 0..hkv {
-            let src = (ti * hkv + hh) * d;
-            let dst = ((phys * page + off) * hkv + hh) * d;
-            kf_pool[dst..dst + d].copy_from_slice(&kbits[src..src + d]);
-            vf_pool[dst..dst + d].copy_from_slice(&vbits[src..src + d]);
+        let mut kf_pool = vec![0u16; nb * page * hkv * d];
+        let mut vf_pool = vec![0u16; nb * page * hkv * d];
+        let mut dkf = unsafe { stream.alloc::<u16>(kf_pool.len()) }.unwrap();
+        let mut dvf = unsafe { stream.alloc::<u16>(vf_pool.len()) }.unwrap();
+        for ti in 0..t {
+            let phys = bt[ti / page] as usize;
+            let off = ti % page;
+            for hh in 0..hkv {
+                let src = (ti * hkv + hh) * d;
+                let dst = ((phys * page + off) * hkv + hh) * d;
+                kf_pool[dst..dst + d].copy_from_slice(&kbits[src..src + d]);
+                vf_pool[dst..dst + d].copy_from_slice(&vbits[src..src + d]);
+            }
         }
-    }
-    stream.memcpy_htod(&kf_pool, &mut dkf).unwrap();
-    stream.memcpy_htod(&vf_pool, &mut dvf).unwrap();
-    let (kfp, _) = dkf.device_ptr(&stream);
-    let (vfp, _) = dvf.device_ptr(&stream);
-    stream.memset_zeros(&mut dout).unwrap();
-    unsafe {
-        stream
-            .launch_builder(&ff)
-            .arg(&qp)
-            .arg(&kfp)
-            .arg(&vfp)
-            .arg(&gp)
-            .arg(&sp)
-            .arg(&valp)
-            .arg(&btp)
-            .arg(&rqp)
-            .arg(&sp)
-            .arg(&ti)
-            .arg(&hqi)
-            .arg(&hkvi)
-            .arg(&di)
-            .arg(&wi)
-            .arg(&wi) // budget（本用例无压缩 tail，取 W）
-            .arg(&pi)
-            .arg(&mpi)
-            .arg(&op)
-            .launch(LaunchConfig {
-                grid_dim: grid,
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
-            .expect("launch f16");
-    }
-    let mut fbits = vec![0u16; t * hq * d];
-    stream.memcpy_dtoh(&dout, &mut fbits).unwrap();
-    let fgot: Vec<f32> = fbits
-        .into_iter()
-        .map(|x| half::f16::from_bits(x).to_f32())
-        .collect();
-    d_skew = 0.0f32;
-    for (a, b) in fgot.iter().zip(&want_f16_pool) {
-        d_skew = d_skew.max((a - b).abs());
-    }
-    assert!(
-        d_skew < 3.0e-3,
-        "f16 warp 档口径漂了（同一 CPU 语义）: max_abs={d_skew}"
-    );
+        stream.memcpy_htod(&kf_pool, &mut dkf).unwrap();
+        stream.memcpy_htod(&vf_pool, &mut dvf).unwrap();
+        let (kfp, _) = dkf.device_ptr(&stream);
+        let (vfp, _) = dvf.device_ptr(&stream);
+        stream.memset_zeros(&mut dout).unwrap();
+        unsafe {
+            stream
+                .launch_builder(&ff)
+                .arg(&qp)
+                .arg(&kfp)
+                .arg(&vfp)
+                .arg(&gp)
+                .arg(&sp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&sp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&wi) // budget（本用例无压缩 tail，取 W）
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&op)
+                .launch(LaunchConfig {
+                    grid_dim: grid,
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .expect("launch f16");
+        }
+        let mut fbits = vec![0u16; t * hq * d];
+        stream.memcpy_dtoh(&dout, &mut fbits).unwrap();
+        let fgot: Vec<f32> = fbits
+            .into_iter()
+            .map(|x| half::f16::from_bits(x).to_f32())
+            .collect();
+        d_skew = 0.0f32;
+        for (a, b) in fgot.iter().zip(&want_f16_pool) {
+            d_skew = d_skew.max((a - b).abs());
+        }
+        assert!(
+            d_skew < 3.0e-3,
+            "f16 warp 档口径漂了（同一 CPU 语义）: max_abs={d_skew}"
+        );
     }
 
     eprintln!(
@@ -1833,8 +1942,8 @@ fn qsa_sparse_attention_paged_int8_matches_cpu_reference() {
     qsa_int8_case(ord, 8, 8, 21); // prefill 形状
     qsa_int8_case(ord, 1, 4, 31); // decode 形状（T=1，同核）
     qsa_int8_case(ord, 3, 2, 41); // Hq 不整除 8 时的 hq>=Hq 保护（Hq=8 恒整，额外小 T）
-    // **prefill 路径（T>8）数值门**（2026-12-09 补）：原门只覆盖 T≤8 的 split-K
-    // 分支 ⇒ prefill 读未初始化 `s_sel` 的事故（P0）在这里完全看不见。
+                                  // **prefill 路径（T>8）数值门**（2026-12-09 补）：原门只覆盖 T≤8 的 split-K
+                                  // 分支 ⇒ prefill 读未初始化 `s_sel` 的事故（P0）在这里完全看不见。
     qsa_int8_case(ord, 16, 16, 51);
     qsa_int8_case(ord, 64, 40, 61);
     qsa_int8_case(ord, 96, 90, 71);
@@ -1852,8 +1961,7 @@ fn compile_int8_writers(
 ) -> (cudarc::driver::CudaFunction, cudarc::driver::CudaFunction) {
     // NVRTC 没有 `<cstdint>`：剥掉 include 并补一个 typedef（仅探针面；
     // 生产 AOT 用 nvcc 编译原文）。
-    let src = include_str!("../cu/attn/reshape_and_cache_int8.cu")
-        .replace(
+    let src = include_str!("../cu/attn/reshape_and_cache_int8.cu").replace(
         "#include <cstdint>",
         "typedef signed char int8_t; typedef unsigned char uint8_t; \
          typedef unsigned int uint32_t; typedef unsigned long long uint64_t;",
@@ -1871,8 +1979,7 @@ fn compile_int8_writers(
     let k_only = m
         .load_function("owl_reshape_and_cache_int8_k_only_knhd")
         .expect("fn(k_only)");
-    let src = include_str!("../cu/attn/pack_v_int8_paged.cu")
-        .replace(
+    let src = include_str!("../cu/attn/pack_v_int8_paged.cu").replace(
         "#include <cstdint>",
         "typedef signed char int8_t; typedef unsigned char uint8_t; \
          typedef unsigned int uint32_t; typedef unsigned long long uint64_t;",
@@ -2110,7 +2217,9 @@ fn qsa_sparse_attention_paged_int8_writers_roundtrip() {
         max_abs < 2.0e-3,
         "INT8 写→读闭环超差: max_abs={max_abs} at {at}（slot/scale 布局漂了）"
     );
-    eprintln!("[qsa_int8_roundtrip] T={t} Hq={hq} Hkv={hkv} D={d} page={page} max_abs={max_abs:.3e} OK");
+    eprintln!(
+        "[qsa_int8_roundtrip] T={t} Hq={hq} Hkv={hkv} D={d} page={page} max_abs={max_abs:.3e} OK"
+    );
 }
 
 // ============================================================================
@@ -2330,7 +2439,9 @@ fn qsa_sparse_attention_paged_fp8_writers_roundtrip() {
         max_abs < 2.0e-3,
         "FP8 写→读闭环超差: max_abs={max_abs} at {at}（e4m3 字节布局/解码漂了）"
     );
-    eprintln!("[qsa_fp8_roundtrip] T={t} Hq={hq} Hkv={hkv} D={d} page={page} max_abs={max_abs:.3e} OK");
+    eprintln!(
+        "[qsa_fp8_roundtrip] T={t} Hq={hq} Hkv={hkv} D={d} page={page} max_abs={max_abs:.3e} OK"
+    );
 }
 
 // ============================================================================
@@ -2346,14 +2457,7 @@ fn qsa_sparse_attention_paged_fp8_writers_roundtrip() {
 // ============================================================================
 
 /// 按核内同序（lane 分片 + shuffle 树）算一行分数
-fn cpu_score_row(
-    q: &[u16],
-    kc: &[u16],
-    t: usize,
-    hq: usize,
-    d: usize,
-    base: usize,
-) -> f32 {
+fn cpu_score_row(q: &[u16], kc: &[u16], t: usize, hq: usize, d: usize, base: usize) -> f32 {
     let mut acc = 0.0f32;
     for h in 0..hq {
         let qh = &q[(t * hq + h) * d..][..d];
@@ -2470,16 +2574,35 @@ fn launch_select(
     let (selp, _) = dsel.device_ptr(stream);
     let (valp, _) = dval.device_ptr(stream);
     let (ti, gmi, hqi, di, bi, ci, wi) = (
-        t as i32, gmax as i32, hq as i32, d as i32, budget as i32, compress as i32,
+        t as i32,
+        gmax as i32,
+        hq as i32,
+        d as i32,
+        budget as i32,
+        compress as i32,
         w as i32,
     );
     let (si, mpi) = (states as i32, max_pages as i32);
     unsafe {
         stream
             .launch_builder(f)
-            .arg(&qp).arg(&kp).arg(&btp).arg(&rqp).arg(&visp).arg(&posp)
-            .arg(&ti).arg(&gmi).arg(&hqi).arg(&di).arg(&bi).arg(&ci).arg(&wi)
-            .arg(&si).arg(&mpi).arg(&selp).arg(&valp)
+            .arg(&qp)
+            .arg(&kp)
+            .arg(&btp)
+            .arg(&rqp)
+            .arg(&visp)
+            .arg(&posp)
+            .arg(&ti)
+            .arg(&gmi)
+            .arg(&hqi)
+            .arg(&di)
+            .arg(&bi)
+            .arg(&ci)
+            .arg(&wi)
+            .arg(&si)
+            .arg(&mpi)
+            .arg(&selp)
+            .arg(&valp)
             .launch(LaunchConfig {
                 grid_dim: (t as u32, 1, 1),
                 block_dim: (d as u32, 1, 1),
@@ -2540,14 +2663,13 @@ fn qsa_indexer_big_matches_cpu() {
         let mut gval = vec![0i32; t];
         let smem_big = ((4 * 4096 + 2048) * 4 + 16) as u32;
         launch_select(
-            &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
-            compress, states, max_pages, &mut got, &mut gval, smem_big,
+            &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget, compress,
+            states, max_pages, &mut got, &mut gval, smem_big,
         );
         // CPU oracle（states=1、identity table ⇒ base = g*d）
         for row in 0..t {
-            let (want, want_v) = cpu_select(
-                &q, &kc, row, hq, d, gmax, budget, compress, states, pos_v,
-            );
+            let (want, want_v) =
+                cpu_select(&q, &kc, row, hq, d, gmax, budget, compress, states, pos_v);
             let gp = &got[row * w..][..w];
             assert_eq!(gval[row], want_v, "G={gmax} row={row} valid");
             assert_eq!(gp, want.as_slice(), "G={gmax} row={row} selection");
@@ -2559,8 +2681,8 @@ fn qsa_indexer_big_matches_cpu() {
             let mut sval = vec![0i32; t];
             let smem_small = (4 * (2 * gmax + d + gb + 16 * d)) as u32;
             launch_select(
-                &f_small, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d,
-                budget, compress, states, max_pages, &mut small, &mut sval, smem_small,
+                &f_small, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
+                compress, states, max_pages, &mut small, &mut sval, smem_small,
             );
             assert_eq!(small, got, "G={gmax}: big 与小核不一致");
             assert_eq!(sval, gval, "G={gmax}: valid 不一致");
@@ -2580,8 +2702,8 @@ fn qsa_indexer_big_matches_cpu() {
     let mut gval = vec![0i32; t];
     let smem_big = ((4 * 4096 + 2048) * 4 + 16) as u32;
     launch_select(
-        &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
-        compress, states, gmax, &mut got, &mut gval, smem_big,
+        &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget, compress, states,
+        gmax, &mut got, &mut gval, smem_big,
     );
     for row in 0..t {
         let gp = &got[row * w..][..w];
@@ -2612,16 +2734,16 @@ fn qsa_indexer_big_matches_cpu() {
         let mut gval = vec![0i32; t];
         let smem_big = ((4 * 4096 + 2048) * 4 + 16) as u32;
         launch_select(
-            &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget,
-            compress, states, gmax, &mut got, &mut gval, smem_big,
+            &f_big, &stream, &q, &kc, &bt, &req, &vis, &pos, t, gmax, hq, d, budget, compress,
+            states, gmax, &mut got, &mut gval, smem_big,
         );
         for row in 0..t {
-            let (want, want_v) = cpu_select(
-                &q, &kc, row, hq, d, vis_n, budget, compress, states, pos_v,
-            );
+            let (want, want_v) =
+                cpu_select(&q, &kc, row, hq, d, vis_n, budget, compress, states, pos_v);
             let gp = &got[row * w..][..w];
             assert_eq!(
-                gp, want.as_slice(),
+                gp,
+                want.as_slice(),
                 "短 vis={vis_n}（G_max={gmax}）row={row}: 垃圾槽挤掉了真实候选"
             );
             assert_eq!(gval[row], want_v, "短 vis={vis_n} row={row} valid");
@@ -2676,7 +2798,9 @@ fn qsa_attn_vis_scaling_bench() {
     let mut dval = unsafe { stream.alloc::<i32>(t) }.unwrap();
     stream.memcpy_htod(&q, &mut dq).unwrap();
     stream.memcpy_htod(&g, &mut dg).unwrap();
-    stream.memcpy_htod(&vec![0f32; max_pages], &mut dbt).unwrap();
+    stream
+        .memcpy_htod(&vec![0f32; max_pages], &mut dbt)
+        .unwrap();
     stream.memcpy_htod(&vec![0i32; t], &mut drq).unwrap();
     stream.memset_zeros(&mut dk8).unwrap();
     stream.memset_zeros(&mut dv8).unwrap();
@@ -2768,7 +2892,11 @@ fn qsa_attn_vis_scaling_bench() {
         stream.synchronize().unwrap();
         let mut bits_full = vec![0u16; t * hq * d];
         stream.memcpy_dtoh(&dout, &mut bits_full).unwrap();
-        let ndiff = bits_eff.iter().zip(&bits_full).filter(|(a, b)| a != b).count();
+        let ndiff = bits_eff
+            .iter()
+            .zip(&bits_full)
+            .filter(|(a, b)| a != b)
+            .count();
         eprintln!(
             "[qsa-attn-bench] vis={nv:5} → W=2048: {us:8.2} µs | W=vis: {us_eff:8.2} µs（上限）| \
              逐位不同 {ndiff}/{}",
@@ -2783,9 +2911,7 @@ fn qsa_attn_vis_scaling_bench() {
 #[test]
 fn qsa_paged_driver_picks_tok8_only_for_prefill() {
     let pick = |t: i64| {
-        owl_kernels::driver::qsa::sparse_attention_paged(&[
-            t, 32, 8, 256, 515, 512, 16, 64,
-        ])
+        owl_kernels::driver::qsa::sparse_attention_paged(&[t, 32, 8, 256, 515, 512, 16, 64])
     };
     assert_eq!(
         pick(8).name,
@@ -2802,9 +2928,7 @@ fn qsa_paged_driver_picks_tok8_only_for_prefill() {
 /// FP8 T=1 decode：cell-chunk 核的发射形态（生产 `sparse_attention_paged_auto` 用）。
 #[test]
 fn qsa_attn_chunk_fp8_pick() {
-    let pick = owl_kernels::driver::qsa::qsa_attn_chunk_fp8(&[
-        1, 16, 2, 256, 2048, 32, 8192, 32,
-    ]);
+    let pick = owl_kernels::driver::qsa::qsa_attn_chunk_fp8(&[1, 16, 2, 256, 2048, 32, 8192, 32]);
     assert_eq!(pick.name, "owl_qsa_attn_chunk_fp8");
     assert_eq!(pick.shape.grid, (32, 2, 1)); // ceil(2048/64)=32 chunks × Hkv=2
     assert_eq!(pick.shape.block, (256, 1, 1));

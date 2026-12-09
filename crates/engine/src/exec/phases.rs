@@ -28,7 +28,9 @@ const SNAP_EVERY: usize = 4;
 /// 正确口径 = **槽够密就密拍**：用槽数覆盖全程的最小间距；长上下文才回落
 /// 到 `SNAP_EVERY`（维持原来的 DtoH 成本）。
 pub(crate) fn anchor_every(total_chunks: usize, snap_slots: usize) -> usize {
-    total_chunks.div_ceil(snap_slots.max(1)).clamp(1, SNAP_EVERY)
+    total_chunks
+        .div_ceil(snap_slots.max(1))
+        .clamp(1, SNAP_EVERY)
 }
 
 /// **生成段第一个页边界** = 下一轮 follow-up 的尾快照。
@@ -148,9 +150,7 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             let grid3 = img.image.grid;
             let patches = grid3.0 * grid3.1 * grid3.2;
             // **图档资格**：复制档塔（无 AR）+ 小网格（slab 预算可控）+ 开关
-            let graphable = vision_graph
-                && vlm.tower().tp_world() == 1
-                && patches <= 1024;
+            let graphable = vision_graph && vlm.tower().tp_world() == 1 && patches <= 1024;
             // ① 图档命中：htod 像素 → 回放（host 固定成本 → ~1-2ms）
             let replay = if graphable {
                 match dev.tower_graphs.map.get(&grid3) {
@@ -227,7 +227,8 @@ async fn prepare_vlm_rank<D: DeviceClient>(
                 // ③ 首图 eager 之后按量到的峰值捕获（后续同 grid 走①）
                 if measure {
                     let raw = tables.leaf_bytes(&img.image.pixel_values, dtype)?;
-                    match capture_tower_graph(dev, &vlm, &tables, &raw, rows, hidden, metered).await {
+                    match capture_tower_graph(dev, &vlm, &tables, &raw, rows, hidden, metered).await
+                    {
                         Ok(g) => {
                             owl_shared::log_info!(
                                 "vlm-graph",
@@ -1211,7 +1212,9 @@ async fn capture_tower_graph<D: DeviceClient>(
             owl_iface::handle::Owner::System,
             owl_iface::handle::AssetClass::Graph,
         );
-        let px = face.alloc_uninit(dtype, elems(&raw.px_shape), "vlm.g.px").await?;
+        let px = face
+            .alloc_uninit(dtype, elems(&raw.px_shape), "vlm.g.px")
+            .await?;
         let idx = face
             .alloc_uninit(Dtype::F32, elems(&raw.idx_shape), "vlm.g.idx")
             .await?;

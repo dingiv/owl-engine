@@ -2332,8 +2332,11 @@ mod tests {
         l.register_chain(&ta, &ta_tbl).expect("A 登记");
         l.release_table(&mut ta_tbl).expect("A 归还");
         let a = l.match_prefix(&ta).expect("A 命中").hashes[0];
-        l.put_host(a, crate::host::HostBlock::from_bytes(vec![1u8; block_bytes]))
-            .expect("A 入宿主");
+        l.put_host(
+            a,
+            crate::host::HostBlock::from_bytes(vec![1u8; block_bytes]),
+        )
+        .expect("A 入宿主");
 
         // B 只有树条目、没有宿主副本（模拟盘上-only）。
         let mut tb_tbl = Vec::new();
@@ -2345,7 +2348,10 @@ mod tests {
 
         let victims = l.host_prune_candidates(&[], 8);
         assert!(victims.contains(&a), "真宿主块应可削：{victims:?}");
-        assert!(!victims.contains(&b), "disk-only 不得进宿主削减面：{victims:?}");
+        assert!(
+            !victims.contains(&b),
+            "disk-only 不得进宿主削减面：{victims:?}"
+        );
     }
 
     /// **部分下沉的链必须是宿主可削面**（2026-12-03 fork 用例 500 回归）。
@@ -2365,12 +2371,19 @@ mod tests {
         l.release_table(&mut table).expect("归还");
         let tail = l.match_prefix(&toks).expect("命中").hashes[2];
         let chain = l.chain_blocks(tail);
-        l.put_host(chain[2], crate::host::HostBlock::from_bytes(vec![9u8; block_bytes]))
-            .expect("尾块入宿主");
+        l.put_host(
+            chain[2],
+            crate::host::HostBlock::from_bytes(vec![9u8; block_bytes]),
+        )
+        .expect("尾块入宿主");
         assert!(l.chain_dev_span(tail).is_some(), "设备前缀仍在");
 
         let victims = l.host_prune_candidates(&[], 4);
-        assert_eq!(victims, vec![chain[2]], "部分链的宿主尾必须可削:{victims:?}");
+        assert_eq!(
+            victims,
+            vec![chain[2]],
+            "部分链的宿主尾必须可削:{victims:?}"
+        );
         l.drop_cached(chain[2]).expect("削宿主尾");
         assert!(
             l.match_prefix(&toks).expect("前缀仍在").matched_blocks >= 2,
@@ -2926,4 +2939,3 @@ mod tests {
         v
     }
 }
-

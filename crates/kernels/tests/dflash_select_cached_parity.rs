@@ -63,7 +63,9 @@ fn dflash_select_cached_matches_legacy() {
     const N: usize = S * (K * K + 1);
 
     let mut seed = 0x1234_5678_9abc_def0u64;
-    let cand: Vec<f32> = (0..S * K).map(|_| (lcg(&mut seed) % V as u64) as f32).collect();
+    let cand: Vec<f32> = (0..S * K)
+        .map(|_| (lcg(&mut seed) % V as u64) as f32)
+        .collect();
     let unary: Vec<f32> = (0..S * K)
         .map(|_| ((lcg(&mut seed) % 2000) as f32 - 1000.0) / 1000.0)
         .collect();
@@ -166,7 +168,10 @@ fn dflash_select_cached_matches_legacy() {
     };
     let t_new = bench(&f_new, np);
     let t_old = bench(&f_old, op);
-    eprintln!("[dflash-select] 新 shared={t_new:.1} µs | 旧 global={t_old:.1} µs | {:.2}x", t_old / t_new);
+    eprintln!(
+        "[dflash-select] 新 shared={t_new:.1} µs | 旧 global={t_old:.1} µs | {:.2}x",
+        t_old / t_new
+    );
 
     assert_eq!(bad, 0, "shared 缓存版与旧版不是逐位一致");
 }

@@ -133,7 +133,10 @@ impl Rel {
     /// - 驱逐收口（`false`）：只做「层内容对账」（Host 无内容 / Disk 无文件），
     ///   不因“边界 KV 恰好不在树上”删掉一张刚沉好的快照 —— 2026-12-04
     ///   引擎回归门抓到：apply_verdict 里无条件出账会把手工/边界的快照清空。
-    pub fn reconcile_snapshot_layers(&mut self, drop_unpaired: bool) -> StoreResult<(usize, usize)> {
+    pub fn reconcile_snapshot_layers(
+        &mut self,
+        drop_unpaired: bool,
+    ) -> StoreResult<(usize, usize)> {
         let mut repaired = 0usize;
         let mut fixed = 0usize;
         let mut first_err: Option<StoreError> = None;
@@ -1313,8 +1316,6 @@ impl Rel {
     pub fn snap_host_free_bytes(&self) -> usize {
         self.snapshot.snap_host_free_bytes()
     }
-
-
 
     /// 状态腿宿主层总槽数(= 预算 / 单条快照字节;0 = 关层)。
     pub fn snap_host_total_slots(&self) -> usize {

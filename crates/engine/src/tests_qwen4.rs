@@ -142,10 +142,7 @@ async fn body_tp1(dir: std::path::PathBuf, oa: usize) {
 /// ```
 #[test]
 fn gpu_qwen4_quality_canary() {
-    let (Some(oa), Some(ob)) = (
-        dev("OWL_QWEN4_TP_DEV_A"),
-        dev("OWL_QWEN4_TP_DEV_B"),
-    ) else {
+    let (Some(oa), Some(ob)) = (dev("OWL_QWEN4_TP_DEV_A"), dev("OWL_QWEN4_TP_DEV_B")) else {
         owl_shared::testkit::report::skip("需 OWL_QWEN4_TP_DEV_A / B（两张空闲 3090 Ti）");
         return;
     };
@@ -333,14 +330,17 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
                         loop {
                             match running.pump().await.expect("pump") {
                                 TurnEvent::Completed { turn: t, .. } if t == turn => break,
-                                TurnEvent::Failed { turn: t, err } => panic!("bench t{t} 失败: {err}"),
+                                TurnEvent::Failed { turn: t, err } => {
+                                    panic!("bench t{t} 失败: {err}")
+                                }
                                 TurnEvent::Idle => panic!("bench turn 丢失"),
                                 _ => {}
                             }
                         }
                         eprintln!(
                             "[bench-prefill] quant={:?} 首 token {:.3}s",
-                            std::env::var("OWL_QWEN4_PAGED_QUANT").unwrap_or_else(|_| "w4a16".into()),
+                            std::env::var("OWL_QWEN4_PAGED_QUANT")
+                                .unwrap_or_else(|_| "w4a16".into()),
                             t0.elapsed().as_secs_f64()
                         );
                         return;
@@ -760,11 +760,7 @@ fn split_image(
                     for ic in 0..merge {
                         let row = br * merge + ir;
                         let col = bc * merge + ic;
-                        let first = if split == 0 {
-                            col < w / 2
-                        } else {
-                            row < h / 2
-                        };
+                        let first = if split == 0 { col < w / 2 } else { row < h / 2 };
                         let rgb = if first { a } else { b };
                         for c in rgb {
                             for _ in 0..per {
@@ -827,13 +823,12 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
     // 量化族由检查点 config 定（与 body() 同一条规则）。
     let quant = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))
         .map(|c| match c.quant.as_ref().map(|q| q.method.as_str()) {
-            Some("pack-quantized") => match std::env::var("OWL_QWEN4_PAGED_QUANT")
-                .ok()
-                .as_deref()
-            {
-                Some("w4a8") => PagedQuant::AwqG32A8,
-                _ => PagedQuant::AwqG32,
-            },
+            Some("pack-quantized") => {
+                match std::env::var("OWL_QWEN4_PAGED_QUANT").ok().as_deref() {
+                    Some("w4a8") => PagedQuant::AwqG32A8,
+                    _ => PagedQuant::AwqG32,
+                }
+            }
             _ => PagedQuant::Fp8,
         })
         .expect("Qwen4 config.json");
@@ -854,9 +849,8 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
     };
     let mut e0 = EngineBuilder::new(vision_cfg(oa)).expect("engine rank0");
     let ledger0 = e0.ledger_cell();
-    let mut e1 = ob.map(|b| {
-        EngineBuilder::new_with_ledger(vision_cfg(b), ledger0, 1).expect("engine rank1")
-    });
+    let mut e1 = ob
+        .map(|b| EngineBuilder::new_with_ledger(vision_cfg(b), ledger0, 1).expect("engine rank1"));
 
     let load0 = {
         let mut l = e0.loader().slice(0, world).ple_table(ple_table);
@@ -956,7 +950,15 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         .tok
         .try_encode("<|image_pad|>")
         .expect("encode <|image_pad|>");
-    let want_tok = running.device.dev.boot.vlm.as_ref().unwrap().cfg().image_token;
+    let want_tok = running
+        .device
+        .dev
+        .boot
+        .vlm
+        .as_ref()
+        .unwrap()
+        .cfg()
+        .image_token;
     assert_eq!(pad, vec![want_tok], "<|image_pad|> 必须 = image_token");
     let vs = running.boot.tok.try_encode("<|vision_start|>").expect("vs");
     assert_eq!(vs.len(), 1, "<|vision_start|> 须恰 1 token");
@@ -972,7 +974,9 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         (
             "magenta",
             [1.0, -1.0, 1.0],
-            &["magenta", "purple", "pink", "fuchsia", "紫", "品红", "ff00ff"],
+            &[
+                "magenta", "purple", "pink", "fuchsia", "紫", "品红", "ff00ff",
+            ],
         ),
         (
             "cyan",
@@ -1051,7 +1055,11 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         }
         let low = text.to_lowercase();
         let ok = low.contains("red") && low.contains("blue");
-        eprintln!("[qwen4-vis] 双图(红+蓝) → {:?} · {}", text.trim(), if ok { "HIT" } else { "MISS" });
+        eprintln!(
+            "[qwen4-vis] 双图(红+蓝) → {:?} · {}",
+            text.trim(),
+            if ok { "HIT" } else { "MISS" }
+        );
         assert!(ok, "双图必须按序命名 red/blue，实得 {text:?}");
     }
 
@@ -1070,10 +1078,30 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         };
         // (图: 左红右蓝 / 上红下蓝, 问题, 期望)
         let spatial: [(&str, owl_models::vlm::VlmImage, String, &str); 4] = [
-            ("lr-left", split_image(red, blue, (1, gh2, gw2), 0), ask("What is the color of the LEFT half of this image?"), "red"),
-            ("lr-right", split_image(red, blue, (1, gh2, gw2), 0), ask("What is the color of the RIGHT half of this image?"), "blue"),
-            ("tb-top", split_image(red, blue, (1, gh2, gw2), 1), ask("What is the color of the TOP half of this image?"), "red"),
-            ("tb-bottom", split_image(red, blue, (1, gh2, gw2), 1), ask("What is the color of the BOTTOM half of this image?"), "blue"),
+            (
+                "lr-left",
+                split_image(red, blue, (1, gh2, gw2), 0),
+                ask("What is the color of the LEFT half of this image?"),
+                "red",
+            ),
+            (
+                "lr-right",
+                split_image(red, blue, (1, gh2, gw2), 0),
+                ask("What is the color of the RIGHT half of this image?"),
+                "blue",
+            ),
+            (
+                "tb-top",
+                split_image(red, blue, (1, gh2, gw2), 1),
+                ask("What is the color of the TOP half of this image?"),
+                "red",
+            ),
+            (
+                "tb-bottom",
+                split_image(red, blue, (1, gh2, gw2), 1),
+                ask("What is the color of the BOTTOM half of this image?"),
+                "blue",
+            ),
         ];
         let mut s_hits = 0usize;
         for (i, (name, img, prompt, want)) in spatial.into_iter().enumerate() {
@@ -1082,7 +1110,10 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
                     Some(0x7F00 + i as u64),
                     prompt,
                     24,
-                    TurnOpts { images: vec![img.into()], ..Default::default() },
+                    TurnOpts {
+                        images: vec![img.into()],
+                        ..Default::default()
+                    },
                 )
                 .expect("submit(空间)");
             let mut text = String::new();
@@ -1105,7 +1136,10 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
             );
         }
         eprintln!("[qwen4-vis] 空间命中 {s_hits}/4");
-        assert!(s_hits >= 3, "空间布局命中 {s_hits}/4（patch 序/pos-embed/axial rope 错位会在此红）");
+        assert!(
+            s_hits >= 3,
+            "空间布局命中 {s_hits}/4（patch 序/pos-embed/axial rope 错位会在此红）"
+        );
     }
 
     // 对照：同一问题、无图（预期不命名颜色；只打印，不设判据）。

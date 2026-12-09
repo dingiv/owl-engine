@@ -15,8 +15,8 @@
 
 /// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
 pub mod cpu_bridge;
-pub mod cpu_row_pool;
 pub mod cpu_pool;
+pub mod cpu_row_pool;
 pub mod expert_gemm;
 pub mod paged;
 /// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）

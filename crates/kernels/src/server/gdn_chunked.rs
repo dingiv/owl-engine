@@ -161,8 +161,9 @@ impl KernelFamily for GdnChunkedRuntime {
         // **每形状一套**(主形状 + `extra_shapes` 里的标签)。缺件一次性报全:
         // 构建期 `GDN_TRITON_BUILD=0`/`OWL_CUBIN_SKIP` 空表、或 `extra_shapes`
         // 没编都会落这里 —— 拒启,不静默落主套(错值而非崩)。
-        let labels: Vec<Option<&'static str>> =
-            core::iter::once(None).chain(cubins::SHAPE_TAGS.iter().copied().map(Some)).collect();
+        let labels: Vec<Option<&'static str>> = core::iter::once(None)
+            .chain(cubins::SHAPE_TAGS.iter().copied().map(Some))
+            .collect();
         let mut missing_bf16: Vec<String> = Vec::new();
         let mut missing_f16: Vec<String> = Vec::new();
         for tag in &labels {
@@ -173,14 +174,20 @@ impl KernelFamily for GdnChunkedRuntime {
                         let f = exec.load_cubin(res, ASSET, b, symbol, OP)?;
                         me.fns.entry(key).or_default().insert(name, f);
                     }
-                    None => missing_bf16.push(format!("{key}{}{name}", if key.is_empty() { "" } else { "/" })),
+                    None => missing_bf16.push(format!(
+                        "{key}{}{name}",
+                        if key.is_empty() { "" } else { "/" }
+                    )),
                 }
                 match cubins_f16::for_shape(name, *tag) {
                     Some(b) => {
                         let f = exec.load_cubin(res, ASSET, b, symbol, OP)?;
                         me.fns_f16.entry(key).or_default().insert(name, f);
                     }
-                    None => missing_f16.push(format!("{key}{}{name}", if key.is_empty() { "" } else { "/" })),
+                    None => missing_f16.push(format!(
+                        "{key}{}{name}",
+                        if key.is_empty() { "" } else { "/" }
+                    )),
                 }
             }
         }

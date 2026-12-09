@@ -18,8 +18,6 @@ pub mod comm;
 pub mod cubins;
 /// cuBLAS:族身份零门;**OwlCublas 封装**随 feature=cublas(cudarc 绑定)
 pub mod cublas;
-/// 视觉塔 int8 GEMM 宿主面(CUTLASS `.a`;feature `cutlass-i8`)
-pub mod i8_cutlass;
 /// FlashInfer:族身份 + workspace 常量 + FFI 声明(零依赖,零门)
 pub mod flashinfer;
 /// GDN chunked AOT cubin + 发射常量(零门)
@@ -29,6 +27,8 @@ pub mod gdn_scalar;
 /// **GGUF 族**(2026-10-19):格式词汇 `GgmlTy` + 块几何 + 内核码唯一映射。
 /// 零门零依赖(声明面;`cu/gguf/` 执行面随 `device` 门)。
 pub mod gguf;
+/// 视觉塔 int8 GEMM 宿主面(CUTLASS `.a`;feature `cutlass-i8`)
+pub mod i8_cutlass;
 /// Marlin:族身份 + FFI 声明(零门);**repack** 随 feature=marlin(half/rayon)
 pub mod marlin;
 /// **NVFP4 块缩放 GEMM**(2026-10-28):名/槽序契约/foreign 谓词。

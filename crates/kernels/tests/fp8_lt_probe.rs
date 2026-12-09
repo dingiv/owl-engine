@@ -9,7 +9,10 @@ use cudarc::driver::{CudaContext, DevicePtr};
 
 #[test]
 fn fp8_lt_all_ones() {
-    let ord: usize = std::env::var("OWL_TEST_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let ord: usize = std::env::var("OWL_TEST_DEVICE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let ctx = CudaContext::new(ord).expect("ctx");
     let stream = ctx.default_stream();
     let feats = 32usize;

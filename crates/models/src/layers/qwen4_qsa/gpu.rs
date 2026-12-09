@@ -917,9 +917,7 @@ pub fn indexer_select_paged(
     if let (Some(scores), Some(sel), Some(ctr)) = (scores.as_ref(), sel.as_ref(), ctr.as_ref()) {
         call = call.arg(scores).arg(sel).arg(ctr);
     }
-    let valid = call
-        .arg(&selection)
-        .with_shape(Dtype::U32, vec![t]);
+    let valid = call.arg(&selection).with_shape(Dtype::U32, vec![t]);
     (selection, valid)
 }
 
@@ -1278,7 +1276,11 @@ pub fn sparse_attention_paged_fp8_chunk(
         }
     }
     if numel(k) != numel(v) {
-        return bad(format!("QSA fp8 chunk: k/v 池大小不等 {} vs {}", numel(k), numel(v)));
+        return bad(format!(
+            "QSA fp8 chunk: k/v 池大小不等 {} vs {}",
+            numel(k),
+            numel(v)
+        ));
     }
     let g = hq / hkv;
     let n_chunks = w.div_ceil(64);
@@ -1343,7 +1345,9 @@ pub fn sparse_attention_paged_int8_splitk(
 ) -> TensorOps {
     let bad = |m: String| TensorOps::poisoned(Dtype::F16, vec![t, hq, d], m);
     if t == 0 || hq == 0 || hkv == 0 || d != 256 || splits == 0 {
-        return bad(format!("QSA int8 splitk: 几何非法 T={t} Hq={hq} Hkv={hkv} D={d} splits={splits}"));
+        return bad(format!(
+            "QSA int8 splitk: 几何非法 T={t} Hq={hq} Hkv={hkv} D={d} splits={splits}"
+        ));
     }
     let g = hq / hkv;
     let stride = d + 2;

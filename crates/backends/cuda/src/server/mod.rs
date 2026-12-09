@@ -1726,8 +1726,12 @@ impl GpuServer {
             eprintln!(
                 "[launch] {} grid=({},{},{}) block=({},{},{})",
                 msg.kernel.name,
-                msg.grid.0, msg.grid.1, msg.grid.2,
-                msg.block.0, msg.block.1, msg.block.2
+                msg.grid.0,
+                msg.grid.1,
+                msg.grid.2,
+                msg.block.0,
+                msg.block.1,
+                msg.block.2
             );
         }
         // 准入门(foreign/native 汇合点;失败 = 指名道姓的 Contract 错)
