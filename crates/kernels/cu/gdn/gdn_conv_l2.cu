@@ -173,7 +173,7 @@ extern "C" __global__ void owl_gdn_conv3_f16(
     const float *__restrict__ slots,
     const float *__restrict__ cu_seqlens,
     int batch, int tokens, int nk, int kd, int nv, int vd, int stride,
-    float eps,
+    float eps, int write_state,
     __half *__restrict__ out_q,           // [T, nk, kd]
     __half *__restrict__ out_k,           // [T, nk, kd]
     __half *__restrict__ out_v) {          // [T, nv, vd]（节点输出）
@@ -280,8 +280,9 @@ extern "C" __global__ void owl_gdn_conv3_f16(
         }
     }
 
-    // state 写回（每序列只由 t==0 的 warp 写）
-    if (t == 0 && slot >= 0) {
+    // state 写回（每序列只由 t==0 的 warp 写；`write_state=0` = spec verify 档，
+    // 出态由 fold 的 conv 重放提交 ⇒ 这条写是白写）
+    if (write_state != 0 && t == 0 && slot >= 0) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int c = lane + 32 * j;

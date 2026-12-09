@@ -34,6 +34,52 @@ impl KernelSpec for GatingGF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_gdn_gates_f16` —— g 臂 + beta = sigmoid(b) 合发（2026-12-13）。
+/// 逐位同 `GatingGF16` 与 `owl_sigmoid_f16` 两发；只省一次 launch。
+/// 输出序：g 在前（节点输出），beta 在后（调用方给块）。
+pub struct GatesF16;
+
+#[kernel_tags("dom.gdn", "role.norm")]
+impl KernelSpec for GatesF16 {
+    const ENTRY: &'static str = "owl_gdn_gates_f16";
+    const SRC: &'static str = "cu/gdn/gdn_gating.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a_log", Dtype::F16, 1),
+        Param::t_in("a", Dtype::F16, 2),
+        Param::t_in("dt_bias", Dtype::F16, 1),
+        Param::t_in("b", Dtype::F16, 2),
+        Param::sz("total"),
+        Param::sz("heads"),
+        Param::t_out("g", Dtype::F16, 2),
+        Param::t_out("beta", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// `owl_gdn_gates_packed_f16` —— 同上，但 `b`/`a` 来自 `GemvDual` 的**打包**
+/// 输出 `[T, 2*heads]`（省掉两次 `narrow_strided` ⇒ 每层 3 节点压到 1）。
+pub struct GatesPackedF16;
+
+#[kernel_tags("dom.gdn", "role.norm")]
+impl KernelSpec for GatesPackedF16 {
+    const ENTRY: &'static str = "owl_gdn_gates_packed_f16";
+    const SRC: &'static str = "cu/gdn/gdn_gating.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("a_log", Dtype::F16, 1),
+        Param::t_in("ba", Dtype::F16, 2),
+        Param::t_in("dt_bias", Dtype::F16, 1),
+        Param::sz("total"),
+        Param::sz("heads"),
+        Param::t_out("g", Dtype::F16, 2),
+        Param::t_out("beta", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 /// `owl_gdn_l2norm_f16` —— 行末维 L2 归一(一 block 一行)
 pub struct L2NormF16;
 
@@ -229,6 +275,8 @@ impl KernelSpec for RecurrenceVarlenGqaF16 {
         Param::sz("kd"),
         Param::sz("vd"),
         Param::f32("q_scale"),
+        // 0 = spec verify 档：不写 state（出态由 fold 提交；Strata `gdn_verify` 同律）
+        Param::i32("write_state"),
         Param::t_out("out", Dtype::F16, 3),
     ];
     const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
@@ -281,6 +329,8 @@ impl KernelSpec for DecodeStepV2F16 {
 // ============================================================================
 
 pub static GATING_G_F16: KernelMeta = meta_of::<GatingGF16>();
+pub static GATES_F16: KernelMeta = meta_of::<GatesF16>();
+pub static GATES_PACKED_F16: KernelMeta = meta_of::<GatesPackedF16>();
 pub static L2NORM_F16: KernelMeta = meta_of::<L2NormF16>();
 pub static NORM_ACT_F16: KernelMeta = meta_of::<NormActF16>();
 pub static CONV_FWD_F16: KernelMeta = meta_of::<ConvFwdF16>();
@@ -320,6 +370,7 @@ impl KernelSpec for Conv3F16 {
         Param::i32("vd"),
         Param::i32("stride"),
         Param::f32("eps"),
+        Param::i32("write_state"),
         // **三段各写独立缓冲**：q/k 由调用方给块（inout），v 是节点输出。
         // 切片视图不行 —— verify 的 tap 把 q_n/k_n/v_c 当 step 输出，
         // 视图的 block 是整块 ⇒ 撞「归约 ≠ 声明」门。
@@ -335,6 +386,166 @@ impl KernelSpec for Conv3F16 {
 
 pub static CONV3_F16: KernelMeta = meta_of::<Conv3F16>();
 pub static RECURRENCE_VARLEN_GQA_F16: KernelMeta = meta_of::<RecurrenceVarlenGqaF16>();
+pub static RECURRENCE_VARLEN_GQA_COLS_F16: KernelMeta = meta_of::<RecurrenceVarlenGqaColsF16>();
+pub static RECURRENCE_VARLEN_GQA4_F16: KernelMeta = meta_of::<RecurrenceVarlenGqa4F16>();
+pub static RECURRENCE_VARLEN_GQA4_COLS_F16: KernelMeta = meta_of::<RecurrenceVarlenGqa4ColsF16>();
+
+/// `owl_gdn_recurrence_cols_f16` —— **lane = 列的递推体**（2026-12-13，照抄 Strata
+/// `gdn_step_commit_body`）。**PARAMS 与 `RecurrenceVarlenGqaF16` 逐项相同**（同一个
+/// 语义算子，driver 按 t/几何在旁边挑体）。
+///
+/// 判据（台子 `gdn_fold_layers_bench`，41:00，30 层 T=3）：旧 `_cols2` 9.1 µs/层 →
+/// **7.25 µs/层**（写态档 11.4 → 8.9）；ncu 归因：旧体 lane=k 行 ⇒ 状态要经 smem
+/// 换手合并，每字节 2 STS + 2 LDS 把 L1/TEX 顶到 75.5%（DRAM 只 65%）。
+/// ⚠️ 只接 **t ≤ 8**（sk/red 每 token 两次屏障；长 T 仍走 `_cols2`，其屏障与 T 无关）。
+pub struct RecurrenceVarlenGqaColsF16;
+
+#[kernel_tags("dom.gdn", "role.attn", "phase.decode")]
+impl KernelSpec for RecurrenceVarlenGqaColsF16 {
+    const ENTRY: &'static str = "owl_gdn_recurrence_cols_f16";
+    const SRC: &'static str = "cu/gdn/gdn_recurrence.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::F16, 3),
+        Param::t_in("k", Dtype::F16, 3),
+        Param::t_in("v", Dtype::F16, 3),
+        Param::t_in("g", Dtype::F16, 2),
+        Param::t_in("beta", Dtype::F16, 2),
+        Param::t_inout("state", Dtype::F32, 0),
+        Param::t_inout("state_out", Dtype::F32, 0),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cu_seqlens", Dtype::F32, 0),
+        Param::sz("batch"),
+        Param::sz("nv"),
+        Param::sz("nk"),
+        Param::sz("kd"),
+        Param::sz("vd"),
+        Param::f32("q_scale"),
+        Param::i32("write_state"),
+        Param::t_out("out", Dtype::F16, 3),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// `owl_gdn_fold4_cols_f16` —— **4 层一组的 fold 体**（同 `RecurrenceVarlenGqa4F16`
+/// 的槽序与 grid 形状，体换成 lane=列）。折：`gdn_fold_layers_bench` 8 发实测
+/// 217 µs（`_cols2`）→ **187 µs**；30 层单发天花板 150 µs（需 pointer table，未接）。
+pub struct RecurrenceVarlenGqa4ColsF16;
+
+/// `owl_gdn_recurrence_varlen_gqa4_f16` —— **4 层一组提交**（fold；2026-12-13）。
+/// 同 `RecurrenceVarlenGqaF16` 的快路算术；`blockIdx.z` 选层，`ngroups` 截断末组。
+/// 前提：`kd == 128` 且 `vd % 32 == 0`（driver `recurrence4` 已 assert）。
+pub struct RecurrenceVarlenGqa4F16;
+
+#[kernel_tags("dom.gdn", "role.attn", "phase.decode")]
+impl KernelSpec for RecurrenceVarlenGqa4F16 {
+    const ENTRY: &'static str = "owl_gdn_recurrence_varlen_gqa4_f16";
+    const SRC: &'static str = "cu/gdn/gdn_recurrence.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q0", Dtype::F16, 3),
+        Param::t_in("k0", Dtype::F16, 3),
+        Param::t_in("v0", Dtype::F16, 3),
+        Param::t_in("g0", Dtype::F16, 2),
+        Param::t_in("beta0", Dtype::F16, 2),
+        Param::t_inout("state0", Dtype::F32, 0),
+        Param::t_inout("state_out0", Dtype::F32, 0),
+        Param::t_inout("out0", Dtype::F16, 3),
+        Param::t_in("q1", Dtype::F16, 3),
+        Param::t_in("k1", Dtype::F16, 3),
+        Param::t_in("v1", Dtype::F16, 3),
+        Param::t_in("g1", Dtype::F16, 2),
+        Param::t_in("beta1", Dtype::F16, 2),
+        Param::t_inout("state1", Dtype::F32, 0),
+        Param::t_inout("state_out1", Dtype::F32, 0),
+        Param::t_inout("out1", Dtype::F16, 3),
+        Param::t_in("q2", Dtype::F16, 3),
+        Param::t_in("k2", Dtype::F16, 3),
+        Param::t_in("v2", Dtype::F16, 3),
+        Param::t_in("g2", Dtype::F16, 2),
+        Param::t_in("beta2", Dtype::F16, 2),
+        Param::t_inout("state2", Dtype::F32, 0),
+        Param::t_inout("state_out2", Dtype::F32, 0),
+        Param::t_inout("out2", Dtype::F16, 3),
+        Param::t_in("q3", Dtype::F16, 3),
+        Param::t_in("k3", Dtype::F16, 3),
+        Param::t_in("v3", Dtype::F16, 3),
+        Param::t_in("g3", Dtype::F16, 2),
+        Param::t_in("beta3", Dtype::F16, 2),
+        Param::t_inout("state3", Dtype::F32, 0),
+        Param::t_inout("state_out3", Dtype::F32, 0),
+        Param::t_out("out3", Dtype::F16, 3),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cu_seqlens", Dtype::F32, 0),
+        Param::sz("batch"),
+        Param::sz("nv"),
+        Param::sz("nk"),
+        Param::sz("kd"),
+        Param::sz("vd"),
+        Param::f32("q_scale"),
+        Param::i32("ngroups"),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// `owl_gdn_fold4_cols_f16` 的核表（槽序 = `RecurrenceVarlenGqa4F16` 逐项相同）。
+#[kernel_tags("dom.gdn", "role.attn", "phase.decode")]
+impl KernelSpec for RecurrenceVarlenGqa4ColsF16 {
+    const ENTRY: &'static str = "owl_gdn_fold4_cols_f16";
+    const SRC: &'static str = "cu/gdn/gdn_recurrence.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q0", Dtype::F16, 3),
+        Param::t_in("k0", Dtype::F16, 3),
+        Param::t_in("v0", Dtype::F16, 3),
+        Param::t_in("g0", Dtype::F16, 2),
+        Param::t_in("beta0", Dtype::F16, 2),
+        Param::t_inout("state0", Dtype::F32, 0),
+        Param::t_inout("state_out0", Dtype::F32, 0),
+        Param::t_inout("out0", Dtype::F16, 3),
+        Param::t_in("q1", Dtype::F16, 3),
+        Param::t_in("k1", Dtype::F16, 3),
+        Param::t_in("v1", Dtype::F16, 3),
+        Param::t_in("g1", Dtype::F16, 2),
+        Param::t_in("beta1", Dtype::F16, 2),
+        Param::t_inout("state1", Dtype::F32, 0),
+        Param::t_inout("state_out1", Dtype::F32, 0),
+        Param::t_inout("out1", Dtype::F16, 3),
+        Param::t_in("q2", Dtype::F16, 3),
+        Param::t_in("k2", Dtype::F16, 3),
+        Param::t_in("v2", Dtype::F16, 3),
+        Param::t_in("g2", Dtype::F16, 2),
+        Param::t_in("beta2", Dtype::F16, 2),
+        Param::t_inout("state2", Dtype::F32, 0),
+        Param::t_inout("state_out2", Dtype::F32, 0),
+        Param::t_inout("out2", Dtype::F16, 3),
+        Param::t_in("q3", Dtype::F16, 3),
+        Param::t_in("k3", Dtype::F16, 3),
+        Param::t_in("v3", Dtype::F16, 3),
+        Param::t_in("g3", Dtype::F16, 2),
+        Param::t_in("beta3", Dtype::F16, 2),
+        Param::t_inout("state3", Dtype::F32, 0),
+        Param::t_inout("state_out3", Dtype::F32, 0),
+        Param::t_out("out3", Dtype::F16, 3),
+        Param::t_in("slots", Dtype::F32, 0),
+        Param::t_in("cu_seqlens", Dtype::F32, 0),
+        Param::sz("batch"),
+        Param::sz("nv"),
+        Param::sz("nk"),
+        Param::sz("kd"),
+        Param::sz("vd"),
+        Param::f32("q_scale"),
+        Param::i32("ngroups"),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 pub static DECODE_STEP_V2_F16: KernelMeta = meta_of::<DecodeStepV2F16>();
 
 // ============================================================================

@@ -283,7 +283,11 @@ mod tests {
             driver::gdn::delta_dec(DType::F16, 128, 1, 16, 128).name,
             driver::gdn::delta_dec(DType::F32, 128, 1, 16, 128).name,
             driver::gdn::conv_fwd(DType::F16, 6144, 512, 1).name,
-            driver::gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1).name,
+            driver::gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1, 512).name,
+            // 短 T 档 = lane=列体（2026-12-13）：两条入口都要能查到
+            driver::gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1, 3).name,
+            driver::gdn::recurrence4(DType::F16, 128, 32, 1, 128, 3).name,
+            driver::gdn::recurrence4(DType::F16, 128, 32, 1, 128, 32).name,
             driver::gdn::norm_act(DType::F16, 1, 2048, 128).name,
             driver::gdn::norm_act(DType::F32, 1, 2048, 128).name,
             driver::ops::sigmoid(DType::F16).name,

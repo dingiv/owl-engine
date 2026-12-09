@@ -110,7 +110,7 @@ __device__ __forceinline__ void gdn_rec_cols2(
     const __half *__restrict__ g, const __half *__restrict__ beta,
     const float *__restrict__ state, float *__restrict__ state_out,
     const float *__restrict__ slots, const float *__restrict__ cu_seqlens, size_t batch,
-    size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, __half *__restrict__ out) {
+    size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, bool write, __half *__restrict__ out) {
     constexpr int C = OWL_GDN16_COLS_PER_WARP;
     constexpr int D = OWL_GDN16_PREFETCH;
     // **行/线 = kd/32**（2026-12-07 结构性放开）：旧版写死 4（= kd 128），
@@ -238,7 +238,7 @@ __device__ __forceinline__ void gdn_rec_cols2(
             }                                                                                   \
         }                                                                                       \
         _Pragma("unroll") for (int c = 0; c < C; ++c) y[c] = gdn16_warp_reduce_sum(y[c]);       \
-        if (lane == 0) {                                                                        \
+        if (lane == 0 && out != nullptr) {                                                      \
             _Pragma("unroll") for (int c = 0; c < C; ++c)                                       \
                 out_base[(size_t)(tok) * ts_v + c] = gdn16_from_float(y[c]);                    \
         }                                                                                       \
@@ -262,6 +262,9 @@ __device__ __forceinline__ void gdn_rec_cols2(
 #undef OWL_GDN16_COMPUTE
 
     // 写回:寄存器 → smem → **合并写出**(与装载同一 (row, span) 映射)
+    // `write=false` = spec verify 档（出态只由 fold 提交，写这条是白写 2MB/层；
+    // Strata `gdn_verify` 同律：state NOT written）。
+    if (!write) return;
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
 #pragma unroll
@@ -293,7 +296,7 @@ __device__ __forceinline__ void gdn_rec_legacy(
     const __half *__restrict__ g, const __half *__restrict__ beta,
     const float *__restrict__ state, float *__restrict__ state_out,
     const float *__restrict__ slots, const float *__restrict__ cu_seqlens, size_t batch,
-    size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, __half *__restrict__ out) {
+    size_t nv, size_t nk, size_t kd, size_t vd, float q_scale, bool write, __half *__restrict__ out) {
     constexpr int BK = 128;
     constexpr int WARPS_PER_BLOCK = OWL_GDN16_WARPS_PER_BLOCK;
     constexpr int GDN_WARP_SIZE = 32;
@@ -414,7 +417,7 @@ __device__ __forceinline__ void gdn_rec_legacy(
         __syncthreads();
     }
 
-    if (v_valid) {
+    if (write && v_valid) {
         for (int r = 0; r < ROWS_PER_LANE; ++r) {
             const int k_idx = r * GDN_WARP_SIZE + lane;
             if ((size_t)k_idx < kd) {
@@ -456,18 +459,380 @@ extern "C" __global__ void owl_gdn_recurrence_varlen_gqa_f16(
     size_t batch, size_t nv, size_t nk,
     size_t kd, size_t vd,
     float q_scale,
+    int write_state,                     // 0 = spec verify：不写 state（fold 提交）
     __half *__restrict__ out) {          // [total, NV, V](末参 = 输出)
     if (gdn_rec_fast_shape(kd, vd)) {
         // kd 决定模板实参（ROWS = kd/32），保持状态数组的**静态索引**
         if (kd == 128) {
             gdn_rec_cols2<4>(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv,
-                             nk, kd, vd, q_scale, out);
+                             nk, kd, vd, q_scale, write_state != 0, out);
         } else {
             gdn_rec_cols2<8>(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv,
-                             nk, kd, vd, q_scale, out);
+                             nk, kd, vd, q_scale, write_state != 0, out);
         }
     } else {
         gdn_rec_legacy(q, k, v, g, beta, state, state_out, slots, cu_seqlens, batch, nv, nk, kd, vd,
-                       q_scale, out);
+                       q_scale, write_state != 0, out);
     }
+}
+
+// ============================================================================
+// **4 层一组提交**（fold；2026-12-13）—— 同 `gdn_rec_cols2<4>`，`blockIdx.z` 选层
+//
+// 动机（单元台子 `gdn_fold4_bench`，3080）：4 发逐层 0.039ms（436.8 GB/s）→
+// 1 发 4 层 0.027ms（622.9 GB/s，−29.9%）；state/out 逐字节相同。
+// 30 层 = 7 组 × 4 + 1 组 × 2（末组重复指针 + `ngroups` 截断）。
+//
+// **前提**：调用方必须已过快路判据（`kd == 128` 且 `vd % (8·C) == 0`；
+// driver 侧 `recurrence4` 已 assert）；块 = (32, 4)。非快路不支持（模型回退逐层）。
+// 语义 = 每组各跑一次 `gdn_rec_cols2<4>(..., write=true)`，算术序与逐层逐字同。
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(128)
+owl_gdn_recurrence_varlen_gqa4_f16(
+    const __half *__restrict__ q0, const __half *__restrict__ k0,
+    const __half *__restrict__ v0, const __half *__restrict__ g0,
+    const __half *__restrict__ b0, const float *__restrict__ st0,
+    float *__restrict__ so0, __half *__restrict__ o0,
+    const __half *__restrict__ q1, const __half *__restrict__ k1,
+    const __half *__restrict__ v1, const __half *__restrict__ g1,
+    const __half *__restrict__ b1, const float *__restrict__ st1,
+    float *__restrict__ so1, __half *__restrict__ o1,
+    const __half *__restrict__ q2, const __half *__restrict__ k2,
+    const __half *__restrict__ v2, const __half *__restrict__ g2,
+    const __half *__restrict__ b2, const float *__restrict__ st2,
+    float *__restrict__ so2, __half *__restrict__ o2,
+    const __half *__restrict__ q3, const __half *__restrict__ k3,
+    const __half *__restrict__ v3, const __half *__restrict__ g3,
+    const __half *__restrict__ b3, const float *__restrict__ st3,
+    float *__restrict__ so3, __half *__restrict__ o3,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
+    float q_scale, int ngroups) {
+    const int gi = (int)blockIdx.z;
+    if (gi >= ngroups) return;
+    if (!gdn_rec_fast_shape(kd, vd)) return;   // 调用方门（driver 已 assert）
+    const __half *q, *k, *v, *g, *b;
+    const float *st;
+    float *so;
+    __half *o;
+    switch (gi) {
+        case 0: q=q0; k=k0; v=v0; g=g0; b=b0; st=st0; so=so0; o=o0; break;
+        case 1: q=q1; k=k1; v=v1; g=g1; b=b1; st=st1; so=so1; o=o1; break;
+        case 2: q=q2; k=k2; v=v2; g=g2; b=b2; st=st2; so=so2; o=o2; break;
+        default: q=q3; k=k3; v=v3; g=g3; b=b3; st=st3; so=so3; o=o3; break;
+    }
+    gdn_rec_cols2<4>(q, k, v, g, b, st, so, slots, cu_seqlens,
+                     batch, nv, nk, kd, vd, q_scale, true, o);
+}
+
+// ============================================================================
+// **N 层一发提交**（fold；2026-12-13）—— 同 `gdn_rec_cols2<4>`，`blockIdx.z` 选层
+//
+// 动机（判据 = Strata `gdn_step_commit_layers_kernel` 141µs/30 层 = 4.7µs/层
+// = 850 GB/s；我们 4 层一档 8 发仍 ~10.7µs/层）：
+//   4 层一档 = 512 CTA/发 ⇒ **每发 0.38 波**，波尾空转 + 每发 prologue 重复；
+//   30 层一发 = 3840 CTA ⇒ 2.86 波，发数 8→1。
+//
+// 层指针经 **job table** 传（不用 240 个 PARAMS 槽）：表项 = 16 u32/层，
+// 即 8 个 64 位指针的 (lo,hi) 位型对，序 = q,k,v,g,beta,state,state_out,out。
+//   · `out` 指针写 0 ⇒ 该层不写 out（fold 只取 state 副作用，生产走这条）；
+//     bench/对拍臂给真指针，`out` 与逐层版逐字节相同。
+//   · `state_out` 指针写 0 ⇒ 不写状态（`write=false` 同 `gdn_rec_cols2`；`state`
+//     仍必须给真指针 —— fold 恒有）。
+//
+// **前提**：调用方必须已过快路判据（`kd == 128` 且 `vd % (8·C) == 0`；
+// driver 侧 `recurrence_layers` 已 assert）；块 = (32, 4)，grid = (vd/32, nv·batch, n)。
+// 算术序与 `gdn_rec_cols2<4>(..., write=true)` 逐字同 ⇒ 判据 = state_out/out 逐字节。
+// ============================================================================
+__device__ __forceinline__ const void *gdn_rec_tab_ptr(const unsigned int *e, int i) {
+    const unsigned long long lo = (unsigned long long)e[2 * i];
+    const unsigned long long hi = (unsigned long long)e[2 * i + 1];
+    return reinterpret_cast<const void *>(lo | (hi << 32));
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+owl_gdn_recurrence_layers_f16(
+    const unsigned int *__restrict__ table, int n_layers,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
+    float q_scale) {
+    const int gi = (int)blockIdx.z;
+    if (gi >= n_layers) return;
+    if (!gdn_rec_fast_shape(kd, vd)) return;   // 调用方门（driver 已 assert）
+    const unsigned int *e = table + (size_t)gi * 16u;
+    const __half *q = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 0));
+    const __half *k = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 1));
+    const __half *v = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 2));
+    const __half *g = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 3));
+    const __half *b = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 4));
+    const float *st = reinterpret_cast<const float *>(gdn_rec_tab_ptr(e, 5));
+    float *so = reinterpret_cast<float *>(
+        const_cast<void *>(gdn_rec_tab_ptr(e, 6)));            // 0 ⇒ 不写状态
+    __half *o = reinterpret_cast<__half *>(
+        const_cast<void *>(gdn_rec_tab_ptr(e, 7)));            // 0 ⇒ 不写 out
+    gdn_rec_cols2<4>(q, k, v, g, b, st, so, slots, cu_seqlens,
+                     batch, nv, nk, kd, vd, q_scale, so != nullptr, o);
+}
+
+// ============================================================================
+// **state-only 折叠体（lane = 列）**（2026-12-13）—— 照抄 Strata
+// `gdn_step_commit_body`（`repos/Strata/engine/src/kernels/cuda/verify_kernels.cu:289`）
+//
+// 判据（ncu `--set full`，`owl_gdn_recurrence_layers_f16`，7680 CTA）：
+//   DRAM 65% / **L1/TEX 75.5%** / 96 寄存器 ⇒ Block Limit Registers=5、占用 40%
+//   —— 病根是 `_cols2` 的 `lane = k 行` 映射：状态要经 smem 换手才能合并，
+//   每 state 字节付 **2 STS + 2 LDS**，L1 数据管先顶住。
+//
+// 新映射（Strata 同形）：**lane = v 列（/32 块）、rg = k 四分组**
+//   ⇒ 一条 warp 指令 = 32 个相邻 float = 128B 整事务，**状态全程寄存器**（s[RPG]，
+//   RPG = kd/RG = 32 floats/线程），state 只需 1 次 LD + 1 次 ST，零 staging smem。
+//   k 向量（kd 个）每 token 进 `sk[kd]`（广播读，无冲突）；跨 rg 归约走 `red[RG][32]`。
+//
+// ⚠️ **算术序变了**（k 归约 = 4 段 32 行顺序和 + 3 次相加，旧形 = warp 5 级树）
+//   ⇒ 结果不再逐字节等于旧形（典型 ≤ 数 ulp）。fold 只提交状态、且是唯一写态者
+//   ⇒ 语义仍自洽；逐字节门换成「与旧形 max|Δ| ≤ 4ulp + 非零硬门」。
+//
+// 只做 **state-only**（fold 只取 state 副作用，没人读 out）；verify 侧要 out 的
+// 那条仍用 `_cols2` 体（另一刀）。
+// ============================================================================
+#define OWL_GDN_FOLD_RG 4          // k 分 4 组（128 线程 = 4 warps）
+#define OWL_GDN_FOLD_COLS 32       // 每 CTA 的 v 列宽（= warp 宽）
+
+/// `kd` 恒 128（与快路判据同源）；RPG = kd/RG = 32。
+__device__ __forceinline__ void gdn_fold_body(
+    const __half *__restrict__ k, const __half *__restrict__ v,
+    const __half *__restrict__ g, const __half *__restrict__ beta,
+    const float *__restrict__ state, float *__restrict__ state_out,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    int batch, int nv, int nk, int kd, int hv) {
+    constexpr int RG = OWL_GDN_FOLD_RG;
+    constexpr int KD = 128;
+    constexpr int RPG = KD / RG;                 // 32 行/线程
+    __shared__ float sk[KD];
+    __shared__ float red[RG][OWL_GDN_FOLD_COLS];
+
+    const int lane = threadIdx.x;                // 0..31 = 列
+    const int rg = threadIdx.y;                  // 0..3 = k 分组
+    const int tid = rg * 32 + lane;
+    const int col0 = (int)blockIdx.x * OWL_GDN_FOLD_COLS;
+    const int seq_head = (int)blockIdx.y;
+    if (seq_head >= batch * nv) return;
+    const int seq_idx = seq_head / nv;
+    const int head = seq_head % nv;
+    const int k_head = head / (nv / nk);
+    const int slot = (int)slots[seq_idx];
+    if (slot < 0) return;
+    const int start = (int)cu_seqlens[seq_idx];
+    const int end = (int)cu_seqlens[seq_idx + 1];
+    const int n = end - start;
+    if (n <= 0) return;
+    if (col0 + lane >= hv) return;
+
+    const int col = col0 + lane;
+    float *const base = const_cast<float *>(state)
+        + ((size_t)slot * nv + head) * (size_t)KD * hv
+        + (size_t)(rg * RPG) * hv + col;
+    float *const out_base = state_out
+        + ((size_t)slot * nv + head) * (size_t)KD * hv
+        + (size_t)(rg * RPG) * hv + col;
+
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[(size_t)r * hv];
+
+    for (int t = 0; t < n; ++t) {
+        __syncthreads();                          // sk 上一 token 的读已完
+        if (tid < KD) {
+            sk[tid] = gdn16_to_float(
+                k[((size_t)(start + t) * nk + k_head) * KD + tid]);
+        }
+        __syncthreads();
+        const float dk = expf(gdn16_to_float(g[(size_t)(start + t) * nv + head]));
+        const float bt = gdn16_to_float(beta[(size_t)(start + t) * nv + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = __fmaf_rn(s[r], sk[rg * RPG + r], kv);
+        red[rg][lane] = kv;
+        __syncthreads();
+        const float kvc = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]));
+        const float vt = gdn16_to_float(
+            v[((size_t)(start + t) * nv + head) * hv + col]);
+        const float delta = (vt - dk * kvc) * bt;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            s[r] = __fmaf_rn(dk, s[r], sk[rg * RPG + r] * delta);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) out_base[(size_t)r * hv] = s[r];
+}
+
+extern "C" __global__ void __launch_bounds__(32 * OWL_GDN_FOLD_RG)
+owl_gdn_fold_layers_f16(
+    const unsigned int *__restrict__ table, int n_layers,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    size_t batch, size_t nv, size_t nk, size_t kd, size_t hv) {
+    const int gi = (int)blockIdx.z;
+    if (gi >= n_layers) return;
+    if (!(kd == 128 && hv % OWL_GDN_FOLD_COLS == 0)) return;  // 调用方门（driver 已 assert）
+    const unsigned int *e = table + (size_t)gi * 16u;
+    const __half *k = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 1));
+    const __half *v = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 2));
+    const __half *g = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 3));
+    const __half *b = reinterpret_cast<const __half *>(gdn_rec_tab_ptr(e, 4));
+    const float *st = reinterpret_cast<const float *>(gdn_rec_tab_ptr(e, 5));
+    float *so = reinterpret_cast<float *>(const_cast<void *>(gdn_rec_tab_ptr(e, 6)));
+    if (st == nullptr || so == nullptr) return;
+    gdn_fold_body(k, v, g, b, st, so, slots, cu_seqlens,
+                  (int)batch, (int)nv, (int)nk, (int)kd, (int)hv);
+}
+
+// ============================================================================
+// **lane = 列的通用体**（verify/fold 通吃；2026-12-13）
+//
+// 与上面 `gdn_fold_body` 同一映射（照抄 Strata `gdn_step_commit_body`），补上
+// out（y = Σ_k s[k]·q[k]·q_scale）与 `write_state` 档 ⇒ **签名与 `_cols2` 完全一致**，
+// driver 按几何/档位在旁边挑一条，plumbing 零改动。
+//
+// 判据（`gdn_fold_layers_bench`，41:00，T=3/30 层）：
+//   折叠体 4.97 µs/层 = 860 GB/s（旧 `_cols2` 7.2~11.3 µs/层）
+// ⇒ verify 侧 30 发/replay 与 fold 的两条链同时受益。
+//
+// ⚠️ 算术序变（k 归约 = 4 段顺序和）：`out`/`state` 不再逐字节等于 `_cols2`，
+//    门改为 max|Δ| ≤ 1e-5 + 非零硬门（台子 `gdn_rec_cols_parity`）。
+// ============================================================================
+__device__ __forceinline__ void gdn_rec_cols_body(
+    const __half *__restrict__ q, const __half *__restrict__ k,
+    const __half *__restrict__ v, const __half *__restrict__ g,
+    const __half *__restrict__ beta,
+    const float *__restrict__ state, float *__restrict__ state_out,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
+    float q_scale, bool write_state, __half *__restrict__ out) {
+    constexpr int RG = OWL_GDN_FOLD_RG;
+    constexpr int KD = 128;
+    constexpr int RPG = KD / RG;
+    __shared__ float sk[KD];
+    __shared__ float sq[KD];
+    __shared__ float red[RG][OWL_GDN_FOLD_COLS];
+
+    const int lane = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int tid = rg * 32 + lane;
+    const int col0 = (int)blockIdx.x * OWL_GDN_FOLD_COLS;
+    const int seq_head = (int)blockIdx.y;
+    if (seq_head >= batch * nv) return;
+    const int seq_idx = seq_head / nv;
+    const int head = seq_head % nv;
+    const int k_head = head / (nv / nk);
+    const int slot = (int)slots[seq_idx];
+    if (slot < 0) return;
+    const int start = (int)cu_seqlens[seq_idx];
+    const int end = (int)cu_seqlens[seq_idx + 1];
+    const int n = end - start;
+    if (n <= 0) return;
+    const int col = col0 + lane;
+    if (col >= (int)vd) return;
+
+    const size_t ts_qk = (size_t)nk * KD;
+    const size_t ts_v = (size_t)nv * vd;
+    float *const base = const_cast<float *>(state)
+        + ((size_t)slot * nv + head) * (size_t)KD * vd
+        + (size_t)(rg * RPG) * vd + col;
+    float *const out_base = state_out
+        + ((size_t)slot * nv + head) * (size_t)KD * vd
+        + (size_t)(rg * RPG) * vd + col;
+
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[(size_t)r * vd];
+
+    for (int t = 0; t < n; ++t) {
+        __syncthreads();
+        if (tid < KD) {
+            const size_t o = (size_t)(start + t) * ts_qk + (size_t)k_head * KD + tid;
+            sk[tid] = gdn16_to_float(k[o]);
+            sq[tid] = gdn16_to_float(q[o]) * q_scale;
+        }
+        __syncthreads();
+        const float dk = expf(gdn16_to_float(g[(size_t)(start + t) * nv + head]));
+        const float bt = gdn16_to_float(beta[(size_t)(start + t) * nv + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = __fmaf_rn(s[r], sk[rg * RPG + r], kv);
+        red[rg][lane] = kv;
+        __syncthreads();
+        const float kvc = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]));
+        const float vt = gdn16_to_float(v[(size_t)(start + t) * ts_v + (size_t)head * vd + col]);
+        const float delta = (vt - dk * kvc) * bt;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r)
+            s[r] = __fmaf_rn(dk, s[r], sk[rg * RPG + r] * delta);
+        // y = Σ_k s[k]·q[k]·q_scale（更新之后的状态，与 `_cols2` 同序位）
+        float y = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) y = __fmaf_rn(s[r], sq[rg * RPG + r], y);
+        __syncthreads();
+        red[rg][lane] = y;
+        __syncthreads();
+        if (rg == 0 && out != nullptr) {
+            const float yc = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]));
+            out[(size_t)(start + t) * ts_v + (size_t)head * vd + col] = gdn16_from_float(yc);
+        }
+    }
+    if (!write_state) return;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) out_base[(size_t)r * vd] = s[r];
+}
+
+extern "C" __global__ void __launch_bounds__(32 * OWL_GDN_FOLD_RG)
+owl_gdn_recurrence_cols_f16(
+    const __half *__restrict__ q, const __half *__restrict__ k,
+    const __half *__restrict__ v, const __half *__restrict__ g,
+    const __half *__restrict__ beta,
+    const float *__restrict__ state, float *__restrict__ state_out,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
+    float q_scale, int write_state, __half *__restrict__ out) {
+    gdn_rec_cols_body(q, k, v, g, beta, state, state_out, slots, cu_seqlens,
+                      batch, nv, nk, kd, vd, q_scale, write_state != 0, out);
+}
+
+// **4 层一组**（fold 专用；签名与 `owl_gdn_recurrence_varlen_gqa4_f16` 逐项相同）
+// —— 体换成 lane=列，铺开 `blockIdx.z` 选层。fold 的 out 无人读（只为保持槽序）。
+extern "C" __global__ void __launch_bounds__(32 * OWL_GDN_FOLD_RG)
+owl_gdn_fold4_cols_f16(
+    const __half *__restrict__ q0, const __half *__restrict__ k0,
+    const __half *__restrict__ v0, const __half *__restrict__ g0,
+    const __half *__restrict__ b0, const float *__restrict__ st0,
+    float *__restrict__ so0, __half *__restrict__ o0,
+    const __half *__restrict__ q1, const __half *__restrict__ k1,
+    const __half *__restrict__ v1, const __half *__restrict__ g1,
+    const __half *__restrict__ b1, const float *__restrict__ st1,
+    float *__restrict__ so1, __half *__restrict__ o1,
+    const __half *__restrict__ q2, const __half *__restrict__ k2,
+    const __half *__restrict__ v2, const __half *__restrict__ g2,
+    const __half *__restrict__ b2, const float *__restrict__ st2,
+    float *__restrict__ so2, __half *__restrict__ o2,
+    const __half *__restrict__ q3, const __half *__restrict__ k3,
+    const __half *__restrict__ v3, const __half *__restrict__ g3,
+    const __half *__restrict__ b3, const float *__restrict__ st3,
+    float *__restrict__ so3, __half *__restrict__ o3,
+    const float *__restrict__ slots, const float *__restrict__ cu_seqlens,
+    size_t batch, size_t nv, size_t nk, size_t kd, size_t vd,
+    float q_scale, int ngroups) {
+    const int gi = (int)blockIdx.z;
+    if (gi >= ngroups) return;
+    if (!(kd == 128 && vd % OWL_GDN_FOLD_COLS == 0)) return;  // 调用方门（driver 已 assert）
+    const __half *q, *k, *v, *g, *b;
+    const float *st;
+    float *so;
+    __half *o;
+    switch (gi) {
+        case 0: q=q0; k=k0; v=v0; g=g0; b=b0; st=st0; so=so0; o=o0; break;
+        case 1: q=q1; k=k1; v=v1; g=g1; b=b1; st=st1; so=so1; o=o1; break;
+        case 2: q=q2; k=k2; v=v2; g=g2; b=b2; st=st2; so=so2; o=o2; break;
+        default: q=q3; k=k3; v=v3; g=g3; b=b3; st=st3; so=so3; o=o3; break;
+    }
+    gdn_rec_cols_body(q, k, v, g, b, st, so, slots, cu_seqlens,
+                      batch, nv, nk, kd, vd, q_scale, true, o);
 }
