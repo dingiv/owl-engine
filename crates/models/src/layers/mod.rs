@@ -28,6 +28,7 @@
 pub mod attention;
 pub mod decoder;
 pub mod dflash2;
+pub mod draft_vocab;
 pub mod embedding;
 pub mod gdn;
 pub mod hyper;
@@ -40,6 +41,7 @@ pub mod mrope;
 pub mod mtp;
 pub mod ple;
 pub mod qwen4;
+pub mod qwen4_mtp;
 pub mod qwen4_ple;
 pub mod qwen4_qsa;
 pub mod rmsnorm;

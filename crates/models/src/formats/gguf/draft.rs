@@ -818,6 +818,7 @@ mod tests {
         use crate::module::Loadable;
         let d = b.draft(Dtype::BF16, Dtype::BF16).expect("声明草稿");
         let ctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::BF16,
             ..Default::default()
         };
@@ -981,6 +982,7 @@ mod tests {
         };
         let d = b.draft(Dtype::BF16, Dtype::BF16).expect("声明草稿");
         let ctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::BF16,
             ..Default::default()
         };

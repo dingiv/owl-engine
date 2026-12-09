@@ -398,6 +398,7 @@ async fn source_body(dir: &Path) {
     .expect("Model::new");
     // 全量口径(声明 = 层侧全量形状)
     let ctx_full = LoaderCtx {
+        mtp: false,
         dtype: spec.dtype,
         shard: 1,
         slice_id: 0,
@@ -412,6 +413,7 @@ async fn source_body(dir: &Path) {
     for plan_i in 0..2usize {
         let plan = TpPlan::new(plan_i, 2).expect("plan");
         let ctx_s = LoaderCtx {
+            mtp: false,
             dtype: spec.dtype,
             shard: 2,
             slice_id: plan_i,
@@ -573,6 +575,7 @@ async fn repack_body(dir: &Path, ordinal: usize) {
         )
         .expect("Model::new");
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: spec.dtype,
             shard,
             slice_id: plan_i,

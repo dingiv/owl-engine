@@ -42,6 +42,7 @@ mod tests {
 
         // 声明数(装载前的事实面)
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };

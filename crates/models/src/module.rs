@@ -335,6 +335,55 @@ impl<'a> ForwardCtx<'a> {
         }
     }
 
+    /// **派生副本：只替换 `paged`**（MTP 头的专家 bank 与主模型是两份
+    /// `PagedRuntime`；层循环里的 `layer_ctx` 会把 `paged` 原样透传，MTP 不能
+    /// 复用主模型的槽）。`ForwardCtx` 不实现 `Clone`（含借用/`Rc` 混合），
+    /// 故与 `Qwen4Model::layer_ctx` 同式逐字段复制。
+    pub fn with_paged(
+        &self,
+        paged: Option<&'a crate::layers::moe::paged::PagedExpertLayer>,
+    ) -> ForwardCtx<'a> {
+        ForwardCtx {
+            tokens: self.tokens,
+            kind: self.kind,
+            pos: self.pos,
+            kv: self.kv,
+            ple: self.ple,
+            qsa_kvs: self.qsa_kvs,
+            qsa_tables: self.qsa_tables,
+            qsa_cache: self.qsa_cache,
+            rope: self.rope,
+            rope_alt: self.rope_alt.clone(),
+            gdn: self.gdn,
+            gdn_out: self.gdn_out,
+            kvs: self.kvs,
+            gdns: self.gdns,
+            gdns_out: self.gdns_out,
+            kv_slots: self.kv_slots,
+            kv_lens: self.kv_lens,
+            gdn_slot: self.gdn_slot,
+            ctx_base: self.ctx_base,
+            fi_plan_ctx: self.fi_plan_ctx,
+            fi: self.fi,
+            fi_kvi: self.fi_kvi,
+            env: self.env,
+            gdn_slot_host: self.gdn_slot_host,
+            gdn_tables: self.gdn_tables,
+            ts_buf: self.ts_buf.clone(),
+            attn_v2: self.attn_v2.clone(),
+            prefill_split: self.prefill_split.clone(),
+            seq_cu: self.seq_cu,
+            v2_bt8: self.v2_bt8,
+            xqa: self.xqa.clone(),
+            gdn_tap: self.gdn_tap.clone(),
+            vlm_image: self.vlm_image,
+            vlm_rope: self.vlm_rope,
+            trace_gate: self.trace_gate,
+            q_sink: self.q_sink,
+            paged,
+        }
+    }
+
     /// decode 步 ctx(attention 全量动态依赖;gdn 置 None)
     pub fn decode(tokens: usize, pos: &'a TensorOps, kv: &'a KvBuffers, rope: &'a Rope) -> Self {
         Self {
@@ -1899,6 +1948,9 @@ pub struct LoaderCtx {
     pub staging_mb: usize,
     /// 逐键字节 dump(原 `OWL_LOAD_DUMP`;诊断面)
     pub dump: bool,
+    /// **Qwen4 专用**：同时构造并装载 MTP 头（`mtp.*`；唯一真源 =
+    /// 引擎 `spec.draft = mtp`）。其它模型忽略。
+    pub mtp: bool,
 }
 
 /// repack 路径(装载域**唯一收口**;2026-10-01 用户裁决:默认 GPU 优先,
@@ -1949,6 +2001,7 @@ impl Default for LoaderCtx {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            mtp: false,
         }
     }
 }
@@ -2196,7 +2249,12 @@ impl Weight {
             "i8 头 q 槽形状 {:?} 与源 {rows}x{cols} 不符(需 [rows, cols])",
             self.shape
         );
-        assert_eq!(s.shape, vec![rows], "i8 头 s 槽形状 {:?} 需 [rows={rows}]", s.shape);
+        assert_eq!(
+            s.shape,
+            vec![rows],
+            "i8 头 s 槽形状 {:?} 需 [rows={rows}]",
+            s.shape
+        );
         self.dtype
             .store(dtype_code(Dtype::I8), std::sync::atomic::Ordering::Relaxed);
         s.dtype

@@ -243,6 +243,7 @@ mod tests {
         let src = PlanSource::keyed(&plan, &keys, SourceFacts::GGUF);
         let model = Model::new(&spec, keys, src, src).expect("Model::new(计划表全覆盖)");
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };

@@ -614,6 +614,7 @@ mod tests {
         let src = MmprojSource::open(&path).expect("source");
         let tower = VisionTower::new(src.vision_cfg());
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };

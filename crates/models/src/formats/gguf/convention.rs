@@ -246,6 +246,7 @@ mod tests {
             let model = Model::new(&spec, GgufConvention::new(), QuantPlan::F16, QuantPlan::F16)
                 .expect("Model::new");
             let ctx = LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,

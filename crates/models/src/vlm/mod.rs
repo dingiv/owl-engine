@@ -706,6 +706,7 @@ impl Vlm {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                mtp: false,
             },
         )
         .await
@@ -1343,6 +1344,7 @@ mod tests {
             &dir,
             &mut gpu,
             crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1381,6 +1383,7 @@ mod tests {
             &mut gpu,
             &rp.tables(),
             &crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1558,6 +1561,7 @@ mod tests {
             &mut gpu,
             &rp.tables(),
             &crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,

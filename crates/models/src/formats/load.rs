@@ -123,6 +123,7 @@ impl LoadOpts {
             debug_tap: self.debug_tap,
             staging_mb: self.staging_mb,
             dump: self.dump,
+            mtp: false,
         }
     }
 }
@@ -1154,11 +1155,14 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                     ModelError::Msg(format!("Weight '{}': cast 自检回读失败: {e}", w.key))
                 })?;
                 // 只容忍 1 ulp 以内的 f16 舍入差（real 差异仍然报）
-                let ulp_ok = got.chunks_exact(2).zip(expect.chunks_exact(2)).all(|(g, e)| {
-                    let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
-                    let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
-                    (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
-                });
+                let ulp_ok = got
+                    .chunks_exact(2)
+                    .zip(expect.chunks_exact(2))
+                    .all(|(g, e)| {
+                        let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
+                        let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
+                        (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
+                    });
                 if !ulp_ok {
                     let pos = got
                         .iter()
@@ -1496,9 +1500,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             ],
             rows,
         );
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
         let msg = launch(
             q_op,
             vec![
@@ -1510,9 +1512,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             ],
             n,
         );
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
         // 源块在本臂内复用完毕;栅栏后立即归还(否则 1.2GB/rank 常驻挤 KV 池)
         face.sync().await?;
         face.free(&[raw.id])
@@ -2786,6 +2786,7 @@ mod generic_entry_tests {
             // 装载层持有的那一份,不能拿手建的副本对账
             let layer = One(Weight::new_transposed("fc", 2, 3));
             let ctx = LoaderCtx {
+                mtp: false,
                 dtype: dt,
                 ..LoaderCtx::default()
             };

@@ -580,6 +580,7 @@ mod wiring_tests {
 
         let mut gpu = gpu_client().await;
         let lctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,

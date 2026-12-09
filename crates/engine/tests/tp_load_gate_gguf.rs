@@ -254,6 +254,7 @@ fn sharded_plan_shapes_match_source(res_key: &str) {
         let ps = PlanSource::keyed(&plan, &keys, SourceFacts::GGUF_TP);
         let model = Model::new(&spec, keys, ps, ps).expect("Model::new(分片)");
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 2,
             slice_id: rank,
@@ -343,6 +344,7 @@ fn gguf_head_split_plan_and_source_match() {
         let ps = PlanSource::keyed(&plan, &keys, SourceFacts::GGUF_TP);
         let model = Model::new(&spec, keys, ps, ps).expect("Model::new(head split)");
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 2,
             slice_id: rank,
