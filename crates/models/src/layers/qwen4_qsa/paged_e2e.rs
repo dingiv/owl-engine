@@ -98,6 +98,7 @@ async fn zero_block(gpu: &mut owl_cuda::GpuClient, shape: Vec<usize>, dt: Dtype)
 impl Fixture {
     async fn new(gpu: &mut owl_cuda::GpuClient) -> Self {
         let lctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };
@@ -304,7 +305,10 @@ async fn qsa_paged_chunk_and_decode_equivalent() {
     for (pos0, tokens) in [(0usize, 48usize), (48, 24)] {
         let xs = &xs_all[pos0 * HIDDEN..(pos0 + tokens) * HIDDEN];
         out_b.extend(step(&fx_b, &mut gpu, xs, pos0, tokens, StepKind::Prefill).await);
-        eprintln!("[qsa-e2e] B 段 {pos0}+{tokens} {:.2}s", t0.elapsed().as_secs_f32());
+        eprintln!(
+            "[qsa-e2e] B 段 {pos0}+{tokens} {:.2}s",
+            t0.elapsed().as_secs_f32()
+        );
     }
 
     // ---- C：逐 token decode ----
@@ -314,7 +318,10 @@ async fn qsa_paged_chunk_and_decode_equivalent() {
         let xs = &xs_all[p * HIDDEN..(p + 1) * HIDDEN];
         out_c.extend(step(&fx_c, &mut gpu, xs, p, 1, StepKind::Decode).await);
         if p % 8 == 0 {
-            eprintln!("[qsa-e2e] C decode {p}/{TOTAL} {:.2}s", t0.elapsed().as_secs_f32());
+            eprintln!(
+                "[qsa-e2e] C decode {p}/{TOTAL} {:.2}s",
+                t0.elapsed().as_secs_f32()
+            );
         }
     }
 

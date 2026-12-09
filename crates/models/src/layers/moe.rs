@@ -13,12 +13,12 @@
 //! - grouped 核只有 **F16** 执行域，BF16 模型在入口/出口各一次 cast；
 //! - 缺 weight / 越界 / 几何不支持 = 毒化或结构化错误，**不静默走 Dense**。
 
-pub mod expert_gemm;
-/// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）
-pub mod paged_cpu;
 /// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
 pub mod cpu_pool;
+pub mod expert_gemm;
 pub mod paged;
+/// **冷专家的 CPU 计算档**（对标 Strata 的 CPU share；见模块头注）
+pub mod paged_cpu;
 
 use crate::contract::Dtype;
 use crate::layers::mlp::Mlp;
@@ -435,13 +435,33 @@ pub fn routed_forward_pre_logits(
         spec.hidden,
     );
     let act = silu_mul(&gate, &up);
-    let ye = gemm(
-        &act,
-        &bank.down,
-        &bank.down_scale,
-        spec.hidden,
-        spec.intermediate,
-    );
+    // **混合臂**（2026-12-12）：t≤8 时 **只把 down 换成零补零的 GEMV**。
+    // 判据：decode 窗 CUPTI（无 prefill 污染）显示 verify 的 down 落在
+    // `moe_expert_gemm_w4a16_v2`（BM=64 tile，5 真行 + 59 补零行，40 发/步 ≈1.0 ms），
+    // 而 GEMV 族同几何是 539 GB/s（38.9 µs/层）。gate|up 保持原路（它们走
+    // Fused 档的 `gu_silu` 融合核，不能被这条替掉 —— 上一版把三路一起放宽
+    // 到 t≤8 就是丢了这个融合核才回归 5%）。
+    let down_narrow = t <= 8 && t > 1;
+    let ye = if down_narrow {
+        crate::layers::moe::expert_gemm::moe_expert_gemv(
+            &act,
+            &off,
+            &bank.down,
+            &bank.down_scale,
+            slots,
+            spec.hidden,
+            spec.intermediate,
+            e,
+        )
+    } else {
+        gemm(
+            &act,
+            &bank.down,
+            &bank.down_scale,
+            spec.hidden,
+            spec.intermediate,
+        )
+    };
 
     // down 的 in 维（intermediate）被 TP 切分 ⇒ 每 rank 只算部分和。
     //
@@ -627,13 +647,10 @@ impl Module for SparseMoe {
                     Some(lg) => (lg.clone(), e + 1, e),
                     None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
                 };
-                match self.shared.forward_down_add_shared(
-                    &h,
-                    &routed,
-                    &sg_logits,
-                    sg_stride,
-                    sg_col,
-                ) {
+                match self
+                    .shared
+                    .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
+                {
                     Some(y) => y,
                     None => add_shared(
                         &routed,
@@ -856,11 +873,7 @@ pub fn router_logits(x32: &TensorOps, router: &TensorOps) -> TensorOps {
 /// m≤8 分支**同一份**归约 ⇒ 前 E 列与 `router_logits`、末列与
 /// `x.matmul_nt(sg)` **逐字节相同**（门：`router_sg_logits_matches_two_calls`）。
 /// 不合用档（T > 8）由调用方保旧两发——本函数响亮拒绝，不做静默回退。
-pub fn router_sg_logits(
-    x32: &TensorOps,
-    router: &TensorOps,
-    shared_gate: &TensorOps,
-) -> TensorOps {
+pub fn router_sg_logits(x32: &TensorOps, router: &TensorOps, shared_gate: &TensorOps) -> TensorOps {
     let xs = x32.shape();
     let ws = router.shape();
     let ss = shared_gate.shape();
@@ -921,7 +934,9 @@ pub fn router_sg_logits_f16(
     let ss = shared_gate.shape();
     let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![1, 1], detail);
     if xs.len() != 2 || ws.len() != 2 || ss.len() != 2 || ss != [1, xs[1]] || ws[1] != xs[1] {
-        return bad(format!("router_sg_logits_f16: 形状不符 x {xs:?} / w {ws:?} / sg {ss:?}"));
+        return bad(format!(
+            "router_sg_logits_f16: 形状不符 x {xs:?} / w {ws:?} / sg {ss:?}"
+        ));
     }
     let (t, k) = (xs[0], xs[1]);
     let e = ws[0];
@@ -990,7 +1005,11 @@ pub fn route_strided_off(
     let bad2 = |detail: String| {
         (
             bad(detail),
-            TensorOps::poisoned(Dtype::F32, vec![experts + 1], String::from("route: off 未产出")),
+            TensorOps::poisoned(
+                Dtype::F32,
+                vec![experts + 1],
+                String::from("route: off 未产出"),
+            ),
         )
     };
     if experts == 0 || top_k == 0 || top_k > experts {
@@ -1016,19 +1035,25 @@ pub fn route_strided_off(
     if logits.dtype != Dtype::F32 {
         return bad2(format!("route: logits 必须是 F32，得到 {:?}", logits.dtype));
     }
-    // **offsets 折进 route**（2026-12-10）：核顺手写 `off[E+1]`
-    // （off[e]=起始槽、off[E]=slots），与独立 `offsets` 核逐位同值。
+    // **⚠️ off 返回值是 API 陷阱（2026-12-10 两次实证）**：核内 off 的直方图
+    // **只统计本 CTA 的 token**，而发射几何是 grid=(T,1) ⇒ T>1 时 off 只含
+    // 最后一个 token 的计数（实测直接退化成 "!!!!"）。**不要消费第二个返回值**；
+    // 要 off 就继续用 `offsets(&ids, ...)` 那一发。单 CTA 版（grid=(1,1)）会在
+    // T=5 时把 5 个 top-k 串行（≈40 µs），比两发更贵。
 
     // **单缓冲三段**（2026-12-10）：weights ‖ ids ‖ off 同一节点输出块，
     // off 才是**真输出**（不再用 inout 参数 —— 那样分配器跟踪不到，会被踩）。
     let total = 2 * slots + experts + 1;
     let routed = TensorOps::call(SemanticKernel::MoeRouterF32)
         .arg(logits)
+        // scratch 只在 use_scratch=1 时读；当前生产=0（用 offsets 那发）。
+        .arg(logits)
         .arg_i32(tokens as i32)
         .arg_i32(experts as i32)
         .arg_i32(lstride as i32)
         .arg_i32(top_k as i32)
         .arg_i32(if norm_topk { 1 } else { 0 })
+        .arg_i32(0)
         .aux(&[tokens, experts, top_k])
         .with_shape(Dtype::F32, vec![total]);
     let off = routed.slice_view(2 * slots, vec![experts + 1]);
@@ -1165,6 +1190,93 @@ pub fn offsets(ids: &TensorOps, experts: usize, slots: usize) -> TensorOps {
         .arg_i32(experts as i32)
         .aux(&[experts, slots])
         .with_shape(Dtype::F32, vec![experts + 1])
+}
+
+/// **控制面融合**：router top-k + off + 铺平一发（2026-12-13）。
+/// 返回 `(weights, ids, disp, off)`；off 是节点真输出；scratch = 每次 zeros [E+1]。
+/// 只适合小 n（T·K ≤ 64）；prefill 大 n 走旧两发。
+#[allow(clippy::too_many_arguments)]
+pub fn route_plan_fused(
+    logits: &TensorOps,
+    tokens: usize,
+    experts: usize,
+    lstride: usize,
+    top_k: usize,
+    norm_topk: bool,
+) -> (TensorOps, TensorOps, TensorOps, TensorOps) {
+    let slots = tokens * top_k;
+    let weights = TensorOps::uninit(Dtype::F32, vec![slots]);
+    let ids = TensorOps::uninit(Dtype::F32, vec![slots]);
+    let disp = TensorOps::uninit(Dtype::F32, vec![3 * slots]);
+    let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let scratch = TensorOps::zeros(Dtype::F32, vec![experts + 1]);
+    let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
+    let off = TensorOps::call_dst(&off_blk, SemanticKernel::MoeRoutePlanF32)
+        .arg(logits)
+        .arg(&weights)
+        .arg(&ids)
+        .arg(&disp)
+        .arg(&inv)
+        .arg(&scratch)
+        .arg_i32(tokens as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(lstride as i32)
+        .arg_i32(top_k as i32)
+        .arg_i32(if norm_topk { 1 } else { 0 })
+        .aux(&[tokens, experts, lstride, top_k])
+        .with_shape(Dtype::F32, vec![experts + 1]);
+    (weights, ids, disp, off)
+}
+
+/// **rank 版 off+perm**（2026-12-13）：全并行（每线程扫 n 次），避开单 CTA 串行
+/// 前缀/perm。返回 `(disp, off)`；off 是节点真输出。n ≤ 64 档。
+pub fn rank_plan(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    experts: usize,
+    slots: usize,
+    k: usize,
+) -> (TensorOps, TensorOps) {
+    let disp = TensorOps::uninit(Dtype::F32, vec![3 * slots]);
+    let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
+    let off = TensorOps::call_dst(&off_blk, SemanticKernel::MoeRankPlanF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(&disp)
+        .arg(&inv)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(k as i32)
+        .aux(&[slots, experts, k])
+        .with_shape(Dtype::F32, vec![experts + 1]);
+    (disp, off)
+}
+
+/// **单 CTA 融合**：直方图+前缀（off）+铺平（disp/inv）一发（2026-12-13）。
+/// 返回 `(disp [3·slots], off [E+1])`；off 是节点真输出（O 槽末位），
+/// 供专家 GEMM/combine 与 paged plan 消费。与 `offsets`+`dispatch` 两发**逐字节相同**。
+pub fn dispatch_off(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    experts: usize,
+    slots: usize,
+    k: usize,
+) -> (TensorOps, TensorOps) {
+    let out = TensorOps::uninit(Dtype::F32, vec![3 * slots]);
+    let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
+    let off = TensorOps::call_dst(&off_blk, SemanticKernel::MoeDispatchOffF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(&out)
+        .arg(&inv)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(k as i32)
+        .aux(&[slots, experts, k])
+        .with_shape(Dtype::F32, vec![experts + 1]);
+    (out, off)
 }
 
 /// expert 主序铺平：`ids/weights [slots] + off [E+1] → disp [3·slots]`。
@@ -1569,14 +1681,15 @@ mod tests {
         let router_v: Vec<f32> = (0..e * h)
             .map(|n| ((n as f32 * 0.019).cos() * 0.21) - 0.04)
             .collect();
-        let sg_v: Vec<f32> = (0..h).map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02).collect();
+        let sg_v: Vec<f32> = (0..h)
+            .map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02)
+            .collect();
         let mut gpu = gpu_client().await;
         for t in [1usize, 5, 8] {
             let xb: Vec<u8> = (0..t)
                 .flat_map(|k| {
-                    xv.iter().map(move |v| {
-                        half::f16::from_f32(*v + 0.001 * k as f32).to_le_bytes()
-                    })
+                    xv.iter()
+                        .map(move |v| half::f16::from_f32(*v + 0.001 * k as f32).to_le_bytes())
                 })
                 .flatten()
                 .collect();
@@ -1778,7 +1891,6 @@ mod tests {
         );
     }
 
-
     /// 融合收尾 `add_shared` 与旧四节点链**逐位一致**（t>16 路径）
     #[owl_test(gpu)]
     async fn add_shared_gated_matches_chain() {
@@ -1866,7 +1978,9 @@ mod bench_router_sg {
         let router_v: Vec<f32> = (0..e * h)
             .map(|n| ((n as f32 * 0.019).cos() * 0.21) - 0.04)
             .collect();
-        let sg_v: Vec<f32> = (0..h).map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02).collect();
+        let sg_v: Vec<f32> = (0..h)
+            .map(|n| ((n as f32 * 0.011).sin() * 0.3) + 0.02)
+            .collect();
         let mut gpu = gpu_client().await;
         for t in [1usize, 5] {
             let xb: Vec<u8> = vec![0u8; t * h * 2];
@@ -1880,24 +1994,41 @@ mod bench_router_sg {
             for _ in 0..40 {
                 let r = router_logits(&x32, &router);
                 let sg = x32.matmul_nt(&sg_w);
-                r_sum = Some(match r_sum { Some(a) => a.add(&r), None => r });
-                s_sum = Some(match s_sum { Some(a) => a.add(&sg), None => sg });
+                r_sum = Some(match r_sum {
+                    Some(a) => a.add(&r),
+                    None => r,
+                });
+                s_sum = Some(match s_sum {
+                    Some(a) => a.add(&sg),
+                    None => sg,
+                });
             }
             // B：40 层合流
             let mut f_sum: Option<TensorOps> = None;
             for _ in 0..40 {
                 let f = router_sg_logits(&x32, &router, &sg_w);
-                f_sum = Some(match f_sum { Some(a) => a.add(&f), None => f });
+                f_sum = Some(match f_sum {
+                    Some(a) => a.add(&f),
+                    None => f,
+                });
             }
             let (r_sum, s_sum, f_sum) = (r_sum.unwrap(), s_sum.unwrap(), f_sum.unwrap());
             // 预热
-            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu).await.expect("eval");
+            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
             let t0 = std::time::Instant::now();
-            let _ = crate::interpreters::eval_ops(r_sum.step(), &mut gpu).await.expect("eval");
-            let _ = crate::interpreters::eval_ops(s_sum.step(), &mut gpu).await.expect("eval");
+            let _ = crate::interpreters::eval_ops(r_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
+            let _ = crate::interpreters::eval_ops(s_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
             let d_two = t0.elapsed();
             let t0 = std::time::Instant::now();
-            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu).await.expect("eval");
+            let _ = crate::interpreters::eval_ops(f_sum.step(), &mut gpu)
+                .await
+                .expect("eval");
             let d_fused = t0.elapsed();
             eprintln!(
                 "[bench-router-sg] t={t} 40 层 两发={:.3} ms / 合流={:.3} ms ⇒ {:+.1}%",

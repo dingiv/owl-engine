@@ -197,6 +197,8 @@ pub(crate) struct SpecRuntime {
     pub lookup_nmax: usize,
     pub lookup_nstrong: usize,
     pub lookup_agree: usize,
+    /// **强后缀接管草稿头**（二选一档）：命中时跳过 DFlash2 收割面。
+    pub lookup_skip_propose: bool,
     /// DFlash2 选择器 walk 策略（AL 消融量具；缺省 conditional）
     pub dflash_walk: owl_shared::config::DflashWalk,
     /// **草稿 q 的 logit 缩放**（引擎常数 `DRAFT_Q_ALPHA`;1.0 = 原律）。
@@ -250,6 +252,8 @@ pub(crate) struct SpecRuntime {
     /// 引擎以为投机比实际便宜 ⇒ 该降级时迟迟不降（创作档 65% 的轮白亏）。
     /// 引擎级保鲜（跨 turn 不清零），轮尾写、下一轮决策点读（差一轮,无妨）。
     pub(crate) last_round_ms: f32,
+    /// **上一轮 propose 未被收割**（suffix 接管草稿时置位）。
+    pub propose_unharvested: bool,
     /// **走格消融臂自检失败的一次性告警位**（`dflash_walk != conditional`）：
     /// host 条件走格与设备 `sel` 对不上 ⇒ 该臂 AL 不可归因，只嚷一次。
     pub walk_warned: bool,
@@ -299,6 +303,17 @@ impl SpecRuntime {
 
     pub(crate) fn tap_count(&self) -> usize {
         self.dflash_tap_count
+    }
+
+    /// **上一轮 propose 图未被收割**（suffix 接管档）：下一轮
+    /// `stage_propose_taps` 覆写输入槽之前必须先等它跑完（跨 face 无隐式顺序）。
+    pub(crate) fn mark_propose_unharvested(&mut self) {
+        self.propose_unharvested = true;
+    }
+
+    /// 取走并清零「未收割」标记（一次性；stage 处消费）。
+    pub(crate) fn take_propose_unharvested(&mut self) -> bool {
+        std::mem::take(&mut self.propose_unharvested)
     }
 
     pub(crate) fn mode(&self) -> SpecMode {
@@ -548,6 +563,8 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) lookup_nmax: usize,
     pub(crate) lookup_nstrong: usize,
     pub(crate) lookup_agree: usize,
+    /// 强后缀命中时跳过 DFlash2 收割面（二选一档；需 lookup）
+    pub(crate) lookup_skip_propose: bool,
     /// **DFlash2 选择器 walk 策略**（`[probes] dflash_walk`;AL 消融量具）。
     /// `Conditional` = 设备核原律（零回归）；其余 = 收割面 host 走格
     /// （读 select 图的 `mcand` 槽）。只服务 DFlash2。
@@ -751,10 +768,17 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             inp.adaptive_min_tpr
         );
     }
+    if inp.lookup_skip_propose && !inp.lookup {
+        return Err(ModelError::Msg(
+            "[spec] lookup_skip_propose = true 需要 lookup = true（后缀是草稿源）".into(),
+        ));
+    }
     if inp.lookup {
-        if mode != SpecMode::DFlash2 {
+        // 2026-12-13：**MTP 档也吃 lookup**（抄 Strata `suffix_draft`，见
+        // `exec/spec/verify.rs::acquire_drafts` 的 MTP 分支）；仍要求有投机深度。
+        if !matches!(mode, SpecMode::DFlash2 | SpecMode::Mtp) {
             return Err(ModelError::Msg(format!(
-                "[spec] lookup 只服务 DFlash2，但当前模式 = {:?}（depth={}, draft={:?}）",
+                "[spec] lookup 只服务 DFlash2/MTP，但当前模式 = {:?}（depth={}, draft={:?}）",
                 mode, depth, inp.family
             )));
         }
@@ -785,11 +809,16 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         }
         owl_shared::log_info!(
             "boot",
-            "DFlash2 lookup: nmin={} nmax={} nstrong={} agree={}（host 后缀查找 + 草稿头融合）",
+            "DFlash2 lookup: nmin={} nmax={} nstrong={} agree={}{}（host 后缀查找 + 草稿头融合）",
             inp.lookup_nmin,
             inp.lookup_nmax,
             inp.lookup_nstrong,
-            inp.lookup_agree
+            inp.lookup_agree,
+            if inp.lookup_skip_propose {
+                " +skip_propose（强匹配直接接管草稿头，不读 sel）"
+            } else {
+                ""
+            }
         );
     }
     // **q 校准旋钮只服务 DFlash2**（2026-11-03）：只影响接受率，不影响分布正确性。
@@ -1142,11 +1171,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                         path.display()
                     )));
                 }
-                if facts
-                    .target_layer_ids
-                    .windows(2)
-                    .any(|w| w[0] >= w[1])
-                {
+                if facts.target_layer_ids.windows(2).any(|w| w[0] >= w[1]) {
                     return Err(ModelError::Msg(format!(
                         "DFlash2 草稿 target_layer_ids {:?} 必须严格升序",
                         facts.target_layer_ids
@@ -1192,6 +1217,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 debug_tap: false,
                 staging_mb: inp.load.staging_mb,
                 dump: false,
+                mtp: false,
             };
             owl_models::interpreters::eval_load(&dr, face, &dr.tables(), &ctx).await?;
             Some(Arc::new(dr))
@@ -1330,12 +1356,14 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         lookup_nmax: inp.lookup_nmax,
         lookup_nstrong: inp.lookup_nstrong,
         lookup_agree: inp.lookup_agree,
+        lookup_skip_propose: inp.lookup_skip_propose,
         dflash_walk: inp.dflash_walk,
         q_alpha: inp.q_alpha,
         q_floor: inp.q_floor,
         q_host: inp.q_host,
         q_dump: inp.q_dump,
         stats: SpecStats::default(),
+        propose_unharvested: false,
         batch_verify_disabled: false,
         batch_gate_tick: 0,
         force_eager_fold: false,

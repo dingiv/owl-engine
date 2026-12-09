@@ -625,6 +625,18 @@ impl<D: DeviceClient> GraphPlan<D> {
         Ok(())
     }
 
+    /// 诊断:本 plan 声明的输入槽清单(名, 元素数)。
+    ///
+    /// 用途 = `[probes] draft_trace` 的「输入账对拍」:对同一步把**每个**槽的字节
+    /// 哈希打出来,两臂 diff 即可看出「同一 (pos,m) 却算出不同结果」是**哪个槽**
+    /// 的值不同 —— 也就是 `step()` 契约「未提到的槽保持上步内容」被谁踩了。
+    pub fn input_slot_names(&self) -> Vec<(String, usize)> {
+        self.inputs
+            .iter()
+            .map(|s| (s.name.clone(), s.len))
+            .collect()
+    }
+
     /// 刀D 取证:输入槽原始字节回读(ts_buf 时间线;同步后调用)
     pub async fn read_input_slot_bytes(&mut self, name: &str) -> Result<Vec<u8>> {
         let slot = self
@@ -929,7 +941,13 @@ impl<D: DeviceClient> GraphPlan<D> {
         let outs = ctx.take_outputs();
         for (name, _) in &outs {
             if !self.out_specs.contains_key(name) {
-                return Err(ModelError::Msg(format!("step: 未声明输出槽 {name}")));
+                let mut keys: Vec<&String> = self.out_specs.keys().collect();
+                keys.sort();
+                return Err(ModelError::Msg(format!(
+                    "step: 未声明输出槽 {name}（已声明 {} 个: {:?}）",
+                    keys.len(),
+                    keys.iter().take(8).collect::<Vec<_>>()
+                )));
             }
         }
         Ok(outs)

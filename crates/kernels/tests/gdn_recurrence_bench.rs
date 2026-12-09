@@ -438,6 +438,7 @@ fn bench_one(
         nv,
         KD,
         1,
+        t,
     );
     let grid = prod.shape.grid;
     let block = prod.shape.block;

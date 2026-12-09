@@ -277,7 +277,11 @@ async fn load_shard(
         .vocab_split(spec.tp_vocab_split)
         .ple_table(spec.ple_table)
         .head_plan(crate::head_plan_of(spec.head_quant))
-        .dense_plan(crate::dense_plan_of(spec.dense_quant));
+        .dense_plan(crate::dense_plan_of(spec.dense_quant))
+        .mtp(matches!(
+            spec.engine.knobs.draft.family,
+            owl_shared::config::SpecDraft::Mtp
+        ));
     // **Qwen4 GGUF**（2026-12-13）：同一个 `format = gguf` 家族里按**文件架构**分家 ——
     // `qwen4exp` 走独立模型（HC/GDN-qkv-gate/QSA/PLE 全不同），其余走通用 GGUF 源。
     // 探针只读首片 KV（~ms）；不匹配则原路继续。

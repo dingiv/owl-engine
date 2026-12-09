@@ -485,11 +485,7 @@ impl VisionTables {
     ///
     /// `inputs()` = 本函数 + 7 个 `from_host`（同源两条路：图捕获档要求
     /// 图内**零 Htod**，叶由引擎预上传 + htod_batch 原位填）。
-    pub fn leaf_bytes(
-        &self,
-        px: &[f32],
-        dtype: Dtype,
-    ) -> Result<VisionLeafBytes, ModelError> {
+    pub fn leaf_bytes(&self, px: &[f32], dtype: Dtype) -> Result<VisionLeafBytes, ModelError> {
         let flat = self.cfg.patch_flat();
         if px.len() != self.rows * flat {
             return Err(ModelError::Msg(format!(
@@ -1344,6 +1340,7 @@ mod tests {
             let plan = TpPlan::new(rank, 2).unwrap();
             let tower = VisionTower::new_tp(cfg, plan).unwrap();
             let ctx = LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 2,
                 slice_id: rank,
@@ -1663,6 +1660,7 @@ mod tests {
         let tower = VisionTower::new(cfg);
         let mut gpu = crate::testkit::gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -1769,6 +1767,7 @@ mod tests {
         let tower = VisionTower::new(cfg);
         let mut gpu = crate::testkit::gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -1916,6 +1915,7 @@ mod tests {
         let mut gpu = crate::testkit::gpu_client().await;
         let tower = VisionTower::new(cfg);
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -2015,6 +2015,7 @@ mod tests {
         let mut cpu = owl_cpu::CpuFace::new();
         let tower = VisionTower::new(cfg);
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F32,
             shard: 1,
             slice_id: 0,
@@ -2635,11 +2636,7 @@ mod tests {
         // **逐发成本 A/B**（同形状、同流；各自 N 发后 sync 一次）
         {
             let (t, k, n) = (3520usize, 1152usize, 3456usize);
-            let x = TensorOps::from_host(
-                Dtype::F16,
-                vec![t, k],
-                &f16b(&vec![0.01; t * k]),
-            );
+            let x = TensorOps::from_host(Dtype::F16, vec![t, k], &f16b(&vec![0.01; t * k]));
             let w = TensorOps::from_host(Dtype::F16, vec![n, k], &f16b(&vec![0.001; n * k]));
             let b = TensorOps::from_host(Dtype::F16, vec![n], &f16b(&vec![0.1; n]));
             let fused = x.matmul_nt_bias(&w, &b);
@@ -2663,10 +2660,15 @@ mod tests {
                 );
             }
         }
-        let cases: [(usize, usize, usize); 3] = [(24, 1152, 3456), (64, 1152, 1152), (352, 4608, 2048)];
+        let cases: [(usize, usize, usize); 3] =
+            [(24, 1152, 3456), (64, 1152, 1152), (352, 4608, 2048)];
         for (t, k, n) in cases {
-            let x: Vec<f32> = (0..t * k).map(|i| ((i as f32) * 0.013).sin() * 0.4).collect();
-            let w: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.007).cos() * 0.05).collect();
+            let x: Vec<f32> = (0..t * k)
+                .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+                .collect();
+            let w: Vec<f32> = (0..n * k)
+                .map(|i| ((i as f32) * 0.007).cos() * 0.05)
+                .collect();
             let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin() * 0.2).collect();
             let xt = TensorOps::from_host(Dtype::F16, vec![t, k], &f16b(&x));
             let wt = TensorOps::from_host(Dtype::F16, vec![n, k], &f16b(&w));
@@ -2676,12 +2678,9 @@ mod tests {
             let a = crate::testkit::harvest_f16(&mut gpu, &fused).await;
             let c = crate::testkit::harvest_f16(&mut gpu, &split).await;
             assert_eq!(a.len(), c.len());
-            let (max_d, max_ref) = a
-                .iter()
-                .zip(&c)
-                .fold((0f32, 0f32), |(m, r), (x, y)| {
-                    ((*x - *y).abs().max(m), y.abs().max(r))
-                });
+            let (max_d, max_ref) = a.iter().zip(&c).fold((0f32, 0f32), |(m, r), (x, y)| {
+                ((*x - *y).abs().max(m), y.abs().max(r))
+            });
             eprintln!(
                 "[vis-gemm-bias] t={t} k={k} n={n} max|Δ|={max_d:.3e} max|ref|={max_ref:.3e}"
             );
@@ -2716,38 +2715,83 @@ mod tests {
         // ① GELU epilogue：erf 版（与 cuBLASLt 同式）vs 两步
         {
             let (t, k, n) = (352usize, 1152usize, 4304usize);
-            let x = TensorOps::from_host(Dtype::F16, vec![t, k], &f16b(
-                &(0..t * k).map(|i| ((i as f32) * 0.011).sin() * 0.8).collect::<Vec<_>>(),
-            ));
-            let w = TensorOps::from_host(Dtype::F16, vec![n, k], &f16b(
-                &(0..n * k).map(|i| ((i as f32) * 0.003).cos() * 0.03).collect::<Vec<_>>(),
-            ));
-            let b = TensorOps::from_host(Dtype::F16, vec![n], &f16b(
-                &(0..n).map(|i| ((i as f32) * 0.07).sin() * 0.2).collect::<Vec<_>>(),
-            ));
+            let x = TensorOps::from_host(
+                Dtype::F16,
+                vec![t, k],
+                &f16b(
+                    &(0..t * k)
+                        .map(|i| ((i as f32) * 0.011).sin() * 0.8)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            let w = TensorOps::from_host(
+                Dtype::F16,
+                vec![n, k],
+                &f16b(
+                    &(0..n * k)
+                        .map(|i| ((i as f32) * 0.003).cos() * 0.03)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            let b = TensorOps::from_host(
+                Dtype::F16,
+                vec![n],
+                &f16b(
+                    &(0..n)
+                        .map(|i| ((i as f32) * 0.07).sin() * 0.2)
+                        .collect::<Vec<_>>(),
+                ),
+            );
             let fused = x.matmul_nt_bias_gelu(&w, &b);
             let split = x.matmul_nt(&w).bias_add(&b).gelu_erf();
             let a = crate::testkit::harvest_f16(&mut gpu, &fused).await;
             let c = crate::testkit::harvest_f16(&mut gpu, &split).await;
             let (d, r) = maxdiff(&a, &c);
             eprintln!("[vis-fuse] gelu_epilogue max|Δ|={d:.3e} ref={r:.3e}");
-            assert!(d <= 2e-2 * r.max(1.0), "gelu epilogue 超容差: {d:.3e}/{r:.3e}");
+            assert!(
+                d <= 2e-2 * r.max(1.0),
+                "gelu epilogue 超容差: {d:.3e}/{r:.3e}"
+            );
         }
         // ② add+LN 融合：两个输出分别对拍
         {
             let (t, n) = (352usize, 1152usize);
-            let x = TensorOps::from_host(Dtype::F16, vec![t, n], &f16b(
-                &(0..t * n).map(|i| ((i as f32) * 0.009).sin() * 0.6).collect::<Vec<_>>(),
-            ));
-            let a = TensorOps::from_host(Dtype::F16, vec![t, n], &f16b(
-                &(0..t * n).map(|i| ((i as f32) * 0.013).cos() * 0.4).collect::<Vec<_>>(),
-            ));
-            let w = TensorOps::from_host(Dtype::F16, vec![n], &f16b(
-                &(0..n).map(|i| 0.9 + ((i as f32) * 0.05).sin() * 0.1).collect::<Vec<_>>(),
-            ));
-            let b = TensorOps::from_host(Dtype::F16, vec![n], &f16b(
-                &(0..n).map(|i| ((i as f32) * 0.03).sin() * 0.05).collect::<Vec<_>>(),
-            ));
+            let x = TensorOps::from_host(
+                Dtype::F16,
+                vec![t, n],
+                &f16b(
+                    &(0..t * n)
+                        .map(|i| ((i as f32) * 0.009).sin() * 0.6)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            let a = TensorOps::from_host(
+                Dtype::F16,
+                vec![t, n],
+                &f16b(
+                    &(0..t * n)
+                        .map(|i| ((i as f32) * 0.013).cos() * 0.4)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            let w = TensorOps::from_host(
+                Dtype::F16,
+                vec![n],
+                &f16b(
+                    &(0..n)
+                        .map(|i| 0.9 + ((i as f32) * 0.05).sin() * 0.1)
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            let b = TensorOps::from_host(
+                Dtype::F16,
+                vec![n],
+                &f16b(
+                    &(0..n)
+                        .map(|i| ((i as f32) * 0.03).sin() * 0.05)
+                        .collect::<Vec<_>>(),
+                ),
+            );
             let (ln, sum) = add_layernorm_fused(&x, &a, &w, &b, 1e-6, t, n);
             let s2 = x.add(&a);
             let ln2 = s2.layernorm(&w, &b, 1e-6);
@@ -2757,13 +2801,23 @@ mod tests {
                 .await
                 .expect("eval multi");
             let (got_ln, got_sum) = (blocks[0].clone(), blocks[1].clone());
-            let got_ln = crate::testkit::harvest_f16(&mut gpu, &TensorOps::of_block(got_ln.id, Dtype::F16, vec![t, n])).await;
-            let got_sum = crate::testkit::harvest_f16(&mut gpu, &TensorOps::of_block(got_sum.id, Dtype::F16, vec![t, n])).await;
+            let got_ln = crate::testkit::harvest_f16(
+                &mut gpu,
+                &TensorOps::of_block(got_ln.id, Dtype::F16, vec![t, n]),
+            )
+            .await;
+            let got_sum = crate::testkit::harvest_f16(
+                &mut gpu,
+                &TensorOps::of_block(got_sum.id, Dtype::F16, vec![t, n]),
+            )
+            .await;
             let want_ln = crate::testkit::harvest_f16(&mut gpu, &ln2).await;
             let want_sum = crate::testkit::harvest_f16(&mut gpu, &s2).await;
             let (d1, r1) = maxdiff(&got_sum, &want_sum);
             let (d2, r2) = maxdiff(&got_ln, &want_ln);
-            eprintln!("[vis-fuse] add_ln sum max|Δ|={d1:.3e} ln max|Δ|={d2:.3e} ref={r1:.3e}/{r2:.3e}");
+            eprintln!(
+                "[vis-fuse] add_ln sum max|Δ|={d1:.3e} ln max|Δ|={d2:.3e} ref={r1:.3e}/{r2:.3e}"
+            );
             assert!(d1 <= 2e-2 * r1.max(1.0), "add+LN 的 sum 超容差: {d1:.3e}");
             assert!(d2 <= 2e-2 * r2.max(1.0), "add+LN 的 ln 超容差: {d2:.3e}");
         }

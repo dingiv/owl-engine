@@ -10410,7 +10410,7 @@ pub async fn gpu_mtp_kv_parity() {
     running
         .device
         .dev
-        .prefill_extend(&mut running.memory.bank, sid, &hid_multi, n, &ids, base)
+        .prefill_extend(&mut running.memory.bank, sid, &hid_multi, hidden, n, &ids, base)
         .await
         .expect("multi-row prefill_extend");
     free_ids(&mut running, &arena_m).await;
@@ -10433,7 +10433,7 @@ pub async fn gpu_mtp_kv_parity() {
         running
             .device
             .dev
-            .prefill_extend(&mut running.memory.bank, sid, &z, 1, &row_ids, base + i)
+            .prefill_extend(&mut running.memory.bank, sid, &z, hidden, 1, &row_ids, base + i)
             .await
             .expect("sentinel t=1");
         let dz = propose_one(&mut running, sid, ids[i + 1], &z, i).await;
@@ -10448,7 +10448,7 @@ pub async fn gpu_mtp_kv_parity() {
         running
             .device
             .dev
-            .prefill_extend(&mut running.memory.bank, sid, &h, 1, &row_ids, base + i)
+            .prefill_extend(&mut running.memory.bank, sid, &h, hidden, 1, &row_ids, base + i)
             .await
             .expect("restore t=1");
         let dr = propose_one(&mut running, sid, ids[i + 1], &h, i).await;

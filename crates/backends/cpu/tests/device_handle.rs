@@ -524,6 +524,9 @@ impl DeviceClient for StubFace {
                 self.graph_destroy(graph).await?;
                 Ok(Outcome::Done)
             }
+            // 流切换/合口：测试替身无流概念（CUDA 档才有多流路由）⇒ 空操作
+            C::Route { .. } => Ok(Outcome::Done),
+            C::Join => Ok(Outcome::Done),
         }
     }
     fn queue(

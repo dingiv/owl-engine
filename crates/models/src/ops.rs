@@ -25,6 +25,9 @@ pub enum SemanticKernel {
     // ---- gdn.*(aux 序 = driver 族函数文档)----
     /// g = -exp(A_log)·softplus(a + dt_bias) 门控
     GdnGatingG,
+    /// g 臂 + beta = sigmoid(b) 合发（2026-12-13；F16；逐位同两发）
+    GdnGates,
+    GdnGatesPacked,
     /// 末维 L2 归一
     GdnL2Norm,
     /// conv 状态滑更新
@@ -43,8 +46,12 @@ pub enum SemanticKernel {
     GdnConvReplay3,
     /// q/k conv + silu + L2 单发(一 warp 一 token×k-head)
     GdnConvL2,
+    /// **q|k|v 三段 conv 单发**（F8a）：x 走基址+stride，9 发变 1 发
+    GdnConv3,
     /// varlen GQA 递推批核(aux = [nv, kd, vd])
     GdnRecurrence,
+    /// **4 层一组提交**（fold；2026-12-13；aux = [vd, nv, batch, kd]）
+    GdnRecurrence4,
     /// 门控归一化 + T 批量(aux = [rows, value_dim, group_size])
     GdnNormAct,
     /// foreign 家族臂:chunked 六核编排(FLA fork-bf16;slot 寻址状态池。
@@ -89,6 +96,8 @@ pub enum SemanticKernel {
     SiluAndMulMerged,
     /// partial rope
     Rope,
+    /// q/k 双路 rope（2026-12-13；一次发射写两路）
+    RopeDual,
     /// 激活 per-token int8 量化(W4A8 喂料手;S1c:行 absmax → scale → 饱和
     /// round-nearest-even;`mul` = 权重侧全局因子只进 scales 出口)
     /// —— 两个 op_id 各一档(输出恒 U8,`dt` 载不了输入档;与 cast 对同律)
@@ -216,6 +225,16 @@ pub enum SemanticKernel {
     MoeOffsetsF32,
     /// MoE dispatch:expert 主序铺平(单输出 `[3n]`:token | weight | pos)
     MoeDispatchF32,
+    /// 单 CTA 融合：off + 铺平（out/inv）一发
+    MoeDispatchOffF32,
+    /// 控制面融合：router top-k + off + 铺平
+    MoeRoutePlanF32,
+    /// rank 版 off+perm（全并行）
+    MoeRankPlanF32,
+    /// 家族 · W4A16 gate⊕up 两矩阵单发（2026-12-13）
+    W4a16MmGu2,
+    /// 家族 · gu2 收尾（定序求和 + silu(g)·u）
+    W4a16MmGu2Finish,
     /// MoE combine:按 slot 固定序收回(无 atomic)
     MoeCombineF32,
     /// MoE combine f16 生产臂(expert 输出 f16,累加 f32)
@@ -583,6 +602,8 @@ impl SemanticKernel {
     pub fn op_id(self) -> OpId {
         OpId(match self {
             SemanticKernel::GdnGatingG => "gdn.gating_g",
+            SemanticKernel::GdnGates => "gdn.gates",
+            SemanticKernel::GdnGatesPacked => "gdn.gates_packed",
             SemanticKernel::GdnL2Norm => "gdn.l2norm",
             SemanticKernel::GdnConvUpd => "gdn.conv_upd",
             SemanticKernel::GdnConvUpdDual => "gdn.conv_upd_dual",
@@ -592,7 +613,9 @@ impl SemanticKernel {
             SemanticKernel::GdnConvFwd => "gdn.conv_fwd",
             SemanticKernel::GdnConvReplay3 => "gdn.conv_replay3",
             SemanticKernel::GdnConvL2 => "gdn.conv_l2",
+            SemanticKernel::GdnConv3 => "gdn.conv3",
             SemanticKernel::GdnRecurrence => "gdn.recurrence_varlen_gqa",
+            SemanticKernel::GdnRecurrence4 => "gdn.recurrence4",
             SemanticKernel::GdnNormAct => "gdn.norm_act",
             SemanticKernel::GdnChunkedDelta => "gdn.chunked_delta",
             SemanticKernel::GdnScalarDelta => "gdn.scalar_delta",
@@ -610,6 +633,7 @@ impl SemanticKernel {
             SemanticKernel::Concat => "ops.concat",
             SemanticKernel::ConcatCols => "ops.concat_cols",
             SemanticKernel::Rope => "ops.rope",
+            SemanticKernel::RopeDual => "ops.rope_dual",
             SemanticKernel::QuantInt8RowF16 => "elems.quant_int8_row_f16",
             SemanticKernel::QuantInt8RowBf16 => "elems.quant_int8_row_bf16",
             SemanticKernel::Embed => "ops.embed",
@@ -643,9 +667,7 @@ impl SemanticKernel {
             SemanticKernel::MoeExpertGemmF8wF16 => "elems.moe_expert_gemm_f8w_f16",
             SemanticKernel::MoeExpertGemvF8wF16 => "elems.moe_expert_gemv_f8w_f16",
             SemanticKernel::MoeExpertGemmW4a16F16 => "elems.moe_expert_gemm_w4a16_f16",
-            SemanticKernel::MoeExpertGemmW4a16V2F16 => {
-                "elems.moe_expert_gemm_w4a16_v2_f16"
-            }
+            SemanticKernel::MoeExpertGemmW4a16V2F16 => "elems.moe_expert_gemm_w4a16_v2_f16",
             SemanticKernel::MoeExpertGateUpSiluW4a16V2GsrcF16 => {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_gsrc_f16"
             }
@@ -655,9 +677,7 @@ impl SemanticKernel {
             }
             SemanticKernel::DenseGemvW4a16G32F16 => "elems.dense_gemv_w4a16_g32_f16",
             SemanticKernel::DenseGemvW4a16G32GF16 => "elems.dense_gemv_w4a16_g32_g_f16",
-            SemanticKernel::DenseGemvW4a16G32GSiluF16 => {
-                "elems.dense_gemv_w4a16_g32_g_silu_f16"
-            }
+            SemanticKernel::DenseGemvW4a16G32GSiluF16 => "elems.dense_gemv_w4a16_g32_g_silu_f16",
             SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
 
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
@@ -671,15 +691,11 @@ impl SemanticKernel {
                 "elems.moe_expert_gate_up_silu_w4a16_v2_f16"
             }
             SemanticKernel::MoeExpertGemvW4a16F16 => "elems.moe_expert_gemv_w4a16_f16",
-            SemanticKernel::MoeExpertGemvW4a16GsrcF16 => {
-                "elems.moe_expert_gemv_w4a16_gsrc_f16"
-            }
+            SemanticKernel::MoeExpertGemvW4a16GsrcF16 => "elems.moe_expert_gemv_w4a16_gsrc_f16",
             SemanticKernel::MoeExpertGemvW4a16F16Scale => {
                 "elems.moe_expert_gemv_w4a16_f16scale_f16"
             }
-            SemanticKernel::HcDownGemvW4a16F16Scale => {
-                "elems.hc_down_gemv_w4a16_f16scale_f16"
-            }
+            SemanticKernel::HcDownGemvW4a16F16Scale => "elems.hc_down_gemv_w4a16_f16scale_f16",
             SemanticKernel::MoeExpertGemmW4a16MapF16 => "moe.w4a16_map",
             SemanticKernel::MoeWaveSplit => "moe.wave_split",
             SemanticKernel::RouterMatmulNtF32 => "elems.router_matmul_nt_f32",
@@ -689,6 +705,11 @@ impl SemanticKernel {
             SemanticKernel::MoeFrontF32 => "elems.moe_front_f32",
             SemanticKernel::MoeOffsetsF32 => "elems.moe_offsets_f32",
             SemanticKernel::MoeDispatchF32 => "elems.moe_dispatch_f32",
+            SemanticKernel::MoeDispatchOffF32 => "elems.moe_dispatch_off_f32",
+            SemanticKernel::MoeRoutePlanF32 => "elems.moe_route_plan_f32",
+            SemanticKernel::MoeRankPlanF32 => "elems.moe_rank_plan_f32",
+            SemanticKernel::W4a16MmGu2 => "elems.w4a16_mm_gu2_f16",
+            SemanticKernel::W4a16MmGu2Finish => "elems.w4a16_mm_gu2_finish_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
             SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",

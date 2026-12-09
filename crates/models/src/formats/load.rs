@@ -123,6 +123,7 @@ impl LoadOpts {
             debug_tap: self.debug_tap,
             staging_mb: self.staging_mb,
             dump: self.dump,
+            mtp: false,
         }
     }
 }
@@ -1565,9 +1566,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             ],
             rows,
         );
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
         let msg = launch(
             q_op,
             vec![
@@ -1579,9 +1578,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             ],
             n,
         );
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
         // 源块在本臂内复用完毕;栅栏后立即归还(否则 1.2GB/rank 常驻挤 KV 池)
         face.sync().await?;
         face.free(&[raw.id])
@@ -2855,6 +2852,7 @@ mod generic_entry_tests {
             // 装载层持有的那一份,不能拿手建的副本对账
             let layer = One(Weight::new_transposed("fc", 2, 3));
             let ctx = LoaderCtx {
+                mtp: false,
                 dtype: dt,
                 ..LoaderCtx::default()
             };

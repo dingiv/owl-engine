@@ -166,6 +166,7 @@ fn scalar_matches_varlen_big_t() {
                 NV,
                 KD,
                 1,
+                t,
             );
             let grid = pick.shape.grid;
             let block = pick.shape.block;

@@ -475,6 +475,20 @@ impl Qwen4Convention {
     }
 }
 
+impl Qwen4Convention {
+    /// **MTP 层内键**（`mtp.layers.0.{sub}{local}{suffix}`）—— 与 `layer_key`
+    /// 同一套 `layer_parts` 规则，只换 base（检查点前缀是字面 `mtp.`）。
+    pub(crate) fn mtp_layer_key(local: &str) -> String {
+        let (sub, suffix) = Self::layer_parts(local);
+        format!("mtp.layers.0.{sub}{local}{suffix}")
+    }
+
+    /// **MTP 模块级键**（front/head：`mtp.{local}.weight`）。
+    pub(crate) fn mtp_module_key(local: &str) -> String {
+        format!("mtp.{local}.weight")
+    }
+}
+
 impl KeyConvention for Qwen4Convention {
     fn embed_key(&self, local: &str) -> String {
         format!("{}.embed_tokens.{local}", self.base)

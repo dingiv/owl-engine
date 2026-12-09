@@ -729,7 +729,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
             }
             if let Some(run) = ple_run.as_ref() {
-                for (name, t, dt) in [("emb", &run.emb, Dtype::F16), ("state", &run.state, Dtype::F32)] {
+                for (name, t, dt) in [
+                    ("emb", &run.emb, Dtype::F16),
+                    ("state", &run.state, Dtype::F32),
+                ] {
                     if let Some(b) = nanprobe::block_of(t, dt) {
                         parts.push((name.to_string(), b, dt));
                     }
@@ -856,8 +859,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         //   `OWL_QWEN4_NANPROBE=taps` → 再把层间 tap 挂进同一次 eval（多核，可能掩病）
         let probe_mode = crate::exec::nanprobe::Mode::get();
         // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后（层号 ≤ 15 才够槽）。
-        let probe_tap_ids: Option<[usize; 6]> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
-            .then_some([1, 101, 2, 102, 3, 103]);
+        let probe_tap_ids: Option<[usize; 6]> =
+            (probe_mode == crate::exec::nanprobe::Mode::Taps).then_some([1, 101, 2, 102, 3, 103]);
         if is_last {
             // E3:末行设备 argmax(4B 回读,免 [T,V] 大 dtoh)。
             // E5-M5:树一 = hidden_full 根([T, hidden] 存活 → prefill
@@ -884,7 +887,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
                 mtp_h_full = Some(hh);
                 (last, None)
-            } else if self.spec_rt.tap_count() > 0 {                let (h, tp) =
+            } else if self.spec_rt.tap_count() > 0 {
+                let (h, tp) =
                     self.boot
                         .model
                         .tapped_hidden(&ci.ids_t, &ctx, &self.spec_rt.dflash_tap_ids);
@@ -1146,7 +1150,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // 末位 P-1 由首轮 propose_first 的 extend 行补)
                 let sid = host.sid;
                 let bank = host.bank_mut()?;
-                self.prefill_extend(bank, sid, &hfb, t - 1, ids, base)
+                self.prefill_extend(bank, sid, &hfb, d_model, t - 1, ids, base)
                     .await?;
             }
             // **Qwen4 MTP 的 prefill extend**（2026-12-13 W20 续）：把本 chunk 的
@@ -1175,13 +1179,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // L4：readback（生产 logits/token **已物化之后**，只多一次 D2H）
             if probe_mode.on() {
                 let seg = t * d.hidden;
-                let segs: Vec<(String, usize, usize)> = crate::exec::nanprobe::tap_names(
-                    probe_tap_ids.as_ref(),
-                )
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| (n, i * seg, seg))
-                .collect();
+                let segs: Vec<(String, usize, usize)> =
+                    crate::exec::nanprobe::tap_names(probe_tap_ids.as_ref())
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, n)| (n, i * seg, seg))
+                        .collect();
                 let esz = d.dtype.size_bytes();
                 let mut buf = vec![0u8; hfb.len.min(segs.len() * seg) * esz];
                 {
@@ -1517,7 +1520,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     let ts = std::time::Instant::now();
                     let sid = host.sid;
                     let bank = host.bank_mut()?;
-                    self.prefill_extend(bank, sid, &b, t - 1, ids, base).await?;
+                    self.prefill_extend(bank, sid, &b, d.hidden, t - 1, ids, base)
+                        .await?;
                     t_ext += ts.elapsed();
                 } else if let Some(mh) = mtp_h_blk.as_ref() {
                     // **Qwen4 MTP 的 prefill extend**（中间块；见末块注）

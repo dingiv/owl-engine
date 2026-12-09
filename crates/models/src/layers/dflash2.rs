@@ -425,7 +425,8 @@ impl DfAttn {
             && matches!(self.kv_dt, Dtype::BF16 | Dtype::F8E4M3)
             && self.hd == 128
             && t <= 16
-            && group == 8 // Qwen4 draft 16H/2KV;27B 32H/8KV 保持单核待门
+            && group == 8
+        // Qwen4 draft 16H/2KV;27B 32H/8KV 保持单核待门
         {
             // 2026-12-10 ncu：grid (t,hkv,nsplit)=40 块 / 84 SM ⇒ waves=0.48；
             // 但实测 nsplit=8 **灾难性变慢**（decode 13 t/s）——前缀页少时有空 split，
@@ -440,20 +441,20 @@ impl DfAttn {
             } else {
                 SemanticKernel::NaiveAttnNcSplit
             })
-                .arg(&q)
-                .arg(&k.reshape(vec![t, self.hkv, self.hd]))
-                .arg(&v.reshape(vec![t, self.hkv, self.hd]))
-                .arg(&kv.k_cache)
-                .arg(&kv.v_cache)
-                .arg(kv_len_t)
-                .arg_i32(self.hq as i32)
-                .arg_i32(self.hkv as i32)
-                .arg_i32(self.hd as i32)
-                .arg_i32(page as i32)
-                .arg_i32(x as i32)
-                .arg_i32(self.ring_cap as i32)
-                .arg_i32(nsplit as i32)
-                .with_shape(Dtype::F32, vec![nsplit, t, self.hq, self.hd + 2]);
+            .arg(&q)
+            .arg(&k.reshape(vec![t, self.hkv, self.hd]))
+            .arg(&v.reshape(vec![t, self.hkv, self.hd]))
+            .arg(&kv.k_cache)
+            .arg(&kv.v_cache)
+            .arg(kv_len_t)
+            .arg_i32(self.hq as i32)
+            .arg_i32(self.hkv as i32)
+            .arg_i32(self.hd as i32)
+            .arg_i32(page as i32)
+            .arg_i32(x as i32)
+            .arg_i32(self.ring_cap as i32)
+            .arg_i32(nsplit as i32)
+            .with_shape(Dtype::F32, vec![nsplit, t, self.hq, self.hd + 2]);
             let y = TensorOps::call(SemanticKernel::NaiveAttnNcMerge)
                 .arg(&partial)
                 .arg_i32(nsplit as i32)
@@ -935,13 +936,7 @@ impl DFlash2Draft {
         dt: Dtype,
         kv_dt: Dtype,
     ) -> Self {
-        Self::from_spec_fc(
-            spec,
-            plan,
-            dt,
-            kv_dt,
-            matches!(plan, QuantPlan::W4A16),
-        )
+        Self::from_spec_fc(spec, plan, dt, kv_dt, matches!(plan, QuantPlan::W4A16))
     }
 
     /// 同 [`Self::from_spec`]，但显式声明 `fc` 是否量化。
@@ -990,7 +985,17 @@ impl DFlash2Draft {
         kv_dt: Dtype,
     ) -> Self {
         Self::new_with_plan_dt_fc(
-            hidden, inter, hq, hkv, hd, n_layers, eps, vocab, plan, dt, kv_dt,
+            hidden,
+            inter,
+            hq,
+            hkv,
+            hd,
+            n_layers,
+            eps,
+            vocab,
+            plan,
+            dt,
+            kv_dt,
             matches!(plan, QuantPlan::W4A16),
         )
     }
@@ -1532,6 +1537,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1635,6 +1641,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1824,6 +1831,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1944,6 +1952,7 @@ mod tests {
             }
         }
         let lctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -2353,6 +2362,7 @@ mod tests {
         use owl_iface::DeviceClient as _;
         let mut gpu = gpu_client().await;
         let lctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             shard: 1,
             slice_id: 0,
@@ -2621,6 +2631,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -2669,6 +2680,7 @@ mod tests {
             &mut gpu,
             &rope.tables(),
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -2985,6 +2997,7 @@ mod tests {
             &mut gpu,
             &src,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::BF16,
                 shard: 1,
                 slice_id: 0,
@@ -3088,6 +3101,7 @@ mod tests {
             &mut gpu,
             &src2,
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::BF16,
                 shard: 1,
                 slice_id: 0,
@@ -3203,6 +3217,7 @@ mod tests {
         use owl_iface::DeviceClient as _;
         let mut gpu = gpu_client().await;
         let lctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::BF16,
             shard: 1,
             slice_id: 0,
@@ -3254,6 +3269,7 @@ mod tests {
             &mut gpu,
             &rope.tables(),
             &LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,

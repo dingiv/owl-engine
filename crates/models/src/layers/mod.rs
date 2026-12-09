@@ -28,6 +28,7 @@
 pub mod attention;
 pub mod decoder;
 pub mod dflash2;
+pub mod draft_vocab;
 pub mod embedding;
 pub mod gdn;
 pub mod hyper;

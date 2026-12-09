@@ -1209,6 +1209,7 @@ mod tests {
             &mut gpu,
             &rp.tables(),
             &crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1426,6 +1427,7 @@ mod tests {
         let manifest = {
             let src = crate::formats::safetensors::SafeTensorsSource::open_dir(&dir)?;
             let ctx = crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1615,6 +1617,7 @@ mod tests {
             &mut gpu,
             &rp.tables(),
             &crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,
@@ -1893,6 +1896,7 @@ mod tests {
             &mut gpu,
             &rp.tables(),
             &crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 ..Default::default()
             },
@@ -2296,6 +2300,7 @@ mod tests {
             &mut gpu,
             &rp.tables(),
             &crate::module::LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F16,
                 shard: 1,
                 slice_id: 0,

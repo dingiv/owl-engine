@@ -54,6 +54,31 @@ pub(crate) struct LookupProposal {
     pub valid: usize,
 }
 
+impl LookupProposal {
+    /// **二选一档判据**（§21 步 1）：强匹配（`match_len >= nstrong`）才允许
+    /// 整块接管草稿头。弱匹配仍需 DFlash2 的草稿参与融合（`agree` 判据），
+    /// 不能单独接管。
+    pub(crate) fn is_strong(&self, cfg: LookupCfg) -> bool {
+        self.valid > 0 && self.match_len >= cfg.nstrong
+    }
+
+    /// 把提案铺成**全宽**草稿（`depth` 位）：前 `valid` 位取提案，其余按提案
+    /// 自身**周期重复**补齐。理由：`valid < depth` 只发生在匹配点离末尾很近
+    /// （重叠/周期文本）的情形，此时按周期外推就是最自然的猜测；尾部那几位
+    /// 本来也只会白算一行 verify，不会改变已接受的 token。
+    pub(crate) fn full_drafts(&self, depth: usize) -> Vec<u32> {
+        let n = self.tokens.len().min(self.valid);
+        let mut out = Vec::with_capacity(depth);
+        if n == 0 {
+            return out;
+        }
+        for i in 0..depth {
+            out.push(self.tokens[i % n]);
+        }
+        out
+    }
+}
+
 /// 在 `hist` 里找「当前后缀」的最近一次出现,返回其后继 token。
 ///
 /// `hist` 必须**包含当前最后喂入的 token**(即待预测位置的前一个 token);
@@ -237,5 +262,52 @@ mod tests {
         assert_eq!(p.match_len, 5);
         assert_eq!(p.valid, 3);
         assert_eq!(p.tokens, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn takeover_drafts_pad_period_and_cap() {
+        // valid=2 不足 depth=4 => 按周期 [7,8] 补齐；depth 更小则截断。
+        let p = LookupProposal {
+            tokens: vec![7, 8],
+            match_len: 6,
+            valid: 2,
+        };
+        assert_eq!(p.full_drafts(4), vec![7, 8, 7, 8]);
+        assert_eq!(p.full_drafts(1), vec![7]);
+        // 满 valid：逐位原样。
+        let full = LookupProposal {
+            tokens: vec![1, 2, 3, 4],
+            match_len: 6,
+            valid: 4,
+        };
+        assert_eq!(full.full_drafts(4), vec![1, 2, 3, 4]);
+        // 空提案：不接管、也铺不出草稿（调用方必须落回 DFlash2）。
+        let empty = LookupProposal {
+            tokens: vec![],
+            match_len: 6,
+            valid: 0,
+        };
+        assert!(!empty.is_strong(cfg(6, 12)));
+        assert!(empty.full_drafts(4).is_empty());
+    }
+
+    #[test]
+    fn strong_requires_nstrong() {
+        let weak = LookupProposal {
+            tokens: vec![1],
+            match_len: 5,
+            valid: 1,
+        };
+        assert!(!weak.is_strong(cfg(6, 12)));
+        let strong = LookupProposal {
+            tokens: vec![1],
+            match_len: 6,
+            valid: 1,
+        };
+        assert!(strong.is_strong(cfg(6, 12)));
+        // nstrong 显式抬高 => 6 匹配不再算强。
+        let mut strict = cfg(6, 12);
+        strict.nstrong = 12;
+        assert!(!strong.is_strong(strict));
     }
 }

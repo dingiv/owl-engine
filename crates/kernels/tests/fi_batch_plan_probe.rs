@@ -72,6 +72,7 @@ fn plan_one(res: &mut TestRes, q_per_seq: usize, nb: &[usize]) -> Sig {
             HKV as i32,
             HD as i32,
             PAGE as i32,
+            -1, // window_left：台子全可见
             res.stream.cu_stream() as *mut std::ffi::c_void,
         )
     };

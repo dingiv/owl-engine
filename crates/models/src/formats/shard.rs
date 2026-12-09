@@ -572,6 +572,7 @@ mod tests {
         };
         src.data.insert(key.to_string(), full.to_vec());
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F32,
             shard,
             slice_id,
@@ -668,7 +669,10 @@ mod tests {
             }
         }
         // 手工 span：目标 4 元素，源窗口 [4, 8)（源只有 4 个 ⇒ 越界）
-        let span = SourceSpan::Rows { row_start: 1, rows: 1 };
+        let span = SourceSpan::Rows {
+            row_start: 1,
+            rows: 1,
+        };
         let mut spans = HashMap::new();
         spans.insert(
             "k".to_string(),
@@ -714,6 +718,7 @@ mod tests {
         // inflate 反推成 16、rank1 窗口 = [8, 16)（源外）。
         let mut w = want(key, vec![8]);
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F32,
             shard: 2,
             slice_id: 1,
@@ -777,6 +782,7 @@ mod tests {
                 w.rule = Some(WeightRule::UniformCol);
                 let mut ops = LoaderOps::want(w);
                 let ctx = LoaderCtx {
+                    mtp: false,
                     dtype: Dtype::F32,
                     shard: 2,
                     slice_id,
@@ -871,6 +877,7 @@ mod tests {
             data: HashMap::from([(key.to_string(), (0..8).map(|i| i as f32).collect())]),
         };
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F32,
             shard: 2,
             slice_id: 1,
@@ -891,6 +898,7 @@ mod tests {
     fn single_slice_is_free() {
         let mut ops = LoaderOps::want(want("model.layers.0.mlp.down_proj.weight", vec![4, 8]));
         let ctx = LoaderCtx {
+            mtp: false,
             dtype: Dtype::F32,
             shard: 1,
             slice_id: 0,
@@ -912,6 +920,7 @@ mod tests {
         {
             let mut ops = LoaderOps::want(want(key, vec![8, 5]));
             let ctx = LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F32,
                 shard: 2,
                 slice_id: 0,
@@ -928,6 +937,7 @@ mod tests {
             };
             src.data.insert(key.to_string(), full.clone());
             let ctx = LoaderCtx {
+                mtp: false,
                 dtype: Dtype::F32,
                 shard: 2,
                 slice_id: slice,

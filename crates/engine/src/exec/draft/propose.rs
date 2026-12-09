@@ -72,6 +72,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         if self.device.dev.spec_rt.mode() != crate::spec_runtime::SpecMode::DFlash2 {
             return Ok(());
         }
+        // **上一轮 propose 未被收割**（suffix 接管档，§21 步 1）：本函数马上要
+        // 覆写 propose 图的输入槽，而图跑在另一个 face ⇒ 跨 face 无隐式顺序。
+        // 先等它跑完（此时 verify 已收割，等待几乎为 0）。
+        if self.device.dev.spec_rt.take_propose_unharvested() {
+            let face = self.device.dev.graphs.session.face_mut();
+            face.sync().await?;
+        }
         let Some(dg) = self.device.dev.graphs.dflash_for(ring) else {
             return Ok(());
         };
@@ -409,10 +416,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let t_topk = std::time::Instant::now();
             let topk = pg.read_output_f32("topk_all").await?;
             crate::exec::mrec("spec.propose.read_topk", t_topk.elapsed());
-            Some((
-                sel[depth..depth + depth * 16 * 16].to_vec(),
-                topk,
-            ))
+            Some((sel[depth..depth + depth * 16 * 16].to_vec(), topk))
         } else {
             None
         };
@@ -487,6 +491,26 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         ) {
             mcnt("spec.lookup.hit", 1);
         }
+    }
+
+    /// **suffix 接管草稿头**（§21 步 1；二选一档）：`lookup_skip_propose` 开启
+    /// 且后缀**强匹配**（`match_len >= nstrong`）⇒ 直接返回铺满 `depth` 位的
+    /// 宿主侧草稿，调用方不再收割 DFlash2（省 `read_sel` 的 D2H 等待）。
+    ///
+    /// **propose 图仍照常发射**：草稿 KV 链由它的 `enc` 段逐轮物化，跳过发射
+    /// 会给后续 propose 的窗口写出洞（`dflash_graph_round_launch` 的 enc 机制）。
+    /// 未命中/未开档 = None ⇒ 旧路（含既有融合）。
+    pub(in crate::exec) fn suffix_takeover_drafts(
+        &self,
+        lookup: Option<&LookupProposal>,
+        depth: usize,
+    ) -> Option<Vec<u32>> {
+        if !self.device.dev.spec_rt.lookup_skip_propose {
+            return None;
+        }
+        let p = lookup?;
+        let cfg = LookupCfg::from_runtime(&self.device.dev.spec_rt);
+        p.is_strong(cfg).then(|| p.full_drafts(depth))
     }
 
     /// 当前请求的 token 历史 = `prompt_ids + out`(out 末位 = 当前 token) + 本轮 verify 块 `tail`(首轮空;轮末 = `toks` = ids[0..=m],末位 bonus)。

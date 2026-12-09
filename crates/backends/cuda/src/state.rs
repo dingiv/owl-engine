@@ -1084,6 +1084,8 @@ pub(super) struct CaptureNodes {
     /// 内核名 → 次数(键 = `String`:原生路径给的是 `LaunchMsg.kernel.name`,
     /// 家族路径给 `&'static str`;窗口内一次性分摊,不值得为省几个 String 分叉)
     by_kernel: std::collections::HashMap<String, usize>,
+    /// **逐核发射计数**（捕获期一次；`graph_end` 打一行 log）
+    pub(super) per_kernel: std::collections::BTreeMap<String, u32>,
 }
 
 impl CaptureNodes {
@@ -2032,6 +2034,13 @@ impl GpuCtx {
             joins: cap.joins,
             copies: cap.nodes.copies,
         };
+        // ★ 逐核普查（一次/图）——归因用；按发数降序
+        {
+            let mut v: Vec<(String, u32)> = cap.nodes.per_kernel.iter().map(|(k, n)| (k.clone(), *n)).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            let top: String = v.iter().take(28).map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(" ");
+            owl_shared::log_info!("census", "[capnode] {} 条 · {}", v.len(), top);
+        }
         owl_shared::metrics::with_metrics_store(|st| {
             st.counter_add("graph.nodes", shape.nodes as u64, file!(), line!());
             st.counter_add("graph.aux_nodes", shape.aux_nodes as u64, file!(), line!());
@@ -2505,6 +2514,9 @@ impl GpuCtx {
     pub(super) fn note_launch(&mut self, kernel: &str) {
         if let Some(cap) = &mut self.capture {
             cap.nodes.add(kernel);
+            // ★ **逐核捕获普查**（2026-12-12）：唯一**可靠**的"每步发数"来源
+            // （nsys 在 CUDA graph 下记不全：实测 moe_router 只到应有量的 ~1/6）。
+            *cap.nodes.per_kernel.entry(kernel.to_string()).or_insert(0) += 1;
             // ★ 分支簿记:发射落在**非 origin 流**上 ⇒ 该节点属于 fork 出去的分支
             if !Arc::ptr_eq(&cap.stream, &cap.origin) {
                 cap.aux_nodes += 1;

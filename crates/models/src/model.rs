@@ -1967,6 +1967,7 @@ mod tests {
         let src = checkpoint_src();
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };
@@ -2179,6 +2180,7 @@ mod tests {
         let src = checkpoint_src();
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };
@@ -2370,6 +2372,7 @@ mod tests {
         let src = checkpoint_src();
         let mut gpu = gpu_client().await;
         let lctx = crate::module::LoaderCtx {
+            mtp: false,
             dtype: Dtype::F16,
             ..Default::default()
         };

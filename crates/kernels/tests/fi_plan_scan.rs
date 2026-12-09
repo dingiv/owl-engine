@@ -76,6 +76,7 @@ fn plan_one(res: &mut TestRes, t: usize, ctx: usize) -> (i64, i64, i32, usize) {
             HKV as i32,
             HD as i32,
             PAGE as i32,
+            -1, // window_left：台子全可见（生产由 geom.window_left 给）
             res.stream.cu_stream() as *mut std::ffi::c_void,
         )
     };

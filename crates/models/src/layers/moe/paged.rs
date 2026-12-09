@@ -117,11 +117,8 @@ impl MoeDispatch {
         let cols = spec.hidden;
         let rows = spec.intermediate;
         let groups = cols / 32;
-        let fused_geom = cols % 256 == 0
-            && groups % 8 == 0
-            && rows % 32 == 0
-            && cols > 0
-            && groups > 0;
+        let fused_geom =
+            cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0 && cols > 0 && groups > 0;
         // W4A16 fused 核只吃 AWQ/BF16 scale；FP8 走分开的 FP8 GEMM。
         let gate_up_mid = if awq && fused_geom {
             GateUpArm::FusedGsrc
@@ -1020,7 +1017,10 @@ pub fn routed_forward_paged_pre_logits(
         x16.shape(),
         x16,
         None,
-        RouteInput::Logits { logits, stride: lstride },
+        RouteInput::Logits {
+            logits,
+            stride: lstride,
+        },
         layer,
         paged,
         fused,
@@ -1081,7 +1081,10 @@ enum RouteInput<'a> {
     Router(&'a TensorOps),
     /// **预计算 logits**（2026-12-10 router + shared-gate 合流）：`[T, stride]`
     /// F32，前 `E` 列有效。调用方已算好（合流核一发写出 `[T, E+1]`）。
-    Logits { logits: &'a TensorOps, stride: usize },
+    Logits {
+        logits: &'a TensorOps,
+        stride: usize,
+    },
     Prepared {
         weights: &'a TensorOps,
         ids: &'a TensorOps,
@@ -1315,8 +1318,19 @@ fn routed_forward_paged_impl(
         // **前奏三合一档**（2026-12-13 W16）：off/disp 由 `owl_moe_front_f32`
         // 同一发写出（单 CTA ⇒ 直方图全局；与三发链逐位同值）。
         // 老路（Off 档 / t > 1 / 有 cpu_share）仍走 offsets + dispatch。
+        // **rank 档**（C 线 2026-12-13）：`entries ≤ 64`（verify 的 t≥2 档）走
+        // `owl_moe_rank_plan_f32` —— 单发、**全并行**（每线程扫 n），避开 offsets
+        // 的单 CTA 串行前缀；off 同样是节点真输出。与三发链逐字节相同。
+        // ⚠️ 单 CTA 融合 dispatch+off 是**负结果**（measure: verify.step 9.500 →
+        // 9.694）：offsets 本身串行、dispatch 靠 256 CTA 并行，合成一个 CTA 反而
+        // 丢并行 ⇒ 只保留 rank 档与 front 档，不做「合并成单 CTA」。
         let (off, disp) = match (&front, &cpu_finish) {
             (Some((_, _, o, d)), None) => (o.clone(), d.clone()),
+            _ if entries <= 64 && cpu_finish.is_none() => {
+                let (disp, off) =
+                    crate::layers::moe::rank_plan(&ids, &weights, spec.num_experts, entries, k);
+                (off, disp)
+            }
             _ => {
                 let off = offsets(&ids, spec.num_experts, entries);
                 let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
@@ -1352,6 +1366,7 @@ fn routed_forward_paged_impl(
             slot_gate,
             t,
             entries,
+            Some(&ids),
             None,
             src_row.as_ref(),
             fused,
@@ -1427,6 +1442,7 @@ fn routed_forward_paged_impl(
                 t,
                 entries,
                 None,
+                None,
                 src_row.as_ref(),
                 fused,
             )
@@ -1486,9 +1502,10 @@ fn routed_forward_paged_impl(
                 &slot_gate,
                 t,
                 entries,
+                None,
                 merge,
                 src_row.as_ref(),
-                false,   // 多波档 = prefill（t 大）⇒ 不走 F6 快路
+                false, // 多波档 = prefill（t 大）⇒ 不走 F6 快路
             );
             merged_t = {
                 unpermute(
@@ -1835,6 +1852,7 @@ fn expert_waves(
     slot_gate: &TensorOps,
     t: usize,
     entries: usize,
+    ids: Option<&TensorOps>,
     merge: Option<(&TensorOps, &TensorOps)>, // (merged, inv) ⇒ down GEMM 收尾散射
     src_row: Option<&TensorOps>,             // Some ⇒ A 行由 src_row 给出（免 gather）
     fused: bool,                             // MoeFusion::Fused（F6 快路）
@@ -2167,20 +2185,18 @@ fn expert_waves(
                         cols: usize| {
                 if decode {
                     match src_row {
-                        Some(sr) => {
-                            crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
-                                x,
-                                off,
-                                sr,
-                                w,
-                                s,
-                                z,
-                                entries,
-                                rows,
-                                cols,
-                                paged.slots,
-                            )
-                        }
+                        Some(sr) => crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
+                            x,
+                            off,
+                            sr,
+                            w,
+                            s,
+                            z,
+                            entries,
+                            rows,
+                            cols,
+                            paged.slots,
+                        ),
                         None => crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
                             x,
                             off,
@@ -2311,6 +2327,20 @@ fn expert_waves(
                             spec.intermediate,
                             paged.slots,
                         )
+                    } else if let Some(ids_t) = ids {
+                        // **ids 作业表**（decode/verify 的 down；grid.y=entries）
+                        crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_ids(
+                            &act,
+                            off,
+                            &slot.down,
+                            &slot.down_scale,
+                            &slot.down_zp,
+                            ids_t,
+                            entries,
+                            spec.hidden,
+                            spec.intermediate,
+                            paged.slots,
+                        )
                     } else {
                         crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
                             &act,
@@ -2331,7 +2361,6 @@ fn expert_waves(
         }
     }
 }
-
 
 #[cfg(test)]
 mod gpu_tests {
@@ -3805,7 +3834,11 @@ mod gpu_tests {
         // 3 个 active expert，各 2 entries；src_row 把 entry 映射回 3 个 token。
         let mut off = vec![0f32; E + 1];
         for e in 0..E {
-            off[e + 1] = if e < 3 { ((e + 1) * 2) as f32 } else { N as f32 };
+            off[e + 1] = if e < 3 {
+                ((e + 1) * 2) as f32
+            } else {
+                N as f32
+            };
         }
         let off_t = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&off));
         let src_v: Vec<f32> = (0..N).map(|i| (i % T) as f32).collect();
@@ -3814,10 +3847,28 @@ mod gpu_tests {
             moe_expert_gate_up_silu_w4a16, moe_expert_gemm_w4a16_gsrc,
         };
         let gate = moe_expert_gemm_w4a16_gsrc(
-            &xt, &off_t, &slot.gate, &slot.gate_scale, &slot.gate_zp, &src_t, N, I, H, E,
+            &xt,
+            &off_t,
+            &slot.gate,
+            &slot.gate_scale,
+            &slot.gate_zp,
+            &src_t,
+            N,
+            I,
+            H,
+            E,
         );
         let up = moe_expert_gemm_w4a16_gsrc(
-            &xt, &off_t, &slot.up, &slot.up_scale, &slot.up_zp, &src_t, N, I, H, E,
+            &xt,
+            &off_t,
+            &slot.up,
+            &slot.up_scale,
+            &slot.up_zp,
+            &src_t,
+            N,
+            I,
+            H,
+            E,
         );
         let sep = silu_mul(&gate, &up);
         let fused = moe_expert_gate_up_silu_w4a16(

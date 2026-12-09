@@ -120,6 +120,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
     };
     let pick = match req.op.0 {
         "gdn.gating_g" => gdn::gating_g(dt),
+        "gdn.gates" => gdn::gates(dt),
+        "gdn.gates_packed" => gdn::gates_packed(dt),
         "gdn.l2norm" => gdn::l2norm(dt, ax(0)),
         "gdn.conv_upd" => gdn::conv_upd(dt),
         "gdn.conv_upd_dual" => gdn::conv_upd_dual(dt),
@@ -128,6 +130,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "gdn.decode_step_v2" => gdn::decode_step_v2(dt, ax(0), ax(1), ax(2), ax(3)),
         "gdn.conv_replay3" => gdn::conv_replay3(req.scalars),
         "gdn.conv_l2" => gdn::conv_l2(req.scalars),
+        "gdn.conv3" => gdn::conv3(req.scalars),
         "gdn.conv_fwd" => gdn::conv_fwd(
             dt,
             ax(0),
@@ -136,7 +139,24 @@ pub fn resolve(req: OpReq) -> KernelPick {
             req.shapes.first().map(|s| s.first().copied().unwrap_or(0)).unwrap_or(0),
             req.scalars.first().map(|b| (*b).max(0) as usize).unwrap_or(1),
         ),
-        "gdn.recurrence_varlen_gqa" => gdn::recurrence_varlen_gqa(dt, ax(2), ax(0), ax(1), ax(3)), // aux = [nv, kd, vd, batch]
+        // aux = [nv, kd, vd, batch]；tokens 取 x 实到行数（挑「lane=列」体用，2026-12-13）
+        "gdn.recurrence_varlen_gqa" => gdn::recurrence_varlen_gqa(
+            dt,
+            ax(2),
+            ax(0),
+            ax(1),
+            ax(3),
+            req.shapes.first().map(|s| s.first().copied().unwrap_or(0)).unwrap_or(0),
+        ),
+        // aux = [vd, nv, batch, kd]；tokens 同上（fold 的 m1）
+        "gdn.recurrence4" => gdn::recurrence4(
+            dt,
+            ax(0),
+            ax(1),
+            ax(2),
+            ax(3),
+            req.shapes.first().map(|s| s.first().copied().unwrap_or(0)).unwrap_or(0),
+        ),
         "gdn.norm_act" => gdn::norm_act(dt, ax(0), ax(1), ax(2)), // aux = [rows, value_dim, group_size]
         // foreign 家族臂(2026-10-12 用户律:gdn 两臂入词表,与 native 同一
         // Call 通道;名字 = family 单源,发射配置 = FOREIGN 哨兵直通)
@@ -478,7 +498,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
             elems::moe_expert_gemm_w4a16_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
         }
         "elems.moe_expert_gemm_w4a16_v2_f16" => {
-            elems::moe_expert_gemm_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+            elems::moe_expert_gemm_w4a16_v2_f16(ax(0), ax(1), ax(2), ax(3), ax(4), ax(5))
         }
         "elems.dense_gemm_w4a16_g32_f16" => {
             elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3))
@@ -493,11 +513,26 @@ pub fn resolve(req: OpReq) -> KernelPick {
             elems::dense_gemv_w4a16_g32_f16(ax(0), ax(1))
         }
         "elems.dense_gemv_w4a16_g32_g_silu_f16" => {
-            // 几何同 `_g`，但 x 走 shared staging ⇒ smem = cols*2
-            let mut p = elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1));
-            p.name = "owl_gemv_w4a16_g32_g_silu_f16";
-            p.shape.smem = (ax(1) * 2) as u32;
-            p
+            // 2026-12-12：HC down 走 **WPR × x 直读** 档（抄 Strata `q4_gemv.cu:16`
+            // 的 k 切分 + `q4_gemv.cu:34` 的“x 不进 shared”）。旧 `_g_silu` 仍把 x
+            // 灌 shared（hc down 16 KB × 32 block = 512 KB/发，权重才 1 MB）。
+            let (rows, cols) = (ax(0), ax(1));
+            match elems::dense_gemv_w4a16_g32_g_silu_wpr(cols) {
+                Some(wpr) => KernelPick::of::<
+                    crate::ops::elems::DenseGemvW4a16G32GSiluWprF16,
+                >(Shape {
+                    grid: (rows.div_ceil(8 / wpr as usize) as u32, 1, 1),
+                    block: (256, 1, 1),
+                    smem: 0,
+                }),
+                None => {
+                    // 几何同 `_g`，但 x 走 shared staging ⇒ smem = cols*2
+                    let mut p = elems::dense_gemv_w4a16_g32_g_f16(rows, cols);
+                    p.name = "owl_gemv_w4a16_g32_g_silu_f16";
+                    p.shape.smem = (cols * 2) as u32;
+                    p
+                }
+            }
         }
         "elems.dense_gemv_w4a16_g32_g_f16" => {
             elems::dense_gemv_w4a16_g32_g_f16(ax(0), ax(1))
@@ -553,6 +588,9 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.router_sg_logits_f32" => elems::router_sg_logits_f32(ax(0), ax(1), ax(2)),
         "elems.router_sg_logits_f16" => elems::router_sg_logits_f16(ax(0), ax(1), ax(2)),
         "elems.moe_offsets_f32" => elems::moe_offsets_f32(ax(0)),
+        "elems.moe_route_plan_f32" => elems::moe_route_plan_f32(ax(0)),
+        "elems.moe_rank_plan_f32" => elems::moe_rank_plan_f32(ax(0), ax(1), ax(2)),
+        "elems.moe_dispatch_off_f32" => elems::moe_dispatch_off_f32(ax(0), ax(1), ax(2)),
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
@@ -572,6 +610,14 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.hc_mix_gate_f16" => elems::hc_mix_gate(dt, ax(0), ax(1)),
         "elems.hc_mix_gate_inject_f16" => elems::hc_mix_gate_inject(dt, ax(0), ax(1)),
         "elems.hc_up_mix_f16" => elems::hc_up_mix_f16(ax(0), ax(1)), // aux = [t, h]
+        // 家族 · gate⊕up 两矩阵单发（aux = [m, rows, cols, groups, nz]）
+        "elems.w4a16_mm_gu2_f16" => {
+            elems::w4a16_mm_gu2_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
+        }
+        // 家族 · gu2 收尾（aux = [m, rows, nz]）
+        "elems.w4a16_mm_gu2_finish_f32" => {
+            elems::w4a16_mm_gu2_finish_f32(ax(0), ax(1), ax(2))
+        }
         "elems.hc_combine_norm_f16" => elems::hc_combine_norm_f16(ax(0), ax(1), ax(2)),
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
@@ -661,6 +707,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "moe.w4a16_map" => elems::w4a16_map(req.shapes, ax(0), ax(1)),
         "moe.wave_split" => elems::wave_split(ax(0)),
         "ops.rope" => elems::rope(dt, ax(0)),
+        "ops.rope_dual" => elems::rope_dual(dt, ax(0)),
         "ops.embed" => elems::embed(dt, ax(0)),
         "elems.embed_i8" => elems::embed_i8(ax(0)),
         "attn.norm_rope" => attn::norm_rope(dt, ax(0), ax(1), ax(2)), // aux = [tokens, heads, hd]
@@ -1484,6 +1531,43 @@ pub mod gdn {
         }
     }
 
+    /// gdn_gates:g 臂 + beta=sigmoid(b) 合发(2026-12-13;哨兵 1D,同 gating_g)。
+    /// 只有 F16 档：调用方须在 F16（Qwen4 sigmoid 臂）才走合发，F32 锚链
+    /// 保持 `gating_g` + `Sigmoid` 两发（逐位对拍基准）。
+    pub fn gates(dt: DType) -> KernelPick {
+        KernelPick {
+            name: match dt {
+                DType::F16 => "owl_gdn_gates_f16",
+                DType::F32
+                | DType::BF16
+                | DType::U32
+                | DType::U8
+                | DType::F8E4M3
+                | DType::F8E5M2
+                | DType::I8 => unimplemented!("gdn.gates 只有 F16 档（Qwen4 sigmoid 臂）"),
+            },
+            shape: SENTINEL_1D,
+        }
+    }
+
+    /// `owl_gdn_gates_packed_f16`：同 `gates`，但 b/a 来自 `GemvDual` 的打包
+    /// 输出 `[T, 2·heads]`（省两次 narrow ⇒ 每层 3 节点压到 1）。
+    pub fn gates_packed(dt: DType) -> KernelPick {
+        KernelPick {
+            name: match dt {
+                DType::F16 => "owl_gdn_gates_packed_f16",
+                DType::F32
+                | DType::BF16
+                | DType::U32
+                | DType::U8
+                | DType::F8E4M3
+                | DType::F8E5M2
+                | DType::I8 => unimplemented!("gdn.gates_packed 只有 F16 档"),
+            },
+            shape: SENTINEL_1D,
+        }
+    }
+
     /// gating_g:g = softplus(a_log) + dt_bias 门(批 1;哨兵 1D)
     pub fn gating_g(dt: DType) -> KernelPick {
         KernelPick {
@@ -1643,6 +1727,21 @@ pub mod gdn {
 
     /// conv_l2:q/k 的 causal conv + silu + L2 单发。
     /// scalars = [batch, tokens, nk, kd, silu];grid = (ceil(tokens*nk/8), batch)。
+    /// **q|k|v 三段 conv 单发**（F8a）：`scalars = [batch, tokens, nk, kd, nv, vd]`。
+    /// grid = (ceil(tokens·max(nk,nv)/8), 3, batch)、block 256（一 warp 一 (token,head)）。
+    pub fn conv3(scalars: &[i64]) -> KernelPick {
+        let batch = scalars.first().copied().unwrap_or(1).max(1) as u32;
+        let tokens = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
+        let nk = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
+        let nv = scalars.get(4).copied().unwrap_or(0).max(0) as usize;
+        let rows = tokens.saturating_mul(nk.max(nv)).max(1);
+        KernelPick::of::<crate::ops::gdn::Conv3F16>(Shape {
+            grid: (rows.div_ceil(8) as u32, 3, batch),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn conv_l2(scalars: &[i64]) -> KernelPick {
         let batch = scalars.first().copied().unwrap_or(1).max(1) as u32;
         let tokens = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
@@ -1662,7 +1761,11 @@ pub mod gdn {
         let dq = scalars.get(1).copied().unwrap_or(0).max(0) as usize;
         let dk = scalars.get(2).copied().unwrap_or(0).max(0) as usize;
         let dv = scalars.get(3).copied().unwrap_or(0).max(0) as usize;
-        let ctas = dq.div_ceil(256).max(dk.div_ceil(256)).max(dv.div_ceil(256)).max(1);
+        let ctas = dq
+            .div_ceil(256)
+            .max(dk.div_ceil(256))
+            .max(dv.div_ceil(256))
+            .max(1);
         KernelPick::of::<crate::ops::gdn::ConvReplay3F16>(Shape {
             grid: (ctas as u32, batch, 3),
             block: (256, 1, 1),
@@ -1670,13 +1773,20 @@ pub mod gdn {
         })
     }
 
+    /// 快路每 CTA 覆盖的 v 列数 = `.cu` 的 `WARPS_PER_BLOCK · COLS_PER_WARP`。
+    /// **改 .cu 宏必须同步这里**（单测 `gdn_rec_geometry_matches_route` 钉住映射）。
+    const GDN_REC_FAST_COLS: usize = GDN_REC_WARPS * 4;
+    /// 快路 blockDim.y（= `.cu` 的 `OWL_GDN16_WARPS_PER_BLOCK`）。
+    const GDN_REC_WARPS: usize = 4;
+
     /// recurrence_varlen_gqa:批前向递推(工单 G;**仅 f16 变体**)。
     ///
     /// **2026-10-19 布局重写(P1.4)**:核内两条路 ——
     /// · **快路**(`recurrence_varlen_gqa_fast`):一个 warp 管 2 个相邻 v 列、
-    ///   无 shared/无 barrier、g/beta 每 head 只取一次 ⇒ 实测 1.61×
-    ///   (`tools/gdn-rec-probe.cu`,逐位相同);grid.x = `ceil(vd/16)`;
-    /// · **原形**:kd≠128 或 vd 为奇(快路的索引前提)⇒ 逐字旧实现;
+    ///   g/beta 每 head 只取一次 ⇒ 实测 1.61×(`tools/gdn-rec-probe.cu`,逐位相同);
+    ///   grid.x = `ceil(vd/(8·C))`;2026-12-10 夜起状态存取经 smem **CTA 级合并**
+    ///   （每块 2 个 barrier；列块必须整块覆盖）;
+    /// · **原形**:kd≠128 或 vd 不是 8·C 的整数倍 ⇒ 逐字旧实现;
     ///   grid.x = `ceil(vd/8)`,shared 契约 = `(4·kd + 4)·4B`。
     ///
     /// ⚠️ 两处的步长不同(16 vs 8)⇒ **判据必须与核内 `gdn_rec_fast_shape` 同源**;
@@ -1686,8 +1796,65 @@ pub mod gdn {
     /// 不一致不是"性能差一点",而是**覆盖错位**(legacy 的列步长 = 8,快路 = 16)
     /// ⇒ 由单测 `gdn_rec_geometry_matches_route` 钉住。
     pub fn recurrence_varlen_gqa_fast(kd: usize, vd: usize) -> bool {
-        // **必须与核内 `gdn_rec_fast_shape` 逐字同源**：kd == 128 且 vd 偶。
-        kd == 128 && vd.is_multiple_of(2)
+        // **必须与核内 `gdn_rec_fast_shape` 逐字同源**：kd == 128 且 vd 是
+        // 每 CTA 列块（`GDN_REC_FAST_COLS`）的整数倍。
+        // 2026-12-10 夜：`vd % 2 == 0` 收紧成 `vd % (8·C) == 0` —— 快路的状态
+        // 存取已是 **CTA 级合并**（smem 换手 + `__syncthreads`），列块必须整块
+        // 覆盖；不整除回落 legacy（无 barrier，近似列块安全）。
+        kd == 128 && vd.is_multiple_of(GDN_REC_FAST_COLS)
+    }
+
+    /// **lane = 列体**的列块宽（= warp 宽）与启用上限（2026-12-13）。
+    ///
+    /// 判据：`gdn_fold_layers_bench`（41:00）30 层 T=3 —— `_cols2` 9.1 µs/层 →
+    /// 列体 **7.25 µs/层**（写态档 11.4 → 8.9）。列体每个 token 两次屏障
+    /// （sk 装载 + 归约）⇒ **只给短 T**；长 T（prefill）仍走 `_cols2`（其屏障与 T 无关）。
+    pub const GDN_REC_COLS_W: usize = 32;
+    pub const GDN_REC_COLS_MAX_T: usize = 8;
+
+    /// **总开关**（2026-12-13）：`false` = 两条链都回 `_cols2`（A/B 用；生产 `true`）。
+    /// A/B 只翻这一个常量（同 build 同请求数），因为体选择在 driver 内部按 t 档决定。
+    pub const GDN_REC_COLS_ENABLED: bool = true;
+
+    /// **4 层一组提交**（fold；2026-12-13）：`gdn.recurrence4`。
+    /// aux = `[vd, nv, batch, kd]`；只接快路（kd==128、vd 是 32 的倍数）。
+    /// `tokens`（= fold 的 m1）≤ `GDN_REC_COLS_MAX_T` 且 `vd % 32 == 0` ⇒ lane=列体。
+    pub fn recurrence4(
+        dt: DType,
+        vd: usize,
+        nv: usize,
+        batch: usize,
+        kd: usize,
+        tokens: usize,
+    ) -> KernelPick {
+        assert!(
+            matches!(dt, DType::F16),
+            "owl_gdn_recurrence_varlen_gqa4 仅有 f16 变体(dt={dt:?})"
+        );
+        assert!(
+            kd == 128 && vd.is_multiple_of(GDN_REC_FAST_COLS),
+            "gdn.recurrence4 只支持快路（kd=128、vd%{GDN_REC_FAST_COLS}==0；得 kd={kd} vd={vd}）—— 非快路模型应回退逐层"
+        );
+        let cols = GDN_REC_COLS_ENABLED
+            && tokens <= GDN_REC_COLS_MAX_T
+            && vd.is_multiple_of(GDN_REC_COLS_W);
+        if cols {
+            // lane=列体：块 = (32, RG=4)，静态 smem（sk/red）⇒ 不占动态 smem
+            return KernelPick::of::<crate::ops::gdn::RecurrenceVarlenGqa4ColsF16>(Shape {
+                grid: ((vd / GDN_REC_COLS_W) as u32, (nv * batch.max(1)) as u32, 4),
+                block: (32, 4, 1),
+                smem: 0,
+            });
+        }
+        KernelPick::of::<crate::ops::gdn::RecurrenceVarlenGqa4F16>(Shape {
+            grid: (
+                (vd / GDN_REC_FAST_COLS) as u32,
+                (nv * batch.max(1)) as u32,
+                4,
+            ),
+            block: (32, GDN_REC_WARPS as u32, 1),
+            smem: ((4 * kd + 4) * 4) as u32,
+        })
     }
 
     pub fn recurrence_varlen_gqa(
@@ -1696,21 +1863,35 @@ pub mod gdn {
         nv: usize,
         kd: usize,
         batch: usize,
+        tokens: usize,
     ) -> KernelPick {
         assert!(
             matches!(dt, DType::F16),
             "owl_gdn_recurrence_varlen_gqa 仅有 f16 变体(dt={dt:?})"
         );
         let fast = recurrence_varlen_gqa_fast(kd, vd);
+        // 短 T + 列块整除 ⇒ lane=列体（判据见 `RecurrenceVarlenGqaColsF16`）
+        if GDN_REC_COLS_ENABLED
+            && fast
+            && tokens <= GDN_REC_COLS_MAX_T
+            && vd.is_multiple_of(GDN_REC_COLS_W)
+        {
+            return KernelPick::of::<crate::ops::gdn::RecurrenceVarlenGqaColsF16>(Shape {
+                grid: ((vd / GDN_REC_COLS_W) as u32, (nv * batch.max(1)) as u32, 1),
+                block: (32, 4, 1),
+                smem: 0,
+            });
+        }
         KernelPick::of::<crate::ops::gdn::RecurrenceVarlenGqaF16>(Shape {
             // grid.y = batch × nv(核内 seq_head = blockIdx.y,按 seq_idx = seq_head/nv
             // 取 slots[seq_idx];单序列时与旧形逐位一致)
             grid: (
-                vd.div_ceil(if fast { 16 } else { 8 }) as u32,
+                vd.div_ceil(if fast { GDN_REC_FAST_COLS } else { 8 }) as u32,
                 (nv * batch.max(1)) as u32,
                 1,
             ),
-            block: (32, 8, 1),
+            // 快路 block.y = FAST_WARPS；legacy 一 warp 一列 ⇒ 保持 8
+            block: (32, if fast { GDN_REC_WARPS } else { 8 } as u32, 1),
             smem: ((4 * kd + 4) * 4) as u32,
         })
     }
@@ -2036,14 +2217,14 @@ pub mod qsa {
     }
 
     /// QSA top-k 的 dynamic smem 上限（2026-12-07：48KiB → 92KiB）。
-///
-/// 核内 `scores/used` 是 dynamic smem，48KiB 是**旧的自限**（未用 opt-in）；
-/// `Exec::launch` 在 `shared_mem > 49152` 时会 `cuFuncSetAttribute` 到实际需求，
-/// sm_70+ 全系每 block 的 dynamic smem 上限 ≥ 96KiB ⇒ 92KiB 安全。
-/// 这把 ctx 上限从 ~23k 推到 ~45k；再长要换 radix/bitonic top-k。
-pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
+    ///
+    /// 核内 `scores/used` 是 dynamic smem，48KiB 是**旧的自限**（未用 opt-in）；
+    /// `Exec::launch` 在 `shared_mem > 49152` 时会 `cuFuncSetAttribute` 到实际需求，
+    /// sm_70+ 全系每 block 的 dynamic smem 上限 ≥ 96KiB ⇒ 92KiB 安全。
+    /// 这把 ctx 上限从 ~23k 推到 ~45k；再长要换 radix/bitonic top-k。
+    pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
 
-/// indexer top-k：grid=T，block=D；dynamic smem = 4·(2G + D + gb)。
+    /// indexer top-k：grid=T，block=D；dynamic smem = 4·(2G + D + gb)。
     ///
     /// 上限 = [`QSA_TOPK_SMEM_CAP`]（>48K 由 `Exec::launch` 按函数 opt-in；
     /// 92KiB 在 sm_70+ 全系设备的 dynamic smem 上限内）。再长需 radix/bitonic。
@@ -2379,8 +2560,14 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let n_chunks = w.div_ceil(64);
         let g = hq / hkv.max(1);
         let smem = 4 * (g * d + g * 64) + 8 * 64;
-        assert!(t > 0 && hkv > 0 && d == 256 && w > 0, "qsa.attn_chunk_int8 几何非法");
-        assert!(smem <= 48 * 1024, "qsa.attn_chunk_int8 smem {smem}B > 48KiB");
+        assert!(
+            t > 0 && hkv > 0 && d == 256 && w > 0,
+            "qsa.attn_chunk_int8 几何非法"
+        );
+        assert!(
+            smem <= 48 * 1024,
+            "qsa.attn_chunk_int8 smem {smem}B > 48KiB"
+        );
         KernelPick::of::<crate::ops::qsa::QsaAttnChunkInt8>(Shape {
             grid: (n_chunks, hkv, t),
             block: (d, 1, 1),
@@ -2399,7 +2586,10 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let n_chunks = w.div_ceil(64);
         let g = hq / hkv.max(1);
         let smem = 4 * (g * d + g * 64) + 8 * 64;
-        assert!(t > 0 && hkv > 0 && d == 256 && w > 0, "qsa.attn_chunk_fp8 几何非法");
+        assert!(
+            t > 0 && hkv > 0 && d == 256 && w > 0,
+            "qsa.attn_chunk_fp8 几何非法"
+        );
         assert!(smem <= 48 * 1024, "qsa.attn_chunk_fp8 smem {smem}B > 48KiB");
         KernelPick::of::<crate::ops::qsa::QsaAttnChunkFp8>(Shape {
             grid: (n_chunks, hkv, t),
@@ -2433,7 +2623,10 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
         let g = (hq / hkv.max(1)) as u64;
         let chunk = ((w as usize + splits - 1) / splits) as u64;
         let smem = 4 * (g * chunk + 2 * g * d as u64 + g * 8 + g);
-        assert!(t > 0 && hkv > 0 && d == 256 && splits >= 1, "int8 split 几何非法");
+        assert!(
+            t > 0 && hkv > 0 && d == 256 && splits >= 1,
+            "int8 split 几何非法"
+        );
         assert!(smem <= 48 * 1024, "int8 split smem {smem}B > 48KiB");
         KernelPick::of::<crate::ops::qsa::QsaSparseAttentionPagedInt8Split>(Shape {
             grid: (t, hkv, splits as u32),
@@ -2474,7 +2667,6 @@ pub const QSA_TOPK_SMEM_CAP: u64 = 92 * 1024;
             smem: 0,
         })
     }
-
 }
 
 pub mod attn {
@@ -3152,7 +3344,10 @@ pub mod attn {
         let nsplit = scalars.get(6).copied().unwrap_or(1).max(1) as u32;
         let nwarp = ((hd / 32) * 4).max(1) as u64;
         let smem = 2 * page as u64 * hd as u64 * 2 + nwarp * (hd as u64 + 2) * 4;
-        assert!(hq > 0 && hkv > 0 && hq % hkv == 0, "naive_nc_split 几何非法");
+        assert!(
+            hq > 0 && hkv > 0 && hq % hkv == 0,
+            "naive_nc_split 几何非法"
+        );
         KernelPick {
             name: "owl_naive_attn_nc_split_bf16",
             shape: Shape {
@@ -3177,7 +3372,10 @@ pub mod attn {
         let smem = 2 * page as u64 * hd as u64
             + nwarp * (hd as u64 + 2) * 4
             + 2 * 2 * t as u64 * hd as u64;
-        assert!(hq > 0 && hkv > 0 && hq % hkv == 0, "naive_nc_split_fp8kv 几何非法");
+        assert!(
+            hq > 0 && hkv > 0 && hq % hkv == 0,
+            "naive_nc_split_fp8kv 几何非法"
+        );
         KernelPick {
             name: "owl_naive_attn_nc_split_fp8kv_bf16",
             shape: Shape {
@@ -3922,6 +4120,9 @@ pub mod elems {
             "gemv_i8w 要求 cols % 16 == 0(每 lane 16 B 对齐),得 {cols}"
         );
         assert!(tokens > 0, "gemv_i8w 的 tokens 必须 > 0");
+        if gemv_i8w_split_eligible(cols) {
+            return gemv_i8w_split(rows, cols, tokens, true);
+        }
         if gemv_i8w_mt_eligible(rows, tokens) {
             return if tokens == GEMV_I8W_MT7_TOK_TILE {
                 gemv_i8w_mt7_bf16(rows, cols, tokens)
@@ -3942,6 +4143,9 @@ pub mod elems {
             "gemv_i8w 要求 cols % 16 == 0(每 lane 16 B 对齐),得 {cols}"
         );
         assert!(tokens > 0, "gemv_i8w 的 tokens 必须 > 0");
+        if gemv_i8w_split_eligible(cols) {
+            return gemv_i8w_split(rows, cols, tokens, false);
+        }
         if gemv_i8w_mt_eligible(rows, tokens) {
             return if tokens == GEMV_I8W_MT7_TOK_TILE {
                 gemv_i8w_mt7(rows, cols, tokens)
@@ -3954,6 +4158,52 @@ pub mod elems {
             block: (256, 1, 1),
             smem: (cols * 2) as u32,
         })
+    }
+
+    /// **k 切分档资格**（2026-12-12，抄 Strata `q4_gemv.cu:16 k_s8_split`;见 `.cu` 头注）。
+    ///
+    /// 两个条件都是**几何硬约束**,不是启发式:
+    /// - `cols % 256 == 0`:一个 superblock = 256 个 k（`uint2` 8 int8/lane × 32 lane）;
+    /// - `cols >= 1024`（`nsb >= 4`）:更窄的矩阵拆给 2~4 个 warp 只剩 1 次循环,
+    ///   反而把"一行一 warp"的合并读打碎 ⇒ 交回旧核。
+    pub fn gemv_i8w_split_eligible(cols: usize) -> bool {
+        cols.is_multiple_of(256) && cols >= 1024
+    }
+
+    /// **本次 int8 GEMV 是否带 `tokens` 槽**(模型侧唯一判据 —— 不许再另立规则)。
+    ///
+    /// m=1 也要带:split 档的签名统一有 `tokens`(`grid.y` 按 token tile 分)。
+    /// 三者必须同步 = `gemv_i8w{,_bf16}` 的选核 + 本谓词 + `.cu` 签名。
+    pub fn gemv_i8w_needs_tokens(rows: usize, cols: usize, tokens: usize) -> bool {
+        gemv_i8w_split_eligible(cols) || gemv_i8w_mt_eligible(rows, tokens)
+    }
+
+    /// k 切分档的 cu 侧几何（改 `.cu` 头注常量必须同步）:
+    /// `nsb>=16→WPR=4`、`nsb>=4→WPR=2`（`q4_gemv.cu:93-95` 的 `launch<>` 同规则）;
+    /// `NT=1`（decode m=1，无 token 循环）/ `NT=8`（2..8 用 `t<nt` 裁，9.. 由 grid.y 分 tile）。
+    fn gemv_i8w_split(rows: usize, cols: usize, tokens: usize, bf16: bool) -> KernelPick {
+        let nsb = cols >> 8;
+        let wpr = if nsb >= 16 { 4usize } else { 2 };
+        let nt = if tokens == 1 { 1usize } else { 8 };
+        let rpb = 4 / wpr;
+        let shape = Shape {
+            grid: (rows.div_ceil(rpb) as u32, tokens.div_ceil(nt) as u32, 1),
+            block: (128, 1, 1),
+            // `part_sum[4][NT]`（WPR>1 的定序合并区）
+            smem: (4 * nt * 4) as u32,
+        };
+        use crate::ops::elems as e;
+        match (bf16, wpr, nt) {
+            (false, 2, 1) => KernelPick::of::<e::GemvI8wSplitW2Nt1F16>(shape),
+            (false, 2, 8) => KernelPick::of::<e::GemvI8wSplitW2Nt8F16>(shape),
+            (false, 4, 1) => KernelPick::of::<e::GemvI8wSplitW4Nt1F16>(shape),
+            (false, 4, 8) => KernelPick::of::<e::GemvI8wSplitW4Nt8F16>(shape),
+            (true, 2, 1) => KernelPick::of::<e::GemvI8wSplitW2Nt1Bf16>(shape),
+            (true, 2, 8) => KernelPick::of::<e::GemvI8wSplitW2Nt8Bf16>(shape),
+            (true, 4, 1) => KernelPick::of::<e::GemvI8wSplitW4Nt1Bf16>(shape),
+            (true, 4, 8) => KernelPick::of::<e::GemvI8wSplitW4Nt8Bf16>(shape),
+            _ => unreachable!("gemv_i8w_split: wpr∈{{2,4}} / nt∈{{1,8}} 之外的分支"),
+        }
     }
 
     /// 多 token int8 GEMV 的 cu 侧几何镜像(改 `.cu` 头注常量必须同步)。
@@ -4402,11 +4652,7 @@ pub mod elems {
 
     /// **两波 W4A16 GEMM**（刀 B）：几何同 grouped GEMM，但 grid.y = 波内行数
     /// （`waves`），寻址走 bounds/slot_map。
-    pub fn w4a16_map(
-        shapes: &[Vec<usize>],
-        waves: usize,
-        rows: usize,
-    ) -> KernelPick {
+    pub fn w4a16_map(shapes: &[Vec<usize>], waves: usize, rows: usize) -> KernelPick {
         assert!(waves >= 1 && rows >= 8, "w4a16_map: waves/rows 非法");
         let _ = shapes;
         KernelPick::of::<crate::ops::elems::MoeExpertGemmW4a16MapF16>(Shape {
@@ -4415,7 +4661,6 @@ pub mod elems {
             smem: 0,
         })
     }
-
 
     /// **MoE expert W4A8 GEMM**（A = per-token int8；几何与 W4A16 同）。
     /// **W4A8 grouped v2 几何**（2026-12-09）：`grid = (rows/32, E)`、block 128。
@@ -4514,16 +4759,28 @@ pub mod elems {
         cols: usize,
         groups: usize,
         experts: usize,
+        use_ids: usize,
     ) -> KernelPick {
-        assert!(cols % 256 == 0, "MoE down v2 要求 cols % 256 == 0（得 {cols}）");
+        assert!(
+            cols % 256 == 0,
+            "MoE down v2 要求 cols % 256 == 0（得 {cols}）"
+        );
         assert!(
             groups == cols / 32 && groups % 8 == 0,
             "MoE down v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
-        assert!(rows % 32 == 0, "MoE down v2 要求 rows % 32 == 0（得 {rows}）");
+        assert!(
+            rows % 32 == 0,
+            "MoE down v2 要求 rows % 32 == 0（得 {rows}）"
+        );
         assert!(n >= 1 && experts >= 1, "MoE down v2 要求 n>=1, E>=1");
+        let gy = if use_ids != 0 && n < experts {
+            n
+        } else {
+            experts
+        };
         KernelPick::of::<crate::ops::elems::MoeExpertGemmW4a16V2F16>(Shape {
-            grid: ((rows / 32) as u32, experts as u32, 1),
+            grid: ((rows / 32) as u32, gy as u32, 1),
             block: (128, 1, 1),
             smem: 0,
         })
@@ -4539,7 +4796,10 @@ pub mod elems {
         groups: usize,
     ) -> KernelPick {
         assert!(n >= 1, "dense g32: n 必须 ≥ 1");
-        assert!(cols % 256 == 0, "dense g32 要求 cols % 256 == 0（得 {cols}）");
+        assert!(
+            cols % 256 == 0,
+            "dense g32 要求 cols % 256 == 0（得 {cols}）"
+        );
         assert!(
             groups == cols / 32 && groups % 8 == 0,
             "dense g32: groups {groups} ≠ cols/32 或不是 8 的倍数"
@@ -4558,7 +4818,10 @@ pub mod elems {
     /// 生产 2048/8192 满足）、`cols % 32 == 0`、`rows ≥ 1`。
     pub fn dense_gemv_w4a16_g32_f16(rows: usize, cols: usize) -> KernelPick {
         assert!(rows >= 1, "dense gemv: rows 必须 ≥ 1");
-        assert!(cols % 32 == 0, "dense gemv 要求 cols % 32 == 0（得 {cols}）");
+        assert!(
+            cols % 32 == 0,
+            "dense gemv 要求 cols % 32 == 0（得 {cols}）"
+        );
         assert!(
             cols * 2 <= 48 * 1024,
             "dense gemv: cols {cols} 的 x 行（{} B）超过 48KB smem",
@@ -4571,11 +4834,33 @@ pub mod elems {
         })
     }
 
+    /// **dense g32 GEMV(silu) 的 WPR 档选型**（2026-12-12；抄 Strata `q4_gemv.cu:16`
+    /// 的 k 切分 + `q4_gemv.cu:34` 的"x 不进 shared"）。
+    ///
+    /// 返回 `Some(wpr)` ⇒ 用 `owl_gemv_w4a16_g32_g_silu_wpr_f16`（wpr 在核内同式定档）;
+    /// `None` ⇒ 留 `_g_silu_f16`（x staging 版）。
+    ///
+    /// 判据全来自台子 `tests/gemv_w4a16_g32_gwpr_gate.rs`（同 harness A/B，µs/发）:
+    /// `hc down 256×8192` 9.13→**4.85** · `512×2048` 4.72→**3.66** ·
+    /// `1024×2048` 5.93→**4.47** · `2048×4096` 13.66→**9.21** ·
+    /// `8192×2048` 21.63→**17.69** · `2048×512` 4.87→5.82（**更慢** ⇒ cols<1024 不给）。
+    pub fn dense_gemv_w4a16_g32_g_silu_wpr(cols: usize) -> Option<u32> {
+        if cols < 1024 || !cols.is_multiple_of(32) {
+            return None;
+        }
+        // 与 `.cu::owl_w4g_gwpr_from_cols` 同式（改一处必须改另一处）
+        let wpr = if cols >= 8192 { 4u32 } else { 2 };
+        cols.is_multiple_of(wpr as usize * 32).then_some(wpr)
+    }
+
     /// **dense W4A16 g32 GEMV（x 直读 global 版）**：`grid=(ceil(rows/8),1)`、
     /// block 256、无 smem（x 走 L2；实测全面不劣于 staging 版）。
     pub fn dense_gemv_w4a16_g32_g_f16(rows: usize, cols: usize) -> KernelPick {
         assert!(rows >= 1, "dense gemv(g): rows 必须 ≥ 1");
-        assert!(cols % 32 == 0, "dense gemv(g) 要求 cols % 32 == 0（得 {cols}）");
+        assert!(
+            cols % 32 == 0,
+            "dense gemv(g) 要求 cols % 32 == 0（得 {cols}）"
+        );
         KernelPick::of::<crate::ops::elems::DenseGemvW4a16G32GF16>(Shape {
             grid: (rows.div_ceil(8) as u32, 1, 1),
             block: (256, 1, 1),
@@ -4592,12 +4877,18 @@ pub mod elems {
         groups: usize,
         experts: usize,
     ) -> KernelPick {
-        assert!(cols % 256 == 0, "MoE GU v2 要求 cols % 256 == 0（得 {cols}）");
+        assert!(
+            cols % 256 == 0,
+            "MoE GU v2 要求 cols % 256 == 0（得 {cols}）"
+        );
         assert!(
             groups == cols / 32 && groups % 8 == 0,
             "MoE GU v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
-        assert!(rows.is_multiple_of(32), "MoE GU v2 要求 rows % 32 == 0（得 {rows}）");
+        assert!(
+            rows.is_multiple_of(32),
+            "MoE GU v2 要求 rows % 32 == 0（得 {rows}）"
+        );
         assert!(n >= 1 && experts >= 1, "MoE GU v2 要求 n>=1, E>=1");
         KernelPick::of::<crate::ops::elems::MoeExpertGateUpSiluW4a16V2F16>(Shape {
             grid: ((rows / 32) as u32, experts as u32, 1),
@@ -4620,13 +4911,44 @@ pub mod elems {
     /// 4 ⇒ 每 CTA 16 行，CTA 数 /4、xe 行重复搬 /4（T=1 decode 小批量）。
     pub const GEMV_W4A16_ROWS_Y: usize = 4;
 
-    /// 每 warp 串行处理的行数；窄 down（cols=512）用 4 把 CTA 数从
-    /// 2048 压回 512（与 gate 同级），x staged 只搬一次。
-    pub const GEMV_W4A16_RPW_WIDE: usize = 2;
-    pub const GEMV_W4A16_RPW_NARROW: usize = 2;
-    pub fn gemv_w4a16_rpw(cols: usize) -> usize {
-        if cols <= 512 { GEMV_W4A16_RPW_NARROW } else { GEMV_W4A16_RPW_WIDE }
+    /// 每 warp 串行处理的行数（**qsplit=1 档**：每行一个 warp，rpw 行共享
+    /// 一次 x staging 与一次权重流水）。
+    ///
+    /// **2026-12-11 tqLLM R×T 复盘后的重扫**（台子
+    /// `crates/kernels/tests/moe_gemv_rxt_probe.rs`，变体**逐字节相同**）：
+    /// 每 CTA 行数 R = 4·blockDim.y·rpw，R 越大 x staging 越摊薄、权重流水越深；
+    /// 但 R 过大则波数掉到 <1（n=8 档）反而掉速。
+    ///   gate|up（cols=2048，权重 41.9 MB/发 n=40）：R=32 68.28 µs →
+    ///   **R=64 63.86**（−6.5%）；n=8：20.49 → 19.87。
+    ///   down（cols=512，21.0 MB/发 n=40）：R=32 53.33 → **R=128 38.77**
+    ///   （**−27%**）；n=8：13.49 → 11.45（−15%）。
+    pub const GEMV_W4A16_RPW_WIDE: usize = 4; // R = 4·4·4 = 64
+    pub const GEMV_W4A16_RPW_NARROW: usize = 8; // R = 4·4·8 = 128
+    /// `rows` = out 维（决定 grid.x）。两条保守守卫（台子只量了 Qwen4 两档）：
+    /// · **n<8**（非 Qwen4 拓扑）⇒ 回落旧值 2；
+    /// · **grid.x = ceil(rows/R) < 8** ⇒ rpw 逐半回退（R 越大 CTA 越稀，
+    ///   小 rows 的模型如 MoE rows=256 用 R=64 会只剩 4 个 x 块）。
+    pub fn gemv_w4a16_rpw(cols: usize, n: usize, rows: usize) -> usize {
+        if n < 8 {
+            return 2;
+        }
+        let tuned = if cols <= 512 {
+            GEMV_W4A16_RPW_NARROW
+        } else {
+            GEMV_W4A16_RPW_WIDE
+        };
+        let mut rpw = tuned;
+        while rpw > 2 && rows / (4 * GEMV_W4A16_ROWS_Y * rpw) < 8 {
+            rpw /= 2;
+        }
+        rpw
     }
+
+    /// qsplit=4 档（f16scale GEMV）的 rpw：核内跨 warp reduce 用
+    /// `red[OWL_W4G_WARPS*8]`（32 槽），索引 = rows_per_cta·qsplit = 4·Y·rpw
+    /// ⇒ **rows_per_cta·qsplit ≤ 32** 是硬上界（rpw=2、Y=4 时正好 32，压线）。
+    /// 与 qsplit=1 档的 rpw 分开，别混用（混用 = 共享内存越界读）。
+    pub const GEMV_W4A16_RPW_QSPLIT4: usize = 2;
 
     /// AWQ GEMV 的 qsplit（每 warp 至少铺满 32×32 nibble = 1024 列）。
     pub fn gemv_w4a16_qsplit(cols: usize) -> usize {
@@ -4651,7 +4973,7 @@ pub mod elems {
         );
         assert!(rows > 0 && n >= 1 && experts >= 1);
         let qsplit = gemv_w4a16_qsplit(cols);
-        let rpw = gemv_w4a16_rpw(cols);
+        let rpw = gemv_w4a16_rpw(cols, n, rows);
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16F16>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
@@ -4697,7 +5019,8 @@ pub mod elems {
             "W4A16 f16scale GEMV: cols % 64 与 groups=cols/32 必须成立（得 {cols}/{groups}）"
         );
         let qsplit = 4usize;
-        let rpw = gemv_w4a16_rpw(cols);
+        // qsplit=4 ⇒ rpw 必须走 qsplit4 档（red[32] 容量约束，见常量注释）
+        let rpw = GEMV_W4A16_RPW_QSPLIT4;
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16F16Scale>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
@@ -4715,7 +5038,7 @@ pub mod elems {
         experts: usize,
     ) -> KernelPick {
         let qsplit = 1usize;
-        let rpw = gemv_w4a16_rpw(cols);
+        let rpw = gemv_w4a16_rpw(cols, n, rows);
         let rows_per_cta = (4 / qsplit) * GEMV_W4A16_ROWS_Y * rpw;
         KernelPick::of::<crate::ops::elems::MoeExpertGemvW4a16GsrcF16>(Shape {
             grid: (rows.div_ceil(rows_per_cta) as u32, n as u32, 1),
@@ -4736,14 +5059,67 @@ pub mod elems {
         })
     }
 
-    /// **HC up + mix 单核**（F3，2026-12-10）：`aux = [t, h]`。
-    /// `grid = (h/32, 1)`、block 128（一个 CTA = 4 条 stream 的同一 32 列段）。
+    /// **HC up + mix 单核**（F3，2026-12-10；**v4 形态 2026-12-13**）：`aux = [t, h]`。
+    /// `grid = (h/32 + 4·t, 1)`、block 512（16 warp）：
+    ///   - CTA `i < h/32`  = 32 列段（16 warp = 4 stream × 4 个 8 列组，dequant/mma）；
+    ///   - CTA `i ≥ h/32`   = inject 任务 `(c, token)`（128 线程的 8 槽归约树）。
+    /// t=5 时 64+20 = 84 CTA，正好铺满 84 SM。台子账：v1 8.5~9.0µs → 5.6~5.9µs（1.45~1.6×）。
     pub fn hc_up_mix_f16(t: usize, h: usize) -> KernelPick {
         assert!(h % 32 == 0, "hc up+mix 要求 h % 32 == 0（得 {h}）");
         assert!(t >= 1 && t <= 16, "hc up+mix 只接 t ≤ 16（得 {t}）");
         KernelPick::of::<crate::ops::elems::HcUpMixF16>(Shape {
-            grid: ((h / 32) as u32, 1, 1),
-            block: (256, 1, 1),   // warps 0–3 = up+mix，warps 4–7 = inject（并发）
+            grid: ((h / 32 + 4 * t) as u32, 1, 1),
+            block: (512, 1, 1), // 16 warp：GEMM 段 4 stream × 4 列组；inject CTA 用 warps 0–3
+            smem: 0,
+        })
+    }
+
+    /// **W4A16 家族 · gate⊕up 两矩阵单发**：`aux = [m, rows, cols, groups, nz]`。
+    ///
+    /// 一个 CTA 同时算 gate/up（共用 A staging）+ cp.async 2×2 级 + K 切分 `nz`；
+    /// partial 落 f32 `[2][nz][m][rows]`，由 `w4a16_mm_gu2_finish_f32` 收尾。
+    /// `nz` 由调用方按 `clamp(ceil(512 / (rows/32)), 1, 8)` 给（rows/BM ≥ 16 时用 1，
+    /// 那时**逐字节**同旧链；nz>1 只差 f32 求和序）。
+    pub fn w4a16_mm_gu2_f16(
+        m: usize,
+        rows: usize,
+        cols: usize,
+        groups: usize,
+        nz: usize,
+    ) -> KernelPick {
+        assert!(
+            rows % 64 == 0,
+            "w4a16_mm_gu2: rows(合并 bank 2I) % 64 == 0（得 {rows}）"
+        );
+        assert!(
+            cols % 128 == 0,
+            "w4a16_mm_gu2: cols % 128 == 0（得 {cols}）"
+        );
+        assert!(m >= 1 && m <= 16, "w4a16_mm_gu2: 1 ≤ m ≤ 16（得 {m}）");
+        assert!(groups == cols / 32, "w4a16_mm_gu2: groups 必须是 cols/32");
+        assert!(nz >= 1 && nz <= 8, "w4a16_mm_gu2: 1 ≤ nz ≤ 8（得 {nz}）");
+        let nchunk = cols / 128;
+        assert!(
+            nchunk % nz == 0,
+            "w4a16_mm_gu2: (cols/128) % nz == 0（{nchunk} % {nz}）"
+        );
+        KernelPick::of::<crate::ops::elems::W4a16MmGu2F16>(Shape {
+            // 合并 bank：每 CTA 管 gate 的 32 列（up 由核内 half 偏移取）⇒ rows/2/32
+            grid: ((rows / 64) as u32, 1, nz as u32),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **W4A16 家族 · gu2 收尾**：`aux = [m, rows, nz]`。
+    pub fn w4a16_mm_gu2_finish_f32(m: usize, rows: usize, nz: usize) -> KernelPick {
+        assert!(
+            m >= 1 && rows >= 1 && nz >= 1,
+            "w4a16_mm_gu2_finish 形状越界"
+        );
+        KernelPick::of::<crate::ops::elems::W4a16MmGu2FinishF32>(Shape {
+            grid: (((m * rows) as u32).div_ceil(256), 1, 1),
+            block: (256, 1, 1),
             smem: 0,
         })
     }
@@ -4761,7 +5137,6 @@ pub mod elems {
             smem: 0,
         })
     }
-
 
     // ---- Paged Experts（2026-12-05）----
     /// `owl_moe_paged_plan_f32`：单 block（1024 线程；thread 0 串行落户）。
@@ -4900,7 +5275,10 @@ pub mod elems {
     /// block 256。见 `cu/elems/hc_inject_f16.cu` 头注（溯源 Strata gr.hpp）。
     pub fn hc_inject(dt: DType, t: usize, hc: usize) -> KernelPick {
         assert!(matches!(dt, DType::F16), "owl_hc_inject 仅有 f16 变体");
-        assert!(hc == 4, "hc_inject 融合核是 hc==4 专用（4 个累加器编译期展开）");
+        assert!(
+            hc == 4,
+            "hc_inject 融合核是 hc==4 专用（4 个累加器编译期展开）"
+        );
         KernelPick::of::<crate::ops::elems::HcInjectF16>(Shape {
             grid: (t as u32, 1, 1),
             block: (256, 1, 1),
@@ -4913,10 +5291,11 @@ pub mod elems {
     pub fn hc_mix_gate_inject(dt: DType, t: usize, h: usize) -> KernelPick {
         assert!(matches!(dt, DType::F16), "hc_mix_gate_inject 仅有 f16 变体");
         assert!(t >= 1 && h >= 1, "hc_mix_gate_inject 要求 t,h >= 1");
-        // ⚠ **列段宽必须与核内一致**（2026-12-12 定位）：核里 `col = (t > 16) ? 512 : 256`
-        // （decode/verify 档一列一线程；prefill 档 8 列/线程），grid.y 若固定按 512
-        // 算，t ≤ 16 时只覆盖前 h/2 列 ⇒ 另一半 `mixed` 仍是 uninit（TP2 上
-        // `up_mix` 不可用、落本核时 = 整段乱码）。
+        // ⚠ **列段宽必须与核内 `HC_MIX_INJ_COL` 的分档一致**：核里
+        // `col = (t > 16) ? 512 : 256`（decode/verify 档一列一线程；prefill 档
+        // 8 列/线程）。**2026-12-13 修**：此前 grid.y 一律按 512 算 ⇒ t ≤ 16 时
+        // 只覆盖前 h/2 列，另一半 `mixed` 从未写过（uninit）；台子 5120/10240、
+        // F3 金标 1024/2048、TP2 上 `up_mix` 即此（整段乱码）。
         let col = if t > 16 { 512usize } else { 256usize };
         KernelPick::of::<crate::ops::elems::HcMixGateInjectF16>(Shape {
             grid: (t as u32, h.div_ceil(col) as u32, 1),
@@ -5118,6 +5497,40 @@ pub mod elems {
     }
 
     /// `aux = [experts, slots, top_k]`；grid = E，block = 256（warp 整数）。
+
+    /// 单 CTA dispatch+off 融合（2026-12-13）：grid=(1,1,1)、block 256。
+
+    /// 控制面融合（2026-12-13）：grid=(T,1,1)、block 256。
+
+    /// rank 版 plan（2026-12-13）：grid=(1,1,1)、block 256；n≤64、e≤blockDim。
+    pub fn moe_rank_plan_f32(n: usize, e: usize, k: usize) -> KernelPick {
+        assert!(
+            n >= 1 && n <= 64 && k >= 1 && e <= 1024,
+            "moe_rank_plan 形状越界"
+        );
+        KernelPick::of::<crate::ops::elems::MoeRankPlanF32>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+    pub fn moe_route_plan_f32(tokens: usize) -> KernelPick {
+        assert!(tokens >= 1, "moe_route_plan: tokens 必须 >= 1");
+        KernelPick::of::<crate::ops::elems::MoeRoutePlanF32>(Shape {
+            grid: (tokens as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+    pub fn moe_dispatch_off_f32(slots: usize, experts: usize, k: usize) -> KernelPick {
+        assert!(slots >= 1 && k >= 1, "moe_dispatch_off: slots/k 必须 >= 1");
+        KernelPick::of::<crate::ops::elems::MoeDispatchOffF32>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn moe_dispatch_f32(experts: usize, slots: usize, top_k: usize) -> KernelPick {
         assert!(
             (1..=MOE_ROUTER_MAX_E).contains(&experts),
@@ -5255,6 +5668,19 @@ pub mod elems {
     }
 
     /// half 部分旋转(rope;一 token 一 block,block 128)
+
+    /// q/k 双路 rope（2026-12-13；grid=tokens、block 128）
+    pub fn rope_dual(dt: DType, tokens: usize) -> KernelPick {
+        assert!(
+            matches!(dt, DType::F16),
+            "rope_dual 只有 f16 档（得 {dt:?}）"
+        );
+        KernelPick::of::<crate::ops::elems::RopeHalfPartialDualF16>(Shape {
+            grid: (tokens as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
     pub fn rope(dt: DType, tokens: usize) -> KernelPick {
         // **decode 小 t 的 head 切分档**（2026-12-13 W15）：基线核 `grid=(tokens,1)`
         // ⇒ decode（t≤8）只有 8 个 CTA、6.5 µs 里几乎全是延迟。`tokens ≤ 8` 时
@@ -5485,11 +5911,18 @@ mod tests {
     fn recurrence_smem_contract() {
         // kd=128 ⇒ **快路**(2 列/warp ⇒ x 步长 16);smem 契约保持原值(快路不用,
         // legacy 回落时才是真契约 —— 同一个入口,故仍按 (4·kd+4)·4 传)
-        let p = gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1);
+        // 长 T（prefill 档）恒走 `_cols2`（屏障与 T 无关）
+        let p = gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1, 512);
         assert_eq!(p.name, "owl_gdn_recurrence_varlen_gqa_f16");
         assert_eq!(p.shape.grid, (8, 16, 1), "快路:ceil(128/16)");
-        assert_eq!(p.shape.block, (32, 8, 1));
+        assert_eq!(p.shape.block, (32, 4, 1));
         assert_eq!(p.shape.smem, (4 * 128 + 4) * 4);
+        // 短 T（decode/verify 档 ⇒ lane=列体；2026-12-13）
+        let c = gdn::recurrence_varlen_gqa(DType::F16, 128, 16, 128, 1, 3);
+        assert_eq!(c.name, "owl_gdn_recurrence_cols_f16");
+        assert_eq!(c.shape.grid, (4, 16, 1), "列体:vd/32");
+        assert_eq!(c.shape.block, (32, 4, 1));
+        assert_eq!(c.shape.smem, 0);
     }
 
     /// **路由一致性门**(2026-10-19 P1.4):host 的 grid 步长必须与核内
@@ -5502,6 +5935,8 @@ mod tests {
             (128usize, 128usize, true, 8u32), // 27B TP2 每 rank nv=24 · 4 行/线
             (128, 64, true, 4),               // 假设的窄 v 维(vd 偶数)
             (128, 1, false, 1),               // vd 奇 ⇒ 回落 legacy
+            (128, 8, false, 1),               // 2026-12-10:非 8·C 整块 ⇒ legacy
+            (128, 48, true, 3),               // 8·C 整块(48 = 16·3)
             (64, 128, false, 16),             // kd≠128 ⇒ 回落 legacy
             (128, 256, true, 16),
         ];
@@ -5511,7 +5946,8 @@ mod tests {
                 fast,
                 "判据 kd={kd} vd={vd}"
             );
-            let p = gdn::recurrence_varlen_gqa(DType::F16, vd, 16, kd, 1);
+            // 长 T 档 = `_cols2` 几何（本表的判据面）
+            let p = gdn::recurrence_varlen_gqa(DType::F16, vd, 16, kd, 1, 512);
             assert_eq!(p.shape.grid.0, gx, "grid.x kd={kd} vd={vd}");
             // 覆盖性:快路须 ≥ vd/2 组(每组 2 列),legacy 须 ≥ vd 列
             let covered = if gdn::recurrence_varlen_gqa_fast(kd, vd) {

@@ -253,13 +253,8 @@ impl Embedding {
             // **层声明规则覆盖**(与 `Linear::layout` 同律):键表默认
             // `Replicate`(lm_head 不切),词表切档必须显式覆盖成 `UniformCol`
             // —— 否则两 rank 读同一段。
-            let ops = h.q.layout_as_i8_row(
-                "lm_head.weight",
-                h.rows,
-                self.d_dim,
-                &h.s,
-                ctx,
-            );
+            let ops =
+                h.q.layout_as_i8_row("lm_head.weight", h.rows, self.d_dim, &h.s, ctx);
             return Some(if h.rule != crate::plan::rules::rule_of("lm_head") {
                 ops.with_rule(h.rule)
             } else {
@@ -337,6 +332,56 @@ impl Embedding {
     }
 
     pub fn lm_head_matmul(&self, hidden: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
+        self.lm_head_matmul_cap(hidden, arms, 0)
+    }
+
+    /// **子集头**（Strata `set_head_rows` 同构）：只算前 `rows_cap` 行
+    /// （0 = 全表）。仅接 `head_i8` + `tokens = 1`（草稿链每步正是 m=1）；
+    /// 其它情形**响亮毒化**，不静默回退全表。
+    ///
+    /// 判据：head rows 是 token id 顺序 ⇒ 前 N 行的 argmax 直接就是真 token id
+    /// （与 Strata 的 `--mtp-vocab N` 一致，无需 id 映射表）。
+    pub fn lm_head_matmul_cap(
+        &self,
+        hidden: &TensorOps,
+        arms: &crate::env::GgufEnv,
+        rows_cap: usize,
+    ) -> TensorOps {
+        if let Some(h) = &self.head_i8 {
+            if rows_cap > 0 && rows_cap < h.rows {
+                let sh = hidden.shape();
+                let tokens: usize = sh[..sh.len() - 1].iter().product();
+                if tokens != 1 {
+                    return TensorOps::poisoned(
+                        hidden.dtype,
+                        vec![tokens, rows_cap],
+                        format!("lm_head_matmul_cap: 子集头只接 m=1（得 tokens={tokens}）"),
+                    );
+                }
+                let kern = match hidden.dtype {
+                    crate::tensor::Dtype::BF16 => crate::ops::SemanticKernel::GemvI8wBf16,
+                    crate::tensor::Dtype::F16 => crate::ops::SemanticKernel::GemvI8wF16,
+                    other => {
+                        return TensorOps::poisoned(
+                            hidden.dtype,
+                            vec![1, rows_cap],
+                            format!("lm_head_matmul_cap: 激活 dtype 只接 f16/bf16，得 {other:?}"),
+                        )
+                    }
+                };
+                let call = TensorOps::call(kern)
+                    .arg(&h.q.decl())
+                    .arg(&h.s.decl())
+                    .arg(hidden)
+                    .arg_i32(rows_cap as i32)
+                    .arg_i32(self.d_dim as i32);
+                let mt = owl_kernels::driver::elems::gemv_i8w_needs_tokens(rows_cap, self.d_dim, 1);
+                let call = if mt { call.arg_i32(1) } else { call };
+                return call
+                    .aux(&[rows_cap, self.d_dim, 1])
+                    .with_shape(hidden.dtype, vec![1, rows_cap]);
+            }
+        }
         // ⚠️ **分支键 = `lm_head.is_none()`(tied 事实),不是 `gguf_ty`**
         // (2026-10-19 27B 实测定谳):`gguf_ty` 说的是"**表**是不是量化块",
         // 而 tied/untied 说的是"**头**用不用这张表" —— 两件事正交。
@@ -459,7 +504,8 @@ impl Embedding {
                 .arg_i32(h.rows as i32)
                 .arg_i32(self.d_dim as i32);
             // 多 token 核多一个 tokens 标量槽;driver 的几何门是唯一判据,模型侧不另立。
-            let mt = !a16tc && owl_kernels::driver::elems::gemv_i8w_mt_eligible(h.rows, tokens);
+            let mt = !a16tc
+                && owl_kernels::driver::elems::gemv_i8w_needs_tokens(h.rows, self.d_dim, tokens);
             let call = if mt || a16tc {
                 call.arg_i32(tokens as i32)
             } else {

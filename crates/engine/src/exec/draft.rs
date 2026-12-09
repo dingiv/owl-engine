@@ -289,6 +289,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         bank: &mut Store,
         sid: u64,
         hid: &Bytes,
+        hid_width: usize,
         t_rows: usize,
         ids: &[u32],
         base: usize,
@@ -324,7 +325,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .flat_map(|v| (*v as f32).to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let hid_view = TensorOps::of_block(hid.id, d.dtype, vec![t_rows, d.hidden]);
+        let hid_view = TensorOps::of_block(hid.id, d.dtype, vec![t_rows, hid_width]);
         let pos_t = TensorOps::from_host(
             Dtype::F32,
             vec![t_rows],

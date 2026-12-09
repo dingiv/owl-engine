@@ -222,7 +222,7 @@ fn moe_w4_verify_t8_bench() {
     let dn_gemv_pick =
         owl_kernels::driver::elems::moe_expert_gemv_w4a16_f16(SLOTS, H, I, I / 32, ACTIVE);
     let qsplit = owl_kernels::driver::elems::gemv_w4a16_qsplit(I);
-    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(I);
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(I, 40, H);
     for _ in 0..5 {
         fire(
             &mut res,

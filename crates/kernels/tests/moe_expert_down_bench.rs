@@ -13,11 +13,39 @@ use std::sync::Arc;
 const SRC_V1: &str = include_str!("../cu/elems/moe_expert_w4a16.cu");
 const ENTRY_V1: &str = "owl_moe_expert_gemm_w4a16_f16";
 const SRC_V2: &str = include_str!("../cu/elems/moe_expert_w4a16_v2.cu");
+const SRC_FAM: &str = include_str!("../cu/elems/w4a16_mm.cu");
 const ENTRY_V2: &str = "owl_moe_expert_gemm_w4a16_v2_f16";
+
+fn compile_defs(
+    ctx: &Arc<CudaContext>,
+    src: &'static str,
+    entry: &str,
+    defs: &[&str],
+) -> CudaFunction {
+    let src: &str = Box::leak(
+        src.replace("#include <cstdint>", "typedef unsigned int uint32_t;")
+            .into_boxed_str(),
+    );
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(
+        src,
+        cudarc::nvrtc::CompileOptions {
+            arch: Some("compute_86".into()),
+            include_paths: vec!["/usr/local/cuda/include".into()],
+            options: defs.iter().map(|d| format!("-D{d}")).collect(),
+            ..Default::default()
+        },
+    )
+    .expect("nvrtc");
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
+}
 
 fn compile(ctx: &Arc<CudaContext>, src: &'static str, entry: &str) -> CudaFunction {
     let src: &str = Box::leak(
-        src.replace("#include <cstdint>", "typedef unsigned int uint32_t;").into_boxed_str(),
+        src.replace("#include <cstdint>", "typedef unsigned int uint32_t;")
+            .into_boxed_str(),
     );
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         src,
@@ -28,7 +56,10 @@ fn compile(ctx: &Arc<CudaContext>, src: &'static str, entry: &str) -> CudaFuncti
         },
     )
     .expect("nvrtc");
-    ctx.load_module(ptx).expect("module").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
 }
 
 /// **dense 小矩阵形状对拍**（2026-12-08）：把 Qwen4 dense 主干里的**小** W4A16 矩阵
@@ -88,10 +119,21 @@ fn moe_expert_down_dense_shapes() {
         let mut launch = || unsafe {
             stream
                 .launch_builder(&f)
-                .arg(&xp).arg(&op).arg(&wp).arg(&sp).arg(&zp)
-                .arg(&5i32).arg(&(rows as i32)).arg(&(cols as i32)).arg(&(groups as i32)).arg(&1i32)
-                .arg(&rmp).arg(&srp).arg(&yp)
-                .arg(&0i32).arg(&0i32)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&5i32)
+                .arg(&(rows as i32))
+                .arg(&(cols as i32))
+                .arg(&(groups as i32))
+                .arg(&1i32)
+                .arg(&rmp)
+                .arg(&srp)
+                .arg(&yp)
+                .arg(&0i32)
+                .arg(&0i32)
                 .launch(LaunchConfig {
                     grid_dim: ((rows / 32) as u32, 1, 1),
                     block_dim: (128, 1, 1),
@@ -99,12 +141,16 @@ fn moe_expert_down_dense_shapes() {
                 })
                 .expect("launch");
         };
-        for _ in 0..5 { launch(); }
+        for _ in 0..5 {
+            launch();
+        }
         stream.synchronize().unwrap();
         let mut best = f64::MAX;
         for _ in 0..5 {
             let t0 = std::time::Instant::now();
-            for _ in 0..200 { launch(); }
+            for _ in 0..200 {
+                launch();
+            }
             stream.synchronize().unwrap();
             best = best.min(t0.elapsed().as_secs_f64());
         }
@@ -130,7 +176,7 @@ fn moe_expert_down_bench() {
     eprintln!("[moe-down] device = {}", ctx.name().unwrap_or_default());
 
     const H: usize = 2048; // rows（输出）
-    const I: usize = 512;  // cols（K）
+    const I: usize = 512; // cols（K）
     const E: usize = 256;
     let groups = I / 32;
 
@@ -189,15 +235,28 @@ fn moe_expert_down_bench() {
     let mut out_by_variant: Vec<(String, Vec<u16>)> = Vec::new();
     for (label, src, entry, bn, threads) in variants {
         let f = compile(&ctx, src, entry);
-        let occ = f.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None).unwrap_or(0);
+        let occ = f
+            .occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)
+            .unwrap_or(0);
         let gx = (H / bn) as u32;
         let launch = |n: i32, e: i32, scatter: i32, gsrc: i32| unsafe {
             stream
                 .launch_builder(&f)
-                .arg(&xp).arg(&op).arg(&wp).arg(&sp).arg(&zp)
-                .arg(&n).arg(&(H as i32)).arg(&(I as i32)).arg(&(groups as i32)).arg(&e)
-                .arg(&rmp).arg(&scp).arg(&yp)
-                .arg(&scatter).arg(&gsrc)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&n)
+                .arg(&(H as i32))
+                .arg(&(I as i32))
+                .arg(&(groups as i32))
+                .arg(&e)
+                .arg(&rmp)
+                .arg(&scp)
+                .arg(&yp)
+                .arg(&scatter)
+                .arg(&gsrc)
                 .launch(LaunchConfig {
                     grid_dim: (gx, e as u32, 1),
                     block_dim: (threads, 1, 1),
@@ -249,6 +308,169 @@ fn moe_expert_down_bench() {
             }
         }
     }
+    // ── 家族核（w4a16_mm.cu）：NT 个列 tile/CTA，dequant 落 smem + f16 位型技巧 ──
+    {
+        let v2_out = out_by_variant[1].1.clone();
+        let mut fam_out: Vec<(usize, Vec<u16>, f64)> = Vec::new();
+        let fam_smem = |bk: usize| ((32 * (bk + 8) + 8 * (bk + 8)) * 2) as u32;
+        for (nt, defs, bk) in [
+            (1usize, &[] as &[&str], 256usize),
+            (2, &[], 256),
+            (1, &["FAM_BK=128"], 128),
+            (2, &["FAM_BK=128"], 128),
+        ] {
+            let f = compile_defs(&ctx, SRC_FAM, "owl_w4a16_mm_grouped_f16", defs);
+            let smem = fam_smem(bk);
+            let gx = (H / (32 * nt)) as u32;
+            let launch = |n: i32, e: i32| unsafe {
+                stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&op)
+                    .arg(&wp)
+                    .arg(&sp)
+                    .arg(&zp)
+                    .arg(&n)
+                    .arg(&(H as i32))
+                    .arg(&(I as i32))
+                    .arg(&(groups as i32))
+                    .arg(&e)
+                    .arg(&scp)
+                    .arg(&0u64) // src_row=scp（恒等），ids=null ⇒ 用 blockIdx.y
+                    .arg(&yp)
+                    .arg(&(nt as i32))
+                    .launch(LaunchConfig {
+                        grid_dim: (gx, e as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: smem,
+                    })
+                    .expect("launch fam");
+            };
+            let n = 5usize * 8;
+            set_off(&stream, 34, n);
+            // ids = nullptr 语义：用 blockIdx.y 当 expert ⇒ 传 rmp 会错，改为传零指针
+            for _ in 0..5 {
+                launch(n as i32, 34);
+            }
+            stream.synchronize().unwrap();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 {
+                    launch(n as i32, 34);
+                }
+                stream.synchronize().unwrap();
+                best = best.min(t0.elapsed().as_secs_f64());
+            }
+            let us = best * 1e6 / 100.0;
+            let bytes = 34.0 * (H * I / 2) as f64;
+            let mut got = vec![0u16; 64 * H];
+            stream.memcpy_dtoh(&d_y, &mut got).unwrap();
+            got.truncate(n * H);
+            let diff = v2_out
+                .iter()
+                .zip(got.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            eprintln!(
+                "[moe-down] fam NT={nt} BK={bk} grid={gx}×34: {us:6.2} µs ⇒ {:5.1} GB/s ({:4.1}%) · 对 v2 不同 {diff}/{}",
+                bytes / (us * 1e-6) / 1e9,
+                bytes / (us * 1e-6) / 936e9 * 100.0,
+                v2_out.len()
+            );
+            fam_out.push((nt, got, us));
+        }
+        for (nt, got, _) in &fam_out {
+            let diff = v2_out
+                .iter()
+                .zip(got.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(diff, 0, "fam NT={nt} 必须与 v2 逐字节同");
+        }
+    }
+    // ── v2 几何扫参（down 形状 k=512）：BN × BK × threads ──
+    {
+        let v2_out = out_by_variant[1].1.clone();
+        // ⚠ BN/THREADS 不能扫：body 的 warp 映射写死 4 warp × 8 行（BN=32）
+        let sweep: [(&str, &[&str], usize, usize, u32); 6] = [
+            ("BK256", &[], 32, 128, 128),
+            ("BK256/MIN8", &["GUD_MINBLOCKS=8"], 32, 128, 128),
+            ("BK256/MIN10", &["GUD_MINBLOCKS=10"], 32, 128, 128),
+            ("BK256/MIN12", &["GUD_MINBLOCKS=12"], 32, 128, 128),
+            ("BK128", &["GUD_BK=128"], 32, 128, 128),
+            (
+                "BK128/MIN12",
+                &["GUD_BK=128", "GUD_MINBLOCKS=12"],
+                32,
+                128,
+                128,
+            ),
+        ];
+        for (label, defs, bn, threads, block) in sweep {
+            let f = compile_defs(&ctx, SRC_V2, ENTRY_V2, defs);
+            let occ = f
+                .occupancy_max_active_blocks_per_multiprocessor(block, 0, None)
+                .unwrap_or(0);
+            let gx = (H / bn) as u32;
+            let launch = |n: i32, e: i32| unsafe {
+                stream
+                    .launch_builder(&f)
+                    .arg(&xp)
+                    .arg(&op)
+                    .arg(&wp)
+                    .arg(&sp)
+                    .arg(&zp)
+                    .arg(&n)
+                    .arg(&(H as i32))
+                    .arg(&(I as i32))
+                    .arg(&(groups as i32))
+                    .arg(&e)
+                    .arg(&rmp)
+                    .arg(&scp)
+                    .arg(&yp)
+                    .arg(&0i32)
+                    .arg(&1i32)
+                    .launch(LaunchConfig {
+                        grid_dim: (gx, e as u32, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .expect("launch sweep");
+            };
+            let n = 40usize;
+            set_off(&stream, 34, n);
+            for _ in 0..5 {
+                launch(n as i32, 34);
+            }
+            stream.synchronize().unwrap();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 {
+                    launch(n as i32, 34);
+                }
+                stream.synchronize().unwrap();
+                best = best.min(t0.elapsed().as_secs_f64());
+            }
+            let us = best * 1e6 / 100.0;
+            let bytes = 34.0 * (H * I / 2) as f64;
+            let mut got = vec![0u16; 64 * H];
+            stream.memcpy_dtoh(&d_y, &mut got).unwrap();
+            got.truncate(n * H);
+            let diff = v2_out
+                .iter()
+                .zip(got.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            eprintln!(
+                "[moe-down] sweep {label} CTA/SM={occ} grid={gx:3}×34: {us:6.2} µs ⇒ {:5.1} GB/s ({:4.1}%) · 差 {diff}",
+                bytes / (us * 1e-6) / 1e9,
+                bytes / (us * 1e-6) / 936e9 * 100.0
+            );
+            let _ = threads;
+        }
+    }
     if out_by_variant.len() == 2 {
         let (ta, a) = &out_by_variant[0];
         let (tb, b) = &out_by_variant[1];
@@ -262,7 +484,10 @@ fn moe_expert_down_bench() {
                 );
             }
         }
-        eprintln!("[moe-down] 对拍 {ta} vs {tb}: 不同 {diff}/{} 元素, max|Δ|={worst:.3e}", a.len());
+        eprintln!(
+            "[moe-down] 对拍 {ta} vs {tb}: 不同 {diff}/{} 元素, max|Δ|={worst:.3e}",
+            a.len()
+        );
         assert_eq!(diff, 0, "v2 必须与 v1 逐位一致（同一 k 序、同一 f16 舍入）");
     }
 }
@@ -280,7 +505,10 @@ fn moe_v2_gu_shape_probe() {
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
     let bn16 = std::env::var("MOE_BN16").ok().as_deref() == Some("1");
-    let bk = std::env::var("MOE_BK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+    let bk = std::env::var("MOE_BK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256);
     let src: &'static str = if bn16 || bk != 256 {
         let mut src = SRC_V2.to_string();
         if bn16 {
@@ -305,7 +533,9 @@ fn moe_v2_gu_shape_probe() {
     let x: Vec<u16> = (0..N * COLS)
         .map(|i| half::f16::from_f32(((i % 89) as f32 / 89.0) - 0.5).to_bits())
         .collect();
-    let w: Vec<u8> = (0..E * ROWS * (COLS / 2)).map(|i| (i as u8) ^ 0xA5).collect();
+    let w: Vec<u8> = (0..E * ROWS * (COLS / 2))
+        .map(|i| (i as u8) ^ 0xA5)
+        .collect();
     let s: Vec<u16> = (0..E * ROWS * GROUPS)
         .map(|i| half::bf16::from_f32(0.01 + (i % 7) as f32 * 1e-4).to_bits())
         .collect();
@@ -344,11 +574,21 @@ fn moe_v2_gu_shape_probe() {
     let launch = || unsafe {
         stream
             .launch_builder(&f)
-            .arg(&xp).arg(&op).arg(&wp).arg(&sp).arg(&zp)
-            .arg(&(N as i32)).arg(&(ROWS as i32)).arg(&(COLS as i32))
-            .arg(&(GROUPS as i32)).arg(&(D as i32))
-            .arg(&rmp).arg(&srp).arg(&yp)
-            .arg(&0i32).arg(&0i32)
+            .arg(&xp)
+            .arg(&op)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp)
+            .arg(&(N as i32))
+            .arg(&(ROWS as i32))
+            .arg(&(COLS as i32))
+            .arg(&(GROUPS as i32))
+            .arg(&(D as i32))
+            .arg(&rmp)
+            .arg(&srp)
+            .arg(&yp)
+            .arg(&0i32)
+            .arg(&0i32)
             .launch(LaunchConfig {
                 grid_dim: ((ROWS / if bn16 { 16 } else { 32 }) as u32, D as u32, 1),
                 block_dim: (if bn16 { 64 } else { 128 }, 1, 1),
@@ -356,12 +596,16 @@ fn moe_v2_gu_shape_probe() {
             })
             .expect("launch");
     };
-    for _ in 0..5 { launch(); }
+    for _ in 0..5 {
+        launch();
+    }
     stream.synchronize().unwrap();
     let mut best = f64::MAX;
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
-        for _ in 0..100 { launch(); }
+        for _ in 0..100 {
+            launch();
+        }
         stream.synchronize().unwrap();
         best = best.min(t0.elapsed().as_secs_f64());
     }

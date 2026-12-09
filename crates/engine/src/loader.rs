@@ -238,6 +238,9 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     vision: bool,
     /// 视觉塔线性层 GEMM 档（`[vision] gemm`;F16 = cuBLASLt f16）
     vision_gemm: owl_models::layers::vision::VisionGemm,
+    /// **Qwen4 MTP 头装载**（`spec.draft = mtp`；false = 不建/不装，DFlash2 档零开销）
+    /// 检查点目录档（`spec.draft = mtp` ⇒ `ctx.mtp`）；GGUF 档走 `build_mtp`。
+    mtp: bool,
     /// GGUF 视觉塔单文件(`[vision] path`;None = 同目录唯一候选)
     mmproj: Option<std::path::PathBuf>,
     /// MTP 头覆盖路径(目录或 `.gguf`;None = 检查点自带)
@@ -278,6 +281,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             head_plan: QuantPlan::F16,
             dense_plan: QuantPlan::F16,
             build_mtp: false,
+            mtp: false,
         }
     }
 
@@ -291,6 +295,13 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     /// MTP 头覆盖(`[model].mtp_dir`;None = 检查点自带)
     pub fn mtp_override(mut self, p: Option<std::path::PathBuf>) -> Self {
         self.mtp_override = p;
+        self
+    }
+
+    /// **Qwen4 MTP 头装载**（`spec.draft = mtp`；与主权重同一源，必须在
+    /// `eval_load` 之前建好）。
+    pub fn mtp(mut self, on: bool) -> Self {
+        self.mtp = on;
         self
     }
 
@@ -418,6 +429,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             debug_tap: self.load.debug_tap,
             staging_mb: self.load.staging_mb,
             dump: self.load.dump,
+            mtp: false,
         }
     }
 
@@ -897,7 +909,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         };
         let local = cfg.sharded(self.slice.0, self.slice.1)?;
         let dtype = owl_iface::contract::Dtype::F16;
-        let ctx = self.shard_ctx(dtype);
+        let mut ctx = self.shard_ctx(dtype);
+        ctx.mtp = self.mtp;
         let paged_for_build = paged.clone();
         // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
         let gguf_spec = match &gguf_src {
@@ -1027,6 +1040,15 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 attach_cpu_share(&mut runtime, cpu, self.slice.0)?;
             }
             qmodel.attach_paged(runtime)?;
+        }
+        // **MTP 的专家 bank**：GGUF 档已在上面（`build_qwen4_mtp_bank_gguf`）
+        // 由 `Qwen4Mtp::attach_paged` 挂好；检查点目录档的 MTP 头在**本合并**
+        // 中随 C 线的同族实现一起退出（D 只有 GGUF MTP 一套，见合并提交说明）。
+        if self.mtp && qmodel.mtp.is_none() {
+            owl_shared::log_warn!(
+                "boot",
+                "spec.draft = mtp 但模型没有 MTP 头（检查点缺 mtp.* / 本档未接线）"
+            );
         }
         let bytes: usize = manifest
             .entries()

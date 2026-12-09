@@ -53,9 +53,28 @@ impl LockInfo {
     }
 }
 
-/// 进程存活判据(Linux;`/proc` 不存在 = 死)
+/// 进程存活判据(Linux)。
+///
+/// `/proc/<pid>` 存在 **不等于** 活着：僵尸进程（state=Z，已退出只差父进程
+/// 回收）的 `/proc` 条目仍在 ⇒ 旧实现会把它的卡锁当活锁，永远清不掉。
+/// 2026-12-12 实测踩过三次（42:00 连报“候选全部被占”而 nvidia-smi 空卡）。
+/// 这里直接读 `/proc/<pid>/stat` 的 state 字段（comm 可能含空格/括号 ⇒ 取
+/// 最后一个 ')' 之后的第一个字符）。
 pub fn pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    if pid == 0 {
+        return false;
+    }
+    let raw = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let Some((_, rest)) = raw.rsplit_once(')') else {
+        return false;
+    };
+    !matches!(
+        rest.trim_start().chars().next(),
+        Some('Z') | Some('X') | Some('x')
+    )
 }
 
 /// 缺省锁目录(`OWL_GPU_LOCK_DIR` 覆盖)
@@ -239,6 +258,37 @@ mod tests {
         let d = std::env::temp_dir().join(format!("owl_gpu_lock_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// 僵尸进程不算活（否则它的卡锁永远清不掉；2026-12-12 实测三次）。
+    #[test]
+    fn zombie_pid_is_not_alive() {
+        assert!(pid_alive(std::process::id()), "自己必须算活");
+        // 长子进程并**不 wait** ⇒ 退出后是僵尸（/proc 条目还在）。
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        // 等它真的退出（最多 2s；不 wait，保持僵尸态）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let st = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if st
+                .rsplit_once(')')
+                .map(|(_, r)| r.trim_start().starts_with('Z'))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.wait();
+                panic!("子进程 {pid} 2s 内未进入僵尸态（stat={st:?}）");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!pid_alive(pid), "僵尸 {pid} 必须判死");
+        let _ = child.wait();
+        assert!(!pid_alive(pid), "回收后必须判死");
     }
 
     /// 取锁 → 同卡二次取锁被拒(带持有者)→ Drop 后可再取(优雅释放)

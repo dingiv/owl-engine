@@ -413,15 +413,12 @@ pub enum EmbedQuant {
 
 /// 稠密主干计划由 `[model] quant` 派生（唯一真源；不再有 `dense_quant` 配置键）。
 pub fn dense_quant_of(quant: QuantScheme, format: ModelFormat) -> DenseQuant {
-    if format == ModelFormat::Qwen4
-        && matches!(quant, QuantScheme::W4a16 | QuantScheme::W4a8)
-    {
+    if format == ModelFormat::Qwen4 && matches!(quant, QuantScheme::W4a16 | QuantScheme::W4a8) {
         DenseQuant::W4a16
     } else {
         DenseQuant::F16
     }
 }
-
 
 /// **主干量化方案**(model.quant;2026-10-17 由 `w4a8: bool` 升格 ——
 /// 量化方案是一等配置面,同 [`HeadQuant`] 先例)。
@@ -1693,6 +1690,13 @@ pub struct SpecCfg {
     /// 头块弱匹配所需的草稿一致性：`match_len >= nmin && agree >= lookup_agree`。
     /// vLLM 缺省 0（不要求一致，与 nstrong=nmin 配合）。
     pub lookup_agree: usize,
+    /// **lookup 接管草稿头（二选一档）**：强后缀命中（`match_len >=
+    /// lookup_nstrong`）时**跳过 DFlash2 的收割面**（不读 `sel` 槽），草稿
+    /// 直接用后缀的后继 token（不足 depth 位按提案周期补齐）；未命中仍走
+    /// DFlash2（含既有融合档）。propose 图**仍然发射**（草稿 KV 链依赖它），
+    /// 省的是 D2H 等待（`spec.propose.read_sel`）而不是 GPU 计算。
+    /// 前提 `lookup = true`；缺省 false（旧档逐字节不变）。
+    pub lookup_skip_propose: bool,
     /// **MTP 草稿注意力的滑动窗口(token;0 = 关闭,走全上下文)**。
     /// 只作用于 MTP draft 的读;target verify 始终全上下文。
     /// 页粒度由运行时按 `StatePool::geom.page` 向上取整;启动日志打印
@@ -2484,6 +2488,7 @@ impl Default for SpecCfg {
             lookup_nmax: 12,
             lookup_nstrong: 6,
             lookup_agree: 0,
+            lookup_skip_propose: false,
             mtp_window: 0,
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
@@ -3410,6 +3415,13 @@ impl OwlConfig {
         // 不留给运行期静默 no-op。
         // **DFlash2 lookup 自洽**(2026-10-22):只服务 DFlash2;nmin/nmax/
         // nstrong/agree 的代数关系在配置面先拒，boot 再按实际裁决模式兜底。
+        // **二选一档**(2026-12-12):`lookup_skip_propose` 只在 lookup 之上加
+        // "强匹配接管收割面"，单独打开没有后缀源 ⇒ 配置面响亮拒。
+        if self.spec.lookup_skip_propose && !self.spec.lookup {
+            return Err(
+                "[spec] lookup_skip_propose = true 需要 lookup = true（后缀是草稿源）".to_string(),
+            );
+        }
         if self.spec.lookup {
             if self.spec.depth == 0 {
                 return Err("[spec] lookup = true 但 depth = 0（无投机可查）".to_string());
@@ -3737,8 +3749,7 @@ impl OwlConfig {
         // 禁止 int4。枚举保留给历史配置解析，但配置门一律拒。
         if matches!(self.model.head_quant, HeadQuant::RtnInt4G32) {
             return Err(
-                "[model] head_quant = rtn-int4-g32 已禁用：lm_head 最低 q8（int8/F16）"
-                    .to_string(),
+                "[model] head_quant = rtn-int4-g32 已禁用：lm_head 最低 q8（int8/F16）".to_string(),
             );
         }
 
@@ -4162,7 +4173,10 @@ mod tests {
         assert_eq!(arm("verify_arm = \"fi\""), Fi);
         assert_eq!(arm("verify_arm = \"xqa\""), Xqa);
         // 旧臂名已退役：`v2` 改成 `owlv2`，`prefill` 不是 verify 臂。
-        for old in ["[kernel]\ndecode_arm = \"v2\"\n", "[kernel]\nverify_arm = \"prefill\"\n"] {
+        for old in [
+            "[kernel]\ndecode_arm = \"v2\"\n",
+            "[kernel]\nverify_arm = \"prefill\"\n",
+        ] {
             let e = OwlConfig::from_toml_str(old).expect_err("旧臂名必须拒启");
             assert!(
                 e.contains("unknown variant"),

@@ -185,6 +185,8 @@ lookup_nmin = 6
 lookup_nmax = 12
 lookup_nstrong = 6
 lookup_agree = 0
+# 强后缀命中时跳过 DFlash2 收割面（二选一档；需 lookup = true）
+lookup_skip_propose = false
 # MTP 草稿窗口 / sink / 生效 ctx
 mtp_window = 0
 mtp_sink = 64
