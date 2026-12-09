@@ -735,6 +735,9 @@ async fn law_check<D: crate::contract::DeviceClient>(
             Dtype::F16 => half::f16::from_le_bytes([c[0], c[1]]).to_f32(),
             Dtype::BF16 => half::bf16::from_le_bytes([c[0], c[1]]).to_f32(),
             Dtype::F32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+            // 索引表（selection/valid）也要能查：按值看 min/max 与块 id。
+            Dtype::U32 => u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32,
+            Dtype::U8 => c[0] as f32,
             _ => return Ok(()),
         };
         if v.is_finite() {
@@ -775,7 +778,7 @@ async fn law_check<D: crate::contract::DeviceClient>(
         );
     }
     // ── 输入块账（命中即打；用来分辨"输入脏"还是"输出没写对"）──
-    if nonfinite > 0 {
+    if nonfinite > 0 || owl_shared::env_reader::flag("OWL_LAW_DUMP_IN") {
         let mut line = String::from("[law]   入参:");
         for (i, (b, dt, nelem)) in parents.iter().enumerate() {
             // 权重/常量叶子的句柄 `len` 恒 0（线格式只带 dtype/rank）⇒ 元素数
@@ -797,17 +800,41 @@ async fn law_check<D: crate::contract::DeviceClient>(
                     Dtype::F16 => half::f16::from_le_bytes([c[0], c[1]]).to_f32(),
                     Dtype::BF16 => half::bf16::from_le_bytes([c[0], c[1]]).to_f32(),
                     Dtype::F32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    // **整型入参按值打印**（2026-12-14）：旧形一律当 NaN ⇒
+                    // 「U32 257 elems 全 NaN」是假象（selection/off/valid 这类
+                    // 索引表全被误报，把 A1 引到专家 GEMM 的 padding 行）。
+                    Dtype::U32 => u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32,
+                    Dtype::U8 => c[0] as f32,
                     _ => f32::NAN,
                 };
-                if v.is_finite() {
+                // 索引表用 `-1`(=u32::MAX→f32 4.29e9) 当哨兵 ⇒ 统计时跳过，
+                // 否则"真实最大下标"被哨兵吃掉（A1 定位要的就是真实最大下标）。
+                let sentinel = *dt == Dtype::U32 && v > 4.0e9;
+                if v.is_finite() && !sentinel {
                     mn = mn.min(v);
                     mx = mx.max(v);
-                } else {
+                } else if !v.is_finite() {
                     nf += 1;
                 }
                 if k < 3 {
                     head.push(format!("{v:.3e}"));
                 }
+            }
+            // **判决面落盘**（A1）：小 U32 表（valid/indptr 等）原样写到 /tmp/kdbg，
+            // 用来逐行看"哪些行不是本 chunk 的"。
+            let dumpable = (*dt == Dtype::U32 && n_el <= (1 << 21))
+                || (*dt == Dtype::F16
+                    && owl_shared::env_reader::flag("OWL_LAW_DUMP_F16")
+                    && n_el <= (4 << 20));
+            if dumpable {
+                // **TEMP A6**：加发射序号（否则同名逐 launch 覆盖，只剩最后一发）
+                static SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let sq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = std::fs::write(
+                    format!("/tmp/kdbg/law-{name}-in{i}-{}-{:05}.bin", b.id, sq),
+                    &ib,
+                );
             }
             line.push_str(&format!(
                 " #{i}({dt:?} {n_el} elems blk={} 非有限={nf} [{mn:.2e},{mx:.2e}] head={head:?})",
@@ -815,6 +842,7 @@ async fn law_check<D: crate::contract::DeviceClient>(
             ));
         }
         eprintln!("{line}");
+
     }
     Ok(())
 }
@@ -2749,3 +2777,4 @@ mod dtype_guard_tests {
         assert_eq!(got, vec![4.0, 6.0]);
     }
 }
+

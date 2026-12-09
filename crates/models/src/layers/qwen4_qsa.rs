@@ -943,9 +943,31 @@ impl Qwen4Qsa {
         }
 
         // ---- ④ paged top-k ----
+        // **压缩键的消费者必须依赖它的生产者**（A1 定谳，2026-12-15）。
+        //
+        // 解释器按"从根反推的依赖树"发射（无副作用队列）：只写缓存的核必须挂在
+        // 下游的祖先链上，否则**顺序不保证**。`prepare_compress` 的 `compressed`
+        // 输出原来只经由 `carry_update` 的 `dep` 连到 **attention**，而 indexer 读
+        // 的是**池叶** `cache.compressed` —— 叶与写者之间没有边 ⇒ 树序把 indexer
+        // 排在 compress 之前（attention 的入参里 `selection` 在 `dep` 之前），
+        // indexer 于是给**本轮还没写**的压缩行打分：
+        //   · 池没绕回时那些行里是"旧一轮写过的同样的值" ⇒ 看不出问题；
+        //   · 池绕回后行内容变了 ⇒ 同一 prompt 第 3 轮起静默漂（A1 的全部现象）；
+        //   · 把压缩池整块清零（A1 的归零实验）⇒ 又变确定。
+        //
+        // 修法 = 把**写者节点**（同一 buffer 的视图）当键入参传进去：数据流即依赖边，
+        // 不新增 ABI、不靠时序补丁。`dep` 是 compress 的输出（`comp_flat`，2-D）⇒
+        // reshape 回 4-D 池几何（reshape 是视图节点，边随之带上）。
+        // `w == 0` 的步（decode / 无完成 group）本就**不写**压缩池，仍用池叶。
+        let keys_with_edge = dep.reshape(cshape.clone());
+        let ix_keys = if w == 0 {
+            &cache.compressed
+        } else {
+            &keys_with_edge
+        };
         let (selection, valid) = qsa_gpu::indexer_select_paged(
             &q3i,
-            &cache.compressed,
+            ix_keys,
             tb.block_table_u32,
             tb.token_to_req,
             tb.visible,

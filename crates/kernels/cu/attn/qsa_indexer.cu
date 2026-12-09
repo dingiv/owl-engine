@@ -566,21 +566,30 @@ __device__ __forceinline__ void qsa_indexer_select_paged_body(
             }
         }
         // **行内紧凑**（同旧形）：tail 紧跟有效前缀（≤ compress-1 个 ⇒ 单线程即可）
+        //
+        // **写覆盖律（A1 修复，2026-12-15）**：tail 段的末端是**块内全线程同一值**
+        // `o_end`，填 -1 从 `o_end + d` 起步 ⇒ 块内 **恰好覆盖** `[o_end, W)`：
+        //   · 旧形（`for (i = o; i < W; i += blockDim)`，`o` 是**每线程**寄存器）
+        //     ⇒ 每个线程都从 `dense` 起步：`[dense+1, dense+blockDim)` 除一个
+        //     1023 步长的稀疏点外**无人写**（A1 实测 W=515 时 `[4,515)` 全漏，
+        //     漏写槽读上一任池字节 ⇒ 同一 prompt 跨 turn 漂）；
+        //   · `d == 0 ? o : o` 这种"看似分支实则同值"也挡不住 —— 必须靠 `+ d`
+        //     把所有线程错开，且 tail 槽由 thread 0 独占（否则 tail 被 -1 覆写）。
         const int complete = (pos + 1) / compress;
-        int o = dense;
+        const int tail_n = min(compress - 1, W - dense);
+        const int o_end = dense + tail_n;
         if (d == 0) {
-            for (int j = 0; j < compress - 1 && o < W; ++j, ++o) {
+            for (int j = 0; j < tail_n; ++j) {
                 const int idx = complete * compress + j;
-                selection[t * W + o] = (idx <= pos) ? idx : -1;
+                selection[t * W + dense + j] = (idx <= pos) ? idx : -1;
             }
         }
         __syncthreads();
-        for (int i = (d == 0 ? o : o); i < W; i += (int)blockDim.x) {
-            if (i >= o) {
-                selection[t * W + i] = -1;
-            }
+        for (int i = o_end + d; i < W; i += (int)blockDim.x) {
+            selection[t * W + i] = -1;
         }
-        // 有效计数：块内并行归约（同旧形的"非负计数"）
+        __syncthreads();
+        // 有效计数：块内并行归约（同旧形的"非负计数"）—— 读全局行 ⇒ 需屏障
         int nv = 0;
         for (int i = d; i < W; i += (int)blockDim.x) {
             nv += (selection[t * W + i] >= 0) ? 1 : 0;
@@ -918,7 +927,9 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
                                             s_sel, s_tmp);
     if (tid < keep) sel[t * gb + tid] = s_sel[tid];
 
-    // 展开/tail/valid（与 big 核同语义）
+    // ── 展开/tail/valid（与小核逐字相同，只是从全局 sel 读）──
+    // 写覆盖律：tail 末端 `o_end` 是全线程同一值，填 -1 从 `o_end + tid` 起步
+    // ⇒ 块内恰好覆盖 `[o_end, W)`，且 tail 槽不被 -1 踏（2026-12-15 A1）。
     const int pos = logical_pos[t];
     const int tail = compress - 1;
     const int fill_to = (W > tail) ? (W - tail) : 0;
@@ -935,17 +946,19 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
         }
     }
     const int complete = (pos + 1) / compress;
-    int o = dense;
+    const int tail_n = min(compress - 1, W - dense);
+    const int o_end = dense + tail_n;
     if (tid == 0) {
-        for (int j = 0; j < compress - 1 && o < W; ++j, ++o) {
+        for (int j = 0; j < tail_n; ++j) {
             const int idx = complete * compress + j;
-            selection[t * W + o] = (idx <= pos) ? idx : -1;
+            selection[t * W + dense + j] = (idx <= pos) ? idx : -1;
         }
     }
     __syncthreads();
-    for (int i = tid; i < W; i += (int)blockDim.x) {
-        if (i >= o) selection[t * W + i] = -1;
+    for (int i = o_end + tid; i < W; i += (int)blockDim.x) {
+        selection[t * W + i] = -1;
     }
+    __syncthreads();
     int nv = 0;
     for (int i = tid; i < W; i += (int)blockDim.x) {
         nv += (selection[t * W + i] >= 0) ? 1 : 0;
