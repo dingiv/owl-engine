@@ -73,6 +73,50 @@ impl Module for RmsNorm {
     }
 }
 
+impl RmsNorm {
+    /// **源带行跨距的 per-head 归一**（2026-12-14 刀 narrow②）。
+    ///
+    /// 用于「源已被打包成 [rows, src_stride]、只要其中 `[src_off, src_off+n)` 那段」
+    /// 的场景（QSA 的 q / indexer-q 直读 `q_raw`）——省掉一发 `narrow_strided`
+    /// 物化拷贝。数值与 `narrow` 后再 [`Module::forward`] **逐位一致**
+    /// （同一核的同一路，只换行基址算式；见 `cu/ln/rmsnorm.cu` 的 strided 入口）。
+    pub fn forward_strided(
+        &self,
+        xs: &TensorOps,
+        rows: usize,
+        src_stride: usize,
+        src_off: usize,
+    ) -> TensorOps {
+        xs.rmsnorm_strided(&self.w.decl(), self.eps, self.w_off, rows, src_stride, src_off)
+    }
+
+    /// **两级行寻址**（`row = t·grp + h`，源行基址 = `t·tok_stride + h·head_stride + off`）。
+    ///
+    /// 用于直读**合并投影输出**的某个头段（Qwen4 的合并 qkv：k 段在 `off = qw`、
+    /// 头距 `hd`、token 距=合并全宽），省掉一发 `narrow_strided`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tiled(
+        &self,
+        xs: &TensorOps,
+        rows: usize,
+        grp: usize,
+        tok_stride: usize,
+        head_stride: usize,
+        src_off: usize,
+    ) -> TensorOps {
+        xs.rmsnorm_tiled(
+            &self.w.decl(),
+            self.eps,
+            self.w_off,
+            rows,
+            grp,
+            tok_stride,
+            head_stride,
+            src_off,
+        )
+    }
+}
+
 impl Loadable for RmsNorm {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
         self.w.layout(ctx)

@@ -343,6 +343,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "ops.mul" => ops::mul(dt),
         "ops.silu" => ops::silu(dt),
         "ops.rmsnorm" => ops::rmsnorm(dt, req.shapes),
+        "ops.rmsnorm_strided" => ops::rmsnorm_strided(dt, req.shapes, req.aux),
         // 4 流 rmsnorm 直写拼接(Qwen4 HC;网格 = (rows, 4)、block/smem 与 rmsnorm 同源)
         "ops.rmsnorm_concat4" => ops::rmsnorm_concat4(dt, req.shapes),
         // 视觉塔族(2026-10-15;网格 = 一行一块 ⇒ 需要 x 的行数)
@@ -2236,6 +2237,27 @@ pub mod ops {
         let rows = x_total.checked_div(cols).unwrap_or(0);
         KernelPick {
             name,
+            shape: Shape {
+                grid: (rows as u32, 1, 1),
+                block: (super::ROW_REDUCE_BLOCK, 1, 1),
+                smem: super::row_reduce_smem(super::ROW_REDUCE_BLOCK),
+            },
+        }
+    }
+
+    pub fn rmsnorm_strided(dt: DType, shapes: &[Vec<usize>], aux: &[usize]) -> KernelPick {
+        assert!(
+            dt == DType::F16,
+            "rmsnorm_strided 仅有 f16 变体(dt={dt:?})"
+        );
+        let cols: usize = shapes.get(1).map(|s| s.iter().product()).unwrap_or(0);
+        let rows = aux.first().copied().unwrap_or(0);
+        assert!(
+            rows > 0 && cols > 0,
+            "rmsnorm_strided: rows/cols 非法({rows}/{cols};rows 必须由 aux[0] 给)"
+        );
+        KernelPick {
+            name: "owl_rmsnorm_strided_f16",
             shape: Shape {
                 grid: (rows as u32, 1, 1),
                 block: (super::ROW_REDUCE_BLOCK, 1, 1),

@@ -196,3 +196,79 @@ extern "C" __global__ void owl_rmsnorm_concat4_f16(
 OWL_RMSNORM_KERNEL(owl_rmsnorm_f32, float, (const float* x, const float* alpha, float* out, const int n, const float eps, const int w_off))
 OWL_RMSNORM_KERNEL(owl_rmsnorm_f16, __half, (const __half* x, const __half* alpha, __half* out, const int n, const float eps, const int w_off))
 OWL_RMSNORM_KERNEL(owl_rmsnorm_bf16, __nv_bfloat16, (const __nv_bfloat16* x, const __nv_bfloat16* alpha, __nv_bfloat16* out, const int n, const float eps, const int w_off))
+
+// ---- **strided 源 rmsnorm**（2026-12-14 刀「narrow 收尾」②）──────────────
+//
+// 用途：QSA 的 q / k / indexer-q 直读**打包**的投影输出 ⇒ 省掉每层
+// `owl_narrow_strided_f16` 物化拷贝。两种几何共用一条两级行寻址：
+//   · q：`grp=1`，行 = `[tokens·hq, 2·hd]`（每行前半 q、后半 gate）；
+//   · k：`grp=hkv`，源 = 合并 qkv 的 `[tokens, 9216]`，行基址
+//     `t·9216 + h·hd + qw`。
+//
+// 契约（与 `owl_rmsnorm_f16` **逐位一致** 的前提）：
+//   · 归约 = 同一 `owl_block_sum`、同一 blockDim、同一线程内累加序；
+//   · 只改行基址算式：`xin = x + row·src_stride + src_off`（旧核 = `row·n`）；
+//     `src_stride == n && src_off == 0` 时两者同址 ⇒ 同字节。
+//   · VEC 路多两条对齐前提（`src_stride`/`src_off` 也须 %VEC==0），否则整行
+//     退标量支（两支逐元素同式，只是装载粒度不同）。
+extern "C" __global__ void owl_rmsnorm_strided_f16(
+    const __half* __restrict__ x, const __half* __restrict__ alpha,
+    __half* __restrict__ out, const int n, const int tok_stride, const int head_stride,
+    const int src_off, const int grp, const float eps, const int w_off) {
+    extern __shared__ float smem[];
+    const int row = blockIdx.x;
+    // 两级行寻址（2026-12-14 刀 narrow③）：合并投影的输出是 `[tokens, 全宽]`，
+    // 而 norm 的行是 `(token, head)` ⇒ 行基址 = t·tok_stride + h·head_stride + off，
+    // 其中 t = row/grp、h = row%grp。`grp == 1` 时退化成单级（= row·tok_stride + off），
+    // 覆盖 QSA 的 q（直读打包 `q_raw`）。
+    const int t_row = (grp > 0) ? (row / grp) : row;
+    const int h_row = (grp > 0) ? (row - t_row * grp) : 0;
+    const __half* xin = x + (size_t)t_row * (size_t)tok_stride
+                          + (size_t)h_row * (size_t)head_stride + (size_t)src_off;
+    __half* y = out + (size_t)row * (size_t)n;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const int VEC = (int)(16 / sizeof(__half));
+    const bool vec_ok = ((n % VEC) == 0) && ((tok_stride % VEC) == 0)
+                        && ((head_stride % VEC) == 0) && ((src_off % VEC) == 0);
+    float local = 0.0f;
+    if (vec_ok) {
+        for (int c = tid * VEC; c < n; c += stride * VEC) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(xin + c);
+            const __half* h = reinterpret_cast<const __half*>(&raw);
+#pragma unroll
+            for (int e = 0; e < VEC; ++e) {
+                const float v = owl_to_float(h[e]);
+                local += v * v;
+            }
+        }
+    } else {
+        for (int c = tid; c < n; c += stride) {
+            const float v = owl_to_float(xin[c]);
+            local += v * v;
+        }
+    }
+    const float ss = owl_block_sum<__half>(local, smem, tid, stride);
+    const float inv = rsqrtf(ss / (float)n + eps);
+    if (vec_ok) {
+        for (int c = tid * VEC; c < n; c += stride * VEC) {
+            const uint4 xr = *reinterpret_cast<const uint4*>(xin + c);
+            const uint4 ar = *reinterpret_cast<const uint4*>(alpha + c);
+            const __half* xh = reinterpret_cast<const __half*>(&xr);
+            const __half* ah = reinterpret_cast<const __half*>(&ar);
+            uint4 ov;
+            __half* oh = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+            for (int e = 0; e < VEC; ++e) {
+                const float a = w_off ? (owl_to_float(ah[e]) + 1.0f) : owl_to_float(ah[e]);
+                oh[e] = owl_from_float<__half>(owl_to_float(xh[e]) * inv * a);
+            }
+            *reinterpret_cast<uint4*>(y + c) = ov;
+        }
+    } else {
+        for (int c = tid; c < n; c += stride) {
+            const float a = w_off ? (owl_to_float(alpha[c]) + 1.0f) : owl_to_float(alpha[c]);
+            y[c] = owl_from_float<__half>(owl_to_float(xin[c]) * inv * a);
+        }
+    }
+}

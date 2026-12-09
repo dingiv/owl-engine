@@ -1042,6 +1042,99 @@ impl TensorOps {
     /// 形状律:归一化宽度由 alpha 定义 —— x 任意前导维折叠为行,
     /// x.total % alpha.len() == 0 即可(Qwen3.5 qk-norm:[T, H×HD] ×
     /// alpha [HD] = per-head 行归一化,同 HF flatten(0,1) 语义)
+
+    /// **源带行跨距的 rmsnorm**（2026-12-14 刀 narrow②）。
+    ///
+    /// `out[row, c] = rmsnorm(x[row·src_stride + src_off + c])[c] × alpha[c]`，
+    /// 与 [`Self::rmsnorm`] 对同一份数值**逐位一致**；只用于「源已被打包、
+    /// 只要其中一段」的场景（QSA 的 q / indexer-q 直读 `q_raw`），省一发
+    /// `owl_narrow_strided_f16` 物化拷贝。
+    ///
+    /// `rows` 必须由调用方给（x 的 total 不再是 rows×cols，驱动无法反推）。
+    pub fn rmsnorm_strided(
+        &self,
+        alpha: &TensorOps,
+        eps: f32,
+        w_off: bool,
+        rows: usize,
+        src_stride: usize,
+        src_off: usize,
+    ) -> TensorOps {
+        // 单级特例：grp=1、head_stride=0（行基址 = row·src_stride + src_off）。
+        self.rmsnorm_tiled(alpha, eps, w_off, rows, 1, src_stride, 0, src_off)
+    }
+
+    /// **两级行寻址的 rmsnorm**（2026-12-14 刀 narrow③）。
+    ///
+    /// 行 = `(token, head)` 对：`row = t·grp + h`，源行基址 =
+    /// `t·tok_stride + h·head_stride + src_off`，每行读 `n` 列做 RMSNorm。
+    /// 覆盖：
+    ///   · 合并 qkv 的 `[tokens, 全宽]` 里取出某个头段（grp=hkv、off=qw）；
+    ///   · 打包 `q_raw` 的 `[tokens·hq, 2·hd]` 前半段（grp=1、head_stride=0）；
+    ///   · indexer 的 `[tokens, q_rows+k_rows]` 里取出 q 段（grp=heads、head_stride=dim）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_tiled(
+        &self,
+        alpha: &TensorOps,
+        eps: f32,
+        w_off: bool,
+        rows: usize,
+        grp: usize,
+        tok_stride: usize,
+        head_stride: usize,
+        src_off: usize,
+    ) -> TensorOps {
+        let cols: usize = alpha.shape.iter().product();
+        let bad = |detail: String| {
+            TensorOps::poisoned(Dtype::F16, vec![rows, cols], detail)
+        };
+        if self.dtype != Dtype::F16 || alpha.dtype != Dtype::F16 {
+            return bad(format!(
+                "rmsnorm_tiled: 仅 F16（x {:?} / alpha {:?}）",
+                self.dtype, alpha.dtype
+            ));
+        }
+        if cols == 0 || rows == 0 || grp == 0 {
+            return bad(format!(
+                "rmsnorm_tiled: 几何非法 rows={rows} cols={cols} grp={grp}"
+            ));
+        }
+        if head_stride < cols && grp > 1 {
+            return bad(format!(
+                "rmsnorm_tiled: head_stride {head_stride} < cols {cols}（grp={grp} 会行内重叠）"
+            ));
+        }
+        // x 必须装得下**最后一个** (token, head) 行的列（响亮拒越界，不静默读垃圾）。
+        let t_last = (rows - 1) / grp;
+        let h_last = (rows - 1) % grp;
+        let need = t_last * tok_stride + h_last * head_stride + src_off + cols;
+        let have: usize = self.shape.iter().product();
+        if have < need {
+            return bad(format!(
+                "rmsnorm_tiled: x 元素数 {have} < 需要 {need}（rows={rows} grp={grp} tok_stride={tok_stride} head_stride={head_stride} off={src_off} cols={cols}）"
+            ));
+        }
+        let meta = (Dtype::F16, vec![rows, cols]);
+        self.join(
+            Op::Call {
+                op: SemanticKernel::RmsnormStrided,
+                // rows 只进驱动几何（不进签名）
+                aux: vec![rows],
+            },
+            Some(alpha),
+            meta,
+            // 标量槽序 = 线契约:n / tok_stride / head_stride / src_off / grp / eps / w_off
+            vec![
+                KernelArg::I32(cols as i32),
+                KernelArg::I32(tok_stride as i32),
+                KernelArg::I32(head_stride as i32),
+                KernelArg::I32(src_off as i32),
+                KernelArg::I32(grp as i32),
+                KernelArg::F32(eps),
+                KernelArg::I32(w_off as i32),
+            ],
+        )
+    }
     pub fn rmsnorm(&self, alpha: &TensorOps, eps: f32, w_off: bool) -> TensorOps {
         if let Some(e) = self.shape_rule(alpha, "rmsnorm", |a, b| {
             let cols: usize = b.iter().product();

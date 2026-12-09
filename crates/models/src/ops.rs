@@ -86,6 +86,8 @@ pub enum SemanticKernel {
     Rmsnorm,
     /// **4 流 rmsnorm 直写拼接**（Qwen4 HC；与 `Rmsnorm` 逐位一致，省 3 发 + 拼接往返）
     RmsnormConcat4,
+    /// **带源行跨距 + 列偏移的 rmsnorm**（Qwen4 narrow 直读：q/k 直接从打包 qkv 归一）
+    RmsnormStrided,
     /// 窄切物化拷贝(outer/src_dim/start/out_dim)
     Narrow,
     /// 行拼接
@@ -656,6 +658,7 @@ impl SemanticKernel {
             SemanticKernel::Silu => "ops.silu",
             SemanticKernel::Rmsnorm => "ops.rmsnorm",
             SemanticKernel::RmsnormConcat4 => "ops.rmsnorm_concat4",
+            SemanticKernel::RmsnormStrided => "ops.rmsnorm_strided",
             SemanticKernel::Narrow => "ops.narrow",
             SemanticKernel::Concat => "ops.concat",
             SemanticKernel::ConcatCols => "ops.concat_cols",

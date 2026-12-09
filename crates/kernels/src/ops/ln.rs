@@ -156,6 +156,42 @@ impl KernelSpec for SiluAndMulBf16 {
 
 pub static RMSNORM_F16: KernelMeta = meta_of::<RmsnormF16>();
 pub static RMSNORM_BF16: KernelMeta = meta_of::<RmsnormBf16>();
+
+/// **`owl_rmsnorm_strided_f16`** —— 源行跨距 + 列偏移的 rmsnorm（2026-12-14）。
+///
+/// 与 [`RmsnormF16`] **逐位一致**（同行内累加序、同 block 归约、同 blockDim），
+/// 唯一差别是行基址的**两级**寻址：`t·tok_stride + h·head_stride + src_off`
+/// （`t = row/grp`、`h = row%grp`；旧核 = `row·n`）。`grp == 1` 退化成单级。
+/// 调用点：QSA 的 q / k / indexer-q 直读**打包**的投影输出，
+/// 省掉每层 `owl_narrow_strided_f16` 物化拷贝。
+///
+/// **不改现役 `RmsnormF16` 的 ABI**（那是热核，全模型都在用）；
+/// 契约：`rows` 由 aux[0] 传入（不进签名）；`grp·head_stride` 与 `tok_stride`
+/// 各自覆盖源的一块，越界由调用侧（`TensorOps::rmsnorm_tiled`）响亮拒。
+pub struct RmsnormStridedF16;
+
+#[kernel_tags("dom.norm", "role.norm")]
+impl KernelSpec for RmsnormStridedF16 {
+    const ENTRY: &'static str = "owl_rmsnorm_strided_f16";
+    const SRC: &'static str = "cu/ln/rmsnorm.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("alpha", Dtype::F16, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("tok_stride"),
+        Param::i32("head_stride"),
+        Param::i32("src_off"),
+        Param::i32("grp"),
+        Param::f32("eps"),
+        Param::i32("w_off"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static RMSNORM_STRIDED_F16: KernelMeta = meta_of::<RmsnormStridedF16>();
 pub static FUSED_ADD_RMSNORM_F16: KernelMeta = meta_of::<FusedAddRmsnormF16>();
 pub static FUSED_ADD_RMSNORM_BF16: KernelMeta = meta_of::<FusedAddRmsnormBf16>();
 /// `owl_silu_and_mul_merged_f16` —— gate/up 合并块 `[rows,2*inter]` 单输入版
