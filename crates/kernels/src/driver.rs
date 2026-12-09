@@ -613,6 +613,16 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.cast_f32_u32" => elems::cast_f32_u32(ax(0)),
         "elems.arange_u32" => elems::arange_u32(ax(0)),
         "elems.moe_router_f32" => elems::moe_router_f32(ax(0), ax(1), ax(2)),
+        "elems.moe_router_rank_f32" => elems::moe_router_rank(req.aux),
+        // 小 m F16 matvec（2026-12-14 刀 A1）：aux = [m, n, k]
+        "elems.gemv_f16" => elems::gemv_f16(req.aux),
+        // argmax + 间隔（2026-12-14 刀 W）：与 argmax 同几何（单块 256）
+        "elems.argmax_margin_f16" => KernelPick::of::<crate::ops::elems::ArgmaxMarginF16>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        }),
+        // 4 流 rmsnorm 直写拼接(Qwen4 HC;网格 = (rows, 4)、block/smem 与 rmsnorm 同源)
         // aux = [e, k]；**只接 t == 1**（decode 前奏三合一，2026-12-13 W16）
         "elems.moe_front_f32" => elems::moe_front_f32(ax(0), ax(1)),
         // aux = [m, k, e]；只接 m ≤ 8（decode/verify）
@@ -6051,6 +6061,32 @@ pub mod elems {
                 smem: 0,
             },
         }
+    }
+
+    pub fn moe_router_rank(aux: &[usize]) -> KernelPick {
+        let tokens = aux.first().copied().unwrap_or(0);
+        assert!(tokens >= 1, "moe_router_rank: aux[0] 必须是 tokens（得 {tokens}）");
+        assert!(tokens <= 8, "moe_router_rank: T·K <= 64 的档位要求 tokens <= 8");
+        KernelPick::of::<crate::ops::elems::MoeRouterRankF32>(Shape {
+            grid: (tokens as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    pub fn gemv_f16(aux: &[usize]) -> KernelPick {
+        let m = aux.first().copied().unwrap_or(0);
+        let n = aux.get(1).copied().unwrap_or(0);
+        let k = aux.get(2).copied().unwrap_or(0);
+        assert!(
+            m >= 1 && m <= 8 && n >= 1 && k >= 8 && k % 8 == 0,
+            "gemv_f16 几何非法：m={m} n={n} k={k}（要求 m≤8、k%8==0）"
+        );
+        KernelPick::of::<crate::ops::elems::GemvF16>(Shape {
+            grid: (n.div_ceil(8) as u32, m as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
     }
 }
 

@@ -4030,3 +4030,67 @@ mod tests {
         }
     }
 }
+
+pub struct ArgmaxMarginF16;
+
+#[kernel_tags("dom.elem", "role.sample", "phase.decode")]
+impl KernelSpec for ArgmaxMarginF16 {
+    const ENTRY: &'static str = "owl_argmax_margin_f16";
+    const SRC: &'static str = "cu/elems/argmax_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("offset"),
+        Param::t_out("out", Dtype::F32, 1),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static ARGMAX_MARGIN_F16: KernelMeta = meta_of::<ArgmaxMarginF16>();
+
+pub struct GemvF16;
+
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode")]
+impl KernelSpec for GemvF16 {
+    const ENTRY: &'static str = "owl_gemv_f16";
+    const SRC: &'static str = "cu/elems/gemv_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("m"),
+        Param::i32("k"),
+        Param::i32("n"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMV_F16: KernelMeta = meta_of::<GemvF16>();
+
+pub struct MoeRouterRankF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeRouterRankF32 {
+    const ENTRY: &'static str = "owl_moe_router_rank_f32";
+    const SRC: &'static str = "cu/elems/moe_router.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("logits", Dtype::F32, 2),
+        Param::t_in("scratch", Dtype::F32, 0),
+        Param::t_inout("weights", Dtype::F32, 1),
+        Param::t_inout("ids", Dtype::F32, 1),
+        Param::t_inout("disp", Dtype::F32, 1),
+        Param::t_inout("inv", Dtype::U32, 1),
+        Param::t_out("off", Dtype::F32, 1),
+        Param::i32("t"),
+        Param::i32("e"),
+        Param::i32("lstride"),
+        Param::i32("k"),
+        Param::i32("norm_topk"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static MOE_ROUTER_RANK_F32: KernelMeta = meta_of::<MoeRouterRankF32>();

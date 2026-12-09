@@ -242,3 +242,162 @@ extern "C" __global__ void owl_moe_router_f32(
         off[e] = (float)acc;
     }
 }
+
+// ============================================================================
+// **router + rank 铺平 单发**（2026-12-14 刀 MoE 控制面）
+//
+// 生产 verify 档每层现在是 4 发：`router` → `rank_plan`（off/perm）→〔专家〕→ `combine`。
+// 本核把前两发并成**一发**：top-k 选择与 `owl_moe_router_f32` 的体**逐字同源**
+// （同一 owl_router_key/同一块归约/同一掩码），只在其 ticket 收尾相里多做
+// **rank 铺平**（算法照抄 `owl_moe_rank_plan_f32`：pos = #{ (id,i) < (my,tid) }），
+// 于是 disp/inv/off 与「router + rank_plan 两发」**逐位相同**。
+//
+// 输出（O 槽 = off，与 `MoeRankPlanF32` 同契约，避免「视图被踩」那两次事故）：
+//   weights [T*K]、ids [T*K]、disp [3·T*K]、inv [T*K]、off [E+1]。
+//   scratch = zeros [E+1]（cnt | ticket；常驻自清）。
+//
+// 约束：`T*K <= 64`（rank 在单 CTA 的 shared 里做）、`E <= 1024`、block = 256。
+extern "C" __global__ void owl_moe_router_rank_f32(
+    const float* __restrict__ logits,   // [T, lstride]，前 E 列有效
+    int* __restrict__ scratch,          // cnt[E] | ticket[E]（自清）
+    float* __restrict__ weights,        // [T*K]
+    float* __restrict__ ids,            // [T*K]（整数 f32）
+    float* __restrict__ disp,           // [3·T*K]：token / weight / pos
+    unsigned* __restrict__ inv,         // [T*K]：pos → entry
+    float* __restrict__ off,            // [E+1]（O 槽）
+    const int t, const int e, const int lstride, const int k, const int norm_topk) {
+    __shared__ float p[OWL_ROUTER_MAX_E];
+    __shared__ unsigned char chosen[OWL_ROUTER_MAX_E];
+    __shared__ float red[OWL_ROUTER_BLOCK / 32];
+    __shared__ unsigned int lo[32];
+    __shared__ unsigned int hi[32];
+    __shared__ float sel_val[OWL_ROUTER_MAX_K];
+    __shared__ int sel_idx[OWL_ROUTER_MAX_K];
+    __shared__ float sel_sum;
+    __shared__ float s_ids[64];
+    __shared__ float s_w[64];
+
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = (int)(blockDim.x >> 5);
+    const float* lg = logits + (size_t)row * (size_t)lstride;
+
+    for (int i = tid; i < e; i += (int)blockDim.x) chosen[i] = 0;
+
+    // ① max
+    float m = -INFINITY;
+    for (int i = tid; i < e; i += (int)blockDim.x) m = fmaxf(m, lg[i]);
+    #pragma unroll
+    for (int off_ = 16; off_ > 0; off_ >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off_));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarp) ? red[lane] : -INFINITY;
+        #pragma unroll
+        for (int off_ = 16; off_ > 0; off_ >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off_));
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float row_max = red[0];
+
+    // ② p = exp(logit - max)
+    float tot = 0.0f;
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        const float v = expf(lg[i] - row_max);
+        p[i] = v;
+        tot += v;
+    }
+    #pragma unroll
+    for (int off_ = 16; off_ > 0; off_ >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off_);
+    if (lane == 0) red[warp] = tot;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarp) ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int off_ = 16; off_ > 0; off_ >>= 1) v += __shfl_down_sync(0xffffffffu, v, off_);
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float p_total = red[0];
+
+    // ③ 逐名次 top-k
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = 0ull;
+        for (int i = tid; i < e; i += (int)blockDim.x) {
+            if (chosen[i]) continue;
+            const unsigned long long kk = owl_router_key(p[i], i);
+            if (kk > best) best = kk;
+        }
+        best = owl_router_block_max(best, tid, (int)blockDim.x, lo, hi);
+        float bv;
+        int bi;
+        owl_router_unkey(best, &bv, &bi);
+        if (tid == 0) {
+            if (bi < 0 || bi >= e) { bv = 0.0f; bi = 0; } else { chosen[bi] = 1; }
+            sel_val[j] = bv;
+            sel_idx[j] = bi;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float s = 0.0f;
+        if (norm_topk) {
+            for (int q = 0; q < k; ++q) s += sel_val[q];
+        } else {
+            s = p_total;
+        }
+        sel_sum = s;
+        if (!(sel_sum > 0.0f)) sel_sum = 1.0f;
+    }
+    __syncthreads();
+
+    // ④ 落盘（本 CTA 自己的 token 段）
+    for (int j = tid; j < k; j += (int)blockDim.x) {
+        weights[(size_t)row * k + j] = sel_val[j] / sel_sum;
+        ids[(size_t)row * k + j] = (float)sel_idx[j];
+    }
+
+    // ⑤ 全局计数 + 抢票（与 owl_moe_router_f32 的 use_scratch 档同律）
+    int* sc = scratch;
+    for (int j = tid; j < k; j += (int)blockDim.x) {
+        atomicAdd(&sc[sel_idx[j]], 1);
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int ticket_old;
+    if (tid == 0) ticket_old = atomicAdd(&sc[e], 1);
+    __syncthreads();
+    if (ticket_old != t - 1) return;
+
+    // ⑥ **收尾相**（最后一个到齐的 CTA）：off 前缀 + rank 铺平
+    for (int i = tid; i < e; i += (int)blockDim.x) p[i] = (float)sc[i];
+    const int n = t * k;
+    for (int i = tid; i < n && i < 64; i += (int)blockDim.x) {
+        s_w[i] = weights[i];
+        s_ids[i] = ids[i];
+    }
+    __syncthreads();
+    if (tid < n && tid < 64) {
+        const float my = s_ids[tid];
+        int rank = 0;
+        for (int j = 0; j < n && j < 64; ++j) {
+            if (s_ids[j] < my || (s_ids[j] == my && j < tid)) ++rank;
+        }
+        disp[rank] = (float)(tid / k);
+        disp[n + rank] = s_w[tid];
+        disp[2 * n + tid] = (float)rank;
+        inv[rank] = (unsigned int)tid;
+    }
+    if (tid == 0) {
+        int acc = 0;
+        for (int i = 0; i < e; ++i) {
+            off[i] = (float)acc;
+            acc += (int)p[i];
+        }
+        off[e] = (float)acc;
+    }
+    for (int i = tid; i <= e; i += (int)blockDim.x) sc[i] = 0;  // 自清（并行）
+}
