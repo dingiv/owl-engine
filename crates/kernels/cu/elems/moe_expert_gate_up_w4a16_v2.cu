@@ -32,15 +32,25 @@
 #include <cuda_fp16.h>
 typedef unsigned int uint32_t;
 
+// **可覆盖**（2026-12-14 波量化台子 `gu2_wave_bench` 用 -D 扫 BN/线程数；
+// 生产不带 -D ⇒ 与旧值逐字同）
+#ifndef GU2_BN
 #define GU2_BN 32
+#endif
 #define GU2_BK 256
 #define GU2_GROUPS (GU2_BK / 32)
+// v4：scale/zp 全 k 组一次装进 smem 的上界（Qwen4 H=2048 ⇒ groups=64）
+#ifndef GU2_MAXG
+#define GU2_MAXG 64
+#endif
 #define GU2_WSTRIDE (GU2_BK / 2 + 16)
 #define GU2_ABM 8
 #define GU2_ASTRIDE (GU2_BK + 8)
 #define GU2_ACHUNKS (GU2_ABM * (GU2_BK / 8))
 #define GU2_WCHUNKS (GU2_BN * (GU2_BK / 32))
+#ifndef GU2_THREADS
 #define GU2_THREADS 128
+#endif
 // A（激活）走全局直读（L1/L2 热，唯一数据 8×256×2 = 4 KB/级）：省 4.2 KB smem 换常驻 CTA。
 // 2026-12-08 实测：见 bench（A 只有 160 KB/发，L2 命中 ⇒ 抽掉它几乎不省时间）。
 #ifndef OWL_GU2_A_GLOBAL
@@ -283,7 +293,6 @@ __device__ __forceinline__ void gu2_body(
                 // A：8 行别名 ⇒ 高 8 行与低 8 行同一批值（结果丢弃）
 #if OWL_GU2_A_GLOBAL
                 const int kg = k0 + kk + 2 * t4;
-                const int arow = (GSRC && (m + g) < n) ? (int)src_row[m + g] : (m + g);
                 const bool okg = (m + g) < n && (kg + 9) < cols;
                 const int grow = (src_row && (m + g) < n) ? (int)src_row[m + g] : (m + g);
                 const uint32_t* ax = okg ? reinterpret_cast<const uint32_t*>(
@@ -348,5 +357,398 @@ owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16(
     const int n, const int rows, const int cols, const int groups, const int e,
     __half* __restrict__ y) {
     gu2_body<1>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
+                src_row, y);
+}
+
+// ============================================================================
+// v3（2026-12-14）：**两级寄存器预取（ping-pong）** —— 严格按 ncu 判据改
+//
+// 判据（生产形状 D=34 / 40 entries，`moe_expert_gu_bench` 单发）：
+//   long_scoreboard 3.94（主犯） / math_pipe 1.28 / barrier 0.61 / wait 0.54
+//   Issued Warp/Scheduler 0.45，No Eligible **54.9%**，active warps 3.76
+//   ⇒ **不是屏障、不是占用（4 CTA/SM 已由寄存器定死）**，是"只有 1 级权重在飞"
+//     盖不住 DRAM 延迟（LDG 600~800 cyc vs 本级 16 步 mma）。
+//
+// 结构：把 k 循环按 2 级展开，权重预取用 A/B 两组寄存器交替（ping-pong）；
+//   每步「STS 本级 → 立刻把 k0+2·BK 装进刚消费掉的那组」⇒ **常驻 2 级在飞**。
+//   寄存器代价 +16/线程（111→~127，仍 ≤128 ⇒ 4 CTA/SM 不掉档）；smem 与 v2 同。
+//   算术与 v2 **逐位同**：同一 k 序、同一 16 步 mma、同一 dequant/silu。
+// ============================================================================
+
+// 一步：STS(本级 cur) → 预取 k0+PFD·BK 进 cur → A 预取 k0+BK → scale/zp → 16 步 mma
+#define GU2_PP_STEP(K0, C0, C1)                                                \
+    {                                                                          \
+        __syncthreads();                                                       \
+        _Pragma("unroll") for (int c = 0; c < 2; ++c) {                        \
+            const int idx_ = tid + c * GU2_THREADS;                            \
+            const int r_ = idx_ / (GU2_BK / 32);                               \
+            const int o_ = (idx_ % (GU2_BK / 32)) * 16;                        \
+            *reinterpret_cast<uint4*>(&bs0[r_][o_]) = C0[c];                   \
+            *reinterpret_cast<uint4*>(&bs1[r_][o_]) = C1[c];                   \
+        }                                                                      \
+        _Pragma("unroll") for (int c = 0; c < (GU2_ACHUNKS / GU2_THREADS); ++c) { \
+            const int idx_ = tid + c * GU2_THREADS;                            \
+            const int r_ = idx_ / (GU2_BK / 8);                                \
+            const int j_ = idx_ % (GU2_BK / 8);                                \
+            *reinterpret_cast<uint4*>(&as[r_][j_ * 8]) = pa[c];                \
+        }                                                                      \
+        __syncthreads();                                                       \
+        if ((K0) + 2 * GU2_BK < cols) {                                        \
+            gu2_fetch(C0, C1, wge, wue, rows, cols, block_n, (K0) + 2 * GU2_BK, tid); \
+        }                                                                      \
+        if ((K0) + GU2_BK < cols) {                                            \
+            gu2_fetch_a(pa, xe, cols, m, cnt, (K0) + GU2_BK, tid,              \
+                        GSRC ? src_row : nullptr);                             \
+        }                                                                      \
+        const int q0i_ = (K0) / 32;                                            \
+        float gs[GU2_GROUPS], us[GU2_GROUPS];                                  \
+        int gzp[GU2_GROUPS], uzp[GU2_GROUPS];                                  \
+        {                                                                      \
+            const uint4 gv = *reinterpret_cast<const uint4*>(sge + (size_t)wn * groups + q0i_); \
+            const uint4 uv = *reinterpret_cast<const uint4*>(sue + (size_t)wn * groups + q0i_); \
+            const unsigned short* gw = reinterpret_cast<const unsigned short*>(&gv); \
+            const unsigned short* uw = reinterpret_cast<const unsigned short*>(&uv); \
+            const size_t zi = (size_t)(wn >> 3) * groups + q0i_;                \
+            const uint4 zv0 = *reinterpret_cast<const uint4*>(zge + zi);        \
+            const uint4 zv1 = *reinterpret_cast<const uint4*>(zge + zi + 4);    \
+            const uint4 zu0 = *reinterpret_cast<const uint4*>(zue + zi);        \
+            const uint4 zu1 = *reinterpret_cast<const uint4*>(zue + zi + 4);    \
+            const unsigned* z0 = reinterpret_cast<const unsigned*>(&zv0);       \
+            const unsigned* z1 = reinterpret_cast<const unsigned*>(&zv1);       \
+            const unsigned* w0z = reinterpret_cast<const unsigned*>(&zu0);      \
+            const unsigned* w1z = reinterpret_cast<const unsigned*>(&zu1);      \
+            const int shift = 4 * (wn & 7);                                    \
+            _Pragma("unroll") for (int q = 0; q < GU2_GROUPS; ++q) {            \
+                gs[q] = gu2_bf16_to_f(gw[q]);                                  \
+                us[q] = gu2_bf16_to_f(uw[q]);                                  \
+                gzp[q] = (int)((q < 4 ? z0[q] : z1[q - 4]) >> shift) & 0xF;    \
+                uzp[q] = (int)((q < 4 ? w0z[q] : w1z[q - 4]) >> shift) & 0xF;  \
+            }                                                                  \
+        }                                                                      \
+        __half2 s2g[GU2_GROUPS], z2g[GU2_GROUPS], s2u[GU2_GROUPS], z2u[GU2_GROUPS]; \
+        _Pragma("unroll") for (int q = 0; q < GU2_GROUPS; ++q) {                \
+            s2g[q] = __float2half2_rn(gs[q]);                                   \
+            s2u[q] = __float2half2_rn(us[q]);                                   \
+            z2g[q] = __floats2half2_rn(1024.0f + (float)gzp[q], 1024.0f + (float)gzp[q]); \
+            z2u[q] = __floats2half2_rn(1024.0f + (float)uzp[q], 1024.0f + (float)uzp[q]); \
+        }                                                                      \
+        _Pragma("unroll") for (int kk = 0; kk < GU2_BK; kk += 16) {             \
+            const int qg = kk >> 5;                                            \
+            const unsigned char* p00 = &bs0[bn][kk / 2 + t4];                  \
+            const unsigned char* p10 = &bs1[bn][kk / 2 + t4];                  \
+            uint32_t g00, g01, u00, u01;                                       \
+            gu2_pair_h2(p00[0], p00[4], s2g[qg], z2g[qg], g00, g01);           \
+            gu2_pair_h2(p10[0], p10[4], s2u[qg], z2u[qg], u00, u01);           \
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&as[g][kk + 2 * t4]); \
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&as[g][kk + 2 * t4 + 8]); \
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 " \
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" \
+                         : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3])     \
+                         : "r"(a0), "r"(a0), "r"(a2), "r"(a2), "r"(g00), "r"(g01)); \
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 " \
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" \
+                         : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3])     \
+                         : "r"(a0), "r"(a0), "r"(a2), "r"(a2), "r"(u00), "r"(u01)); \
+        }                                                                      \
+    }
+
+template <int GSRC>
+__device__ __forceinline__ void gu2_body_pp(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    const float* __restrict__ src_row,
+    __half* __restrict__ y) {
+    __shared__ unsigned char bs0[GU2_BN][GU2_WSTRIDE];
+    __shared__ unsigned char bs1[GU2_BN][GU2_WSTRIDE];
+    __shared__ __half as[GU2_ABM][GU2_ASTRIDE];
+
+    const int ex = (int)blockIdx.y;
+    if (ex >= e) return;
+    const int start = (int)off[ex];
+    const int end = (int)off[ex + 1];
+    if (start >= end || start >= n) return;
+    const int stop = (end < n) ? end : n;
+
+    const unsigned char* wge = wg + (size_t)ex * rows * (size_t)(cols / 2);
+    const unsigned short* sge = sg + (size_t)ex * rows * (size_t)groups;
+    const unsigned* zge = zg + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
+    const unsigned char* wue = wu + (size_t)ex * rows * (size_t)(cols / 2);
+    const unsigned short* sue = su + (size_t)ex * rows * (size_t)groups;
+    const unsigned* zue = zu + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int block_n = (int)blockIdx.x * GU2_BN;
+    const int bn = warp * 8 + g;
+    const int wn = block_n + bn;
+
+    for (int m = start; m < stop; m += GU2_ABM) {
+        const int cnt = min(GU2_ABM, stop - m);
+        float c0[4] = {}, c1[4] = {};
+
+        uint4 pa[GU2_ACHUNKS / GU2_THREADS];
+        uint4 A0[2], A1[2], B0[2], B1[2];
+        gu2_fetch(A0, A1, wge, wue, rows, cols, block_n, 0, tid);
+        gu2_fetch(B0, B1, wge, wue, rows, cols, block_n, GU2_BK, tid);
+        gu2_fetch_a(pa, xe, cols, m, cnt, 0, tid, GSRC ? src_row : nullptr);
+
+        int k0 = 0;
+        for (; k0 + 2 * GU2_BK <= cols; k0 += 2 * GU2_BK) {
+            GU2_PP_STEP(k0, A0, A1);
+            GU2_PP_STEP(k0 + GU2_BK, B0, B1);
+        }
+        if (k0 < cols) { GU2_PP_STEP(k0, A0, A1); k0 += GU2_BK; }
+        if (k0 < cols) { GU2_PP_STEP(k0, B0, B1); }
+
+        {
+            const int col = block_n + warp * 8 + t4 * 2;
+            if (g < cnt && col + 1 < rows) {
+                y[(size_t)(m + g) * rows + col] = gu2_silu_mul(c0[0], c1[0]);
+                y[(size_t)(m + g) * rows + col + 1] = gu2_silu_mul(c0[1], c1[1]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
+owl_moe_expert_gate_up_silu_w4a16_v3_f16(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    __half* __restrict__ y) {
+    gu2_body_pp<0>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
+                   nullptr, y);
+}
+
+extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
+owl_moe_expert_gate_up_silu_w4a16_v3_gsrc_f16(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const float* __restrict__ src_row,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    __half* __restrict__ y) {
+    gu2_body_pp<1>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
+                   src_row, y);
+}
+
+// ============================================================================
+// v4（2026-12-14）：**scale/zp 提到 k 循环外**（照 Strata `Split::load` 的形态）
+//
+// 判据：`gu3_pp_bench` 的消融显示这 6 条「用完才 load」的全局读值 1.05~1.07×；
+//   它们的量极小（本 CTA 32 行 × 64 组 × 2 矩阵 = 8 KB scale + 2 KB zp，全 L2/冷，
+//   每级只需其中 1/8），却**在每次 mma 之前才发起**（`gs[q]` 直接喂 s2g → 第一条 mma
+//   就依赖它）。所以一次装进 smem，k 循环里只做 LDS。
+//
+// 代价：+10 KB smem（13.4 → 23.4 KB）。寄存器限 4 CTA/SM ⇒ 常驻**不掉档**。
+// 算术逐位同：`gs/us/gzp/uzp` 的值与地址语义一字未改，只是搬家。
+// ============================================================================
+template <int GSRC>
+__device__ __forceinline__ void gu4_body(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    const float* __restrict__ src_row,
+    __half* __restrict__ y) {
+    __shared__ unsigned char bs0[GU2_BN][GU2_WSTRIDE];
+    __shared__ unsigned char bs1[GU2_BN][GU2_WSTRIDE];
+    __shared__ __half as[GU2_ABM][GU2_ASTRIDE];
+    // 本 CTA 的 32 行 × 全部 k 组（cols/32）的 scale 与 zp：装一次，k 循环只读 smem
+    // 行跨距 +8 half（= +16 B，仍 16 B 对齐；128 B 正好 32 bank ⇒ 不 pad 就是 8 路 bank 冲突，
+    // 实测 0.92×）：144 B/行 ⇒ 36 word ⇒ 每行错开 4 个 bank
+    __shared__ unsigned short ssg[GU2_BN][GU2_MAXG + 8];
+    __shared__ unsigned short ssu[GU2_BN][GU2_MAXG + 8];
+    __shared__ unsigned szg[GU2_BN / 8][GU2_MAXG + 1];
+    __shared__ unsigned szu[GU2_BN / 8][GU2_MAXG + 1];
+
+    const int ex = (int)blockIdx.y;
+    if (ex >= e) return;
+    const int start = (int)off[ex];
+    const int end = (int)off[ex + 1];
+    if (start >= end || start >= n) return;
+    const int stop = (end < n) ? end : n;
+
+    const unsigned char* wge = wg + (size_t)ex * rows * (size_t)(cols / 2);
+    const unsigned short* sge = sg + (size_t)ex * rows * (size_t)groups;
+    const unsigned* zge = zg + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
+    const unsigned char* wue = wu + (size_t)ex * rows * (size_t)(cols / 2);
+    const unsigned short* sue = su + (size_t)ex * rows * (size_t)groups;
+    const unsigned* zue = zu + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups;
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int block_n = (int)blockIdx.x * GU2_BN;
+    const int bn = warp * 8 + g;
+    const int wn = block_n + bn;
+
+    // ── 一次性把本 CTA 的 scale/zp 装进 smem（协作装载：每线程 4 个 uint4 + 4 个字）
+    {
+        // scale：32 行 × groups 个 bf16 → 每线程按 8 个一组（uint4）
+        const int gvec = groups / 8;                      // 8 个 bf16 = 1 个 uint4
+        const int vec_per_mat = GU2_BN * gvec;
+        for (int i = tid; i < vec_per_mat; i += GU2_THREADS) {
+            const int r = i / gvec;
+            const int j = (i % gvec) * 8;
+            const int row = block_n + r;
+            uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0;
+            if (row < rows) {
+                v0 = *reinterpret_cast<const uint4*>(sge + (size_t)row * groups + j);
+                v1 = *reinterpret_cast<const uint4*>(sue + (size_t)row * groups + j);
+            }
+            *reinterpret_cast<uint4*>(&ssg[r][j]) = v0;
+            *reinterpret_cast<uint4*>(&ssu[r][j]) = v1;
+        }
+        // zp：4 个行组 × groups 个字
+        const int z_per_mat = (GU2_BN / 8) * groups;
+        for (int i = tid; i < z_per_mat; i += GU2_THREADS) {
+            const int r = i / groups;
+            const int j = i % groups;
+            const int row = block_n + r * 8;
+            unsigned z0 = 0, z1 = 0;
+            if (row < rows) {
+                z0 = zge[(size_t)(row >> 3) * groups + j];
+                z1 = zue[(size_t)(row >> 3) * groups + j];
+            }
+            szg[r][j] = z0;
+            szu[r][j] = z1;
+        }
+    }
+
+    {
+        // groups % 8 的尾巴按标量补（生产 groups=64 恒空跑；不写就是静默读到旧值）
+        for (int i = tid; i < GU2_BN; i += GU2_THREADS) {
+            const int row = block_n + i;
+            for (int j = (groups / 8) * 8; j < groups; ++j) {
+                ssg[i][j] = (row < rows) ? sge[(size_t)row * groups + j] : 0;
+                ssu[i][j] = (row < rows) ? sue[(size_t)row * groups + j] : 0;
+            }
+        }
+    }
+
+    for (int m = start; m < stop; m += GU2_ABM) {
+        const int cnt = min(GU2_ABM, stop - m);
+        float c0[4] = {}, c1[4] = {};
+
+        uint4 p0[2], p1[2], pa[GU2_ACHUNKS / GU2_THREADS];
+        gu2_fetch(p0, p1, wge, wue, rows, cols, block_n, 0, tid);
+        gu2_fetch_a(pa, xe, cols, m, cnt, 0, tid, GSRC ? src_row : nullptr);
+        __syncthreads();   // smem scale/zp 的装载对本 CTA 全体可见（也挡住上一轮 m 的 bs 复用）
+
+        for (int k0 = 0; k0 < cols; k0 += GU2_BK) {
+            __syncthreads();
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int idx = tid + c * GU2_THREADS;
+                const int r = idx / (GU2_BK / 32);
+                const int o = (idx % (GU2_BK / 32)) * 16;
+                *reinterpret_cast<uint4*>(&bs0[r][o]) = p0[c];
+                *reinterpret_cast<uint4*>(&bs1[r][o]) = p1[c];
+            }
+#pragma unroll
+            for (int c = 0; c < (GU2_ACHUNKS / GU2_THREADS); ++c) {
+                const int idx = tid + c * GU2_THREADS;
+                const int r = idx / (GU2_BK / 8);
+                const int j = idx % (GU2_BK / 8);
+                *reinterpret_cast<uint4*>(&as[r][j * 8]) = pa[c];
+            }
+            __syncthreads();
+
+            if (k0 + GU2_BK < cols) {
+                gu2_fetch(p0, p1, wge, wue, rows, cols, block_n, k0 + GU2_BK, tid);
+                gu2_fetch_a(pa, xe, cols, m, cnt, k0 + GU2_BK, tid,
+                            GSRC ? src_row : nullptr);
+            }
+
+            const int q0i = k0 / 32;
+            float gs[GU2_GROUPS], us[GU2_GROUPS];
+            int gzp[GU2_GROUPS], uzp[GU2_GROUPS];
+            {
+                const int shift = 4 * (wn & 7);
+                const int zr = bn >> 3;
+#pragma unroll
+                for (int q = 0; q < GU2_GROUPS; ++q) {
+                    gs[q] = gu2_bf16_to_f(ssg[bn][q0i + q]);
+                    us[q] = gu2_bf16_to_f(ssu[bn][q0i + q]);
+                    gzp[q] = (int)(szg[zr][q0i + q] >> shift) & 0xF;
+                    uzp[q] = (int)(szu[zr][q0i + q] >> shift) & 0xF;
+                }
+            }
+            __half2 s2g[GU2_GROUPS], z2g[GU2_GROUPS], s2u[GU2_GROUPS], z2u[GU2_GROUPS];
+#pragma unroll
+            for (int q = 0; q < GU2_GROUPS; ++q) {
+                s2g[q] = __float2half2_rn(gs[q]);
+                s2u[q] = __float2half2_rn(us[q]);
+                z2g[q] = __floats2half2_rn(1024.0f + (float)gzp[q], 1024.0f + (float)gzp[q]);
+                z2u[q] = __floats2half2_rn(1024.0f + (float)uzp[q], 1024.0f + (float)uzp[q]);
+            }
+#pragma unroll
+            for (int kk = 0; kk < GU2_BK; kk += 16) {
+                const int qg = kk >> 5;
+                const unsigned char* p00 = &bs0[bn][kk / 2 + t4];
+                const unsigned char* p10 = &bs1[bn][kk / 2 + t4];
+                uint32_t g00, g01, u00, u01;
+                gu2_pair_h2(p00[0], p00[4], s2g[qg], z2g[qg], g00, g01);
+                gu2_pair_h2(p10[0], p10[4], s2u[qg], z2u[qg], u00, u01);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&as[g][kk + 2 * t4]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&as[g][kk + 2 * t4 + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3])
+                    : "r"(a0), "r"(a0), "r"(a2), "r"(a2), "r"(g00), "r"(g01));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3])
+                    : "r"(a0), "r"(a0), "r"(a2), "r"(a2), "r"(u00), "r"(u01));
+            }
+        }
+
+        {
+            const int col = block_n + warp * 8 + t4 * 2;
+            if (g < cnt && col + 1 < rows) {
+                y[(size_t)(m + g) * rows + col] = gu2_silu_mul(c0[0], c1[0]);
+                y[(size_t)(m + g) * rows + col + 1] = gu2_silu_mul(c0[1], c1[1]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
+owl_moe_expert_gate_up_silu_w4a16_v4_f16(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    __half* __restrict__ y) {
+    gu4_body<0>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
+                nullptr, y);
+}
+
+extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
+owl_moe_expert_gate_up_silu_w4a16_v4_gsrc_f16(
+    const __half* __restrict__ xe, const float* __restrict__ off,
+    const float* __restrict__ src_row,
+    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    __half* __restrict__ y) {
+    gu4_body<1>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
                 src_row, y);
 }

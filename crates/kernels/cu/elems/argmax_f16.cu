@@ -165,3 +165,107 @@ extern "C" __global__ void owl_argmax_validx_rows_f16(
         out[row * 2 + 1] = (float)i;
     }
 }
+
+// ============================================================================
+// owl_argmax_margin_f16 —— argmax + **top1−top2 间隔**（2026-12-14 刀 W）
+//
+// 动机：抄 Strata `spec/window_rule.hpp::choose_window` 的 `spec_min_p` ——
+// 「草稿置信度低于阈值的那一行**不验**」。他们用草稿概率；我们用子集头 logits 的
+// **top1 − top2 间隔**（同一批 logits、零额外数据面），作为「这个草稿有多确定」的
+// 单调代理。
+//
+// 归约与 `owl_argmax_reduce` **同一份扫描序**（同一 chunk 序、同一平局取小索引），
+// 因此 `out[0]`（索引）与 `owl_argmax_f32idx_f16` **逐位相同**；额外在归约里多带
+// 一个「严格小于当前 best 的最大值」⇒ `out[1] = best − second`。
+// 边界：n ≤ 1 或全部相等 ⇒ margin = 0（最不确定）。
+// ============================================================================
+#include <cuda_fp16.h>
+
+__device__ __forceinline__ void owl_argmax_margin_reduce(
+    const __half* __restrict__ x, int n, int offset,
+    float* __restrict__ best_out, int* __restrict__ idx_out, float* __restrict__ margin_out) {
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    const __half* row = x + offset;
+
+    float best = -3.4e38f;
+    float second = -3.4e38f;
+    int bi = -1;
+
+    const int pre = (int)(((8 - ((size_t)(row - x) & 7)) & 7));
+    const int pre_n = (n < pre) ? n : pre;
+    for (int i = tid; i < pre_n; i += stride) {
+        const float v = __half2float(row[i]);
+        if (v > best) { second = best; best = v; bi = i; }
+        else if (v < best && v > second) { second = v; }
+    }
+    const __half* vrow = row + pre;
+    const int n8 = (n - pre_n) / ARGMAX_OWN;
+    const int tail0 = pre + n8 * ARGMAX_OWN;
+    for (int c0 = tid; c0 < n8; c0 += stride * 4) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int c = c0 + u * stride;
+            if (c < n8) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(vrow + c * ARGMAX_OWN);
+                const uint16_t* h = reinterpret_cast<const uint16_t*>(&raw);
+                const int base = pre + c * ARGMAX_OWN;
+                #pragma unroll
+                for (int e = 0; e < ARGMAX_OWN; ++e) {
+                    const float v = __half2float(*reinterpret_cast<const __half*>(&h[e]));
+                    if (v > best) { second = best; best = v; bi = base + e; }
+                    else if (v < best && v > second) { second = v; }
+                }
+            }
+        }
+    }
+    for (int i = tail0 + tid; i < n; i += stride) {
+        const float v = __half2float(row[i]);
+        if (v > best) { second = best; best = v; bi = i; }
+        else if (v < best && v > second) { second = v; }
+    }
+
+    __shared__ float s_val[ARGMAX_BLOCK];
+    __shared__ float s_2nd[ARGMAX_BLOCK];
+    __shared__ int s_idx[ARGMAX_BLOCK];
+    s_val[tid] = best;
+    s_2nd[tid] = second;
+    s_idx[tid] = bi;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float ov = s_val[tid + off], o2 = s_2nd[tid + off];
+            const int oi = s_idx[tid + off];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                // 对方更大：本方 best 降级成候选 second
+                s_2nd[tid] = fmaxf(s_2nd[tid], fmaxf(s_val[tid], o2));
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            } else {
+                s_2nd[tid] = fmaxf(s_2nd[tid], o2);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *best_out = s_val[0];
+        *idx_out = s_idx[0];
+        *margin_out = (s_val[0] > -3.4e38f && s_2nd[0] > -3.4e38f)
+                          ? (s_val[0] - s_2nd[0])
+                          : 0.0f;
+    }
+}
+
+extern "C" __global__ void owl_argmax_margin_f16(
+    const __half* __restrict__ x,
+    int n,
+    int offset,
+    float* __restrict__ out) {  // [2] = {argmax 索引(f32), top1−top2}
+    float v = 0.0f, m = 0.0f;
+    int i = -1;
+    owl_argmax_margin_reduce(x, n, offset, &v, &i, &m);
+    if (threadIdx.x == 0) {
+        out[0] = (float)i;
+        out[1] = m;
+    }
+}
