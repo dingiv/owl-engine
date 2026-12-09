@@ -319,6 +319,8 @@ gdn_fused_decode_v2 = true
 gguf_mmvq_l2_mib = 4
 gguf_tile = true
 gguf_cublas = true
+# 同输入组批（k/v、gate/up 各两发并一发；2026-12-13 W24，已翻默认）
+gguf_group = true
 gguf_mmq2 = true
 gguf_mmq = true
 gguf_smem = true

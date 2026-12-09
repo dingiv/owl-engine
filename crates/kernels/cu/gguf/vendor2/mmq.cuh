@@ -519,6 +519,13 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                         dst[ids_dst[j]*stride + i] = __float2half(sum[(j0/tile_C::J + n)*tile_C::ne + l]);
                     }
                 } else {
+#if defined(OWL_MMQ_WB_DEBUG)
+                    if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && j0 == 0 && n == 0 && l == 0) {
+                        printf("[wb-dbg] dst=%p stride=%d j=%d i=%d ids0=%d addr=%p val=%f i_max=%d j_max=%d\n",
+                               (void*) dst, stride, j, i, ids_dst[0], (void*) (dst + ids_dst[j]*stride + i),
+                               (double) sum[0], i_max, j_max);
+                    }
+#endif
                     dst[ids_dst[j]*stride + i] = __float2half(sum[(j0/tile_C::J + n)*tile_C::ne + l]);
                     GGML_UNUSED(y_scale_used);
                 }
@@ -869,7 +876,21 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback>().write_back;
 }
 
+
 // ---------------------------------------------------------------------------------------------
+
+// P9(owl,2026-12-13；**逐字抄** repos/basalt `src/prefill/mmq/mmq.cuh:447-455` 与内核三处):
+// 每矩阵权重指针表 —— 多矩阵一发的主干。`x` 入参此时是 `const char* const*`(设备表),
+// 矩阵下标 = `zt`(由 `fast_div_modulo(blockIdx.z, nchannels_y)` 得来,nchannels_y = 矩阵数)。
+// 上游注释:专家指针从设备内存读进来是 generic pointer,断言 global 地址空间才能让
+// 编译器发 LDG 而不是被 tile store 串行化的 generic LD。
+static __device__ __forceinline__ const char * mmq_load_x_ptr(const char * __restrict__ x, uint32_t idx) {
+    const char * xp = reinterpret_cast<const char * const *>(x)[idx];
+#if defined(__CUDA_ARCH__)
+    __builtin_assume(__isGlobal(xp));
+#endif
+    return xp;
+}
 
 template <ggml_type type, int J, bool fallback, bool fixup>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -959,7 +980,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int J, bool fallback>
+template <ggml_type type, int J, bool fallback, bool has_x_ptrs = false>
 static __device__ __forceinline__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, __half * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -1057,12 +1078,36 @@ static __device__ __forceinline__ void mul_mat_q(
 
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
+#if defined(OWL_MMQ_DBG2)
+        if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+            printf("[dbg2] z=%d zt=%d col_low=%d col_high=%d col_diff=%d idsz=%p ids0=%d it=%d j_max=%d\n",
+                   (int) blockIdx.z, (int) zt, col_low, col_high, col_diff, (void*) ids_dst,
+                   ids_dst ? ids_dst[col_low] : -1, it, col_diff - jt*J - 1);
+        }
+        __syncthreads();
+#endif
+#if defined(OWL_MMQ_DEBUG)
+        if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+            printf("[mmq-dbg] it=%d jt=%d I=%d J=%d nrows_x=%d ncols_dst=%d col_low=%d col_high=%d "
+                   "tile_x_max_i=%d tile_y_max_j=%d dst=%p off_dst=%d ids=%p y=%p off_y=%d\n",
+                   it, jt, I, J, nrows_x, ncols_dst, col_low, col_high,
+                   nrows_x - it*I - 1, col_diff - jt*J - 1, (void*) dst, offset_dst + it*I,
+                   (void*) ids_dst, (void*) y, offset_y);
+        }
+        __syncthreads();
+#endif
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const char * xp = x;
+        int offset_x = it*I*stride_row_x;
+        if constexpr (has_x_ptrs) {
+            xp = mmq_load_x_ptr(x, fastdiv(zt, channel_ratio));
+        } else {
+            offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
+        }
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+            (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
         return;
@@ -1151,12 +1196,26 @@ static __device__ __forceinline__ void mul_mat_q(
 
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
+#if defined(OWL_MMQ_DBG2)
+        if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+            printf("[dbg2] z=%d zt=%d col_low=%d col_high=%d col_diff=%d idsz=%p ids0=%d it=%d j_max=%d\n",
+                   (int) blockIdx.z, (int) zt, col_low, col_high, col_diff, (void*) ids_dst,
+                   ids_dst ? ids_dst[col_low] : -1, it, col_diff - jt*J - 1);
+        }
+        __syncthreads();
+#endif
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const char * xp = x;
+        int offset_x = it*I*stride_row_x;
+        if constexpr (has_x_ptrs) {
+            xp = mmq_load_x_ptr(x, fastdiv(zt, channel_ratio));
+        } else {
+            offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
+        }
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+            (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 
@@ -1236,11 +1295,17 @@ static __device__ __forceinline__ void mul_mat_q(
     const int tile_x_max_i = nrows_x  - it*I - 1;
     const int tile_y_max_j = col_diff - jt*J - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const char * xp = x;
+    int offset_x = it*I*stride_row_x;
+    if constexpr (has_x_ptrs) {
+        xp = mmq_load_x_ptr(x, fastdiv(zt, channel_ratio));
+    } else {
+        offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
+    }
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup>
-        (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 }

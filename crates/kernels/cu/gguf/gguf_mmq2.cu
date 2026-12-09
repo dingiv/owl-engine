@@ -314,3 +314,201 @@ OWL_MMQ2_WRAP16(owl_mmq2_q2k_j16, GGML_TYPE_Q2_K)
 // ⚠️ Q2_K **不在本刀**:它的激活布局是 `MMQ_Q8_1_DS_LAYOUT_D2S6`
 // (`mmq.cuh::mmq_get_q8_1_ds_layout`),而本适配层的量化手只有 D4 / DS4 两族 ⇒
 // 硬接会出 inf(实测)。本档 Q2_K 只有 1 张(19 MB),留在 tile 臂。
+
+// ============================================================================
+// **多矩阵一发**（2026-12-13 W22：verify 的 CTA 饥饿）
+//
+// 实测根因（单元台子 + ncu）：
+//   * MMQ2 的时间**与 m 无关**（m=1 与 m=8 逐形状同 µs）⇒ 列数不是成本；
+//   * 有效带宽只跟 **CTA 数 / wave** 走：`shexp 512×2048` 8 CTA（wave 0.05）
+//     ⇒ 65 GB/s（9% 峰）；`qkv 12288×2048` 192 CTA（wave 1.2）⇒ 329 GB/s（45%）；
+//   * ncu 对最差形状：Achieved Occupancy 8.4%、DRAM 16.3%、smem 限 2 block/SM，
+//     自带 rule「grid 只有 8 block < 80 SM ⇒ 90% 可回收」。
+//   ⇒ verify 一轮 `owl_mmq2_q8_0_j8` 250 发 / 4.40 ms（35%）的大头不是算力，
+//     是**每发只有个位数到几十个 CTA**。
+//
+// 本入口把**同一个 ggml 型**的多张矩阵并成一发：`grid=(max_nty, 1, n_mats)`，
+// 每张的 (n, k, w, xq, out) 从设备表取；`blockIdx.x*I >= n` 的 CTA 立即退出
+// （不同 n 共用 grid.x 上界 ⇒ 多出的空 CTA 只花几条指令）。
+//
+// **为什么不用改 vendor2**（判据逐条）：
+//   ① `!stream_k` 分支只读 `it = blockIdx.x`、`jt = blockIdx.y`，而我们 ntx=1
+//      ⇒ grid.y 恒 1、jt 恒 0（grid.y 不能挪用）；
+//   ② `blockIdx.z` 只经 `fast_div_modulo(z, nchannels_y)` 进 `wt/zt`，再由
+//      `stride_sample_x = stride_channel_x = 0` 抵消 ⇒ **用 z 载矩阵下标安全**；
+//   ③ 上游 `ids_dst_shared[j] = j`（恒等），与 z 无关。
+// ============================================================================
+// **多矩阵一发**（照 `repos/basalt` 的配方：`x_ptrs` + `ids_dst`/`expert_bounds` 的 MoE 分支）
+//
+// 契约（与 basalt `prefill::mmq::Product` 同构，dense 版）：
+//   * `w_tab` = 设备侧指针表，第 z 个 = 第 z 张矩阵的权重基址（`has_x_ptrs=true`）；
+//   * 矩阵下标 = `blockIdx.z`（核里经 `fast_div_modulo(blockIdx.z, nchannels_y)` 得 `zt`，
+//     故 `nchannels_y` 必须 = 矩阵数）；
+//   * `bounds` = 设备侧 `n+1` 个 int32：第 z 张矩阵吃 `xq` 的 `[bounds[z], bounds[z+1])` 行
+//     （dense 组全都读同一份激活 ⇒ **每对写 `[0, m)`**，不必单调）；
+//   * `ids` = 设备侧 `n*m` 个 int32：`ids[z*m + j]` = 第 z 张矩阵第 j 行落到 `out` 的哪一行
+//     （多矩阵不同输出张量 ⇒ 由调用方把输出摆进同一块 arena 并按行偏移填表）；
+//   * **同发矩阵必须同 (型, n, k)**（MoE 分支的 `nrows_x` 是均匀量）→ 组批按形状分组。
+#define OWL_MMQ2_MM_WRAP(ENTRY, TYPE, J, MAXT, MINB)                                             \
+    extern "C" __global__ __launch_bounds__(MAXT, MINB) void ENTRY(                              \
+        const void * const * __restrict__ w_tab, const void * __restrict__ xq,                  \
+        __half * __restrict__ out, const int * __restrict__ ids,                                \
+        const int * __restrict__ bounds, int n_mats, int n, int m, int k, int ld_dst) {         \
+        constexpr ggml_type ty = TYPE;                                                          \
+        constexpr int jj = J;                                                                   \
+        const uint3 bp = owl_mmq2_fastdiv_init((uint32_t) (k / ggml_cuda_type_traits<ty>::qk));  \
+        const uint3 one = make_uint3(1u, 0u, 1u);                                               \
+        const uint3 nch = owl_mmq2_fastdiv_init((uint32_t) n_mats);                             \
+        const uint3 ntx = owl_mmq2_fastdiv_init(1u);                                            \
+        /* `ncols_y` = xq 每个 k-block 的**行数** = n_mats·m_pad（不是 m）：           */       \
+        /* 多矩阵档的 xq 按矩阵分段，k-block 的步长是总行数。                          */       \
+        const int m_pad = ((m + jj - 1) / jj) * jj;                                             \
+        const int rows_y = n_mats * m_pad;                                                       \
+        mul_mat_q<ty, jj, false, /*has_x_ptrs=*/true>(                                          \
+            (const char *) w_tab, (const int *) xq, ids, bounds, out, nullptr, nullptr,          \
+            bp, n, m, k / ggml_cuda_type_traits<ty>::qk, rows_y, ld_dst,                         \
+            one, nch, 0, 0, 0, one, one, 0, 0, 0, ntx);                                          \
+    }
+
+// 只实例化 verify/decode 走的 J=8 三型（其余 J 档按需再加）。
+OWL_MMQ2_MM_WRAP(owl_mmq2_mmx_q8_0_j8, GGML_TYPE_Q8_0, 8, 256, 1)
+OWL_MMQ2_MM_WRAP(owl_mmq2_mmx_q5k_j8, GGML_TYPE_Q5_K, 8, 256, 1)
+OWL_MMQ2_MM_WRAP(owl_mmq2_mmx_q6k_j8, GGML_TYPE_Q6_K, 8, 256, 1)
+
+// ============================================================================
+// **同输入组批一发**（2026-12-13 W24：dense 侧真正能合的组）
+//
+// 与上面 `MM_WRAP` 的分工（**两种组，别混**）：
+//   * `MM_WRAP` = 上游 **MoE 配方**：`x_ptrs` 设备指针表 + `ids_dst`/`expert_bounds`
+//     的 MoE 分支 ⇒ 每张矩阵可吃**自己的**激活行段（行数可不等）与**自己的**输出张量。
+//   * 本档 = **同输入组**：N 张同 (型, n, k) 的矩阵读**同一份** `xq`（k/v、gate/up
+//     就是这种），输出落**同一块 arena** 的第 z 行段。⇒ 不需要指针表、不需要
+//     `ids`/`bounds`，`xq` 也不必按矩阵复制（`stride_channel_y = 0`）。
+//
+// 为什么权重走**核参数**而不是设备表：engine 的参数面只能解析 `Arg::Block`
+// （models 层不碰地址），设备指针表要么装载期预建（需要 iface 暴露 block 地址）、
+// 要么每步多一发建表核 —— 而本档的组只有 2~4 张，`blockIdx.z` 选一条三目最省。
+//
+// 判据（逐条对 `mul_mat_q` 的 `!stream_k` 分支）：
+//   ① `nchannels_y = N` ⇒ `fast_div_modulo(blockIdx.z, N)` 给 `wt=0 / zt=z`；
+//   ② `stride_sample_x = stride_channel_x = 0` ⇒ `offset_x` 与 z 无关（同一份权重？
+//      不 —— 权重由 `w` 选，`offset_x` 只是行内偏移）；
+//   ③ `stride_channel_dst = m*ld_dst` ⇒ 第 z 张写 arena 的第 z 段；
+//   ④ `ncols_y = m_pad`（不是 N·m_pad）⇒ 激活不分段；
+//   ⑤ `ids = nullptr` ⇒ `ids_dst_shared[j] = j`（恒等），`offset_dst` 不被清零；
+//   ⑥ `grid.y = 1`（`ntx = 1`）⇒ `jt = 0`，故组内 `m ≤ J`。
+// ============================================================================
+#define OWL_MMQ2_GRP2_WRAP(ENTRY, TYPE, J, MAXT, MINB)                                         \
+    extern "C" __global__ __launch_bounds__(MAXT, MINB) void ENTRY(                              \
+        const void * __restrict__ w0, const void * __restrict__ w1,                             \
+        const void * __restrict__ xq, __half * __restrict__ out,                                \
+        int n, int m, int k, int ld_dst) {                                                      \
+        constexpr ggml_type ty = TYPE;                                                          \
+        constexpr int jj = J;                                                                   \
+        const uint3 bp = owl_mmq2_fastdiv_init((uint32_t) (k / ggml_cuda_type_traits<ty>::qk));  \
+        const uint3 one = make_uint3(1u, 0u, 1u);                                               \
+        const uint3 nch = owl_mmq2_fastdiv_init(2u);                                            \
+        const uint3 ntx = owl_mmq2_fastdiv_init(1u);                                            \
+        const int m_pad = ((m + jj - 1) / jj) * jj;                                             \
+        const void * w = (blockIdx.z == 0) ? w0 : w1;                                           \
+        mul_mat_q<ty, jj, false, /*has_x_ptrs=*/false>(                                          \
+            (const char *) w, (const int *) xq, nullptr, nullptr, out, nullptr, nullptr,          \
+            bp, n, m, k / ggml_cuda_type_traits<ty>::qk, m_pad, ld_dst,                           \
+            one, nch, 0, 0, m * ld_dst, one, one, 0, 0, 0, ntx);                                  \
+    }
+
+#define OWL_MMQ2_GRP4_WRAP(ENTRY, TYPE, J, MAXT, MINB)                                         \
+    extern "C" __global__ __launch_bounds__(MAXT, MINB) void ENTRY(                              \
+        const void * __restrict__ w0, const void * __restrict__ w1,                             \
+        const void * __restrict__ w2, const void * __restrict__ w3,                             \
+        const void * __restrict__ xq, __half * __restrict__ out,                                \
+        int n, int m, int k, int ld_dst) {                                                      \
+        constexpr ggml_type ty = TYPE;                                                          \
+        constexpr int jj = J;                                                                   \
+        const uint3 bp = owl_mmq2_fastdiv_init((uint32_t) (k / ggml_cuda_type_traits<ty>::qk));  \
+        const uint3 one = make_uint3(1u, 0u, 1u);                                               \
+        const uint3 nch = owl_mmq2_fastdiv_init(4u);                                            \
+        const uint3 ntx = owl_mmq2_fastdiv_init(1u);                                            \
+        const int m_pad = ((m + jj - 1) / jj) * jj;                                             \
+        const int z = (int) blockIdx.z;                                                         \
+        const void * w = (z == 0) ? w0 : (z == 1) ? w1 : (z == 2) ? w2 : w3;                    \
+        mul_mat_q<ty, jj, false, /*has_x_ptrs=*/false>(                                          \
+            (const char *) w, (const int *) xq, nullptr, nullptr, out, nullptr, nullptr,          \
+            bp, n, m, k / ggml_cuda_type_traits<ty>::qk, m_pad, ld_dst,                           \
+            one, nch, 0, 0, m * ld_dst, one, one, 0, 0, 0, ntx);                                  \
+    }
+
+// 组批只挂 verify/decode 能出现的 J=8 三型；N=2/4 各一份（N=4 当前无生产调用者，
+// 留作「四张同输入」的形状 —— 见 `family::gguf::mmq2_grp_ok` 的注）。
+OWL_MMQ2_GRP2_WRAP(owl_mmq2_grp2_q8_0_j8, GGML_TYPE_Q8_0, 8, 256, 1)
+OWL_MMQ2_GRP2_WRAP(owl_mmq2_grp2_q5k_j8, GGML_TYPE_Q5_K, 8, 256, 1)
+OWL_MMQ2_GRP2_WRAP(owl_mmq2_grp2_q6k_j8, GGML_TYPE_Q6_K, 8, 256, 1)
+OWL_MMQ2_GRP4_WRAP(owl_mmq2_grp4_q8_0_j8, GGML_TYPE_Q8_0, 8, 256, 1)
+OWL_MMQ2_GRP4_WRAP(owl_mmq2_grp4_q5k_j8, GGML_TYPE_Q5_K, 8, 256, 1)
+OWL_MMQ2_GRP4_WRAP(owl_mmq2_grp4_q6k_j8, GGML_TYPE_Q6_K, 8, 256, 1)
+
+// ============================================================================
+// **异构组批**（2026-12-13 W26）：同 (型, k)、读同一份 xq、但 **n 各不相同** 的
+// 最多 4 张矩阵并一发（QSA 的 q|k|v 就是 8192/512/512）。
+//
+// 与 `GRP_WRAP`（同 n）的区别：n 与**输出段偏移**逐 z 由参数给（`off_z` 是
+// arena 内的元素偏移，段内行宽 = n_z）⇒ 每段的输出**天然连续**，消费方不必
+// 再 `narrow_strided`（我们每轮 124 发那个）。
+// 空 CTA：`it*I >= n_z` 立即退出（grid.x 按 max n 铺，大 n 的 z 不浪费）。
+// **前提**：4 张必须同 (型, k)（核的 stride_row_x / k 是均匀量）。
+// ============================================================================
+#define OWL_MMQ2_GRP4H_WRAP(ENTRY, TYPE, J, MAXT, MINB)                                         \
+    extern "C" __global__ __launch_bounds__(MAXT, MINB) void ENTRY(                             \
+        const void * __restrict__ w0, const void * __restrict__ w1,                             \
+        const void * __restrict__ w2, const void * __restrict__ w3,                             \
+        const void * __restrict__ xq, __half * __restrict__ out,                                \
+        int n0, int n1, int n2, int n3, int off0, int off1, int off2, int off3,                 \
+        int m, int k, int n_mats) {                                                             \
+        constexpr ggml_type ty = TYPE;                                                          \
+        constexpr int jj = J;                                                                   \
+        constexpr int I = ggml_cuda_mmq_get_I(ty, jj, false);                                   \
+        constexpr int qk = ggml_cuda_type_traits<ty>::qk;                                       \
+        extern __shared__ int smem[];                                                           \
+        int * ids = smem;                                                                       \
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;                                 \
+        const int nthr = blockDim.x * blockDim.y;                                               \
+        for (int j = tid; j < jj; j += nthr) {                                                  \
+            ids[j] = j;                                                                         \
+        }                                                                                       \
+        __syncthreads();                                                                        \
+        const int z = (int) blockIdx.z;                                                         \
+        const int it = (int) blockIdx.x;                                                        \
+        const int n = (z == 0) ? n0 : (z == 1) ? n1 : (z == 2) ? n2 : n3;                      \
+        const int off = (z == 0) ? off0 : (z == 1) ? off1 : (z == 2) ? off2 : off3;            \
+        if (it * I >= n) {                                                                      \
+            return;                                                                             \
+        }                                                                                       \
+        const void * w = (z == 0) ? w0 : (z == 1) ? w1 : (z == 2) ? w2 : w3;                   \
+        const int m_pad = ((m + jj - 1) / jj) * jj;                                             \
+        mul_mat_q_process_tile<ty, jj, false, /*fixup=*/false>(                                 \
+            (const char *) w, it * I * (k / qk), (const int *) xq, ids, out + off + it * I,      \
+            nullptr, nullptr, k / qk, m_pad, /*stride_col_dst=*/n, n - it * I - 1, m - 1, 0,     \
+            k / qk);                                                                            \
+    }
+
+OWL_MMQ2_GRP4H_WRAP(owl_mmq2_grp4h_q8_0_j8, GGML_TYPE_Q8_0, 8, 256, 1)
+OWL_MMQ2_GRP4H_WRAP(owl_mmq2_grp4h_q5k_j8, GGML_TYPE_Q5_K, 8, 256, 1)
+OWL_MMQ2_GRP4H_WRAP(owl_mmq2_grp4h_q6k_j8, GGML_TYPE_Q6_K, 8, 256, 1)
+
+// ============================================================================
+// **参数面探针**（2026-12-13 诊断用；10 行、不碰 mul_mat_q）
+//
+// 判据：多矩阵入口若连「读表 + 写 out_tab[mi]」都不对，卡点在**参数面**
+// （AOT cubin / 槽序 / 指针表），不在 GEMM 体内；反之卡点在 GEMM 体。
+// 由台子 `gguf_mmq2_dense_bench::gguf_mmq2_plumbing_probe` 调用。
+// ============================================================================
+extern "C" __global__ void owl_mmq2_mm_probe(const int * __restrict__ cta_mat,
+                                             const int * __restrict__ cta_tile,
+                                             __half * const * __restrict__ out_tab) {
+    const int g = (int) blockIdx.x;
+    const int mi = cta_mat[g];
+    const int it = cta_tile[g];
+    // 落点 = out_tab[mi] 的第 (it*64) 个 half（与 mm 档的 tile 几何一致）
+    __half * dst = out_tab[mi];
+    dst[it * 64] = __float2half(1.0f);
+}

@@ -553,6 +553,8 @@ pub struct GgufEnv {
     pub tile: bool,
     pub cublas: bool,
     pub mmq2: bool,
+    /// **同输入组批一发**（`[kernel] gguf_group`；缺省关）
+    pub group: bool,
     pub mmq: bool,
     pub smem: bool,
 }
@@ -564,6 +566,7 @@ impl Default for GgufEnv {
             tile: true,
             cublas: true,
             mmq2: true,
+            group: true,
             mmq: true,
             smem: true,
         }
@@ -640,6 +643,7 @@ impl EnvProvider {
                 tile: d.gguf_tile,
                 cublas: d.gguf_cublas,
                 mmq2: d.gguf_mmq2,
+                group: d.gguf_group,
                 mmq: d.gguf_mmq,
                 smem: d.gguf_smem,
             },

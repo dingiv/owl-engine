@@ -1624,7 +1624,13 @@ impl SpecDraft {
 #[serde(rename_all = "snake_case")]
 pub enum MtpDraftVocab {
     /// **出厂档**（≈52% 行 / 207 MiB）：`ASCII 且 id < 64k` ∪ **CJK/假名/谚文全留**。
-    /// 英文/代码与中文都能草（中文 AL 实测 0.72）；比 `en` 档只贵 ~0.04 ms/轮。
+    /// 英文/代码与中文都能草（中文 AL 实测 0.72）。
+    ///
+    /// ⚠️ **2026-12-13 实测（4080/GGUF，MTP d3）**：CJK 那半子集在英文负载上是**纯税** ——
+    /// `auto` vs `en` 同窗 A/B：`spec.propose` **2.682 → 2.200 ms**（−0.48）、
+    /// `spec.round` **13.284 → 12.839 ms**（−3.4%），**verify 与接受长度完全不变**
+    /// （两臂均 96 轮 / 195 tok）。旧注释里的"只贵 ~0.04 ms/轮"是错的（差 10×）。
+    /// ⇒ 纯英文/代码负载建议点名 `en`；中文负载必须留 `auto`（`en` 下中文 AL≈1.0）。
     #[default]
     Auto,
     /// **纯英/代码档**（≈26% 行 / 102 MiB，= Strata `draft_vocab_en.bin`）：
@@ -2083,6 +2089,13 @@ pub struct KernelCfg {
     pub gguf_cublas: bool,
     /// int8-MMA MMQ 臂(head 版;`m ≥ 64`)
     pub gguf_mmq2: bool,
+    /// **同输入组批一发**（2026-12-13 W24）：k/v、gate/up 各两发并一发
+    /// （`owl_mmq2_grp2_*_j8`）。
+    ///
+    /// 2026-12-13 夜**翻默认**：台子逐位门（组批 == 逐张单发）+ 真机文本门
+    /// （Paris / 9*43+34 两档输出逐字节相同）+ verify 轮 p50 13.07 → 12.62 ms
+    /// （**−2.7~3.4%**，两对背靠背同窗）。关掉 = 一键回退（`--set kernel.gguf_group=false`）。
+    pub gguf_group: bool,
     /// 官方 MMQ 臂(`m ≥ 32`)
     pub gguf_mmq: bool,
     /// smem 复用臂(`m ≥ 64`)
@@ -2572,6 +2585,7 @@ impl Default for KernelCfg {
             gguf_tile: true,
             gguf_cublas: true,
             gguf_mmq2: true,
+            gguf_group: true,
             gguf_mmq: true,
             gguf_smem: true,
             tag_wildcard: false,

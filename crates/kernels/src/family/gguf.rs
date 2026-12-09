@@ -887,6 +887,154 @@ pub const MMQ2_IQ2S_J8: &str = "owl_mmq2_iq2s_j8";
 pub const MMQ2_IQ2XS_J8: &str = "owl_mmq2_iq2xs_j8";
 pub const MMQ2_IQ2XXS_J8: &str = "owl_mmq2_iq2xxs_j8";
 
+// ---- **多矩阵一发**（2026-12-13 W22；verify 的 CTA 饥饿）----
+//
+// 判据 = 单元台子 `gguf_mmq2_dense_bench`：MMQ2 的时间与 m 无关，只跟 CTA 数
+// 走（8 CTA ⇒ 65 GB/s；192 CTA ⇒ 329 GB/s）；verify 一轮 250 发 q8_0 里绝大多数
+// 是个位数 CTA 的小形状。⇒ 同型多矩阵并成一发，`grid=(max_nty,1,n_mats)`。
+pub const MMQ2_MM_Q8_0_J8: &str = "owl_mmq2_mmx_q8_0_j8";
+pub const MMQ2_MM_Q5K_J8: &str = "owl_mmq2_mmx_q5k_j8";
+pub const MMQ2_MM_Q6K_J8: &str = "owl_mmq2_mmx_q6k_j8";
+
+/// 多矩阵发：**扁平一维 grid**（每个 CTA = 一条 (矩阵, tile)）。
+///
+/// `total_ctas` = Σ over 矩阵 of `ceil(n/I)`（host 按 `mmq2_i(m)` 算，与单矩阵档
+/// 同一产地）。**不铺空 CTA**：多铺的 CTA 会走进 `it*I ≥ n` 的越界写
+/// （2026-12-13 实测：grid.x 按 max_n 铺 ⇒ memcheck 报 0x60 处越界写）。
+pub fn mmq2_mm_geom(n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let gx = n.div_ceil(mmq2_i(m)).max(1) as u32;
+    ((gx, 1, n_mats.max(1) as u32), (32, (mmq2_threads(m) / 32) as u32, 1))
+}
+
+/// 多矩阵发所需的**静态表**（`ids` + `bounds`），与 `(n_mats, m)` 绑定。
+///
+/// * `bounds`（n_mats+1 个 int32）：第 z 张吃 xq 的 `[bounds[z], bounds[z+1])` 行
+///   ⇒ xq 必须**按矩阵分段**（每段 m_pad 行；同形状组读同一份激活时就是复制 m 行）。
+/// * `ids`（n_mats·m 个 int32）：`ids[z*m + j]` = 第 z 张第 j 行落到 arena 的哪一行
+///   ⇒ 本函数给 `z*m + j`，即 arena = `[n_mats·m, n]` 行主序、第 z 段就是第 z 张。
+///
+/// 判据由 `mmq2_mm_tables_layout` 单测钉住（2026-12-13：这四行语义错了三次才对齐，
+/// `expert_bounds` 是 **n+1 个边界**、不是成对；`ncols_y` 是总行数、不是 m）。
+pub fn mmq2_mm_tables(n_mats: usize, m: usize) -> (Vec<i32>, Vec<i32>) {
+    let ids: Vec<i32> = (0..(n_mats * m) as i32).collect();
+    let bounds: Vec<i32> = (0..=n_mats).map(|z| (z * m) as i32).collect();
+    (ids, bounds)
+}
+
+/// 型 → 多矩阵入口（只挂 verify/decode 的 J=8 三型；其余 `None` = 不许走多矩阵）
+pub const fn mmq2_mm_entry_for(ty: GgmlTy) -> Option<&'static str> {
+    match ty {
+        GgmlTy::Q8_0 => Some(MMQ2_MM_Q8_0_J8),
+        GgmlTy::Q5K => Some(MMQ2_MM_Q5K_J8),
+        GgmlTy::Q6K => Some(MMQ2_MM_Q6K_J8),
+        _ => None,
+    }
+}
+
+// ---- **同输入组批一发**（2026-12-13 W24；dense 侧唯一真能合的组）----
+//
+// 与上面「多矩阵」（MoE 配方：指针表 + ids/bounds + 分段 xq）**不是同一个东西**：
+// 本族要求 N 张矩阵**读同一份激活**（k/v、gate/up 就是这种），输出落同一块
+// arena 的第 z 行段；激活不分段、无表、权重走核参数。判据见 `.cu` 的
+// `OWL_MMQ2_GRP_WRAP` 注。
+//
+// 为什么只到 4：真实数据流里同输入同形的组最大就是 4（QSA 层 k/v/gate/up
+// 分属两个**不同激活**：k/v 吃 attn 输入、gate/up 吃 attention 后的残差流，
+// 同发不可能的边界就在这里）；组内必须 `n ≡ 0 (mod I)`、`k ≡ 0 (mod 128)`。
+/// 组批入口（N=2 / N=4 × Q8_0/Q5K/Q6K，J=8）
+pub const MMQ2_GRP2_Q8_0_J8: &str = "owl_mmq2_grp2_q8_0_j8";
+pub const MMQ2_GRP2_Q5K_J8: &str = "owl_mmq2_grp2_q5k_j8";
+pub const MMQ2_GRP2_Q6K_J8: &str = "owl_mmq2_grp2_q6k_j8";
+pub const MMQ2_GRP4_Q8_0_J8: &str = "owl_mmq2_grp4_q8_0_j8";
+pub const MMQ2_GRP4_Q5K_J8: &str = "owl_mmq2_grp4_q5k_j8";
+pub const MMQ2_GRP4_Q6K_J8: &str = "owl_mmq2_grp4_q6k_j8";
+
+/// 组批发几何：`grid = (ceil(n/I), 1, N)`。
+///
+/// 与单矩阵档**同一产地**（`mmq2_i`/`mmq2_threads`）—— 逐型 I 不同，手抄会漂。
+pub fn mmq2_grp_geom(n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let gx = n.div_ceil(mmq2_i(m)).max(1) as u32;
+    (
+        (gx, 1, n_mats.max(1) as u32),
+        (32, (mmq2_threads(m) / 32) as u32, 1),
+    )
+}
+
+/// 组批准入（缺一回退到逐条 `GgufMmq2`，**不静默改语义**）。
+///
+/// ① 型 ∈ J=8 三型（其余型在 verify/decode 不出现，或 stream_k 仍开）；
+/// ② `m ∈ 1..=J`（`grid.y = 1` ⇒ `jt = 0`，超过 J 会漏算）；
+/// ③ `n ≡ 0 (mod I)`、`k ≡ 0 (mod 128)`（`fallback=false` 与 q8_1_mmq 布局的前提）；
+/// ④ `n_mats ∈ 2..=4`（N=2/4 已实例化，其余 `None` = 响亮拒）。
+pub const fn mmq2_grp_ok(ty: GgmlTy, m: usize, n: usize, k: usize, n_mats: usize) -> bool {
+    mmq2_grp_entry_for(ty, n_mats).is_some()
+        && m >= 1
+        && m <= MMQ2_TINY_J
+        && n.is_multiple_of(mmq2_i(m))
+        && k.is_multiple_of(MMQ2_QK)
+}
+
+/// (型, N) → 组批入口；不在已实例化集 = `None`。
+pub const fn mmq2_grp_entry_for(ty: GgmlTy, n_mats: usize) -> Option<&'static str> {
+    match (ty, n_mats) {
+        (GgmlTy::Q8_0, 2) => Some(MMQ2_GRP2_Q8_0_J8),
+        (GgmlTy::Q5K, 2) => Some(MMQ2_GRP2_Q5K_J8),
+        (GgmlTy::Q6K, 2) => Some(MMQ2_GRP2_Q6K_J8),
+        (GgmlTy::Q8_0, 4) => Some(MMQ2_GRP4_Q8_0_J8),
+        (GgmlTy::Q5K, 4) => Some(MMQ2_GRP4_Q5K_J8),
+        (GgmlTy::Q6K, 4) => Some(MMQ2_GRP4_Q6K_J8),
+        _ => None,
+    }
+}
+
+// ---- **异构组批**（2026-12-13 W26）：同 (型,k) 同激活、n 各不相同 ----
+pub const MMQ2_GRP4H_Q8_0_J8: &str = "owl_mmq2_grp4h_q8_0_j8";
+pub const MMQ2_GRP4H_Q5K_J8: &str = "owl_mmq2_grp4h_q5k_j8";
+pub const MMQ2_GRP4H_Q6K_J8: &str = "owl_mmq2_grp4h_q6k_j8";
+
+/// 型 → 异构组批入口（与同 n 组同集）
+pub const fn mmq2_grp4h_entry_for(ty: GgmlTy) -> Option<&'static str> {
+    match ty {
+        GgmlTy::Q8_0 => Some(MMQ2_GRP4H_Q8_0_J8),
+        GgmlTy::Q5K => Some(MMQ2_GRP4H_Q5K_J8),
+        GgmlTy::Q6K => Some(MMQ2_GRP4H_Q6K_J8),
+        _ => None,
+    }
+}
+
+/// 异构组批几何：`grid=(ceil(max_n/I), 1, N)`；空 CTA 由核内 `it*I >= n_z` 退场。
+pub fn mmq2_grp4h_geom(max_n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let gx = max_n.div_ceil(mmq2_i(m)).max(1) as u32;
+    (
+        (gx, 1, n_mats.max(1) as u32),
+        (32, (mmq2_threads(m) / 32) as u32, 1),
+    )
+}
+
+/// 异构组批准入：每张 `n_z % I == 0`、`k % 128 == 0`、`m ≤ J`、`N ∈ 2..=4`、同型。
+pub const fn mmq2_grp4h_ok(ty: GgmlTy, m: usize, k: usize, ns: &[usize]) -> bool {
+    if mmq2_grp4h_entry_for(ty).is_none() || m < 1 || m > MMQ2_TINY_J || !k.is_multiple_of(MMQ2_QK) {
+        return false;
+    }
+    if ns.len() < 2 || ns.len() > 4 {
+        return false;
+    }
+    let i = mmq2_i(m);
+    let mut idx = 0;
+    while idx < ns.len() {
+        if !ns[idx].is_multiple_of(i) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
+}
+
+/// 组批的**输出 arena 行数**（`N·m`；每张占 `[z·m, (z+1)·m)`）。
+pub const fn mmq2_grp_rows(m: usize, n_mats: usize) -> usize {
+    m * n_mats
+}
+
 /// Q3_K / J=64,128(2026-10-27 补;此前 m>16 落 tile 臂)
 pub const MMQ2_Q3K_J64: &str = "owl_mmq2_q3k_j64";
 pub const MMQ2_Q3K_J128: &str = "owl_mmq2_q3k_j128";
@@ -1687,6 +1835,65 @@ mod tests {
         assert_eq!((gy, gz), (1, 1));
         assert_eq!((bx, by, bz), (32, 8, 1));
         assert_eq!(gx, (5120 / 128) * (2048 / 256));
+    }
+
+    /// 多矩阵发的**表语义**（2026-12-13 定谳；这三行错了三次才对齐）：
+    /// `bounds` 是 **n_mats+1 个边界**（不是成对），`ids` 把第 z 张的 m 行映射到
+    /// arena 的 `[z*m, (z+1)*m)`；几何 `(nty,1,n_mats)`。
+    #[test]
+    fn mmq2_mm_tables_layout() {
+        for &(nm, m) in &[(2usize, 4usize), (4, 4), (8, 4), (3, 1), (4, 8)] {
+            let (ids, bounds) = mmq2_mm_tables(nm, m);
+            assert_eq!(bounds.len(), nm + 1, "bounds 必须是 n_mats+1 个边界");
+            assert_eq!(bounds[0], 0);
+            assert_eq!(bounds[nm] as usize, nm * m);
+            for z in 0..nm {
+                assert_eq!(bounds[z] as usize, z * m);
+                for j in 0..m {
+                    assert_eq!(ids[z * m + j] as usize, z * m + j, "arena 段内行号必须连续");
+                }
+            }
+            assert_eq!(ids.len(), nm * m);
+            // 几何：tile 数按 n/ I，z 轴 = 矩阵数
+            let ((gx, gy, gz), (bx, _, _)) = mmq2_mm_geom(512, m, nm);
+            assert_eq!((gx, gy, gz), (512u32.div_ceil(mmq2_i(m) as u32), 1, nm as u32));
+            assert_eq!(bx, 32);
+        }
+    }
+
+    /// **组批几何/准入**（2026-12-13 W24）：入口集 × I 同源 × 段行数。
+    ///
+    /// 这三行是接线最容易漂的地方：`grid.x` 用 `mmq2_i(m)`（不是写死 64）、
+    /// z 轴 = N（核靠 `fast_div_modulo(z, N)` 取 zt）、arena 行数 = N·m。
+    #[test]
+    fn mmq2_grp_geometry_and_entry() {
+        for &(ty, n_mats, want) in &[
+            (GgmlTy::Q8_0, 2usize, "owl_mmq2_grp2_q8_0_j8"),
+            (GgmlTy::Q5K, 2, "owl_mmq2_grp2_q5k_j8"),
+            (GgmlTy::Q6K, 2, "owl_mmq2_grp2_q6k_j8"),
+            (GgmlTy::Q8_0, 4, "owl_mmq2_grp4_q8_0_j8"),
+        ] {
+            assert_eq!(mmq2_grp_entry_for(ty, n_mats), Some(want));
+        }
+        // 未实例化 = None（不是静默挑一个）
+        assert_eq!(mmq2_grp_entry_for(GgmlTy::Q4K, 2), None);
+        assert_eq!(mmq2_grp_entry_for(GgmlTy::Q8_0, 3), None);
+        assert_eq!(mmq2_grp_entry_for(GgmlTy::Q8_0, 8), None);
+
+        // 几何：gx 跟着 mmq2_i(m) 走（m≤8 ⇒ I=64），z = N，block = (32, 2·I/32)
+        for m in [1usize, 4, 8] {
+            let ((gx, gy, gz), (bx, by, bz)) = mmq2_grp_geom(512, m, 2);
+            assert_eq!((gx, gy, gz), (512 / mmq2_i(m) as u32, 1, 2));
+            assert_eq!((bx, by, bz), (32, (mmq2_threads(m) / 32) as u32, 1));
+        }
+        // 准入：组内 m ≤ J(8)、n % I == 0、k % 128 == 0、N ∈ {2,4}
+        assert!(mmq2_grp_ok(GgmlTy::Q8_0, 4, 512, 2048, 2));
+        assert!(!mmq2_grp_ok(GgmlTy::Q8_0, 9, 512, 2048, 2), "m > J 会漏算（grid.y = 1）");
+        assert!(!mmq2_grp_ok(GgmlTy::Q8_0, 4, 520, 2048, 2), "n 必须整除 I");
+        assert!(!mmq2_grp_ok(GgmlTy::Q8_0, 4, 512, 1600, 2), "k 必须整除 128");
+        assert!(!mmq2_grp_ok(GgmlTy::Q4K, 4, 512, 2048, 2));
+        assert_eq!(mmq2_grp_rows(4, 2), 8);
+        assert_eq!(mmq2_grp_rows(4, 4), 16);
     }
 
     /// J=8 小 m 档（2026-11-30 复位）：J/I/线程/入口/几何必须同源。

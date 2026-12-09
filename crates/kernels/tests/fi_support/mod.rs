@@ -347,3 +347,11 @@ impl Drop for RawGraph {
 pub fn rewrite_block(res: &mut TestRes, b: &Bytes, bytes: &[u8]) {
     res.upload_block(b, bytes).expect("rewrite_block");
 }
+
+impl TestRes {
+    /// 把某个块整体清零（台子冲 L2 用；块不在册即 panic —— 测试面直白）
+    pub fn memset(&mut self, id: u64) {
+        let s = self.blocks.get_mut(&id).expect("块在册");
+        self.stream.memset_zeros(s).expect("memset");
+    }
+}

@@ -336,11 +336,21 @@ impl Qwen4Qsa {
     /// 拆键臂：q/k/v 三发（TP 档与非 W4A16Awq 档的唯一路径）。
     fn project_qkv(&self, xs: &TensorOps, ctx: &ForwardCtx) -> (TensorOps, TensorOps, TensorOps) {
         if !self.qkv_live.load(std::sync::atomic::Ordering::Relaxed) {
-            return (
-                self.q_proj.forward(xs, ctx),
-                self.k_proj.forward(xs, ctx),
-                self.v_proj.forward(xs, ctx),
-            );
+            // **GGUF 异构组批**（2026-12-13 W26）：q|k|v 读同一个 `xs`、同 (型,k)、
+            // n 各不同（8192/512/512）⇒ **一发**（n 与输出段偏移逐 z 给）。
+            // 不适用（非 GGUF / m>8 / 型不一致）就逐条原路。
+            return match crate::layers::linear::gguf_group_gemm_hetero(
+                &[&self.q_proj, &self.k_proj, &self.v_proj],
+                xs,
+                &ctx.env.gguf,
+            ) {
+                Some(g) => (g[0].clone(), g[1].clone(), g[2].clone()),
+                None => (
+                    self.q_proj.forward(xs, ctx),
+                    self.k_proj.forward(xs, ctx),
+                    self.v_proj.forward(xs, ctx),
+                ),
+            }
         }
         let tokens = ctx.tokens;
         let merged = self

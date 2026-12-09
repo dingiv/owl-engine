@@ -577,6 +577,13 @@ pub enum SemanticKernel {
     /// **GGUF int8-MMA MMQ**(W-2f;head 版 llama.cpp):权重块字节直读 +
     /// q8_1_mmq 激活 → f16 —— 走 `mma.sync.m16n8k16.s8`(sm80+ int8 张量核)
     GgufMmq2,
+    /// **GGUF 异构组批 GEMM**（2026-12-13 W26）：同 (型,k) 同激活、n 各不同
+    /// （QSA q|k|v）。aux = `[ty, m, k, max_n, n_mats]`。
+    GgufMmq2GroupHetero,
+    /// **GGUF 同输入组批 GEMM**（2026-12-13 W24）：N 张同 (型, n, k) 的权重读
+    /// **同一份** `xq`（k/v、gate/up 就是这种），一发算出 → arena `[N·m, n]`
+    /// 的第 z 行段。aux = `[ty, m, n, n_mats]`；调用方按行段 `slice_view` 取回。
+    GgufMmq2Group,
     /// 同上:**激活量化** f16 → `block_q8_1_mmq`(DS4 布局;Q4_K/Q5_K)
     GgufMmq2QuantDs4,
     /// 同上(D4 布局;Q8_0/Q6_K)
@@ -895,6 +902,8 @@ impl SemanticKernel {
             SemanticKernel::GgufGemmSmem => "gguf.gemm_smem",
             SemanticKernel::GgufMmq => "gguf.mmq",
             SemanticKernel::GgufMmq2 => "gguf.mmq2",
+            SemanticKernel::GgufMmq2Group => "gguf.group_gemm",
+            SemanticKernel::GgufMmq2GroupHetero => "gguf.group_hetero",
             SemanticKernel::GgufMmq2QuantDs4 => "gguf.mmq2_quant_ds4",
             SemanticKernel::GgufMmq2QuantD4 => "gguf.mmq2_quant_d4",
             SemanticKernel::GgufMmq2QuantDs4Bf16 => "gguf.mmq2_quant_ds4_bf16",

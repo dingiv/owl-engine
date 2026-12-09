@@ -71,6 +71,33 @@ pub(crate) const GGUF_CUBLAS_MIN_M: usize = 64;
 pub(crate) const GGUF_MMQ2_MIN_M: usize = owl_kernels::family::gguf::MMQ2_SMALL_M;
 /// 大权重档（≥ 64 M 元素）在 m ≥ 2 就走 mmq2（判据见 `mmq2_ok_any_m` 注）。
 pub(crate) const GGUF_MMQ2_BIG_ELEMS: usize = 64 << 20;
+/// **mmq2 的“饥饿 CTA”下限**（2026-12-13 W27，实测立案）。
+///
+/// 单发 mmq2 的 CTA 数 = `n / mmq2_i(m)`（m ≤ 8 时 `i = 64`）。CTA 数少时
+/// **每发就那几个 SM 在抽字节**，实测吞吐几乎正比于 warp 数（≈5 GB/s/warp）：
+///
+/// | 形状（q8_0, m=4） | mmq2 CTA | mmq2 | MMVQ（warp/行） | 差 |
+/// |---|---:|---:|---:|---:|
+/// | **256×8192**（hc_*_down_inject，生产 80 发/轮） | **4** | **42.8 µs / 78 GB/s** | **16.4 µs** | **−62%** |
+/// | 512×2048（k/v） | 8 | 16.5 µs | 10.4 µs | −37% |
+/// | 2048×4096（ssm_out/attn_output） | 32 | 40.9 µs | 34.0 µs | −17% |
+/// | 4096×2048（shexp gate\\|up） | 64 | 28.6 µs | 33.7 µs | **+18%** |
+///
+/// ⇒ 交叉点在 **16 CTA**（表 = 台子 `gguf_mmq2_starved_n_ab`，冷 L2 单发）。
+/// 低于它的形状改走 MMVQ（权重按 token 重读 m 遍，但 78 GB/s 的基座离带宽
+/// 墙还差 ~9 倍，换 CTA 数明显划算）。**组批臂不受此门限**（`gguf_group_*`
+/// 有自己的资格门；k/v 的 8 CTA 由组批抬到 16+）。
+pub(crate) const GGUF_MMQ2_MIN_CTAS: usize = 16;
+
+/// 单发 mmq2 在这个形状上会**饥饿**吗（判据见 [`GGUF_MMQ2_MIN_CTAS`]）。
+///
+/// ⚠️ 只在 **verify 档（`m ≤ 8`，J=8）** 上成立：m 大时一个 CTA 覆盖整
+/// 列窗，单发 1~2 个 CTA 是**权重复用**的收益（prefill 的正路），不是饥饿。
+/// 2026-12-13 实测：`m=64, n=128` 的预填档一旦被本门踢去 cuBLAS，
+/// `gguf_臂集随配置切换` 直接红。
+pub(crate) fn gguf_mmq2_cta_starved(m: usize, n: usize) -> bool {
+    m <= 8 && n.div_ceil(owl_kernels::family::gguf::mmq2_i(m)) < GGUF_MMQ2_MIN_CTAS
+}
 
 // int8-MMA MMQ 开关(`[dispatch] gguf_mmq2`;缺省开)。
 // 原 `OWL_GGUF_MMQ2` env(2026-10-21 收编⇒`env.gguf.mmq2`)。
@@ -168,6 +195,10 @@ pub(crate) fn gguf_quant_gemm(
         && col_index.is_none()
         && arms.mmq2
         && mmq2_ready
+        // **反饥饿闸**（W27，2026-12-13）：CTA 数 < 16 的形状一颗 CTA 只能抽
+        // ~5 GB/s，实测 n=256 的 80 发/轮在 78 GB/s 上躺着（总账 §1.4：
+        // 2.371 ms = 19.8%、ncu DRAM 9.9% / waves 0.03）⇒ 让给 MMVQ。
+        && !gguf_mmq2_cta_starved(m, out_dim)
     {
         use owl_kernels::family::gguf as famg;
         let bf16 = xs.dtype == Dtype::BF16;
@@ -417,6 +448,196 @@ pub(crate) fn gguf_quant_gemm(
         .arg_i32(out_dim as i32)
         .aux(&[ty.code() as usize, m, out_dim])
         .with_shape(Dtype::F16, vec![m, out_dim])
+}
+
+/// **GGUF 同输入组批 GEMM**（2026-12-13 W24）：N ∈ {2,4} 张同 (型, n, k)
+/// 且**读同一份激活**的层并成一发（`owl_mmq2_grp{2,4}_*_j8`）。
+///
+/// 为什么只有 k/v 与 gate/up 能合：`attn_k`/`attn_v` 吃同一个 attn 输入、
+/// `ffn_gate_shexp`/`ffn_up_shexp` 吃同一个 MLP 输入 —— 两组各 2 张；
+/// **四张一发不可能**（k/v 的结果喂 attention，gate/up 的输入是 attention
+/// 之后的残差流：同发要么早算 MLP（输入不存在），要么晚算 k/v（attention 等它））。
+/// 所以本口只服务 2 张（N=4 的入口留着给将来同输入的 4 张形状，当前无调用者）。
+///
+/// 资格（缺一即 `None` ⇒ 调用方逐条走原路，**不静默改语义**）：
+/// ① 每层过**单发 mmq2 臂的同一道门**（`gguf_group_shape` = 型/形状/m 门槛）；
+/// ② 同型同形（核把 `n`/`k` 当均匀量）；
+/// ③ 无列序表（`ssm_out` 的 tiled 列序）
+/// 、无 `out_dt`（DFlash2 的成对缩放只对单发成立）；
+/// ④ 型 ∈ J=8 三型 且 `n % I == 0`、`k % 128 == 0`（`mmq2_grp_ok`）；
+/// ⑤ `[kernel] gguf_mmq2` 与 `gguf_group` 都开。
+///
+/// 数值口径：组批核的每张矩阵走**同一个** `mul_mat_q` tile 分支（`has_x_ptrs=false`，
+/// 与单发档逐指令同），差别只在 `blockIdx.z` 选权重 + 输出段偏移 ⇒
+/// 门 = `gguf_mmq2_group_matches_single`（台子，逐位）。
+pub(crate) fn gguf_group_gemm(
+    ls: &[&Linear],
+    xs: &TensorOps,
+    arms: &crate::env::GgufEnv,
+) -> Option<Vec<TensorOps>> {
+    if !arms.mmq2 || !arms.group || !(2..=4).contains(&ls.len()) {
+        return None;
+    }
+    if !matches!(xs.dtype, Dtype::F16 | Dtype::BF16) {
+        return None;
+    }
+    let sh = xs.shape();
+    let m: usize = sh[..sh.len().checked_sub(1)?]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    let first = *ls.first()?;
+    let (ty, n, k) = first.gguf_group_shape(m)?;
+    if !owl_kernels::family::gguf::mmq2_grp_ok(ty, m, n, k, ls.len()) {
+        return None;
+    }
+    if ls.iter().any(|l| l.gguf_group_shape(m) != Some((ty, n, k))) {
+        return None;
+    }
+    use owl_kernels::family::gguf as famg;
+    // 激活 → q8_1_mmq：**组内只做一次**（这正是组批的另一半收益）。
+    let bf16 = xs.dtype == Dtype::BF16;
+    let quant = famg::mmq2_quant_entry_for_act(ty, bf16)?;
+    let quant = match quant {
+        famg::MMQ2_QUANT_DS4 => SemanticKernel::GgufMmq2QuantDs4,
+        famg::MMQ2_QUANT_DS4_BF16 => SemanticKernel::GgufMmq2QuantDs4Bf16,
+        famg::MMQ2_QUANT_D4_BF16 => SemanticKernel::GgufMmq2QuantD4Bf16,
+        _ => SemanticKernel::GgufMmq2QuantD4,
+    };
+    let m_pad = famg::mmq2_xq_tokens(m);
+    let xq = TensorOps::call(quant)
+        .arg(xs)
+        .arg_i32(m_pad as i32)
+        .arg_i32(m as i32)
+        .arg_i32(k as i32)
+        .aux(&[m, k])
+        .with_shape(
+            Dtype::U8,
+            vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+        );
+    let n_mats = ls.len();
+    // 输出 arena：`[N·m, n]`，第 z 段 = 第 z 张（核内按 `zt·m·n` 偏移）。
+    // **不把 arena 当 `.arg` 传**：输出块由装配器按 `O` 槽追加（`t_out`），
+    // 传成第 4 个父依赖会让 lower 的 T 槽数对不上（2026-12-13 实测：
+    // `签名 T 槽 3 != 父依赖 4`，boot 捕获期当场 panic）。
+    let mut call = TensorOps::call(SemanticKernel::GgufMmq2Group);
+    for l in ls {
+        call = call.arg(&l.w.decl());
+    }
+    let out = call
+        .arg(&xq)
+        // ⚠️ 标量槽序 = **PARAMS 声明序**（`n, m, k, ld_dst`），不是调用语义序；
+        // 2026-12-13 实测：写成 (m, n, …) ⇒ 核里 n=4/m=512，warmup 越界
+        // ILLEGAL_ADDRESS（台子逐位绿也照样炸 —— 台子是位置传参，引擎按表装配）。
+        .arg_i32(n as i32)
+        .arg_i32(m as i32)
+        .arg_i32(k as i32)
+        .arg_i32(n as i32) // ld_dst = arena 行宽
+        .aux(&[ty.code() as usize, m, n, n_mats])
+        .with_shape(Dtype::F16, vec![n_mats * m, n]);
+    Some(
+        (0..n_mats)
+            .map(|z| out.slice_view(z * m * n, vec![m, n]))
+            .collect(),
+    )
+}
+
+/// **GGUF 异构组批 GEMM**（2026-12-13 W26）：同 (型, k)、读同一份 `xs`、**n 各不同**的
+/// 最多 4 张矩阵并一发（QSA 的 `q|k|v` = 8192/512/512）。
+///
+/// 与 [`gguf_group_gemm`] 的区别：每张的 n 与**输出段偏移**逐 z 给出 ⇒ 每段输出
+/// 天然连续，消费方**不再 `narrow_strided`**（我们每轮 124 发的那类）。
+/// 资格：同型、同 k、`n_z % I == 0`、`m ≤ 8`、2..=4 张（其余回退逐条）。
+pub(crate) fn gguf_group_gemm_hetero(
+    ls: &[&Linear],
+    xs: &TensorOps,
+    arms: &crate::env::GgufEnv,
+) -> Option<Vec<TensorOps>> {
+    if !arms.mmq2 || !arms.group || !(2..=4).contains(&ls.len()) {
+        return None;
+    }
+    if !matches!(xs.dtype, Dtype::F16 | Dtype::BF16) {
+        return None;
+    }
+    let sh = xs.shape();
+    let m: usize = sh[..sh.len().checked_sub(1)?].iter().product::<usize>().max(1);
+    let (ty, _, k) = ls.first()?.gguf_group_shape(m)?;
+    let ns: Vec<usize> = ls
+        .iter()
+        .map(|l| match l.gguf_group_shape(m) {
+            Some((t, n, kk)) if t == ty && kk == k => Some(n),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !owl_kernels::family::gguf::mmq2_grp4h_ok(ty, m, k, &ns) {
+        return None;
+    }
+    use owl_kernels::family::gguf as famg;
+    let bf16 = xs.dtype == Dtype::BF16;
+    let quant = match famg::mmq2_quant_entry_for_act(ty, bf16)? {
+        famg::MMQ2_QUANT_DS4 => SemanticKernel::GgufMmq2QuantDs4,
+        famg::MMQ2_QUANT_DS4_BF16 => SemanticKernel::GgufMmq2QuantDs4Bf16,
+        famg::MMQ2_QUANT_D4_BF16 => SemanticKernel::GgufMmq2QuantD4Bf16,
+        _ => SemanticKernel::GgufMmq2QuantD4,
+    };
+    let m_pad = famg::mmq2_xq_tokens(m);
+    let xq = TensorOps::call(quant)
+        .arg(xs)
+        .arg_i32(m_pad as i32)
+        .arg_i32(m as i32)
+        .arg_i32(k as i32)
+        .aux(&[m, k])
+        .with_shape(
+            Dtype::U8,
+            vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+        );
+    // arena：每段 `[m, n_z]` 连续 ⇒ `off_z = Σ_{j<z} m·n_j`
+    let mut offs = Vec::with_capacity(ns.len());
+    let mut acc = 0usize;
+    for n in &ns {
+        offs.push(acc);
+        acc += m * n;
+    }
+    let total = acc;
+    let max_n = ns.iter().copied().max().unwrap_or(0);
+    let n_mats = ns.len();
+    let mut call = TensorOps::call(SemanticKernel::GgufMmq2GroupHetero);
+    // 核固定 4 个权重槽：不足 4 张时**复用最后一张**并把 n 置 0（核内 `it*I>=0`
+    // 立即退场 ⇒ 零工作、零写）。
+    for i in 0..4 {
+        let l = ls[i.min(ls.len() - 1)];
+        call = call.arg(&l.w.decl());
+    }
+    let mut padded_ns = [0i32; 4];
+    let mut padded_offs = [0i32; 4];
+    for (i, n) in ns.iter().enumerate() {
+        padded_ns[i] = *n as i32;
+    }
+    for (i, o) in offs.iter().enumerate() {
+        padded_offs[i] = *o as i32;
+    }
+    let out = call
+        .arg(&xq)
+        // ⚠️ 标量槽序 = PARAMS 声明序
+        .arg_i32(padded_ns[0])
+        .arg_i32(padded_ns[1])
+        .arg_i32(padded_ns[2])
+        .arg_i32(padded_ns[3])
+        .arg_i32(padded_offs[0])
+        .arg_i32(padded_offs[1])
+        .arg_i32(padded_offs[2])
+        .arg_i32(padded_offs[3])
+        .arg_i32(m as i32)
+        .arg_i32(k as i32)
+        .arg_i32(n_mats as i32)
+        .aux(&[ty.code() as usize, m, k, max_n, n_mats])
+        .with_shape(Dtype::F16, vec![total]);
+    Some(
+        ns.iter()
+            .zip(&offs)
+            .map(|(n, o)| out.slice_view(*o, vec![m, *n]))
+            .collect(),
+    )
 }
 
 /// **dense g32 bank 的三件**（与自研 W4A16 核一一对应）。
@@ -976,6 +1197,38 @@ impl Linear {
     /// 输出行数(= 本 rank 的 logits 宽度;词表切档 = `vocab / world`)
     pub fn out_dim(&self) -> usize {
         self.out_dim
+    }
+
+    /// **组批准入指纹**（2026-12-13 W24；`None` = 本层不能参与同输入组批）。
+    ///
+    /// 判据与**单发 `gguf_quant_gemm` 的 mmq2 臂逐条同源**（大权重档 m≥2、
+    /// 其余 m≥4；型/形状门），外加三条组批专属排除：
+    /// * `gguf_col_index`（`ssm_out` 的 tiled 列序门是逐层的，激活量化核不同）；
+    /// * `out_dt`（DFlash2 的 `×1/64 → 铸 → ×64` 成对缩放不可跨层共享）；
+    /// * `quant_group`（W4A16 臂与 GGUF 互斥，但显式列出以防将来旁路）。
+    ///
+    /// 返回 `(ggml 型, out_dim, in_dim)` —— 三件必须组内全等（核把 n/k 当均匀量）。
+    pub(crate) fn gguf_group_shape(&self, m: usize) -> Option<(GgmlTy, usize, usize)> {
+        if m == 0 {
+            return None;
+        }
+        let ty = self.gguf_ty?;
+        if self.gguf_col_index.is_some() || self.out_dt.is_some() || self.quant_group.is_some() {
+            return None;
+        }
+        let (n, k) = (self.out_dim, self.in_dim);
+        let big = n.saturating_mul(k) >= GGUF_MMQ2_BIG_ELEMS;
+        let ready = if big && m >= 2 {
+            owl_kernels::family::gguf::mmq2_ok_any_m(ty, m, n, k)
+        } else {
+            owl_kernels::family::gguf::mmq2_ok(ty, m, n, k)
+        };
+        // 与单发档同一道 m 门槛（大权重档降到 2，其余 4）
+        let floor = GGUF_MMQ2_MIN_M.min(if ready && big { 2 } else { GGUF_MMQ2_MIN_M });
+        if m < floor || !ready {
+            return None;
+        }
+        Some((ty, n, k))
     }
 
     /// 本层是否走 **marlin 量化臂**（`quant_group` 在场 = 构造期真的定形为
@@ -2660,5 +2913,50 @@ mod tests {
             "gguf.gemm",
             "全关 ⇒ MMVQ 路(纯 gguf.gemm)"
         );
+    }
+}
+
+#[cfg(test)]
+mod gguf_grp_tests {
+    use super::*;
+
+    /// **反饥饿门限**（2026-12-13 W27）：`m ≤ 8` 时 `mmq2_i = 64`，所以
+    /// `n < 16×64 = 1024` 的形状单发 CTA 数不足 16 个 ⇒ 让给 MMVQ。
+    /// 生产里被这条门踢出 mmq2 的只有 `hc_*_down_inject`（n=256）那一族
+    /// （80 发/轮，实测 29.6 → 5.4 µs/发），k/v（n=512）落在组批臂自己的门上。
+    #[test]
+    fn mmq2_cta_starved_threshold() {
+        assert!(gguf_mmq2_cta_starved(4, 256), "hc_down_inject 必须判饥饿");
+        assert!(gguf_mmq2_cta_starved(4, 512), "512/64 = 8 CTA 也饥饿");
+        assert!(!gguf_mmq2_cta_starved(4, 1024), "1024/64 = 16 CTA 恰好不饥饿");
+        assert!(!gguf_mmq2_cta_starved(4, 2048));
+        assert!(gguf_mmq2_cta_starved(1, 512), "m=1 也走同一条门(同一 I)");
+        // m ≥ 16 走大 J、I=128，且是**权重复用**的预填档 ⇒ 不判饥饿
+        // （2026-12-13：`m=64,n=128` 被误判会让 `gguf_臂集随配置切换` 变红）。
+        assert!(!gguf_mmq2_cta_starved(16, 512));
+        assert!(!gguf_mmq2_cta_starved(64, 128));
+        assert!(!gguf_mmq2_cta_starved(32, 2048));
+    }
+
+    /// **k/v 组资格**（2026-12-13 W24）：512×2048 Q8_0、m=4 必须过门。
+    /// 生产 verify（MTP d3）的 k/v 就是这两个形状 —— 若这段红了，
+    /// QSA 层的 k/v 组批会静默回落到逐条（census 里 `grp2` 少 10 发）。
+    #[test]
+    fn kv_pair_is_group_eligible() {
+        let k = Linear::new("k_proj", 512, 2048, QuantPlan::Gguf(GgmlTy::Q8_0));
+        let v = Linear::new("v_proj", 512, 2048, QuantPlan::Gguf(GgmlTy::Q8_0));
+        assert_eq!(
+            k.gguf_group_shape(4),
+            Some((GgmlTy::Q8_0, 512, 2048)),
+            "k_proj 512×2048 Q8_0 m=4 必须组批可用"
+        );
+        assert_eq!(v.gguf_group_shape(4), k.gguf_group_shape(4));
+        assert!(owl_kernels::family::gguf::mmq2_grp_ok(
+            GgmlTy::Q8_0,
+            4,
+            512,
+            2048,
+            2
+        ));
     }
 }

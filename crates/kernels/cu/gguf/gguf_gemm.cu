@@ -31,16 +31,14 @@
 // ============================================================================
 #include "gguf.cuh"
 
+// 行已定档的 body（`row`/`m_idx` 由调用方给）：单矩阵入口按 `blockIdx` 算，
+// **多矩阵扁平入口**按设备表算 —— 两档共用本函数 ⇒ 逐位同源。
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
-__device__ __forceinline__ void owl_gguf_mmvq_body(
+__device__ __forceinline__ void owl_gguf_mmvq_rows_body(
     const void * __restrict__ weights, const void * __restrict__ xq,
     __half * __restrict__ out, int m, int n, int k, int k_padded, int out_off,
-    int out_ld) {
+    int out_ld, int row, int m_idx) {
     const int lane = threadIdx.x;
-    const int warp = threadIdx.y;
-    const int n_warps = blockDim.y;
-    const int row = blockIdx.x * n_warps + warp;
-    const int m_idx = blockIdx.y;
     if (row >= n || m_idx >= m) {
         return;
     }
@@ -61,6 +59,18 @@ __device__ __forceinline__ void owl_gguf_mmvq_body(
     if (lane == 0) {
         out[(size_t) m_idx * out_ld + out_off + row] = __float2half(value);
     }
+}
+
+// 单矩阵入口用的薄壳：行 = `blockIdx.x` 的 warp 序、`m_idx` = `blockIdx.y`
+// （与重构前**逐指令同**：这两个量原来就在 body 开头算）。
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_mmvq_body(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    __half * __restrict__ out, int m, int n, int k, int k_padded, int out_off,
+    int out_ld) {
+    owl_gguf_mmvq_rows_body<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+        weights, xq, out, m, n, k, k_padded, out_off, out_ld,
+        blockIdx.x * blockDim.y + threadIdx.y, blockIdx.y);
 }
 
 // ---- M1 实例集(四型;设计 REQ-GGUF-04);加型 = 加一个 wrapper + 加一条声明 ----

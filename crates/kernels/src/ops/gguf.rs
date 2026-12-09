@@ -60,7 +60,7 @@ const GEMM_PARAMS: &[Param] = &[
     Param::t_in("weights", Dtype::U8, 2),
     // 激活 = q8_1 块(`owl_gguf_quant_act_*` 的产物)
     Param::t_in("xq", Dtype::U8, 2),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("m"),
     Param::i32("n"),
     Param::i32("k"),
@@ -143,7 +143,7 @@ const EXPERT_GEMM_ENTRY_PARAMS: &[Param] = &[
     // entry → 专家/槽号（F32 承载；全驻留档 slot == expert）
     Param::t_in("route", Dtype::F32, 1),
     Param::t_in("src_row", Dtype::F32, 1),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("entries"),
     Param::i32("rows"),
     Param::i32("k"),
@@ -184,7 +184,7 @@ const EXPERT_GEMM_PARAMS: &[Param] = &[
     Param::t_in("off", Dtype::F32, 1),
     // A 行 gather（可空 = entry 自身行）
     Param::t_in("src_row", Dtype::F32, 1),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("n"),
     Param::i32("entries"),
     Param::i32("rows"),
@@ -438,7 +438,7 @@ const MMQ2_PARAMS: &[Param] = &[
     // 名字逐字对 `.cu` 实例(`vx`/`vy`;2026-10-20 互证门修正)
     Param::t_in("vx", Dtype::U8, 2),
     Param::t_in("vy", Dtype::U8, 2),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("n"),
     Param::i32("m"),
     Param::i32("k"),
@@ -457,6 +457,187 @@ macro_rules! gguf_mmq2_spec {
         }
     };
 }
+
+/// **多矩阵一发**（`grid=(max_nty,1,n_mats)`；每张矩阵的 n/k/指针从设备表取）。
+///
+/// 槽序：`w_tab[**void], xq_tab[**void], out_tab[**half], n_tab[i32], k_tab[i32], m[i32]`
+pub struct GgufMmq2MmQ8_0J8;
+pub struct GgufMmq2MmQ5KJ8;
+pub struct GgufMmq2MmQ6KJ8;
+
+const MMQ2_MM_PARAMS: &[Param] = &[
+    Param::t_in("w_tab", Dtype::U8, 2),
+    Param::t_in("xq", Dtype::U8, 2),
+    Param::t_out("out", Dtype::F16, 0),
+    Param::t_in("ids", Dtype::U32, 1),
+    Param::t_in("bounds", Dtype::U32, 1),
+    Param::i32("n_mats"),
+    Param::i32("n"),
+    Param::i32("m"),
+    Param::i32("k"),
+    Param::i32("ld_dst"),
+];
+
+macro_rules! gguf_mmq2_mm_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::MMQ2_SRC;
+            const PARAMS: &'static [Param] = MMQ2_MM_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gguf_mmq2_mm_spec!(GgufMmq2MmQ8_0J8, crate::family::gguf::MMQ2_MM_Q8_0_J8);
+
+/// **异构组批**（2026-12-13 W26）：同 (型,k) 同激活、n 各不相同（QSA q|k|v）。
+///
+/// 槽序：`w0..w3[U8], xq[U8], out[F16], n0..n3, off0..off3, m, k, n_mats`
+pub struct GgufMmq2Grp4hQ8_0J8;
+pub struct GgufMmq2Grp4hQ5KJ8;
+pub struct GgufMmq2Grp4hQ6KJ8;
+
+const MMQ2_GRP4H_PARAMS: &[Param] = &[
+    Param::t_in("w0", Dtype::U8, 2),
+    Param::t_in("w1", Dtype::U8, 2),
+    Param::t_in("w2", Dtype::U8, 2),
+    Param::t_in("w3", Dtype::U8, 2),
+    Param::t_in("xq", Dtype::U8, 2),
+    Param::t_out("out", Dtype::F16, 0),
+    Param::i32("n0"),
+    Param::i32("n1"),
+    Param::i32("n2"),
+    Param::i32("n3"),
+    Param::i32("off0"),
+    Param::i32("off1"),
+    Param::i32("off2"),
+    Param::i32("off3"),
+    Param::i32("m"),
+    Param::i32("k"),
+    Param::i32("n_mats"),
+];
+
+macro_rules! gguf_mmq2_grp4h_spec {
+    ($t:ty, $entry:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::MMQ2_SRC;
+            const PARAMS: &'static [Param] = MMQ2_GRP4H_PARAMS;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+gguf_mmq2_grp4h_spec!(GgufMmq2Grp4hQ8_0J8, crate::family::gguf::MMQ2_GRP4H_Q8_0_J8);
+gguf_mmq2_grp4h_spec!(GgufMmq2Grp4hQ5KJ8, crate::family::gguf::MMQ2_GRP4H_Q5K_J8);
+gguf_mmq2_grp4h_spec!(GgufMmq2Grp4hQ6KJ8, crate::family::gguf::MMQ2_GRP4H_Q6K_J8);
+
+/// **参数面探针**（诊断；见 `gguf_mmq2.cu` 同节注释）
+pub struct GgufMmq2MmProbe;
+
+// 探针也走生产算子准入面（boot 的 tag_index 会逐算子查 tag）⇒ 必须带 tag。
+#[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+impl KernelSpec for GgufMmq2MmProbe {
+    const ENTRY: &'static str = "owl_mmq2_mm_probe";
+    const SRC: &'static str = crate::family::gguf::MMQ2_SRC;
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("cta_mat", Dtype::U32, 1),
+        Param::t_in("cta_tile", Dtype::U32, 1),
+        Param::t_in("out_tab", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+gguf_mmq2_mm_spec!(GgufMmq2MmQ5KJ8, crate::family::gguf::MMQ2_MM_Q5K_J8);
+gguf_mmq2_mm_spec!(GgufMmq2MmQ6KJ8, crate::family::gguf::MMQ2_MM_Q6K_J8);
+
+/// **同输入组批一发**（2026-12-13 W24）：N 张同 (型, n, k) 的矩阵读**同一份**
+/// `xq`，输出写 arena `[N·m, n]` 的第 z 行段。
+///
+/// 槽序：`w0[U8], w1[U8], (w2, w3 : N=4), xq[U8], out[F16], n, m, k, ld_dst`
+/// —— 与 `gguf_mmq2.cu::OWL_MMQ2_GRP_WRAP` 逐参对位（`op_tables` 机器互证）。
+pub struct GgufMmq2Grp2Q8_0J8;
+pub struct GgufMmq2Grp2Q5KJ8;
+pub struct GgufMmq2Grp2Q6KJ8;
+pub struct GgufMmq2Grp4Q8_0J8;
+pub struct GgufMmq2Grp4Q5KJ8;
+pub struct GgufMmq2Grp4Q6KJ8;
+
+const MMQ2_GRP2_PARAMS: &[Param] = &[
+    Param::t_in("w0", Dtype::U8, 2),
+    Param::t_in("w1", Dtype::U8, 2),
+    Param::t_in("xq", Dtype::U8, 2),
+    Param::t_out("out", Dtype::F16, 0),
+    Param::i32("n"),
+    Param::i32("m"),
+    Param::i32("k"),
+    Param::i32("ld_dst"),
+];
+
+const MMQ2_GRP4_PARAMS: &[Param] = &[
+    Param::t_in("w0", Dtype::U8, 2),
+    Param::t_in("w1", Dtype::U8, 2),
+    Param::t_in("w2", Dtype::U8, 2),
+    Param::t_in("w3", Dtype::U8, 2),
+    Param::t_in("xq", Dtype::U8, 2),
+    Param::t_out("out", Dtype::F16, 0),
+    Param::i32("n"),
+    Param::i32("m"),
+    Param::i32("k"),
+    Param::i32("ld_dst"),
+];
+
+macro_rules! gguf_mmq2_grp_spec {
+    ($t:ty, $entry:expr, $params:expr) => {
+        #[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
+        impl KernelSpec for $t {
+            const ENTRY: &'static str = $entry;
+            const SRC: &'static str = crate::family::gguf::MMQ2_SRC;
+            const PARAMS: &'static [Param] = $params;
+            const LAWS: &'static [Law] = &[Law::OutputFinite];
+            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+            const DETERMINISM: Determinism = Determinism::Deterministic;
+        }
+    };
+}
+
+gguf_mmq2_grp_spec!(
+    GgufMmq2Grp2Q8_0J8,
+    crate::family::gguf::MMQ2_GRP2_Q8_0_J8,
+    MMQ2_GRP2_PARAMS
+);
+gguf_mmq2_grp_spec!(
+    GgufMmq2Grp2Q5KJ8,
+    crate::family::gguf::MMQ2_GRP2_Q5K_J8,
+    MMQ2_GRP2_PARAMS
+);
+gguf_mmq2_grp_spec!(
+    GgufMmq2Grp2Q6KJ8,
+    crate::family::gguf::MMQ2_GRP2_Q6K_J8,
+    MMQ2_GRP2_PARAMS
+);
+gguf_mmq2_grp_spec!(
+    GgufMmq2Grp4Q8_0J8,
+    crate::family::gguf::MMQ2_GRP4_Q8_0_J8,
+    MMQ2_GRP4_PARAMS
+);
+gguf_mmq2_grp_spec!(
+    GgufMmq2Grp4Q5KJ8,
+    crate::family::gguf::MMQ2_GRP4_Q5K_J8,
+    MMQ2_GRP4_PARAMS
+);
+gguf_mmq2_grp_spec!(
+    GgufMmq2Grp4Q6KJ8,
+    crate::family::gguf::MMQ2_GRP4_Q6K_J8,
+    MMQ2_GRP4_PARAMS
+);
 
 gguf_mmq2_spec!(GgufMmq2Q8_0J64, crate::family::gguf::MMQ2_Q8_0_J64);
 gguf_mmq2_spec!(GgufMmq2Q8_0J128, crate::family::gguf::MMQ2_Q8_0_J128);
@@ -533,7 +714,7 @@ pub struct GgufRangeQ6K;
 const RANGE_PARAMS: &[Param] = &[
     // 名字逐字对 `.cu` 实例(`w`,不是 `weights`;2026-10-20 互证门修正)
     Param::t_in("w", Dtype::U8, 2),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("n0"),
     Param::i32("rows"),
     Param::i32("k"),
@@ -604,7 +785,7 @@ impl KernelSpec for GgufGatherCols {
     const PARAMS: &'static [Param] = &[
         Param::t_in("x", Dtype::F16, 2),
         Param::t_in("tbl", Dtype::U32, 1),
-        Param::t_out("out", Dtype::F16, 2),
+        Param::t_out("out", Dtype::F16, 0),
         Param::i32("rows"),
         Param::i32("k"),
     ];
@@ -631,7 +812,7 @@ const MMQ_PARAMS: &[Param] = &[
     Param::t_in("weights", Dtype::U8, 2),
     // 激活 q8_1(36B 块;**上游同代布局**,本仓 `GgufQuantAct*` 已产)
     Param::t_in("xq", Dtype::U8, 2),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("k"),
     Param::i32("n"),
     Param::i32("m"),
@@ -674,7 +855,7 @@ pub struct GgufSmemQ6K;
 const SMEM_PARAMS: &[Param] = &[
     Param::t_in("weights", Dtype::U8, 2),
     Param::t_in("x", Dtype::F16, 2),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("m"),
     Param::i32("n"),
     Param::i32("k"),
@@ -841,7 +1022,7 @@ const EXPERT_MMQ_PARAMS: &[Param] = &[
     Param::t_in("bounds", Dtype::U32, 1),
     // dispatch 行 → 输出行（本仓 = 恒等）
     Param::t_in("ids", Dtype::U32, 1),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("slots"),
     Param::i32("rows"),
     Param::i32("k"),
@@ -1046,7 +1227,7 @@ const ROWS_PARAMS: &[Param] = &[
     Param::t_in("w", Dtype::U8, 2),
     // 词表 id(f32 承载设备侧索引 —— 与 `owl_embed_*` 同约定)
     Param::t_in("ids", Dtype::F32, 0),
-    Param::t_out("out", Dtype::F16, 2),
+    Param::t_out("out", Dtype::F16, 0),
     Param::i32("k"),
     Param::i32("rows"),
     Param::i32("vocab"),
@@ -1185,6 +1366,22 @@ pub static MMQ2_IQ3XXS_J16: KernelMeta = meta_of::<GgufMmq2IQ3XXSJ16>();
 pub static MMQ2_Q3K_J16: KernelMeta = meta_of::<GgufMmq2Q3KJ16>();
 pub static MMQ2_IQ2S_J16: KernelMeta = meta_of::<GgufMmq2IQ2SJ16>();
 pub static MMQ2_IQ2XS_J16: KernelMeta = meta_of::<GgufMmq2IQ2XSJ16>();
+// **多矩阵一发**（W22）：三个 J8 型 + 参数面探针
+pub static MMQ2_MM_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2MmQ8_0J8>();
+pub static MMQ2_MM_Q5K_J8: KernelMeta = meta_of::<GgufMmq2MmQ5KJ8>();
+pub static MMQ2_MM_Q6K_J8: KernelMeta = meta_of::<GgufMmq2MmQ6KJ8>();
+pub static MMQ2_MM_PROBE: KernelMeta = meta_of::<GgufMmq2MmProbe>();
+// **同输入组批一发**（W24）：N=2/4 × 三型
+pub static MMQ2_GRP2_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2Grp2Q8_0J8>();
+pub static MMQ2_GRP2_Q5K_J8: KernelMeta = meta_of::<GgufMmq2Grp2Q5KJ8>();
+pub static MMQ2_GRP2_Q6K_J8: KernelMeta = meta_of::<GgufMmq2Grp2Q6KJ8>();
+pub static MMQ2_GRP4_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2Grp4Q8_0J8>();
+pub static MMQ2_GRP4_Q5K_J8: KernelMeta = meta_of::<GgufMmq2Grp4Q5KJ8>();
+pub static MMQ2_GRP4_Q6K_J8: KernelMeta = meta_of::<GgufMmq2Grp4Q6KJ8>();
+// **异构组批**（W26）
+pub static MMQ2_GRP4H_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2Grp4hQ8_0J8>();
+pub static MMQ2_GRP4H_Q5K_J8: KernelMeta = meta_of::<GgufMmq2Grp4hQ5KJ8>();
+pub static MMQ2_GRP4H_Q6K_J8: KernelMeta = meta_of::<GgufMmq2Grp4hQ6KJ8>();
 pub static MMQ2_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2Q8_0J8>();
 pub static MMQ2_Q4K_J8: KernelMeta = meta_of::<GgufMmq2Q4KJ8>();
 pub static MMQ2_Q5K_J8: KernelMeta = meta_of::<GgufMmq2Q5KJ8>();

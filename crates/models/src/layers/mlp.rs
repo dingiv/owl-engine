@@ -233,8 +233,18 @@ impl Mlp {
             (Some(g), Some(u)) => (g, u),
             _ => unreachable!("Mlp: 拆键臂缺 gate/up（构造不变量失守）"),
         };
-        let gate = gp.forward(xs, ctx);
-        let up = up.forward(xs, ctx);
+        // **GGUF 同输入组批**（2026-12-13 W24）：gate/up 读同一个 `xs` ⇒ 一发
+        // （`owl_mmq2_grp2_*_j8`，arena `[2m, I]` + 两段 `slice_view`）。
+        // 不适用（W4A16/m<4/异型/开关关）就逐条原路 —— `gguf_group_shape` 是
+        // **单发 mmq2 臂的同一道门**，不存在“组批挑了一个单发不会走的臂”。
+        let (gate, up) = match crate::layers::linear::gguf_group_gemm(
+            &[gp, up],
+            xs,
+            &ctx.env.gguf,
+        ) {
+            Some(v) => (v[0].clone(), v[1].clone()),
+            None => (gp.forward(xs, ctx), up.forward(xs, ctx)),
+        };
         // silu(gate) * up(门控)—— C1 融合:silu_and_mul 单发(float 中间,
         // 双发中间量化消除);f32 语义组合保留(CPU 锚)。BF16 臂(E5-DF3
         // 同日十四;DFlash2 草稿 MLP)同吃融合核(owl_silu_and_mul_bf16)

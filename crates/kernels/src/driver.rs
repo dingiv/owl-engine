@@ -194,6 +194,31 @@ pub fn resolve(req: OpReq) -> KernelPick {
             ax(1),
             ax(2),
         ),
+        // **异构组批**（W26）：aux = [ty, m, k, max_n, n_mats]
+        "gguf.group_hetero" => gguf::group_hetero(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!(
+                    "driver::resolve(\"gguf.group_hetero\"): 未知 ggml 型码 {}",
+                    ax(0)
+                )
+            }),
+            ax(1),
+            ax(2),
+            ax(3),
+            ax(4),
+        ),
+        // **同输入组批一发**（W24）：aux = [ty, m, n, n_mats]
+        "gguf.group_gemm" => gguf::group_gemm(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!(
+                    "driver::resolve(\"gguf.group_gemm\"): 未知 ggml 型码 {}",
+                    ax(0)
+                )
+            }),
+            ax(1),
+            ax(2),
+            ax(3),
+        ),
         // cuBLAS 写列窗(foreign;形状 = FOREIGN 哨兵,server 家族 runtime 自管)
         "cublas.gemm_f16_dst" => KernelPick {
             name: crate::family::cublas::GEMM_F16_DST,
@@ -1395,6 +1420,66 @@ pub mod gguf {
             (false, false) => KernelPick::of::<crate::ops::gguf::GgufMmq2QuantD4>(shape),
             (true, true) => KernelPick::of::<crate::ops::gguf::GgufMmq2QuantDs4Bf16>(shape),
             (false, true) => KernelPick::of::<crate::ops::gguf::GgufMmq2QuantD4Bf16>(shape),
+        }
+    }
+
+    /// **多矩阵一发 MMQ2**（2026-12-13 W22）：`grid=(max_n/I, 1, n_mats)`。
+    ///
+    /// 动机 = 单元台子实测「MMQ2 时间与 m 无关、只跟 CTA 数走」：8 CTA 的
+    /// `shexp 512×2048` 只有 65 GB/s（9% 峰），而 192 CTA 的 `qkv` 329 GB/s。
+    /// verify 一轮 250 发 q8_0 里绝大多数是个位数 CTA 的小形状。
+    /// 只挂 J=8 三型（verify/decode 的 m ≤ 8）；其余型/档 **响亮拒**。
+    pub fn mmq2_mm(ty: GgmlTy, m: usize, n: usize, n_mats: usize) -> KernelPick {
+        let (grid, block) = fam::mmq2_mm_geom(n, m, n_mats);
+        let smem = fam::mmq2_smem_for(ty, 8) as u32;
+        let shape = Shape { grid, block, smem };
+        match ty {
+            GgmlTy::Q8_0 => KernelPick::of::<crate::ops::gguf::GgufMmq2MmQ8_0J8>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufMmq2MmQ5KJ8>(shape),
+            GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufMmq2MmQ6KJ8>(shape),
+            other => panic!(
+                "owl_gguf_mmq2_mm: {} 未实例化（已实例化 = Q8_0/Q5K/Q6K × J8）",
+                other.name()
+            ),
+        }
+    }
+
+    /// **同输入组批一发**（2026-12-13 W24）：`grid=(ceil(n/I), 1, N)`。
+    ///
+    /// 与 [`mmq2_mm`] 的区别：那张走 MoE 配方（指针表 + ids/bounds + 分段 xq），
+    /// 这张走“N 张读同一份 xq”的 dense 组（无表、按 z 选权重、输出 arena 分段）。
+    /// 只挂已实例化的 (型 × N)；其余**响亮拒**（准入判据在
+    /// `family::gguf::mmq2_grp_ok`，调用方先过那道门）。
+    pub fn group_gemm(ty: GgmlTy, m: usize, n: usize, n_mats: usize) -> KernelPick {
+        let (grid, block) = fam::mmq2_grp_geom(n, m, n_mats);
+        let smem = fam::mmq2_smem_for(ty, 8) as u32;
+        let shape = Shape { grid, block, smem };
+        match (ty, n_mats) {
+            (GgmlTy::Q8_0, 2) => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp2Q8_0J8>(shape),
+            (GgmlTy::Q5K, 2) => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp2Q5KJ8>(shape),
+            (GgmlTy::Q6K, 2) => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp2Q6KJ8>(shape),
+            (GgmlTy::Q8_0, 4) => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp4Q8_0J8>(shape),
+            (GgmlTy::Q5K, 4) => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp4Q5KJ8>(shape),
+            (GgmlTy::Q6K, 4) => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp4Q6KJ8>(shape),
+            other => panic!(
+                "owl_gguf_mmq2_grp: {} × N={} 未实例化（已实例化 = Q8_0/Q5K/Q6K × N∈{{2,4}}）",
+                other.0.name(),
+                other.1
+            ),
+        }
+    }
+
+    /// **异构组批**（2026-12-13 W26）：`grid=(ceil(max_n/I), 1, N)`。
+    pub fn group_hetero(ty: GgmlTy, m: usize, k: usize, max_n: usize, n_mats: usize) -> KernelPick {
+        let (grid, block) = fam::mmq2_grp4h_geom(max_n, m, n_mats);
+        let smem = fam::mmq2_smem_for(ty, 8) as u32;
+        let shape = Shape { grid, block, smem };
+        let _ = k;
+        match ty {
+            GgmlTy::Q8_0 => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp4hQ8_0J8>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp4hQ5KJ8>(shape),
+            GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufMmq2Grp4hQ6KJ8>(shape),
+            other => panic!("owl_mmq2_grp4h: {} 未实例化", other.name()),
         }
     }
 
