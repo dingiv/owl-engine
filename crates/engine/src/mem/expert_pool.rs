@@ -44,8 +44,8 @@ fn scale_shape(rows: usize, cols: usize) -> (usize, usize) {
 }
 
 /// 检查点里的 bank 键（与 `Qwen4BankSource::parse` 的虚拟键同形）。
-fn bank_key(layer: usize, proj: &str, suffix: &str) -> String {
-    format!("model.language_model.layers.{layer}.mlp.experts.{proj}.{suffix}")
+fn bank_key(prefix: &str, layer: usize, proj: &str, suffix: &str) -> String {
+    format!("{prefix}.layers.{layer}.mlp.experts.{proj}.{suffix}")
 }
 
 /// 一段 host store：分配 + 从检查点直写。
@@ -304,8 +304,37 @@ pub(crate) async fn build_qwen4_paged<D: DeviceClient>(
     match spec.quant {
         PagedQuant::Fp8 => build_fp8(face, &src, local, spec, slice).await,
         PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => {
-            build_awq(face, &src, local, spec, slice).await
+            build_awq(
+                face,
+                &src,
+                local,
+                spec,
+                slice,
+                "model.language_model",
+                t.num_hidden_layers,
+            )
+            .await
         }
+    }
+}
+
+/// **MTP 头的专家 bank**（单层、字面 `mtp` 前缀；K=E 全驻留，施工单 §16）。
+pub(crate) async fn build_qwen4_mtp_paged<D: DeviceClient>(
+    face: &mut D,
+    dir: &Path,
+    full: &Qwen4Cfg,
+    local: &Qwen4Cfg,
+    spec: PagedSpec,
+    slice: (usize, usize),
+) -> Result<PagedRuntime, ModelError> {
+    let src = open_qwen4_source_sharded(dir, full, slice.0, slice.1)?;
+    match spec.quant {
+        PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => {
+            build_awq(face, &src, local, spec, slice, "mtp", 1).await
+        }
+        PagedQuant::Fp8 => Err(ModelError::Msg(
+            "Qwen4 MTP: 目前只接 AWQ 专家 bank（FP8 MTP 另案）".into(),
+        )),
     }
 }
 
@@ -348,7 +377,7 @@ async fn build_fp8<D: DeviceClient>(
         let (hg, g_addr) = host_segment(
             face,
             src,
-            &bank_key(l, "gate_proj", "weight"),
+            &bank_key("model.language_model", l, "gate_proj", "weight"),
             g_elems,
             g_elems,
             &tag("host.gate"),
@@ -357,7 +386,7 @@ async fn build_fp8<D: DeviceClient>(
         let (hu, u_addr) = host_segment(
             face,
             src,
-            &bank_key(l, "up_proj", "weight"),
+            &bank_key("model.language_model", l, "up_proj", "weight"),
             g_elems,
             g_elems,
             &tag("host.up"),
@@ -366,7 +395,7 @@ async fn build_fp8<D: DeviceClient>(
         let (hd, d_addr) = host_segment(
             face,
             src,
-            &bank_key(l, "down_proj", "weight"),
+            &bank_key("model.language_model", l, "down_proj", "weight"),
             d_elems,
             d_elems,
             &tag("host.down"),
@@ -375,7 +404,7 @@ async fn build_fp8<D: DeviceClient>(
         let (hgs, gs_addr) = host_segment(
             face,
             src,
-            &bank_key(l, "gate_proj", "weight_scale_inv"),
+            &bank_key("model.language_model", l, "gate_proj", "weight_scale_inv"),
             gs_elems,
             gs_elems * 4,
             &tag("host.gate_scale"),
@@ -384,7 +413,7 @@ async fn build_fp8<D: DeviceClient>(
         let (hus, us_addr) = host_segment(
             face,
             src,
-            &bank_key(l, "up_proj", "weight_scale_inv"),
+            &bank_key("model.language_model", l, "up_proj", "weight_scale_inv"),
             gs_elems,
             gs_elems * 4,
             &tag("host.up_scale"),
@@ -393,7 +422,7 @@ async fn build_fp8<D: DeviceClient>(
         let (hds, ds_addr) = host_segment(
             face,
             src,
-            &bank_key(l, "down_proj", "weight_scale_inv"),
+            &bank_key("model.language_model", l, "down_proj", "weight_scale_inv"),
             ds_elems,
             ds_elems * 4,
             &tag("host.down_scale"),
@@ -497,9 +526,10 @@ async fn build_awq<D: DeviceClient>(
     local: &Qwen4Cfg,
     spec: PagedSpec,
     slice: (usize, usize),
+    prefix: &str,
+    layers: usize,
 ) -> Result<PagedRuntime, ModelError> {
     let t = &local.text;
-    let layers = t.num_hidden_layers;
     let h = t.hidden_size;
     let i = t.moe.intermediate_size;
     let (e, k) = (spec.experts, spec.slots);
@@ -549,7 +579,7 @@ async fn build_awq<D: DeviceClient>(
         if !resident {
             let t0 = std::time::Instant::now();
             for (proj, suffix, dtype, part) in parts {
-                let key = bank_key(l, proj, suffix);
+                let key = bank_key(prefix, l, proj, suffix);
                 let copy_elems = e * part / dtype.size_bytes();
                 host.push(host_segment(face, src, &key, copy_elems, e * part, &tag(proj)).await?);
                 host_total += e * part;
@@ -564,7 +594,7 @@ async fn build_awq<D: DeviceClient>(
         let t_seed0 = std::time::Instant::now();
         if resident {
             for (ix, (proj, suffix, dtype, part)) in parts.iter().enumerate() {
-                let key = bank_key(l, proj, suffix);
+                let key = bank_key(prefix, l, proj, suffix);
                 let part_elems = part / dtype.size_bytes();
                 seed_direct(face, src, &key, part_elems, *part, k, &slot[ix]).await?;
             }

@@ -739,6 +739,7 @@ impl EngineKnobs {
                 depth_switch_ctx: cfg.spec.depth_switch_ctx,
                 adaptive_min_tpr: cfg.spec.adaptive_min_tpr,
                 lookup: cfg.spec.lookup,
+                lookup_skip_propose: cfg.spec.lookup_skip_propose,
                 dflash_walk: cfg.probes.dflash_walk,
                 q_alpha: DRAFT_Q_ALPHA,
                 q_floor: DRAFT_Q_FLOOR,
@@ -891,6 +892,8 @@ pub struct DraftCfg {
     pub adaptive_min_tpr: f32,
     /// DFlash2 lookup-augmented drafting（LABD；仅 DFlash2）
     pub lookup: bool,
+    /// 强后缀命中时跳过 DFlash2 收割面（二选一档；需 lookup）
+    pub lookup_skip_propose: bool,
     /// DFlash2 选择器 walk 策略（`[probes] dflash_walk`；AL 消融量具）
     pub dflash_walk: owl_shared::config::DflashWalk,
     /// 草稿 q 的 logit 缩放（引擎常数 [`DRAFT_Q_ALPHA`]）
@@ -932,6 +935,7 @@ impl Default for DraftCfg {
             depth_switch_ctx: 49152,
             adaptive_min_tpr: 3.0,
             lookup: false,
+            lookup_skip_propose: false,
             dflash_walk: owl_shared::config::DflashWalk::Conditional,
             q_alpha: DRAFT_Q_ALPHA,
             q_floor: DRAFT_Q_FLOOR,
@@ -2680,6 +2684,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             dflash2_dir: cfg.knobs.draft.dflash2_dir.as_deref(),
             mtp_dir: rm.mtp_dir.as_deref(),
             spec: &rm.spec,
+            model: Some(&rm.model),
             dumb: cfg.knobs.draft.dumb,
             draft_kv_dt: if cfg.knobs.draft.kv_quant == owl_models::env::KvQuant::Fp8E4M3 {
                 owl_models::contract::Dtype::F8E4M3
@@ -2697,6 +2702,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             depth_switch_ctx: cfg.knobs.draft.depth_switch_ctx,
             adaptive_min_tpr: cfg.knobs.draft.adaptive_min_tpr,
             lookup: cfg.knobs.draft.lookup,
+            lookup_skip_propose: cfg.knobs.draft.lookup_skip_propose,
             dflash_walk: cfg.knobs.draft.dflash_walk,
             q_alpha: cfg.knobs.draft.q_alpha,
             q_floor: cfg.knobs.draft.q_floor,
@@ -2877,6 +2883,7 @@ fn boot_pool_plan(
         } else {
             owl_models::env::KvQuant::None
         },
+        mtp_qsa: spec.is_qwen4_mtp(),
         // P2.1-b:草稿池几何(**分片后**;来自草稿声明 + 本 rank 计划)
         draft_geom: spec.draft_geom,
         // 草稿 ring 的一轮输出预留；与 spec_runtime 的 ring_cap 同源

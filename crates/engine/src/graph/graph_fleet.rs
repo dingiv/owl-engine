@@ -1706,7 +1706,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             },
             OutputSlot {
                 name: "hid".into(),
-                shape: vec![rows, dims.hidden],
+                // Qwen4 MTP：槽里放宽到 `hc*hidden`（HC 残差 h，链步输入）；
+                // 非 MTP = hidden。
+                shape: vec![rows, dims.hidden * model_v.mtp_hc()],
                 dtype: dims.dtype,
                 layout: RowLayout::Rows,
             },
@@ -1743,27 +1745,53 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
         if fold_on {
             let per = if boot.model.gdn_fold_replay3() { 2 } else { 4 };
-            for i in 0..gdn_caches.len() * per {
-                let shape = if per == 2 {
-                    if i % 2 == 0 {
-                        vec![rows, dims.nk * dims.hk]
+            // **fold 4 层一组**（2026-12-13）：分组档根序 = 每层 conv 重放根在前、
+            // 分组递推根（ceil(n/4)）在后；判据与 `Qwen4Model::fold_tree` 同源。
+            let grouped = per == 2 && dims.hk == 128 && (dims.nv * dims.hv) % 32 == 0;
+            if grouped {
+                let n = gdn_caches.len();
+                let mut fi = 0usize;
+                for _ in 0..n {
+                    vouts.push(OutputSlot {
+                        name: format!("f{fi}"),
+                        shape: vec![rows, dims.nk * dims.hk],
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    });
+                    fi += 1;
+                }
+                for _ in 0..n.div_ceil(4) {
+                    vouts.push(OutputSlot {
+                        name: format!("f{fi}"),
+                        shape: vec![rows, dims.nv, dims.hv],
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    });
+                    fi += 1;
+                }
+            } else {
+                for i in 0..gdn_caches.len() * per {
+                    let shape = if per == 2 {
+                        if i % 2 == 0 {
+                            vec![rows, dims.nk * dims.hk]
+                        } else {
+                            vec![rows, dims.nv, dims.hv]
+                        }
                     } else {
-                        vec![rows, dims.nv, dims.hv]
-                    }
-                } else {
-                    match i % 4 {
-                        0 => vec![rows, dims.nk * dims.hk],
-                        1 => vec![rows, dims.nk * dims.hk],
-                        2 => vec![rows, dims.nv * dims.hv],
-                        _ => vec![rows, dims.nv, dims.hv],
-                    }
-                };
-                vouts.push(OutputSlot {
-                    name: format!("f{i}"),
-                    shape,
-                    dtype: Dtype::F16,
-                    layout: RowLayout::Rows,
-                });
+                        match i % 4 {
+                            0 => vec![rows, dims.nk * dims.hk],
+                            1 => vec![rows, dims.nk * dims.hk],
+                            2 => vec![rows, dims.nv * dims.hv],
+                            _ => vec![rows, dims.nv, dims.hv],
+                        }
+                    };
+                    vouts.push(OutputSlot {
+                        name: format!("f{i}"),
+                        shape,
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    });
+                }
             }
         }
         if head_split {
@@ -1841,11 +1869,12 @@ impl<D: DeviceClient> GraphFleet<D> {
                     v.push(InputSlot::u32("qsa_vis", rows).rank1());
                     v.push(InputSlot::u32("qsa_wseq", rows).rank1());
                     v.push(InputSlot::u32("qsa_wgroup", rows).rank1());
-                    v.push(
-                        InputSlot::u32("qsa_wslot", rows)
-                            .rank1()
-                            .init(vec![f32::from_bits(u32::MAX); rows]),
-                    );
+                    v.push(InputSlot::u32("qsa_wslot", rows).rank1().init(vec![
+                        f32::from_bits(
+                            u32::MAX
+                        );
+                        rows
+                    ]));
                     v.push(InputSlot::f32("qsa_wpos", rows).rank1());
                     v.push(InputSlot::u32("qsa_base", 1).rank1());
                     v.push(
@@ -1853,14 +1882,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                             .rank1()
                             .init(vec![0.0, f32::from_bits(rows as u32)]),
                     );
-                    v.push(
-                        InputSlot::u32("qsa_bt_u32", qsa_nb)
-                            .shape(vec![1, qsa_nb]),
-                    );
-                    v.push(
-                        InputSlot::f32("qsa_bt_f32", qsa_nb)
-                            .shape(vec![1, qsa_nb]),
-                    );
+                    v.push(InputSlot::u32("qsa_bt_u32", qsa_nb).shape(vec![1, qsa_nb]));
+                    v.push(InputSlot::f32("qsa_bt_f32", qsa_nb).shape(vec![1, qsa_nb]));
                 }
                 if ple_on {
                     v.push(InputSlot::f16("ple_emb", rows * ple_e).shape(vec![rows, ple_e]));
@@ -2166,6 +2189,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             ctx.gdn_tap = Some(tap.clone());
             let vocab = model_v.logits_vocab();
+            // **Qwen4 MTP**：同一次前向出 (hidden, h)；`hid` 槽写 h（verify
+            // 之后 propose_round 直接把它当 extend 的 hiddens 用）。
+            let mut mtp_h: Option<TensorOps> = None;
             let (hidden, taps) = if dflash_tap_decl {
                 let (h, t) = model_v.tapped_hidden(&ids, &ctx, tap_ids.as_slice());
                 if dflash_taps {
@@ -2174,6 +2200,18 @@ impl<D: DeviceClient> GraphFleet<D> {
                     }
                 }
                 (h, t)
+            } else if model_v.mtp_hc() > 1 {
+                match model_v.last_hidden_and_h(&ids, &ctx) {
+                    Some((y, h)) => {
+                        mtp_h = Some(h);
+                        (y, Vec::new())
+                    }
+                    None => {
+                        return Err(owl_iface::contract::ModelError::Msg(
+                            "verify 图：模型声明 MTP 宽度但没有 last_hidden_and_h".into(),
+                        ));
+                    }
+                }
             } else {
                 let h = model_v.last_hidden(&ids, &ctx);
                 (h.clone(), vec![h])
@@ -2233,7 +2271,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     }
                 }
             }
-            sc.output("hid", &hidden)?;
+            sc.output("hid", mtp_h.as_ref().unwrap_or(&hidden))?;
             for (i, t) in tap.borrow().iter().enumerate() {
                 sc.output(format!("r{i}"), t)?;
             }
@@ -2343,28 +2381,53 @@ impl<D: DeviceClient> GraphFleet<D> {
             let rec_blks = rec_blks.clone();
             let scalar = env.gdn.scalar;
             let d = dims;
+            // **fold 4 层一组**（2026-12-13）：分组档的根序 = 全部 conv 重放根
+            // （每层 1 个）在前、分组递推根（ceil(n/4) 个）在后。判据与
+            // `Qwen4Model::fold_tree` 同源（replay3 + hk=128 + vd%32 + 非 scalar）。
+            let grouped_fold =
+                !scalar && roots_per_layer == 2 && d.hk == 128 && (d.nv * d.hv) % 32 == 0;
             let mut fouts = Vec::with_capacity(n_roots);
-            for i in 0..n_roots {
-                let shape = if roots_per_layer == 2 {
-                    if i % 2 == 0 {
-                        vec![m1, d.nk * d.hk]
+            if grouped_fold {
+                let n_gdn = pool.gdn_count();
+                for _ in 0..n_gdn {
+                    fouts.push(OutputSlot {
+                        name: format!("f{}", fouts.len()),
+                        shape: vec![m1, d.nk * d.hk],
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    });
+                }
+                for _ in 0..n_gdn.div_ceil(4) {
+                    fouts.push(OutputSlot {
+                        name: format!("f{}", fouts.len()),
+                        shape: vec![m1, d.nv, d.hv],
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    });
+                }
+            } else {
+                for i in 0..n_roots {
+                    let shape = if roots_per_layer == 2 {
+                        if i % 2 == 0 {
+                            vec![m1, d.nk * d.hk]
+                        } else {
+                            vec![m1, d.nv, d.hv]
+                        }
                     } else {
-                        vec![m1, d.nv, d.hv]
-                    }
-                } else {
-                    match i % 4 {
-                        0 => vec![m1, d.nk * d.hk],
-                        1 => vec![m1, d.nk * d.hk],
-                        2 => vec![m1, d.nv * d.hv],
-                        _ => vec![m1, d.nv, d.hv],
-                    }
-                };
-                fouts.push(OutputSlot {
-                    name: format!("f{i}"),
-                    shape,
-                    dtype: Dtype::F16,
-                    layout: RowLayout::Rows,
-                });
+                        match i % 4 {
+                            0 => vec![m1, d.nk * d.hk],
+                            1 => vec![m1, d.nk * d.hk],
+                            2 => vec![m1, d.nv * d.hv],
+                            _ => vec![m1, d.nv, d.hv],
+                        }
+                    };
+                    fouts.push(OutputSlot {
+                        name: format!("f{i}"),
+                        shape,
+                        dtype: Dtype::F16,
+                        layout: RowLayout::Rows,
+                    });
+                }
             }
             let Some(fface) = extra_faces.pop() else {
                 owl_shared::log_info!("boot", "fold 图 face 耗尽 → eager fold");
@@ -2429,9 +2492,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                             slots: slots.clone(),
                         })
                         .collect();
-                    let roots = model_f.fold_tree(
-                        &rec_views, &gdns_in, &gdns_out, &slots, &cu, 0, m, scalar,
-                    )?;
+                    let roots = model_f
+                        .fold_tree(&rec_views, &gdns_in, &gdns_out, &slots, &cu, 0, m, scalar)?;
                     for (i, r) in roots.iter().enumerate() {
                         sc.output(format!("f{i}"), r)?;
                     }
@@ -2874,6 +2936,10 @@ impl<D: DeviceClient> GraphFleet<D> {
     /// ③c MTP propose 桶形图族(E5-M5;index = m ∈ 0..=depth —— 全接受
     /// m=depth 也要出下轮草稿;extend m+1 行 + k-1 链步;
     /// hidden = verify hid 槽前缀视图;lm_head/链全部入图)。
+    ///
+    /// **两族**:legacy `MtpPredictor`(自带权重)走下方老路;Qwen4 自带 MTP
+    /// （权重在 target 里）走 [`Self::plan_propose_family_qwen4`] —— QSA 小表
+    /// 必须走输入槽,老路的 `propose_ext` 在捕获期会把 host 表烘成常量。
     async fn plan_propose_family(
         vg: &GraphPlan<D>,
         extra_faces: &mut Vec<D>,
@@ -2881,6 +2947,9 @@ impl<D: DeviceClient> GraphFleet<D> {
         _t0: T,
         depth: usize,
     ) -> Result<Vec<GraphPlan<D>>> {
+        if boot.spec.is_qwen4_mtp() {
+            return Self::plan_propose_family_qwen4(vg, extra_faces, boot, depth).await;
+        }
         let Some(mtp) = boot.spec.drafter.as_ref().and_then(|d| d.mtp_arc()) else {
             return Ok(Vec::new());
         };
@@ -3043,4 +3112,275 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
         Ok(propose_graphs)
     }
+
+    /// ③c' **Qwen4 自带 MTP 的 propose 图族**（2026-12-12，MTP 施工单 §18.3）。
+    ///
+    /// 每档 `m ∈ 0..=depth` 一张图 = extend（`m+1` 行）+ `depth-1` 个链步 +
+    /// 子集 lm_head/argmax，输出 `drafts [depth,1]`。
+    ///
+    /// **与老族的结构差异**：Qwen4 的草稿层是 QSA（paged）+ 模型内 MTP 头，
+    /// `pos/slots/lens` 与 **QSA 小表**（t2r/lpos/vis/work_*/base/qstart/页表）
+    /// 全部走输入槽 —— 图上零 `from_host`，host 每轮建表只需几微秒
+    /// （表面积 O(行数 + 一次 group)）。`h` 直接读 verify 图的 `hid` 输出槽
+    /// 前缀（与老族同律：propose 排在 verify 收割之后，无需额外同步）。
+    async fn plan_propose_family_qwen4(
+        vg: &GraphPlan<D>,
+        extra_faces: &mut Vec<D>,
+        boot: &FleetBoot<'_>,
+        depth: usize,
+    ) -> Result<Vec<GraphPlan<D>>> {
+        let pool = boot.pool;
+        let dims = boot.dims;
+        let env = boot.spec.draft_env;
+        let tp = boot.tp.clone();
+        let knobs = boot.knobs;
+        let hc = boot.model.mtp_hc();
+        if hc <= 1 {
+            return Err(ModelError::EngineInvariant {
+                what: "Qwen4 MTP propose 图：模型 mtp_hc() = 1（MTP 头未装）".into(),
+            });
+        }
+        if pool.mtp_qsa_cache().is_none() || pool.mtp_qsa_gmax().is_none() {
+            return Err(ModelError::EngineInvariant {
+                what: "Qwen4 MTP propose 图：草稿 QSA cache/gmax 缺席（池未按 MTP 建）".into(),
+            });
+        }
+        let gmax = pool
+            .mtp_qsa_gmax()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP propose 图：gmax 缺席".into(),
+            })?;
+        let (mtp_k, mtp_v) = pool
+            .mtp_kv_leaf()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP propose 图：草稿 KV 池缺席".into(),
+            })?;
+        let mtp_cache = pool
+            .mtp_qsa_cache()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP propose 图：草稿 QSA cache 缺席".into(),
+            })?;
+        // 页表槽宽 = 草稿池页数（= 主池 nb；MTP 无 ring 时同尺寸）。
+        let nb = pool.geom.nb;
+        let hid_blk = vg
+            .output_block("hid")
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "verify 图输出槽 hid 缺席（图装配与声明不一致）".into(),
+            })?;
+        let hid_w = dims.hidden * hc;
+        let model_p = Arc::clone(&boot.model);
+        let rp_p = boot.rope.clone();
+        let mut graphs = Vec::new();
+        for m in 0..=depth {
+            let m1 = m + 1;
+            let hid = hid_blk.clone();
+            let model_c = Arc::clone(&model_p);
+            let rp_c = rp_p.clone();
+            let kv_c = KvBuffers {
+                k_cache: mtp_k.clone(),
+                v_cache: mtp_v.clone(),
+                // QSA 路不消费 kv.slots/lens/block_tables（表在 QsaStepTables），
+                // 但 KvBuffers 是完整面：挂输入槽的真值视图即可。
+                slots: TensorOps::zeros(Dtype::F32, vec![m1]),
+                kv_lens: TensorOps::zeros(Dtype::F32, vec![m1]),
+                block_tables: TensorOps::zeros(Dtype::F32, vec![1, nb]),
+                int8: None,
+            };
+            let cache_c = mtp_cache.clone();
+            let Some(pface) = extra_faces.pop() else {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "Qwen4 propose 图 face 耗尽(m={m}/depth={depth}):检查 fleet_faces(depths) 预算"
+                    ),
+                });
+            };
+            let pins = q4_propose_pins(m1, nb, depth);
+            let (pg, pout) = GraphPlan::plan(
+                pface,
+                env,
+                tp.clone(),
+                GraphPlanDesc {
+                    inputs: pins,
+                    outputs: vec![OutputSlot {
+                        name: "drafts".into(),
+                        shape: vec![depth, 1],
+                        dtype: Dtype::F32,
+                        layout: RowLayout::Rows,
+                    }],
+                    capture: !knobs.no_graph,
+                    slab_fixed: fixed_slab_mb(knobs).is_some(),
+                    slab_mb: fixed_slab_mb(knobs),
+                    debug_probe: knobs.probes.debug,
+                    reclaim_capture: true,
+                    warmup: true,
+                },
+                move |sc: &PlanCtx| -> Result<()> {
+                    let tok_ext = sc.input("tok_ext")?.reshape(vec![m1]);
+                    let pos_ext = sc.input("pos_ext")?.reshape(vec![m1]);
+                    let slots_ext = sc.input("slots_ext")?.reshape(vec![m1]);
+                    let lens_ext = sc.input("lens_ext")?.reshape(vec![m1]);
+                    let ext = Q4ProposeSlots {
+                        pos: pos_ext,
+                        slots: slots_ext,
+                        lens: lens_ext,
+                        t2r: sc.input("qsa_t2r")?,
+                        lpos: sc.input("qsa_lpos")?,
+                        vis: sc.input("qsa_vis")?,
+                        wseq: sc.input("qsa_wseq")?,
+                        wgroup: sc.input("qsa_wgroup")?,
+                        wslot: sc.input("qsa_wslot")?,
+                        wpos: sc.input("qsa_wpos")?,
+                        base: sc.input("qsa_base")?,
+                        qstart: sc.input("qsa_qstart")?,
+                        bt_u32: sc.input("qsa_bt_u32")?,
+                        bt_f32: sc.input("qsa_bt_f32")?,
+                    };
+                    let mut chain_slots: Vec<Q4ProposeSlots> = Vec::with_capacity(depth - 1);
+                    for j in 0..depth - 1 {
+                        chain_slots.push(Q4ProposeSlots {
+                            pos: sc.input(&format!("c{j}_pos"))?,
+                            slots: sc.input(&format!("c{j}_slots"))?,
+                            lens: sc.input(&format!("c{j}_lens"))?,
+                            t2r: sc.input(&format!("c{j}_t2r"))?,
+                            lpos: sc.input(&format!("c{j}_lpos"))?,
+                            vis: sc.input(&format!("c{j}_vis"))?,
+                            wseq: sc.input(&format!("c{j}_wseq"))?,
+                            wgroup: sc.input(&format!("c{j}_wgroup"))?,
+                            wslot: sc.input(&format!("c{j}_wslot"))?,
+                            wpos: sc.input(&format!("c{j}_wpos"))?,
+                            base: sc.input(&format!("c{j}_base"))?,
+                            qstart: sc.input(&format!("c{j}_qstart"))?,
+                            bt_u32: sc.input(&format!("c{j}_bt_u32"))?,
+                            bt_f32: sc.input(&format!("c{j}_bt_f32"))?,
+                        });
+                    }
+                    let hid_view = TensorOps::of_block(hid.id, dims.dtype, vec![m1, hid_w]);
+                    let q4 = model_c
+                        .as_any()
+                        .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: "Qwen4 propose 图：drafter 不是 Qwen4Model".into(),
+                        })?;
+                    let ext_view = ext.view(gmax);
+                    let chain_views: Vec<owl_models::layers::qwen4_mtp::MtpStepTensors<'_>> =
+                        chain_slots.iter().map(|s| s.view(gmax)).collect();
+                    let droot = q4.mtp_propose_ext_tables(
+                        &tok_ext,
+                        &hid_view,
+                        &ext_view,
+                        &chain_views,
+                        depth,
+                        &kv_c,
+                        &cache_c,
+                        &rp_c,
+                        env,
+                    )?;
+                    sc.output("drafts", &droot)
+                },
+            )
+            .await?;
+            match pout {
+                PlanOutcome::Captured => {
+                    owl_shared::log_info!("boot", "Qwen4 MTP propose 图捕获(m={m},depth={depth})");
+                    graphs.push(pg);
+                }
+                other => {
+                    owl_shared::log_info!(
+                        "boot",
+                        "Qwen4 MTP propose 图降级(m={m},{other:?})→ eager propose"
+                    )
+                }
+            }
+        }
+        Ok(graphs)
+    }
+}
+
+/// **Qwen4 propose 图的一步槽面**（捕获期句柄；建图用）。
+///
+/// 命名契约（运行期 `propose_graph_step` 按同一名字填值）：extend 前缀
+/// `qsa_`，链步 `c{j}_`；`pos/slots/lens` 另外单独声明（`*_ext` / `c{j}_*`）。
+struct Q4ProposeSlots {
+    pos: TensorOps,
+    slots: TensorOps,
+    lens: TensorOps,
+    t2r: TensorOps,
+    lpos: TensorOps,
+    vis: TensorOps,
+    wseq: TensorOps,
+    wgroup: TensorOps,
+    wslot: TensorOps,
+    wpos: TensorOps,
+    base: TensorOps,
+    qstart: TensorOps,
+    bt_u32: TensorOps,
+    bt_f32: TensorOps,
+}
+
+impl Q4ProposeSlots {
+    fn view(&self, gmax: usize) -> owl_models::layers::qwen4_mtp::MtpStepTensors<'_> {
+        owl_models::layers::qwen4_mtp::MtpStepTensors {
+            pos: &self.pos,
+            slots: &self.slots,
+            lens: &self.lens,
+            tables: owl_models::layers::qwen4_qsa::QsaStepTables {
+                token_to_req: &self.t2r,
+                logical_pos: &self.lpos,
+                visible: &self.vis,
+                work_seq: &self.wseq,
+                work_group: &self.wgroup,
+                work_slot: &self.wslot,
+                work_pos: &self.wpos,
+                seq_base: &self.base,
+                query_start: &self.qstart,
+                block_table_u32: &self.bt_u32,
+                block_table_f32: &self.bt_f32,
+                gmax,
+                // **图内 W 冻结**（与 verify 同律）：行宽 = budget+compress-1。
+                w_cap: None,
+            },
+        }
+    }
+}
+
+/// Qwen4 propose 图的输入槽声明（与运行期填值名一一对应）。
+fn q4_propose_pins(m1: usize, nb: usize, depth: usize) -> Vec<InputSlot> {
+    let pad = f32::from_bits(u32::MAX);
+    let mut v = vec![
+        InputSlot::f32("tok_ext", m1),
+        InputSlot::f32("pos_ext", m1),
+        InputSlot::f32("slots_ext", m1),
+        InputSlot::f32("lens_ext", m1),
+        // extend 的 QSA 小表（work 槽宽 = 行数上界：一行最多完成一个 group）
+        InputSlot::u32("qsa_t2r", m1).rank1(),
+        InputSlot::u32("qsa_lpos", m1).rank1(),
+        InputSlot::u32("qsa_vis", m1).rank1(),
+        InputSlot::u32("qsa_wseq", m1).rank1(),
+        InputSlot::u32("qsa_wgroup", m1).rank1(),
+        InputSlot::u32("qsa_wslot", m1).rank1().init(vec![pad; m1]),
+        InputSlot::f32("qsa_wpos", m1).rank1(),
+        InputSlot::u32("qsa_base", 1).rank1(),
+        InputSlot::u32("qsa_qstart", 2)
+            .rank1()
+            .init(vec![0.0, f32::from_bits(m1 as u32)]),
+        InputSlot::u32("qsa_bt_u32", nb).shape(vec![1, nb]),
+        InputSlot::f32("qsa_bt_f32", nb).shape(vec![1, nb]),
+    ];
+    for j in 0..depth - 1 {
+        v.push(InputSlot::f32(format!("c{j}_pos"), 1).rank1());
+        v.push(InputSlot::f32(format!("c{j}_slots"), 1).rank1());
+        v.push(InputSlot::f32(format!("c{j}_lens"), 1).rank1());
+        v.push(InputSlot::u32(format!("c{j}_t2r"), 1));
+        v.push(InputSlot::u32(format!("c{j}_lpos"), 1));
+        v.push(InputSlot::u32(format!("c{j}_vis"), 1));
+        v.push(InputSlot::u32(format!("c{j}_wseq"), 1));
+        v.push(InputSlot::u32(format!("c{j}_wgroup"), 1));
+        v.push(InputSlot::u32(format!("c{j}_wslot"), 1).init(vec![pad]));
+        v.push(InputSlot::f32(format!("c{j}_wpos"), 1).rank1());
+        v.push(InputSlot::u32(format!("c{j}_base"), 1));
+        v.push(InputSlot::u32(format!("c{j}_qstart"), 2).init(vec![0.0, f32::from_bits(1)]));
+        v.push(InputSlot::u32(format!("c{j}_bt_u32"), nb).shape(vec![1, nb]));
+        v.push(InputSlot::f32(format!("c{j}_bt_f32"), nb).shape(vec![1, nb]));
+    }
+    v
 }

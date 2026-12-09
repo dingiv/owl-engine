@@ -840,15 +840,33 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 树一:hidden 根([t, hidden];E5-M2b:extend 同迭代消费 → 根块
         // 存活返回,中间块即焚)。原单树版的 argmax 根与 _arena 均 drop 未
         // free(每轮泄漏 verify 全部中间块 —— M2a 存量雷,本轮修复)。
-        let hidden = self.boot.model.last_hidden(&ids_t, &ctx);
+        // **Qwen4 MTP**：同一次前向出 (hidden, h)；返回给 propose_round 的
+        // "hidden" 是 h（HC 残差），logits 仍用 hidden。
+        let mtp_pair = self.boot.model.last_hidden_and_h(&ids_t, &ctx);
+        let (hidden, mtp_h) = match mtp_pair {
+            Some((y, h)) => (y, Some(h)),
+            None => (self.boot.model.last_hidden(&ids_t, &ctx), None),
+        };
         let hd = hidden.shape()[1];
-        let (hb, arena1) = owl_models::interpreters::eval_ops_scoped_env(
-            hidden.step(),
-            face,
-            env,
-            self.boot.tp.as_ref(),
-        )
-        .await?;
+        let (hb, mtp_hb, arena1) = if let Some(h) = mtp_h.as_ref() {
+            let blks = owl_models::interpreters::eval_ops_multi_scoped_env(
+                &[&hidden, h],
+                face,
+                env,
+                self.boot.tp.as_ref(),
+            )
+            .await?;
+            (blks[0].clone(), Some(blks[1].clone()), Vec::new())
+        } else {
+            let (b, a) = owl_models::interpreters::eval_ops_scoped_env(
+                hidden.step(),
+                face,
+                env,
+                self.boot.tp.as_ref(),
+            )
+            .await?;
+            (b, None, a)
+        };
         // 树二:lm_head + 逐行 argmax(引用树一根块,不重建整模前向)
         let hview = TensorOps::of_block(hb.id, self.pool.geom.dims.dtype, vec![t, hd]);
         let logits = self.boot.model.embed().lm_head_matmul(&hview, &gguf);
@@ -908,7 +926,14 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
             .collect();
-        Ok((ids, hb, row_logits))
+        let ret_hb = if let Some(h) = mtp_hb {
+            // hidden 根已消费（logits 物化完毕）⇒ 只把 h 交出去
+            face.free(&[hb.id]).await?;
+            h
+        } else {
+            hb
+        };
+        Ok((ids, ret_hb, row_logits))
     }
 
     /// **fold 设备半**(P2.1-c,2026-10-19):快照恢复 + fold 图入队

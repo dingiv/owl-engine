@@ -277,7 +277,11 @@ async fn load_shard(
         .vocab_split(spec.tp_vocab_split)
         .ple_table(spec.ple_table)
         .head_plan(crate::head_plan_of(spec.head_quant))
-        .dense_plan(crate::dense_plan_of(spec.dense_quant));
+        .dense_plan(crate::dense_plan_of(spec.dense_quant))
+        .mtp(matches!(
+            spec.engine.knobs.draft.family,
+            owl_shared::config::SpecDraft::Mtp
+        ));
     if matches!(arm, LoadArm::Qwen4Fp8 | LoadArm::Qwen4Awq) {
         use owl_models::layers::moe::paged::PagedQuant;
         use owl_shared::config::QuantScheme;

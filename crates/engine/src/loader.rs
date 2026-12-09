@@ -233,6 +233,8 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     rope_pos_cap: usize,
     /// 视觉塔(`[vision] enabled`;false = 纯文本路径逐字节不变)
     vision: bool,
+    /// **Qwen4 MTP 头装载**（`spec.draft = mtp`；false = 不建/不装，DFlash2 档零开销）
+    mtp: bool,
     /// GGUF 视觉塔单文件(`[vision] path`;None = 同目录唯一候选)
     mmproj: Option<std::path::PathBuf>,
     /// MTP 头覆盖路径(目录或 `.gguf`;None = 检查点自带)
@@ -268,12 +270,20 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             ple_table: owl_shared::config::PleTableTier::Pinned,
             head_plan: QuantPlan::F16,
             dense_plan: QuantPlan::F16,
+            mtp: false,
         }
     }
 
     /// MTP 头覆盖(`[model].mtp_dir`;None = 检查点自带)
     pub fn mtp_override(mut self, p: Option<std::path::PathBuf>) -> Self {
         self.mtp_override = p;
+        self
+    }
+
+    /// **Qwen4 MTP 头装载**（`spec.draft = mtp`；与主权重同一源，必须在
+    /// `eval_load` 之前建好）。
+    pub fn mtp(mut self, on: bool) -> Self {
+        self.mtp = on;
         self
     }
 
@@ -393,6 +403,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             debug_tap: self.load.debug_tap,
             staging_mb: self.load.staging_mb,
             dump: self.load.dump,
+            mtp: false,
         }
     }
 
@@ -834,7 +845,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
         let local = cfg.sharded(self.slice.0, self.slice.1)?;
         let dtype = owl_iface::contract::Dtype::F16;
-        let ctx = self.shard_ctx(dtype);
+        let mut ctx = self.shard_ctx(dtype);
+        ctx.mtp = self.mtp;
         let paged_for_build = paged.clone();
         let (mut qmodel, manifest) = match paged {
             Some(spec) => {
@@ -870,6 +882,33 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 attach_cpu_share(&mut runtime, cpu, self.slice.0)?;
             }
             qmodel.attach_paged(runtime)?;
+        }
+        // **MTP 的专家 bank**（paged K=E，前缀 `mtp`；施工单 §16）
+        if let Some(mtp_spec) = qmodel.mtp_paged_spec() {
+            let rt = crate::mem::expert_pool::build_qwen4_mtp_paged(
+                self.face, dir, &cfg, &local, mtp_spec, self.slice,
+            )
+            .await?;
+            let (slots, experts, quant, layers) = (
+                rt.spec.slots,
+                rt.spec.experts,
+                rt.spec.quant,
+                rt.layers.len(),
+            );
+            qmodel.attach_mtp_paged(rt)?;
+            owl_shared::log_info!(
+                "boot",
+                "MTP 专家 bank 已 attach：{} 层 / E={} / K={} / {:?}（K=E = 全驻留，施工单 §16）",
+                layers,
+                experts,
+                slots,
+                quant
+            );
+        } else if self.mtp {
+            owl_shared::log_warn!(
+                "boot",
+                "spec.draft = mtp 但模型没有 MTP paged 专家档（检查点缺 mtp.*？）"
+            );
         }
         let bytes: usize = manifest
             .entries()

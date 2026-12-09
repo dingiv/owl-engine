@@ -25,8 +25,120 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     "spec seed 缺失(prefill 末块 harvest 未落;mtp 模式要求)".into(),
                 )
             })?;
+        // **[probes] draft_trace**：把 prefill 交下来的 seed hidden（MTP 首发的唯一
+        // 外源）做一次字节哈希 —— 它是「同一请求两次跑出不同草稿」的第一顺位嫌疑：
+        // 若哈希就不同，则问题在 prefill 产出，而不在任何草稿/图机制里。
+        if self.boot.probes.draft_trace {
+            let mut buf = vec![0u8; seed.len.min(1 << 20)];
+            let r = {
+                let face = self.device.dev.graphs.session.face_mut();
+                face.dtoh(&seed, &mut buf).await
+            };
+            if let Err(e) = r {
+                owl_shared::log_info!("spec-diag", "seed dump ERR {e}");
+            } else {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for byte in &buf {
+                    h ^= *byte as u64;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+                owl_shared::log_info!("spec-diag", "seed pos={pos} len={} hash={h:016x}", seed.len);
+            }
+        }
         // mtp 链表:覆盖 pos-1(extend 行)+ pos..pos+depth-2(链步)
         let bt = self.mtp_chain_bt(pos + depth - 1)?;
+        // **Qwen4 自带 MTP**：一条链步全在模型里（QSA 表现建），引擎只给
+        // 草稿 KV/cache + 种子 h。
+        let qwen4_mtp = self
+            .device
+            .dev
+            .spec_rt
+            .drafter
+            .as_ref()
+            .and_then(|d| match d {
+                crate::spec_runtime::Drafter::Qwen4Mtp(m) => Some(std::sync::Arc::clone(m)),
+                _ => None,
+            });
+        if let Some(q4) = qwen4_mtp {
+            let model = q4
+                .as_any()
+                .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4Mtp drafter 不是 Qwen4Model".into(),
+                })?;
+            let (kc, vc) =
+                self.device
+                    .dev
+                    .pool
+                    .mtp_kv_leaf()
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "MTP KV 池句柄缺席(draft 档位不一致)".into(),
+                    })?;
+            let cache = self.device.dev.pool.mtp_qsa_cache().ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: "Qwen4 MTP 草稿 QSA cache 缺席".into(),
+                }
+            })?;
+            let gmax =
+                self.device
+                    .dev
+                    .pool
+                    .mtp_qsa_gmax()
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "Qwen4 MTP 草稿 QSA gmax 缺席".into(),
+                    })?;
+            let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+            let bt_t = TensorOps::from_host(
+                Dtype::F32,
+                vec![1, bt.len()],
+                &f32b(&bt.iter().map(|&b| b as f32).collect::<Vec<_>>()),
+            );
+            let kv = KvBuffers {
+                k_cache: kc.clone(),
+                v_cache: vc.clone(),
+                slots: TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[0.0])),
+                kv_lens: TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[1.0])),
+                block_tables: bt_t,
+                int8: None,
+            };
+            let draft = owl_models::layers::qwen4_mtp::MtpDraftCache {
+                kv: &kv,
+                cache: &cache,
+                blocks: &bt,
+                gmax,
+            };
+            let anchor_t = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[anchor as f32]));
+            let hc_w = self.device.hidden() * self.device.dev.boot.model.mtp_hc();
+            let seed_view = TensorOps::of_block(seed.id, self.device.dtype(), vec![1, hc_w]);
+            let env = self.device.dev.spec_rt.draft_env();
+            let rope = self.device.dev.boot.rope.clone();
+            let drafts =
+                model.mtp_propose_ext(&anchor_t, &seed_view, pos - 1, depth, &draft, &rope, env)?;
+            let (b, arena) = {
+                let face = self.device.dev.graphs.session.face_mut();
+                owl_models::interpreters::eval_ops_scoped_env(
+                    drafts.step(),
+                    face,
+                    env,
+                    self.device.dev.boot.tp.as_ref(),
+                )
+                .await?
+            };
+            {
+                let face = self.device.dev.graphs.session.face_mut();
+                face.free(&arena).await?;
+                face.free(&[seed.id]).await?;
+                let mut buf = vec![0u8; 4 * depth];
+                face.dtoh(&b, &mut buf).await?;
+                face.free(&[b.id]).await?;
+                self.ingress.tspec()?.spec_drafts_host = Some(
+                    buf.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+                        .collect(),
+                );
+            }
+            return Ok(());
+        }
         let (kc, vc) =
             self.device
                 .dev
@@ -151,6 +263,92 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let fp = pos + m + 1;
         // 链步最远位 = fp+depth-2 → 链表需覆盖 token 数 fp+depth-1
         let bt = self.mtp_chain_bt(fp + depth - 1)?;
+        // **Qwen4 自带 MTP**：extend(m+1 行) + 链步全在模型里（QSA 表现建）。
+        let qwen4_mtp = self
+            .device
+            .dev
+            .spec_rt
+            .drafter
+            .as_ref()
+            .and_then(|d| match d {
+                crate::spec_runtime::Drafter::Qwen4Mtp(m) => Some(std::sync::Arc::clone(m)),
+                _ => None,
+            });
+        if let Some(q4) = qwen4_mtp {
+            let model = q4
+                .as_any()
+                .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4Mtp drafter 不是 Qwen4Model".into(),
+                })?;
+            let (kc, vc) =
+                self.device
+                    .dev
+                    .pool
+                    .mtp_kv_leaf()
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "MTP KV 池句柄缺席(draft 档位不一致)".into(),
+                    })?;
+            let cache = self.device.dev.pool.mtp_qsa_cache().ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: "Qwen4 MTP 草稿 QSA cache 缺席".into(),
+                }
+            })?;
+            let gmax =
+                self.device
+                    .dev
+                    .pool
+                    .mtp_qsa_gmax()
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: "Qwen4 MTP 草稿 QSA gmax 缺席".into(),
+                    })?;
+            let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+            let bt_t = TensorOps::from_host(
+                Dtype::F32,
+                vec![1, bt.len()],
+                &f32b(&bt.iter().map(|&b| b as f32).collect::<Vec<_>>()),
+            );
+            let kv = KvBuffers {
+                k_cache: kc.clone(),
+                v_cache: vc.clone(),
+                slots: TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[0.0])),
+                kv_lens: TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[1.0])),
+                block_tables: bt_t,
+                int8: None,
+            };
+            let draft = owl_models::layers::qwen4_mtp::MtpDraftCache {
+                kv: &kv,
+                cache: &cache,
+                blocks: &bt,
+                gmax,
+            };
+            let tokens_t = TensorOps::from_host(
+                Dtype::F32,
+                vec![m + 1],
+                &f32b(&toks.iter().map(|&v| v as f32).collect::<Vec<_>>()),
+            );
+            let hc_w = self.device.hidden() * self.device.dev.boot.model.mtp_hc();
+            let hiddens = TensorOps::of_block(hidden.id, self.device.dtype(), vec![m + 1, hc_w]);
+            let env = self.device.dev.spec_rt.draft_env();
+            let rope = self.device.dev.boot.rope.clone();
+            let drafts =
+                model.mtp_propose_ext(&tokens_t, &hiddens, pos, depth, &draft, &rope, env)?;
+            let (b, arena) = {
+                let face = self.device.dev.graphs.session.face_mut();
+                owl_models::interpreters::eval_ops_scoped_env(
+                    drafts.step(),
+                    face,
+                    env,
+                    self.device.dev.boot.tp.as_ref(),
+                )
+                .await?
+            };
+            {
+                let face = self.device.dev.graphs.session.face_mut();
+                face.free(&arena).await?;
+            }
+            return Ok(b);
+        }
         let (kc, vc) =
             self.device
                 .dev
@@ -339,6 +537,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         pos: usize,
         depth: usize,
     ) -> Result<Vec<u32>> {
+        if self.device.dev.spec_rt.is_qwen4_mtp() {
+            return self.qwen4_propose_graph_step(m, toks, pos, depth).await;
+        }
         let page = self.device.page();
         let bt = {
             let sid = self.ingress.active_turn()?.session_id;
@@ -434,6 +635,79 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let d = pg.read_output_f32("drafts").await?;
         mrec("spec.propose.step", t_step);
         mrec("spec.propose.read", t1.elapsed() - t_step);
+        Ok(d.iter().map(|&v| v as u32).collect())
+    }
+
+    /// **Qwen4 MTP 的 propose 图步**（施工单 §18.3；m = 本轮已接受行数）。
+    ///
+    /// 每轮只做：建 QSA 小表（表面积 O(行数)）→ 填槽 → **1 次 graph_launch**
+    /// → 1 次 D2H。图族 = `DepthGraphs::propose[m]`（capture 见
+    /// `graph_fleet::plan_propose_family_qwen4`），extend + `depth-1` 链步 +
+    /// 子集 lm_head/argmax 全在一张图里。
+    async fn qwen4_propose_graph_step(
+        &mut self,
+        m: usize,
+        toks: &[u32],
+        pos: usize,
+        depth: usize,
+    ) -> Result<Vec<u32>> {
+        use owl_models::layers::qwen4_qsa::step::{QsaStepArrays, StepWidths};
+        let page = self.device.page();
+        let nb = self.device.pool_nb();
+        let m1 = m + 1;
+        let fp = pos + m1;
+        // 链覆盖 pos-1 .. pos+m+depth-1（与 eager `mtp_chain_bt(fp+depth-1)` 同源）
+        let bt = self.mtp_chain_bt(fp + depth - 1)?;
+        let cfg =
+            self.device
+                .dev
+                .pool
+                .qsa_page_cfg()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4 propose 图步：QSA 页几何缺席（池未按 QSA 建）".into(),
+                })?;
+        let slot_at = |p: usize| (bt[p / page] * page as u32 + (p % page) as u32) as f32;
+        let mut bufs: Vec<(String, Vec<f32>)> = Vec::with_capacity(20 + 14 * depth);
+        bufs.push(("tok_ext".into(), toks.iter().map(|&v| v as f32).collect()));
+        bufs.push((
+            "pos_ext".into(),
+            (pos..pos + m1).map(|p| p as f32).collect(),
+        ));
+        bufs.push(("slots_ext".into(), (pos..pos + m1).map(slot_at).collect()));
+        bufs.push((
+            "lens_ext".into(),
+            (0..m1).map(|i| (pos + i + 1) as f32).collect(),
+        ));
+        let ext = QsaStepArrays::build(
+            cfg,
+            &[pos + m1],
+            &[0, m1],
+            &[&bt],
+            StepWidths::graph(m1, nb),
+        )?;
+        push_q4_table_slots(&mut bufs, "qsa_", &ext);
+        for j in 0..depth - 1 {
+            let p = fp + j;
+            bufs.push((format!("c{j}_pos"), vec![p as f32]));
+            bufs.push((format!("c{j}_slots"), vec![slot_at(p)]));
+            bufs.push((format!("c{j}_lens"), vec![(p + 1) as f32]));
+            let a = QsaStepArrays::build(cfg, &[p + 1], &[0, 1], &[&bt], StepWidths::graph(1, nb))?;
+            push_q4_table_slots(&mut bufs, &format!("c{j}_"), &a);
+        }
+        let ins: Vec<(&str, &[f32])> = bufs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let pg = self.device.dev.graphs.propose_mut(depth, m)?;
+        let t1 = std::time::Instant::now();
+        pg.step(&ins).await?;
+        let t_step = t1.elapsed();
+        let d = pg.read_output_f32("drafts").await?;
+        mrec("spec.propose.step", t_step);
+        mrec("spec.propose.read", t1.elapsed() - t_step);
+        if self.boot.probes.draft_trace {
+            owl_shared::log_info!("spec-diag", "mtp propose pos={pos} m={m} fp={fp} d={d:?}");
+        }
         Ok(d.iter().map(|&v| v as u32).collect())
     }
 
@@ -932,4 +1206,27 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     // 取证探针(P1.5:仪表从 execute_decode 抽出;全部 probes 门控,
     // 正常路径零开销。TS 探针在声明层,见 model.rs last_hidden)
     // ====================================================================
+}
+
+/// **把一份 QSA 小表写进 propose 图槽**（前缀区分 extend `qsa_` / 链步 `c{j}_`）。
+///
+/// 命名契约与 `graph_fleet::q4_propose_pins` 一一对应；u32 表按位型承载
+/// （`f32::from_bits`，与 verify 的 `qsa_*` 槽同律）。
+fn push_q4_table_slots(
+    bufs: &mut Vec<(String, Vec<f32>)>,
+    prefix: &str,
+    a: &owl_models::layers::qwen4_qsa::step::QsaStepArrays,
+) {
+    let n = |s: &str| format!("{prefix}{s}");
+    bufs.push((n("t2r"), a.token_to_req.clone()));
+    bufs.push((n("lpos"), a.logical_pos.clone()));
+    bufs.push((n("vis"), a.visible.clone()));
+    bufs.push((n("wseq"), a.work_seq.clone()));
+    bufs.push((n("wgroup"), a.work_group.clone()));
+    bufs.push((n("wslot"), a.work_slot.clone()));
+    bufs.push((n("wpos"), a.work_pos.clone()));
+    bufs.push((n("base"), a.seq_base.clone()));
+    bufs.push((n("qstart"), a.query_start.clone()));
+    bufs.push((n("bt_u32"), a.block_table_u32.clone()));
+    bufs.push((n("bt_f32"), a.block_table_f32.clone()));
 }

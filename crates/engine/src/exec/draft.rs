@@ -289,6 +289,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         bank: &mut Store,
         sid: u64,
         hid: &Bytes,
+        hid_width: usize,
         t_rows: usize,
         ids: &[u32],
         base: usize,
@@ -300,7 +301,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .spec_rt
             .drafter
             .as_ref()
-            .map(|d| d.as_mtp().is_some())
+            .map(|d| d.is_chain_mtp())
             .unwrap_or(false)
         {
             return Ok(());
@@ -324,7 +325,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .flat_map(|v| (*v as f32).to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let hid_view = TensorOps::of_block(hid.id, d.dtype, vec![t_rows, d.hidden]);
+        let hid_view = TensorOps::of_block(hid.id, d.dtype, vec![t_rows, hid_width]);
         let pos_t = TensorOps::from_host(
             Dtype::F32,
             vec![t_rows],
@@ -363,6 +364,57 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             int8: None,
         };
         mrec("spec.extend.pre", t_all.elapsed());
+        // **Qwen4 自带 MTP**：QSA paged 路径（表由模型现建）。
+        let qwen4_mtp = self.spec_rt.drafter.as_ref().and_then(|d| match d {
+            crate::spec_runtime::Drafter::Qwen4Mtp(m) => Some(std::sync::Arc::clone(m)),
+            _ => None,
+        });
+        if let Some(q4) = qwen4_mtp {
+            let model = q4
+                .as_any()
+                .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4Mtp drafter 不是 Qwen4Model".into(),
+                })?;
+            let cache = self
+                .pool
+                .mtp_qsa_cache()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4 MTP 草稿 QSA cache 缺席（PoolPlan.mtp_qsa 未开）".into(),
+                })?;
+            let gmax = self
+                .pool
+                .mtp_qsa_gmax()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4 MTP 草稿 QSA gmax 缺席".into(),
+                })?;
+            let draft = owl_models::layers::qwen4_mtp::MtpDraftCache {
+                kv: &kv,
+                cache: &cache,
+                blocks: &bt,
+                gmax,
+            };
+            let env = self.spec_rt.draft_env();
+            let emb = self.boot.model.embed().embed(&tok_t, t_rows);
+            let out = model.mtp_draft_step(&hid_view, &emb, base, &draft, &self.boot.rope, env)?;
+            let ts_eval = std::time::Instant::now();
+            let (blk, arena) = {
+                let face = self.graphs.session.face_mut();
+                owl_models::interpreters::eval_ops_scoped_env(
+                    out.h.step(),
+                    face,
+                    env,
+                    self.boot.tp.as_ref(),
+                )
+                .await?
+            };
+            let face = self.graphs.session.face_mut();
+            face.free(&arena).await?;
+            face.free(&[blk.id]).await?;
+            mrec("spec.extend.eval", ts_eval.elapsed());
+            mrec("spec.extend", t_all.elapsed());
+            return Ok(());
+        }
         let ts_eval = std::time::Instant::now();
         let Some(mtp) = self.spec_rt.drafter.as_ref().and_then(|d| d.as_mtp()) else {
             return Ok(()); // DFlash2 无链式 extend(草稿 KV 走 dflash_encode)

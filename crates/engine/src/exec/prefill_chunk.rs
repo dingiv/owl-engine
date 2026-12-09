@@ -701,7 +701,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
             }
             if let Some(run) = ple_run.as_ref() {
-                for (name, t, dt) in [("emb", &run.emb, Dtype::F16), ("state", &run.state, Dtype::F32)] {
+                for (name, t, dt) in [
+                    ("emb", &run.emb, Dtype::F16),
+                    ("state", &run.state, Dtype::F32),
+                ] {
                     if let Some(b) = nanprobe::block_of(t, dt) {
                         parts.push((name.to_string(), b, dt));
                     }
@@ -828,8 +831,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         //   `OWL_QWEN4_NANPROBE=taps` → 再把层间 tap 挂进同一次 eval（多核，可能掩病）
         let probe_mode = crate::exec::nanprobe::Mode::get();
         // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后（层号 ≤ 15 才够槽）。
-        let probe_tap_ids: Option<[usize; 6]> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
-            .then_some([1, 101, 2, 102, 3, 103]);
+        let probe_tap_ids: Option<[usize; 6]> =
+            (probe_mode == crate::exec::nanprobe::Mode::Taps).then_some([1, 101, 2, 102, 3, 103]);
         if is_last {
             // E3:末行设备 argmax(4B 回读,免 [T,V] 大 dtoh)。
             // E5-M5:树一 = hidden_full 根([T, hidden] 存活 → prefill
@@ -838,7 +841,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // DFlash2:同树多根(hidden + 5 taps;CSE 共享前向零额外计算)。
             // 树根 = concat(hidden, taps)(单根 scoped eval 竞技场回收照旧;
             // 块内切片消费 —— SliceView 作根丢偏移,故不走多根 plain eval)
-            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {                let (h, tp) =
+            let mut qwen4_h: Option<TensorOps> = None;
+            let (hidden_full, prefill_taps) = if self.spec_rt.tap_count() > 0 {
+                let (h, tp) =
                     self.boot
                         .model
                         .tapped_hidden(&ci.ids_t, &ctx, &self.spec_rt.dflash_tap_ids);
@@ -872,14 +877,43 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     owl_models::layers::concat_rows(&all, t, d.hidden)
                 };
                 (root, None)
+            } else if self.boot.model.mtp_hc() > 1 {
+                // **Qwen4 MTP**：同一次前向出 (hidden, h)；h 是 final HC mixer
+                // 之前的残差（链步输入），hidden 仍喂 lm_head。
+                match self.boot.model.last_hidden_and_h(&ci.ids_t, &ctx) {
+                    Some((y, h)) => {
+                        qwen4_h = Some(h);
+                        (y, None)
+                    }
+                    None => {
+                        return Err(ModelError::Msg(
+                            "prefill 末块：模型声明 MTP 宽度但没有 last_hidden_and_h".into(),
+                        ))
+                    }
+                }
             } else {
                 (self.boot.model.last_hidden(&ci.ids_t, &ctx), None)
             };
             let d_model = hidden_full.shape()[1];
             let ld = live_diag_begin(host.probes.live_diag);
-            let r_eval = self.eval_root_and_q(&hidden_full, cov_sink.as_ref()).await;
+            let (hfb, hblk, arena1, cov_q) = if let Some(h) = qwen4_h.as_ref() {
+                let env = self.env();
+                let face = self.graphs.session.face_mut();
+                let blks = owl_models::interpreters::eval_ops_multi_scoped_env(
+                    &[&hidden_full, h],
+                    face,
+                    env,
+                    self.boot.tp.as_ref(),
+                )
+                .await?;
+                (blks[0].clone(), Some(blks[1].clone()), Vec::new(), None)
+            } else {
+                let (b, a, q) = self
+                    .eval_root_and_q(&hidden_full, cov_sink.as_ref())
+                    .await?;
+                (b, None, a, q)
+            };
             live_diag_end(ld, base, t);
-            let (hfb, arena1, cov_q) = r_eval?;
             // Q 回读(探针档;设备块当场 free;分析在块边界事件后做)
             if let Some(qs) = cov_q {
                 if let Some(sel) = host.sel.as_deref_mut() {
@@ -971,6 +1005,31 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .arg_usize((t - 1) * d_model)
                 .arg_usize(d_model)
                 .with_shape(d.dtype, vec![1, d_model]);
+            // Qwen4 MTP：seed = h 的末行（宽度 hc*hidden），单独窄切一次
+            let mut seed_hc: Option<owl_iface::contract::Bytes> = None;
+            if let Some(h) = hblk.as_ref() {
+                let seed_w = d_model * self.boot.model.mtp_hc();
+                let hv = TensorOps::of_block(h.id, d.dtype, vec![t, seed_w]);
+                let last_h = TensorOps::call(owl_models::ops::SemanticKernel::Narrow)
+                    .arg(&hv)
+                    .arg_usize(1)
+                    .arg_usize(seed_w)
+                    .arg_usize((t - 1) * seed_w)
+                    .arg_usize(seed_w)
+                    .with_shape(d.dtype, vec![1, seed_w]);
+                let env = self.env();
+                let face = self.graphs.session.face_mut();
+                let (b2, a2) = owl_models::interpreters::eval_ops_scoped_env(
+                    last_h.step(),
+                    face,
+                    env,
+                    self.boot.tp.as_ref(),
+                )
+                .await?;
+                let face = self.graphs.session.face_mut();
+                face.free(&a2).await?;
+                seed_hc = Some(b2);
+            }
             let (hb, arena2) = {
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
@@ -1063,7 +1122,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .spec_rt
                 .drafter
                 .as_ref()
-                .map(|d| d.as_mtp().is_some())
+                .map(|d| d.is_chain_mtp())
                 .unwrap_or(false)
                 && t > 1
             {
@@ -1072,7 +1131,15 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // 末位 P-1 由首轮 propose_first 的 extend 行补)
                 let sid = host.sid;
                 let bank = host.bank_mut()?;
-                self.prefill_extend(bank, sid, &hfb, t - 1, ids, base)
+                let (src, w) = if self.boot.model.mtp_hc() > 1 {
+                    (
+                        hblk.as_ref().unwrap_or(&hfb),
+                        d_model * self.boot.model.mtp_hc(),
+                    )
+                } else {
+                    (&hfb, d_model)
+                };
+                self.prefill_extend(bank, sid, src, w, t - 1, ids, base)
                     .await?;
             }
             // S4 ⑤-K3 分相:**末块 token 回读移出本函数**(收割半 `prefill_harvest`)
@@ -1083,13 +1150,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // L4：readback（生产 logits/token **已物化之后**，只多一次 D2H）
             if probe_mode.on() {
                 let seg = t * d.hidden;
-                let segs: Vec<(String, usize, usize)> = crate::exec::nanprobe::tap_names(
-                    probe_tap_ids.as_ref(),
-                )
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| (n, i * seg, seg))
-                .collect();
+                let segs: Vec<(String, usize, usize)> =
+                    crate::exec::nanprobe::tap_names(probe_tap_ids.as_ref())
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, n)| (n, i * seg, seg))
+                        .collect();
                 let esz = d.dtype.size_bytes();
                 let mut buf = vec![0u8; hfb.len.min(segs.len() * seg) * esz];
                 {
@@ -1171,12 +1237,16 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .spec_rt
                     .drafter
                     .as_ref()
-                    .map(|d| d.as_mtp().is_some())
+                    .map(|d| d.is_chain_mtp())
                     .unwrap_or(false);
                 if is_mtp {
-                    seed_keep = Some(hb);
+                    seed_keep = Some(seed_hc.unwrap_or(hb));
                 } else {
                     face.free(&[hb.id]).await?;
+                }
+                // h 根在 extend 之后才能还（上面刚被当作 extend 的输入）
+                if let Some(h) = hblk.as_ref() {
+                    face.free(&[h.id]).await?;
                 }
                 if !keep_hfb {
                     face.free(&[hfb.id]).await?;
@@ -1199,6 +1269,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 && self.spec_rt.tap_count() == 0
                 && base <= BISECT_ROW
                 && BISECT_ROW < base + t;
+            let mut qwen4_h: Option<TensorOps> = None;
             let (tree, prefill_taps) = if bisect_on {
                 // 诊断：与生产 `last_hidden` **逐式同源**（含 F16 的
                 // fused_add_rmsnorm 原地路）；只额外克隆 l0..l4。单根
@@ -1290,13 +1361,38 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .arg_usize(dd)
                     .with_shape(d.dtype, vec![n * t, dd]);
                 (root, Some((tp, dd)))
+            } else if self.boot.model.mtp_hc() > 1 {
+                match self.boot.model.last_hidden_and_h(&ci.ids_t, &ctx) {
+                    Some((y, h)) => {
+                        qwen4_h = Some(h);
+                        (y, None)
+                    }
+                    None => {
+                        return Err(ModelError::Msg(
+                            "prefill chunk：模型声明 MTP 宽度但没有 last_hidden_and_h".into(),
+                        ))
+                    }
+                }
             } else {
                 (self.boot.model.last_hidden(&ci.ids_t, &ctx), None)
             };
             let ld = live_diag_begin(host.probes.live_diag);
-            let r_eval = self.eval_root_and_q(&tree, cov_sink.as_ref()).await;
+            let (b, hblk, arena, cov_q) = if let Some(h) = qwen4_h.as_ref() {
+                let env = self.env();
+                let face = self.graphs.session.face_mut();
+                let blks = owl_models::interpreters::eval_ops_multi_scoped_env(
+                    &[&tree, h],
+                    face,
+                    env,
+                    self.boot.tp.as_ref(),
+                )
+                .await?;
+                (blks[0].clone(), Some(blks[1].clone()), Vec::new(), None)
+            } else {
+                let (b, a, q) = self.eval_root_and_q(&tree, cov_sink.as_ref()).await?;
+                (b, None, a, q)
+            };
             live_diag_end(ld, base, t);
-            let (b, arena, cov_q) = r_eval?;
             if let Some(qs) = cov_q {
                 if let Some(sel) = host.sel.as_deref_mut() {
                     let (pl, pc) = sel.analysis_pair();
@@ -1370,19 +1466,28 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .spec_rt
                     .drafter
                     .as_ref()
-                    .map(|d| d.as_mtp().is_some())
+                    .map(|d| d.is_chain_mtp())
                     .unwrap_or(false)
                     && t > 1
                 {
                     let ts = std::time::Instant::now();
                     let sid = host.sid;
                     let bank = host.bank_mut()?;
-                    self.prefill_extend(bank, sid, &b, t - 1, ids, base).await?;
+                    let (src, w) = if let Some(h) = hblk.as_ref() {
+                        (h, d.hidden * self.boot.model.mtp_hc())
+                    } else {
+                        (&b, d.hidden)
+                    };
+                    self.prefill_extend(bank, sid, src, w, t - 1, ids, base)
+                        .await?;
                     t_ext += ts.elapsed();
                 }
                 let face = self.graphs.session.face_mut();
                 if !keep_b {
                     face.free(&[b.id]).await?;
+                }
+                if let Some(h) = hblk.as_ref() {
+                    face.free(&[h.id]).await?;
                 }
                 face.free(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
             }

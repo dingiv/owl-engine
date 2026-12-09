@@ -411,10 +411,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 (m, ids[m], ids[..=m].to_vec())
             } else {
                 let bonus = a.get(1).copied().unwrap_or(0.0) as u32;
-                let emitted: Vec<u32> = a[2..2 + m_dev + 1]
-                    .iter()
-                    .map(|&v| v as u32)
-                    .collect();
+                let emitted: Vec<u32> = a[2..2 + m_dev + 1].iter().map(|&v| v as u32).collect();
                 (m_dev, bonus, emitted)
             };
             if self.boot.probes.step_profile {
@@ -1050,13 +1047,32 @@ impl<D: DeviceClient> crate::running::Engine<D> {
 
         // **延迟收割 early propose**：fold/emit 的 host 段已跑完，propose
         // 图应已就绪；这里再 D2H，避免在 propose 发射后立刻阻塞。
+        //
+        // **suffix 接管（二选一档，2026-12-12 §21 步 1）**：宿主侧后缀先算，
+        // 强命中（`match_len >= nstrong`）就直接用它铺满本 depth 位草稿，
+        // **不读 `sel`** ⇒ 省掉 read_sel 的 D2H 等待。propose 图照常跑完（草稿
+        // KV 链由它的 enc 段物化），下一轮 `stage_propose_taps` 覆写输入槽前
+        // 会按 `propose_unharvested` 标记先同步。
         if let Some(p) = early_pending.take() {
-            let ts = std::time::Instant::now();
             let lookup = self.dflash_lookup_for_tail(&toks)?;
-            let d = self.dflash_propose_harvest(p, lookup.as_ref()).await?;
-            t_propose += ts.elapsed();
-            self.ingress.tspec()?.spec_drafts_host = Some(d.clone());
-            early_drafts = Some(d);
+            if let Some(d) = self.suffix_takeover_drafts(lookup.as_ref(), depth) {
+                self.device.dev.spec_rt.mark_propose_unharvested();
+                mcnt("spec.lookup.takeover", 1);
+                // 接管轮的接受账（AL_takeover = takeover_acc / takeover；与全局
+                // rounds/tokens 相减即可得另一条路的 AL）——调 nmin 的判据。
+                mcnt("spec.lookup.takeover_acc", m as u64);
+                if let Some(l) = lookup.as_ref() {
+                    mcnt("spec.lookup.takeover_match", l.match_len as u64);
+                }
+                self.ingress.tspec()?.spec_drafts_host = Some(d.clone());
+                early_drafts = Some(d);
+            } else {
+                let ts = std::time::Instant::now();
+                let d = self.dflash_propose_harvest(p, lookup.as_ref()).await?;
+                t_propose += ts.elapsed();
+                self.ingress.tspec()?.spec_drafts_host = Some(d.clone());
+                early_drafts = Some(d);
+            }
         }
 
         // ⑦ extend + propose(同迭代消费 verify hidden;产出下轮草稿
@@ -1167,6 +1183,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             face.free(&[hidden.id]).await?;
         }
 
+        // **草稿逐位追踪**（`[probes] draft_trace`；定位"时序扰动哪一轮开始分歧"）：
+        // 只打宿主已在手的账（零额外 D2H），TP2 可用。
+        if self.boot.probes.draft_trace {
+            owl_shared::log_info!(
+                "spec-diag",
+                "round pos={pos} m={m} drafts={drafts:?} toks={toks:?}"
+            );
+        }
         // ⑧ 逐 token 发射(eos/预算;事件入队,pump 逐个出)
         self.device.dev.spec_rt.record_round(m, depth, None);
         // E4:m 直方图进 metrics(tag 有界 0..=7;/debug/metrics 直读,
@@ -1214,7 +1238,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .spec_rt
                 .set_last_round_ms(t_all.as_secs_f32() * 1000.0);
         }
-        mrec("spec.fin.tail", t_em0.elapsed());   // accept 之后 → 轮末（含 emit）
+        mrec("spec.fin.tail", t_em0.elapsed()); // accept 之后 → 轮末（含 emit）
         mrec("spec.round", t_all);
         mrec("spec.verify", t_verify);
         if t_snap > std::time::Duration::ZERO {

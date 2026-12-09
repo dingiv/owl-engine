@@ -37,6 +37,10 @@ pub(crate) enum SpecMode {
 /// trait 方法(族 = 数据 `family()`,族专面 = 显式下探 `as_dflash2()/as_mtp()`)。
 pub(crate) enum Drafter {
     Mtp(Arc<owl_models::layers::mtp::MtpPredictor>),
+    /// **Qwen4 自带 MTP**：权重挂在 target `Qwen4Model` 里（与主模型同一装载源），
+    /// 引擎只持模型 Arc；前向走 `Qwen4Model::mtp_draft_step / mtp_propose_ext`。
+    /// 族 = `SpecMode::Mtp`（草稿池/链/表全部复用同一套引擎账）。
+    Qwen4Mtp(Arc<dyn owl_models::model::CausalModel>),
     DFlash2(Arc<owl_models::layers::dflash2::DFlash2Draft>),
 }
 
@@ -70,38 +74,52 @@ pub(crate) trait DraftHead {
     fn mtp_arc(&self) -> Option<Arc<owl_models::layers::mtp::MtpPredictor>> {
         None
     }
+    /// 族专面：Qwen4 自带 MTP（模型内权重；downcast 到 `Qwen4Model`）
+    fn as_qwen4_mtp(&self) -> Option<&dyn owl_models::model::CausalModel> {
+        None
+    }
+    /// 本头是否走 MTP 链式（legacy MtpPredictor 或 Qwen4 MTP）
+    fn is_chain_mtp(&self) -> bool {
+        self.as_mtp().is_some() || self.as_qwen4_mtp().is_some()
+    }
 }
 
 impl DraftHead for Drafter {
     /// **全仓唯一的族匹配**。
     fn family(&self) -> SpecMode {
         match self {
-            Drafter::Mtp(_) => SpecMode::Mtp,
+            Drafter::Mtp(_) | Drafter::Qwen4Mtp(_) => SpecMode::Mtp,
             Drafter::DFlash2(_) => SpecMode::DFlash2,
         }
     }
     fn as_dflash2(&self) -> Option<&owl_models::layers::dflash2::DFlash2Draft> {
         match self {
             Drafter::DFlash2(d) => Some(d),
-            Drafter::Mtp(_) => None,
+            _ => None,
         }
     }
     fn dflash2_arc(&self) -> Option<Arc<owl_models::layers::dflash2::DFlash2Draft>> {
         match self {
             Drafter::DFlash2(d) => Some(Arc::clone(d)),
-            Drafter::Mtp(_) => None,
+            _ => None,
         }
     }
     fn as_mtp(&self) -> Option<&owl_models::layers::mtp::MtpPredictor> {
         match self {
             Drafter::Mtp(m) => Some(m),
-            Drafter::DFlash2(_) => None,
+            _ => None,
         }
     }
     fn mtp_arc(&self) -> Option<Arc<owl_models::layers::mtp::MtpPredictor>> {
         match self {
             Drafter::Mtp(m) => Some(Arc::clone(m)),
-            Drafter::DFlash2(_) => None,
+            _ => None,
+        }
+    }
+    fn as_qwen4_mtp(&self) -> Option<&dyn owl_models::model::CausalModel> {
+        match self {
+            Drafter::Qwen4Mtp(m) => Some(m.as_ref()),
+            _ => None,
         }
     }
 }
@@ -174,6 +192,8 @@ pub(crate) struct SpecRuntime {
     pub lookup_nmax: usize,
     pub lookup_nstrong: usize,
     pub lookup_agree: usize,
+    /// **强后缀接管草稿头**（二选一档）：命中时跳过 DFlash2 收割面。
+    pub lookup_skip_propose: bool,
     /// DFlash2 选择器 walk 策略（AL 消融量具；缺省 conditional）
     pub dflash_walk: owl_shared::config::DflashWalk,
     /// **草稿 q 的 logit 缩放**（引擎常数 `DRAFT_Q_ALPHA`;1.0 = 原律）。
@@ -227,6 +247,8 @@ pub(crate) struct SpecRuntime {
     /// 引擎以为投机比实际便宜 ⇒ 该降级时迟迟不降（创作档 65% 的轮白亏）。
     /// 引擎级保鲜（跨 turn 不清零），轮尾写、下一轮决策点读（差一轮,无妨）。
     pub(crate) last_round_ms: f32,
+    /// **上一轮 propose 未被收割**（suffix 接管草稿时置位）。
+    pub propose_unharvested: bool,
     /// **走格消融臂自检失败的一次性告警位**（`dflash_walk != conditional`）：
     /// host 条件走格与设备 `sel` 对不上 ⇒ 该臂 AL 不可归因，只嚷一次。
     pub walk_warned: bool,
@@ -249,6 +271,17 @@ impl SpecRuntime {
         self.dflash_tap_count
     }
 
+    /// **上一轮 propose 图未被收割**（suffix 接管档）：下一轮
+    /// `stage_propose_taps` 覆写输入槽之前必须先等它跑完（跨 face 无隐式顺序）。
+    pub(crate) fn mark_propose_unharvested(&mut self) {
+        self.propose_unharvested = true;
+    }
+
+    /// 取走并清零「未收割」标记（一次性；stage 处消费）。
+    pub(crate) fn take_propose_unharvested(&mut self) -> bool {
+        std::mem::take(&mut self.propose_unharvested)
+    }
+
     pub(crate) fn mode(&self) -> SpecMode {
         self.mode
     }
@@ -259,6 +292,14 @@ impl SpecRuntime {
 
     pub(crate) fn draft_env(&self) -> owl_models::env::EnvProvider {
         self.draft_env
+    }
+
+    /// 本档是否 Qwen4 自带 MTP（权重在 target 模型里）。
+    pub(crate) fn is_qwen4_mtp(&self) -> bool {
+        self.drafter
+            .as_ref()
+            .map(|d| d.as_qwen4_mtp().is_some())
+            .unwrap_or(false)
     }
 
     pub(crate) fn mtp_window(&self) -> MtpWindowCfg {
@@ -465,6 +506,8 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) mtp_dir: Option<&'a std::path::Path>,
     /// 主模型 spec(GGUF MTP 与 target 同维;路径档不读它)
     pub(crate) spec: &'a owl_models::model::ModelSpec,
+    /// **主模型对象**（Qwen4 自带 MTP 的权重在它里面；其它族不用）。
+    pub(crate) model: Option<&'a Arc<dyn owl_models::model::CausalModel>>,
     /// 哑草稿诊断位(无真草稿器时的 Dumb 档)
     pub(crate) dumb: bool,
     /// 草稿池存储 dtype(`Bf16` 缺省 / `F8E4M3` = B6 偷显存;AL 有损需 A/B)。
@@ -496,6 +539,8 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) lookup_nmax: usize,
     pub(crate) lookup_nstrong: usize,
     pub(crate) lookup_agree: usize,
+    /// 强后缀命中时跳过 DFlash2 收割面（二选一档；需 lookup）
+    pub(crate) lookup_skip_propose: bool,
     /// **DFlash2 选择器 walk 策略**（`[probes] dflash_walk`;AL 消融量具）。
     /// `Conditional` = 设备核原律（零回归）；其余 = 收割面 host 走格
     /// （读 select 图的 `mcand` 槽）。只服务 DFlash2。
@@ -590,7 +635,16 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     } else {
         match inp.family {
             SpecDraft::Mtp => {
-                if inp.mtp_dir.is_none() {
+                // Qwen4 自带 MTP：权重在主模型里（`mtp.*` 已随主装载装好），
+                // 不需要外部草稿目录。
+                let q4 = inp
+                    .model
+                    .and_then(|m| {
+                        m.as_any()
+                            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                    })
+                    .is_some_and(|m| m.has_mtp());
+                if inp.mtp_dir.is_none() && !q4 {
                     return Err(ModelError::Msg(
                         "spec.draft = \"mtp\" 但当前检查点没有 mtp.* / blk.N.nextn.* 头(27B AWQ/带 MTP 的 GGUF 自带;0.8B/外部草稿档请用 dflash2)"
                             .into(),
@@ -690,10 +744,17 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             inp.adaptive_min_tpr
         );
     }
+    if inp.lookup_skip_propose && !inp.lookup {
+        return Err(ModelError::Msg(
+            "[spec] lookup_skip_propose = true 需要 lookup = true（后缀是草稿源）".into(),
+        ));
+    }
     if inp.lookup {
-        if mode != SpecMode::DFlash2 {
+        // 2026-12-13：**MTP 档也吃 lookup**（抄 Strata `suffix_draft`，见
+        // `exec/spec/verify.rs::acquire_drafts` 的 MTP 分支）；仍要求有投机深度。
+        if !matches!(mode, SpecMode::DFlash2 | SpecMode::Mtp) {
             return Err(ModelError::Msg(format!(
-                "[spec] lookup 只服务 DFlash2，但当前模式 = {:?}（depth={}, draft={:?}）",
+                "[spec] lookup 只服务 DFlash2/MTP，但当前模式 = {:?}（depth={}, draft={:?}）",
                 mode, depth, inp.family
             )));
         }
@@ -724,11 +785,16 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         }
         owl_shared::log_info!(
             "boot",
-            "DFlash2 lookup: nmin={} nmax={} nstrong={} agree={}（host 后缀查找 + 草稿头融合）",
+            "DFlash2 lookup: nmin={} nmax={} nstrong={} agree={}{}（host 后缀查找 + 草稿头融合）",
             inp.lookup_nmin,
             inp.lookup_nmax,
             inp.lookup_nstrong,
-            inp.lookup_agree
+            inp.lookup_agree,
+            if inp.lookup_skip_propose {
+                " +skip_propose（强匹配直接接管草稿头，不读 sel）"
+            } else {
+                ""
+            }
         );
     }
     // **q 校准旋钮只服务 DFlash2**（2026-11-03）：只影响接受率，不影响分布正确性。
@@ -842,87 +908,101 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     let mut draft_geom_raw: Option<(usize, usize, usize, usize, usize)> = None;
     let drafter = match mode {
         SpecMode::Mtp => {
-            let dir = inp.mtp_dir.ok_or_else(|| ModelError::EngineInvariant {
-                what: "Mtp 模式缺 mtp_dir(模式裁决与输入不一致)".into(),
-            })?;
-            // MTP 头 = 检查点内 BF16 权重 / GGUF Q6_K 块,经装载源归一到 F16;
-            // 草稿池也按目标模型 dtype(F16)分配。**不是** BF16 草稿池。
-            draft_dt = owl_models::contract::Dtype::F16;
-            let is_gguf = dir.extension().and_then(|s| s.to_str()) == Some("gguf");
-            // **几何单源 = target spec**(2026-10-28 propose 进图刀):
-            //
-            // MTP/NextN 头与目标模型**同维**(hidden / inter / heads / eps)是
-            // 它的定义性质(fc 吃 [embed; hidden]、共享词表)⇒ 不需要也不该
-            // 去重读草稿目录的 `config.json`。旧实现除了重读,还把
-            // **`qwen3_8_27b()` 预设硬编码**写在这里 —— 对 4B/0.8B 蒸馏档
-            // 而言,一旦 config 缺字段就会落到 27B 默认值上。
-            //
-            // ⚠️ **TP 暂拒**(2026-10-28 review):`inp.spec` 是 **已按本 rank
-            // 分片**的 target spec(装载器 `shard_spec` 先跑过),而
-            // `shard_draft_plan` 会**再切一次**(`ModelSpec::sharded` 不是幂等)
-            // ⇒ 双 rank 下草稿头会被切成两半。旧代码在 GGUF 分支也是同形,
-            // 只是从不报 —— 与其静默错值,不如拒后接线(草案:传入未分片事实
-            // 或让 `sharded` 带幂等标记)。
-            if inp.tp.is_some_and(|p| !p.is_single()) {
-                return Err(ModelError::Msg(
-                    "MTP 草稿 × TP 分片尚未接线:草稿几何必须来自**未分片**事实,\
+            // **Qwen4 自带 MTP**（2026-12-12）：权重挂在 target 模型里，不读外部
+            // 草稿目录；族仍是 Mtp（草稿池/链/表复用同一套账）。
+            let qwen4 = inp
+                .model
+                .and_then(|m| {
+                    m.as_any()
+                        .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                })
+                .filter(|m| m.has_mtp());
+            if let (Some(_), Some(m)) = (qwen4, inp.model) {
+                draft_dt = owl_models::contract::Dtype::F16;
+                Some(Drafter::Qwen4Mtp(Arc::clone(m)))
+            } else {
+                let dir = inp.mtp_dir.ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Mtp 模式缺 mtp_dir(模式裁决与输入不一致)".into(),
+                })?;
+                // MTP 头 = 检查点内 BF16 权重 / GGUF Q6_K 块,经装载源归一到 F16;
+                // 草稿池也按目标模型 dtype(F16)分配。**不是** BF16 草稿池。
+                draft_dt = owl_models::contract::Dtype::F16;
+                let is_gguf = dir.extension().and_then(|s| s.to_str()) == Some("gguf");
+                // **几何单源 = target spec**(2026-10-28 propose 进图刀):
+                //
+                // MTP/NextN 头与目标模型**同维**(hidden / inter / heads / eps)是
+                // 它的定义性质(fc 吃 [embed; hidden]、共享词表)⇒ 不需要也不该
+                // 去重读草稿目录的 `config.json`。旧实现除了重读,还把
+                // **`qwen3_8_27b()` 预设硬编码**写在这里 —— 对 4B/0.8B 蒸馏档
+                // 而言,一旦 config 缺字段就会落到 27B 默认值上。
+                //
+                // ⚠️ **TP 暂拒**(2026-10-28 review):`inp.spec` 是 **已按本 rank
+                // 分片**的 target spec(装载器 `shard_spec` 先跑过),而
+                // `shard_draft_plan` 会**再切一次**(`ModelSpec::sharded` 不是幂等)
+                // ⇒ 双 rank 下草稿头会被切成两半。旧代码在 GGUF 分支也是同形,
+                // 只是从不报 —— 与其静默错值,不如拒后接线(草案:传入未分片事实
+                // 或让 `sharded` 带幂等标记)。
+                if inp.tp.is_some_and(|p| !p.is_single()) {
+                    return Err(ModelError::Msg(
+                        "MTP 草稿 × TP 分片尚未接线:草稿几何必须来自**未分片**事实,\
                      而此处只有本 rank 的分片 spec(再切一次 = 静默错值;\
                      见 spec_runtime::SpecMode::Mtp 注释)"
-                        .into(),
-                ));
-            }
-            let spec = shard_draft_plan(inp.spec.clone(), inp.tp)?;
-            // GGUF 档:MTP 头走**原生块**(逐键计划表)而不是 host 解到 F16 —
-            // 27B 头 = Q6_K 12 张 + Q8_0 3 张 ⇒ 0.35 GB(对 0.86 GB),
-            // 省下的 0.5 GB 直接还给 KV 池(fp8 池下 ≈ +16k 上下文),
-            // 且草稿 GEMM 不再付解量化。
-            // ⚠️ TP 档暂走 F16 头:原生块的 `eh_proj` 半拆只实现了**单卡全量**
-            // (分片下的行/列窗口是另一套块算术);TP 需要的形状由 `shard_draft_plan` 给。
-            let tp1 = inp.tp.as_ref().is_none_or(|p| p.world() == 1);
-            let (mtp, native_blocks) = if is_gguf && tp1 {
-                let g = owl_models::formats::gguf::Gguf::open(dir)?;
-                let table = owl_models::formats::gguf::DraftGgufPlan::new(&g);
-                let conv = owl_models::formats::gguf::GgufConvention::new();
-                let plan = owl_models::module::PlanSource::keyed(
-                    &table,
-                    &conv,
-                    owl_models::module::SourceFacts::GGUF,
-                );
-                let mtp = owl_models::layers::mtp::MtpPredictor::from_spec_gguf(
-                    &spec,
-                    spec.layer_types.len(),
-                    plan,
-                );
-                // 表里没解析到的键(型未移植/形状不符)会静默回落 F16 —— 必须上屏
-                use owl_models::module::PlanTable as _;
-                let un = table.take_unresolved();
-                if !un.is_empty() {
-                    owl_shared::log_warn!(
-                        "boot",
-                        "MTP 头有 {} 个键回落 F16(原生块表未解析):{:?}",
-                        un.len(),
-                        un
-                    );
+                            .into(),
+                    ));
                 }
-                (mtp, true)
-            } else {
-                (
-                    owl_models::layers::mtp::MtpPredictor::from_spec(&spec),
-                    false,
-                )
-            };
-            let mut opts =
-                draft_load_opts(face, owl_models::contract::Dtype::F16, inp.tp, &inp.load)?;
-            // 原生块路径:源直接给压缩块字节(槽 U8),不再走 host 解量化
-            opts.gguf_dequant = is_gguf && !native_blocks;
-            owl_models::formats::load::load_from_dir(dir, face, &mtp, opts).await?;
-            owl_shared::log_info!(
-                "boot",
-                "MTP 草稿头装载(spec depth={depth};{};权重={})",
-                if is_gguf { "GGUF" } else { "HF/AWQ" },
-                if native_blocks { "原生块" } else { "F16" }
-            );
-            Some(Drafter::Mtp(Arc::new(mtp)))
+                let spec = shard_draft_plan(inp.spec.clone(), inp.tp)?;
+                // GGUF 档:MTP 头走**原生块**(逐键计划表)而不是 host 解到 F16 —
+                // 27B 头 = Q6_K 12 张 + Q8_0 3 张 ⇒ 0.35 GB(对 0.86 GB),
+                // 省下的 0.5 GB 直接还给 KV 池(fp8 池下 ≈ +16k 上下文),
+                // 且草稿 GEMM 不再付解量化。
+                // ⚠️ TP 档暂走 F16 头:原生块的 `eh_proj` 半拆只实现了**单卡全量**
+                // (分片下的行/列窗口是另一套块算术);TP 需要的形状由 `shard_draft_plan` 给。
+                let tp1 = inp.tp.as_ref().is_none_or(|p| p.world() == 1);
+                let (mtp, native_blocks) = if is_gguf && tp1 {
+                    let g = owl_models::formats::gguf::Gguf::open(dir)?;
+                    let table = owl_models::formats::gguf::DraftGgufPlan::new(&g);
+                    let conv = owl_models::formats::gguf::GgufConvention::new();
+                    let plan = owl_models::module::PlanSource::keyed(
+                        &table,
+                        &conv,
+                        owl_models::module::SourceFacts::GGUF,
+                    );
+                    let mtp = owl_models::layers::mtp::MtpPredictor::from_spec_gguf(
+                        &spec,
+                        spec.layer_types.len(),
+                        plan,
+                    );
+                    // 表里没解析到的键(型未移植/形状不符)会静默回落 F16 —— 必须上屏
+                    use owl_models::module::PlanTable as _;
+                    let un = table.take_unresolved();
+                    if !un.is_empty() {
+                        owl_shared::log_warn!(
+                            "boot",
+                            "MTP 头有 {} 个键回落 F16(原生块表未解析):{:?}",
+                            un.len(),
+                            un
+                        );
+                    }
+                    (mtp, true)
+                } else {
+                    (
+                        owl_models::layers::mtp::MtpPredictor::from_spec(&spec),
+                        false,
+                    )
+                };
+                let mut opts =
+                    draft_load_opts(face, owl_models::contract::Dtype::F16, inp.tp, &inp.load)?;
+                // 原生块路径:源直接给压缩块字节(槽 U8),不再走 host 解量化
+                opts.gguf_dequant = is_gguf && !native_blocks;
+                owl_models::formats::load::load_from_dir(dir, face, &mtp, opts).await?;
+                owl_shared::log_info!(
+                    "boot",
+                    "MTP 草稿头装载(spec depth={depth};{};权重={})",
+                    if is_gguf { "GGUF" } else { "HF/AWQ" },
+                    if native_blocks { "原生块" } else { "F16" }
+                );
+                Some(Drafter::Mtp(Arc::new(mtp)))
+            }
         }
         SpecMode::DFlash2 => {
             // (draft_dt 在外层声明:下面按检查点事实改写)
@@ -1017,11 +1097,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                         path.display()
                     )));
                 }
-                if facts
-                    .target_layer_ids
-                    .windows(2)
-                    .any(|w| w[0] >= w[1])
-                {
+                if facts.target_layer_ids.windows(2).any(|w| w[0] >= w[1]) {
                     return Err(ModelError::Msg(format!(
                         "DFlash2 草稿 target_layer_ids {:?} 必须严格升序",
                         facts.target_layer_ids
@@ -1067,6 +1143,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 debug_tap: false,
                 staging_mb: inp.load.staging_mb,
                 dump: false,
+                mtp: false,
             };
             owl_models::interpreters::eval_load(&dr, face, &dr.tables(), &ctx).await?;
             Some(Arc::new(dr))
@@ -1205,12 +1282,14 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         lookup_nmax: inp.lookup_nmax,
         lookup_nstrong: inp.lookup_nstrong,
         lookup_agree: inp.lookup_agree,
+        lookup_skip_propose: inp.lookup_skip_propose,
         dflash_walk: inp.dflash_walk,
         q_alpha: inp.q_alpha,
         q_floor: inp.q_floor,
         q_host: inp.q_host,
         q_dump: inp.q_dump,
         stats: SpecStats::default(),
+        propose_unharvested: false,
         batch_verify_disabled: false,
         batch_gate_tick: 0,
         force_eager_fold: false,
