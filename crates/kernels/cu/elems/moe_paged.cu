@@ -134,7 +134,8 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
     }
     if (bad) atomicExch(&s_all_hit, 0);
     __syncthreads();
-    if (s_all_hit && policy == 0) {
+    const bool lfu_decode = (policy == 1 && n <= 8);
+    if (s_all_hit && (policy == 0 || policy == 2 || policy == 3 || lfu_decode)) {
         if (tid == 0) {
             const unsigned ns = step[0] + 1u;
             step[0] = ns;
@@ -148,6 +149,20 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             }
         }
         __syncthreads();
+        // LFU 的全命中层也走这里：频率账按 x 并行更新（老化+本步计数同线程，
+        // 不需要中间屏障）。否则全命中层仍由 thread 0 串行扫 E，plan 会从
+        // 4µs 抬到 ~39µs —— 这正是 LFU 之前“命中率变好、总时间反而慢”的主因。
+        if (lfu_decode) {
+            for (int x = tid; x < e; x += (int)blockDim.x) {
+                unsigned h = hits[x];
+                if ((s_ns & 1023u) == 0u) h >>= 1;
+                if (cnt[x] != 0u) {
+                    h += cnt[x];
+                    if (h > 0xFFFFu) h = 0xFFFFu;
+                }
+                hits[x] = h;
+            }
+        }
         for (int i = tid; i < n; i += (int)blockDim.x) {
             const int x = (int)ids[i];
             const int s = (int)res_slot[x];
@@ -173,7 +188,10 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
     step[0] = ns;
 
     // ── 命中计数（LFU）：每 1024 步整体减半（老化），再加本步命中 ──
-    if (policy != 0) {
+    // **LFU 只记 decode**（n<=8）：prefill 会把 256 个 expert 全部路由一遍，
+    // 旧的 hits 被抬平，LFU 到 decode 时保留的是 prefill 的“热”，实测 miss
+    // 翻倍。decode 步才累计频率，LFU 才有意义。
+    if (policy == 1 && n <= 8) {
         if ((ns & 1023u) == 0u) {
             for (int x = 0; x < e; ++x) hits[x] >>= 1;
         }
@@ -191,6 +209,30 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
     for (int x = 0; x < e; ++x) {
         step_slot[x] = 0xFFFFFFFFu;
         page[x] = 0u;
+    }
+
+    // **静态 decode 热集**（policy=2，n<=8）：命中保槽；miss 只写 page=1，
+    // 不选 victim、不落 plan。热集 = prefill 结束时的 resident 集。
+    if ((policy == 2 || policy == 3) && n <= 8) {
+        int nmiss = 0;
+        for (int i = 0; i < need_n; ++i) {
+            const int x = order[i];
+            const int s = (int)res_slot[x];
+            if (s >= 0 && s < k && ((int)res_expert[s] == x)) {
+                waves[x] = 0u;
+                step_slot[x] = (unsigned)s;
+                lastuse[s] = ns;
+            } else {
+                res_slot[x] = 0xFFFFFFFFu;
+                waves[x] = 0xFFFFFFFFu;
+                step_slot[x] = 0xFFFFFFFFu;
+                page[x] = 1u;
+                ++nmiss;
+            }
+        }
+        plan_count[0] = 0u;
+        owl_paged_stat_write(cnt, page, stat, e);
+        return;
     }
 
     if (need_n <= k) {
@@ -1054,6 +1096,11 @@ extern "C" __global__ void owl_moe_wait_flag_u32(
 extern "C" __global__ void owl_moe_cpu_publish_f32(
     const float* __restrict__ ids,
     const float* __restrict__ weights,
+    const unsigned* __restrict__ page,
+    const unsigned* __restrict__ res_slot,
+    const unsigned* __restrict__ res_expert,
+    const int slots,
+    const unsigned* __restrict__ dep,
     const __half* __restrict__ x,
     float* __restrict__ masked,
     unsigned* __restrict__ h_expert,
@@ -1067,21 +1114,39 @@ extern "C" __global__ void owl_moe_cpu_publish_f32(
     const int t,
     const int h,
     const int gpu_experts,
-    const int experts) {
+    const int experts,
+    const int max_cpu,
+    const int static_mask) {
+    (void)dep;
+    (void)page;
     const int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
-    for (int i = tid; i < n; i += (int)blockDim.x * (int)gridDim.x) {
-        const int ex = (int)ids[i];
-        const bool valid = ex >= 0 && ex < experts;
-        const bool cpu = valid && ex >= gpu_experts;
-        const int row = (k > 0) ? (i / k) : 0;
-        h_expert[i] = (unsigned)(valid ? ex : 0);
-        h_row[i] = (unsigned)row;
-        h_weight[i] = cpu ? weights[i] : 0.0f;
-        masked[i] = cpu ? 0.0f : weights[i];
-        // -1 = CPU entry：plan 忽略、slot_ids 映到 K、dispatch 不铺平。
-        // 单波 combine 走 `owl_moe_combine_masked_f16`（先看 route_w==0
-        // 跳过，不读未初始化 pos），所以这里可以安全用 -1。
-        masked[n + i] = cpu ? -1.0f : ids[i];
+    // 单 CTA：entry 顺序写 + cpu budget 选择只由 thread 0 做，n <= 16*32，
+    // 串行 128 项远小于 CPU 腿本身；GPU 侧并行只留 x 拷贝。
+    if (tid == 0) {
+        int used = 0;
+        for (int i = 0; i < n; ++i) {
+            const int ex = (int)ids[i];
+            const bool valid = ex >= 0 && ex < experts;
+            // static 直接按 resident 表判：publish 不再依赖 plan 写 page 的时序。
+            const int rs = valid ? (int)res_slot[ex] : -1;
+            const bool resident =
+                rs >= 0 && rs < slots && ((int)res_expert[rs] == ex);
+            const bool cpu = valid && (static_mask ? !resident : (ex >= gpu_experts));
+            const bool take = cpu && (static_mask || max_cpu <= 0 || used < max_cpu);
+            if (take) ++used;
+            const int row = (k > 0) ? (i / k) : 0;
+            // 未选中的 CPU entry 把 expert 写 0：CPU 侧按 >= gpu_experts
+            // 过滤，天然跳过；GPU 看到原 id，仍会 copy/GEMM。
+            h_expert[i] = (unsigned)(take ? ex : (valid && !cpu ? ex : 0));
+            h_row[i] = (unsigned)row;
+            h_weight[i] = take ? weights[i] : 0.0f;
+            masked[i] = take ? 0.0f : weights[i];
+            // -1 = CPU entry：plan 忽略、slot_ids 映到 K、dispatch 不铺平。
+            // 单波 combine 走 `owl_moe_combine_masked_f16`（先看 route_w==0
+            // 跳过，不读未初始化 pos），所以这里可以安全用 -1。
+            masked[n + i] = take ? -1.0f : ids[i];
+        }
+        h_n[0] = (unsigned)n;
     }
     for (int i = tid; i < t * h; i += (int)blockDim.x * (int)gridDim.x) {
         h_x[i] = __half2float(x[i]);
@@ -1120,4 +1185,26 @@ extern "C" __global__ void owl_moe_cpu_wait_u32(
     }
     __threadfence_system();
     ok[0] = (*d >= target) ? 1u : 0u;
+}
+
+
+
+// ── ⑬ decode hit/miss 分流（T=1 两波；2026-12-13）─────────────────────
+// page[expert] = 0 命中 / 1 miss。输出 packed [4n]：
+// hit_ids ‖ hit_w ‖ miss_ids ‖ miss_w；另一波置 -1 / 0。
+extern "C" __global__ void owl_moe_paged_split_page_f32(
+    const float* __restrict__ ids,
+    const float* __restrict__ weights,
+    const unsigned* __restrict__ page,
+    float* __restrict__ out,
+    const int n, const int e) {
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    const int ex = (int)ids[i];
+    const bool valid = ex >= 0 && ex < e;
+    const bool miss = valid && page[ex] != 0u;
+    out[i] = (valid && !miss) ? ids[i] : -1.0f;
+    out[n + i] = (valid && !miss) ? weights[i] : 0.0f;
+    out[2 * n + i] = miss ? ids[i] : -1.0f;
+    out[3 * n + i] = miss ? weights[i] : 0.0f;
 }

@@ -24,11 +24,10 @@
 //! - 一个 pool 只有一个 dispatcher，按层顺序消费；同一层同时只有一批在飞。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
-
+use std::time::{Duration, Instant};
 
 use super::cpu_pool::{CpuJob, CpuPool};
 use super::cpu_row_pool::{CpuRowPool, ExpertDesc, RowBatch, RowTask};
@@ -46,6 +45,8 @@ pub struct CpuBridgeLayer {
     pub top_k: usize,
     pub max_entries: usize,
     pub max_t: usize,
+    /// 每层最多交给 CPU 的 entry 数；0 = 全部 miss。
+    pub max_cpu: usize,
     pub ptrs: AwqHostPtrs,
 
     /// U32[1]：GPU 每 publish 一次 +1（本轮序号 = wait 的 target）。
@@ -66,7 +67,7 @@ pub struct CpuBridgeLayer {
     pub weight: TensorOps,
     /// F32[max_t, hidden]：publish 写的 x（与 GPU 同时算的同一行）。
     pub x: TensorOps,
-    /// F16[max_entries, hidden]：CPU 专家未加权输出。
+    /// F32[max_entries, hidden]：CPU 专家未加权输出（combine 直接读 f32）。
     pub parts: TensorOps,
 
     pub host_req: usize,
@@ -78,6 +79,11 @@ pub struct CpuBridgeLayer {
     pub host_weight: usize,
     pub host_x: usize,
     pub host_parts: usize,
+
+    /// 诊断账：CPU consume 的 wall 时间（只在本桥开启时使用）。
+    pub stat_n: AtomicU64,
+    pub stat_ns: AtomicU64,
+    pub stat_max_ns: AtomicU64,
 }
 
 impl CpuBridgeLayer {
@@ -115,6 +121,8 @@ impl CpuBridgeLayer {
         // host 数组是 owner 的 `host_alloc` 段；长度已按 max_entries/max_t 校验。
         let experts = unsafe { std::slice::from_raw_parts(self.host_expert as *const u32, n) };
         let rows = unsafe { std::slice::from_raw_parts(self.host_row as *const u32, n) };
+        let cpu_w = unsafe { std::slice::from_raw_parts(self.host_weight as *const f32, n) };
+
         let x = unsafe {
             std::slice::from_raw_parts(self.host_x as *const f32, self.max_t * self.hidden)
         }
@@ -136,7 +144,7 @@ impl CpuBridgeLayer {
                     self.layer
                 ));
             }
-            if e >= self.gpu_experts {
+            if cpu_w[i] != 0.0 {
                 by_expert.entry(e).or_default().push((i, row));
             }
         }
@@ -185,9 +193,8 @@ impl CpuBridgeLayer {
         }
 
         // parts 是 CPU 未加权输出；combine 核再乘 host_weight。
-        let parts = unsafe {
-            std::slice::from_raw_parts_mut(self.host_parts as *mut u16, n * self.hidden)
-        };
+        let parts =
+            unsafe { std::slice::from_raw_parts_mut(self.host_parts as *mut f32, n * self.hidden) };
         for (done_job, entries) in out.iter().zip(slots.iter()) {
             if done_job.layer != self.layer || done_job.token_rows.len() != entries.len() {
                 return Err(format!(
@@ -220,9 +227,7 @@ impl CpuBridgeLayer {
                     ));
                 }
                 let base = *slot * self.hidden;
-                for (c, &v) in chunk.iter().enumerate() {
-                    parts[base + c] = half::f16::from_f32(v).to_bits();
-                }
+                parts[base..base + self.hidden].copy_from_slice(chunk);
             }
         }
 
@@ -292,8 +297,8 @@ impl CpuBridgeLayer {
             });
         }
 
-        const CHUNK_GU: usize = 128;
-        const CHUNK_D: usize = 256;
+        const CHUNK_GU: usize = 32;
+        const CHUNK_D: usize = 128;
 
         // phase 0: gate/up 行段，全部 worker 直接吃 C AVX2 核。
         let mut tasks = Vec::new();
@@ -357,14 +362,11 @@ impl CpuBridgeLayer {
         b1.qa = qa;
         row_pool.run(Arc::new(b1))?;
 
-        let parts = unsafe {
-            std::slice::from_raw_parts_mut(self.host_parts as *mut u16, n * self.hidden)
-        };
+        let parts =
+            unsafe { std::slice::from_raw_parts_mut(self.host_parts as *mut f32, n * self.hidden) };
         for w in works {
             let base = w.entry * h;
-            for (c, &v) in w.y.iter().enumerate() {
-                parts[base + c] = half::f16::from_f32(v).to_bits();
-            }
+            parts[base..base + h].copy_from_slice(&w.y);
         }
         fence(Ordering::Release);
         Ok(target)
@@ -458,8 +460,26 @@ fn dispatch(shared: Weak<CpuBridgeRuntime>) {
                 continue;
             }
             worked = true;
+            let t0 = Instant::now();
             match layer.consume(&shared.pool, &shared.row_pool) {
-                Ok(seq) => write_u32(layer.host_done, seq),
+                Ok(seq) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    let n = layer.stat_n.fetch_add(1, Ordering::Relaxed) + 1;
+                    layer.stat_ns.fetch_add(ns, Ordering::Relaxed);
+                    layer.stat_max_ns.fetch_max(ns, Ordering::Relaxed);
+                    if n % 32 == 0 {
+                        let total = layer.stat_ns.load(Ordering::Relaxed);
+                        owl_shared::log_info!(
+                            "cpu-bridge",
+                            "layer {} consume n={} avg={:.3}ms max={:.3}ms",
+                            layer.layer,
+                            n,
+                            total as f64 / n as f64 / 1e6,
+                            layer.stat_max_ns.load(Ordering::Relaxed) as f64 / 1e6
+                        );
+                    }
+                    write_u32(layer.host_done, seq)
+                }
                 Err(e) => {
                     owl_shared::log_error!("cpu-bridge", "{e}");
                     write_u32(layer.host_err, 1);

@@ -569,6 +569,7 @@ impl ServerConfig {
                     threads: cfg.store.moe.cpu_threads,
                     math: cfg.store.moe.cpu_math,
                     bridge: cfg.store.moe.cpu_bridge,
+                    bridge_max: cfg.store.moe.cpu_bridge_max,
                 },
             ),
             model_name: cfg.model.name.clone().unwrap_or_else(|| {

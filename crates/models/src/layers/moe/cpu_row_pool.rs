@@ -17,9 +17,10 @@
 //!   整个 `run()`。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::paged_cpu::{AwqExpert, QuantAct};
 
@@ -50,10 +51,7 @@ impl ExpertDesc {
         AwqExpert {
             w: std::slice::from_raw_parts(self.w as *const u8, self.rows * (self.cols / 2)),
             scale: std::slice::from_raw_parts(self.scale as *const u16, self.rows * groups),
-            zp: std::slice::from_raw_parts(
-                self.zp as *const u32,
-                (self.rows / 8) * groups,
-            ),
+            zp: std::slice::from_raw_parts(self.zp as *const u32, (self.rows / 8) * groups),
             rows: self.rows,
             cols: self.cols,
         }
@@ -99,18 +97,25 @@ const SPIN_LIMIT: u32 = 400_000;
 
 struct State {
     batch: Option<Arc<RowBatch>>,
-    next: usize,
-    done: usize,
-    /// 已进入当前 batch 的 worker 数；host 必须等它归零才能清 batch
-    /// （否则旧 worker 可能在下一相 reset 后仍从旧 batch 领任务）。
-    active: usize,
     error: Option<String>,
 }
 
+#[repr(C, align(64))]
 struct Shared {
+    /// 只保护 `batch` / `active` / `error` 这些生命周期状态。
+    /// **热路径的 claim/done 不走 mutex**：23 个 worker 每 task 抢锁会把
+    /// 0.2ms 的 CPU 腿拖成调度开销（2026-12-13 实测）。
     state: Mutex<State>,
     cv: Condvar,
     epoch: AtomicU64,
+    _pad0: [u8; 56],
+    next: AtomicUsize,
+    _pad1: [u8; 56],
+    done: AtomicUsize,
+    /// 已进入当前 batch 的 worker 数；host 必须等它归零才能清 batch
+    /// （否则旧 worker 可能在下一相 reset 后仍从旧 batch 领任务）。
+    _pad2: [u8; 56],
+    active: AtomicUsize,
     closed: AtomicBool,
 }
 
@@ -119,13 +124,16 @@ impl Shared {
         Self {
             state: Mutex::new(State {
                 batch: None,
-                next: 0,
-                done: 0,
-                active: 0,
                 error: None,
             }),
             cv: Condvar::new(),
             epoch: AtomicU64::new(0),
+            _pad0: [0; 56],
+            next: AtomicUsize::new(0),
+            _pad1: [0; 56],
+            done: AtomicUsize::new(0),
+            _pad2: [0; 56],
+            active: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -149,7 +157,26 @@ impl CpuRowPool {
             let sh = Arc::clone(&shared);
             let h = std::thread::Builder::new()
                 .name(format!("owl-cpu-row-{i}"))
-                .spawn(move || worker(sh))
+                .spawn(move || {
+                    // Strata 的池把 worker 钉在物理核上：不钉时 host/迁移会抢核，
+                    // 实测同一核数下带宽掉 ~1.35×。这里留 core 0 给 host/dispatcher，
+                    // worker i 钉到 i+1；失败只告警，不改变计算语义。
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        let mut set: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_SET(i + 1, &mut set);
+                        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set)
+                            != 0
+                        {
+                            owl_shared::log_warn!(
+                                "cpu-row",
+                                "worker {i} pin 到 core {} 失败（继续跑，未钉核）",
+                                i + 1
+                            );
+                        }
+                    }
+                    worker(sh)
+                })
                 .map_err(|e| format!("CpuRowPool: 启动 worker {i} 失败: {e}"))?;
             handles.push(h);
         }
@@ -170,6 +197,7 @@ impl CpuRowPool {
             return Ok(());
         }
         let n = batch.tasks.len();
+        let host_batch = Arc::clone(&batch);
         {
             let mut st = self
                 .shared
@@ -177,44 +205,58 @@ impl CpuRowPool {
                 .lock()
                 .map_err(|_| "CpuRowPool: state mutex poisoned".to_string())?;
             st.batch = Some(batch);
-            st.next = 0;
-            st.done = 0;
-            st.active = 0;
             st.error = None;
+            self.shared.done.store(0, Ordering::Relaxed);
+            self.shared.next.store(0, Ordering::Relaxed);
             self.shared.epoch.fetch_add(1, Ordering::Release);
             self.shared.cv.notify_all();
         }
 
+        // **host 也 drain**（Strata/Basalt 同律）：dispatcher 不再空转一个核，
+        // 而是和 worker 一起 claim；23 workers + host = 24 核全用上。
+        loop {
+            let idx = self.shared.next.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+                break;
+            }
+            let task = host_batch.tasks[idx];
+            let res = catch_unwind(AssertUnwindSafe(|| run_task(&host_batch, &task)))
+                .unwrap_or_else(|_| Err("CpuRowPool: host panic（已捕获）".to_string()));
+            if let Err(e) = res {
+                if let Ok(mut st) = self.shared.state.lock() {
+                    if st.error.is_none() {
+                        st.error = Some(e);
+                    }
+                }
+            }
+            self.shared.done.fetch_add(1, Ordering::AcqRel);
+        }
+
+        // host 领完后只读两个 atomic；超过 ~0.2ms 仍未完成才让出/睡眠。
         let mut spins = 0u32;
+        while self.shared.done.load(Ordering::Acquire) < n
+            || self.shared.active.load(Ordering::Acquire) != 0
+        {
+            if spins < 200_000 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else if spins < 210_000 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                std::thread::sleep(Duration::from_micros(20));
+            }
+        }
         let mut st = self
             .shared
             .state
             .lock()
             .map_err(|_| "CpuRowPool: state mutex poisoned".to_string())?;
-        while st.done < n || st.active != 0 {
-            if spins < 10_000 {
-                drop(st);
-                std::hint::spin_loop();
-                spins += 1;
-                st = self
-                    .shared
-                    .state
-                    .lock()
-                    .map_err(|_| "CpuRowPool: state mutex poisoned".to_string())?;
-            } else {
-                st = self
-                    .shared
-                    .cv
-                    .wait(st)
-                    .map_err(|_| "CpuRowPool: state mutex poisoned".to_string())?;
-            }
-        }
         let err = st.error.take();
         st.batch = None;
         drop(st);
         match err {
             Some(e) => Err(e),
-            None if n > 0 => Ok(()),
             None => Ok(()),
         }
     }
@@ -271,50 +313,31 @@ fn worker(shared: Arc<Shared>) {
                 Some(b) => Arc::clone(b),
                 None => continue,
             };
-            st.active += 1;
+            shared.active.fetch_add(1, Ordering::AcqRel);
             b
         };
         loop {
-            let idx = {
-                let mut st = match shared.state.lock() {
-                    Ok(st) => st,
-                    Err(_) => return,
-                };
-                if st.next >= batch.tasks.len() {
-                    break;
-                }
-                let i = st.next;
-                st.next += 1;
-                i
-            };
+            let idx = shared.next.fetch_add(1, Ordering::Relaxed);
+            if idx >= batch.tasks.len() {
+                break;
+            }
             let task = batch.tasks[idx];
             let res = catch_unwind(AssertUnwindSafe(|| run_task(&batch, &task)))
                 .unwrap_or_else(|_| Err("CpuRowPool: worker panic（已捕获）".to_string()));
-            let mut st = match shared.state.lock() {
-                Ok(st) => st,
-                Err(_) => return,
-            };
             if let Err(e) = res {
-                if st.error.is_none() {
-                    st.error = Some(e);
+                if let Ok(mut st) = shared.state.lock() {
+                    if st.error.is_none() {
+                        st.error = Some(e);
+                    }
                 }
             }
-            st.done += 1;
-            let finished = st.done >= batch.tasks.len();
-            drop(st);
-            if finished {
+            let done = shared.done.fetch_add(1, Ordering::AcqRel) + 1;
+            if done >= batch.tasks.len() {
                 shared.cv.notify_all();
             }
         }
         // claim loop 退出（没有任务可领）=> 本 worker 不再触碰本 batch。
-        let mut st = match shared.state.lock() {
-            Ok(st) => st,
-            Err(_) => return,
-        };
-        st.active = st.active.saturating_sub(1);
-        if st.active == 0 {
-            shared.cv.notify_all();
-        }
+        shared.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

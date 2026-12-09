@@ -137,6 +137,8 @@ pub struct PagedCpuCfg {
     pub math: owl_shared::config::MoeCpuMath,
     /// `true` = graph 内 CpuBridge（host-mapped req/done）；`false` = P2 host-op share。
     pub bridge: bool,
+    /// bridge 每层 CPU entry 预算；0 = 全部 miss。
+    pub bridge_max: usize,
 }
 
 /// 默认 CPU worker 数：逻辑核/2（物理核）留 1 个给 host/GPU 发射。
@@ -244,9 +246,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
     tp_rank: usize,
 ) -> Result<()> {
     use owl_iface::contract::Dtype;
-    use owl_models::layers::moe::cpu_bridge::{
-        CpuBridgeLayer, CpuBridgeRuntime, CPU_BRIDGE_MAX_T,
-    };
+    use owl_models::layers::moe::cpu_bridge::{CpuBridgeLayer, CpuBridgeRuntime, CPU_BRIDGE_MAX_T};
     use owl_models::layers::moe::cpu_pool::{CpuExpertMath, CpuPool};
     use owl_models::layers::moe::paged::PagedHost;
     use owl_models::TensorOps;
@@ -273,9 +273,11 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             cpu.gpu_experts, runtime.spec.experts
         )));
     }
-    if runtime.spec.rank.is_some() {
+    if runtime.spec.rank.is_some()
+        && runtime.spec.evict != owl_models::layers::moe::paged::EvictPolicy::Static
+    {
         return Err(ModelError::Msg(
-            "[store.moe] cpu_bridge 第一版不支持 profile（GPU 子 bank 必须按 id 前 N 放置）".into(),
+            "[store.moe] cpu_bridge 阈值 mask 只支持 id 前缀；配 profile 请用 evict=static".into(),
         ));
     }
     let threads = if cpu.threads == 0 {
@@ -289,6 +291,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
     };
     let pool = Arc::new(CpuPool::new_with_math(threads, math).map_err(ModelError::Msg)?);
     let max_entries = CPU_BRIDGE_MAX_T * top_k;
+    let bridge_max = cpu.bridge_max;
     let mut bridges = Vec::with_capacity(runtime.layers.len());
 
     for (i, layer) in runtime.layers.iter_mut().enumerate() {
@@ -298,9 +301,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             ));
         };
         let ptrs = bank.cpu.ok_or_else(|| {
-            ModelError::Msg(format!(
-                "[store.moe] cpu_bridge: 层 {i} 没有 CPU host bank"
-            ))
+            ModelError::Msg(format!("[store.moe] cpu_bridge: 层 {i} 没有 CPU host bank"))
         })?;
         let (req_b, req_h) = bridge_host_alloc(face, i, "req", 4).await?;
         let (done_b, done_h) = bridge_host_alloc(face, i, "done", 4).await?;
@@ -310,10 +311,9 @@ async fn attach_cpu_bridge<D: DeviceClient>(
         let (ex_b, ex_h) = bridge_host_alloc(face, i, "expert", max_entries * 4).await?;
         let (row_b, row_h) = bridge_host_alloc(face, i, "row", max_entries * 4).await?;
         let (w_b, w_h) = bridge_host_alloc(face, i, "weight", max_entries * 4).await?;
-        let (x_b, x_h) =
-            bridge_host_alloc(face, i, "x", CPU_BRIDGE_MAX_T * hidden * 4).await?;
+        let (x_b, x_h) = bridge_host_alloc(face, i, "x", CPU_BRIDGE_MAX_T * hidden * 4).await?;
         let (parts_b, parts_h) =
-            bridge_host_alloc(face, i, "parts", max_entries * hidden * 2).await?;
+            bridge_host_alloc(face, i, "parts", max_entries * hidden * 4).await?;
         for (addr, bytes) in [
             (req_h, 4),
             (done_h, 4),
@@ -324,7 +324,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             (row_h, max_entries * 4),
             (w_h, max_entries * 4),
             (x_h, CPU_BRIDGE_MAX_T * hidden * 4),
-            (parts_h, max_entries * hidden * 2),
+            (parts_h, max_entries * hidden * 4),
         ] {
             // SAFETY: 每段都是本函数刚 `host_alloc` 的 owner 段，长度按分配参数。
             unsafe { std::ptr::write_bytes(addr as *mut u8, 0, bytes) };
@@ -337,6 +337,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             max_entries,
             max_t: CPU_BRIDGE_MAX_T,
             ptrs,
+            max_cpu: bridge_max,
             req: TensorOps::of_block(req_b.id, Dtype::U32, vec![1]),
             done: TensorOps::of_block(done_b.id, Dtype::U32, vec![1]),
             n: TensorOps::of_block(n_b.id, Dtype::U32, vec![1]),
@@ -346,7 +347,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             row: TensorOps::of_block(row_b.id, Dtype::U32, vec![max_entries]),
             weight: TensorOps::of_block(w_b.id, Dtype::F32, vec![max_entries]),
             x: TensorOps::of_block(x_b.id, Dtype::F32, vec![CPU_BRIDGE_MAX_T, hidden]),
-            parts: TensorOps::of_block(parts_b.id, Dtype::F16, vec![max_entries, hidden]),
+            parts: TensorOps::of_block(parts_b.id, Dtype::F32, vec![max_entries, hidden]),
             host_req: req_h as usize,
             host_done: done_h as usize,
             host_n: n_h as usize,
@@ -356,6 +357,9 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             host_weight: w_h as usize,
             host_x: x_h as usize,
             host_parts: parts_h as usize,
+            stat_n: std::sync::atomic::AtomicU64::new(0),
+            stat_ns: std::sync::atomic::AtomicU64::new(0),
+            stat_max_ns: std::sync::atomic::AtomicU64::new(0),
         });
         layer.cpu_bridge = Some(Arc::clone(&b));
         bridges.push(b);
@@ -365,12 +369,13 @@ async fn attach_cpu_bridge<D: DeviceClient>(
     runtime.cpu_bridge = Some(bridge);
     owl_shared::log_info!(
         "boot",
-        "[store.moe] cpu_bridge: gpu_experts={} / threads={} / math={:?} / max_t={} / max_entries={}（captured graph 保留）",
+        "[store.moe] cpu_bridge: gpu_experts={} / threads={} / math={:?} / max_t={} / max_entries={} / cpu_budget={}（captured graph 保留）",
         cpu.gpu_experts,
         threads,
         cpu.math,
         CPU_BRIDGE_MAX_T,
-        max_entries
+        max_entries,
+        if bridge_max == 0 { "all".to_string() } else { bridge_max.to_string() }
     );
     Ok(())
 }
@@ -1000,7 +1005,16 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let policy = match evict {
             owl_shared::config::MoeEvict::Lru => owl_models::layers::moe::paged::EvictPolicy::Lru,
             owl_shared::config::MoeEvict::Lfu => owl_models::layers::moe::paged::EvictPolicy::Lfu,
+            owl_shared::config::MoeEvict::Static => {
+                owl_models::layers::moe::paged::EvictPolicy::Static
+            }
+            owl_shared::config::MoeEvict::Host => owl_models::layers::moe::paged::EvictPolicy::Host,
         };
+        if policy == owl_models::layers::moe::paged::EvictPolicy::Static && cpu.is_none() {
+            return Err(ModelError::Msg(
+                "[store.moe] evict=static 需要 cpu_bridge=true".into(),
+            ));
+        }
         if let Some(cpu) = cpu {
             if cpu.max_deferred > cfg.text.moe.top_k {
                 return Err(ModelError::Msg(format!(
@@ -1062,7 +1076,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         dir: &Path,
         enable_ple: bool,
     ) -> Result<LoadedModel> {
-        self.load_qwen4_impl(Qwen4Src::Dir(dir), enable_ple, None, None).await
+        self.load_qwen4_impl(Qwen4Src::Dir(dir), enable_ple, None, None)
+            .await
     }
 
     async fn load_qwen4_impl(
@@ -1143,29 +1158,29 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             .await?
         } else {
             match paged {
-            Some(spec) => {
-                owl_models::formats::qwen4_load::load_qwen4_dir_paged_head(
-                    dir,
-                    self.face,
-                    &ctx,
-                    enable_ple,
-                    spec,
-                    self.head_plan,
-                    self.dense_plan,
-                )
-                .await?
-            }
-            None => {
-                owl_models::formats::qwen4_load::load_qwen4_dir_with_ple_head(
-                    dir,
-                    self.face,
-                    &ctx,
-                    enable_ple,
-                    self.head_plan,
-                    self.dense_plan,
-                )
-                .await?
-            }
+                Some(spec) => {
+                    owl_models::formats::qwen4_load::load_qwen4_dir_paged_head(
+                        dir,
+                        self.face,
+                        &ctx,
+                        enable_ple,
+                        spec,
+                        self.head_plan,
+                        self.dense_plan,
+                    )
+                    .await?
+                }
+                None => {
+                    owl_models::formats::qwen4_load::load_qwen4_dir_with_ple_head(
+                        dir,
+                        self.face,
+                        &ctx,
+                        enable_ple,
+                        self.head_plan,
+                        self.dense_plan,
+                    )
+                    .await?
+                }
             }
         };
         if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
@@ -1181,7 +1196,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 self.face, g, &local, spec.clone(),
             )
             .await?;
-            eprintln!("[gguf-bank] 建 bank+attach 前耗时 {:.2}s", tb.elapsed().as_secs_f64());
+            eprintln!(
+                "[gguf-bank] 建 bank+attach 前耗时 {:.2}s",
+                tb.elapsed().as_secs_f64()
+            );
             qmodel.attach_paged(runtime)?;
             // ── **MTP 草稿层的第二份 K=E bank**（W20/W4）──
             //
@@ -1198,8 +1216,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                     .and_then(|m| m.paged_spec())
                     .ok_or_else(|| {
                         ModelError::Msg(
-                            "MTP 专家 bank: build_mtp=true 但 MTP 未建 / 未声明 paged 专家"
-                                .into(),
+                            "MTP 专家 bank: build_mtp=true 但 MTP 未建 / 未声明 paged 专家".into(),
                         )
                     })?;
                 if declared.quant != mtp_spec.quant {

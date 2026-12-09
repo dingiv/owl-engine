@@ -1121,6 +1121,11 @@ pub struct StoreMoeCfg {
     /// 每 token 最多推几个 expert 给 CPU；最后一层强制 0。
     #[serde(default)]
     pub cpu_max_deferred: usize,
+    /// **cpu_bridge 每层最多由 CPU 算几个 entry**（0 = 全部 miss）。
+    /// CPU 腿比 GPU hit 慢时，只把预算内的 entry 交给 CPU，其余仍走
+    /// GPU copy/GEMM；避免 CPU 成为整层 critical path。
+    #[serde(default)]
+    pub cpu_bridge_max: usize,
     /// CPU pool worker 数；0 = 物理核数-1（由引擎按机器算）。
     #[serde(default)]
     pub cpu_threads: usize,
@@ -1137,6 +1142,10 @@ pub enum MoeEvict {
     Lru,
     /// 频率优先：受害者 = `(hits 最小, lastuse 最小)`；hits 每 1024 步减半。
     Lfu,
+    /// 静态 decode 热集：miss 不驱逐/不搬页，交 CPU。
+    Static,
+    /// host-direct：miss 不驱逐/不搬页，GPU 读 E 行 host bank。
+    Host,
 }
 
 fn default_adapt_swaps() -> usize {
@@ -1182,6 +1191,7 @@ impl Default for StoreMoeCfg {
             adapt_min_gain: default_adapt_min_gain(),
             cpu_gpu_experts: 0,
             cpu_max_deferred: 0,
+            cpu_bridge_max: 0,
             cpu_threads: 0,
             cpu_math: MoeCpuMath::F32,
         }
@@ -3821,9 +3831,15 @@ impl OwlConfig {
             }
             if self.store.moe.cpu_max_deferred != 0 {
                 return Err(
-                    "[store.moe] cpu_bridge 不吃 cpu_max_deferred（必须为 0；CPU 区全由桥接）"
+                    "[store.moe] cpu_bridge 不吃 cpu_max_deferred（必须为 0；CPU 区预算用 cpu_bridge_max）"
                         .to_string(),
                 );
+            }
+            if self.store.moe.cpu_bridge_max > 0 && self.store.moe.cpu_bridge_max > 16 * 32 {
+                return Err(format!(
+                    "[store.moe] cpu_bridge_max = {} 超过 16*32 上限",
+                    self.store.moe.cpu_bridge_max
+                ));
             }
             if self.store.moe.cpu_threads > 256 {
                 return Err(format!(
@@ -3831,14 +3847,15 @@ impl OwlConfig {
                     self.store.moe.cpu_threads
                 ));
             }
-            if !self.store.moe.profile.is_empty() {
+            if !self.store.moe.profile.is_empty() && self.store.moe.evict != MoeEvict::Static {
                 return Err(
-                    "[store.moe] cpu_bridge 第一版不支持 profile（GPU 子 bank 按 id 前 N 放置）"
+                    "[store.moe] cpu_bridge 阈值 mask 只支持 id 前缀；配 profile 请用 evict=static"
                         .to_string(),
                 );
             }
         } else if self.store.moe.cpu_gpu_experts != 0
             || self.store.moe.cpu_max_deferred != 0
+            || self.store.moe.cpu_bridge_max != 0
             || self.store.moe.cpu_threads != 0
             || self.store.moe.cpu_math != MoeCpuMath::F32
         {
@@ -4661,10 +4678,8 @@ mod mtp_draft_vocab_tests {
             ("en", MtpDraftVocab::En),
             ("full", MtpDraftVocab::Full),
         ] {
-            let c = OwlConfig::from_toml_str(&format!(
-                "[spec]\nmtp_draft_vocab = \"{lit}\"\n"
-            ))
-            .unwrap_or_else(|e| panic!("{lit} 应可解析: {e}"));
+            let c = OwlConfig::from_toml_str(&format!("[spec]\nmtp_draft_vocab = \"{lit}\"\n"))
+                .unwrap_or_else(|e| panic!("{lit} 应可解析: {e}"));
             assert_eq!(c.spec.mtp_draft_vocab, want, "{lit}");
         }
         let e = OwlConfig::from_toml_str("[spec]\nmtp_draft_vocab = \"cjk\"\n")

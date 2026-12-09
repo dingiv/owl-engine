@@ -7,6 +7,9 @@ fn main() {
             .flag_if_supported("-mfma")
             .flag_if_supported("-mf16c")
             .flag_if_supported("-O3")
+            .flag_if_supported("-funroll-loops")
+            .flag_if_supported("-fno-tree-slp-vectorize")
+            .flag_if_supported("-mtune=znver3")
             .warnings(false);
         b.compile("owl_cpu_avx2");
     }

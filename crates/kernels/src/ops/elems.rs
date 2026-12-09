@@ -1964,10 +1964,7 @@ pub struct ArangeU32;
 impl KernelSpec for ArangeU32 {
     const ENTRY: &'static str = "owl_arange_u32";
     const SRC: &'static str = "cu/elems/cast.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_out("out", Dtype::U32, 1),
-        Param::i32("n"),
-    ];
+    const PARAMS: &'static [Param] = &[Param::t_out("out", Dtype::U32, 1), Param::i32("n")];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -2233,6 +2230,11 @@ impl KernelSpec for MoeCpuPublish {
     const PARAMS: &'static [Param] = &[
         Param::t_in("ids", Dtype::F32, 1),
         Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("page", Dtype::U32, 1),
+        Param::t_in("res_slot", Dtype::U32, 1),
+        Param::t_in("res_expert", Dtype::U32, 1),
+        Param::i32("slots"),
+        Param::t_in("dep", Dtype::U32, 1),
         Param::t_in("x", Dtype::F16, 2),
         Param::t_out("masked", Dtype::F32, 1),
         Param::t_inout("h_expert", Dtype::U32, 1),
@@ -2247,6 +2249,8 @@ impl KernelSpec for MoeCpuPublish {
         Param::i32("h"),
         Param::i32("gpu_experts"),
         Param::i32("experts"),
+        Param::i32("max_cpu"),
+        Param::i32("static_mask"),
     ];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -2381,8 +2385,7 @@ impl KernelSpec for MoePagedCopyAwq {
 
 pub static MOE_PAGED_COPY_AWQ: KernelMeta = meta_of::<MoePagedCopyAwq>();
 
-/// `owl_moe_paged_copy_awq_ring` —— 第二刀：按 host expert 列表把 AWQ 九段
-/// 复制到 ring 的第 `slot` 行；不碰 plan/state。
+/// `owl_moe_paged_copy_awq_ring` —— ring staging 的九段搬运。
 pub struct MoePagedCopyAwqRing;
 
 #[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
@@ -2783,7 +2786,53 @@ impl KernelSpec for MoeCombineCpuF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_moe_paged_split_page_f32`：按 page[] 把 route 平面拆成 hit/miss 两套。
+pub struct MoePagedSplitPageF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoePagedSplitPageF32 {
+    const ENTRY: &'static str = "owl_moe_paged_split_page_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("page", Dtype::U32, 1),
+        Param::t_out("split", Dtype::F32, 1),
+        Param::i32("n"),
+        Param::i32("e"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_SPLIT_PAGE_F32: KernelMeta = meta_of::<MoePagedSplitPageF32>();
+
 pub static MOE_COMBINE_CPU_F16: KernelMeta = meta_of::<MoeCombineCpuF16>();
+
+/// `owl_moe_combine_cpu_f32` —— 与 f16 版同表达式，`cpu` 行是 F32。
+pub struct MoeCombineCpuF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeCombineCpuF32 {
+    const ENTRY: &'static str = "owl_moe_combine_cpu_f32";
+    const SRC: &'static str = "cu/elems/moe_combine_cpu_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("routed", Dtype::F16, 2),
+        Param::t_in("cpu", Dtype::F32, 2),
+        Param::t_in("row", Dtype::U32, 1),
+        Param::t_in("weight", Dtype::F32, 1),
+        Param::t_in("dep", Dtype::U32, 1),
+        Param::i32("n"),
+        Param::i32("t"),
+        Param::i32("h"),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_COMBINE_CPU_F32: KernelMeta = meta_of::<MoeCombineCpuF32>();
 
 pub static HC_NORM_CONCAT_F16: KernelMeta = meta_of::<HcNormConcatF16>();
 pub static HC_COMBINE_F16: KernelMeta = meta_of::<HcCombineF16>();
@@ -3953,7 +4002,6 @@ impl KernelSpec for I8GemmDeqF16 {
 }
 
 pub static I8_GEMM_DEQ_F16: KernelMeta = meta_of::<I8GemmDeqF16>();
-
 
 #[cfg(test)]
 mod tests {

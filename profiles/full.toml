@@ -131,6 +131,7 @@ adapt_min_gain = 1.5
 cpu_share = false
 # graph 内 CPU-miss 桥（2026-12-13；默认关；必须 graph=true）
 cpu_bridge = false
+cpu_bridge_max = 0
 cpu_gpu_experts = 0
 cpu_max_deferred = 0
 cpu_threads = 0

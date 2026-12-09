@@ -208,6 +208,7 @@ pub enum SemanticKernel {
     DenseGemvW4a16G32GSiluF16,
     /// CPU 专家行归约（P1 双轨制入口）
     MoeCombineCpuF16,
+    MoeCombineCpuF32,
     /// **MoE grouped expert W4A16 GEMM —— 两波档**（刀 B）：寻址由
     /// `bounds[2n]`（逐行 [start,end)，槽不必相邻）+ `slot_map[n]` 给出 ⇒
     /// 命中/缺失两波可各自成一次发射（与 `MoeExpertGemmW4a16F16` 同算术）。
@@ -256,6 +257,7 @@ pub enum SemanticKernel {
     MoePagedCopy,
     /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
     MoePagedCopyAwq,
+    MoePagedSplitPageF32,
     /// **Paged Experts：host → ring**（AWQ 九段；第二刀）
     MoePagedCopyAwqRing,
     /// **Paged Experts：resident/host batch 的 bounds + slot_map**
@@ -708,6 +710,7 @@ impl SemanticKernel {
             SemanticKernel::DenseGemvW4a16G32GF16 => "elems.dense_gemv_w4a16_g32_g_f16",
             SemanticKernel::DenseGemvW4a16G32GSiluF16 => "elems.dense_gemv_w4a16_g32_g_silu_f16",
             SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
+            SemanticKernel::MoeCombineCpuF32 => "elems.moe_combine_cpu_f32",
 
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
             SemanticKernel::MoeExpertGemmW4A8V2F16 => "elems.moe_expert_gemm_w4a8_v2_f16",
@@ -748,6 +751,7 @@ impl SemanticKernel {
             SemanticKernel::MoeCpuWaitU32 => "elems.moe_cpu_wait_u32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
+            SemanticKernel::MoePagedSplitPageF32 => "elems.moe_paged_split_page_f32",
             SemanticKernel::MoePagedCopyAwqRing => "elems.moe_paged_copy_awq_ring",
             SemanticKernel::MoePagedMapFromList => "elems.moe_paged_map_from_list",
             SemanticKernel::MoePagedSiluMulMapF16 => "elems.moe_paged_silu_mul_map_f16",

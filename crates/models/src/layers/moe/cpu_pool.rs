@@ -167,7 +167,9 @@ impl CpuShareLayer {
 /// 固定 worker 数的 CPU expert pool。
 pub struct CpuPool {
     shared: Arc<Shared>,
-    handles: Vec<std::thread::JoinHandle<()>>,
+    /// **lazy**：T=1 的 cpu_bridge 只用 CpuRowPool，不该在这里白建一组
+    /// 常驻 worker（EPYC 上 23 个空闲线程会挤占行池的物理核）。
+    handles: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
     threads: usize,
     math: CpuExpertMath,
 }
@@ -198,17 +200,35 @@ impl CpuPool {
             done: Condvar::new(),
             closed: AtomicBool::new(false),
         });
-        let mut handles = Vec::with_capacity(threads);
-        for i in 0..threads {
-            let sh = Arc::clone(&shared);
+        Ok(Self {
+            shared,
+            handles: Mutex::new(None),
+            threads,
+            math,
+        })
+    }
+
+    /// 第一次真正提交时才建 worker；T=1 桥永远不提交，因此零空闲线程。
+    fn ensure_started(&self) -> Result<(), String> {
+        let mut guard = self
+            .handles
+            .lock()
+            .map_err(|_| "CpuPool: handles mutex poisoned".to_string())?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let mut handles = Vec::with_capacity(self.threads);
+        for i in 0..self.threads {
+            let sh = Arc::clone(&self.shared);
+            let math = self.math;
             match std::thread::Builder::new()
                 .name(format!("owl-cpu-moe-{i}"))
                 .spawn(move || worker(sh, math))
             {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    shared.closed.store(true, Ordering::SeqCst);
-                    shared.work.notify_all();
+                    self.shared.closed.store(true, Ordering::SeqCst);
+                    self.shared.work.notify_all();
                     for h in handles {
                         let _ = h.join();
                     }
@@ -216,12 +236,8 @@ impl CpuPool {
                 }
             }
         }
-        Ok(Self {
-            shared,
-            handles,
-            threads,
-            math,
-        })
+        *guard = Some(handles);
+        Ok(())
     }
 
     pub fn threads(&self) -> usize {
@@ -240,6 +256,7 @@ impl CpuPool {
         if jobs.is_empty() {
             return Ok(());
         }
+        self.ensure_started()?;
         let mut st = self
             .shared
             .state
@@ -316,7 +333,13 @@ impl Drop for CpuPool {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.work.notify_all();
-        for h in self.handles.drain(..) {
+        let handles = self
+            .handles
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_default();
+        for h in handles {
             let _ = h.join();
         }
     }

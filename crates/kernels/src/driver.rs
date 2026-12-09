@@ -632,6 +632,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_cpu_wait_u32" => elems::moe_cpu_wait(),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0), ax(1)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0), ax(1)),
+        "elems.moe_paged_split_page_f32" => elems::moe_paged_split_page(ax(0)),
         "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0)),
         "elems.moe_paged_map_from_list" => elems::moe_paged_map_from_list(ax(0)),
         "elems.moe_paged_silu_mul_map_f16" => elems::moe_paged_silu_mul_map(ax(0), ax(1)),
@@ -660,6 +661,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
         "elems.moe_combine_cpu_f16" => elems::moe_combine_cpu(ax(0), ax(1), ax(2)),
+        "elems.moe_combine_cpu_f32" => elems::moe_combine_cpu_f32(ax(0), ax(1), ax(2)),
         "elems.gemm_i8w_a8_tc_mt_f16" => {
             elems::gemm_i8w_a8_tc_mt_f16(ax(0), ax(1), ax(2))
         }
@@ -1095,9 +1097,7 @@ pub mod gguf {
             smem: 0,
         };
         match ty {
-            GgmlTy::Iq4Xs => {
-                KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryIq4Xs>(shape)
-            }
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryIq4Xs>(shape),
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ4K>(shape),
             GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ5K>(shape),
             GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntryQ6K>(shape),
@@ -1123,9 +1123,7 @@ pub mod gguf {
             smem: 0,
         };
         match ty {
-            GgmlTy::Iq4Xs => {
-                KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispIq4Xs>(shape)
-            }
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispIq4Xs>(shape),
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispQ4K>(shape),
             GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispQ5K>(shape),
             GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmDispQ6K>(shape),
@@ -1150,9 +1148,7 @@ pub mod gguf {
             smem: 0,
         };
         match ty {
-            GgmlTy::Iq4Xs => {
-                KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuDispIq4Xs>(shape)
-            }
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuDispIq4Xs>(shape),
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuDispQ4K>(shape),
             GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuDispQ5K>(shape),
             GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuDispQ6K>(shape),
@@ -1180,7 +1176,10 @@ pub mod gguf {
         match ty {
             GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtbIq4Xs>(shape),
             GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertMmqJtbQ4K>(shape),
-            other => panic!("owl_gguf_expert_mmq_jtb: {} 未实例化（只 IQ4_XS/Q4_K）", other.name()),
+            other => panic!(
+                "owl_gguf_expert_mmq_jtb: {} 未实例化（只 IQ4_XS/Q4_K）",
+                other.name()
+            ),
         }
     }
 
@@ -5367,9 +5366,13 @@ pub mod elems {
             (1..=MOE_PAGED_MAX_K).contains(&slots),
             "MoE paged plan 要求 K ∈ [1,{MOE_PAGED_MAX_K}]（得 {slots}）"
         );
+        // 单 block 串行落户：T=1 decode（n=top_k=8）128 线程的 barrier/发射
+        // 成本最低（实测 all-hit 10.7 vs 12.1µs、1-miss 10.4 vs 13.6µs，
+        // 台子 `moe_paged_plan_bench`）；verify/prefill 的 n>8 仍用 1024。
+        let block = if n <= 8 { 128 } else { 1024 };
         KernelPick::of::<crate::ops::elems::MoePagedPlanF32>(Shape {
             grid: (1, 1, 1),
-            block: (1024, 1, 1),
+            block: (block, 1, 1),
             smem: 0,
         })
     }
@@ -5592,6 +5595,28 @@ pub mod elems {
             grid: (t as u32, h.div_ceil(256) as u32, 1),
             block: (256, 1, 1),
             // row[n] U32 + weight[n] F32 的 CTA 级缓存
+            smem: (n * 8) as u32,
+        })
+    }
+
+    /// `owl_moe_paged_split_page_f32`：n 个 entry 的 hit/miss 分流。
+    pub fn moe_paged_split_page(entries: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoePagedSplitPageF32>(Shape {
+            grid: (entries.div_ceil(256) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// CPU 专家行归约 f32 版：`cpu` 是 `[n,H]` F32。
+    pub fn moe_combine_cpu_f32(n: usize, h: usize, t: usize) -> KernelPick {
+        assert!(
+            n >= 1 && h > 0 && t > 0,
+            "moe_combine_cpu_f32: n/h/t 必须 > 0"
+        );
+        KernelPick::of::<crate::ops::elems::MoeCombineCpuF32>(Shape {
+            grid: (t as u32, h.div_ceil(256) as u32, 1),
+            block: (256, 1, 1),
             smem: (n * 8) as u32,
         })
     }

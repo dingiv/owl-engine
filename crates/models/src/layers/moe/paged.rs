@@ -210,6 +210,10 @@ pub enum EvictPolicy {
     Lru,
     /// 频率优先：受害者 = `(hits 最小, lastuse 最小)`；hits 每 1024 步减半。
     Lfu,
+    /// 静态 decode 热集：miss 不驱逐/不搬页，交 CPU。
+    Static,
+    /// **host-direct**：miss 不驱逐/不搬页，GPU 直接读 E 行 host bank。
+    Host,
 }
 
 /// Paged 权重格式。
@@ -398,6 +402,24 @@ pub struct AwqHostBank {
     pub cpu: Option<crate::layers::moe::paged_cpu::AwqHostPtrs>,
 }
 
+impl AwqHostBank {
+    /// **E 槽 host bank 视图**：host 九段本身就是 `[E·rows,...]`，直接当
+    /// `slots=E` 的 bank 用；行号 = expert id。host-direct decode 读它。
+    pub fn as_bank(&self) -> AwqBankTensors {
+        AwqBankTensors {
+            gate: self.gate.clone(),
+            up: self.up.clone(),
+            down: self.down.clone(),
+            gate_scale: self.gate_scale.clone(),
+            up_scale: self.up_scale.clone(),
+            down_scale: self.down_scale.clone(),
+            gate_zp: self.gate_zp.clone(),
+            up_zp: self.up_zp.clone(),
+            down_zp: self.down_zp.clone(),
+        }
+    }
+}
+
 /// host store 的两种格式。
 #[derive(Clone)]
 pub enum PagedHost {
@@ -412,9 +434,9 @@ impl PagedHost {
             Self::Fp8(_) => PagedQuant::Fp8,
             Self::Awq(_) => PagedQuant::AwqG32,
             // 型在 `PagedSpec.quant` 里（host 不需要再带一份）
-            Self::Gguf(_) => PagedQuant::Gguf(GgufExpertTys::uniform(
-                crate::formats::gguf::GgmlTy::Q4K,
-            )),
+            Self::Gguf(_) => {
+                PagedQuant::Gguf(GgufExpertTys::uniform(crate::formats::gguf::GgmlTy::Q4K))
+            }
         }
     }
 }
@@ -647,16 +669,27 @@ pub fn cpu_publish(
     bridge: &crate::layers::moe::cpu_bridge::CpuBridgeLayer,
     weights: &TensorOps,
     ids: &TensorOps,
+    page: &TensorOps,
+    res_slot: &TensorOps,
+    res_expert: &TensorOps,
+    slots: usize,
+    dep: &TensorOps,
     x16: &TensorOps,
     t: usize,
     k: usize,
     h: usize,
     entries: usize,
+    static_mask: bool,
 ) -> TensorOps {
     let masked = TensorOps::uninit(Dtype::F32, vec![2 * entries]);
     TensorOps::call_dst(&masked, SemanticKernel::MoeCpuPublish)
         .arg(ids)
         .arg(weights)
+        .arg(page)
+        .arg(res_slot)
+        .arg(res_expert)
+        .arg_i32(slots as i32)
+        .arg(dep)
         .arg(x16)
         .arg(&bridge.expert)
         .arg(&bridge.row)
@@ -670,6 +703,8 @@ pub fn cpu_publish(
         .arg_i32(h as i32)
         .arg_i32(bridge.gpu_experts as i32)
         .arg_i32(bridge.ptrs.experts as i32)
+        .arg_i32(bridge.max_cpu as i32)
+        .arg_i32(if static_mask { 1 } else { 0 })
         .with_shape(Dtype::F32, vec![2 * entries])
 }
 
@@ -798,9 +833,32 @@ pub fn plan(p: &PagedSpec, ids: &TensorOps, layer: &PagedExpertLayer, entries: u
         .arg_i32(entries as i32)
         .arg_i32(p.experts as i32)
         .arg_i32(p.slots as i32)
-        .arg_i32(if p.evict == EvictPolicy::Lfu { 1 } else { 0 })
+        .arg_i32(match p.evict {
+            EvictPolicy::Lru => 0,
+            EvictPolicy::Lfu => 1,
+            EvictPolicy::Static => 2,
+            EvictPolicy::Host => 3,
+        })
         .aux(&[entries, p.experts, p.slots])
         .with_shape(Dtype::U32, vec![1])
+}
+
+/// decode hit/miss 分流：输出 `[4·entries]` F32。
+fn split_page(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    page: &TensorOps,
+    entries: usize,
+    experts: usize,
+) -> TensorOps {
+    TensorOps::call(SemanticKernel::MoePagedSplitPageF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(page)
+        .arg_i32(entries as i32)
+        .arg_i32(experts as i32)
+        .aux(&[entries])
+        .with_shape(Dtype::F32, vec![4 * entries])
 }
 
 /// copy：host → 槽（按格式分派）。`dep` 只建立执行边，不解引用。
@@ -842,9 +900,8 @@ pub fn copy(
                 match slot {
                     PagedSlot::Fp8(_) => PagedQuant::Fp8,
                     PagedSlot::Awq(_) => PagedQuant::AwqG32,
-                    PagedSlot::Gguf(_) => PagedQuant::Gguf(GgufExpertTys::uniform(
-                        crate::formats::gguf::GgmlTy::Q4K,
-                    )),
+                    PagedSlot::Gguf(_) =>
+                        PagedQuant::Gguf(GgufExpertTys::uniform(crate::formats::gguf::GgmlTy::Q4K,)),
                 }
             ),
         ),
@@ -950,7 +1007,7 @@ fn copy_awq(
     let bds = (h * (i / 32) * 2) as u64;
     let bz = (i / 8 * (h / 32) * 4) as u64;
     let bdz = (h / 8 * (i / 32) * 4) as u64;
-    TensorOps::call_dst(&slot.gate, SemanticKernel::MoePagedCopyAwq)
+    let call = TensorOps::call_dst(&slot.gate, SemanticKernel::MoePagedCopyAwq)
         .arg(plan)
         .arg(plan_count)
         .arg(&st.waves)
@@ -986,8 +1043,8 @@ fn copy_awq(
         .arg_i32(p.experts as i32)
         .arg_i32(p.slots as i32)
         .arg_i32(wave as i32)
-        .arg_i32(if single { 0 } else { 1 })
-        .aux(&[p.experts, max_miss.max(1)])
+        .arg_i32(if single { 0 } else { 1 });
+    call.aux(&[p.experts, max_miss.max(1)])
         .with_shape(Dtype::U8, slot.gate.shape().to_vec())
 }
 
@@ -1184,6 +1241,52 @@ pub fn combine_cpu_rows(
         .with_shape(Dtype::F16, vec![t, hidden])
 }
 
+/// **CPU 专家行归约 f32 版**：`cpu` 是 `[n, H]` F32，省掉 CPU 侧 f16 转换。
+#[allow(clippy::too_many_arguments)]
+pub fn combine_cpu_rows_f32(
+    routed: &TensorOps,
+    cpu: &TensorOps,
+    row: &TensorOps,
+    weight: &TensorOps,
+    dep: &TensorOps,
+    n: usize,
+    t: usize,
+    hidden: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, hidden], detail);
+    if routed.shape() != [t, hidden] || cpu.shape() != [n, hidden] {
+        return bad(format!(
+            "combine_cpu_rows_f32: routed {:?} / cpu {:?} 与 t={t}, n={n}, hidden={hidden} 不符",
+            routed.shape(),
+            cpu.shape()
+        ));
+    }
+    if cpu.dtype() != Dtype::F32 {
+        return bad(format!(
+            "combine_cpu_rows_f32: cpu dtype {:?} 必须是 F32",
+            cpu.dtype()
+        ));
+    }
+    if row.shape() != [n] || weight.shape() != [n] {
+        return bad(format!(
+            "combine_cpu_rows_f32: row {:?} / weight {:?} 必须是 [{n}]",
+            row.shape(),
+            weight.shape()
+        ));
+    }
+    TensorOps::call(SemanticKernel::MoeCombineCpuF32)
+        .arg(routed)
+        .arg(cpu)
+        .arg(row)
+        .arg(weight)
+        .arg(dep)
+        .arg_i32(n as i32)
+        .arg_i32(t as i32)
+        .arg_i32(hidden as i32)
+        .aux(&[n, hidden, t])
+        .with_shape(Dtype::F16, vec![t, hidden])
+}
+
 /// **CPU/GUP 拆分**（`[store.moe] cpu_rows_max`）：miss 专家按行数上限划给 CPU。
 ///
 /// `off` 必须是**按专家**（域 = E）的 dispatch 行前缀和；`stat` = `[n_miss,
@@ -1229,8 +1332,7 @@ pub fn slot_ids(
             return TensorOps::poisoned(
                 Dtype::F32,
                 vec![entries],
-                "SparseMoe(paged/gguf): 本档不搬页（只接 K=E），slot_ids 不应被调用"
-                    .to_string(),
+                "SparseMoe(paged/gguf): 本档不搬页（只接 K=E），slot_ids 不应被调用".to_string(),
             )
         }
     };
@@ -1297,6 +1399,123 @@ pub fn combine_masked(
         .arg_i32(hidden as i32)
         .aux(&[tokens, hidden])
         .with_shape(Dtype::F16, vec![tokens, hidden])
+}
+
+/// **host-direct decode（t=1）**：hit 走 K 槽；miss 不 copy/不 evict，
+/// 直接把 host 全 E 九段当 `slots=E` 的 bank，GPU 原地读 pinned host。
+#[allow(clippy::too_many_arguments)]
+fn routed_single_host_direct(
+    spec: &MoeSpec,
+    layer: &PagedExpertLayer,
+    paged: &PagedSpec,
+    x16: &TensorOps,
+    weights: &TensorOps,
+    ids: &TensorOps,
+    t: usize,
+    entries: usize,
+    k: usize,
+    fused: bool,
+) -> TensorOps {
+    let plan_count = plan(paged, ids, layer, entries);
+    let split = split_page(ids, weights, &layer.state.page, entries, paged.experts);
+    let hit_ids = split.slice_view(0, vec![entries]);
+    let hit_w = split.slice_view(entries, vec![entries]);
+    let miss_ids = split.slice_view(2 * entries, vec![entries]);
+    let miss_w = split.slice_view(3 * entries, vec![entries]);
+    let bank = slot_bank_gate(layer);
+
+    // hit：resident 槽，照原单波走；plan_count=0 ⇒ 无 copy。
+    let out_w_hit = TensorOps::uninit(Dtype::F32, vec![entries]);
+    let off_hit = TensorOps::uninit(Dtype::F32, vec![paged.slots + 1]);
+    let ids_r_hit = slot_ids(
+        paged,
+        &layer.state,
+        &plan_count,
+        &hit_ids,
+        &hit_w,
+        &bank,
+        &out_w_hit,
+        &off_hit,
+        entries,
+        0,
+        true,
+    );
+    let inv_hit = TensorOps::uninit(Dtype::U32, vec![entries]);
+    let disp_hit = dispatch(
+        &ids_r_hit,
+        &out_w_hit,
+        &off_hit,
+        &inv_hit,
+        paged.slots,
+        entries,
+        k,
+    );
+    let src_hit = disp_hit.slice_view(0, vec![entries]);
+    let ye_hit = expert_waves(
+        spec,
+        layer,
+        paged,
+        x16,
+        &off_hit,
+        None,
+        &bank,
+        t,
+        entries,
+        None,
+        None,
+        Some(&src_hit),
+        fused,
+    );
+    let routed_hit = combine_masked(&ye_hit, &disp_hit, &out_w_hit, t, k, spec.hidden);
+
+    // miss：host bank（E 行 = expert id），off 也建 E+1；不经过 slot_ids/copy。
+    let PagedHost::Awq(host) = &layer.host else {
+        return TensorOps::poisoned(
+            Dtype::F16,
+            vec![t, spec.hidden],
+            "host-direct 只支持 AWQ host bank".to_string(),
+        );
+    };
+    let host_bank = host.as_bank();
+    let mut host_spec = paged.clone();
+    host_spec.slots = paged.experts;
+    let host_layer = PagedExpertLayer {
+        host: layer.host.clone(),
+        slot: PagedSlot::Awq(host_bank.clone()),
+        state: layer.state.clone(),
+        ring: None,
+        cpu_share: None,
+        cpu_bridge: None,
+    };
+    let off_miss = offsets(&miss_ids, spec.num_experts, entries);
+    let inv_miss = TensorOps::uninit(Dtype::U32, vec![entries]);
+    let disp_miss = dispatch(
+        &miss_ids,
+        &miss_w,
+        &off_miss,
+        &inv_miss,
+        spec.num_experts,
+        entries,
+        k,
+    );
+    let src_miss = disp_miss.slice_view(0, vec![entries]);
+    let ye_miss = expert_waves(
+        spec,
+        &host_layer,
+        &host_spec,
+        x16,
+        &off_miss,
+        None,
+        &host_bank.gate,
+        t,
+        entries,
+        None,
+        None,
+        Some(&src_miss),
+        fused,
+    );
+    let routed_miss = combine_masked(&ye_miss, &disp_miss, &miss_w, t, k, spec.hidden);
+    routed_hit.add(&routed_miss)
 }
 
 /// combine：entry 原序一次 top-k 求和（与全驻留 `combine_f16` 同加法序）。
@@ -1606,11 +1825,8 @@ fn routed_forward_paged_impl(
     // 线性 +5.5 µs/层，而三发链的 route 是 grid=(t,1) **并行**多 CTA、
     // 三发总价对 t=1..4 恒定 8.8 µs ⇒ t=2 反而 **+3.1 µs/层（+0.12 ms/轮）**。
     // 施工单 §40.3-C 的"verify 白付两发"前提不成立，已回滚。
-    let use_front = fused
-        && t == 1
-        && paged.all_resident()
-        && layer.cpu_share.is_none()
-        && spec.norm_topk_prob;
+    let use_front =
+        fused && t == 1 && paged.all_resident() && layer.cpu_share.is_none() && spec.norm_topk_prob;
 
     // router（F32 权重 + F32 激活）→ 平面 [2, T·K]（权重 ‖ id）
     let mut front: Option<(TensorOps, TensorOps, TensorOps, TensorOps)> = None;
@@ -1685,10 +1901,12 @@ fn routed_forward_paged_impl(
     // GPU 只算 resident hit；CPU pool 在 host 上算 miss，等 hit GEMM 之后再
     // wait+combine（见函数尾）。只在 t ≤ max_t、entries ≤ max_entries 时启用；
     // 其余形状原样走纯 GPU 路径。
-    let bridge = layer
-        .cpu_bridge
-        .clone()
-        .filter(|b| !paged.all_resident() && t <= b.max_t && entries <= b.max_entries);
+    let bridge = layer.cpu_bridge.clone().filter(|b| {
+        !paged.all_resident()
+            && t <= b.max_t
+            && entries <= b.max_entries
+            && (paged.evict != EvictPolicy::Static || t == 1)
+    });
     let mut bridge_used = bridge.clone();
 
     // **CPU share**（P2）：SGLang KT 的 submit 点。host-op 产出 masked
@@ -1696,16 +1914,27 @@ fn routed_forward_paged_impl(
     // 真正的 CPU 结果在 finish 节点收割。rank1 / 最后一层 max_deferred=0
     // 不插 host-op，GPU 自己 copy host expert。
     let mut cpu_finish = None;
+    // static 的 CPU mask 读本轮 page，而 page 由 plan 写 ⇒ 必须先 plan 再 publish。
+    let mut static_plan_count: Option<TensorOps> = None;
+    if bridge.is_some() && paged.evict == EvictPolicy::Static && t == 1 {
+        static_plan_count = Some(plan(paged, &ids, layer, entries));
+    }
     let (weights, ids) = if let Some(b) = bridge.as_ref() {
         let masked = cpu_publish(
             b,
             &weights,
             &ids,
+            &layer.state.page,
+            &layer.state.res_slot,
+            &layer.state.res_expert,
+            paged.slots,
+            &layer.state.plan_count,
             &x16,
             t,
             k,
             spec.hidden,
             entries,
+            paged.evict == EvictPolicy::Static,
         );
         if masked.is_poisoned() {
             return bad(format!(
@@ -1765,6 +1994,20 @@ fn routed_forward_paged_impl(
     //   不需要 merged/unpermute —— 少 2 个节点 + 一个 [T·K,H] 缓冲。
     // - multi（prefill）：W 波；每波 unpermute 进 merged，最后按 entry 原序
     //   一次 combine（跨波部分和不重排，仍与全驻留逐位一致）。
+    // **host-direct decode**：miss 原地读 host，不 copy/不 evict。
+    if paged.evict == EvictPolicy::Host
+        && t == 1
+        && !paged.all_resident()
+        && bridge.is_none()
+        && cpu_finish.is_none()
+        && matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+    {
+        return routed_single_host_direct(
+            &spec, layer, paged, &x16, &weights, &ids, t, entries, k, false,
+        )
+        .with_tp_role(crate::plan::rules::WeightRule::UniformRow);
+    }
+
     let off_t = TensorOps::uninit(Dtype::F32, vec![paged.slots + 1]);
     let routed = if paged.all_resident() {
         // K = E：槽表即全量 bank ⇒ 不落户/不搬页（plan/copy 全省）。
@@ -1801,7 +2044,7 @@ fn routed_forward_paged_impl(
         let gguf_disp = matches!(paged.quant, PagedQuant::Gguf(_)) && entries <= paged.slots;
         let src_row = (matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
             || gguf_disp)
-        .then(|| disp.slice_view(0, vec![entries]));
+            .then(|| disp.slice_view(0, vec![entries]));
         let xe = match &src_row {
             Some(_) => x16.clone(),
             None => gather(&x16, &disp, &off, entries, spec.hidden, spec.num_experts),
@@ -1845,24 +2088,13 @@ fn routed_forward_paged_impl(
         // 走单波 `expert_waves`（FusedGsrc/grouped），不再为每层付
         // `expert_waves_map` 的 bounds/slot_map 税；两波本是为大 chunk 的
         // copy/GEMM 重叠，decode 的 copy 量撑不起这笔固定开销。
-        let two_wave = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8) && t > 16;
-        let plan_count = plan(paged, &ids, layer, entries);
-        // copy 的 dep 是不解引用的执行边：单波用 x16（同 dtype/rank，零分配）。
-        // 两波档把它换成 `launch_route` 节点 ⇒ 发射序 = plan → 换流 → copy,
-        // copy（读 host bank 走 PCIe）从此与 COMPUTE 主链**并行**。
-        let fork = if two_wave {
-            x16.launch_route(SID_COMPUTE_AUX)
-        } else {
-            x16.clone()
+        let plan_count = match static_plan_count.take() {
+            Some(pc) => pc,
+            None => plan(paged, &ids, layer, entries),
         };
-        let slot_gate = copy(paged, &spec, layer, &plan_count, &fork, 0, true, entries);
-        // 切回 COMPUTE（纯切换、不建等待边）—— 挂在 slot_ids 的 dep 位,
-        // 保证它在 copy 之后、计算链之前被求值。
-        let dep = if two_wave {
-            slot_gate.launch_route(SID_COMPUTE)
-        } else {
-            slot_gate.clone()
-        };
+        // copy 的 dep 是不解引用的执行边：用 x16（同 dtype/rank，零分配）。
+        let slot_gate = copy(paged, &spec, layer, &plan_count, &x16, 0, true, entries);
+        let dep = slot_gate.clone();
         let out_w = TensorOps::uninit(Dtype::F32, vec![entries]);
         let ids_r = slot_ids(
             paged,
@@ -1880,32 +2112,27 @@ fn routed_forward_paged_impl(
         let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
         let disp = dispatch(&ids_r, &out_w, &off_t, &inv, paged.slots, entries, k);
         // decode（单波）+ AWQ：A 行由 dispatch 的 token 段给出 ⇒ 删 gather
-        let src_row = (!two_wave
-            && matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8))
-        .then(|| disp.slice_view(0, vec![entries]));
+        let src_row = matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+            .then(|| disp.slice_view(0, vec![entries]));
         let xe = match &src_row {
             Some(_) => x16.clone(), // 基址；实际行由 src_row 取
             None => gather(&x16, &disp, &off_t, entries, spec.hidden, paged.slots),
         };
-        let ye = if two_wave {
-            two_wave_waves(&spec, &layer, paged, &plan_count, &off_t, &xe, entries)
-        } else {
-            expert_waves(
-                &spec,
-                &layer,
-                &paged,
-                &xe,
-                &off_t,
-                Some(&ids),
-                &slot_gate,
-                t,
-                entries,
-                None,
-                None,
-                src_row.as_ref(),
-                fused,
-            )
-        };
+        let ye = expert_waves(
+            &spec,
+            &layer,
+            &paged,
+            &xe,
+            &off_t,
+            Some(&ids),
+            &slot_gate,
+            t,
+            entries,
+            None,
+            None,
+            src_row.as_ref(),
+            fused,
+        );
         if bridge.is_some() {
             combine_masked(&ye, &disp, &weights, t, k, spec.hidden)
         } else {
@@ -2001,7 +2228,7 @@ fn routed_forward_paged_impl(
         let parts = b.parts.slice_view(0, vec![entries, spec.hidden]);
         let row = b.row.slice_view(0, vec![entries]);
         let weight = b.weight.slice_view(0, vec![entries]);
-        combine_cpu_rows(
+        combine_cpu_rows_f32(
             &routed,
             &parts,
             &row,
@@ -2030,73 +2257,6 @@ fn routed_forward_paged_impl(
 pub(crate) const SID_COMPUTE_AUX: u8 = 3;
 /// COMPUTE 流号（切回主链；同源 `STREAM_COMPUTE`）
 pub(crate) const SID_COMPUTE: u8 = 1;
-
-/// **两波 GEMM**（刀 B；2026-12-06）：命中波先算，`LaunchJoin` 后缺失波再算，
-/// 两波写**同一张** `ye`（dispatch 行互不相交）。
-///
-/// 图内顺序（全部由数据边钉死，不靠"发射顺序约定"）：
-/// 1. `wave_split` 的 dst = `hit_slots` ⇒ 它同时是命中波的 `slot_map`
-///    ⇒ 划分必在命中波之前求值；
-/// 2. `expert_waves_map(hit)` 的 `bounds` 由划分核写；
-/// 3. `join_after(hit_ye)` = 主链等 copy 支流（值面透传 `xe`）；
-/// 4. 缺失波的 `xe` 就是 join 的别名 ⇒ 它必在 join 之后求值。
-#[allow(clippy::too_many_arguments)]
-fn two_wave_waves(
-    spec: &MoeSpec,
-    layer: &PagedExpertLayer,
-    paged: &PagedSpec,
-    plan_count: &TensorOps,
-    off: &TensorOps,
-    xe: &TensorOps,
-    entries: usize,
-) -> TensorOps {
-    let k = paged.slots;
-    let hit_slots = TensorOps::uninit(Dtype::U32, vec![k]);
-    let hit_bounds = TensorOps::uninit(Dtype::F32, vec![2 * k]);
-    let n_hit = TensorOps::uninit(Dtype::U32, vec![1]);
-    let miss_slots = TensorOps::uninit(Dtype::U32, vec![k]);
-    let miss_bounds = TensorOps::uninit(Dtype::F32, vec![2 * k]);
-    let n_miss = TensorOps::uninit(Dtype::U32, vec![1]);
-    let split = moe_wave_split(
-        &layer.state.plan,
-        plan_count,
-        off,
-        &hit_slots,
-        &hit_bounds,
-        &n_hit,
-        &miss_slots,
-        &miss_bounds,
-        &n_miss,
-        k,
-    );
-    let ye = TensorOps::uninit(Dtype::F16, vec![entries, spec.hidden]);
-    let hit_ye = expert_waves_map(
-        spec,
-        layer,
-        paged,
-        xe,
-        &hit_bounds,
-        &split,
-        &ye,
-        &no_row_map(),
-        false,
-        entries,
-    );
-    let joined = xe.join_after(&hit_ye);
-    expert_waves_map(
-        spec,
-        layer,
-        paged,
-        &joined,
-        &miss_bounds,
-        &miss_slots,
-        &ye,
-        &no_row_map(),
-        false,
-        entries,
-    )
-}
-
 /// 槽 bank 的 gate 块（`copy` 的写入目标；也是 `slot_ids` 的执行边）。
 ///
 /// 用来在"本波不搬页"时给 `slot_ids` 一个同块别名（值面等价、零新节点）。
@@ -2106,94 +2266,6 @@ fn slot_bank_gate(layer: &PagedExpertLayer) -> TensorOps {
         PagedSlot::Awq(s) => s.gate.clone(),
         PagedSlot::Gguf(s) => s.gate.clone(),
     }
-}
-
-/// **wave 0 重叠档**（刀 B 收尾；2026-12-06）：把 wave 0 拆成两段算，
-/// 并在两段之间把 **wave 1 的搬页**发到 AUX 上。
-///
-/// ```text
-/// split(plan 的安全槽清单, off) ─► 受害槽（hit_*）/ 安全槽（miss_*）
-/// GEMM(受害槽)                    [COMPUTE]  ← 这些槽马上就要被覆盖，先算完
-/// launch_route(AUX) → copy(wave1)  [AUX]     ← 只有它们等受害段；主力搬页在这里
-/// launch_route(COMPUTE)                       ← 纯切换（不建等待边）
-/// GEMM(安全槽)                    [COMPUTE]  ← 与 copy 并行
-/// launch_join                                 ← COMPUTE 等 AUX
-/// ```
-///
-/// 两段写**同一张** `ye`（dispatch 行互不相交）⇒ 下游 `unpermute` 一次读完。
-#[allow(clippy::too_many_arguments)]
-fn wave0_overlapped(
-    paged: &PagedSpec,
-    spec: &MoeSpec,
-    layer: &PagedExpertLayer,
-    plan_count: &TensorOps,
-    off: &TensorOps,
-    xe: &TensorOps,
-    entries: usize,
-) -> TensorOps {
-    let k = paged.slots;
-    let victim_slots = TensorOps::uninit(Dtype::U32, vec![k]);
-    let victim_bounds = TensorOps::uninit(Dtype::F32, vec![2 * k]);
-    let n_victim = TensorOps::uninit(Dtype::U32, vec![1]);
-    let safe_slots = TensorOps::uninit(Dtype::U32, vec![k]);
-    let safe_bounds = TensorOps::uninit(Dtype::F32, vec![2 * k]);
-    let n_safe = TensorOps::uninit(Dtype::U32, vec![1]);
-    // 多波档的 `plan[]` = **安全槽**清单 ⇒ split 的 hit_* = 受害槽（求补）。
-    let split = moe_wave_split(
-        &layer.state.plan,
-        plan_count,
-        off,
-        &victim_slots,
-        &victim_bounds,
-        &n_victim,
-        &safe_slots,
-        &safe_bounds,
-        &n_safe,
-        k,
-    );
-    let ye = TensorOps::uninit(Dtype::F16, vec![entries, spec.hidden]);
-    // ① 受害段先算（值 = ye 别名，同时给 ② 当顺序锚）
-    let victim = expert_waves_map(
-        spec,
-        layer,
-        paged,
-        xe,
-        &victim_bounds,
-        &split,
-        &ye,
-        &no_row_map(),
-        false,
-        entries,
-    );
-    // ② 支流：wave 1 的搬页（目标槽此刻已算完）
-    let fork = victim.launch_route(SID_COMPUTE_AUX);
-    let copy1 = copy(
-        paged,
-        spec,
-        layer,
-        plan_count,
-        &fork,
-        1,
-        false,
-        paged.experts,
-    );
-    // ③ 切回 COMPUTE（纯切换；锚在 copy 之后才保证后续发射落在主链）
-    let xe_safe = xe.route_after(&copy1, SID_COMPUTE);
-    // ④ 安全段（与 copy 并行）
-    let safe = expert_waves_map(
-        spec,
-        layer,
-        paged,
-        &xe_safe,
-        &safe_bounds,
-        &safe_slots,
-        &ye,
-        &no_row_map(),
-        false,
-        entries,
-    );
-    // ⑤ 合口：COMPUTE 等 AUX；值面 = ye
-    ye.join_after(&safe)
 }
 
 /// gate/up → silu·mul → down 的**波表寻址**版（刀 B；AWQ 两波专用）。
@@ -2604,8 +2676,8 @@ fn expert_waves(
             let _ = route;
             if mma {
                 use crate::layers::moe::expert_gemm::{
-                    expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq_jt,
-                    expert_gguf_mmq_jtb, gguf_quant_act_mmq,
+                    expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq_jt, expert_gguf_mmq_jtb,
+                    gguf_quant_act_mmq,
                 };
                 // **多 J 分档档（P8，2026-12-13 W14）**：核内按本专家行数选列窗
                 // （72/136/208），热专家的权重块只读一遍。P7 的单 J 档在
@@ -2628,12 +2700,28 @@ fn expert_waves(
                 let run = |w: &TensorOps, ty, rows: usize, cols: usize| {
                     if ty == crate::formats::gguf::GgmlTy::Iq4Xs {
                         expert_gguf_mmq_jtb(
-                            w, ty, &xq_gate, &bounds, &ids, entries, m_pad, rows, cols,
+                            w,
+                            ty,
+                            &xq_gate,
+                            &bounds,
+                            &ids,
+                            entries,
+                            m_pad,
+                            rows,
+                            cols,
                             paged.slots,
                         )
                     } else {
                         expert_gguf_mmq_jt(
-                            w, ty, &xq_gate, &bounds, &ids, entries, m_pad, rows, cols,
+                            w,
+                            ty,
+                            &xq_gate,
+                            &bounds,
+                            &ids,
+                            entries,
+                            m_pad,
+                            rows,
+                            cols,
                             paged.slots,
                             owl_kernels::family::gguf::EXPERT_MMQ_J_MID,
                         )
@@ -2643,8 +2731,7 @@ fn expert_waves(
                 let up = run(&slot.up, tys.up, spec.intermediate, spec.hidden);
                 let act = silu_mul(&gate, &up);
                 // down 的 A 是中间结果（dispatch 序）⇒ 重新量化一次
-                let xq_down =
-                    gguf_quant_act_mmq(&act, entries, m_pad, spec.intermediate, tys.down);
+                let xq_down = gguf_quant_act_mmq(&act, entries, m_pad, spec.intermediate, tys.down);
                 // down 按型选档（同 `run` 的律）：IQ4_XS 走多档，其余保持 J=72。
                 return if tys.down == crate::formats::gguf::GgmlTy::Iq4Xs {
                     expert_gguf_mmq_jtb(
@@ -2691,11 +2778,34 @@ fn expert_waves(
                         xq_rows: usize| {
                 if disp {
                     expert_gguf_gemm_disp(
-                        w, ty, off, sr, xq, entries, xq_rows, rows, cols, cols, paged.slots, 0, rows,
+                        w,
+                        ty,
+                        off,
+                        sr,
+                        xq,
+                        entries,
+                        xq_rows,
+                        rows,
+                        cols,
+                        cols,
+                        paged.slots,
+                        0,
+                        rows,
                     )
                 } else {
                     expert_gguf_gemm(
-                        w, ty, off, sr, xq, entries, rows, cols, cols, paged.slots, 0, rows,
+                        w,
+                        ty,
+                        off,
+                        sr,
+                        xq,
+                        entries,
+                        rows,
+                        cols,
+                        cols,
+                        paged.slots,
+                        0,
+                        rows,
                     )
                 }
             };
@@ -5692,71 +5802,6 @@ mod gpu_tests {
                 res_slot[x]
             );
         }
-    }
-
-    /// **刀 B 门**：AWQ **两波 GEMM**（命中波 ‖ copy 支流 → join → 缺失波）与
-    /// 全驻留 bank **逐位一致**。
-    ///
-    /// 形状判据：`entries = T·K = 6 ≤ slots = 6` ⇒ 走**单波**分支（两波档的
-    /// 前提），且 `slots < E` ⇒ 一定不是全驻留 —— 于是同一条路径同时有
-    /// 命中槽与缺失槽（copy 支流上真有活）。
-    #[tokio::test]
-    async fn awq_two_wave_matches_all_resident() {
-        if !testkit::gpu_enabled() {
-            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
-            return;
-        }
-        const H: usize = 256;
-        const I: usize = 128;
-        const E: usize = 8;
-        const K: usize = 6;
-        const T: usize = 3;
-        const TOPK: usize = 2;
-        assert!(T * TOPK <= K, "本门要求单波（entries ≤ slots）");
-        assert!(K < E, "本门要求 K < E（否则走全驻留、两波档不可达）");
-        let mut gpu = testkit::gpu_client().await;
-        let (_, all) = awq_fixture(&mut gpu, E, E, I, H).await;
-        let (_, waves) = awq_fixture(&mut gpu, E, K, I, H).await;
-
-        let spec = MoeSpec::new(H, E, TOPK, I, 128, true).unwrap();
-        let router: Vec<f32> = (0..E * H)
-            .map(|i| ((i as f32 + 11.0) * 0.019).sin() * 0.05)
-            .collect();
-        let x: Vec<f32> = (0..T * H)
-            .map(|i| ((i as f32 + 5.0) * 0.013).cos() * 0.5)
-            .collect();
-        let rt = TensorOps::from_host(Dtype::F32, vec![E, H], &f32b(&router));
-        let xt = TensorOps::from_host(Dtype::F16, vec![T, H], &h16(&x));
-
-        let ps_all = PagedSpec::new_awq(E, E).unwrap();
-        let ps_k = PagedSpec::new_awq(E, K).unwrap();
-        // 连跑两轮：第二轮只有少数 miss（命中波变宽），两波都要正确。
-        for round in 0..2 {
-            let a = routed_forward_paged(spec, &xt, &rt, &all, &ps_all);
-            assert!(!a.is_poisoned(), "all-resident 毒化: {:?}", a.err);
-            let b = routed_forward_paged(spec, &xt, &rt, &waves, &ps_k);
-            assert!(!b.is_poisoned(), "两波 毒化: {:?}", b.err);
-            let ab = eval_ops(a.step(), &mut gpu).await.expect("eval all");
-            let bb = eval_ops(b.step(), &mut gpu).await.expect("eval two-wave");
-            let mut want = vec![0u8; T * H * 2];
-            let mut got = vec![0u8; T * H * 2];
-            gpu.dtoh(&ab, &mut want).await.unwrap();
-            gpu.dtoh(&bb, &mut got).await.unwrap();
-            let diff = want
-                .chunks_exact(2)
-                .zip(got.chunks_exact(2))
-                .filter(|(a, b)| a != b)
-                .count();
-            eprintln!(
-                "[awq-two-wave] round {round}: 逐元素不一致 {diff} / {}",
-                want.len() / 2
-            );
-            assert_eq!(
-                want, got,
-                "AWQ 两波 vs K=E 全驻留不逐位一致（round {round}）"
-            );
-        }
-        eprintln!("[awq-two-wave] K={K} E={E} T={T}: 两轮均与 K=E 逐位一致");
     }
 
     /// **LFU vs LRU 召回门**（合成偏斜路由）：E=32/K=4/top-2，热专家固定 4 个、
