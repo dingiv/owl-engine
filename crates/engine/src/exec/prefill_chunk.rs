@@ -657,8 +657,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 边界用 EOS 填充，与 vLLM 的 `context` 初始化同义）。
         // `emb` 是**设备块**（查表核直读 pinned host 表）；`state` 是 StatePool
         // 的 conv 状态叶，`slots` 与 GDN 同源（同一个序列槽号）。
-        let (ple_emb, ple_state, ple_slots) = match self.ple.as_ref() {
-            None => (None, None, None),
+        let (ple_emb, ple_emb_blk, ple_state, ple_slots) = match self.ple.as_ref() {
+            None => (None, None, None, None),
             Some(rt) => {
                 let need = rt.context_len();
                 if host.prompt_ids.len() < base {
@@ -677,7 +677,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     context.extend(std::iter::repeat_n(eos, need - base));
                     context.extend_from_slice(&host.prompt_ids[..base]);
                 }
-                let emb = {
+                let (emb, emb_blk) = {
                     let face = self.graphs.session.face_mut();
                     rt.emb(face, ids, &context).await?
                 };
@@ -689,7 +689,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         what: "PLE: 池未附加 conv 状态（qwen4_ple 与 enable_ple 不同源？）".into(),
                     })?;
                 let slots = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[gdn_slot_v as f32]));
-                (Some(emb), Some(state), Some(slots))
+                (Some(emb), Some(emb_blk), Some(state), Some(slots))
             }
         };
         let ple_run = match (ple_emb, ple_state, ple_slots) {
@@ -1283,6 +1283,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     face.free(&[hfb.id]).await?;
                 }
                 face.free(&arena1).await?; // E2a:中间块归池(每 chunk 零净增)
+                // **PLE 查表结果本 chunk 用毕即还**（C 线移植）：`PleTable::emb`
+                // 每次 `face.alloc` 一块 `[T, E]` f16（1024 tok ≈ 4 MiB），旧实现
+                // 只把它塞进 `ctx.ple` 就再没人还 ⇒ N4 实测**每 turn 漏 1 块**。
+                // 归还的是**设备块 id**（`emb()` 的第二个返回值），不是声明节点号。
+                if let Some(blk) = ple_emb_blk {
+                    face.free(&[blk]).await?;
+                }
             }
 
             // B7(2026-10-15):末块也记 `prefill.chunk`(中间块/桶路都有;此处缺行
@@ -1548,6 +1555,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     face.free(&[mh.id]).await?;
                 }
                 face.free(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
+                // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
+                // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
+                if let Some(blk) = ple_emb_blk {
+                    face.free(&[blk]).await?;
+                }
             }
             mrec("prefill.chunk", t_chunk.elapsed());
             if t_ext > std::time::Duration::ZERO {

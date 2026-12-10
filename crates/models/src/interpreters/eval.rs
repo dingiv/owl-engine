@@ -357,11 +357,35 @@ where
         // 池**无论成败都要抽干**:错误路径不抽 = 缓存块被遗弃而 server 仍认
         // 它们 owned(真漏显存)。主路错优先(池错只降级不掩盖)。
         let flushed = ctx.flush_pool().await;
-        let root = match (r, flushed) {
-            (Ok(root), Ok(())) => root,
-            (Ok(_), Err(e)) => return Err(e),
-            (Err(e), _) => return Err(e),
+        let r = match (r, flushed) {
+            (Ok(root), Ok(())) => Ok(root),
+            (Ok(_), Err(e)) => Err(e),
+            (Err(e), _) => Err(e),
         };
+        // **失败不留尸**（C 线 8034ac0a 移植；与 `eval_ops_multi_env` 同口径）：
+        // 早期 return 会让本次求值在竞技场里新分配的块**整套泄漏** —— 根没人接手、
+        // 调用方也拿不到候选表。真机现场：被 `store` 资源耗尽拒掉的 turn 每次漏
+        // 4~8 块（`owl_hc_norm_concat_f16` 单块 16 MiB、`ple.emb` 4 MiB …），池被
+        // 漏光后**永不恢复**（后续请求全部 0 输出，15 点矩阵后 10 点全废）。
+        // 归还是 best-effort：主错误优先，归还失败只记 warn（不掩盖原错）。
+        if let Err(e) = r {
+            let mut cand: Vec<u64> = std::mem::take(&mut ctx.arena);
+            cand.retain(|id| ctx.arena_set.contains(id));
+            cand.sort_unstable();
+            cand.dedup();
+            if !cand.is_empty() {
+                if let Err(fe) = ctx.face.free(&cand).await {
+                    owl_shared::log_warn!(
+                        "eval",
+                        "失败清理:归还竞技场 {} 块失败（不掩盖原错）：{fe}",
+                        cand.len()
+                    );
+                }
+            }
+            return Err(e);
+        }
+        // 判据：`Err` 已在上面提前返回 ⇒ 此处必为 `Ok`（结构上不可失败）。
+        let root = r.expect("scoped eval: 错误分支已 return");
         let mut candidates = std::mem::take(&mut ctx.arena);
         // **候选表去重**(2026-10-20):块 id 会被**池复用**(同一 eval 内先还后取)
         // ⇒ 同一个 id 可能在 `arena` 里出现两次(前一条命 + 后一条命)。

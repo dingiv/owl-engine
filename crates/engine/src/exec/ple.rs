@@ -251,12 +251,16 @@ impl PleRuntime {
     }
 
     /// 行号 → `emb [T, E]` f16 设备块（查表核读 pinned host 表）。
+    ///
+    /// 返回 `(查表结果, 设备块 id)`：块由本函数 `face.alloc` 新建，**调用方在
+    /// 用完这一 chunk 后必须 free 那个块 id**（`TensorOps::id()` 是**声明节点号**，
+    /// 不是设备块 id —— 拿它去 free 会是"幽灵归还"；2026-12-14 实测踩过）。
     pub(crate) async fn emb<D: DeviceClient>(
         &self,
         face: &mut D,
         tokens: &[u32],
         context: &[u32],
-    ) -> Result<TensorOps, ModelError> {
+    ) -> Result<(TensorOps, u64), ModelError> {
         let t = tokens.len();
         let rows = self.row_ids(tokens, context)?;
         let n_ids = rows.len();
@@ -264,11 +268,11 @@ impl PleRuntime {
             .alloc(Dtype::F16, n_ids * self.table.dim(), "ple.emb")
             .await?
             .view(Dtype::F16, 2);
+
         self.write_emb(face, &rows, &out, t).await?;
-        Ok(TensorOps::of_block(
+        Ok((
+            TensorOps::of_block(out.id, Dtype::F16, vec![t, self.embed_dim()]),
             out.id,
-            Dtype::F16,
-            vec![t, self.embed_dim()],
         ))
     }
 
@@ -388,6 +392,12 @@ impl PleRuntime {
             self.probe_emb(face, rows, &ids, &ids_bytes, out, host)
                 .await?;
         }
+        // **本 chunk 用毕即还 `ple.ids`**（2026-12-13 定谳，C 线移植）：`htod` 每次
+        // 调用都新分配一块行号，旧实现从不归还 —— N4 实测**每 turn 92 块**
+        //（`ple.ids ×92 / 82 KiB`，2048-token prefill 的查表调用数）。
+        // `free` 是**流序**的（消费 kernel 已入队、同流保序）⇒ 紧跟 launch 之后
+        // 归还不需要额外同步，也不会被后续 kernel 读到。
+        face.free(&[ids.id]).await?;
         Ok(())
     }
 

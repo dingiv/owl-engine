@@ -1218,9 +1218,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     // 负责，且草稿源路径只有标称档那么多位（旧 C 同款分家）。
                     // 开关 = `spec.lookup_skip_propose`（与 DFlash2 的接管共用一个
                     // 旋钮：两族都在"后缀就是草稿源"时才允许跳过草稿计算）。
+                    let widened = depth > self.device.dev.spec_rt.depth();
                     let pred_takeover = PROPOSE_SHORT
+                        && !widened
                         && self.device.dev.spec_rt.lookup_skip_propose
-                        && depth == self.device.dev.spec_rt.depth()
                         && lookup.as_ref().is_some_and(|p| {
                             crate::exec::lookup::LookupProposal::takeover_expected(
                                 crate::exec::lookup::LookupCfg::from_runtime(
@@ -1229,15 +1230,23 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                                 p,
                             )
                         });
+                    // **宽窗口档的链步也归零**（C 线 §6.2 移植）：被 lookup 拉宽的
+                    // 轮，草稿全部由后缀供，跑链步（每步一次完整草稿层前向）纯属
+                    // 白算。宽轮必须由后缀铺面 —— `acquire_drafts` 的 `wide_ok` 与
+                    // 这里同一个谓词；提案意外缺席时退化"重复首枚"（只丢一轮 AL）。
+                    let short = pred_takeover || widened;
                     if pred_takeover {
                         mcnt("spec.propose.short_takeover", 1);
                     }
+                    if widened {
+                        mcnt("spec.propose.wide_short", 1);
+                    }
                     let ts = std::time::Instant::now();
                     let mut d = self
-                        .qwen4_mtp_propose_round(q4, m, &toks, pos, depth, pred_takeover)
+                        .qwen4_mtp_propose_round(q4, m, &toks, pos, depth, short)
                         .await?;
                     t_propose += ts.elapsed();
-                    if pred_takeover {
+                    if short {
                         // 短族只出了 1 枚真草稿 ⇒ 用**同一份提案**铺满 depth 位；
                         // 提案意外缺席时退化"重复那一个 token"（下一轮 verify 照常拒，
                         // 绝不留洞）。独立 tag：与宽档回退分开计数（2026-12-14 教训：

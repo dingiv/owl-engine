@@ -1206,9 +1206,20 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             if let Some(p) = self.dflash_lookup_for_tail(&[])? {
                 let cfg = crate::exec::lookup::LookupCfg::from_runtime(&self.device.dev.spec_rt);
                 let agree = p.valid > 0 && drafts.first() == p.tokens.first();
-                if p.is_strong(cfg) || (cfg.agree > 0 && agree) {
+                // **拉宽轮**（C 线 §6.2 移植）：本轮 depth 高于标称档时，草稿源
+                //（stored / 首轮 eager / MTP）只产标称档那么多位 ⇒ 必须由后缀铺满，
+                // 否则尾部只能填重复值（能跑但对 AL 是负的）。判据 = 与
+                // `plan_round_window` 同一个 `widen_eligible`（弱命中也算"本轮是被
+                // 后缀拉宽的"）。`depth_max=0` 档 `widened` 恒 false ⇒ 行为不变。
+                let widened = depth > self.device.dev.spec_rt.depth();
+                let wide_ok = widened
+                    && p.widen_eligible(cfg, self.device.dev.spec_rt.depth_max());
+                if p.is_strong(cfg) || (cfg.agree > 0 && agree) || wide_ok {
                     mcnt("spec.lookup.take", 1);
                     mcnt("spec.lookup.take_len", p.valid as u64);
+                    if wide_ok && !p.is_strong(cfg) {
+                        mcnt("spec.lookup.take.wide", 1);
+                    }
                     drafts = p.full_drafts(depth);
                 }
             }

@@ -1871,6 +1871,13 @@ impl Linear {
                 .arg_usize(n_pack)
                 .arg_usize(g)
                 .with_shape(Dtype::F16, vec![m, n_pack]);
+            // **恒等拷贝消掉**（C 线刀2 移植）：`marlin_n_pack` 是直通（"打包档 =
+            // out_dim；pad 路线废案"）⇒ `n_pack == out_dim` 时这条 `narrow_strided`
+            // 只是把同一块按同样 stride 复制一遍 = **纯多余的图节点**。
+            // 只有未来真出现 `n_pack > out_dim`（pad 档）才需要切片。
+            if n_pack == self.out_dim {
+                return gemm;
+            }
             return narrow_strided(&gemm, m, n_pack, 0, self.out_dim, vec![m, self.out_dim]);
         }
         if let (Some(g), Some(qw), Some(sc), Some(ws), Some(ctmp)) =
@@ -1940,6 +1947,10 @@ impl Linear {
                 if bf16_act { Dtype::BF16 } else { Dtype::F16 },
                 vec![m, n_pack],
             );
+            // 同上：`n_pack == out_dim` 时切片是恒等拷贝（省一发派发税）。
+            if n_pack == self.out_dim {
+                return marlin;
+            }
             return narrow_strided(&marlin, m, n_pack, 0, self.out_dim, vec![m, self.out_dim]);
         }
         xs.matmul_nt(&self.w.decl())
