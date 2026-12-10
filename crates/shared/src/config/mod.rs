@@ -88,7 +88,7 @@
 //! | ~~spec~~ | *(q_alpha / q_floor / q_host 2026-11-17 退役：q 默认值已定谳，收成引擎常数；标定 dump 迁 `[probes] q_dump`)* |
 //! | spec | mtp_window / mtp_sink | usize / 0、64(MTP 草稿读视图;0 = full) |
 //! | spec | mtp_window_min_ctx | usize / 0(短 ctx 不压缩的门槛) |
-//! | spec | adaptive_depth / depth_min / depth_switch_ctx / adaptive_min_tpr | flag / false、3、49152、3.0(MTP 两档图族 + T1b 门) |
+//! | spec | adaptive_depth / depth_min / depth_max / depth_switch_ctx / adaptive_min_tpr | flag / false、3、0、49152、3.0(MTP 多档图族 + T1b 门；depth_max = 长窗口上限) |
 //! | spec | degrade_after / probe_every | usize / 6、8(降级首探窗口;旧 64 = 长尾税) |
 //! | sampling | mode | SamplerMode 枚举("greedy"\\|"sampling")/ sampling |
 //! | sampling | temp / topk / topp / rep_penalty | 1.0 / 20 / 0.95 / 1.0 |
@@ -1753,6 +1753,21 @@ pub struct SpecCfg {
     /// 省的是 D2H 等待（`spec.propose.read_sel`）而不是 GPU 计算。
     /// 前提 `lookup = true`；缺省 false（旧档逐字节不变）。
     pub lookup_skip_propose: bool,
+    /// **拉宽（跳顶档）门槛**：后缀命中 `match_len >= lookup_widen_min` 时本轮 verify
+    /// 走 `spec.depth_max` 档。`0` = 旧语义（需命中盖满顶档 `match_len >= depth_max`）。
+    /// 2026-12-14 实测：边际一行只值 0.289 ms（T=3 8.97 / T=8 10.41 ms 同 build），
+    /// 而一个 token 值 ~3.8 ms ⇒ 放宽只要够准就是正期望（Strata `lookup_max_t=12` 同型）。
+    ///
+    /// `Option` + `skip_serializing_if`：**不进 full schema** ⇒ 旧配置档不必补键
+    /// （`check_explicit_complete` 的自然豁免）；`None` = 旧语义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_widen_min: Option<usize>,
+    /// **lookup 接管草稿头（二选一档）**：强后缀命中（`match_len >=
+    /// lookup_nstrong`）时**跳过 DFlash2 的收割面**（不读 `sel` 槽），草稿
+    /// 直接用后缀的后继 token（不足 depth 位按提案周期补齐）；未命中仍走
+    /// DFlash2（含既有融合档）。propose 图**仍然发射**（草稿 KV 链依赖它），
+    /// 省的是 D2H 等待（`spec.propose.read_sel`）而不是 GPU 计算。
+    /// 前提 `lookup = true`；缺省 false（旧档逐字节不变）。
     /// **MTP 草稿注意力的滑动窗口(token;0 = 关闭,走全上下文)**。
     /// 只作用于 MTP draft 的读;target verify 始终全上下文。
     /// 页粒度由运行时按 `StatePool::geom.page` 向上取整;启动日志打印
@@ -1779,6 +1794,20 @@ pub struct SpecCfg {
     pub adaptive_depth: bool,
     /// 自适应档的下限 depth（仅 `adaptive_depth = true` 时生效）。
     pub depth_min: usize,
+    /// **长窗口上限 depth**（0 = 关闭变宽 = 旧行为）。
+    ///
+    /// 与 `depth_min` 一起把「窗口形态」做成三段：`depth_min ..= depth_max`。
+    /// `depth` 仍是**标称档**（`propose` 图族只捕这一档）；`depth_max` 只让
+    /// `verify`/`fold` 多捕更高几档，运行期由 **lookup 强命中**（`match_len >=
+    /// `lookup_nstrong`）把本轮窗口拉宽到「不超过 `match_len` 的最大已捕档」，
+    /// 拉宽的轮**跳过 propose**（草稿全由后缀提供，见 `spec.propose.skip_long`）。
+    ///
+    /// 前提：`adaptive_depth = true` 且 `depth_min <= depth <= depth_max`；
+    /// 只服务 MTP（DFlash2 的 propose 图按 ring 捕获，不参与本机制）。
+    ///
+    /// `Option` + `skip_serializing_if`：**不进 full schema** ⇒ 旧配置档不必补键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_max: Option<usize>,
     /// 切档 ctx 阈值（token 位置；`pos >= depth_switch_ctx` 用 `depth_min`）。
     pub depth_switch_ctx: usize,
     /// T1b 滚动降档门：窗口 `tokens/round = m+1` 低于它即回 `depth_min`。
@@ -2552,6 +2581,7 @@ impl Default for SpecCfg {
             lookup_nstrong: 6,
             lookup_agree: 0,
             lookup_skip_propose: false,
+            lookup_widen_min: None,
             mtp_window: 0,
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
@@ -2559,6 +2589,7 @@ impl Default for SpecCfg {
             mtp_draft_vocab: MtpDraftVocab::Auto,
             adaptive_depth: false,
             depth_min: 3,
+            depth_max: None,
             depth_switch_ctx: 49152,
             adaptive_min_tpr: 3.0,
             degrade_after: 6,
@@ -3590,7 +3621,29 @@ impl OwlConfig {
             if self.spec.depth_min == 0 {
                 return Err("[spec] adaptive_depth = true 但 depth_min = 0".to_string());
             }
-            if self.spec.depth_min >= self.spec.depth {
+            // 变宽档（`depth_max > 0`）允许 `depth_min == depth`（标称档 = 下限，
+            // 只往上长）；不变宽时保持旧的严格两档语义，免得旧档形状漂移。
+            let depth_max = self.spec.depth_max.unwrap_or(0);
+            if depth_max > 0 {
+                if self.spec.depth_min > self.spec.depth {
+                    return Err(format!(
+                        "[spec] depth_min = {} 必须 <= depth = {}（depth_max 档）",
+                        self.spec.depth_min, self.spec.depth
+                    ));
+                }
+                if depth_max < self.spec.depth {
+                    return Err(format!(
+                        "[spec] depth_max = {} 必须 >= depth = {}",
+                        depth_max, self.spec.depth
+                    ));
+                }
+                if depth_max > SPEC_DEPTH_MAX {
+                    return Err(format!(
+                        "[spec] depth_max = {} 超结构上限 {}",
+                        depth_max, SPEC_DEPTH_MAX
+                    ));
+                }
+            } else if self.spec.depth_min >= self.spec.depth {
                 return Err(format!(
                     "[spec] adaptive_depth 需 depth_min < depth（实得 {} >= {}）",
                     self.spec.depth_min, self.spec.depth

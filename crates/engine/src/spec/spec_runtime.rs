@@ -189,6 +189,8 @@ pub(crate) struct SpecRuntime {
     pub adaptive_depth: bool,
     pub depth_min: usize,
     pub depth_switch_ctx: usize,
+    /// **拉宽顶档**（长窗口；0 = 关）。拉宽发生在轮内 ⇒ 容量按 `depth_peak` 算。
+    pub depth_max: usize,
     /// T1b 滚动降档门（tokens/round；仅 adaptive 生效）
     pub adaptive_min_tpr: f32,
     /// DFlash2 lookup-augmented drafting（LABD；仅 DFlash2）
@@ -197,6 +199,8 @@ pub(crate) struct SpecRuntime {
     pub lookup_nmax: usize,
     pub lookup_nstrong: usize,
     pub lookup_agree: usize,
+    /// 拉宽（跳顶档）门槛；0 = 旧语义（需 `match_len >= depth_max`）
+    pub lookup_widen_min: usize,
     /// **强后缀接管草稿头**（二选一档）：命中时跳过 DFlash2 收割面。
     pub lookup_skip_propose: bool,
     /// DFlash2 选择器 walk 策略（AL 消融量具；缺省 conditional）
@@ -472,8 +476,17 @@ impl SpecRuntime {
 
 impl SpecRuntime {
     /// 本档需要预捕获的 depth 列表（升序；无自适应 = 单档）。
+    pub(crate) fn depth_max(&self) -> usize {
+        self.depth_max
+    }
+
+    /// **窗口峰值** = `max(depth, depth_max)`：容量面（块表/准入/ctx 地板）一律按它算
+    pub(crate) fn depth_peak(&self) -> usize {
+        self.depth.max(self.depth_max)
+    }
+
     pub(crate) fn depth_candidates(&self) -> Vec<usize> {
-        depth_candidates_of(self.depth, self.adaptive_depth, self.depth_min)
+        depth_candidates_of(self.depth, self.adaptive_depth, self.depth_min, self.depth_max)
     }
 
     /// 按当前绝对位置选本轮 active depth。
@@ -489,14 +502,25 @@ impl SpecRuntime {
 }
 
 /// 纯函数（单测锚）：需要预捕获的 depth 列表。
-fn depth_candidates_of(depth: usize, adaptive: bool, depth_min: usize) -> Vec<usize> {
-    if depth == 0 {
+fn depth_candidates_of(
+    depth: usize,
+    adaptive: bool,
+    depth_min: usize,
+    depth_max: usize,
+) -> Vec<usize> {
+    // 候选档 = 「阶梯上的两点（或单点）」∪「长窗口顶档」。
+    // 中间档不捕（每档一套图），所以只可能有这三个点。
+    let mut out = if depth == 0 {
         vec![0]
     } else if adaptive && depth_min > 0 && depth_min < depth {
         vec![depth_min, depth]
     } else {
         vec![depth]
+    };
+    if depth > 0 && depth_max >= depth && !out.contains(&depth_max) {
+        out.push(depth_max.min(owl_shared::config::SPEC_DEPTH_MAX));
     }
+    out
 }
 
 /// 纯函数（单测锚）：按绝对位置切档；越界/非法配置一律回上限，不 panic。
@@ -555,6 +579,10 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) depth_min: usize,
     /// 切档 ctx 阈值（pos >= 阈值用下限）
     pub(crate) depth_switch_ctx: usize,
+    /// 拉宽顶档（0 = 关）
+    pub(crate) depth_max: usize,
+    /// 拉宽门槛（0 = 旧语义）
+    pub(crate) lookup_widen_min: usize,
     /// T1b 滚动降档门（tokens/round；仅 adaptive 生效）
     pub(crate) adaptive_min_tpr: f32,
     /// DFlash2 lookup-augmented drafting（LABD；仅 DFlash2）
@@ -1335,6 +1363,8 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     };
     Ok(SpecRuntime {
         depth,
+        depth_max: inp.depth_max,
+        lookup_widen_min: inp.lookup_widen_min,
         mode,
         drafter,
         draft_rope,
@@ -1459,9 +1489,13 @@ mod adaptive_depth_tests {
 
     #[test]
     fn candidates_and_switch_are_monotone() {
-        assert_eq!(depth_candidates_of(3, false, 3), vec![3]);
-        assert_eq!(depth_candidates_of(7, true, 3), vec![3, 7]);
-        assert_eq!(depth_candidates_of(0, true, 3), vec![0]);
+        assert_eq!(depth_candidates_of(3, false, 3, 0), vec![3]);
+        assert_eq!(depth_candidates_of(7, true, 3, 0), vec![3, 7]);
+        assert_eq!(depth_candidates_of(0, true, 3, 0), vec![0]);
+        // 长窗口顶档：`{depth_min..=depth} ∪ {depth_max}`
+        assert_eq!(depth_candidates_of(2, true, 2, 7), vec![2, 7]);
+        assert_eq!(depth_candidates_of(2, false, 2, 7), vec![2, 7]);
+        assert_eq!(depth_candidates_of(2, true, 1, 7), vec![1, 2, 7]);
         assert_eq!(depth_for_pos_of(7, true, 3, 49152, 0), 7);
         assert_eq!(depth_for_pos_of(7, true, 3, 49152, 49151), 7);
         assert_eq!(depth_for_pos_of(7, true, 3, 49152, 49152), 3);

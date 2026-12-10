@@ -742,6 +742,7 @@ impl EngineKnobs {
                 mtp_draft_vocab: cfg.spec.mtp_draft_vocab,
                 adaptive_depth: cfg.spec.adaptive_depth,
                 depth_min: cfg.spec.depth_min,
+                depth_max: cfg.spec.depth_max.unwrap_or(0),
                 depth_switch_ctx: cfg.spec.depth_switch_ctx,
                 adaptive_min_tpr: cfg.spec.adaptive_min_tpr,
                 lookup: cfg.spec.lookup,
@@ -755,6 +756,7 @@ impl EngineKnobs {
                 lookup_nmax: cfg.spec.lookup_nmax,
                 lookup_nstrong: cfg.spec.lookup_nstrong,
                 lookup_agree: cfg.spec.lookup_agree,
+                lookup_widen_min: cfg.spec.lookup_widen_min.unwrap_or(0),
                 tp_draft: cfg.spec.tp_draft,
             },
             prefix_cache: cfg.store.prefix_cache,
@@ -894,6 +896,8 @@ pub struct DraftCfg {
     pub adaptive_depth: bool,
     /// 自适应档下限 depth
     pub depth_min: usize,
+    /// **长窗口上限 depth**（0 = 不变宽；见 `[spec] depth_max`）
+    pub depth_max: usize,
     /// 切档 ctx 阈值（pos >= 阈值用下限）
     pub depth_switch_ctx: usize,
     /// T1b 滚动降档门（tokens/round）
@@ -916,6 +920,8 @@ pub struct DraftCfg {
     pub lookup_nmax: usize,
     pub lookup_nstrong: usize,
     pub lookup_agree: usize,
+    /// 拉宽门槛（0 = 需 match_len >= depth_max；>0 = 降到该值）——窗宽控制器的主旋钮
+    pub lookup_widen_min: usize,
     /// verify taps 退回 last_hidden(排查开关)
     /// TAPDECL 二分臂(声明期 tapped 不挂输出槽)
     /// **TP 档放行投机**(`[spec] tp_draft`;缺省 false ⇒ `tp.rs` 的 v1 护栏仍拒)
@@ -941,6 +947,7 @@ impl Default for DraftCfg {
             mtp_draft_vocab: owl_shared::config::MtpDraftVocab::Auto,
             adaptive_depth: false,
             depth_min: 3,
+            depth_max: 0,
             depth_switch_ctx: 49152,
             adaptive_min_tpr: 3.0,
             lookup: false,
@@ -954,6 +961,7 @@ impl Default for DraftCfg {
             lookup_nmax: 12,
             lookup_nstrong: 6,
             lookup_agree: 0,
+            lookup_widen_min: 0,
         }
     }
 }
@@ -2080,7 +2088,10 @@ fn fleet_faces(
     let mut n = dflash_rings.saturating_mul(2) + 1;
     for (i, &d) in depths.iter().enumerate() {
         n += d.max(1) + (d + 1);
-        if i > 0 {
+        if i == 0 {
+            // **propose 短族**（2026-12-14 刀 A3）：nominal 档多一套 chain=0 桶
+            n += d + 1;
+        } else {
             n += 1; // 额外 depth 的 verify face
         }
     }
@@ -2732,6 +2743,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             dflash2_dir: cfg.knobs.draft.dflash2_dir.as_deref(),
             mtp_dir: rm.mtp_dir.as_deref(),
             spec: &rm.spec,
+            model: &rm.model,
             dumb: cfg.knobs.draft.dumb,
             draft_kv_dt: if cfg.knobs.draft.kv_quant == owl_models::env::KvQuant::Fp8E4M3 {
                 owl_models::contract::Dtype::F8E4M3
@@ -2746,6 +2758,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             mtp_ring: cfg.knobs.draft.mtp_ring,
             adaptive_depth: cfg.knobs.draft.adaptive_depth,
             depth_min: cfg.knobs.draft.depth_min,
+            depth_max: cfg.knobs.draft.depth_max,
             depth_switch_ctx: cfg.knobs.draft.depth_switch_ctx,
             adaptive_min_tpr: cfg.knobs.draft.adaptive_min_tpr,
             lookup: cfg.knobs.draft.lookup,
@@ -2759,6 +2772,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             lookup_nmax: cfg.knobs.draft.lookup_nmax,
             lookup_nstrong: cfg.knobs.draft.lookup_nstrong,
             lookup_agree: cfg.knobs.draft.lookup_agree,
+            lookup_widen_min: cfg.knobs.draft.lookup_widen_min,
             // 草稿共享的 target 事实(GGUF 草稿声明校验 + 码本行数)
             target: owl_models::formats::gguf::TargetFacts {
                 vocab: rm.spec.vocab,
@@ -2782,7 +2796,6 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             // **草稿头子集档**（`[spec] mtp_draft_vocab`）：boot 建子集头时消费；
             // `full` = 关子集（W22 之前的行为）。
             mtp_draft_vocab: cfg.knobs.draft.mtp_draft_vocab,
-            model: &rm.model,
         },
     )
     .await?;
@@ -2870,12 +2883,16 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRun
     let mut batch_verify = 0usize;
     if spec.depth > 0 {
         for d in spec.depth_candidates() {
-            n += 1; // verify
+            // verify：T≥9 的档要多占一个 slab 档（QSA chunk 的 part 缓冲 ∝ T，
+            // 见 `graph_fleet::plan_verify` 的 slab_mb 注）
+            n += if d >= 8 { 2 } else { 1 };
             n += 1; // fold（单图覆盖全部 rows）
             // Qwen4 内建 MTP 的草稿步是 **eager**（未入图，L0 阶段）⇒ 不预留
             // propose 图族；否则每档白扣 (d+1)×64 MiB 的捕获 slab。
+            // Qwen4 内建 MTP 的草稿步是 **eager**（未入图）⇒ 不预留 propose 图族；
+            // 其余 Mtp 档（GGUF/外部头）逐档要 (d+1) 张。长窗口档也一样。
             if spec.mode == SpecMode::Mtp && !spec.is_qwen4_mtp() {
-                n += d + 1; // propose 族
+                n += d + 1; // propose 族（逐档，见 graph_fleet 注）
             }
             if spec.is_qwen4_mtp() {
                 n += 3; // 草稿步桶形图（t = 1..=3）

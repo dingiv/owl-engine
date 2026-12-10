@@ -30,6 +30,10 @@ pub(crate) struct LookupCfg {
     pub nmax: usize,
     pub nstrong: usize,
     pub agree: usize,
+    /// 拉宽（跳顶档）所需的后缀命中长度；**0 = 沿用旧语义 `>= depth_max`**。
+    /// 2026-12-14：边际一行实测只有 0.289 ms（trace: T=3 8.97 / T=8 10.41），
+    /// 而一个 token 值 ~3.8 ms ⇒ 只要放宽的命中够准，放宽就是正期望。
+    pub widen_min: usize,
 }
 
 impl LookupCfg {
@@ -39,6 +43,7 @@ impl LookupCfg {
             nmax: rt.lookup_nmax,
             nstrong: rt.lookup_nstrong,
             agree: rt.lookup_agree,
+            widen_min: rt.lookup_widen_min,
         }
     }
 }
@@ -76,6 +81,51 @@ impl LookupProposal {
             out.push(self.tokens[i % n]);
         }
         out
+    }
+
+    /// **拉宽判据**（唯一的谓词，`plan_round_window` 与 `acquire_drafts` 共用）：
+    /// `match_len >= widen_min`（`widen_min == 0` ⇒ 门槛 = `depth_max`，即旧语义）。
+    /// 与 `is_strong` 分开：`is_strong` 是"接管草稿头"的判据，这里是"值得占宽窗口"。
+    pub(crate) fn widen_eligible(&self, cfg: LookupCfg, depth_max: usize) -> bool {
+        if self.valid == 0 || depth_max == 0 {
+            return false;
+        }
+        let thr = if cfg.widen_min > 0 {
+            cfg.widen_min.min(depth_max)
+        } else {
+            depth_max
+        };
+        self.match_len >= thr
+    }
+}
+
+/// **本轮 verify 窗口的宽度选择**（长窗口机制的纯函数核，单测锚）。
+///
+/// 输入都是显式事实，不含隐状态：
+/// - `base` = 阶梯/ctx 已经给出的档（`depth_for_pos` 或降档后的 `depth_min`）；
+/// - `depth_max` = 预捕获的上限（0 或 <= `base` ⇒ 不变宽）；
+/// - `match_len` = 后缀命中的长度（调用方已过 `is_strong` 门）。
+///
+/// 语义：**只跳到顶档，且要求命中盖满它** —— `match_len >= depth_max` 才用
+/// `depth_max`，否则留在 `base`。两个理由：
+/// 1. 预捕档集 = `{depth_min..=depth} ∪ {depth_max}`（中间档不捕，省 ~64MiB/图），
+///    所以返回值必须**恰好**落在这两个点之一，不能按 `match_len` 逐级取；
+/// 2. 长窗口的收益是「一次换满更多 token」，半截窗口只是多付小钱 ⇒ 宁可不动。
+pub(crate) fn widen_depth(
+    base: usize,
+    depth_max: usize,
+    match_len: usize,
+    widen_min: usize,
+) -> usize {
+    let thr = if widen_min > 0 {
+        widen_min.min(depth_max)
+    } else {
+        depth_max
+    };
+    if depth_max > base && match_len >= thr {
+        depth_max
+    } else {
+        base
     }
 }
 
@@ -164,7 +214,34 @@ mod tests {
             nmax,
             nstrong: nmin,
             agree: 0,
+            widen_min: 0,
         }
+    }
+
+    #[test]
+    fn widen_is_monotone_and_bounded() {
+        // 关变宽 ⇒ 恒 base
+        assert_eq!(widen_depth(2, 0, 12, 0), 2);
+        // 弱命中（不越过 base）⇒ base
+        assert_eq!(widen_depth(2, 4, 1, 0), 2);
+        assert_eq!(widen_depth(2, 4, 2, 0), 2);
+        // 命中盖满顶档才跳（中间档不捕，绝不返回未捕档）
+        assert_eq!(widen_depth(2, 4, 3, 0), 2);
+        assert_eq!(widen_depth(2, 4, 4, 0), 4);
+        assert_eq!(widen_depth(2, 4, 9, 0), 4);
+        // 从更低的 base 长上来（阶梯降档态）
+        assert_eq!(widen_depth(2, 7, 6, 0), 2);
+        assert_eq!(widen_depth(2, 7, 7, 0), 7);
+        // depth_max <= base（关/非法）⇒ base
+        assert_eq!(widen_depth(4, 4, 9, 0), 4);
+        // widen_min > 0：门槛降到 widen_min（拉宽更积极）
+        assert_eq!(widen_depth(2, 7, 3, 4), 2);
+        assert_eq!(widen_depth(2, 7, 4, 4), 7);
+        // widen_min > depth_max ⇒ 夹到 depth_max ⇒ **与旧语义等价**（不是关死）
+        assert_eq!(widen_depth(2, 7, 7, 9), 7);
+        assert_eq!(widen_depth(2, 7, 6, 9), 2);
+        // widen_min 低于 nstrong 也允许（拉宽与"接管草稿头"是两个判据）
+        assert_eq!(widen_depth(2, 7, 2, 2), 7);
     }
 
     #[test]
