@@ -369,6 +369,7 @@ impl Qwen4Cfg {
 /// - 最终 HC mixer 不在 `layers.*` 下，走 [`Self::global_key`]。
 ///
 /// 未知局部键 = 显式 panic（声明期错误；不允许静默拼错键）。
+#[derive(Clone)]
 pub struct Qwen4Convention {
     base: String,
 }
@@ -476,6 +477,11 @@ impl Qwen4Convention {
 }
 
 impl Qwen4Convention {
+    /// 是否「字面 `mtp`」前缀（检查点目录档 = AWQ/safetensors 的 MTP 形态）
+    pub fn is_literal_mtp(&self) -> bool {
+        self.base == "mtp"
+    }
+
     /// **MTP 层内键**（`mtp.layers.0.{sub}{local}{suffix}`）—— 与 `layer_key`
     /// 同一套 `layer_parts` 规则，只换 base（检查点前缀是字面 `mtp.`）。
     pub(crate) fn mtp_layer_key(local: &str) -> String {

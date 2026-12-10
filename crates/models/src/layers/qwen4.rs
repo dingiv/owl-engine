@@ -1095,6 +1095,22 @@ impl Qwen4Model {
         self.final_hidden_from_streams(&streams, ctx.tokens, ctx)
     }
 
+    /// **挂 MTP 的专家 PagedRuntime**（AWQ 档：`mtp.layers.0.mlp.experts.*` 的 K=E bank）。
+    ///
+    /// 与主干的 `attach_paged` 分开：MTP 的 bank 是**第二份**（不同前缀、1 层），
+    /// 由引擎在 `attach_paged` 之后单独建、单独挂。
+    pub fn attach_mtp_paged(&mut self, rt: crate::layers::moe::paged::PagedRuntime) -> Result<(), ModelError> {
+        let mtp = self.mtp.as_mut().ok_or_else(|| ModelError::Msg(
+            "Qwen4Model::attach_mtp_paged: 模型未建 MTP 头（装载时 ctx.mtp=false）".into(),
+        ))?;
+        mtp.attach_paged(rt)
+    }
+
+    /// **MTP 声明的专家档**（`build_mtp_with` 时给的那份；None = 非 paged 档）。
+    pub fn mtp_paged_spec(&self) -> Option<crate::layers::moe::paged::PagedSpec> {
+        self.mtp.as_ref().and_then(|m| m.paged_spec())
+    }
+
     /// **MTP 的 `h` 出口**（2026-12-13 W19；llama.cpp `t_h_nextn`）：
     /// 末层 4-stream 残差在 **final mixer 之前** 展平成 `[T, hc*H]`
     /// （stream-major：`h[t, c*H + i] = stream_c[t, i]`）。
@@ -1335,6 +1351,30 @@ impl Qwen4Model {
         src: crate::module::PlanSource<'_>,
         paged: Option<&paged::PagedSpec>,
     ) -> Result<(), ModelError> {
+        // GGUF 语义：MTP 块 = trunk 层号（`blk.{trunk}.nextn.*`）
+        let keys = Qwen4Convention::new(self.keys.base());
+        let layer = cfg.text.layer_types.len();
+        self.build_mtp_with(cfg, keys, layer, src, paged)
+    }
+
+    /// **MTP 构造（键约定/块号显式）**：AWQ 档的检查点把 MTP 放在**字面 `mtp.`** 下
+    /// （`mtp.layers.0.*` + `mtp.{front}.weight`）⇒ 传 `Qwen4Convention::new("mtp")`
+    /// 与块号 0 即可（2026-12-14 实测：与权重索引逐键对齐）。
+    pub fn build_mtp_with(
+        &mut self,
+        cfg: &Qwen4Cfg,
+        keys: Qwen4Convention,
+        mtp_layer: usize,
+        src: crate::module::PlanSource<'_>,
+        paged: Option<&paged::PagedSpec>,
+    ) -> Result<(), ModelError> {
+        // 检查点目录档（AWQ/safetensors）的输入面是 `mtp.fc_embedding/fc_hidden` 形态；
+        // GGUF 是 `mtp.nextn.eh_proj`。判据 = 键前缀（base == "mtp" 即目录档）。
+        let front_kind = if keys.is_literal_mtp() {
+            crate::layers::qwen4_mtp::MtpFrontKind::Hf
+        } else {
+            crate::layers::qwen4_mtp::MtpFrontKind::Gguf
+        };
         if self.mtp.is_some() {
             return Err(ModelError::Msg(
                 "Qwen4Model::build_mtp: MTP 已建过（幂等拒；重复调用会双份显存）".into(),
@@ -1354,15 +1394,16 @@ impl Qwen4Model {
             act_silu: t.gdn.output_gate_type == "silu",
             split_proj: true,
         };
-        let mtp = crate::layers::qwen4_mtp::Qwen4Mtp::new_src(
+        let mtp = crate::layers::qwen4_mtp::Qwen4Mtp::new_src_kind(
             t,
             src,
-            Qwen4Convention::new(self.keys.base()),
-            t.layer_types.len(),
+            keys,
+            mtp_layer,
             LayerKind::IndexedAttention,
             moe,
             gdn_options,
             paged,
+            front_kind,
         )?;
         self.mtp = Some(mtp);
         Ok(())

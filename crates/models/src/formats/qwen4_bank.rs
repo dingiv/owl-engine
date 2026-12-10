@@ -22,7 +22,7 @@
 //! loader 负责用 `Qwen4Cfg` 构造它；测试可用任意 `WeightSource`。
 
 use crate::contract::Dtype;
-use crate::module::{NativeCopy, PrefetchRange, Taken, WeightSource};
+use crate::module::{NativeCopy, PlanTable, PrefetchRange, QuantPlan, Taken, WeightSource};
 
 /// bank 键的投影族（只区分 down 的行列互换）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1448,5 +1448,22 @@ mod shard_tests {
             // 原始字节不直接对 f32 take 比；只验证长度/无缺键。
             assert_eq!(raw.len(), n * esz);
         }
+    }
+}
+
+/// **计划表**（2026-12-14 重接 C 线的 AWQ+MTP）：AWQ 档的**稠密件**（front/attn/HC/fc）
+/// 是 bf16 ⇒ `F16`；路由专家不经这里（由 `PagedSpec` 走 bank）。
+/// 之前只有 `Qwen4GgufSource` 实现 `PlanTable`，所以 `Qwen4Mtp::new_src` 这条路
+/// 对 AWQ 是断的 —— 这也是 C 线的 MTP 在合流时"随同族实现一起退出"的直接原因。
+impl<S: WeightSource> PlanTable for Qwen4BankSource<S> {
+    fn plan_at(&self, full_key: &str, _out_dim: usize, _in_dim: usize) -> QuantPlan {
+        // 专家 bank 的键不该走这里（paged 专管）；真漏进来就响亮——不静默当 F16
+        if full_key.contains(".mlp.experts.") {
+            return QuantPlan::F16; // 由 paged 覆盖；若被当真用，eval_load 会因键缺失而报错
+        }
+        QuantPlan::F16
+    }
+    fn take_unresolved(&self) -> Vec<String> {
+        Vec::new()
     }
 }

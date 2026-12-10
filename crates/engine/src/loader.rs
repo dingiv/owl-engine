@@ -1262,9 +1262,27 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             }
             qmodel.attach_paged(runtime)?;
         }
-        // **MTP 的专家 bank**：GGUF 档已在上面（`build_qwen4_mtp_bank_gguf`）
-        // 由 `Qwen4Mtp::attach_paged` 挂好；检查点目录档的 MTP 头在**本合并**
-        // 中随 C 线的同族实现一起退出（D 只有 GGUF MTP 一套，见合并提交说明）。
+        // **MTP 的专家 bank（检查点目录档 / AWQ）**：GGUF 档已在上面挂好；
+        // 这里补 C 线那份（`mtp.layers.0.*` 前缀、1 层、K=E 全驻留）。
+        if self.mtp && qmodel.mtp.is_some() && gguf_src.is_none() {
+            let declared = qmodel.mtp_paged_spec().ok_or_else(|| {
+                ModelError::Msg("MTP 专家 bank: 模型未声明 paged 专家档（build_mtp 时漏传?）".into())
+            })?;
+            let tmb = std::time::Instant::now();
+            let rt = crate::mem::expert_pool::build_qwen4_mtp_paged(
+                self.face, dir, &cfg, &local, declared.clone(), self.slice,
+            )
+            .await?;
+            qmodel.attach_mtp_paged(rt)?;
+            owl_shared::log_info!(
+                "boot",
+                "MTP 专家 bank 已 attach（AWQ 档）：1 层 / E={} / K={} / {:?} / {:.1}s",
+                declared.experts,
+                declared.slots,
+                declared.quant,
+                tmb.elapsed().as_secs_f64()
+            );
+        }
         if self.mtp && qmodel.mtp.is_none() {
             owl_shared::log_warn!(
                 "boot",

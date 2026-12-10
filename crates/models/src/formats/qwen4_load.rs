@@ -394,6 +394,77 @@ pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
     .await
 }
 
+
+/// **AWQ/safetensors 档的 MTP 构造**（2026-12-14 重接 C 线）。
+///
+/// 检查点把 MTP 放在字面 `mtp.` 下：层内 `mtp.layers.0.{sub}{local}{suffix}`、
+/// 模块级 `mtp.{local}.weight` ⇒ 键约定 `Qwen4Convention::new("mtp")` + 块号 0
+/// 与权重索引逐键对齐（实测 3101 个 `mtp.*` 键）。
+///
+/// 专家：AWQ 档走 **K=E 全驻留的 paged bank**（第二份，前缀 `mtp`，1 层），
+/// 因此 MTP 的 `PagedSpec` = 主干那份克隆后把 `slots` 拉到 `experts`、关 ring/adaptive。
+/// **MTP(AWQ) 启用闸**（2026-12-14）：键面/装载/专家 bank 已全通（boot 能就绪、
+/// 草稿也能出），但**第一条真实请求会撞 CUDA ILLEGAL_ADDRESS**（定位中）。
+/// 默认关：`spec.draft = mtp` 在检查点目录档上仍**响亮拒**，绝不带病上线。
+/// 排查时翻成 `true`（见 roadmap 总账 §8.3 的断点与下一步）。
+const MTP_AWQ_BRINGUP: bool = false;
+
+fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
+    model: &mut Qwen4Model,
+    cfg: &Qwen4Cfg,
+    src: &S,
+    paged: Option<&PagedSpec>,
+    on: bool,
+) -> Result<(), ModelError> {
+    if !on {
+        return Ok(());
+    }
+    if !MTP_AWQ_BRINGUP {
+        return Err(ModelError::Msg(
+            "MTP(AWQ) 未启用：检查点目录档的 MTP 头已接通装载/键面/专家 bank，\
+             但草稿前向仍有 CUDA ILLEGAL_ADDRESS（MTP_AWQ_BRINGUP=false）。\
+             请用 spec.draft=dflash2，或翻 const 继续排查（roadmap 总账 §8.3）"
+                .into(),
+        ));
+    }
+    let Some(base) = paged else {
+        return Err(ModelError::Msg(
+            "Qwen4 MTP(AWQ): 需要 paged 专家档才能建 MTP 的专家 bank".into(),
+        ));
+    };
+    // **MTP 专家的块型 = 纯 AWQ g32**（2026-12-14 实测）：检查点里 MTP 的专家只有
+    // `weight_packed/weight_scale/weight_zero_point`，**没有 A8 变体**（主干才是 w4a8）。
+    // 照抄主干的 quant 会让运行期选 A8 臂去找不存在的 `a8_factor`（越界隐患）。
+    let mtp_quant = match base.quant {
+        crate::layers::moe::paged::PagedQuant::AwqG32A8 => {
+            crate::layers::moe::paged::PagedQuant::AwqG32
+        }
+        q => q,
+    };
+    let mtp_spec = PagedSpec {
+        quant: mtp_quant,
+        experts: cfg.text.moe.num_experts,
+        slots: cfg.text.moe.num_experts, // K=E：全驻留
+        ring_slots: 0,
+        adaptive: crate::layers::moe::paged::AdaptiveCfg {
+            enabled: false,
+            swaps: 0,
+            decay: 1.0,
+            min_gain: 0.0,
+        },
+        ..base.clone()
+    };
+    let keys = crate::formats::qwen4::Qwen4Convention::new("mtp");
+    // **计划必须走 Uniform**（2026-12-14 定谳）：MTP 层的稠密件全是 bf16，
+    // 而 `Mlp::new_with` / `HyperConnection::new_src` 在构造期会用**裸局部键**
+    // （`p.of("down_proj")`）查 plan —— Keyed 档会走 `layer_key(layer, "down_proj")`
+    // 直接被 `layer_parts` 响亮拒（实测 panic）。主干那层不会踩到，是因为
+    // AWQ 档给的是 Uniform(paged quant)。键面仍由 `layout` 链按 `mtp.*` 拼。
+    let _ = src; // 计划与源无关（Uniform）；源留给 layout 期按键取值
+    let plan: crate::module::PlanSource<'_> = crate::module::QuantPlan::F16.into();
+    model.build_mtp_with(cfg, keys, 0, plan, Some(&mtp_spec))
+}
+
 async fn load_qwen4_dir_impl<D: DeviceClient>(
     dir: &Path,
     face: &mut D,
@@ -475,6 +546,7 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     }
     let t_all = std::time::Instant::now();
     let local_cfg = cfg.sharded(ctx.slice_id, ctx.shard)?;
+    let paged_for_mtp = paged.clone();
     let mut model = match paged {
         Some(spec) => {
             if spec.experts != local_cfg.text.moe.num_experts {
@@ -519,10 +591,17 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     let t_src;
     let manifest = if dense_w4 {
         let src = open_qwen4_source_dense_w4(dir, &cfg, ctx.slice_id, ctx.shard)?;
+        // **MTP 头必须在 `eval_load` 之前建**（源在 eval_load 后释放；施工单 §12）。
+        // MTP 的稠密件是 bf16（无 `_packed`）⇒ 计划从**普通源**取，不走 dense-W4 派生键。
+        if ctx.mtp {
+            let src_mtp = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
+            build_awq_mtp(&mut model, &local_cfg, &src_mtp, paged_for_mtp.as_ref(), true)?;
+        }
         t_src = t_all.elapsed();
         eval_load(&model, face, &src, ctx).await?
     } else {
         let src = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
+        build_awq_mtp(&mut model, &local_cfg, &src, paged_for_mtp.as_ref(), ctx.mtp)?;
         t_src = t_all.elapsed();
         eval_load(&model, face, &src, ctx).await?
     };

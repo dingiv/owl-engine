@@ -1046,6 +1046,9 @@ impl KernelSpec for QsaAttnMergeInt8 {
         Param::i32("Hkv"),
         Param::i32("D"),
         Param::i32("n_chunks"),
+        Param::i32("gstride"),
+        Param::i32("gof"),
+        Param::i32("gtok_stride"),
         Param::t_out("out", Dtype::F16, 3),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];

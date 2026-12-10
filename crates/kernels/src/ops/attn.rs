@@ -551,6 +551,9 @@ impl KernelSpec for VAppendInt8Paged {
         Param::i32("Hkv"),
         Param::i32("D"),
         Param::i32("page"),
+        // **v 的 token 跨距**（2026-12-14 narrow⑥：写核直接读打包 qkv 的 v 段，
+        // 列偏移烘进指针、行跨距按 token 给；紧排档传 hkv*hd，与逐行连续等价）
+        Param::i32("v_stride"),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("vp", Dtype::I8, 1),
         // 多 token verify 逐 token 串行追加时的树序依赖边(不解引用)。

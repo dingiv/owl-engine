@@ -48,32 +48,73 @@ pub struct MtpOut {
     pub y: TensorOps,
 }
 
+/// **MTP 输入面的两种检查点形态**（2026-12-14）：
+/// - `Gguf`：`mtp.nextn.{hnorm,enorm,eh_proj}`，`eh_proj` 是 `[H, 2H]` 一块；
+/// - `Hf`（AWQ/safetensors）：`mtp.pre_fc_norm_{hidden,embedding}` + `mtp.fc_embedding`
+///   与 `mtp.fc_hidden` 两块 `[H, H]`（= 同一 `eh_proj` 的列半拆，llama.cpp 的
+///   `mtp.fc_embedding/fc_hidden`）。数值含义相同，只是权重文件的分法不同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpFrontKind {
+    Gguf,
+    Hf,
+}
+
 /// MTP 输入面：`h [T, hc*H]` + `e [T, H]` → `hc` 条 `[T, H]` stream。
 pub struct MtpFront {
+    kind: MtpFrontKind,
     norm_hidden: Weight,
     norm_embedding: Weight,
-    eh_proj: Linear,
+    eh_proj: Option<Linear>,
+    /// HF 档：`fc_embedding`（吃 e_norm）与 `fc_hidden`（吃每条 stream）
+    fc_embedding: Option<Linear>,
+    fc_hidden: Option<Linear>,
     hc: usize,
     hidden: usize,
     eps: f32,
 }
 
 impl MtpFront {
-    /// `src` 用**检查点全键**取计划（`mtp.nextn.eh_proj` 等）。
-    pub fn new(src: PlanSource<'_>, hc: usize, hidden: usize, eps: f32) -> Self {
+    /// `src` 用**检查点全键**取计划（GGUF `mtp.nextn.eh_proj` / HF `mtp.fc_*`）。
+    pub fn new(src: PlanSource<'_>, hc: usize, hidden: usize, eps: f32, kind: MtpFrontKind) -> Self {
         assert!(hc > 0 && hidden > 0, "MtpFront: hc/hidden 必须 > 0");
-        Self {
-            norm_hidden: Weight::new("hnorm", vec![hc * hidden]),
-            norm_embedding: Weight::new("enorm", vec![hidden]),
-            eh_proj: Linear::new(
-                "eh_proj",
+        match kind {
+            MtpFrontKind::Gguf => Self {
+                kind,
+                norm_hidden: Weight::new("hnorm", vec![hc * hidden]),
+                norm_embedding: Weight::new("enorm", vec![hidden]),
+                eh_proj: Some(Linear::new(
+                    "eh_proj",
+                    hidden,
+                    2 * hidden,
+                    src.at("mtp.nextn.eh_proj", hidden, 2 * hidden),
+                )),
+                fc_embedding: None,
+                fc_hidden: None,
+                hc,
                 hidden,
-                2 * hidden,
-                src.at("mtp.nextn.eh_proj", hidden, 2 * hidden),
-            ),
-            hc,
-            hidden,
-            eps,
+                eps,
+            },
+            MtpFrontKind::Hf => Self {
+                kind,
+                norm_hidden: Weight::new("pre_fc_norm_hidden", vec![hc * hidden]),
+                norm_embedding: Weight::new("pre_fc_norm_embedding", vec![hidden]),
+                eh_proj: None,
+                fc_embedding: Some(Linear::new(
+                    "fc_embedding",
+                    hidden,
+                    hidden,
+                    src.at("mtp.fc_embedding", hidden, hidden),
+                )),
+                fc_hidden: Some(Linear::new(
+                    "fc_hidden",
+                    hidden,
+                    hidden,
+                    src.at("mtp.fc_hidden", hidden, hidden),
+                )),
+                hc,
+                hidden,
+                eps,
+            },
         }
     }
 
@@ -116,24 +157,79 @@ impl MtpFront {
             streams.push(hx.rmsnorm(&wc, self.eps, true));
         }
         let en = e.rmsnorm(&self.norm_embedding.decl(), self.eps, true);
-        Ok(streams
-            .iter()
-            .map(|xn| {
-                // llama.cpp: `eh_proj @ concat(e_norm, h_norm_c)`（e 在前）
-                let cat = crate::layers::concat_cols(&[&en, xn], t, self.hidden);
-                self.eh_proj.forward(&cat, ctx)
-            })
-            .collect())
+        match self.kind {
+            MtpFrontKind::Gguf => Ok(streams
+                .iter()
+                .map(|xn| {
+                    // llama.cpp: `eh_proj @ concat(e_norm, h_norm_c)`（e 在前）
+                    let cat = crate::layers::concat_cols(&[&en, xn], t, self.hidden);
+                    self.eh_proj
+                        .as_ref()
+                        .expect("Gguf 档 eh_proj 必在")
+                        .forward(&cat, ctx)
+                })
+                .collect()),
+            MtpFrontKind::Hf => {
+                // HF：`y_c = fc_hidden·h_norm_c + fc_embedding·e_norm`
+                let fe = self
+                    .fc_embedding
+                    .as_ref()
+                    .expect("Hf 档 fc_embedding 必在")
+                    .forward(&en, ctx);
+                Ok(streams
+                    .iter()
+                    .map(|xn| {
+                        let fh = self
+                            .fc_hidden
+                            .as_ref()
+                            .expect("Hf 档 fc_hidden 必在")
+                            .forward(xn, ctx);
+                        fh.add(&fe)
+                    })
+                    .collect())
+            }
+        }
     }
 }
 
 impl Loadable for MtpFront {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        let kind = self.kind;
         self.norm_hidden
             .layout(ctx)
             .chain(self.norm_embedding.layout(ctx))
-            .chain(self.eh_proj.layout(ctx))
-            .map_keys(|k| format!("mtp.nextn.{k}"))
+            .chain(match self.kind {
+                MtpFrontKind::Gguf => self
+                    .eh_proj
+                    .as_ref()
+                    .map(|l| l.layout(ctx))
+                    .expect("Gguf 档 eh_proj 必在"),
+                MtpFrontKind::Hf => self
+                    .fc_embedding
+                    .as_ref()
+                    .map(|l| l.layout(ctx))
+                    .expect("Hf 档 fc_embedding 必在")
+                    .chain(
+                        self.fc_hidden
+                            .as_ref()
+                            .map(|l| l.layout(ctx))
+                            .expect("Hf 档 fc_hidden 必在"),
+                    ),
+            })
+            .map_keys(move |k| match kind {
+                MtpFrontKind::Gguf => format!("mtp.nextn.{k}"),
+                // HF/safetensors：`Weight` 的 layout 只出局部名（无后缀），
+                // 而检查点键是 `mtp.pre_fc_norm_*/fc_*.weight` ⇒ 补 `.weight`；
+                // `Linear` 的键本来就带 `.weight`（量化档还会带 `.scales` 等），原样。
+                MtpFrontKind::Hf => {
+                    // 只出裸局部名时补 `.weight`；`Linear` 的键本就带后缀，原样
+                    if k.ends_with(".weight") || k.contains(".scales") || k.contains(".zeros") {
+                        format!("mtp.{k}")
+                    } else {
+                        format!("mtp.{k}.weight")
+                    }
+                }
+            })
     }
 }
 
@@ -170,7 +266,26 @@ impl Qwen4Mtp {
         gdn_options: GdnOptions,
         paged: Option<&paged::PagedSpec>,
     ) -> Result<Self, ModelError> {
-        let front = MtpFront::new(src, t.hc_count, t.hidden_size, t.rms_norm_eps);
+        Self::new_src_kind(
+            t, src, keys, mtp_layer, kind, moe, gdn_options, paged,
+            MtpFrontKind::Gguf,
+        )
+    }
+
+    /// 同 [`Self::new_src`]，但显式给输入面形态（AWQ 档 = [`MtpFrontKind::Hf`]）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_src_kind(
+        t: &crate::formats::qwen4::Qwen4TextCfg,
+        src: PlanSource<'_>,
+        keys: Qwen4Convention,
+        mtp_layer: usize,
+        kind: LayerKind,
+        moe: crate::layers::moe::MoeSpec,
+        gdn_options: GdnOptions,
+        paged: Option<&paged::PagedSpec>,
+        front_kind: MtpFrontKind,
+    ) -> Result<Self, ModelError> {
+        let front = MtpFront::new(src, t.hc_count, t.hidden_size, t.rms_norm_eps, front_kind);
         let layer = build_decoder_layer(
             t,
             kind,
@@ -315,7 +430,14 @@ impl Loadable for Qwen4Mtp {
             .chain(self.layer.layout(ctx).map_keys(|k| self.keys.layer_key(i, k)))
             // head mix 是**模块级**件：`hyper_connection_mixer.*`（角色 Final）
             // → `mtp.hyper_connection_mixer.*` ⇒ GGUF `blk.{trunk}.nextn.hc_head_*`
-            .chain(self.head.layout(ctx).map_keys(|k| format!("mtp.{k}")))
+            .chain(self.head.layout(ctx).map_keys(move |k| {
+                // 字面 `mtp` 档（AWQ/safetensors）：`Weight` 只出裸局部名 ⇒ 补 .weight
+                if self.keys.is_literal_mtp() && !k.ends_with(".weight") {
+                    format!("mtp.{k}.weight")
+                } else {
+                    format!("mtp.{k}")
+                }
+            }))
     }
 }
 
