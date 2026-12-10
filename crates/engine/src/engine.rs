@@ -2902,6 +2902,13 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
         face,
         SpecBootInput {
             depth_raw: cfg.knobs.draft.depth,
+            // **PP 首段**（2026-12-16 M5）：只持 spec 骨架（depth + verify 图），
+            // 不持草稿器；草稿/head/接受在末段。逐步收紧见 spec_runtime 注。
+            staged_first: rm
+                .model
+                .as_any()
+                .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                .is_some_and(|m| m.stage_role() == owl_models::layers::qwen4::StageRole::First),
             family: cfg.knobs.draft.family,
             dflash2_dir: cfg.knobs.draft.dflash2_dir.as_deref(),
             mtp_dir: rm.mtp_dir.as_deref(),

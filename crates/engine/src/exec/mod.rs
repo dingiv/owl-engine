@@ -274,6 +274,40 @@ pub(crate) async fn zero_pool_block<D: DeviceClient>(
         .await
 }
 
+/// **非阻塞版 [`zero_pool_block`]**（2026-12-16 M5-c）：同语义、**不等回执**。
+///
+/// 为什么必须有一个非阻塞口：`memset_zero` 走 `submit(..).await`，而 `MemsetZero`
+/// 的 ack 落点 = **该流排到此处的全部前序工作** ⇒ 在 prefill chunk 之后清草稿
+/// carry（`[nb, states, 1, idx_dim]` 的压缩组键等，256 KB 量级）会白等整条 chunk
+/// 流水（实测 `prefill.mtp.ext.zero` p50 **16.4 ms**，纯等待）。
+///
+/// 安全性：写走 `UpStream::Compute`，消费方（MTP 前向的核）也在 COMPUTE 流上 ⇒
+/// 同流 FIFO 已结构性保序；错误由下一个 chunk 边界的 `settle_pending_writes` 上抛。
+pub(crate) async fn zero_pool_block_queued<D: DeviceClient>(
+    face: &mut D,
+    t: &TensorOps,
+    what: &str,
+) -> Result<()> {
+    use owl_models::ops::PlanNode as _;
+    let n: usize = t.shape().iter().product();
+    let bytes = n * t.dtype().size_bytes();
+    let id = match t.op() {
+        owl_models::ops::Op::Block { id } => *id,
+        _ => {
+            return Err(ModelError::EngineInvariant {
+                what: format!("zero_pool_block_queued({what}): 不是池块叶（池契约变更？）"),
+            })
+        }
+    };
+    face.write_bytes_on_queued(
+        owl_iface::contract::UpStream::Compute,
+        &Bytes::new(id, bytes, Dtype::U8, 2),
+        0,
+        vec![0u8; bytes],
+    )
+    .await
+}
+
 /// **手工 join 两 future**(S4 ⑤-K3):引擎 lib **不依赖 async 运行时/组合器**
 /// (只有 owl-* + half)—— 两 rank 的设备半必须**并发推进**(见
 /// `phases.rs` 的 TP 驱动注:单边先行会让对端的 AR 撞 5s 自旋超时)。
@@ -602,6 +636,14 @@ pub(crate) fn mrec(tag: &str, dur: std::time::Duration) {
     owl_shared::metrics::with_metrics_store(|s| {
         s.timer_record_tag(tag, dur, file!(), line!());
     });
+}
+/// **时间轴锚点**（2026-12-16 M5-d）：记"距参考点多少 ms"，而不是一段时长。
+///
+/// 为什么要它：PP 的 verify/decode 是"首段 → 搬运 → 末段"的串行链，光看时长分不清
+/// 「两张卡的忙碌区间」与「中间的空气」——把各事件**相对轮首**的偏移打出来，
+/// p50 拼回去就是一条时间轴（卡1 忙 [x,y]、卡2 忙 [y',z]、气泡 y'-y）。
+pub(crate) fn mrec_at(tag: &str, t0: &std::time::Instant) {
+    mrec(tag, t0.elapsed());
 }
 pub(crate) fn mcnt(tag: &str, n: u64) {
     owl_shared::metrics::with_metrics_store(|s| s.counter_add(tag, n, file!(), line!()));

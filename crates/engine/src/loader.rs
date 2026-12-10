@@ -1153,7 +1153,13 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         };
         let dtype = owl_iface::contract::Dtype::F16;
         let mut ctx = self.shard_ctx(dtype);
-        ctx.mtp = self.mtp;
+        // 首段判定（`StageRange::first == 0`；None = 整模 ⇒ 不是首段的概念不成立）
+        let is_first_stage = self.stage.is_some_and(|st| st.first == 0);
+        // **MTP 只在非首段建**（PP M5）：草稿层/专家 bank/键面全在末段。
+        // 首段建它 = 白占 2.5 GiB + 把 `blk.40` 的键写进首段的计划（首段连
+        // proposer 都没有）。`ctx.mtp` 与专家 bank 的 `want_mtp` 必须同源。
+        let want_mtp = self.build_mtp && !is_first_stage;
+        ctx.mtp = want_mtp;
         let paged_for_build = paged.clone();
         // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
         let gguf_spec = match &gguf_src {
@@ -1189,7 +1195,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 &ctx,
                 enable_ple,
                 Some(spec.clone()),
-                self.build_mtp,
+                // **MTP 只在非首段建**（PP；2026-12-16 M5）：
+                // 草稿链/`mtp_h` 出口/head 都在末段；首段建它 = 白占 + 把
+                // blk.40 的键写进首段的计划（首段连 proposer 都没有）。
+                want_mtp,
             )
             .await?
         } else {
@@ -1251,7 +1260,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // 必须**在这里**建：源（`Qwen4GgufSource`）与 MTP 的 `PagedSpec`
             // 都在手，且 `Qwen4Mtp` 是唯一消费者。不建 ⇒ 草稿前向缺专家
             // （`experts_ready()` 会响亮拒，不是静默垃圾）。
-            if self.build_mtp {
+            if want_mtp {
                 // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
                 // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
                 let mtp_spec = owl_models::formats::qwen4_load::qwen4_gguf_mtp_paged_spec(g)?;

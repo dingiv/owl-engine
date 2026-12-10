@@ -1708,7 +1708,11 @@ impl Loadable for Qwen4Model {
         // 首段无 final HC/head；末段无 embed。整模（`Whole`）两者都装 ⇒
         // 单卡/TP 路径逐字不变。
         let mut ops = LoaderOps::new();
-        if self.role.owns_embed() {
+        // **末段带 MTP 也要 embed**（M5；2026-12-16）：草稿的输入是
+        // `(h_p, x_{p+1})` —— 它要查 **token embedding** 把下一个 token 嵌进来。
+        // 按角色裁掉 embed 时，propose 图会踩到未装载的 `token_embd`（boot 期
+        // `毒值落地 Weight 'weight' 形状 [248320, 1408]=Q5_K 行字节` 报错）。
+        if self.role.owns_embed() || self.mtp.is_some() {
             ops = ops.chain(self.embed.layout(ctx).map_keys(|k| self.keys.embed_key(k)));
         }
         if self.role.owns_head() {

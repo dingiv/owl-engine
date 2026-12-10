@@ -387,6 +387,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // **PP（2026-12-13 M2）**：顺序两段 + 段间 hand-off。
             // `dev` = 首段（PLE 查表/step 输入表都在这一面），`peer` = 末段
             // （head/采样/输出）；读面三个自适口已经把输出路由到 peer。
+            let t_tl = std::time::Instant::now();
+            mrec_at("pp.tl.dec.s0.enq", &t_tl);
             let crate::running::DeviceSet { dev, peer, link, .. } = &mut self.device;
             let last = peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
                 what: "decode: PP 档缺末段（peer）".into(),
@@ -395,8 +397,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 what: "decode: PP 档缺 StageLink".into(),
             })?;
             // ① 首段（dev）
+            //
+            // **相分探针（2026-12-16 M5-c）**：PP 的 decode 步是串行链（首段 → h 搬运 →
+            // 末段），`decode.step` 一刀看不出谁在付钱。三段分开计：`pp.dec.s0` 是首段
+            // 入队（含 FI/bt 表），`pp.dec.ho.{d,h}` 是 D2H（会等首段图跑完）/H2D，
+            // `pp.dec.s1` 是末段入队。
+            let t_s0 = std::time::Instant::now();
             dev.decode_dev(&step_refs, grow_bt.as_deref(), fi_bake, pos, sid, prof)
                 .await?;
+            mrec("pp.dec.s0", t_s0.elapsed());
+            mrec_at("pp.tl.dec.s0.done", &t_tl);
             // ② 段间：dev 图输出 h{i} → pinned host → peer 图输入叶
             //
             // ⚠️ **必须逐流「send→recv」**：`StageLink` 的中转缓冲只有**一份**
@@ -404,6 +414,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 四个输入叶全拿到最后一条流（h3）。2026-12-13 M2 的 decode 分叉
             // 根因就在此（prefill 无羔：那边每次 send 后立刻 `from_host` 拷贝）。
             let streams = link.streams();
+            let t_ho = std::time::Instant::now();
+            let mut t_ho_d = std::time::Duration::ZERO;
+            let mut t_ho_h = std::time::Duration::ZERO;
             for i in 0..streams {
                 let name = format!("h{i}");
                 let src = dev
@@ -413,7 +426,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: format!("decode: 首段图无输出槽 {name}"),
                     })?;
+                let t_d = std::time::Instant::now();
                 link.send(dev.graphs.session.face_mut(), &src, 1).await?;
+                t_ho_d += t_d.elapsed();
+                if i == 0 {
+                    mrec_at("pp.tl.dec.card0.done", &t_tl);
+                }
                 let dst = last
                     .graphs
                     .session
@@ -421,7 +439,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: format!("decode: 末段图无输入槽 {name}"),
                     })?;
+                let t_h = std::time::Instant::now();
                 link.recv(last.graphs.session.face_mut(), &dst, 1).await?;
+                t_ho_h += t_h.elapsed();
                 // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：段间 h = 首段末层输出，
                 // 跨轮对比定位首个分歧层。
                 if let Some(_t) = std::env::var_os("OWL_DIAG_LAYER_FNV") {
@@ -445,8 +465,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .filter(|(n, _)| last.graphs.session.has_input(n))
                 .map(|(n, v)| (*n, *v))
                 .collect();
+            let t_s1 = std::time::Instant::now();
             last.decode_dev(&refs_last, grow_bt.as_deref(), fi_bake, pos, sid, prof)
                 .await?;
+            mrec("pp.dec.s1", t_s1.elapsed());
+            mrec_at("pp.tl.dec.s1.enq", &t_tl);
+            mrec("pp.dec.ho", t_ho.elapsed());
+            mrec("pp.dec.ho.d", t_ho_d);
+            mrec("pp.dec.ho.h", t_ho_h);
         } else {
             let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
             crate::exec::mirror2!(dev, peer,

@@ -39,8 +39,13 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
     let mut engines = engines.into_iter();
     let (face_last, mut cfg_last, ledger, _b) = engines.next().expect("已守门").into_parts();
     let (face_first, mut cfg_first, _l1, _b1) = engines.next().expect("已守门").into_parts();
-    // 首段的草稿面必须关（草稿/verify/fold 全在末段）。
-    cfg_first.knobs.draft.depth = 0;
+    // **首段保留 depth，但只持 spec 骨架**（2026-12-16 M5）：
+    // 旧行为是 `cfg_first.knobs.draft.depth = 0` —— 它把"首段的草稿面关掉"这件事
+    // 做过头了：调度/轮的决策面读的正是 `device.dev.spec_rt`（首段），
+    // depth 归零 ⇒ `spec == 0` ⇒ **静默发普通 Decode**（实测 64 token 正常返回、
+    // `spec.round` 一次不出现）。现在首段的 spec 面由 `SpecBootInput::staged_first`
+    // 落成「有 depth、无草稿器」：verify 图照建（ids → 4 条 h），草稿/head/接受仍在末段。
+    // 实际归属判定在 `spec_runtime`（`SpecMode::Mtp if inp.staged_first ⇒ drafter=None`）。
 
     let mut loadeds = loadeds.into_iter();
     let (rm_last, tokenizer) = loadeds.next().expect("已守门").into_parts();
@@ -166,6 +171,21 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
         hidden,
         t_boot.elapsed().as_secs_f32()
     );
+    // **M5-b 门（2026-12-16）**：草稿器只建在**末段**（首段 `draft.depth` 上面被清零），
+    // 而调度/轮的决策面此刻仍读 `device.dev.spec_rt`（首段）⇒ 若配置要了 depth>0，
+    // 现在的执行面会**静默跑普通 decode**（实测：`spec.round` 一次都不出现、
+    // 请求照常返回）。这与「配置说了、执行面按 Off 跑」是同一种静默失配，
+    // 在轮内两段接线（首段 verify → h → 末段 verify+接受）落地前必须响亮拒。
+    if let Some(p) = running.device.peer.as_ref() {
+        if p.spec_rt.drafter.is_some() && running.device.dev.spec_rt.depth() == 0 {
+            return Err(ModelError::Msg(
+                "[pp] 投机分卡（M5-b）未接线：末段已建草稿器，但决策/轮内两段执行面仍是首段\
+                 （`device.dev.spec_rt`）。请把 [spec].depth 设为 0，或等 M5-b\
+                 （首段 verify(m 行) → 段间 h → 末段 verify+接受/采样 → 接受数回传首段）"
+                    .into(),
+            ));
+        }
+    }
     Ok(running)
 }
 

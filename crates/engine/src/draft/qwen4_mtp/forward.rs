@@ -109,6 +109,14 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     ids: &[u32],
     base: usize,
     want_token: bool,
+    // **小表 Htod 场地 + 跨 eval 持久块池**（2026-12-16 M5-c）：同 prefill chunk 的
+    // 两刀。`None/None` ⇒ 与旧口径逐位同（老路）。
+    //
+    // 为什么必须有：非场地口径的每个 Htod 都要等 ack，而 ack 落点 = 该流排到此处的
+    // **全部前序工作** ⇒ MTP extend 排在 prefill chunk 之后时，第一步就把整条 chunk
+    // 流水等完（实测 `prefill.mtp.ext.hole` p50 **27 ms**，全是等待，不是算力）。
+    slab: Option<owl_models::interpreters::HtodSlab>,
+    pool: Option<&mut owl_models::interpreters::planner::BlockPool>,
 ) -> Result<(Vec<u32>, Bytes)> {
     let t = ids.len();
     if t == 0 {
@@ -116,6 +124,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
             what: "Qwen4 MTP: 0 行的草稿步".into(),
         });
     }
+    let t_prep = std::time::Instant::now();
     let page = io.page;
     let last_pos = base + t - 1;
     if io.bt.len() < (last_pos + 1).div_ceil(page) {
@@ -181,6 +190,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // 路由专家的**第二份 bank**（缺 = MoE 层响亮毒化）
     ctx.paged = st.mtp.paged_layer();
     // e = emb(t)，h = 种子/接力；前向 = front → 一层 Qwen4 → head_mix
+    crate::exec::mrec("spec.qwen4mtp.dstep.prep", t_prep.elapsed());
     let e = st.q4.embed().forward(&ids_t, &ctx);
     let out = st.mtp.forward_streams(h, &e, &ctx)?;
     if out.y.is_poisoned() {
@@ -196,12 +206,15 @@ pub(super) async fn draft_steps<D: DeviceClient>(
             what: format!("Qwen4 MTP: y 行数 {} ≠ 步长 {t}", out.y.shape()[0]),
         });
     }
+    crate::exec::mrec("spec.qwen4mtp.dstep.build", t_prep.elapsed());
     if !want_token {
         // 只要 KV：单根 = res_hc（顺带把整条前向跑完）
         let roots: [&TensorOps; 1] = [&out.h];
         let ts_ev = std::time::Instant::now();
-        let blks =
-            owl_models::interpreters::eval_ops_multi_scoped_env(&roots, face, st.env, st.tp).await?;
+        let blks = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+            &roots, face, st.env, st.tp, slab, pool,
+        )
+        .await?;
         crate::exec::mrec("spec.qwen4mtp.eval.kvonly", ts_ev.elapsed());
         return Ok((Vec::new(), blks[0].clone()));
     }
@@ -227,8 +240,10 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // 两出口一次求值：本步草稿 + res_hc（下一步的接力）
     let roots: [&TensorOps; 2] = [&tok_op, &out.h];
     let ts_ev = std::time::Instant::now();
-    let blks =
-        owl_models::interpreters::eval_ops_multi_scoped_env(&roots, face, st.env, st.tp).await?;
+    let blks = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+        &roots, face, st.env, st.tp, slab, pool,
+    )
+    .await?;
     crate::exec::mrec("spec.qwen4mtp.eval", ts_ev.elapsed());
     if blks.len() != 2 {
         return Err(ModelError::EngineInvariant {
@@ -303,6 +318,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 what: format!("Qwen4 MTP extend: ids {} < rows {rows}", ids.len()),
             });
         }
+        // **分相探针（M5-c）**：`prefill.mtp.extend` 在 chunk 上实测 29 ms（chunk 墙钟
+        // 的 29%），但里面是四件事（页链 / 新链清零 / 洞行 / 主 extend）——
+        // 不分相就不知道该砍哪一刀。
+        let t_all = std::time::Instant::now();
         let (q4, mtp) = d.parts()?;
         let mut io = qwen4_draft_io(&self.pool, d)?
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -319,6 +338,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .map(|s| s.mtp_block_table.is_empty())
             .unwrap_or(true);
         // 页链：覆盖到 base+rows-1（含）⇒ token 数 = base+rows
+        let t_bt = std::time::Instant::now();
         io.bt = crate::draft::mtp::chain::table_for_session(
             bank,
             self.spec_rt.mtp_ring(),
@@ -326,6 +346,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             sid,
             base + rows,
         )?;
+        crate::exec::mrec("prefill.mtp.ext.bt", t_bt.elapsed());
         let t = rows - 1;
         let h_view = TensorOps::of_block(h.id, io.dtype, vec![t, io.cols]);
         let env = self.spec_rt.draft_env();
@@ -367,12 +388,15 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 判据 = **本会话的草稿链是新建的**（`fresh_chain`，在领页之前取；见上）：
         // 此时草稿与上一任会话没有任何关系，carry 必须从 0 起步；显式会话的
         // 第二轮起保留链（carry 是上一轮的尾，本来就该继承）。
+        let t_zero = std::time::Instant::now();
         if fresh_chain {
             // `compressed`（[nb, states, 1, idx_dim] 的压缩组键）同样是池内常驻、
             // 逐页复用：本会话只写自己覆盖到的组，未覆盖的组是上一任会话的键 ⇒
             // indexer 的选择会受污染。新链起点整片清零（256 KB 量级，一次 memset）。
             for t in [&io.qsa.carry_len, &io.qsa.carry, &io.qsa.compressed] {
-                crate::exec::zero_pool_block(
+                // **非阻塞版**（M5-c）：这里的 ack 会等整条 prefill 流水
+                // （实测 16.4 ms/chunk 纯等待）；同流 FIFO 已保序。
+                crate::exec::zero_pool_block_queued(
                     self.graphs.session.face_mut(),
                     t,
                     "qwen4-mtp/carry",
@@ -381,6 +405,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             }
             crate::exec::mcnt("prefill.mtp.extend.fresh", 1);
         }
+        crate::exec::mrec("prefill.mtp.ext.zero", t_zero.elapsed());
+        let t_hole = std::time::Instant::now();
         let (_tok_hole, res_hole) = draft_steps(
             self.graphs.session.face_mut(),
             &st,
@@ -390,11 +416,24 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             &ids[0..1],
             base,
             false,
+            // **不给场地（M5-c 修正）**：prefill chunk 的 A/B 场地是**两块轮转**，
+            // 而 extend 跑在 chunk 之后、下一 chunk 之前 —— 无论借哪一块，都会与
+            // 「上一 chunk 仍在飞的 H2D（>64 KB 的表走 H2d 流）」或「下一 chunk 的
+            // 写」撞在同一段字节上（跨流无 FIFO 序）。实测后果 = 间歇性
+            // `CUDA_ERROR_ILLEGAL_ADDRESS`（块表被踩 ⇒ 越界访问），且只在
+            // 奇偶拍撞上时才复现。**持久池仍给**（池块的所有权在 eval 收尾就交还，
+            // 不会与在飞核共享同一块）。
+            None,
+            self.interp_pool.as_mut(),
         )
         .await?;
+        let t_hf = std::time::Instant::now();
         self.graphs.session.face_mut().free(&[res_hole.id]).await?;
+        crate::exec::mrec("prefill.mtp.ext.hole.free", t_hf.elapsed());
+        crate::exec::mrec("prefill.mtp.ext.hole", t_hole.elapsed());
         crate::exec::mcnt("prefill.mtp.extend.hole", 1);
         // ── ② 本 chunk 的 `(h_p, x_{p+1}) @ p+1` ────────────────────────────
+        let t_main = std::time::Instant::now();
         let (_tok, res) = draft_steps(
             self.graphs.session.face_mut(),
             &st,
@@ -404,11 +443,24 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             &ids[1..rows],
             base + 1,
             false,
+            // **不给场地（M5-c 修正）**：prefill chunk 的 A/B 场地是**两块轮转**，
+            // 而 extend 跑在 chunk 之后、下一 chunk 之前 —— 无论借哪一块，都会与
+            // 「上一 chunk 仍在飞的 H2D（>64 KB 的表走 H2d 流）」或「下一 chunk 的
+            // 写」撞在同一段字节上（跨流无 FIFO 序）。实测后果 = 间歇性
+            // `CUDA_ERROR_ILLEGAL_ADDRESS`（块表被踩 ⇒ 越界访问），且只在
+            // 奇偶拍撞上时才复现。**持久池仍给**（池块的所有权在 eval 收尾就交还，
+            // 不会与在飞核共享同一块）。
+            None,
+            self.interp_pool.as_mut(),
         )
         .await?;
         // 这一发的 res_hc 没人消费（extend 只要 KV 落盘）
+        let t_mf = std::time::Instant::now();
         let face = self.graphs.session.face_mut();
         face.free(&[res.id]).await?;
+        crate::exec::mrec("prefill.mtp.ext.main.free", t_mf.elapsed());
+        crate::exec::mrec("prefill.mtp.ext.main", t_main.elapsed());
+        crate::exec::mrec("prefill.mtp.extend.all", t_all.elapsed());
         crate::exec::mcnt("prefill.mtp.extend.rows", t as u64);
         Ok(())
     }

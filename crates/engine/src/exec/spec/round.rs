@@ -24,7 +24,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // （`spec.depth_max`；中间档不捕）。提案在 acquire_drafts 复用。
         let (depth, _win_prop) = self.plan_round_window(depth)?;
         // 容量面按**峰值**判：块表轮首按 `depth_peak` 预留 ⇒ 允许 depth 高于标称档。
-        let peak = self.device.dev.spec_rt.depth_peak();
+        let peak = self.device.spec_rt().depth_peak();
         if depth == 0 || depth > peak {
             return Err(ModelError::Msg(format!(
                 "spec round depth={depth} 越界（peak={peak}）"
@@ -112,7 +112,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // `u32::MAX` 哨兵）都会让 `embed` 越界读 ⇒ 首请求 `ILLEGAL_ADDRESS`。
         // 这里统一去毒：非法位用末位合法草稿（缺则 anchor）重填，并响亮计数。
         {
-            let vocab = self.device.dev.boot.model.logits_vocab();
+            let vocab = self.device.spec_dev().boot.model.logits_vocab();
             let fill = drafts
                 .iter()
                 .copied()
@@ -157,7 +157,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             && sampler_cfg.topk <= 32
             && self
                 .device
-                .dev
+                .spec_dev()
                 .graphs
                 .verify_slot(depth, 0)
                 .is_some_and(|g| g.has_output("cand"));
@@ -234,6 +234,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         depth: usize,
         prepared: Option<SpecPrepared>,
     ) -> Result<TurnEvent> {
+        // **M5-b（2026-12-16）**：PP 档的投机轮已接线 —— 首段 verify（ids→4 条流 + 本段
+        // fold 记录）→ 段间 h 流 → 末段 verify（head/接受/`mtp_h`）→ 双段各折自己的 m 行
+        // → 末段 propose。每个面缺失都会在各自的位置**响亮拒**（不静默降级），
+        // 所以这里不再设总门（旧的总门已随接线落地删除）。
         let p = match prepared {
             Some(p) => p,
             None => {
@@ -369,7 +373,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     }
                 };
                 dump_q_calibration(
-                    &self.device.dev.spec_rt.q_dump,
+                    &self.device.spec_rt().q_dump,
                     pos,
                     live,
                     m,
@@ -383,7 +387,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         "spec 采样接受需要 per-row logits(verify 路未出 logits 槽)".into(),
                     ));
                 };
-                let vocab = self.device.dev.boot.model.vocab_size();
+                let vocab = self.device.spec_dev().boot.model.vocab_size();
                 if lg.len() < rows_n * vocab {
                     return Err(ModelError::Msg(format!(
                         "spec logits 槽尺寸不符:得 {} < {}×{}",
@@ -513,7 +517,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 目标自己的抽样）在草稿**边际候选表**里的名次。
         // 量的是"扇宽 W 的第一层能捞回多少"：AL_star(W) ≈ 1 + P(rank < W)。
         // 名次在表外 = `spec.cand.rank_miss`（该 token 根本不在 top-16）。
-        if self.device.dev.spec_rt.walk() != owl_shared::config::DflashWalk::Conditional {
+        if self.device.spec_rt().walk() != owl_shared::config::DflashWalk::Conditional {
             let (picked, row) = {
                 let t = self.ingress.tspec()?;
                 (
@@ -542,7 +546,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         mcnt(&format!("spec.depth.d{depth}"), 1);
         // **AL/成本降档门（T1b）**：滚动 tokens/round 低于阈值 ⇒ 只降不升。
         // 静态 ctx 阈值在 DOCS 29.7k 会误选 d7；这个门用真实接受账补上。
-        if self.device.dev.spec_rt.adaptive() {
+        if self.device.spec_rt().adaptive() {
             // ── **P1-⑤ 双向深度阶梯**(2026-11-03)──
             //
             // 旧实现"只降不升"+ 位置门:一次误判吃到 turn 末;而 verify 占一轮
@@ -550,8 +554,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 判据全落在**接受账**上(down = AL 够不着;up = 浅档吃满饱和),
             // 与 vLLM 的 copy 检测同族但不需要额外的 lookup 信号。
             let (min_depth, down_line) = (
-                self.device.dev.spec_rt.depth_min(),
-                self.device.dev.spec_rt.adaptive_min_tpr,
+                self.device.spec_rt().depth_min(),
+                self.device.spec_rt().adaptive_min_tpr,
             );
             let t = self.ingress.tspec()?;
             t.adaptive_rounds = t.adaptive_rounds.saturating_add(1);
@@ -634,7 +638,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let t_book0 = std::time::Instant::now();
         let degraded_now;
         if degrade_on
-            && self.device.dev.spec_rt.tap_count() > 0
+            && self.device.spec_rt().tap_count() > 0
             && self.boot.probes.degrade_after > 0
         {
             let (degrade_after, probe_every0) =
@@ -643,7 +647,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 若探测长期 m=0 而普通轮 AL 正常 ⇒ 探测路径本身坏了(草稿面/位置面)。
             let was_probe = self.ingress.tspec_ref()?.spec_degraded;
             // 轮成本口径的引擎级保鲜值（借用 `tspec()` 前取出，见下）
-            let last_round_ms = self.device.dev.spec_rt.last_round_ms();
+            let last_round_ms = self.device.spec_rt().last_round_ms();
             let probe_line = if was_probe {
                 Some(format!(
                     "pos={pos} m={m} depth={depth} d={:?} ids={:?}",
@@ -903,7 +907,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 事件只能等 fold 跑完（同流 FIFO）⇒ 白丢一段。
         // **族句柄**（Arc 副本：避免 `spec_rt` 的不可变借与下面 `&mut self` 打架）。
         // 骨架从这里起只认 `Drafter` 契约，不再分族。
-        let drafter = self.device.dev.spec_rt.drafter.clone();
+        let drafter = self.device.spec_rt().drafter.clone();
         let early_propose = if !round_done_early && !degraded_now {
             match drafter.as_ref() {
                 None => None,
@@ -962,22 +966,39 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 在 TP2 下算术错误**（`force_eager_fold=true` 单流即乱码，与合批无关），
         // 而 fold 图在 TP2 双流下正确。⇒ 让 M2 重新走 fold 图（同时省 ~20ms/轮）。
         let eager_fold =
-            self.boot.probes.force_eager_fold || self.device.dev.spec_rt.force_eager_fold();
+            self.boot.probes.force_eager_fold || self.device.spec_rt().force_eager_fold();
         // **批记录直折**（2026-11-27）：合批轮里 `records` 直接就是**同宽**批 verify
         // 图的 W×rows_per 行记录块（stage 不再搬）⇒ fold 用 `cu=[lo, lo+rows]` 折本 turn 那一段。
         let fold_lo = turn_idx.zip(batch_w).map(|(t, w)| (w, t * (depth + 1)));
         // **verify-split**（2026-11-27）：verify 图不写主池 ⇒ 满接受也必须用
         // fold 把已接受前缀提交回主池（pool 在 verify 后仍是 state@pos）。
         let verify_split = self.spec_verify_split(depth);
+        // **fused 判据按段取（M5-b）**：单卡/TP = 主 rank 的 verify 图带 `f0`；
+        // PP 档首段恒无 `f0`（接受/head 在末段）⇒ **首段永远需要单独折**，
+        // 而末段若 fused 就已到 state@pos+m+1（此时轮内页边界快照结构上不可做）。
+        let pipeline = self.device.is_pipeline();
         let fused_fold = self
             .device
             .dev
             .graphs
             .verify_slot(depth, 0)
             .is_some_and(|g| g.has_output("f0"));
-        let need_fold = (m < depth || verify_split) && !fused_fold;
+        let fused_fold_spec = self
+            .device
+            .spec_dev()
+            .graphs
+            .verify_slot(depth, 0)
+            .is_some_and(|g| g.has_output("f0"));
+        // **PP**：首段恒需单独折（无 `f0`，且主池停在 state@pos）；末段 fused 时不折。
+        // **单卡/TP**：旧式 `(m<depth || split) && !fused`（fused 已折过任意 m）。
+        let need_fold = if pipeline {
+            m < depth || verify_split
+        } else {
+            (m < depth || verify_split) && !fused_fold
+        };
         let foldable = records.len()
-            == self.device.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
+            == self.device.spec_dev().pool.gdn_count()
+                * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
         if need_fold && verify_split && !foldable {
             // 结构不可能：verify-split 只给图档用，图档必有 fold 记录。若到了这里，
             // 主池未被 verify 推进、又没有记录可折 ⇒ 无法提交；响亮拒（不静默
@@ -997,6 +1018,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     self.boot.cfg.knobs.prefix_cache && self.device.snap_capacity() > 0;
                 let boundary = snap_consumer
                     .then(|| {
+                        // **PP + 末段 fused** ⇒ 末段已到 state@pos+m+1，回不到 b ⇒ 跳过
+                        // （与单卡 fused 同律：fused 档本来就不拍轮内边界快照）。
+                        if pipeline && fused_fold_spec {
+                            return None;
+                        }
                         crate::scheduler::decode_boundary_in(
                             pos,
                             pos + m + 1,
@@ -1188,7 +1214,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             );
         }
         // ⑧ 逐 token 发射(eos/预算;事件入队,pump 逐个出)
-        self.device.dev.spec_rt.record_round(m, depth, None);
+        let t_emit0 = std::time::Instant::now();
+        self.device.spec_dev_mut().spec_rt.record_round(m, depth, None);
         // E4:m 直方图进 metrics(tag 有界 0..=7;/debug/metrics 直读,
         // 免日志 grep;AL 均值 = spec.accepted/spec.rounds 同源可算)
         mcnt(&format!("spec.m{m}"), 1);
@@ -1202,7 +1229,23 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         let ts = std::time::Instant::now();
         let mut evq = std::collections::VecDeque::new();
-        for &t in &toks {
+        for (j, &t) in toks.iter().enumerate() {
+            // **ITL 锚点（M5-d）**：`spec.itl.in` = 同轮内相邻 token（µs 级突发），
+            // `spec.itl.cross` = 上一轮末 token → 本轮首 token（≈ 一轮时长）。
+            // `spec.tl.emit.first` = 本轮首 token 距轮首的偏移（含 verify+accept）。
+            let now = std::time::Instant::now();
+            if j == 0 {
+                crate::exec::mrec_at("spec.tl.emit.first", &t_round);
+            }
+            let prev = self.ingress.tspec_ref()?.last_emit_at;
+            match prev {
+                Some(p) => crate::exec::mrec(
+                    if j == 0 { "spec.itl.cross" } else { "spec.itl.in" },
+                    now.duration_since(p),
+                ),
+                None => crate::exec::mcnt("spec.itl.first", 1),
+            }
+            self.ingress.tspec()?.last_emit_at = Some(now);
             let ev = self.sample_and_emit(t).await?;
             // 预算尽的末 token 走 Token + pending Completed(见 phases)——
             // 故 active 已尽也算 done,余段作废
@@ -1230,19 +1273,35 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 会读到膨胀值，且 A 离开后 B 的降级账被污染。
         if degrade_on {
             self.device
-                .dev
+                .spec_dev_mut()
                 .spec_rt
                 .set_last_round_ms(t_all.as_secs_f32() * 1000.0);
         }
-        mrec("spec.fin.tail", t_em0.elapsed()); // accept 之后 → 轮末（含 emit）
+        // **口径修正（M5-c）**：`fin.tail` 此前又叫了一遍 `t_em0.elapsed()`（与
+        // `fin.pre_emit` 恒等）⇒ 本来想看的"发射之后那一段"根本没量到。这里改成
+        // 真正的尾部：emit 循环 + 事件合并（`t_emit0` 起）。
+        mrec("spec.fin.tail", t_emit0.elapsed());
         mrec("spec.round", t_all);
         mrec("spec.verify", t_verify);
+        // **每 token 的轮成本**（M5-c）：投机轮的价值单位是"每 token 多少 ms"，
+        // 而 `spec.round` 随 m 抖动（m=0 的轮也整轮付 verify）⇒ 两个口径都留：
+        // `spec.round.pertok` = 本轮 wall / (m+1)，中位数就是 decode 的真实单 token 成本。
+        if m + 1 > 0 {
+            mrec("spec.round.pertok", t_all / (m as u32 + 1));
+        }
+        // **未归因余量**（M5-c）：round 减去已分相（verify/fold/propose/finish）。
+        // 恒正才有意义；若贴近 0 说明分相齐了，剩下要优化的都在分相里。
+        {
+            let acc = t_verify + t_rollback + t_propose + t_finish0.elapsed();
+            mrec("spec.round.rest", t_all.saturating_sub(acc));
+        }
         if t_snap > std::time::Duration::ZERO {
             mrec("spec.snap", t_snap);
         }
         if t_rollback > std::time::Duration::ZERO {
             let tag = if records.len()
-                == self.device.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER
+                == self.device.spec_dev().pool.gdn_count()
+                    * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER
             {
                 "spec.fold"
             } else {
@@ -1278,12 +1337,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // **长上下文 decode 分相**（2026-11-29）：130K 后 decode 速度有台阶，
         // 每 64 轮打一行，分开看 verify / propose / rollback，避免只凭
         // turn 级 t/s 把“输出变长 / AL 变化 / verify 变慢”混在一起。
-        if pos >= 120_000 && self.device.dev.spec_rt.rounds().is_multiple_of(64) {
+        if pos >= 120_000 && self.device.spec_rt().rounds().is_multiple_of(64) {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             owl_shared::log_info!(
                 "decode-ctx",
                 "sid={sid:#x} pos={pos} round={} total={:.1}ms verify={:.1}ms propose={:.1}ms rollback={:.1}ms snap={:.1}ms m={m} emit={} batch_w={:?} deg={degraded_now}",
-                self.device.dev.spec_rt.rounds(),
+                self.device.spec_rt().rounds(),
                 ms(t_all),
                 ms(t_verify),
                 ms(t_propose),

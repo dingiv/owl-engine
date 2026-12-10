@@ -1013,6 +1013,30 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         crate::engine::launch_fi_plan_sync(face, out, spec).await
     }
 
+    /// **首段 verify 步**（PP；M5-b 步②）：FI 表同步 + 图入队，**零回读**。
+    ///
+    /// 为什么不复用 [`Self::verify_dev`]：那边无条件读 `tok`（`:1058`），而首段图
+    /// 只出口 `h{i}` + `r{i}`（head/接受/候选/logits 在末段，`plan_verify` 的
+    /// `StageRole::First` 臂）⇒ 首段拿 `read_output_f32("tok")` 就是响亮错。
+    ///
+    /// 零同步面：段间 hand-off 的 D2H 与图回放同流序（`decode_dev` → `link.send`
+    /// 已由 M2 逐位门证过），故此处不排干。
+    pub(crate) async fn verify_dev_first(
+        &mut self,
+        ins: &[(&str, &[f32])],
+        fi: Option<owl_iface::contract::FiPlanSpec>,
+        depth: usize,
+    ) -> Result<()> {
+        let vg = self.graphs.verify_mut(depth)?;
+        if let Some(spec) = fi {
+            // 哑输出块归属本图（见 `GraphPlan::fi_plan_out`），不跨图借块
+            let out = vg.fi_plan_out().await?;
+            crate::engine::launch_fi_plan_sync(vg.face_mut(), out, spec).await?;
+        }
+        vg.step(ins).await?;
+        Ok(())
+    }
+
     /// **verify 设备半**(P2.1-c,2026-10-19):FI plan 表同步 + verify 图入队 + 回读
     /// —— 与 [`Self::decode_dev`] 同律(**零同步面**;TP 镜像时两 rank 同跑)。
     ///

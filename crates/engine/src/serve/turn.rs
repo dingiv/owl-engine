@@ -492,6 +492,12 @@ pub(crate) struct TurnSpecState {
     /// B4:本 turn **累计**降级步数(turn 诊断账;不清零 —— 用来回答
     /// "这一轮到底有几成 token 走了裸 decode")。
     pub(crate) spec_degraded_steps: u64,
+    /// **上一个 token 的发射时刻**（M5-d；ITL 锚点的唯一状态）。
+    ///
+    /// 为什么按 turn 存：投机轮里 token 是**突发**出的 —— 同轮内相邻 token 间隔是
+    /// µs 级，跨轮才是"一轮时长"级。这两个群体必须分开统计（混在一起 p50 没有意义），
+    /// 而"跨轮"那一刀要跨 `execute_spec_round` 调用 ⇒ 状态得落在 turn 上。
+    pub(crate) last_emit_at: Option<std::time::Instant>,
     /// B4:当前探测周期(失败 ×2 退避,上限 `DEGRADE_PROBE_MAX`)
     pub(crate) spec_probe_every: usize,
     /// B4 **连续低收益窗口数**(2026-11-03 确认制):一个窗口就降级 = 太敏感

@@ -78,7 +78,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         };
         let out = self.qwen4_mtp_first_step(d, &seed, anchor, pos).await;
         // 种子块是 prefill 的根（归我们还）
-        let face = self.device.dev.graphs.session.face_mut();
+        let face = self.device.spec_dev_mut().graphs.session.face_mut();
         face.free(&[seed.id]).await?;
         out
     }
@@ -91,12 +91,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         pos: usize,
     ) -> Result<Vec<u32>> {
         let (q4, mtp) = d.parts()?;
-        if self.device.peer.is_some() {
+        if self.device.peer.is_some() && !self.device.is_pipeline() {
             return Err(ModelError::Msg(
                 "Qwen4 MTP: 只接单卡（TP 档的草稿分片未施工）".into(),
             ));
         }
-        let mut io = qwen4_draft_io(&self.device.dev.pool, d)?
+        let mut io = qwen4_draft_io(&self.device.spec_dev().pool, d)?
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "Qwen4 MTP 首轮: 草稿池缺席".into(),
             })?;
@@ -110,9 +110,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         let h = TensorOps::of_block(seed.id, io.dtype, vec![rows, io.cols])
             .slice_view((rows - 1) * io.cols, vec![1, io.cols]);
-        let env = self.device.dev.spec_rt.draft_env();
-        let rope = self.device.dev.boot.rope.clone();
-        let tp = self.device.dev.boot.tp.clone();
+        let env = self.device.spec_rt().draft_env();
+        let rope = self.device.spec_dev().boot.rope.clone();
+        let tp = self.device.spec_dev().boot.tp.clone();
         let st = DraftStep {
             q4,
             mtp,
@@ -122,9 +122,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             tp: tp.as_ref(),
         };
         let rows_cols = io.cols;
-        let depth = self.device.dev.spec_rt.depth();
+        let depth = self.device.spec_rt().depth();
         let mut res: Option<Bytes> = None;
-        let graph_ok = self.device.dev.graphs.qwen4_mtp_step_mut(1).is_some();
+        let graph_ok = self.device.spec_dev_mut().graphs.qwen4_mtp_step_mut(1).is_some();
         let mut drafts = if graph_ok {
             // 图档：种子整块 D2D 拷进 `h` 槽（源偏移 = 末行）
             let (tok, r) = self
@@ -174,7 +174,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .slice_view((prev_rows - 1) * io.cols, vec![1, io.cols]);
                 let (t, r) = self.qwen4_mtp_steps(&st, &io, &hv, &[tk], chain_pos).await?;
                 // eager 的接力根块要还（图档的 res_hc 是图槽）
-                let face = self.device.dev.graphs.session.face_mut();
+                let face = self.device.spec_dev_mut().graphs.session.face_mut();
                 face.free(&[prev.id]).await?;
                 (t, r)
             };
@@ -184,7 +184,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 图档的 res_hc 是图输出槽（不 free）；eager 的接力根块要还
         if let Some(r) = res {
             if !graph_ok {
-                let face = self.device.dev.graphs.session.face_mut();
+                let face = self.device.spec_dev_mut().graphs.session.face_mut();
                 face.free(&[r.id]).await?;
             }
         }
@@ -229,20 +229,22 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             });
         }
         let (q4, mtp) = d.parts()?;
-        if self.device.peer.is_some() {
+        if self.device.peer.is_some() && !self.device.is_pipeline() {
             return Err(ModelError::Msg(
                 "Qwen4 MTP: 只接单卡（TP 档的草稿分片未施工）".into(),
             ));
         }
         let ts_io = std::time::Instant::now();
-        let mut io = qwen4_draft_io(&self.device.dev.pool, d)?
+        let mut io = qwen4_draft_io(&self.device.spec_dev().pool, d)?
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "Qwen4 MTP: 草稿池缺席（spec.draft 不是 mtp？）".into(),
             })?;
         // 种子 h：verify 图输出槽（图态才有；eager 降级档 = 明确拒绝，不猜）
+        // **投机面（M5-b）**：`mtp_h` 出口在**末段**的 verify 图上（首段图只有
+        // `h{i}` + `r{i}`）⇒ 必须走 `spec_dev()`。
         let hb = self
             .device
-            .dev
+            .spec_dev()
             .graphs
             .verify_slot(depth, 0)
             .and_then(|g| g.output_block("mtp_h"))
@@ -259,9 +261,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         io.bt = crate::draft::mtp::chain::chain_bt(self, last_pos + 1)?;
         crate::exec::mrec("spec.qwen4mtp.io", ts_io.elapsed());
         let h_view = TensorOps::of_block(hb.id, io.dtype, vec![m + 1, io.cols]);
-        let env = self.device.dev.spec_rt.draft_env();
-        let rope = self.device.dev.boot.rope.clone();
-        let tp = self.device.dev.boot.tp.clone();
+        let env = self.device.spec_rt().draft_env();
+        let rope = self.device.spec_dev().boot.rope.clone();
+        let tp = self.device.spec_dev().boot.tp.clone();
         let st = DraftStep {
             q4,
             mtp,
@@ -271,7 +273,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             tp: tp.as_ref(),
         };
         // ① extend：m+1 行（**图档优先**；depth=1 ⇒ res_hc 不需要）
-        let graph_ok = self.device.dev.graphs.qwen4_mtp_step_mut(m + 1).is_some();
+        //
+        // **相分探针（M5-c）**：propose 的两段（extend / 链步）各自是"发射 + 一次
+        // D2H"，而 `spec.propose` 是它们的和 —— 只有分开计才知道是一段慢还是链步多。
+        let t_ext = std::time::Instant::now();
+        let graph_ok = self.device.spec_dev_mut().graphs.qwen4_mtp_step_mut(m + 1).is_some();
         // ⚠️ 图档的 `res_hc` 是**图输出槽**（持久块）：链步直接拿它的末行做 h
         // （D2D），不做任何 host 往返；eager 路则用刚 eval 出来的根块（要 free）。
         let mut graph_res: Option<Bytes> = None;
@@ -297,7 +303,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 若 t=1 图缺席/缓冲缺席，`d2d` 已在上面被降级。
             self.qwen4_mtp_chain_hop(m + 1, 1, 0).await?;
         }
+        crate::exec::mrec("spec.qwen4mtp.extend", t_ext.elapsed());
         // ② 链步：各 1 行，吃上一步 res_hc 的末行。
+        let t_chain = std::time::Instant::now();
         // `short`（A3）⇒ 链步归零：下一轮的草稿由 suffix 整块接（见 `mod.rs` 的
         // `PROPOSE_SHORT`；预测错只丢一轮 AL，正确性不变）。
         let chain_steps = if short { 0 } else { depth.saturating_sub(1) };
@@ -346,14 +354,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 // 图档缺席（eager 路）：照旧吃 eval 出来的根块
                 let (tok, next) = self.qwen4_mtp_steps(&st, &io, &h, &[tk], chain_pos).await?;
                 if let Some(old) = carry.take() {
-                    let face = self.device.dev.graphs.session.face_mut();
+                    let face = self.device.spec_dev_mut().graphs.session.face_mut();
                     face.free(&[old.id]).await?;
                 }
                 carry = Some(next);
                 drafts.extend(tok);
                 continue;
             };
-            if self.device.dev.graphs.qwen4_mtp_step_mut(1).is_none() {
+            if self.device.spec_dev_mut().graphs.qwen4_mtp_step_mut(1).is_none() {
                 return Err(ModelError::EngineInvariant {
                     what: "Qwen4 MTP: 链步需要 t=1 图（缺）".into(),
                 });
@@ -376,6 +384,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             graph_res = Some(next);
             drafts.extend(tok);
         }
+        crate::exec::mrec("spec.qwen4mtp.chain", t_chain.elapsed());
         // **接力档的轮末收割**：一次 D2H 拿回本轮全部草稿（F32 承载的 token id）。
         if d2d && !drafts.is_empty() {
             return Err(ModelError::EngineInvariant {
@@ -386,11 +395,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let n = 1 + if short { 0 } else { done.min(chain_steps) };
             drafts = self.qwen4_mtp_read_drafts(n).await?;
             // 接力档不走 `graph_read`，把"待收割"标记清干净（历史路径靠它判状态）
-            self.device.dev.spec_rt.qwen4_mtp_pending = 0;
+            self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending = 0;
         }
         // eager 路的接力根块没人消费（图档的 `res_hc` 是图槽，不 free）
         if let Some(old) = carry {
-            let face = self.device.dev.graphs.session.face_mut();
+            let face = self.device.spec_dev_mut().graphs.session.face_mut();
             face.free(&[old.id]).await?;
         }
         // `graph_res` 是图输出槽（持久块，跨回放有效）—— 调用方只读不 free，

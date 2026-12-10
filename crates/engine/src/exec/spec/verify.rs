@@ -71,11 +71,55 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             return Ok(());
         }
         if self.device.dev.graphs.has_fold(depth) {
+            // **fused 判据（M5-b）**：verify 图带 `f0` ⇒ 折叠已经在图内做完（主池已被推进）
+            // ⇒ 该段**不许再折**（再折 = 已接受前缀重放第二遍，状态被推两次）。
+            // 单卡档的 `need_fold` 已在 `execute_spec_round` 里把 fused 剔掉（此处
+            // 走到时两段均非 fused，行为与旧版逐字相同）；PP 档首段恒非 fused（接受/
+            // head 在末段）⇒ 必须折，末段若 fused 则跳过。
+            let fused_dev = self
+                .device
+                .dev
+                .graphs
+                .verify_slot(depth, 0)
+                .is_some_and(|g| g.has_output("f0"));
+            let fused_peer = self.device.peer.as_ref().is_some_and(|p| {
+                p.graphs
+                    .verify_slot(depth, 0)
+                    .is_some_and(|g| g.has_output("f0"))
+            });
+            if self.device.is_pipeline() {
+                if self.device.peer.is_none() {
+                    return Err(ModelError::EngineInvariant {
+                        what: "spec fold: PP 档缺末段（peer）".into(),
+                    });
+                }
+                let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+                if !fused_dev {
+                    dev.fold_step_dev(
+                        gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore,
+                    )
+                    .await?;
+                }
+                if let Some(p) = peer {
+                    if !fused_peer {
+                        p.fold_step_dev(
+                            gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore,
+                        )
+                        .await?;
+                    }
+                }
+                return Ok(());
+            }
             let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
             crate::exec::mirror2!(dev, peer,
                 d => d.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore),
                 p => p.fold_step_dev(gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore))?;
             return Ok(());
+        }
+        if self.device.is_pipeline() {
+            return Err(ModelError::EngineInvariant {
+                what: "spec fold: PP 档必须两段都有 fold 图（eager 快照重放面只折主 rank）".into(),
+            });
         }
         if need_restore {
             let face = self.device.dev.graphs.session.face_mut();
@@ -780,21 +824,146 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             );
             // P1.1 词表切:切档 ⇒ 两 rank 各出**半表行**、rank0 host 拼接成全表
             // （实效判据：本 rank logits 宽 < 全量；tied 档装载期已响亮拒）
-            let head_split = self.device.head_split_active();
-            let half_vocab = self.device.dev.boot.model.logits_vocab();
+            // **投机面（M5-b）**：head 在**末段**（PP 首段没有 head/logits 面）⇒
+            // 词表口径一律取 `spec_dev()`（单卡 = dev，逐字不变）。
+            let (head_split, half_vocab) = {
+                let b = &self.device.spec_dev().boot;
+                (
+                    b.model.logits_vocab() != b.model.vocab_size(),
+                    b.model.logits_vocab(),
+                )
+            };
             // **分布式 argmax 档**(2026-10-26):词表切 + 贪心 ⇒ 两 rank 各出
             // (max 值, 索引),host 只比较 2 个数/行;不再回读 4MB 半表 logits。
             // 采样档保留 logits 路径(host 采样需要完整分布)。
             let dist_argmax = head_split && !sampler_on;
             // 分布式采样(候选式):graph 有 cand 槽时不再读 logits。
             let dist_sample = want_cand;
-            let (tok_f, row_logits, cand_rows, accept) = {
+            let want_lg = sampler_on && !dist_sample;
+            let (tok_f, row_logits, cand_rows, accept) = if self.device.is_pipeline() {
+                // **PP（M5-b 步③）**：首段步进（只出 `h{i}`+`r{i}`）→ 逐流 `send→recv`
+                // → 末段步进 + 回读。与 decode 的 PP 臂同律（`exec/phases/decode.rs:386`）：
+                // `StageLink` 中转缓冲**只有一份** ⇒ **必须逐流 send→recv**（M2 定谳）。
+                // **时间轴（M5-d）**：所有 `spec.tl.vf.*` 都是"距本段起点"的偏移（ms），
+                // p50 拼起来 = 卡1 忙 → 搬运 → 卡2 忙 的真实时间轴。
+                let t_tl = std::time::Instant::now();
+                mrec_at("spec.tl.vf.s0.enq", &t_tl);
+                let crate::running::DeviceSet { dev, peer, link, .. } = &mut self.device;
+                let last = peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "spec verify: PP 档缺末段（peer）".into(),
+                })?;
+                let link = link.as_mut().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "spec verify: PP 档缺 StageLink".into(),
+                })?;
+                // ① 首段：FI 表 + 图入队（零回读；首段图无 tok 出口）
+                //
+                // **相分探针（2026-12-16 M5-c）**：PP verify 是**串行链** —— 首段步进 →
+                // 段间 h 搬运 → 末段步进+回读。三段必须分开计时，否则“verify 15.5 ms”
+                // 里看不到到底是哪一半在付钱（末段自身的 fi/launch/tok 已有
+                // `spec.verify.pre.*.r1` 细分，首段却完全是个黑盒）。
+                let t_s0 = std::time::Instant::now();
+                dev.verify_dev_first(&ins, fi_spec, depth).await?;
+                mrec("spec.vf.s0", t_s0.elapsed());
+                mrec_at("spec.tl.vf.s0.done", &t_tl);
+                // ② 段间：`h{i}` = `[rows, hidden]` f16（rows = 本轪块行数 = depth+1）
+                //
+                // send = 同步 D2H（**会等首段图跑完**），recv = H2D；两者分开计 ——
+                // send 贵 = 首段设备时间落在这一刀；recv 贵 = 真是 PCIe/驱动往返。
+                let t_ho = std::time::Instant::now();
+                let mut t_ho_d = std::time::Duration::ZERO;
+                let mut t_ho_h = std::time::Duration::ZERO;
+                let rows = block.len();
+                for i in 0..link.streams() {
+                    let name = format!("h{i}");
+                    let src = dev
+                        .graphs
+                        .verify_slot(depth, 0)
+                        .and_then(|g| g.output_block(&name))
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: format!("spec verify: 首段图无输出槽 {name}"),
+                        })?;
+                    let t_d = std::time::Instant::now();
+                    link.send(dev.graphs.verify_mut(depth)?.face_mut(), &src, rows)
+                        .await?;
+                    t_ho_d += t_d.elapsed();
+                    // 第一条流的 D2H 返回 = **卡1 图跑完**（后续流已算完，只剩搬运）
+                    if i == 0 {
+                        mrec_at("spec.tl.vf.card0.done", &t_tl);
+                    }
+                    let dst = last
+                        .graphs
+                        .verify_slot(depth, 0)
+                        .and_then(|g| g.input_block(&name))
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: format!("spec verify: 末段图无输入槽 {name}"),
+                        })?;
+                    let t_h = std::time::Instant::now();
+                    link.recv(last.graphs.verify_mut(depth)?.face_mut(), &dst, rows)
+                        .await?;
+                    t_ho_h += t_h.elapsed();
+                }
+                mrec("spec.vf.ho", t_ho.elapsed());
+                mrec_at("spec.tl.vf.ho.done", &t_tl);
+                mrec("spec.vf.ho.d", t_ho_d);
+                mrec("spec.vf.ho.h", t_ho_h);
+                // ③ 末段：FI 表按**本段池**重算（滑窗类可能只在一段有）、
+                //    槽按末段图的声明过滤（PLE/QSA 表在首段；`h{i}` 刚由 link 写叶）
+                let fi_spec_last = if fi_spec.is_some() {
+                    let p = &last.pool;
+                    let wl = if p.kv_has_swa() && p.swa_window() > 0 {
+                        p.swa_window() as i32 - 1
+                    } else {
+                        -1
+                    };
+                    Some(p.fi_plan_spec(
+                        target_rows,
+                        view_tokens_fi.unwrap_or(ctx_total_fi),
+                        wl,
+                    ))
+                } else {
+                    None
+                };
+                let refs_last: Vec<(&str, &[f32])> = ins
+                    .iter()
+                    .filter(|(n, _)| {
+                        last.graphs
+                            .verify_slot(depth, 0)
+                            .is_some_and(|g| g.has_input(n))
+                    })
+                    .map(|(n, v)| (*n, *v))
+                    .collect();
+                let t_s1 = std::time::Instant::now();
+                let (tok, _tokv, cd, lg, acc) = last
+                    .verify_dev(
+                        &refs_last,
+                        fi_spec_last,
+                        want_lg,
+                        depth,
+                        1,
+                        false,
+                        dist_sample,
+                        gdn_slot,
+                    )
+                    .await?;
+                mrec("spec.vf.s1", t_s1.elapsed());
+                // `verify_dev` 内部最后是读 `tok`（阻塞到卡2 图跑完）⇒ 此刻 = **卡2 完成**
+                mrec_at("spec.tl.vf.card1.done", &t_tl);
+                let cands = if dist_sample {
+                    Some(crate::exec::parse_local_cands(cd.as_deref().ok_or_else(
+                        || ModelError::EngineInvariant {
+                            what: "PP verify:cand 槽声明了但本轮未回读".into(),
+                        },
+                    )?))
+                } else {
+                    None
+                };
+                (tok, lg, cands, acc)
+            } else {
                 let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
                 match peer {
                     None => {
                         // **单卡采样**(2026-10-31):有 cand 槽就只回读候选(不再读
                         // `depth1 × vocab` 行 logits)。无槽(贪心 flavor)= 原路。
-                        let want_lg = sampler_on && !dist_sample;
                         let (tok, _tokv, cd, lg, accept) = dev
                             .verify_dev(
                                 &ins,
@@ -900,10 +1069,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let t_read_v = std::time::Instant::now();
             let t_tok = std::time::Instant::now();
             // 后续（块句柄 / 探针）继续用主 rank 的图 —— **本 ring 的那张**
-            let n_rec = self.device.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
+            // **投机面（M5-b）**：`hid` / `r{i}` / 词表全宽都在**末段**（PP 首段无 head、
+            // 无 tail 面）⇒ 读面一律取 `spec_dev`（单卡 = dev，逐字不变）。
+            // `vocab_full` 必须先取：`vg` 借住 `self.device` 直到本块结束。
+            let vocab_full = self.device.spec_dev().boot.model.vocab_size();
+            let n_rec = self.device.spec_dev().pool.gdn_count()
+                * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
             let vg = self
                 .device
-                .dev
+                .spec_dev_mut()
                 .graphs
                 .verify_slot_mut(depth, 0)
                 .ok_or_else(|| ModelError::EngineInvariant {
@@ -946,7 +1120,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "词表切 verify:全表行 logits 缺席(greedy 判据无据)".into(),
                     })?;
-                let v = self.device.dev.boot.model.vocab_size();
+                let v = vocab_full;
                 if lg.len() < block.len() * v {
                     return Err(ModelError::EngineInvariant {
                         what: format!(
@@ -1063,8 +1237,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 的 verify 图已捕获（图捕获面把缓冲烘成 GDN 出态）。两者同门 ⇒ 同一
     /// boot 内所有 spec verify 图（单 turn / 批宽）语义一致。
     pub(in crate::exec) fn spec_verify_split(&self, depth: usize) -> bool {
-        self.device.dev.pool.has_spec_shadow()
-            && self.device.dev.graphs.verify_slot(depth, 0).is_some()
+        // **PP（M5-b）**：verify-split 是**每段**的性质（各自的池有各自的影子），
+        // 任一段是 split ⇒ 两段的主池都停在 state@pos ⇒ 必须走 fold。
+        let dev_split = self.device.dev.pool.has_spec_shadow()
+            && self.device.dev.graphs.verify_slot(depth, 0).is_some();
+        if !self.device.is_pipeline() {
+            return dev_split;
+        }
+        let peer_split = self
+            .device
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.pool.has_spec_shadow() && p.graphs.verify_slot(depth, 0).is_some());
+        dev_split && peer_split
     }
 
     /// **② 取本轮草稿**(S6d):轮末 propose 的产物优先;首轮走 eager propose;

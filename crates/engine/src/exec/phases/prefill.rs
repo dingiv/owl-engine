@@ -477,7 +477,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             prompt_ids: chunk.prompt_ids,
             positions: chunk.positions,
             gdn_slot: chunk.gdn_slot,
-            bank: None, // peer:镜像路不给账房(草稿臂在本路响亮拒)
+            bank: Some(&mut self.memory.bank), // 末段账房（M5，同上）
             sel: None,  // peer:诊断账只在主 rank
             past_view: chunk.past_view.clone(),
             q_needed: chunk.q_needed,
@@ -742,6 +742,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 timeout,
             )
             .map_err(|e| ModelError::Msg(format!("pp p2p: wait_msg: {e}")))?;
+            let _t_wrdy = std::time::Instant::now();
             self.device
                 .peer
                 .as_mut()
@@ -847,7 +848,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot: prev.gdn_slot,
-            bank: None,
+            bank: Some(&mut self.memory.bank), // 末段账房（M5：MTP 草稿走 paged 专家，需 store 账）
             sel: None,
             past_view,
             q_needed,

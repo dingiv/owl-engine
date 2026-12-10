@@ -553,9 +553,22 @@ impl<D: DeviceClient> GraphFleet<D> {
                 // 批路径用 `fold_batch`（绑批图记录 + `cu` 选段）。per-ring 的
                 // `verify_ring`/`fold_ring` 已删除 —— propose 的 tap 走输入槽，
                 // verify 图本身与 ring 无关（GDN 行/页表都是输入）。
-                let fold = Self::plan_fold_family(vg, &mut extra_faces, &boot, t0, depth).await?;
-                let propose =
-                    Self::plan_propose_family(vg, &mut extra_faces, &boot, t0, depth).await?;
+                // **段归属（M5-a/M5-b；2026-12-16）**：propose 用 **MTP 块（blk.40）+
+                // head/mixer**，这些权重只装在**末段** ⇒ propose 全在末段。
+                // **fold 却必须两段都建**（M5-b 步①b）：fold 图只吃 **本段 GDN 池叶 +
+                // 本段 verify 的 `r{i}` 记录块**（`plan_fold_family`），与 MTP/head 无关；
+                // 而 verify-split 档两段的主池都没被 verify 推进（出态写影子）⇒
+                // **首段没有 fold 图就无法把已接受前缀提交回主池**（旧判据把 fold
+                // 一起划给末段，是 M5-a 的图面缺口）。
+                let (fold, propose) = {
+                    let f = Self::plan_fold_family(vg, &mut extra_faces, &boot, t0, depth).await?;
+                    let p = if boot.role == owl_models::layers::qwen4::StageRole::First {
+                        Vec::new()
+                    } else {
+                        Self::plan_propose_family(vg, &mut extra_faces, &boot, t0, depth).await?
+                    };
+                    (f, p)
+                };
                 phase.mark_info(
                     &format!("graph:fold+propose(depth={depth})"),
                     session.face_mut().mem_info().await,
@@ -568,7 +581,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                     // DFlash2 的 propose 是独立 `dflash` 图（按 ring 捕获、taps
                     // 由 `stage_propose_taps(ring, depth)` 从当前档 verify 输出
                     // 拷入），不走 MTP 的 `DepthGraphs.propose` 桶。
-                    let want_propose = if boot.spec.mode == crate::spec_runtime::SpecMode::DFlash2 {
+                    let want_propose = if boot.spec.mode == crate::spec_runtime::SpecMode::DFlash2
+                        || boot.role == owl_models::layers::qwen4::StageRole::First
+                    {
                         0
                     } else {
                         depth + 1
@@ -1772,6 +1787,23 @@ impl<D: DeviceClient> GraphFleet<D> {
         let batch = batch.max(1);
         let batch_mode = batch > 1;
         let depth1 = depth + 1;
+        // **段角色（M5-a；2026-12-16）**：PP 档的 verify 图必须与 session 图同律分两段 ——
+        // First = ids → 4 条 HC 流（无 head），Last = 4 条流 → head + `mtp_h`。
+        // 未分段时 PP+投机是 boot 响亮拒（`service::boot::assemble_pipeline`），
+        // 这里先就位的是**图面**；round 侧接线见 M5-b。
+        let stage_role = boot.role;
+        let hc_facts = boot
+            .model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+            .map(|m| (m.hc(), m.hidden()));
+        if stage_role != owl_models::layers::qwen4::StageRole::Whole && hc_facts.is_none() {
+            return Err(ModelError::Msg(
+                "verify 图: layer split 只接 Qwen4（hc 几何缺失）".into(),
+            ));
+        }
+        let hc_n = hc_facts.map(|(hc, _)| hc).unwrap_or(0);
+        let hc_cols = hc_facts.map(|(hc, h)| hc * h).unwrap_or(0);
         // 批 verify：每 turn depth+1 行，一次前向覆盖 B 个 turn。
         let rows = depth1 * batch;
         let tap_ids = std::sync::Arc::clone(&boot.spec.dflash_tap_ids);
@@ -1782,6 +1814,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             .map(|i| pool.kv_int8_planes(i))
             .collect();
         let gdn_caches = pool.gdn_caches();
+        // **本段** GDN 层数（fold 记录件数 = 本数 × 8）。必须先取值：闭包 `move`
+        // 之后 `gdn_caches` 不在场，而捕获日志与首段出口声明还要用它。
+        let n_gdn = gdn_caches.len();
         // **QSA（Qwen4）verify 面**：与 decode 图同源（cache + step tables）。
         let qsa_kvs = pool.qsa_layer_caches();
         let qsa_gmax = pool.qsa_gmax();
@@ -1972,25 +2007,32 @@ impl<D: DeviceClient> GraphFleet<D> {
                 });
             }
         }
-        for i in 0..gdn_caches.len() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
-            let (_gi, f) = (
-                i / owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER,
-                i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER,
-            );
-            let shape = match f {
-                // [0] = q|k|v 打包行（行跨距 = 2K+V）
-                0 => vec![rows, 2 * key_dim + value_dim],
-                1 | 2 => vec![rows, dims.nk, dims.hk],
-                3 => vec![rows, dims.nv, dims.hv],
-                _ => vec![rows, dims.nv],
-            };
-            vouts.push(OutputSlot {
-                name: format!("r{i}"),
-                shape,
-                dtype: dims.dtype,
-                layout: RowLayout::Rows,
-            });
-        }
+        // **fold 记录槽**（每层 `SPEC_FOLD_RECORDS_PER_LAYER` 件，形状由 `f = i % per` 定）。
+        //
+        // **首段也要一份**（M5-b 步①，2026-12-16 定位）：PP 档首段 verify 的 GDN
+        // 出态写的是**影子池**（`ctx.gdns_out` 在段分支之前就已设好）⇒ 主池仍停在
+        // state@pos，只能靠**首段自己的**这 176/144 件记录折到 state@(pos+m)。
+        // 旧实现把首段出口砍成只剩 `h{i}` ⇒ 首段能算不能回卷（图面缺口）。
+        let fold_record_slots = |n_gdn: usize| -> Vec<OutputSlot> {
+            (0..n_gdn * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER)
+                .map(|i| {
+                    // [0] = q|k|v 打包行（行跨距 = 2K+V；2026-12 fold 合并刀）
+                    let shape = match i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
+                        0 => vec![rows, 2 * key_dim + value_dim],
+                        1 | 2 => vec![rows, dims.nk, dims.hk],
+                        3 => vec![rows, dims.nv, dims.hv],
+                        _ => vec![rows, dims.nv],
+                    };
+                    OutputSlot {
+                        name: format!("r{i}"),
+                        shape,
+                        dtype: dims.dtype,
+                        layout: RowLayout::Rows,
+                    }
+                })
+                .collect()
+        };
+        vouts.extend(fold_record_slots(n_gdn));
         let desc = GraphPlanDesc {
             inputs: {
                 let mut v = vec![
@@ -2083,9 +2125,38 @@ impl<D: DeviceClient> GraphFleet<D> {
                     ));
                     v.push(InputSlot::f32("rep_penalty", 1).rank1().init(vec![1.0]));
                 }
+                // **段入口（Last）**：上一段的 4 条流 = 本图起点（与 session 图同名同形）。
+                if stage_role == owl_models::layers::qwen4::StageRole::Last {
+                    for i in 0..hc_n {
+                        v.push(
+                            // 元素数 = rows×hc_cols（rows = depth+1）—— 只写 hc_cols
+                            // 会与 `.shape()` 声明的 [rows, hc_cols] 自相矛盾
+                            // （boot 期 htod 响亮拒：src 32768B < 24576×F16）。
+                            // **每条流 = 一条 hc 流**（宽 `hidden`，不是 hc*hidden）：
+                            // 与 session 图的 `h{i}` 槽同宽同形（`[rows, hidden]`）。
+                            InputSlot::f16(format!("h{i}"), rows * dims.hidden)
+                                .shape(vec![rows, dims.hidden]),
+                        );
+                    }
+                }
                 v
             },
-            outputs: vouts,
+            outputs: if stage_role == owl_models::layers::qwen4::StageRole::First {
+                // **首段（PP）**：4 条流出 + **自己的 fold 记录**（head/接受/候选/
+                // logits 仍在末段）。记录件数按**本段** GDN 层数（K=22 ⇒ 22×8）。
+                let mut v: Vec<OutputSlot> = (0..hc_n)
+                    .map(|i| OutputSlot {
+                        name: format!("h{i}"),
+                        shape: vec![rows, dims.hidden],
+                        dtype: dims.dtype,
+                        layout: RowLayout::Rows,
+                    })
+                    .collect();
+                v.extend(fold_record_slots(n_gdn));
+                v
+            } else {
+                vouts
+            },
             capture: !knobs.no_graph,
             slab_fixed: knobs.cuda.capture_slab_mb.is_some(),
             // 批 verify 的固定档按宽度抬升：w=8 时 rows=64，128MiB 会在
@@ -2191,6 +2262,20 @@ impl<D: DeviceClient> GraphFleet<D> {
                 // 而不是静默写槽 0(显式依赖律)
                 None, 0, None,
             );
+            // **段入口（Last）**：h{i} 输入叶 → `ctx.hc`（模型从流起，跳过 embed）。
+            let hc_in: Option<Vec<TensorOps>> =
+                if stage_role == owl_models::layers::qwen4::StageRole::Last {
+                    let mut v = Vec::with_capacity(hc_n);
+                    for i in 0..hc_n {
+                        v.push(sc.input(&format!("h{i}"))?);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+            if let Some(v) = hc_in.as_ref() {
+                ctx.hc = Some(v.as_slice());
+            }
             let qsa_tables = if let (
                 Some(gmax),
                 Some(t2r),
@@ -2334,6 +2419,21 @@ impl<D: DeviceClient> GraphFleet<D> {
                 std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             ctx.gdn_tap = Some(tap.clone());
             let vocab = model_v.logits_vocab();
+            // **段出口（First）**：4 条流 + **本段 GDN 的 fold 记录**
+            // （同 session 图：每流落成独立块；记录件数 = 本段 GDN 层数 × 8）。
+            if stage_role == owl_models::layers::qwen4::StageRole::First {
+                let streams = model_v.streams_from_ids(&ids, &ctx)?;
+                for (i, st) in streams.iter().enumerate() {
+                    let one = owl_models::layers::concat_rows(&[st], ctx.tokens, dims.hidden);
+                    sc.output(format!("h{i}"), &one)?;
+                }
+                // tap 由 GDN 层在 `ctx.gdn_tap` 在场时按层序推入（每层 8 件，
+                // `gdn.rs`）—— 与末段同一份记录语义，只是层集 = 本段。
+                for (i, t) in tap.borrow().iter().enumerate() {
+                    sc.output(format!("r{i}"), t)?;
+                }
+                return Ok(());
+            }
             let (hidden, taps) = if mtp_h_cols > 0 {
                 // W20/W1：Qwen4 MTP —— 同一条前向两个出口。`hid` 仍是 final mix
                 // 之后（既有消费者：extend 的 hiddens），`mtp_h` 是 mixer **之前**
@@ -2344,7 +2444,11 @@ impl<D: DeviceClient> GraphFleet<D> {
                     .ok_or_else(|| owl_iface::contract::ModelError::Msg(
                         "verify 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
                     ))?;
-                let (h, h_hc) = q4.last_hidden_with_mtp_h(&ids, &ctx);
+                // 段入口（Last）= 从上一段的 4 条流起；整模档 = 从 ids 起。
+                let (h, h_hc) = match hc_in.as_ref() {
+                    Some(hc) => q4.last_hidden_with_mtp_h_from_hc(hc.as_slice(), &ctx),
+                    None => q4.last_hidden_with_mtp_h(&ids, &ctx),
+                };
                 sc.output("mtp_h", &h_hc)?;
                 (h.clone(), vec![h])
             } else if dflash_tap_decl {
@@ -2456,7 +2560,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             PlanOutcome::Captured => {
                 owl_shared::log_info!(
                     "boot",
-                    "verify 桶形图捕获(T={depth1}×B{batch}={rows}) +{:.2}s",
+                    "verify 桶形图捕获(T={depth1}×B{batch}={rows}, 段={stage_role:?}, \
+                     fold 记录槽={} 件) +{:.2}s",
+                    n_gdn * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER,
                     t0.elapsed().as_secs_f32()
                 );
                 Ok((

@@ -398,13 +398,10 @@ async fn assemble_pipeline(
     // **投机分卡 = M5**（2026-12-13）：PP v1 只跑无投机档。spec 的图族/草稿链
     // 归属要先分卡（verify/fold/propose/MTp）—— 未接线前必须响亮拒，
     // 不许“cfg 说 depth>0、执行面按 Off 跑”的静默失配。
-    if spec.engine.knobs.draft.depth > 0 {
-        return Err(ModelError::Msg(format!(
-            "[pp] layer split v1 只跑无投机档（spec.depth={}）：投机分卡在 M5。\
-             请把 [spec].depth 设为 0",
-            spec.engine.knobs.draft.depth
-        )));
-    }
+    // **M5-a（2026-12-16）**：verify 图已按段拆开（首段只出 4 条流、末段吃流出
+    // head+mtp_h）⇒ boot 期可以真捕获两段图；**轮内接线（M5-b）未完成**，
+    // 由 `execute_spec_round` 对 PP 响亮拒。这里只保留"只接 MTP"这一条实质约束
+    // （DFlash2 的 tap 跨界 = M6，配置层已拒）。
     if spec.format != owl_shared::config::ModelFormat::Gguf {
         return Err(ModelError::Msg(format!(
             "[pp] layer split v1 只接 format = \"gguf\"（实得 {:?}）",
@@ -456,8 +453,10 @@ async fn assemble_pipeline(
 
     let mut cfg_first = spec.engine.clone();
     cfg_first.device_ordinal = ord[0];
-    // 首段没有草稿面（verify/fold/propose/MTP 全在末段）。
-    cfg_first.knobs.draft.depth = 0;
+    // **首段保留 depth，只关"草稿器"**（2026-12-16 M5）：`spec_runtime` 按
+    // `SpecBootInput::staged_first` 判「有 depth、无草稿器」——verify 图照建
+    // （ids → 4 条 h），草稿/head/接受在末段。旧的 `depth = 0` 会让调度面
+    // `spec_rt.depth()==0` ⇒ **静默回落普通 decode**（实测 `spec.round` 一次不出现）。
     let mut cfg_last = spec.engine.clone();
     cfg_last.device_ordinal = ord[1];
 

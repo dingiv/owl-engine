@@ -11,12 +11,17 @@ use owl_models::ops::PlanNode;
 
 /// 执行设备域（单卡 = 1 rank；TP = 2 rank）。
 pub struct DeviceSet<D: DeviceClient> {
-    /// **主 rank**：单卡 = 唯一；TP = rank0；**PP = 末段**（head 侧）。
+    /// **主 rank**：单卡 = 唯一；TP = rank0；**PP = 首段**。
     ///
-    /// 为什么 PP 把末段放主位：logits/token/采样/step 输入表都天然读 `dev`
-    /// ⇒ 段切分不必改任何读面；首段放 `peer`（只产 4 条流）。
+    /// 为什么 PP 把**首段**放主位（`parallel/pp.rs` 的 `into_running` 定谳）：
+    /// PLE 查表、step 输入表、prefill 段表都在这一面 —— 与 `SpecRuntime` 的
+    /// **决策面**同侧（`dev.spec_rt` 是调度/轮读的那份）。段切分因此不动任何
+    /// 写面；只产 4 条流的末段放 `peer`。
+    ///
+    /// ⚠️ **头/采样/`mtp_h`/草稿器在末段**（`peer`）⇒ 投机读面走 [`Self::spec_dev`]，
+    /// 不许直接读 `dev`（旧注释把两者写反过，2026-12-16 订正）。
     pub(crate) dev: RankDev<D>,
-    /// 次 rank：TP = rank1（镜像）；PP = 首段。
+    /// 次 rank：TP = rank1（镜像）；PP = **末段**（head / 采样 / MTP 草稿）。
     pub(crate) peer: Option<RankDev<D>>,
     pub(crate) vlm_cache: [VlmMergedCache; 2],
     /// **流水线段数**（1 = 单卡/TP；2 = PP）。
@@ -149,6 +154,37 @@ impl<D: DeviceClient> DeviceSet<D> {
     /// 是否流水线档（两段）。
     pub(crate) fn is_pipeline(&self) -> bool {
         self.stages > 1
+    }
+
+    /// **投机面（spec face）归属段**（M5-b；2026-12-16）。
+    ///
+    /// PP 里草稿器 / `mtp_h` 出口 / head / 采样槽 / fold / propose **全在末段**
+    /// （`peer`），而 `dev` 是首段（PLE 查表、step 输入表在那一面）。
+    /// 投机代码此前一律写死 `device.dev`，于是 PP 上即使图分好了段，
+    /// 轮内读的仍是首段（无 head / 无草稿器）⇒ 静默或错读。
+    ///
+    /// 单卡 / TP：`stages == 1` ⇒ 恒 `dev`（旧行为逐字不变）。
+    pub(crate) fn spec_dev(&self) -> &RankDev<D> {
+        if self.is_pipeline() {
+            self.peer.as_ref().unwrap_or(&self.dev)
+        } else {
+            &self.dev
+        }
+    }
+
+    /// 见 [`Self::spec_dev`]。
+    pub(crate) fn spec_dev_mut(&mut self) -> &mut RankDev<D> {
+        if self.is_pipeline() {
+            if self.peer.is_some() {
+                return self.peer.as_mut().expect("已判 Some");
+            }
+        }
+        &mut self.dev
+    }
+
+    /// 投机运行态（`SpecRuntime`）—— 与 [`Self::spec_dev`] 同一归属。
+    pub(crate) fn spec_rt(&self) -> &crate::spec::spec_runtime::SpecRuntime {
+        &self.spec_dev().spec_rt
     }
 }
 
