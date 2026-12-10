@@ -16,7 +16,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     ///   （跨页边界： state@b 拍快照 → 再 state@fed）；
     /// - **eager 档**（无图）= 记录前缀一次 multi-root eval（零整模前向）。
     ///
-    /// 调用方保证 `records` 齐（= 8 × GDN 层数）且 `1 ≤ rows ≤ depth + 1`。
+    /// 调用方保证 `records` 齐（= 6 × GDN 层数）且 `1 ≤ rows ≤ depth + 1`。
     ///
     /// `rows = depth + 1` = verify 满接受（anchor + 全部草稿）；verify 记录
     /// 本身有 depth+1 行，fold 图也按 m=depth 捕获，故与 rows≤depth 同形。
@@ -97,10 +97,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             .enumerate()
             .map(|(i, b)| {
                 let shape = match i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
-                    0 | 1 => vec![m1, key_dim],
-                    2 => vec![m1, value_dim],
-                    3 | 4 => vec![m1, d.nk, d.hk],
-                    5 => vec![m1, d.nv, d.hv],
+                    // [0] = q|k|v 打包行（行跨距 = 2K+V；`conv_replay3` 按 xs/xo_* 直读）
+                    0 => vec![m1, 2 * key_dim + value_dim],
+                    1 | 2 => vec![m1, d.nk, d.hk],
+                    3 => vec![m1, d.nv, d.hv],
                     _ => vec![m1, d.nv],
                 };
                 TensorOps::of_block(b.id, d.dtype, shape)
@@ -338,7 +338,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
 
     /// **③ verify 轮**(S6d):`[anchor, d1..dk]` 一次前向。
     ///
-    /// 图态 = 一次 replay + fold 记录(每层 8 件);eager fallback = 旧
+    /// 图态 = 一次 replay + fold 记录(每层 6 件);eager fallback = 旧
     /// `verify_forward`。TP 档两 rank 必须同跑(verify 图含 AR,T=depth+1 行
     /// RowParallel);词表切档 = 两 rank 各出半表、rank0 host 拼接。
     ///

@@ -2041,17 +2041,22 @@ impl DecodeArm {
 ///
 /// 为什么是 16:DFlash2 NInfer 路线 K=1..15 ⇒ W=K+1 最大 16。
 /// 它只约束 verify 图/输入槽/`kv_slots` 的行数；GDN fold 记录是另一个
-/// 常量 [`SPEC_FOLD_RECORDS_PER_LAYER`]（8 件/层），不要混用。
+/// 常量 [`SPEC_FOLD_RECORDS_PER_LAYER`]（6 件/层），不要混用。
 /// 这是**结构性**上限 —— `[spec] depth` 超出即拒启(不静默截断;
 /// 2026-10-21 前该处是 `depth_raw.min(3/7)` 的硬钳,MTP 因此只能跑 3 步)。
 pub const SPEC_VERIFY_ROWS_MAX: usize = 16;
 
-/// **每层 GDN fold 记录件数**(conv 三 raw + 递推五件;与 verify 行数无关)。
+/// **每层 GDN fold 记录件数**（与 verify 行数无关）。**单一产地**：
+/// `owl_models::spec::REC_PER_LAYER` 是它的别名。
+///
+/// 布局（2026-12-15 起 6 件）：[0] = q|k|v **打包行**（行跨距 = 2K+V，
+/// `conv_replay3` 按 `xs/xo_*` 直读）、[1] = q_n、[2] = k_n、[3] = v_c、
+/// [4] = g、[5] = beta。原先的「conv 三 raw」三件合并成一件，
+/// 目的 = verify 图每层省 3 发 `narrow_strided`（30 层 ≈ −90 节点）。
 ///
 /// 历史上它和 `SPEC_VERIFY_ROWS_MAX` 都是 8，被误当同一常量使用；
-/// DFlash2 K=1..15 把行容量抬到 16 后必须解耦，否则会去找不存在的
-/// r{16..31} 输出槽。
-pub const SPEC_FOLD_RECORDS_PER_LAYER: usize = 8;
+/// 两者必须解耦，否则会去找不存在的 r{16..31} 输出槽。
+pub const SPEC_FOLD_RECORDS_PER_LAYER: usize = 6;
 
 /// **MTP/投机深度的上限**(= 行容量 - 1)
 pub const SPEC_DEPTH_MAX: usize = SPEC_VERIFY_ROWS_MAX - 1;

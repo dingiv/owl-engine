@@ -316,10 +316,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .enumerate()
             .map(|(i, b)| {
                 let shape = match i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
-                    0 | 1 => vec![m1, key_dim],
-                    2 => vec![m1, value_dim],
-                    3 | 4 => vec![m1, d.nk, d.hk],
-                    5 => vec![m1, d.nv, d.hv],
+                    // [0] = q|k|v 打包行（行跨距 = 2K+V；`conv_replay3` 按 xs/xo_* 直读）
+                    0 => vec![m1, 2 * key_dim + value_dim],
+                    1 | 2 => vec![m1, d.nk, d.hk],
+                    3 => vec![m1, d.nv, d.hv],
                     _ => vec![m1, d.nv],
                 };
                 TensorOps::of_block(b.id, d.dtype, shape)

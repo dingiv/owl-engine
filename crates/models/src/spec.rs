@@ -8,13 +8,18 @@ use crate::layers::gdn::{fold_layer, recurrence_varlen4, GdnBuffers, GdnRec4};
 use crate::model::Model;
 use crate::tensor::TensorOps;
 
-/// 每层记录数(conv 三 raw + 递推五件;gdn.rs tap 推入序)
-pub const REC_PER_LAYER: usize = 8;
+/// 每层记录数（conv 打包一件 + 递推五件;gdn.rs tap 推入序）
+/// [0] = q|k|v 打包行（行跨距 = 2K+V）
+/// [1..3] = q_n / k_n / v_c ; [4..6] = g / beta
+/// **2026-12-15**：8 → 6（三件 q/k/v raw 合并成一件打包行 —— verify 图每层
+/// 省 3 发 `narrow_strided`，`conv_replay3` 按 xs/xo_* 直读）。
+/// 数值**单一产地** = `owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER`。
+pub const REC_PER_LAYER: usize = owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
 
 /// fold 树(E5-M4):遍历模型的 GDN 层,按 verify 图 tap 记录重放
 /// 已接受前缀 m+1 行(行 0 = anchor,行 1..=m = 已接受草稿)。
 ///
-/// - `rec`:记录平铺(8 × n_gdn;引擎侧 = verify 图输出块的 of_block
+/// - `rec`:记录平铺(6 × n_gdn;引擎侧 = verify 图输出块的 of_block
 ///   前缀视图,形状 [m+1, ·]);
 /// - `gdns`:会话 GDN 状态块组叶子(restore 批量通道已回 state@F-1);
 /// - 返回 = 4 × n_gdn 个副作用根(conv ×3 + 递推;multi-root eval
@@ -53,7 +58,7 @@ pub fn fold_tree(
     }
     if rec.len() != REC_PER_LAYER * n_gdn {
         return Err(ModelError::Msg(format!(
-            "fold_tree: 记录数 {} ≠ 8 × GDN 层数 {}",
+            "fold_tree: 记录数 {} ≠ {REC_PER_LAYER} × GDN 层数 {}",
             rec.len(),
             n_gdn
         )));
@@ -77,8 +82,8 @@ pub fn fold_tree(
         if !net.fold_replay3() {
             groupable = false;
         }
-        let qn = rec[gchk * REC_PER_LAYER + 3].shape();
-        let vc = rec[gchk * REC_PER_LAYER + 5].shape();
+        let qn = rec[gchk * REC_PER_LAYER + 1].shape();
+        let vc = rec[gchk * REC_PER_LAYER + 3].shape();
         if qn.len() != 3 || vc.len() != 3 || qn[2] != 128 || (vc[1] * vc[2]) % 32 != 0 {
             groupable = false;
         } else {
@@ -113,10 +118,10 @@ pub fn fold_tree(
         let net = layer
             .gdn_mixer()
             .ok_or_else(|| ModelError::Msg("fold_tree: GDN 层缺 mixer".into()))?;
-        let rec8 = &rec[gi * REC_PER_LAYER..(gi + 1) * REC_PER_LAYER];
+        let rec = &rec[gi * REC_PER_LAYER..(gi + 1) * REC_PER_LAYER];
         let r = fold_layer(
             net,
-            rec8,
+            rec,
             &gdns_in[gi],
             &gdns_out[gi],
             slots,
@@ -130,14 +135,14 @@ pub fn fold_tree(
             for root in r.iter().take(r.len().saturating_sub(1)) {
                 roots.push(root.clone());
             }
-            let vc_shape = rec8[5].shape();
+            let vc_shape = rec[3].shape();
             let out = TensorOps::uninit(Dtype::F16, vec![m1, vc_shape[1], vc_shape[2]]);
             grouped.push((
-                rec8[3].clone(),
-                rec8[4].clone(),
-                rec8[5].clone(),
-                rec8[6].clone(),
-                rec8[7].clone(),
+                rec[1].clone(),
+                rec[2].clone(),
+                rec[3].clone(),
+                rec[4].clone(),
+                rec[5].clone(),
                 gdns_in[gi].rec.clone(),
                 gdns_out[gi].rec.clone(),
                 out,

@@ -227,7 +227,7 @@ impl DecoderLayer {
             TokenMixer::Full(a) => a.forward(&n1, ctx),
             TokenMixer::Gdn(g) => g.forward(&n1, ctx),
         };
-        // gdn_tap 若设:mixer 的 gdn forward 自行推 8 件(q/k/v raw +
+        // gdn_tap 若设:mixer 的 gdn forward 自行推 6 件(q|k|v 打包行 +
         // q_n/k_n/v_c/g/beta),调用方(bisect)在层后统一收割
         let h = xs.add(&mixed);
         let n2 = self.post_ln.forward(&h, ctx);

@@ -185,6 +185,7 @@ impl KernelSpec for ConvL2F16 {
 
 /// `owl_gdn_conv_replay3_f16` —— fold replay 的 q/k/v 三段 conv 单发
 /// (输出仅 q 段;k/v 段只更新 state,fold 输出丢弃)。
+/// 输入可走**打包基址 + 行跨距/段偏移**（`xs`/`xo_*`；旧语义 = xs=dim, xo=0）。
 pub struct ConvReplay3F16;
 
 #[kernel_tags("dom.gdn", "role.attn", "phase.decode")]
@@ -211,6 +212,12 @@ impl KernelSpec for ConvReplay3F16 {
         Param::i32("dk"),
         Param::i32("dv"),
         Param::i32("silu"),
+        // **打包输入（2026-12-15）**：xs = 行跨距（<=0 = 旧语义 dim），
+        // xo_* = 三段列偏移（旧路 0）。x_q/x_k/x_v 可指向同一打包块。
+        Param::i32("xs"),
+        Param::i32("xo_q"),
+        Param::i32("xo_k"),
+        Param::i32("xo_v"),
         Param::t_out("out", Dtype::F16, 2),
     ];
     const POOL: &'static [PoolAccess] = &[PoolAccess::rw(pools::GDN_STATE, Dtype::F32)];

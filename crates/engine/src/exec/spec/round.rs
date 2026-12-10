@@ -99,7 +99,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
 
         // ③ verify 块 [anchor, d1..dk] @ pos..pos+depth:图态(一次 replay
         // + fold 记录)或 eager fallback(旧 verify_forward)。fold 记录
-        // = 每层 8 件(conv 三 raw + 递推五件)。
+        // = 每层 6 件(conv q|k|v 打包行 + 递推五件)。
         //
         // **块深度 = 图深度（唯一真源）**：verify 图按 `depth+1` 行捕获，块必须
         // 恰好 `depth+1` 行（否则 `verify.rs` 的响亮拒会触发）。草稿面任何来源

@@ -524,7 +524,7 @@ impl Model {
     /// E5-DF4 崩坏排查:逐层 bisect + 指定层五站 stage tap(非 dflash
     /// 诊断路;与 forward_stages 同式非原地展开,自洽即可)。调用方
     /// multi eval 后自行收割 checksum;gdn 层的 ctx.gdn_tap 若设,
-    /// stage 层的 8 件(gdn 前向内部节点)一并带出。
+    /// stage 层的 6 件(gdn 前向内部节点)一并带出。
     /// 返回 (fin, [(名, 节点)]):名 = embed / l{i} / s{L}.{n1|mixed|h|n2|mlp|out|g{j}.f} / fin。
     pub fn prefill_bisect(
         &self,
@@ -544,16 +544,18 @@ impl Model {
             let sub = self.layer_ctx(ctx, kvi, gi);
             if Some(li) == stage_layer {
                 // 六站展开(与 forward_stages 逐式同源;gdn_tap 若设,
-                // mixer 内自推 8 件 → 层后收割)
+                // mixer 内自推 6 件 → 层后收割)
                 let st = layer.forward_bisect_stages(&xs, &sub);
                 let names = ["n1", "mixed", "h", "n2", "mlp", "out"];
                 for (j, n) in st.iter().enumerate() {
                     nodes.push((format!("s{li}.{}", names[j]), n.clone()));
                 }
                 if let Some(tap) = &sub.gdn_tap {
-                    let gdn_fields = ["q", "k", "v", "qn", "kn", "vc", "g", "beta"];
+                    // 记录布局（2026-12-15）：[0] = q|k|v 打包行，[1..] 五件
+                    let gdn_fields = ["qkv", "qn", "kn", "vc", "g", "beta"];
+                    let nf = gdn_fields.len();
                     for (j, n) in tap.borrow_mut().drain(..).enumerate() {
-                        nodes.push((format!("s{li}.g{}", gdn_fields[j % 8]), n));
+                        nodes.push((format!("s{li}.g{}", gdn_fields[j % nf]), n));
                     }
                 }
                 xs = st[5].clone();

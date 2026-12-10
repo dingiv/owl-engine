@@ -1692,7 +1692,7 @@ impl<D: DeviceClient> GraphFleet<D> {
     /// ② verify 桶形图(E5-M4;T = depth+1 定形;spec 模式专用)—— 消
     /// 投机轮的整模 eager 发射税(~830 发 × ~25µs)。FI **在图内**(W4 转正;
     /// plan ctx 烘上界 + 引擎每轮窗外刷精确表);输出 = tok/hid +
-    /// **GDN fold 记录**(每层 8 件,tap 收集 → 多根共享 memo 单次归约,
+    /// **GDN fold 记录**(每层 6 件,tap 收集 → 多根共享 memo 单次归约,
     /// 刀 1.6 语义)。捕获失败 → None → 执行器落旧 eager verify+重放路。
     async fn plan_verify(
         vface: D,
@@ -1915,10 +1915,10 @@ impl<D: DeviceClient> GraphFleet<D> {
                 i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER,
             );
             let shape = match f {
-                0 | 1 => vec![rows, key_dim],
-                2 => vec![rows, value_dim],
-                3 | 4 => vec![rows, dims.nk, dims.hk],
-                5 => vec![rows, dims.nv, dims.hv],
+                // [0] = q|k|v 打包行（行跨距 = 2K+V）
+                0 => vec![rows, 2 * key_dim + value_dim],
+                1 | 2 => vec![rows, dims.nk, dims.hk],
+                3 => vec![rows, dims.nv, dims.hv],
                 _ => vec![rows, dims.nv],
             };
             vouts.push(OutputSlot {
@@ -2542,10 +2542,10 @@ impl<D: DeviceClient> GraphFleet<D> {
                         .enumerate()
                         .map(|(i, b)| {
                             let shape = match i % owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER {
-                                0 | 1 => vec![m1, d.nk * d.hk],
-                                2 => vec![m1, d.nv * d.hv],
-                                3 | 4 => vec![m1, d.nk, d.hk],
-                                5 => vec![m1, d.nv, d.hv],
+                                // [0] = q|k|v 打包行（行跨距 = 2K+V）
+                                0 => vec![m1, 2 * (d.nk * d.hk) + d.nv * d.hv],
+                                1 | 2 => vec![m1, d.nk, d.hk],
+                                3 => vec![m1, d.nv, d.hv],
                                 _ => vec![m1, d.nv],
                             };
                             TensorOps::of_block(b.id, d.dtype, shape)

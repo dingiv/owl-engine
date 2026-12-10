@@ -426,11 +426,13 @@ pub(crate) fn conv_fwd(
 /// fold replay:q/k/v 三段 conv 单发(输出仅 q 段;调用方丢弃)。
 /// 只保留 conv state 副作用,k/v 段不写 out —— 不触碰 tap/fold 的
 /// 精确输出块契约。
+///
+/// **打包输入（2026-12-15）**：`x` 是 q|k|v 拼接行的**同一基址**，段内寻址
+/// = `x + row*xs + xo[seg] + channel`；旧语义（三段各自连续）用 `xs = dim`
+/// 表达。调用方不再物化三段 `narrow_strided`（verify 图每层 −3 节点）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv_replay3(
-    x_q: &TensorOps,
-    x_k: &TensorOps,
-    x_v: &TensorOps,
+    x: &TensorOps,
     w_q: &TensorOps,
     w_k: &TensorOps,
     w_v: &TensorOps,
@@ -442,6 +444,8 @@ pub(crate) fn conv_replay3(
     dq: usize,
     dk: usize,
     dv: usize,
+    // 打包行跨距（元素数）；= dq+dk+dv 的紧凑打包
+    xs: usize,
     silu: bool,
 ) -> TensorOps {
     let batch = cu
@@ -450,9 +454,10 @@ pub(crate) fn conv_replay3(
         .map(|n| n.saturating_sub(1).max(1))
         .unwrap_or(1);
     TensorOps::call(SemanticKernel::GdnConvReplay3)
-        .arg(x_q)
-        .arg(x_k)
-        .arg(x_v)
+        // x_q/x_k/x_v 三形参指向同一打包基址（核按 xs/xo_* 寻址）
+        .arg(x)
+        .arg(x)
+        .arg(x)
         .arg(w_q)
         .arg(w_k)
         .arg(w_v)
@@ -469,6 +474,10 @@ pub(crate) fn conv_replay3(
         .arg_i32(dk as i32)
         .arg_i32(dv as i32)
         .arg_i32(silu as i32)
+        .arg_i32(xs as i32)
+        .arg_i32(0) // xo_q
+        .arg_i32(dq as i32) // xo_k
+        .arg_i32((dq + dk) as i32) // xo_v
         .with_shape(Dtype::F16, vec![tokens, dq])
 }
 
@@ -569,14 +578,15 @@ pub(crate) fn conv_l2(
 
 /// fold 单层重放(E5-M4;§四.4 v2):部分接受后从快照态 state@F-1
 /// 重放已接受前缀 m+1 行 —— **零整模前向**,复用现役 prefill 核:
-/// conv_fwd ×3(raw 记录 + 快照 conv 态 → conv@F+m)+ 递推核
+/// conv 重放(打包 q|k|v 记录 + 快照 conv 态 → conv@F+m)+ 递推核
 /// (post-conv 记录 + 快照 rec 态 → rec@F+m)。记录 = verify 图 tap
-/// 推入序每层 8 件([0..3] conv raw / [3..8] 递推输入),已前缀切片。
-/// 返回 4 个副作用根(输出弃;状态原地;multi-root eval 消费)。
+/// 推入序每层 6 件([0] = q|k|v 打包行 / [1..3] = q_n/k_n/v_c / [4..6] = g/beta),
+/// 已前缀切片。
+/// 返回 2/4 个副作用根(输出弃;状态原地;multi-root eval 消费)。
 #[allow(clippy::too_many_arguments)]
 pub fn fold_layer(
     net: &GatedDeltaNet,
-    rec8: &[TensorOps],
+    rec: &[TensorOps],
     // 读态（spec 快照）
     conv: &GdnBuffers,
     // 写态（主池）；与 `conv` 同一引用 = 旧原地
@@ -589,6 +599,8 @@ pub fn fold_layer(
 ) -> Vec<TensorOps> {
     let key_dim = net.nk * net.hk_dim;
     let value_dim = net.nv * net.hv_dim;
+    // 记录 [0] = q|k|v 打包行（行跨距 = 2K+V）：重放核按 xs/xo_* 直接寻址。
+    let packed_w = 2 * key_dim + value_dim;
     let w_decl = net.conv_w.decl();
     let w_q = narrow_strided(&w_decl, key_dim, 4, 0, 4, vec![key_dim, 4]);
     let w_k = narrow_strided(&w_decl, key_dim, 4, key_dim * 4, 4, vec![key_dim, 4]);
@@ -607,13 +619,25 @@ pub fn fold_layer(
     if replay3 {
         // conv3 单发已做完全部 q/k/v state 副作用;root 布局 = 2/层。
         roots.push(conv_replay3(
-            &rec8[0], &rec8[1], &rec8[2], &w_q, &w_k, &w_v, conv, conv_out, slots, cu, m1, key_dim,
-            key_dim, value_dim, true,
+            &rec[0], &w_q, &w_k, &w_v, conv, conv_out, slots, cu, m1, key_dim, key_dim, value_dim,
+            packed_w, true,
         ));
     } else {
+        // 旧 4 根臂：conv_fwd 吃**各段连续**的 [T, dim] ⇒ 从打包记录切三段视图
+        // （这里仍会产生 narrow 节点；非 Qwen4 模型非性能热点）。
+        let x_q = narrow_strided(&rec[0], m1, packed_w, 0, key_dim, vec![m1, key_dim]);
+        let x_k = narrow_strided(&rec[0], m1, packed_w, key_dim, key_dim, vec![m1, key_dim]);
+        let x_v = narrow_strided(
+            &rec[0],
+            m1,
+            packed_w,
+            2 * key_dim,
+            value_dim,
+            vec![m1, value_dim],
+        );
         // conv 三段重放(状态副作用;输出弃 —— 递推吃记录,不消费重放输出)
         roots.push(conv_fwd(
-            &rec8[0],
+            &x_q,
             &w_q,
             &conv.conv_q,
             Some(&conv_out.conv_q),
@@ -624,7 +648,7 @@ pub fn fold_layer(
             true,
         ));
         roots.push(conv_fwd(
-            &rec8[1],
+            &x_k,
             &w_k,
             &conv.conv_k,
             Some(&conv_out.conv_k),
@@ -635,7 +659,7 @@ pub fn fold_layer(
             true,
         ));
         roots.push(conv_fwd(
-            &rec8[2],
+            &x_v,
             &w_v,
             &conv.conv_v,
             Some(&conv_out.conv_v),
@@ -657,21 +681,21 @@ pub fn fold_layer(
                 .arg_i32(n as i32)
                 .with_shape(Dtype::F32, x.shape().to_vec())
         };
-        let q_f = cast(&rec8[3]);
-        let k_f = cast(&rec8[4]);
-        let v_f = cast(&rec8[5]);
-        let g_f = cast(&rec8[6]);
-        let beta_f = cast(&rec8[7]);
+        let q_f = cast(&rec[1]);
+        let k_f = cast(&rec[2]);
+        let v_f = cast(&rec[3]);
+        let g_f = cast(&rec[4]);
+        let beta_f = cast(&rec[5]);
         roots.push(scalar_delta(
             &q_f, &k_f, &v_f, &g_f, &beta_f, &conv.rec, slot_host, m1, net.nv, net.nk, net.hk_dim,
         ));
     } else {
         roots.push(recurrence_varlen(
-            &rec8[3],
-            &rec8[4],
-            &rec8[5],
-            &rec8[6],
-            &rec8[7],
+            &rec[1],
+            &rec[2],
+            &rec[3],
+            &rec[4],
+            &rec[5],
             &conv.rec,
             Some(&conv_out.rec),
             slots,
@@ -1363,14 +1387,32 @@ impl GatedDeltaNet {
                 ctx.gdn_slot.is_some(),
             );
         }
-        // E5-M4 fold 记录(verify 图 tap;生产路径 None 零开销):每层 8 件
-        // 依序推入 —— conv 重放三 raw(q/k/v)+ 递推重放五件(post-conv/
-        // norm/gating:q_n/k_n/v_c/g/beta)。层序 = 推入序,fold 按序消费。
+        // E5-M4 fold 记录(verify 图 tap;生产路径 None 零开销):每层 6 件
+        // 依序推入 —— conv 重放一件(q|k|v **打包行**,行跨距 = 2K+V)+ 递推重放
+        // 五件(post-conv/norm/gating:q_n/k_n/v_c/g/beta)。层序 = 推入序,fold
+        // 按序消费。
+        //
+        // **打包记录（2026-12-15）**：原先推三件 q/k/v（= `narrow_strided`
+        // 物化，每层 3 个图节点）—— 改成推 qkv 基址 + 行跨距，由
+        // `conv_replay3` 按 `xs/xo_*` 寻址（逐位同：同一块内存同一列）。
+        // `Merged` 投影臂（qkvz 合发）的行宽 > 2K+V ⇒ 仍需一次 narrow 收窄
+        // 到 conv 段（Qwen4 是 `split_proj` ⇒ 零 narrow）。
         if let Some(tap) = &ctx.gdn_tap {
+            let packed_w = 2 * key_dim + value_dim;
+            let qkv_rec = if pr.qkv_w == packed_w {
+                pr.qkv.clone()
+            } else {
+                narrow_strided(
+                    &pr.qkv,
+                    tokens,
+                    pr.qkv_w,
+                    0,
+                    packed_w,
+                    vec![tokens, packed_w],
+                )
+            };
             let mut b = tap.borrow_mut();
-            b.push(q.clone());
-            b.push(k.clone());
-            b.push(v.clone());
+            b.push(qkv_rec);
             b.push(q_n.reshape(vec![tokens, self.nk, self.hk_dim]));
             b.push(k_n.reshape(vec![tokens, self.nk, self.hk_dim]));
             b.push(v_c.reshape(vec![tokens, self.nv, self.hv_dim]));
