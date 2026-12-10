@@ -403,11 +403,15 @@ pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
 ///
 /// 专家：AWQ 档走 **K=E 全驻留的 paged bank**（第二份，前缀 `mtp`，1 层），
 /// 因此 MTP 的 `PagedSpec` = 主干那份克隆后把 `slots` 拉到 `experts`、关 ring/adaptive。
-/// **MTP(AWQ) 启用闸**（2026-12-14）：键面/装载/专家 bank 已全通（boot 能就绪、
-/// 草稿也能出），但**第一条真实请求会撞 CUDA ILLEGAL_ADDRESS**（定位中）。
-/// 默认关：`spec.draft = mtp` 在检查点目录档上仍**响亮拒**，绝不带病上线。
-/// 排查时翻成 `true`（见 roadmap 总账 §8.3 的断点与下一步）。
-const MTP_AWQ_BRINGUP: bool = false;
+///
+/// **MTP(AWQ) 启用闸**（2026-12-14 **已修并启用**）：
+/// 历史断点为「首请求 CUDA ILLEGAL_ADDRESS」，根因不在装载面，而在草稿补齐：
+/// `qwen4_mtp_propose_round` 在「链步被压缩组门跳过」时把草稿用 `u32::MAX`
+/// （旧 `DRAFT_PAD` 哨兵）补齐，下一轮 verify 图把它当 token id 送进 embedding
+/// 前向 ⇒ 越界读。现在补齐一律用**末位真草稿**，且 `prepare_spec_round` 对
+/// 任何越界 id 做统一去毒（`spec.draft.invalid`）—— 两道门一起堵死这一类。
+/// 保留此 const 作为回退开关（翻 `false` = 检查点目录档上 `spec.draft=mtp` 响亮拒）。
+const MTP_AWQ_BRINGUP: bool = true;
 
 fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     model: &mut Qwen4Model,
@@ -421,9 +425,9 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     }
     if !MTP_AWQ_BRINGUP {
         return Err(ModelError::Msg(
-            "MTP(AWQ) 未启用：检查点目录档的 MTP 头已接通装载/键面/专家 bank，\
-             但草稿前向仍有 CUDA ILLEGAL_ADDRESS（MTP_AWQ_BRINGUP=false）。\
-             请用 spec.draft=dflash2，或翻 const 继续排查（roadmap 总账 §8.3）"
+            "MTP(AWQ) 已用 `MTP_AWQ_BRINGUP=false` 回退（2026-12-14 修好后保留的回退开关）。\
+             请翻回 `crates/models/src/formats/qwen4_load.rs` 的 const，\
+             或改用 spec.draft=dflash2"
                 .into(),
         ));
     }

@@ -56,15 +56,21 @@ use crate::graph_plan::f32b;
 use crate::Result;
 
 
-/// **补齐草稿块到 `depth` 枚**（链步被跳过时）。
+/// **补齐草稿块到 `depth` 枚**（链步被压缩组门/短族跳过时）。
 ///
-/// 为什么必须补齐：verify 图的块是**定形**的（depth+1 行），少一行就是
-/// `verify 块行数 != 图 depth+1` 的硬不变量。
-/// 为什么填 `u32::MAX`：设备端接受判据是 `drafts[i] == target_argmax[i]`，
-/// 而 target 的 argmax 恒 < vocab ⇒ 这一位**永远不匹配**（接受数止步于前一位）。
-/// 若拿"上一枚草稿重填"就会在"第 2 位的 argmax 恰好等于第 1 位"时静默多吐一个
-/// 重复 token —— 那是错误输出，不是省事。
-const DRAFT_PAD: u32 = u32::MAX;
+/// 为什么必须补齐：verify 图的块是**定形**的（depth+1 行）。
+/// 为什么补**末位真草稿**（不是 `u32::MAX`）：verify 图会把块里**每一行**
+/// 都真的送进 embedding 前向 —— 用 `u32::MAX` 当哨兵会在下一轮
+/// `embed(4294967295)` 越界读，首请求级 `CUDA_ERROR_ILLEGAL_ADDRESS`
+/// （2026-12-14 定谳：只在「m<depth 且链步被压缩组门跳过」的下一轮触发）。
+/// 重复末位草稿是安全的：那一行的 target argmax 仍是**target 自己的预测**，
+/// 被接受也只是多提交一个正确 token（同 `dumb` 档），不会产出错误文本。
+fn pad_drafts(drafts: &mut Vec<u32>, depth: usize) {
+    let fill = drafts.last().copied().unwrap_or(0);
+    while drafts.len() < depth {
+        drafts.push(fill);
+    }
+}
 
 /// **草稿步的子集头**（Strata `draft_vocab.bin` 同款；2026-12-13 W22）。
 ///
@@ -589,9 +595,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 face.free(&[r.id]).await?;
             }
         }
-        while drafts.len() < depth {
-            drafts.push(DRAFT_PAD);
-        }
+        pad_drafts(&mut drafts, depth);
         crate::exec::mcnt("spec.qwen4mtp.first.real", 1);
         Ok(drafts)
     }
@@ -600,6 +604,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     ///
     /// 输入 `toks` = `[d1..dm, bonus]`（本轮接受块 + bonus，长度 = m+1），
     /// 种子 `h` 取 verify 图输出槽 `mtp_h` 的**行 0..m**（= 已接受前缀的位置）。
+    ///
+    /// **`short` = A3 短族**（2026-12-14，抄 Strata `skip_draft_for_lookup`）：
+    /// 只跑 extend（把本轮 m+1 行写进草稿 KV 链）+ 1 次子集头，**不跑链步**。
+    /// 严格给「下一轮大概率被后缀接管」的轮用：那批草稿由 suffix 整块铺满，
+    /// 链步（每步一次完整的草稿层前向）纯属白算。预测判据 =
+    /// `exec::lookup::LookupProposal::takeover_expected`（与接管口径同源）；
+    /// 预测错 ⇒ 只有 1 个真草稿 + 重复补齐（只丢一轮 AL，不影响正确性）。
+    /// 返回的向量长度恒为 `depth`（缺位用末位真草稿补齐；短族时后几位是
+    /// 重复值，由调用方按 suffix 提案重铺）。
     pub(crate) async fn qwen4_mtp_propose_round(
         &mut self,
         d: Arc<Qwen4MtpDrafter>,
@@ -607,6 +620,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         toks: &[u32],
         pos: usize,
         depth: usize,
+        short: bool,
     ) -> Result<Vec<u32>> {
         if depth == 0 {
             return Err(ModelError::EngineInvariant {
@@ -683,8 +697,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let (d, c) = self.qwen4_mtp_steps(&st, &io, &h_view, toks, base).await?;
             (d, Some(c))
         };
-        // ② 链步：各 1 行，吃上一步 res_hc 的末行
-        for step in 1..depth {
+        // ② 链步：各 1 行，吃上一步 res_hc 的末行。
+        // `short`（A3）⇒ 链步归零：下一轮草稿由 suffix 整块接（见函数注）。
+        let chain_steps = if short { 0 } else { depth.saturating_sub(1) };
+        for step in 1..=chain_steps {
             // eager 路的接力根块（图档路 = `graph_res`，是图槽）
             let h = match (carry.as_ref(), graph_res.as_ref()) {
                 (Some(c), _) => {
@@ -745,9 +761,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             face.free(&[old.id]).await?;
         }
         let _ = graph_res;
-        while drafts.len() < depth {
-            drafts.push(DRAFT_PAD);
-        }
+        pad_drafts(&mut drafts, depth);
         crate::exec::mcnt("spec.qwen4mtp.rounds", 1);
         Ok(drafts)
     }

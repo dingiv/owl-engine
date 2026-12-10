@@ -1001,19 +1001,36 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             // `Qwen4Model::build_mtp` 在**装载期**就已建好（`eval_load` 之前）
             // ⇒ 引擎不另装检查点，只持模型 Arc + 位数事实。
             //
-            // 草稿池 dtype = F16（QSA 的 K/V 写读核在 f16 池上；fp8/int8
-            // 草稿池**未接线** ⇒ 下方 boot 门拒启，不静默走错核）。
+            // 草稿池 dtype = **由 `[store.kv] draft_kv_dtype` 定**（2026-12-14）：
+            // - `bf16`（缺省）= F16 池（QSA 的 f16 写/读核）；
+            // - `fp8` = **U32 扁平字节账**（1 B/elem，每 token 4 KiB → 2 KiB），
+            //   写核 `K0WriteFp8Knhd` + 读核 `sparse_attention_paged_fp8_chunk`
+            //   都是现成的 QSA 臂；池/叶子/env 三处必须同档（下方 `draft_geom`
+            //   的 Mtp 分支把 env 同步成 `Fp8E4M3`/`U32`）。
+            // int8 草稿池（带 per-page scale 平面）仍未接线 ⇒ 响亮拒启。
             if inp.qwen4_mtp_h > 0 {
-                // 草稿池只接 F16：QSA 的 K/V 写读核在 f16 池上（int8/fp8 档的
-                // QSA 臂存在但草稿面的页/scale 契约未接线）⇒ 配置错 = 拒启。
-                if inp.draft_kv_dt != owl_models::contract::Dtype::BF16 {
-                    return Err(ModelError::Msg(format!(
-                        "Qwen4 MTP: 草稿池 dtype {:?} 未接线（请 [store.kv] draft_kv_dtype = \"bf16\" \
-                         ⇒ 池按 F16 承载）",
-                        inp.draft_kv_dt
-                    )));
+                match inp.draft_kv_dt {
+                    owl_models::contract::Dtype::BF16 | owl_models::contract::Dtype::F8E4M3 => {}
+                    other => {
+                        return Err(ModelError::Msg(format!(
+                            "Qwen4 MTP: 草稿池 dtype {other:?} 未接线（只接 bf16 / fp8；\
+                             int8 的草稿面缺 scale 平面契约）"
+                        )));
+                    }
                 }
+                // 非 fp8 档的池元素宽（fp8 档由 `plan.draft_kv` 定成 U32 字节账）。
                 draft_dt = owl_models::contract::Dtype::F16;
+                let fp8 = inp.draft_kv_dt == owl_models::contract::Dtype::F8E4M3;
+                owl_shared::log_info!(
+                    "boot",
+                    "Qwen4 MTP 草稿池 = {}（{}）",
+                    if fp8 { "fp8(e4m3)" } else { "f16" },
+                    if fp8 {
+                        "U32 扁平字节账 1B/elem；K0WriteFp8 + fp8_chunk 读核"
+                    } else {
+                        "F16 2B/elem；f16 写/读核"
+                    }
+                );
                 let model = std::sync::Arc::clone(inp.model);
                 let d = crate::exec::qwen4_mtp::Qwen4MtpDrafter::new(model, inp.qwen4_mtp_h)?;
                 owl_shared::log_info!(

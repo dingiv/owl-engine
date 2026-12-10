@@ -67,6 +67,21 @@ impl LookupProposal {
         self.valid > 0 && self.match_len >= cfg.nstrong
     }
 
+    /// **A3 短族预测**（2026-12-14）：本轮 propose 是否值得只跑 `chain = 0`
+    /// （extend 写草稿 KV 链 + 1 次子集头），把草稿全交给**下一轮**的后缀接管。
+    ///
+    /// 谓词必须与接管口径同源（`acquire_drafts` 的 `is_strong || agree`），
+    /// 否则预测错档：预测 take 但实际没 take ⇒ 只有 1 个真草稿（其余是重复
+    /// 补齐）⇒ 白丢一轮 AL，由调用点的 `spec.propose.short` 计量。
+    ///
+    /// 预测口径 = 「下一轮**大概率**会被后缀接管」：
+    /// - 强命中（`is_strong`）；或
+    /// - 提案有 ≥2 位可选（`agree > 0` 档的多数情形：首猜一致就接管，
+    ///   而 ≥2 位可选的提案绝大多数能在首猜上对上）。
+    pub(crate) fn takeover_expected(cfg: LookupCfg, p: &LookupProposal) -> bool {
+        p.is_strong(cfg) || (cfg.agree > 0 && p.valid >= 2)
+    }
+
     /// 把提案铺成**全宽**草稿（`depth` 位）：前 `valid` 位取提案，其余按提案
     /// 自身**周期重复**补齐。理由：`valid < depth` 只发生在匹配点离末尾很近
     /// （重叠/周期文本）的情形，此时按周期外推就是最自然的猜测；尾部那几位
@@ -366,6 +381,42 @@ mod tests {
         };
         assert!(!empty.is_strong(cfg(6, 12)));
         assert!(empty.full_drafts(4).is_empty());
+    }
+
+    #[test]
+    fn takeover_expected_matches_acquire_predicate() {
+        let mut c = cfg(6, 12);
+        // 强命中 ⇒ 预测接管（与 nstrong 同源）。
+        let strong = LookupProposal {
+            tokens: vec![1, 2],
+            match_len: 6,
+            valid: 2,
+        };
+        assert!(LookupProposal::takeover_expected(c, &strong));
+        // 弱命中 + agree 关 ⇒ 不预测（下一轮只在 is_strong 时接管）。
+        let weak = LookupProposal {
+            tokens: vec![1, 2, 3],
+            match_len: 3,
+            valid: 3,
+        };
+        assert!(!LookupProposal::takeover_expected(c, &weak));
+        // 弱命中 + agree 开 + ≥2 位可选 ⇒ 预测接管（agree 档的多数情形）。
+        c.agree = 1;
+        assert!(LookupProposal::takeover_expected(c, &weak));
+        // 只有 1 位可选 ⇒ 不预测（agree 分支很难对上）。
+        let one = LookupProposal {
+            tokens: vec![1],
+            match_len: 3,
+            valid: 1,
+        };
+        assert!(!LookupProposal::takeover_expected(c, &one));
+        // 空提案 ⇒ 永不接管。
+        let empty = LookupProposal {
+            tokens: vec![],
+            match_len: 6,
+            valid: 0,
+        };
+        assert!(!LookupProposal::takeover_expected(c, &empty));
     }
 
     #[test]

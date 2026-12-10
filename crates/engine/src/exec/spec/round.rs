@@ -4,6 +4,12 @@
 
 use super::*;
 
+/// **A3 短族 propose 的紧急开关**（2026-12-14）：`true` = 后缀预测接管时，
+/// 轮末 MTP propose 只跑 `extend`（chain = 0），草稿由 suffix 铺满。
+/// 预测判据是纯函数 `LookupProposal::takeover_expected`（单测锚）。
+/// 翻 `false` 就回到旧行为（每轮都跑满链步），不需要动 profile。
+const PROPOSE_SHORT: bool = true;
+
 impl<D: DeviceClient> crate::running::Engine<D> {
     /// spec 轮准备半：快照、草稿、verify 块与采样账；不做 target verify。
     pub(in crate::exec) async fn prepare_spec_round(
@@ -103,6 +109,42 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // ③ verify 块 [anchor, d1..dk] @ pos..pos+depth:图态(一次 replay
         // + fold 记录)或 eager fallback(旧 verify_forward)。fold 记录
         // = 每层 8 件(conv 三 raw + 递推五件)。
+        //
+        // **块深度 = 图深度（唯一真源）**：verify 图按 `depth+1` 行捕获，块必须
+        // 恰好 `depth+1` 行（否则 `verify.rs` 的响亮拒会触发）。草稿面任何来源
+        //（stored / 短族 / suffix / 预算尾）都归一到这里：短了用末位补、长了截。
+        // 这是 A3 短族（只产 1 枚真草稿）的安全网 —— 它铺面由调用点负责，
+        // 但万一漏掉（新来源接入），这里仍然不许把错形状送给图。
+        let mut drafts = drafts;
+        // **草稿 id 必须落在词表域内**（2026-12-14 定谳）：verify 图会把块里
+        // 每行都送进 embedding 前向，任何越界 id（历史现场：链步跳过时补的
+        // `u32::MAX` 哨兵）都会让 `embed` 越界读 ⇒ 首请求 `ILLEGAL_ADDRESS`。
+        // 这里统一去毒：非法位用末位合法草稿（缺则 anchor）重填，并响亮计数。
+        {
+            let vocab = self.device.dev.boot.model.logits_vocab();
+            let fill = drafts
+                .iter()
+                .copied()
+                .filter(|&t| (t as usize) < vocab)
+                .last()
+                .unwrap_or(token);
+            let mut bad = false;
+            for d in drafts.iter_mut() {
+                if *d as usize >= vocab {
+                    *d = fill;
+                    bad = true;
+                }
+            }
+            if bad {
+                mcnt("spec.draft.invalid", 1);
+            }
+        }
+        if drafts.len() != depth {
+            mcnt("spec.draft.len_fix", 1);
+            let fill = drafts.last().copied().unwrap_or(token);
+            drafts.resize(depth, fill);
+            drafts.truncate(depth);
+        }
         let block: Vec<u32> = std::iter::once(token)
             .chain(drafts.iter().copied())
             .collect();
@@ -1166,9 +1208,53 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 {
                     // **Qwen4 内建 MTP**（W20/W5）：extend 步（+ depth>1 的链步）
                     // 直接吃 verify 图的 `mtp_h` 槽；无 propose 图（先跑通 L0）。
+                    //
+                    // **A3 短族**（2026-12-14，抄 Strata `skip_draft_for_lookup`）：
+                    // 后缀对**本轮提交后的尾巴**强命中 ⇒ 下一轮草稿会被 suffix 整块
+                    // 接管（`acquire_drafts` 的同一条谓词）⇒ 本轮只跑 extend（写草稿
+                    // KV 链 + 1 次子集头），不跑链步。预测判据 = 同一个纯函数
+                    // `LookupProposal::takeover_expected`；预测错只丢一轮 AL。
+                    // 宽窗口轮不适用：它的 draft 铺面由 `plan_round_window` 的提案
+                    // 负责，且草稿源路径只有标称档那么多位（旧 C 同款分家）。
+                    // 开关 = `spec.lookup_skip_propose`（与 DFlash2 的接管共用一个
+                    // 旋钮：两族都在"后缀就是草稿源"时才允许跳过草稿计算）。
+                    let pred_takeover = PROPOSE_SHORT
+                        && self.device.dev.spec_rt.lookup_skip_propose
+                        && depth == self.device.dev.spec_rt.depth()
+                        && lookup.as_ref().is_some_and(|p| {
+                            crate::exec::lookup::LookupProposal::takeover_expected(
+                                crate::exec::lookup::LookupCfg::from_runtime(
+                                    &self.device.dev.spec_rt,
+                                ),
+                                p,
+                            )
+                        });
+                    if pred_takeover {
+                        mcnt("spec.propose.short_takeover", 1);
+                    }
                     let ts = std::time::Instant::now();
-                    let d = self.qwen4_mtp_propose_round(q4, m, &toks, pos, depth).await?;
+                    let mut d = self
+                        .qwen4_mtp_propose_round(q4, m, &toks, pos, depth, pred_takeover)
+                        .await?;
                     t_propose += ts.elapsed();
+                    if pred_takeover {
+                        // 短族只出了 1 枚真草稿 ⇒ 用**同一份提案**铺满 depth 位；
+                        // 提案意外缺席时退化"重复那一个 token"（下一轮 verify 照常拒，
+                        // 绝不留洞）。独立 tag：与宽档回退分开计数（2026-12-14 教训：
+                        // 共用 tag 会读不出到底谁触发）。
+                        d = match lookup
+                            .as_ref()
+                            .filter(|p| p.valid > 0)
+                            .map(|p| p.full_drafts(depth))
+                        {
+                            Some(v) => v,
+                            None => {
+                                mcnt("spec.propose.short", 1);
+                                let t = d.first().copied().unwrap_or(toks[m]);
+                                vec![t; depth]
+                            }
+                        };
+                    }
                     self.ingress.tspec()?.spec_drafts_host = Some(d);
                 } else if self.device.dev.graphs.has_propose(depth) {
                     let ts = std::time::Instant::now();
