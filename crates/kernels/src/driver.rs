@@ -541,6 +541,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
             p.name = "owl_dense_gemm_w4a16_g32_add_shared_f16";
             p
         }
+        "elems.dense_gemm_w4a16_g32_add_shared_silu_f16" => {
+            // A 现算 silu 档（2026-12-15）：同 tile body / 同几何，只换入口名
+            let mut p = elems::dense_gemm_w4a16_g32_f16(ax(0), ax(1), ax(2), ax(3));
+            p.name = "owl_dense_gemm_w4a16_g32_add_shared_silu_f16";
+            p
+        }
         "elems.dense_gemv_w4a16_g32_f16" => {
             elems::dense_gemv_w4a16_g32_f16(ax(0), ax(1))
         }

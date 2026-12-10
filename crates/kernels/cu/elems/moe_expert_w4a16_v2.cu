@@ -141,6 +141,37 @@ __device__ __forceinline__ void gud_fetch_a(
     }
 }
 
+// A 级 **silu 折进**（2026-12-15）：A 来自 gate_up 的**打包输出** [rows, 2*cols]
+// （gate 半区在前、up 半区在后）⇒ staging 现算
+//   `a = f16( (g / (1 + expf(-g))) * u )`
+// 与 `owl_silu_and_mul_merged_f16`（`cu/ln/silu_and_mul.cu`）**逐式同源**：
+// 同一个 `expf`（不是 `__expf`）、同一个单次 f16 舍入点 ⇒ 输出字节不变。
+// 代价：A 读翻倍（[n,2I] 而非 [n,I]，但同一小块常驻 L2）与每元素一次 expf。
+__device__ __forceinline__ void gud_fetch_a_silu(
+    uint4* pa, const __half* __restrict__ x, int cols, int m_base, int m_count,
+    int k0, int tid) {
+#pragma unroll
+    for (int c = 0; c < (GUD_ACHUNKS / GUD_THREADS); ++c) {
+        const int idx = tid + c * GUD_THREADS;
+        const int r = idx / (GUD_BK / 8);
+        const int j = idx % (GUD_BK / 8);
+        uint4 out = make_uint4(0, 0, 0, 0);
+        if (r < m_count) {
+            const __half* src =
+                x + (size_t)(m_base + r) * (size_t)(2 * cols) + k0 + j * 8;
+            unsigned short* o = reinterpret_cast<unsigned short*>(&out);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float gf = __half2float(src[e]);
+                const float uf = __half2float(src[cols + e]);
+                o[e] = __half_as_ushort(
+                    __float2half((gf / (1.0f + expf(-gf))) * uf));
+            }
+        }
+        pa[c] = out;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tile body（两个入口共用）：A 行窗口 [start, stop) 按 8 行分块；
 // 每 block 负责 `blockIdx.x` 的 32 个输出行。
@@ -295,7 +326,7 @@ __device__ __forceinline__ void gud_body_dense(
 
 #endif // GUD_BK <= 256（dense body 的 smem 随 BK 放大：BK=512 会超 48 KiB）
 
-template <int SC_BF16, int ASG>
+template <int SC_BF16, int ASG, int ASILU = 0>
 __device__ __forceinline__ void gud_body(
     const __half* __restrict__ xe,
     const unsigned char* __restrict__ we,
@@ -330,7 +361,11 @@ __device__ __forceinline__ void gud_body(
 
         uint4 p[GUD_WCHUNKS / GUD_THREADS], pa[GUD_ACHUNKS / GUD_THREADS];
         gud_fetch(p, we, rows, cols, block_n, k_begin, tid);
-        gud_fetch_a(pa, xe, cols, m, cnt, k_begin, tid, src);
+        // ASILU>0：A 是 gate_up 打包行（行跨距 2*cols）⇒ staging 现算 silu
+        if (ASILU)
+            gud_fetch_a_silu(pa, xe, cols, m, cnt, k_begin, tid);
+        else
+            gud_fetch_a(pa, xe, cols, m, cnt, k_begin, tid, src);
 
         for (int k0 = k_begin; k0 < k_end; k0 += GUD_BK) {
             __syncthreads();
@@ -353,7 +388,10 @@ __device__ __forceinline__ void gud_body(
             // 下一级进寄存器（延迟由本级的 32 步 mma 覆盖）
             if (k0 + GUD_BK < k_end) {
                 gud_fetch(p, we, rows, cols, block_n, k0 + GUD_BK, tid);
-                gud_fetch_a(pa, xe, cols, m, cnt, k0 + GUD_BK, tid, src);
+                if (ASILU)
+                    gud_fetch_a_silu(pa, xe, cols, m, cnt, k0 + GUD_BK, tid);
+                else
+                    gud_fetch_a(pa, xe, cols, m, cnt, k0 + GUD_BK, tid, src);
             }
 
             // scale/zp 进寄存器（本级 16 个 k32 组；wn 固定 ⇒ 基址固定、向量化取）
@@ -652,6 +690,29 @@ owl_dense_gemm_w4a16_g32_add_shared_f16(
         gud_body<1, 1>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
                        routed, sg, sg_stride, sg_col, ye, 0, cols, nullptr);
     }
+}
+
+// ④ dense 单矩阵 **+ add_shared epilogue + A 现算 silu**（2026-12-15）：
+//    A 来自 shared gate_up 的**打包输出** [n, 2*cols]（gate 半区在前、up 半区在后），
+//    staging 里现算 `f16(silu(g)*u)` ⇒ 整条链少一发 `owl_silu_and_mul_merged_f16`
+//    （每层 −1 节点）与一次 [n,cols] 往返。数值与「silu_and_mul_merged → add_shared」
+//    **逐位同**（同一 expf、同一单次 f16 舍入点）。
+//    只走通用 body（不挑 `cols == GUD_BK` 的单级快路）—— 形状不同但语义与算术不变。
+extern "C" __global__ void __launch_bounds__(GUD_THREADS)
+owl_dense_gemm_w4a16_g32_add_shared_silu_f16(
+    const __half* __restrict__ xe,
+    const unsigned int* __restrict__ w,
+    const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ zp,
+    const int n, const int rows, const int cols, const int groups,
+    const __half* __restrict__ routed,
+    const float* __restrict__ sg,
+    const int sg_stride, const int sg_col,
+    __half* __restrict__ ye) {
+    if (n <= 0) return;
+    const unsigned char* wb = reinterpret_cast<const unsigned char*>(w);
+    gud_body<1, 1, 1>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
+                      routed, sg, sg_stride, sg_col, ye, 0, cols, nullptr);
 }
 
 // ---------------------------------------------------------------------------

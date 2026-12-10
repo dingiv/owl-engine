@@ -179,7 +179,12 @@ impl Mlp {
                     }
                     let part = TensorOps::uninit(crate::tensor::Dtype::F32, vec![2, nz, m, inter]);
                     // ticket：每列块一个计数（核内用完清零 ⇒ 每次 replay 初值为 0）
-                    eprintln!("[gu2] taken m={m} rows={rows} cols={cols} nz={nz}");
+                    //
+                    // FIXME(捕获期 Htod)：这里的 `from_host` 只在 **eager** 档合法。
+                    // 一旦 gu2 真被走通（前提 = `gu2_eligible` 的门修好；当前 shared
+                    // `gate_up_proj` 是 `GemvOnly` ⇒ 本路不命中），这行会落在 CUDA Graph
+                    // **捕获**期内 —— 那是“捕获期禁 Htod”的硬门。打开前必须先换成
+                    // boot 期建好的持久零初值设备缓冲（同 fold 记录 / id_map 的做法）。
                     let nblk = rows / 64;
                     let zeros = vec![0u8; nblk * 4];
                     let ticket =
@@ -269,6 +274,47 @@ impl Mlp {
 }
 
 impl Mlp {
+    /// **shared expert 全链单口**（2026-12-15）：合并 gate_up GEMM → down GEMM 的
+    /// A staging 现算 `f16(silu(g)·u)` → add_shared epilogue，**一条链只发 2 个节点**
+    /// （旧链 3 个：gate_up → silu_and_mul_merged → down+add_shared）。
+    ///
+    /// 返回 `None` = 本档不适用（非合并臂 / 非 Silu / 形状或档位不符）
+    /// ⇒ 调用方走原链（`forward_gate_up` + `forward_down_add_shared`）。
+    /// 逐位等价由台子门 `dense_g32_add_shared_silu_matches_chain` 保证。
+    pub(crate) fn forward_gate_up_down_add_shared(
+        &self,
+        xs: &TensorOps,
+        ctx: &ForwardCtx,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+    ) -> Option<TensorOps> {
+        let gu = self.gate_up.as_ref()?;
+        if self.act != MlpAct::Silu {
+            return None;
+        }
+        let sh = xs.shape();
+        if sh.len() != 2 || xs.dtype != crate::tensor::Dtype::F16 {
+            return None;
+        }
+        // 资格先判（不发射）：判不过就不白算一次 gate_up GEMM
+        if !self.down_proj.g32_add_shared_arm(sh[0]) {
+            return None;
+        }
+        let both = gu.forward(xs, ctx);
+        let bh = both.shape();
+        if both.dtype != crate::tensor::Dtype::F16
+            || bh.len() != 2
+            || bh[0] != sh[0]
+            || bh[1] != 2 * self.inter
+        {
+            return None;
+        }
+        self.down_proj
+            .forward_g32_add_shared_silu(&both, routed, sg, sg_stride, sg_col)
+    }
+
     /// 只做 down（供 shared expert 的 g32 down 分流复用）。
     pub(crate) fn forward_down(&self, h: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         self.down_proj.forward(h, ctx)

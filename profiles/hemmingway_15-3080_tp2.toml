@@ -1,0 +1,101 @@
+# ── 双 3080 20G / TP2 / Hemmingway-1.5 AWQ-INT4（W4A8）────────────────────
+#
+# 目的：把 27B 的 Hemmingway-1.5（Qwen3.8 同架构微调，AWQ-INT4 单目录）
+# 装进 2×3080 20G，文本基线 + DFlash2 投机。
+#
+# 模型面：compressed-tensors `pack-quantized`（g32 / 4bit / 非对称）；
+# `[model] quant = "w4a8"` ⇒ 主干走 SM86 INT8 张量核（激活也量化）。
+# 目录内另有 `model-mtp.safetensors`（MTP 头）；本档投机仍走 DFlash2。
+# 视觉：Hemmingway 本体无视觉段，借同架构 Qwen3.8-27B 的视觉塔权重
+# （`Qwen3.8-27B-Vision-SafeTensors`，HF 目录形态；AWQ 文本档要求目录，
+#  不是 GGUF mmproj 文件）。塔权重不随微调更新，质量不保证。
+# 卡位：两张 3080 20G（按名字子串消费；生产建议显式 UUID）。
+extends = [
+  "full.toml",
+  "parts/feature/fi-graph.toml",
+]
+
+[server]
+bind = "0.0.0.0:8136"
+request_dump_dir = "/tmp/owl_dump_hemmingway"
+
+[parallel]
+mode = "tensor"
+device = [
+  "3080",
+  "3080",
+]
+tp_ar = "barrier-pull"
+tp_ar_f8 = true
+tp_comm = "p2p"
+tp_vocab_split = true
+
+[model]
+name = "hemmingway-1.5"
+path = "../../models/cyankiwi/Hemmingway-1.5-AWQ-INT4"
+format = "awq"
+quant = "w4a8"
+head_quant = "off"
+embed_quant = "f16"
+
+[runtime]
+admission_on_full = "reject"
+ttft_on_expire = "warn"
+# fp8 KV 下自动池 cap ≈ 23 万 tok（262144 会超预算）；FI 臂只吃 f16/fp8。
+max_context_length = 229376
+max_generation_length = 32768
+max_concurrency = 1
+prefill_chunk = 2048
+
+[sampling]
+# agent 场景不要 greedy：Hemmingway 是创作微调，greedy 下容易把
+# 同一组 tool_call 变成跨轮固定点（2026-12-02 实测 5 轮逐字重发）。
+# 客户端显式 temperature=0 仍可逐请求回落。
+mode = "sampling"
+temp = 0.7
+topk = 20
+topp = 0.95
+rep_penalty = 1.05
+
+[spec]
+# TP2 档：AWQ 目录里带 `model-mtp.safetensors`（MTP 头），但 MTP × TP
+# 分片尚未接线（装配期响亮拒：草稿几何必须来自未分片事实）⇒ 投机走
+# DFlash2 草稿（同架构 Qwen3.8-27B W4A16，靠 tp_draft 分片），与 3090 档同形。
+depth = 7
+draft = "dflash2"
+draft_path = "../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
+lookup = true
+draft_ring_output_reserve = 32768
+# TP 档放行投机（草稿权重/池按本 rank 分片）。
+tp_draft = true
+
+[store.kv]
+# 20G 卡的取舍：FI 解码臂（图档）只支持 f16/fp8 池 ⇒ 用 fp8（不是 int8 池）。
+# 代价是 KV 每 token 翻倍，262144 装不下，ctx 收到 229376。
+kv_dtype = "fp8"
+
+[store]
+vram_budget = 1.0
+vram_activation_reserve = 1024
+ram_pool_size = 13312
+disk_pool_size = 0
+disk_pool_dir = ""
+
+[store.gdn]
+# 截图滑窗删除（image_evict）要靠连续 Tail 在设备槽；20G 卡给 4 格。
+snap_device_slots = 4
+snap_msg_delim = ""
+snap_session_cap = 8
+snap_session_device_cap = 0
+snap_tail_keep = 2
+
+[vision]
+enabled = true
+# Hemmingway 本体是文本 GGUF（无 mmproj）：借同架构 Qwen3.8-27B 的视觉塔。
+path = "../models/cyankiwi/Qwen3.8-27B-Vision-SafeTensors"
+max_pixels = 1048576
+# 截图滑窗删除后保留位置洞，不重算旧图。
+image_evict = true
+
+[cuda]
+capture_slab_mb = 80

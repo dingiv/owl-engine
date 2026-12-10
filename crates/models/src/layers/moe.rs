@@ -695,25 +695,46 @@ impl Module for SparseMoe {
         } else {
             match self.fusion {
                 MoeFusion::Fused => {
-                    let h = self.shared.forward_gate_up(&x2, ctx);
-                    let (sg_logits, sg_stride, sg_col) = match &fused {
-                        Some(lg) => (lg.clone(), e + 1, e),
-                        None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                    // **shared 单链档开关**（2026-12-15）：down 的 A staging 现算 silu
+                    // ⇒ `gate_up → down+add_shared` 两个节点（旧链三个）。核/门/接线全通，
+                    // 且与旧链**逐字节等价**（`dense_g32_add_shared_silu_gate`），但 e2e
+                    // **噪声内**（同 build A/B：round p50 10.5086 vs 10.5035；节点 1049→1010）
+                    // —— shared 支路与路由支路并行，省下的这一发**不在关键路径上**。
+                    // ⇒ 默认关（保留可一键翻回；同 gu2 的先例）。
+                    const SHARED_SILU_FOLD: bool = false;
+                    let folded = if SHARED_SILU_FOLD {
+                        match &fused {
+                            Some(lg) => self.shared.forward_gate_up_down_add_shared(
+                                &x2, ctx, &routed, lg, e + 1, e,
+                            ),
+                            None => None,
+                        }
+                    } else {
+                        None
                     };
-                    match self
-                        .shared
-                        .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
-                    {
+                    match folded {
                         Some(y) => y,
-                        None => add_shared(
-                            &routed,
-                            &self.shared.forward_down(&h, ctx),
-                            &sg_logits,
-                            sg_stride,
-                            sg_col,
-                            t,
-                            self.spec.hidden,
-                        ),
+                        None => {
+                            let h = self.shared.forward_gate_up(&x2, ctx);
+                            let (sg_logits, sg_stride, sg_col) = match &fused {
+                                Some(lg) => (lg.clone(), e + 1, e),
+                                None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                            };
+                            match self.shared.forward_down_add_shared(
+                                &h, &routed, &sg_logits, sg_stride, sg_col,
+                            ) {
+                                Some(y) => y,
+                                None => add_shared(
+                                    &routed,
+                                    &self.shared.forward_down(&h, ctx),
+                                    &sg_logits,
+                                    sg_stride,
+                                    sg_col,
+                                    t,
+                                    self.spec.hidden,
+                                ),
+                            }
+                        }
                     }
                 }
                 MoeFusion::Off => {

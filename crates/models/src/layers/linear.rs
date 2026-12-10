@@ -982,6 +982,74 @@ impl Linear {
         )
     }
 
+    /// **A 现算 silu 档**（2026-12-15）：`xs` = gate_up 的**打包输出** `[m, 2·in_dim]`
+    /// （gate 半区在前、up 半区在后），down GEMM 的 A staging 现算
+    /// `f16(silu(g)·u)` ⇒ 省掉 `silu_and_mul_merged` 一发（每层 −1 节点）。
+    /// 结果与 `forward_down(合并臂) → forward_g32_add_shared` 旧链**逐位相同**。
+    pub(crate) fn forward_g32_add_shared_silu(
+        &self,
+        packed: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+    ) -> Option<TensorOps> {
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = packed.shape();
+        if sh.len() != 2 || sh[1] != 2 * self.in_dim || packed.dtype != Dtype::F16 {
+            return None;
+        }
+        let m = sh[0];
+        if !self.g32_add_shared_arm(m) {
+            return None;
+        }
+        let rs = routed.shape();
+        let gs = sg.shape();
+        if rs.len() != 2
+            || rs[0] != m
+            || rs[1] != self.out_dim
+            || routed.dtype != Dtype::F16
+            || gs.len() != 2
+            || gs[0] != m
+            || gs[1] != sg_stride
+            || sg_col >= sg_stride
+            || sg.dtype != Dtype::F32
+        {
+            return None;
+        }
+        let groups = self.in_dim / 32;
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemmW4a16G32AddSharedSiluF16)
+                .arg(packed)
+                .arg(&q)
+                .arg(&s)
+                .arg(&z)
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(groups as i32)
+                .arg(routed)
+                .arg(sg)
+                .arg_i32(sg_stride as i32)
+                .arg_i32(sg_col as i32)
+                .aux(&[m, self.out_dim, self.in_dim, groups])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
+    }
+
+    /// `add_shared` 族的**臂判据**（不发射）：本 m 档落 g32 **GEMM**（非 GEMV/marlin）。
+    /// 供调用方在**算 GEMM 之前**判资格（避免白算一次 gate_up）。
+    pub(crate) fn g32_add_shared_arm(&self, m: usize) -> bool {
+        match self.dense_decode_arm {
+            DenseDecodeArm::AllM => true,
+            DenseDecodeArm::DeriveAll => m != 1,
+            DenseDecodeArm::GemvKsplit => m <= 8,
+            DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
+            DenseDecodeArm::GemvOnly => m == 1,
+            DenseDecodeArm::None => false,
+        }
+    }
+
     /// **家族 gu2 资格口**（S1'，2026-12-13）：`AllM` 档 + g32 bank + 形状可 K 切分。
     /// 返回 `(q, s, z)`（合并 bank `[2I, H]`：gate 行 [0,I)、up 行 [I,2I)）。
     /// 合并 bank 的两维（`2I` 与 `k`）：gu2 快路要用，故显式暴露。
