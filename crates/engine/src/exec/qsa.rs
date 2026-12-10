@@ -115,6 +115,32 @@ impl QsaStep {
         // 可见 token 上界：`visible_groups` 是**host 侧真值**（build_metadata 产出）
         let max_vis = meta.visible_groups.iter().copied().max().unwrap_or(0) as usize;
         let w_cap = Some(max_vis.saturating_mul(cfg.compress as usize));
+        // **A6 定位：写者/读者页映射自洽**（2026-12-15）
+        // `prepare_compress` 写 `work_slot`，indexer 读 `block_table[g/states]*states+g%states`。
+        // 两者必须逐 group 相等 —— 不等 = 写一处、读另一处（会静默读陈旧页）。
+        {
+            let states = cfg.states_per_block();
+            for (i, &g32) in wgroup.iter().enumerate() {
+                let g = g32 as usize;
+                let page = g / states;
+                let phys = *bt_u32.get(page).ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!(
+                        "QSA 步表: group {g} 的页 {page} 越出块表（{} 项）",
+                        bt_u32.len()
+                    ),
+                })?;
+                let want = phys * states as u32 + (g % states) as u32;
+                if wslot[i] != want {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "QSA 页映射不一致: group {g} work_slot={} 而 block_table 推得 {want}\
+                             （phys={phys}, states={states}）",
+                            wslot[i]
+                        ),
+                    });
+                }
+            }
+        }
         Ok(Self {
             w_cap,
             gmax,

@@ -20,6 +20,18 @@ pub const COMM_AR_FUSED: &str = "comm_ar_fused";
 /// 与 fused 同族(同 8 槽线格式),发射名走 `owl_comm_ar_barrier_*`。
 pub const COMM_AR_BARRIER: &str = "comm_ar_barrier";
 
+/// foreign-kernel 虚拟核名(**PP 段间 hand-off 游标**;2026-12-16 M4-D2D)
+///
+/// 三个发射名同上族:发布 ready、等 ready/released、探针读带宽。
+pub const COMM_HANDOFF: &str = "comm_handoff";
+
+/// hand-off 三臂的发射名(声明表 entry;`ops::comm` 的 `HANDOFF_*` 同名)
+pub mod handoff {
+    pub const PUBLISH: &str = "owl_ho_publish";
+    pub const WAIT: &str = "owl_ho_wait";
+    pub const BENCH_READ: &str = "owl_ho_bench_read";
+}
+
 /// foreign 分派谓词(server `handle_launch` 前置检查)
 pub fn is_foreign(name: &str) -> bool {
     name == COMM_AR_STAGE
@@ -27,6 +39,7 @@ pub fn is_foreign(name: &str) -> bool {
         || name == COMM_AR_1STAGE
         || name == COMM_AR_FUSED
         || name == COMM_AR_BARRIER
+        || name == COMM_HANDOFF
 }
 
 /// payload dtype → stage 发射名(**单源**;client 与 driver 共读)。

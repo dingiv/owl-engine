@@ -3477,6 +3477,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&layer, &mut gpu, &src, &lctx)
             .await
@@ -3569,6 +3570,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&layer, &mut gpu, &src, &lctx)
             .await
@@ -3659,6 +3661,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&layer, &mut gpu, &src, &lctx)
             .await

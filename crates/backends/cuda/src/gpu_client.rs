@@ -27,6 +27,36 @@ pub struct GpuClient {
     /// 供同步面 `op_env()` 复读 —— 契约里的 `op_env` 是同步的,不能现场问 server。
     /// 未问过 = 未探测面(测试句柄);引擎 boot 必先问一次。
     arch: std::sync::OnceLock<owl_kernels::Arch>,
+    /// **在飞的"写 ack"**（2026-12-16）：`HtodChunk` 的 ack 落点 = 该流排到此
+    /// 处的**全部前序工作**（`notify` 流回调），在 COMPUTE 参数面上等于每拍白等
+    /// 前几拍的核。写法改成"只发起、下一拍统一收"（源缓冲由 server 侧 pinned
+    /// 池持有，生命周期不依赖调用方）⇒ host 不再为前序队列买单。
+    /// **上一拍的写在飞 ack**（2026-12-16 两代账）。
+    ///
+    /// 病：`settle_pending_writes` 若把**本拍**刚发起的 ack 也一起收，等价于
+    /// "每 chunk 边界等一次设备跑到本 chunk 末尾" ⇒ 主机被设备扣住一拍。
+    /// 两代账把"收"限定在**上一拍**：本拍发的留到下一个边界，同流 FIFO 已经
+    /// 保证数据序（回的只是"错误上报 + pinned 码头归还"）。
+    pending_prev: std::sync::Mutex<
+        Vec<
+            std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), owl_iface::contract::ModelError>>
+                        + Send,
+                >,
+            >,
+        >,
+    >,
+    pending_writes: std::sync::Mutex<
+        Vec<
+            std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), owl_iface::contract::ModelError>>
+                        + Send,
+                >,
+            >,
+        >,
+    >,
     /// **累积批的待提交队列**(`queue` 追加 / `flush` 一次提交;2026-10-21)。
     ///
     /// 语义:队列**属于句柄**,不跨克隆(`face_clone`/`loader_faces` 出来的
@@ -44,6 +74,8 @@ impl Clone for GpuClient {
             // 克隆 = 同一份设备事实(已探测过的代际跟着走)
             arch: self.arch.clone(),
             pending: Vec::new(),
+            pending_prev: std::sync::Mutex::new(Vec::new()),
+            pending_writes: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -91,6 +123,8 @@ impl GpuClient {
             sink: owl_shared::log::LogSink::none(),
             arch: std::sync::OnceLock::new(),
             pending: Vec::new(),
+            pending_prev: std::sync::Mutex::new(Vec::new()),
+            pending_writes: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -111,6 +145,8 @@ impl GpuClient {
             sink,
             arch: std::sync::OnceLock::new(),
             pending: Vec::new(),
+            pending_prev: std::sync::Mutex::new(Vec::new()),
+            pending_writes: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -419,14 +455,21 @@ impl GpuClient {
         bytes: Vec<u8>,
     ) -> Result<(), ModelError> {
         let sid = sid_of(stream);
-        self.submit(move |ack| Command::HtodChunk {
+        let fut = self.submit(move |ack| Command::HtodChunk {
             block,
             offset_bytes,
             data: bytes,
             stream: sid,
             ack,
-        })?
-        .await
+        })?;
+        // **不 await**：ack 只是"前序工作都跑完了"的信号，不是数据就绪的必要
+        // 条件（同流 FIFO 已保证读方在写之后）。下一拍由 `settle_pending_writes`
+        // 统一收，错误在那里响亮上抛。
+        self.pending_writes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Box::pin(async move { fut.await }));
+        Ok(())
     }
 
     /// 批量写入(落点流可选)
@@ -446,6 +489,132 @@ impl GpuClient {
 }
 
 impl DeviceClient for GpuClient {
+    fn write_bytes_on_deferred(
+        &mut self,
+        stream: owl_iface::contract::UpStream,
+        dst: &owl_iface::contract::Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send>,
+    > {
+        let id = dst.id;
+        let sid = sid_of(stream);
+        let fut = self.submit(move |ack| Command::HtodChunk {
+            block: id,
+            offset_bytes,
+            data,
+            stream: sid,
+            ack,
+        });
+        Box::pin(async move { fut?.await })
+    }
+
+    /// **记账式写**（2026-12-16）：回执不当场等，改挂进 `pending_writes`，
+    /// 由下一个 chunk 边界的 `settle_pending_writes` 统一收并上抛错误。
+    ///
+    /// 为什么安全：`HtodChunk` 的 ack 落点 = "该流排到该处的全部前序工作"，
+    /// 而这些表只被**同一条流**上紧随其后的核读 ⇒ 同流 FIFO 已结构性保序，
+    /// 回执只用于"捞错误 + 归还 pinned 码头"（码头由服务端 `finish` 持有，
+    /// 不因早回执而提前复用）。
+    fn write_bytes_on_queued(
+        &mut self,
+        stream: owl_iface::contract::UpStream,
+        dst: &owl_iface::contract::Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
+    {
+        let id = dst.id;
+        let sid = sid_of(stream);
+        let fut = self.submit(move |ack| Command::HtodChunk {
+            block: id,
+            offset_bytes,
+            data,
+            stream: sid,
+            ack,
+        });
+        async move {
+            let fut = fut?;
+            self.pending_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Box::pin(async move { fut.await.map(|_| ()) }));
+            Ok(())
+        }
+    }
+
+    fn settle_pending_writes(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
+        // **两代账**：本拍新挂的 ack 留到下一个边界；这里只收**上一拍**那批
+        //（它们对应的设备工作早已在流序上排在本 chunk 之前）。
+        let (pend, cur) = {
+            let mut cur = self
+                .pending_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut prev = self
+                .pending_prev
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (std::mem::take(&mut *prev), std::mem::take(&mut *cur))
+        };
+        {
+            let mut prev = self
+                .pending_prev
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *prev = cur;
+        }
+        async move {
+            for f in pend {
+                f.await?;
+            }
+            Ok(())
+        }
+    }
+
+    fn write_bytes_on(
+        &mut self,
+        stream: owl_iface::contract::UpStream,
+        dst: &owl_iface::contract::Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
+        let id = dst.id;
+        async move { self.write_chunk_on(stream, id, offset_bytes, data).await }
+    }
+
+
+    fn peer_alloc(
+        &mut self,
+        bytes: usize,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<(owl_iface::contract::Bytes, Vec<u8>), owl_iface::contract::ModelError>> + Send
+    {
+        let name = name.to_string();
+        async move { GpuClient::peer_alloc(self, bytes, name).await }
+    }
+
+    fn peer_import(
+        &mut self,
+        credential: Vec<u8>,
+        bytes: usize,
+        peer_uuid: &str,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<owl_iface::contract::Bytes, owl_iface::contract::ModelError>> + Send
+    {
+        let (peer_uuid, name) = (peer_uuid.to_string(), name.to_string());
+        async move { GpuClient::peer_import(self, credential, bytes, peer_uuid, name).await }
+    }
+
+    fn peer_release(
+        &mut self,
+        ids: Vec<u64>,
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
+        async move { GpuClient::peer_release(self, ids).await }
+    }
     fn vram_snapshot(&self) -> VramSnapshot {
         self.vram.snapshot()
     }
@@ -543,7 +712,17 @@ impl DeviceClient for GpuClient {
             return Ok(BatchOutcome::empty());
         }
         let cmds = std::mem::take(&mut self.pending);
-        self.submit(move |ack| Command::Batch { cmds, ack })?.await
+        let fut = self.submit(move |ack| Command::Batch { cmds, ack })?;
+        // **不在发射路径上等 ack**（2026-12-16）：`Batch` 的 ack 落点同样是
+        // "该流排到此处的全部前序工作" ⇒ 在 prefill 的每 chunk 发射里等它 =
+        // 每拍白等前几拍的核（实测 `pp.chunk.eval` 57 ms 就是这个）。
+        // 同流 FIFO 已保证数据序；错误由下一个 chunk 边界的
+        // `settle_pending_writes` 统一上抛（`prefill_chunk_enqueue` 入口）。
+        self.pending_writes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Box::pin(async move { fut.await.map(|_| ()) }));
+        Ok(BatchOutcome::empty())
     }
 
     /// **窗内自产块由后端回收**(契约三条见 trait 文档):捕获期 `alloc` 走
@@ -694,6 +873,30 @@ impl DeviceClient for GpuClient {
             .collect();
         self.submit(move |ack| Command::CopyBatch { copies: flat, ack })?
             .await
+    }
+
+    /// **记账式批量拷贝**（2026-12-16）：回执不在此刻等，挂进 `pending_writes`。
+    ///
+    /// 安全性同 `write_bytes_on_queued`：命令已按序进服务端信道（同流 FIFO）；
+    /// 回执只用于"捞错误 + 保证前序 pins 不堆"，由下一个 chunk 边界的
+    /// `settle_pending_writes` 统一收。
+    fn copy_batch_queued(
+        &mut self,
+        copies: &[(Bytes, usize, Bytes, usize, usize)],
+    ) -> impl std::future::Future<Output = Result<(), ModelError>> + Send {
+        let flat: Vec<(u64, usize, u64, usize, usize)> = copies
+            .iter()
+            .map(|(s, so, d, doff, l)| (s.id, *so, d.id, *doff, *l))
+            .collect();
+        let fut = self.submit(move |ack| Command::CopyBatch { copies: flat, ack });
+        async move {
+            let fut = fut?;
+            self.pending_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Box::pin(async move { fut.await.map(|_| ()) }));
+            Ok(())
+        }
     }
 
     async fn memset_zero(&mut self, dst: &Bytes, len_bytes: usize) -> Result<(), ModelError> {

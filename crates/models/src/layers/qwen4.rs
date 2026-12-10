@@ -411,6 +411,28 @@ fn encode_u32(v: &[u32]) -> Vec<u8> {
     out
 }
 
+/// **段角色**（PP / Layer Split；2026-12-13 M1）。
+///
+/// 首段只装 embed + 本段层（无 head/final HC）；末段只装本段层 + final HC
+/// + head(+MTP)（无 embed）；`Whole` = 单卡/TP 原路（两者都装）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageRole {
+    Whole,
+    First,
+    Last,
+}
+
+impl StageRole {
+    /// 本段是否拥有 `token_embd`（== 是否是入口段）。
+    pub fn owns_embed(self) -> bool {
+        !matches!(self, Self::Last)
+    }
+    /// 本段是否拥有 `final_hc` + `output`（lm_head）。
+    pub fn owns_head(self) -> bool {
+        !matches!(self, Self::First)
+    }
+}
+
 pub struct Qwen4Model {
     pub embed: Embedding,
     pub layers: Vec<Qwen4DecoderLayer>,
@@ -420,6 +442,11 @@ pub struct Qwen4Model {
     hc: usize,
     vocab: usize,
     ple_expected: bool,
+    /// **本段首层的绝对层号**（PP；单卡/TP 恒 0）。键命名与 MTP 块号
+    /// 都用 `layer_base + 局部下标`（裁层只裁 `layers`，键面仍是全量语法）。
+    layer_base: usize,
+    /// 段角色（见 [`StageRole`]；`layout` 按它裁 embed/head/final_hc）。
+    role: StageRole,
     /// PLE 层（Qwen4 只有一层；`None` = 本档无 PLE）
     ple: Option<PleLayer>,
     /// PLE 的**注入点**（0-based decoder 层下标；在**该层之后**注入）。
@@ -470,6 +497,29 @@ impl Qwen4Model {
         Self::new_full_src(cfg, plan, enable_ple, paged)
     }
 
+    /// **整模**：`stage = None`（单卡/TP 原路，逐字不变）。
+    pub fn new_full_src<'a>(
+        cfg: &Qwen4Cfg,
+        src: impl Into<crate::module::PlanSource<'a>>,
+        enable_ple: bool,
+        paged: Option<paged::PagedSpec>,
+    ) -> Result<Self, ModelError> {
+        Self::new_full_src_stage(cfg, src, enable_ple, paged, None)
+    }
+
+    /// **一个流水线段**（2026-12-13 M1）：`cfg` 必须是
+    /// [`Qwen4Cfg::staged`] 的产物（层表已裁），`stage` 仍要传 ——
+    /// 因为**绝对层号**（键命名/MTP 块号）不在裁过的 cfg 里。
+    pub fn new_stage_src<'a>(
+        cfg: &Qwen4Cfg,
+        src: impl Into<crate::module::PlanSource<'a>>,
+        enable_ple: bool,
+        paged: Option<paged::PagedSpec>,
+        stage: crate::formats::qwen4::StageRange,
+    ) -> Result<Self, ModelError> {
+        Self::new_full_src_stage(cfg, src, enable_ple, paged, Some(stage))
+    }
+
     /// **逐键计划档**（GGUF）：`src` 在每个构造点按**完整键**被查询。
     ///
     /// 已接通全部吃计划的构造器：HC（down/up）、GDN（in_proj_qkv/z/a/b、out_proj、
@@ -478,13 +528,22 @@ impl Qwen4Model {
     ///
     /// **构造期尾声响亮拒**：逐键表里"模型问过但源没有"的键非空 ⇒ `Err`
     /// （禁静默落 F16：那会让显存账静默失真，且数值错得无声无息）。
-    pub fn new_full_src<'a>(
+    /// **构造体**（`stage = None` = 整模；`Some` = 一个流水线段）。
+    fn new_full_src_stage<'a>(
         cfg: &Qwen4Cfg,
         src: impl Into<crate::module::PlanSource<'a>>,
         enable_ple: bool,
         paged: Option<paged::PagedSpec>,
+        stage: Option<crate::formats::qwen4::StageRange>,
     ) -> Result<Self, ModelError> {
         let src = src.into();
+        // **段事实**：`layer_base` 是绝对首层号；角色决定 embed/head/final HC
+        // 谁在场。`stage = None` ⇒ 整模（`Whole`，逐字旧行为）。
+        let (layer_base, role) = match stage {
+            None => (0usize, StageRole::Whole),
+            Some(st) if st.first == 0 => (0, StageRole::First),
+            Some(st) => (st.first, StageRole::Last),
+        };
         let t = &cfg.text;
         if t.gdn.num_key_heads == 0 || t.gdn.num_value_heads % t.gdn.num_key_heads != 0 {
             return Err(ModelError::Msg(format!(
@@ -528,8 +587,8 @@ impl Qwen4Model {
             layers.push(build_decoder_layer(
                 t,
                 *kind,
-                i,
-                src.at_layer(i),
+                layer_base + i,
+                src.at_layer(layer_base + i),
                 moe,
                 paged.as_ref(),
                 gdn_options,
@@ -610,6 +669,8 @@ impl Qwen4Model {
             hc: t.hc_count,
             vocab: t.vocab_size,
             ple_expected: enable_ple && (t.ple.is_some() || !t.ple_layer_ids.is_empty()),
+            layer_base,
+            role,
             ple,
             ple_layer,
             paged: None,
@@ -859,6 +920,21 @@ impl Qwen4Model {
         self.hidden
     }
 
+    /// 本段首层的**绝对层号**（单卡/TP 恒 0；PP 末段 = 切点）。
+    pub fn layer_base(&self) -> usize {
+        self.layer_base
+    }
+
+    /// 段角色（`Whole` / `First` / `Last`）。
+    pub fn stage_role(&self) -> StageRole {
+        self.role
+    }
+
+    /// MTP 草稿块号（`blk.{mtp_layer}`；仅末段/整模在场时有意义）。
+    pub fn mtp_layer_index(&self) -> usize {
+        self.layer_base + self.layers.len()
+    }
+
     pub fn hc(&self) -> usize {
         self.hc
     }
@@ -936,6 +1012,7 @@ impl Qwen4Model {
 
     fn layer_ctx<'a>(&self, ctx: &'a ForwardCtx<'a>, kvi: usize, gi: usize) -> ForwardCtx<'a> {
         ForwardCtx {
+            hc: None,
             tokens: ctx.tokens,
             kind: ctx.kind,
             pos: ctx.pos,
@@ -1013,6 +1090,15 @@ impl Qwen4Model {
         self.forward_streams_ple_taps(ids, ctx, ple, &[]).0
     }
 
+    /// **段入口（PP）**：从 4 条 HC 流继续（不跑 embed）。
+    ///
+    /// `hc` 必须是**本段首层期望的输入**（`hc_count` 条 `[T, hidden]`，
+    /// 与上一段末端逐位同源）。语义与 `forward_streams` 的唯一差别 =
+    /// 起点：那边从 `ids` 查表 + 复制 4 条流，这边直接吃上一段的结果。
+    pub fn forward_streams_from_hc(&self, hc: &[TensorOps], ctx: &ForwardCtx) -> Vec<TensorOps> {
+        self.forward_streams_ple_taps_from_hc(hc, ctx, ctx.ple, &[]).0
+    }
+
     /// 4-stream 主干 + 可选 DFlash2 taps。
     ///
     /// 口径 = **第 k+1 层的 `attn_hc.mix` 输出**（`attn.mixed`，本层 sub-block 的
@@ -1025,10 +1111,59 @@ impl Qwen4Model {
         ple: Option<&PleRun>,
         tap_ids: &[usize],
     ) -> (Vec<TensorOps>, Vec<TensorOps>) {
+        // **段入口（PP）**：ctx.hc 在场 ⇒ 从上一段的 4 条流继续（不跑 embed）。
+        if let Some(hc) = ctx.hc {
+            if hc.len() != self.hc {
+                let poisoned = TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![ctx.tokens, self.hidden],
+                    format!(
+                        "Qwen4Model: 段入口收到 {} 条 HC 流（应为 {}）",
+                        hc.len(),
+                        self.hc
+                    ),
+                );
+                return (vec![poisoned; self.hc], Vec::new());
+            }
+            return self.forward_streams_ple_taps_body(hc.to_vec(), ctx, ple, tap_ids);
+        }
         let emb = self.embed.forward(ids, ctx).tag("embed");
         let emb = self.vlm_inject(emb, ctx);
         // HF：hidden_states.repeat(1, 1, hc_count) —— 初始 4 条流内容相同。
-        let mut streams: Vec<TensorOps> = (0..self.hc).map(|_| emb.clone()).collect();
+        let streams: Vec<TensorOps> = (0..self.hc).map(|_| emb.clone()).collect();
+        self.forward_streams_ple_taps_body(streams, ctx, ple, tap_ids)
+    }
+
+    /// 段入口版（`hc` = 上一段末端；形状/条数在这里判死）。
+    fn forward_streams_ple_taps_from_hc(
+        &self,
+        hc: &[TensorOps],
+        ctx: &ForwardCtx,
+        ple: Option<&PleRun>,
+        tap_ids: &[usize],
+    ) -> (Vec<TensorOps>, Vec<TensorOps>) {
+        if hc.len() != self.hc {
+            let poisoned = TensorOps::poisoned(
+                Dtype::F16,
+                vec![ctx.tokens, self.hidden],
+                format!(
+                    "Qwen4Model: 段入口收到 {} 条 HC 流（应为 {}；PP 段间载荷接错）",
+                    hc.len(),
+                    self.hc
+                ),
+            );
+            return (vec![poisoned; self.hc], Vec::new());
+        }
+        self.forward_streams_ple_taps_body(hc.to_vec(), ctx, ple, tap_ids)
+    }
+
+    fn forward_streams_ple_taps_body(
+        &self,
+        mut streams: Vec<TensorOps>,
+        ctx: &ForwardCtx,
+        ple: Option<&PleRun>,
+        tap_ids: &[usize],
+    ) -> (Vec<TensorOps>, Vec<TensorOps>) {
         let mut taps: Vec<Option<TensorOps>> = (0..tap_ids.len()).map(|_| None).collect();
         let (mut kvi, mut gi) = (0usize, 0usize);
         for (li, layer) in self.layers.iter().enumerate() {
@@ -1183,10 +1318,33 @@ impl Qwen4Model {
         ctx: &ForwardCtx,
     ) -> (TensorOps, TensorOps) {
         let streams = self.forward_streams(ids, ctx);
+        self.last_hidden_with_mtp_h_from_streams(streams, ctx)
+    }
+
+    /// **段入口版**（PP 末段）：从上一段的 4 条流起，返回同样的两个出口。
+    pub fn last_hidden_with_mtp_h_from_hc(
+        &self,
+        hc: &[TensorOps],
+        ctx: &ForwardCtx,
+    ) -> (TensorOps, TensorOps) {
+        let streams = self.forward_streams_from_hc(hc, ctx);
+        self.last_hidden_with_mtp_h_from_streams(streams, ctx)
+    }
+
+    fn last_hidden_with_mtp_h_from_streams(
+        &self,
+        streams: Vec<TensorOps>,
+        ctx: &ForwardCtx,
+    ) -> (TensorOps, TensorOps) {
         let last = self.final_hidden_from_streams(&streams, ctx.tokens, ctx);
         let refs: Vec<&TensorOps> = streams.iter().collect();
         let h = crate::layers::concat_cols(&refs, ctx.tokens, self.hidden).tag("mtp_h");
         (last, h)
+    }
+
+    /// **末段出口（PP）**：4 条流 → final HC 混合后的 hidden（lm_head 之前）。
+    pub fn hidden_from_hc_streams(&self, hc: &[TensorOps], ctx: &ForwardCtx) -> TensorOps {
+        self.final_hidden_from_streams(hc, ctx.tokens, ctx)
     }
 
     fn final_hidden_from_streams(
@@ -1216,6 +1374,27 @@ impl Qwen4Model {
     ) -> (TensorOps, Vec<TensorOps>) {
         if tap_ids.is_empty() {
             return (self.last_hidden(ids, ctx), Vec::new());
+        }
+        // **层切档未接 tap 跨界**（M6）：宁可毒化，也不能把绝对 id 当局部
+        // 下标取到「隔壁段」的层输出（那是静默错值）。
+        if self.role != StageRole::Whole {
+            return (
+                TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![ctx.tokens, self.hidden],
+                    "Qwen4Model: layer split 档的 DFlash2 taps 未接线（M6；请关 DFlash2）"
+                        .to_string(),
+                ),
+                (0..tap_ids.len())
+                    .map(|i| {
+                        TensorOps::poisoned(
+                            Dtype::F16,
+                            vec![ctx.tokens, self.hidden],
+                            format!("Qwen4Model: layer split tap[{i}] 未接线（M6）"),
+                        )
+                    })
+                    .collect(),
+            );
         }
         let invalid = tap_ids
             .iter()
@@ -1337,6 +1516,43 @@ impl CausalModel for Qwen4Model {
         Qwen4Model::last_hidden(self, ids, ctx)
     }
 
+    /// **PP 段入口/出口**（2026-12-13 M2）：与 `forward_streams` 同一棵树，
+    /// 只换起点/终点（层实现零改动）。
+    fn streams_from_ids(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        Ok(Qwen4Model::forward_streams(self, ids, ctx))
+    }
+
+    fn streams_from_hc(
+        &self,
+        hc: &[TensorOps],
+        ctx: &ForwardCtx,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        Ok(Qwen4Model::forward_streams_from_hc(self, hc, ctx))
+    }
+
+    fn hidden_from_streams(
+        &self,
+        hc: &[TensorOps],
+        tokens: usize,
+        ctx: &ForwardCtx,
+    ) -> Result<TensorOps, ModelError> {
+        if hc.len() != self.hc {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 段出口: 收到 {} 条 HC 流（应为 {}）",
+                hc.len(),
+                self.hc
+            )));
+        }
+        if tokens == 0 {
+            return Err(ModelError::Msg("Qwen4 段出口: tokens = 0".into()));
+        }
+        Ok(Qwen4Model::hidden_from_hc_streams(self, hc, ctx))
+    }
+
     fn tapped_hidden(
         &self,
         ids: &TensorOps,
@@ -1423,9 +1639,13 @@ impl Qwen4Model {
         src: crate::module::PlanSource<'_>,
         paged: Option<&paged::PagedSpec>,
     ) -> Result<(), ModelError> {
-        // GGUF 语义：MTP 块 = trunk 层号（`blk.{trunk}.nextn.*`）
+        // GGUF 语义：MTP 块 = trunk 层号（`blk.{trunk}.nextn.*`）。
+        // **必须用绝对 trunk 层数**（`layer_base + 本段层数`；PP 下 `layer_types`
+        // 是**裁过的**：首/末段都只有 20 条，会把 `layers.40.*` 错读成 `layers.20.*`
+        // ⇒ 装错层 = 整档乱码）。
         let keys = Qwen4Convention::new(self.keys.base());
-        let layer = cfg.text.layer_types.len();
+        let layer = self.layer_base + self.layers.len();
+        let _ = cfg;
         self.build_mtp_with(cfg, keys, layer, src, paged)
     }
 
@@ -1484,23 +1704,44 @@ impl Qwen4Model {
 
 impl Loadable for Qwen4Model {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
-        let mut ops = self.embed.layout(ctx).map_keys(|k| self.keys.embed_key(k));
-        if let Some(lm) = self.embed.layout_lm_head(ctx) {
-            ops = ops.chain(lm.map_keys(|k| self.keys.head_key(k)));
+        // **段角色裁键面**（2026-12-13 M1）：只声明本段真装的东西。
+        // 首段无 final HC/head；末段无 embed。整模（`Whole`）两者都装 ⇒
+        // 单卡/TP 路径逐字不变。
+        let mut ops = LoaderOps::new();
+        // **末段带 MTP 也要 embed**（M5；2026-12-16）：草稿的输入是
+        // `(h_p, x_{p+1})` —— 它要查 **token embedding** 把下一个 token 嵌进来。
+        // 按角色裁掉 embed 时，propose 图会踩到未装载的 `token_embd`（boot 期
+        // `毒值落地 Weight 'weight' 形状 [248320, 1408]=Q5_K 行字节` 报错）。
+        if self.role.owns_embed() || self.mtp.is_some() {
+            ops = ops.chain(self.embed.layout(ctx).map_keys(|k| self.keys.embed_key(k)));
+        }
+        if self.role.owns_head() {
+            if let Some(lm) = self.embed.layout_lm_head(ctx) {
+                ops = ops.chain(lm.map_keys(|k| self.keys.head_key(k)));
+            }
         }
         for (i, layer) in self.layers.iter().enumerate() {
-            ops = ops.chain(layer.layout(ctx).map_keys(|k| self.keys.layer_key(i, k)));
+            ops = ops.chain(
+                layer
+                    .layout(ctx)
+                    .map_keys(|k| self.keys.layer_key(self.layer_base + i, k)),
+            );
         }
         // PLE 的权重落在注入点那一层的 `ple.*` 下（官方
         // `layers.{id-1}.ple.{key_proj,value_proj,norm_*,conv1d}`）。
         if let (Some(ple), Some(i)) = (self.ple.as_ref(), self.ple_layer) {
-            ops = ops.chain(ple.layout(ctx).map_keys(|k| self.keys.layer_key(i, k)));
+            ops = ops.chain(
+                ple.layout(ctx)
+                    .map_keys(|k| self.keys.layer_key(self.layer_base + i, k)),
+            );
         }
-        ops = ops.chain(
-            self.final_hc
-                .layout(ctx)
-                .map_keys(|k| self.keys.global_key(k)),
-        );
+        if self.role.owns_head() {
+            ops = ops.chain(
+                self.final_hc
+                    .layout(ctx)
+                    .map_keys(|k| self.keys.global_key(k)),
+            );
+        }
         // MTP（若有）：front/head 用模块级键，层本体用 `layers.{trunk}.` 逐层语法。
         if let Some(mtp) = self.mtp.as_ref() {
             ops = ops.chain(mtp.layout(ctx));

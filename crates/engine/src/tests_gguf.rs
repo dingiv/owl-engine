@@ -585,7 +585,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
     let tp = crate::tp::TpEngine::assemble(vec![e0, e1], vec![l0, l1])
         .await
         .expect("TP2 装配");
-    let mut running = tp.run().expect("run");
+    let mut running = tp.run().await.expect("run");
     let tp_logits = first_logits_gguf(&mut running, "The capital of France is").await;
     // 数值判据:TP 只改**归约序**(sum 两半 vs 一次 GEMM)⇒ logits 应近乎相同
     let mut dmax = 0f32;

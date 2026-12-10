@@ -182,7 +182,7 @@ pub enum ModelFormat {
     Gguf,
 }
 
-/// 并行模式(`parallel.mode`;2026-10-21)。
+/// 并行模式(`parallel.mode`;2026-10-21;2026-12-13 加 `pipeline`)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParallelMode {
@@ -191,6 +191,108 @@ pub enum ParallelMode {
     Single,
     /// 张量并行(TP2;`device` 0 项 = 自动挑两张,2 项 = 钉卡)
     Tensor,
+    /// **流水线并行 / Layer Split**(v1 只 2 段;`device` 2 项,列表序 = stage 序)。
+    ///
+    /// 与 `tensor` 的根本差别:**不切任何张量、不做归约** —— 层切成连续区间,
+    /// 每段算完把 4 条 HC 流搬到下一段;每层算术与单卡逐位相同。
+    /// 收益是**容量**(每卡只装自己那段的权重/专家/KV),不是单步速度。
+    Pipeline,
+}
+
+/// **层切点**(`parallel.layer_split`;2026-12-13 M1)。
+///
+/// 语义 = **后一段的首层号列表**(严格升序):
+/// - `Auto` = boot 期按两卡 free 与本段每层字节账算;
+/// - `At([20])` = 第二段从第 20 层起(v1 只接 1 个切点 ⇒ 2 段)。
+///
+/// 配置写法是**字符串**(`"auto"` / `"20"` / `"18,31"`),不用表结构 ——
+/// 字符串解析在 [`FromStr`] 单点,拒空项/0 起点/非升序。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LayerSplit {
+    #[default]
+    Auto,
+    At(Vec<usize>),
+}
+
+impl LayerSplit {
+    /// 本档是否显式切点(诊断/日志用)。
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+impl std::str::FromStr for LayerSplit {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if t.is_empty() {
+            return Err("`layer_split` 为空：写 \"auto\" 或首层号（如 \"20\"）".into());
+        }
+        let mut at = Vec::new();
+        for part in t.split(',') {
+            let p = part.trim();
+            let v: usize = p.parse().map_err(|_| {
+                format!("`layer_split` 项 {p:?} 不是整数（例：\"auto\" / \"20\" / \"18,31\"）")
+            })?;
+            if v == 0 {
+                return Err(format!("`layer_split` 含 0（首层号必须 ≥ 1；得 {t:?}）"));
+            }
+            if at.last().is_some_and(|&prev| v <= prev) {
+                return Err(format!("`layer_split` 必须严格升序（得 {t:?}）"));
+            }
+            at.push(v);
+        }
+        Ok(Self::At(at))
+    }
+}
+
+impl std::fmt::Display for LayerSplit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::At(v) => {
+                let joined: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+                f.write_str(&joined.join(","))
+            }
+        }
+    }
+}
+
+impl Serialize for LayerSplit {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for LayerSplit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = LayerSplit;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`auto` 或首层号（如 20 / \"20\" / \"18,31\"）")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<LayerSplit, E> {
+                v.parse().map_err(E::custom)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<LayerSplit, E> {
+                if v == 0 {
+                    return Err(E::custom("layer_split 含 0（首层号必须 ≥ 1）"));
+                }
+                Ok(LayerSplit::At(vec![v as usize]))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<LayerSplit, E> {
+                if v <= 0 {
+                    return Err(E::custom("layer_split 必须 ≥ 1"));
+                }
+                Ok(LayerSplit::At(vec![v as usize]))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// **TP all-reduce 拓扑档**(`parallel.tp_ar`;2026-10-27 单键化)。
@@ -685,6 +787,21 @@ pub struct ParallelCfg {
     /// 与 `tp_ar` 正交(但当前 host 只支持 `tp_ar = "stage-reduce"`)。
     #[serde(default)]
     pub tp_comm: TpCommMode,
+    /// **层切点**(`mode = "pipeline"` 专用;2026-12-13)。
+    ///
+    /// 非 pipeline 档必须保持缺省 `auto`(显式切点在单卡/TP 下无效 ⇒ 拒启,
+    /// 不静默忽略 —— 配置谎言比崩溃更难查)。
+    #[serde(default)]
+    pub layer_split: LayerSplit,
+    /// **段间 hand-off 等待上限**(毫秒;`mode = "pipeline"` 专用)。
+    /// 0 = 不限。超时 = 结构化错 + turn abort(引擎不重启)。
+    #[serde(default = "default_stage_wait_ms")]
+    pub stage_wait_ms: u64,
+}
+
+/// `parallel.stage_wait_ms` 缺省(30 s;与 Strata 的 `STRATA_SPLIT_WAIT_MS` 同量级)。
+pub const fn default_stage_wait_ms() -> u64 {
+    30_000
 }
 
 impl Default for ParallelCfg {
@@ -696,6 +813,8 @@ impl Default for ParallelCfg {
             tp_vocab_split: false,
             tp_ar: TpArMode::StageReduce,
             tp_comm: TpCommMode::P2p,
+            layer_split: LayerSplit::Auto,
+            stage_wait_ms: default_stage_wait_ms(),
         }
     }
 }
@@ -3778,6 +3897,13 @@ impl OwlConfig {
                     par.device
                 ));
             }
+            ParallelMode::Pipeline if !matches!(par.device.len(), 0 | 2) => {
+                return Err(format!(
+                    "[parallel] mode = pipeline 需 0(自动挑两张)或 2 个 device,实得 {} 个: {:?}",
+                    par.device.len(),
+                    par.device
+                ));
+            }
             _ => {}
         }
         for d in &par.device {
@@ -3802,6 +3928,77 @@ impl OwlConfig {
                  fused/ar2 的 host 腿尚未验收,响亮拒启",
                 par.tp_ar.as_str()
             ));
+        }
+        // **pipeline 专属面**(2026-12-13 M1):layer_split 只在 pipeline 下有意义;
+        // pipeline 与 TP 面互斥(层切不切张量、无 AR)。
+        if par.mode != ParallelMode::Pipeline {
+            if !par.layer_split.is_auto() {
+                return Err(format!(
+                    "[parallel] layer_split = \"{}\" 需 mode = \"pipeline\"\
+                     （单卡/tensor 档下切点无效;删掉该键或把 mode 改成 pipeline）",
+                    par.layer_split
+                ));
+            }
+        } else {
+            if par.tp_ar_f8
+                || par.tp_vocab_split
+                || par.tp_ar != TpArMode::StageReduce
+                || par.tp_comm != TpCommMode::P2p
+            {
+                return Err(
+                    "[parallel] mode = pipeline 与 TP 面互斥：\
+                     tp_ar_f8/tp_vocab_split/tp_ar/tp_comm 必须保持缺省\
+                     （层切不切张量、无 all-reduce）"
+                        .into(),
+                );
+            }
+            if let LayerSplit::At(at) = &par.layer_split {
+                if at.len() > 1 {
+                    return Err(format!(
+                        "[parallel] layer_split = \"{}\"：v1 只接 2 段（1 个切点），\
+                         N>2 段只保留字段、执行面未实现",
+                        par.layer_split
+                    ));
+                }
+            }
+            // **v1 的五个硬边界**（2026-12-13 B1）：这些项都要求"单本账/单段视图"，
+            // 分卡下各自需要两本/两张表 —— 未接线前必须响亮拒，不许静默半开。
+            if self.kvmem.select_decode || self.kvmem.select_partial {
+                return Err(
+                    "[parallel] mode = pipeline v1 不接 KVMem 选择层（select_decode/select_partial）：\
+                     每段要各自建视图页表与索引（未接线）。请关掉这两个开关"
+                        .into(),
+                );
+            }
+            if self.store.ram_pool_size > 0 || self.store.disk_pool_size > 0 {
+                return Err(format!(
+                    "[parallel] mode = pipeline 只接设备池：store.ram_pool_size={} / \
+                     store.disk_pool_size={}（宿主/盘层当前是**单本块账**，分卡要每段一本；v1 未接线）。\
+                     请把两者都设为 0",
+                    self.store.ram_pool_size, self.store.disk_pool_size
+                ));
+            }
+            if self.runtime.max_concurrency > 1 {
+                return Err(format!(
+                    "[parallel] mode = pipeline v1 只接 max_concurrency = 1（批 verify/多会话分卡未接线；\
+                     实得 {}）",
+                    self.runtime.max_concurrency
+                ));
+            }
+            if self.vision.enabled {
+                return Err(
+                    "[parallel] mode = pipeline v1 不接视觉塔（塔固定落首段，分卡路径未验）。\
+                     请把 [vision].enabled 设为 false"
+                        .into(),
+                );
+            }
+            if self.spec.depth > 0 && self.spec.draft == SpecDraft::Dflash2 {
+                return Err(
+                    "[parallel] mode = pipeline v1 只接 MTP 投机（DFlash2 的 5 个 tap 跨界 = M6）。\
+                     请把 [spec].draft 改成 \"mtp\" 或把 spec.depth 设为 0"
+                        .into(),
+                );
+            }
         }
         // **format × quant 的组合门**(2026-10-21;2026-10-30 收紧为白名单口径)。
         //
@@ -5358,5 +5555,106 @@ mod rope_cfg_tests {
         c.model.quant = QuantScheme::W4a16;
         c.model.rope.yarn_factor = 1.0;
         c.validate().expect("yarn_factor = 1.0 不参与");
+    }
+}
+
+#[cfg(test)]
+mod pipeline_cfg_tests {
+    use super::*;
+
+    #[test]
+    fn layer_split_parses_strictly() {
+        assert_eq!("auto".parse::<LayerSplit>().unwrap(), LayerSplit::Auto);
+        assert_eq!("20".parse::<LayerSplit>().unwrap(), LayerSplit::At(vec![20]));
+        assert_eq!(
+            "18,31".parse::<LayerSplit>().unwrap(),
+            LayerSplit::At(vec![18, 31])
+        );
+        for bad in ["", "0", "20,18", "x", "20,20", "18,"] {
+            assert!(bad.parse::<LayerSplit>().is_err(), "{bad:?} 必须拒");
+        }
+    }
+
+    #[test]
+    fn layer_split_serde_is_string() {
+        let mut c = OwlConfig::default();
+        c.parallel.mode = ParallelMode::Pipeline;
+        c.parallel.layer_split = LayerSplit::At(vec![20]);
+        let t = toml::to_string(&c).unwrap();
+        assert!(t.contains("layer_split = \"20\""), "{t}");
+        let back: OwlConfig = toml::from_str(&t).unwrap();
+        assert_eq!(back.parallel.layer_split, LayerSplit::At(vec![20]));
+        assert_eq!(back.parallel.stage_wait_ms, default_stage_wait_ms());
+    }
+
+    #[test]
+    fn pipeline_guards() {
+        let mut c = OwlConfig::default();
+        // 非 pipeline 档给切点 = 配置说谎 ⇒ 拒
+        c.parallel.layer_split = LayerSplit::At(vec![20]);
+        let e = c.validate().expect_err("single + layer_split 必须拒");
+        assert!(e.contains("需 mode = \"pipeline\""), "{e}");
+
+        // pipeline + TP 面 = 拒
+        c.parallel.mode = ParallelMode::Pipeline;
+        c.parallel.layer_split = LayerSplit::Auto;
+        c.validate().expect("pipeline auto 合法");
+        c.parallel.tp_vocab_split = true;
+        assert!(c.validate().is_err(), "pipeline + tp_vocab_split 必须拒");
+        c.parallel.tp_vocab_split = false;
+        c.parallel.tp_ar = TpArMode::BarrierPull;
+        assert!(c.validate().is_err(), "pipeline + tp_ar 必须拒");
+        c.parallel.tp_ar = TpArMode::StageReduce;
+
+        // device 条数：pipeline 只接 0/2
+        c.parallel.device = vec!["41:00.0".into()];
+        assert!(c.validate().is_err(), "pipeline + 1 device 必须拒");
+        c.parallel.device = vec!["41:00.0".into(), "42:00.0".into()];
+        c.validate().expect("pipeline 两卡合法");
+
+        // v1 只接 2 段（1 个切点）
+        c.parallel.layer_split = LayerSplit::At(vec![18, 31]);
+        let e = c.validate().expect_err("N>2 段必须拒");
+        assert!(e.contains("v1 只接 2 段"), "{e}");
+    }
+
+    /// **pipeline v1 的五个硬边界**（2026-12-13 B1）：每一项都要求
+    /// “单本账 / 单段视图”，未接线前必须响亮拒。
+    #[test]
+    fn pipeline_v1_boundaries() {
+        let mut c = OwlConfig::default();
+        c.parallel.mode = ParallelMode::Pipeline;
+        c.parallel.layer_split = LayerSplit::Auto;
+        c.validate().expect("缺省 pipeline 档应合法");
+
+        c.runtime.max_concurrency = 2;
+        assert!(c.validate().is_err(), "max_concurrency > 1 必须拒");
+        c.runtime.max_concurrency = 1;
+
+        c.vision.enabled = true;
+        assert!(c.validate().is_err(), "视觉塔必须拒");
+        c.vision.enabled = false;
+
+        c.store.ram_pool_size = 64;
+        assert!(c.validate().is_err(), "宿主腿必须拒");
+        c.store.ram_pool_size = 0;
+
+        c.store.disk_pool_size = 64;
+        assert!(c.validate().is_err(), "盘层必须拒");
+        c.store.disk_pool_size = 0;
+
+        c.kvmem.select_decode = true;
+        assert!(c.validate().is_err(), "KVMem 选择层必须拒");
+        c.kvmem.select_decode = false;
+
+        // DFlash2 只在“真的开投机”时才是问题（depth=0 = 无草稿器）
+        c.spec.draft = SpecDraft::Dflash2;
+        c.validate().expect("depth=0 时 draft 族不参与");
+        c.spec.depth = 4;
+        assert!(c.validate().is_err(), "DFlash2 + depth>0 必须拒");
+        c.spec.depth = 0;
+        c.spec.draft = SpecDraft::Auto;
+
+        c.validate().expect("逐项复原后必须重新合法");
     }
 }

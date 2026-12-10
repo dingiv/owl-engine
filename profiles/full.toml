@@ -61,6 +61,11 @@ tp_ar_f8 = false
 tp_comm = "p2p"
 # lm_head 词表切分（需 mode = tensor）
 tp_vocab_split = false
+# 层切点（需 mode = pipeline；v1 只 2 段）：
+#   "auto" = boot 期按两卡 free 与每层字节账算；"20" = 第二段从第 20 层起。
+layer_split = "auto"
+# 段间 hand-off 等待上限（毫秒；0 = 不限；超时 = 响亮错 + turn abort）
+stage_wait_ms = 30000
 
 # ---------------------------------------------------------------------------
 # [model] —— 模型资产

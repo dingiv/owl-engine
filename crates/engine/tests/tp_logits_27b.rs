@@ -201,7 +201,7 @@ async fn body(oa: usize, ob: usize, oc: usize, dir: PathBuf) {
     let tp = TpEngine::assemble(vec![e0, e1], vec![m0, m1])
         .await
         .expect("TP2 装配");
-    let mut r = tp.run().expect("TP2 进执行态");
+    let mut r = tp.run().await.expect("TP2 进执行态");
     let l2 = first_logits(&mut r, PROMPT).await.expect("TP2 首步");
     let l2r1 = r.device.read_peer_output_f32("logits").await.ok().flatten();
     // ★ staging 游标自证(turn 之后):两侧必须 produced == consumed 且 err == 0

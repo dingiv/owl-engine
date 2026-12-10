@@ -1349,6 +1349,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             };
             let mut ops = tower.layout(&ctx);
             let spans = build_shard_pass(&mut ops, &ctx).unwrap();
@@ -1669,6 +1670,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&tower, &mut gpu, &Src::from(weights), &lctx)
             .await
@@ -1776,6 +1778,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&tower, &mut gpu, &Src::from(weights), &lctx)
             .await
@@ -1924,6 +1927,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&tower, &mut gpu, &Src::from(weights), &lctx)
             .await
@@ -2024,6 +2028,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&tower, &mut cpu, &Src::from(weights), &lctx)
             .await

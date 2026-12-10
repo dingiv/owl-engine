@@ -222,6 +222,88 @@ pub fn expert_gguf_gemm(
         .with_shape(Dtype::F16, vec![entries, out_ld])
 }
 
+/// **`off[]` → `route[]`**（entry→槽号；2026-12-16 M5-g）。
+///
+/// 为什么要有：`disp` 档的槽号是**每个 CTA 自己**用 `off[]` 二分出来的（n=256 ⇒
+/// 8 次依赖的 L2 读）。down 档 grid = (rows/4, entries) = 16384 个 CTA ⇒ 这段串行
+/// 前奏与实测差同量级（engine 56 µs vs 冷台子 `entry` 36 µs，entries=32）。
+/// 一发 1 CTA 写出 `route` 后，GEMM 走 `entry` 档（一次 load）。
+pub fn moe_route_from_off(off: &TensorOps, entries: usize, slots: usize) -> TensorOps {
+    TensorOps::call(SemanticKernel::GgufRouteFromOff)
+        .arg(off)
+        .arg_i32(slots as i32) // 签名标量 n（off 的长度-1）
+        .arg_i32(entries as i32)
+        .aux(&[entries, slots])
+        .with_shape(Dtype::F32, vec![entries])
+}
+
+
+/// **两行/流水档**（2026-12-16 M5-k）：一个 warp 同时算**相邻两行**（同一专家、
+/// 同一激活行）⇒ 权重读变 2× 连续。只对**短行**净赚，调用方按
+/// `EXPERT_ENTRY2_MAX_ROW_BYTES` 选（台子冷档：down 288 B/行 −8%、IQ4_XS@k512 −14%；
+/// 长行 1088 B/行 +3% ⇒ 回退单行档）。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_gemm_entry2(
+    bank: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    route: &TensorOps,
+    src_row: Option<&TensorOps>,
+    xq: &TensorOps,
+    entries: usize,
+    rows: usize,
+    k: usize,
+    k_padded: usize,
+    out_off: usize,
+    out_ld: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![entries, out_ld], detail);
+    let (be, bb) = ty.block();
+    let row_bytes = k / be * bb;
+    let bs = bank.shape();
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+        return bad(format!(
+            "expert_gguf_gemm_entry2: bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
+            bank.dtype
+        ));
+    }
+    if route.shape() != [entries] || route.dtype() != Dtype::F32 {
+        return bad(format!(
+            "expert_gguf_gemm_entry2: route {:?}/{:?} 必须是 [{entries}] F32",
+            route.shape(),
+            route.dtype()
+        ));
+    }
+    let xs = xq.shape();
+    let xq_row_bytes = k_padded / 32 * 36;
+    if xs.len() != 2 || xs[1] != xq_row_bytes || xs[0] == 0 || xs[0] > entries {
+        return bad(format!(
+            "expert_gguf_gemm_entry2: xq {xs:?} 需 [≤{entries}, {xq_row_bytes}]"
+        ));
+    }
+    if src_row.is_none() && xs[0] != entries {
+        return bad(format!(
+            "expert_gguf_gemm_entry2: 无 src_row 时 xq 行数必须 = entries（得 {} ≠ {entries}）",
+            xs[0]
+        ));
+    }
+    let none = TensorOps::uninit(Dtype::F32, vec![1]);
+    let sr = src_row.unwrap_or(&none);
+    TensorOps::call(SemanticKernel::GgufExpertGemmEntry2)
+        .arg(bank)
+        .arg(xq)
+        .arg(route)
+        .arg(sr)
+        .arg_i32(entries as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(k_padded as i32)
+        .arg_i32(out_off as i32)
+        .arg_i32(out_ld as i32)
+        .arg_i32(src_row.map_or(0, |_| 1))
+        .aux(&[ty.code() as usize, entries, rows])
+        .with_shape(Dtype::F16, vec![entries, out_ld])
+}
+
 /// **GGUF 专家 GEMM · per-entry 档**（decode）：每条 entry 读自己的槽号（`route`）。
 ///
 /// 与 [`expert_gguf_gemm`] 的差别只有网格：grouped 档 `grid.y = 槽数`（Qwen4=256，
@@ -258,11 +340,20 @@ pub fn expert_gguf_gemm_entry(
             route.dtype()
         ));
     }
+    // **xq 行数可以少于 entries**（带 `src_row` 时按 entry gather 同一 token 行；
+    // 与 `disp` 档同口径 —— M5-g 把 down 档从 disp 切到 entry 后需要这条）
     let xs = xq.shape();
-    if xs != [entries, k_padded / 32 * 36] {
+    let xq_row_bytes = k_padded / 32 * 36;
+    if xs.len() != 2 || xs[1] != xq_row_bytes || xs[0] == 0 || xs[0] > entries {
         return bad(format!(
-            "expert_gguf_gemm_entry: xq {xs:?} ≠ [{entries}, {}]",
-            k_padded / 32 * 36
+            "expert_gguf_gemm_entry: xq {xs:?} 需 [{n}≤{entries}, {xq_row_bytes}]",
+            n = xs.first().copied().unwrap_or(0)
+        ));
+    }
+    if src_row.is_none() && xs[0] != entries {
+        return bad(format!(
+            "expert_gguf_gemm_entry: 无 src_row 时 xq 行数必须 = entries（得 {} ≠ {entries}）",
+            xs[0]
         ));
     }
     let none = TensorOps::uninit(Dtype::F32, vec![1]);
@@ -374,6 +465,96 @@ pub fn expert_gguf_gemm_disp(
         // aux = [型码, **entries**, rows]（网格第二维 = entries；driver 只读这两个）
         .aux(&[ty.code() as usize, entries, rows])
         .with_shape(Dtype::F16, vec![entries, out_ld])
+}
+
+
+/// **gate|up 一发的 route 档**（2026-12-16 M5-i）：与 [`expert_gguf_gemm_gu_disp`]
+/// **同几何、同门、同输出**，只把「entry→槽号」的来源从「每 CTA 二分 `off[]`」
+/// 换成「一次读 `route[entry]`」（route 由 [`moe_route_from_off`] 一发算出）。
+///
+/// 依据（`gguf_expert_bench` 冷权重 + nsys）：生产形状 entries=32 时 engine 的
+/// `gu_disp` 40.6 µs/层，而冷 `entry` 档 28.5 ⇒ 二分是纯浪费。
+#[allow(clippy::too_many_arguments)]
+pub fn expert_gguf_gemm_gu_entry(
+    gate: &TensorOps,
+    up: &TensorOps,
+    ty: crate::formats::gguf::GgmlTy,
+    route: &TensorOps,
+    src_row: Option<&TensorOps>,
+    xq: &TensorOps,
+    entries: usize,
+    xq_rows: usize,
+    rows: usize,
+    k: usize,
+    k_padded: usize,
+    slots: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::U8, vec![entries, rows / 32 * 36], detail);
+    let (be, bb) = ty.block();
+    let row_bytes = k / be * bb;
+    let want_bank = [slots * rows, row_bytes];
+    for (name, bank) in [("gate", gate), ("up", up)] {
+        let bs = bank.shape();
+        if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+            return bad(format!(
+                "expert_gguf_gemm_gu_entry: {name} bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
+                bank.dtype
+            ));
+        }
+    }
+    if gate.shape() != want_bank || up.shape() != want_bank {
+        return bad("expert_gguf_gemm_gu_entry: gate/up bank 几何必须相同".into());
+    }
+    // route 版：`route[entries]`（entry→槽号），不是 `off[slots+1]`
+    if route.shape() != [entries] || route.dtype() != Dtype::F32 {
+        return bad(format!(
+            "expert_gguf_gemm_gu_entry: route {:?}/{:?} 必须是 [{entries}] F32",
+            route.shape(),
+            route.dtype()
+        ));
+    }
+    if entries == 0 || rows == 0 || slots == 0 {
+        return bad("expert_gguf_gemm_gu_entry: slots/entries/rows 必须 > 0".into());
+    }
+    if rows % 32 != 0 {
+        return bad(format!(
+            "expert_gguf_gemm_gu_entry: rows={rows} 必须 32 的倍数（一个 CTA = 一个 q8_1 块）"
+        ));
+    }
+    let xs = xq.shape();
+    let want_xq = [xq_rows, k_padded / 32 * 36];
+    if xs != want_xq || xq.dtype != Dtype::U8 {
+        return bad(format!(
+            "expert_gguf_gemm_gu_entry: xq {xs:?}/{:?} ≠ {want_xq:?} U8",
+            xq.dtype
+        ));
+    }
+    if src_row.is_none() && xq_rows != entries {
+        return bad(format!(
+            "expert_gguf_gemm_gu_entry: 无 src_row 时 xq_rows 必须 = entries（得 {xq_rows}）"
+        ));
+    }
+    if xq_rows == 0 || xq_rows > entries {
+        return bad(format!(
+            "expert_gguf_gemm_gu_entry: xq_rows 需 ∈ [1, entries]（得 {xq_rows}, entries={entries}）"
+        ));
+    }
+    let none = TensorOps::uninit(Dtype::F32, vec![1]);
+    let sr = src_row.unwrap_or(&none);
+    TensorOps::call(SemanticKernel::GgufExpertGemmGuEntry)
+        .arg(gate)
+        .arg(up)
+        .arg(xq)
+        .arg(route)
+        .arg(sr)
+        .arg_i32(slots as i32)
+        .arg_i32(entries as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(k as i32)
+        .arg_i32(k_padded as i32)
+        .arg_i32(src_row.map_or(0, |_| 1))
+        .aux(&[ty.code() as usize, entries, rows])
+        .with_shape(Dtype::U8, vec![entries, rows / 32 * 36])
 }
 
 /// **gate|up 一发（silu + 激活量化烘在内）**（2026-12-13 W23 = 施工单 §40.3-B）。

@@ -155,6 +155,13 @@ impl TpCtx {
 pub struct ForwardCtx<'a> {
     /// 本步 token 数(decode = 1;prefill = 块长)
     pub tokens: usize,
+    /// **段入口（PP / Layer Split；2026-12-13 M2）**：`Some` ⇒ 本段从这
+    /// `hc_count` 条 `[T, hidden]` 流继续（跳过 embed）。`None` = 从 ids 起。
+    ///
+    /// 为什么放在 ctx 而不是给模型加第二套入口：图/预填/verify 三条链
+    /// **都**把 ctx 传到模型，模型只需在 `forward_streams` 起点看一眼 ——
+    /// 层代码、图拓扑、执行面调用点全都不用分叉。
+    pub hc: Option<&'a [TensorOps]>,
     /// 步形态(prefill 词汇见 kv_slots/kv_lens/gdn_slot)
     pub kind: StepKind,
     /// 位置(attention/GDN 用;decode [1] / prefill [T] 表;
@@ -341,6 +348,7 @@ impl<'a> ForwardCtx<'a> {
     pub fn minimal(tokens: usize) -> Self {
         Self {
             tokens,
+            hc: None,
             kind: StepKind::Decode,
             pos: None,
             kv: None,
@@ -390,6 +398,9 @@ impl<'a> ForwardCtx<'a> {
         paged: Option<&'a crate::layers::moe::paged::PagedExpertLayer>,
     ) -> ForwardCtx<'a> {
         ForwardCtx {
+            // **段入口（PP）**：`with_paged` 是"同 ctx + 换 paged 面"的复制，
+            // 段入口流必须跟着走（丢它 = 末段从 ids 起重算）。
+            hc: self.hc,
             tokens: self.tokens,
             kind: self.kind,
             pos: self.pos,
@@ -435,6 +446,7 @@ impl<'a> ForwardCtx<'a> {
     pub fn decode(tokens: usize, pos: &'a TensorOps, kv: &'a KvBuffers, rope: &'a Rope) -> Self {
         Self {
             tokens,
+            hc: None,
             kind: StepKind::Decode,
             pos: Some(pos),
             kv: Some(kv),
@@ -479,6 +491,7 @@ impl<'a> ForwardCtx<'a> {
     pub fn gdn_decode(tokens: usize, gdn: &'a crate::layers::gdn::GdnBuffers) -> Self {
         Self {
             tokens,
+            hc: None,
             kind: StepKind::Decode,
             pos: None,
             kv: None,
@@ -526,6 +539,7 @@ impl<'a> ForwardCtx<'a> {
         gdn_slot: &'a TensorOps,
     ) -> Self {
         Self {
+            hc: None,
             tokens,
             kind: StepKind::Prefill,
             pos: None,
@@ -578,6 +592,7 @@ impl<'a> ForwardCtx<'a> {
     ) -> Self {
         Self {
             tokens,
+            hc: None,
             kind: StepKind::Prefill,
             pos: Some(pos),
             kv: Some(kv),
@@ -629,6 +644,7 @@ impl<'a> ForwardCtx<'a> {
     ) -> Self {
         Self {
             tokens,
+            hc: None,
             kind: StepKind::Decode,
             pos: Some(pos),
             kv: None,
@@ -688,6 +704,7 @@ impl<'a> ForwardCtx<'a> {
     ) -> Self {
         Self {
             tokens,
+            hc: None,
             kind: StepKind::Prefill,
             pos: Some(pos),
             kv: None,
@@ -2024,6 +2041,12 @@ pub struct LoaderCtx {
     /// **Qwen4 专用**：同时构造并装载 MTP 头（`mtp.*`；唯一真源 =
     /// 引擎 `spec.draft = mtp`）。其它模型忽略。
     pub mtp: bool,
+    /// **流水线段**（PP / Layer Split；2026-12-13 M1；`None` = 整模/TP）。
+    ///
+    /// 语义 = **只裁层表**（[`crate::formats::qwen4::Qwen4Cfg::staged`]），
+    /// 不切任何维度：模型按绝对层号拼键（`Qwen4Model::layer_base`），
+    /// 池/spec 按裁过的层表只分配本段状态。v1 仅 Qwen4 GGUF 档接。
+    pub stage: Option<crate::formats::qwen4::StageRange>,
 }
 
 /// repack 路径(装载域**唯一收口**;2026-10-01 用户裁决:默认 GPU 优先,
@@ -2075,6 +2098,7 @@ impl Default for LoaderCtx {
             staging_mb: 128,
             dump: false,
             mtp: false,
+            stage: None,
         }
     }
 }

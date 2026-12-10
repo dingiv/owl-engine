@@ -372,7 +372,12 @@ __device__ __forceinline__ float2 owl_gguf_expert_gu_dot(
     return make_float2(warp_reduce_sum(acc_g), warp_reduce_sum(acc_u));
 }
 
-template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+// `VIA_ROUTE`（2026-12-16 M5-i）：`false` = 老语义（`off` 是 `[n+1]` 前缀和，槽号靠
+// 每 CTA 二分）；`true` = `off` 实为 **`route[entries]`**（entry→槽号，一次 load）。
+// 二分在 down 档已被证明是 20 µs/层 的浪费（`gguf_expert_bench` 冷权重 + nsys），
+// 这里用同一个模板出两个符号，避免复制整段核体。
+template <bool VIA_ROUTE, int qk, int qi, typename block_q_t, int vdr,
+          vec_dot_q_cuda_t vec_dot_q_cuda>
 __device__ __forceinline__ void owl_gguf_expert_gu_disp_body(
     const void * __restrict__ wg, const void * __restrict__ wu,
     const void * __restrict__ xq, const float * __restrict__ off,
@@ -385,18 +390,23 @@ __device__ __forceinline__ void owl_gguf_expert_gu_disp_body(
     if (entry >= entries) {
         return;
     }
-    // 槽号 = upper_bound(off, entry) - 1
-    int lo = 0;
-    int hi = n;
-    while (lo + 1 < hi) {
-        const int mid = (lo + hi) >> 1;
-        if ((int) off[mid] <= entry) {
-            lo = mid;
-        } else {
-            hi = mid;
+    // 槽号：route 档 = 一次 load；disp 档 = upper_bound(off, entry) - 1
+    unsigned slot;
+    if (VIA_ROUTE) {
+        slot = (unsigned) off[entry];
+    } else {
+        int lo = 0;
+        int hi = n;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if ((int) off[mid] <= entry) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
+        slot = (unsigned) lo;
     }
-    const unsigned slot = (unsigned) lo;
     const size_t weight_blocks_per_row = k / qk;
     const size_t slot_bytes = (size_t) rows * weight_blocks_per_row * sizeof(block_q_t);
     const void * __restrict__ gslot =
@@ -454,7 +464,7 @@ extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_iq4xs(
     const void * __restrict__ xq, const float * __restrict__ off,
     const float * __restrict__ src_row, void * __restrict__ xq_out,
     int n, int entries, int rows, int k, int k_padded, int gsrc) {
-    owl_gguf_expert_gu_disp_body<QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+    owl_gguf_expert_gu_disp_body<false, QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
                                  vec_dot_iq4_xs_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
                                                       entries, rows, k, k_padded, gsrc);
 }
@@ -464,7 +474,7 @@ extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_q4k(
     const void * __restrict__ xq, const float * __restrict__ off,
     const float * __restrict__ src_row, void * __restrict__ xq_out,
     int n, int entries, int rows, int k, int k_padded, int gsrc) {
-    owl_gguf_expert_gu_disp_body<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
+    owl_gguf_expert_gu_disp_body<false, QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
                                  vec_dot_q4_K_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
                                                     entries, rows, k, k_padded, gsrc);
 }
@@ -474,7 +484,7 @@ extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_q5k(
     const void * __restrict__ xq, const float * __restrict__ off,
     const float * __restrict__ src_row, void * __restrict__ xq_out,
     int n, int entries, int rows, int k, int k_padded, int gsrc) {
-    owl_gguf_expert_gu_disp_body<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+    owl_gguf_expert_gu_disp_body<false, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
                                  vec_dot_q5_K_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
                                                     entries, rows, k, k_padded, gsrc);
 }
@@ -484,7 +494,199 @@ extern "C" __global__ void owl_gguf_expert_gemm_gu_disp_q6k(
     const void * __restrict__ xq, const float * __restrict__ off,
     const float * __restrict__ src_row, void * __restrict__ xq_out,
     int n, int entries, int rows, int k, int k_padded, int gsrc) {
-    owl_gguf_expert_gu_disp_body<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+    owl_gguf_expert_gu_disp_body<false, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
                                  vec_dot_q6_K_q8_1>(wg, wu, xq, off, src_row, xq_out, n,
                                                     entries, rows, k, k_padded, gsrc);
+}
+
+// ===========================================================================
+// **entry → 槽号 反查表**（2026-12-16 M5-g）：把 `disp` 档每 CTA 一次的二分
+// 挪进**一发 1 CTA** 的核里。
+//
+// 病（台子 + 冷权重定谳）：`owl_gguf_expert_gemm_disp_body` 每个 CTA 都要
+// `upper_bound(off, entry)`，n=256 ⇒ 8 次**依赖**的 L2 读；down 档
+// grid=(512,32)=16384 CTA ⇒ 串行前奏与实测差同量级
+// （engine 56 µs vs 冷台子 `entry` 36 µs，生产形状 entries=32）。
+// 修法：本核一次写出 `route[entries]`，GEMM 改走 `entry` 档（一次 load）。
+// 契约：`off` 非降、`off[0]=0`、`off[n]=entries`（与 `owl_moe_offsets_f32` 一致）。
+// ===========================================================================
+// ⚠️ 形参顺序 = `KernelSpec::PARAMS` 的顺序（父张量 → 输出 → 标量）：
+// 写成 (off, n, entries, route) 会把指针当 int 传 ⇒ ILLEGAL_ADDRESS（踩过）。
+extern "C" __global__ void owl_gguf_expert_route_from_off(
+    const float * __restrict__ off, float * __restrict__ route, int n, int entries) {
+    const int e = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= entries) return;
+    int lo = 0;
+    int hi = n;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((int) off[mid] <= e) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    route[e] = (float) lo;
+}
+
+// ===========================================================================
+// **gate|up 融合核的 route 档**（2026-12-16 M5-i）：与 `_gu_disp_` 同一核体，
+// 只把槽号来源从「每 CTA 二分 `off[]`」换成「一次读 `route[entry]`」。
+// 依据：`gguf_expert_bench` 冷权重下 `entry` 档 28.5 µs vs engine 的 disp 40.6 µs
+// （生产形状 entries=32）；down 档已用同法拿到 56→36.9 µs。
+// ===========================================================================
+extern "C" __global__ void owl_gguf_expert_gemm_gu_entry_iq4xs(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ route,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<true, QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+                                 vec_dot_iq4_xs_q8_1>(wg, wu, xq, route, src_row, xq_out, n,
+                                                      entries, rows, k, k_padded, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_entry_q4k(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ route,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<true, QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
+                                 vec_dot_q4_K_q8_1>(wg, wu, xq, route, src_row, xq_out, n,
+                                                    entries, rows, k, k_padded, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_entry_q5k(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ route,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<true, QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+                                 vec_dot_q5_K_q8_1>(wg, wu, xq, route, src_row, xq_out, n,
+                                                    entries, rows, k, k_padded, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_gu_entry_q6k(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const void * __restrict__ xq, const float * __restrict__ route,
+    const float * __restrict__ src_row, void * __restrict__ xq_out,
+    int n, int entries, int rows, int k, int k_padded, int gsrc) {
+    owl_gguf_expert_gu_disp_body<true, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+                                 vec_dot_q6_K_q8_1>(wg, wu, xq, route, src_row, xq_out, n,
+                                                    entries, rows, k, k_padded, gsrc);
+}
+
+// ===========================================================================
+// **两行/流水**（2026-12-16 M5-k）：短 k（down = 288 B/行）时一个 warp 只读一行
+// ⇒ 每次迭代只有 288 B 在飞，DRAM burst 摊不开（台子冷档：k=512 的 down 527 GB/s、
+// 同型 k=2048 628 GB/s ⇒ **短 k 才是主因**，不是并行度）。
+//
+// 做法：一个 warp 同时算**相邻两行**（同一专家、同一条激活行 ⇒ 激活零额外流量），
+// 权重读变 576 B 连续 ⇒ 同样的 k 循环里字节翻倍、请求数不变。
+// 累加序与单行档**逐位相同**（每行仍是同一 `vec_dot_*` 的同一 k 序）。
+// ===========================================================================
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_expert_dot_r2(
+    const void * __restrict__ wslot, const block_q8_1 * __restrict__ in, int row0, int k,
+    int k_padded, float * __restrict__ acc0, float * __restrict__ acc1) {
+    const int lane = threadIdx.x;
+    const int weight_blocks_per_row = k / qk;
+    const block_q_t * __restrict__ r0 =
+        reinterpret_cast<const block_q_t *>(wslot) + (size_t) row0 * weight_blocks_per_row;
+    const block_q_t * __restrict__ r1 = r0 + weight_blocks_per_row;  // 相邻行（同槽内连续）
+    const int blocks_per_iter = vdr * WARP_SIZE / qi;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (int k_block = lane / (qi / vdr); k_block < weight_blocks_per_row;
+         k_block += blocks_per_iter) {
+        const int input_block = k_block * (qk / QK8_1);
+        const int quant_index = vdr * (lane % (qi / vdr));
+        a0 += vec_dot_q_cuda(&r0[k_block], &in[input_block], quant_index);
+        a1 += vec_dot_q_cuda(&r1[k_block], &in[input_block], quant_index);
+    }
+    *acc0 = warp_reduce_sum(a0);
+    *acc1 = warp_reduce_sum(a1);
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_expert_gemm_entry2_body(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded, int out_off,
+    int out_ld, int gsrc) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int n_warps = blockDim.y;
+    const int row0 = (blockIdx.x * n_warps + warp) * 2;
+    const int entry = blockIdx.y;
+    if (row0 >= rows || entry >= entries) {
+        return;
+    }
+    const unsigned slot = (unsigned) route[entry];
+    const size_t weight_blocks_per_row = k / qk;
+    const size_t slot_bytes = (size_t) rows * weight_blocks_per_row * sizeof(block_q_t);
+    const void * __restrict__ wslot =
+        reinterpret_cast<const char *>(weights) + (size_t) slot * slot_bytes;
+    const int arow = gsrc ? (int) src_row[entry] : entry;
+    const block_q8_1 * __restrict__ in =
+        reinterpret_cast<const block_q8_1 *>(xq) + (size_t) arow * (k_padded / QK8_1);
+    float v0 = 0.0f;
+    float v1 = 0.0f;
+    if (row0 + 1 < rows) {
+        owl_gguf_expert_dot_r2<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(wslot, in, row0, k,
+                                                                       k_padded, &v0, &v1);
+    } else {
+        // 奇数尾行：退回单行
+        v0 = owl_gguf_expert_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(wslot, in, row0, k,
+                                                                        k_padded);
+    }
+    if (lane == 0) {
+        out[(size_t) entry * out_ld + out_off + row0] = __float2half(v0);
+        if (row0 + 1 < rows) {
+            out[(size_t) entry * out_ld + out_off + row0 + 1] = __float2half(v1);
+        }
+    }
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_entry2_iq4xs(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded, int out_off,
+    int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry2_body<QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ,
+                                     vec_dot_iq4_xs_q8_1>(weights, xq, route, src_row, out,
+                                                          entries, rows, k, k_padded, out_off,
+                                                          out_ld, gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_entry2_q4k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded, int out_off,
+    int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry2_body<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ,
+                                     vec_dot_q4_K_q8_1>(weights, xq, route, src_row, out, entries,
+                                                        rows, k, k_padded, out_off, out_ld,
+                                                        gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_entry2_q5k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded, int out_off,
+    int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry2_body<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ,
+                                     vec_dot_q5_K_q8_1>(weights, xq, route, src_row, out, entries,
+                                                        rows, k, k_padded, out_off, out_ld,
+                                                        gsrc);
+}
+
+extern "C" __global__ void owl_gguf_expert_gemm_entry2_q6k(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    const float * __restrict__ route, const float * __restrict__ src_row,
+    __half * __restrict__ out, int entries, int rows, int k, int k_padded, int out_off,
+    int out_ld, int gsrc) {
+    owl_gguf_expert_gemm_entry2_body<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ,
+                                     vec_dot_q6_K_q8_1>(weights, xq, route, src_row, out, entries,
+                                                        rows, k, k_padded, out_off, out_ld,
+                                                        gsrc);
 }

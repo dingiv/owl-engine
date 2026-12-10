@@ -382,3 +382,49 @@ fn router_sg_launch_cost() {
     let d = bench("合流 logits(n=257)", &mut res, &mut exec, 2);
     println!("[router-cost] 两发 logits={:.2} µs vs 合流={:.2} µs ⇒ {:+.2} µs/层 / {:+.1}%（route 另计 {:.2} µs）", a + b, d, a + b - d, ((a + b) / d - 1.0) * 100.0, r);
 }
+
+/// **重复发射门（2026-12-16，A6 回归）**：同输入连发 N 次必须**逐位相同**。
+///
+/// 为什么需要：② 把 `red[]`（求 max 的归约暂存）**复用**成 p_total 的归约
+/// 暂存。缺一条屏障时，某个晚到的 warp 会读到已经变成 `p_total`（10~300 量级）
+/// 的 `red[0]` 当 `row_max` ⇒ 它负责的 32 个 expert 的 `exp(logit - p_total)`
+/// 下溢成 0 ⇒ 该 token 的 top-k **换人**（重归一化后 8 个权重整体偏移、
+/// 专家计数 ±1、routed 输出整行错）。生产症状 = A6：一轮 prefill 里
+/// 「单层单 token」的 logits 漂 0.1~1.0，且每次 prefill 抽一次。
+///
+/// 形状取生产 prefill（T=704 / E=256 / K=8）；命中率靠条数堆（200 发）。
+/// 这条门的意义：`DETERMINISM: Deterministic` 是声明，这里把它**验**一次。
+#[owl_test(gpu)]
+fn router_repeat_launches_identical() {
+    let mut res = TestRes::new(owl_cuda::test_device_ordinal());
+    let mut exec = Exec::new();
+
+    let (t, e, k) = (704usize, 256usize, 8usize);
+    let logits = lcg_f32(t * e, 79, 4.0);
+    let lg = res.upload(&f32s(&logits));
+    let out = res.zeros(2 * t * k * 4);
+    let (pl, po) = (res.ptr(lg.id), res.ptr(out.id));
+
+    let mut base: Option<Vec<f32>> = None;
+    for it in 0..200 {
+        fire(&mut res, &mut exec, t, e, k, true, [pl, po]);
+        let got = res.take_f32(out.id);
+        match &base {
+            None => base = Some(got),
+            Some(b) => {
+                if b != &got {
+                    let n = t * k;
+                    let ids: Vec<usize> = (0..n)
+                        .filter(|&i| b[n + i] != got[n + i])
+                        .collect();
+                    panic!(
+                        "第 {it} 次发射与首次不逐位相同（换人的 entry={:?}；\
+                         说明 router 的归约/选择仍依赖线程调度）",
+                        &ids[..ids.len().min(8)]
+                    );
+                }
+            }
+        }
+    }
+    println!("[router] 200 发逐位相同（T={t} E={e} K={k}）");
+}

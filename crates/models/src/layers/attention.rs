@@ -3209,6 +3209,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&attn, &mut gpu, &src, &lctx)
             .await
@@ -3489,6 +3490,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&attn, &mut gpu, &src, &lctx)
             .await
@@ -3794,6 +3796,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&attn, &mut gpu, &src, &lctx)
             .await
@@ -3960,6 +3963,7 @@ mod f16_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&attn, &mut gpu, &src, &lctx)
             .await
@@ -4125,6 +4129,7 @@ mod owl_port_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         // 六槽源(本模块本地化;兄弟模块的同名 helper 私有)
         let src = crate::testkit::Src::from([
@@ -4546,6 +4551,7 @@ mod view_alias_tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         crate::interpreters::eval_load(&attn, &mut gpu, &src, &lctx)
             .await

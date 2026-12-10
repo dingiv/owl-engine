@@ -117,7 +117,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let nbytes = t * cols * 2;
         let g = self
             .device
-            .dev
+            .spec_dev_mut()
             .graphs
             .qwen4_mtp_step_mut(t)
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -142,24 +142,24 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         g.step(&refs).await?;
         crate::exec::mrec("spec.qwen4mtp.eval", ts_ev.elapsed());
         // 记下"有待收割的草稿步"（消费点 = `qwen4_mtp_graph_read`）
-        self.device.dev.spec_rt.qwen4_mtp_pending = t;
+        self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending = t;
         Ok(())
     }
 
     /// **收割**：读图输出 `tok`（一次 D2H；`None` = 没有待收割的步）。
     pub(super) async fn qwen4_mtp_graph_read(&mut self) -> Result<(Vec<u32>, Bytes)> {
-        let t = self.device.dev.spec_rt.qwen4_mtp_pending;
+        let t = self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending;
         if t == 0 {
             return Err(ModelError::EngineInvariant {
                 what: "Qwen4 MTP: 无待收割的草稿步（发射面漏跑？）".into(),
             });
         }
         let ts_rd = std::time::Instant::now();
-        let pick = self.device.dev.graphs.qwen4_head_pick.clone();
+        let pick = self.device.spec_dev().graphs.qwen4_head_pick.clone();
         let (out, res) = {
             let g = self
                 .device
-                .dev
+                .spec_dev_mut()
                 .graphs
                 .qwen4_mtp_step_mut(t)
                 .ok_or_else(|| ModelError::EngineInvariant {
@@ -174,7 +174,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             (g.read_output_f32("tok").await?, res)
         };
         crate::exec::mrec("spec.qwen4mtp.read", ts_rd.elapsed());
-        self.device.dev.spec_rt.qwen4_mtp_pending = 0;
+        self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending = 0;
         if out.is_empty() {
             return Err(ModelError::EngineInvariant {
                 what: "Qwen4 MTP 图步: tok 槽为空".into(),
@@ -289,17 +289,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         ids: &[u32],
         base: usize,
     ) -> Result<(Vec<u32>, Bytes)> {
-        let pick = self.device.dev.graphs.qwen4_head_pick.as_ref();
-        draft_steps(
-            self.device.dev.graphs.session.face_mut(),
-            st,
-            io,
-            pick,
-            h,
-            ids,
-            base,
-            true,
-        )
-        .await
+        // 借用纪律：`pick` 与 `face` 同出 `self.device` ⇒ 先取面（`&mut`），再从面里
+        // 拿只读引用（面内字段不相交：`graphs.session` 可变 + `qwen4_head_pick` 只读）。
+        let dev = self.device.spec_dev_mut();
+        // 场地不借（理由见 `forward.rs` 的 `qwen4_mtp_extend_chunk`：A/B 轮转的
+        // 两块都可能与在飞的 H2D / 下一 chunk 的写撞字节）⇒ 只借持久池。
+        let slab = None;
+        let pool = dev.interp_pool.as_mut();
+        let face = dev.graphs.session.face_mut();
+        let pick = dev.graphs.qwen4_head_pick.as_ref();
+        draft_steps(face, st, io, pick, h, ids, base, true, slab, pool).await
     }
 }

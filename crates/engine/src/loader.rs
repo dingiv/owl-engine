@@ -420,6 +420,9 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     /// **Qwen4 GGUF 内建 MTP 头**（`[spec] draft = mtp`/auto ⇒ 建；
     /// `eval_load` **之前**构造 —— 源释放后没有第二次机会）。
     build_mtp: bool,
+    /// **流水线段**（PP / Layer Split；2026-12-13 M1；None = 整模/TP）。
+    /// 只裁层表（[`Qwen4Cfg::staged`]），不切任何维度。
+    stage: Option<owl_models::formats::qwen4::StageRange>,
 }
 
 impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
@@ -447,7 +450,15 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             mtp_dense_plan: QuantPlan::F16,
             build_mtp: false,
             mtp: false,
+            stage: None,
         }
+    }
+
+    /// **流水线段**（PP M1）：只裁层表，不切维度。v1 仅 Qwen4 GGUF 档支持
+    /// （其余臂在 `load_qwen4_impl` 响亮拒）。
+    pub fn stage(mut self, st: Option<owl_models::formats::qwen4::StageRange>) -> Self {
+        self.stage = st;
+        self
     }
 
     /// **建 Qwen4 内建 MTP 头**（`blk.N.nextn.*`）。只在 `[spec] draft = mtp`
@@ -601,6 +612,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             staging_mb: self.load.staging_mb,
             dump: self.load.dump,
             mtp: false,
+            stage: self.stage,
         }
     }
 
@@ -1124,10 +1136,30 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             }
             (None, Qwen4Src::Gguf(_)) => unreachable!("gguf_src 与 src 同源"),
         };
-        let local = cfg.sharded(self.slice.0, self.slice.1)?;
+        let local = match self.stage {
+            // **流水线段**（PP M1）：v1 只接 GGUF 档（其余臂的 staged 装载面
+            // 未验；静默忽略切点 = 配置谎言）。
+            Some(st) if gguf_src.is_none() => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 loader: layer split（区间 [{}, {})）v1 只接 format = gguf；\
+                     当前档不是 GGUF（M1 边界）",
+                    st.first,
+                    st.end()
+                )));
+            }
+            // 只裁层表，不切维度（`sharded` 的切分语义在这里不参与）
+            Some(st) => cfg.staged(st)?,
+            None => cfg.sharded(self.slice.0, self.slice.1)?,
+        };
         let dtype = owl_iface::contract::Dtype::F16;
         let mut ctx = self.shard_ctx(dtype);
-        ctx.mtp = self.mtp;
+        // 首段判定（`StageRange::first == 0`；None = 整模 ⇒ 不是首段的概念不成立）
+        let is_first_stage = self.stage.is_some_and(|st| st.first == 0);
+        // **MTP 只在非首段建**（PP M5）：草稿层/专家 bank/键面全在末段。
+        // 首段建它 = 白占 2.5 GiB + 把 `blk.40` 的键写进首段的计划（首段连
+        // proposer 都没有）。`ctx.mtp` 与专家 bank 的 `want_mtp` 必须同源。
+        let want_mtp = self.build_mtp && !is_first_stage;
+        ctx.mtp = want_mtp;
         let paged_for_build = paged.clone();
         // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
         let gguf_spec = match &gguf_src {
@@ -1163,7 +1195,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 &ctx,
                 enable_ple,
                 Some(spec.clone()),
-                self.build_mtp,
+                // **MTP 只在非首段建**（PP；2026-12-16 M5）：
+                // 草稿链/`mtp_h` 出口/head 都在末段；首段建它 = 白占 + 把
+                // blk.40 的键写进首段的计划（首段连 proposer 都没有）。
+                want_mtp,
             )
             .await?
         } else {
@@ -1202,10 +1237,17 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 let _ = h.join();
                 eprintln!("[gguf-prefetch] join {:.2}s", tj.elapsed().as_secs_f64());
             }
-            // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）
+            // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）。
+            // **层区间**：PP 只建本段（`first..first+n`）—— bank 层号就是
+            // `blk.{l}`，不能从 0 起（否则末段会把首层的专家装进来）。
             let tb = std::time::Instant::now();
+            let first = self.stage.map(|s| s.first).unwrap_or(0);
             let runtime = crate::mem::expert_pool::build_qwen4_paged_gguf(
-                self.face, g, &local, spec.clone(),
+                self.face,
+                g,
+                &local,
+                spec.clone(),
+                first,
             )
             .await?;
             eprintln!(
@@ -1218,7 +1260,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // 必须**在这里**建：源（`Qwen4GgufSource`）与 MTP 的 `PagedSpec`
             // 都在手，且 `Qwen4Mtp` 是唯一消费者。不建 ⇒ 草稿前向缺专家
             // （`experts_ready()` 会响亮拒，不是静默垃圾）。
-            if self.build_mtp {
+            if want_mtp {
                 // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
                 // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
                 let mtp_spec = owl_models::formats::qwen4_load::qwen4_gguf_mtp_paged_spec(g)?;
@@ -1237,8 +1279,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                         declared.quant, mtp_spec.quant
                     )));
                 }
-                // MTP 块号 = trunk 层数（GGUF `blk.{trunk}`；block_count 已含它）
-                let mtp_layer = qmodel.layers.len();
+                // MTP 块号 = **绝对** trunk 层数（GGUF `blk.{trunk}`；block_count 已含它）。
+                let mtp_layer = qmodel.mtp_layer_index();
                 let tmb = std::time::Instant::now();
                 let rt = crate::mem::expert_pool::build_qwen4_mtp_bank_gguf(
                     self.face, g, &local, mtp_spec, mtp_layer,

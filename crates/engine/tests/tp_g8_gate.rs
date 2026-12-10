@@ -323,7 +323,7 @@ async fn body(ref_dev: usize, oa: usize, ob: usize, dir: PathBuf) {
     )
     .await
     .expect("TP2 装配");
-    let mut r = tp.run().expect("TP2 进执行态");
+    let mut r = tp.run().await.expect("TP2 进执行态");
     assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
     // ★ **路径存在性判据**(纪律⑮/§35.5;2026-10-18):门全绿证明不了新路径被执行。
     // ⚠️ metrics store 是**进程级 OnceLock** ⇒ **必须在 turn 之前 init**
@@ -638,7 +638,7 @@ async fn body_probe(oa: usize, ob: usize, dir: PathBuf, prompt: String, tag: Str
     let tp = TpEngine::assemble_with(vec![e0, e1], vec![l0, l1], opts)
         .await
         .expect("装配");
-    let mut r = tp.run().expect("进执行态");
+    let mut r = tp.run().await.expect("进执行态");
     // 预热一次(装载后的首跑含 lazy 初始化;不进计时)
     let _ = run_turn_plain(&mut r, 1, &prompt, 1)
         .await

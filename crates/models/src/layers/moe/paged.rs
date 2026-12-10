@@ -2816,13 +2816,33 @@ fn expert_waves(
             // 两条权重流在同一 k 循环里交织）。
             // 只在 **disp 档**（槽号由 `off[]` 二分，`entries ≤ slots`）且
             // 型相等/已实例化/rows 整块时启用；否则回旧四发路（不静默改语义）。
+            // **route 表**（M5-g/i）：`off[]` 反查一次，gate|up 与 down 复用。
+            // 两条路都靠它去掉"每 CTA 一次二分"（台子：40.6→28.5 / 56→36.9 µs）。
+            let route = (disp && ROUTE_DOWN).then(|| {
+                crate::layers::moe::expert_gemm::moe_route_from_off(off, entries, paged.slots)
+            });
             let fused_gu = disp
                 && crate::layers::moe::expert_gemm::gu_disp_supported(
                     tys.gate,
                     tys.up,
                     spec.intermediate,
                 );
-            let xq2 = if fused_gu {
+            let xq2 = if fused_gu && route.is_some() {
+                crate::layers::moe::expert_gemm::expert_gguf_gemm_gu_entry(
+                    &slot.gate,
+                    &slot.up,
+                    tys.gate,
+                    route.as_ref().expect("已判 Some"),
+                    sr,
+                    &xq,
+                    entries,
+                    a_rows,
+                    spec.intermediate,
+                    spec.hidden,
+                    spec.hidden,
+                    paged.slots,
+                )
+            } else if fused_gu {
                 crate::layers::moe::expert_gemm::expert_gguf_gemm_gu_disp(
                     &slot.gate,
                     &slot.up,
@@ -2860,15 +2880,59 @@ fn expert_waves(
                 // down 的 A 是中间结果（dispatch 序）⇒ 重新量化；不再套 src_row
                 gguf_quant_act_f16(&act, entries, spec.intermediate)
             };
-            gemm(
-                &xq2,
-                &slot.down,
-                tys.down,
-                spec.hidden,
-                spec.intermediate,
-                None,
-                entries,
-            )
+            // **A/B 开关**（M5-g）：`true` = 走 route+entry；`false` = 老 disp（二分）。
+    const ROUTE_DOWN: bool = true;
+    // **down 档改走 `entry` 档 + `route` 表**（2026-12-16 M5-g）：
+            // 旧路 `disp` 的槽号是**每个 CTA 自己**用 `off[]` 二分（n=256 ⇒ 8 次依赖
+            // L2 读），而 down 的 grid = (rows/4, entries) 最大（生产 T=4 时 16384 CTA）
+            // ⇒ 台子实测 engine 56 µs vs 冷 `entry` 36 µs。这里先用一发 1 CTA 的
+            // `moe_route_from_off` 把 `off[]` 反查成 `route[entries]`，GEMM 只读一次。
+            // （只切 down：gate|up 走的是门控融合核 `gu_disp`，改它要再写一版融合核。）
+            if let Some(route) = route.as_ref() {
+                // **短行 → 两行/流水档**（M5-k）：down 的 row_bytes = 288（k=512）⇒ 一 warp
+                // 吃两行能读 576 B 连续；gate/up 是 1088 B 行，两行档反而 +3% ⇒ 不走。
+                let (be, bb) = tys.down.block();
+                let short_row = spec.intermediate / be * bb
+                    <= owl_kernels::family::gguf::EXPERT_ENTRY2_MAX_ROW_BYTES;
+                if short_row {
+                    return crate::layers::moe::expert_gemm::expert_gguf_gemm_entry2(
+                        &slot.down,
+                        tys.down,
+                        route,
+                        None,
+                        &xq2,
+                        entries,
+                        spec.hidden,
+                        spec.intermediate,
+                        spec.intermediate,
+                        0,
+                        spec.hidden,
+                    );
+                }
+                crate::layers::moe::expert_gemm::expert_gguf_gemm_entry(
+                    &slot.down,
+                    tys.down,
+                    route,
+                    None,
+                    &xq2,
+                    entries,
+                    spec.hidden,
+                    spec.intermediate,
+                    spec.intermediate,
+                    0,
+                    spec.hidden,
+                )
+            } else {
+                gemm(
+                    &xq2,
+                    &slot.down,
+                    tys.down,
+                    spec.hidden,
+                    spec.intermediate,
+                    None,
+                    entries,
+                )
+            }
         }
         PagedSlot::Fp8(slot) => {
             let decode = t == 1;

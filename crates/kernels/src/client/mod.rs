@@ -178,6 +178,7 @@ impl<'a> NamedSlots<'a> {
 
 /// 通信族(face;零门;TP2 S2)
 pub mod comm;
+pub mod handoff;
 /// cuBLAS GEMM face(feature=cublas,随底座)
 #[cfg(feature = "cublas")]
 pub mod cublas;

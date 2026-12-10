@@ -113,7 +113,12 @@ impl GpuServer {
                         a.send(Ok(Bytes::new(id, n, Dtype::U8, 0)));
                     }
                 });
-                if let Err(e) = self.notify(&stream, finish) {
+                let t_notify = std::time::Instant::now();
+        let r_notify = self.notify(&stream, finish);
+        // **谁在等**：`notify` 是流回调 ⇒ ack 落点 = 该流排到本条命令处为止
+        // 的**全部前序工作**。COMPUTE 流上排着的核（含跨卡自旋）都算进来。
+        self.sink.timer("srv.htodc.notify", t_notify.elapsed());
+        if let Err(e) = r_notify {
                     if let Some(a) = ack_cell.lock().unwrap_or_else(|p| p.into_inner()).take() {
                         a.send(Err(e.clone()));
                     }
@@ -466,6 +471,7 @@ impl GpuServer {
         {
             return ack.send(Err(e));
         }
+        let t_z = std::time::Instant::now();
         if let Err(e) = self.ctx_mut().wait_zeroing(block, stream_id as u64) {
             return ack.send(Err(e));
         }
@@ -481,9 +487,15 @@ impl GpuServer {
             return ack.send(Err(ModelError::Msg(format!("htod raw async: {e:?}"))));
         }
         // **借用安全**：同步流 ⇒ 回执时驱动/设备已读完 host 缓冲
+        //
+        // ⚠️ 这是 PP 段间流水唯一可见的"排空 COMPUTE"点（2026-12-16 加计时：
+        // 之前它**完全不出现在 metrics 里**，只能靠猜）。PP 档里流上可能排着
+        // 跨卡自旋核 ⇒ 这一同步会把对端进度变成 host 等待。
+        let t_sync = std::time::Instant::now();
         if let Err(e) = stream.synchronize() {
             return ack.send(Err(ModelError::Msg(format!("htod raw sync: {e:?}"))));
         }
+        self.sink.timer("srv.htod.drain", t_sync.elapsed());
         ack.send(Ok(()));
     }
 

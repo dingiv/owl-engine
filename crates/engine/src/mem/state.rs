@@ -713,6 +713,9 @@ pub(crate) struct StatePool {
     pub(crate) qsa_mtp: Option<QsaBank>,
     /// PLE conv 状态（可选；None = 本模型无 PLE）。
     pub(crate) ple: Option<PleStateBank>,
+    /// **chunk 流水用的 A/B 槽指针**（0/1 交替；`next_prefill_buf()` 取并翻转）。
+    /// 现在管：FI 表四件 + GDN 序列表（每 chunk 覆写的持久槽）。
+    prefill_buf: std::cell::Cell<u8>,
 }
 
 impl StatePool {
@@ -1019,13 +1022,31 @@ impl StatePool {
         })
     }
 
+    /// **M4（chunk 流水）**：本 chunk 用哪一份 A/B 持久表槽 —— 取当前值并翻转。
+    ///
+    /// 为什么需要：FI 表四件与 GDN 序列表都是**每 chunk 覆写的持久槽**。M4 之后
+    /// 「处理 chunk c 时 c−1 的末段可能仍在飞」，写同一份就会踩在飞 kernel 的读面上
+    /// （隔离实验：删掉 chunk 边界同步后立刻 `末块缺 logits`）。两份交替 ⇒ 写新读旧。
+    pub(crate) fn next_prefill_buf(&self) -> usize {
+        let b = self.prefill_buf.get() as usize;
+        self.prefill_buf.set((b ^ 1) as u8);
+        b
+    }
+
+    /// **本 eval 的 Htod 场地**（见 [`HtodSlabBlocks`]）；`buf` 与 FI/GDN 表同拍。
+    pub(crate) fn htod_slab(&self, buf: usize) -> Option<(Bytes, usize)> {
+        self.kv.htod_slab(buf)
+    }
+
     /// FI 表四件写入(见 [`KvBank::write_fi_tables`])。
+    /// `buf` = 本轮用哪一份（A/B；调用方每 chunk 交替，见 `StatePool::next_prefill_buf`）。
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
         &self,
         face: &mut D,
         fi: &crate::exec::prefill_chunk::FiTables,
+        buf: usize,
     ) -> Result<FiTableLeaves> {
-        self.kv.write_fi_tables(face, fi).await
+        self.kv.write_fi_tables(face, fi, buf).await
     }
 
     /// GDN 序列表写入(见 [`KvBank::write_gdn_tables`])。
@@ -1034,8 +1055,9 @@ impl StatePool {
         face: &mut D,
         t_real: usize,
         nt: usize,
+        buf: usize,
     ) -> Result<Option<GdnTableSlotOwned>> {
-        self.kv.write_gdn_tables(face, t_real, nt).await
+        self.kv.write_gdn_tables(face, t_real, nt, buf).await
     }
 }
 
@@ -1132,7 +1154,17 @@ impl PoolGeom {
 }
 
 /// **主 KV 池 + 页表 + attention scratch + 表槽**(运行期重写内容,地址恒定)。
+/// GDN 序列表"延迟 ack"的 future 类型（boxed；每 chunk 仅一条在飞）。
+pub(crate) type GdnWriteAck = std::pin::Pin<
+    Box<dyn ::std::future::Future<Output = ::core::result::Result<(), ModelError>> + Send>,
+>;
+
 pub(crate) struct KvBank {
+    /// **GDN 序列表写入的在飞 ack**（延迟一拍收；`write_gdn_tables` 注）。
+    ///
+    /// 为什么用 Mutex 而不是 `&mut self`：`write_gdn_tables` 是 `&self`（池是只读
+    /// 事实源），而这条 ack 是**顺序义务**，只在这一条路径上单写单读。
+    pending_gdn_write: std::sync::Mutex<Option<GdnWriteAck>>,
     /// 每 full-attention 层一对 K/V 池块（kvi 顺序）
     kvs: Vec<KvBlocks>,
     /// full/SWA 池计划（P2 按池别分配/绑定）
@@ -1171,6 +1203,30 @@ pub(crate) struct KvBank {
     gdn_tables: Option<GdnTableBlocks>,
     /// **FlashInfer 表件持久槽**(P-3):`q_cu/indices/indptr/last_len` 四件
     fi_tables: Option<FiTableBlocks>,
+    /// **每 chunk 小表 Htod 场地**（PP 段间流水，2026-12-16；见
+    /// [`HtodSlabBlocks`] 与 `eval::HtodSlab`）。
+    htod_slab: Option<HtodSlabBlocks>,
+}
+
+/// **每 chunk 小表 Htod 场地**（PP 段间流水，2026-12-16）。
+///
+/// 病：`Op::Htod` 的 `HtodChunk` ack 落点 = **该流排到该处的全部前序工作**
+/// （`notify` 流回调）⇒ 每个 Htod 节点都是**一次主机侧设备排空**。prefill 每
+/// chunk 有 20+ 个这类小表（QSA 步表 11 张 × 2 段 + 输入束 + 标量）⇒ 实测
+/// `ev.htod` **66 ms/chunk**，主机与设备完全不重叠（墙钟 = host + device）。
+///
+/// 修法：给这些"每 chunk 重写、只被同流紧随的核读"的小表一块**持久场地**，
+/// 用 [`DeviceClient::write_bytes_on_queued`] 记账式写入（同流 FIFO 已结构
+/// 性保序，回执交给 chunk 边界的 `settle_pending_writes`）—— 每 chunk 零排空。
+///
+/// 场地按**字节 bump 分配**（每次 eval 从 0 起算）：后一次 eval 覆写前一次
+/// 的字节时，前一次的核早已在同一流上排在这次搬运之前（FIFO）。
+#[derive(Clone)]
+pub(crate) struct HtodSlabBlocks {
+    /// 两份 A/B（同 `GdnTableBlocks`/`FiTableBlocks` 的理由：chunk 流水）。
+    pub slab: [Bytes; 2],
+    /// 每份字节容量（bump 越界 ⇒ 该节点回落老 Htod 路径，不静默截断）。
+    pub cap: usize,
 }
 
 /// **v2 分页 attention 的 PARTITION 长**(token;与核契约同源)。
@@ -1179,6 +1235,40 @@ pub(crate) struct KvBank {
 pub(crate) const V2_PARTITION_TOKENS: usize = 512;
 
 impl KvBank {
+    /// **本 eval 用哪一份 Htod 场地**（`buf` 与 FI/GDN 表同拍、同 A/B 律）。
+    ///
+    /// 返回 `(块句柄, 容量字节)`；`None` = 本档未分配（老路径）。
+    pub(crate) fn htod_slab(&self, buf: usize) -> Option<(Bytes, usize)> {
+        self.htod_slab
+            .as_ref()
+            .map(|s| (s.slab[buf & 1].clone(), s.cap))
+    }
+
+    /// **本拍的 GDN 表写入 ack**（延迟一拍收；见 `write_gdn_tables` 注）。
+    ///
+    /// 单槽即可：每拍只会有一条在飞（下一拍开头先收掉再发新的）。
+    pub(crate) async fn settle_pending_gdn_write(&self) -> Result<()> {
+        let fut = {
+            let mut g = self
+                .pending_gdn_write
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.take()
+        };
+        match fut {
+            Some(f) => f.await,
+            None => Ok(()),
+        }
+    }
+
+    fn set_pending_gdn_write(&self, fut: GdnWriteAck) {
+        let mut g = self
+            .pending_gdn_write
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *g = Some(fut);
+    }
+
     /// **v2 attention scratch 工厂**(decode / verify / 合批 三档同构)。
     ///
     /// 只差伪序列数 `seqs`(decode=1 / verify=depth+1 / 合批=max_batch)与标签;
@@ -1229,10 +1319,12 @@ impl KvBank {
     /// = 4 次往返同步)。
     ///
     /// 返回四件叶子(形状随本 chunk 实际用量;`nb_used` 只影响 indices 声明宽)。
+    /// `buf` = 本轮用哪一份 A/B 槽（见 [`StatePool::next_prefill_buf`]）。
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
         &self,
         face: &mut D,
         fi: &crate::exec::prefill_chunk::FiTables,
+        buf: usize,
     ) -> Result<FiTableLeaves> {
         let fb = self
             .fi_tables
@@ -1257,18 +1349,18 @@ impl KvBank {
         face.write_blocks_f32_on(
             owl_iface::contract::UpStream::Compute,
             &[
-                (&fb.q_cu, 0, w_q_cu.as_slice()),
-                (&fb.indices, 0, w_idx.as_slice()),
-                (&fb.indptr, 0, w_ind.as_slice()),
-                (&fb.last_len, 0, w_ll.as_slice()),
+                (&fb.q_cu[buf], 0, w_q_cu.as_slice()),
+                (&fb.indices[buf], 0, w_idx.as_slice()),
+                (&fb.indptr[buf], 0, w_ind.as_slice()),
+                (&fb.last_len[buf], 0, w_ll.as_slice()),
             ],
         )
         .await?;
         Ok(FiTableLeaves {
-            q_cu: TensorOps::of_block(fb.q_cu.id, Dtype::U32, vec![2]),
-            indices: TensorOps::of_block(fb.indices.id, Dtype::U32, vec![fi.nb_used]),
-            indptr: TensorOps::of_block(fb.indptr.id, Dtype::U32, vec![2]),
-            last_len: TensorOps::of_block(fb.last_len.id, Dtype::U32, vec![1]),
+            q_cu: TensorOps::of_block(fb.q_cu[buf].id, Dtype::U32, vec![2]),
+            indices: TensorOps::of_block(fb.indices[buf].id, Dtype::U32, vec![fi.nb_used]),
+            indptr: TensorOps::of_block(fb.indptr[buf].id, Dtype::U32, vec![2]),
+            last_len: TensorOps::of_block(fb.last_len[buf].id, Dtype::U32, vec![1]),
         })
     }
 
@@ -1289,6 +1381,7 @@ impl KvBank {
         face: &mut D,
         t_real: usize,
         nt: usize,
+        buf: usize,
     ) -> Result<Option<GdnTableSlotOwned>> {
         let Some(gt) = self.gdn_tables.as_ref() else {
             return Ok(None);
@@ -1300,25 +1393,30 @@ impl KvBank {
                 gt.nt_cap
             )));
         }
+        // **字节直写**（2026-12-16）：表本体本来就是 u32 字（位置/长度/槽号），
+        // 旧路径 `bytes → f32 → bytes` 每 chunk 做了**两次全表转换 + 两次分配**
+        // （实测 `pp.gdn_tables` 20 ms/chunk/rank，转换占大头——表本体只有几百 KB）。
+        // **延迟 ack**（2026-12-16）：先收**上一拍**的写入 ack（A/B 双缓冲保证
+        // 那块槽到本拍才可能被读 ⇒ 这时收才有意义），再发本拍的（不 await）。
+        self.settle_pending_gdn_write().await?;
+        // **延迟 ack**（2026-12-16）：先收**上一拍**的写入 ack（A/B 双缓冲保证
+        // 那块槽要到本拍才可能被读），再发本拍的（不 await）。
+        self.settle_pending_gdn_write().await?;
         let bytes = owl_models::kernel::gdn_table_host_bytes(t_real, nt);
-        let f32bits: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().expect("4 字节")))
-            .collect();
         // **必须与消费者同流(COMPUTE)**：本表是**持久槽**，每个 chunk 覆写；
         // 若写在 H2D 流，前一 chunk 仍在 COMPUTE 上跑的 GDN 核会读到被本次
         // 覆写的表（2026-11-04 “INT8 末块丢 `M`” 的真根因：当时用末块前全设备
         // sync 遮住了这条跨流竞态；2026-11-16 改为同流写，删掉 sync）。
-        face.write_block_f32_on(
+        let pending = face.write_bytes_on_deferred(
             owl_iface::contract::UpStream::Compute,
-            &gt.table,
+            &gt.table[buf],
             0,
-            &f32bits,
-        )
-        .await?;
+            bytes,
+        );
+        self.set_pending_gdn_write(pending);
         Ok(Some(GdnTableSlotOwned {
             leaf: TensorOps::of_block(
-                gt.table.id,
+                gt.table[buf].id,
                 Dtype::U32,
                 vec![owl_models::kernel::gdn_table_bytes(nt) / 4],
             ),
@@ -1402,8 +1500,12 @@ pub(crate) struct DraftBank {
 
 /// GDN 序列表持久槽(P-6b;见 [`StatePool::gdn_tables`])
 pub(crate) struct GdnTableBlocks {
-    /// `cu|coff|idx` 三件同块(布局 = `owl_models::layers::gdn::gdn_table_*`,单源在 kernels::family)
-    pub table: Bytes,
+    /// `cu|coff|idx` 三件同块(布局 = `owl_models::layers::gdn::gdn_table_*`,单源在 kernels::family)。
+    ///
+    /// **两份（A/B 交替）**：本表每 chunk 覆写持久槽；M4 结构（chunk 流水：处理 c 时
+    /// c−1 的末段可能仍在飞）要求"写下一份、读上一份"互不踩 —— 见 §M4 的隔离实验
+    /// （去掉 chunk 边界同步后只写一份会立刻读到被覆写的表）。
+    pub table: [Bytes; 2],
     /// 块数上限(`seq_tokens.div_ceil(BT)`;超界即结构性拒)
     pub nt_cap: usize,
 }
@@ -1412,14 +1514,14 @@ pub(crate) struct GdnTableBlocks {
 /// `Clone` = 4 个块句柄的复制(零拷贝;调用方拿去持有时用)
 #[derive(Clone)]
 pub(crate) struct FiTableBlocks {
-    /// `[0, T]`(u32 位型,f32 账)
-    pub q_cu: Bytes,
-    /// 本会话页链(容量 = 池页数;每 chunk 写前 `nb_used` 项)
-    pub indices: Bytes,
-    /// `[0, nb_used]`
-    pub indptr: Bytes,
-    /// 末页有效 token 数
-    pub last_len: Bytes,
+    /// `[0, T]`(u32 位型,f32 账)。**两份 A/B**（同 `GdnTableBlocks` 的理由：chunk 流水）
+    pub q_cu: [Bytes; 2],
+    /// 本会话页链(容量 = 池页数;每 chunk 写前 `nb_used` 项)。**两份**
+    pub indices: [Bytes; 2],
+    /// `[0, nb_used]`。**两份**
+    pub indptr: [Bytes; 2],
+    /// 末页有效 token 数。**两份**
+    pub last_len: [Bytes; 2],
     /// **SWA 环页表位型块**(`[nb,page]` 容量的下标;值 = `i % swa_pages`)。
     ///
     /// 与 `bt_swa` 同式但**不同编码**:`bt_swa` 是 F32 数值表(native v2 读),
@@ -1558,6 +1660,53 @@ fn fixed_terms(
         spec_snapshot: spec_snap,
         replay_snapshot: replay_snap,
     })
+}
+
+/// **`htod_slab` 容量上界**（字节；纯函数，2026-12-16）。
+///
+/// 覆盖一个 prefill chunk 内全部"每 chunk 重写、只被同流紧随的核读"的小表：
+///
+/// | 项 | 元素数 |
+/// |---|---|
+/// | 输入束 pack（`ChunkInputs::build`） | `4t+3` |
+/// | QSA 步表 `t2r/lpos/vis` | `3t` |
+/// | QSA 步表 `wseq/wgroup/wslot/wpos` | `4t`（`w ≤ t` 保守上界） |
+/// | QSA 步表 `base + qstart` | `2s+1` |
+/// | QSA 步表**块表两臂**（u32 + f32） | `2·s·stride` |
+///
+/// `t` = `prefill_chunk + prefill_tail_merge_for(chunk)`（末块合并上限，与
+/// `pp::assemble` 的 `cap_rows` 同源）；`s` = 并发份数；`stride` = 池页数。
+fn htod_slab_cap(ctx: &AllocCtx<'_>) -> usize {
+    let t = ctx
+        .prefill_chunk
+        .saturating_add(crate::sched::scheduler::prefill_tail_merge_for(ctx.prefill_chunk))
+        .max(1);
+    let s = ctx.plan.pool_sessions.max(1);
+    let stride = ctx.geom.nb.max(1);
+    let u32_elems = (4 * t + 3) + 3 * t + 4 * t + (2 * s + 1);
+    let bt_bytes = 8 * s * stride;
+    (u32_elems * 4 + bt_bytes + 8192).next_multiple_of(64)
+}
+
+/// **`alloc_nb` 的两条判据**（纯函数，2026-12-13 B1）。
+///
+/// - `nb ≤ planned`（本段自算上限，超预算分配必 OOM）；
+/// - `nb ≥ floor`（非超卖档 = `ceil(seq_tokens/page)`；两段取 min 后装不下
+///   上下文 = 两卡显存差太大，必须响亮拒而不是让首个请求撞墙）。
+fn check_nb(nb: usize, planned: usize, floor: usize, seq_tokens: usize) -> Result<()> {
+    if nb < floor {
+        return Err(ModelError::Msg(format!(
+            "流水线池: 两段取 min 后 nb={nb} 页 < 本段上下文下限 {floor} 页\
+             （seq_tokens={seq_tokens}）—— 两卡显存差太大装不下 max_context_length；\
+             修法：降 [runtime].max_context_length，或让两段层数/量化更均衡"
+        )));
+    }
+    if nb > planned {
+        return Err(ModelError::Msg(format!(
+            "流水线池: 给定 nb={nb} 页 > 本段预算上限 {planned} 页（不允许超预算分配）"
+        )));
+    }
+    Ok(())
 }
 
 impl StatePool {
@@ -1832,6 +1981,54 @@ impl StatePool {
         prefill_chunk: usize,
     ) -> Result<StatePool> {
         let ctx = AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?;
+        Self::alloc_ctx(face, ctx).await
+    }
+
+    /// **本段池的 nb 规划**（纯 host，零设备动作；2026-12-13 B1）。
+    ///
+    /// 单一产地：`alloc` 内部也走 `AllocCtx::build`；流水线 boot 先各段
+    /// `plan_nb` → 交换取 `min` → [`Self::alloc_nb`] 按 min 分配（块号可共享）。
+    pub(crate) fn plan_nb(
+        dims: ModelDims,
+        layer_types: &[bool],
+        layer_windows: &[usize],
+        plan: &PoolPlan,
+        prefill_chunk: usize,
+    ) -> Result<usize> {
+        Ok(AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?.geom.nb)
+    }
+
+    /// **按外界给的 `nb` 分配**（流水线：两段都按 `min(nb_i)` 分配）。
+    ///
+    /// 两条判据（响亮拒，不静默夹）：
+    /// - `nb ≤ 本段自算上限`（否则必然 OOM）；
+    /// - `nb ≥ 本段上下文下限`（非超卖档 = `ceil(seq_tokens/page)`；否则
+    ///   两段取 min 后装不下 `max_context_length` —— 这是"两卡不等"的典型失败）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn alloc_nb<D: DeviceClient>(
+        face: &mut D,
+        dims: ModelDims,
+        layer_types: &[bool],
+        layer_windows: &[usize],
+        plan: &PoolPlan,
+        prefill_chunk: usize,
+        nb: usize,
+    ) -> Result<StatePool> {
+        let mut ctx = AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?;
+        let page = ctx.geom.page.max(1);
+        let floor = if ctx.plan.pool_overcommit {
+            1
+        } else {
+            ctx.seq_tokens.div_ceil(page)
+        };
+        check_nb(nb, ctx.geom.nb, floor, ctx.seq_tokens)?;
+        ctx.geom.nb = nb;
+        ctx.geom.nb_kv = nb;
+        Self::alloc_ctx(face, ctx).await
+    }
+
+    /// 池分配实体（`alloc` / `alloc_nb` 共用；`ctx.geom.nb` 已定）。
+    async fn alloc_ctx<D: DeviceClient>(face: &mut D, ctx: AllocCtx<'_>) -> Result<StatePool> {
         let t = std::time::Instant::now();
         let kv = KvBank::alloc(face, &ctx).await?;
         owl_shared::log_info!(
@@ -1845,7 +2042,7 @@ impl StatePool {
         let gdn = GdnBank::alloc(face, &ctx).await?;
         let draft = DraftBank::alloc(face, &ctx).await?;
         // 池 dtype 标签随实报(原硬写 "kv f16" 在 fp8 档说谎 —— 2026-10-13)
-        let kv_label = match plan.kv {
+        let kv_label = match ctx.plan.kv {
             owl_models::env::KvQuant::Fp8E4M3 => "kv fp8 e4m3",
             owl_models::env::KvQuant::Fp8E5M2 => "kv fp8 e5m2",
             owl_models::env::KvQuant::Int8 => "kv int8 (K int8 / V token-major / no shadow)",
@@ -1869,6 +2066,7 @@ impl StatePool {
             qsa: None,
             qsa_mtp: None,
             ple: None,
+            prefill_buf: std::cell::Cell::new(0),
         })
     }
 
@@ -3131,6 +3329,8 @@ struct AllocCtx<'a> {
     swa_pages: usize,
     seq_tokens: usize,
     snap_device_slots: usize,
+    /// 本档 prefill 单 chunk 行数（`htod_slab` 容量上界的输入）
+    prefill_chunk: usize,
 }
 
 impl<'a> AllocCtx<'a> {
@@ -3454,6 +3654,7 @@ impl<'a> AllocCtx<'a> {
             swa_pages,
             seq_tokens,
             snap_device_slots,
+            prefill_chunk,
         })
     }
 }
@@ -3533,12 +3734,14 @@ impl KvBank {
             })
             .collect();
         let kvs = Self::alloc_pages(face, ctx, &layer_pages).await?;
-        let (bt, bt_swa, bt_view, gdn_tables, fi_tables) = Self::alloc_tables(face, ctx).await?;
+        let (bt, bt_swa, bt_view, gdn_tables, fi_tables, htod_slab) =
+            Self::alloc_tables(face, ctx).await?;
         let (attn_v2, verify_attn_v2, batch_attn_v2, batch_verify_attn_v2, bt_batch) =
             Self::alloc_scratch(face, ctx).await?;
         let prefill_split = Self::alloc_prefill_split(face, ctx).await?;
         let (xqa, xqa_decline) = Self::alloc_xqa(face, ctx).await?;
         Ok(KvBank {
+            pending_gdn_write: std::sync::Mutex::new(None),
             kvs,
             kv_plan: ctx.kv_plan.clone(),
             bt,
@@ -3556,6 +3759,7 @@ impl KvBank {
             xqa_decline,
             gdn_tables,
             fi_tables,
+            htod_slab,
         })
     }
 
@@ -3619,6 +3823,7 @@ impl KvBank {
         Option<Bytes>,
         Option<GdnTableBlocks>,
         Option<FiTableBlocks>,
+        Option<HtodSlabBlocks>,
     )> {
         let plan = ctx.plan;
         let nb = ctx.geom.nb;
@@ -3651,9 +3856,10 @@ impl KvBank {
             let nt_cap = seq_tokens.div_ceil(owl_models::kernel::GDN_BT).max(1);
             let bytes = owl_models::kernel::gdn_table_bytes(nt_cap);
             Some(GdnTableBlocks {
-                table: face
-                    .alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table")
-                    .await?,
+                table: [
+                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.a").await?,
+                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.b").await?,
+                ],
                 nt_cap,
             })
         } else {
@@ -3681,17 +3887,41 @@ impl KvBank {
                 None
             };
             Some(FiTableBlocks {
-                q_cu: face.alloc(Dtype::F32, 2, "fi.q_cu").await?,
-                indices: face.alloc(Dtype::F32, nb, "fi.indices").await?,
-                indptr: face.alloc(Dtype::F32, 2, "fi.indptr").await?,
-                last_len: face.alloc(Dtype::F32, 1, "fi.last_len").await?,
+                q_cu: [
+                    face.alloc(Dtype::F32, 2, "fi.q_cu.a").await?,
+                    face.alloc(Dtype::F32, 2, "fi.q_cu.b").await?,
+                ],
+                indices: [
+                    face.alloc(Dtype::F32, nb, "fi.indices.a").await?,
+                    face.alloc(Dtype::F32, nb, "fi.indices.b").await?,
+                ],
+                indptr: [
+                    face.alloc(Dtype::F32, 2, "fi.indptr.a").await?,
+                    face.alloc(Dtype::F32, 2, "fi.indptr.b").await?,
+                ],
+                last_len: [
+                    face.alloc(Dtype::F32, 1, "fi.last_len.a").await?,
+                    face.alloc(Dtype::F32, 1, "fi.last_len.b").await?,
+                ],
                 ring,
                 nb_cap: nb,
             })
         } else {
             None
         };
-        Ok((bt, bt_swa, bt_view, gdn_tables, fi_tables))
+        // **每 chunk 小表 Htod 场地**（PP 段间流水，2026-12-16）：两块 A/B，
+        // 容量 = 一个 chunk 内全部小表（输入束 pack + QSA 步表 11 张 + 标量）的上界。
+        let htod_cap = htod_slab_cap(ctx);
+        let htod_slab = Some(HtodSlabBlocks {
+            slab: [
+                face.alloc(Dtype::U32, htod_cap.div_ceil(4), "htod.slab.a")
+                    .await?,
+                face.alloc(Dtype::U32, htod_cap.div_ceil(4), "htod.slab.b")
+                    .await?,
+            ],
+            cap: htod_cap,
+        });
+        Ok((bt, bt_swa, bt_view, gdn_tables, fi_tables, htod_slab))
     }
 
     /// attention scratch 五件(decode / verify / 合批 v2 / 批 verify + 合批块表)。
@@ -4818,5 +5048,25 @@ mod qsa_cache_tests {
         assert_eq!(caches.len(), 2);
         assert_eq!(caches[0].0.shape().to_vec(), vec![4, 8, 1, 8]);
         assert_eq!(caches[0].1.shape().to_vec(), vec![2, 8, 1, 8]);
+    }
+}
+
+#[cfg(test)]
+mod pp_nb_tests {
+    use super::check_nb;
+
+    /// **两段取 min 的两条判据**（2026-12-13 B1）：低于上下文下限 / 高于本段
+    /// 预算上限都必须拒；合法区间必须放行。
+    #[test]
+    fn nb_bounds_are_loud() {
+        let planned = 64;
+        let floor = 32;
+        assert!(check_nb(32, planned, floor, 1024).is_ok(), "下限 = 合法");
+        assert!(check_nb(64, planned, floor, 1024).is_ok(), "上限 = 合法");
+
+        let e = check_nb(31, planned, floor, 1024).expect_err("低于下限必须拒");
+        assert!(e.to_string().contains("上下文下限"), "{e}");
+        let e = check_nb(65, planned, floor, 1024).expect_err("高于上限必须拒");
+        assert!(e.to_string().contains("预算上限"), "{e}");
     }
 }

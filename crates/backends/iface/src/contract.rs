@@ -1072,6 +1072,59 @@ pub trait DeviceClient: Send {
         async move { self.exec(Command::Free { ids }).await?.into_done("free") }
     }
 
+    // ---- 跨卡对等映射(PP/TP 段间 hand-off;2026-12-16 用户裁决上收 trait)----
+    //
+    // **为什么上 trait**（用户 2026-12-16 裁决）：外部模块（engine 的 PP/TP 装配面）
+    // 只许依赖 `DeviceClient`，不许 `client_mut()` 直通具体实现类 —— 否则
+    // "接口不唯一/模块间两套规范"就成立了（TP 档当年的 D1 直通口是历史债）。
+    //
+    // **缺省 = 响亮拒**（P3：不静默降级）—— 不认识 peer 的后端（CPU/测试后端）
+    // 一调用就得到明确错误，而不是"分配成功但指向垃圾"。
+    //
+    // **语义（v1）**：分配侧持有所有权（只它 `peer_release`），导入侧得到
+    // **只读**别名（跨卡写在本机驱动上不可用，见施工单 §M4-D2D 实测）。
+    /// 分配一块**对端可导入**的 VMM 块：`(本地块句柄, 供对端导入的凭据)`。
+    fn peer_alloc(
+        &mut self,
+        bytes: usize,
+        name: &str,
+    ) -> impl Future<Output = Result<(Bytes, Vec<u8>), ModelError>> + Send {
+        let bytes = bytes;
+        let name = name.to_string();
+        async move {
+            Err(ModelError::Msg(format!(
+                "peer_alloc: 本后端不支持跨卡对等映射（bytes={bytes} name={name}）"
+            )))
+        }
+    }
+
+    /// 把对端的凭据导入为本卡 **只读** VA 别名（返回别名块句柄）。
+    fn peer_import(
+        &mut self,
+        credential: Vec<u8>,
+        bytes: usize,
+        peer_uuid: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
+        let (credential, peer_uuid, name) = (credential, peer_uuid.to_string(), name.to_string());
+        async move {
+            let _ = (credential, peer_uuid, name);
+            Err(ModelError::Msg(format!(
+                "peer_import: 本后端不支持跨卡对等映射（bytes={bytes}）"
+            )))
+        }
+    }
+
+    /// 归还对等块：**本端分配的**（真还给驱动）与**导入的别名**（只摘本地映射）都可传；
+    /// 所有权只在本端分配的一侧（导入侧绝不释放对端的分配）。
+    fn peer_release(&mut self, ids: Vec<u64>) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async move {
+            Err(ModelError::Msg(format!(
+                "peer_release: 本后端不支持跨卡对等映射（ids={ids:?}）"
+            )))
+        }
+    }
+
     /// **结清口径的归还**(N4 兜底;2026-10-20):调用方已把**借出登记结清**
     /// (store `drain_owner`:删登记 + 出三层账 + 摘池索引),这里只把块**真还驱动**
     /// —— 不再查池、不再补 `FreeEvent`(否则账本会记"幽灵归还")。
@@ -1218,6 +1271,91 @@ pub trait DeviceClient: Send {
     /// 块内分块写入(流式装载,2026-09-26):向已 alloc 的块在
     /// offset_elems 处写入 data —— 大张量 128MB 分块流式上传的执行面,
     /// 装载域主机在途只余单块。默认 = 不支持。
+    /// **块内字节写入（指定流）**（2026-12-16）：语义与 [`Self::write_block_f32_on`]
+    /// 同（上传落哪条流 = 顺序义务归谁），但**不做 f32↔bytes 往返** ——
+    /// 表本体本来就是 u32 字，多转两次等于每 chunk 白烧两次全表拷贝。
+    /// **收掉所有"在飞的写 ack"**（2026-12-16；见 `GpuClient::pending_writes`）。
+    ///
+    /// 写法（`write_chunk_on` / `htod` 小表）只发起不等待；由调用方在**下一个
+    /// chunk 边界 / turn 边界**调本方法统一收，错误在收时响亮上抛。
+    /// 缺省 = 无在飞写（其他后端）。
+    fn settle_pending_writes(
+        &mut self,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// **块内字节写入（延迟 ack）**（2026-12-16）：把"发起"与"等 ack"拆开。
+    ///
+    /// 为什么需要：`HtodChunk` 的 ack 落点 = 该流排到该命令处的**全部前序工作**
+    /// （`notify` 的流回调语义），而 PP 的 GDN 序列表走 COMPUTE ⇒ 每 chunk 白等
+    /// 前几个 chunk 的核（实测 `pp.gdn_tables` 20 ms/chunk）。A/B 双缓冲已经保证
+    /// 这块槽要到 **2 个 chunk 之后**才被读 ⇒ 这个 ack 可以推到下一拍再收。
+    ///
+    /// 缺省 = 直接 await（等价于 [`Self::write_bytes_on`]，非 GPU 后端零改动）。
+    fn write_bytes_on_deferred(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send>>
+    where
+        Self: Sized,
+    {
+        let _ = (stream, dst, offset_bytes, data);
+        Box::pin(async {
+            Err(ModelError::Msg(
+                "write_bytes_on_deferred: 此后端未实现（延迟 ack 写）".into(),
+            ))
+        })
+    }
+
+    /// **记账式块内字节写（回执交给 `settle_pending_writes`）**（2026-12-16）。
+    ///
+    /// 与 [`Self::write_bytes_on_deferred`] 的差别：那个把"回执"作为返回值交给
+    /// 调用方保管（调用方自己决定何时 `await`）；本口**把回执挂到后端的在飞清单**
+    /// （`GpuClient::pending_writes`），由下一个 chunk 边界 / turn 边界的
+    /// [`Self::settle_pending_writes`] 统一收并**响亮上抛**错误。
+    ///
+    /// 存在理由（PP 段间流水，2026-12-16）：早扣的驱动面里 `HtodChunk` 的 ack
+    /// 落点 = **该流排到该命令处的全部前序工作**（`notify` 流回调），而 prefill
+    /// 每个 chunk 有二十多个小表 Htod（QSA 步表 11 张 × 2 段 + 输入束）⇒ 每拍
+    /// 被扣停二十多次（实测 `ev.htod` 66 ms/chunk），主机与设备**完全不重叠**。
+    /// 这些表的内容只被**同一条流**上紧随其后的核读 ⇒ 同流 FIFO 已结构性保序，
+    /// 回执只用于"捞错误 + 归还 pinned 码头"，可以推到下一拍再收。
+    ///
+    /// 缺省 = 直接 await（等价于 [`Self::write_bytes_on_deferred`]，非 GPU 后端零改动）。
+    fn write_bytes_on_queued(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            self.write_bytes_on_deferred(stream, dst, offset_bytes, data)
+                .await
+        }
+    }
+
+    fn write_bytes_on(
+        &mut self,
+        _stream: UpStream,
+        _dst: &Bytes,
+        _offset_bytes: usize,
+        _data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async {
+            Err(ModelError::Msg(
+                "write_bytes_on: 此后端未实现（需块内字节写 + 流选择）".into(),
+            ))
+        }
+    }
+
     fn write_block_f32(
         &mut self,
         _dst: &Bytes,
@@ -1451,6 +1589,22 @@ pub trait DeviceClient: Send {
             }
             Ok(())
         }
+    }
+
+    /// **记账式批量拷贝**（2026-12-16）：与 [`Self::copy_batch`] 同语义（字节落点
+    /// 一致、同流 FIFO 保序），区别只在**回执**：
+    ///
+    /// 默认实现 = 直接等（CPU face / 未覆写后端）；CUDA 档把它挂进
+    /// `pending_writes`，由下一个 chunk 边界的 `settle_pending_writes` 统一收。
+    ///
+    /// 为什么需要它：服务端是**单派发线程**，一批 launch 的执行期间任何 `submit`
+    /// 的 ack 都要排队 ⇒ PP 段间搬运（紧随首段整批 launch 之后）等一次 = 等
+    /// 整段算完（实测 `pp.p2p.copy0` p50 **50.9 ms**，占 chunk 墙钟的一半）。
+    fn copy_batch_queued(
+        &mut self,
+        copies: &[(Bytes, usize, Bytes, usize, usize)],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.copy_batch(copies)
     }
 
     /// 带偏移的块清零(E2b:GDN 状态按格重置 —— 格 = 块内等分行,

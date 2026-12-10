@@ -203,7 +203,7 @@ fn gpu_qwen4_quality_canary() {
                     let tp = TpEngine::assemble(vec![e0, e1], vec![l0, l1])
                         .await
                         .expect("TP2 装配");
-                    let mut running: Engine<_> = tp.run().expect("run");
+                    let mut running: Engine<_> = tp.run().await.expect("run");
                     let rebase =
                         std::env::var("OWL_QWEN4_CANARY_REBASE").ok().as_deref() == Some("1");
                     for (i, (prompt, needles)) in cases.iter().enumerate() {
@@ -791,7 +791,7 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
         .expect("TP2 装配");
     let t_asm = t_load_end.elapsed();
     let t_run0 = std::time::Instant::now();
-    let mut running: Engine<_> = tp.run().expect("run");
+    let mut running: Engine<_> = tp.run().await.expect("run");
     let t_run = t_run0.elapsed();
     eprintln!(
         "[boot-e2e] to_serve={:.2}s（load+assemble 至 {:.2}s · assemble {:.2}s · run {:.2}s）",
@@ -1056,6 +1056,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
             .await
             .expect("TP2 装配")
             .run()
+            .await
             .expect("run"),
         (None, None) => e0.run(load0).await.expect("run"),
         _ => unreachable!("rank1 不对称"),

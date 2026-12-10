@@ -346,8 +346,10 @@ pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
     src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
     local: &Qwen4Cfg,
     spec: PagedSpec,
+    // **本段首层的绝对层号**（PP；整模 = 0）—— bank 层号直接是 `blk.{l}`。
+    first: usize,
 ) -> Result<PagedRuntime, ModelError> {
-    build_qwen4_paged_gguf_layers(face, src, local, spec, None).await
+    build_qwen4_paged_gguf_layers(face, src, local, spec, None, first).await
 }
 
 /// **MTP 草稿层的专家 bank（第二份 K=E）**（2026-12-13 W20 / W4）。
@@ -364,17 +366,26 @@ pub(crate) async fn build_qwen4_mtp_bank_gguf<D: DeviceClient>(
     spec: PagedSpec,
     mtp_layer: usize,
 ) -> Result<PagedRuntime, ModelError> {
-    build_qwen4_paged_gguf_layers(face, src, local, spec, Some(mtp_layer)).await
+    build_qwen4_paged_gguf_layers(face, src, local, spec, Some(mtp_layer), 0).await
 }
 
 /// 共用体：`mtp_layer = None` ⇒ 主干全部 `num_hidden_layers` 层；
 /// `Some(l)` ⇒ **只建那一层**（MTP，GGUF 的 `blk.{trunk}`）。
+/// **bank 的绝对层号序列**（PP：`first..first+n`；整模 `first = 0`）。
+///
+/// 关键点：层号就是 GGUF 的 `blk.{l}`，所以**不能**从 0 起 —— 末段
+/// （first = 20）若从 0 起会把首段的专家装进来（静默错值）。
+fn gguf_bank_layer_ids(first: usize, n: usize) -> std::ops::Range<usize> {
+    first..first + n
+}
+
 async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     face: &mut D,
     src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
     local: &Qwen4Cfg,
     spec: PagedSpec,
     mtp_layer: Option<usize>,
+    first: usize,
 ) -> Result<PagedRuntime, ModelError> {
     let t = &local.text;
     let layers_n = t.num_hidden_layers;
@@ -396,10 +407,11 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
         )));
     }
     let kv = src.kv();
-    // 本次要建的层号：主干 = 0..n；MTP = 单层（`blk.{trunk}`）
+    // 本次要建的层号：主干 = `[first, first+n)`（绝对；整模 first=0）；
+    // MTP = 单层（`blk.{trunk}`）。
     let layer_ids: Vec<usize> = match mtp_layer {
         Some(l) => vec![l],
-        None => (0..layers_n).collect(),
+        None => gguf_bank_layer_ids(first, layers_n).collect(),
     };
     let mut out = Vec::with_capacity(layer_ids.len());
     let mut slot_total = 0usize;
@@ -1026,4 +1038,20 @@ async fn build_awq<D: DeviceClient>(
         layers: out,
         cpu_bridge: None,
     })
+}
+
+#[cfg(test)]
+mod pp_bank_tests {
+    use super::gguf_bank_layer_ids;
+
+    /// **bank 层号必须是绝对区间**（PP M1）：末段从 20 起，不能从 0 起。
+    #[test]
+    fn bank_layer_ids_are_absolute() {
+        assert_eq!(gguf_bank_layer_ids(0, 40).collect::<Vec<_>>(), (0..40).collect::<Vec<_>>());
+        assert_eq!(
+            gguf_bank_layer_ids(20, 20).collect::<Vec<_>>(),
+            (20..40).collect::<Vec<_>>()
+        );
+        assert_eq!(gguf_bank_layer_ids(20, 20).len(), 20);
+    }
 }

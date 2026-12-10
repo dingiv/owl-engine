@@ -946,11 +946,15 @@ impl GpuServer {
             return;
         }
         let join = Arc::new(BatchJoin::new(n, ack));
+        let _t0 = std::time::Instant::now();
         for (i, cmd) in cmds.into_iter().enumerate() {
             let j = Arc::clone(&join);
             let sub = Ack::sink(move |r: Result<Outcome, ModelError>| j.done(i, r));
             self.dispatch_inner(crate::command::envelope_of(cmd, sub));
         }
+        // 批派发总耗时（一次 `flush` 的全部命令；`n` = 本批命令数）。
+        self.sink.timer("srv.batch.dispatch", _t0.elapsed());
+        self.sink.count("srv.batch.cmds", n as u64);
     }
 
     fn dispatch_inner(&mut self, cmd: Command) {
@@ -1784,9 +1788,6 @@ impl GpuServer {
             .map_err(ModelError::Msg);
             let dt = t_fam.elapsed();
             sink.timer("srv.seg.fam", dt);
-            // **族维分解**(2026-10-21):`srv.seg.fam` 的 123µs/发射要能分账
-            // —— 按核名前缀归类(静态 tag,零分配)。
-            sink.timer(fam_tag(&msg.kernel.name), dt);
             return out;
         }
         // 下沉口(值语义,先拷贝;下面字段级解构不再借 self)

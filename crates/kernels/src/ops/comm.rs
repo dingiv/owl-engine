@@ -476,3 +476,72 @@ pub static AR_STAGE_F8_F16: KernelMeta = meta_of::<CommArStageF8F16>();
 pub static AR_STAGE_F8_BF16: KernelMeta = meta_of::<CommArStageF8Bf16>();
 pub static AR_REDUCE_F8_F16: KernelMeta = meta_of::<CommArReduceF8F16>();
 pub static AR_REDUCE_F8_BF16: KernelMeta = meta_of::<CommArReduceF8Bf16>();
+
+// ============================================================================
+// hand-off（PP 段间游标;2026-12-16 M4-D2D）
+// ============================================================================
+//
+// 语义与 `.cu` 头注同源：`flags` 是 4×u32 的游标块（[ready0,ready1,rel0,rel1]），
+// `idx` 选槽，`seq` 是 host 每 chunk 递增的序号（从 1 起；0 = 从未写过）。
+
+/// `owl_ho_publish` —— `flags[idx] = seq`（数据写完之后发）。
+pub struct CommHoPublish;
+
+#[kernel_tags("dom.comm", "role.comm", "feat.tp")]
+impl KernelSpec for CommHoPublish {
+    const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::comm::COMM_HANDOFF);
+    const ENTRY: &'static str = crate::family::comm::handoff::PUBLISH;
+    const SRC: &'static str = "cu/comm/handoff.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_inout("flags", Dtype::U32, 1),
+        Param::i32("idx"),
+        Param::i32("seq"),
+    ];
+    const LAWS: &'static [Law] = &[];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static COMM_HO_PUBLISH: KernelMeta = meta_of::<CommHoPublish>();
+
+/// `owl_ho_wait` —— 自旋到 `flags[idx] >= seq`；超时置 `err[0]=1`（不挂死）。
+pub struct CommHoWait;
+
+#[kernel_tags("dom.comm", "role.comm", "feat.tp")]
+impl KernelSpec for CommHoWait {
+    const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::comm::COMM_HANDOFF);
+    const ENTRY: &'static str = crate::family::comm::handoff::WAIT;
+    const SRC: &'static str = "cu/comm/handoff.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("flags", Dtype::U32, 1),
+        Param::i32("idx"),
+        Param::i32("seq"),
+        Param::t_out("err", Dtype::U32, 1),
+        Param::sz("timeout_ns"),
+    ];
+    const LAWS: &'static [Law] = &[];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static COMM_HO_WAIT: KernelMeta = meta_of::<CommHoWait>();
+
+/// `owl_ho_bench_read` —— 探针：逐元素读 f16 并归约（量"核从对端显存读"的带宽）。
+pub struct CommHoBenchRead;
+
+#[kernel_tags("dom.comm", "role.comm", "feat.tp")]
+impl KernelSpec for CommHoBenchRead {
+    const FAMILY: crate::contract::OpId = crate::contract::OpId(crate::family::comm::COMM_HANDOFF);
+    const ENTRY: &'static str = crate::family::comm::handoff::BENCH_READ;
+    const SRC: &'static str = "cu/comm/handoff.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("src", Dtype::F16, 1),
+        Param::t_out("out", Dtype::F32, 1),
+        Param::i32("n"),
+    ];
+    const LAWS: &'static [Law] = &[];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::NonDeterministic;
+}
+
+pub static COMM_HO_BENCH_READ: KernelMeta = meta_of::<CommHoBenchRead>();

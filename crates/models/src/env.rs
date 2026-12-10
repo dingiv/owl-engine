@@ -676,7 +676,7 @@ impl EnvProvider {
                 // 163→140ms。池只延迟 free，不预分配；峰值上限 +128MiB。
                 // 旧“生产固定 0”结论基于大 chunk（GPU 已满）—— 对 tiny-T
                 // 不成立。仍可由测试直接注入 InterpEnv 覆盖预算。
-                block_pool_bytes: 128 << 20,
+                block_pool_bytes: 1024 << 20,
                 no_reclaim: cfg.store.no_reclaim,
             },
             int8_verify_pack4: d.int8_verify_pack4,

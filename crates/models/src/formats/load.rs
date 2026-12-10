@@ -124,6 +124,7 @@ impl LoadOpts {
             staging_mb: self.staging_mb,
             dump: self.dump,
             mtp: false,
+            stage: None,
         }
     }
 }

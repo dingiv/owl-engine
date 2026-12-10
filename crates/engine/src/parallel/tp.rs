@@ -445,7 +445,9 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 baseline0,
                 Some(share0),
                 Some(ple0),
-                t_boot
+                t_boot,
+                owl_models::layers::qwen4::StageRole::Whole,
+                None,
             ),
             boot_rank(
                 face1,
@@ -456,7 +458,9 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
                 baseline1,
                 Some(share1),
                 Some(ple1),
-                t_boot
+                t_boot,
+                owl_models::layers::qwen4::StageRole::Whole,
+                None,
             ),
         );
         let (dev0, dev1) = match (r0, r1) {
@@ -538,6 +542,8 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
             Some(r1.dev),
             self.ledger,
             self.weights_per_card,
+            1, // TP：两 rank 是镜像，不是流水线段
+            None,
         )
         .await
     }
@@ -921,7 +927,7 @@ async fn release_staging_pair(
         let r = if host {
             face.client_mut().host_release(ids).await
         } else {
-            face.client_mut().peer_release(ids).await
+            face.peer_release(ids).await
         };
         match r {
             Ok(()) => owl_shared::log_info!("tp", "装配失败收尾:{tag} staging 已释放"),
@@ -1302,7 +1308,7 @@ async fn handshake_staging(
             .await
     } else {
         face0
-            .peer_import(cred1, bytes, uuid1.to_string(), "tp.peer.r0")
+            .peer_import(cred1, bytes, &uuid1, "tp.peer.r0")
             .await
     };
     let p0 = match p0 {
@@ -1325,7 +1331,7 @@ async fn handshake_staging(
             .await
     } else {
         face1
-            .peer_import(cred0, bytes, uuid0.to_string(), "tp.peer.r1")
+            .peer_import(cred0, bytes, &uuid0, "tp.peer.r1")
             .await
     };
     let p1 = match p1 {

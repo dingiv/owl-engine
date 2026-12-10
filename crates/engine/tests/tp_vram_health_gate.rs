@@ -96,7 +96,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
     let tp = TpEngine::assemble(vec![e0, e1], vec![m0, m1])
         .await
         .expect("TP2 装配");
-    let mut r = tp.run().expect("进执行态");
+    let mut r = tp.run().await.expect("进执行态");
 
     // H3 基线:装配之后(权重/图/池都已就位)的设备块数 vs 账本块数
     let (dev, led) = dev_and_ledger(&mut r).await;

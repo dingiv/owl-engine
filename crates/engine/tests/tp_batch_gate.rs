@@ -90,7 +90,7 @@ fn tp2_batch_decode_matches_serial() {
         .build()
         .expect("runtime");
     rt.block_on(async move {
-        let mut r = load_tp2(oa, ob).await.run().expect("TP2 进执行态");
+        let mut r = load_tp2(oa, ob).await.run().await.expect("TP2 进执行态");
         assert!(r.device.has_peer(), "TP2 执行态必须带 peer");
         assert!(
             r.device.has_batch_graph(),

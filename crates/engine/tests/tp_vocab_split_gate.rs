@@ -137,7 +137,7 @@ async fn run_arm(dir: &Path, oa: usize, ob: usize, chunk: usize, vsplit: bool) -
     let tp = TpEngine::assemble(vec![e0, e1], vec![m0, m1])
         .await
         .expect("TP2 装配");
-    let mut r = tp.run().expect("TP2 进执行态");
+    let mut r = tp.run().await.expect("TP2 进执行态");
     assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
 
     let (sid, turn) = r

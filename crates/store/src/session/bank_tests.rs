@@ -14,7 +14,51 @@ fn plan(nb: usize, page: usize, mtp: bool, prefix_cache: bool) -> BankPlan {
         prefix_cache,
         host_bytes: 0,
         world: 1, // 测试：单卡平面（TP 宿主腿的 world 语义由 store 门覆盖）
+        stages: 1,
+        stage_block_bytes: Vec::new(),
     }
+}
+
+/// **双段（layer split）账本门**（2026-12-13 B1）：store 必须对“两段但单本账”
+/// 的三类非法组合响亮拒，而不是拿单本字节去算两段预算。
+#[test]
+fn bank_rejects_unaccounted_layer_split() {
+    let mut p = plan(8, 32, false, false);
+    p.stages = 2;
+    p.stage_block_bytes = vec![1 << 20, 1 << 20];
+    // 合法：两段同页字节、world=1、无宿主腿
+    check_stage_accounting(&p).expect("两段同字节 + world=1 + 无宿主腿 = 合法");
+
+    // ① 宿主腿未接线
+    let mut host = plan(8, 32, false, false);
+    host.stages = 2;
+    host.stage_block_bytes = vec![1 << 20, 1 << 20];
+    host.host_bytes = 1 << 20;
+    assert!(
+        check_stage_accounting(&host).is_err(),
+        "stages>1 + host_bytes>0 必须拒"
+    );
+
+    // ② TP×PP
+    let mut tp = plan(8, 32, false, false);
+    tp.stages = 2;
+    tp.stage_block_bytes = vec![1 << 20, 1 << 20];
+    tp.world = 2;
+    assert!(check_stage_accounting(&tp).is_err(), "stages>1 × world>1 必须拒");
+
+    // ③ 少报一段字节 / 保守口径不是 max
+    let mut short = plan(8, 32, false, false);
+    short.stages = 2;
+    short.stage_block_bytes = vec![1 << 20];
+    assert!(check_stage_accounting(&short).is_err(), "两段只报一段字节必须拒");
+
+    let mut low = plan(8, 32, false, false);
+    low.stages = 2;
+    low.stage_block_bytes = vec![1 << 20, 2 << 20];
+    assert!(
+        check_stage_accounting(&low).is_err(),
+        "block_bytes 未取 max 必须拒（预算会少算一段）"
+    );
 }
 
 /// 测试用装配:布局 = 单片段(只跑账,不跑搬运)

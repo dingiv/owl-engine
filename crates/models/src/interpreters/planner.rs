@@ -82,6 +82,19 @@ pub struct BlockPool {
     stats: PoolStats,
 }
 
+/// **块尺寸类**（size-class，2026-12-16）：池按"类"而不是"精确字节"匹配。
+///
+/// 病：prefill 每个 chunk 的张量尺寸由 `t` 决定 —— **末块 t 与中间块不同**，
+/// 于是每个形状都换一套字节数 ⇒ best-fit 一个都对不上 ⇒ 每个 chunk 白付
+/// `末块全 miss`（miss 单次实测 1.24 ms = 一次流序分配 = 设备排空）。
+/// 取 2 的幂（≥64B）后，t=486 与 t=512 的同名张量落同一类 ⇒ 跨 t 复用成立。
+///
+/// 前提：**分配时按类大小真分配**（块容量 ≥ 类），否则"够用"判定会漏出越界。
+#[inline]
+pub fn size_class(n_bytes: usize) -> usize {
+    n_bytes.max(64).next_power_of_two()
+}
+
 impl BlockPool {
     /// `budget_bytes` = 缓存字节上界(0 = 池退化,等价关)。
     pub fn new(budget_bytes: usize) -> Self {
@@ -105,6 +118,7 @@ impl BlockPool {
     /// 取块:**best-fit**(最小容量 ≥ `need_bytes`;同 `ggml_dyn_tallocr_alloc`
     /// 的「best fit besides the last block」)。命中从空闲表摘除并回到 live 表。
     pub fn take(&mut self, need_bytes: usize) -> Option<u64> {
+        let need_bytes = size_class(need_bytes);
         let cap = *self.free.range(need_bytes..).next().map(|(k, _)| k)?;
         let id = self.free.get_mut(&cap).and_then(|v| v.pop())?;
         if self.free.get(&cap).is_some_and(|v| v.is_empty()) {
@@ -120,6 +134,24 @@ impl BlockPool {
     pub fn register(&mut self, id: u64, bytes: usize) {
         self.live.insert(id, bytes);
         self.stats.miss += 1;
+    }
+
+    /// **跨 eval 交接**（持久池，2026-12-16）。
+    ///
+    /// 分两半：
+    /// - **空闲表（`free`）原样保留** ⇒ 下一个 eval 直接命中（零设备命令）——
+    ///   这就是持久池的全部收益来源；
+    /// - **在租表（`live`）清空但\*\*不\*\* free**：eval 收尾仍活着的块，所有权
+    ///   回给**调用方**（它按 `arena`/`candidates` 真 free，`Op::Htod` 侧根块
+    ///   也由调用方持有）。
+    ///
+    /// 为什么不能把 `live` 也塞进空闲表：那批块随后会被调用方真 free，再被
+    /// 池发出去就是"喂已释放块"（实测直接 `free: 幽灵归还`）。
+    ///
+    /// 语义前提：块的最后读取者在**同一条流**上，后来者对同一块的写/读都排在
+    /// 它之后（FIFO）⇒ 跨 eval 复用与 eval 内复用同一条安全性论据。
+    pub fn hand_over_live(&mut self) {
+        self.live.clear();
     }
 
     /// 归还:`true` = 入池(调用方**不要**发 free 命令);`false` = 未登记或

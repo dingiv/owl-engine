@@ -129,6 +129,13 @@ extern "C" __global__ void owl_moe_router_f32(
     }
     __syncthreads();
     const float row_max = red[0];
+    // **A6 修复（2026-12-16）**：`red[]` 在 ② 里被 `red[warp] = tot` 覆写。
+    // 缺这条屏障时，某个还没执行到上面那行 `row_max = red[0]` 的 warp 会读到
+    // **p_total**（数量级 10~300）⇒ 它的 32 个 expert 的 `exp(logit - p_total)`
+    // 下溢成 0 ⇒ 该 token 的 top-k 换人（重归一化后 8 个权重整体偏移、`off[]`
+    // 计数 ±1）⇒ 该 token 的 routed 输出整行错（A6：单轮单层单 token 的
+    // logits 漂移 0.1~1.0）。屏障保证所有线程读到 max 之后才允许覆写。
+    __syncthreads();
 
     // ② p = exp(logit - max)；同一份 p 既用于选择也用于权重
     float tot = 0.0f;

@@ -749,6 +749,12 @@ pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
     use crate::module::{LlamaFamily, PlanSource, SourceFacts};
 
     let cfg = src.kv().to_qwen4_cfg()?;
+    // **流水线段**（2026-12-13 M1）：只裁层表（不切维度）；`stage` 仍需
+    // 传给模型（绝对层号不在裁过的 cfg 里）。非 GGUF 档在引擎侧已拒。
+    let cfg = match ctx.stage {
+        Some(st) => cfg.staged(st)?,
+        None => cfg,
+    };
     let keys = LlamaFamily::new("model.language_model");
     // **源事实 = GGUF 族**（2026-12-13）：`vhead_tiled_columns` 必须为真 ——
     // 文件里 `ssm_out` 的内维是 ggml tiled 序，GDN 据它索要激活侧列序表
@@ -762,7 +768,10 @@ pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
         ..SourceFacts::GGUF
     };
     let plan = PlanSource::keyed(src, &keys, facts);
-    let mut model = Qwen4Model::new_full_src(&cfg, plan, enable_ple, paged.clone())?;
+    let mut model = match ctx.stage {
+        Some(st) => Qwen4Model::new_stage_src(&cfg, plan, enable_ple, paged.clone(), st)?,
+        None => Qwen4Model::new_full_src(&cfg, plan, enable_ple, paged.clone())?,
+    };
     if build_mtp {
         // **MTP 必须在此之前构造**：`eval_load` 之后源就释放了，没有第二次机会。
         //
@@ -2154,6 +2163,7 @@ mod gguf_gpu {
         gpu.close().await.expect("gpu close");
     }
 
+    #[owl_test(gpu)]
     async fn gpu_load_qwen4_gguf_lands_every_want() {
         let Some(first) = first_shard() else {
             owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
@@ -2205,5 +2215,163 @@ mod gguf_gpu {
             Some(&[640usize, 2048][..]),
             "index_qk_proj = q(320 行) ⊕ k(320 行) 的行拼接"
         );
+    }
+
+    /// **Layer Split 的装载面门**（2026-12-13 M1）：两段装载的**键面与字节账**
+    /// 必须与整模严格对账。
+    ///
+    /// 判据（三条，缺一不可）：
+    /// 1. 键面：`full_keys == stage0_keys ∪ stage1_keys` 且两段**不相交**；
+    /// 2. 归属：stage0 有 `embed`/无 `lm_head`/无 final HC；stage1 反之；
+    ///    PLE 只在拥有 PLE 层（下标 1）的 stage0；
+    /// 3. 字节：`bytes(stage0) + bytes(stage1) == bytes(full)`（**差 0**，
+    ///    不是"量级相当"——历史教训：条数对但只装了一半）。
+    ///
+    /// 为什么用"三份装载"而不是查声明：`Loadable::layout` 是唯一真源，
+    /// 只有真装载才能证明"裁层 = 裁键"没有旁路。
+    #[owl_test(gpu)]
+    async fn gpu_load_qwen4_gguf_stages_partition_bytes() {
+        use crate::formats::qwen4::StageRange;
+        use std::collections::BTreeSet;
+
+        let Some(first) = first_shard() else {
+            owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
+            return;
+        };
+        let mut gpu = crate::testkit::gpu_client().await;
+        let paged = PagedSpec::new(256, 256).expect("PagedSpec");
+
+        // 键面 + 字节账（manifest 是唯一"实际落了什么"的账）
+        let tally = |m: &LoadManifest| -> (BTreeSet<String>, u64) {
+            let mut keys = BTreeSet::new();
+            let mut bytes = 0u64;
+            for e in m.entries() {
+                keys.insert(e.key.clone());
+                let numel: u64 = e.shape.iter().map(|&d| d as u64).product();
+                bytes += numel * e.dtype.size_bytes() as u64;
+            }
+            (keys, bytes)
+        };
+
+        // ① 整模
+        let ctx_full = LoaderCtx {
+            dtype: Dtype::F16,
+            shard: 1,
+            slice_id: 0,
+            ..Default::default()
+        };
+        let (m_full, man_full, _s) =
+            load_qwen4_gguf_dir_ex(&first, &mut gpu, &ctx_full, true, Some(paged.clone()), false)
+                .await
+                .expect("整模装载");
+        assert_eq!(m_full.layers.len(), 40, "整模层数");
+        assert_eq!(m_full.layer_base(), 0);
+        let (keys_full, bytes_full) = tally(&man_full);
+        drop(m_full);
+
+        // ② 两段（各 20 层）
+        let mut keys_all = BTreeSet::new();
+        let mut bytes_sum = 0u64;
+        for (st, role) in [
+            (StageRange { first: 0, count: 20 }, crate::layers::qwen4::StageRole::First),
+            (StageRange { first: 20, count: 20 }, crate::layers::qwen4::StageRole::Last),
+        ] {
+            let ctx = LoaderCtx {
+                dtype: Dtype::F16,
+                shard: 1,
+                slice_id: 0,
+                stage: Some(st),
+                ..Default::default()
+            };
+            let (m, man, _s) =
+                load_qwen4_gguf_dir_ex(&first, &mut gpu, &ctx, true, Some(paged.clone()), false)
+                    .await
+                    .unwrap_or_else(|e| panic!("段 [{}, {}) 装载失败: {e}", st.first, st.end()));
+            assert_eq!(m.layers.len(), st.count, "段层数");
+            assert_eq!(m.layer_base(), st.first, "段绝对首层号");
+            assert_eq!(m.stage_role(), role, "段角色");
+            let (keys, bytes) = tally(&man);
+            eprintln!(
+                "[pp-load] 段 [{}, {})：{} 键 / {:.3} GiB / 首段={:?}",
+                st.first,
+                st.end(),
+                keys.len(),
+                bytes as f64 / (1u64 << 30) as f64,
+                role
+            );
+
+            // 归属判据（按键名）
+            let has = |needle: &str| keys.iter().any(|k| k.contains(needle));
+            let has_own_layers = keys.iter().any(|k| {
+                // 本段必须有自己的层键（且只有自己的）
+                k.contains(&format!(".layers.{}.", st.first))
+                    || k.contains(&format!(".layers.{}.", st.end() - 1))
+            });
+            assert!(has_own_layers, "段 [{}, {}) 缺本段层键", st.first, st.end());
+            for l in 0..40usize {
+                if st.contains(l) {
+                    continue;
+                }
+                assert!(
+                    !keys.iter().any(|k| k.contains(&format!(".layers.{l}."))),
+                    "段 [{}, {}) 误装了段外层 layers.{l}",
+                    st.first,
+                    st.end()
+                );
+            }
+            match role {
+                crate::layers::qwen4::StageRole::First => {
+                    assert!(has("embed_tokens"), "首段必须装 embed");
+                    assert!(!has("lm_head"), "首段不能装 lm_head");
+                    assert!(!has("hyper_connection_mixer"), "首段不能装 final HC");
+                    assert!(has(".layers.1.ple."), "PLE 层（下标 1）在首段");
+                }
+                crate::layers::qwen4::StageRole::Last => {
+                    assert!(has("lm_head"), "末段必须装 lm_head");
+                    assert!(has("hyper_connection_mixer"), "末段必须装 final HC");
+                    assert!(!has("embed_tokens"), "末段不能装 embed");
+                    assert!(!has(".layers.1.ple."), "末段不能装 PLE");
+                }
+                crate::layers::qwen4::StageRole::Whole => unreachable!(),
+            }
+
+            for k in &keys {
+                assert!(keys_all.insert(k.clone()), "两段键面重叠: {k}");
+            }
+            bytes_sum += bytes;
+            drop(m);
+        }
+
+        // ③ 对账（键面 + 字节，**差 0**）
+        assert_eq!(
+            keys_all.len(),
+            keys_full.len(),
+            "两段键数之和 {} ≠ 整模 {}（缺/多都在这一行）",
+            keys_all.len(),
+            keys_full.len()
+        );
+        let missing: Vec<&String> = keys_full.difference(&keys_all).collect();
+        let extra: Vec<&String> = keys_all.difference(&keys_full).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "键面不对账：缺 {}（前 5 {:?}）/ 多 {}（前 5 {:?}）",
+            missing.len(),
+            &missing[..missing.len().min(5)],
+            extra.len(),
+            &extra[..extra.len().min(5)]
+        );
+        assert_eq!(
+            bytes_sum, bytes_full,
+            "字节账不对账：两段 {:.3} GiB ≠ 整模 {:.3} GiB（差 {} B）",
+            bytes_sum as f64 / (1u64 << 30) as f64,
+            bytes_full as f64 / (1u64 << 30) as f64,
+            bytes_full as i64 - bytes_sum as i64
+        );
+        eprintln!(
+            "[pp-load] OK：两段 {} 键 / {:.3} GiB == 整模（差 0）",
+            keys_all.len(),
+            bytes_sum as f64 / (1u64 << 30) as f64
+        );
+        gpu.close().await.expect("gpu close");
     }
 }

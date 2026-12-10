@@ -563,6 +563,12 @@ fn depth_for_pos_of(
 pub(crate) struct SpecBootInput<'a> {
     /// 投机深度原始值(0 = 关)
     pub(crate) depth_raw: usize,
+    /// **流水线首段**（PP；2026-12-16 M5）：本段**只持 spec 骨架**
+    /// （depth + verify 图 + 自己的 step 表），**不持草稿器** ——
+    /// 草稿/head/接受都在末段。置 true 时：`blk.N.nextn.*` 缺失不拒
+    /// （首段本来就不建 MTP），`drafter = None`，depth 照留
+    /// （否则调度面 `spec_rt.depth()==0` ⇒ 静默回落普通 decode）。
+    pub(crate) staged_first: bool,
     /// 草稿族(auto/mtp/dflash2;配置显式选择)
     pub(crate) family: SpecDraft,
     /// DFlash2 草稿检查点目录(None = 无该族草稿器)
@@ -716,7 +722,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     } else {
         match inp.family {
             SpecDraft::Mtp => {
-                if inp.mtp_dir.is_none() && inp.qwen4_mtp_h == 0 {
+                if inp.mtp_dir.is_none() && inp.qwen4_mtp_h == 0 && !inp.staged_first {
                     return Err(ModelError::Msg(
                         "spec.draft = \"mtp\" 但当前检查点没有 mtp.* / blk.N.nextn.* 头(27B AWQ/带 MTP 的 GGUF 自带;0.8B/外部草稿档请用 dflash2)"
                             .into(),
@@ -1058,6 +1064,11 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // (layers, hkv, hd, hq)
     let mut draft_geom_raw: Option<(usize, usize, usize, usize, usize)> = None;
     let drafter = match mode {
+        SpecMode::Mtp if inp.staged_first => {
+            // **PP 首段**（2026-12-16 M5）：不建草稿器 —— 草稿链/head/接受/
+            // fold/propose 全在末段。本段只按 `depth` 捕 verify 图（ids → 4 条 h）。
+            None
+        }
         SpecMode::Mtp => {
             // ── **Qwen4 内建 MTP**（2026-12-13 W20）──
             //
@@ -1328,6 +1339,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 staging_mb: inp.load.staging_mb,
                 dump: false,
                 mtp: false,
+                stage: None,
             };
             owl_models::interpreters::eval_load(&dr, face, &dr.tables(), &ctx).await?;
             Some(Arc::new(dr))

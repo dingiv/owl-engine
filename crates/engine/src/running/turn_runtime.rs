@@ -167,6 +167,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         publish: AbandonPublish,
     ) {
         debug_assert_eq!(act.id, turn_id, "abandon_active: turn id 与 act 不同源");
+        // **弃置乒乓载荷（M4 步②）**：中断可能停在 stage0 入队之后的任意位置 ——
+        // 管道里的 4 条流已经没有末段消费者（块随 `Release(Abort)` 归还），
+        // 必须就地丢掉并告警；否则下一次 prefill 会撞「载荷身份不匹配」而报错。
+        self.drop_pp_pipe("turn 中断");
         // **丢弃未 drain 的 DFlash tap 根块**（2026-11-13）：中断可能发生在
         // 首 token 之前，encode 还没补跑；根块不能随 turn 账被静默吊住。
         if let Err(e) = self.device.discard_pending_dflash_all().await {
@@ -316,6 +320,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         reason: crate::turn::FinishReason,
     ) -> Result<TurnEvent> {
         let t_complete = std::time::Instant::now();
+        // **乒乓载荷底线（M4 步②）**：末块走同步 flush ⇒ 正常收尾时管道必空；
+        // 非空 = fed 与管道账脱节（结构不变量失守）⇒ 丢弃并告警（真错误由上层呈现）。
+        self.drop_pp_pipe("turn 收尾");
         // **Turn 末 Tail 尾锚点（v4）**：生成段最后一页边界默认是
         // Transient（最先淘汰）；这里把该 offset 纳入布局并升级为 Tail。
         // 只改角色，不 pin：空间不足时 Tail 仍可被逐出。

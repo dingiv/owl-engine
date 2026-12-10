@@ -707,6 +707,7 @@ impl Vlm {
                 staging_mb: 128,
                 dump: false,
                 mtp: false,
+                stage: None,
             },
         )
         .await
@@ -1353,6 +1354,7 @@ mod tests {
                 debug_tap: dbg,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -1392,6 +1394,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -1570,6 +1573,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await

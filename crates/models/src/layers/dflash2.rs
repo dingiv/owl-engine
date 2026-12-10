@@ -1613,6 +1613,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -1717,6 +1718,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -1907,6 +1909,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -2028,6 +2031,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         let mut gpu = gpu_client().await;
         crate::interpreters::eval_load(&EmbLoad(&embed), &mut gpu, &esrc, &lctx)
@@ -2440,6 +2444,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         let draft = DFlash2Draft::new_with_plan(
             5120,
@@ -2709,6 +2714,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -2758,6 +2764,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -3075,6 +3082,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -3179,6 +3187,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await
@@ -3295,6 +3304,7 @@ mod tests {
             debug_tap: false,
             staging_mb: 128,
             dump: false,
+            stage: None,
         };
         let draft = DFlash2Draft::new_with_plan_dt(
             5120,
@@ -3347,6 +3357,7 @@ mod tests {
                 debug_tap: false,
                 staging_mb: 128,
                 dump: false,
+                stage: None,
             },
         )
         .await

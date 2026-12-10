@@ -309,7 +309,7 @@ async fn body(
     let tp = TpEngine::assemble(vec![e0, e1], vec![m0, m1])
         .await
         .expect("TP2 装配");
-    let mut r = tp.run().expect("TP2 进执行态");
+    let mut r = tp.run().await.expect("TP2 进执行态");
     let (tp_logits, tp_gen, peer) = first_step_logits(&mut r, &prompt, 16, true)
         .await
         .expect("TP2 首步 logits");

@@ -124,6 +124,32 @@ pub struct Qwen4QuantCfg {
     pub modules_to_not_convert: usize,
 }
 
+/// **一个流水线段的层区间**（2026-12-13 M1；v1 只 2 段）。
+///
+/// `count` 是**层数**（不是末层号）：`[first, first+count)`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageRange {
+    pub first: usize,
+    pub count: usize,
+}
+
+impl StageRange {
+    pub fn new(first: usize, count: usize) -> Result<Self, ModelError> {
+        if count == 0 {
+            return Err(ModelError::Msg("StageRange: count 必须 > 0".into()));
+        }
+        Ok(Self { first, count })
+    }
+
+    pub fn end(self) -> usize {
+        self.first + self.count
+    }
+
+    pub fn contains(self, layer: usize) -> bool {
+        layer >= self.first && layer < self.end()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Cfg {
     pub text: Qwen4TextCfg,
@@ -137,6 +163,61 @@ pub struct Qwen4Cfg {
 }
 
 impl Qwen4Cfg {
+    /// **切出一个流水线段**（2026-12-13 M1；v1 只 2 段）。
+    ///
+    /// 语义 = **只裁层表，不切任何维度**（与 [`Self::sharded`] 正交）：
+    /// - `num_hidden_layers = count`；`layer_types` 取 `[first, first+count)`；
+    /// - PLE 层（1-based id）落在本段 ⇒ 改成本段局部 id；不在本段 ⇒
+    ///   `ple`/`ple_layer_ids` **一起清空**（`validate()` 的 `ple_layer_ids[0]`
+    ///   在空表上会越界；留 `ple=Some` 而空 id = 构造期 panic）。
+    ///
+    /// 为什么重要：`num_hidden_layers/layer_types` 是**池与 spec 的形状单源**
+    /// （`StatePool::alloc` / `compat_spec`）—— 裁了层，本段就只分配自己的
+    /// QSA/GDN 状态，不需要另一套旁路。
+    pub fn staged(&self, st: StageRange) -> Result<Self, ModelError> {
+        if st.count == 0 {
+            return Err(ModelError::Msg("Qwen4 staged: count 必须 > 0".into()));
+        }
+        if st.end() > self.text.num_hidden_layers {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 staged: 区间 [{}, {}) 越过总层数 {}",
+                st.first,
+                st.end(),
+                self.text.num_hidden_layers
+            )));
+        }
+        let mut out = self.clone();
+        let t = &mut out.text;
+        t.layer_types = t.layer_types[st.first..st.end()].to_vec();
+        t.num_hidden_layers = st.count;
+        // **每段必须至少含一层 QSA**（QSA 每 4 层一个 ⇒ 每段 ≥ 4 层）：
+        // 否则该段没有注意力/KV/池，却仍要占一张卡 —— 是切点错误，不是可运行档。
+        // 不拦会落到 `validate()` 的笼统「至少一层 QSA」，看不出是切点的问题。
+        if !t.layer_types.iter().any(|k| *k == LayerKind::IndexedAttention) {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 staged: 区间 [{}, {}) 不含任何 QSA 层（QSA 每 4 层一个；每段至少 4 层）",
+                st.first,
+                st.end()
+            )));
+        }
+        // PLE：1-based id ∈ (first, end] ⇒ 局部 id = id - first；否则清空。
+        match t.ple_layer_ids.first().copied() {
+            Some(id) if id >= st.first + 1 && id <= st.end() => {
+                let local = id - st.first;
+                t.ple_layer_ids = vec![local];
+                if let Some(pc) = t.ple.as_mut() {
+                    pc.layer_index = local;
+                }
+            }
+            _ => {
+                t.ple_layer_ids.clear();
+                t.ple = None;
+            }
+        }
+        out.validate()?;
+        Ok(out)
+    }
+
     /// 从 `config.json` 文本解析（严格：缺键 = 结构化拒）。
     pub fn from_json_str(s: &str) -> Result<Self, ModelError> {
         let v: Value = serde_json::from_str(s)
@@ -891,6 +972,37 @@ mod tests {
         assert_eq!(cfg.text.ple.as_ref().unwrap().layer_index, 2);
         assert_eq!(cfg.vision.as_ref().unwrap().depth, 2);
         assert_eq!(cfg.quant.as_ref().unwrap().weight_block, [128, 128]);
+    }
+
+    /// **切段**（2026-12-13 M1）：只裁层表；PLE 不在本段 ⇒ 一起清空；
+    /// 无 QSA 的段 = 切点错误（响亮拒）。
+    #[test]
+    fn staged_slices_layers_and_ple() {
+        let cfg = Qwen4Cfg::from_value(&synthetic()).expect("config");
+        // [0,2) 不含 QSA（合成本只有第 3 层是 QSA）⇒ 拒
+        let e = cfg
+            .staged(StageRange { first: 0, count: 2 })
+            .expect_err("无 QSA 的段必须拒");
+        assert!(e.to_string().contains("不含任何 QSA"), "{e}");
+        // 越界
+        assert!(cfg.staged(StageRange { first: 3, count: 2 }).is_err());
+
+        let tail = cfg
+            .staged(StageRange { first: 2, count: 2 })
+            .expect("尾段");
+        assert_eq!(tail.text.num_hidden_layers, 2);
+        assert_eq!(
+            tail.text.layer_types,
+            vec![LayerKind::LinearAttention, LayerKind::IndexedAttention]
+        );
+        // PLE 1-based id = 2（层下标 1）不在 [2,4) ⇒ ple 与 ids 一起清空
+        assert!(tail.text.ple.is_none());
+        assert!(tail.text.ple_layer_ids.is_empty());
+
+        // 整段（含 PLE）⇒ 保持不变
+        let all = cfg.staged(StageRange { first: 0, count: 4 }).expect("整段");
+        assert_eq!(all.text.ple.as_ref().unwrap().layer_index, 2);
+        assert_eq!(all.text.ple_layer_ids, vec![2]);
     }
 
     #[test]

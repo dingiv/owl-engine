@@ -1447,10 +1447,12 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             None,
             None,
             t_run,
+            owl_models::layers::qwen4::StageRole::Whole,
+            None,
         )
         .await?;
         let mut engine =
-            into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes).await?;
+            into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes, 1, None).await?;
         // **staging 预热放在就绪之前**(2026-10-27):把首次大下沉的
         // `cudaHostAlloc(≈600 ms)` 从 TTFT 关键路径搬到 boot。只在部分驻留档
         // 生效(其它档 = 后端 no-op)。
@@ -1515,6 +1517,10 @@ where
 
 /// **进执行态**(Engine 组装):host 侧账本单一,设备束 = rank0(+可选
 /// peer rank1);单卡 `EngineBuilder::run` 与双 rank `TpEngine::run` 共用。
+/// `stages` = **流水线段数**（1 = 单卡 / TP 双 rank 镜像；2 = layer split）。
+///
+/// 为什么由调用方传：`EngineConfig` 不带 `[parallel]`（卡位/模式在服务层解析），
+/// 而 store 的块账必须知道“一条链跨几块设备池”（见 `BankPlan.stages`）。
 pub(crate) async fn into_running<D: DeviceClient>(
     cfg: EngineConfig,
     tokenizer: owl_models::tokenizer::Tokenizer,
@@ -1523,6 +1529,9 @@ pub(crate) async fn into_running<D: DeviceClient>(
     peer: Option<RankDev<D>>,
     ledger: owl_store::SharedLedger,
     weights_bytes: u64,
+    stages: usize,
+    // **段间 hand-off**（PP；`None` = 单卡/TP）。
+    link: Option<crate::parallel::link::StageLink>,
 ) -> Result<Engine<D>> {
     // **store 装配(host 半;S3b §23.3)** —— 预算/策略/层布局/快照腿:
     // 单卡与 TP 都**只做一份**(host 账单一)。
@@ -1591,34 +1600,74 @@ pub(crate) async fn into_running<D: DeviceClient>(
     // 并把 store 的状态腿宿主层挂上(KV 腿宿主分片之外的部分)。
     // 放在 `Store::new` 之前:布局进 store 后 `Rel` 才知道快照的
     // 单条字节(宿主层的块粒度)。
+    // **段事实**（2026-12-13 B1）：两段必须池几何一致（块号共享），
+    // 每页字节各报一段；`block_bytes` 取 max（预算的保守口径）。
+    let stages = stages.max(1);
+    if stages > 1 {
+        let Some(p) = peer.as_ref() else {
+            return Err(ModelError::EngineInvariant {
+                what: "into_running: stages=2 但 peer 缺席（流水线装配错）".into(),
+            });
+        };
+        if p.pool.geom.nb != dev.pool.geom.nb || p.pool.geom.page != dev.pool.geom.page {
+            return Err(ModelError::Msg(format!(
+                "into_running: 两段池几何不一致（nb {}/{}，page {}/{}）—— \
+                 块号共享要求两段 nb 先取 min 再分配",
+                dev.pool.geom.nb, p.pool.geom.nb, dev.pool.geom.page, p.pool.geom.page
+            )));
+        }
+    }
+    let stage_block_bytes: Vec<usize> = if stages > 1 {
+        vec![
+            dev.pool.block_bytes(),
+            peer.as_ref().map(|p| p.pool.block_bytes()).unwrap_or(0),
+        ]
+    } else {
+        Vec::new()
+    };
+    // 块账的几何 = **主位（首段）的池**（store 只有一本块腿；宿主/盘腿 v1 关）。
+    // 两段的每页字节**不同**（各自只含本段层），对账口径在 `stage_block_bytes`；
+    // 取 max 会与 `assemble_budget`（按 dev 池推 per-token）矛盾 —— 实测 K=4
+    // 不对称切分时 boot 拒启（19008 ≠ 2112），就是这里。
+    let block_bytes = dev.pool.block_bytes();
+    // **草稿侧 = 末段**（PP）：MTP 池/模式都在 stage1；单卡/TP = stage0。
+    let spec_side = match (stages > 1, peer.as_ref()) {
+        (true, Some(p)) => p,
+        _ => &dev,
+    };
     let mut bank = {
         let mut b = crate::session::Store::new(
             crate::session::BankPlan {
                 nb: dev.pool.geom.nb,
                 page: dev.pool.geom.page,
-                block_bytes: dev.pool.block_bytes(),
-                mtp_block_bytes: dev.pool.mtp_block_bytes(),
+                block_bytes,
+                mtp_block_bytes: spec_side.pool.mtp_block_bytes(),
                 paged: dev.pool.geom.paged,
                 prefix_cache: cfg.knobs.prefix_cache,
-                mtp: dev.spec_rt.mode() == SpecMode::Mtp,
-                mtp_ring: dev.spec_rt.mtp_ring().is_some(),
+                mtp: spec_side.spec_rt.mode() == SpecMode::Mtp,
+                mtp_ring: spec_side.spec_rt.mtp_ring().is_some(),
                 // 宿主层预算(REQ C4:默认关;0 = 关层)—— 与预算入参**同源**
                 // (腿不得超总账;`Rel::open` 交叉校验)
                 host_bytes,
-                // **TP 宿主腿平面数 = world**(单卡 1;双 rank 2 —— 两个 rank
-                // 的半页 KV 各占一平面,预算仍是两 rank 合计)
-                world: if peer.is_some() { 2 } else { 1 },
+                // **TP 宿主腿平面数 = world**；流水线段的宿主腿未接线 ⇒ 1
+                // （`stages > 1 && world > 1` 由 store 的 `check_stage_accounting` 拒）。
+                world: if stages == 1 && peer.is_some() { 2 } else { 1 },
+                stages,
+                stage_block_bytes,
             },
             budget_inputs,
             admission_policy,
             dev.pool.pool_layout(0),
-            dev.pool.mtp_pool_layout(0),
+            spec_side.pool.mtp_pool_layout(0),
             ledger,
         )?;
         // **TP:peer 平面布局**(2026-10-20 双卡 KVMem)。两 rank 的池句柄 id
         // 是两套 ⇒ 每个平面必须用**自己那套** `PieceSpec` 组片(靠偏移平移不行)。
-        if let Some(pr) = peer.as_ref() {
-            b.attach_pool_peer(pr.pool.pool_layout(0))?;
+        // TP 的宿主腿双平面；流水线段是**两本设备池**（不是平面），不走这里。
+        if stages == 1 {
+            if let Some(pr) = peer.as_ref() {
+                b.attach_pool_peer(pr.pool.pool_layout(0))?;
+            }
         }
         // **B-4 驱逐策略装配**(boot 一次;缺省 LRU ⇒ 与历史逐字一致)
         b.set_evict_policy(cfg.knobs.evict_policy.build());
@@ -1642,17 +1691,50 @@ pub(crate) async fn into_running<D: DeviceClient>(
             );
         }
         if dev.pool.geom.paged && dev.pool.snap_capacity() > 0 {
-            let epoch = b.attach_snap_layout(dev.pool.snap_pool_layout(0))?;
-            if let Some(pr) = peer.as_ref() {
-                b.attach_snap_layout_peer(pr.pool.snap_pool_layout(0))?;
+            // **TP**：两 rank 快照槽同形 ⇒ 挂 peer 布局（宿主腿按 world 平面计）。
+            // **PP**：两段的快照各含**本段层** ⇒ 一条快照 = 两段切片之和
+            // （`attach_snap_layout_staged`）。capture/restore 用**同一个 slot 号**
+            // 逐段执行 ⇒ 两段槽数必须同构，否则某一侧会静默丢快照 ⇒ boot 响亮拒。
+            let epoch = if stages > 1 {
+                let p = peer.as_ref().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "into_running: stages=2 但 peer 缺席（快照两段账）".into(),
+                })?;
+                if p.pool.snap_capacity() != dev.pool.snap_capacity() {
+                    return Err(ModelError::Msg(format!(
+                        "layer split: 两段快照槽数不等（首段 {} / 末段 {}）——                          段间 hand-off 用同一个槽号逐段拍/灌，槽数不等会静默丢一侧",
+                        dev.pool.snap_capacity(),
+                        p.pool.snap_capacity()
+                    )));
+                }
+                b.attach_snap_layout_staged(dev.pool.snap_pool_layout(0), p.pool.snap_bytes())?
+            } else {
+                b.attach_snap_layout(dev.pool.snap_pool_layout(0))?
+            };
+            if stages == 1 {
+                if let Some(pr) = peer.as_ref() {
+                    b.attach_snap_layout_peer(pr.pool.snap_pool_layout(0))?;
+                }
             }
-            owl_shared::log_info!(
-                "boot",
-                "状态腿三层化:快照 {} 槽 × {}B/条(布局 epoch {epoch})· 共享宿主总池 {:.1}MiB",
-                dev.pool.snap_capacity(),
-                dev.pool.snap_bytes(),
-                b.snap_host_budget() as f64 / 1048576.0
-            );
+            if let Some((own, far)) = b.snap_stage_bytes() {
+                owl_shared::log_info!(
+                    "boot",
+                    "状态腿三层化(Layer Split):快照 {} 槽 × (首段 {}B + 末段 {}B = {}B)/条\
+                     (布局 epoch {epoch})· 共享宿主总池 {:.1}MiB",
+                    dev.pool.snap_capacity(),
+                    own,
+                    far,
+                    b.snap_bytes(),
+                    b.snap_host_budget() as f64 / 1048576.0
+                );
+            } else {
+                owl_shared::log_info!(
+                    "boot",
+                    "状态腿三层化:快照 {} 槽 × {}B/条(布局 epoch {epoch})· 共享宿主总池 {:.1}MiB",
+                    dev.pool.snap_capacity(),
+                    dev.pool.snap_bytes(),
+                    b.snap_host_budget() as f64 / 1048576.0
+                );
+            }
         }
         // **磁盘层接线 + 启动回加载**(S6;用户 2026-10-19):配置给配额与目录 ⇒
         // 接盘(**一层一个总池**：KV 与快照共享)+ **扫目录回填账**(内容惰性读:
@@ -2123,7 +2205,14 @@ pub(crate) async fn into_running<D: DeviceClient>(
         boot,
         ingress: crate::running::Ingress::new(),
         memory: crate::running::Memory::new(bank, crate::draft_ring::DraftRuntime::new(gdn_rows)),
-        device: crate::running::DeviceSet::new(dev, peer),
+        device: match link {
+            Some(l) => crate::running::DeviceSet::new_pipeline(dev, peer.ok_or_else(
+                || ModelError::EngineInvariant {
+                    what: "into_running: 给了 StageLink 但 peer 缺席".into(),
+                },
+            )?, l),
+            None => crate::running::DeviceSet::new(dev, peer),
+        },
         telemetry: crate::running::Telemetry::new(),
         #[cfg(test)]
         fault_drop_restore_after_plan: false,
@@ -2182,6 +2271,9 @@ fn fleet_faces(
 pub(crate) struct RankDev<D: DeviceClient> {
     /// 装载期事实(只读)
     pub(crate) boot: RankBoot,
+    /// **段角色**（PP；单卡/TP = `Whole`）。执行面（prefill/decode/verify）
+    /// 按它决定入口（ids vs 4 条流）与出口（head vs 流）。
+    pub(crate) role: owl_models::layers::qwen4::StageRole,
     /// **当前求值相位**(`env.phase` 的可变部分)。
     ///
     /// 为什么单独立出来:整份 `EnvProvider` 只在 `phase` 上可变 —— 其余
@@ -2191,6 +2283,15 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) phase: owl_models::env::EvalPhase,
     /// 状态块池(KV/GDN/快照;按 dims 分配)
     pub(crate) pool: StatePool,
+    /// **解释器跨 eval 块池**（2026-12-16 持久化）。
+    ///
+    /// 旧口径 = 每次 eval 新建（`EvalCtx::Owned`）⇒ 每个 prefill chunk 七十多
+    /// 次**真分配**（`cuMemAllocAsync` 是流序的 = 每次都把主机扣到设备追上）。
+    /// 解释器是递归 boxed future ⇒ 每次真往返要重 poll 整条链（代价 ≈ 往返数 ×
+    /// 链深）⇒ 主机时间被放大成一个 eval 的量级。跨 chunk 复用 ⇒ 真分配 ≈ 0。
+    ///
+    /// 零 = 关（该 rank 退回旧口径）。
+    pub(crate) interp_pool: Option<owl_models::interpreters::planner::BlockPool>,
     /// 图族(捕获完成 / eager 降级;每 rank 自成一族)
     pub(crate) graphs: GraphFleet<D>,
     /// 引擎级 spec 运行态(模式/深度/草稿器)
@@ -2801,6 +2902,13 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
         face,
         SpecBootInput {
             depth_raw: cfg.knobs.draft.depth,
+            // **PP 首段**（2026-12-16 M5）：只持 spec 骨架（depth + verify 图），
+            // 不持草稿器；草稿/head/接受在末段。逐步收紧见 spec_runtime 注。
+            staged_first: rm
+                .model
+                .as_any()
+                .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+                .is_some_and(|m| m.stage_role() == owl_models::layers::qwen4::StageRole::First),
             family: cfg.knobs.draft.family,
             dflash2_dir: cfg.knobs.draft.dflash2_dir.as_deref(),
             mtp_dir: rm.mtp_dir.as_deref(),
@@ -3303,6 +3411,13 @@ impl PleShare {
     }
 }
 
+/// **两 rank 的池预算交换**（`watch` 双向；取 min）。
+///
+/// 用途两处，语义相同 —— “两侧必须拿到同一份池几何”：
+/// - **TP**：交换池前 `free`（两 rank 页宽/预算取 min，块表共享）；
+/// - **Layer Split（PP，2026-12-13 B1）**：交换**候选 `nb`**
+///   （`StatePool::plan_nb` 的产物；两段取 min 后再 `alloc_nb`，
+///   这样同一个块号在两段都合法）。
 pub(crate) struct TpPoolShare {
     tx: tokio::sync::watch::Sender<Option<u64>>,
     rx: tokio::sync::watch::Receiver<Option<u64>>,
@@ -3316,13 +3431,13 @@ impl TpPoolShare {
         (Self { tx: tx0, rx: rx1 }, Self { tx: tx1, rx: rx0 })
     }
 
-    async fn exchange(&mut self, free: u64) -> Result<u64> {
+    pub(crate) async fn exchange(&mut self, v: u64) -> Result<u64> {
         self.tx
-            .send(Some(free))
-            .map_err(|_| ModelError::Msg("TP 池协调:对端已退出".into()))?;
+            .send(Some(v))
+            .map_err(|_| ModelError::Msg("池协调:对端已退出".into()))?;
         loop {
-            if let Some(v) = *self.rx.borrow() {
-                return Ok(v.min(free));
+            if let Some(other) = *self.rx.borrow() {
+                return Ok(other.min(v));
             }
             self.rx
                 .changed()
@@ -3342,6 +3457,10 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     mut pool_share: Option<TpPoolShare>,
     mut ple_share: Option<PleShare>,
     t_run: std::time::Instant,
+    role: owl_models::layers::qwen4::StageRole,
+    // **PP 的 nb 等化**：两段各 plan_nb → 交换取 min → alloc_nb（块号共享）。
+    // TP/单卡传 None（TP 仍是交换 free 的老路）。
+    mut pp_nb: Option<TpPoolShare>,
 ) -> Result<RankDev<DeviceHandle<D>>> {
     boot_knobs_check(cfg, tp.as_ref())?;
     // **纯配置门前移**（F-01）：`boot_kvmem_check` 只读 knobs，必须在
@@ -3432,17 +3551,52 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     phase.mark(&mut face, "pre-pool settle").await;
     // **池骨架 = `Pool` 类**(boot 相位;不加这个上下文就会落“未分类”桶 ——
     // 可见但无用)。作用域 RAII:块分配途中任何早退都会还原上下文。
+    // **PP 的池页数等化**（2026-12-13 M2）：本段先按自己的免费显存/层表算
+    // 候选 nb，与对端交换取 min，再按 min 分配 —— 这样同一个块号在两段都合法。
+    let pp_nb = match pp_nb.as_mut() {
+        None => None,
+        Some(share) => {
+            let planned = StatePool::plan_nb(
+                dims,
+                &rm.spec.layer_types,
+                &rm.spec.layer_windows,
+                &plan,
+                cfg.prefill_chunk,
+            )?;
+            let nb = share.exchange(planned as u64).await? as usize;
+            eprintln!(
+                "[pp-pool] 本段候选 nb={planned} 页 → 两段取 min = {nb} 页（role={role:?}）"
+            );
+            Some(nb)
+        }
+    };
     let mut pool = {
         let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
-        StatePool::alloc(
-            &mut face,
-            dims,
-            &rm.spec.layer_types,
-            &rm.spec.layer_windows,
-            &plan,
-            cfg.prefill_chunk,
-        )
-        .await?
+        match pp_nb {
+            Some(nb) => {
+                StatePool::alloc_nb(
+                    &mut face,
+                    dims,
+                    &rm.spec.layer_types,
+                    &rm.spec.layer_windows,
+                    &plan,
+                    cfg.prefill_chunk,
+                    nb,
+                )
+                .await?
+            }
+            None => {
+                StatePool::alloc(
+                    &mut face,
+                    dims,
+                    &rm.spec.layer_types,
+                    &rm.spec.layer_windows,
+                    &plan,
+                    cfg.prefill_chunk,
+                )
+                .await?
+            }
+        }
     };
     // **Qwen4 的额外状态面**（QSA indexer cache + PLE conv 状态）：
     // 与主 KV/GDN 池同相位挂上 —— 派生真源 = `qwen4_extra_state`，
@@ -3734,6 +3888,8 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             tok,
             knobs: &cfg.knobs,
             planned_slab_mb: planned_graph_slab_mb(cfg, &spec),
+            // 段角色由调用方给（单卡/TP = Whole；PP 首/末段）。
+            role,
         },
         t_run,
     )
@@ -3777,6 +3933,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     boot_post_check(&spec, &graphs, &*rm.model)?;
     let boot_env = env;
     Ok(RankDev {
+        role,
         boot: RankBoot {
             vlm: rm.vlm,
             model: rm.model,
@@ -3794,6 +3951,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         tower_graphs: VlmTowerGraphs::default(),
         logit_dump: crate::perf::logit_dump::LogitDump::from_cfg(&cfg.knobs.logit_dump),
         pool,
+        interp_pool: (boot_env.interp.block_pool_bytes > 0).then(|| {
+            owl_models::interpreters::planner::BlockPool::new(boot_env.interp.block_pool_bytes)
+        }),
         graphs,
     })
 }
@@ -3831,5 +3991,20 @@ mod boot_trim_io_tests {
         assert!(!a.exists(), "计划内文件必须删");
         assert!(b.exists(), "计划外文件绝不能动");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pool_share_tests {
+    use super::TpPoolShare;
+
+    /// **池预算交换取 min**（2026-12-13 B1）：TP 交换 free、PP 交换候选 nb，
+    /// 两侧拿到的必须是同一个（较小的）值 —— 块号共享的前提。
+    #[tokio::test]
+    async fn exchange_is_min_on_both_sides() {
+        let (mut a, mut b) = TpPoolShare::pair();
+        let (ra, rb) = tokio::join!(a.exchange(64), b.exchange(48));
+        assert_eq!(ra.expect("a"), 48);
+        assert_eq!(rb.expect("b"), 48);
     }
 }
