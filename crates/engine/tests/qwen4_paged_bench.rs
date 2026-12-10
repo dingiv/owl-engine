@@ -223,7 +223,7 @@ fn paged_bench() {
                     )
                     .await
                     .expect("TP2 assemble");
-                    let mut running: owl_engine::Engine<_> = tp.run().expect("run");
+                    let mut running: owl_engine::Engine<_> = tp.run().await.expect("run");
                     for (pi, prompt) in prompts.iter().enumerate() {
                         let sid = (pi + 1) as u64;
                         let _ = owl_shared::metrics::with_metrics_store(|s| s.mark_epoch());

@@ -121,7 +121,7 @@ async fn run_mode(
     let tp = owl_engine::TpEngine::assemble(vec![e0, e1], vec![l0, l1])
         .await
         .expect("TP2 装配");
-    let mut running: owl_engine::Engine<_> = tp.run().expect("run");
+    let mut running: owl_engine::Engine<_> = tp.run().await.expect("run");
     let (_, turn) = running
         .submit_session_ex(Some(1), PROMPT, MAX_NEW, true)
         .expect("submit");

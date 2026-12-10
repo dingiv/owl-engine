@@ -105,7 +105,7 @@ async fn drive(
     tp: TpEngine<owl_cuda::GpuClient>,
     sid: u64,
 ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
-    let mut r = tp.run()?;
+    let mut r = tp.run().await?;
     assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
     let (sid, turn) = r.submit_session_ex(Some(sid), PROMPT, MAX_NEW, true)?;
     let prompt_len = r

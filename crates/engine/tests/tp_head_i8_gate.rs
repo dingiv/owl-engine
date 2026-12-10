@@ -247,7 +247,7 @@ async fn run_arm(
         }
         sp0.head_vocab
     };
-    let mut r = tp.run().expect("TP2 进执行态");
+    let mut r = tp.run().await.expect("TP2 进执行态");
     assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
     let opts = tp_opts();
     eprintln!(

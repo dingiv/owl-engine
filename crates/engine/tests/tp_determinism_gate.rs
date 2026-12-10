@@ -258,7 +258,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
     for (label, chunk, pc) in groups {
         eprintln!("[g8a] ══ 装配档 {label}(prefill_chunk = {chunk};前缀缓存 = {pc})══");
         let tp = assemble(oa, ob, &dir, chunk, pc).await;
-        let mut r = tp.run().expect("TP2 进执行态");
+        let mut r = tp.run().await.expect("TP2 进执行态");
         assert!(r.device.has_peer(), "TP2 执行态必须带 peer 束");
 
         let mut arms: Vec<Arm> = Vec::new();
