@@ -319,6 +319,16 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "Qwen4 MTP extend: 草稿池缺席".into(),
             })?;
+        // **本会话的草稿链是不是新建的**（`mtp_block_table` 为空）。
+        //
+        // ⚠️ 判据必须在 `table_for_session` **之前**取：那一步会 `ensure_mtp_for_len`
+        // / `commit_mtp_table` 把表直接写进会话账（`crates/store/src/session/
+        // sessions.rs`）⇒ 之后再看「表是否为空」永远为 false（2026-12-14 评审
+        // 定谳：旧写法把 2026-12-13 的 carry 清零修复整个废掉了）。
+        let fresh_chain = bank
+            .session(sid)
+            .map(|s| s.mtp_block_table.is_empty())
+            .unwrap_or(true);
         // 页链：覆盖到 base+rows-1（含）⇒ token 数 = base+rows
         io.bt = crate::draft::mtp::chain::table_for_session(
             bank,
@@ -364,13 +374,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 实测同 boot 内同一 prompt：先跑代码 0.932、再跑中文后变 0.882
         // （目标输出逐位不变 ⇒ 脏的只是草稿）；跨 boot 的 0.932/0.855 同源。
         //
-        // 判据 = **本会话的草稿链是新建的**（`mtp_block_table` 为空）：此时草稿
-        // 与上一任会话没有任何关系，carry 必须从 0 起步；显式会话的第二轮起
-        // 保留链（carry 是上一轮的尾，本来就该继承）。
-        let fresh_chain = bank
-            .session(sid)
-            .map(|s| s.mtp_block_table.is_empty())
-            .unwrap_or(true);
+        // 判据 = **本会话的草稿链是新建的**（`fresh_chain`，在领页之前取；见上）：
+        // 此时草稿与上一任会话没有任何关系，carry 必须从 0 起步；显式会话的
+        // 第二轮起保留链（carry 是上一轮的尾，本来就该继承）。
         if fresh_chain {
             // `compressed`（[nb, states, 1, idx_dim] 的压缩组键）同样是池内常驻、
             // 逐页复用：本会话只写自己覆盖到的组，未覆盖的组是上一任会话的键 ⇒

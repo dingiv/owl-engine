@@ -261,8 +261,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let mut pages = pages;
         // **verify 带宽上限**:只裁 verify 读的页链尾部;decode 仍用完整工作集。
         let verify_cap = self.boot.cfg.knobs.verify_view_tokens;
-        let _ = crate::exec::coverage::cap_view_pages(&mut pages, page, verify_cap);
-        let view_cap_tokens = pages.len().saturating_mul(page);
+        // 返回值 = 裁后的页数（不可失败；直接用它算容量，不另算一遍）
+        let pages_len = crate::exec::coverage::cap_view_pages(&mut pages, page, verify_cap);
+        let view_cap_tokens = pages_len.saturating_mul(page);
         if pages.len() > nb {
             return Err(ModelError::Msg(format!(
                 "spec verify 视图超容量:{} 页 > 池 {nb}(pos={last};选中 {}),\
@@ -1158,16 +1159,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 用**匹配点之后的内容**整块接管草稿（与来源无关：stored / MTP / dumb 都算）。
         // 判据 = `is_strong`（match_len ≥ lookup_nstrong）或 `agree`（首猜与 MTP 一致）。
         let mut drafts = drafts;
-        {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static ONCE: AtomicBool = AtomicBool::new(true);
-            if ONCE.swap(false, Ordering::Relaxed) {
-                eprintln!(
-                    "[lookup] acquire_drafts 到达：spec_rt.lookup={} depth={} drafts={:?}",
-                    self.device.dev.spec_rt.lookup, depth, drafts
-                );
-            }
-        }
         if self.device.dev.spec_rt.lookup && depth > 0 {
             if let Some(p) = self.lookup_for_tail(&[])? {
                 let cfg = crate::exec::lookup::LookupCfg::from_runtime(&self.device.dev.spec_rt);

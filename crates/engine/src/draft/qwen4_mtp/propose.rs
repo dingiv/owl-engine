@@ -6,9 +6,44 @@
 use owl_iface::contract::{Bytes, DeviceClient, ModelError};
 use owl_models::TensorOps;
 
-use super::forward::{DraftStep, qwen4_draft_io};
+use super::forward::{DraftStep, Qwen4DraftIo, qwen4_draft_io};
 use super::{QWEN4_MTP_CHAIN_SKIP, Qwen4MtpDrafter, pad_drafts};
 use crate::Result;
+
+/// **链步的压缩组门**（W6 落地前的临时替代；首轮链步与轮末链步**共用这一份**）。
+///
+/// 链行若正好是某个压缩组的末位，`prepare_compress` 会把这一组（含链行的脏 K）
+/// 写死 ⇒ `QWEN4_MTP_CHAIN_SKIP = true` 档必须跳过该步；门关（现役）时照写并记
+/// `spec.qwen4mtp.chain.dirty`（可观测的污染率）。
+///
+/// 为什么要收成一处（2026-12-14 评审）：同一判据原来在两个消费点各写一份
+/// （连 `mcnt` 都一行不差），W6 一旦动它就要改两处 —— 典型的"改甲漏乙"面。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChainGate {
+    /// 照写（本行不在压缩组末位）
+    Write,
+    /// 照写，但这一组会被脏 K 封口（计数用）
+    WriteDirty,
+    /// 跳过本步（`QWEN4_MTP_CHAIN_SKIP` 档的组末位）
+    Skip,
+}
+
+fn chain_gate(io: &Qwen4DraftIo, chain_pos: usize) -> ChainGate {
+    chain_gate_with(io.qcfg.compress, chain_pos, QWEN4_MTP_CHAIN_SKIP)
+}
+
+/// 纯函数形态（单测锛）：`compress` 来自草稿 QSA 几何、`skip` = 编译期开关。
+fn chain_gate_with(compress: usize, chain_pos: usize, skip: bool) -> ChainGate {
+    let compress = compress.max(1);
+    if !(chain_pos + 1).is_multiple_of(compress) {
+        return ChainGate::Write;
+    }
+    if skip {
+        ChainGate::Skip
+    } else {
+        ChainGate::WriteDirty
+    }
+}
 
 impl<D: DeviceClient> crate::running::Engine<D> {
     /// **首轮草稿**（turn 内还没有 verify 产物）：吃 prefill 末 chunk 的
@@ -90,16 +125,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             res = Some(r);
             tok
         };
-        // 链步（depth>1）：位置 pos+1, pos+2, …；压缩组门同轮末路
+        // 链步（depth>1）：位置 pos+1, pos+2, …；压缩组门 = 族内唯一判据
         for j in 1..depth {
             let chain_pos = pos + j;
-            if (chain_pos + 1) % io.qcfg.compress == 0 {
-                if QWEN4_MTP_CHAIN_SKIP {
+            match chain_gate(&io, chain_pos) {
+                ChainGate::Skip => {
                     crate::exec::mcnt("spec.qwen4mtp.chain.skip", 1);
                     break;
                 }
-                // 门关：照写 ⇒ 这一组会带草稿 K 封口（可观测的污染率）
-                crate::exec::mcnt("spec.qwen4mtp.chain.dirty", 1);
+                ChainGate::WriteDirty => {
+                    // 门关：照写 ⇒ 这一组会带草稿 K 封口（可观测的污染率）
+                    crate::exec::mcnt("spec.qwen4mtp.chain.dirty", 1);
+                }
+                ChainGate::Write => {}
             }
             let tk = *drafts.last().ok_or_else(|| ModelError::EngineInvariant {
                 what: "Qwen4 MTP 首轮链步: 缺上一步草稿".into(),
@@ -123,9 +161,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let hv = TensorOps::of_block(prev.id, io.dtype, vec![prev_rows, io.cols])
                     .slice_view((prev_rows - 1) * io.cols, vec![1, io.cols]);
                 let (t, r) = self.qwen4_mtp_steps(&st, &io, &hv, &[tk], chain_pos).await?;
-                if graph_ok {
-                    unreachable!()
-                }
                 // eager 的接力根块要还（图档的 res_hc 是图槽）
                 let face = self.device.dev.graphs.session.face_mut();
                 face.free(&[prev.id]).await?;
@@ -141,7 +176,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 face.free(&[r.id]).await?;
             }
         }
-        pad_drafts(&mut drafts, depth);
+        pad_drafts(&mut drafts, depth)?;
         crate::exec::mcnt("spec.qwen4mtp.first.real", 1);
         Ok(drafts)
     }
@@ -262,14 +297,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 what: "Qwen4 MTP: 链步缺上一步草稿".into(),
             })?;
             let chain_pos = fp + step;
-            // **压缩组门**（W6 的替代）：链行若是某 group 的末位，
-            // `prepare_compress` 会把这一组写死（含链行的脏 K）。
-            if (chain_pos + 1) % io.qcfg.compress == 0 {
-                if QWEN4_MTP_CHAIN_SKIP {
+            // **压缩组门**（W6 的替代；判据见 `chain_gate`，与首轮链步同源）
+            match chain_gate(&io, chain_pos) {
+                ChainGate::Skip => {
                     crate::exec::mcnt("spec.qwen4mtp.chain.skip", 1);
                     break;
                 }
-                crate::exec::mcnt("spec.qwen4mtp.chain.dirty", 1);
+                ChainGate::WriteDirty => {
+                    crate::exec::mcnt("spec.qwen4mtp.chain.dirty", 1);
+                }
+                ChainGate::Write => {}
             }
             let Some(gres) = graph_res.as_ref() else {
                 // 图档缺席（eager 路）：照旧吃 eval 出来的根块
@@ -302,9 +339,47 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let face = self.device.dev.graphs.session.face_mut();
             face.free(&[old.id]).await?;
         }
-        let _ = graph_res;
-        pad_drafts(&mut drafts, depth);
+        // `graph_res` 是图输出槽（持久块，跨回放有效）—— 调用方只读不 free，
+        // 这里不需要（也不能）丢弃/归还。
+        drop(graph_res);
+        pad_drafts(&mut drafts, depth)?;
         crate::exec::mcnt("spec.qwen4mtp.rounds", 1);
         Ok(drafts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChainGate, chain_gate_with};
+
+    /// 压缩组门：组末位才触发（`(pos+1) % compress == 0`）。
+    #[test]
+    fn chain_gate_marks_group_tail_only() {
+        // compress = 4 ⇒ 位置 3、7、11 是组末位
+        for pos in 0..12usize {
+            let want_tail = (pos + 1) % 4 == 0;
+            assert_eq!(
+                chain_gate_with(4, pos, false) == ChainGate::WriteDirty,
+                want_tail,
+                "pos={pos}"
+            );
+        }
+    }
+
+    /// 门开 = 组末位跳过；门关（现役）= 照写但记脏。
+    #[test]
+    fn chain_gate_skip_vs_dirty() {
+        assert_eq!(chain_gate_with(4, 3, true), ChainGate::Skip);
+        assert_eq!(chain_gate_with(4, 3, false), ChainGate::WriteDirty);
+        // 非组末位两档一致（跳过只发生在组末位）
+        assert_eq!(chain_gate_with(4, 4, true), ChainGate::Write);
+        assert_eq!(chain_gate_with(4, 4, false), ChainGate::Write);
+    }
+
+    /// compress = 0 = 几何失守：按 1 处理（绝不做 `% 0`）。
+    #[test]
+    fn chain_gate_tolerates_zero_compress() {
+        assert_eq!(chain_gate_with(0, 0, false), ChainGate::WriteDirty);
+        assert_eq!(chain_gate_with(0, 0, true), ChainGate::Skip);
     }
 }

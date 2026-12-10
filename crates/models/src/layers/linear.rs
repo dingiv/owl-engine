@@ -732,14 +732,15 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
 
 /// **dense g32 bank 的白名单**（构造期一次定形；`QuantPlan::W4A16Awq` 专用）。
 ///
-/// 只给“marlin 在它上面浪费”的小矩阵留：判据 = 自研 v2 核的形状前提
-/// (`rows % 32 == 0`、`cols % 256 == 0`、`groups % 8 == 0`) + 地址白名单。
+/// 判据 = **decode 分派档**（[`dense_decode_arm_of`]）+ 自研 v2 核的形状前提
+/// (`rows % 32 == 0`、`cols % 256 == 0`、`groups % 8 == 0`)。
 ///
-/// 为什么不用“out·in ≤ 阈值”通用判据：实测 `hc down`(256×8192) 虽然小，
-/// 但只有 8 个输出 tile（列向 8192 级流水）⇒ 我们 22.8 µs vs marlin 16.1
-/// **反而慢**（需 k-split 另立项）；能稳定赢的是 **n 向宽、k 小**的
-/// `hc up`(8192×256)：3.8 vs 9.0 µs（`moe_expert_down_bench`）。
-/// ⇒ 白名单按**键义**列举（新增消费者必须先上单元台量）。
+/// 历史（别弄反）：最早只给 `hc up`（n 向宽、k 小）留 g32 —— 因为 `hc down`
+/// (256×8192) 只有 8 个输出 tile，22.8 µs vs marlin 16.1 反而更慢。
+/// 2026-12-10 的 `dense_w4_gemv_bench` 把判据细化成**按 m 分档**（`DenseDecodeArm`）
+/// ⇒ 白名单扩成“分派档不是 `None` 的全都要”，因为那些档在 **m=1** 上确实赢
+/// marlin，m>8 时由 `use_g32` 的 m 门回落 marlin（双 bank）。
+/// 新增消费者仍须先上单元台量（本函数是全仓唯一入口）。
 fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     let shapes_ok =
         out_dim.is_multiple_of(32) && in_dim.is_multiple_of(256) && (in_dim / 32).is_multiple_of(8);
@@ -1118,12 +1119,33 @@ impl Linear {
         self.gguf_ty
     }
 
-    /// 装载态判据（HC 等「组合件」的 is_loaded 用）：主权重在位即可；
-    /// 量化档的派生槽由装载期一次成对写入（见 `Linear::layout`）。
+    /// 装载态判据（HC 等「组合件」的 is_loaded 用）—— **按臂回答**。
+    ///
+    /// 各臂声明的槽不同：f16 臂只有 `w`；W4 marlin 臂是 `qw/sc/(zs)/ws/ctmp`；
+    /// g32 臂是 `g32_bank.{q,s,z}`（+双 bank 档的 marlin 三件）；W8A16 臂是
+    /// `i8q/i8s`（**`w` 不声明**，见 `layout_arm` 的“f16 备份退役”）。
+    /// 旧实现只看 `self.w.is_loaded()` ⇒ 量化层（g32 / i8 / marlin）恒报 false
+    /// （2026-12-14 评审：接口失真，一旦有人拿它当“层在不在”判据就静默走空）。
     pub fn is_loaded(&self) -> bool {
+        if let (Some(q), Some(s)) = (&self.i8q, &self.i8s) {
+            return q.is_loaded() && s.is_loaded();
+        }
+        if let Some(g) = &self.g32_bank {
+            if self.g32_live.load(std::sync::atomic::Ordering::Relaxed) {
+                return g.q.is_loaded() && g.s.is_loaded() && g.z.is_loaded();
+            }
+        }
+        if let Some(qw) = &self.qw {
+            return qw.is_loaded() && self.sc.as_ref().is_some_and(|s| s.is_loaded());
+        }
         self.w.is_loaded()
     }
 
+    /// **主权重**声明（f16 臂的真身）。
+    ///
+    /// ⚠️ 量化臂（g32 / W8A16 / W4 marlin）**不声明 `w`** ⇒ 本函数只对 f16 臂
+    /// 有意义，量化层调它只能拿到未声明槽（毒化）。需要“本层权重在不在”
+    /// 用 [`Self::is_loaded`]；需要块型用 [`Self::gguf_ty`]。
     pub fn weight_decl(&self) -> TensorOps {
         self.w.decl()
     }
@@ -1583,7 +1605,12 @@ impl Linear {
             .iter()
             .product::<usize>()
             .max(1);
-        let use_g32 = self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
+        // **激活面事实进判据**（2026-12-14 评审）：g32 核只吃 2 维 F16 激活。
+        // 旧实现把它放在核选择**之后**当毒化门 ⇒ BF16 草稿域 / 3 维激活会
+        // **整层毒化**，而不是回落下面本来就在场的 marlin 臂。
+        let g32_act_ok = xs.dtype() == Dtype::F16 && xs.shape().len() == 2;
+        let use_g32 = g32_act_ok
+            && self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
             && match self.dense_decode_arm {
                 DenseDecodeArm::AllM => true,
                 DenseDecodeArm::GemvOnly => m_any == 1,

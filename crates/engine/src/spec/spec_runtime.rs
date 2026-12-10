@@ -389,10 +389,6 @@ impl SpecRuntime {
         self.dflash_mask_token
     }
 
-    pub(crate) fn has_drafter(&self) -> bool {
-        self.drafter.is_some()
-    }
-
     pub(crate) fn q_cfg_warned(&self) -> bool {
         self.q_cfg_warned
     }

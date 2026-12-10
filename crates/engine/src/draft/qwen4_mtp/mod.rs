@@ -46,8 +46,11 @@
 //! # 回滚
 //!
 //! `depth=1` 时每轮写的行**全是要被保留的**（下一轮从新的 F 起写，旧行不被读）⇒
-//! 不需要 rollback。`depth>1` 的链步会把 KV 写到"未来位置"，部分接受后必须回退
-//! （W6 未做）⇒ 目前**响亮拒**，不赌"反正会被覆盖"。
+//! 不需要 rollback。`depth>1` 的链步会把 KV 写到"未来位置"，部分接受后**理论上**
+//! 应回退，而 W6 未做 —— 现役做法是**照写 + 只污染草稿层**：链行落在压缩组末位时
+//! 记 `spec.qwen4mtp.chain.dirty`（`QWEN4_MTP_CHAIN_SKIP = false` 档，见下方常量注），
+//! 目标输出恒由全表 target 验证 ⇒ 最坏后果是草稿变差，不是错答案。
+//! （旧注写「目前**响亮拒**」—— 那是 M1 前的形态，已与实现不符。）
 
 use std::sync::Arc;
 
@@ -74,11 +77,20 @@ mod propose;
 /// 首请求级 `CUDA_ERROR_ILLEGAL_ADDRESS`（2026-12-14 定谳：只在「m<depth 且链步被
 /// 压缩组门跳过」的下一轮触发）。重复末位草稿是安全的：那一行的 target argmax 仍是
 /// **target 自己的预测**，被接受也只是多提交一个正确 token（同 `dumb` 档），不产出错误文本。
-fn pad_drafts(drafts: &mut Vec<u32>, depth: usize) {
-    let fill = drafts.last().copied().unwrap_or(0);
+fn pad_drafts(drafts: &mut Vec<u32>, depth: usize) -> Result<()> {
+    // **空表 = 错误**（2026-12-14 评审）：本函数只负责「补齐」，连一枚真草稿都没出
+    // 说明上游链步/首步逻辑错了 —— 旧实现静默补 `token 0`（合法 id，不炸但也不可
+    // 观测）。这里响亮拒，让「上游坏了」与「上游没草稿」不再混为一谈。
+    let fill = drafts
+        .last()
+        .copied()
+        .ok_or_else(|| ModelError::EngineInvariant {
+            what: format!("Qwen4 MTP: 链步零草稿（要补到 depth={depth}）"),
+        })?;
     while drafts.len() < depth {
         drafts.push(fill);
     }
+    Ok(())
 }
 
 /// **A3 短族**（`true` = 允许"预测到下一轮会被后缀接管"时把链步归零）。
@@ -354,5 +366,34 @@ impl Drafter for Qwen4MtpDrafter {
         _acc: &AcceptOut,
     ) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **补齐**：短了按末位真草稿补（不是 0 / 不是 u32::MAX）。
+    #[test]
+    fn pad_drafts_fills_with_last_real_draft() {
+        let mut d = vec![7u32, 11];
+        pad_drafts(&mut d, 4).expect("补齐");
+        assert_eq!(d, vec![7, 11, 11, 11], "补的是末位真草稿");
+        // 已经够长 = 恒等（不截断：截断归共享层 `spec.draft.len_fix`）
+        let mut long = vec![1u32, 2, 3];
+        pad_drafts(&mut long, 2).expect("不补");
+        assert_eq!(long, vec![1, 2, 3], "够长不动");
+    }
+
+    /// **空表 = 响亮拒**（旧实现静默补 token 0）。
+    #[test]
+    fn pad_drafts_rejects_empty() {
+        let mut empty: Vec<u32> = Vec::new();
+        let e = pad_drafts(&mut empty, 3).expect_err("空表必须报错");
+        assert!(
+            matches!(e, ModelError::EngineInvariant { .. }),
+            "应为 EngineInvariant，得 {e:?}"
+        );
+        assert!(empty.is_empty(), "报错不改入参");
     }
 }

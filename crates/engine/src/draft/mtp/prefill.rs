@@ -46,13 +46,8 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::RankDev<D> {
         let t_all = std::time::Instant::now();
         // 非本族早退(无链式 extend;草稿塔的 KV 走它自己的 encode 路)
         // —— 门必须先于 blocks_mtp 预留(mtp 账房非 mtp 模式 = 0 块)
-        if !self
-            .spec_rt
-            .drafter
-            .as_ref()
-            .map(|d| d.as_mtp().is_some())
-            .unwrap_or(false)
-        {
+        // 判据 = 族内唯一谓词 `present()`（不在本文件重写一份）
+        if !present(&self.spec_rt) {
             return Ok(());
         }
         let d = self.pool.geom.dims;
@@ -65,7 +60,18 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::RankDev<D> {
                 what: "MTP KV 池句柄缺席(draft 档位不一致)".into(),
             })?;
         let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
-        let tokens: Vec<u32> = ids[1..=t_rows].to_vec();
+        // **行配对的前置事实**：`ids[1..=t_rows]` 要吃本 chunk 的 1..=t_rows 位
+        // ⇒ 至少要 t_rows+1 枚 token。旧实现直接切片（不满足就 panic）；
+        // Qwen4 族对同一事实返回 `Result`，这里对齐。
+        let tokens: Vec<u32> = ids
+            .get(1..=t_rows)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!(
+                    "27B MTP extend: ids {} 枚不够覆盖 1..={t_rows}（行配对越界）",
+                    ids.len()
+                ),
+            })?
+            .to_vec();
         let tok_t = TensorOps::from_host(
             Dtype::F32,
             vec![t_rows],

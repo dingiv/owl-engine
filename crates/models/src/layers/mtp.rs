@@ -223,8 +223,20 @@ impl MtpPredictor {
         env: crate::env::EnvProvider,
         attn_v2: Option<crate::module::AttnV2Scratch>,
     ) -> TensorOps {
-        assert_eq!(mtp_kvs.len(), k, "mtp 链缓冲数 = k");
-        assert_eq!(pos_t.len(), k, "pos 表数 = k");
+        // **契约五**：描述层不返回 `Result` —— 前置事实失守 ⇒ **响亮毒化**
+        // （引擎侧 `is_poisoned()` 当场变 `EngineInvariant`）。2026-12-14 评审：
+        // 原为 `assert_eq!`（长驻服务里等于 panic）。
+        if mtp_kvs.len() != k || pos_t.len() != k {
+            return TensorOps::poisoned(
+                crate::tensor::Dtype::F16,
+                vec![k.max(1), 1],
+                format!(
+                    "MTP propose: 链缓冲 {} / pos 表 {} ≠ 步数 {k}",
+                    mtp_kvs.len(),
+                    pos_t.len()
+                ),
+            );
+        }
         let mut tok = anchor_token.clone();
         let mut h = anchor_hidden.clone();
         let mut drafts: Vec<TensorOps> = Vec::with_capacity(k);
@@ -280,7 +292,17 @@ impl MtpPredictor {
         extend_bt8: Option<&TensorOps>,
     ) -> TensorOps {
         let m1 = tokens.shape[0];
-        assert_eq!(hiddens.shape[0], m1, "extend 行数 = token 数");
+        // **契约五**：前置事实失守 ⇒ 响亮毒化（非 panic），同 `propose` 注。
+        if m1 == 0 || hiddens.shape[0] != m1 {
+            return TensorOps::poisoned(
+                crate::tensor::Dtype::F16,
+                vec![1 + chain.len(), 1],
+                format!(
+                    "MTP propose_ext: token 行 {m1} / hidden 行 {} 不匹配（且必须 ≥ 1）",
+                    hiddens.shape[0]
+                ),
+            );
+        }
         // extend 批行(prefill 形;fi=None → paged/naive,MTP 层专用)
         let mut ctx = crate::module::ForwardCtx::attn_prefill(
             m1,

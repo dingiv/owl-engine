@@ -5,10 +5,10 @@
 use super::*;
 use crate::draft::{Drafter, RoundSpec};
 
-/// **A3 短族 propose 的紧急开关**（2026-12-14）：`true` = 后缀预测接管时，
-/// 轮末 MTP propose 只跑 `extend`（chain = 0），草稿由 suffix 铺满。
-/// 预测判据是纯函数 `LookupProposal::takeover_expected`（单测锚）。
-const PROPOSE_SHORT: bool = true;
+// ⚠️ M4 起，"A3 短族"的开关不在本文件：判据与铺面全在族内
+// （`draft/qwen4_mtp/mod.rs::PROPOSE_SHORT` + `draft/qwen4_mtp/propose.rs`），
+// 运行期旋钮 = `spec.lookup_skip_propose`。旧常量（已删）留在这里会变成
+// 第二个“看起来是开关、实际无人读”的口子（2026-12-14 评审）。
 
 impl<D: DeviceClient> crate::running::Engine<D> {
     /// spec 轮准备半：快照、草稿、verify 块与采样账；不做 target verify。
@@ -297,8 +297,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .await?
             };
         let t_verify = t_v;
-        if prof {
-            owl_shared::log_info!("spec-prof", "pos={pos} verify={:?}", t0.unwrap().elapsed());
+        // `t0` 只在 `prof` 档存在（`prof.then(Instant::now)`）—— 两者同源，
+        // 这里用 `if let` 而不是 `unwrap`（判据显式，不给 panic 留口）。
+        if let Some(t0) = t0 {
+            if prof {
+                owl_shared::log_info!("spec-prof", "pos={pos} verify={:?}", t0.elapsed());
+            }
         }
         // **相位归因**（2026-11-27 P2）：accept（采样/AL/降档账）与 finish 总耗
         // 进 metrics（纯宿主时钟；/debug/metrics 读均值）。`batch` 分档，避免
