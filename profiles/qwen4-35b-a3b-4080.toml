@@ -45,27 +45,20 @@ ttft_on_expire = "ignore"
 # Qwen4-35B-A3B-Dflash2：5 层 BF16 草稿，taps [19,23,27,31,35]，mask 248077；
 # verify 需要图（[cuda] graph = true）。
 #
-# **depth 7 → 3（2026-12-14，4080/GGUF 同族实测，逐核账见
-# `docs/devlog/spec/dflash2-design.md` §九）**：DFlash2 的 verify 行数恒 =
-# `depth+1`，而 verify 成本是**分档**的（不是每行线性）：
-#   3 行 10.48 / 4 行 10.55 / 5 行 11.13 / 8 行 13.18 ms
-# 而块草稿的边际接受在 Qwen4 上很快饱和（d4→d7 多 3 行只换 0.04 枚 ⇒ −13% t/s）。
-# ⇒ 第 4 行几乎免费且 AL 换得多（d2→d3：+0.12 ms 换 +0.20 tok）⇒ 固定最优点在 **d3**；
-#   d4 起开始亏（d3 6.44 / d4 6.61 / d5 6.94 / d7 6.50~6.94 ms/token，随语料）。
+# **2026-12-17 定档：depth 5 + lookup**（tap 口径修好后的重测；旧账「固定 d3 / d4 起亏」
+# 是错口径下的结论，已作废）。4080/AWQ，256 out，p50，`prefix_cache=false`：
+#   math   d3 3.60 → **d5 3.25 ms/tok**（277 → 308 t/s；depth 单独 −8%，lookup 再 −2%）
+#   prose  12-prompt 均摊：d3 3.79 / d5 3.75 ms/tok（打平）
+# 账 = roadmap.local/2026-12-17-DFlash2-tap口径与语料分档.md
 draft = "dflash2"
-depth = 3
-# **不开接受账阶梯（2026-12-14 实测否掉）**：DFlash 的 verify 成本是**分档**的 ——
-# 3 行 10.48 ≈ 4 行 10.55（差 0.02~0.07 ms），5 行 11.13，8 行 13.18。
-# 第 4 行几乎免费，却换回 AL +0.2（54tok 语料）/+0.7（4.4k 语料）⇒ 降到 d2 纯亏
-# （实测 (2,3) 自适应：54tok prose 6.52 → 固定 d3 6.44；4.4k 上 d2 6.97 vs d3 4.99）。
-# 机制本身已验通（阶梯升降 + 图桶切换都正常，无形状错），留给真有行成本阶梯的族。
+depth = 5
+# **不开接受账阶梯**：DFlash 的 verify 行成本是同档线性的（2026-12-17 实测 0.68 ms/行），
+# 没有「第 N 行突然便宜」的分档可利用；阶梯在 12-14 的 (2,3) A/B 里还伤过 prose（−1.3%）。
+# 机制保留（阶梯升降 + 图桶切换都验通），留给真有行成本断点的族（MTP 链步 0.94 ms/步）。
 adaptive_depth = false
 depth_min = 0
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
-lookup = false
-# 上一条的下一刀（未实测，验过再开）：GGUF 档 `lookup = true` 实测 AL 1.23→1.48
-# （强后缀接管 ~26% 轮次，语言无关）。AWQ 档同一份引擎代码，但没在本卡跑过。
-# lookup = true
+lookup = true
 depth_max = 0
 lookup_widen_min = 0
 
@@ -78,6 +71,10 @@ gemm = "fp8"
 
 [cuda]
 graph = true
+# DFlash2 草稿图捕获 arena（**每张图**的上限；开机预留 = n_plain × slab + 批 verify 档）。
+# 2026-12-17 实测（d5，GGUF 4080）：48 爆（捕获 slab 耗尽）/ **0（=64 兜底）刚好** /
+# 96 留余量（预留 480 MiB、实际捕获 418）。d7 要 192；改 depth 时一起调。
+capture_slab_mb = 96
 
 [store]
 vram_budget = 0.98

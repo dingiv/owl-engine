@@ -59,13 +59,18 @@ admission_on_full = "reject"
 ttft_on_expire = "ignore"
 
 [spec]
+# DFlash2 图态投机（TP2 草稿双 rank 路）。
+#
+# **2026-12-17 定档：depth 5 + lookup**。本档未在 3090-TP2 重测；依据 = 4080/AWQ 同族
+# （math d3 3.60 → d5 3.25 ms/tok、prose 12-prompt 均摊打平）+ 行动成本模型（d5 = argmin）。
+# 账 = roadmap.local/2026-12-17-DFlash2-tap口径与语料分档.md
 draft = "dflash2"
-# **depth 7 → 3（2026-12-14）**：同 4080 档的理由（DFlash2 的 verify 行数 =
-# depth+1，Qwen4 上块接受率饱和 ⇒ 深档纯付 verify 钱；账见
-# `docs/devlog/spec/dflash2-design.md` §九）。本档未在 3090-TP2 重测。
-depth = 3
+# **2026-12-17 定档：depth 3 → 5**。本档未在 3090-TP2 重测；依据 = 4080/AWQ 同族
+# 实测（math d3 3.60 → d5 3.25 ms/tok、prose 12-prompt 均摊打平）+ 行成本模型
+# （d5 = argmin，盈亏线 0.21）。账见 roadmap.local/2026-12-17-DFlash2-tap口径与语料分档.md
+depth = 5
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
-lookup = false
+lookup = true
 # TP2 草稿双 rank 路（草稿 spec/权重按本 rank 分片 + 草稿池几何按分片 hkv）
 tp_draft = true
 depth_max = 0
@@ -82,6 +87,10 @@ decode_arm = "owlv2"
 verify_arm = "owlv2"
 [cuda]
 graph = true
+# DFlash2 草稿图捕获 arena（**每张图**的上限；开机预留 = n_plain × slab + 批 verify 档）。
+# 2026-12-17 实测（d5，GGUF 4080）：48 爆（捕获 slab 耗尽）/ **0（=64 兜底）刚好** /
+# 96 留余量（预留 480 MiB、实际捕获 418）。d7 要 192；改 depth 时一起调。
+capture_slab_mb = 96
 
 [store.moe]
 enabled = true

@@ -97,11 +97,22 @@ impl Loadable for Qwen4Mixer {
     }
 }
 
-/// Qwen4 DFlash2 tap：**完成层输出**的 4 条 HC stream 求均值。
+// ── DFlash2 tap 口径 ──────────────────────────────────────────────────────
+/// Qwen4 DFlash2 tap：**第 k+1 层 sub-block 输入**（`attn_hc.mix` 的单流输出）。
 ///
-/// SGLang Qwen4 capture 补丁（`qwen38-dflash2-capture.patch`）原文：
-/// `unflatten(-1, (hc, hidden)).mean(dim=-2)` —— 草稿是在“4 stream 均值”
-/// 上训练的；用单条 stream 或 final HC mix 都会让 AL 静默塌陷。
+/// 口径来源与实测（2026-12-17，4080/GGUF，见 roadmap.local
+/// `2026-12-17-DFlash2-tap口径与语料分档.md`）：
+/// * 参考实现 `repos/qwen4_fast`（Qwen4+DFlash2，`avg_accept 4.41`）在
+///   `k_df_capture_tap_iq` 里抓的是 layer loop 里的 `d_mixed` —— 即
+///   attention/GDN 支路的 HC mix 输出，而非层输出残差流的均值。
+/// * 旧口径（第 k 层输出 4 条 stream 均值；曾按 `qwen38-dflash2-capture.patch`
+///   的 `mean(dim=-2)` 注释实现）实测全面更差：math AL 3.20 vs **4.15**、
+///   ms/tok 4.19 vs **3.23**；prose AL 1.89 vs **2.07**。
+/// * 两种口径都**不影响 target**（taps 只喂草稿），差异全在 AL。
+const TAP_FROM_ATTN_MIX: bool = true;
+
+/// **旧口径（负结果，保留可复现）**：第 `layer` 层输出 4 条 HC stream 的算术均值。
+/// 只在 `TAP_FROM_ATTN_MIX = false` 时使用；实测全面更差（见上）。
 fn mean_hc_streams(streams: &[TensorOps], hidden: usize, layer: usize) -> TensorOps {
     if streams.is_empty() {
         return TensorOps::poisoned(
@@ -203,7 +214,7 @@ impl Qwen4DecoderLayer {
 
     /// 4-stream 前向。返回新的 4 条 `[T,H]` stream。
     pub fn forward_streams(&self, streams: &[TensorOps], ctx: &ForwardCtx) -> Vec<TensorOps> {
-        self.forward_streams_impl(streams, ctx, None)
+        self.forward_streams_impl(streams, ctx, None).0
     }
 
     /// 4-stream 前向 + QSA selection（其它 mixer 忽略 selection）。
@@ -215,6 +226,20 @@ impl Qwen4DecoderLayer {
         valid: &TensorOps,
     ) -> Vec<TensorOps> {
         self.forward_streams_impl(streams, ctx, Some((selection, valid)))
+            .0
+    }
+
+    /// 4-stream 前向 + **本层 attention/GDN 支路的 `mixed` 输入**（DFlash2 tap 用）。
+    ///
+    /// `mixed` = `attn_hc.mix(streams)` 的单流输出，即本层 sub-block 的输入
+    /// （sglang `qwen4_exp` 的 aux hidden capture / `repos/qwen4_fast` 的
+    /// `d_mixed` 同义）。返回 `(新 streams, mixed)`。
+    pub fn forward_streams_mixed(
+        &self,
+        streams: &[TensorOps],
+        ctx: &ForwardCtx,
+    ) -> (Vec<TensorOps>, Option<TensorOps>) {
+        self.forward_streams_impl(streams, ctx, None)
     }
 
     fn forward_streams_impl(
@@ -222,30 +247,33 @@ impl Qwen4DecoderLayer {
         streams: &[TensorOps],
         ctx: &ForwardCtx,
         qsa_selection: Option<(&TensorOps, &TensorOps)>,
-    ) -> Vec<TensorOps> {
+    ) -> (Vec<TensorOps>, Option<TensorOps>) {
         if streams.len() != self.attn_hc.hc() {
-            return (0..self.attn_hc.hc())
-                .map(|_| {
-                    TensorOps::poisoned(
-                        streams
-                            .first()
-                            .map(|s| s.dtype)
-                            .unwrap_or(crate::contract::Dtype::F16),
-                        vec![
+            return (
+                (0..self.attn_hc.hc())
+                    .map(|_| {
+                        TensorOps::poisoned(
                             streams
                                 .first()
-                                .and_then(|s| s.shape().first().copied())
-                                .unwrap_or(0),
-                            self.hidden,
-                        ],
-                        format!(
-                            "Qwen4DecoderLayer: streams {} ≠ hc {}",
-                            streams.len(),
-                            self.attn_hc.hc()
-                        ),
-                    )
-                })
-                .collect();
+                                .map(|s| s.dtype)
+                                .unwrap_or(crate::contract::Dtype::F16),
+                            vec![
+                                streams
+                                    .first()
+                                    .and_then(|s| s.shape().first().copied())
+                                    .unwrap_or(0),
+                                self.hidden,
+                            ],
+                            format!(
+                                "Qwen4DecoderLayer: streams {} ≠ hc {}",
+                                streams.len(),
+                                self.attn_hc.hc()
+                            ),
+                        )
+                    })
+                    .collect(),
+                None,
+            );
         }
 
         let attn = self.attn_hc.mix(streams, ctx);
@@ -257,14 +285,17 @@ impl Qwen4DecoderLayer {
             None => self.mixer.forward(&attn.mixed, ctx),
         };
         let Some(attn_inj) = attn.injection else {
-            return vec![
-                TensorOps::poisoned(
-                    attn.mixed.dtype,
-                    attn.mixed.shape().to_vec(),
-                    "Qwen4DecoderLayer: attention HC 缺 injection（最终 mixer 不能当层内 HC）",
-                );
-                self.attn_hc.hc()
-            ];
+            return (
+                vec![
+                    TensorOps::poisoned(
+                        attn.mixed.dtype,
+                        attn.mixed.shape().to_vec(),
+                        "Qwen4DecoderLayer: attention HC 缺 injection（最终 mixer 不能当层内 HC）",
+                    );
+                    self.attn_hc.hc()
+                ],
+                None,
+            );
         };
         // **F1a（2026-12-10）**：`attn.combine4` 与 `mlp.mix` 的 4-stream norm
         // 合成一发（一个 CTA 拥有 (token, stream) 整行 ⇒ combine 结果不回读）。
@@ -281,16 +312,22 @@ impl Qwen4DecoderLayer {
         };
         let ffn_out = self.ffn.forward(&ffn_hc.mixed, ctx);
         let Some(ffn_inj) = ffn_hc.injection else {
-            return vec![
-                TensorOps::poisoned(
-                    ffn_hc.mixed.dtype,
-                    ffn_hc.mixed.shape().to_vec(),
-                    "Qwen4DecoderLayer: MLP HC 缺 injection",
-                );
-                self.mlp_hc.hc()
-            ];
+            return (
+                vec![
+                    TensorOps::poisoned(
+                        ffn_hc.mixed.dtype,
+                        ffn_hc.mixed.shape().to_vec(),
+                        "Qwen4DecoderLayer: MLP HC 缺 injection",
+                    );
+                    self.mlp_hc.hc()
+                ],
+                None,
+            );
         };
-        self.mlp_hc.combine(&after_attn, &ffn_out, &ffn_inj)
+        (
+            self.mlp_hc.combine(&after_attn, &ffn_out, &ffn_inj),
+            Some(attn.mixed),
+        )
     }
 }
 
@@ -976,8 +1013,11 @@ impl Qwen4Model {
         self.forward_streams_ple_taps(ids, ctx, ple, &[]).0
     }
 
-    /// 4-stream 主干 + 可选 DFlash2 taps：在**完成层输出**处按
-    /// `tap_ids` 收集 `mean(4 streams)`（SGLang Qwen4 capture 同义）。
+    /// 4-stream 主干 + 可选 DFlash2 taps。
+    ///
+    /// 口径 = **第 k+1 层的 `attn_hc.mix` 输出**（`attn.mixed`，本层 sub-block 的
+    /// 单流输入）；附带的 `TAP_FROM_ATTN_MIX = false` 分支是旧“4 流均值”口径，
+    /// 只留作可重复的负结果对比（定论见 [`TAP_FROM_ATTN_MIX`] 注释）。
     fn forward_streams_ple_taps(
         &self,
         ids: &TensorOps,
@@ -996,7 +1036,21 @@ impl Qwen4Model {
             if let Some(pr) = self.paged.as_ref() {
                 sub.paged = pr.layers.get(li);
             }
-            streams = layer.forward_streams(&streams, &sub);
+            let (next_streams, mixed) = layer.forward_streams_mixed(&streams, &sub);
+            streams = next_streams;
+            // tap（attn_mix 口径）：id `k` 在第 `k+1` 层取（li ≥ 1）。
+            if TAP_FROM_ATTN_MIX && li >= 1 {
+                if let Some(pos) = tap_ids.iter().position(|id| *id + 1 == li) {
+                    taps[pos] = Some(match mixed {
+                        Some(m) => m.tag(format!("L{li}.mix")),
+                        None => TensorOps::poisoned(
+                            Dtype::F16,
+                            vec![ctx.tokens, self.hidden],
+                            format!("Qwen4Model: tap L{} 的 attn_mix 缺失", li - 1),
+                        ),
+                    });
+                }
+            }
             // 诊断探针：`100+li` = **注入前**的四流之和（定位"注入本身"是否产
             // 非有限；L4 定谳用：曾据此把 rank 差异钉在 conv 支路上）。
             if let Some(pos) = tap_ids.iter().position(|&v| v == 100 + li) {
@@ -1038,8 +1092,10 @@ impl Qwen4Model {
             }
             let tag = format!("L{li}.{}", if layer.is_full() { "qsa" } else { "gdn" });
             streams = streams.into_iter().map(|s| s.tag(tag.clone())).collect();
-            if let Some(pos) = tap_ids.iter().position(|id| *id == li) {
-                taps[pos] = Some(mean_hc_streams(&streams, self.hidden, li));
+            if !TAP_FROM_ATTN_MIX {
+                if let Some(pos) = tap_ids.iter().position(|id| *id == li) {
+                    taps[pos] = Some(mean_hc_streams(&streams, self.hidden, li));
+                }
             }
             if layer.is_full() {
                 kvi += 1;
@@ -1115,9 +1171,9 @@ impl Qwen4Model {
     /// 末层 4-stream 残差在 **final mixer 之前** 展平成 `[T, hc*H]`
     /// （stream-major：`h[t, c*H + i] = stream_c[t, i]`）。
     ///
-    /// 为什么不能用 `taps`：DFlash2 的 taps 是**stream 均值**（`hc_stream_mean`），
-    /// 而 MTP 的 `hnorm` 要逐 stream 各自归一后再拼（`graph_mtp` 的硬事实）——
-    /// 用均值会把 4 条流的信息压成 1 条，数值全错。
+    /// 为什么不能用 `taps`：DFlash2 的 taps 是**单流**（第 k+1 层 `attn_hc.mix` 输出，
+    /// 每 tap 一张 `[T,H]`），而 MTP 的 `hnorm` 要逐 stream 各自归一后再拼
+    /// （`graph_mtp` 的硬事实）—— 单流会把 4 条流的信息压成 1 条，数值全错。
     ///
     /// 返回 `(last_hidden, h_hc)`：第一个与 [`Self::last_hidden`] 逐位相同
     /// （同一条前向的两个出口），第二个是 MTP 的输入。
@@ -1193,6 +1249,22 @@ impl Qwen4Model {
             );
         }
         let (streams, taps) = self.forward_streams_ple_taps(ids, ctx, ctx.ple, tap_ids);
+        {
+            // 一次性 boot 标记：tap 口径必须可观测（错口径 = AL 静默塌陷）。
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                owl_shared::log_info!(
+                    "boot",
+                    "DFlash2 tap 口径 = {}（ids={:?}）",
+                    if TAP_FROM_ATTN_MIX {
+                        "attn_mix(第 k+1 层 sub-block 输入)"
+                    } else {
+                        "stream_mean(第 k 层输出 4 流均值)"
+                    },
+                    tap_ids
+                );
+            });
+        }
         let last = self.final_hidden_from_streams(&streams, ctx.tokens, ctx);
         (last, taps)
     }
