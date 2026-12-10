@@ -62,11 +62,20 @@ extern "C" __global__ void owl_ho_wait(
     }
     const unsigned long long t0 = owl_ho_timer_ns();
     unsigned int spins = 0u;
-    // 无符号差值 < 0x8000_0000 ⇒ got < seq（允许跳到 seq 之后：绝不卡死）
-    while ((unsigned int)(owl_ho_ld_acquire_u32(flags + idx) - (unsigned int)seq) >=
-           0x80000000u) {
-        if (++spins > 4096u) {
-            __nanosleep(200u);
+    // **退避口径（2026-12-16 定谳）**：`flags` 在消费者一侧是**对端显存的别名**
+    // ⇒ 每次探测都是一条跨卡 PCIe 读（~1–2 µs），而生产者的 4 条流正用同一条
+    // 链路往槽里写。原来要热抢 4096 次（= 前 4~8 ms 全速抢链路）才睡 200 ns，
+    // 等待方和生产方互相拖慢（实测末段卡 `owl_ho_wait` 40 ms / 7 发）。
+    // 现在：首 8 次连抢（保证"刚到"的命中延迟最短），之后每 **1 µs** 才探一次
+    //（探测率降 ~1000×，唤醒延迟仍 ≤1 µs，相对多 ms 的等待可忽略）。
+    // 命中判定不变：无符号差值 < 0x8000_0000 ⇒ got >= seq（允许跳到之后：绝不卡死）。
+    for (;;) {
+        const unsigned int got = owl_ho_ld_acquire_u32(flags + idx);
+        if ((unsigned int)(got - (unsigned int)seq) < 0x80000000u) {
+            return;  // acquire 已在本轮完成 ⇒ 数据可见性成立
+        }
+        if (++spins > 8u) {
+            __nanosleep(1000u);
         }
         if (owl_ho_timer_ns() - t0 > timeout_ns) {
             owl_ho_st_release_u32(err, 1u);

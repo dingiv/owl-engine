@@ -534,12 +534,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             (seq, (seq as usize - 1) % 4, p.cap_rows, 5_000_000_000u64)
         };
         let hc = self.p2p().ready_own[slot].len();
-        // ① **先冲队首**（两拍滞后的那个 chunk）：它的 release 必须在本 chunk
-        //    的 `wait release(slot, seq−2)` 之前发出去，否则自旋等到 5 s 超时。
+        // ① **先冲队首**（一拍滞后的那个 chunk）：它的 release 必须在本 chunk
+        //    的 `wait release(slot, seq−4)` 之前发出去，否则自旋等到 5 s 超时。
         // **末块也要冲**：末块的槽要等的是 chunk c−2 的 release，那一发正是本次
         // 队首要冲的（少了这一步 = 自旋 5 s 超时，实测 avg 882 就是它）。
+        //
+        // **顺序定谳（2026-12-16 实测）**：试过把它挪到首段**之后**（让首段设备
+        // 先开跑），结果**更慢** 82.5 → 92.4 ms/chunk（每 chunk `call` 多 7~10 ms）——
+        // 稳态下"等末段背压"这段时间里主机本来也无事可做，而首段设备想跑也跑不动
+        // （它一拍的输入要在末段之后才产出）⇒ 保持「先冲末段，再发首段」。
         if self.device.pp_pending.len() >= 2 {
+            let _t_ff = std::time::Instant::now();
             let _ = self.pp_p2p_flush_front(id, false).await?;
+            mrec("pp.p2p.flushfront", _t_ff.elapsed());
         }
         if t > cap_rows {
             return Err(ModelError::EngineInvariant {
@@ -558,7 +565,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 flag_timeout,
             )
             .map_err(|e| ModelError::Msg(format!("pp p2p: wait_msg: {e}")))?;
+            let _t_wr = std::time::Instant::now();
             self.device.dev.graphs.session.face_mut().launch(msg).await?;
+            mrec("pp.p2p.waitrel", _t_wr.elapsed());
         }
         // ② 首段：入队（出口 = 4 条流）
         let mut hc_blocks: Vec<owl_iface::contract::Bytes> = Vec::new();
@@ -602,23 +611,36 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         // ③ 首段：把出口抄进**自己的**槽（本卡 D2D，≈305 GB/s）→ publish ready
         let nbytes = t * hidden * 2;
+        let _t_cp = std::time::Instant::now();
         {
             let dsts: Vec<_> = self.p2p().ready_own[slot].clone();
-            for (s, b) in hc_blocks.iter().enumerate() {
-                let dst = dsts[s].clone();
-                self.device
-                    .dev
-                    .graphs
-                    .session
-                    .face_mut()
-                    .copy_block_at(b, 0, &dst, 0, nbytes)
-                    .await?;
-            }
             let flags = self.p2p().ready_flags_own.clone();
-            let msg =
-                owl_kernels::client::handoff::publish_msg(&flags, slot, seq)
-                    .map_err(|e| ModelError::Msg(format!("pp p2p: publish_msg: {e}")))?;
-            self.device.dev.graphs.session.face_mut().launch(msg).await?;
+            let copies: Vec<(owl_iface::contract::Bytes, usize, owl_iface::contract::Bytes, usize, usize)> =
+                hc_blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(s, b)| (b.clone(), 0usize, dsts[s].clone(), 0usize, nbytes))
+                    .collect();
+            let msg = owl_kernels::client::handoff::publish_msg(&flags, slot, seq)
+                .map_err(|e| ModelError::Msg(format!("pp p2p: publish_msg: {e}")))?;
+            let face = self.device.dev.graphs.session.face_mut();
+            // **先把排着的发射冲给服务端**（`flush` 本身**非阻塞** —— `Batch` 的
+            // ack 也挂账）⇒ 信道 FIFO 保证「首段全部 launch 在本拍搬运之前」。
+            // 不冲的话，`submit` 型命令会**越过**尚未提交的攒批 ⇒ 顺序错。
+            face.flush().await?;
+            // **搬运不等回执**（2026-12-16）：服务端单派发线程正在执行首段的整批
+            // launch，任何 `submit` 的 ack 都要排在它后面 —— 实测这一等 = 50.9 ms
+            // （chunk 墙钟的一半）。搬运本身与数据同流 FIFO，publish 紧随其后也
+            // 同流 ⇒ 末段的 `wait ready` 自旋才是真正的同步点。
+            let _t1 = std::time::Instant::now();
+            face.copy_batch_queued(&copies).await?;
+            mrec("pp.p2p.copies", _t1.elapsed());
+            // **publish 也走攒批**（`launch().await` 会等 ack，而服务端此刻正忙着
+            // 执行首段那一整批 launch —— 实测把 50 ms 从 copy 原封不动搬到 puvlish）。
+            let _t2 = std::time::Instant::now();
+            face.queue(owl_iface::command::Command::Launch { msg })?;
+            face.flush().await?;
+            mrec("pp.p2p.publish", _t2.elapsed());
         }
         // ④ 建**别名叶**（本 chunk 行数），交给滞后队列
         let leaves: Vec<owl_models::TensorOps> = {
@@ -731,6 +753,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .face_mut()
                 .launch(msg)
                 .await?;
+            mrec("pp.p2p.waitready", _t_wrdy.elapsed());
         }
         let tail = self.pp_flush_stage1(&prev, is_last).await?;
         {
