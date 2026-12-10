@@ -114,7 +114,7 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     pub qwen4_mtp: Vec<Option<GraphPlan<D>>>,
     /// **草稿步的子集头**（2026-12-13 W22；`None` = 用全表头）。
     /// 捕获期烘进 `qwen4_mtp` 图的闭包；eager 路从这里取。
-    pub qwen4_head_subset: Option<crate::draft::qwen4_mtp::DraftHeadSubset>,
+    pub qwen4_head_pick: Option<crate::draft::qwen4_mtp::DraftHeadPick>,
 }
 /// **臂事实**(2026-10-19 审查):boot 自证行原先只报"**面**登记"(`FI 节点登记=true`),
 /// 而**臂**由 models 侧顺序决定 —— 两者可以不一致(实测:flavor `verify_fi=true`
@@ -641,9 +641,9 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
         }
         // ③b.3 **草稿子集头**（W22）：图捕获**之前**建好（图要把它烘进去）。
-        let mut qwen4_head_subset: Option<crate::draft::qwen4_mtp::DraftHeadSubset> = None;
+        let mut qwen4_head_pick: Option<crate::draft::qwen4_mtp::DraftHeadPick> = None;
         if boot.spec.is_qwen4_mtp() {
-            qwen4_head_subset =
+            qwen4_head_pick =
                 Self::build_draft_head_subset(&mut session, &boot).await?;
         }
         // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：`t = m+1`，
@@ -662,7 +662,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     &boot,
                     t0,
                     t,
-                    qwen4_head_subset.as_ref(),
+                    qwen4_head_pick.as_ref(),
                 )
                 .await?;
                 if g.is_some() {
@@ -916,7 +916,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             dflash,
             dflash_select,
             qwen4_mtp,
-            qwen4_head_subset,
+            qwen4_head_pick,
         })
     }
 
@@ -3003,8 +3003,10 @@ impl<D: DeviceClient> GraphFleet<D> {
     async fn build_draft_head_subset(
         session: &mut GraphPlan<D>,
         boot: &FleetBoot<'_>,
-    ) -> Result<Option<crate::draft::qwen4_mtp::DraftHeadSubset>> {
-        use crate::draft::qwen4_mtp::{DraftHeadSubset, select_draft_vocab};
+    ) -> Result<Option<crate::draft::qwen4_mtp::DraftHeadPick>> {
+        use crate::draft::qwen4_mtp::{
+            DraftHeadI8Subset, DraftHeadPick, DraftHeadSubset, select_draft_vocab,
+        };
         let q4 = match boot
             .model
             .as_any()
@@ -3020,12 +3022,17 @@ impl<D: DeviceClient> GraphFleet<D> {
             owl_shared::log_info!("boot", "草稿子集头: mtp_draft_vocab=full ⇒ 用全表头");
             return Ok(None);
         }
-        let Some((head, ty, k)) = q4.embed.head_gguf() else {
-            owl_shared::log_info!("boot", "草稿子集头: 头表不是 GGUF 块槽 ⇒ 用全表头");
-            return Ok(None);
-        };
-        let (rows, row_bytes) = (head.shape()[0], head.shape()[1]);
+        // 头型分叉（两条存储形态，同一子集判据）：
+        // ① GGUF 块槽 ⇒ 拷块字节（`expert_gguf_gemm` 打分）
+        // ② int8 行量化头 ⇒ 拷 q 行 + s 行（`lm_head_i8_bank` 打分）
+        // 其它（f16/GGUF tied 无块槽…）⇒ 全表/前缀头，返回 None。
         let t0 = std::time::Instant::now();
+        let i8_head = if q4.embed.head_gguf().is_none() {
+            q4.embed.head_i8_parts()
+        } else {
+            None
+        };
+        let gguf_head = q4.embed.head_gguf();
         let Some(tok) = boot.tok else {
             return Ok(None);
         };
@@ -3054,70 +3061,210 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
         }
         let n_sub = ids.len();
-        let head_blk = match head.op() {
+        // **优先级**（唯一规范）：挑选行子集在场 ⇒ `[spec] mtp_head_rows` 不生效。
+        // 两条路都能省字节，但子集是"按内容选行"（中英都保住），前缀是"按 id 截断"
+        // （砍 CJK）⇒ 同时开时让子集赢，并**说出来**（不静默忽略配置）。
+        if boot.spec.mtp_head_rows() > 0 {
+            owl_shared::log_info!(
+                "boot",
+                "草稿子集头在场（{n_sub} 行）⇒ [spec] mtp_head_rows={} 不生效（挑选行优先）",
+                boot.spec.mtp_head_rows()
+            );
+        }
+        // ① **GGUF 块槽头**：拷块字节（原路，逐 run D2D）
+        if let Some((head, ty, k)) = gguf_head {
+            let (rows, row_bytes) = (head.shape()[0], head.shape()[1]);
+            let head_blk = match head.op() {
+                owl_models::ops::Op::Block { id } => {
+                    owl_iface::contract::Bytes::new(*id, 0, Dtype::U8, 2)
+                }
+                _ => {
+                    owl_shared::log_warn!("boot", "草稿子集头: 头表不是块叶 ⇒ 用全表头");
+                    return Ok(None);
+                }
+            };
+            let bank = session
+                .face_mut()
+                .alloc_uninit(Dtype::U8, n_sub * row_bytes, "qwen4.draft_head_subset")
+                .await?;
+            let bank_view = TensorOps::of_block(bank.id, Dtype::U8, vec![n_sub, row_bytes]);
+            {
+                let face = session.face_mut();
+                for (st, ln) in &runs {
+                    // 源 = 头表第 ids[*st] 行；目标 = bank 第 *st 行
+                    face.copy_block_at(
+                        &head_blk,
+                        ids[*st] as usize * row_bytes,
+                        &bank,
+                        *st * row_bytes,
+                        ln * row_bytes,
+                    )
+                    .await
+                    .map_err(|e| ModelError::EngineInvariant {
+                        what: format!(
+                            "草稿子集头: 拷行段失败 (id {} 起 {ln} 行): {e}",
+                            ids[*st]
+                        ),
+                    })?;
+                }
+            }
+            // 单槽区间常量块（`expert_gguf_gemm` 的 off = {0,1}）
+            let off = session
+                .face_mut()
+                .htod(
+                    Dtype::F32,
+                    &vec![2],
+                    &[0.0f32, 1.0]
+                        .iter()
+                        .flat_map(|f| f.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                    "qwen4.draft_head_off",
+                )
+                .await?;
+            eprintln!(
+                "[draft-head-subset] gguf-blocks {n_sub} 行 / {:.1} MiB（表 {rows} 行 {:.0} MiB 的 {:.0}%）、{}\
+                 段 D2D、{:.2}s",
+                (n_sub * row_bytes) as f64 / (1u64 << 20) as f64,
+                (rows * row_bytes) as f64 / (1u64 << 20) as f64,
+                100.0 * n_sub as f64 / rows as f64,
+                runs.len(),
+                t0.elapsed().as_secs_f32()
+            );
+            return Ok(Some(DraftHeadPick::Gguf(DraftHeadSubset {
+                bank: bank_view,
+                ty,
+                rows: n_sub,
+                row_to_id: ids,
+                off: TensorOps::of_block(off.id, Dtype::F32, vec![2]),
+                k,
+            })));
+        }
+        // ② **int8 行量化头**：拷 q 行（行主，k 字节）+ s 行（4 B）
+        let Some((q, s, hrows)) = i8_head else {
+            owl_shared::log_info!(
+                "boot",
+                "草稿子集头: 头表既不是 GGUF 块槽也不是 int8 行量化 ⇒ 用全表/前缀头"
+            );
+            return Ok(None);
+        };
+        let k = q.shape().last().copied().unwrap_or(0);
+        if hrows != q4.vocab_size() {
+            // 词表切档（TP 分片头）下标域不是全词表 ⇒ 本子集不适用（不猜）
+            owl_shared::log_warn!(
+                "boot",
+                "草稿子集头: int8 头行数 {hrows} ≠ 词表 {}（词表切档？）⇒ 用全表/前缀头",
+                q4.vocab_size()
+            );
+            return Ok(None);
+        }
+        if k == 0 || k != q4.embed().d_dim() {
+            owl_shared::log_warn!(
+                "boot",
+                "草稿子集头: int8 头行宽 {k} ≠ hidden {} ⇒ 用全表/前缀头",
+                q4.embed().d_dim()
+            );
+            return Ok(None);
+        }
+        let q_blk = match q.op() {
             owl_models::ops::Op::Block { id } => {
-                owl_iface::contract::Bytes::new(*id, 0, Dtype::U8, 2)
+                owl_iface::contract::Bytes::new(*id, 0, Dtype::I8, 2)
             }
             _ => {
-                owl_shared::log_warn!("boot", "草稿子集头: 头表不是块叶 ⇒ 用全表头");
+                owl_shared::log_warn!("boot", "草稿子集头: int8 头 q 不是块叶 ⇒ 用全表头");
                 return Ok(None);
             }
         };
-        let bank = session
+        let s_blk = match s.op() {
+            owl_models::ops::Op::Block { id } => {
+                owl_iface::contract::Bytes::new(*id, 0, Dtype::F32, 1)
+            }
+            _ => {
+                owl_shared::log_warn!("boot", "草稿子集头: int8 头 s 不是块叶 ⇒ 用全表头");
+                return Ok(None);
+            }
+        };
+        let q_bank = session
             .face_mut()
-            .alloc_uninit(Dtype::U8, n_sub * row_bytes, "qwen4.draft_head_subset")
+            .alloc_uninit(Dtype::I8, n_sub * k, "qwen4.draft_head_i8_q")
             .await?;
-        let bank_view = TensorOps::of_block(bank.id, Dtype::U8, vec![n_sub, row_bytes]);
+        let s_bank = session
+            .face_mut()
+            .alloc_uninit(Dtype::F32, n_sub, "qwen4.draft_head_i8_s")
+            .await?;
+        // 逐 run 拷 q（k B/行）与 s（4 B/行）：一条 `copy_batch`（段数 ~1e4 也一次往返）
+        let mut copies: Vec<(owl_iface::contract::Bytes, usize, owl_iface::contract::Bytes, usize, usize)> =
+            Vec::with_capacity(2 * runs.len());
+        for (st, ln) in &runs {
+            let row = ids[*st] as usize;
+            copies.push((q_blk.clone(), row * k, q_bank.clone(), *st * k, ln * k));
+            copies.push((
+                s_blk.clone(),
+                row * 4,
+                s_bank.clone(),
+                *st * 4,
+                ln * 4,
+            ));
+        }
+        session
+            .face_mut()
+            .copy_batch(&copies)
+            .await
+            .map_err(|e| ModelError::EngineInvariant {
+                what: format!("草稿子集头: int8 拷行段失败({} 段): {e}", copies.len()),
+            })?;
+        // **自检**（boot；2 行 × 2 块）：拷完逐字节比一次源/宿 ⇒ `copy_block/copy_batch`
+        // 的偏移或 dtype 口径错了会当场响亮失败，而不是训出一堆怪草稿后才归因。
         {
             let face = session.face_mut();
-            for (st, ln) in &runs {
-                // 源 = 头表第 ids[*st] 行；目标 = bank 第 *st 行
-                face.copy_block_at(
-                    &head_blk,
-                    ids[*st] as usize * row_bytes,
-                    &bank,
-                    *st * row_bytes,
-                    ln * row_bytes,
-                )
-                .await
-                .map_err(|e| ModelError::EngineInvariant {
-                    what: format!(
-                        "草稿子集头: 拷行段失败 (id {} 起 {ln} 行): {e}",
-                        ids[*st]
-                    ),
-                })?;
+            for (probe, idx) in [(0usize, 0usize), (n_sub - 1, n_sub - 1)] {
+                let src_row = ids[probe] as usize;
+                let mut want = vec![0u8; k];
+                face.dtoh_at(&q_blk, src_row * k, &mut want).await?;
+                let mut got = vec![0u8; k];
+                face.dtoh_at(&q_bank, idx * k, &mut got).await?;
+                if want != got {
+                    let first = want
+                        .iter()
+                        .zip(got.iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "草稿子集头: int8 q 拷行自检失败（子集第 {probe} 行 = id {src_row}，\
+                             首差字节 {first}: {:?} vs {:?}）",
+                            want[first], got[first]
+                        ),
+                    });
+                }
+                let mut want_s = vec![0u8; 4];
+                face.dtoh_at(&s_blk, src_row * 4, &mut want_s).await?;
+                let mut got_s = vec![0u8; 4];
+                face.dtoh_at(&s_bank, idx * 4, &mut got_s).await?;
+                if want_s != got_s {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "草稿子集头: int8 s 拷行自检失败（子集第 {probe} 行 = id {src_row}）"
+                        ),
+                    });
+                }
             }
         }
-        // 单槽区间常量块（`expert_gguf_gemm` 的 off = {0,1}）
-        let off = session
-            .face_mut()
-            .htod(
-                Dtype::F32,
-                &vec![2],
-                &[0.0f32, 1.0]
-                    .iter()
-                    .flat_map(|f| f.to_le_bytes())
-                    .collect::<Vec<u8>>(),
-                "qwen4.draft_head_off",
-            )
-            .await?;
         eprintln!(
-            "[draft-head-subset] {n_sub} 行 / {:.1} MiB（表 {rows} 行 {:.0} MiB 的 {:.0}%）、{}\
-             段 D2D、{:.2}s",
-            (n_sub * row_bytes) as f64 / (1u64 << 20) as f64,
-            (rows * row_bytes) as f64 / (1u64 << 20) as f64,
-            100.0 * n_sub as f64 / rows as f64,
+            "[draft-head-subset] i8-rows {n_sub} 行 / {:.1} MiB（头 {hrows} 行 {:.0} MiB 的 {:.0}%）、{}\
+             段 copy_batch、{:.2}s",
+            (n_sub * (k + 4)) as f64 / (1u64 << 20) as f64,
+            (hrows * (k + 4)) as f64 / (1u64 << 20) as f64,
+            100.0 * n_sub as f64 / hrows as f64,
             runs.len(),
             t0.elapsed().as_secs_f32()
         );
-        Ok(Some(DraftHeadSubset {
-            bank: bank_view,
-            ty,
+        Ok(Some(DraftHeadPick::I8(DraftHeadI8Subset {
+            q: TensorOps::of_block(q_bank.id, Dtype::I8, vec![n_sub, k]),
+            s: TensorOps::of_block(s_bank.id, Dtype::F32, vec![n_sub]),
             rows: n_sub,
             row_to_id: ids,
-            off: TensorOps::of_block(off.id, Dtype::F32, vec![2]),
             k,
-        }))
+        })))
     }
 
     /// **③b.4 Qwen4 内建 MTP 的草稿步图**（W20 §38.10；`t` = 本步行数 = m+1 ≤ depth+1）。
@@ -3138,7 +3285,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         boot: &FleetBoot<'_>,
         _t0: T,
         t: usize,
-        sub: Option<&crate::draft::qwen4_mtp::DraftHeadSubset>,
+        sub: Option<&crate::draft::qwen4_mtp::DraftHeadPick>,
     ) -> Result<Option<GraphPlan<D>>> {
         let pool = boot.pool;
         let dims = boot.dims;
@@ -3155,6 +3302,9 @@ impl<D: DeviceClient> GraphFleet<D> {
         let nb = pool.geom.nb;
         let cols = boot.spec.qwen4_mtp_h_cols();
         let vocab = boot.model.logits_vocab();
+        // **打分头前缀上限**（`[spec] mtp_head_rows`；0 = 全表）—— 图里烘成常量：
+        // 改档必须重捕（boot 期一次性事实，与 depth 同律）。
+        let head_rows = boot.spec.mtp_head_rows();
         let env = boot.spec.draft_env;
         let model = Arc::clone(&boot.model);
         let rope = boot.rope.clone();
@@ -3163,7 +3313,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             return Ok(None);
         };
         // 子集头随图捕获（`sub` 的 bank/off 都是持久块 ⇒ 图里烘死）
-        let sub_ref = sub.cloned();
+        let pick_ref = sub.cloned();
         let mut pins = vec![
             InputSlot::f16("h", t * cols).shape(vec![t, cols]),
             InputSlot::f32("tok_ext", t).rank1(),
@@ -3289,21 +3439,17 @@ impl<D: DeviceClient> GraphFleet<D> {
                 let out = mtp.forward_streams(&h, &e, &ctx)?;
                 let yw = out.y.shape()[1];
                 let last_y = out.y.slice_view((t - 1) * yw, vec![1, yw]);
-                // **子集头**（在时）：只给子集行打分，输出的是**子集下标**
-                // （host 侧用 `row_to_id` 映回 token）。与 eager 路同源。
-                let (logits, n_rows) = match sub_ref.as_ref() {
-                    Some(s) => {
-                        use owl_models::layers::moe::expert_gemm::{
-                            expert_gguf_gemm, gguf_quant_act_f16,
-                        };
-                        let xq = gguf_quant_act_f16(&last_y, 1, s.k);
-                        let y = expert_gguf_gemm(
-                            &s.bank, s.ty, &s.off, None, &xq, 1, s.rows, s.k, s.k, 1, 0, s.rows,
-                        );
-                        (y, s.rows)
-                    }
-                    None => (q4.embed().lm_head_matmul(&last_y, &env.gguf), vocab),
-                };
+                // **打分头**：唯一真源 = `draft_head_logits`（与 eager 路同源）。
+                // 子集在场的输出是**子集下标**（host 用 `row_to_id` 映回）；
+                // `mtp_head_rows > 0` 的前缀子集输出下标**直接是 token id**。
+                let (logits, n_rows) = crate::draft::qwen4_mtp::draft_head_logits(
+                    q4,
+                    pick_ref.as_ref(),
+                    &env.gguf,
+                    &last_y,
+                    head_rows,
+                    vocab,
+                );
                 let tok = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
                 sc.output("tok", &tok)?;
                 sc.output("res_hc", &out.h)

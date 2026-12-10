@@ -95,29 +95,17 @@ fn scales() -> Vec<f32> {
     s
 }
 
-/// 生产同一条发射路：`load_aot` + `launch`（几何取 driver）。
+/// 生产同一条发射路（样板由 `launch_aot!` 收口；本探针要逐位对拍 ⇒ 同步变体）。
 fn fire(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemm_f8w_a16_tc_mt_f16";
     let src = <owl_kernels::ops::elems::GemmF8wA16TcMtF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemm_f8w_a16_tc_mt_f16(ROWS, COLS, tokens);
-    exec.launch(
+    owl_macros::launch_aot!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        0,
-        &[
+        exec,
+        "owl_gemm_f8w_a16_tc_mt_f16",
+        src,
+        owl_kernels::driver::elems::gemm_f8w_a16_tc_mt_f16(ROWS, COLS, tokens),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -126,10 +114,8 @@ fn fire(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
             LaunchVal::I32(tokens as i32),
             LaunchVal::I32(NKB as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
-    res.stream.synchronize().expect("sync");
+        ]
+    );
 }
 
 /// 门 1：逐元素 `e4m3 × block scale × x` 的 f32 参考。
@@ -277,26 +263,15 @@ fn f8w_gemv_matches_cpu_reference() {
 
         let (pw, ps, px, py) = (res.ptr(w.id), res.ptr(s.id), res.ptr(x.id), res.ptr(y.id));
         use owl_kernels::contract::LaunchVal;
-        let entry = "owl_gemv_f8w_f16";
         let src = <owl_kernels::ops::elems::GemvF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-        let f = exec
-            .load_aot(
-                &mut res,
-                src,
-                entry,
-                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-            )
-            .expect("资产装载");
-        let pick = owl_kernels::driver::elems::gemv_f8w_f16(ROWS, COLS, tok);
-        exec.launch(
+        // 这一档 pick 的 smem 非 0（正好验证宏传 smem 的修复）
+        owl_macros::launch_aot!(
             &mut res,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-            &f,
-            entry,
-            pick.shape.grid,
-            pick.shape.block,
-            pick.shape.smem,
-            &[
+            exec,
+            "owl_gemv_f8w_f16",
+            src,
+            owl_kernels::driver::elems::gemv_f8w_f16(ROWS, COLS, tok),
+            [
                 LaunchVal::Ptr(pw),
                 LaunchVal::Ptr(ps),
                 LaunchVal::Ptr(px),
@@ -306,10 +281,8 @@ fn f8w_gemv_matches_cpu_reference() {
                 LaunchVal::I32(NKB as i32),
                 LaunchVal::I32(owl_kernels::driver::elems::gemv_f8w_qsplit(COLS) as i32),
                 LaunchVal::Ptr(py),
-            ],
-        )
-        .expect("发射");
-        res.stream.synchronize().expect("sync");
+            ]
+        );
         let got = res.take_u16(y.id);
 
         let mut max_ref = 0f32;

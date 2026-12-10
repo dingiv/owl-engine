@@ -37,22 +37,6 @@ use std::sync::Arc;
 /// 4080 SUPER 标称 HBM 峰值（GB/s，口径分母）
 const HBM_PEAK_4080: f64 = 736.0;
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, iters: usize, mut f: impl FnMut()) -> f64 {
-    for _ in 0..8 {
-        f();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            f();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
-    }
-    best
-}
 
 /// **冷态**计时：每次发射前先冲 L2（4080 = 64 MB）。
 ///

@@ -331,6 +331,22 @@ impl Embedding {
         }
     }
 
+    /// 头/表的 hidden 宽（= int8 头的行宽 `k`；子集 bank 的形状判据用）。
+    pub fn d_dim(&self) -> usize {
+        self.d_dim
+    }
+
+    /// **int8 头的两块 + 行数**（`q` [rows, k] I8 行主、`s` [rows] F32 per-row）。
+    ///
+    /// 消费者 = MTP 草稿的**挑选行子集**（`[spec] mtp_draft_vocab`；AWQ 档
+    /// `head_quant = rtn-int8-row`）—— 即 [`Self::head_gguf`] 的 int8 对位件。
+    /// `None` = 本档没有 int8 头（f16 / GGUF 块槽 / tied）。
+    pub fn head_i8_parts(&self) -> Option<(TensorOps, TensorOps, usize)> {
+        self.head_i8
+            .as_ref()
+            .map(|h| (h.q.decl(), h.s.decl(), h.rows))
+    }
+
     pub fn lm_head_matmul(&self, hidden: &TensorOps, arms: &crate::env::GgufEnv) -> TensorOps {
         self.lm_head_matmul_cap(hidden, arms, 0)
     }
@@ -358,28 +374,9 @@ impl Embedding {
                         format!("lm_head_matmul_cap: 子集头只接 m=1（得 tokens={tokens}）"),
                     );
                 }
-                let kern = match hidden.dtype {
-                    crate::tensor::Dtype::BF16 => crate::ops::SemanticKernel::GemvI8wBf16,
-                    crate::tensor::Dtype::F16 => crate::ops::SemanticKernel::GemvI8wF16,
-                    other => {
-                        return TensorOps::poisoned(
-                            hidden.dtype,
-                            vec![1, rows_cap],
-                            format!("lm_head_matmul_cap: 激活 dtype 只接 f16/bf16，得 {other:?}"),
-                        )
-                    }
-                };
-                let call = TensorOps::call(kern)
-                    .arg(&h.q.decl())
-                    .arg(&h.s.decl())
-                    .arg(hidden)
-                    .arg_i32(rows_cap as i32)
-                    .arg_i32(self.d_dim as i32);
-                let mt = owl_kernels::driver::elems::gemv_i8w_needs_tokens(rows_cap, self.d_dim, 1);
-                let call = if mt { call.arg_i32(1) } else { call };
-                return call
-                    .aux(&[rows_cap, self.d_dim, 1])
-                    .with_shape(hidden.dtype, vec![1, rows_cap]);
+                // 发射面 = `lm_head_i8_bank`（与前缀子集/挑选行子集**同一处**，
+                // 不许再写第二份参数表 —— 这是"两套规范"的坑类）。
+                return self.lm_head_i8_bank(&h.q.decl(), &h.s.decl(), rows_cap, hidden);
             }
         }
         // ⚠️ **分支键 = `lm_head.is_none()`(tied 事实),不是 `gguf_ty`**
@@ -527,6 +524,66 @@ impl Embedding {
                 None => hidden.matmul_nt(&self.w.decl()),
             },
         }
+    }
+
+    /// **int8 头的任意行 bank 打分**（m=1；`q` [rows,k] I8 + `s` [rows] F32）。
+    ///
+    /// 两个消费者：① `lm_head_matmul_cap` 的 **id 序前缀**子集（`[spec]
+    /// mtp_head_rows`，直接切原头的前 N 行）；② MTP 草稿的**挑选行子集**
+    /// （`[spec] mtp_draft_vocab`，boot 期把选中的行拷成紧凑 bank）。
+    /// 两者只差 bank 的来源，发射面必须是这一处（否则行宽/aux 口径漂移）。
+    ///
+    /// 语义：`y = (q · x) * s`，`q` 行序 = bank 行序；输出 `[1, rows]`。
+    /// `rows = q.shape()[0] = s.shape()[0]`（调用方保证；这里响亮拒）。
+    /// **只接 m=1**：多 token 的形状走主 [`Self::lm_head_matmul`] 的 GEMM 臂。
+    pub fn lm_head_i8_bank(
+        &self,
+        q: &TensorOps,
+        s: &TensorOps,
+        rows: usize,
+        hidden: &TensorOps,
+    ) -> TensorOps {
+        let sh = hidden.shape();
+        let tokens: usize = sh[..sh.len() - 1].iter().product();
+        if tokens != 1 {
+            return TensorOps::poisoned(
+                hidden.dtype,
+                vec![tokens, rows],
+                format!("lm_head_i8_bank: 子集头只接 m=1（得 tokens={tokens}）"),
+            );
+        }
+        if rows == 0 || q.shape().first().copied() != Some(rows) || s.shape()[0] != rows {
+            return TensorOps::poisoned(
+                hidden.dtype,
+                vec![1, rows.max(1)],
+                format!(
+                    "lm_head_i8_bank: 行数不一致（rows={rows}, q={:?}, s={:?}）",
+                    q.shape(),
+                    s.shape()
+                ),
+            );
+        }
+        let kern = match hidden.dtype {
+            crate::tensor::Dtype::BF16 => crate::ops::SemanticKernel::GemvI8wBf16,
+            crate::tensor::Dtype::F16 => crate::ops::SemanticKernel::GemvI8wF16,
+            other => {
+                return TensorOps::poisoned(
+                    hidden.dtype,
+                    vec![1, rows],
+                    format!("lm_head_i8_bank: 激活 dtype 只接 f16/bf16，得 {other:?}"),
+                )
+            }
+        };
+        let call = TensorOps::call(kern)
+            .arg(q)
+            .arg(s)
+            .arg(hidden)
+            .arg_i32(rows as i32)
+            .arg_i32(self.d_dim as i32);
+        let mt = owl_kernels::driver::elems::gemv_i8w_needs_tokens(rows, self.d_dim, 1);
+        let call = if mt { call.arg_i32(1) } else { call };
+        call.aux(&[rows, self.d_dim, 1])
+            .with_shape(hidden.dtype, vec![1, rows])
     }
 }
 

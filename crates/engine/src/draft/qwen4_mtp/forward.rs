@@ -16,7 +16,7 @@ use owl_models::model::CausalModel;
 use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
 use owl_models::TensorOps;
 
-use super::{DraftHeadSubset, Qwen4MtpDrafter};
+use super::{DraftHeadPick, Qwen4MtpDrafter};
 use crate::draft::common::KvStepRows;
 use crate::graph_plan::f32b;
 use crate::Result;
@@ -47,6 +47,9 @@ pub(super) struct DraftStep<'a> {
     pub(super) env: EnvProvider,
     pub(super) rope: &'a Rope,
     pub(super) tp: Option<&'a TpCtx>,
+    /// **打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
+    /// 与图档同源（`SpecRuntime::mtp_head_rows`）—— 图/eager 两条路必须同值。
+    pub(super) head_rows: usize,
 }
 
 /// **取草稿步的池面句柄**（`None` = 该池没有草稿 KV = 本档不是 Qwen4 MTP）。
@@ -101,7 +104,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     face: &mut D,
     st: &DraftStep<'_>,
     io: &Qwen4DraftIo,
-    sub: Option<&DraftHeadSubset>,
+    sub: Option<&DraftHeadPick>,
     h: &TensorOps,
     ids: &[u32],
     base: usize,
@@ -212,28 +215,14 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // **子集头**（在时）只给子集行打分：0.61 ms → ~0.1 ms（Strata 同款）。
     // 读回的是**子集下标**，`row_to_id` 映回 token id（未命中子集 = 该 token
     // 永远草不出来，接受侧仍用 target 全表 ⇒ 正确性不变）。
-    let (logits, n_rows) = match sub {
-        Some(s) => {
-            use owl_models::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
-            let xq = gguf_quant_act_f16(&last_y, 1, s.k);
-            let y = expert_gguf_gemm(
-                &s.bank,
-                s.ty,
-                &s.off,
-                None,
-                &xq,
-                1,
-                s.rows,
-                s.k,
-                s.k,
-                1,
-                0,
-                s.rows,
-            );
-            (y, s.rows)
-        }
-        None => (st.q4.embed().lm_head_matmul(&last_y, &st.env.gguf), io.vocab),
-    };
+    let (logits, n_rows) = super::draft_head_logits(
+        st.q4,
+        sub,
+        &st.env.gguf,
+        &last_y,
+        st.head_rows,
+        io.vocab,
+    );
     let tok_op = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
     // 两出口一次求值：本步草稿 + res_hc（下一步的接力）
     let roots: [&TensorOps; 2] = [&tok_op, &out.h];
@@ -256,13 +245,13 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // （2026-12-13 W20 实测：drafts=[1156349952] = f32 1912.0）。
     let idx = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u32;
     let tok = match sub {
-        Some(s) => *s
-            .row_to_id
+        Some(pick) => *pick
+            .row_to_id()
             .get(idx as usize)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!(
                     "Qwen4 MTP: 子集下标 {idx} 越界（子集 {} 行；argmax 槽宽错？）",
-                    s.row_to_id.len()
+                    pick.row_to_id().len()
                 ),
             })?,
         None => idx,
@@ -345,6 +334,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let st = DraftStep {
             q4,
             mtp,
+            head_rows: self.spec_rt.mtp_head_rows(),
             env,
             rope: &rope,
             tp: tp.as_ref(),

@@ -1353,20 +1353,6 @@ extern "C" __global__ void __launch_bounds__(1024) owl_qsa_indexer_select_paged_
         selection, valid);
 }
 
-extern "C" __global__ void __launch_bounds__(1024) owl_qsa_indexer_select_paged_split_f32(
-    const float* __restrict__ q, const float* __restrict__ k_cache,
-    const int* __restrict__ block_table, const int* __restrict__ token_to_req,
-    const int* __restrict__ visible, const int* __restrict__ logical_pos,
-    int T, int G_max, int Hq, int D, int budget, int compress, int W,
-    int states, int max_pages, float* __restrict__ scores,
-    int* __restrict__ sel, unsigned int* __restrict__ ctr,
-    int* __restrict__ selection, int* __restrict__ valid) {
-    qsa_indexer_select_paged_split_body<float>(
-        q, k_cache, block_table, token_to_req, visible, logical_pos, T, G_max,
-        Hq, D, budget, compress, W, states, max_pages, scores, sel, ctr,
-        selection, valid);
-}
-
 extern "C" __global__ void __launch_bounds__(1024) owl_qsa_indexer_select_paged_big_f16(
     const __half* __restrict__ q, const __half* __restrict__ k_cache,
     const int* __restrict__ block_table, const int* __restrict__ token_to_req,

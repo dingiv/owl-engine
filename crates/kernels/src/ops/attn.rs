@@ -290,7 +290,7 @@ impl KernelSpec for Int8PrefillPaged {
         Param::t_in("qscale", Dtype::F32, 1),
         Param::t_in("k", Dtype::I8, 1),
         Param::t_in("kscale", Dtype::F16, 1),
-        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("v", Dtype::I8, 1),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("block_table", Dtype::F32, 2),
         Param::t_out("out", Dtype::F16, 2),
@@ -370,7 +370,7 @@ impl KernelSpec for Int8PrefillSplit {
         Param::t_in("qscale", Dtype::F32, 1),
         Param::t_in("k", Dtype::I8, 1),
         Param::t_in("kscale", Dtype::F16, 1),
-        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("v", Dtype::I8, 1),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("block_table", Dtype::F32, 2),
         Param::t_out("partial", Dtype::F32, 1),
@@ -555,7 +555,7 @@ impl KernelSpec for VAppendInt8Paged {
         // 列偏移烘进指针、行跨距按 token 给；紧排档传 hkv*hd，与逐行连续等价）
         Param::i32("v_stride"),
         Param::t_in("vscale", Dtype::F16, 1),
-        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("v8", Dtype::I8, 1),
         // 多 token verify 逐 token 串行追加时的树序依赖边(不解引用)。
         Param::t_in("dep", Dtype::F16, 0),
         Param::t_out("out", Dtype::F16, 1),
@@ -589,7 +589,7 @@ impl KernelSpec for Int8DecodePaged {
         Param::t_in("qscale", Dtype::F32, 1),
         Param::t_in("k", Dtype::I8, 1),
         Param::t_in("kscale", Dtype::F16, 1),
-        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("v", Dtype::I8, 1),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("block_table", Dtype::F32, 2),
         Param::t_in("kv_lens", Dtype::F32, 0),
@@ -628,7 +628,7 @@ impl KernelSpec for Int8DecodeSplit {
         Param::t_in("qscale", Dtype::F32, 1),
         Param::t_in("k", Dtype::I8, 1),
         Param::t_in("kscale", Dtype::F16, 1),
-        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("v", Dtype::I8, 1),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("block_table", Dtype::F32, 2),
         Param::t_in("kv_lens", Dtype::F32, 0),
@@ -670,7 +670,7 @@ impl KernelSpec for Int8DecodeGqaTcSplit {
         Param::t_in("qscale", Dtype::F32, 1),
         Param::t_in("k", Dtype::I8, 1),
         Param::t_in("kscale", Dtype::F16, 1),
-        Param::t_in("vp", Dtype::I8, 1),
+        Param::t_in("v", Dtype::I8, 1),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("block_table", Dtype::F32, 2),
         Param::t_in("kv_lens", Dtype::F32, 0),
@@ -1135,7 +1135,7 @@ impl KernelSpec for NormRopeQInt8F16 {
         Param::sz("half"),
         Param::i32("w_off"),
         Param::t_in("qscale", Dtype::F32, 1),
-        Param::t_out("q", Dtype::I8, 2),
+        Param::t_out("qout", Dtype::I8, 2),
     ];
     const LAWS: &'static [Law] = &[];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -2980,56 +2980,6 @@ impl KernelSpec for VllmPagedAttentionV2F16Hd256 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
-/// `owl_naive_attn_nc_f16_knhd` —— naive_attn_nc.cu(F 轮符号门抓出)
-///
-/// ⚠️ 当前 0 调用点(暂不可达;候选:从 .cu 删除变体 —— 先按 R1「编出即有裁决」建表)
-/// **池归属**:`*_knhd` 变体对应**主池** KnHD(写者 = `vllm_reshape_and_cache_f16_knhd`);
-/// 草稿池走 classic 变体 + `vllm_reshape_and_cache_bf16/f16`。
-pub struct NaiveAttnNcF16Knhd;
-
-#[kernel_tags(
-    "dom.attn",
-    "role.attn",
-    "feat.dflash",
-    "feat.spec",
-    "phase.propose",
-    "kv.main.f16"
-)]
-impl KernelSpec for NaiveAttnNcF16Knhd {
-    const ENTRY: &'static str = "owl_naive_attn_nc_f16_knhd";
-    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("q", Dtype::F16, 2),
-        Param::t_in("k_self", Dtype::F16, 3),
-        Param::t_in("v_self", Dtype::F16, 3),
-        Param::t_in("kc", Dtype::F16, 5),
-        Param::t_in("vc", Dtype::F16, 4),
-        Param::t_in("kv_len_p", Dtype::F32, 0),
-        Param::i32("q_heads"),
-        Param::i32("kv_heads"),
-        Param::i32("d_dim"),
-        Param::i32("page"),
-        Param::i32("x"),
-        Param::i32("ring_cap"),
-        Param::t_out("out", Dtype::F16, 2),
-    ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::F16,
-    )];
-    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
-        kv_dtype: Some(Dtype::F16),
-        head_dim: &[128],
-        page: &[32],
-        grp: None,
-        tile: None,
-    };
-    const LAWS: &'static [Law] = &[Law::OutputFinite];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-
 /// `owl_naive_attn_nc_bf16_knhd` —— naive_attn_nc.cu(F 轮符号门抓出)
 ///
 /// 同上
@@ -3078,110 +3028,11 @@ impl KernelSpec for NaiveAttnNcBf16Knhd {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
-/// `owl_naive_attn_nc_fp8kv_f16_knhd` —— naive_attn_nc.cu(F 轮符号门抓出)
-///
-/// 同上
-pub struct NaiveAttnNcFp8KvF16Knhd;
-
-#[kernel_tags(
-    "dom.attn",
-    "role.attn",
-    "feat.dflash",
-    "feat.spec",
-    "phase.propose",
-    "kv.main.fp8"
-)]
-impl KernelSpec for NaiveAttnNcFp8KvF16Knhd {
-    const ENTRY: &'static str = "owl_naive_attn_nc_fp8kv_f16_knhd";
-    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("q", Dtype::F16, 2),
-        Param::t_in("k_self", Dtype::F16, 3),
-        Param::t_in("v_self", Dtype::F16, 3),
-        Param::t_in("kc", Dtype::U32, 1),
-        Param::t_in("vc", Dtype::U32, 1),
-        Param::t_in("kv_len_p", Dtype::F32, 0),
-        Param::i32("q_heads"),
-        Param::i32("kv_heads"),
-        Param::i32("d_dim"),
-        Param::i32("page"),
-        Param::i32("x"),
-        Param::i32("ring_cap"),
-        Param::t_out("out", Dtype::F16, 2),
-    ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::F8E4M3,
-    )];
-    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
-        kv_dtype: Some(Dtype::F8E4M3),
-        head_dim: &[128],
-        page: &[32],
-        grp: None,
-        tile: None,
-    };
-    const LAWS: &'static [Law] = &[Law::OutputFinite];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-
-/// `owl_naive_attn_nc_fp8kv_bf16_knhd` —— naive_attn_nc.cu(F 轮符号门抓出)
-///
-/// 同上
-pub struct NaiveAttnNcFp8KvBf16Knhd;
-
-#[kernel_tags(
-    "dom.attn",
-    "role.attn",
-    "feat.dflash",
-    "feat.spec",
-    "phase.propose",
-    "kv.main.fp8"
-)]
-impl KernelSpec for NaiveAttnNcFp8KvBf16Knhd {
-    const ENTRY: &'static str = "owl_naive_attn_nc_fp8kv_bf16_knhd";
-    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("q", Dtype::BF16, 2),
-        Param::t_in("k_self", Dtype::BF16, 3),
-        Param::t_in("v_self", Dtype::BF16, 3),
-        Param::t_in("kc", Dtype::U32, 1),
-        Param::t_in("vc", Dtype::U32, 1),
-        Param::t_in("kv_len_p", Dtype::F32, 0),
-        Param::i32("q_heads"),
-        Param::i32("kv_heads"),
-        Param::i32("d_dim"),
-        Param::i32("page"),
-        Param::i32("x"),
-        Param::i32("ring_cap"),
-        Param::t_out("out", Dtype::BF16, 2),
-    ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::F8E4M3,
-    )];
-    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
-        kv_dtype: Some(Dtype::F8E4M3),
-        head_dim: &[128],
-        page: &[32],
-        grp: None,
-        tile: None,
-    };
-    const LAWS: &'static [Law] = &[Law::OutputFinite];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-
 pub static VLLM_PAGED_ATTENTION_V2_F16_HD128: KernelMeta =
     meta_of::<VllmPagedAttentionV2F16Hd128>();
 pub static VLLM_PAGED_ATTENTION_V2_F16_HD256: KernelMeta =
     meta_of::<VllmPagedAttentionV2F16Hd256>();
-pub static NAIVE_ATTN_NC_F16_KNHD: KernelMeta = meta_of::<NaiveAttnNcF16Knhd>();
 pub static NAIVE_ATTN_NC_BF16_KNHD: KernelMeta = meta_of::<NaiveAttnNcBf16Knhd>();
-pub static NAIVE_ATTN_NC_FP8_KV_F16_KNHD: KernelMeta = meta_of::<NaiveAttnNcFp8KvF16Knhd>();
-pub static NAIVE_ATTN_NC_FP8_KV_BF16_KNHD: KernelMeta = meta_of::<NaiveAttnNcFp8KvBf16Knhd>();
 
 /// **谓词 ⇔ 声明一致性**(P4:收编 driver 谓词 —— 页配对律此前只住
 /// `driver::attn::paged_decode_ok`,现在与算子表的 `ShapeFamily` 声明互证:

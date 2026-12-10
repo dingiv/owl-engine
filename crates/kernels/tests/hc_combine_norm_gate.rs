@@ -7,6 +7,9 @@
 //! `CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=0 cargo test --release \
 //!    -p owl-kernels --test hc_combine_norm_gate -- --nocapture`
 
+mod fi_support;
+use fi_support::time_us_amortized;
+
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -43,22 +46,6 @@ fn vals(len: usize, seed: u64) -> Vec<u16> {
         .collect()
 }
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, mut f: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        f();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            f();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64());
-    }
-    best * 1e6 / 100.0
-}
 
 #[test]
 fn combine_norm_matches_chain() {
@@ -129,7 +116,7 @@ fn combine_norm_matches_chain() {
             shared_mem_bytes: 32,
         };
 
-        let old_us = time_us(&stream, || unsafe {
+        let old_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_cmb)
                 .arg(&s0)
@@ -159,7 +146,7 @@ fn combine_norm_matches_chain() {
                 .launch(cfg_norm)
                 .expect("norm_concat");
         });
-        let new_us = time_us(&stream, || unsafe {
+        let new_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_new)
                 .arg(&s0)

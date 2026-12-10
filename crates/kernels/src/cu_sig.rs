@@ -94,16 +94,48 @@ pub fn parse_cu_sig(src: &str, name: &str) -> Option<String> {
 pub fn cu_params_of(src: &str, name: &str) -> Option<(String, &'static str)> {
     // 剥行注释(形参注记含逗号/括号,会干扰边界与切分)+ **折叠宏续行**
     // (`\` + 换行 → 空格:宏体形参住在续行里,不折叠则形参串被反斜杠污染)
-    let clean: String = src
+    let mut clean: String = src
         .lines()
         .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n")
         .replace("\\\n", " ");
+    // **先摘掉 `__launch_bounds__(…)` 一类函数属性**（2026-12-14）：它可能夹在
+    // `void` 与核名之间（`void __launch_bounds__(GUD_THREADS, GUD_MIN_CTA)\nname(`），
+    // 名字面核分支把属性的括号当成形参起点（实测解析出
+    // `["__launch_bounds__(GUD_THREADS"]`）。这里统一抹平 ⇒ 各分支看到同一形态。
+    while let Some(i) = clean.find("__launch_bounds__") {
+        let Some(op) = clean[i..].find('(').map(|d| i + d) else { break };
+        let mut depth = 0usize;
+        let mut end = None;
+        for (d, c) in clean[op..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(op + d + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(e) = end else { break };
+        clean.replace_range(i..e, "");
+    }
     // 形态 1:宏展开核(F5 ops_pair):实例行 `OWL_<FAMILY>_KERNEL(<name>, <T>, PARAMS)`
     // —— PARAMS 自带类型化形参,机器对账以实例为准(C2 不弱化)
     for line in clean.lines() {
         let t = line.trim();
+        // **形态 1 让位护栏**（2026-12-14）：若这一行的宏在同一文本里有
+        // `#define`，真正的形参在定义体里（形态 2），别按"实例行最后一个括号组"
+        // 猜 —— `OWL_SCALE_KERNEL(owl_scale_f16, __half, 8, __float2half)` 就是这么
+        // 被误解析成空/错值的。
+        let mac_name = t.split('(').next().unwrap_or("");
+        if !mac_name.is_empty() && clean.contains(&format!("#define {mac_name}(")) {
+            continue;
+        }
         if t.starts_with("OWL_") && t.contains("KERNEL(") {
             if let Some(rest) = t.split_once('(').map(|x| x.1) {
                 let mut parts = rest.splitn(2, ',');

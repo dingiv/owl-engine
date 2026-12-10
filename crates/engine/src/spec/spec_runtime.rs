@@ -273,6 +273,11 @@ pub(crate) struct SpecRuntime {
     pub qwen4_mtp_h: usize,
     /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；缺省 `auto`）。
     pub mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
+    /// **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
+    ///
+    /// 唯一消费者 = 草稿步的打分头（`draft::qwen4_mtp::draft_head_logits`）：
+    /// 图档与 eager 路都从这一个事实取值（同一处判据，不设第二套规范）。
+    pub mtp_head_rows: usize,
 }
 
 impl SpecRuntime {
@@ -290,6 +295,12 @@ impl SpecRuntime {
     /// `build_draft_head_subset`）。
     pub(crate) fn mtp_draft_vocab(&self) -> owl_shared::config::MtpDraftVocab {
         self.mtp_draft_vocab
+    }
+
+    /// **草稿打分头的前缀行数上限**（0 = 全表；唯一消费者 =
+    /// `draft::qwen4_mtp::draft_head_logits`，图档与 eager 路同源）。
+    pub(crate) fn mtp_head_rows(&self) -> usize {
+        self.mtp_head_rows
     }
 }
 
@@ -618,6 +629,10 @@ pub(crate) struct SpecBootInput<'a> {
     /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；只服务 Qwen4 MTP）。
     /// 子集选择在 boot 的 `build_draft_head_subset` 里消费（图捕获之前）。
     pub(crate) mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
+    /// **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
+    pub(crate) mtp_head_rows: usize,
+    /// 主模型头是不是 **int8 行量化**（`rtn-int8-row`）—— `mtp_head_rows > 0` 的前提。
+    pub(crate) head_i8: bool,
     /// **主模型 Arc**（Qwen4 MTP 的草稿头住在模型里 ⇒ 草稿器持同一 Arc，
     /// 每步 `downcast_ref::<Qwen4Model>()` 取 `mtp`）。
     pub(crate) model: &'a Arc<dyn owl_models::model::CausalModel>,
@@ -896,6 +911,42 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             "boot",
             "草稿头子集档 = {}",
             inp.mtp_draft_vocab.label()
+        );
+    }
+    // **草稿打分头的前缀上限**（`[spec] mtp_head_rows`；2026-12-14）。
+    //
+    // 判据链（都在这里一次判完，热路径不再问）：
+    // ① 只服务 Qwen4 内建 MTP（别的族没有「草稿步重读全表头」这笔账）；
+    // ② 只接 **int8 行量化**头（`owl_gemv_i8w_split_*` 的 rows 前缀核；
+    //    GGUF 块槽头的子集走 `mtp_draft_vocab` 的挑选行，不走前缀）；
+    // ③ 必须 `0 < N < vocab`（= vocab 时前缀核的早退分支会静默回全表）。
+    if inp.mtp_head_rows > 0 {
+        if mode != SpecMode::Mtp || inp.qwen4_mtp_h == 0 {
+            return Err(ModelError::Msg(format!(
+                "[spec] mtp_head_rows={} 只服务 Qwen4 内建 MTP（depth={}, draft={:?}）",
+                inp.mtp_head_rows, depth, inp.family
+            )));
+        }
+        if !inp.head_i8 {
+            return Err(ModelError::Msg(format!(
+                "[spec] mtp_head_rows={} 只接 int8 行量化头（head_quant = rtn-int8-row）；\
+                 当前头型不是它 ⇒ 前缀子集核不存在（GGUF 块槽头请用 [spec] mtp_draft_vocab）",
+                inp.mtp_head_rows
+            )));
+        }
+        if inp.mtp_head_rows >= inp.target.vocab {
+            return Err(ModelError::Msg(format!(
+                "[spec] mtp_head_rows={} ≥ 词表 {} ⇒ 前缀子集无效（0 < N < vocab）",
+                inp.mtp_head_rows, inp.target.vocab
+            )));
+        }
+        owl_shared::log_info!(
+            "boot",
+            "草稿打分头：前缀前 {} 行 / 词表 {}（{:.0}% 行字节；id ≥ N 的 token 草不出来，\
+             正确性不变）",
+            inp.mtp_head_rows,
+            inp.target.vocab,
+            100.0 * inp.mtp_head_rows as f64 / inp.target.vocab.max(1) as f64
         );
     }
     // **Qwen4 内建 MTP 的 depth 上限**（2026-12-13）：一条压缩组 = 4 步链，
@@ -1424,6 +1475,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         qwen4_mtp_pending: 0,
         qwen4_mtp_h: inp.qwen4_mtp_h,
         mtp_draft_vocab: inp.mtp_draft_vocab,
+        mtp_head_rows: inp.mtp_head_rows,
     })
 }
 

@@ -68,56 +68,6 @@ fn cpu_compress(keys: &[Vec<f32>], w: &[f32], cos: &[f32], sin: &[f32], eps: f32
 }
 
 #[test]
-fn prepare_op_tables_match_cu_signature() {
-    let raw = owl_kernels::ops::meta("owl_qsa_prepare_raw_f16").expect("raw meta");
-    let names: Vec<&str> = raw.params.iter().map(|p| p.name).collect();
-    assert_eq!(names, ["k", "ring_slots", "T", "D", "ring"]);
-    let comp = owl_kernels::ops::meta("owl_qsa_prepare_compress_f16").expect("compress meta");
-    let names: Vec<&str> = comp.params.iter().map(|p| p.name).collect();
-    assert_eq!(
-        names,
-        [
-            "k",
-            "carry",
-            "carry_len",
-            "k_norm",
-            "group_cos",
-            "group_sin",
-            "work_seq",
-            "work_group",
-            "work_slot",
-            "seq_base",
-            "query_start",
-            "dep",
-            "T",
-            "D",
-            "R",
-            "W",
-            "eps",
-            "compressed"
-        ]
-    );
-    let carry = owl_kernels::ops::meta("owl_qsa_carry_update_f16").expect("carry meta");
-    let names: Vec<&str> = carry.params.iter().map(|p| p.name).collect();
-    assert_eq!(
-        names,
-        [
-            "k",
-            "query_start",
-            "seq_base",
-            "carry_in",
-            "carry_len_in",
-            "dep",
-            "S",
-            "D",
-            "T",
-            "carry_out",
-            "carry_len_out"
-        ]
-    );
-}
-
-#[test]
 fn prepare_kernels_match_host() {
     let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
         owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设（需一张空闲卡）");

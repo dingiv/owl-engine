@@ -126,6 +126,23 @@ pub const FAMILY_PRIVATE: &[(&str, &str)] = &[
     // gdn_chunked 装配期的状态布局转置 [HV,K,V] ↔ [HV,V,K]
     ("cu/gdn/state_transpose.cu", "owl_state_kv_to_vk"),
     ("cu/gdn/state_transpose.cu", "owl_state_vk_to_kv"),
+    // ---- 单算子台子（bench）专用：有 `crates/kernels/tests/*_bench.rs` 直接按名
+    // 发射做**性能测量**，但没有生产发射路径（`driver` 不选它们）。R1 门据此豁免；
+    // 一旦某条有了生产消费者，把它从这里删掉、改建成正式 `impl KernelSpec`。----
+    ("cu/elems/dense_gemv_w4a16_g32.cu", "owl_gemm_w4a16_g32_mt7_f16"),
+    ("cu/elems/dense_gemv_w4a16_g32.cu", "owl_gemm_w4a16_g32_mt8_f16"),
+    ("cu/elems/dense_gemv_w4a16_g32.cu", "owl_gemv_w4a16_g32_wpr_f16"),
+    ("cu/elems/gemv_f16.cu", "owl_gemv_f16"),
+    ("cu/elems/moe_expert_gate_up_w4a16_v2.cu", "owl_moe_expert_gate_up_silu_w4a16_v3_gsrc_f16"),
+    ("cu/elems/moe_expert_gate_up_w4a16_v2.cu", "owl_moe_expert_gate_up_silu_w4a16_v4_gsrc_f16"),
+    ("cu/elems/moe_expert_w4a16_v2.cu", "owl_moe_expert_gemm_w4a16_v2_ids_f16"),
+    ("cu/elems/moe_router.cu", "owl_moe_router_rank_f32"),
+    ("cu/elems/w4a16_mm.cu", "owl_w4a16_mm_dense_tc_f16"),
+    ("cu/elems/w4a16_mm.cu", "owl_w4a16_mm_grouped_f16"),
+    ("cu/elems/w4a16_mm.cu", "owl_w4a16_mm_sumz_f32"),
+    ("cu/gdn/gdn_recurrence.cu", "owl_gdn_fold_layers_f16"),
+    ("cu/gdn/gdn_recurrence.cu", "owl_gdn_recurrence_layers_f16"),
+
 ];
 
 pub fn undeclared_symbols() -> Vec<(&'static str, &'static str)> {

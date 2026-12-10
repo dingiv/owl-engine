@@ -86,9 +86,9 @@ impl KernelSpec for AddLayernormF16 {
         Param::t_in("weight", Dtype::F16, 1),
         Param::t_in("bias", Dtype::F16, 1),
         // dest（`Op::CallDst`）= **LN 输出**（节点值，消费者天然依赖）
-        Param::t_out("ln", Dtype::F16, 2),
+        Param::t_out("ln_out", Dtype::F16, 2),
         // 侧输出 = **残差和**（父块由声明面 Uninit + 传递依赖保序）
-        Param::t_inout("sum", Dtype::F16, 2),
+        Param::t_inout("sum_out", Dtype::F16, 2),
         Param::i32("n"),
         Param::f32("eps"),
     ];

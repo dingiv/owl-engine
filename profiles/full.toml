@@ -202,12 +202,29 @@ mtp_window = 0
 mtp_sink = 64
 mtp_window_min_ctx = 0
 mtp_ring = false
-# GGUF MTP 草稿的**头子集档**（只服务 Qwen4 内建 MTP；2026-12-13 W22）
-#   auto = 出厂档：ASCII(id<64k) ∪ CJK/假名/谚文全留（≈52% 行 / 207 MiB，中英都能草）
-#   en   = 纯英/代码档：只留 ASCII(id<64k)（≈26% 行 / 102 MiB，中文几乎草不出来）
-#   full = 关子集：草稿步用全表头（W22 之前的行为，每轮多读 ~0.5 ms）
-# 子集只影响「能草出什么」，接受侧 target 仍全表 ⇒ 不改变输出正确性。
+# MTP 草稿打分头的**挑选行子集档**（只服务 Qwen4 内建 MTP；2026-12-13 W22 立，
+# 2026-12-14 起**同时服务 GGUF 块槽头与 int8 行量化头**——后者在 AWQ 档）
+#   auto = 出厂档：ASCII(id<64k) ∪ CJK/假名/谚文全留（≈52% 行 / 253 MiB，中英都能草）
+#   en   = 纯英/代码档：只留 ASCII(id<64k)（≈26% 行 / 126 MiB，中文几乎草不出来）
+#   full = 关子集：草稿步用全表头（每步多读 ~0.5 ms；W22 之前的行为）
+# 只影响「能草出什么」，接受侧 target 仍全表 ⇒ 不改变输出正确性。
+# 与 `mtp_head_rows` 的关系：**子集在场 ⇒ 前缀上限不生效**（它按内容选行，语言中性）。
+# 三形态实测（3080@01:00 同 build，MTP d2；`spec.qwen4mtp.read` = 每步头读）：
+#   full 486 MiB → read 1.235 ms / 英文 tok·轮 1.658 / 中文 1.655
+#   auto 253 MiB → read 0.861 ms / 英文 1.612 / 中文 **1.725**
+#   full+mtp_head_rows=32768 68 MiB → read 0.49 ms（3090）/ 中文 tok·轮塌到 1.23
 mtp_draft_vocab = "auto"
+# **草稿打分头的前缀行数上限**（只服务 Qwen4 内建 MTP + int8 行量化头）
+#   0     = 全表头（旧行为；AWQ 档每步读 508 MB ⇒ 实测 0.95 ms/步）
+#   32768 = 只算前 32768 行（id 序前缀 ⇒ argmax 下标直接是 token id）
+# 实测（41:00，MTP d2+fp8+A3，512/128 temp0，perf-dump p50，**同 build 只翻这个键**）：
+#   round 10.925→9.899 ms · propose 2.331→1.331 ms · 打分头读 0.993→0.490 ms/步
+#   tok/轮 1.719→1.727（随机词池，AL 不变）· 首请求 hash 两臂逐字节相同
+# ⚠️ **代价面**：id 序前缀砍掉 CJK ⇒ 中文 tok/轮 1.826（全表）→1.271（64k）→1.231（32k），
+# 即中文 per-token 反而慢 35% ⇒ 中文负载保持 0；等「挑选行子集」落地再统一。
+# 只影响「能草出什么」（id ≥ N 的 token 草不出来），接受侧 target 仍全表
+# ⇒ 输出正确性不变。
+mtp_head_rows = 0
 # 自适应深度（仅 MTP）
 adaptive_depth = false
 depth_min = 3

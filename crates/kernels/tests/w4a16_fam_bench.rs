@@ -16,6 +16,9 @@
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
+mod fi_support;
+use fi_support::time_us_amortized;
+
 const SRC_V2: &str = include_str!("../cu/elems/moe_expert_w4a16_v2.cu");
 const ENTRY_DENSE: &str = "owl_dense_gemm_w4a16_g32_f16";
 const SRC_FAM: &str = include_str!("../cu/elems/w4a16_mm.cu");
@@ -63,22 +66,6 @@ fn compile_defs(
         .expect("fn")
 }
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, mut f: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        f();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            f();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64());
-    }
-    best * 1e6 / 100.0
-}
 
 #[test]
 fn dense_family_vs_g32() {
@@ -153,7 +140,7 @@ fn dense_family_vs_g32() {
             })
             .expect("launch A");
     };
-    let us_a = time_us(&stream, launch_a);
+    let us_a = time_us_amortized(&stream, 100, launch_a);
 
     // ── B：家族 body（E=1、affine、f16 scale= nt|=16）──
     let fb = compile_defs(&ctx, SRC_FAM, ENTRY_FAM, &[]);
@@ -185,7 +172,7 @@ fn dense_family_vs_g32() {
                 })
                 .expect("launch B");
         };
-        let us = time_us(&stream, launch_b);
+        let us = time_us_amortized(&stream, 100, launch_b);
         let mut got = vec![0u16; M * N];
         stream.memcpy_dtoh(&d_yb, &mut got).unwrap();
         out_b.push((nt, us, got));
@@ -267,7 +254,7 @@ fn dense_family_vs_g32() {
                     }
                 }
             };
-            let us = time_us(&stream, &mut run);
+            let us = time_us_amortized(&stream, 100, &mut run);
             let mut got = vec![0u16; M * N];
             stream.memcpy_dtoh(&d_yb, &mut got).unwrap();
             out_c.push((threads * 1000000 + bk * 1000 + stages, bm, nz, us, got));
@@ -512,7 +499,7 @@ fn gu2_family_vs_chain() {
                 .expect("prod silu");
             let _ = nz;
         };
-        let us = time_us(&stream, &mut run);
+        let us = time_us_amortized(&stream, 100, &mut run);
         prod_us = prod_us.min(us);
     }
     eprintln!(
@@ -578,7 +565,7 @@ fn gu2_family_vs_chain() {
                 .expect("fam fin");
         };
         let mut run = || launch_b(&stream);
-        let us = time_us(&stream, &mut run);
+        let us = time_us_amortized(&stream, 100, &mut run);
         // 拆件：只 GEMM（不跑 finish）
         let mut run_gemm = || unsafe {
             stream
@@ -600,7 +587,7 @@ fn gu2_family_vs_chain() {
                 })
                 .expect("fam gu2 only");
         };
-        let us_gemm = time_us(&stream, &mut run_gemm);
+        let us_gemm = time_us_amortized(&stream, 100, &mut run_gemm);
         let mut got = vec![0u16; M * ROWS];
         stream.memcpy_dtoh(&d_out, &mut got).unwrap();
         let rf = &ref_prod;

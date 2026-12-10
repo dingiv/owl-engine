@@ -130,7 +130,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             });
         }
         let ts_rd = std::time::Instant::now();
-        let sub = self.device.dev.graphs.qwen4_head_subset.clone();
+        let pick = self.device.dev.graphs.qwen4_head_pick.clone();
         let (out, res) = {
             let g = self
                 .device
@@ -157,14 +157,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         let idx = out[0] as u32;
         // 图输出的是**子集下标** ⇒ host 映回 token id
-        let tok = match sub.as_ref() {
-            Some(s) => *s
-                .row_to_id
+        let tok = match pick.as_ref() {
+            Some(pick) => *pick
+                .row_to_id()
                 .get(idx as usize)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!(
                         "Qwen4 MTP 图步: 子集下标 {idx} 越界（{} 行）",
-                        s.row_to_id.len()
+                        pick.row_to_id().len()
                     ),
                 })?,
             None => idx,
@@ -181,12 +181,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         ids: &[u32],
         base: usize,
     ) -> Result<(Vec<u32>, Bytes)> {
-        let sub = self.device.dev.graphs.qwen4_head_subset.as_ref();
+        let pick = self.device.dev.graphs.qwen4_head_pick.as_ref();
         draft_steps(
             self.device.dev.graphs.session.face_mut(),
             st,
             io,
-            sub,
+            pick,
             h,
             ids,
             base,

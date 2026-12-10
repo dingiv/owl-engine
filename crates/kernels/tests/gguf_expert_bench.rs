@@ -30,6 +30,9 @@
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
+mod fi_support;
+use fi_support::time_us_amortized_reps;
+
 const SRC: &str = include_str!("../cu/gguf/gguf_expert.cu");
 /// `gguf.cuh` 自带 `#include<stdint.h>`（nvrtc 无 host 头搜索路径）⇒ 台子写一份
 /// **只把 stdint 换成 typedef 的副本** 到临时 include 目录（原文件一字不改）。
@@ -111,22 +114,6 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
 }
 
 /// 墙钟计时：warmup + N 发，取 3 轮最小值（全在 default stream 上串行）
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, iters: usize, mut launch: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        launch();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            launch();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
-    }
-    best
-}
 
 struct Case {
     tag: &'static str,
@@ -234,7 +221,7 @@ fn gguf_expert_bench() {
                 Ty::Q4K => (&dn_g, &dn_e),
             };
 
-            let t_grouped = time_us(&stream, 100, || unsafe {
+            let t_grouped = time_us_amortized_reps(&stream, 3, 100, || unsafe {
                 stream
                     .launch_builder(fg)
                     .arg(&wp)
@@ -253,7 +240,7 @@ fn gguf_expert_bench() {
                     .launch(LaunchConfig { grid_dim: g_grid, block_dim: block, shared_mem_bytes: 0 })
                     .expect("grouped");
             });
-            let t_entry = time_us(&stream, 100, || unsafe {
+            let t_entry = time_us_amortized_reps(&stream, 3, 100, || unsafe {
                 stream
                     .launch_builder(fe)
                     .arg(&wp)
@@ -366,7 +353,7 @@ fn gguf_expert_prefill_bench() {
             let block = (32u32, N_WARPS as u32, 1u32);
             let f = if ty == Ty::Iq4Xs { &f_iq } else { &f_q4 };
             let iters = if entries >= 16384 { 5 } else { 20 };
-            let us = time_us(&stream, iters, || unsafe {
+            let us = time_us_amortized_reps(&stream, 3, iters, || unsafe {
                 stream
                     .launch_builder(f)
                     .arg(&wp)

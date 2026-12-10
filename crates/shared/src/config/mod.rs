@@ -87,6 +87,7 @@
 //! | ~~spec~~ | *(dflash_walk 2026-11-17 迁 `[probes] dflash_walk`：AL 消融量具，不是生产配置)* |
 //! | ~~spec~~ | *(q_alpha / q_floor / q_host 2026-11-17 退役：q 默认值已定谳，收成引擎常数；标定 dump 迁 `[probes] q_dump`)* |
 //! | spec | mtp_window / mtp_sink | usize / 0、64(MTP 草稿读视图;0 = full) |
+//! | spec | mtp_head_rows | usize / 0(MTP 草稿打分头只算前 N 行;0 = 全表;只接 int8-row 头) |
 //! | spec | mtp_window_min_ctx | usize / 0(短 ctx 不压缩的门槛) |
 //! | spec | adaptive_depth / depth_min / depth_max / depth_switch_ctx / adaptive_min_tpr | flag / false、3、0、49152、3.0(MTP 多档图族 + T1b 门；depth_max = 长窗口上限) |
 //! | spec | degrade_after / probe_every | usize / 6、8(降级首探窗口;旧 64 = 长尾税) |
@@ -1786,6 +1787,24 @@ pub struct SpecCfg {
     /// 只服务 Qwen4 内建 MTP；`full` = 关子集（W22 之前的行为）。
     /// 子集只影响草稿分布，**不影响输出正确性**（接受侧 target 仍全表）。
     pub mtp_draft_vocab: MtpDraftVocab,
+    /// **草稿步打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
+    ///
+    /// 为什么：草稿步每步都要对词表算一次 argmax。int8-row 头（`rtn-int8-row`）
+    /// 在 AWQ 档是 **508 MB**，一步一读 ⇒ 3090 Ti 上实测 **0.95 ms/步**
+    /// （= 2026-12-14 定的「propose 2.36 ms 的主犯」）。只给**前 N 行**打分
+    /// 就把这一步压到 ~0.13 ms。
+    ///
+    /// 判据：int8-row 头的行序**就是 token id 序** ⇒ 前 N 行的 argmax 下标
+    /// 直接是真 id（与 Strata `--mtp-vocab N` 同律，不需要映射表）。
+    /// 只影响**草稿分布**（id ≥ N 的 token 草不出来）；接受侧 target 仍全表
+    /// ⇒ **输出正确性不变**。
+    ///
+    /// 前提：Qwen4 内建 MTP + `head_quant = rtn-int8-row`（其余头型 boot 拒）。
+    /// GGUF 块槽头走 `mtp_draft_vocab` 的**挑选行**子集，与本键互为替代
+    /// （子集在场时本键不生效，boot 日志点名）。
+    ///
+    /// 缺省 0 = 全表（旧档逐字节不变）。
+    pub mtp_head_rows: usize,
     /// **自适应 depth(仅 MTP)**：短 ctx 用 `depth`，长 ctx 回 `depth_min`。
     /// 两档都必须在 boot 期预捕获 verify/fold/propose 图族；运行期只换图引用，
     /// 禁止在线重捕。缺省 false（旧档逐字节不变）。
@@ -2584,6 +2603,7 @@ impl Default for SpecCfg {
             mtp_window_min_ctx: 0,
             mtp_ring: false,
             mtp_draft_vocab: MtpDraftVocab::Auto,
+            mtp_head_rows: 0,
             adaptive_depth: false,
             depth_min: 3,
             depth_max: 0,
@@ -4735,6 +4755,27 @@ mod mtp_draft_vocab_tests {
         let e = OwlConfig::from_toml_str("[spec]\nmtp_draft_vocab = \"cjk\"\n")
             .expect_err("未知字面量必须拒");
         assert!(e.contains("mtp_draft_vocab"), "拒语应点名键: {e}");
+    }
+}
+
+#[cfg(test)]
+mod mtp_head_rows_tests {
+    use super::*;
+
+    /// `[spec] mtp_head_rows`：缺省 0（全表，旧档逐字节不变）；显式值原样进配置。
+    ///
+    /// 值域（`0 < N < vocab`）在 boot 门里判 —— vocab 是装载期事实，配置层
+    /// 不该猜；这里只锁"解析不吞键、缺省不变"。
+    #[test]
+    fn mtp_head_rows_defaults_to_full_table() {
+        let c = OwlConfig::from_toml_str("[runtime]\nmax_context_length = 128\n").expect("解析");
+        assert_eq!(c.spec.mtp_head_rows, 0, "缺省必须 0 = 全表");
+        let c = OwlConfig::from_toml_str("[spec]\nmtp_head_rows = 32768\n").expect("解析");
+        assert_eq!(c.spec.mtp_head_rows, 32_768);
+        // 负值/非整数 = 拒（serde 的 usize）
+        let e = OwlConfig::from_toml_str("[spec]\nmtp_head_rows = -1\n")
+            .expect_err("负值必须拒");
+        assert!(e.contains("mtp_head_rows"), "拒语应点名键: {e}");
     }
 }
 

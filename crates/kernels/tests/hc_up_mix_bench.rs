@@ -8,6 +8,9 @@
 //! `CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=0 cargo test --release \
 //!    -p owl-kernels --test hc_up_mix_bench -- --nocapture`
 
+mod fi_support;
+use fi_support::time_us_amortized;
+
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -68,22 +71,6 @@ fn nibbles(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, mut f: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        f();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            f();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64());
-    }
-    best * 1e6 / 100.0
-}
 
 /// 每轮先 L2 冲刷再计时（减掉冲刷本身的基线）。生产图里 HC up 的权重每轮都是
 /// 冷读（80 块 × 1 MB 穿过 6 MB L2），热态台子会低估时间。
@@ -92,7 +79,7 @@ fn time_us_flush(
     flush: &mut impl FnMut(),
     mut f: impl FnMut(),
 ) -> f64 {
-    let base = time_us(stream, || flush());
+    let base = time_us_amortized(stream, 100, || flush());
     for _ in 0..10 {
         flush();
         f();
@@ -255,7 +242,7 @@ fn hc_up_mix_gate_and_bench() {
         let tu = t as u64;
 
         // 分件计时
-        let gemm_us = time_us(&stream, || unsafe {
+        let gemm_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_gemm)
                 .arg(&lp)
@@ -270,7 +257,7 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_gemm)
                 .expect("up gemm t");
         });
-        let mix_us = time_us(&stream, || unsafe {
+        let mix_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_mix)
                 .arg(&xp)
@@ -294,7 +281,7 @@ fn hc_up_mix_gate_and_bench() {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let v2_us = time_us(&stream, || unsafe {
+        let v2_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_v2)
                 .arg(&lp)
@@ -426,7 +413,7 @@ fn hc_up_mix_gate_and_bench() {
             block_dim: (512, 1, 1),
             shared_mem_bytes: 0,
         };
-        let v3_us = time_us(&stream, || unsafe {
+        let v3_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_v3)
                 .arg(&lp)
@@ -491,7 +478,7 @@ fn hc_up_mix_gate_and_bench() {
         }
 
         // v4：16 warp / 512 线程 + f16 dequant(LUT)。grid = h/32 + 4t
-        let v4_us = time_us(&stream, || unsafe {
+        let v4_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_v4)
                 .arg(&lp)
@@ -523,20 +510,20 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_v4)
                 .expect("up_mix4 tf");
         });
-        let nop_us = time_us(&stream, || unsafe {
+        let nop_us = time_us_amortized(&stream, 100, || unsafe {
             stream.launch_builder(&f_nop).launch(cfg_v2).expect("nop t");
         });
         // 发射底噪标定：同核连发 2 / 4 次 ⇒ 斜率 = 每发真实成本，截距 = 固定间隙
-        let nop2_us = time_us(&stream, || unsafe {
+        let nop2_us = time_us_amortized(&stream, 100, || unsafe {
             stream.launch_builder(&f_nop).launch(cfg_v2).expect("nop2");
             stream.launch_builder(&f_nop).launch(cfg_v2).expect("nop2");
         });
-        let nop4_us = time_us(&stream, || unsafe {
+        let nop4_us = time_us_amortized(&stream, 100, || unsafe {
             for _ in 0..4 {
                 stream.launch_builder(&f_nop).launch(cfg_v2).expect("nop4");
             }
         });
-        let v3x2_us = time_us(&stream, || unsafe {
+        let v3x2_us = time_us_amortized(&stream, 100, || unsafe {
             for _ in 0..2 {
                 stream
                     .launch_builder(&f_v3)
@@ -559,7 +546,7 @@ fn hc_up_mix_gate_and_bench() {
             (nop4_us - nop2_us) / 2.0,
             nop2_us - (nop4_us - nop2_us) / 2.0,
         );
-        let v2g_us = time_us(&stream, || unsafe {
+        let v2g_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_v2g)
                 .arg(&lp)
@@ -575,7 +562,7 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_v2)
                 .expect("v2 gemm-only");
         });
-        let v2i_us = time_us(&stream, || unsafe {
+        let v2i_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_v2i)
                 .arg(&lp)
@@ -623,7 +610,7 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_new)
                 .expect("up_mix tf");
         });
-        let um16_us = time_us(&stream, || unsafe {
+        let um16_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_um16)
                 .arg(&lp)
@@ -639,7 +626,7 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_um16)
                 .expect("up_mix16 t");
         });
-        let um_us = time_us(&stream, || unsafe {
+        let um_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_new)
                 .arg(&lp)
@@ -655,7 +642,7 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_new)
                 .expect("up_mix t");
         });
-        let inj_us = time_us(&stream, || unsafe {
+        let inj_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_inj)
                 .arg(&xp)
@@ -669,7 +656,7 @@ fn hc_up_mix_gate_and_bench() {
         });
         eprintln!("[f3] t={t} 分件: up_gemm {gemm_us:.2} + mix_inject {mix_us:.2} = {:.2} | up_mix+inject 单发 {um_us:.2}（inject 单独 {inj_us:.2}）· **BN16 {um16_us:.2}** · **v2 {v2_us:.2}（冲刷 {v2_flush_us:.2} vs v1 冲刷 {v1_flush_us:.2}）** · nop {nop_us:.2} · v2 拆件 gemm {v2g_us:.2} / inj {v2i_us:.2} · v3 {v3_us:.2} · **v4 {v4_us:.2}（冲刷 {v4_flush_us:.2}）**",gemm_us + mix_us);
         // 旧链
-        let old_us = time_us(&stream, || unsafe {
+        let old_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_gemm)
                 .arg(&lp)
@@ -697,7 +684,7 @@ fn hc_up_mix_gate_and_bench() {
                 .expect("mix_inject");
         });
         // 新链（**单发**：up+mix 与 inject 并发在两个 warp 组）
-        let new_us = time_us(&stream, || unsafe {
+        let new_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_new)
                 .arg(&lp)

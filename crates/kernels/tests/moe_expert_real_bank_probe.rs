@@ -148,26 +148,14 @@ fn real_checkpoint_bank_matches_reference() {
 
         // grouped GEMM
         {
-            let entry = "owl_moe_expert_gemm_f8w_f16";
             let src = <owl_kernels::ops::elems::MoeExpertGemmF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-            let f = exec
-                .load_aot(
-                    &mut res,
-                    src,
-                    entry,
-                    owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-                )
-                .expect("资产装载");
-            let pick = owl_kernels::driver::elems::moe_expert_gemm_f8w_f16(n, rows, cols, e);
-            exec.launch(
+            owl_macros::launch_aot!(
                 &mut res,
-                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-                &f,
-                entry,
-                pick.shape.grid,
-                pick.shape.block,
-                0,
-                &[
+                exec,
+                "owl_moe_expert_gemm_f8w_f16",
+                src,
+                owl_kernels::driver::elems::moe_expert_gemm_f8w_f16(n, rows, cols, e),
+                [
                     LaunchVal::Ptr(px),
                     LaunchVal::Ptr(p_off),
                     LaunchVal::Ptr(pw),
@@ -178,33 +166,19 @@ fn real_checkpoint_bank_matches_reference() {
                     LaunchVal::I32((cols / 128) as i32),
                     LaunchVal::I32(e as i32),
                     LaunchVal::Ptr(pgy),
-                ],
-            )
-            .expect("发射");
-            res.stream.synchronize().expect("sync");
+                ]
+            );
         }
         // expert GEMV
         {
-            let entry = "owl_moe_expert_gemv_f8w_f16";
             let src = <owl_kernels::ops::elems::MoeExpertGemvF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-            let f = exec
-                .load_aot(
-                    &mut res,
-                    src,
-                    entry,
-                    owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-                )
-                .expect("资产装载");
-            let pick = owl_kernels::driver::elems::moe_expert_gemv_f8w_f16(n, rows, cols);
-            exec.launch(
+            owl_macros::launch_aot!(
                 &mut res,
-                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-                &f,
-                entry,
-                pick.shape.grid,
-                pick.shape.block,
-                pick.shape.smem,
-                &[
+                exec,
+                "owl_moe_expert_gemv_f8w_f16",
+                src,
+                owl_kernels::driver::elems::moe_expert_gemv_f8w_f16(n, rows, cols),
+                [
                     LaunchVal::Ptr(px),
                     LaunchVal::Ptr(p_off),
                     LaunchVal::Ptr(pw),
@@ -216,10 +190,8 @@ fn real_checkpoint_bank_matches_reference() {
                     LaunchVal::I32(e as i32),
                     LaunchVal::I32(owl_kernels::driver::elems::gemv_f8w_qsplit(cols) as i32),
                     LaunchVal::Ptr(pvy),
-                ],
-            )
-            .expect("发射");
-            res.stream.synchronize().expect("sync");
+                ]
+            );
         }
 
         let want = reference(&w_h, &s_h, &x_h, n, rows, cols);

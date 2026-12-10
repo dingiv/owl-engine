@@ -21,6 +21,9 @@
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
+mod fi_support;
+use fi_support::time_us_amortized_reps;
+
 const SRC: &str = include_str!("../cu/gguf/gguf_gemm.cu");
 const GGUF_CUH: &str = include_str!("../cu/gguf/gguf.cuh");
 const TYPES: &str = "\
@@ -147,22 +150,6 @@ fn compile_with(
         .expect("fn")
 }
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, iters: usize, mut launch: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        launch();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            launch();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
-    }
-    best
-}
 
 #[test]
 fn gguf_dense_bench() {
@@ -247,7 +234,7 @@ fn gguf_dense_bench() {
         let grid = ((n.div_ceil(N_WARPS)) as u32, 1u32, 1u32);
         let block = (32u32, N_WARPS as u32, 1u32);
         let f = pick(ty);
-        let us = time_us(&stream, 200, || unsafe {
+        let us = time_us_amortized_reps(&stream, 3, 200, || unsafe {
             stream
                 .launch_builder(f)
                 .arg(&wp)
@@ -283,7 +270,7 @@ fn gguf_dense_bench() {
             let (iwp, _) = d_iw.device_ptr(&stream);
             let mut d_io = unsafe { stream.alloc::<u16>(n) }.unwrap();
             let (iyp, _) = d_io.device_ptr(&stream);
-            let iq_us = time_us(&stream, 200, || unsafe {
+            let iq_us = time_us_amortized_reps(&stream, 3, 200, || unsafe {
                 stream
                     .launch_builder(f)
                     .arg(&iwp)

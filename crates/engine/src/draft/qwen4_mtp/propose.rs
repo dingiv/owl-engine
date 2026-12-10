@@ -105,6 +105,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let st = DraftStep {
             q4,
             mtp,
+            head_rows: self.device.dev.spec_rt.mtp_head_rows(),
             env,
             rope: &rope,
             tp: tp.as_ref(),
@@ -253,6 +254,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let st = DraftStep {
             q4,
             mtp,
+            head_rows: self.device.dev.spec_rt.mtp_head_rows(),
             env,
             rope: &rope,
             tp: tp.as_ref(),

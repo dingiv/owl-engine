@@ -14,6 +14,9 @@
 //! `CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=0 cargo test --release \
 //!    -p owl-kernels --test moe_expert_fused_bench -- --nocapture`
 
+mod fi_support;
+use fi_support::time_us_amortized;
+
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -60,22 +63,6 @@ fn nibbles(len: usize, seed: u64) -> Vec<u8> {
 }
 
 /// 最好一批的 µs：warm 10 + 5 批 × 每批 100 发。
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, mut f: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        f();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            f();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64());
-    }
-    best * 1e6 / 100.0
-}
 
 struct Lay {
     off: Vec<f32>,
@@ -311,7 +298,7 @@ fn gate_up_silu_kernel_bench() {
         }
         let _ = launch_old; // 保留签名示意（真发在下面 time_us 里）
 
-        let old_us = time_us(&stream, || unsafe {
+        let old_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_old)
                 .arg(&xp)
@@ -359,7 +346,7 @@ fn gate_up_silu_kernel_bench() {
                 .launch(cfg_silu)
                 .expect("silu");
         });
-        let new_us = time_us(&stream, || unsafe {
+        let new_us = time_us_amortized(&stream, 100, || unsafe {
             stream
                 .launch_builder(&f_new)
                 .arg(&xp)
@@ -416,7 +403,7 @@ fn gate_up_silu_kernel_bench() {
                     "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16",
                     defs,
                 );
-                let us = time_us(&stream, || unsafe {
+                let us = time_us_amortized(&stream, 100, || unsafe {
                     stream
                         .launch_builder(&f)
                         .arg(&xp)

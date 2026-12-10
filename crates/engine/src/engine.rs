@@ -740,6 +740,7 @@ impl EngineKnobs {
                 mtp_window_min_ctx: cfg.spec.mtp_window_min_ctx,
                 mtp_ring: cfg.spec.mtp_ring,
                 mtp_draft_vocab: cfg.spec.mtp_draft_vocab,
+                mtp_head_rows: cfg.spec.mtp_head_rows,
                 adaptive_depth: cfg.spec.adaptive_depth,
                 depth_min: cfg.spec.depth_min,
                 depth_max: cfg.spec.depth_max,
@@ -892,6 +893,9 @@ pub struct DraftCfg {
     pub mtp_ring: bool,
     /// **GGUF MTP 草稿的头子集档**(`[spec] mtp_draft_vocab`;只服务 Qwen4 内建 MTP)
     pub mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
+    /// **草稿打分头的前缀行数上限**(`[spec] mtp_head_rows`;0 = 全表;
+    /// 只接 int8-row 头 ⇒ 每步少读 ~440 MB)
+    pub mtp_head_rows: usize,
     /// 自适应 depth（仅 MTP；两档图族 boot 期预捕获）
     pub adaptive_depth: bool,
     /// 自适应档下限 depth
@@ -945,6 +949,7 @@ impl Default for DraftCfg {
             mtp_window_min_ctx: 0,
             mtp_ring: false,
             mtp_draft_vocab: owl_shared::config::MtpDraftVocab::Auto,
+            mtp_head_rows: 0,
             adaptive_depth: false,
             depth_min: 3,
             depth_max: 0,
@@ -2796,6 +2801,10 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             // **草稿头子集档**（`[spec] mtp_draft_vocab`）：boot 建子集头时消费；
             // `full` = 关子集（W22 之前的行为）。
             mtp_draft_vocab: cfg.knobs.draft.mtp_draft_vocab,
+            // **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
+            // 只接 int8-row 头 —— 头型是装载期事实，随 `head_quant` 一起过门。
+            mtp_head_rows: cfg.knobs.draft.mtp_head_rows,
+            head_i8: cfg.knobs.head_quant == owl_shared::config::HeadQuant::RtnInt8Row,
         },
     )
     .await?;

@@ -15,6 +15,8 @@
 //!        cargo test --release -p owl-kernels --features device,marlin \
 //!        --test dense_w4_gemv_bench -- --nocapture`
 
+mod fi_support;
+
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -480,8 +482,9 @@ fn dense_w4_gemv_vs_marlin() {
                 }
                 b2 * 1e6 / 100.0
             };
-            eprintln!(
-                "{tag:>15} {m:3} {us:10.2} {gbs:8.1} {:7.1}% {mar:8.2} {gemm_us:9.2} {per_step:6}{wpr_txt}",
+            let mar_txt = fi_support::fmt_metric(mar, 8, 2);
+            println!(
+                "{tag:>15} {m:3} {us:10.2} {gbs:8.1} {:7.1}% {mar_txt} {gemm_us:9.2} {per_step:6}{wpr_txt}",
                 100.0 * gbs / PEAK_GBS
             );
         }

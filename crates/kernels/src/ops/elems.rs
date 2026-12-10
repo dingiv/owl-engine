@@ -599,62 +599,8 @@ pub static GEMV_I8W_MT7_BF16: KernelMeta = meta_of::<GemvI8wMt7Bf16>();
 /// 语义与 `owl_gemv_i8w_mt_*` **同**（`y` 末参、`tokens` 标量裁）；差别只有
 /// f32 求和顺序（Strata 自述 "differs only by the float summation order"）
 /// ⇒ 门是 1e-3 相对容差（`tests/gemv_i8w_split_gate.rs`），不是逐位门。
-macro_rules! gemv_i8w_split_spec {
-    ($name:ident, $entry:literal, $ty:ident) => {
-        pub struct $name;
-        #[kernel_tags("dom.elem", "role.gemv", "quant.int8", "feat.head", "phase.decode")]
-        impl KernelSpec for $name {
-            const ENTRY: &'static str = $entry;
-            const SRC: &'static str = "cu/elems/gemv_i8w_split.cu";
-            const PARAMS: &'static [Param] = &[
-                Param::t_in("w", Dtype::I8, 2),
-                Param::t_in("scale", Dtype::F32, 1),
-                Param::t_in("x", Dtype::$ty, 2),
-                Param::i32("rows"),
-                Param::i32("cols"),
-                Param::i32("tokens"),
-                Param::t_out("y", Dtype::$ty, 2),
-            ];
-            const LAWS: &'static [Law] = &[Law::OutputFinite];
-            const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-            const DETERMINISM: Determinism = Determinism::Deterministic;
-        }
-    };
-}
 
-gemv_i8w_split_spec!(GemvI8wSplitW2Nt1F16, "owl_gemv_i8w_split_w2_nt1_f16", F16);
-gemv_i8w_split_spec!(GemvI8wSplitW2Nt8F16, "owl_gemv_i8w_split_w2_nt8_f16", F16);
-gemv_i8w_split_spec!(GemvI8wSplitW4Nt1F16, "owl_gemv_i8w_split_w4_nt1_f16", F16);
-gemv_i8w_split_spec!(GemvI8wSplitW4Nt8F16, "owl_gemv_i8w_split_w4_nt8_f16", F16);
-gemv_i8w_split_spec!(
-    GemvI8wSplitW2Nt1Bf16,
-    "owl_gemv_i8w_split_w2_nt1_bf16",
-    BF16
-);
-gemv_i8w_split_spec!(
-    GemvI8wSplitW2Nt8Bf16,
-    "owl_gemv_i8w_split_w2_nt8_bf16",
-    BF16
-);
-gemv_i8w_split_spec!(
-    GemvI8wSplitW4Nt1Bf16,
-    "owl_gemv_i8w_split_w4_nt1_bf16",
-    BF16
-);
-gemv_i8w_split_spec!(
-    GemvI8wSplitW4Nt8Bf16,
-    "owl_gemv_i8w_split_w4_nt8_bf16",
-    BF16
-);
 
-pub static GEMV_I8W_SPLIT_W2_NT1_F16: KernelMeta = meta_of::<GemvI8wSplitW2Nt1F16>();
-pub static GEMV_I8W_SPLIT_W2_NT8_F16: KernelMeta = meta_of::<GemvI8wSplitW2Nt8F16>();
-pub static GEMV_I8W_SPLIT_W4_NT1_F16: KernelMeta = meta_of::<GemvI8wSplitW4Nt1F16>();
-pub static GEMV_I8W_SPLIT_W4_NT8_F16: KernelMeta = meta_of::<GemvI8wSplitW4Nt8F16>();
-pub static GEMV_I8W_SPLIT_W2_NT1_BF16: KernelMeta = meta_of::<GemvI8wSplitW2Nt1Bf16>();
-pub static GEMV_I8W_SPLIT_W2_NT8_BF16: KernelMeta = meta_of::<GemvI8wSplitW2Nt8Bf16>();
-pub static GEMV_I8W_SPLIT_W4_NT1_BF16: KernelMeta = meta_of::<GemvI8wSplitW4Nt1Bf16>();
-pub static GEMV_I8W_SPLIT_W4_NT8_BF16: KernelMeta = meta_of::<GemvI8wSplitW4Nt8Bf16>();
 
 // ============================================================================
 // W8A8 head:per-token 激活量化 + dp4a 多 token GEMV(2026-10-22)
@@ -1128,7 +1074,7 @@ impl KernelSpec for MoeExpertGemmW4a16V2F16 {
         Param::t_in("row_map", Dtype::U32, 1),
         Param::t_in("src_row", Dtype::F32, 1),
         Param::t_out("ye", Dtype::F16, 2),
-        Param::i32("scatter"),
+        Param::i32("scatter_mode"),
         Param::i32("gsrc"),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -1193,7 +1139,7 @@ impl KernelSpec for DenseGemvW4a16G32F16 {
     const PARAMS: &'static [Param] = &[
         Param::t_in("w", Dtype::U32, 2), // [rows, cols/8] nibble（LSB = 偶 k）
         Param::t_in("s", Dtype::F16, 2), // [rows, groups]
-        Param::t_in("zp", Dtype::U32, 2), // [ceil(rows/8), groups]
+        Param::t_in("z", Dtype::U32, 2), // [ceil(rows/8), groups]
         Param::t_in("x", Dtype::F16, 2), // [tokens, cols]
         Param::i32("rows"),
         Param::i32("cols"),
@@ -1220,7 +1166,7 @@ impl KernelSpec for DenseGemvW4a16G32GF16 {
     const PARAMS: &'static [Param] = &[
         Param::t_in("w", Dtype::U32, 2),
         Param::t_in("s", Dtype::F16, 2),
-        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("z", Dtype::U32, 2),
         Param::t_in("x", Dtype::F16, 2),
         Param::i32("rows"),
         Param::i32("cols"),
@@ -1244,7 +1190,7 @@ impl KernelSpec for DenseGemvW4a16G32GSiluF16 {
     const PARAMS: &'static [Param] = &[
         Param::t_in("w", Dtype::U32, 2),
         Param::t_in("s", Dtype::F16, 2),
-        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("z", Dtype::U32, 2),
         Param::t_in("x", Dtype::F16, 2),
         Param::i32("rows"),
         Param::i32("cols"),
@@ -1271,7 +1217,7 @@ impl KernelSpec for DenseGemvW4a16G32GSiluWprF16 {
     const PARAMS: &'static [Param] = &[
         Param::t_in("w", Dtype::U32, 2),
         Param::t_in("s", Dtype::F16, 2),
-        Param::t_in("zp", Dtype::U32, 2),
+        Param::t_in("z", Dtype::U32, 2),
         Param::t_in("x", Dtype::F16, 2),
         Param::i32("rows"),
         Param::i32("cols"),
@@ -1299,7 +1245,7 @@ macro_rules! dense_gemv_g32_gwpr_spec {
                 &[
                     Param::t_in("w", Dtype::U32, 2),
                     Param::t_in("s", Dtype::F16, 2),
-                    Param::t_in("zp", Dtype::U32, 2),
+                    Param::t_in("z", Dtype::U32, 2),
                     Param::t_in("x", Dtype::F16, 2),
                     Param::i32("rows"),
                     Param::i32("cols"),
@@ -1311,7 +1257,7 @@ macro_rules! dense_gemv_g32_gwpr_spec {
                 &[
                     Param::t_in("w", Dtype::U32, 2),
                     Param::t_in("s", Dtype::F16, 2),
-                    Param::t_in("zp", Dtype::U32, 2),
+                    Param::t_in("z", Dtype::U32, 2),
                     Param::t_in("x", Dtype::F16, 2),
                     Param::i32("rows"),
                     Param::i32("cols"),
@@ -1525,8 +1471,6 @@ impl KernelSpec for MoeExpertGateUpSiluW4a16V2F16 {
         Param::i32("cols"),
         Param::i32("groups"),
         Param::i32("e"),
-        Param::t_in("src_row", Dtype::F32, 1),
-        Param::i32("gsrc"),
         Param::t_out("y", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -2294,18 +2238,18 @@ impl KernelSpec for MoePagedCopy {
         Param::t_in("step_slot", Dtype::U32, 1),
         Param::t_in("page", Dtype::U32, 1),
         Param::t_in("dep", Dtype::F16, 2),
-        Param::t_in("host_gate", Dtype::F8E4M3, 2),
-        Param::t_in("host_up", Dtype::F8E4M3, 2),
-        Param::t_in("host_down", Dtype::F8E4M3, 2),
-        Param::t_in("host_gate_scale", Dtype::F32, 2),
-        Param::t_in("host_up_scale", Dtype::F32, 2),
-        Param::t_in("host_down_scale", Dtype::F32, 2),
-        Param::t_out("slot_gate", Dtype::F8E4M3, 2),
-        Param::t_inout("slot_up", Dtype::F8E4M3, 2),
-        Param::t_inout("slot_down", Dtype::F8E4M3, 2),
-        Param::t_inout("slot_gate_scale", Dtype::F32, 2),
-        Param::t_inout("slot_up_scale", Dtype::F32, 2),
-        Param::t_inout("slot_down_scale", Dtype::F32, 2),
+        Param::t_in("hg", Dtype::F8E4M3, 2),
+        Param::t_in("hu", Dtype::F8E4M3, 2),
+        Param::t_in("hd", Dtype::F8E4M3, 2),
+        Param::t_in("hgs", Dtype::F32, 2),
+        Param::t_in("hus", Dtype::F32, 2),
+        Param::t_in("hds", Dtype::F32, 2),
+        Param::t_out("dg", Dtype::F8E4M3, 2),
+        Param::t_inout("du", Dtype::F8E4M3, 2),
+        Param::t_inout("dd", Dtype::F8E4M3, 2),
+        Param::t_inout("dgs", Dtype::F32, 2),
+        Param::t_inout("dus", Dtype::F32, 2),
+        Param::t_inout("dds", Dtype::F32, 2),
         Param::sz("bg"),
         Param::sz("bu"),
         Param::sz("bd"),
@@ -2347,24 +2291,24 @@ impl KernelSpec for MoePagedCopyAwq {
         // [E] 0 = 驻留命中（本波不搬）/ 1 = 需搬（多波档按它跳过命中专家）
         Param::t_in("page", Dtype::U32, 1),
         Param::t_in("dep", Dtype::F16, 2),
-        Param::t_in("host_gate", Dtype::U8, 2),
-        Param::t_in("host_up", Dtype::U8, 2),
-        Param::t_in("host_down", Dtype::U8, 2),
-        Param::t_in("host_gate_scale", Dtype::BF16, 2),
-        Param::t_in("host_up_scale", Dtype::BF16, 2),
-        Param::t_in("host_down_scale", Dtype::BF16, 2),
-        Param::t_in("host_gate_zp", Dtype::U32, 2),
-        Param::t_in("host_up_zp", Dtype::U32, 2),
-        Param::t_in("host_down_zp", Dtype::U32, 2),
-        Param::t_out("slot_gate", Dtype::U8, 2),
-        Param::t_inout("slot_up", Dtype::U8, 2),
-        Param::t_inout("slot_down", Dtype::U8, 2),
-        Param::t_inout("slot_gate_scale", Dtype::BF16, 2),
-        Param::t_inout("slot_up_scale", Dtype::BF16, 2),
-        Param::t_inout("slot_down_scale", Dtype::BF16, 2),
-        Param::t_inout("slot_gate_zp", Dtype::U32, 2),
-        Param::t_inout("slot_up_zp", Dtype::U32, 2),
-        Param::t_inout("slot_down_zp", Dtype::U32, 2),
+        Param::t_in("hg", Dtype::U8, 2),
+        Param::t_in("hu", Dtype::U8, 2),
+        Param::t_in("hd", Dtype::U8, 2),
+        Param::t_in("hgs", Dtype::BF16, 2),
+        Param::t_in("hus", Dtype::BF16, 2),
+        Param::t_in("hds", Dtype::BF16, 2),
+        Param::t_in("hgz", Dtype::U32, 2),
+        Param::t_in("huz", Dtype::U32, 2),
+        Param::t_in("hdz", Dtype::U32, 2),
+        Param::t_out("dg", Dtype::U8, 2),
+        Param::t_inout("du", Dtype::U8, 2),
+        Param::t_inout("dd", Dtype::U8, 2),
+        Param::t_inout("dgs", Dtype::BF16, 2),
+        Param::t_inout("dus", Dtype::BF16, 2),
+        Param::t_inout("dds", Dtype::BF16, 2),
+        Param::t_inout("dgz", Dtype::U32, 2),
+        Param::t_inout("duz", Dtype::U32, 2),
+        Param::t_inout("ddz", Dtype::U32, 2),
         Param::sz("bg"),
         Param::sz("bu"),
         Param::sz("bd"),
@@ -2395,24 +2339,24 @@ impl KernelSpec for MoePagedCopyAwqRing {
     const PARAMS: &'static [Param] = &[
         Param::t_in("experts", Dtype::U32, 1),
         Param::t_in("dep", Dtype::F16, 0),
-        Param::t_in("host_gate", Dtype::U8, 0),
-        Param::t_in("host_up", Dtype::U8, 0),
-        Param::t_in("host_down", Dtype::U8, 0),
-        Param::t_in("host_gate_scale", Dtype::BF16, 0),
-        Param::t_in("host_up_scale", Dtype::BF16, 0),
-        Param::t_in("host_down_scale", Dtype::BF16, 0),
-        Param::t_in("host_gate_zp", Dtype::U32, 0),
-        Param::t_in("host_up_zp", Dtype::U32, 0),
-        Param::t_in("host_down_zp", Dtype::U32, 0),
-        Param::t_out("ring_gate", Dtype::U8, 0),
-        Param::t_inout("ring_up", Dtype::U8, 0),
-        Param::t_inout("ring_down", Dtype::U8, 0),
-        Param::t_inout("ring_gate_scale", Dtype::BF16, 0),
-        Param::t_inout("ring_up_scale", Dtype::BF16, 0),
-        Param::t_inout("ring_down_scale", Dtype::BF16, 0),
-        Param::t_inout("ring_gate_zp", Dtype::U32, 0),
-        Param::t_inout("ring_up_zp", Dtype::U32, 0),
-        Param::t_inout("ring_down_zp", Dtype::U32, 0),
+        Param::t_in("hg", Dtype::U8, 0),
+        Param::t_in("hu", Dtype::U8, 0),
+        Param::t_in("hd", Dtype::U8, 0),
+        Param::t_in("hgs", Dtype::BF16, 0),
+        Param::t_in("hus", Dtype::BF16, 0),
+        Param::t_in("hds", Dtype::BF16, 0),
+        Param::t_in("hgz", Dtype::U32, 0),
+        Param::t_in("huz", Dtype::U32, 0),
+        Param::t_in("hdz", Dtype::U32, 0),
+        Param::t_out("dg", Dtype::U8, 0),
+        Param::t_inout("du", Dtype::U8, 0),
+        Param::t_inout("dd", Dtype::U8, 0),
+        Param::t_inout("dgs", Dtype::BF16, 0),
+        Param::t_inout("dus", Dtype::BF16, 0),
+        Param::t_inout("dds", Dtype::BF16, 0),
+        Param::t_inout("dgz", Dtype::U32, 0),
+        Param::t_inout("duz", Dtype::U32, 0),
+        Param::t_inout("ddz", Dtype::U32, 0),
         Param::sz("bg"),
         Param::sz("bu"),
         Param::sz("bd"),
@@ -2505,7 +2449,7 @@ impl KernelSpec for MoePagedSlotIdsF32Awq {
         Param::t_in("plan_count", Dtype::U32, 1),
         Param::t_in("dep", Dtype::U8, 2),
         Param::t_out("out_ids", Dtype::F32, 1),
-        Param::t_inout("out_weights", Dtype::F32, 1),
+        Param::t_inout("out_w", Dtype::F32, 1),
         Param::t_inout("off", Dtype::F32, 1),
         Param::i32("n"),
         Param::i32("e"),
@@ -2554,7 +2498,7 @@ impl KernelSpec for MoePagedSlotIdsF32 {
         Param::t_in("plan_count", Dtype::U32, 1),
         Param::t_in("dep", Dtype::F8E4M3, 2),
         Param::t_out("out_ids", Dtype::F32, 1),
-        Param::t_inout("out_weights", Dtype::F32, 1),
+        Param::t_inout("out_w", Dtype::F32, 1),
         Param::t_inout("off", Dtype::F32, 1),
         Param::i32("n"),
         Param::i32("e"),
@@ -2777,8 +2721,8 @@ impl KernelSpec for MoeCombineCpuF16 {
         Param::t_in("weight", Dtype::F32, 1),
         Param::t_in("dep", Dtype::U32, 1),
         Param::i32("n"),
-        Param::i32("t"),
-        Param::i32("h"),
+        Param::i32("T"),
+        Param::i32("H"),
         Param::t_out("out", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -2797,7 +2741,7 @@ impl KernelSpec for MoePagedSplitPageF32 {
         Param::t_in("ids", Dtype::F32, 1),
         Param::t_in("weights", Dtype::F32, 1),
         Param::t_in("page", Dtype::U32, 1),
-        Param::t_out("split", Dtype::F32, 1),
+        Param::t_out("out", Dtype::F32, 1),
         Param::i32("n"),
         Param::i32("e"),
     ];
@@ -2823,8 +2767,8 @@ impl KernelSpec for MoeCombineCpuF32 {
         Param::t_in("weight", Dtype::F32, 1),
         Param::t_in("dep", Dtype::U32, 1),
         Param::i32("n"),
-        Param::i32("t"),
-        Param::i32("h"),
+        Param::i32("T"),
+        Param::i32("H"),
         Param::t_out("out", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -2884,8 +2828,8 @@ impl KernelSpec for HcCombineNormF16 {
         Param::t_in("block_out", Dtype::F16, 2),
         Param::t_in("inj", Dtype::F16, 2),
         Param::t_in("alpha", Dtype::F16, 1),
-        Param::i32("t"),
-        Param::i32("h"),
+        Param::i32("T"),
+        Param::i32("H"),
         Param::i32("hc"),
         Param::f32("eps"),
         Param::t_inout("res_out", Dtype::F16, 3),
@@ -2952,22 +2896,20 @@ impl KernelSpec for W4a16MmGu2F16 {
     const ENTRY: &'static str = "owl_w4a16_mm_gu2_f16";
     const SRC: &'static str = "cu/elems/w4a16_mm.cu";
     const PARAMS: &'static [Param] = &[
-        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("xe", Dtype::F16, 2),
         Param::t_in("wg", Dtype::U32, 2),
         Param::t_in("sg", Dtype::F16, 2),
         Param::t_in("zg", Dtype::U32, 2),
-        Param::t_in("wu", Dtype::U32, 2),
-        Param::t_in("su", Dtype::F16, 2),
-        Param::t_in("zu", Dtype::U32, 2),
         Param::i32("rows"),
         Param::i32("cols"),
         Param::i32("groups"),
         Param::i32("n"),
-        Param::i32("per"),
+        Param::i32("nchunk_per_z"),
         Param::t_out("part", Dtype::F32, 2),
         // ticket 收尾（2026-12-13）：每列块一个 u32 计数，最后到的 CTA 做定序求和+swiglu 并清零
         Param::t_inout("ticket", Dtype::U32, 2),
         Param::t_out("out", Dtype::F16, 2),
+
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -3710,8 +3652,8 @@ impl KernelSpec for RopeHalfPartialDualF16 {
         Param::sz("k_heads"),
         Param::sz("head_dim"),
         Param::sz("half"),
-        Param::t_inout("out_q", Dtype::F16, 2),
-        Param::t_out("out_k", Dtype::F16, 2),
+        Param::t_inout("oq", Dtype::F16, 2),
+        Param::t_out("ok", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -4031,23 +3973,6 @@ mod tests {
     }
 }
 
-pub struct ArgmaxMarginF16;
-
-#[kernel_tags("dom.elem", "role.sample", "phase.decode")]
-impl KernelSpec for ArgmaxMarginF16 {
-    const ENTRY: &'static str = "owl_argmax_margin_f16";
-    const SRC: &'static str = "cu/elems/argmax_f16.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("x", Dtype::F16, 2),
-        Param::i32("n"),
-        Param::i32("offset"),
-        Param::t_out("out", Dtype::F32, 1),
-    ];
-    const LAWS: &'static [Law] = &[Law::OutputFinite];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-pub static ARGMAX_MARGIN_F16: KernelMeta = meta_of::<ArgmaxMarginF16>();
 
 pub struct GemvF16;
 

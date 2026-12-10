@@ -355,3 +355,147 @@ impl TestRes {
         self.stream.memset_zeros(s).expect("memset");
     }
 }
+
+// ============================================================================
+// 共享测试素材（2026-12-14 归并）
+// ============================================================================
+//
+// 为什么收在这里：`lcg_f16` 在 20 个测试文件里各写一份、`f16s` 20 份、
+// `f32s` 19 份、`half_bits` 13 份 —— 逐字节相同的模板代码。新用例直接
+// `use fi_support::{lcg_f16, f16s, f32s};`，不再复制粘贴（写错一份就少一份）。
+
+/// 确定性 int8 素材（取值域 `[-127,127]`；`seed` 决定序列）。
+pub fn lcg_u8(n: usize, seed: u32) -> Vec<u8> {
+    (0..n)
+        .map(|i| {
+            let x = seed
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+            ((x % 255) as i32 - 127) as i8 as u8
+        })
+        .collect()
+}
+
+/// 确定性 f16 素材（`[-1,1)`，返回 half 位型）。
+pub fn lcg_f16(n: usize, seed: u32) -> Vec<u16> {
+    (0..n)
+        .map(|i| {
+            let x = seed
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+            half::f16::from_f32(((x & 0xFFFF) as f32 / 65535.0 - 0.5) * 2.0).to_bits()
+        })
+        .collect()
+}
+
+/// `&[f32]` → 小端字节（H2D 落块用）。
+pub fn f32s(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// `&[u16]`（half 位型）→ 小端字节。
+pub fn f16s(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// `f32` → half 位型（装载/期望值口径）。
+pub fn half_bits(x: f32) -> u16 {
+    half::f16::from_f32(x).to_bits()
+}
+
+// ============================================================================
+// 计时口径（2026-12-14 定谳：两个量具，名字自解释，别混用）
+// ============================================================================
+//
+// 背景：仓里曾有 13 份本地 `time_us`，两种口径混着用 ——
+// - **amortized best**：预热后跑 `reps` 轮、每轮 `iters` 发，取最好轮 ÷ iters
+//   （把 launch 开销平摊掉，用于"核本身的吞吐"）；
+// - **单发中位数**：每次一发，取中位数（把 launch 开销算进去，用于"发射一次多贵"）。
+// 同一个核两者能差 20~40%（实测 `w4a16_fam_bench`），所以**不许混用**。
+// 新 bench 一律用这里，别再写本地 `time_us`。
+
+/// **amortized best**（µs/发）：预热 `warmup` 发 → `reps` 轮 × 每轮 `iters` 发 → 取最好轮。
+pub fn time_us_amortized(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    iters: usize,
+    mut f: impl FnMut(),
+) -> f64 {
+    for _ in 0..10 {
+        f();
+    }
+    stream.synchronize().expect("warmup sync");
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        stream.synchronize().expect("sync");
+        best = best.min(t0.elapsed().as_secs_f64());
+    }
+    best * 1e6 / iters.max(1) as f64
+}
+
+/// **单发中位数**（µs/发）：预热 10 发 → 9 次单发 → 中位数（含 launch 开销）。
+pub fn time_us_single(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    mut f: impl FnMut(),
+) -> f64 {
+    for _ in 0..10 {
+        f();
+    }
+    stream.synchronize().expect("warmup sync");
+    let mut v = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let t0 = std::time::Instant::now();
+        f();
+        stream.synchronize().expect("sync");
+        v.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2]
+}
+
+// ============================================================================
+// bench 打印口径（2026-12-14）：**NaN 不许直接打出来**
+// ============================================================================
+//
+// 22 个测试文件用 `f64::NAN` 表示"这一档没测 / 不适用"（设备未设、本 m 档不走
+// 该核、探针不可用…）。直接把 NaN 打进格式串会得到 `NaN us / NaN TFLOPS`，
+// 读表的人分不清「测坏了」和「不适用」（`gemm_f8w_a16_tc_mt_bench` 的 i8 臂
+// 就是这么误导了两轮）。**打印走这里**：非有限值一律渲染成 `—`。
+
+/// 把可能为 NaN/inf 的量渲染成定宽文本（`—` = 未测/不适用）。
+pub fn fmt_metric(x: f64, w: usize, prec: usize) -> String {
+    if x.is_finite() {
+        format!("{x:w$.prec$}")
+    } else {
+        format!("{:>w$}", "—", w = w)
+    }
+}
+
+/// **amortized best（可指定轮数）**：`reps` 轮 × 每轮 `iters` 发，取最好轮 ÷ iters。
+///
+/// 为什么要有它：仓里各台子的 `reps` 不同（3 / 5），而 `reps` 会改变 min 的分布
+/// （轮数越多 min 越低）⇒ 迁移时**必须保留原轮数**，否则数字会静默变化。
+pub fn time_us_amortized_reps(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    reps: usize,
+    iters: usize,
+    mut f: impl FnMut(),
+) -> f64 {
+    for _ in 0..10 {
+        f();
+    }
+    stream.synchronize().expect("warmup sync");
+    let mut best = f64::MAX;
+    for _ in 0..reps.max(1) {
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        stream.synchronize().expect("sync");
+        best = best.min(t0.elapsed().as_secs_f64());
+    }
+    best * 1e6 / iters.max(1) as f64
+}

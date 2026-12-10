@@ -311,14 +311,28 @@ fn symbols_of(text: &str) -> Vec<String> {
         let Some(body) = t.strip_prefix("#define ") else {
             continue;
         };
-        let Some((mac, _)) = body.split_once('(') else {
+        let Some((mac, rest)) = body.split_once('(') else {
             continue;
         };
         let mac = mac.trim();
         if mac.is_empty() || !mac.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        if body.contains("void ") {
+        // **宏转发一跳也算**（2026-12-14）：`#define X(NAME, ..) Y(NAME, ..)`
+        // 本身不含 `void`（如 `OWL_MMQ2_WRAP → OWL_MMQ2_WRAP_LB`），但它把首参
+        // 一路传到含 `void` 的那层。只认"体里有 void"会把这类宏生成的核
+        // （`owl_mmq2_q8_0_j64` 等）漏出符号清单 ⇒ R1 误报"编出但未声明"。
+        // 首参 = **形参表的第一个**（`rest` 才是 `(` 之后的部分；拿整个 body
+        // 会得到 `MAC(NAME`，`(` 让 alnum 判据永远假 —— 2026-12-14 定谳）。
+        let first_param = rest.split(',').next().unwrap_or("").trim();
+        // 替换体 = **形参表结束的那个 `)` 之后**（用 first，不是 last：多行宏
+        // 的替换体里还会出现 `)`，取 last 会拿到空串）。
+        let repl = rest.split_once(')').map(|(_, r)| r).unwrap_or("");
+        if body.contains("void ")
+            || (!first_param.is_empty()
+                && first_param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && repl.contains(first_param))
+        {
             macros.push(mac.to_string());
         }
     }
@@ -332,9 +346,14 @@ fn symbols_of(text: &str) -> Vec<String> {
         }
         let first = rest.split(',').next().unwrap_or("").trim();
         // 全大写 = 宏形参(NAME/PARAMS/…),不是核名 —— 真核名一律含小写
+        // **真核名必须带命名空间前缀**（`owl_` / `vllm_` / `fla_` / `probe_` /
+        // `fi_`）。不加这条，宏的**形参名**（`k0` / `c0` / `cur` / `stg`）会被
+        // 当成核名混进清单（2026-12-14 实测：R1 里 5 条这种垃圾项）。
         if !first.is_empty()
             && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && first.chars().any(|c| c.is_ascii_lowercase())
+            && ["owl_", "vllm_", "fla_", "probe_", "fi_"]
+                .iter()
+                .any(|p| first.starts_with(p))
         {
             out.push(first.to_string());
         }

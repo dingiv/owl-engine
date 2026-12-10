@@ -538,23 +538,6 @@ gguf_mmq2_grp4h_spec!(GgufMmq2Grp4hQ8_0J8, crate::family::gguf::MMQ2_GRP4H_Q8_0_
 gguf_mmq2_grp4h_spec!(GgufMmq2Grp4hQ5KJ8, crate::family::gguf::MMQ2_GRP4H_Q5K_J8);
 gguf_mmq2_grp4h_spec!(GgufMmq2Grp4hQ6KJ8, crate::family::gguf::MMQ2_GRP4H_Q6K_J8);
 
-/// **参数面探针**（诊断；见 `gguf_mmq2.cu` 同节注释）
-pub struct GgufMmq2MmProbe;
-
-// 探针也走生产算子准入面（boot 的 tag_index 会逐算子查 tag）⇒ 必须带 tag。
-#[kernel_tags("dom.gguf", "quant.gguf", "role.gemm")]
-impl KernelSpec for GgufMmq2MmProbe {
-    const ENTRY: &'static str = "owl_mmq2_mm_probe";
-    const SRC: &'static str = crate::family::gguf::MMQ2_SRC;
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("cta_mat", Dtype::U32, 1),
-        Param::t_in("cta_tile", Dtype::U32, 1),
-        Param::t_in("out_tab", Dtype::F16, 2),
-    ];
-    const LAWS: &'static [Law] = &[];
-    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
 gguf_mmq2_mm_spec!(GgufMmq2MmQ5KJ8, crate::family::gguf::MMQ2_MM_Q5K_J8);
 gguf_mmq2_mm_spec!(GgufMmq2MmQ6KJ8, crate::family::gguf::MMQ2_MM_Q6K_J8);
 
@@ -1015,9 +998,9 @@ pub struct GgufExpertMmqQ4KJ136;
 
 const EXPERT_MMQ_PARAMS: &[Param] = &[
     // 槽 bank：逐槽整块（与 MMVQ 专家核同布局）
-    Param::t_in("weights", Dtype::U8, 2),
+    Param::t_in("vx", Dtype::U8, 2),
     // MMQ 激活：`[k/128][m_pad]`，由 `owl_mmq2_quant_q8_1_{d4,ds4}` 产出
-    Param::t_in("xq", Dtype::U8, 2),
+    Param::t_in("vy", Dtype::U8, 2),
     // 每槽 dispatch 行区间（int32 前缀和）
     Param::t_in("bounds", Dtype::U32, 1),
     // dispatch 行 → 输出行（本仓 = 恒等）
@@ -1370,7 +1353,6 @@ pub static MMQ2_IQ2XS_J16: KernelMeta = meta_of::<GgufMmq2IQ2XSJ16>();
 pub static MMQ2_MM_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2MmQ8_0J8>();
 pub static MMQ2_MM_Q5K_J8: KernelMeta = meta_of::<GgufMmq2MmQ5KJ8>();
 pub static MMQ2_MM_Q6K_J8: KernelMeta = meta_of::<GgufMmq2MmQ6KJ8>();
-pub static MMQ2_MM_PROBE: KernelMeta = meta_of::<GgufMmq2MmProbe>();
 // **同输入组批一发**（W24）：N=2/4 × 三型
 pub static MMQ2_GRP2_Q8_0_J8: KernelMeta = meta_of::<GgufMmq2Grp2Q8_0J8>();
 pub static MMQ2_GRP2_Q5K_J8: KernelMeta = meta_of::<GgufMmq2Grp2Q5KJ8>();

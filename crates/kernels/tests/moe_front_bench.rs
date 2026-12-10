@@ -16,6 +16,9 @@
 //! ```
 //! （`OWL_BENCH_ARCH` 可覆盖 nvrtc 目标，缺省 `compute_86`；4080 用 `compute_89`。）
 
+mod fi_support;
+use fi_support::time_us_amortized_reps;
+
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -60,22 +63,6 @@ fn compile(ctx: &Arc<CudaContext>, src: &'static str, entry: &str) -> CudaFuncti
 /// 而 host 侧逐发提交（cudarc `launch_builder` + 本机 load>5）单发就要几微秒
 /// ⇒ 直接计时量到的是**主机提交**，不是设备。台子第一版就踩了这个坑
 /// （三发链 11.1 µs 全是 CPU 价）。
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, iters: usize, mut launch: impl FnMut()) -> f64 {
-    for _ in 0..20 {
-        launch();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            launch();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
-    }
-    best
-}
 
 /// 把 `launch` 重复 `reps` 次捕获成一张图（之后按图计时/回放）。
 fn capture(
@@ -260,7 +247,7 @@ fn moe_front_bench() {
                 .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 .expect("front-scan");
         });
-        let t = time_us(&stream, 200, || g.launch().expect("replay")) / REPS as f64;
+        let t = time_us_amortized_reps(&stream, 3, 200, || g.launch().expect("replay")) / REPS as f64;
         front_scan.push((fe, fk, t));
     }
     g_chain.upload().expect("upload");
@@ -280,7 +267,7 @@ fn moe_front_bench() {
         .unwrap_or_default();
     eprintln!("[clocks] {}", clk.trim());
     // 单发档也量一下（只作参照：host 提交价 vs 图内价）
-    let t_route = time_us(&stream, 200, || unsafe {
+    let t_route = time_us_amortized_reps(&stream, 3, 200, || unsafe {
         stream
             .launch_builder(&f_route)
             .arg(&p_logits)
@@ -297,7 +284,7 @@ fn moe_front_bench() {
             })
             .expect("route");
     });
-    let t_off = time_us(&stream, 200, || unsafe {
+    let t_off = time_us_amortized_reps(&stream, 3, 200, || unsafe {
         stream
             .launch_builder(&f_off)
             .arg(&p_ids)
@@ -311,7 +298,7 @@ fn moe_front_bench() {
             })
             .expect("offsets");
     });
-    let t_disp = time_us(&stream, 200, || unsafe {
+    let t_disp = time_us_amortized_reps(&stream, 3, 200, || unsafe {
         stream
             .launch_builder(&f_disp)
             .arg(&p_ids)
@@ -399,7 +386,7 @@ fn moe_front_bench() {
                 .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 .expect("route-scan");
         });
-        let t = time_us(&stream, 200, || g.launch().expect("replay")) / REPS as f64;
+        let t = time_us_amortized_reps(&stream, 3, 200, || g.launch().expect("replay")) / REPS as f64;
         scan.push((se, sk, t));
     }
     let g_route = capture(&stream, REPS, launch_route);
@@ -430,7 +417,7 @@ fn moe_front_bench() {
             .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
             .expect("read1");
     });
-    let t_rd1 = time_us(&stream, 200, || g_rd1.launch().expect("replay")) / REPS as f64;
+    let t_rd1 = time_us_amortized_reps(&stream, 3, 200, || g_rd1.launch().expect("replay")) / REPS as f64;
     let g_shr = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_shr)
             .arg(&p_logits)
@@ -445,16 +432,16 @@ fn moe_front_bench() {
             .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
             .expect("wr_real");
     });
-    let t_shr = time_us(&stream, 200, || g_shr.launch().expect("replay")) / REPS as f64;
-    let t_wrr = time_us(&stream, 200, || g_wrr.launch().expect("replay")) / REPS as f64;
-    let t_esh = time_us(&stream, 200, || g_esh.launch().expect("replay")) / REPS as f64;
-    let t_e32 = time_us(&stream, 200, || g_e32.launch().expect("replay")) / REPS as f64;
-    let t_e256 = time_us(&stream, 200, || g_e256.launch().expect("replay")) / REPS as f64;
-    let t_route_g = time_us(&stream, 200, || g_route.launch().expect("replay")) / REPS as f64;
-    let t_off_g = time_us(&stream, 200, || g_off.launch().expect("replay")) / REPS as f64;
-    let t_disp_g = time_us(&stream, 200, || g_disp.launch().expect("replay")) / REPS as f64;
-    let t_chain = time_us(&stream, 200, || g_chain.launch().expect("replay")) / REPS as f64;
-    let t_front = time_us(&stream, 200, || g_front.launch().expect("replay")) / REPS as f64;
+    let t_shr = time_us_amortized_reps(&stream, 3, 200, || g_shr.launch().expect("replay")) / REPS as f64;
+    let t_wrr = time_us_amortized_reps(&stream, 3, 200, || g_wrr.launch().expect("replay")) / REPS as f64;
+    let t_esh = time_us_amortized_reps(&stream, 3, 200, || g_esh.launch().expect("replay")) / REPS as f64;
+    let t_e32 = time_us_amortized_reps(&stream, 3, 200, || g_e32.launch().expect("replay")) / REPS as f64;
+    let t_e256 = time_us_amortized_reps(&stream, 3, 200, || g_e256.launch().expect("replay")) / REPS as f64;
+    let t_route_g = time_us_amortized_reps(&stream, 3, 200, || g_route.launch().expect("replay")) / REPS as f64;
+    let t_off_g = time_us_amortized_reps(&stream, 3, 200, || g_off.launch().expect("replay")) / REPS as f64;
+    let t_disp_g = time_us_amortized_reps(&stream, 3, 200, || g_disp.launch().expect("replay")) / REPS as f64;
+    let t_chain = time_us_amortized_reps(&stream, 3, 200, || g_chain.launch().expect("replay")) / REPS as f64;
+    let t_front = time_us_amortized_reps(&stream, 3, 200, || g_front.launch().expect("replay")) / REPS as f64;
 
     eprintln!("\n=== MoE 前奏（E={e}, K={k}, logits [1,{lstride}]）===");
     eprintln!("host 逐发（含提交价，仅参照）：route {t_route:.3} / offsets {t_off:.3} / dispatch {t_disp:.3} µs");

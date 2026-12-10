@@ -387,3 +387,124 @@ pub fn kernel_tags(attr: TokenStream, item: TokenStream) -> TokenStream {
     imp.items.push(konst);
     quote!(#imp).into()
 }
+
+
+// ============================================================================
+// §3 函数式过程宏：kernels 探针的发射样板（2026-12-14）
+// ============================================================================
+
+/// 解析 `launch_aot!` 的入参：`res, exec, entry, src, pick, [args...]`
+fn parse_launch(input: proc_macro::TokenStream) -> (syn::Expr, syn::Expr, syn::Expr, syn::Expr, syn::Expr, syn::Expr) {
+    use syn::parse::Parser;
+    use syn::punctuated::Punctuated;
+    let argv = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+        .parse(input)
+        .unwrap_or_else(|e| panic!("launch_aot!: 入参解析失败（应为 `res, exec, entry, src, pick, [args...]`）: {e}"));
+    let v: Vec<syn::Expr> = argv.into_iter().collect();
+    assert_eq!(
+        v.len(),
+        6,
+        "launch_aot!: 需要 6 个参数 `res, exec, entry, src, pick, [args...]`，实得 {}",
+        v.len()
+    );
+    let mut it = v.into_iter();
+    let (a, b, c, d, e, f) = (
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+    );
+    (a, b, c, d, e, f)
+}
+
+/// **AOT 单发**（kernels 探针的样板收口）：装载 → 发射 → `sync` 三步合一。
+///
+/// 为什么要它：这 20~27 行在 `crates/kernels/tests` 里被抄了 21 份
+/// （`gguf_*_bench` / `gemv_i8w_*` / `qsa_*_probe` …），每份都要手写
+/// `OpId(NATIVE)`、`pick.shape.grid/block`、`LaunchVal` 数组与三次 `expect`；
+/// 抄错一处（槽序/几何/smem）就是一条静默错值的台子。
+///
+/// ```ignore
+/// let pick = launch_aot!(
+///     res, exec,
+///     "owl_gemm_i8w_a16_tc_f16",                        // entry
+///     <GemmI8wA16TcF16 as KernelSpec>::SRC,             // 资产 id
+///     owl_kernels::driver::elems::gemm_i8w_a16_tc_f16(ROWS, COLS, tokens),
+///     [                                                 // 槽序 = 核签名顺序
+///         LaunchVal::Ptr(w), LaunchVal::Ptr(x),
+///         LaunchVal::I32(4), LaunchVal::I32(8),
+///         LaunchVal::Ptr(y),
+///     ]
+/// );
+/// ```
+///
+/// **纯样板搬运，零逻辑**（与 `#[owl_test]` 同纪律）：展开就是手写版的那三步，
+/// 失败文案逐字相同（`资产装载` / `发射` / `sync`）。返回 `KernelPick`。
+#[proc_macro]
+pub fn launch_aot(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let (res, exec, entry, src, pick, args) = parse_launch(input);
+    quote::quote!({
+        let __entry: &str = #entry;
+        let __pick = #pick;
+        let __args = #args;
+        let __f = #exec
+            .load_aot(
+                #res,
+                #src,
+                __entry,
+                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+            )
+            .expect("资产装载");
+        #exec
+            .launch(
+                #res,
+                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+                &__f,
+                __entry,
+                __pick.shape.grid,
+                __pick.shape.block,
+                __pick.shape.smem,
+                &__args,
+            )
+            .expect("发射");
+        #res.stream.synchronize().expect("sync");
+        __pick
+    })
+    .into()
+}
+
+/// **只装载 + 发射**（不 `sync`）：多发放一起再同步、或与 CUDA Graph 捕获
+/// 配合时用。其余与 [`launch_aot`] 逐字同源。
+#[proc_macro]
+pub fn launch_aot_async(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let (res, exec, entry, src, pick, args) = parse_launch(input);
+    quote::quote!({
+        let __entry: &str = #entry;
+        let __pick = #pick;
+        let __args = #args;
+        let __f = #exec
+            .load_aot(
+                #res,
+                #src,
+                __entry,
+                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+            )
+            .expect("资产装载");
+        #exec
+            .launch(
+                #res,
+                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
+                &__f,
+                __entry,
+                __pick.shape.grid,
+                __pick.shape.block,
+                __pick.shape.smem,
+                &__args,
+            )
+            .expect("发射");
+        __pick
+    })
+    .into()
+}

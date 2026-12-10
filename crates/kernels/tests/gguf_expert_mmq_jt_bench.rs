@@ -28,6 +28,7 @@
 #![cfg(feature = "device")]
 
 mod fi_support;
+use fi_support::time_us_amortized_reps;
 
 use fi_support::TestRes;
 use owl_kernels::contract::{LaunchVal, OpId};
@@ -90,22 +91,6 @@ fn skewed_bounds(entries: usize, slots: usize) -> (Vec<u32>, f64, usize) {
     (bounds, 0.0, maxc)
 }
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, iters: usize, mut launch: impl FnMut()) -> f64 {
-    for _ in 0..5 {
-        launch();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            launch();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
-    }
-    best
-}
 
 #[allow(clippy::too_many_arguments)]
 fn bench_case<T: KernelSpec>(
@@ -156,7 +141,7 @@ fn bench_case<T: KernelSpec>(
     let shape = pick.shape;
     let name = T::ENTRY;
     let stream = res.stream.clone();
-    let us = time_us(&stream, iters, || {
+    let us = time_us_amortized_reps(&stream, 5, iters, || {
         exec.launch(
             res,
             OpId(owl_kernels::spec::NATIVE),
@@ -246,7 +231,7 @@ fn bench_jtb<T: KernelSpec>(
     let shape = pick.shape;
     let name = T::ENTRY;
     let stream = res.stream.clone();
-    let us = time_us(&stream, iters, || {
+    let us = time_us_amortized_reps(&stream, 5, iters, || {
         exec.launch(
             res,
             OpId(owl_kernels::spec::NATIVE),

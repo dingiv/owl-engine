@@ -256,16 +256,3 @@ __device__ __forceinline__ void owl_argmax_margin_reduce(
     }
 }
 
-extern "C" __global__ void owl_argmax_margin_f16(
-    const __half* __restrict__ x,
-    int n,
-    int offset,
-    float* __restrict__ out) {  // [2] = {argmax 索引(f32), top1−top2}
-    float v = 0.0f, m = 0.0f;
-    int i = -1;
-    owl_argmax_margin_reduce(x, n, offset, &v, &i, &m);
-    if (threadIdx.x == 0) {
-        out[0] = (float)i;
-        out[1] = m;
-    }
-}

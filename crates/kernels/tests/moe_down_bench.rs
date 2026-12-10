@@ -7,6 +7,9 @@
 //! 跑法：`CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=1 cargo test --release \
 //!        -p owl-kernels --test moe_down_bench -- --nocapture`
 
+mod fi_support;
+use fi_support::time_us_amortized;
+
 use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
@@ -54,22 +57,6 @@ extern "C" __global__ void l2_flush(float* p, int n) {
 }
 "#;
 
-fn time_us(stream: &Arc<cudarc::driver::CudaStream>, mut f: impl FnMut()) -> f64 {
-    for _ in 0..10 {
-        f();
-    }
-    stream.synchronize().unwrap();
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            f();
-        }
-        stream.synchronize().unwrap();
-        best = best.min(t0.elapsed().as_secs_f64());
-    }
-    best * 1e6 / 100.0
-}
 
 /// 生产路由形状：t 个 token × K 个不同专家（每专家 1 行）。
 fn lay(t: usize) -> (Vec<f32>, Vec<f32>, usize) {
@@ -262,8 +249,8 @@ fn down_bk_sweep() {
         eprintln!("[check] t={t} BK256 vs BK512 不同 {bad}/{}", n * H);
         assert_eq!(bad, 0, "BK 档输出不逐字节同（t={t}）");
 
-        let u256 = time_us(&stream, || launch(&f256, &y1p));
-        let u512 = time_us(&stream, || launch(&f512, &y2p));
+        let u256 = time_us_amortized(&stream, 100, || launch(&f256, &y1p));
+        let u512 = time_us_amortized(&stream, 100, || launch(&f512, &y2p));
         // **空 CTA 税**：生产 grid.y = E = 256，但活跃专家只有 n 个（本台子活跃者
         // 恰为 0..n-1）⇒ 用 grid.y = n 直接量"少调度 (E-n) 行"的收益。
         let cfg_n = LaunchConfig {
@@ -294,7 +281,7 @@ fn down_bk_sweep() {
         };
         launch_n(&f256, &y1p);
         stream.synchronize().unwrap();
-        let unm = time_us(&stream, || launch_n(&f256, &y1p));
+        let unm = time_us_amortized(&stream, 100, || launch_n(&f256, &y1p));
         // 紧凑档（grid.y = n + 核内"第 y 个非空专家"扫描）：生产可用的形态
         launch_n(&fcm, &y2p);
         stream.synchronize().unwrap();
@@ -308,7 +295,7 @@ fn down_bk_sweep() {
             eprintln!("[check] t={t} compact vs 全 grid 不同 {bad}/{}", n * H);
             assert_eq!(bad, 0, "compact 档输出不逐字节同（t={t}）");
         }
-        let ucm = time_us(&stream, || launch_n(&fcm, &y2p));
+        let ucm = time_us_amortized(&stream, 100, || launch_n(&fcm, &y2p));
         let cfg_ids = LaunchConfig {
             grid_dim: ((H / 32) as u32, n as u32, 1),
             block_dim: (128, 1, 1),
@@ -457,9 +444,9 @@ fn down_bk_sweep() {
             worst < 1e-2 * amax.max(1.0),
             "rowwarp 与 gud_body 差过大: {worst}"
         );
-        let urw = time_us(&stream, || launch_rw2(&y2p));
+        let urw = time_us_amortized(&stream, 100, || launch_rw2(&y2p));
         eprintln!("[rw] t={t} rowwarp {urw:6.2} µs（grid {}x{}）", H / 4, E);
-        let uids = time_us(&stream, || launch_ids(&y2p));
+        let uids = time_us_amortized(&stream, 100, || launch_ids(&y2p));
         // **冷态口径**：每次发射前冲刷 L2（写 48MB），并用"纯冲刷"时间减账。
         let mut flap = {
             let ptx = cudarc::nvrtc::compile_ptx(FLUSH_SRC).expect("nvrtc flush");
@@ -484,12 +471,12 @@ fn down_bk_sweep() {
                 .launch(fcfg)
                 .expect("flush");
         };
-        let flush_us = time_us(&stream, || flush(&mut flap));
-        let cold_old = time_us(&stream, || {
+        let flush_us = time_us_amortized(&stream, 100, || flush(&mut flap));
+        let cold_old = time_us_amortized(&stream, 100, || {
             flush(&mut flap);
             launch(&f256, &y1p);
         }) - flush_us;
-        let cold_ids = time_us(&stream, || {
+        let cold_ids = time_us_amortized(&stream, 100, || {
             flush(&mut flap);
             launch_ids(&y2p);
         }) - flush_us;

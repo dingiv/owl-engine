@@ -183,27 +183,15 @@ fn moe_expert_gemm_and_gemv_match_reference() {
 
     // ① grouped GEMM（prefill 形态）
     {
-        let entry = "owl_moe_expert_gemm_f8w_f16";
         let src =
             <owl_kernels::ops::elems::MoeExpertGemmF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-        let f = exec
-            .load_aot(
-                &mut res,
-                src,
-                entry,
-                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-            )
-            .expect("资产装载");
-        let pick = owl_kernels::driver::elems::moe_expert_gemm_f8w_f16(n, ROWS, COLS, E);
-        exec.launch(
+        owl_macros::launch_aot!(
             &mut res,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-            &f,
-            entry,
-            pick.shape.grid,
-            pick.shape.block,
-            0,
-            &[
+            exec,
+            "owl_moe_expert_gemm_f8w_f16",
+            src,
+            owl_kernels::driver::elems::moe_expert_gemm_f8w_f16(n, ROWS, COLS, E),
+            [
                 LaunchVal::Ptr(p_xe),
                 LaunchVal::Ptr(p_off),
                 LaunchVal::Ptr(p_w),
@@ -214,35 +202,21 @@ fn moe_expert_gemm_and_gemv_match_reference() {
                 LaunchVal::I32(NKB as i32),
                 LaunchVal::I32(E as i32),
                 LaunchVal::Ptr(p_yg),
-            ],
-        )
-        .expect("发射");
-        res.stream.synchronize().expect("sync");
+            ]
+        );
     }
 
     // ② expert GEMV（decode 形态）
     {
-        let entry = "owl_moe_expert_gemv_f8w_f16";
         let src =
             <owl_kernels::ops::elems::MoeExpertGemvF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-        let f = exec
-            .load_aot(
-                &mut res,
-                src,
-                entry,
-                owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-            )
-            .expect("资产装载");
-        let pick = owl_kernels::driver::elems::moe_expert_gemv_f8w_f16(n, ROWS, COLS);
-        exec.launch(
+        owl_macros::launch_aot!(
             &mut res,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-            &f,
-            entry,
-            pick.shape.grid,
-            pick.shape.block,
-            pick.shape.smem,
-            &[
+            exec,
+            "owl_moe_expert_gemv_f8w_f16",
+            src,
+            owl_kernels::driver::elems::moe_expert_gemv_f8w_f16(n, ROWS, COLS),
+            [
                 LaunchVal::Ptr(p_xe),
                 LaunchVal::Ptr(p_off),
                 LaunchVal::Ptr(p_w),
@@ -254,10 +228,8 @@ fn moe_expert_gemm_and_gemv_match_reference() {
                 LaunchVal::I32(E as i32),
                 LaunchVal::I32(owl_kernels::driver::elems::gemv_f8w_qsplit(COLS) as i32),
                 LaunchVal::Ptr(p_yv),
-            ],
-        )
-        .expect("发射");
-        res.stream.synchronize().expect("sync");
+            ]
+        );
     }
 
     let want = cpu_reference(&w_h, &s_h, &xe_h, &off_h, n);

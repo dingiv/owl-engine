@@ -144,6 +144,106 @@ impl DraftHeadSubset {
     pub(crate) const MIN_ROWS: usize = 4096;
 }
 
+/// **int8 行量化头的挑选行子集**（2026-12-14；`[spec] mtp_draft_vocab` 的 AWQ 对位件）。
+///
+/// 与 [`DraftHeadSubset`]（GGUF 块槽）**同一个思想**、不同存储：
+/// int8 头是 `q` [vocab, k] I8（行主，行 = k 字节）+ `s` [vocab] F32 per-row，
+/// 于是子集 bank = 逐 run D2D 拷 `q` 的行 + `s` 的行（boot 一次，~0.3 s）。
+/// 打分走 **同一个发射面** `Embedding::lm_head_i8_bank`（前缀子集也走它）。
+#[derive(Clone)]
+pub(crate) struct DraftHeadI8Subset {
+    /// `[rows, k]` I8（行主；行 i 的语义 = token `row_to_id[i]`）
+    pub q: TensorOps,
+    /// `[rows]` F32 per-row 对称尺度
+    pub s: TensorOps,
+    pub rows: usize,
+    /// bank 行号 → token id
+    pub row_to_id: Vec<u32>,
+    pub k: usize,
+}
+
+/// **草稿步打分头的受控形态**（唯一载体；`None` = 全表/前缀见 `mtp_head_rows`）。
+///
+/// 为什么收成枚举而不是两个 `Option`：调用方只该问"子集在不在、下标怎么映回 id"，
+/// 不该知道头是 GGUF 块槽还是 int8 行 —— 两个 `Option` 会立刻长出四条分支和
+/// "两个都在场时谁赢"的隐式规范。
+#[derive(Clone)]
+pub(crate) enum DraftHeadPick {
+    /// GGUF 块槽头：`expert_gguf_gemm` 打分（块字节原样）
+    Gguf(DraftHeadSubset),
+    /// int8 行量化头：紧凑 q/s bank + `GemvI8w`（同一发射面）
+    I8(DraftHeadI8Subset),
+}
+
+impl DraftHeadPick {
+    pub(crate) fn rows(&self) -> usize {
+        match self {
+            Self::Gguf(s) => s.rows,
+            Self::I8(s) => s.rows,
+        }
+    }
+
+    /// bank 行号 → token id（host 映射；设备侧 `map_ids` 是后续刀）
+    pub(crate) fn row_to_id(&self) -> &[u32] {
+        match self {
+            Self::Gguf(s) => &s.row_to_id,
+            Self::I8(s) => &s.row_to_id,
+        }
+    }
+
+    /// boot 日志用的短名
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Gguf(_) => "gguf-blocks",
+            Self::I8(_) => "i8-rows",
+        }
+    }
+}
+
+/// **草稿步的打分头**（唯一真源；2026-12-14）。
+///
+/// 两条消费路都必须调它 —— 图档（`graph_fleet::plan_qwen4_mtp_step`）与
+/// eager 回退（`forward::draft_step`）。为什么要收成一处：头型/行数是
+/// **`[spec] mtp_head_rows` 的同一个事实**，两处各写一份必然漂移（历史上
+/// 图档走全表、eager 走子集这类"两条路两套规范"是既有的坑类）。
+///
+/// 三种形态（优先级从上到下；**子集在场 ⇒ 前缀上限不生效**，boot 日志点名）：
+/// 1. `pick` 在场（`mtp_draft_vocab != full` 且头型可挑行）⇒ **挑选行**子集，
+///    输出是**子集下标**（调用方用 `row_to_id` 映回 token id）；
+/// 2. `head_rows > 0`（int8 行量化头 + `[spec] mtp_head_rows`）⇒ **id 序前缀**，
+///    输出下标**直接就是 token id**（不需要映射表）；
+/// 3. 否则 ⇒ 全表头（0.5 GB/步的那条账）。
+///
+/// 返回 `(logits, 行数)`；行数 = argmax 的扫描宽度（也是输出槽宽）。
+pub(crate) fn draft_head_logits(
+    q4: &Qwen4Model,
+    pick: Option<&DraftHeadPick>,
+    env: &owl_models::env::GgufEnv,
+    last_y: &TensorOps,
+    head_rows: usize,
+    vocab: usize,
+) -> (TensorOps, usize) {
+    if let Some(DraftHeadPick::Gguf(s)) = pick {
+        use owl_models::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+        let xq = gguf_quant_act_f16(last_y, 1, s.k);
+        let y = expert_gguf_gemm(
+            &s.bank, s.ty, &s.off, None, &xq, 1, s.rows, s.k, s.k, 1, 0, s.rows,
+        );
+        return (y, s.rows);
+    }
+    if let Some(DraftHeadPick::I8(s)) = pick {
+        let y = q4
+            .embed()
+            .lm_head_i8_bank(&s.q, &s.s, s.rows, last_y);
+        return (y, s.rows);
+    }
+    if head_rows > 0 {
+        // 前缀子集：下标 = 真 id（行序 = id 序；boot 门已保证 0 < N < vocab）
+        return (q4.embed().lm_head_matmul_cap(last_y, env, head_rows), head_rows);
+    }
+    (q4.embed().lm_head_matmul(last_y, env), vocab)
+}
+
 
 /// **选草稿子集**（Strata `tools/draft_vocab.py` 同精神，实现简化）。
 ///

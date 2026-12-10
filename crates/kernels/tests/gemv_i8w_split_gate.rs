@@ -262,6 +262,109 @@ fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: 
     );
 }
 
+/// **前缀行数上限的逐位不变性**（2026-12-14，`[spec] mtp_head_rows` 的判据门）。
+///
+/// 主张：同一份 int8 头，把 `rows` 从 R 降到 N（前缀）后，**前 N 行输出逐位不变**。
+/// 为什么必须成立：草稿步的打分头用 `rows = N` 省掉 (R−N)/R 的权重读，而
+/// `argmax` 的下标要**直接当 token id** 用（id 序前缀）—— 只要前缀行差一个 bit，
+/// 草稿就可能指向别的 token（数值没错但语义错，最难查的那一类）。
+///
+/// 为什么结构上应当成立：`grid.x = ceil(rows/RPB)`，每个 CTA 只算自己那
+/// `RPB` 行（`row < rows` 守门），行内 k 求和顺序与 rows 无关；`tokens = 1`
+/// 时输出行 stride = rows 也只影响单行地址。
+///
+/// 判据：0 个 bit 差 + 非零（防空跑通过）。
+#[test]
+fn gemv_i8w_prefix_cap_bit_identical() {
+    if owl_shared::env_reader::parse::<String>("OWL_TEST_DEVICE").is_none() {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    }
+    let Some(ord) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(ord).expect("ctx");
+    ctx.bind_to_thread().expect("bind");
+    let stream = ctx.default_stream();
+    println!("\n═══ 前缀行数上限（rows=R → N，前 N 行必须逐位同）");
+    // 生产头形状量级缩小：k = 2048（nsb=8 ⇒ wpr=2），R = 8192、N = 2048/4096
+    let (cols, rows) = (2048usize, 8192usize);
+    for cap in [2048usize, 4096, 8190] {
+        let w = mk_w(rows, cols);
+        let scale = mk_scale(rows);
+        let x = mk_x(1, cols);
+        let mut d_w = unsafe { stream.alloc::<u8>(rows * cols) }.unwrap();
+        let mut d_s = unsafe { stream.alloc::<f32>(rows) }.unwrap();
+        let mut d_x = unsafe { stream.alloc::<u16>(cols) }.unwrap();
+        stream.memcpy_htod(&w, &mut d_w).unwrap();
+        stream.memcpy_htod(&scale, &mut d_s).unwrap();
+        stream.memcpy_htod(&x, &mut d_x).unwrap();
+        let (wp, _) = d_w.device_ptr(&stream);
+        let (sp, _) = d_s.device_ptr(&stream);
+        let (xp, _) = d_x.device_ptr(&stream);
+        let n_one = 1i32;
+        let cols_i = cols as i32;
+        let (_gx, _, wpr, nt, smem) = split_geom(rows, cols, 1);
+        let f = compile(&ctx, SRC_NEW, &split_entry("f16", wpr, nt));
+
+        let run = |rows_run: usize| -> Vec<u16> {
+            let mut d_y = unsafe { stream.alloc::<u16>(rows_run) }.unwrap();
+            let (yp, _) = d_y.device_ptr(&stream);
+            let rows_i = rows_run as i32;
+            unsafe {
+                stream
+                    .launch_builder(&f)
+                    .arg(&wp)
+                    .arg(&sp)
+                    .arg(&xp)
+                    .arg(&rows_i)
+                    .arg(&cols_i)
+                    .arg(&n_one)
+                    .arg(&yp)
+                    .launch(LaunchConfig {
+                        grid_dim: (
+                            rows_run.div_ceil(4 / wpr as usize) as u32,
+                            1,
+                            1,
+                        ),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: smem,
+                    })
+                    .expect("cap launch");
+            }
+            stream.synchronize().unwrap();
+            let mut got = vec![0u16; rows_run];
+            stream.memcpy_dtoh(&d_y, &mut got).unwrap();
+            got
+        };
+        let full = run(rows);
+        let capped = run(cap);
+        let mut bits = 0usize;
+        let mut nonzero = 0usize;
+        for i in 0..cap {
+            if capped[i] != full[i] {
+                if bits < 4 {
+                    println!(
+                        "    row {i}: cap {:#06x} ≠ full {:#06x}",
+                        capped[i], full[i]
+                    );
+                }
+                bits += 1;
+            }
+            if half::f16::from_bits(capped[i]).to_f32().abs() > 0.0 {
+                nonzero += 1;
+            }
+        }
+        println!(
+            "  rows {rows} → {cap}（{}% 行字节）: 前 {cap} 行 bit 差 {bits}，非零 {nonzero}/{cap}",
+            100 * cap / rows
+        );
+        assert_eq!(bits, 0, "cap={cap}: 前缀行必须逐位同（grid 只影响行数，不影响行内求和）");
+        assert!(nonzero > cap / 2, "cap={cap}: 输出几乎全零（空跑？）");
+    }
+}
+
 #[test]
 fn gemv_i8w_split_gate() {
     if owl_shared::env_reader::parse::<String>("OWL_TEST_DEVICE").is_none() {

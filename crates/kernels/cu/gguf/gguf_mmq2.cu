@@ -502,13 +502,3 @@ OWL_MMQ2_GRP4H_WRAP(owl_mmq2_grp4h_q6k_j8, GGML_TYPE_Q6_K, 8, 256, 1)
 // （AOT cubin / 槽序 / 指针表），不在 GEMM 体内；反之卡点在 GEMM 体。
 // 由台子 `gguf_mmq2_dense_bench::gguf_mmq2_plumbing_probe` 调用。
 // ============================================================================
-extern "C" __global__ void owl_mmq2_mm_probe(const int * __restrict__ cta_mat,
-                                             const int * __restrict__ cta_tile,
-                                             __half * const * __restrict__ out_tab) {
-    const int g = (int) blockIdx.x;
-    const int mi = cta_mat[g];
-    const int it = cta_tile[g];
-    // 落点 = out_tab[mi] 的第 (it*64) 个 half（与 mm 档的 tile 几何一致）
-    __half * dst = out_tab[mi];
-    dst[it * 64] = __float2half(1.0f);
-}

@@ -617,12 +617,6 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_router_rank_f32" => elems::moe_router_rank(req.aux),
         // 小 m F16 matvec（2026-12-14 刀 A1）：aux = [m, n, k]
         "elems.gemv_f16" => elems::gemv_f16(req.aux),
-        // argmax + 间隔（2026-12-14 刀 W）：与 argmax 同几何（单块 256）
-        "elems.argmax_margin_f16" => KernelPick::of::<crate::ops::elems::ArgmaxMarginF16>(Shape {
-            grid: (1, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        }),
         // 4 流 rmsnorm 直写拼接(Qwen4 HC;网格 = (rows, 4)、block/smem 与 rmsnorm 同源)
         // aux = [e, k]；**只接 t == 1**（decode 前奏三合一，2026-12-13 W16）
         "elems.moe_front_f32" => elems::moe_front_f32(ax(0), ax(1)),
@@ -4274,9 +4268,6 @@ pub mod elems {
             "gemv_i8w 要求 cols % 16 == 0(每 lane 16 B 对齐),得 {cols}"
         );
         assert!(tokens > 0, "gemv_i8w 的 tokens 必须 > 0");
-        if gemv_i8w_split_eligible(cols) {
-            return gemv_i8w_split(rows, cols, tokens, true);
-        }
         if gemv_i8w_mt_eligible(rows, tokens) {
             return if tokens == GEMV_I8W_MT7_TOK_TILE {
                 gemv_i8w_mt7_bf16(rows, cols, tokens)
@@ -4297,9 +4288,9 @@ pub mod elems {
             "gemv_i8w 要求 cols % 16 == 0(每 lane 16 B 对齐),得 {cols}"
         );
         assert!(tokens > 0, "gemv_i8w 的 tokens 必须 > 0");
-        if gemv_i8w_split_eligible(cols) {
-            return gemv_i8w_split(rows, cols, tokens, false);
-        }
+        // **k 切分档整族已删**（2026-12-14）：`.cu` 里从来没有
+        // `owl_gemv_i8w_split_w*_nt*` 这 8 个入口（spec 是 phantom ⇒ 真机发射
+        // 必失败）。判据 = `cu/**` 全仓 0 命中。
         if gemv_i8w_mt_eligible(rows, tokens) {
             return if tokens == GEMV_I8W_MT7_TOK_TILE {
                 gemv_i8w_mt7(rows, cols, tokens)
@@ -4320,44 +4311,13 @@ pub mod elems {
     /// - `cols % 256 == 0`:一个 superblock = 256 个 k（`uint2` 8 int8/lane × 32 lane）;
     /// - `cols >= 1024`（`nsb >= 4`）:更窄的矩阵拆给 2~4 个 warp 只剩 1 次循环,
     ///   反而把"一行一 warp"的合并读打碎 ⇒ 交回旧核。
-    pub fn gemv_i8w_split_eligible(cols: usize) -> bool {
-        cols.is_multiple_of(256) && cols >= 1024
-    }
 
     /// **本次 int8 GEMV 是否带 `tokens` 槽**(模型侧唯一判据 —— 不许再另立规则)。
     ///
     /// m=1 也要带:split 档的签名统一有 `tokens`(`grid.y` 按 token tile 分)。
     /// 三者必须同步 = `gemv_i8w{,_bf16}` 的选核 + 本谓词 + `.cu` 签名。
     pub fn gemv_i8w_needs_tokens(rows: usize, cols: usize, tokens: usize) -> bool {
-        gemv_i8w_split_eligible(cols) || gemv_i8w_mt_eligible(rows, tokens)
-    }
-
-    /// k 切分档的 cu 侧几何（改 `.cu` 头注常量必须同步）:
-    /// `nsb>=16→WPR=4`、`nsb>=4→WPR=2`（`q4_gemv.cu:93-95` 的 `launch<>` 同规则）;
-    /// `NT=1`（decode m=1，无 token 循环）/ `NT=8`（2..8 用 `t<nt` 裁，9.. 由 grid.y 分 tile）。
-    fn gemv_i8w_split(rows: usize, cols: usize, tokens: usize, bf16: bool) -> KernelPick {
-        let nsb = cols >> 8;
-        let wpr = if nsb >= 16 { 4usize } else { 2 };
-        let nt = if tokens == 1 { 1usize } else { 8 };
-        let rpb = 4 / wpr;
-        let shape = Shape {
-            grid: (rows.div_ceil(rpb) as u32, tokens.div_ceil(nt) as u32, 1),
-            block: (128, 1, 1),
-            // `part_sum[4][NT]`（WPR>1 的定序合并区）
-            smem: (4 * nt * 4) as u32,
-        };
-        use crate::ops::elems as e;
-        match (bf16, wpr, nt) {
-            (false, 2, 1) => KernelPick::of::<e::GemvI8wSplitW2Nt1F16>(shape),
-            (false, 2, 8) => KernelPick::of::<e::GemvI8wSplitW2Nt8F16>(shape),
-            (false, 4, 1) => KernelPick::of::<e::GemvI8wSplitW4Nt1F16>(shape),
-            (false, 4, 8) => KernelPick::of::<e::GemvI8wSplitW4Nt8F16>(shape),
-            (true, 2, 1) => KernelPick::of::<e::GemvI8wSplitW2Nt1Bf16>(shape),
-            (true, 2, 8) => KernelPick::of::<e::GemvI8wSplitW2Nt8Bf16>(shape),
-            (true, 4, 1) => KernelPick::of::<e::GemvI8wSplitW4Nt1Bf16>(shape),
-            (true, 4, 8) => KernelPick::of::<e::GemvI8wSplitW4Nt8Bf16>(shape),
-            _ => unreachable!("gemv_i8w_split: wpr∈{{2,4}} / nt∈{{1,8}} 之外的分支"),
-        }
+        gemv_i8w_mt_eligible(rows, tokens)
     }
 
     /// 多 token int8 GEMV 的 cu 侧几何镜像(改 `.cu` 头注常量必须同步)。

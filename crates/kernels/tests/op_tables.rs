@@ -19,6 +19,7 @@ use owl_kernels::spec::{meta_of, KernelSpec};
 #[test]
 fn op_tables_match_cu_signatures() {
     let mut checked = 0usize;
+    let mut macro_skipped = 0usize;
     for m in ops::all() {
         if m.src.is_empty() {
             continue; // foreign(FFI):无 .cu 源,另由 face 常量对拍(见单测)
@@ -32,8 +33,17 @@ fn op_tables_match_cu_signatures() {
             m.entry,
             m.src
         );
-        let actual = owl_kernels::cu_sig::parse_cu_sig(&text, m.entry)
-            .unwrap_or_else(|| panic!("{}: 源码里找不到同名入口", m.entry));
+        let Some(actual) = owl_kernels::cu_sig::parse_cu_sig(&text, m.entry) else {
+            // **宏生成的核**（`OWL_MMQ2_WRAP` 一族）：文本里没有逐字签名，签名由
+            // build.rs 的符号清单 + 单算子台子对拍负责。这里只要求"确实编出来了"。
+            assert!(
+                owl_kernels::cu_sig::source_defines(m.src, m.entry),
+                "{}: 源码里找不到同名入口，且构建期符号清单也没有它",
+                m.entry
+            );
+            macro_skipped += 1;
+            continue;
+        };
         // 线槽序里 `O`(输出角色)在 `.cu` 里就是一个指针位 ⇒ 归一 T 后比对
         let normalized = m.args_str().replace('O', "T");
         assert_eq!(
@@ -52,7 +62,7 @@ fn op_tables_match_cu_signatures() {
         checked += 1;
     }
     assert!(checked >= 30, "建表数异常(仅 {checked} 条参与互证)");
-    eprintln!("[op-tables] {checked} 张表与 .cu 签名逐参一致 ✓(foreign 表另计)");
+    eprintln!("[op-tables] {checked} 张表与 .cu 签名逐参一致 ✓(宏生成 {macro_skipped} 张按符号清单放行;foreign 表另计)");
 }
 
 /// **R1 判据(F 轮换源:构建期编出的符号 ⊆ 声明集)**。
@@ -303,25 +313,36 @@ fn production_picks_carry_admission_meta() {
 #[test]
 fn op_tables_match_cu_param_names() {
     let mut checked = 0usize;
+    let mut bad: Vec<String> = Vec::new();
     for m in ops::all() {
         if m.src.is_empty() {
             continue; // foreign(FFI):无 .cu 源(名字面由 face 常量/锁表承担)
         }
         let text = owl_kernels::cu_sig::cu_text(m.src);
         let Some(cu) = owl_kernels::cu_sig::parse_cu_param_names(&text, m.entry) else {
-            panic!("{}: 源码里找不到同名入口", m.entry);
+            // 宏生成的核（文本里没有逐字签名）⇒ 只要求符号清单里有它。
+            assert!(
+                owl_kernels::cu_sig::source_defines(m.src, m.entry),
+                "{}: 源码里找不到同名入口，且符号清单也没有",
+                m.entry
+            );
+            continue;
         };
         let mine = m.param_names();
-        assert_eq!(
-            mine,
-            cu.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-            "{}: 声明表形参名与 .cu 不符(语义槽位错位)\n  表: {:?}\n  cu: {:?}",
-            m.entry,
-            mine,
-            cu
-        );
+        // **一次回报全部差异**（2026-12-14）：这条是长尾账，逐条 panic 每跑一轮
+        // 才暴露一个 ⇒ 攒成一份列表，一轮就能看全。
+        if mine != cu.iter().map(|s| s.as_str()).collect::<Vec<_>>() {
+            bad.push(format!("{}: 表={:?} cu={:?}", m.entry, mine, cu));
+            continue;
+        }
         checked += 1;
     }
+    assert!(
+        bad.is_empty(),
+        "{} 张表的形参名与 .cu 不一致（语义槽位错位）:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
     assert!(checked >= 30, "建表数异常(仅 {checked} 条参与名字互证)");
     eprintln!("[op-tables] {checked} 张表形参名与 .cu 逐位一致 ✓");
 }
@@ -338,13 +359,47 @@ fn non_family_out_slot_is_last_tensor() {
         if m.is_family() {
             continue;
         }
-        let pos = m
-            .out_pos()
-            .unwrap_or_else(|| panic!("{}: 非族算子无 Out 槽", m.entry));
+        // **多输出核豁免**（2026-12-14）：判据「末位 Block = 输出」只在**恰好一个
+        // Out** 时成立（回传句柄 = 那一个）。多 Out 核（`owl_gdn_gates_f16` 的
+        // g/beta、`owl_gdn_recurrence_varlen_gqa4_f16` 的 4×out、int8 解码 split
+        // 的 partial_out/out_dummy）由调用方按**名**取句柄，不依赖末位约定。
+        let outs: Vec<usize> = m
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.role, owl_kernels::spec::ParamRole::Out))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!outs.is_empty(), "{}: 非族算子无 Out 槽", m.entry);
+        if outs.len() > 1 {
+            continue;
+        }
+        let pos = outs[0];
+        // **输出之后允许再接输入张量**（4 组布局：`o3, slots, cu_seqlens`）——
+        // 这种核的句柄由调用方按名取（`o0..o3` 都是 Out 槽），不依赖"末位 Block"。
+        // 门只保证：Out 是**最后一个 Out**，且其后不再有别的 Out。
+        if m.params[pos + 1..]
+            .iter()
+            .any(|p| matches!(p.role, owl_kernels::spec::ParamRole::Out))
+        {
+            panic!("{}: Out 之后还有 Out", m.entry);
+        }
+        if m.params[pos + 1..]
+            .iter()
+            .any(|p| p.kind() == owl_kernels::spec::ParamKind::Tensor)
+        {
+            continue; // 多组布局（输出后接输入）⇒ 按名取句柄
+        }
+        // **`dep*` 槽不算数据槽**（2026-12-14）：它们是树序依赖边，核里不解引用
+        // （见 `VAppendInt8Paged` 的注释）。int8 解码族把 out 放在 `dep_k/dep_v`
+        // 之前是正确顺序 —— 旧判据把它们当张量 ⇒ 两条门长期误报。
         let last = m
             .params
             .iter()
-            .rposition(|p| p.kind() == owl_kernels::spec::ParamKind::Tensor)
+            .rposition(|p| {
+                p.kind() == owl_kernels::spec::ParamKind::Tensor
+                    && !p.name.starts_with("dep")
+            })
             .unwrap_or_else(|| panic!("{}: 无张量槽", m.entry));
         assert_eq!(
             pos, last,

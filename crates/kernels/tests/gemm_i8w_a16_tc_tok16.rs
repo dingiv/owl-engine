@@ -17,7 +17,7 @@
 #![cfg(feature = "device")]
 
 mod fi_support;
-use fi_support::{f16_to_f32, TestRes};
+use fi_support::{f16_to_f32, TestRes, f16s, f32s, lcg_f16, lcg_u8};
 use owl_macros::owl_test;
 
 use owl_kernels::device::Exec;
@@ -25,60 +25,18 @@ use owl_kernels::device::Exec;
 const ROWS: usize = 256; // 64 行/块 ⇒ 4 块
 const COLS: usize = 272; // 16 对齐且非 128 整倍 ⇒ 覆盖最后一片的残 k 与零填充
 
-fn lcg_u8(n: usize, seed: u32) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            let x = seed
-                .wrapping_mul(0x9E37_79B9)
-                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
-            // [-127,127]（int8 取值域）
-            ((x % 255) as i32 - 127) as i8 as u8
-        })
-        .collect()
-}
-
-fn lcg_f16(n: usize, seed: u32) -> Vec<u16> {
-    (0..n)
-        .map(|i| {
-            let x = seed
-                .wrapping_mul(0x9E37_79B9)
-                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
-            half::f16::from_f32(((x & 0xFFFF) as f32 / 65535.0 - 0.5) * 2.0).to_bits()
-        })
-        .collect()
-}
-
-fn f32s(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-fn f16s(v: &[u16]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-/// 一次发射（生产同一条路：`Exec::load_aot` 资产装载 + `Exec::launch`；
-/// 几何取 `driver::elems::gemm_i8w_a16_tc_f16` 的生产值）
 fn fire(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemm_i8w_a16_tc_f16";
-    let src = <owl_kernels::ops::elems::GemmI8wA16TcF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemm_i8w_a16_tc_f16(ROWS, COLS, tokens);
-    exec.launch(
+    let src =
+        <owl_kernels::ops::elems::GemmI8wA16TcF16 as owl_kernels::spec::KernelSpec>::SRC;
+    // 槽序 = `.cu` 签名顺序（装载/发射/sync 的样板由宏收口）
+    owl_macros::launch_aot!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        0,
-        &[
+        exec,
+        "owl_gemm_i8w_a16_tc_f16",
+        src,
+        owl_kernels::driver::elems::gemm_i8w_a16_tc_f16(ROWS, COLS, tokens),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -86,10 +44,8 @@ fn fire(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
             LaunchVal::I32(COLS as i32),
             LaunchVal::I32(tokens as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
-    res.stream.synchronize().expect("sync");
+        ]
+    );
 }
 
 #[owl_test(gpu)]

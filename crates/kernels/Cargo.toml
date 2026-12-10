@@ -68,7 +68,10 @@ description = "Operator dispatch + unified kernel home: .cu sources, nvrtc compi
 "xqa" = []
 # 服务端面执行原语(device.rs:DeviceRes + Exec;纯 cudarc driver/nvrtc,
 # 零 build.rs nvcc 面(旧 "cuda" feature 的 cuda_ops 预编链已退役删除,勿复活))
-"device" = ["dep:cudarc"]
+# `dep:half`:装配期自检里有个 f16 参考实现（`ops/oracles/k0_int8_knhd.rs`）——
+# 只开 `device` 而没开 cublas/marlin 时 `half` 缺席 ⇒ 单 crate 的
+# `cargo check -p owl-kernels --features device` 会红（2026-12-14 修）。
+"device" = ["dep:cudarc", "dep:half"]
 
 [dev-dependencies]
 # GDN chunked cubin 金标对拍测试(测试域直用 cudarc;lib 零依赖律不破)

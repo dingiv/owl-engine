@@ -16,7 +16,7 @@
 #![cfg(feature = "device")]
 
 mod fi_support;
-use fi_support::{f16_to_f32, TestRes};
+use fi_support::{f16_to_f32, f16s, f32s, TestRes};
 use owl_macros::owl_test;
 
 use owl_kernels::device::Exec;
@@ -46,36 +46,19 @@ fn lcg_f16(n: usize, seed: u32) -> Vec<u16> {
         .collect()
 }
 
-fn f32s(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-fn f16s(v: &[u16]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
 
 /// 发射一次 MT 核（生产同一条路：`load_aot` + `launch`；几何取 driver）。
 fn fire_mt(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemm_i8w_a16_tc_mt_f16";
     let src = <owl_kernels::ops::elems::GemmI8wA16TcMtF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemm_i8w_a16_tc_mt_f16(ROWS, COLS, tokens);
-    exec.launch(
+    // 本探针要逐位对拍 ⇒ 发射后就 sync（用同步变体）
+    owl_macros::launch_aot!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        0,
-        &[
+        exec,
+        "owl_gemm_i8w_a16_tc_mt_f16",
+        src,
+        owl_kernels::driver::elems::gemm_i8w_a16_tc_mt_f16(ROWS, COLS, tokens),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -83,35 +66,21 @@ fn fire_mt(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
             LaunchVal::I32(COLS as i32),
             LaunchVal::I32(tokens as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
-    res.stream.synchronize().expect("sync");
+        ]
+    );
 }
 
-/// 发射单块核（M=16 上限；作为 MT 的逐位参照）。
+/// 发射单块核（M=16 上限；作为 MT 的逐位参照）。样板由 `launch_aot!` 收口。
 fn fire_single(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemm_i8w_a16_tc_f16";
     let src = <owl_kernels::ops::elems::GemmI8wA16TcF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemm_i8w_a16_tc_f16(ROWS, COLS, tokens);
-    exec.launch(
+    owl_macros::launch_aot!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        0,
-        &[
+        exec,
+        "owl_gemm_i8w_a16_tc_f16",
+        src,
+        owl_kernels::driver::elems::gemm_i8w_a16_tc_f16(ROWS, COLS, tokens),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -119,10 +88,8 @@ fn fire_single(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]
             LaunchVal::I32(COLS as i32),
             LaunchVal::I32(tokens as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
-    res.stream.synchronize().expect("sync");
+        ]
+    );
 }
 
 fn max_abs(a: &[u16], b: &[u16]) -> f32 {

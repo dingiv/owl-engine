@@ -517,18 +517,6 @@ __device__ __forceinline__ void gu2_body_pp(
 }
 
 extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
-owl_moe_expert_gate_up_silu_w4a16_v3_f16(
-    const __half* __restrict__ xe, const float* __restrict__ off,
-    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
-    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
-    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
-    const int n, const int rows, const int cols, const int groups, const int e,
-    __half* __restrict__ y) {
-    gu2_body_pp<0>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
-                   nullptr, y);
-}
-
-extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
 owl_moe_expert_gate_up_silu_w4a16_v3_gsrc_f16(
     const __half* __restrict__ xe, const float* __restrict__ off,
     const float* __restrict__ src_row,
@@ -726,18 +714,6 @@ __device__ __forceinline__ void gu4_body(
             }
         }
     }
-}
-
-extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)
-owl_moe_expert_gate_up_silu_w4a16_v4_f16(
-    const __half* __restrict__ xe, const float* __restrict__ off,
-    const unsigned char* __restrict__ wg, const unsigned short* __restrict__ sg,
-    const unsigned* __restrict__ zg, const unsigned char* __restrict__ wu,
-    const unsigned short* __restrict__ su, const unsigned* __restrict__ zu,
-    const int n, const int rows, const int cols, const int groups, const int e,
-    __half* __restrict__ y) {
-    gu4_body<0>(xe, off, wg, sg, zg, wu, su, zu, n, rows, cols, groups, e,
-                nullptr, y);
 }
 
 extern "C" __global__ void __launch_bounds__(GU2_THREADS, GU2_MIN_CTA)

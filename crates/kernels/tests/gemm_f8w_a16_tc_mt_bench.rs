@@ -59,26 +59,15 @@ fn fire_f8(
     ptrs: [u64; 4],
 ) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemm_f8w_a16_tc_mt_f16";
     let src = <owl_kernels::ops::elems::GemmF8wA16TcMtF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemm_f8w_a16_tc_mt_f16(rows, cols, m);
-    exec.launch(
+    // 不 sync（台子自己计时）⇒ async 变体；样板由宏收口
+    owl_macros::launch_aot_async!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        0,
-        &[
+        exec,
+        "owl_gemm_f8w_a16_tc_mt_f16",
+        src,
+        owl_kernels::driver::elems::gemm_f8w_a16_tc_mt_f16(rows, cols, m),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -87,9 +76,8 @@ fn fire_f8(
             LaunchVal::I32(m as i32),
             LaunchVal::I32((cols / 128) as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
+        ]
+    );
 }
 
 fn fire_i8(
@@ -101,26 +89,15 @@ fn fire_i8(
     ptrs: [u64; 4],
 ) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemm_i8w_a16_tc_mt_f16";
     let src = <owl_kernels::ops::elems::GemmI8wA16TcMtF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemm_i8w_a16_tc_mt_f16(rows, cols, m);
-    exec.launch(
+    // 不 sync（计时在外层）⇒ async 变体
+    owl_macros::launch_aot_async!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        0,
-        &[
+        exec,
+        "owl_gemm_i8w_a16_tc_mt_f16",
+        src,
+        owl_kernels::driver::elems::gemm_i8w_a16_tc_mt_f16(rows, cols, m),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -128,9 +105,8 @@ fn fire_i8(
             LaunchVal::I32(cols as i32),
             LaunchVal::I32(m as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
+        ]
+    );
 }
 
 fn fire_gemv(
@@ -142,26 +118,15 @@ fn fire_gemv(
     ptrs: [u64; 4],
 ) {
     use owl_kernels::contract::LaunchVal;
-    let entry = "owl_gemv_f8w_f16";
     let src = <owl_kernels::ops::elems::GemvF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-    let f = exec
-        .load_aot(
-            res,
-            src,
-            entry,
-            owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        )
-        .expect("资产装载");
-    let pick = owl_kernels::driver::elems::gemv_f8w_f16(rows, cols, m);
-    exec.launch(
+    // 不 sync（计时在外层）；本档 pick 的 smem 非 0
+    owl_macros::launch_aot_async!(
         res,
-        owl_kernels::contract::OpId(owl_kernels::spec::NATIVE),
-        &f,
-        entry,
-        pick.shape.grid,
-        pick.shape.block,
-        pick.shape.smem,
-        &[
+        exec,
+        "owl_gemv_f8w_f16",
+        src,
+        owl_kernels::driver::elems::gemv_f8w_f16(rows, cols, m),
+        [
             LaunchVal::Ptr(ptrs[0]),
             LaunchVal::Ptr(ptrs[1]),
             LaunchVal::Ptr(ptrs[2]),
@@ -171,9 +136,8 @@ fn fire_gemv(
             LaunchVal::I32((cols / 128) as i32),
             LaunchVal::I32(owl_kernels::driver::elems::gemv_f8w_qsplit(cols) as i32),
             LaunchVal::Ptr(ptrs[3]),
-        ],
-    )
-    .expect("发射");
+        ]
+    );
 }
 
 fn bench_shape(res: &mut TestRes, exec: &mut owl_kernels::device::Exec, rows: usize, cols: usize) {
@@ -232,14 +196,26 @@ fn bench_shape(res: &mut TestRes, exec: &mut owl_kernels::device::Exec, rows: us
 
         let flop = 2.0 * m as f64 * rows as f64 * cols as f64;
         let bytes = (rows * cols) as f64 + (m * cols * 2) as f64 + (m * rows * 2) as f64;
+        // **i8 臂不适用的 m 档打印「—」而不是 NaN**（2026-12-14）：`dt8` 在
+        // `!i8_ok` 时被置 NaN，旧打印会输出 `NaN us / NaN TFLOPS / 比 NaNx`
+        // —— 看起来像"测坏了"，实际是本 m 档不走 MT 核。台子的表应该能读。
+        let i8_ok_txt = if i8_ok {
+            format!("{:7.1} us {:6.1} TFLOPS", dt8 * 1e6, flop / dt8 / 1e12)
+        } else {
+            "      — 在本 m 档不适用  ".to_string()
+        };
+        let ratio_txt = if i8_ok {
+            format!("{:.2}x", dt / dt8)
+        } else {
+            "—".to_string()
+        };
         println!(
-            "[{rows}x{cols}] m={m:5}  fp8 {:7.1} us {:6.1} TFLOPS {:6.0} GB/s | i8 {:7.1} us {:6.1} TFLOPS | 比 {:.2}x",
+            "[{rows}x{cols}] m={m:5}  fp8 {:7.1} us {:6.1} TFLOPS {:6.0} GB/s | i8 {} | 比 {}",
             dt * 1e6,
             flop / dt / 1e12,
             bytes / dt / 1e9,
-            dt8 * 1e6,
-            flop / dt8 / 1e12,
-            dt / dt8
+            i8_ok_txt,
+            ratio_txt
         );
         println!(
             "[{rows}x{cols}] m={m:5}  gemv {:7.1} us {:6.1} TFLOPS {:6.0} GB/s",

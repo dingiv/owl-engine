@@ -637,7 +637,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let front = MtpFront::new(QuantPlan::F16.into(), hc, hidden, eps);
+        let front = MtpFront::new(QuantPlan::F16.into(), hc, hidden, eps, MtpFrontKind::Gguf);
         let mut gpu = gpu_client().await;
         let lctx = LoaderCtx {
             dtype: Dtype::F16,
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn mtp_front_declares_gguf_keys() {
         let src = PlanSource::from(QuantPlan::F16);
-        let f = MtpFront::new(src, 4, 2048, 1e-6);
+        let f = MtpFront::new(src, 4, 2048, 1e-6, MtpFrontKind::Gguf);
         assert_eq!(f.hc(), 4);
         assert_eq!(f.hidden(), 2048);
         let ctx = LoaderCtx {
