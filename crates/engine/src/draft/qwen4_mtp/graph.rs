@@ -196,7 +196,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     pub(super) fn qwen4_mtp_res_block(&mut self, t: usize) -> Result<Bytes> {
         let g = self
             .device
-            .dev
+            .spec_dev_mut()
             .graphs
             .qwen4_mtp_step_mut(t)
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -220,7 +220,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         to_t: usize,
         step: usize,
     ) -> Result<()> {
-        let graphs = &mut self.device.dev.graphs;
+        // **面归属**（M5-b 遗漏，2026-12-16 修）：MTP 的图/接力缓冲全在**末段**
+        // （`spec_dev()`）；写 `dev` 会让 PP 档恒走「图缺席」分支（接力档失效）。
+        let graphs = &mut self.device.spec_dev_mut().graphs;
         let src = graphs
             .qwen4_mtp_step_mut(from_t)
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -262,7 +264,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     pub(super) async fn qwen4_mtp_read_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
         let dout = self
             .device
-            .dev
+            .spec_dev()
             .graphs
             .qwen4_draft_out()
             .cloned()
@@ -271,7 +273,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             })?;
         let mut buf = vec![0u8; 4 * n];
         let ts = std::time::Instant::now();
-        let face = self.device.dev.graphs.session.face_mut();
+        let face = self.device.spec_dev_mut().graphs.session.face_mut();
         face.dtoh_at(&dout, 0, &mut buf).await?;
         crate::exec::mrec("spec.qwen4mtp.rd", ts.elapsed());
         Ok(buf

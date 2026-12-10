@@ -431,14 +431,14 @@ impl Drafter for Qwen4MtpDrafter {
                 // 本轮只跑 extend（写草稿 KV 链 + 1 次子集头），链步归零。
                 // 开关 = `spec.lookup_skip_propose`（与 DFlash2 的接管共用旋钮）。
                 // 宽窗口轮（`depth > 标称 depth`）的铺面由后缀负责，链步同样归零。
-                let widened = plan.depth > eng.device.dev.spec_rt.depth();
+                let widened = plan.depth > eng.device.spec_dev().spec_rt.depth();
                 let lookup = eng.lookup_for_tail(&plan.block)?;
                 let pred_takeover = PROPOSE_SHORT
                     && !widened
-                    && eng.device.dev.spec_rt.lookup_skip_propose
+                    && eng.device.spec_dev().spec_rt.lookup_skip_propose
                     && lookup.as_ref().is_some_and(|p| {
                         crate::exec::lookup::LookupProposal::takeover_expected(
-                            crate::exec::lookup::LookupCfg::from_runtime(&eng.device.dev.spec_rt),
+                            crate::exec::lookup::LookupCfg::from_runtime(&eng.device.spec_dev().spec_rt),
                             p,
                         )
                     });

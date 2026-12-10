@@ -93,18 +93,18 @@ extern "C" __global__ void owl_moe_front_f32(
     // ── ① logits → 共享（warp 归约求 max：fmaxf 精确可结合 ⇒ 与旧核同值）────
     for (int i = tid; i < e; i += (int)blockDim.x) sb[i] = logits[i];
     __syncthreads();
-    // 同一趟广播读也要 vec 化（动态上界 ⇒ 逐元素 load 串行化）
+    // **max 走块归约**（2026-12-16）：原版每个线程都广播扫一遍 E（O(E) 串行环），
+    // 与 ③ 的名次环同价 —— 而它只需 E 个元素的最大值。改成「本线程负责的元素求
+    // 局部 max → warp 归约 → 跨 warp 归约」。`fmaxf` 精确可结合 ⇒ 与广播扫
+    // **逐位同值**（本文件头已立此判据，三发链逐位门仍绿）。
     float m = -INFINITY;
-    {
-        const float4* v = reinterpret_cast<const float4*>(sb);
-        const int n4 = e >> 2;
-        for (int j4 = 0; j4 < n4; ++j4) {
-            const float4 pj = v[j4];
-            m = fmaxf(fmaxf(m, pj.x), fmaxf(fmaxf(pj.y, pj.z), pj.w));
-        }
-        for (int j = n4 << 2; j < e; ++j) m = fmaxf(m, sb[j]);
-    }
-    float gmax = m;
+    for (int i = tbase; i < tend; ++i) m = fmaxf(m, sb[i]);
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+    __shared__ float s_mx[OWL_FRONT_WARPS];
+    if (lane == 0) s_mx[warp] = m;
+    __syncthreads();
+    float gmax = s_mx[0];
+    for (int w = 1; w < nwarp; ++w) gmax = fmaxf(gmax, s_mx[w]);
 
     // ── ② p = exp(logit - max)（独立缓冲，免"原地覆盖 vs 别人还在读"的竞态）──
     for (int i = tid; i < e; i += (int)blockDim.x) sp[i] = expf(sb[i] - gmax);
@@ -120,6 +120,24 @@ extern "C" __global__ void owl_moe_front_f32(
         int rank = 0;
         const float4* v = reinterpret_cast<const float4*>(sp);
         const int n4 = e >> 2;
+        if (e == 256) {
+            // **E=256 专化档**（2026-12-16）：生产唯一形状。`n4` 定长 64 ⇒ 展开生效，
+            // 4 个**独立**整数累加器把 `sp[]` 广播读的 ILP 打满（原版动态上界 ⇒
+            // 编译器不敢展开，实测 256 元素的环占掉本核 7.5/10.9 µs）。
+            // 逐位口径与原环**逐元素同式**（同比较、同 `j<i` 并列判据；整数求和
+            // 与顺序无关）⇒ q8/off/disp 结果不变。
+            int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+#pragma unroll 8
+            for (int j4 = 0; j4 < 64; ++j4) {
+                const float4 pj = v[j4];
+                const int j = j4 << 2;
+                r0 += (pj.x > pi || (pj.x == pi && j < i)) ? 1 : 0;
+                r1 += (pj.y > pi || (pj.y == pi && j + 1 < i)) ? 1 : 0;
+                r2 += (pj.z > pi || (pj.z == pi && j + 2 < i)) ? 1 : 0;
+                r3 += (pj.w > pi || (pj.w == pi && j + 3 < i)) ? 1 : 0;
+            }
+            rank = r0 + r1 + r2 + r3;
+        } else {
         for (int j4 = 0; j4 < n4; ++j4) {
             const float4 pj = v[j4];
             const int j = j4 << 2;
@@ -131,6 +149,7 @@ extern "C" __global__ void owl_moe_front_f32(
         for (int j = n4 << 2; j < e; ++j) {
             const float pj = sp[j];
             if (pj > pi || (pj == pi && j < i)) ++rank;
+        }
         }
         if (rank < k) {
             s_val[rank] = pi;          // 名次即槽位：天然就是 top-k 的顺序

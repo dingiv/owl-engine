@@ -2106,6 +2106,28 @@ impl GpuCtx {
         unsafe { crate::ffi::sys::cuGraphInstantiateWithFlags(&mut exec, cu_graph, flags) }
             .result()
             .map_err(|e| ModelError::Msg(format!("graph_end: 实例化(flags={flags}): {e:?}")))?;
+        // **一次性上传图参数**（2026-12-16，PP 主线定谳）。
+        //
+        // 病：不调 `cuGraphUpload` 时，驱动在**每一次** `cuGraphLaunch` 里重搬参数
+        // 缓冲（≈2 µs/节点）。nsys 实测 PP verify 图（921 节点）：host 侧
+        // `cuGraphLaunch` 阻塞 **1.2~2.1 ms/发**，一轮两次 verify = **3.4 ms**，
+        // 全在关键路径上。
+        //
+        // 为什么不用实例化旗标 `CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD(2)`：本机驱动
+        // 615.71.09 对该旗标直接 `CUDA_ERROR_INVALID_VALUE`（2026-12-16 实测，
+        // PP 档 boot 就挂）⇒ 只能走**显式**上传。
+        //
+        // 流序：上传在 `cap.stream` 上异步排队，而回放也走同一条流
+        // （`GraphHolder.stream = cap.stream`）⇒ 首次 replay 天然在其后，无需同步。
+        // 失败不致命（退化为旧行为：每次 launch 重搬），但不静默。
+        if let Err(e) = unsafe { crate::ffi::sys::cuGraphUpload(exec, cap.stream.cu_stream()) }.result()
+        {
+            self.sink.logf(
+                owl_shared::log::LVL_WARN,
+                "graph",
+                format_args!("cuGraphUpload 失败（退化为每次 launch 重搬参数）: {e:?}"),
+            );
+        }
         // 节点数/类型观测(S1 launch 税立案:探针判 0.33µs/节点,引擎图
         // 实测 1.84µs/节点 —— 按类型分解找贵节点)
         if self.srv_timing {

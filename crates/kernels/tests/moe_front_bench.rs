@@ -140,9 +140,20 @@ fn moe_front_bench() {
     // 一发档
     let total = 2 * slots + (e + 1) + 3 * slots;
     let mut d_front: CudaSlice<f32> = unsafe { stream.alloc::<f32>(total) }.unwrap();
+    // **router 的 scratch 面**（`cnt[E] | ticket[E]`；`use_scratch=0` 档不用它，
+    // 但 ABI 必须递一个合法指针 —— 缺这一对参数 = `CUDA_ERROR_INVALID_VALUE`，
+    // 本台子 2026-12-16 就是因为路由核涨价到 9 参而整体失效的）。
+    let mut d_scratch: CudaSlice<i32> = unsafe { stream.alloc::<i32>(2 * e) }.unwrap();
 
-    let (e_i, ls_i, k_i, slots_i, t_i, one_i) =
-        (e as i32, lstride as i32, k as i32, slots as i32, 1i32, 1i32);
+    let (e_i, ls_i, k_i, slots_i, t_i, one_i, zero_i) = (
+        e as i32,
+        lstride as i32,
+        k as i32,
+        slots as i32,
+        1i32,
+        1i32,
+        0i32,
+    );
 
     // 设备指针一次取好（`device_ptr` 的 guard 活到 test 结束），launch 只递
     // u64 指针 —— 避免 CudaSlice/CudaView 的借用纠缠（台子内无别名风险：
@@ -153,6 +164,7 @@ fn moe_front_bench() {
     let (p_disp3, _g3) = d_disp3.device_ptr(&stream);
     let (p_inv, _g4) = d_inv.device_ptr(&stream);
     let (p_front, _g5) = d_front.device_ptr(&stream);
+    let (p_scratch, _g6) = d_scratch.device_ptr(&stream);
     let p_ids = p_r3;
     let p_w = p_r3 + (slots * 4) as u64;
 
@@ -160,12 +172,14 @@ fn moe_front_bench() {
         stream
             .launch_builder(&f_route)
             .arg(&p_logits)
+            .arg(&p_scratch)
             .arg(&p_r3)
             .arg(&t_i)
             .arg(&e_i)
             .arg(&ls_i)
             .arg(&k_i)
             .arg(&one_i)
+            .arg(&zero_i)
             .launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (256, 1, 1),
@@ -271,12 +285,14 @@ fn moe_front_bench() {
         stream
             .launch_builder(&f_route)
             .arg(&p_logits)
+            .arg(&p_scratch)
             .arg(&p_r3)
             .arg(&t_i)
             .arg(&e_i)
             .arg(&ls_i)
             .arg(&k_i)
             .arg(&one_i)
+            .arg(&zero_i)
             .launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (256, 1, 1),
@@ -321,12 +337,14 @@ fn moe_front_bench() {
     let launch_route = |st: &Arc<cudarc::driver::CudaStream>| unsafe {
         st.launch_builder(&f_route)
             .arg(&p_logits)
+            .arg(&p_scratch)
             .arg(&p_r3)
             .arg(&t_i)
             .arg(&e_i)
             .arg(&ls_i)
             .arg(&k_i)
             .arg(&one_i)
+            .arg(&zero_i)
             .launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (256, 1, 1),
@@ -365,6 +383,9 @@ fn moe_front_bench() {
             .expect("dispatch");
     };
     // route 的 e/k 扫描：分离"固定成本"与"每轮 top-k 成本"
+    // （scratch 面按最大 E 一次性备好：扫描里 `use_scratch=0`，只需合法指针）
+    let mut d_scan_scratch: CudaSlice<i32> = unsafe { stream.alloc::<i32>(2 * 1024) }.unwrap();
+    let (p_scan_scratch, _gs) = d_scan_scratch.device_ptr(&stream);
     let mut scan: Vec<(usize, usize, f64)> = Vec::new();
     for (se, sk) in [(8usize, 2usize), (256, 1), (256, 8), (1024, 8)] {
         let mut d_l: CudaSlice<f32> = unsafe { stream.alloc::<f32>(se + 1) }.unwrap();
@@ -377,12 +398,14 @@ fn moe_front_bench() {
         let g = capture(&stream, REPS, |st| unsafe {
             st.launch_builder(&f_route)
                 .arg(&pl)
+                .arg(&p_scan_scratch)
                 .arg(&po)
                 .arg(&t_i)
                 .arg(&sei)
                 .arg(&sei) // lstride = e（合流档是 e+1，见生产档）
                 .arg(&ski)
                 .arg(&one_i)
+                .arg(&zero_i)
                 .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
                 .expect("route-scan");
         });

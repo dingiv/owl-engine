@@ -873,32 +873,42 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let mut t_ho_d = std::time::Duration::ZERO;
                 let mut t_ho_h = std::time::Duration::ZERO;
                 let rows = block.len();
-                for i in 0..link.streams() {
-                    let name = format!("h{i}");
-                    let src = dev
-                        .graphs
-                        .verify_slot(depth, 0)
-                        .and_then(|g| g.output_block(&name))
-                        .ok_or_else(|| ModelError::EngineInvariant {
-                            what: format!("spec verify: 首段图无输出槽 {name}"),
-                        })?;
+                {
+                    // **两条命令搬完 4 条流**（A2，2026-12-16）。旧实现逐流 `send→recv`
+                    // ⇒ 每流一次完整往返；nsys 实测 copy 本身 1.2 µs、间隙 300–450 µs，
+                    // 4 条共 ~0.94 ms/轮。`dtoh_batch` 回执按 pieces 序拼接 ⇒ 批量安全。
+                    let mut srcs = Vec::with_capacity(link.streams());
+                    for i in 0..link.streams() {
+                        let name = format!("h{i}");
+                        srcs.push(
+                            dev.graphs
+                                .verify_slot(depth, 0)
+                                .and_then(|g| g.output_block(&name))
+                                .ok_or_else(|| ModelError::EngineInvariant {
+                                    what: format!("spec verify: 首段图无输出槽 {name}"),
+                                })?,
+                        );
+                    }
                     let t_d = std::time::Instant::now();
-                    link.send(dev.graphs.verify_mut(depth)?.face_mut(), &src, rows)
+                    link.send_all(dev.graphs.verify_mut(depth)?.face_mut(), &srcs, rows)
                         .await?;
                     t_ho_d += t_d.elapsed();
-                    // 第一条流的 D2H 返回 = **卡1 图跑完**（后续流已算完，只剩搬运）
-                    if i == 0 {
-                        mrec_at("spec.tl.vf.card0.done", &t_tl);
+                    // 批量回读返回 = **卡1 图跑完**（dtoh_batch 先等 COMPUTE 事件）
+                    mrec_at("spec.tl.vf.card0.done", &t_tl);
+                    let mut dsts = Vec::with_capacity(link.streams());
+                    for i in 0..link.streams() {
+                        let name = format!("h{i}");
+                        dsts.push(
+                            last.graphs
+                                .verify_slot(depth, 0)
+                                .and_then(|g| g.input_block(&name))
+                                .ok_or_else(|| ModelError::EngineInvariant {
+                                    what: format!("spec verify: 末段图无输入槽 {name}"),
+                                })?,
+                        );
                     }
-                    let dst = last
-                        .graphs
-                        .verify_slot(depth, 0)
-                        .and_then(|g| g.input_block(&name))
-                        .ok_or_else(|| ModelError::EngineInvariant {
-                            what: format!("spec verify: 末段图无输入槽 {name}"),
-                        })?;
                     let t_h = std::time::Instant::now();
-                    link.recv(last.graphs.verify_mut(depth)?.face_mut(), &dst, rows)
+                    link.recv_all(last.graphs.verify_mut(depth)?.face_mut(), &dsts, rows)
                         .await?;
                     t_ho_h += t_h.elapsed();
                 }

@@ -417,41 +417,51 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let t_ho = std::time::Instant::now();
             let mut t_ho_d = std::time::Duration::ZERO;
             let mut t_ho_h = std::time::Duration::ZERO;
-            for i in 0..streams {
-                let name = format!("h{i}");
-                let src = dev
-                    .graphs
-                    .session
-                    .output_block(&name)
-                    .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("decode: 首段图无输出槽 {name}"),
-                    })?;
-                let t_d = std::time::Instant::now();
-                link.send(dev.graphs.session.face_mut(), &src, 1).await?;
-                t_ho_d += t_d.elapsed();
-                if i == 0 {
-                    mrec_at("pp.tl.dec.card0.done", &t_tl);
+            let mut dsts: Vec<Bytes> = Vec::with_capacity(streams);
+            {
+                // **两条命令搬完 4 条流**（A2，2026-12-16；与 verify 同款）。
+                let mut srcs: Vec<Bytes> = Vec::with_capacity(streams);
+                for i in 0..streams {
+                    let name = format!("h{i}");
+                    srcs.push(
+                        dev.graphs
+                            .session
+                            .output_block(&name)
+                            .ok_or_else(|| ModelError::EngineInvariant {
+                                what: format!("decode: 首段图无输出槽 {name}"),
+                            })?,
+                    );
                 }
-                let dst = last
-                    .graphs
-                    .session
-                    .input_block(&name)
-                    .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("decode: 末段图无输入槽 {name}"),
-                    })?;
+                let t_d = std::time::Instant::now();
+                link.send_all(dev.graphs.session.face_mut(), &srcs, 1).await?;
+                t_ho_d += t_d.elapsed();
+                mrec_at("pp.tl.dec.card0.done", &t_tl);
+                for i in 0..streams {
+                    let name = format!("h{i}");
+                    dsts.push(
+                        last.graphs
+                            .session
+                            .input_block(&name)
+                            .ok_or_else(|| ModelError::EngineInvariant {
+                                what: format!("decode: 末段图无输入槽 {name}"),
+                            })?,
+                    );
+                }
                 let t_h = std::time::Instant::now();
-                link.recv(last.graphs.session.face_mut(), &dst, 1).await?;
+                link.recv_all(last.graphs.session.face_mut(), &dsts, 1).await?;
                 t_ho_h += t_h.elapsed();
-                // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：段间 h = 首段末层输出，
-                // 跨轮对比定位首个分歧层。
-                if let Some(_t) = std::env::var_os("OWL_DIAG_LAYER_FNV") {
-                    let act = self.ingress.active_turn()?;
-                    if act.out.len() == 1 {
+            }
+            // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：段间 h = 首段末层输出，
+            // 跨轮对比定位首个分歧层。批量档下改成搬完之后逐流回读（只读不写叶）。
+            if std::env::var_os("OWL_DIAG_LAYER_FNV").is_some() {
+                let act = self.ingress.active_turn()?;
+                if act.out.len() == 1 {
+                    for (i, dst) in dsts.iter().enumerate() {
                         let mut buf = vec![0u8; link.cols() * 2];
                         last.graphs
                             .session
                             .face_mut()
-                            .dtoh_at(&dst, 0, &mut buf)
+                            .dtoh_at(dst, 0, &mut buf)
                             .await?;
                         let p = format!("/tmp/kdbg/h{}-T{}.bin", i, act.id);
                         std::fs::write(&p, &buf)

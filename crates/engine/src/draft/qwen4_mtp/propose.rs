@@ -116,7 +116,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let st = DraftStep {
             q4,
             mtp,
-            head_rows: self.device.dev.spec_rt.mtp_head_rows(),
+            head_rows: self.device.spec_dev().spec_rt.mtp_head_rows(),
             env,
             rope: &rope,
             tp: tp.as_ref(),
@@ -267,7 +267,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let st = DraftStep {
             q4,
             mtp,
-            head_rows: self.device.dev.spec_rt.mtp_head_rows(),
+            head_rows: self.device.spec_dev().spec_rt.mtp_head_rows(),
             env,
             rope: &rope,
             tp: tp.as_ref(),
@@ -282,10 +282,19 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // （D2D），不做任何 host 往返；eager 路则用刚 eval 出来的根块（要 free）。
         let mut graph_res: Option<Bytes> = None;
         // **设备侧接力档**：extend 只发射不收割（草稿在轮末统一读）
+        // **面归属**（M5-b 遗漏，2026-12-16 修）：草稿图/接力缓冲在**末段**
+        // （`spec_dev()`）。写 `dev` 的后果实测 = PP 档接力档**静默失效** ⇒ 退回
+        // 「每步一次 D2H」：`spec.qwen4mtp.read` 3 次/轮 × 0.8 ms = 2.4 ms，
+        // 而接力档只该有**轮末一次**。
         let mut d2d = graph_ok
             && CHAIN_D2D
-            && self.device.dev.graphs.qwen4_mtp_step_mut(1).is_some()
-            && self.device.dev.graphs.qwen4_draft_out().is_some();
+            && self
+                .device
+                .spec_dev_mut()
+                .graphs
+                .qwen4_mtp_step_mut(1)
+                .is_some()
+            && self.device.spec_dev().graphs.qwen4_draft_out().is_some();
         let (mut drafts, mut carry) = if d2d {
             self.qwen4_mtp_graph_launch(&io, &hb, 0, toks, base).await?;
             graph_res = Some(self.qwen4_mtp_res_block(m + 1)?);

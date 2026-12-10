@@ -20,6 +20,18 @@ use crate::Result;
 pub(crate) struct StageLink {
     /// 复用缓冲（避免每步分配）；内容 = 最近一次 `send` 的载荷。
     buf: Vec<u8>,
+    /// **多条流一次搬的中转缓冲**（A2，2026-12-16）：`send_all` 的载荷（按流序拼接）。
+    ///
+    /// 为什么要它：逐流 `send/recv` = 每流一次完整往返（D2H drain+ack、H2D ack），
+    /// nsys 实测 4 条流共 **0.94 ms/轮**（copy 本身只有 1.2 µs，钱全在 300–450 µs
+    /// 的往返间隙）。改成一条 `dtoh_batch` + 一条 `htod_batch` 后只剩两次往返。
+    ///
+    /// 只服务 **verify / decode**（rows ≤ depth+1）；eager prefill 要逐流
+    /// `payload_bytes` 直接建设备叶，走原单流路（那里 rows 可达 chunk 行数，
+    /// 批量缓冲会白白多占几十 MB host）。
+    batch: Vec<u8>,
+    /// `batch` 里每条流的行数（`recv_all` 与 `send_all` 必须同口径）。
+    batch_rows: usize,
     /// 每行的 f16 列数 = `hc * hidden`。
     cols: usize,
     /// 流的条数（Qwen4 = hc = 4；每个流一个 `h{i}` 槽）。
@@ -48,6 +60,8 @@ impl StageLink {
         );
         Self {
             buf: vec![0u8; hidden * cap_rows * 2],
+            batch: Vec::new(),
+            batch_rows: 0,
             cols: hidden,
             streams,
             wait_ms,
@@ -89,6 +103,105 @@ impl StageLink {
 
     fn timeout(&self) -> Option<Duration> {
         (self.wait_ms > 0).then(|| Duration::from_millis(self.wait_ms))
+    }
+
+    /// **首段 → host（全部流一次）**：一条 `dtoh_batch` 读完 `h0..h{streams-1}`。
+    ///
+    /// 语义与逐流 `send` 等价（同一块的前 `rows × cols` 个 f16，字节原样），
+    /// 只是把 `streams` 次往返压成一次。`pending` 纪律不变。
+    pub(crate) async fn send_all<D: DeviceClient>(
+        &mut self,
+        face: &mut D,
+        srcs: &[Bytes],
+        rows: usize,
+    ) -> Result<()> {
+        if self.pending {
+            return Err(ModelError::Msg(
+                "StageLink: 上一次 send 的载荷还没被 payload_bytes/recv 消费 —— 中转缓冲是**单份**的，\
+                 再 send 会静默丢掉上一条流（2026-12-13 decode hand-off 根因）"
+                    .into(),
+            ));
+        }
+        if srcs.len() != self.streams {
+            return Err(ModelError::Msg(format!(
+                "StageLink::send_all: 收到 {} 条流（本档 streams={}）—— 段间载荷接错",
+                srcs.len(),
+                self.streams
+            )));
+        }
+        let n = self.payload(rows)?;
+        let pieces: Vec<(&Bytes, usize, usize)> = srcs.iter().map(|b| (b, 0usize, n)).collect();
+        let wait = self.timeout();
+        let fut = face.dtoh_batch(&pieces);
+        let got = match wait {
+            None => fut.await?,
+            Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
+                ModelError::Msg(format!(
+                    "StageLink: hand-off D2H 超时（{} ms，{} 流 × {rows} 行 × {} 列）",
+                    self.wait_ms, self.streams, self.cols
+                ))
+            })??,
+        };
+        let need = n
+            .checked_mul(self.streams)
+            .ok_or_else(|| ModelError::Msg("StageLink: 批量载荷字节溢出".into()))?;
+        if got.len() < need {
+            return Err(ModelError::Msg(format!(
+                "StageLink::send_all: 回读 {}B < 期望 {need}B（{n}B × {} 流）—— 回执拼接口径变了？",
+                got.len(),
+                self.streams
+            )));
+        }
+        self.batch = got;
+        self.batch_rows = rows;
+        self.pending = true;
+        Ok(())
+    }
+
+    /// **host → 末段（全部流一次）**：一条 `htod_batch` 写完 `h0..h{streams-1}`。
+    pub(crate) async fn recv_all<D: DeviceClient>(
+        &mut self,
+        face: &mut D,
+        dsts: &[Bytes],
+        rows: usize,
+    ) -> Result<()> {
+        if !self.pending {
+            return Err(ModelError::Msg(
+                "StageLink::recv_all 前没有在飞载荷（send_all 未发或已被消费）".into(),
+            ));
+        }
+        if dsts.len() != self.streams {
+            return Err(ModelError::Msg(format!(
+                "StageLink::recv_all: 目标 {} 条流（本档 streams={}）",
+                dsts.len(),
+                self.streams
+            )));
+        }
+        if rows != self.batch_rows {
+            return Err(ModelError::Msg(format!(
+                "StageLink::recv_all: rows={rows} 与 send_all 的 {} 不一致",
+                self.batch_rows
+            )));
+        }
+        let n = self.payload(rows)?;
+        let writes: Vec<(&Bytes, usize, &[u8])> = dsts
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b, 0usize, &self.batch[i * n..(i + 1) * n]))
+            .collect();
+        let wait = self.timeout();
+        let fut = face.htod_batch(&writes);
+        match wait {
+            None => fut.await?,
+            Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
+                ModelError::Msg(format!(
+                    "StageLink: hand-off H2D 超时（{} ms，{} 流 × {rows} 行）",
+                    self.wait_ms, self.streams
+                ))
+            })??,
+        }
+        self.pending = false;
+        Ok(())
     }
 
     /// 最近一次 `send` 的载荷（前 `rows` 行；供 eager prefill 直接建设备叶）。

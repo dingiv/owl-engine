@@ -1337,7 +1337,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 tmb.elapsed().as_secs_f64()
             );
         }
-        if self.mtp && qmodel.mtp.is_none() {
+        // **按段判据**（PP M5 修正，2026-12-16）：`want_mtp` 才是“本段该有 MTP 头”的
+        // 唯一真源（首段不建）。用 `self.mtp`（= `spec.draft = mtp` 的全局旗）在这里判，
+        // 首段恒错报“模型没有 MTP 头”——而末段其实已经建好（`gguf-bank.mtp40` +
+        // 129k 行 draft-head-subset），实测误导了好几次“旋钮是不是没开”。
+        if want_mtp && qmodel.mtp.is_none() {
             owl_shared::log_warn!(
                 "boot",
                 "spec.draft = mtp 但模型没有 MTP 头（检查点缺 mtp.* / 本档未接线）"
