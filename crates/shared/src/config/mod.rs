@@ -1758,10 +1758,8 @@ pub struct SpecCfg {
     /// 2026-12-14 实测：边际一行只值 0.289 ms（T=3 8.97 / T=8 10.41 ms 同 build），
     /// 而一个 token 值 ~3.8 ms ⇒ 放宽只要够准就是正期望（Strata `lookup_max_t=12` 同型）。
     ///
-    /// `Option` + `skip_serializing_if`：**不进 full schema** ⇒ 旧配置档不必补键
-    /// （`check_explicit_complete` 的自然豁免）；`None` = 旧语义。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lookup_widen_min: Option<usize>,
+    /// 缺省 0 = 旧语义。
+    pub lookup_widen_min: usize,
     /// **lookup 接管草稿头（二选一档）**：强后缀命中（`match_len >=
     /// lookup_nstrong`）时**跳过 DFlash2 的收割面**（不读 `sel` 槽），草稿
     /// 直接用后缀的后继 token（不足 depth 位按提案周期补齐）；未命中仍走
@@ -1805,9 +1803,8 @@ pub struct SpecCfg {
     /// 前提：`adaptive_depth = true` 且 `depth_min <= depth <= depth_max`；
     /// 只服务 MTP（DFlash2 的 propose 图按 ring 捕获，不参与本机制）。
     ///
-    /// `Option` + `skip_serializing_if`：**不进 full schema** ⇒ 旧配置档不必补键。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depth_max: Option<usize>,
+    /// 缺省 0 = 关（旧档行为逐字不变）。
+    pub depth_max: usize,
     /// 切档 ctx 阈值（token 位置；`pos >= depth_switch_ctx` 用 `depth_min`）。
     pub depth_switch_ctx: usize,
     /// T1b 滚动降档门：窗口 `tokens/round = m+1` 低于它即回 `depth_min`。
@@ -2581,7 +2578,7 @@ impl Default for SpecCfg {
             lookup_nstrong: 6,
             lookup_agree: 0,
             lookup_skip_propose: false,
-            lookup_widen_min: None,
+            lookup_widen_min: 0,
             mtp_window: 0,
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
@@ -2589,7 +2586,7 @@ impl Default for SpecCfg {
             mtp_draft_vocab: MtpDraftVocab::Auto,
             adaptive_depth: false,
             depth_min: 3,
-            depth_max: None,
+            depth_max: 0,
             depth_switch_ctx: 49152,
             adaptive_min_tpr: 3.0,
             degrade_after: 6,
@@ -3623,7 +3620,7 @@ impl OwlConfig {
             }
             // 变宽档（`depth_max > 0`）允许 `depth_min == depth`（标称档 = 下限，
             // 只往上长）；不变宽时保持旧的严格两档语义，免得旧档形状漂移。
-            let depth_max = self.spec.depth_max.unwrap_or(0);
+            let depth_max = self.spec.depth_max;
             if depth_max > 0 {
                 if self.spec.depth_min > self.spec.depth {
                     return Err(format!(

@@ -69,6 +69,8 @@ tp_draft = true
 # 均优于 d7（d7 的 verify 多 25%，20G 卡上净亏）；同档也兼容 c2。
 # d5 片段在 d7 之后覆盖 depth=5，draft_path 保持同一份 W4A16 草稿。
 draft_path = "../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
+depth_max = 0
+lookup_widen_min = 0
 
 [store]
 # 前缀缓存是默认行为（正常服务恒开；仅 ablation/reuse=off 才关）

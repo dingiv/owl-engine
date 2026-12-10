@@ -63,6 +63,8 @@ depth = 7
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = false
 tp_draft = true
+depth_max = 0
+lookup_widen_min = 0
 
 [vision]
 # Qwen4 视觉塔（2026-12-07 接线并翻档）：true = 装载检查点 `model.visual.*`

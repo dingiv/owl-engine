@@ -4,5 +4,8 @@ depth = 3
 draft = "mtp"
 
 # 草稿池 KV dtype（2026-11-16 由 [spec] 迁入 [store.kv]）
+depth_max = 0
+lookup_widen_min = 0
+
 [store.kv]
 draft_kv_dtype = "bf16"

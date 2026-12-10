@@ -106,6 +106,8 @@ draft = "dflash2"
 depth = 4
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = false
+depth_max = 0
+lookup_widen_min = 0
 
 [store.moe]
 # 单卡也全驻留（dense W4 + head i8 之后 21.2 GiB / 24 GiB）⇒ 免 host bank，

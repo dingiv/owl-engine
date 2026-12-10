@@ -14,10 +14,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         grew: bool,
         depth: usize,
     ) -> Result<SpecPrepared> {
-        if depth == 0 || depth > self.device.dev.spec_rt.depth() {
+        // **长窗口**（2026-12-14 并入）：后缀够长时本轮 verify 走顶档
+        // （`spec.depth_max`；中间档不捕）。提案在 acquire_drafts 复用。
+        let (depth, _win_prop) = self.plan_round_window(depth)?;
+        // 容量面按**峰值**判：块表轮首按 `depth_peak` 预留 ⇒ 允许 depth 高于标称档。
+        let peak = self.device.dev.spec_rt.depth_peak();
+        if depth == 0 || depth > peak {
             return Err(ModelError::Msg(format!(
-                "spec round depth={depth} 越界（max={}）",
-                self.device.dev.spec_rt.depth()
+                "spec round depth={depth} 越界（peak={peak}）"
             )));
         }
         let sid = self.ingress.active_turn()?.session_id;

@@ -65,6 +65,8 @@ draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = false
 # TP2 草稿双 rank 路（草稿 spec/权重按本 rank 分片 + 草稿池几何按分片 hkv）
 tp_draft = true
+depth_max = 0
+lookup_widen_min = 0
 
 [vision]
 # 文本档：AWQ 目录的视觉塔未随权重提供（check 会拒 vision=on）。

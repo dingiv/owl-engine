@@ -3,3 +3,6 @@
 depth = 7
 draft_path = "../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
 lookup = true
+depth_max = 0
+lookup_widen_min = 0
+

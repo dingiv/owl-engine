@@ -8,3 +8,6 @@
 mtp_window = 4032
 mtp_sink = 64
 mtp_window_min_ctx = 12288
+depth_max = 0
+lookup_widen_min = 0
+

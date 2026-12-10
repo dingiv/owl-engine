@@ -557,7 +557,10 @@ impl<D: DeviceClient> DeviceSet<D> {
     ///
     /// 这里用配置的最大 `depth`（自适应降档只会更小），宁多勿少。
     pub(crate) fn generation_target(&self, pos: usize) -> usize {
-        generation_target_for(pos, self.dev.spec_rt.depth(), self.generation_kind())
+        // **按峰值预留**（长窗口）：`spec.depth_max` 会在**轮内**把 verify 拉到顶档，
+        // 而块表必须轮首就够宽 ⇒ 容量一律用 `depth_peak()`。`depth_max` 不配时
+        // `depth_peak() == depth()`，行为与旧版逐字同。
+        generation_target_for(pos, self.dev.spec_rt.depth_peak(), self.generation_kind())
     }
 
     /// 本进程的草稿档位（`generation_target_for` 的档位入参真源）。

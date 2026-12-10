@@ -9,3 +9,6 @@
 # 把这个片段塞进单流档；只给 c2 并发档用。
 [spec]
 depth = 5
+depth_max = 0
+lookup_widen_min = 0
+

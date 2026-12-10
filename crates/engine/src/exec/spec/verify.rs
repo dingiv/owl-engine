@@ -1063,6 +1063,51 @@ impl<D: DeviceClient> crate::running::Engine<D> {
 
     /// **② 取本轮草稿**(S6d):轮末 propose 的产物优先;首轮走 eager propose;
     /// Dumb 档 = anchor 重复。返回 (草稿, propose 耗时)。
+    /// **本轮 verify 窗口（长窗口入口）**：返回 `(active depth, 后缀提案)`。
+    ///
+    /// 拉宽只在三条件齐备时发生：①`spec.depth_max > base`（预捕了更高档）
+    /// ②`lookup` 开着 ③后缀够长（`widen_eligible`：`match_len >= widen_min`，
+    /// `widen_min = 0` ⇒ 旧语义「命中盖满顶档」）。宽度只跳到顶档（中间档不捕）。
+    ///
+    /// 提案在这里算一遍带出去，`acquire_drafts` 复用（避免重复扫描历史）。
+    pub(in crate::exec) fn plan_round_window(
+        &self,
+        base: usize,
+    ) -> Result<(usize, Option<lookup::LookupProposal>)> {
+        let rt = &self.device.dev.spec_rt;
+        let max = rt.depth_max();
+        if base == 0 || !rt.lookup || max <= base {
+            return Ok((base, None));
+        }
+        let Some(p) = self.dflash_lookup_for_tail(&[])? else {
+            return Ok((base, None));
+        };
+        let cfg = lookup::LookupCfg::from_runtime(rt);
+        // 选档依据的量具：`match_len` 直方图（决定 `depth_max` 该取几）
+        let ml = p.match_len;
+        crate::exec::mcnt(
+            match ml {
+                0..=2 => "spec.lookup.ml.low",
+                3 => "spec.lookup.ml.3",
+                4..=5 => "spec.lookup.ml.4_5",
+                6..=7 => "spec.lookup.ml.6_7",
+                8..=9 => "spec.lookup.ml.8_9",
+                10..=11 => "spec.lookup.ml.10_11",
+                _ => "spec.lookup.ml.12p",
+            },
+            1,
+        );
+        let win = if p.is_strong(cfg) || p.widen_eligible(cfg, max) {
+            lookup::widen_depth(base, max, ml, cfg.widen_min)
+        } else {
+            base
+        };
+        if win > base {
+            crate::exec::mcnt("spec.widen.take", 1);
+        }
+        Ok((win, Some(p)))
+    }
+
     pub(in crate::exec) async fn acquire_drafts(
         &mut self,
         token: u32,

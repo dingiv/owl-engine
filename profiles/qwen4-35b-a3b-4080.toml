@@ -48,6 +48,8 @@ draft = "dflash2"
 depth = 7
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = false
+depth_max = 0
+lookup_widen_min = 0
 
 [vision]
 enabled = false
