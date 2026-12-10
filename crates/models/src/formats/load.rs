@@ -897,6 +897,15 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
             );
             continue;
         }
+        // **W4A16 g32 装载期量化臂**（2026-12-14）：一源三槽（host 量化）
+        if let Layout::W4G32FromF16 { rows, cols } = w.layout {
+            manifest.extend(
+                load_w4g32_from_f16(face, w, src, rows, cols, tap, verify)
+                    .await
+                    .map_err(|e| key_context(&w.key, e))?,
+            );
+            continue;
+        }
         let entry = match w.layout {
             Layout::Transposed => load_transposed(face, w, src, n, tap, verify).await?,
             Layout::Direct => load_direct(face, w, src, n, tap, staging, verify).await?,
@@ -906,6 +915,7 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
             // 上一块已消费;此处只围护穷尽匹配(真走到 = 逻辑漏)
             Layout::NvFp4Weight { .. } => unreachable!("NVFP4 臂已在上面分流"),
             Layout::I8RowQuant { .. } => unreachable!("I8RowQuant 臂已在上面分流"),
+            Layout::W4G32FromF16 { .. } => unreachable!("W4G32FromF16 臂已在上面分流"),
         };
         w.sink.deliver(crate::contract::Bytes::new(
             entry.block.id,
@@ -1943,6 +1953,82 @@ async fn load_nvfp4_host<D: DeviceClient>(
     Ok(entries)
 }
 
+/// **W4A16 g32 装载期量化**（2026-12-14；`[spec] mtp_dense_quant = "w4g32"`）。
+///
+/// 与 `load_nvfp4_host` 同形（一源多槽 + host 变换），差别只在变换本体
+/// （`formats::transform::W4G32Pack`）与槽数（3：q/s/z）。**没有设备臂**：
+/// 目标只服务 MTP 稠密件（合计 ~110 MB），host 一次性量化即可，
+/// 不值得新增一组量化核 + 三件套发射契约。
+async fn load_w4g32_from_f16<D: DeviceClient, S: WeightSource + ?Sized>(
+    face: &mut D,
+    w: &crate::module::Want,
+    src: &S,
+    rows: usize,
+    cols: usize,
+    tap: Option<&Mutex<Box<dyn LoadTap>>>,
+    verify: bool,
+) -> Result<Vec<LoadEntry>, ModelError> {
+    use crate::formats::transform::{Transform, TransformCtx, W4G32Pack};
+
+    let n = rows * cols;
+    let mut probe = KeyProbe::start(tap, &w.key, n * 2);
+    let (src_bytes, src_dt) = {
+        let _s = probe.span("fetch");
+        fetch_source_bytes(src, &w.key, n)?
+    };
+    let xf = W4G32Pack { rows, cols };
+    let slots = xf.slots()?;
+    verify_slot_agreement(w, &slots)?;
+    let mut outs: Vec<Vec<u8>> = slots.iter().map(|s| vec![0u8; s.bytes()]).collect();
+    {
+        let _s = probe.span("pack");
+        xf.run(&mut TransformCtx {
+            src_bytes: &src_bytes,
+            src_dt,
+            rows,
+            cols,
+            outs: &mut outs,
+            scalars: &mut [],
+        })?;
+    }
+    drop(src_bytes);
+    let mut entries = Vec::with_capacity(slots.len());
+    for (i, (slot, bytes)) in slots.iter().zip(outs.iter()).enumerate() {
+        let _s = probe.span("htod");
+        let nm = if i == 0 {
+            format!("wt.{}", w.key)
+        } else {
+            format!("wt.{}.{}", w.key, slot.name)
+        };
+        let b = face
+            .htod(slot.dtype, &slot.shape, bytes, &nm)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        let numel: usize = slot.shape.iter().product();
+        let block = crate::contract::Bytes::new(b.id, numel, slot.dtype, slot.shape.len() as u8);
+        let sink = if i == 0 { &w.sink } else { &w.extra[i - 1].sink };
+        sink.deliver(block.clone());
+        entries.push(LoadEntry {
+            key: if i == 0 {
+                w.key.clone()
+            } else {
+                format!("{}.{}", w.key, slot.name)
+            },
+            dtype: slot.dtype,
+            shape: slot.shape.clone(),
+            layout: w.layout,
+            block,
+            csum: if verify {
+                fnv1a(bytes, 0xcbf29ce484222325)
+            } else {
+                0
+            },
+        });
+    }
+    probe.done();
+    Ok(entries)
+}
+
 /// **设备打包臂**(2026-10-28 M7;与 AWQ `ct_repack` 同律)。
 ///
 /// 源 `f16/bf16` 直上卡 → `nvfp4_pack_weight`(三发量化核)→ `q` + `sf`(SFB) + `g`。**host 一遍只做 memcpy**(不再解码/量化 —— 4B 档省下 +11.6 s 的 CPU
@@ -2188,7 +2274,7 @@ fn verify_slot_agreement(
     }
     if declared.len() != slots.len() {
         return Err(ModelError::Msg(format!(
-            "NVFP4 槽数不符:声明 {} 件,变换产 {} 件",
+            "一源多槽的槽数不符:声明 {} 件,变换产 {} 件",
             declared.len(),
             slots.len()
         )));
@@ -2196,7 +2282,7 @@ fn verify_slot_agreement(
     for ((name, dt, shape), s) in declared.iter().zip(slots.iter()) {
         if *name != s.name || *dt != s.dtype || *shape != s.shape.as_slice() {
             return Err(ModelError::Msg(format!(
-                "NVFP4 槽位漂移:声明 ({name}, {dt:?}, {shape:?}) vs 变换 ({}, {:?}, {:?})",
+                "槽位漂移:声明 ({name}, {dt:?}, {shape:?}) vs 变换 ({}, {:?}, {:?})",
                 s.name, s.dtype, s.shape
             )));
         }

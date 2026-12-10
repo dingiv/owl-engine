@@ -225,6 +225,14 @@ mtp_draft_vocab = "auto"
 # 只影响「能草出什么」（id ≥ N 的 token 草不出来），接受侧 target 仍全表
 # ⇒ 输出正确性不变。
 mtp_head_rows = 0
+# **MTP 稠密件的装载期量化**（只服务 Qwen4 内建 MTP + 单卡；2026-12-14）
+#   f16   = 缺省：BF16→F16 直读、走 cuBLAS（旧行为逐字节不变；每步 ~110 MB）
+#   w4g32 = 装载期把 BF16 稠密权重现量化成自研 W4A16 g32 三件套
+#           （packed_raw / w4_g32_scale / w4_g32_zp；110 MB→28 MB/步）
+# ⚠️ 检查点事实：AWQ 只打包了**路由专家**；MTP 的稠密件（fc_embedding/fc_hidden、
+# attn q/k/v/o、HC mixer、shared expert、indexer）是 BF16、没有伴生件。
+# ⚠️ 只改**草稿**权重 ⇒ 只影响 AL（草稿能草出什么），不影响输出正确性。
+mtp_dense_quant = "f16"
 # 自适应深度（仅 MTP）
 adaptive_depth = false
 depth_min = 3

@@ -1428,6 +1428,17 @@ pub enum Layout {
     /// 源字节直上卡，GPU 先算 per-row scale(F32)，再写 q(I8)。主槽 = q，
     /// `Want.extra[0]` = scale。host 不再展开 f32 / 逐元素量化。
     I8RowQuant { rows: usize, cols: usize },
+    /// **W4A16 g32 装载期量化**（2026-12-14；`[spec] mtp_dense_quant = "w4g32"`）。
+    ///
+    /// 源 = f16/bf16 全精度权重 `[rows, cols]` 行主序；装载期在 **host** 量化成
+    /// 自研 W4A16 核直吃的 g32 三件套（口径见 `formats::transform::W4G32Pack`）：
+    /// 主槽 `q`（U32 `[rows, cols/8]` 行主序 nibble）、`Want.extra[0]` = `s`
+    /// （F16 `[rows, cols/32]`）、`Want.extra[1]` = `z`（U32 `[rows/8, cols/32]`）。
+    ///
+    /// 为什么需要它：AWQ 检查点只打包了**路由专家**；MTP 的稠密件是 BF16
+    /// （无伴生件）⇒ 不量化就是 2 B/参数、每步多读 ~110 MB。
+    /// **只改草稿权重 ⇒ 只影响 AL，不影响输出正确性**。
+    W4G32FromF16 { rows: usize, cols: usize },
     /// **NVFP4 权重打包**(2026-10-28 装载管线 P2):源 = f16/bf16 全精度权重
     /// (`[rows, cols]` 行主序),装载期在 **host** 量化为
     /// `q`(`[rows, cols/2]` 的 e2m1 对)+ `sf`(`rows*cols/16` 字节的
@@ -1740,6 +1751,15 @@ pub enum QuantPlan {
     /// per-token int8 激活量化 + `__dp4a`。只对 lm_head 有意义;
     /// 仅用于 spec m>1,prefill/MTP 的 m=1 仍走 `I8W`。
     I8W8,
+    /// **W4A16 g32 装载期量化**（2026-12-14）：源是**全精度权重**（检查点没有
+    /// INT4 打包伴生件 —— 典型 = Qwen4 的 MTP 稠密件），装载期在 host 量化成
+    /// 自研 W4A16 核直吃的 g32 bank 三件套（`packed_raw`/`w4_g32_scale`/`w4_g32_zp`，
+    /// 见 `formats::transform::W4G32Pack`）。
+    ///
+    /// 与 `W4A16`（源是 ct packed）的区别**只在源形态**：同一个 g32 bank 口径、
+    /// 同一组 forward 核。**只服务草稿面**（`[spec] mtp_dense_quant = "w4g32"`）——
+    /// 改的是草稿权重 ⇒ 只影响 AL，不影响输出正确性。
+    W4G32Derive,
 }
 
 /// **逐张量量化计划表**(混型源的计划来源;2026-10-19 GGUF 轮)。
@@ -2377,6 +2397,71 @@ impl Weight {
                 sink: Sink(sf.cell.clone()),
             }],
             scalar: Some(gb.clone()),
+            sink: Sink(self.cell.clone()),
+        })
+    }
+
+    /// **W4A16 g32 装载期量化布局**（2026-12-14）：源 = 全精度 `[rows, cols]`，
+    /// 装载期 host 量化出三件套（`q` 本槽 + `s`/`z` 两个附加槽）。
+    ///
+    /// 调用方须已把三槽定形（见 `Linear::use_g32_derive`）：
+    /// `q` = U32 `[rows, cols/8]`、`s` = F16 `[rows, cols/32]`、`z` = U32 `[rows/8, cols/32]`。
+    /// 三个形状都**在这里对账**（声明面只说事实；目标形状归变换
+    /// `formats::transform::W4G32Pack::slots`，两边不一致就在装载期响）。
+    pub(crate) fn layout_as_w4g32_from_f16(
+        &self,
+        key: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        s: &Weight,
+        z: &Weight,
+    ) -> LoaderOps {
+        assert_eq!(
+            self.shape,
+            vec![rows, cols / 8],
+            "W4 g32 q 槽形状 {:?} 与源 {rows}x{cols} 的口径不符（需 [rows, cols/8]）",
+            self.shape
+        );
+        assert_eq!(
+            s.shape,
+            vec![rows, cols / 32],
+            "W4 g32 s 槽形状 {:?} 与源 {rows}x{cols} 的口径不符（需 [rows, cols/32]）",
+            s.shape
+        );
+        assert_eq!(
+            z.shape,
+            vec![rows / 8, cols / 32],
+            "W4 g32 z 槽形状 {:?} 与源 {rows}x{cols} 的口径不符（需 [rows/8, cols/32]）",
+            z.shape
+        );
+        self.dtype
+            .store(dtype_code(Dtype::U32), std::sync::atomic::Ordering::Relaxed);
+        s.dtype
+            .store(dtype_code(Dtype::F16), std::sync::atomic::Ordering::Relaxed);
+        z.dtype
+            .store(dtype_code(Dtype::U32), std::sync::atomic::Ordering::Relaxed);
+        LoaderOps::want(Want {
+            key: key.into(),
+            dtype: Dtype::U32,
+            shape: self.shape.clone(),
+            layout: Layout::W4G32FromF16 { rows, cols },
+            segments: None,
+            rule: None,
+            extra: vec![
+                SlotWant {
+                    name: "w4_g32_scale",
+                    dtype: Dtype::F16,
+                    shape: s.shape.clone(),
+                    sink: Sink(s.cell.clone()),
+                },
+                SlotWant {
+                    name: "w4_g32_zp",
+                    dtype: Dtype::U32,
+                    shape: z.shape.clone(),
+                    sink: Sink(z.cell.clone()),
+                },
+            ],
+            scalar: None,
             sink: Sink(self.cell.clone()),
         })
     }

@@ -414,6 +414,9 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     head_plan: QuantPlan,
     /// **Qwen4 稠密主干计划**（由 `[model] quant` 派生；F16 = 关闭）。
     dense_plan: QuantPlan,
+    /// **Qwen4 MTP 稠密件的计划**（`[spec] mtp_dense_quant`；2026-12-14）。
+    /// `F16` = 旧行为；`W4G32Derive` = 装载期 host 量化成 g32 三件套（只影响 AL）。
+    mtp_dense_plan: QuantPlan,
     /// **Qwen4 GGUF 内建 MTP 头**（`[spec] draft = mtp`/auto ⇒ 建；
     /// `eval_load` **之前**构造 —— 源释放后没有第二次机会）。
     build_mtp: bool,
@@ -441,6 +444,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             ple_table: owl_shared::config::PleTableTier::Pinned,
             head_plan: QuantPlan::F16,
             dense_plan: QuantPlan::F16,
+            mtp_dense_plan: QuantPlan::F16,
             build_mtp: false,
             mtp: false,
         }
@@ -537,6 +541,12 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     }
 
     /// Qwen4 稠密主干计划（F16 / I8W）。
+    /// **MTP 稠密件的计划**（`[spec] mtp_dense_quant`；唯一真源 = 引擎 boot）。
+    pub fn mtp_dense_plan(mut self, plan: QuantPlan) -> Self {
+        self.mtp_dense_plan = plan;
+        self
+    }
+
     pub fn dense_plan(mut self, plan: QuantPlan) -> Self {
         self.dense_plan = plan;
         self
@@ -1167,6 +1177,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                         spec,
                         self.head_plan,
                         self.dense_plan,
+                        self.mtp_dense_plan,
                     )
                     .await?
                 }
@@ -1178,6 +1189,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                         enable_ple,
                         self.head_plan,
                         self.dense_plan,
+                        self.mtp_dense_plan,
                     )
                     .await?
                 }

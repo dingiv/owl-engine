@@ -88,6 +88,7 @@
 //! | ~~spec~~ | *(q_alpha / q_floor / q_host 2026-11-17 退役：q 默认值已定谳，收成引擎常数；标定 dump 迁 `[probes] q_dump`)* |
 //! | spec | mtp_window / mtp_sink | usize / 0、64(MTP 草稿读视图;0 = full) |
 //! | spec | mtp_head_rows | usize / 0(MTP/DFlash2 草稿打分头只算前 N 行;0 = 全表;只接 int8-row 头) |
+//! | spec | mtp_dense_quant | MtpDenseQuant `f16\|w4g32` / f16(MTP 稠密件装载期量化;只影响 AL) |
 //! | spec | mtp_window_min_ctx | usize / 0(短 ctx 不压缩的门槛) |
 //! | spec | adaptive_depth / depth_min / depth_max / depth_switch_ctx / adaptive_min_tpr | flag / false、3、0、49152、3.0(MTP 多档图族 + T1b 门；depth_max = 长窗口上限) |
 //! | spec | degrade_after / probe_every | usize / 6、8(降级首探窗口;旧 64 = 长尾税) |
@@ -1623,6 +1624,29 @@ impl SpecDraft {
     }
 }
 
+/// **MTP 稠密件的装载期量化档**（`[spec] mtp_dense_quant`；2026-12-14）。
+///
+/// 背景：Qwen4 的 AWQ 检查点只把**路由专家**打成 INT4；MTP 的**稠密件**
+/// （`fc_embedding/fc_hidden`、attn q/k/v/o、HC mixer、shared expert、indexer）
+/// 是 BF16、没有打包伴生件 ⇒ 缺省按 F16 装（2 B/参数，每步多读 ~110 MB）。
+///
+/// `w4g32` = 装载期在 **host** 把 BF16 现量化成自研 W4A16 核直吃的 g32 三件套
+/// （口径 = `formats::transform::W4G32Pack`，与 AWQ 专家的 g32 bank 同源）。
+/// **只改草稿权重** ⇒ 只影响 AL（草稿能草出什么），不影响输出正确性
+/// （接受侧 target 仍是全精度）—— 与 `mtp_draft_vocab` 同一条纪律。
+///
+/// 前提：`spec.draft = mtp` + 单卡；其余档写非 `f16` = boot 拒（不静默忽略）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MtpDenseQuant {
+    /// 缺省：全精度（bf16→f16）直读，走 cuBLAS —— 旧行为逐字节不变
+    #[default]
+    F16,
+    /// **装载期 W4 g32**（110 MB → 28 MB/步）：草稿权重现量化，AL 需实测
+    #[serde(rename = "w4g32")]
+    W4G32,
+}
+
 /// **GGUF MTP 草稿的头子集档**(`[spec] mtp_draft_vocab`;2026-12-13 W22)。
 ///
 /// 背景：草稿步每轮要对全词表算一次 argmax ⇒ 读 340 MB 头权重（0.61 ms）。
@@ -1810,6 +1834,12 @@ pub struct SpecCfg {
     ///
     /// 缺省 0 = 全表（旧档逐字节不变）。
     pub mtp_head_rows: usize,
+    /// **MTP 稠密件的装载期量化档**（`[spec] mtp_dense_quant`；2026-12-14）。
+    ///
+    /// 缺省 `f16` = 旧行为（bf16→f16 直读，cuBLAS）；`w4g32` = 装载期 host 量化成
+    /// 自研 W4A16 g32 三件套（110 MB→28 MB/步）。**只改草稿权重 ⇒ 只影响 AL**。
+    /// 只服务 Qwen4 内建 MTP + 单卡；其余档写非 `f16` = boot 拒。
+    pub mtp_dense_quant: MtpDenseQuant,
     /// **自适应 depth（MTP / DFlash2）**：短 ctx 用 `depth`，长 ctx 回 `depth_min`；
     /// 另有接受账阶梯（下面 `adaptive_min_tpr`）双向切档。
     /// 两档都必须在 boot 期预捕获 verify/fold 图族（DFlash2 的 propose 恒按
@@ -2629,6 +2659,7 @@ impl Default for SpecCfg {
             mtp_ring: false,
             mtp_draft_vocab: MtpDraftVocab::Auto,
             mtp_head_rows: 0,
+            mtp_dense_quant: MtpDenseQuant::F16,
             adaptive_depth: false,
             depth_min: 3,
             depth_max: 0,
@@ -4801,6 +4832,24 @@ mod mtp_head_rows_tests {
         let e = OwlConfig::from_toml_str("[spec]\nmtp_head_rows = -1\n")
             .expect_err("负值必须拒");
         assert!(e.contains("mtp_head_rows"), "拒语应点名键: {e}");
+    }
+}
+
+#[cfg(test)]
+mod mtp_dense_quant_tests {
+    use super::*;
+
+    /// `[spec] mtp_dense_quant`：缺省 `f16`（旧档逐字节不变）；`w4g32` 可解析；
+    /// 打错 = 拒（点名键）。
+    #[test]
+    fn mtp_dense_quant_defaults_to_f16_and_parses_w4g32() {
+        let c = OwlConfig::from_toml_str("[runtime]\nmax_context_length = 128\n").expect("解析");
+        assert_eq!(c.spec.mtp_dense_quant, MtpDenseQuant::F16, "缺省必须 f16");
+        let c = OwlConfig::from_toml_str("[spec]\nmtp_dense_quant = \"w4g32\"\n").expect("解析");
+        assert_eq!(c.spec.mtp_dense_quant, MtpDenseQuant::W4G32);
+        let e = OwlConfig::from_toml_str("[spec]\nmtp_dense_quant = \"w4a16\"\n")
+            .expect_err("未知字面量必须拒");
+        assert!(e.contains("mtp_dense_quant"), "拒语应点名键: {e}");
     }
 }
 

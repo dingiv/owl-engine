@@ -315,7 +315,8 @@ pub async fn load_qwen4_dir<D: DeviceClient>(
     face: &mut D,
     ctx: &LoaderCtx,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(dir, face, ctx, true, None, QuantPlan::F16, QuantPlan::F16).await
+    load_qwen4_dir_impl(dir, face, ctx, true, None, QuantPlan::F16, QuantPlan::F16, QuantPlan::F16)
+        .await
 }
 
 /// `enable_ple = false` = P0 smoke（不装载/不注入 PLE；输出非官方语义）。
@@ -333,6 +334,7 @@ pub async fn load_qwen4_dir_with_ple<D: DeviceClient>(
         None,
         QuantPlan::F16,
         QuantPlan::F16,
+        QuantPlan::F16,
     )
     .await
 }
@@ -345,8 +347,21 @@ pub async fn load_qwen4_dir_with_ple_head<D: DeviceClient>(
     enable_ple: bool,
     head_plan: QuantPlan,
     dense_plan: QuantPlan,
+    // MTP 稠密件的计划（`[spec] mtp_dense_quant` → `F16` / `W4G32Derive`；
+    // `mtp=false` 档不消费）。只影响草稿权重 ⇒ 只影响 AL。
+    mtp_dense_plan: QuantPlan,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(dir, face, ctx, enable_ple, None, head_plan, dense_plan).await
+    load_qwen4_dir_impl(
+        dir,
+        face,
+        ctx,
+        enable_ple,
+        None,
+        head_plan,
+        dense_plan,
+        mtp_dense_plan,
+    )
+    .await
 }
 
 /// **Paged 档装载**：MoE 层不声明 E-bank（显存只留 K 槽）。
@@ -368,6 +383,7 @@ pub async fn load_qwen4_dir_paged<D: DeviceClient>(
         Some(paged),
         QuantPlan::F16,
         QuantPlan::F16,
+        QuantPlan::F16,
     )
     .await
 }
@@ -381,6 +397,8 @@ pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
     paged: PagedSpec,
     head_plan: QuantPlan,
     dense_plan: QuantPlan,
+    // MTP 稠密件的计划（`[spec] mtp_dense_quant`；`F16` = 旧行为）
+    mtp_dense_plan: QuantPlan,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
     load_qwen4_dir_impl(
         dir,
@@ -390,6 +408,7 @@ pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
         Some(paged),
         head_plan,
         dense_plan,
+        mtp_dense_plan,
     )
     .await
 }
@@ -419,6 +438,7 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     src: &S,
     paged: Option<&PagedSpec>,
     on: bool,
+    dense_plan: QuantPlan,
 ) -> Result<(), ModelError> {
     if !on {
         return Ok(());
@@ -465,7 +485,21 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     // 直接被 `layer_parts` 响亮拒（实测 panic）。主干那层不会踩到，是因为
     // AWQ 档给的是 Uniform(paged quant)。键面仍由 `layout` 链按 `mtp.*` 拼。
     let _ = src; // 计划与源无关（Uniform）；源留给 layout 期按键取值
-    let plan: crate::module::PlanSource<'_> = crate::module::QuantPlan::F16.into();
+    //
+    // `dense_plan` 由引擎按 `[spec] mtp_dense_quant` 给（2026-12-14）：
+    //   - `F16`（缺省）= 旧行为（bf16→f16 直读，cuBLAS）；
+    //   - `W4G32Derive` = 装载期把 BF16 稠密件现量化成 g32 三件套
+    //     （110 MB→28 MB/步；**只改草稿权重 ⇒ 只影响 AL**）。
+    // 形状不达 g32 门的个别层（如 `shared_expert_gate` [1,2048]）由 `Linear::new`
+    // 自己回落 f16 并记一条 warn —— 半量化是显式的，不是静默。
+    if dense_plan == QuantPlan::W4G32Derive {
+        owl_shared::log_info!(
+            "load",
+            "MTP 稠密件：装载期 W4A16 g32 量化（BF16 源 ⇒ packed_raw/w4_g32_scale/w4_g32_zp；\
+             只影响草稿 AL）"
+        );
+    }
+    let plan: crate::module::PlanSource<'_> = dense_plan.into();
     model.build_mtp_with(cfg, keys, 0, plan, Some(&mtp_spec))
 }
 
@@ -477,12 +511,32 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     paged: Option<PagedSpec>,
     head_plan: QuantPlan,
     dense_plan: QuantPlan,
+    // MTP 稠密件的计划（`[spec] mtp_dense_quant` → `F16` / `W4G32Derive`；
+    // `mtp=false` 档不消费）。只影响草稿权重 ⇒ 只影响 AL。
+    mtp_dense_plan: QuantPlan,
 ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
     if ctx.shard == 0 || ctx.slice_id >= ctx.shard {
         return Err(ModelError::Msg(format!(
             "Qwen4 loader: slice_id={} / shard={} 非法",
             ctx.slice_id, ctx.shard
         )));
+    }
+    // **MTP 稠密量化的两道门**（`[spec] mtp_dense_quant = "w4g32"`；2026-12-14）：
+    // ① 只在建 MTP 时才消费（非 MTP 档写它就是白写 ⇒ 响亮拒，不静默忽略）；
+    // ② 只接单卡（派生 g32 的 zp 行轴按 out/8 打包，行切会错位）。
+    if mtp_dense_plan == QuantPlan::W4G32Derive {
+        if !ctx.mtp {
+            return Err(ModelError::Msg(
+                "[spec] mtp_dense_quant=w4g32 需要在建 MTP 的档（spec.draft=mtp + depth>0）；                 本档不建 MTP ⇒ 该键不生效，请删掉"
+                    .into(),
+            ));
+        }
+        if ctx.shard > 1 {
+            return Err(ModelError::Msg(format!(
+                "[spec] mtp_dense_quant=w4g32 只接单卡（shard={}）：派生 g32 的 zp 按 out/8                  打包，行切会错位",
+                ctx.shard
+            )));
+        }
     }
     if !matches!(
         ctx.dtype,
@@ -599,13 +653,27 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
         // MTP 的稠密件是 bf16（无 `_packed`）⇒ 计划从**普通源**取，不走 dense-W4 派生键。
         if ctx.mtp {
             let src_mtp = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
-            build_awq_mtp(&mut model, &local_cfg, &src_mtp, paged_for_mtp.as_ref(), true)?;
+            build_awq_mtp(
+                &mut model,
+                &local_cfg,
+                &src_mtp,
+                paged_for_mtp.as_ref(),
+                true,
+                mtp_dense_plan,
+            )?;
         }
         t_src = t_all.elapsed();
         eval_load(&model, face, &src, ctx).await?
     } else {
         let src = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
-        build_awq_mtp(&mut model, &local_cfg, &src, paged_for_mtp.as_ref(), ctx.mtp)?;
+        build_awq_mtp(
+            &mut model,
+            &local_cfg,
+            &src,
+            paged_for_mtp.as_ref(),
+            ctx.mtp,
+            mtp_dense_plan,
+        )?;
         t_src = t_all.elapsed();
         eval_load(&model, face, &src, ctx).await?
     };

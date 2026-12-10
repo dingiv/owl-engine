@@ -741,6 +741,7 @@ impl EngineKnobs {
                 mtp_ring: cfg.spec.mtp_ring,
                 mtp_draft_vocab: cfg.spec.mtp_draft_vocab,
                 mtp_head_rows: cfg.spec.mtp_head_rows,
+                mtp_dense_quant: cfg.spec.mtp_dense_quant,
                 adaptive_depth: cfg.spec.adaptive_depth,
                 depth_min: cfg.spec.depth_min,
                 depth_max: cfg.spec.depth_max,
@@ -896,6 +897,8 @@ pub struct DraftCfg {
     /// **草稿打分头的前缀行数上限**(`[spec] mtp_head_rows`;0 = 全表;
     /// 只接 int8-row 头 ⇒ 每步少读 ~440 MB)
     pub mtp_head_rows: usize,
+    /// **MTP 稠密件的装载期量化档**(`[spec] mtp_dense_quant`;f16 缺省)
+    pub mtp_dense_quant: owl_shared::config::MtpDenseQuant,
     /// 自适应 depth（仅 MTP；两档图族 boot 期预捕获）
     pub adaptive_depth: bool,
     /// 自适应档下限 depth
@@ -950,6 +953,7 @@ impl Default for DraftCfg {
             mtp_ring: false,
             mtp_draft_vocab: owl_shared::config::MtpDraftVocab::Auto,
             mtp_head_rows: 0,
+            mtp_dense_quant: owl_shared::config::MtpDenseQuant::F16,
             adaptive_depth: false,
             depth_min: 3,
             depth_max: 0,
@@ -1377,8 +1381,18 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
                 self.cfg.knobs.draft.family,
                 owl_shared::config::SpecDraft::Dflash2
             );
+        // **MTP 稠密件的装载期量化**（`[spec] mtp_dense_quant`；缺省 f16 = 旧行为）。
+        // 门在装载面（`formats::qwen4_load`）—— 那里同时知道 `ctx.mtp` 与 `ctx.shard`，
+        // 能对"非 MTP 档 / 多卡"两种误配**响亮拒**（本函数返回 ModelLoader，不产 Result）。
+        let mtp_dense_plan = match self.cfg.knobs.draft.mtp_dense_quant {
+            owl_shared::config::MtpDenseQuant::F16 => owl_models::module::QuantPlan::F16,
+            owl_shared::config::MtpDenseQuant::W4G32 => {
+                owl_models::module::QuantPlan::W4G32Derive
+            }
+        };
         ModelLoader::new(&mut self.face, self.cfg.knobs.load.clone())
             .mtp_override(self.cfg.knobs.draft.mtp_dir.clone())
+            .mtp_dense_plan(mtp_dense_plan)
             .build_mtp(want_qwen4_mtp)
             .rope(
                 self.cfg.knobs.rope.clone(),

@@ -85,6 +85,133 @@ pub trait Transform {
 }
 
 // ============================================================================
+// §0.5 **W4A16 g32 装载期量化**(host;全精度源 → 三件套;2026-12-14)
+// ============================================================================
+
+/// **全精度源 → W4A16 g32 三件套**（`[spec] mtp_dense_quant = "w4g32"` 的实现）。
+///
+/// 为什么需要：Qwen4 的 AWQ 检查点只把**路由专家**打包成 INT4；**MTP 的稠密件**
+/// （`fc_embedding/fc_hidden`、attn q/k/v/o、HC mixer、shared expert、indexer）
+/// 在检查点里是 **BF16、没有打包伴生件** ⇒ 按 F16 装就是 2 B/参数，每步白读
+/// ~110 MB（41:00 实测 0.147 ms/步，见总账 §8.13）。本变换在装载期把 BF16 现量化
+/// 成自研 W4A16 核直吃的 g32 bank 三件套（与 AWQ 专家的 g32 三件套**同一口径**）。
+///
+/// 兼容性：只改**草稿**权重 ⇒ 只影响草稿分布（AL），不影响输出正确性
+/// （接受侧 target 仍全精度）。数值口径 = 复用 AWQ 构建的同一套 RTN 助手
+/// （`rtn_g32_sym_scales` / `rtn_g32_sym_packed` / `pack_zp_g32`），不另写一份。
+///
+/// 三件套（与 `Linear::G32Bank::new` 的槽声明逐项一致）：
+/// | 槽 | dtype / 形状 | 语义 |
+/// |---|---|---|
+/// | `q` | U32 `[n, k/8]` | 行主序 nibble，**低 nibble = 偶 k**（核的读法）|
+/// | `s` | F16 `[n, k/32]` | 每 g32 组一个对称尺度 |
+/// | `z` | U32 `[n/8, k/32]` | 每 u32 = 同组 8 行的 4-bit zp（对称 ⇒ 8）|
+pub struct W4G32Pack {
+    /// 目标 N（检查点的 out 维）
+    pub rows: usize,
+    /// 目标 K（检查点的 in 维）
+    pub cols: usize,
+}
+
+impl Transform for W4G32Pack {
+    fn id(&self) -> &'static str {
+        "w4a16.g32_from_fp"
+    }
+
+    fn slots(&self) -> Result<Vec<SlotDecl>, ModelError> {
+        let (n, k) = (self.rows, self.cols);
+        // 形态门 = g32 bank 的本征判据（`g32_bank_eligible` 的形状半边）：
+        // n%32（GEMV 一行一 warp / zp 8 行打包）、k%256 且 (k/32)%8（组轴对齐）。
+        if !(n.is_multiple_of(32)
+            && k.is_multiple_of(256)
+            && (k / 32).is_multiple_of(8))
+        {
+            return Err(ModelError::Msg(format!(
+                "W4A16 g32 量化: 形状 {n}x{k} 不合规（需 n%32、k%256、(k/32)%8）"
+            )));
+        }
+        Ok(vec![
+            // 槽名与装载声明（`Weight::layout_as_w4g32_from_f16` 的 SlotWant.name）
+            // **必须逐字相同** —— `verify_slot_agreement` 按名字+形状+dtype 三面对账。
+            SlotDecl { name: "q", dtype: Dtype::U32, shape: vec![n, k / 8] },
+            SlotDecl { name: "w4_g32_scale", dtype: Dtype::F16, shape: vec![n, k / 32] },
+            SlotDecl { name: "w4_g32_zp", dtype: Dtype::U32, shape: vec![n / 8, k / 32] },
+        ])
+    }
+
+    fn place(&self) -> Place {
+        Place::Host
+    }
+
+    fn run(&self, cx: &mut TransformCtx<'_>) -> Result<(), ModelError> {
+        use crate::formats::awq_build::{pack_zp_g32, rtn_g32_sym_packed, rtn_g32_sym_scales};
+        use crate::formats::util::i32s_le_bytes;
+
+        let (n, k) = (self.rows, self.cols);
+        let elems = n * k;
+        let src_elems = cx.src_bytes.len() / cx.src_dt.size_bytes().max(1);
+        if src_elems != elems {
+            return Err(ModelError::Msg(format!(
+                "W4A16 g32 量化: 源 {src_elems} 个 {} 元素 != 声明 {n}x{k} = {elems}",
+                cx.src_dt.name()
+            )));
+        }
+        let mut w = vec![0f32; elems];
+        decode_to_f32(cx.src_bytes, cx.src_dt, &mut w)?;
+        if w.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::Msg(
+                "W4A16 g32 量化: 源含非有限值（NaN/Inf）—— 拒绝静默产出垃圾草稿".into(),
+            ));
+        }
+
+        let groups = k / 32;
+        // ① nibble（行主序，低 nibble = 偶 k）：8 个一组压进一个 u32
+        let nib = rtn_g32_sym_packed(&w, n, k);
+        let mut words = vec![0i32; n * k / 8];
+        for (idx, &v) in nib.iter().enumerate() {
+            words[idx / 8] |= ((v & 0xF) as i32) << (4 * (idx % 8));
+        }
+        // ② 对称 g32 尺度（f32 → f16 行主序）
+        let sc = rtn_g32_sym_scales(&w, n, k);
+        let mut s_bytes = Vec::with_capacity(sc.len() * 2);
+        for v in &sc {
+            s_bytes.extend_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+        }
+        // ③ zp（对称 ⇒ 8）按 8 行打包
+        let zp = vec![8u8; n * groups];
+        let z = pack_zp_g32(&zp, n, groups);
+
+        let slots = self.slots()?;
+        if cx.outs.len() != slots.len() {
+            return Err(ModelError::Msg(format!(
+                "W4A16 g32 量化: 产物槽 {} != 声明 {}",
+                cx.outs.len(),
+                slots.len()
+            )));
+        }
+        let (q_bytes_len, s_bytes_len, z_bytes_len) =
+            (slots[0].bytes(), slots[1].bytes(), slots[2].bytes());
+        let qb = i32s_le_bytes(&words);
+        let zb = i32s_le_bytes(&z);
+        if qb.len() != q_bytes_len || s_bytes.len() != s_bytes_len || zb.len() != z_bytes_len {
+            return Err(ModelError::Msg(format!(
+                "W4A16 g32 量化: 产物字节 {}/{}/{} != 声明 {q_bytes_len}/{s_bytes_len}/{z_bytes_len}",
+                qb.len(),
+                s_bytes.len(),
+                zb.len()
+            )));
+        }
+        cx.outs[0].clear();
+        cx.outs[0].extend_from_slice(&qb);
+        cx.outs[1].clear();
+        cx.outs[1].extend_from_slice(&s_bytes);
+        cx.outs[2].clear();
+        cx.outs[2].extend_from_slice(&zb);
+        Ok(())
+    }
+}
+
+// ============================================================================
 // §1 NVFP4 权重打包(host;`q` + `sf` 两槽 + `gb` 标量)
 // ============================================================================
 
@@ -209,5 +336,108 @@ impl Transform for NvFp4Pack {
             *s = gb;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod w4g32_tests {
+    use super::*;
+
+    /// 合成 BF16 源（±0.7 的正弦 + 一个全零行：absmax=0 的边界）
+    fn mk_bf16(n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| {
+                let (o, c) = (i / k, i % k);
+                if o == 1 {
+                    0.0
+                } else {
+                    (((c as f32) * 0.37 + o as f32).sin() * 0.7) as f32
+                }
+            })
+            .collect();
+        let bytes = w
+            .iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect();
+        (bytes, w)
+    }
+
+    /// **口径门**（CPU，无设备）：量化产物必须逐 nibble 等于 AWQ 构建的 RTN 口径
+    /// （`rtn_g32_sym_packed` / `rtn_g32_sym_scales` / zp=8），且反量化误差在
+    /// g32 半格以内 —— 这是"装载期量化与专家 bank 同源"的唯一判据。
+    #[test]
+    fn w4g32_pack_matches_awq_rtn_convention() {
+        use crate::formats::awq_build::{pack_zp_g32, rtn_g32_sym_packed, rtn_g32_sym_scales};
+
+        let (n, k) = (64usize, 256usize);
+        let (src, w_orig) = mk_bf16(n, k);
+        // 源被 bf16 量化过 ⇒ 参考口径要取**解码后**的同一份 f32（装载面也是这么做的）
+        let mut w = vec![0f32; n * k];
+        decode_to_f32(&src, SrcDtype::BF16, &mut w).expect("decode");
+        let xf = W4G32Pack { rows: n, cols: k };
+        let slots = xf.slots().expect("slots");
+        assert_eq!(slots.len(), 3);
+        let mut outs: Vec<Vec<u8>> = slots.iter().map(|s| vec![0u8; s.bytes()]).collect();
+        xf.run(&mut TransformCtx {
+            src_bytes: &src,
+            src_dt: SrcDtype::BF16,
+            rows: n,
+            cols: k,
+            outs: &mut outs,
+            scalars: &mut [],
+        })
+        .expect("pack");
+
+        // ① nibble：逐元素对上 rtn_g32_sym_packed
+        let want_nib = rtn_g32_sym_packed(&w, n, k);
+        let words: Vec<i32> = outs[0]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(words.len(), n * k / 8);
+        for (idx, &nib) in want_nib.iter().enumerate() {
+            let got = ((words[idx / 8] >> (4 * (idx % 8))) & 0xF) as u8;
+            assert_eq!(got, nib, "nibble {idx}（行 {} 列 {}）", idx / k, idx % k);
+        }
+        // ② 尺度：f16 近似等于 RTN scale（f16 相对误差 < 1e-3）
+        let want_sc = rtn_g32_sym_scales(&w, n, k);
+        let got_sc: Vec<f32> = outs[1]
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        assert_eq!(got_sc.len(), n * (k / 32));
+        for (i, (g, wv)) in got_sc.iter().zip(want_sc.iter()).enumerate() {
+            let rel = (g - wv).abs() / wv.abs().max(1e-6);
+            assert!(rel < 2e-3, "scale {i}: {g} vs {wv}（rel {rel}）");
+        }
+        // ③ zp：对称 ⇒ 恒 8
+        let want_z = pack_zp_g32(&vec![8u8; n * (k / 32)], n, k / 32);
+        let got_z: Vec<i32> = outs[2]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(got_z, want_z, "zp 打包");
+        // ④ 反量化误差：|deq − w| ≤ 半格（scale/2）+ f16 舍入
+        let mut worst = 0f32;
+        for o in 0..n {
+            for c in 0..k {
+                let idx = o * k + c;
+                let nib = ((words[idx / 8] >> (4 * (idx % 8))) & 0xF) as f32;
+                let sc = got_sc[o * (k / 32) + c / 32];
+                let deq = (nib - 8.0) * sc;
+                worst = worst.max((deq - w[idx]).abs() / sc.max(1e-6));
+            }
+        }
+        assert!(worst <= 0.75, "反量化误差 {worst} 格（应 ≤ 0.75 格）");
+        let _ = w_orig;
+    }
+
+    /// 形状门：不满足 g32 本征形状必须**响亮拒**（不是静默半量化）。
+    #[test]
+    fn w4g32_pack_shape_gate_is_loud() {
+        let xf = W4G32Pack { rows: 1, cols: 2048 };
+        assert!(xf.slots().is_err(), "out=1 不该放行");
+        let xf = W4G32Pack { rows: 512, cols: 2048 };
+        assert!(xf.slots().is_ok(), "k/v 形状应放行");
     }
 }

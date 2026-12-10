@@ -688,6 +688,11 @@ pub(crate) enum DenseDecodeArm {
     GemvOnly,
     /// m=1 走 g32 GEMV；2≤m≤8 走 **g32 split-K GEMM + reduce**；m>8 回 marlin
     GemvKsplit,
+    /// **装载期派生档专用**（`QuantPlan::W4G32Derive`；2026-12-14）：没有 marlin
+    /// 备用 bank（源是全精度、没有 ct packed）⇒ **任何 m 都走 g32**：
+    /// m=1 = GEMV（窄 n 上比 GEMM 快），m≥2 = 普通 g32 GEMM（核按 8 行块循环，
+    /// prefill 的 MTP extend 有 m 到 chunk 大小，也走这条）。
+    DeriveAll,
     /// m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
     Gemm8,
     /// m=1 走 g32 GEMV、2≤m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
@@ -741,6 +746,15 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
 /// ⇒ 白名单扩成“分派档不是 `None` 的全都要”，因为那些档在 **m=1** 上确实赢
 /// marlin，m>8 时由 `use_g32` 的 m 门回落 marlin（双 bank）。
 /// 新增消费者仍须先上单元台量（本函数是全仓唯一入口）。
+/// **装载期 W4 g32 的形状门**（`QuantPlan::W4G32Derive`；2026-12-14）。
+///
+/// 与 `g32_bank_eligible` 的**形状半边**逐项一致（那半边是核的本征要求：
+/// GEMV 一行一 warp、zp 按 8 行打包、组轴 k/32 每 8 组对齐）；白名单半边不适用
+/// —— 派生档只服务**指定**的层（MTP 稠密件），调用点就是白名单。
+fn g32_derive_eligible(out_dim: usize, in_dim: usize) -> bool {
+    out_dim.is_multiple_of(32) && in_dim.is_multiple_of(256) && (in_dim / 32).is_multiple_of(8)
+}
+
 fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     let shapes_ok =
         out_dim.is_multiple_of(32) && in_dim.is_multiple_of(256) && (in_dim / 32).is_multiple_of(8);
@@ -771,6 +785,7 @@ fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
             | DenseDecodeArm::GemvKsplit
             | DenseDecodeArm::Gemm8
             | DenseDecodeArm::GemvOrGemm
+            | DenseDecodeArm::DeriveAll
     )
 }
 
@@ -845,6 +860,10 @@ pub struct Linear {
     /// 生效事实记在 `g32_live`（`shard > 1` 档回落 marlin —— zp 的行数
     /// 与 out 不成比例，行切会错位；生产 g32 档 = 单卡）。
     g32_bank: Option<G32Bank>,
+    /// **装载期量化档**（`QuantPlan::W4G32Derive`）：三槽由 host 变换一次产出
+    /// （源 = 全精度权重键本身），`layout_arm` 据此选臂。与 `g32_bank` 正交：
+    /// 白名单档（源已有 packed）与派生档（源是全精度）都落到同一个 bank 口径。
+    g32_derive: bool,
     /// `g32_bank` **本次装载实际生效**（layout 期按 `ctx.shard` 钉；forward 读）
     g32_live: std::sync::atomic::AtomicBool,
     /// **dense W4 decode 分派档**（构造期按键定形；见 [`DenseDecodeArm`]）
@@ -922,6 +941,7 @@ impl Linear {
         // `forward_inner` 的 `use_g32` + GEMV 分支同源判据。
         let gemm = match self.dense_decode_arm {
             DenseDecodeArm::AllM => true,
+            DenseDecodeArm::DeriveAll => m != 1,
             DenseDecodeArm::GemvKsplit => m <= 8,
             DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
             DenseDecodeArm::GemvOnly => m == 1,
@@ -1207,6 +1227,7 @@ impl Linear {
             tp_role: crate::plan::rules::rule_of(key),
             out_dt: None,
             g32_bank: None,
+            g32_derive: false,
             g32_live: std::sync::atomic::AtomicBool::new(false),
             dense_decode_arm: dense_decode_arm_of(key),
             marlin_scale_silu: None,
@@ -1227,6 +1248,17 @@ impl Linear {
                 lin.quantize_i8w();
                 lin.w8a8 = true; // 权重布局与 I8W 相同，只多一条大 m 的 int8 激活腿
             }
+            // **装载期 W4 g32**（2026-12-14；只服务 MTP 稠密件）：
+            // 形状不满足 g32 bank 时**保持 f16**（并响亮记一条），不静默半量化。
+            QuantPlan::W4G32Derive if g32_derive_eligible(out_dim, in_dim) => {
+                lin.use_g32_derive()
+            }
+            QuantPlan::W4G32Derive => {
+                owl_shared::log_warn!(
+                    "load",
+                    "W4G32Derive 形状 {out_dim}x{in_dim} 不满足 g32 bank 门（out%32、in%256、(in/32)%8）⇒ 保持 f16"
+                );
+            }
             _ => {}
         }
         lin
@@ -1244,6 +1276,9 @@ impl Linear {
             && self.gguf_ty.is_none()
             // W8A16 臂的 `w` 槽**不装载**（int8 才是真源）⇒ 绝不可走 f16 旁路
             && self.i8q.is_none()
+            // 装载期 W4 g32 臂同理：`w` 槽不装载（g32 bank 才是真源）。
+            // 少了这一条 ⇒ forward 的 f16 旁路读未装载的 `w` 槽（毒值落地）。
+            && !self.g32_derive
     }
 
     /// 输出行数(= 本 rank 的 logits 宽度;词表切档 = `vocab / world`)
@@ -1474,6 +1509,24 @@ impl Linear {
         self.i8s = Some(Weight::new_typed("i8s", vec![self.out_dim], Dtype::F32));
     }
 
+    /// **装载期 W4 g32 定形**（2026-12-14）：只建 g32 bank 三槽（**不**建 marlin
+    /// 四件套 —— 源是全精度，没有 ct packed 可重排），decode 分派钉 `GemvKsplit`
+    /// （m=1 走 GEMV、2..8 走 split-K GEMM，两者都吃同一个 bank）。
+    ///
+    /// 键面 = 源权重键本身（`{base}`）：三槽由 `layout_as_w4g32_from_f16` 一次声明
+    /// 三件（装载期 host 量化），不再有 `.packed_raw` 那种"源侧同名键"。
+    fn use_g32_derive(&mut self) {
+        assert!(
+            g32_derive_eligible(self.out_dim, self.in_dim),
+            "W4G32Derive: 形状不满足 g32 bank 门（out {}, in {}），构造点漏了 eligible 门",
+            self.out_dim,
+            self.in_dim
+        );
+        self.g32_bank = Some(G32Bank::new(self.w.key(), self.out_dim, self.in_dim));
+        self.dense_decode_arm = DenseDecodeArm::DeriveAll;
+        self.g32_derive = true;
+    }
+
     fn quantize_awq32(&mut self) {
         // 构造期前置(**响亮**,release 也拦 —— 2026-10-17 审查 §五轮-C2):
         // 唯一调用点(`new` 的 match)已用同一谓词门控,这里是私有函数自己的
@@ -1643,6 +1696,8 @@ impl Linear {
             && self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
             && match self.dense_decode_arm {
                 DenseDecodeArm::AllM => true,
+                // 派生档没有 marlin 备用 ⇒ 任何 m 都必须走 g32（否则 f16 槽未装载）
+                DenseDecodeArm::DeriveAll => true,
                 DenseDecodeArm::GemvOnly => m_any == 1,
                 DenseDecodeArm::GemvKsplit => m_any <= 8,
                 DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m_any <= 8,
@@ -1681,6 +1736,7 @@ impl Linear {
                     DenseDecodeArm::GemvOnly
                         | DenseDecodeArm::GemvKsplit
                         | DenseDecodeArm::GemvOrGemm
+                        | DenseDecodeArm::DeriveAll
                 )
             {
                 return TensorOps::call(SemanticKernel::DenseGemvW4a16G32GF16)
@@ -2037,6 +2093,33 @@ impl Loadable for Linear {
 impl Linear {
     /// **装载分支臂**(f16 / W4A16 / W4A8 三族;`layout` 的唯一产出点)
     fn layout_arm(&self, ctx: &LoaderCtx) -> LoaderOps {
+        // ---- **装载期 W4 g32 臂**（2026-12-14）：源 = 全精度权重键本身 ----
+        //
+        // 与下面 g32 白名单档的区别：那一档的源是 packed（`{base}.packed_raw` 等
+        // 由 AWQ 构建供给）；本档的源是 **bf16/f16 权重本体**，三件套在装载期由
+        // `formats::transform::W4G32Pack` 一次量化产出（host）。
+        if self.g32_derive {
+            let g = self
+                .g32_bank
+                .as_ref()
+                .expect("g32_derive=true 但 g32_bank 不在（构造面失守）");
+            // `ctx.shard > 1` ⇒ zp 的行轴（out/8）与行切不同尺，派生路不接分片。
+            // 生产只有单卡 MTP 会打开它（boot 门在 spec 侧），这里显式断言。
+            assert!(
+                ctx.shard == 1,
+                "W4G32Derive 只接单卡（shard={}）：zp 行轴按 out/8 打包，行切会错位",
+                ctx.shard
+            );
+            self.g32_live
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return g.q.layout_as_w4g32_from_f16(
+                self.w.key(),
+                self.out_dim,
+                self.in_dim,
+                &g.s,
+                &g.z,
+            );
+        }
         // ---- W8A16 臂(per-row int8):两件套派生键(源从 bf16 现算)----
         if let (Some(q), Some(s)) = (&self.i8q, &self.i8s) {
             // **只装 int8**(2026-12-04 MT 核落地):`w` 不再声明 —— 小 m
