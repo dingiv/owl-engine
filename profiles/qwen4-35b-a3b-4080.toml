@@ -44,10 +44,28 @@ ttft_on_expire = "ignore"
 [spec]
 # Qwen4-35B-A3B-Dflash2：5 层 BF16 草稿，taps [19,23,27,31,35]，mask 248077；
 # verify 需要图（[cuda] graph = true）。
+#
+# **depth 7 → 3（2026-12-14，4080/GGUF 同族实测，逐核账见
+# `docs/devlog/spec/dflash2-design.md` §九）**：DFlash2 的 verify 行数恒 =
+# `depth+1`，而 verify 成本是**分档**的（不是每行线性）：
+#   3 行 10.48 / 4 行 10.55 / 5 行 11.13 / 8 行 13.18 ms
+# 而块草稿的边际接受在 Qwen4 上很快饱和（d4→d7 多 3 行只换 0.04 枚 ⇒ −13% t/s）。
+# ⇒ 第 4 行几乎免费且 AL 换得多（d2→d3：+0.12 ms 换 +0.20 tok）⇒ 固定最优点在 **d3**；
+#   d4 起开始亏（d3 6.44 / d4 6.61 / d5 6.94 / d7 6.50~6.94 ms/token，随语料）。
 draft = "dflash2"
-depth = 7
+depth = 3
+# **不开接受账阶梯（2026-12-14 实测否掉）**：DFlash 的 verify 成本是**分档**的 ——
+# 3 行 10.48 ≈ 4 行 10.55（差 0.02~0.07 ms），5 行 11.13，8 行 13.18。
+# 第 4 行几乎免费，却换回 AL +0.2（54tok 语料）/+0.7（4.4k 语料）⇒ 降到 d2 纯亏
+# （实测 (2,3) 自适应：54tok prose 6.52 → 固定 d3 6.44；4.4k 上 d2 6.97 vs d3 4.99）。
+# 机制本身已验通（阶梯升降 + 图桶切换都正常，无形状错），留给真有行成本阶梯的族。
+adaptive_depth = false
+depth_min = 0
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = false
+# 上一条的下一刀（未实测，验过再开）：GGUF 档 `lookup = true` 实测 AL 1.23→1.48
+# （强后缀接管 ~26% 轮次，语言无关）。AWQ 档同一份引擎代码，但没在本卡跑过。
+# lookup = true
 depth_max = 0
 lookup_widen_min = 0
 

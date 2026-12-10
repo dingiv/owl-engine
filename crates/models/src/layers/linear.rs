@@ -1145,6 +1145,36 @@ impl Linear {
     ///
     /// ⚠️ 量化臂（g32 / W8A16 / W4 marlin）**不声明 `w`** ⇒ 本函数只对 f16 臂
     /// 有意义，量化层调它只能拿到未声明槽（毒化）。需要“本层权重在不在”
+    /// **GGUF 块权重的行前缀打分**（`[spec] mtp_head_rows` 的 GGUF 臂；2026-12-14）。
+    ///
+    /// 只把 `out_dim` 换成 `rows_prefix`（行序 = token id 序 ⇒ 输出下标直接是真 id）；
+    /// 权重块字节不切片、不改布局 —— 各臂（mmq2 / cublas 行窗 / mmvq）的 `n` 都是
+    /// 标量参数，读少几行就是少读几行。
+    ///
+    /// `None` = 本层不是 GGUF 块权重（或前缀越界）⇒ **调用方必须响亮拒**，
+    /// 不许静默回全表（那会让 `[spec] mtp_head_rows` 变成配置说谎）。
+    pub(crate) fn gguf_rows_prefix(
+        &self,
+        xs: &TensorOps,
+        rows_prefix: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> Option<TensorOps> {
+        let ty = self.gguf_ty?;
+        if rows_prefix == 0 || rows_prefix > self.out_dim {
+            return None;
+        }
+        Some(gguf_quant_gemm(
+            &self.w,
+            ty,
+            xs,
+            rows_prefix,
+            self.in_dim,
+            self.gguf_col_index.as_ref(),
+            arms,
+            None,
+        ))
+    }
+
     /// 用 [`Self::is_loaded`]；需要块型用 [`Self::gguf_ty`]。
     pub fn weight_decl(&self) -> TensorOps {
         self.w.decl()

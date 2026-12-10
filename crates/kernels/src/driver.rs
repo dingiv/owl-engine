@@ -703,6 +703,13 @@ pub fn resolve(req: OpReq) -> KernelPick {
         }
         "dflash.conv" => dflash::conv(dt),
         "attn.naive_nc" => attn::naive_nc(dt, false, req.shapes, req.scalars),
+        // **块内因果档**（2026-12-14 W2-fix）：`dflash_config.is_causal = true` 的检查点。
+        // 只有 v3(tiled)/split 有因果实例；其余几何**响亮拒**（不许静默跑双向）。
+        "attn.naive_nc_causal" => attn::naive_nc_causal(dt, false, req.shapes, req.scalars),
+        "attn.naive_nc_split_causal" => attn::naive_nc_split_causal(req.shapes, req.scalars),
+        "attn.naive_nc_split_fp8kv_causal" => {
+            attn::naive_nc_split_fp8kv_causal(req.shapes, req.scalars)
+        }
         "attn.naive_nc_split" => attn::naive_nc_split(req.shapes, req.scalars),
         "attn.naive_nc_split_fp8kv" => attn::naive_nc_split_fp8kv(req.shapes, req.scalars),
         "attn.naive_nc_merge" => attn::naive_nc_merge(req.scalars),
@@ -3483,6 +3490,50 @@ pub mod attn {
 
     /// **NC attention context split-K 段一**(2026-12-08):grid `(T,Hkv,nsplit)`,
     /// block `4·hd`(16 warp),每 CTA 只扫自己那段前缀页。
+    /// **块内因果档**（`dflash_config.is_causal = true`；2026-12-14 W2-fix）。
+    ///
+    /// 双向档 (`naive_nc`) 的自块是「全 T 行互见」；causal 检查点必须只看 `<= t`，
+    /// 否则 query 行会看到自己**后面**的 MASK 行（实测 AL 随 depth 下降）。
+    /// 因果实例**只做了 v3(tiled) 与 split 两族** ⇒ 几何不满足 v3 时这里**响亮拒**，
+    /// 绝不静默回落到双向核（那会把配错档变成静默的质量损失）。
+    pub fn naive_nc_causal(
+        dt: DType,
+        fp8kv: bool,
+        shapes: &[Vec<usize>],
+        scalars: &[i64],
+    ) -> KernelPick {
+        let mut pick = naive_nc(dt, fp8kv, shapes, scalars);
+        let causal_name = match pick.name {
+            "owl_naive_attn_nc_tiled_bf16" => "owl_naive_attn_nc_tiled_bf16_causal",
+            "owl_naive_attn_nc_tiled_f16" => "owl_naive_attn_nc_tiled_f16_causal",
+            "owl_naive_attn_nc_tiled_fp8kv_bf16" => "owl_naive_attn_nc_tiled_fp8kv_bf16_causal",
+            "owl_naive_attn_nc_tiled_fp8kv_f16" => "owl_naive_attn_nc_tiled_fp8kv_f16_causal",
+            other => {
+                // v1/v2 没有因果实例（它们只服务历史几何）。
+                panic!(
+                    "naive_nc_causal: 几何落到 {other}（无因果实例）—— 因果档只接了 \
+                     v3(tiled) BF16/F16；请检查 hd=128 / page 16..64 / GQA 组覆盖"
+                );
+            }
+        };
+        pick.name = causal_name;
+        pick
+    }
+
+    /// 同上，**split 档**（Qwen4 草稿的活臂：`nsplit=4`）。
+    pub fn naive_nc_split_causal(shapes: &[Vec<usize>], scalars: &[i64]) -> KernelPick {
+        let mut pick = naive_nc_split(shapes, scalars);
+        pick.name = "owl_naive_attn_nc_split_bf16_causal";
+        pick
+    }
+
+    /// 同上，**fp8 前缀池**的 split 因果档。
+    pub fn naive_nc_split_fp8kv_causal(shapes: &[Vec<usize>], scalars: &[i64]) -> KernelPick {
+        let mut pick = naive_nc_split_fp8kv(shapes, scalars);
+        pick.name = "owl_naive_attn_nc_split_fp8kv_bf16_causal";
+        pick
+    }
+
     pub fn naive_nc_split(shapes: &[Vec<usize>], scalars: &[i64]) -> KernelPick {
         let t = shapes.first().and_then(|s| s.first().copied()).unwrap_or(1) as u32;
         let hq = scalars.first().copied().unwrap_or(1) as u32;

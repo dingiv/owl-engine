@@ -70,10 +70,12 @@ pub(crate) enum LadderAct {
 ///
 /// - **降**:高 AL 线(`down_line` = `adaptive_min_tpr`,缺省 3.0)连续
 ///   [`LADDER_DOWN_WINDOWS`] 个观察窗都够不着 ⇒ 切浅档(verify 行数 K+1 → dmin+1);
-/// - **升**:浅档**饱和**(窗口内 ≥ [`LADDER_FULL_RATIO`] 的轮把 `depth_min`
-///   全部吃满)连续 [`LADDER_UP_WINDOWS`] 个窗 ⇒ 回深档 —— 这是 vLLM
-///   `next_num_draft_tokens` 的 "copy 检测" 同族信号(对 pi agent 的
-///   "整段重写/复制粘贴"形状直接有效),只是判据落在接受账上而不在 lookup 上;
+/// - **升**:浅档**回本**(窗口 AL ≥ `depth_min + 0.5`，即平均每轮至少接受
+///   `depth_min - 0.5` 枚)连续 [`LADDER_UP_WINDOWS`] 个窗 ⇒ 回深档。
+///   ⚠️ 旧条件还叠了“吃满占比 ≥ 50%”（copy 检测），**2026-12-14
+///   实测删掉**：浅档 `depth_min=2` 要“连续两枚都对”占一半轮次，prose 上只有
+///   14~18%（trace 实测）⇒ 升档门**不可达**，一次降档就成永久降档（单向棘轮）。
+///   饱和轮计数仍由调用方算、仍上进踪/日志，只不再当门。
 /// - **滞回**:两方向各自计数,切换即清零;观察窗由调用方给(≥
 ///   [`SPEC_ADAPTIVE_WARMUP_ROUNDS`] 轮)。
 ///
@@ -85,7 +87,6 @@ pub(crate) fn depth_ladder_step(
     depth_min: usize,
     rounds: u32,
     tokens: u32,
-    full: u32,
     down_line: f32,
     low_windows: u8,
     full_windows: u8,
@@ -107,9 +108,8 @@ pub(crate) fn depth_ladder_step(
             (false, 0, 0, LadderAct::Hold)
         }
     } else {
-        // 浅档饱和 ⇒ 升(饱和 = 把 depth_min 全吃满的轮占比够高)
-        let full_ratio = full as f32 / rounds as f32;
-        let sat = full_ratio >= LADDER_FULL_RATIO && al >= depth_min as f32 + 0.5;
+        // 浅档回本 ⇒ 升（判据只看 AL：吃满占比当门会变成不可达）
+        let sat = al >= depth_min as f32 + 0.5;
         if sat {
             let n = full_windows.saturating_add(1);
             if n >= LADDER_UP_WINDOWS {
@@ -125,10 +125,8 @@ pub(crate) fn depth_ladder_step(
 
 /// 降档需要连续几个观察窗(缺省 2;一窗就切 = 太敏感,与 B4 确认制同口径)
 const LADDER_DOWN_WINDOWS: u8 = 2;
-/// 升档需要连续几个饱和窗(缺省 2;升档更保守 —— 误升只在下一窗降回来)
+/// 升档需要连续几个回本窗(缺省 2;升档更保守 —— 误升只在下一窗降回来)
 const LADDER_UP_WINDOWS: u8 = 2;
-/// "浅档饱和"的轮占比门(吃满 `depth_min` 的轮 ≥ 一半)
-const LADDER_FULL_RATIO: f32 = 0.5;
 
 /// **两半表 (max 值, 索引) 合并**(2026-10-26 分布式 argmax)。
 ///
@@ -448,56 +446,81 @@ mod adaptive_tests {
     #[test]
     fn ladder_downs_after_two_low_windows() {
         // warmup 前(W-1 轮):不判
-        let (d, _, _, act) = depth_ladder_step(false, DMIN, W - 1, 1, 0, 3.0, 0, 0);
+        let (d, _, _, act) = depth_ladder_step(false, DMIN, W - 1, 1, 3.0, 0, 0);
         assert!(!d && act == LadderAct::Hold, "warmup 前不许切");
         // 第 1 个低窗(AL 2.0 < 3.0)⇒ 只记数
-        let (d, lw, _, act) = depth_ladder_step(false, DMIN, W, W * 2, 0, 3.0, 0, 0);
+        let (d, lw, _, act) = depth_ladder_step(false, DMIN, W, W * 2, 3.0, 0, 0);
         assert!(!d && lw == 1 && act == LadderAct::Hold, "一窗就切 = 太敏感");
         // 第 2 个低窗 ⇒ 切浅档,计数清零
-        let (d, lw, fw, act) = depth_ladder_step(false, DMIN, W, W * 2, 0, 3.0, 1, 0);
+        let (d, lw, fw, act) = depth_ladder_step(false, DMIN, W, W * 2, 3.0, 1, 0);
         assert!(d && lw == 0 && fw == 0 && act == LadderAct::Moved);
     }
 
     /// 高收益窗**打断**降档计数(不许累积跨窗口的偶发低点)。
     #[test]
     fn healthy_window_resets_down_counter() {
-        let (d, lw, _, act) = depth_ladder_step(false, DMIN, W, W * 5, 0, 3.0, 1, 0);
+        let (d, lw, _, act) = depth_ladder_step(false, DMIN, W, W * 5, 3.0, 1, 0);
         assert!(!d && lw == 0 && act == LadderAct::Hold);
     }
 
-    /// 升档:浅档**饱和**(≥50% 轮吃满 + AL ≥ dmin+0.5)连 2 窗才回深档。
+    /// 升档:浅档**回本**(AL ≥ dmin+0.5)连 2 窗才回深档。
+    ///
+    /// ⚠️ 2026-12-14 删掉了旧条件里的“吃满占比 ≥ 50%”（copy 检测）：trace 实测
+    /// prose 上浅档吃满只有 14~18% ⇒ 升档门不可达，一次降档就成永久降档。
     #[test]
-    fn ladder_ups_after_two_saturated_windows() {
-        // 饱和:每轮 m+1 ≥ dmin+1 ⇒ tokens = W*(DMIN+1),且 full/rounds ≥ 0.5
-        let (tk, fu) = (W * (DMIN as u32 + 1), W / 2);
-        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, fu, 3.0, 0, 0);
+    fn ladder_ups_after_two_profitable_windows() {
+        let tk = W * (DMIN as u32 + 1); // 每轮吃满 ⇒ AL = dmin+1 ≥ dmin+0.5
+        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, 3.0, 0, 0);
         assert!(d && fw == 1 && act == LadderAct::Hold, "一窗不升");
-        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, fu, 3.0, 0, 1);
-        assert!(
-            !d && fw == 0 && act == LadderAct::Moved,
-            "两饱和窗 ⇒ 升高档"
-        );
+        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, 3.0, 0, 1);
+        assert!(!d && fw == 0 && act == LadderAct::Moved, "两回本窗 ⇒ 升高档");
     }
 
-    /// 不饱和(吃满占比 < 50%)⇒ 不升,计数清零。
+    /// **DFlash2 的档位线（2026-12-14 实测）**。
+    ///
+    /// 这个用例钉的是**机制**：低 AL 降、浅档饱和升；真机已验通（4080 上
+    /// `spec.ladder.down` 一次、之后稳定在 d2，无形状错/无报错）。
+    /// 但实测结论是 **DFlash2 不该开阶梯**：verify 成本分档（3 行 10.48 ≈ 4 行 10.55），
+    /// 第 4 行只 0.07 ms 却换回 AL +0.2（54tok）/+0.7（4.4k）⇒ 降到 d2 纯亏。
+    /// 所以生产配置 `adaptive_depth = false`，阶梯留给行成本阶梯真实的族（MTP 0.94 ms/步）。
     #[test]
-    fn unsaturated_shallow_stays_down() {
-        let (d, _, fw, act) =
-            depth_ladder_step(true, DMIN, W, W * (DMIN as u32 + 1), W / 3, 3.0, 0, 1);
-        assert!(d && fw == 0 && act == LadderAct::Hold);
-        // AL 不够(dmin+0.5)也不升
-        let (d, _, fw, _) = depth_ladder_step(true, DMIN, W, W * 2, W, 3.0, 0, 1);
-        assert!(d && fw == 0);
+    fn dflash_block_family_pins_line_at_2_05() {
+        const DFLASH_DMIN: usize = 2;
+        // ① 健康档（AL 2.26 > 2.05）**不许**被降到 d2 —— 默认 3.0 会误降
+        //    （真实代价：11.47/2.01 = 5.71 vs 12.16/2.17 = 5.60 ms/token）。
+        let (d, lw, _, act) = depth_ladder_step(false, DFLASH_DMIN, W, W * 2 + 3, 2.05, 1, 0);
+        assert!(
+            !d && lw == 0 && act == LadderAct::Hold,
+            "AL 2.26 的健康档不许降"
+        );
+        // ② 难语料（AL 1.98）连两窗 ⇒ 降 d2（这时 d2 与 d3 盈亏齐平）
+        let (d, _, _, act) = depth_ladder_step(false, DFLASH_DMIN, W, W * 2, 2.05, 1, 0);
+        assert!(d && act == LadderAct::Moved, "AL 1.98 连两窗要降");
+        // ③ copy/接管段：d2 的 AL 回到 dmin+0.5 以上 ⇒ 升回 d3
+        let tk = W * (DFLASH_DMIN as u32 + 1);
+        let (d, _, fw, act) = depth_ladder_step(true, DFLASH_DMIN, W, tk, 2.05, 0, 1);
+        assert!(!d && fw == 0 && act == LadderAct::Moved, "回本两窗要升高档");
     }
 
-    /// 滞回:降档后的窗口不会立刻又降(只可能在饱和时升),不会抖动。
+    /// AL 不够（< dmin+0.5）⇒ 停在浅档，计数清零（棘轮仍可脱，只是不够本就不升）。
+    #[test]
+    fn shallow_stays_down_when_not_profitable() {
+        // 每个浅档轮只 2 tok（AL 2 < dmin+0.5 = 3.5）
+        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, W * 2, 3.0, 0, 1);
+        assert!(d && fw == 0 && act == LadderAct::Hold);
+    }
+
+    /// 滞回:降档后的窗口不会立刻又降(只可能在回本时升),不会抖动。
     #[test]
     fn no_flip_flop_on_marginal_windows() {
-        let tk = W * 3; // AL 3.0 = 恰好压在线上
-        let (d, lw, _, act) = depth_ladder_step(false, DMIN, W, tk, 0, 3.0, 1, 0);
+        let tk = W * 3; // AL 3.0 = 恰好压在降档线上
+        let (d, lw, _, act) = depth_ladder_step(false, DMIN, W, tk, 3.0, 1, 0);
         assert!(!d && lw == 0 && act == LadderAct::Hold, "压线窗不算低收益");
-        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, 0, 3.0, 0, 1);
-        assert!(d && fw == 0 && act == LadderAct::Hold, "不饱和不升");
+        // AL 3.5 = 恰好压在回本线（dmin+0.5）上 ⇒ 算回本；仍要连 2 窗
+        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W * 2, W * 7, 3.0, 0, 0);
+        assert!(d && fw == 1 && act == LadderAct::Hold, "一窗不升");
+        let (d, _, fw, act) = depth_ladder_step(true, DMIN, W * 2, W * 7, 3.0, 0, 1);
+        assert!(!d && fw == 0 && act == LadderAct::Moved, "两回本窗 ⇒ 升高档");
     }
 }
 

@@ -471,10 +471,14 @@ pub enum SemanticKernel {
     DflashConv,
     /// 非因果块 attention(草稿;自块直读 + 前缀池)
     NaiveAttnNc,
+    /// **块内因果档**（`dflash_config.is_causal = true` 的检查点；2026-12-14 W2-fix）
+    NaiveAttnNcCausal,
     /// 同上 fp8kv 前缀池变体
     NaiveAttnNcFp8kv,
     /// 同上 **context split-K 段一**(输出 [nsplit,T,Hq,D+2] partial)
     NaiveAttnNcSplit,
+    /// 同上 split-K 段一 + **块内因果**
+    NaiveAttnNcSplitCausal,
     /// 同上 **split-K 段一（fp8 前缀池）**——KVT = e4m3 字节
     NaiveAttnNcSplitFp8kv,
     /// 同上 **split-K 段二**(合并 partial → [T,Hq·D])
@@ -862,6 +866,8 @@ impl SemanticKernel {
             SemanticKernel::DflashSelect => "dflash.select",
             SemanticKernel::DflashConv => "dflash.conv",
             SemanticKernel::NaiveAttnNc => "attn.naive_nc",
+            SemanticKernel::NaiveAttnNcCausal => "attn.naive_nc_causal",
+            SemanticKernel::NaiveAttnNcSplitCausal => "attn.naive_nc_split_causal",
             SemanticKernel::NaiveAttnNcFp8kv => "attn.naive_nc_fp8kv",
             SemanticKernel::NaiveAttnNcSplit => "attn.naive_nc_split",
             SemanticKernel::NaiveAttnNcSplitFp8kv => "attn.naive_nc_split_fp8kv",

@@ -462,6 +462,30 @@ pub fn draft_is_quantized(dir: &Path) -> Result<bool, ModelError> {
     ))
 }
 
+/// 草稿块注意力**方向**（`config.json::is_causal`；2026-12-14 W2-fix）。
+///
+/// 两个已知检查点分家：z-lab/27B = `false`（双向块）、RadixArk/Qwen4 = `true`
+/// （README 明写 "5 causal GQA layers"）。旧实现**恒双向** ⇒ causal 检查点的每个
+/// query 行都会看到自己后面那些 MASK 行：实测 AL 随 depth **下降**
+/// （causal 草稿数学上不可能），即加宽块把已产出的草稿弄坏。
+///
+/// 缺省（键缺失/读不到）= **false** = 旧档逐字节不变；装载日志点名当前模式。
+fn draft_is_causal(dir: &Path) -> bool {
+    let Ok(txt) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+        return false;
+    };
+    v.get("is_causal")
+        .and_then(|x| x.as_bool())
+        .or_else(|| {
+            v.pointer("/dflash_config/is_causal")
+                .and_then(|x| x.as_bool())
+        })
+        .unwrap_or(false)
+}
+
 /// 草稿 `fc` 是否随层一起量化。
 ///
 /// 读 `quantization_config.ignore`：`quant_dflash2.py --fc-bits 16` 会写
@@ -548,13 +572,24 @@ pub fn dflash2_draft(
     let raw_fc_quantized = !is_q || draft_fc_quantized(dir);
     // dt = 草稿执行 dtype 单源(恒 BF16 —— 理由见 `draft_exec_dt`)
     let dt = draft_exec_dt();
+    let causal = draft_is_causal(dir);
+    owl_shared::log_info!(
+        "boot",
+        "DFlash2 草稿块注意力 = {}（config.json::is_causal）",
+        if causal {
+            "causal（自块 0..t）"
+        } else {
+            "双向（z-lab 旧档语义，逐字节不变）"
+        }
+    );
     Ok(crate::layers::dflash2::DFlash2Draft::from_spec_fc(
         &spec,
         plan,
         dt,
         kv_dt,
         raw_fc_quantized,
-    ))
+    )
+    .with_causal(causal))
 }
 
 /// **草稿装载的分片变体**(P2.1-a):与 [`dflash2_draft`] 同源,唯一差别 =
@@ -599,13 +634,15 @@ pub fn dflash2_draft_sharded(
         crate::module::QuantPlan::F16
     };
     let raw_fc_quantized = !is_q || draft_fc_quantized(dir);
+    // 分片档与单卡档**同一判据**（块注意力方向是检查点事实，不是并行度事实）
     Ok(crate::layers::dflash2::DFlash2Draft::from_spec_fc(
         &spec,
         plan,
         draft_exec_dt(),
         kv_dt,
         raw_fc_quantized,
-    ))
+    )
+    .with_causal(draft_is_causal(dir)))
 }
 
 /// Qwen3.5 tokenizer 装配:机制在 tokenizer.rs,事实在 spec 声明

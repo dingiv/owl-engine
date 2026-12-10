@@ -186,7 +186,14 @@ pub(crate) struct SpecRuntime {
     pub mtp_window: MtpWindowCfg,
     /// MTP 草稿 KV 物理环(T5;None = 线性分配)
     pub mtp_ring: Option<MtpRingPlan>,
-    /// 自适应 depth（仅 MTP；`depth` = 上限，`depth_min` = 长 ctx 下限）
+    /// 自适应 depth（MTP / DFlash2；`depth` = 上限，`depth_min` = 下限）。
+    ///
+    /// 两个消费面：①位置门（`depth_for_pos`，长 ctx 回 `depth_min`）；
+    /// ②接受账阶梯（`exec::spec::depth_ladder_step`，AL 够不着 `adaptive_min_tpr`
+    /// 就降、浅档吃满饱和就升）。DFlash2 只吃 ②：它的 `verify`/`fold` 图按
+    /// `depth_candidates` 各捕一套，而 `propose` 的行宽恒等于 `spec.depth + 1`
+    /// （`with_block_size(depth + 1)`，与 active depth 无关）⇒ 切档只换 verify/fold
+    /// 的宽度，propose 图族不用多捕。
     pub adaptive_depth: bool,
     pub depth_min: usize,
     pub depth_switch_ctx: usize,
@@ -631,8 +638,9 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
     /// **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
     pub(crate) mtp_head_rows: usize,
-    /// 主模型头是不是 **int8 行量化**（`rtn-int8-row`）—— `mtp_head_rows > 0` 的前提。
-    pub(crate) head_i8: bool,
+    /// 主模型头**能不能做行前缀子集**（int8 行头 / GGUF 块头）—— `mtp_head_rows > 0` 的前提。
+    /// 判据由模型自己答（`Embedding::head_rows_capable`），不在引擎侧猜头型。
+    pub(crate) head_rows_ok: bool,
     /// **主模型 Arc**（Qwen4 MTP 的草稿头住在模型里 ⇒ 草稿器持同一 Arc，
     /// 每步 `downcast_ref::<Qwen4Model>()` 取 `mtp`）。
     pub(crate) model: &'a Arc<dyn owl_models::model::CausalModel>,
@@ -761,14 +769,17 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // （`depth_candidates`），运行期只换图引用。配置面已做形状门，这里再按
     // **实际裁决出的模式**拒一次（auto 可能落到 Off）。
     //
-    // ⚠️ DFlash2 仍然**不支持**（2026-11-03 实测）：`dflash_select`/propose 图
-    // 只按 `spec.depth` 捕获一套，切档会撞下面的"图族不完整"硬门。要做得多
-    // 捕一整套 propose/fold 图族；阶梯判据本身（`exec::spec::depth_ladder_step`）
-    // 已按接受账做成双向，等图族就位即可复用。
+    // DFlash2 的放行判据（2026-12-14 复核，取代 2026-11-03 的"不支持"记录）：
+    // ①`verify`/`fold` 图族本就按 `depth_candidates` 逐档捕获（`graph_fleet` 的
+    //   `graph:verify(depth=..)` / `graph:fold+propose(depth=..)` 两条都是 per-depth）；
+    // ②`propose` 的行宽由 DFlash2 block 固定（`W = spec.depth + 1`，见
+    //   `with_block_size(depth + 1)`），**与 active depth 无关** ⇒ 切档不用多捕 propose 图；
+    // ③消费点已把草稿规范化到 active depth（`execute_spec_round` 的
+    //   `drafts.resize(depth)/truncate(depth)`）⇒ verify 块行数恒 = active+1，
+    //   不会带错形状去复用窄档图。
+    // 因此 DFlash2 只需要 depth_min/depth 两个 verify+fold 桶，与 MTP 同构。
     if inp.adaptive_depth {
-        // DFlash2 的 verify/fold 图族已按 `depth_candidates` 捕获；propose 图
-        // 的行宽由 DFlash2 block 固定（W = block），与 active depth 无关，
-        // 因此 allow。MTP 之外的其它草稿族仍拒。
+        // 只服务能按 `depth_candidates` 逐档捕图的族；其余草稿族仍拒。
         if !matches!(mode, SpecMode::Mtp | SpecMode::DFlash2) {
             return Err(ModelError::Msg(format!(
                 "[spec] adaptive_depth 只服务 MTP/DFlash2，但当前模式 = {:?}（depth={}, draft={:?}）",
@@ -801,11 +812,12 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         }
         owl_shared::log_info!(
             "boot",
-            "spec adaptive depth: max={} min={} switch_ctx={} min_tpr={}（两档 verify/fold/propose 图族预捕获）",
+            "spec adaptive depth: max={} min={} switch_ctx={} min_tpr={}（候选桶 {:?}：每档一套 verify/fold 图；DFlash2 的 propose 恒按 max 宽度捕获）",
             depth,
             inp.depth_min,
             inp.depth_switch_ctx,
-            inp.adaptive_min_tpr
+            inp.adaptive_min_tpr,
+            depth_candidates_of(depth, inp.adaptive_depth, inp.depth_min, inp.depth_max)
         );
     }
     if inp.lookup_skip_propose && !inp.lookup {
@@ -921,16 +933,20 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     //    GGUF 块槽头的子集走 `mtp_draft_vocab` 的挑选行，不走前缀）；
     // ③ 必须 `0 < N < vocab`（= vocab 时前缀核的早退分支会静默回全表）。
     if inp.mtp_head_rows > 0 {
-        if mode != SpecMode::Mtp || inp.qwen4_mtp_h == 0 {
+        // 消费族（2026-12-14 扩）：MTP 链步（每步 m=1）+ **DFlash2 草稿块（W 行一次算头）**。
+        // 两族共用同一条「id 序前缀」腿（`lm_head_matmul_cap`），判据也同一份。
+        let mtp_ok = mode == SpecMode::Mtp && inp.qwen4_mtp_h != 0;
+        let dflash_ok = mode == SpecMode::DFlash2;
+        if !mtp_ok && !dflash_ok {
             return Err(ModelError::Msg(format!(
-                "[spec] mtp_head_rows={} 只服务 Qwen4 内建 MTP（depth={}, draft={:?}）",
+                "[spec] mtp_head_rows={} 只服务 Qwen4 内建 MTP / DFlash2 草稿块（depth={}, draft={:?}）",
                 inp.mtp_head_rows, depth, inp.family
             )));
         }
-        if !inp.head_i8 {
+        if !inp.head_rows_ok {
             return Err(ModelError::Msg(format!(
-                "[spec] mtp_head_rows={} 只接 int8 行量化头（head_quant = rtn-int8-row）；\
-                 当前头型不是它 ⇒ 前缀子集核不存在（GGUF 块槽头请用 [spec] mtp_draft_vocab）",
+                "[spec] mtp_head_rows={} 只接 int8 行头（rtn-int8-row）或 GGUF 块头；\
+                 当前头型没有行前缀核 ⇒ 前缀子集不存在",
                 inp.mtp_head_rows
             )));
         }
@@ -942,8 +958,9 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         }
         owl_shared::log_info!(
             "boot",
-            "草稿打分头：前缀前 {} 行 / 词表 {}（{:.0}% 行字节；id ≥ N 的 token 草不出来，\
+            "草稿打分头（{:?}）：前缀前 {} 行 / 词表 {}（{:.0}% 行字节；id ≥ N 的 token 草不出来，\
              正确性不变）",
+            mode,
             inp.mtp_head_rows,
             inp.target.vocab,
             100.0 * inp.mtp_head_rows as f64 / inp.target.vocab.max(1) as f64

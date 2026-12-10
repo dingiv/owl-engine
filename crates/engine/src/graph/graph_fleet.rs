@@ -2621,6 +2621,8 @@ impl<D: DeviceClient> GraphFleet<D> {
         let d2g = Arc::clone(&d2);
         let block = d2.block();
         let depth = d2.depth();
+        // 草稿打分头前缀上限（`[spec] mtp_head_rows`）：与 eager 路同源，烘进图。
+        let head_rows = boot.spec.mtp_head_rows();
         // **切档形态**（P1.1 × P2.1）:propose 图只出"半表 top-16 候选 + proj" ——
         // host 合并两 rank 候选后由 rank0 跑 select（全表域）。判据 = 事实
         // （本 rank logits 宽 < 全量），与引擎侧 `head_split_active` 同律。
@@ -2792,6 +2794,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         &kv_len,
                         &ctx,
                         None,
+                        head_rows,
                     );
                     // vals 是 topk 单缓冲的**前段视图** ⇒ 输出整父块
                     // （值区 ‖ 索引区;host 按同序切片）
@@ -2809,6 +2812,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                         &kv_len,
                         &ctx,
                         None,
+                        head_rows,
                     );
                     // `scores` 是 select 单缓冲的尾部视图；声明槽按整父块
                     // 宽度，host 从 sel[0..depth] 取 drafts、其后取 scores。

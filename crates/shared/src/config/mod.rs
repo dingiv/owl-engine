@@ -87,7 +87,7 @@
 //! | ~~spec~~ | *(dflash_walk 2026-11-17 迁 `[probes] dflash_walk`：AL 消融量具，不是生产配置)* |
 //! | ~~spec~~ | *(q_alpha / q_floor / q_host 2026-11-17 退役：q 默认值已定谳，收成引擎常数；标定 dump 迁 `[probes] q_dump`)* |
 //! | spec | mtp_window / mtp_sink | usize / 0、64(MTP 草稿读视图;0 = full) |
-//! | spec | mtp_head_rows | usize / 0(MTP 草稿打分头只算前 N 行;0 = 全表;只接 int8-row 头) |
+//! | spec | mtp_head_rows | usize / 0(MTP/DFlash2 草稿打分头只算前 N 行;0 = 全表;只接 int8-row 头) |
 //! | spec | mtp_window_min_ctx | usize / 0(短 ctx 不压缩的门槛) |
 //! | spec | adaptive_depth / depth_min / depth_max / depth_switch_ctx / adaptive_min_tpr | flag / false、3、0、49152、3.0(MTP 多档图族 + T1b 门；depth_max = 长窗口上限) |
 //! | spec | degrade_after / probe_every | usize / 6、8(降级首探窗口;旧 64 = 长尾税) |
@@ -1799,15 +1799,22 @@ pub struct SpecCfg {
     /// 只影响**草稿分布**（id ≥ N 的 token 草不出来）；接受侧 target 仍全表
     /// ⇒ **输出正确性不变**。
     ///
-    /// 前提：Qwen4 内建 MTP + `head_quant = rtn-int8-row`（其余头型 boot 拒）。
+    /// **消费族（2026-12-14 扩）**：①MTP 链步（每步 m=1）；②**DFlash2 草稿块**
+    /// （`propose_block` 一次对 W 行算头）。两族共用同一条「id 序前缀」腿；
+    /// DFlash2 的 propose 每轮真流过的权重里**头占 59%**（实测 254/430 MiB）⇒
+    /// 这是它唯一的单笔大杠杆（预期 −0.4~0.7 ms/轮）。
+    ///
+    /// 前提：`head_quant = rtn-int8-row`（其余头型 boot 拒）。
     /// GGUF 块槽头走 `mtp_draft_vocab` 的**挑选行**子集，与本键互为替代
     /// （子集在场时本键不生效，boot 日志点名）。
     ///
     /// 缺省 0 = 全表（旧档逐字节不变）。
     pub mtp_head_rows: usize,
-    /// **自适应 depth(仅 MTP)**：短 ctx 用 `depth`，长 ctx 回 `depth_min`。
-    /// 两档都必须在 boot 期预捕获 verify/fold/propose 图族；运行期只换图引用，
-    /// 禁止在线重捕。缺省 false（旧档逐字节不变）。
+    /// **自适应 depth（MTP / DFlash2）**：短 ctx 用 `depth`，长 ctx 回 `depth_min`；
+    /// 另有接受账阶梯（下面 `adaptive_min_tpr`）双向切档。
+    /// 两档都必须在 boot 期预捕获 verify/fold 图族（DFlash2 的 propose 恒按
+    /// `depth` 宽度捕获，不随档变）；运行期只换图引用，禁止在线重捕。
+    /// 缺省 false（旧档逐字节不变）。
     pub adaptive_depth: bool,
     /// 自适应档的下限 depth（仅 `adaptive_depth = true` 时生效）。
     pub depth_min: usize,
@@ -1828,6 +1835,16 @@ pub struct SpecCfg {
     pub depth_switch_ctx: usize,
     /// T1b 滚动降档门：窗口 `tokens/round = m+1` 低于它即回 `depth_min`。
     /// 默认 3.0（MATH 32k d7 实测 4.98；DOCS 29.7k d7 实测 2.80）。
+    ///
+    /// **怎么给草稿族定这个线（成本判据）**：降一档省的是一轮的行成本，亏的是
+    /// 那几个位置的接受数 ⇒ 盈亏线 = `(行成本 × 行数差) / ms_per_token`。
+    ///
+    /// ⚠️ **行成本是分档的，不是每行线性**（Qwen4/4080 实测，DFlash2：
+    /// 3 行 10.48 / 4 行 10.55 / 5 行 11.13 / 8 行 13.18 ms ⇒ 第 4 行 0.07 ms、
+    /// 第 5 行 0.58、第 6~8 每行 0.7；见 `docs/devlog/spec/dflash2-design.md` §九）。
+    /// ⇒ 只能用**候选两档的实测行差**算，不能用平均行成本。例：DFlash2 (3,2)
+    /// 的行差是 0.07 ms，线 ≈ 1%，而实测 AL 差就有 0.20 ⇒ **该族不该开阶梯**
+    /// （开了反损）；MTP 链步是 0.94 ms/步、线 ≈ 15%，3.0 合理。
     pub adaptive_min_tpr: f32,
     /// **TP 档放行投机解码**(P2.1-c;缺省 false = 响亮拒)。
     /// 打开 = "草稿族双 rank 化"这条路的显式闸门:草稿 spec/权重按本 rank 计划
@@ -2341,6 +2358,14 @@ pub struct ProbesCfg {
     pub m2_diag_stage: bool,
     #[serde(default)]
     pub m2_diag_rows: bool,
+    /// **深度阶梯的判定轨迹**（`[probes] ladder_trace`；只读 host 账，零 dtoh/sync）。
+    ///
+    /// 每轮一行 `[spec-ladder]`，把 `depth_ladder_step` 的**全部输入**与结论打出来：
+    /// 本轮 active depth / m / 窗口轮数·token·饱和轮 / 窗口 AL / 两条滞回计数 /
+    /// 本步动作（Hold/Moved）。用途 = 分清"没接通"（零行）与"接错机制"
+    /// （有行但状态不随语料变、升档永不触发）。生产恒 false。
+    #[serde(default)]
+    pub ladder_trace: bool,
 }
 
 fn default_step_gate_ms() -> u64 {

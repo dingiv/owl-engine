@@ -70,6 +70,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// **S3：把本 ring 单 verify 图的 taps 拷进 propose 图的输入槽**
     /// （单 turn 兜底；批轮由 `stage_batch_all` 直接把批图行组拷进去）。
     ///
+    /// `depth` = **本轮 active depth**（自适应档可以是 `depth_min`），所以拷进去的
+    /// 行数 `depth + 1` 可能**少于** propose 图 tap 槽的宽度（`spec.depth + 1`）。
+    /// 未覆盖的尾行保留上一轮的 taps —— 这是 **无害的**，判据是两条因果律：
+    /// ①块内注意力是 causal（`is_causal`），②`owl_dflash_conv` 是前向 2-tap
+    /// （`x[t-1]`，`t >= 1` 掩码）⇒ 第 `i` 行的输出只依赖 `<= i` 的行，尾行（更高位）
+    /// 污染不到被验的前 `depth` 行；而尾位的草稿本来就在消费点被丢弃
+    /// （`execute_spec_round` 把草稿规范化到 active depth）。
+    /// 不在这里逐行清零：那要多付一次 `copy_batch`，且对输出零收益。
+    ///
     /// `dflash_propose_launch` 开头有全局排干 ⇒ 这里的 D2D 与 propose 的回放
     /// 同流有序，不需要额外的 host 同步。
     pub(crate) async fn stage_propose_taps(
@@ -518,6 +527,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         self.ingress.tspec()?.spec_q_host = None;
         let depth = d2.depth();
         let block = d2.block();
+        // 草稿打分头前缀上限（`[spec] mtp_head_rows`；0 = 全表）。
+        // 与图档同源：图在 `plan_dflash` 里烘同一个值，两路必须同值。
+        let head_rows = self.device.dev.spec_rt.mtp_head_rows();
         // 噪声块 token/位置表(W = K+1 行)
         let mut toks = vec![anchor as f32];
         toks.resize(block, self.device.dev.spec_rt.mask_token() as f32);
@@ -628,6 +640,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             } else {
                 None
             },
+            head_rows,
         );
         // ★ **peer 侧草稿树(按 peer 自己的块重建)**(P2.1-c,2026-10-19)
         //
@@ -691,6 +704,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 &kv_len_t,
                 &ctx,
                 None,
+                // peer 镜像与主 rank **同值**（头宽是图/装载事实，不是 rank 事实）
+                head_rows,
             );
             Ok(d_p)
         };

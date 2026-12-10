@@ -935,7 +935,13 @@ __device__ __forceinline__ void nc_tile_key_t(
     for (int i = 0; i < DPL; ++i) acc[i] = acc[i] * resc + p * NcConv<T>::tof(vraw[i]);
 }
 
-template <typename T, typename KVT, int DPL>
+// **CAUSAL**（2026-12-14，W2-fix）：块内因果。
+// 训练口径分家：z-lab/27B 是 `is_causal=false`（双向块，所有自块行互见），
+// Qwen4 的 DFlash2 是 `is_causal=true`（README: 5 causal GQA layers）。
+// 旧实现**恒双向**（自块循环跑满 0..T-1）⇒ causal 检查点的每个 query 行都会看到
+// 自己**后面**的 MASK 行：实测 AL 随 depth **下降**（causal 草稿数学上不可能），
+// 即加宽块把已产出的草稿弄坏。这里按模板参数编译期分家：双向档逐指令不变。
+template <typename T, typename KVT, int DPL, bool CAUSAL>
 __device__ __forceinline__ void nc_attn_tiled(
     const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,
     const KVT* __restrict__ kc, const KVT* __restrict__ vc,
@@ -1014,7 +1020,10 @@ __device__ __forceinline__ void nc_attn_tiled(
         }
         __syncthreads();
         const int slo = sub * t_rows / nsub;
-        const int shi = (sub + 1) * t_rows / nsub;
+        int shi = (sub + 1) * t_rows / nsub;
+        // 因果档：只看自块 0..t（含自身）。子条带切分后仍按 min 收口 ⇒
+        // 越过 t 的条带直接空跑（slo >= t+1），不引入分支外的额外同步。
+        if (CAUSAL && shi > t + 1) shi = t + 1;
         for (int j = slo; j < shi; ++j) {
             nc_tile_key<KVT, DPL>(s_k, s_v, (long long)j * d_dim, d0, qd, scale, m, l, acc);
         }
@@ -1056,7 +1065,8 @@ __device__ __forceinline__ void nc_attn_tiled(
 // 总 K/V 流量不增;短 ctx 也能把 16 CTA 拉到 16×nsplit。
 // partial 布局 [nsplit, T, Hq, D+2] = (m,l,acc[D])。
 // ============================================================================
-template <typename T, typename KVT, int DPL>
+// `CAUSAL` 语义同 `nc_attn_tiled`（Qwen4 草稿的活臂是 split 档 —— group=8 ⇒ nsplit=4）。
+template <typename T, typename KVT, int DPL, bool CAUSAL>
 __device__ __forceinline__ void nc_attn_split(
     const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,
     const KVT* __restrict__ kc, const KVT* __restrict__ vc,
@@ -1138,7 +1148,8 @@ __device__ __forceinline__ void nc_attn_split(
             }
             __syncthreads();
             const int slo = sub * t_rows / nsub;
-            const int shi = (sub + 1) * t_rows / nsub;
+            int shi = (sub + 1) * t_rows / nsub;
+            if (CAUSAL && shi > t + 1) shi = t + 1;   // 因果档：只看自块 0..t
             for (int j = slo; j < shi; ++j) {
                 nc_tile_key<KVT, DPL>(s_k, s_v, (long long)j * d_dim, d0, qd, scale, m, l, acc);
             }
@@ -1155,7 +1166,8 @@ __device__ __forceinline__ void nc_attn_split(
             }
             __syncthreads();
             const int slo = sub * t_rows / nsub;
-            const int shi = (sub + 1) * t_rows / nsub;
+            int shi = (sub + 1) * t_rows / nsub;
+            if (CAUSAL && shi > t + 1) shi = t + 1;   // 因果档：只看自块 0..t
             for (int j = slo; j < shi; ++j) {
                 nc_tile_key_t<T, DPL>(s_kt, s_vt, (long long)j * d_dim, d0, qd, scale, m, l, acc);
             }
@@ -1193,49 +1205,31 @@ __device__ __forceinline__ void nc_attn_split(
     }
 }
 
-extern "C" __global__ void owl_naive_attn_nc_split_bf16(
-    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_self,
-    const __nv_bfloat16* __restrict__ v_self, const __nv_bfloat16* __restrict__ kc,
-    const __nv_bfloat16* __restrict__ vc, const float* __restrict__ kv_len_p,
-    int q_heads, int kv_heads, int d_dim, int page, int x, int ring_cap,
-    int nsplit, float* __restrict__ partial) {
-    const int dpl = d_dim >> 5;
-    if (dpl == 4) {
-        nc_attn_split<__nv_bfloat16, __nv_bfloat16, 4>(
-            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
-            ring_cap, nsplit, partial);
-    } else if (dpl == 8) {
-        nc_attn_split<__nv_bfloat16, __nv_bfloat16, 8>(
-            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
-            ring_cap, nsplit, partial);
-    } else {
-        __trap();
+#define OWL_NC_SPLIT_ENTRY(NAME, T, KVT, CAUSAL)                                               \
+    extern "C" __global__ void NAME(                                                           \
+        const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,    \
+        const KVT* __restrict__ kc, const KVT* __restrict__ vc,                                \
+        const float* __restrict__ kv_len_p, int q_heads, int kv_heads, int d_dim, int page,     \
+        int x, int ring_cap, int nsplit, float* __restrict__ partial) {                         \
+        const int dpl = d_dim >> 5;                                                            \
+        if (dpl == 4) {                                                                        \
+            nc_attn_split<T, KVT, 4, CAUSAL>(q, k_self, v_self, kc, vc, kv_len_p, q_heads,      \
+                                             kv_heads, d_dim, page, x, ring_cap, nsplit, partial); \
+        } else if (dpl == 8) {                                                                 \
+            nc_attn_split<T, KVT, 8, CAUSAL>(q, k_self, v_self, kc, vc, kv_len_p, q_heads,      \
+                                             kv_heads, d_dim, page, x, ring_cap, nsplit, partial); \
+        } else {                                                                               \
+            __trap();                                                                          \
+        }                                                                                      \
     }
-}
 
-// ---- fp8 前缀池的 split 变体(2026-12-10):KVT=unsigned char(e4m3 字节) ----
-// 与 bf16 split 同体、同 partial 布局;KVT 仅换 `nc_tile_load`/`NcTileConv` 的
-// 解释面(见 NcTileConv<unsigned char>)。dp8 档:前缀池 e4m3 是 bf16 的一半带宽,
-// 却因为没有 split 臂而只能走单块 non-split(实测 185 µs/发 vs split 11.8 µs)。
-extern "C" __global__ void owl_naive_attn_nc_split_fp8kv_bf16(
-    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_self,
-    const __nv_bfloat16* __restrict__ v_self, const unsigned char* __restrict__ kc,
-    const unsigned char* __restrict__ vc, const float* __restrict__ kv_len_p,
-    int q_heads, int kv_heads, int d_dim, int page, int x, int ring_cap,
-    int nsplit, float* __restrict__ partial) {
-    const int dpl = d_dim >> 5;
-    if (dpl == 4) {
-        nc_attn_split<__nv_bfloat16, unsigned char, 4>(
-            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
-            ring_cap, nsplit, partial);
-    } else if (dpl == 8) {
-        nc_attn_split<__nv_bfloat16, unsigned char, 8>(
-            q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads, d_dim, page, x,
-            ring_cap, nsplit, partial);
-    } else {
-        __trap();
-    }
-}
+// ---- split 入口(与 tiled 同:宏生成双向/因果两套)----
+OWL_NC_SPLIT_ENTRY(owl_naive_attn_nc_split_bf16, __nv_bfloat16, __nv_bfloat16, false)
+OWL_NC_SPLIT_ENTRY(owl_naive_attn_nc_split_bf16_causal, __nv_bfloat16, __nv_bfloat16, true)
+// fp8 前缀池的 split 变体(2026-12-10):KVT=unsigned char(e4m3 字节);与 bf16 split
+// 同体、同 partial 布局,只换 `nc_tile_load`/`NcTileConv` 的解释面。
+OWL_NC_SPLIT_ENTRY(owl_naive_attn_nc_split_fp8kv_bf16, __nv_bfloat16, unsigned char, false)
+OWL_NC_SPLIT_ENTRY(owl_naive_attn_nc_split_fp8kv_bf16_causal, __nv_bfloat16, unsigned char, true)
 
 extern "C" __global__ void owl_naive_attn_nc_merge_bf16(
     const float* __restrict__ partial, int nsplit, int slots, int q_heads, int d_dim,
@@ -1265,7 +1259,7 @@ extern "C" __global__ void owl_naive_attn_nc_merge_bf16(
 }
 
 // ---- 四个入口(与 v1/v2 同签名:PARAMS 一字不动)----
-#define OWL_NC_TILED_ENTRY(NAME, T, KVT)                                                       \
+#define OWL_NC_TILED_ENTRY(NAME, T, KVT, CAUSAL)                                                       \
     extern "C" __global__ void NAME(                                                           \
         const T* __restrict__ q, const T* __restrict__ k_self, const T* __restrict__ v_self,    \
         const KVT* __restrict__ kc, const KVT* __restrict__ vc,                                \
@@ -1273,20 +1267,25 @@ extern "C" __global__ void owl_naive_attn_nc_merge_bf16(
         int x, int ring_cap, T* __restrict__ out) {                                            \
         const int dpl = d_dim >> 5;                                                            \
         if (dpl == 4) {                                                                        \
-            nc_attn_tiled<T, KVT, 4>(q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads,    \
-                                     d_dim, page, x, ring_cap, out);                            \
+            nc_attn_tiled<T, KVT, 4, CAUSAL>(q, k_self, v_self, kc, vc, kv_len_p, q_heads,       \
+                                             kv_heads, d_dim, page, x, ring_cap, out);            \
         } else if (dpl == 8) {                                                                 \
-            nc_attn_tiled<T, KVT, 8>(q, k_self, v_self, kc, vc, kv_len_p, q_heads, kv_heads,    \
-                                     d_dim, page, x, ring_cap, out);                            \
+            nc_attn_tiled<T, KVT, 8, CAUSAL>(q, k_self, v_self, kc, vc, kv_len_p, q_heads,       \
+                                             kv_heads, d_dim, page, x, ring_cap, out);            \
         } else {                                                                               \
             __trap();                                                                          \
         }                                                                                      \
     }
 
-OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_bf16, __nv_bfloat16, __nv_bfloat16)
-OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_f16, __half, __half)
-OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_bf16, __nv_bfloat16, unsigned char)
-OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_f16, __half, unsigned char)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_bf16, __nv_bfloat16, __nv_bfloat16, false)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_f16, __half, __half, false)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_bf16, __nv_bfloat16, unsigned char, false)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_f16, __half, unsigned char, false)
+// 因果档（`dflash_config.is_causal = true` 的检查点；同一 ABI，编译期分家）
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_bf16_causal, __nv_bfloat16, __nv_bfloat16, true)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_f16_causal, __half, __half, true)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_bf16_causal, __nv_bfloat16, unsigned char, true)
+OWL_NC_TILED_ENTRY(owl_naive_attn_nc_tiled_fp8kv_f16_causal, __half, unsigned char, true)
 
 // ============================================================================
 // **前缀页分段版（partial + merge）**（2026-12-08）

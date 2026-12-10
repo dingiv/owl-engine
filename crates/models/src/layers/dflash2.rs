@@ -23,8 +23,10 @@
 //! pred(e>0)=cand[e-1];贪心 walk 单 GPU 核(全设备零 host 往返)。
 //!
 //! 与 MTP 的分野:草稿头非 248K 逐步 argmax(3×2.4GB lm_head 税)→
-//! 一次前向 7 草稿 + 一次 lm_head top-16(7 行);草稿注意力 = 非因果
-//! 双向块(ENCODER_ONLY,is_causal=false)+ **无逐 token decode 臂**
+//! 一次前向 7 草稿 + 一次 lm_head top-16(7 行);草稿注意力 = 块注意力
+//! （**方向由检查点 `is_causal` 决定**：z-lab/27B = 双向块 ENCODER_ONLY、
+//! RadixArk/Qwen4 = 因果块，见 `DFlash2Draft::with_causal`）+
+//! **无逐 token decode 臂**
 //! (唯一读路径 = propose 块;唯一写路径 = encode/自块槽写入)。
 //!
 //! 装载:键约定住 specs(qwen35.rs `impl Loadable` 家规);fc 平声明
@@ -224,6 +226,10 @@ pub struct DfAttn {
     dt: Dtype,
     /// B6 偷显存:前缀池 e4m3(写/读走 fp8kv 变体;默认 false)
     kv_dt: Dtype,
+    /// **块内因果**（`dflash_config.is_causal`；2026-12-14 W2-fix）。
+    /// 27B(z-lab) = false（双向块）；Qwen4(RadixArk) = true（README: causal）。
+    /// 缺省 false = 旧档逐字节不变。
+    causal: bool,
     /// **草稿池 ring 槽数**(0 = 线性全池;>0 = 逻辑位 `% ring_cap`)。
     /// 由引擎按 `draft_ring_slots(page)` 设置(检查点滑窗 2048 + 自块 8)。
     ring_cap: usize,
@@ -282,9 +288,20 @@ impl DfAttn {
             hidden,
             dt,
             kv_dt,
+            causal: false,
             ring_cap: 0,
             split_part,
         }
+    }
+
+    /// 装载期设置块内因果（由检查点 `is_causal` 驱动；见 `DFlash2Draft::with_causal`）
+    pub(crate) fn set_causal(&mut self, causal: bool) {
+        self.causal = causal;
+    }
+
+    /// 观测面：本层草稿注意力是不是因果档（boot 日志/自检用）
+    pub fn is_causal(&self) -> bool {
+        self.causal
     }
 
     /// 引擎设置草稿 ring 槽数(0 = 线性;DFlash2 生产 = 2080)
@@ -401,6 +418,22 @@ impl DfAttn {
         ctx: &ForwardCtx,
     ) -> TensorOps {
         let t = xs.shape()[0];
+        {
+            // 一次性的臂自证（捕获期第一条 forward）：`causal` 与所选族都打出来，
+            // 否则"改开关没效果"分不清是没接通还是掩码不敏感。
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                owl_shared::log_info!(
+                    "boot",
+                    "draft attn 臂: causal={} kv_dt={:?} hd={} hq/hkv={} t={}",
+                    self.causal,
+                    self.kv_dt,
+                    self.hd,
+                    self.hq / self.hkv.max(1),
+                    t
+                );
+            });
+        }
         let q_raw = self.q_proj.forward(xs, ctx);
         let k_raw = self.k_proj.forward(xs, ctx);
         let v = self.v_proj.forward(xs, ctx);
@@ -436,7 +469,14 @@ impl DfAttn {
             1
         };
         if nsplit > 1 {
-            let partial = TensorOps::call(if self.kv_dt == Dtype::F8E4M3 {
+            let partial = TensorOps::call(if self.causal {
+                // 因果档只有 split 的 bf16 实例（草稿池生产恒 bf16）
+                assert!(
+                    self.kv_dt != Dtype::F8E4M3,
+                    "草稿注意力：因果档没接 fp8 前缀池的分段核（draft_kv_dtype 请用 bf16）"
+                );
+                SemanticKernel::NaiveAttnNcSplitCausal
+            } else if self.kv_dt == Dtype::F8E4M3 {
                 SemanticKernel::NaiveAttnNcSplitFp8kv
             } else {
                 SemanticKernel::NaiveAttnNcSplit
@@ -468,7 +508,14 @@ impl DfAttn {
         // kNonCausal 变体挂 DF-4,KV 全走池 + wr 依赖边)
         // v2:grid (T, Hq) × block (hd) —— block-per-head flash 式
         // B6 偷显存:fp8 池 → NC fp8kv 变体(前缀 e4m3 读;自块原 dtype)
-        let y = TensorOps::call(if self.kv_dt == Dtype::F8E4M3 {
+        let y = TensorOps::call(if self.causal {
+            // 因果档的单块实例只有 bf16/f16（v3 tiled）；fp8 池请走分段档
+            assert!(
+                self.kv_dt != Dtype::F8E4M3,
+                "草稿注意力：因果档没接 fp8 前缀池的单块核（draft_kv_dtype 请用 bf16）"
+            );
+            SemanticKernel::NaiveAttnNcCausal
+        } else if self.kv_dt == Dtype::F8E4M3 {
             SemanticKernel::NaiveAttnNcFp8kv
         } else {
             SemanticKernel::NaiveAttnNc
@@ -839,6 +886,24 @@ impl DFlash2Draft {
             l.attn.set_ring_cap(cap);
         }
         self
+    }
+
+    /// **块内因果**（`dflash_config.is_causal`，2026-12-14 W2-fix）。
+    ///
+    /// z-lab/27B 的草稿是**双向块**（`is_causal = false`，所有自块行互见）；
+    /// RadixArk/Qwen4 的草稿是 **causal**（`is_causal = true`，README 明写
+    /// "5 causal GQA layers"）。旧实现恒双向 ⇒ Qwen4 的每个 query 行都看到自己
+    /// **后面**的 MASK 行（实测 AL 随 depth **下降**，causal 草稿数学上不可能）。
+    pub fn with_causal(mut self, causal: bool) -> Self {
+        for l in &mut self.layers {
+            l.attn.set_causal(causal);
+        }
+        self
+    }
+
+    /// 观测面：本塔是不是因果档（boot 日志点名）
+    pub fn is_causal(&self) -> bool {
+        self.layers.first().is_some_and(|l| l.attn.is_causal())
     }
 
     /// **运行时草稿宽度**（NInfer 路线）：`block = K + 1`，K=1..15。
@@ -1337,6 +1402,7 @@ impl DFlash2Draft {
         kv_len_t: &TensorOps,
         ctx: &ForwardCtx,
         probe_layers: Option<&mut Vec<TensorOps>>,
+        head_rows: usize,
     ) -> (TensorOps, TensorOps, TensorOps, TensorOps, TensorOps) {
         let hidden =
             self.forward_hidden(tokens, pos, kvs, rope, embed, kv_len_t, ctx, probe_layers);
@@ -1344,7 +1410,7 @@ impl DFlash2Draft {
             &hidden.slice_view(self.hidden, vec![self.depth, self.hidden]),
             Dtype::F16,
         );
-        let logits = embed.lm_head_matmul(&hidden_head, &ctx.env.gguf);
+        let logits = embed.lm_head_matmul_cap(&hidden_head, &ctx.env.gguf, head_rows);
         let (cand, vals, _topk) = self.selector.topk_of_logits(&logits);
         let proj = self.selector.selector_proj(&hidden, ctx);
         (hidden, cand, vals, proj, logits)
@@ -1363,6 +1429,7 @@ impl DFlash2Draft {
         kv_len_t: &TensorOps,
         ctx: &ForwardCtx,
         probe_layers: Option<&mut Vec<TensorOps>>,
+        head_rows: usize,
     ) -> (
         TensorOps,
         TensorOps,
@@ -1379,7 +1446,7 @@ impl DFlash2Draft {
             &hidden.slice_view(self.hidden, vec![self.depth, self.hidden]),
             Dtype::F16,
         );
-        let logits = embed.lm_head_matmul(&hidden_head, &ctx.env.gguf);
+        let logits = embed.lm_head_matmul_cap(&hidden_head, &ctx.env.gguf, head_rows);
         let (cand, vals, topk) = self.selector.topk_of_logits(&logits);
         let proj = self.selector.selector_proj(&hidden, ctx);
         let (drafts, scores) = self
@@ -2109,6 +2176,8 @@ mod tests {
             &kv_len_t,
             &ctx,
             Some(&mut probe_roots),
+            // 测试面恒全表（行前缀是引擎侧 `[spec] mtp_head_rows` 的档，单测不掺）
+            0,
         );
         let _ = &_scores;
 

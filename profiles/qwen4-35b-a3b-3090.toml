@@ -102,6 +102,8 @@ snap_device_slots = 0
 [spec]
 # DFlash2 草稿：单卡档默认开。d4 = 5 token/步 —— 与 T≤8 的核几何对齐
 # （gate/up v2 与 dense g32 的 A tile 都是 8 行；T=9 会让专家权重读两遍）。
+# 留下 d4（不降不升）：Qwen4 上 DFlash 的 AL 曲线在 d2..d4 已平（4080/GGUF 实测
+# 5.71 / 5.60 / 5.68 ms/token），d4 在噪声内；d7 才是纯亏档（6.50）。
 draft = "dflash2"
 depth = 4
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"

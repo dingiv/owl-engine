@@ -58,8 +58,13 @@ ttft_on_expire = "ignore"
 [spec]
 # DFlash2 图态投机（TP2 需 tp_draft=true 的双 rank 草稿路）。
 # 实测（PLE on + barrier-pull）：decode 77.9 t/s（平均），spec off 63.8。
+#
+# **depth 7 → 3（2026-12-14）**：DFlash2 的 verify 行数 = depth+1，而这份草稿
+# 在 Qwen4 上的块接受率是饱和的（4080/GGUF 实测 d4→d7 多 3 行只换 0.04 枚，
+# 净 −13% t/s；推导见 `docs/devlog/spec/dflash2-design.md` §九）。
+# 本档未在 3080-TP2 上重测；行成本与 AL 都是模型/轮结构属性，与卡无关。
 draft = "dflash2"
-depth = 7
+depth = 3
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = false
 tp_draft = true

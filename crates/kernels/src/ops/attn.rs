@@ -1748,6 +1748,41 @@ nc_tiled_spec!(
     "kv.draft.bf16",
     "`owl_naive_attn_nc_tiled_bf16` —— NC 注意力 v3(页粒度 shared;bf16 池)"
 );
+// **因果档**（`is_causal = true` 的 DFlash2 检查点；2026-12-14 W2-fix）。
+// PARAMS/POOL/SHAPE 与双向档**一字不差**（同一 ABI，编译期模板分家）⇒ 只有 ENTRY 不同。
+nc_tiled_spec!(
+    NcAttnTiledBf16Causal,
+    "owl_naive_attn_nc_tiled_bf16_causal",
+    BF16,
+    BF16,
+    5,
+    4,
+    BF16,
+    "kv.draft.bf16",
+    "`owl_naive_attn_nc_tiled_bf16_causal` —— NC 注意力 v3 的块内因果档(bf16 池)"
+);
+nc_tiled_spec!(
+    NcAttnTiledF16Causal,
+    "owl_naive_attn_nc_tiled_f16_causal",
+    F16,
+    F16,
+    5,
+    4,
+    F16,
+    "kv.draft.f16",
+    "`owl_naive_attn_nc_tiled_f16_causal` —— NC 注意力 v3 的块内因果档(f16 池)"
+);
+nc_tiled_spec!(
+    NcAttnTiledFp8KvBf16Causal,
+    "owl_naive_attn_nc_tiled_fp8kv_bf16_causal",
+    BF16,
+    U32,
+    1,
+    1,
+    F8E4M3,
+    "kv.draft.fp8",
+    "`owl_naive_attn_nc_tiled_fp8kv_bf16_causal` —— 因果档(fp8 前缀池;bf16 自块)"
+);
 nc_tiled_spec!(
     NcAttnTiledF16,
     "owl_naive_attn_nc_tiled_f16",
@@ -1769,6 +1804,17 @@ nc_tiled_spec!(
     F8E4M3,
     "kv.draft.fp8",
     "`owl_naive_attn_nc_tiled_fp8kv_bf16` —— NC 注意力 v3(fp8 前缀池;bf16 自块)"
+);
+nc_tiled_spec!(
+    NcAttnTiledFp8KvF16Causal,
+    "owl_naive_attn_nc_tiled_fp8kv_f16_causal",
+    F16,
+    U32,
+    1,
+    1,
+    F8E4M3,
+    "kv.draft.fp8",
+    "`owl_naive_attn_nc_tiled_fp8kv_f16_causal` —— 因果档(fp8 前缀池;f16 自块)"
 );
 nc_tiled_spec!(
     NcAttnTiledFp8kvF16,
@@ -1797,6 +1843,52 @@ pub struct NcAttnSplitBf16;
 )]
 impl KernelSpec for NcAttnSplitBf16 {
     const ENTRY: &'static str = "owl_naive_attn_nc_split_bf16";
+    const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("q", Dtype::BF16, 2),
+        Param::t_in("k_self", Dtype::BF16, 3),
+        Param::t_in("v_self", Dtype::BF16, 3),
+        Param::t_in("kc", Dtype::BF16, 5),
+        Param::t_in("vc", Dtype::BF16, 4),
+        Param::t_in("kv_len_p", Dtype::F32, 0),
+        Param::i32("q_heads"),
+        Param::i32("kv_heads"),
+        Param::i32("d_dim"),
+        Param::i32("page"),
+        Param::i32("x"),
+        Param::i32("ring_cap"),
+        Param::i32("nsplit"),
+        Param::t_out("partial", Dtype::F32, 4),
+    ];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
+        pools::KV_DRAFT,
+        LayoutTag::Classic,
+        Dtype::BF16,
+    )];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::BF16),
+        head_dim: &[128],
+        page: &[16, 32, 64, 128],
+        grp: None,
+        tile: None,
+    };
+}
+
+pub struct NcAttnSplitBf16Causal;
+
+#[kernel_tags(
+    "dom.attn",
+    "role.attn",
+    "feat.dflash",
+    "feat.spec",
+    "phase.propose",
+    "kv.draft.bf16"
+)]
+impl KernelSpec for NcAttnSplitBf16Causal {
+    const ENTRY: &'static str = "owl_naive_attn_nc_split_bf16_causal";
     const SRC: &'static str = "cu/attn/naive_attn_nc.cu";
     const PARAMS: &'static [Param] = &[
         Param::t_in("q", Dtype::BF16, 2),
@@ -2854,6 +2946,16 @@ pub static OWL_NAIVE_ATTN_NC_F16: KernelMeta = meta_of::<NaiveAttnNcF16>();
 pub static OWL_NAIVE_ATTN_NC_BF16: KernelMeta = meta_of::<NaiveAttnNcBf16>();
 
 pub static OWL_NAIVE_ATTN_NC_FP8KV_F16: KernelMeta = meta_of::<NaiveAttnNcFp8KvF16>();
+// **块内因果档**（2026-12-14 W2-fix）：同一 ABI、编译期模板分家 ⇒ 单独登记总表。
+pub static OWL_NAIVE_ATTN_NC_TILED_BF16_CAUSAL: KernelMeta =
+    meta_of::<NcAttnTiledBf16Causal>();
+pub static OWL_NAIVE_ATTN_NC_TILED_F16_CAUSAL: KernelMeta = meta_of::<NcAttnTiledF16Causal>();
+pub static OWL_NAIVE_ATTN_NC_TILED_FP8KV_BF16_CAUSAL: KernelMeta =
+    meta_of::<NcAttnTiledFp8KvBf16Causal>();
+pub static OWL_NAIVE_ATTN_NC_TILED_FP8KV_F16_CAUSAL: KernelMeta =
+    meta_of::<NcAttnTiledFp8KvF16Causal>();
+pub static OWL_NAIVE_ATTN_NC_SPLIT_BF16_CAUSAL: KernelMeta =
+    meta_of::<NcAttnSplitBf16Causal>();
 pub static VLLM_RESHAPE_AND_CACHE_F16: KernelMeta = meta_of::<VllmReshapeAndCacheF16>();
 pub static VLLM_RESHAPE_AND_CACHE_F16_KNHD: KernelMeta = meta_of::<VllmReshapeAndCacheF16Knhd>();
 pub static VLLM_RESHAPE_AND_CACHE_BF16_KNHD: KernelMeta = meta_of::<VllmReshapeAndCacheBf16Knhd>();

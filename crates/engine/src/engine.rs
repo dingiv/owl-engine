@@ -2804,7 +2804,8 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             // **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
             // 只接 int8-row 头 —— 头型是装载期事实，随 `head_quant` 一起过门。
             mtp_head_rows: cfg.knobs.draft.mtp_head_rows,
-            head_i8: cfg.knobs.head_quant == owl_shared::config::HeadQuant::RtnInt8Row,
+            // 头型能力交给模型自己答（int8 行头 / GGUF 块头两种都能做行前缀）
+            head_rows_ok: rm.model.embed().head_rows_capable(),
         },
     )
     .await?;

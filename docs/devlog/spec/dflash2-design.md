@@ -1033,3 +1033,311 @@ dflash 二次回放),而墙钟只多 ~10 ms ⇒ **那 32 ms 大半填进了原�
 
 回归:装配期 oracle 6/6 ✓;`spec_degrade_transition` 单测(含新首窗 8 断言)✓;
 engine 40+3 ✓。**质量面**:少降级 = 更贴"纯投机"臂(贪心下两条路的 argmax 同源)。
+
+---
+
+## 九、DFlash2 为什么比 MTP 慢：depth 是纯成本（2026-12-14，4080 单卡复测）
+
+**问题**：Qwen4 上 DFlash2 一直"比 MTP 慢"（2026-12-13 档注释记 d4 123.8 vs MTP d3
+145~149 t/s）。本轮把两族拉到**同 build / 同 prompt / 同窗口**下重测，结论是
+**慢的不是草稿塔，是 verify 行数**；且 `depth` 只靠 verify 收费，草稿端的边际收益在
+Qwen4 检查点上已经饱和。
+
+### 9.1 账本（4080/81:00，512 词 → 256 tok，greedy+ignore_eos，禁前缀缓存，lookup 开，p50）
+
+| 档 | verify 行 | verify | propose | round | AL | 接受/轮 | ms/token | 墙钟 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| MTP d3 | 4 | 10.42~10.54 | 2.78~2.93 | 13.24~13.54 | 2.39 | 1.39/3 | 5.55~5.67 | 177~179 |
+| DFlash2 d4 | 5 | 11.08~11.18 | 1.66~1.71 | 12.83~12.91 | 2.26 | 1.26/4 | 5.67~5.70 | 177 |
+| DFlash2 d7 | 8 | **13.18** | 1.71 | **14.96** | 2.30 | 1.30/7 | **6.50** | 145~162 |
+
+三档都能闭合：`round ≈ verify + propose + 0.05`。**d4 与 MTP d3 打平**；本族自己的
+最优档要再低一档（**d3**，见 9.2 的完整曲线），d7 才是真亏。
+（本表口径 = 512 词随机词 prompt；9.2 的曲线用 54 tok 的 prose prompt，两种语料的 AL
+不同属正常，但“行成本分档”这个结构在两边一致。）
+
+### 9.2 成本模型（⚠️ **行成本是分档的，不是每行线性** —— 2026-12-14 二次复测修正）
+
+```
+verify(ms)  = 10.48 @3行 / 10.55 @4行 / 11.13 @5行 / 13.18 @8行
+              ⇒ 第 4 行 0.07、第 5 行 0.58、第 6~8 每行 0.70（tile 桶：T≤4 ≈ 同价）
+propose_DFlash ≈ 1.70 ms  （对 W 几乎不变：W=5→1.66，W=8→1.71；权重读定界）
+propose_MTP    ≈ 0.94 ms × depth         ← 链式，每步重读 1 层 + 207MiB 头
+```
+
+⇒ **DFlash 的 propose 比 MTP 便宜 ~1.1 ms**；`verify` 恒跑 `depth+1` 行
+（`exec/spec/verify.rs` 的满宽 P0 门），而 `depth` 由配置定，与上一轮实际接受数无关
+（`spec/spec_runtime.rs::with_block_size(depth + 1)`）。
+
+**同 prompt 的完整深度曲线**（54 tok 入 / 256 出，greedy，lookup 开，p50）：
+
+| 档 | verify 行 | round | verify | propose | AL | ms/token |
+|---|---:|---:|---:|---:|---:|---:|
+| d2 | 3 | 12.14 | 10.48 | 1.60 | 1.70 | 7.16 |
+| **d3** | **4** | **12.26** | **10.55** | **1.62** | **1.90** | **6.44** |
+| d4 | 5 | 12.86 | 11.13 | 1.64 | 1.95 | 6.61 |
+| d5 | 6 | 13.51 | 11.82 | 1.64 | 1.95 | 6.94 |
+| 4.4k 入 d2 | 3 | 12.82 | 10.87 | 1.88 | 1.84 | 6.97 |
+| **4.4k 入 d3** | **4** | **12.84** | **10.91** | **1.88** | **2.57** | **4.99** |
+
+⇒ **d3 是本族的固定最优点**（第 4 行几乎免费，而 AL 在长上下文下涨到 2.57）；
+d4 起开始亏。早期把曲线拟成 `7.70 + 0.69×行`（错在小行数段）会得出“d2 与 d3 齐平”的
+结论——直接量 d2 就推翻了它。
+
+### 9.3 为什么 depth 白花：接受直方图（`spec.m0..m7` 计数器）
+
+| 档 | m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| MTP d3（212 轮） | 17% | 43% | 24% | 16% | — | — | — | — |
+| DFlash2 d4（224 轮） | 32% | 35% | 18% | 7% | 9%* | — | — | — |
+| DFlash2 d7（220 轮） | 32% | 38% | 17% | 3% | 5% | 3% | 0.5% | 2%* |
+
+\* 满接受轮 ≈ lookup 接管轮（d4 的 `spec.lookup.take = 20` ↔ `m4 = 20`）。
+两个事实：①**第一枚草稿**接受率 68%（MTP 83%）；②d4→d7 多 3 行只多 0.04 枚/轮
+⇒ 边际接受率 1.3%，远低于盈亏线。
+
+**边际判据（通用）**：降一档省的是一轮的行成本，亏的是那几个位置的接受数
+⇒ 盈亏线 = `(两档行差 × 行数) / ms_per_token`。**行差必须实测**：DFlash2 (3,2)
+是 0.07 ms ⇒ 线 ≈ 1%，而实测 AL 差就有 0.20 ⇒ **该族不该开阶梯**；
+MTP 链步是 0.94 ms/步 ⇒ 线 ≈ 15% ⇒ 缺省 3.0 合理。
+按此求和：d2 7.16 / **d3 6.44** / d4 6.61 / d5 6.94 / d7 6.50~6.94 ⇒ 固定点 **d3**。
+
+### 9.4 反证：同一份代码在 27B 上 DFlash 反而大胜
+
+| 27B 档（4080，同 build） | round | propose | AL | 接受/轮 | ms/token |
+|---|---:|---:|---:|---:|---:|
+| DFlash2 d7 | 32.73 | 4.38 | **4.13** | **3.13/7** | **7.92** |
+| MTP d3 | 38.08 | 9.93 | 3.10 | 2.10/3 | 12.28 |
+
+同样的 `draft/dflash/*`、同样的 verify/收割面 ⇒ **机制没问题**，是 Qwen4 那份
+（RadixArk W4A16，5 层 2048-hidden）块草稿质量弱；AWQ 目标同样 2.32 tok/轮
+（`2026-12-14-decode-权威总账.md` §1.4）⇒ 也排除了"GGUF 量化"的解释。
+
+### 9.5 旋钮落点（本轮已落）
+
+1. **Qwen4 的 DFlash 档 depth 7 → 3**（`profiles/qwen4-35b-a3b-{4080,3090_tp2,3080_tp2}.toml`；
+   3090 单卡档保持 d4 —— d2..d4 全在噪声内）。
+2. **DFlash2 的阶梯：机制验通、生产不开**（`[spec] adaptive_depth`）：`depth_ladder_step`
+   对本族的三段行为已有单测
+   （`exec::spec::adaptive_tests::dflash_block_family_pins_line_at_2_05`），真机也验过
+   切档正常（`spec.ladder.down = 1`、之后稳定 d2、无形状错/无报错）。
+   **但实测否掉了它**：DFlash 的 verify 行成本是分档的，第 4 行只 0.07 ms，而它换回的
+   AL 是 +0.2（54tok）/ +0.7（4.4k）⇒ 降到 d2 纯亏（6.52 vs 6.44；4.4k 上 6.97 vs 4.99）。
+   ⇒ 生产配置 `adaptive_depth = false`；阶梯留给行成本阶梯真实的族（MTP）。
+3. **boot 门/注释纠偏**：`spec_runtime` 里"DFlash2 不支持自适应"的 2026-11-03 记录已
+   作废并写清三条放行判据（verify/fold 图 per-depth、propose 宽度与 active depth 无关、
+   消费点把草稿规范化到 active depth）。
+4. `stage_propose_taps` 补了**尾行残留的因果论证**（块内 attention causal +
+   `owl_dflash_conv` 前向 2-tap ⇒ 尾行污染不到被验前缀，尾位草稿本来就被丢弃）。
+
+### 9.6 口径告警：**greedy 输出不是 row-count 不变量**
+
+同一 prompt / 同 build / 全 greedy，四配置四个 sha256：
+`nospec 371563b4 | MTP d3 f0df43b5 | MTP d4 5bb991ea | DFlash2 d4 4b08e755`
+（27B 上两族恰好逐字节相同，属运气）。原因：verify 行数/m 变了，GEMM/attention 的拼块
+与归约序就变，尾位差 1 ulp 即可在 argmax 平局处翻脸；再叠加本档
+`spec.qwen4mtp.chain.dirty`（~48% 轮压缩组带草稿 K 封口）。
+
+⇒ **逐字节门只能同配置回归**（族/depth/行宽/后端/量化/采样全部钉住）。
+同配置**跨 boot 是确定性的**（同一 profile 连开三次：`329f417f91374822` ×3）。
+`roadmap.local/scripts/gate.py` 已改成把这三项配置指纹和 hash 打在同一行，
+并支持 `--expect` 只做同配置比对。
+
+### 9.7 复现
+
+```bash
+# 逐核账（每档一次 boot，脚本来自 roadmap.local/scripts/qwen4gguf）
+ROOT=packages/owl-worktrees/qwen4-D PROFILE=profiles/gguf-4080-dflash.local.toml \
+  PORT=8139 ./ab_verify.sh dflash_d3 2 256      # 本档 = d3 固定
+# 深度扫：gguf-4080-dflash-{d2,d4x,d5}.local.toml；MTP 对照 = gguf-4080.local.toml
+# 自适应验证：给 canonical 档加 --set spec.adaptive_depth=true --set spec.adaptive_min_tpr=3.0
+# （强降档，看 spec.ladder.down / spec.depth.d2 计数器；已验：切档正常、无形状错）
+# 接受直方图：perf-dump 的 .json 伴侣里 spec.m0..m7 的 counter 字段
+```
+
+> 未完成：MTP d2/d5 的对称扫描被邻卡抢卡打断（4080 被另一 lane 占用），未取数；
+> 27B 的 (7,3) 自适应 A/B 也未做。
+
+### 9.8 判定轨迹（`[probes] ladder_trace`）：图桶真的换，但升档门原本不可达
+
+**图与"接收窗口"的关系**（回答"自适应会不会让图跟图冲突"）：
+
+| 图 | 键 | 宽度 | adaptive 下的行为 |
+|---|---|---|---|
+| verify | `(depth, slot)` → `depths[].verify` | **每档一套**（boot 各 +206 MiB） | 按本轮 active depth 选桶 |
+| fold | `(depth, rows)`，捕获宽 `depth+1`，回放用 `cu=[lo,lo+rows]` 截断 | 每档一套（+192~194 MiB） | 同上 |
+| propose（DFlash） | `ring` | **恒 = `spec.depth+1`** | 不随档变（切档不用多捕） |
+
+实测（同一次请求里 7→2→7→2 来回切，`[probes] ladder_trace` 逐轮耗时）：
+
+```
+d2（3 行 verify）: n=45  median 10.69 ms (10.52~11.09)
+d7（8 行 verify）: n=32  median 13.53 ms (13.16~17.14)   ⇒ Δ2.84 ms（模型预测 2.7）
+```
+
+⇒ **桶真的换了**（不是一张图跑不同行数），形状门（`verify.rs` 的"块行数 ≠ 图 depth+1
+响亮拒"）全程没触发。唯一跨宽度的接触面是 propose 的 tap 输入槽尾行（宽 8 只填 3 行），
+因果安全（9.5 条④）。
+
+**轨迹暴露的两个真缺陷（已修）**：
+
+1. **升档日志撒谎**：打印 `2 → 2`（把 active depth 当成目标档）。改成配置档后正确打印 `2 → 7`。
+2. **升档门不可达 = 单向棘轮**：旧条件 `吃满占比 ≥ 0.5 && AL ≥ dmin+0.5`。trace 实测
+   浅档（d2）"连续两枚都对"的轮次只占 **14~18%**（prose）⇒ 门永远不开，一次降档就永久。
+   **已删 `full_ratio` 门**，只留 `AL ≥ dmin+0.5`（= 浅档回本）；饱和轮计数降级为诊断量。
+   单测：`ladder_ups_after_two_profitable_windows` / `shallow_stays_down_when_not_profitable`。
+
+**新增量具**：`[probes] ladder_trace`（`full.toml` 已登记，零 dtoh/sync）。每轮一行：
+
+```
+trace pos=261 run_d=7 m=0 down=true win=8轮/24tok sat=0 al=3.00 full_ratio=0.00 low_win=0 full_win=0 act=Moved ms=13.22
+```
+
+判读口诀：**零行 = 没接通**（`adaptive()` 假）；**有行但 `al/full_ratio` 不随语料动 = 判据
+没接对**；`ms=` 在切档点跳变 = 图桶真的换了。
+
+**遗留**：把判据换成"每档一条 `ms/token` EWMA 比大小"（bandit，带探索）才能同时覆盖
+行成本平坦族与阶梯族——现在的"AL 线 + 回本门"仍是两把尺，在线的附近会以 2 窗为周期来回。
+
+---
+
+## 十、草稿打分头的行前缀（W1 落地，2026-12-14）
+
+**动机**：DFlash2 的 `propose_block` 每轮对 W 行算一次打分头，用的是**目标模型的头**
+（GGUF 档 = `output.weight` Q6_K 508M 元素 ≈ 340 MiB；AWQ 档 = int8-row 508 MiB）。
+propose 1.61 ms 里它占 ~59%，且与 W 无关（W=5→1.66 / W=8→1.71）。
+
+**做法**（行序 = token id 序 ⇒ 前 N 行的 argmax 下标直接是真 id，与 Strata `--mtp-vocab N` 同律）：
+
+| 层 | 改动 |
+|---|---|
+| `embedding.rs::lm_head_matmul_cap` | 删掉 `tokens != 1` 的毒化（MTP 链每步 m=1，DFlash 块是 W 行）；`rows_cap` 在 int8 头上按 32 行对齐（dp4a 多头核 block 几何） |
+| `linear.rs::gguf_rows_prefix` | GGUF 块权重**只换 `out_dim`**（块字节不切片；`n` 是标量参数） |
+| `embedding.rs::head_rows_capable` | 能力自述（int8 行 / GGUF tied / GGUF untied Linear），boot 门不再猜头型 |
+| `dflash2.rs::propose_block{,_split}` | 加 `head_rows` 形参；4 个调用点（图 ×2 + eager ×2，peer 同值） |
+
+**账**（54tok→256，p50，同 prompt）：
+
+| N | 行占比 | propose | round | AL | ms/token |
+|---|---:|---:|---:|---:|---:|
+| 0（全表） | 100% | 1.61 | 12.15 | 1.90 | 6.39 |
+| 65536 | 26% | 1.16 | 11.69 | 1.79 | 6.54 |
+| **131072** | **53%** | **1.29** | 11.81 | 1.88 | **6.28** |
+| 196608 | 79% | 1.48 | 11.99 | 1.88 | 6.38 |
+
+⇒ propose 随 N 单调线性（机制确定）；**净只 −1%**：本档 round 的 86% 是 verify（10.47，行数
+1..4 免费），propose 本来就只占 1.6 ms，砍掉 0.32 已经是它自己的 20%。
+**正确的读法**：W1 是"把 propose 的地板往下压 0.3 ms"，不是"DFlash 提速 5%"；
+真正的大头仍在 verify（目标模型）与 AL（草稿质量，见施工单 W2）。
+落档 = `[spec] mtp_head_rows = 131072`（id ≥ N 的 token 草不出来，正确性不变）。
+
+---
+
+## 十一、W2：AL 缺口定谳——**块内注意力方向没接 `is_causal`**（2026-12-14）
+
+### 11.1 先排掉的三个嫌疑（同 lane / 同 prompt / d3，前缀头 131072）
+
+| 草稿检查点 | 字节 | fc 臂 | propose | AL |
+|---|---:|---|---:|---:|
+| `-W4A16-fc16`（现用） | 420M | F16T | 1.35 | **1.88** |
+| `-W4A16`（fc 也量化） | 391M | Q | 1.26 | 1.76 |
+| `-Dflash2`（BF16 全精度） | 790M | F16T | 1.79 | **1.87** |
+
+⇒ **量化无罪**（全精度与 420M 同分），**fc16 是对的选择**（fc 量化更差 0.12）。
+harness 也不悲观：27B 车道 AL **4.13** vs 其 README 的 greedy **3.34~3.65**。
+
+### 11.2 根因（三条独立证据）
+
+1. **内核契约**：`cu/attn/naive_attn_nc.cu` 的 `kv_len_p` 是**标量**「全窗 = 前缀 + T」，
+   自块循环 `srow < kv_len` ⇒ 每个 query 行都看得见**整个自块**（无 `j > t` 掩码）。
+   `dflash2.rs:27` 也明写「非因果双向块（ENCODER_ONLY, is_causal=false）」。
+2. **检查点**：Qwen4 `config.json: is_causal=true`（README：5 **causal** GQA layers），27B 是
+   `false`。**`is_causal` 在装载链里根本没读**（`qwen35.rs`/`dflash2.rs` 全无此键）。
+3. **数学判据**：causal 草稿的 AL 必须随 depth 单调不减。实测全反——
+   d3 **1.88** > d7 **1.85**；首枚接受率 55% > 49%；历史扫描 1.20/1.18/1.12/**1.01**（d3→d6）。
+   ⇒ 加宽块把已产出的草稿弄坏，唯一机制 = 后面的 MASK 行被前面的行看见。
+
+绝对水位：prose d7 1.85 vs 其 MT-Bench 3.008；math d7 2.81 vs GSM8K 5.800（≈60%，
+其口径为 GB300+NVFP4+40k ctx+并发 64，不可逐位比，但缺口方向一致）。
+
+### 11.3 W2-fix（待施工）：块内 causal 掩码
+
+* 内核：`kv_end = self_causal ? (prefix_len + t + 1) : kv_len`。活臂 = **v3**（bf16/hd128/page≤64），
+  另有 v2/v1 回退臂 ⇒ **所有臂都要 honor**，或**回退臂响亮拒**（不许 v3 因果、v2 双向的两套规范）。
+* 模型：`is_causal` → `DFlash2Draft::with_causal` → `DfAttn::set_causal`；缺省 false（旧档逐字节不变），
+  boot 日志点名模式。
+* 验收：①27B 图/输出 hash 逐字节不变；②Qwen4 **AL(d7) ≥ AL(d3)**（因果性的必要条件）；
+  ③prose d7 AL ≥ 2.5（预期 2.5~3.0 ⇒ ms/token 6.4 → 4.6~5.0）。
+* 附带发现：**slab 需求随 depth 变**——d3 只要 48 MiB，d7 要 192（48 会在
+  `owl_mmq2_quant_q8_1_ds4` 上捕爆）。定尺要按 depth 给，不能一刀切。
+
+### 11.4 W2-fix 落地与实测（2026-12-14）
+
+**改动**（同一 ABI，编译期分家 ⇒ 双向档零风险）：
+
+| 层 | 改动 |
+|---|---|
+| `cu/attn/naive_attn_nc.cu` | `nc_attn_tiled` / `nc_attn_split` 各加模板参数 `CAUSAL`；自块循环上界收口 `shi = min(shi, t+1)`。入口宏生成 `..._tiled_{bf16,f16,fp8kv_*}_causal` 与 `..._split_{bf16,fp8kv_bf16}_causal` |
+| `kernels/ops/attn.rs` | 5 条因果 spec（PARAMS/POOL/SHAPE 与双向档一字不差）+ 总表 static |
+| `kernels/driver.rs` | `attn.naive_nc_causal` / `.._split_causal` / `.._split_fp8kv_causal`；**几何不满足 ⇒ panic**（绝不静默回双向） |
+| `models/ops.rs` | `NaiveAttnNcCausal` / `NaiveAttnNcSplitCausal` |
+| `layers/dflash2.rs` | `DfAttn::causal` + `set_causal`；`DFlash2Draft::with_causal`；forward 选臂 |
+| `formats/family/qwen35.rs` | `draft_is_causal(config.json)` → `with_causal`；boot 日志点名模式 |
+
+**核级自证**（`crates/kernels/tests/nc_causal_ab.rs`，nvrtc + cudarc，与引擎无关）：
+
+```text
+[nc-causal] T=1: 与双向档不同的行 0/16；因果档 l 更大的行 0
+[nc-causal] T=4: 与双向档不同的行 48/64；因果档 l 更大的行 0
+[nc-causal] 通过：掩码生效，且 T=1 逐位同
+```
+
+（T=4 的 16 行相同 = t=3 那行：它本来就看得见全部 4 行 ⇒ 因果=双向。）
+
+**引擎实测**（Qwen4 GGUF，同一 prompt，p50）：
+
+| 档 | AL（双向） | AL（因果） | round | ms/token |
+|---|---:|---:|---:|---:|
+| d3 | 1.88 | **1.89** | 11.89 | **6.30** |
+| d7 | 1.85 | **1.99**（+7.6%） | 14.58 | 7.32 |
+
+⇒ **因果性回归判据（AL(d7) ≥ AL(d3)）现在成立**（1.99 ≥ 1.89）；d3 几乎不变（它的污染面只有 3 行）。
+**27B（`is_causal=false`）输出 hash 逐字节不变**（`4a10f1603c851e74`，回归通过）。
+
+**但绝对水位仍 ~2.0 vs 参考 ~3.0** ⇒ 块方向只是**其中**一个缺口（d7 那条 +7.6% 就是它）。
+剩余 ~1.0 AL 的候选（下一轮按此顺序查）：
+1. **selector 路径**（`kernel_projection` 的 conv 系数 / top-16 候选 / 走格）——它只影响"选哪枚"，
+   选差不出垃圾，正好符合"AL 低但草稿看着正常"；
+2. **conv 的位置掩码在前缀行上的语义**（`t % block_size >= 1` 是**块内重置**，参考实现是序列级
+   2-tap；encode 的前缀行也走同一个 conv）；
+3. **taps 顺序/位置**（fc 的 5 个列块 ↔ `target_layer_ids`）——需要 python 对拍才能定。
+
+### 11.5 W2-b：与 sglang/vLLM 的**逐式对拍**（2026-12-14）——没找到第二处公式分歧
+
+把 Qwen4 车道能查的每一项都与参考实现对了一遍（`repos/sglang-main/python/sglang/srt/models/dflash.py`
++ `speculative/dflash_worker_v2.py`、`repos/vllm-latest/.../dflash{2}/speculator.py`）：
+
+| 项 | 参考 | 我们 | 判 |
+|---|---|---|---|
+| lattice 打分 | `unary[e,c] + Σ_r A[pred(e,p)][r]·proj[e][r]·B[cand(e,c)][r]`，`pred(0)=anchor`、`pred(e>0)=cand[e-1][p]` | `cu/dflash/dflash_select.cu` 逐字同 | ✓ |
+| walk | `argmax` over c，`idx_e = maps[e][idx_{e-1}]`（`_follow_maps`） | 同（单线程贪心） | ✓ |
+| 打分用的 hidden 行 | `pred_hidden[:, 1:]`（`shift_label` 仅 Domino；我们 `projector_type=null`） | `slice_view(hidden, rows=1..W)` | ✓ |
+| unary 变换 | `×output_multiplier`（=1.0）、softcap（=null） | 无（等价） | ✓ |
+| 组卷积 | `out[t]=c0·x[t]+Σ_{tap≥1} c_tap·x[t-tap]·[(t % block_size) ≥ tap]` | `dflash_conv.cu` 逐字同（含**块内重置**掩码 —— 参考也是块内重置，W2-b 原第 2 条嫌疑排除） | ✓ |
+| selector `top_k/rank` | 16 / 256（config） | 同（config 单一真源） | ✓ |
+| 草稿打分头 | 目标 lm_head（我们已有行前缀档） | 同 | ✓ |
+
+**三个新实测**（同 prompt、d3、p50，除非注明）：
+
+| 实验 | 结果 | 判读 |
+|---|---|---|
+| `nsplit=4 → 1`（绕开 split 核） | AL **1.89 → 1.81** | split 档不是缺口（反而略好）——11.4 提的"fp8 池 split 掉 AL"不适用于 bf16 |
+| taps `[19,23,27,31,35] ± 1` | +1 → **1.94**；−1 → **1.74** | 现配置在单调坡上（+1 略好，≈噪声）；不是 off-by-one 级别的错 |
+| GSM8K 单题（d7，512 tok 被 profile 夹到 256） | **AL 2.94**（ms/tok 4.94） | 分母对了：这是"短 ctx 小样本"档，参考的 5.80 是 **40k ctx + 并发 64** |
+
+**结论**：能静态对拍的都对上了；剩下的绝对水位差**主要是口径**（AL 强烈依赖上下文长度与语料 ——
+我们自己的账：54 tok prose d3 **1.90** → 4.4 k prose d3 **2.57**（+35%）→ GSM8K 单题 d7 **2.94**）。
+⇒ 要彻底定谳只能上 **python oracle 对拍**（taps/fc/memory 的逐阶段数值），这是 W2-c，成本高、优先级降到"有新检查点或新证据时再做"。
+
+**车道的现实结论**（4080 / GGUF / 短中 ctx）：DFlash2 d3 在 **6.30 ms/token**，MTP d3 在 **5.55~5.67** ⇒
+**MTP 仍是本档默认**，DFlash 只在大 ctx（AL 随 ctx 升高）或换更强检查点时才可能反超。

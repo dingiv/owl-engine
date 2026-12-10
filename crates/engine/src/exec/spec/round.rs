@@ -557,7 +557,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             t.adaptive_rounds = t.adaptive_rounds.saturating_add(1);
             t.adaptive_tokens = t.adaptive_tokens.saturating_add((m + 1) as u32);
             if t.adaptive_downshift && m >= min_depth {
-                // 浅档饱和:本轮把 `depth_min` 全部吃满(还有 bonus)
+                // 浅档饱和轮（只做 trace/日志的诊断量，**不再当升档门**：
+                // 2026-12-14 实测 prose 上只有 14~18% ⇒ 门不可达）
                 t.adaptive_full_rounds = t.adaptive_full_rounds.saturating_add(1);
             }
             let (rd, tk, fu) = (t.adaptive_rounds, t.adaptive_tokens, t.adaptive_full_rounds);
@@ -566,7 +567,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 min_depth,
                 rd,
                 tk,
-                fu,
                 down_line,
                 t.adaptive_low_windows,
                 t.adaptive_full_windows,
@@ -574,6 +574,23 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             t.adaptive_low_windows = lw;
             t.adaptive_full_windows = fw;
             t.adaptive_downshift = down0;
+            // **判定轨迹（`[probes] ladder_trace`）**：把 step 的全部输入与结论
+            // 原样打出来。为什么需要它：只看 `spec.ladder.down` 计数器只能知道
+            // "切了一次"，分不清①零行（`adaptive()` 为假 = 没接通）②有行但状态
+            // 永不回暅（升档条件不可达 = 机制不对）。
+            if self.boot.probes.ladder_trace {
+                owl_shared::log_info!(
+                    "spec-ladder",
+                    "trace pos={pos} run_d={depth} m={m} down={} win={rd}轮/{tk}tok sat={fu} al={:.2} full_ratio={:.2} low_win={} full_win={} act={:?} ms={:.2}",
+                    t.adaptive_downshift,
+                    tk as f32 / rd.max(1) as f32,
+                    fu as f32 / rd.max(1) as f32,
+                    lw,
+                    fw,
+                    act,
+                    t_round.elapsed().as_secs_f32() * 1000.0,
+                );
+            }
             if act == LadderAct::Moved {
                 // 切档后重开观察窗(新旧档的 AL 不可比)
                 t.adaptive_rounds = 0;
@@ -590,9 +607,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 );
                 owl_shared::log_info!(
                     "spec-ladder",
-                    "pos={pos} 深度阶梯:{} → {}(窗 {rd} 轮 / {tk} tok / 饱和 {fu} 轮;线 {down_line:.2})",
-                    if to_min { depth } else { min_depth },
-                    if to_min { min_depth } else { depth },
+                    // ⚠️ 两臂都要用**真实档**：`depth` 是本轮 active，`min_depth` 是浅档，
+                    // 升档目标 = **配置档**（`spec_rt.depth()`，不是 active —— 2026-12-14
+                    // 实测抓到过 "2 → 2" 的假日志）。
+                    "pos={pos} 深度阶梯:{} → {}(窗 {rd} 轮 / {tk} tok / 饱和 {fu} 轮 / AL {:.2};线 {down_line:.2})",
+                    depth,
+                    if to_min {
+                        min_depth
+                    } else {
+                        self.device.dev.spec_rt.depth()
+                    },
+                    tk as f32 / rd.max(1) as f32,
                 );
             } else if rd >= SPEC_ADAPTIVE_WARMUP_ROUNDS {
                 // 本窗不切 ⇒ 重开窗(累计平均会拖到几十轮才看见尾部衰减)

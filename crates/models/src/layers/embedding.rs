@@ -352,33 +352,22 @@ impl Embedding {
     }
 
     /// **子集头**（Strata `set_head_rows` 同构）：只算前 `rows_cap` 行
-    /// （0 = 全表）。仅接 `head_i8` + `tokens = 1`（草稿链每步正是 m=1）；
-    /// 其它情形**响亮毒化**，不静默回退全表。
+    /// （0 = 全表）。
+    ///
+    /// **两种消费族**（2026-12-14 扩到多 token）：
+    /// * MTP 链步（每步 m=1）；
+    /// * **DFlash2 草稿块（W 行一次算头）** —— 这曾是一条 `tokens != 1` 的响亮毒化，
+    ///   把 W1（草稿头行子集）堵在门外；现在多 token 走同一条丝（只差发射核）。
     ///
     /// 判据：head rows 是 token id 顺序 ⇒ 前 N 行的 argmax 直接就是真 token id
     /// （与 Strata 的 `--mtp-vocab N` 一致，无需 id 映射表）。
+    /// 非 int8 头 + `rows_cap > 0` ⇒ **响亮毒化**（配置说谎不许静默回全表）。
     pub fn lm_head_matmul_cap(
         &self,
         hidden: &TensorOps,
         arms: &crate::env::GgufEnv,
         rows_cap: usize,
     ) -> TensorOps {
-        if let Some(h) = &self.head_i8 {
-            if rows_cap > 0 && rows_cap < h.rows {
-                let sh = hidden.shape();
-                let tokens: usize = sh[..sh.len() - 1].iter().product();
-                if tokens != 1 {
-                    return TensorOps::poisoned(
-                        hidden.dtype,
-                        vec![tokens, rows_cap],
-                        format!("lm_head_matmul_cap: 子集头只接 m=1（得 tokens={tokens}）"),
-                    );
-                }
-                // 发射面 = `lm_head_i8_bank`（与前缀子集/挑选行子集**同一处**，
-                // 不许再写第二份参数表 —— 这是"两套规范"的坑类）。
-                return self.lm_head_i8_bank(&h.q.decl(), &h.s.decl(), rows_cap, hidden);
-            }
-        }
         // ⚠️ **分支键 = `lm_head.is_none()`(tied 事实),不是 `gguf_ty`**
         // (2026-10-19 27B 实测定谳):`gguf_ty` 说的是"**表**是不是量化块",
         // 而 tied/untied 说的是"**头**用不用这张表" —— 两件事正交。
@@ -387,6 +376,28 @@ impl Embedding {
         // 极难归因;4B tied 档照不到这条雷)。
         // int8 头:GEMV(aux = [rows, cols, tokens];输出 [tokens, rows],dtype 随激活)
         if let Some(h) = &self.head_i8 {
+            // **前缀子集头**（`[spec] mtp_head_rows`）：int8 行序 = token id 序 ⇒ 只算前
+            // `rows_cap` 行，argmax 下标直接是真 id（与 Strata `--mtp-vocab N` 同律）。
+            // `m=1`（MTP 链）与多 token（DFlash 块 W 行）共用这一条腿：只差发射核。
+            let rows_eff = if rows_cap > 0 && rows_cap < h.rows {
+                // dp4a 多头核按 32 行对齐起 block；不对齐会让 driver 的几何门响（比静默回全表好，
+                // 但没必要把配置面搞成"必须 32 的倍数"）⇒ 这里确定性向下取整。
+                if rows_cap.is_multiple_of(32) {
+                    rows_cap
+                } else {
+                    rows_cap - rows_cap % 32
+                }
+            } else {
+                h.rows
+            };
+            let (qdr, sdr) = if rows_eff < h.rows {
+                (
+                    h.q.decl().slice_view(0, vec![rows_eff, self.d_dim]),
+                    h.s.decl().slice_view(0, vec![rows_eff]),
+                )
+            } else {
+                (h.q.decl(), h.s.decl())
+            };
             let sh = hidden.shape();
             let tokens: usize = sh[..sh.len() - 1].iter().product();
             // W8A8:权重同 int8;只把 hidden 按 token 量化成 int8 再乘。
@@ -395,8 +406,8 @@ impl Embedding {
             // - 其余多 token 形状 ⇒ dp4a 多头核(回退);
             // - m=1(prefill 末行/MTP)保持 W8A16,避免小 shape 量化开销。
             let tc =
-                owl_kernels::driver::elems::gemm_i8w_a8_tc_eligible(h.rows, self.d_dim, tokens);
-            let dp4a = owl_kernels::driver::elems::gemv_i8w_mt_eligible(h.rows, tokens);
+                owl_kernels::driver::elems::gemm_i8w_a8_tc_eligible(rows_eff, self.d_dim, tokens);
+            let dp4a = owl_kernels::driver::elems::gemv_i8w_mt_eligible(rows_eff, tokens);
             if h.a8 && tokens > 1 && (tc || dp4a) {
                 use crate::ops::SemanticKernel as K;
                 let (ks, kq) = match hidden.dtype {
@@ -425,15 +436,15 @@ impl Embedding {
                     .aux(&[tokens, self.d_dim])
                     .with_shape(crate::tensor::Dtype::I8, vec![tokens, self.d_dim]);
                 return TensorOps::call(kg)
-                    .arg(&h.q.decl())
-                    .arg(&h.s.decl())
+                    .arg(&qdr)
+                    .arg(&sdr)
                     .arg(&q)
                     .arg(&scale)
-                    .arg_i32(h.rows as i32)
+                    .arg_i32(rows_eff as i32)
                     .arg_i32(self.d_dim as i32)
                     .arg_i32(tokens as i32)
-                    .aux(&[h.rows, self.d_dim, tokens])
-                    .with_shape(hidden.dtype, vec![tokens, h.rows]);
+                    .aux(&[rows_eff, self.d_dim, tokens])
+                    .with_shape(hidden.dtype, vec![tokens, rows_eff]);
             }
             // **T>16 的 int8 头必须切成 ≤16 行的 TC 块**(2026-11-27 实测):
             // `gemm_i8w_a16_tc` 的资格是 `2..=16`(MMA 是 m16n8k16),T=32 整段
@@ -453,7 +464,7 @@ impl Embedding {
                 && tokens / tc_chunk <= crate::kernel::CONCAT_ROWS_SLOTS
                 && self.d_dim.is_multiple_of(16)
                 && owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(
-                    h.rows, self.d_dim, tc_chunk,
+                    rows_eff, self.d_dim, tc_chunk,
                 );
             if head_chunked {
                 let dt = hidden.dtype;
@@ -468,25 +479,25 @@ impl Embedding {
                         hidden.slice_view(c * tc_chunk * self.d_dim, vec![tc_chunk, self.d_dim]);
                     parts.push(
                         TensorOps::call(gemm_k)
-                            .arg(&h.q.decl())
-                            .arg(&h.s.decl())
+                            .arg(&qdr)
+                            .arg(&sdr)
                             .arg(&x)
-                            .arg_i32(h.rows as i32)
+                            .arg_i32(rows_eff as i32)
                             .arg_i32(self.d_dim as i32)
                             .arg_i32(tc_chunk as i32)
-                            .aux(&[h.rows, self.d_dim, tc_chunk])
-                            .with_shape(dt, vec![tc_chunk, h.rows]),
+                            .aux(&[rows_eff, self.d_dim, tc_chunk])
+                            .with_shape(dt, vec![tc_chunk, rows_eff]),
                     );
                 }
                 let refs: Vec<&TensorOps> = parts.iter().collect();
-                return crate::layers::concat_rows(&refs, tc_chunk, h.rows);
+                return crate::layers::concat_rows(&refs, tc_chunk, rows_eff);
             }
             // **激活 dtype 定实例**(2026-10-20:单一 op_id 会撞 dtype 守门 ——
             // 执行 dtype = f16 的档(W4A16Awq/F16 27B)拿到 bf16 核 = 输出域不符)。
             // 2026-10-22:多 token 且 K 16 对齐 ⇒ W8A16 f16/bf16 Tensor Core
             // (HBM 读 int8;B 在寄存器里反量化;激活不量化);否则回 multi-token FMA。
             let a16tc =
-                owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(h.rows, self.d_dim, tokens);
+                owl_kernels::driver::elems::gemm_i8w_a16_tc_eligible(rows_eff, self.d_dim, tokens);
             let kern = match (hidden.dtype, a16tc) {
                 (crate::tensor::Dtype::BF16, true) => crate::ops::SemanticKernel::GemmI8wA16TcBf16,
                 (crate::tensor::Dtype::F16, true) => crate::ops::SemanticKernel::GemmI8wA16TcF16,
@@ -495,22 +506,57 @@ impl Embedding {
                 (other, _) => panic!("int8 头:GEMV 输出 dtype 只可能是 f16/bf16,实得 {other:?}"),
             };
             let call = TensorOps::call(kern)
-                .arg(&h.q.decl())
-                .arg(&h.s.decl())
+                .arg(&qdr)
+                .arg(&sdr)
                 .arg(hidden)
-                .arg_i32(h.rows as i32)
+                .arg_i32(rows_eff as i32)
                 .arg_i32(self.d_dim as i32);
             // 多 token 核多一个 tokens 标量槽;driver 的几何门是唯一判据,模型侧不另立。
             let mt = !a16tc
-                && owl_kernels::driver::elems::gemv_i8w_needs_tokens(h.rows, self.d_dim, tokens);
+                && owl_kernels::driver::elems::gemv_i8w_needs_tokens(rows_eff, self.d_dim, tokens);
             let call = if mt || a16tc {
                 call.arg_i32(tokens as i32)
             } else {
                 call
             };
             return call
-                .aux(&[h.rows, self.d_dim, tokens])
-                .with_shape(hidden.dtype, vec![tokens, h.rows]);
+                .aux(&[rows_eff, self.d_dim, tokens])
+                .with_shape(hidden.dtype, vec![tokens, rows_eff]);
+        }
+        // **前缀子集头**（`rows_cap > 0`）：只算前 N 行（行序 = id 序）。
+        // 两条臂：GGUF 块头（untied/tied 同一条 `gguf_quant_gemm`）与 int8 行头
+        // （上面已处理）。其它头型**响亮毒化**，不静默回全表。
+        if rows_cap > 0 && rows_cap < self.vocab {
+            match &self.lm_head {
+                Some(lin) => match lin.gguf_rows_prefix(hidden, rows_cap, arms) {
+                    Some(y) => return y,
+                    None => {
+                        return TensorOps::poisoned(
+                            hidden.dtype,
+                            vec![hidden.shape()[0], rows_cap],
+                            format!(
+                                "lm_head_matmul_cap: rows_cap={rows_cap} 只接 int8 行头 / GGUF 块头（本头型不是）"
+                            ),
+                        )
+                    }
+                },
+                None => match self.gguf_ty {
+                    Some(ty) => {
+                        return gguf_quant_gemm(
+                            &self.w, ty, hidden, rows_cap, self.d_dim, None, arms, None,
+                        )
+                    }
+                    None => {
+                        return TensorOps::poisoned(
+                            hidden.dtype,
+                            vec![hidden.shape()[0], rows_cap],
+                            format!(
+                                "lm_head_matmul_cap: rows_cap={rows_cap} 只接 int8 行头 / GGUF 块头（tied f16 表不是）"
+                            ),
+                        )
+                    }
+                },
+            }
         }
         match &self.lm_head {
             // untied:独立头(marlin / GGUF 量化 / f16 三臂都在 `Linear` 里)
@@ -524,6 +570,17 @@ impl Embedding {
                 None => hidden.matmul_nt(&self.w.decl()),
             },
         }
+    }
+
+    /// **本头能不能做「行前缀子集」**（`[spec] mtp_head_rows` 的 boot 门判据，2026-12-14）。
+    ///
+    /// 三种可做：①int8 行头（`head_i8`）；②GGUF 块头的 tied 表（`gguf_ty`）；
+    /// ③GGUF 块头的 untied `Linear`（`lm_head` + `gguf_ty`）。
+    /// 其余（marlin/AWQ 四件套、f16 直读）**没有**行前缀核 ⇒ 配置面必须响亮拒。
+    pub fn head_rows_capable(&self) -> bool {
+        self.head_i8.is_some()
+            || self.gguf_ty.is_some()
+            || self.lm_head.as_ref().is_some_and(|l| l.is_gguf())
     }
 
     /// **int8 头的任意行 bank 打分**（m=1；`q` [rows,k] I8 + `s` [rows] F32）。
