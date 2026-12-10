@@ -5,7 +5,7 @@
 use super::*;
 
 impl<D: DeviceClient> crate::running::Engine<D> {
-    pub(in crate::exec) async fn write_bt(&mut self, sid: u64) -> Result<()> {
+    pub(crate) async fn write_bt(&mut self, sid: u64) -> Result<()> {
         // **视图态:不写全量 bt**(2026-10-23)。部分驻留档的链上有宿主占位符;
         // decode 走 `sel_pt`、verify 走逐行 `bt8`,全量 `bt` 不是权威。
         // 之前 spec 轮 `grew`/DFlash2 propose 仍无条件写 ⇒ 撞占位符守卫。

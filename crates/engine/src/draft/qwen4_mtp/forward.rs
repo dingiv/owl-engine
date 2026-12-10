@@ -1,0 +1,419 @@
+//! **Qwen4-MTP 的计算本体**：一步草稿的公共体（`draft_steps`）+ prefill 期的
+//! 草稿 KV 物化（`RankDev::qwen4_mtp_extend_chunk`）。
+//!
+//! 三个消费点（首轮 / 轮末 / prefill extend）共用 [`draft_steps`]：
+//! `(h[rows, hc·H], ids[rows]) @ base` → 写 `rows` 行草稿 KV，末行可选出草稿 token。
+//! 行/位置的配对口径见 `mod.rs` 的头注。
+
+use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
+use owl_models::env::EnvProvider;
+use owl_models::layers::qwen4::Qwen4Model;
+use owl_models::layers::qwen4_mtp::Qwen4Mtp;
+use owl_models::layers::qwen4_qsa::QsaLayerCache;
+use owl_models::layers::qwen4_qsa::paged::QsaPagedCfg;
+use owl_models::layers::rope::Rope;
+use owl_models::model::CausalModel;
+use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
+use owl_models::TensorOps;
+
+use super::{DraftHeadSubset, Qwen4MtpDrafter};
+use crate::draft::common::KvStepRows;
+use crate::graph_plan::f32b;
+use crate::Result;
+
+/// **草稿步的池面句柄**（每次消费点现取；克隆零拷贝）。
+pub(crate) struct Qwen4DraftIo {
+    /// 草稿 KV 池叶（`DraftBank::mtp_kvs`，F16 承载）。
+    pub(crate) kc: TensorOps,
+    pub(crate) vc: TensorOps,
+    /// 草稿层的 QSA indexer cache（1 层；与 KV 池**同一页号空间**）。
+    pub(crate) qsa: QsaLayerCache,
+    /// 草稿 QSA 步表几何（compress/ring 取草稿自己的 indexer 事实）。
+    pub(crate) qcfg: QsaPagedCfg,
+    pub(crate) gmax: usize,
+    pub(crate) page: usize,
+    /// `hc*hidden`（`mtp_h` 宽）。
+    pub(crate) cols: usize,
+    pub(crate) vocab: usize,
+    pub(crate) dtype: Dtype,
+    /// 会话的草稿页链（`mtp_chain_bt` 的产物；下标 = 逻辑位 / page）。
+    pub(crate) bt: Vec<u32>,
+}
+
+/// 一步草稿的常量环境（借用；只在一帧内活着）。
+pub(super) struct DraftStep<'a> {
+    pub(super) q4: &'a Qwen4Model,
+    pub(super) mtp: &'a Qwen4Mtp,
+    pub(super) env: EnvProvider,
+    pub(super) rope: &'a Rope,
+    pub(super) tp: Option<&'a TpCtx>,
+}
+
+/// **取草稿步的池面句柄**（`None` = 该池没有草稿 KV = 本档不是 Qwen4 MTP）。
+pub(crate) fn qwen4_draft_io(
+    pool: &crate::state::StatePool,
+    d: &Qwen4MtpDrafter,
+) -> Result<Option<Qwen4DraftIo>> {
+    let (_q4, _mtp) = d.parts()?;
+    let Some((kc, vc)) = pool.mtp_kv_leaf() else {
+        return Ok(None);
+    };
+    let qsa = pool
+        .qsa_mtp_cache()
+        .ok_or_else(|| ModelError::EngineInvariant {
+            what: "Qwen4 MTP: 草稿 QSA cache 缺席（attach_qsa_mtp 未跑）".into(),
+        })?;
+    let qcfg = pool
+        .qsa_mtp_page_cfg()
+        .ok_or_else(|| ModelError::EngineInvariant {
+            what: "Qwen4 MTP: 草稿 QSA 步表几何缺席".into(),
+        })?;
+    let gmax = pool
+        .qsa_mtp_gmax()
+        .ok_or_else(|| ModelError::EngineInvariant {
+            what: "Qwen4 MTP: 草稿 QSA gmax 缺席".into(),
+        })?;
+    Ok(Some(Qwen4DraftIo {
+        kc,
+        vc,
+        qsa,
+        qcfg,
+        gmax,
+        page: pool.geom.page.max(1),
+        cols: d.h_cols(),
+        vocab: _q4.logits_vocab(),
+        dtype: pool.geom.dims.dtype,
+        bt: Vec::new(),
+    }))
+}
+
+// ===========================================================================
+// 一步草稿（三个消费者的公共体）
+// ===========================================================================
+
+/// **执行一段草稿行**：`h` 的第 i 行 → 位置 `base + i` 的草稿 KV 行，
+/// `ids[i]` = 该位置的 token（`h` 的第 i 行与它配对）。
+///
+/// 返回 `(末行 argmax 的草稿 token, res_hc 块)`；`res_hc` 是**根**（调用方 free）。
+/// `want_token = false` ⇒ 不算 lm_head/argmax、不做 D2H（prefill extend 只要 KV
+/// 落盘：省一整趟全词表权重读 + 一次同步）。
+pub(super) async fn draft_steps<D: DeviceClient>(
+    face: &mut D,
+    st: &DraftStep<'_>,
+    io: &Qwen4DraftIo,
+    sub: Option<&DraftHeadSubset>,
+    h: &TensorOps,
+    ids: &[u32],
+    base: usize,
+    want_token: bool,
+) -> Result<(Vec<u32>, Bytes)> {
+    let t = ids.len();
+    if t == 0 {
+        return Err(ModelError::EngineInvariant {
+            what: "Qwen4 MTP: 0 行的草稿步".into(),
+        });
+    }
+    let page = io.page;
+    let last_pos = base + t - 1;
+    if io.bt.len() < (last_pos + 1).div_ceil(page) {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "Qwen4 MTP: 页链 {} 页 < 位置 0..={last_pos} 需要的 {}",
+                io.bt.len(),
+                (last_pos + 1).div_ceil(page)
+            ),
+        });
+    }
+    // 行 → (槽号, 可见长度, RoPE 位置)：纯算术，收在 `draft::common::KvStepRows`
+    let rows = KvStepRows::build(&io.bt, page, base, t)?;
+    let (slots_x, lens_x, pos_x) = (rows.slots, rows.lens, rows.pos);
+    let slots_t = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&slots_x));
+    let lens_t = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&lens_x));
+    let pos_t = TensorOps::from_host(Dtype::F32, vec![t], &f32b(&pos_x));
+    let ids_t = TensorOps::from_host(
+        Dtype::F32,
+        vec![t],
+        &f32b(&ids.iter().map(|&v| v as f32).collect::<Vec<_>>()),
+    );
+    let bt_t = TensorOps::from_host(
+        Dtype::F32,
+        vec![1, io.bt.len()],
+        &f32b(&io.bt.iter().map(|&b| b as f32).collect::<Vec<_>>()),
+    );
+    let kv = KvBuffers {
+        k_cache: io.kc.clone(),
+        v_cache: io.vc.clone(),
+        slots: slots_t.clone(),
+        kv_lens: lens_t.clone(),
+        block_tables: bt_t,
+        int8: None,
+    };
+    // QSA 步表：单请求、t 行 query、物理页链 = 草稿链
+    // **计时（2026-12-13 W28）**：这一步是 O(页表) 的 host 重建 + 9 个 H2D 小张量，
+    // 每轮草稿链跑 2~4 次 ⇒ 长上下文下是 propose 的主要 host 税。探针只是个 tag。
+    let t_qsa_build = std::time::Instant::now();
+    let step_qsa = crate::exec::qsa::QsaStep::build(
+        io.qcfg,
+        &[last_pos + 1],
+        &[0, t],
+        &[io.bt.as_slice()],
+        io.gmax,
+    )?;
+    crate::exec::mrec("spec.qsa.build.draft", t_qsa_build.elapsed());
+    let tables = step_qsa.tables();
+    let mut ctx = ForwardCtx::minimal(t);
+    ctx.kind = if t == 1 {
+        StepKind::Decode
+    } else {
+        StepKind::Prefill
+    };
+    ctx.pos = Some(&pos_t);
+    ctx.kv = Some(&kv);
+    ctx.kv_slots = Some(&slots_t);
+    ctx.kv_lens = Some(&lens_t);
+    ctx.qsa_tables = Some(&tables);
+    ctx.qsa_cache = Some(&io.qsa);
+    ctx.rope = Some(st.rope);
+    ctx.env = st.env;
+    // 路由专家的**第二份 bank**（缺 = MoE 层响亮毒化）
+    ctx.paged = st.mtp.paged_layer();
+    // e = emb(t)，h = 种子/接力；前向 = front → 一层 Qwen4 → head_mix
+    let e = st.q4.embed().forward(&ids_t, &ctx);
+    let out = st.mtp.forward_streams(h, &e, &ctx)?;
+    if out.y.is_poisoned() {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "Qwen4 MTP: 前向毒化（base={base} t={t}）—— \
+                 多为缺 ctx.kv/qsa_cache/qsa_tables/专家 bank"
+            ),
+        });
+    }
+    if out.y.shape()[0] != t {
+        return Err(ModelError::EngineInvariant {
+            what: format!("Qwen4 MTP: y 行数 {} ≠ 步长 {t}", out.y.shape()[0]),
+        });
+    }
+    if !want_token {
+        // 只要 KV：单根 = res_hc（顺带把整条前向跑完）
+        let roots: [&TensorOps; 1] = [&out.h];
+        let ts_ev = std::time::Instant::now();
+        let blks =
+            owl_models::interpreters::eval_ops_multi_scoped_env(&roots, face, st.env, st.tp).await?;
+        crate::exec::mrec("spec.qwen4mtp.eval.kvonly", ts_ev.elapsed());
+        return Ok((Vec::new(), blks[0].clone()));
+    }
+    // **只把末行喂 lm_head**（一段行的末位 = 最新预测位）：头是 Q6_K 全词表
+    // （≈340 MB 权重），m 行的 MMVQ 是逐行重读 ⇒ 少一行就少一整趟权重读。
+    // ⚠️ `out.y` 的行宽是 **hidden**（不是 `io.cols = hc*hidden`）——
+    // 用 cols 算偏移会越过块尾（实测 `launch-arg: byte_offset=376832 >
+    // block_len=98304`，98304 = 24×2048×2 = y 块）。
+    let yw = out.y.shape()[1];
+    let last_y = out.y.slice_view((t - 1) * yw, vec![1, yw]);
+    // **子集头**（在时）只给子集行打分：0.61 ms → ~0.1 ms（Strata 同款）。
+    // 读回的是**子集下标**，`row_to_id` 映回 token id（未命中子集 = 该 token
+    // 永远草不出来，接受侧仍用 target 全表 ⇒ 正确性不变）。
+    let (logits, n_rows) = match sub {
+        Some(s) => {
+            use owl_models::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+            let xq = gguf_quant_act_f16(&last_y, 1, s.k);
+            let y = expert_gguf_gemm(
+                &s.bank,
+                s.ty,
+                &s.off,
+                None,
+                &xq,
+                1,
+                s.rows,
+                s.k,
+                s.k,
+                1,
+                0,
+                s.rows,
+            );
+            (y, s.rows)
+        }
+        None => (st.q4.embed().lm_head_matmul(&last_y, &st.env.gguf), io.vocab),
+    };
+    let tok_op = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
+    // 两出口一次求值：本步草稿 + res_hc（下一步的接力）
+    let roots: [&TensorOps; 2] = [&tok_op, &out.h];
+    let ts_ev = std::time::Instant::now();
+    let blks =
+        owl_models::interpreters::eval_ops_multi_scoped_env(&roots, face, st.env, st.tp).await?;
+    crate::exec::mrec("spec.qwen4mtp.eval", ts_ev.elapsed());
+    if blks.len() != 2 {
+        return Err(ModelError::EngineInvariant {
+            what: format!("Qwen4 MTP: 根数 {} ≠ 2", blks.len()),
+        });
+    }
+    let mut buf = vec![0u8; 4];
+    let ts_rd = std::time::Instant::now();
+    face.dtoh(&blks[0], &mut buf).await?;
+    face.free(&[blks[0].id]).await?;
+    crate::exec::mrec("spec.qwen4mtp.read", ts_rd.elapsed());
+    // ⚠️ `argmax_f32idx` 输出 **F32 承载的 id 值**（不是 u32 位型）——
+    // 按 u32 位型读会得到 0x44EF0000 这类"浮点比特当 id"的垃圾草稿
+    // （2026-12-13 W20 实测：drafts=[1156349952] = f32 1912.0）。
+    let idx = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u32;
+    let tok = match sub {
+        Some(s) => *s
+            .row_to_id
+            .get(idx as usize)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!(
+                    "Qwen4 MTP: 子集下标 {idx} 越界（子集 {} 行；argmax 槽宽错？）",
+                    s.row_to_id.len()
+                ),
+            })?,
+        None => idx,
+    };
+    Ok((vec![tok], blks[1].clone()))
+}
+
+/// **prefill 期是否把提示词灌进草稿 KV**（`(h_p, x_{p+1}) @ p+1`）。
+///
+/// 代价 = MTP 层整 chunk 前向（生产档 MoE 走 grouped Q5_K）。
+/// **A/B 定谳（2026-12-13，4080 / 3 长度 ×1 轮）**：
+///
+/// | | prefill | AL | decode |
+/// |---|---|---|---|
+/// | 关 | 3657 / 4899 / 5763 | 0.78 | 140.5 |
+/// | **开**（生产） | 3334 / 4462 / 4971（**−10%**） | **0.82~0.88** | **149.7** |
+///
+/// ⇒ 放弃 10% prefill 换 7% decode（decode 是主线）。要两全 = 给 MTP 的 Q5_K
+/// 开 MMA 档（grouped 标量档只有 4 TFLOPS，见施工计划 §38.10-3）。
+const QWEN4_MTP_PREFILL_EXTEND: bool = true;
+
+impl<D: DeviceClient> crate::engine::RankDev<D> {
+    /// **prefill 的草稿 KV 物化**（`(h_p, x_{p+1}) @ p+1`，逐 chunk）。
+    ///
+    /// `h` = 本 chunk 的 `mtp_h`（`[rows, hc*H]`），`ids` = chunk 的 token
+    /// （`h` 的第 i 行配对 `ids[i+1]`）⇒ 写 **rows-1** 行
+    /// （位置 `base+1 ..= base+rows-1`）。
+    ///
+    /// ⚠️ **本版不接跨 chunk 接力**（llama.cpp 的 `pending_h`）：末 chunk 的末行
+    /// 交给 `propose_first`，但中间 chunk 的末行没人配对 ⇒ 每个 chunk 边界缺 1 行
+    /// （位置 `base`）。影响 = 每 chunk 1 个 4-token 压缩组（chunk=2048 时 ≤0.2%），
+    /// 已入档（施工单 §38.6 偏差）；要补齐得把"上一 chunk 末行 + 本 chunk 首 token"
+    /// 拼成一行先写。
+    pub(crate) async fn qwen4_mtp_extend_chunk(
+        &mut self,
+        bank: &mut crate::session::Store,
+        sid: u64,
+        d: &Qwen4MtpDrafter,
+        h: &Bytes,
+        rows: usize,
+        ids: &[u32],
+        base: usize,
+    ) -> Result<()> {
+        if !QWEN4_MTP_PREFILL_EXTEND || rows < 2 {
+            return Ok(());
+        }
+        if ids.len() < rows {
+            return Err(ModelError::EngineInvariant {
+                what: format!("Qwen4 MTP extend: ids {} < rows {rows}", ids.len()),
+            });
+        }
+        let (q4, mtp) = d.parts()?;
+        let mut io = qwen4_draft_io(&self.pool, d)?
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP extend: 草稿池缺席".into(),
+            })?;
+        // 页链：覆盖到 base+rows-1（含）⇒ token 数 = base+rows
+        io.bt = crate::draft::mtp::chain::table_for_session(
+            bank,
+            self.spec_rt.mtp_ring(),
+            io.page,
+            sid,
+            base + rows,
+        )?;
+        let t = rows - 1;
+        let h_view = TensorOps::of_block(h.id, io.dtype, vec![t, io.cols]);
+        let env = self.spec_rt.draft_env();
+        let rope = self.boot.rope.clone();
+        let tp = self.boot.tp.clone();
+        let st = DraftStep {
+            q4,
+            mtp,
+            env,
+            rope: &rope,
+            tp: tp.as_ref(),
+        };
+        // ── ① **洞行播种**（位置 `base`，2026-12-13 修）──────────────────────
+        //
+        // 位置 `base` 的草稿 KV 行需要 `(h_{base-1}, x_base)` 配对：
+        // * 首 chunk(base=0)：`h_{-1}` 不存在（llama.cpp 同样从 pos=1 起链）；
+        // * 后续 chunk：上一 chunk 的末行 h 不在本函数手里（跨 chunk 接力未做）。
+        //
+        // **旧实现直接跳过这一行 ⇒ 它永远是池里上一任页的内容**（草稿链页在会话
+        // 之间复用，池只在 boot 期清零）。草稿的 attention 按 `lens = pos+1`
+        // 把这一行**读进去**，脏值量级又随 boot 的页分配顺序变 ⇒
+        // **同一 prompt/深度下 AL 跨 boot 不可复现**（实测 0.869 vs 0.947，
+        // 而目标输出逐位相同 ⇒ 不确定的只是草稿）。
+        //
+        // 这里用 `h = 0` 给它播种：确定性、量级同分布（首 chunk 的 h_{-1} 本来就是 0），
+        // 且只需一行（t=1、`want_token=false`，多一次 K/V 写 + 一次 MTP 前向）。
+        // 正解 = 跨 chunk 接力（llama.cpp `pending_h`，W24 待办）：把上一 chunk
+        // 末行 h 与本 chunk 首 token 拼成一行，届时本步可以删掉。
+        let zero_h = TensorOps::zeros(io.dtype, vec![1, io.cols]);
+        // ── ①a **新链起点：把 indexer 的 carry 尾巴清零**（2026-12-13）────
+        //
+        // `qsa_mtp` 的 `carry/carry_len`（跨 chunk raw-K tail，`[S,3,idx_dim]`）
+        // 是**池内常驻小账**：boot 时清零，但**跨会话复用**（per seq 槽）。
+        // 不清就继承上一任会话的尾 K ⇒ 索引器选出不同的压缩组 ⇒ 草稿不同。
+        // 实测同 boot 内同一 prompt：先跑代码 0.932、再跑中文后变 0.882
+        // （目标输出逐位不变 ⇒ 脏的只是草稿）；跨 boot 的 0.932/0.855 同源。
+        //
+        // 判据 = **本会话的草稿链是新建的**（`mtp_block_table` 为空）：此时草稿
+        // 与上一任会话没有任何关系，carry 必须从 0 起步；显式会话的第二轮起
+        // 保留链（carry 是上一轮的尾，本来就该继承）。
+        let fresh_chain = bank
+            .session(sid)
+            .map(|s| s.mtp_block_table.is_empty())
+            .unwrap_or(true);
+        if fresh_chain {
+            // `compressed`（[nb, states, 1, idx_dim] 的压缩组键）同样是池内常驻、
+            // 逐页复用：本会话只写自己覆盖到的组，未覆盖的组是上一任会话的键 ⇒
+            // indexer 的选择会受污染。新链起点整片清零（256 KB 量级，一次 memset）。
+            for t in [&io.qsa.carry_len, &io.qsa.carry, &io.qsa.compressed] {
+                crate::exec::zero_pool_block(
+                    self.graphs.session.face_mut(),
+                    t,
+                    "qwen4-mtp/carry",
+                )
+                .await?;
+            }
+            crate::exec::mcnt("prefill.mtp.extend.fresh", 1);
+        }
+        let (_tok_hole, res_hole) = draft_steps(
+            self.graphs.session.face_mut(),
+            &st,
+            &io,
+            None,
+            &zero_h,
+            &ids[0..1],
+            base,
+            false,
+        )
+        .await?;
+        self.graphs.session.face_mut().free(&[res_hole.id]).await?;
+        crate::exec::mcnt("prefill.mtp.extend.hole", 1);
+        // ── ② 本 chunk 的 `(h_p, x_{p+1}) @ p+1` ────────────────────────────
+        let (_tok, res) = draft_steps(
+            self.graphs.session.face_mut(),
+            &st,
+            &io,
+            None,
+            &h_view,
+            &ids[1..rows],
+            base + 1,
+            false,
+        )
+        .await?;
+        // 这一发的 res_hc 没人消费（extend 只要 KV 落盘）
+        let face = self.graphs.session.face_mut();
+        face.free(&[res.id]).await?;
+        crate::exec::mcnt("prefill.mtp.extend.rows", t as u64);
+        Ok(())
+    }
+}

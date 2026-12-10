@@ -3,6 +3,7 @@
 //! 方法挂在 `Engine`；私有辅助仍在父模块 `exec::spec`。
 
 use super::*;
+use crate::draft::{Drafter, RoundSpec};
 
 impl<D: DeviceClient> crate::running::Engine<D> {
     /// **回卷到 state@(pos + rows)**（spec 轮内唯一折叠口；§9.1(6)a）。
@@ -151,7 +152,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let face = self.device.dev.graphs.session.face_mut();
         // 这些根是 **副作用根**（核就地写 GDN 池），没人读返回值；必须走
         // side-effect 口径把根也归还，否则每轮 fold 都把根挂在 Turn(t) 名下
-        // （N8：marlin/dflash_select/narrow 残块的主因）。
+        // （N8：marlin/选择器图/narrow 残块的主因）。
         owl_models::interpreters::eval_ops_side_effect_env(
             &refs,
             face,
@@ -240,7 +241,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         // **所有行共用同一张页表**(= 最后一行,尾部最长),只让 `kv_lens` 逐行
         // 变短。dense verify 本来就是 8 行同表 + 逐行 lens;逐行不同页表虽然
-        // v2 签名支持,但会把“尾部页边界”变成 8 份输入,且实测在 DFlash2
+        // v2 签名支持,但会把“尾部页边界”变成 8 份输入,且实测在草稿塔族的
         // 接受行上暴露错值。同表 + 逐行 lens 与 dense 路径同构。
         let last = pos.saturating_add(rows.saturating_sub(1));
         let (pages, _) = crate::exec::coverage::view_pages_at(
@@ -579,6 +580,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 }
                 // QSA carry 的 S = 并发序列数（单卡 = 1），不是 verify 行数：
                 // 8 行是同一序列的 q_len=8；页表只取一条链。
+                // **计时（2026-12-13 W28）**：`flat` 是整条页链拷贝，`build_metadata`
+                // 按整条序列建 k_work，而本轮只消费前 block.len() 条 ⇒ O(上下文) 的 host 税。
+                let t_qsa_meta = std::time::Instant::now();
                 let flat = bt8_f[..stride].to_vec();
                 let seq_lens: Vec<usize> = vec![pos + block.len()];
                 let qstart: Vec<usize> = vec![0, block.len()];
@@ -588,6 +592,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .map_err(|e| ModelError::EngineInvariant {
                     what: format!("QSA verify meta: {e}"),
                 })?;
+                crate::exec::mrec("spec.prep.qsa", t_qsa_meta.elapsed());
                 let pad = f32::from_bits(u32::MAX);
                 let mut wseq = vec![0.0f32; block.len()];
                 let mut wgroup = vec![0.0f32; block.len()];
@@ -1079,7 +1084,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         if base == 0 || !rt.lookup || max <= base {
             return Ok((base, None));
         }
-        let Some(p) = self.dflash_lookup_for_tail(&[])? else {
+        let Some(p) = self.lookup_for_tail(&[])? else {
             return Ok((base, None));
         };
         let cfg = lookup::LookupCfg::from_runtime(rt);
@@ -1137,53 +1142,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             d.truncate(depth);
             owl_shared::log_debug!("spec-round", "acquire pos={pos} src=stored");
             d
-        } else if self
-            .device
-            .dev
-            .spec_rt
-            .drafter
-            .as_ref()
-            .map(|d| d.as_dflash2().is_some())
-            .unwrap_or(false)
-        {
+        } else if let Some(d) = self.device.dev.spec_rt.drafter.clone() {
+            // **首轮草稿**（M4：族契约；族内自己决定种子、图回放与截断）
             let ts = std::time::Instant::now();
-            let lookup = self.dflash_lookup_for_tail(&[])?;
-            let mut d = self
-                .dflash_propose(token, pos, draft_pos, lookup.as_ref())
-                .await?;
-            d.truncate(depth); // depth ≤ 7(草稿恒 7 产;T 图定形 depth+1)
+            let spec = RoundSpec::first(token, pos, draft_pos, depth);
+            let plan = d.plan(&spec)?;
+            let out = Drafter::propose(&d, &mut *self, &spec, &plan).await?;
             spent = ts.elapsed();
-            owl_shared::log_debug!(
-                "spec-round",
-                "acquire target_pos={pos} draft_pos={draft_pos} src=eager"
-            );
-            d
-        } else if let Some(q4) = self
-            .device
-            .dev
-            .spec_rt
-            .drafter
-            .as_ref()
-            .and_then(|d| d.qwen4_mtp_arc())
-        {
-            // **Qwen4 内建 MTP 的首轮**：吃 prefill 末 chunk 的 `mtp_h` 末行
-            // （=`h@(pos-1)`）配对 anchor ⇒ 真草稿（llama.cpp `pending_h` catch-up）。
-            // 缺种子（整段命中前缀缓存等）⇒ 显式降级 = anchor 重复。
-            let ts = std::time::Instant::now();
-            let d = self.qwen4_mtp_propose_first(q4, token, pos).await?;
-            spent = ts.elapsed();
-            d
-        } else if self.device.dev.spec_rt.has_drafter() {
-            let ts = std::time::Instant::now();
-            self.propose_first(token, pos, depth).await?;
-            spent = ts.elapsed();
-            self.ingress
-                .tspec()?
-                .spec_drafts_host
-                .take()
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "propose_first 未产出草稿(上游相位漂移)".into(),
-                })?
+            out.tokens
         } else {
             vec![token; depth] // Dumb:哑草稿 = anchor 重复
         };
@@ -1203,7 +1169,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             }
         }
         if self.device.dev.spec_rt.lookup && depth > 0 {
-            if let Some(p) = self.dflash_lookup_for_tail(&[])? {
+            if let Some(p) = self.lookup_for_tail(&[])? {
                 let cfg = crate::exec::lookup::LookupCfg::from_runtime(&self.device.dev.spec_rt);
                 let agree = p.valid > 0 && drafts.first() == p.tokens.first();
                 // **拉宽轮**（C 线 §6.2 移植）：本轮 depth 高于标称档时，草稿源
@@ -1225,5 +1191,117 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             }
         }
         Ok((drafts, spent))
+    }
+
+    /// verify 块前向(E5-M2b):prefill 通道 T = 块长(base = F,FI 表四件套
+    /// 同款)。双树求值:树一 = last_hidden(根块存活返回 —— extend 同迭代
+    /// 消费);树二 = lm_head → 逐行 argmax → 行栈(引用树一根)。返回
+    /// (各行 argmax = 各位置贪心提名,hidden 块 [t, hidden];调用方在
+    /// extend 后显式 free)。
+    /// **eager verify(回滚/重放路)** —— 双 rank 镜像(P2.1-c):设备半在
+    /// [`crate::engine::RankDev::verify_forward_dev`];单卡档 = 原路(零分支)。
+    /// `pos_delta` = VLM m-RoPE 偏移(只加 rope pos;KV slots/lens 用 `base`)。
+    pub(crate) async fn verify_forward(
+        &mut self,
+        block: &[u32],
+        base: usize,
+        gdn_slot: usize,
+        want_logits: bool,
+        pos_delta: i64,
+    ) -> Result<(Vec<u32>, owl_iface::contract::Bytes, Option<Vec<f32>>)> {
+        let bt_chain = {
+            let act = self.ingress.active_turn()?;
+            let s = self
+                .memory
+                .bank
+                .session_opt(act.session_id)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("verify_forward: 会话 {:#x} 不在账", act.session_id),
+                })?;
+            s.block_table.clone()
+        };
+        // P1.1 词表切:切档 ⇒ 两 rank 都读半表行(rank0 host 拼接);
+        // 未切档 = 调用方原值(peer 那份 D2H 不付)。
+        // 实效判据 = 本 rank logits 宽 < 全量(不读意图位;在借用之前取)。
+        let head_split = self.device.head_split_active();
+        let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+        let want_logits = want_logits || head_split;
+        let half_vocab = dev.boot.model.logits_vocab();
+        let out = match peer {
+            None => {
+                dev.verify_forward_dev(block, base, gdn_slot, want_logits, &bt_chain, pos_delta)
+                    .await?
+            }
+            Some(p) => {
+                // 两半都校验(纪律:`join2` 等另一半到底,吞错 = 挂住)
+                let bt_p = bt_chain.clone();
+                let peer_fut = async move {
+                    let r = p
+                        .verify_forward_dev(block, base, gdn_slot, want_logits, &bt_p, pos_delta)
+                        .await;
+                    if let Err(ref e) = r {
+                        owl_shared::log_error!("spec-mirror", "peer verify_forward 失败: {e}");
+                    }
+                    r
+                };
+                let (r0, r1) = crate::exec::join2(
+                    dev.verify_forward_dev(
+                        block,
+                        base,
+                        gdn_slot,
+                        want_logits,
+                        &bt_chain,
+                        pos_delta,
+                    ),
+                    peer_fut,
+                )
+                .await;
+                let (_, _, lg1) = r1?;
+                let (ids0, hid0, lg0) = r0?;
+                if head_split {
+                    // 半表行 → 全表行(rank0 低半 ++ rank1 高半),再按全表重算
+                    // 每行 argmax —— 设备 ids 在切档下是**局部** index,不可用。
+                    let (a, b) = match (lg0, lg1) {
+                        (Some(a), Some(b)) => (a, b),
+                        _ => {
+                            return Err(owl_iface::contract::ModelError::EngineInvariant {
+                                what: "词表切 verify_forward:半表行缺席(镜像/读面不一致)".into(),
+                            })
+                        }
+                    };
+                    let full = crate::running::concat_head_rows(&a, &b, half_vocab)?;
+                    let v = dev.boot.model.vocab_size();
+                    if full.len() < block.len() * v {
+                        return Err(owl_iface::contract::ModelError::EngineInvariant {
+                            what: format!(
+                                "词表切 verify_forward:全表行尺寸不符 {} < {}×{}",
+                                full.len(),
+                                block.len(),
+                                v
+                            ),
+                        });
+                    }
+                    let ids: Vec<u32> = (0..block.len())
+                        .map(|r| {
+                            full[r * v..(r + 1) * v]
+                                .iter()
+                                .enumerate()
+                                .fold((0usize, f32::NEG_INFINITY), |a, (i, &x)| {
+                                    if x > a.1 {
+                                        (i, x)
+                                    } else {
+                                        a
+                                    }
+                                })
+                                .0 as u32
+                        })
+                        .collect();
+                    (ids, hid0, Some(full))
+                } else {
+                    (ids0, hid0, lg0)
+                }
+            }
+        };
+        Ok(out)
     }
 }

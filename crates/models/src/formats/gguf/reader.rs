@@ -571,6 +571,13 @@ impl Gguf {
             .willneed((self.data_offset + t.offset) as usize, t.nbytes as usize);
     }
 
+    /// **丢弃一个张量的页缓存**（`madvise(DONTNEED)`；只用于"已拷进匿名内存"的场合）。
+    pub fn dontneed(&self, ix: usize) {
+        let t = &self.tensors[ix];
+        self.map
+            .dontneed((self.data_offset + t.offset) as usize, t.nbytes as usize);
+    }
+
     /// 该张量区间的 resident 页占比（`mincore`；warm 时跳过预取）。
     pub fn resident_ratio(&self, ix: usize) -> f32 {
         let t = &self.tensors[ix];

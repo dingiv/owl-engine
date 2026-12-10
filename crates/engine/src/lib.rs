@@ -38,6 +38,7 @@
 // **对外路径一个字都没变**:下面的 `pub use` 把域内模块重新挂回 crate 根
 // —— 原来平铺时的 `crate::xxx` 与 `owl_engine::xxx` 全部继续有效。
 // 归拢是**物理整理**,不是接口改版。
+pub(crate) mod draft; // 草稿器族面(M1: MTP 与 DFlash 分道)
 pub(crate) mod exec;
 mod graph; // 图治理:plan(三态编排)+ fleet(图族账)
 mod io; // I/O 执行面(S1:store 只出计划,真正的 DMA/文件动作在这里)

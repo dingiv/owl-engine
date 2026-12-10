@@ -374,7 +374,6 @@ pub mod ple;
 pub mod qsa;
 
 pub mod coverage;
-pub mod draft;
 pub mod draft_text;
 /// **E4 接入面(声明;未实现)**——见 `docs/arch/三流事件序-设计与迁移.md` §6
 #[allow(dead_code)] // E4 声明面(未接线;见模块头:全部 Err(未实现),调用即响亮拒 ⇒ 不静默)
@@ -390,7 +389,6 @@ pub mod mtp_window;
 pub mod prefill_chunk;
 pub mod proposal_q;
 /// **Qwen4 内建 MTP**（`blk.N.nextn.*`）的草稿步（W20/W5）
-pub mod qwen4_mtp;
 pub mod spec;
 
 /// 本轮块指纹（仅执行域内部使用）。

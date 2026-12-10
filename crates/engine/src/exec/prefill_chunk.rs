@@ -1137,14 +1137,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     }
                 }
             }
-            if self
-                .spec_rt
-                .drafter
-                .as_ref()
-                .map(|d| d.as_mtp().is_some())
-                .unwrap_or(false)
-                && t > 1
-            {
+            if crate::draft::mtp::prefill::needs_extend(&self.spec_rt, t) {
                 // prefill extend(E5-M5):本 chunk 行 0..T-1 的 mtp KV
                 // (行 T-1 的配对需下一 chunk 首 token,由其 extend 补;
                 // 末位 P-1 由首轮 propose_first 的 extend 行补)
@@ -1262,12 +1255,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // DFlash2 的 propose 自带 anchor hidden，不读 prefill 末行。
                 // 旧实现按 `drafter.is_some()` 保留 ⇒ DFlash2 每轮漏一块
                 // [1, hidden]（N4 `owl_narrow_strided_f16`）。
-                let is_mtp = self
-                    .spec_rt
-                    .drafter
-                    .as_ref()
-                    .map(|d| d.as_mtp().is_some())
-                    .unwrap_or(false);
+                let is_mtp = crate::draft::mtp::prefill::present(&self.spec_rt);
                 if is_mtp {
                     seed_keep = Some(hb);
                 } else {
@@ -1516,14 +1504,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         .await?;
                         mrec("dflash.encode", t_de.elapsed());
                     }
-                } else if self
-                    .spec_rt
-                    .drafter
-                    .as_ref()
-                    .map(|d| d.as_mtp().is_some())
-                    .unwrap_or(false)
-                    && t > 1
-                {
+                } else if crate::draft::mtp::prefill::needs_extend(&self.spec_rt, t) {
                     let ts = std::time::Instant::now();
                     let sid = host.sid;
                     let bank = host.bank_mut()?;

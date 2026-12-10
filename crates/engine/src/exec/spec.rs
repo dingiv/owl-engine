@@ -1,6 +1,5 @@
 //! spec 轮机器(execute_spec_round)+ 块表写 + GDN 快照
 use super::*;
-use crate::spec_runtime::DraftHead as _;
 
 mod batch;
 mod round;
@@ -194,6 +193,29 @@ fn cand_row_block(all: &[f32], ti: usize, rows_per: usize, total_rows: usize) ->
     Ok(v)
 }
 
+/// **草稿对齐探针**（accept 之后、emit 之前）：drafts vs 目标验证行逐位对照。
+///
+/// 附近命中(`drafts[i]==ids[i±1]`) = 位移对齐 bug；全散 = 分布质量。
+/// 只在 `[probes] dflash_probe` / `draft_trace` 开时出声（诊断面，生产零开销）。
+pub(crate) fn log_draft_alignment(
+    probes: crate::running::StepProbes,
+    drafts: &[u32],
+    ids: &[u32],
+    depth: usize,
+    pos: usize,
+) {
+    if !(probes.dflash_probe || probes.draft_trace) {
+        return;
+    }
+    let hits = draft_alignment_hits(drafts, ids, depth);
+    owl_shared::log_debug!(
+        "spec-probe",
+        "pos={pos} ids={:?} {}",
+        &ids[..depth.min(ids.len())],
+        hits.join(" ")
+    );
+}
+
 /// 单 turn spec 轮的**准备半**（快照/草稿/verify 输入账）。批 verify 会先对
 /// 两个 turn 各跑一次本函数，再统一做 target verify。
 pub(crate) struct SpecPrepared {
@@ -204,7 +226,6 @@ pub(crate) struct SpecPrepared {
     depth: usize,
     gdn_slot: usize,
     sid: u64,
-    dflash_graph_ok: bool,
     vlm_delta: i64,
     rope_delta: i64,
     t0: Option<std::time::Instant>,
@@ -372,7 +393,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
 
 /// 草稿对齐探针的纯格式化：**空/短 drafts 不许越界**。
 /// 2026-11-29 外部服务 `draft_trace=true` 实测空 drafts panic（len=0 index=0）。
-fn draft_alignment_hits(drafts: &[u32], ids: &[u32], depth: usize) -> Vec<String> {
+pub(crate) fn draft_alignment_hits(drafts: &[u32], ids: &[u32], depth: usize) -> Vec<String> {
     (0..depth.min(drafts.len()))
         .map(|i| {
             let near = if i > 0 && i <= ids.len() && drafts[i] == ids[i - 1] {

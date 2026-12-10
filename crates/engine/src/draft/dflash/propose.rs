@@ -1,8 +1,16 @@
-//! DFlash2 草稿：propose 图 / 编码 / lookup。
+//! **DFlash2 的 propose 面**：eager propose / 单图 round / lookup / 编码。
 //!
-//! 方法挂在 `Engine`；私有辅助仍在父模块。
+//! M3（2026-12-14）从 `exec/draft/propose.rs` 整块搬入（判据/算式逐字未动）。
 
-use super::*;
+use owl_iface::contract::{DeviceClient, Dtype, ModelError};
+use owl_models::module::{ForwardCtx, KvBuffers};
+use owl_models::TensorOps;
+use crate::spec_runtime::DraftHead as _;
+
+use super::PendingPropose;
+use crate::exec::lookup::LookupProposal;
+use crate::exec::{mcnt, mrec};
+use crate::Result;
 
 impl<D: DeviceClient> crate::running::Engine<D> {
     /// DFlash2 propose 单图一轮(E5-DF4):输入槽装填(tokens/anchor/
@@ -33,7 +41,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 顺带撤掉了 prof 档原来的"排水 + 发射后两次 sync"三拆：它把上一轮残余算进
     /// propose，还让"提前发射与 fold 重叠"失效（prof 档因此比生产档慢）。现只计时
     /// 不排水 ⇒ prof 档 ≡ 生产档，`spec.propose.launch`/`.harvest` 分开记账。
-    pub(in crate::exec) async fn dflash_propose_launch(
+    pub(crate) async fn dflash_propose_launch(
         &mut self,
         m: usize,
         target_pos: usize,
@@ -64,7 +72,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     ///
     /// `dflash_propose_launch` 开头有全局排干 ⇒ 这里的 D2D 与 propose 的回放
     /// 同流有序，不需要额外的 host 同步。
-    pub(in crate::exec) async fn stage_propose_taps(
+    pub(crate) async fn stage_propose_taps(
         &mut self,
         ring: usize,
         depth: usize,
@@ -118,7 +126,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     }
 
     /// **⑦ 的两段式（二）：收割**（读两半候选 → select → lookup 融合）。
-    pub(in crate::exec) async fn dflash_propose_harvest(
+    pub(crate) async fn dflash_propose_harvest(
         &mut self,
         p: PendingPropose,
         lookup: Option<&LookupProposal>,
@@ -137,7 +145,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         r
     }
 
-    pub(in crate::exec) async fn dflash_graph_round(
+    pub(crate) async fn dflash_graph_round(
         &mut self,
         m: usize,
         target_pos: usize,
@@ -151,7 +159,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         self.dflash_graph_round_harvest(p, lookup).await
     }
 
-    pub(in crate::exec) async fn dflash_graph_round_launch(
+    pub(crate) async fn dflash_graph_round_launch(
         &mut self,
         m: usize,
         target_pos: usize,
@@ -359,7 +367,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         })
     }
 
-    pub(in crate::exec) async fn dflash_graph_round_harvest(
+    pub(crate) async fn dflash_graph_round_harvest(
         &mut self,
         p: PendingPropose,
         lookup: Option<&LookupProposal>,
@@ -427,7 +435,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .collect();
             // C3 一次性口径提示:请求关掉截断 ⇒ spec 的 p 仍是 top-32 候选口径
             if !self.device.dev.spec_rt.q_cfg_warned()
-                && q_cfg.topk >= super::proposal_q::CAND
+                && q_cfg.topk >= crate::exec::proposal_q::CAND
                 && q_cfg.topp >= 1.0
             {
                 owl_shared::log_warn!(
@@ -439,7 +447,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 );
                 self.device.dev.spec_rt.mark_q_cfg_warned();
             }
-            let mut q = super::proposal_q::DraftQ::from_scores(super::proposal_q::QInput {
+            let mut q = crate::exec::proposal_q::DraftQ::from_scores(crate::exec::proposal_q::QInput {
                 scores: &scores,
                 cand: &cand_u,
                 depth,
@@ -453,10 +461,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 floor: self.device.dev.spec_rt.q_floor(),
             })?;
             // C3 观测面:请求截断草稿支撑的程度(>0 正常;持续很大 = 草稿头分布很平)
-            super::mcnt("spec.q.trunc", q.truncated_steps() as u64);
-            super::mcnt("spec.q.drop_ppm", (q.dropped_mass() * 1e6) as u64);
+            mcnt("spec.q.trunc", q.truncated_steps() as u64);
+            mcnt("spec.q.drop_ppm", (q.dropped_mass() * 1e6) as u64);
             let before = q.drafts().to_vec();
-            self.apply_dflash_lookup(q.drafts_mut(), lookup);
+            self.apply_lookup(q.drafts_mut(), lookup);
             let after = q.drafts().to_vec();
             for (i, (&a, &b)) in before.iter().zip(after.iter()).enumerate() {
                 if a != b {
@@ -468,82 +476,18 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             return Ok(d);
         }
         let mut drafts: Vec<u32> = out.iter().map(|&v| v as u32).collect();
-        self.apply_dflash_lookup(&mut drafts, lookup);
+        self.apply_lookup(&mut drafts, lookup);
         self.ingress.tspec()?.spec_q_host = None;
         Ok(drafts)
     }
 
-    /// DFlash2 lookup 融合(草稿头;depth 截断)。仅 `lookup` 开启时由调用方传入。
-    pub(in crate::exec) fn apply_dflash_lookup(
-        &self,
-        drafts: &mut [u32],
-        lookup: Option<&LookupProposal>,
-    ) {
-        let Some(p) = lookup else { return };
-        let k = self.device.dev.spec_rt.depth().min(drafts.len());
-        if k == 0 {
-            return;
-        }
-        if fuse_lookup(
-            &mut drafts[..k],
-            p,
-            LookupCfg::from_runtime(&self.device.dev.spec_rt),
-        ) {
-            mcnt("spec.lookup.hit", 1);
-        }
-    }
 
-    /// **suffix 接管草稿头**（§21 步 1；二选一档）：`lookup_skip_propose` 开启
-    /// 且后缀**强匹配**（`match_len >= nstrong`）⇒ 直接返回铺满 `depth` 位的
-    /// 宿主侧草稿，调用方不再收割 DFlash2（省 `read_sel` 的 D2H 等待）。
-    ///
-    /// **propose 图仍照常发射**：草稿 KV 链由它的 `enc` 段逐轮物化，跳过发射
-    /// 会给后续 propose 的窗口写出洞（`dflash_graph_round_launch` 的 enc 机制）。
-    /// 未命中/未开档 = None ⇒ 旧路（含既有融合）。
-    pub(in crate::exec) fn suffix_takeover_drafts(
-        &self,
-        lookup: Option<&LookupProposal>,
-        depth: usize,
-    ) -> Option<Vec<u32>> {
-        if !self.device.dev.spec_rt.lookup_skip_propose {
-            return None;
-        }
-        let p = lookup?;
-        let cfg = LookupCfg::from_runtime(&self.device.dev.spec_rt);
-        p.is_strong(cfg).then(|| p.full_drafts(depth))
-    }
 
-    /// 当前请求的 token 历史 = `prompt_ids + out`(out 末位 = 当前 token) + 本轮 verify 块 `tail`(首轮空;轮末 = `toks` = ids[0..=m],末位 bonus)。
-    /// 只在 `[spec] lookup = true` 且 DFlash2 档调用。
-    pub(in crate::exec) fn dflash_lookup_for_tail(
-        &self,
-        tail: &[u32],
-    ) -> Result<Option<LookupProposal>> {
-        if !self.device.dev.spec_rt.lookup {
-            return Ok(None);
-        }
-        let t0 = std::time::Instant::now();
-        let act = self.ingress.active_turn()?;
-        // lookup 也只吃文本影子序列：图片占位不参与 n-gram。
-        let mut hist = Vec::with_capacity(act.draft_text_ids.len() + act.out.len() + tail.len());
-        hist.extend_from_slice(&act.draft_text_ids);
-        hist.extend_from_slice(&act.out);
-        hist.extend_from_slice(tail);
-        let k = self.device.dev.spec_rt.depth();
-        let cfg = LookupCfg::from_runtime(&self.device.dev.spec_rt);
-        mcnt("spec.lookup.rounds", 1);
-        let p = suffix_lookup(&hist, k, cfg);
-        if let Some(p) = &p {
-            mcnt("spec.lookup.match", p.match_len as u64);
-        }
-        mrec("spec.lookup", t0.elapsed());
-        Ok(p)
-    }
 
     /// DFlash2 propose(E5-DF3):噪声块 [anchor, MASK×7] @ pos..pos+7,
     /// 草稿 KV 窗口 [0, pos+8)(前缀 pos 行已物化 + 自块 8 行直读)。
     /// 返回 (草稿 host 表, 观测面块)。首轮(pos = fed)与轮末同式。
-    pub(in crate::exec) async fn dflash_propose(
+    pub(crate) async fn dflash_propose(
         &mut self,
         anchor: u32,
         target_pos: usize,
@@ -986,7 +930,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // AR，单边重跑会与 peer 失步挂住（2026-10-23 实测）。首轮/无图档
         // 走旧的「目标抽样 == draft」等价式；图档在 `dflash_graph_round`
         // 用同图输出的 scores/topk 建 q。
-        self.apply_dflash_lookup(&mut out, lookup);
+        self.apply_lookup(&mut out, lookup);
         self.ingress.tspec()?.spec_q_host = None;
         if self.boot.probes.dflash_probe || self.boot.probes.draft_trace {
             owl_shared::log_debug!(
@@ -1009,9 +953,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 覆盖至下一空位,bonus 行不编 = 前缀未初始化读 = NaN 塌缩
     /// (sglang 靠上轮噪声行 0 残写覆盖同槽;owl 显式编,语义同)。
     /// 下轮重编行 0 幂等(同 token 同位确定性同值)。
-    pub(in crate::exec) async fn dflash_encode(
+    pub(crate) async fn dflash_encode(
         &mut self,
-        d2: &std::sync::Arc<owl_models::layers::dflash2::DFlash2Draft>,
+        d2: &owl_models::layers::dflash2::DFlash2Draft,
         taps: &[owl_iface::contract::Bytes],
         m: usize,
         draft_pos: usize,

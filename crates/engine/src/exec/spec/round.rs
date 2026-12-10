@@ -3,11 +3,11 @@
 //! 方法挂在 `Engine`；私有辅助仍在父模块 `exec::spec`。
 
 use super::*;
+use crate::draft::{Drafter, RoundSpec};
 
 /// **A3 短族 propose 的紧急开关**（2026-12-14）：`true` = 后缀预测接管时，
 /// 轮末 MTP propose 只跑 `extend`（chain = 0），草稿由 suffix 铺满。
 /// 预测判据是纯函数 `LookupProposal::takeover_expected`（单测锚）。
-/// 翻 `false` 就回到旧行为（每轮都跑满链步），不需要动 profile。
 const PROPOSE_SHORT: bool = true;
 
 impl<D: DeviceClient> crate::running::Engine<D> {
@@ -32,15 +32,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         let sid = self.ingress.active_turn()?.session_id;
         let draft_pos = self.ingress.active_turn()?.draft_text_pos();
-        // 并发档：每草稿 ring 各有一张 propose/select 图（K/V 叶在捕获期
-        // 烘成该 ring 的独立块），按本 turn 的 GDN 行选；不再有“ring0 才走图、
-        // ring1 落 eager”的第二套路径。
-        let dflash_graph_ok = self
-            .device
-            .dev
-            .graphs
-            .dflash_for(self.ingress.active_turn()?.gdn_slot)
-            .is_some();
         if grew {
             let ts_bt = std::time::Instant::now();
             self.write_bt(sid).await?;
@@ -201,7 +192,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             depth,
             gdn_slot,
             sid,
-            dflash_graph_ok,
             vlm_delta,
             rope_delta,
             t0,
@@ -258,7 +248,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             depth,
             gdn_slot,
             sid,
-            dflash_graph_ok,
             vlm_delta: _,
             rope_delta,
             t0,
@@ -316,7 +305,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 单流与合批混在一起。
         let t_finish0 = std::time::Instant::now();
         let t_acc0 = std::time::Instant::now();
-        // **M2 的单流路径不需要任何镜像**：slot 0 的 fold/dflash 绑的就是 `verify`
+        // **M2 的单流路径不需要任何镜像**：slot 0 的 fold 绑的就是 `verify`
         // 本体（见 `verify_slot(_, 0)`）。此前那套 `copy_verify_slot_to_ring` 权宜已删。
 
         // ④ 接受(A11):采样档 = **抽-比式**;贪心档 = 原式(argmax 比对)
@@ -338,7 +327,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .map(|row| crate::sampler::distribution_of_cands(row, &sampler_cfg))
                     .collect();
                 let (m, emitted, bonus) = match proposal_q.as_ref() {
-                    // **DFlash2 拒绝采样**(2026-10-31 合流):q 路径需要的是
+                    // **拒绝采样**(2026-10-31 合流):q 路径需要的是
                     // "目标分布"本身,而稀疏 p 的支撑 ⊆ top-20 ⊆ 设备 top-32
                     // ⇒ 候选行足以给出逐项相同的 p,不再强制回读整行 logits
                     // (单卡采样此前因此实实在在地多付 ~10ms/轮)。
@@ -357,7 +346,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         }
                         (m, emitted, bonus)
                     }
-                    // 非 DFlash2(MTP/Dumb):旧「目标抽样 == draft」等价式。
+                    // 无 q 路径(MTP/Dumb):旧「目标抽样 == draft」等价式。
                     //
                     // 罚历史**只吃已提交 token**(2026-11-03 定谳):先把 live+1 行
                     // 全抽出来(每行都看**轮前**同一个 `hist`,不被前面几行的抽样
@@ -399,6 +388,25 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         vocab
                     )));
                 }
+                // **响亮告警（2026-12-14）**：图是按 `[sampling] mode=greedy` 捕获的
+                // ⇒ 没有 `cand` 候选槽，于是采样请求退回**整行 logits 路**（每轮
+                // D2H 4 MB + 全程 reshape）。实测代价 +2.4 ms/轮（verify 10.75→12.95、
+                // accept 0.002→1.44）。这不是错误值，只是**静默变慢** —— 生产采样档
+                // 应把 `[sampling] mode = "sampling"` 写进 profile（图会多捕 cand 槽，
+                // 只贵 0.2 ms/轮）。只吼一次，避免刷屏。
+                {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static ONCE: AtomicBool = AtomicBool::new(true);
+                    if ONCE.swap(false, Ordering::Relaxed) {
+                        owl_shared::log_warn!(
+                            "spec",
+                            "请求带采样(temp/top_p)但本档图按 greedy 捕获(无 cand 槽) ⇒ \
+                             本轮起走整行 logits 路，每轮约 +2.4ms。\
+                             修法 = profile 写 `[sampling] mode = \"sampling\"` \
+                             （cand 槽只贵 0.2ms/轮）"
+                        );
+                    }
+                }
                 if let Some(q) = proposal_q.as_ref() {
                     // NInfer 路线：min(1,p/q) 接受；拒绝时从 max(p-q,0) 抽 correction。
                     let (m, emitted, bonus) = super::proposal_q::accept_rejection(
@@ -418,7 +426,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     }
                     (m, emitted, bonus)
                 } else {
-                    // 非 DFlash2（MTP/Dumb）：旧「目标抽样 == draft」等价式。
+                    // 无 q 路径（MTP/Dumb）：旧「目标抽样 == draft」等价式。
                     //
                     // 罚历史两处都收口(2026-11-03):①每行抽样都看**轮前**同一个
                     // `hist`(旧实现边抽边 push ⇒ 第 i 行看到前 i-1 行的抽样,口径错);
@@ -495,7 +503,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // `spec.recent_*`(与本计数无关,不受影响)。
         mcnt("spec.sample.rounds", 1);
         mcnt("spec.sample.accepted", m as u64);
-        // **边际名次探针**（只在 `dflash_walk` 消融臂记账；2026-11-03 S0 第二量具）：
+        // **边际名次探针**（只在走格消融臂记账；2026-11-03 S0 第二量具）：
         //
         // 目标在第 0 个草稿位选中的 token（`emitted[0]`；m=0 时它就是 bonus =
         // 目标自己的抽样）在草稿**边际候选表**里的名次。
@@ -589,7 +597,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 t.adaptive_full_rounds = 0;
             }
         }
-        // B4 自适应降级态机(§6.24;DFlash2 专属 —— 同步机制走 dflash encode)
+        // B4 自适应降级态机(§6.24;草稿塔族专属 —— 同步机制走它的 encode)
         // 2026-10-12 深夜重放 + 滚动 AL 窗口:连击 streak 会被"偶发 m=1"
         // 破解(随机域 AL≈1.1 时 9.3 t/s 案),窗口均值 < 盈亏线即降级
         // **相位细分（2026-12-12 拆账）**：accept 本体（采样/接受判定）到此为止
@@ -798,17 +806,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // P0 修(2026-10-12):降级态在 emit 循环前定格 —— 预算/EOS 会在
         // 循环内 complete()(active 被取走),循环后触 tspec() = panic
         // mcnt("spec.pos.last", ...) 在 metrics 段(pos+m+1 gauge)
-        // 对齐探针(E5-DF3 AL=0 排查):drafts vs 目标验证行逐位对照 ——
-        // 附近命中(drafts[i]==ids[i±1]) = 位移对齐 bug;全散 = 分布质量
-        if self.boot.probes.dflash_probe || self.boot.probes.draft_trace {
-            let hits = draft_alignment_hits(&drafts, &ids, depth);
-            owl_shared::log_debug!(
-                "dflash-probe",
-                "pos={pos} ids={:?} {}",
-                &ids[..depth.min(ids.len())],
-                hits.join(" ")
-            );
-        }
+        // 对齐探针(E5-DF3 AL=0 排查)：判据与落点收在 `spec::log_draft_alignment`
+        super::log_draft_alignment(self.boot.probes, &drafts, &ids, depth, pos);
 
         // pos = 本轮入口位置(接受前)。带上它 ⇒ 不用 `step_profile`(会加
         // ~30ms/轮同步读、实测把 AL 从 2.90 抬到 4.54)也能画 AL-vs-position。
@@ -866,34 +865,30 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let act = self.ingress.active_turn()?;
             act.out.len().saturating_add(toks.len()) >= act.max_new
         };
-        // **S3：单 turn 兜底** —— propose 图读自己的输入槽，把本 ring 单 verify
-        // 图的 taps 拷进去（批轮由 `stage_batch_all` 直接拷批图行组）。
-        if !batch && dflash_graph_ok {
-            self.stage_propose_taps(gdn_slot, depth).await?;
-        }
+        // **S3：单 turn 兜底**（taps 拷进 propose 输入槽）已收进族内 `launch`：
+        // 骨架不再知道"taps"是什么（批轮的 tap 行组由 `stage_batch_all` 预先 stage）。
         // **⑦-a 提前发射 + 收割前移**（2026-11-03 发射 / 2026-11-27 收割前移）：
         // propose 只吃 verify 的 taps 与本轮 anchor，与 ⑥ 的 fold（写主池）无
         // 数据依赖。发射后**立刻收割**（D2H 事件在 fold 之前记入 ⇒ 只等 propose），
         // 随后 fold/emit/prep 在 GPU 上排成连续流水；旧形态在 fold 之后收割，
         // 事件只能等 fold 跑完（同流 FIFO）⇒ 白丢一段。
-        let mut early_propose = if !round_done_early
-            && !degraded_now
-            && dflash_graph_ok
-            && self
-                .device
-                .dev
-                .spec_rt
-                .drafter
-                .as_ref()
-                .map(|d| d.as_dflash2().is_some())
-                .unwrap_or(false)
-        {
-            let ts = std::time::Instant::now();
-            let p = self
-                .dflash_propose_launch(m, pos, draft_pos, toks[m])
-                .await?;
-            t_propose += ts.elapsed();
-            Some(p)
+        // **族句柄**（Arc 副本：避免 `spec_rt` 的不可变借与下面 `&mut self` 打架）。
+        // 骨架从这里起只认 `Drafter` 契约，不再分族。
+        let drafter = self.device.dev.spec_rt.drafter.clone();
+        let early_propose = if !round_done_early && !degraded_now {
+            match drafter.as_ref() {
+                None => None,
+                Some(d) => {
+                    let spec = RoundSpec::round(toks[m], pos, draft_pos, depth, &toks)
+                        .with_batch(batch);
+                    let plan = d.plan(&spec)?;
+                    let ts = std::time::Instant::now();
+                    // 族返回 None = 本族不走两段式（MTP 两族）：⑦ 里一段式 propose
+                    let p = Drafter::launch(d, &mut *self, &spec, &plan).await?;
+                    t_propose += ts.elapsed();
+                    p.map(|p| (plan, p))
+                }
+            }
         } else {
             None
         };
@@ -902,7 +897,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 再收割。propose 的 GPU 执行与 fold 的 host 工作重叠，少付一段
         // 纯等待（实测 propose.harvest 1.84ms/轮）。
         let mut early_drafts: Option<Vec<u32>> = None;
-        let mut early_pending = early_propose.take();
+        let mut early_pending = early_propose;
         // **Qwen4 MTP 的 ⑦-a 试过并撤回**（2026-12-13 W20）：草稿图与 fold 同在
         // COMPUTE 流 ⇒ fold 之后收割等的是 **fold 的 GPU 时长**（实测 read 1.05→1.21 ms，
         // 反而更贵）。真要藏这段得用 side stream + event，`DeviceClient` 没有该接口。
@@ -927,7 +922,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 生产默认：并发/第二路保守走 eager fold；`[probes] force_eager_fold`
         // 是 fold 路径恒等门的开关（把两条路分开跑、逐 token 对比）。
         // **2026-11-25 现状**：`fold_path_identity_gate` 已证 **单流**下
-        // `fold 图` ≡ `eager fold`（27B / DFlash2 d7 / 2 段 × 48 tok，逐 token），
+        // `fold 图` ≡ `eager fold`（27B / d7 / 2 段 × 48 tok，逐 token），
         // 且 fold 图 1.0ms vs eager 11.0ms（10×）。但**合批路径**用 fold 图仍会让
         // 文本退化（eager 正常）⇒ 批路径另有隐患（同一次 boot 里连做两次 fold +
         // 两次 stage 的交错）。在把门扩到「两会话并发」并修好之前，并发/第二路
@@ -1102,31 +1097,23 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // **不读 `sel`** ⇒ 省掉 read_sel 的 D2H 等待。propose 图照常跑完（草稿
         // KV 链由它的 enc 段物化），下一轮 `stage_propose_taps` 覆写输入槽前
         // 会按 `propose_unharvested` 标记先同步。
-        if let Some(p) = early_pending.take() {
-            let lookup = self.dflash_lookup_for_tail(&toks)?;
-            if let Some(d) = self.suffix_takeover_drafts(lookup.as_ref(), depth) {
-                self.device.dev.spec_rt.mark_propose_unharvested();
-                mcnt("spec.lookup.takeover", 1);
-                // 接管轮的接受账（AL_takeover = takeover_acc / takeover；与全局
-                // rounds/tokens 相减即可得另一条路的 AL）——调 nmin 的判据。
-                mcnt("spec.lookup.takeover_acc", m as u64);
-                if let Some(l) = lookup.as_ref() {
-                    mcnt("spec.lookup.takeover_match", l.match_len as u64);
-                }
-                self.ingress.tspec()?.spec_drafts_host = Some(d.clone());
-                early_drafts = Some(d);
-            } else {
-                let ts = std::time::Instant::now();
-                let d = self.dflash_propose_harvest(p, lookup.as_ref()).await?;
-                t_propose += ts.elapsed();
-                self.ingress.tspec()?.spec_drafts_host = Some(d.clone());
-                early_drafts = Some(d);
-            }
+        if let Some((plan, p)) = early_pending.take() {
+            let d = drafter
+                .as_ref()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "早发射的 propose 现场没有族句柄（草稿器中途消失？）".into(),
+                })?;
+            let spec = RoundSpec::round(toks[m], pos, draft_pos, depth, &toks).with_batch(batch);
+            let ts = std::time::Instant::now();
+            let out = Drafter::harvest(d, &mut *self, p, &spec, &plan).await?;
+            t_propose += ts.elapsed();
+            self.ingress.tspec()?.spec_drafts_host = Some(out.tokens.clone());
+            early_drafts = Some(out.tokens);
         }
 
-        // ⑦ extend + propose(同迭代消费 verify hidden;产出下轮草稿
-        // host 账)。DFlash2 = encode + 噪声块 propose;图态 = 桶 m 一发
-        // (MTP);eager fallback = propose_round(MTP)。
+        // ⑦ extend + propose(同迭代消费 verify hidden;产出下轮草稿 host 账)。
+        // **族的内部实现**（encode+噪声块 / 图桶一发 / eager）由 `Drafter::propose` 决定，
+        // 骨架只负责"何时调、怎么记账"。
         // **预算尽则不再 propose**:tail 轮的 target 只算到 live 行，
         // 未算的 tap 行不能给下一轮满 W 草稿；此轮已是末轮，直接省掉。
         let round_done = {
@@ -1138,154 +1125,18 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 注)。恢复轮(`degraded_now = false`)照常产 —— 下一轮正好接上。
         if !round_done && !degraded_now {
             if early_drafts.is_none() {
-                // MTP / eager / 无图路径：DFlash2 图态已在上面提前发射并收割。
-                // DFlash2 lookup 草稿:历史 = prompt_ids + out(含当前 token)
-                // + 本轮 verify 块 `toks`(ids[0..=m];末位 bonus 是下一轮 anchor)。
-                let lookup = self.dflash_lookup_for_tail(&toks)?;
-                let d2_arc7 = self
-                    .device
-                    .dev
-                    .spec_rt
-                    .drafter
-                    .as_ref()
-                    .and_then(|d| d.dflash2_arc());
-                if let Some(d2) = d2_arc7 {
+                // **一段式 propose**（首轮/图缺席/非两段式族）：族内自己决定
+                // 图桶还是 eager、要不要编码草稿 KV、要不要截断。
+                if let Some(d) = drafter.as_ref() {
                     let ts = std::time::Instant::now();
-                    // E5-DF4:图态(单图一轮 encode+propose);图降级才走 eager 路
-                    if dflash_graph_ok {
-                        let d = self
-                            .dflash_graph_round(m, pos, draft_pos, toks[m], lookup.as_ref())
-                            .await?;
-                        t_propose += ts.elapsed();
-                        self.ingress.tspec()?.spec_drafts_host = Some(d);
-                    } else {
-                        // **本 turn 的 ring 图**（2026-11-26）：taps 必须来自本 turn 的
-                        // verify 图，否则 eager dflash 臂会读别的 turn 的 taps。
-                        let taps: Vec<owl_iface::contract::Bytes> =
-                            (0..self.device.dev.spec_rt.tap_count())
-                                .map(|i| {
-                                    self.device
-                                        .dev
-                                        .graphs
-                                        .verify_slot(depth, 0)
-                                        .ok_or_else(|| ModelError::EngineInvariant {
-                                            what: format!(
-                                            "dflash 模式要求 verify 图(taps 输出; ring={gdn_slot})"
-                                        ),
-                                        })?
-                                        .output_block(&format!("tap{i}"))
-                                        .ok_or_else(|| ModelError::EngineInvariant {
-                                            what: format!("tap{i} 输出槽缺席(草稿档位不一致)"),
-                                        })
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                        self.dflash_encode(&d2, &taps, m, draft_pos).await?;
-                        let fp = pos + m + 1;
-                        let draft_fp = draft_pos + m + 1;
-                        let bonus = toks[m];
-                        let d = self
-                            .dflash_propose(bonus, fp, draft_fp, lookup.as_ref())
-                            .await?;
-                        if (self.boot.probes.dflash_probe || self.boot.probes.draft_trace)
-                            && self.device.dev.spec_rt.rounds() < 3
-                        {
-                            let toks_txt = self.boot.tok.decode(&d);
-                            owl_shared::log_debug!(
-                                "dflash-probe",
-                                "pos={fp} bonus={bonus} drafts={d:?} txt={toks_txt:?}"
-                            );
-                        }
-                        t_propose += ts.elapsed();
-                        self.ingress.tspec()?.spec_drafts_host = Some(d);
-                    }
-                } else if let Some(q4) = self
-                    .device
-                    .dev
-                    .spec_rt
-                    .drafter
-                    .as_ref()
-                    .and_then(|d| d.qwen4_mtp_arc())
-                {
-                    // **Qwen4 内建 MTP**（W20/W5）：extend 步（+ depth>1 的链步）
-                    // 直接吃 verify 图的 `mtp_h` 槽；无 propose 图（先跑通 L0）。
-                    //
-                    // **A3 短族**（2026-12-14，抄 Strata `skip_draft_for_lookup`）：
-                    // 后缀对**本轮提交后的尾巴**强命中 ⇒ 下一轮草稿会被 suffix 整块
-                    // 接管（`acquire_drafts` 的同一条谓词）⇒ 本轮只跑 extend（写草稿
-                    // KV 链 + 1 次子集头），不跑链步。预测判据 = 同一个纯函数
-                    // `LookupProposal::takeover_expected`；预测错只丢一轮 AL。
-                    // 宽窗口轮不适用：它的 draft 铺面由 `plan_round_window` 的提案
-                    // 负责，且草稿源路径只有标称档那么多位（旧 C 同款分家）。
-                    // 开关 = `spec.lookup_skip_propose`（与 DFlash2 的接管共用一个
-                    // 旋钮：两族都在"后缀就是草稿源"时才允许跳过草稿计算）。
-                    let widened = depth > self.device.dev.spec_rt.depth();
-                    let pred_takeover = PROPOSE_SHORT
-                        && !widened
-                        && self.device.dev.spec_rt.lookup_skip_propose
-                        && lookup.as_ref().is_some_and(|p| {
-                            crate::exec::lookup::LookupProposal::takeover_expected(
-                                crate::exec::lookup::LookupCfg::from_runtime(
-                                    &self.device.dev.spec_rt,
-                                ),
-                                p,
-                            )
-                        });
-                    // **宽窗口档的链步也归零**（C 线 §6.2 移植）：被 lookup 拉宽的
-                    // 轮，草稿全部由后缀供，跑链步（每步一次完整草稿层前向）纯属
-                    // 白算。宽轮必须由后缀铺面 —— `acquire_drafts` 的 `wide_ok` 与
-                    // 这里同一个谓词；提案意外缺席时退化"重复首枚"（只丢一轮 AL）。
-                    let short = pred_takeover || widened;
-                    if pred_takeover {
-                        mcnt("spec.propose.short_takeover", 1);
-                    }
-                    if widened {
-                        mcnt("spec.propose.wide_short", 1);
-                    }
-                    let ts = std::time::Instant::now();
-                    let mut d = self
-                        .qwen4_mtp_propose_round(q4, m, &toks, pos, depth, short)
-                        .await?;
+                    let spec = RoundSpec::round(toks[m], pos, draft_pos, depth, &toks)
+                        .with_hidden(&hidden)
+                        .with_batch(batch);
+                    let plan = d.plan(&spec)?;
+                    let out = Drafter::propose(d, &mut *self, &spec, &plan).await?;
                     t_propose += ts.elapsed();
-                    if short {
-                        // 短族只出了 1 枚真草稿 ⇒ 用**同一份提案**铺满 depth 位；
-                        // 提案意外缺席时退化"重复那一个 token"（下一轮 verify 照常拒，
-                        // 绝不留洞）。独立 tag：与宽档回退分开计数（2026-12-14 教训：
-                        // 共用 tag 会读不出到底谁触发）。
-                        d = match lookup
-                            .as_ref()
-                            .filter(|p| p.valid > 0)
-                            .map(|p| p.full_drafts(depth))
-                        {
-                            Some(v) => v,
-                            None => {
-                                mcnt("spec.propose.short", 1);
-                                let t = d.first().copied().unwrap_or(toks[m]);
-                                vec![t; depth]
-                            }
-                        };
-                    }
-                    self.ingress.tspec()?.spec_drafts_host = Some(d);
-                } else if self.device.dev.graphs.has_propose(depth) {
-                    let ts = std::time::Instant::now();
-                    let d = self.propose_graph_step(m, &toks, pos, depth).await?;
-                    t_propose += ts.elapsed();
-                    self.ingress.tspec()?.spec_drafts_host = Some(d);
-                } else if self.device.dev.spec_rt.has_drafter() {
-                    let ts = std::time::Instant::now();
-                    let nd = self.propose_round(&hidden, m, &toks, pos, depth).await?;
-                    t_propose += ts.elapsed();
-                    // 块 → host(轮首消费;块即焚)
-                    let mut buf = vec![0u8; 4 * depth];
-                    {
-                        let face = self.device.dev.graphs.session.face_mut();
-                        face.dtoh(&nd, &mut buf).await?;
-                        face.free(&[nd.id]).await?;
-                    }
-                    self.ingress.tspec()?.spec_drafts_host = Some(
-                        buf.chunks_exact(4)
-                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
-                            .collect(),
-                    );
+                    self.ingress.tspec()?.spec_drafts_host = Some(out.tokens);
+
                 }
             }
         } else {

@@ -439,3 +439,82 @@ mod tests {
         assert!(!strong.is_strong(strict));
     }
 }
+
+// ===========================================================================
+// 引擎侧接线（共享草稿源：后缀 lookup 与族无关，stored/MTP/DFlash 都吃）
+// ===========================================================================
+impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
+    // (`mcnt`/`mrec` 是本模块新增接线用到的记账；保持与 exec 其它处同源)
+    /// **本轮的 suffix lookup 提案**（历史 = 文本影子 + out + 本轮块）。
+    ///
+    /// 搬家：2026-12-14 M4 从 `draft/dflash/propose.rs` 收上来（此前叫
+    /// `dflash_lookup_for_tail`）——后缀命中与草稿族无关，不该住在某一族里。
+    /// 当前请求的 token 历史 = `prompt_ids + out`(out 末位 = 当前 token) + 本轮 verify 块 `tail`(首轮空;轮末 = `toks` = ids[0..=m],末位 bonus)。
+    /// 只在 `[spec] lookup = true` 且 DFlash2 档调用。
+    pub(crate) fn lookup_for_tail(
+        &self,
+        tail: &[u32],
+    ) -> crate::Result<Option<LookupProposal>> {
+        if !self.device.dev.spec_rt.lookup {
+            return Ok(None);
+        }
+        let t0 = std::time::Instant::now();
+        let act = self.ingress.active_turn()?;
+        // lookup 也只吃文本影子序列：图片占位不参与 n-gram。
+        let mut hist = Vec::with_capacity(act.draft_text_ids.len() + act.out.len() + tail.len());
+        hist.extend_from_slice(&act.draft_text_ids);
+        hist.extend_from_slice(&act.out);
+        hist.extend_from_slice(tail);
+        let k = self.device.dev.spec_rt.depth();
+        let cfg = LookupCfg::from_runtime(&self.device.dev.spec_rt);
+        crate::exec::mcnt("spec.lookup.rounds", 1);
+        let p = suffix_lookup(&hist, k, cfg);
+        if let Some(p) = &p {
+            crate::exec::mcnt("spec.lookup.match", p.match_len as u64);
+        }
+        crate::exec::mrec("spec.lookup", t0.elapsed());
+        Ok(p)
+    }
+
+    /// **草稿头融合**（强命中直接覆盖；共享，族无关）。
+    /// DFlash2 lookup 融合(草稿头;depth 截断)。仅 `lookup` 开启时由调用方传入。
+    pub(crate) fn apply_lookup(
+        &self,
+        drafts: &mut [u32],
+        lookup: Option<&LookupProposal>,
+    ) {
+        let Some(p) = lookup else { return };
+        let k = self.device.dev.spec_rt.depth().min(drafts.len());
+        if k == 0 {
+            return;
+        }
+        if fuse_lookup(
+            &mut drafts[..k],
+            p,
+            LookupCfg::from_runtime(&self.device.dev.spec_rt),
+        ) {
+            crate::exec::mcnt("spec.lookup.hit", 1);
+        }
+    }
+
+    /// **后缀接管**（强命中时整块铺满草稿；`lookup_skip_propose` 档）。
+    /// **suffix 接管草稿头**（§21 步 1；二选一档）：`lookup_skip_propose` 开启
+    /// 且后缀**强匹配**（`match_len >= nstrong`）⇒ 直接返回铺满 `depth` 位的
+    /// 宿主侧草稿，调用方不再收割 DFlash2（省 `read_sel` 的 D2H 等待）。
+    ///
+    /// **propose 图仍照常发射**：草稿 KV 链由它的 `enc` 段逐轮物化，跳过发射
+    /// 会给后续 propose 的窗口写出洞（`dflash_graph_round_launch` 的 enc 机制）。
+    /// 未命中/未开档 = None ⇒ 旧路（含既有融合）。
+    pub(crate) fn suffix_takeover_drafts(
+        &self,
+        lookup: Option<&LookupProposal>,
+        depth: usize,
+    ) -> Option<Vec<u32>> {
+        if !self.device.dev.spec_rt.lookup_skip_propose {
+            return None;
+        }
+        let p = lookup?;
+        let cfg = LookupCfg::from_runtime(&self.device.dev.spec_rt);
+        p.is_strong(cfg).then(|| p.full_drafts(depth))
+    }
+}

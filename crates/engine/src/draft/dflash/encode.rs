@@ -1,14 +1,17 @@
-//! 草稿器面(DFlash2 单图 encode+propose / eager / MTP 链 / verify 前向)
-use super::lookup::{fuse_lookup, suffix_lookup, LookupCfg, LookupProposal};
-use super::mtp_ring::MtpRingPlan;
-use super::mtp_window::{MtpWindowCfg, MtpWindowPlan};
-use super::*;
-use crate::session::Store;
-use crate::spec_runtime::DraftHead as _;
-use owl_models::ModelError;
+//! **DFlash2 的 encode 面**（tap 根块延迟队列 + prefill encode）+ 两段式 propose 的
+//! `PendingPropose` 现场。M3（2026-12-14）从 `exec/draft.rs` 整块搬入。
+//!
+//! 这里只放"把 prefill 的 hidden 编码进草稿 KV"和"两段式现场"两件事；
+//! propose 单图/选择器在 `propose.rs` / `round.rs`。
 
-mod propose;
-mod round;
+use owl_iface::contract::{DeviceClient, Dtype, ModelError};
+use owl_models::module::KvBuffers;
+use owl_models::TensorOps;
+
+use owl_models::module::ForwardCtx;
+
+use crate::spec_runtime::DraftHead as _;
+use crate::Result;
 
 /// **两段式 propose 的现场**（发射 → 收割之间携带的最小事实集）。
 ///
@@ -16,40 +19,16 @@ mod round;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingPropose {
     /// 本轮 bonus（= 下一轮 anchor + lookup 融合的锚）
-    bonus: u32,
+    pub(crate) bonus: u32,
     /// depth（非切档路的 `sel` 前缀长度）
-    depth: usize,
+    pub(crate) depth: usize,
     /// 采样档（决定是否读 scores/topk 建 q）
-    sampler_on: bool,
-    q_cfg: crate::sampler::SamplerCfg,
-    q_seed: u64,
+    pub(crate) sampler_on: bool,
+    pub(crate) q_cfg: crate::sampler::SamplerCfg,
+    pub(crate) q_seed: u64,
     /// 下一轮的 fed 位（= pos + m + 1）
-    fp: usize,
+    pub(crate) fp: usize,
 }
-
-/// MTP 链页表:线性档向 `leg_mtp` 领页;T5 ring 档只生成固定容量映射表。
-///
-/// `ring.table(pages)` 的值是**物理环页号**；调用方仍按绝对位置
-/// `bt[p/page] * page + p%page` 取 slot，所以写核/读核不需要第二套
-/// 地址语义。ring 档不再调用 `ensure_for_len`，也不向 leg_mtp 归还。
-pub(in crate::exec) fn mtp_table_for_session(
-    bank: &mut crate::session::Store,
-    ring: Option<MtpRingPlan>,
-    page: usize,
-    sid: u64,
-    cover: usize,
-) -> Result<Vec<u32>> {
-    if let Some(ring) = ring {
-        let pages = cover.div_ceil(page.max(1));
-        let table = ring.table(pages);
-        bank.commit_mtp_table(sid, table.clone())?;
-        Ok(table)
-    } else {
-        // MTP 腿 cache=Off ⇒ 纯分配；长度由 generation_target 配对覆盖。
-        bank.ensure_mtp_for_len(sid, cover)
-    }
-}
-
 impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// **DFlash2 encode 的延迟上限**（token；2026-11-13）。
     ///
@@ -284,129 +263,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         Ok(())
     }
 
-    pub(crate) async fn prefill_extend(
-        &mut self,
-        bank: &mut Store,
-        sid: u64,
-        hid: &Bytes,
-        hid_width: usize,
-        t_rows: usize,
-        ids: &[u32],
-        base: usize,
-    ) -> Result<()> {
-        let t_all = std::time::Instant::now();
-        // DFlash2 早退(无链式 extend;草稿 KV 走 prefill_dflash_encode)
-        // —— 门必须先于 blocks_mtp 预留(mtp 账房非 mtp 模式 = 0 块)
-        if !self
-            .spec_rt
-            .drafter
-            .as_ref()
-            .map(|d| d.as_mtp().is_some())
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
-        let d = self.pool.geom.dims;
-        let page = self.pool.geom.page;
-        let bt = mtp_table_for_session(bank, self.spec_rt.mtp_ring(), page, sid, base + t_rows)?;
-        let (kc, vc) = self
-            .pool
-            .mtp_kv_leaf()
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: "MTP KV 池句柄缺席(draft 档位不一致)".into(),
-            })?;
-        let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
-        let tokens: Vec<u32> = ids[1..=t_rows].to_vec();
-        let tok_t = TensorOps::from_host(
-            Dtype::F32,
-            vec![t_rows],
-            &tokens
-                .iter()
-                .flat_map(|v| (*v as f32).to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-        let hid_view = TensorOps::of_block(hid.id, d.dtype, vec![t_rows, hid_width]);
-        let pos_t = TensorOps::from_host(
-            Dtype::F32,
-            vec![t_rows],
-            &f32b(&(base..base + t_rows).map(|p| p as f32).collect::<Vec<_>>()),
-        );
-        let slots_t = TensorOps::from_host(
-            Dtype::F32,
-            vec![t_rows],
-            &f32b(
-                &(base..base + t_rows)
-                    .map(|p| (bt[p / page] * page as u32 + (p % page) as u32) as f32)
-                    .collect::<Vec<_>>(),
-            ),
-        );
-        let lens_t = TensorOps::from_host(
-            Dtype::F32,
-            vec![t_rows],
-            &f32b(
-                &((base + 1)..=base + t_rows)
-                    .map(|p| p as f32)
-                    .collect::<Vec<_>>(),
-            ),
-        );
-        let cu_t = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t_rows as f32]));
-        let kv = owl_models::module::KvBuffers {
-            k_cache: kc.clone(),
-            v_cache: vc.clone(),
-            slots: slots_t.clone(),
-            kv_lens: lens_t.clone(),
-            block_tables: TensorOps::from_host(
-                Dtype::F32,
-                vec![1, bt.len()],
-                &f32b(&bt.iter().map(|&b| b as f32).collect::<Vec<_>>()),
-            ),
-
-            int8: None,
-        };
-        mrec("spec.extend.pre", t_all.elapsed());
-        let ts_eval = std::time::Instant::now();
-        let Some(mtp) = self.spec_rt.drafter.as_ref().and_then(|d| d.as_mtp()) else {
-            return Ok(()); // DFlash2 无链式 extend(草稿 KV 走 dflash_encode)
-        };
-        // MTP 链池是 F16；主 env 生产是 fp8，必须显式用草稿 env
-        // （否则 K0 写核选 fp8 变体，槽 2 的 F16 cache 当场 dtype 拒绝）。
-        let env = self.spec_rt.draft_env();
-        let root = mtp.extend_block(
-            &tok_t,
-            &hid_view,
-            &pos_t,
-            &kv,
-            &slots_t,
-            &lens_t,
-            &cu_t,
-            self.boot.model.embed(),
-            &self.boot.rope,
-            env,
-        );
-        // 原为 `_b`(弃值)—— 那正是漏点的形状:根块没人读也没人还
-        let (b, arena) = {
-            let face = self.graphs.session.face_mut();
-            owl_models::interpreters::eval_ops_scoped_env(
-                root.step(),
-                face,
-                env,
-                self.boot.tp.as_ref(),
-            )
-            .await?
-        };
-        mrec("spec.extend.eval", ts_eval.elapsed());
-        mrec("spec.extend", t_all.elapsed());
-        {
-            let face = self.graphs.session.face_mut();
-            // **根块一并无条件归还**:本路只在图外扩展草稿池槽,根的值**无人读**
-            // (只借它触发执行)—— 单根 scoped 的 root 不在 `arena` 候选里,
-            // 不显式还就是每轮一条的漏(turn 列爬坡的第二条指纹)。
-            let mut ids = arena;
-            ids.push(b.id);
-            face.free(&ids).await?;
-        }
-        Ok(())
-    }
 
     // ====================================================================
     // 取证探针(P1.5:仪表从 execute_decode 抽出;全部 probes 门控,

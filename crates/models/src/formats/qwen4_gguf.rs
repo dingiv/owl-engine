@@ -175,6 +175,13 @@ impl GgufSet {
         }
     }
 
+    /// **按名丢弃页缓存**（`MADV_DONTNEED`；配"匿名常驻副本"用）。
+    pub fn dontneed(&self, name: &str) {
+        if let Some((no, ix)) = self.by_name.get(name) {
+            self.shards[*no as usize].dontneed(*ix);
+        }
+    }
+
     /// 按名的**文件区间**（片号、文件偏移、字节数）：预取按片并行时用。
     pub fn tensor_span3(&self, name: &str) -> Option<(usize, usize, usize)> {
         let (no, ix) = self.by_name.get(name)?;

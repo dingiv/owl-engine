@@ -35,11 +35,12 @@ pub(crate) enum SpecMode {
 ///
 /// **只允许本模块与 [`DraftHead`] 的实现匹配它**;全仓其它位置一律走
 /// trait 方法(族 = 数据 `family()`,族专面 = 显式下探 `as_dflash2()/as_mtp()`)。
+#[derive(Clone)]
 pub(crate) enum Drafter {
     Mtp(Arc<owl_models::layers::mtp::MtpPredictor>),
     /// **Qwen4 内建 MTP**（`blk.40.nextn.*`，2026-12-13 W20）：草稿头住在主
     /// 模型里（`Qwen4Model.mtp`），本变体只持 `Arc<dyn CausalModel>` + 位数事实。
-    Qwen4Mtp(Arc<crate::exec::qwen4_mtp::Qwen4MtpDrafter>),
+    Qwen4Mtp(Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>),
     DFlash2(Arc<owl_models::layers::dflash2::DFlash2Draft>),
 }
 
@@ -75,10 +76,10 @@ pub(crate) trait DraftHead {
     }
     /// 族专面:**Qwen4 内建 MTP**（`blk.40.nextn.*`；与 27B 的 `MtpPredictor`
     /// 结构不同 ：4-stream HC + QSA + paged MoE）
-    fn as_qwen4_mtp(&self) -> Option<&crate::exec::qwen4_mtp::Qwen4MtpDrafter> {
+    fn as_qwen4_mtp(&self) -> Option<&crate::draft::qwen4_mtp::Qwen4MtpDrafter> {
         None
     }
-    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::exec::qwen4_mtp::Qwen4MtpDrafter>> {
+    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>> {
         None
     }
 }
@@ -115,13 +116,13 @@ impl DraftHead for Drafter {
             Drafter::Qwen4Mtp(_) | Drafter::DFlash2(_) => None,
         }
     }
-    fn as_qwen4_mtp(&self) -> Option<&crate::exec::qwen4_mtp::Qwen4MtpDrafter> {
+    fn as_qwen4_mtp(&self) -> Option<&crate::draft::qwen4_mtp::Qwen4MtpDrafter> {
         match self {
             Drafter::Qwen4Mtp(m) => Some(m),
             Drafter::Mtp(_) | Drafter::DFlash2(_) => None,
         }
     }
-    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::exec::qwen4_mtp::Qwen4MtpDrafter>> {
+    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>> {
         match self {
             Drafter::Qwen4Mtp(m) => Some(Arc::clone(m)),
             Drafter::Mtp(_) | Drafter::DFlash2(_) => None,
@@ -1032,7 +1033,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     }
                 );
                 let model = std::sync::Arc::clone(inp.model);
-                let d = crate::exec::qwen4_mtp::Qwen4MtpDrafter::new(model, inp.qwen4_mtp_h)?;
+                let d = crate::draft::qwen4_mtp::Qwen4MtpDrafter::new(model, inp.qwen4_mtp_h)?;
                 owl_shared::log_info!(
                     "boot",
                     "Qwen4 MTP 草稿头（内建 blk.nextn；h 出口 {} 列；spec depth={depth}）",

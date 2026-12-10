@@ -287,7 +287,9 @@ impl PleRuntime {
         out: &owl_iface::contract::Bytes,
         t: usize,
     ) -> Result<(), ModelError> {
+        let t_ids = std::time::Instant::now();
         let rows = self.row_ids(tokens, context)?;
+        crate::exec::mrec("spec.prep.ple.ids", t_ids.elapsed());
         if rows.len() != t * self.cfg.ngram_heads() {
             return Err(ModelError::Msg(format!(
                 "PLE emb_into: 行号数 {} ≠ T({t}) × heads({})",
@@ -302,7 +304,10 @@ impl PleRuntime {
                 out.len
             )));
         }
-        self.write_emb(face, &rows, out, t).await
+        let t_wr = std::time::Instant::now();
+        let r = self.write_emb(face, &rows, out, t).await;
+        crate::exec::mrec("spec.prep.ple.write", t_wr.elapsed());
+        r
     }
 
     /// 单发查表（`out` = f16 块；行数 = `t × heads`）。
@@ -323,10 +328,14 @@ impl PleRuntime {
             let n_ids = rows.len();
             let rb = t.row_bytes();
             let mut raw = vec![0u8; n_ids * rb];
+            let p_g = std::time::Instant::now();
             t.gather_blocks(rows, &mut raw)?;
+            crate::exec::mrec("spec.prep.ple.gather", p_g.elapsed());
             // **暂存复用**（boot 期已分配）：ids 只填一次，每步只传行字节。
             let st = t.staging_for(n_ids)?;
+            let p_h = std::time::Instant::now();
             face.htod_borrowed(&st.blocks, 0, &raw).await?;
+            crate::exec::mrec("spec.prep.ple.htod", p_h.elapsed());
             let out_t = TensorOps::of_block(out.id, Dtype::F16, vec![n_ids, dim]);
             let tbl_t = TensorOps::of_block(st.blocks.id, Dtype::U8, vec![st.cap_rows, rb]);
             let ids_t = TensorOps::of_block(st.ids.id, Dtype::F32, vec![st.cap_rows]);
@@ -341,9 +350,11 @@ impl PleRuntime {
                 .arg_i32(n_ids as i32)
                 .aux(&[t.ty().code() as usize, n_ids, dim])
                 .with_shape(Dtype::F16, vec![n_ids, dim]);
+            let p_e = std::time::Instant::now();
             owl_models::interpreters::eval_ops(&y, face)
                 .await
                 .map_err(|e| ModelError::Msg(format!("PLE(gguf) 解量化: {e}")))?;
+            crate::exec::mrec("spec.prep.ple.eval", p_e.elapsed());
             if owl_shared::env_reader::flag("OWL_PLE_TIMING") {
                 eprintln!(
                     "[ple-timing] n={n_ids} 行 {:.3} ms",

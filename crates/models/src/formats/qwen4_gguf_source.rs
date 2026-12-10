@@ -95,6 +95,34 @@ impl Qwen4GgufSource {
         Ok((t.rows(), inner, t.ty, inner / be * bb))
     }
 
+    /// **丢弃 PLE 表的文件页缓存**（常驻副本已就位后用；净内存不涨）。
+    pub fn ple_dontneed(&self) {
+        self.set.dontneed("per_layer_token_embd.weight");
+    }
+
+    /// **整表一次取**（PLE host gather 的热路径）：`(row_bytes, 全表字节)`。
+    ///
+    /// 为什么单独开这一口：`ple_rows_bytes` 每次调用都要 `set.tensor()` +
+    /// `tensor_bytes()` 各查一遍（名字解析 + 锁），而 gather 是**逐行**调它的
+    /// ⇒ 32 行 = 64 次查表 = 实测 **0.40 ms/步**（2026-12-13 W28 定谳：
+    /// `spec.prep.ple.gather` p50 0.403 ms，而搬的字节只有 32×72 = 2.3 KB）。
+    /// 表只读、整块在场 ⇒ 查一次、按行切片。
+    pub fn ple_table(&self) -> Result<(usize, &[u8]), ModelError> {
+        let (rows, _dim, _ty, row_bytes) = self.ple_facts()?;
+        let all = self
+            .set
+            .tensor_bytes("per_layer_token_embd.weight")
+            .ok_or_else(|| ModelError::Msg("Qwen4 GGUF: PLE 表无字节".into()))?;
+        let need = rows as usize * row_bytes;
+        if all.len() < need {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 GGUF: PLE 表字节 {} < 行×行宽 {need}",
+                all.len()
+            )));
+        }
+        Ok((row_bytes, all))
+    }
+
     /// **PLE 表的一段行字节**（`[lo, hi)`，零拷贝；供每步 host gather）。
     pub fn ple_rows_bytes(&self, lo: u64, hi: u64) -> Result<&[u8], ModelError> {
         let name = "per_layer_token_embd.weight";

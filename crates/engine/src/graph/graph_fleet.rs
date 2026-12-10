@@ -114,7 +114,7 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     pub qwen4_mtp: Vec<Option<GraphPlan<D>>>,
     /// **草稿步的子集头**（2026-12-13 W22；`None` = 用全表头）。
     /// 捕获期烘进 `qwen4_mtp` 图的闭包；eager 路从这里取。
-    pub qwen4_head_subset: Option<crate::exec::qwen4_mtp::DraftHeadSubset>,
+    pub qwen4_head_subset: Option<crate::draft::qwen4_mtp::DraftHeadSubset>,
 }
 /// **臂事实**(2026-10-19 审查):boot 自证行原先只报"**面**登记"(`FI 节点登记=true`),
 /// 而**臂**由 models 侧顺序决定 —— 两者可以不一致(实测:flavor `verify_fi=true`
@@ -641,7 +641,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
         }
         // ③b.3 **草稿子集头**（W22）：图捕获**之前**建好（图要把它烘进去）。
-        let mut qwen4_head_subset: Option<crate::exec::qwen4_mtp::DraftHeadSubset> = None;
+        let mut qwen4_head_subset: Option<crate::draft::qwen4_mtp::DraftHeadSubset> = None;
         if boot.spec.is_qwen4_mtp() {
             qwen4_head_subset =
                 Self::build_draft_head_subset(&mut session, &boot).await?;
@@ -3003,8 +3003,8 @@ impl<D: DeviceClient> GraphFleet<D> {
     async fn build_draft_head_subset(
         session: &mut GraphPlan<D>,
         boot: &FleetBoot<'_>,
-    ) -> Result<Option<crate::exec::qwen4_mtp::DraftHeadSubset>> {
-        use crate::exec::qwen4_mtp::{DraftHeadSubset, select_draft_vocab};
+    ) -> Result<Option<crate::draft::qwen4_mtp::DraftHeadSubset>> {
+        use crate::draft::qwen4_mtp::{DraftHeadSubset, select_draft_vocab};
         let q4 = match boot
             .model
             .as_any()
@@ -3138,7 +3138,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         boot: &FleetBoot<'_>,
         _t0: T,
         t: usize,
-        sub: Option<&crate::exec::qwen4_mtp::DraftHeadSubset>,
+        sub: Option<&crate::draft::qwen4_mtp::DraftHeadSubset>,
     ) -> Result<Option<GraphPlan<D>>> {
         let pool = boot.pool;
         let dims = boot.dims;

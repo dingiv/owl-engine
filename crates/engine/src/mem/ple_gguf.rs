@@ -33,13 +33,26 @@ pub(crate) struct GgufPleTable {
     dim: usize,
     row_bytes: usize,
     ty: owl_models::formats::gguf::GgmlTy,
+    /// **常驻副本**（`[store.ple] table="pinned"` 在 GGUF 档的真实语义）。
+    ///
+    /// 为什么必须有：GGUF 的 PLE 表只能 mmap，而 10.7 GiB 的**文件页**在内存
+    /// 压力下会被淘汰 —— 实测每轮 32 行的 gather 要 **0.19~2.3 ms**（同一二进制，
+    /// 随邻居占内存漂 12×），且一轮产生 ~40 次 **major fault**（`/proc/PID/stat`
+    /// 采样定谳），单次随机页触碰 112 µs（独立进程直读同文件实测）。
+    /// 拷进匿名内存 = 不可被页缓存回收（无 swap）⇒ 稳态 ~10 µs/轮。
+    /// `None` = 档位是 mmap / 内存不够 / 分配失败 ⇒ 退回 mmap 切片（行为同前）。
+    pinned: Option<Vec<u8>>,
     /// 设备暂存（**只增不减**；行数变大时重分配一次）。
     staging: std::sync::Mutex<Option<PleStaging>>,
 }
 
 impl GgufPleTable {
     /// 打开**首片**并核对表几何（`dim` = 期望的 `ple_embed_dim`）。
-    pub(crate) fn open(first_shard: &Path, dim: usize) -> Result<Self, ModelError> {
+    pub(crate) fn open(
+        first_shard: &Path,
+        dim: usize,
+        tier: owl_shared::config::PleTableTier,
+    ) -> Result<Self, ModelError> {
         let src = Qwen4GgufSource::open(first_shard)?;
         let (rows, got_dim, ty, row_bytes) = src.ple_facts()?;
         if dim != 0 && got_dim != dim {
@@ -65,14 +78,56 @@ impl GgufPleTable {
                 );
             }
         }
+        // **常驻化**（2026-12-13 W29）：`table="pinned"` 在 GGUF 档此前只有
+        // "mmap + 预热"，等于把热数据交给页缓存去淘汰。这里拷进匿名内存，
+        // 然后 `MADV_DONTNEED` 把文件页还给内核（净占用不变）。
+        // 门槛：MemAvailable ≥ 1.25× 表字节，否则**明确拒绝**（响亮，不静默 OOM）。
+        let mut pinned: Option<Vec<u8>> = None;
+        if tier == owl_shared::config::PleTableTier::Pinned {
+            let (rb, all) = src.ple_table()?;
+            let need = all.len();
+            let avail = mem_available_bytes().unwrap_or(0);
+            if (avail as f64) < need as f64 * 1.25 {
+                eprintln!(
+                    "[gguf-ple] ⚠ 常驻副本跳过: MemAvailable {:.1} GiB < 表 {:.1} GiB × 1.25 ⇒ 退回 mmap（每轮会有 major fault）",
+                    avail as f64 / (1u64 << 30) as f64,
+                    need as f64 / (1u64 << 30) as f64
+                );
+            } else {
+                let t = std::time::Instant::now();
+                let mut v: Vec<u8> = Vec::new();
+                match v.try_reserve_exact(need) {
+                    Ok(()) => {
+                        v.extend_from_slice(all);
+                        src.ple_dontneed();
+                        eprintln!(
+                            "[gguf-ple] 常驻副本 {:.2} GiB（匿名内存，行宽 {rb}B）/ {:.2}s",
+                            need as f64 / (1u64 << 30) as f64,
+                            t.elapsed().as_secs_f64()
+                        );
+                        pinned = Some(v);
+                    }
+                    Err(e) => eprintln!("[gguf-ple] ⚠ 常驻副本分配失败({e}) ⇒ 退回 mmap"),
+                }
+            }
+        }
         Ok(Self {
             src,
             rows,
             dim: got_dim,
             row_bytes,
             ty,
+            pinned,
             staging: std::sync::Mutex::new(None),
         })
+    }
+
+    /// 取表字节：优先**常驻副本**，否则 mmap 切片。
+    fn table_bytes(&self) -> Result<(usize, &[u8]), ModelError> {
+        match &self.pinned {
+            Some(v) => Ok((self.row_bytes, v.as_slice())),
+            None => self.src.ple_table(),
+        }
     }
 
     pub(crate) fn rows(&self) -> u64 {
@@ -146,6 +201,19 @@ impl GgufPleTable {
                 out.len()
             )));
         }
+        // **表查一次**（2026-12-13 W28）：原实现对每行调一次 `ple_rows_bytes`，
+        // 每次都重做 `set.tensor()` + `tensor_bytes()` 两次名字解析 ⇒ 32 行 =
+        // 64 次查表 = 0.40 ms/步（搬的字节只有 2.3 KB）。整表只读 ⇒ 切一次。
+        let t_lk = std::time::Instant::now();
+        let (rb, table) = self.table_bytes()?;
+        crate::exec::mrec("spec.prep.ple.lookup", t_lk.elapsed());
+        if rb != self.row_bytes {
+            return Err(ModelError::Msg(format!(
+                "PLE(gguf) gather: 行宽 {} ≠ 表的 {rb}",
+                self.row_bytes
+            )));
+        }
+        let t_cp = std::time::Instant::now();
         for (i, id) in ids.iter().enumerate() {
             if *id as u64 >= self.rows {
                 return Err(ModelError::Msg(format!(
@@ -153,10 +221,22 @@ impl GgufPleTable {
                     self.rows
                 )));
             }
-            let lo = *id as u64;
-            let bytes = self.src.ple_rows_bytes(lo, lo + 1)?;
-            out[i * self.row_bytes..(i + 1) * self.row_bytes].copy_from_slice(bytes);
+            let lo = *id as usize * rb;
+            out[i * rb..(i + 1) * rb].copy_from_slice(&table[lo..lo + rb]);
         }
+        crate::exec::mrec("spec.prep.ple.copy", t_cp.elapsed());
         Ok(())
     }
+}
+
+/// `/proc/meminfo` 的 `MemAvailable`（字节）。读不到 ⇒ `None`（调用方按 0 处理 ⇒ 不常驻）。
+fn mem_available_bytes() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
 }

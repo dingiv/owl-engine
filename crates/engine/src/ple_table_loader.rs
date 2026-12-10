@@ -169,7 +169,8 @@ impl PleTableLoader {
         // 零分配 / 零拷贝 —— 每步 host gather 行字节 + 设备解量化。
         if let Some(first) = &load.gguf {
             let t = Instant::now();
-            let table = super::mem::ple_gguf::GgufPleTable::open(first, load.cfg.head_dim())?;
+            let table =
+                super::mem::ple_gguf::GgufPleTable::open(first, load.cfg.head_dim(), mode)?;
             let rows = table.rows();
             let dim = table.dim();
             let need = load.layout.padded_rows(load.cfg.vocab_pad_divisor)?;

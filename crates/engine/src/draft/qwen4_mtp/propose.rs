@@ -1,0 +1,310 @@
+//! **Qwen4-MTP 的两个消费点**（首轮 / 轮末）；入口经 `Drafter::propose` 进来。
+//!
+//! 本文件只放"轮骨架怎么吃草稿步"的编排；计算体（一步草稿）在 `forward.rs`，
+//! 图档在 `graph.rs`。
+
+use owl_iface::contract::{Bytes, DeviceClient, ModelError};
+use owl_models::TensorOps;
+
+use super::forward::{DraftStep, qwen4_draft_io};
+use super::{QWEN4_MTP_CHAIN_SKIP, Qwen4MtpDrafter, pad_drafts};
+use crate::Result;
+
+impl<D: DeviceClient> crate::running::Engine<D> {
+    /// **首轮草稿**（turn 内还没有 verify 产物）：吃 prefill 末 chunk 的
+    /// `mtp_h` **末行**（= `h@(pos-1)`），配对 anchor（= `x@pos`）@ 位置 `pos`
+    /// ⇒ 写 1 行草稿 KV 并出第一枚草稿（llama.cpp 的 `pending_h` catch-up）。
+    pub(crate) async fn qwen4_mtp_propose_first(
+        &mut self,
+        d: &Qwen4MtpDrafter,
+        anchor: u32,
+        pos: usize,
+    ) -> Result<Vec<u32>> {
+        let seed = self.ingress.tspec()?.spec_seed_hidden.take();
+        let Some(seed) = seed else {
+            // 没有 prefill 末 chunk 的 h（例如整段被前缀缓存命中）⇒ 显式降级
+            crate::exec::mcnt("spec.qwen4mtp.first.noseed", 1);
+            owl_shared::log_warn!(
+                "spec-round",
+                "Qwen4 MTP 首轮：缺 prefill `mtp_h` 种子 ⇒ 本轮草稿退化 = anchor 重复"
+            );
+            return Ok(vec![anchor]);
+        };
+        let out = self.qwen4_mtp_first_step(d, &seed, anchor, pos).await;
+        // 种子块是 prefill 的根（归我们还）
+        let face = self.device.dev.graphs.session.face_mut();
+        face.free(&[seed.id]).await?;
+        out
+    }
+
+    async fn qwen4_mtp_first_step(
+        &mut self,
+        d: &Qwen4MtpDrafter,
+        seed: &Bytes,
+        anchor: u32,
+        pos: usize,
+    ) -> Result<Vec<u32>> {
+        let (q4, mtp) = d.parts()?;
+        if self.device.peer.is_some() {
+            return Err(ModelError::Msg(
+                "Qwen4 MTP: 只接单卡（TP 档的草稿分片未施工）".into(),
+            ));
+        }
+        let mut io = qwen4_draft_io(&self.device.dev.pool, d)?
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP 首轮: 草稿池缺席".into(),
+            })?;
+        io.bt = crate::draft::mtp::chain::chain_bt(self, pos + 1)?;
+        // 种子的末行 = h@(pos-1)
+        let rows = seed.len / io.cols.max(1);
+        if rows == 0 {
+            return Err(ModelError::EngineInvariant {
+                what: "Qwen4 MTP 首轮: 种子块为空".into(),
+            });
+        }
+        let h = TensorOps::of_block(seed.id, io.dtype, vec![rows, io.cols])
+            .slice_view((rows - 1) * io.cols, vec![1, io.cols]);
+        let env = self.device.dev.spec_rt.draft_env();
+        let rope = self.device.dev.boot.rope.clone();
+        let tp = self.device.dev.boot.tp.clone();
+        let st = DraftStep {
+            q4,
+            mtp,
+            env,
+            rope: &rope,
+            tp: tp.as_ref(),
+        };
+        let rows_cols = io.cols;
+        let depth = self.device.dev.spec_rt.depth();
+        let mut res: Option<Bytes> = None;
+        let graph_ok = self.device.dev.graphs.qwen4_mtp_step_mut(1).is_some();
+        let mut drafts = if graph_ok {
+            // 图档：种子整块 D2D 拷进 `h` 槽（源偏移 = 末行）
+            let (tok, r) = self
+                .qwen4_mtp_graph_step(&io, seed, (rows - 1) * rows_cols * 2, &[anchor], pos)
+                .await?;
+            res = Some(r);
+            tok
+        } else {
+            let (tok, r) = self.qwen4_mtp_steps(&st, &io, &h, &[anchor], pos).await?;
+            res = Some(r);
+            tok
+        };
+        // 链步（depth>1）：位置 pos+1, pos+2, …；压缩组门同轮末路
+        for j in 1..depth {
+            let chain_pos = pos + j;
+            if (chain_pos + 1) % io.qcfg.compress == 0 {
+                if QWEN4_MTP_CHAIN_SKIP {
+                    crate::exec::mcnt("spec.qwen4mtp.chain.skip", 1);
+                    break;
+                }
+                // 门关：照写 ⇒ 这一组会带草稿 K 封口（可观测的污染率）
+                crate::exec::mcnt("spec.qwen4mtp.chain.dirty", 1);
+            }
+            let tk = *drafts.last().ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP 首轮链步: 缺上一步草稿".into(),
+            })?;
+            let prev = res.take().ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP 首轮链步: 缺 h 接力块".into(),
+            })?;
+            let prev_rows = prev.len / io.cols.max(1);
+            let (tok, next) = if graph_ok {
+                let (t, r) = self
+                    .qwen4_mtp_graph_step(
+                        &io,
+                        &prev,
+                        (prev_rows - 1) * io.cols * 2,
+                        &[tk],
+                        chain_pos,
+                    )
+                    .await?;
+                (t, r)
+            } else {
+                let hv = TensorOps::of_block(prev.id, io.dtype, vec![prev_rows, io.cols])
+                    .slice_view((prev_rows - 1) * io.cols, vec![1, io.cols]);
+                let (t, r) = self.qwen4_mtp_steps(&st, &io, &hv, &[tk], chain_pos).await?;
+                if graph_ok {
+                    unreachable!()
+                }
+                // eager 的接力根块要还（图档的 res_hc 是图槽）
+                let face = self.device.dev.graphs.session.face_mut();
+                face.free(&[prev.id]).await?;
+                (t, r)
+            };
+            res = Some(next);
+            drafts.extend(tok);
+        }
+        // 图档的 res_hc 是图输出槽（不 free）；eager 的接力根块要还
+        if let Some(r) = res {
+            if !graph_ok {
+                let face = self.device.dev.graphs.session.face_mut();
+                face.free(&[r.id]).await?;
+            }
+        }
+        pad_drafts(&mut drafts, depth);
+        crate::exec::mcnt("spec.qwen4mtp.first.real", 1);
+        Ok(drafts)
+    }
+
+
+    /// **轮末草稿**：extend 步（T = m+1）+（depth>1 的链步）。
+    ///
+    /// 输入 `toks` = `[d1..dm, bonus]`（本轮接受块 + bonus，长度 = m+1），
+    /// 种子 `h` 取 verify 图输出槽 `mtp_h` 的**行 0..m**（= 已接受前缀的位置）。
+    pub(crate) async fn qwen4_mtp_propose_round(
+        &mut self,
+        d: &Qwen4MtpDrafter,
+        m: usize,
+        toks: &[u32],
+        pos: usize,
+        depth: usize,
+        short: bool,
+    ) -> Result<Vec<u32>> {
+        if depth == 0 {
+            return Err(ModelError::EngineInvariant {
+                what: "Qwen4 MTP: depth = 0".into(),
+            });
+        }
+        // depth=2 起有链步。**链步的 rollback 用"不跨压缩组"避掉**（见下方门）：
+        // 链步只写 1 行到"未来位置"，那一行的 KV 会被下一轮 extend 的首行覆写；
+        // 唯一不可逆的副作用是**压缩组**（`prepare_compress` 完成组即写死）——
+        // 链行恰好是某组末位时这一组会拿脏数据 ⇒ 这种轮**跳过链步**（少一枚草稿，
+        // 但每轮的 KV/压缩面逐位干净，不需要快照回滚）。
+        if depth > crate::state::QWEN4_MTP_MAX_DEPTH {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 MTP: depth={depth} 超过上限 {}（一条压缩组 = 4 步链；                 深度空间见 `state::QWEN4_MTP_MAX_DEPTH`）",
+                crate::state::QWEN4_MTP_MAX_DEPTH
+            )));
+        }
+        if toks.len() != m + 1 {
+            return Err(ModelError::EngineInvariant {
+                what: format!("Qwen4 MTP: toks {} ≠ m+1 {}", toks.len(), m + 1),
+            });
+        }
+        let (q4, mtp) = d.parts()?;
+        if self.device.peer.is_some() {
+            return Err(ModelError::Msg(
+                "Qwen4 MTP: 只接单卡（TP 档的草稿分片未施工）".into(),
+            ));
+        }
+        let ts_io = std::time::Instant::now();
+        let mut io = qwen4_draft_io(&self.device.dev.pool, d)?
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP: 草稿池缺席（spec.draft 不是 mtp？）".into(),
+            })?;
+        // 种子 h：verify 图输出槽（图态才有；eager 降级档 = 明确拒绝，不猜）
+        let hb = self
+            .device
+            .dev
+            .graphs
+            .verify_slot(depth, 0)
+            .and_then(|g| g.output_block("mtp_h"))
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!(
+                    "Qwen4 MTP: verify 图(depth={depth}) 没有 mtp_h 输出槽\
+                     （图未捕获 / 非 Qwen4 MTP 档？）"
+                ),
+            })?;
+        // 位置账：extend 行 = (pos+1)..=(pos+m+1)；链步从 pos+m+2 起
+        let base = pos + 1;
+        let fp = base + m;
+        let last_pos = fp + depth.saturating_sub(1);
+        io.bt = crate::draft::mtp::chain::chain_bt(self, last_pos + 1)?;
+        crate::exec::mrec("spec.qwen4mtp.io", ts_io.elapsed());
+        let h_view = TensorOps::of_block(hb.id, io.dtype, vec![m + 1, io.cols]);
+        let env = self.device.dev.spec_rt.draft_env();
+        let rope = self.device.dev.boot.rope.clone();
+        let tp = self.device.dev.boot.tp.clone();
+        let st = DraftStep {
+            q4,
+            mtp,
+            env,
+            rope: &rope,
+            tp: tp.as_ref(),
+        };
+        // ① extend：m+1 行（**图档优先**；depth=1 ⇒ res_hc 不需要）
+        let graph_ok = self.device.dev.graphs.qwen4_mtp_step_mut(m + 1).is_some();
+        // ⚠️ 图档的 `res_hc` 是**图输出槽**（持久块）：链步直接拿它的末行做 h
+        // （D2D），不做任何 host 往返；eager 路则用刚 eval 出来的根块（要 free）。
+        let mut graph_res: Option<Bytes> = None;
+        let (mut drafts, mut carry) = if graph_ok {
+            let (tok, res) = self.qwen4_mtp_graph_step(&io, &hb, 0, toks, base).await?;
+            graph_res = Some(res);
+            (tok, None)
+        } else {
+            let (d, c) = self.qwen4_mtp_steps(&st, &io, &h_view, toks, base).await?;
+            (d, Some(c))
+        };
+        // ② 链步：各 1 行，吃上一步 res_hc 的末行。
+        // `short`（A3）⇒ 链步归零：下一轮的草稿由 suffix 整块接（见 `mod.rs` 的
+        // `PROPOSE_SHORT`；预测错只丢一轮 AL，正确性不变）。
+        let chain_steps = if short { 0 } else { depth.saturating_sub(1) };
+        for step in 1..=chain_steps {
+            // eager 路的接力根块（图档路 = `graph_res`，是图槽）
+            let h = match (carry.as_ref(), graph_res.as_ref()) {
+                (Some(c), _) => {
+                    let rows = c.len / io.cols.max(1);
+                    TensorOps::of_block(c.id, io.dtype, vec![rows, io.cols])
+                        .slice_view((rows - 1) * io.cols, vec![1, io.cols])
+                }
+                (None, Some(g)) => {
+                    let rows = g.len / io.cols.max(1);
+                    TensorOps::of_block(g.id, io.dtype, vec![rows, io.cols])
+                        .slice_view((rows - 1) * io.cols, vec![1, io.cols])
+                }
+                (None, None) => {
+                    return Err(ModelError::EngineInvariant {
+                        what: "Qwen4 MTP: 链步缺 h 接力块".into(),
+                    })
+                }
+            };
+            let tk = *drafts.last().ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP: 链步缺上一步草稿".into(),
+            })?;
+            let chain_pos = fp + step;
+            // **压缩组门**（W6 的替代）：链行若是某 group 的末位，
+            // `prepare_compress` 会把这一组写死（含链行的脏 K）。
+            if (chain_pos + 1) % io.qcfg.compress == 0 {
+                if QWEN4_MTP_CHAIN_SKIP {
+                    crate::exec::mcnt("spec.qwen4mtp.chain.skip", 1);
+                    break;
+                }
+                crate::exec::mcnt("spec.qwen4mtp.chain.dirty", 1);
+            }
+            let Some(gres) = graph_res.as_ref() else {
+                // 图档缺席（eager 路）：照旧吃 eval 出来的根块
+                let (tok, next) = self.qwen4_mtp_steps(&st, &io, &h, &[tk], chain_pos).await?;
+                if let Some(old) = carry.take() {
+                    let face = self.device.dev.graphs.session.face_mut();
+                    face.free(&[old.id]).await?;
+                }
+                carry = Some(next);
+                drafts.extend(tok);
+                continue;
+            };
+            if self.device.dev.graphs.qwen4_mtp_step_mut(1).is_none() {
+                return Err(ModelError::EngineInvariant {
+                    what: "Qwen4 MTP: 链步需要 t=1 图（缺）".into(),
+                });
+            }
+            // 上一步 res_hc 的**末行**（D2D 进 t=1 图的 h 槽）
+            let prev_rows = gres.len / io.cols.max(1);
+            let off = (prev_rows - 1) * io.cols * 2;
+            let prev = gres.clone();
+            let (tok, next) = self
+                .qwen4_mtp_graph_step(&io, &prev, off, &[tk], chain_pos)
+                .await?;
+            graph_res = Some(next);
+            drafts.extend(tok);
+        }
+        // eager 路的接力根块没人消费（图档的 `res_hc` 是图槽，不 free）
+        if let Some(old) = carry {
+            let face = self.device.dev.graphs.session.face_mut();
+            face.free(&[old.id]).await?;
+        }
+        let _ = graph_res;
+        pad_drafts(&mut drafts, depth);
+        crate::exec::mcnt("spec.qwen4mtp.rounds", 1);
+        Ok(drafts)
+    }
+}
