@@ -113,7 +113,12 @@ impl GpuServer {
                         a.send(Ok(Bytes::new(id, n, Dtype::U8, 0)));
                     }
                 });
-                if let Err(e) = self.notify(&stream, finish) {
+                let t_notify = std::time::Instant::now();
+        let r_notify = self.notify(&stream, finish);
+        // **谁在等**：`notify` 是流回调 ⇒ ack 落点 = 该流排到本条命令处为止
+        // 的**全部前序工作**。COMPUTE 流上排着的核（含跨卡自旋）都算进来。
+        self.sink.timer("srv.htodc.notify", t_notify.elapsed());
+        if let Err(e) = r_notify {
                     if let Some(a) = ack_cell.lock().unwrap_or_else(|p| p.into_inner()).take() {
                         a.send(Err(e.clone()));
                     }
@@ -466,6 +471,7 @@ impl GpuServer {
         {
             return ack.send(Err(e));
         }
+        let t_z = std::time::Instant::now();
         if let Err(e) = self.ctx_mut().wait_zeroing(block, stream_id as u64) {
             return ack.send(Err(e));
         }

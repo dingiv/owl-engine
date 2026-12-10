@@ -438,7 +438,51 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         base: usize,
         is_last: bool,
     ) -> Result<Option<PrefillTail>> {
+        let r = self.prefill_chunk_inner(host, ids, base, is_last).await;
+        // **解释器块池只在一个 turn 的 chunk 之间存活**（2026-12-16）：
+        // store 的块账按 turn 记（`turn_release` / `drain_turn_stale` 会在 turn 收尾
+        // 把这些块当"漏"关掉 loan），池若跨 turn 留着，下一 turn 复用同一 id 的
+        // free 就变**幽灵归还**（实测：第 2 个 turn 必炸，`tail.tok` 首当其冲）。
+        // ⇒ 末块（或出错）把池**真 free 抽干**：零泄漏、跨 chunk 复用照旧。
+        if is_last || r.is_err() {
+            let drained = self.drain_interp_pool().await;
+            if r.is_ok() {
+                drained?;
+            }
+        }
+        r
+    }
+
+    /// 抽干解释器块池（真 free 空闲表；在租块仍归调用方）。
+    async fn drain_interp_pool(&mut self) -> Result<()> {
+        let Some(mut pool) = self.interp_pool.take() else {
+            return Ok(());
+        };
+        let ids = pool.drain();
+        if !ids.is_empty() {
+            self.graphs.session.face_mut().free(&ids).await?;
+        }
+        self.interp_pool = Some(pool);
+        Ok(())
+    }
+
+    async fn prefill_chunk_inner(
+        &mut self,
+        host: &mut ChunkHost<'_>,
+        ids: &[u32],
+        base: usize,
+        is_last: bool,
+    ) -> Result<Option<PrefillTail>> {
         let t_chunk = std::time::Instant::now();
+        // **上一拍的写在飞 ack**（2026-12-16）：同流 FIFO 已保证数据序，
+        // 这里收只是为了把错误捞出来 + 不让 pinned 池堆住。
+        let t_set = std::time::Instant::now();
+        self.graphs.session.face_mut().settle_pending_writes().await?;
+        mrec("pp.chunk.settle", t_set.elapsed());
+        // **PP host 分段（2026-12-16）**：prep = 备料（build/表写/H2D + 根构造），
+        // eval = 发射。用来把"stage0 68 p50 内层只 36.7"的那 ~31 ms 定位。
+        let mut t_prep = std::time::Duration::ZERO;
+        let mut t_eval = std::time::Duration::ZERO;
         let mut t_ext = std::time::Duration::ZERO;
         let d = self.pool.geom.dims;
         let t = ids.len();
@@ -554,11 +598,19 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         };
         // **本 chunk 的设备输入束**(S6i):叶子全是池缓冲的视图(地址归池),
         // 由 `ChunkInputs::build` 一次备齐 —— 执行函数不再逐行摊 9 个 let。
+        let t_p0 = std::time::Instant::now();
         let ci = ChunkInputs::build(&self.pool, &tb, t, bt_leaf);
+        mrec("pp.build", t_p0.elapsed());
         // **M4（chunk 流水）**：本 chunk 用哪一份 A/B 持久表槽（FI 四件 + GDN 序列表）。
         // 每 chunk 翻一次；下一 chunk 写另一份 ⇒ 上一 chunk 仍在飞的核读的是旧份
         // （没有这条，去掉 chunk 边界同步就会读到被覆写的表 —— 见施工单 §M4 的隔离实验）。
         let prefill_buf = self.pool.next_prefill_buf();
+        // **小表 Htod 场地**（PP 段间流水，2026-12-16）：本 chunk 的 `Op::Htod`
+        // 全写进这块持久场地（同 A/B 拍，与 FI/GDN 表同律），
+        // 记账式发起 ⇒ 一个 chunk 内二十多个 Htod 不再每拍把设备排空。
+        let htod_slab = self.pool.htod_slab(prefill_buf).map(|(block, cap)| {
+            owl_models::interpreters::HtodSlab { block, cap }
+        });
         // FlashInfer 表四件套(i32 设备;OWL_FLASHINFER=1 时非空,E1.5):
         // q_cu=[0,T] / indices=块链 / indptr=[0,nb] / last_len=末页有效数。
         // ⚠️ 预物化(eval 往返同步)而非 from_host 叶子:Htod 在 H2D 流、
@@ -572,7 +624,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // P-3:表件写**持久槽**(槽归 `KvBank` 所有 ⇒ 写入动作由它封装;
             // 单条批量命令 + 回执即落地 = 无跨流竞态)
             let face = self.graphs.session.face_mut();
+            let t_fi = std::time::Instant::now();
             fi_leaves = self.pool.write_fi_tables(face, ft, prefill_buf).await?;
+            mrec("pp.fi_tables", t_fi.elapsed());
             let (kcs, vcs): (Vec<TensorOps>, Vec<TensorOps>) = self
                 .pool
                 .kv_fi_leaves()
@@ -797,7 +851,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let gdn_tbl = {
             let face = self.graphs.session.face_mut();
             let nt = t.div_ceil(owl_models::kernel::GDN_BT).max(1);
-            self.pool.write_gdn_tables(face, t, nt, prefill_buf).await?
+            {
+                let t_g = std::time::Instant::now();
+                let r = self.pool.write_gdn_tables(face, t, nt, prefill_buf).await?;
+                mrec("pp.gdn_tables", t_g.elapsed());
+                r
+            }
         };
         let gdn_tables = gdn_tbl.as_ref().map(|g| owl_models::module::GdnTableSlot {
             table: &g.leaf,
@@ -882,6 +941,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     "prefill: 首段不应同时收到段入口流（hc_in）".into(),
                 ));
             }
+            let t_e0 = std::time::Instant::now();
             let streams = self.boot.model.streams_from_ids(&ci.ids_t, &ctx)?;
             // **每流落成独立块**（同图侧）：HC 融合把 4 条流写成同一块的 4 个
             // 视图，直接当根求值会 4 次拿到**同一段列**（段间载荷全成 stream0）。
@@ -892,13 +952,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             let roots: Vec<&TensorOps> = ones.iter().collect();
             let env = self.env();
             let face = self.graphs.session.face_mut();
-            let outs = owl_models::interpreters::eval_ops_multi_scoped_env(
+            t_prep += t_e0.elapsed();
+            let t_e1 = std::time::Instant::now();
+            let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
                 &roots,
                 face,
                 env,
                 self.boot.tp.as_ref(),
+                htod_slab.clone(),
+                self.interp_pool.as_mut(),
             )
             .await?;
+            t_eval += t_e1.elapsed();
             if outs.len() != streams.len() {
                 return Err(ModelError::EngineInvariant {
                     what: format!(
@@ -914,6 +979,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
             })?;
             *slot = outs;
+            t_prep += t_p0.elapsed();
+            mrec("pp.chunk.prep", t_prep);
+            mrec("pp.chunk.eval", t_eval);
             return Ok(None);
         }
         if is_last {
@@ -993,11 +1061,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let roots: [&TensorOps; 2] = [&hidden_full, hh];
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
-                let outs = owl_models::interpreters::eval_ops_multi_scoped_env(
+                let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
                     &roots,
                     face,
                     env,
                     self.boot.tp.as_ref(),
+                    htod_slab.clone(),
+                    self.interp_pool.as_mut(),
                 )
                 .await;
                 let outs = outs?;
@@ -1008,7 +1078,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 (outs[0].clone(), Vec::new(), None, Some(outs[1].clone()))
             } else {
-                let r = self.eval_root_and_q(&hidden_full, cov_sink.as_ref()).await;
+                // 池先借出去（`eval_root_and_q` 要 `&mut self`，直接传会双借）
+                let mut pool = self.interp_pool.take();
+                let r = self
+                    .eval_root_and_q(&hidden_full, cov_sink.as_ref(), htod_slab.clone(), pool.as_mut())
+                    .await;
+                self.interp_pool = pool;
                 let (b, a, q) = r?;
                 (b, a, q, None)
             };
@@ -1162,11 +1237,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // scoped 回收后更拿不到)。见下方发布块。
                 let tok = owl_models::ops::argmax_f32idx(&logits, vocab, 0);
                 let trees: [&TensorOps; 2] = [&logits, &tok];
-                owl_models::interpreters::eval_ops_multi_scoped_env(
+                owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
                     &trees,
                     face,
                     env,
                     self.boot.tp.as_ref(),
+                    htod_slab.clone(),
+                    self.interp_pool.as_mut(),
                 )
                 .await?
             };
@@ -1470,11 +1547,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let roots: [&TensorOps; 2] = [&tree, hh];
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
-                let outs = owl_models::interpreters::eval_ops_multi_scoped_env(
+                let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
                     &roots,
                     face,
                     env,
                     self.boot.tp.as_ref(),
+                    htod_slab.clone(),
+                    self.interp_pool.as_mut(),
                 )
                 .await;
                 let outs = outs?;
@@ -1485,7 +1564,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 (outs[0].clone(), Vec::new(), None, Some(outs[1].clone()))
             } else {
-                let r = self.eval_root_and_q(&tree, cov_sink.as_ref()).await;
+                // 池先借出去（`eval_root_and_q` 要 `&mut self`，直接传会双借）
+                let mut pool = self.interp_pool.take();
+                let r = self
+                    .eval_root_and_q(&tree, cov_sink.as_ref(), htod_slab.clone(), pool.as_mut())
+                    .await;
+                self.interp_pool = pool;
                 let (b, a, q) = r?;
                 (b, a, q, None)
             };

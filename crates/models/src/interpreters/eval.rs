@@ -266,6 +266,11 @@ where
             pool: None,
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            htod_slab: None,
+            htod_cursor: 0,
+            htod_off: std::collections::HashMap::new(),
+            htod_n_slab: 0,
+            htod_n_old: 0,
         };
         let root = match _eval_rec(t, &mut ctx).await {
             Ok(r) => r,
@@ -320,7 +325,41 @@ pub fn eval_ops_scoped_env<'a, D>(
 where
     D: crate::contract::DeviceClient + 'a,
 {
-    eval_ops_scoped_env_pool(t, face, env, tp, env.interp.block_pool_bytes)
+    eval_ops_scoped_env_pool(t, face, env, tp, env.interp.block_pool_bytes, None, None)
+}
+
+/// **带小表 Htod 场地的 scoped 口径**（PP 段间流水，2026-12-16）。
+///
+/// 与 [`eval_ops_scoped_env`] 同语义，只是把 `Op::Htod` 改成"进持久场地 +
+/// 记账式写"。`slab = None` ⇒ 与旧口逐位同。
+#[allow(clippy::type_complexity)] // 手写 boxed async fn 返回型
+pub fn eval_ops_scoped_env_slab<'a, D>(
+    t: &'a TensorOps,
+    face: &'a mut D,
+    env: crate::env::EnvProvider,
+    tp: Option<&'a crate::module::TpCtx>,
+    slab: Option<HtodSlab>,
+) -> Pin<Box<dyn Future<Output = Result<(Bytes, Vec<u64>), ModelError>> + Send + 'a>>
+where
+    D: crate::contract::DeviceClient + 'a,
+{
+    eval_ops_scoped_env_pool(t, face, env, tp, env.interp.block_pool_bytes, slab, None)
+}
+
+/// **＋跨 eval 持久块池**（2026-12-16；见 [`PoolRef`]）。
+#[allow(clippy::type_complexity, clippy::too_many_arguments)] // 手写 boxed async fn 返回型
+pub fn eval_ops_scoped_env_slab_pool<'a, D>(
+    t: &'a TensorOps,
+    face: &'a mut D,
+    env: crate::env::EnvProvider,
+    tp: Option<&'a crate::module::TpCtx>,
+    slab: Option<HtodSlab>,
+    pool: Option<&'a mut BlockPool>,
+) -> Pin<Box<dyn Future<Output = Result<(Bytes, Vec<u64>), ModelError>> + Send + 'a>>
+where
+    D: crate::contract::DeviceClient + 'a,
+{
+    eval_ops_scoped_env_pool(t, face, env, tp, env.interp.block_pool_bytes, slab, pool)
 }
 
 /// scoped 求值 + **显式块池预算**(0 = 关;P1″)。
@@ -332,6 +371,8 @@ pub(crate) fn eval_ops_scoped_env_pool<'a, D>(
     env: crate::env::EnvProvider,
     tp: Option<&'a crate::module::TpCtx>,
     pool_budget: usize,
+    slab: Option<HtodSlab>,
+    pool: Option<&'a mut BlockPool>,
 ) -> Pin<Box<dyn Future<Output = Result<(Bytes, Vec<u64>), ModelError>> + Send + 'a>>
 where
     D: crate::contract::DeviceClient + 'a,
@@ -349,9 +390,16 @@ where
             reclaim: !env.interp.no_reclaim,
             perf,
             env,
-            pool: (pool_budget > 0).then(|| BlockPool::new(pool_budget)),
+            pool: pool
+                .map(PoolRef::Borrowed)
+                .or_else(|| (pool_budget > 0).then(|| PoolRef::Owned(BlockPool::new(pool_budget)))),
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            htod_slab: slab,
+            htod_cursor: 0,
+            htod_off: std::collections::HashMap::new(),
+            htod_n_slab: 0,
+            htod_n_old: 0,
         };
         let r = _eval_rec(t, &mut ctx).await;
         // 池**无论成败都要抽干**:错误路径不抽 = 缓存块被遗弃而 server 仍认
@@ -441,6 +489,11 @@ where
             pool: None,
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            htod_slab: None,
+            htod_cursor: 0,
+            htod_off: std::collections::HashMap::new(),
+            htod_n_slab: 0,
+            htod_n_old: 0,
         };
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
@@ -472,7 +525,42 @@ pub fn eval_ops_multi_scoped_env<'a, D>(
 where
     D: crate::contract::DeviceClient + 'a,
 {
-    eval_multi_scoped_inner(roots, face, env, tp, true, None)
+    eval_multi_scoped_inner(roots, face, env, tp, true, None, None, None)
+}
+
+/// **带小表 Htod 场地的多根 scoped 口径**（PP 段间流水，2026-12-16）。
+///
+/// 与 [`eval_ops_multi_scoped_env`] 完全同语义，只是把 `Op::Htod` 的小表写
+/// 改成"进持久场地 + 记账式写"（见 [`HtodSlab`]）—— 一个 chunk 内二十多个
+/// Htod 不再每拍把设备排空一次。`slab = None` 与旧口逐位同（老路径）。
+pub fn eval_ops_multi_scoped_env_slab<'a, D>(
+    roots: &'a [&'a TensorOps],
+    face: &'a mut D,
+    env: crate::env::EnvProvider,
+    tp: Option<&'a crate::module::TpCtx>,
+    slab: Option<HtodSlab>,
+) -> Pin<Box<dyn Future<Output = Result<Vec<Bytes>, ModelError>> + Send + 'a>>
+where
+    D: crate::contract::DeviceClient + 'a,
+{
+    eval_multi_scoped_inner(roots, face, env, tp, true, None, slab, None)
+}
+
+/// **＋跨 eval 持久块池**（2026-12-16）：`pool = Some` ⇒ 复用引擎持有的池
+/// （chunk 之间零真分配）；解释器收尾只 `recycle()`。
+#[allow(clippy::too_many_arguments)]
+pub fn eval_ops_multi_scoped_env_slab_pool<'a, D>(
+    roots: &'a [&'a TensorOps],
+    face: &'a mut D,
+    env: crate::env::EnvProvider,
+    tp: Option<&'a crate::module::TpCtx>,
+    slab: Option<HtodSlab>,
+    pool: Option<&'a mut BlockPool>,
+) -> Pin<Box<dyn Future<Output = Result<Vec<Bytes>, ModelError>> + Send + 'a>>
+where
+    D: crate::contract::DeviceClient + 'a,
+{
+    eval_multi_scoped_inner(roots, face, env, tp, true, None, slab, pool)
 }
 
 /// **副作用根口径**(2026-10-19 泄漏定谳):与
@@ -493,7 +581,7 @@ pub fn eval_ops_side_effect_env<'a, D>(
 where
     D: crate::contract::DeviceClient + 'a,
 {
-    eval_multi_scoped_inner(roots, face, env, tp, false, None)
+    eval_multi_scoped_inner(roots, face, env, tp, false, None, None, None)
 }
 
 /// **多根 side-effect + 显式块池预算**(0 = 关;>0 = 发射走**累积批**)。
@@ -513,7 +601,7 @@ pub fn eval_ops_side_effect_env_pool<'a, D>(
 where
     D: crate::contract::DeviceClient + 'a,
 {
-    eval_multi_scoped_inner(roots, face, env, tp, false, Some(pool_budget))
+    eval_multi_scoped_inner(roots, face, env, tp, false, Some(pool_budget), None, None)
 }
 
 /// 多根 scoped 的**唯一实现体**(三个公共口 = `keep_roots` 两档 + 预算覆盖)。
@@ -524,6 +612,8 @@ fn eval_multi_scoped_inner<'a, D>(
     tp: Option<&'a crate::module::TpCtx>,
     keep_roots: bool,
     pool_budget: Option<usize>,
+    htod_slab: Option<HtodSlab>,
+    pool_ref: Option<&'a mut BlockPool>,
 ) -> Pin<Box<dyn Future<Output = Result<Vec<Bytes>, ModelError>> + Send + 'a>>
 where
     D: crate::contract::DeviceClient + 'a,
@@ -547,9 +637,16 @@ where
             reclaim: true,
             perf,
             env,
-            pool: (pool_budget > 0).then(|| BlockPool::new(pool_budget)),
+            pool: pool_ref
+                .map(PoolRef::Borrowed)
+                .or_else(|| (pool_budget > 0).then(|| PoolRef::Owned(BlockPool::new(pool_budget)))),
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            htod_slab,
+            htod_cursor: 0,
+            htod_off: std::collections::HashMap::new(),
+            htod_n_slab: 0,
+            htod_n_old: 0,
         };
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
@@ -667,6 +764,11 @@ where
             pool: None,
             tp: None,
             cpu_pending: std::collections::HashMap::new(),
+            htod_slab: None,
+            htod_cursor: 0,
+            htod_off: std::collections::HashMap::new(),
+            htod_n_slab: 0,
+            htod_n_old: 0,
         };
         _eval_rec(t, &mut ctx).await
     })
@@ -872,7 +974,7 @@ struct EvalCtx<'a, D> {
     /// **块池**(P1″;`None` = 存量逐节点 alloc/free 路径不变)
     /// 只在 scoped(reclaim=true)入口装载 —— plain/multi/tap 口径
     /// (图捕获面)零改动:捕获窗分配会烙进图,不能改分配模式。
-    pool: Option<BlockPool>,
+    pool: Option<PoolRef<'a>>,
     /// **张量并行上下文**(S4 ③';`None` = 单卡)。解释器在求值尾部按节点的
     /// [`TensorOps::tp_role`](crate::tensor::TensorOps::tp_role) 标记统一追加
     /// allreduce(层只给标记,不构造通信节点 —— 用户裁决 2026-10-17)。
@@ -880,6 +982,59 @@ struct EvalCtx<'a, D> {
     /// **CPU share pending**（P2）：key = `CpuShareSubmit` 节点 id。
     /// submit 把 CPU job 挂这里，finish 收割；只活在单次 eval 内。
     cpu_pending: std::collections::HashMap<u64, CpuPending>,
+    /// **本 eval 的小表 Htod 场地**（PP 段间流水，2026-12-16）。
+    /// `None` = 老路径（逐节点 `HtodChunk` + 等回执）。
+    htod_slab: Option<HtodSlab>,
+    /// 场地 bump 游标（字节；每次 eval 从 0 起）。
+    htod_cursor: usize,
+    /// **场地档 Htod 节点的字节偏移**（node id → 场地内偏移）。
+    ///
+    /// 为什么需要侧表：块句柄 `Bytes` 不携带偏移（偏移是**实参面**的事实，
+    /// 由 `Arg::block_slice` 合成）。`Op::Htod` 的偏移只有在**求值时**才知道
+    /// （bump 分配）⇒ 记在这里，消费面建实参时查。
+    htod_off: std::collections::HashMap<u64, usize>,
+    /// TMP-DIAG：本 eval 里走场地 / 老路的 Htod 节点数
+    htod_n_slab: usize,
+    htod_n_old: usize,
+}
+
+/// **每 chunk 小表 Htod 场地**（引擎侧 `HtodSlabBlocks` 的借用描述）。
+///
+/// `Op::Htod` 命中本场地时：bump 占位 + [`DeviceClient::write_bytes_on_queued`]
+/// 记账式写入（**不等回执**；同流 FIFO 已结构性保序，错误由 chunk 边界的
+/// `settle_pending_writes` 响亮上抛）⇒ 一个 chunk 内二十多个 Htod 不再每拍
+/// 把设备排空一次。超出容量 ⇒ 该节点**回落**老路径（不静默截断）。
+#[derive(Clone)]
+pub struct HtodSlab {
+    /// 持久块（引擎池所有；本 eval 只借句柄）
+    pub block: Bytes,
+    /// 字节容量
+    pub cap: usize,
+}
+
+/// **块池的所有权形态**（2026-12-16 持久池）。
+///
+/// - `Owned` = 本次 eval 自建（旧口径，eval 结束即真 free 抽干）；
+/// - `Borrowed` = **引擎持有的跨 eval 池**（prefill 连续 chunk）⇒ eval 收尾只
+///   `recycle()`（纯 host、零命令）把租出的块挪回空闲表。
+///
+/// 为什么要持久化：解释器是**递归 boxed future**（`_eval_rec` 每节点
+/// `Box::pin`）⇒ 每有一次真往返（alloc/htod/flush）就要从根重 poll 整条链，
+/// 代价 ≈ `往返数 × 链深`。池每 chunk 从零起 ⇒ 每 chunk 七十多次真 alloc ⇒
+/// 主机时间 ≈ 一整个 eval 的量级（实测 chunk512 的 stage0 66 ms）。
+pub enum PoolRef<'a> {
+    Owned(BlockPool),
+    Borrowed(&'a mut BlockPool),
+}
+
+impl PoolRef<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut BlockPool {
+        match self {
+            PoolRef::Owned(p) => p,
+            PoolRef::Borrowed(p) => p,
+        }
+    }
 }
 
 /// 一次 CPU share 提交的待收割账。
@@ -1001,7 +1156,7 @@ where
         name: &str,
     ) -> Result<Bytes, ModelError> {
         let n_bytes = n_elems * dtype.size_bytes();
-        let hit = self.pool.as_mut().and_then(|p| p.take(n_bytes));
+        let hit = self.pool.as_mut().and_then(|p| p.get_mut().take(n_bytes));
         if let Some(id) = hit {
             // 池命中**必须照样计入 slab_hint 计量**(与 server 真分配侧同口径):
             // 捕获 slab 的定量靠 GraphPlan warmup dry-run 计量闭包需求,而捕获窗
@@ -1020,21 +1175,42 @@ where
             return Ok(b);
         }
         // 真分配 = 单条命令 ⇒ 先提交排着的发射(否则被命令面拒,且顺序会错)
+        let _t0 = std::time::Instant::now();
         self.flush_batch().await?;
-        let b = if zeroed {
-            self.face.alloc(dtype, n_elems, name).await?
-        } else {
-            self.face.alloc_uninit(dtype, n_elems, name).await?
+        let _t1 = std::time::Instant::now();
+        // **按尺寸类真分配**（2026-12-16）：块容量 ≥ 类 ⇒ 池的类匹配永远安全，
+        // 且末块(t 不同)能直接复用中间块的块（见 `planner::size_class`）。
+        let (cap_bytes, n_alloc) = match self.pool.as_ref() {
+            Some(_) => {
+                let cap = crate::interpreters::planner::size_class(n_bytes);
+                (cap, (cap / dtype.size_bytes()).max(1))
+            }
+            None => (n_bytes, n_elems),
         };
+        let b = if zeroed {
+            self.face.alloc(dtype, n_alloc, name).await?
+        } else {
+            self.face.alloc_uninit(dtype, n_alloc, name).await?
+        };
+        ev_rec("ev.alloc.flush", _t1 - _t0);
+        ev_rec("ev.alloc.alloc", _t1.elapsed());
         if let Some(p) = self.pool.as_mut() {
-            p.register(b.id, n_bytes);
+            p.get_mut().register(b.id, cap_bytes);
         }
-        Ok(b)
+        // **容量按类、声明按逻辑**：`len` 是本节点的元素数，被上层当形状宽度用
+        // （`graph_plan::eval_current` 的「归约 N 元素 ≠ 声明 want」门就直接比它）。
+        // 类容量只登记进池的 free 表（`register`），不进声明面 ——
+        // 与池命中分支同口径（那里本来就是「拿大块、声明逻辑长度」）。
+        Ok(if n_alloc == n_elems {
+            b
+        } else {
+            Bytes::new(b.id, n_elems, dtype, b.rank)
+        })
     }
 
     /// 归还一个已死块(DAG 上再无消费者):入池 = **零命令**;否则真 free。
     async fn release_block(&mut self, id: u64) -> Result<(), ModelError> {
-        if self.pool.as_mut().is_some_and(|p| p.give_back(id)) {
+        if self.pool.as_mut().is_some_and(|p| p.get_mut().give_back(id)) {
             return Ok(());
         }
         owl_shared::slab_hint::live_diag::freed();
@@ -1047,11 +1223,18 @@ where
     async fn flush_pool(&mut self) -> Result<(), ModelError> {
         // 先提交累积批(池块要被 free ⇒ 引用它们的发射必须已入设备流)
         self.flush_batch().await?;
-        let Some(mut p) = self.pool.take() else {
+        let Some(mut pref) = self.pool.take() else {
             return Ok(());
         };
-        let ids = p.drain();
-        let st = p.stats();
+        // `Owned` = 抽干真 free（旧口径）；`Borrowed` = 保留空闲表（跨 eval 复用，
+        // 零命令）+ 在租块交还调用方（它按 arena/candidates 真 free）。
+        let (ids, st) = match &mut pref {
+            PoolRef::Owned(p) => (p.drain(), p.stats()),
+            PoolRef::Borrowed(p) => {
+                p.hand_over_live();
+                (Vec::new(), p.stats())
+            }
+        };
         if st.hit + st.miss > 0 {
             // 池账落 metrics(counters 级;`/debug/metrics/interp.pool.`)
             perf_cnt("interp.pool.hit", st.hit);
@@ -1415,6 +1598,18 @@ where
                 p.dtype,
                 p.shape.len() as u8,
             ),
+            // **场地档 Htod 父**（2026-12-16）：偏移只在求值时才知道 ⇒ 查侧表
+            // （与 `SliceView` 同一种实参形态；未进场地 = 普通块）。
+            Op::Htod { .. } => match ctx.htod_off.get(&p.id).copied() {
+                Some(off) => Arg::block_slice(
+                    b.id,
+                    off as u64,
+                    p.shape.iter().product::<usize>() as u64,
+                    p.dtype,
+                    p.shape.len() as u8,
+                ),
+                None => Arg::block(b.id, p.dtype, p.shape.len() as u8),
+            },
             // 事实 = **本父节点的视图**(dtype + shape 阶数),不是块句柄的标注 ——
             // 块句柄经 Reshape/SliceView 透传时会保留**底块**的标注(下面两臂已重定形)
             _ => Arg::block(b.id, p.dtype, p.shape.len() as u8),
@@ -1475,13 +1670,55 @@ where
             } else {
                 owl_iface::contract::UpStream::H2d
             };
+            // **场地档**（PP 段间流水，2026-12-16）：小表写进持久场地并记账式
+            // 发起（不等回执）—— 一个 chunk 内二十多个 Htod 不再每拍把设备
+            // 排空一次。字节 alignment = 8（2/4 字节 dtype 均可整除）。
+            //
+            // 块句柄 = 场地块（**不由本 eval 拥有** ⇒ 不 `track_new`，收尾不还）；
+            // 字节偏移记在 `ctx.htod_off[node]`，由**消费面的实参构造**合成
+            // `Arg::block_slice`（与 `Op::SliceView` 同一套机制）。
+            let mut placed: Option<(u64, usize)> = None;
+            if let Some(slab) = ctx.htod_slab.as_ref() {
+                let off = ctx.htod_cursor.next_multiple_of(8);
+                if stream == owl_iface::contract::UpStream::Compute
+                    && off + bytes.len() <= slab.cap
+                {
+                    ctx.htod_cursor = off + bytes.len();
+                    placed = Some((slab.block.id, off));
+                }
+            }
+            let t_fl = std::time::Instant::now();
             ctx.flush_batch().await?;
-            let b = ctx
-                .face
-                .htod_on(stream, dtype, &shape, bytes, class)
-                .await?;
-            ctx.track_new(b.id);
-            b
+            ev_rec("ev.flush", t_fl.elapsed());
+            let t_h = std::time::Instant::now();
+            match placed {
+                Some((id, off)) => {
+                    let blk = ctx
+                        .htod_slab
+                        .as_ref()
+                        .map(|s| s.block.clone())
+                        .ok_or_else(|| ModelError::Msg("Htod 场地:已占位但槽消失".into()))?;
+                    ctx.face
+                        .write_bytes_on_queued(stream, &blk, off, bytes.clone())
+                        .await?;
+                    ev_rec("ev.htod.slab", t_h.elapsed());
+                    if off != 0 {
+                        ctx.htod_off.insert(t.id, off);
+                    }
+                    ctx.htod_n_slab += 1;
+                    Bytes::new(id, n_elems, dtype, shape.len() as u8)
+                }
+                None => {
+                    let b = ctx
+                        .face
+                        .htod_on(stream, dtype, &shape, bytes, class)
+                        .await?;
+                    ev_rec("ev.htod", t_h.elapsed());
+                    ctx.track_new(b.id);
+                    ctx.htod_n_old += 1;
+                    b
+                }
+            }
         }
         Op::Zeros => {
             let b = ctx
@@ -1508,6 +1745,8 @@ where
             // `vals` 是整块句柄，dtoh 必须显式带上切片字节偏移。
             let off = |p: &TensorOps| match &p.op {
                 Op::SliceView { offset_elems } => *offset_elems * Dtype::F32.size_bytes(),
+                // 场地档 Htod：偏移只在求值时确定（侧表）
+                Op::Htod { .. } => ctx.htod_off.get(&p.id).copied().unwrap_or(0),
                 _ => 0,
             };
             let (woff, ioff) = (off(&t.parents[1]), off(&t.parents[2]));
@@ -2545,6 +2784,8 @@ mod liveness_tests {
                 crate::env::EnvProvider::default(),
                 None,
                 budget,
+                None,
+                None,
             )
             .await
             .expect("scoped eval");
@@ -2594,6 +2835,8 @@ mod liveness_tests {
             crate::env::EnvProvider::default(),
             None,
             0,
+            None,
+            None,
         )
         .await
         .expect("池关");
@@ -2606,6 +2849,8 @@ mod liveness_tests {
             crate::env::EnvProvider::default(),
             None,
             1 << 20,
+            None,
+            None,
         )
         .await
         .expect("池开");
@@ -2778,3 +3023,10 @@ mod dtype_guard_tests {
     }
 }
 
+
+/// 解释器侧计时（PP 段间流水的 host 成本定位；与 engine 的 `mrec` 同口径）。
+pub(crate) fn ev_rec(tag: &str, dur: std::time::Duration) {
+    owl_shared::metrics::with_metrics_store(|m| {
+        m.timer_record_tag(tag, dur, file!(), line!());
+    });
+}

@@ -987,7 +987,7 @@ impl<D: DeviceClient> DeviceHandle<D> {
                 None => {
                     return Err(ModelError::Msg(format!(
                         "free: 幽灵归还 —— 账上无 id={id} 的在借登记(双 free 或未登记)"
-                    )))
+                    )));
                 }
                 Some(rank) if rank != my_rank => {
                     return Err(ModelError::Msg(format!(
@@ -1507,6 +1507,48 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.sync()
     }
 
+    /// **收在飞写 ack** 透传。
+    fn settle_pending_writes(
+        &mut self,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.settle_pending_writes()
+    }
+
+    /// **块内字节写入（延迟 ack）透传**。
+    fn write_bytes_on_deferred(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send>> {
+        self.inner.write_bytes_on_deferred(stream, dst, offset_bytes, data)
+    }
+
+    /// **记账式写透传**（2026-12-16）：回执挂到后端在飞清单，由
+    /// `settle_pending_writes` 在下一个 chunk 边界统一收。
+    fn write_bytes_on_queued(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.write_bytes_on_queued(stream, dst, offset_bytes, data)
+    }
+
+    /// **块内字节写入（指定流）透传**（2026-12-16）：GPU 面实现 = 单条
+    /// `HtodChunk`（同流 FIFO，无额外回执等待）。
+    fn write_bytes_on(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.write_bytes_on(stream, dst, offset_bytes, data)
+    }
+
     /// **跨卡对等映射透传**（2026-12-16 trait 上收；PP/TP 装配面只依赖 trait）。
     ///
     /// ⚠️ 已知残差（原 TP 直通口的代价，trait 上收**不改变**它）：peer 块走
@@ -1749,6 +1791,14 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
     ) -> impl Future<Output = Result<(), ModelError>> + Send {
         self.note_node();
         self.inner.copy_batch(copies)
+    }
+
+    fn copy_batch_queued(
+        &mut self,
+        copies: &[(Bytes, usize, Bytes, usize, usize)],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.note_node();
+        self.inner.copy_batch_queued(copies)
     }
 
     fn memset_zero_at(

@@ -2283,6 +2283,15 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) phase: owl_models::env::EvalPhase,
     /// 状态块池(KV/GDN/快照;按 dims 分配)
     pub(crate) pool: StatePool,
+    /// **解释器跨 eval 块池**（2026-12-16 持久化）。
+    ///
+    /// 旧口径 = 每次 eval 新建（`EvalCtx::Owned`）⇒ 每个 prefill chunk 七十多
+    /// 次**真分配**（`cuMemAllocAsync` 是流序的 = 每次都把主机扣到设备追上）。
+    /// 解释器是递归 boxed future ⇒ 每次真往返要重 poll 整条链（代价 ≈ 往返数 ×
+    /// 链深）⇒ 主机时间被放大成一个 eval 的量级。跨 chunk 复用 ⇒ 真分配 ≈ 0。
+    ///
+    /// 零 = 关（该 rank 退回旧口径）。
+    pub(crate) interp_pool: Option<owl_models::interpreters::planner::BlockPool>,
     /// 图族(捕获完成 / eager 降级;每 rank 自成一族)
     pub(crate) graphs: GraphFleet<D>,
     /// 引擎级 spec 运行态(模式/深度/草稿器)
@@ -3935,6 +3944,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         tower_graphs: VlmTowerGraphs::default(),
         logit_dump: crate::perf::logit_dump::LogitDump::from_cfg(&cfg.knobs.logit_dump),
         pool,
+        interp_pool: (boot_env.interp.block_pool_bytes > 0).then(|| {
+            owl_models::interpreters::planner::BlockPool::new(boot_env.interp.block_pool_bytes)
+        }),
         graphs,
     })
 }

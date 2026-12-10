@@ -1271,6 +1271,91 @@ pub trait DeviceClient: Send {
     /// 块内分块写入(流式装载,2026-09-26):向已 alloc 的块在
     /// offset_elems 处写入 data —— 大张量 128MB 分块流式上传的执行面,
     /// 装载域主机在途只余单块。默认 = 不支持。
+    /// **块内字节写入（指定流）**（2026-12-16）：语义与 [`Self::write_block_f32_on`]
+    /// 同（上传落哪条流 = 顺序义务归谁），但**不做 f32↔bytes 往返** ——
+    /// 表本体本来就是 u32 字，多转两次等于每 chunk 白烧两次全表拷贝。
+    /// **收掉所有"在飞的写 ack"**（2026-12-16；见 `GpuClient::pending_writes`）。
+    ///
+    /// 写法（`write_chunk_on` / `htod` 小表）只发起不等待；由调用方在**下一个
+    /// chunk 边界 / turn 边界**调本方法统一收，错误在收时响亮上抛。
+    /// 缺省 = 无在飞写（其他后端）。
+    fn settle_pending_writes(
+        &mut self,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// **块内字节写入（延迟 ack）**（2026-12-16）：把"发起"与"等 ack"拆开。
+    ///
+    /// 为什么需要：`HtodChunk` 的 ack 落点 = 该流排到该命令处的**全部前序工作**
+    /// （`notify` 的流回调语义），而 PP 的 GDN 序列表走 COMPUTE ⇒ 每 chunk 白等
+    /// 前几个 chunk 的核（实测 `pp.gdn_tables` 20 ms/chunk）。A/B 双缓冲已经保证
+    /// 这块槽要到 **2 个 chunk 之后**才被读 ⇒ 这个 ack 可以推到下一拍再收。
+    ///
+    /// 缺省 = 直接 await（等价于 [`Self::write_bytes_on`]，非 GPU 后端零改动）。
+    fn write_bytes_on_deferred(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send>>
+    where
+        Self: Sized,
+    {
+        let _ = (stream, dst, offset_bytes, data);
+        Box::pin(async {
+            Err(ModelError::Msg(
+                "write_bytes_on_deferred: 此后端未实现（延迟 ack 写）".into(),
+            ))
+        })
+    }
+
+    /// **记账式块内字节写（回执交给 `settle_pending_writes`）**（2026-12-16）。
+    ///
+    /// 与 [`Self::write_bytes_on_deferred`] 的差别：那个把"回执"作为返回值交给
+    /// 调用方保管（调用方自己决定何时 `await`）；本口**把回执挂到后端的在飞清单**
+    /// （`GpuClient::pending_writes`），由下一个 chunk 边界 / turn 边界的
+    /// [`Self::settle_pending_writes`] 统一收并**响亮上抛**错误。
+    ///
+    /// 存在理由（PP 段间流水，2026-12-16）：早扣的驱动面里 `HtodChunk` 的 ack
+    /// 落点 = **该流排到该命令处的全部前序工作**（`notify` 流回调），而 prefill
+    /// 每个 chunk 有二十多个小表 Htod（QSA 步表 11 张 × 2 段 + 输入束）⇒ 每拍
+    /// 被扣停二十多次（实测 `ev.htod` 66 ms/chunk），主机与设备**完全不重叠**。
+    /// 这些表的内容只被**同一条流**上紧随其后的核读 ⇒ 同流 FIFO 已结构性保序，
+    /// 回执只用于"捞错误 + 归还 pinned 码头"，可以推到下一拍再收。
+    ///
+    /// 缺省 = 直接 await（等价于 [`Self::write_bytes_on_deferred`]，非 GPU 后端零改动）。
+    fn write_bytes_on_queued(
+        &mut self,
+        stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            self.write_bytes_on_deferred(stream, dst, offset_bytes, data)
+                .await
+        }
+    }
+
+    fn write_bytes_on(
+        &mut self,
+        _stream: UpStream,
+        _dst: &Bytes,
+        _offset_bytes: usize,
+        _data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async {
+            Err(ModelError::Msg(
+                "write_bytes_on: 此后端未实现（需块内字节写 + 流选择）".into(),
+            ))
+        }
+    }
+
     fn write_block_f32(
         &mut self,
         _dst: &Bytes,
@@ -1504,6 +1589,22 @@ pub trait DeviceClient: Send {
             }
             Ok(())
         }
+    }
+
+    /// **记账式批量拷贝**（2026-12-16）：与 [`Self::copy_batch`] 同语义（字节落点
+    /// 一致、同流 FIFO 保序），区别只在**回执**：
+    ///
+    /// 默认实现 = 直接等（CPU face / 未覆写后端）；CUDA 档把它挂进
+    /// `pending_writes`，由下一个 chunk 边界的 `settle_pending_writes` 统一收。
+    ///
+    /// 为什么需要它：服务端是**单派发线程**，一批 launch 的执行期间任何 `submit`
+    /// 的 ack 都要排队 ⇒ PP 段间搬运（紧随首段整批 launch 之后）等一次 = 等
+    /// 整段算完（实测 `pp.p2p.copy0` p50 **50.9 ms**，占 chunk 墙钟的一半）。
+    fn copy_batch_queued(
+        &mut self,
+        copies: &[(Bytes, usize, Bytes, usize, usize)],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.copy_batch(copies)
     }
 
     /// 带偏移的块清零(E2b:GDN 状态按格重置 —— 格 = 块内等分行,
