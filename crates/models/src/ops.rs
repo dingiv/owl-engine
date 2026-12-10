@@ -1536,6 +1536,29 @@ pub fn spec_accept_greedy(
         .with_shape(Dtype::F32, vec![rows + 4])
 }
 
+/// **设备侧 1 行查表**：`out[i, :] = table[idx[i], :]`（`d_dim` 列）。
+///
+/// 唯一用途 = MTP 草稿的**子集下标 → token id**（表 = `row_to_id` 的 f32 副本，
+/// `d_dim = 1`）。与 `Embedding::embed` **同一发射面**（`owl_embed_*` 纯查表拷贝，
+/// 无数值转换 ⇒ 逐位相等），只是表来自调用方（块叶）而不是模型权重。
+///
+/// 为什么需要它：图档里草稿头的 argmax 落在**子集下标域**，链步的 embedding
+/// 查表要的是**全词表 id**；没有这个核，链步必须 D2H 回 host 映射（每步一次
+/// 同步等待，实测 0.64 ms/步）。
+pub fn gather_table_rows(
+    table: &crate::tensor::TensorOps,
+    idx: &crate::tensor::TensorOps,
+    rows: usize,
+    d_dim: usize,
+) -> crate::tensor::TensorOps {
+    crate::tensor::TensorOps::call(SemanticKernel::Embed)
+        .aux(&[rows])
+        .arg(table)
+        .arg(idx)
+        .arg_usize(d_dim)
+        .with_shape(table.dtype, vec![rows, d_dim])
+}
+
 /// **逐行 top-32 候选**(K=32;分布式采样用,2026-10-26):两段 split-K,
 /// 输出单缓冲 `[2·rows·32]`(值区行主 + 索引区,索引 f32 过线)。
 ///

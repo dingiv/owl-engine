@@ -20,9 +20,18 @@ use crate::TensorOps;
 #[derive(Clone)]
 pub struct Rope {
     /// cos 表(new 期纯计算;经 tables() 源供给执行器)
-    cos_data: Vec<f32>,
-    /// sin 表
-    sin_data: Vec<f32>,
+    ///
+    /// **`Arc<[f32]>` 而不是 `Vec<f32>`**（2026-12-15 定谳）：本结构在**每轮 decode**
+    /// 里被 clone（`draft/*/propose.rs` 为了绕开 `&mut self` 的借用冲突而按值取一份），
+    /// 而表长 = `max_context_length × rotary_dim/2` —— 110k ctx 下两表合计 **56 MB**，
+    /// 一次 clone = 一次全量 memcpy，实测 **1.4 ms/轮**（`spec.propose.pre` 0.42→1.89）。
+    /// 克隆改为**共享同一份只读表**（Arc），语义零变化。
+    /// 实测（41:00，d2，ctx 110592，12×512/128）：`spec.propose.pre` **1.886 → 0.003 ms**、
+    /// `spec.propose` 3.45 → **1.58**、`round` 12.56 → **10.65**、折算 **159 → 188.6 t/s**；
+    /// tok·轮 2.009（与改前 1.997/2.019 同档，语义不变）。
+    cos_data: std::sync::Arc<[f32]>,
+    /// sin 表（同上，共享）
+    sin_data: std::sync::Arc<[f32]>,
     /// cos 表槽 [max_pos, half](常驻块)
     cos: Weight,
     /// sin 表槽 [max_pos, half]
@@ -175,8 +184,8 @@ impl Rope {
             })
             .collect();
         Ok(Rope {
-            cos_data: cos_t,
-            sin_data: sin_t,
+            cos_data: std::sync::Arc::from(cos_t),
+            sin_data: std::sync::Arc::from(sin_t),
             cos: Weight::new(cos_key, vec![max_pos, half]),
             sin: Weight::new(sin_key, vec![max_pos, half]),
             head_dim,
@@ -212,8 +221,8 @@ impl Rope {
 
     pub fn tables(&self) -> crate::module::TableSource<'_> {
         crate::module::TableSource::new(vec![
-            (self.cos_key, &self.cos_data),
-            (self.sin_key, &self.sin_data),
+            (self.cos_key, &self.cos_data[..]),
+            (self.sin_key, &self.sin_data[..]),
         ])
     }
 

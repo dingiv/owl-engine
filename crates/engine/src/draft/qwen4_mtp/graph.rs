@@ -44,7 +44,26 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         ids: &[u32],
         base: usize,
     ) -> Result<()> {
-        let t = ids.len();
+        self.qwen4_mtp_graph_launch_t(io, h_src, h_off_bytes, ids.len(), Some(ids), base)
+            .await
+    }
+
+    /// **只发射**（行数 `t` 显式给；`ids = None` ⇒ **不填 `tok_ext`**）。
+    ///
+    /// `ids = None` 是**设备侧接力**用：链步的 token 由上一步的 `tok` 输出经
+    /// 一次 4 B D2D 拷进本步的 `tok_ext` 槽（见 [`Self::qwen4_mtp_chain_hop`]），
+    /// host 因此不需要知道它，也不需要等排水。
+    pub(super) async fn qwen4_mtp_graph_launch_t(
+        &mut self,
+        io: &Qwen4DraftIo,
+        h_src: &Bytes,
+        h_off_bytes: usize,
+        t: usize,
+        ids: Option<&[u32]>,
+        base: usize,
+    ) -> Result<()> {
+        debug_assert!(t >= 1, "链步/扩步行数必须 ≥ 1");
+        let ts_host = std::time::Instant::now();
         let page = io.page;
         let last_pos = base + t - 1;
         let nb = self.device.pool_nb();
@@ -65,14 +84,18 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             Some(t),
         )?;
         let u32f = |v: &[u32]| v.iter().map(|&x| f32::from_bits(x)).collect::<Vec<f32>>();
-        let tok_x: Vec<f32> = ids.iter().map(|&v| v as f32).collect();
         let pos_x: Vec<f32> = (0..t).map(|i| (base + i) as f32).collect();
         let slot_at = |p: usize| (flat[p / page] * page as u32 + (p % page) as u32) as f32;
         let slots_x: Vec<f32> = (0..t).map(|i| slot_at(base + i)).collect();
         let lens_x: Vec<f32> = (0..t).map(|i| (base + i + 1) as f32).collect();
         let bt_f32: Vec<f32> = flat.iter().map(|&b| b as f32).collect();
-        let fills: Vec<(&str, Vec<f32>)> = vec![
-            ("tok_ext", tok_x),
+        let mut fills: Vec<(&str, Vec<f32>)> = Vec::with_capacity(16);
+        // 设备侧接力档（`ids = None`）：本步的 token 已由上一步 `tok` 经 D2D 写入
+        // `tok_ext` 槽 —— 这里**不要**用 host 值覆盖它。
+        if let Some(ids) = ids {
+            fills.push(("tok_ext", ids.iter().map(|&v| v as f32).collect()));
+        }
+        fills.extend([
             ("pos_ext", pos_x),
             ("slots_ext", slots_x),
             ("lens_ext", lens_x),
@@ -87,7 +110,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             ("qsa_qstart", u32f(&meta.qstart)),
             ("qsa_bt_u32", u32f(&meta.bt)),
             ("qsa_bt_f32", bt_f32),
-        ];
+        ]);
         let refs: Vec<(&str, &[f32])> =
             fills.iter().map(|(n, v)| (*n, v.as_slice())).collect();
         let cols = io.cols;
@@ -113,6 +136,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     what: format!("Qwen4 MTP 图步: 种子拷贝失败（src 块 {} B, off {h_off_bytes}, 要 {nbytes} B）: {e}", h_src.len * 2),
                 }
             })?;
+        // 装填前的 host 段（页表/meta/槽向量构造）—— ctx 越大这部分越贵，先量出来
+        crate::exec::mrec("spec.qwen4mtp.host", ts_host.elapsed());
         let ts_ev = std::time::Instant::now();
         g.step(&refs).await?;
         crate::exec::mrec("spec.qwen4mtp.eval", ts_ev.elapsed());
@@ -155,21 +180,104 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 what: "Qwen4 MTP 图步: tok 槽为空".into(),
             });
         }
+        // **图输出已是 token id**（2026-12-15：闭包里 `gather_table_rows` 已把
+        // 子集下标换成 id）⇒ host 不再映射。`pick` 只用于断言域宽。
         let idx = out[0] as u32;
-        // 图输出的是**子集下标** ⇒ host 映回 token id
-        let tok = match pick.as_ref() {
-            Some(pick) => *pick
-                .row_to_id()
-                .get(idx as usize)
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!(
-                        "Qwen4 MTP 图步: 子集下标 {idx} 越界（{} 行）",
-                        pick.row_to_id().len()
-                    ),
-                })?,
-            None => idx,
-        };
-        Ok((vec![tok], res))
+        if let Some(pick) = pick.as_ref() {
+            debug_assert!(
+                (idx as usize) < pick.row_to_id().len().max(pick.rows()),
+                "Qwen4 MTP 图步: 换域后的 id {idx} 落在子集域内（换域没生效？）"
+            );
+        }
+        Ok((vec![idx], res))
+    }
+
+    /// 图 `t` 的 `res_hc` 输出块（接力链的 h 种子；图槽持久，不 free）。
+    pub(super) fn qwen4_mtp_res_block(&mut self, t: usize) -> Result<Bytes> {
+        let g = self
+            .device
+            .dev
+            .graphs
+            .qwen4_mtp_step_mut(t)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("Qwen4 MTP: t={t} 图缺席（取 res_hc）"),
+            })?;
+        g.output_block("res_hc")
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP: res_hc 槽缺席".into(),
+            })
+    }
+
+    /// **一步的接力**（设备侧，零 host 等待）：把上一步的 `tok` 输出
+    /// ①拷进下一步的 `tok_ext` 槽（4 B D2D）②落进本轮接力缓冲的第 `step` 格。
+    ///
+    /// 判据（2026-12-15 深度轴 A/B 暴露的账）：`spec.qwen4mtp.read` p50 **0.637 ms/步**
+    /// 是**等本步排水**，而链步之间它完全串行 —— d2 一轮两次 ⇒ propose 2.03 ms 里
+    /// 1.28 是 GPU、0.75 是这份串行等待。改成接力后只有**轮末一次** D2H。
+    pub(super) async fn qwen4_mtp_chain_hop(
+        &mut self,
+        from_t: usize,
+        to_t: usize,
+        step: usize,
+    ) -> Result<()> {
+        let graphs = &mut self.device.dev.graphs;
+        let src = graphs
+            .qwen4_mtp_step_mut(from_t)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("Qwen4 MTP 接力: 源图 t={from_t} 缺席"),
+            })?
+            .output_block("tok")
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP 接力: 源图 tok 槽缺席".into(),
+            })?;
+        let dst_slot = graphs
+            .qwen4_mtp_step_mut(to_t)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("Qwen4 MTP 接力: 目标图 t={to_t} 缺席"),
+            })?
+            .input_block("tok_ext")
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP 接力: 目标图 tok_ext 槽缺席".into(),
+            })?;
+        let dout = graphs
+            .qwen4_draft_out()
+            .cloned()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP 接力: 接力缓冲缺席".into(),
+            })?;
+        let face = graphs
+            .qwen4_mtp_step_mut(to_t)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("Qwen4 MTP 接力: 目标图 t={to_t} 缺席（face）"),
+            })?
+            .face_mut();
+        let ts = std::time::Instant::now();
+        face.copy_block_at(&src, 0, &dst_slot, 0, 4).await?;
+        face.copy_block_at(&src, 0, &dout, step * 4, 4).await?;
+        crate::exec::mrec("spec.qwen4mtp.hop", ts.elapsed());
+        Ok(())
+    }
+
+    /// **轮末一次读**：把接力缓冲的前 `n` 格（F32 承载的 **token id**）读回。
+    pub(super) async fn qwen4_mtp_read_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
+        let dout = self
+            .device
+            .dev
+            .graphs
+            .qwen4_draft_out()
+            .cloned()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "Qwen4 MTP: 接力缓冲缺席（读草稿）".into(),
+            })?;
+        let mut buf = vec![0u8; 4 * n];
+        let ts = std::time::Instant::now();
+        let face = self.device.dev.graphs.session.face_mut();
+        face.dtoh_at(&dout, 0, &mut buf).await?;
+        crate::exec::mrec("spec.qwen4mtp.rd", ts.elapsed());
+        Ok(buf
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+            .collect())
     }
 
     /// 转调公共体（Engine 侧的 face 在 `graphs.session`）。

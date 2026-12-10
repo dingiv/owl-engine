@@ -115,6 +115,10 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     /// **草稿步的子集头**（2026-12-13 W22；`None` = 用全表头）。
     /// 捕获期烘进 `qwen4_mtp` 图的闭包；eager 路从这里取。
     pub qwen4_head_pick: Option<crate::draft::qwen4_mtp::DraftHeadPick>,
+    /// **一轮草稿的接力缓冲**（`[depth]` F32 持久块）：每步的 `tok` 输出
+    /// 用一次 4 B D2D 落到 `draft_out[step]`，轮末**一次** D2H 读回整轮草稿。
+    /// 为什么：每步各自 D2H 会把"读回等排水"串进关键路径（实测 0.64 ms/步）。
+    pub qwen4_draft_out: Option<Bytes>,
 }
 /// **臂事实**(2026-10-19 审查):boot 自证行原先只报"**面**登记"(`FI 节点登记=true`),
 /// 而**臂**由 models 侧顺序决定 —— 两者可以不一致(实测:flavor `verify_fi=true`
@@ -236,6 +240,11 @@ impl<D: DeviceClient> GraphFleet<D> {
     /// **Qwen4 MTP 草稿步图**（`t` = 本步行数；None = 未捕获/非该档）。
     pub(crate) fn qwen4_mtp_step_mut(&mut self, t: usize) -> Option<&mut GraphPlan<D>> {
         self.qwen4_mtp.get_mut(t).and_then(|g| g.as_mut())
+    }
+
+    /// **一轮草稿的接力缓冲**（`[depth]` F32；`None` = 非 Qwen4-MTP 档）。
+    pub(crate) fn qwen4_draft_out(&self) -> Option<&Bytes> {
+        self.qwen4_draft_out.as_ref()
     }
 
     /// fold 桶（rows = 1..=depth+1；桶下标 = rows-1）。
@@ -671,6 +680,18 @@ impl<D: DeviceClient> GraphFleet<D> {
                 qwen4_mtp[t] = g;
             }
         }
+        // ③b.4b **一轮草稿的接力缓冲**（每步 4 B D2D 落一格，轮末一次 D2H 读全轮）
+        let qwen4_draft_out = if boot.spec.is_qwen4_mtp() {
+            let d = boot.spec.depth().max(1);
+            Some(
+                session
+                    .face_mut()
+                    .alloc_uninit(Dtype::F32, d, "qwen4.draft_out")
+                    .await?,
+            )
+        } else {
+            None
+        };
         // ③b.5 **多路 spec verify 图族**（M2；index = 批宽 W，T=W·depth1）。
         // 仅生产 depth、无词表切、max_batch≥2 时捕获；失败/缺席 ⇒ 该宽回落。
         // **为什么按宽各捕一张**：图行数 / 记录槽 / 注意力 scratch 都已定形，
@@ -917,6 +938,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             dflash_select,
             qwen4_mtp,
             qwen4_head_pick,
+            qwen4_draft_out,
         })
     }
 
@@ -3004,6 +3026,19 @@ impl<D: DeviceClient> GraphFleet<D> {
     ///
     /// 为什么必须逐 run 拷：子集 id 稀疏（成百上千段），`copy_block_at` 一次一段；
     /// 段数 ~1e4 × 15 µs ≈ 0.15 s（boot 可接受）。
+    /// **子集下标 → token id 的设备映射表**（`[rows]` F32 持久块，`row_to_id` 的副本）。
+    ///
+    /// 图档闭包用它把草稿头的 argmax（**子集下标域**）换成 **token id**（embedding
+    /// 的查表域）—— 这样链步的 token 接力可以全在设备侧完成，不再每步 D2H。
+    /// 表是**常量**（boot 建一次，图里烘死）；词表切换（不同档）走 boot 重建。
+    async fn draft_head_id_map(session: &mut GraphPlan<D>, ids: &[u32]) -> Result<Bytes> {
+        let raw: Vec<u8> = ids.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect();
+        Ok(session
+            .face_mut()
+            .htod(Dtype::F32, &vec![ids.len()], &raw, "qwen4.draft_head_map")
+            .await?)
+    }
+
     async fn build_draft_head_subset(
         session: &mut GraphPlan<D>,
         boot: &FleetBoot<'_>,
@@ -3134,12 +3169,15 @@ impl<D: DeviceClient> GraphFleet<D> {
                 runs.len(),
                 t0.elapsed().as_secs_f32()
             );
+            // **设备侧映射表**（`id = map[子集下标]`；图内换域，链步不再回 host）
+            let map = Self::draft_head_id_map(session, &ids).await?;
             return Ok(Some(DraftHeadPick::Gguf(DraftHeadSubset {
                 bank: bank_view,
                 ty,
                 rows: n_sub,
                 row_to_id: ids,
                 off: TensorOps::of_block(off.id, Dtype::F32, vec![2]),
+                map: Some(map),
                 k,
             })));
         }
@@ -3262,11 +3300,13 @@ impl<D: DeviceClient> GraphFleet<D> {
             runs.len(),
             t0.elapsed().as_secs_f32()
         );
+        let map = Self::draft_head_id_map(session, &ids).await?;
         Ok(Some(DraftHeadPick::I8(DraftHeadI8Subset {
             q: TensorOps::of_block(q_bank.id, Dtype::I8, vec![n_sub, k]),
             s: TensorOps::of_block(s_bank.id, Dtype::F32, vec![n_sub]),
             rows: n_sub,
             row_to_id: ids,
+            map: Some(map),
             k,
         })))
     }
@@ -3454,7 +3494,17 @@ impl<D: DeviceClient> GraphFleet<D> {
                     head_rows,
                     vocab,
                 );
-                let tok = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
+                let idx = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
+                // **子集下标 → token id**（图内一步换域）：链步的 embedding 查表、
+                // 以及本图的 `tok` 输出都必须是**全词表 id**。子集缺席时 argmax
+                // 已经是 id（全表头），不做任何事。
+                let tok = match pick_ref.as_ref().and_then(|p| p.map_blk()) {
+                    Some(map) => {
+                        let table = TensorOps::of_block(map.id, Dtype::F32, vec![n_rows, 1]);
+                        owl_models::ops::gather_table_rows(&table, &idx, 1, 1)
+                    }
+                    None => idx,
+                };
                 sc.output("tok", &tok)?;
                 sc.output("res_hc", &out.h)
             },

@@ -28,6 +28,17 @@ enum ChainGate {
     Skip,
 }
 
+/// **草稿链的设备侧接力**（2026-12-15）：`true` = 链步之间只走 4 B D2D（token 不进
+/// host、不等排水），一轮只在**轮末读一次**；`false` = 老路（每步 `graph_step`
+/// 一次 D2H 同步 + host 映射）。
+///
+/// 判据（41:00，d2/d3 同 build，512/128 temp0 随机池）：
+/// - `spec.qwen4mtp.read` p50 = **0.637 ms/步**（= 等本步排水），步间完全串行；
+/// - d2 一轮两步 ⇒ propose 2.03 ms = 1.28 GPU + 0.75 串行等待；
+/// - d3 三步 ⇒ propose 2.87 ms，而 AL 只有 +1.6%（m 直方图 p1 0.69 / p2 0.35 /
+///   p3 0.13）⇒ 深度轴本身不赚，但它把每步的等待成本摊到了台面上。
+const CHAIN_D2D: bool = true;
+
 fn chain_gate(io: &Qwen4DraftIo, chain_pos: usize) -> ChainGate {
     chain_gate_with(io.qcfg.compress, chain_pos, QWEN4_MTP_CHAIN_SKIP)
 }
@@ -264,7 +275,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // ⚠️ 图档的 `res_hc` 是**图输出槽**（持久块）：链步直接拿它的末行做 h
         // （D2D），不做任何 host 往返；eager 路则用刚 eval 出来的根块（要 free）。
         let mut graph_res: Option<Bytes> = None;
-        let (mut drafts, mut carry) = if graph_ok {
+        // **设备侧接力档**：extend 只发射不收割（草稿在轮末统一读）
+        let mut d2d = graph_ok
+            && CHAIN_D2D
+            && self.device.dev.graphs.qwen4_mtp_step_mut(1).is_some()
+            && self.device.dev.graphs.qwen4_draft_out().is_some();
+        let (mut drafts, mut carry) = if d2d {
+            self.qwen4_mtp_graph_launch(&io, &hb, 0, toks, base).await?;
+            graph_res = Some(self.qwen4_mtp_res_block(m + 1)?);
+            (Vec::new(), None)
+        } else if graph_ok {
             let (tok, res) = self.qwen4_mtp_graph_step(&io, &hb, 0, toks, base).await?;
             graph_res = Some(res);
             (tok, None)
@@ -272,11 +292,18 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let (d, c) = self.qwen4_mtp_steps(&st, &io, &h_view, toks, base).await?;
             (d, Some(c))
         };
+        if d2d {
+            // extend 的草稿接力出去：→ t=1 的 `tok_ext`（第一步的输入）+ 接力缓冲第 0 格。
+            // 若 t=1 图缺席/缓冲缺席，`d2d` 已在上面被降级。
+            self.qwen4_mtp_chain_hop(m + 1, 1, 0).await?;
+        }
         // ② 链步：各 1 行，吃上一步 res_hc 的末行。
         // `short`（A3）⇒ 链步归零：下一轮的草稿由 suffix 整块接（见 `mod.rs` 的
         // `PROPOSE_SHORT`；预测错只丢一轮 AL，正确性不变）。
         let chain_steps = if short { 0 } else { depth.saturating_sub(1) };
+        let mut done = 0usize; // 真正跑过的链步（压缩组门会 break）
         for step in 1..=chain_steps {
+            done = step;
             // eager 路的接力根块（图档路 = `graph_res`，是图槽）
             let h = match (carry.as_ref(), graph_res.as_ref()) {
                 (Some(c), _) => {
@@ -295,9 +322,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     })
                 }
             };
-            let tk = *drafts.last().ok_or_else(|| ModelError::EngineInvariant {
-                what: "Qwen4 MTP: 链步缺上一步草稿".into(),
-            })?;
+            // 接力档的 token 不在 host（上一步的 `tok` 已被 hop 拷进 tok_ext 槽）
+            let tk = if d2d {
+                0
+            } else {
+                *drafts.last().ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4 MTP: 链步缺上一步草稿".into(),
+                })?
+            };
             let chain_pos = fp + step;
             // **压缩组门**（W6 的替代；判据见 `chain_gate`，与首轮链步同源）
             match chain_gate(&io, chain_pos) {
@@ -330,11 +362,31 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let prev_rows = gres.len / io.cols.max(1);
             let off = (prev_rows - 1) * io.cols * 2;
             let prev = gres.clone();
+            if d2d {
+                // 只发射（tok_ext 由上一跳的 hop 写好）→ 立刻把本步 tok 接力出去
+                self.qwen4_mtp_graph_launch_t(&io, &prev, off, 1, None, chain_pos)
+                    .await?;
+                self.qwen4_mtp_chain_hop(1, 1, step).await?;
+                graph_res = Some(self.qwen4_mtp_res_block(1)?);
+                continue;
+            }
             let (tok, next) = self
                 .qwen4_mtp_graph_step(&io, &prev, off, &[tk], chain_pos)
                 .await?;
             graph_res = Some(next);
             drafts.extend(tok);
+        }
+        // **接力档的轮末收割**：一次 D2H 拿回本轮全部草稿（F32 承载的 token id）。
+        if d2d && !drafts.is_empty() {
+            return Err(ModelError::EngineInvariant {
+                what: "Qwen4 MTP 接力档: 草稿应在轮末统一读（中途不该有人 extend）".into(),
+            });
+        }
+        if d2d {
+            let n = 1 + if short { 0 } else { done.min(chain_steps) };
+            drafts = self.qwen4_mtp_read_drafts(n).await?;
+            // 接力档不走 `graph_read`，把"待收割"标记清干净（历史路径靠它判状态）
+            self.device.dev.spec_rt.qwen4_mtp_pending = 0;
         }
         // eager 路的接力根块没人消费（图档的 `res_hc` 是图槽，不 free）
         if let Some(old) = carry {

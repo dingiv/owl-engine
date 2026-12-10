@@ -136,6 +136,8 @@ pub(crate) struct DraftHeadSubset {
     pub row_to_id: Vec<u32>,
     /// `[2]` F32 = {0, 1}（`expert_gguf_gemm` 的单槽区间；常量块，图里可烘）
     pub off: TensorOps,
+    /// `[rows]` F32 = `row_to_id` 的**设备副本**（图内 `id = map[idx]` 的唯一数据面）
+    pub map: Option<owl_iface::contract::Bytes>,
     pub k: usize,
 }
 
@@ -159,6 +161,8 @@ pub(crate) struct DraftHeadI8Subset {
     pub rows: usize,
     /// bank 行号 → token id
     pub row_to_id: Vec<u32>,
+    /// `[rows]` F32 = `row_to_id` 的**设备副本**（图内 `id = map[idx]` 的唯一数据面）
+    pub map: Option<owl_iface::contract::Bytes>,
     pub k: usize,
 }
 
@@ -188,6 +192,18 @@ impl DraftHeadPick {
         match self {
             Self::Gguf(s) => &s.row_to_id,
             Self::I8(s) => &s.row_to_id,
+        }
+    }
+
+    /// **子集下标 → token id 的设备映射表**（`[rows]` F32 块；`None` = 未建/全表头）。
+    ///
+    /// 消费面 = 图档闭包：草稿头 argmax 出来的是子集下标，链步 embedding 要的是
+    /// 全词表 id ⇒ 图内 `gather_table_rows(map, idx, 1, 1)` 一步换域，链步从此
+    /// 不再需要 host 往返（`spec.qwen4mtp.read` 从"每步一次"降到"每轮一次"）。
+    pub(crate) fn map_blk(&self) -> Option<&owl_iface::contract::Bytes> {
+        match self {
+            Self::Gguf(s) => s.map.as_ref(),
+            Self::I8(s) => s.map.as_ref(),
         }
     }
 
