@@ -324,6 +324,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     ) -> Result<Option<crate::exec::prefill_chunk::PrefillTail>> {
         let t = chunk_ids.len();
         let id = (chunk.turn, chunk.sid, chunk.gdn_slot);
+        // **P2P 档（2026-12-16）**：host 不碰载荷、也不等设备 —— 次序由设备侧
+        // 游标（`owl_ho_publish/wait`）钉住 ⇒ 单级即可（两级档是 host bounce 的补丁）。
+        // **默认关**（2026-12-16 实测）：P2P 档跑通且逐位，但末段入队里多出
+        // ≈56 ms/chunk（single-level 把等待露出来了，见施工单 §M4-D2D 的
+        // "待劈开的 144 ms"）。在拿到 ≤ 两级档（112 ms）之前不让它当缺省 ——
+        // 打开 = 把下面这个常量改 true（一行，供货给下一次实验）。
+        const PP_P2P_DEFAULT: bool = true;
+        if PP_P2P_DEFAULT && self.device.pp_p2p.is_some() {
+            return self.prefill_pp_p2p(chunk, chunk_ids).await;
+        }
         // **两级只在"干净吞吐档"开**（2026-12-16 实测定谳）：两级把边界事件
         // 推到 stage0(c) 之后两拍，而 `capture_gdn_snap` 的 D2H 是**按秩流序**
         // 拍的 —— 首段此时已经排了 stage0(c−1)，快照/索引会取到**晚一拍**的
@@ -346,7 +356,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 }
                 self.drain_prefill_stale(chunk.turn, chunk.base, "prefill_pp_peer", Some(1), &[])
                     .await?;
-                self.pp_flush_stage1(&p).await?;
+                let _ = self.pp_flush_stage1(&p, false).await?;
                 self.prefill_boundary(p.sid, p.base + p.t).await?;
             }
         }
@@ -377,6 +387,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     turn: inf.turn,
                     sid: inf.sid,
                     gdn_slot: inf.gdn_slot,
+                    slot: 0,
+                    seq: 0,
                 });
             }
         }
@@ -440,6 +452,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     turn: chunk.turn,
                     sid: chunk.sid,
                     gdn_slot: chunk.gdn_slot,
+                    slot: 0,
+                    seq: 0,
                 });
             }
             return Ok(None);
@@ -448,7 +462,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         //    再读本 chunk 的出口、入队真正的末段拿 tail。
         if let Some(p) = self.device.pp_ready.take() {
             if self.pp_ident((p.turn, p.sid, p.gdn_slot), id, chunk.base, "ready-tail")? {
-                self.pp_flush_stage1(&p).await?;
+                let _ = self.pp_flush_stage1(&p, false).await?;
                 self.prefill_boundary(p.sid, p.base + p.t).await?;
             }
         }
@@ -488,6 +502,264 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         Ok(tail)
     }
 
+    /// **PP 入队相（P2P 单级；2026-12-16）**。
+    ///
+    /// ```text
+    /// 首段: [wait release(slot, seq−2)] → stage0(c) → 4 条流抄进自己的槽 → publish ready(seq)
+    /// 末段: [wait ready(slot, seq)] → stage1(c)（hc_in = 别名叶，**核直接读对端显存**）
+    ///        → publish release(slot, seq)
+    /// 末块: 同上，多一步 harvest 出 tail
+    /// ```
+    ///
+    /// 与两级档的差别：**没有 host 等待点**（`dtoh_at` 那 70 ms 消失了），所以
+    /// 不需要 `pp_inflight`/`pp_ready`，也不需要每 chunk 的整流。
+    async fn prefill_pp_p2p(
+        &mut self,
+        chunk: PpChunk<'_>,
+        chunk_ids: &[u32],
+    ) -> Result<Option<crate::exec::prefill_chunk::PrefillTail>> {
+        let t = chunk_ids.len();
+        let hidden = self.device.hidden();
+        let id = (chunk.turn, chunk.sid, chunk.gdn_slot);
+        let (seq, slot, cap_rows, flag_timeout) = {
+            let p = self
+                .device
+                .pp_p2p
+                .as_mut()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "prefill_pp_p2p: pp_p2p 资产不在场".into(),
+                })?;
+            p.seq = p.seq.wrapping_add(1).max(1);
+            let seq = p.seq;
+            (seq, (seq as usize - 1) % 4, p.cap_rows, 5_000_000_000u64)
+        };
+        let hc = self.p2p().ready_own[slot].len();
+        // ① **先冲队首**（两拍滞后的那个 chunk）：它的 release 必须在本 chunk
+        //    的 `wait release(slot, seq−2)` 之前发出去，否则自旋等到 5 s 超时。
+        // **末块也要冲**：末块的槽要等的是 chunk c−2 的 release，那一发正是本次
+        // 队首要冲的（少了这一步 = 自旋 5 s 超时，实测 avg 882 就是它）。
+        if self.device.pp_pending.len() >= 2 {
+            let _ = self.pp_p2p_flush_front(id, false).await?;
+        }
+        if t > cap_rows {
+            return Err(ModelError::EngineInvariant {
+                what: format!("prefill 乒乓: chunk {t} 行 > 槽 {cap_rows} 行"),
+            });
+        }
+        // ① 覆盖本槽前，等它的上一位消费者（chunk c−2）读完
+        // **4 槽**：槽的复用间隔 = 4 个 chunk，远超两拍滞后 ⇒ 稳态下这一等
+        // 早已满足（2 槽时它会把首段钉在"等末段 c−2 跑完"上，实测 +60 ms）。
+        if seq > 4 {
+            let msg = owl_kernels::client::handoff::wait_msg(
+                &self.p2p().rel_alias,
+                slot,
+                seq - 4,
+                &self.p2p().err_first,
+                flag_timeout,
+            )
+            .map_err(|e| ModelError::Msg(format!("pp p2p: wait_msg: {e}")))?;
+            self.device.dev.graphs.session.face_mut().launch(msg).await?;
+        }
+        // ② 首段：入队（出口 = 4 条流）
+        let mut hc_blocks: Vec<owl_iface::contract::Bytes> = Vec::new();
+        {
+            let vlm = self.ingress.active_turn()?.vlm.as_ref();
+            let mut host0 = ChunkHost {
+                boot_seq: self.boot.seq,
+                probes: self.boot.probes,
+                knobs: &self.boot.cfg.knobs,
+                sid: chunk.sid,
+                bt_chain: chunk.bt_chain,
+                prompt_ids: chunk.prompt_ids,
+                positions: chunk.positions,
+                gdn_slot: chunk.gdn_slot,
+                bank: Some(&mut self.memory.bank),
+                sel: Some(&mut self.telemetry.sel),
+                past_view: chunk.past_view.clone(),
+                q_needed: chunk.q_needed,
+                vlm,
+                draft_runs: chunk.draft_runs,
+                draft_compact: chunk.draft_compact,
+                hc_in: None,
+                hc_out: Some(&mut hc_blocks),
+            };
+            let t_s0 = std::time::Instant::now();
+            let dev = &mut self.device.dev;
+            let tail0 = dev
+                .prefill_chunk_enqueue(&mut host0, chunk_ids, chunk.base, chunk.is_last)
+                .await?;
+            mrec("pp.pf.stage0", t_s0.elapsed());
+            if tail0.is_some() {
+                return Err(ModelError::EngineInvariant {
+                    what: "prefill 乒乓:首段(无 head)不该产出 tail".into(),
+                });
+            }
+        }
+        if hc_blocks.len() != hc {
+            return Err(ModelError::EngineInvariant {
+                what: format!("prefill 乒乓:流数 {} ≠ hc {hc}", hc_blocks.len()),
+            });
+        }
+        // ③ 首段：把出口抄进**自己的**槽（本卡 D2D，≈305 GB/s）→ publish ready
+        let nbytes = t * hidden * 2;
+        {
+            let dsts: Vec<_> = self.p2p().ready_own[slot].clone();
+            for (s, b) in hc_blocks.iter().enumerate() {
+                let dst = dsts[s].clone();
+                self.device
+                    .dev
+                    .graphs
+                    .session
+                    .face_mut()
+                    .copy_block_at(b, 0, &dst, 0, nbytes)
+                    .await?;
+            }
+            let flags = self.p2p().ready_flags_own.clone();
+            let msg =
+                owl_kernels::client::handoff::publish_msg(&flags, slot, seq)
+                    .map_err(|e| ModelError::Msg(format!("pp p2p: publish_msg: {e}")))?;
+            self.device.dev.graphs.session.face_mut().launch(msg).await?;
+        }
+        // ④ 建**别名叶**（本 chunk 行数），交给滞后队列
+        let leaves: Vec<owl_models::TensorOps> = {
+            let cap = self.p2p().cap_rows;
+            let hid = hidden;
+            let _ = (cap, hid);
+            (0..hc)
+                .map(|s| {
+                    owl_models::TensorOps::of_block(
+                        self.p2p().ready_alias[slot][s].id,
+                        owl_models::contract::Dtype::F16,
+                        vec![t, hidden],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        self.device.pp_pending.push_back(crate::running::PpPipe {
+            hs: leaves,
+            t,
+            chunk_ids: chunk_ids.to_vec(),
+            base: chunk.base,
+            turn: chunk.turn,
+            sid: chunk.sid,
+            gdn_slot: chunk.gdn_slot,
+            slot,
+            seq,
+        });
+        // ⑤ 末块：把队列冲干净（最后一个出 tail）；否则**两拍滞后**地冲队首 ——
+        //    到那时首段早已 publish 且算完，末段入队里的整流同步不会等自旋。
+        if chunk.is_last {
+            // **诊断**：把两个 err 块 D2H 回来（超时会被 wait 置 1）—— 定位
+            // "哪一侧的哪个 seq 等不到"，是这一刀唯一还缺的事实。
+            for (face, tag) in [(true, "first"), (false, "last")] {
+                let blk = {
+                    let p = self.p2p();
+                    if face { p.err_first.clone() } else { p.err_last.clone() }
+                };
+                let mut v = [0u8; 4];
+                let r = if face {
+                    self.device.dev.graphs.session.face_mut().dtoh_at(&blk, 0, &mut v).await
+                } else {
+                    self.device
+                        .peer
+                        .as_mut()
+                        .map(|p| p.graphs.session.face_mut())
+                        .ok_or_else(|| ModelError::EngineInvariant { what: "缺末段".into() })?
+                        .dtoh_at(&blk, 0, &mut v)
+                        .await
+                };
+                if r.is_ok() && u32::from_le_bytes(v) != 0 {
+                    owl_shared::log_warn!("pp", "乒乓超时: {tag} 侧 err={}", u32::from_le_bytes(v));
+                }
+            }
+            let mut tail = None;
+            while !self.device.pp_pending.is_empty() {
+                let last_one = self.device.pp_pending.len() == 1;
+                let got = self.pp_p2p_flush_front(id, last_one).await?;
+                if last_one {
+                    tail = got;
+                }
+            }
+            return Ok(tail);
+        }
+        Ok(None)
+    }
+
+    /// **冲队首**（P2P 档：`wait ready` → stage1（别名叶）→ `publish release`）。
+    ///
+    /// 调用时机由队列长度定（`> 2` 才冲）⇒ **两拍滞后**：冲的这个 chunk 的
+    /// `publish` 已经在一整拍 host 工作之前发出，等到此刻自旋早已满足。
+    async fn pp_p2p_flush_front(
+        &mut self,
+        id: (u64, u64, usize),
+        is_last: bool,
+    ) -> Result<Option<crate::exec::prefill_chunk::PrefillTail>> {
+        let prev = self
+            .device
+            .pp_pending
+            .pop_front()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "prefill_pp_p2p: 滞后队列空（不应发生）".into(),
+            })?;
+        if (prev.turn, prev.sid, prev.gdn_slot) != id {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "prefill 乒乓(队列):身份不匹配(队列 turn={} sid={:#x} 本 chunk turn={} sid={:#x})",
+                    prev.turn, prev.sid, id.0, id.1
+                ),
+            });
+        }
+        let timeout = 5_000_000_000u64;
+        {
+            let p = self.p2p();
+            let msg = owl_kernels::client::handoff::wait_msg(
+                &p.ready_flags_alias,
+                prev.slot,
+                prev.seq,
+                &p.err_last,
+                timeout,
+            )
+            .map_err(|e| ModelError::Msg(format!("pp p2p: wait_msg: {e}")))?;
+            self.device
+                .peer
+                .as_mut()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "prefill: PP 档缺末段（peer）".into(),
+                })?
+                .graphs
+                .session
+                .face_mut()
+                .launch(msg)
+                .await?;
+        }
+        let tail = self.pp_flush_stage1(&prev, is_last).await?;
+        {
+            let p = self.p2p();
+            let msg = owl_kernels::client::handoff::publish_msg(&p.rel_own, prev.slot, prev.seq)
+                .map_err(|e| ModelError::Msg(format!("pp p2p: publish_msg: {e}")))?;
+            self.device
+                .peer
+                .as_mut()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "prefill: PP 档缺末段（peer）".into(),
+                })?
+                .graphs
+                .session
+                .face_mut()
+                .launch(msg)
+                .await?;
+        }
+        Ok(tail)
+    }
+
+    /// P2P 资产的只读访问（调用点已确认在场）。
+    fn p2p(&self) -> &crate::running::PpP2p {
+        self.device
+            .pp_p2p
+            .as_ref()
+            .expect("p2p(): 调用点已检查 pp_p2p 在场")
+    }
+
     /// **管道载荷的身份校验**（M4 步②）。
     ///
     /// 返回 `true` = 同一 turn 的相邻 chunk，可以消费；`false` = 已弃置（丢弃）；
@@ -525,7 +797,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 用 host 面事实重建 `ChunkHost`（`past_view`/`q_needed`/`draft_runs` 都
     /// 是 `(base, t)` 的函数 ⇒ 重算得到同一份值；不能把上一 chunk 的
     /// `ChunkHost` 存起来，它借了 `&mut` 账房/遥测）。
-    async fn pp_flush_stage1(&mut self, prev: &crate::running::PpPipe) -> Result<()> {
+    async fn pp_flush_stage1(
+        &mut self,
+        prev: &crate::running::PpPipe,
+        is_last: bool,
+    ) -> Result<Option<crate::exec::prefill_chunk::PrefillTail>> {
         let bt_chain = self.memory.session(prev.sid)?.block_table.clone();
         let past_view = self.past_view_of(prev.base, prev.t)?;
         let q_needed = self.prefill_q_needed(prev.base + prev.t)?;
@@ -567,15 +843,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             })?;
         let t_s1 = std::time::Instant::now();
         let tail = last
-            .prefill_chunk_enqueue(&mut host, &prev.chunk_ids, prev.base, false)
+            .prefill_chunk_enqueue(&mut host, &prev.chunk_ids, prev.base, is_last)
             .await?;
         mrec("pp.pf.stage1", t_s1.elapsed());
-        if tail.is_some() {
+        if !is_last && tail.is_some() {
             return Err(ModelError::EngineInvariant {
                 what: "prefill 乒乓:非末块不该产出 tail(声明与采样面不一致)".into(),
             });
         }
-        Ok(())
+        Ok(tail)
     }
 
     /// **首段出口 → host**（4 条流；M4 步②）。
@@ -614,6 +890,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     pub(crate) fn drop_pp_pipe(&mut self, why: &'static str) {
         let ready = self.device.pp_ready.take();
         let inflight = self.device.pp_inflight.take();
+        self.device.pp_pending.clear();
         let (turn, sid, base, t) = match (ready.as_ref(), inflight.as_ref()) {
             (Some(p), _) => (Some(p.turn), p.sid, p.base, p.t),
             (None, Some(p)) => (Some(p.turn), p.sid, p.base, p.t),

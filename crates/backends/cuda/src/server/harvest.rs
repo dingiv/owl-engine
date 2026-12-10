@@ -481,9 +481,15 @@ impl GpuServer {
             return ack.send(Err(ModelError::Msg(format!("htod raw async: {e:?}"))));
         }
         // **借用安全**：同步流 ⇒ 回执时驱动/设备已读完 host 缓冲
+        //
+        // ⚠️ 这是 PP 段间流水唯一可见的"排空 COMPUTE"点（2026-12-16 加计时：
+        // 之前它**完全不出现在 metrics 里**，只能靠猜）。PP 档里流上可能排着
+        // 跨卡自旋核 ⇒ 这一同步会把对端进度变成 host 等待。
+        let t_sync = std::time::Instant::now();
         if let Err(e) = stream.synchronize() {
             return ack.send(Err(ModelError::Msg(format!("htod raw sync: {e:?}"))));
         }
+        self.sink.timer("srv.htod.drain", t_sync.elapsed());
         ack.send(Ok(()));
     }
 

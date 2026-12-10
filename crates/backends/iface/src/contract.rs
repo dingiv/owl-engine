@@ -1072,6 +1072,59 @@ pub trait DeviceClient: Send {
         async move { self.exec(Command::Free { ids }).await?.into_done("free") }
     }
 
+    // ---- 跨卡对等映射(PP/TP 段间 hand-off;2026-12-16 用户裁决上收 trait)----
+    //
+    // **为什么上 trait**（用户 2026-12-16 裁决）：外部模块（engine 的 PP/TP 装配面）
+    // 只许依赖 `DeviceClient`，不许 `client_mut()` 直通具体实现类 —— 否则
+    // "接口不唯一/模块间两套规范"就成立了（TP 档当年的 D1 直通口是历史债）。
+    //
+    // **缺省 = 响亮拒**（P3：不静默降级）—— 不认识 peer 的后端（CPU/测试后端）
+    // 一调用就得到明确错误，而不是"分配成功但指向垃圾"。
+    //
+    // **语义（v1）**：分配侧持有所有权（只它 `peer_release`），导入侧得到
+    // **只读**别名（跨卡写在本机驱动上不可用，见施工单 §M4-D2D 实测）。
+    /// 分配一块**对端可导入**的 VMM 块：`(本地块句柄, 供对端导入的凭据)`。
+    fn peer_alloc(
+        &mut self,
+        bytes: usize,
+        name: &str,
+    ) -> impl Future<Output = Result<(Bytes, Vec<u8>), ModelError>> + Send {
+        let bytes = bytes;
+        let name = name.to_string();
+        async move {
+            Err(ModelError::Msg(format!(
+                "peer_alloc: 本后端不支持跨卡对等映射（bytes={bytes} name={name}）"
+            )))
+        }
+    }
+
+    /// 把对端的凭据导入为本卡 **只读** VA 别名（返回别名块句柄）。
+    fn peer_import(
+        &mut self,
+        credential: Vec<u8>,
+        bytes: usize,
+        peer_uuid: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
+        let (credential, peer_uuid, name) = (credential, peer_uuid.to_string(), name.to_string());
+        async move {
+            let _ = (credential, peer_uuid, name);
+            Err(ModelError::Msg(format!(
+                "peer_import: 本后端不支持跨卡对等映射（bytes={bytes}）"
+            )))
+        }
+    }
+
+    /// 归还对等块：**本端分配的**（真还给驱动）与**导入的别名**（只摘本地映射）都可传；
+    /// 所有权只在本端分配的一侧（导入侧绝不释放对端的分配）。
+    fn peer_release(&mut self, ids: Vec<u64>) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async move {
+            Err(ModelError::Msg(format!(
+                "peer_release: 本后端不支持跨卡对等映射（ids={ids:?}）"
+            )))
+        }
+    }
+
     /// **结清口径的归还**(N4 兜底;2026-10-20):调用方已把**借出登记结清**
     /// (store `drain_owner`:删登记 + 出三层账 + 摘池索引),这里只把块**真还驱动**
     /// —— 不再查池、不再补 `FreeEvent`(否则账本会记"幽灵归还")。

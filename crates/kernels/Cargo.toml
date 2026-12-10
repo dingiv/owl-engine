@@ -84,6 +84,8 @@ owl-cuda = { path = "../backends/cuda" }
 # 测试样板收编(#[owl_test(gpu)];同步体模式 —— 不建 runtime)
 owl-macros = { path = "../macros" }
 serde_json = "1"
+# 跨卡 hand-off 台子要 async(GpuClient 的命令面;其余台子用 #[owl_test(gpu)] 同步体)
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 
 [dependencies]
 # **全局日志/计量单一产地**(2026-10-29 用户裁决:对 kernels 开这个口子):

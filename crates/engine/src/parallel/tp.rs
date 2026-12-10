@@ -927,7 +927,7 @@ async fn release_staging_pair(
         let r = if host {
             face.client_mut().host_release(ids).await
         } else {
-            face.client_mut().peer_release(ids).await
+            face.peer_release(ids).await
         };
         match r {
             Ok(()) => owl_shared::log_info!("tp", "装配失败收尾:{tag} staging 已释放"),
@@ -1308,7 +1308,7 @@ async fn handshake_staging(
             .await
     } else {
         face0
-            .peer_import(cred1, bytes, uuid1.to_string(), "tp.peer.r0")
+            .peer_import(cred1, bytes, &uuid1, "tp.peer.r0")
             .await
     };
     let p0 = match p0 {
@@ -1331,7 +1331,7 @@ async fn handshake_staging(
             .await
     } else {
         face1
-            .peer_import(cred0, bytes, uuid0.to_string(), "tp.peer.r1")
+            .peer_import(cred0, bytes, &uuid0, "tp.peer.r1")
             .await
     };
     let p1 = match p1 {

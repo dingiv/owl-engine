@@ -217,6 +217,11 @@ facet = "feature.tp"
 desc = "TP/双 rank 通信链"
 
 [[tag]]
+id = "feat.pp"
+facet = "feature.pp"
+desc = "Layer Split（PP）段间 hand-off 必需"
+
+[[tag]]
 id = "feat.spec"
 facet = "feature.spec"
 desc = "投机解码链（propose/verify）"

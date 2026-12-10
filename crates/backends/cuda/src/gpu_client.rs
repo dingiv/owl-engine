@@ -446,6 +446,35 @@ impl GpuClient {
 }
 
 impl DeviceClient for GpuClient {
+
+    fn peer_alloc(
+        &mut self,
+        bytes: usize,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<(owl_iface::contract::Bytes, Vec<u8>), owl_iface::contract::ModelError>> + Send
+    {
+        let name = name.to_string();
+        async move { GpuClient::peer_alloc(self, bytes, name).await }
+    }
+
+    fn peer_import(
+        &mut self,
+        credential: Vec<u8>,
+        bytes: usize,
+        peer_uuid: &str,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<owl_iface::contract::Bytes, owl_iface::contract::ModelError>> + Send
+    {
+        let (peer_uuid, name) = (peer_uuid.to_string(), name.to_string());
+        async move { GpuClient::peer_import(self, credential, bytes, peer_uuid, name).await }
+    }
+
+    fn peer_release(
+        &mut self,
+        ids: Vec<u64>,
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
+        async move { GpuClient::peer_release(self, ids).await }
+    }
     fn vram_snapshot(&self) -> VramSnapshot {
         self.vram.snapshot()
     }

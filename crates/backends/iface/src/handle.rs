@@ -1507,6 +1507,33 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.sync()
     }
 
+    /// **跨卡对等映射透传**（2026-12-16 trait 上收；PP/TP 装配面只依赖 trait）。
+    ///
+    /// ⚠️ 已知残差（原 TP 直通口的代价，trait 上收**不改变**它）：peer 块走
+    /// 独立命令族，**不进**本 handle 的事件账 ⇒ 它们由 `peer_release` 显式归还，
+    /// `N4` 兜底不会替它们记账。引擎侧必须成对 `peer_alloc`/`peer_release`。
+    fn peer_alloc(
+        &mut self,
+        bytes: usize,
+        name: &str,
+    ) -> impl Future<Output = Result<(Bytes, Vec<u8>), ModelError>> + Send {
+        self.inner.peer_alloc(bytes, name)
+    }
+
+    fn peer_import(
+        &mut self,
+        credential: Vec<u8>,
+        bytes: usize,
+        peer_uuid: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
+        self.inner.peer_import(credential, bytes, peer_uuid, name)
+    }
+
+    fn peer_release(&mut self, ids: Vec<u64>) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.peer_release(ids)
+    }
+
     /// **结清口径**:账已由 store 结清(见 `DeviceContract::free_settled`),
     /// 这里只发驱动 free + 摘窗/图存档 —— **不查池、不发事件**。
     // 结构性豁免(2026-11-02 clippy 清理):契约声明 `-> impl Future + Send`,async fn 语法表达不了 `+ Send`

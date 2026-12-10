@@ -32,6 +32,37 @@ pub struct DeviceSet<D: DeviceClient> {
     /// 93 ms 的 host 工作（上一拍末段的入队）垫在中间 ⇒ 等待≈0。
     pub(crate) pp_ready: Option<PpPipe>,
     pub(crate) pp_inflight: Option<PpInflight>,
+    /// **P2P 段间 hand-off**（2026-12-16；boot 期握手成功才有）。
+    ///
+    /// 有它就用**单级**流水（host 不碰载荷、也不等设备）：设备侧由
+    /// `owl_ho_publish/wait` 游标把次序钉住。没有则退回 host bounce 的两级档。
+    pub(crate) pp_p2p: Option<PpP2p>,
+    /// **P2P 档的滞后队列**（≤2 条）：`call c` 只把 chunk c 的 ready 发布出去，
+    /// `stage1(c−2)` 才是本拍做的事 —— 两拍滞后才让“自旋已被满足”成立，
+    /// 从而不撞末段入队里的整流同步（实测单拍滞后仍 +64 ms）。
+    pub(crate) pp_pending: std::collections::VecDeque<PpPipe>,
+}
+
+/// **PP 段间 P2P 资产**（boot 期一次分配；两段各持自己那份游标）。
+///
+/// 形状（首段 = `dev`，末段 = `peer`）：
+/// - `ready_own[i][s]`：首段自己的槽（2 槽 × hc 条流），chunk 出口抄进去；
+/// - `ready_alias[i][s]`：末段导入的**只读**别名（核直接读，实测 6.3 GB/s）；
+/// - `rel_own`：末段自己的 release 游标块；`rel_alias`：首段导入的别名；
+/// - 游标**各住自己一侧**（跨卡写被驱动拒，实测 `CUDA_ERROR_INVALID_VALUE`）。
+pub(crate) struct PpP2p {
+    pub(crate) ready_own: Vec<Vec<owl_iface::contract::Bytes>>,
+    pub(crate) ready_alias: Vec<Vec<owl_iface::contract::Bytes>>,
+    pub(crate) ready_flags_own: owl_iface::contract::Bytes,
+    pub(crate) ready_flags_alias: owl_iface::contract::Bytes,
+    pub(crate) rel_own: owl_iface::contract::Bytes,
+    pub(crate) rel_alias: owl_iface::contract::Bytes,
+    pub(crate) err_first: owl_iface::contract::Bytes,
+    pub(crate) err_last: owl_iface::contract::Bytes,
+    pub(crate) cap_rows: usize,
+    pub(crate) hidden: usize,
+    /// 每 chunk 递增（1 起；0 = 从未写过）。
+    pub(crate) seq: u32,
 }
 
 /// **prefill 乒乓的在飞载荷**（M4 步②；2026-12-16）。
@@ -55,6 +86,9 @@ pub(crate) struct PpPipe {
     pub(crate) turn: u64,
     pub(crate) sid: u64,
     pub(crate) gdn_slot: usize,
+    /// P2P 档：本 chunk 用的槽号与序号（host bounce 档恒 0）。
+    pub(crate) slot: usize,
+    pub(crate) seq: u32,
 }
 
 /// **PP 乒乓的第一级**：首段（末段之前那段）的出口块**还在设备上**，等下一拍
@@ -84,6 +118,8 @@ impl<D: DeviceClient> DeviceSet<D> {
             link: None,
             pp_ready: None,
             pp_inflight: None,
+            pp_p2p: None,
+            pp_pending: std::collections::VecDeque::new(),
         }
     }
 
@@ -105,6 +141,8 @@ impl<D: DeviceClient> DeviceSet<D> {
             link: Some(link),
             pp_ready: None,
             pp_inflight: None,
+            pp_p2p: None,
+            pp_pending: std::collections::VecDeque::new(),
         }
     }
 

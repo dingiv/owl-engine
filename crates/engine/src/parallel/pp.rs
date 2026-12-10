@@ -103,8 +103,8 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
         ),
     )
     .await;
-    let dev_last = r_last?;
-    let dev_first = r_first?;
+    let mut dev_last = r_last?;
+    let mut dev_first = r_first?;
 
     if dev_last.pool.geom.nb != dev_first.pool.geom.nb {
         return Err(ModelError::Msg(format!(
@@ -116,6 +116,21 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
         let w_last = base_last.saturating_sub(boot_last.live_at_new());
         let w_first = base_first.saturating_sub(boot_first.live_at_new());
         w_last.max(w_first)
+    };
+    // ── **段间 P2P 资产**（2026-12-16；走 `DeviceClient` 的 peer 口，不碰具体实现）──
+    //
+    // 失败 = **告警 + 回退**（host bounce 两级档仍在），不静默：
+    // 计数 `pp.p2p.unavailable` 留在 metrics 里，一眼能看出这一档跑的是哪条腿。
+    let p2p = match pp_p2p_setup(&mut dev_first, &mut dev_last, hc, hidden, cap_rows).await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            owl_shared::log_warn!(
+                "pp",
+                "段间 P2P 握手失败（回退 host bounce 两级档）: {e}"
+            );
+            owl_shared::counter_inc!("pp.p2p.unavailable");
+            None
+        }
     };
     // **主位 = 首段**（PLE 查表/step 输入表都在 dev 面；输出读面自适到末段）。
     let mut cfg_run = cfg_first;
@@ -152,4 +167,113 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
         t_boot.elapsed().as_secs_f32()
     );
     Ok(running)
+}
+
+/// **段间 P2P 握手**（boot 期一次；2026-12-16）。
+///
+/// 方向固定为「**消费端拉**」：首段写**自己的**槽，末段经**只读别名**读 ——
+/// 跨卡写在本机驱动上被拒（`CUDA_ERROR_INVALID_VALUE`），且游标也必须各住
+/// 自己一侧（末段写首段的游标 = `ILLEGAL_ADDRESS`，两件都在台子上踩过）。
+///
+/// 形状：`2` 槽 × `hc` 条流（每条 `[cap_rows, hidden]` f16）+ 两个游标块
+/// （ready 归首段、release 归末段）+ 两个 err 块。总量 = `2·hc·cap_rows·hidden·2B`
+/// （chunk 512 时 ≈ 16 MiB，chunk 2048 时 ≈ 64 MiB）。
+async fn pp_p2p_setup<D: DeviceClient + 'static>(
+    first: &mut crate::engine::RankDev<D>,
+    last: &mut crate::engine::RankDev<D>,
+    hc: usize,
+    hidden: usize,
+    cap_rows: usize,
+) -> Result<crate::running::PpP2p> {
+    use owl_iface::contract::{Bytes, DeviceClient as _, Dtype};
+    let slot_bytes = cap_rows
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| ModelError::Msg("pp p2p: 槽字节溢出".into()))?;
+    // uuid = **分配侧**（导入时告诉对端"这是谁的块"）
+    // uuid 只用于导入侧声明"这是谁的块"（走 `DeviceClient::desc`）
+    // 导入侧的对端 uuid 只作**映射标签/日志**（server 侧不校验，见
+    // `server/peer.rs` 的用法）—— 这里给稳定的自描述标签，不伪造卡身份。
+    let (uuid_first, uuid_last) = ("pp.stage.first".to_string(), "pp.stage.last".to_string());
+    let mut ready_own: Vec<Vec<Bytes>> = Vec::with_capacity(2);
+    let mut ready_alias: Vec<Vec<Bytes>> = Vec::with_capacity(2);
+    for _slot in 0..4 {
+        let mut own = Vec::with_capacity(hc);
+        let mut alias = Vec::with_capacity(hc);
+        for _s in 0..hc {
+            let (b, cred) = first
+                .graphs
+                .session
+                .face_mut()
+                .peer_alloc(slot_bytes, "pp.ho.ready")
+                .await?;
+            let a = last
+                .graphs
+                .session
+                .face_mut()
+                .peer_import(cred, slot_bytes, &uuid_first, "pp.ho.ready@last")
+                .await?;
+            own.push(b);
+            alias.push(a);
+        }
+        ready_own.push(own);
+        ready_alias.push(alias);
+    }
+    // 游标块（各 4 KiB；只用前 2 个 u32）
+    let (ready_flags_own, cred) = first
+        .graphs
+        .session
+        .face_mut()
+        .peer_alloc(4096, "pp.ho.ready.flags")
+        .await?;
+    let ready_flags_own = ready_flags_own.view(Dtype::U32, 1);
+    let ready_flags_alias = last
+        .graphs
+        .session
+        .face_mut()
+        .peer_import(cred, 4096, &uuid_first, "pp.ho.ready.flags@last")
+        .await?
+        .view(Dtype::U32, 1);
+    let (rel_own, cred) = last
+        .graphs
+        .session
+        .face_mut()
+        .peer_alloc(4096, "pp.ho.rel.flags")
+        .await?;
+    let rel_own = rel_own.view(Dtype::U32, 1);
+    let rel_alias = first
+        .graphs
+        .session
+        .face_mut()
+        .peer_import(cred, 4096, &uuid_last, "pp.ho.rel.flags@first")
+        .await?
+        .view(Dtype::U32, 1);
+    // err 块（超时写入；等待臂必须有个合法落点）
+    let (err_first, _c0) = first
+        .graphs
+        .session
+        .face_mut()
+        .peer_alloc(4096, "pp.ho.err.first")
+        .await?;
+    let err_first = err_first.view(Dtype::U32, 1);
+    let (err_last, _c1) = last
+        .graphs
+        .session
+        .face_mut()
+        .peer_alloc(4096, "pp.ho.err.last")
+        .await?;
+    let err_last = err_last.view(Dtype::U32, 1);
+    Ok(crate::running::PpP2p {
+        ready_own,
+        ready_alias,
+        ready_flags_own,
+        ready_flags_alias,
+        rel_own,
+        rel_alias,
+        err_first,
+        err_last,
+        cap_rows,
+        hidden,
+        seq: 0,
+    })
 }

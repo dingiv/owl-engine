@@ -6,6 +6,7 @@
 
 /// 通信族 runtime(TP2 S2;零门)
 pub mod comm;
+pub mod handoff;
 /// cuBLAS GEMM runtime(feature=cublas,随底座)
 #[cfg(feature = "cublas")]
 pub mod cublas;
@@ -39,6 +40,7 @@ pub fn family_factories() -> Vec<FamilyFactory> {
         comm::CommArReduceRuntime::assemble,
         comm::CommAr1StageRuntime::assemble,
         comm::CommArFusedRuntime::assemble,
+        handoff::CommHoRuntime::assemble,
         #[cfg(feature = "cublas")]
         cublas::CublasRuntime::assemble,
         #[cfg(feature = "marlin")]
