@@ -263,6 +263,18 @@ pub const EXPERT_GEMM_Q4K: &str = "owl_gguf_expert_gemm_q4k";
 pub const EXPERT_GEMM_ENTRY_IQ4XS: &str = "owl_gguf_expert_gemm_entry_iq4xs";
 /// 同上（Q4_K）
 pub const EXPERT_GEMM_ENTRY_Q4K: &str = "owl_gguf_expert_gemm_entry_q4k";
+/// **entry→槽号 反查表**（`off[]` 前缀和 → `route[]`；2026-12-16 M5-g）：
+/// 把 `disp` 档每 CTA 一次的二分收成一发 1 CTA。
+pub const ROUTE_FROM_OFF: &str = "owl_gguf_expert_route_from_off";
+/// **两行/流水档**（2026-12-16 M5-k）：一个 warp 同时算相邻两行（权重读 2× 连续）。
+/// 只对**短行**（`row_bytes ≤ 576`）净赚：台子冷档 down(288 B/行) −8%、IQ4_XS@k512 −14%，
+/// 长行（1088 B/行）+3%（回退单行档）。
+pub const EXPERT_GEMM_ENTRY2_IQ4XS: &str = "owl_gguf_expert_gemm_entry2_iq4xs";
+pub const EXPERT_GEMM_ENTRY2_Q4K: &str = "owl_gguf_expert_gemm_entry2_q4k";
+pub const EXPERT_GEMM_ENTRY2_Q5K: &str = "owl_gguf_expert_gemm_entry2_q5k";
+pub const EXPERT_GEMM_ENTRY2_Q6K: &str = "owl_gguf_expert_gemm_entry2_q6k";
+/// 短行判据（字节）：`rows` 行宽 ≤ 它就值得一 warp 吃两行。
+pub const EXPERT_ENTRY2_MAX_ROW_BYTES: usize = 576;
 /// **dispatch 序 per-entry 专家 GEMM**（槽号由 `off[]` 二分得出，无需 route 张量）
 pub const EXPERT_GEMM_DISP_IQ4XS: &str = "owl_gguf_expert_gemm_disp_iq4xs";
 /// 同上（Q4_K）
@@ -294,6 +306,12 @@ pub const EXPERT_GU_DISP_Q4K: &str = "owl_gguf_expert_gemm_gu_disp_q4k";
 pub const EXPERT_GU_DISP_Q5K: &str = "owl_gguf_expert_gemm_gu_disp_q5k";
 /// 同上（Q6_K）
 pub const EXPERT_GU_DISP_Q6K: &str = "owl_gguf_expert_gemm_gu_disp_q6k";
+/// **gate|up 一发的 route 档**（2026-12-16 M5-i）：同一核体，槽号一次 load
+/// （老 `_disp_` 档每 CTA 二分 `off[]`）。
+pub const EXPERT_GU_ENTRY_IQ4XS: &str = "owl_gguf_expert_gemm_gu_entry_iq4xs";
+pub const EXPERT_GU_ENTRY_Q4K: &str = "owl_gguf_expert_gemm_gu_entry_q4k";
+pub const EXPERT_GU_ENTRY_Q5K: &str = "owl_gguf_expert_gemm_gu_entry_q5k";
+pub const EXPERT_GU_ENTRY_Q6K: &str = "owl_gguf_expert_gemm_gu_entry_q6k";
 
 /// **gate|up 一发的发射几何**（唯一产地；`.cu` 头注 = 同一契约）：
 /// `grid = (rows/32, entries)`、`block = (32, 8)` ——

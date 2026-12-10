@@ -288,6 +288,16 @@ pub fn resolve(req: OpReq) -> KernelPick {
             ax(2),
         ),
         // **gate|up 一发（silu + 量化烘在内）**（2026-12-13 W23）：aux = [ty, entries, rows]
+        "gguf.expert_gemm_gu_entry" => gguf::expert_gemm_gu_entry(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!(
+                    "driver::resolve(\"gguf.expert_gemm_gu_entry\"): 未知 ggml 型码 {}",
+                    ax(0)
+                )
+            }),
+            ax(1),
+            ax(2),
+        ),
         "gguf.expert_gemm_gu_disp" => gguf::expert_gemm_gu_disp(
             crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
                 panic!(
@@ -626,6 +636,19 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // 4 流 rmsnorm 直写拼接(Qwen4 HC;网格 = (rows, 4)、block/smem 与 rmsnorm 同源)
         // aux = [e, k]；**只接 t == 1**（decode 前奏三合一，2026-12-13 W16）
         "elems.moe_front_f32" => elems::moe_front_f32(ax(0), ax(1)),
+        // **entry→槽号 反查**（M5-g）：aux = [entries, slots]
+        "gguf.route_from_off" => gguf::route_from_off(ax(0), ax(1)),
+        // **两行/流水档**（M5-k）：aux = [ty, entries, rows]
+        "gguf.expert_gemm_entry2" => gguf::expert_gemm_entry2(
+            crate::family::gguf::GgmlTy::from_code(ax(0) as u32).unwrap_or_else(|| {
+                panic!(
+                    "driver::resolve(\"gguf.expert_gemm_entry2\"): 未知 ggml 型码 {}",
+                    ax(0)
+                )
+            }),
+            ax(1),
+            ax(2),
+        ),
         // aux = [m, k, e]；只接 m ≤ 8（decode/verify）
         "elems.router_sg_logits_f32" => elems::router_sg_logits_f32(ax(0), ax(1), ax(2)),
         "elems.router_sg_logits_f16" => elems::router_sg_logits_f16(ax(0), ax(1), ax(2)),
@@ -1126,6 +1149,41 @@ pub mod gguf {
         }
     }
 
+    /// **`off[]` → `route[]`**（2026-12-16 M5-g）：一发 1 CTA 的二分，
+    /// 把 `disp` 档每 CTA 一次的 8 步依赖 L2 读收成**每层一次**。
+    /// `entries` 个线程、block 256 ⇒ grid = ceil(entries/256)。
+    pub fn route_from_off(entries: usize, _slots: usize) -> KernelPick {
+        let block = 256usize;
+        let grid = (entries.max(1).div_ceil(block) as u32, 1, 1);
+        KernelPick::of::<crate::ops::gguf::GgufRouteFromOff>(Shape {
+            grid,
+            block: (block as u32, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// **两行/流水档**（M5-k）：一个 warp 吃**相邻两行** ⇒ 权重读 2× 连续。
+    /// 只对短行净赚（`EXPERT_ENTRY2_MAX_ROW_BYTES`），调用方按行宽选。
+    pub fn expert_gemm_entry2(ty: GgmlTy, entries: usize, rows: usize) -> KernelPick {
+        let (_, block) = fam::gemm_geom(entries, rows);
+        let grid = ((rows.div_ceil(2 * fam::N_WARPS as usize)) as u32, entries as u32, 1);
+        let shape = Shape {
+            grid,
+            block,
+            smem: 0,
+        };
+        match ty {
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntry2Iq4Xs>(shape),
+            GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntry2Q4K>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntry2Q5K>(shape),
+            GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmEntry2Q6K>(shape),
+            other => panic!(
+                "owl_gguf_expert_gemm_entry2: {} 未移植（已移植 = IQ4_XS/Q4_K/Q5_K/Q6_K）",
+                other.name()
+            ),
+        }
+    }
+
     /// **dispatch 序 per-entry 专家 GEMM**（2026-12-13 W1）：`grid = (ceil(rows/n_warps), entries)`，
     /// 槽号由核内 `upper_bound(off, entry)` 得出 —— 与 grouped 档**同参数表、同输出序**，
     /// 只把「256 列空 CTA」换成「一 entry 一列」。
@@ -1172,6 +1230,27 @@ pub mod gguf {
             GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuDispQ6K>(shape),
             other => panic!(
                 "owl_gguf_expert_gemm_gu_disp: {} 未移植（已移植 = IQ4_XS/Q4_K/Q5_K/Q6_K）",
+                other.name()
+            ),
+        }
+    }
+
+    /// **gate|up 一发的 route 档**（M5-i）：同几何同门，只换符号
+    /// （`off` 位置传 `route[entries]`）。门与 `expert_gemm_gu_disp` 相同。
+    pub fn expert_gemm_gu_entry(ty: GgmlTy, entries: usize, rows: usize) -> KernelPick {
+        let (grid, block) = fam::expert_gu_geom(entries, rows);
+        let shape = Shape {
+            grid,
+            block,
+            smem: 0,
+        };
+        match ty {
+            GgmlTy::Iq4Xs => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuEntryIq4Xs>(shape),
+            GgmlTy::Q4K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuEntryQ4K>(shape),
+            GgmlTy::Q5K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuEntryQ5K>(shape),
+            GgmlTy::Q6K => KernelPick::of::<crate::ops::gguf::GgufExpertGemmGuEntryQ6K>(shape),
+            other => panic!(
+                "owl_gguf_expert_gemm_gu_entry: {} 未移植（已移植 = IQ4_XS/Q4_K/Q5_K/Q6_K）",
                 other.name()
             ),
         }

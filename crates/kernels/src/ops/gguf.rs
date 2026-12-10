@@ -137,6 +137,31 @@ pub struct GgufExpertGemmEntryQ6K;
 /// dispatch 序 per-entry 档（Q6_K）
 pub struct GgufExpertGemmDispQ6K;
 
+/// `owl_gguf_expert_route_from_off` —— `off[]`(slots+1) → `route[]`(entries)
+/// （entry→槽号；一发 1 CTA 的二分，见 `.cu` 头注）
+pub struct GgufRouteFromOff;
+
+#[kernel_tags("dom.gguf", "quant.gguf", "role.elem")]
+impl KernelSpec for GgufRouteFromOff {
+    const ENTRY: &'static str = crate::family::gguf::ROUTE_FROM_OFF;
+    const SRC: &'static str = crate::family::gguf::EXPERT_GEMM_SRC;
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_out("route", Dtype::F32, 1),
+        Param::i32("n"),
+        Param::i32("entries"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static GGUF_ROUTE_FROM_OFF: KernelMeta = meta_of::<GgufRouteFromOff>();
+pub static EXPERT_GEMM_ENTRY2_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmEntry2Iq4Xs>();
+pub static EXPERT_GEMM_ENTRY2_Q4K: KernelMeta = meta_of::<GgufExpertGemmEntry2Q4K>();
+pub static EXPERT_GEMM_ENTRY2_Q5K: KernelMeta = meta_of::<GgufExpertGemmEntry2Q5K>();
+pub static EXPERT_GEMM_ENTRY2_Q6K: KernelMeta = meta_of::<GgufExpertGemmEntry2Q6K>();
+
 const EXPERT_GEMM_ENTRY_PARAMS: &[Param] = &[
     Param::t_in("weights", Dtype::U8, 2),
     Param::t_in("xq", Dtype::U8, 2),
@@ -174,6 +199,19 @@ gguf_expert_gemm_entry_spec!(
 gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ4K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q4K);
 gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ5K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q5K);
 gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ6K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q6K);
+
+/// **两行/流水档**（M5-k）：同参表，grid.x 减半
+pub struct GgufExpertGemmEntry2Iq4Xs;
+pub struct GgufExpertGemmEntry2Q4K;
+pub struct GgufExpertGemmEntry2Q5K;
+pub struct GgufExpertGemmEntry2Q6K;
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntry2Iq4Xs,
+    crate::family::gguf::EXPERT_GEMM_ENTRY2_IQ4XS
+);
+gguf_expert_gemm_entry_spec!(GgufExpertGemmEntry2Q4K, crate::family::gguf::EXPERT_GEMM_ENTRY2_Q4K);
+gguf_expert_gemm_entry_spec!(GgufExpertGemmEntry2Q5K, crate::family::gguf::EXPERT_GEMM_ENTRY2_Q5K);
+gguf_expert_gemm_entry_spec!(GgufExpertGemmEntry2Q6K, crate::family::gguf::EXPERT_GEMM_ENTRY2_Q6K);
 
 const EXPERT_GEMM_PARAMS: &[Param] = &[
     // 槽 bank：二维字节块（逐槽整块；槽内行宽由型定）
@@ -284,6 +322,19 @@ gguf_expert_gu_spec!(
 gguf_expert_gu_spec!(GgufExpertGemmGuDispQ4K, crate::family::gguf::EXPERT_GU_DISP_Q4K);
 gguf_expert_gu_spec!(GgufExpertGemmGuDispQ5K, crate::family::gguf::EXPERT_GU_DISP_Q5K);
 gguf_expert_gu_spec!(GgufExpertGemmGuDispQ6K, crate::family::gguf::EXPERT_GU_DISP_Q6K);
+
+/// **route 档**（M5-i）：同 `_gu_disp_` 核体，`off` 位置传 `route[entries]`
+pub struct GgufExpertGemmGuEntryIq4Xs;
+pub struct GgufExpertGemmGuEntryQ4K;
+pub struct GgufExpertGemmGuEntryQ5K;
+pub struct GgufExpertGemmGuEntryQ6K;
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuEntryIq4Xs,
+    crate::family::gguf::EXPERT_GU_ENTRY_IQ4XS
+);
+gguf_expert_gu_spec!(GgufExpertGemmGuEntryQ4K, crate::family::gguf::EXPERT_GU_ENTRY_Q4K);
+gguf_expert_gu_spec!(GgufExpertGemmGuEntryQ5K, crate::family::gguf::EXPERT_GU_ENTRY_Q5K);
+gguf_expert_gu_spec!(GgufExpertGemmGuEntryQ6K, crate::family::gguf::EXPERT_GU_ENTRY_Q6K);
 
 // ---- **head 版 int8-MMA MMQ**(W-2f;设计 §二十二)---------------------------
 //
@@ -1114,6 +1165,10 @@ pub static EXPERT_GU_DISP_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmGuDispIq4X
 pub static EXPERT_GU_DISP_Q4K: KernelMeta = meta_of::<GgufExpertGemmGuDispQ4K>();
 pub static EXPERT_GU_DISP_Q5K: KernelMeta = meta_of::<GgufExpertGemmGuDispQ5K>();
 pub static EXPERT_GU_DISP_Q6K: KernelMeta = meta_of::<GgufExpertGemmGuDispQ6K>();
+pub static EXPERT_GU_ENTRY_IQ4XS: KernelMeta = meta_of::<GgufExpertGemmGuEntryIq4Xs>();
+pub static EXPERT_GU_ENTRY_Q4K: KernelMeta = meta_of::<GgufExpertGemmGuEntryQ4K>();
+pub static EXPERT_GU_ENTRY_Q5K: KernelMeta = meta_of::<GgufExpertGemmGuEntryQ5K>();
+pub static EXPERT_GU_ENTRY_Q6K: KernelMeta = meta_of::<GgufExpertGemmGuEntryQ6K>();
 
 // 专家 MMA 档（2026-12-13 W3）
 pub static EXPERT_MMQ_IQ4XS: KernelMeta = meta_of::<GgufExpertMmqIq4Xs>();

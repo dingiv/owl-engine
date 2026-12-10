@@ -75,6 +75,13 @@ impl Ty {
             Ty::Q4K => "owl_gguf_expert_gemm_entry_q4k",
         }
     }
+    /// **两行/流水档**（M5-k）：同参表，grid = (rows/(n_warps*2), entries)
+    fn entry2(self) -> &'static str {
+        match self {
+            Ty::Iq4Xs => "owl_gguf_expert_gemm_entry2_iq4xs",
+            Ty::Q4K => "owl_gguf_expert_gemm_entry2_q4k",
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             Ty::Iq4Xs => "iq4xs",
@@ -115,6 +122,33 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
 
 /// 墙钟计时：warmup + N 发，取 3 轮最小值（全在 default stream 上串行）
 
+/// **冷权重计时**（2026-12-16 M5-f）：每次 launch 换一组专家 ⇒ 不靠 L2 复用。
+///
+/// 为什么必须有：`time_us` 把**同一个 launch** 连发 100 次，而 route 只映射到
+/// 8 个槽（`e % 8`）⇒ 8×590 KB ≈ 4.7 MB 全落在 40 MB L2 里 ⇒ 量到的是 **L2 带宽**，
+/// 不是 HBM。engine 每层换权重（冷）却被拿来和这个数比，会造出"engine 慢 1.7×"的假象。
+fn time_us_rot(
+    stream: &Arc<cudarc::driver::CudaStream>,
+    iters: usize,
+    n_rot: usize,
+    mut launch: impl FnMut(usize),
+) -> f64 {
+    for i in 0..10 {
+        launch(i % n_rot);
+    }
+    stream.synchronize().unwrap();
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            launch(i % n_rot);
+        }
+        stream.synchronize().unwrap();
+        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+    }
+    best
+}
+
 struct Case {
     tag: &'static str,
     ty: Ty,
@@ -143,11 +177,16 @@ fn gguf_expert_bench() {
         )
     };
     let (gu_g, gu_e) = (f(Ty::Iq4Xs, false), f(Ty::Iq4Xs, true));
+    let (gu_e2, dn_e2) = (
+        compile(&ctx, Ty::Iq4Xs.entry2()),
+        compile(&ctx, Ty::Q4K.entry2()),
+    );
     let (dn_g, dn_e) = (f(Ty::Q4K, false), f(Ty::Q4K, true));
 
     eprintln!(
-        "\n{:<28} {:>6} {:>6} {:>6} {:>10} {:>10} {:>7} {:>7}",
-        "case", "rows", "k", "ent", "groupedµs", "entryµs", "GB/s_g", "GB/s_e"
+        "\n{:<28} {:>6} {:>6} {:>6} {:>9} {:>9} {:>9} {:>9} {:>8} {:>16} {:>7} {:>7}",
+        "case", "rows", "k", "ent", "groupedµs", "entryµs", "entry_coldµs", "entry2_coldµs",
+        "GB/s_cold", "nw2/4/8", "GB/s_g", "GB/s_e"
     );
 
     let cases = [
@@ -240,6 +279,89 @@ fn gguf_expert_bench() {
                     .launch(LaunchConfig { grid_dim: g_grid, block_dim: block, shared_mem_bytes: 0 })
                     .expect("grouped");
             });
+            // **冷权重对照**：ROT 组 route 轮转覆盖整个 256 槽 bank（每组 entries 个不同专家）
+            const ROT: usize = 16;
+            let mut rot_dev: Vec<cudarc::driver::CudaSlice<f32>> = Vec::with_capacity(ROT);
+            for r in 0..ROT {
+                let v: Vec<f32> = (0..entries)
+                    .map(|e| (((r * entries + e) % slots) as f32))
+                    .collect();
+                let mut d = unsafe { stream.alloc::<f32>(entries) }.unwrap();
+                stream.memcpy_htod(&v, &mut d).unwrap();
+                rot_dev.push(d);
+            }
+            let rot_ptrs: Vec<_> = rot_dev.iter().map(|d| d.device_ptr(&stream).0).collect();
+            let t_entry_cold = time_us_rot(&stream, 100, ROT, |i| unsafe {
+                stream
+                    .launch_builder(fe)
+                    .arg(&wp)
+                    .arg(&xp)
+                    .arg(&rot_ptrs[i])
+                    .arg(&sp)
+                    .arg(&yp)
+                    .arg(&entries_i)
+                    .arg(&rows_i)
+                    .arg(&k_i)
+                    .arg(&kp_i)
+                    .arg(&zero_i)
+                    .arg(&ld_i)
+                    .arg(&zero_i)
+                    .launch(LaunchConfig { grid_dim: e_grid, block_dim: block, shared_mem_bytes: 0 })
+                    .expect("entry-cold");
+            });
+            // 冷档每个 entry 都是**不同专家** ⇒ 有效字节 = entries × 单专家字节
+            let cold_bytes = (entries.min(slots)) * case.rows * row_bytes;
+            let gbs_cold = cold_bytes as f64 / (t_entry_cold * 1e3);
+            // **n_warps 扫**（2026-12-16 M5-j）：短 k（down 288 B/行）时每 warp 只有
+            // 288 B 在飞 ⇒ 提高 block.y 让每 CTA 的 outstanding 读更多。核里
+            // n_warps = blockDim.y 是**动态**的 ⇒ 改几何即可，不用改核。
+            let mut warp_sweep: Vec<(u32, f64)> = Vec::new();
+            for nw in [2u32, 4, 8] {
+                let g = ((case.rows.div_ceil(nw as usize)) as u32, entries as u32, 1);
+                let blk = (32u32, nw, 1);
+                let t = time_us_rot(&stream, 60, ROT, |i| unsafe {
+                    stream
+                        .launch_builder(fe)
+                        .arg(&wp)
+                        .arg(&xp)
+                        .arg(&rot_ptrs[i])
+                        .arg(&sp)
+                        .arg(&yp)
+                        .arg(&entries_i)
+                        .arg(&rows_i)
+                        .arg(&k_i)
+                        .arg(&kp_i)
+                        .arg(&zero_i)
+                        .arg(&ld_i)
+                        .arg(&zero_i)
+                        .launch(LaunchConfig { grid_dim: g, block_dim: blk, shared_mem_bytes: 0 })
+                        .expect("entry-nw");
+                });
+                warp_sweep.push((nw, t));
+            }
+            // **两行/流水档冷计时**（M5-k）：grid.x 减半、每 warp 吃相邻两行
+            let (fe2, e2_grid) = match case.ty {
+                Ty::Iq4Xs => (&gu_e2, ((case.rows.div_ceil(2 * N_WARPS)) as u32, entries as u32, 1)),
+                Ty::Q4K => (&dn_e2, ((case.rows.div_ceil(2 * N_WARPS)) as u32, entries as u32, 1)),
+            };
+            let t_entry2_cold = time_us_rot(&stream, 60, ROT, |i| unsafe {
+                stream
+                    .launch_builder(fe2)
+                    .arg(&wp)
+                    .arg(&xp)
+                    .arg(&rot_ptrs[i])
+                    .arg(&sp)
+                    .arg(&yp)
+                    .arg(&entries_i)
+                    .arg(&rows_i)
+                    .arg(&k_i)
+                    .arg(&kp_i)
+                    .arg(&zero_i)
+                    .arg(&ld_i)
+                    .arg(&zero_i)
+                    .launch(LaunchConfig { grid_dim: e2_grid, block_dim: block, shared_mem_bytes: 0 })
+                    .expect("entry2-cold");
+            });
             let t_entry = time_us_amortized_reps(&stream, 3, 100, || unsafe {
                 stream
                     .launch_builder(fe)
@@ -264,13 +386,21 @@ fn gguf_expert_bench() {
             let active_bytes = entries.min(8) * case.rows * row_bytes;
             let gbs = |us: f64| active_bytes as f64 / (us * 1e3); // B/µs = GB/s
             eprintln!(
-                "{:<28} {:>6} {:>6} {:>6} {:>10.2} {:>10.2} {:>7.0} {:>7.0}",
+                "{:<28} {:>6} {:>6} {:>6} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>8.0} {:>16} {:>7.0} {:>7.0}",
                 case.tag,
                 case.rows,
                 case.k,
                 entries,
                 t_grouped,
                 t_entry,
+                t_entry_cold,
+                t_entry2_cold,
+                gbs_cold,
+                // 备查：n_warps 扫（2/4/8）
+                format!(
+                    "{:.1}/{:.1}/{:.1}",
+                    warp_sweep[0].1, warp_sweep[1].1, warp_sweep[2].1
+                ),
                 gbs(t_grouped),
                 gbs(t_entry)
             );
