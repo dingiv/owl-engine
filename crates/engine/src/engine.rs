@@ -368,6 +368,8 @@ pub struct EngineKnobs {
     /// **单值总预留 MiB**(缺省 714;含图执行/warmup/碎片)。
     /// prefill 瞬态不在这里:由 `prefill_chunk` 代码派生。
     pub vram_activation_reserve: u64,
+    /// **账本闭合绊线 MiB**（`[store] vram_offbook_bound_mb`；boot 闭合审计用）
+    pub vram_offbook_bound_mb: u64,
     /// 裸续写输出,绕过 chat 模板(原 OWL_RAW_COMPLETION)
     pub raw_completion: bool,
     /// **逐步 logits top-K 落盘路径**(`[probes] logit_dump`;空 = 关)。
@@ -461,6 +463,7 @@ impl Default for EngineKnobs {
             snap_pin_fork: true,
             vram_budget: 0.97,
             vram_activation_reserve: 714,
+            vram_offbook_bound_mb: 1536,
             raw_completion: false,
             logit_dump: String::new(),
             sampler_enabled: true,
@@ -854,6 +857,7 @@ impl EngineKnobs {
             snap_pin_fork: cfg.store.gdn.snap_pin_fork,
             vram_budget: cfg.store.vram_budget,
             vram_activation_reserve: cfg.store.vram_activation_reserve,
+            vram_offbook_bound_mb: cfg.store.vram_offbook_bound_mb,
             raw_completion: cfg.probes.raw_completion,
             logit_dump: cfg.probes.logit_dump.clone(),
             sampler_enabled: cfg.sampling.mode == owl_shared::config::SamplerMode::Sampling,
@@ -1445,7 +1449,8 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             t_run,
         )
         .await?;
-        let mut engine = into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes)?;
+        let mut engine =
+            into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes).await?;
         // **staging 预热放在就绪之前**(2026-10-27):把首次大下沉的
         // `cudaHostAlloc(≈600 ms)` 从 TTFT 关键路径搬到 boot。只在部分驻留档
         // 生效(其它档 = 后端 no-op)。
@@ -1510,11 +1515,11 @@ where
 
 /// **进执行态**(Engine 组装):host 侧账本单一,设备束 = rank0(+可选
 /// peer rank1);单卡 `EngineBuilder::run` 与双 rank `TpEngine::run` 共用。
-pub(crate) fn into_running<D: DeviceClient>(
+pub(crate) async fn into_running<D: DeviceClient>(
     cfg: EngineConfig,
     tokenizer: owl_models::tokenizer::Tokenizer,
     boot: BootVram,
-    dev: RankDev<D>,
+    mut dev: RankDev<D>,
     peer: Option<RankDev<D>>,
     ledger: owl_store::SharedLedger,
     weights_bytes: u64,
@@ -1540,6 +1545,28 @@ pub(crate) fn into_running<D: DeviceClient>(
         graph_slab_bytes,
         planned_graph_slab_mb(&cfg, &dev.spec_rt),
     )?;
+    // **账本闭合审计**（2026-12-14）：每次 boot 都做 —— 驱动"已用"对账
+    // `Σ组件 + 池`。少算（新资源没登记）或多算（重复/估算过大）超界 ⇒ 拒启。
+    // 这里是全机唯一一处"账 vs 物理"的收口：`MemoryPlan` 之后的任何新分配
+    // 都逃不过它（要逃就必须改本函数，那是显式的）。
+    {
+        let bound_mb = cfg.knobs.vram_offbook_bound_mb.max(64);
+        let (free_now, total_now) = dev.graphs.session.face_mut().mem_info().await?;
+        let used_now = total_now.saturating_sub(free_now) as usize;
+        let closure = memory_plan.close(used_now, (bound_mb << 20) as usize)?;
+        owl_shared::log_info!(
+            "boot",
+            "[vram-closure] 驱动已用 {:.1}MiB = 账上(fixed {:.1} + pool {:.1}) + 少算 {:.1} − 多算 {:.1}；界 {:.0}MiB；plan {:.1}（含 reserve {:.1}）",
+            closure.driver_used_bytes as f64 / 1048576.0,
+            closure.fixed_bytes as f64 / 1048576.0,
+            closure.pool_bytes as f64 / 1048576.0,
+            closure.unaccounted_bytes as f64 / 1048576.0,
+            closure.overcount_bytes as f64 / 1048576.0,
+            bound_mb as f64,
+            closure.plan_bytes as f64 / 1048576.0,
+            closure.reserve_bytes as f64 / 1048576.0,
+        );
+    }
     let budget_inputs = assemble_budget(&cfg, &memory_plan)?;
     let admission_policy =
         owl_store::AdmissionPolicy::new(cfg.knobs.gdn_slots.max(1), cfg.knobs.admission_on_full);

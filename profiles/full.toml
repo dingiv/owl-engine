@@ -97,6 +97,11 @@ attention_factor = 1.0
 # 显存治理：驱动 total 的占比；以及池外固定预留 MiB
 vram_budget = 0.99
 vram_activation_reserve = 714
+# **账本闭合绊线**（MiB；2026-12-14）：boot 每次把「驱动已用」与「Σ组件 + 池」对账，
+# 少算（有新资源没登记成 `ComponentId`）或多算（重复/估算过大）超过本界即**拒启**。
+# 它是**绊线不是目标**：41:00 MTP 档当前未登记 ≈1.3 GiB（CUDA context 380 +
+# 分配器余量 662 + prefill/xqa scratch ~180）⇒ 缺省 1536。收紧它要先登记这些占用。
+vram_offbook_bound_mb = 1536
 # 宿主/磁盘总池（MiB；KV 与 GDN 快照共享；0 = 关层）
 ram_pool_size = 0
 disk_pool_size = 0

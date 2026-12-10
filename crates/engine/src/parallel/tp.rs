@@ -521,7 +521,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
 
     /// **进执行态**(S4 ⑤-K3):rank0 束 = 主设备面,rank1 束 = `peer`
     /// (设备侧程序镜像目标);host 侧账本单一(tokenizer/会话/旋钮取 rank0)。
-    pub fn run(self) -> Result<crate::running::Engine<DeviceHandle<D>>> {
+    pub async fn run(self) -> Result<crate::running::Engine<DeviceHandle<D>>> {
         let boot = self.boot; // Copy:先取(下一行 `self.ranks` 会被 part-move)
         let mut it = self.ranks.into_iter();
         let r0 = it
@@ -539,6 +539,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
             self.ledger,
             self.weights_per_card,
         )
+        .await
     }
 
     /// rank 数(= world;v1 恒 2)

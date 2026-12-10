@@ -191,7 +191,7 @@ pub async fn assemble(
                 "TP2 装配完成(分档 + staging 握手 + 双 rank 图捕获):{:.2}s",
                 t0.elapsed().as_secs_f32()
             );
-            let running = tp.run()?;
+            let running = tp.run().await?;
             owl_shared::log_info!(
                 "boot",
                 "引擎装配(run)总计 {:.2}s",

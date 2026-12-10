@@ -3256,6 +3256,16 @@ impl<'a> AllocCtx<'a> {
         // 上限算成 cap − ctx，等于要求两倍显存）。
         let page_align = pol.as_ref().map_or(0, |p| p.page);
         let ctx_max = pool_cap.map(|c| c.saturating_sub(page_align));
+        // **可服务上限**（报告/告警用）= 预算 cap − **prefill 瞬态** − 1 页。
+        // 旧实现只报 `cap − 页` ⇒ 报数比实际能起的大一个瞬态（实测：报
+        // 「最大 ctx ≈ 118770」，而 chunk=2048 时 65536 直接被
+        // `auto_pool_tokens` 拒启，真实上限 37763）。两套口径并列显示，
+        // 规划时以 `servable` 为准。
+        let transient_tok_rep = ((plan.prefill_transient_mb.max(1) << 20)
+            as usize)
+            .saturating_div(per_tok.total().max(1))
+            .max(1);
+        let ctx_servable = ctx_max.map(|c| c.saturating_sub(transient_tok_rep));
         let pool_tokens = if plan.pool_auto {
             match ctx_max {
                 Some(m) => {
@@ -3315,19 +3325,23 @@ impl<'a> AllocCtx<'a> {
         // 口径:`cap` = 预算允许的**池 token 数**(治理禁用时 None);
         // `ctx_max` = 可服务的最长「prompt+生成」(Strict 准入 ⇒ 整 ctx 常驻,
         // 扣 1 页对齐余量);`pool` = 本档实际分配的池。
-        match (pool_cap, ctx_max) {
+        match (pool_cap, ctx_servable) {
             (Some(cap), Some(m)) => {
                 let pool_mib = pool_tokens as u64 * per_tok.total() as u64 / (1 << 20);
                 let pct = 100.0 * plan.seq_tokens as f64 / m.max(1) as f64;
                 eprintln!(
                     "[ctx-max] per_tok={}B(主池 {} + 草稿 {} + MTP 链 {}) ⇒ 预算 cap={} tok \
-                     ⇒ **本档最大 ctx ≈ {} tok**;当前 max_context_length={}(占 {:.0}%)⇒ 池 {} tok / {} MiB{}",
+                     − 瞬态 {} MiB({} tok) ⇒ **本档可服务 ctx ≈ {} tok**(不含瞬态的纯预算上限 {});\
+                     当前 max_context_length={}(占 {:.0}%)⇒ 池 {} tok / {} MiB{}",
                     per_tok.total(),
                     per_tok.main_kv,
                     per_tok.draft_pool,
                     per_tok.mtp_chain,
                     cap,
+                    plan.prefill_transient_mb.max(1),
+                    transient_tok_rep,
                     m,
+                    ctx_max.unwrap_or(cap),
                     plan.seq_tokens,
                     pct,
                     pool_tokens,
@@ -3336,7 +3350,7 @@ impl<'a> AllocCtx<'a> {
                 );
                 if plan.seq_tokens + page_align > m {
                     eprintln!(
-                        "[ctx-max] ⚠️ max_context_length 已到算式上限(剩 {} tok;再大要降 per_tok 或加卡)",
+                        "[ctx-max] ⚠️ max_context_length 已到算式上限(剩 {} tok;再大要降 per_tok / 降 prefill_chunk(瞬态随之变小) 或加卡)",
                         m.saturating_sub(plan.seq_tokens)
                     );
                 }

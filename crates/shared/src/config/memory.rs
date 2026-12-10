@@ -119,17 +119,34 @@ impl MemoryEstimate {
 ///
 /// 数值来自 2026-10-20 单 3090 Ti / 27B 实测(chunk 512 档峰 0.4–0.6G,
 /// chunk 1024 档 0.8–1.2G,无桶 2048 块 ~1.6G);取各档上界。
-/// **prefill 瞬态预算**（代码派生；chunk 2048 ⇒ 896MiB，1024 ⇒ 544MiB）。
+// ── prefill 瞬态预算的**实测锚点**（2026-12-14，41:00 单 3090 Ti，MTP 档）──
+//
+// 探针：请求进行中每 20 ms 采 `/debug/vram` 的 `used_physical_mib`，取峰值 − 稳态。
+//   chunk=2048，提示 1768 / 3490 tok ⇒ **448 / 448 MiB**（与提示长度无关）
+//   chunk=1024，提示 3490 tok      ⇒ **224 MiB**
+// ⇒ 实测瞬态 = `chunk × 7/32 MiB`（**零截距**，斜率 0.21875 MiB/tok 两档一致）。
+//
+// 旧公式 `chunk×11/32 + 192`（2048 ⇒ 896 / 1024 ⇒ 544）是实测的 **2.0~2.4×**，
+// 而它**直接决定 ctx 上限**：可服务 ctx = 预算 cap − 瞬态（token 折算）。
+// 过度保守 = 白丢一半上下文（41:00 实测 37.7k vs 58k）。
+//
+// 取值 = **实测 × 1.5**（覆盖 verify 宽窗口/batch/VLM 等未测面）：
+//   `chunk × 21/64 + 64`（2048 ⇒ 736，1024 ⇒ 400）。
+/// **prefill 瞬态预算**（代码派生；chunk 2048 ⇒ 736MiB，1024 ⇒ 400MiB）。
 ///
-/// 线性项 = `chunk × 11/32 MiB`（实测 ≈0.344 MiB/tok）；192MiB 覆盖图执行
-/// 尾差、分配器/碎片。**两个消费者同一产地**：池容量求解（engine）与运行时
-/// vram-guard 的"可用余量"（cuda）。2026-11-16 前 guard 不扣它 ⇒ 池吃满后
-/// 驱动 free 正好卡在 reserve 上，prefill 工作区（marlin/图像 merge）被拒发、
-/// 进而挂死（图像 prefill 自旋立案）。
+/// **两个消费者同一产地**：池容量求解（engine）与运行时 vram-guard 的"可用余量"
+/// （cuda）。2026-11-16 前 guard 不扣它 ⇒ 池吃满后驱动 free 正好卡在 reserve 上，
+/// prefill 工作区（marlin/图像 merge）被拒发、进而挂死（图像 prefill 自旋立案）。
+///
+/// **改这个函数必须同时更新上面的实测锚点**（`prefill_transient_covers_measurement`
+/// 单测会把"估计 < 实测×1.4"当场判红）。
 pub fn prefill_transient_mb(chunk_tokens: usize) -> u64 {
-    let linear = (chunk_tokens as u64 * 11).div_ceil(32);
-    linear + 192
+    // 实测 `chunk×7/32` × 1.5 + 64 MiB 固定余量（图执行尾差/碎片）
+    (chunk_tokens as u64 * 21).div_ceil(64) + 64
 }
+
+/// **实测锚点**（MiB）：`(chunk, 实测峰值)` —— 单测据此守住"估计 ≥ 实测 × 1.4"。
+pub const PREFILL_TRANSIENT_MEASURED_MB: &[(usize, u64)] = &[(1024, 224), (2048, 448)];
 
 pub fn activation_for(chunk: usize, tail_merge: usize) -> (u64, &'static str) {
     // ① 上界超过桶阶梯顶 ⇒ 该块没有桶图,走 eager(1.6–1.8G);
@@ -455,5 +472,35 @@ mod tests {
             e.fixed.gdn_snap, 155_713_536,
             "snap_device_slots=1 ⇒ 一条 148.5 MiB"
         );
+    }
+}
+
+#[cfg(test)]
+mod prefill_transient_tests {
+    use super::*;
+
+    /// **实测锚点门**：估计必须覆盖实测峰值 × 1.4（安全系数下限），
+    /// 同时不许超过实测 × 2.2（过度保守会把 ctx 白丢一半）。
+    /// 改公式或补新实测点都必须过这扇门。
+    #[test]
+    fn prefill_transient_covers_measurement() {
+        for &(chunk, measured) in PREFILL_TRANSIENT_MEASURED_MB {
+            let est = prefill_transient_mb(chunk);
+            assert!(
+                est as f64 >= measured as f64 * 1.4,
+                "chunk={chunk}: 估计 {est}MiB < 实测 {measured}×1.4 —— 瞬态可能不够（会 OOM/拒发）"
+            );
+            assert!(
+                (est as f64) <= measured as f64 * 2.2,
+                "chunk={chunk}: 估计 {est}MiB > 实测 {measured}×2.2 —— 过度保守会白丢 ctx"
+            );
+        }
+    }
+
+    /// 单调性 + 与 chunk 线性的形状（写死一次，防有人改成常数/阶跃）。
+    #[test]
+    fn prefill_transient_is_linear_in_chunk() {
+        assert!(prefill_transient_mb(1024) < prefill_transient_mb(2048));
+        assert!(prefill_transient_mb(0) <= prefill_transient_mb(1));
     }
 }

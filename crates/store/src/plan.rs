@@ -43,9 +43,33 @@ pub enum ComponentId {
     GraphSlab,
     /// 草稿池(MTP 链 / DFlash2 ring)。
     DraftPool,
+    /// **账本外占用**（2026-12-14 闭合审计引入）：CUDA context / 驱动库 /
+    /// 分配器余量 / **将来新增但尚未登记的资源类型**。
+    ///
+    /// 它由 boot 的**闭合审计**实测回填（`driver_used − fixed − pool`），
+    /// 不是一个"配置项"。存在它的意义：让"没登记的物理消费者"有一个**名字**
+    /// 可报，并且有界（超界即拒启）—— 而不是静默从账上消失。
+    Offbook,
 }
 
 impl ComponentId {
+    /// **全部组件 id**（编译期穷尽的单源；新增变体必须在这里补一项）。
+    ///
+    /// 为什么要有它：报告/闭合/预算三处都按"组件全表"遍历；过去靠人工确保
+    /// 每一处都跟上新增项，漏一处就是"账算少"。有了 `ALL` + 覆盖率单测，
+    /// 新增变体**不补 `ALL` 就测试失败**，不补 `label()` 就编译失败。
+    pub const ALL: &'static [ComponentId] = &[
+        Self::Weights,
+        Self::DraftWeights,
+        Self::GdnGrid,
+        Self::GdnSnapshots,
+        Self::SpecSnapshots,
+        Self::ReplaySnapshots,
+        Self::GraphSlab,
+        Self::DraftPool,
+        Self::Offbook,
+    ];
+
     /// 日志/报告标签(稳定字符串,不是 Debug 格式)。
     pub fn label(self) -> &'static str {
         match self {
@@ -57,6 +81,7 @@ impl ComponentId {
             Self::ReplaySnapshots => "replay_snap",
             Self::GraphSlab => "graph_slab",
             Self::DraftPool => "draft_pool",
+            Self::Offbook => "offbook",
         }
     }
 }
@@ -203,6 +228,34 @@ impl PlanCheck {
     }
 }
 
+/// **闭合审计结果**（`MemoryPlan::close` 的产物；boot 打印一行 + 指标）。
+///
+/// 口径（**不含 reserve**：reserve 是计划里的空闲余量，不是物理占用）：
+/// ```text
+/// committed  = Σ(fixed) + pool          // 账上声称已占用的
+/// unaccounted = driver_used − committed // >0 = 少算（有物理消费者没登记）
+/// overcount   = committed − driver_used // >0 = 多算（重复登记 / 估算过大）
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VramClosure {
+    /// plan 合计（fixed + pool + reserve；报告用）。
+    pub plan_bytes: usize,
+    /// 账上已占用（fixed + pool）。
+    pub committed_bytes: usize,
+    /// 组件合计（含权重）。
+    pub fixed_bytes: usize,
+    /// 主 KV 池。
+    pub pool_bytes: usize,
+    /// 显式 reserve（`vram_activation_reserve` + 图 slab 预留）。
+    pub reserve_bytes: usize,
+    /// 驱动侧"已用"（total − free）。
+    pub driver_used_bytes: usize,
+    /// **少算**：driver − committed（≥0）。
+    pub unaccounted_bytes: usize,
+    /// **多算**：committed − driver（≥0）。
+    pub overcount_bytes: usize,
+}
+
 /// boot 唯一预算事实源。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryPlan {
@@ -302,6 +355,64 @@ impl MemoryPlan {
         self.fixed_bytes()
             .saturating_add(self.pool.bytes)
             .saturating_add(self.card.reserve_bytes)
+    }
+
+    /// **账本闭合审计**（2026-12-14，boot 每次执行）。
+    ///
+    /// 唯一算式（本函数是唯一产地）：
+    /// ```text
+    /// committed   = Σ(fixed) + pool                 // 账上已占用
+    /// unaccounted = driver_used − committed         // >0 = 少算（没登记的物理占用）
+    /// overcount   = committed − driver_used         // >0 = 多算
+    /// ```
+    /// 为什么需要：过去"账算少/算多"全靠人肉读 boot 日志（瞬态估算、CUDA
+    /// context、分配器余量、以及**将来新增的任何资源类型**都可能漏登记/重复）。
+    /// 闭合审计把它变成**每次 boot 的硬检查**：两侧任一侧超 `bound` 即拒启，
+    /// 且错文同时给出四段数字与修法。
+    ///
+    /// `bound` 是**回归绊线**（`[store] vram_offbook_bound_mb`），不是目标值。
+    pub fn close(&self, driver_used_bytes: usize, bound_bytes: usize) -> StoreResult<VramClosure> {
+        let fixed = self.fixed_bytes();
+        let pool = self.pool.bytes;
+        let committed = fixed.saturating_add(pool);
+        let unaccounted = driver_used_bytes.saturating_sub(committed);
+        let overcount = committed.saturating_sub(driver_used_bytes);
+        let out = VramClosure {
+            plan_bytes: self.total_bytes(),
+            committed_bytes: committed,
+            fixed_bytes: fixed,
+            pool_bytes: pool,
+            reserve_bytes: self.card.reserve_bytes,
+            driver_used_bytes,
+            unaccounted_bytes: unaccounted,
+            overcount_bytes: overcount,
+        };
+        if unaccounted > bound_bytes {
+            return Err(StoreError::Budget(format!(
+                "显存账闭合失败（**少算**）:驱动已用 {:.1}MiB − 账上(fixed {:.1} + pool {:.1}) = **{:.1}MiB 未登记** \
+                 > 界 {:.1}MiB。修法：①把这块物理占用登记成新的 `ComponentId`（实测值）；\
+                 ②`PlanSource::Conservative` 的估算项按实测收紧；③确实不可控的（CUDA context）\
+                 提高 `[store] vram_offbook_bound_mb` 并写进档注释。",
+                driver_used_bytes as f64 / 1048576.0,
+                fixed as f64 / 1048576.0,
+                pool as f64 / 1048576.0,
+                unaccounted as f64 / 1048576.0,
+                bound_bytes as f64 / 1048576.0
+            )));
+        }
+        if overcount > bound_bytes {
+            return Err(StoreError::Budget(format!(
+                "显存账闭合失败（**多算**）:账上(fixed {:.1} + pool {:.1}) − 驱动已用 {:.1}MiB = \
+                 **{:.1}MiB 多算** > 界 {:.1}MiB。查：①同一资源登记成两个组件；②估算项过大；\
+                 ③池几何（pages×block）与真实分配不符。",
+                fixed as f64 / 1048576.0,
+                pool as f64 / 1048576.0,
+                driver_used_bytes as f64 / 1048576.0,
+                overcount as f64 / 1048576.0,
+                bound_bytes as f64 / 1048576.0
+            )));
+        }
+        Ok(out)
     }
 
     /// 取一项固定项(重复项 = 调用方构造错;返回第一项,报告面另有
@@ -686,5 +797,71 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(p.to_budget_inputs().expect("projection").kv_face_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod vram_closure_tests {
+    use super::*;
+
+    fn plan_with(fixed: &[(ComponentId, usize)], pool_bytes: usize, reserve: usize) -> MemoryPlan {
+        let card = CardPlan {
+            total_bytes: 24 << 30,
+            free_at_boot_bytes: 20 << 30,
+            reserve_bytes: reserve,
+        };
+        let fixed = fixed
+            .iter()
+            .map(|&(id, b)| {
+                MemComponent::new(id, b, PlanSource::Measured, Tier::Gpu, Owner::System)
+            })
+            .collect();
+        let pool = PoolPlan {
+            pages: 1,
+            page_tokens: 32,
+            tokens: 32,
+            per_token_bytes: pool_bytes / 32,
+            bytes: pool_bytes,
+            block_bytes: pool_bytes,
+            gdn_row_bytes: 0,
+            gdn_slots: 0,
+        };
+        MemoryPlan::new(0, card, fixed, pool, TierPlan::default(), PlanPolicy::default()).expect("plan")
+    }
+
+    /// **闭合门（两侧）**：少算（未登记资源）与多算（重复/估算过大）都必须拒。
+    /// 这正是"新增一种资源类型忘了登记"的报警器。
+    #[test]
+    fn closure_flags_unregistered_and_overcounted() {
+        let p = plan_with(&[(ComponentId::Weights, 10 << 20)], 4 << 20, 1 << 20);
+        let committed = 14 << 20;
+        // 恰好闭合：driver = fixed + pool
+        let c = p.close(committed, 2 << 20).expect("应闭合");
+        assert_eq!(c.committed_bytes, committed);
+        assert_eq!(c.unaccounted_bytes, 0);
+        assert_eq!(c.overcount_bytes, 0);
+        assert_eq!(c.reserve_bytes, 1 << 20, "reserve 只是计划余量，不进闭合");
+        // **少算**：多出 4 MiB 没登记
+        let e = p.close(committed + (4 << 20), 2 << 20).expect_err("未登记资源必须拒");
+        assert!(format!("{e}").contains("少算"), "{e}");
+        // **多算**：账上比实际大 4 MiB
+        let e = p.close(committed - (4 << 20), 2 << 20).expect_err("多算必须拒");
+        assert!(format!("{e}").contains("多算"), "{e}");
+        // 界内的小偏差放行（context/分配器余量在界内是允许的）
+        let c = p.close(committed + (1 << 20), 2 << 20).expect("界内应放行");
+        assert_eq!(c.unaccounted_bytes, 1 << 20);
+    }
+
+    /// **组件枚举覆盖**：`ALL` 必须与 `label()` 一一对应（新增变体不补就失败）。
+    #[test]
+    fn component_ids_are_all_listed_and_labelled() {
+        for id in ComponentId::ALL {
+            assert!(!id.label().is_empty(), "{id:?} 缺 label");
+        }
+        let mut seen: Vec<&str> = ComponentId::ALL.iter().map(|c| c.label()).collect();
+        seen.sort_unstable();
+        let n = seen.len();
+        seen.dedup();
+        assert_eq!(seen.len(), n, "ComponentId 标签重复");
     }
 }

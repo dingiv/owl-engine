@@ -70,6 +70,7 @@
 //! | store.kv | kv_dtype | KvDtype 枚举 `f16\|fp8\|int8` / f16(主 KV 池存储格式;2026-11-04 由两个布尔合成单键) |
 //! | store.gdn | snap_device_slots / snap_session_cap / snap_tail_keep / snap_session_device_cap | usize / 4、30、12、0 |
 //! | store | vram_budget / vram_activation_reserve | f64、u64 / 0.97、714 |
+//! | store | vram_offbook_bound_mb | u64 / 1536(**闭合审计绊线**：少算/多算超它即拒启) |
 //! | store | prefix_cache | bool / true(缓存可占整池;逐出到 host/disk) |
 //! | vision | enabled | bool / false(视觉塔开关;`path` 可指向 GGUF `mmproj-*.gguf` 或 HF/AWQ 独立 SafeTensors 塔目录) |
 //! | vision | image_evict | bool / false(**前缀无感删除**:图像段打标记 ⇒ 页对齐 + 删除即位置帧平移,需 `[store] prefix_cache`) |
@@ -1013,6 +1014,19 @@ pub struct StoreCfg {
     /// 用于池 cap 与 CUDA 硬预算 `free − reserve`；**不是** KV 池容量，
     /// 也不是 `vram_budget` 的重复（占比管总量，本键管池外瞬态/碎片）。
     pub vram_activation_reserve: u64,
+    /// **账本闭合绊线（MiB）**（`[store] vram_offbook_bound_mb`；2026-12-14）。
+    ///
+    /// boot 每次做**闭合审计**：`committed = Σ组件 + 池` 与驱动"已用"对账，
+    /// **少算**（有物理消费者没登记）或**多算**（重复登记/估算过大）超过本界即**拒启**。
+    ///
+    /// 为什么需要：过去账算错只能靠人肉读 boot 日志；将来新增一种资源类型
+    /// （新的 scratch / 新的池 / 新的图档）只要忘了登记成 `ComponentId`，
+    /// 就会立刻在这里现形，而不是几个月后"怎么又 OOM 了"。
+    ///
+    /// **它是绊线不是目标**：41:00 MTP 档实测未登记 ≈ 1.3 GiB（CUDA context 380 +
+    /// 分配器余量 662 + prefill/xqa scratch ~180），故缺省 1536。收紧它就要先把
+    /// 这些占用登记成组件。
+    pub vram_offbook_bound_mb: u64,
     /// **关掉解释器活性中途回收**(诊断/对照臂;缺省 false = 开回收)。
     /// 原 `OWL_NO_RECLAIM` env。⚠️ 开会无界常驻(长请求 OOM),只作取证。
     pub no_reclaim: bool,
@@ -1035,6 +1049,7 @@ impl Default for StoreCfg {
             disk_pool_dir: String::new(),
             vram_budget: 0.97,
             vram_activation_reserve: 714,
+            vram_offbook_bound_mb: 1536,
             no_reclaim: false,
             kv: StoreKvCfg::default(),
             gdn: StoreGdnCfg::default(),
