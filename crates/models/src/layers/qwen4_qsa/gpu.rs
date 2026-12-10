@@ -1521,6 +1521,55 @@ pub fn sparse_attention_paged_fp8(
         .with_shape(Dtype::F16, vec![t, hq, d])
 }
 
+/// **FP8 prefill 张量核档**（2026-12-15 接线；`cu/attn/qsa_prefill_attn_mma_fp8.cu`）。
+///
+/// 与 [`sparse_attention_paged_fp8`] **同 ABI/同语义**（warp 档 = 现役），
+/// 只换成 `mma.m16n8k16` 的 prefill 张量核版（W13 已把 bank 冲突清完：
+/// 生产设备账 92.19 → 38.03 ms）。核体把 Qwen4 生产几何烘成 constexpr
+/// （HQ=16 / KVH=2 / D=256）⇒ 调用方必须按该形状门选臂。
+///
+/// 存在的理由（nsys）：MTP **catch-up**（草稿链 prefill）走的就是 fp8 warp 档，
+/// T=2048 时 grid 只有 (1, Hq/8)=2 个 CTA ⇒ 实测 **20 ms/chunk**，
+/// 占整请求 24%。本档把同一段压到 ~1/4。
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attention_paged_fp8_mma(
+    q: &TensorOps,
+    k: &TensorOps,
+    v: &TensorOps,
+    gate: &TensorOps,
+    selection: &TensorOps,
+    valid: &TensorOps,
+    block_table: &TensorOps,
+    token_to_req: &TensorOps,
+    dep: &TensorOps,
+    t: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    page: usize,
+) -> TensorOps {
+    TensorOps::call(SemanticKernel::QsaPrefillAttnFp8Mma)
+        .arg(q)
+        .arg(k)
+        .arg(v)
+        .arg(gate)
+        .arg(selection)
+        .arg(valid)
+        .arg(block_table)
+        .arg(token_to_req)
+        .arg(dep)
+        .arg_i32(t as i32)
+        .arg_i32(hq as i32)
+        .arg_i32(hkv as i32)
+        .arg_i32(d as i32)
+        .arg_i32(w as i32)
+        .arg_i32(page as i32)
+        .arg_i32(block_table.shape().get(1).copied().unwrap_or(0) as i32)
+        .aux(&[t, hq, hkv, d, w])
+        .with_shape(Dtype::F16, vec![t, hq, d])
+}
+
 /// **档位派发单点**：按池实况（`env.kv.quant` + scale 面在场性）选 QSA 臂。
 ///
 /// 为什么不在调用方 `match`：QSA 的臂选择与池叶形态（f16 classic 视图 /
@@ -1755,6 +1804,29 @@ pub fn sparse_attention_paged_auto(
                     w,
                     page,
                     block_table.shape().get(1).copied().unwrap_or(0),
+                );
+            }
+            // **prefill 张量核档**（2026-12-15）：T>8 且 Qwen4 生产几何
+            // （HQ16/KVH2/D256，核体把这三个数烘成 constexpr）⇒ 走 mma 版；
+            // 其余（含 T=1 的纯 decode）保持 warp 档。同语义、同 ABI，
+            // 数值差 = 累加序 + mma 的 f16 中间精度（台子判据 3e-3）。
+            if t > 8 && hq == 16 && hkv == 2 && d == 256 {
+                return sparse_attention_paged_fp8_mma(
+                    q,
+                    k,
+                    v,
+                    gate,
+                    selection,
+                    valid,
+                    block_table,
+                    token_to_req,
+                    dep,
+                    t,
+                    hq,
+                    hkv,
+                    d,
+                    w,
+                    page,
                 );
             }
             sparse_attention_paged_fp8(
