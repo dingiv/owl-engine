@@ -1681,10 +1681,14 @@ pub fn sparse_attention_paged_auto(
             // 几何）回落标量 warp 核。同 ABI ⇒ 只换语义算子 id。
             // 台子 `qsa_int8_attn_bench`：W=1024 时 5.17 → 3.74 ms（1.38×）。
             Some(planes) if t > 8 && hq == 16 && hkv == 2 && d == 256 => {
-                // 默认走 **s8 档**（K 不反量化 ⇒ staging 省 4×，台子 1.70× vs 标量；
-                // Q 量化 int8 的数值改动由 probe + 金标把守）。f16-mma 档
-                // （`QsaPrefillAttnInt8Mma`）留在注册表里作 A/B 备选。
-                TensorOps::call(SemanticKernel::QsaPrefillAttnInt8MmaS8)
+                // **Strata i8v3 结构档**（2026-12-12 B 线移植，2026-12-14 接线）：
+                // grid=(T,Hkv)/128 线程、每 warp 独占 64 维、cp.async 双缓冲、CH=32；
+                // ABI 与 s8 档**完全一致** ⇒ 只换语义算子 id。8k prefill 实测
+                // 4705~4752 vs s8 档 3948（+19~20%，其中 attention 段 −69%）。
+                // 数值：score 仍是 owl 的单次 int8 MMA（Q 量化同式），PV 用 P 三字节
+                // 拆分 + V int8 原样 —— 由 `qsa_sparse_attention_probe` 的 i8v3 臂
+                // （CPU 对拍）与逐请求金标把守。
+                TensorOps::call(SemanticKernel::QsaPrefillAttnStrataI8V3)
                     .arg(q)
                     .arg(k)
                     .arg(&planes.k_scale)
