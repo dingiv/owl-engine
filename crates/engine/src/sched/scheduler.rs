@@ -1403,6 +1403,24 @@ impl<D: DeviceClient> Engine<D> {
         let depth = spec.depth();
         let cover = target + depth + page;
         let need_pages = cover.div_ceil(page);
+        // **池不够先放空闲会话的链**（2026-12-11）：草稿链是纯派生资产，
+        // 放掉只是下次重建；而"别的会话的链"会让冷长 turn 连 req 都发不出去
+        // （实测 32k→64k→235k 连跑：前两发的链占 3000+ 页 ⇒ 235k 需 7361 页被拒）。
+        {
+            let need = need_pages;
+            let busy: std::collections::HashSet<u64> = self
+                .ingress
+                .turns
+                .active
+                .iter()
+                .map(|a| a.session_id)
+                .chain(self.ingress.queued_session_ids())
+                .chain(std::iter::once(session_id))
+                .collect();
+            if let Err(e) = self.memory.bank.mtp_release_idle(need, &busy) {
+                owl_shared::log_warn!("store", "草稿链腾位失败（继续）：{e}");
+            }
+        }
         if let Err(first) = self.memory.bank.ensure_mtp_for_len(session_id, cover) {
             // 一次强制腾位：关 idle 会话会还它们的草稿链（临时会话更是 turn 末即还）。
             let (_n, freed) = self

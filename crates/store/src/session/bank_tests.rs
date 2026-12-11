@@ -3,6 +3,7 @@ use super::*;
 /// T4 结案门(2026-10-15):显式 close 必须双链同还 —— MTP 链曾漏还
 /// (与 evict/burn 不对称,mtp 模式下显式关会话 = 页池泄漏)。
 fn plan(nb: usize, page: usize, mtp: bool, prefix_cache: bool) -> BankPlan {
+    let reuse = true;
     BankPlan {
         nb,
         page,
@@ -11,6 +12,7 @@ fn plan(nb: usize, page: usize, mtp: bool, prefix_cache: bool) -> BankPlan {
         paged: true,
         mtp,
         mtp_ring: false,
+        mtp_reuse: reuse,
         prefix_cache,
         host_bytes: 0,
         world: 1, // 测试：单卡平面（TP 宿主腿的 world 语义由 store 门覆盖）
@@ -692,5 +694,139 @@ fn match_prefix_text_only_accepts_oldest_image_deletion() {
     assert_eq!(
         st.match_prefix_text_only(&projected, 32, &busy),
         Some((3, 60))
+    );
+}
+
+/// **草稿链的内容寻址复用**（2026-12-11）。
+///
+/// 背景：草稿链页池只有一份满 ctx 的量（`mtp_pages = nb`），而"每个新会话都
+/// 重建整条链"会让 235k 追问需要 2×7360 页（池 8192）⇒ 首请求即拒。草稿链的
+/// 前缀内容与 target 一样是纯函数（同 token 前缀 ⇒ 同 hidden ⇒ 同链行），
+/// 所以按"页尾 ChainHash"借页即可。
+///
+/// 这条测试钉三件事：
+/// 1. 链长到页边界即**登记**（键 = 该边界页的 hash）；
+/// 2. 同 key 领走 ⇒ **同一批物理页**（所有权转移，页数不翻倍）；
+/// 3. 别的 key 进来 ⇒ 丢弃条目并**归还它持有的引用**（不然池被永远占着）。
+#[test]
+fn mtp_chain_prefix_reuse_by_content() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let free0 = bank.sessions.mtp_free_slots();
+    let (a, _) = bank.sessions.get_or_create(Some(11)).expect("会话 A");
+    // 4 个满页（page = 8）+ 对应内容身份
+    let hashes: Vec<crate::ChainHash> =
+        (0..4).map(|i| crate::ChainHash::new(0x500 + i)).collect();
+    {
+        let s = bank.sessions.session_mut(a).expect("A");
+        s.block_hashes = hashes.clone();
+    }
+    let table = bank.ensure_mtp_for_len(a, 32).expect("链增长");
+    assert_eq!(table.len(), 4, "32 tok / page 8 = 4 页");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        free0 - 4,
+        "登记只加引用，不多领页"
+    );
+
+    // 同 key：领走同一批物理页（所有权转移 ⇒ 页数不变、引用计数不变）
+    let taken = bank
+        .sessions
+        .mtp_chain_take(hashes[3], 4)
+        .expect("take")
+        .expect("同 key 必须命中");
+    assert_eq!(taken, table, "必须是同一批物理页（不是重建）");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        free0 - 4,
+        "转移所有权不改变占用"
+    );
+    // A 放手后页仍被领走方持有（姿势 = 把表 take 出来再还，不是还克隆体）
+    let mut a_table = {
+        let s = bank.sessions.session_mut(a).expect("A");
+        std::mem::take(&mut s.mtp_block_table)
+    };
+    bank.sessions.mtp_release_table(&mut a_table).expect("还 A");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        free0 - 4,
+        "领走方还持有 ⇒ 页不许回池"
+    );
+    let mut taken2 = taken.clone();
+    bank.sessions.mtp_release_table(&mut taken2).expect("还 B");
+    assert_eq!(bank.sessions.mtp_free_slots(), free0, "两方都放手才回池");
+
+    // **m < 条目长度**（真实形态：条目随生成长过命中边界）⇒ 按第 m 页身份对齐
+    let table = bank.ensure_mtp_for_len(a, 32).expect("链再增长");
+    let part = bank
+        .sessions
+        .mtp_chain_take(hashes[2], 3)
+        .expect("take")
+        .expect("m=3 必须按第 3 页身份命中");
+    assert_eq!(part, table[..3].to_vec(), "只借前 3 页");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        free0 - 4,
+        "第 4 页的引用随条目一起归还，页仍由 A 持有"
+    );
+    let mut part2 = part.clone();
+    bank.sessions.mtp_release_table(&mut part2).expect("还 B");
+    let mut a_table = {
+        let s = bank.sessions.session_mut(a).expect("A");
+        std::mem::take(&mut s.mtp_block_table)
+    };
+    bank.sessions.mtp_release_table(&mut a_table).expect("还 A");
+    assert_eq!(bank.sessions.mtp_free_slots(), free0, "全部回池");
+
+    // 别的 key：条目必须被丢弃并归还它自己的那份引用
+    let table = bank.ensure_mtp_for_len(a, 32).expect("链再增长");
+    assert_eq!(bank.sessions.mtp_free_slots(), free0 - 4);
+    let miss = bank
+        .sessions
+        .mtp_chain_take(crate::ChainHash::new(0x7777), 4)
+        .expect("take");
+    assert!(miss.is_none(), "异 key 不许命中");
+    let mut a_table = {
+        let s = bank.sessions.session_mut(a).expect("A");
+        std::mem::take(&mut s.mtp_block_table)
+    };
+    assert_eq!(a_table, table);
+    bank.sessions.mtp_release_table(&mut a_table).expect("还 A");
+    assert_eq!(
+        bank.sessions.mtp_free_slots(),
+        free0,
+        "异 key 丢弃条目后，A 一放手就应回池（缓存没漏引用）"
+    );
+}
+
+/// **草稿链腾位**（2026-12-11）：池不够时按 LRU 放掉空闲会话的链，忙会话一根不动。
+#[test]
+fn mtp_release_idle_frees_only_idle_chains() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let free0 = bank.sessions.mtp_free_slots();
+    let (a, _) = bank.sessions.get_or_create(Some(21)).expect("A");
+    let (b, _) = bank.sessions.get_or_create(Some(22)).expect("B");
+    bank.ensure_mtp_for_len(a, 24).expect("A 链"); // 3 页
+    bank.ensure_mtp_for_len(b, 16).expect("B 链"); // 2 页
+    bank.sessions.session_mut(a).expect("A").last_use = 10;
+    bank.sessions.session_mut(b).expect("B").last_use = 20;
+    assert_eq!(bank.sessions.mtp_free_slots(), free0 - 5);
+
+    // 语义 = "空闲页要 ≥ want"（与 `evict_cold_sessions` 同尺）。要 61 页：
+    // 先放最老的 B（2 页）就够，A（忙）一根不动。
+    let busy: std::collections::HashSet<u64> = [a].into_iter().collect();
+    let freed = bank
+        .sessions
+        .mtp_release_idle(free0 - 3, &busy)
+        .expect("腾位");
+    assert_eq!(freed, 2, "只该放掉空闲的 B");
+    assert_eq!(bank.sessions.mtp_free_slots(), free0 - 3);
+    assert!(
+        bank.sessions.session(b).expect("B").mtp_block_table.is_empty(),
+        "B 的链应已放掉（会话身份与 target 链仍在）"
+    );
+    assert_eq!(
+        bank.sessions.session(a).expect("A").mtp_block_table.len(),
+        3,
+        "忙会话的链一根不动"
     );
 }

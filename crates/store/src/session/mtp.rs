@@ -38,4 +38,30 @@ impl MtpStore {
     pub fn free_slots(&self) -> usize {
         self.leg.report().slots_free
     }
+
+    /// 单页 token 数（= 主池页宽；两侧页号空间同尺是 MTP 链复用/压缩行
+    /// 同尺的前提，见 `StatePool::mtp_pages == nb_kv` 的装配期硬断）。
+    pub fn block_tokens(&self) -> usize {
+        self.leg.block_tokens().max(1)
+    }
+
+    /// **内容寻址复用 · 借**：一页加引用（失败 = 该页已自由 ⇒ 整条前缀作废）。
+    pub fn incref_page(&mut self, slot: u32) -> StoreResult<()> {
+        self.leg.incref(slot)
+    }
+
+    /// **内容寻址复用 · 还**（缓存条目被替换/丢弃时归还它持有的引用）。
+    pub fn decref_page(&mut self, slot: u32) -> StoreResult<()> {
+        self.leg.decref(slot)
+    }
+
+    /// 页是否仍被持有（0 = 已回自由队列 ⇒ 缓存条目陈旧，不许借）。
+    pub fn page_alive(&self, slot: u32) -> bool {
+        self.leg.slot_refs(slot) > 0
+    }
+
+    /// 是否物理环档（ring 档没有线性链，复用面无意义）。
+    pub fn is_ring(&self) -> bool {
+        self.ring
+    }
 }

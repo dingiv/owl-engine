@@ -186,6 +186,8 @@ pub(crate) struct SpecRuntime {
     pub mtp_window: MtpWindowCfg,
     /// MTP 草稿 KV 物理环(T5;None = 线性分配)
     pub mtp_ring: Option<MtpRingPlan>,
+    /// 草稿链内容寻址复用（`[spec] mtp_chain_reuse`；false = 每会话重建整条链）
+    pub mtp_chain_reuse: bool,
     /// 自适应 depth（MTP / DFlash2；`depth` = 上限，`depth_min` = 下限）。
     ///
     /// 两个消费面：①位置门（`depth_for_pos`，长 ctx 回 `depth_min`）；
@@ -357,6 +359,11 @@ impl SpecRuntime {
 
     pub(crate) fn mtp_ring(&self) -> Option<MtpRingPlan> {
         self.mtp_ring
+    }
+
+    /// 草稿链内容寻址复用（缺省 true；A/B 与回退面）。
+    pub(crate) fn mtp_chain_reuse(&self) -> bool {
+        self.mtp_chain_reuse
     }
 
     pub(crate) fn force_eager_fold(&self) -> bool {
@@ -590,6 +597,8 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) mtp_window: usize,
     /// MTP 草稿 KV 物理环(T5)
     pub(crate) mtp_ring: bool,
+    /// 草稿链内容寻址复用（`[spec] mtp_chain_reuse`）
+    pub(crate) mtp_chain_reuse: bool,
     /// MTP 草稿注意力 sink(tok;仅 window>0 生效)
     pub(crate) mtp_sink: usize,
     /// 窗口生效的最小绝对 ctx(tok;0 = 不设额外门槛)
@@ -1471,6 +1480,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         draft_dt,
         mtp_window,
         mtp_ring,
+        mtp_chain_reuse: inp.mtp_chain_reuse,
         adaptive_depth: inp.adaptive_depth,
         depth_min: inp.depth_min,
         depth_switch_ctx: inp.depth_switch_ctx,

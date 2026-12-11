@@ -212,6 +212,10 @@ mtp_window = 0
 mtp_sink = 64
 mtp_window_min_ctx = 0
 mtp_ring = false
+# **草稿链内容寻址复用**（2026-12-11）：链前缀按页尾 ChainHash 借同一批物理页。
+# 关掉 = 每个新会话重建整条链（235k 追问就需要 2×7360 页，池 8192 直接拒）。
+# 只影响草稿质量/容量，不影响输出正确性（接受侧 target 恒全上下文验证）。
+mtp_chain_reuse = true
 # MTP 草稿打分头的**挑选行子集档**（只服务 Qwen4 内建 MTP；2026-12-13 W22 立，
 # 2026-12-14 起**同时服务 GGUF 块槽头与 int8 行量化头**——后者在 AWQ 档）
 #   auto = 出厂档：ASCII(id<64k) ∪ CJK/假名/谚文全留（≈52% 行 / 253 MiB，中英都能草）

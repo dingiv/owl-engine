@@ -742,6 +742,7 @@ impl EngineKnobs {
                 mtp_sink: cfg.spec.mtp_sink,
                 mtp_window_min_ctx: cfg.spec.mtp_window_min_ctx,
                 mtp_ring: cfg.spec.mtp_ring,
+                mtp_chain_reuse: cfg.spec.mtp_chain_reuse,
                 mtp_draft_vocab: cfg.spec.mtp_draft_vocab,
                 mtp_head_rows: cfg.spec.mtp_head_rows,
                 mtp_dense_quant: cfg.spec.mtp_dense_quant,
@@ -896,6 +897,8 @@ pub struct DraftCfg {
     pub mtp_window_min_ctx: usize,
     /// MTP 草稿 KV 物理环(T5;仅 MTP + window>0)
     pub mtp_ring: bool,
+    /// 草稿链内容寻址复用（`[spec] mtp_chain_reuse`；false = 每会话重建整条链）
+    pub mtp_chain_reuse: bool,
     /// **GGUF MTP 草稿的头子集档**(`[spec] mtp_draft_vocab`;只服务 Qwen4 内建 MTP)
     pub mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
     /// **草稿打分头的前缀行数上限**(`[spec] mtp_head_rows`;0 = 全表;
@@ -955,6 +958,7 @@ impl Default for DraftCfg {
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
             mtp_ring: false,
+            mtp_chain_reuse: true,
             mtp_draft_vocab: owl_shared::config::MtpDraftVocab::Auto,
             mtp_head_rows: 0,
             mtp_dense_quant: owl_shared::config::MtpDenseQuant::F16,
@@ -1646,6 +1650,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 prefix_cache: cfg.knobs.prefix_cache,
                 mtp: spec_side.spec_rt.mode() == SpecMode::Mtp,
                 mtp_ring: spec_side.spec_rt.mtp_ring().is_some(),
+                mtp_reuse: spec_side.spec_rt.mtp_chain_reuse(),
                 // 宿主层预算(REQ C4:默认关;0 = 关层)—— 与预算入参**同源**
                 // (腿不得超总账;`Rel::open` 交叉校验)
                 host_bytes,
@@ -2932,6 +2937,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             mtp_sink: cfg.knobs.draft.mtp_sink,
             mtp_window_min_ctx: cfg.knobs.draft.mtp_window_min_ctx,
             mtp_ring: cfg.knobs.draft.mtp_ring,
+            mtp_chain_reuse: cfg.knobs.draft.mtp_chain_reuse,
             adaptive_depth: cfg.knobs.draft.adaptive_depth,
             depth_min: cfg.knobs.draft.depth_min,
             depth_max: cfg.knobs.draft.depth_max,

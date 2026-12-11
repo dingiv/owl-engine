@@ -373,6 +373,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .session(sid)
             .map(|s| s.mtp_block_table.is_empty())
             .unwrap_or(true);
+        // **借来的前缀页数**（内容寻址复用；0 = 自建链）。判据必须在
+        // `table_for_session` 之前取 —— 那一步会增长表长度。
+        let inherited = bank
+            .session(sid)
+            .map(|s| s.mtp_inherited_pages)
+            .unwrap_or(0);
         // 页链：覆盖到 base+rows-1（含）⇒ token 数 = base+rows
         let t_bt = std::time::Instant::now();
         io.bt = crate::draft::mtp::chain::table_for_session(
@@ -426,6 +432,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 第二轮起保留链（carry 是上一轮的尾，本来就该继承）。
         let t_zero = std::time::Instant::now();
         if fresh_chain {
+            // 自建链：压缩行全是池里上一任的键 ⇒ 必须整片清。
             // `compressed`（[nb, states, 1, idx_dim] 的压缩组键）同样是池内常驻、
             // 逐页复用：本会话只写自己覆盖到的组，未覆盖的组是上一任会话的键 ⇒
             // indexer 的选择会受污染。新链起点整片清零（256 KB 量级，一次 memset）。
@@ -440,6 +447,21 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .await?;
             }
             crate::exec::mcnt("prefill.mtp.extend.fresh", 1);
+        } else if inherited > 0 {
+            // **借来的前缀（内容寻址复用）**：压缩行按**物理页**寻址，那些组键
+            // 属于捐赠者、与本前缀逐位一致 —— 清掉等于把借来的索引抹了，
+            // 草稿会瞎选组。只清 per-session 的 carry（跨 chunk raw K 尾）：
+            // 页 32 / 组 4 ⇒ 复用边界天然组对齐，从 0 起步是对的。
+            for t in [&io.qsa.carry_len, &io.qsa.carry] {
+                crate::exec::zero_pool_block(
+                    self.graphs.session.face_mut(),
+                    t,
+                    "qwen4-mtp/carry",
+                )
+                .await?;
+            }
+            crate::exec::mcnt("prefill.mtp.extend.inherit", 1);
+            crate::exec::mcnt("prefill.mtp.extend.inherit_pages", inherited as u64);
         }
         crate::exec::mrec("prefill.mtp.ext.zero", t_zero.elapsed());
         let t_hole = std::time::Instant::now();

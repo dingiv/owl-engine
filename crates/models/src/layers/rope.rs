@@ -353,6 +353,29 @@ mod tests {
     #[test]
     // 结构性豁免(2026-11-02 clippy 清理):循环变量是**维度序**(多数组同索引 / 手工归约要显式序);zip 会藏住对应关系
     #[allow(clippy::needless_range_loop)]
+    /// **`Rope::clone` 必须共享 host 表**（2026-12-11）：草稿步每轮
+    /// `boot.rope.clone()` 绕借用冲突；表长 = `max_pos × rotary_dim/2`
+    /// （262k 档每张 67 MB）⇒ 深拷贝 = 每轮 134 MB memcpy。
+    /// 这条把"哪天有人把它改回 `Vec`"钉成红灯。
+    #[test]
+    fn clone_shares_host_tables() {
+        let a = Rope::new(4096, 128, 64, 1e7).expect("rope");
+        let b = a.clone();
+        assert!(
+            std::sync::Arc::ptr_eq(&a.cos_data, &b.cos_data),
+            "Rope::clone 深拷贝了 cos 表（每轮 max_pos×rotary_dim/2×4B）"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&a.sin_data, &b.sin_data),
+            "Rope::clone 深拷贝了 sin 表"
+        );
+        // 共享 ≠ 悬挂：取值面两边一致。
+        let (c0, s0) = a.cos_sin_at(7).expect("cos_sin_at");
+        let (c1, s1) = b.cos_sin_at(7).expect("cos_sin_at");
+        assert_eq!(c0, c1);
+        assert_eq!(s0, s1);
+    }
+
     fn yarn_inv_freq_blends_extrapolation_and_interpolation() {
         let (rotary_dim, half, theta) = (64usize, 32usize, 1e7f32);
         let (base, ms) = yarn_inv_freq(rotary_dim, theta, None);

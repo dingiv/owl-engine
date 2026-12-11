@@ -77,6 +77,8 @@ pub struct BankPlan {
     pub mtp: bool,
     /// MTP 草稿 KV 物理环(占位不向 BlockLeg 领页;表由 ring 映射)
     pub mtp_ring: bool,
+    /// **草稿链的内容寻址复用**（`[spec] mtp_chain_reuse`；false = 每会话重建）
+    pub mtp_reuse: bool,
     /// 前缀缓存开关(容量策略见 [`crate::CachePolicy`])
     pub prefix_cache: bool,
     /// target 腿宿主层预算(字节;0 = 关层,REQ C4 默认关)
@@ -573,6 +575,40 @@ impl Store {
                 std::mem::take(&mut s.block_table),
             )
         };
+        // **草稿链前缀复用**（2026-12-11）：草稿链页池只有一份满 ctx 的量，
+        // 而"新会话重建整条链"会让 235k 需要 2×7360 页（池 8192）⇒ 首请求即拒。
+        // 草稿链的前缀内容与 target 一样是**纯函数**（同 token 前缀 ⇒ 同 hidden
+        // ⇒ 同链行），所以可以直接按内容身份借：
+        //   ① 同会话续写：旧表就够长 ⇒ 留前 `m` 页（引用在我们手里，先 +1 再整体还）；
+        //   ② 跨会话：从内容寻址面**领走**（所有权转移，不再 +1）。
+        // 失败一律**退回重建**（空表 ⇒ extend 会写满整条链），不影响正确性。
+        let inherited: Vec<u32> = if old_mtp.len() >= m {
+            let keep = old_mtp[..m].to_vec();
+            let mut ok = true;
+            for &p in &keep {
+                if let Err(e) = self.sessions.mtp_incref_page(p) {
+                    owl_shared::log_debug!("store", "草稿链同会话复用跳过（{e}）");
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                keep
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.sessions.mtp_chain_take(tail, m)?.unwrap_or_default()
+        };
+        if inherited.len() == m {
+            owl_shared::log_info!(
+                "store",
+                "草稿链前缀复用:session={sid} 借到 {m} 页（extend 面从 {m} 页起）"
+            );
+            owl_shared::metrics::with_metrics_store(|mt| {
+                mt.counter_add("store.mtp_chain.reuse_pages", m as u64, file!(), line!())
+            });
+        }
         self.sessions.mtp_release_table(&mut old_mtp)?;
         self.rel.release_table(&mut old_table)?;
         let old = self.sessions.take(sid)?;
@@ -580,6 +616,8 @@ impl Store {
         next.chain.seed(m, tail);
         next.block_table = chain[..m].to_vec();
         next.block_hashes = hashes[..m].to_vec();
+        next.mtp_inherited_pages = inherited.len();
+        next.mtp_block_table = inherited;
         self.sessions.put(next)
     }
 
@@ -890,6 +928,22 @@ impl Store {
         self.sessions.ensure_mtp_for_len(sid, cover)
     }
 
+    /// **池不够时放掉空闲会话的草稿链**（纯派生资产；target 链/会话身份不动）。
+    ///
+    /// 返回释放页数。`busy` = 不能回收的会话（活跃 turn / 排队 / 请求者自己）。
+    pub fn mtp_release_idle(
+        &mut self,
+        need_free: usize,
+        busy: &std::collections::HashSet<u64>,
+    ) -> Result<usize> {
+        self.sessions.mtp_release_idle(need_free, busy)
+    }
+
+    /// MTP 腿空闲页（诊断/测试）。
+    pub fn mtp_free_slots(&self) -> usize {
+        self.sessions.mtp_free_slots()
+    }
+
     /// **替换 MTP 块表**（ring 映射 / 线性档重建的唯一入口）。
     ///
     /// 先归还旧表并把旧表放回会话（失败路径不丢账），再写新表。
@@ -956,7 +1010,7 @@ impl Store {
             }
         }
         Ok(Self {
-            sessions: SessionStore::new(MtpStore::new(leg_mtp, mtp_ring)),
+            sessions: SessionStore::new(MtpStore::new(leg_mtp, mtp_ring), plan.mtp_reuse),
             rel,
             prefix_reuse: plan.prefix_cache,
             stage_block_bytes: plan.stage_block_bytes,

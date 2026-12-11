@@ -113,6 +113,12 @@ pub struct AgentSession {
     /// **临时会话**（客户端 `submit(session=None)` 自动开的）：本 turn 收尾
     /// 即还草稿链（target 链仍交缓存面，供内容身份跨请求命中）。
     pub ephemeral: bool,
+    /// 本会话的草稿链里有**多少页是从别处借来的**（内容寻址复用；0 = 自建）。
+    ///
+    /// 消费点：`exec` 的 MTP extend 用它在"继承前缀"时**只清 per-session 的
+    /// carry、不清压缩行**（压缩行按物理页寻址，属于捐赠者，清了就把借来的
+    /// 组键抹掉 ⇒ 草稿索引器瞎选）。
+    pub mtp_inherited_pages: usize,
     // (S2b:GDN 行不再是会话资源 —— 行随 **turn** 借还,见 `ActiveTurn.gdn_slot`
     //  与 `StateStore::{borrow_row, return_row}`;会话只剩身份 + token 历史)
     /// E5:LRU 触达时间(SessionTable.tick;越小越老,逐出候选)
@@ -163,6 +169,7 @@ impl AgentSession {
             block_hashes: Vec::new(),
             local_chain: false,
             mtp_block_table: Vec::new(),
+            mtp_inherited_pages: 0,
             ephemeral: false,
             last_use: 0,
             tail_snap: None,

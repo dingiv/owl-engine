@@ -1941,6 +1941,13 @@ pub struct SpecCfg {
     /// 容量 = `max(min_ctx, sink + window + depth + page)`(页对齐)：
     /// 短 ctx 仍保留完整历史，长 ctx 只覆盖当前读集，**不改变读集**。
     pub mtp_ring: bool,
+    /// **草稿链的内容寻址复用**（2026-12-11；缺省 true）。
+    ///
+    /// 草稿链页池只有一份满 ctx 的量（`mtp_pages = nb`），而"每个新会话都重建
+    /// 整条链"会让 235k 追问需要 2×7360 页（池 8192）⇒ 首请求即拒。链前缀与
+    /// target 一样是 token 前缀的纯函数，故按页尾 `ChainHash` 借同一批物理页。
+    /// 关掉 = 退回"每会话重建整条链"（A/B 与回退面）。
+    pub mtp_chain_reuse: bool,
     /// **GGUF MTP 草稿的头子集档**(2026-12-13)：草稿步只给子集行打分。
     /// 只服务 Qwen4 内建 MTP；`full` = 关子集（W22 之前的行为）。
     /// 子集只影响草稿分布，**不影响输出正确性**（接受侧 target 仍全表）。
@@ -2805,6 +2812,7 @@ impl Default for SpecCfg {
             mtp_sink: 64,
             mtp_window_min_ctx: 0,
             mtp_ring: false,
+            mtp_chain_reuse: true,
             mtp_draft_vocab: MtpDraftVocab::Auto,
             mtp_head_rows: 0,
             mtp_dense_quant: MtpDenseQuant::F16,
