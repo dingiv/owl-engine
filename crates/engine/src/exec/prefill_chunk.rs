@@ -917,6 +917,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 vlm_idx = TensorOps::from_host(Dtype::F32, vec![n], &bytes);
             }
+            if host.knobs.probes.debug {
+                let lo = base.min(v.ins.tokens);
+                let hi = base.saturating_add(t).min(v.ins.tokens);
+                owl_shared::log_debug!(
+                    "vlm-rope",
+                    "chunk base={base} t={t} ⇒ pos 行 {lo}..{hi} · VLM 表 tokens={} half={} cos={:?} sin={:?}",
+                    v.ins.tokens,
+                    v.ins.half,
+                    v.ins.cos.shape(),
+                    v.ins.sin.shape()
+                );
+            }
             ctx = ctx.with_vlm_rope(vlm_cos, vlm_sin);
             // cos/sin = 整轮行表 ⇒ rope 的行号是**绝对 token 行号**（base+t）
             ctx.pos = Some(&vlm_pos);

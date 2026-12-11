@@ -320,6 +320,68 @@ impl Rope {
         // rope 核声明 pos rank=2（[1,T]）；engine 的 decode pos 可能是 [1]，
         // prefill 是 [T] —— 统一只改元数据，不搬数据。
         let pos_n: usize = pos.shape().iter().product();
+        // **行数门（2026-12-15）**：核按 `tokens` 行启动、每行读 `pos[t]` 再以它
+        // 索引 `cos/sin` 的 `p*half` 行。若 `pos` 比 `tokens` 短，`pos[t]` 读到
+        // 越界垃圾（大 p）⇒ `cos/sin` 越界读（实测：视频 784 token 时
+        // `owl_rope_half_partial_f16` Invalid read，23 B 越过 38,464 B 的表尾）。
+        // 这条门是 O(1) 的（只比声明的行数），把"静默越界"变成响亮的模型错误。
+        if pos_n != tokens {
+            return TensorOps::poisoned(
+                dt,
+                vec![tokens, heads * head_dim],
+                &format!(
+                    "Rope: pos 行数 {pos_n} ≠ 启动行数 {tokens}（cos/sin 表 {} 行，half {}）—— \
+                     行数不齐会让核读到越界位置",
+                    cos.shape().first().copied().unwrap_or(0),
+                    self.rotary_dim / 2
+                ),
+            );
+        }
+        // **表宽门（2026-12-15）**：核按 `self.rotary_dim / 2` 当行走 `cos_t + p*half`。
+        // 若表的列数不是这个 `half`（比如 VLM 的 m-rope 表按另一个 rotary_dim 建），
+        // 读行号 p 就会以**错的步长**前进 ⇒ 长序列下必然越表尾（实测：784 token
+        // 的单段视频触发 `owl_rope_half_partial_f16` 越界读）。这里响亮拒。
+        let table_half = cos.shape().get(1).copied().unwrap_or(0);
+        if table_half != self.rotary_dim / 2 {
+            return TensorOps::poisoned(
+                dt,
+                vec![tokens, heads * head_dim],
+                &format!(
+                    "Rope: cos 表宽 {table_half} ≠ rotary_dim/2 = {}（表 {:?}，tokens {tokens}，\
+                     heads {heads}，head_dim {head_dim}）—— 步长不一致会越表尾",
+                    self.rotary_dim / 2,
+                    cos.shape()
+                ),
+            );
+        }
+        // **几何普查（诊断；按 (tokens,half,rows) 去重打一次）**：越界读只能靠
+        // "表行数 vs 可能的最大位置"判 —— 打出全部出现过的 rope 几何即可二分。
+        {
+            use std::sync::{Mutex, OnceLock};
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<(usize, usize, usize)>>> =
+                OnceLock::new();
+            let key = (
+                tokens,
+                self.rotary_dim / 2,
+                cos.shape().first().copied().unwrap_or(0),
+            );
+            let set = SEEN.get_or_init(|| Mutex::new(Default::default()));
+            let first = set
+                .lock()
+                .map(|mut g| g.insert(key))
+                .unwrap_or(false);
+            if first {
+                owl_shared::log_debug!(
+                    "rope-census",
+                    "tokens={} half={} 表行={} cos={:?} pos={:?}",
+                    key.0,
+                    key.1,
+                    key.2,
+                    cos.shape(),
+                    pos.shape()
+                );
+            }
+        }
         let pos2 = pos.reshape(vec![1, pos_n]);
         // f32 语义锚链同通道(名字/网格 = driver 按 dt 单源)
         TensorOps::call(SemanticKernel::Rope)

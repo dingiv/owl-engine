@@ -767,6 +767,27 @@ impl VisionAttention {
         };
         let (q, k, v) = (part(0), part(1), part(2));
         let rope = |z: &TensorOps| -> TensorOps {
+            // **几何普查 + 表宽门（2026-12-15）**：核按 `half` 走 `cos_t + p*half`，
+            // 表列宽与之不符（或 pos 行数与启动行数不符）必然越表尾。ViT 这条
+            // 此前没有任何断言，是"784 token 单段视频之后 rope 越界"的头号余下嫌疑。
+            {
+                use std::sync::{Mutex, OnceLock};
+                static SEEN: OnceLock<Mutex<std::collections::HashSet<(usize, usize, usize)>>> =
+                    OnceLock::new();
+                let cols = tb.cos.shape().get(1).copied().unwrap_or(0);
+                let rows = tb.cos.shape().first().copied().unwrap_or(0);
+                let key = (n, half, cols);
+                let set = SEEN.get_or_init(|| Mutex::new(Default::default()));
+                let first = set.lock().map(|mut g| g.insert(key)).unwrap_or(false);
+                if first {
+                    owl_shared::log_debug!(
+                        "vit-rope-census",
+                        "rows={n} half={half} 表={:?} pos={:?}（表行 {rows} / 列宽 {cols}）",
+                        tb.cos.shape(),
+                        tb.pos.shape()
+                    );
+                }
+            }
             TensorOps::call(SemanticKernel::Rope)
                 .aux(&[n])
                 .arg(z)

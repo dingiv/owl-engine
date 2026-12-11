@@ -980,7 +980,25 @@ impl Vlm {
                 "Vlm::inputs: 视觉占位 token {n_vis} ≠ 塔输出行数 {n_merged}(网格/占位不符)"
             )));
         }
-        let (mcos, msin) = self.cfg.mrope.cos_sin(&positions);
+        // **表尾留 2 行**（2026-12-15 越界案定谳）：prefill 末 chunk 之后，
+        // `last_hidden_with_mtp_h` 还会用**位置值**（不是 token 行号）来索引这张
+        // m-rope 表 —— 那 2 行是 prompt 末尾 + "下一个 token" 配对行，位置值 =
+        // `max_pos + 1/2`。表按 `tokens` 行建时，第 `max_pos+1` 行就落在表外
+        // （实测：226 tok 的图像 turn ⇒ 224 行 chunk 正常、**2 行尾巴**读越界 1~2 行，
+        // compute-sanitizer 抓在 `owl_rope_half_partial_f16`；视频 784 tok 时
+        // 越界幅度更大，直接把上下文毒化）。这里把 cos/sin 表多建 2 行，
+        // 行内值 = 最后位置逐维 +1/+2（与续写 token 的自然位置一致）。
+        const TABLE_TAIL_ROWS: usize = 2;
+        let table_pos = {
+            let last = positions.last().copied().unwrap_or([0, 0, 0]);
+            let mut v = positions.clone();
+            for k in 1..=TABLE_TAIL_ROWS as i64 {
+                v.push([last[0] + k, last[1] + k, last[2] + k]);
+            }
+            v
+        };
+        let (mcos, msin) = self.cfg.mrope.cos_sin(&table_pos);
+        let table_rows = table_pos.len();
         let half = self.cfg.mrope.half();
         let pack = |v: &[f32]| -> Vec<u8> {
             match dtype {
@@ -997,8 +1015,8 @@ impl Vlm {
             pos: TensorOps::from_host(Dtype::F32, vec![l, 1], &pack_f32(&pos_host)),
             idx: TensorOps::from_host(Dtype::F32, vec![l], &pack_f32(&idx)),
             idx_host: idx,
-            cos: TensorOps::from_host(dtype, vec![l, half], &pack(&mcos)),
-            sin: TensorOps::from_host(dtype, vec![l, half], &pack(&msin)),
+            cos: TensorOps::from_host(dtype, vec![table_rows, half], &pack(&mcos)),
+            sin: TensorOps::from_host(dtype, vec![table_rows, half], &pack(&msin)),
             cos_host: mcos,
             sin_host: msin,
             half,
