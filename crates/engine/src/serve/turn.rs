@@ -78,6 +78,12 @@ pub struct TurnOpts {
     /// 预处理的输出契约;`evict` = 客户端声明「这张图将来可能被删」
     /// (前缀无感删除的唯一触发面)。
     pub images: Vec<TurnImage>,
+    /// **VLM 视频输入**（2026-12-15）：空 = 纯文本/纯图像（逐字节旧行为）。
+    ///
+    /// 协议面 = OpenAI 兼容 `{"type":"video_url","video_url":{"url":…}}`（见
+    /// `roadmap.local/2026-12-15-视频输入面-施工单.md` §1 的社区口径）；
+    /// 抽帧/像素在服务面做完，引擎只消费 [`VlmVideo`]（grid 的 t = temporal patch 数）。
+    pub videos: Vec<TurnVideo>,
 }
 
 /// 一张输入图像 + **可删除标记**(前缀无感删除;2026-10-23 用户裁决)。
@@ -90,6 +96,26 @@ pub struct TurnImage {
     pub image: owl_models::vlm::VlmImage,
     /// 客户端标记:将来可能从历史里删掉这张图
     pub evict: bool,
+}
+
+/// **一段输入视频**（帧对已经按 `temporal_patch_size` 配好；`grid.0` = temporal patch 数）。
+///
+/// `evict` 目前**恒 false**：前缀无感删除（`img_evict`）只对单图段实现过，
+/// 视频段的删除语义（跨帧段切分 + pad）还没做 ⇒ 调用方给 `evict=true` 会被
+/// 提交门响亮拒（不静默降级）。
+#[derive(Clone, Debug)]
+pub struct TurnVideo {
+    pub video: owl_models::vlm::VlmVideo,
+    pub evict: bool,
+}
+
+impl From<owl_models::vlm::VlmVideo> for TurnVideo {
+    fn from(video: owl_models::vlm::VlmVideo) -> Self {
+        Self {
+            video,
+            evict: false,
+        }
+    }
 }
 
 impl From<owl_models::vlm::VlmImage> for TurnImage {
@@ -439,6 +465,8 @@ pub(crate) struct ActiveTurn {
     pub(crate) decoded: String,
     /// **VLM 图像输入 + 备料**(空/None = 纯文本)
     pub(crate) images: Vec<TurnImage>,
+    /// **VLM 视频输入**（2026-12-15；帧对已配好，`grid.0` = temporal patch 数）
+    pub(crate) videos: Vec<TurnVideo>,
     /// 本轮 prompt 里各图像段(含 pad;**本轮坐标**)—— turn 收口写回会话账,
     /// 下一轮的删除识别就用它(未标记的段也记,便于诊断;只有 `evict` 能吸收)
     pub(crate) img_spans: Vec<crate::img_evict::ImgSpan>,

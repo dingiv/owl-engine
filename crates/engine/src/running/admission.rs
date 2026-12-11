@@ -138,6 +138,10 @@ impl<D: DeviceClient> Engine<D> {
         // 产出的 `spans` 随 turn 走到收口,写回会话账(下一轮删除识别的唯一输入)。
         let (prompt_ids, img_spans, img_pads, deletion) =
             self.image_pad_law(session, raw_ids, &opts.images)?;
+        // **视频占位律**（2026-12-15）：`<|video_pad|>` 的游程长度必须 = 各段
+        // 视频网格的合并 token 数（`grid_t·(gh/merge)·(gw/merge)`，按内容序）。
+        // 少/多 = 拒（错位进模型 = 静默错值；`rope_index` 虽也会报，但那时已是 500）。
+        self.video_pad_law(&prompt_ids, &opts.videos)?;
         if prompt_ids.is_empty() {
             return Err(SubmitError::Engine(ModelError::Msg(
                 "submit: 空 prompt".into(),

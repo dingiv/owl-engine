@@ -19,7 +19,7 @@
 
 use image::{DynamicImage, RgbImage};
 
-use super::VlmImage;
+use super::{VlmImage, VlmVideo};
 
 /// 视觉塔 patch(与 `preprocessor_config.json` 一致;Qwen3.5 = 16)
 pub const PATCH: usize = 16;
@@ -212,6 +212,168 @@ pub fn from_image_with(
     })
 }
 
+// ============================================================================
+// **视频**（2026-12-15；社区口径见 roadmap.local/2026-12-15-视频输入面-施工单.md）
+// ============================================================================
+
+/// **视频抽帧/像素口径**（常量照抄 Qwen 官方 `qwen_vl_utils.vision_process`，
+/// 见施工单 §1：`FPS=2.0` / `FRAME_FACTOR=2` / `FPS_MIN_FRAMES=4` /
+/// `VIDEO_MIN_TOKEN_NUM=128` / `VIDEO_MAX_TOKEN_NUM=768`）。
+///
+/// 与本仓图像面的差别只有两处：**每帧像素上限更小**（512² 而不是 16 M，
+/// 3090 上塔的时间 ∝ 像素 × 帧数）与**帧数夹在 [min_frames, max_frames] 且取偶**
+/// （`temporal_patch_size=2` 要求配对）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoSpec {
+    /// 缺省抽帧率（帧/秒）
+    pub fps: f32,
+    /// 帧数上限（含；**向下取偶**）
+    pub max_frames: usize,
+    /// 帧数下限（含；向上取偶）
+    pub min_frames: usize,
+    /// 每帧像素上限 / 下限
+    pub max_pixels: usize,
+    pub min_pixels: usize,
+}
+
+impl VideoSpec {
+    /// 本仓生产档：`fps=2`、4~8 帧、每帧 ≤512×512（≈256 tok/帧、8 帧 ≈1024 tok）。
+    pub const OWL: Self = Self {
+        fps: 2.0,
+        max_frames: 8,
+        min_frames: 4,
+        max_pixels: 512 * 512,
+        // 128 tok × (patch·merge)² = 131072（qwen-vl-utils 的 VIDEO_MIN_TOKEN_NUM）
+        min_pixels: 128 * (PATCH * MERGE) * (PATCH * MERGE),
+    };
+
+    /// 校验（响亮拒：0 fps / 上下限倒挂 / 非偶上限都是调用点违约）
+    pub fn check(&self) -> Result<(), String> {
+        if !(self.fps.is_finite() && self.fps > 0.0) {
+            return Err(format!("视频 fps 非法: {}", self.fps));
+        }
+        if self.min_frames < 2 || self.max_frames < self.min_frames {
+            return Err(format!(
+                "视频帧数区间非法: min={} max={}（要求 2 <= min <= max）",
+                self.min_frames, self.max_frames
+            ));
+        }
+        if self.max_pixels < self.min_pixels {
+            return Err(format!(
+                "视频像素区间非法: min={} max={}",
+                self.min_pixels, self.max_pixels
+            ));
+        }
+        Ok(())
+    }
+
+    /// **帧数**（照抄 `smart_nframes`）：`nframes = clamp(时长·fps, min, max)` → 向下取偶。
+    ///
+    /// `duration_s` = 视频时长（秒）。返回 0 = 调用方给了 0 时长的坏输入
+    /// （由调用方响亮拒；这里不猜）。
+    pub fn nframes(&self, duration_s: f64) -> usize {
+        if !(duration_s.is_finite() && duration_s > 0.0) {
+            return 0;
+        }
+        let raw = duration_s * self.fps as f64;
+        let lo = self.min_frames.max(2);
+        let hi = self.max_frames.max(lo);
+        let n = (raw.round() as usize).clamp(lo, hi);
+        n / MERGE * MERGE // 向下取偶（temporal=2 配对）
+    }
+}
+
+/// **裸 rgb24 帧缓冲 → VlmVideo**（服务面入口；避免 HTTP 层依赖 `image` crate）。
+///
+/// `frames` = `n × h × w × 3` 字节（ffmpeg `-pix_fmt rgb24` 的直出形态）。
+pub fn video_from_raw_rgb24(
+    frames: &[u8],
+    width: usize,
+    height: usize,
+    n: usize,
+    spec: &Spec,
+    vspec: &VideoSpec,
+) -> Result<VlmVideo, String> {
+    let frame_len = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "视频帧字节数溢出".to_string())?;
+    let need = frame_len
+        .checked_mul(n)
+        .ok_or_else(|| "视频总字节数溢出".to_string())?;
+    if frames.len() < need {
+        return Err(format!(
+            "视频帧缓冲 {} B < {n} 帧 × {frame_len} B = {need} B",
+            frames.len()
+        ));
+    }
+    if n == 0 {
+        return Err("视频没有帧".into());
+    }
+    let mut imgs = Vec::with_capacity(n);
+    for chunk in frames[..need].chunks_exact(frame_len) {
+        let img = image::RgbImage::from_raw(width as u32, height as u32, chunk.to_vec())
+            .ok_or_else(|| "视频帧 → RgbImage 失败（尺寸不符）".to_string())?;
+        imgs.push(img);
+    }
+    video_from_frames(&imgs, spec, vspec)
+}
+
+/// **帧序列 → VlmVideo**：统一缩放（smart_resize，同一目标尺寸）→ 补偶 →
+/// 按 **相邻帧对** patchify。
+///
+/// 帧尺寸必须一致（视频解码器产出的就是同一分辨率；不一致 = 调用方违约，
+/// 响亮拒而不是逐帧缩放成不同尺寸 —— 那会让 grid 无法表达）。
+pub fn video_from_frames(
+    frames: &[image::RgbImage],
+    spec: &Spec,
+    vspec: &VideoSpec,
+) -> Result<VlmVideo, String> {
+    spec.check()?;
+    vspec.check()?;
+    if frames.is_empty() {
+        return Err("视频没有帧".into());
+    }
+    let (w, h) = (frames[0].width() as usize, frames[0].height() as usize);
+    if h == 0 || w == 0 {
+        return Err("视频帧尺寸为 0".into());
+    }
+    for (i, f) in frames.iter().enumerate() {
+        if (f.width() as usize, f.height() as usize) != (w, h) {
+            return Err(format!(
+                "视频帧 {i} 尺寸 {}×{} ≠ 首帧 {w}×{h}（解码器必须输出同尺寸）",
+                f.width(),
+                f.height()
+            ));
+        }
+    }
+    // 目标尺寸：与图像同一条 smart_resize（factor = patch·merge = 32），
+    // 但像素区间用视频档（min 131072 / max 262144）。
+    let (h_bar, w_bar) =
+        smart_resize_with(h, w, vspec.max_pixels, vspec.min_pixels, spec)?;
+    // 补偶：奇数帧重复末帧（qwen-vl-utils 的 `ceil_by_factor` + 末帧填充同式）
+    let mut seq: Vec<image::RgbImage> = frames
+        .iter()
+        .map(|f| resize_pil(f, w_bar, h_bar))
+        .collect();
+    let frames_in = seq.len();
+    if frames_in % spec.temporal != 0 {
+        let last = seq
+            .last()
+            .cloned()
+            .ok_or_else(|| "视频没有帧（补偶前）".to_string())?;
+        while seq.len() % spec.temporal != 0 {
+            seq.push(last.clone());
+        }
+    }
+    let (pixel_values, grid_t, grid_h, grid_w) = patchify_frames(&seq, spec);
+    Ok(VlmVideo {
+        pixel_values: pixel_values.into(),
+        grid: (grid_t, grid_h, grid_w),
+        frames: frames_in,
+    })
+}
+
 /// `smart_resize`(Qwen2VL 逐式;factor = PATCH*MERGE = 32)
 /// `max_pixels` = 单图像素上限(**0 = 内置 `MAX_PIXELS`**,即 4096²,实际不缩)。
 ///
@@ -239,6 +401,18 @@ fn smart_resize_spec(
         max_pixels
     };
     let min_pixels = spec.min_pixels.min(max_pixels);
+    smart_resize_with(height, width, max_pixels, min_pixels, spec)
+}
+
+/// `smart_resize` 的**显式区间**版（视频每帧的 min/max 与图像不同）。
+fn smart_resize_with(
+    height: usize,
+    width: usize,
+    max_pixels: usize,
+    min_pixels: usize,
+    spec: &Spec,
+) -> Result<(usize, usize), String> {
+    let min_pixels = min_pixels.min(max_pixels);
     let factor = spec.patch * spec.merge;
     let (h, w) = (height as f64, width as f64);
     if h.max(w) / h.min(w) > 200.0 {
@@ -428,6 +602,58 @@ fn patchify(img: &RgbImage, spec: &Spec) -> (Vec<f32>, usize, usize) {
     (out, grid_h, grid_w)
 }
 
+/// 视频 patchify（`Qwen2VLVideoProcessor` 同序）：
+/// 输出序 = `(grid_t, grid_h, grid_w, merge_h, merge_w, C, temporal, p, p)`，
+/// temporal 槽里是 **`frames[ti*temporal + t]`** 两帧（图像版是同一帧广播）。
+fn patchify_frames(frames: &[image::RgbImage], spec: &Spec) -> (Vec<f32>, usize, usize, usize) {
+    use rayon::prelude::*;
+    let (patch, temporal, merge) = (spec.patch, spec.temporal, spec.merge);
+    let (h, w) = (frames[0].height() as usize, frames[0].width() as usize);
+    let grid_h = h / patch;
+    let grid_w = w / patch;
+    let grid_t = frames.len() / temporal;
+    debug_assert_eq!(grid_h % merge, 0, "grid_h 必须是 merge 的倍数");
+    // **块空间 = (grid_t, grid_h/merge, grid_w/merge)**（与图像版同构：
+    // 图像版只有 (grid_h/merge, grid_w/merge) 一层）
+    let blocks_h = grid_h / merge;
+    let blocks_w = grid_w / merge;
+    let patch_dim = 3 * temporal * patch * patch;
+    let block_len = merge * merge * 3 * temporal * patch * patch;
+    let mut out = vec![0f32; grid_t * grid_h * grid_w * patch_dim];
+    let (mean, std) = (spec.mean, spec.std);
+    let norm = |v: u8, c: usize| (v as f32 / 255.0 - mean[c]) / std[c];
+    out.par_chunks_mut(block_len)
+        .enumerate()
+        .for_each(|(bi, dst)| {
+            // 块序：先 t 后 (bh, bw) —— 与 HF 的 `(grid_t, gh, gw, merge…)` 展开同序
+            let per_t = blocks_h * blocks_w;
+            let ti = bi / per_t;
+            let rem = bi % per_t;
+            let bh = rem / blocks_w;
+            let bw = rem % blocks_w;
+            let mut o = 0usize;
+            for mh in 0..merge {
+                for mw in 0..merge {
+                    for c in 0..3 {
+                        for t in 0..temporal {
+                            let raw = frames[ti * temporal + t].as_raw();
+                            for py in 0..patch {
+                                let y = (bh * merge + mh) * patch + py;
+                                let row = y * w * 3;
+                                for px in 0..patch {
+                                    let x = (bw * merge + mw) * patch + px;
+                                    dst[o] = norm(raw[row + x * 3 + c], c);
+                                    o += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    (out, grid_t, grid_h, grid_w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +679,108 @@ mod tests {
         let img = RgbImage::from_pixel(1, 1, image::Rgb([0, 0, 0]));
         let v = from_image(DynamicImage::ImageRgb8(img), 0).expect("upscale");
         assert!(v.grid.1 >= PATCH && v.grid.2 >= PATCH);
+    }
+
+    /// **硬门 J1**：2 帧同图视频 ≡ 同一张图的图像路径（像素逐位、grid 同形）。
+    ///
+    /// 依据：`temporal_patch_size=2` 时，图像 = 同一帧广播进 temporal 两槽；
+    /// 视频 = 相邻两帧进两槽。两者帧相同时 patchify 的输出**必须逐位相同** ——
+    /// 这条门把"视频的块序/grid_t 口径"钉死在图像那条已对拍过 HF 的路径上。
+    #[test]
+    fn two_identical_frames_equal_image() {
+        let img = RgbImage::from_fn(448, 448, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        });
+        // 448×448 = 200704 px 落在视频档 [131072, 262144] 区间内 ⇒ 两条路径
+        // 不做任何 clamp（否则 min/max 不同会把尺寸拉开，比较就没意义）
+        let vspec = VideoSpec::OWL;
+        let image = from_image_with(
+            image::DynamicImage::ImageRgb8(img.clone()),
+            &Spec::QWEN2VL,
+            vspec.max_pixels,
+        )
+        .expect("图像路径");
+        let video = video_from_frames(
+            &[img.clone(), img.clone()],
+            &Spec::QWEN2VL,
+            &vspec,
+        )
+        .expect("视频路径");
+        assert_eq!(video.grid.0, 1, "2 帧 = 1 个 temporal patch");
+        assert_eq!(video.grid, image.grid, "grid 口径必须与图像一致");
+        assert_eq!(video.frames, 2);
+        assert_eq!(
+            video.pixel_values.len(),
+            image.pixel_values.len(),
+            "patch 数必须一致"
+        );
+        let (a, b) = (&*video.pixel_values, &*image.pixel_values);
+        assert_eq!(a, b, "2 帧同图视频的像素必须与同图逐位相同");
+    }
+
+    /// **多 temporal patch 的像素序**：4 帧（红,红,蓝,蓝）⇒ patch1 的像素必须来自
+    /// 第 3/4 帧（蓝），不能是 patch0 的复制 —— 这是"视频只看到第一帧"的头号嫌疑点。
+    #[test]
+    fn multi_patch_pixels_come_from_their_own_frames() {
+        let frame = |rgb: [u8; 3]| RgbImage::from_pixel(448, 448, image::Rgb(rgb));
+        let red = frame([255, 0, 0]);
+        let blue = frame([0, 0, 255]);
+        let v = video_from_frames(
+            &[red.clone(), red, blue.clone(), blue],
+            &Spec::QWEN2VL,
+            &VideoSpec::OWL,
+        )
+        .expect("4 帧");
+        let (gt, gh, gw) = v.grid;
+        assert_eq!(gt, 2, "4 帧 = 2 个 temporal patch");
+        let patch_dim = 3 * TEMPORAL * PATCH * PATCH;
+        // 每个 temporal patch 的像素数 = gh·gw 个空间 patch × patch_dim
+        let per_patch = gh * gw * patch_dim;
+        let px = &*v.pixel_values;
+        assert_eq!(px.len(), 2 * per_patch, "总像素 = patch 数 × 单 patch");
+        // 单通道取值：patch0 = 红(1.0, -1.0, -1.0)，patch1 = 蓝(-1.0, -1.0, 1.0)
+        let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
+        let (p0, p1) = (&px[..per_patch], &px[per_patch..]);
+        assert!(mean(p0) < -0.2, "patch0 应偏红（R 高 G/B 低）: mean={}", mean(p0));
+        assert!(mean(p1) < -0.2, "patch1 应偏蓝（B 高 R/G 低）: mean={}", mean(p1));
+        // 关键：两段**内容不同**（红 vs 蓝）
+        assert_ne!(p0, p1, "patch1 的像素与 patch0 相同 = 第二帧以后被丢了");
+        // 尾部 patch 的第一个 f32 应是蓝通道（序 C 在最外层）⇒ 与红 patch 不同
+        assert_ne!(p0[0], p1[0], "首个通道值应不同（R vs B）");
+        // 且 patch1 的首通道 R = -1（纯蓝），patch0 的首通道 R = +1（纯红）
+        assert!((p0[0] - 1.0).abs() < 1e-6, "patch0 首像素 R 应为 1.0（得 {}）", p0[0]);
+        assert!((p1[0] + 1.0).abs() < 1e-6, "patch1 首像素 R 应为 -1.0（得 {}）", p1[0]);
+    }
+
+    /// 帧数口径（`smart_nframes` 同式）：夹区间 + 向下取偶。
+    #[test]
+    fn nframes_clamps_and_rounds_even() {
+        let s = VideoSpec::OWL; // fps=2, 4..8 帧
+        assert_eq!(s.nframes(0.5), 4, "1 帧 → 下限 4");
+        assert_eq!(s.nframes(1.0), 4, "2 帧 → 下限 4");
+        assert_eq!(s.nframes(1.5), 4, "3 帧 → 下限 4");
+        assert_eq!(s.nframes(2.0), 4);
+        assert_eq!(s.nframes(2.5), 4, "5 帧 → floor 取偶 4（qwen-vl-utils 同式）");
+        assert_eq!(s.nframes(3.0), 6);
+        assert_eq!(s.nframes(100.0), 8, "长视频 → 上限 8");
+        assert_eq!(s.nframes(0.0), 0, "0 时长 = 坏输入，调用方拒");
+    }
+
+    /// 奇数帧补偶 + 尺寸不一致响亮拒。
+    #[test]
+    fn odd_frames_pad_and_mismatched_size_is_rejected() {
+        let a = RgbImage::from_pixel(448, 448, image::Rgb([10, 20, 30]));
+        let b = RgbImage::from_pixel(448, 448, image::Rgb([40, 50, 60]));
+        let c = RgbImage::from_pixel(448, 448, image::Rgb([70, 80, 90]));
+        let v = video_from_frames(&[a.clone(), b, c], &Spec::QWEN2VL, &VideoSpec::OWL)
+            .expect("3 帧应补偶成 4");
+        assert_eq!(v.frames, 3);
+        assert_eq!(v.grid.0, 2, "3 帧补偶成 4 ⇒ 2 个 temporal patch");
+        let bad = RgbImage::from_pixel(320, 240, image::Rgb([0, 0, 0]));
+        assert!(
+            video_from_frames(&[a, bad], &Spec::QWEN2VL, &VideoSpec::OWL).is_err(),
+            "尺寸不一致必须响亮拒"
+        );
     }
 
     /// `preprocessor_config.json` 解析 = Qwen4 检查点原字段（2026-12-07）。

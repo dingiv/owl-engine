@@ -52,6 +52,23 @@ pub struct VlmImage {
     pub grid: GridThw,
 }
 
+/// **一段视频的预处理结果**（服务面 → 引擎的显式输入）。
+///
+/// 与 [`VlmImage`] 的唯一口径差别 = `grid` 的 **t 轴是 temporal patch 数**
+/// （= 帧数 / `temporal_patch_size`），`pixel_values` 的 temporal 槽里放的是
+/// **相邻两帧**而不是同一帧广播两遍。`frames` 保留原始帧数（诊断/记账用）。
+///
+/// 形状：`pixel_values` = `[grid_t·grid_h·grid_w, 3·temporal·16·16]`，
+/// 序与图像同为 `(grid_t, grid_h, grid_w, merge_h, merge_w, C, temporal, p, p)`
+/// —— 词法上就是把图像的 `grid_h/grid_w` 外面再套一层 `grid_t`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct VlmVideo {
+    pub pixel_values: Pixels,
+    pub grid: GridThw,
+    /// 原始帧数（未配对前；= `grid.0 * temporal`，奇数时末帧被复制补齐）
+    pub frames: usize,
+}
+
 /// 预处理像素的**廉价可克隆**容器（`Arc<Vec<f32>>`）。
 ///
 /// GUI agent 每轮请求都会把历史截图逐字节重发；服务面按 data URL 缓存

@@ -215,6 +215,72 @@ impl<D: DeviceClient> Engine<D> {
         !s.is_empty() && s.trim().is_empty()
     }
 
+    /// **视频占位律**：`<|video_pad|>` 游程长度 = 视频网格展开数（逐段按内容序）。
+    ///
+    /// 与 [`Self::image_pad_law`] 的分工：图像那条还要处理可删 pad（页对齐/删除
+    /// 识别）；视频段目前**不支持删除**，所以这里只有一个职责 —— **对齐校验**。
+    /// 口径与 `rope_index` 的消费面逐数一致：`grid_t·(gh/merge)·(gw/merge)`。
+    pub(super) fn video_pad_law(
+        &self,
+        ids: &[u32],
+        videos: &[crate::turn::TurnVideo],
+    ) -> Result<()> {
+        let Some(vlm) = self.device.dev.boot.vlm.as_ref() else {
+            return if videos.is_empty() {
+                Ok(())
+            } else {
+                Err(ModelError::Msg(
+                    "video_pad_law: 请求带视频但本 rank 无视觉档(提交门应已拒)".into(),
+                ))
+            };
+        };
+        let Some(vtok) = vlm.cfg().video_token else {
+            return if videos.is_empty() {
+                Ok(())
+            } else {
+                Err(ModelError::Msg(
+                    "video_pad_law: 本检查点没有 `<|video_pad|>` 词表项".into(),
+                ))
+            };
+        };
+        let merge = vlm.cfg().vision.merge;
+        let mut runs: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < ids.len() {
+            if ids[i] != vtok {
+                i += 1;
+                continue;
+            }
+            let st = i;
+            while i < ids.len() && ids[i] == vtok {
+                i += 1;
+            }
+            runs.push(i - st);
+        }
+        if runs.len() != videos.len() {
+            return Err(ModelError::Msg(format!(
+                "视频占位律:prompt 里 <|video_pad|> 游程 {} ≠ 视频 {} 段",
+                runs.len(),
+                videos.len()
+            )));
+        }
+        for (k, (run, v)) in runs.iter().zip(videos).enumerate() {
+            let (gt, gh, gw) = v.video.grid;
+            if merge == 0 || !gh.is_multiple_of(merge) || !gw.is_multiple_of(merge) {
+                return Err(ModelError::Msg(format!(
+                    "视频占位律:第 {k} 段网格 {gt}/{gh}/{gw} 不是 merge={merge} 的整数倍"
+                )));
+            }
+            let want = gt * (gh / merge) * (gw / merge);
+            if *run != want {
+                return Err(ModelError::Msg(format!(
+                    "视频占位律:第 {k} 段 <|video_pad|> 展开 {run} ≠ 网格要求 {want}(grid {gt}/{gh}/{gw})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     // 结构性豁免：返回 ids/spans/pads/deletion 四列账，拆结构体只会多一层装箱。
     #[allow(clippy::type_complexity)]
     pub(super) fn image_pad_law(

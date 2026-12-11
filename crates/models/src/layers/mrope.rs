@@ -197,7 +197,18 @@ impl MropeCfg {
                         }
                         pos.extend(vp);
                         used += vlen;
-                        cur += self.advance(grid);
+                        // **视频的时间推进 = 1 / temporal patch**（2026-12-15 定谳）：
+                        // HF `get_rope_index` 的视频臂是 `st += int(second_per_grid_ts *
+                        // tokens_per_second)` —— 一个 temporal patch 只推进**一小步**
+                        // （本项目抽帧 ≈ 0.5~1 s/patch ⇒ 1）。此前沿用图像臂的
+                        // `advance = max(h,w)/merge`（= 16），模型把相邻帧读成"相距 16
+                        // 的两张独立图"⇒ 能认出两半内容却**没有时序**（实测：4 帧视频
+                        // 答"一张静态图，红色正方形被绿色三角覆盖"）。
+                        cur += if ty == TYPE_VIDEO {
+                            1
+                        } else {
+                            self.advance(grid)
+                        };
                         grid_idx += 1;
                     }
                     if ty == TYPE_IMAGE {

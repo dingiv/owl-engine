@@ -157,7 +157,7 @@ pub(crate) async fn chat(
     // **纯文本档早拒图**(2026-12-02):不要先做 base64 解码/模板 expand,
     // 更不能让引擎在 submit 才报“无视觉塔”。带图 = 请求能力声明与档位
     // 不匹配,属于 400,且错误要在服务面就可读。
-    if !vision_enabled && req.has_images() {
+    if !vision_enabled && (req.has_images() || req.has_videos()) {
         return http::respond_json(
             w,
             400,
@@ -247,6 +247,31 @@ pub(crate) async fn chat(
     }
     let d_expand = t_expand.elapsed();
     let d_images = t_images.elapsed();
+    // **视频**（2026-12-15）：抽帧 + 像素预处理（ffprobe/ffmpeg，阻塞面）+
+    // `<|video_pad|>` 展开成 `grid_t*(h/2)*(w/2)` 个。
+    let t_videos = std::time::Instant::now();
+    let videos = match req.videos(&crate::domain::vision::VideoArgs {
+        max_pixels: vision_max_pixels,
+    }) {
+        Ok(v) => v,
+        Err(e) => return http::respond_json(w, 400, &error_json(e)).await,
+    };
+    if !videos.is_empty() {
+        prompt = match expand_video_pads(&prompt, &videos) {
+            Ok(p) => p,
+            Err(e) => return http::respond_json(w, 400, &error_json(e)).await,
+        };
+    }
+    let d_videos = t_videos.elapsed();
+    let video_count = videos.len();
+    let video_tokens = videos
+        .iter()
+        .map(|v| {
+            let (gt, gh, gw) = v.video.grid;
+            gt * (gh / 2) * (gw / 2)
+        })
+        .sum::<usize>();
+    let video_frames = videos.iter().map(|v| v.video.frames).sum::<usize>();
     let (sink_tx, mut sink_rx) = mpsc::channel::<StreamEvent>(SINK_CAPACITY);
     // 请求级图像事实（日志/诊断；图像 token = 视觉占位展开量的真源）。
     let image_count = images.len();
@@ -308,6 +333,7 @@ pub(crate) async fn chat(
         // (选择层 B 轴未落地,地板语义无从兼现)。
         dense_floor: None,
         images,
+        videos,
     };
     let t_submit = std::time::Instant::now();
     if tx
@@ -345,7 +371,7 @@ pub(crate) async fn chat(
             }
             owl_shared::log_info!(
                 "chat",
-                "受理 session {accepted_session:#x} turn {turn}(stream={};tools={};images={image_count}/tokens={image_tokens}/evict={evict_images};think={};prompt={prompt_tokens};cached={cached_tokens};max_new={max_new};handler={}ms; parse={:?} render={:?} images={:?}(pre={:?} expand={:?}) submit={:?})",
+                "受理 session {accepted_session:#x} turn {turn}(stream={};tools={};images={image_count}/tokens={image_tokens}/evict={evict_images};videos={video_count}/frames={video_frames}/tokens={video_tokens};think={};prompt={prompt_tokens};cached={cached_tokens};max_new={max_new};handler={}ms; parse={:?} render={:?} images={:?}(pre={:?} expand={:?}) submit={:?})",
                 mode == ReplyMode::Stream,
                 req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
                 thinking,

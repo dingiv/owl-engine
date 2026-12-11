@@ -155,7 +155,7 @@ pub use service::{
 };
 pub use session::{AgentSession, SessionAssets, SessionTable};
 pub use tp::{TpEngine, TpOpts, TpStaging};
-pub use turn::{TurnEvent, TurnImage, TurnOpts, TurnSampler, TurnSpec};
+pub use turn::{TurnEvent, TurnImage, TurnOpts, TurnSampler, TurnSpec, TurnVideo};
 
 /// **装载臂白名单**(2026-10-30 用户裁决:只吃预量化产物)。
 ///

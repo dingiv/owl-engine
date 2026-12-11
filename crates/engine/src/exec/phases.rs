@@ -38,6 +38,82 @@ pub(crate) fn first_generation_boundary(fed: usize, prompt_len: usize, page: usi
     fed > prompt_len && fed <= prompt_len.saturating_add(page)
 }
 
+/// **一段媒体（图像或视频）在 prompt 里的位置 + 像素来源**。
+///
+/// 为什么需要它（2026-12-15）:`rope_index` 对图像/视频各自消费自己的 grid 列表
+/// （两个游标），但塔输出的 `merged` 行序 = **整条 prompt 的视觉 token 序** ⇒
+/// 两类媒体必须按 token 序交错处理，不能"先所有图再所有视频"。
+#[derive(Clone, Copy)]
+enum MediaSeg<'a> {
+    Image {
+        st: usize,
+        end: usize,
+        image: &'a owl_models::vlm::VlmImage,
+    },
+    Video {
+        st: usize,
+        end: usize,
+        video: &'a owl_models::vlm::VlmVideo,
+    },
+}
+
+impl MediaSeg<'_> {
+    fn run(&self) -> (usize, usize) {
+        match self {
+            MediaSeg::Image { st, end, .. } | MediaSeg::Video { st, end, .. } => (*st, *end),
+        }
+    }
+
+    /// `(grid, pixel_values, 是否视频)`
+    fn parts(&self) -> ((usize, usize, usize), &[f32], bool) {
+        match self {
+            MediaSeg::Image { image, .. } => (image.grid, &image.pixel_values, false),
+            MediaSeg::Video { video, .. } => (video.grid, &video.pixel_values, true),
+        }
+    }
+
+    fn key(&self) -> crate::vlm::VlmImageKey {
+        match self {
+            MediaSeg::Image { image, .. } => crate::vlm::VlmImageKey::of(image),
+            MediaSeg::Video { video, .. } => crate::vlm::VlmImageKey::of_video(video),
+        }
+    }
+}
+
+/// **按 token 序把图像/视频段排出来**：返回 `(是否视频, 起, 止, 该类型的第几个)`。
+///
+/// 少/多段 = 提交面违约（`image_pad_law` / `video_pad_law` 已先校验，这里兜底
+/// 响亮拒，绝不静默错位）。
+fn media_segments(
+    ids: &[u32],
+    image_token: u32,
+    video_token: Option<u32>,
+) -> Vec<(bool, usize, usize, usize)> {
+    let mut out: Vec<(bool, usize, usize, usize)> = Vec::new();
+    let (mut n_img, mut n_vid) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < ids.len() {
+        let tok = ids[i];
+        let is_video = Some(tok) == video_token && tok != image_token;
+        if tok != image_token && !is_video {
+            i += 1;
+            continue;
+        }
+        let st = i;
+        while i < ids.len() && ids[i] == tok {
+            i += 1;
+        }
+        if is_video {
+            out.push((true, st, i, n_vid));
+            n_vid += 1;
+        } else {
+            out.push((false, st, i, n_img));
+            n_img += 1;
+        }
+    }
+    out
+}
+
 /// **单 rank VLM 备料**(V2/V3;2026-10-26 逐图塔输出缓存)。
 ///
 /// 视觉塔输出只依赖「像素 + grid + 塔权重」,与文本 position 无关 ⇒
@@ -49,6 +125,7 @@ async fn prepare_vlm_rank<D: DeviceClient>(
     cache: &mut crate::vlm::VlmMergedCache,
     ids: &[u32],
     images: &[crate::turn::TurnImage],
+    videos: &[crate::turn::TurnVideo],
     positions: &[[i32; 3]],
     cached_start: usize,
     dbg: bool,
@@ -62,6 +139,9 @@ async fn prepare_vlm_rank<D: DeviceClient>(
         .ok_or_else(|| ModelError::Msg("prefill: 图像输入但本 rank 无视觉塔".into()))?;
     let grids: Vec<owl_models::layers::vision::GridThw> =
         images.iter().map(|i| i.image.grid).collect();
+    // **视频网格**（`grid.0` = temporal patch 数）留给 `rope_index` 的 T 轴推进
+    let video_grids: Vec<owl_models::layers::vision::GridThw> =
+        videos.iter().map(|v| v.video.grid).collect();
     // `inputs_with_positions` 只依赖 ids/grids/positions，与塔权重无关；
     // 放到阻塞线程与塔的 GPU 求值重叠。70k 时这份 host 表 ~14ms，旧实现
     // 串行在塔前，白占 TTFT。
@@ -69,19 +149,33 @@ async fn prepare_vlm_rank<D: DeviceClient>(
         let vlm_host = vlm.clone();
         let ids_host = ids.to_vec();
         let grids_host = grids.clone();
+        let vgrids_host = video_grids.clone();
         let positions_host = positions.to_vec();
         tokio::task::spawn_blocking(move || {
             let t = std::time::Instant::now();
             let r = vlm_host.inputs_with_positions(
                 &ids_host,
                 &grids_host,
-                &[],
+                &vgrids_host,
                 owl_models::contract::Dtype::F16,
                 &positions_host,
             );
             (r, t.elapsed())
         })
     };
+    // **媒体段（内容序）**：图像与视频各自按 token 类型独立消费 grid（`rope_index`
+    // 两个游标），但 `merged` 的行序 = **整条 prompt 的视觉 token 序** ⇒ 这里把
+    // 两种 run 合并成一条段表，逐段取像素/塔输出。
+    let media: Vec<MediaSeg<'_>> = media_segments(ids, vlm.cfg().image_token, vlm.cfg().video_token)
+        .into_iter()
+        .map(|(is_video, st, end, idx)| {
+            if is_video {
+                MediaSeg::Video { st, end, video: &videos[idx].video }
+            } else {
+                MediaSeg::Image { st, end, image: &images[idx].image }
+            }
+        })
+        .collect();
     // 逐图取缓存 / 只对未命中图跑塔。缓存键 = 像素内容 + grid;同图重复出现
     // 在第二轮循环里会自然命中刚插入的条目。
     let merge = vlm.cfg().vision.merge;
@@ -89,47 +183,35 @@ async fn prepare_vlm_rank<D: DeviceClient>(
     // **只拼新图**（2026-11-26）：prefix 已覆盖的图片不再每轮 scatter。
     // 组合张量仍保持全图总行数（`vlm_idx` 的绝对行号不变），但已缓存的
     // 图段留零、不发射；只有跨过 `cached_start` 的图段需要重拼。
-    let image_runs = {
-        let tok = vlm.cfg().image_token;
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0usize;
-        while i < ids.len() {
-            if ids[i] != tok {
-                i += 1;
-                continue;
-            }
-            let st = i;
-            while i < ids.len() && ids[i] == tok {
-                i += 1;
-            }
-            runs.push((st, i));
-        }
-        runs
-    };
-    // 本 turn 真正需要注入的**行区间**（不是整张图）：prefix 命中面只覆盖
-    // 图像尾部若干 token 时，旧实现仍把整张图拼进 merged（70k 实测两张图
+    // 本 turn 真正需要注入的**行区间**（不是整段媒体）：prefix 命中面只覆盖
+    // 尾部若干 token 时，旧实现仍把整段拼进 merged（70k 实测两张图
     // 1704 行 → zeros+scatter 120ms）。这里按 `[cached_start, prompt_end)`
-    // 与图像 run 的交集截取；未命中的图整张跳过。
-    let mut needed: Vec<Option<(usize, usize)>> = vec![None; images.len()];
-    if image_runs.len() == images.len() {
-        for (i, (st, end)) in image_runs.iter().enumerate() {
-            let lo = (*st).max(cached_start);
-            let hi = (*end).min(ids.len());
-            needed[i] = Some(if lo < hi { (lo - *st, hi - lo) } else { (0, 0) });
-        }
-    }
+    // 与**每个媒体段**的交集截取；未命中的段整段跳过。
+    //
+    // 图像段与视频段共用一条段表（见上 `media_segments`）：`merged` 的行序 =
+    // prompt 里的视觉 token 序，所以两者必须按 token 序交错。
+    let needed: Vec<Option<(usize, usize)>> = media
+        .iter()
+        .map(|m| {
+            let (st, end) = m.run();
+            let lo = st.max(cached_start);
+            let hi = end.min(ids.len());
+            Some(if lo < hi { (lo - st, hi - lo) } else { (0, 0) })
+        })
+        .collect();
     let mut leaves: Vec<(
         owl_models::TensorOps,
         owl_iface::contract::Bytes,
         usize,
         usize,
         usize,
-    )> = Vec::with_capacity(images.len());
+    )> = Vec::with_capacity(media.len());
     let mut tower_ms = 0f32;
     let (hit0, miss0) = (cache.hits, cache.misses);
-    for img in images {
-        let rows = crate::vlm::merged_rows(img.image.grid, merge)?;
-        let key = crate::vlm::VlmImageKey::of(&img.image);
+    for m in &media {
+        let (m_grid, m_pixels, m_is_video) = m.parts();
+        let rows = crate::vlm::merged_rows(m_grid, merge)?;
+        let key = m.key();
         let (leaf, block) = if let Some((leaf, block, cached_rows)) = cache.get(key) {
             if cached_rows != rows {
                 return Err(ModelError::Msg(format!(
@@ -147,10 +229,13 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             let t_tower = std::time::Instant::now();
             let dtype = owl_models::contract::Dtype::F16;
             let shape = vec![rows, hidden];
-            let grid3 = img.image.grid;
+            let grid3 = m_grid;
             let patches = grid3.0 * grid3.1 * grid3.2;
-            // **图档资格**：复制档塔（无 AR）+ 小网格（slab 预算可控）+ 开关
-            let graphable = vision_graph && vlm.tower().tp_world() == 1 && patches <= 1024;
+            // **图档资格**：复制档塔（无 AR）+ 小网格（slab 预算可控）+ 开关。
+            // **视频不进取档**（2026-12-15）：图档按 grid 捕获，视频的 grid 随
+            // 帧数变（组合爆炸）；视频塔实测 8 帧×512² ≈ 数十 ms，先走 eager。
+            let graphable =
+                vision_graph && !m_is_video && vlm.tower().tp_world() == 1 && patches <= 1024;
             // ① 图档命中：htod 像素 → 回放（host 固定成本 → ~1-2ms）
             let replay = if graphable {
                 match dev.tower_graphs.map.get(&grid3) {
@@ -164,7 +249,7 @@ async fn prepare_vlm_rank<D: DeviceClient>(
             // 拷进缓存后**不可 free**（既非账上块，free 还会毁掉后续回放）。
             let (b, _arena, graph_root) = if let Some((gid, px_leaf, out)) = replay {
                 let pxb = owl_models::layers::vision::pack_pixels(
-                    &img.image.pixel_values,
+                    m_pixels,
                     owl_models::contract::Dtype::F16,
                 );
                 let face = dev.graphs.session.face_mut();
@@ -173,11 +258,7 @@ async fn prepare_vlm_rank<D: DeviceClient>(
                 (out, Vec::new(), true)
             } else {
                 let tables = vlm.tower_tables(&[grid3])?;
-                let tb = vlm.tower_inputs(
-                    &[grid3],
-                    &img.image.pixel_values,
-                    owl_models::contract::Dtype::F16,
-                )?;
+                let tb = vlm.tower_inputs(&[grid3], m_pixels, owl_models::contract::Dtype::F16)?;
                 let m = vlm.tower_forward(&tb);
                 let want = [rows, hidden];
                 if m.shape() != want {
@@ -226,7 +307,7 @@ async fn prepare_vlm_rank<D: DeviceClient>(
                 dev.graphs.session.face_mut().free(&arena).await?;
                 // ③ 首图 eager 之后按量到的峰值捕获（后续同 grid 走①）
                 if measure {
-                    let raw = tables.leaf_bytes(&img.image.pixel_values, dtype)?;
+                    let raw = tables.leaf_bytes(m_pixels, dtype)?;
                     match capture_tower_graph(dev, &vlm, &tables, &raw, rows, hidden, metered).await
                     {
                         Ok(g) => {

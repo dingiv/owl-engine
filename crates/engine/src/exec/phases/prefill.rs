@@ -997,15 +997,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // **eval 成 turn 域设备叶**(merged),之后每个 chunk 只切表/注入。
         let need_vlm = {
             let act = self.ingress.active_turn()?;
-            act.vlm.is_none() && !act.images.is_empty()
+            act.vlm.is_none() && !(act.images.is_empty() && act.videos.is_empty())
         };
         let t_vlm = std::time::Instant::now();
         if need_vlm {
-            let (ids, images, positions, cached_start) = {
+            let (ids, images, videos, positions, cached_start) = {
                 let act = self.ingress.active_turn()?;
                 (
                     act.prompt_ids.clone(),
                     act.images.clone(),
+                    act.videos.clone(),
                     act.positions.clone(),
                     act.cached_start,
                 )
@@ -1038,6 +1039,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         cache0,
                         &ids,
                         &images,
+                        &videos,
                         &positions,
                         cached_start,
                         dbg,
@@ -1056,6 +1058,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             cache0,
                             &ids,
                             &images,
+                            &videos,
                             &positions,
                             cached_start,
                             dbg,
@@ -1066,6 +1069,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             cache1,
                             &ids,
                             &images,
+                            &videos,
                             &positions,
                             cached_start,
                             dbg,
@@ -1084,6 +1088,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                         cache1,
                         &ids,
                         &images,
+                        &videos,
                         &positions,
                         cached_start,
                         dbg,

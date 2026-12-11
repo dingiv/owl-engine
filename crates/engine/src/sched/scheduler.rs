@@ -1211,6 +1211,8 @@ impl<D: DeviceClient> Engine<D> {
             decoded: String::new(),
             // 视觉输入（主分支 V1–V5）：图像随 turn 携带，prefill 首块注入
             images: opts.images.clone(),
+            // 视频输入（2026-12-15）：帧对已被服务面配好，随 turn 携带
+            videos: opts.videos.clone(),
             img_spans: turn.img_spans,
             img_pads: turn.img_pads,
             vlm: None,

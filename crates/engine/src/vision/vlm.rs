@@ -62,6 +62,19 @@ impl VlmImageKey {
 }
 
 impl VlmImageKey {
+    /// **视频的缓存键**（2026-12-15）：像素指纹 + grid 同构 ⇒ 帧数与帧内容一起进键。
+    ///
+    /// 复用同一结构是有意的：2 帧同图的视频与那张图的**像素与 grid 完全相同**，
+    /// 塔输出当然可以共享缓存条目（preprocess 的单测把这条钉成逐位同）。
+    pub(crate) fn of_video(video: &owl_models::vlm::VlmVideo) -> Self {
+        use owl_models::vlm::VlmImage;
+        let as_image = VlmImage {
+            pixel_values: video.pixel_values.clone(),
+            grid: video.grid,
+        };
+        Self::of(&as_image)
+    }
+
     /// **图像内容指纹**(64 位;块身份 `owl_store::BlockTag` 的产地)。
     ///
     /// 双哈希合成一枚:同图必同值、异图实际必异。用于把"同 token 不同图"

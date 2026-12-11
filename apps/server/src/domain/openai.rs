@@ -83,6 +83,25 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
+/// 视频块：社区口径 = `{"type":"video_url","video_url":{"url":…}}`
+/// （vLLM/SGLang 一致）；`{"type":"video","video":…}` 作兼容别名。
+pub(crate) fn is_video_part(p: &Value) -> bool {
+    matches!(
+        p.get("type").and_then(Value::as_str),
+        Some("video") | Some("video_url")
+    ) || p.get("video_url").is_some()
+        || p.get("video").is_some()
+}
+
+/// 视频块的 URL（两种载荷形态都认）
+fn video_url_of(p: &Value) -> Option<&str> {
+    p.get("video_url")
+        .and_then(|v| v.get("url"))
+        .and_then(Value::as_str)
+        .or_else(|| p.get("video").and_then(Value::as_str))
+        .or_else(|| p.get("video").and_then(|v| v.get("url")).and_then(Value::as_str))
+}
+
 fn is_image_part(p: &Value) -> bool {
     p.get("type").and_then(Value::as_str) == Some("image")
         || p.get("type").and_then(Value::as_str) == Some("image_url")
@@ -110,9 +129,36 @@ impl ChatRequest {
             if role == "tool" && m.get("tool_call_id").and_then(|v| v.as_str()).is_none() {
                 return Err(format!("messages[{i}]:role=tool 必须带 tool_call_id"));
             }
-            // **图像输入面(V4)**:`content` 数组合法;`image_url.url` 必须是
-            // data URL(预处理在 `ChatRequest::images`,真正的解码错误在那里报)。
+            // **视频输入面(V6;2026-12-15)**:与图像同纪律 —— 只接 data URL,
+            // `fps`/`max_frames` 可选且必须为正数（真正的解码错误在
+            // `ChatRequest::videos` 报，那里有 ffprobe 的事实）。
             if let Some(arr) = m.get("content").and_then(|c| c.as_array()) {
+                for (j, part) in arr.iter().enumerate() {
+                    if is_video_part(part) {
+                        let url = video_url_of(part).ok_or_else(|| {
+                            format!("messages[{i}].content[{j}].video_url.url 缺失或非字符串")
+                        })?;
+                        if !url.starts_with("data:video/") {
+                            return Err(format!(
+                                "messages[{i}].content[{j}]:视频 URL 只支持 data:video/...;base64(暂不支持 http/本地路径)"
+                            ));
+                        }
+                        if let Some(f) = part.get("fps") {
+                            if !(f.is_number() && f.as_f64().is_some_and(|x| x > 0.0)) {
+                                return Err(format!(
+                                    "messages[{i}].content[{j}].fps 必须是正数(得 {f})"
+                                ));
+                            }
+                        }
+                        if let Some(n) = part.get("max_frames") {
+                            if !(n.is_u64() && n.as_u64().is_some_and(|x| x >= 2)) {
+                                return Err(format!(
+                                    "messages[{i}].content[{j}].max_frames 必须是 >=2 的整数(得 {n})"
+                                ));
+                            }
+                        }
+                    }
+                }
                 for (j, part) in arr.iter().enumerate() {
                     let is_image = part.get("type").and_then(|t| t.as_str()) == Some("image_url")
                         || part.get("image_url").is_some();
@@ -297,6 +343,59 @@ impl ChatRequest {
                 .and_then(Value::as_array)
                 .is_some_and(|arr| arr.iter().any(is_image_part))
         })
+    }
+
+    /// **请求是否带视频块**（服务面早拒用）。
+    pub fn has_videos(&self) -> bool {
+        self.messages.iter().any(|m| {
+            m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(is_video_part))
+        })
+    }
+
+    /// **收集并预处理视频**（内容序 = 模板 `<|video_pad|>` 序；2026-12-15）。
+    ///
+    /// 抽帧/像素口径见 `roadmap.local/2026-12-15-视频输入面-施工单.md` §2：
+    /// `fps` 缺省 2（块内可覆盖）、帧数夹 [4, max_frames] 后取偶、每帧
+    /// `smart_resize` 到 32 对齐的 [131072, 262144] 像素区间（= 512² 档）。
+    ///
+    /// `evict` 恒 false：视频段的前缀无感删除还没做 ⇒ 客户端显式要删 = 400
+    /// （不静默降级成"删不掉"）。
+    pub fn videos(&self, args: &crate::domain::vision::VideoArgs) -> Result<Vec<owl_engine::TurnVideo>, String> {
+        let mut out = Vec::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            let Some(arr) = m.get("content").and_then(|c| c.as_array()) else {
+                continue;
+            };
+            for (j, part) in arr.iter().enumerate() {
+                if !is_video_part(part) {
+                    continue;
+                }
+                let url = video_url_of(part)
+                    .ok_or_else(|| format!("messages[{i}].content[{j}].video_url.url 缺失"))?;
+                let fps = part
+                    .get("fps")
+                    .and_then(Value::as_f64)
+                    .map(|f| f as f32);
+                let max_frames = part
+                    .get("max_frames")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if part.get("owl_evict").and_then(Value::as_bool) == Some(true) {
+                    return Err(format!(
+                        "messages[{i}].content[{j}]:视频段的前缀无感删除尚未支持(owl_evict 只对图像有效)"
+                    ));
+                }
+                let video = crate::domain::vision::video_from_data_url(url, fps, max_frames, args)
+                    .map_err(|e| format!("messages[{i}].content[{j}] 视频预处理失败: {e}"))?;
+                out.push(owl_engine::TurnVideo {
+                    video,
+                    evict: false,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// **收集并预处理图像**(内容顺序 = 模板 `<|image_pad|>` 顺序)。
@@ -726,6 +825,42 @@ pub(crate) fn expand_image_pads(
     }
     if rest.contains(PAD) {
         return Err(format!("模板的 <|image_pad|> 多于图像数 {}", images.len()));
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// 把模板里的每个 `<|video_pad|>` 展开成 `grid_t*(h/2)*(w/2)` 个
+/// （= 视频的**合并后** token 数，与 `rope_index` 的网格展开逐数对齐）。
+///
+/// 顺序 = `videos` 序（内容序）。少/多占位 = 400（不许静默错位）。
+pub(crate) fn expand_video_pads(
+    prompt: &str,
+    videos: &[owl_engine::TurnVideo],
+) -> Result<String, String> {
+    const PAD: &str = "<|video_pad|>";
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    for (i, v) in videos.iter().enumerate() {
+        let pos = rest
+            .find(PAD)
+            .ok_or_else(|| format!("模板缺第 {i} 段视频的 <|video_pad|> 占位"))?;
+        out.push_str(&rest[..pos]);
+        let (gt, gh, gw) = v.video.grid;
+        let n = gt * (gh / 2) * (gw / 2);
+        if n == 0 {
+            return Err(format!("第 {i} 段视频的网格非法: {:?}", v.video.grid));
+        }
+        for _ in 0..n {
+            out.push_str(PAD);
+        }
+        rest = &rest[pos + PAD.len()..];
+    }
+    if rest.contains(PAD) {
+        return Err(format!(
+            "模板的 <|video_pad|> 多于视频数 {}",
+            videos.len()
+        ));
     }
     out.push_str(rest);
     Ok(out)
