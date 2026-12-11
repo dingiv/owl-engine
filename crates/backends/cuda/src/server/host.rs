@@ -16,6 +16,58 @@ use super::*;
 
 impl GpuServer {
     /// `Command::HostAlloc`:pinned host 段 + 设备别名 + owner 块。
+    /// **pin 已有 host 内存**（`cuMemHostRegister_v2`；零拷贝，只是页锁定）。
+    ///
+    /// 为什么需要（2026-12-11 用户裁决"装载期不许 CPU 拷贝"）：mmap 的源是
+    /// **pageable**，`memcpyHtoDAsync` 会被驱动逐页 `get_user_pages` + 内部
+    /// staging，实测只有 ~1.3 GB/s；pin 住之后同一发 DMA 是 6.5 GB/s（同机裸测）。
+    pub(super) fn handle_host_register(
+        &mut self,
+        ptr: usize,
+        bytes: usize,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        if ptr == 0 || bytes == 0 {
+            return ack.send(Err(ModelError::Msg(
+                "host_register: ptr/bytes 非法（空指针或零长）".into(),
+            )));
+        }
+        let t0 = std::time::Instant::now();
+        let flags = crate::ffi::sys::CU_MEMHOSTREGISTER_PORTABLE
+            | crate::ffi::sys::CU_MEMHOSTREGISTER_DEVICEMAP;
+        let rc = unsafe {
+            crate::ffi::sys::cuMemHostRegister_v2(ptr as *mut std::ffi::c_void, bytes, flags)
+        };
+        let r = if rc == crate::ffi::sys::CUresult::CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(ModelError::Msg(format!(
+                "cuMemHostRegister_v2({ptr:#x}, {bytes}B) 失败: {rc:?}"
+            )))
+        };
+        self.sink.timer("srv.host_register", t0.elapsed());
+        ack.send(r);
+    }
+
+    /// 解除 pin（调用方保证 DMA 已排空）。
+    pub(super) fn handle_host_unregister(
+        &mut self,
+        ptr: usize,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        let t0 = std::time::Instant::now();
+        let rc = unsafe { crate::ffi::sys::cuMemHostUnregister(ptr as *mut std::ffi::c_void) };
+        let r = if rc == crate::ffi::sys::CUresult::CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(ModelError::Msg(format!(
+                "cuMemHostUnregister({ptr:#x}) 失败: {rc:?}"
+            )))
+        };
+        self.sink.timer("srv.host_unregister", t0.elapsed());
+        ack.send(r);
+    }
+
     pub(super) fn handle_host_alloc(
         &mut self,
         bytes: usize,

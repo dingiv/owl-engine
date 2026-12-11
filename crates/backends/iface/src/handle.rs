@@ -1066,6 +1066,13 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.vram_snapshot()
     }
 
+    /// **必须转发**：契约上的默认实现是 `None`（"本后端无账本"），不转发 =
+    /// 上层闭合审计永远拿不到清单 —— 这正是"默认实现静默降级"的坑
+    /// （2026-12-11 实测：审计只报差额、点不出名字）。
+    fn alloc_census_report(&self, top: usize) -> impl std::future::Future<Output = Option<String>> + Send {
+        self.inner.alloc_census_report(top)
+    }
+
     // ── 命令面(SDK ↔ server 的边界;2026-10-21)────────────────────
     //
     // 本层的记账抹子在**具名方法**上(alloc/free/htod/launch/…),而命令面是
@@ -1455,6 +1462,44 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
     ) -> impl Future<Output = Result<(), ModelError>> + Send {
         // **不算出生**:写进已存在的块(dst 早已在账上)
         self.inner.htod_batch(writes)
+    }
+
+    /// **零拷贝 H2D 必须显式转发**（2026-12-11 定谳）：默认实现是
+    /// 「`alloc_pinned` + `to_vec` + `upload_pinned`」= **CPU 拷贝**。句柄不转发
+    /// ⇒ 装载期所有 `htod_borrowed` 静默退化成 CPU 拷贝（实测 16 GiB 专家 bank
+    /// 从 2.5 s 变 14~18 s，且 loader 注释还写着"零拷贝"）。哨兵门 =
+    /// `tests/forwarding.rs`。
+    fn htod_borrowed(
+        &mut self,
+        b: &Bytes,
+        off_bytes: usize,
+        src: &[u8],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.htod_borrowed(b, off_bytes, src)
+    }
+
+    fn htod_borrowed_async(
+        &mut self,
+        b: &Bytes,
+        off_bytes: usize,
+        src: &[u8],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.htod_borrowed_async(b, off_bytes, src)
+    }
+
+    fn host_register(
+        &mut self,
+        ptr: usize,
+        bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.host_register(ptr, bytes)
+    }
+
+    fn host_unregister(
+        &mut self,
+        ptr: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.host_unregister(ptr)
     }
 
     fn swap(

@@ -32,6 +32,9 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
     };
     match cmd {
         Command::HtodRaw { stream, .. } => E::new("htod_raw", stream_label(*stream)),
+        // 控制面（无块、无数据流）：pin 页表
+        Command::HostRegister { .. } => E::new("host_register", ""),
+        Command::HostUnregister { .. } => E::new("host_unregister", ""),
         Command::DeviceSmCount { .. } => E::new("device_sm_count", ""),
         Command::DeviceArch { .. } => E::new("device_arch", ""),
         Command::BlockLedgerDump { .. } => E::new("block_ledger_dump", ""),

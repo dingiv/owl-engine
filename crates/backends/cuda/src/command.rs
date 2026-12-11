@@ -193,6 +193,22 @@ pub enum Command {
         host_ptr: usize,
         len_bytes: usize,
         stream: u8,
+        /// **回执前是否同步流**（2026-12-11）：
+        /// - `true`（旧行为）= 回执即"驱动已读完 host 缓冲"，调用方可立刻释放；
+        /// - `false` = 只入队，**调用方必须在此后某次 `sync` 之前保持缓冲有效**。
+        ///   装载期把几十发大拷贝排成一条流水（省掉每发 ~100 ms 的同步固定成本）。
+        sync: bool,
+        ack: Ack<Result<(), ModelError>>,
+    },
+    /// **pin 一段已有 host 内存**（零拷贝；`cuMemHostRegister_v2`）。
+    HostRegister {
+        ptr: usize,
+        bytes: usize,
+        ack: Ack<Result<(), ModelError>>,
+    },
+    /// 解除上面的注册（DMA 必须已排空）。
+    HostUnregister {
+        ptr: usize,
         ack: Ack<Result<(), ModelError>>,
     },
     /// host → device **批量分块写入**(S1):decode 每步多槽装填合一次
@@ -416,6 +432,8 @@ impl Command {
             Self::LaunchAndHarvest { .. } => "launch_and_harvest",
             Self::HtodChunk { .. } => "htod_chunk",
             Self::HtodRaw { .. } => "htod_raw",
+            Self::HostRegister { .. } => "host_register",
+            Self::HostUnregister { .. } => "host_unregister",
             Self::HtodChunks { .. } => "htod_chunks",
             Self::AllocPinned { .. } => "alloc_pinned",
             Self::PinnedPrewarm { .. } => "pinned_prewarm",
@@ -470,6 +488,8 @@ impl Command {
             Self::MemsetZero { ack, .. } => ack.created_at(),
             Self::HtodChunk { ack, .. } => ack.created_at(),
             Self::HtodRaw { ack, .. } => ack.created_at(),
+            Self::HostRegister { ack, .. } => ack.created_at(),
+            Self::HostUnregister { ack, .. } => ack.created_at(),
             Self::HtodChunks { ack, .. } => ack.created_at(),
             Self::AllocPinned { ack, .. } => ack.created_at(),
             Self::PinnedPrewarm { ack, .. } => ack.created_at(),

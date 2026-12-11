@@ -70,6 +70,11 @@ pub mod sys {
         cuGraphUpload,
         cuKernelGetParamInfo,
         cuMemHostGetDevicePointer_v2,
+        // **pin 已有 host 内存**（装载期零拷贝 DMA；见 server/host.rs）
+        cuMemHostRegister_v2,
+        cuMemHostUnregister,
+        CU_MEMHOSTREGISTER_DEVICEMAP,
+        CU_MEMHOSTREGISTER_PORTABLE,
         cuMemcpyDtoDAsync_v2,
         cuMemcpyDtoH_v2,
         cuMemcpyHtoD_v2,

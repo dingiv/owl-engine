@@ -489,6 +489,12 @@ impl GpuClient {
 }
 
 impl DeviceClient for GpuClient {
+    /// 复用 server 的 `LedgerReport`（纯读、捕获期放行）：给闭合审计/OOM 排障答
+    /// "谁占着"。没有第二套序列化器 —— 与 OOM 落盘/测试门同一份事实。
+    async fn alloc_census_report(&self, top: usize) -> Option<String> {
+        self.ledger_report(top).await.ok()
+    }
+
     fn write_bytes_on_deferred(
         &mut self,
         stream: owl_iface::contract::UpStream,
@@ -961,6 +967,40 @@ impl DeviceClient for GpuClient {
             host_ptr,
             len_bytes,
             stream: STREAM_COMPUTE as u8,
+            sync: true,
+            ack,
+        })?
+        .await
+    }
+
+    async fn host_register(&mut self, ptr: usize, bytes: usize) -> Result<(), ModelError> {
+        self.submit(move |ack| Command::HostRegister { ptr, bytes, ack })?
+            .await
+    }
+
+    async fn host_unregister(&mut self, ptr: usize) -> Result<(), ModelError> {
+        self.submit(move |ack| Command::HostUnregister { ptr, ack })?
+            .await
+    }
+
+    /// **零拷贝 H2D（不排空）**：只入队；调用方必须在此后某次 `sync` 之前
+    /// 保持 `src` 有效。装载期把多段大拷贝排成一条流水用（每发省 ~100 ms）。
+    async fn htod_borrowed_async(
+        &mut self,
+        block: &Bytes,
+        offset_bytes: usize,
+        src: &[u8],
+    ) -> Result<(), ModelError> {
+        let id = block.id;
+        let host_ptr = src.as_ptr() as usize;
+        let len_bytes = src.len();
+        self.submit(move |ack| Command::HtodRaw {
+            block: id,
+            offset_bytes,
+            host_ptr,
+            len_bytes,
+            stream: STREAM_COMPUTE as u8,
+            sync: false,
             ack,
         })?
         .await

@@ -451,6 +451,7 @@ impl GpuServer {
     ///
     /// 契约：`host_ptr..host_ptr+len` 在**本函数返回前**有效（调用方 await 本命令；
     /// 服务端在 ack 前 `cuStreamSynchronize`，故回执即"已读完"）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_htod_raw(
         &mut self,
         block: u64,
@@ -458,6 +459,7 @@ impl GpuServer {
         host_ptr: usize,
         len_bytes: usize,
         stream_id: u8,
+        sync: bool,
         ack: Ack<Result<(), ModelError>>,
     ) {
         if host_ptr == 0 || len_bytes == 0 {
@@ -475,6 +477,7 @@ impl GpuServer {
         {
             return ack.send(Err(e));
         }
+        let t_pre = std::time::Instant::now();
         if let Err(e) = self.ctx_mut().wait_zeroing(block, stream_id as u64) {
             return ack.send(Err(e));
         }
@@ -482,11 +485,13 @@ impl GpuServer {
             Ok((p, _)) => p,
             Err(e) => return ack.send(Err(e)),
         };
+        self.sink.timer("srv.htod.raw_pre", t_pre.elapsed());
         // SAFETY：借用契约见函数注（调用方 await 到回执）。
         let src = unsafe { std::slice::from_raw_parts(host_ptr as *const u8, len_bytes) };
-        if let Err(e) = unsafe {
-            memcpy_htod_async(dptr + offset_bytes as u64, src, stream.cu_stream())
-        } {
+        let t_enq = std::time::Instant::now();
+        let r = unsafe { memcpy_htod_async(dptr + offset_bytes as u64, src, stream.cu_stream()) };
+        self.sink.timer("srv.htod.raw_enq", t_enq.elapsed());
+        if let Err(e) = r {
             return ack.send(Err(ModelError::Msg(format!("htod raw async: {e:?}"))));
         }
         // **借用安全**：同步流 ⇒ 回执时驱动/设备已读完 host 缓冲
@@ -494,6 +499,11 @@ impl GpuServer {
         // ⚠️ 这是 PP 段间流水唯一可见的"排空 COMPUTE"点（2026-12-16 加计时：
         // 之前它**完全不出现在 metrics 里**，只能靠猜）。PP 档里流上可能排着
         // 跨卡自旋核 ⇒ 这一同步会把对端进度变成 host 等待。
+        if !sync {
+            // **不排空**：只入队。借用契约转给调用方（"下一次 sync 之前有效"）。
+            ack.send(Ok(()));
+            return;
+        }
         let t_sync = std::time::Instant::now();
         if let Err(e) = stream.synchronize() {
             return ack.send(Err(ModelError::Msg(format!("htod raw sync: {e:?}"))));

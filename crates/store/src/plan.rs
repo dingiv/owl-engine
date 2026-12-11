@@ -389,10 +389,13 @@ impl MemoryPlan {
         };
         if unaccounted > bound_bytes {
             return Err(StoreError::Budget(format!(
-                "显存账闭合失败（**少算**）:驱动已用 {:.1}MiB − 账上(fixed {:.1} + pool {:.1}) = **{:.1}MiB 未登记** \
-                 > 界 {:.1}MiB。修法：①把这块物理占用登记成新的 `ComponentId`（实测值）；\
-                 ②`PlanSource::Conservative` 的估算项按实测收紧；③确实不可控的（CUDA context）\
-                 提高 `[store] vram_offbook_bound_mb` 并写进档注释。",
+                "显存账闭合失败（**少算**）:驱动已用 {:.1}MiB − 账上(fixed {:.1} + pool {:.1}) = **{:.1}MiB** \
+                 > 界 {:.1}MiB。**先看同 boot 的 `[vram-census]`/`[vram-3ledger]` 再动手**：\
+                 ① 若「账本在册 ≈ 计划账」而差额集中在 context/cubin/cuBLAS/cuGraph 上、\
+                 且**与 ctx 无关**（换 ctx 换 boot 都同值）⇒ 那是**驱动自留**（不经过任何\
+                 分配器 API，登记不了），按卡把 `[store] vram_offbook_bound_mb` 设成实测+余量；\
+                 ② 若差额**与 ctx 同比例增长** ⇒ 才是漏登记：按实测补 `ComponentId`；\
+                 ③ 若计划账与账本在册对不上 ⇒ 是估算项漂了，按实测收紧 `PlanSource`。",
                 driver_used_bytes as f64 / 1048576.0,
                 fixed as f64 / 1048576.0,
                 pool as f64 / 1048576.0,

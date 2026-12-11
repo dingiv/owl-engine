@@ -584,6 +584,15 @@ pub trait DeviceClient: Send {
     // 为真设置。三条语义:`set_owner` = 生命周期节点(N1/N4/N5);`set_class` = 相位
     // (装载/池/执行);`scoped_ctx` = 相位 RAII(出作用域自动还原)。
 
+    /// **分配账本按名快照**（OOM 排障 / 显存账闭合审计用）。
+    ///
+    /// 语义 = "此刻活着的设备块，按分配名聚合的字节数"（降序）。缺省 `None`
+    /// = 本后端没有账本（CPU/mock）——前端的闭合审计据此退回"只报差额"。
+    /// **纯读**：不改块账、不碰设备。
+    fn alloc_census_report(&self, _top: usize) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
+
     /// **归属上下文**(谁持有:turn/session/cache/system)。
     fn set_owner(&self, _o: crate::handle::Owner) {}
 
@@ -941,6 +950,49 @@ pub trait DeviceClient: Send {
             self.upload_pinned_on(UpStream::Compute, lease, &dst, off, len)
                 .await
         }
+    }
+
+    /// **注册（pin）一段已存在的 host 内存**（file-backed mmap / 匿名内存）。
+    ///
+    /// **零拷贝**：不搬数据、不改内容，只让驱动把它当 pinned 用 —— 之后
+    /// `htod_borrowed*` 走真 DMA（同机实测 1.3 → 6.5 GB/s）。
+    /// 必须与 [`Self::host_unregister`] 成对（pin 住的页不可回收）。
+    /// 默认 = no-op（后端不支持 ⇒ 只是慢，不是错）。
+    fn host_register(
+        &mut self,
+        _ptr: usize,
+        _bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async { Ok(()) }
+    }
+
+    /// 解除 [`Self::host_register`]（调用前必须保证该区间的 DMA 已排空）。
+    fn host_unregister(
+        &mut self,
+        _ptr: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async { Ok(()) }
+    }
+
+    /// **零拷贝 H2D（不排空）**：只入队；回执 ≠ 已读完 ⇒ 调用方必须在此后
+    /// 某次 [`Self::sync`] 之前保持 `src` 有效。装载期把几十发大拷贝排成一条
+    /// 流水用（每发省掉一次流同步的固定成本）。默认 = 同步版（安全优先）。
+    fn htod_borrowed_async(
+        &mut self,
+        block: &Bytes,
+        offset_bytes: usize,
+        src: &[u8],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        self.htod_borrowed(block, offset_bytes, src)
     }
 
     /// **swap = 一条原子命令**(设计卷 §15;2026-10-16):N 片一次提交、一次 ack。
