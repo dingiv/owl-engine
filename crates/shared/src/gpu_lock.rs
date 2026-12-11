@@ -79,7 +79,7 @@ pub fn pid_alive(pid: u32) -> bool {
 
 /// 缺省锁目录(`OWL_GPU_LOCK_DIR` 覆盖)
 pub fn default_lock_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::env_reader::os("HOME").map(PathBuf::from);
     let uid = home
         .as_deref()
         .and_then(|h| std::fs::metadata(h).ok())
@@ -88,8 +88,8 @@ pub fn default_lock_dir() -> PathBuf {
             m.uid()
         });
     let cands = lock_dir_candidates(
-        std::env::var_os(LOCK_DIR_ENV),
-        std::env::var_os("XDG_RUNTIME_DIR"),
+        crate::env_reader::os(LOCK_DIR_ENV),
+        crate::env_reader::os("XDG_RUNTIME_DIR"),
         home,
         uid,
     );

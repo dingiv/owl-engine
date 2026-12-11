@@ -474,6 +474,15 @@ pub fn set_level(l: u8) -> Option<&'static str> {
     })
 }
 
+/// **准入谓词**（诊断面自门控）：`false` ⇒ 调用方连计时/拼串都不该做。
+///
+/// 与宏/`__log` 同一道门（级别阈值 + tag 白/黑名单），只是提前暴露给
+/// "开销必须先判"的调用点（例：逐拍计时前 `if log::enabled(LVL_INFO, TAG)`）。
+/// 未 init 的 logger = 不打印 ⇒ 这里同样 `false`（与 `emit` 语义一致）。
+pub fn enabled(level: u8, tag: &str) -> bool {
+    LOGGER.get().is_some_and(|g| g.enabled(level, tag))
+}
+
 /// 当前级别名(未 init = "uninit")
 pub fn level_name() -> &'static str {
     LOGGER.get().map(|g| g.level_name()).unwrap_or("uninit")

@@ -273,9 +273,11 @@ impl SparseMoe {
         paged: Option<paged::PagedSpec>,
     ) -> Self {
         let h = spec.hidden;
-        // **shared expert 的 TP 标记 = 复制**（2026-12-17）：与
-        // `SparseMoe::layout` 的 `.with_rule(Replicate)` 必须同源，否则
-        // 解释器会 AR 一个**已复制**的张量 = 两 rank 各加一遍（Qwen4 TP2 实案）。
+        // **shared expert 的 TP 标记 = 复制**（2026-12-17）：这里是**唯一**的
+        // 规则声明点 —— `Linear::layout` 由 `tp_role` 反推装载规则（同一个
+        // `Linear` 字段同时喂解释器的 AR 判定），所以装载面/运行面不会再分家。
+        // 漏掉本调用 = 解释器 AR 一个**已复制**的张量 = 两 rank 各加一遍
+        // （Qwen4 TP2 实案：shared 贡献翻倍 ⇒ 输出整体失真）。
         let shared = if merge_shared {
             Mlp::new_merged(h, spec.shared_intermediate, plan).with_replicated_tp()
         } else {
@@ -818,13 +820,17 @@ impl Loadable for SparseMoe {
         // **共享专家两 rank 各持一整份**（2026-12-17，TP 摸底）：它是每层稠密件
         // （FF 512，3×1.09 MB），切它没有任何收益，却会被 `rule_of_want` 当成
         // 列切（实测 `down_proj` 的目标 rows 被 inflate 到 2×⇒ 取值越界）。
-        // 声明 `Replicate` ⇒ `build_shard_pass` 直接跳过（不建 span、直通），
-        // 与"专家按号切、稠密件按 TP 切"的分工一致。
+        //
+        // **单源 = `Linear.tp_role`**（2026-12-17 复核后收口）：`SparseMoe::build`
+        // 用 `Mlp::with_replicated_tp()` 把 shared 的三/四条 Linear 标成
+        // `Replicate`，而 `Linear::layout` 本来就会在「声明规则 ≠ 键表默认」时
+        // 自动给 LoaderOps 打 `rule=Some(tp_role)` ⇒ 装载面与运行面**同一出处**。
+        // 这里**不再**外挂 `.with_rule(Replicate)`（两套规范 = 上一轮
+        // 「shared down 被 AR、贡献翻倍」的温床）。
         let shared = self
             .shared
             .layout(ctx)
-            .map_keys(|k| format!("mlp.shared_expert.{k}"))
-            .with_rule(crate::plan::rules::WeightRule::Replicate);
+            .map_keys(|k| format!("mlp.shared_expert.{k}"));
         let base = self.router.layout(ctx).chain(shared);
         match &self.bank {
             // 全驻留：bank 键（Qwen4BankSource 拼 E 份 expert）
@@ -1366,11 +1372,71 @@ pub fn route_plan_fused(
     (weights, ids, disp, off)
 }
 
+/// **`dispatch` / `rank_plan` 家族的声明面校验**（2026-12-17 复核）。
+///
+/// 这些函数把 `ids/weights/off` 的形状与 dtype 当**协议**用，核内不做边界检查：
+/// `slots % top_k != 0` 会让 `DispatchLayout` 算出比核实际写入更短的缓冲
+/// （设备侧越界写）；`off` 短一截会让 `upper_bound` 读越界。此前只有
+/// `dispatch` 有这套门，`rank_plan*` / `dispatch_zeroed` 是照抄出来的空壳。
+/// ⇒ 统一到这里（一条规范，不允许旁路）。`off/inv = None` = rank 版
+/// （off 是节点输出，inv 是内部 scratch，无入参可验）。
+#[allow(clippy::too_many_arguments)]
+fn check_route_plane(
+    op: &str,
+    ids: &TensorOps,
+    weights: &TensorOps,
+    off: Option<&TensorOps>,
+    inv: Option<&TensorOps>,
+    experts: usize,
+    slots: usize,
+    top_k: usize,
+) -> Result<(), String> {
+    if experts == 0 {
+        return Err(format!("{op}: experts 必须 > 0"));
+    }
+    if top_k == 0 || slots == 0 || !slots.is_multiple_of(top_k) {
+        return Err(format!("{op}: slots {slots} 必须是 top_k {top_k} 的整倍"));
+    }
+    if ids.shape() != [slots] || weights.shape() != [slots] {
+        return Err(format!(
+            "{op}: ids {:?} / weights {:?} ≠ [{slots}]",
+            ids.shape(),
+            weights.shape()
+        ));
+    }
+    if ids.dtype != Dtype::F32 || weights.dtype != Dtype::F32 {
+        return Err(format!(
+            "{op}: ids/weights 必须是 F32，得 {:?}/{:?}",
+            ids.dtype, weights.dtype
+        ));
+    }
+    if let Some(off) = off {
+        if off.shape() != [experts + 1] {
+            return Err(format!("{op}: off {:?} ≠ [{}]", off.shape(), experts + 1));
+        }
+        if off.dtype != Dtype::F32 {
+            return Err(format!("{op}: off 必须是 F32，得 {:?}", off.dtype));
+        }
+    }
+    if let Some(inv) = inv {
+        if inv.dtype != Dtype::U32 || inv.shape() != [slots] {
+            return Err(format!(
+                "{op}: inv 必须是 U32 [{slots}]，得到 {:?} {:?}",
+                inv.dtype,
+                inv.shape()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// **rank 版 off+perm**（`disp` 预清零；EP 窗口档专用）。
 ///
 /// 越窗条目（`id < 0`）不铺平、不写 disp ⇒ token 段保持 0（合法行），值由
 /// `combine_masked` 丢弃。**为什么必须清零**：核内给越窗条目写 0 会与别的
 /// 条目的 `disp[pos]` 同址竞态（GPU 无序）⇒ 非确定。
+///
+/// 输入越界的处置 = **两个输出全毒化**（调用方两者都会消费，任一即炸）。
 pub fn rank_plan_zeroed(
     ids: &TensorOps,
     weights: &TensorOps,
@@ -1378,6 +1444,36 @@ pub fn rank_plan_zeroed(
     slots: usize,
     k: usize,
 ) -> (TensorOps, TensorOps) {
+    let bad = |detail: String| {
+        (
+            TensorOps::poisoned(Dtype::F32, vec![3 * slots.max(1)], detail.clone()),
+            TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail),
+        )
+    };
+    if let Err(detail) = check_route_plane(
+        "moe::rank_plan_zeroed",
+        ids,
+        weights,
+        None,
+        None,
+        experts,
+        slots,
+        k,
+    ) {
+        return bad(detail);
+    }
+    // 核内 `s_ids[64]` 是小 n 专用（`owl_moe_rank_plan_f32`）：prefill 走
+    // `offsets+dispatch`，本档只接 entries ≤ 64。
+    if slots > 64 {
+        return bad(format!(
+            "moe::rank_plan_zeroed: slots {slots} > 64（rank 核的 shared 表上限）"
+        ));
+    }
+    if experts > 256 {
+        return bad(format!(
+            "moe::rank_plan_zeroed: experts {experts} > 256（rank 核 blockDim；off[256..] 会少写）"
+        ));
+    }
     let disp = TensorOps::zeros(Dtype::F32, vec![3 * slots]);
     let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
     let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
@@ -1406,7 +1502,19 @@ pub fn dispatch_zeroed(
     slots: usize,
     top_k: usize,
 ) -> TensorOps {
-    let layout = DispatchLayout::new(slots / top_k.max(1), top_k);
+    if let Err(detail) = check_route_plane(
+        "moe::dispatch_zeroed",
+        ids,
+        weights,
+        Some(off),
+        Some(inv),
+        experts,
+        slots,
+        top_k,
+    ) {
+        return TensorOps::poisoned(Dtype::F32, vec![3 * slots.max(1)], detail);
+    }
+    let layout = DispatchLayout::new(slots / top_k, top_k);
     let out = TensorOps::zeros(Dtype::F32, vec![layout.len()]);
     // `out` 是 `MoeDispatchF32` 的 **t_out 槽** ⇒ 用 `call_dst` 绑定到清零块
     // （不能进 `.arg` 链：签名槽位对不上 ⇒ 组装期 panic）。
@@ -1431,6 +1539,34 @@ pub fn rank_plan(
     slots: usize,
     k: usize,
 ) -> (TensorOps, TensorOps) {
+    let bad = |detail: String| {
+        (
+            TensorOps::poisoned(Dtype::F32, vec![3 * slots.max(1)], detail.clone()),
+            TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail),
+        )
+    };
+    if let Err(detail) = check_route_plane(
+        "moe::rank_plan",
+        ids,
+        weights,
+        None,
+        None,
+        experts,
+        slots,
+        k,
+    ) {
+        return bad(detail);
+    }
+    if slots > 64 {
+        return bad(format!(
+            "moe::rank_plan: slots {slots} > 64（rank 核的 shared 表上限）"
+        ));
+    }
+    if experts > 256 {
+        return bad(format!(
+            "moe::rank_plan: experts {experts} > 256（rank 核 blockDim；off[256..] 会少写）"
+        ));
+    }
     let disp = TensorOps::uninit(Dtype::F32, vec![3 * slots]);
     let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
     let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
@@ -1451,9 +1587,17 @@ pub fn rank_plan(
 ///
 /// `ids` 是 router 的全局专家号；bank 只驻留 `[base, base+count)`。
 /// 输出 `[2·slots]` =（本地权重 ‖ 本地 id），布局与 `front` / `cpu_publish` 同律。
-/// 越窗条目写 `(w=0, id=0)`：下游 off/disp 的「id ∈ [0,n)」前提原样成立，
-/// 权重 0 ⇒ 在 combine 里精确抵消（f16 累加 `acc += 0·y` 是恒等）；
-/// 代价只是多算 0 号专家那几条 entry。
+///
+/// **越窗条目写 `(w=0, id=−1)`**（`id < 0`）：`offsets`/`dispatch`/`rank_plan`
+/// 都跳过负号（`off[e]` = 有效条数），`route_from_off` 对
+/// `e ≥ off[n]` 写 −1，`entry`/`entry2`/`gu_entry` 见负号整条早退 ⇒
+/// **本 rank 不为对端条目白算 GEMM**。combine 必须走 masked 档
+/// （`w==0` 的行不读 pos）—— 窗口档的 disp 缓冲因此必须由调用方**预清零**
+/// （核内写 0 会与别的条目的 `disp[pos]` 同址竞态）。
+///
+/// 同族约定：`cpu_publish` 也用 −1 表示「CPU entry」，两条 −1 生产者
+/// **互斥**（窗口档 ⇒ all_resident ⇒ bridge/cpu_share 恒为 None，
+/// 构造处已加显式拒）。
 pub fn localize(
     weights: &TensorOps,
     ids: &TensorOps,
@@ -1530,34 +1674,17 @@ pub fn dispatch(
 ) -> TensorOps {
     let layout = DispatchLayout::new(slots / top_k.max(1), top_k);
     let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![layout.len()], detail);
-    if top_k == 0 || slots == 0 || slots % top_k != 0 {
-        return bad(format!(
-            "moe::dispatch: slots {slots} 必须是 top_k {top_k} 的整倍"
-        ));
-    }
-    if ids.shape() != [slots] || weights.shape() != [slots] {
-        return bad(format!(
-            "moe::dispatch: ids {:?} / weights {:?} ≠ [{slots}]",
-            ids.shape(),
-            weights.shape()
-        ));
-    }
-    if off.shape() != [experts + 1] {
-        return bad(format!(
-            "moe::dispatch: off {:?} ≠ [{}]",
-            off.shape(),
-            experts + 1
-        ));
-    }
-    if ids.dtype != Dtype::F32 || weights.dtype != Dtype::F32 || off.dtype != Dtype::F32 {
-        return bad("moe::dispatch: ids/weights/off 必须是 F32".into());
-    }
-    if inv.dtype != Dtype::U32 || inv.shape() != [slots] {
-        return bad(format!(
-            "moe::dispatch: inv 必须是 U32 [{slots}]，得到 {:?} {:?}",
-            inv.dtype,
-            inv.shape()
-        ));
+    if let Err(detail) = check_route_plane(
+        "moe::dispatch",
+        ids,
+        weights,
+        Some(off),
+        Some(inv),
+        experts,
+        slots,
+        top_k,
+    ) {
+        return bad(detail);
     }
     TensorOps::call(SemanticKernel::MoeDispatchF32)
         .arg(ids)
@@ -1747,6 +1874,44 @@ mod tests {
         assert!(MoeSpec::new(8, 256, 0, 512, 512, true).is_err());
         assert!(MoeSpec::new(8, 256, 257, 512, 512, true).is_err());
         assert!(MoeSpec::new(8, 256, 8, 512, 512, true).is_ok());
+    }
+
+    /// 毒化细节里是否含某子串（`TensorOps.err` 是 `Option<LazyError>`）。
+    fn has_err(t: &TensorOps, needle: &str) -> bool {
+        t.err
+            .as_ref()
+            .is_some_and(|e| e.detail.contains(needle))
+    }
+
+    /// **EP 入口点的声明面校验**（2026-12-17 复核）：`rank_plan_zeroed` /
+    /// `dispatch_zeroed` 原先是没有门的空壳 —— 误用不会在组装期炸，而是变成
+    /// 设备侧越界写（`DispatchLayout` 算短缓冲 / rank 核 shared 表截断）。
+    #[test]
+    fn zeroed_route_helpers_reject_bad_declarations() {
+        let ids = TensorOps::from_host(Dtype::F32, vec![4], &f32b(&[0.0, 1.0, 0.0, 1.0]));
+        let w = TensorOps::from_host(Dtype::F32, vec![4], &f32b(&[1.0, 0.5, 0.5, 0.5]));
+        let ids16 = TensorOps::from_host(Dtype::F16, vec![4], &vec![0u8; 8]);
+        // dtype 错
+        let (d, o) = rank_plan_zeroed(&ids16, &w, 2, 4, 2);
+        assert!(d.is_poisoned() && o.is_poisoned());
+        assert!(has_err(&d, "F32"), "{:?}", d.err);
+        // slots 不是 top_k 整倍
+        let (d, _) = rank_plan_zeroed(&ids, &w, 2, 4, 3);
+        assert!(d.is_poisoned() && has_err(&d, "整倍"), "{:?}", d.err);
+        // rank 核 shared 表上限 64
+        let ids66 = TensorOps::from_host(Dtype::F32, vec![66], &f32b(&vec![0.0; 66]));
+        let w66 = TensorOps::from_host(Dtype::F32, vec![66], &f32b(&vec![1.0; 66]));
+        let (d, _) = rank_plan_zeroed(&ids66, &w66, 2, 66, 2);
+        assert!(d.is_poisoned() && has_err(&d, "> 64"), "{:?}", d.err);
+        // dispatch_zeroed：off 形状错 ⇒ 毒化（不再直接把短 off 交给核）
+        let inv = TensorOps::from_host(Dtype::U32, vec![4], &[0u8; 16]);
+        let off_bad = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, 4.0]));
+        let out = dispatch_zeroed(&ids, &w, &off_bad, &inv, 2, 4, 2);
+        assert!(out.is_poisoned() && has_err(&out, "off"), "{:?}", out.err);
+        // 合法声明不毒化
+        let off_ok = TensorOps::from_host(Dtype::F32, vec![3], &f32b(&[0.0, 2.0, 4.0]));
+        let out = dispatch_zeroed(&ids, &w, &off_ok, &inv, 2, 4, 2);
+        assert!(!out.is_poisoned(), "{:?}", out.err);
     }
 
     #[test]

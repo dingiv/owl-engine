@@ -61,7 +61,7 @@ fn table() -> &'static BTreeMap<String, Resource> {
     static T: OnceLock<BTreeMap<String, Resource>> = OnceLock::new();
     T.get_or_init(|| {
         // ① 退役 env:响亮拒(不静默忽略 —— 旧脚本设了 env 却走清单会静默换资源)
-        if let Some(msg) = retired_env_error(|k| std::env::var_os(k).is_some()) {
+        if let Some(msg) = retired_env_error(crate::env_reader::flag) {
             panic!("{msg}");
         }
         // ② 清单(缺 = 空表)

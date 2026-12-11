@@ -202,8 +202,9 @@ impl<D: DeviceClient> Engine<D> {
                         is_last,
                     } => {
                         if owl_shared::env_reader::flag("OWL_QWEN4_NANPROBE") {
-                            eprintln!(
-                                "[nanprobe] dispatch Prefill t={} base={base} last={is_last}",
+                            owl_shared::log_debug!(
+                                "nanprobe",
+                                "dispatch Prefill t={} base={base} last={is_last}",
                                 chunk_ids.len()
                             );
                         }
@@ -226,8 +227,9 @@ impl<D: DeviceClient> Engine<D> {
                         grew,
                     } => {
                         if owl_shared::env_reader::flag("OWL_QWEN4_NANPROBE") {
-                            eprintln!(
-                                "[nanprobe] dispatch Decode token={token} pos={pos} slot={kv_slot}"
+                            owl_shared::log_debug!(
+                                "nanprobe",
+                                "dispatch Decode token={token} pos={pos} slot={kv_slot}"
                             );
                         }
                         let saved = self.device.dev.phase();

@@ -123,14 +123,14 @@ fn drain_once(st: &State) {
     st.batches.fetch_add(1, Ordering::Relaxed);
     // **顺序落盘**（2026-12-05 L4）：drain 线程每 50ms 把本批按时间序追加到文件
     // —— 不依赖 stop() 是否被调用（进程被 kill 也留得下）。
-    if std::env::var_os("OWL_CUPTI").is_some() {
+    if owl_shared::env_reader::flag("OWL_CUPTI") {
         use std::io::Write as _;
         let mut rows: Vec<_> = batch.clone();
         rows.sort_by_key(|r| r.start_ns);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("/tmp/owl-cupti-order.txt")
+            .open(owl_shared::probe_io::probe_path("owl-cupti-order.txt"))
         {
             for r in &rows {
                 let _ = writeln!(
@@ -233,8 +233,9 @@ pub fn dump_ordered(tag: &str) {
     let mut rows: Vec<KernRec> = v.clone();
     rows.sort_by_key(|r| r.start_ns);
     for r in rows {
-        eprintln!(
-            "[cupti] {tag} start={} dur={} s{} g{} {}",
+        owl_shared::log_info!(
+            "cupti",
+            "{tag} start={} dur={} s{} g{} {}",
             r.start_ns,
             r.end_ns.saturating_sub(r.start_ns),
             r.stream_id,

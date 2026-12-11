@@ -373,8 +373,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 必须与**当步真 ctx** 对应(实测症状:输出 64 个空 token)。
         // 条件 = 档位在场 + 本图确实带 FI 输入槽(臂身份自证,不猜)。
         let fi_bake = self.boot.cfg.knobs.fi_plan_bake;
-        // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：跨 turn 对比逐层状态，定位首个分歧层。
-        if let Some(_t) = std::env::var_os("OWL_DIAG_LAYER_FNV") {
+        // **诊断面**（`[probes] layer_fnv`，默认关）：跨 turn 对比逐层状态，定位首个分歧层。
+        if self.boot.probes.layer_fnv {
             let act = self.ingress.active_turn()?;
             if act.out.len() == 1 {
                 let tag = format!("T{}", act.id);
@@ -451,9 +451,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 link.recv_all(last.graphs.session.face_mut(), &dsts, 1).await?;
                 t_ho_h += t_h.elapsed();
             }
-            // **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：段间 h = 首段末层输出，
+            // **诊断面**（`[probes] layer_fnv`，默认关）：段间 h = 首段末层输出，
             // 跨轮对比定位首个分歧层。批量档下改成搬完之后逐流回读（只读不写叶）。
-            if std::env::var_os("OWL_DIAG_LAYER_FNV").is_some() {
+            if self.boot.probes.layer_fnv {
                 let act = self.ingress.active_turn()?;
                 if act.out.len() == 1 {
                     for (i, dst) in dsts.iter().enumerate() {
@@ -463,7 +463,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             .face_mut()
                             .dtoh_at(dst, 0, &mut buf)
                             .await?;
-                        let p = format!("/tmp/kdbg/h{}-T{}.bin", i, act.id);
+                        let p = crate::probe_dump::probe_path_in(
+                            "kdbg",
+                            &format!("h{}-T{}.bin", i, act.id),
+                        )
+                        .map_err(|e| ModelError::Msg(format!("probe 目录: {e}")))?;
                         std::fs::write(&p, &buf)
                             .map_err(|e| ModelError::Msg(format!("probe 落盘 {p}: {e}")))?;
                     }

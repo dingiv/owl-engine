@@ -137,11 +137,14 @@ impl Mlp {
 impl Mlp {
     /// **TP 标记改成"复制"**（2026-12-17；唯一消费者 = Qwen4 的 shared expert）。
     ///
-    /// 装载面已按 `WeightRule::Replicate` 声明/装载（两 rank 各持整份），
-    /// 而 `Linear::new` 的标记来自**键名表**（`down_proj` ⇒ `UniformRow`）
-    /// ⇒ 解释器会给共享专家的 down **加 allreduce**，等于两个 rank 各加一遍
-    /// （实测：Qwen4 TP2 的 shared 贡献翻倍 ⇒ 输出整体失真）。
-    /// **标记必须与装载规则同源** —— 这里显式改回 `Replicate`。
+    /// `Linear::new` 的标记来自**键名表**（`down_proj` ⇒ `UniformRow`）⇒ 解释器
+    /// 会给共享专家的 down **加 allreduce**，等于两个 rank 各加一遍（实测：
+    /// Qwen4 TP2 的 shared 贡献翻倍 ⇒ 输出整体失真）。
+    ///
+    /// **本方法是 shared expert 规则的唯一出处**：改 `Linear.tp_role` 同时决定
+    /// ①解释器的 AR 判定、②`Linear::layout` 反推的装载规则
+    /// （`rule=Some(tp_role)`，见 `Linear::layout` 的「层声明的规则覆盖」）。
+    /// 组合层（`SparseMoe::layout`）**不要**再外挂 `.with_rule(Replicate)`。
     pub fn with_replicated_tp(mut self) -> Self {
         let rule = crate::plan::rules::WeightRule::Replicate;
         if let Some(g) = self.gate_proj.take() {
@@ -387,12 +390,64 @@ impl Loadable for Mlp {
 mod tests {
     use super::*;
     use crate::module::QuantPlan;
+    use crate::plan::rules::WeightRule;
     use crate::tensor::Dtype;
     use crate::testkit::{
         assert_close, f32b, harvest, hf_python, parity_enabled, skip_note, st_read, st_write,
         tmp_path, Src,
     };
     use std::collections::HashMap;
+
+    /// **shared expert 的 TP 规则 = 单源**（2026-12-17 复核）：
+    /// `with_replicated_tp()` 只改 `Linear.tp_role` 一处 —— 运行面的 AR 判定
+    /// 与装载面的 `Want.rule` 都必须从它派生。少了任何一面就是上一轮
+    /// 「shared down 被 AR ⇒ 贡献翻倍」的回归。
+    #[test]
+    fn replicated_tp_declares_replicate_on_both_faces() {
+        let ctx = crate::module::LoaderCtx {
+            dtype: Dtype::F16,
+            ..Default::default()
+        };
+        for merged in [false, true] {
+            let build = || {
+                if merged {
+                    Mlp::new_merged(16, 8, QuantPlan::F16)
+                } else {
+                    Mlp::new(16, 8, QuantPlan::F16)
+                }
+            };
+            // 默认档：装载规则归键表（无覆盖）；运行规则 = 键表默认。
+            let plain = build();
+            let ops = Loadable::layout(&plain, &ctx);
+            assert!(!ops.wants().is_empty(), "merged={merged}: Mlp 必须有 want");
+            assert!(
+                ops.wants().iter().all(|w| w.rule.is_none()),
+                "merged={merged}: 未显式声明的 Mlp 不该带规则覆盖"
+            );
+            assert_ne!(plain.down_proj.tp_rule(), WeightRule::Replicate);
+            // 复制档：两面都必须是 Replicate。
+            let repl = build().with_replicated_tp();
+            let ops = Loadable::layout(&repl, &ctx);
+            for w in ops.wants() {
+                assert_eq!(
+                    w.rule,
+                    Some(WeightRule::Replicate),
+                    "merged={merged}: want {} 的装载规则没跟 tp_role 同源",
+                    w.key
+                );
+            }
+            let _ = repl.gate_proj.as_ref().map(|l| {
+                assert_eq!(l.tp_rule(), WeightRule::Replicate, "gate_proj 运行规则");
+            });
+            let _ = repl.up_proj.as_ref().map(|l| {
+                assert_eq!(l.tp_rule(), WeightRule::Replicate, "up_proj 运行规则");
+            });
+            let _ = repl.gate_up.as_ref().map(|l| {
+                assert_eq!(l.tp_rule(), WeightRule::Replicate, "gate_up_proj 运行规则");
+            });
+            assert_eq!(repl.down_proj.tp_rule(), WeightRule::Replicate);
+        }
+    }
 
     /// **合并 gate|up 验收门（GPU + 真检查点）**：同一条真实 shared expert，
     /// 两条路径对拍 ——

@@ -289,7 +289,7 @@ fn run_case(args: &Args, case: &Case, pid: u32) -> Result<ScenarioReport, String
     let second_started = Arc::new(AtomicBool::new(false));
     let mon_state = Arc::new(Mutex::new(Monitor::default()));
     // 环境变量只读一次（原来在 20Hz 采样循环里每拍查一次）。
-    let dp_debug = std::env::var_os("OWL_DP_DEBUG").is_some();
+    let dp_debug = owl_shared::env_reader::flag("OWL_DP_DEBUG");
 
     let monitor = {
         let stop = Arc::clone(&stop);

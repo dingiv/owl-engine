@@ -221,8 +221,9 @@ pub async fn assemble(
             spec.step_gate.us,
             spec.step_gate.every,
         );
-        eprintln!(
-            "[boot] 调试门已武装:mode={} interval={}(ms={} us={}) every={}(状态面 GET /debug/step;发步 POST /debug/step/release/<n>)",
+        owl_shared::log_info!(
+            "boot",
+            "调试门已武装:mode={} interval={}(ms={} us={}) every={}(状态面 GET /debug/step;发步 POST /debug/step/release/<n>)",
             spec.step_gate.mode.name(),
             if spec.step_gate.us > 0 {
                 format!("{}us", spec.step_gate.us)
@@ -370,8 +371,9 @@ fn vram_phase(tag: &str, info: Result<(u64, u64)>, last: &mut Option<u64>) {
         Ok((free, total)) => {
             let used = total.saturating_sub(free);
             let delta = last.map(|p| used as i64 - p as i64).unwrap_or(0);
-            eprintln!(
-                "[vram-phase] {tag}: used={:.1}MiB free={:.1}MiB delta={:+.1}MiB live={:.1}MiB",
+            owl_shared::log_info!(
+                "vram-phase",
+                "{tag}: used={:.1}MiB free={:.1}MiB delta={:+.1}MiB live={:.1}MiB",
                 used as f64 / 1048576.0,
                 free as f64 / 1048576.0,
                 delta as f64 / 1048576.0,
@@ -379,7 +381,9 @@ fn vram_phase(tag: &str, info: Result<(u64, u64)>, last: &mut Option<u64>) {
             );
             *last = Some(used);
         }
-        Err(e) => eprintln!("[vram-phase] {tag}: 查询失败({e})"),
+        Err(e) => owl_shared::log_info!(
+                      "vram-phase",
+                      "{tag}: 查询失败({e})"),
     }
 }
 
@@ -442,8 +446,9 @@ async fn assemble_pipeline(
     }
     let stage_first = StageRange::new(0, k)?;
     let stage_last = StageRange::new(k, l - k)?;
-    eprintln!(
-        "[pp] layer split: layers 0-{} (ord {}) + {}-{} (ord {})",
+    owl_shared::log_info!(
+        "pp",
+        "layer split: layers 0-{} (ord {}) + {}-{} (ord {})",
         k - 1,
         ord[0],
         k,

@@ -238,7 +238,7 @@ pub fn configure(cfg: FlashinferCfg) -> Result<(), crate::contract::OpError> {
     }
     // 原生 FP8 MMA 只在 arch-sm89/120 构建里有设备符号；运行期 arch 由引擎
     // 投影，二者不一致 = 配置/构建错配，响亮拒（不回退到“看起来能用”）。
-    if cfg.fp8_native && !cfg!(any(feature = "arch-sm89", feature = "arch-sm120")) {
+    if cfg.fp8_native && !cfg!(owl_fi_fp8mma) {
         return Err(crate::contract::OpError::Contract {
             op: PREFILL_FI.into(),
             field: "fp8_native",
@@ -332,7 +332,7 @@ extern "C" {
     ) -> i32;
 
     /// **40/50 系原生 FP8 MMA 专用 plan**（arch-sm89/120 构建；force CTA16，split 沿用上游）
-    #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+    #[cfg(owl_fi_fp8mma)]
     pub fn owl_fi_prefill_plan_fp8mma(
         float_ws: *mut c_void,
         float_ws_size: usize,
@@ -430,7 +430,7 @@ extern "C" {
 
     /// **40/50 系原生 FP8 MMA**(2026-11-04;arch-sm89/120 构建)
     /// Q 已是 e4m3 的 paged prefill。参数表与 `owl_fi_prefill_run_fp8kv` 逐字相同。
-    #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+    #[cfg(owl_fi_fp8mma)]
     pub fn owl_fi_prefill_run_fp8mma(
         q_ptr: *const c_void,
         k_data: *const c_void,
@@ -458,7 +458,7 @@ extern "C" {
     ) -> i32;
 
     /// **Q f16 → e4m3**（原生 FP8 MMA 前置）
-    #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+    #[cfg(owl_fi_fp8mma)]
     pub fn owl_fi_quant_f16_to_fp8(
         src: *const c_void,
         dst: *mut c_void,

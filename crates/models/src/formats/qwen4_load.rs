@@ -89,6 +89,11 @@ pub fn open_qwen4_source_sharded(
     // `Qwen4BankSource` 交付，它的分片轴是 FF 维（`new_sharded`），没有专家
     // 窗口面；cfg 带了窗口（TP）却走目录档 ⇒ 响亮拒（不静默按全量 E 装载，
     // 那会让 off 的 bin 数与 bank 错位）。
+    //
+    // ⚠️ 本函数的所有现有调用点传的都是**未分片**的 `full` cfg
+    // （`Qwen4BankSource::new_sharded` 要 full 的 `intermediate`），所以这条
+    // 检查目前**从不触发**；真正的首道拒在 `load_qwen4_dir_impl` 建 model 之前。
+    // 保留它 = 给将来「直接拿分片 cfg 开门」的新调用点一张网（别删）。
     if geom.local_experts != geom.experts {
         return Err(ModelError::Msg(format!(
             "Qwen4 loader: 目录档的专家窗口（EP）未接线（窗口 [{}, +{}) / 全局 E={}）——\
@@ -486,6 +491,11 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
         quant: mtp_quant,
         experts: cfg.text.moe.num_experts,
         slots: cfg.text.moe.num_experts, // K=E：全驻留
+        // **MTP 的槽序 = 专家序**（2026-12-17 复核）：`..base.clone()` 会把
+        // trunk 的 `ranks`（profile）带进来，而 K=E 运行面按 expert id 直接
+        // 寻址槽 bank ⇒ 播种按热度序 = 读错专家（只伤草稿 AL，不伤最终文本，
+        // 但仍是静默错）。MTP 全驻留，热度放置没有意义 ⇒ 显式清掉。
+        rank: None,
         ring_slots: 0,
         adaptive: crate::layers::moe::paged::AdaptiveCfg {
             enabled: false,
@@ -621,6 +631,22 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     }
     let t_all = std::time::Instant::now();
     let local_cfg = cfg.sharded(ctx.slice_id, ctx.shard)?;
+    // **目录档的专家窗口（EP）未接线**（2026-12-17 复核）：
+    //
+    // `sharded()` 把 MoE 的切分轴定成「专家号」（`local_experts=E/world`），
+    // 但目录档的 bank 由 `Qwen4BankSource` 交付，它的分片轴是 **FF 维**、
+    // 没有专家窗口面。以前这个拒在 `Qwen4Model::new` 里以
+    // 「PagedSpec.experts 256 ≠ 本地窗口 128（EP）」的形式报出来（理由错位，
+    // 且已经白读了一遍 profile）；这里在**建 model 之前**用真实原因拒。
+    if paged.is_some() && local_cfg.text.moe.local_experts != cfg.text.moe.num_experts {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 loader: 目录档的专家窗口（EP）未接线（窗口 [{}, +{}) / 全局 E={}）——\
+             TP 档请用 `format = gguf`（GGUF 由 `Qwen4GgufSource` 自担专家窗口）",
+            local_cfg.text.moe.expert_base,
+            local_cfg.text.moe.local_experts,
+            cfg.text.moe.num_experts
+        )));
+    }
     let paged_for_mtp = paged.clone();
     let mut model = match paged {
         Some(spec) => {
@@ -696,8 +722,9 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     };
     if ctx.debug_tap {
         // 装载三段账（2026-12-06 装载性能）：model 构造 / 源索引 / 权重 eval_load。
-        eprintln!(
-            "[load-outer] model={:.2}s source_index={:.2}s eval_load={:.2}s",
+        owl_shared::log_info!(
+            "load-outer",
+            "model={:.2}s source_index={:.2}s eval_load={:.2}s",
             t_model.as_secs_f32(),
             (t_src - t_model).as_secs_f32(),
             (t_all.elapsed() - t_src).as_secs_f32()

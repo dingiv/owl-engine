@@ -1447,16 +1447,6 @@ pub(crate) struct GdnBank {
 }
 
 /// **草稿 / 投机户**:MTP、DFlash2 与 spec 回滚缓冲(与主池互斥/伴随 spec 模式)。
-/// Qwen4 MTP 草稿层的 QSA 持久 cache（与主模型 `QsaBank` 同语义，单序列）。
-pub(crate) struct MtpQsaBank {
-    /// compressed group keys `[mtp_pages, page/compress, 1, 128]` F16。
-    pub compressed: BlockN,
-    /// 跨步 raw K tail `[1, 3, 128]` F16。
-    pub carry: BlockN,
-    /// carry 有效行数 `[1]` U32。
-    pub carry_len: BlockN,
-}
-
 pub(crate) struct DraftBank {
     /// spec 快照(E5-M2:投机轮回滚缓冲;`OWL_SPEC_DEPTH>0` 时分配)
     /// **spec 状态缓冲（单套多槽矩阵，2026-11-27 verify-split）**：
@@ -1469,9 +1459,11 @@ pub(crate) struct DraftBank {
     /// **最终 query replay** 的 GDN 回滚缓冲(`[kvmem].query_replay`)。
     replay_snap: Option<SpecSnapBuf>,
     /// MTP 草稿链 KV 池(E5-M2b;独立页池,1 层)
+    ///
+    /// 草稿层的 **QSA cache** 不在这里:唯一产地 = `StatePool::qsa_mtp`
+    /// (`qsa_mtp_cache()`;2026-12-18 clean-code 轮删掉了本结构里那份影子分配 ——
+    /// 它与前者同语义、却无读者,还在按写死的 `compress=4/idx_dim=128` 占显存)。
     mtp_kvs: Option<KvBlocks>,
-    /// **MTP 草稿层的 QSA cache**（仅 Qwen4 自带 MTP；1 层）。
-    mtp_qsa: Option<MtpQsaBank>,
     /// MTP 池物理页数(ring = 固定容量;线性 = `geom.nb`)
     mtp_pages: usize,
     /// DFlash2 草稿 KV 池(E5-DF2;独立页池,5 层草稿几何 8/128)。
@@ -2215,28 +2207,6 @@ impl StatePool {
             block_leaf_dt(&mk.k_cache.0, self.k_shape(), self.geom.dims.dtype),
             block_leaf_dt(&mk.v_cache.0, self.v_shape(), self.geom.dims.dtype),
         ))
-    }
-
-    /// **Qwen4 MTP 草稿层的 QSA cache 叶子**（None = 非 Qwen4 MTP）。
-    pub(crate) fn mtp_qsa_cache(&self) -> Option<owl_models::layers::qwen4_qsa::QsaLayerCache> {
-        let b = self.draft.mtp_qsa.as_ref()?;
-        Some(owl_models::layers::qwen4_qsa::QsaLayerCache {
-            compressed: block_leaf_dt(
-                &b.compressed.0,
-                vec![self.draft.mtp_pages, self.geom.page / 4, 1, 128],
-                Dtype::F16,
-            ),
-            carry: block_leaf_dt(&b.carry.0, vec![1, 3, 128], Dtype::F16),
-            carry_len: block_leaf_dt(&b.carry_len.0, vec![1], Dtype::U32),
-        })
-    }
-
-    /// **MTP 草稿 QSA 的 gmax**（单请求可见 group 上界，smem 门）。
-    pub(crate) fn mtp_qsa_gmax(&self) -> Option<usize> {
-        self.draft.mtp_qsa.as_ref()?;
-        let rows = self.draft.mtp_pages * (self.geom.page / 4);
-        let by_ctx = self.geom.nb * self.geom.page / 4;
-        Some(rows.min(by_ctx))
     }
 
     /// v2 scratch 叶子(None = legacy;引擎按步注入 ctx.attn_v2)
@@ -3529,8 +3499,9 @@ impl<'a> AllocCtx<'a> {
             (Some(cap), Some(m)) => {
                 let pool_mib = pool_tokens as u64 * per_tok.total() as u64 / (1 << 20);
                 let pct = 100.0 * plan.seq_tokens as f64 / m.max(1) as f64;
-                eprintln!(
-                    "[ctx-max] per_tok={}B(主池 {} + 草稿 {} + MTP 链 {}) ⇒ 预算 cap={} tok \
+                owl_shared::log_info!(
+                    "ctx-max",
+                    "per_tok={}B(主池 {} + 草稿 {} + MTP 链 {}) ⇒ 预算 cap={} tok \
                      − 瞬态 {} MiB({} tok) ⇒ **本档可服务 ctx ≈ {} tok**(不含瞬态的纯预算上限 {});\
                      当前 max_context_length={}(占 {:.0}%)⇒ 池 {} tok / {} MiB{}",
                     per_tok.total(),
@@ -3549,14 +3520,16 @@ impl<'a> AllocCtx<'a> {
                     if plan.pool_auto { "(自动)" } else { "(手写)" }
                 );
                 if plan.seq_tokens + page_align > m {
-                    eprintln!(
-                        "[ctx-max] ⚠️ max_context_length 已到算式上限(剩 {} tok;再大要降 per_tok / 降 prefill_chunk(瞬态随之变小) 或加卡)",
+                    owl_shared::log_info!(
+                        "ctx-max",
+                        "⚠️ max_context_length 已到算式上限(剩 {} tok;再大要降 per_tok / 降 prefill_chunk(瞬态随之变小) 或加卡)",
                         m.saturating_sub(plan.seq_tokens)
                     );
                 }
             }
-            _ => eprintln!(
-                "[ctx-max] 显存治理禁用(vram_budget=0 或 total 未知)⇒ 池按 max_context_length={} tok 分配(自动档无上限校验)",
+            _ => owl_shared::log_info!(
+                     "ctx-max",
+                     "显存治理禁用(vram_budget=0 或 total 未知)⇒ 池按 max_context_length={} tok 分配(自动档无上限校验)",
                 plan.seq_tokens
             ),
         }
@@ -3697,8 +3670,9 @@ fn pool_cap(
     // 它的输入与产出(含主干 `PoolFixedTerms`/`PoolTokenTerms` 的分解),免得再靠猜。
     // 用 `eprintln!`(取证行惯例):`log_*` 在无 `log` feature 的构建里被编译剔除,
     // 而本行必须在探针/测试里可见。
-    eprintln!(
-            "[vram-gov] total={:.2}G free={:.2}G target={:.0}% reserve={}M fixed_after={:.2}G[{}](+scratch 未计: attn_v2/xqa/fi 表/bt) live={:.2}G(引擎账;仅参考;ranks={}) per_tok={}B[{}] ⇒ budget={:.2}G cap={} tok(manual={})",
+    owl_shared::log_info!(
+        "vram-gov",
+        "total={:.2}G free={:.2}G target={:.0}% reserve={}M fixed_after={:.2}G[{}](+scratch 未计: attn_v2/xqa/fi 表/bt) live={:.2}G(引擎账;仅参考;ranks={}) per_tok={}B[{}] ⇒ budget={:.2}G cap={} tok(manual={})",
             vram_total as f64 / 1073741824.0,
             plan.vram.free as f64 / 1073741824.0,
             plan.vram_budget * 100.0,
@@ -4246,20 +4220,6 @@ impl DraftBank {
         } else {
             None
         };
-        // **Qwen4 MTP 的 QSA cache**（compressed + carry；1 层单序列）。
-        // 几何：每页 page/4 个 group 行（compress=4），indexer dim=128。
-        let mtp_qsa = if mtp && paged && plan.mtp_qsa {
-            const COMPRESS: usize = 4;
-            const IDX_DIM: usize = 128;
-            let rows = mtp_pages * (page / COMPRESS);
-            Some(MtpQsaBank {
-                compressed: zero_block_dt(face, rows * IDX_DIM, Dtype::F16, "mtp.qsa.comp").await?,
-                carry: zero_block_dt(face, 3 * IDX_DIM, Dtype::F16, "mtp.qsa.carry").await?,
-                carry_len: zero_block_dt(face, 1, Dtype::U32, "mtp.qsa.carrylen").await?,
-            })
-        } else {
-            None
-        };
         // DFlash2 草稿池(E5-DF2):5 层 × 草稿几何(8 KV 头 × hd128;
         // z-lab 检查点家族定形),容量同 pool_tokens。仅 paged。
         // dtype = BF16(E5-DF3 同日十四;草稿路径 BF16 全程,独立于目标池
@@ -4356,7 +4316,6 @@ impl DraftBank {
             spec_snap,
             replay_snap,
             mtp_kvs,
-            mtp_qsa,
             mtp_pages,
             dflash_kvs,
             bt_mtp,

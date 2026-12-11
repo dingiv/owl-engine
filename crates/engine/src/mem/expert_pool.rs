@@ -35,11 +35,6 @@ use owl_models::layers::moe::ExpertBankTensors;
 use owl_models::module::WeightSource;
 use owl_models::TensorOps;
 
-/// 一层的 host 段字节数（同形段复用同一函数）。
-fn part_bytes(rows: usize, cols: usize, dtype: Dtype) -> usize {
-    rows * cols * dtype.size_bytes()
-}
-
 fn scale_shape(rows: usize, cols: usize) -> (usize, usize) {
     (rows.div_ceil(F8_SCALE_BLOCK), cols.div_ceil(F8_SCALE_BLOCK))
 }
@@ -227,6 +222,62 @@ fn slot_staging(addr: u64, part: usize, k: usize, rank: Option<&[u32]>) -> Vec<u
     }
 }
 
+/// **profile 的层行校验**（2026-12-17 复核）。
+///
+/// `rank[l]` 是「槽序 = 热度序」的专家号列表：`slot_staging` 按它算 host 偏移
+/// （`addr + ex*part`），`build_state` 按它写 `res_slot[ex]` ⇒ 值越界 = **host
+/// 越界读 + Rust 越界索引**（不是静默降级）。行短于 K、或前 K 个里有重复
+/// （两个槽指向同一专家 ⇒ 另一个 expert 永远无槽）也必须响亮拒。
+fn check_rank_row(
+    row: &[u32],
+    e: usize,
+    k: usize,
+    layer: Option<usize>,
+) -> Result<(), ModelError> {
+    let at = match layer {
+        Some(l) => format!("层 {l} "),
+        None => String::new(),
+    };
+    if row.len() < k {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts: {at}profile 只给 {} 个专家号 < K={k}",
+            row.len()
+        )));
+    }
+    let mut seen = vec![false; e];
+    for (s, &ex) in row.iter().take(k).enumerate() {
+        if ex as usize >= e {
+            return Err(ModelError::Msg(format!(
+                "Paged Experts: {at}槽 {s} 的 profile 专家号 {ex} 越界（本 bank E={e}）——\
+                 STRP 的专家号必须是**全局 id**；EP 窗口档要在读入时减 expert_base"
+            )));
+        }
+        if seen[ex as usize] {
+            return Err(ModelError::Msg(format!(
+                "Paged Experts: {at}profile 专家号 {ex} 重复（槽序必须是前 K 个互异专家）"
+            )));
+        }
+        seen[ex as usize] = true;
+    }
+    Ok(())
+}
+
+/// **`profile`(rank) × K=E = 语义矛盾**（2026-12-17 复核）：`rank` 的语义是
+/// 「槽 s ← 专家 r[s]」（`slot_staging` 按它播种），而 **K=E 全驻留分支不走
+/// plan/slot_ids**（`routed_forward_paged_impl` 的 all_resident 臂）——它把
+/// `off` 的 expert bin 直接当槽号寻址 bank ⇒ 槽序被置换 = **读到别人的专家**
+/// （静默错值）。`rank` 只对 K<E 搬页档有意义。
+fn check_rank_needs_paging(spec: &PagedSpec) -> Result<(), ModelError> {
+    if spec.rank.is_some() && spec.slots == spec.experts {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts: profile(rank) 只在 K<E 搬页档有意义（得 K=E={}：全驻留按 \
+             expert id 直接寻址槽 bank，槽序被热度档置换会读错专家）",
+            spec.experts
+        )));
+    }
+    Ok(())
+}
+
 /// 每层驻留状态（U32；res_slot/res_expert 初始 = 恒等，其余零）。
 async fn build_state<D: DeviceClient>(
     face: &mut D,
@@ -235,6 +286,9 @@ async fn build_state<D: DeviceClient>(
     k: usize,
     rank: Option<&[u32]>,
 ) -> Result<PagedState, ModelError> {
+    if let Some(r) = rank {
+        check_rank_row(r, e, k, None)?;
+    }
     let res_slot = face.alloc(Dtype::U32, e, &tag("state.res_slot")).await?;
     // expert → slot（u32::MAX = 不在槽里）；expert → 槽的顺序由 rank 决定。
     let mut res_slot_v: Vec<u32> = vec![u32::MAX; e];
@@ -309,6 +363,22 @@ pub(crate) async fn build_qwen4_paged<D: DeviceClient>(
         return Err(ModelError::Msg(format!(
             "Paged Experts: slots {k} > experts {e}"
         )));
+    }
+    check_rank_needs_paging(&spec)?;
+    // **profile 的层数必须与本次装载的层表同尺**（2026-12-17 复核）：
+    // `build_*` 用 `spec.rank[l]` 的 **段内局部 l** 取行 —— 层切档（PP）下
+    // 会把热度档第 0..n 行贴到末段（绝对层号 20..40）的层上，**静默错位**。
+    // 段档的 profile 尚未接线（行号应带 layer_base），这里先响亮拒。
+    if let Some(r) = &spec.rank {
+        if r.len() != t.num_hidden_layers {
+            return Err(ModelError::Msg(format!(
+                "Paged Experts: profile 给 {} 层 ≠ 本次装载 {} 层（层切/段档的 profile 未接线：\
+                 行号必须按绝对层号取；单卡档请给全 {} 层）",
+                r.len(),
+                t.num_hidden_layers,
+                full.text.num_hidden_layers
+            )));
+        }
     }
     let src = open_qwen4_source_sharded(dir, full, slice.0, slice.1)?;
     match spec.quant {
@@ -392,6 +462,7 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     let h = t.hidden_size;
     let i = t.moe.intermediate_size;
     let (e, k) = (spec.experts, spec.slots);
+    check_rank_needs_paging(&spec)?;
     // **专家窗口（EP；2026-12-17）**：bank 只装 `[lo, lo+e)` 这一段（GGML 的
     // expert 是最外维 ⇒ 一段连续字节）。`e` = **本地**专家数；`t.moe.num_experts`
     // 仍是文件事实（全局），bank 的槽号 = `全局 id − lo`。
@@ -502,14 +573,32 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
             cpu_share: None,
         });
     }
-    // 分相直出（测试构建里 `log_info!` 被编译期剔除 ⇒ 装载账必须 eprintln）
-    eprintln!(
-        "[gguf-bank{}] {} 层 × 窗口[{lo},+{e})（全局 E{e_full}）→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
-         · state {t_state:.2}s · map {t_map:.2}s",
+    // 分相账：数值同时进 metrics（`--perf-dump` 可聚合），人读一行走 `log_info!`
+    // （2026-12-18 clean-code 轮：原实现以"测试构建没有 log feature"为由直写 stderr，
+    //  代价是生产 boot 账绕过级别/tag/落盘）。
+    for (name, secs) in [
+        ("alloc", t_alloc),
+        ("htod", t_htod),
+        ("state", t_state),
+        ("map", t_map),
+    ] {
+        crate::exec::mrec(
+            &format!("loader.gguf.bank.{name}"),
+            std::time::Duration::from_secs_f64(secs),
+        );
+    }
+    // tag 带层身份（`.mtp0` 这类后缀），与历史 `[gguf-bank.mtp0]` 前缀保持一致。
+    let bank_tag = format!(
+        "gguf-bank{}",
         match mtp_layer {
             Some(l) => format!(".mtp{l}"),
             None => String::new(),
-        },
+        }
+    );
+    owl_shared::log_info!(
+        &bank_tag,
+        "{} 层 × 窗口[{lo},+{e})（全局 E{e_full}）→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
+         · state {t_state:.2}s · map {t_map:.2}s",
         out.len(),
         slot_total as f64 / (1u64 << 30) as f64
     );
@@ -532,6 +621,9 @@ pub(crate) async fn build_qwen4_mtp_paged<D: DeviceClient>(
     spec: PagedSpec,
     slice: (usize, usize),
 ) -> Result<PagedRuntime, ModelError> {
+    // MTP bank 恒 K=E（一张 3D 张量）：带 rank 的 spec 会按热度序播种槽，
+    // 而运行面按 expert id 寻址 ⇒ 静默错专家。构造期就拒。
+    check_rank_needs_paging(&spec)?;
     let src = open_qwen4_source_sharded(dir, full, slice.0, slice.1)?;
     match spec.quant {
         PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => {
@@ -577,10 +669,6 @@ async fn build_fp8<D: DeviceClient>(
     let mut out = Vec::with_capacity(layers);
     let mut host_total = 0usize;
     let mut slot_total = 0usize;
-    // **装载分相计时**（2026-12-07）：bank 装载曾是 83 s 的黑盒（单卡）；
-    // 分相落日志 ⇒ 每次启动都能回答"时间去哪了"。四相互斥、累加即总账。
-    let (mut t_host, mut t_seed, mut t_probe, mut t_state) = (0f64, 0f64, 0f64, 0f64);
-
     for l in 0..layers {
         let tag = |what: &str| format!("paged.{what}.{l}");
         // ── host store（6 段；直写检查点，不经设备）──
@@ -655,6 +743,9 @@ async fn build_fp8<D: DeviceClient>(
 
         // ── seed：K 个槽（`profile` ⇒ 按热度；否则前 K 个 expert）──
         let rank_l = spec.rank.as_ref().map(|r| r[l].as_slice());
+        if let Some(r) = rank_l {
+            check_rank_row(r, e, k, Some(l))?;
+        }
         // ⚠️ `slot_staging(.., part, k, ..)` 的 `part` 是**单 expert**字节数
         // （函数内部再乘 k 拼 K 槽）。三个 scale 段此前传了 `kgs*4`/`kds*4`
         // （已含 k）⇒ 暂存长度 = k²·scale，TP1 首次 boot 即 `htod 越界`
@@ -822,6 +913,9 @@ async fn build_awq<D: DeviceClient>(
     for l in 0..layers {
         let tag = |what: &str| format!("paged.awq.{what}.{l}");
         let rank_l = spec.rank.as_ref().map(|r| r[l].as_slice());
+        if let Some(r) = rank_l {
+            check_rank_row(r, e, k, Some(l))?;
+        }
         // **K=E 且无热度重排** ⇒ host bank 只用于 seed，直种设备、免 pinned store。
         let resident = k == e && rank_l.is_none() && !spec.cpu_share;
         let mut host: Vec<(Bytes, u64)> = Vec::with_capacity(9);
@@ -1054,7 +1148,40 @@ async fn build_awq<D: DeviceClient>(
 
 #[cfg(test)]
 mod pp_bank_tests {
-    use super::gguf_bank_layer_ids;
+    use super::{check_rank_row, gguf_bank_layer_ids};
+
+    /// **profile 行校验**（2026-12-17 复核）：行短 / 值越界 / 重复都必须响亮拒
+    /// —— 三者都会在 `slot_staging` 或 `build_state` 里变成越界访问。
+    #[test]
+    fn profile_rows_are_validated() {
+        assert!(check_rank_row(&[3, 1, 2, 0], 4, 2, Some(0)).is_ok());
+        let err = |row: &[u32], k: usize| {
+            check_rank_row(row, 4, k, Some(9))
+                .expect_err("非法 profile 行必须被拒")
+                .to_string()
+        };
+        for (row, needle) in [
+            (&[0u32][..], "只给 1 个"),
+            (&[0u32, 4][..], "越界"),
+            (&[2u32, 2][..], "重复"),
+        ] {
+            let msg = err(row, 2);
+            assert!(msg.contains(needle), "{needle} 不在 {msg}");
+        }
+    }
+
+    /// **rank × K=E 互斥**（2026-12-17 复核）：K=E 全驻留按 expert id 寻址，
+    /// profile 的「槽 s ← 专家 r[s]」会把它变成错位读。
+    #[test]
+    fn rank_is_rejected_on_all_resident() {
+        use owl_models::layers::moe::paged::PagedSpec;
+        let rank = vec![vec![3u32, 1, 2, 0]];
+        let all = PagedSpec::new(4, 4).unwrap().with_rank(rank.clone());
+        assert!(super::check_rank_needs_paging(&all).is_err());
+        let paged = PagedSpec::new(4, 2).unwrap().with_rank(rank);
+        assert!(super::check_rank_needs_paging(&paged).is_ok());
+        assert!(super::check_rank_needs_paging(&PagedSpec::new(4, 4).unwrap()).is_ok());
+    }
 
     /// **bank 层号必须是绝对区间**（PP M1）：末段从 20 起，不能从 0 起。
     #[test]

@@ -93,13 +93,15 @@ impl<D: DeviceClient> Engine<D> {
             // **73k prompt 前缀复用**（2026-11-26）：GUI agent 每轮重发全量
             // 历史，公共前缀通常 >69k；只 encode 新增后缀。debug 档全量对拍。
             if protocol_ready {
-                // FIXME(2026-12-06, L4 诊断):思考档应从配置来（`[model]
-                // reasoning_effort`），不是 env；先临时读 env 做 A/B（off =
-                // 直接作答，用来把"模型坏"与"在思考"分开）。
-                let effort = std::env::var("OWL_QWEN4_REASONING").ok();
-                let effort = effort
-                    .as_deref()
-                    .and_then(owl_models::protocol::ReasoningEffort::from_str)
+                // 思考档 = **配置缺省**（`chat_template.toml` 的 `reasoning_effort`
+                // 经 server 组装层回填 `knobs.reasoning_effort`；2026-12-18 收 env）。
+                // 这里只服务"引擎自己渲染协议"的单轮路径：多轮 chat 面由服务端
+                // 先渲染模板，请求里的 `reasoning_effort` 覆盖配置缺省。
+                let effort = self
+                    .boot
+                    .cfg
+                    .knobs
+                    .reasoning_effort
                     .unwrap_or(owl_models::protocol::ReasoningEffort::High);
                 self.boot
                     .tok

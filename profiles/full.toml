@@ -395,6 +395,10 @@ mtp_chain_hash = false
 # 窗口轮数·token·饱和轮 / AL / 两条滞回计数 / 动作 / 本轮已耗时）。
 # 只读 host 账，零 dtoh/sync；用来分清「没接通」（零行）与「机制不对」（有行但状态不动）。
 ladder_trace = false
+# 逐层 FNV 定位面（原 `OWL_DIAG_LAYER_FNV` env）：一步末一次性回读每 QSA 层 K 页 /
+# GDN conv_v//rec 行 FNV，并落块表与池原文到 dump 根下 `kdbg/`。跨进程对拍找首个分歧层。
+# 代价 = 每步 O(层×页) dtoh ⇒ 生产恒 false。
+layer_fnv = false
 dflash_walk = "conditional"
 raw_completion = false
 q_dump = ""

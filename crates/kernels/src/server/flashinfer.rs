@@ -15,7 +15,7 @@ use crate::family::flashinfer::{
     owl_fi_prefill_run_fp8kv, FI_FLOAT_WS_BYTES, FI_HOST_STAGING_BYTES, FI_INT_WS_BYTES,
     FI_RAGGED_INT_WS_BYTES,
 };
-#[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+#[cfg(owl_fi_fp8mma)]
 use crate::family::flashinfer::{
     owl_fi_prefill_plan_fp8mma, owl_fi_prefill_run_fp8mma, owl_fi_quant_f16_to_fp8,
 };
@@ -247,7 +247,7 @@ pub struct FiRuntime {
     /// shadow 的 identity 页表(`[0,1,..,pages-1]`;让 FI 读 dense shadow)
     shadow_indices: Option<ScratchBuf>,
     /// **原生 FP8 MMA 的 Q 量化 scratch**(f16 → e4m3;arch-sm89/120 使用)
-    #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+    #[cfg(owl_fi_fp8mma)]
     q8: Option<ScratchBuf>,
 }
 /// 视觉塔 ragged plan 键
@@ -428,7 +428,7 @@ impl Default for FiRuntime {
             fa2_key: None,
             shadow: None,
             shadow_indices: None,
-            #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+            #[cfg(owl_fi_fp8mma)]
             q8: None,
         }
     }
@@ -465,7 +465,7 @@ impl KernelFamily for FiRuntime {
             fa2_key: None,
             shadow: None,
             shadow_indices: None,
-            #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+            #[cfg(owl_fi_fp8mma)]
             q8: None,
         };
         Ok(FamilyGuard::boxed(me))
@@ -690,7 +690,7 @@ impl KernelFamily for FiRuntime {
             }
             (owl_fi_prefill_run as FiRunFn, q, sk, sv, sidx)
         } else if call.fp8mma {
-            #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+            #[cfg(owl_fi_fp8mma)]
             {
                 // 40 系原生 FP8 MMA：Q 先 f16→e4m3（scale=1.0；qk-norm 后 RMS≈1）。
                 let n = call
@@ -721,7 +721,7 @@ impl KernelFamily for FiRuntime {
                 }
                 (owl_fi_prefill_run_fp8mma as FiRunFn, q8, kc, vc, indices)
             }
-            #[cfg(not(any(feature = "arch-sm89", feature = "arch-sm120")))]
+            #[cfg(not(owl_fi_fp8mma))]
             {
                 return Err(OpError::Launch {
                     op: msg.kernel.name.clone(),
@@ -1193,7 +1193,7 @@ impl FiRuntime {
                     stream.cu_stream() as *mut std::ffi::c_void,
                 )
             } else if fp8mma {
-                #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+                #[cfg(owl_fi_fp8mma)]
                 {
                     owl_fi_prefill_plan_fp8mma(
                         float_ws.0 as *mut std::ffi::c_void,
@@ -1218,7 +1218,7 @@ impl FiRuntime {
                         stream.cu_stream() as *mut std::ffi::c_void,
                     )
                 }
-                #[cfg(not(any(feature = "arch-sm89", feature = "arch-sm120")))]
+                #[cfg(not(owl_fi_fp8mma))]
                 {
                     unreachable!("kv_bytes=1 + non-sm89 不走原生 FP8 plan")
                 }
@@ -1466,7 +1466,7 @@ impl FiRuntime {
 
     /// **原生 FP8 MMA 的 Q8 scratch**:按当前 q 元素数分配/复用。
     /// 捕获窗内未预留 ⇒ 结构化拒（不在图里做 cudaMalloc）。
-    #[cfg(any(feature = "arch-sm89", feature = "arch-sm120"))]
+    #[cfg(owl_fi_fp8mma)]
     fn ensure_q8(
         &mut self,
         res: &mut dyn crate::device::DeviceRes,

@@ -332,6 +332,20 @@ impl Qwen4Mtp {
                 runtime.layers.len()
             )));
         }
+        // **spec 等值校验**（2026-12-17 复核；与 `Qwen4Model::attach_paged` 同律）：
+        // bank 的几何/量化/槽数必须与模型构造期声明一致 —— 分家时前向才发现
+        // （`paged.experts != spec.local_experts()` 的毒化）已经太晚。
+        let declared = self.paged_spec().ok_or_else(|| {
+            ModelError::Msg(
+                "Qwen4Mtp::attach_paged: 模型未声明 paged 专家档（new_src 漏传 paged?）".into(),
+            )
+        })?;
+        if runtime.spec != declared {
+            return Err(ModelError::Msg(format!(
+                "Qwen4Mtp::attach_paged: bank 的 PagedSpec 与模型声明不一致（bank {:?} ≠ 声明 {:?}）",
+                runtime.spec, declared
+            )));
+        }
         self.paged = Some(runtime);
         Ok(())
     }

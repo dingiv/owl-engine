@@ -414,9 +414,13 @@ impl GpuServer {
         // （正向捕获）”的闸；回放期 graph_count>0。
         // 只对 COMPUTE 流回放期放开：输入槽与紧随的 GraphLaunch 同流 FIFO。
         // H2D 流/装载面仍保持“写完才回执”的原契约。
+        // **判据补第三条**（2026-12-18 多流审计）：早回执的论证是"紧随其后的
+        // GraphLaunch **同流** FIFO" —— 图发射跟**路由**走。路由在支流时，
+        // 拷贝在 COMPUTE、图在 AUX ⇒ 论证不成立（会读半块），必须回到晚回执。
         let early_ack = !self.ctx().capture_stream()
             && self.ctx().graph_count() > 0
-            && stream_id == crate::state::STREAM_COMPUTE as u8;
+            && stream_id == crate::state::STREAM_COMPUTE as u8
+            && self.ctx().route_is_compute();
         if early_ack {
             if let Some(a) = ack.take() {
                 a.send(Ok(()));
@@ -471,7 +475,6 @@ impl GpuServer {
         {
             return ack.send(Err(e));
         }
-        let t_z = std::time::Instant::now();
         if let Err(e) = self.ctx_mut().wait_zeroing(block, stream_id as u64) {
             return ack.send(Err(e));
         }
@@ -599,17 +602,38 @@ impl GpuServer {
     ) -> Result<std::sync::Arc<cudarc::driver::CudaStream>, ModelError> {
         let compute = self.ctx().stream(STREAM_COMPUTE)?.clone();
         let stream = self.ctx().stream(STREAM_D2H)?.clone();
+        // **要等的流 = COMPUTE ∪ 当前发射路由 ∪ 未合口支流**（2026-12-18 多流审计）。
+        //
+        // 旧实现只等 COMPUTE：路由态（two-wave 把 copy/GEMM 挪到 AUX）下
+        // `Dtoh` 与 AUX 上的写者**没有任何边** ⇒ 读到半成品/上一轮值，且不报错。
+        // 三条流都记一个事件、D2H 逐条等 ⇒ "读之前已发射的一切"都覆盖，
+        // 与"整流 sync"同强度（但仍零 host 阻塞）。
+        let mut targets: Vec<std::sync::Arc<cudarc::driver::CudaStream>> = vec![compute.clone()];
+        let push_unique = |t: std::sync::Arc<cudarc::driver::CudaStream>, v: &mut Vec<_>| {
+            if !v.iter().any(|p| std::sync::Arc::ptr_eq(p, &t)) {
+                v.push(t);
+            }
+        };
+        if let Ok(route) = self.ctx().launch_stream() {
+            push_unique(route, &mut targets);
+        }
+        if let Some(side) = self.ctx().launch_side_stream() {
+            push_unique(side, &mut targets);
+        }
         if self.diag.sync_at(owl_shared::config::sync_bit::DTOH) {
-            compute
-                .synchronize()
-                .map_err(|e| ModelError::Msg(format!("sync: {e:?}")))?;
+            for t in &targets {
+                t.synchronize()
+                    .map_err(|e| ModelError::Msg(format!("sync: {e:?}")))?;
+            }
         } else {
-            let ev = compute
-                .record_event(None)
-                .map_err(|e| ModelError::Msg(format!("dtoh 跨流事件记入: {e:?}")))?;
-            stream
-                .wait(&ev)
-                .map_err(|e| ModelError::Msg(format!("dtoh 跨流事件等待: {e:?}")))?;
+            for t in &targets {
+                let ev = t
+                    .record_event(None)
+                    .map_err(|e| ModelError::Msg(format!("dtoh 跨流事件记入: {e:?}")))?;
+                stream
+                    .wait(&ev)
+                    .map_err(|e| ModelError::Msg(format!("dtoh 跨流事件等待: {e:?}")))?;
+            }
         }
         Ok(stream)
     }

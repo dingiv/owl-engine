@@ -340,13 +340,14 @@ extern "C" __global__ void owl_moe_rank_plan_f32(
 // `[base, base+count)`。本核把 route 平面改成**本地**事实：
 //
 //   id ∈ [base, base+count) ⇒ (w, id−base)   ← 本 rank 负责这条 entry
-//   否则                     ⇒ (0, 0)        ← 本 rank 不负责（w=0 ⇒ 加法恒等）
+//   否则                     ⇒ (0, −1)       ← 本 rank 不负责这条 entry
 //
-// 为什么越窗 id 写 0 而不是 −1：0 号专家是本 rank 的真实槽 ⇒ `offsets`/
-// `dispatch`/`rank_plan`/`route_from_off` 的「id 落在 [0,n)」前提原样成立，
-// 不需要给每个下游核加「跳过 −1」的分支；代价 = 越窗条目仍按 0 号专家算
-// 一遍（权重 0 ⇒ 结果在 combine 里精确抵消，逐位不变）。
-// 省这笔算力 = 另一档（写 −1 + 下游跳过），等 TP 真要跑 decode 再开。
+// 越窗 id 写 **−1**（2026-12-17 第二刀）：`offsets`/`dispatch`/`rank_plan`
+// 都跳过负号（`off[e]` = 有效条数），`owl_gguf_expert_route_from_off` 对
+// `e ≥ off[n]` 写 −1，`entry`/`entry2`/`gu_entry` 见负号整条早退 ⇒ 本 rank
+// **不为对端条目白算 GEMM**（prefill 2366 → 3250 t/s 的那一刀）。
+// 下游 combine 必须走 masked 档（`w==0` 不读 pos），且窗口档的 disp 缓冲
+// 必须由调用方预清零（核内写 0 会与别的条目 `disp[pos]` 同址竞态）。
 //
 // 布局与 `front`/`cpu_publish` 同律：`out = weights' ‖ ids'`（各 n）。
 extern "C" __global__ void owl_moe_localize_f32(

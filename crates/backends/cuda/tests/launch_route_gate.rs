@@ -210,3 +210,205 @@ async fn r3_misuse_is_loud() {
         .expect("切到 COMPUTE(当前就是)幂等");
     eprintln!("[launch-route] R3 绿(dev={d}):三条错用各响亮拒 + 幂等切流 ✓");
 }
+
+/// **R4 —— 路由态 `Dtoh` 必须见到支流上已发射的写**（2026-12-18 多流审计）。
+///
+/// 病症（旧实现）：`d2h_ordered_stream` 只把 D2H 排在 **COMPUTE** 尾事件之后。
+/// 路由态（two-wave 把 GEMM 挪到 AUX）下，支流上的写与 D2H **没有任何边**
+/// ⇒ 回读到"上一轮值/全零"，**不报错**。
+///
+/// **确定性构造**（不是靠"跑得快/慢"赌）：支流上先排一发
+/// `owl_moe_wait_flag_u32` —— 它在 `flag < target` 时**自旋**，而 flag 是
+/// host-mapped U32，由测试线程在 300 ms 后才写 1。于是：
+/// - 旧实现：D2H 只等 COMPUTE（空的）⇒ 拷贝立刻执行 ⇒ 读到 0；
+/// - 新实现：D2H 也等当前路由（AUX）⇒ 阻塞到自旋结束 ⇒ 读到 7。
+#[tokio::test]
+async fn r4_dtoh_sees_routed_write_without_join() {
+    let d = dev();
+    let mut c = assemble(d, "r4");
+    const N: usize = 4096;
+
+    let src = owl_iface::htod!(
+        &mut c,
+        Dtype::F32,
+        &Shape::from(vec![N]),
+        &le_f32(&vec![7.0f32; N])
+    )
+    .await
+    .expect("htod src")
+    .view(Dtype::F32, 1);
+    let zero = owl_iface::htod!(
+        &mut c,
+        Dtype::F32,
+        &Shape::from(vec![N]),
+        &le_f32(&vec![0.0f32; N])
+    )
+    .await
+    .expect("htod zero")
+    .view(Dtype::F32, 1);
+    let dst = owl_iface::alloc_uninit!(&mut c, Dtype::F32, N)
+        .await
+        .expect("dst")
+        .view(Dtype::F32, 1);
+    let done = owl_iface::alloc_uninit!(&mut c, Dtype::U32, 1)
+        .await
+        .expect("done")
+        .view(Dtype::U32, 1);
+    // dst 先确定成 0（uninit 块内容不保证）
+    c.launch(add_msg(&zero, &zero, &dst, N))
+        .await
+        .expect("dst 归零");
+    // host-mapped flag（自旋核的门闩）
+    let (flag_raw, flag_ptr) = c
+        .host_alloc(4, "r4.flag".to_string())
+        .await
+        .expect("host_alloc flag");
+    // host_alloc 交回的是未定形句柄（U8/rank0）⇒ 按事实面定形再进槽
+    let flag = flag_raw.view(Dtype::U32, 1);
+    // SAFETY：host_alloc 交回的 UVA 在本测试内有效且未释放；单线程写一个 u32
+    unsafe { std::ptr::write_volatile(flag_ptr as *mut u32, 0) };
+    c.sync().await.expect("sync 准备");
+
+    // 支流：自旋（等 host 放行）→ 再写 dst = src + zero = 7
+    c.launch_route(STREAM_COMPUTE_AUX as u8)
+        .await
+        .expect("fork 到 AUX");
+    c.launch(LaunchMsg {
+        kernel: KernelSource {
+            name: "owl_moe_wait_flag_u32".into(),
+            source: owl_kernels::ops::source("owl_moe_wait_flag_u32").to_string(),
+        },
+        args: vec![
+            Arg::block(flag.id, flag.dtype, flag.rank),
+            Arg::I32(1),
+            Arg::I32(1 << 30),
+            Arg::block(done.id, done.dtype, done.rank),
+        ],
+        grid: (1, 1, 1),
+        block: (32, 1, 1),
+        shared_mem: 0,
+        out_elems: 1,
+    })
+    .await
+    .expect("支流自旋核");
+    c.launch(add_msg(&src, &zero, &dst, N))
+        .await
+        .expect("支流写 dst（排在自旋之后）");
+
+    // 300 ms 后放行（另一线程；raw 指针按 usize 过线程边界）
+    let addr = flag_ptr as usize;
+    // 普通线程（tokio 的 time feature 未开；本门不需要异步延时）
+    let gate = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // SAFETY：同上（测试内独占，未释放）
+        unsafe { std::ptr::write_volatile(addr as *mut u32, 1) };
+    });
+
+    // **不 join 直接读**（这正是被审的调用形状）
+    let t0 = std::time::Instant::now();
+    let mut buf = vec![0u8; 4];
+    c.dtoh(&dst, &mut buf)
+        .await
+        .expect("dtoh(路由态,未 join)");
+    let waited = t0.elapsed();
+    gate.join().expect("gate 线程");
+    let v = de_f32(&buf)[0];
+    assert_eq!(
+        v, 7.0,
+        "R4 红:路由态 dtoh 读到 {v}（期望 7；等了 {waited:?}）。0 = D2H 只等了 COMPUTE、没等当前路由 ⇒ 读到支流未完成的写。dev={d}"
+    );
+    assert!(
+        waited >= std::time::Duration::from_millis(200),
+        "R4 红:只等了 {waited:?}（< 200ms）⇒ 没等支流的自旋核，读到的是旧值"
+    );
+    c.launch_join().await.expect("收尾 join");
+    eprintln!("[launch-route] R4 绿(dev={d}):路由态 dtoh 覆盖支流写 ✓（等了 {waited:?}）");
+}
+
+/// **R5 —— 路由态 `CopyBatch` 的值正确性**（2026-12-18 多流审计）。
+///
+/// `handle_copy_batch` 原先写死 COMPUTE（与同族的 `copy_block` 不一致）。本门钉
+/// 的是"改成跟路由之后仍然逐位正确"：支流上批量拷 → 切回 → join → 读回。
+/// （注：值面对"落错流"不敏感——落 COMPUTE 也仍被 join 覆盖；本门是**回归**门，
+/// 钉住这条原语不被后续改动弄坏。）
+#[tokio::test]
+async fn r5_copy_batch_values_under_route() {
+    let d = dev();
+    let mut c = assemble(d, "r5");
+    const N: usize = 4096;
+    let src = owl_iface::htod!(
+        &mut c,
+        Dtype::F32,
+        &Shape::from(vec![N]),
+        &le_f32(&vec![3.5f32; N])
+    )
+    .await
+    .expect("htod src")
+    .view(Dtype::F32, 1);
+    let mid = owl_iface::alloc_uninit!(&mut c, Dtype::F32, N)
+        .await
+        .expect("mid")
+        .view(Dtype::F32, 1);
+    let dst = owl_iface::alloc_uninit!(&mut c, Dtype::F32, N)
+        .await
+        .expect("dst")
+        .view(Dtype::F32, 1);
+    c.sync().await.expect("sync 准备");
+
+    c.launch_route(STREAM_COMPUTE_AUX as u8)
+        .await
+        .expect("fork 到 AUX");
+    c.copy_batch(&[(src.clone(), 0, mid.clone(), 0, N * 4)])
+        .await
+        .expect("支流批量拷贝");
+    c.launch_route(owl_cuda::STREAM_COMPUTE as u8)
+        .await
+        .expect("切回 COMPUTE");
+    c.launch_join().await.expect("join");
+    // 主链上一发 add：dst = mid + mid（读支流写的那份）
+    c.launch(add_msg(&mid, &mid, &dst, N))
+        .await
+        .expect("消费核");
+    let g = read_f32(&mut c, &dst, 1).await;
+    assert_eq!(g[0], 7.0, "R5 红:读到 {}（期望 7.0 = 2×3.5）", g[0]);
+    eprintln!("[launch-route] R5 绿(dev={d}):路由态 copy_batch 值正确 ✓");
+}
+
+/// **R6 负例 —— 路由态 `UploadAndLaunch` 必须响亮拒**（2026-12-18 多流审计）。
+///
+/// 该复合口的上传固定落 COMPUTE、发射跟路由走；路由在支流时"同流 FIFO 保序"
+/// 的前提不成立（会上半块）。契约改成拒发，而不是静默分叉。
+#[tokio::test]
+async fn r6_upload_and_launch_rejects_when_routed() {
+    use owl_cuda::DeviceClient as _;
+    let d = dev();
+    let mut c = assemble(d, "r6");
+    const N: usize = 256;
+    let src = owl_iface::htod!(
+        &mut c,
+        Dtype::F32,
+        &Shape::from(vec![N]),
+        &le_f32(&vec![1.0f32; N])
+    )
+    .await
+    .expect("htod src")
+    .view(Dtype::F32, 1);
+    let dst = owl_iface::alloc_uninit!(&mut c, Dtype::F32, N)
+        .await
+        .expect("dst")
+        .view(Dtype::F32, 1);
+
+    c.launch_route(STREAM_COMPUTE_AUX as u8)
+        .await
+        .expect("fork 到 AUX");
+    let e = c
+        .upload_and_launch(&dst, Vec::new(), add_msg(&src, &src, &dst, N))
+        .await
+        .expect_err("路由态 UploadAndLaunch 必须拒");
+    assert!(
+        format!("{e}").contains("发射路由不在 COMPUTE"),
+        "拒收消息须点名路由;实得:{e}"
+    );
+    c.launch_join().await.expect("收尾 join");
+    eprintln!("[launch-route] R6 绿(dev={d}):路由态 UploadAndLaunch 响亮拒 ✓");
+}

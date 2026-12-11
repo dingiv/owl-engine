@@ -201,6 +201,14 @@ impl GgufSet {
         }
     }
 
+    /// 按 (片, 区间) 的 resident 页占比（与 `readahead_at` 同坐标）。
+    pub fn resident_ratio_at(&self, shard: usize, off: usize, len: usize) -> f32 {
+        match self.shards.get(shard) {
+            Some(g) => g.resident_ratio_range(off, len),
+            None => 0.0,
+        }
+    }
+
     /// 按名**同步预读**（`pread` 填页缓存；~0.55 GB/s/流冷盘，可多线程并行）。
     /// 名字不存在 ⇒ 静默跳过（预取是提示）。
     pub fn readahead(&self, name: &str) {

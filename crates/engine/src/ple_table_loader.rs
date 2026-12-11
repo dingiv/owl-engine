@@ -63,12 +63,22 @@ pub(crate) struct PleTableLoadReport {
 }
 
 impl PleTableLoadReport {
+    /// 装载分相：数值进 metrics（`[probes] perf_level` 门后可按 `--perf-dump` 取），
+    /// 一行人读日志走 `log_info!`（tag `ple-table`；级别 = `[log] level`）。
+    ///
+    /// 2026-12-18 clean-code 轮：原实现直写 stderr 并把四相拼进一行 —— 既绕过
+    /// 日志框架（无级别/tag/落盘），又让计时无法聚合。
     pub(crate) fn log(&self, tag: &str) {
+        crate::exec::mrec("ple.table.total", std::time::Duration::from_secs_f32(self.total_s));
+        crate::exec::mrec("ple.table.open", std::time::Duration::from_secs_f32(self.open_s));
+        crate::exec::mrec("ple.table.scale", std::time::Duration::from_secs_f32(self.scale_s));
+        crate::exec::mrec("ple.table.alloc", std::time::Duration::from_secs_f32(self.alloc_s));
+        crate::exec::mrec("ple.table.copy", std::time::Duration::from_secs_f32(self.copy_s));
+        crate::exec::mrec("ple.table.mmap", std::time::Duration::from_secs_f32(self.mmap_s));
         if self.mmap_s > 0.0 {
-            // stderr 直出：`log_*!` 在未开 `owl-shared/log` 的测试构建里被编译
-            // 期剔除（装载分相因此一直看不见）。本函数只在 boot 打一次。
-            eprintln!(
-                "[ple-table] {tag}: mmap open {:.3}s / total {:.2}s · {}×{} F8 / {} shard × {:.1} GiB（零 pinned；按需入页）",
+            owl_shared::log_info!(
+                "ple-table",
+                "{tag}: mmap open {:.3}s / total {:.2}s · {}×{} F8 / {} shard × {:.1} GiB（零 pinned；按需入页）",
                 self.mmap_s,
                 self.total_s,
                 self.rows,
@@ -79,8 +89,9 @@ impl PleTableLoadReport {
             return;
         }
         if self.attached {
-            eprintln!(
-                "[ple-table] {tag}: attach {:.2}s / total {:.2}s（rank1 挂 rank0 段，零读盘零分配）",
+            owl_shared::log_info!(
+                "ple-table",
+                "{tag}: attach {:.2}s / total {:.2}s（rank1 挂 rank0 段，零读盘零分配）",
                 self.alloc_s,
                 self.total_s
             );
@@ -91,8 +102,9 @@ impl PleTableLoadReport {
         } else {
             0.0
         };
-        eprintln!(
-            "[ple-table] {tag}: open {:.3}s + scale {:.3}s + host_alloc {:.2}s + copy {:.2}s = total {:.2}s · \
+        owl_shared::log_info!(
+            "ple-table",
+            "{tag}: open {:.3}s + scale {:.3}s + host_alloc {:.2}s + copy {:.2}s = total {:.2}s · \
              {}×{} F8 / {} shard × {:.1} GiB / {} workers · {:.2} GiB/s · shard min/p50/max {:.1}/{:.1}/{:.1}ms · slowest #{} {:.1}ms",
             self.open_s,
             self.scale_s,
@@ -248,8 +260,9 @@ impl PleTableLoader {
             report.mmap_s = t.elapsed().as_secs_f32();
             report.total_s = t_total.elapsed().as_secs_f32();
             let (fold, xor) = table.fingerprint()?;
-            eprintln!(
-                "[ple-table] mmap 指纹: shards={shards} fold={fold:016x} xor={xor:016x}（两次 boot 必须一致）"
+            owl_shared::log_info!(
+                "ple-table",
+                "mmap 指纹: shards={shards} fold={fold:016x} xor={xor:016x}（两次 boot 必须一致）"
             );
             return Ok((PleTable::Mmap(table), report));
         }
@@ -342,8 +355,9 @@ impl PleTableLoader {
         }
 
         let (fold, xor, zero_win, n_win) = table_fingerprint(&mut table, shards);
-        eprintln!(
-            "[ple-table] 指纹: shards={shards} fold={fold:016x} xor={xor:016x} 零窗={zero_win}/{n_win}\
+        owl_shared::log_info!(
+            "ple-table",
+            "指纹: shards={shards} fold={fold:016x} xor={xor:016x} 零窗={zero_win}/{n_win}\
              （两次 boot 必须一致；不一致 = 表装载非确定）"
         );
         shard_times.sort_by(|a, b| a.1.total_cmp(&b.1));

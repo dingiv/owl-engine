@@ -67,16 +67,18 @@ pub fn resolve_devices(par: &ParallelCfg, min_free_ratio: f64) -> Result<Devices
     match par.mode {
         ParallelMode::Single => {
             let picked = pick_distinct(&specs, 1, min_free_ratio)?;
-            eprintln!(
-                "[boot] 选卡(mode=single, device={:?}):ordinal {} [{}|{}] {}",
+            owl_shared::log_info!(
+                "boot",
+                "选卡(mode=single, device={:?}):ordinal {} [{}|{}] {}",
                 par.device, picked[0].ordinal, picked[0].bdf, picked[0].name, picked[0].uuid
             );
             Devices::new(vec![picked[0].ordinal], vec![picked[0].uuid.clone()])
         }
         ParallelMode::Tensor => {
             let picked = pick_distinct(&specs, 2, min_free_ratio)?;
-            eprintln!(
-                "[boot] 选卡(TP 档, device={:?}):rank0 = ordinal {} → {};rank1 = ordinal {} → {}(rank 序 = 列表序;logger 前 ⇒ 裸输出)",
+            owl_shared::log_info!(
+                "boot",
+                "选卡(TP 档, device={:?}):rank0 = ordinal {} → {};rank1 = ordinal {} → {}(rank 序 = 列表序)",
                 par.device, picked[0].ordinal, picked[0].uuid, picked[1].ordinal, picked[1].uuid
             );
             Devices::new(
@@ -87,8 +89,9 @@ pub fn resolve_devices(par: &ParallelCfg, min_free_ratio: f64) -> Result<Devices
         ParallelMode::Pipeline => {
             // 层切：列表序 = stage 序（stage0 跑首层段，stage1 跑末段 + head）。
             let picked = pick_distinct(&specs, 2, min_free_ratio)?;
-            eprintln!(
-                "[boot] 选卡(pipeline 档, device={:?}):stage0 = ordinal {} → {};stage1 = ordinal {} → {}",
+            owl_shared::log_info!(
+                "boot",
+                "选卡(pipeline 档, device={:?}):stage0 = ordinal {} → {};stage1 = ordinal {} → {}",
                 par.device, picked[0].ordinal, picked[0].uuid, picked[1].ordinal, picked[1].uuid
             );
             Devices::new(
@@ -152,8 +155,9 @@ fn pick_distinct(
                     }
                 }
                 if !skipped.is_empty() {
-                    eprintln!(
-                        "[boot] 选卡:按实占内存跳过 {} 台(阈值 {:.0}%):{skipped:?}",
+                    owl_shared::log_info!(
+                        "boot",
+                        "选卡:按实占内存跳过 {} 台(阈值 {:.0}%):{skipped:?}",
                         skipped.len(),
                         min_free_ratio * 100.0
                     );
@@ -162,8 +166,9 @@ fn pick_distinct(
             }
             None => {
                 if i == 0 {
-                    eprintln!(
-                        "[boot] 选卡:nvidia-smi 内存查询不可用 ⇒ 跳过实占内存过滤(只按卡锁避让)"
+                    owl_shared::log_info!(
+                        "boot",
+                        "选卡:nvidia-smi 内存查询不可用 ⇒ 跳过实占内存过滤(只按卡锁避让)"
                     );
                 }
                 free

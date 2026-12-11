@@ -578,11 +578,11 @@ pub(crate) fn peak_should_dump(
 /// **OOM 现场落盘路径解析**(纯函数;离线可测,2026-10-16)。
 ///
 /// 门值语义(与 `prompt_dump` 家法一致):
-/// - `"1"` / `""` ⇒ `/tmp/owl-vram-{ms}.json`(时间戳防覆盖);
+/// - `"1"` / `""` ⇒ `{PROBE_ROOT}/owl-vram-{ms}.json`(时间戳防覆盖);
 /// - 其他值 ⇒ 当显式路径用(调用方指定,便于 CI/脚本固定落点)。
 pub(crate) fn resolve_vram_dump_path(target: &str, ms_epoch: u128) -> String {
     match target {
-        "" | "1" => format!("/tmp/owl-vram-{ms_epoch}.json"),
+        "" | "1" => owl_shared::probe_io::probe_path(&format!("owl-vram-{ms_epoch}.json")),
         p => p.to_string(),
     }
 }
@@ -1050,6 +1050,17 @@ pub(super) struct GpuCtx {
     /// 待释放流 等它」的镜像栅栏（命中面≈1 块/步：token；turn 末：logits）。
     /// 不参与任何语义、不钉块、不占显存。
     d2h_srcs: std::collections::HashSet<u64>,
+    /// **在「非 COMPUTE 路由流」上被发射过的块**（2026-12-18 多流审计）。
+    ///
+    /// 与 `d2h_srcs` 同族、补的是另一半读者面：`fence_targets` 只列「分配流 ≠
+    /// COMPUTE」的块，`d2h_srcs` 只列「被 Dtoh 读过」的块 —— **在 AUX（发射路由
+    /// 支流）上被核读过的块没有任何栅栏**。于是：AUX 核还在读 → host 侧 Free
+    /// （`free_async` 落 COMPUTE）立即回收 → 设备池原址重发 = **跨流 UAF**。
+    ///
+    /// 纪律：本表只由**路由态发射**打戳（`note_route_readers`；COMPUTE 上零税），
+    /// 命中块在回收时插一道「支流尾事件 → 释放流 等它」的栅栏，然后清戳。
+    /// 捕获期不产生影响（窗内 Owned 不真释放、Carved 只回 arena）。
+    route_readers: std::collections::HashMap<u64, StreamId>,
     next_block: u64,
     /// **peer 账(TP2 S1;G5 门)**:本端分配的 peer 映射字节
     /// (真实占本卡 FB ⇒ 计入 `vram::live`)
@@ -1445,6 +1456,7 @@ impl GpuCtx {
             blocks: HashMap::new(),
             retired: std::collections::VecDeque::new(),
             d2h_srcs: std::collections::HashSet::new(),
+            route_readers: std::collections::HashMap::new(),
             next_block: 1,
             peer_shared_bytes: 0,
             peer_alias_bytes: 0,
@@ -1472,6 +1484,11 @@ impl GpuCtx {
     /// - 失败不破坏命令语义(记账面),由调用方响亮记日志;
     /// - 事件取池轮转:因为"某事件被 A 流等待、同时 B 流重录它"= **未定义行为**
     ///   (不是报错),池化是唯一正确复用方式。
+    /// - ⚠️ **当前没有消费者**（2026-12-18 多流审计）：唯一的序消费口
+    ///   `wait_stream_on_tail` 已被删（它的两条调用点都改成"按需新建事件"：
+    ///   `LaunchAndHarvest` 走 `d2h_ordered_stream`，其余成立不了的地方已拒不发）。
+    ///   本口因此只剩**记账成本**（每命令 1~2 次 `cuEventRecord`）。要接 E2 的
+    ///   依赖判序就保留；不接就整段删（连同 `EVENT_POOL_N`/`tail_event`）。
     pub(super) fn record_tail(&mut self, sid: StreamId) -> Result<(), ModelError> {
         if self.capture_stream() {
             return Ok(());
@@ -1633,35 +1650,6 @@ impl GpuCtx {
         }
     }
 
-    pub(super) fn wait_stream_on_tail(
-        &self,
-        stream: StreamId,
-        dep: StreamId,
-    ) -> Result<(), ModelError> {
-        if self.capture_stream() {
-            return Err(ModelError::Msg(
-                "跨流等待不可捕获:捕获期禁止 wait_stream_on_tail".into(),
-            ));
-        }
-        // **按需新事件,不池化**(与 `server/harvest.rs::handle_dtoh_inner` 的
-        // 「塔零案」修法**同机制**):`record_event(None)` 每次新建 + `wait(&ev)`
-        // 设备端等待。
-        //
-        // ⚠️ **池化复用是错的**(2026-10-16 实测定谳):CUDA 语义里"事件被某流
-        // 等待、同时被重录"= **UB(不报错)** —— 池轮转 8 事件下 4B VLM 四图
-        // **确定性错值**(bird top-1 47 vs 280)。故本口一律新建;
-        // state 里那套 `tail_event/event_pool` 降为**纯记账**(只录不等人,
-        // 不参与任何定序)。
-        let dep_stream = self.stream(dep)?;
-        let ev = dep_stream.record_event(None).map_err(|e| {
-            ModelError::Msg(format!("wait_stream_on_tail({stream}←{dep}): 记入 {e:?}"))
-        })?;
-        let st = self.stream(stream)?;
-        st.wait(&ev).map_err(|e| {
-            ModelError::Msg(format!("wait_stream_on_tail({stream}←{dep}): 等待 {e:?}"))
-        })
-    }
-
     /// 该流的尾事件(仅 server 内部消费;`None` = 该流尚无已记账的完成点)
     #[allow(dead_code)] // E2 的依赖判序消费口(本刀只记账)
     pub(super) fn tail_event(&self, sid: StreamId) -> Option<TailEvent> {
@@ -1713,6 +1701,51 @@ impl GpuCtx {
             Some(c) => Ok(c.stream.clone()),
             None => Ok(self.launch_route.clone()),
         }
+    }
+
+    /// **当前发射路由是否就是 COMPUTE**（图外与捕获期都比对**真流**）。
+    ///
+    /// 用途 = 那些「必须与主链同流才有意义」的复合原语（如 `UploadAndLaunch`
+    /// 的"同流策略"、`HtodChunks` 的早回执）在路由态**响亮拒**，而不是静默
+    /// 把一半命令放到 COMPUTE、一半放到支流。
+    pub(super) fn route_is_compute(&self) -> bool {
+        let Ok(route) = self.launch_stream() else {
+            return false;
+        };
+        self.streams
+            .get(&STREAM_COMPUTE)
+            .is_some_and(|c| Arc::ptr_eq(c, &route))
+    }
+
+    /// 图外**未合口的支流**（`None` = 没有支流；捕获期恒 `None` —— 图内用
+    /// `capture.involved` 记账，语义见 `capture_join`）。
+    pub(super) fn launch_side_stream(&self) -> Option<Arc<CudaStream>> {
+        self.launch_side.clone()
+    }
+
+    /// **记「这块在路由支流上被发射过」**（2026-12-18 多流审计；见字段注）。
+    ///
+    /// 只在 `!route_is_compute()` 时由 `enqueue_launch` 调用 ⇒ COMPUTE 稳态零税
+    /// （不打戳、不查表）。参数取 `Arg::Block` 面：核的读写块全在这里。
+    pub(super) fn note_route_readers(&mut self, args: &[owl_iface::contract::Arg]) {
+        let Some(sid) = self.route_sid() else { return };
+        if sid == STREAM_COMPUTE {
+            return;
+        }
+        for a in args {
+            if let owl_iface::contract::Arg::Block { id, .. } = a {
+                self.route_readers.insert(*id, sid);
+            }
+        }
+    }
+
+    /// 当前路由对应的 `StreamId`（`None` = 表里没有那条流，属初始化面失守）。
+    fn route_sid(&self) -> Option<StreamId> {
+        let route = self.launch_stream().ok()?;
+        self.streams
+            .iter()
+            .find(|(_, s)| Arc::ptr_eq(s, &route))
+            .map(|(sid, _)| *sid)
     }
 
     /// ★ **图外的发射路由切换**(2026-12-06 刀 B;`LaunchRoute` 的实现面)。
@@ -2008,10 +2041,12 @@ impl GpuCtx {
     /// "capturing stream has unjoined work" —— **读不出该改什么**。本函数把它翻成
     /// 可操作诊断(语义 + 两条判据 + 口径门位置)。
     ///
-    /// ⚠️ **生产现状(零风险,但要知道为什么)**:引擎侧**没有任何调用点**用
-    /// `capture_route_to`(只有 `owl-cuda` 的测试在用)⇒ 捕获窗恒不 fork ⇒
-    /// `launch_stream()` 恒 = `stream(STREAM_COMPUTE)` ⇒ `copy_block` 的捕获路由
-    /// 改动对生产是**零行为变化**。这条翻译是给"将来真有人 fork"时的现场准备的。
+    /// ⚠️ **谁会用到这里**（2026-12-18 多流审计订正）：旧文案写"引擎侧没有任何
+    /// 调用点用 `capture_route_to`" —— **错的**。`LaunchRoute` 在捕获期直接转到
+    /// `capture_route_to`（见 `launch_route_to` 首行），而 MoE 的两波档（AWQ
+    /// prefill，`layers/moe/paged.rs`）走的就是 `LaunchRoute`。今天不炸只因两波档
+    /// 只服务 **eager prefill**（decode/verify 的图里不 fork）—— 这条翻译正是给
+    /// "把它扩到图里"那一天准备的。
     fn end_capture_err(e: crate::ffi::DriverError) -> ModelError {
         let raw = format!("{e:?}");
         if raw.contains("UNJOINED") {
@@ -2021,8 +2056,8 @@ impl GpuCtx {
              (不是「图有个洞」,是这次捕获被驱动拒掉 —— 发生在**捕获期**,不是回放期)。\n\
              · 支流上的**核节点**:不需要 join(实测合法);\n\
              · 支流上的 **CE 搬运节点**(`copy_block`/`copy_batch` = `cudaMemcpyAsync`):\n\
-               **必须显式 join** —— 且 `capture_join()` 只能在**支流上**调用\n\
-               (切回 origin 之后它是 no-op,边不会建);\n\
+               **必须显式 join**（与当前路由在哪条流无关 —— 语义 = origin 等本窗最后一条支流的链尾，见 `capture_join` 文档）\n\
+               （旧文案「只能在支流上调用」是 `capture_join` 改语义之前的说法,2026-12-18 订正）;\n\
              · 最省事的形态:把 CE 搬运留在 origin 流(别 fork)。\n\
              口径门:`crates/backends/cuda/tests/graph_multistream_gate.rs::m6_capture_join_semantics`(四形状)"
         ));
@@ -2748,27 +2783,14 @@ impl GpuCtx {
                 .count("srv.count.free_pinned_reject", pinned.len() as u64);
             // **取证**(2026-10-19):拒收 = 块**永远回不了池**。累计字节(此前只报块数
             // ⇒ "每 chunk 漏 ~128 MiB"这种量级看不出来)。
-            {
-                static REJ_BYTES: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                static REJ_BLOCKS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let bytes: u64 = pinned
-                    .iter()
-                    .map(|id| self.blocks.get(id).map(|b| b.bytes as u64).unwrap_or(0))
-                    .sum();
-                let tb = REJ_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
-                let tn = REJ_BLOCKS
-                    .fetch_add(pinned.len() as u64, std::sync::atomic::Ordering::Relaxed)
-                    + pinned.len() as u64;
-                eprintln!(
-                    "[free-pinned] 拒收 {} 块 / {} MiB(累计 {} 块 / {} MiB)",
-                    pinned.len(),
-                    bytes >> 20,
-                    tn,
-                    tb >> 20
-                );
-            }
+            // 逐笔计数进 metrics（`--perf-dump` 可聚合；原先用两个进程级静态
+            // 累加器 + 裸 eprintln —— 既有全局状态、又绕过日志框架）。
+            let bytes: u64 = pinned
+                .iter()
+                .map(|id| self.blocks.get(id).map(|b| b.bytes as u64).unwrap_or(0))
+                .sum();
+            self.sink
+                .count("srv.count.free_pinned_reject_bytes", bytes);
             // 告警带"是哪张图钉的"(refs 字段的实际用途:诊断可行动)
             let holder: Vec<GraphId> = self
                 .graphs
@@ -2832,6 +2854,52 @@ impl GpuCtx {
                 // —— 本计数 = 被定向化省掉的栅栏数(谓词与旧实现逐字同为 Owned;
                 // 每 chunk 千级;应远大于上面)
                 self.sink.count("srv.count.free_fence_skip", 1);
+            }
+        }
+        // ── **路由支流读者面栅栏**（2026-12-18 多流审计；见 `route_readers` 字段注）──
+        //
+        // 与下面 D2H 那条镜像：读者在 **AUX**（发射路由支流）上 ⇒ `free_async`
+        // （落分配流 COMPUTE）与它无先后 ⇒ 池可原址重发。命中面极小（只有
+        // 路由态发射过的块，且只在 two-wave 这类 prefill 段），COMPUTE 稳态零税。
+        if self.capture.is_none() && !self.diag.free_legacy {
+            let hit: Vec<StreamId> = ids
+                .iter()
+                .filter_map(|id| self.route_readers.get(id).copied())
+                .collect();
+            if !hit.is_empty() {
+                self.sink.count("srv.count.free_route_fence", 1);
+                let mut waits = self.fence_owns_free_streams(ids);
+                if let Some(c) = self.streams.get(&STREAM_COMPUTE) {
+                    if !waits.iter().any(|p| Arc::ptr_eq(p, c)) {
+                        waits.push(c.clone());
+                    }
+                }
+                for sid in &hit {
+                    let Ok(side) = self.stream(*sid).map(|s| s.clone()) else {
+                        continue;
+                    };
+                    match side.record_event(None) {
+                        Ok(ev) => {
+                            for st in &waits {
+                                // 家规：可失败返回值不吞 —— 降级为**可见**事件
+                                if let Err(e) = st.wait(&ev) {
+                                    self.sink.logf(
+                                        owl_shared::log::LVL_WARN,
+                                        "free-route",
+                                        format_args!(
+                                            "支流栅栏 wait 失败(已降级;若见跨流脏读请查此): {e:?}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => self.sink.logf(
+                            owl_shared::log::LVL_WARN,
+                            "free-route",
+                            format_args!("支流栅栏 event 创建失败(本次回收无钉序): {e:?}"),
+                        ),
+                    }
+                }
             }
         }
         // ── **D2H 读者面栅栏**（2026-12-13 合并期定谳；见 `d2h_srcs` 字段注）──
@@ -2963,9 +3031,10 @@ impl GpuCtx {
                 }
             }
         }
-        // 已回收的块不再记“被 D2H 读过”（id 不复用，防误钉）。
+        // 已回收的块不再记“被 D2H 读过 / 被支流发射过”（id 不复用，防误钉）。
         for id in ids {
             self.d2h_srcs.remove(id);
+            self.route_readers.remove(id);
         }
         owl_shared::vram::live_add(-freed_bytes);
         self.vram.live_add(-freed_bytes);

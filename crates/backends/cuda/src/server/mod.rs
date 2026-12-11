@@ -458,7 +458,11 @@ impl GpuServer {
         };
         self.peak_watermark_bytes = live;
         self.peak_snapshots += 1;
-        let path = format!("/tmp/owl-vram-peak-{}-{}MiB.json", now_ms(), live >> 20);
+        let path = owl_shared::probe_io::probe_path(&format!(
+            "owl-vram-peak-{}-{}MiB.json",
+            now_ms(),
+            live >> 20
+        ));
         let json = self.ledger_dump_json();
         match std::fs::write(&path, json) {
             Ok(()) => {
@@ -683,7 +687,7 @@ impl GpuServer {
         // 钩子与 gpu_prof 都看不见里面)。
         // FIXME(2026-12-05, L4 诊断):`OWL_CUPTI=1` 临时逃生门,应进 [perf] 配置。
         #[cfg(feature = "cupti")]
-        if self.sink.gpu_armed() || std::env::var_os("OWL_CUPTI").is_some() {
+        if self.sink.gpu_armed() || owl_shared::env_reader::flag("OWL_CUPTI") {
             match crate::cupti::start(self.sink) {
                 Ok(()) => self.sink.logf(
                     owl_shared::log::LVL_INFO,
@@ -1733,10 +1737,11 @@ impl GpuServer {
     fn enqueue_launch(&mut self, msg: LaunchMsg) -> Result<Bytes, ModelError> {
         // **诊断**:逐发打印核名 + grid/block(定位 ILLEGAL_ADDRESS 首发核用;
         // `OWL_DIAG_LAUNCH_TRACE=1`)。纯打印,零行为影响（与 `MARLIN_TIME` 同档诊断面）。
-        // 只读 env + eprintln,不改变任何发射语义。
-        if std::env::var_os("OWL_DIAG_LAUNCH_TRACE").is_some() {
-            eprintln!(
-                "[launch] {} grid=({},{},{}) block=({},{},{})",
+        // 只读 env + 日志,不改变任何发射语义。
+        if owl_shared::env_reader::flag("OWL_DIAG_LAUNCH_TRACE") {
+            owl_shared::log_warn!(
+                "launch",
+                "{} grid=({},{},{}) block=({},{},{})",
                 msg.kernel.name,
                 msg.grid.0,
                 msg.grid.1,
@@ -1823,6 +1828,10 @@ impl GpuServer {
         match issue_launch(ctx, &stream, kernels, &msg, self.probes.debug, sink) {
             Ok(out_id) => {
                 self.ctx_mut().note_launch(&msg.kernel.name);
+                // **路由态块戳**（2026-12-18 多流审计）：本核的参数块在**支流**上
+                // 被读过 ⇒ 回收时必须钉序（否则 AUX 读者还在跑、COMPUTE 上已
+                // free_async ⇒ 池原址重发 = 跨流 UAF）。COMPUTE 稳态零税。
+                self.ctx_mut().note_route_readers(&msg.args);
                 // 诊断开关(OWL_LAUNCH_SYNC=1):逐发射同步,sticky 错误
                 // 归属到具体核(2026-09-27 长 ctx ILLEGAL_ADDRESS 排查;
                 // 捕获期禁 sync —— 跳过,捕获正确性由哨兵③/④另保)
@@ -1889,6 +1898,16 @@ impl GpuServer {
             // 逐键串行形状,host 侧仍可提前备好下一键的租约。
             // (跨流事件序留给需要**真并行**的场合:`LaunchAndHarvest` 的 D2H
             //  回读走的就是既有 dtoh 事件等待路。)
+            // **同流策略的前提**（2026-12-18 多流审计）：上传固定落 COMPUTE，
+            // 而发射跟**路由**走 ⇒ 若此刻路由在支流，"写完才算"由单流 FIFO
+            // 给出的论证不成立（会上半块）。这条复合原语只服务装载面（恒
+            // COMPUTE），路由态来一发 = 调用方用错 ⇒ **响亮拒**，不静默分叉。
+            if !self.ctx().route_is_compute() {
+                return Err(ModelError::Msg(
+                    "UploadAndLaunch: 发射路由不在 COMPUTE（上传固定落 COMPUTE ⇒                      与发射无同流保序）。请先 `launch_join()` 回主链再发。"
+                        .into(),
+                ));
+            }
             for c in chunks {
                 self.enqueue_upload_pinned_on(
                     STREAM_COMPUTE,
@@ -1930,15 +1949,11 @@ impl GpuServer {
         if let Err(e) = self.enqueue_launch(msg) {
             return ack.send(Err(e));
         }
-        if let Err(e) = self.ctx_mut().record_tail(STREAM_COMPUTE) {
-            return ack.send(Err(e));
-        }
-        if let Err(e) = self
-            .ctx_mut()
-            .wait_stream_on_tail(STREAM_D2H, STREAM_COMPUTE)
-        {
-            return ack.send(Err(e));
-        }
+        // **跨流序交给 D2H 序口**（2026-12-18 多流审计）：
+        // 旧实现手写「record_tail(COMPUTE) + D2H wait」—— 而本次 launch 是跟着
+        // **发射路由**走的（路由态 = AUX）⇒ 等的是空事件，回读半成品。
+        // `handle_dtoh` 内部的 `d2h_ordered_stream()` 现在同时对齐 COMPUTE /
+        // 当前路由 / 未合口支流，是这条路的单一真源。
         self.handle_dtoh(id, want_bytes, ack);
     }
 
@@ -2031,7 +2046,12 @@ impl GpuServer {
         copies: Vec<(u64, usize, u64, usize, usize)>,
         ack: Ack<Result<(), ModelError>>,
     ) {
-        let stream = match self.ctx().stream(STREAM_COMPUTE) {
+        // ★ **与 `copy_block` 同律：跟发射路由**（2026-12-18 多流审计）。
+        // 旧实现写死 COMPUTE —— 而它上面那段注释记的正是"copy_block/copy_batch
+        // 仍是写死的 COMPUTE"被修；实际只修了一条。路由态（two-wave/AUX）下
+        // 批拷贝落在主链 ⇒ 支链不等它、join 也等不到它 ⇒ 重叠失效 + 捕获期
+        // 把 CE 节点放到错误分支。
+        let stream = match self.ctx().launch_stream() {
             Ok(s) => s.clone(),
             Err(e) => return ack.send(Err(e)),
         };
@@ -2509,23 +2529,6 @@ impl owl_kernels::device::DeviceRes for GpuRes<'_> {
     }
 }
 
-/// **族维计时 tag**(核名前缀 → 静态标签;零分配,热路径安全)。
-///
-/// 族 = 注册表里的 foreign 臂(cublas/marlin/flashinfer/gdn/xqa/comm/gguf);
-/// 未识别前缀落 `other`(可见,不静默)。
-fn fam_tag(name: &str) -> &'static str {
-    match name.split('_').next().unwrap_or(name) {
-        "cublas" => "srv.fam.cublas",
-        "marlin" => "srv.fam.marlin",
-        "flashinfer" | "fi" => "srv.fam.fi",
-        "gdn" => "srv.fam.gdn",
-        "xqa" => "srv.fam.xqa",
-        "owl" => "srv.fam.owl",
-        "gguf" => "srv.fam.gguf",
-        _ => "srv.fam.other",
-    }
-}
-
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2571,8 +2574,9 @@ impl BatchJoin {
                 *slot = Some(r);
             } else {
                 // 槽位越界 = 收口器构造错(编程错误);回执照发不误,槽丢掉
-                eprintln!(
-                    "[gpu-server] BatchJoin: 子回执下标 {i} 越界(槽长 {})",
+                owl_shared::log_warn!(
+                    "gpu-server",
+                    "BatchJoin: 子回执下标 {i} 越界(槽长 {})",
                     g.len()
                 );
             }

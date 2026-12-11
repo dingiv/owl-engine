@@ -270,7 +270,7 @@ impl GpuClient {
                 // 实测:54 线程存活 / health 无响应)。现裸 eprintln(不经级别门,
                 // 拒启是运维必须看见的事件)。
                 if let Err(e) = server.run() {
-                    eprintln!("[gpu-client] server 线程退出(Err): {e}");
+                    owl_shared::log_error!("gpu-client", "server 线程退出(Err): {e}");
                 }
             })
             .map_err(|e| format!("server 线程启动失败: {e}"))?;

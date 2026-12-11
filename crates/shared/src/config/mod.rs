@@ -2551,6 +2551,13 @@ pub struct ProbesCfg {
     /// （有行但状态不随语料变、升档永不触发）。生产恒 false。
     #[serde(default)]
     pub ladder_trace: bool,
+    /// **逐层 FNV 定位面**（原 `OWL_DIAG_LAYER_FNV` env，2026-12-18 clean-code 轮收编）。
+    ///
+    /// 一步结束后一次性回读：每 QSA 层全链 K 页 FNV + 每 GDN 层 conv_v/rec 行 FNV，
+    /// 另落块表/池原文到 `probe_dump` 根下的 `kdbg/`（跨进程对拍 ⇒ 首个分歧层）。
+    /// 代价 = 每步 O(层×页) dtoh（**非掩蔽**：只在步末，不是每 launch）⇒ 生产恒 false。
+    #[serde(default)]
+    pub layer_fnv: bool,
 }
 
 fn default_step_gate_ms() -> u64 {

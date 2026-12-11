@@ -57,8 +57,6 @@ struct Q4Geom {
     col_segs: Vec<(usize, usize)>,
     /// 本地每行元素数（= Σ col_segs）。
     inner: usize,
-    /// 分片轴（诊断/错误归因）
-    what: &'static str,
     /// 1-D 键（`A_log` / `dt_bias`：`ne = [n]` ⇒ rows=1、元素在内维）
     elem1d: bool,
 }
@@ -73,15 +71,6 @@ fn local_key(key: &str) -> Option<&str> {
         .strip_prefix("model.language_model.layers.")
         .or_else(|| k.strip_prefix("layers."))?;
     tail.split_once('.').map(|(_, rest)| rest)
-}
-
-/// 键的层号（虚拟键/会话用；`None` = 全局键或 MTP 块）。
-fn layer_of(key: &str) -> Option<usize> {
-    let k = key.strip_suffix(".weight").unwrap_or(key);
-    let tail = k
-        .strip_prefix("model.language_model.layers.")
-        .or_else(|| k.strip_prefix("layers."))?;
-    tail.split_once('.').and_then(|(i, _)| i.parse().ok())
 }
 
 impl Qwen4GgufSource {
@@ -107,6 +96,16 @@ impl Qwen4GgufSource {
         let Some(sel) = sel else { return Ok(()) };
         if sel.world == 1 {
             return Ok(());
+        }
+        // **顺序不变量**（2026-12-17 复核）：`col_perm()` 是 OnceLock，只物化
+        // 一次且内容取决于**当时的**分片档。若它先被读过（单卡表），之后再设
+        // 分片档，`ssm_out` 的列序会静默错到模型输出 —— 这里改成响亮拒。
+        if self.col_perm.get().is_some() && self.shard.get() != Some(&sel) {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 GGUF: 列序表（col_perm）已在 set_shard 之前物化，再改分片档 {:?} 会静默错列\
+                 —— set_shard 必须早于 eval_load/任何 ssm_out 几何查询",
+                sel
+            )));
         }
         match self.shard.set(sel) {
             Ok(()) => {}
@@ -228,7 +227,6 @@ impl Qwen4GgufSource {
             }
             Ok(out)
         };
-        let full_rows = (kf.rows).min(usize::MAX);
         let rows_all = |r0: usize, n: usize| (r0..r0 + n).map(|v| v as u32).collect::<Vec<_>>();
         let geom = match local {
             // ── GDN 行段件（q|k|v）──
@@ -236,16 +234,16 @@ impl Qwen4GgufSource {
                 let (kd, vd) = (nk * hv, nv * hv);
                 let segs = [(0usize, kd), (kd, kd), (2 * kd, vd)];
                 let total: usize = segs.iter().map(|s| s.1).sum();
-                if total != full_rows {
+                if total != kf.rows {
                     return Err(ModelError::Msg(format!(
-                        "Qwen4 GGUF TP [{key}]: 段长合计 {total} ≠ 张量行数 {full_rows}"
+                        "Qwen4 GGUF TP [{key}]: 段长合计 {total} ≠ 张量行数 {}",
+                        kf.rows
                     )));
                 }
                 Q4Geom {
                     row_of: row_segs(&segs, "q|k|v 段行数")?,
                     col_segs: vec![(0, kf.inner)],
                     inner: kf.inner,
-                    what: "q|k|v 行段",
                     elem1d: false,
                 }
             }
@@ -263,7 +261,6 @@ impl Qwen4GgufSource {
                     row_of: rows_all(r0, n),
                     col_segs: vec![(0, kf.inner)],
                     inner: kf.inner,
-                    what: "v-head 行窗口",
                     elem1d: false,
                 }
             }
@@ -279,7 +276,6 @@ impl Qwen4GgufSource {
                     row_of: rows_all(r0, n),
                     col_segs: vec![(0, kf.inner)],
                     inner: kf.inner,
-                    what: "v-head 行窗口",
                     elem1d: false,
                 }
             }
@@ -296,7 +292,6 @@ impl Qwen4GgufSource {
                     row_of: vec![0],
                     col_segs: vec![(c0, n)],
                     inner: n,
-                    what: "v-head 元素窗口",
                     elem1d: true,
                 }
             }
@@ -309,11 +304,10 @@ impl Qwen4GgufSource {
                         nv * hv
                     )));
                 }
-                let (be, bb) = kf.ty.block();
+                let be = kf.ty.block().0;
                 let atom = if kf.native { 1 } else { be as usize };
                 let order = rank_head_order(nk, nv, hv, atom, sel.world, sel.id)?;
                 let (h0, hn) = win(nv, "v-head 数")?;
-                let (bph, atom_elems) = (hv / 32, atom.max(32));
                 // 列段（元素）：原子不跨头 ⇒ 逐头一段；原子跨头 ⇒ 整原子段
                 let mut segs: Vec<(usize, usize)> = Vec::new();
                 let vpr = nv / nk;
@@ -341,7 +335,6 @@ impl Qwen4GgufSource {
                         i = j;
                     }
                 }
-                let _ = (bph, atom_elems, bb);
                 let inner: usize = segs.iter().map(|s| s.1).sum();
                 if inner != hn * hv {
                     return Err(ModelError::Msg(format!(
@@ -353,7 +346,6 @@ impl Qwen4GgufSource {
                     row_of: rows_all(0, kf.rows),
                     col_segs: segs,
                     inner,
-                    what: "v-head 列段",
                     elem1d: false,
                 }
             }
@@ -371,7 +363,6 @@ impl Qwen4GgufSource {
                     row_of: rows_all(r0, n),
                     col_segs: vec![(0, kf.inner)],
                     inner: kf.inner,
-                    what: "q 行窗口",
                     elem1d: false,
                 }
             }
@@ -388,7 +379,6 @@ impl Qwen4GgufSource {
                     row_of: rows_all(r0, n),
                     col_segs: vec![(0, kf.inner)],
                     inner: kf.inner,
-                    what: "kv 行窗口",
                     elem1d: false,
                 }
             }
@@ -405,7 +395,6 @@ impl Qwen4GgufSource {
                     row_of: rows_all(0, kf.rows),
                     col_segs: vec![(c0, n)],
                     inner: n,
-                    what: "o_proj 列窗口",
                     elem1d: false,
                 }
             }
@@ -533,58 +522,67 @@ impl Qwen4GgufSource {
             .ok_or_else(|| ModelError::Msg("Qwen4 GGUF: PLE 行区间越界（字节）".into()))
     }
 
-    /// **预热专家 bank 的源页**（`WILLNEED`；零 CPU 拷贝、非阻塞）。
-    ///
-    /// 为什么要有：bank 是 16.25 GiB 的**冷盘**读取，直接 DMA 实测 0.73 GB/s
-    /// （页错误单线程）⇒ 24 s；`WILLNEED` 把内核预读排进 I/O 队列，与主干装载
-    /// 重叠后再 DMA 就走页缓存。调用点 = 引擎在 `eval_load` **之前**。
-    pub fn prefetch_experts(&self) -> usize {
-        let mut n = 0usize;
-        for l in 0..self.kv.block_count {
-            for proj in ["gate", "up", "down"] {
-                let phys = format!("blk.{l}.ffn_{proj}_exps.weight");
-                if self.set.tensor(&phys).is_some() {
-                    self.set.willneed(&phys);
-                    n += 1;
-                }
-            }
-        }
-        n
-    }
-
     /// **并行预读专家 bank 的源页**（`pread` 填页缓存；每流 ~0.55 GB/s 冷盘，
     /// 4–6 流聚合 ~2.2 GB/s —— 这块盘冷读就是这么宽）。
     ///
-    /// 与 [`Self::prefetch_experts`]（`WILLNEED`）的分工：`WILLNEED` 是**异步提示**
-    /// （内核队列深度不受控，实测让 DMA 更慢）；本函数是**确定性预读**：调用方
-    /// 起线程、与主干装载重叠，最后 join 再 DMA ⇒ DMA 走页缓存（~5 GB/s）。
+    /// 为什么不用 `WILLNEED`（旧档已删，2026-12-17 复核）：它是**异步提示**，
+    /// 内核队列深度不受控，实测让紧随其后的 DMA 更慢；本函数是**确定性预读**
+    /// （`pread`）：调用方起线程、与主干装载重叠，最后 join 再 DMA ⇒ 走页缓存
+    /// （~5 GB/s）。
     ///
-    /// 返回 (张量数, 字节数)。
-    pub fn prefetch_experts_parallel(&self, threads: usize) -> (usize, usize) {
-        let mut names: Vec<String> = Vec::new();
-        for l in 0..self.kv.block_count {
+    /// **只读本 rank 真正会 DMA 的那一段**（2026-12-17 复核）：`layers` = 本段
+    /// 绝对层区间（PP 末段 = 20..40，MTP 在场时含 `blk.40`），`window` =
+    /// `[base, base+count)` 专家窗口（EP/TP）。旧版无差别预读**整份文件**
+    /// （TP2 每 rank 16.8 GiB，实际只用 8.12 GiB；PP 还多读别的段的层）。
+    ///
+    /// 张量在文件里是 `[E_full·rows, row_bytes]` 连续块 ⇒ 窗口 = 字节区间
+    /// `[base·eb, (base+count)·eb)`，`eb = nbytes / E_full`。分裂不整除
+    /// （几何失守）⇒ 退回整张量预读（预取是提示，不在这里做校验）。
+    ///
+    /// 返回 (张量数, 窗口字节数)。
+    pub fn prefetch_experts_parallel(
+        &self,
+        threads: usize,
+        layers: std::ops::Range<usize>,
+        window: (usize, usize),
+    ) -> (usize, usize) {
+        let e_full = self.kv.expert_count;
+        let (base, count) = window;
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for l in layers {
             for proj in ["gate", "up", "down"] {
-                names.push(format!("blk.{l}.ffn_{proj}_exps.weight"));
+                let name = format!("blk.{l}.ffn_{proj}_exps.weight");
+                let Some((shard, off, nbytes)) = self.set.tensor_span3(&name) else {
+                    continue;
+                };
+                let eb = if e_full > 0 && nbytes.is_multiple_of(e_full) {
+                    nbytes / e_full
+                } else {
+                    0
+                };
+                let windowed = eb > 0 && base + count <= e_full && count > 0;
+                spans.push(if windowed {
+                    ((shard), off + base * eb, count * eb)
+                } else {
+                    (shard, off, nbytes)
+                });
             }
         }
-        let bytes: usize = names
-            .iter()
-            .filter_map(|n| self.set.tensor_span(n))
-            .sum();
-        let n = names.len();
+        let bytes: usize = spans.iter().map(|s| s.2).sum();
+        let n = spans.len();
         if threads <= 1 {
-            for name in &names {
-                self.set.readahead(name);
+            for &(shard, off, len) in &spans {
+                self.set.readahead_at(shard, off, len);
             }
             return (n, bytes);
         }
         let chunk = n.div_ceil(threads);
         std::thread::scope(|sc| {
-            for part in names.chunks(chunk.max(1)) {
+            for part in spans.chunks(chunk.max(1)) {
                 let set = &self.set;
                 sc.spawn(move || {
-                    for name in part {
-                        set.readahead(name);
+                    for &(shard, off, len) in part {
+                        set.readahead_at(shard, off, len);
                     }
                 });
             }
@@ -623,17 +621,37 @@ impl Qwen4GgufSource {
         (bytes, false)
     }
 
-    /// 专家源页 resident 占比（诊断：1.0 = 已热）
-    pub fn experts_resident_ratio(&self) -> f32 {
+    /// **专家源页 resident 占比**（诊断：1.0 = 已热）。
+    ///
+    /// 2026-12-17 复核：只统计**本段 × 本 rank 窗口**（与预读/DMA 同域）——
+    /// 旧版按全文件算，EP/PP 下会把「别人的层/窗口」也算进来，日志显示 ~1.0
+    /// 而实际只驻留半个窗口，误导 boot 判读。
+    pub fn experts_resident_ratio(
+        &self,
+        layers: std::ops::Range<usize>,
+        window: (usize, usize),
+    ) -> f32 {
+        let e_full = self.kv.expert_count;
+        let (base, count) = window;
         let mut sum = 0f32;
         let mut n = 0usize;
-        for l in 0..self.kv.block_count {
+        for l in layers {
             for proj in ["gate", "up", "down"] {
-                let phys = format!("blk.{l}.ffn_{proj}_exps.weight");
-                if self.set.tensor(&phys).is_some() {
-                    sum += self.set.resident_ratio(&phys);
-                    n += 1;
+                let name = format!("blk.{l}.ffn_{proj}_exps.weight");
+                let Some((shard, off, nbytes)) = self.set.tensor_span3(&name) else {
+                    continue;
+                };
+                let eb = if e_full > 0 && nbytes.is_multiple_of(e_full) {
+                    nbytes / e_full
+                } else {
+                    0
+                };
+                if eb > 0 && count > 0 && base + count <= e_full {
+                    sum += self.set.resident_ratio_at(shard, off + base * eb, count * eb);
+                } else {
+                    sum += self.set.resident_ratio_at(shard, off, nbytes);
                 }
+                n += 1;
             }
         }
         if n == 0 { 0.0 } else { sum / n as f32 }
@@ -1371,12 +1389,6 @@ mod tests {
             return; // 未设 = 跳过
         };
         let probe = Qwen4GgufSource::open(&first).expect("open");
-        let (nk, nv, hv) = (
-            probe.kv.ssm_group_count,
-            probe.kv.ssm_time_step_rank,
-            probe.kv.ssm_state_size,
-        );
-        let (nq, hd) = (probe.kv.head_count, probe.kv.key_length);
         let gdn_layer = probe
             .kv
             .recurrent_layers
@@ -1448,7 +1460,6 @@ mod tests {
             assert_eq!(&rebuilt[..], &full[..], "[{key}]（{what}）两 rank 拼回 ≠ 全量");
         }
         // 专家：EP 窗口（bank 用）已另有门（`expert_facts`），此处只查路由/稠密。
-        let _ = (nk, nv, hv, nq, hd);
     }
 
     #[test]

@@ -319,8 +319,9 @@ pub(crate) fn select_draft_vocab(
             out.push(id);
         }
     }
-    eprintln!(
-        "[draft-vocab] 词表 {vocab} → {} 行（档 {}；ascii≤64k {ascii} / cjk {cjk}）",
+    owl_shared::log_info!(
+        "draft-vocab",
+        "词表 {vocab} → {} 行（档 {}；ascii≤64k {ascii} / cjk {cjk}）",
         out.len(),
         mode.label()
     );

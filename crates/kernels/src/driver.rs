@@ -5926,10 +5926,14 @@ pub mod elems {
     /// 控制面融合（2026-12-13）：grid=(T,1,1)、block 256。
 
     /// rank 版 plan（2026-12-13）：grid=(1,1,1)、block 256；n≤64、e≤blockDim。
+    ///
+    /// `e` 的真实上限是 **blockDim=256**（核里 `if (tid < e) off[tid]=…`，
+    /// 超出部分永远不会写）—— 2026-12-17 复核把断言从 1024 改成 256：
+    /// PagedSpec 允许 E≤1024，E∈[257,1024] 会静默少写 `off[e]`。
     pub fn moe_rank_plan_f32(n: usize, e: usize, k: usize) -> KernelPick {
         assert!(
-            n >= 1 && n <= 64 && k >= 1 && e <= 1024,
-            "moe_rank_plan 形状越界"
+            n >= 1 && n <= 64 && k >= 1 && e <= 256,
+            "moe_rank_plan 形状越界（n≤64、e≤256、k≥1）"
         );
         KernelPick::of::<crate::ops::elems::MoeRankPlanF32>(Shape {
             grid: (1, 1, 1),

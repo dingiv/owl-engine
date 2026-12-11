@@ -507,8 +507,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // ⚠️ 探针一律 `eprintln!`：`log_*!` 在未开 `owl-shared/log` feature 的
         // 测试构建里是**编译期剔除**的（上一次 `[pf-ple]` 三次跑一次没打，就是这个）。
         if crate::exec::nanprobe::Mode::get().on() {
-            eprintln!(
-                "[nanprobe] enq base={base} t={t} last={is_last} ple={} slot={}",
+            owl_shared::log_debug!(
+                "nanprobe",
+                "enq base={base} t={t} last={is_last} ple={} slot={}",
                 if self.ple.is_some() { "Some" } else { "None" },
                 host.gdn_slot
             );
@@ -821,7 +822,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             {
                 let face = self.graphs.session.face_mut();
                 let line = nanprobe::readback_line(face, &tag, &parts).await?;
-                eprintln!("{line}");
+                owl_shared::log_debug!("nanprobe", "{line}");
             }
         }
         // ── QSA（Qwen4）：本 chunk 的 paged metadata ──
@@ -1333,7 +1334,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     let face = self.graphs.session.face_mut();
                     face.dtoh(&hfb, &mut buf).await?;
                 }
-                eprintln!(
+                owl_shared::log_debug!(
+                    "nanprobe",
                     "{}",
                     crate::exec::nanprobe::line_from_slices("readback", &buf, d.dtype, &segs)
                 );
@@ -1347,7 +1349,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 let face = self.graphs.session.face_mut();
                 let line = crate::exec::nanprobe::readback_line(face, "ple-after", &post).await?;
-                eprintln!("{line}");
+                owl_shared::log_debug!("nanprobe", "{line}");
             }
             if !self.logit_dump.off() {
                 let lb = &blks[0];

@@ -900,13 +900,14 @@ impl<D: DeviceClient> DeviceSet<D> {
 
 /// ## ⚠️ 临时诊断面（A6 定位，2026-12-15；**A6 结案时整段删除**）：
 /// 一步结束后**一次性**回读：每 QSA 层 "本 turn 全链 K 页" 的 FNV + 每 GDN 层
-/// conv_v/rec 的 slot 行 FNV → stderr。跨进程对拍 ⇒ 首个不同的层。
+/// conv_v/rec 的 slot 行 FNV → 日志（tag `a6`/`a1`）。跨进程对拍 ⇒ 首个不同的层。
 /// **非掩蔽**：只在步末 D2H（不是每 launch），不会像 law/taps 那样把竞态压掉。
+/// 开关 = `[probes] layer_fnv`（2026-12-18 前是 `OWL_DIAG_LAYER_FNV` env）。
 async fn probe_layer_fnv<D: DeviceClient>(
     r: &mut RankDev<D>,
     memory: &crate::running::Memory,
     sid: u64,
-    kv_slot: u32,
+    _kv_slot: u32,
     gdn_slot: usize,
     side: &str,
     tag: &str,
@@ -925,11 +926,14 @@ async fn probe_layer_fnv<D: DeviceClient>(
         let s = memory.bank.session(sid)?;
         s.block_table.clone()
     };
-    if let Ok(txt) = std::env::var("OWL_DIAG_LAYER_FNV") {
-        let _ = std::fs::write(
-            format!("/tmp/kdbg/bt-{side}-{tag}.txt"),
-            format!("{txt} {:?}\n", chain),
-        );
+    // 块表落盘 = "读者寻址"的事实源（跨进程对拍先分它）；目录由 `probe_path_in` 负责建。
+    match crate::probe_dump::probe_path_in("kdbg", &format!("bt-{side}-{tag}.txt")) {
+        Ok(p) => {
+            if let Err(e) = std::fs::write(&p, format!("{chain:?}\n")) {
+                owl_shared::log_warn!("a6", "块表落盘失败 {p}: {e}");
+            }
+        }
+        Err(e) => owl_shared::log_warn!("a6", "kdbg 目录不可用: {e}"),
     }
     let fnv = |b: &[u8]| {
         b.iter().fold(0xcbf29ce484222325u64, |a, &x| {
@@ -943,7 +947,6 @@ async fn probe_layer_fnv<D: DeviceClient>(
     for (pi, b) in chain.iter().enumerate() {
         probes.push((format!("p{pi}"), *b));
     }
-    let _ = kv_slot;
     for (kvi, (k, _v)) in r.pool.kv_caches().iter().enumerate() {
         let mut total = 0xcbf29ce484222325u64;
         let Op::Block { id } = k.op() else { continue };
@@ -962,7 +965,11 @@ async fn probe_layer_fnv<D: DeviceClient>(
                 .await?;
             total = (total ^ fnv(&buf)).wrapping_mul(0x100000001b3);
         }
-        eprintln!("[a6L] {tag} {side} k{kvi} fnv={total:016x} pages={}", probes.len());
+        owl_shared::log_info!(
+            "a6",
+            "{tag} {side} k{kvi} fnv={total:016x} pages={}",
+            probes.len()
+        );
     }
     // **QSA 池内容**（compressed / carry）：判定"漂移是写侧变了还是读侧变错地址"。
     if let Some(q) = r.pool.qsa_layer_caches() {
@@ -983,10 +990,16 @@ async fn probe_layer_fnv<D: DeviceClient>(
                     .face_mut()
                     .dtoh_at(&src, 0, &mut buf)
                     .await?;
-                eprintln!("[a1] {tag} {side} q{i}/{tag2} fnv={:016x}", fnv(&buf));
+                owl_shared::log_info!("a1", "{tag} {side} q{i}/{tag2} fnv={:016x}", fnv(&buf));
                 if i == 0 && tag2 == "cmp" {
                     // 池原文 + 块表落盘：离线核对"读者地址 ⊂ 写者地址"
-                    let _ = std::fs::write(format!("/tmp/kdbg/cmp-{side}-{tag}.bin"), &buf);
+                    if let Ok(p) =
+                        crate::probe_dump::probe_path_in("kdbg", &format!("cmp-{side}-{tag}.bin"))
+                    {
+                        if let Err(e) = std::fs::write(&p, &buf) {
+                            owl_shared::log_warn!("a6", "池原文落盘失败 {p}: {e}");
+                        }
+                    }
                 }
             }
         }
@@ -1004,14 +1017,14 @@ async fn probe_layer_fnv<D: DeviceClient>(
                 .face_mut()
                 .dtoh_at(&src, gdn_slot * n, &mut buf)
                 .await?;
-            eprintln!("[a1] {tag} {side} g{gi}/{name} fnv={:016x}", fnv(&buf));
+            owl_shared::log_info!("a1", "{tag} {side} g{gi}/{name} fnv={:016x}", fnv(&buf));
         }
     }
     Ok(())
 }
 
 impl<D: DeviceClient> DeviceSet<D> {
-    /// **诊断面**（`OWL_DIAG_LAYER_FNV`，默认关）：逐 rank 把当前槽的 K 页 + GDN 状态打 stderr
+    /// **诊断面**（`[probes] layer_fnv`，默认关）：逐 rank 把当前槽的 K 页 + GDN 状态打日志
     /// 并落 `fnv`/块表 —— A1/A6/A7 定位「首个分歧层」用；关档零成本。
     pub(crate) async fn probe_layer_fnv_all(
         &mut self,

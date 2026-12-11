@@ -330,11 +330,6 @@ impl SessionStore {
         Ok(freed)
     }
 
-    /// 清空内容寻址复用面（boot/测试/池重建）。
-    pub(crate) fn mtp_chain_clear(&mut self) -> Result<()> {
-        self.mtp_chain_drop()
-    }
-
     /// 替换 MTP 表（先还旧表，失败恢复旧表）。
     pub(crate) fn commit_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
         let mut old = {

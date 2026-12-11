@@ -675,7 +675,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
         // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：`t = m+1`，
         // 覆盖到**满载轮**（`m = depth`）⇒ 桶数 = depth+2（含 t=1 的链步）。
-        // 与 MTP 的 attach 面同源（pool.mtp_qsa_cache / mtp_kv_leaf 在捕获期烘进图）。
+        // 与 MTP 的 attach 面同源（pool.qsa_mtp_cache / mtp_kv_leaf 在捕获期烘进图）。
         // index = t ∈ 1..=buckets（0 不用）；face 不够时该桶降级 eager（有 WARN）。
         let buckets = (boot.spec.depth().max(1) + 1)
             .min(crate::state::QWEN4_MTP_MAX_DEPTH + 1)
@@ -3329,8 +3329,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                     "qwen4.draft_head_off",
                 )
                 .await?;
-            eprintln!(
-                "[draft-head-subset] gguf-blocks {n_sub} 行 / {:.1} MiB（表 {rows} 行 {:.0} MiB 的 {:.0}%）、{}\
+            owl_shared::log_info!(
+                "draft-head-subset",
+                "gguf-blocks {n_sub} 行 / {:.1} MiB（表 {rows} 行 {:.0} MiB 的 {:.0}%）、{}\
                  段 D2D、{:.2}s",
                 (n_sub * row_bytes) as f64 / (1u64 << 20) as f64,
                 (rows * row_bytes) as f64 / (1u64 << 20) as f64,
@@ -3460,8 +3461,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 }
             }
         }
-        eprintln!(
-            "[draft-head-subset] i8-rows {n_sub} 行 / {:.1} MiB（头 {hrows} 行 {:.0} MiB 的 {:.0}%）、{}\
+        owl_shared::log_info!(
+            "draft-head-subset",
+            "i8-rows {n_sub} 行 / {:.1} MiB（头 {hrows} 行 {:.0} MiB 的 {:.0}%）、{}\
              段 copy_batch、{:.2}s",
             (n_sub * (k + 4)) as f64 / (1u64 << 20) as f64,
             (hrows * (k + 4)) as f64 / (1u64 << 20) as f64,

@@ -433,7 +433,10 @@ impl PagedHost {
         match self {
             Self::Fp8(_) => PagedQuant::Fp8,
             Self::Awq(_) => PagedQuant::AwqG32,
-            // 型在 `PagedSpec.quant` 里（host 不需要再带一份）
+            // ⚠️ 型在 `PagedSpec.quant` 里（host 不需要再带一份）。这里返回的
+            // Q4_K 只是**占位**：唯一消费者是 host/slot 格式不配对的报错串；
+            // 别拿它做选核/分派（真型见 `PagedSpec.quant`，Qwen4 是 IQ4_XS/Q4_K、
+            // MTP 块是 Q5_K）。
             Self::Gguf(_) => {
                 PagedQuant::Gguf(GgufExpertTys::uniform(crate::formats::gguf::GgmlTy::Q4K))
             }
@@ -727,13 +730,41 @@ pub fn cpu_wait(
 /// 顶层 I/O 函数，便于单独测）。
 ///
 /// 语义：pair 的**文件顺序 = 路由热度降序**（每层独立排名）。
-pub fn write_heat_profile(path: &std::path::Path, hist: &[Vec<u32>]) -> std::io::Result<()> {
+///
+/// **专家号 = 全局 id，头里的 `n_experts` = 全局 E**（STRP 契约，2026-12-17
+/// 复核）：`hist` 是**本 bank** 的直方图（EP 窗口档只有 local E 行），所以
+/// 必须再给 `expert_base` / `expert_total` 把它映射回全局域；单卡档给
+/// `(0, E)`。写「本地 id」的档轻则被 reader 的 `ne == 全局 E` 拒，重则
+/// （ne 恰巧相等时）静默把热度贴到别人的专家上。
+pub fn write_heat_profile(
+    path: &std::path::Path,
+    hist: &[Vec<u32>],
+    expert_base: usize,
+    expert_total: usize,
+) -> std::io::Result<()> {
     let nl = hist.len();
     let ne = hist.first().map(|h| h.len()).unwrap_or(0);
-    let n_ranked = nl * ne;
+    let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if nl > u16::MAX as usize || expert_total > u16::MAX as usize {
+        return Err(bad(format!(
+            "heat_profile: 层 {nl} / 全局 E {expert_total} 超出 u16"
+        )));
+    }
+    if hist.iter().any(|h| h.len() != ne) {
+        return Err(bad("heat_profile: 各层直方图长度不一致".into()));
+    }
+    let end = expert_base
+        .checked_add(ne)
+        .ok_or_else(|| bad(format!("heat_profile: 窗口起点 {expert_base} + {ne} 溢出")))?;
+    if end > expert_total {
+        return Err(bad(format!(
+            "heat_profile: 窗口 [{expert_base}, +{ne}) 越界（全局 E={expert_total}）"
+        )));
+    }
+    let n_ranked: usize = hist.iter().map(|h| h.len()).sum();
     let mut buf: Vec<u8> = Vec::with_capacity(24 + n_ranked * 4);
     buf.extend_from_slice(b"STRP");
-    for x in [1u32, nl as u32, ne as u32, n_ranked as u32, n_ranked as u32] {
+    for x in [1u32, nl as u32, expert_total as u32, n_ranked as u32, n_ranked as u32] {
         buf.extend_from_slice(&x.to_le_bytes());
     }
     for (l, h) in hist.iter().enumerate() {
@@ -742,7 +773,7 @@ pub fn write_heat_profile(path: &std::path::Path, hist: &[Vec<u32>]) -> std::io:
         idx.sort_by(|&a, &b| h[b as usize].cmp(&h[a as usize]).then(a.cmp(&b)));
         for e in idx {
             buf.extend_from_slice(&(l as u16).to_le_bytes());
-            buf.extend_from_slice(&(e as u16).to_le_bytes());
+            buf.extend_from_slice(&((expert_base + e as usize) as u16).to_le_bytes());
         }
     }
     std::fs::write(path, buf)
@@ -1380,8 +1411,11 @@ pub fn unpermute(
         .with_shape(Dtype::F16, merged.shape().to_vec())
 }
 
-/// **单波 paged + CPU bridge 的掩码 combine**：先看 `route_w`，0 跳过，
-/// 不读 CPU entry 未初始化的 dispatch pos。加法序与 `combine` 相同。
+/// **单波 paged + CPU bridge / EP 窗口档的掩码 combine**：先看 `route_w`，0 跳过，
+/// 不读越窗/CPU entry 未初始化的 dispatch pos。加法序与 `combine` 相同。
+///
+/// 校验与 [`crate::layers::moe::combine`] 同律（2026-12-17 复核）：本核是窗口档
+/// **唯一**的 combine 入口，无校验的误用会变成设备侧越界读（读 `disp` 垃圾 pos）。
 pub fn combine_masked(
     ye: &TensorOps,
     disp: &TensorOps,
@@ -1390,6 +1424,38 @@ pub fn combine_masked(
     top_k: usize,
     hidden: usize,
 ) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![tokens, hidden], detail);
+    if tokens == 0 || top_k == 0 || hidden == 0 {
+        return bad("SparseMoe(paged/combine_masked): tokens/top_k/hidden 必须 > 0".into());
+    }
+    let slots = tokens * top_k;
+    if ye.shape() != [slots, hidden] {
+        return bad(format!(
+            "SparseMoe(paged/combine_masked): ye {:?} ≠ [{slots},{hidden}]",
+            ye.shape()
+        ));
+    }
+    if ye.dtype != Dtype::F16 {
+        return bad(format!(
+            "SparseMoe(paged/combine_masked): ye 只接 F16（masked 核是 f16 专用），得 {:?}",
+            ye.dtype
+        ));
+    }
+    if disp.shape() != [3 * slots] || disp.dtype != Dtype::F32 {
+        return bad(format!(
+            "SparseMoe(paged/combine_masked): disp {:?}/{:?} 必须是 [{}] F32（token|weight|pos）",
+            disp.shape(),
+            disp.dtype,
+            3 * slots
+        ));
+    }
+    if route_w.shape() != [slots] || route_w.dtype != Dtype::F32 {
+        return bad(format!(
+            "SparseMoe(paged/combine_masked): route_w {:?}/{:?} 必须是 [{slots}] F32",
+            route_w.shape(),
+            route_w.dtype
+        ));
+    }
     TensorOps::call(SemanticKernel::MoePagedCombineMaskedF16)
         .arg(ye)
         .arg(disp)
@@ -1724,6 +1790,27 @@ enum RouteInput<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// **窗口档只接 K=E 全驻留**（2026-12-17 复核）——消费者级不变量。
+///
+/// EP 的 `id=−1` 只被「rank_plan/dispatch 跳负号 + masked combine」这一条链
+/// 处理；单/多波分支（K<E）走的是 `combine`（非 masked，会读 `-1` 条目的
+/// 未初始化 `disp` pos），`slot_ids` 的 GGUF 臂也直接毒化。今天靠 PagedSpec
+/// 构造期那三道门（GGUF 只接 K=E / `copy()` 无 GGUF 臂 / 目录档 EP 拒）挡着；
+/// 这里把它升级成消费者自己的门，将来补 GGUF 搬页核或接 EP K<E 时不会静默走错。
+fn check_windowed_all_resident(spec: &MoeSpec, paged: &PagedSpec) -> Result<(), String> {
+    if spec.windowed() && !paged.all_resident() {
+        return Err(format!(
+            "SparseMoe(paged): 专家窗口 [{}, +{}) 只接 K=E 全驻留（得 K={} / 本地 E={}）——\
+             单/多波分支对 id=−1 的跳过尚未接线",
+            spec.expert_base,
+            spec.local_experts(),
+            paged.slots,
+            paged.experts
+        ));
+    }
+    Ok(())
+}
+
 fn routed_forward_paged_impl(
     spec: MoeSpec,
     xsh: &[usize],
@@ -1763,6 +1850,23 @@ fn routed_forward_paged_impl(
         return bad(format!(
             "SparseMoe(paged): slots {} < top_k {}（单步至少装得下一个 token 的路由）",
             paged.slots, spec.top_k
+        ));
+    }
+    if let Err(detail) = check_windowed_all_resident(&spec, paged) {
+        return bad(detail);
+    }
+    // **专家窗口 × CPU 腿 = 互斥**（2026-12-17 复核）：两条腿都用 `id=−1`
+    // 表达「本条不由 GPU 算」，但含义不同（越窗 = 对端负责；CPU = host 负责），
+    // 且窗口档的 combine 只认 masked 档（不读 CPU 回填的 parts）。
+    // 目前窗口档只能走 GGUF K=E（all_resident ⇒ bridge/cpu_share 均为 None），
+    // 这里把它从「构造上的巧合」改成显式不变量。
+    if spec.windowed() && (layer.cpu_bridge.is_some() || layer.cpu_share.is_some()) {
+        return bad(format!(
+            "SparseMoe(paged): 专家窗口 [{}, +{}) 与 CPU 腿互斥（bridge={} / cpu_share={}）",
+            spec.expert_base,
+            spec.local_experts(),
+            layer.cpu_bridge.is_some(),
+            layer.cpu_share.is_some()
         ));
     }
     match paged.quant {
@@ -2070,7 +2174,10 @@ fn routed_forward_paged_impl(
         let disp_zero = windowed;
         let (off, disp) = match (&front, &cpu_finish) {
             (Some((_, _, o, d)), None) => (o.clone(), d.clone()),
-            _ if entries <= 64 && cpu_finish.is_none() => {
+            // **rank 核的 off[e] 只有 blockDim=256 个线程写**（见
+            // `owl_moe_rank_plan_f32` / driver 的 `e<=256` 断言）⇒ 本地 E>256
+            // 必须回落 `offsets+dispatch`（那条链支持 E≤1024）。
+            _ if entries <= 64 && spec.local_experts() <= 256 && cpu_finish.is_none() => {
                 // off 的 bin 数 = **本地**专家数（EP 窗口档；非窗口 = 全局 E）。
                 let (disp, off) = if disp_zero {
                     crate::layers::moe::rank_plan_zeroed(
@@ -2281,11 +2388,18 @@ fn routed_forward_paged_impl(
                 Some(_) => x16.clone(),
                 None => gather(&x16, &disp, &off, entries, spec.hidden, paged.slots),
             };
-            // **收尾散射档暂不启用**（2026-12-06）：核与接线都在（
-            // `moe_expert_gemm_w4a16_scatter` + `disp` 的 `inv`），但 K=E vs
-            // 多波的对拍**不逐位一致**（未定位），先只留 A 侧 `src_row`。
-            let _ = (&inv, &merged_t);
-            let merge: Option<(&TensorOps, &TensorOps)> = None;
+            // **收尾散射档**（刀 A；2026-12-06 写、2026-12-17 重开）：
+            // down-GEMM 直接按 `inv` 写进 `merged`（entry 序），省掉每波一发
+            // `unpermute`。旧结论「K=E vs 多波不逐位一致（未定位）」的对照组
+            // 里带着 2026-12-17 修掉的 **ids 作业表覆盖 bug**（大 T 时 K=E 侧
+            // 半输出为零），不可信；重开后由 `awq_ids_worktable_*`、
+            // `awq_prod_geom_*`、`paged_moe_bit_identical_*` 三条门盯。
+            // 收尾散射只接 **A16**：A8 的 down 走 `moe_expert_gemm_w4a8`（没有
+            // scatter 变体），其 prefill 早退分支也不看 merge；FP8 更没有
+            // scatter 核。⇒ 只在 AwqG32 且 t≥2 时开。
+            let merge: Option<(&TensorOps, &TensorOps)> =
+                (matches!(paged.quant, PagedQuant::AwqG32) && t >= 2)
+                    .then_some((&merged_t, &inv));
             let ye = expert_waves(
                 &spec,
                 &layer,
@@ -2301,7 +2415,10 @@ fn routed_forward_paged_impl(
                 src_row.as_ref(),
                 false, // 多波档 = prefill（t 大）⇒ 不走 F6 快路
             );
-            merged_t = {
+            merged_t = if merge.is_some() {
+                // 散射档：`expert_waves` 的输出**就是** merged 块（entry 序）。
+                ye
+            } else {
                 unpermute(
                     &ye,
                     &disp,
@@ -2766,6 +2883,10 @@ fn expert_waves(
             //
             // 判据：**entries ≤ 槽数** 才走本档 —— prefill（entries = T·K，可上万）
             // 仍用 grouped：一列 CTA 顺序吃自己的 entry，权重行在 L1/L2 里复用。
+            // ⚠️ 判据里的 `paged.slots` 是**本地**专家数：EP（E=128）把
+            // per-entry↔mma 的切换点从 T=33 挪到 **T=17**（top_k=8）⇒ 同一条
+            // 中短 prompt 在 TP2 与单卡上会走不同算术核（mmvq vs mmq）。
+            // 数值上没问题（两条臂各有门），但跨配置对比要记住这个分叉。
             let disp = paged.all_resident() && entries <= paged.slots;
             // **prefill 走 MMA 档**（2026-12-13 W3）：`entries > slots` 时 grouped
             // 标量档每发只有 4.1 TFLOPS（每条 entry 重读整行权重），而
@@ -3061,16 +3182,34 @@ fn expert_waves(
             );
             let up = gemm(xe, &slot.up, &slot.up_scale, spec.intermediate, spec.hidden);
             let act = silu_mul(&gate, &up);
+            // **down 的混合臂**（与 `routed_forward_pre_logits` 同律，2026-12-17）：
+            // t ≤ 8 只把 down 换成零补零的 GEMV（gate/up 不动）。paged 与
+            // full-bank 两条路径必须选**同一个核** —— 否则 t=3 的
+            // `paged_all_resident_matches_full_bank` 会差 1 ULP（6f0d5896 引入
+            // 混合臂时只改了 full 路径）。
             // AR 标在 combine 之后（`routed_forward_paged` 尾部）—— 见同函数
             // 上方注释：本输出是 [entries, hidden] 的每波部分和，标在这里
             // 会白搬 8 倍字节。
-            gemm(
-                &act,
-                &slot.down,
-                &slot.down_scale,
-                spec.hidden,
-                spec.intermediate,
-            )
+            if t <= 8 {
+                crate::layers::moe::expert_gemm::moe_expert_gemv(
+                    &act,
+                    off,
+                    &slot.down,
+                    &slot.down_scale,
+                    entries,
+                    spec.hidden,
+                    spec.intermediate,
+                    paged.slots,
+                )
+            } else {
+                gemm(
+                    &act,
+                    &slot.down,
+                    &slot.down_scale,
+                    spec.hidden,
+                    spec.intermediate,
+                )
+            }
         }
         PagedSlot::Awq(slot) => {
             // **W4A8（全驻留 K=E 的 prefill 档；2026-12-07 补）**：
@@ -3273,11 +3412,15 @@ fn expert_waves(
             };
             // A 行映射块（`gsrc` 关时给占位块；核内不读）
             let placeholder = no_src_row();
-            let src_map = src_row.unwrap_or(&placeholder);
             let out = match merge {
                 // **散射档**（刀 A）：down 直接写 entry 序的 `merged`（行映射 = `inv`），
                 // 下游 `combine_entries` 不必再等一发 `unpermute`。
                 Some((merged_t, inv)) => {
+                    // ⚠️ down 的 A 是 `act`（**dispatch 序**）⇒ 这里**不能**传
+                    // `src_row`/`gsrc`（那是 token 映射，只服务从 x16 取 A 行的
+                    // gate/up）。2026-12-06 的「散射档不逐位」就是这条：把
+                    // token id 当 A 行索引套在 act 上 ⇒ 取错行。现在传占位块 +
+                    // gsrc=false，与 `None` 档同一 A 语义。
                     crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_scatter(
                         merged_t,
                         &act,
@@ -3286,8 +3429,8 @@ fn expert_waves(
                         &slot.down_scale,
                         &slot.down_zp,
                         inv,
-                        src_map,
-                        src_row.is_some(),
+                        &placeholder,
+                        false,
                         entries,
                         spec.hidden,
                         spec.intermediate,
@@ -3312,8 +3455,14 @@ fn expert_waves(
                             spec.intermediate,
                             paged.slots,
                         )
-                    } else if let Some(ids_t) = ids {
-                        // **ids 作业表**（decode/verify 的 down；grid.y=entries）
+                    } else if let Some(ids_t) = ids.filter(|_| entries < paged.slots) {
+                        // **ids 作业表**（decode/verify 的 down；grid.y=entries）。
+                        // **只在 `entries < slots` 时用**（2026-12-17 复核）：
+                        // 核内 `gy = if use_ids && n < e { n } else { e }`，而
+                        // `ex = ids[blockIdx.y]` —— n ≥ e 时只扫 `ids[0..e]`
+                        // （**entry 序**），没被扫到的专家的整组行不会被写
+                        // （实测 E=8/n=16：一半输出恒零）。n ≥ e 一律走
+                        // grouped（grid.y=全部槽，覆盖与 ids 无关）。
                         crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_ids(
                             &act,
                             off,
@@ -3407,6 +3556,39 @@ mod gpu_tests {
 
     fn u32b(v: &[u32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// **窗口档 combine 的唯一入口必须有门**（2026-12-17 复核）：
+    /// `combine_masked` 以前无任何校验，`disp`/`route_w` 形状错会变成
+    /// 设备侧越界读（它按 `disp[2n+ent]` 取 pos，再读 `ye[pos]`）。
+    #[test]
+    fn combine_masked_rejects_bad_declarations() {
+        let (t, k, h) = (2usize, 2usize, 4usize);
+        let slots = t * k;
+        let ye = TensorOps::from_host(Dtype::F16, vec![slots, h], &vec![0u8; slots * h * 2]);
+        let disp = TensorOps::from_host(Dtype::F32, vec![3 * slots], &f32b(&vec![0.0; 3 * slots]));
+        let w = TensorOps::from_host(Dtype::F32, vec![slots], &f32b(&vec![1.0; slots]));
+        assert!(!combine_masked(&ye, &disp, &w, t, k, h).is_poisoned());
+        // hidden 不符 ⇒ ye 形状错
+        let bad = combine_masked(&ye, &disp, &w, t, k, h + 1);
+        assert!(
+            bad.is_poisoned()
+                && bad.err.as_ref().is_some_and(|e| e.detail.contains("ye")),
+            "{:?}",
+            bad.err
+        );
+        // top_k 不符 ⇒ ye/route_w 形状错
+        let bad = combine_masked(&ye, &disp, &w, t, k + 1, h);
+        assert!(bad.is_poisoned(), "{:?}", bad.err);
+        // disp dtype 错
+        let disp16 = TensorOps::from_host(Dtype::F16, vec![3 * slots], &vec![0u8; 6 * slots]);
+        let bad = combine_masked(&ye, &disp16, &w, t, k, h);
+        assert!(
+            bad.is_poisoned()
+                && bad.err.as_ref().is_some_and(|e| e.detail.contains("disp")),
+            "{:?}",
+            bad.err
+        );
     }
 
     /// 合法 e4m3 字节（|v| ∈ [1, 1.375)，**全正**）：避免 NaN/Inf；
@@ -3744,6 +3926,189 @@ mod gpu_tests {
         assert!(
             off1.iter().all(|b| *b == 0),
             "越窗条目没有清零（窗口 [4,8) 收到全量 id [1,2]）"
+        );
+    }
+
+    // ── GGUF 窗口档的 **prefill（mma）** 门（2026-12-17 复核）──
+    //
+    // 为什么单独有这条：EP 让 `entries <= slots` 的切换点从 T=33 挪到 T=17
+    // （top_k=8 时），生产 prefill（chunk 2048）走的正是 `entries > slots`
+    // 的 **mma** 分支；而既有 EP 门只跑 t=1（per-entry 档）。这里用确定性
+    // Q4_K 字节（d=0.01、dmin=0，值有限且非零）把 mma 档的
+    // 「窗内 == 全量逐位 / 越窗 == 精确零 / base≠0 的 id−base」钉住。
+    const GQK: usize = 256; // Q4_K 块宽（元素）
+    const GQB: usize = 144; // Q4_K 块字节
+    const GH: usize = 256; // hidden（k 必须是块宽整倍）
+    const GI: usize = 256; // intermediate（rows 必须是 MMA tile=128 整倍）
+    /// 全量 fixture 的专家数（`EFULL`；窗口 fixture 只是它的切片）。
+    const GE: usize = 8;
+
+    /// 确定性 Q4_K 字节：`d=0.01`、`dmin=0`，`scales/qs` 走 LCG。
+    ///
+    /// 判据用不到"真值"：门只比较「同一份字节在两个 bank 几何下是否逐位同」，
+    /// 所以只要能保证块结构合法、输出有限且非零即可。
+    fn q4k_bytes(nblocks: usize, seed: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(nblocks * GQB);
+        let d = half::f16::from_f32(0.01).to_le_bytes();
+        let mut st = seed | 1;
+        let mut next = move || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (st >> 24) as u8
+        };
+        for _ in 0..nblocks {
+            out.extend_from_slice(&d); // d
+            out.extend_from_slice(&[0, 0]); // dmin = 0（min 项恒 0）
+            for _ in 0..12 {
+                out.push(next());
+            }
+            for _ in 0..128 {
+                out.push(next());
+            }
+        }
+        out
+    }
+
+    /// 一块 **GGUF 全驻留 bank**：只装 `[e_off, e_off+e)` 窗口（字节取自
+    /// 全局专家号生成的全量字节 ⇒ 与全量 fixture 的对应专家逐字节相同）。
+    async fn gguf_window_layer(
+        gpu: &mut owl_cuda::GpuClient,
+        e: usize,
+        e_off: usize,
+    ) -> PagedExpertLayer {
+        let row_gate = GH / GQK * GQB; // gate/up 每行字节
+        let row_down = GI / GQK * GQB; // down 每行字节
+        let per_gate = GI * row_gate; // 每专家字节
+        let per_down = GH * row_down;
+        let g_all = q4k_bytes(GE * GI * GH / GQK, 0x1111);
+        let u_all = q4k_bytes(GE * GI * GH / GQK, 0x2222);
+        let d_all = q4k_bytes(GE * GH * GI / GQK, 0x3333);
+        let (lo, hi) = (e_off, e_off + e);
+        let g = &g_all[lo * per_gate..hi * per_gate];
+        let u = &u_all[lo * per_gate..hi * per_gate];
+        let d = &d_all[lo * per_down..hi * per_down];
+        let tg = TensorOps::from_host(Dtype::U8, vec![e * GI, row_gate], g);
+        let tu = TensorOps::from_host(Dtype::U8, vec![e * GI, row_gate], u);
+        let td = TensorOps::from_host(Dtype::U8, vec![e * GH, row_down], d);
+
+        // 驻留状态（all_resident 档 plan/copy 不发射，形状在场即可）。
+        let res_slot = gpu.alloc(Dtype::U32, e, "test.gguf.res_slot").await.unwrap();
+        let ident: Vec<u32> = (0..e as u32).collect();
+        let res_expert = gpu.alloc(Dtype::U32, e, "test.gguf.res_expert").await.unwrap();
+        gpu.htod_batch(&[
+            (&res_slot, 0, &u32b(&ident)),
+            (&res_expert, 0, &u32b(&ident)),
+        ])
+        .await
+        .unwrap();
+        let lastuse = gpu.alloc(Dtype::U32, e, "test.gguf.lastuse").await.unwrap();
+        let step = gpu.alloc(Dtype::U32, 1, "test.gguf.step").await.unwrap();
+        let waves = gpu.alloc(Dtype::U32, e, "test.gguf.waves").await.unwrap();
+        let step_slot = gpu.alloc(Dtype::U32, e, "test.gguf.step_slot").await.unwrap();
+        let plan = gpu.alloc(Dtype::U32, 2 * e, "test.gguf.plan").await.unwrap();
+        let plan_count = gpu.alloc(Dtype::U32, 1, "test.gguf.plan_count").await.unwrap();
+        let hits = gpu.alloc(Dtype::U32, e, "test.gguf.hits").await.unwrap();
+        let page = gpu.alloc(Dtype::U32, e, "test.gguf.page").await.unwrap();
+        PagedExpertLayer {
+            // K=E：host 字段与槽 bank 同源（与 engine 的 GGUF 构建同形态）
+            host: PagedHost::Gguf(GgufHostBank {
+                gate: tg.clone(),
+                up: tu.clone(),
+                down: td.clone(),
+            }),
+            slot: PagedSlot::Gguf(GgufBankTensors {
+                gate: tg,
+                up: tu,
+                down: td,
+            }),
+            state: PagedState {
+                res_slot: TensorOps::of_block(res_slot.id, Dtype::U32, vec![e]),
+                res_expert: TensorOps::of_block(res_expert.id, Dtype::U32, vec![e]),
+                lastuse: TensorOps::of_block(lastuse.id, Dtype::U32, vec![e]),
+                step: TensorOps::of_block(step.id, Dtype::U32, vec![1]),
+                waves: TensorOps::of_block(waves.id, Dtype::U32, vec![e]),
+                step_slot: TensorOps::of_block(step_slot.id, Dtype::U32, vec![e]),
+                plan: TensorOps::of_block(plan.id, Dtype::U32, vec![2 * e]),
+                plan_count: TensorOps::of_block(plan_count.id, Dtype::U32, vec![1]),
+                hits: TensorOps::of_block(hits.id, Dtype::U32, vec![e]),
+                page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
+                stat: PagedStat {
+                    tensor: TensorOps::zeros(Dtype::U32, vec![16]),
+                    host: 0,
+                    experts: e,
+                },
+            },
+            ring: None,
+            cpu_share: None,
+            cpu_bridge: None,
+        }
+    }
+
+    /// **GGUF 窗口 × prefill（mma，entries > slots）门**：
+    /// - 窗内路由 ⇒ 与全量 bank **逐位一致**（含 base≠0 的 id−base）；
+    /// - 越窗路由 ⇒ 输出**恰好零**（rank 间求和交给 AR）。
+    #[tokio::test]
+    async fn paged_gguf_window_prefill_mma_matches_full_and_zeroes() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let mut gpu = testkit::gpu_client().await;
+        let (topk, t) = (2usize, 20usize); // entries=40 > 窗口 4 ⇒ mma 档
+        let full = gguf_window_layer(&mut gpu, GE, 0).await;
+        let w0 = gguf_window_layer(&mut gpu, 4, 0).await;
+        let w1 = gguf_window_layer(&mut gpu, 4, 4).await;
+        let tys = GgufExpertTys::uniform(crate::formats::gguf::GgmlTy::Q4K);
+        let ps = |count: usize| {
+            PagedSpec::new_with_quant(count, count, PagedQuant::Gguf(tys)).expect("PagedSpec")
+        };
+        let spec = |base: usize, count: usize| {
+            MoeSpec::new(GH, GE, topk, GI, GI, true)
+                .expect("MoeSpec")
+                .with_expert_window(base, count)
+                .expect("窗口")
+        };
+        let x: Vec<f32> = (0..t * GH)
+            .map(|i| ((i as f32 + 3.0) * 0.017).cos() * 0.3)
+            .collect();
+        let x16 = TensorOps::from_host(Dtype::F16, vec![t, GH], &h16(&x));
+        // 固定权重（0.6/0.4）：越窗档由 localize 置 0，窗内档与全量档同一组。
+        let wv: Vec<f32> = (0..t * topk)
+            .map(|i| if i % 2 == 0 { 0.6 } else { 0.4 })
+            .collect();
+        let wt = TensorOps::from_host(Dtype::F32, vec![t * topk], &f32b(&wv));
+        let run = |spec: MoeSpec, layer: &PagedExpertLayer, ps: &PagedSpec, ids: &[f32]| {
+            let it = TensorOps::from_host(Dtype::F32, vec![t * topk], &f32b(ids));
+            routed_forward_paged_prepared(spec, &x16, &wt, &it, layer, ps)
+        };
+        let eval = async |gpu: &mut owl_cuda::GpuClient, op: TensorOps| -> Vec<u8> {
+            assert!(!op.is_poisoned(), "GGUF 窗口 prefill 毒化: {:?}", op.err);
+            let b = eval_ops(op.step(), gpu).await.expect("eval");
+            let mut got = vec![0u8; t * GH * 2];
+            gpu.dtoh(&b, &mut got).await.unwrap();
+            got
+        };
+        let in0: Vec<f32> = (0..t * topk)
+            .map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        let want = eval(&mut gpu, run(spec(0, GE), &full, &ps(GE), &in0)).await;
+        assert!(want.iter().any(|b| *b != 0), "参考输出全零 —— 门没有区分力");
+        let got = eval(&mut gpu, run(spec(0, 4), &w0, &ps(4), &in0)).await;
+        assert_eq!(want, got, "窗口 [0,4) 的 prefill(mma) 与全量 bank 不逐位一致");
+
+        // base≠0：全量 id [4,5] vs 窗口 [4,8)（4→0, 5→1）。
+        let in4: Vec<f32> = (0..t * topk)
+            .map(|i| if i % 2 == 0 { 4.0 } else { 5.0 })
+            .collect();
+        let want4 = eval(&mut gpu, run(spec(0, GE), &full, &ps(GE), &in4)).await;
+        assert!(want4.iter().any(|b| *b != 0), "base≠0 参考输出全零");
+        let got4 = eval(&mut gpu, run(spec(4, 4), &w1, &ps(4), &in4)).await;
+        assert_eq!(want4, got4, "窗口 [4,8) 的 prefill(mma) id−base 与全量不一致");
+
+        // 越窗：窗口 [0,4) 收到 id [4,5] ⇒ 恰好零。
+        let off0 = eval(&mut gpu, run(spec(0, 4), &w0, &ps(4), &in4)).await;
+        assert!(
+            off0.iter().all(|b| *b == 0),
+            "prefill(mma) 越窗条目没有清零（[0,4) 收到 id [4,5]）"
         );
     }
 
@@ -4851,6 +5216,67 @@ mod gpu_tests {
         gpu.dtoh(&b1, &mut v1).await.unwrap();
         gpu.dtoh(&b2, &mut v2).await.unwrap();
         assert_eq!(v1, v2, "gather+gemv 与 gemv_gsrc 不逐位一致");
+    }
+
+    /// **AWQ A16 down 的 ids 作业表门**（2026-12-17 复核）。
+    ///
+    /// 两个事故面（都在 2026-12-17 定谳并修掉）：
+    /// 1. `moe_expert_gemm_w4a16_ids` 的三态 scatter 只在 **v2** 核里实现；
+    ///    v1 把最后一参当**布尔** scatter（`scatter ? row_map : nullptr`）⇒
+    ///    传 2 会拿占位 `no_row_map()` 当输出行映射写坏输出（实测 I=128 的
+    ///    小几何 verify：down 输出只剩一行）。现在 v2 不合格 ⇒ 退回 grouped。
+    /// 2. 核内 `ex = ids[blockIdx.y]`、`gy = if use_ids && n<e {n} else {e}`；
+    ///    **n ≥ e** 时只扫 `ids[0..e]`（entry 序）⇒ 没被扫到的专家整组行不写
+    ///    （实测 E=8/n=16：一半输出恒零）。现在 `entries >= slots` 一律 grouped。
+    ///
+    /// 判据：与「K<E 搬页档（grouped down）」逐位一致，两种 T 各一次：
+    /// - T=2（entries=4 < slots=7）⇒ 走 **v2 ids 作业表**；
+    /// - T=8（entries=16 ≥ slots=7）⇒ 必须退回 **grouped**。
+    #[tokio::test]
+    async fn awq_ids_worktable_matches_waves_across_t() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 256;
+        const I: usize = 512; // 512 % 256 == 0 ⇒ down 走 v2（ids 档存在）
+        const E: usize = 8;
+        const TOPK: usize = 2;
+        let mut gpu = testkit::gpu_client().await;
+        let (_, all) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let (_, waves) = awq_fixture(&mut gpu, E, E - 1, I, H).await;
+        let spec = MoeSpec::new(H, E, TOPK, I, 128, true).unwrap();
+        let ps_all = PagedSpec::new_awq(E, E).unwrap();
+        let ps_k = PagedSpec::new_awq(E, E - 1).unwrap();
+        for t in [2usize, 8usize] {
+            let x: Vec<f32> = (0..t * H)
+                .map(|i| ((i as f32 + 7.0) * 0.017).cos() * 0.5)
+                .collect();
+            let xt = TensorOps::from_host(Dtype::F16, vec![t, H], &h16(&x));
+            // 前半 entry 只打专家 0..3，后半只打 4..7 —— 覆盖缺口最容易现形。
+            let half = t * TOPK / 2;
+            let ids: Vec<f32> = (0..t * TOPK)
+                .map(|i| {
+                    if i < half {
+                        (i % 4) as f32
+                    } else {
+                        (4 + i % 4) as f32
+                    }
+                })
+                .collect();
+            let wt = TensorOps::from_host(Dtype::F32, vec![t * TOPK], &f32b(&vec![0.5; t * TOPK]));
+            let it = TensorOps::from_host(Dtype::F32, vec![t * TOPK], &f32b(&ids));
+            let a = routed_forward_paged_prepared(spec, &xt, &wt, &it, &all, &ps_all);
+            let b = routed_forward_paged_prepared(spec, &xt, &wt, &it, &waves, &ps_k);
+            assert!(!a.is_poisoned() && !b.is_poisoned(), "{:?}/{:?}", a.err, b.err);
+            let ab = eval_ops(a.step(), &mut gpu).await.expect("eval all");
+            let bb = eval_ops(b.step(), &mut gpu).await.expect("eval waves");
+            let mut va = vec![0u8; t * H * 2];
+            let mut vb = vec![0u8; t * H * 2];
+            gpu.dtoh(&ab, &mut va).await.unwrap();
+            gpu.dtoh(&bb, &mut vb).await.unwrap();
+            assert_eq!(va, vb, "T={t}: K=E 的 A16 down 与 grouped 档不逐位一致");
+        }
     }
 
     /// **AWQ paged 门**：K = E（常驻，不搬页）vs K = 4（2 波搬页）逐位一致。
@@ -7164,6 +7590,60 @@ mod dispatch_tests {
         assert_eq!(d.down(1), DownArm::Gemv);
         assert_eq!(d.down(5), DownArm::Gemm);
         assert_eq!(d.down(1024), DownArm::Grouped);
+    }
+
+    /// **heat_dump 的 STRP 契约**（2026-12-17 复核）：专家号必须是**全局 id**
+    /// （EP 窗口档要加 expert_base），头里的 `n_experts` 是全局 E —— 否则
+    /// `read_expert_profile(path, layers, E_global)` 要么拒、要么把热度贴错。
+    #[test]
+    fn heat_profile_writes_global_expert_ids() {
+        let hist = vec![vec![0u32, 3, 0, 0], vec![1, 0, 2, 0]];
+        let p = crate::testkit::tmp_path("heat_strp_global");
+        write_heat_profile(&p, &hist, 4, 8).expect("write");
+        let b = std::fs::read(&p).expect("read");
+        let u = |i: usize| u32::from_le_bytes(b[4 + i * 4..8 + i * 4].try_into().unwrap());
+        assert_eq!(&b[0..4], b"STRP");
+        assert_eq!(
+            (u(0), u(1), u(2), u(4)),
+            (1, 2, 8, 8),
+            "头 = version/layers/**全局 E**/n_ranked/n_ranked"
+        );
+        // 8 个 pair，每对 (layer, expert)；专家号必须落在 [4, 8)。
+        for i in 0..8 {
+            let off = 24 + i * 4;
+            let l = u16::from_le_bytes([b[off], b[off + 1]]);
+            let e = u16::from_le_bytes([b[off + 2], b[off + 3]]);
+            assert!(l < 2, "pair {i} layer {l} 越界");
+            assert!((4..8).contains(&e), "pair {i} expert {e} 不是全局 id");
+        }
+        // 层 0 的第一对 = 热度最高的 expert 1 ⇒ 全局 5。
+        let first = 24u16;
+        assert_eq!(
+            (
+                u16::from_le_bytes([b[first as usize], b[first as usize + 1]]),
+                u16::from_le_bytes([b[first as usize + 2], b[first as usize + 3]])
+            ),
+            (0, 5)
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// **窗口档只接 K=E**（2026-12-17 复核）：单/多波分支的 `combine` 会读
+    /// `id=−1` 条目的未初始化 disp pos ⇒ 消费者级门必须响亮拒。
+    #[test]
+    fn windowed_paged_requires_all_resident() {
+        let spec = MoeSpec::new(2048, 8, 2, 512, 512, true)
+            .unwrap()
+            .with_expert_window(0, 4)
+            .unwrap();
+        let all = PagedSpec::new_awq(4, 4).unwrap();
+        assert!(check_windowed_all_resident(&spec, &all).is_ok());
+        let paged = PagedSpec::new_awq(4, 2).unwrap();
+        let err = check_windowed_all_resident(&spec, &paged).expect_err("K<E 窗口档必须拒");
+        assert!(err.contains("K=E"), "{err}");
+        // 非窗口档：K<E 正常（搬页档的合法形态）
+        let full = MoeSpec::new(2048, 8, 2, 512, 512, true).unwrap();
+        assert!(check_windowed_all_resident(&full, &paged).is_ok());
     }
 
     /// **GGUF 档的构造期律**（2026-12-13）：只接 K=E；分派表不掺 AWQ 融合；

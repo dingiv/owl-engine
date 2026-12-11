@@ -585,6 +585,11 @@ impl Gguf {
             .resident_ratio_range((self.data_offset + t.offset) as usize, t.nbytes as usize)
     }
 
+    /// **按文件绝对偏移**的 resident 页占比（诊断：按专家窗口统计）。
+    pub fn resident_ratio_range(&self, off: usize, len: usize) -> f32 {
+        self.map.resident_ratio_range(off, len)
+    }
+
     /// **同步预读一段文件区间**（绝对偏移；多线程预取时由调用方切段）。
     pub fn readahead_range(&self, off: usize, len: usize) {
         let _ = self.map.readahead(off, len);

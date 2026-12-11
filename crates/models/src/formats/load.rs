@@ -348,8 +348,9 @@ where
     if ctx.debug_tap {
         // **分相账**（2026-12-06 装载性能）：prefetch 发起 / 键循环 / 预取 join。
         // 三者的和 ≈ 装载 wall；`prefetch_join` 大 = 后台 pread 与 mmap 读重复。
-        eprintln!(
-            "[load-phase] prefetch_issue={:.2}s keys={:.2}s prefetch_join={:.2}s",
+        owl_shared::log_info!(
+            "load-phase",
+            "prefetch_issue={:.2}s keys={:.2}s prefetch_join={:.2}s",
             t_prefetch.as_secs_f32(),
             t_keys.as_secs_f32(),
             (t0.elapsed() - t_keys).as_secs_f32()
@@ -2530,11 +2531,12 @@ impl LoadTap for StderrTap {
             .iter()
             .map(|(n, d)| format!("{n}={:.1}ms", d.as_secs_f64() * 1e3))
             .collect();
-        // **stderr 直出**（2026-12-06）：本探针只在 `[load] debug_tap` 打开时
-        // 走；而 `log_info!` 在未开 `owl-shared/log` feature 的测试构建里是
-        // 编译期剔除的（装载分相因此一直"看不见"）。诊断面用 eprintln 直出。
-        eprintln!(
-            "[load] {:<46} {:>9}B wall={:>7.1}ms spans={:>7.1}ms [{}]",
+        // 逐键分相：`[load] debug_tap` 门内 + `log_debug!` 的双重门。
+        // （历史注释以"测试构建没有 log feature"为由直写 stderr —— 那让生产 boot
+        //  账绕过级别/tag；2026-12-18 clean-code 轮改为框架内。）
+        owl_shared::log_debug!(
+            "load",
+            "{:<46} {:>9}B wall={:>7.1}ms spans={:>7.1}ms [{}]",
             rec.key,
             rec.bytes,
             rec.wall.as_secs_f64() * 1e3,

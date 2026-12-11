@@ -132,6 +132,13 @@ pub struct EngineKnobs {
     /// 不转 K、不移动幸存 token 的 position**,新 token 从 `max_pos+1` 追加;
     /// 不重算删点之后的 token,可无限次丢弃旧图片缓存。依赖 `prefix_cache` + 分页池(f16 或 fp8-e4m3) + 视觉档(boot 门;任缺 = 拒启)。
     pub image_evict: bool,
+    /// **思考档默认值**（`chat_template.toml` 的 `reasoning_effort`；**缺省**语义）。
+    ///
+    /// 只作用于引擎**自己渲染协议**的路径（单轮原始 prompt：`ChatOpts` 由引擎填）。
+    /// 多轮 chat 面由服务端先渲染模板、请求里的 `reasoning_effort` 覆盖本值 ——
+    /// 「配置 = default，运行时以用户为准」的那一侧在服务面，不在这里。
+    /// `None` = 不注入（Qwen4 协议档按 `High`，与历史行为一致）。
+    pub reasoning_effort: Option<owl_models::protocol::ReasoningEffort>,
     /// **图片 leave-gap 的位置空洞预留**（token 数；`[runtime] gap_reserve_factor`）。
     /// rope 表按 `max_context_length + 本值` 建；多出来的位置只允许 gap 会话消费。
     pub gap_reserve: usize,
@@ -406,6 +413,7 @@ impl Default for EngineKnobs {
             prefix_cache: true,
             bulk_drop_when_tier_full: false,
             image_evict: false,
+            reasoning_effort: None,
             gap_reserve: 0,
             image_evict_pad: "。".to_string(),
             ram_pool_size: 0,
@@ -768,6 +776,10 @@ impl EngineKnobs {
             prefix_cache: cfg.store.prefix_cache,
             bulk_drop_when_tier_full: cfg.kvmem.bulk_drop_when_tier_full,
             image_evict: cfg.vision.image_evict,
+            // 模板变量住在服务面的 `chat_template.toml`（2026-11-16 裁决：
+            // 模板变量不属于引擎配置）⇒ 本字段由 **server 组装层**回填；
+            // `from_config` 只给缺省（None = 不注入，行为同历史）。
+            reasoning_effort: None,
             gap_reserve: cfg.runtime.gap_reserve_tokens(),
             image_evict_pad: cfg.vision.image_evict_pad.clone(),
             // 宿主总池（KV 与快照共享；2026-11-18 用户裁决）
@@ -1232,8 +1244,9 @@ impl VramPhase {
             Ok((free, total)) => {
                 let used = total.saturating_sub(free);
                 let delta = self.last_used.map(|p| used as i64 - p as i64).unwrap_or(0);
-                eprintln!(
-                    "[vram-phase] {tag}: used={:.1}MiB free={:.1}MiB delta={:+.1}MiB live={:.1}MiB",
+                owl_shared::log_info!(
+                    "vram-phase",
+                    "{tag}: used={:.1}MiB free={:.1}MiB delta={:+.1}MiB live={:.1}MiB",
                     used as f64 / 1048576.0,
                     free as f64 / 1048576.0,
                     delta as f64 / 1048576.0,
@@ -1241,7 +1254,9 @@ impl VramPhase {
                 );
                 self.last_used = Some(used);
             }
-            Err(e) => eprintln!("[vram-phase] {tag}: 查询失败({e})"),
+            Err(e) => owl_shared::log_info!(
+                          "vram-phase",
+                          "{tag}: 查询失败({e})"),
         }
     }
 }
@@ -3530,7 +3545,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // drain/trim,再 sync,最后用 `cuMemGetInfo` 刷新设备账,让池看到
     // **结算后的真值**。
     if let Err(e) = face.sync().await {
-        eprintln!("[vram-pre-pool] sync 失败(继续):{e}");
+        owl_shared::log_info!(
+            "vram-pre-pool",
+            "sync 失败(继续):{e}");
     }
     if let Ok((free, _total)) = face.mem_info().await {
         owl_shared::vram::free_set(free);
@@ -3545,8 +3562,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         let other = share.exchange(vram.free).await?;
         vram.free = vram.free.min(other);
     }
-    eprintln!(
-        "[vram-pre-pool] temp_drained={drained} 块 · driver_trimmed={} MiB ⇒ free={} MiB",
+    owl_shared::log_info!(
+        "vram-pre-pool",
+        "temp_drained={drained} 块 · driver_trimmed={} MiB ⇒ free={} MiB",
         trimmed >> 20,
         vram.free >> 20
     );
@@ -3576,8 +3594,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
                 cfg.prefill_chunk,
             )?;
             let nb = share.exchange(planned as u64).await? as usize;
-            eprintln!(
-                "[pp-pool] 本段候选 nb={planned} 页 → 两段取 min = {nb} 页（role={role:?}）"
+            owl_shared::log_info!(
+                "pp-pool",
+                "本段候选 nb={planned} 页 → 两段取 min = {nb} 页（role={role:?}）"
             );
             Some(nb)
         }
@@ -3850,8 +3869,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         // 经验值留在 profile 档头/bench 卷(216k ✓ / 220k 差 17 MiB / 224k ✗)。
         let pool_mib = (pool.geom.nb as u64 * pool.block_bytes() as u64) >> 20;
         let draft_mib = pool.draft_pool_bytes() as u64 >> 20;
-        eprintln!(
-            "[ctx-max] 池落账 {} MiB(主池 {} tok × {} 页宽;工作集 {} tok 常驻,Strict 准入) + 草稿池(MTP链/DFlash2 ring) {} MiB",
+        owl_shared::log_info!(
+            "ctx-max",
+            "池落账 {} MiB(主池 {} tok × {} 页宽;工作集 {} tok 常驻,Strict 准入) + 草稿池(MTP链/DFlash2 ring) {} MiB",
             pool_mib,
             pool.geom.nb * pool.geom.page,
             pool.geom.page,

@@ -241,7 +241,7 @@ pub enum SemanticKernel {
     MoeRoutePlanF32,
     /// rank 版 off+perm（全并行）
     MoeRankPlanF32,
-    /// 专家窗口本地化（EP）：全局 route 平面 → 本地（越窗条目 w=0/id=0）
+    /// 专家窗口本地化（EP）：全局 route 平面 → 本地（越窗条目 w=0/**id=−1**）
     MoeLocalizeF32,
     /// 家族 · W4A16 gate⊕up 两矩阵单发（2026-12-13）
     W4a16MmGu2,

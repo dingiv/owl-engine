@@ -1385,11 +1385,19 @@ fn gemm_w4a16_impl(
     // v2（2026-12-08）：单级 smem（BK=256 = 每行整 cache line）+ 寄存器预取 + A 8 行别名；
     // 单元基准（rows=2048/cols=512，T=5、D=34）46.3 → 30.6 µs，逐位同 v1（含 scatter/gather 两臂）。
     // 形状不合（cols 非 256 倍数等）走 v1。
-    let k = if cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0 {
+    //
+    // **ids 作业表（scatter_mode=2）只在 v2 核里实现**（2026-12-17 复核）：
+    // v1 把最后一参当**布尔** scatter 用（`scatter ? row_map : nullptr`），
+    // 传 2 会被当成 true ⇒ 拿占位 `no_row_map()` 当输出行映射写坏输出
+    // （实测：AWQ I=128（非 256 倍数 ⇒ v1）+ verify t=3，down 输出只剩一行）。
+    // 几何不满足 v2 ⇒ 退回普通 grouped 档（不传 ids）。
+    let v2_ok = cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0;
+    let k = if v2_ok {
         SemanticKernel::MoeExpertGemmW4a16V2F16
     } else {
         SemanticKernel::MoeExpertGemmW4a16F16
     };
+    let ids_ok = use_ids && v2_ok;
     let ph_ids = no_ids();
     let ids_t = ids.unwrap_or(&ph_ids);
     let node = match dst {
@@ -1409,9 +1417,9 @@ fn gemm_w4a16_impl(
         .arg(row_map)
         .arg(src_row)
         // scatter 走三态：0=不散射 / 1=散射（row_map）/ 2=ids 作业表（src_row 承载 ids）
-        .arg_i32(if use_ids { 2 } else { i32::from(scatter) })
+        .arg_i32(if ids_ok { 2 } else { i32::from(scatter) })
         .arg_i32(i32::from(gsrc))
-        .aux(&[n, rows, cols, groups, experts, usize::from(use_ids)])
+        .aux(&[n, rows, cols, groups, experts, usize::from(ids_ok)])
         .with_shape(Dtype::F16, vec![n, rows])
 }
 
@@ -1797,10 +1805,14 @@ pub fn moe_expert_gate_up_silu_w4a16(
     } else {
         SemanticKernel::MoeExpertGateUpSiluW4a16F16
     };
-    let gsrc = src_row.is_some();
-    let placeholder = no_src_row();
-    let src = src_row.unwrap_or(&placeholder);
-    let mut call = TensorOps::call(k)
+    // ⚠️ **到这里的 `src_row` 恒为 None**（gsrc 档在上面的早退里走独立入口
+    // `..._v2_gsrc_f16`）⇒ v1/v2 两个非 gsrc 入口都只有 **8 个父张量**
+    // （xe/off/wg/sg/zg/wu/su/zu），没有 src_row 也没有 gsrc 标量。
+    // 2026-12-17 复核：旧代码在 v2 档仍追加了占位 `src_row` + `gsrc` 标量
+    // （照抄 gsrc 的参数表），与 V2F16 的 KernelSpec 对不上 ⇒ assembly 期
+    // panic（`签名 T 槽 8 != 父依赖 9`，`awq_kernel_matches_cpu_reference` /
+    // `awq_gu_fused_matches_separate_large` 两条门就是被它顶红的）。
+    let call = TensorOps::call(k)
         .arg(xe)
         .arg(off)
         .arg(wg)
@@ -1814,9 +1826,6 @@ pub fn moe_expert_gate_up_silu_w4a16(
         .arg_i32(cols as i32)
         .arg_i32(groups as i32)
         .arg_i32(experts as i32);
-    if v2 {
-        call = call.arg(src).arg_i32(gsrc as i32);
-    }
     call.aux(&[n, rows, cols, groups, experts])
         .with_shape(Dtype::F16, vec![n, rows])
 }

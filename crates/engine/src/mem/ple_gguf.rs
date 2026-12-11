@@ -67,14 +67,17 @@ impl GgufPleTable {
         {
             let t = std::time::Instant::now();
             let (bytes, skipped) = src.prefetch_ple_parallel(4);
+            let d = t.elapsed();
+            crate::exec::mrec("ple.gguf.prefetch", d);
             if skipped {
-                eprintln!("[gguf-ple] 表已在页缓存（跳过预热）");
+                owl_shared::log_info!("gguf-ple", "表已在页缓存（跳过预热）");
             } else {
-                eprintln!(
-                    "[gguf-ple] 预热 {:.2} GiB / {:.2}s（{:.2} GB/s，页缓存）",
+                owl_shared::log_info!(
+                    "gguf-ple",
+                    "预热 {:.2} GiB / {:.2}s（{:.2} GB/s，页缓存）",
                     bytes as f64 / (1u64 << 30) as f64,
-                    t.elapsed().as_secs_f64(),
-                    bytes as f64 / 1e9 / t.elapsed().as_secs_f64().max(1e-9)
+                    d.as_secs_f64(),
+                    bytes as f64 / 1e9 / d.as_secs_f64().max(1e-9)
                 );
             }
         }
@@ -88,8 +91,9 @@ impl GgufPleTable {
             let need = all.len();
             let avail = mem_available_bytes().unwrap_or(0);
             if (avail as f64) < need as f64 * 1.25 {
-                eprintln!(
-                    "[gguf-ple] ⚠ 常驻副本跳过: MemAvailable {:.1} GiB < 表 {:.1} GiB × 1.25 ⇒ 退回 mmap（每轮会有 major fault）",
+                owl_shared::log_warn!(
+                    "gguf-ple",
+                    "常驻副本跳过: MemAvailable {:.1} GiB < 表 {:.1} GiB × 1.25 ⇒ 退回 mmap（每轮会有 major fault）",
                     avail as f64 / (1u64 << 30) as f64,
                     need as f64 / (1u64 << 30) as f64
                 );
@@ -100,14 +104,19 @@ impl GgufPleTable {
                     Ok(()) => {
                         v.extend_from_slice(all);
                         src.ple_dontneed();
-                        eprintln!(
-                            "[gguf-ple] 常驻副本 {:.2} GiB（匿名内存，行宽 {rb}B）/ {:.2}s",
+                        let d = t.elapsed();
+                        crate::exec::mrec("ple.gguf.pin", d);
+                        owl_shared::log_info!(
+                            "gguf-ple",
+                            "常驻副本 {:.2} GiB（匿名内存，行宽 {rb}B）/ {:.2}s",
                             need as f64 / (1u64 << 30) as f64,
-                            t.elapsed().as_secs_f64()
+                            d.as_secs_f64()
                         );
                         pinned = Some(v);
                     }
-                    Err(e) => eprintln!("[gguf-ple] ⚠ 常驻副本分配失败({e}) ⇒ 退回 mmap"),
+                    Err(e) => {
+                        owl_shared::log_warn!("gguf-ple", "常驻副本分配失败({e}) ⇒ 退回 mmap")
+                    }
                 }
             }
         }

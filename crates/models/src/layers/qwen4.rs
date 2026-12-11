@@ -770,6 +770,26 @@ impl Qwen4Model {
                 runtime = runtime.spec
             )));
         }
+        // **K=E 全驻留档的两件「静默失效」在挂载时就说清**（2026-12-17 复核）：
+        // ① 热度直方图只由 `plan` 核累加（`cu/elems/moe_paged.cu`），而
+        //    all_resident 分支不发射 plan ⇒ `heat_dump` 永远无内容可写；
+        // ② `adaptive` 需要换槽（K<E），K=E 下无槽可换 ⇒ 每 turn 直接返回 0。
+        // 两件都是合法配置但**不会生效**，必须在 boot 期出声（不静默）。
+        if runtime.spec.all_resident() {
+            if let Some(p) = runtime.spec.heat_dump.as_ref() {
+                owl_shared::log_warn!(
+                    "paged",
+                    "heat_dump={} 在 K=E 全驻留档无效：plan 核不下发 ⇒ 无路由热度可写（请配 residency < 1）",
+                    p.display()
+                );
+            }
+            if runtime.spec.adaptive.enabled {
+                owl_shared::log_warn!(
+                    "paged",
+                    "[store.moe] adaptive=true 在 K=E 全驻留档无效：没有可换的槽（adaptive 只在 K<E 搬页档生效）"
+                );
+            }
+        }
         self.paged = Some(runtime);
         Ok(())
     }
@@ -806,10 +826,13 @@ impl Qwen4Model {
         };
         let e = pr.spec.experts;
         let k = pr.spec.slots;
-        if moe.num_experts != e {
+        // **拿本地 E 比**（2026-12-17 复核）：`spec.experts` / `state.*` / `hist`
+        // 的 bin 数都是**本 rank 的 bank**（EP 下 = local_experts），全局 E 只在
+        // 路由域用。此前比 `num_experts` ⇒ 窗口档会被误判成「账不一致」。
+        if moe.local_experts != e {
             return Err(ModelError::Msg(format!(
-                "adaptive: MoE experts {} ≠ PagedSpec.experts {e}",
-                moe.num_experts
+                "adaptive: MoE 本地专家 {} ≠ PagedSpec.experts {e}（全局 E={}）",
+                moe.local_experts, moe.num_experts
             )));
         }
 
@@ -1568,8 +1591,20 @@ impl CausalModel for Qwen4Model {
         let Some(hist) = pr.read_hist() else {
             return Ok(());
         };
-        crate::layers::moe::paged::write_heat_profile(path, &hist)
-            .map_err(|e| ModelError::Msg(format!("heat_dump {} 写入失败: {e}", path.display())))
+        // **STRP 的专家号 = 全局 id**（2026-12-17 复核）：`hist` 是本地 bank
+        // 的形状（EP 窗口档只有 local E 行），必须带上 expert_base / 全局 E。
+        let moe = self
+            .layers
+            .iter()
+            .find_map(|l| l.ffn.moe_spec())
+            .ok_or_else(|| ModelError::Msg("heat_dump: paged 档找不到 MoE spec".into()))?;
+        crate::layers::moe::paged::write_heat_profile(
+            path,
+            &hist,
+            moe.expert_base,
+            moe.num_experts,
+        )
+        .map_err(|e| ModelError::Msg(format!("heat_dump {} 写入失败: {e}", path.display())))
     }
 
     fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {

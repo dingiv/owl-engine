@@ -888,19 +888,23 @@ async fn law_check<D: crate::contract::DeviceClient>(
         .collect();
     if nonfinite > 0 {
         let (i, v) = first_bad.unwrap_or((0, 0.0));
-        eprintln!(
-            "[law] **{name}** 输出非有限 {nonfinite}/{}（首 idx={i} val={v}；有限值 [{mn:.2e},{mx:.2e}]；blk={}；head={head:?}{g}）",
-            n_elems, out.id
+        owl_shared::log_warn!(
+            "law",
+            "**{name}** 输出非有限 {nonfinite}/{}（首 idx={i} val={v}；有限值 [{mn:.2e},{mx:.2e}]；blk={}；head={head:?}{g}）",
+            n_elems,
+            out.id
         );
     } else {
-        eprintln!(
-            "[law] {name} 输出有限 [{mn:.2e},{mx:.2e}]（{} elems，blk={}；head={head:?}{g}）",
-            n_elems, out.id
+        owl_shared::log_info!(
+            "law",
+            "{name} 输出有限 [{mn:.2e},{mx:.2e}]（{} elems，blk={}；head={head:?}{g}）",
+            n_elems,
+            out.id
         );
     }
     // ── 输入块账（命中即打；用来分辨"输入脏"还是"输出没写对"）──
     if nonfinite > 0 || owl_shared::env_reader::flag("OWL_LAW_DUMP_IN") {
-        let mut line = String::from("[law]   入参:");
+        let mut line = String::from("入参:");
         for (i, (b, dt, nelem)) in parents.iter().enumerate() {
             // 权重/常量叶子的句柄 `len` 恒 0（线格式只带 dtype/rank）⇒ 元素数
             // 必须取**声明 shape**，不能用块句柄。
@@ -941,8 +945,8 @@ async fn law_check<D: crate::contract::DeviceClient>(
                     head.push(format!("{v:.3e}"));
                 }
             }
-            // **判决面落盘**（A1）：小 U32 表（valid/indptr 等）原样写到 /tmp/kdbg，
-            // 用来逐行看"哪些行不是本 chunk 的"。
+            // **判决面落盘**（A1）：小 U32 表（valid/indptr 等）原样写到 dump 根下
+            // `kdbg/`（目录由 `probe_path_in` 负责建），逐行看"哪些行不是本 chunk 的"。
             let dumpable = (*dt == Dtype::U32 && n_el <= (1 << 21))
                 || (*dt == Dtype::F16
                     && owl_shared::env_reader::flag("OWL_LAW_DUMP_F16")
@@ -952,17 +956,20 @@ async fn law_check<D: crate::contract::DeviceClient>(
                 static SEQ: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let sq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = std::fs::write(
-                    format!("/tmp/kdbg/law-{name}-in{i}-{}-{:05}.bin", b.id, sq),
-                    &ib,
-                );
+                let file = format!("law-{name}-in{i}-{}-{:05}.bin", b.id, sq);
+                match owl_shared::probe_io::probe_path_in("kdbg", &file)
+                    .and_then(|p| owl_shared::file_loader::write(p, &ib))
+                {
+                    Ok(()) => {}
+                    Err(e) => owl_shared::log_warn!("law", "入参落盘失败 {file}: {e}"),
+                }
             }
             line.push_str(&format!(
                 " #{i}({dt:?} {n_el} elems blk={} 非有限={nf} [{mn:.2e},{mx:.2e}] head={head:?})",
                 b.id
             ));
         }
-        eprintln!("{line}");
+        owl_shared::log_debug!("law", "{line}");
 
     }
     Ok(())

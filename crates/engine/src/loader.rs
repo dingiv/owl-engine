@@ -1059,6 +1059,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             spec.with_heat_dump(Some(std::path::PathBuf::from(heat_dump)))
         };
         // `[store.moe] profile`：按路由热度放置（STRP v1；Strata 兼容）。
+        // ⚠️ STRP 的专家号是**全局 id**、行宽 = 全局 E；这与 `PagedSpec.experts`
+        // （单卡 = 全局 E，**EP 下 = 本地窗口**）只在单卡档同尺。EP 档要么在
+        // 读入时减 `expert_base`、要么拒 —— 目录档 EP 已在 model 之前被拒，
+        // GGUF 档没有 profile（`[store.moe]` 只收 format=qwen4）。
         let spec = if profile.trim().is_empty() {
             spec
         } else {
@@ -1067,7 +1071,17 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 cfg.text.num_hidden_layers,
                 cfg.text.moe.num_experts,
             )?;
-            spec.with_rank(rank)
+            let spec = spec.with_rank(rank);
+            // **K=E 全驻留 + profile = 语义矛盾**（2026-12-17 复核）：全驻留
+            // 分支不走 plan/slot_ids，按 expert id 直接寻址槽 bank，而 profile
+            // 会把槽序置换 ⇒ 读错专家。这里在装载之前就拒（不等 build 期）。
+            if spec.slots == spec.experts {
+                return Err(ModelError::Msg(format!(
+                    "[store.moe] profile 只在 K<E 搬页档有意义（得 device_slots/residency = K=E={}）",
+                    spec.experts
+                )));
+            }
+            spec
         };
         let spec = spec
             .with_ring_slots(ring_slots)
@@ -1176,17 +1190,30 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         // 预读 = `pread` 填页缓存（I/O 提示，**不进数据通路**）；DMA 仍是
         // `htod_borrowed`（零 CPU 拷贝）。
         // **后台预读**：与主干装载并行（主干 ~7 s，预取 ~3.6 s ⇒ 完全掩盖）
+        // **只预读本段 + 本 rank 专家窗口**（2026-12-17 复核）：旧版遍历
+        // `0..block_count` 全量读（TP2 每 rank 16.8 GiB，实际 DMA 8.12 GiB；
+        // PP 还白读别的段）。MTP bank 在末段（`blk.{mtp}`）⇒ `want_mtp` 时
+        // 区间多含一层（与 `build_qwen4_mtp_bank_gguf` 同源）。
+        let pf_first = self.stage.map(|s| s.first).unwrap_or(0);
+        let pf_end = pf_first + local.text.num_hidden_layers + usize::from(want_mtp);
+        let pf_window = (local.text.moe.expert_base, local.text.moe.local_experts);
         let prefetch_handle = gguf_src.as_ref().map(|g| {
             let g = std::sync::Arc::clone(g);
+            let pf_end = pf_end.min(g.kv().block_count);
             std::thread::spawn(move || {
                 let t0 = std::time::Instant::now();
-                let (n, bytes) = g.prefetch_experts_parallel(4);
-                eprintln!(
-                    "[gguf-prefetch] {n} 个专家张量预读 {:.2} GiB / {:.2}s（{:.2} GB/s，resident={:.2}）",
+                let (n, bytes) = g.prefetch_experts_parallel(4, pf_first..pf_end, pf_window);
+                let d = t0.elapsed();
+                crate::exec::mrec("loader.gguf.prefetch", d);
+                owl_shared::log_info!(
+                    "gguf-prefetch",
+                    "{n} 个专家张量、层 [{pf_first},{pf_end})、窗口 [{},+{}) 预读 {:.2} GiB / {:.2}s（{:.2} GB/s，resident={:.2}）",
+                    pf_window.0,
+                    pf_window.1,
                     bytes as f64 / (1u64 << 30) as f64,
-                    t0.elapsed().as_secs_f64(),
-                    bytes as f64 / 1e9 / t0.elapsed().as_secs_f64().max(1e-9),
-                    g.experts_resident_ratio()
+                    d.as_secs_f64(),
+                    bytes as f64 / 1e9 / d.as_secs_f64().max(1e-9),
+                    g.experts_resident_ratio(pf_first..pf_end, pf_window)
                 );
             })
         });
@@ -1238,8 +1265,13 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // 预读线程必须在 DMA 前收口（否则 DMA 与预读抢 I/O）
             if let Some(h) = prefetch_handle {
                 let tj = std::time::Instant::now();
-                let _ = h.join();
-                eprintln!("[gguf-prefetch] join {:.2}s", tj.elapsed().as_secs_f64());
+                // 预读线程 panic 不许吞：它的产出只是预热，但"线程死了"必须看得见。
+                if h.join().is_err() {
+                    owl_shared::log_warn!("gguf-prefetch", "预读线程 panic（预热不完整，不阻塞装载）");
+                }
+                let d = tj.elapsed();
+                crate::exec::mrec("loader.gguf.prefetch.join", d);
+                owl_shared::log_info!("gguf-prefetch", "join {:.2}s", d.as_secs_f64());
             }
             // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）。
             // **层区间**：PP 只建本段（`first..first+n`）—— bank 层号就是
@@ -1254,10 +1286,9 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 first,
             )
             .await?;
-            eprintln!(
-                "[gguf-bank] 建 bank+attach 前耗时 {:.2}s",
-                tb.elapsed().as_secs_f64()
-            );
+            let d = tb.elapsed();
+            crate::exec::mrec("loader.gguf.bank", d);
+            owl_shared::log_info!("gguf-bank", "建 bank+attach 前耗时 {:.2}s", d.as_secs_f64());
             qmodel.attach_paged(runtime)?;
             // ── **MTP 草稿层的第二份 K=E bank**（W20/W4）──
             //
@@ -1293,9 +1324,12 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                     self.face, g, &local, mtp_spec, mtp_layer,
                 )
                 .await?;
-                eprintln!(
-                    "[gguf-bank.mtp] 建 bank 耗时 {:.2}s（1 层，K=E）",
-                    tmb.elapsed().as_secs_f64()
+                let d = tmb.elapsed();
+                crate::exec::mrec("loader.gguf.bank.mtp", d);
+                owl_shared::log_info!(
+                    "gguf-bank.mtp",
+                    "建 bank 耗时 {:.2}s（1 层，K=E）",
+                    d.as_secs_f64()
                 );
                 if let Some(m) = qmodel.mtp.as_mut() {
                     m.attach_paged(rt)?;
@@ -1490,8 +1524,9 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 // 留在 mmap 里（`GgufPleTable`），不读全表、不进显存。
                 if let Some(g) = &gguf_src {
                     let layout = g.kv().ngram_layout()?;
-                    eprintln!(
-                        "[gguf-ple] 表内嵌：{} 行 × {} 维 IQ4_NL（host mmap，按行 gather + 设备解量化）",
+                    owl_shared::log_info!(
+                        "gguf-ple",
+                        "表内嵌：{} 行 × {} 维 IQ4_NL（host mmap，按行 gather + 设备解量化）",
                         g.ple_facts()?.0,
                         g.ple_facts()?.1
                     );

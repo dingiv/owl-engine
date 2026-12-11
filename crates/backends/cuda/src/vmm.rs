@@ -221,13 +221,13 @@ impl Drop for Guard {
                     unsafe { ffi::cuMemUnmap(va, self.bytes) },
                     "cuMemUnmap(回滚)",
                 ) {
-                    eprintln!("[vmm] 回滚失败(泄漏风险,记录在案): {e}");
+                    owl_shared::log_error!("vmm", "回滚失败(泄漏风险,记录在案): {e}");
                 }
             }
         }
         if let Some(h) = self.handle {
             if let Err(e) = check(unsafe { ffi::cuMemRelease(h) }, "cuMemRelease(回滚)") {
-                eprintln!("[vmm] 回滚失败(泄漏风险,记录在案): {e}");
+                owl_shared::log_error!("vmm", "回滚失败(泄漏风险,记录在案): {e}");
             }
         }
         if let Some(va) = self.va {
@@ -235,7 +235,7 @@ impl Drop for Guard {
                 unsafe { ffi::cuMemAddressFree(va, self.bytes) },
                 "cuMemAddressFree(回滚)",
             ) {
-                eprintln!("[vmm] 回滚失败(泄漏风险,记录在案): {e}");
+                owl_shared::log_error!("vmm", "回滚失败(泄漏风险,记录在案): {e}");
             }
         }
     }

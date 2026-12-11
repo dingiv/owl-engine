@@ -116,7 +116,9 @@ pub async fn run<D: DeviceClient>(
             handle_req(running, &mut sinks, req).await;
         }
         // ③ 泵到排空，事件按 turn 路由
-        let exec_prof = std::env::var_os("OWL_EXECUTOR_PROF").is_some();
+        // 逐拍诊断面（原 `OWL_EXECUTOR_PROF` env，2026-12-18 收编到 logger 门）：
+        // 只有 `[log] level >= info` 且 tag 白名单命中 `executor-prof` 才计时打印。
+        let exec_prof = owl_shared::log::enabled(owl_shared::log::LVL_INFO, "executor-prof");
         loop {
             // **泵间收件**（2026-10-20 真机定谳）：错峰到达的请求必须能在两拍之间
             // 进引擎，否则合批/时间片全成摆设。安全性：此处是两拍之间，提交/取消
@@ -186,7 +188,7 @@ pub async fn run<D: DeviceClient>(
                 }
                 facts.publish(QueueFacts::sample(running, last_capacity));
             }
-            let t_l0 = std::time::Instant::now();
+            let t_l0 = exec_prof.then(std::time::Instant::now);
             match running.pump().await {
                 Ok(TurnEvent::Idle) => {
                     // `admission_on_full = Queue` 时，队首在等池腾位；重判与超时
@@ -198,7 +200,7 @@ pub async fn run<D: DeviceClient>(
                     break;
                 }
                 Ok(ev) => {
-                    let d_pump = t_l0.elapsed();
+                    let d_pump = t_l0.map(|t| t.elapsed());
                     let terminal =
                         matches!(ev, TurnEvent::Completed { .. } | TurnEvent::Failed { .. });
                     // AGT-12：本 turn 首个事件之前先把真值 `cached_tokens` 发出去
@@ -232,16 +234,17 @@ pub async fn run<D: DeviceClient>(
                             }
                         }
                     }
-                    let t_d0 = std::time::Instant::now();
+                    let t_d0 = exec_prof.then(std::time::Instant::now);
                     if let Some(t) = dispatch(&mut sinks, ev) {
                         dropped = Some(t);
                     }
-                    if exec_prof {
-                        let d_disp = t_d0.elapsed();
+                    if let (Some(t0), Some(td)) = (t_l0, t_d0) {
                         owl_shared::log_info!(
                             "executor-prof",
-                            "pump={d_pump:?} disp={d_disp:?} rest={:?}",
-                            t_l0.elapsed()
+                            "pump={:?} disp={:?} rest={:?}",
+                            d_pump,
+                            td.elapsed(),
+                            t0.elapsed()
                         );
                     }
                     if terminal {

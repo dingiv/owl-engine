@@ -154,6 +154,8 @@ pub struct StepProbes {
     pub mtp_chain_hash: bool,
     /// **深度阶梯判定轨迹**（每轮一行；只读 host 账，零 dtoh/sync）
     pub ladder_trace: bool,
+    /// **逐层 FNV 定位面**（`[probes] layer_fnv`；原 `OWL_DIAG_LAYER_FNV` env）
+    pub layer_fnv: bool,
     /// **M2 合批竞态二分**（见 `ProbesCfg`；只加 dtoh/sync）
     pub m2_diag_verify: bool,
     pub m2_diag_stage: bool,
@@ -188,6 +190,7 @@ impl StepProbes {
             draft_trace: p.draft_trace,
             mtp_chain_hash: p.mtp_chain_hash,
             ladder_trace: p.ladder_trace,
+            layer_fnv: p.layer_fnv,
             m2_diag_verify: p.m2_diag_verify,
             m2_diag_stage: p.m2_diag_stage,
             m2_diag_rows: p.m2_diag_rows,

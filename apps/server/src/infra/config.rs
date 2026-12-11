@@ -64,7 +64,7 @@ impl CliArgs {
     pub fn parse<I: Iterator<Item = String>>(mut it: I) -> Result<Self, String> {
         let mut out = Self::default();
         // config 路径兜底:OWL_CONFIG(隐藏键;env 退出正式链后的唯一遗留)
-        if let Ok(path) = std::env::var("OWL_CONFIG") {
+        if let Some(path) = owl_shared::env_reader::str("OWL_CONFIG") {
             out.config = Some(PathBuf::from(path));
         }
         while let Some(a) = it.next() {
@@ -575,8 +575,38 @@ impl ServerConfig {
             model_name: cfg.model.name.clone().unwrap_or_else(|| {
                 Self::default_model_name(cfg.model.format, cfg.model.path.as_deref())
             }),
-            knobs: owl_engine::EngineKnobs::from_config(&cfg)
-                .map_err(|e| format!("engine knobs: {e}"))?,
+            knobs: {
+                let mut k = owl_engine::EngineKnobs::from_config(&cfg)
+                    .map_err(|e| format!("engine knobs: {e}"))?;
+                // **模板变量里的 `reasoning_effort` = 引擎侧的缺省档**（2026-12-18）。
+                // 位置说明：模板变量归服务面（`chat_template.toml`），引擎配置里
+                // 没有这个键 ⇒ 只能由组装层回填。chat 面的**请求级覆盖**仍在
+                // `req.effective_template_kwargs`（请求 > 配置缺省）；本值只服务
+                // 引擎自己渲染协议的单轮路径。
+                // 值域与模板同源（`none|low|medium|high|xhigh`）：`none`/`off` ⇒ `Off`，
+                // `off` 之外模板认得的 `medium` 等在协议档没有对应 ⇒ 明确上抛
+                // （静默按 High 会把"配错了"变成"看起来在思考"）。
+                k.reasoning_effort = match agent
+                    .vars
+                    .get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                {
+                    None | Some("") => None,
+                    Some("none") | Some("off") => {
+                        Some(owl_models::protocol::ReasoningEffort::Off)
+                    }
+                    Some(t) => Some(
+                        owl_models::protocol::ReasoningEffort::from_str(t).ok_or_else(|| {
+                            format!(
+                                "chat_template.toml: reasoning_effort = {t:?} 不在协议档值域 \
+                                 (xhigh|high|low|off/none)"
+                            )
+                        })?,
+                    ),
+                };
+                k
+            },
             device_opts: owl_engine::DeviceOpts {
                 parallel: cfg.parallel.clone(),
                 // 自动选卡的避让阈值 = 引擎定值（`GPU_MIN_FREE_RATIO`；2026-11-16 键已删）

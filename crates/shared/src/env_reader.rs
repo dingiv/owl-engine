@@ -21,6 +21,11 @@ pub fn flag(key: &str) -> bool {
     std::env::var_os(key).is_some()
 }
 
+/// 原始 OS 字符串值(`OsString`;路径类键 —— 非 UTF-8 路径不许被丢)
+pub fn os(key: &str) -> Option<OsString> {
+    std::env::var_os(key)
+}
+
 /// 字符串值(未设置 = None)
 pub fn str(key: &str) -> Option<String> {
     std::env::var(key).ok()

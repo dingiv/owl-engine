@@ -84,18 +84,26 @@ fn arch_feature_on(a: Arch) -> bool {
     env::var_os(format!("CARGO_FEATURE_ARCH_SM{}", a.nvcc_num())).is_some()
 }
 
-/// 单代际家族(Marlin / FlashInfer+FA2 / GDN `.a`)的编译代际 = 选中集合里的最高代。
+/// **单代际家族**（Marlin / Marlin-epi / FlashInfer+FA2 / CUTLASS-i8 / Triton AOT）
+/// 的编译代际 = 选中集合里的**最低**代（2026-12-18 统一；原先是"除 Triton 外取最高"）。
+///
+/// 为什么必须统一到最低：这些族的产物是**一份** `.a`/cubin 表（不像 native 那样出
+/// fatbin”，只能有一个 `__CUDA_ARCH__`。而 CUDA 的 **minor 前向兼容**（同 major）
+/// 允许 sm_86 的 SASS 在 sm_89 上跑，反向不行 —— 取最高代会让“86+89 双代构建”
+/// 在 30 系（sm_86）上直接 `no kernel image`（2026-12-18 实测：AWQ 档在 3080 上
+/// marlin 自检即拒启）。取最低 = 一份产物覆盖该 major 全家。
+///
+/// 代价（有意接受）：40 系上跑的是 sm_86 SASS，且 sm89-only 的 FI 原生 FP8-MMA
+/// 臂（`owl_fi_attention_fp8mma.cu`）在双代构建里不编入（它需要 sm_89 指令）。
+/// 要那个臂就用**单代**构建：`--features arch-sm89`。
 fn single_arch() -> Arch {
-    *selected_archs().last().expect("selected_archs 至少一项")
+    *selected_archs().first().expect("selected_archs 至少一项")
 }
 
-/// **Triton AOT 的编译代际**（2026-12-13）：多代际 fatbin 时取**最低**代际。
-///
-/// 为什么取最低：Triton 的 AOT 产物（`GDN_ASSETS`）是一份 cubin 表，按代际
-/// 分家要改资产键；而 CUDA 的 **minor 向前兼容**（同 major）允许 sm_86 的
-/// SASS 在 sm_89 上跑 —— 取最低即一份产物覆盖 8.x 全家。单代际构建不受影响。
-fn triton_arch() -> Arch {
-    *selected_archs().first().expect("selected_archs 至少一项")
+/// **只有"必须最高代"才用它**：`nvfp4` 块缩放只在 sm_12x 存在，产物也只在那种卡上用
+/// ⇒ 多代构建（如 `{sm86, sm120}`）不应因为"最低代是 sm86"而静默跳过它。
+fn highest_arch() -> Arch {
+    *selected_archs().last().expect("selected_archs 至少一项")
 }
 
 /// 代际集的 `sm_XX` 形(日志/错误/资产申报用)
@@ -885,7 +893,7 @@ fn build_gdn_assets(out_dir: &std::path::Path) -> Vec<(String, PathBuf)> {
 
     // 代际 = **Cargo feature**(`arch-smXX`;单份 `.a` 取最高代)
     // AOT 只编译不发射 ⇒ `--device none` 下靠这个数字定 SASS 代际。
-    let gdn_arch = triton_arch();
+    let gdn_arch = single_arch();
     let py = env::var("GDN_TRITON_PY").unwrap_or_else(|_| {
         // 本 crate 自己的 uv 环境(`uv sync --project crates/kernels`;声明见
         // crates/kernels/pyproject.toml:triton==3.7.1 + CPU torch)
@@ -1377,6 +1385,11 @@ fn build_ops_table(out_dir: &std::path::Path) {
 }
 
 fn main() {
+    // 设备码能力向 Rust 面申报（`cfg` = **本二进制是否带该臂**，不是"某 feature 开了"）。
+    // 2026-12-18：单代际家族改取**最低**代后，`{sm86,sm89}` 双代构建里的 FI 是 sm86
+    // 产物 ⇒ 原生 FP8-MMA 臂不编。原先 Rust 侧按 `feature = "arch-sm89"` 判，
+    // 双代构建会**链接到不存在的符号**（实测 undefined symbol: owl_fi_prefill_run_fp8mma）。
+    println!("cargo:rustc-check-cfg=cfg(owl_fi_fp8mma)");
     println!("cargo:rerun-if-env-changed=OWL_BUILD_JOBS");
     println!(
         "cargo:warning=owl-kernels: CUDA 编译并行度 = {}（OWL_BUILD_JOBS 可覆盖）",
@@ -1386,7 +1399,7 @@ fn main() {
         let archs = selected_archs();
         let single = single_arch();
         println!(
-            "cargo:warning=owl-kernels: 构建代际集 = [{}]（Cargo feature arch-smXX）· native 出 fatbin 多代 · 单份 .a 取最高代 {}(世代 {} · {})",
+            "cargo:warning=owl-kernels: 构建代际集 = [{}]（Cargo feature arch-smXX）· native/AOT 出多代 · 单代际家族（marlin/FI/cutlass-i8/triton）取最低代 {}(世代 {} · {})",
             archs_sm(archs),
             single,
             single.family(),
@@ -1427,7 +1440,8 @@ fn build_nvfp4() {
         return;
     }
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let arch = single_arch();
+    // 与众不同的取舍：本族只在**支持它**的卡上消费 ⇒ 取最高代（见 `highest_arch`）。
+    let arch = highest_arch();
     if !arch.caps().fp4_blockscale {
         println!(
             "cargo:warning=owl-kernels: nvfp4 跳过 —— {arch} 没有 FP4 块缩放张量核(只在 sm_12x)"
@@ -1982,8 +1996,10 @@ fn build_flashinfer() {
         // **ABI 零改动**。
         let src_f16 = "cu/flashinfer/owl_fi_attention.cu";
         let src_fp8 = "cu/flashinfer/owl_fi_attention_fp8.cu";
-        // 40 系原生 FP8 MMA 臂（2026-11-04）：Q/KV 都是 e4m3，仅 arch >= sm89
+        // 40 系原生 FP8 MMA 臂（2026-11-04）：Q/KV 都是 e4m3，仅编译代际 >= sm89
         // 编入（sm86 的 MMA 指令门在 mma.cuh，`__CUDA_ARCH__ < 890` 时没有该指令）。
+        // 注：`fi_arch` = 代际集**最低**代 ⇒ 86+89 双代构建里本臂不编（那份 .a 要
+        // 在 sm86 上跑）；要它请单代 `--features arch-sm89`。
         let src_fp8mma = "cu/flashinfer/owl_fi_attention_fp8mma.cu";
         // 视觉塔注意力(2026-10-15):**同仓 FlashInfer ragged 非因果臂**
         // (复用 vendored FA2 家族核,零自研核;见该 .cu 头注)
@@ -2074,6 +2090,14 @@ fn build_flashinfer() {
         all_files(fa2_cutlass, &mut deps);
         all_files(fa2_compat, &mut deps);
         deps.sort();
+        // ⚠️ cfg 申报必须在 stamp 分支**之外**：增量命中时 `.a` 里有没有 fp8mma 取决于
+        // 之前那次构建的代际，而 Rust 面的 `cfg` 必须每次构建都一致 —— 否则同一个源树
+        // 会出现"干净构建带臂 / 增量构建不带臂"这种不可复现的二进制。
+        let fi_fp8mma = fi_arch >= Arch::Sm89;
+        if fi_fp8mma {
+            println!("cargo:rustc-cfg=owl_fi_fp8mma"); // check-cfg 在 main() 统一申报
+        }
+        // ⚠️ 代际已在 `flags`（`fi arch=…`）里 ⇒ 换代际会自动令 stamp 失效。
         if !force && stamp_hit(&lib, &deps, &flags) {
             println!("cargo:warning=owl-kernels: libowl_flashinfer.a 增量命中(零 nvcc)");
         } else {
@@ -2084,7 +2108,7 @@ fn build_flashinfer() {
             //  undefined symbol;换源后这类"配方不一致"面自然消失)
             let mut jobs: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
             let mut fi_sources = vec![src_f16, src_fp8, src_ragged];
-            if fi_arch >= Arch::Sm89 {
+            if fi_fp8mma {
                 fi_sources.push(src_fp8mma);
             }
             for src in fi_sources {

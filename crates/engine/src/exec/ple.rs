@@ -243,8 +243,9 @@ impl PleRuntime {
                 bad.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")
             )));
         }
-        eprintln!(
-            "[ple-table] 别名自检通过：行 {:?} × {dim} 列逐位一致（设备读 == host 读）",
+        owl_shared::log_info!(
+            "ple-table",
+            "别名自检通过：行 {:?} × {dim} 列逐位一致（设备读 == host 读）",
             rows_to_probe
         );
         Ok(())
@@ -356,8 +357,9 @@ impl PleRuntime {
                 .map_err(|e| ModelError::Msg(format!("PLE(gguf) 解量化: {e}")))?;
             crate::exec::mrec("spec.prep.ple.eval", p_e.elapsed());
             if owl_shared::env_reader::flag("OWL_PLE_TIMING") {
-                eprintln!(
-                    "[ple-timing] n={n_ids} 行 {:.3} ms",
+                owl_shared::log_debug!(
+                    "ple-timing",
+                    "n={n_ids} 行 {:.3} ms",
                     t_probe.elapsed().as_secs_f64() * 1e3
                 );
             }
@@ -463,8 +465,9 @@ impl PleRuntime {
                 half::f16::from_bits(w).to_f32()
             ),
         };
-        eprintln!(
-            "[ple-probe] ids {bad_ids}/{n_ids} 不符 · emb {bad}/{n_elems} 不符（NaN {nan}）· 行号 {}..{} · {tag}",
+        owl_shared::log_info!(
+            "ple-probe",
+            "ids {bad_ids}/{n_ids} 不符 · emb {bad}/{n_elems} 不符（NaN {nan}）· 行号 {}..{} · {tag}",
             rows.first().copied().unwrap_or(0),
             rows.iter().copied().max().unwrap_or(0),
             n_ids = rows.len(),
@@ -546,8 +549,9 @@ mod tests {
                 let rt = PleRuntime::load(&mut gpu, &load, None, None, mode)
                     .await
                     .expect("PLE 表装载");
-                eprintln!(
-                    "[ple-emb] 表 {:.2} GiB 装载 {:.1}s",
+                owl_shared::log_info!(
+                    "ple-emb",
+                    "表 {:.2} GiB 装载 {:.1}s",
                     rt.table_bytes() as f64 / (1u64 << 30) as f64,
                     t0.elapsed().as_secs_f32()
                 );
@@ -619,7 +623,9 @@ mod tests {
             got.get(first).copied().unwrap_or(0),
             want.get(first).copied().unwrap_or(0)
         );
-        eprintln!("[ple-emb] {} 行 × {dim} 维逐位一致（T={}）", rows.len(), 3);
+        owl_shared::log_info!(
+            "ple-emb",
+            "{} 行 × {dim} 维逐位一致（T={}）", rows.len(), 3);
     }
     use owl_models::ple::config::PleCfg;
     use owl_models::ple::hash::NgramLayout;
