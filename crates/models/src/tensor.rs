@@ -105,6 +105,19 @@ fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// **节点 id 水位**（当前"下一个将要分配的 id"）。
+///
+/// 用途（2026-12-16 NaN 案）：解释器的 htod 场地把若干小表塞进**一块共享场地**，
+/// 偏移记在**每次 eval 的**侧表里。若某节点是**上一次 eval 写进场地**的（跨
+/// eval 复用，如 VLM 的 cos/sin 行表），这次 eval 的侧表里没有它的偏移 ⇒ 实参
+/// 退化成 `Arg::Block`（offset 0）⇒ 核读到场地头部（别的表的字节）。
+///
+/// 判据：**本次 eval 开始时**记下水位；只有 `id >= 水位` 的节点（本次 eval 内
+/// 新建）才允许进场地。跨 eval 的节点走普通块（块 id 自带身份，零偏移）。
+pub fn next_node_id() -> u64 {
+    NEXT_ID.load(Ordering::Relaxed)
+}
+
 /// 张量声明值。clone = 浅拷贝(parents 为 Arc 共享,克隆 O(1))。
 #[derive(Clone)]
 pub struct TensorOps {

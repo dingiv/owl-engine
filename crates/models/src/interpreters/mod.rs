@@ -29,6 +29,7 @@ pub mod observe;
 pub mod planner;
 
 pub use eval::{
+    set_nan_scope,
     eval, eval_ops, eval_ops_env, eval_ops_multi, eval_ops_multi_env, eval_ops_multi_scoped_env,
     eval_ops_multi_scoped_env_slab, eval_ops_multi_scoped_env_slab_pool, eval_ops_scoped, eval_ops_scoped_env, eval_ops_scoped_env_slab, eval_ops_scoped_env_slab_pool,
     eval_ops_side_effect_env, eval_ops_side_effect_env_slab_pool,

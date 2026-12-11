@@ -955,9 +955,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         //   `OWL_QWEN4_NANPROBE=1`    → 只读回**已物化**的生产 hidden（零额外核）
         //   `OWL_QWEN4_NANPROBE=taps` → 再把层间 tap 挂进同一次 eval（多核，可能掩病）
         let probe_mode = crate::exec::nanprobe::Mode::get();
-        // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后（层号 ≤ 15 才够槽）。
-        let probe_tap_ids: Option<[usize; 6]> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
-            .then_some([1, 101, 2, 102, 3, 103]);
+        // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后。
+        // 缺省 `[1,101,2,102,3,103]`；`OWL_QWEN4_NANPROBE_TAP_IDS=0,8,16,…` 可改
+        // （直扫整栋层时必须 **< 层数**）。
+        let probe_tap_ids: Option<Vec<usize>> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
+            .then(crate::exec::nanprobe::tap_ids);
         // **段入口/出口（PP；2026-12-13 M2）**：
         // - stage1：`host.hc_in` = 上一段 4 条流 → `ctx.hc`（模型从流起）；
         // - stage0：本 chunk 走 `streams_from_ids`，把 4 条流交给 caller
@@ -1027,6 +1029,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // 还会作为 `propose_first` 的种子（`h@(pos-1)`）留在 `seed_hidden` 里。
             let qmtp = self.spec_rt.is_qwen4_mtp();
             let mut mtp_h_full: Option<TensorOps> = None;
+            // 诊断面（`OWL_QWEN4_NANPROBE=taps`）：tap 根并进同一次生产求值（第三根）。
+            let mut mtp_tap_full: Option<TensorOps> = None;
             let (hidden_full, prefill_taps) = if qmtp {
                 let q4 = self
                     .boot
@@ -1037,9 +1041,20 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "prefill: spec.draft=mtp 但模型未建 MTP 头".into(),
                     })?;
-                let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
-                mtp_h_full = Some(hh);
-                (last, None)
+                let tap_ids_last = probe_tap_ids
+                    .as_deref()
+                    .filter(|_| crate::exec::nanprobe::taps_last_on());
+                if let Some(tid) = tap_ids_last {
+                    let (last, hh, tp) = q4.last_hidden_with_mtp_h_taps(&ci.ids_t, &ctx, tid);
+                    let all: Vec<&TensorOps> = tp.iter().collect();
+                    mtp_tap_full = Some(owl_models::layers::concat_rows(&all, t, d.hidden));
+                    mtp_h_full = Some(hh);
+                    (last, None)
+                } else {
+                    let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
+                    mtp_h_full = Some(hh);
+                    (last, None)
+                }
             } else if self.spec_rt.tap_count() > 0 {
                 let (h, tp) =
                     self.boot
@@ -1082,13 +1097,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             let ld = live_diag_begin(host.probes.live_diag);
             // Qwen4 MTP:两根一次求值（共享同一条前向）。覆盖率探针 × 两根未接线
             // —— 该组合是纯诊断，响亮拒，不静默丢一根。
-            let (hfb, arena1, cov_q, mtp_h_blk) = if let Some(hh) = mtp_h_full.as_ref() {
+            owl_models::interpreters::set_nan_scope("chunk-last");
+            let (hfb, arena1, cov_q, mtp_h_blk, mtp_tap_blk) = if let Some(hh) = mtp_h_full.as_ref() {
                 if cov_sink.is_some() {
                     return Err(ModelError::Msg(
                         "prefill: 覆盖率探针 × Qwen4 MTP（两根）未接线；请关 select_partial".into(),
                     ));
                 }
-                let roots: [&TensorOps; 2] = [&hidden_full, hh];
+                let mut roots: Vec<&TensorOps> = vec![&hidden_full, hh];
+                if let Some(tr) = mtp_tap_full.as_ref() {
+                    roots.push(tr);
+                }
+                let want = roots.len();
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
                 let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
@@ -1101,12 +1121,19 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 )
                 .await;
                 let outs = outs?;
-                if outs.len() != 2 {
+                if outs.len() != want {
                     return Err(ModelError::EngineInvariant {
-                        what: format!("prefill(Qwen4 MTP): 根数 {} ≠ 2", outs.len()),
+                        what: format!("prefill(Qwen4 MTP): 根数 {} ≠ {want}", outs.len()),
                     });
                 }
-                (outs[0].clone(), Vec::new(), None, Some(outs[1].clone()))
+                let tap_blk = outs.get(2).cloned();
+                (
+                    outs[0].clone(),
+                    Vec::new(),
+                    None,
+                    Some(outs[1].clone()),
+                    tap_blk,
+                )
             } else {
                 // 池先借出去（`eval_root_and_q` 要 `&mut self`，直接传会双借）
                 let mut pool = self.interp_pool.take();
@@ -1115,7 +1142,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .await;
                 self.interp_pool = pool;
                 let (b, a, q) = r?;
-                (b, a, q, None)
+                (b, a, q, None, None)
             };
             live_diag_end(ld, base, t);
             // Q 回读(探针档;设备块当场 free;分析在块边界事件后做)
@@ -1335,7 +1362,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             if probe_mode.on() {
                 let seg = t * d.hidden;
                 let segs: Vec<(String, usize, usize)> =
-                    crate::exec::nanprobe::tap_names(probe_tap_ids.as_ref())
+                    crate::exec::nanprobe::tap_names(probe_tap_ids.as_deref())
                         .into_iter()
                         .enumerate()
                         .map(|(i, n)| (n, i * seg, seg))
@@ -1361,7 +1388,47 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 let face = self.graphs.session.face_mut();
                 let line = crate::exec::nanprobe::readback_line(face, "ple-after", &post).await?;
-                owl_shared::log_debug!("nanprobe", "{line}");
+                eprintln!("{line}");
+                // **末块逐段行扫描**（同 `rows_line` 口径：首个坏行/坏段/位型）。
+                // 末块整块 NaN = 中间块的坏 KV 传下来的后果（用来确认传播面）。
+                let tag = format!("last base={base} t={t}");
+                let names = crate::exec::nanprobe::tap_names(probe_tap_ids.as_deref());
+                let face = self.graphs.session.face_mut();
+                crate::exec::nanprobe::scan_block(
+                    face,
+                    &tag,
+                    &hfb,
+                    t,
+                    d.hidden,
+                    &names[..1],
+                    d.dtype,
+                )
+                .await?;
+                if let Some(mh) = mtp_h_blk.as_ref() {
+                    let row_elems = mh.len / t.max(1);
+                    crate::exec::nanprobe::scan_block(
+                        face,
+                        &tag,
+                        mh,
+                        t,
+                        row_elems,
+                        &["mtp_h".to_string()],
+                        d.dtype,
+                    )
+                    .await?;
+                }
+                if let Some(tb2) = mtp_tap_blk.as_ref() {
+                    crate::exec::nanprobe::scan_block(
+                        face,
+                        &tag,
+                        tb2,
+                        t,
+                        d.hidden,
+                        &names[1..],
+                        d.dtype,
+                    )
+                    .await?;
+                }
             }
             if !self.logit_dump.off() {
                 let lb = &blks[0];
@@ -1430,6 +1497,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 if let Some(mh) = mtp_h_blk.clone() {
                     seed_keep = Some(mh);
                 }
+                // tap 根（诊断面）没人消费：当场还（不还就每 chunk 漏一块）
+                if let Some(tb) = mtp_tap_blk.as_ref() {
+                    face.free(&[tb.id]).await?;
+                }
                 if !keep_hfb {
                     face.free(&[hfb.id]).await?;
                 }
@@ -1461,6 +1532,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // **Qwen4 MTP**（中间块）：同一条前向的第二出口 = `mtp_h`（见末块注）。
             let qmtp_mid = self.spec_rt.is_qwen4_mtp();
             let mut mtp_h_mid: Option<TensorOps> = None;
+            // 诊断面（`OWL_QWEN4_NANPROBE=taps`）：把层间 tap **并进同一次生产求值**
+            // （第三个根）——不能另起一遍前向，也不能用 `prefill_bisect` 通道
+            // （两者都是别的求值路径，施工单 §7.21）。
+            let mut mtp_tap_mid: Option<TensorOps> = None;
             let (tree, prefill_taps) = if qmtp_mid {
                 let q4 = self
                     .boot
@@ -1471,9 +1546,20 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "prefill: spec.draft=mtp 但模型未建 MTP 头".into(),
                     })?;
-                let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
-                mtp_h_mid = Some(hh);
-                (last, None)
+                let tap_ids_mid = probe_tap_ids
+                    .as_deref()
+                    .filter(|_| crate::exec::nanprobe::taps_mid_on());
+                if let Some(tid) = tap_ids_mid {
+                    let (last, hh, tp) = q4.last_hidden_with_mtp_h_taps(&ci.ids_t, &ctx, tid);
+                    let all: Vec<&TensorOps> = tp.iter().collect();
+                    mtp_tap_mid = Some(owl_models::layers::concat_rows(&all, t, d.hidden));
+                    mtp_h_mid = Some(hh);
+                    (last, None)
+                } else {
+                    let (last, hh) = q4.last_hidden_with_mtp_h(&ci.ids_t, &ctx);
+                    mtp_h_mid = Some(hh);
+                    (last, None)
+                }
             } else if bisect_on {
                 // 诊断：与生产 `last_hidden` **逐式同源**（含 F16 的
                 // fused_add_rmsnorm 原地路）；只额外克隆 l0..l4。单根
@@ -1569,13 +1655,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 (self.boot.model.last_hidden(&ci.ids_t, &ctx), None)
             };
             let ld = live_diag_begin(host.probes.live_diag);
-            let (b, arena, cov_q, mtp_h_blk) = if let Some(hh) = mtp_h_mid.as_ref() {
+            owl_models::interpreters::set_nan_scope("chunk-mid");
+            let (b, arena, cov_q, mtp_h_blk, mtp_tap_blk) = if let Some(hh) = mtp_h_mid.as_ref() {
                 if cov_sink.is_some() {
                     return Err(ModelError::Msg(
                         "prefill: 覆盖率探针 × Qwen4 MTP（两根）未接线；请关 select_partial".into(),
                     ));
                 }
-                let roots: [&TensorOps; 2] = [&tree, hh];
+                let mut roots: Vec<&TensorOps> = vec![&tree, hh];
+                if let Some(tr) = mtp_tap_mid.as_ref() {
+                    roots.push(tr);
+                }
+                let want = roots.len();
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
                 let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
@@ -1588,12 +1679,19 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 )
                 .await;
                 let outs = outs?;
-                if outs.len() != 2 {
+                if outs.len() != want {
                     return Err(ModelError::EngineInvariant {
-                        what: format!("prefill(Qwen4 MTP): 根数 {} ≠ 2", outs.len()),
+                        what: format!("prefill(Qwen4 MTP): 根数 {} ≠ {want}", outs.len()),
                     });
                 }
-                (outs[0].clone(), Vec::new(), None, Some(outs[1].clone()))
+                let tap_blk = outs.get(2).cloned();
+                (
+                    outs[0].clone(),
+                    Vec::new(),
+                    None,
+                    Some(outs[1].clone()),
+                    tap_blk,
+                )
             } else {
                 // 池先借出去（`eval_root_and_q` 要 `&mut self`，直接传会双借）
                 let mut pool = self.interp_pool.take();
@@ -1602,7 +1700,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .await;
                 self.interp_pool = pool;
                 let (b, a, q) = r?;
-                (b, a, q, None)
+                (b, a, q, None, None)
             };
             live_diag_end(ld, base, t);
             if let Some(qs) = cov_q {
@@ -1618,6 +1716,49 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 if let Some(sel) = host.sel.as_deref_mut() {
                     let (_pl, pc) = sel.analysis_pair();
                     self.coverage_mark_cheap(base, t, pc)?;
+                }
+            }
+            // **NaN 首现面逐段扫描**（诊断面；本块 = NaN 真正注入的地方，
+            // 末块整块 NaN 是它经 KV 传下去的后果）。报告见 `nanprobe::rows_line`：
+            // 坏行数 / 首个坏行 / 坏行连续段 / 非有限位型（0xffff = 没写满）。
+            if probe_mode.on() {
+                let names = crate::exec::nanprobe::tap_names(probe_tap_ids.as_deref());
+                let tag = format!("mid base={base} t={t}");
+                let face = self.graphs.session.face_mut();
+                crate::exec::nanprobe::scan_block(
+                    face,
+                    &tag,
+                    &b,
+                    t,
+                    d.hidden,
+                    &names[..1],
+                    d.dtype,
+                )
+                .await?;
+                if let Some(mh) = mtp_h_blk.as_ref() {
+                    let row_elems = mh.len / t.max(1);
+                    crate::exec::nanprobe::scan_block(
+                        face,
+                        &tag,
+                        mh,
+                        t,
+                        row_elems,
+                        &["mtp_h".to_string()],
+                        d.dtype,
+                    )
+                    .await?;
+                }
+                if let Some(tb2) = mtp_tap_blk.as_ref() {
+                    crate::exec::nanprobe::scan_block(
+                        face,
+                        &tag,
+                        tb2,
+                        t,
+                        d.hidden,
+                        &names[1..],
+                        d.dtype,
+                    )
+                    .await?;
                 }
             }
             {
@@ -1704,6 +1845,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // `mtp_h` 是第二根（multi_scoped 不回收根）⇒ 显式还
                 if let Some(mh) = mtp_h_blk.as_ref() {
                     face.free(&[mh.id]).await?;
+                }
+                // tap 根（诊断面）没人消费：当场还（不还就每 chunk 漏一块）
+                if let Some(tb) = mtp_tap_blk.as_ref() {
+                    face.free(&[tb.id]).await?;
                 }
                 face.free(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
                 // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还

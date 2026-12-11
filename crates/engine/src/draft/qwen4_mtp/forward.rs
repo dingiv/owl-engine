@@ -465,6 +465,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         }
         crate::exec::mrec("prefill.mtp.ext.zero", t_zero.elapsed());
         let t_hole = std::time::Instant::now();
+        owl_models::interpreters::set_nan_scope("mtp-hole");
         let (_tok_hole, res_hole) = draft_steps(
             self.graphs.session.face_mut(),
             &st,
@@ -496,6 +497,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         crate::exec::mcnt("prefill.mtp.extend.hole", 1);
         // ── ② 本 chunk 的 `(h_p, x_{p+1}) @ p+1` ────────────────────────────
         let t_main = std::time::Instant::now();
+        owl_models::interpreters::set_nan_scope("mtp-main");
         let (_tok, res) = draft_steps(
             self.graphs.session.face_mut(),
             &st,

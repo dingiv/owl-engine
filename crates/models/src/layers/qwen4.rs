@@ -1433,6 +1433,30 @@ impl Qwen4Model {
         (last, h)
     }
 
+    /// **MTP 两出口 + 层间 tap（诊断面；2026-12-16 NaN 上游定位）**：
+    ///
+    /// 与 [`Self::last_hidden_with_mtp_h`] 是**同一条前向**（embed → 层循环 →
+    /// 两个出口），只是额外把 `tap_ids` 的层输出也交出来。存在的理由：NaN 的
+    /// 注入点只能在**生产那条求值**上定位 —— `tapped_hidden`/`prefill_bisect`
+    /// 是另一条求值路径（单根 concat），实测在同 geometry 下干净，拿它当证据
+    /// 会误判（施工单 §7.21）。
+    ///
+    /// tap 口径与 DFlash2 完全一致（`forward_streams_ple_taps`），所以
+    /// `last`/`mtp_h` 与生产档**逐位同源**；tap id 越界/跳序由层循环内的
+    /// poison 报错（不静默取隔壁层）。
+    pub fn last_hidden_with_mtp_h_taps(
+        &self,
+        ids: &TensorOps,
+        ctx: &ForwardCtx,
+        tap_ids: &[usize],
+    ) -> (TensorOps, TensorOps, Vec<TensorOps>) {
+        let (streams, taps) = self.forward_streams_ple_taps(ids, ctx, ctx.ple, tap_ids);
+        let last = self.final_hidden_from_streams(&streams, ctx.tokens, ctx);
+        let refs: Vec<&TensorOps> = streams.iter().collect();
+        let h = crate::layers::concat_cols(&refs, ctx.tokens, self.hidden).tag("mtp_h");
+        (last, h, taps)
+    }
+
     /// **末段出口（PP）**：4 条流 → final HC 混合后的 hidden（lm_head 之前）。
     pub fn hidden_from_hc_streams(&self, hc: &[TensorOps], ctx: &ForwardCtx) -> TensorOps {
         self.final_hidden_from_streams(hc, ctx.tokens, ctx)

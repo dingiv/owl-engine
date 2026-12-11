@@ -32,6 +32,10 @@ typedef signed char int8_t;
 #define QSA_G 8                 // query heads per KV head (Hq/Hkv = 16/2)
 #define QSA_CH 32               // cells per chunk
 #define QSA_THREADS 128         // 4 warps
+// **NaN 第一现场自报**（诊断开关；生产必须 0）——2026-12-16 视频面 NaN 案：
+// 首现层 = layer 3（第一个 QSA 全注意力层）。报告“哪一类量先出现非有限”：
+// q/gate/kscale/vscale/p(概率)/acc，并给出第一个坏 cell 的 phys 行号。
+#define QSA_I8V3_NANPROBE 0
 #define QSA_QS (QSA_HD + 8)
 #define QSA_NEG_INF (-3.0e38f)
 
@@ -141,12 +145,19 @@ owl_qsa_prefill_attn_strata_i8v3_f16(
     const int tig = lane & 3;    // 0..3 (4 bytes)
     const int dim0 = warp * 64;
 
+#if QSA_I8V3_NANPROBE
+    int fl_rawq = 0;   // bit6 = 原始 q 输入含 NaN
+#endif
     const int req = token_to_req[qi];
     const int n = (valid[qi] < W) ? valid[qi] : W;
     const int n_chunks = (n + QSA_CH - 1) / QSA_CH;
     const float scale_log2 = 1.4426950408889634f / sqrtf((float)QSA_HD);
 
     __shared__ QsaSmem3 M;
+#if QSA_I8V3_NANPROBE
+    __shared__ int dbg[4];
+    if (tid < 4) dbg[tid] = 0;
+#endif
 
     if (tid < 16) {
         M.mrow[tid] = QSA_NEG_INF;
@@ -180,6 +191,9 @@ owl_qsa_prefill_attn_strata_i8v3_f16(
                     x[rh][ks][kh][1] = v1;
                     x[rh][ks][kh][2] = v2;
                     x[rh][ks][kh][3] = v3;
+#if QSA_I8V3_NANPROBE
+                    if (!(v0 == v0) || !(v1 == v1) || !(v2 == v2) || !(v3 == v3)) fl_rawq |= 64;
+#endif
                     const float a = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
                     mx[rh] = fmaxf(mx[rh], a);
                 }
@@ -414,6 +428,17 @@ owl_qsa_prefill_attn_strata_i8v3_f16(
     const float l1 = (gid + 8 < QSA_G) ? M.lsum[gid + 8] : 0.0f;
     const float i0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float i1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+#if QSA_I8V3_NANPROBE
+    // bit0=q/qinv  bit1=acc  bit2=vscale  bit3=kscale  bit4=gate  bit5=lsum
+    int fl = 0;
+    if (!(qinv[0] == qinv[0]) || (gid + 8 < QSA_G && !(qinv[1] == qinv[1]))) fl |= 1;
+    if (!(acc[0][0] == acc[0][0]) || !(acc[7][0] == acc[7][0]) || !(acc[0][3] == acc[0][3]))
+        fl |= 2;
+    if (!(M.sc[warp][1][0][lane] == M.sc[warp][1][0][lane])) fl |= 4;
+    if (!(M.sc[warp][0][0][lane] == M.sc[warp][0][0][lane])) fl |= 8;
+    if (!(l0 == l0)) fl |= 32;
+    fl |= fl_rawq;
+#endif
     const long long obase = (long long)qi * Hq * QSA_HD + (long long)kvh * QSA_G * QSA_HD;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -423,6 +448,18 @@ owl_qsa_prefill_attn_strata_i8v3_f16(
         const long long g1 = obase + (long long)(gid + 8) * QSA_HD;
         const __half* gp0 = gate + g0;
         const __half* gp1 = gate + g1;
+#if QSA_I8V3_NANPROBE
+        {
+            const float gv0 = __half2float(gp0[d0]);
+            const float gv1 = __half2float(gp0[d1]);
+            if (!(gv0 == gv0) || !(gv1 == gv1)) fl |= 16;
+            if (gid + 8 < QSA_G) {
+                const float gv2 = __half2float(gp1[d0]);
+                const float gv3 = __half2float(gp1[d1]);
+                if (!(gv2 == gv2) || !(gv3 == gv3)) fl |= 16;
+            }
+        }
+#endif
         out[g0 + d0] = __float2half((acc[j][0] * i0) / (1.0f + expf(-__half2float(gp0[d0]))));
         out[g0 + d1] = __float2half((acc[j][1] * i0) / (1.0f + expf(-__half2float(gp0[d1]))));
         if (gid + 8 < QSA_G) {
@@ -430,4 +467,48 @@ owl_qsa_prefill_attn_strata_i8v3_f16(
             out[g1 + d1] = __float2half((acc[j][3] * i1) / (1.0f + expf(-__half2float(gp1[d1]))));
         }
     }
+#if QSA_I8V3_NANPROBE
+    if (fl) atomicOr(&dbg[0], fl);
+    __syncthreads();
+    if (tid == 0 && dbg[0] != 0 && atomicAdd(&dbg[1], 1) < 6) {
+        // 第一个坏 cell：按 selection→block_table→phys 行回查 kscale/vscale 位型
+        int bad_c = -1, bad_cell = -1, bad_phys = -1;
+        unsigned short bsc = 0;
+        for (int c = 0; c < n && c < W; ++c) {
+            const int cell = selection[(long long)qi * W + c];
+            if (cell < 0) continue;
+            const int pg = cell / page;
+            if (pg >= max_pages) {
+                bad_c = c;
+                bad_cell = cell;
+                bad_phys = -2;
+                break;
+            }
+            const int phys = __float2int_rn(block_table[(long long)req * max_pages + pg]);
+            const long long row = (phys >= 0) ? ((long long)phys * page + (cell % page)) : -1;
+            if (row < 0) {
+                bad_c = c;
+                bad_cell = cell;
+                bad_phys = phys;
+                break;
+            }
+            unsigned short s0 =
+                *reinterpret_cast<const unsigned short*>(&kscale[(row * Hkv + kvh) * 8]);
+            // f16 NaN 判据（不引 intrinsic）：阶码全 1 且尾数非 0。
+            if ((s0 & 0x7c00u) == 0x7c00u && (s0 & 0x03ffu) != 0u) {
+                bad_c = c;
+                bad_cell = cell;
+                bad_phys = phys;
+                bsc = s0;
+                break;
+            }
+        }
+        const int sel0 = (n > 0) ? selection[(long long)qi * W] : -2;
+        const int sel_last = (n > 0) ? selection[(long long)qi * W + n - 1] : -2;
+        printf("[qsa-nan] qi=%d T=%d n=%d W=%d req=%d page=%d maxp=%d fl=%d lsum0=%08x acc0=%08x sel0=%d sellast=%d bad_c=%d cell=%d phys=%d ksc=%04x\\n",
+               qi, T, n, W, req, page, max_pages, dbg[0], __float_as_int(l0), __float_as_int(acc[0][0]),
+               sel0, sel_last, bad_c, bad_cell, bad_phys, (int)bsc);
+        dbg[0] = 0;
+    }
+#endif
 }

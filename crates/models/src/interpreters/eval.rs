@@ -179,6 +179,405 @@ fn builtin_class(op: &Op) -> &'static str {
 // §1 异步解释器:eval(层入口)/ eval_ops(树归约;引擎主路径)
 // ============================================================================
 
+/// **htod 场地登记表**（进程级，防复发护栏；2026-12-17）。
+///
+/// 为什么必须有它：场地的偏移表 `ctx.htod_off` 是**每次 eval 新建的**，而场地块
+/// 是**跨 eval 共享的**。若某节点在 A 次 eval 入场地、却在 B 次 eval 被消费，
+/// B 的侧表里没有它 ⇒ 实参退化成 `Arg::Block`(offset 0) ⇒ 核读到场地头部
+/// （**2026-12-16 的 NaN 案就是这条**：rope 把 slots 当 cos/sin）。
+///
+/// 这张表把"入过场地"这件事记成**进程级事实**：消费面查不到本次 eval 的偏移时，
+/// 若这里能查到 ⇒ **响亮毒化**（不再静默读 offset 0）。
+/// 有界：只在入场地时插入；`cap` 见下（超过即清空，护栏退化为"少抓一次"）。
+static HTOD_SLAB_REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (u64, usize)>>> =
+    std::sync::OnceLock::new();
+
+fn slab_reg() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (u64, usize)>> {
+    HTOD_SLAB_REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 登记一次场地落位（块 id + 字节偏移）；超过上限就整表清空（护栏有界）。
+fn slab_reg_insert(node: u64, block: u64, off: usize) {
+    if let Ok(mut g) = slab_reg().lock() {
+        if g.len() >= 8192 {
+            g.clear();
+        }
+        g.insert(node, (block, off));
+    }
+}
+
+/// 查某节点在**别处**入场地时的偏移（同块才算）。
+fn slab_reg_lookup(node: u64, block: u64) -> Option<usize> {
+    slab_reg()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&node).copied())
+        .filter(|(b, _)| *b == block)
+        .map(|(_, off)| off)
+}
+
+/// **诊断用"当前 eval 是谁"标签**（`OWL_NAN_OP` 行里打印）。
+///
+/// 为什么要它：同一个 kernel 在 chunk 主路 / MTP catch-up / 各种 extend 里都会发，
+/// 光看形状分辨不出是谁（本轮踩过：305 行 rope 是三处之一）。
+static NAN_SCOPE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("(none)");
+
+/// 设置当前 eval 的标签（诊断面；生产不调用 ⇒ 恒 `(none)`）。
+pub fn set_nan_scope(tag: &'static str) {
+    if let Ok(mut g) = NAN_SCOPE.lock() {
+        *g = tag;
+    }
+}
+
+fn nan_scope() -> &'static str {
+    NAN_SCOPE.lock().map(|g| *g).unwrap_or("(none)")
+}
+
+/// **诊断门**（`OWL_NAN_OP=<核名子串>`）：见 `run_op` 里的单步 NaN 扫描。
+fn nan_op_hit(class: &str) -> bool {
+    static PAT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static AFTER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let pat = PAT.get_or_init(|| owl_shared::env_reader::str("OWL_NAN_OP"));
+    let Some(p) = pat.as_deref().filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    // **捕获期必须静默**：boot 会为 verify/propose/decode 捕图，同步/搬运会
+    // 破坏图捕获（实测 boot 直接失败）。`OWL_NAN_OP_AFTER_SECS`（缺省 100）=
+    // 进程启动后多少秒才武装 —— 到时 boot（含捕图）已结束。
+    if !(p == "*" || p == "all" || class.contains(p)) {
+        return false;
+    }
+    // **武装信号优先用文件**（`OWL_NAN_OP_ARM_FILE`）：boot 期捕图必须静默，
+    // 而"启动后 N 秒"这种相对时刻不可靠（首调用时刻不定）。请求前 `touch`
+    // 该文件即精确武装，删掉即撤防。
+    static ARM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(path) = ARM.get_or_init(|| owl_shared::env_reader::str("OWL_NAN_OP_ARM_FILE")) {
+        return std::path::Path::new(path).exists();
+    }
+    let after = *AFTER.get_or_init(|| {
+        owl_shared::env_reader::str("OWL_NAN_OP_AFTER_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
+    let t0 = *T0.get_or_init(std::time::Instant::now);
+    t0.elapsed().as_secs() >= after
+}
+
+/// 父块的 `(Bytes, dtype, n_elems)` 轻量视图（扫描用；与 `vals` 同序）。
+fn parent_blocks_pre(vals: &[Bytes], t: &crate::tensor::TensorOps) -> Vec<(Bytes, Dtype, usize)> {
+    vals.iter()
+        .zip(t.parents.iter())
+        .map(|(b, p)| (b.clone(), p.dtype, p.shape.iter().product::<usize>()))
+        .collect()
+}
+
+/// 父节点的 **op 类别短名**（`htod`/`slice`/`block`/`call:名字`/…）—— 用来
+/// 分辨「同一个 305 元素的位置表」到底是哪一条路建的（`ci.pos_t` = slice_view，
+/// `vlm_pos` = htod；两者形状相同、值可能完全不同）。
+/// 叶子 id → 场地字节偏移（`Op::Htod` 进场地时记在 `ctx.htod_off`）。
+fn leaf_off(ctx: &EvalCtx<'_, impl crate::contract::DeviceClient>, leaf: u64) -> usize {
+    ctx.htod_off.get(&leaf).copied().unwrap_or(0)
+}
+
+/// 沿单父链走到叶子（`reshape`/`slice`/`cast` 这类视图节点），返回叶 id ——
+/// `reshape[1,t]` 的位置表到底来自 `vlm_pos`(htod) 还是 `ci.pos_t`(slice)。
+fn leaf_id(p: &crate::tensor::TensorOps) -> u64 {
+    let mut cur = p;
+    for _ in 0..8 {
+        if cur.parents.len() != 1 {
+            break;
+        }
+        cur = &cur.parents[0];
+    }
+    cur.id
+}
+
+fn parent_op_kind(p: &crate::tensor::TensorOps) -> String {
+    match &p.op {
+        crate::ops::Op::Htod { .. } => "htod".into(),
+        crate::ops::Op::SliceView { .. } => "slice".into(),
+        crate::ops::Op::Block { .. } => "block".into(),
+        crate::ops::Op::Call { .. } => "call".into(),
+        crate::ops::Op::Reshape => "reshape".into(),
+        other => format!("{other:?}")
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or("?")
+            .to_string(),
+    }
+}
+
+/// 单步扫描：排水 → 读回输出 + 各父块 → 报「非有限计数 / 首个坏元素下标 / 列号」。
+///
+/// 列号 = `first_idx % width`（`width` = 声明形状最后一维）—— NaN 落在哪个
+/// 列带上（= marlin 的哪个 n-tile）一眼可见。
+async fn nan_op_scan<D: crate::contract::DeviceClient>(
+    ctx: &mut EvalCtx<'_, D>,
+    class: &str,
+    out: &Bytes,
+    dtype: Dtype,
+    n_elems: usize,
+    shape: &[usize],
+    parents: &[(Bytes, Dtype, usize)],
+    parent_kinds: &[String],
+    parent_shapes: &[Vec<usize>],
+    parent_ids: &[u64],
+    parent_leaves: &[u64],
+    args: &[owl_iface::contract::Arg],
+) -> Result<(), ModelError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    // `OWL_NAN_OP=*` ⇒ **只点名不扫描**（枚举核名/几何；前 400 条足够）
+    if owl_shared::env_reader::str("OWL_NAN_OP").as_deref() == Some("*") {
+        if seq < 400 {
+            eprintln!("[nan-op-name] #{seq} {class} n={n_elems} shape={shape:?}");
+        }
+        return Ok(());
+    }
+    let width = shape.last().copied().unwrap_or(1).max(1);
+    let rows = if width == 0 { 0 } else { n_elems / width };
+    ctx.flush_batch().await?;
+    let (nan, inf, first, olo, ohi) = scan_block(ctx, out, dtype, n_elems).await?;
+    let mut parts = String::new();
+    for (i, (b, dt, n)) in parents.iter().enumerate() {
+        // 只扫**浮点**父块且 ≤ 8M 元素：int4/int8 权重 bank（几十~几百 MB）
+        // 既无 NaN 语义，也不该在这里被整块 dtoh。
+        if !matches!(dt, Dtype::F16 | Dtype::BF16 | Dtype::F32) || *n > 8 << 20 {
+            continue;
+        }
+        let p_leaf = parent_leaves.get(i).copied().unwrap_or(0);
+        let p_off = leaf_off(ctx, p_leaf);
+        let (pn, pi, pf, plo, phi) = scan_block_at(ctx, b, *dt, *n, p_off).await?;
+        if pn + pi > 0 || nan + inf > 0 {
+            // 输出有非有限 ⇒ **全父块带值域**（判「输入本身就大」 vs 「核算爆」）
+            parts.push_str(&format!(
+                " p{i}:{}{:?}#{}→{}={n}[{plo:.3e},{phi:.3e}]{pn}nan{pi}inf first={pf:?}",
+                parent_kinds.get(i).map(String::as_str).unwrap_or("?"),
+                parent_shapes.get(i).cloned().unwrap_or_default(),
+                parent_ids.get(i).copied().unwrap_or(0),
+                parent_leaves.get(i).copied().unwrap_or(0),
+            ));
+        }
+    }
+    // **实参块**（cos/sin 表这类"常量表只作 Arg::Block(Slice) 不入图"）：
+    // 不扫它们就会把「表里有 Inf」误判成「核自己算坏」（2026-12-16 本案关键）。
+    let mut aout = String::new();
+    for (ai, a) in args.iter().enumerate().take(24) {
+        let (id, off, elems, dt) = match a {
+            owl_iface::contract::Arg::Block { id, dtype, .. } => (*id, 0u64, 0u64, *dtype),
+            owl_iface::contract::Arg::BlockSlice {
+                id,
+                byte_offset,
+                elems,
+                dtype,
+                ..
+            } => (*id, *byte_offset, *elems, *dtype),
+            _ => continue,
+        };
+        if !matches!(dt, Dtype::F16 | Dtype::BF16 | Dtype::F32) {
+            continue;
+        }
+        let n = if elems > 0 { elems as usize } else { 0 };
+        if n == 0 || n > (8 << 20) {
+            continue;
+        }
+        let esz = dt.size_bytes().max(1);
+        let mut buf = vec![0u8; n * esz];
+        ctx.flush_batch().await?;
+        let b = Bytes::new(id, n, dt, 3);
+        let r = if off > 0 {
+            ctx.face.dtoh_at(&b, off as usize, &mut buf).await
+        } else {
+            ctx.face.dtoh(&b, &mut buf).await
+        };
+        if r.is_err() {
+            continue;
+        }
+        let (mut an, mut ni, mut af) = (0usize, 0usize, None);
+        let (mut alo, mut ahi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (k, c) in buf.chunks_exact(esz).enumerate() {
+            let (is_nan, is_inf) = fmt_nonfinite(c, dt);
+            if let Some(v) = fmt_value(c, dt) {
+                if v.is_finite() {
+                    alo = alo.min(v);
+                    ahi = ahi.max(v);
+                }
+            }
+            if is_nan || is_inf {
+                if af.is_none() {
+                    af = Some(k);
+                }
+                if is_nan {
+                    an += 1;
+                } else {
+                    ni += 1;
+                }
+            }
+        }
+        if an + ni > 0 || nan + inf > 0 {
+            aout.push_str(&format!(
+                " a{ai}:id{id}+arg_off={off}/reg_off={}={n}[{alo:.3e},{ahi:.3e}]{an}nan+{ni}inf first={af:?}",
+                leaf_off(ctx, id)
+            ));
+        }
+    }
+    eprintln!(
+        "[nan-op] #{seq} [{}] {class} rows={rows} w={width} n={n_elems} out=[{olo:.3e},{ohi:.3e}]{nan}nan+{inf}inf first={first:?} (col={:?}) in={parts:?}{aout}",
+        nan_scope(),
+        first.map(|i| i % width)
+    );
+    Ok(())
+}
+
+/// 单元素取值（f16/bf16/f32；其它 dtype 返回 None）。
+fn fmt_value(c: &[u8], dt: Dtype) -> Option<f32> {
+    match dt {
+        Dtype::F16 => Some(half::f16::from_le_bytes([c[0], c[1]]).to_f32()),
+        Dtype::BF16 => Some(half::bf16::from_le_bytes([c[0], c[1]]).to_f32()),
+        Dtype::F32 => Some(f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        _ => None,
+    }
+}
+
+/// 单元素非有限分类（f16/bf16/f32）。
+fn fmt_nonfinite(c: &[u8], dt: Dtype) -> (bool, bool) {
+    match dt {
+        Dtype::F16 => {
+            let v = half::f16::from_le_bytes([c[0], c[1]]).to_f32();
+            (v.is_nan(), v.is_infinite())
+        }
+        Dtype::BF16 => {
+            let v = half::bf16::from_le_bytes([c[0], c[1]]).to_f32();
+            (v.is_nan(), v.is_infinite())
+        }
+        Dtype::F32 => {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            (v.is_nan(), v.is_infinite())
+        }
+        _ => (false, false),
+    }
+}
+
+/// 带**块内字节偏移**的读回（场地档 Htod 的视图：`Bytes` 只带块 id，偏移在
+/// `ctx.htod_off`/`Arg::BlockSlice` 里 ⇒ 不带偏移会读到场地头部，误判内容）。
+async fn scan_block_at<D: crate::contract::DeviceClient>(
+    ctx: &mut EvalCtx<'_, D>,
+    b: &Bytes,
+    dt: Dtype,
+    n: usize,
+    off: usize,
+) -> Result<(usize, usize, Option<usize>, f32, f32), ModelError> {
+    if off == 0 {
+        return scan_block(ctx, b, dt, n).await;
+    }
+    let esz = dt.size_bytes().max(1);
+    let mut buf = vec![0u8; n * esz];
+    ctx.flush_batch().await?;
+    ctx.face.dtoh_at(b, off, &mut buf).await?;
+    Ok(count_nonfinite(&buf, dt))
+}
+
+/// 读回一块并数非有限，返回 `(nan, inf, 首个非有限元素下标)`。
+async fn scan_block<D: crate::contract::DeviceClient>(
+    ctx: &mut EvalCtx<'_, D>,
+    b: &Bytes,
+    dt: Dtype,
+    n: usize,
+) -> Result<(usize, usize, Option<usize>, f32, f32), ModelError> {
+    let n = n.min(b.len.max(n));
+    let esz = dt.size_bytes().max(1);
+    if n == 0 {
+        return Ok((0, 0, None, 0.0, 0.0));
+    }
+    let mut buf = vec![0u8; n * esz];
+    ctx.flush_batch().await?;
+    ctx.face.dtoh(b, &mut buf).await?;
+    let (mut nan, mut inf) = (0usize, 0usize);
+    let mut first = None;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (i, c) in buf.chunks_exact(esz).enumerate() {
+        let (is_nan, is_inf, v) = match dt {
+            Dtype::F16 => {
+                let v = half::f16::from_le_bytes([c[0], c[1]]).to_f32();
+                (v.is_nan(), v.is_infinite(), v)
+            }
+            Dtype::BF16 => {
+                let v = half::bf16::from_le_bytes([c[0], c[1]]).to_f32();
+                (v.is_nan(), v.is_infinite(), v)
+            }
+            Dtype::F32 => {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                (v.is_nan(), v.is_infinite(), v)
+            }
+            // 非浮点块（权重/I8/表）不猜：只报 0（它们本来也没有 NaN 语义）
+            _ => (false, false, 0.0),
+        };
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if is_nan || is_inf {
+            if first.is_none() {
+                first = Some(i);
+            }
+            if is_nan {
+                nan += 1;
+            } else {
+                inf += 1;
+            }
+        }
+    }
+    if nan + inf == n {
+        lo = 0.0;
+        hi = 0.0;
+    }
+    Ok((nan, inf, first, lo, hi))
+}
+
+/// 纯计数（buf 版；`scan_block`/`scan_block_at` 共用）。
+fn count_nonfinite(buf: &[u8], dt: Dtype) -> (usize, usize, Option<usize>, f32, f32) {
+    let esz = dt.size_bytes().max(1);
+    let n = buf.len() / esz;
+    let (mut nan, mut inf, mut first) = (0usize, 0usize, None);
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (i, c) in buf.chunks_exact(esz).enumerate() {
+        let (is_nan, is_inf) = fmt_nonfinite(c, dt);
+        if let Some(v) = fmt_value(c, dt) {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if is_nan || is_inf {
+            if first.is_none() {
+                first = Some(i);
+            }
+            if is_nan {
+                nan += 1;
+            } else {
+                inf += 1;
+            }
+        }
+    }
+    if nan + inf == n {
+        lo = 0.0;
+        hi = 0.0;
+    }
+    (nan, inf, first, lo, hi)
+}
+
+/// **诊断门**（`OWL_ZERO_ALLOC=1`）：见 [`Interp::alloc_out`] 的注。
+/// 每次读 env 太贵 ⇒ 进程内缓存一次（诊断面，不改生产行为）。
+fn zero_alloc_probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        owl_shared::env_reader::str("OWL_ZERO_ALLOC")
+            .is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
 /// 计算执行(层级入口):驱动层的 `Module::forward` 声明并归约。
 /// 解释器自己调用层钩子并为它传递 ctx —— 使用者只给层与输入。
 ///
@@ -269,6 +668,8 @@ where
             htod_slab: None,
             htod_cursor: 0,
             htod_off: std::collections::HashMap::new(),
+            slab_leak: None,
+            htod_watermark: crate::tensor::next_node_id(),
             htod_n_slab: 0,
             htod_n_old: 0,
         };
@@ -398,6 +799,8 @@ where
             htod_slab: slab,
             htod_cursor: 0,
             htod_off: std::collections::HashMap::new(),
+            slab_leak: None,
+            htod_watermark: crate::tensor::next_node_id(),
             htod_n_slab: 0,
             htod_n_old: 0,
         };
@@ -492,6 +895,8 @@ where
             htod_slab: None,
             htod_cursor: 0,
             htod_off: std::collections::HashMap::new(),
+            slab_leak: None,
+            htod_watermark: crate::tensor::next_node_id(),
             htod_n_slab: 0,
             htod_n_old: 0,
         };
@@ -664,6 +1069,8 @@ where
             htod_slab,
             htod_cursor: 0,
             htod_off: std::collections::HashMap::new(),
+            slab_leak: None,
+            htod_watermark: crate::tensor::next_node_id(),
             htod_n_slab: 0,
             htod_n_old: 0,
         };
@@ -786,6 +1193,8 @@ where
             htod_slab: None,
             htod_cursor: 0,
             htod_off: std::collections::HashMap::new(),
+            slab_leak: None,
+            htod_watermark: crate::tensor::next_node_id(),
             htod_n_slab: 0,
             htod_n_old: 0,
         };
@@ -1019,6 +1428,12 @@ struct EvalCtx<'a, D> {
     /// 由 `Arg::block_slice` 合成）。`Op::Htod` 的偏移只有在**求值时**才知道
     /// （bump 分配）⇒ 记在这里，消费面建实参时查。
     htod_off: std::collections::HashMap<u64, usize>,
+    /// **跨 eval 场地泄漏标记**（护栏）：置位后父块循环结束时**响亮报错**
+    /// （`Arg` 面无法表达错误，故先记在这里、出循环统一拒）。
+    slab_leak: Option<String>,
+    /// 本次 eval 开始时的新节点 id 水位：`id >= watermark` 才允许进 htod 场地
+    /// （跨 eval 的节点进场地会丢掉偏移，见 `tensor::next_node_id` 的注）。
+    htod_watermark: u64,
     /// TMP-DIAG：本 eval 里走场地 / 老路的 Htod 节点数
     htod_n_slab: usize,
     htod_n_old: usize,
@@ -1181,6 +1596,14 @@ where
         zeroed: bool,
         name: &str,
     ) -> Result<Bytes, ModelError> {
+        // **诊断探针：全量零化分配**（`OWL_ZERO_ALLOC=1`；2026-12-16 NaN 案）。
+        //
+        // 判据（一条 boot 二选一）：池块内容 = 上一位使用者的旧值 ⇒ 任何
+        // **没写满输出**的节点读到的就是脏值（本案脏值位型恰是 0x7fff = f16 NaN）。
+        // 把**每次**输出块都先零化：NaN 消失 ⇒ 结论「读了未写的脏内存」；
+        // NaN 照旧 ⇒ 结论「算出来的 NaN」（与写覆盖无关）。
+        // 生产恒关（`zeroed` 语义不变：`Op::Zeros` 之外零成本）。
+        let zeroed = zeroed || zero_alloc_probe();
         let n_bytes = n_elems * dtype.size_bytes();
         let hit = self.pool.as_mut().and_then(|p| p.get_mut().take(n_bytes));
         if let Some(id) = hit {
@@ -1612,6 +2035,7 @@ where
     }
     let mut vals: Vec<Bytes> = Vec::with_capacity(t.parents.len());
     let mut ins: Vec<Arg> = Vec::with_capacity(t.parents.len());
+    ctx.slab_leak = None;
     for p in &t.parents {
         let b = _eval_rec(p, ctx).await?;
         // 刀1:切片视图父 → Arg::BlockSlice(ptr = 块首 + offset·esz);
@@ -1634,7 +2058,23 @@ where
                     p.dtype,
                     p.shape.len() as u8,
                 ),
-                None => Arg::block(b.id, p.dtype, p.shape.len() as u8),
+                // **跨 eval 场地泄漏 ⇒ 响亮拒**（2026-12-16 NaN 案的护栏）：
+                // 该节点在**别的 eval** 里入过场地（登记表有它、同块），本次 eval
+                // 的侧表却没有 ⇒ 只能按 offset 0 读，而 offset 0 是场地里**别的表**的
+                // 字节（实测把 slots 当 cos/sin 用 ⇒ Inf/NaN）。宁可毒化这一轮。
+                None => {
+                    if let Some(off) = slab_reg_lookup(p.id, b.id) {
+                        ctx.slab_leak.get_or_insert_with(|| {
+                            format!(
+                                "htod 场地跨 eval 泄漏：节点 {} 在别处入场地（块 {} 偏移 {}），\
+                                 本次 eval 无偏移条目 —— 按 offset 0 读会把别的表当成本表\
+                                 （2026-12-16 NaN 案同型）；请关掉该表的场地落位",
+                                p.id, b.id, off
+                            )
+                        });
+                    }
+                    Arg::block(b.id, p.dtype, p.shape.len() as u8)
+                }
             },
             // 事实 = **本父节点的视图**(dtype + shape 阶数),不是块句柄的标注 ——
             // 块句柄经 Reshape/SliceView 透传时会保留**底块**的标注(下面两臂已重定形)
@@ -1642,6 +2082,11 @@ where
         };
         vals.push(b);
         ins.push(a);
+    }
+    // **场地泄漏护栏**：父块循环里标记的跨 eval 场地复用**在这里响亮拒**
+    // （`Arg` 面表达不了错误；宁可这一轮失败，也不按 offset 0 静默读错表）。
+    if let Some(msg) = ctx.slab_leak.take() {
+        return Err(ModelError::Msg(msg));
     }
 
     // C1 边界断言:非 Block 父节点的块账长 = 声明元素数(Block 叶子 len=0 无
@@ -1708,10 +2153,28 @@ where
                 let off = ctx.htod_cursor.next_multiple_of(8);
                 if stream == owl_iface::contract::UpStream::Compute
                     && off + bytes.len() <= slab.cap
+                    // **只收本次 eval 内新建的节点**：跨 eval 的节点（turn 域行表
+                    // 如 VLM cos/sin）进场地后，消费面的侧表查不到偏移 ⇒ 核按
+                    // offset 0 读到场地头部（实测把 slots 当 cos 用 ⇒ Inf/NaN）。
+                    && t.id >= ctx.htod_watermark
                 {
                     ctx.htod_cursor = off + bytes.len();
                     placed = Some((slab.block.id, off));
                 }
+            }
+            // **场地归属取证**（`OWL_HTOD_TRACE=1`）：每个 Htod 落在哪块场地、
+            // 哪个偏移、哪个 eval（scope 标签）。跨 eval 共用同一块场地 + 各自
+            // 从 0 排布 ⇒ 后一次会覆写前一次（2026-12-16 NaN 案的待验假设）。
+            if owl_shared::env_reader::flag("OWL_HTOD_TRACE") {
+                eprintln!(
+                    "[htod-slab] id={} bytes={} placed={:?} scope={} cursor={} slab_cap={}",
+                    t.id,
+                    bytes.len(),
+                    placed,
+                    nan_scope(),
+                    ctx.htod_cursor,
+                    ctx.htod_slab.as_ref().map(|s| s.cap).unwrap_or(0),
+                );
             }
             let t_fl = std::time::Instant::now();
             ctx.flush_batch().await?;
@@ -1731,6 +2194,7 @@ where
                     if off != 0 {
                         ctx.htod_off.insert(t.id, off);
                     }
+                    slab_reg_insert(t.id, id, off);
                     ctx.htod_n_slab += 1;
                     Bytes::new(id, n_elems, dtype, shape.len() as u8)
                 }
@@ -2049,6 +2513,29 @@ where
                 l.lap("interp.host.seg.lower");
             }
             ctx.emit_launch(msg).await?;
+            // **单步 NaN 扫描**（`OWL_NAN_OP=<核名子串>`；2026-12-16 NaN 案）。
+            //
+            // 「逐步调试」口径：命中子串的核**发射后立刻排水**，把输出块与各父块
+            // 都读回来数非有限 —— 因此能把「第一个产出 NaN 的那一发」点名，
+            // 并分出是 **输出** 坏（核自己写坏）还是 **输入** 坏（上游脏）。
+            // 生产恒关；`[nan-op]` 一行为一次命中（含命中序号，用于定位第几层）。
+            if nan_op_hit(class) {
+                nan_op_scan(
+                    ctx,
+                    class,
+                    &out,
+                    dtype,
+                    n_elems,
+                    &shape,
+                    &parent_blocks_pre(&vals, t),
+                    &t.parents.iter().map(|p| parent_op_kind(p)).collect::<Vec<_>>(),
+                    &t.parents.iter().map(|p| p.shape.clone()).collect::<Vec<_>>(),
+                    &t.parents.iter().map(|p| p.id).collect::<Vec<_>>(),
+                    &t.parents.iter().map(|p| leaf_id(p)).collect::<Vec<_>>(),
+                    slot_ins,
+                )
+                .await?;
+            }
             let parent_blocks: Vec<(Bytes, Dtype, usize)> = vals
                 .iter()
                 .zip(t.parents.iter())
