@@ -38,6 +38,13 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 owl-macros = { path = "../macros" }
 
 [features]
+# **MoE 换页审计**（2026-12-11）：编译期红旗。不编 = 审计代码整段不存在
+# （`audit_moe_turn` 整函数被 `#[cfg]` 掉，连 host-mapped 读都不做）；
+# 编了 = `[probes] moe_audit = true` 时 turn 末打审计行（摘要 + 最热 + 最近换页）。
+# 为什么用 feature 而不是纯运行期开关：审计要读 host-mapped `stat` 块，
+# 而那块内存本身是**常驻**的（内核写 miss/热度用），所以运行期成本已接近 0；
+# 红旗的价值在"审计代码不进发布二进制 / 不引入额外符号与分支"。
+moe-audit = []
 # 视觉塔 int8 GEMM(feature 链:server → engine → kernels)
 cutlass-i8 = ["owl-kernels/cutlass-i8"]
 # **代际/内核旋钮转发**（2026-11-16 P3）：server 不再直接依赖 `owl-cuda`

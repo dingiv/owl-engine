@@ -54,6 +54,8 @@ pub(crate) struct PleTableLoadReport {
     pub copy_s: f32,
     /// mmap 档：建映射 + 指纹的墙钟（不含后续按需入页）。
     pub mmap_s: f32,
+    /// 表内容指纹（每 shard 三段 4 KiB 采样；确定性锚点）的墙钟。
+    pub fingerprint_s: f32,
     pub total_s: f32,
     pub shard_min_s: f32,
     pub shard_p50_s: f32,
@@ -104,12 +106,13 @@ impl PleTableLoadReport {
         };
         owl_shared::log_info!(
             "ple-table",
-            "{tag}: open {:.3}s + scale {:.3}s + host_alloc {:.2}s + copy {:.2}s = total {:.2}s · \
+            "{tag}: open {:.3}s + scale {:.3}s + host_alloc {:.2}s + copy {:.2}s + fp {:.2}s = total {:.2}s · \
              {}×{} F8 / {} shard × {:.1} GiB / {} workers · {:.2} GiB/s · shard min/p50/max {:.1}/{:.1}/{:.1}ms · slowest #{} {:.1}ms",
             self.open_s,
             self.scale_s,
             self.alloc_s,
             self.copy_s,
+            self.fingerprint_s,
             self.total_s,
             self.rows,
             self.dim,
@@ -191,6 +194,10 @@ impl PleTableLoader {
                     "PLE(gguf): 表 {rows} 行 < 布局需要 {need} 行"
                 )));
             }
+            // **Pinned 档在 GGUF 档退化为 mmap**（2026-12-11 实测）：驱动拒绝
+            // pin file-backed mmap（`cuMemHostRegister` = CUDA_ERROR_INVALID_VALUE），
+            // 而 CPU 拷贝 10.7 GiB 又违反"装载期不许 CPU 拷贝" ⇒ 直接用 mmap 切片
+            // （按行 gather，代价 = 运行期偶发缺页，实测 0.19~2.3 ms/turn）。
             // 设备暂存：单步最大行数 = 预填块 × PLE 头数（Qwen4：chunk 1024 × 16）。
             // 开机期分配（turn 之外）；给 4× 余量覆盖 verify/投机行。
             let heads = load.cfg.ngram_heads().max(1);
@@ -354,7 +361,10 @@ impl PleTableLoader {
             share.publish(table.host_addr())?;
         }
 
+        let t_fp = Instant::now();
         let (fold, xor, zero_win, n_win) = table_fingerprint(&mut table, shards);
+        report.fingerprint_s = t_fp.elapsed().as_secs_f32();
+        report.total_s = t_total.elapsed().as_secs_f32();
         owl_shared::log_info!(
             "ple-table",
             "指纹: shards={shards} fold={fold:016x} xor={xor:016x} 零窗={zero_win}/{n_win}\

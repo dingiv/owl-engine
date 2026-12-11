@@ -82,6 +82,41 @@ __device__ __forceinline__ void owl_paged_stat_write(
     }
 }
 
+// ── 换页事件环（2026-12-11 审计）──────────────────────────────────────────
+//
+// `miss` 只回答"换了几次"，答不了"顶掉的该不该顶"。事件环把每次驱逐的
+// (in, out, out 的 lastuse) 落到 host-mapped `stat` 块尾部，host 侧审计账
+// （`owl_store::moe_audit`）再拿它和热度直方图对账。
+//
+// 布局（u32；`base = 16 + E`，见 `owl_paged_stat_write` 的热度直方图）：
+//   stat[base + 0] = **累计换页事件条数**（单调；环写游标 = 条数 % 容量）
+//   stat[base + 1] = 环容量（**host 声明**；0 = 不记 —— 测试夹具即 0）
+//   stat[base + 2] = 记录步长（**host 声明**，必须 ≥ 5）
+//   stat[base + 3 + i*stride + {0..4}] = (step, in, out, out_lastuse, kind)
+//                         kind: 0 = 空闲槽改嫁（旧主本步未被路由），
+//                               1 = 单波 LRU 选受害槽，2 = 多波覆盖受害槽。
+//
+// 为什么步长/容量由 host 给：两侧各写一份常量迟早不配对（越界写穿别的块）。
+// 这里只认 host 声明的布局，容量 0 就整段跳过。
+// 只有 thread 0 写（落户本身串行）⇒ 无原子；**稳态全命中不写**（不进快路）。
+__device__ __forceinline__ void owl_paged_evict_write(
+    unsigned* stat, const int e, const unsigned step, const int x_in,
+    const unsigned x_out, const unsigned out_lastuse, const unsigned kind) {
+    unsigned* base = stat + 16 + e;
+    const unsigned cap = base[1];
+    if (cap == 0u) return;
+    const unsigned stride = base[2];
+    const unsigned cur = base[0];
+    unsigned* r = base + 3 + (unsigned long long)(cur % cap) * stride;
+    r[0] = step;
+    r[1] = (unsigned)x_in;
+    r[2] = x_out;
+    r[3] = out_lastuse;
+    r[4] = kind;
+    // 游标最后写：host 侧以"条数"为准，半写记录不会被当成有效（下一次写才覆盖）。
+    base[0] = cur + 1u;
+}
+
 extern "C" __global__ void owl_moe_paged_plan_f32(
     const float* __restrict__ ids,        // [n] 路由 id（平面 [T·K]）
     unsigned* __restrict__ res_slot,      // [E]  resident: 槽号或 0xFFFFFFFF
@@ -286,7 +321,11 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             used[v] = 1;
             page[x] = 1u;
             const unsigned old = res_expert[v];
-            if (old != 0xFFFFFFFFu && (int)old < e) res_slot[old] = 0xFFFFFFFFu;
+            if (old != 0xFFFFFFFFu && (int)old < e) {
+                res_slot[old] = 0xFFFFFFFFu;
+                // 审计：单波 LRU 的受害槽（`best_last` = 被顶者最后一次被用到的步号）。
+                owl_paged_evict_write(stat, e, ns, x, old, best_last, 1u);
+            }
             res_expert[v] = (unsigned)x;
             res_slot[x] = (unsigned)v;
             step_slot[x] = (unsigned)v;
@@ -366,6 +405,8 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
                 const unsigned old = res_expert[s];
                 if (old != 0xFFFFFFFFu && (int)old < e && (int)old != x) {
                     res_slot[old] = 0xFFFFFFFFu;
+                    // 审计：空闲槽改嫁（旧主本步未被路由 ⇒ 不是"顶掉热的"）。
+                    owl_paged_evict_write(stat, e, ns, x, old, lastuse[s], 0u);
                 }
                 res_slot[x] = (unsigned)s;
                 res_expert[s] = (unsigned)x;
@@ -423,7 +464,11 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             evicted[v] = 1;
             overwritten[v] = 1;
             const unsigned old = res_expert[v];
-            if (old != 0xFFFFFFFFu && (int)old < e) res_slot[old] = 0xFFFFFFFFu;
+            if (old != 0xFFFFFFFFu && (int)old < e) {
+                res_slot[old] = 0xFFFFFFFFu;
+                // 审计：多波覆盖（受害槽按 (hits, lastuse) 从冷到热选，`best_last` 是它的末次）。
+                owl_paged_evict_write(stat, e, ns, x, old, best_last, 2u);
+            }
             res_expert[v] = (unsigned)x;
             res_slot[x] = (unsigned)v;
             step_slot[x] = (unsigned)v;

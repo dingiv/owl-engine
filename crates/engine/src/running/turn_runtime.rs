@@ -521,6 +521,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         if let Err(e) = self.device.dev.boot.model.flush_expert_profile() {
             owl_shared::log_warn!("paged", "turn {} 热度档落盘失败: {e}", act.id);
         }
+        // **MoE 换页审计**（`[probes] moe_audit`；2026-12-11）：只读、零 D2H ——
+        // 内核把"本步 miss 数"与"专家路由行数"写在 host-mapped `stat` 块里，
+        // 这里连同 store 的专家账一起打一行，供人审计"换页是否合理"。
+        // **双闸**：编译期 feature + 运行期 `[probes] moe_audit`。
+        // 不编进去 ⇒ 这段在发布二进制里**不存在**（零分支、零符号）。
+        // 语句级 `#[cfg]`（不是 `cfg!()`）：不编审计时这段**不进类型检查**，
+        // 也不会引用被 cfg 掉的 `audit_moe_turn`（`cfg!` 是运行期常量，会报错）。
+        #[cfg(feature = "moe-audit")]
+        if self.device.dev.boot.probes.moe_audit {
+            self.audit_moe_turn(act.id);
+        }
         // P1: turn 边界 decayed-LFU 重平衡（Qwen4 paged + 显式 adaptive 才生效）。
         // 失败只 WARN：turn 已收口，旧槽表仍自洽；下一 turn 继续用旧表。
         let model = std::sync::Arc::clone(&self.device.dev.boot.model);
@@ -531,8 +542,21 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let env = self.device.dev.env();
             let tp = self.device.dev.boot.tp.clone();
             let face = self.device.dev.graphs.session.face_mut();
-            if let Err(e) = q4.rebalance_expert_cache(face, env, tp.as_ref()).await {
-                owl_shared::log_warn!("paged", "turn {} adaptive 重平衡失败: {e}", act.id);
+            let swaps = match q4.rebalance_expert_cache(face, env, tp.as_ref()).await {
+                Ok(n) => n,
+                Err(e) => {
+                    owl_shared::log_warn!("paged", "turn {} adaptive 重平衡失败: {e}", act.id);
+                    0
+                }
+            };
+            if swaps > 0 {
+                // **审计口径必须说清**：重平衡搬的页不是 plan 核做的 ⇒ 不进换页事件环。
+                // 不静默：换了几个槽就要看见（否则对不上"事件环里没有这一笔"的疑问）。
+                owl_shared::log_info!(
+                    "paged",
+                    "turn {} adaptive 重平衡: {swaps} 次换槽（host 侧配对搬页；不在内核换页事件环里）",
+                    act.id
+                );
             }
         }
         owl_shared::log_info!(
@@ -558,5 +582,87 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             finish: reason,
             stats,
         })
+    }
+}
+
+impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
+    /// **MoE 换页审计行**（`[probes] moe_audit`；只读、零 D2H）。
+    ///
+    /// 数据源 = 内核已写在 host-mapped `stat` 块里的三样东西：
+    /// `stat[0]` = 最近一步的 miss 数；`stat[16+x]` = 专家 x 的累计路由行数；
+    /// 块尾 = **换页事件环**（`(step, in, out, out_lastuse, kind)`，见
+    /// `PagedStat::evict_records`）。再加 store 的专家账（显存/host 各几个），
+    /// 回答四个审计问题：
+    /// ① 这一 turn 换了多少（Σ miss）；② 每次驱逐顶掉了谁、顶得对不对（事件环）；
+    /// ③ 谁最热（路由行数）；④ 账与设备态是否一致（显存专家数 vs Σ K）。
+    ///
+    /// **engine 只搬原始字**：去重（按累计条数）、冷热对账、分类统计全在
+    /// `owl_store::moe_audit`（账房）—— engine 不在这里做任何判断。
+    #[cfg(feature = "moe-audit")]
+    fn audit_moe_turn(&mut self, turn: u64) {
+        // 两个"跳过"都**出声**（WARN）：审计不生效时必须能立刻分辨是
+        // ①模型类型不是 Qwen4Model（downcast 未命中）还是 ②本档没有 paged 运行时。
+        // 静默 return 会让"没打出审计行"变成又一个要人猜的谜。
+        let Some(q4) = self
+            .device
+            .dev
+            .boot
+            .model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+        else {
+            owl_shared::log_warn!(
+                "moe-audit",
+                "turn {turn}: 模型类型不是 Qwen4Model ⇒ 审计跳过（downcast 未命中）"
+            );
+            return;
+        };
+        let Some(rt) = q4.paged_runtime_ref() else {
+            owl_shared::log_warn!("moe-audit", "turn {turn}: 无 paged 运行时 ⇒ 审计跳过");
+            return;
+        };
+        // 逐层把 host-mapped `stat` 里的已观测事实喂给 store 的审计账
+        // （零 D2H、零副作用；审计逻辑与判定都在 `owl_store::moe_audit`）。
+        use owl_models::layers::moe::paged::MoeEvictKind;
+        for (layer, l) in rt.layers.iter().enumerate() {
+            let stat = &l.state.stat;
+            // 事件环里 kind 的字面值 → 审计账的种类；未知值保留原字（账里计异常）。
+            let evict_ring: Vec<owl_store::moe_audit::MoeMove> = stat
+                .evict_records()
+                .into_iter()
+                .map(|r| owl_store::moe_audit::MoeMove {
+                    step: r.step,
+                    in_expert: r.in_expert,
+                    out_expert: r.out_expert,
+                    out_lastuse: r.out_lastuse,
+                    kind: match r.kind {
+                        MoeEvictKind::FreeSlot => owl_store::moe_audit::MoeMoveKind::FreeSlot,
+                        MoeEvictKind::Lru => owl_store::moe_audit::MoeMoveKind::Lru,
+                        MoeEvictKind::Wave => owl_store::moe_audit::MoeMoveKind::Wave,
+                        MoeEvictKind::Unknown(w) => owl_store::moe_audit::MoeMoveKind::Unknown(w),
+                    },
+                })
+                .collect();
+            self.memory.bank.moe_audit_record(
+                owl_store::moe_audit::MoeAuditSample {
+                    turn,
+                    step: 0,
+                    layer,
+                    miss: stat.miss_words().first().copied().unwrap_or(0),
+                    hot: stat.hotspots().to_vec(),
+                    evict_total: stat.evict_total(),
+                    evict_ring,
+                },
+            );
+        }
+        if let Some(rep) = self.memory.bank.moe_audit_report() {
+            owl_shared::log_info!("moe-audit", "turn {turn}: {rep}");
+        }
+        if let Some(hot) = self.memory.bank.moe_audit_hot(5) {
+            owl_shared::log_info!("moe-audit", "turn {turn}: {hot}");
+        }
+        for line in self.memory.bank.moe_audit_recent(3) {
+            owl_shared::log_info!("moe-audit", "turn {turn}: 换页 {line}");
+        }
     }
 }

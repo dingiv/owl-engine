@@ -1450,6 +1450,8 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             boot,
         } = self;
         let (rm, tokenizer) = loaded.into_parts();
+        // MoE bank 事实要在 `rm` 被拆走之前取出来（`into_running` 用）。
+        let moe_load = rm.moe.clone();
         // 池分配前的 live 快照 = 权重/杂项(不含池)。单卡直接当 per-card 基线;
         // weights = 装载增量。TP2 由 `TpEngine` 取两 rank 合计后摊分。
         // 2026-10-24:读本设备快照(per-device account)。
@@ -1471,7 +1473,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
         )
         .await?;
         let mut engine =
-            into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes, 1, None).await?;
+            into_running(cfg, tokenizer, boot, dev, None, ledger, weights_bytes, 1, None, moe_load).await?;
         // **staging 预热放在就绪之前**(2026-10-27):把首次大下沉的
         // `cudaHostAlloc(≈600 ms)` 从 TTFT 关键路径搬到 boot。只在部分驻留档
         // 生效(其它档 = 后端 no-op)。
@@ -1551,6 +1553,8 @@ pub(crate) async fn into_running<D: DeviceClient>(
     stages: usize,
     // **段间 hand-off**（PP；`None` = 单卡/TP）。
     link: Option<crate::parallel::link::StageLink>,
+    // **MoE bank 装载事实**（Some = 本档有 paged 专家；交给 store 登账）
+    moe: Option<crate::loader::MoeLoad>,
 ) -> Result<Engine<D>> {
     // **store 装配(host 半;S3b §23.3)** —— 预算/策略/层布局/快照腿:
     // 单卡与 TP 都**只做一份**(host 账单一)。
@@ -1595,8 +1599,36 @@ pub(crate) async fn into_running<D: DeviceClient>(
     // 都逃不过它（要逃就必须改本函数，那是显式的）。
     {
         let bound_mb = cfg.knobs.vram_offbook_bound_mb.max(64);
+        // **先把"谁占着"打出来，再判闭合**（2026-12-11）：闭合审计原本只报一个
+        // 差额（少算 N MiB），要靠人猜；后端账本已按分配名聚合，这里直接上屏。
+        // 顺序有意：**先报清单，再报差额** —— 差额超界时人第一眼看到的就是元凶。
+        if let Some(rep) = dev.graphs.session.face_mut().alloc_census_report(16).await {
+            owl_shared::log_info!("boot", "[vram-census] {rep}");
+        }
         let (free_now, total_now) = dev.graphs.session.face_mut().mem_info().await?;
         let used_now = total_now.saturating_sub(free_now) as usize;
+        // **三账同屏**（2026-12-11）：驱动已用 / 账本在册 / 计划账，三者对齐才谈得上
+        // "谁没在账上"。账本在册从 census 报告里取（"在册 N 块 / 合计 X MiB"）。
+        let ledger_mib = dev
+            .graphs
+            .session
+            .face_mut()
+            .alloc_census_report(1)
+            .await
+            .and_then(|r| ledger_total_mib(&r));
+        owl_shared::log_info!(
+            "boot",
+            "[vram-3ledger] 驱动已用 {:.1}MiB ‖ 账本在册 {} ‖ 计划(fixed {:.1} + pool {:.1}) ‖ 账本外的驱动占用 {}",
+            used_now as f64 / 1048576.0,
+            ledger_mib
+                .map(|v| format!("{v:.1}MiB"))
+                .unwrap_or_else(|| "（后端无账本）".to_string()),
+            memory_plan.fixed_bytes() as f64 / 1048576.0,
+            memory_plan.pool.bytes as f64 / 1048576.0,
+            ledger_mib
+                .map(|v| format!("{:.1}MiB", used_now as f64 / 1048576.0 - v))
+                .unwrap_or_else(|| "?".to_string()),
+        );
         let closure = memory_plan.close(used_now, (bound_mb << 20) as usize)?;
         owl_shared::log_info!(
             "boot",
@@ -1611,6 +1643,14 @@ pub(crate) async fn into_running<D: DeviceClient>(
             closure.reserve_bytes as f64 / 1048576.0,
         );
     }
+    // **审计装配自检**（只在编了 `moe-audit` 时存在）：一条 boot 行同时回答
+    // "审计有没有编进来" 与 "运行期开关是不是真的传到了引擎"。
+    #[cfg(feature = "moe-audit")]
+    owl_shared::log_info!(
+        "boot",
+        "[moe-audit] 编译=yes · 运行期开关 probes.moe_audit={}",
+        cfg.knobs.probes.moe_audit
+    );
     let budget_inputs = assemble_budget(&cfg, &memory_plan)?;
     let admission_policy =
         owl_store::AdmissionPolicy::new(cfg.knobs.gdn_slots.max(1), cfg.knobs.admission_on_full);
@@ -1681,6 +1721,40 @@ pub(crate) async fn into_running<D: DeviceClient>(
             spec_side.pool.mtp_pool_layout(0),
             ledger,
         )?;
+        // **MoE 专家账**（2026-12-11）：bank 是 loader 建的（只有它有源与槽），
+        // 但"多少在显存 / 多少在 host / 下一步换谁"属于账房 —— 和 KV 池、快照池
+        // 抢同一张卡，分开记就答不出"换进来还装得下吗"。策略在 `owl_store::moe`。
+        if let Some(m) = moe.as_ref() {
+            let c = b.moe_init(m.geom, &m.placement)?;
+            // **开审计账**（`[probes] moe_audit`；只在编了 `moe-audit` 时存在）。
+            // 不调用 ⇒ `moe_audit_report()` 恒 None ⇒ turn 末一行都不打（实测踩过）。
+            #[cfg(feature = "moe-audit")]
+            if cfg.knobs.probes.moe_audit {
+                b.moe_audit_open(4096);
+            }
+            owl_shared::log_info!(
+                "boot",
+                "[moe-ledger] 层 {} × E{} / K{} · 单专家 {:.2}MiB ‖ 显存 {} 个 = {:.1}MiB · host {} 个 = {:.1}MiB · 槽 {}/{}",
+                m.geom.layers,
+                m.geom.experts,
+                m.geom.slots,
+                m.geom.expert_bytes as f64 / 1048576.0,
+                c.device_experts,
+                c.device_bytes as f64 / 1048576.0,
+                c.host_experts,
+                c.host_bytes as f64 / 1048576.0,
+                c.slots_used,
+                c.slots_total,
+            );
+            owl_shared::log_info!(
+                "boot",
+                "[moe-ledger] 实测 bank 字节：显存 {:.1}MiB / host {:.1}MiB（槽账按单专家均值折算 {:.1}/{:.1}MiB，差异=层间不等长与 MTP 层）",
+                m.device_bytes as f64 / 1048576.0,
+                m.host_bytes as f64 / 1048576.0,
+                c.device_bytes as f64 / 1048576.0,
+                c.host_bytes as f64 / 1048576.0,
+            );
+        }
         // **TP:peer 平面布局**(2026-10-20 双卡 KVMem)。两 rank 的池句柄 id
         // 是两套 ⇒ 每个平面必须用**自己那套** `PieceSpec` 组片(靠偏移平移不行)。
         // TP 的宿主腿双平面；流水线段是**两本设备池**（不是平面），不走这里。
@@ -4050,4 +4124,16 @@ mod pool_share_tests {
         assert_eq!(ra.expect("a"), 48);
         assert_eq!(rb.expect("b"), 48);
     }
+}
+
+/// 从 `alloc_census_report` 的抬头里取"在册合计 MiB"（`… / 合计 23427.4MiB(…`）。
+///
+/// 为什么用字符串：后端账本唯一的对外形态就是这份人类可读报告（OOM 落盘 / 测试门
+/// 同一份事实）。加一条结构化命令只为了拿一个数不值得。解析失败 = `None`
+/// （**不静默编数**：宁可打"?"，也不让审计用假值通过）。
+fn ledger_total_mib(report: &str) -> Option<f64> {
+    let i = report.find("合计 ")? + "合计 ".len();
+    let rest = &report[i..];
+    let j = rest.find("MiB")?;
+    rest[..j].trim().parse::<f64>().ok()
 }

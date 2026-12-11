@@ -446,20 +446,185 @@ impl PagedHost {
 
 /// **一步一层的诊断统计**（host-mapped：GPU 直接写、host 直接读，**不 dtoh 不同步**）。
 ///
-/// `words` = `[n_miss, rows_miss, (n,rows)×{≤8,≤16,≤26,≤64}]`（16 个字）。
+/// `words` = `[n_miss, rows_miss, (n,rows)×{≤8,≤16,≤26,≤64}]`（16 个字）
+/// → `[16, 16+E)` = 专家路由行数累积 → 换页事件环（见 [`PagedStat::host_words`]）。
 /// 用途只有一件：量「miss 专家的行数分布」—— CPU 腿（P1）的盈亏平衡是 26 行，
 /// 而 miss 集是最冷的那几个专家，分布不能拿全体均值代替。
 #[derive(Clone)]
 pub struct PagedStat {
-    /// U32 [16 + E]（host-mapped 块）：前 16 字 = miss 分布快照，
-    /// 之后 E 字 = **专家路由行数累积**（热度直方图）
+    /// U32 [host_words(E)]（host-mapped 块）：前 16 字 = miss 分布快照，
+    /// 之后 E 字 = **专家路由行数累积**（热度直方图），尾部 = 换页事件环。
     pub tensor: TensorOps,
-    /// 该块的锁页 host 地址（同 `16 + E` 个字）
+    /// 该块的锁页 host 地址（同 `host_words(E)` 个字；0 = 无 host 块，测试夹具）
     pub host: usize,
     /// 本层专家数（`E`；直方图长度）
     pub experts: usize,
 }
 
+/// 换页事件环的记录步长（u32 字）。
+///
+/// **布局单一产地**：host 把这个步长与容量写进 `stat` 块头部（[`PagedStat::init_ring`]），
+/// 内核按 host 声明的布局写（`cu/elems/moe_paged.cu::owl_paged_evict_write`）
+/// —— 两侧不各写一份常量，避免"内核改 5 字、host 按 4 字读"这类静默错位。
+/// 内核固定写 5 个字 ⇒ 步长必须 ≥ 5（下面的编译期断言把它定死）。
+pub const MOE_EVICT_STRIDE: usize = 5;
+/// 换页事件环容量（条/层）：40 层 × 64 × 5 字 ≈ 51 KB（host-mapped，零 D2H）。
+/// 满则覆盖最老 —— 记账由审计账（`owl_store::moe_audit`）按累计条数做，缺口显式计数。
+pub const MOE_EVICT_CAP: usize = 64;
+const _: () = assert!(MOE_EVICT_STRIDE >= 5, "内核写 5 字（step/in/out/out_lastuse/kind）");
+
+/// 换页事件种类（内核写入的 `kind` 字）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeEvictKind {
+    /// 空闲槽改嫁：旧主本步未被路由（不是"顶掉热的"）。
+    FreeSlot,
+    /// 单波 LRU 选的受害槽。
+    Lru,
+    /// 多波覆盖的受害槽（按 `(hits, lastuse)` 从冷到热选）。
+    Wave,
+    /// 内核写了 host 不认识的 `kind` 字（两侧布局脱钩）：**保留原值**，不静默归并。
+    Unknown(u32),
+}
+
+impl MoeEvictKind {
+    /// 内核 `kind` 字 → 枚举（未知字**保留**，由审计账计成异常）。
+    pub fn from_word(w: u32) -> Self {
+        match w {
+            0 => Self::FreeSlot,
+            1 => Self::Lru,
+            2 => Self::Wave,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// 环里的一条换页事件（**已解出的布局**；内核原文是 5 个 u32）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeEvictRecord {
+    /// 层内步号（内核 `ns`；prefill 每 chunk 一步）。
+    pub step: u32,
+    /// 换进来的专家。
+    pub in_expert: u32,
+    /// 被顶出去的专家。
+    pub out_expert: u32,
+    /// 被顶者最后一次被用到的步号（LRU 判据的现场值）。
+    pub out_lastuse: u32,
+    pub kind: MoeEvictKind,
+}
+
+impl PagedStat {
+    /// host 块总字数：16 字 P0 + E 字热度 + 3 字环头 + `CAP × STRIDE` 条记录。
+    pub fn host_words(experts: usize) -> usize {
+        16 + experts + 3 + MOE_EVICT_CAP * MOE_EVICT_STRIDE
+    }
+
+    /// host 块字节数（`host_alloc` 用）。
+    pub fn host_bytes(experts: usize) -> usize {
+        Self::host_words(experts) * 4
+    }
+
+    /// **分配后必须调一次**：把环头（容量 + 步长）写进去，游标清零。
+    ///
+    /// 为什么必须显式写：`host_alloc` 不保证清零，而内核对 `cap`/`stride`
+    /// **不做校验**（它只认 host 声明的布局）⇒ 忘了这一步 = 内核拿垃圾当容量。
+    pub fn init_ring(host: usize, experts: usize) {
+        if host == 0 {
+            // 测试夹具（无 host 块）或非 UVA 后端：环不启用（内核见 cap=0 整段跳过）。
+            return;
+        }
+        // 结构上不可失败：`host` 来自 `host_alloc(Self::host_bytes(experts))` 的锁页别名，
+        // 字数 = `16 + experts + 3 + …` ⇒ 下面三个字必在块内。
+        let p = host as *mut u32;
+        unsafe {
+            let base = p.add(16 + experts);
+            base.add(0).write_volatile(0); // 累计事件条数（环游标）
+            base.add(1).write_volatile(MOE_EVICT_CAP as u32); // 容量
+            base.add(2).write_volatile(MOE_EVICT_STRIDE as u32); // 记录步长
+        }
+    }
+
+    /// 本块的全部字（**内容随 GPU 写入而变，只读快照**）。
+    ///
+    /// 无 host 块（`host == 0`，测试夹具）⇒ 空片；调用方必须容忍这一点。
+    fn words(&self) -> &[u32] {
+        if self.host == 0 {
+            return &[];
+        }
+        // 结构上不可失败：`host` 由 `host_alloc(Self::host_bytes(experts))` 分配，
+        // 长度与 `host_words(experts)` 一致（这两个数在分配点同源）。
+        unsafe {
+            std::slice::from_raw_parts(
+                self.host as *const u32,
+                Self::host_words(self.experts),
+            )
+        }
+    }
+
+    /// 本步 miss 分布快照（前 16 字；内核 `owl_paged_stat_write` 写）。
+    pub fn miss_words(&self) -> &[u32] {
+        let w = self.words();
+        &w[..w.len().min(16)]
+    }
+
+    /// 专家路由行数累积（热度直方图，长度 E）。
+    ///
+    /// **K=E 全驻留档恒 0**：只有 plan 核（`owl_moe_paged_plan_f32`）累加它，
+    /// 而全驻留档不下发 plan（`attach_paged` 已在 boot 期出声）。
+    pub fn hotspots(&self) -> &[u32] {
+        let w = self.words();
+        if w.len() < 16 + self.experts {
+            return &[];
+        }
+        &w[16..16 + self.experts]
+    }
+
+    /// 环头：`(累计事件条数, 容量)`（无 host 块 ⇒ `(0, 0)`）。
+    pub fn evict_head(&self) -> (u32, u32) {
+        let w = self.words();
+        if w.len() < 16 + self.experts + 3 {
+            return (0, 0);
+        }
+        let base = 16 + self.experts;
+        (w[base], w[base + 1])
+    }
+
+    /// 累计换页事件条数（单调；0 = 一事件都没发生过或环未启用）。
+    pub fn evict_total(&self) -> u32 {
+        self.evict_head().0
+    }
+
+    /// 环内记录（**最老 → 最新**；无 host 块 / 未启用 ⇒ 空）。
+    ///
+    /// 未知 `kind` 字**不丢、不静默归并**：解成 [`MoeEvictKind::Unknown`]。
+    pub fn evict_records(&self) -> Vec<MoeEvictRecord> {
+        let w = self.words();
+        let base = 16 + self.experts;
+        if w.len() < base + 3 {
+            return Vec::new();
+        }
+        let total = w[base];
+        let cap = w[base + 1] as usize;
+        let stride = w[base + 2] as usize;
+        if cap == 0 || stride < MOE_EVICT_STRIDE || w.len() < base + 3 + cap * stride {
+            return Vec::new();
+        }
+        let n = (total as usize).min(cap);
+        let mut out = Vec::with_capacity(n);
+        // 游标 = total % cap ⇒ 最老的有效条 = (total − n) % cap。
+        for j in 0..n {
+            let i = (total as usize - n + j) % cap;
+            let r = &w[base + 3 + i * stride..][..MOE_EVICT_STRIDE];
+            out.push(MoeEvictRecord {
+                step: r[0],
+                in_expert: r[1],
+                out_expert: r[2],
+                out_lastuse: r[3],
+                kind: MoeEvictKind::from_word(r[4]),
+            });
+        }
+        out
+    }
+}
 /// 每层的槽表与驻留状态（设备；engine 分配并初始化）。
 #[derive(Clone)]
 pub struct PagedState {
@@ -496,6 +661,12 @@ pub struct PagedRuntime {
     pub spec: PagedSpec,
     /// 每层一份（与 decoder 层同序）。
     pub layers: Vec<PagedExpertLayer>,
+    /// **实测**显存字节（= Σ 每层每投影槽 bank 的字节；构建期累加，非估算）。
+    pub device_bytes: usize,
+    /// **实测** host 字节（K=E 档 = 0：host 字段只是设备槽的别名，没有第二份副本）。
+    pub host_bytes: usize,
+    /// 每层**槽 → 专家**的初始放置（`admit` 用；K=E 档 = `0..K`）。
+    pub placement: Vec<Vec<u32>>,
     /// **graph 内 CPU-miss 协同**（None = 纯 GPU；每层桥从 `layers[i].cpu_bridge` 取）。
     pub cpu_bridge: Option<std::sync::Arc<crate::layers::moe::cpu_bridge::CpuBridgeRuntime>>,
 }
@@ -3778,7 +3949,7 @@ mod gpu_tests {
                 hits: TensorOps::of_block(hits.id, Dtype::U32, vec![e]),
                 page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
                 stat: PagedStat {
-                    tensor: TensorOps::zeros(Dtype::U32, vec![16]),
+                    tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
                     host: 0,
                     experts: e,
                 },
@@ -4032,7 +4203,7 @@ mod gpu_tests {
                 hits: TensorOps::of_block(hits.id, Dtype::U32, vec![e]),
                 page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
                 stat: PagedStat {
-                    tensor: TensorOps::zeros(Dtype::U32, vec![16]),
+                    tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
                     host: 0,
                     experts: e,
                 },
@@ -4353,7 +4524,7 @@ mod gpu_tests {
                 hits: TensorOps::of_block(hits.id, Dtype::U32, vec![RE]),
                 page: TensorOps::of_block(page.id, Dtype::U32, vec![RE]),
                 stat: PagedStat {
-                    tensor: TensorOps::zeros(Dtype::U32, vec![16]),
+                    tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(E)]),
                     host: 0,
                     experts: E,
                 },
@@ -4816,7 +4987,7 @@ mod gpu_tests {
             hits: TensorOps::of_block(hits.id, Dtype::U32, vec![e]),
             page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
             stat: PagedStat {
-                tensor: TensorOps::zeros(Dtype::U32, vec![16]),
+                tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
                 host: 0,
                 experts: e,
             },
@@ -7696,7 +7867,7 @@ mod dispatch_tests {
             hits: TensorOps::zeros(Dtype::U32, vec![e]),
             page: TensorOps::zeros(Dtype::U32, vec![e]),
             stat: PagedStat {
-                tensor: TensorOps::zeros(Dtype::U32, vec![16 + e]),
+                tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
                 host: 0,
                 experts: e,
             },

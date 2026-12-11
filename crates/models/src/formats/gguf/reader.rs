@@ -595,6 +595,11 @@ impl Gguf {
         let _ = self.map.readahead(off, len);
     }
 
+    /// **`pread` 一段区间进缓冲**（绝对偏移；装载期大块用，绕过 mmap 缺页）。
+    pub fn read_into_range(&self, off: usize, len: usize, dst: &mut [u8]) -> std::io::Result<()> {
+        self.map.read_into(off, len, dst)
+    }
+
     /// **同步预读**（`pread` 填页缓存；~2.1 GB/s/流，可多线程并行）。
     pub fn readahead(&self, ix: usize) -> std::io::Result<()> {
         let t = &self.tensors[ix];

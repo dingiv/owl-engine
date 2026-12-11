@@ -1664,7 +1664,7 @@ mod gguf_gpu {
             hits: TensorOps::zeros(Dtype::U32, vec![e]),
             page: TensorOps::zeros(Dtype::U32, vec![e]),
             stat: PagedStat {
-                tensor: TensorOps::zeros(Dtype::U32, vec![16 + e]),
+                tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
                 host: 0,
                 experts: e,
             },

@@ -136,6 +136,8 @@ impl Default for CheckpointPolicy {
 pub struct StepProbes {
     /// OWL_STEP_PROFILE(逐相计时)
     pub step_profile: bool,
+    /// `[probes] moe_audit`：turn 末 MoE 换页审计行（只读）
+    pub moe_audit: bool,
     /// OWL_GDN_DUMP(GDN 行画像)
     pub gdn_dump: bool,
     /// OWL_DEBUG(通用诊断:kv-dump/logits-dump/sample-dump)
@@ -180,6 +182,7 @@ impl StepProbes {
         let p = &cfg.probes;
         Self {
             step_profile: p.step_profile,
+            moe_audit: p.moe_audit,
             gdn_dump: p.gdn_dump,
             // 配置单源（F-03）：`[probes] debug`；不再读 `OWL_DEBUG`。
             debug: p.debug,

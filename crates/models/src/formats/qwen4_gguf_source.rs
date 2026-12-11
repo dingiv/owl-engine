@@ -1230,7 +1230,10 @@ impl WeightSource for Qwen4GgufSource {
             .gguf_name_of(key)
             .ok_or_else(|| ModelError::Msg(format!("Qwen4 GGUF: 未映射的键 {key}")))?;
         if g.expert.is_none() {
-            return Ok(None); // 非专家键：本口不适用
+            // **非专家键 = 整张量连续字节**（2026-12-11）：装载面的零拷贝臂
+            // （`load_direct` 的 U8 支）要的是"整键稳定切片"；长度与声明不符
+            // （TP 窗口/派生键）时调用方会自行回退，不是错。
+            return Ok(self.set.tensor_bytes(&g.phys_name()));
         }
         let proj = g
             .name

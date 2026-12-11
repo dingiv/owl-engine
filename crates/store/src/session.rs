@@ -236,6 +236,13 @@ pub struct Store {
     prefix_reuse: bool,
     /// **每段每页字节**（PP；空 = 单段）。只读诊断面（见 [`BankPlan`]）。
     stage_block_bytes: Vec<usize>,
+    /// **MoE 专家分布账**（None = 本档没有 paged 专家 / 尚未 `moe_init`）。
+    ///
+    /// 与 KV 池同一本账房的意义：换页要和 KV/快照抢同一张卡、同一份宿主预算，
+    /// 分开记就答不出"换进来之后还装得下吗"。策略在 [`crate::moe`]。
+    moe: Option<crate::moe::MoeResidency>,
+    /// **MoE 换页审计账**（`[probes] moe_audit`；None = 未开）。
+    moe_audit: Option<crate::moe_audit::MoeAudit>,
 }
 
 /// **双段（layer split）的账本边界**（2026-12-13 B1；纯校验，可单测）。
@@ -928,6 +935,110 @@ impl Store {
         self.sessions.ensure_mtp_for_len(sid, cover)
     }
 
+    /// **MoE 专家账初始化**（boot；engine 建完 bank 后如实上报）。
+    ///
+    /// `geom` = 层数/每层 E/显存槽 K/单专家字节；`placement[l]` = 该层槽 i 上的专家。
+    /// 之后换页由 `plan_step`/`commit_step` 走同一本账（见 [`crate::moe`]）。
+    pub fn moe_init(
+        &mut self,
+        geom: crate::moe::MoeGeom,
+        placement: &[Vec<u32>],
+    ) -> Result<crate::moe::MoeCensus> {
+        let mut m = crate::moe::MoeResidency::new(geom)?;
+        if placement.len() != geom.layers {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "MoE 账: 放置表 {} 层 ≠ 几何 {} 层",
+                    placement.len(),
+                    geom.layers
+                ),
+            });
+        }
+        for (l, row) in placement.iter().enumerate() {
+            m.admit(l, row)?;
+        }
+        let c = m.census();
+        self.moe = Some(m);
+        Ok(c)
+    }
+
+    /// **开审计**（boot 一次；`cap` = 环形缓冲条数）。
+    pub fn moe_audit_open(&mut self, cap: usize) {
+        let Some(m) = self.moe.as_ref() else { return };
+        self.moe_audit = Some(crate::moe_audit::MoeAudit::new(m.geom(), cap));
+    }
+
+    /// 喂一次采样（engine 从 host-mapped `stat` 读出来；**零 D2H**）。
+    pub fn moe_audit_record(&mut self, s: crate::moe_audit::MoeAuditSample) {
+        if let Some(a) = self.moe_audit.as_mut() {
+            a.record(s);
+        }
+    }
+
+    /// 摘要 + 判定一行（审计面唯一出口）。
+    pub fn moe_audit_report(&self) -> Option<String> {
+        let a = self.moe_audit.as_ref()?;
+        let c = self.moe.as_ref()?.census();
+        let v = a.verdict(&c);
+        Some(format!(
+            "{} ‖ 判定: 账在显存 {} 个 / 槽占用 {} 个 ⇒ {} ; 越界 {} ; 换页异常 {} ; 热度面 {}",
+            a.summary(),
+            v.ledger_device,
+            v.ledger_slots_used,
+            if v.ledger_consistent { "自洽" } else { "**不自洽**" },
+            v.out_of_range,
+            v.malformed,
+            if v.hotspots_seen {
+                "有"
+            } else {
+                "无（本档 plan 核不下发，不追热度）"
+            },
+        ))
+    }
+
+    /// **最热专家一行**（跨层 top-N；无热度时**说出原因**）。
+    pub fn moe_audit_hot(&self, n: usize) -> Option<String> {
+        self.moe_audit.as_ref().map(|a| a.hottest_text(n))
+    }
+
+    /// 最近 `n` 条换页事件（审计"它怎么动的"；一条一行）。
+    pub fn moe_audit_recent(&self, n: usize) -> Vec<String> {
+        self.moe_audit
+            .as_ref()
+            .map(|a| a.recent_moves_text(n))
+            .unwrap_or_default()
+    }
+
+    /// 当前 MoE 账快照（None = 本档没有 paged 专家）。
+    pub fn moe_census(&self) -> Option<crate::moe::MoeCensus> {
+        self.moe.as_ref().map(|m| m.census())
+    }
+
+    /// **下一步换页计划**（纯描述；engine 搬完后 `moe_commit`）。
+    pub fn moe_plan_step(
+        &mut self,
+        routes: &[(usize, u32)],
+    ) -> Result<Option<crate::moe::MoePlan>> {
+        let Some(m) = self.moe.as_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(m.plan_step(routes)?))
+    }
+
+    /// 交回实际搬运结果。
+    pub fn moe_commit(
+        &mut self,
+        plan: &crate::moe::MoePlan,
+        done: &[crate::moe::MoeDone],
+    ) -> Result<usize> {
+        let Some(m) = self.moe.as_mut() else {
+            return Err(ModelError::EngineInvariant {
+                what: "MoE 账: 本档没有 paged 专家却收到 commit".into(),
+            });
+        };
+        Ok(m.commit_step(plan, done)?)
+    }
+
     /// **池不够时放掉空闲会话的草稿链**（纯派生资产；target 链/会话身份不动）。
     ///
     /// 返回释放页数。`busy` = 不能回收的会话（活跃 turn / 排队 / 请求者自己）。
@@ -1014,6 +1125,8 @@ impl Store {
             rel,
             prefix_reuse: plan.prefix_cache,
             stage_block_bytes: plan.stage_block_bytes,
+            moe: None,
+            moe_audit: None,
         })
     }
 

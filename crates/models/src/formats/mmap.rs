@@ -92,6 +92,31 @@ impl Mmap {
         Ok(())
     }
 
+    /// **`pread` 直接读进调用方缓冲**（2026-12-11 装载提速）。
+    ///
+    /// 与 [`Self::readahead`] 的差别：这里**只读一遍**、不经过 mmap 的缺页
+    /// 路径 —— 对 16 GiB 级的大块，mmap 逐页缺页实测只有 ~1.3 GB/s，而
+    /// `pread` 走页缓存能到 ~2.9 GB/s（并行时更高）。
+    pub fn read_into(&self, start: usize, len: usize, dst: &mut [u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let end = start.saturating_add(len).min(self.len);
+        let mut off = start;
+        let mut at = 0usize;
+        while off < end {
+            let n = (end - off).min(dst.len() - at);
+            if n == 0 {
+                break;
+            }
+            let got = self.file.read_at(&mut dst[at..at + n], off as u64)?;
+            if got == 0 {
+                break;
+            }
+            off += got;
+            at += got;
+        }
+        Ok(())
+    }
+
     /// **提示内核预读一段区间**（异步；不阻塞、不拷贝）。冷盘装载时
     /// 先把后续 bank 的源页排进 I/O 队列，CPU 拷贝与磁盘读取重叠。
     /// 页已在缓存时是廉价 no-op。

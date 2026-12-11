@@ -209,6 +209,17 @@ impl GgufSet {
         }
     }
 
+    /// **按名 `pread` 进缓冲**（整张量；装载期大块用）。
+    pub fn read_into_at(&self, shard: usize, off: usize, len: usize, dst: &mut [u8]) -> std::io::Result<()> {
+        match self.shards.get(shard) {
+            Some(g) => g.read_into_range(off, len, dst),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "gguf: 片号越界",
+            )),
+        }
+    }
+
     /// 按名**同步预读**（`pread` 填页缓存；~0.55 GB/s/流冷盘，可多线程并行）。
     /// 名字不存在 ⇒ 静默跳过（预取是提示）。
     pub fn readahead(&self, name: &str) {

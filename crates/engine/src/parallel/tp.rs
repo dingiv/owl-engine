@@ -547,6 +547,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
             self.weights_per_card,
             1, // TP：两 rank 是镜像，不是流水线段
             None,
+            None,
         )
         .await
     }

@@ -2451,6 +2451,15 @@ fn default_true() -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct ProbesCfg {
     pub step_profile: bool,
+    /// **MoE 换页审计**（`[probes] moe_audit`；2026-12-11）：turn 末把每层的
+    /// miss 计数 + 路由热度直方图 + **换页事件环**（内核已写在 host-mapped
+    /// `stat` 块里，零 D2H）与 store 的专家账（显存/host 各多少）一起打：
+    /// 摘要 + 判定一行、最热专家一行、最近 3 条换页轨迹。用于审计
+    /// "换页是否合理 / 顶掉的是否比来者更热 / 账与设备态是否自洽"。
+    ///
+    /// 只读、零副作用；关掉 = 不打这几行。**不是**决策路径。
+    /// 需同时编 `moe-audit` feature（编辑期红旗，不编则整段代码不存在）。
+    pub moe_audit: bool,
     /// 性能分级(off/counters/host/gpu;缺省 host = 历史行为)
     pub perf_level: PerfLevel,
     pub gdn_dump: bool,

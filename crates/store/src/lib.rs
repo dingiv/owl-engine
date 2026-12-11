@@ -46,6 +46,8 @@
 #![deny(clippy::unwrap_used)]
 #![warn(missing_docs)]
 
+pub mod moe;
+pub mod moe_audit;
 pub mod boot_trim;
 pub mod budget;
 pub mod disk;

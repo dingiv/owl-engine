@@ -349,6 +349,16 @@ impl<S: WeightSource + ?Sized> WeightSource for ShardedSource<'_, S> {
         self.inner.native_dtype(key)
     }
 
+    /// **零拷贝借片**（2026-12-11）：本 rank 没切这个键（`spans` 无项）⇒
+    /// 直接借内层的稳定切片；切过的键由内层语义决定（本层不猜）。
+    /// 缺这一条时所有非专家键都会被判"不可借" ⇒ 装载回退 CPU 拷贝。
+    fn raw_slice_at(&self, key: &str, expert: usize) -> Taken<&[u8]> {
+        if self.spans.contains_key(key) {
+            return Ok(None);
+        }
+        self.inner.raw_slice_at(key, expert)
+    }
+
     fn copy_native_into(
         &self,
         key: &str,

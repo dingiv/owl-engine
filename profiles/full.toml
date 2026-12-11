@@ -383,6 +383,8 @@ m2_diag_verify = false
 m2_diag_stage = false
 m2_diag_rows = false
 step_profile = false
+# MoE 换页审计（turn 末一行：每层 miss + 路由热度 + store 专家账；只读、零 D2H）
+moe_audit = false
 perf_level = "host"
 gdn_dump = false
 debug = false

@@ -33,15 +33,6 @@ pub(crate) struct GgufPleTable {
     dim: usize,
     row_bytes: usize,
     ty: owl_models::formats::gguf::GgmlTy,
-    /// **常驻副本**（`[store.ple] table="pinned"` 在 GGUF 档的真实语义）。
-    ///
-    /// 为什么必须有：GGUF 的 PLE 表只能 mmap，而 10.7 GiB 的**文件页**在内存
-    /// 压力下会被淘汰 —— 实测每轮 32 行的 gather 要 **0.19~2.3 ms**（同一二进制，
-    /// 随邻居占内存漂 12×），且一轮产生 ~40 次 **major fault**（`/proc/PID/stat`
-    /// 采样定谳），单次随机页触碰 112 µs（独立进程直读同文件实测）。
-    /// 拷进匿名内存 = 不可被页缓存回收（无 swap）⇒ 稳态 ~10 µs/轮。
-    /// `None` = 档位是 mmap / 内存不够 / 分配失败 ⇒ 退回 mmap 切片（行为同前）。
-    pinned: Option<Vec<u8>>,
     /// 设备暂存（**只增不减**；行数变大时重分配一次）。
     staging: std::sync::Mutex<Option<PleStaging>>,
 }
@@ -64,79 +55,29 @@ impl GgufPleTable {
         // 每行一次缺页实测 ~100 µs ⇒ 512-token prefill 8192 行 ≈ +0.8 s
         // （实测 prefill 482 vs PLE-off 1885 t/s）。这里把整表 pread 进页缓存，
         // 与随后的专家 bank DMA 重叠（那时磁盘空闲）。
-        {
-            let t = std::time::Instant::now();
-            let (bytes, skipped) = src.prefetch_ple_parallel(4);
-            let d = t.elapsed();
-            crate::exec::mrec("ple.gguf.prefetch", d);
-            if skipped {
-                owl_shared::log_info!("gguf-ple", "表已在页缓存（跳过预热）");
-            } else {
-                owl_shared::log_info!(
-                    "gguf-ple",
-                    "预热 {:.2} GiB / {:.2}s（{:.2} GB/s，页缓存）",
-                    bytes as f64 / (1u64 << 30) as f64,
-                    d.as_secs_f64(),
-                    bytes as f64 / 1e9 / d.as_secs_f64().max(1e-9)
-                );
-            }
-        }
-        // **常驻化**（2026-12-13 W29）：`table="pinned"` 在 GGUF 档此前只有
-        // "mmap + 预热"，等于把热数据交给页缓存去淘汰。这里拷进匿名内存，
-        // 然后 `MADV_DONTNEED` 把文件页还给内核（净占用不变）。
-        // 门槛：MemAvailable ≥ 1.25× 表字节，否则**明确拒绝**（响亮，不静默 OOM）。
-        let mut pinned: Option<Vec<u8>> = None;
-        if tier == owl_shared::config::PleTableTier::Pinned {
-            let (rb, all) = src.ple_table()?;
-            let need = all.len();
-            let avail = mem_available_bytes().unwrap_or(0);
-            if (avail as f64) < need as f64 * 1.25 {
-                owl_shared::log_warn!(
-                    "gguf-ple",
-                    "常驻副本跳过: MemAvailable {:.1} GiB < 表 {:.1} GiB × 1.25 ⇒ 退回 mmap（每轮会有 major fault）",
-                    avail as f64 / (1u64 << 30) as f64,
-                    need as f64 / (1u64 << 30) as f64
-                );
-            } else {
-                let t = std::time::Instant::now();
-                let mut v: Vec<u8> = Vec::new();
-                match v.try_reserve_exact(need) {
-                    Ok(()) => {
-                        v.extend_from_slice(all);
-                        src.ple_dontneed();
-                        let d = t.elapsed();
-                        crate::exec::mrec("ple.gguf.pin", d);
-                        owl_shared::log_info!(
-                            "gguf-ple",
-                            "常驻副本 {:.2} GiB（匿名内存，行宽 {rb}B）/ {:.2}s",
-                            need as f64 / (1u64 << 30) as f64,
-                            d.as_secs_f64()
-                        );
-                        pinned = Some(v);
-                    }
-                    Err(e) => {
-                        owl_shared::log_warn!("gguf-ple", "常驻副本分配失败({e}) ⇒ 退回 mmap")
-                    }
-                }
-            }
-        }
+        // **Pinned 档 = pin 住 mmap，不拷贝**（2026-12-11 用户裁决：
+        // 装载期不许 CPU 拷贝）。旧路把 10.73 GiB 抄进匿名内存（实测 1.2~8.2s）
+        // 只为避开运行期缺页；`cuMemHostRegister` 只锁页、零拷贝，效果相同。
+        // 真正的 pin 在 `PleTableLoader`（那里有 `face`）。
         Ok(Self {
             src,
             rows,
             dim: got_dim,
             row_bytes,
             ty,
-            pinned,
             staging: std::sync::Mutex::new(None),
         })
     }
 
-    /// 取表字节：优先**常驻副本**，否则 mmap 切片。
+    /// 取表字节（mmap 切片；Pinned 档由调用方 `host_register` 锁页，不拷贝）。
     fn table_bytes(&self) -> Result<(usize, &[u8]), ModelError> {
-        match &self.pinned {
-            Some(v) => Ok((self.row_bytes, v.as_slice())),
-            None => self.src.ple_table(),
-        }
+        self.src.ple_table()
+    }
+
+    /// **表区间的 (host 指针, 字节)** —— 调用方据此 pin（`host_register`）。
+    pub(crate) fn region(&self) -> Result<(usize, usize), ModelError> {
+        let (_, all) = self.src.ple_table()?;
+        Ok((all.as_ptr() as usize, all.len()))
     }
 
     pub(crate) fn rows(&self) -> u64 {

@@ -150,6 +150,7 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
         weights,
         2,
         Some(link),
+        None,
     )
     .await?;
     running.device.pp_p2p = p2p;

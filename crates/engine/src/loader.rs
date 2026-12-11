@@ -56,6 +56,23 @@ pub struct LoadedModel {
     pub(crate) vlm: Option<std::sync::Arc<Vlm>>,
     /// PLE 大表装载事实（`Some` = 引擎 boot 期装 pinned host 表）
     pub(crate) ple: Option<PleLoad>,
+    /// **MoE 专家分布事实**（`Some` = 本档有 paged 专家 bank；boot 交给 store 登账）
+    pub(crate) moe: Option<MoeLoad>,
+}
+
+/// **MoE bank 的装载事实**（实测字节 + 初始放置）。
+///
+/// 为什么由 loader 交出、由 store 记：bank 是 loader 建的（只有它有源与槽），
+/// 而"多少在显存 / 多少在 host / 下一步换谁"属于**账房**（要和 KV、快照抢同一张卡）。
+#[derive(Clone, Debug)]
+pub(crate) struct MoeLoad {
+    pub geom: owl_store::moe::MoeGeom,
+    /// **实测**显存字节（bank 构建期累加，不是"专家数×平均"）。
+    pub device_bytes: usize,
+    /// **实测** host 字节（K=E 档 = 0：host 字段只是设备槽的别名）。
+    pub host_bytes: usize,
+    /// `placement[layer][slot]` = 该槽上的专家（K=E 档 = `0..K`）。
+    pub placement: Vec<Vec<u32>>,
 }
 
 /// **PLE 大表的装载事实**（2026-12-05）：`Some` = 引擎 boot 期要把
@@ -91,6 +108,8 @@ pub(crate) struct RankModel {
     pub(crate) vlm: Option<std::sync::Arc<Vlm>>,
     /// PLE 大表装载事实(Some = 本档 PLE 开启且检查点带表)
     pub(crate) ple: Option<PleLoad>,
+    /// **MoE bank 装载事实**（Some = 本档有 paged 专家；boot 交给 store 登账）
+    pub(crate) moe: Option<MoeLoad>,
 }
 
 impl LoadedModel {
@@ -111,6 +130,7 @@ impl LoadedModel {
             mtp_dir,
             vlm,
             ple,
+            moe,
         } = self;
         (
             RankModel {
@@ -121,6 +141,7 @@ impl LoadedModel {
                 mtp_dir,
                 vlm,
                 ple,
+                moe,
             },
             tokenizer,
         )
@@ -705,6 +726,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             mtp_dir: self.mtp_override.clone().or_else(|| src.draft_dir()),
             vlm,
             ple: None,
+            moe: None,
         })
     }
 
@@ -1217,6 +1239,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 );
             })
         });
+        // **MoE bank 事实**（哪档建的都从这里出去给 store 登账）。
+        let mut moe_facts: Option<MoeLoad> = None;
         let (mut qmodel, manifest) = if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
             // **MTP 头**（`blk.N.nextn.*`）在这里就建：`eval_load` 之后源释放，
             // 没有第二次装载机会（施工单 §37.5-4）。
@@ -1289,6 +1313,20 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             let d = tb.elapsed();
             crate::exec::mrec("loader.gguf.bank", d);
             owl_shared::log_info!("gguf-bank", "建 bank+attach 前耗时 {:.2}s", d.as_secs_f64());
+            moe_facts = Some(MoeLoad {
+                device_bytes: runtime.device_bytes,
+                host_bytes: runtime.host_bytes,
+                geom: owl_store::moe::MoeGeom {
+                    layers: runtime.layers.len(),
+                    experts: runtime.spec.experts,
+                    slots: runtime.spec.slots,
+                    expert_bytes: runtime
+                        .device_bytes
+                        .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
+                        .unwrap_or(0),
+                },
+                placement: runtime.placement.clone(),
+            });
             qmodel.attach_paged(runtime)?;
             // ── **MTP 草稿层的第二份 K=E bank**（W20/W4）──
             //
@@ -1355,6 +1393,20 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                     attach_cpu_share(&mut runtime, cpu, self.slice.0)?;
                 }
             }
+            moe_facts = Some(MoeLoad {
+                device_bytes: runtime.device_bytes,
+                host_bytes: runtime.host_bytes,
+                geom: owl_store::moe::MoeGeom {
+                    layers: runtime.layers.len(),
+                    experts: runtime.spec.experts,
+                    slots: runtime.spec.slots,
+                    expert_bytes: runtime
+                        .device_bytes
+                        .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
+                        .unwrap_or(0),
+                },
+                placement: runtime.placement.clone(),
+            });
             qmodel.attach_paged(runtime)?;
         }
         // **MTP 的专家 bank（检查点目录档 / AWQ）**：GGUF 档已在上面挂好；
@@ -1572,6 +1624,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             mtp_dir: self.mtp_override.clone(),
             vlm,
             ple,
+            moe: moe_facts,
         })
     }
 

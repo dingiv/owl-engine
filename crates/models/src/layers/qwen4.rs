@@ -742,6 +742,14 @@ impl Qwen4Model {
     /// **装载期 attach**：Paged Experts 的 host store + K 槽 + 驻留状态。
     ///
     /// 必须在 `eval_load` 之后（槽 bank 已分配/播种）；重复 attach = 响亮拒。
+    /// **paged 运行时只读句柄**（审计/诊断面；`None` = 本档没有 paged 专家）。
+    ///
+    /// 为什么由 model 给：槽表与 `PagedStat`（host-mapped 审计块）都住在这里；
+    /// 审计逻辑本身在 `owl_store::moe_audit`（账房），engine 只做搬运与喂数。
+    pub fn paged_runtime_ref(&self) -> Option<&paged::PagedRuntime> {
+        self.paged.as_ref()
+    }
+
     pub fn attach_paged(&mut self, runtime: paged::PagedRuntime) -> Result<(), ModelError> {
         if self.paged.is_some() {
             return Err(ModelError::Msg(

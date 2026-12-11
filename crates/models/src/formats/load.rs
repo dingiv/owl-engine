@@ -323,13 +323,14 @@ where
         src.prefetch(&keys);
     }
     let sharded = crate::formats::shard::ShardedSource::new(src, spans);
-    let tap = if ctx.debug_tap {
-        Some(std::sync::Mutex::new(
-            Box::new(StderrTap) as Box<dyn LoadTap>
-        ))
-    } else {
-        None
-    }; // 观测:ctx.debug_tap 门控,缺省零开销
+    // 观测：**聚合常开**（一行/次装载），逐键行仍由 `[probes] debug` 门控。
+    let agg = std::sync::Arc::new(std::sync::Mutex::new(PhaseAgg::default()));
+    let tap = Some(std::sync::Mutex::new(
+        Box::new(StderrTap {
+            agg: std::sync::Arc::clone(&agg),
+            print_each: ctx.debug_tap,
+        }) as Box<dyn LoadTap>,
+    ));
     let t0 = std::time::Instant::now();
     let t_prefetch = t0.elapsed();
     let load_result = eval_want(
@@ -368,6 +369,10 @@ where
         t_fence.duration_since(t0).as_secs_f64(),
         t_fence.elapsed().as_secs_f64()
     );
+    // **分相汇总**（常开；逐相降序 —— 启动慢时第一眼看这里）
+    if let Ok(g) = agg.lock() {
+        eprintln!("[load] 分相汇总: {}", g.report(t_fence.duration_since(t0)));
+    }
     // 装载校验(OWL_LOAD_VERIFY 门控):整块回读 vs staged 校验和
     verify_loaded(&manifest, face, ctx.verify).await?;
     Ok(manifest)
@@ -1039,6 +1044,43 @@ async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
     );
     if face.device_kernels() && castable {
         return load_direct_device_cast(face, w, src, n, tap, staging, verify).await;
+    }
+    // **零 CPU 拷贝臂**（2026-12-11 用户裁决：装载期不许 CPU 拷数据/解码）：
+    // 目标是 U8 块字节（GGUF 量化块）且源能借出**整键稳定切片** ⇒
+    // `pin`（不是拷贝）后直接 DMA。同机实测：不 pin 的 mmap 源 1.3 GB/s，
+    // pin 后 6.5 GB/s；而 CPU 逐块 `copy_from_slice` 只有 0.25~1.3 GB/s。
+    if w.dtype == crate::contract::Dtype::U8 && !verify {
+        if let Some(sl) = src.raw_slice_at(&w.key, 0)? {
+            if sl.len() == n {
+                let nm0 = format!("wt.{}", w.key);
+                let mut probe0 = KeyProbe::start(tap, &w.key, n);
+                let b = {
+                    let _s = probe0.span("out_alloc");
+                    face.alloc_uninit(crate::contract::Dtype::U8, n, &nm0)
+                        .await
+                        .map_err(|e| key_context(&w.key, e))?
+                };
+                {
+                    // **直接 DMA**（源 = mmap，进程生命周期常驻；不排空，
+                    // `eval_load` 末尾的总栅栏兜底）。驱动拒绝 pin file-backed
+                    // mmap（`cuMemHostRegister` = CUDA_ERROR_INVALID_VALUE，实测），
+                    // 所以这里只能吃驱动的内部 staging —— 但**没有 CPU 拷贝**。
+                    let _s = probe0.span("htod");
+                    face.htod_borrowed_async(&b, 0, sl)
+                        .await
+                        .map_err(|e| key_context(&w.key, e))?;
+                }
+                probe0.done();
+                return Ok(LoadEntry {
+                    key: w.key.clone(),
+                    dtype: w.dtype,
+                    shape: w.shape.clone(),
+                    layout: Layout::Direct,
+                    block: crate::contract::Bytes::new(b.id, n, w.dtype, w.shape.len() as u8),
+                    csum: 0,
+                });
+            }
+        }
     }
     let esz = w.dtype.size_bytes();
     let mut probe = KeyProbe::start(tap, &w.key, n * esz);
@@ -2522,10 +2564,76 @@ pub trait LoadTap: Send {
 }
 
 /// stderr 逐键打印(OWL_LOAD_DEBUG=1 挂载;分相排查/瓶颈定位用)
-struct StderrTap;
+/// **装载分相汇总**（每次 `eval_load` 一行；2026-12-11 启动提速的定谳面）。
+///
+/// 为什么常开：启动慢时第一句要问的是"时间在哪一相"（源读 / 转换 / 上载 /
+/// 分配），而逐键探针（`[load] <键>`）只在 `[probes] debug` 打开时出，且
+/// 2582 行没人愿意加。这里只累加 Duration（每键数次记账，开销可忽略）。
+#[derive(Default)]
+struct PhaseAgg {
+    keys: usize,
+    bytes: u64,
+    wall: Duration,
+    spans: std::collections::BTreeMap<&'static str, Duration>,
+    /// 最慢的 5 个键（键名 + 墙钟）—— 分相汇总里第二眼看这里。
+    slowest: Vec<(String, Duration)>,
+}
+
+impl PhaseAgg {
+    fn add(&mut self, rec: &KeyRecord) {
+        self.keys += 1;
+        self.bytes += rec.bytes as u64;
+        self.wall += rec.wall;
+        for (n, d) in &rec.phases {
+            *self.spans.entry(n).or_default() += *d;
+        }
+        self.slowest.push((rec.key.clone(), rec.wall));
+        self.slowest.sort_by(|a, b| b.1.cmp(&a.1));
+        self.slowest.truncate(5);
+    }
+
+    fn report(&self, outer: Duration) -> String {
+        let mut v: Vec<(&'static str, Duration)> =
+            self.spans.iter().map(|(n, d)| (*n, *d)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let body: Vec<String> = v
+            .iter()
+            .map(|(n, d)| format!("{n}={:.2}s", d.as_secs_f64()))
+            .collect();
+        format!(
+            "键 {} / {:.2} GiB / 键墙钟 {:.2}s / 外层 {:.2}s ‖ {}",
+            self.keys,
+            self.bytes as f64 / (1u64 << 30) as f64,
+            self.wall.as_secs_f64(),
+            outer.as_secs_f64(),
+            if body.is_empty() {
+                "（无 span 记账）".to_string()
+            } else {
+                body.join(" ")
+            }
+        ) + &format!(
+            "\n[load] 最慢键: {}",
+            self.slowest
+                .iter()
+                .map(|(k, d)| format!("{k}={:.2}s", d.as_secs_f64()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        )
+    }
+}
+
+struct StderrTap {
+    agg: std::sync::Arc<std::sync::Mutex<PhaseAgg>>,
+    /// 逐键行（`[probes] debug` 才开）。
+    print_each: bool,
+}
 
 impl LoadTap for StderrTap {
     fn on_key(&mut self, rec: &KeyRecord) {
+        self.agg.lock().unwrap().add(rec);
+        if !self.print_each {
+            return;
+        }
         let detail: Vec<String> = rec
             .phases
             .iter()
