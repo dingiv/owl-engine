@@ -54,12 +54,20 @@ fn bank_rejects_unaccounted_layer_split() {
     short.stage_block_bytes = vec![1 << 20];
     assert!(check_stage_accounting(&short).is_err(), "两段只报一段字节必须拒");
 
-    let mut low = plan(8, 32, false, false);
-    low.stages = 2;
-    low.stage_block_bytes = vec![1 << 20, 2 << 20];
+    // ④ 口径 = **主位（首段）**，不是 max：其余段只作诊断（拿它当保守上限会与
+    //    per-token 预算矛盾）。所以 block_bytes == stage[0] 且 stage[1] 更大 = 合法。
+    let mut diag = plan(8, 32, false, false);
+    diag.stages = 2;
+    diag.stage_block_bytes = vec![1 << 20, 2 << 20];
+    check_stage_accounting(&diag).expect("block_bytes == 主位 ⇒ 合法（其余段只作诊断）");
+
+    // ⑤ 真正该拒的是**块账与主位不一致**（预算会按错误的一本腿算）。
+    let mut mismatched = plan(8, 32, false, false);
+    mismatched.stages = 2;
+    mismatched.stage_block_bytes = vec![2 << 20, 1 << 20];
     assert!(
-        check_stage_accounting(&low).is_err(),
-        "block_bytes 未取 max 必须拒（预算会少算一段）"
+        check_stage_accounting(&mismatched).is_err(),
+        "block_bytes ≠ stage_block_bytes[0] 必须拒"
     );
 }
 
