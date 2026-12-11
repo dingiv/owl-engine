@@ -454,7 +454,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     }
 
     /// 抽干解释器块池（真 free 空闲表；在租块仍归调用方）。
-    async fn drain_interp_pool(&mut self) -> Result<()> {
+    pub(crate) async fn drain_interp_pool(&mut self) -> Result<()> {
         let Some(mut pool) = self.interp_pool.take() else {
             return Ok(());
         };
@@ -464,6 +464,23 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         }
         self.interp_pool = Some(pool);
         Ok(())
+    }
+
+    /// **块池缓存块的豁免名单**（段边界/轮收尾清残块用）。
+    ///
+    /// 池缓存的块（`give_back` 入池）在 **store 块账上仍算在借** —— 归池不发
+    /// free。而段边界的 `drain_turn_stale` 会按 `Owner::Turn(t)` 把它们当
+    /// “上一 chunk 的残块”清掉，池却仍把它们记在空闲表里 ⇒ 下一 chunk 从池里
+    /// 取到已死块（实测：首请求 500 `[copy-src-arg] … DeadBlock`；写入侧如果
+    /// 没人查账就是**静默脏数据**）。
+    ///
+    /// 所以“清残块”的一律把这张名单当豁免；池的生命周期只由池自己
+    /// （`drain_interp_pool`：末块/turn 收尾）决定。
+    pub(crate) fn interp_pool_cached(&self) -> Vec<u64> {
+        self.interp_pool
+            .as_ref()
+            .map(|p| p.cached_ids())
+            .unwrap_or_default()
     }
 
     async fn prefill_chunk_inner(

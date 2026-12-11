@@ -199,11 +199,14 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // **catch-up 的 KV-only 开关**（2026-12-15）：核/模型面都通，实测 prefill
     // 3736→4609 t/s（8k，+23%），链 KV 由 `[probes] mtp_chain_hash` 逐位把关。
     //
-    // ⚠️ **rebase 到 888f0d67（M5-c slab/pool + PP）后默认关**：新基底上这条
-    // side-effect 口径会撞 `[copy-src-arg] … DeadBlock`（读已回收块，首请求 500）；
-    // 同一棵树关掉它跑标准协议 6/6 正常。⇒ 先关，等把"写核根 + slab/pool 口径"
-    // 的块寿命理清再翻（旧基底上已验过链 KV 逐位相同）。
-    const KV_ONLY_CATCHUP: bool = false;
+    // **rebase 到 888f0d67 后曾撞 `[copy-src-arg] … DeadBlock`（首请求 500）——
+    // 根因不在本档**：是「解释器块池 × 段边界清残块」的块寿命冲突
+    // （`drain_turn_stale` 把池缓存的块真 free，池的空闲表留下已死 id；
+    // `BlockPool::cached_ids` + `drain_prefill_stale` 豁免集 + turn 收尾先抽干
+    // 已修）。修后本档在新基底上重开：
+    //   ①首请求正常（同一 prompt 四发逐字节同）；②`[probes] mtp_chain_hash`
+    //   与关臂逐位相同（chunk=256 / 1984 tok）；③8k prefill 4152 → 4.6~4.7k。
+    const KV_ONLY_CATCHUP: bool = true;
     // **只对 t>1 的 chunk 主体走 KV-only**（2026-12-15）：洞行播种那一发（t=1，
     // `h=0`）在 side-effect 口径下写出的链 KV 与整层前向不同（`[probes]
     // mtp_chain_hash` 定位到"洞行非零"）；它只有 1 行、成本可忽略 ⇒ 保留整层路。

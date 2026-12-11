@@ -181,6 +181,17 @@ impl BlockPool {
         self.stats.flush_blocks += out.len() as u64;
         out
     }
+
+    /// **缓存块 id 快照**（不取出、不改账）。
+    ///
+    /// 唯一消费者 = 引擎的“段边界清残块”豁免集：池缓存的块在 **store 块账上仍是
+    /// 在借**（`give_back` 只入池、不发 free）⇒ 段边界的 `drain_turn_stale` 会把
+    /// 它们当“上一 chunk 的残块”清掉，而池仍把它们记在空闲表里 ⇒ 下一 chunk
+    /// 从池里取到**已死块**（实测：首请求 500，`[copy-src-arg] … DeadBlock`）。
+    /// 把这些 id 交给清扫当豁免，池的生命周期就只由池自己（`drain`）决定。
+    pub fn cached_ids(&self) -> Vec<u64> {
+        self.free.values().flatten().copied().collect()
+    }
 }
 
 #[cfg(test)]
@@ -221,22 +232,28 @@ mod tests {
     /// 不超则入池;高水位可观测。
     #[test]
     fn budget_spills_and_records_peak() {
-        let mut p = BlockPool::new(1000);
-        p.register(1, 600);
-        p.register(2, 600);
+        // ⚠️ 尺寸类契约（2026-12-16 `size_class`）：`register` 收到的是**块容量**，
+        // 而分配侧一律按类真分配 ⇒ 登记值本身就是类（1024），不是逻辑字节（600）。
+        // 旧断言按逻辑字节记账 ⇒ 与 `take`（先归一成类）对不上，恒失败。
+        let mut p = BlockPool::new(1536);
+        p.register(1, 1024); // 逻辑 600 B 的类
+        p.register(2, 1024);
         assert!(p.give_back(1));
-        assert!(!p.give_back(2), "600+600 > 1000 ⇒ 挤出");
+        assert!(!p.give_back(2), "1024+1024 > 1536 ⇒ 挤出");
         assert_eq!(p.stats().spilled, 1);
-        assert_eq!(p.cached_bytes(), 600);
-        assert_eq!(p.stats().peak_cached_bytes, 600);
+        assert_eq!(p.cached_bytes(), 1024);
+        assert_eq!(p.stats().peak_cached_bytes, 1024);
         // 命中后缓存下降;挤出过的 id 已交还 server,池不得再认领
-        assert_eq!(p.take(600), Some(1));
+        assert_eq!(p.take(600), Some(1), "600 的类 = 1024 ⇒ 命中");
         assert!(!p.give_back(2), "挤出过的 id 已交还 server,不可再入池");
         assert_eq!(p.cached_bytes(), 0);
         // 新块在预算内正常入池
-        p.register(3, 900);
+        p.register(3, 1024);
         assert!(p.give_back(3));
-        assert_eq!(p.cached_bytes(), 900);
+        assert_eq!(p.cached_bytes(), 1024);
+        // 输出式快照(段边界豁免集):只读,不改账
+        assert_eq!(p.cached_ids(), vec![3]);
+        assert_eq!(p.cached_bytes(), 1024);
     }
 
     /// **层循环同形复用**:48 层 × 每层同形 3 块 ⇒ 第 2 层起全部命中

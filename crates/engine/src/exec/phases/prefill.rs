@@ -276,9 +276,20 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         only: Option<u8>,
         keep_extra: &[u64],
     ) -> Result<()> {
+        // **解释器块池的缓存块是豁免集**（2026-12-15 定谳）：池 `give_back` 入池
+        // 的块在 store 块账上仍是 `Turn(t)` 在借（入池不发 free）⇒ 若被本清扫当
+        // “上一 chunk 残块”清掉，池的空闲表就留下**已死 id**，下一 chunk 从池里
+        // 取出来写 = `DeadBlock`（首请求 500）或静默脏数据。池的生命周期只由池
+        // 自己（`drain_interp_pool`）决定。
+        let mut keep: Vec<u64> = keep_extra.to_vec();
+        // 两个 rank 的池缓存都进豁免集（清扫内部按 rank 过滤，多余的 id 无害）
+        keep.extend(self.device.dev.interp_pool_cached());
+        if let Some(peer) = self.device.peer.as_ref() {
+            keep.extend(peer.interp_pool_cached());
+        }
         let (n, bytes) = self
             .memory
-            .drain_turn_stale(&self.ingress, &mut self.device, turn, tag, only, keep_extra)
+            .drain_turn_stale(&self.ingress, &mut self.device, turn, tag, only, &keep)
             .await?;
         if n > 0 {
             owl_shared::log_debug!(

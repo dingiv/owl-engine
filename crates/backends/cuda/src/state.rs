@@ -685,6 +685,9 @@ impl BlockDtype {
     }
 }
 
+/// 已回收块墓碑的环形容量（诊断面；每笔 ~一个名字，512 笔 ≈ 10 KiB）
+pub(super) const RETIRED_CAP: usize = 512;
+
 pub(super) struct BlockEntry {
     pub(super) block: Block,
     /// 账长(字节口径;f16 基线)
@@ -1029,6 +1032,12 @@ pub(super) struct GpuCtx {
     next_graph: GraphId,
     /// 块账房:id → 块条目(账长/账本身份/dtype/shape)
     blocks: HashMap<u64, BlockEntry>,
+    /// **已回收块墓碑**(id → 名字/字节;仅诊断)。
+    ///
+    /// 用途唯一:块被回收后又被解析(`DeadBlock`)时,回答「它生前是谁」——
+    /// 块 id 不复用,老实现把名字一起丢掉 ⇒ 现场只剩一个裸 id(首请求 500
+    /// 的 `[copy-src-arg] … DeadBlock` 就只能靠猜)。环形,固定容量。
+    retired: std::collections::VecDeque<(u64, String, usize)>,
     /// **被 D2H 拷贝读过的源块 id**（2026-12-13 合并期定位）。
     ///
     /// 为什么需要: `free_async` 落「块自身分配流」，而 `memcpy_dtoh_async` 跑在
@@ -1434,6 +1443,7 @@ impl GpuCtx {
             logged_graph_streams: std::collections::HashSet::new(),
             next_graph: 1,
             blocks: HashMap::new(),
+            retired: std::collections::VecDeque::new(),
             d2h_srcs: std::collections::HashSet::new(),
             next_block: 1,
             peer_shared_bytes: 0,
@@ -2603,11 +2613,23 @@ impl GpuCtx {
 
     pub(super) fn block_len(&self, id: u64) -> Result<usize, ModelError> {
         assert_ledger(id, self.ledger)?;
-        Ok(self
-            .blocks
-            .get(&id)
-            .ok_or(ModelError::DeadBlock { id })?
-            .bytes)
+        match self.blocks.get(&id) {
+            Some(e) => Ok(e.bytes),
+            None => {
+                // 生前是谁?墓碑里有就点名(诊断面;没有就是别的账本)
+                let who = self
+                    .retired
+                    .iter()
+                    .find(|(rid, _, _)| *rid == id)
+                    .map(|(_, name, bytes)| format!("{name} / {bytes}B"));
+                match who {
+                    Some(w) => Err(ModelError::Msg(format!(
+                        "DeadBlock: {id}（已回收块;生前 = {w}）"
+                    ))),
+                    None => Err(ModelError::DeadBlock { id }),
+                }
+            }
+        }
     }
 
     /// **块账按名清单**(OOM dump 的"谁占着"面;2026-10-16)。
@@ -2870,6 +2892,11 @@ impl GpuCtx {
         for id in ids {
             // M1:warmup 影子 arena 归位(探针关 = 无动作)
             owl_shared::slab_hint::probe_free(*id);
+            // 墓碑快照(诊断面):本 id 若**本次真被移除**,事后把名字留进环形表
+            let tomb = self
+                .blocks
+                .get(id)
+                .map(|e| (e.name.clone(), e.bytes));
             let Some((kind, off, cap_n)) = self.blocks.get(id).map(|e| match &e.block {
                 Block::Owned(_) => (0u8, 0usize, 0usize),
                 Block::Carved { off, cap_n, .. } => (1u8, *off, *cap_n),
@@ -2923,6 +2950,16 @@ impl GpuCtx {
                 }
                 _ => {
                     self.sink.count("srv.count.free_carved_noop", 1);
+                }
+            }
+            // 真被移除 ⇒ 记墓碑(Carved 在捕获后是 no-op ⇒ 不进墓碑,
+            // 它本来就还在 blocks 里)
+            if let Some((name, bytes)) = tomb {
+                if !self.blocks.contains_key(id) {
+                    if self.retired.len() >= RETIRED_CAP {
+                        self.retired.pop_front();
+                    }
+                    self.retired.push_back((*id, name, bytes));
                 }
             }
         }

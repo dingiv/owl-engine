@@ -485,6 +485,18 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 );
             }
         }
+        // **先抽干解释器块池**（2026-12-15 定谳）：池 `give_back` 入池的块在 store
+        // 块账上仍算 `Turn(t)` 在借，而下面的 N4 兜底按归属清扫会把它们**真 free**
+        // ⇒ 池的空闲表留下已死 id（下一 turn/下一 chunk 取出来写 = `DeadBlock` 或
+        // 静默脏数据）。池的生命周期只由池自己决定：先真 free，再清点/清扫。
+        if let Err(e) = self.device.dev.drain_interp_pool().await {
+            owl_shared::log_warn!("store", "turn {turn} 收尾:抽干解释器块池失败: {e}");
+        }
+        if let Some(peer) = self.device.peer.as_mut() {
+            if let Err(e) = peer.drain_interp_pool().await {
+                owl_shared::log_warn!("store", "turn {turn} 收尾:抽干 peer 解释器块池失败: {e}");
+            }
+        }
         self.memory.n4_report_unreturned(turn)?;
         let force = self
             .memory
