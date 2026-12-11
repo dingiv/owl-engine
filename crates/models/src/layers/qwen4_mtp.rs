@@ -517,7 +517,10 @@ mod tests {
             },
             // MTP 的路由专家走**同一条 paged 装载面**（K=E 全驻留；GGUF 块字节
             // 由引擎 bank 直发，模型侧不声明专家键）—— 与主干完全同路。
-            Some(&crate::formats::qwen4_load::qwen4_gguf_paged_spec(&src).expect("paged spec")),
+            Some(
+                &crate::formats::qwen4_load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
+                    .expect("paged spec"),
+            ),
         )
         .expect("构造 Qwen4Mtp");
         let ctx = LoaderCtx {
@@ -564,7 +567,8 @@ mod tests {
         let src = Qwen4GgufSource::open(&first).expect("打开 GGUF 源");
         let kv = src.kv();
         let cfg = kv.to_qwen4_cfg().expect("KV→cfg");
-        let spec = crate::formats::qwen4_load::qwen4_gguf_paged_spec(&src).expect("paged spec");
+        let spec = crate::formats::qwen4_load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
+            .expect("paged spec");
         let keys = LlamaFamily::new("model.language_model");
         let plan = crate::module::PlanSource::keyed(
             &src,

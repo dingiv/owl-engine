@@ -135,6 +135,28 @@ impl Mlp {
 }
 
 impl Mlp {
+    /// **TP 标记改成"复制"**（2026-12-17；唯一消费者 = Qwen4 的 shared expert）。
+    ///
+    /// 装载面已按 `WeightRule::Replicate` 声明/装载（两 rank 各持整份），
+    /// 而 `Linear::new` 的标记来自**键名表**（`down_proj` ⇒ `UniformRow`）
+    /// ⇒ 解释器会给共享专家的 down **加 allreduce**，等于两个 rank 各加一遍
+    /// （实测：Qwen4 TP2 的 shared 贡献翻倍 ⇒ 输出整体失真）。
+    /// **标记必须与装载规则同源** —— 这里显式改回 `Replicate`。
+    pub fn with_replicated_tp(mut self) -> Self {
+        let rule = crate::plan::rules::WeightRule::Replicate;
+        if let Some(g) = self.gate_proj.take() {
+            self.gate_proj = Some(g.with_tp_rule(rule));
+        }
+        if let Some(u) = self.up_proj.take() {
+            self.up_proj = Some(u.with_tp_rule(rule));
+        }
+        if let Some(gu) = self.gate_up.take() {
+            self.gate_up = Some(gu.with_tp_rule(rule));
+        }
+        self.down_proj = self.down_proj.with_tp_rule(rule);
+        self
+    }
+
     pub(crate) fn forward_gate_up(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         if let Some(gu) = &self.gate_up {
             // **家族 gu2 快路**（S1'，2026-12-13）：一条合并 bank `[2I,H]` 单发算出 gate/up

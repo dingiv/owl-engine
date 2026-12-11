@@ -2098,6 +2098,32 @@ impl KernelSpec for MoeRankPlanF32 {
 }
 
 pub static MOE_RANK_PLAN_F32: KernelMeta = meta_of::<MoeRankPlanF32>();
+
+/// `owl_moe_localize_f32` —— **专家窗口本地化**（EP）：全局 route 平面 → 本地。
+///
+/// 越窗条目写 `(w=0, id=0)`：下游 `offsets`/`dispatch`/`rank_plan` 的
+/// 「id ∈ [0,n)」前提原样成立，不需要每核加「跳过」分支；权重 0 ⇒ 在 combine
+/// 里精确抵消。
+pub struct MoeLocalizeF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeLocalizeF32 {
+    const ENTRY: &'static str = "owl_moe_localize_f32";
+    const SRC: &'static str = "cu/elems/moe_dispatch.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_out("out", Dtype::F32, 1),
+        Param::i32("n"),
+        Param::i32("base"),
+        Param::i32("count"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_LOCALIZE_F32: KernelMeta = meta_of::<MoeLocalizeF32>();
 pub static MOE_DISPATCH_F32: KernelMeta = meta_of::<MoeDispatchF32>();
 
 /// `owl_moe_combine_f32` —— 按 slot 固定序收回（无 atomicAdd ⇒ 可复现）。

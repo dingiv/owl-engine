@@ -122,6 +122,9 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_entry_body(
     if (row >= rows || entry >= entries) {
         return;
     }
+    if (route[entry] < 0.0f) {
+        return;  // 越窗条目（EP）：本 rank 不负责这一条
+    }
     const unsigned slot = (unsigned) route[entry];
     const size_t weight_blocks_per_row = k / qk;
     const size_t slot_bytes = (size_t) rows * weight_blocks_per_row * sizeof(block_q_t);
@@ -393,6 +396,10 @@ __device__ __forceinline__ void owl_gguf_expert_gu_disp_body(
     // 槽号：route 档 = 一次 load；disp 档 = upper_bound(off, entry) - 1
     unsigned slot;
     if (VIA_ROUTE) {
+        // **越窗条目（EP）**：route 表写 -1 ⇒ 本 rank 不负责，整 entry 早退。
+        if (off[entry] < 0.0f) {
+            return;
+        }
         slot = (unsigned) off[entry];
     } else {
         int lo = 0;
@@ -516,6 +523,12 @@ extern "C" __global__ void owl_gguf_expert_route_from_off(
     const float * __restrict__ off, float * __restrict__ route, int n, int entries) {
     const int e = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (e >= entries) return;
+    // **越窗条目**（EP）：`off[n]` = 有效条目数 ⇒ 之后的 entry 没有归宿，
+    // 写 -1，entry 档/gu 档 GEMM 见到负号直接早退（省掉整条 entry 的 MMVQ）。
+    if (e >= (int) off[n]) {
+        route[e] = -1.0f;
+        return;
+    }
     int lo = 0;
     int hi = n;
     while (lo + 1 < hi) {
@@ -620,6 +633,9 @@ __device__ __forceinline__ void owl_gguf_expert_gemm_entry2_body(
     const int entry = blockIdx.y;
     if (row0 >= rows || entry >= entries) {
         return;
+    }
+    if (route[entry] < 0.0f) {
+        return;  // 越窗条目（EP）：本 rank 不负责这一条
     }
     const unsigned slot = (unsigned) route[entry];
     const size_t weight_blocks_per_row = k / qk;

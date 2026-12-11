@@ -655,6 +655,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_offsets_f32" => elems::moe_offsets_f32(ax(0)),
         "elems.moe_route_plan_f32" => elems::moe_route_plan_f32(ax(0)),
         "elems.moe_rank_plan_f32" => elems::moe_rank_plan_f32(ax(0), ax(1), ax(2)),
+        // aux = [n]；越窗条目写 (w=0, id=0)
+        "elems.moe_localize_f32" => elems::moe_localize_f32(ax(0)),
         "elems.moe_dispatch_off_f32" => elems::moe_dispatch_off_f32(ax(0), ax(1), ax(2)),
         "elems.moe_dispatch_f32" => elems::moe_dispatch_f32(ax(0), ax(1), ax(2)),
         "elems.moe_combine_f32" => elems::moe_combine_f32(ax(0), ax(1), ax(2)),
@@ -5931,6 +5933,16 @@ pub mod elems {
         );
         KernelPick::of::<crate::ops::elems::MoeRankPlanF32>(Shape {
             grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// 专家窗口本地化（EP）：grid = ceil(n/256)、block 256（纯逐元素）。
+    pub fn moe_localize_f32(n: usize) -> KernelPick {
+        assert!(n >= 1, "moe_localize: n 必须 >= 1");
+        KernelPick::of::<crate::ops::elems::MoeLocalizeF32>(Shape {
+            grid: (n.div_ceil(256) as u32, 1, 1),
             block: (256, 1, 1),
             smem: 0,
         })

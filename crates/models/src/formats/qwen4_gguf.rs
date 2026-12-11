@@ -844,6 +844,9 @@ impl Qwen4GgufKv {
                 intermediate_size: self.expert_ff,
                 shared_intermediate_size: self.expert_ff_shared,
                 norm_topk_prob: true,
+                // 文件里的专家数 = 全局域；窗口只在 `Qwen4Cfg::sharded()` 里开。
+                expert_base: 0,
+                local_experts: self.expert_count,
             },
             hc_count: self.hc_count,
             hc_lowrank: self.hc_low_rank,

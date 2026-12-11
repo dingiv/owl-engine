@@ -18,6 +18,8 @@ use std::sync::Mutex;
 
 use crate::contract::{Dtype, ModelError};
 use crate::formats::gguf::dequant::dequant_all;
+use crate::formats::gguf::shard::ShardSel;
+use crate::formats::gguf::transform::{rank_head_order, vhead_q8_blocks_rank};
 use crate::formats::qwen4_gguf::{
     col_perm_bytes, join_rows_bytes, permute_rows_bytes, ssm_a_to_log, GgufSet, Qwen4GgufKv,
 };
@@ -35,7 +37,51 @@ pub struct Qwen4GgufSource {
     /// 模型问过但 GGUF 里没有的键（构造期尾声**响亮拒**）。
     unresolved: Mutex<Vec<String>>,
     /// **`ssm_out` 内维列序表**（q8_1 块粒度；逐层同值 ⇒ 惰性算一次）。
+    /// ⚠️ TP 档 = **per-rank** 表（`vhead_q8_blocks_rank`，逐层按 `ssm_out` 的
+    /// 原子宽算）；单卡 = 全量表。
     col_perm: std::sync::OnceLock<std::sync::Arc<Vec<u8>>>,
+    /// **TP 分片选择**（`None` = 单卡全量）。`open` 时未知，由装载器在
+    /// `eval_load` 之前显式设一次（`set_shard`）。
+    shard: std::sync::OnceLock<ShardSel>,
+}
+
+/// **本 rank 的专家/张量窗口**（EP/TP；单位 = **元素**，行 = 窗口内相对行号）。
+///
+/// 行映射与列段都在**单卡的逆变换之后**的坐标里（`key_facts` 与
+/// `window()` 已经做过段/置换/合并）⇒ 这里只做"取哪几行、每行取哪几段列"。
+#[derive(Clone, Debug)]
+struct Q4Geom {
+    /// 目标行 → 窗口内**逻辑**行号（`window()` 坐标）。
+    row_of: Vec<u32>,
+    /// 每目标行取的列段（元素偏移, 元素数）；量化键要求块对齐。
+    col_segs: Vec<(usize, usize)>,
+    /// 本地每行元素数（= Σ col_segs）。
+    inner: usize,
+    /// 分片轴（诊断/错误归因）
+    what: &'static str,
+    /// 1-D 键（`A_log` / `dt_bias`：`ne = [n]` ⇒ rows=1、元素在内维）
+    elem1d: bool,
+}
+
+/// 键的**层内局部名**（去掉 `model.language_model.layers.{i}.` / `mtp.layers.0.`）。
+fn local_key(key: &str) -> Option<&str> {
+    let k = key.strip_suffix(".weight").unwrap_or(key);
+    if let Some(rest) = k.strip_prefix("mtp.layers.0.") {
+        return Some(rest);
+    }
+    let tail = k
+        .strip_prefix("model.language_model.layers.")
+        .or_else(|| k.strip_prefix("layers."))?;
+    tail.split_once('.').map(|(_, rest)| rest)
+}
+
+/// 键的层号（虚拟键/会话用；`None` = 全局键或 MTP 块）。
+fn layer_of(key: &str) -> Option<usize> {
+    let k = key.strip_suffix(".weight").unwrap_or(key);
+    let tail = k
+        .strip_prefix("model.language_model.layers.")
+        .or_else(|| k.strip_prefix("layers."))?;
+    tail.split_once('.').and_then(|(i, _)| i.parse().ok())
 }
 
 impl Qwen4GgufSource {
@@ -49,7 +95,66 @@ impl Qwen4GgufSource {
             permuted: Mutex::new(HashMap::new()),
             unresolved: Mutex::new(Vec::new()),
             col_perm: std::sync::OnceLock::new(),
+            shard: std::sync::OnceLock::new(),
         })
+    }
+
+    /// **设 TP 分片档**（装载器在 `eval_load` 之前调；`world = 1` = 单卡）。
+    ///
+    /// 幂等语义：同一选择重复设 = 无操作；不同选择 = **响亮拒**（一次装载
+    /// 里两个分片约定 = 静默错值的温床）。
+    pub fn set_shard(&self, sel: Option<ShardSel>) -> Result<(), ModelError> {
+        let Some(sel) = sel else { return Ok(()) };
+        if sel.world == 1 {
+            return Ok(());
+        }
+        match self.shard.set(sel) {
+            Ok(()) => {}
+            Err(prev) if prev == sel => {}
+            Err(prev) => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 GGUF: 分片档已设 {prev:?}，又要求 {sel:?}（一次装载只许一个约定）"
+                )))
+            }
+        }
+        self.validate_shard()
+    }
+
+    /// 当前分片档（诊断/门用）。
+    pub fn shard(&self) -> Option<ShardSel> {
+        self.shard.get().copied()
+    }
+
+    /// **开档即验**：窗口必须整除、量化块不许被撕开（不静默 pad）。
+    fn validate_shard(&self) -> Result<(), ModelError> {
+        let Some(sel) = self.shard() else { return Ok(()) };
+        let kv = &self.kv;
+        let (nk, nv, hv) = (kv.ssm_group_count, kv.ssm_time_step_rank, kv.ssm_state_size);
+        for (what, v) in [
+            ("ssm_group_count", nk),
+            ("ssm_time_step_rank", nv),
+            ("head_count", kv.head_count),
+            ("head_count_kv", kv.head_count_kv),
+            ("expert_count", kv.expert_count),
+        ] {
+            if v == 0 || !v.is_multiple_of(sel.world) {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 GGUF TP: {what} = {v} 不被 world = {} 整除（等分切分要求整除，拒绝 pad）",
+                    sel.world
+                )));
+            }
+        }
+        if hv == 0 || !hv.is_multiple_of(32) {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 GGUF TP: value head dim {hv} 不是 32（q8_1 块）整倍 ⇒ 列序表无定义"
+            )));
+        }
+        if nv % nk != 0 {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 GGUF TP: nv = {nv} 不被 nk = {nk} 整除（v-head 关系不成立）"
+            )));
+        }
+        Ok(())
     }
 
     /// **MTP 层数**（2026-12-13 W15d）：`blk.<n>.nextn.*` 就在**本文件**里
@@ -73,6 +178,293 @@ impl Qwen4GgufSource {
     }
     pub fn set(&self) -> &GgufSet {
         &self.set
+    }
+
+    /// **本 rank 的张量窗口**（TP；`None` = 不切 = `Replicate`）。
+    ///
+    /// 坐标系 = `key_facts`/`window()` 给出的**单卡逆变换之后**的窗口
+    /// （段已切、v-head 行置换已做、行窗已取）⇒ 这里只决定"取哪几行、
+    /// 每行取哪几段列"。
+    ///
+    /// 角色表（Qwen4 的 owl 局部键；**唯一映射点**）：
+    ///
+    /// | 局部键 | 切法 |
+    /// |---|---|
+    /// | `in_proj_qkv` / `conv1d` | 行段 `q=nk·hk ‖ k=nk·hk ‖ v=nv·hv`，**每段各切 1/world**（v 段已逆置换） |
+    /// | `in_proj_z` / `in_proj_a` / `in_proj_b` | 行窗口（v-head 轴；z 已逆置换） |
+    /// | `A_log` / `dt_bias` | 元素窗口（1-D） |
+    /// | `out_proj`（GDN） | **v-head 列段**（`rank_head_order`：`atom\|hv` 逐头；`atom>hv` 文件头升序整原子） |
+    /// | `q_proj` | 行窗口（per-head `[q_h,gate_h]` 交错 ⇒ 整头对窗口天然连续） |
+    /// | `k_proj` / `v_proj` | 行窗口（kv-head 轴） |
+    /// | `o_proj` | 列窗口（head 轴，文件无置换 ⇒ 连续） |
+    /// | 其余（norm/HC/router/shared expert/PLE/embed/head/MTP front） | 全量复制 |
+    fn shard_geom(&self, key: &str) -> Result<Option<Q4Geom>, ModelError> {
+        let Some(sel) = self.shard() else { return Ok(None) };
+        let Some(local) = local_key(key) else {
+            return Ok(None);
+        };
+        let kf = self.kv.key_facts(&self.set, key)?;
+        let kv = &self.kv;
+        let (nk, nv, hv) = (kv.ssm_group_count, kv.ssm_time_step_rank, kv.ssm_state_size);
+        let (nq, nkv, hd) = (kv.head_count, kv.head_count_kv, kv.key_length);
+        // 等分窗口（不整除 = 响亮拒；本函数只接"确证要切"的键）
+        let win = |full: usize, what: &'static str| -> Result<(usize, usize), ModelError> {
+            if full == 0 || !full.is_multiple_of(sel.world) {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 GGUF TP [{key}]: {what} = {full} 不被 world = {} 整除",
+                    sel.world
+                )));
+            }
+            let n = full / sel.world;
+            Ok((sel.id * n, n))
+        };
+        // 行段（每段各取本 rank 窗口）；`segs` 是**窗口内**相对行区间
+        let row_segs = |segs: &[(usize, usize)], what: &'static str| -> Result<Vec<u32>, ModelError> {
+            let mut out = Vec::new();
+            for &(start, len) in segs {
+                let (_c0, n) = win(len, what)?;
+                let r0 = start + sel.id * n;
+                out.extend((r0..r0 + n).map(|v| v as u32));
+            }
+            Ok(out)
+        };
+        let full_rows = (kf.rows).min(usize::MAX);
+        let rows_all = |r0: usize, n: usize| (r0..r0 + n).map(|v| v as u32).collect::<Vec<_>>();
+        let geom = match local {
+            // ── GDN 行段件（q|k|v）──
+            "linear_attn.in_proj_qkv" | "in_proj_qkv" | "linear_attn.conv1d" | "conv1d" => {
+                let (kd, vd) = (nk * hv, nv * hv);
+                let segs = [(0usize, kd), (kd, kd), (2 * kd, vd)];
+                let total: usize = segs.iter().map(|s| s.1).sum();
+                if total != full_rows {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 段长合计 {total} ≠ 张量行数 {full_rows}"
+                    )));
+                }
+                Q4Geom {
+                    row_of: row_segs(&segs, "q|k|v 段行数")?,
+                    col_segs: vec![(0, kf.inner)],
+                    inner: kf.inner,
+                    what: "q|k|v 行段",
+                    elem1d: false,
+                }
+            }
+            // ── GDN 按 v-head 的行窗口（z 已逆置换 ⇒ 组序连续）──
+            "linear_attn.in_proj_z" | "in_proj_z" => {
+                let (r0, n) = win(nv * hv, "v 维行数")?;
+                if kf.rows != nv * hv {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 行数 {} ≠ nv·hv = {}",
+                        kf.rows,
+                        nv * hv
+                    )));
+                }
+                Q4Geom {
+                    row_of: rows_all(r0, n),
+                    col_segs: vec![(0, kf.inner)],
+                    inner: kf.inner,
+                    what: "v-head 行窗口",
+                    elem1d: false,
+                }
+            }
+            "linear_attn.in_proj_a" | "in_proj_a" | "linear_attn.in_proj_b" | "in_proj_b" => {
+                let (r0, n) = win(nv, "v-head 数")?;
+                if kf.rows != nv {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 行数 {} ≠ nv = {nv}",
+                        kf.rows
+                    )));
+                }
+                Q4Geom {
+                    row_of: rows_all(r0, n),
+                    col_segs: vec![(0, kf.inner)],
+                    inner: kf.inner,
+                    what: "v-head 行窗口",
+                    elem1d: false,
+                }
+            }
+            // ── 1-D 头向量（A_log / dt_bias）：元素窗口 ──
+            "linear_attn.A_log" | "A_log" | "linear_attn.dt_bias" | "dt_bias" => {
+                let (c0, n) = win(nv, "v-head 数")?;
+                if kf.inner != nv {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 元素数 {} ≠ nv = {nv}",
+                        kf.inner
+                    )));
+                }
+                Q4Geom {
+                    row_of: vec![0],
+                    col_segs: vec![(c0, n)],
+                    inner: n,
+                    what: "v-head 元素窗口",
+                    elem1d: true,
+                }
+            }
+            // ── GDN out_proj：**v-head 列段**（文件 tiled 序）──
+            "linear_attn.out_proj" | "out_proj" => {
+                if kf.inner != nv * hv {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 内维 {} ≠ nv·hv = {}（列 = v-head 轴的判据不成立）",
+                        kf.inner,
+                        nv * hv
+                    )));
+                }
+                let (be, bb) = kf.ty.block();
+                let atom = if kf.native { 1 } else { be as usize };
+                let order = rank_head_order(nk, nv, hv, atom, sel.world, sel.id)?;
+                let (h0, hn) = win(nv, "v-head 数")?;
+                let (bph, atom_elems) = (hv / 32, atom.max(32));
+                // 列段（元素）：原子不跨头 ⇒ 逐头一段；原子跨头 ⇒ 整原子段
+                let mut segs: Vec<(usize, usize)> = Vec::new();
+                let vpr = nv / nk;
+                let file_head = |h: usize| (h % vpr) * nk + h / vpr;
+                if hv.is_multiple_of(atom) {
+                    // dest = grouped 连续窗口（`rank_head_order` 的 ① 档）⇒
+                    // 权重列要按 dest 头的**文件位置**取（文件 = tiled 序）。
+                    for (d, &h) in order.iter().enumerate() {
+                        debug_assert_eq!(h, h0 + d, "① 档 dest 头序必须是 grouped 连续");
+                        segs.push((file_head(h) * hv, hv));
+                    }
+                } else {
+                    // 文件头升序的整原子段（`rank_head_order` 已做对齐自检）
+                    let mut heads: Vec<usize> = (h0..h0 + hn)
+                        .map(|h| (h % vpr) * nk + h / vpr)
+                        .collect();
+                    heads.sort_unstable();
+                    let mut i = 0usize;
+                    while i < heads.len() {
+                        let mut j = i + 1;
+                        while j < heads.len() && heads[j] == heads[j - 1] + 1 {
+                            j += 1;
+                        }
+                        segs.push((heads[i] * hv, (j - i) * hv));
+                        i = j;
+                    }
+                }
+                let _ = (bph, atom_elems, bb);
+                let inner: usize = segs.iter().map(|s| s.1).sum();
+                if inner != hn * hv {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 列段合计 {inner} ≠ 本地 v 维 {}",
+                        hn * hv
+                    )));
+                }
+                Q4Geom {
+                    row_of: rows_all(0, kf.rows),
+                    col_segs: segs,
+                    inner,
+                    what: "v-head 列段",
+                    elem1d: false,
+                }
+            }
+            // ── QSA：q（整头对）/ k / v 行窗口；o 列窗口 ──
+            "self_attn.q_proj" | "q_proj" => {
+                let full = nq * hd * 2;
+                if kf.rows != full {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 行数 {} ≠ nq·hd·2 = {full}",
+                        kf.rows
+                    )));
+                }
+                let (r0, n) = win(full, "q 行数")?;
+                Q4Geom {
+                    row_of: rows_all(r0, n),
+                    col_segs: vec![(0, kf.inner)],
+                    inner: kf.inner,
+                    what: "q 行窗口",
+                    elem1d: false,
+                }
+            }
+            "self_attn.k_proj" | "k_proj" | "self_attn.v_proj" | "v_proj" => {
+                let full = nkv * hd;
+                if kf.rows != full {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 行数 {} ≠ nkv·hd = {full}",
+                        kf.rows
+                    )));
+                }
+                let (r0, n) = win(full, "kv 行数")?;
+                Q4Geom {
+                    row_of: rows_all(r0, n),
+                    col_segs: vec![(0, kf.inner)],
+                    inner: kf.inner,
+                    what: "kv 行窗口",
+                    elem1d: false,
+                }
+            }
+            "self_attn.o_proj" | "o_proj" => {
+                let full = nq * hd;
+                if kf.inner != full {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 内维 {} ≠ nq·hd = {full}",
+                        kf.inner
+                    )));
+                }
+                let (c0, n) = win(full, "o_proj 内维")?;
+                Q4Geom {
+                    row_of: rows_all(0, kf.rows),
+                    col_segs: vec![(c0, n)],
+                    inner: n,
+                    what: "o_proj 列窗口",
+                    elem1d: false,
+                }
+            }
+            // ── 其余：全量复制 ──
+            _ => return Ok(None),
+        };
+        Ok(Some(geom))
+    }
+
+    /// **本地窗口字节**（`None` = 不切）。量化键：块对齐的字节窗口；
+    /// 原生键：元素数 × 元素字节。
+    fn shard_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, ModelError> {
+        let Some(g) = self.shard_geom(key)? else {
+            return Ok(None);
+        };
+        let kf = self.kv.key_facts(&self.set, key)?;
+        let (be, bb) = kf.ty.block();
+        // **块算术**（K/I 超块下"每元素字节"不是整数：Q5_K = 256 元素/176 B）
+        let esz = if kf.native {
+            kf.ty
+                .native_dtype()
+                .map(|d| d.size_bytes())
+                .ok_or_else(|| ModelError::Msg(format!("Qwen4 GGUF TP [{key}]: 原生型缺 dtype")))?
+        } else {
+            0
+        };
+        let byte = |elems: usize| -> usize {
+            if kf.native {
+                elems * esz
+            } else {
+                elems / be as usize * bb
+            }
+        };
+        for &(c0, n) in &g.col_segs {
+            // 量化的列段必须块对齐（否则撕开量化块 ⇒ 响亮拒）
+            if !kf.native && (c0 % be as usize != 0 || n % be as usize != 0) {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 GGUF TP [{key}]: 列段 ({c0}, {n}) 不落块边界（块 {be}）"
+                )));
+            }
+        }
+        let w = self.window(key)?;
+        let src = w.as_slice();
+        let row_out = g.col_segs.iter().map(|&(_, n)| byte(n)).sum::<usize>();
+        let mut out = Vec::with_capacity(g.row_of.len() * row_out);
+        for &r in &g.row_of {
+            let base = r as usize * kf.row_bytes;
+            let row = src.get(base..base + kf.row_bytes).ok_or_else(|| {
+                ModelError::Msg(format!(
+                    "Qwen4 GGUF TP [{key}]: 行 {r} 越界（窗口 {} 行）",
+                    kf.rows
+                ))
+            })?;
+            for &(c0, n) in &g.col_segs {
+                let (off, len) = (byte(c0), byte(n));
+                out.extend_from_slice(&row[off..off + len]);
+            }
+        }
+        Ok(Some(out))
     }
 
     /// **PLE 大表的事实**：`(rows, dim, ty, row_bytes)`（`per_layer_token_embd`）。
@@ -256,15 +648,57 @@ impl Qwen4GgufSource {
             return Ok(v.clone());
         }
         let kv = &self.kv;
-        let table = crate::formats::gguf::transform::vhead_q8_blocks(
-            kv.ssm_group_count,
-            kv.ssm_time_step_rank,
-            kv.ssm_state_size,
-        )?;
+        let (nk, nv, hv) = (kv.ssm_group_count, kv.ssm_time_step_rank, kv.ssm_state_size);
+        let table = match self.shard() {
+            // 单卡：dest 列序 = 文件 (tiled) 序 ⇒ 文件位置 → grouped 头表
+            None => crate::formats::gguf::transform::vhead_q8_blocks(nk, nv, hv)?,
+            // **TP**：dest 列序 = 本 rank 装载几何的产物 ⇒ per-rank 表。
+            // 表的原子宽取**本模型所有 GDN 层的 `ssm_out`**；逐层不同型 =
+            // 一张表装不下两个约定 ⇒ 响亮拒（不猜、不混）。
+            Some(sel) => {
+                let atom = self.ssm_out_atom()?;
+                vhead_q8_blocks_rank(nk, nv, hv, atom, sel.world, sel.id)?
+            }
+        };
         let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
         let arc = std::sync::Arc::new(bytes);
         let _ = self.col_perm.set(arc.clone());
         Ok(arc)
+    }
+
+    /// **所有 GDN 层 `ssm_out` 的量化原子宽**（元素数；原生 = 1）。
+    ///
+    /// TP 的 per-rank 列序表由它决定（`atom | hv` vs `atom > hv`）；逐层不同型
+    /// ⇒ 一张表表达不了两个约定 ⇒ **响亮拒**。
+    fn ssm_out_atom(&self) -> Result<usize, ModelError> {
+        let mut atom: Option<(usize, usize)> = None; // (atom, layer)
+        for (l, &rec) in self.kv.recurrent_layers.iter().enumerate() {
+            if !rec {
+                continue;
+            }
+            let name = format!("blk.{l}.ssm_out.weight");
+            let Some((_, t)) = self.set.tensor(&name) else {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 GGUF TP: 缺张量 {name}（列序表的原子宽无处取）"
+                )));
+            };
+            let a = match t.ty.native_dtype() {
+                Some(_) => 1,
+                None => t.ty.block().0,
+            };
+            match atom {
+                None => atom = Some((a, l)),
+                Some((prev, pl)) if prev != a => {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP: `ssm_out` 逐层原子宽不同（层 {pl} = {prev} / 层 {l} = {a}）\
+                         ⇒ 共用一张列序表无定义，请在 TP 档统一块型或按层开表"
+                    )))
+                }
+                _ => {}
+            }
+        }
+        atom.map(|(a, _)| a)
+            .ok_or_else(|| ModelError::Msg("Qwen4 GGUF TP: 本模型没有 GDN 层（列序表无主）".into()))
     }
 
     /// 本键是否 = `ssm_out` 列序表（虚拟键）。
@@ -412,97 +846,46 @@ impl PlanTable for Qwen4GgufSource {
 impl Qwen4GgufSource {
 }
 
-impl WeightSource for Qwen4GgufSource {
-    fn elem_len(&self, key: &str) -> Taken<usize> {
-        if Self::is_col_perm(key) {
-            return Ok(Some(self.col_perm()?.len() / 4));
-        }
-        let kf = self.kv.key_facts(&self.set, key)?;
-        // U8 槽 = 字节口径（形状 `[rows, row_bytes]`，见设计 §6.5.2）
-        Ok(Some(if kf.native {
-            kf.rows * kf.inner
-        } else {
-            kf.rows * kf.row_bytes
-        }))
-    }
-
-    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
-        if Self::is_col_perm(key) {
-            return Ok(Some(vec![self.col_perm()?.len() / 4]));
-        }
-        let kf = self.kv.key_facts(&self.set, key)?;
-        Ok(Some(if kf.native {
-            vec![kf.rows, kf.inner]
-        } else {
-            vec![kf.rows, kf.row_bytes]
-        }))
-    }
-
-    fn native_dtype(&self, key: &str) -> Taken<Dtype> {
-        if Self::is_col_perm(key) {
-            return Ok(Some(Dtype::U32));
-        }
-        let kf = self.kv.key_facts(&self.set, key)?;
-        Ok(Some(if kf.native {
-            kf.ty.native_dtype().unwrap_or(Dtype::F32)
-        } else {
-            Dtype::U8
-        }))
-    }
-
-    /// **原始字节通道**（原生型：BF16/F32 直上卡，转换交给设备 cast 核）。
+impl Qwen4GgufSource {
+    /// **本地窗口的 shape**（装载面按 `want.shape.product()` 对账；`None` = 不切）。
     ///
-    /// 只服务"字节原样"的键：值变换键（`ssm_a` 的 `ln(-x)`）返回 `Ok(None)`，
-    /// 由元素通道（[`Self::convert_chunk_into_bytes`]）承担。
-    fn copy_native_into(
-        &self,
-        key: &str,
-        offset_elems: usize,
-        len: usize,
-        dst: &mut [u8],
-    ) -> Taken<()> {
-        if key.ends_with(".ssm_a") || key.ends_with(".A_log") {
+    /// 量化键 = `[rows, 本地行字节]`（与单卡同口径：U8 槽）；原生键 =
+    /// `[rows, 本地内维]`；1-D 键（`A_log`/`dt_bias`）= `[本地元素数]`。
+    fn local_shape(&self, key: &str) -> Result<Option<Vec<usize>>, ModelError> {
+        let Some(g) = self.shard_geom(key)? else {
             return Ok(None);
-        }
+        };
         let kf = self.kv.key_facts(&self.set, key)?;
-        let Some(native) = kf.ty.native_dtype() else {
-            return Ok(None); // 块量化：走 U8 字节通道
+        let rows = g.row_of.len();
+        let inner = if kf.native {
+            g.inner
+        } else {
+            let (be, bb) = kf.ty.block();
+            let mut bytes = 0usize;
+            for &(c0, n) in &g.col_segs {
+                if c0 % be as usize != 0 || n % be as usize != 0 {
+                    return Err(ModelError::Msg(format!(
+                        "Qwen4 GGUF TP [{key}]: 列段 ({c0}, {n}) 不落块边界（块 {be}）"
+                    )));
+                }
+                bytes += n / be as usize * bb;
+            }
+            bytes
         };
-        let esz = native.size_bytes();
-        let w = self.window(key)?;
-        let bytes = w.as_slice();
-        let (Some(off), Some(n)) = (offset_elems.checked_mul(esz), len.checked_mul(esz)) else {
-            return Err(ModelError::Msg(format!(
-                "qwen4-gguf: {key} 字节区间溢出（off {offset_elems} × {esz}, len {len}）"
-            )));
-        };
-        let Some(end) = off.checked_add(n) else {
-            return Err(ModelError::Msg(format!(
-                "qwen4-gguf: {key} 字节区间溢出（{off}+{n}）"
-            )));
-        };
-        if dst.len() < n {
-            return Err(ModelError::Msg(format!(
-                "qwen4-gguf: {key} 目标缓冲 {}B < 需 {n}B",
-                dst.len()
-            )));
-        }
-        if end > bytes.len() {
-            return Err(ModelError::Msg(format!(
-                "qwen4-gguf: {key} 字节区间越界（{off}+{n} > {}）",
-                bytes.len()
-            )));
-        }
-        dst[..n].copy_from_slice(&bytes[off..end]);
-        Ok(Some(()))
+        Ok(Some(if g.elem1d {
+            vec![inner]
+        } else {
+            vec![rows, inner]
+        }))
     }
+}
 
-    fn take(&self, key: &str) -> Taken<Vec<f32>> {
-        if Self::is_col_perm(key) {
-            return Err(ModelError::Msg(
-                "qwen4-gguf: `ssm_out_perm` 是 U32 表，只走字节通道".into(),
-            ));
-        }
+impl Qwen4GgufSource {
+    /// **全量语义的解码**（单卡坐标：段已切、v-head 已逆置换、值变换已做）。
+    ///
+    /// TP 档的 `take` 在它之上按 [`Self::shard_geom`] 切窗口 —— 值变换/逆置换
+    /// 的语义只在这里定义一次（两处各写一遍 = 静默漂移）。
+    fn decode_full(&self, key: &str) -> Taken<Vec<f32>> {
         let kf = self.kv.key_facts(&self.set, key)?;
         let bytes = self.window(key)?;
         let bytes = bytes.as_slice();
@@ -618,6 +1001,172 @@ impl WeightSource for Qwen4GgufSource {
         }
         Ok(Some(v))
     }
+}
+
+impl WeightSource for Qwen4GgufSource {
+    fn elem_len(&self, key: &str) -> Taken<usize> {
+        if let Some(shape) = self.local_shape(key)? {
+            return Ok(Some(shape.iter().product()));
+        }
+        if Self::is_col_perm(key) {
+            return Ok(Some(self.col_perm()?.len() / 4));
+        }
+        let kf = self.kv.key_facts(&self.set, key)?;
+        // U8 槽 = 字节口径（形状 `[rows, row_bytes]`，见设计 §6.5.2）
+        Ok(Some(if kf.native {
+            kf.rows * kf.inner
+        } else {
+            kf.rows * kf.row_bytes
+        }))
+    }
+
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        if let Some(shape) = self.local_shape(key)? {
+            return Ok(Some(shape));
+        }
+        if Self::is_col_perm(key) {
+            return Ok(Some(vec![self.col_perm()?.len() / 4]));
+        }
+        let kf = self.kv.key_facts(&self.set, key)?;
+        Ok(Some(if kf.native {
+            vec![kf.rows, kf.inner]
+        } else {
+            vec![kf.rows, kf.row_bytes]
+        }))
+    }
+
+    /// ★ **源自己承担分片**（Qwen4 GGUF 的 TP 臂）：量化列的块算术 + v-head
+    /// tiled 列序 + per-rank `ssm_out` 列序表 —— 通用 span 包装器表达不了
+    /// （`formats::gguf::shard` 模块头）。窗口几何见 [`Self::shard_geom`]。
+    fn owns_shard(&self) -> bool {
+        self.shard().is_some()
+    }
+
+    fn native_dtype(&self, key: &str) -> Taken<Dtype> {
+        if Self::is_col_perm(key) {
+            return Ok(Some(Dtype::U32));
+        }
+        let kf = self.kv.key_facts(&self.set, key)?;
+        Ok(Some(if kf.native {
+            kf.ty.native_dtype().unwrap_or(Dtype::F32)
+        } else {
+            Dtype::U8
+        }))
+    }
+
+    /// **原始字节通道**（原生型：BF16/F32 直上卡，转换交给设备 cast 核）。
+    ///
+    /// 只服务"字节原样"的键：值变换键（`ssm_a` 的 `ln(-x)`）返回 `Ok(None)`，
+    /// 由元素通道（[`Self::convert_chunk_into_bytes`]）承担。
+    fn copy_native_into(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        // **TP 窗口**：本地窗口字节已按行/列段拼好 ⇒ 这里只按字节区间取。
+        if let Some(local) = self.shard_bytes(key)? {
+            let esz = self
+                .kv
+                .key_facts(&self.set, key)?
+                .ty
+                .native_dtype()
+                .map(|d| d.size_bytes())
+                .unwrap_or(1);
+            let (off, n) = (offset_elems * esz, len * esz);
+            let end = off.checked_add(n).ok_or_else(|| {
+                ModelError::Msg(format!("qwen4-gguf TP: {key} 字节区间溢出（{off}+{n}）"))
+            })?;
+            if dst.len() < n || end > local.len() {
+                return Err(ModelError::Msg(format!(
+                    "qwen4-gguf TP: {key} 取数越界（{off}+{n} > 本地 {}B / dst {}B）",
+                    local.len(),
+                    dst.len()
+                )));
+            }
+            dst[..n].copy_from_slice(&local[off..end]);
+            return Ok(Some(()));
+        }
+        if key.ends_with(".ssm_a") || key.ends_with(".A_log") {
+            return Ok(None);
+        }
+        let kf = self.kv.key_facts(&self.set, key)?;
+        let Some(native) = kf.ty.native_dtype() else {
+            return Ok(None); // 块量化：走 U8 字节通道
+        };
+        let esz = native.size_bytes();
+        let w = self.window(key)?;
+        let bytes = w.as_slice();
+        let (Some(off), Some(n)) = (offset_elems.checked_mul(esz), len.checked_mul(esz)) else {
+            return Err(ModelError::Msg(format!(
+                "qwen4-gguf: {key} 字节区间溢出（off {offset_elems} × {esz}, len {len}）"
+            )));
+        };
+        let Some(end) = off.checked_add(n) else {
+            return Err(ModelError::Msg(format!(
+                "qwen4-gguf: {key} 字节区间溢出（{off}+{n}）"
+            )));
+        };
+        if dst.len() < n {
+            return Err(ModelError::Msg(format!(
+                "qwen4-gguf: {key} 目标缓冲 {}B < 需 {n}B",
+                dst.len()
+            )));
+        }
+        if end > bytes.len() {
+            return Err(ModelError::Msg(format!(
+                "qwen4-gguf: {key} 字节区间越界（{off}+{n} > {}）",
+                bytes.len()
+            )));
+        }
+        dst[..n].copy_from_slice(&bytes[off..end]);
+        Ok(Some(()))
+    }
+
+    fn take(&self, key: &str) -> Taken<Vec<f32>> {
+        if Self::is_col_perm(key) {
+            return Err(ModelError::Msg(
+                "qwen4-gguf: `ssm_out_perm` 是 U32 表，只走字节通道".into(),
+            ));
+        }
+        let Some(g) = self.shard_geom(key)? else {
+            return self.decode_full(key);
+        };
+        let Some(v) = self.decode_full(key)? else {
+            return Ok(None);
+        };
+        let kf = self.kv.key_facts(&self.set, key)?;
+        let (rows, inner) = (g.row_of.len(), g.inner);
+        let ivec = if g.elem1d {
+            let (c0, n) = g.col_segs[0];
+            if c0 + n > v.len() {
+                return Err(ModelError::Msg(format!(
+                    "qwen4-gguf TP [{key}]: 元素窗口 [{c0}, {}) 越界（全量 {}）",
+                    c0 + n,
+                    v.len()
+                )));
+            }
+            v[c0..c0 + n].to_vec()
+        } else {
+            let mut out = Vec::with_capacity(rows * inner);
+            for &r in &g.row_of {
+                let base = r as usize * kf.inner;
+                for &(c0, n) in &g.col_segs {
+                    let at = base + c0;
+                    let seg = v.get(at..at + n).ok_or_else(|| {
+                        ModelError::Msg(format!(
+                            "qwen4-gguf TP [{key}]: 行列窗口越界（行 {r} 列 {c0}+{n} > {}）",
+                            v.len()
+                        ))
+                    })?;
+                    out.extend_from_slice(seg);
+                }
+            }
+            out
+        };
+        Ok(Some(ivec))
+    }
 
     /// **原始字节视图（零拷贝）**：只服务"字节原样"的键（普通 / 段）；
     /// 合并键与需行置换的键返回 `Ok(None)`（那两档要走 [`Self::window`] 物化）。
@@ -625,6 +1174,10 @@ impl WeightSource for Qwen4GgufSource {
     /// 消费者 = 专家 bank 的零拷贝播种（`engine::mem::expert_pool::seed_direct`）
     /// 与 H2D 直发路径。
     fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        // **TP 窗口档**：本地窗口是拼出来的字节（非源内连续）⇒ 走 copy 通道。
+        if self.shard_geom(key)?.is_some() {
+            return Ok(None);
+        }
         if key.contains("indexer.index_qk_proj") {
             return Ok(None);
         }
@@ -696,6 +1249,23 @@ impl WeightSource for Qwen4GgufSource {
             dst[..n].copy_from_slice(&perm[off..end]);
             return Ok(Some(()));
         }
+        // **TP 窗口（U8 块字节通道）**：GGUF 的块直接从这里上卡 —— 本地窗口
+        // 已按行/列段拼好（块对齐），offset/len 是**字节**口径。
+        if dtype == Dtype::U8 {
+            if let Some(local) = self.shard_bytes(key)? {
+                if offset_elems.checked_add(len).is_none_or(|end| end > local.len())
+                    || dst.len() < len
+                {
+                    return Err(ModelError::Msg(format!(
+                        "qwen4-gguf TP: {key} 取数越界（{offset_elems}+{len} > 本地 {}B / dst {}B）",
+                        local.len(),
+                        dst.len()
+                    )));
+                }
+                dst[..len].copy_from_slice(&local[offset_elems..offset_elems + len]);
+                return Ok(Some(()));
+            }
+        }
         if dtype != Dtype::U8 {
             // 元素槽（embed/lm_head 的强制解量化路）：整取后按元素区间切成目标 dtype
             let Some(v) = self.take(key)? else {
@@ -743,9 +1313,15 @@ impl WeightSource for Qwen4GgufSource {
         // U8 槽：offset/len 是**字节**口径（见设计 §6.5.2）
         let (off, n) = (offset_elems, len);
         if off + n > bytes.len() {
+            let kf = self.kv.key_facts(&self.set, key)?;
             return Err(ModelError::Msg(format!(
-                "qwen4-gguf: {key} 字节区间越界（{off}+{n} > {}）",
-                bytes.len()
+                "qwen4-gguf: {key} 字节区间越界（{off}+{n} > {}）[diag phys={} seg_start={} rows={} row_bytes={} ty={:?}]",
+                bytes.len(),
+                kf.phys,
+                kf.start,
+                kf.rows,
+                kf.row_bytes,
+                kf.ty
             )));
         }
         if dst.len() < n {
@@ -782,6 +1358,97 @@ mod tests {
             .flatten()
             .map(|e| e.path())
             .find(|p| p.to_string_lossy().contains("-00001-of-"))
+    }
+
+    /// **TP 窗口门（纯 host）**：真 GGUF 上逐键验证，两 rank 的本地窗口
+    /// **原位拼回** = 单卡全量（逐字节）——同时钉住"不重、不漏、行/列映射正确"。
+    ///
+    /// 覆盖三种角色：行切（q|k|v 段）、元素窗口（1-D 头向量）、列切（`ssm_out`
+    /// 的 v-head 列段 / QSA `o_proj` 的连续列窗）。
+    #[test]
+    fn real_gguf_tp_windows_rebuild_full() {
+        let Some(first) = first_shard() else {
+            return; // 未设 = 跳过
+        };
+        let probe = Qwen4GgufSource::open(&first).expect("open");
+        let (nk, nv, hv) = (
+            probe.kv.ssm_group_count,
+            probe.kv.ssm_time_step_rank,
+            probe.kv.ssm_state_size,
+        );
+        let (nq, hd) = (probe.kv.head_count, probe.kv.key_length);
+        let gdn_layer = probe
+            .kv
+            .recurrent_layers
+            .iter()
+            .position(|&r| r)
+            .expect("至少一个 GDN 层");
+        let qsa_layer = probe
+            .kv
+            .recurrent_layers
+            .iter()
+            .position(|&r| !r)
+            .expect("至少一个 QSA 层");
+        let pre = |l: usize, k: &str| format!("model.language_model.layers.{l}.{k}");
+        let cases = [
+            (pre(gdn_layer, "linear_attn.in_proj_qkv.weight"), "行段 q|k|v"),
+            (pre(gdn_layer, "linear_attn.in_proj_z.weight"), "行窗 v-head"),
+            (pre(gdn_layer, "linear_attn.conv1d.weight"), "行段 conv"),
+            (pre(gdn_layer, "linear_attn.A_log"), "1-D 元素窗"),
+            (pre(gdn_layer, "linear_attn.out_proj.weight"), "列段 v-head"),
+            (pre(qsa_layer, "self_attn.q_proj.weight"), "行窗 q 头对"),
+            (pre(qsa_layer, "self_attn.k_proj.weight"), "行窗 kv 头"),
+            (pre(qsa_layer, "self_attn.o_proj.weight"), "列窗 head 轴"),
+        ];
+        for (key, what) in cases {
+            // 单卡全量（同一份窗口语义）
+            let single = Qwen4GgufSource::open(&first).expect("open");
+            let kf = single.kv.key_facts(&single.set, &key).expect("facts");
+            let (be, bb) = kf.ty.block();
+            let native = kf.native;
+            let esz = if native {
+                kf.ty.native_dtype().expect("native").size_bytes()
+            } else {
+                0
+            };
+            let byte = |elems: usize| if native { elems * esz } else { elems / be as usize * bb };
+            // 单卡全量 = 同一份窗口语义（不设 shard ⇒ `window()` 就是全量）
+            let full = single.window(&key).expect("window").as_slice().to_vec();
+            assert_eq!(full.len(), kf.rows * kf.row_bytes, "[{key}] 全量字节不符");
+            let mut rebuilt = vec![0u8; full.len()];
+            for rank in 0..2usize {
+                let src = Qwen4GgufSource::open(&first).expect("open");
+                src.set_shard(Some(ShardSel { id: rank, world: 2, head_split: false }))
+                    .expect("set shard");
+                let g = src.shard_geom(&key).expect("geom").expect("有窗口");
+                let local = src.shard_bytes(&key).expect("bytes").expect("Some");
+                let row_bytes_local: usize = g
+                    .col_segs
+                    .iter()
+                    .map(|&(c0, n)| {
+                        if !native {
+                            assert_eq!(c0 % be as usize, 0, "[{key}] 列段起点不落块");
+                            assert_eq!(n % be as usize, 0, "[{key}] 列段长度不落块");
+                        }
+                        byte(n)
+                    })
+                    .sum();
+                assert_eq!(local.len(), g.row_of.len() * row_bytes_local, "[{key}] 本地字节不符");
+                for (r, &srow) in g.row_of.iter().enumerate() {
+                    let mut off = 0usize;
+                    for &(c0, n) in &g.col_segs {
+                        let len = byte(n);
+                        let dst = srow as usize * kf.row_bytes + byte(c0);
+                        rebuilt[dst..dst + len]
+                            .copy_from_slice(&local[r * row_bytes_local + off..][..len]);
+                        off += len;
+                    }
+                }
+            }
+            assert_eq!(&rebuilt[..], &full[..], "[{key}]（{what}）两 rank 拼回 ≠ 全量");
+        }
+        // 专家：EP 窗口（bank 用）已另有门（`expert_facts`），此处只查路由/稠密。
+        let _ = (nk, nv, hv, nq, hd);
     }
 
     #[test]

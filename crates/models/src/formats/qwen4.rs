@@ -65,11 +65,20 @@ pub struct Qwen4QsaCfg {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4MoeCfg {
+    /// **全局**专家数（router 行数）。
     pub num_experts: usize,
     pub top_k: usize,
     pub intermediate_size: usize,
     pub shared_intermediate_size: usize,
     pub norm_topk_prob: bool,
+    /// **专家窗口（EP；2026-12-17）**：本 rank 的专家 bank 只驻留
+    /// `[expert_base, expert_base + local_experts)`。
+    ///
+    /// 单卡/PP 档 = `(0, num_experts)`（默认）；TP 档由 [`Qwen4Cfg::sharded`]
+    /// 按专家号切开（`sharded` 不动 FF 维，见那里的理由）。
+    /// **文件事实仍由 `num_experts` 承载**（GGUF 的 `E`、检查点的专家数）。
+    pub expert_base: usize,
+    pub local_experts: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,11 +293,21 @@ impl Qwen4Cfg {
         t.qsa.num_kv_heads = div("qsa.num_kv_heads", t.qsa.num_kv_heads)?;
         t.gdn.num_key_heads = div("gdn.num_key_heads", t.gdn.num_key_heads)?;
         t.gdn.num_value_heads = div("gdn.num_value_heads", t.gdn.num_value_heads)?;
-        t.moe.intermediate_size = div("moe.intermediate_size", t.moe.intermediate_size)?;
-        t.moe.shared_intermediate_size = div(
-            "moe.shared_intermediate_size",
-            t.moe.shared_intermediate_size,
-        )?;
+        // **MoE 的切分轴 = 专家号，不是 FF 维**（2026-12-17 定谳，TP 摸底）。
+        //
+        // 切 FF 会连锁三件事：① down 的 k 从 512→256（行字节 288→144，
+        // 我们刚用「一 warp 吃两行」把 288 B 行从 35.9 压到 33.0 µs，144 B 会
+        // 把这次优化抹掉）；② down 的部分和跨 rank 相加 ⇒ 约化序变 ⇒ 不再与
+        // 单卡逐位同（本仓验收靠逐位门，重开代价大）；③ 与业界 EP 口径不符。
+        //
+        // 所以 cfg 这里**不动 FF**：每 rank 仍声明 `intermediate_size` = 文件事实
+        // （专家块保持完整连续块 ⇒ `route`/`entry`/`entry2` 原样可用），
+        // 专家数的切分由**专家窗口**承担（bank 窗口 + 路由本地化，
+        // 见 `MoeSpec::{expert_base,local_experts}` / `moe::localize`）。
+        // 共享专家是每层稠密件：两 rank 各持一份完整副本（不切）。
+        let local_e = div("moe.num_experts", t.moe.num_experts)?;
+        t.moe.expert_base = slice_id * local_e;
+        t.moe.local_experts = local_e;
         // 这两个是全局配置字段；模型实际用 qsa.*，但保持声明自洽。
         if t.num_attention_heads.is_multiple_of(world) {
             t.num_attention_heads /= world;
@@ -378,6 +397,18 @@ impl Qwen4Cfg {
         }
         if t.moe.intermediate_size == 0 || t.moe.shared_intermediate_size == 0 {
             return Err(ModelError::Msg("Qwen4: MoE intermediate 必须 > 0".into()));
+        }
+        // **专家窗口（EP）**：bank 只驻留 `[base, base+local)`。
+        if t.moe.local_experts == 0
+            || t.moe
+                .expert_base
+                .checked_add(t.moe.local_experts)
+                .is_none_or(|end| end > t.moe.num_experts)
+        {
+            return Err(ModelError::Msg(format!(
+                "Qwen4: MoE 专家窗口 [{}, +{}) 越界（全局 {}）",
+                t.moe.expert_base, t.moe.local_experts, t.moe.num_experts
+            )));
         }
         if t.hc_count <= 1 || t.hc_lowrank == 0 {
             return Err(ModelError::Msg("Qwen4: hc_count>1 且 hc_lowrank>0".into()));
@@ -661,8 +692,9 @@ fn parse_text(v: &Value) -> Result<Qwen4TextCfg, ModelError> {
         indexer_compress_ratio,
         indexer_groups: indexer_budget / indexer_compress_ratio,
     };
+    let num_experts = req_usize(v, "num_experts")?;
     let moe = Qwen4MoeCfg {
-        num_experts: req_usize(v, "num_experts")?,
+        num_experts,
         top_k: req_usize(v, "num_experts_per_tok")?,
         intermediate_size: req_usize(v, "moe_intermediate_size")?,
         shared_intermediate_size: req_usize(v, "shared_expert_intermediate_size")?,
@@ -670,6 +702,9 @@ fn parse_text(v: &Value) -> Result<Qwen4TextCfg, ModelError> {
             .get("norm_topk_prob")
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        // 文件里没有窗口字段：默认全量（分片只在 `sharded()` 里发生）。
+        expert_base: 0,
+        local_experts: num_experts,
     };
     let hc_count = req_usize(v, "hc_count")?;
     let hc_lowrank = req_usize(v, "hc_lowrank")?;

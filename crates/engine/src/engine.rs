@@ -3709,7 +3709,17 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             let rank = tp.as_ref().map(|t| t.plan.rank()).unwrap_or(0);
             // mmap 档每 rank 各自映射，不做跨 rank 段协调；pinned 档沿用
             // rank0 分配 → rank1 attach。
-            let (attach, publish) = if load.table == owl_shared::config::PleTableTier::Pinned {
+            //
+            // **GGUF 档不走跨 rank 段协调**（2026-12-17 修）：GGUF 的 PLE 表
+            // 内嵌在 gguf 文件里（IQ4_NL 块），`PleTableLoader::load` 的 GGUF
+            // 分支**自给自足**（每 rank 自己 open + pinned 副本），根本不消费
+            // `attach`/`publish`。旧代码按 `table == Pinned` 无脑等/发 ⇒
+            // rank0 早退分支从不 publish，rank1 的 `wait()` 永久挂到 sender
+            // drop，报「PLE 段协调:对端在分配前退出」（TP2 实测）。
+            let gguf_ple = load.gguf.is_some();
+            let (attach, publish) = if !gguf_ple
+                && load.table == owl_shared::config::PleTableTier::Pinned
+            {
                 let attach = if rank == 1 {
                     match ple_share.as_mut() {
                         Some(sh) => Some(sh.wait().await?),

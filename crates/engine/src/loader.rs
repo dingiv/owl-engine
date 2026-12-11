@@ -1163,7 +1163,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let paged_for_build = paged.clone();
         // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
         let gguf_spec = match &gguf_src {
-            Some(g) => Some(owl_models::formats::qwen4_load::qwen4_gguf_paged_spec(g)?),
+            // 槽数 = **本地**专家数（EP 窗口；TP2 时 E/world）。
+            Some(g) => Some(owl_models::formats::qwen4_load::qwen4_gguf_paged_spec(
+                g,
+                local.text.moe.local_experts,
+            )?),
             None => None,
         };
         // **专家 bank 的源页并行预读**（GGUF）：16.25 GiB 冷盘单流只有
@@ -1263,7 +1267,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             if want_mtp {
                 // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
                 // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
-                let mtp_spec = owl_models::formats::qwen4_load::qwen4_gguf_mtp_paged_spec(g)?;
+                let mtp_spec = owl_models::formats::qwen4_load::qwen4_gguf_mtp_paged_spec(
+                    g,
+                    local.text.moe.local_experts,
+                )?;
                 let declared = qmodel
                     .mtp
                     .as_ref()

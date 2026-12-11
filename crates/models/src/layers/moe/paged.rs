@@ -1487,14 +1487,15 @@ fn routed_single_host_direct(
         cpu_share: None,
         cpu_bridge: None,
     };
-    let off_miss = offsets(&miss_ids, spec.num_experts, entries);
+    // host bank 也是**本 rank 的窗口**（EP）⇒ bin 数用本地专家数。
+    let off_miss = offsets(&miss_ids, spec.local_experts(), entries);
     let inv_miss = TensorOps::uninit(Dtype::U32, vec![entries]);
     let disp_miss = dispatch(
         &miss_ids,
         &miss_w,
         &off_miss,
         &inv_miss,
-        spec.num_experts,
+        spec.local_experts(),
         entries,
         k,
     );
@@ -1748,10 +1749,14 @@ fn routed_forward_paged_impl(
     if t == 0 {
         return bad("SparseMoe(paged): tokens 必须 >= 1".into());
     }
-    if paged.experts != spec.num_experts {
+    // **EP 专家窗口**（2026-12-17）：bank / off 的 bin 数是**本地**专家数；
+    // `spec.num_experts` 仍是全局路由域（router 行数）。
+    if paged.experts != spec.local_experts() {
         return bad(format!(
-            "SparseMoe(paged): PagedSpec.experts {} ≠ MoeSpec.num_experts {}",
-            paged.experts, spec.num_experts
+            "SparseMoe(paged): PagedSpec.experts {} ≠ MoeSpec 本地窗口 {}（全局 E={}）",
+            paged.experts,
+            spec.local_experts(),
+            spec.num_experts
         ));
     }
     if paged.slots < spec.top_k {
@@ -1792,10 +1797,11 @@ fn routed_forward_paged_impl(
                     ));
                 }
             }
-            if paged.slots != spec.num_experts {
+            if paged.slots != spec.local_experts() {
                 return bad(format!(
-                    "SparseMoe(paged/gguf): 只接 K=E 全驻留（slots {} ≠ experts {}）",
-                    paged.slots, spec.num_experts
+                    "SparseMoe(paged/gguf): 只接 K=E 全驻留（slots {} ≠ 本地专家 {}）",
+                    paged.slots,
+                    spec.local_experts()
                 ));
             }
         }
@@ -1825,8 +1831,17 @@ fn routed_forward_paged_impl(
     // 线性 +5.5 µs/层，而三发链的 route 是 grid=(t,1) **并行**多 CTA、
     // 三发总价对 t=1..4 恒定 8.8 µs ⇒ t=2 反而 **+3.1 µs/层（+0.12 ms/轮）**。
     // 施工单 §40.3-C 的"verify 白付两发"前提不成立，已回滚。
-    let use_front =
-        fused && t == 1 && paged.all_resident() && layer.cpu_share.is_none() && spec.norm_topk_prob;
+    // **EP 窗口档禁用 `front`**（2026-12-17）：`owl_moe_front_f32` 的 off/disp
+    // 是按**全局** E 建的直方图（单 CTA 一发做完 route+off+disp），
+    // 而窗口档的 off/disp 必须是**本地** E（bank 的 bin 数）。窗口档走
+    // `route → localize → rank_plan/offsets` 的老链（多两发，语义明确）。
+    let windowed = spec.windowed();
+    let use_front = fused
+        && t == 1
+        && !windowed
+        && paged.all_resident()
+        && layer.cpu_share.is_none()
+        && spec.norm_topk_prob;
 
     // router（F32 权重 + F32 激活）→ 平面 [2, T·K]（权重 ‖ id）
     let mut front: Option<(TensorOps, TensorOps, TensorOps, TensorOps)> = None;
@@ -1894,6 +1909,33 @@ fn routed_forward_paged_impl(
             }
             (weights.clone(), ids.clone())
         }
+    };
+
+    // **EP 专家窗口本地化**（2026-12-17）：router 的 id 是**全局**专家号（0..E）；
+    // bank 只驻留 `[base, base+本地 E)`。这里一次把 route 平面换成**本地**事实
+    // （窗内 = (w, id−base)；越窗 = (w=0, **id=−1**)），之后 off/disp/gather
+    // 都在本地域（bin 数 = 本地 E），且下游专家 GEMM **跳过负号条目**
+    // —— 本 rank 只算自己那一半 entry（不为对端白算）。
+    //
+    // 为什么在 `bridge` / `cpu_share` 之前：那两条支路的 masked 平面也必须是
+    // 本地 id（它们下游同样按本地 E 建 off），否则越窗 id 会被静默丢弃。
+    let (weights, ids) = if windowed {
+        let loc = crate::layers::moe::localize(
+            &weights,
+            &ids,
+            entries,
+            spec.expert_base,
+            spec.local_experts(),
+        );
+        if loc.is_poisoned() {
+            return bad(format!("SparseMoe(paged/localize): {:?}", loc.err));
+        }
+        (
+            loc.slice_view(0, vec![entries]),
+            loc.slice_view(entries, vec![entries]),
+        )
+    } else {
+        (weights, ids)
     };
 
     // **graph 内 CPU-miss 桥**（2026-12-13）：publish 一条 CTA 把 route/x
@@ -2022,17 +2064,57 @@ fn routed_forward_paged_impl(
         // ⚠️ 单 CTA 融合 dispatch+off 是**负结果**（measure: verify.step 9.500 →
         // 9.694）：offsets 本身串行、dispatch 靠 256 CTA 并行，合成一个 CTA 反而
         // 丢并行 ⇒ 只保留 rank 档与 front 档，不做「合并成单 CTA」。
+        // **越窗条目（EP）**：id=−1 ⇒ 不铺平。`disp` 的 token 段对它们是
+        // 未初始化 ⇒ 窗口档必须给**清零**缓冲（gather 读 token 0 = 合法行；
+        // 值被 combine_masked 丢掉）。核内写 0 会与别的条目的 pos 写竞态。
+        let disp_zero = windowed;
         let (off, disp) = match (&front, &cpu_finish) {
             (Some((_, _, o, d)), None) => (o.clone(), d.clone()),
             _ if entries <= 64 && cpu_finish.is_none() => {
-                let (disp, off) =
-                    crate::layers::moe::rank_plan(&ids, &weights, spec.num_experts, entries, k);
+                // off 的 bin 数 = **本地**专家数（EP 窗口档；非窗口 = 全局 E）。
+                let (disp, off) = if disp_zero {
+                    crate::layers::moe::rank_plan_zeroed(
+                        &ids,
+                        &weights,
+                        spec.local_experts(),
+                        entries,
+                        k,
+                    )
+                } else {
+                    crate::layers::moe::rank_plan(
+                        &ids,
+                        &weights,
+                        spec.local_experts(),
+                        entries,
+                        k,
+                    )
+                };
                 (off, disp)
             }
             _ => {
-                let off = offsets(&ids, spec.num_experts, entries);
+                let off = offsets(&ids, spec.local_experts(), entries);
                 let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
-                let disp = dispatch(&ids, &weights, &off, &inv, spec.num_experts, entries, k);
+                let disp = if disp_zero {
+                    crate::layers::moe::dispatch_zeroed(
+                        &ids,
+                        &weights,
+                        &off,
+                        &inv,
+                        spec.local_experts(),
+                        entries,
+                        k,
+                    )
+                } else {
+                    dispatch(
+                        &ids,
+                        &weights,
+                        &off,
+                        &inv,
+                        spec.local_experts(),
+                        entries,
+                        k,
+                    )
+                };
                 (off, disp)
             }
         };
@@ -2047,7 +2129,14 @@ fn routed_forward_paged_impl(
             .then(|| disp.slice_view(0, vec![entries]));
         let xe = match &src_row {
             Some(_) => x16.clone(),
-            None => gather(&x16, &disp, &off, entries, spec.hidden, spec.num_experts),
+            None => gather(
+                &x16,
+                &disp,
+                &off,
+                entries,
+                spec.hidden,
+                spec.local_experts(),
+            ),
         };
         let slot_gate = match &layer.slot {
             PagedSlot::Fp8(s) => &s.gate,
@@ -2069,7 +2158,13 @@ fn routed_forward_paged_impl(
             src_row.as_ref(),
             fused,
         );
-        combine(&ye, &disp, t, k, spec.hidden)
+        // **窗口档**：越窗条目 w=0 且 pos 未写 ⇒ 必须走 masked 档（跳过 w==0，
+        // 不读未初始化 pos），否则读到垃圾 pos ⇒ 越界/NaN。
+        if windowed {
+            combine_masked(&ye, &disp, &weights, t, k, spec.hidden)
+        } else {
+            combine(&ye, &disp, t, k, spec.hidden)
+        }
     } else if single {
         // ★ **两波档（刀 B；2026-12-06）**：AWQ + prefill 形态下,本波必然
         // "一部分槽命中(权重已在 VRAM)、一部分缺失(要从 host 搬)"。
@@ -2442,6 +2537,20 @@ fn routed_forward_ring_awq(
     k: usize,
 ) -> TensorOps {
     let ring = layer.ring.as_ref().expect("ring path 需要 ring");
+    if spec.windowed() {
+        // ring 路径的 off/disp/映射按 `spec.num_experts`（全局）建；EP 窗口档
+        // 尚未接（AWQ 的 EP 也不是当前里程碑）⇒ 响亮拒，不静默走错域。
+        return TensorOps::poisoned(
+            Dtype::F16,
+            vec![t, spec.hidden],
+            format!(
+                "ring prefill: 专家窗口 [{}, +{}) 未接线（本路径按全局 E={} 建 off）",
+                spec.expert_base,
+                spec.local_experts(),
+                spec.num_experts
+            ),
+        );
+    }
     if ring.slots < 2 || !ring.slots.is_multiple_of(2) {
         return TensorOps::poisoned(
             Dtype::F16,
@@ -3322,12 +3431,31 @@ mod gpu_tests {
     }
 
     async fn fixture(gpu: &mut owl_cuda::GpuClient, e: usize, k: usize) -> Fixture {
-        let g = f8_bytes(e * I * H, 1);
-        let u = f8_bytes(e * I * H, 2);
-        let d = f8_bytes(e * H * I, 3);
-        let gs = scales(e * (I / 128) * (H / 128), 4);
-        let us = scales(e * (I / 128) * (H / 128), 5);
-        let ds = scales(e * (H / 128) * (I / 128), 6);
+        fixture_window(gpu, e, k, 0).await
+    }
+
+    /// **带专家偏移的 fixture**（EP 门用）：`e_off` = 本 fixture 的 0 号槽对应
+    /// **全局**专家 `e_off`（权重按全局专家号生成 ⇒ 与全量 fixture 的对应
+    /// 专家**逐字节相同**）。
+    async fn fixture_window(
+        gpu: &mut owl_cuda::GpuClient,
+        e: usize,
+        k: usize,
+        e_off: usize,
+    ) -> Fixture {
+        let e_full = e + e_off;
+        let g_all = f8_bytes(e_full * I * H, 1);
+        let u_all = f8_bytes(e_full * I * H, 2);
+        let d_all = f8_bytes(e_full * H * I, 3);
+        let gs_all = scales(e_full * (I / 128) * (H / 128), 4);
+        let us_all = scales(e_full * (I / 128) * (H / 128), 5);
+        let ds_all = scales(e_full * (H / 128) * (I / 128), 6);
+        let g = g_all[e_off * I * H..].to_vec();
+        let u = u_all[e_off * I * H..].to_vec();
+        let d = d_all[e_off * H * I..].to_vec();
+        let gs = gs_all[e_off * (I / 128) * (H / 128)..].to_vec();
+        let us = us_all[e_off * (I / 128) * (H / 128)..].to_vec();
+        let ds = ds_all[e_off * (H / 128) * (I / 128)..].to_vec();
 
         // 全驻留 bank（设备）
         let bg = TensorOps::from_host(Dtype::F8E4M3, vec![e * I, H], &g);
@@ -3538,6 +3666,85 @@ mod gpu_tests {
             t
         );
         (want, got)
+    }
+
+    /// **EP 专家窗口门**（2026-12-17）：本 rank 只驻留 `[base, base+count)` 时，
+    /// 路由平面经 `moe::localize` 换成**本地**事实，且
+    /// - 全在窗内的路由 ⇒ 与全量 bank **逐位一致**（含 `base≠0` 的 id−base 映射）；
+    /// - 全在窗外的路由 ⇒ 输出**恰好零**（rank 间求和靠 AR ⇒ 这条是 EP 的语义根）。
+    ///
+    /// 权重按**全局专家号**生成（`fixture_window`）⇒ 窗口 fixture 的槽 `s`
+    /// 与全量 fixture 的专家 `base+s` 逐字节相同 —— 判据才有金标。
+    #[tokio::test]
+    async fn paged_expert_window_matches_full_and_zeroes_off_window() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let mut gpu = testkit::gpu_client().await;
+        let full = fixture(&mut gpu, E, E).await;
+        let half0 = fixture_window(&mut gpu, E / 2, E / 2, 0).await;
+        let half1 = fixture_window(&mut gpu, E / 2, E / 2, E / 2).await;
+
+        let t = 1usize;
+        let mut x = vec![0f32; t * H];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i as f32 + 5.0) * 0.019).cos() * 0.4;
+        }
+        let x16 = TensorOps::from_host(Dtype::F16, vec![t, H], &h16(&x));
+
+        let spec_full = MoeSpec::new(H, E, TOPK, I, SHARED_I, true).unwrap();
+        let spec_h0 = MoeSpec::new(H, E, TOPK, I, SHARED_I, true)
+            .unwrap()
+            .with_expert_window(0, E / 2)
+            .unwrap();
+        let spec_h1 = MoeSpec::new(H, E, TOPK, I, SHARED_I, true)
+            .unwrap()
+            .with_expert_window(E / 2, E / 2)
+            .unwrap();
+        let ps_full = PagedSpec::new(E, E).unwrap();
+        let ps_half = PagedSpec::new(E / 2, E / 2).unwrap();
+
+        let run = |spec: MoeSpec, layer: &PagedExpertLayer, ps: &PagedSpec, ids: &[f32]| {
+            let w = TensorOps::from_host(
+                Dtype::F32,
+                vec![ids.len()],
+                &f32b(&ids.iter().map(|&i| 0.5 + 0.1 * i).collect::<Vec<_>>()),
+            );
+            let i = TensorOps::from_host(Dtype::F32, vec![ids.len()], &f32b(ids));
+            routed_forward_paged_prepared(spec, &x16, &w, &i, layer, ps)
+        };
+        let eval = async |gpu: &mut owl_cuda::GpuClient, op: TensorOps| -> Vec<u8> {
+            assert!(!op.is_poisoned(), "EP 窗口前向毒化: {:?}", op.err);
+            let b = eval_ops(op.step(), gpu).await.expect("eval");
+            let mut got = vec![0u8; t * H * 2];
+            gpu.dtoh(&b, &mut got).await.unwrap();
+            got
+        };
+
+        // ① 窗内路由（全量 id [1,2]）：全量 bank vs 窗口窗口 [0,4) ⇒ 逐位一致。
+        let want = eval(&mut gpu, run(spec_full, &full.layer, &ps_full, &[1.0, 2.0])).await;
+        assert!(want.iter().any(|b| *b != 0), "参考输出全零 —— 门没有区分力");
+        let got0 = eval(&mut gpu, run(spec_h0, &half0.layer, &ps_half, &[1.0, 2.0])).await;
+        assert_eq!(want, got0, "窗口 [0,4) 与全量 bank 不逐位一致");
+
+        // ② `base ≠ 0` 的映射：全量 id [5,6] vs 窗口 [4,8) ⇒ 逐位一致（5→1, 6→2）。
+        let want1 = eval(&mut gpu, run(spec_full, &full.layer, &ps_full, &[5.0, 6.0])).await;
+        assert!(want1.iter().any(|b| *b != 0), "base≠0 参考输出全零");
+        let got1 = eval(&mut gpu, run(spec_h1, &half1.layer, &ps_half, &[5.0, 6.0])).await;
+        assert_eq!(want1, got1, "窗口 [4,8) 的 id−base 映射与全量不一致");
+
+        // ③ 窗内路由落在**窗外的那个 rank** ⇒ 贡献恰好零（rank 间求和是 AR 的事）。
+        let off0 = eval(&mut gpu, run(spec_h0, &half0.layer, &ps_half, &[5.0, 6.0])).await;
+        assert!(
+            off0.iter().all(|b| *b == 0),
+            "越窗条目没有清零（窗口 [0,4) 收到全量 id [5,6]）"
+        );
+        let off1 = eval(&mut gpu, run(spec_h1, &half1.layer, &ps_half, &[1.0, 2.0])).await;
+        assert!(
+            off1.iter().all(|b| *b == 0),
+            "越窗条目没有清零（窗口 [4,8) 收到全量 id [1,2]）"
+        );
     }
 
     /// **K = E 常驻门**（FP8）：不落户/不搬页的 resident 分支必须与全驻留

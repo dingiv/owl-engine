@@ -80,6 +80,7 @@ extern "C" __global__ void owl_moe_dispatch_f32(
     const int base = (int)off[ex];
     const int end = (int)off[ex + 1];
     if (base == end) return;  // 本 expert 无槽
+    // 越窗条目（`id < 0`）不铺平；token 段保持调用方的零初值（合法行 0）。
 
     __shared__ unsigned int wcnt[32];
     __shared__ unsigned int woff[32];
@@ -302,7 +303,7 @@ extern "C" __global__ void owl_moe_rank_plan_f32(
             int rank = 0;
             for (int j = 0; j < n && j < 64; ++j) {
                 const float oj = s_ids[j];
-                if (oj < my || (oj == my && j < tid)) ++rank;
+                if (oj >= 0.0f && (oj < my || (oj == my && j < tid))) ++rank;
             }
             const unsigned int pos = (unsigned int)rank;
             disp[pos] = (float)(tid / k);
@@ -310,14 +311,55 @@ extern "C" __global__ void owl_moe_rank_plan_f32(
             disp[2 * n + tid] = (float)pos;
             inv[pos] = (unsigned int)tid;
         }
+        // 越窗条目（`id < 0`）不写 disp：调用方给**清零**的 disp 缓冲
+        // （token=0 是合法行；值被 `combine_masked` 丢掉）。在核内写 0 会与
+        // 别的条目的 `disp[pos]` 同址竞态 ⇒ 必须由调用方保证零初值。
     }
     if (tid < e) {
         const float ee = (float)tid;
         int c = 0;
         for (int j = 0; j < n && j < 64; ++j) {
-            if (s_ids[j] < ee) ++c;
+            const float oj = s_ids[j];
+            if (oj >= 0.0f && oj < ee) ++c;
         }
         off[tid] = (float)c;
     }
-    if (tid == 0) off[e] = (float)n;
+    if (tid == 0) {
+        // `off[e]` = **有效条目数**（`off[e] < n` ⇔ 有越窗条目）。
+        int c = 0;
+        for (int j = 0; j < n && j < 64; ++j) {
+            if (s_ids[j] >= 0.0f) ++c;
+        }
+        off[e] = (float)c;
+    }
+}
+
+// ── ⑤ **专家窗口本地化**（EP；2026-12-17）─────────────────────────────────
+//
+// `ids` 是 router 的**全局**专家号（0..E_global）；本 rank 的 bank 只驻留
+// `[base, base+count)`。本核把 route 平面改成**本地**事实：
+//
+//   id ∈ [base, base+count) ⇒ (w, id−base)   ← 本 rank 负责这条 entry
+//   否则                     ⇒ (0, 0)        ← 本 rank 不负责（w=0 ⇒ 加法恒等）
+//
+// 为什么越窗 id 写 0 而不是 −1：0 号专家是本 rank 的真实槽 ⇒ `offsets`/
+// `dispatch`/`rank_plan`/`route_from_off` 的「id 落在 [0,n)」前提原样成立，
+// 不需要给每个下游核加「跳过 −1」的分支；代价 = 越窗条目仍按 0 号专家算
+// 一遍（权重 0 ⇒ 结果在 combine 里精确抵消，逐位不变）。
+// 省这笔算力 = 另一档（写 −1 + 下游跳过），等 TP 真要跑 decode 再开。
+//
+// 布局与 `front`/`cpu_publish` 同律：`out = weights' ‖ ids'`（各 n）。
+extern "C" __global__ void owl_moe_localize_f32(
+    const float* __restrict__ weights,  // [n] 全局权重（已 norm_topk）
+    const float* __restrict__ ids,      // [n] 全局专家号
+    float* __restrict__ out,            // [2n]：本地权重 ‖ 本地 id
+    const int n, const int base, const int count) {
+    const int i = (int)(blockIdx.x * blockDim.x + (int)threadIdx.x);
+    if (i >= n) return;
+    const int ex = (int)ids[i];
+    const bool local = ex >= base && ex < base + count;
+    out[i] = local ? weights[i] : 0.0f;
+    // 越窗 = **-1**（`off`/`dispatch`/`rank_plan` 都跳过负号 ⇒ 本 rank 不算
+    // 对端的条目；combine 用 masked 档，w=0 的 entry 不读 pos）。
+    out[n + i] = local ? (float)(ex - base) : -1.0f;
 }

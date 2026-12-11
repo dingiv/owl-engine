@@ -33,11 +33,20 @@ use crate::TensorOps;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeSpec {
     pub hidden: usize,
+    /// **全局**专家数（router 的行数 / top-k 的候选域）。
     pub num_experts: usize,
     pub top_k: usize,
     pub intermediate: usize,
     pub shared_intermediate: usize,
     pub norm_topk_prob: bool,
+    /// **专家窗口（EP；2026-12-17）**：本 rank 的 bank 只驻留
+    /// `[expert_base, expert_base + local_experts)`。默认 `(0, num_experts)`
+    /// = 全量（与旧行为逐字相同）。
+    ///
+    /// 路由仍在**全局**域做（norm_topk 必须对全局 top-k 归一）；落 bank 之前
+    /// 经 [`localize`] 换成**本地** id。见 `Qwen4Cfg::sharded`.
+    pub expert_base: usize,
+    pub local_experts: usize,
 }
 
 impl MoeSpec {
@@ -68,7 +77,44 @@ impl MoeSpec {
             intermediate,
             shared_intermediate,
             norm_topk_prob,
+            expert_base: 0,
+            local_experts: num_experts,
         })
+    }
+
+    /// **专家窗口（EP）**：bank 只驻留 `[base, base+count)` 个专家。
+    ///
+    /// 路由域仍是 `num_experts`（全局）；`count == num_experts` 且 `base == 0`
+    /// 时与未设窗口逐字等价（调用方不必分支）。
+    pub fn with_expert_window(mut self, base: usize, count: usize) -> Result<Self, String> {
+        if count == 0 {
+            return Err("MoeSpec: 专家窗口 count 必须 > 0".into());
+        }
+        if base.checked_add(count).is_none_or(|end| end > self.num_experts) {
+            return Err(format!(
+                "MoeSpec: 专家窗口 [{base}, {}+{count}) 越界（全局 E={}）",
+                base, self.num_experts
+            ));
+        }
+        if count < self.top_k {
+            return Err(format!(
+                "MoeSpec: 本地窗口 {count} 个专家 < top_k {}（EP 下每 rank 的 bank 至少要装得下一条 top-k 路由）",
+                self.top_k
+            ));
+        }
+        self.expert_base = base;
+        self.local_experts = count;
+        Ok(self)
+    }
+
+    /// 本 rank 驻留的专家数（= bank 的 E / off 的 bin 数）。
+    pub fn local_experts(&self) -> usize {
+        self.local_experts
+    }
+
+    /// 是否有专家窗口（EP 档）。
+    pub fn windowed(&self) -> bool {
+        self.expert_base != 0 || self.local_experts != self.num_experts
     }
 
     /// 当前 grouped FP8 核的几何前提（128×128 块缩放；单 expert 的行/列
@@ -227,10 +273,13 @@ impl SparseMoe {
         paged: Option<paged::PagedSpec>,
     ) -> Self {
         let h = spec.hidden;
+        // **shared expert 的 TP 标记 = 复制**（2026-12-17）：与
+        // `SparseMoe::layout` 的 `.with_rule(Replicate)` 必须同源，否则
+        // 解释器会 AR 一个**已复制**的张量 = 两 rank 各加一遍（Qwen4 TP2 实案）。
         let shared = if merge_shared {
-            Mlp::new_merged(h, spec.shared_intermediate, plan)
+            Mlp::new_merged(h, spec.shared_intermediate, plan).with_replicated_tp()
         } else {
-            Mlp::new(h, spec.shared_intermediate, plan)
+            Mlp::new(h, spec.shared_intermediate, plan).with_replicated_tp()
         };
         Self {
             spec,
@@ -766,10 +815,16 @@ impl Module for SparseMoe {
 
 impl Loadable for SparseMoe {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
+        // **共享专家两 rank 各持一整份**（2026-12-17，TP 摸底）：它是每层稠密件
+        // （FF 512，3×1.09 MB），切它没有任何收益，却会被 `rule_of_want` 当成
+        // 列切（实测 `down_proj` 的目标 rows 被 inflate 到 2×⇒ 取值越界）。
+        // 声明 `Replicate` ⇒ `build_shard_pass` 直接跳过（不建 span、直通），
+        // 与"专家按号切、稠密件按 TP 切"的分工一致。
         let shared = self
             .shared
             .layout(ctx)
-            .map_keys(|k| format!("mlp.shared_expert.{k}"));
+            .map_keys(|k| format!("mlp.shared_expert.{k}"))
+            .with_rule(crate::plan::rules::WeightRule::Replicate);
         let base = self.router.layout(ctx).chain(shared);
         match &self.bank {
             // 全驻留：bank 键（Qwen4BankSource 拼 E 份 expert）
@@ -1311,6 +1366,62 @@ pub fn route_plan_fused(
     (weights, ids, disp, off)
 }
 
+/// **rank 版 off+perm**（`disp` 预清零；EP 窗口档专用）。
+///
+/// 越窗条目（`id < 0`）不铺平、不写 disp ⇒ token 段保持 0（合法行），值由
+/// `combine_masked` 丢弃。**为什么必须清零**：核内给越窗条目写 0 会与别的
+/// 条目的 `disp[pos]` 同址竞态（GPU 无序）⇒ 非确定。
+pub fn rank_plan_zeroed(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    experts: usize,
+    slots: usize,
+    k: usize,
+) -> (TensorOps, TensorOps) {
+    let disp = TensorOps::zeros(Dtype::F32, vec![3 * slots]);
+    let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
+    let off = TensorOps::call_dst(&off_blk, SemanticKernel::MoeRankPlanF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(&disp)
+        .arg(&inv)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(k as i32)
+        .aux(&[slots, experts, k])
+        .with_shape(Dtype::F32, vec![experts + 1]);
+    (disp, off)
+}
+
+/// 同 [`dispatch`]，但 `out`（disp）**预清零**（EP 窗口档：越窗条目无归宿，
+/// token 段读 0 行合法；值被 `combine_masked` 丢弃）。
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_zeroed(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    off: &TensorOps,
+    inv: &TensorOps,
+    experts: usize,
+    slots: usize,
+    top_k: usize,
+) -> TensorOps {
+    let layout = DispatchLayout::new(slots / top_k.max(1), top_k);
+    let out = TensorOps::zeros(Dtype::F32, vec![layout.len()]);
+    // `out` 是 `MoeDispatchF32` 的 **t_out 槽** ⇒ 用 `call_dst` 绑定到清零块
+    // （不能进 `.arg` 链：签名槽位对不上 ⇒ 组装期 panic）。
+    TensorOps::call_dst(&out, SemanticKernel::MoeDispatchF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(off)
+        .arg(inv)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(top_k as i32)
+        .aux(&[experts, slots, top_k])
+        .with_shape(Dtype::F32, vec![layout.len()])
+}
+
 /// **rank 版 off+perm**（2026-12-13）：全并行（每线程扫 n 次），避开单 CTA 串行
 /// 前缀/perm。返回 `(disp, off)`；off 是节点真输出。n ≤ 64 档。
 pub fn rank_plan(
@@ -1334,6 +1445,47 @@ pub fn rank_plan(
         .aux(&[slots, experts, k])
         .with_shape(Dtype::F32, vec![experts + 1]);
     (disp, off)
+}
+
+/// **专家窗口本地化**（EP；2026-12-17）：全局 route 平面 → 本 rank 窗口。
+///
+/// `ids` 是 router 的全局专家号；bank 只驻留 `[base, base+count)`。
+/// 输出 `[2·slots]` =（本地权重 ‖ 本地 id），布局与 `front` / `cpu_publish` 同律。
+/// 越窗条目写 `(w=0, id=0)`：下游 off/disp 的「id ∈ [0,n)」前提原样成立，
+/// 权重 0 ⇒ 在 combine 里精确抵消（f16 累加 `acc += 0·y` 是恒等）；
+/// 代价只是多算 0 号专家那几条 entry。
+pub fn localize(
+    weights: &TensorOps,
+    ids: &TensorOps,
+    slots: usize,
+    base: usize,
+    count: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![2 * slots], detail);
+    if weights.dtype != Dtype::F32 || ids.dtype != Dtype::F32 {
+        return bad(format!(
+            "moe::localize: weights/ids 必须是 F32，得 {:?}/{:?}",
+            weights.dtype, ids.dtype
+        ));
+    }
+    if weights.shape() != [slots] || ids.shape() != [slots] {
+        return bad(format!(
+            "moe::localize: weights {:?} / ids {:?} ≠ [{slots}]",
+            weights.shape(),
+            ids.shape()
+        ));
+    }
+    if count == 0 || slots == 0 {
+        return bad(format!("moe::localize: count/slots 必须 > 0（得 {count}/{slots}）"));
+    }
+    TensorOps::call(SemanticKernel::MoeLocalizeF32)
+        .arg(weights)
+        .arg(ids)
+        .arg_i32(slots as i32)
+        .arg_i32(base as i32)
+        .arg_i32(count as i32)
+        .aux(&[slots])
+        .with_shape(Dtype::F32, vec![2 * slots])
 }
 
 /// **单 CTA 融合**：直方图+前缀（off）+铺平（disp/inv）一发（2026-12-13）。

@@ -392,13 +392,22 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     let h = t.hidden_size;
     let i = t.moe.intermediate_size;
     let (e, k) = (spec.experts, spec.slots);
+    // **专家窗口（EP；2026-12-17）**：bank 只装 `[lo, lo+e)` 这一段（GGML 的
+    // expert 是最外维 ⇒ 一段连续字节）。`e` = **本地**专家数；`t.moe.num_experts`
+    // 仍是文件事实（全局），bank 的槽号 = `全局 id − lo`。
+    let (lo, e_full) = (t.moe.expert_base, t.moe.num_experts);
     let PagedQuant::Gguf(_tys) = spec.quant else {
         return Err(ModelError::Msg("build_qwen4_paged_gguf: 本档不是 GGUF".into()));
     };
-    if t.moe.num_experts != e {
+    if t.moe.local_experts != e {
         return Err(ModelError::Msg(format!(
-            "Paged Experts(gguf): PagedSpec.experts {e} ≠ cfg.num_experts {}",
-            t.moe.num_experts
+            "Paged Experts(gguf): PagedSpec.experts {e} ≠ cfg.local_experts {}（全局 E={}）",
+            t.moe.local_experts, t.moe.num_experts
+        )));
+    }
+    if lo.checked_add(e).is_none_or(|end| end > e_full) {
+        return Err(ModelError::Msg(format!(
+            "Paged Experts(gguf): 专家窗口 [{lo}, +{e}) 越界（全局 E={e_full}）"
         )));
     }
     if k != e {
@@ -423,9 +432,9 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
         for (proj, rows, cols) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
             let tm = std::time::Instant::now();
             let ef = kv.expert_facts(src.set(), l, proj)?;
-            if ef.ff != rows || ef.inner != cols || ef.experts != e {
+            if ef.ff != rows || ef.inner != cols || ef.experts != e_full {
                 return Err(ModelError::Msg(format!(
-                    "Paged Experts(gguf): 层 {l} {proj} 几何 {}×{}×E{} ≠ 期望 {rows}×{cols}×E{e}",
+                    "Paged Experts(gguf): 层 {l} {proj} 几何 {}×{}×E{} ≠ 期望 {rows}×{cols}×E{e_full}（文件事实）",
                     ef.ff, ef.inner, ef.experts
                 )));
             }
@@ -433,14 +442,17 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
             let all = src.set().tensor_bytes(&ef.phys).ok_or_else(|| {
                 ModelError::Msg(format!("Paged Experts(gguf): 层 {l} {proj} 无字节"))
             })?;
-            let want = e * ef.expert_bytes;
-            if all.len() != want {
+            let full_bytes = e_full * ef.expert_bytes;
+            if all.len() != full_bytes {
                 return Err(ModelError::Msg(format!(
-                    "Paged Experts(gguf): 层 {l} {proj} 字节 {} ≠ E{e} × {}/专家 = {want}",
+                    "Paged Experts(gguf): 层 {l} {proj} 字节 {} ≠ E{e_full} × {}/专家 = {full_bytes}",
                     all.len(),
                     ef.expert_bytes
                 )));
             }
+            // **窗口切片**：本 rank 的专家 = `[lo·eb, (lo+e)·eb)` 连续一段。
+            let all = &all[lo * ef.expert_bytes..(lo + e) * ef.expert_bytes];
+            let want = e * ef.expert_bytes;
             let t0 = std::time::Instant::now();
             let blk = device_segment(face, want, &tag(proj)).await?;
             t_alloc += t0.elapsed().as_secs_f64();
@@ -492,7 +504,7 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     }
     // 分相直出（测试构建里 `log_info!` 被编译期剔除 ⇒ 装载账必须 eprintln）
     eprintln!(
-        "[gguf-bank{}] {} 层 × E{e}→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
+        "[gguf-bank{}] {} 层 × 窗口[{lo},+{e})（全局 E{e_full}）→K{k}：槽 {:.2} GiB · alloc {t_alloc:.2}s · htod {t_htod:.2}s \
          · state {t_state:.2}s · map {t_map:.2}s",
         match mtp_layer {
             Some(l) => format!(".mtp{l}"),

@@ -600,12 +600,31 @@ impl Qwen4Model {
             t.moe.shared_intermediate_size,
             t.moe.norm_topk_prob,
         )
+        .and_then(|m| m.with_expert_window(t.moe.expert_base, t.moe.local_experts))
         .map_err(|e| ModelError::Msg(format!("Qwen4Model: {e}")))?;
+        // **专家窗口只在 paged 档接线**（2026-12-17）：全量 bank（`BankMode::Full`）
+        // 按 `num_experts` 声明/装载，开窗会静默错位 ⇒ 构造期响亮拒。
+        if moe.windowed() && paged.is_none() {
+            return Err(ModelError::Msg(format!(
+                "Qwen4Model: 专家窗口 [{}, +{}) 只接 paged 档（GGUF）；非 paged 档的 bank 仍按全局 E={} 装载",
+                moe.expert_base, moe.local_experts, moe.num_experts
+            )));
+        }
+        if let Some(ps) = &paged {
+            if ps.experts != moe.local_experts {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4Model: PagedSpec.experts {} ≠ 本地窗口 {}（EP）",
+                    ps.experts, moe.local_experts
+                )));
+            }
+        }
         if let Some(ps) = &paged {
             owl_shared::log_info!(
                 "boot",
-                "[moe-dispatch] E={} K={} H={} I={} quant={} resident={} adaptive={} swaps={} decay={} gain={} | {}",
+                "[moe-dispatch] E={} 窗口[{},+{}) K={} H={} I={} quant={} resident={} adaptive={} swaps={} decay={} gain={} | {}",
                 moe.num_experts,
+                moe.expert_base,
+                moe.local_experts,
                 moe.top_k,
                 moe.hidden,
                 moe.intermediate,
@@ -1722,6 +1741,7 @@ impl Qwen4Model {
             t.moe.shared_intermediate_size,
             t.moe.norm_topk_prob,
         )
+        .and_then(|m| m.with_expert_window(t.moe.expert_base, t.moe.local_experts))
         .map_err(|e| ModelError::Msg(format!("Qwen4Model::build_mtp: {e}")))?;
         let gdn_options = GdnOptions {
             act_silu: t.gdn.output_gate_type == "silu",

@@ -35,7 +35,11 @@ pub struct Qwen4BankGeom {
     pub layers: usize,
     pub hidden: usize,
     pub intermediate: usize,
+    /// **全局**专家数（文件事实）。
     pub experts: usize,
+    /// 本 rank 驻留的专家数（EP 窗口；单卡 = `experts`）。
+    pub local_experts: usize,
+    pub expert_base: usize,
     pub block: usize,
 }
 
@@ -58,6 +62,8 @@ impl Qwen4BankGeom {
             hidden: t.hidden_size,
             intermediate: t.moe.intermediate_size,
             experts: t.moe.num_experts,
+            local_experts: t.moe.local_experts,
+            expert_base: t.moe.expert_base,
             block: crate::layers::moe::expert_gemm::F8_SCALE_BLOCK,
         })
     }
@@ -79,6 +85,17 @@ pub fn open_qwen4_source_sharded(
     world: usize,
 ) -> Result<Qwen4BankSource<SafeTensorsSource>, ModelError> {
     let geom = Qwen4BankGeom::from_cfg(cfg)?;
+    // **专家窗口（EP）只接 GGUF 档**（2026-12-17）：检查点目录档的 bank 由
+    // `Qwen4BankSource` 交付，它的分片轴是 FF 维（`new_sharded`），没有专家
+    // 窗口面；cfg 带了窗口（TP）却走目录档 ⇒ 响亮拒（不静默按全量 E 装载，
+    // 那会让 off 的 bin 数与 bank 错位）。
+    if geom.local_experts != geom.experts {
+        return Err(ModelError::Msg(format!(
+            "Qwen4 loader: 目录档的专家窗口（EP）未接线（窗口 [{}, +{}) / 全局 E={}）——\
+             TP 档请用 GGUF（`format = gguf`）",
+            cfg.text.moe.expert_base, geom.local_experts, geom.experts
+        )));
+    }
     if world == 0 || slice_id >= world {
         return Err(ModelError::Msg(format!(
             "Qwen4 loader: slice_id={slice_id} 必须在 [0,{world})"
@@ -753,8 +770,23 @@ pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
     // 传给模型（绝对层号不在裁过的 cfg 里）。非 GGUF 档在引擎侧已拒。
     let cfg = match ctx.stage {
         Some(st) => cfg.staged(st)?,
+        // **TP（2026-12-17 补齐）**：GGUF 档此前只接 stage、**没接 shard** ——
+        // 模型侧仍按**全量几何**建层（`w.shape` = 全量 8192 行），而装载面
+        // `build_shard_pass` 照 `world` 去 inflate ⇒ span 指向段外（实测报
+        // 「in_proj_qkv 字节区间越界 11534336+5767168 > 11534336」）。
+        // 与检查点目录档（`cfg.sharded`，见本文件上方）同律。
+        None if ctx.shard > 1 => cfg.sharded(ctx.slice_id, ctx.shard)?,
         None => cfg,
     };
+    // **TP 分片档**（2026-12-17）：Qwen4 GGUF 的分片由**源自担**
+    // （`Qwen4GgufSource::owns_shard`）—— 量化列的块算术 + v-head tiled 列序 +
+    // per-rank 列序表，通用 span 包装器表达不了。这里必须在 `eval_load` 之前设。
+    src.set_shard((ctx.shard > 1).then_some(crate::formats::gguf::shard::ShardSel {
+        id: ctx.slice_id,
+        world: ctx.shard,
+        // Qwen4 的 lm_head 不切词表（`[model] head_quant = off` ⇒ 整表复制）
+        head_split: false,
+    }))?;
     let keys = LlamaFamily::new("model.language_model");
     // **源事实 = GGUF 族**（2026-12-13）：`vhead_tiled_columns` 必须为真 ——
     // 文件里 `ssm_out` 的内维是 ggml tiled 序，GDN 据它索要激活侧列序表
@@ -765,6 +797,9 @@ pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
     // `+1` 还原成 HF 值（与 `ssm_a` 同族的值变换）⇒ 模型侧按 HF 语义走。
     let facts = SourceFacts {
         norm_baked_plus_one: false,
+        // **TP 档**：本 rank 的列序由分片几何决定（`atom | hv` ⇒ grouped 窗口；
+        // `atom > hv` ⇒ 原子序 + per-rank 表）—— GDN 的列序表判据消费它。
+        tp_rank_shard: ctx.shard > 1,
         ..SourceFacts::GGUF
     };
     let plan = PlanSource::keyed(src, &keys, facts);
@@ -780,7 +815,7 @@ pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
         // 都是 **Q5_K**）⇒ 它的 `PagedSpec.quant` 必须**从 MTP 块自己的
         // 张量事实**派生，不能沿用主干的（否则核按 Q4_K 的 288 B/行去读
         // Q5_K 的 352 B/行 bank —— 装载期形状门当场拒）。
-        let mtp_paged = qwen4_gguf_mtp_paged_spec(src)?;
+        let mtp_paged = qwen4_gguf_mtp_paged_spec(src, cfg.text.moe.local_experts)?;
         model.build_mtp(&cfg, plan, Some(&mtp_paged))?;
     }
     let manifest = eval_load(&model, face, src, ctx).await?;
@@ -793,6 +828,7 @@ pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
 /// 三件**都是 Q5_K** ⇒ 两者不能共用一个 `PagedSpec`（核的行宽由它定）。
 pub fn qwen4_gguf_mtp_paged_spec(
     src: &Qwen4GgufSource,
+    local_experts: usize,
 ) -> Result<PagedSpec, ModelError> {
     use crate::layers::moe::paged::{GgufExpertTys, PagedQuant};
     let kv = src.kv();
@@ -802,7 +838,8 @@ pub fn qwen4_gguf_mtp_paged_spec(
         up: kv.expert_facts(src.set(), trunk, "up")?.ty,
         down: kv.expert_facts(src.set(), trunk, "down")?.ty,
     };
-    PagedSpec::new_with_quant(kv.expert_count, kv.expert_count, PagedQuant::Gguf(tys))
+    // 槽数 = **本地**专家数（EP 窗口；单卡 = 全局 E）。
+    PagedSpec::new_with_quant(local_experts, local_experts, PagedQuant::Gguf(tys))
         .map_err(ModelError::Msg)
 }
 
@@ -810,6 +847,7 @@ pub fn qwen4_gguf_mtp_paged_spec(
 /// （Qwen4 实测 gate/up = IQ4_XS、down = Q4_K），槽数 = 专家数（K=E 全驻留）。
 pub fn qwen4_gguf_paged_spec(
     src: &Qwen4GgufSource,
+    local_experts: usize,
 ) -> Result<PagedSpec, ModelError> {
     use crate::layers::moe::paged::{GgufExpertTys, PagedQuant};
     let kv = src.kv();
@@ -818,7 +856,8 @@ pub fn qwen4_gguf_paged_spec(
         up: kv.expert_facts(src.set(), 0, "up")?.ty,
         down: kv.expert_facts(src.set(), 0, "down")?.ty,
     };
-    PagedSpec::new_with_quant(kv.expert_count, kv.expert_count, PagedQuant::Gguf(tys))
+    // 槽数 = **本地**专家数（EP 窗口；单卡 = 全局 E）。
+    PagedSpec::new_with_quant(local_experts, local_experts, PagedQuant::Gguf(tys))
         .map_err(ModelError::Msg)
 }
 

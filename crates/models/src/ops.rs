@@ -241,6 +241,8 @@ pub enum SemanticKernel {
     MoeRoutePlanF32,
     /// rank 版 off+perm（全并行）
     MoeRankPlanF32,
+    /// 专家窗口本地化（EP）：全局 route 平面 → 本地（越窗条目 w=0/id=0）
+    MoeLocalizeF32,
     /// 家族 · W4A16 gate⊕up 两矩阵单发（2026-12-13）
     W4a16MmGu2,
     /// 家族 · gu2 收尾（定序求和 + silu(g)·u）
@@ -759,6 +761,7 @@ impl SemanticKernel {
             SemanticKernel::MoeDispatchOffF32 => "elems.moe_dispatch_off_f32",
             SemanticKernel::MoeRoutePlanF32 => "elems.moe_route_plan_f32",
             SemanticKernel::MoeRankPlanF32 => "elems.moe_rank_plan_f32",
+            SemanticKernel::MoeLocalizeF32 => "elems.moe_localize_f32",
             SemanticKernel::W4a16MmGu2 => "elems.w4a16_mm_gu2_f16",
             SemanticKernel::W4a16MmGu2Finish => "elems.w4a16_mm_gu2_finish_f32",
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
@@ -1990,6 +1993,13 @@ mod foreign_call_lock {
                 DType::F32,
                 &[8usize, 8, 2048][..],
                 "owl_moe_combine_f32",
+            ),
+            // **专家窗口本地化**（EP；2026-12-17）：aux = [slots]
+            (
+                SemanticKernel::MoeLocalizeF32,
+                DType::F32,
+                &[32usize][..],
+                "owl_moe_localize_f32",
             ),
             (
                 SemanticKernel::MoeCombineF16,
