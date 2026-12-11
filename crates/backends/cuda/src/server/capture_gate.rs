@@ -24,6 +24,8 @@ pub(super) fn reject_closed(cmd: Command) {
     match cmd {
         Command::Close { ack } => ack.send(Ok(())), // 幂等
         Command::Alloc { ack, .. } => closed!(ack),
+        Command::AllocLayout { ack, .. } => closed!(ack),
+        Command::FreeLayout { ack, .. } => closed!(ack),
         Command::MemsetZero { ack, .. } => closed!(ack),
         Command::Htod { ack, .. } => closed!(ack),
         Command::HtodChunk { ack, .. } => closed!(ack),
@@ -127,6 +129,8 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         Command::LaunchRoute { .. } => "LaunchRoute",
         Command::LaunchJoin { .. } => "LaunchJoin",
         Command::Batch { .. } => "Batch",
+        Command::AllocLayout { .. } => "AllocLayout",
+        Command::FreeLayout { .. } => "FreeLayout",
         Command::Close { .. } => "Close",
     };
     sink.logf(
@@ -144,6 +148,8 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         // (2026-11-01),不再是命令变体 ⇒ 捕获期禁令改由准入面按算子的
         // `CAPTURE = NeedsHostPrep` 声明统一拒(`admission_check`)。
         Command::Alloc { ack, .. } => reject!(ack),
+        Command::AllocLayout { ack, .. } => reject!(ack),
+        Command::FreeLayout { ack, .. } => reject!(ack),
         Command::MemsetZero { ack, .. } => reject!(ack),
         Command::Htod { ack, .. } => reject!(ack),
         Command::HtodChunk { ack, .. } => reject!(ack),

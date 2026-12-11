@@ -1045,6 +1045,13 @@ impl GpuServer {
         }
 
         match cmd {
+            Command::AllocLayout {
+                total_hint,
+                segs,
+                name,
+                ack,
+            } => self.handle_alloc_layout(total_hint, segs, name, ack),
+            Command::FreeLayout { arena, ack } => self.handle_free_layout(arena, ack),
             Command::Alloc {
                 n_bytes,
                 elems,
@@ -1207,6 +1214,70 @@ impl GpuServer {
     }
 
     /// alloc 段分相(与客户端 `interp.host.seg.alloc` 对账;差值 = 管道)
+    /// **复合分配申请**（2026-12-17）：声明段 → 服务端算布局 + 分配一块 + 发 arena id。
+    ///
+    /// 三条纪律：
+    /// 1. 布局**当场校验**（`layout_manifest`：宽度/对齐/不重叠/非零），不过就拒；
+    /// 2. 捕获期**拒**（arena 是每轮新建的宿主侧分配，进图会烘死地址）；
+    /// 3. 底层块走与 `Alloc` 同一条显存护栏（`vram_guard_with_reclaim`）。
+    fn handle_alloc_layout(
+        &mut self,
+        total_hint: usize,
+        segs: Vec<owl_iface::contract_vocab::SegDecl>,
+        name: String,
+        ack: Ack<Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError>>,
+    ) {
+        if self.ctx().capture_stream() {
+            return ack.send(Err(ModelError::Msg(
+                "alloc_layout: 捕获期不支持（arena 是宿主侧每轮分配；请在图外申请）".into(),
+            )));
+        }
+        let manifest = match owl_iface::contract_vocab::layout_manifest(total_hint, &segs) {
+            Ok(m) => m,
+            Err(e) => return ack.send(Err(ModelError::Msg(format!("alloc_layout: {e}")))),
+        };
+        let n_bytes = manifest.cap;
+        if let Err(e) = self.vram_guard_with_reclaim(n_bytes) {
+            return ack.send(Err(e));
+        }
+        let stream = match self.ctx().stream(STREAM_COMPUTE) {
+            Ok(s) => s.clone(),
+            Err(e) => return ack.send(Err(e)),
+        };
+        let slice = match unsafe { stream.alloc::<u8>(n_bytes) } {
+            Ok(s) => s,
+            Err(e) => {
+                return ack.send(Err(ModelError::Msg(format!(
+                    "alloc_layout({n_bytes}B): {e:?}"
+                ))))
+            }
+        };
+        owl_shared::slab_hint::meter_add(n_bytes as u64);
+        owl_shared::vram::live_add(n_bytes as i64);
+        self.vram.live_add(n_bytes as i64);
+        let id = self.ctx_mut().new_block(slice, &name);
+        let arena = self.ctx_mut().arena_bind(id, manifest.clone());
+        self.trace_alloc_done(id);
+        ack.send(Ok((arena, manifest)));
+    }
+
+    /// **复合分配注销**：解绑 + 归还底层块（走与 `Free` 同一条路径）。
+    fn handle_free_layout(&mut self, arena: u64, ack: Ack<Result<(), ModelError>>) {
+        let Some(e) = self.ctx_mut().arena_unbind(arena) else {
+            return ack.send(Err(ModelError::Msg(format!(
+                "[arena] free_layout: 未知 arena {arena}（未申请/已注销）"
+            ))));
+        };
+        let ids = [e.block];
+        match self.ctx_mut().free_blocks(&ids) {
+            Ok(_) => {
+                self.ctx_mut().clear_zeroing(&ids);
+                ack.send(Ok(()))
+            }
+            Err(err) => ack.send(Err(err)),
+        }
+    }
+
     fn handle_alloc(
         &mut self,
         n_bytes: usize,

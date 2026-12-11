@@ -72,6 +72,30 @@ pub(super) fn issue_launch(
                 }
                 slots.push(Slot::Ptr(p + byte_offset));
             }
+            // **arena 段**（2026-12-17）：身份 = (arena, seg)，偏移由服务端账房解析
+            // —— 客户端**从不持有偏移**（2026-12-16 "读成隔壁表"案的结构性根治）。
+            Arg::Segment {
+                arena,
+                seg,
+                dtype,
+                ..
+            } => {
+                let (bid, off) = ctx.arena_resolve(*arena, *seg, *dtype).map_err(|e| {
+                    ModelError::Msg(format!(
+                        "[launch-arg] kernel={} arg_idx={} arena={arena} seg={seg} :: {e}",
+                        msg.kernel.name,
+                        slots.len()
+                    ))
+                })?;
+                let (p, _len) = ctx.block_ptr(bid, stream).map_err(|e| {
+                    ModelError::Msg(format!(
+                        "[launch-arg] kernel={} arg_idx={} arena={arena} seg={seg} block={bid} :: {e}",
+                        msg.kernel.name,
+                        slots.len()
+                    ))
+                })?;
+                slots.push(Slot::Ptr(p + off));
+            }
             Arg::U64(v) => slots.push(Slot::U(*v)),
             Arg::I32(v) => slots.push(Slot::I(*v)),
             Arg::F32(v) => slots.push(Slot::F(*v)),
@@ -110,6 +134,9 @@ pub(super) fn issue_launch(
                             ..
                         } => {
                             format!("Slice({id}+{byte_offset}B,{elems}e)")
+                        }
+                        Arg::Segment { arena, seg, .. } => {
+                            format!("Seg(arena {arena}#{seg})")
                         }
                         Arg::U64(v) => format!("U64({v})"),
                         Arg::I32(v) => format!("I32({v})"),
@@ -215,7 +242,11 @@ pub(super) fn issue_launch(
         .rev()
         .find_map(|a| match a {
             Arg::Block { id, .. } => Some(*id),
-            Arg::BlockSlice { .. } | Arg::U64(_) | Arg::I32(_) | Arg::F32(_) => None,
+            Arg::BlockSlice { .. }
+            | Arg::Segment { .. }
+            | Arg::U64(_)
+            | Arg::I32(_)
+            | Arg::F32(_) => None,
         })
         .ok_or_else(|| ModelError::Msg("launch: args 中无输出块".to_string()))?;
     Ok(out_id)

@@ -1470,6 +1470,33 @@ pub trait DeviceClient: Send {
         }
     }
 
+    /// **复合分配（arena）申请**（2026-12-17）：交一组段声明，服务端算偏移、
+    /// 分配一块设备内存、发 arena id。返回 `(arena, manifest)`。
+    ///
+    /// **契约**：客户端此后只能用 `Arg::Segment{arena, seg}` 引用这些段，
+    /// **不许**自己算偏移（偏移只在服务端账上）。默认 = 不支持（CPU face 等）。
+    fn alloc_layout(
+        &mut self,
+        _segs: &[crate::contract_vocab::SegDecl],
+        _total_hint: usize,
+        _name: &str,
+    ) -> impl Future<Output = Result<(u64, crate::contract_vocab::ArenaManifest), ModelError>> + Send
+    {
+        async {
+            Err(ModelError::Msg(
+                "alloc_layout: 此后端未实现（复合分配只在支持 arena 的后端上）".into(),
+            ))
+        }
+    }
+
+    /// **复合分配注销**（解绑 + 归还底层块）。默认 = 不支持。
+    fn free_layout(
+        &mut self,
+        _arena: u64,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async { Err(ModelError::Msg("free_layout: 此后端未实现".into())) }
+    }
+
     /// 块清零(设备侧 memset;2026-09-26 引擎 turn-open 定谳:GDN 状态
     /// 1.2GB 走 host 往返清零 = 14s,memset 后 ~ms 级)。默认 = 不支持。
     fn memset_zero(

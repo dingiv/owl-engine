@@ -24,6 +24,7 @@
 //! 新增一条 = 本文件加一个变体 + 后端 `exec` 加一臂,不新增方法。
 
 use crate::contract::{Bytes, Dtype, GraphId, LaunchMsg, ModelError, Shape, UpStream};
+use crate::contract_vocab::SegDecl;
 
 /// **一条设备命令**。
 ///
@@ -37,6 +38,15 @@ pub enum Command {
         zero: bool,
         name: String,
     },
+    /// **复合分配申请**（2026-12-17）：声明段 → 服务端算偏移、分配一块设备内存、
+    /// 发 arena id。客户端从此只持有 `(arena, cap)` 与段号，**不持有偏移**。
+    AllocLayout {
+        total_hint: usize,
+        segs: Vec<SegDecl>,
+        name: String,
+    },
+    /// **复合分配注销**：解绑 arena 并归还其底层块。
+    FreeLayout { arena: u64 },
     /// 归还(server 侧归池;复用发生在 server)。
     Free { ids: Vec<u64> },
     /// host → device(整块)。
@@ -106,6 +116,8 @@ impl Command {
     pub fn kind(&self) -> &'static str {
         match self {
             Command::Alloc { .. } => "alloc",
+            Command::AllocLayout { .. } => "alloc_layout",
+            Command::FreeLayout { .. } => "free_layout",
             Command::Free { .. } => "free",
             Command::Htod { .. } => "htod",
             Command::Dtoh { .. } => "dtoh",
@@ -138,6 +150,9 @@ pub enum Outcome {
     Bytes(Vec<u8>),
     /// 图 id(GraphEnd)。
     Graph(GraphId),
+    /// **复合分配的句柄**（AllocLayout）：`(arena id, 服务端解析好的布局)`。
+    /// 客户端只拿走 `arena` 与 `cap`；段的偏移**留在服务端账房**。
+    Arena(u64, crate::contract_vocab::ArenaManifest),
 }
 
 impl Outcome {
@@ -165,6 +180,17 @@ impl Outcome {
         }
     }
 
+    /// 取复合分配句柄。
+    pub fn into_arena(
+        self,
+        what: &str,
+    ) -> Result<(u64, crate::contract_vocab::ArenaManifest), ModelError> {
+        match self {
+            Outcome::Arena(id, m) => Ok((id, m)),
+            other => Err(mismatch(what, "Arena", &other)),
+        }
+    }
+
     /// 断言"无返回值"。
     pub fn into_done(self, what: &str) -> Result<(), ModelError> {
         match self {
@@ -180,6 +206,7 @@ impl Outcome {
             Outcome::Buf(_) => "Buf",
             Outcome::Bytes(_) => "Bytes",
             Outcome::Graph(_) => "Graph",
+            Outcome::Arena(..) => "Arena",
         }
     }
 }

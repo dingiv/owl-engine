@@ -21,6 +21,18 @@ use std::task::{Context, Poll, Waker};
 /// 无流字段:流路由是 server 内部策略(htod→H2D,launch/alloc/graph→
 /// COMPUTE,dtoh→D2H,sync 排空全部)。
 pub enum Command {
+    /// **复合分配申请**（2026-12-17）：声明段 → 服务端算偏移 + 分配 + 发 arena id。
+    AllocLayout {
+        total_hint: usize,
+        segs: Vec<owl_iface::contract_vocab::SegDecl>,
+        name: String,
+        ack: Ack<Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError>>,
+    },
+    /// **复合分配注销**（解绑 + 归还底层块）。
+    FreeLayout {
+        arena: u64,
+        ack: Ack<Result<(), ModelError>>,
+    },
     /// 图捕获开始(护栏见 state.rs graph_begin;捕获期仅 Launch/Alloc 放行)
     GraphBegin { ack: Ack<Result<(), ModelError>> },
     /// 图捕获结束(实例化 + 登记;空捕获窗拒绝)
@@ -420,6 +432,8 @@ impl Command {
             Self::LaunchJoin { .. } => "launch_join",
             Self::GraphDestroy { .. } => "graph_destroy",
             Self::Alloc { .. } => "alloc",
+            Self::AllocLayout { .. } => "alloc_layout",
+            Self::FreeLayout { .. } => "free_layout",
             Self::Htod { .. } => "htod",
             Self::MemsetZero { .. } => "memset_zero",
             Self::DeviceSmCount { .. } => "device_sm_count",
@@ -476,6 +490,8 @@ impl Command {
             Self::LaunchJoin { ack } => ack.created_at(),
             Self::GraphDestroy { ack, .. } => ack.created_at(),
             Self::Alloc { ack, .. } => ack.created_at(),
+            Self::AllocLayout { ack, .. } => ack.created_at(),
+            Self::FreeLayout { ack, .. } => ack.created_at(),
             Self::Htod { ack, .. } => ack.created_at(),
             Self::DeviceSmCount { ack } => ack.created_at(),
             Self::DeviceArch { ack } => ack.created_at(),
@@ -662,6 +678,22 @@ pub fn envelope_of(cmd: DeviceCommand, ack: Ack<Result<Outcome, ModelError>>) ->
     };
 
     match cmd {
+        DeviceCommand::AllocLayout {
+            total_hint,
+            segs,
+            name,
+        } => Command::AllocLayout {
+            total_hint,
+            segs,
+            name,
+            ack: ack.adapt(|r: Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError>| {
+                r.map(|(a, m)| owl_iface::Outcome::Arena(a, m))
+            }),
+        },
+        DeviceCommand::FreeLayout { arena } => Command::FreeLayout {
+            arena,
+            ack: ack.adapt(|r: Result<(), ModelError>| r.map(|()| owl_iface::Outcome::Done)),
+        },
         DeviceCommand::Alloc {
             dtype,
             elems,

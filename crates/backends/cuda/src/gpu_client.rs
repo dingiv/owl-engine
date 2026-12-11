@@ -905,6 +905,32 @@ impl DeviceClient for GpuClient {
         }
     }
 
+    /// **复合分配申请**（2026-12-17）：一条命令 → 服务端算布局、分配、发 arena id。
+    ///
+    /// 客户端只拿走 `(arena, manifest.cap)`；段偏移留在服务端账上
+    /// （这就是"客户端不可能算错偏移"的结构保证）。
+    async fn alloc_layout(
+        &mut self,
+        segs: &[owl_iface::contract_vocab::SegDecl],
+        total_hint: usize,
+        name: &str,
+    ) -> Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError> {
+        let segs = segs.to_vec();
+        let name = name.to_string();
+        self.submit(move |ack| Command::AllocLayout {
+            total_hint,
+            segs,
+            name,
+            ack,
+        })?
+        .await
+    }
+
+    async fn free_layout(&mut self, arena: u64) -> Result<(), ModelError> {
+        self.submit(move |ack| Command::FreeLayout { arena, ack })?
+            .await
+    }
+
     async fn memset_zero(&mut self, dst: &Bytes, len_bytes: usize) -> Result<(), ModelError> {
         let block = dst.id;
         self.submit(move |ack| Command::MemsetZero {

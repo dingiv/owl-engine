@@ -404,3 +404,129 @@ mod vram_account_tests {
         assert_eq!(a.live_bytes(), 0, "负值必须夹到 0(不返回巨大 u64)");
     }
 }
+
+// ============================================================================
+// `arena_layout!` —— 复合分配（arena）的**声明式**入口（2026-12-17）
+// ============================================================================
+//
+// 用法：
+// ```ignore
+// owl_iface::arena_layout! {
+//     pub struct VlmTurnArena {
+//         cos: F16 [rows, half] align 16 kind RowTable,
+//         sin: F16 [rows, half] align 16 kind RowTable,
+//         pos: F32 [rows] align 16 kind PosTable,
+//     }
+// }
+// let a = VlmTurnArena::alloc(face, "vlm-turn").await?;   // 服务端算偏移
+// kernel.arg(&a.cos.arg(Dtype::F16, 2)) …                  // 只有段号，没有偏移
+// ```
+//
+// 为什么是宏：**字段名 = 槽语义**（写错表名编译期就错），声明与申请在同一处，
+// 客户端从此不需要也不允许自己算偏移。
+#[macro_export]
+macro_rules! arena_layout {
+    (
+        $vis:vis struct $name:ident {
+            $(
+                $field:ident : $dtype:ident [ $($dim:expr),+ ] align $align:tt kind $kind:ident
+            ),+ $(,)?
+        }
+    ) => {
+        $vis struct $name {
+            $( pub $field: $crate::contract_vocab::Segment, )+
+        }
+
+        impl $name {
+            /// 段声明（顺序 = 字段声明顺序；服务端按此 bump 分配偏移）。
+            pub fn decls() -> Vec<$crate::contract_vocab::SegDecl> {
+                vec![
+                    $(
+                        $crate::contract_vocab::SegDecl::new(
+                            $crate::contract::Dtype::$dtype,
+                            1usize $( * $dim )+,
+                            $align,
+                            $crate::contract_vocab::SegKind::$kind,
+                        ),
+                    )+
+                ]
+            }
+
+            /// 申请：一条命令 → 服务端算布局、分配、发 arena id。
+            pub async fn alloc<F: $crate::contract::DeviceClient>(
+                face: &mut F,
+                name: &str,
+            ) -> Result<Self, $crate::contract::ModelError> {
+                let (arena, m) = face.alloc_layout(&Self::decls(), 0, name).await?;
+                Ok(Self::from_arena(arena, &m))
+            }
+
+            /// 由服务端回执构造句柄（段号 = 声明顺序的下标）。
+            pub fn from_arena(
+                arena: u64,
+                m: &$crate::contract_vocab::ArenaManifest,
+            ) -> Self {
+                let mut i: u32 = 0;
+                $(
+                    let $field = {
+                        debug_assert!(
+                            (i as usize) < m.segs.len(),
+                            concat!("arena 段数少于声明：缺 ", stringify!($field))
+                        );
+                        $crate::contract_vocab::Segment::new(arena, i)
+                    };
+                    i += 1;
+                )+
+                let _ = i;
+                Self { $( $field, )+ }
+            }
+
+            /// 段数（自证用）。
+            pub const N_SEGS: usize = 0 $( + { let _ = stringify!($field); 1 } )+;
+        }
+    };
+}
+
+#[cfg(test)]
+mod arena_macro_tests {
+    use crate::contract::Dtype;
+    use crate::contract_vocab::SegKind;
+
+    crate::arena_layout! {
+        struct DemoArena {
+            cos: F16 [819, 32] align 16 kind RowTable,
+            sin: F16 [819, 32] align 16 kind RowTable,
+            pos: F32 [305] align 16 kind PosTable,
+        }
+    }
+
+    /// 宏：声明 → `SegDecl[]`（元素数 = 形状乘积、dtype/kind/对齐如实）+ 段号顺序。
+    #[test]
+    fn macro_builds_decls_and_segments() {
+        let d = DemoArena::decls();
+        assert_eq!(d.len(), 3);
+        assert_eq!(d.len(), DemoArena::N_SEGS);
+        assert_eq!(d[0].dtype, Dtype::F16);
+        assert_eq!(d[0].count, 819 * 32);
+        assert_eq!(d[0].align, 16);
+        assert_eq!(d[0].kind, SegKind::RowTable);
+        assert_eq!(d[2].dtype, Dtype::F32);
+        assert_eq!(d[2].count, 305);
+        assert_eq!(d[2].kind, SegKind::PosTable);
+
+        let m = crate::contract_vocab::layout_manifest(0, &d).expect("布局合法");
+        let a = DemoArena::from_arena(7, &m);
+        assert_eq!((a.cos.arena, a.cos.seg), (7, 0));
+        assert_eq!(a.sin.seg, 1);
+        assert_eq!(a.pos.seg, 2);
+        // 句柄 → 实参：`Arg::Segment`，且 dtype/rank 随行
+        match a.pos.arg(Dtype::F32, 1) {
+            crate::contract_vocab::Arg::Segment {
+                arena, seg, dtype, ..
+            } => {
+                assert_eq!((arena, seg, dtype), (7, 2, Dtype::F32));
+            }
+            other => panic!("应为 Segment 实参，实得 {other:?}"),
+        }
+    }
+}

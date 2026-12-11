@@ -189,6 +189,19 @@ pub enum Arg {
         dtype: Dtype,
         rank: u8,
     },
+    /// **复合分配（arena）的一段**（2026-12-17）：
+    /// 身份 = `(arena, seg)` —— **协议里没有字节偏移**，偏移由服务端账房按
+    /// `alloc_layout` 时登记的 manifest 解析。
+    ///
+    /// 为什么要有这一档：把"一块地装多张表"的**布局**从客户端搬到服务端，
+    /// 客户端从此**不可能**自己算偏移、也就不可能"按 offset 0 读到隔壁表"
+    /// （2026-12-16 NaN 案的结构性根治）。
+    Segment {
+        arena: u64,
+        seg: u32,
+        dtype: Dtype,
+        rank: u8,
+    },
     U64(u64),
     I32(i32),
     F32(f32),
@@ -220,9 +233,9 @@ impl Arg {
     /// 块参的事实面(标量槽 = `None`)—— L3 事实面的**唯一读取口**
     pub const fn facts(&self) -> Option<(Dtype, u8)> {
         match self {
-            Arg::Block { dtype, rank, .. } | Arg::BlockSlice { dtype, rank, .. } => {
-                Some((*dtype, *rank))
-            }
+            Arg::Block { dtype, rank, .. }
+            | Arg::BlockSlice { dtype, rank, .. }
+            | Arg::Segment { dtype, rank, .. } => Some((*dtype, *rank)),
             _ => None,
         }
     }
@@ -231,8 +244,277 @@ impl Arg {
     pub const fn block_id(&self) -> Option<u64> {
         match self {
             Arg::Block { id, .. } | Arg::BlockSlice { id, .. } => Some(*id),
+            // arena 段：**客户端不知道块 id**（这是设计目标）⇒ None
             _ => None,
         }
+    }
+}
+
+// ============================================================================
+// § 复合分配（arena）的布局声明与校验（2026-12-17）
+// ============================================================================
+//
+// **设计目标**：客户端只声明"我要哪些段"，**偏移由服务端算**；发射时客户端交
+// `Arg::Segment{arena, seg}`，服务端按自己账上的 manifest 解析成 `va + off`。
+// 于是"读错表"这类错在协议上不可表达：没有 offset 可丢、没有默认 0 可兜。
+//
+// **申请期校验**（`layout_manifest`，纯函数，可单测）：
+//   ① 宽度：`len_bytes == count × dtype.size_bytes()`（不许溢出）
+//   ② 对齐：`off % align == 0`
+//   ③ 不重叠：按声明顺序 bump（天然不重叠；显式 off 档另行校验）
+//   ④ 覆盖：`Σ len + 对齐填充 ≤ cap`
+//   ⑤ 总长：`cap ≤ total_hint`（hint = 0 表示由 manifest 定）
+
+/// 段的**语义标签**：服务端可据它挡住"把 A 表塞进 B 槽"（地址层抓不到的那层）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SegKind {
+    /// 无特别语义（通用字节/缓冲）
+    Generic = 0,
+    /// 行表：`[rows, width]`（cos/sin 这类）
+    RowTable = 1,
+    /// token → 行号/索引表
+    TokenIdx = 2,
+    /// 位置表（pos，f32）
+    PosTable = 3,
+    /// KV 槽表
+    SlotTable = 4,
+    /// 物理页表
+    PageTable = 5,
+}
+
+impl SegKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            SegKind::Generic => "generic",
+            SegKind::RowTable => "row-table",
+            SegKind::TokenIdx => "token-idx",
+            SegKind::PosTable => "pos-table",
+            SegKind::SlotTable => "slot-table",
+            SegKind::PageTable => "page-table",
+        }
+    }
+}
+
+/// 一段的**声明**（客户端只给这些；偏移由服务端回填）。
+#[derive(Clone, Copy, Debug)]
+pub struct SegDecl {
+    pub dtype: Dtype,
+    /// 元素数
+    pub count: usize,
+    /// 字节对齐（8/16/…；1 = 不要求）
+    pub align: usize,
+    pub kind: SegKind,
+}
+
+impl SegDecl {
+    pub const fn new(dtype: Dtype, count: usize, align: usize, kind: SegKind) -> Self {
+        SegDecl {
+            dtype,
+            count,
+            align,
+            kind,
+        }
+    }
+}
+
+/// 一段的**解析结果**（服务端账房持有）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegEntry {
+    pub off_bytes: u64,
+    pub len_bytes: u64,
+    pub dtype: Dtype,
+    pub kind: SegKind,
+}
+
+/// 一次复合分配的布局（服务端账房持有；客户端只会拿到 `(arena, cap)`）。
+#[derive(Clone, Debug, Default)]
+pub struct ArenaManifest {
+    pub cap: usize,
+    pub segs: Vec<SegEntry>,
+}
+
+/// 申请期校验 + 布局（**纯函数**；`total_hint = 0` ⇒ 由 manifest 定）。
+///
+/// 失败 = 布局非法（不静默钳制，不四舍五入）。
+pub fn layout_manifest(
+    total_hint: usize,
+    decls: &[SegDecl],
+) -> Result<ArenaManifest, String> {
+    if decls.is_empty() {
+        return Err("arena 布局：段数 0（空分配无意义；要空块请用 alloc）".into());
+    }
+    let mut cur: u64 = 0;
+    let mut segs = Vec::with_capacity(decls.len());
+    for (i, d) in decls.iter().enumerate() {
+        let esz = d.dtype.size_bytes();
+        if esz == 0 {
+            return Err(format!("arena 布局：段 {i} dtype {:?} 宽度 0", d.dtype));
+        }
+        if d.count == 0 {
+            return Err(format!("arena 布局：段 {i} 元素数 0（{}）", d.kind.name()));
+        }
+        let len = (d.count as u64)
+            .checked_mul(esz as u64)
+            .ok_or_else(|| format!("arena 布局：段 {i} 字节数溢出"))?;
+        let align = d.align.max(1) as u64;
+        if !align.is_power_of_two() {
+            return Err(format!("arena 布局：段 {i} 对齐 {align} 不是 2 的幂"));
+        }
+        let off = cur.next_multiple_of(align);
+        cur = off
+            .checked_add(len)
+            .ok_or_else(|| format!("arena 布局：段 {i} 尾址溢出"))?;
+        segs.push(SegEntry {
+            off_bytes: off,
+            len_bytes: len,
+            dtype: d.dtype,
+            kind: d.kind,
+        });
+    }
+    if total_hint != 0 && cur > total_hint as u64 {
+        return Err(format!(
+            "arena 布局：manifest 需要 {cur} B > 给定上限 {total_hint} B"
+        ));
+    }
+    Ok(ArenaManifest {
+        cap: cur as usize,
+        segs,
+    })
+}
+
+/// **客户端的段句柄**：`(arena, seg)` —— 只有身份，**没有偏移**。
+///
+/// 用法（见 `arena_layout!` 宏）：申请一次 arena，字段就是这些句柄；
+/// 发射时 `seg.arg(dtype, rank)` 直接变成 `Arg::Segment`，服务端解析成 `va+off`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub arena: u64,
+    pub seg: u32,
+}
+
+impl Segment {
+    pub const fn new(arena: u64, seg: u32) -> Self {
+        Segment { arena, seg }
+    }
+
+    /// 变成发射实参（dtype/rank = 该视图的事实面；与 `Arg::Block` 同口径）。
+    pub const fn arg(&self, dtype: Dtype, rank: u8) -> Arg {
+        Arg::Segment {
+            arena: self.arena,
+            seg: self.seg,
+            dtype,
+            rank,
+        }
+    }
+}
+
+/// **申请期段解析**（纯函数；server 账房调用，客户端不碰）。
+///
+/// 三条校验：段号在域、dtype 与声明一致、`off+len ≤ cap`。
+/// 失败文案带 `kind`（可行动：能一眼看出"把 A 表塞进 B 槽"）。
+pub fn resolve_seg(
+    manifest: &ArenaManifest,
+    seg: u32,
+    dtype: Dtype,
+) -> Result<(u64, u64, SegKind), String> {
+    let idx = seg as usize;
+    let s = manifest
+        .segs
+        .get(idx)
+        .ok_or_else(|| format!("段号 {seg} 越界（共 {} 段）", manifest.segs.len()))?;
+    if s.dtype != dtype {
+        return Err(format!(
+            "段 {seg}({}) dtype 不符：声明 {:?}，实参 {:?}",
+            s.kind.name(),
+            s.dtype,
+            dtype
+        ));
+    }
+    let end = s
+        .off_bytes
+        .checked_add(s.len_bytes)
+        .ok_or_else(|| format!("段 {seg} 尾址溢出"))?;
+    if end > manifest.cap as u64 {
+        return Err(format!(
+            "段 {seg} 越界：off={} len={} > cap={}",
+            s.off_bytes, s.len_bytes, manifest.cap
+        ));
+    }
+    Ok((s.off_bytes, s.len_bytes, s.kind))
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+
+    fn decl(dt: Dtype, count: usize, align: usize, kind: SegKind) -> SegDecl {
+        SegDecl::new(dt, count, align, kind)
+    }
+
+    /// 布局：对齐填充正确、段不重叠、总长 = 末尾。
+    #[test]
+    fn layout_packs_with_alignment() {
+        let m = layout_manifest(
+            0,
+            &[
+                decl(Dtype::F32, 305, 16, SegKind::PosTable),
+                decl(Dtype::F16, 819 * 32, 16, SegKind::RowTable),
+                decl(Dtype::F32, 305, 1, SegKind::TokenIdx),
+            ],
+        )
+        .expect("布局应合法");
+        // 段 0: 0..1220（f32×305），段 1 对齐 16 ⇒ off 1220→1232
+        assert_eq!(m.segs[0].off_bytes, 0);
+        assert_eq!(m.segs[0].len_bytes, 1220);
+        assert_eq!(m.segs[1].off_bytes, 1232);
+        assert_eq!(m.segs[1].len_bytes, 819 * 32 * 2);
+        assert_eq!(m.segs[2].off_bytes, 1232 + 819 * 32 * 2);
+        assert!(m.segs.windows(2).all(|w| w[0].off_bytes + w[0].len_bytes <= w[1].off_bytes));
+        assert_eq!(m.cap, 1232 + 819 * 32 * 2 + 1220);
+    }
+
+    /// 上限不足 / 空布局 / 非 2 的幂对齐 / 零元素 ⇒ 全部**响亮拒**。
+    #[test]
+    fn layout_rejects_bad_decls() {
+        assert!(layout_manifest(0, &[]).is_err(), "空布局必须拒");
+        assert!(
+            layout_manifest(100, &[decl(Dtype::F32, 64, 1, SegKind::Generic)]).is_err(),
+            "超过给定上限必须拒"
+        );
+        assert!(
+            layout_manifest(0, &[decl(Dtype::F32, 4, 3, SegKind::Generic)]).is_err(),
+            "非 2 的幂对齐必须拒"
+        );
+        assert!(
+            layout_manifest(0, &[decl(Dtype::F32, 0, 8, SegKind::Generic)]).is_err(),
+            "零元素段必须拒"
+        );
+    }
+
+    /// 段解析：正常通过；越界/错 dtype **必须**报错（这是"错表"的护栏）。
+    #[test]
+    fn resolve_seg_checks_domain_and_dtype() {
+        let m = layout_manifest(
+            0,
+            &[
+                decl(Dtype::F16, 819 * 32, 16, SegKind::RowTable),
+                decl(Dtype::F32, 305, 16, SegKind::PosTable),
+            ],
+        )
+        .expect("布局应合法");
+        // 段 0：cos 表
+        let (off, len, kind) = resolve_seg(&m, 0, Dtype::F16).expect("段 0 应通过");
+        assert_eq!((off, len, kind), (0, 819 * 32 * 2, SegKind::RowTable));
+        // 段 1：pos 表
+        let (off1, len1, _) = resolve_seg(&m, 1, Dtype::F32).expect("段 1 应通过");
+        assert_eq!(off1, 819 * 32 * 2);
+        assert_eq!(len1, 1220);
+        // 段号越界
+        assert!(resolve_seg(&m, 2, Dtype::F32).is_err());
+        // **dtype 不符**（把 f16 表当 f32 用 ⇒ 正是"错表"的一种）
+        let e = resolve_seg(&m, 0, Dtype::F32).expect_err("dtype 不符必须拒");
+        assert!(e.contains("dtype"), "错误文案要能行动：{e}");
     }
 }
 

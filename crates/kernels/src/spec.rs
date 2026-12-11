@@ -1035,7 +1035,8 @@ fn type_name(p: &Param) -> &'static str {
 /// 线槽 → 词表 token
 fn arg_token(a: &Arg) -> &'static str {
     match a {
-        Arg::Block { .. } | Arg::BlockSlice { .. } => "T",
+        // arena 段在**线格式里也是块参**（服务端把它解析成 va+off）⇒ token 同 "T"
+        Arg::Block { .. } | Arg::BlockSlice { .. } | Arg::Segment { .. } => "T",
         Arg::U64(_) => "sz",
         Arg::I32(_) => "i32",
         Arg::F32(_) => "f32",

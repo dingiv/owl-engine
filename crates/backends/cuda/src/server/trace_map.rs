@@ -31,6 +31,8 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
             .collect()
     };
     match cmd {
+        Command::AllocLayout { total_hint, .. } => E::new("alloc_layout", "").bytes(*total_hint),
+        Command::FreeLayout { .. } => E::new("free_layout", ""),
         Command::HtodRaw { stream, .. } => E::new("htod_raw", stream_label(*stream)),
         // 控制面（无块、无数据流）：pin 页表
         Command::HostRegister { .. } => E::new("host_register", ""),

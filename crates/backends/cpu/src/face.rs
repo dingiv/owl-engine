@@ -445,6 +445,12 @@ impl DeviceClient for CpuFace {
             )));
         }
         match cmd {
+            // **复合分配**：CPU 面（对拍/单测）不实现 ⇒ 响亮拒（不静默省略）。
+            owl_iface::Command::AllocLayout { .. } | owl_iface::Command::FreeLayout { .. } => {
+                return Err(ModelError::Msg(
+                    "CPU face 不支持 arena（alloc_layout/free_layout）".into(),
+                ))
+            }
             C::Alloc {
                 dtype,
                 elems,
@@ -821,6 +827,14 @@ impl DeviceClient for CpuFace {
                         .cloned()
                         .ok_or(ModelError::DeadBlock { id: *id })?,
                 ),
+                // **arena 段**：CPU 面（对拍/单测）不实现复合分配 ⇒ **响亮拒**，
+                // 不静默当整块（否则 CPU 与 CUDA 数值面会出现"看不见的分叉"）。
+                Arg::Segment { arena, seg, .. } => {
+                    return Err(ModelError::Msg(format!(
+                        "CPU face 不支持 arena 段（arena={arena} seg={seg}）：\
+                         该路径只能在 CUDA face 上跑"
+                    )))
+                }
                 Arg::BlockSlice {
                     id,
                     byte_offset,

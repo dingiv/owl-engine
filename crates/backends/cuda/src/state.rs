@@ -994,6 +994,15 @@ impl GraphRefs {
     }
 }
 
+/// **arena 账项**（复合分配：一块设备内存 + 布局 manifest）。
+pub(super) struct ArenaEntry {
+    /// 底层块 id（服务端账房里的普通块）
+    pub(super) block: u64,
+    /// 容量字节（= manifest.cap）
+    pub(super) bytes: usize,
+    pub(super) manifest: owl_iface::contract::ArenaManifest,
+}
+
 pub(super) struct GpuCtx {
     pub ctx: Arc<CudaContext>,
     /// 诊断/调优选项(入口显式传入;显式依赖律)
@@ -1040,6 +1049,11 @@ pub(super) struct GpuCtx {
     next_graph: GraphId,
     /// 块账房:id → 块条目(账长/账本身份/dtype/shape)
     blocks: HashMap<u64, BlockEntry>,
+    /// **复合分配（arena）账**（2026-12-17）：`arena → (块, 布局 manifest)`。
+    /// 段的身份 = `(arena, seg)`，偏移由本账解析（客户端从不持有偏移）。
+    arenas: HashMap<u64, ArenaEntry>,
+    /// arena id 发号（单调不复用）
+    arena_next: u64,
     /// **已回收块墓碑**(id → 名字/字节;仅诊断)。
     ///
     /// 用途唯一:块被回收后又被解析(`DeadBlock`)时,回答「它生前是谁」——
@@ -1462,6 +1476,8 @@ impl GpuCtx {
             logged_graph_streams: std::collections::HashSet::new(),
             next_graph: 1,
             blocks: HashMap::new(),
+            arenas: HashMap::new(),
+            arena_next: 1,
             retired: std::collections::VecDeque::new(),
             d2h_srcs: std::collections::HashSet::new(),
             route_readers: std::collections::HashMap::new(),
@@ -2730,6 +2746,77 @@ impl GpuCtx {
                 }
             }
         }
+    }
+
+    // ========================================================================
+    // **复合分配（arena）**：`alloc_layout` 申请 → `Arg::Segment` 解析（2026-12-17）
+    // ========================================================================
+    //
+    // 为什么放在 server 账上：客户端只该知道"我要哪些段"，**偏移是服务端的私事**。
+    // 段身份 = `(arena, seg)`；解析时做三条廉价校验（发射期）：
+    //   ① arena 在账；② `seg < manifest.len()`；③ `dtype` 与声明一致
+    //     （`off + len ≤ bytes` 由 manifest 构造期保证，这里再断言一次）。
+    // 失败 = 不发核，返回可行动错误（带 arena/seg/kind）。
+
+    /// 登记一次 arena（块已分配）。返回 arena id。
+    pub(super) fn arena_bind(&mut self, block: u64, manifest: owl_iface::contract::ArenaManifest) -> u64 {
+        let id = self.arena_next;
+        self.arena_next += 1;
+        let bytes = manifest.cap;
+        self.arenas.insert(
+            id,
+            ArenaEntry {
+                block,
+                bytes,
+                manifest,
+            },
+        );
+        id
+    }
+
+    /// 注销 arena（**不发 free**：块由调用方按既定路径归还）。
+    pub(super) fn arena_unbind(&mut self, arena: u64) -> Option<ArenaEntry> {
+        self.arenas.remove(&arena)
+    }
+
+    /// `(arena, seg)` → `(块 id, 字节偏移)`；三条发射期校验在此。
+    pub(super) fn arena_resolve(
+        &self,
+        arena: u64,
+        seg: u32,
+        dtype: owl_iface::contract::Dtype,
+    ) -> Result<(u64, u64), ModelError> {
+        let e = self.arenas.get(&arena).ok_or_else(|| {
+            ModelError::Msg(format!(
+                "[arena] 未知 arena {arena}（未申请/已注销）⇒ 拒绝发射"
+            ))
+        })?;
+        let idx = seg as usize;
+        let s = e.manifest.segs.get(idx).ok_or_else(|| {
+            ModelError::Msg(format!(
+                "[arena] arena {arena} 段号 {seg} 越界（共 {} 段）⇒ 拒绝发射",
+                e.manifest.segs.len()
+            ))
+        })?;
+        if s.dtype != dtype {
+            return Err(ModelError::Msg(format!(
+                "[arena] arena {arena} 段 {seg}({}) dtype 不符：声明 {:?}，实参 {:?}",
+                s.kind.name(),
+                s.dtype,
+                dtype
+            )));
+        }
+        let end = s
+            .off_bytes
+            .checked_add(s.len_bytes)
+            .ok_or_else(|| ModelError::Msg(format!("[arena] arena {arena} 段 {seg} 尾址溢出")))?;
+        if end > e.bytes as u64 {
+            return Err(ModelError::Msg(format!(
+                "[arena] arena {arena} 段 {seg} 越界：off={} len={} > cap={}",
+                s.off_bytes, s.len_bytes, e.bytes
+            )));
+        }
+        Ok((e.block, s.off_bytes))
     }
 
     /// **块账按名清单**(OOM dump 的"谁占着"面;2026-10-16)。
