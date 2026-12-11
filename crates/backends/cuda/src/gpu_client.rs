@@ -931,6 +931,82 @@ impl DeviceClient for GpuClient {
             .await
     }
 
+    /// **写 arena 段**（2026-12-17）：段基址在服务端账上 ⇒ 客户端只给段内偏移。
+    async fn write_seg(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: owl_iface::contract::Dtype,
+        data: Vec<u8>,
+    ) -> Result<(), ModelError> {
+        let sid = STREAM_COMPUTE as u8;
+        self.submit(move |ack| Command::WriteSeg {
+            arena,
+            seg,
+            off_bytes,
+            dtype,
+            data,
+            stream: sid,
+            ack,
+        })?
+        .await
+    }
+
+    /// **记账式写段**（回执挂 `pending_writes`）：与 `write_bytes_on_queued`
+    /// 同一条纪律 —— 同流 FIFO 已结构性保序，回执只用于“捞错误 + 归还码头”。
+    fn write_seg_queued(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: owl_iface::contract::Dtype,
+        data: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
+    {
+        let sid = STREAM_COMPUTE as u8;
+        let fut = self.submit(move |ack| Command::WriteSeg {
+            arena,
+            seg,
+            off_bytes,
+            dtype,
+            data,
+            stream: sid,
+            ack,
+        });
+        async move {
+            let fut = fut?;
+            self.pending_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Box::pin(async move { fut.await.map(|_| ()) }));
+            Ok(())
+        }
+    }
+
+    /// **批量写段**（2026-12-17）：一条命令 = 一个流回调（单写 19 条 ≈ +9ms/chunk）。
+    fn write_segs_queued(
+        &mut self,
+        writes: &[owl_iface::contract_vocab::SegWrite],
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
+    {
+        let writes = writes.to_vec();
+        let sid = STREAM_COMPUTE as u8;
+        let fut = self.submit(move |ack| Command::WriteSegs {
+            writes,
+            stream: sid,
+            ack,
+        });
+        async move {
+            let fut = fut?;
+            self.pending_writes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Box::pin(async move { fut.await.map(|_| ()) }));
+            Ok(())
+        }
+    }
+
     async fn memset_zero(&mut self, dst: &Bytes, len_bytes: usize) -> Result<(), ModelError> {
         let block = dst.id;
         self.submit(move |ack| Command::MemsetZero {

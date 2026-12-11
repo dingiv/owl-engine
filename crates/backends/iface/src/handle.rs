@@ -1582,6 +1582,57 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.write_bytes_on_queued(stream, dst, offset_bytes, data)
     }
 
+    /// **复合分配申请/注销 + 写段**（2026-12-17）：三条都**透传内层**。
+    ///
+    /// 为什么必须显式转：`DeviceHandle` 是引擎侧唯一的 `DeviceClient` 门面 ——
+    /// 漏一条就退化成 trait 缺省的「此后端未实现」（实测：首请求 500
+    /// `alloc_layout: 此后端未实现`，而 GpuClient 明明有实现）。
+    /// 这里**不做** store 账（arena 块是引擎自管的短期缓冲，见 `pending_chunk_arenas`）。
+    fn alloc_layout(
+        &mut self,
+        segs: &[crate::contract_vocab::SegDecl],
+        total_hint: usize,
+        name: &str,
+    ) -> impl Future<
+        Output = Result<(u64, crate::contract_vocab::ArenaManifest), ModelError>,
+    > + Send {
+        self.inner.alloc_layout(segs, total_hint, name)
+    }
+
+    fn free_layout(&mut self, arena: u64) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.free_layout(arena)
+    }
+
+    fn write_seg(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: Dtype,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.write_seg(arena, seg, off_bytes, dtype, data)
+    }
+
+    fn write_seg_queued(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: Dtype,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner
+            .write_seg_queued(arena, seg, off_bytes, dtype, data)
+    }
+
+    fn write_segs_queued(
+        &mut self,
+        writes: &[crate::contract_vocab::SegWrite],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.write_segs_queued(writes)
+    }
+
     /// **块内字节写入（指定流）透传**（2026-12-16）：GPU 面实现 = 单条
     /// `HtodChunk`（同流 FIFO，无额外回执等待）。
     fn write_bytes_on(

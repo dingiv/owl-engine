@@ -520,57 +520,195 @@ impl GpuServer {
         stream_id: u8,
         ack: Ack<Result<(), ModelError>>,
     ) {
-        let stream = match self.ctx().stream(stream_id as u64) {
-            Ok(s) => s.clone(),
-            Err(e) => return ack.send(Err(e)),
-        };
-        let mut ack = Some(ack);
         // 边界校验(2026-10-15 补口):write_block 是 decode 每步高频小写路径,
         // 越界会静默落邻块(设备内无保护)
         if let Err(e) = self
             .ctx()
             .check_range(block, offset_bytes, data.len(), "htod-chunk")
         {
-            return ack.take().unwrap().send(Err(e));
+            return ack.send(Err(e));
         }
+        self.handle_block_write(block, offset_bytes, data, stream_id, ack);
+    }
+
+    /// **写 arena 段**（2026-12-17）：`(arena, seg)` → 服务端账上解析成
+    /// `块 + 段基址`，再走与 `HtodChunk` **同一条**搬运/回报路径。
+    ///
+    /// 与 `handle_htod_chunk` 的差别只在“边界校验”的口径：客户端拿不到块 id，
+    /// 所以校验的是**段内**范围（服务端权威），而不是块内范围。
+    pub(super) fn handle_write_seg(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: owl_iface::contract::Dtype,
+        data: Vec<u8>,
+        stream_id: u8,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        let (block, abs_off) = match self.ctx().arena_seg_write_range(
+            arena,
+            seg,
+            off_bytes,
+            dtype,
+            data.len(),
+        ) {
+            Ok(v) => v,
+            Err(e) => return ack.send(Err(e)),
+        };
+        let abs_off = usize::try_from(abs_off)
+            .map_err(|_| {
+                ModelError::Msg(format!("[arena] write_seg: 段内绝对偏移 {abs_off} 超出 usize"))
+            })
+            .and_then(|v| Ok::<usize, ModelError>(v));
+        // **取证探针**（`OWL_ARENA_TRACE=1`，2026-12-17）：段写到哪块/哪个偏移/
+        // 头部值。零行为影响（只读 env + 打印），用于"表到底进没进去"的定位。
+        if std::env::var_os("OWL_ARENA_TRACE").is_some() {
+            let abs_dbg = match &abs_off {
+                Ok(v) => format!("{v}"),
+                Err(e) => format!("<{e}>"),
+            };
+            let head: Vec<String> = data
+                .chunks_exact(4)
+                .take(3)
+                .map(|c| format!("{:?}", f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect();
+            eprintln!(
+                "[arena-write] arena={arena} seg={seg} dtype={dtype:?} block={block} \
+                 abs={abs_dbg} len={} head={head:?}",
+                data.len()
+            );
+        }
+        match abs_off {
+            Ok(o) => self.handle_block_write(block, o, data, stream_id, ack),
+            Err(e) => ack.send(Err(e)),
+        }
+    }
+
+    /// **批量写段**（2026-12-17）：一条命令 + **一个**流回调。
+    ///
+    /// 全部先解析+校验（fail fast：一个错整批拒，不做半批），再**一块 staging**
+    /// 装全部 payload（一次码头池取租约），逐段 `memcpy_htod_async`，最后**一个**
+    /// `notify` 收尾（归还码头 + 回执）。
+    ///
+    /// 为什么必须合：每个 `notify` = `cuStreamAddCallback`，会让驱动**提前冲刷**
+    /// 提交队列 —— 19 张表/ chunk ⇒ 19 个回调 ⇒ 实测 **+9 ms/chunk**（−7% 吞吐）。
+    pub(super) fn handle_write_segs(
+        &mut self,
+        writes: Vec<owl_iface::contract_vocab::SegWrite>,
+        stream_id: u8,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        let mut items: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(writes.len());
+        for w in writes {
+            if w.bytes.is_empty() {
+                continue; // 空表 = 本步不用该段（`max(1)` 占位）
+            }
+            let (block, abs_off) = match self.ctx().arena_seg_write_range(
+                w.arena,
+                w.seg,
+                w.off_bytes,
+                w.dtype,
+                w.bytes.len(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return ack.send(Err(e)),
+            };
+            let abs = match usize::try_from(abs_off) {
+                Ok(v) => v,
+                Err(_) => {
+                    return ack.send(Err(ModelError::Msg(format!(
+                        "[arena] write_segs: 段内绝对偏移 {abs_off} 超出 usize"
+                    ))))
+                }
+            };
+            items.push((block, abs, w.bytes));
+        }
+        self.handle_block_writes(items, stream_id, ack);
+    }
+
+    /// **单条块内字节写**（`HtodChunk` 的入口；批量体见 `handle_block_writes`）。
+    fn handle_block_write(
+        &mut self,
+        block: u64,
+        offset_bytes: usize,
+        data: Vec<u8>,
+        stream_id: u8,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        self.handle_block_writes(vec![(block, offset_bytes, data)], stream_id, ack);
+    }
+
+    /// **块内字节写的唯一实现**（`HtodChunk` / `WriteSeg` / `WriteSegs` 共用）。
+    ///
+    /// 调用方已完成**边界校验**（块内 / 段内），本函数只担保：
+    /// 清零序 → 码头池化（**一块装全部**）→ 同流异步拷贝 → **一个**回调收尾。
+    fn handle_block_writes(
+        &mut self,
+        items: Vec<(u64, usize, Vec<u8>)>,
+        stream_id: u8,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        if items.is_empty() {
+            return ack.send(Ok(()));
+        }
+        let stream = match self.ctx().stream(stream_id as u64) {
+            Ok(s) => s.clone(),
+            Err(e) => return ack.send(Err(e)),
+        };
+        let mut ack = Some(ack);
         // **清零序**(2026-10-16):见 try_htod 注(写前等该块 memset;
         // 2026-10-17:等待的**落点流 = 命令自述流**)
-        if let Err(e) = self.ctx_mut().wait_zeroing(block, stream_id as u64) {
-            return ack.take().unwrap().send(Err(e));
+        for (block, _, _) in &items {
+            if let Err(e) = self.ctx_mut().wait_zeroing(*block, stream_id as u64) {
+                return ack.take().unwrap().send(Err(e));
+            }
         }
-        let dptr_base = match self.ctx().block_ptr(block, &stream) {
-            Ok((p, _)) => p,
-            Err(e) => return ack.take().unwrap().send(Err(e)),
-        };
-        // 码头池化(S1,2026-09-30):write_block 是 decode 每步 5 连发的
-        // 高频小写路径,per-call malloc_host/Free 实测 ~3.3ms/次(与
-        // try_htod 09-26 同病史;池 = PinnedPool,take>=len / finish 归还)
+        let total: usize = items.iter().map(|(_, _, d)| d.len()).sum();
         let mut staging: Box<dyn owl_iface::contract::PinnedRegion + Send> =
-            match self.pool.take(data.len()) {
+            match self.pool.take(total) {
                 Some(b) => b,
-                None => match Staging::alloc(data.len(), "htod_chunk") {
+                None => match Staging::alloc(total, "htod_chunk") {
                     Ok(s) => Box::new(s),
                     Err(e) => return ack.take().unwrap().send(Err(e)),
                 },
             };
-        staging.slice_bytes_mut()[..data.len()].copy_from_slice(&data);
-        unsafe {
-            memcpy_htod_async(
-                dptr_base + (offset_bytes as u64),
-                &staging.as_bytes()[..data.len()],
-                stream.cu_stream(),
-            )
-        }
-        .map_err(|e| ModelError::Msg(format!("htod chunk async: {e:?}")))
-        .map(|_| ())
-        .map_err(|e| {
-            if let Some(a) = ack.take() {
-                a.send(Err(e));
+        // 全部 payload 铺进同一块码头（一次租约、一个回调）
+        {
+            let dst = staging.slice_bytes_mut();
+            let mut off = 0usize;
+            for (_, _, data) in &items {
+                dst[off..off + data.len()].copy_from_slice(data);
+                off += data.len();
             }
-        })
-        .err();
+            debug_assert_eq!(off, total);
+        }
+        let bytes = staging.as_bytes();
+        let mut src_off = 0usize;
+        for (block, offset_bytes, data) in &items {
+            let dptr_base = match self.ctx().block_ptr(*block, &stream) {
+                Ok((p, _)) => p,
+                Err(e) => return ack.take().unwrap().send(Err(e)),
+            };
+            let src = &bytes[src_off..src_off + data.len()];
+            src_off += data.len();
+            unsafe {
+                memcpy_htod_async(
+                    dptr_base + (*offset_bytes as u64),
+                    src,
+                    stream.cu_stream(),
+                )
+            }
+            .map_err(|e| ModelError::Msg(format!("htod chunk async: {e:?}")))
+            .map(|_| ())
+            .map_err(|e| {
+                if let Some(a) = ack.take() {
+                    a.send(Err(e));
+                }
+            })
+            .err();
+        }
         // 码头随 finish 存活至搬运完成后归还池(派发线程执行);ack 住 cell
-        // (同上:旧 `ack.take().unwrap()` 在 notify 失败路径必 panic)
         let ack_cell = std::sync::Arc::new(std::sync::Mutex::new(ack.take()));
         let pool = self.pool.clone();
         let cell = ack_cell.clone();

@@ -21,6 +21,7 @@ use owl_iface::contract::{
     Arg, BlockLedgerRow, Bytes, DeviceClient, Dtype, GraphId, KernelSource, LaunchMsg, ModelError,
     UpChunk,
 };
+use owl_iface::contract_vocab::SegDecl;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -113,9 +114,24 @@ impl Recorded {
     }
 }
 
+/// CPU 面的 arena：**每段一个值块**。
+///
+/// 为什么不是“一块多段”的真镜像：CPU 面的值平面恒 f32（一槽一元素），混合 dtype
+/// 的段无法共用同一块 f32 存储（f16 段的字节偏移除不尽 4）。按段各分一块 ⇒
+/// 语义等价（段内偏移恒 0）、**接口同一套**、且 `Arg::Segment` 的解析面能真跑
+/// 起来（CPU 面是装载/账/搬运的对拍后端，不是“不支持就拒”的旁路）。
+struct CpuArena {
+    /// 段号 → 值块 id（与 `manifest.segs` 同序）
+    blocks: Vec<u64>,
+    manifest: owl_iface::contract_vocab::ArenaManifest,
+}
+
 /// CPU 后端(与 GPU server 同一契约;测试/对拍/CPU 推理路径)
 pub struct CpuFace {
     blocks: HashMap<u64, Value>,
+    /// **复合分配账**（2026-12-17）：arena id → 段块表
+    arenas: HashMap<u64, CpuArena>,
+    arena_next: u64,
     next: u64,
     /// **归还记账面**(2026-10-15 段求值 P0):`free` 的 id 顺序入账。
     /// 语义:CPU 面**不真焚数据**(存量用例依赖"free 后仍可读"),但把"谁被归还"
@@ -159,6 +175,8 @@ impl CpuFace {
     pub fn new() -> Self {
         Self {
             blocks: HashMap::new(),
+            arenas: HashMap::new(),
+            arena_next: 1,
             next: 1,
             freed: Vec::new(),
             declared: HashMap::new(),
@@ -277,6 +295,87 @@ impl CpuFace {
             )));
         }
         Ok(off..off + slots)
+    }
+
+    /// **arena 段 → 值块**（读侧，2026-12-17）：`(arena, seg)` + 视图 dtype →
+    /// 段块 id。三条校验与 CUDA 面 `arena_resolve` 同源（段号在域 / dtype 一致）。
+    fn arena_seg_block(&self, arena: u64, seg: u32, dtype: Dtype) -> Result<u64, ModelError> {
+        let a = self
+            .arenas
+            .get(&arena)
+            .ok_or_else(|| ModelError::Msg(format!("CPU arena: 未知 arena {arena}")))?;
+        owl_iface::contract_vocab::resolve_seg(&a.manifest, seg, dtype)
+            .map_err(|e| ModelError::Msg(format!("CPU arena {arena}: {e}")))?;
+        a.blocks
+            .get(seg as usize)
+            .copied()
+            .ok_or_else(|| ModelError::Msg(format!("CPU arena {arena}: 段块表缺段 {seg}")))
+    }
+
+    /// **arena 段的写目标**（2026-12-17）：段内偏移 → `(值块 id, 元素偏移)`。
+    /// 校验口径 = dtype 一致 / 按元素宽对齐 / `off+len ≤ 段长`（与 CUDA 面
+    /// `arena_seg_write_range` 逐条同源）。
+    fn arena_write_target(
+        &self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: Dtype,
+        len_bytes: usize,
+    ) -> Result<(u64, usize), ModelError> {
+        let a = self
+            .arenas
+            .get(&arena)
+            .ok_or_else(|| ModelError::Msg(format!("CPU arena: 未知 arena {arena}")))?;
+        let (_, seg_len, kind) = owl_iface::contract_vocab::resolve_seg(&a.manifest, seg, dtype)
+            .map_err(|e| ModelError::Msg(format!("CPU arena {arena}: {e}")))?;
+        let esz = dtype.size_bytes();
+        if esz == 0 || !off_bytes.is_multiple_of(esz) || !len_bytes.is_multiple_of(esz) {
+            return Err(ModelError::Msg(format!(
+                "CPU arena {arena} 段 {seg}({})：未按元素宽 {esz} 对齐（off={off_bytes} len={len_bytes}）",
+                kind.name()
+            )));
+        }
+        if off_bytes as u64 + len_bytes as u64 > seg_len {
+            return Err(ModelError::Msg(format!(
+                "CPU arena {arena} 段 {seg}({})：段内越界（{off_bytes}+{len_bytes} > {seg_len}）",
+                kind.name()
+            )));
+        }
+        let block = a
+            .blocks
+            .get(seg as usize)
+            .copied()
+            .ok_or_else(|| ModelError::Msg(format!("CPU arena {arena}: 段块表缺段 {seg}")))?;
+        Ok((block, off_bytes / esz))
+    }
+
+    /// **写段落地**（CPU 面；`WriteSeg`/`WriteSegs` 共用一条实现）。
+    fn apply_write_seg(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: Dtype,
+        bytes: &[u8],
+    ) -> Result<(), ModelError> {
+        if bytes.is_empty() {
+            return Ok(()); // 空表 = 本步不用该段（与 GPU 面同义）
+        }
+        let (block, off_elems) = self.arena_write_target(arena, seg, off_bytes, dtype, bytes.len())?;
+        let n = bytes.len() / dtype.size_bytes().max(1);
+        let v = self
+            .blocks
+            .get_mut(&block)
+            .ok_or(ModelError::DeadBlock { id: block })?;
+        let total = v.f32.len();
+        let dst = v.f32.get_mut(off_elems..off_elems + n).ok_or_else(|| {
+            ModelError::Msg(format!(
+                "write_seg(CPU): 块 {block} 越界（{off_elems}..{} > {total}）",
+                off_elems + n
+            ))
+        })?;
+        decode_into(dtype, bytes, dst)
     }
 
     /// 分配前置:故障注入 + 容量墙(越界 = `PoolExhausted`,响亮 ——
@@ -445,11 +544,61 @@ impl DeviceClient for CpuFace {
             )));
         }
         match cmd {
-            // **复合分配**：CPU 面（对拍/单测）不实现 ⇒ 响亮拒（不静默省略）。
-            owl_iface::Command::AllocLayout { .. } | owl_iface::Command::FreeLayout { .. } => {
-                return Err(ModelError::Msg(
-                    "CPU face 不支持 arena（alloc_layout/free_layout）".into(),
-                ))
+            // **复合分配**:声明段 → 每段一块（见 [`CpuArena`] 注释）。
+            owl_iface::Command::AllocLayout {
+                total_hint,
+                segs,
+                name,
+            } => {
+                let manifest =
+                    owl_iface::contract_vocab::layout_manifest(total_hint, &segs).map_err(|e| {
+                        ModelError::Msg(format!("alloc_layout(CPU): {e}"))
+                    })?;
+                let mut blocks = Vec::with_capacity(manifest.segs.len());
+                for (i, s) in manifest.segs.iter().enumerate() {
+                    let count = (s.len_bytes as usize) / s.dtype.size_bytes().max(1);
+                    let tag = format!("{name}/seg{i}({})", s.kind.name());
+                    let b = self.alloc(s.dtype, count, &tag).await?;
+                    blocks.push(b.id);
+                }
+                let id = self.arena_next;
+                self.arena_next += 1;
+                self.arenas.insert(
+                    id,
+                    CpuArena {
+                        blocks,
+                        manifest: manifest.clone(),
+                    },
+                );
+                Ok(Outcome::Arena(id, manifest))
+            }
+            owl_iface::Command::FreeLayout { arena } => {
+                let a = self.arenas.remove(&arena).ok_or_else(|| {
+                    ModelError::Msg(format!("free_layout(CPU): 未知 arena {arena}"))
+                })?;
+                self.free(&a.blocks).await?;
+                Ok(Outcome::Done)
+            }
+            // **写段**:段内偏移 → 该段值块切片（解码按声明 dtype）
+            owl_iface::Command::WriteSeg {
+                arena,
+                seg,
+                off_bytes,
+                dtype,
+                bytes,
+                stream,
+            } => {
+                let _ = stream; // CPU 面无流：承载点即落地
+                self.apply_write_seg(arena, seg, off_bytes, dtype, &bytes)?;
+                Ok(Outcome::Done)
+            }
+            // **批量写段**：CPU 面逐条写（无流/无回调，批量只是节省往返）
+            owl_iface::Command::WriteSegs { writes, stream } => {
+                let _ = stream;
+                for w in writes {
+                    self.apply_write_seg(w.arena, w.seg, w.off_bytes, w.dtype, &w.bytes)?;
+                }
+                Ok(Outcome::Done)
             }
             C::Alloc {
                 dtype,
@@ -532,6 +681,47 @@ impl DeviceClient for CpuFace {
                 }
             ))),
         }
+    }
+
+    /// **复合分配申请**（2026-12-17）：走 `exec` 同一实现（CPU 面无信箱往返）。
+    async fn alloc_layout(
+        &mut self,
+        segs: &[SegDecl],
+        total_hint: usize,
+        name: &str,
+    ) -> Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError> {
+        let cmd = owl_iface::Command::AllocLayout {
+            total_hint,
+            segs: segs.to_vec(),
+            name: name.to_string(),
+        };
+        self.exec(cmd).await?.into_arena("alloc_layout(CPU)")
+    }
+
+    async fn free_layout(&mut self, arena: u64) -> Result<(), ModelError> {
+        self.exec(owl_iface::Command::FreeLayout { arena })
+            .await?
+            .into_done("free_layout(CPU)")
+    }
+
+    /// **写 arena 段**:走 `exec` 同一实现（段内偏移由账房解析）。
+    async fn write_seg(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: Dtype,
+        data: Vec<u8>,
+    ) -> Result<(), ModelError> {
+        let cmd = owl_iface::Command::WriteSeg {
+            arena,
+            seg,
+            off_bytes,
+            dtype,
+            bytes: data,
+            stream: owl_iface::contract::UpStream::Compute,
+        };
+        self.exec(cmd).await?.into_done("write_seg(CPU)")
     }
 
     /// **追加到待提交批**(不入队任何设备动作;CPU 面纯 Host 缓存)。
@@ -827,13 +1017,16 @@ impl DeviceClient for CpuFace {
                         .cloned()
                         .ok_or(ModelError::DeadBlock { id: *id })?,
                 ),
-                // **arena 段**：CPU 面（对拍/单测）不实现复合分配 ⇒ **响亮拒**，
-                // 不静默当整块（否则 CPU 与 CUDA 数值面会出现"看不见的分叉"）。
-                Arg::Segment { arena, seg, .. } => {
-                    return Err(ModelError::Msg(format!(
-                        "CPU face 不支持 arena 段（arena={arena} seg={seg}）：\
-                         该路径只能在 CUDA face 上跑"
-                    )))
+                // **arena 段**（2026-12-17）：解析成段块（每段一块，段内偏移 0）。
+                // 不静默当整块：未知 arena / 段号越界 / dtype 不符都是响亮拒。
+                Arg::Segment { arena, seg, dtype, .. } => {
+                    let id = self.arena_seg_block(*arena, *seg, *dtype)?;
+                    vals.push(
+                        self.blocks
+                            .get(&id)
+                            .cloned()
+                            .ok_or(ModelError::DeadBlock { id })?,
+                    );
                 }
                 Arg::BlockSlice {
                     id,

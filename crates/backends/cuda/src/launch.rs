@@ -87,6 +87,12 @@ pub(super) fn issue_launch(
                         slots.len()
                     ))
                 })?;
+                if std::env::var_os("OWL_ARENA_TRACE").is_some() {
+                    eprintln!(
+                        "[arena-arg] kernel={} arena={arena} seg={seg} block={bid} off={off}",
+                        msg.kernel.name
+                    );
+                }
                 let (p, _len) = ctx.block_ptr(bid, stream).map_err(|e| {
                     ModelError::Msg(format!(
                         "[launch-arg] kernel={} arg_idx={} arena={arena} seg={seg} block={bid} :: {e}",

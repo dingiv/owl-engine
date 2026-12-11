@@ -1101,6 +1101,18 @@ impl GpuServer {
                 stream,
                 ack,
             } => self.handle_htod_chunk(block, offset_bytes, data, stream, ack),
+            Command::WriteSeg {
+                arena,
+                seg,
+                off_bytes,
+                dtype,
+                data,
+                stream,
+                ack,
+            } => self.handle_write_seg(arena, seg, off_bytes, dtype, data, stream, ack),
+            Command::WriteSegs { writes, stream, ack } => {
+                self.handle_write_segs(writes, stream, ack)
+            }
             Command::HtodRaw {
                 block,
                 offset_bytes,
@@ -1806,9 +1818,90 @@ impl GpuServer {
         ack.send(self.enqueue_launch(msg));
     }
 
+    /// **段实参落地**（2026-12-17）：把 `Arg::Segment` 解析成 `Arg::BlockSlice`。
+    ///
+    /// 为什么要这一刀：`Arg::Segment` 只是**协议层**的身份（客户端不知道块 id）。
+    /// 服务端在**发射入口**一次性按账上 manifest 解析成"具体块 + 段内偏移"，
+    /// 下游三条路（准入校验 / 家族 `registry.execute` / 原生 `issue_launch`）
+    /// 就只认具体块 —— 语义面零分叉（此前家族路压根不认 Segment：查不到块 ⇒
+    /// 每条发射都失败，而 ack 被延迟收割 ⇒ **静默空算**，实测输出全是残渣）。
+    ///
+    /// 捕获期**拒**：段是每 chunk 的宿主侧分配（`alloc_layout` 本身就拒捕获），
+    /// 烘进图 = 陈旧地址。
+    fn resolve_launch_segments(&self, msg: LaunchMsg) -> Result<LaunchMsg, ModelError> {
+        if !msg
+            .args
+            .iter()
+            .any(|a| matches!(a, owl_iface::contract::Arg::Segment { .. }))
+        {
+            return Ok(msg);
+        }
+        let ctx = self
+            .ctx
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("server 未上线：段实参无法解析".into()))?;
+        if ctx.capture_stream() {
+            return Err(ModelError::Msg(format!(
+                "launch({}): 捕获期禁止 arena 段实参（段是宿主侧每轮分配；进图 = 陈旧地址）",
+                msg.kernel.name
+            )));
+        }
+        let LaunchMsg {
+            kernel,
+            args,
+            grid,
+            block,
+            shared_mem,
+            out_elems,
+        } = msg;
+        let mut out_args = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                owl_iface::contract::Arg::Segment {
+                    arena,
+                    seg,
+                    dtype,
+                    rank,
+                } => {
+                    let (bid, off) = ctx.arena_resolve(arena, seg, dtype).map_err(|e| {
+                        ModelError::Msg(format!(
+                            "[launch-arg] kernel={} arena={arena} seg={seg} :: {e}",
+                            kernel.name
+                        ))
+                    })?;
+                    let len = ctx.arena_seg_len(arena, seg).map_err(|e| {
+                        ModelError::Msg(format!(
+                            "[launch-arg] kernel={} arena={arena} seg={seg} :: {e}",
+                            kernel.name
+                        ))
+                    })?;
+                    let esz = dtype.size_bytes().max(1) as u64;
+                    out_args.push(owl_iface::contract::Arg::block_slice(
+                        bid,
+                        off,
+                        len as u64 / esz,
+                        dtype,
+                        rank,
+                    ));
+                }
+                other => out_args.push(other),
+            }
+        }
+        Ok(LaunchMsg {
+            kernel,
+            args: out_args,
+            grid,
+            block,
+            shared_mem,
+            out_elems,
+        })
+    }
+
     /// **发射核心**(只入队、不 ack)—— 命令壳与 E2b 复合命令共用
     /// (单机制:不留第二套发射路径)
     fn enqueue_launch(&mut self, msg: LaunchMsg) -> Result<Bytes, ModelError> {
+        // **段先落地**（2026-12-17）：下游（准入/家族/原生）只认具体块。
+        let msg = self.resolve_launch_segments(msg)?;
         // **诊断**:逐发打印核名 + grid/block(定位 ILLEGAL_ADDRESS 首发核用;
         // `OWL_DIAG_LAUNCH_TRACE=1`)。纯打印,零行为影响（与 `MARLIN_TIME` 同档诊断面）。
         // 只读 env + 日志,不改变任何发射语义。

@@ -1033,11 +1033,6 @@ impl StatePool {
         b
     }
 
-    /// **本 eval 的 Htod 场地**（见 [`HtodSlabBlocks`]）；`buf` 与 FI/GDN 表同拍。
-    pub(crate) fn htod_slab(&self, buf: usize) -> Option<(Bytes, usize)> {
-        self.kv.htod_slab(buf)
-    }
-
     /// FI 表四件写入(见 [`KvBank::write_fi_tables`])。
     /// `buf` = 本轮用哪一份（A/B；调用方每 chunk 交替，见 `StatePool::next_prefill_buf`）。
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
@@ -1203,30 +1198,6 @@ pub(crate) struct KvBank {
     gdn_tables: Option<GdnTableBlocks>,
     /// **FlashInfer 表件持久槽**(P-3):`q_cu/indices/indptr/last_len` 四件
     fi_tables: Option<FiTableBlocks>,
-    /// **每 chunk 小表 Htod 场地**（PP 段间流水，2026-12-16；见
-    /// [`HtodSlabBlocks`] 与 `eval::HtodSlab`）。
-    htod_slab: Option<HtodSlabBlocks>,
-}
-
-/// **每 chunk 小表 Htod 场地**（PP 段间流水，2026-12-16）。
-///
-/// 病：`Op::Htod` 的 `HtodChunk` ack 落点 = **该流排到该处的全部前序工作**
-/// （`notify` 流回调）⇒ 每个 Htod 节点都是**一次主机侧设备排空**。prefill 每
-/// chunk 有 20+ 个这类小表（QSA 步表 11 张 × 2 段 + 输入束 + 标量）⇒ 实测
-/// `ev.htod` **66 ms/chunk**，主机与设备完全不重叠（墙钟 = host + device）。
-///
-/// 修法：给这些"每 chunk 重写、只被同流紧随的核读"的小表一块**持久场地**，
-/// 用 [`DeviceClient::write_bytes_on_queued`] 记账式写入（同流 FIFO 已结构
-/// 性保序，回执交给 chunk 边界的 `settle_pending_writes`）—— 每 chunk 零排空。
-///
-/// 场地按**字节 bump 分配**（每次 eval 从 0 起算）：后一次 eval 覆写前一次
-/// 的字节时，前一次的核早已在同一流上排在这次搬运之前（FIFO）。
-#[derive(Clone)]
-pub(crate) struct HtodSlabBlocks {
-    /// 两份 A/B（同 `GdnTableBlocks`/`FiTableBlocks` 的理由：chunk 流水）。
-    pub slab: [Bytes; 2],
-    /// 每份字节容量（bump 越界 ⇒ 该节点回落老 Htod 路径，不静默截断）。
-    pub cap: usize,
 }
 
 /// **v2 分页 attention 的 PARTITION 长**(token;与核契约同源)。
@@ -1235,15 +1206,6 @@ pub(crate) struct HtodSlabBlocks {
 pub(crate) const V2_PARTITION_TOKENS: usize = 512;
 
 impl KvBank {
-    /// **本 eval 用哪一份 Htod 场地**（`buf` 与 FI/GDN 表同拍、同 A/B 律）。
-    ///
-    /// 返回 `(块句柄, 容量字节)`；`None` = 本档未分配（老路径）。
-    pub(crate) fn htod_slab(&self, buf: usize) -> Option<(Bytes, usize)> {
-        self.htod_slab
-            .as_ref()
-            .map(|s| (s.slab[buf & 1].clone(), s.cap))
-    }
-
     /// **本拍的 GDN 表写入 ack**（延迟一拍收；见 `write_gdn_tables` 注）。
     ///
     /// 单槽即可：每拍只会有一条在飞（下一拍开头先收掉再发新的）。
@@ -1652,32 +1614,6 @@ fn fixed_terms(
         spec_snapshot: spec_snap,
         replay_snapshot: replay_snap,
     })
-}
-
-/// **`htod_slab` 容量上界**（字节；纯函数，2026-12-16）。
-///
-/// 覆盖一个 prefill chunk 内全部"每 chunk 重写、只被同流紧随的核读"的小表：
-///
-/// | 项 | 元素数 |
-/// |---|---|
-/// | 输入束 pack（`ChunkInputs::build`） | `4t+3` |
-/// | QSA 步表 `t2r/lpos/vis` | `3t` |
-/// | QSA 步表 `wseq/wgroup/wslot/wpos` | `4t`（`w ≤ t` 保守上界） |
-/// | QSA 步表 `base + qstart` | `2s+1` |
-/// | QSA 步表**块表两臂**（u32 + f32） | `2·s·stride` |
-///
-/// `t` = `prefill_chunk + prefill_tail_merge_for(chunk)`（末块合并上限，与
-/// `pp::assemble` 的 `cap_rows` 同源）；`s` = 并发份数；`stride` = 池页数。
-fn htod_slab_cap(ctx: &AllocCtx<'_>) -> usize {
-    let t = ctx
-        .prefill_chunk
-        .saturating_add(crate::sched::scheduler::prefill_tail_merge_for(ctx.prefill_chunk))
-        .max(1);
-    let s = ctx.plan.pool_sessions.max(1);
-    let stride = ctx.geom.nb.max(1);
-    let u32_elems = (4 * t + 3) + 3 * t + 4 * t + (2 * s + 1);
-    let bt_bytes = 8 * s * stride;
-    (u32_elems * 4 + bt_bytes + 8192).next_multiple_of(64)
 }
 
 /// **`alloc_nb` 的两条判据**（纯函数，2026-12-13 B1）。
@@ -3299,7 +3235,7 @@ struct AllocCtx<'a> {
     swa_pages: usize,
     seq_tokens: usize,
     snap_device_slots: usize,
-    /// 本档 prefill 单 chunk 行数（`htod_slab` 容量上界的输入）
+    /// 本档 prefill 单 chunk 行数（末块合并上限的输入）
     prefill_chunk: usize,
 }
 
@@ -3708,7 +3644,7 @@ impl KvBank {
             })
             .collect();
         let kvs = Self::alloc_pages(face, ctx, &layer_pages).await?;
-        let (bt, bt_swa, bt_view, gdn_tables, fi_tables, htod_slab) =
+        let (bt, bt_swa, bt_view, gdn_tables, fi_tables) =
             Self::alloc_tables(face, ctx).await?;
         let (attn_v2, verify_attn_v2, batch_attn_v2, batch_verify_attn_v2, bt_batch) =
             Self::alloc_scratch(face, ctx).await?;
@@ -3733,7 +3669,6 @@ impl KvBank {
             xqa_decline,
             gdn_tables,
             fi_tables,
-            htod_slab,
         })
     }
 
@@ -3797,7 +3732,6 @@ impl KvBank {
         Option<Bytes>,
         Option<GdnTableBlocks>,
         Option<FiTableBlocks>,
-        Option<HtodSlabBlocks>,
     )> {
         let plan = ctx.plan;
         let nb = ctx.geom.nb;
@@ -3883,19 +3817,7 @@ impl KvBank {
         } else {
             None
         };
-        // **每 chunk 小表 Htod 场地**（PP 段间流水，2026-12-16）：两块 A/B，
-        // 容量 = 一个 chunk 内全部小表（输入束 pack + QSA 步表 11 张 + 标量）的上界。
-        let htod_cap = htod_slab_cap(ctx);
-        let htod_slab = Some(HtodSlabBlocks {
-            slab: [
-                face.alloc(Dtype::U32, htod_cap.div_ceil(4), "htod.slab.a")
-                    .await?,
-                face.alloc(Dtype::U32, htod_cap.div_ceil(4), "htod.slab.b")
-                    .await?,
-            ],
-            cap: htod_cap,
-        });
-        Ok((bt, bt_swa, bt_view, gdn_tables, fi_tables, htod_slab))
+        Ok((bt, bt_swa, bt_view, gdn_tables, fi_tables))
     }
 
     /// attention scratch 五件(decode / verify / 合批 v2 / 批 verify + 合批块表)。

@@ -12,6 +12,7 @@
 //! （核内闭环，零 D2H）。缺失输入一律 `Err`，不静默取 0 号页。
 
 use owl_iface::contract::{Dtype, ModelError};
+use owl_models::layers::qwen4_qsa::step::{QsaTableArena, QsaTableDims};
 use owl_models::layers::qwen4_qsa::paged::{build_metadata, gmax_for_ctx, QsaPagedCfg};
 use owl_models::layers::qwen4_qsa::QsaStepTables;
 use owl_models::TensorOps;
@@ -46,6 +47,43 @@ pub(crate) struct QsaStep {
     w_cap: Option<usize>,
 }
 
+/// **一步 QSA 表的校验 + 计算**（`build`/`build_in` 的唯一计算面）。
+///
+/// 含 A6 页映射自洽门（2026-12-15）：`prepare_compress` 写 `work_slot`，indexer
+/// 读 `block_table[g/states]*states + g%states` —— 两者必须逐 group 相等
+/// （不等 = 写一处、读另一处，会静默读陈旧页）。
+fn step_host_checked(
+    cfg: QsaPagedCfg,
+    seq_lens: &[usize],
+    query_start: &[usize],
+    blocks: &[&[u32]],
+    gmax: usize,
+) -> Result<QsaStepHost, ModelError> {
+    let h = qsa_step_host(cfg, seq_lens, query_start, blocks, gmax, None)?;
+    let states = cfg.states_per_block();
+    for (i, &g) in h.wgroup.iter().enumerate() {
+        let g = g as usize;
+        let page = g / states;
+        let phys = *h.bt.get(page).ok_or_else(|| ModelError::EngineInvariant {
+            what: format!(
+                "QSA 步表: group {g} 的页 {page} 越出块表（{} 项）",
+                h.bt.len()
+            ),
+        })?;
+        let want = phys * states as u32 + (g % states) as u32;
+        if h.wslot[i] != want {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "QSA 页映射不一致: group {g} work_slot={} 而 block_table 推得 {want}\
+                     （phys={phys}, states={states}）",
+                    h.wslot[i]
+                ),
+            });
+        }
+    }
+    Ok(h)
+}
+
 impl QsaStep {
     /// `seq_lens[s]` = 请求 s 的**总长（含 prefix）**；
     /// `query_start` = `[S+1]` packed token 段（第 s 段 = 本步 query 数）；
@@ -59,103 +97,116 @@ impl QsaStep {
         blocks: &[&[u32]],
         gmax: usize,
     ) -> Result<Self, ModelError> {
-        if blocks.len() != seq_lens.len() {
-            return Err(ModelError::EngineInvariant {
-                what: format!(
-                    "QSA 步表: blocks {} ≠ seq_lens {}",
-                    blocks.len(),
-                    seq_lens.len()
-                ),
-            });
-        }
-        let stride = blocks.iter().map(|b| b.len()).max().unwrap_or(0);
-        if stride == 0 {
-            return Err(ModelError::EngineInvariant {
-                what: "QSA 步表: 物理块链为空（paged 池必须有页）".into(),
-            });
-        }
-        // 行内 pad 用 0：`build_metadata` 只读 `logical_block < ceil(seq_len/page)`
-        // 的行，越界的 0 永不参与寻址（并在下方显式核验长度）。
-        let mut flat: Vec<f32> = Vec::with_capacity(seq_lens.len() * stride);
-        for (s, b) in blocks.iter().enumerate() {
-            let need = seq_lens[s].div_ceil(cfg.tokens_per_block);
-            if b.len() < need {
-                return Err(ModelError::EngineInvariant {
-                    what: format!(
-                        "QSA 步表: seq {s} 需要 {need} 页（len {} / page {}），块链只有 {}",
-                        seq_lens[s],
-                        cfg.tokens_per_block,
-                        b.len()
-                    ),
-                });
-            }
-            flat.extend(b.iter().map(|&x| x as f32));
-            flat.resize((s + 1) * stride, 0.0);
-        }
-        let meta = build_metadata(cfg, seq_lens, query_start, &flat, stride).map_err(|e| {
-            ModelError::EngineInvariant {
-                what: format!("QSA meta: {e}"),
-            }
-        })?;
-
-        let w = meta.k_work.len();
-        let wseq: Vec<u32> = meta.k_work.iter().map(|k| k.seq).collect();
-        let wgroup: Vec<u32> = meta.k_work.iter().map(|k| k.group).collect();
-        let wslot: Vec<u32> = meta.k_work.iter().map(|k| k.slot).collect();
-        // group RoPE 行号 = group 首 token 的**逻辑位置**
-        let wpos: Vec<f32> = meta
-            .k_work
-            .iter()
-            .map(|k| (k.group * cfg.compress as u32) as f32)
-            .collect();
-        let bt_u32: Vec<u32> = flat.iter().map(|&x| x as u32).collect();
-
-        let t = *query_start.last().unwrap_or(&0);
-        let s = seq_lens.len();
-        // 可见 token 上界：`visible_groups` 是**host 侧真值**（build_metadata 产出）
-        let max_vis = meta.visible_groups.iter().copied().max().unwrap_or(0) as usize;
-        let w_cap = Some(max_vis.saturating_mul(cfg.compress as usize));
-        // **A6 定位：写者/读者页映射自洽**（2026-12-15）
-        // `prepare_compress` 写 `work_slot`，indexer 读 `block_table[g/states]*states+g%states`。
-        // 两者必须逐 group 相等 —— 不等 = 写一处、读另一处（会静默读陈旧页）。
-        {
-            let states = cfg.states_per_block();
-            for (i, &g32) in wgroup.iter().enumerate() {
-                let g = g32 as usize;
-                let page = g / states;
-                let phys = *bt_u32.get(page).ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!(
-                        "QSA 步表: group {g} 的页 {page} 越出块表（{} 项）",
-                        bt_u32.len()
-                    ),
-                })?;
-                let want = phys * states as u32 + (g % states) as u32;
-                if wslot[i] != want {
-                    return Err(ModelError::EngineInvariant {
-                        what: format!(
-                            "QSA 页映射不一致: group {g} work_slot={} 而 block_table 推得 {want}\
-                             （phys={phys}, states={states}）",
-                            wslot[i]
-                        ),
-                    });
-                }
-            }
-        }
+        let h = step_host_checked(cfg, seq_lens, query_start, blocks, gmax)?;
         Ok(Self {
-            w_cap,
-            gmax,
-            token_to_req: TensorOps::from_host(Dtype::U32, vec![t], &u32b(&meta.token_to_req)),
-            logical_pos: TensorOps::from_host(Dtype::U32, vec![t], &u32b(&meta.logical_positions)),
-            visible: TensorOps::from_host(Dtype::U32, vec![t], &u32b(&meta.visible_groups)),
-            work_seq: TensorOps::from_host(Dtype::U32, vec![w], &u32b(&wseq)),
-            work_group: TensorOps::from_host(Dtype::U32, vec![w], &u32b(&wgroup)),
-            work_slot: TensorOps::from_host(Dtype::U32, vec![w], &u32b(&wslot)),
-            work_pos: TensorOps::from_host(Dtype::F32, vec![w], &f32b(&wpos)),
-            seq_base: TensorOps::from_host(Dtype::U32, vec![s], &u32b(&meta.seq_base)),
-            query_start: TensorOps::from_host(Dtype::U32, vec![s + 1], &u32b(&meta.query_start)),
-            block_table_u32: TensorOps::from_host(Dtype::U32, vec![s, stride], &u32b(&bt_u32)),
-            block_table_f32: TensorOps::from_host(Dtype::F32, vec![s, stride], &f32b(&flat)),
+            gmax: h.gmax,
+            w_cap: h.w_cap,
+            token_to_req: TensorOps::from_host(
+                Dtype::U32,
+                vec![h.t2r.len()],
+                &u32b(&h.t2r),
+            ),
+            logical_pos: TensorOps::from_host(Dtype::U32, vec![h.lpos.len()], &u32b(&h.lpos)),
+            visible: TensorOps::from_host(Dtype::U32, vec![h.vis.len()], &u32b(&h.vis)),
+            work_seq: TensorOps::from_host(Dtype::U32, vec![h.wseq.len()], &u32b(&h.wseq)),
+            work_group: TensorOps::from_host(Dtype::U32, vec![h.wgroup.len()], &u32b(&h.wgroup)),
+            work_slot: TensorOps::from_host(Dtype::U32, vec![h.wslot.len()], &u32b(&h.wslot)),
+            work_pos: TensorOps::from_host(Dtype::F32, vec![h.wpos.len()], &f32b(&h.wpos)),
+            seq_base: TensorOps::from_host(Dtype::U32, vec![h.base.len()], &u32b(&h.base)),
+            query_start: TensorOps::from_host(Dtype::U32, vec![h.qstart.len()], &u32b(&h.qstart)),
+            block_table_u32: TensorOps::from_host(
+                Dtype::U32,
+                vec![h.base.len(), h.bt.len() / h.base.len().max(1)],
+                &u32b(&h.bt),
+            ),
+            block_table_f32: {
+                let v: Vec<f32> = h.bt.iter().map(|&b| b as f32).collect();
+                TensorOps::from_host(
+                    Dtype::F32,
+                    vec![h.base.len(), h.bt.len() / h.base.len().max(1)],
+                    &f32b(&v),
+                )
+            },
         })
+    }
+
+    /// **arena 口径**（2026-12-17；prefill 生产路）：11 张表各占一段。
+    ///
+    /// 与 [`Self::build`] 同校验、同内容，差别只在"表的身份怎么定"：
+    /// `build` = 每表一个 `Op::Htod` 叶（每张表一次设备排空）；`build_in` =
+    /// 一张 arena + 记账式写（零排空），叶子身份 `(arena, seg)` 建叶时定死。
+    ///
+    /// 返回的 arena id 由**调用方归还**（`free_layout`；prefill 走 chunk 账）。
+    pub(crate) async fn build_in<D: owl_iface::contract::DeviceClient>(
+        face: &mut D,
+        name: &str,
+        cfg: QsaPagedCfg,
+        seq_lens: &[usize],
+        query_start: &[usize],
+        blocks: &[&[u32]],
+        gmax: usize,
+    ) -> Result<(Self, QsaTableArena), ModelError> {
+        let h = step_host_checked(cfg, seq_lens, query_start, blocks, gmax)?;
+        let s = h.base.len();
+        let stride = h.bt.len() / s.max(1);
+        let dims = QsaTableDims {
+            tokens: h.t2r.len(),
+            work: h.wseq.len(),
+            seqs: s,
+            stride,
+        };
+        let arena = QsaTableArena::alloc(face, name, &dims).await?;
+        let bt_f32: Vec<f32> = h.bt.iter().map(|&b| b as f32).collect();
+        let writes: [(&owl_iface::contract_vocab::Segment, Dtype, Vec<u8>); 11] = [
+            (&arena.token_to_req, Dtype::U32, u32b(&h.t2r)),
+            (&arena.logical_pos, Dtype::U32, u32b(&h.lpos)),
+            (&arena.visible, Dtype::U32, u32b(&h.vis)),
+            (&arena.work_seq, Dtype::U32, u32b(&h.wseq)),
+            (&arena.work_group, Dtype::U32, u32b(&h.wgroup)),
+            (&arena.work_slot, Dtype::U32, u32b(&h.wslot)),
+            (&arena.work_pos, Dtype::F32, f32b(&h.wpos)),
+            (&arena.seq_base, Dtype::U32, u32b(&h.base)),
+            (&arena.query_start, Dtype::U32, u32b(&h.qstart)),
+            (&arena.block_table_u32, Dtype::U32, u32b(&h.bt)),
+            (&arena.block_table_f32, Dtype::F32, f32b(&bt_f32)),
+        ];
+        // **一条命令写完整张 QSA arena**（每写一个流回调 ⇒ 11 条 = 11 个回调，
+        // 回调会打断提交批处理，实测 +9ms/chunk 的同源成本）。
+        let batch: Vec<owl_iface::contract_vocab::SegWrite> = writes
+            .into_iter()
+            .filter(|(_, _, data)| !data.is_empty())
+            .map(|(sg, dtype, bytes)| owl_iface::contract_vocab::SegWrite {
+                arena: sg.arena,
+                seg: sg.seg,
+                off_bytes: 0,
+                dtype,
+                bytes,
+            })
+            .collect();
+        if !batch.is_empty() {
+            face.write_segs_queued(&batch).await?;
+        }
+        let seg = |sg: owl_iface::contract_vocab::Segment, dt: Dtype, shape: Vec<usize>| {
+            TensorOps::seg(sg.arena, sg.seg, dt, shape)
+        };
+        Ok((
+            Self {
+                gmax: h.gmax,
+                w_cap: h.w_cap,
+                token_to_req: seg(arena.token_to_req, Dtype::U32, vec![dims.tokens]),
+                logical_pos: seg(arena.logical_pos, Dtype::U32, vec![dims.tokens]),
+                visible: seg(arena.visible, Dtype::U32, vec![dims.tokens]),
+                work_seq: seg(arena.work_seq, Dtype::U32, vec![dims.work]),
+                work_group: seg(arena.work_group, Dtype::U32, vec![dims.work]),
+                work_slot: seg(arena.work_slot, Dtype::U32, vec![dims.work]),
+                work_pos: seg(arena.work_pos, Dtype::F32, vec![dims.work]),
+                seq_base: seg(arena.seq_base, Dtype::U32, vec![s]),
+                query_start: seg(arena.query_start, Dtype::U32, vec![s + 1]),
+                block_table_u32: seg(arena.block_table_u32, Dtype::U32, vec![s, stride]),
+                block_table_f32: seg(arena.block_table_f32, Dtype::F32, vec![s, stride]),
+            },
+            arena,
+        ))
     }
 
     /// 借用视图（每步独立；与 `ForwardCtx` 同生命周期作用域）。

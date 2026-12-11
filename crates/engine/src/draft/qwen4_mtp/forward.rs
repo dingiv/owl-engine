@@ -109,13 +109,12 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     ids: &[u32],
     base: usize,
     want_token: bool,
-    // **小表 Htod 场地 + 跨 eval 持久块池**（2026-12-16 M5-c）：同 prefill chunk 的
-    // 两刀。`None/None` ⇒ 与旧口径逐位同（老路）。
+    // **跨 eval 持久块池**（2026-12-16 M5-c）：`None` ⇒ 与旧口径逐位同（老路）。
     //
-    // 为什么必须有：非场地口径的每个 Htod 都要等 ack，而 ack 落点 = 该流排到此处的
-    // **全部前序工作** ⇒ MTP extend 排在 prefill chunk 之后时，第一步就把整条 chunk
-    // 流水等完（实测 `prefill.mtp.ext.hole` p50 **27 ms**，全是等待，不是算力）。
-    slab: Option<owl_models::interpreters::HtodSlab>,
+    // 为什么必须有：每个 Htod 都要等 ack，而 ack 落点 = 该流排到此处的**全部前序
+    // 工作** ⇒ MTP extend 排在 prefill chunk 之后时，第一步就把整条 chunk 流水等完
+    // （实测 `prefill.mtp.ext.hole` p50 **27 ms**，全是等待，不是算力）。池让
+    // 中间块零真分配；小表 Htod 在 2026-12-17 已由 arena 接管（`Op::Seg`）。
     pool: Option<&mut owl_models::interpreters::planner::BlockPool>,
 ) -> Result<(Vec<u32>, Option<Bytes>)> {
     let t = ids.len();
@@ -218,8 +217,8 @@ pub(super) async fn draft_steps<D: DeviceClient>(
         // **side-effect 口径**（根 = 写核 `K0写/compress/carry`，值没人读；收尾由
         // 解释器自还）+ main 的 Htod 场地 / 持久块池（同 chunk 的小表 Htod 不排干
         // 整条 chunk 流水）。
-        owl_models::interpreters::eval_ops_side_effect_env_slab_pool(
-            &refs, face, st.env, st.tp, slab, pool,
+        owl_models::interpreters::eval_ops_side_effect_env_borrowed_pool(
+            &refs, face, st.env, st.tp, pool,
         )
         .await?;
         crate::exec::mrec("spec.qwen4mtp.eval.kvonly", ts_ev.elapsed());
@@ -246,8 +245,8 @@ pub(super) async fn draft_steps<D: DeviceClient>(
         // 已被逐字节门口径覆盖过）。
         let roots: [&TensorOps; 1] = [&out.h];
         let ts_ev = std::time::Instant::now();
-        let blks = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
-            &roots, face, st.env, st.tp, slab, pool,
+        let blks = owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
+            &roots, face, st.env, st.tp, pool,
         )
         .await?;
         crate::exec::mrec("spec.qwen4mtp.eval.kvonly", ts_ev.elapsed());
@@ -275,8 +274,8 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // 两出口一次求值：本步草稿 + res_hc（下一步的接力）
     let roots: [&TensorOps; 2] = [&tok_op, &out.h];
     let ts_ev = std::time::Instant::now();
-    let blks = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
-        &roots, face, st.env, st.tp, slab, pool,
+    let blks = owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
+        &roots, face, st.env, st.tp, pool,
     )
     .await?;
     crate::exec::mrec("spec.qwen4mtp.eval", ts_ev.elapsed());
@@ -475,14 +474,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             &ids[0..1],
             base,
             false,
-            // **不给场地（M5-c 修正）**：prefill chunk 的 A/B 场地是**两块轮转**，
-            // 而 extend 跑在 chunk 之后、下一 chunk 之前 —— 无论借哪一块，都会与
-            // 「上一 chunk 仍在飞的 H2D（>64 KB 的表走 H2d 流）」或「下一 chunk 的
-            // 写」撞在同一段字节上（跨流无 FIFO 序）。实测后果 = 间歇性
-            // `CUDA_ERROR_ILLEGAL_ADDRESS`（块表被踩 ⇒ 越界访问），且只在
-            // 奇偶拍撞上时才复现。**持久池仍给**（池块的所有权在 eval 收尾就交还，
-            // 不会与在飞核共享同一块）。
-            None,
             self.interp_pool.as_mut(),
         )
         .await?;
@@ -507,14 +498,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             &ids[1..rows],
             base + 1,
             false,
-            // **不给场地（M5-c 修正）**：prefill chunk 的 A/B 场地是**两块轮转**，
-            // 而 extend 跑在 chunk 之后、下一 chunk 之前 —— 无论借哪一块，都会与
-            // 「上一 chunk 仍在飞的 H2D（>64 KB 的表走 H2d 流）」或「下一 chunk 的
-            // 写」撞在同一段字节上（跨流无 FIFO 序）。实测后果 = 间歇性
-            // `CUDA_ERROR_ILLEGAL_ADDRESS`（块表被踩 ⇒ 越界访问），且只在
-            // 奇偶拍撞上时才复现。**持久池仍给**（池块的所有权在 eval 收尾就交还，
-            // 不会与在飞核共享同一块）。
-            None,
             self.interp_pool.as_mut(),
         )
         .await?;

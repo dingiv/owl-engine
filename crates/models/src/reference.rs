@@ -534,6 +534,14 @@ fn reduce_rec(
             })
         }
         Op::Block { id } => itp.block(*id, t.dtype, &t.shape),
+        // **arena 段**：CPU 参考解释器不持有设备账房 ⇒ **响亮拒**（不静默
+        // 当整块，否则参考面与 GPU 面会出现看不见的分叉）。
+        Op::Seg { arena, seg } => {
+            return Err(ModelError::Msg(format!(
+                "CPU 参考面不解析 arena 段（arena={arena} seg={seg}）：\
+                 段身份与偏移归设备服务端账房"
+            )))
+        }
     }?;
     // ── Tap:After 窗口(CPU 无池块,block_id = NO_POOL 哨兵)──
     if let Some(tp) = tap.as_deref_mut() {

@@ -47,6 +47,27 @@ pub enum Command {
     },
     /// **复合分配注销**：解绑 arena 并归还其底层块。
     FreeLayout { arena: u64 },
+    /// **写 arena 段**（2026-12-17）：把 host 字节写进 `(arena, seg)` 的段内偏移
+    /// `off_bytes`。段基址在服务端账上 —— 客户端**只知段内偏移**，不知道
+    /// 段在块里的位置（这就是“算不出错偏移”的结构保证）。
+    WriteSeg {
+        arena: u64,
+        seg: u32,
+        /// **段内**字节偏移（相对该段起点）
+        off_bytes: usize,
+        /// 必须与 `alloc_layout` 时的声明一致（服务端校验）
+        dtype: Dtype,
+        bytes: Vec<u8>,
+        stream: UpStream,
+    },
+    /// **批量写 arena 段**（2026-12-17）：一条命令 + **一个**流回调。
+    ///
+    /// 同 [`Command::WriteSeg`] 的语义，只是把"一个 chunk 要写的十几张表"合成
+    /// 一发（回调数 = 命令数 ⇒ 这是 prefill 的关键路径，见 `SegWrite` 注）。
+    WriteSegs {
+        writes: Vec<crate::contract_vocab::SegWrite>,
+        stream: UpStream,
+    },
     /// 归还(server 侧归池;复用发生在 server)。
     Free { ids: Vec<u64> },
     /// host → device(整块)。
@@ -120,6 +141,8 @@ impl Command {
             Command::FreeLayout { .. } => "free_layout",
             Command::Free { .. } => "free",
             Command::Htod { .. } => "htod",
+            Command::WriteSeg { .. } => "write_seg",
+            Command::WriteSegs { .. } => "write_segs",
             Command::Dtoh { .. } => "dtoh",
             Command::CopyBlock { .. } => "copy_block",
             Command::Launch { .. } => "launch",

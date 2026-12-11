@@ -201,6 +201,91 @@ impl QsaStepArrays {
     }
 }
 
+/// **一步 QSA 小表的 arena 句柄**（2026-12-17）。
+///
+/// 11 张表原先各自一个 `Op::Htod` 叶（每 chunk 11 次设备排空 —— 这正是
+/// 2026-12-16 M5-c「小表场地」要解决的问题；而那块共享场地 + 每次 eval 新建的
+/// 偏移侧表就是 NaN 案的病根）。现在改成：本步申请一张 arena、一段一表，
+/// 偏移由服务端算，叶子身份 `(arena, seg)` 在**建叶时**定死。
+pub struct QsaTableArena {
+    pub token_to_req: owl_iface::contract_vocab::Segment,
+    pub logical_pos: owl_iface::contract_vocab::Segment,
+    pub visible: owl_iface::contract_vocab::Segment,
+    pub work_seq: owl_iface::contract_vocab::Segment,
+    pub work_group: owl_iface::contract_vocab::Segment,
+    pub work_slot: owl_iface::contract_vocab::Segment,
+    pub work_pos: owl_iface::contract_vocab::Segment,
+    pub seq_base: owl_iface::contract_vocab::Segment,
+    pub query_start: owl_iface::contract_vocab::Segment,
+    pub block_table_u32: owl_iface::contract_vocab::Segment,
+    pub block_table_f32: owl_iface::contract_vocab::Segment,
+}
+
+/// 段长度（字段顺序 = 段号）。
+pub struct QsaTableDims {
+    pub tokens: usize,
+    pub work: usize,
+    pub seqs: usize,
+    pub stride: usize,
+}
+
+impl QsaTableArena {
+    pub const N_SEGS: usize = 11;
+
+    fn decls(d: &QsaTableDims) -> Vec<owl_iface::contract_vocab::SegDecl> {
+        use owl_iface::contract_vocab::{SegDecl, SegKind};
+        vec![
+            SegDecl::new(Dtype::U32, d.tokens, 8, SegKind::TokenIdx), // token_to_req
+            SegDecl::new(Dtype::U32, d.tokens, 8, SegKind::Generic),  // logical_pos
+            SegDecl::new(Dtype::U32, d.tokens, 8, SegKind::Generic),  // visible
+            // `work` 可以是 0 条（本步没有完成的 group）；段须非零 ⇒ 留 1 个
+            // 元素的占位（不写、叶子形状仍是真实的 `[0]`，核拿到 w=0 直接跳过）。
+            SegDecl::new(Dtype::U32, d.work.max(1), 8, SegKind::Generic), // work_seq
+            SegDecl::new(Dtype::U32, d.work.max(1), 8, SegKind::Generic), // work_group
+            SegDecl::new(Dtype::U32, d.work.max(1), 8, SegKind::SlotTable), // work_slot
+            SegDecl::new(Dtype::F32, d.work.max(1), 8, SegKind::PosTable), // work_pos
+            SegDecl::new(Dtype::U32, d.seqs, 8, SegKind::Generic),    // seq_base
+            SegDecl::new(Dtype::U32, d.seqs + 1, 8, SegKind::Generic), // query_start
+            SegDecl::new(Dtype::U32, d.seqs * d.stride, 8, SegKind::PageTable), // bt u32
+            SegDecl::new(Dtype::F32, d.seqs * d.stride, 8, SegKind::PageTable), // bt f32
+        ]
+    }
+
+    pub async fn alloc<D: crate::contract::DeviceClient>(
+        face: &mut D,
+        name: &str,
+        d: &QsaTableDims,
+    ) -> Result<Self, ModelError> {
+        use owl_iface::contract_vocab::Segment;
+        let (arena, m) = face.alloc_layout(&Self::decls(d), 0, name).await?;
+        if m.segs.len() != Self::N_SEGS {
+            return Err(ModelError::Msg(format!(
+                "qsa arena: 服务端回执 {} 段 ≠ 声明 {} 段",
+                m.segs.len(),
+                Self::N_SEGS
+            )));
+        }
+        Ok(Self {
+            token_to_req: Segment::new(arena, 0),
+            logical_pos: Segment::new(arena, 1),
+            visible: Segment::new(arena, 2),
+            work_seq: Segment::new(arena, 3),
+            work_group: Segment::new(arena, 4),
+            work_slot: Segment::new(arena, 5),
+            work_pos: Segment::new(arena, 6),
+            seq_base: Segment::new(arena, 7),
+            query_start: Segment::new(arena, 8),
+            block_table_u32: Segment::new(arena, 9),
+            block_table_f32: Segment::new(arena, 10),
+        })
+    }
+
+    /// arena id（引擎的 `free_layout` 用它归还）。
+    pub fn arena(&self) -> u64 {
+        self.token_to_req.arena
+    }
+}
+
 /// 一个 chunk / 一步 decode / 一个草稿链步的 QSA 设备小表。
 ///
 /// 字段全部拥有（`TensorOps` 只是声明树节点）；[`Self::tables`] 给借用视图。
@@ -261,6 +346,106 @@ impl QsaStepOwned {
             ),
             w_cap: a.w_cap,
         })
+    }
+
+    /// **arena 口径**（2026-12-17；prefill 生产路）：11 张表各占一段。
+    ///
+    /// 与 [`Self::build`] 的差别只在"表的身份怎么定"：
+    /// * `build` = 每表一个 `Op::Htod` 叶 ⇒ 每张表一次**设备排空**（`HtodChunk`
+    ///   的 ack 落点 = 该流排到该处的全部前序工作）；一个 prefill chunk 11 张表
+    ///   ⇒ 11 次排空；
+    /// * `build_in` = 申请一张 arena（段偏移服务端算）+ 记账式写（不等 ack），
+    ///   叶子的身份 `(arena, seg)` 在**建叶时**定死 ⇒ 零排空、零侧表偏移。
+    ///
+    /// 返回的是本步的 owned 句柄；arena 的**归还**由调用方负责（大对象、跨
+    /// eval 寿命由引擎的 chunk 账统一管）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_in<D: crate::contract::DeviceClient>(
+        face: &mut D,
+        name: &str,
+        cfg: QsaPagedCfg,
+        seq_lens: &[usize],
+        query_start: &[usize],
+        blocks: &[&[u32]],
+        gmax: usize,
+    ) -> Result<(Self, QsaTableArena), ModelError> {
+        use crate::contract::Dtype;
+        let a = QsaStepArrays::build(cfg, seq_lens, query_start, blocks, StepWidths::default())?;
+        let s = a.seqs();
+        let w = a.work_width();
+        let tokens = a.tokens();
+        let stride = a.block_table_u32.len() / s.max(1);
+        let dims = QsaTableDims {
+            tokens,
+            work: w,
+            seqs: s,
+            stride,
+        };
+        let arena = QsaTableArena::alloc(face, name, &dims).await?;
+
+        // 写入（记账式：同流 FIFO 已保序，回执由 chunk 边界的 settle 统一收）
+        face.write_seg_queued(arena.token_to_req.arena, arena.token_to_req.seg, 0, Dtype::U32, bitsb(&a.token_to_req))
+            .await?;
+        face.write_seg_queued(arena.logical_pos.arena, arena.logical_pos.seg, 0, Dtype::U32, bitsb(&a.logical_pos))
+            .await?;
+        face.write_seg_queued(arena.visible.arena, arena.visible.seg, 0, Dtype::U32, bitsb(&a.visible))
+            .await?;
+        face.write_seg_queued(arena.work_seq.arena, arena.work_seq.seg, 0, Dtype::U32, bitsb(&a.work_seq))
+            .await?;
+        face.write_seg_queued(arena.work_group.arena, arena.work_group.seg, 0, Dtype::U32, bitsb(&a.work_group))
+            .await?;
+        face.write_seg_queued(arena.work_slot.arena, arena.work_slot.seg, 0, Dtype::U32, bitsb(&a.work_slot))
+            .await?;
+        face.write_seg_queued(arena.work_pos.arena, arena.work_pos.seg, 0, Dtype::F32, f32b(&a.work_pos))
+            .await?;
+        face.write_seg_queued(arena.seq_base.arena, arena.seq_base.seg, 0, Dtype::U32, bitsb(&a.seq_base))
+            .await?;
+        face.write_seg_queued(
+            arena.query_start.arena,
+            arena.query_start.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.query_start),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.block_table_u32.arena,
+            arena.block_table_u32.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.block_table_u32),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.block_table_f32.arena,
+            arena.block_table_f32.seg,
+            0,
+            Dtype::F32,
+            f32b(&a.block_table_f32),
+        )
+        .await?;
+
+        let seg = |sg: owl_iface::contract_vocab::Segment, dt: Dtype, shape: Vec<usize>| {
+            TensorOps::seg(sg.arena, sg.seg, dt, shape)
+        };
+        Ok((
+            Self {
+                gmax,
+                token_to_req: seg(arena.token_to_req, Dtype::U32, vec![tokens]),
+                logical_pos: seg(arena.logical_pos, Dtype::U32, vec![tokens]),
+                visible: seg(arena.visible, Dtype::U32, vec![tokens]),
+                work_seq: seg(arena.work_seq, Dtype::U32, vec![w]),
+                work_group: seg(arena.work_group, Dtype::U32, vec![w]),
+                work_slot: seg(arena.work_slot, Dtype::U32, vec![w]),
+                work_pos: seg(arena.work_pos, Dtype::F32, vec![w]),
+                seq_base: seg(arena.seq_base, Dtype::U32, vec![s]),
+                query_start: seg(arena.query_start, Dtype::U32, vec![s + 1]),
+                block_table_u32: seg(arena.block_table_u32, Dtype::U32, vec![s, stride]),
+                block_table_f32: seg(arena.block_table_f32, Dtype::F32, vec![s, stride]),
+                w_cap: a.w_cap,
+            },
+            arena,
+        ))
     }
 
     /// 借用视图（与 `ForwardCtx` 同生命周期作用域）。

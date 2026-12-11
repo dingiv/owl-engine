@@ -2819,6 +2819,90 @@ impl GpuCtx {
         Ok((e.block, s.off_bytes))
     }
 
+    /// **写段的解析**（2026-12-17）：`(arena, seg)` + **段内**偏移 → `(块, 绝对偏移)`。
+    ///
+    /// 与 [`Self::arena_resolve`] 的差别 = 额外校验**写范围**：
+    /// ① dtype 与声明一致；② `off`/`len` 按元素宽对齐；③ `off+len ≤ 段长`；
+    /// ④ 绝对范围仍落块内（写侧自证）。
+    ///
+    /// 为什么客户端只能给段内偏移：段基址在服务端账上 —— 客户端拿不到块 id，
+    /// 也就拼不出“整块偏移”（2026-12-16 读错表案的结构性根治）。
+    pub(super) fn arena_seg_write_range(
+        &self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: owl_iface::contract::Dtype,
+        len_bytes: usize,
+    ) -> Result<(u64, u64), ModelError> {
+        let e = self.arenas.get(&arena).ok_or_else(|| {
+            ModelError::Msg(format!(
+                "[arena] write_seg: 未知 arena {arena}（未申请/已注销）"
+            ))
+        })?;
+        let idx = seg as usize;
+        let s = e.manifest.segs.get(idx).ok_or_else(|| {
+            ModelError::Msg(format!(
+                "[arena] write_seg: arena {arena} 段号 {seg} 越界（共 {} 段）",
+                e.manifest.segs.len()
+            ))
+        })?;
+        if s.dtype != dtype {
+            return Err(ModelError::Msg(format!(
+                "[arena] write_seg: arena {arena} 段 {seg}({}) dtype 不符：声明 {:?}，实写 {:?}",
+                s.kind.name(),
+                s.dtype,
+                dtype
+            )));
+        }
+        let esz = dtype.size_bytes();
+        if esz == 0 || off_bytes % esz != 0 || len_bytes % esz != 0 {
+            return Err(ModelError::Msg(format!(
+                "[arena] write_seg: arena {arena} 段 {seg}({}) 未按元素宽 {esz} 对齐\
+                 （off={off_bytes} len={len_bytes}）",
+                s.kind.name()
+            )));
+        }
+        let end = (off_bytes as u64)
+            .checked_add(len_bytes as u64)
+            .ok_or_else(|| ModelError::Msg(format!("[arena] write_seg: 段 {seg} 尾址溢出")))?;
+        if end > s.len_bytes {
+            return Err(ModelError::Msg(format!(
+                "[arena] write_seg: arena {arena} 段 {seg}({}) 段内越界：\
+                 off={off_bytes} len={len_bytes} > 段长 {}",
+                s.kind.name(),
+                s.len_bytes
+            )));
+        }
+        let abs = s
+            .off_bytes
+            .checked_add(off_bytes as u64)
+            .ok_or_else(|| ModelError::Msg(format!("[arena] write_seg: 段 {seg} 绝对偏移溢出")))?;
+        if abs + len_bytes as u64 > e.bytes as u64 {
+            return Err(ModelError::Msg(format!(
+                "[arena] write_seg: arena {arena} 段 {seg} 绝对范围越块：\
+                 {abs}+{len_bytes} > {}",
+                e.bytes
+            )));
+        }
+        Ok((e.block, abs))
+    }
+
+    /// **段长查询**（2026-12-17）：发射入口把 `Arg::Segment` 落成具体切片时用。
+    pub(super) fn arena_seg_len(&self, arena: u64, seg: u32) -> Result<usize, ModelError> {
+        let e = self
+            .arenas
+            .get(&arena)
+            .ok_or_else(|| ModelError::Msg(format!("[arena] 未知 arena {arena}（未申请/已注销）")))?;
+        let s = e.manifest.segs.get(seg as usize).ok_or_else(|| {
+            ModelError::Msg(format!(
+                "[arena] arena {arena} 段号 {seg} 越界（共 {} 段）",
+                e.manifest.segs.len()
+            ))
+        })?;
+        Ok(s.len_bytes as usize)
+    }
+
     /// **块账按名清单**(OOM dump 的"谁占着"面;2026-10-16)。
     ///
     /// 三笔总量账([`crate::state::pool_ledger_snapshot`] 的池 used/reserved、

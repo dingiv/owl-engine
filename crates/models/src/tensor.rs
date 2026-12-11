@@ -412,6 +412,33 @@ impl TensorOps {
         }
     }
 
+    /// **复合分配（arena）段叶**（2026-12-17）：`(arena, seg)` 是**创建时**定死
+    /// 的身份，求值不分配、不搬迁（见 [`Op::Seg`](crate::ops::Op::Seg)）。
+    ///
+    /// 用法（与 `owl_iface::arena_layout!` 配对）：
+    /// ```ignore
+    /// let a = ChunkArena::alloc(face, "prefill-chunk").await?;      // 服务端算偏移
+    /// face.write_seg_queued(a.arena, a.pos.seg, 0, Dtype::F32, bytes).await?;
+    /// let leaf = TensorOps::seg(a.arena, a.pos.seg, Dtype::F32, vec![n]);
+    /// ```
+    /// `shape`/`dtype` = **视图事实**（与 `from_host` 同口径）；元素数必须 ≤ 该段
+    /// 声明的容量（服务端在 `write_seg` / 发射期各自校验，客户端算不出也不必算）。
+    pub fn seg(arena: u64, seg: u32, dtype: Dtype, shape: Shape) -> TensorOps {
+        debug_assert!(!shape.is_empty(), "seg: 空形状无事实面可言");
+        TensorOps {
+            id: next_id(),
+            parents: vec![],
+            depth: 0,
+            op: Op::Seg { arena, seg },
+            dtype,
+            shape,
+            args: vec![],
+            err: None,
+            label: None,
+            tp_role: crate::plan::rules::WeightRule::Replicate,
+        }
+    }
+
     /// 从已物化数据块构造声明叶子(Op::Block;数据由 server 按 id 解析)。
     /// 注:声明叶子 id 必须走 next_id() 全局节点空间 —— 块 id 是 server 侧
     /// 另一套计数,直接复用会与普通节点 id 冲突(CSE memo 键撞车,

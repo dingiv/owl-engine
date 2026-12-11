@@ -223,6 +223,26 @@ pub enum Command {
         ptr: usize,
         ack: Ack<Result<(), ModelError>>,
     },
+    /// host → device **写 arena 段**（2026-12-17）：`(arena, seg)` 身份由服务端
+    /// 账房解析成 `块 + 段基址`，再在段内 `off_bytes` 处写字节（与 `HtodChunk`
+    /// 同一条搬运/回报路径，只是**偏移多一层服务端权威**）。
+    WriteSeg {
+        arena: u64,
+        seg: u32,
+        /// **段内**字节偏移
+        off_bytes: usize,
+        dtype: owl_iface::contract::Dtype,
+        data: Vec<u8>,
+        /// 落点流(0 = H2D 批量面;1 = COMPUTE 参数面 —— 见 `UpStream`)
+        stream: u8,
+        ack: Ack<Result<(), ModelError>>,
+    },
+    /// **批量写 arena 段**（2026-12-17）：一条命令 + **一个**流回调。
+    WriteSegs {
+        writes: Vec<owl_iface::contract_vocab::SegWrite>,
+        stream: u8,
+        ack: Ack<Result<(), ModelError>>,
+    },
     /// host → device **批量分块写入**(S1):decode 每步多槽装填合一次
     /// 命令/一次往返 —— 保序协议不变(单 ack = 全部写完,launch 才发);
     /// server 逐写池化码头 + H2D 流序,末尾单 notify
@@ -445,6 +465,8 @@ impl Command {
             Self::UploadAndLaunch { .. } => "upload_and_launch",
             Self::LaunchAndHarvest { .. } => "launch_and_harvest",
             Self::HtodChunk { .. } => "htod_chunk",
+            Self::WriteSeg { .. } => "write_seg",
+            Self::WriteSegs { .. } => "write_segs",
             Self::HtodRaw { .. } => "htod_raw",
             Self::HostRegister { .. } => "host_register",
             Self::HostUnregister { .. } => "host_unregister",
@@ -503,6 +525,8 @@ impl Command {
             Self::LaunchAndHarvest { ack, .. } => ack.created_at(),
             Self::MemsetZero { ack, .. } => ack.created_at(),
             Self::HtodChunk { ack, .. } => ack.created_at(),
+            Self::WriteSeg { ack, .. } => ack.created_at(),
+            Self::WriteSegs { ack, .. } => ack.created_at(),
             Self::HtodRaw { ack, .. } => ack.created_at(),
             Self::HostRegister { ack, .. } => ack.created_at(),
             Self::HostUnregister { ack, .. } => ack.created_at(),
@@ -742,6 +766,27 @@ pub fn envelope_of(cmd: DeviceCommand, ack: Ack<Result<Outcome, ModelError>>) ->
                 }),
             }
         }
+        DeviceCommand::WriteSeg {
+            arena,
+            seg,
+            off_bytes,
+            dtype,
+            bytes,
+            stream,
+        } => Command::WriteSeg {
+            arena,
+            seg,
+            off_bytes,
+            dtype,
+            data: bytes,
+            stream: sid(stream),
+            ack: done_ack(ack),
+        },
+        DeviceCommand::WriteSegs { writes, stream } => Command::WriteSegs {
+            writes,
+            stream: sid(stream),
+            ack: done_ack(ack),
+        },
         DeviceCommand::Dtoh {
             id,
             off_bytes,

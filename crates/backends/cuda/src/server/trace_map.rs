@@ -99,6 +99,20 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
         Command::HtodChunks { writes, stream, .. } => E::new("htod_chunks", stream_label(*stream))
             .bytes(writes.iter().map(|w| w.2.len()).sum())
             .ids(writes.iter().map(|w| w.0)),
+        // arena 段写：客户端只给 `(arena, seg)` —— 账面上点名段身份与字节数
+        Command::WriteSeg {
+            arena,
+            seg,
+            data,
+            stream,
+            ..
+        } => E::new("write_seg", stream_label(*stream))
+            .name(format!("arena {arena}#{seg}"))
+            .bytes(data.len()),
+        Command::WriteSegs {
+            writes, stream, ..
+        } => E::new("write_segs", stream_label(*stream))
+            .bytes(writes.iter().map(|w| w.bytes.len()).sum()),
         Command::UploadPinned {
             dst,
             len_bytes,
@@ -209,6 +223,8 @@ pub(super) fn cmd_stream(c: &Command) -> u8 {
         // 批量面走 H2D(重叠优先);记账/审计据此上屏
         Command::HtodChunk { stream, .. }
         | Command::HtodChunks { stream, .. }
+        | Command::WriteSeg { stream, .. }
+        | Command::WriteSegs { stream, .. }
         | Command::HtodRaw { stream, .. } => {
             1u8 << (*stream as usize)
         }

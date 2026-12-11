@@ -2386,6 +2386,14 @@ pub(crate) struct RankDev<D: DeviceClient> {
     ///
     /// 零 = 关（该 rank 退回旧口径）。
     pub(crate) interp_pool: Option<owl_models::interpreters::planner::BlockPool>,
+    /// **上一 chunk 申请的 arena**（2026-12-17；输入束 / QSA 步表各一张）。
+    ///
+    /// 为什么延到下一 chunk 才还：`alloc_layout`/`free_layout` 都是**服务端命令**，
+    /// 而这些段被本 chunk 的核读 —— free 与消费同流（COMPUTE）⇒ 服务端按流序
+    /// 真释放即可，但**错误路径**（prefill 中途 `?`）拿不到机会归还；把 id 留到
+    /// `drain_interp_pool`（末 chunk / 出错）或下一 chunk 起点统一还，才是确定归宿。
+    /// 释放发生在下一 chunk 的写之前 ⇒ 同一地址被池重发也安全（流序已过）。
+    pub(crate) pending_chunk_arenas: Vec<u64>,
     /// 图族(捕获完成 / eager 降级;每 rank 自成一族)
     pub(crate) graphs: GraphFleet<D>,
     /// 引擎级 spec 运行态(模式/深度/草稿器)
@@ -4071,6 +4079,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         interp_pool: (boot_env.interp.block_pool_bytes > 0).then(|| {
             owl_models::interpreters::planner::BlockPool::new(boot_env.interp.block_pool_bytes)
         }),
+        pending_chunk_arenas: Vec::new(),
         graphs,
     })
 }

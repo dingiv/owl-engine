@@ -1497,6 +1497,82 @@ pub trait DeviceClient: Send {
         async { Err(ModelError::Msg("free_layout: 此后端未实现".into())) }
     }
 
+    /// **写复合分配的一段**（2026-12-17）。
+    ///
+    /// 参数三条约束（服务端逐条校验，失败即响亮 Err）：
+    /// 1. `dtype` 必须与 `alloc_layout` 时的声明一致（挡住“把 f32 字节写进
+    ///    f16 段”这类错位）；
+    /// 2. `off_bytes`/`data.len()` 必须按 `dtype` 元素宽对齐；
+    /// 3. `off_bytes + data.len() ≤ 段长`（**段内**越界，不是块内 —— 块内越界
+    ///    在协议上不可表达）。
+    ///
+    /// 缺省 = 亮响“未实现”（不静默丢弃：丢一次写 = 该表保持零值/旧值）。
+    fn write_seg(
+        &mut self,
+        _arena: u64,
+        _seg: u32,
+        _off_bytes: usize,
+        _dtype: Dtype,
+        _data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async {
+            Err(ModelError::Msg(
+                "write_seg: 此后端未实现（复合分配段写入）".into(),
+            ))
+        }
+    }
+
+    /// **批量写段**（一条命令 + 一个流回调；2026-12-17）。
+    ///
+    /// 为什么必须批：每次单写要挂一个流回调收尾，回调会打断驱动的提交批处理
+    /// —— 实测 prefill 每 chunk 19 张表 ⇒ **+9 ms/chunk**（−7% 总吞吐）。
+    /// 一个 chunk 的输入表 = 本命令的两三条（每 arena 一条）。
+    ///
+    /// 缺省 = 逐条 `write_seg`（非 GPU 后端零改动；错误语义逐条同）。
+    fn write_segs(
+        &mut self,
+        writes: &[crate::contract_vocab::SegWrite],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async move {
+            for w in writes {
+                self.write_seg(w.arena, w.seg, w.off_bytes, w.dtype, w.bytes.clone())
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+
+    /// **记账式批量写段**（回执交给 `settle_pending_writes`）。
+    /// 缺省 = 直接 await（等价于 [`Self::write_segs`]）。
+    fn write_segs_queued(
+        &mut self,
+        writes: &[crate::contract_vocab::SegWrite],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move { self.write_segs(writes).await }
+    }
+
+    /// **记账式写段**（回执交给 `settle_pending_writes`，2026-12-17）。
+    ///
+    /// 语义同 [`Self::write_seg`]；差别只在“何时等回执”：本口把 ack 挂进
+    /// 后端的在飞清单，由下一个 chunk 边界统一收并响亮上抛。
+    /// 缺省 = 直接 await（等价于 `write_seg`，非 GPU 后端零改动）。
+    fn write_seg_queued(
+        &mut self,
+        arena: u64,
+        seg: u32,
+        off_bytes: usize,
+        dtype: Dtype,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        async move { self.write_seg(arena, seg, off_bytes, dtype, data).await }
+    }
+
     /// 块清零(设备侧 memset;2026-09-26 引擎 turn-open 定谳:GDN 状态
     /// 1.2GB 走 host 往返清零 = 14s,memset 后 ~ms 级)。默认 = 不支持。
     fn memset_zero(

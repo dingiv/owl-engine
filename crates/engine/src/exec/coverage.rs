@@ -727,18 +727,16 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         &mut self,
         root: &TensorOps,
         sink: Option<&QSink>,
-        slab: Option<owl_models::interpreters::HtodSlab>,
         pool: Option<&mut owl_models::interpreters::planner::BlockPool>,
     ) -> Result<(Bytes, Vec<u64>, Option<Vec<Bytes>>)> {
         let Some(sink) = sink else {
             let env = self.env();
             let face = self.graphs.session.face_mut();
-            let (b, arena) = owl_models::interpreters::eval_ops_scoped_env_slab_pool(
+            let (b, arena) = owl_models::interpreters::eval_ops_scoped_env_borrowed_pool(
                 root.step(),
                 face,
                 env,
                 self.boot.tp.as_ref(),
-                slab,
                 pool,
             )
             .await?;
@@ -756,12 +754,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let outs = {
             let env = self.env();
             let face = self.graphs.session.face_mut();
-            owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+            owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
                 &roots,
                 face,
                 env,
                 self.boot.tp.as_ref(),
-                slab,
                 pool,
             )
             .await?

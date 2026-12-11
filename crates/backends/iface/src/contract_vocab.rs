@@ -383,6 +383,23 @@ pub fn layout_manifest(
     })
 }
 
+/// **一条"写段"记录**（批量写命令的元素；语义与 `DeviceClient::write_seg` 的
+/// 四个入参逐项对应）。
+///
+/// 为什么要有批量：每次单写都要挂一个**流回调**收尾（`cuStreamAddCallback`），
+/// 而回调会强制驱动提前冲刷提交队列 —— 实测一个 prefill chunk 写 19 张表 =
+/// 19 个回调，**每 chunk 多 ~9 ms**（21% 的 chunk 时间）。合成一条命令 = 一个
+/// 回调（2026-12-17 实测：回调去掉后 3337 → 3564 t/s）。
+#[derive(Clone, Debug)]
+pub struct SegWrite {
+    pub arena: u64,
+    pub seg: u32,
+    /// **段内**字节偏移
+    pub off_bytes: usize,
+    pub dtype: Dtype,
+    pub bytes: Vec<u8>,
+}
+
 /// **客户端的段句柄**：`(arena, seg)` —— 只有身份，**没有偏移**。
 ///
 /// 用法（见 `arena_layout!` 宏）：申请一次 arena，字段就是这些句柄；

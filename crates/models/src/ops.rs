@@ -1012,6 +1012,21 @@ pub enum Op {
     Htod {
         bytes: Vec<u8>,
     },
+    /// **复合分配（arena）的一段**（2026-12-17）：身份 `(arena, seg)` 在
+    /// **节点创建时**定死（不是按 eval 顺序 bump 段号 —— 那等于把"eval 作用域
+    /// 身份"换个衣服，正是 2026-12-16 NaN 案的病根）。
+    ///
+    /// 求值**不分配、不搬迁**：节点值 = 一个"段句柄"（`Bytes` 的 id 恒 0，
+    /// 客户端**不知道**底层块 id）；消费面建实参时产出
+    /// [`Arg::Segment`](owl_iface::contract_vocab::Arg::Segment)，偏移由服务端
+    /// 按 `alloc_layout` 时登记的 manifest 解析 ⇒ "按 offset 0 读到隔壁表"在
+    /// 协议上不可表达。
+    ///
+    /// 字节由 `DeviceClient::write_seg[_queued]` 写入（同一 `(arena, seg)`）。
+    Seg {
+        arena: u64,
+        seg: u32,
+    },
     /// 清零分配
     Zeros,
     /// **无清零分配**(scratch 块;内容未定义)。

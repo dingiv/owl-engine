@@ -378,13 +378,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // 借用纪律：`pick` 与 `face` 同出 `self.device` ⇒ 先取面（`&mut`），再从面里
         // 拿只读引用（面内字段不相交：`graphs.session` 可变 + `qwen4_head_pick` 只读）。
         let dev = self.device.spec_dev_mut();
-        // 场地不借（理由见 `forward.rs` 的 `qwen4_mtp_extend_chunk`：A/B 轮转的
-        // 两块都可能与在飞的 H2D / 下一 chunk 的写撞字节）⇒ 只借持久池。
-        let slab = None;
+        // 只借持久块池（小表 Htod 在 2026-12-17 已由 arena 段接管，无侧表可借）。
         let pool = dev.interp_pool.as_mut();
         let face = dev.graphs.session.face_mut();
         let pick = dev.graphs.qwen4_head_pick.as_ref();
-        let (tok, res) = draft_steps(face, st, io, pick, h, ids, base, true, slab, pool).await?;
+        let (tok, res) = draft_steps(face, st, io, pick, h, ids, base, true, pool).await?;
         // `want_token = true` ⇒ 必带 res_hc 块（命名的结构事实，不是 unwrap 兜底）
         let res = res.ok_or_else(|| ModelError::EngineInvariant {
             what: "Qwen4 MTP 步（want_token=true）缺 res_hc 块".into(),

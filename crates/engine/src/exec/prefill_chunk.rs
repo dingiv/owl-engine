@@ -59,26 +59,161 @@ pub(crate) struct ChunkInputs {
     pub seq_cu: TensorOps,
 }
 
+// ============================================================================
+// 本 chunk 的小表 arena（2026-12-17）
+// ============================================================================
+//
+// **为什么换掉 M5-c 的"小表 htod 场地"**：那块场地把多张表塞进一块共享内存，
+// 偏移记在**每次 eval 新建的**侧表里 —— 跨 eval 复用一个块（turn 域行表）就会
+// 丢掉偏移、核按 offset 0 读到隔壁表（2026-12-16 NaN 案）。
+//
+// 现在：客户端只声明**段**（字段名 = 槽语义），偏移由服务端账房算，叶子的身份
+// `(arena, seg)` 在**建叶时**定死 ⇒ "按 offset 0 读错表"在协议上不可表达。
+//
+// 可选表（SWA 环 / INT8 块表 / PLE 槽 / VLM 两表）用 `max(1)` 占位：本 chunk
+// 不用它们时不建叶子、不写字节（段在账上存在，但没人读）。
+/// **本 chunk 的段声明维度**（全部随 chunk 变 ⇒ 不能用 `arena_layout!` 的
+/// 编译期字段形态；这里把"字段 ↔ 段号"的映射**只写一处**）。
+pub(crate) struct ChunkArenaDims {
+    pub t: usize,
+    pub n_swa: usize,
+    pub n_cu: usize,
+    pub n_bt: usize,
+    pub n_vlm: usize,
+}
+
+pub(crate) struct ChunkTableArena {
+    pub slots: owl_iface::contract_vocab::Segment,
+    pub slots_swa: owl_iface::contract_vocab::Segment,
+    pub lens: owl_iface::contract_vocab::Segment,
+    pub gdn_slot: owl_iface::contract_vocab::Segment,
+    pub ids: owl_iface::contract_vocab::Segment,
+    pub pos: owl_iface::contract_vocab::Segment,
+    pub seq_cu: owl_iface::contract_vocab::Segment,
+    pub bt: owl_iface::contract_vocab::Segment,
+    pub ple_slot: owl_iface::contract_vocab::Segment,
+    pub vlm_idx: owl_iface::contract_vocab::Segment,
+    pub vlm_pos: owl_iface::contract_vocab::Segment,
+}
+
+impl ChunkTableArena {
+    /// 段数（字段 = 段，顺序即段号）。
+    pub(crate) const N_SEGS: usize = 11;
+
+    /// 段声明（**唯一** 的字段 ↔ 槽语义真源；服务端按此 bump 偏移）。
+    fn decls(d: &ChunkArenaDims) -> Vec<owl_iface::contract_vocab::SegDecl> {
+        use owl_iface::contract_vocab::{SegDecl, SegKind};
+        let f32_ = Dtype::F32;
+        vec![
+            SegDecl::new(f32_, d.t, 8, SegKind::SlotTable),      // slots
+            SegDecl::new(f32_, d.n_swa, 8, SegKind::SlotTable),  // slots_swa
+            SegDecl::new(f32_, d.t, 8, SegKind::Generic),        // lens
+            SegDecl::new(f32_, 1, 8, SegKind::Generic),          // gdn_slot
+            SegDecl::new(f32_, d.t, 8, SegKind::TokenIdx),       // ids
+            SegDecl::new(f32_, d.t, 8, SegKind::Generic),        // pos
+            SegDecl::new(f32_, d.n_cu, 8, SegKind::Generic),     // seq_cu
+            SegDecl::new(f32_, d.n_bt, 8, SegKind::PageTable),   // bt
+            SegDecl::new(f32_, 1, 8, SegKind::SlotTable),        // ple_slot
+            SegDecl::new(f32_, d.n_vlm, 8, SegKind::TokenIdx),   // vlm_idx
+            SegDecl::new(f32_, d.n_vlm, 8, SegKind::PosTable),   // vlm_pos
+        ]
+    }
+
+    /// 申请：服务端算布局、分配、发 arena id；段号 = 上面的声明顺序。
+    pub(crate) async fn alloc<D: owl_iface::contract::DeviceClient>(
+        face: &mut D,
+        name: &str,
+        d: &ChunkArenaDims,
+    ) -> Result<Self> {
+        use owl_iface::contract_vocab::Segment;
+        let (arena, m) = face.alloc_layout(&Self::decls(d), 0, name).await?;
+        if m.segs.len() != Self::N_SEGS {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "prefill arena: 服务端回执 {} 段 ≠ 声明 {} 段（布局契约失守）",
+                    m.segs.len(),
+                    Self::N_SEGS
+                ),
+            });
+        }
+        Ok(Self {
+            slots: Segment::new(arena, 0),
+            slots_swa: Segment::new(arena, 1),
+            lens: Segment::new(arena, 2),
+            gdn_slot: Segment::new(arena, 3),
+            ids: Segment::new(arena, 4),
+            pos: Segment::new(arena, 5),
+            seq_cu: Segment::new(arena, 6),
+            bt: Segment::new(arena, 7),
+            ple_slot: Segment::new(arena, 8),
+            vlm_idx: Segment::new(arena, 9),
+            vlm_pos: Segment::new(arena, 10),
+        })
+    }
+}
+
+/// **打包的本 chunk 逐行小表**（纯 host；一次写进 arena 的对应段）。
+///
+/// 旧实现把它们拼成一块 `pack` 再用 6 个 `slice_view` 切开 —— 切片在 arena 里
+/// **不可表达**（`Arg::Segment` 没有偏移，这是设计目标）⇒ 改成一段一表。
+struct ChunkPack {
+    slots: Vec<f32>,
+    /// 空 = 本池没有 SWA 环（`slots_swa` 段被 `max(1)` 占位即可）
+    swa: Vec<f32>,
+    lens: Vec<f32>,
+    gdn_slot: f32,
+    ids: Vec<f32>,
+    pos: Vec<f32>,
+    seq_cu: Vec<f32>,
+}
+
+/// 一条 f32 表的写记录（`None` = 本 chunk 不用该段 ⇒ 不发）。
+fn seg_write_f32(
+    seg: owl_iface::contract_vocab::Segment,
+    v: &[f32],
+) -> Option<owl_iface::contract_vocab::SegWrite> {
+    if v.is_empty() {
+        return None; // 空表 = 本 chunk 不用这一段（`max(1)` 占位）
+    }
+    Some(owl_iface::contract_vocab::SegWrite {
+        arena: seg.arena,
+        seg: seg.seg,
+        off_bytes: 0,
+        dtype: Dtype::F32,
+        bytes: v.iter().flat_map(|f| f.to_le_bytes()).collect(),
+    })
+}
+
+/// **一次写完整张 arena**（记账式：不等回执，错误由 chunk 边界的 `settle` 上抛）。
+///
+/// 为什么必须一条命令：每次写要挂一个流回调收尾，回调会打断提交批处理 ——
+/// 单发 19 张表/chunk 实测 **+9 ms/chunk**（−7% 吞吐）。合成一条 = 一个回调。
+async fn write_arena<D: owl_iface::contract::DeviceClient>(
+    face: &mut D,
+    writes: Vec<Option<owl_iface::contract_vocab::SegWrite>>,
+    what: &str,
+) -> Result<()> {
+    let writes: Vec<owl_iface::contract_vocab::SegWrite> = writes.into_iter().flatten().collect();
+    if writes.is_empty() {
+        return Ok(());
+    }
+    face.write_segs_queued(&writes)
+        .await
+        .map_err(|e| ModelError::Msg(format!("prefill arena({what}): 批量写段失败 :: {e}")))
+}
+
 impl ChunkInputs {
-    /// 从池的层视图 + 本 chunk 的 host 表构造(纯 host 叶子;无设备往返)。
-    pub(crate) fn build(
-        pool: &crate::state::StatePool,
-        tb: &ChunkTables,
-        t: usize,
-        bt_leaf: TensorOps,
-    ) -> Self {
-        // **一次 Htod 装全部小表**（2026-12-04）：旧实现每张量一个
-        // `from_host` ⇒ 每 chunk 4~7 次 Htod ack，每次要等目标块的
-        // memset 清零序（`wait_zeroing`，实测 ~947 µs/次）。打包成
-        // 一个 f32 大张量、一次上传，下游用 `slice_view` 取视图
-        // （零内核、零节点，指针 + 元素 offset）。
+    /// **本 chunk 的打包表(纯 host)**:所有逐行小表的唯一取值点。
+    ///
+    /// 旧形态 = 拼成一块 `pack` + 6 个 `slice_view`（2026-12-04 为了"一次 Htod
+    /// 装全部小表"）。arena 档下**切片不可表达**（`Arg::Segment` 无偏移）⇒
+    /// 改成一段一表：语义更硬（字段名 = 槽语义），且每张表各自有身份。
+    pub(crate) fn pack(pool: &crate::state::StatePool, tb: &ChunkTables, t: usize) -> ChunkPack {
         let has_swa = pool.kv_has_swa();
         let swa_limit = pool.swa_slot_limit().max(1);
         // SWA 环是**逻辑 token 位置**的环（`pos % swa_cells`），不是全量池
-        // 物理槽的环。全量池的物理页由 store 自由链分配，页号带任意基址；
+        // 物理槽的环：全量池的物理页由 store 自由链分配，页号带任意基址；
         // 拿物理槽取模会让 `bt_swa` 与写入槽在页号基址非 0 时错位。
-        // SWA 环 slots 是派生的（全量池物理页基址任意，必须用**逻辑 token
-        // 位置**取模，见下）；不启用时直接别名 slots。
         let swa: Vec<f32> = if has_swa {
             (tb.kv_base..tb.kv_base + t)
                 .map(|pos| (pos % swa_limit) as f32)
@@ -86,34 +221,41 @@ impl ChunkInputs {
         } else {
             Vec::new()
         };
+        ChunkPack {
+            slots: tb.slots.clone(),
+            swa,
+            lens: tb.lens.clone(),
+            gdn_slot: tb.gdn_slot,
+            ids: tb.ids.clone(),
+            pos: tb.pos.clone(),
+            seq_cu: tb.seq_cu.clone(),
+        }
+    }
 
-        // ---- 打包（顺序固定；offset 以 f32 元素计）----
-        let mut pack: Vec<f32> = Vec::with_capacity(t * 4 + 3);
-        let o_slots = pack.len();
-        pack.extend_from_slice(&tb.slots);
-        let o_swa = pack.len();
-        pack.extend_from_slice(&swa);
-        let o_lens = pack.len();
-        pack.extend_from_slice(&tb.lens);
-        let o_gdn = pack.len();
-        pack.push(tb.gdn_slot);
-        let o_ids = pack.len();
-        pack.extend_from_slice(&tb.ids);
-        let o_pos = pack.len();
-        pack.extend_from_slice(&tb.pos);
-        let o_cu = pack.len();
-        pack.extend_from_slice(&tb.seq_cu);
-        let pack_t = TensorOps::from_host(Dtype::F32, vec![pack.len()], &f32b(&pack));
-
-        let slots_leaf = pack_t.slice_view(o_slots, vec![t]);
-        let slots_swa_leaf = if has_swa {
-            pack_t.slice_view(o_swa, vec![t])
+    /// 由 **arena 段句柄** + 池的层视图构造（写字节由调用方在 alloc 后立即做）。
+    ///
+    /// 叶子全是 `Op::Seg`（身份 = `(arena, seg)`，建叶时定死）—— 没有偏移、
+    /// 没有侧表、没有"按 offset 0 读整块"的可能。
+    pub(crate) fn build(
+        pool: &crate::state::StatePool,
+        tb: &ChunkTables,
+        t: usize,
+        bt_leaf: TensorOps,
+        a: &ChunkTableArena,
+    ) -> Self {
+        let seg = |s: owl_iface::contract_vocab::Segment, shape: Vec<usize>| {
+            TensorOps::seg(s.arena, s.seg, Dtype::F32, shape)
+        };
+        let slots_leaf = seg(a.slots, vec![t]);
+        let slots_swa_leaf = if pool.kv_has_swa() {
+            seg(a.slots_swa, vec![t])
         } else {
+            // 无 SWA 环 ⇒ 与 slots 同一张表（同一身份，零拷贝）
             slots_leaf.clone()
         };
         let bt_swa = pool.bt_swa_leaf().unwrap_or_else(|| bt_leaf.clone());
-        let lens_leaf = pack_t.slice_view(o_lens, vec![t]);
-        let gdn_slot = pack_t.slice_view(o_gdn, vec![1]);
+        let lens_leaf = seg(a.lens, vec![t]);
+        let gdn_slot = seg(a.gdn_slot, vec![1]);
         let kvs_step: Vec<KvBuffers> = pool
             .kv_caches()
             .iter()
@@ -149,12 +291,12 @@ impl ChunkInputs {
         Self {
             kvs_step,
             gdns_step,
-            ids_t: pack_t.slice_view(o_ids, vec![t]),
-            pos_t: pack_t.slice_view(o_pos, vec![t]),
+            ids_t: seg(a.ids, vec![t]),
+            pos_t: seg(a.pos, vec![t]),
             slots_leaf,
             lens_leaf,
             gdn_slot,
-            seq_cu: pack_t.slice_view(o_cu, vec![tb.seq_cu.len()]),
+            seq_cu: seg(a.seq_cu, vec![tb.seq_cu.len()]),
         }
     }
 }
@@ -455,6 +597,19 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
 
     /// 抽干解释器块池（真 free 空闲表；在租块仍归调用方）。
     pub(crate) async fn drain_interp_pool(&mut self) -> Result<()> {
+        // **收干在飞写/发射的回执**（2026-12-17，本 turn 的最后一道闸）。
+        //
+        // 为什么必须收：`flush()` 把整批发射的 ack 挂进 `pending_writes`（同流
+        // FIFO 已保序，等 ack 只为**捞错误**）。若不在 turn 收尾收掉，最后一批
+        // 的失败会被**静默丢弃** —— 本轮实测就踩到：家族路的段实参解析失败，
+        // 每条发射都失败、turn 却"成功"返回残渣输出（最坏一类的静默失败）。
+        //
+        // 两代账（`pending_prev` / `pending_cur`）⇒ 收两次才清空。
+        for _ in 0..2 {
+            self.graphs.session.face_mut().settle_pending_writes().await?;
+        }
+        // 上一 chunk 的小表 arena 一并真还（末 chunk / 出错路径的确定归宿）。
+        self.free_pending_chunk_arenas().await?;
         let Some(mut pool) = self.interp_pool.take() else {
             return Ok(());
         };
@@ -463,6 +618,20 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             self.graphs.session.face_mut().free(&ids).await?;
         }
         self.interp_pool = Some(pool);
+        Ok(())
+    }
+
+    /// **归还上一 chunk 申请的 arena**（2026-12-17）。
+    ///
+    /// 语义：解绑 arena + 把底层块交回服务端池（`free_layout`）；同流（COMPUTE）
+    /// free ⇒ 排在它自己的核之后，无需等待。无待还 = 零命令。
+    pub(crate) async fn free_pending_chunk_arenas(&mut self) -> Result<()> {
+        let arenas = std::mem::take(&mut self.pending_chunk_arenas);
+        for arena in arenas {
+            self.graphs.session.face_mut().free_layout(arena).await.map_err(
+                |e| ModelError::Msg(format!("prefill arena: free_layout({arena}) 失败 :: {e}")),
+            )?;
+        }
         Ok(())
     }
 
@@ -572,24 +741,32 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         )?;
         // **B-3e-2 第 3 项**:子集档 ⇒ 把本 chunk 的"过去表"写进池里的视图块,
         // 并把它当作 `block_tables`(eager prefill 无图,块叶直接可用)。
-        let bt_leaf = match past_view.as_ref() {
+        //
+        // 两条来源必须分开（**不要**把"池里的持久叶"和"本 chunk 的 host 值"混成
+        // 一个 `Option`：`Some((pages,_))` 分支若回落成 `bt_leaf_flat()` 就是
+        // **子集档读错页**——持久叶只含 turn 起点的旧链）。
+        enum ChunkBt {
+            /// 本 chunk 从 host 现算（写进 arena 段 `bt`）
+            Values(Vec<f32>),
+            /// 池里的持久叶（地址固定，不走 arena；`select_view` / 稠密非 int8）
+            Pool(TensorOps),
+        }
+        let bt: ChunkBt = match past_view.as_ref() {
             // **TTFT 窗口**：视图页链是临时的，不占 `select_view` 持久槽
             // （窗口档不搬块、不产生宿主占位符，故不需要选择层的池槽）。
             Some((pages, _)) if host.knobs.prefill_window_tokens > 0 => {
-                let chain: Vec<f32> = pages.iter().map(|b| *b as f32).collect();
-                let n = chain.len().max(1);
-                TensorOps::from_host(Dtype::F32, vec![1, n], &f32b(&chain))
+                ChunkBt::Values(pages.iter().map(|b| *b as f32).collect())
             }
             Some((pages, _)) => {
                 {
                     let face = self.graphs.session.face_mut();
                     self.pool.write_select_view(face, pages).await?;
                 }
-                self.pool.select_view_leaf().ok_or_else(|| {
+                ChunkBt::Pool(self.pool.select_view_leaf().ok_or_else(|| {
                     owl_iface::contract::ModelError::Msg(
                         "部分驻留档缺视图表槽(PoolPlan::select_view 未开?)".into(),
                     )
-                })?
+                })?)
             }
             // INT8 prefill 核直接从 `block_tables` 取物理页；持久 `bt_leaf`
             // 只在 turn 起点写一次，而 `select_partial` 档的会话链按 chunk
@@ -608,27 +785,75 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         ),
                     });
                 }
-                let chain = dense_int8_bt_values(&bt_chain)?;
-                let n = chain.len().max(1);
-                TensorOps::from_host(Dtype::F32, vec![1, n], &f32b(&chain))
+                ChunkBt::Values(dense_int8_bt_values(&bt_chain)?)
             }
-            None => self.pool.bt_leaf_flat(),
+            None => ChunkBt::Pool(self.pool.bt_leaf_flat()),
         };
+        // ── **本 chunk 的小表 arena**（2026-12-17，替换 M5-c htod 场地）──
+        // 一张 arena、一段一表；偏移归服务端，叶子身份 `(arena, seg)` 建叶时定死。
+        // 上一 chunk 的 arena 在这里才归还（同流 free ⇒ 排在它自己的核之后；
+        // 顺带让"出错的 chunk"也有确定归宿：错误路径由 `drain_interp_pool` 收）。
+        let t_p0 = std::time::Instant::now();
+        let has_swa = self.pool.kv_has_swa();
+        let dims = ChunkArenaDims {
+            t,
+            n_swa: if has_swa { t } else { 1 },
+            n_cu: tb.seq_cu.len(),
+            n_bt: match &bt {
+                ChunkBt::Values(v) => v.len().max(1),
+                ChunkBt::Pool(_) => 1,
+            },
+            n_vlm: if host.vlm.is_some() { t } else { 1 },
+        };
+        let a = {
+            let face = self.graphs.session.face_mut();
+            ChunkTableArena::alloc(face, "prefill-chunk", &dims).await?
+        };
+        self.pending_chunk_arenas.push(a.slots.arena);
+        let pack = ChunkInputs::pack(&self.pool, &tb, t);
+        {
+            let face = self.graphs.session.face_mut();
+            write_arena(
+                face,
+                vec![
+                    seg_write_f32(a.slots, &pack.slots),
+                    seg_write_f32(a.slots_swa, &pack.swa),
+                    seg_write_f32(a.lens, &pack.lens),
+                    seg_write_f32(a.gdn_slot, &[pack.gdn_slot]),
+                    seg_write_f32(a.ids, &pack.ids),
+                    seg_write_f32(a.pos, &pack.pos),
+                    seg_write_f32(a.seq_cu, &pack.seq_cu),
+                    match &bt {
+                        ChunkBt::Values(v) => seg_write_f32(a.bt, v),
+                        ChunkBt::Pool(_) => None,
+                    },
+                ],
+                "chunk",
+            )
+            .await?;
+        }
+        let bt_leaf = match &bt {
+            ChunkBt::Values(v) => {
+                TensorOps::seg(a.bt.arena, a.bt.seg, Dtype::F32, vec![1, v.len().max(1)])
+            }
+            ChunkBt::Pool(t) => t.clone(),
+        };
+        // 可选表用 `max(1)` 占位：这里显式自证"写入量 ≤ 段容量"，免得将来
+        // 改结构时出现"声明 1 元素、却写 n 行"（服务端 write_seg 也会拒，双保险）。
+        debug_assert!(pack.swa.len() <= dims.n_swa);
+        debug_assert!(pack.seq_cu.len() <= dims.n_cu);
+        debug_assert!(match &bt {
+            ChunkBt::Values(v) => v.len() <= dims.n_bt,
+            ChunkBt::Pool(_) => true,
+        });
         // **本 chunk 的设备输入束**(S6i):叶子全是池缓冲的视图(地址归池),
         // 由 `ChunkInputs::build` 一次备齐 —— 执行函数不再逐行摊 9 个 let。
-        let t_p0 = std::time::Instant::now();
-        let ci = ChunkInputs::build(&self.pool, &tb, t, bt_leaf);
+        let ci = ChunkInputs::build(&self.pool, &tb, t, bt_leaf, &a);
         mrec("pp.build", t_p0.elapsed());
         // **M4（chunk 流水）**：本 chunk 用哪一份 A/B 持久表槽（FI 四件 + GDN 序列表）。
         // 每 chunk 翻一次；下一 chunk 写另一份 ⇒ 上一 chunk 仍在飞的核读的是旧份
         // （没有这条，去掉 chunk 边界同步就会读到被覆写的表 —— 见施工单 §M4 的隔离实验）。
         let prefill_buf = self.pool.next_prefill_buf();
-        // **小表 Htod 场地**（PP 段间流水，2026-12-16）：本 chunk 的 `Op::Htod`
-        // 全写进这块持久场地（同 A/B 拍，与 FI/GDN 表同律），
-        // 记账式发起 ⇒ 一个 chunk 内二十多个 Htod 不再每拍把设备排空。
-        let htod_slab = self.pool.htod_slab(prefill_buf).map(|(block, cap)| {
-            owl_models::interpreters::HtodSlab { block, cap }
-        });
         // FlashInfer 表四件套(i32 设备;OWL_FLASHINFER=1 时非空,E1.5):
         // q_cu=[0,T] / indices=块链 / indptr=[0,nb] / last_len=末页有效数。
         // ⚠️ 预物化(eval 往返同步)而非 from_host 叶子:Htod 在 H2D 流、
@@ -768,7 +993,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .ok_or_else(|| ModelError::EngineInvariant {
                         what: "PLE: 池未附加 conv 状态（qwen4_ple 与 enable_ple 不同源？）".into(),
                     })?;
-                let slots = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[gdn_slot_v as f32]));
+                // PLE 的槽标量也走 arena（同 chunk 的段）：本 chunk 内只读一次，
+                // 没有跨 eval 生命周期 ⇒ 不需要侧表偏移。
+                {
+                    let face = self.graphs.session.face_mut();
+                    write_arena(
+                        face,
+                        vec![seg_write_f32(a.ple_slot, &[gdn_slot_v as f32])],
+                        "ple_slot",
+                    )
+                    .await?;
+                }
+                let slots = TensorOps::seg(a.ple_slot.arena, a.ple_slot.seg, Dtype::F32, vec![1]);
                 (Some(emb), Some(emb_blk), Some(state), Some(slots))
             }
         };
@@ -837,13 +1073,23 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         what: "QSA 与子集/驱逐视图不兼容（selection 指向全序列逻辑位）".into(),
                     });
                 }
-                Some(crate::exec::qsa::QsaStep::build(
-                    qcfg,
-                    &[base + t],
-                    &[0, t],
-                    &[tb.bt.as_slice()],
-                    gmax,
-                )?)
+                // **arena 口径**（2026-12-17）：11 张步表各占一段、记账式写，
+                // 不再每表一次设备排空（旧口径 = 11 个 `Op::Htod` ⇒ 11 次排空）。
+                let (step, qsa_arena) = {
+                    let face = self.graphs.session.face_mut();
+                    crate::exec::qsa::QsaStep::build_in(
+                        face,
+                        "prefill-qsa",
+                        qcfg,
+                        &[base + t],
+                        &[0, t],
+                        &[tb.bt.as_slice()],
+                        gmax,
+                    )
+                    .await?
+                };
+                self.pending_chunk_arenas.push(qsa_arena.arena());
+                Some(step)
             }
             _ => None,
         };
@@ -892,31 +1138,53 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // ── **VLM:本 chunk 的 m-RoPE / 图像注入**(2026-10-20)──
         // 行号表/余弦表按 chunk 行号切;`has_image=false` 的块只装 rope
         // (image_scatter 不必跑全 -1 表)。塔输出 `merged` 是 turn 域设备叶。
-        let (vlm_cos, vlm_sin, mut vlm_idx, vlm_pos);
+        let (vlm_cos, vlm_sin, vlm_idx, vlm_pos);
         if let Some(v) = host.vlm {
-            let (cos, sin, idx, pos, has_image) = v.ins.chunk_tables(base, t);
-            vlm_cos = cos;
-            vlm_sin = sin;
-            vlm_idx = idx;
-            vlm_pos = pos;
-            // 紧凑 merged：全局行号 → 紧凑行号；-1 = 该图已被前缀覆盖。
-            // `chunk_tables` 返回的是设备叶，不能就地改；用 host 侧
-            // `idx_host` 重新铸一张本 chunk 的映射表。
-            if let Some(map) = v.merged_row_map.as_ref() {
-                let lo = base.min(v.ins.tokens);
-                let hi = base.saturating_add(t).min(v.ins.tokens);
-                let n = hi.saturating_sub(lo);
-                let mut bytes = Vec::with_capacity(n * 4);
-                for &x in &v.ins.idx_host[lo..hi] {
-                    let y = if x >= 0.0 {
-                        map.get(x as usize).copied().unwrap_or(-1) as f32
-                    } else {
-                        -1.0
-                    };
-                    bytes.extend_from_slice(&y.to_le_bytes());
-                }
-                vlm_idx = TensorOps::from_host(Dtype::F32, vec![n], &bytes);
+            // **两张表走本 chunk 的 arena**（2026-12-17；2026-12-16 NaN 案的正主）：
+            // 旧实现是 `TensorOps::from_host` —— turn 域表进了"M5-c 共享场地"，
+            // 偏移记在每次 eval 新建的侧表里；下一个 eval 查不到 ⇒ 核按 offset 0
+            // 把 slots 当 cos/sin。现在段身份定死在叶子上，协议里没有偏移。
+            let lo = base.min(v.ins.tokens);
+            let hi = base.saturating_add(t).min(v.ins.tokens);
+            let n = hi.saturating_sub(lo);
+            let (idx_bytes, pos_bytes, has_image) =
+                v.ins.chunk_table_bytes(base, t, v.merged_row_map.as_deref());
+            // pos 域：必须是本 chunk 的绝对行号 `[base, base+t)`，且落在 cos/sin
+            // 行表内（越界 = 2026-12-15 那个"尾巴 2 行越表尾"的同型病）。
+            let pos0 = lo as f32;
+            let pos1 = pos0 + n as f32;
+            if pos0 < 0.0 || pos1 > v.ins.cos.shape()[0] as f32 {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "prefill VLM: pos 域 [{pos0}, {pos1}) 越 cos/sin 行表 {} 行（base={base} t={t}）",
+                        v.ins.cos.shape()[0]
+                    ),
+                });
             }
+            {
+                let face = self.graphs.session.face_mut();
+                let idx_f: Vec<f32> = idx_bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let pos_f: Vec<f32> = pos_bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                write_arena(
+                    face,
+                    vec![
+                        seg_write_f32(a.vlm_idx, &idx_f),
+                        seg_write_f32(a.vlm_pos, &pos_f),
+                    ],
+                    "vlm",
+                )
+                .await?;
+            }
+            vlm_cos = &v.ins.cos;
+            vlm_sin = &v.ins.sin;
+            vlm_idx = TensorOps::seg(a.vlm_idx.arena, a.vlm_idx.seg, Dtype::F32, vec![n]);
+            vlm_pos = TensorOps::seg(a.vlm_pos.arena, a.vlm_pos.seg, Dtype::F32, vec![n]);
             if host.knobs.probes.debug {
                 let lo = base.min(v.ins.tokens);
                 let hi = base.saturating_add(t).min(v.ins.tokens);
@@ -986,12 +1254,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             let face = self.graphs.session.face_mut();
             t_prep += t_e0.elapsed();
             let t_e1 = std::time::Instant::now();
-            let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+            let outs = owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
                 &roots,
                 face,
                 env,
                 self.boot.tp.as_ref(),
-                htod_slab.clone(),
                 self.interp_pool.as_mut(),
             )
             .await?;
@@ -1111,12 +1378,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let want = roots.len();
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
-                let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+                let outs = owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
                     &roots,
                     face,
                     env,
                     self.boot.tp.as_ref(),
-                    htod_slab.clone(),
                     self.interp_pool.as_mut(),
                 )
                 .await;
@@ -1138,7 +1404,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // 池先借出去（`eval_root_and_q` 要 `&mut self`，直接传会双借）
                 let mut pool = self.interp_pool.take();
                 let r = self
-                    .eval_root_and_q(&hidden_full, cov_sink.as_ref(), htod_slab.clone(), pool.as_mut())
+                    .eval_root_and_q(&hidden_full, cov_sink.as_ref(), pool.as_mut())
                     .await;
                 self.interp_pool = pool;
                 let (b, a, q) = r?;
@@ -1294,12 +1560,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // scoped 回收后更拿不到)。见下方发布块。
                 let tok = owl_models::ops::argmax_f32idx(&logits, vocab, 0);
                 let trees: [&TensorOps; 2] = [&logits, &tok];
-                owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+                owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
                     &trees,
                     face,
                     env,
                     self.boot.tp.as_ref(),
-                    htod_slab.clone(),
                     self.interp_pool.as_mut(),
                 )
                 .await?
@@ -1669,12 +1934,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let want = roots.len();
                 let env = self.env();
                 let face = self.graphs.session.face_mut();
-                let outs = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
+                let outs = owl_models::interpreters::eval_ops_multi_scoped_env_borrowed_pool(
                     &roots,
                     face,
                     env,
                     self.boot.tp.as_ref(),
-                    htod_slab.clone(),
                     self.interp_pool.as_mut(),
                 )
                 .await;
@@ -1696,7 +1960,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 // 池先借出去（`eval_root_and_q` 要 `&mut self`，直接传会双借）
                 let mut pool = self.interp_pool.take();
                 let r = self
-                    .eval_root_and_q(&tree, cov_sink.as_ref(), htod_slab.clone(), pool.as_mut())
+                    .eval_root_and_q(&tree, cov_sink.as_ref(), pool.as_mut())
                     .await;
                 self.interp_pool = pool;
                 let (b, a, q) = r?;

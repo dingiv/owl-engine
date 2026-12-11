@@ -527,44 +527,51 @@ pub struct VlmInputs {
 }
 
 impl VlmInputs {
-    /// **chunk 切片**(引擎 prefill 每块用):返回
-    /// `(cos, sin, idx, pos, has_image)`。
+    /// **chunk 的两张行号表字节**（引擎 prefill 每块用）。
     ///
-    /// **表契约 = 整轮 m-RoPE 表 + 绝对行号**（2026-12-07 统一）：
-    /// `cos/sin` 是 `inputs_from_positions` 期上传的**整轮** `[L, half]` 表
-    /// （与 [`VlmRequest::bind`] 同一份真源），`pos[t] = base + t` 是**绝对
-    /// token 行号** —— rope 核按 `pos` 取行，行号与表行一一对应。
+    /// 返回 `(idx_bytes, pos_bytes, has_image)`：
+    /// * `idx` = 本 chunk 的塔行号表（`≥0` 取塔输出行；负 = 文本位保留 embed），
+    ///   `map` = 紧凑化映射（`merged_row_map`；`-1` = 该图已被前缀覆盖）；
+    /// * `pos` = **绝对** token 行号 `[lo, lo+n)`（rope 核按 `pos[t']` 索引整轮表）；
+    /// * `has_image` = 本块含 ≥1 个视觉占位（否则调用方跳过 `image_scatter`）。
     ///
-    /// 为什么不再按 chunk 切表（旧口径 = 局部 `[n, half]` + 局部 pos）：
-    /// Qwen4 的 indexer 压缩键用 **group 首 token 的绝对行号**（`work_pos`）
-    /// 做 RoPE，跨 chunk 边界的 group 首 token 落在上一块 ⇒ 局部表里没有
-    /// 那一行。整轮表让"局部/跨块"两种行号都落在同一张表上（同一轮表总量
-    /// 不变：chunk 切片之和 = L 行）。
+    /// 为什么返回**字节**而不是 `TensorOps`（2026-12-17）：这两张表是本 chunk 的
+    /// 域内小表，走 arena 段（`write_seg`）—— 表身份 `(arena, seg)` 由调用方在
+    /// **建叶时**定死，模型层只负责“填什么”，不参与偏移/分配。
     ///
-    /// `has_image` = 本块含 ≥1 个视觉占位(`idx >= 0`)，否则调用方跳过
-    /// `image_scatter`(省一次无意义的全 `-1` 扫描)。
-    pub fn chunk_tables(
+    /// 表契约仍是**整轮 m-RoPE 表 + 绝对行号**（2026-12-07 统一）：`cos/sin` 是
+    /// 整轮 `[L, half]`（见 [`VlmInputs::cos`]），`pos[t'] = base + t'`。不再按
+    /// chunk 切表：Qwen4 的 indexer 压缩键用 **group 首 token 的绝对行号**
+    /// （`work_pos`）做 RoPE，跨 chunk 边界的 group 首 token 落在上一块 ⇒ 局部表
+    /// 里没有那一行。
+    pub fn chunk_table_bytes(
         &self,
         base: usize,
         t: usize,
-    ) -> (&TensorOps, &TensorOps, TensorOps, TensorOps, bool) {
+        map: Option<&[i32]>,
+    ) -> (Vec<u8>, Vec<u8>, bool) {
         let lo = base.min(self.tokens);
         let hi = base.saturating_add(t).min(self.tokens);
         let n = hi.saturating_sub(lo);
         let idx = &self.idx_host[lo..hi];
         let has_image = idx.iter().any(|&x| x >= 0.0);
-        let idx_bytes: Vec<u8> = idx.iter().flat_map(|x| x.to_le_bytes()).collect();
-        // 绝对行号：rope 核按 `pos[t]` 索引整轮表的行。
+        let mut idx_bytes = Vec::with_capacity(n * 4);
+        for &x in idx {
+            let y = match map {
+                Some(m) if x >= 0.0 => m
+                    .get(x as usize)
+                    .copied()
+                    .map(|v| v as f32)
+                    .unwrap_or(-1.0),
+                Some(_) => -1.0,
+                None => x,
+            };
+            idx_bytes.extend_from_slice(&y.to_le_bytes());
+        }
         let pos_bytes: Vec<u8> = (0..n)
             .flat_map(|i| ((lo + i) as f32).to_le_bytes())
             .collect();
-        (
-            &self.cos,
-            &self.sin,
-            TensorOps::from_host(Dtype::F32, vec![n], &idx_bytes),
-            TensorOps::from_host(Dtype::F32, vec![n], &pos_bytes),
-            has_image,
-        )
+        (idx_bytes, pos_bytes, has_image)
     }
 }
 
@@ -1071,8 +1078,8 @@ impl Loadable for Vlm {
 mod tests {
     use super::*;
 
-    /// chunk 切片:m-RoPE/行号按行切,`has_image` 只在含视觉占位的块为真;
-    /// **pos 必须是本 chunk 的局部行号**(cos/sin 是 chunk 行表)。
+    /// chunk 两张表:行**绝对**编号（cos/sin 是整轮表）、`has_image` 只在含
+    /// 视觉占位的块为真、紧凑映射把已覆盖的图行折成 `-1`。
     #[tokio::test]
     async fn chunk_tables_slice_and_image_flag() {
         let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -1089,18 +1096,18 @@ mod tests {
             tokens: 4,
             delta: 3,
         };
-        let (cos, _, _, pos, has) = ins.chunk_tables(1, 2);
+        let (_, pos, has) = ins.chunk_table_bytes(1, 2, None);
         assert!(has, "chunk 1..3 含 idx=0");
-        assert_eq!(cos.shape(), vec![4, 2], "整轮表（不按 chunk 切）");
-        let mut face = owl_cpu::CpuFace::new();
-        let got = harvest(&mut face, &pos).await;
-        assert_eq!(got, vec![1.0, 2.0], "pos = 绝对 token 行号");
-        let (_, _, _, _, no) = ins.chunk_tables(0, 1);
+        assert_eq!(pos, f32b(&[1.0, 2.0]), "pos = 绝对 token 行号");
+        let (idx, _, no) = ins.chunk_table_bytes(0, 1, None);
         assert!(!no, "chunk 0..1 全文本");
-        let (_, _, _, pos, tail) = ins.chunk_tables(3, 8);
+        assert_eq!(idx, f32b(&[-1.0]), "idx 原样（无映射）");
+        let (_, pos, tail) = ins.chunk_table_bytes(3, 8, None);
         assert!(tail, "越界钳到 tokens");
-        let got = harvest(&mut face, &pos).await;
-        assert_eq!(got, vec![3.0], "尾块 pos 同样是绝对行号");
+        assert_eq!(pos, f32b(&[3.0]), "尾块 pos 同样是绝对行号");
+        // 紧凑映射：图行 0/1 → 紧凑 7/5；文本位保持 -1
+        let (idx, _, _) = ins.chunk_table_bytes(0, 4, Some(&[7, 5]));
+        assert_eq!(idx, f32b(&[-1.0, 7.0, -1.0, 5.0]), "按 merged_row_map 折行");
     }
 
     /// **27B 真实 config.json 的 VLM 超参可解析**(纯 JSON,不装权重/不占卡)。
