@@ -300,6 +300,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let pool = dev.interp_pool.as_mut();
         let face = dev.graphs.session.face_mut();
         let pick = dev.graphs.qwen4_head_pick.as_ref();
-        draft_steps(face, st, io, pick, h, ids, base, true, slab, pool).await
+        let (tok, res) = draft_steps(face, st, io, pick, h, ids, base, true, slab, pool).await?;
+        // `want_token = true` ⇒ 必带 res_hc 块（命名的结构事实，不是 unwrap 兜底）
+        let res = res.ok_or_else(|| ModelError::EngineInvariant {
+            what: "Qwen4 MTP 步（want_token=true）缺 res_hc 块".into(),
+        })?;
+        Ok((tok, res))
     }
 }

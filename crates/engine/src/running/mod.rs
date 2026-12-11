@@ -150,6 +150,8 @@ pub struct StepProbes {
     pub dflash_probe: bool,
     /// 草稿逐位追踪（只打已在关键路径读回的 draft/accept 账；TP2 可用）
     pub draft_trace: bool,
+    /// **MTP 草稿链 KV 指纹**（`[probes] mtp_chain_hash`；链 KV 逐位门的量具）
+    pub mtp_chain_hash: bool,
     /// **深度阶梯判定轨迹**（每轮一行；只读 host 账，零 dtoh/sync）
     pub ladder_trace: bool,
     /// **M2 合批竞态二分**（见 `ProbesCfg`；只加 dtoh/sync）
@@ -184,6 +186,7 @@ impl StepProbes {
             trace_gate: p.trace_gate,
             dflash_probe: p.dflash_probe,
             draft_trace: p.draft_trace,
+            mtp_chain_hash: p.mtp_chain_hash,
             ladder_trace: p.ladder_trace,
             m2_diag_verify: p.m2_diag_verify,
             m2_diag_stage: p.m2_diag_stage,

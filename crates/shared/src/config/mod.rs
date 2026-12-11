@@ -2527,6 +2527,15 @@ pub struct ProbesCfg {
     pub m2_diag_stage: bool,
     #[serde(default)]
     pub m2_diag_rows: bool,
+    /// **MTP 草稿链 KV 的逐位指纹**（2026-12-15；`[probes] mtp_chain_hash`）。
+    ///
+    /// 每个 prefill chunk 末尾把**草稿 KV 池叶**（k/v 两片）D2H 一遍并打印
+    /// `[mtp-chain-hash]`（FNV-1a 64，k/v 各一枚）。用途 = **链 KV 逐位门**：
+    /// catch-up 的等价性（例如 KV-only 前向）只能用它判，不能靠 AL/端到端 hash
+    /// 反推（AL 是彩票，端到端 hash 会把草稿噪声当数值变化）。
+    /// 代价 = 每 chunk 一次 O(池) 回读（fp8 池 ≈33 MiB @32k ctx）；生产恒 false。
+    #[serde(default)]
+    pub mtp_chain_hash: bool,
     /// **深度阶梯的判定轨迹**（`[probes] ladder_trace`；只读 host 账，零 dtoh/sync）。
     ///
     /// 每轮一行 `[spec-ladder]`，把 `depth_ladder_step` 的**全部输入**与结论打出来：

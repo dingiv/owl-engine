@@ -385,6 +385,8 @@ debug = false
 trace_gate = false
 dflash_probe = false
 draft_trace = false
+# **MTP 草稿链 KV 逐位指纹**（诊断面；每 prefill chunk 回读草稿池并打 FNV-1a）
+mtp_chain_hash = false
 # 深度阶梯的判定轨迹（每轮一行 `[spec-ladder] trace ...`：active depth / m /
 # 窗口轮数·token·饱和轮 / AL / 两条滞回计数 / 动作 / 本轮已耗时）。
 # 只读 host 账，零 dtoh/sync；用来分清「没接通」（零行）与「机制不对」（有行但状态不动）。

@@ -59,6 +59,17 @@ impl Qwen4Mixer {
         }
     }
 
+    /// **只要 KV**（MTP catch-up，2026-12-15）：只有 QSA 有这条路。
+    ///
+    /// 返回该层三件副作用的根（`K0 写 → compress → carry`）；`None` = 本 mixer
+    /// 不支持（GDN / Full）⇒ 调用方必须回落整层前向。
+    pub fn write_kv_only(&self, xs: &TensorOps, ctx: &ForwardCtx) -> Option<TensorOps> {
+        match self {
+            Self::Qsa(q) => Some(q.write_kv_only(xs, ctx)),
+            _ => None,
+        }
+    }
+
     /// 带预计算 selection 的前向；只有 QSA 消费 selection，其它臂忽略。
     pub fn forward_with_selection(
         &self,
@@ -227,6 +238,36 @@ impl Qwen4DecoderLayer {
     ) -> Vec<TensorOps> {
         self.forward_streams_impl(streams, ctx, Some((selection, valid)))
             .0
+    }
+
+    /// **KV-only 前向**（MTP catch-up，2026-12-15）：只做
+    /// `attn_hc.mix → mixer.write_kv_only`，**不**做 combine / FFN / 第二组 HC。
+    ///
+    /// 语义前提（调用方保证）：本层的输出（`[T,H]×hc` 残差）没人读，只要
+    /// "本层在池里留下的 KV / indexer 压缩组 / carry" —— MTP 的 prefill catch-up
+    /// 正是如此（`draft_steps(want_token=false)` 的返回值当场被 free）。
+    /// 因此这一刀**不改任何数值**：链 KV 由同一批投影 + 同一批写核产生。
+    ///
+    /// 返回副作用根（1 个）；`Err` = 本层 mixer 不支持 KV-only（GDN/Full）。
+    pub fn forward_kv_only(
+        &self,
+        streams: &[TensorOps],
+        ctx: &ForwardCtx,
+    ) -> Result<Vec<TensorOps>, crate::contract::ModelError> {
+        if streams.len() != self.attn_hc.hc() {
+            return Err(crate::contract::ModelError::Msg(format!(
+                "Qwen4DecoderLayer(kv-only): streams {} ≠ hc {}",
+                streams.len(),
+                self.attn_hc.hc()
+            )));
+        }
+        let attn = self.attn_hc.mix(streams, ctx);
+        match self.mixer.write_kv_only(&attn.mixed, ctx) {
+            Some(root) => Ok(vec![root]),
+            None => Err(crate::contract::ModelError::Msg(
+                "Qwen4DecoderLayer(kv-only): 本层 mixer 没有 KV-only 路（只有 QSA 有）".into(),
+            )),
+        }
     }
 
     /// 4-stream 前向 + **本层 attention/GDN 支路的 `mixed` 输入**（DFlash2 tap 用）。

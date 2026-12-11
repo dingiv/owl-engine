@@ -395,6 +395,26 @@ impl Qwen4Mtp {
         Ok(self.mix_and_flatten(&streams, ctx))
     }
 
+    /// **KV-only 前向**（MTP catch-up，2026-12-15）：front → 一层的
+    /// `attn_hc.mix` + QSA 的 `K0 写 / compress / carry`，到此为止。
+    ///
+    /// 与 [`Self::forward_streams`] 的差别只是"不建后面那些节点"：链 KV 由
+    /// 同一批投影与写核产生 ⇒ **逐位同**；被省掉的是注意力（T=2048 时
+    /// 20 ms/chunk）、MoE、两组 combine 与 head_mix —— 它们的产物在
+    /// catch-up 里本来就被丢弃。返回副作用根。
+    pub fn forward_kv_only(
+        &self,
+        h: &TensorOps,
+        e: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> Result<Vec<TensorOps>, ModelError> {
+        // 专家 bank 不在场 = MoE 层会响亮毒化；catch-up 不跑 MoE，但沿用同一道门
+        // （配置错时仍要在第一处报出来，不让"少跑一段"掩盖它）。
+        self.experts_ready()?;
+        let streams = self.front.forward(h, e, ctx)?;
+        self.layer.forward_kv_only(&streams, ctx)
+    }
+
     /// 生产档：QSA selection 由调用方（draft indexer / 引擎）供给。
     pub fn forward_with_selection(
         &self,

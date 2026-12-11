@@ -584,6 +584,25 @@ where
     eval_multi_scoped_inner(roots, face, env, tp, false, None, None, None)
 }
 
+/// **多根 side-effect + Htod 场地 + 持久块池**（2026-12-16 M5-c 的 side-effect 对位）。
+///
+/// 语义 = [`eval_ops_side_effect_env`]（根只触发执行、收尾自还）+ main 的
+/// `_slab_pool` 形参。MTP catch-up 的 KV-only 档两头都要：根是写核（必须 side-effect
+/// 口径），同 chunk 的小表 Htod 又要走场地/持久池（否则每发 Htod 都等 chunk 排水）。
+pub fn eval_ops_side_effect_env_slab_pool<'a, D>(
+    roots: &'a [&'a TensorOps],
+    face: &'a mut D,
+    env: crate::env::EnvProvider,
+    tp: Option<&'a crate::module::TpCtx>,
+    slab: Option<HtodSlab>,
+    pool: Option<&'a mut BlockPool>,
+) -> Pin<Box<dyn Future<Output = Result<Vec<Bytes>, ModelError>> + Send + 'a>>
+where
+    D: crate::contract::DeviceClient + 'a,
+{
+    eval_multi_scoped_inner(roots, face, env, tp, false, None, slab, pool)
+}
+
 /// **多根 side-effect + 显式块池预算**(0 = 关;>0 = 发射走**累积批**)。
 ///
 /// 与 [`eval_ops_side_effect_env`] 同口径(根只用于触发执行,收尾即还),但

@@ -2365,6 +2365,12 @@ pub(crate) struct RankBoot {
     /// 张量并行上下文(本 rank 的;`None` = 单卡)—— 执行面所有求值调用
     /// 把它传给解释器(行并行 allreduce 注入靠它;装配期填入,烘进每张图)
     pub(crate) tp: Option<owl_models::module::TpCtx>,
+    /// **步级探针**（`[probes]`；boot 一次解析、之后只读）。
+    ///
+    /// 为什么放在 boot 面：`RankDev` 的执行码（prefill/decode 各相）要按探针门
+    /// 决定"要不要多一次 D2H/落盘"，而它拿不到 `Engine.boot`。放这里 = 与
+    /// rope/env 同寿命的只读事实，不会在热路径上被改。
+    pub(crate) probes: crate::running::StepProbes,
     /// **视觉塔装配**(`[vision] enabled`;Some = VLM)。塔是 prefill-only 的
     /// 额外权重;文本 `model` 与它是同一份 Arc(见 `Vlm::from_model`)。
     pub(crate) vlm: Option<std::sync::Arc<owl_models::vlm::Vlm>>,
@@ -3941,6 +3947,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             spec: rm.spec,
             env: boot_env,
             tp,
+            probes: cfg.knobs.probes,
         },
         phase: boot_env.phase,
         spec_rt: spec,

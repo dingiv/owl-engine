@@ -570,6 +570,21 @@ impl Qwen4Qsa {
     /// `K0 写` → dep → `prepare_compress` → compressed → dep → `carry_update`
     /// → dep → `sparse_attention`。缺任一件 ⇒ 响亮毒化（不静默退稠密）。
     fn forward_paged(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        self.forward_paged_impl(xs, ctx, false)
+    }
+
+    /// **只要 KV**（MTP catch-up 用，2026-12-15）：跑到 ③ `carry_update` 就返回
+    /// —— 即 `K0 写` + `prepare_compress` + `carry_update` 三件副作用。
+    ///
+    /// 为什么可以停在 ③：草稿链的注意力**只读**池（写者 = ①的 `K0` 写核，在注意力
+    /// **之前**发射），而 catch-up 的 `out.h`（含注意力产物）由调用方立即丢弃
+    /// ⇒ ④选择 / ⑤注意力 / o_proj 全部与"链 KV"无关。
+    pub fn write_kv_only(&self, xs: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
+        self.forward_paged_impl(xs, ctx, true)
+    }
+
+    /// `kv_only = true` ⇒ 到 ③ 就返回（④⑤/o_proj 不建节点）。
+    fn forward_paged_impl(&self, xs: &TensorOps, ctx: &ForwardCtx, kv_only: bool) -> TensorOps {
         let tokens = ctx.tokens;
         let fail = |d: String| self.poison(tokens, xs.dtype, d);
         let Some(ix) = self.indexer else {
@@ -940,6 +955,12 @@ impl Qwen4Qsa {
         );
         if carry_dep.is_poisoned() {
             return fail("Qwen4Qsa::forward_paged: carry_update 声明毒化".into());
+        }
+
+        if kv_only {
+            // 三件副作用已全部入树（wr → compress → carry，后者是自身的依赖边）。
+            // 后面的 indexer-select / 注意力 / o_proj 与本函数无关，直接收摊。
+            return carry_dep;
         }
 
         // ---- ④ paged top-k ----

@@ -117,7 +117,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // 流水等完（实测 `prefill.mtp.ext.hole` p50 **27 ms**，全是等待，不是算力）。
     slab: Option<owl_models::interpreters::HtodSlab>,
     pool: Option<&mut owl_models::interpreters::planner::BlockPool>,
-) -> Result<(Vec<u32>, Bytes)> {
+) -> Result<(Vec<u32>, Option<Bytes>)> {
     let t = ids.len();
     if t == 0 {
         return Err(ModelError::EngineInvariant {
@@ -192,6 +192,36 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // e = emb(t)，h = 种子/接力；前向 = front → 一层 Qwen4 → head_mix
     crate::exec::mrec("spec.qwen4mtp.dstep.prep", t_prep.elapsed());
     let e = st.q4.embed().forward(&ids_t, &ctx);
+    // **catch-up（`want_token=false`）走 KV-only 前向**（2026-12-15）：
+    // 只建 front + 一层 attn_mix + `K0 写/compress/carry` 三类副作用节点，
+    // 跳过注意力 / MoE / combine / head（它们的产物本函数当场丢弃）。
+    // 链 KV 由同一批投影与同一批写核产生 ⇒ 与整层前向**逐位同**（AL 不变）。
+    // **catch-up 的 KV-only 开关**（2026-12-15）：核/模型面都通，实测 prefill
+    // 3736→4609 t/s（8k，+23%），链 KV 由 `[probes] mtp_chain_hash` 逐位把关。
+    //
+    // ⚠️ **rebase 到 888f0d67（M5-c slab/pool + PP）后默认关**：新基底上这条
+    // side-effect 口径会撞 `[copy-src-arg] … DeadBlock`（读已回收块，首请求 500）；
+    // 同一棵树关掉它跑标准协议 6/6 正常。⇒ 先关，等把"写核根 + slab/pool 口径"
+    // 的块寿命理清再翻（旧基底上已验过链 KV 逐位相同）。
+    const KV_ONLY_CATCHUP: bool = false;
+    // **只对 t>1 的 chunk 主体走 KV-only**（2026-12-15）：洞行播种那一发（t=1，
+    // `h=0`）在 side-effect 口径下写出的链 KV 与整层前向不同（`[probes]
+    // mtp_chain_hash` 定位到"洞行非零"）；它只有 1 行、成本可忽略 ⇒ 保留整层路。
+    let kv_only = KV_ONLY_CATCHUP && t > 1;
+    if !want_token && kv_only {
+        let ts_ev = std::time::Instant::now();
+        let roots = st.mtp.forward_kv_only(h, &e, &ctx)?;
+        let refs: Vec<&TensorOps> = roots.iter().collect();
+        // **side-effect 口径**（根 = 写核 `K0写/compress/carry`，值没人读；收尾由
+        // 解释器自还）+ main 的 Htod 场地 / 持久块池（同 chunk 的小表 Htod 不排干
+        // 整条 chunk 流水）。
+        owl_models::interpreters::eval_ops_side_effect_env_slab_pool(
+            &refs, face, st.env, st.tp, slab, pool,
+        )
+        .await?;
+        crate::exec::mrec("spec.qwen4mtp.eval.kvonly", ts_ev.elapsed());
+        return Ok((Vec::new(), None));
+    }
     let out = st.mtp.forward_streams(h, &e, &ctx)?;
     if out.y.is_poisoned() {
         return Err(ModelError::EngineInvariant {
@@ -208,7 +238,9 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     }
     crate::exec::mrec("spec.qwen4mtp.dstep.build", t_prep.elapsed());
     if !want_token {
-        // 只要 KV：单根 = res_hc（顺带把整条前向跑完）
+        // **默认路**（`KV_ONLY_CATCHUP = false`）：整条前向跑完，只 eval 单根
+        // `res_hc`（除链 KV 写之外全是废算，但它的数值行为是既有的、
+        // 已被逐字节门口径覆盖过）。
         let roots: [&TensorOps; 1] = [&out.h];
         let ts_ev = std::time::Instant::now();
         let blks = owl_models::interpreters::eval_ops_multi_scoped_env_slab_pool(
@@ -216,7 +248,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
         )
         .await?;
         crate::exec::mrec("spec.qwen4mtp.eval.kvonly", ts_ev.elapsed());
-        return Ok((Vec::new(), blks[0].clone()));
+        return Ok((Vec::new(), Some(blks[0].clone())));
     }
     // **只把末行喂 lm_head**（一段行的末位 = 最新预测位）：头是 Q6_K 全词表
     // （≈340 MB 权重），m 行的 MMVQ 是逐行重读 ⇒ 少一行就少一整趟权重读。
@@ -271,7 +303,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
             })?,
         None => idx,
     };
-    Ok((vec![tok], blks[1].clone()))
+    Ok((vec![tok], Some(blks[1].clone())))
 }
 
 /// **prefill 期是否把提示词灌进草稿 KV**（`(h_p, x_{p+1}) @ p+1`）。
@@ -322,6 +354,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // 的 29%），但里面是四件事（页链 / 新链清零 / 洞行 / 主 extend）——
         // 不分相就不知道该砍哪一刀。
         let t_all = std::time::Instant::now();
+        let chain_hash_probe = self.boot.probes.mtp_chain_hash;
         let (q4, mtp) = d.parts()?;
         let mut io = qwen4_draft_io(&self.pool, d)?
             .ok_or_else(|| ModelError::EngineInvariant {
@@ -428,7 +461,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         )
         .await?;
         let t_hf = std::time::Instant::now();
-        self.graphs.session.face_mut().free(&[res_hole.id]).await?;
+        // KV-only 档（`want_token=false` 且 t>1）没有对外块（副作用根由解释器自还）；
+        // 洞行那一发恒走整层前向 ⇒ 恒有块。
+        if let Some(r) = res_hole {
+            self.graphs.session.face_mut().free(&[r.id]).await?;
+        }
         crate::exec::mrec("prefill.mtp.ext.hole.free", t_hf.elapsed());
         crate::exec::mrec("prefill.mtp.ext.hole", t_hole.elapsed());
         crate::exec::mcnt("prefill.mtp.extend.hole", 1);
@@ -454,14 +491,104 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             self.interp_pool.as_mut(),
         )
         .await?;
-        // 这一发的 res_hc 没人消费（extend 只要 KV 落盘）
+        // 这一发的 res_hc 没人消费（extend 只要 KV 落盘）；KV-only 档没有块可还
         let t_mf = std::time::Instant::now();
-        let face = self.graphs.session.face_mut();
-        face.free(&[res.id]).await?;
+        if let Some(r) = res {
+            self.graphs.session.face_mut().free(&[r.id]).await?;
+        }
         crate::exec::mrec("prefill.mtp.ext.main.free", t_mf.elapsed());
         crate::exec::mrec("prefill.mtp.ext.main", t_main.elapsed());
         crate::exec::mrec("prefill.mtp.extend.all", t_all.elapsed());
         crate::exec::mcnt("prefill.mtp.extend.rows", t as u64);
+        // **链 KV 逐位指纹**（`[probes] mtp_chain_hash`，2026-12-15）：catch-up 的
+        // 等价性只能靠它判 —— 直接把草稿池的 k/v 叶回读并打一枚 FNV-1a 64。
+        // 注意：整片池而不是"链上的块"，因为池是**本会话独占**的草稿链池，
+        // 且整片回读只需一次 dtoh（逐块会变成数十次小拷贝）。
+        if chain_hash_probe {
+            // **只哈希链上的块**（`io.bt`），不哈希整片池：池块跨请求复用，
+            // 整片哈希会把"没写的块里的上一任残留"算进来 ⇒ 分配顺序一变就假阳性。
+            // 池叶在**池 ledger**、dtoh 只能读本 face 的账 ⇒ 逐块拷进 session
+            // 账的 scratch 再回读（同 `dump_kv_page` 的既有口径）。
+            use owl_models::ops::PlanNode as _;
+            let page = io.page;
+            let blk_elems = io.kc.shape().iter().product::<usize>() / (self.pool.geom.nb.max(1));
+            let blk_bytes = blk_elems * io.kc.dtype().size_bytes();
+            let want = (base + rows).div_ceil(page).min(io.bt.len());
+            let mut kv = [0u64; 2];
+            let mut nz = 0usize;
+            let mut first_blk = 0u64;
+            let mut blocks_nz = String::new();
+            for (slot, leaf) in [&io.kc, &io.vc].into_iter().enumerate() {
+                let pool_id = match leaf.op() {
+                    owl_models::ops::Op::Block { id } => *id,
+                    _ => {
+                        return Err(ModelError::EngineInvariant {
+                            what: format!("mtp-chain-hash: 草稿池叶不是块叶（槽 {slot}）"),
+                        })
+                    }
+                };
+                let face = self.graphs.session.face_mut();
+                let scratch = face.alloc(Dtype::U32, blk_bytes / 4, "probe.mtp_chain_hash").await?;
+                let src = owl_iface::contract::Bytes::new(
+                    pool_id,
+                    blk_bytes / 4,
+                    owl_iface::contract::Dtype::U32,
+                    0,
+                );
+                let mut buf = vec![0u8; blk_bytes * want.max(1)];
+                for (k, blk) in io.bt.iter().take(want).enumerate() {
+                    face.copy_block_at(
+                        &src,
+                        *blk as usize * blk_bytes,
+                        &scratch,
+                        0,
+                        blk_bytes,
+                    )
+                    .await?;
+                    face.dtoh(&scratch, &mut buf[k * blk_bytes..(k + 1) * blk_bytes])
+                        .await?;
+                }
+                let _ = face.free(&[scratch.id]).await;
+                kv[slot] = fnv1a64(&buf[..blk_bytes * want]);
+                if slot == 0 {
+                    nz = buf[..blk_bytes * want].iter().filter(|b| **b != 0).count();
+                    first_blk = fnv1a64(&buf[..blk_bytes.min(buf.len())]);
+                    // 逐块 nz（定位"哪一块的行不同"；诊断期用）
+                    let mut per = Vec::new();
+                    for k in 0..want {
+                        per.push(
+                            buf[k * blk_bytes..(k + 1) * blk_bytes]
+                                .iter()
+                                .filter(|b| **b != 0)
+                                .count(),
+                        );
+                    }
+                    blocks_nz = format!("{per:?}");
+                }
+            }
+            owl_shared::log_info!(
+                "mtp-chain-hash",
+                "base={} rows={} blocks={} k={:016x} v={:016x} nz={} b0={:016x} per={}",
+                base,
+                rows,
+                (base + rows).div_ceil(page),
+                kv[0],
+                kv[1],
+                nz,
+                first_blk,
+                blocks_nz
+            );
+        }
         Ok(())
     }
+}
+
+/// FNV-1a 64（探针用；只求"同字节必同值、异字节实际必异"）。
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
