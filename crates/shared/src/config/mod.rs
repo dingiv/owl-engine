@@ -1251,6 +1251,12 @@ pub struct StoreMoeCfg {
     /// req/done + 持久 CpuPool；必须保持 `[cuda] graph = true`。
     #[serde(default)]
     pub cpu_bridge: bool,
+    /// **数值护栏逃生门**（2026-12-17）：`residency < 1.0` 且**无 CPU 腿**时，
+    /// boot 默认**响亮拒启** —— 实测（同 build、41:00、纯文本 3 token）：
+    /// 全驻留答 `9*43+34` → `421`；`residency=0.9`/`0.5` 答"胡话"（MoE 静默错值，
+    /// 无 NaN 无报错）。静默错值是最坏一类 ⇒ 默认拒；只有排障时才把它置 true。
+    #[serde(default)]
+    pub allow_partial_numeric_risk: bool,
     /// 前 N 个 expert 留 GPU；N < E，且必须等于 `device_slots`。
     #[serde(default)]
     pub cpu_gpu_experts: usize,
@@ -1320,6 +1326,7 @@ impl Default for StoreMoeCfg {
             heat_dump: String::new(),
             cpu_share: false,
             cpu_bridge: false,
+            allow_partial_numeric_risk: false,
             ring_slots: 0,
             adaptive: false,
             adapt_swaps: default_adapt_swaps(),

@@ -142,6 +142,10 @@ cpu_share = false
 # graph 内 CPU-miss 桥（2026-12-13；默认关；必须 graph=true）
 cpu_bridge = false
 cpu_bridge_max = 0
+# **数值护栏逃生门**（2026-12-17）：`residency < 1.0` 且无 CPU 腿时 boot 默认**拒启**
+# —— 实测同 build：全驻留 `9*43+34` → `421`，`residency=0.9/0.5` 答胡话（MoE 静默
+# 错值，无 NaN 无报错）。只有明确要拿错值排障时才置 true。
+allow_partial_numeric_risk = false
 cpu_gpu_experts = 0
 cpu_max_deferred = 0
 cpu_threads = 0

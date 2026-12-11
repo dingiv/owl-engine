@@ -333,6 +333,7 @@ async fn async_main(workers: usize) -> std::process::ExitCode {
         qwen4_ple: config.qwen4_ple,
         paged_experts_slots: config.paged_experts_slots,
         paged_experts_residency: config.paged_experts_residency,
+        moe_allow_partial_numeric_risk: config.moe_allow_partial_numeric_risk,
         ple_table: config.ple_table,
         moe_evict: config.moe_evict,
         moe_profile: config.moe_profile.clone(),

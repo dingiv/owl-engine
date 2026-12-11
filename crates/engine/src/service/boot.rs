@@ -44,6 +44,9 @@ pub struct BootSpec {
     pub paged_experts_slots: Option<usize>,
     /// `[store.moe] residency`：驻留比例（装载器按 `num_experts` 换算成槽数）。
     pub paged_experts_residency: Option<f32>,
+    /// `[store.moe] allow_partial_numeric_risk`：`residency < 1.0` 且无 CPU 腿时的
+    /// 逃生门（默认 false ⇒ 拒启）。见下方数值护栏。
+    pub moe_allow_partial_numeric_risk: bool,
     /// `[store.ple] table`：PLE 表落地（pinned / mmap）。
     pub ple_table: owl_shared::config::PleTableTier,
     /// `[store.moe] evict`：槽驱逐策略（lru / lfu）。
@@ -333,6 +336,28 @@ async fn load_shard(
             }
             _ => unreachable!("外层 arm 门已限定"),
         };
+        // ── **数值护栏（2026-12-17）**：`residency < 1.0` 且无 CPU 腿 ⇒ 拒启 ──
+        //
+        // 实测（同 build、41:00、`temperature=0`、纯文本 3 token）：
+        //   全驻留 ⇒ `9*43+34` → `421`、`中国的首都是哪里` → `中国的首都是北京`；
+        //   `residency=0.9` 或 `0.5`（+ `evict=lru`，无 cpu_share/cpu_bridge）
+        //   ⇒ 同一问题答"胡话"（MoE 静默错值：无 NaN、无报错、无日志）。
+        //
+        // 为什么必须在 boot 拦：这类错误**没有任何运行时征候**，只有拿金标问题去问
+        // 才会暴露；而 `residency<1` 的唯一用途是省显存（大分辨率视觉档）⇒ 一不小心
+        // 整套性能/质量结论都建在错值上（本轮就发生过，见施工单 §7.24）。
+        // 逃生门 = `[store.moe] allow_partial_numeric_risk = true`。
+        if let Some(r) = spec.paged_experts_residency {
+            if r < 1.0 && spec.moe_cpu.is_none() && !spec.moe_allow_partial_numeric_risk {
+                return Err(ModelError::Msg(format!(
+                    "[store.moe] residency = {r} < 1.0 且未开 CPU 腿（cpu_share/cpu_bridge）\
+                     ⇒ MoE 会**静默算错**（实测 residency=0.9/0.5 时 `9*43+34` 答胡话，\
+                     全驻留答 421）。修法三选一：①residency = 1.0；\
+                     ②开 `[store.moe] cpu_share = true`（CPU 腿，另行验收）；\
+                     ③确认要拿错值排障时显式给 `[store.moe] allow_partial_numeric_risk = true`"
+                )));
+            }
+        }
         // 分档：给了槽数或比例 ⇒ Paged；都没给 ⇒ FP8 走全驻留档、AWQ 响亮拒。
         let paged = spec.paged_experts_slots.is_some() || spec.paged_experts_residency.is_some();
         return if paged {
