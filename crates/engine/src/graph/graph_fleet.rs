@@ -3523,6 +3523,16 @@ impl<D: DeviceClient> GraphFleet<D> {
         let env = boot.spec.draft_env;
         let model = Arc::clone(&boot.model);
         let rope = boot.rope.clone();
+        // **归因档**（`[probes] force_eager_mtp_step`；生产恒 false）：图内越界在
+        // CUDA graph 里没有核名 —— 降成 eager 后每个核都是具名发射
+        // （配 `CUDA_LAUNCH_BLOCKING=1` + `[cuda] trace_ring` 点名现场）。
+        if knobs.probes.force_eager_mtp_step {
+            owl_shared::log_info!(
+                "boot",
+                "Qwen4 MTP 草稿步图(t={t}) 被 [probes] force_eager_mtp_step 关掉 ⇒ eager"
+            );
+            return Ok(None);
+        }
         let Some(face) = extra_faces.pop() else {
             owl_shared::log_warn!("boot", "Qwen4 MTP 草稿步图(t={t}) face 耗尽 → eager");
             return Ok(None);

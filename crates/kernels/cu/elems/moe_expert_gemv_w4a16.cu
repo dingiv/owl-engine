@@ -209,6 +209,9 @@ extern "C" __global__ void owl_moe_expert_gemv_w4a16_f16(
     }
 }
 
+/// A 行越界计数（`src_row` 上界门量具）
+__device__ unsigned g_gsrc_bad_row = 0;
+
 extern "C" __global__ void owl_moe_expert_gemv_w4a16_gsrc_f16(
     const __half* __restrict__ xe,        // [T, cols]（本档 = token 序，行由 src_row 取）
     const float* __restrict__ off,        // [E+1]
@@ -243,6 +246,20 @@ extern "C" __global__ void owl_moe_expert_gemv_w4a16_gsrc_f16(
     const int stid = tid + (int)threadIdx.y * (int)blockDim.x;
     const int snthreads = (int)(blockDim.x * blockDim.y);
 
+    {
+        // **A 行上界门**（2026-12-16 越界案）：`src_row` 是**设备侧数据**
+        // （`disp` 的 token 段），核里没有 token 行数可判 —— 但 `src_row[r]`
+        // 必 < 行数 ≤ n（entries = T·K），所以 `>= n` 一定是坏的。坏行会变成
+        // `xe + row*cols` 的天文地址（FAULT_PDE 现场）。
+        const int rr = (int)src_row[r];
+        if (r >= 0 && (rr < 0 || rr >= n)) {
+            if (atomicAdd(&g_gsrc_bad_row, 1u) < 8u) {
+                printf("[moe-gsrc] src_row 越界: r=%d val=%d (n=%d rows=%d cols=%d)\n",
+                       r, rr, n, rows, cols);
+            }
+            return;
+        }
+    }
     owl_w4g_stage(xe + (size_t)(int)src_row[r] * cols, xs, cols, stid, snthreads);
     __syncthreads();
 

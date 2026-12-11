@@ -609,17 +609,45 @@ impl<D: DeviceClient> GraphPlan<D> {
             }
         }
         match self.mode {
-            Mode::Captured { graph } => self.face.graph_launch(graph).await?,
+            Mode::Captured { graph } => {
+                self.face.graph_launch(graph).await?;
+                self.probe_sync_after_replay(graph).await?;
+            }
             Mode::Eager => self.eval_current().await?,
         }
         Ok(())
+    }
+
+    /// **回放后立即同步**（`[probes] debug` 的归因探针；生产恒关）。
+    ///
+    /// 粘性错误会把「下一张图 / 下一条命令」当成报表点 —— 只有在本图回放后
+    /// 马上 sync，才能分辨「这张图自己越界」与「前一张图的债」。
+    /// （2026-12-15 视频案：同一份账先后在 prefill 尾巴 / 图步拷贝 /
+    /// `htod alloc` 三处完全不同的地方报，全是错位归因。）
+    async fn probe_sync_after_replay(&mut self, graph: u64) -> Result<()> {
+        if !self.debug_probe {
+            return Ok(());
+        }
+        match self.face.sync().await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                owl_shared::log_warn!(
+                    "graph-plan",
+                    "回放后同步失败 ⇒ 越界在本图内 gid={graph}: {e}"
+                );
+                Err(ModelError::Msg(format!("图回放越界(gid={graph}): {e}")))
+            }
+        }
     }
 
     /// 裸回放(E5-DF4 性能判别:不装填输入,纯 launch + 同步由调用方;
     /// 用于测量图独占 GPU 时间 —— 队列排水污染排查)
     pub async fn replay(&mut self) -> Result<()> {
         match self.mode {
-            Mode::Captured { graph } => self.face.graph_launch(graph).await?,
+            Mode::Captured { graph } => {
+                self.face.graph_launch(graph).await?;
+                self.probe_sync_after_replay(graph).await?;
+            }
             Mode::Eager => self.eval_current().await?,
         }
         Ok(())
@@ -1089,6 +1117,13 @@ impl<D: DeviceClient> GraphPlan<D> {
 
         match (win_err, gid) {
             (None, Ok(graph)) => {
+                // **捕获序点名**（诊断面）：`graph_launch({gid})` 报错时要把号对到图。
+                // 捕获发生在 boot 且串行 ⇒ 本行与调用点的"图族"日志按序一一对应。
+                owl_shared::log_info!(
+                    "graph-plan",
+                    "图已捕获 gid={graph}（slab≈{}MiB）",
+                    self.slab_bytes >> 20
+                );
                 self.mode = Mode::Captured { graph };
                 self.last = blocks
                     .into_iter()

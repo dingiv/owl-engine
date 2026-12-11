@@ -154,6 +154,8 @@ pub struct StepProbes {
     pub draft_trace: bool,
     /// **MTP 草稿链 KV 指纹**（`[probes] mtp_chain_hash`；链 KV 逐位门的量具）
     pub mtp_chain_hash: bool,
+    /// **MTP 图步种子拷贝前探针**（`[probes] mtp_step_peek`；每步一次 D2H+同步）
+    pub mtp_step_peek: bool,
     /// **深度阶梯判定轨迹**（每轮一行；只读 host 账，零 dtoh/sync）
     pub ladder_trace: bool,
     /// **逐层 FNV 定位面**（`[probes] layer_fnv`；原 `OWL_DIAG_LAYER_FNV` env）
@@ -164,6 +166,8 @@ pub struct StepProbes {
     pub m2_diag_rows: bool,
     /// **强制 eager fold**（fold 路径恒等门用；生产恒 false）
     pub force_eager_fold: bool,
+    /// **强制 eager MTP 草稿步**（越界归因用；生产恒 false）
+    pub force_eager_mtp_step: bool,
     /// 渲染后 prompt 落盘诊断(原 OWL_PROMPT_DUMP;2026-10-15 收编)
     pub prompt_dump: bool,
     /// KV 页差分落点(原 OWL_KV_DUMP,同上收编)
@@ -192,12 +196,14 @@ impl StepProbes {
             dflash_probe: p.dflash_probe,
             draft_trace: p.draft_trace,
             mtp_chain_hash: p.mtp_chain_hash,
+            mtp_step_peek: p.mtp_step_peek,
             ladder_trace: p.ladder_trace,
             layer_fnv: p.layer_fnv,
             m2_diag_verify: p.m2_diag_verify,
             m2_diag_stage: p.m2_diag_stage,
             m2_diag_rows: p.m2_diag_rows,
             force_eager_fold: p.force_eager_fold,
+            force_eager_mtp_step: p.force_eager_mtp_step,
             prompt_dump: p.prompt_dump,
             // ⚠️ `0` = 关(与 full.toml 的文档口径一致):`Option` 会把 toml 的
             // `kv_dump_at = 0` 解析成 **Some(0)** —— 那意味着"每个请求 pos 0

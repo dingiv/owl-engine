@@ -42,19 +42,39 @@
 
 #define OWL_MOE_MAX_E 1024
 
+/// combine 的 `pos` 越界计数（上界门量具；定义必须在所有用点之前）
+__device__ unsigned g_moe_pos_bad = 0;
+
 
 // ── ① 每 expert 计数 + 前缀和 ─────────────────────────────────────────────
+/// 未覆盖槽计数（2026-12-16 越界案量具）
+__device__ unsigned g_moe_slot_gap = 0;
+/// 已上报过的 `n`（每种规模只打一次：prefill n 大、decode/草稿步 n 小，
+/// 全局计数会把小 n 的现场挤掉 —— 第一版就吃过这个亏）
+__device__ unsigned g_moe_gap_seen[16];
+__device__ unsigned g_moe_gap_seen_n = 0;
+
 extern "C" __global__ void owl_moe_offsets_f32(
     const float* __restrict__ ids,  // [n] 整数 f32
     float* __restrict__ off,        // [E+1]
     const int n, const int e) {
     __shared__ unsigned int cnt[OWL_MOE_MAX_E];
+    __shared__ unsigned int bad_id;
     const int tid = (int)threadIdx.x;
+    if (tid == 0) bad_id = 0u;
     for (int i = tid; i < e; i += (int)blockDim.x) cnt[i] = 0u;
     __syncthreads();
     for (int i = tid; i < n; i += (int)blockDim.x) {
         const int x = (int)ids[i];
         if (x >= 0 && x < e) atomicAdd(&cnt[x], 1u);
+        else {
+            // 越界专家 id：不会进 cnt ⇒ 铺平表尾部留空。**首 8 例连位置打印**
+            // （位置 = i，值 = x）—— 看位置分布就能分辨"整段错数据"还是"个别坏"。
+            const unsigned k0 = atomicAdd(&bad_id, 1u);
+            if (k0 < 8u) {
+                printf("[moe-offsets] 越界 id: pos=%d val=%d (n=%d E=%d)\n", i, x, n, e);
+            }
+        }
     }
     __syncthreads();
     if (tid == 0) {
@@ -64,6 +84,27 @@ extern "C" __global__ void owl_moe_offsets_f32(
             s += cnt[i];
         }
         off[e] = (float)s;
+        // **未覆盖槽告警**：`off[e] < n` ⇒ 铺平表 [s, n) 不会被 dispatch 写到，
+        // 消费方（`src_row = disp[0..n]` 再 `xe + (int)src_row[r]*cols`）读到的
+        // 就是 uninit 残渣 —— 残渣当行号 = 天文地址（FAULT_PDE 现场）。
+        if ((int)s != n) {
+            atomicAdd(&g_moe_slot_gap, 1u);
+            // 按 `n` 去重（每种规模一次）：小 n（草稿步/verify）的现场不能被
+            // prefill 的大 n 挤掉。
+            bool fresh = false;
+            for (unsigned q = 0; q < g_moe_gap_seen_n && q < 16u; ++q) {
+                if (g_moe_gap_seen[q] == (unsigned)n) { fresh = false; break; }
+                fresh = true;
+            }
+            if (g_moe_gap_seen_n == 0u) fresh = true;
+            unsigned slot = g_moe_gap_seen_n;
+            if (fresh && slot < 16u) {
+                g_moe_gap_seen[slot] = (unsigned)n;
+                g_moe_gap_seen_n = slot + 1u;
+                printf("[moe-offsets] 未覆盖槽 off[E]=%u ≠ n=%d（E=%d，越界 id=%u 个）\n",
+                       s, n, e, bad_id);
+            }
+        }
     }
 }
 
@@ -138,6 +179,13 @@ extern "C" __global__ void owl_moe_combine_f32(
         float acc = 0.0f;
         for (int j = 0; j < k; ++j) {
             const int pos = (int)disp[2 * n + row * k + j];
+            if (pos < 0 || pos >= n) {
+                if (atomicAdd(&g_moe_pos_bad, 1u) < 8u) {
+                    printf("[moe-combine] pos 越界: t=%d row=%d j=%d pos=%d (n=%d k=%d)\n",
+                           t, row, j, pos, n, k);
+                }
+                continue;
+            }
             const float w = disp[n + pos];
             acc += w * ye[(size_t)pos * h + c];
         }
@@ -171,6 +219,18 @@ extern "C" __global__ void owl_moe_combine_f16(
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             pos[j] = (int)disp[2 * n + row * 8 + j];
+            // **pos 上界门**（2026-12-16 越界案）：`pos` 是设备数据（dispatch 的
+            // 反查表）。铺平表若有未写槽（uninit 残渣），这里 `disp[n+pos]` 就是
+            // 天文地址读 —— 比后面的 `ye + pos*h` 更早踩空。坏值就压成 (0, 0)。
+            if (pos[j] < 0 || pos[j] >= n) {
+                if (atomicAdd(&g_moe_pos_bad, 1u) < 8u) {
+                    printf("[moe-combine] pos 越界: t=%d row=%d j=%d pos=%d (n=%d k=%d)\n",
+                           t, row, j, pos[j], n, k);
+                }
+                pos[j] = 0;
+                w[j] = 0.0f;
+                continue;
+            }
             w[j] = disp[n + pos[j]];
         }
         for (int c = col0 + tid * 8; c < nvec; c += stride) {

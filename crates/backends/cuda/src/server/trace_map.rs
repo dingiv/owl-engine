@@ -165,7 +165,9 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
         Command::Sync { .. } => E::new("sync", ""),
         Command::GraphBegin { .. } => E::new("graph_begin", ""),
         Command::GraphEnd { .. } => E::new("graph_end", ""),
-        Command::GraphLaunch { .. } => E::new("graph_launch", "compute"),
+        // 图 id 记进 `ids`（诊断面事实：出错时 `graph_launch({gid})` 报的号要能
+        // 在账里对上"这是哪一张图"，否则只能靠捕获序猜）
+        Command::GraphLaunch { graph, .. } => E::new("graph_launch", "compute").id(*graph),
         Command::GraphAbort { .. } => E::new("graph_abort", ""),
         Command::GraphDestroy { .. } => E::new("graph_destroy", ""),
         Command::AllocPinned { bytes, name, .. } => {

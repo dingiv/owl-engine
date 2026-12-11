@@ -302,6 +302,9 @@ extern "C" __global__ void owl_qsa_indexer_select_f32(
 // 其余 top-k/展开/tail 语义与连续版逐字一致；tail 用 logical_pos。
 // ============================================================================
 
+/// 越界页号计数（页号上界门；首个现场走 printf，其余只计数）
+__device__ unsigned g_qsa_idx_phys_bad = 0;
+
 template <typename Elem>
 __device__ __forceinline__ void qsa_indexer_select_paged_body(
     const Elem* __restrict__ q,               // [T, Hq, D]
@@ -343,6 +346,18 @@ __device__ __forceinline__ void qsa_indexer_select_paged_body(
         const int phys = (req >= 0 && page < max_pages)
                              ? block_table[req * max_pages + page]
                              : -1;
+        // **页号上界门**（2026-12-16 越界案）：块表里的页号是**设备数据**，
+        // 只有 <0 门时一个坏值就直接变成 `phys*states*D` 的全局偏移 ——
+        // 实测形态 = `FAULT_PDE ACCESS_TYPE_VIRT_READ`（地址越出所有活块）。
+        // 合法不变量：物理页号 ∈ [0, max_pages)（表按池宽补齐）。越界就跳过，
+        // 并把**首个现场**打出来（不静默）。
+        if (phys >= max_pages) {
+            if (d == 0 && atomicAdd(&g_qsa_idx_phys_bad, 1u) < 8u) {
+                printf("[qsa-indexer] 块表页号越界 phys=%d max_pages=%d req=%d page=%d T=%d\n",
+                       phys, max_pages, req, page, T);
+            }
+            return -1;
+        }
         return (phys >= 0) ? ((long long)phys * states + row) : -1;
     };
 

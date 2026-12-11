@@ -622,10 +622,16 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
         for (int i = tid; i < n; i += (int)blockDim.x) {
             const int x = (int)ids[i];
             const bool ok = (x >= 0) && (x < e) && ((int)waves[x] == wave);
-            const int s = ok ? (int)step_slot[x] : k;
+            // **槽号上界门（2026-12-16 定谳）**：`step_slot` 用 `slots`（= e）当
+            // "本步未派槽"哨兵。旧实现只判 waves 命中就透传 ⇒ 哨兵 e 既不被
+            // dispatch 计数、也不写铺平表 ⇒ 表里留**未初始化洞**；t>1 档消费方
+            // 把洞里残渣当权重/行号 ⇒ NaN 进残差流 / 越界读。
+            // 修：非法槽号压到**专家 0 + 权重 0**，保证 `off[e] == n` 满覆盖。
+            const bool slot_ok = ok && (int)step_slot[x] < e;
+            const int s = slot_ok ? (int)step_slot[x] : 0;
             out_ids[i] = (float)s;
-            out_w[i] = ok ? weights[i] : 0.0f;
-            if (s >= 0 && s < k) atomicAdd(&cnt[s], 1u);
+            out_w[i] = slot_ok ? weights[i] : 0.0f;
+            if (slot_ok && s >= 0 && s < k) atomicAdd(&cnt[s], 1u);
         }
         __syncthreads();
         if (tid == 0) {
@@ -642,8 +648,10 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
          i += (int)blockDim.x * (int)gridDim.x) {
         const int x = (int)ids[i];
         const bool ok = (x >= 0) && (x < e) && ((int)waves[x] == wave);
-        out_ids[i] = ok ? (float)(int)step_slot[x] : (float)k;
-        out_w[i] = ok ? weights[i] : 0.0f;
+        // 同 single 分支：哨兵（== e）压到专家 0 + 权重 0（保证满覆盖）
+        const bool slot_ok = ok && (int)step_slot[x] < e;
+        out_ids[i] = slot_ok ? (float)(int)step_slot[x] : 0.0f;
+        out_w[i] = slot_ok ? weights[i] : 0.0f;
     }
 }
 

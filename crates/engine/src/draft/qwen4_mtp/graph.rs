@@ -89,6 +89,27 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         let slots_x: Vec<f32> = (0..t).map(|i| slot_at(base + i)).collect();
         let lens_x: Vec<f32> = (0..t).map(|i| (base + i + 1) as f32).collect();
         let bt_f32: Vec<f32> = flat.iter().map(|&b| b as f32).collect();
+        let peek_on = self.device.spec_dev().boot.probes.mtp_step_peek;
+        // **探针：步表向量的域面**（`[probes] mtp_step_peek`；生产恒关）。
+        // 这些值会被核当成槽地址做 `slot*page*bytes` —— 越域值在设备上
+        // 就是 `ILLEGAL_ADDRESS`，在 host 上就是“打印出来看一眼”的事。
+        if peek_on {
+            let bt_max = flat.iter().copied().max().unwrap_or(0);
+            let ws_max = meta.wslot.iter().copied().max().unwrap_or(0);
+            let ws_bad = meta.wslot.iter().filter(|v| **v != u32::MAX).count();
+            owl_shared::log_info!(
+                "mtp-step",
+                "步表 t={t} base={base} nb={nb} page={page} gmax={} bt_len={} bt_max={bt_max} \
+                 slots={slots_x:?} wslot_max={ws_max}(有效 {ws_bad}/{}) wpos={:?} base_v={:?} qstart={:?} comp={}",
+                io.gmax,
+                io.bt.len(),
+                meta.wslot.len(),
+                meta.wpos,
+                meta.base,
+                meta.qstart,
+                io.qcfg.compress
+            );
+        }
         let mut fills: Vec<(&str, Vec<f32>)> = Vec::with_capacity(16);
         // 设备侧接力档（`ids = None`）：本步的 token 已由上一步 `tok` 经 D2D 写入
         // `tok_ext` 槽 —— 这里**不要**用 host 值覆盖它。
@@ -115,6 +136,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             fills.iter().map(|(n, v)| (*n, v.as_slice())).collect();
         let cols = io.cols;
         let nbytes = t * cols * 2;
+        // 探针门已在上方取值（`g` 会可変借 `self.device`）
         let g = self
             .device
             .spec_dev_mut()
@@ -128,6 +150,68 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "Qwen4 MTP 图步: 槽 h 缺席".into(),
             })?;
+        // **探针：拷贝前先同步读源块头 4B**（`[probes] mtp_step_peek`；生产恒关）。
+        //
+        // 判据（视频越界案的必需事实，两种错因的处置完全不同）：
+        // - 读**失败** ⇒ 前面的核已把流打傻（粘性错误），本次拷贝只是「票据」，
+        //   该去查发射面；
+        // - 读**成功** ⇒ 本次拷贝自己踩空（源/目标块的 VA 真有坏页），该去查块寿命。
+        if peek_on {
+            let mut peek = [0u8; 4];
+            // **NaN 普查**（2026-12-16 定谳 `moe_front` 的 s_idx 塌陷 = logits 全 NaN）：
+            // 种子的本行（16 KiB）在拷进 `h` 槽前先扫一遍 NaN/Inf —— 若种子带 NaN，
+            // 草稿层 router logits 必然全 NaN ⇒ top-k 名次塌成 0 ⇒ 越界。
+            let cols_n = io.cols.max(1);
+            let mut row_buf = vec![0u8; cols_n * 2];
+            let scan = g
+                .face_mut()
+                .dtoh_at(h_src, h_off_bytes, &mut row_buf)
+                .await;
+            if scan.is_ok() {
+                let mut nans = 0usize;
+                let mut infs = 0usize;
+                for c in row_buf.chunks_exact(2) {
+                    let v = half::f16::from_le_bytes([c[0], c[1]]).to_f32();
+                    if v.is_nan() {
+                        nans += 1;
+                    } else if v.is_infinite() {
+                        infs += 1;
+                    }
+                }
+                if nans > 0 || infs > 0 {
+                    owl_shared::log_warn!(
+                        "mtp-step",
+                        "种子行含非有限值: t={t} NaN={nans} Inf={infs} / {cols_n} 元素 \
+                         (src={}, off={h_off_bytes})",
+                        h_src.id
+                    );
+                }
+            }
+            let r = g.face_mut().dtoh(h_src, &mut peek).await;
+            match r {
+                Ok(()) => owl_shared::log_info!(
+                    "mtp-step",
+                    "探针 t={t} src={}({}B, off={h_off_bytes}) dst={}({}B) dtoh=ok head={:?}",
+                    h_src.id,
+                    h_src.len * 2,
+                    dst.id,
+                    dst.len * 2,
+                    peek
+                ),
+                Err(e) => {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!(
+                            "Qwen4 MTP 图步: 拷贝**前**探针就读不动 src={}({}B, off={h_off_bytes}) \
+                             dst={}({}B) —— 前面的核已炸（粘性错误）: {e}",
+                            h_src.id,
+                            h_src.len * 2,
+                            dst.id,
+                            dst.len * 2
+                        ),
+                    });
+                }
+            }
+        }
         g.face_mut()
             .copy_block_at(h_src, h_off_bytes, &dst, 0, nbytes)
             .await

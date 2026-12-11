@@ -59,6 +59,10 @@ pub struct DiagOpts {
     /// 缺省 0（测试面）；生产经 `from_config` 取 `[store].vram_activation_reserve`
     /// —— 与引擎池治理**同一个预留**，不是第二个池容量。
     pub vram_activation_reserve: u64,
+    /// **发射参数数值审计**（`[cuda] arg_audit`；只告警）
+    pub arg_audit: bool,
+    /// **默认池回收开关**（`[cuda] pool_trim`；false ⇒ `mem_pool_trim` 直接 0）
+    pub pool_trim: bool,
     /// **发射账容量**(cuda.trace_ring;0 = 关)。>0 ⇒ server 记最近 N 条
     /// 命令(launch/htod/dtoh/alloc/free/memset/copy;见 `crate::trace`)。
     pub trace_ring: usize,
@@ -86,7 +90,9 @@ impl Default for DiagOpts {
             graph_flags: 0,
             fi_plan_restore: false,
             capture_slab_mb: None,
+            arg_audit: false,
             vram_activation_reserve: 0,
+            pool_trim: true,
             trace_ring: 0,
             tag_filter: owl_kernels::tag_filter::TagFilter::wildcard(),
         }
@@ -133,6 +139,8 @@ impl DiagOpts {
             gpu_prof: c.gpu_prof,
             graph_flags: c.graph_flags.to_bits(),
             capture_slab_mb: c.capture_slab_mb,
+            arg_audit: c.arg_audit,
+            pool_trim: c.pool_trim,
             trace_ring: c.trace_ring,
             fi_plan_restore: !cfg.kernel.fi_plan.bakes(),
             tag_filter: tag_filter_from_config(cfg),
@@ -1551,6 +1559,59 @@ impl GpuCtx {
         Ok((free, total))
     }
 
+    /// **发射参数数值审计**（`[cuda] arg_audit`；只告警、按 (核,位) 去重）。
+    ///
+    /// 两道检查，都只依赖账房（零设备往返、零同步）：
+    /// 1. `BlockSlice`：`byte_offset + elems·size` 必须 ≤ 块的账长 —— 这是
+    ///    "块内切片"唯一的**区间**校验（`Launch` 原来只校验 id 在册）；
+    /// 2. `U64`：值 ≥ [`ARG_AUDIT_LIMIT`] ⇒ 量级异常（合法的 stride/size/position
+    ///    都远小于它），点名"核 + 第几个实参 + 值"，供人肉判读。
+    ///
+    /// 为什么只告警不拒：合法面里确实存在大数值（池字节数、vocab 等），
+    /// 一刀拒会把正常路打挂；审计的用途是**把可疑点送上屏**。
+    pub(super) fn audit_launch_args(&self, kernel: &str, args: &[owl_iface::contract::Arg]) {
+        const ARG_AUDIT_LIMIT: u64 = 1 << 30;
+        use std::sync::{Mutex, OnceLock};
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        let mut report: Vec<String> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            match a {
+                owl_iface::contract::Arg::BlockSlice {
+                    id,
+                    byte_offset,
+                    elems,
+                    dtype,
+                    ..
+                } => {
+                    let n = self.block_entry(*id).map(|e| e.bytes).unwrap_or(0);
+                    let need = byte_offset.saturating_add(elems.saturating_mul(dtype.size_bytes() as u64));
+                    if n == 0 || need > n as u64 {
+                        report.push(format!(
+                            "slice#{i}: 块 {id} 区间 [{byte_offset}..{need}) 越账长 {n}"
+                        ));
+                    }
+                }
+                owl_iface::contract::Arg::U64(v) if *v >= ARG_AUDIT_LIMIT => {
+                    report.push(format!("u64#{i}: {v} (≥1GiB)"));
+                }
+                _ => {}
+            }
+        }
+        if report.is_empty() {
+            return;
+        }
+        let set = SEEN.get_or_init(|| Mutex::new(Default::default()));
+        let key = format!("{kernel}|{}", report.join(","));
+        let first = set.lock().map(|mut g| g.insert(key)).unwrap_or(false);
+        if first {
+            owl_shared::log_warn!(
+                "arg-audit",
+                "核 {kernel} 实参可疑: {} （首个如此者才打；只告警）",
+                report.join(" | ")
+            );
+        }
+    }
+
     /// **默认池回收**(内存面;见 `DeviceClient::mem_pool_trim`):
     /// `cuMemPoolTrimTo(pool, 0)` 把池内**已 free 的缓存块**还给 OS,
     /// 回 `RESERVED_MEM_CURRENT` 的差值(字节;0 = 无可回收)。
@@ -1560,6 +1621,10 @@ impl GpuCtx {
     /// (27B 档 156MB)会一直占着,把跑图期余量吃掉。装载收尾调一次即可。
     pub(super) fn mem_pool_trim(&mut self) -> Result<u64, ModelError> {
         use cudarc::driver::sys as cs;
+        // 诊断档（`[cuda] pool_trim = false`）：一次都不 trim（单变量 A/B 用）
+        if !self.diag.pool_trim {
+            return Ok(0);
+        }
         // 池句柄 = 设备默认池(server 的 cudaMallocAsync 都走它)
         let dev = cudarc::driver::result::device::get(self.ordinal as i32)
             .map_err(|e| ModelError::Msg(format!("mem_pool_trim: device::get: {e:?}")))?;

@@ -71,6 +71,9 @@ __device__ __forceinline__ int owl_front_warp_scan(int v, int lane) {
     return v;
 }
 
+/// 参数越界 / 索引越界计数（2026-12-16 越界案量具）
+__device__ unsigned g_front_bad = 0;
+
 extern "C" __global__ void owl_moe_front_f32(
     const float* __restrict__ logits,  // [1, lstride]，前 E 列有效
     float* __restrict__ out,           // [2K | E+1 | 3K]（见文件头）
@@ -85,6 +88,16 @@ extern "C" __global__ void owl_moe_front_f32(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarp = (int)(blockDim.x >> 5);
+    // **入口参数门**（2026-12-16 越界案）：`e`/`k` 是 host 标量，本核此前**完全
+    // 不校验** —— 而 `s_idx[]` 只在 `rank < k` 时被写，若 `e == 0`（或 `k > E_MAX`
+    // 撑爆共享数组）⇒ `s_idx` 从未初始化 ⇒ `off[ex]` 天文地址 ⇒ MMU fault。
+    if (tid == 0 && (e <= 0 || e > OWL_FRONT_MAX_E || k <= 0 || k > OWL_FRONT_MAX_K ||
+                     blockDim.x != 256)) {
+        if (atomicAdd(&g_front_bad, 1u) < 8u) {
+            printf("[moe-front] 参数越界 e=%d k=%d lstride=%d (E_MAX=%d K_MAX=%d blockDim=%d)\n",
+                   e, k, lstride, OWL_FRONT_MAX_E, OWL_FRONT_MAX_K, (int)blockDim.x);
+        }
+    }
     // 每个线程负责的**连续** expert 段：`[tbase, tend)`（E ≤ blockDim ⇒ 1 个）
     const int se = (e + (int)blockDim.x - 1) / (int)blockDim.x;
     const int tbase = tid * se;
@@ -217,11 +230,26 @@ extern "C" __global__ void owl_moe_front_f32(
         float* dp = dw + k;                  // pos_of_slot（combine 的反查表）
         for (int i = 0; i < k; ++i) {
             const int ex = s_idx[i];
+            // **ex 域门**：`s_idx` 只在 `rank < k` 时写；e==0 / k>E_MAX 时它是残渣。
+            if (ex < 0 || ex >= e) {
+                if (atomicAdd(&g_front_bad, 1u) < 8u) {
+                    printf("[moe-front] s_idx 越界 i=%d ex=%d (e=%d k=%d)\n", i, ex, e, k);
+                }
+                continue;
+            }
             int rk = 0;
             for (int j = 0; j < i; ++j) {
                 if (s_idx[j] == ex) ++rk;
             }
             const int pos = (int)off[ex] + rk;
+            // **pos 域门**：唯一合法域是 [0, k)（off[e] == k 是设计不变量）。
+            if (pos < 0 || pos >= k) {
+                if (atomicAdd(&g_front_bad, 1u) < 8u) {
+                    printf("[moe-front] pos 越界 i=%d pos=%d (e=%d k=%d off_ex=%d rk=%d)\n",
+                           i, pos, e, k, (int)off[ex], rk);
+                }
+                continue;
+            }
             dt[pos] = (float)(i / k);        // t = 1 ⇒ 0（写成 i/k 表达"token 号"）
             dw[pos] = s_val[i] / ssum;
             dp[i] = (float)pos;

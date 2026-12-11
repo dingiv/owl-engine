@@ -1828,6 +1828,10 @@ impl GpuServer {
                 format_args!("native launch {} out={}", msg.kernel.name, msg.out_elems),
             );
         }
+        // **发射参数数值审计**（`[cuda] arg_audit`；只告警、零设备往返）
+        if self.diag.arg_audit {
+            ctx.audit_launch_args(&msg.kernel.name, &msg.args);
+        }
         match issue_launch(ctx, &stream, kernels, &msg, self.probes.debug, sink) {
             Ok(out_id) => {
                 self.ctx_mut().note_launch(&msg.kernel.name);
@@ -2034,7 +2038,22 @@ impl GpuServer {
                     stream.cu_stream(),
                 )
             }
-            .map_err(|e| ModelError::Msg(format!("copy_block: {e:?}")))
+            // 失败时**点名两端块**（分配点名字 + 账长）—— 设备内 dtod 没有越界
+            // 保护，只报 ILLEGAL_ADDRESS 的话无法区分「源坏 / 目标坏 / 前面已炸」。
+            .map_err(|e| {
+                let who = |id: u64| {
+                    self.ctx()
+                        .block_entry(id)
+                        .map(|x| format!("{}({}B)", x.name, x.bytes))
+                        .unwrap_or_else(|| "<不在册>".to_string())
+                };
+                ModelError::Msg(format!(
+                    "copy_block: {e:?} [src {src}={} off {src_off_bytes}; \
+                     dst {dst}={} off {dst_off_bytes}; len {len_bytes}]",
+                    who(src),
+                    who(dst)
+                ))
+            })
         })();
         if result.is_ok() {
             self.ctx_mut().note_copy();

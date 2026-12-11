@@ -2533,6 +2533,14 @@ pub struct ProbesCfg {
     /// `true` = 绕开 fold 图，用 `fold_tree` 的 ops 树逐根重放（慢 ~10×）。
     #[serde(default)]
     pub force_eager_fold: bool,
+    /// **强制 eager MTP 草稿步**（越界归因用；生产恒 false）。
+    ///
+    /// `true` = `plan_qwen4_mtp_step` 不捕图（boot 期响亮说明）⇒ 草稿步走
+    /// `qwen4_mtp_steps` eager 路。用途：图内越界在 CUDA graph 里没有核名/行号，
+    /// 降成 eager 后每个核都是**具名发射**（配 `CUDA_LAUNCH_BLOCKING=1` +
+    /// `[cuda] trace_ring` 即可点名现场）。数值语义不变（同一套算子声明）。
+    #[serde(default)]
+    pub force_eager_mtp_step: bool,
     /// **M2 合批竞态二分**：三键各自只加 dtoh/sync，不改变计算语义；生产恒 false。
     /// - `m2_diag_verify`：批 verify 图后读两 rank `hid`（TP2 一致性）
     /// - `m2_diag_stage`：`stage_batch_turn` 后读 peer `r0` + 本 rank staged `tap0`/`r0`
@@ -2552,6 +2560,15 @@ pub struct ProbesCfg {
     /// 代价 = 每 chunk 一次 O(池) 回读（fp8 池 ≈33 MiB @32k ctx）；生产恒 false。
     #[serde(default)]
     pub mtp_chain_hash: bool,
+    /// **MTP 图步「种子拷贝前探针」**（2026-12-15；`[probes] mtp_step_peek`）。
+    ///
+    /// 每次 `qwen4_mtp_graph_step` 在 D2D 拷种子**之前**同步读源块头 4B 并打印
+    /// `[mtp-step] ... dtoh=ok|err`。判据分叉（视频越界案必需，二者错因完全不同）：
+    /// - 读**失败** ⇒ 前面的核已把流打傻（粘性错误），这次拷贝只是「票据」；
+    /// - 读**成功** ⇒ 本次拷贝自己踩空（源/目标块的 VA 真有坏页）。
+    /// ⚠️ 每步多一次 D2H **+ 同步**（会改变时序 ⇒ 可能遮住竞态）；生产恒 false。
+    #[serde(default)]
+    pub mtp_step_peek: bool,
     /// **深度阶梯的判定轨迹**（`[probes] ladder_trace`；只读 host 账，零 dtoh/sync）。
     ///
     /// 每轮一行 `[spec-ladder]`，把 `depth_ladder_step` 的**全部输入**与结论打出来：
@@ -2603,6 +2620,22 @@ pub struct CudaCfg {
     /// 见 `plan_dflash_select`；2026-12-01 P1）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_slab_mb: Option<usize>,
+    /// **发射参数数值审计**（诊断面，缺省 false）。
+    ///
+    /// 每次发射前对**实参做两道数值检查**（只告警、不拒绝；按 (核,实参位) 去重）：
+    /// - `BlockSlice`：`byte_offset + elems·size ≤ 该块账长`（越块即点名）；
+    /// - `U64`：值 ≥ 1 GiB ⇒ 很可能是"把地址/偏移当标量传"（过大量级）。
+    /// 动机 = 2026-12-15 越界案：死亡地址 `0xc9de10000` 越出所有活块 8 GiB，
+    /// 而 host 只把 id 与标量交给核 —— 标量面此前**完全没有数值审计**。
+    #[serde(default)]
+    pub arg_audit: bool,
+    /// **默认池回收开关**（`cuMemPoolTrimTo(0)`；缺省 true）。
+    ///
+    /// turn 收尾 / 压力旁路 / 空转期各清一次"已 free 的池页"。`false` = 一次都不 trim
+    /// （显存多占不还 OS）。诊断档：2026-12-16 越界案的唯一幸存嫌疑是
+    /// 「trim 与在飞异步命令/图内 MEM_ALLOC 交织」⇒ 关掉它做单变量 A/B。
+    #[serde(default = "default_true")]
+    pub pool_trim: bool,
     /// **发射账容量**(0 = 关;>0 ⇒ server 记最近 N 条命令,含流/核名/块地址)。
     /// 查询:`GET /debug/launches[/<n>[/<kind>]]`;见 cuda::trace 模块头。
     #[serde(default)]
@@ -2632,6 +2665,8 @@ impl Default for CudaCfg {
             // Some(0) = 固定档语义：graph_begin 走 64MiB 兜底，避免动态定尺
             // 在 DFlash2 propose 图上少算（旧 full.toml 的 capture_slab_mb = 0 同义）。
             capture_slab_mb: Some(0),
+            arg_audit: false,
+            pool_trim: true,
             trace_ring: 0,
         }
     }

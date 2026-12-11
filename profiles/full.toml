@@ -393,6 +393,12 @@ dflash_probe = false
 draft_trace = false
 # **MTP 草稿链 KV 逐位指纹**（诊断面；每 prefill chunk 回读草稿池并打 FNV-1a）
 mtp_chain_hash = false
+# 强制 eager MTP 草稿步（诊断面：图内越界没有核名，降 eager 后可点名；生产恒 false）
+force_eager_mtp_step = false
+# **MTP 图步「种子拷贝前探针」**（诊断面）：每次草稿图步在 D2D 拷种子**之前**
+# 同步读源块头 4B 并打 `[mtp-step]`。分叉判据：读失败 ⇒ 前面的核已炸（粘性）；
+# 读成功 ⇒ 本次拷贝自己踩空（块寿命）。每步一次 D2H+同步，会改时序；生产恒 false。
+mtp_step_peek = false
 # 深度阶梯的判定轨迹（每轮一行 `[spec-ladder] trace ...`：active depth / m /
 # 窗口轮数·token·饱和轮 / AL / 两条滞回计数 / 动作 / 本轮已耗时）。
 # 只读 host 账，零 dtoh/sync；用来分清「没接通」（零行）与「机制不对」（有行但状态不动）。
@@ -428,6 +434,10 @@ d2h_prof = false
 gpu_prof = false
 free_legacy = false
 capture_slab_mb = 0
+# 发射参数数值审计（诊断面；BlockSlice 区间 vs 账长、U64 量级 ≥1GiB 只告警不拒）
+arg_audit = false
+# 默认池回收（cuMemPoolTrimTo(0)）开关；false = 一次都不 trim（显存不还 OS；诊断 A/B 用）
+pool_trim = true
 trace_ring = 0
 
 [cuda.graph_flags]

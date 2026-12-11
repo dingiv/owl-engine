@@ -305,6 +305,10 @@ impl Rope {
     }
 
     /// 旋转发射（q/k 共用；表与 pos 由调用方选定 —— 唯一发射点）。
+    ///
+    /// `#[track_caller]`：越界案只能靠「哪一处调用给了短表/错位置」定位 ——
+    /// 普查行里带**调用点文件:行**（施工单 §7.9 的 rope 越界）。
+    #[track_caller]
     fn rope_apply(
         &self,
         cos: &TensorOps,
@@ -354,31 +358,82 @@ impl Rope {
                 ),
             );
         }
+        // **位置越表门（2026-12-16）**：核按 `pos[t]` 选行（`cos_t + p*half`）。
+        // 行数门只看 `pos` 的**行数**、表宽门只看**步长**，两道都不覆盖
+        // 「位置值本身超出表行数」—— 那条路在设备上就是越界读（实测
+        // `owl_rope_half_partial_f16` 读到表区之外 104B，compute-sanitizer 抓到；
+        // 只在视频/图像 turn 触发）。`pos` 是 host 表（`Op::Htod`）时这里能
+        // O(tokens) 判掉；设备块档（`Op::Block`）读不到值 ⇒ 跳过（留给普查/仪器）。
+        let cos_rows = cos.shape().first().copied().unwrap_or(0);
+        if cos_rows != 0 {
+            if let crate::ops::Op::Htod { bytes } = &pos.op {
+                if pos.dtype == crate::Dtype::F32 && bytes.len() == pos_n * 4 {
+                    let mut mx = f32::NEG_INFINITY;
+                    let mut mn = f32::INFINITY;
+                    for c in bytes.chunks_exact(4) {
+                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        mx = mx.max(v);
+                        mn = mn.min(v);
+                    }
+                    if mx >= cos_rows as f32 || mn < 0.0 {
+                        return TensorOps::poisoned(
+                            dt,
+                            vec![tokens, heads * head_dim],
+                            &format!(
+                                "Rope: 位置域 [{mn}, {mx}] 越出 cos/sin 表 {cos_rows} 行\
+                                 （tokens {tokens}，half {}，表宽 {table_half}）——\
+                                 核会按 p*half 越界读",
+                                self.rotary_dim / 2
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         // **几何普查（诊断；按 (tokens,half,rows) 去重打一次）**：越界读只能靠
         // "表行数 vs 可能的最大位置"判 —— 打出全部出现过的 rope 几何即可二分。
         {
             use std::sync::{Mutex, OnceLock};
-            static SEEN: OnceLock<Mutex<std::collections::HashSet<(usize, usize, usize)>>> =
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<((usize, usize, usize), String)>>> =
                 OnceLock::new();
             let key = (
                 tokens,
                 self.rotary_dim / 2,
                 cos.shape().first().copied().unwrap_or(0),
             );
+            let loc = std::panic::Location::caller();
+            let site = format!("{}:{}", loc.file(), loc.line());
             let set = SEEN.get_or_init(|| Mutex::new(Default::default()));
             let first = set
                 .lock()
-                .map(|mut g| g.insert(key))
+                .map(|mut g| g.insert((key, site.clone())))
                 .unwrap_or(false);
             if first {
-                owl_shared::log_debug!(
+                // 位置域（只有 host 表读得到值；设备块档写 `dev`）—— 越界读的
+                // 判据就是「max(pos) ≥ 表行数」，这一行让人一眼看穿。
+                let (lo, hi) = match (&pos.op, pos.dtype) {
+                    (crate::ops::Op::Htod { bytes }, crate::Dtype::F32)
+                        if bytes.len() == pos_n * 4 =>
+                    {
+                        let mut lo = f32::INFINITY;
+                        let mut hi = f32::NEG_INFINITY;
+                        for c in bytes.chunks_exact(4) {
+                            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
+                        (format!("{lo}"), format!("{hi}"))
+                    }
+                    _ => ("dev".to_string(), "dev".to_string()),
+                };
+                owl_shared::log_info!(
                     "rope-census",
-                    "tokens={} half={} 表行={} cos={:?} pos={:?}",
+                    "tokens={} half={} 表行={} pos=[{lo}..{hi}] heads={heads} head_dim={head_dim} \
+                     cos={:?} 调用点={site}",
                     key.0,
                     key.1,
                     key.2,
-                    cos.shape(),
-                    pos.shape()
+                    cos.shape()
                 );
             }
         }

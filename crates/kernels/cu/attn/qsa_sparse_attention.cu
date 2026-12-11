@@ -22,6 +22,9 @@
 // 块内归约 D 个乘积（保持原二分树顺序：128/64/32 跨 warp，16..1 在
 // warp0 内用 syncwarp）。原实现每 key 每步一次 __syncthreads（D=256 时
 // 8 次）；这里跨 warp 只剩 3 次，warp 内用 __syncwarp ⇒ 输出逐位不变。
+/// 越界页号计数（页号上界门；首个现场走 printf，其余只计数）
+__device__ unsigned g_qsa_attn_phys_bad = 0;
+
 __device__ __forceinline__ float qsa_attn_dot_reduce(float prod, int d, int D,
                                                     float* __restrict__ red) {
     red[d] = prod;
@@ -316,9 +319,12 @@ extern "C" __global__ void owl_qsa_sparse_attention_paged_f16(
             const int phys = (req >= 0 && pg < max_pages)
                                  ? __float2int_rn(block_table[req * max_pages + pg])
                                  : -1;
-            if (phys >= 0) {
+            if (phys >= 0 && phys < max_pages) {
                 ok0 = true;
                 kb0 = (((long long)phys * page + off) * Hkv + kvh) * D + d;
+            } else if (phys >= max_pages && d == 0 && atomicAdd(&g_qsa_attn_phys_bad, 1u) < 8u) {
+                printf("[qsa-attn] 块表页号越界 phys=%d max_pages=%d req=%d pg=%d page=%d\n",
+                       phys, max_pages, req, pg, page);
             }
         }
         if (idx1 >= 0) {
@@ -327,9 +333,12 @@ extern "C" __global__ void owl_qsa_sparse_attention_paged_f16(
             const int phys = (req >= 0 && pg < max_pages)
                                  ? __float2int_rn(block_table[req * max_pages + pg])
                                  : -1;
-            if (phys >= 0) {
+            if (phys >= 0 && phys < max_pages) {
                 ok1 = true;
                 kb1 = (((long long)phys * page + off) * Hkv + kvh) * D + d;
+            } else if (phys >= max_pages && d == 0 && atomicAdd(&g_qsa_attn_phys_bad, 1u) < 8u) {
+                printf("[qsa-attn] 块表页号越界 phys=%d max_pages=%d req=%d pg=%d page=%d\n",
+                       phys, max_pages, req, pg, page);
             }
         }
         if (!ok0 && !ok1) {
@@ -479,6 +488,13 @@ extern "C" __global__ void owl_qsa_sparse_attention_paged_warp_f16(
                                  ? __float2int_rn(block_table[req * max_pages + page_idx])
                                  : -1;
             if (phys < 0) {
+                continue;
+            }
+            if (phys >= max_pages) {
+                if (d0 == 0 && atomicAdd(&g_qsa_attn_phys_bad, 1u) < 8u) {
+                    printf("[qsa-attn] 块表页号越界 phys=%d max_pages=%d req=%d page_idx=%d page=%d\n",
+                           phys, max_pages, req, page_idx, page);
+                }
                 continue;
             }
             const long long kb =
