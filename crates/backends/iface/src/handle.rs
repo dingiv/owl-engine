@@ -1559,6 +1559,49 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.fence_streams(from)
     }
 
+    fn htod_async(
+        &mut self,
+        dtype: Dtype,
+        shape: &Shape,
+        src: &[u8],
+        name: &str,
+    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
+        self.inner.htod_async(dtype, shape, src, name)
+    }
+
+    fn upload_pinned_async(
+        &mut self,
+        buf: Box<dyn PinnedRegion + Send>,
+        dst: &Bytes,
+        offset_bytes: usize,
+        len_bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner
+            .upload_pinned_async(buf, dst, offset_bytes, len_bytes)
+    }
+
+    fn h2d_sync(
+        &mut self,
+        buf: Box<dyn PinnedRegion + Send>,
+        dst: &Bytes,
+        offset_bytes: usize,
+        len_bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner
+            .h2d_sync(buf, dst, offset_bytes, len_bytes)
+    }
+
+    fn h2d_async(
+        &mut self,
+        buf: Box<dyn PinnedRegion + Send>,
+        dst: &Bytes,
+        offset_bytes: usize,
+        len_bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner
+            .h2d_async(buf, dst, offset_bytes, len_bytes)
+    }
+
     /// **收在飞写 ack** 透传。
     fn settle_pending_writes(
         &mut self,

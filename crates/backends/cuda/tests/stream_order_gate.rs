@@ -168,6 +168,48 @@ async fn compute_upload_then_compute_read_needs_no_event() {
     assert_eq!(read_f32(&mut c, &out).await, src_vals, "同流拷贝内容必须正确");
 }
 
+/// **④ 命名律的显式对**：`h2d_sync`（= 主流/COMPUTE）不补序；
+/// `h2d_async`（= H2d 批量面）必补序。两个名字就是"要不要建序"的告示。
+#[tokio::test]
+async fn named_h2d_pair_encodes_the_ordering_obligation() {
+    let Some(mut c) = assemble() else {
+        eprintln!("OWL_TEST_DEVICE 未设 = skip(不隐式选卡)");
+        return;
+    };
+    let n = 4096usize;
+    let src_vals: Vec<f32> = (0..n).map(|i| (i as f32) + 0.25).collect();
+    let raw = upload_bytes(&src_vals);
+
+    // h2d_sync（主流）：上传与消费同流 ⇒ 不触发补序
+    let dst = alloc(&mut c, n, "gate.pair.dst").await;
+    let out = alloc(&mut c, n, "gate.pair.out").await;
+    let before = c.stream_order_stats().await.expect("stats");
+    let mut lease = c.alloc_pinned(raw.len(), "gate.pair.pin").await.expect("pin");
+    lease.slice_bytes_mut().copy_from_slice(&raw);
+    c.h2d_sync(lease, &dst, 0, raw.len()).await.expect("h2d_sync");
+    copy_block(&mut c, &dst, &out).await;
+    let after = c.stream_order_stats().await.expect("stats");
+    assert_eq!(after.1, before.1, "h2d_sync 走 COMPUTE ⇒ 不得触发跨流补序");
+    assert_eq!(read_f32(&mut c, &out).await, src_vals, "h2d_sync 内容必须正确");
+
+    // h2d_async（H2d 批量面）：消费方必须被自动补序
+    let dst2 = alloc(&mut c, n, "gate.pair2.dst").await;
+    let out2 = alloc(&mut c, n, "gate.pair2.out").await;
+    let before2 = c.stream_order_stats().await.expect("stats");
+    let mut lease2 = c.alloc_pinned(raw.len(), "gate.pair2.pin").await.expect("pin");
+    lease2.slice_bytes_mut().copy_from_slice(&raw);
+    c.h2d_async(lease2, &dst2, 0, raw.len()).await.expect("h2d_async");
+    copy_block(&mut c, &dst2, &out2).await;
+    let after2 = c.stream_order_stats().await.expect("stats");
+    assert!(
+        after2.1 > before2.1,
+        "h2d_async 走 H2d 批量面 ⇒ 首次消费必须自动补序（{} → {}）",
+        before2.1,
+        after2.1
+    );
+    assert_eq!(read_f32(&mut c, &out2).await, src_vals, "h2d_async 内容必须正确");
+}
+
 /// **③ 显式 `fence_streams(H2d)` 之后账被清空**（栅栏口真的落地）。
 #[tokio::test]
 async fn fence_streams_clears_the_h2d_ledger() {

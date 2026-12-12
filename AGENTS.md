@@ -52,18 +52,24 @@ owl = **在消费级硬件上跑本地模型的推理引擎**(立项 2026-09-22)
    `owl-kernels` 保持 lib 零依赖(需要日志走 `LogSink` **注入**);
 9. **拒启必须响亮**:配置错误 / 资源不足一律结构化 `Err` + 非零退出;
    禁止静默 exit、禁止静默降级(静默拒启 = 运维事故,拒启类错误用裸 eprintln 恒输出);
-9a. **跨流依赖律（GPU 后端硬律）**：**流内 = FIFO 保序；流间 = 并发、零隐式依赖**。
-   上传只有两种合法形态：①**同流**（参数面：`htod_on(Compute)` /
-   `upload_pinned_on(Compute, …)`）⇒ 硬件 FIFO 给出"写完才算"；②**跨流 + 显式序**
-   （批量面落 `UpStream::H2d`）⇒ 消费前 `fence_streams(UpStream::H2d)`。
-   律文与"为什么"在 `crates/backends/iface/src/contract.rs::UpStream`；
-   **兜底**：server 会为"读 H2d 写入块"的命令自动插事件等待（`GpuCtx::block_ptr`
+9a. **跨流依赖律 + 命名律（GPU 后端硬律，用户裁决 2026-12-18）**：
+   **流内 = FIFO 保序；流间 = 并发、零隐式依赖**。
+   **① 命名律（第一道，比文档硬）**：名字必须写出落点流的序语义 ——
+   * 走 **COMPUTE 主链**的口 **不带后缀**（`htod` / `upload_pinned` / `write_block_f32`）
+     ⇒ 与消费同流 FIFO，**结构上不可能错**，一律优先用它们；
+   * **凡不在 COMPUTE 流上的写/搬运口必须带 `_async`**（`htod_async` /
+     `upload_pinned_async`）⇒ 名字即告示"这里必须自己建序"；
+   * **只有 H2D 家族**另给显式对 `h2d_sync` / `h2d_async`（同内容、两落点）；
+     **其它口不加 `_sync` 后缀**（主流即同步语义）。
+   **② 序义务**：用 `_async` 的口 ⇒ 消费前 `fence_streams(UpStream::H2d)`。
+   **③ 兜底**：server 会为"读 H2d 写入块"的命令自动插事件等待（`GpuCtx::block_ptr`
    是唯一咽喉），**捕获期插不进事件 ⇒ 响亮拒**。
-   **判据不要靠"这次没坏"**：门 = `crates/backends/cuda/tests/stream_order_gate.rs`
-   （同时断言"自动补序真的发生"与"同流零事件"）。
+   **④ 判据**：门 = `crates/backends/cuda/tests/stream_order_gate.rs`
+   （断言"`_async` 必补序 / 主流零事件 / fence 清账 / `h2d_sync`·`h2d_async` 语义对"）。
    ⚠️ 记账必须在 **DMA 入队之后**（事件只覆盖记录当刻之前入队的工作）——
    记早了等于没记，这条踩过（i8 头量化把词表尾部特殊 token 抹成 0，“某些 boot
-   模型永远停不下来”）。
+   模型永远停不下来”）。律文与病历：`contract.rs::UpStream` +
+   `docs/devlog/dev/stream-order-law-2026-12-18.md`。
 
 ### B. 测试与门
 

@@ -783,7 +783,9 @@ impl DeviceClient for GpuClient {
         .await
     }
 
-    async fn upload_pinned(
+    /// **异步（H2d 批量面）**——只保证已入队；见 `UpStream` 的命名律。
+    /// 主流（无后缀 `upload_pinned`）走 trait 默认 = COMPUTE，不在此覆写。
+    async fn upload_pinned_async(
         &mut self,
         buf: Box<dyn owl_iface::contract::PinnedRegion + Send>,
         dst: &Bytes,

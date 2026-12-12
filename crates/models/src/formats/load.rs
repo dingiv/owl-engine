@@ -1536,13 +1536,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             }
             {
                 let _s = probe.span("htod");
-                face.upload_pinned_on(
-                    owl_iface::contract::UpStream::H2d,
-                    lease,
-                    &raw_b,
-                    off * esz,
-                    len * esz,
-                )
+                face.upload_pinned(lease, &raw_b, off * esz, len * esz)
                 .await
                 .map_err(|e| key_context(&w.key, e))?;
             }
@@ -1562,15 +1556,13 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
     // 修法 = 上传完先排干再发核（契约只有 `sync`，没有跨流事件面；装载期一次性
     // 代价，与 1GB 上传本身同量级）。⚠️ 不许把它并回 `UpStream::Compute` 就算数：
     // 那条路虽然天然有序，但 H2D 批量面是这条路径存在的理由（见上注"1.27GB ~3s"）。
-    // **跨流依赖律**（2026-12-18 契约面）：这里要的不是"全设备排干"，而是
-    // "H2d 面已入队的工作对 COMPUTE 可见" ⇒ 用 `fence_streams(H2d)`
-    // （设备端 waitEvent，零 host 阻塞）。即便漏写，server 也会在消费方解析
-    // 该块指针时自动补序（捕获期则响亮拒）—— 但显式写在这里，
-    // 让"装载面"与"稳态面"在时间轴上分开，且不依赖兜底。
-    face.fence_streams(owl_iface::contract::UpStream::H2d)
-        .await
-        .map_err(|e| key_context(&w.key, e))?;
-
+    // **同流上传 ⇒ 无需任何栅栏**（2026-12-18 命名律的正面用法）。
+    //
+    // 这里落 **COMPUTE 流**（主流口 `upload_pinned`，不带后缀 = 同流）：两核也发在
+    // COMPUTE ⇒ 「搬完才算」由**单流 FIFO** 给死，跨流竞态在结构上不存在。
+    // 旧写法落 H2d 批量面且不建序 ⇒ 尾部分段未落地时核已读 ⇒ 词表尾部
+    // （含 `<|im_end|>`）被量化成 0、某些 boot 模型永不收尾。
+    // 装载期没有别的活要与这次 DMA 重叠，用批量面换不到吞吐，只换来竞态。
     // 2) 两产物 + 两发(同源;q 读 scale,故必须先 scale 后 q)
     let (q_blk, s_blk) = {
         let _s = probe.span("out_alloc");
