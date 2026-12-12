@@ -800,6 +800,28 @@ impl DeviceClient for GpuClient {
         .await
     }
 
+    /// **跨流依赖栅栏**（2026-12-18；见 `owl_iface::contract::UpStream` 的律）。
+    ///
+    /// 语义 = `from` 流记事件 → 其余流 `waitEvent`：**设备端排队、零 host 阻塞**，
+    /// 不需要像 `sync` 那样把全设备排干。捕获期由 server 响亮拒
+    /// （`cuStreamWaitEvent` 不可捕获）。
+    async fn fence_streams(
+        &mut self,
+        from: owl_iface::contract::UpStream,
+    ) -> Result<(), ModelError> {
+        let sid = sid_of(from);
+        self.submit(move |ack| Command::Fence { from: sid, ack })?
+            .await
+    }
+
+    /// **跨流序记账**（诊断/门）：`(h2d 记账块数, 自动补序次数)`。
+    ///
+    /// 只有 `tests/stream_order_gate.rs` 用 —— 让"server 真的为跨流消费者插了
+    /// 等待"成为可断言事实（不是靠"这次恰好没坏"）。
+    async fn stream_order_stats(&mut self) -> Result<(u64, u64), ModelError> {
+        self.submit(move |ack| Command::StreamOrderStats { ack })?.await
+    }
+
     async fn write_block_f32_on(
         &mut self,
         stream: owl_iface::contract::UpStream,

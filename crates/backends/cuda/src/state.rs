@@ -1018,6 +1018,22 @@ pub(super) struct GpuCtx {
     /// (实测:A_log 32B 写完即读回 = 0)。本账在 memset 后记一个事件,
     /// 搬运该块时等它一次;块回收时清账。
     zero_ev: HashMap<u64, TailEvent>,
+    /// **每块"H2d 写入未观察"事件**（2026-12-18，跨流依赖律的兜底面）。
+    ///
+    /// 与 `zero_ev` 镜像：那边防"晚到的 memset 抹掉搬运"，这边防"**搬运还没落地，
+    /// 消费核已经开跑**"。`UpStream::H2d` 的 `.await` 只保证入队，流间零隐式依赖
+    /// ⇒ 历史上 `formats/load.rs` 的 i8 量化就栽在这：尾部分段未落地时核已读，
+    /// **词表尾部（含 `<|im_end|>`）被量化成 0**，某些 boot 模型永不收尾。
+    ///
+    /// 语义：H2d 写入块 X ⇒ 记账；之后任何命令**解析 X 的指针**（[`Self::block_ptr`]
+    /// 是唯一咽喉）时，在这里把该命令的流 `waitEvent` 到这次写入 ⇒ **自动补序**。
+    /// 捕获期插不进事件 ⇒ **响亮拒**（绝不让"忘了 fence"变成静默竞态）。
+    /// 清账点：`sync`、`fence_streams(H2d)`、`free`、同块再次 H2d 写（替换）。
+    h2d_ev: std::cell::RefCell<HashMap<u64, TailEvent>>,
+    /// 跨流序记账：`(记了多少块, 自动补序多少次)`（诊断/门用，见
+    /// `Command::StreamOrderStats`）。原子是因为 `block_ptr` 是 `&self`。
+    h2d_marks: std::sync::atomic::AtomicU64,
+    h2d_orders: std::sync::atomic::AtomicU64,
     /// 事件池(round-robin):"重录挂在等待中的事件"是 CUDA UB(不报错)
     /// ⇒ 池化是唯一正确的复用方式;容量 = 在飞等待上界(E2 起记账)
     event_pool: Vec<TailEvent>,
@@ -1465,6 +1481,9 @@ impl GpuCtx {
             event_pool,
             ev_next: 0,
             zero_ev: HashMap::new(),
+            h2d_ev: std::cell::RefCell::new(HashMap::new()),
+            h2d_marks: std::sync::atomic::AtomicU64::new(0),
+            h2d_orders: std::sync::atomic::AtomicU64::new(0),
             ordinal,
             srv_timing: diag.srv_timing,
             cap_prof: diag.cap_prof,
@@ -1718,6 +1737,90 @@ impl GpuCtx {
             let _ = crate::ffi::event_destroy(ev.0);
         }
         r
+    }
+
+    /// **登记"本块刚被 H2d 面写入"**（在搬运入队之后调；见 `h2d_ev` 字段注）。
+    ///
+    /// 捕获期**响亮拒**：图内不能有跨流 wait，装载期的上传也就不该进捕获窗。
+    pub(super) fn note_h2d_write(&self, id: u64) -> Result<(), ModelError> {
+        if self.capture.is_some() {
+            return Err(ModelError::Msg(format!(
+                "H2d 上传写块 {id} 发生在**捕获窗内** —— 装载期上传必须落在捕获之前 \
+                 （图内无法表达跨流事件序）"
+            )));
+        }
+        let st = self.stream(STREAM_H2D)?.clone();
+        let ev = crate::ffi::event_create(crate::ffi::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+            .map_err(|e| ModelError::Msg(format!("note_h2d_write({id}): 建事件 {e:?}")))?;
+        unsafe { crate::ffi::event_record(ev, st.cu_stream()) }
+            .map_err(|e| ModelError::Msg(format!("note_h2d_write({id}): 记入 {e:?}")))?;
+        let mut led = self.h2d_ev.borrow_mut();
+        if let Some(old) = led.insert(id, TailEvent(ev)) {
+            // 同块再次 H2d 写：旧事件可能仍挂在某个等待上 ⇒ **不许销毁**
+            // （销毁在飞事件是 UB）；留着等 `clear_h2d_ev`/`free` 统一收。
+            let _ = old;
+        }
+        self.h2d_marks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// **自动补序**：把 `stream` 排到"块 `id` 的 H2d 写入"之后（无账 = 零开销）。
+    fn order_after_h2d(&self, id: u64, stream: &CudaStream) -> Result<(), ModelError> {
+        let led = self.h2d_ev.borrow();
+        if led.is_empty() {
+            return Ok(());
+        }
+        let Some(ev) = led.get(&id).copied() else {
+            return Ok(());
+        };
+        if self.capture.is_some() {
+            return Err(ModelError::Msg(format!(
+                "捕获窗内引用了**未完成的 H2d 上传块** id={id}（跨流 waitEvent 不可捕获）\
+                 —— 装载期上传不能进捕获窗；先 `fence_streams(UpStream::H2d)`"
+            )));
+        }
+        unsafe {
+            crate::ffi::stream_wait_event(
+                stream.cu_stream(),
+                ev.0,
+                crate::ffi::sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+            )
+        }
+        .map_err(|e| ModelError::Msg(format!("order_after_h2d({id}): {e:?}")))?;
+        self.h2d_orders
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// **H2d 账清空**（`sync`/`fence_streams(H2d)` 之后：设备已排干，账不再需要）。
+    pub(super) fn clear_h2d_ev(&mut self) {
+        let mut led = self.h2d_ev.borrow_mut();
+        for (_, ev) in led.drain() {
+            unsafe {
+                let _ = crate::ffi::event_destroy(ev.0);
+            }
+        }
+    }
+
+    /// 块回收时清 H2d 账（防 id 复用后误等陈旧事件）。
+    pub(super) fn drop_h2d_ev(&mut self, ids: &[u64]) {
+        let mut led = self.h2d_ev.borrow_mut();
+        for id in ids {
+            if let Some(ev) = led.remove(id) {
+                unsafe {
+                    let _ = crate::ffi::event_destroy(ev.0);
+                }
+            }
+        }
+    }
+
+    /// 跨流序记账（诊断/门）。
+    pub(super) fn stream_order_stats(&self) -> (u64, u64) {
+        (
+            self.h2d_marks.load(std::sync::atomic::Ordering::Relaxed),
+            self.h2d_orders.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// 块回收时清清零账(防 id 复用后误等陈旧事件)
@@ -2632,6 +2735,10 @@ impl GpuCtx {
         assert_ledger(id, self.ledger)?;
         use crate::ffi::DevicePtr;
         let e = self.blocks.get(&id).ok_or(ModelError::DeadBlock { id })?;
+        // **跨流依赖律兜底**（2026-12-18）：本块若有未观察的 H2d 写入，就把本命令
+        // 的流钉到那次写入之后（设备端 waitEvent，零 host 阻塞）。这是**唯一咽喉**
+        // —— launch 入参解析、copy/memset/write/dtoh 都经由本函数取指针。
+        self.order_after_h2d(id, stream)?;
         // 图引用租约登记:捕获窗内的每次解析 = "这个块会被烘进图"
         // (死块在上面已拒 ⇒ 不记野 id)。窗外的解析与图无关,零开销。
         //

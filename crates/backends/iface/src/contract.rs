@@ -434,13 +434,35 @@ pub trait Connector: Send + 'static {
     fn unbox(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
 }
 
-/// 上传落点流(**参数面 vs 批量面**;见 [`DeviceClient::write_block_f32_on`])。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// **落点流**（两档；见 [`DeviceClient::write_block_f32_on`]）。
+///
+/// # 跨流依赖律（硬律；违约由 server **自动补齐**或**响亮拒**，见 §律文）
+///
+/// 流内 = CUDA FIFO 保序；**流间 = 并发，零隐式依赖**。上传与消费之间
+/// 只有两种合法形态：
+///
+/// 1. **同流**（推荐，参数面）：`htod_on(Compute)` / `upload_pinned_on(Compute, …)`
+///    ⇒ 消费核与搬运同流，硬件 FIFO 给出"写完才算"，**零事件零栅栏**；
+/// 2. **跨流 + 显式序**：落 H2d 批量面（大批量装载的唯一理由）后，
+///    消费前必须 [`DeviceClient::fence_streams`]`(UpStream::H2d)`，
+///    或依赖 server 的**自动序**（见下）——但自动序不是"可以不写"的理由，
+///    它是**兜底**：捕获窗、跨 rank 面等无法插事件处会**响亮拒**。
+///
+/// # 为什么会写这条律（2026-12-18 定谳）
+///
+/// H2d 面的 `.await` 只保证**已入队**，不保证落地。历史上
+/// `formats/load.rs` 在 H2d 分段上传后立刻在 COMPUTE 流发 i8 量化核
+/// ⇒ 尾部分段未落地 ⇒ **词表尾部（含 `<|im_end|>`）被量化成 0**（`s=1.0`）
+/// ⇒ 某些 boot 里模型永远停不下来。这类"跨流 RAW"在本仓出过一次又一次，
+/// 所以从 API 面收口：**server 会为"读过 H2d 写入块"的命令自动插事件等待**；
+/// 捕获期插不进事件 ⇒ 直接拒，绝不静默。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum UpStream {
-    /// H2D 流:批量面默认(装载/换页/材料);跨流 ⇒ 消费方需事件序
+    /// H2D 流：批量面（装载/换页/材料）。**跨流 ⇒ 消费方必须有事件序**
+    /// （或由 server 自动序兜底；捕获期不允许）。
     #[default]
     H2d,
-    /// COMPUTE 流:**参数面**(图输入槽/小表)—— 与消费它的发射同流 FIFO
+    /// COMPUTE 流：**参数面**（图输入槽/小表）—— 与消费它的发射同流 FIFO。
     Compute,
 }
 
@@ -1096,6 +1118,24 @@ pub trait DeviceClient: Send {
         async { self.exec(Command::Sync).await?.into_done("sync") }
     }
 
+    /// **跨流依赖栅栏**（2026-12-18 立，见 [`UpStream`] 的跨流依赖律）：
+    /// 让 `from` 流上**已入队**的全部工作，在其它流后续命令之前可见。
+    ///
+    /// 语义 = 在 `from` 记事件、其余流 `waitEvent` —— **设备端排队、零 host
+    /// 阻塞**（对比 [`Self::sync`] 会阻塞到全设备排干）。默认实现退化为
+    /// `sync()`（CPU/测试面语义等价）。
+    ///
+    /// 用途 = 大批量装载：`upload_pinned_on(H2d, …)` 之后、
+    /// 消费这批块的 COMPUTE 发射之前。**不写也不算违约**（server 对
+    /// "读 H2d 写入块"的命令会自动插等待），但显式写能让"装载面"
+    /// 与"稳态面"在时间轴上分开，且捕获期可用。
+    fn fence_streams(
+        &mut self,
+        _from: UpStream,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.sync()
+    }
+
     /// ★ **发射路由切换**(图外多流;2026-12-06 刀 B)。
     ///
     /// `sid`:0=H2D · 1=COMPUTE · 2=D2H · 3=COMPUTE_AUX。语义三条:
@@ -1287,9 +1327,11 @@ pub trait DeviceClient: Send {
         async move { Ok((0, 0)) }
     }
 
-    /// pinned 租约上载(**异步语义**,F5 尾批):提交即回执,DMA 完成由
-    /// 调用方显式 sync 栅栏兜底(计算读前必 sync);租约所有权移入 server,
-    /// 完成回调归还池。在途块数调用方自限(防码头膨胀)。
+    /// pinned 租约上载(**异步语义**,F5 尾批):**提交即回执 —— 只保证已入队**,
+    /// 不保证落地。消费方见 [`UpStream`] 的**跨流依赖律**:
+    /// 落 `Compute` = 与消费同流(推荐);落 `H2d` = 必须
+    /// [`Self::fence_streams`]`(H2d)` 或依赖 server 自动序(捕获期会拒)。
+    /// 租约所有权移入 server,完成回调归还池。在途块数调用方自限(防码头膨胀)。
     /// 上传租约:buf 所有权移入,DMA/拷贝到 dst+offset_elems;
     /// buf 由后端回收(页锁池/释放)。默认 = 不支持。
     /// [`Self::upload_pinned`] 的**流可选**版(2026-10-17;参数面走 Compute)
@@ -1637,6 +1679,15 @@ pub trait DeviceClient: Send {
         &mut self,
     ) -> impl Future<Output = Result<(u64, u64, u64, u64), ModelError>> + Send {
         async { Err(ModelError::Msg("mem_pool_stats: 此后端未实现".into())) }
+    }
+
+    /// **跨流序记账**（诊断/门；只读）：`(h2d 记账块数, 自动补序次数)`。
+    ///
+    /// 用途 = 让 [`UpStream`] 跨流依赖律的**兜底面真的生效**成为可断言事实
+    /// （门：`crates/backends/cuda/tests/stream_order_gate.rs`）——
+    /// 否则这类"偶尔坏"的竞态只能靠运气复现。
+    fn stream_order_stats(&mut self) -> impl Future<Output = Result<(u64, u64), ModelError>> + Send {
+        async { Err(ModelError::Msg("stream_order_stats: 此后端未实现".into())) }
     }
 
     /// **设备显存实况**(只读):`(free, total)` 字节。

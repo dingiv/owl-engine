@@ -83,6 +83,13 @@ impl GpuServer {
         }
         match self.try_htod(&stream, &data, name) {
             Ok((id, buf)) => {
+                // **跨流依赖律**（2026-12-18）：H2d 面写入新块 ⇒ 记账，消费方
+                // 解析该块指针时自动补事件等待（捕获期拒）。
+                if stream_id as u64 == crate::state::STREAM_H2D {
+                    if let Err(e) = self.ctx().note_h2d_write(id) {
+                        self.notify_failed("htod", &e);
+                    }
+                }
                 // 发射账:上传**落定**记 id + 设备地址(A13 类"跨流 UAF"的钥匙:
                 // 该地址的 COMPUTE 读者是否在本次落定**之前**就已发射)
                 if let Some(tr) = self.trace.as_ref() {
@@ -301,6 +308,16 @@ impl GpuServer {
             self.pool.put(buf);
             return Err(e);
         }
+        // **跨流依赖律**（2026-12-18）：记账必须在 **DMA 已入队之后** ——
+        // 事件只覆盖"记录当刻之前已入队"的工作，记早了等于没记（消费者等到的
+        // 事件不含这次搬运 ⇒ 照样读到未落地内存）。落 COMPUTE 面 = 与消费同流
+        // FIFO，无需记账。捕获期记账会被响亮拒（图内表达不了跨流 wait）。
+        if stream_id == crate::state::STREAM_H2D {
+            if let Err(e) = self.ctx().note_h2d_write(dst.id) {
+                self.pool.put(buf);
+                return Err(e);
+            }
+        }
         // 异步语义(F5 尾批,用户裁决):入队即回执 —— DMA 完成由调用方
         // 的显式 sync 栅栏兜底;finish 只归还租约入池(页锁定代价不再
         // 逐块支付,池真正转起来)。
@@ -403,6 +420,15 @@ impl GpuServer {
             }
             pending.push(staging);
         }
+        // **跨流依赖律**（2026-12-18）：记账必须在**全部 memcpy 入队之后**
+        // （事件只覆盖记录当刻之前入队的工作；记早了消费者等不到这次搬运）。
+        if stream_id as u64 == crate::state::STREAM_H2D {
+            for (block, _, _) in &writes {
+                if let Err(e) = self.ctx().note_h2d_write(*block) {
+                    return ack.take().unwrap().send(Err(e));
+                }
+            }
+        }
         // **回放档：入队即回执**（2026-12-08 图间气泡定位）。
         // memcpy 已按命令序 enqueue 到 `stream`，紧随其后的 GraphLaunch
         // 同流 FIFO ⇒ 图必读到写完的槽。旧实现把 ack 挂在 copy 完成
@@ -493,6 +519,13 @@ impl GpuServer {
         self.sink.timer("srv.htod.raw_enq", t_enq.elapsed());
         if let Err(e) = r {
             return ack.send(Err(ModelError::Msg(format!("htod raw async: {e:?}"))));
+        }
+        // **跨流依赖律**（2026-12-18）：记账在 **DMA 入队之后**（事件只覆盖
+        // 记录当刻之前入队的工作）。
+        if stream_id as u64 == crate::state::STREAM_H2D {
+            if let Err(e) = self.ctx().note_h2d_write(block) {
+                return ack.send(Err(e));
+            }
         }
         // **借用安全**：同步流 ⇒ 回执时驱动/设备已读完 host 缓冲
         //

@@ -1562,7 +1562,12 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
     // 修法 = 上传完先排干再发核（契约只有 `sync`，没有跨流事件面；装载期一次性
     // 代价，与 1GB 上传本身同量级）。⚠️ 不许把它并回 `UpStream::Compute` 就算数：
     // 那条路虽然天然有序，但 H2D 批量面是这条路径存在的理由（见上注"1.27GB ~3s"）。
-    face.sync()
+    // **跨流依赖律**（2026-12-18 契约面）：这里要的不是"全设备排干"，而是
+    // "H2d 面已入队的工作对 COMPUTE 可见" ⇒ 用 `fence_streams(H2d)`
+    // （设备端 waitEvent，零 host 阻塞）。即便漏写，server 也会在消费方解析
+    // 该块指针时自动补序（捕获期则响亮拒）—— 但显式写在这里，
+    // 让"装载面"与"稳态面"在时间轴上分开，且不依赖兜底。
+    face.fence_streams(owl_iface::contract::UpStream::H2d)
         .await
         .map_err(|e| key_context(&w.key, e))?;
 

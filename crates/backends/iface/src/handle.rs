@@ -1552,6 +1552,13 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.sync()
     }
 
+    fn fence_streams(
+        &mut self,
+        from: UpStream,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.fence_streams(from)
+    }
+
     /// **收在飞写 ack** 透传。
     fn settle_pending_writes(
         &mut self,

@@ -58,6 +58,8 @@ pub(super) fn reject_closed(cmd: Command) {
         Command::CopyBatch { ack, .. } => closed!(ack),
         Command::Launch { ack, .. } => closed!(ack),
         Command::Sync { ack, .. } => closed!(ack),
+        Command::Fence { ack, .. } => closed!(ack),
+        Command::StreamOrderStats { ack, .. } => closed!(ack),
         Command::GraphBegin { ack, .. } => closed!(ack),
         Command::GraphEnd { ack, .. } => closed!(ack),
         Command::GraphLaunch { ack, .. } => closed!(ack),
@@ -121,6 +123,8 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         Command::CopyBlock { .. } => "CopyBlock",
         Command::CopyBatch { .. } => "CopyBatch",
         Command::Sync { .. } => "Sync",
+        Command::Fence { .. } => "fence_streams",
+        Command::StreamOrderStats { .. } => "stream_order_stats",
         Command::Launch { .. } => "Launch",
         Command::PeerAlloc { .. } => "PeerAlloc",
         Command::PeerImport { .. } => "PeerImport",
@@ -188,6 +192,10 @@ pub(super) fn reject_with(cmd: Command, why: String, sink: owl_shared::log::LogS
         // **swap 同 Dtoh/Batch**:搬运只在段边界,捕获窗内结构化拒
         Command::Swap { ack, .. } => reject!(ack),
         Command::Sync { ack, .. } => reject!(ack),
+        // **跨流依赖律**（2026-12-18）：捕获窗内不能有跨流 wait（不可捕获）⇒ 拒。
+        Command::Fence { ack, .. } => reject!(ack),
+        // 只读诊断，捕获期语义无冲突 ⇒ 直接放行（与 LedgerReport 同类）。
+        Command::StreamOrderStats { ack, .. } => ack.send(Ok((0, 0))),
         Command::Free { ack, .. } => reject!(ack),
         Command::CopyBlock { ack, .. } => reject!(ack),
         Command::CopyBatch { ack, .. } => reject!(ack),

@@ -52,6 +52,18 @@ owl = **在消费级硬件上跑本地模型的推理引擎**(立项 2026-09-22)
    `owl-kernels` 保持 lib 零依赖(需要日志走 `LogSink` **注入**);
 9. **拒启必须响亮**:配置错误 / 资源不足一律结构化 `Err` + 非零退出;
    禁止静默 exit、禁止静默降级(静默拒启 = 运维事故,拒启类错误用裸 eprintln 恒输出);
+9a. **跨流依赖律（GPU 后端硬律）**：**流内 = FIFO 保序；流间 = 并发、零隐式依赖**。
+   上传只有两种合法形态：①**同流**（参数面：`htod_on(Compute)` /
+   `upload_pinned_on(Compute, …)`）⇒ 硬件 FIFO 给出"写完才算"；②**跨流 + 显式序**
+   （批量面落 `UpStream::H2d`）⇒ 消费前 `fence_streams(UpStream::H2d)`。
+   律文与"为什么"在 `crates/backends/iface/src/contract.rs::UpStream`；
+   **兜底**：server 会为"读 H2d 写入块"的命令自动插事件等待（`GpuCtx::block_ptr`
+   是唯一咽喉），**捕获期插不进事件 ⇒ 响亮拒**。
+   **判据不要靠"这次没坏"**：门 = `crates/backends/cuda/tests/stream_order_gate.rs`
+   （同时断言"自动补序真的发生"与"同流零事件"）。
+   ⚠️ 记账必须在 **DMA 入队之后**（事件只覆盖记录当刻之前入队的工作）——
+   记早了等于没记，这条踩过（i8 头量化把词表尾部特殊 token 抹成 0，“某些 boot
+   模型永远停不下来”）。
 
 ### B. 测试与门
 
@@ -145,6 +157,7 @@ cargo test -p owl-engine --lib -- --test-threads=1    # GPU 面(必须串行)
 | `serving/` | 服务面 / 会话 / 配置 | agent-surface · multi-session · cross-session-batch · config-ux · **spec-tailcap-gpu-spin(未修 P0)** |
 | `perf/` | **调性能 / 工程纪律 / 看实测数字**(先看这张表) | **optimization-candidates(工作清单)** · perf-framework · decode-cycle · device-command-ledger · stream-ordering · log-framework · pitfalls-general · pitfalls-cuda · qwen38-single-3090 · v1-fi-switch |
 | `dev/` | 上手干活 | config · testing · debug-tools · profiling · fixtures |
+| `dev/stream-order-law-2026-12-18.md` | **改上传/搬运/多流发射前必读** | 跨流依赖律的施工记录（病历 · 三层收口 · 边界） |
 
 ## 六、现状快照(2026-10-22)
 

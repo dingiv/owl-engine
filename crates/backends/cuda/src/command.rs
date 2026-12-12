@@ -422,6 +422,20 @@ pub enum Command {
     },
     /// 排空点(三条流全部 synchronize)
     Sync { ack: Ack<Result<(), ModelError>> },
+    /// **跨流依赖栅栏**（2026-12-18；契约 [`owl_iface::contract::UpStream`] 的律）：
+    /// 在 `from` 流记事件，其它流 `waitEvent` ⇒ 之后任何流的命令都在 `from`
+    /// 已入队工作之后。**设备端排队、零 host 阻塞**；捕获期拒（waitEvent 不可捕获）。
+    Fence {
+        from: u8,
+        ack: Ack<Result<(), ModelError>>,
+    },
+    /// **跨流序记账**（诊断/门；只读）：`(h2d 记了多少块, 自动补序多少次)`。
+    ///
+    /// 用途 = 让"server 真的为跨流消费者插了等待"成为**可断言的事实**
+    /// （`tests/stream_order_gate.rs`），而不是靠"这次恰好没坏"。
+    StreamOrderStats {
+        ack: Ack<Result<(u64, u64), ModelError>>,
+    },
     /// **命令面原生批**(2026-10-21):一条信箱消息装 N 条**设备命令**,
     /// 服务端在同一线程逐条派发、全部子回执落定后一次性回执。
     ///
@@ -488,6 +502,8 @@ impl Command {
             Self::CopyBatch { .. } => "copy_batch",
             Self::Launch { .. } => "launch",
             Self::Sync { .. } => "sync",
+            Self::Fence { .. } => "fence_streams",
+            Self::StreamOrderStats { .. } => "stream_order_stats",
             Self::PeerAlloc { .. } => "peer_alloc",
             Self::PeerImport { .. } => "peer_import",
             Self::PeerRelease { .. } => "peer_release",
@@ -545,6 +561,8 @@ impl Command {
             Self::CopyBatch { ack, .. } => ack.created_at(),
             Self::Launch { ack, .. } => ack.created_at(),
             Self::Sync { ack, .. } => ack.created_at(),
+            Self::Fence { ack, .. } => ack.created_at(),
+            Self::StreamOrderStats { ack, .. } => ack.created_at(),
             Self::PeerAlloc { ack, .. } => ack.created_at(),
             Self::PeerImport { ack, .. } => ack.created_at(),
             Self::PeerRelease { ack, .. } => ack.created_at(),

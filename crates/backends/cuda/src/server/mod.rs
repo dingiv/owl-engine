@@ -1192,6 +1192,9 @@ impl GpuServer {
                 ack,
             } => self.handle_launch_and_harvest(msg, id, want_bytes, ack),
             Command::Sync { ack } => self.handle_sync(ack),
+            // **跨流依赖栅栏**（2026-12-18）：`from` 流记事件 → 其它流 waitEvent。
+            Command::Fence { from, ack } => self.handle_fence(from, ack),
+            Command::StreamOrderStats { ack } => ack.send(Ok(self.ctx().stream_order_stats())),
             Command::GraphBegin { ack } => ack.send(self.ctx_mut().graph_begin()),
             Command::GraphEnd { ack } => ack.send(self.ctx_mut().graph_end()),
             Command::GraphAbort { ack } => ack.send(self.ctx_mut().graph_abort()),
@@ -2131,6 +2134,8 @@ impl GpuServer {
     /// 中间块回收(E2a):账房移除 Owned 块归池。调用方契约 = 已收割
     /// 所需数据(dtoh 回执即 COMPUTE 排空);图捕获期由 G2 拒绝臂拦截。
     fn handle_free(&mut self, ids: Vec<u64>, ack: Ack<Result<(), ModelError>>) {
+        // 块回收 ⇒ H2d 账同步作废（防 id 复用后误等陈旧事件）
+        self.ctx_mut().drop_h2d_ev(&ids);
         let t0 = std::time::Instant::now();
         // **硬拒在前**:跨账本 / 未知 id 一律 Err(不改账、不清零账;显式失败给调用方)
         let freed = match self.ctx_mut().free_blocks(&ids) {
@@ -2276,6 +2281,10 @@ impl GpuServer {
             }
             Ok(())
         })();
+        // **跨流依赖律**（2026-12-18）：设备已排干 ⇒ H2d 账全部观察完毕。
+        if result.is_ok() {
+            self.ctx_mut().clear_h2d_ev();
+        }
         // **诊断（2026-11-26）**：判定 `Command::Sync` 是否真的等到 GPU 工作完成。
         // 若这里的耗时接近 0 而 host 侧随后仍读到半成品 ⇒ 同步没覆盖到真正的负载源。
         if self.diag.srv_timing {
@@ -2286,6 +2295,58 @@ impl GpuServer {
             );
         }
         ack.send(result);
+    }
+
+    /// **跨流依赖栅栏**：`from` 记事件，其它流全部 `waitEvent`（设备端排队，
+    /// 零 host 阻塞）—— 之后任何流的命令都排在 `from` 已入队工作之后。
+    ///
+    /// 捕获期**响亮拒**（`cuStreamWaitEvent` 不可捕获，与 `record_tail` 同律）。
+    fn handle_fence(&mut self, from: u8, ack: Ack<Result<(), ModelError>>) {
+        let out = (|| -> Result<(), ModelError> {
+            let from_sid = from as crate::state::StreamId;
+            if self.ctx().capture_stream() {
+                return Err(ModelError::Msg(
+                    "fence_streams: 捕获期禁止（cuStreamWaitEvent 不可捕获）—— 装载面与捕获面必须分开"
+                        .into(),
+                ));
+            }
+            let ev = crate::ffi::event_create(crate::ffi::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+                .map_err(|e| ModelError::Msg(format!("fence_streams({from}): 建事件 {e:?}")))?;
+            let src = self.ctx().stream(from_sid)?.clone();
+            let r = (|| -> Result<(), ModelError> {
+                unsafe { crate::ffi::event_record(ev, src.cu_stream()) }
+                    .map_err(|e| ModelError::Msg(format!("fence_streams({from}): 记事件 {e:?}")))?;
+                for sid in [STREAM_H2D, STREAM_COMPUTE, STREAM_COMPUTE_AUX, STREAM_D2H] {
+                    if sid == from_sid {
+                        continue;
+                    }
+                    let st = self.ctx().stream(sid)?;
+                    unsafe {
+                        crate::ffi::stream_wait_event(
+                            st.cu_stream(),
+                            ev,
+                            crate::ffi::sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+                        )
+                    }
+                    .map_err(|e| {
+                        ModelError::Msg(format!("fence_streams({from})→{sid}: {e:?}"))
+                    })?;
+                }
+                Ok(())
+            })();
+            // 事件在**所有等待都已入队**后即可销毁（cudarc 同款纪律：
+            // 等待捕获的是调用当刻的事件状态）。
+            unsafe {
+                let _ = crate::ffi::event_destroy(ev);
+            }
+            r?;
+            // `from == H2D` ⇒ H2d 账已被这次栅栏覆盖。
+            if from_sid == STREAM_H2D {
+                self.ctx_mut().clear_h2d_ev();
+            }
+            Ok(())
+        })();
+        ack.send(out);
     }
 
     // ======================================================================

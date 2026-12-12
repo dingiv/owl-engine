@@ -44,6 +44,9 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
         Command::MemPoolTrim { .. } => E::new("mem_pool_trim", ""),
         Command::MemPoolStats { .. } => E::new("mem_pool_stats", ""),
         Command::MemInfo { .. } => E::new("mem_info", ""),
+        // 跨流依赖律（2026-12-18）：栅栏/序记账都是控制面（无 payload/无块）
+        Command::Fence { .. } => E::new("fence_streams", "ctl"),
+        Command::StreamOrderStats { .. } => E::new("stream_order_stats", "ctl"),
         Command::PinnedPrewarm { .. } => E::new("pinned_prewarm", "ctl"),
         Command::UploadAndLaunch { dst, chunks, .. } => {
             let n: usize = chunks.iter().map(|c| c.len_bytes).sum();
