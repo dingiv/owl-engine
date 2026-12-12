@@ -527,6 +527,16 @@ impl DeviceClient for StubFace {
             // 流切换/合口：测试替身无流概念（CUDA 档才有多流路由）⇒ 空操作
             C::Route { .. } => Ok(Outcome::Done),
             C::Join => Ok(Outcome::Done),
+            // **arena 段族**（2026-12-12；qwen4-C 加进命令面）：测试替身没有
+            // 段身份/子块语义（那是 CUDA 侧 `AllocLayout` 的账）⇒ 显式拒，
+            // 不静默当 no-op（静默会让"用了 arena 却以为走普通 alloc"藏起来）。
+            C::AllocLayout { .. }
+            | C::FreeLayout { .. }
+            | C::WriteSeg { .. }
+            | C::WriteSegs { .. } => Err(owl_iface::contract::ModelError::Msg(
+                "StubFace: arena 段族（AllocLayout/FreeLayout/WriteSeg/WriteSegs）未实现(仅测试替身)"
+                    .into(),
+            )),
         }
     }
     fn queue(

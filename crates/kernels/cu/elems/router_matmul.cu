@@ -64,13 +64,21 @@ extern "C" __global__ void owl_moe_router_sg_f32(
     const float* at = a + (size_t)tok * k;
     const float* brow = (col < e) ? (w_router + (size_t)col * k) : w_sg;
     float acc = 0.0f;
-    int p = lane * 4;
-    for (; p + 4 <= k; p += 32 * 4) {
-        const float4 va = *reinterpret_cast<const float4*>(at + p);
-        const float4 vb = *reinterpret_cast<const float4*>(brow + p);
-        acc += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+    // 同 `matmul.cu::owl_matmul_nt_f32`：float4 读要求 `k % 4 == 0` 且两指针 16B 对齐；
+    // 否则退回纯标量（旧标量尾按 4·lane 步进，`k % 4 != 0` 时会漏元素）。
+    const bool vec_ok = (k % 4 == 0) &&
+                        ((((size_t)at | (size_t)brow) & 0xF) == 0);
+    if (vec_ok) {
+        int p = lane * 4;
+        for (; p + 4 <= k; p += 32 * 4) {
+            const float4 va = *reinterpret_cast<const float4*>(at + p);
+            const float4 vb = *reinterpret_cast<const float4*>(brow + p);
+            acc += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+        }
+        for (; p < k; p += 32) acc += at[p] * brow[p];
+    } else {
+        for (int q = lane; q < k; q += 32) acc += at[q] * brow[q];
     }
-    for (; p < k; p += 32) acc += at[p] * brow[p];
     for (int off = 16; off > 0; off >>= 1) {
         acc += __shfl_xor_sync(0xffffffffu, acc, off);
     }
@@ -100,13 +108,19 @@ extern "C" __global__ void owl_moe_router_sg_f16(
     const __half* at = a + (size_t)tok * k;
     const float* brow = (col < e) ? (w_router + (size_t)col * k) : w_sg;
     float acc = 0.0f;
-    int p = lane * 4;
-    for (; p + 4 <= k; p += 32 * 4) {
-        const float4 vb = *reinterpret_cast<const float4*>(brow + p);
-        acc += __half2float(at[p + 0]) * vb.x + __half2float(at[p + 1]) * vb.y
-             + __half2float(at[p + 2]) * vb.z + __half2float(at[p + 3]) * vb.w;
+    // 同 f32 变体：`brow` 的 float4 读要求 `k % 4 == 0` 且 16B 对齐（`at` 按元素读，不要求）。
+    const bool vec_ok = (k % 4 == 0) && (((size_t)brow & 0xF) == 0);
+    if (vec_ok) {
+        int p = lane * 4;
+        for (; p + 4 <= k; p += 32 * 4) {
+            const float4 vb = *reinterpret_cast<const float4*>(brow + p);
+            acc += __half2float(at[p + 0]) * vb.x + __half2float(at[p + 1]) * vb.y
+                 + __half2float(at[p + 2]) * vb.z + __half2float(at[p + 3]) * vb.w;
+        }
+        for (; p < k; p += 32) acc += __half2float(at[p]) * brow[p];
+    } else {
+        for (int q = lane; q < k; q += 32) acc += __half2float(at[q]) * brow[q];
     }
-    for (; p < k; p += 32) acc += __half2float(at[p]) * brow[p];
     for (int off = 16; off > 0; off >>= 1) {
         acc += __shfl_xor_sync(0xffffffffu, acc, off);
     }

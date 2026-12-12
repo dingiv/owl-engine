@@ -632,6 +632,11 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
             out_ids[i] = (float)s;
             out_w[i] = slot_ok ? weights[i] : 0.0f;
             if (slot_ok && s >= 0 && s < k) atomicAdd(&cnt[s], 1u);
+            // FIXME(单波计数口径)：`cnt` 只数 `slot_ok`，但上面把 skip 条目压成了
+            // **槽 0** ⇒ `dispatch` 会把它们写进槽 0 的 bucket（`off[1]-off[0]` 只
+            // 数了 slot_ok 个）⇒ 越界到槽 1 的区间、可能改写别人的 `disp` 权重。
+            // 今天不可达（`plan` 的单波分支总会给路由到的 expert 派槽），故保持
+            // 2026-12-16 的崩溃修复原样；真要接线时把 skip 条目也计入 `cnt[0]`。
         }
         __syncthreads();
         if (tid == 0) {
@@ -648,10 +653,22 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
          i += (int)blockDim.x * (int)gridDim.x) {
         const int x = (int)ids[i];
         const bool ok = (x >= 0) && (x < e) && ((int)waves[x] == wave);
-        // 同 single 分支：哨兵（== e）压到专家 0 + 权重 0（保证满覆盖）
-        const bool slot_ok = ok && (int)step_slot[x] < e;
-        out_ids[i] = slot_ok ? (float)(int)step_slot[x] : 0.0f;
-        out_w[i] = slot_ok ? weights[i] : 0.0f;
+        // **非本波/非法槽 ⇒ 写哨兵 `k`（2026-12-08 定谳）**。
+        //
+        // 这里必须写 `k`（= `slots`），**不能**写 0：多波档的覆盖不变量是
+        // 「`merged` 的每个 entry **恰好**被本波写一次」，而 `unpermute` 的守卫
+        // 是 `ids_r[ent] >= k` ⇒ 写 0 会让**每个波**都把**全部** entry 当命中：
+        //   · `offsets` 把它们计进槽 0 的 bucket（`off` 涨到 n）；
+        //   · `dispatch` 给它们真 pos（权重 0）；
+        //   · `unpermute` 于是写 `merged[ent]`（不是本波的 entry 也写！）
+        // ⇒ 后一个波用槽 0 的专家输出**覆盖掉前一波已经写对的 entry**。
+        // 实测（E=8/K=4/T=3/entries=6，`probe_multi_wave_merged_coverage`）：
+        // 两波各报 `hits=6`，token 0 的 0.6·e0+0.4·e1 被抹成 1.0·e4。
+        // 写哨兵后 `offsets/dispatch/gather` 自然跳过（id 必须 `< slots`），
+        // 本波不碰的 `disp` 位置也没人读（`combine_entries` 只读 `merged`）。
+        const bool in_wave = ok && (int)step_slot[x] < k;
+        out_ids[i] = in_wave ? (float)(int)step_slot[x] : (float)k;
+        out_w[i] = in_wave ? weights[i] : 0.0f;
     }
 }
 

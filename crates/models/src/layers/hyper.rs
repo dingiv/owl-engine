@@ -586,6 +586,12 @@ impl HyperConnection {
     }
 
     /// `GatedResidual.combine`：`stream[c] += block_out * injection[c]`。
+    ///
+    /// ⚠️ **`injection` 必须与 `mix()` 在同一次 eval 内求值**（2026-12-12 定谳）：
+    /// 融合档的 injection 是 mix 核的**侧输出**，句柄是 `Op::Uninit` 占位 ——
+    /// 分两次 eval 会各分配一块新的零块 ⇒ combine **静默**用 0 注入（实测
+    /// `combine[0][0,0] 0.1999 vs 0.9213`，无任何报错）。诊断读数同理：
+    /// 侧输出要用 `eval_ops_multi` 与 `mixed` 一起取，不能用重放式 harvest。
     pub fn combine(
         &self,
         streams: &[TensorOps],
@@ -678,6 +684,43 @@ impl Module for HyperConnection {
 mod tests {
     use super::*;
     use owl_macros::owl_test;
+
+    /// **同一次 eval 取 `mixed` + `injection`**（2026-12-12 修）。
+    ///
+    /// 为什么不能两次 `harvest_f16`：融合档的 `injection` 是**侧输出**
+    /// （`Op::Uninit` 占位，由融合核作为 out 参数写）。`harvest_f16` 会**重放整链**
+    /// ⇒ `Uninit` 重新分配一块新的零块 ⇒ 读到全 0（实测 `inj[0][0] 0 vs 1.248582`，
+    /// 而同链的 `mixed` 正确）。生产路径没有这个问题（`combine` 在同一次 eval 里消费），
+    /// 所以是**读取口径**的坑，不是层的数学错。
+    ///
+    /// 正解 = 同一次 eval 的 **multi-root**（引擎口径同源）。
+    async fn harvest_mixed_and_injection(
+        gpu: &mut impl crate::contract::DeviceClient,
+        mixed: &TensorOps,
+        inj: &TensorOps,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let roots = [mixed, inj];
+        let outs = crate::interpreters::eval_ops_multi(&roots, gpu, None)
+            .await
+            .expect("eval_ops_multi(mixed, inj)");
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for (i, bytes) in outs.iter().enumerate() {
+            let n: usize = roots[i].shape().iter().product();
+            let mut buf = vec![0u8; n * 2];
+            gpu.dtoh(bytes, &mut buf).await.expect("dtoh multi root");
+            let v: Vec<f32> = buf
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect();
+            if i == 0 {
+                a = v
+            } else {
+                b = v
+            }
+        }
+        (a, b)
+    }
 
     #[test]
     fn shapes_and_roles() {
@@ -963,12 +1006,13 @@ mod tests {
             .map(|v| TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(v)))
             .collect();
         let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
-        let mixed = harvest_f16(&mut gpu, &m.mixed).await;
         let inj_nodes = m.injection.expect("attention HC injection");
         // 融合档的 injection 是 `[hc,T]` 标量表（2026-12-09 收秩）：4 个句柄是
         // 同一张张量，回读一次即得整表（不再有 slice_view 偏移语义）。
         assert!(inj_nodes.iter().all(|x| x.shape() == [hc, rows]));
-        let got = harvest_f16(&mut gpu, &inj_nodes[0]).await;
+        // **同一次 eval 取两件**（侧输出不能用重放读取，见助手注）
+        let (mixed, got) =
+            harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj_nodes[0]).await;
         let got_inj: Vec<Vec<f32>> = (0..hc)
             .map(|c| (0..rows).map(|r| got[c * rows + r]).collect())
             .collect();
@@ -1076,11 +1120,12 @@ mod tests {
             .map(|v| TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(v)))
             .collect();
         let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
-        let mixed = harvest_f16(&mut gpu, &m.mixed).await;
         let inj_nodes = m.injection.expect("attention HC injection");
         assert_eq!(inj_nodes.len(), hc);
         assert!(inj_nodes.iter().all(|x| x.shape() == [hc, rows]));
-        let rv = harvest_f16(&mut gpu, &inj_nodes[0]).await;
+        // **同一次 eval 取两件**（侧输出不能用重放读取，见助手注）
+        let (mixed, rv) =
+            harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj_nodes[0]).await;
 
         let mut flat = Vec::with_capacity(rows * width);
         for r in 0..rows {
@@ -1124,7 +1169,25 @@ mod tests {
             .arg_i32(hc as i32)
             .aux(&[rows, hidden, hc])
             .with_shape(Dtype::F16, vec![hc, rows, hidden]);
-        let cv = harvest_f16(&mut gpu, &raw_comb).await;
+        // **与 `mixed` 同一次 eval**：`injection` 是 mix 融合核的**侧输出**
+        // （`Op::Uninit` 占位）；只把 `raw_comb` 当根求值 ⇒ mix 核不在链上
+        // ⇒ combine 读到占位零块（实测 `combine[0][0,0] 0.1999 vs 0.9213`，
+        // 且**不报错**）。生产路径天然满足（同一次 eval 里 mix→combine），
+        // 这里必须显式把 `m.mixed` 也当根，才能复现真实口径。
+        let roots = [&m.mixed, &raw_comb];
+        let outs = crate::interpreters::eval_ops_multi(&roots, &mut gpu, None)
+            .await
+            .expect("eval_ops_multi(mixed, combine)");
+        let comb_bytes = outs[1].clone();
+        let mut cv = vec![0f32; hc * rows * hidden];
+        {
+            use crate::contract::DeviceClient as _; // `dtoh` 是 trait 方法
+            let mut buf = vec![0u8; hc * rows * hidden * 2];
+            gpu.dtoh(&comb_bytes, &mut buf).await.expect("dtoh combine");
+            for (i, c) in buf.chunks_exact(2).enumerate() {
+                cv[i] = half::f16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        }
         let want_combine =
             hyper_combine(&flat, &block, &want.injection, hc, hidden).expect("ref combine");
         for c in 0..hc {
@@ -1263,23 +1326,22 @@ mod tests {
             .map(|v| TensorOps::from_host(Dtype::F16, vec![rows, hidden], &f16b(v)))
             .collect();
         let m = h.mix(&streams, &crate::module::ForwardCtx::minimal(2));
-        let got_mixed = harvest_f16(&mut gpu, &m.mixed).await;
-        assert_close(&got_mixed, &want_mixed, 3e-3, "hyper.mixed");
-
         let inj = m.injection.clone().expect("Attention 档必须有 injection");
         assert_eq!(inj.len(), hc);
-        // HF 给的是 [T, C] 的标量；设备侧是广播后的 [T,H] ⇒ 逐行比同一标量
-        for (c, t) in inj.iter().enumerate() {
-            let got = harvest_f16(&mut gpu, t).await;
+        // 设备侧契约 = **`[hc, T]` 标量表**（2026-12-09 收秩；不再广播成 `[T,H]`），
+        // 与 HF 的 `[T, hc]` 只差转置 ⇒ 逐 (c,r) 比同一标量。
+        // ⚠️ 侧输出必须与 `mixed` **同一次 eval**（重放会读到新分配的零块）。
+        let (got_mixed, got_inj) =
+            harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj[0]).await;
+        assert_close(&got_mixed, &want_mixed, 3e-3, "hyper.mixed");
+        for c in 0..hc {
             for r in 0..rows {
                 let want = want_injection[r * hc + c];
-                for d in 0..hidden {
-                    let g = got[r * hidden + d];
-                    assert!(
-                        (g - want).abs() <= 3e-3,
-                        "hyper.injection[{c}][{r},{d}] {g} vs {want}"
-                    );
-                }
+                let g = got_inj[c * rows + r];
+                assert!(
+                    (g - want).abs() <= 3e-3,
+                    "hyper.injection[{c}][{r}] {g} vs {want}"
+                );
             }
         }
         gpu.close().await.expect("server 关机");

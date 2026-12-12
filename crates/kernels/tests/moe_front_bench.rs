@@ -19,6 +19,9 @@
 mod fi_support;
 use fi_support::time_us_amortized_reps;
 
+/// `owl_moe_offsets_f32` 的 `skip` 实参：本台子无哨兵（-1）。
+const MINUS1: i32 = -1;
+
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg,
 };
@@ -192,6 +195,7 @@ fn moe_front_bench() {
             .arg(&p_off3)
             .arg(&slots_i)
             .arg(&e_i)
+            .arg(&MINUS1) // skip：无哨兵
             .launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (1024, 1, 1),
@@ -307,6 +311,7 @@ fn moe_front_bench() {
             .arg(&p_off3)
             .arg(&slots_i)
             .arg(&e_i)
+            .arg(&MINUS1) // skip：无哨兵
             .launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (1024, 1, 1),
@@ -358,6 +363,7 @@ fn moe_front_bench() {
             .arg(&p_off3)
             .arg(&slots_i)
             .arg(&e_i)
+            .arg(&MINUS1) // skip：无哨兵
             .launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (1024, 1, 1),

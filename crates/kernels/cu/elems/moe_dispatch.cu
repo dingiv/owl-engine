@@ -14,11 +14,13 @@
 //
 // ## 三个核
 //
-// 1. `owl_moe_offsets_f32(ids[n], off[E+1], n, E)`
+// 1. `owl_moe_offsets_f32(ids[n], off[E+1], n, E, skip)`
 //    - 统计每个 expert 的槽数（shared 原子加，**只影响计数不影响顺序**），
 //      再由 thread 0 做前缀和 ⇒ `off[0]=0`, `off[e+1]=off[e]+count(e)`。
 //    - `off[E] == n` 当且仅当所有 id 都落在 `[0,E)`（调用方/测试据此校验；
 //      越界 id 会被**跳过**，不静默改派到 0 号 expert）。
+//    - `skip >= 0` ⇒ 等于 `skip` 的 id 是**声明的哨兵**：不计数、不告警
+//      （paged 多波档「非本波 = slots」；该档 `off[E] < n` 是设计内事实）。
 //
 // 2. `owl_moe_dispatch_f32(ids[n], w[n], off[E+1], out[3n], n, E, K)`
 //    - 一个 block 管一个 expert，对**槽号升序**做块级 stream compaction：
@@ -57,7 +59,7 @@ __device__ unsigned g_moe_gap_seen_n = 0;
 extern "C" __global__ void owl_moe_offsets_f32(
     const float* __restrict__ ids,  // [n] 整数 f32
     float* __restrict__ off,        // [E+1]
-    const int n, const int e) {
+    const int n, const int e, const int skip) {
     __shared__ unsigned int cnt[OWL_MOE_MAX_E];
     __shared__ unsigned int bad_id;
     const int tid = (int)threadIdx.x;
@@ -66,6 +68,9 @@ extern "C" __global__ void owl_moe_offsets_f32(
     __syncthreads();
     for (int i = tid; i < n; i += (int)blockDim.x) {
         const int x = (int)ids[i];
+        // **调用方声明的哨兵**（`skip >= 0`，例如 paged 多波的「非本波 = K」）：
+        // 不计数、**不告警** —— 它是约定，不是坏数据。
+        if (x == skip) continue;
         if (x >= 0 && x < e) atomicAdd(&cnt[x], 1u);
         else {
             // 越界专家 id：不会进 cnt ⇒ 铺平表尾部留空。**首 8 例连位置打印**
@@ -87,7 +92,8 @@ extern "C" __global__ void owl_moe_offsets_f32(
         // **未覆盖槽告警**：`off[e] < n` ⇒ 铺平表 [s, n) 不会被 dispatch 写到，
         // 消费方（`src_row = disp[0..n]` 再 `xe + (int)src_row[r]*cols`）读到的
         // 就是 uninit 残渣 —— 残渣当行号 = 天文地址（FAULT_PDE 现场）。
-        if ((int)s != n) {
+        // **声明了哨兵时这是设计内事实**（哨兵条目本就不铺平）⇒ 不报。
+        if ((int)s != n && skip < 0) {
             atomicAdd(&g_moe_slot_gap, 1u);
             // 按 `n` 去重（每种规模一次）：小 n（草稿步/verify）的现场不能被
             // prefill 的大 n 挤掉。

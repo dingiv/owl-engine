@@ -42,14 +42,28 @@ extern "C" __global__ void owl_matmul_nt_f32(
         if (warp >= n) return;
         const float* brow = b + (size_t)warp * k;
         float acc = 0.0f;
-        int p = lane * 4;
-        for (; p + 4 <= k; p += 32 * 4) {
-            const float4 va = *reinterpret_cast<const float4*>(at + p);
-            const float4 vb = *reinterpret_cast<const float4*>(brow + p);
-            acc += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
-        }
-        for (; p < k; p += 32) {
-            acc += at[p] * brow[p];
+        // **16B 对齐前提**（2026-12-12 修）：`at`/`brow` 是"块基址 + 行号 × k"，
+        // float4 读要求 **`k % 4 == 0` 且两个指针都 16B 对齐**。旧实现无守卫
+        // ⇒ 小 k（测试夹具 / 嵌入档）直接 `CUDA_ERROR_MISALIGNED_ADDRESS`（fatal，
+        // 会把整个上下文毒化：实测 `gpu_gdn_layer_matches_host` 等层金标全在首个
+        // alloc 上误报）。且旧标量尾的步进取 4·lane，`k % 4 != 0` 时**漏算元素**。
+        // 对齐档走原路（求和序逐位不变）；否则退回纯标量（lane 起步、32 步长）。
+        const bool vec_ok = (k % 4 == 0) &&
+                            ((((size_t)at | (size_t)brow) & 0xF) == 0);
+        if (vec_ok) {
+            int p = lane * 4;
+            for (; p + 4 <= k; p += 32 * 4) {
+                const float4 va = *reinterpret_cast<const float4*>(at + p);
+                const float4 vb = *reinterpret_cast<const float4*>(brow + p);
+                acc += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+            }
+            for (; p < k; p += 32) {
+                acc += at[p] * brow[p];
+            }
+        } else {
+            for (int q = lane; q < k; q += 32) {
+                acc += at[q] * brow[q];
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             acc += __shfl_xor_sync(0xffffffffu, acc, off);

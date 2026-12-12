@@ -26,6 +26,9 @@ use cudarc::driver::{
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `owl_moe_offsets_f32` 的 `skip` 实参：本台子无哨兵（-1）。
+const MINUS1: i32 = -1;
+
 const SRC_SG: &str = include_str!("../cu/elems/router_matmul.cu");
 const SRC_TK: &str = include_str!("../cu/elems/moe_router.cu");
 const SRC_DP: &str = include_str!("../cu/elems/moe_dispatch.cu");
@@ -521,6 +524,7 @@ impl Env {
                 .arg(&mut b.off)
                 .arg(&(N as i32))
                 .arg(&(E as i32))
+                .arg(&MINUS1) // skip：无哨兵
                 .launch(cfg((1, 1, 1), OF_BLOCK))
                 .unwrap();
         }

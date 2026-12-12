@@ -568,38 +568,36 @@ impl G32Bank {
     }
 }
 
-/// **dense W4 decode 分派档**（m≤8 用哪个核；`AllM` = 连 prefill 也走 g32）。
+/// **dense W4 decode 分派档** —— 每层**只允许一个核**（2026-12-12 收口）。
 /// 与 `[kernel] decode_arm`（注意力臂）是两个概念，故用 `DenseDecodeArm`。
 ///
-/// 判据 = 单元台子实测（`dense_w4_gemv_bench`，2026-12-10，3080）：
-/// **m=1 GEMV 赢 ≠ m=2..8 g32 GEMM 也赢**。三档分开表达：
+/// **为什么只剩三档**：历史上按 m 分了 6 档（`GemvOnly` / `GemvKsplit` /
+/// `GemvOrGemm` / `DeriveAll` / `Gemm8` / `AllM`），m=1 走 GEMV、2..8 走
+/// split-K GEMM、>8 走 marlin —— **同一条权重有三个算术实现，k 累加序各不相同**
+/// ⇒ 同一个位置用不同 m 算出来低几位不同。投机解码的提交 token 取自 verify 行
+/// （`spec_accept_greedy`），于是「本轮走没走 m=1 回退」会改输出：同一 prompt
+/// 连发结果不一致（2026-12-12 定谳）。**数值正确性要求「一个权重一种 k 序」**，
+/// 所以按 m 分档这条路整体删掉。
 ///
-/// | 键 | m=1 | m=5 marlin | m=5 g32 | 档 |
+/// 判决依据（`dense_w4_gemv_bench`，01:00/3080，m=1..8 同台子同计时法）：
+///
+/// | 形状（发/步） | m=1 GEMV | marlin | g32 GEMM | 结论 |
 /// |---|---:|---:|---:|---|
-/// | hc down 256×8192 | 9.96 | **18.26** | 27.07 | `GemvOnly` |
-/// | shared gate_up 1024×2048 | 6.37 | **7.82** | 8.46 | `GemvOnly` |
-/// | k/v 512×2048 | 5.14 | 10.87 | **8.35** | `GemvOrGemm` |
-/// | shared down 2048×512 | 5.06 | 5.77 | **3.99** | `Gemm8` |
+/// | qkv_proj (10) | 23.95 | **17.94** | 22.81 | marlin 全 m 赢 ⇒ `None` |
+/// | shared gate_up (40) | **5.46** | 6.52 | 7.01 | m=1 输 1.06 µs（×40=42 µs/步）⇒ `None` |
+/// | hc down (80) | 8.61 | 9.19 | 22.41 | m=1 输 0.58 µs（×80=46 µs/步），m≥2 大赢 ⇒ `None` |
+/// | shared down (40) | 4.37 | 4.86 | **3.33** | g32 全 m 赢 ⇒ `Gemm8` |
+/// | hc up | — | — | g32 全 m 赢（3090 台子） | `AllM` |
 ///
-/// 宽 n（in_proj_qkv/in_z/qkv/o）留给 marlin。
+/// 净账（m=1 每步）：qkv −60 µs、gate_up +42、hc down +46 ⇒ **±30 µs 噪声级**，
+/// 换来「每层一个核 + m-不变 + 少 4 个档 + 省掉这些层的 g32 镜像 bank」。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DenseDecodeArm {
     /// 不分派（始终 marlin）
     None,
-    /// **仅 m=1** 走 g32 GEMV；m>1 回 marlin（**双 bank**）
-    GemvOnly,
-    /// m=1 走 g32 GEMV；2≤m≤8 走 **g32 split-K GEMM + reduce**；m>8 回 marlin
-    GemvKsplit,
-    /// **装载期派生档专用**（`QuantPlan::W4G32Derive`；2026-12-14）：没有 marlin
-    /// 备用 bank（源是全精度、没有 ct packed）⇒ **任何 m 都走 g32**：
-    /// m=1 = GEMV（窄 n 上比 GEMM 快），m≥2 = 普通 g32 GEMM（核按 8 行块循环，
-    /// prefill 的 MTP extend 有 m 到 chunk 大小，也走这条）。
-    DeriveAll,
-    /// m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
+    /// m≤8 走 g32 GEMM、m>8 marlin（**双 bank**；shared down 全 m 赢）
     Gemm8,
-    /// m=1 走 g32 GEMV、2≤m≤8 走 g32 GEMM、m>8 marlin（**双 bank**）
-    GemvOrGemm,
-    /// 全 m 走 g32 GEMM（hc up：g32 全面赢 marlin ⇒ 不留 marlin bank）
+    /// 全 m 走 g32 GEMM（hc up / 装载期派生档：没有 marlin bank ⇒ 只能 g32）
     AllM,
 }
 
@@ -609,28 +607,12 @@ fn dense_decode_arm_of(key: &str) -> DenseDecodeArm {
         // hc up：n 向宽、k 小；g32 在 m=1/prefill 都赢 ⇒ 只留 g32
         return DenseDecodeArm::AllM;
     }
-    // **m=1 GEMV / m>1 分档**（2026-12-10 合并决议）：
-    //   - hc down / gate_up：m=1 GEMV 赢；m=5 g32 GEMM 输给 marlin ⇒ GemvOnly；
-    //   - k/v：m=1 GEMV 与 m=2..8 g32 GEMM 都赢 marlin ⇒ GemvOrGemm。
-    //
-    // 35b 的 `owl_gemv_w4a16_g32_g_f16` x 读取越界（2→4 uint4）已随合并带入；
-    // m=1 的 GEMV 现在正确，不能因为旧的 `The!!!!` NaN 把整个档关掉。
-    if key.ends_with("input_mix_weight_down") {
-        return DenseDecodeArm::GemvOnly;
-    }
-    if key.ends_with("gate_up_proj") {
-        return DenseDecodeArm::GemvKsplit;
-    }
-    // **qkv_proj 是 q|k|v 合并键**（Qwen4 QSA 单卡档）：m=1 走 g32 GEMV
-    // 仍最快；m=5 verify 的 g32 GEMM（23 µs）输给 Marlin（~16.5 µs）⇒
-    // 必须用 GemvOnly，不能落进下面 k/v 的 `GemvOrGemm`。
-    // （旧 `ends_with("v_proj")` 会把 qkv_proj 误判成 v_proj。）
-    if key.ends_with("qkv_proj") {
-        return DenseDecodeArm::GemvOnly;
-    }
-    if key.ends_with("k_proj") || key.ends_with("v_proj") {
-        return DenseDecodeArm::GemvOrGemm;
-    }
+    // **只有两个 key 值得多一个 g32 bank**（判据见 `DenseDecodeArm` 文档的台子表）：
+    //   - shared down（`down_proj`）：g32 GEMM 在 m=1..8 **全赢** marlin；
+    //   - hc up（`input_mix_weight_up`）：g32 全 m 赢（n 向宽、k 小）。
+    // 其余（qkv_proj / gate_up_proj / hc down / k/v）**一律 marlin**：
+    // 它们 m=1 的 GEMV 只赚 0.5~1 µs、m≥2 全输，而 GEMV 那条路径正是
+    // 「同一权重两套 k 序」的来源（见枚举文档）。
     if key.ends_with("down_proj") {
         return DenseDecodeArm::Gemm8;
     }
@@ -681,14 +663,7 @@ fn g32_bank_eligible(key: &str, out_dim: usize, in_dim: usize) -> bool {
     //   - m=5 g32 GEMM 只对 k/v 与 shared down 赢；hc down / shared gate_up
     //     m=5 输给 marlin ⇒ 用 `GemvOnly` 在 m>1 回 marlin。
     // 宽 n（in_proj_qkv/in_z/qkv/o）marlin 仍最快或持平 ⇒ 不入白名单。
-    matches!(
-        dense_decode_arm_of(key),
-        DenseDecodeArm::GemvOnly
-            | DenseDecodeArm::GemvKsplit
-            | DenseDecodeArm::Gemm8
-            | DenseDecodeArm::GemvOrGemm
-            | DenseDecodeArm::DeriveAll
-    )
+    !matches!(dense_decode_arm_of(key), DenseDecodeArm::None)
 }
 
 pub struct Linear {
@@ -843,10 +818,7 @@ impl Linear {
         // `forward_inner` 的 `use_g32` + GEMV 分支同源判据。
         let gemm = match self.dense_decode_arm {
             DenseDecodeArm::AllM => true,
-            DenseDecodeArm::DeriveAll => m != 1,
-            DenseDecodeArm::GemvKsplit => m <= 8,
-            DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
-            DenseDecodeArm::GemvOnly => m == 1,
+            DenseDecodeArm::Gemm8 => m <= 8,
             DenseDecodeArm::None => false,
         };
         let rs = routed.shape();
@@ -944,10 +916,7 @@ impl Linear {
     pub(crate) fn g32_add_shared_arm(&self, m: usize) -> bool {
         match self.dense_decode_arm {
             DenseDecodeArm::AllM => true,
-            DenseDecodeArm::DeriveAll => m != 1,
-            DenseDecodeArm::GemvKsplit => m <= 8,
-            DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m <= 8,
-            DenseDecodeArm::GemvOnly => m == 1,
+            DenseDecodeArm::Gemm8 => m <= 8,
             DenseDecodeArm::None => false,
         }
     }
@@ -1493,7 +1462,8 @@ impl Linear {
             self.in_dim
         );
         self.g32_bank = Some(G32Bank::new(self.w.key(), self.out_dim, self.in_dim));
-        self.dense_decode_arm = DenseDecodeArm::DeriveAll;
+        // 派生档没有 marlin 备用 bank ⇒ 只能全 m 走 g32（= `AllM` 语义）
+        self.dense_decode_arm = DenseDecodeArm::AllM;
         self.g32_derive = true;
     }
 
@@ -1625,12 +1595,13 @@ impl Linear {
     }
 
     /// 本层该次调用是否由 Marlin epilogue 完成 scale_silu：
-    /// 仅 AWQ Marlin 臂（zs 在场）且不是 m=1 的 g32 GEMV 档。
-    pub(crate) fn marlin_scale_silu_applies(&self, t: usize) -> bool {
-        self.marlin_scale_silu.is_some()
-            && self.quant_group.is_some()
-            && self.zs.is_some()
-            && !(self.dense_decode_arm == DenseDecodeArm::GemvOnly && t == 1)
+    /// 仅 AWQ Marlin 臂（zs 在场）。
+    ///
+    /// 2026-12-12：旧实现还要排除「m=1 的 g32 GEMV 档」（那条臂的 silu 折在
+    /// GEMV epilogue 里）。GEMV 档已按「一个权重一个核」删掉 ⇒ HC down 现在
+    /// **任何 m 都走 marlin** ⇒ epilogue 恒适用（`_t` 保留形参供调用方口径）。
+    pub(crate) fn marlin_scale_silu_applies(&self, _t: usize) -> bool {
+        self.marlin_scale_silu.is_some() && self.quant_group.is_some() && self.zs.is_some()
     }
 
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
@@ -1666,11 +1637,7 @@ impl Linear {
             && self.g32_live.load(std::sync::atomic::Ordering::Relaxed)
             && match self.dense_decode_arm {
                 DenseDecodeArm::AllM => true,
-                // 派生档没有 marlin 备用 ⇒ 任何 m 都必须走 g32（否则 f16 槽未装载）
-                DenseDecodeArm::DeriveAll => true,
-                DenseDecodeArm::GemvOnly => m_any == 1,
-                DenseDecodeArm::GemvKsplit => m_any <= 8,
-                DenseDecodeArm::Gemm8 | DenseDecodeArm::GemvOrGemm => m_any <= 8,
+                DenseDecodeArm::Gemm8 => m_any <= 8,
                 DenseDecodeArm::None => false,
             };
         if use_g32 {
@@ -1698,35 +1665,9 @@ impl Linear {
             }
             let m = sh[0];
             let groups = self.in_dim / 32;
-            // **m=1 专用 GEMV**（窄 n 形状：k/v 2.0×、hc down 1.7× vs marlin；
-            // g32 GEMM 在 m=1 反而慢，见台子 `dense_w4_gemv_bench`）
-            if m == 1
-                && matches!(
-                    self.dense_decode_arm,
-                    DenseDecodeArm::GemvOnly
-                        | DenseDecodeArm::GemvKsplit
-                        | DenseDecodeArm::GemvOrGemm
-                        | DenseDecodeArm::DeriveAll
-                )
-            {
-                return TensorOps::call(SemanticKernel::DenseGemvW4a16G32GF16)
-                    .arg(&g.q.decl())
-                    .arg(&g.s.decl())
-                    .arg(&g.z.decl())
-                    .arg(xs)
-                    .arg_i32(self.out_dim as i32)
-                    .arg_i32(self.in_dim as i32)
-                    .aux(&[self.out_dim, self.in_dim])
-                    .with_shape(Dtype::F16, vec![1, self.out_dim]);
-            }
-            if self.dense_decode_arm == DenseDecodeArm::GemvKsplit {
-                let q = g.q.decl();
-                let sc = g.s.decl();
-                let z = g.z.decl();
-                if let Some(y) = self.forward_g32_ksplit_banked(&q, &sc, &z, xs, m, 0, 0.0) {
-                    return y;
-                }
-            }
+            // **一个权重一个核**（2026-12-12）：这里不再有 m=1 的 GEMV 快路，
+            // 也不再按 m 切 split-K —— 两者都会让「同一位置的 k 累加序」随 m 变，
+            // 而投机 verify 的提交 token 取自不同 m 的前向 ⇒ 同 prompt 漂。
             return TensorOps::call(SemanticKernel::DenseGemmW4a16G32F16)
                 .arg(xs)
                 .arg(&g.q.decl())
@@ -2298,8 +2239,9 @@ mod tests {
     };
     use std::collections::HashMap;
 
-    /// **dense decode 分派表**（2026-12-10）：key × 臂必须显式钉死，
-    /// 防止新增层键静默落 `None`，也防止把“m=1 GEMV 赢”误外推到 m=2..8。
+    /// **dense decode 分派表**（2026-12-10；2026-12-12 收口成三档）：key × 臂
+    /// 必须显式钉死，防止新增层键静默落 `None`；只剩两个 key 配 g32 镜像 bank
+    /// （判据见 `DenseDecodeArm` 文档的台子表），其余一律 marlin ⇒ 每层一个核。
     #[test]
     fn dense_decode_arm_table_is_explicit() {
         let cases = [
@@ -2309,23 +2251,23 @@ mod tests {
             ),
             (
                 "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down",
-                DenseDecodeArm::GemvOnly,
+                DenseDecodeArm::None,
             ),
             (
                 "model.language_model.layers.0.mlp.gate_up_proj",
-                DenseDecodeArm::GemvKsplit,
+                DenseDecodeArm::None,
             ),
             (
                 "model.language_model.layers.0.self_attn.qkv_proj",
-                DenseDecodeArm::GemvOnly,
+                DenseDecodeArm::None,
             ),
             (
                 "model.language_model.layers.0.self_attn.k_proj",
-                DenseDecodeArm::GemvOrGemm,
+                DenseDecodeArm::None,
             ),
             (
                 "model.language_model.layers.0.self_attn.v_proj",
-                DenseDecodeArm::GemvOrGemm,
+                DenseDecodeArm::None,
             ),
             (
                 "model.language_model.layers.0.mlp.down_proj",

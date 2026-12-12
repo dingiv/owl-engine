@@ -2008,6 +2008,7 @@ pub static ROUTER_SG_LOGITS_F16: KernelMeta = meta_of::<RouterSgLogitsF16>();
 /// `owl_moe_offsets_f32` —— 每 expert 槽数 + 前缀和（`off[E+1]`）。
 /// 计数用 shared 原子（只影响计数不影响顺序），前缀和由 thread 0 串行建，
 /// ⇒ 确定性。`off[E] == n` ⇔ 所有 id 都在 `[0,E)`。
+/// `skip >= 0` = 调用方声明的哨兵值（不计数、不告警；paged 多波的「非本波」）。
 pub struct MoeOffsetsF32;
 
 #[kernel_tags("dom.elem", "role.elem", "phase.prefill", "phase.decode")]
@@ -2019,6 +2020,7 @@ impl KernelSpec for MoeOffsetsF32 {
         Param::t_out("off", Dtype::F32, 1),
         Param::i32("n"),
         Param::i32("e"),
+        Param::i32("skip"),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;

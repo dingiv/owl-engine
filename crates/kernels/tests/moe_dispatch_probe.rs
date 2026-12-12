@@ -142,6 +142,7 @@ fn dispatch_and_combine_match_reference() {
             LaunchVal::Ptr(p_off),
             LaunchVal::I32(n as i32),
             LaunchVal::I32(e as i32),
+            LaunchVal::I32(-1), // skip：无哨兵
         ],
     );
     let off_got = res.take_f32(off.id);

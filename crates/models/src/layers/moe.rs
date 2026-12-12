@@ -1313,6 +1313,16 @@ impl DispatchLayout {
 /// `off[E] == slots` ⇔ 所有 id 都落在 `[0,E)`（router 保证；越界 id 会被
 /// 跳过而**不会**改派到 0 号 expert，调用方拿 `off[E]` 可当场发现）。
 pub fn offsets(ids: &TensorOps, experts: usize, slots: usize) -> TensorOps {
+    offsets_skip(ids, experts, slots, -1)
+}
+
+/// 同 [`offsets`]，但调用方**显式声明哨兵值** `skip`（`< 0` = 无哨兵）。
+///
+/// 为什么要这个口：paged 多波档的 `ids` 是**槽号**，非本波条目写哨兵 `slots`
+/// （`slot_ids` 的约定），于是 `off[E] != n` 是**设计内事实**，不是坏数据。
+/// 不声明的话核里那两条越界/未覆盖诊断（Xid31 案的取证件）会被每波每层
+/// 刷一遍——内核 printf 在 prefill 里是实打实的开销。
+pub fn offsets_skip(ids: &TensorOps, experts: usize, slots: usize, skip: i32) -> TensorOps {
     let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail);
     if ids.dtype != Dtype::F32 {
         return bad(format!(
@@ -1332,6 +1342,7 @@ pub fn offsets(ids: &TensorOps, experts: usize, slots: usize) -> TensorOps {
         .arg(ids)
         .arg_i32(slots as i32)
         .arg_i32(experts as i32)
+        .arg_i32(skip)
         .aux(&[experts, slots])
         .with_shape(Dtype::F32, vec![experts + 1])
 }

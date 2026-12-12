@@ -2415,6 +2415,22 @@ impl Attention {
         // ⚠️ 契约秩收敛(2026-10-16 B6):k/v 一律查 r3 `[1,hkv,hd]`(与 decode
         // 路 `reshape([tokens,hkv,hd])` 同口径,声明面已收紧为 r3);核按显式
         // 标量寻址 ⇒ 纯元数据,零行为变化。
+        // **槽/长度表源**（2026-12-12 修）：逐 token 段要"每 token 一行的表"。
+        // 优先级 = step 表（`ctx.kv_slots`/`ctx.kv_lens`，引擎在校准路径上给的就是
+        // 它）→ 退 `kv.slots`/`kv.kv_lens`（池叶；单序列整段同槽 = 1 行）。
+        // 旧实现固定窄视 `kv.slots` 的第 t 行：`kv.slots` 只有 1 行（生产/测试都
+        // 如此）⇒ `t≥2` 时 `[launch-arg] 越界: byte_offset=8 > block_len=4`（fatal）。
+        let rows_of = |t: &TensorOps| t.shape().last().copied().unwrap_or(0);
+        let slot_src: &TensorOps = match ctx.kv_slots {
+            Some(s) if rows_of(s) >= tokens => s,
+            _ => kv_slots,
+        };
+        let len_src: &TensorOps = if rows_of(kv_lens) >= tokens {
+            kv_lens
+        } else {
+            &kv.kv_lens
+        };
+        let rows_ok = |t: &TensorOps| rows_of(t) >= tokens;
         let mut ys: Vec<TensorOps> = Vec::with_capacity(tokens);
         for t in 0..tokens {
             let q_t = narrow_strided(&q, 1, row_q, t * row_q, row_q, vec![1, row_q]);
@@ -2436,8 +2452,11 @@ impl Attention {
             );
             // ⚠️ 契约秩收敛(2026-10-16 B6):slots/kv_lens 一律 r2
             // `[1,1]`(与池叶/声明面同秩);核按标量寻址 ⇒ 纯元数据。
-            let slot_t = narrow_strided(kv_slots, 1, 1, t, 1, vec![1, 1]);
-            let len_t = narrow_strided(kv_lens, 1, 1, t, 1, vec![1, 1]);
+            // 整段同槽（表只有 1 行）⇒ 行号恒 0：不再拿 t 去窄视单行表。
+            let sr = if rows_ok(slot_src) { t } else { 0 };
+            let lr = if rows_ok(len_src) { t } else { 0 };
+            let slot_t = narrow_strided(slot_src, 1, 1, sr, 1, vec![1, 1]);
+            let len_t = narrow_strided(len_src, 1, 1, lr, 1, vec![1, 1]);
             let y_t = TensorOps::call(SemanticKernel::NaiveDecode) // 哨兵;核内 bs 上界 guard
                 .arg(&q_t)
                 .arg(&k_t)

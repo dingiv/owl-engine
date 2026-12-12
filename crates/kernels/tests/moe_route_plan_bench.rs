@@ -15,6 +15,9 @@ use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKer
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `owl_moe_offsets_f32` 的 `skip` 实参：本台子无哨兵（-1）。
+const MINUS1: i32 = -1;
+
 const SRC_R: &str = include_str!("../cu/elems/router_matmul.cu");
 const SRC_T: &str = include_str!("../cu/elems/moe_router.cu");
 const SRC_D: &str = include_str!("../cu/elems/moe_dispatch.cu");
@@ -168,6 +171,7 @@ fn moe_route_plan_baseline() {
                     .arg(&mut *off)
                     .arg(&(N as i32))
                     .arg(&(E as i32))
+                    .arg(&MINUS1) // skip：无哨兵
                     .launch(cfg_of)
                     .unwrap();
             }
@@ -340,6 +344,7 @@ fn moe_route_plan_baseline() {
             .arg(&mut d_off)
             .arg(&(N as i32))
             .arg(&(E as i32))
+            .arg(&MINUS1) // skip：无哨兵
             .launch(cfg_of)
             .unwrap();
         stream

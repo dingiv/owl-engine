@@ -31,7 +31,9 @@ use crate::layers::moe::expert_gemm::{
     moe_expert_gemm, moe_expert_gemm_w4a16_map, moe_expert_gemm_w4a16_map_dst, moe_expert_gemv,
     moe_wave_split, no_row_map, no_src_row, F8_SCALE_BLOCK,
 };
-use crate::layers::moe::{combine, dispatch, offsets, silu_mul, ExpertBankTensors, MoeSpec};
+use crate::layers::moe::{
+    combine, dispatch, offsets, offsets_skip, silu_mul, ExpertBankTensors, MoeSpec,
+};
 use crate::ops::SemanticKernel;
 use crate::TensorOps;
 
@@ -2543,7 +2545,15 @@ fn routed_forward_paged_impl(
                 w,
                 false,
             );
-            let off = offsets(&ids_r, paged.slots, entries);
+            // 哨兵 = `slots`（`slot_ids` 多波档的「非本波」）⇒ 显式声明：
+            // 否则 `off[slots] != entries` 会被核内当成"铺平表有洞"告警
+            // （内核 printf，prefill 会每波每层刷屏）。
+            let off = offsets_skip(
+                &ids_r,
+                paged.slots,
+                entries,
+                paged.slots as i32,
+            );
             let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
             let disp = dispatch(&ids_r, &out_w, &off, &inv, paged.slots, entries, k);
             // ★ **刀 A**（2026-12-06）：AWQ 档

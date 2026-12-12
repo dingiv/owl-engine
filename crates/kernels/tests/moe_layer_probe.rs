@@ -312,6 +312,7 @@ fn moe_layer_end_to_end_matches_reference() {
             LaunchVal::Ptr(p_off),
             LaunchVal::I32(N as i32),
             LaunchVal::I32(E as i32),
+            LaunchVal::I32(-1), // skip：无哨兵
         ],
     );
     // ③ dispatch

@@ -4646,11 +4646,21 @@ mod f16_tests {
         let x_decl = TensorOps::of_block(dxb.id, Dtype::F16, vec![t, d]);
         let sl = TensorOps::from_host(Dtype::F32, vec![1], &f32b(&[slot as f32]));
         let cu = TensorOps::from_host(Dtype::F32, vec![2], &f32b(&[0.0, t as f32]));
+        // **出态分离槽**（2026-11-27 加）：签名有 `conv_state_out`；
+        // 本门用**独立**出态（与展开臂口径一致），不原地。
+        let st_a_out_b = crate::interpreters::eval_ops(
+            TensorOps::zeros(Dtype::F32, vec![1, d, 3]).step(),
+            &mut gpu,
+        )
+        .await
+        .unwrap();
+        let st_a_out = TensorOps::of_block(st_a_out_b.id, Dtype::F32, vec![1, d, 3]);
         let fwd = TensorOps::call(SemanticKernel::GdnConvFwd)
             .aux(&[d])
             .arg(&x_decl)
             .arg(&w_decl)
             .arg(&st_a)
+            .arg(&st_a_out)
             .arg(&sl)
             .arg(&cu)
             .arg_i32(1)
@@ -4702,10 +4712,10 @@ mod f16_tests {
         gpu.dtoh(&out_a, &mut abuf).await.unwrap();
         let got_a = unhalf(&abuf);
         assert_close_rel(&got_a, &outs, 1e-4, "conv_fwd vs expansion");
-        // state 双锚
+        // state 双锚：批核写在**出态块**（`conv_state_out`，2026-11-27 出态分离）
         let mut sa = vec![0u8; d * 3 * 4];
         let mut sb = vec![0u8; d * 3 * 4];
-        gpu.dtoh(&st_a_b, &mut sa).await.unwrap();
+        gpu.dtoh(&st_a_out_b, &mut sa).await.unwrap();
         gpu.dtoh(&st_b_b, &mut sb).await.unwrap();
         for (i, (a, b)) in sa.chunks_exact(4).zip(sb.chunks_exact(4)).enumerate() {
             let (va, vb) = (
@@ -4821,6 +4831,8 @@ mod f16_tests {
             .arg_usize(kd)
             .arg_usize(vd)
             .arg_f32(q_scale)
+            // **write_state**（2026-11-27 出态分离同批加）：本门原地写，=1
+            .arg_i32(1)
             .with_shape(Dtype::F16, vec![t, nv, vd]);
         let out_a = crate::interpreters::eval_ops(fwd.step(), &mut gpu)
             .await
