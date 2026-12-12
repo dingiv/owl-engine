@@ -1075,6 +1075,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 // **arena 口径**（2026-12-17）：11 张步表各占一段、记账式写，
                 // 不再每表一次设备排空（旧口径 = 11 个 `Op::Htod` ⇒ 11 次排空）。
+                // **页表按池宽补**（2026-12-17）：stride 会被内核当池页上界门，
+                // 链长 < 池宽时信息全部丢失 —— 见 `pad_bt_to_pool` 头注。
+                let bt_pad = crate::exec::qsa::pad_bt_to_pool(tb.bt.as_slice(), self.pool.geom.nb)?;
                 let (step, qsa_arena) = {
                     let face = self.graphs.session.face_mut();
                     crate::exec::qsa::QsaStep::build_in(
@@ -1083,7 +1086,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         qcfg,
                         &[base + t],
                         &[0, t],
-                        &[tb.bt.as_slice()],
+                        &[bt_pad.as_slice()],
                         gmax,
                     )
                     .await?

@@ -632,6 +632,23 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         if reset_gdn {
             let face = self.graphs.session.face_mut();
             self.pool.reset_gdn(face, gdn_slot).await?;
+            // **QSA carry 也要按 seq 清零**（2026-12-17）：`carry/carry_len` 是
+            // open-group 的 raw-K 尾巴，**不进快照、也不在 `reset_gdn` 的四段里**
+            // （conv_q/k/v + rec）。而它的初值是零（`state.rs` 分配处
+            // “零初始化 = 首 chunk 无 tail”）—— 新序列必须恢复这条不变量。
+            //
+            // 不清的后果：上一轮该 seq 的尾 K 还在，`carry_len` 也是旧值 ⇒
+            // 本轮**第一个压缩组**把上一轮的尾 K 一起压进去 ⇒ 目标 hidden 微变
+            // ⇒ 首个 decode token 漂移。前缀命中分支本来就在清，漏的是这条。
+            self.pool
+                .reset_qsa_carry(self.graphs.session.face_mut(), gdn_slot)
+                .await?;
+            // **compressed 也要清**（2026-12-17 立案）：它按**主 KV 块**索引，
+            // 而一轮序列的最后一块常是不完整组 ⇒ 那些行本轮没写、读取侧却按
+            // 块号取 ⇒ 吃到上一轮同一个物理块的值（首轮池子是零 ⇒ 看上去没事）。
+            if let Some(q) = self.pool.qsa.as_ref() {
+                q.zero_qsa_compressed(self.graphs.session.face_mut()).await?;
+            }
         } else if let (Some(key), Some(slot)) = (restore_key, restore_slot) {
             // 前缀命中:恢复边界快照到会话格(免重灌;GDN 态对齐)
             let face = self.graphs.session.face_mut();
@@ -895,11 +912,14 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         ),
                     });
                 }
+                // **页表按池宽补**（2026-12-17 首 token 漂移案）：stride 会被内核当
+                // 池页上界门用（`phys >= max_pages` 丢 cell）⇒ 链短时合法页被成批丢。
+                let bt_pad = crate::exec::qsa::pad_bt_to_pool(bt_chain, self.pool.geom.nb)?;
                 Some(crate::exec::qsa::QsaStep::build(
                     qcfg,
                     &[base + t],
                     &[0, t],
-                    &[bt_chain],
+                    &[bt_pad.as_slice()],
                     gmax,
                 )?)
             }

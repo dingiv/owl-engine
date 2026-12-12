@@ -622,21 +622,29 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
         for (int i = tid; i < n; i += (int)blockDim.x) {
             const int x = (int)ids[i];
             const bool ok = (x >= 0) && (x < e) && ((int)waves[x] == wave);
-            // **槽号上界门（2026-12-16 定谳）**：`step_slot` 用 `slots`（= e）当
-            // "本步未派槽"哨兵。旧实现只判 waves 命中就透传 ⇒ 哨兵 e 既不被
-            // dispatch 计数、也不写铺平表 ⇒ 表里留**未初始化洞**；t>1 档消费方
-            // 把洞里残渣当权重/行号 ⇒ NaN 进残差流 / 越界读。
-            // 修：非法槽号压到**专家 0 + 权重 0**，保证 `off[e] == n` 满覆盖。
-            const bool slot_ok = ok && (int)step_slot[x] < e;
+            // **无效条目的两种消费面**（2026-12-17 重修；本节两处旧判据都是错的）：
+            //
+            // ① 哨兵值：`plan` 写的"本步未派槽"是 `0xFFFFFFFF`（不是 `e`）。
+            //    旧码 `(int)step_slot[x] < e` 是**有符号**比较 ⇒ `-1 < e` 恒真 ⇒
+            //    哨兵被当合法槽号透传（`out_ids = -1` 且**权重非零**），
+            //    `offsets` 又跳过负 id ⇒ 铺平表留洞里还挂着真权重（NaN/越界读）。
+            //    改用**无符号** `< k`：0xFFFFFFFF 自然落进 invalid。
+            // ② 洞的填充方式按波数分（这是 K<E 静默错值的根）：
+            //    · 单波（`single`）：必须**满覆盖**（`off[k] == n`）——
+            //      ids 作业表 GEMM（grid.y = n）与 t>1 消费方按 off 取行。
+            //      故 invalid 压到**槽 0 + 权重 0**。
+            //    · 多波：invalid = **非本波**条目。它们各自的真值在**自己那一波**
+            //      算过并写进 `merged`。若这里也压到槽 0，它们会被当成本波的行
+            //      再算一遍（用槽 0 的权重！）并由 `unpermute`/scatter 写回
+            //      `merged[entry]` ⇒ **盖掉前几波的正确值**。故多波必须留洞，
+            //      哨兵回落 `k`（与 `unpermute` 的 `ids_r[ent] >= k` 跳行判据配套）。
+            const bool slot_ok = ok && (step_slot[x] < (unsigned)k);
             const int s = slot_ok ? (int)step_slot[x] : 0;
             out_ids[i] = (float)s;
             out_w[i] = slot_ok ? weights[i] : 0.0f;
-            if (slot_ok && s >= 0 && s < k) atomicAdd(&cnt[s], 1u);
-            // FIXME(单波计数口径)：`cnt` 只数 `slot_ok`，但上面把 skip 条目压成了
-            // **槽 0** ⇒ `dispatch` 会把它们写进槽 0 的 bucket（`off[1]-off[0]` 只
-            // 数了 slot_ok 个）⇒ 越界到槽 1 的区间、可能改写别人的 `disp` 权重。
-            // 今天不可达（`plan` 的单波分支总会给路由到的 expert 派槽），故保持
-            // 2026-12-16 的崩溃修复原样；真要接线时把 skip 条目也计入 `cnt[0]`。
+            // 计进 `cnt[0]`（含 skip 条目）⇒ `off[k] == n` 与 dispatch 的桶区间
+            // 严格一致（本 commit 前这里只数 `slot_ok`，那段 FIXME 说的就是它）。
+            if (slot_ok) atomicAdd(&cnt[s], 1u);
         }
         __syncthreads();
         if (tid == 0) {
@@ -653,22 +661,12 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
          i += (int)blockDim.x * (int)gridDim.x) {
         const int x = (int)ids[i];
         const bool ok = (x >= 0) && (x < e) && ((int)waves[x] == wave);
-        // **非本波/非法槽 ⇒ 写哨兵 `k`（2026-12-08 定谳）**。
-        //
-        // 这里必须写 `k`（= `slots`），**不能**写 0：多波档的覆盖不变量是
-        // 「`merged` 的每个 entry **恰好**被本波写一次」，而 `unpermute` 的守卫
-        // 是 `ids_r[ent] >= k` ⇒ 写 0 会让**每个波**都把**全部** entry 当命中：
-        //   · `offsets` 把它们计进槽 0 的 bucket（`off` 涨到 n）；
-        //   · `dispatch` 给它们真 pos（权重 0）；
-        //   · `unpermute` 于是写 `merged[ent]`（不是本波的 entry 也写！）
-        // ⇒ 后一个波用槽 0 的专家输出**覆盖掉前一波已经写对的 entry**。
-        // 实测（E=8/K=4/T=3/entries=6，`probe_multi_wave_merged_coverage`）：
-        // 两波各报 `hits=6`，token 0 的 0.6·e0+0.4·e1 被抹成 1.0·e4。
-        // 写哨兵后 `offsets/dispatch/gather` 自然跳过（id 必须 `< slots`），
-        // 本波不碰的 `disp` 位置也没人读（`combine_entries` 只读 `merged`）。
-        const bool in_wave = ok && (int)step_slot[x] < k;
-        out_ids[i] = in_wave ? (float)(int)step_slot[x] : (float)k;
-        out_w[i] = in_wave ? weights[i] : 0.0f;
+        // 多波：非本波条目留**洞**（哨兵 `k`），见 single 分支 ② 的注。
+        // 判据必须**无符号**：`plan` 的"未派槽"哨兵是 `0xFFFFFFFF`，
+        // 有符号比较会让它冒充合法槽号。
+        const bool slot_ok = ok && (step_slot[x] < (unsigned)k);
+        out_ids[i] = slot_ok ? (float)(int)step_slot[x] : (float)k;
+        out_w[i] = slot_ok ? weights[i] : 0.0f;
     }
 }
 

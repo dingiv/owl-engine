@@ -38,6 +38,11 @@ pub(crate) struct Qwen4DraftIo {
     pub(crate) dtype: Dtype,
     /// 会话的草稿页链（`mtp_chain_bt` 的产物；下标 = 逻辑位 / page）。
     pub(crate) bt: Vec<u32>,
+    /// **草稿池宽（页）**。页表按它补齐 —— 内核拿 stride 当**池页号上界门**
+    /// （`phys >= max_pages` 丢 cell），链短时合法页会被成批丢
+    /// （2026-12-17 首 token 漂移案；见 `exec::qsa::pad_bt_to_pool`）。
+    /// 与图档同源：`draft/qwen4_mtp/graph.rs` 用的也是 `pool_nb()`。
+    pub(crate) pool_pages: usize,
 }
 
 /// 一步草稿的常量环境（借用；只在一帧内活着）。
@@ -87,6 +92,7 @@ pub(crate) fn qwen4_draft_io(
         vocab: _q4.logits_vocab(),
         dtype: pool.geom.dims.dtype,
         bt: Vec::new(),
+        pool_pages: pool.geom.nb,
     }))
 }
 
@@ -163,11 +169,14 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // **计时（2026-12-13 W28）**：这一步是 O(页表) 的 host 重建 + 9 个 H2D 小张量，
     // 每轮草稿链跑 2~4 次 ⇒ 长上下文下是 propose 的主要 host 税。探针只是个 tag。
     let t_qsa_build = std::time::Instant::now();
+    // **页表按池宽补**（2026-12-17 首 token 漂移案）：stride 会被内核当池页
+    // 上界门用；链短时 phys ≥ 链长 的合法页会被当“越界”丢掉。
+    let bt_pad = crate::exec::qsa::pad_bt_to_pool(io.bt.as_slice(), io.pool_pages)?;
     let step_qsa = crate::exec::qsa::QsaStep::build(
         io.qcfg,
         &[last_pos + 1],
         &[0, t],
-        &[io.bt.as_slice()],
+        &[bt_pad.as_slice()],
         io.gmax,
     )?;
     crate::exec::mrec("spec.qsa.build.draft", t_qsa_build.elapsed());

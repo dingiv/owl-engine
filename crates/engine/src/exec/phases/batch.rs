@@ -189,8 +189,16 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     (Some(qcfg), Some(gmax)) => {
                         let seq_lens: Vec<usize> = rows.iter().map(|r| r.kv_len).collect();
                         let query_start: Vec<usize> = (0..=t_rows).collect();
+                        // **页表按池宽补**（2026-12-17 首 token 漂移案）：stride 会被
+                        // 内核当池页上界门（`phys >= max_pages`）⇒ 链短时会丢合法页。
+                        let nb = self.device.dev.pool.geom.nb;
+                        let padded: Vec<Vec<u32>> = tables
+                            .iter()
+                            .take(t_rows)
+                            .map(|v| crate::exec::qsa::pad_bt_to_pool(v.as_slice(), nb))
+                            .collect::<Result<_>>()?;
                         let blocks: Vec<&[u32]> =
-                            tables.iter().take(t_rows).map(|v| v.as_slice()).collect();
+                            padded.iter().map(|v| v.as_slice()).collect();
                         Some(crate::exec::qsa::QsaStep::build(
                             qcfg,
                             &seq_lens,

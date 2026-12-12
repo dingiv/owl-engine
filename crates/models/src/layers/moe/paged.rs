@@ -5503,6 +5503,139 @@ mod gpu_tests {
         assert_eq!(want, got, "AWQ: K=E 常驻 vs K={K} 多波不逐位一致");
     }
 
+    /// **跨步状态漂移门**（2026-12-17 立案）。
+    ///
+    /// 为什么需要：`res_slot`/`res_expert`/`lastuse` 与**槽 bank 的内容**都是
+    /// 跨步常驻状态（LRU 换页），而真实 decode 是一条几百步的序列 ⇒ 「K<E 与
+    /// K=E 逐位一致」必须在**槽已经被前几步换过若干轮之后**仍成立。上面几条门
+    /// 只跑 1~2 步（且 ids 固定），照不出"状态漂移"类的错。
+    ///
+    /// 立案现场（2026-12-16）：`residency<1` 时同一 prompt、greedy、重入答案不同
+    /// ⇒ 错值依赖驻留表状态。本门逐 step 对拍（t 交替 1/4：单波 + 多波）。
+    #[tokio::test]
+    async fn awq_paged_state_drift_matches_full() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 256;
+        const I: usize = 512;
+        const E: usize = 16;
+        const K: usize = 5;
+        const TOPK: usize = 4;
+        const STEPS: usize = 24;
+        let mut gpu = testkit::gpu_client().await;
+        let (_, full) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let (_, paged) = awq_fixture(&mut gpu, E, K, I, H).await;
+        let spec = MoeSpec::new(H, E, TOPK, I, 128, true).unwrap();
+        let ps_all = PagedSpec::new_awq(E, E).unwrap();
+        let ps_k = PagedSpec::new_awq(E, K).unwrap();
+        for step in 0..STEPS {
+            // 交替单波（t=1 ⇒ entries=TOPK=4 ≤ K）与多波（t=4 ⇒ entries=16 > K）。
+            let t = if step % 3 == 0 { 1usize } else { 4usize };
+            let total = t * TOPK;
+            let x: Vec<f32> = (0..t * H)
+                .map(|i| ((i as f32 + 0.37 * step as f32) * 0.017).cos() * 0.5)
+                .collect();
+            let xt = TensorOps::from_host(Dtype::F16, vec![t, H], &h16(&x));
+            // 路由 id：确定性伪随机、每步不同 ⇒ 槽被反复换页（覆盖回搬/回顶）。
+            let ids: Vec<f32> = (0..total)
+                .map(|i| {
+                    let z = (i as u64 * 2_654_435_761 + step as u64 * 40_503 + 17) % 1000;
+                    ((z * E as u64) / 1000) as f32
+                })
+                .collect();
+            let w: Vec<f32> = (0..total)
+                .map(|i| 0.05 + 0.01 * ((i * 3 + step) % 7) as f32)
+                .collect();
+            let wt = TensorOps::from_host(Dtype::F32, vec![total], &f32b(&w));
+            let it = TensorOps::from_host(Dtype::F32, vec![total], &f32b(&ids));
+            let a = routed_forward_paged_prepared(spec, &xt, &wt, &it, &full, &ps_all);
+            let b = routed_forward_paged_prepared(spec, &xt, &wt, &it, &paged, &ps_k);
+            assert!(
+                !a.is_poisoned() && !b.is_poisoned(),
+                "step {step}: 毒化 {:?} / {:?}",
+                a.err,
+                b.err
+            );
+            let ab = eval_ops(a.step(), &mut gpu).await.expect("eval full");
+            let bb = eval_ops(b.step(), &mut gpu).await.expect("eval paged");
+            let mut va = vec![0u8; t * H * 2];
+            let mut vb = vec![0u8; t * H * 2];
+            gpu.dtoh(&ab, &mut va).await.unwrap();
+            gpu.dtoh(&bb, &mut vb).await.unwrap();
+            assert!(
+                va.iter().any(|x| *x != 0),
+                "step {step}: 参考输出全零 —— 门没有区分力"
+            );
+            assert_eq!(
+                va, vb,
+                "step {step} (t={t}): K={K} 搬页档与全驻留逐位不一致；ids={ids:?}"
+            );
+        }
+    }
+
+    /// **生产几何跨步门**（2026-12-17）：E=256 / H=2048 / I=512 / topk=8，
+    /// K=230（= `residency 0.9`）与 T 交替 1/32（decode 单波 + chunk 多波）。
+    /// 小几何门只能盖路径，盖不住“真形状下才现形”的寻址/波切。
+    #[tokio::test]
+    async fn awq_paged_state_drift_prod_geometry() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 2048;
+        const I: usize = 512;
+        const E: usize = 256;
+        const K: usize = 230;
+        const TOPK: usize = 8;
+        const STEPS: usize = 10;
+        let mut gpu = testkit::gpu_client().await;
+        let (_, full) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let (_, paged) = awq_fixture(&mut gpu, E, K, I, H).await;
+        let spec = MoeSpec::new(H, E, TOPK, I, 128, true).unwrap();
+        let ps_all = PagedSpec::new_awq(E, E).unwrap();
+        let ps_k = PagedSpec::new_awq(E, K).unwrap();
+        for step in 0..STEPS {
+            let t = if step % 2 == 0 { 1usize } else { 32usize };
+            let total = t * TOPK;
+            let x: Vec<f32> = (0..t * H)
+                .map(|i| ((i as f32 + 0.11 * step as f32) * 0.013).cos() * 0.4)
+                .collect();
+            let xt = TensorOps::from_host(Dtype::F16, vec![t, H], &h16(&x));
+            let ids: Vec<f32> = (0..total)
+                .map(|i| {
+                    let z = (i as u64 * 2_654_435_761 + step as u64 * 40_503 + 91) % 4096;
+                    ((z * E as u64) / 4096) as f32
+                })
+                .collect();
+            let w: Vec<f32> = (0..total)
+                .map(|i| 0.05 + 0.01 * ((i * 5 + step) % 9) as f32)
+                .collect();
+            let wt = TensorOps::from_host(Dtype::F32, vec![total], &f32b(&w));
+            let it = TensorOps::from_host(Dtype::F32, vec![total], &f32b(&ids));
+            let a = routed_forward_paged_prepared(spec, &xt, &wt, &it, &full, &ps_all);
+            let b = routed_forward_paged_prepared(spec, &xt, &wt, &it, &paged, &ps_k);
+            assert!(
+                !a.is_poisoned() && !b.is_poisoned(),
+                "step {step}: 毒化 {:?} / {:?}",
+                a.err,
+                b.err
+            );
+            let ab = eval_ops(a.step(), &mut gpu).await.expect("eval full");
+            let bb = eval_ops(b.step(), &mut gpu).await.expect("eval paged");
+            let mut va = vec![0u8; t * H * 2];
+            let mut vb = vec![0u8; t * H * 2];
+            gpu.dtoh(&ab, &mut va).await.unwrap();
+            gpu.dtoh(&bb, &mut vb).await.unwrap();
+            assert!(
+                va.iter().any(|x| *x != 0),
+                "step {step}: 参考输出全零 —— 门没有区分力"
+            );
+            assert_eq!(va, vb, "step {step} (t={t}): 生产几何 K=<E 逐位不一致");
+        }
+    }
+
     /// 测试用 ring：R 行九段 + host expert 列表。
     async fn test_ring(
         gpu: &mut owl_cuda::GpuClient,

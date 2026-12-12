@@ -500,6 +500,30 @@ impl QsaBank {
         &self.carry_len
     }
 
+    /// **新序列入场：compressed 整体清零**（2026-12-17 立案的实验/护栏）。
+    ///
+    /// 为什么需要：`compressed` 是**按主 KV 块索引**的压缩状态（每块
+    /// `states_per_block` 行）。一轮序列的**最后一块往往是不完整组** ⇒ 那些
+    /// 压缩行本轮根本没写；而读取侧按块号取行 ⇒ 读到**上一轮同一个物理块**
+    /// 留下的值（首轮池子是零 ⇒ 看上去没事；第 2 轮起才现形）。
+    /// 症状：目标 hidden 微变 ⇒ **首个 decode token 漂移**、后面自愈。
+    ///
+    /// 语义上"新序列 = 空历史"⇔ 压缩状态应为零（与 boot 初值一致）；
+    /// 前缀命中扇区不需要它（那一路走快照恢复 + carry 清零）。
+    pub(crate) async fn zero_qsa_compressed<D: DeviceClient>(
+        &self,
+        face: &mut D,
+    ) -> Result<()> {
+        for (l, (b, _elems)) in self.compressed.iter().enumerate() {
+            face.memset_zero(b, b.len * b.dtype.size_bytes())
+                .await
+                .map_err(|e| ModelError::EngineInvariant {
+                    what: format!("QSA compressed 清零: 层 {l} 失败: {e}"),
+                })?;
+        }
+        Ok(())
+    }
+
     /// 模型侧叶子：`(compressed [nb,states,1,dim], ring [max_seqs,ring,1,dim])`。
     pub(crate) fn caches(&self, nb_kv: usize) -> Vec<(TensorOps, TensorOps)> {
         let p = self.plan;

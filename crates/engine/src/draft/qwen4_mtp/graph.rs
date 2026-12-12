@@ -72,9 +72,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 what: format!("Qwen4 MTP 图步: 页链 {} 页 > 池宽 {nb}", io.bt.len()),
             });
         }
-        // 页表按**池宽**补齐（图槽定宽；`build_metadata` 只读有效页）
-        let mut flat = vec![0u32; nb];
-        flat[..io.bt.len()].copy_from_slice(&io.bt);
+        // 页表按**池宽**补齐（图槽定宽；`build_metadata` 只读有效页）——
+        // 与 eager 路同一个补点：`exec::qsa::pad_bt_to_pool`。
+        let flat = crate::exec::qsa::pad_bt_to_pool(io.bt.as_slice(), nb)?;
         let meta = crate::exec::qsa::qsa_step_host(
             io.qcfg,
             &[last_pos + 1],

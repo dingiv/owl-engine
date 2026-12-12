@@ -249,6 +249,51 @@ pub(crate) struct QsaStepHost {
     pub(crate) w_cap: Option<usize>,
 }
 
+/// **页表按池宽补齐**（2026-12-17 首 token 漂移案定谳）。
+///
+/// **为什么必须补到池页数**：`QsaStep` 的页表 stride 会被内核当成 `max_pages`，
+/// 而内核用它做**池页号上界门**（2026-12-16 越界案加的）：
+///
+/// ```text
+/// const int phys = block_table[req * max_pages + pg];
+/// if (phys >= max_pages) { 丢弃该 cell }   // ← 门把 stride 当成了池页数
+/// ```
+///
+/// stride = 链长时，任何**合法**池页号 ≥ 链长的页都会被判越界丢掉
+/// （实测设备 printf：`[qsa-indexer] 块表页号越界 phys=2 max_pages=2`——
+/// 链长 2 页、池 4 页、页 2 是刚分配的真页）。后果：indexer 的可打分组
+/// 被成批丢掉（短 prompt 链短 ⇒ 几乎全丢）⇒ selection 空/稀疏 ⇒
+/// 首 token 换成另一串、解码退化成重复数字。因为它按**池落点**生效，
+/// 历史上一直被误读成“数值彩票”。
+///
+/// 图档早就按池宽补（`draft/qwen4_mtp/graph.rs`），**eager 路漏了** ——
+/// 本函就是那个唯一补点。顺带做**响亮校验**：块链里的页号必须 < 池页数
+/// （store 侧不变量；越界绝不静默补 0）。
+pub(crate) fn pad_bt_to_pool(chain: &[u32], nb: usize) -> Result<Vec<u32>, ModelError> {
+    if nb == 0 {
+        return Err(ModelError::EngineInvariant {
+            what: "QSA 页表补齐: 池页数为 0（paged 池必须先分配）".into(),
+        });
+    }
+    if chain.len() > nb {
+        return Err(ModelError::EngineInvariant {
+            what: format!("QSA 页表补齐: 块链 {} 页 > 池宽 {nb} 页", chain.len()),
+        });
+    }
+    if let Some((i, &p)) = chain
+        .iter()
+        .enumerate()
+        .find(|(_, p)| **p as usize >= nb)
+    {
+        return Err(ModelError::EngineInvariant {
+            what: format!("QSA 页表补齐: 块链第 {i} 项页号 {p} ≥ 池宽 {nb}（store 块账越界）"),
+        });
+    }
+    let mut flat = vec![0u32; nb];
+    flat[..chain.len()].copy_from_slice(chain);
+    Ok(flat)
+}
+
 /// 构造一步的 QSA host 表。
 ///
 /// `work_pad = Some(n)` ⇒ 把 `work_*` **补齐到 n 项**（图输入槽是定宽的），
@@ -334,4 +379,45 @@ pub(crate) fn qsa_step_host(
         bt: flat.iter().map(|&x| x as u32).collect(),
         w_cap: Some(max_vis.saturating_mul(cfg.compress as usize)),
     })
+}
+
+#[cfg(test)]
+mod pad_bt_tests {
+    use super::pad_bt_to_pool;
+
+    /// 链短于池宽：补到池宽、前缀逐位保留（内核拿 stride 当**池页上界门**，
+    /// 不补就会把合法页当越界丢掉 —— 2026-12-17 首 token 漂移案）。
+    #[test]
+    fn pads_chain_to_pool_width() {
+        let v = pad_bt_to_pool(&[3, 5], 8).expect("补齐");
+        assert_eq!(v, vec![3, 5, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// 整链刚好等于池宽：原样。
+    #[test]
+    fn full_chain_unchanged() {
+        let v = pad_bt_to_pool(&[2, 0, 1], 3).expect("补齐");
+        assert_eq!(v, vec![2, 0, 1]);
+    }
+
+    /// 页号 ≥ 池宽 = store 块账越界：**响亮拒**（不静默补 0 —— 补 0 会把
+    /// "读错页"变成静默的 0 号页）。
+    #[test]
+    fn rejects_page_beyond_pool() {
+        let e = pad_bt_to_pool(&[0, 4], 4).expect_err("页号 4 ≥ 池宽 4 必须报错");
+        let msg = format!("{e}");
+        assert!(msg.contains("页号 4"), "错误信息要点名页号: {msg}");
+    }
+
+    /// 链比池还长：结构性错。
+    #[test]
+    fn rejects_chain_longer_than_pool() {
+        assert!(pad_bt_to_pool(&[0, 1, 2], 2).is_err());
+    }
+
+    /// 池页数为 0：未分配池就建表 → 拒。
+    #[test]
+    fn rejects_zero_pool() {
+        assert!(pad_bt_to_pool(&[], 0).is_err());
+    }
 }
