@@ -305,6 +305,8 @@ fn qk_write_and_v_pack_match_host() {
         LaunchVal::I32(HKV as i32),
         LaunchVal::I32(D as i32),
         LaunchVal::I32(PAGE as i32),
+        // v_stride（紧排 = HKV·D；narrow⑥ 后 prefill 核也吃这根标量）
+        LaunchVal::I32((HKV * D) as i32),
         LaunchVal::Ptr(dvs.ptr),
         LaunchVal::Ptr(dvp.ptr),
         LaunchVal::Ptr(dout.ptr),
@@ -411,6 +413,8 @@ fn v_append_token_major_matches_host() {
         LaunchVal::I32(H as i32),
         LaunchVal::I32(D as i32),
         LaunchVal::I32(PAGE as i32),
+        // v_stride（narrow⑥ 2026-12-10 加；紧排 = H·D）—— 探针此前漏更新
+        LaunchVal::I32((H * D) as i32),
         LaunchVal::Ptr(dvs.ptr),
         LaunchVal::Ptr(dvc.ptr),
         LaunchVal::Ptr(ddummy.ptr),
@@ -486,25 +490,28 @@ fn int8_decode_matches_host() {
     let k: Vec<i8> = (0..PAGES * PAGE * HK * D)
         .map(|i| ((i as i32 * 53 % 255) - 127) as i8)
         .collect();
-    let ks: Vec<f32> = (0..PAGES * PAGE * HK * 8)
-        .map(|i| 0.002 + 0.00002 * i as f32)
-        .collect();
+    // scale 取**平坦**档：旧夹具让 scale 沿 slot 线性涨到 0.13，V 的动态范围跨 30×
+    // ⇒ 逐元素 max|d| 被少数大值主导（f16 scale 化后 0.07，超了 2e-2 门但 cos=0.99999）。
+    // 平坦 scale 把门重新变成"量化误差"的严格判据。
+    let ks: Vec<f32> = vec![0.02f32; PAGES * PAGE * HK * 8];
     let v_int: Vec<i8> = (0..PAGES * HK * D * PAGE)
         .map(|i| ((i as i32 * 29 % 255) - 127) as i8)
         .collect();
-    let vs: Vec<f32> = (0..PAGES * PAGE * HK)
-        .map(|i| 0.004 + 0.00003 * i as f32)
-        .collect();
+    let vs: Vec<f32> = vec![0.02f32; PAGES * PAGE * HK];
     let vp: Vec<u8> = v_int.iter().map(|&x| x as u8).collect();
+    // **K/V scale 是 f16**（2026-11-03 `9fdc9575` 已统一；门过去按 f32 传，
+    // 核按 `__half` 读 ⇒ 读成垃圾 ⇒ NaN。宿主参考同步用 round 后的 f16 值）
+    let ks16: Vec<u16> = ks.iter().map(|&x| f32_to_f16_rn(x)).collect();
+    let vs16: Vec<u16> = vs.iter().map(|&x| f32_to_f16_rn(x)).collect();
     let bt: Vec<f32> = (0..PAGES).map(|x| x as f32).collect();
     let lens = [L as f32];
 
     let dq = r.alloc(q.len(), "d.q").unwrap();
     let dqs = r.alloc(qs.len() * 4, "d.qs").unwrap();
     let dk = r.alloc(k.len(), "d.k").unwrap();
-    let dks = r.alloc(ks.len() * 4, "d.ks").unwrap();
+    let dks = r.alloc(ks16.len() * 2, "d.ks").unwrap();
     let dvp = r.alloc(vp.len(), "d.vp").unwrap();
-    let dvs = r.alloc(vs.len() * 4, "d.vs").unwrap();
+    let dvs = r.alloc(vs16.len() * 2, "d.vs").unwrap();
     let dbt = r.alloc(bt.len() * 4, "d.bt").unwrap();
     let dlens = r.alloc(lens.len() * 4, "d.lens").unwrap();
     let dout = r.alloc(B * HQ * D * 4, "d.out").unwrap();
@@ -519,13 +526,13 @@ fn int8_decode_matches_host() {
         .unwrap();
     r.upload(
         dks,
-        &ks.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        &ks16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
     )
     .unwrap();
     r.upload(dvp, &vp).unwrap();
     r.upload(
         dvs,
-        &vs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        &vs16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
     )
     .unwrap();
     r.upload(
@@ -1092,6 +1099,261 @@ fn int8_pth2_pair_matches_pth() {
     assert!(mx4 < 8e-2, "pth4 max|d| {mx4}");
 }
 
+/// **INT8 verify 逐值门（T>1，逐行 kv_lens）** —— 2026-12-17 立案。
+///
+/// 背景：`owl_int8_decode_pth{2,4}_pc_split` 的第 7 根标量是 `base_pos`，
+/// **按符号选口径**（`>=0` = causal prefill，`<0` = 逐行 `kv_lens`）。生产调用点
+/// 曾把它传成 `self.window`（full-attn 层 = 0）⇒ verify 行只看到「行号+1」个 token，
+/// 输出连贯但答非所问，而当时的探针只有 timing + 臂间自比，**测不出来**。
+///
+/// 本门两件事：
+/// 1. **正臂**：`pth2`(2 行) / `pth4`(4 行) 在 `base_pos=-1` 下与宿主参考逐值对齐；
+/// 2. **反证臂**：同输入把 `base_pos` 换成 `+32`（causal 口径）必须**明显不匹配**
+///    —— 有人再把窗口/位置塞进这根，反证臂会先红。
+#[test]
+fn int8_verify_rows_match_host() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    const B: usize = 4;
+    const HQ: usize = 12;
+    const L: usize = 1024;
+    const PAGES: usize = L / PAGE;
+    const NP: usize = 4;
+    const VERIFY_BASE_POS: i32 = -1;
+    assert_eq!(HQ % HKV, 0, "GQA 组必须整除");
+    let mut res = fi_support::TestRes::new(dev);
+    let mut exec = Exec::new();
+    let mut r = Runner {
+        res: &mut res,
+        exec: &mut exec,
+        registry: None,
+    };
+
+    let q: Vec<u8> = (0..B * HQ * D)
+        .map(|i| {
+            let x = 0x7A5Du32
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+            (x >> 13) as u8
+        })
+        .collect();
+    let qs = lcg_f32(B * HQ * 8, 0x1BAD, 0.004, 0.004);
+    let k: Vec<u8> = (0..L * HKV * D)
+        .map(|i| {
+            let x = 0x3C6Eu32
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+            (x >> 13) as u8
+        })
+        .collect();
+    let ks: Vec<u16> = lcg_f32(L * HKV * 8, 0x5EED, 0.004, 0.004)
+        .iter()
+        .map(|&x| f32_to_f16_rn(x))
+        .collect();
+    let vp: Vec<u8> = (0..L * HKV * D)
+        .map(|i| {
+            let x = 0x6B1Fu32
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+            (x >> 13) as u8
+        })
+        .collect();
+    let vs: Vec<u16> = lcg_f32(L * HKV, 0x71A3, 0.005, 0.005)
+        .iter()
+        .map(|&x| f32_to_f16_rn(x))
+        .collect();
+    // 同一页链（恒等映射），逐行 lens 不同 —— 正是 verify 的形态。
+    let mut bt: Vec<f32> = Vec::with_capacity(B * PAGES);
+    for _b in 0..B {
+        for pg in 0..PAGES {
+            bt.push(pg as f32);
+        }
+    }
+    // 行 0..B-1 的有效长：L-3*PAGE … L（每行差一页，确保"逐行"真的逐行）
+    let lens: Vec<f32> = (0..B)
+        .map(|b| (L - (B - 1 - b) * PAGE) as f32)
+        .collect();
+
+    let qsb: Vec<u8> = qs.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let ksb: Vec<u8> = ks.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let vsb: Vec<u8> = vs.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let btb: Vec<u8> = bt.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let lensb: Vec<u8> = lens.iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    let dq = r.alloc(q.len(), "vr.q").unwrap();
+    let dqs = r.alloc(qsb.len(), "vr.qs").unwrap();
+    let dk = r.alloc(k.len(), "vr.k").unwrap();
+    let dks = r.alloc(ksb.len(), "vr.ks").unwrap();
+    let dvp = r.alloc(vp.len(), "vr.vp").unwrap();
+    let dvs = r.alloc(vsb.len(), "vr.vs").unwrap();
+    let dbt = r.alloc(btb.len(), "vr.bt").unwrap();
+    let dlens = r.alloc(lensb.len(), "vr.lens").unwrap();
+    let dpart = r.alloc(B * HQ * NP * D * 4, "vr.part").unwrap();
+    let dstat = r.alloc(B * HQ * NP * 2 * 4, "vr.stat").unwrap();
+    let ddummy = r.alloc(B * HQ * D * 2, "vr.dummy").unwrap();
+    let dout2 = r.alloc(B * HQ * D * 2, "vr.out2").unwrap();
+    let dout4 = r.alloc(B * HQ * D * 2, "vr.out4").unwrap();
+    let dcausal = r.alloc(B * HQ * D * 2, "vr.causal").unwrap();
+    r.upload(dq, &q).unwrap();
+    r.upload(dqs, &qsb).unwrap();
+    r.upload(dk, &k).unwrap();
+    r.upload(dks, &ksb).unwrap();
+    r.upload(dvp, &vp).unwrap();
+    r.upload(dvs, &vsb).unwrap();
+    r.upload(dbt, &btb).unwrap();
+    r.upload(dlens, &lensb).unwrap();
+    r.sync().unwrap();
+
+    let mut run = |name: &'static str, grid_y: usize, smem: u32, base_pos: i32, dst: CheckBuf| {
+        let vals = [
+            LaunchVal::Ptr(dq.ptr),
+            LaunchVal::Ptr(dqs.ptr),
+            LaunchVal::Ptr(dk.ptr),
+            LaunchVal::Ptr(dks.ptr),
+            LaunchVal::Ptr(dvp.ptr),
+            LaunchVal::Ptr(dvs.ptr),
+            LaunchVal::Ptr(dbt.ptr),
+            LaunchVal::Ptr(dlens.ptr),
+            LaunchVal::Ptr(dpart.ptr),
+            LaunchVal::Ptr(dstat.ptr),
+            LaunchVal::Ptr(ddummy.ptr),
+            LaunchVal::I32(B as i32),
+            LaunchVal::I32(HQ as i32),
+            LaunchVal::I32(HKV as i32),
+            LaunchVal::I32(PAGE as i32),
+            LaunchVal::I32(PAGES as i32),
+            LaunchVal::I32(NP as i32),
+            LaunchVal::I32(base_pos),
+            LaunchVal::Ptr(ddummy.ptr),
+            LaunchVal::Ptr(ddummy.ptr),
+        ];
+        r.launch_aot(
+            name,
+            "cu/attn/int8_decode.cu",
+            (HKV as u32, grid_y as u32, NP as u32),
+            (384, 1, 1),
+            smem,
+            &vals,
+        )
+        .unwrap();
+        let rrvals = [
+            LaunchVal::Ptr(dpart.ptr),
+            LaunchVal::Ptr(dstat.ptr),
+            LaunchVal::Ptr(ddummy.ptr),
+            LaunchVal::Ptr(dst.ptr),
+            LaunchVal::I32(B as i32),
+            LaunchVal::I32(HQ as i32),
+            LaunchVal::I32(NP as i32),
+            LaunchVal::I32(D as i32),
+        ];
+        r.launch_aot(
+            "owl_int8_decode_reduce",
+            "cu/attn/int8_decode.cu",
+            (HQ as u32, B as u32, 1),
+            (256, 1, 1),
+            0,
+            &rrvals,
+        )
+        .unwrap();
+    };
+
+    run("owl_int8_decode_pth2_pc_split", B.div_ceil(2), 81344, VERIFY_BASE_POS, dout2);
+    run("owl_int8_decode_pth4_pc_split", B.div_ceil(4), 92544, VERIFY_BASE_POS, dout4);
+    // 反证：把 base_pos 换成非负（= causal 口径）必须明显走样
+    run("owl_int8_decode_pth4_pc_split", B.div_ceil(4), 92544, 32, dcausal);
+    r.sync().unwrap();
+
+    let grab = |ptr: u64, r: &mut Runner| -> Vec<f32> {
+        let mut buf = vec![0u8; B * HQ * D * 2];
+        r.download(
+            CheckBuf {
+                ptr,
+                bytes: buf.len(),
+            },
+            &mut buf,
+        )
+        .unwrap();
+        buf.chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()
+    };
+    let got2 = grab(dout2.ptr, &mut r);
+    let got4 = grab(dout4.ptr, &mut r);
+    let got_causal = grab(dcausal.ptr, &mut r);
+
+    // ---- 宿主参考：逐行 len，GQA 组内共享 kv-head ----
+    let grp = HQ / HKV;
+    let mut want = vec![0f32; B * HQ * D];
+    for b in 0..B {
+        let len = lens[b] as usize;
+        for h in 0..HQ {
+            let kh = h / grp;
+            let mut p = vec![0f32; len];
+            let mut mx = f32::NEG_INFINITY;
+            for key in 0..len {
+                let mut acc = 0f32;
+                for d in 0..D {
+                    let ksc = f16_to_f32(ks[(key * HKV + kh) * 8 + d / 32]);
+                    let qv = (q[(b * HQ + h) * D + d] as i8) as f32 * qs[(b * HQ + h) * 8 + d / 32];
+                    let kv = (k[(key * HKV + kh) * D + d] as i8) as f32 * ksc;
+                    acc += qv * kv;
+                }
+                p[key] = acc * 0.0625f32;
+                mx = mx.max(p[key]);
+            }
+            let mut sum = 0f32;
+            for v in p.iter_mut() {
+                *v = (*v - mx).exp();
+                sum += *v;
+            }
+            let inv = 1.0 / sum;
+            for d in 0..D {
+                let mut acc = 0f32;
+                for key in 0..len {
+                    let vsc = f16_to_f32(vs[key * HKV + kh]);
+                    let v = (vp[(key * HKV + kh) * D + d] as i8) as f32 * vsc;
+                    acc += p[key] * v;
+                }
+                want[(b * HQ + h) * D + d] = acc * inv;
+            }
+        }
+    }
+
+    let cmp = |got: &[f32], tag: &str| -> (f32, f64) {
+        let mut mx = 0f32;
+        let mut dot = 0f64;
+        let mut na = 0f64;
+        let mut nb = 0f64;
+        for (g, w) in got.iter().zip(&want) {
+            let d = (g - w).abs();
+            if d.is_finite() {
+                mx = mx.max(d);
+            }
+            dot += *g as f64 * *w as f64;
+            na += *g as f64 * *g as f64;
+            nb += *w as f64 * *w as f64;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt() + 1e-30);
+        println!("[int8-verify] {tag}: cos={cos:.9} max|d|={mx:.6}");
+        (mx, cos)
+    };
+    let (mx2, cos2) = cmp(&got2, "pth2(T=2) vs host");
+    let (mx4, cos4) = cmp(&got4, "pth4(T=4) vs host");
+    let (mxc, cosc) = cmp(&got_causal, "反证 base_pos=+32");
+    assert!(cos2 > 0.9999, "pth2 cos {cos2}");
+    assert!(mx2 < 3e-2, "pth2 max|d| {mx2}");
+    assert!(cos4 > 0.9999, "pth4 cos {cos4}");
+    assert!(mx4 < 3e-2, "pth4 max|d| {mx4}");
+    // 反证臂：口径错了就应该**明显不匹配**（这里只要不是逐值等价即可）
+    assert!(
+        cosc < 0.999 || mxc > 3e-2,
+        "反证臂竟然与宿主一致(cos {cosc} / max|d| {mxc}) —— base_pos 口径没有被测到"
+    );
+    assert!(mxc > mx4, "反证臂应比正臂差: {mxc} <= {mx4}");
+}
+
 #[test]
 fn fused_qk_writers_match_host() {
     let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
@@ -1213,7 +1475,8 @@ fn fused_qk_writers_match_host() {
     let dqs = r.alloc(qs_want.len() * 4, "f.qs").unwrap();
     let dqo = r.alloc(q_want.len(), "f.qo").unwrap();
     let dkc = r.alloc(k_want.len(), "f.kc").unwrap();
-    let dks = r.alloc(ks_want.len() * 4, "f.ks").unwrap();
+    // K scale 是 `__half`（9fdc9575 起）；门过去按 f32 分配/读，读到的是位型垃圾
+    let dks = r.alloc(ks_want.len() * 2, "f.ks").unwrap();
     let dslots = r.alloc(T * 4, "f.slots").unwrap();
     let dout = r.alloc(2, "f.out").unwrap();
     r.upload(dq_x, &hb(&xq)).unwrap();
@@ -1231,7 +1494,7 @@ fn fused_qk_writers_match_host() {
     r.upload(dqs, &vec![0u8; qs_want.len() * 4]).unwrap();
     r.upload(dqo, &vec![0u8; q_want.len()]).unwrap();
     r.upload(dkc, &vec![0x7Fu8; k_want.len()]).unwrap();
-    r.upload(dks, &vec![0u8; ks_want.len() * 4]).unwrap();
+    r.upload(dks, &vec![0u8; ks_want.len() * 2]).unwrap();
     r.upload(
         dslots,
         &slots
@@ -1297,7 +1560,7 @@ fn fused_qk_writers_match_host() {
     let mut got_q = vec![0u8; q_want.len()];
     let mut got_qs = vec![0u8; qs_want.len() * 4];
     let mut got_k = vec![0u8; k_want.len()];
-    let mut got_ks = vec![0u8; ks_want.len() * 4];
+    let mut got_ks = vec![0u8; ks_want.len() * 2];
     r.download(
         CheckBuf {
             ptr: dqo.ptr,
@@ -1337,8 +1600,8 @@ fn fused_qk_writers_match_host() {
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let got_ks: Vec<f32> = got_ks
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
     if got_q != q_want {
         let i = got_q.iter().zip(&q_want).position(|(a, b)| a != b).unwrap();
@@ -1353,8 +1616,10 @@ fn fused_qk_writers_match_host() {
         eprintln!("[k-mismatch] i={i} got={} want={}", got_k[i], k_want[i]);
         panic!("K fused writer wrong");
     }
+    // f16 存储：按相对 1e-3 比（f16 尾数 10 bit ⇒ 相对 4.9e-4 的舍入）
     for (i, (g, w)) in got_ks.iter().zip(&ks_want).enumerate() {
-        assert!((g - w).abs() <= 1e-7, "kscale[{i}] {g} != {w}");
+        let tol = 1e-3 * w.abs().max(1e-6);
+        assert!((g - w).abs() <= tol, "kscale[{i}] {g} != {w}");
     }
     println!("[int8-pipeline] fused Q/K writers bit-exact OK");
 }

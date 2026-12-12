@@ -510,6 +510,9 @@ impl KernelSpec for VPackInt8Prefill {
         Param::i32("Hkv"),
         Param::i32("D"),
         Param::i32("page"),
+        // **v 的 token 跨距**（与 `VAppendInt8Paged` 同口径；narrow⑥ 漏了这一侧 ⇒
+        // 调用方多传一根标量而签名只有 4 槽 ⇒ `lower_kernel` 组合期 panic）。
+        Param::i32("v_stride"),
         Param::t_in("vscale", Dtype::F16, 1),
         Param::t_in("vp", Dtype::I8, 1),
         Param::t_out("out", Dtype::F16, 1),

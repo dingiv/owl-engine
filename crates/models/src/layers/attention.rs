@@ -1526,7 +1526,13 @@ impl Attention {
         self.o_proj.forward(&y, ctx)
     }
 
-    /// **INT8 verify**:T=depth+1 个伪序列，每行独立 kv_lens/bt8 行。
+    /// `owl_int8_decode_pth{2,4}_pc_split` 的 `base_pos` 标量：**verify 口径必须为负**
+/// （内核按符号区分 `>=0` 的 causal prefill 与 `<0` 的逐行 `kv_lens`）。
+/// 这个值曾被错传成 `self.window`（full-attn 层 = 0 ⇒ 切 causal ⇒ 草稿行只看到
+/// 「行号+1」个 token，输出连贯但答非所问）。名字化以免再被当成窗口。
+const INT8_VERIFY_BASE_POS: i32 = -1;
+
+/// **INT8 verify**:T=depth+1 个伪序列，每行独立 kv_lens/bt8 行。
     ///
     /// Q/K 走与 no-spec decode 相同的 NormRope→QuantInt8/K0 writer；V 逐 token
     /// 串行 append（同一页的低/高字节是 read-modify-write，并行 launch 会丢字节，
@@ -1686,7 +1692,28 @@ impl Attention {
         // 2026-11-23:四行 pack 在 3090 上比两行再快 12–15%;
         // `tokens >= 4` 才启用,不足四行走两行/单行。
         let pack4 = ctx.env.int8_verify_pack4 && tokens >= 4;
-        let split = TensorOps::call(if pth_ok && pack4 {
+        // **滑动窗口层在 int8 verify 上没有核**（2026-12-17 补齐门）：
+        // 四个分片臂（`pth`/`pth2`/`pth4`/`gqa_tc`）的签名里**都没有窗口标量**，
+        // 旧码把窗口塞进 `base_pos` 那根，`>0` 会被当 causal 基准、`=0` 会切
+        // causal 口径 —— 两种情况都**静默错值**。这里响亮拒（宁可拒发，
+        // 也不许拿全量 kv_lens 冒充窗口；要窗口支撑得先给核加标量）。
+        if self.window > 0 {
+            return poisoned(&format!(
+                "sliding window={} 不受 int8 verify 分片臂支持(核无窗口标量;\
+                 pth/pth2/pth4/gqa_tc 四臂同)",
+                self.window
+            ));
+        }
+        // **第 7 根标量 = `base_pos`，不是窗口**（2026-12-17 定谳）：
+        // `owl_int8_decode_pth{2,4}_pc_split` 用它的**符号**选口径 ——
+        // `base_pos >= 0` = prefill causal(可见长 = base_pos + 行号 + 1)，
+        // `base_pos < 0` = verify(逐行 `kv_lens`)。旧码把这根传成 `self.window`
+        // (full-attn 层 = 0 ≥ 0) ⇒ 每条草稿行只看到 `行号+1` 个 token，
+        // 整段上下文对 verify 行不可见 ⇒ 输出**连贯但答非所问**
+        // (fp8 走另一套核，所以只有 int8 池档命中；单卡 3090 / TP2 3080 同病)。
+        // 另：`pth` / `gqa_tc` 两个臂的签名**只有 6 根**(没有 base_pos)，
+        // 旧码对它们也多传一根 —— 那条路 `lower_kernel` 组合期会响亮 panic。
+        let split_kernel = if pth_ok && pack4 {
             SemanticKernel::Int8DecodePth4PcSplit
         } else if pth_ok && tokens > 1 {
             SemanticKernel::Int8DecodePth2PcSplit
@@ -1694,28 +1721,35 @@ impl Attention {
             SemanticKernel::Int8DecodePthPcSplit
         } else {
             SemanticKernel::Int8DecodeGqaTcSplit
-        })
-        .aux(&[tokens, self.hq, self.hkv, nparts])
-        .arg(&q8)
-        .arg(&q_scale)
-        .arg(&kv.k_cache)
-        .arg(&planes.k_scale)
-        .arg(&kv.v_cache)
-        .arg(&planes.v_scale)
-        .arg(bt8)
-        .arg(kv_lens)
-        .arg(&partial_out)
-        .arg(&partial_stat)
-        .arg(&vw)
-        .arg(&vw)
-        .arg_i32(tokens as i32)
-        .arg_i32(self.hq as i32)
-        .arg_i32(self.hkv as i32)
-        .arg_i32(pol.page as i32)
-        .arg_i32(bt_stride as i32)
-        .arg_i32(nparts as i32)
-        .arg_i32(self.window as i32) // verify: sliding 窗口；0 = 逐行 kv_lens 全量
-        .with_shape(Dtype::F16, vec![1]);
+        };
+        let mut split = TensorOps::call(split_kernel)
+            .aux(&[tokens, self.hq, self.hkv, nparts])
+            .arg(&q8)
+            .arg(&q_scale)
+            .arg(&kv.k_cache)
+            .arg(&planes.k_scale)
+            .arg(&kv.v_cache)
+            .arg(&planes.v_scale)
+            .arg(bt8)
+            .arg(kv_lens)
+            .arg(&partial_out)
+            .arg(&partial_stat)
+            .arg(&vw)
+            .arg(&vw)
+            .arg_i32(tokens as i32)
+            .arg_i32(self.hq as i32)
+            .arg_i32(self.hkv as i32)
+            .arg_i32(pol.page as i32)
+            .arg_i32(bt_stride as i32)
+            .arg_i32(nparts as i32);
+        if matches!(
+            split_kernel,
+            SemanticKernel::Int8DecodePth2PcSplit | SemanticKernel::Int8DecodePth4PcSplit
+        ) {
+            // verify 口径：逐行 kv_lens（相邻行共享 K/V，只读一遍）
+            split = split.arg_i32(Self::INT8_VERIFY_BASE_POS);
+        }
+        let split = split.with_shape(Dtype::F16, vec![1]);
         let y = TensorOps::call(SemanticKernel::Int8DecodeReduce)
             .aux(&[tokens, self.hq, nparts])
             .arg(&partial_out)

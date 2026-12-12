@@ -1,7 +1,7 @@
 # ── 单 3090 Ti / Qwen3.8-27B AWQ-INT4 + 视觉 ───────────────────────────────
 #
 # 短上下文 / 低时延档：单卡 24G，W4A8 + INT8 KV + DFlash2 d7。
-# 全特性稳定点 max_context_length=57344；prefill_chunk=2048（单卡实测最优点）。
+# 全特性稳定点 max_context_length=57344；prefill_chunk=1024（瞬态预算，见 [runtime] 注释）。
 extends = [
   "full.toml",
   "parts/model/27b-awq.toml",
@@ -28,7 +28,10 @@ prefill_shadow = false
 admission_on_full = "reject"
 max_context_length = 57344
 max_concurrency = 1
-prefill_chunk = 2048
+# **2048 → 1024**（2026-12-17）：prefill 瞬态（`chunk×(marlin 工作区+图像 scatter)`）
+# 在 24G 上让自动池装不下 57344（实测 cap 72983 − 瞬态 22752 < 57344）。
+# 1024 把瞬态减半，本档 resume 可启；单张 3090 上 prefill 吞吐差异在噪声内。
+prefill_chunk = 1024
 
 [sampling]
 # 速度优先；跳轮复读由服务层守卫处理

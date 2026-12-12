@@ -61,6 +61,13 @@ rep_penalty = 1.05
 [kernel]
 # INT8 主池走专用 P8 核，不使用 FP8→F16 shadow
 prefill_shadow = false
+# **注意力臂显式钉死 = owlv2**（2026-12-17）：本档 extends `parts/feature/fi-graph.toml`
+# （decode/verify_arm = "fi"），但 FI 臂的面要求 **f16/fp8 池**；int8 池下 boot 会
+# 响亮拒启（"FI 臂只支持 f16 / fp8-e4m3 池"）。30 系默认池是 int8 ⇒ 这里把臂钉回
+# owlv2，让档位自洽（要 FI 就把 `parts/pool/int8.toml` 换成 `parts/pool/fp8.toml`,
+# 代价是 KV 每 token 翻倍、ctx 装不下 262144）。
+decode_arm = "owlv2"
+verify_arm = "owlv2"
 
 [spec]
 # TP2 草稿族放行

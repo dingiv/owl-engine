@@ -60,6 +60,9 @@ extern "C" __global__ void owl_v_pack_int8_prefill(
     int Hkv,
     int D,
     int page,
+    // token 跨距（2026-12-14 刀 narrow⑥ 对齐 decode 侧）：v 可直读合并 qkv 输出 ——
+    // 每 token 的行距 = 合并全宽；紧排档传 `Hkv*D`，与旧码同一寻址。
+    int v_stride,
     __half* __restrict__ vscale,        // [nb, page, Hkv]
     int8_t* __restrict__ vp,            // [nb, page, Hkv, D]（池写目标）
     __half* __restrict__ out) {         // 哑输出(槽序契约 4:输出块固定末参)
@@ -81,7 +84,7 @@ extern "C" __global__ void owl_v_pack_int8_prefill(
     if (slot < 0) {
       continue;
     }
-    const long long row = ((long long)(t0 + i) * Hkv + h) * D;
+    const long long row = (long long)(t0 + i) * v_stride + (long long)h * D;
     float x[8];
     float amax = 0.0f;
 #pragma unroll
