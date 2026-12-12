@@ -1549,6 +1549,22 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             off += len;
         }
     }
+    // **跨流栅栏（2026-12-17 定谳）**：上面是**分段 H2D 上传**（`UpStream::H2d` =
+    // 批量拷贝流），而下面两发量化核走 **COMPUTE 流** —— 两条流之间**没有任何
+    // 依赖** ⇒ 核可以在尾部分段还没落地时开跑，读到的就是未上传的零 ⇒
+    // `scale[r] = amax(0)/127 → 按约定取 1`、`q[r] = 0` ⇒ **这一行权重被抹成 0**。
+    //
+    // 症状（实测）：随机性发生在**尾部分段**（最后几个 32 MiB 块）⇒ 受害的都是
+    // **词表尾部的高 id token**，正是 `<|im_end|>`/`<|endoftext|>` 这些特殊行 ⇒
+    // 某个 boot 里 EOS 的 logit 恒 ~0 ⇒ 模型**永远不会停**（写满 max_tokens）、
+    // 且每次 boot 结论不同（"数值彩票"的一支）。
+    //
+    // 修法 = 上传完先排干再发核（契约只有 `sync`，没有跨流事件面；装载期一次性
+    // 代价，与 1GB 上传本身同量级）。⚠️ 不许把它并回 `UpStream::Compute` 就算数：
+    // 那条路虽然天然有序，但 H2D 批量面是这条路径存在的理由（见上注"1.27GB ~3s"）。
+    face.sync()
+        .await
+        .map_err(|e| key_context(&w.key, e))?;
 
     // 2) 两产物 + 两发(同源;q 读 scale,故必须先 scale 后 q)
     let (q_blk, s_blk) = {
