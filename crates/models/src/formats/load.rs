@@ -1138,7 +1138,7 @@ async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
         }
         {
             let _s = probe.span("htod");
-            face.upload_pinned(lease, &b, off * esz, len * esz)
+            face.upload_pinned_async(lease, &b, off * esz, len * esz)
                 .await
                 .map_err(|e| key_context(&w.key, e))?;
         }
@@ -1536,7 +1536,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             }
             {
                 let _s = probe.span("htod");
-                face.upload_pinned(lease, &raw_b, off * esz, len * esz)
+                face.upload_pinned_sync(lease, &raw_b, off * esz, len * esz)
                 .await
                 .map_err(|e| key_context(&w.key, e))?;
             }

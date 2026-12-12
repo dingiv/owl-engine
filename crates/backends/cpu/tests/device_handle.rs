@@ -497,7 +497,10 @@ impl DeviceClient for StubFace {
                 src,
                 name,
                 ..
-            } => Ok(Outcome::Buf(self.htod_async(dtype, &shape, &src, &name).await?)),
+            } => Ok(Outcome::Buf(
+                self.htod_on(owl_iface::contract::UpStream::Compute, dtype, &shape, &src, &name)
+                    .await?,
+            )),
             C::Dtoh { want_bytes, .. } => Ok(Outcome::Bytes(vec![0u8; want_bytes])),
             C::CopyBlock { .. } => Err(owl_iface::contract::ModelError::Msg(
                 "StubFace: CopyBlock 未实现(仅测试替身)".into(),
@@ -622,8 +625,9 @@ impl DeviceClient for StubFace {
         }
         Ok(())
     }
-    async fn htod_async(
+    async fn htod_on(
         &mut self,
+        _stream: owl_iface::contract::UpStream,
         dtype: Dtype,
         _shape: &Shape,
         src: &[u8],

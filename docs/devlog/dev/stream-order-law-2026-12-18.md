@@ -30,11 +30,16 @@
 
 | 落点 | 名字 | 语义 |
 |---|---|---|
-| COMPUTE（主链） | `upload_pinned` · `write_block_f32` | 与消费同流 FIFO ⇒ **不可能错**，默认用它 |
-| **H2D 家族 · 同步档** | `htod_sync` | **新档**（COMPUTE）；"搬完马上算"用它 |
-| **H2D 家族 · 异步档** | `htod_async` | **= 旧 `htod` 的语义**（H2d，只保证已入队）⇒ 消费前 fence |
-| 其余非 COMPUTE | `upload_pinned_async` | **= 旧 `upload_pinned` 的语义**（H2d 异步） |
-| 显式选流（底层） | `htod_on` · `upload_pinned_on` · `write_*_on` | 保留，但不是首选写法 |
+| COMPUTE（主链，其它口） | `write_block_f32` 等（无后缀） | 与消费同流 FIFO ⇒ **不可能错** |
+| **H2D 家族 · 同步档** | `htod_sync` · `upload_pinned_sync` | **新档**（COMPUTE）；"搬完马上算"用它 |
+| **H2D 家族 · 异步档** | `htod_async` · `upload_pinned_async` | **= 旧 `htod`/`upload_pinned` 的语义**（H2d，只保证已入队）⇒ 消费前 fence |
+| 唯一物化点（后端实现） | `htod_on` · `upload_pinned_on`· `write_*_on` | 后端**只实现这一个**；上面四档由 trait 默认转到它 |
+
+**两条铁律**（用户裁决 2026-12-18）：
+1. **改名不改语义** —— 旧 `htod`/`upload_pinned` 全是异步的，老调用点整体落 `_async`；
+   `_sync` 是新档，只给逐点判断过要同流的地方。
+2. **不留别名、不留裸名** —— 一模一样的东西不留两个名字；后端只写一个 `*_on` 实体，
+   两档命名是 trait 默认（否则就是"两套规范"，正是本仓库明文禁止的那类错误）。
 
 **改名铁律：改名不改语义。** 旧 `htod` / `upload_pinned` 全是**异步**的 ⇒
 老调用点**整体**落到 `htod_async` / `upload_pinned_async`；`_sync` / 无后缀那档是

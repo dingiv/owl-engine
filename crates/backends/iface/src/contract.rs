@@ -454,8 +454,8 @@ pub trait Connector: Send + 'static {
 ///
 /// | 落点 | 命名 | 例 |
 /// |---|---|---|
-/// | **COMPUTE（主链）** | **不带后缀** | `upload_pinned` · `write_block_f32` |
-/// | **H2D 家族（同内容两落点）** | **两档都带后缀** | `htod_sync`（COMPUTE） · `htod_async`（H2d） |
+/// | **COMPUTE（主链）** | **不带后缀** | `write_block_f32` |
+/// | **H2D 家族（同内容两落点）** | **两档都带后缀** | `htod_sync`/`htod_async` · `upload_pinned_sync`/`upload_pinned_async` |
 /// | **其余非 COMPUTE（AUX/…）** | **带 `_async`** | `upload_pinned_async` |
 ///
 /// * **H2D 家族是唯一带 `_sync` 的**（用户裁决 2026-12-18）：旧名 `htod` 只说
@@ -464,9 +464,11 @@ pub trait Connector: Send + 'static {
 ///   （H2d 异步），老调用点一律改名过去、行为不变**。
 /// * **见到 `_sync` = 主流**（与消费同流、结构上不可能错）；
 ///   **见到 `_async` = 必须自己建序**（[`DeviceClient::fence_streams`]）。
-/// * 其余主流口**不带后缀**（`upload_pinned` / `write_block_f32`）——主流即
-///   同步语义；它们的异步档是 `_async`（`upload_pinned_async`，旧
-///   `upload_pinned` 的语义）。
+/// * 其余主流口**不带后缀**（`write_block_f32` 等）——主流即同步语义；
+/// * **不留裸名、不写别名**（用户裁决 2026-12-18）：旧 `upload_pinned`/`htod`
+///   的语义都是异步 ⇒ 它们叫 `*_async`；`*_sync` 是**新档**（同名不同义 = 两套
+///   规范，禁）。后端**只实现 `*_on(stream, …)`** 这一个实体，两档命名由
+///   trait 默认给出 —— 一模一样的东西不留两个实现。
 /// * 显式选流的底层口（`htod_on`/`upload_pinned_on`/`write_*_on`）保留，
 ///   但**不是**首选写法。改名**不改语义**：老调用点全部落到 `_async` 档。
 ///
@@ -1391,12 +1393,17 @@ pub trait DeviceClient: Send {
     /// 落 `Compute` = 与消费同流(推荐);落 `H2d` = 必须
     /// [`Self::fence_streams`]`(H2d)` 或依赖 server 自动序(捕获期会拒)。
     /// 租约所有权移入 server,完成回调归还池。在途块数调用方自限(防码头膨胀)。
-    /// pinned 租约上载，**主流（COMPUTE）**——见 [`Self::upload_pinned_async`] 的命名律。
+    /// pinned 租约上载，**主流（COMPUTE）**——**新档**；旧的 `upload_pinned` 语义
+    /// 整体平移到了 [`Self::upload_pinned_async`]（H2d 异步），老调用点行为不变。
     ///
     /// 落 COMPUTE = 与消费它的发射**同流 FIFO** ⇒ 「搬完才算」由硬件给出，
     /// 跨流竞态在结构上不可能（零事件零栅栏）。装载/换页/任何"搬完马上算"
-    /// 的场合**一律用本口**。
-    fn upload_pinned(
+    /// 的场合**一律用本口**。名字带 `_sync` 与 [`Self::htod_sync`] 对称
+    /// （两者同属"H2D 家族"：同一份内容、两种落点）。
+    ///
+    /// ⚠️ **不保留裸名 `upload_pinned`**：同名不同义 = 两套规范（用户裁决：
+    /// 旧名的语义已经是异步，不能把旧名挪给新语义）。
+    fn upload_pinned_sync(
         &mut self,
         buf: Box<dyn PinnedRegion + Send>,
         dst: &Bytes,

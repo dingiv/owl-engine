@@ -1393,28 +1393,13 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         }
     }
 
-    // 结构性豁免(2026-11-02 clippy 清理):契约声明 `-> impl Future + Send`,async fn 语法表达不了 `+ Send`
-    #[allow(clippy::manual_async_fn)]
-    fn htod_sync(
-        &mut self,
-        dtype: Dtype,
-        shape: &Shape,
-        src: &[u8],
-        name: &str,
-    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
-        async move {
-            let b = self.inner.htod_async(dtype, shape, src, name).await?;
-            let mut ev = Vec::new();
-            let class = self.ctx().class;
-            self.note_birth(&b, src.len(), class, name, &mut ev);
-            self.send_events(&ev, &[], &[])?;
-            Ok(b)
-        }
-    }
-
-    // 结构性豁免(2026-11-02 clippy 清理):契约声明 `-> impl Future + Send`,async fn 语法表达不了 `+ Send`
+    /// **记账唯一实体**：`htod_sync` / `htod_async` 由 trait 默认转到本口
+    /// （两档只差落点流）—— **不写两个同名记账体**（2026-12-18 用户裁决：
+    /// 一模一样的东西不留两个名字，别名一律删）。
     #[allow(clippy::manual_async_fn)]
     fn htod_on(
+
+
         &mut self,
         stream: UpStream,
         dtype: Dtype,
@@ -1557,38 +1542,6 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         from: UpStream,
     ) -> impl Future<Output = Result<(), ModelError>> + Send {
         self.inner.fence_streams(from)
-    }
-
-    #[allow(clippy::manual_async_fn)]
-    fn htod_async(
-        &mut self,
-        dtype: Dtype,
-        shape: &Shape,
-        src: &[u8],
-        name: &str,
-    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
-        // ⚠️ 与 `htod_sync` **同一记账体**：`note_birth` 是引擎账的"块出生"，
-        // 漏了它 ⇒ 该块从未进账 ⇒ 之后 free 报"幽灵归还/未登记"（2026-12-18 实测）。
-        // 两档只差**落点流**，记账面必须逐字相同。
-        async move {
-            let b = self.inner.htod_async(dtype, shape, src, name).await?;
-            let mut ev = Vec::new();
-            let class = self.ctx().class;
-            self.note_birth(&b, src.len(), class, name, &mut ev);
-            self.send_events(&ev, &[], &[])?;
-            Ok(b)
-        }
-    }
-
-    fn upload_pinned_async(
-        &mut self,
-        buf: Box<dyn PinnedRegion + Send>,
-        dst: &Bytes,
-        offset_bytes: usize,
-        len_bytes: usize,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send {
-        self.inner
-            .upload_pinned_async(buf, dst, offset_bytes, len_bytes)
     }
 
 
@@ -1788,16 +1741,6 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
             .upload_pinned_on(stream, buf, dst, offset_bytes, len_bytes)
     }
 
-    fn upload_pinned(
-        &mut self,
-        buf: Box<dyn PinnedRegion + Send>,
-        dst: &Bytes,
-        offset_bytes: usize,
-        len_bytes: usize,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send {
-        // ⚠️ 主流档（COMPUTE）：**不是** `_async` 的别名 —— 落点流不同。
-        self.inner.upload_pinned(buf, dst, offset_bytes, len_bytes)
-    }
 
     fn write_block_f32(
         &mut self,
