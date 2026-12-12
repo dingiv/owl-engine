@@ -689,7 +689,7 @@ async fn step_ledger_is_named(client: &mut GpuClient) {
         .expect("alloc 带名");
     let src = vec![1.0f32; elems];
     let _h = client
-        .htod(Dtype::F32, &Shape::from(vec![elems]), &le_f32(&src), H_NAME)
+        .htod_async(Dtype::F32, &Shape::from(vec![elems]), &le_f32(&src), H_NAME)
         .await
         .expect("htod 带名");
     let rep = client.ledger_report(16).await.expect("ledger_report 查询");

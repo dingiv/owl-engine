@@ -132,7 +132,7 @@ async fn seed(face: &mut CpuFace, ps: &[PieceSpec], slot: u32, seed: u8) {
             .map(|i| seed.wrapping_add(i as u8))
             .collect();
         let lease: Box<dyn PinnedRegion + Send> = Box::new(HeapRegion(pat));
-        face.upload_pinned(
+        face.upload_pinned_async(
             lease,
             &p.buf,
             slot as usize * p.stride_bytes,

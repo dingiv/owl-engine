@@ -202,7 +202,7 @@ async fn set_hdr_slots(
 ) -> Result<(), ModelError> {
     let mut pin = client.alloc_pinned(HDR, "arb:hdr").await?;
     pin.slice_bytes_mut()[..HDR].copy_from_slice(&hdr_bytes_slots(produced, consumed, n_slots));
-    client.upload_pinned(pin, staging, 0, HDR).await?;
+    client.upload_pinned_async(pin, staging, 0, HDR).await?;
     client.sync().await
 }
 
@@ -492,7 +492,7 @@ async fn run_case(
     let payload_bytes = memset_pattern(dt, n_elems);
 
     let payload_a = a
-        .htod(
+        .htod_async(
             dt,
             &Shape::from(vec![n_elems]),
             &payload_bytes,
@@ -501,7 +501,7 @@ async fn run_case(
         .await
         .expect("A payload htod");
     let payload_b = b
-        .htod(
+        .htod_async(
             dt,
             &Shape::from(vec![n_elems]),
             &payload_bytes,

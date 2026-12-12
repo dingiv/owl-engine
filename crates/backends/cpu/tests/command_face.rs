@@ -144,7 +144,7 @@ async fn htod_streams_are_explicit() {
     let (mut f, log) = RecFace::new();
     let data = vec![0u8; 8];
     let _ = f
-        .htod(Dtype::F16, &vec![4], &data, "batch")
+        .htod_async(Dtype::F16, &vec![4], &data, "batch")
         .await
         .expect("htod");
     let _ = f
@@ -275,7 +275,7 @@ async fn exec_batch_keeps_order_and_reports_errors() {
 async fn htod_rejects_dtype_byte_mismatch() {
     let (mut f, _log) = RecFace::new();
     let e = f
-        .htod(Dtype::F32, &vec![4], &[0u8; 8], "bad")
+        .htod_async(Dtype::F32, &vec![4], &[0u8; 8], "bad")
         .await
         .expect_err("4×F32=16B > 8B ⇒ 必须 Err");
     let s = format!("{e}");

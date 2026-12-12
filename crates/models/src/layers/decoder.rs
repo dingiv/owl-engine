@@ -447,7 +447,7 @@ mod tests {
                 d.copy_from_slice(&((round * 1000 + i % 1000) as f32).to_le_bytes());
             }
             eprintln!("[probe] round {round}: upload...");
-            gpu.upload_pinned(lease, &b, 0, elems * 4)
+            gpu.upload_pinned_async(lease, &b, 0, elems * 4)
                 .await
                 .expect("upload_pinned");
             eprintln!("[probe] round {round}: dtoh...");

@@ -47,7 +47,7 @@ async fn dma_microbench() {
         let mut lease = owl_iface::alloc_pinned!(client, MB).await.expect("pinned");
         lease.slice_bytes_mut().copy_from_slice(&src);
         client
-            .upload_pinned(lease, &dst, 0, MB)
+            .upload_pinned_async(lease, &dst, 0, MB)
             .await
             .expect("upload");
     }

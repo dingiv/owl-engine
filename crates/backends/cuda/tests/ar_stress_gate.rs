@@ -97,7 +97,7 @@ async fn write_hdr_full(
 ) -> Result<(), ModelError> {
     let mut pin = client.alloc_pinned(HDR, tag).await?;
     pin.slice_bytes_mut()[..HDR].copy_from_slice(&hdr_bytes_full(produced, consumed, slot_bytes));
-    client.upload_pinned(pin, staging, 0, HDR).await?;
+    client.upload_pinned_async(pin, staging, 0, HDR).await?;
     client.sync().await
 }
 
@@ -110,7 +110,7 @@ async fn write_hdr_at(
 ) -> Result<(), ModelError> {
     let mut pin = client.alloc_pinned(HDR, tag).await?;
     pin.slice_bytes_mut()[..HDR].copy_from_slice(&hdr_bytes_at(produced, consumed));
-    client.upload_pinned(pin, staging, 0, HDR).await?;
+    client.upload_pinned_async(pin, staging, 0, HDR).await?;
     client.sync().await
 }
 
@@ -175,7 +175,7 @@ fn host_ref(a: &[u8], b: &[u8], dt: Dtype) -> Vec<u8> {
 async fn write_hdr(client: &mut GpuClient, staging: &Bytes, tag: &str) -> Result<(), ModelError> {
     let mut pin = client.alloc_pinned(HDR, tag).await?;
     pin.slice_bytes_mut()[..HDR].copy_from_slice(&hdr_bytes());
-    client.upload_pinned(pin, staging, 0, HDR).await?;
+    client.upload_pinned_async(pin, staging, 0, HDR).await?;
     client.sync().await
 }
 
@@ -188,7 +188,7 @@ async fn reset_payload(
     let n = data.len();
     let mut pin = client.alloc_pinned(n, tag).await?;
     pin.slice_bytes_mut()[..n].copy_from_slice(data);
-    client.upload_pinned(pin, b, 0, n).await?;
+    client.upload_pinned_async(pin, b, 0, n).await?;
     client.sync().await
 }
 
@@ -304,11 +304,11 @@ async fn ar_stress() {
     let b_bytes = from_f32(&lcg_vec(n_elems, 0x5A5A_9876), dt);
     let want = host_ref(&a_bytes, &b_bytes, dt);
     let payload_a = a
-        .htod(dt, &Shape::from(vec![n_elems]), &a_bytes, "st:payload-a")
+        .htod_async(dt, &Shape::from(vec![n_elems]), &a_bytes, "st:payload-a")
         .await
         .expect("A htod");
     let payload_b = b
-        .htod(dt, &Shape::from(vec![n_elems]), &b_bytes, "st:payload-b")
+        .htod_async(dt, &Shape::from(vec![n_elems]), &b_bytes, "st:payload-b")
         .await
         .expect("B htod");
 
@@ -458,11 +458,11 @@ async fn ar_stress_graph() {
     let a_bytes = from_f32(&lcg_vec(n, 0x1357_9BDF), dt);
     let b_bytes = from_f32(&lcg_vec(n, 0x2468_ACE0), dt);
     let payload_a = a
-        .htod(dt, &Shape::from(vec![n]), &a_bytes, "sg:pl-a")
+        .htod_async(dt, &Shape::from(vec![n]), &a_bytes, "sg:pl-a")
         .await
         .expect("A htod");
     let payload_b = b
-        .htod(dt, &Shape::from(vec![n]), &b_bytes, "sg:pl-b")
+        .htod_async(dt, &Shape::from(vec![n]), &b_bytes, "sg:pl-b")
         .await
         .expect("B htod");
 
@@ -624,11 +624,11 @@ async fn ce_sm_overlap_probe() {
     let a_bytes = from_f32(&lcg_vec(n, 0x0BAD_F00D), dt);
     let b_bytes = from_f32(&lcg_vec(n, 0xFEED_FACE), dt);
     let payload_a = a
-        .htod(dt, &Shape::from(vec![n]), &a_bytes, "ov:pl-a")
+        .htod_async(dt, &Shape::from(vec![n]), &a_bytes, "ov:pl-a")
         .await
         .expect("A htod");
     let payload_b = b
-        .htod(dt, &Shape::from(vec![n]), &b_bytes, "ov:pl-b")
+        .htod_async(dt, &Shape::from(vec![n]), &b_bytes, "ov:pl-b")
         .await
         .expect("B htod");
 
@@ -792,11 +792,11 @@ async fn push_graph_overlap_probe() {
     let n = bytes / 2;
     let payload_bytes = vec![0u8; bytes];
     let payload_a = a
-        .htod(dt, &Shape::from(vec![n]), &payload_bytes, "ovlp:pl-a")
+        .htod_async(dt, &Shape::from(vec![n]), &payload_bytes, "ovlp:pl-a")
         .await
         .expect("A htod");
     let payload_b = b
-        .htod(dt, &Shape::from(vec![n]), &payload_bytes, "ovlp:pl-b")
+        .htod_async(dt, &Shape::from(vec![n]), &payload_bytes, "ovlp:pl-b")
         .await
         .expect("B htod");
 

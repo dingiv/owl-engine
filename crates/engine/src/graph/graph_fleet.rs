@@ -3204,7 +3204,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let raw: Vec<u8> = ids.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect();
         Ok(session
             .face_mut()
-            .htod(Dtype::F32, &vec![ids.len()], &raw, "qwen4.draft_head_map")
+            .htod_async(Dtype::F32, &vec![ids.len()], &raw, "qwen4.draft_head_map")
             .await?)
     }
 
@@ -3319,7 +3319,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 单槽区间常量块（`expert_gguf_gemm` 的 off = {0,1}）
             let off = session
                 .face_mut()
-                .htod(
+                .htod_async(
                     Dtype::F32,
                     &vec![2],
                     &[0.0f32, 1.0]

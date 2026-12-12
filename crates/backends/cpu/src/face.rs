@@ -16,7 +16,7 @@
 
 use crate::ops;
 use crate::value::Value;
-use owl_iface::contract::Shape;
+use owl_iface::contract::{Shape, UpStream};
 use owl_iface::contract::{
     Arg, BlockLedgerRow, Bytes, DeviceClient, Dtype, GraphId, KernelSource, LaunchMsg, ModelError,
     UpChunk,
@@ -627,7 +627,7 @@ impl DeviceClient for CpuFace {
                 // CPU 面无流:承载点即"落地",流选择无语义(不是静默丢弃 ——
                 // 上游两条路径最终都落到同一同步拷贝)
                 let _ = stream;
-                Ok(Outcome::Buf(self.htod(dtype, &shape, &src, &name).await?))
+                Ok(Outcome::Buf(self.htod_on(UpStream::Compute, dtype, &shape, &src, &name).await?))
             }
             C::Dtoh {
                 id,
@@ -895,8 +895,12 @@ impl DeviceClient for CpuFace {
     }
 
     /// 装载(host 字节 → f32 值块);`_name` 同 [`CpuFace::alloc`](有意不存)。
-    async fn htod(
+    ///
+    /// **唯一实体**在 `htod_on`（CPU 面无流概念 ⇒ 流参数无语义）；
+    /// `htod_sync` / `htod_async` 由 trait 默认转到本口 —— **不写别名实现**。
+    async fn htod_on(
         &mut self,
+        _stream: UpStream,
         dtype: Dtype,
         shape: &Shape,
         src: &[u8],
@@ -1146,8 +1150,11 @@ impl DeviceClient for CpuFace {
         Ok(Bytes::new(id, msg.out_elems, dtype, rank))
     }
 
-    async fn upload_pinned(
+    /// **唯一实体**（CPU 面无流概念 ⇒ 流参数无语义）；`upload_pinned_sync` /
+    /// `upload_pinned_async` 由 trait 默认转到本口 —— **不写别名实现**。
+    async fn upload_pinned_on(
         &mut self,
+        _stream: UpStream,
         buf: Box<dyn owl_iface::contract::PinnedRegion + Send>,
         dst: &Bytes,
         offset_bytes: usize,
@@ -1200,7 +1207,7 @@ impl DeviceClient for CpuFace {
         self.capture_guard("upload_and_launch")?;
         let __t = std::time::Instant::now();
         for c in chunks {
-            self.upload_pinned(c.lease, dst, c.offset_bytes, c.len_bytes)
+            self.upload_pinned_on(UpStream::Compute, c.lease, dst, c.offset_bytes, c.len_bytes)
                 .await?;
         }
         let r = self.launch(msg).await;
@@ -1437,7 +1444,7 @@ mod tests {
         assert!(f.graph_end().await.is_err(), "空捕获窗响亮拒");
         assert!(f.graph_begin().await.is_err(), "不可嵌套捕获");
         assert!(
-            f.htod(Dtype::F32, &vec![1], &[0u8; 4], "t").await.is_err(),
+            f.htod_async(Dtype::F32, &vec![1], &[0u8; 4], "t").await.is_err(),
             "窗内禁 htod(与 GPU 同律)"
         );
         assert!(f.sync().await.is_err(), "窗内禁 sync");

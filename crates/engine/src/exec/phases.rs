@@ -595,7 +595,7 @@ async fn broadcast_vlm_from_peer<D: DeviceClient>(
             .graphs
             .session
             .face_mut()
-            .htod(dtype, &Shape::from(shape.clone()), &host, "vlm.merged.peer")
+            .htod_async(dtype, &Shape::from(shape.clone()), &host, "vlm.merged.peer")
             .await?;
         let dst_leaf = owl_models::TensorOps::of_block(dst.id, dtype, shape);
         Some((dst, Vec::new(), dst_leaf))

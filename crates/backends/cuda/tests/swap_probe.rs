@@ -129,7 +129,7 @@ async fn swap_out_then_in_is_byte_exact() {
             .expect("pinned");
         lease.slice_bytes_mut()[..data.len()].copy_from_slice(data);
         client
-            .upload_pinned(lease, &src, off, data.len())
+            .upload_pinned_async(lease, &src, off, data.len())
             .await
             .expect("upload");
     }

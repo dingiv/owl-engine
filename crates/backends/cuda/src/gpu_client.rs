@@ -783,23 +783,6 @@ impl DeviceClient for GpuClient {
         .await
     }
 
-    async fn upload_pinned(
-        &mut self,
-        buf: Box<dyn owl_iface::contract::PinnedRegion + Send>,
-        dst: &Bytes,
-        offset_bytes: usize,
-        len_bytes: usize,
-    ) -> Result<(), ModelError> {
-        self.upload_pinned_on(
-            owl_iface::contract::UpStream::H2d,
-            buf,
-            dst,
-            offset_bytes,
-            len_bytes,
-        )
-        .await
-    }
-
     /// **跨流依赖栅栏**（2026-12-18；见 `owl_iface::contract::UpStream` 的律）。
     ///
     /// 语义 = `from` 流记事件 → 其余流 `waitEvent`：**设备端排队、零 host 阻塞**，

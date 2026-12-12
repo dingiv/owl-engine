@@ -223,7 +223,7 @@ async fn init_staging_header<D: DeviceClient>(
     let mut pin = face.alloc_pinned(n, tag).await?;
     // ⚠️ 租约是**池化区域**(容量 ≥ 请求)⇒ 只写前 n 字节
     pin.slice_bytes_mut()[..n].copy_from_slice(&staging_header_bytes(layout));
-    face.upload_pinned(pin, own, 0, n).await?;
+    face.upload_pinned_async(pin, own, 0, n).await?;
     face.sync().await
 }
 
@@ -1202,7 +1202,7 @@ async fn handshake_staging(
                     ModelError::Msg(format!("TP host f8 quant scratch 分配失败(rank0):{e}"))
                 })?;
             let d = face0
-                .htod(
+                .htod_async(
                     Dtype::U8,
                     &Shape::from(vec![owl_cuda::comm::ar::HEADER_BYTES as usize]),
                     &staging_header_bytes(StagingLayout::new(0, 1)),
@@ -1228,7 +1228,7 @@ async fn handshake_staging(
                     ModelError::Msg(format!("TP host f8 quant scratch 分配失败(rank1):{e}"))
                 })?;
             let d = face1
-                .htod(
+                .htod_async(
                     Dtype::U8,
                     &Shape::from(vec![owl_cuda::comm::ar::HEADER_BYTES as usize]),
                     &staging_header_bytes(StagingLayout::new(0, 1)),

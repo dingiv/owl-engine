@@ -210,7 +210,7 @@ async fn body(oa: usize, ob: usize, dir: PathBuf) {
     let pattern: [f32; 4] = [1.5, -2.25, 3.125, 42.0];
     let mut f0 = tp.face_clone(0).expect("face0");
     let src = f0
-        .htod(
+        .htod_async(
             Dtype::F32,
             &Shape::from(vec![4]),
             &le_f32(&pattern),

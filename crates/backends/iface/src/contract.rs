@@ -132,7 +132,7 @@ macro_rules! alloc_uninit {
 #[macro_export]
 macro_rules! htod {
     ($f:expr, $dtype:expr, $shape:expr, $bytes:expr) => {
-        $f.htod(
+        $f.htod_async(
             $dtype,
             $shape,
             $bytes,
@@ -447,6 +447,38 @@ pub trait Connector: Send + 'static {
 ///    消费前必须 [`DeviceClient::fence_streams`]`(UpStream::H2d)`，
 ///    或依赖 server 的**自动序**（见下）——但自动序不是"可以不写"的理由，
 ///    它是**兜底**：捕获窗、跨 rank 面等无法插事件处会**响亮拒**。
+///
+/// # 命名律（用户裁决 2026-12-18；**比任何文档都硬**）
+///
+/// **名字必须写出落点流的序语义**，因为"忘记建序"这个错误在代码里看不出来：
+///
+/// | 落点 | 命名 | 例 |
+/// |---|---|---|
+/// | **COMPUTE（主链）** | **不带后缀** | `write_block_f32` |
+/// | **H2D 家族（同内容两落点）** | **两档都带后缀** | `htod_sync`/`htod_async` · `upload_pinned_sync`/`upload_pinned_async` |
+/// | **其余非 COMPUTE（AUX/…）** | **带 `_async`** | `upload_pinned_async` |
+///
+/// * **H2D 家族是唯一带 `_sync` 的**（用户裁决 2026-12-18）：旧名 `htod` 只说
+///   方向、不说序，而 H2D 恰好是另一条流的名字 —— 名字在骗人 ⇒ 拆成
+///   `htod_sync`（主流 COMPUTE）；**旧的 `htod` 语义整体 = `htod_async`
+///   （H2d 异步），老调用点一律改名过去、行为不变**。
+/// * **见到 `_sync` = 主流**（与消费同流、结构上不可能错）；
+///   **见到 `_async` = 必须自己建序**（[`DeviceClient::fence_streams`]）。
+/// * 其余主流口**不带后缀**（`write_block_f32` 等）——主流即同步语义；
+/// * **不留裸名、不写别名**（用户裁决 2026-12-18）：旧 `upload_pinned`/`htod`
+///   的语义都是异步 ⇒ 它们叫 `*_async`；`*_sync` 是**新档**（同名不同义 = 两套
+///   规范，禁）。后端**只实现 `*_on(stream, …)`** 这一个实体，两档命名由
+///   trait 默认给出 —— 一模一样的东西不留两个实现。
+/// * 显式选流的底层口（`htod_on`/`upload_pinned_on`/`write_*_on`）保留，
+///   但**不是**首选写法。改名**不改语义**：老调用点全部落到 `_async` 档。
+///
+/// # 为什么不靠"提醒"而靠改名
+///
+/// 同一条竞态在本仓出现过三次（见 `docs/devlog/dev/stream-order-law-2026-12-18.md`），
+/// 每次都是"调用点看着没问题"：`upload_pinned(...).await?; launch(...)` —— 名字
+/// 里没有半个字提示"这是另一条流"。改名后同一行变成
+/// `upload_pinned_async(...).await?;`（**必须** fence）或
+/// `upload_pinned(...)`（同流、什么都不用做），错误在**读代码时**就露出来。
 ///
 /// # 为什么会写这条律（2026-12-18 定谳）
 ///
@@ -770,10 +802,36 @@ pub trait DeviceClient: Send {
             .into_buf("alloc_uninit")
         }
     }
-    /// host 数据入块(H2D 流异步拷贝 + finish 回调携 ack):**回执即数据
-    /// 落地**,后续 launch 跨流读安全(顺序语义,见 trait 级文档)。
-    /// `name` 同 [`DeviceClient::alloc`](h2d 落地也是一次块出生)。
-    fn htod(
+    /// host 数据入块，**主流（COMPUTE）**—— **新档**；旧的 `htod` 语义整体
+    /// 平移到了 [`Self::htod_async`]（H2d 异步），老调用点行为不变。
+    ///
+    /// 落 COMPUTE = 与消费它的发射**同流 FIFO** ⇒ 「写完才算」由硬件给出，
+    /// 跨流竞态在结构上不存在（装载期/参数面/图输入槽一律用本口）。
+    /// **名字带 `_sync` 是刻意的**：它属于 H2D 家族（`htod_sync`/`htod_async`），
+    /// 两档都带后缀 ⇒ 一眼能分出「这是同步那档、不可能错」。
+    /// `name` 同 [`DeviceClient::alloc`]（htod 落地也是一次块出生）。
+    fn htod_sync(
+        &mut self,
+        dtype: Dtype,
+        shape: &Shape,
+        src: &[u8],
+        name: &str,
+    ) -> impl Future<Output = Result<Bytes, ModelError>> + Send {
+        self.htod_on(UpStream::Compute, dtype, shape, src, name)
+    }
+
+    /// host 数据入块，**异步（H2d 批量面）**：只保证**已入队**，消费前必须
+    /// [`Self::fence_streams`]`(UpStream::H2d)`（或有 server 自动序兜底）。
+    ///
+    /// **命名律（2026-12-18，用户裁决）**：
+    /// * 走 **COMPUTE 主链**的口 = **不带后缀**（`htod` / `upload_pinned`），
+    ///   拿起来就能用、不可能错；
+    /// * **凡不在 COMPUTE 流上的写/搬运口一律加 `_async`**（`htod_async` /
+    ///   `upload_pinned_async`）—— 名字本身就是"这里要自己建序"的告示；
+    /// * **只有 H2D 这一类**额外提供显式对 [`Self::h2d_sync`] / [`Self::h2d_async`]
+    ///   —— 它是唯一"同内容、两落点"的家族，名字里带 `h2d` 最不容易看错；
+    /// * 其它口不加 `_sync` 后缀（主流即同步语义，默认就是对的）。
+    fn htod_async(
         &mut self,
         dtype: Dtype,
         shape: &Shape,
@@ -1327,11 +1385,55 @@ pub trait DeviceClient: Send {
         async move { Ok((0, 0)) }
     }
 
-    /// pinned 租约上载(**异步语义**,F5 尾批):**提交即回执 —— 只保证已入队**,
+    /// pinned 租约上载（**异步语义 = [`Self::upload_pinned_async`]** 的历史别名；
+    /// 新代码请用带后缀的名字，一眼能看出要不要建序）。
+    ///
+    /// 语义：**提交即回执 —— 只保证已入队**,
     /// 不保证落地。消费方见 [`UpStream`] 的**跨流依赖律**:
     /// 落 `Compute` = 与消费同流(推荐);落 `H2d` = 必须
     /// [`Self::fence_streams`]`(H2d)` 或依赖 server 自动序(捕获期会拒)。
     /// 租约所有权移入 server,完成回调归还池。在途块数调用方自限(防码头膨胀)。
+    /// pinned 租约上载，**主流（COMPUTE）**——**新档**；旧的 `upload_pinned` 语义
+    /// 整体平移到了 [`Self::upload_pinned_async`]（H2d 异步），老调用点行为不变。
+    ///
+    /// 落 COMPUTE = 与消费它的发射**同流 FIFO** ⇒ 「搬完才算」由硬件给出，
+    /// 跨流竞态在结构上不可能（零事件零栅栏）。装载/换页/任何"搬完马上算"
+    /// 的场合**一律用本口**。名字带 `_sync` 与 [`Self::htod_sync`] 对称
+    /// （两者同属"H2D 家族"：同一份内容、两种落点）。
+    ///
+    /// ⚠️ **不保留裸名 `upload_pinned`**：同名不同义 = 两套规范（用户裁决：
+    /// 旧名的语义已经是异步，不能把旧名挪给新语义）。
+    fn upload_pinned_sync(
+        &mut self,
+        buf: Box<dyn PinnedRegion + Send>,
+        dst: &Bytes,
+        offset_bytes: usize,
+        len_bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        self.upload_pinned_on(UpStream::Compute, buf, dst, offset_bytes, len_bytes)
+    }
+
+    /// pinned 租约上载，**异步（H2d 批量面）**：**提交即回执 —— 只保证已入队**。
+    /// 消费前必须 [`Self::fence_streams`]`(UpStream::H2d)`（或依赖 server 自动序）。
+    ///
+    /// 只有真要"搬运与计算**并行**"时才用（换页预取 / 大权重流式装载与上一段
+    /// 计算重叠）；其余一律用不带后缀的 [`Self::upload_pinned`]。
+    fn upload_pinned_async(
+        &mut self,
+        buf: Box<dyn PinnedRegion + Send>,
+        dst: &Bytes,
+        offset_bytes: usize,
+        len_bytes: usize,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        self.upload_pinned_on(UpStream::H2d, buf, dst, offset_bytes, len_bytes)
+    }
+
     /// 上传租约:buf 所有权移入,DMA/拷贝到 dst+offset_elems;
     /// buf 由后端回收(页锁池/释放)。默认 = 不支持。
     /// [`Self::upload_pinned`] 的**流可选**版(2026-10-17;参数面走 Compute)
@@ -1346,21 +1448,9 @@ pub trait DeviceClient: Send {
     where
         Self: Sized,
     {
-        self.upload_pinned(buf, dst, offset_bytes, len_bytes)
+        self.upload_pinned_async(buf, dst, offset_bytes, len_bytes)
     }
 
-    fn upload_pinned(
-        &mut self,
-        _buf: Box<dyn PinnedRegion + Send>,
-        _dst: &Bytes,
-        _offset_bytes: usize,
-        _len_bytes: usize,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send
-    where
-        Self: Sized,
-    {
-        async { Err(ModelError::Msg("upload_pinned: 此后端未实现".into())) }
-    }
 
     /// 块内分块写入(流式装载,2026-09-26):向已 alloc 的块在
     /// offset_elems 处写入 data —— 大张量 128MB 分块流式上传的执行面,

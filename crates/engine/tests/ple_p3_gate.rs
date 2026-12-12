@@ -86,13 +86,13 @@ fn f32_values(bytes: &[u8]) -> Vec<f32> {
 }
 
 async fn upload_f16(c: &mut GpuClient, shape: Vec<usize>, v: &[f32], name: &str) -> Bytes {
-    c.htod(Dtype::F16, &Shape::from(shape), &f16_bytes(v), name)
+    c.htod_async(Dtype::F16, &Shape::from(shape), &f16_bytes(v), name)
         .await
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 async fn upload_f32(c: &mut GpuClient, shape: Vec<usize>, v: &[f32], name: &str) -> Bytes {
-    c.htod(Dtype::F32, &Shape::from(shape), &f32_bytes(v), name)
+    c.htod_async(Dtype::F32, &Shape::from(shape), &f32_bytes(v), name)
         .await
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
