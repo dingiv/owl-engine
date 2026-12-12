@@ -259,7 +259,7 @@ async fn forwarded_births_are_hooked() {
         .await
         .expect("alloc_uninit");
     let h = dev
-        .htod(Dtype::F32, &Shape::from(vec![4]), &[0u8; 16], "fwd.htod")
+        .htod_async(Dtype::F32, &Shape::from(vec![4]), &[0u8; 16], "fwd.htod")
         .await
         .expect("htod");
     {
@@ -497,7 +497,7 @@ impl DeviceClient for StubFace {
                 src,
                 name,
                 ..
-            } => Ok(Outcome::Buf(self.htod(dtype, &shape, &src, &name).await?)),
+            } => Ok(Outcome::Buf(self.htod_async(dtype, &shape, &src, &name).await?)),
             C::Dtoh { want_bytes, .. } => Ok(Outcome::Bytes(vec![0u8; want_bytes])),
             C::CopyBlock { .. } => Err(owl_iface::contract::ModelError::Msg(
                 "StubFace: CopyBlock 未实现(仅测试替身)".into(),
@@ -622,7 +622,7 @@ impl DeviceClient for StubFace {
         }
         Ok(())
     }
-    async fn htod(
+    async fn htod_async(
         &mut self,
         dtype: Dtype,
         _shape: &Shape,

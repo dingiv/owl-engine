@@ -130,7 +130,7 @@ mod tests {
         let pat: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
         let mut lease = face.alloc_pinned(n, "t").await.expect("pinned 租约");
         lease.slice_bytes_mut()[..n].copy_from_slice(&pat);
-        face.upload_pinned(lease, &b, 0, n)
+        face.upload_pinned_async(lease, &b, 0, n)
             .await
             .expect("upload_pinned");
         face.sync().await.expect("sync");

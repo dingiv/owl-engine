@@ -291,7 +291,7 @@ impl Memory {
         aux.extend_from_slice(&sin);
         let face = device.dev.graphs.session.face_mut();
         let aux_b = face
-            .htod(Dtype::U8, &vec![aux_len], &aux, "kvmem.index.aux")
+            .htod_async(Dtype::U8, &vec![aux_len], &aux, "kvmem.index.aux")
             .await?;
         let out_b = match face
             .alloc_uninit(Dtype::F16, out_elems, "kvmem.index.mean_k")

@@ -71,7 +71,7 @@ async fn put_f16(f: &mut CpuFace, b: &Bytes, vals: &[f32]) {
     let src = f16_bytes(vals);
     let mut lease = f.alloc_pinned(src.len(), "t").await.expect("租约");
     lease.slice_bytes_mut()[..src.len()].copy_from_slice(&src);
-    f.upload_pinned(lease, b, 0, src.len()).await.expect("上传");
+    f.upload_pinned_async(lease, b, 0, src.len()).await.expect("上传");
 }
 
 /// 以**声明 dtype 字节**收割整块(F16)。

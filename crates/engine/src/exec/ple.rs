@@ -196,7 +196,7 @@ impl PleRuntime {
             .flat_map(|r| (*r as u32).to_le_bytes())
             .collect();
         let ids = face
-            .htod(
+            .htod_async(
                 Dtype::U32,
                 &Shape::from(vec![rows_to_probe.len()]),
                 &ids_bytes,
@@ -374,7 +374,7 @@ impl PleRuntime {
         }
         let ids_bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
         let ids = face
-            .htod(Dtype::U32, &Shape::from(vec![n_ids]), &ids_bytes, "ple.ids")
+            .htod_async(Dtype::U32, &Shape::from(vec![n_ids]), &ids_bytes, "ple.ids")
             .await?;
         let block = self
             .table

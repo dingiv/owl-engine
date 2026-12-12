@@ -332,11 +332,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // ① 设备缓冲（q/mk 逐层复用 ⇒ 一次分配、16 次 in-place 上传）
         let q_bytes: Vec<u8> = vec![0u8; w * hq * dim * 2];
         let q_b = face_dev
-            .htod(Dtype::F16, &vec![w * hq * dim], &q_bytes, "kvscore.q")
+            .htod_async(Dtype::F16, &vec![w * hq * dim], &q_bytes, "kvscore.q")
             .await?;
         let mk_bytes: Vec<u8> = vec![0u8; nb * kv_heads * dim * 2];
         let mk_b = face_dev
-            .htod(
+            .htod_async(
                 Dtype::F16,
                 &vec![nb * kv_heads * dim],
                 &mk_bytes,
@@ -349,7 +349,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             gqa_bytes.extend_from_slice(&v.to_le_bytes());
         }
         let gqa_b = face_dev
-            .htod(Dtype::U32, &vec![gqa_u32.len()], &gqa_bytes, "kvscore.gqa")
+            .htod_async(Dtype::U32, &vec![gqa_u32.len()], &gqa_bytes, "kvscore.gqa")
             .await?;
         let z_b = face_dev
             .alloc_uninit(Dtype::F16, w * hq * nb, "kvscore.z")
@@ -359,7 +359,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             .await?;
         let out_bytes = vec![0u8; nb * 4];
         let out_b = face_dev
-            .htod(Dtype::F32, &vec![nb], &out_bytes, "kvscore.out")
+            .htod_async(Dtype::F32, &vec![nb], &out_bytes, "kvscore.out")
             .await?;
 
         let run: Result<()> = async {

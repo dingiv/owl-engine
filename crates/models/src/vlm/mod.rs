@@ -1920,7 +1920,7 @@ mod tests {
                         .expect("pinned");
                     lease.slice_bytes_mut()[..len * 2]
                         .copy_from_slice(&big[off * 2..(off + len) * 2]);
-                    gpu.upload_pinned(lease, &blk, off * 2, len * 2)
+                    gpu.upload_pinned_async(lease, &blk, off * 2, len * 2)
                         .await
                         .expect("upload");
                     off += len;
@@ -1950,7 +1950,7 @@ mod tests {
                     let mut lease = owl_iface::alloc_pinned!(f, len * 2).await.expect("pinned");
                     lease.slice_bytes_mut()[..len * 2]
                         .copy_from_slice(&src[off * 2..(off + len) * 2]);
-                    f.upload_pinned(lease, &blk, off * 2, len * 2)
+                    f.upload_pinned_async(lease, &blk, off * 2, len * 2)
                         .await
                         .expect("upload");
                     off += len;

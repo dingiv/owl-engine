@@ -627,7 +627,7 @@ impl DeviceClient for CpuFace {
                 // CPU 面无流:承载点即"落地",流选择无语义(不是静默丢弃 ——
                 // 上游两条路径最终都落到同一同步拷贝)
                 let _ = stream;
-                Ok(Outcome::Buf(self.htod(dtype, &shape, &src, &name).await?))
+                Ok(Outcome::Buf(self.htod_async(dtype, &shape, &src, &name).await?))
             }
             C::Dtoh {
                 id,
@@ -895,7 +895,10 @@ impl DeviceClient for CpuFace {
     }
 
     /// 装载(host 字节 → f32 值块);`_name` 同 [`CpuFace::alloc`](有意不存)。
-    async fn htod(
+    ///
+    /// CPU 面无流概念 ⇒ 本实现**同时**服务 `htod_sync` / `htod_async`（trait 默认的
+    /// `htod_sync` = `htod_on(Compute)`，而 `htod_on` 默认退化为本口）。
+    async fn htod_async(
         &mut self,
         dtype: Dtype,
         shape: &Shape,
@@ -917,6 +920,17 @@ impl DeviceClient for CpuFace {
             dtype,
             shape.len() as u8,
         ))
+    }
+
+    /// 主流档（`htod_sync`）：CPU 面**无流概念** ⇒ 与异步档逐字同体。
+    async fn htod_sync(
+        &mut self,
+        dtype: Dtype,
+        shape: &Shape,
+        src: &[u8],
+        name: &str,
+    ) -> Result<Bytes, ModelError> {
+        self.htod_async(dtype, shape, src, name).await
     }
 
     /// 归还(记账面覆写;见 [`CpuFace::freed_ids`])—— **不焚数据**:
@@ -1146,7 +1160,7 @@ impl DeviceClient for CpuFace {
         Ok(Bytes::new(id, msg.out_elems, dtype, rank))
     }
 
-    async fn upload_pinned(
+    async fn upload_pinned_async(
         &mut self,
         buf: Box<dyn owl_iface::contract::PinnedRegion + Send>,
         dst: &Bytes,
@@ -1180,6 +1194,18 @@ impl DeviceClient for CpuFace {
         Ok(())
     }
 
+    /// 主流档（`upload_pinned`）：CPU 面无流概念 ⇒ 与异步档逐字同体。
+    async fn upload_pinned(
+        &mut self,
+        buf: Box<dyn owl_iface::contract::PinnedRegion + Send>,
+        dst: &Bytes,
+        offset_bytes: usize,
+        len_bytes: usize,
+    ) -> Result<(), ModelError> {
+        self.upload_pinned_async(buf, dst, offset_bytes, len_bytes)
+            .await
+    }
+
     /// pinned 租约**池化发放**(覆盖默认 `HeapRegion(vec![0u8; n])`:复用热缓冲)。
     async fn alloc_pinned(
         &mut self,
@@ -1200,7 +1226,7 @@ impl DeviceClient for CpuFace {
         self.capture_guard("upload_and_launch")?;
         let __t = std::time::Instant::now();
         for c in chunks {
-            self.upload_pinned(c.lease, dst, c.offset_bytes, c.len_bytes)
+            self.upload_pinned_async(c.lease, dst, c.offset_bytes, c.len_bytes)
                 .await?;
         }
         let r = self.launch(msg).await;
@@ -1437,7 +1463,7 @@ mod tests {
         assert!(f.graph_end().await.is_err(), "空捕获窗响亮拒");
         assert!(f.graph_begin().await.is_err(), "不可嵌套捕获");
         assert!(
-            f.htod(Dtype::F32, &vec![1], &[0u8; 4], "t").await.is_err(),
+            f.htod_async(Dtype::F32, &vec![1], &[0u8; 4], "t").await.is_err(),
             "窗内禁 htod(与 GPU 同律)"
         );
         assert!(f.sync().await.is_err(), "窗内禁 sync");

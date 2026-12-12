@@ -30,10 +30,16 @@
 
 | 落点 | 名字 | 语义 |
 |---|---|---|
-| COMPUTE（主链） | `htod` · `upload_pinned` · `write_block_f32` | 与消费同流 FIFO ⇒ **不可能错**，默认用它 |
-| H2d 批量面 | `htod_async` · `upload_pinned_async` | **只保证已入队** ⇒ 消费前必须 fence |
-| H2d（显式对） | `h2d_sync` · `h2d_async` | 同上，但名字直接点出流；看到 `_async` 就等于看到"自己建序" |
+| COMPUTE（主链） | `upload_pinned` · `write_block_f32` | 与消费同流 FIFO ⇒ **不可能错**，默认用它 |
+| **H2D 家族 · 同步档** | `htod_sync` | **新档**（COMPUTE）；"搬完马上算"用它 |
+| **H2D 家族 · 异步档** | `htod_async` | **= 旧 `htod` 的语义**（H2d，只保证已入队）⇒ 消费前 fence |
+| 其余非 COMPUTE | `upload_pinned_async` | **= 旧 `upload_pinned` 的语义**（H2d 异步） |
 | 显式选流（底层） | `htod_on` · `upload_pinned_on` · `write_*_on` | 保留，但不是首选写法 |
+
+**改名铁律：改名不改语义。** 旧 `htod` / `upload_pinned` 全是**异步**的 ⇒
+老调用点**整体**落到 `htod_async` / `upload_pinned_async`；`_sync` / 无后缀那档是
+**新接口**，只给"确认要同流"的地方用（本次只有 i8 装载的源上传改了这一档，
+且是逐点判断过的，不是机械替换）。
 
 **为什么改名比写文档有效**：错误那一行原来是
 

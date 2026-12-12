@@ -55,12 +55,14 @@ owl = **在消费级硬件上跑本地模型的推理引擎**(立项 2026-09-22)
 9a. **跨流依赖律 + 命名律（GPU 后端硬律，用户裁决 2026-12-18）**：
    **流内 = FIFO 保序；流间 = 并发、零隐式依赖**。
    **① 命名律（第一道，比文档硬）**：名字必须写出落点流的序语义 ——
-   * 走 **COMPUTE 主链**的口 **不带后缀**（`htod` / `upload_pinned` / `write_block_f32`）
-     ⇒ 与消费同流 FIFO，**结构上不可能错**，一律优先用它们；
-   * **凡不在 COMPUTE 流上的写/搬运口必须带 `_async`**（`htod_async` /
-     `upload_pinned_async`）⇒ 名字即告示"这里必须自己建序"；
-   * **只有 H2D 家族**另给显式对 `h2d_sync` / `h2d_async`（同内容、两落点）；
-     **其它口不加 `_sync` 后缀**（主流即同步语义）。
+   * 走 **COMPUTE 主链**的口 **不带后缀**（`upload_pinned` / `write_block_f32`）
+     ⇒ 与消费同流 FIFO，**结构上不可能错**；
+   * **H2D 家族（同内容两落点）是唯一带 `_sync` 的**：`htod_sync`（COMPUTE，新档）/
+     `htod_async`（H2d，**= 旧 `htod` 的语义**，老调用点行为不变）；
+   * 其余非 COMPUTE 的写/搬运口 **带 `_async`**（`upload_pinned_async` = 旧
+     `upload_pinned`）⇒ 名字即告示"这里必须自己建序"；
+   * **改名不改语义**：老调用点一律落到 `_async` 档，只有明确要"搬完马上算"的
+     地方才主动改走无后缀/`_sync` 档。
    **② 序义务**：用 `_async` 的口 ⇒ 消费前 `fence_streams(UpStream::H2d)`。
    **③ 兜底**：server 会为"读 H2d 写入块"的命令自动插事件等待（`GpuCtx::block_ptr`
    是唯一咽喉），**捕获期插不进事件 ⇒ 响亮拒**。

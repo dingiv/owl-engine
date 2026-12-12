@@ -1972,7 +1972,7 @@ async fn load_nvfp4_host<D: DeviceClient>(
             format!("wt.{}.{}", w.key, slot.name)
         };
         let b = face
-            .htod(slot.dtype, &slot.shape, bytes, &nm)
+            .htod_async(slot.dtype, &slot.shape, bytes, &nm)
             .await
             .map_err(|e| key_context(&w.key, e))?;
         let numel: usize = slot.shape.iter().product();
@@ -2058,7 +2058,7 @@ async fn load_w4g32_from_f16<D: DeviceClient, S: WeightSource + ?Sized>(
             format!("wt.{}.{}", w.key, slot.name)
         };
         let b = face
-            .htod(slot.dtype, &slot.shape, bytes, &nm)
+            .htod_async(slot.dtype, &slot.shape, bytes, &nm)
             .await
             .map_err(|e| key_context(&w.key, e))?;
         let numel: usize = slot.shape.iter().product();
@@ -2134,7 +2134,7 @@ async fn load_nvfp4_device<D: DeviceClient>(
     // 1) 源字节直上卡(**零转换**)
     let src_blk = {
         let _s = probe.span("htod");
-        face.htod(src_ct, &w.shape, src_bytes, &format!("wt.{}.src", w.key))
+        face.htod_async(src_ct, &w.shape, src_bytes, &format!("wt.{}.src", w.key))
             .await
             .map_err(|e| key_context(&w.key, e))?
     };
@@ -2458,7 +2458,7 @@ async fn load_transposed<D: DeviceClient, S: WeightSource + ?Sized>(
     };
     let b = {
         let _s = probe.span("htod");
-        face.htod(dtype, &w.shape, &bytes, &format!("wt.{}", w.key))
+        face.htod_async(dtype, &w.shape, &bytes, &format!("wt.{}", w.key))
             .await
             .map_err(|e| key_context(&w.key, e))?
     };

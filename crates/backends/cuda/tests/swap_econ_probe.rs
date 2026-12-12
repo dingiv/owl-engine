@@ -170,7 +170,7 @@ async fn swap_econ() {
             .expect("pinned");
         lease.slice_bytes_mut()[..1 << 20].fill((i % 251) as u8);
         client
-            .upload_pinned(lease, &blk, i << 20, 1 << 20)
+            .upload_pinned_async(lease, &blk, i << 20, 1 << 20)
             .await
             .expect("upload");
     }

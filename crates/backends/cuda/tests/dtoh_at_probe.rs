@@ -44,7 +44,7 @@ async fn dtoh_at_reads_the_requested_span() {
             .expect("pinned");
         lease.slice_bytes_mut()[..len].copy_from_slice(&all[off..off + len]);
         client
-            .upload_pinned(lease, &dev, off, len)
+            .upload_pinned_async(lease, &dev, off, len)
             .await
             .expect("upload");
     }

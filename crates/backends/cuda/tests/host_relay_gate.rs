@@ -146,7 +146,7 @@ async fn reset_payload(client: &mut GpuClient, b: &Bytes, data: &[u8]) -> Result
     let n = data.len();
     let mut pin = client.alloc_pinned(n, "hostar:reset").await?;
     pin.slice_bytes_mut()[..n].copy_from_slice(data);
-    client.upload_pinned(pin, b, 0, n).await?;
+    client.upload_pinned_async(pin, b, 0, n).await?;
     client.sync().await
 }
 
@@ -247,7 +247,7 @@ async fn host_relay_parity() {
         let b_bytes = from_f32_vec(&lcg_vec(n_alloc, 0x9ABC_DEF0 + i as u64), *dt);
         let want = host_ref(&a_bytes[..n * w], &b_bytes[..n * w], *dt);
         let pa = a
-            .htod(
+            .htod_async(
                 *dt,
                 &Shape::from(vec![n_alloc]),
                 &a_bytes,
@@ -256,7 +256,7 @@ async fn host_relay_parity() {
             .await
             .expect("A htod");
         let pb = b
-            .htod(
+            .htod_async(
                 *dt,
                 &Shape::from(vec![n_alloc]),
                 &b_bytes,
@@ -309,11 +309,11 @@ async fn host_relay_parity() {
         let b_bytes = from_f32_vec(&lcg_vec(n, 0xB4B4), Dtype::F32);
         let want = host_ref(&a_bytes, &b_bytes, Dtype::F32);
         let pa = a
-            .htod(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g4-a")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g4-a")
             .await
             .expect("htod a");
         let pb = b
-            .htod(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g4-b")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g4-b")
             .await
             .expect("htod b");
         let prod0 = hdr_u64(&read_hdr_host(h0), 0);
@@ -397,11 +397,11 @@ async fn host_relay_parity() {
         let a_bytes = from_f32_vec(&lcg_vec(n, 0xC5C5), Dtype::F32);
         let b_bytes = from_f32_vec(&lcg_vec(n, 0xD5D5), Dtype::F32);
         let pa = a
-            .htod(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g5-a")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g5-a")
             .await
             .expect("htod a");
         let pb = b
-            .htod(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g5-b")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g5-b")
             .await
             .expect("htod b");
         let mut ce_total = std::time::Duration::ZERO;
@@ -565,11 +565,11 @@ async fn host_relay_parity() {
         let b_bytes = from_f32_vec(&lcg_vec(n, 0x9292), Dtype::F32);
         let want = host_ref(&a_bytes, &b_bytes, Dtype::F32);
         let pa = a
-            .htod(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g2-a")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g2-a")
             .await
             .expect("htod a");
         let pb = b
-            .htod(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g2-b")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g2-b")
             .await
             .expect("htod b");
         for round in 0..2 {
@@ -602,11 +602,11 @@ async fn host_relay_parity() {
         let b_bytes = from_f32_vec(&lcg_vec(n, 0x8383), Dtype::F32);
         let want = host_ref(&a_bytes, &b_bytes, Dtype::F32);
         let pa = a
-            .htod(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g3-a")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "hostar:g3-a")
             .await
             .expect("htod");
         let pb = b
-            .htod(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g3-b")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "hostar:g3-b")
             .await
             .expect("htod");
         a.graph_begin().await.expect("A graph_begin");

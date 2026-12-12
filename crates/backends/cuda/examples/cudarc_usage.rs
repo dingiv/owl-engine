@@ -494,7 +494,7 @@ fn eval_gpu(
         .collect::<Result<_, _>>()?;
     let shape_ok = |s: &Shape| s.iter().product::<usize>();
     let out = match &step.op {
-        Op::Host(data) => ex.htod(data).map_err(|e| e.to_string())?,
+        Op::Host(data) => ex.htod_async(data).map_err(|e| e.to_string())?,
         Op::Zeros => ex.zeros(shape_ok(&step.shape)).map_err(|e| e.to_string())?,
         Op::Add => ex.add(&ins[0], &ins[1]).map_err(|e| e.to_string())?,
         Op::Silu => ex.silu(&ins[0]).map_err(|e| e.to_string())?,

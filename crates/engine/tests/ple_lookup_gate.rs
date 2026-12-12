@@ -121,7 +121,7 @@ async fn lookup_matches_cpu(
     let ids_u32: Vec<u32> = ids.iter().map(|&v| v as u32).collect();
     let ids_bytes: Vec<u8> = ids_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
     let ids_blk = c
-        .htod(
+        .htod_async(
             Dtype::U32,
             &Shape::from(vec![ids.len()]),
             &ids_bytes,

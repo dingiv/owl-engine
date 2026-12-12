@@ -132,7 +132,7 @@ macro_rules! alloc_uninit {
 #[macro_export]
 macro_rules! htod {
     ($f:expr, $dtype:expr, $shape:expr, $bytes:expr) => {
-        $f.htod(
+        $f.htod_async(
             $dtype,
             $shape,
             $bytes,
@@ -454,17 +454,21 @@ pub trait Connector: Send + 'static {
 ///
 /// | 落点 | 命名 | 例 |
 /// |---|---|---|
-/// | **COMPUTE（主链）** | **不带后缀** | `htod` · `upload_pinned` · `write_block_f32` |
-/// | **非 COMPUTE（H2d/AUX/…）** | **必须带 `_async`** | `htod_async` · `upload_pinned_async` |
-/// | **H2D 这一类（同内容两落点）** | 另给**显式对** | `h2d_sync` · `h2d_async` |
+/// | **COMPUTE（主链）** | **不带后缀** | `upload_pinned` · `write_block_f32` |
+/// | **H2D 家族（同内容两落点）** | **两档都带后缀** | `htod_sync`（COMPUTE） · `htod_async`（H2d） |
+/// | **其余非 COMPUTE（AUX/…）** | **带 `_async`** | `upload_pinned_async` |
 ///
-/// * 不带后缀 = 拿起来就能用，**结构上不可能错**（与消费同流 FIFO）；
-/// * 见到 `_async` = 这里**必须自己建序**（[`DeviceClient::fence_streams`]）；
-/// * 只有 H2D 家族额外提供 `h2d_sync`/`h2d_async` —— 它是唯一"同一份内容、
-///   两种落点"的口，名字里带流名最不容易看错；**其它口不加 `_sync` 后缀**
-///   （主流即同步语义）。
+/// * **H2D 家族是唯一带 `_sync` 的**（用户裁决 2026-12-18）：旧名 `htod` 只说
+///   方向、不说序，而 H2D 恰好是另一条流的名字 —— 名字在骗人 ⇒ 拆成
+///   `htod_sync`（主流 COMPUTE）；**旧的 `htod` 语义整体 = `htod_async`
+///   （H2d 异步），老调用点一律改名过去、行为不变**。
+/// * **见到 `_sync` = 主流**（与消费同流、结构上不可能错）；
+///   **见到 `_async` = 必须自己建序**（[`DeviceClient::fence_streams`]）。
+/// * 其余主流口**不带后缀**（`upload_pinned` / `write_block_f32`）——主流即
+///   同步语义；它们的异步档是 `_async`（`upload_pinned_async`，旧
+///   `upload_pinned` 的语义）。
 /// * 显式选流的底层口（`htod_on`/`upload_pinned_on`/`write_*_on`）保留，
-///   但它们**不是**首选写法：首选永远是无后缀（主流）或 `h2d_*`（显式对）。
+///   但**不是**首选写法。改名**不改语义**：老调用点全部落到 `_async` 档。
 ///
 /// # 为什么不靠"提醒"而靠改名
 ///
@@ -796,12 +800,15 @@ pub trait DeviceClient: Send {
             .into_buf("alloc_uninit")
         }
     }
-    /// host 数据入块，**主流（COMPUTE）**——见 [`Self::htod_async`] 的命名律。
+    /// host 数据入块，**主流（COMPUTE）**—— **新档**；旧的 `htod` 语义整体
+    /// 平移到了 [`Self::htod_async`]（H2d 异步），老调用点行为不变。
     ///
     /// 落 COMPUTE = 与消费它的发射**同流 FIFO** ⇒ 「写完才算」由硬件给出，
     /// 跨流竞态在结构上不存在（装载期/参数面/图输入槽一律用本口）。
+    /// **名字带 `_sync` 是刻意的**：它属于 H2D 家族（`htod_sync`/`htod_async`），
+    /// 两档都带后缀 ⇒ 一眼能分出「这是同步那档、不可能错」。
     /// `name` 同 [`DeviceClient::alloc`]（htod 落地也是一次块出生）。
-    fn htod(
+    fn htod_sync(
         &mut self,
         dtype: Dtype,
         shape: &Shape,
@@ -1420,39 +1427,6 @@ pub trait DeviceClient: Send {
         self.upload_pinned_on(UpStream::H2d, buf, dst, offset_bytes, len_bytes)
     }
 
-    /// **H2D 显式对（同步版）**：= [`Self::upload_pinned`]（落 COMPUTE，同流）。
-    ///
-    /// 命名律要求"唯一两个落点的家族"给出**名字里带流名的显式对** ——
-    /// H2D 正是这一类（`h2d_sync` / `h2d_async`）。见到 `h2d_async` 就等于
-    /// 见到"这里必须自己建序"。
-    fn h2d_sync(
-        &mut self,
-        buf: Box<dyn PinnedRegion + Send>,
-        dst: &Bytes,
-        offset_bytes: usize,
-        len_bytes: usize,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send
-    where
-        Self: Sized,
-    {
-        self.upload_pinned_on(UpStream::Compute, buf, dst, offset_bytes, len_bytes)
-    }
-
-    /// **H2D 显式对（异步版）**：= [`Self::upload_pinned_async`]（落 H2d 批量面，
-    /// 只保证已入队；消费前 `fence_streams(H2d)`）。
-    fn h2d_async(
-        &mut self,
-        buf: Box<dyn PinnedRegion + Send>,
-        dst: &Bytes,
-        offset_bytes: usize,
-        len_bytes: usize,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send
-    where
-        Self: Sized,
-    {
-        self.upload_pinned_on(UpStream::H2d, buf, dst, offset_bytes, len_bytes)
-    }
-
     /// 上传租约:buf 所有权移入,DMA/拷贝到 dst+offset_elems;
     /// buf 由后端回收(页锁池/释放)。默认 = 不支持。
     /// [`Self::upload_pinned`] 的**流可选**版(2026-10-17;参数面走 Compute)
@@ -1467,7 +1441,7 @@ pub trait DeviceClient: Send {
     where
         Self: Sized,
     {
-        self.upload_pinned(buf, dst, offset_bytes, len_bytes)
+        self.upload_pinned_async(buf, dst, offset_bytes, len_bytes)
     }
 
 

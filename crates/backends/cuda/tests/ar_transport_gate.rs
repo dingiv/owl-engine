@@ -211,7 +211,7 @@ async fn write_hdr(client: &mut GpuClient, staging: &Bytes, tag: &str) -> Result
     let mut pin = client.alloc_pinned(HDR, tag).await?;
     // ⚠️ 租约是**池化区域**(容量 ≥ 请求)—— 只写前 HDR 字节
     pin.slice_bytes_mut()[..HDR].copy_from_slice(&hdr_bytes());
-    client.upload_pinned(pin, staging, 0, HDR).await?;
+    client.upload_pinned_async(pin, staging, 0, HDR).await?;
     client.sync().await
 }
 
@@ -220,7 +220,7 @@ async fn reset_payload(client: &mut GpuClient, b: &Bytes, data: &[u8]) -> Result
     let n = data.len();
     let mut pin = client.alloc_pinned(n, "ar:reset").await?;
     pin.slice_bytes_mut()[..n].copy_from_slice(data);
-    client.upload_pinned(pin, b, 0, n).await?;
+    client.upload_pinned_async(pin, b, 0, n).await?;
     client.sync().await
 }
 
@@ -367,11 +367,11 @@ async fn comm_ar_parity() {
         let a_bytes = from_f32_vec(&lcg_vec(n_alloc, 0x1234_5678 + i as u64), *dt);
         let b_bytes = from_f32_vec(&lcg_vec(n_alloc, 0x9ABC_DEF0 + i as u64), *dt);
         let payload_a = a
-            .htod(*dt, &Shape::from(vec![n_alloc]), &a_bytes, "ar:payload-a")
+            .htod_async(*dt, &Shape::from(vec![n_alloc]), &a_bytes, "ar:payload-a")
             .await
             .expect("A payload htod");
         let payload_b = b
-            .htod(*dt, &Shape::from(vec![n_alloc]), &b_bytes, "ar:payload-b")
+            .htod_async(*dt, &Shape::from(vec![n_alloc]), &b_bytes, "ar:payload-b")
             .await
             .expect("B payload htod");
         let head = n_elems * w;
@@ -467,11 +467,11 @@ async fn comm_ar_parity() {
                 n,
             );
             let payload_a = a
-                .htod(Dtype::F16, &Shape::from(vec![n]), &a_bytes, "ar:f8-a")
+                .htod_async(Dtype::F16, &Shape::from(vec![n]), &a_bytes, "ar:f8-a")
                 .await
                 .expect("A payload htod");
             let payload_b = b
-                .htod(Dtype::F16, &Shape::from(vec![n]), &b_bytes, "ar:f8-b")
+                .htod_async(Dtype::F16, &Shape::from(vec![n]), &b_bytes, "ar:f8-b")
                 .await
                 .expect("B payload htod");
             let mut prev: Option<(Vec<u8>, Vec<u8>)> = None;
@@ -575,11 +575,11 @@ async fn comm_ar_parity() {
         let mut r1: Vec<u8> = Vec::new();
         for round in 0..2 {
             let payload_a = a
-                .htod(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "ar:g2-a")
+                .htod_async(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "ar:g2-a")
                 .await
                 .expect("htod");
             let payload_b = b
-                .htod(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "ar:g2-b")
+                .htod_async(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "ar:g2-b")
                 .await
                 .expect("htod");
             let (ra, rb) = tokio::join!(
@@ -630,11 +630,11 @@ async fn comm_ar_parity() {
         let b_bytes = from_f32_vec(&lcg_vec(n, 0x9292), Dtype::F32);
         let want = host_ref(&a_bytes, &b_bytes, Dtype::F32);
         let payload_a = a
-            .htod(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "ar:g3-a")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &a_bytes, "ar:g3-a")
             .await
             .expect("htod");
         let payload_b = b
-            .htod(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "ar:g3-b")
+            .htod_async(Dtype::F32, &Shape::from(vec![n]), &b_bytes, "ar:g3-b")
             .await
             .expect("htod");
 
