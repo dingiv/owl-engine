@@ -44,13 +44,16 @@ owl-kernels = { path = "../../kernels", features = ["cublas", "marlin", "flashin
 owl-shared = { path = "../../shared" }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-# 大页锁页面（2026-12-19）：`mmap` + `MADV_HUGEPAGE` 替代 `cuMemHostAlloc` 的
-# 4 KiB 锁页（19 GiB 段 10.8 s → 2.8 s）。仅内存布局提示 + 映射系统调用。
+# **大页锁页面**（2026-12-19，生产面）：`mmap` + `MADV_HUGEPAGE` + 2 MiB 触页 +
+# `cuMemHostRegister` 替代 `cuMemHostAlloc` 的 4 KiB 锁页（19 GiB 段 10.8 s → 1.8~2.8 s）。
+# 只用三项:映射 / 页策略提示 / 解除映射（`state.rs::host_alloc_hugepage`，全部
+# `#[cfg(target_os = "linux")]` 门内）。**不新增 crate**:libc 早已在 lock 与依赖图里
+# （tokio→errno→libc），版本与 `crates/{store,models}` / `apps/server` 同一份 `0.2`。
 libc = "0.2"
 
 [dev-dependencies]
 half = { version = "2.7.1", features = ["use-intrinsics"] }
-# 探针用:宿主层冷写的大页提示 A/B(`madvise(MADV_HUGEPAGE)`)
-libc = "0.2"
+# 注:`libc` 已在 [dependencies](生产面:大页锁页面 + 本文件下方探针的
+# `madvise(MADV_HUGEPAGE)` 同一份依赖)—— dev 面不再重复声明。
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 # TP2 AR 门(G1/G2/G3):chunk 计划展开与 staging 布局的**单源**(comm 侧)
