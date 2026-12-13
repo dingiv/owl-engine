@@ -721,11 +721,35 @@ impl<D: DeviceClient> Engine<D> {
             );
         }
         if let Some((id, matched)) = hit {
-            owl_shared::log_debug!(
+            // **前缀命中 ≠ 同一对话**（2026-12-17 定谳：跨客户端串状态）
+            //
+            // 无键请求按"最长公共前缀"猜会话。两条**不同**对话共享长头
+            // （同一个 chat 模板 / 同一段 system 提示 / 同一批工具声明）时，
+            // 这里会把本 turn 绑到**别人的会话**上 —— 连带它的 GDN 行、快照、
+            // 草稿链（spec draft ring）一起被复用 ⇒ 输出里出现另一个客户端的
+            // 文本。现场：pi 会话（system=编码助手）被绑到 gear agent 的会话
+            // （system 含 gear 身份），模型于是答"我是 gear-bilibili-daily"。
+            //
+            // 判据：候选会话的 history 必须是本 prompt 的**逐 token 前缀**
+            // （`guard`）。失配 ⇒ 拒绝绑会话（当新会话处理），KV 块级复用仍由
+            // store 的内容树按块身份各自决定，不受影响。
+            let hist_ok = self
+                .memory
+                .session_opt(id)
+                .map(|s| s.guard(prompt))
+                .unwrap_or(false);
+            if hist_ok {
+                owl_shared::log_debug!(
+                    "session",
+                    "内容身份命中：session={id:#x} 公共前缀 {matched} tok（无键请求）"
+                );
+                return Some(id);
+            }
+            owl_shared::log_warn!(
                 "session",
-                "内容身份命中：session={id:#x} 公共前缀 {matched} tok（无键请求）"
+                "内容身份候选 session={id:#x}（公共前缀 {matched} tok）与本 prompt 历史失配 \
+                 ⇒ 不绑该会话（防跨客户端串 GDN/草稿链/快照）"
             );
-            return Some(id);
         }
         // **图像内容变化时的身份兜底**（2026-12-01）：GUI agent 每轮换截图，
         // 图像前的文本相同、图像后的文本因占位符相同而“看起来也相同”，

@@ -208,7 +208,9 @@ pub(crate) async fn chat(
     // OpenAI Chat Completions 是无状态协议：不要求客户端传 session/branch。
     // 引擎按 prompt 内容自己做前缀匹配与 GDN 边界召回；服务面只保留引擎
     // 返回的内部 session 用于断流取消（见 Accepted 帧）。
-    let mut session: Option<u64> = None;
+    // 显式会话键（`"session"` / `"user"` 字段）；缺省 = None ⇒ 引擎按内容身份
+    // 猜会话（引擎侧有"历史必须是真前缀"的严格守卫，见 `admission.rs`）。
+    let mut session: Option<u64> = req.session_key();
     // **并发位（N7）**：在渲染/图像预处理**之前**取。`reject` 档满员 = 立即 429，
     // 不白做 100k prompt 渲染/视觉预处理；`queue:<ms>` 档最多等预算再 429。
     let _permit = match acquire_turn_slot(gate, agent.queue_wait_ms).await {

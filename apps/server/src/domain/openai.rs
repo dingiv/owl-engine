@@ -72,9 +72,43 @@ pub struct ChatRequest {
     /// 模板自持值域 none/low/medium/high/xhigh…;AGT-07)
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// **会话键（2026-12-17 接线）**：任意字符串；同键跨请求 = 引擎侧同一会话。
+    ///
+    /// 之前只在模块注释里承诺、**代码从未解析**（`service::chat` 恒传
+    /// `session=None`）⇒ 引擎只能拿 prompt 内容的最长公共前缀猜"这是哪条
+    /// 对话"。两条不同对话共享长头（同一模板/同一 system 提示）时就会绑错
+    /// 会话，连带别人的 GDN 行/快照/草稿链一起复用（现场：pi 会话答出 gear
+    /// 的身份）。现在把身份通道真正打开：给了键就用键，没给仍走内容身份
+    /// （引擎侧另有"历史必须是真前缀"的严格守卫）。
+    #[serde(default)]
+    pub session: Option<Value>,
+    /// OpenAI 同名扩展（部分客户端用来标用户/会话）；`session` 缺省时作会话键
+    #[serde(default)]
+    pub user: Option<String>,
     /// 未识别字段(关键项拒启/次要项告警 —— 见 [`Self::validate`]/[`Self::warnings`])
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl ChatRequest {
+    /// 会话键 → 引擎 `u64`（字符串原样哈希；数字原样；无键 = `None` 走内容身份）。
+    ///
+    /// 哈希用 FNV-1a 64：纯本地、无依赖、稳定（跨进程/跨重启同键同 id）。
+    pub fn session_key(&self) -> Option<u64> {
+        let raw: String = match (&self.session, &self.user) {
+            (Some(Value::String(s)), _) if !s.is_empty() => s.clone(),
+            (Some(Value::Number(n)), _) => n.to_string(),
+            (None, Some(u)) if !u.is_empty() => format!("user:{u}"),
+            _ => return None,
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in raw.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        // 0 保留给"无身份"语义（引擎 `session: Option`），避免撞上天真值
+        Some(if h == 0 { 1 } else { h })
+    }
 }
 
 #[derive(Deserialize)]
