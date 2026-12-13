@@ -414,6 +414,140 @@ pub(super) struct HostMapped {
     pub(super) bytes: usize,
     /// true = 本条目是分配者;false = attach(不得 free_host)
     pub(super) owner: bool,
+    /// **段的出身**(2026-12-19):`cuMemHostAlloc` vs `mmap`+`cuMemHostRegister`。
+    /// 释放路径必须配对(见 [`release_host_owned`])—— 两种内存的回收 API
+    /// 不同,拿错 API 会静默失败/毁掉 malloc 堆。
+    pub(super) origin: HostOrigin,
+}
+
+/// **大页锁页的下限**（2026-12-19）：小于这个尺寸的段直接走 `cuMemHostAlloc`
+/// （固定开销小于两条回收路径的分叉面价值；且小段 4 KiB 锁页本来就快）。
+pub(super) const HUGEPAGE_MIN_BYTES: usize = 16 << 20;
+
+/// host-mapped 段的出身(决定释放姿势)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostOrigin {
+    /// `cuMemHostAlloc`(驱动分配;`free_host` 回收)
+    MallocHost,
+    /// `mmap` + `MADV_HUGEPAGE` + `cuMemHostRegister`(驱动只**注册**;
+    /// 回收 = `cuMemHostUnregister` + `munmap`)
+    RegisteredMap,
+}
+
+/// **pinned host-mapped 段的最佳姿势**(2026-12-19,装载提速)。
+///
+/// 病根:`cuMemHostAlloc` 按 **4 KiB 页**锁页 ⇒ 19.1 GiB(PLE 表)实测
+/// **10.8 s**(1.7 GiB/s),是全 boot 最大单笔。改成「匿名 mmap + `MADV_HUGEPAGE`
+/// + 2 MiB 步长触页 + `cuMemHostRegister`」后同一段 **2.8 s**,且块内容
+/// 依然是零(与 `cuMemHostAlloc` 的“不清零”语义兼容,只是更好)。
+///
+/// 归还 `Ok((host, dev))`。**失败不致命**:调用方回退 `cuMemHostAlloc`
+/// (THP 拿不到 / 注册被拒 / 非 Linux),只是慢一点。
+fn host_alloc_hugepage(
+    bytes: usize,
+) -> Result<(u64, u64), ModelError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bytes;
+        return Err(ModelError::Msg("host_alloc_hugepage: 非 Linux".into()));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use crate::ffi::sys::{
+            cuMemHostGetDevicePointer_v2, cuMemHostRegister_v2, cuMemHostUnregister,
+            CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE,
+        };
+        // SAFETY: 匿名私有映射,下面所有写入都在 `[p, p+bytes)` 内。
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(ModelError::Msg(format!(
+                "host_alloc_hugepage: mmap({bytes}B) 失败: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let base = p as usize;
+        // SAFETY: 区间是自己的映射;`MADV_HUGEPAGE` 只改页策略(失败⇒回落 4 KiB)。
+        let hint = unsafe { libc::madvise(p, bytes, libc::MADV_HUGEPAGE) };
+        // **2 MiB 步长触页**:每个触页点拉一整张 2 MiB 大页进来 ⇒
+        // 随后的 `cuMemHostRegister` 只需 pin 9.5k 页而不是 5.0M 页。
+        const HP: usize = 2 << 20;
+        let mut off = 0usize;
+        while off < bytes {
+            // SAFETY: `off < bytes`,映射可写。volatile 防被优化掉。
+            unsafe { std::ptr::write_volatile((base + off) as *mut u8, 0) };
+            off += HP;
+        }
+        let flags = CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE;
+        // SAFETY: `p`/`bytes` 描述一块进程内有效映射(已触页)。
+        let rc = unsafe { cuMemHostRegister_v2(p, bytes, flags) };
+        if rc != crate::ffi::sys::CUresult::CUDA_SUCCESS {
+            // SAFETY: 立刻还回映射(未注册成功,无需 unregister)。
+            unsafe { libc::munmap(p, bytes) };
+            return Err(ModelError::Msg(format!(
+                "host_alloc_hugepage: cuMemHostRegister({bytes}B) = {rc:?}"
+            )));
+        }
+        let mut dev: crate::ffi::sys::CUdeviceptr = 0;
+        // SAFETY: 刚注册成功的区间。
+        let rc = unsafe { cuMemHostGetDevicePointer_v2(&mut dev, p, 0) };
+        if rc != crate::ffi::sys::CUresult::CUDA_SUCCESS {
+            // SAFETY: 注册过 ⇒ 先 unregister 再 munmap(逆序会留鬼 pin)。
+            unsafe {
+                cuMemHostUnregister(p);
+                libc::munmap(p, bytes);
+            }
+            return Err(ModelError::Msg(format!(
+                "host_alloc_hugepage: cuMemHostGetDevicePointer_v2 = {rc:?}"
+            )));
+        }
+        Ok((base as u64, dev as u64))
+    }
+}
+
+/// **释放一块自有 host-mapped 段**(按出身选对 API;2026-12-19)。
+fn release_host_owned(h: &HostMapped) -> Result<(), String> {
+    match h.origin {
+        HostOrigin::MallocHost => {
+            // SAFETY: 段由 `cuMemHostAlloc` 分配、本块是其唯一 owner。
+            unsafe { free_host(h.host as *mut std::ffi::c_void) }
+                .map_err(|er| format!("free_host({:#x}): {er:?}", h.host))
+        }
+        HostOrigin::RegisteredMap => {
+            #[cfg(target_os = "linux")]
+            {
+                use crate::ffi::sys::cuMemHostUnregister;
+                // SAFETY: 段由本模块 `mmap`+`cuMemHostRegister` 造出,长度在账上。
+                let rc = unsafe { cuMemHostUnregister(h.host as *mut std::ffi::c_void) };
+                // SAFETY: 同上;无论 unregister 是否报错都要还映射(泄漏窗口收窄)。
+                let mr = unsafe { libc::munmap(h.host as *mut std::ffi::c_void, h.bytes) };
+                if rc != crate::ffi::sys::CUresult::CUDA_SUCCESS {
+                    return Err(format!("cuMemHostUnregister({:#x}) = {rc:?}", h.host));
+                }
+                if mr != 0 {
+                    return Err(format!(
+                        "munmap({:#x}, {}B): {}",
+                        h.host,
+                        h.bytes,
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("RegisteredMap 只可能在 Linux 上产生".into())
+            }
+        }
+    }
 }
 
 /// 账本内块 id 位编码(裁决 2,2026-10-13):单 u64 高位 ledger、低 40 位
@@ -3503,6 +3637,12 @@ impl GpuCtx {
 
     /// **分配 host-mapped staging**(owner = 本 actor)。返回 `(块 id, host 地址)`。
     /// 两卡要共享同一段时:owner 侧分配一次,对端用 [`Self::host_attach`]。
+    ///
+    /// **姿势选择**(2026-12-19):大段(≥ [`HUGEPAGE_MIN_BYTES`])先试
+    /// 「mmap + `MADV_HUGEPAGE` + 2 MiB 触页 + `cuMemHostRegister`」——
+    /// 4 KiB 页锁在 19 GiB 上要 **10.8 s**,2 MiB 大页注册只要 **2.8 s**;
+    /// 小段/失败一律回退 `cuMemHostAlloc`(小段锁页成本本来就小,且
+    /// 免去两条回收路径的分叉面)。
     pub(super) fn host_alloc(
         &mut self,
         bytes: usize,
@@ -3514,6 +3654,35 @@ impl GpuCtx {
         );
         if bytes == 0 {
             return Err(ModelError::Msg("host_alloc: bytes = 0(拒绝)".into()));
+        }
+        let t0 = std::time::Instant::now();
+        if bytes >= HUGEPAGE_MIN_BYTES {
+            match host_alloc_hugepage(bytes) {
+                Ok((host_u64, dev)) => {
+                    self.host_alloc_report(name, bytes, "大页注册", t0);
+                    let id = self.new_host_block(
+                        HostMapped {
+                            host: host_u64,
+                            dev,
+                            bytes,
+                            owner: true,
+                            origin: HostOrigin::RegisteredMap,
+                        },
+                        bytes,
+                        name,
+                    );
+                    return Ok((id, host_u64));
+                }
+                Err(e) => {
+                    // 回退不是错(THP 姿态/驱动拒注册/非 Linux)⇒ 不报错,但**不静默**:
+                    // 大段落到 4 KiB 锁页会把 boot 拖长数秒,必须能看见。
+                    owl_shared::log_info!(
+                        "host-alloc",
+                        "{name}: 大页注册不可用({e}) ⇒ 回退 cuMemHostAlloc({}B)",
+                        bytes
+                    );
+                }
+            }
         }
         let flags =
             crate::ffi::sys::CU_MEMHOSTALLOC_DEVICEMAP | crate::ffi::sys::CU_MEMHOSTALLOC_PORTABLE;
@@ -3532,6 +3701,7 @@ impl GpuCtx {
                 "host_alloc cuMemHostGetDevicePointer_v2 失败: {rc:?}(已回收 host 段)"
             )));
         }
+        self.host_alloc_report(name, bytes, "cuMemHostAlloc", t0);
         let host_u64 = host as u64;
         let id = self.new_host_block(
             HostMapped {
@@ -3539,11 +3709,30 @@ impl GpuCtx {
                 dev: dev as u64,
                 bytes,
                 owner: true,
+                origin: HostOrigin::MallocHost,
             },
             bytes,
             name,
         );
         Ok((id, host_u64))
+    }
+
+    /// host 段分配一行账(只在 ≥ [`HUGEPAGE_MIN_BYTES`] 时打:小段会刷屏)。
+    fn host_alloc_report(&self, name: &str, bytes: usize, how: &str, t0: std::time::Instant) {
+        if bytes < HUGEPAGE_MIN_BYTES {
+            return;
+        }
+        let d = t0.elapsed();
+        owl_shared::metrics::with_metrics_store(|s| {
+            s.timer_record_tag("host.alloc", d, file!(), line!())
+        });
+        owl_shared::log_info!(
+            "host-alloc",
+            "{name}: {} MiB / {how} / {:.3}s ({:.2} GiB/s)",
+            bytes / (1 << 20),
+            d.as_secs_f64(),
+            bytes as f64 / (1u64 << 30) as f64 / d.as_secs_f64().max(1e-9)
+        );
     }
 
     /// **attach 到已存在的 host-mapped 段**(不拥有、不 free)。
@@ -3582,6 +3771,9 @@ impl GpuCtx {
                 dev: dev as u64,
                 bytes,
                 owner: false,
+                // attach 不拥有段(owner=false ⇒ 释放只销账),出身不参与回收;
+                // 记成 MallocHost 只为让字段无歧义。
+                origin: HostOrigin::MallocHost,
             },
             bytes,
             name,
@@ -3620,8 +3812,8 @@ impl GpuCtx {
             self.host_mapped_bytes = self.host_mapped_bytes.saturating_sub(h.bytes as u64);
             self.host_mappings = self.host_mappings.saturating_sub(1);
             if h.owner {
-                if let Err(er) = unsafe { free_host(h.host as *mut std::ffi::c_void) } {
-                    errs.push(format!("id={id}(host freed {:#x}): {er:?}", h.host));
+                if let Err(er) = release_host_owned(&h) {
+                    errs.push(format!("id={id}(host freed {:#x}): {er}", h.host));
                 }
             }
             n += 1;
@@ -3952,8 +4144,8 @@ impl Drop for GpuCtx {
                 Block::HostMapped(h) => {
                     leaked_host += 1;
                     if h.owner {
-                        if let Err(er) = unsafe { free_host(h.host as *mut std::ffi::c_void) } {
-                            errs.push(format!("id={id}(host {:#x}): {er:?}", h.host));
+                        if let Err(er) = release_host_owned(&h) {
+                            errs.push(format!("id={id}(host {:#x}): {er}", h.host));
                         }
                     }
                 }

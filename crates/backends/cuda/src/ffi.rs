@@ -71,6 +71,9 @@ pub mod sys {
         cuKernelGetParamInfo,
         cuMemHostGetDevicePointer_v2,
         // **pin 已有 host 内存**（装载期零拷贝 DMA；见 server/host.rs）
+        // 2026-12-19 追加用途：`host_alloc` 的大页锁页面（mmap + MADV_HUGEPAGE
+        // + `cuMemHostRegister` 替掉 4 KiB 页的 `cuMemHostAlloc`——
+        // 19 GiB 段 10.8 s → 2.8 s；理由与台子账见 `state.rs::host_alloc_hugepage`）。
         cuMemHostRegister_v2,
         cuMemHostUnregister,
         CU_MEMHOSTREGISTER_DEVICEMAP,

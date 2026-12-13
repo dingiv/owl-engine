@@ -44,6 +44,9 @@ owl-kernels = { path = "../../kernels", features = ["cublas", "marlin", "flashin
 owl-shared = { path = "../../shared" }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
+# 大页锁页面（2026-12-19）：`mmap` + `MADV_HUGEPAGE` 替代 `cuMemHostAlloc` 的
+# 4 KiB 锁页（19 GiB 段 10.8 s → 2.8 s）。仅内存布局提示 + 映射系统调用。
+libc = "0.2"
 
 [dev-dependencies]
 half = { version = "2.7.1", features = ["use-intrinsics"] }
