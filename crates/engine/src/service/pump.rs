@@ -93,6 +93,14 @@ pub async fn run<D: DeviceClient>(
     // 容量快照降频（`movable_bytes` 要遍历前缀树，不能每拍）
     let mut last_capacity: Option<CapacityFacts> = None;
     let mut tele_tick: u64 = 0;
+    // **孤儿 sink 判据的"见过在册"记忆**（2026-12-17）：刚提交的 turn 会先插入
+    // sink、下一拍才进引擎在册表 ⇒ 只按"当前不在册"判孤儿会**误杀刚到的请求**。
+    // 只有"曾经在册过、现在不在册、sink 还开着"才是真孤儿。
+    let mut seen_live: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // 孤儿判据的"最后一次投递时刻"（见 ②b）：只有**长期无事件**才补终态，
+    // 这样引擎内部的临时状态缺口（turn 某一拍不在 live 表里）不会误杀。
+    let mut last_delivery: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
     loop {
         // ① 阻塞等首个请求 —— **同时**等停服信号：
         //    请求方（server 的连接任务）会长期持有 `EngineClient` 克隆 ⇒ 只靠
@@ -156,6 +164,55 @@ pub async fn run<D: DeviceClient>(
                     "turn {t} 的接收方已关闭 ⇒ 下一拍之前弃置(客户端断流/取消)"
                 );
                 cancel_turn(running, &mut sinks, 0, Some(t)).await;
+            }
+            // ②b **孤儿 sink 收尾**（2026-12-17；症状 = "跑一阵后所有新请求 429"）：
+            // 引擎已经不在册这个 turn（`abandon` / 异常），但请求方**还在等终态**
+            // ⇒ 不会再有事件到达 ⇒ HTTP handler 挂到客户端超时，期间**占着并发
+            // permit**（`max_concurrency`），后面的请求全被 429。旧实现只处理反方向
+            // （客户端先断流）。
+            //
+            // **判据必须是"长期静默"**：只看"这一拍不在 live 表"会误杀刚完成的
+            // turn（实测 A/B 直接把 B 打掉）。健康 turn 每 ~10ms 就有一个 token，
+            // 静默 ≥ `ORPHAN_SILENT` 只可能是真孤儿。
+            {
+                let orphan_silent = std::time::Duration::from_secs(5);
+                let now = std::time::Instant::now();
+                let live: std::collections::HashSet<u64> =
+                    running.ingress.live_turn_ids().collect();
+                seen_live.extend(live.iter().copied());
+                seen_live.retain(|t| sinks.contains_key(t) || live.contains(t));
+                // 新在册的 turn：静默计时从"现在"起（不参与本轮判据）
+                for t in live.iter() {
+                    last_delivery.entry(*t).or_insert(now);
+                }
+                let orphans: Vec<u64> = sinks
+                    .keys()
+                    .copied()
+                    .filter(|t| !live.contains(t) && seen_live.contains(t))
+                    .filter(|t| {
+                        now.saturating_duration_since(
+                            *last_delivery.get(t).unwrap_or(&now),
+                        ) >= orphan_silent
+                    })
+                    .collect();
+                for t in orphans {
+                    seen_live.remove(&t);
+                    last_delivery.remove(&t);
+                    owl_shared::log_warn!(
+                        "executor",
+                        "turn {t} 已不在引擎在册且 {}s 无事件(sink 仍开) ⇒ 补发终态(Failed)，释放并发 permit",
+                        orphan_silent.as_secs()
+                    );
+                    let ev = TurnEvent::Failed {
+                        turn: t,
+                        err: crate::turn::TurnError::new(
+                            "turn 已弃置（引擎未保留终态）；本次请求作废，请重试",
+                        ),
+                    };
+                    let _ = dispatch(&mut sinks, ev);
+                }
+                // 清理已不在 sink 表里的计时（防无界增长）
+                last_delivery.retain(|t, _| sinks.contains_key(t) || live.contains(t));
             }
             // ③ 断流 turn 在下一步之前弃置（≤0 拍延迟）
             if let Some(t) = dropped.take() {
@@ -235,6 +292,9 @@ pub async fn run<D: DeviceClient>(
                         }
                     }
                     let t_d0 = exec_prof.then(std::time::Instant::now);
+                    if let Some(t) = event_turn(&ev) {
+                        last_delivery.insert(t, std::time::Instant::now());
+                    }
                     if let Some(t) = dispatch(&mut sinks, ev) {
                         dropped = Some(t);
                     }

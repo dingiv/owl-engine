@@ -136,6 +136,18 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             drafts.resize(depth, fill);
             drafts.truncate(depth);
         }
+        // **q 必须与最终 drafts 同源（2026-12-17 定谳的 bug）**：
+        // 上面两处归一（越界 id 重填 / 长度补齐·截断）发生在 `reconcile` **之后**，
+        // 草稿被改而 proposal_q 没跟着改 ⇒ 稀疏接受路径 `q_of` 读到 0 ⇒
+        // `spec rejection(稀疏): 第 i 步 draft=… 的 q=0 非正/非有限`，请求被弃置。
+        // 现场复现：采样档 + lookup 接管（重复 YAML / tool_call 模板）时必中。
+        // 这里按**最终**草稿再 reconcile 一次（幂等：只覆盖有差异的步，退化成 one-hot）。
+        if let Some(q) = proposal_q.as_mut() {
+            let hit = q.reconcile(&drafts);
+            if hit > 0 {
+                mcnt("spec.q.renorm", hit as u64);
+            }
+        }
         let block: Vec<u32> = std::iter::once(token)
             .chain(drafts.iter().copied())
             .collect();
