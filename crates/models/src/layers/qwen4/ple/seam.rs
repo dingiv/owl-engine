@@ -17,7 +17,7 @@
 //! 只借不存，与 `PleLayer` 的"conv 状态归调用方"同律。
 
 use crate::contract::Dtype;
-use crate::layers::ple::PleLayer;
+use super::PleLayer;
 use crate::layers::{concat_cols, narrow_strided};
 use crate::module::StepKind;
 use crate::TensorOps;
@@ -104,7 +104,7 @@ pub fn inject(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::ple::PleLayer;
+    use super::PleLayer;
 
     fn layer(hidden: usize, hc: usize) -> PleLayer {
         PleLayer::new(16, hidden, hc, 4, 3, 1e-6, Dtype::F16).expect("ple layer")

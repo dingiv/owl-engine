@@ -22,10 +22,9 @@ use crate::formats::safetensors::SafeTensorsSource;
 use crate::model::ModelSpec;
 use crate::module::{SourceFacts, WeightSource};
 
-pub mod qwen35;
-pub mod qwen4;
-
-pub use qwen35::Qwen35Family;
+// 族实现各自住模型目录：`formats::qwen35` / `formats::qwen4::family`。
+pub use crate::formats::qwen35::Qwen35Family;
+use crate::formats::qwen4::family::Qwen4Family;
 
 /// **HF 模型族策略**（对象安全；`HfDirSource` 持 trait object）。
 pub trait HfFamily: Send + Sync {
@@ -77,7 +76,7 @@ pub trait HfFamily: Send + Sync {
 
 /// **族注册表**（唯一分派点；新增族只改这里 + 一个 `family/*.rs`）。
 fn registry() -> Vec<Box<dyn HfFamily>> {
-    vec![Box::new(Qwen35Family), Box::new(qwen4::Qwen4Family)]
+    vec![Box::new(Qwen35Family), Box::new(Qwen4Family)]
 }
 
 /// **架构感知器**：从已解析的 `config.json` 选族。

@@ -1,6 +1,6 @@
 //! **Qwen4 QSA 每步 metadata 装配**（engine 侧入口；2026-12-05）。
 //!
-//! 实现在 `owl_models::layers::qwen4_qsa::step::QsaStepOwned`（2026-12-12
+//! 实现在 `owl_models::layers::qwen4::qsa::step::QsaStepOwned`（2026-12-12
 //! 上移：同一个物化点也被 Qwen4 MTP 草稿链使用，接口不设两套）：
 //!
 //! 1. 把引擎手里的 `(seq_lens, query_start, 物理块链)` 摊成
@@ -12,9 +12,9 @@
 //! （核内闭环，零 D2H）。缺失输入一律 `Err`，不静默取 0 号页。
 
 use owl_iface::contract::{Dtype, ModelError};
-use owl_models::layers::qwen4_qsa::step::{QsaTableArena, QsaTableDims};
-use owl_models::layers::qwen4_qsa::paged::{build_metadata, gmax_for_ctx, QsaPagedCfg};
-use owl_models::layers::qwen4_qsa::QsaStepTables;
+use owl_models::layers::qwen4::qsa::step::{QsaTableArena, QsaTableDims};
+use owl_models::layers::qwen4::qsa::paged::{build_metadata, gmax_for_ctx, QsaPagedCfg};
+use owl_models::layers::qwen4::qsa::QsaStepTables;
 use owl_models::TensorOps;
 
 fn f32b(v: &[f32]) -> Vec<u8> {

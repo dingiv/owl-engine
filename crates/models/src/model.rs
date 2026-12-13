@@ -30,7 +30,7 @@
 //!   靠常驻块 + 每步重建声明推进。
 
 use crate::contract::{Dtype, ModelError};
-use crate::layers::decoder::DecoderLayer;
+use crate::layers::qwen35::decoder::DecoderLayer;
 use crate::layers::embedding::Embedding;
 use crate::layers::mlp::MlpAct;
 use crate::layers::rmsnorm::RmsNorm;
@@ -263,8 +263,8 @@ pub trait CausalModel: Send + Sync {
     fn fold_tree(
         &self,
         _rec: &[TensorOps],
-        _gdns_in: &[crate::layers::gdn::GdnBuffers],
-        _gdns_out: &[crate::layers::gdn::GdnBuffers],
+        _gdns_in: &[crate::layers::qwen35::gdn::GdnBuffers],
+        _gdns_out: &[crate::layers::qwen35::gdn::GdnBuffers],
         _slots: &TensorOps,
         _cu: &TensorOps,
         _slot_host: usize,
@@ -321,8 +321,8 @@ impl CausalModel for Model {
     fn fold_tree(
         &self,
         rec: &[TensorOps],
-        gdns_in: &[crate::layers::gdn::GdnBuffers],
-        gdns_out: &[crate::layers::gdn::GdnBuffers],
+        gdns_in: &[crate::layers::qwen35::gdn::GdnBuffers],
+        gdns_out: &[crate::layers::qwen35::gdn::GdnBuffers],
         slots: &TensorOps,
         cu: &TensorOps,
         slot_host: usize,
@@ -1005,7 +1005,7 @@ mod spec_shard_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::gdn::GdnBuffers;
+    use crate::layers::qwen35::gdn::GdnBuffers;
     use crate::layers::rope::Rope;
     use crate::module::KvBuffers;
     use crate::module::LlamaFamily;

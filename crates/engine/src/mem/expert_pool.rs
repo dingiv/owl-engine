@@ -23,15 +23,15 @@ use std::path::Path;
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::formats::qwen4::Qwen4Cfg;
-use owl_models::formats::qwen4_load::open_qwen4_source_sharded;
-use owl_models::layers::moe::expert_gemm::F8_SCALE_BLOCK;
-use owl_models::layers::moe::paged::{
+use owl_models::formats::qwen4::load::open_qwen4_source_sharded;
+use owl_models::layers::qwen4::moe::expert_gemm::F8_SCALE_BLOCK;
+use owl_models::layers::qwen4::moe::paged::{
     AwqBankTensors, AwqHostBank, GgufBankTensors, GgufHostBank, PagedExpertLayer, PagedHost,
     PagedHostBank, PagedQuant, PagedRing, PagedRuntime, PagedSlot, PagedSpec, PagedStat,
     PagedState,
 };
-use owl_models::layers::moe::paged_cpu::{AwqHostPtrs, HostRegion};
-use owl_models::layers::moe::ExpertBankTensors;
+use owl_models::layers::qwen4::moe::paged_cpu::{AwqHostPtrs, HostRegion};
+use owl_models::layers::qwen4::moe::ExpertBankTensors;
 use owl_models::module::WeightSource;
 use owl_models::TensorOps;
 
@@ -439,7 +439,7 @@ pub(crate) async fn build_qwen4_paged<D: DeviceClient>(
 /// 搬页档（K<E）尚未移植：`PagedSpec::new_with_quant` 已在构造期拒。
 pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
     face: &mut D,
-    src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
+    src: &owl_models::formats::qwen4::gguf_source::Qwen4GgufSource,
     local: &Qwen4Cfg,
     spec: PagedSpec,
     // **本段首层的绝对层号**（PP；整模 = 0）—— bank 层号直接是 `blk.{l}`。
@@ -457,7 +457,7 @@ pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
 /// 只建 1 层（`PagedRuntime.layers.len() == 1`，`Qwen4Mtp::attach_paged` 会验）。
 pub(crate) async fn build_qwen4_mtp_bank_gguf<D: DeviceClient>(
     face: &mut D,
-    src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
+    src: &owl_models::formats::qwen4::gguf_source::Qwen4GgufSource,
     local: &Qwen4Cfg,
     spec: PagedSpec,
     mtp_layer: usize,
@@ -477,7 +477,7 @@ fn gguf_bank_layer_ids(first: usize, n: usize) -> std::ops::Range<usize> {
 
 async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     face: &mut D,
-    src: &owl_models::formats::qwen4_gguf_source::Qwen4GgufSource,
+    src: &owl_models::formats::qwen4::gguf_source::Qwen4GgufSource,
     local: &Qwen4Cfg,
     spec: PagedSpec,
     mtp_layer: Option<usize>,
@@ -1388,7 +1388,7 @@ mod pp_bank_tests {
     /// profile 的「槽 s ← 专家 r[s]」会把它变成错位读。
     #[test]
     fn rank_is_rejected_on_all_resident() {
-        use owl_models::layers::moe::paged::PagedSpec;
+        use owl_models::layers::qwen4::moe::paged::PagedSpec;
         let rank = vec![vec![3u32, 1, 2, 0]];
         let all = PagedSpec::new(4, 4).unwrap().with_rank(rank.clone());
         assert!(super::check_rank_needs_paging(&all).is_err());

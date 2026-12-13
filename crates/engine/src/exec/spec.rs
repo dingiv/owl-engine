@@ -333,11 +333,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 .flat_map(|f| f.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let gdns: Vec<owl_models::layers::gdn::GdnBuffers> = self
+        let gdns: Vec<owl_models::layers::qwen35::gdn::GdnBuffers> = self
             .pool
             .gdn_caches()
             .into_iter()
-            .map(|l| owl_models::layers::gdn::GdnBuffers {
+            .map(|l| owl_models::layers::qwen35::gdn::GdnBuffers {
                 conv_q: l.conv_q,
                 conv_k: l.conv_k,
                 conv_v: l.conv_v,

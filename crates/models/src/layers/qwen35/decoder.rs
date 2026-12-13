@@ -15,7 +15,7 @@
 
 use crate::contract::Dtype;
 use crate::layers::attention::Attention;
-use crate::layers::gdn::GatedDeltaNet;
+use crate::layers::qwen35::gdn::GatedDeltaNet;
 use crate::layers::mlp::{Mlp, MlpAct};
 use crate::layers::rmsnorm::RmsNorm;
 use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, PlanSource};
@@ -208,7 +208,7 @@ impl DecoderLayer {
     }
 
     /// GDN mixer 访问器(E5-M4 fold 构树;spec 模块同 crate 消费)
-    pub(crate) fn gdn_mixer(&self) -> Option<&crate::layers::gdn::GatedDeltaNet> {
+    pub(crate) fn gdn_mixer(&self) -> Option<&crate::layers::qwen35::gdn::GatedDeltaNet> {
         match &self.mixer {
             TokenMixer::Gdn(g) => Some(g),
             _ => None,
@@ -322,7 +322,7 @@ mod tests {
 
         // Gdn 声明(GdnBuffers 零块)
         let tokens = 2usize;
-        let gdn_buf = crate::layers::gdn::GdnBuffers {
+        let gdn_buf = crate::layers::qwen35::gdn::GdnBuffers {
             conv_q: TensorOps::zeros(Dtype::F32, vec![4, 8, 3]),
             conv_k: TensorOps::zeros(Dtype::F32, vec![4, 8, 3]),
             conv_v: TensorOps::zeros(Dtype::F32, vec![4, 8, 3]),
@@ -611,7 +611,7 @@ mod tests {
     /// Gdn 分支单步 decode vs host(手搭 mixer 链逐段收割;门控 OWL_TEST_DEVICE)
     #[owl_test(gpu)]
     async fn gpu_gdn_layer_matches_host() {
-        use crate::layers::gdn::GdnBuffers;
+        use crate::layers::qwen35::gdn::GdnBuffers;
         let (nk, hk_dim, nv, hv_dim, hidden, inter) =
             (2usize, 4usize, 2usize, 4usize, 6usize, 5usize);
         let key_dim = nk * hk_dim;

@@ -25,13 +25,13 @@
 //!
 //! 这两处一旦抄错,后期只会表现为「能跑但 AL 低」,极难定位。黄金向量
 //! 在 `crates/models/tests/fixtures/ple_golden.json`,由
-//! `crates/models/src/layers/ple_golden.py`(同一份语义的 Python 移植)生成。
+//! `crates/models/src/layers/qwen4/ple/golden.py`(同一份语义的 Python 移植)生成。
 //!
 //! # 进度(P2/P3 已落)
 //!
 //! - **P2**:host pinned FP8 表(`engine::mem::ple_host::PleHostTable`)+ UVA
 //!   查表核 `owl_ple_lookup_fp8`(表在 host,零显存;GPU/CPU 逐位一致);
-//! - **P3**:gate / short-conv 的 GPU 核 + `models::layers::ple::PleLayer`
+//! - **P3**:gate / short-conv 的 GPU 核 + `models::layers::qwen4::ple::PleLayer`
 //!   容器(本模块的 `ple_gate` / `DilatedConvState` 是它们的算术真源与
 //!   对拍锚);
 //! - **P4(未做)**:官方 BF16 checkpoint 的 128 个 shard 流式装载 / 在线

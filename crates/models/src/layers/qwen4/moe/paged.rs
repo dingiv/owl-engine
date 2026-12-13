@@ -27,11 +27,11 @@
 //! 两个核各带一个**不解引用**的 `dep` 入参承担这些边（与 QSA 的 dep 同律）。
 
 use crate::contract::Dtype;
-use crate::layers::moe::expert_gemm::{
+use crate::layers::qwen4::moe::expert_gemm::{
     moe_expert_gemm, moe_expert_gemm_w4a16_map, moe_expert_gemm_w4a16_map_dst, moe_expert_gemv,
     moe_wave_split, no_row_map, no_src_row, F8_SCALE_BLOCK,
 };
-use crate::layers::moe::{
+use crate::layers::qwen4::moe::{
     combine, dispatch, offsets, offsets_skip, silu_mul, ExpertBankTensors, MoeSpec,
 };
 use crate::ops::SemanticKernel;
@@ -401,7 +401,7 @@ pub struct AwqHostBank {
     pub down_zp: TensorOps,
     /// **CPU 可读视图**（P0；`None` = 该档不提供 CPU 腿，例如 K=E 全驻留
     /// 把 host bank 别名到了设备槽）。构造点 = `build_awq`。
-    pub cpu: Option<crate::layers::moe::paged_cpu::AwqHostPtrs>,
+    pub cpu: Option<crate::layers::qwen4::moe::paged_cpu::AwqHostPtrs>,
 }
 
 impl AwqHostBank {
@@ -670,7 +670,7 @@ pub struct PagedRuntime {
     /// 每层**槽 → 专家**的初始放置（`admit` 用；K=E 档 = `0..K`）。
     pub placement: Vec<Vec<u32>>,
     /// **graph 内 CPU-miss 协同**（None = 纯 GPU；每层桥从 `layers[i].cpu_bridge` 取）。
-    pub cpu_bridge: Option<std::sync::Arc<crate::layers::moe::cpu_bridge::CpuBridgeRuntime>>,
+    pub cpu_bridge: Option<std::sync::Arc<crate::layers::qwen4::moe::cpu_bridge::CpuBridgeRuntime>>,
 }
 
 impl PagedRuntime {
@@ -842,7 +842,7 @@ pub fn wait_flag(flag: &TensorOps, target: u32, max_spins: usize) -> TensorOps {
 /// 均置 0，GPU 只跑 resident hit。
 #[allow(clippy::too_many_arguments)]
 pub fn cpu_publish(
-    bridge: &crate::layers::moe::cpu_bridge::CpuBridgeLayer,
+    bridge: &crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer,
     weights: &TensorOps,
     ids: &TensorOps,
     page: &TensorOps,
@@ -887,7 +887,7 @@ pub fn cpu_publish(
 /// **graph 内等 CPU 完成**；`dep` = 已算完的 GPU hit 输出（只建边，不读）。
 /// 返回 `ok` host 块；后续 combine 以它为 `dep` ⇒ 顺序固定。
 pub fn cpu_wait(
-    bridge: &crate::layers::moe::cpu_bridge::CpuBridgeLayer,
+    bridge: &crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer,
     dep: &TensorOps,
     max_spins: usize,
 ) -> TensorOps {
@@ -955,7 +955,7 @@ pub fn write_heat_profile(
 /// 槽 bank：与 host 同格式的 K 行设备块。
 #[derive(Clone)]
 pub enum PagedSlot {
-    Fp8(crate::layers::moe::ExpertBankTensors),
+    Fp8(crate::layers::qwen4::moe::ExpertBankTensors),
     Awq(AwqBankTensors),
     /// **GGUF 块字节槽 bank**（三件；`[slots·rows, row_bytes]` U8 逐槽整块）
     Gguf(GgufBankTensors),
@@ -1014,9 +1014,9 @@ pub struct PagedExpertLayer {
     pub ring: Option<PagedRing>,
     /// **CPU share 绑定**（P2；None = 纯 GPU）。有值时 `routed_forward_paged`
     /// 插入 `CpuShareSubmit`/`CpuShareFinish` host-op；图捕获档必须关。
-    pub cpu_share: Option<crate::layers::moe::cpu_pool::CpuShareLayer>,
+    pub cpu_share: Option<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
     /// **graph 内 CPU-miss 桥**（2026-12-13；None = 纯 GPU）。
-    pub cpu_bridge: Option<std::sync::Arc<crate::layers::moe::cpu_bridge::CpuBridgeLayer>>,
+    pub cpu_bridge: Option<std::sync::Arc<crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer>>,
 }
 
 /// plan：设备端落户（写槽表/波表/plan）。返回 `plan_count` 的别名节点。
@@ -1587,7 +1587,7 @@ pub fn unpermute(
 /// **单波 paged + CPU bridge / EP 窗口档的掩码 combine**：先看 `route_w`，0 跳过，
 /// 不读越窗/CPU entry 未初始化的 dispatch pos。加法序与 `combine` 相同。
 ///
-/// 校验与 [`crate::layers::moe::combine`] 同律（2026-12-17 复核）：本核是窗口档
+/// 校验与 [`crate::layers::qwen4::moe::combine`] 同律（2026-12-17 复核）：本核是窗口档
 /// **唯一**的 combine 入口，无校验的误用会变成设备侧越界读（读 `disp` 垃圾 pos）。
 pub fn combine_masked(
     ye: &TensorOps,
@@ -2126,11 +2126,11 @@ fn routed_forward_paged_impl(
         RouteInput::Router(router) => {
             let x32 = match x32 {
                 Some(v) => v.clone(),
-                None => crate::layers::moe::cast_f16_f32(x16),
+                None => crate::layers::qwen4::moe::cast_f16_f32(x16),
             };
-            let logits = crate::layers::moe::router_logits(&x32, router);
+            let logits = crate::layers::qwen4::moe::router_logits(&x32, router);
             let routed =
-                crate::layers::moe::route(&logits, t, spec.num_experts, k, spec.norm_topk_prob);
+                crate::layers::qwen4::moe::route(&logits, t, spec.num_experts, k, spec.norm_topk_prob);
             (
                 routed.slice_view(0, vec![entries]),
                 routed.slice_view(entries, vec![entries]),
@@ -2138,7 +2138,7 @@ fn routed_forward_paged_impl(
         }
         RouteInput::Logits { logits, stride } => {
             if use_front {
-                let (w, i, off, disp) = crate::layers::moe::front_route_dispatch(
+                let (w, i, off, disp) = crate::layers::qwen4::moe::front_route_dispatch(
                     logits,
                     stride,
                     spec.num_experts,
@@ -2151,7 +2151,7 @@ fn routed_forward_paged_impl(
                 front = Some((w.clone(), i.clone(), off, disp));
                 (w, i)
             } else {
-                let (routed, _off_unused) = crate::layers::moe::route_strided_off(
+                let (routed, _off_unused) = crate::layers::qwen4::moe::route_strided_off(
                     logits,
                     t,
                     spec.num_experts,
@@ -2197,7 +2197,7 @@ fn routed_forward_paged_impl(
     // 为什么在 `bridge` / `cpu_share` 之前：那两条支路的 masked 平面也必须是
     // 本地 id（它们下游同样按本地 E 建 off），否则越窗 id 会被静默丢弃。
     let (weights, ids) = if windowed {
-        let loc = crate::layers::moe::localize(
+        let loc = crate::layers::qwen4::moe::localize(
             &weights,
             &ids,
             entries,
@@ -2353,7 +2353,7 @@ fn routed_forward_paged_impl(
             _ if entries <= 64 && spec.local_experts() <= 256 && cpu_finish.is_none() => {
                 // off 的 bin 数 = **本地**专家数（EP 窗口档；非窗口 = 全局 E）。
                 let (disp, off) = if disp_zero {
-                    crate::layers::moe::rank_plan_zeroed(
+                    crate::layers::qwen4::moe::rank_plan_zeroed(
                         &ids,
                         &weights,
                         spec.local_experts(),
@@ -2361,7 +2361,7 @@ fn routed_forward_paged_impl(
                         k,
                     )
                 } else {
-                    crate::layers::moe::rank_plan(
+                    crate::layers::qwen4::moe::rank_plan(
                         &ids,
                         &weights,
                         spec.local_experts(),
@@ -2375,7 +2375,7 @@ fn routed_forward_paged_impl(
                 let off = offsets(&ids, spec.local_experts(), entries);
                 let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
                 let disp = if disp_zero {
-                    crate::layers::moe::dispatch_zeroed(
+                    crate::layers::qwen4::moe::dispatch_zeroed(
                         &ids,
                         &weights,
                         &off,
@@ -2688,7 +2688,7 @@ fn expert_waves_map(
     // 与 W4A16 **同一 bank**（w/s/zp 全不动）；差别只在 A 侧与算术。
     let a8 = matches!(paged.quant, PagedQuant::AwqG32A8);
     let (aq, aqs) = if a8 {
-        let (q, sc) = crate::layers::moe::expert_gemm::moe_quant_i8_row(xe, entries, spec.hidden);
+        let (q, sc) = crate::layers::qwen4::moe::expert_gemm::moe_quant_i8_row(xe, entries, spec.hidden);
         (Some(q), Some(sc))
     } else {
         (None, None)
@@ -2701,7 +2701,7 @@ fn expert_waves_map(
                 rows: usize,
                 cols: usize| {
         if let Some(xs) = xs {
-            crate::layers::moe::expert_gemm::moe_expert_gemm_w4a8_map(
+            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a8_map(
                 None,
                 x,
                 xs,
@@ -2764,8 +2764,8 @@ fn expert_waves_map(
     );
     let out = if a8 {
         let (dq, dqs) =
-            crate::layers::moe::expert_gemm::moe_quant_i8_row(&act, entries, spec.intermediate);
-        crate::layers::moe::expert_gemm::moe_expert_gemm_w4a8_map(
+            crate::layers::qwen4::moe::expert_gemm::moe_quant_i8_row(&act, entries, spec.intermediate);
+        crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a8_map(
             Some(ye),
             &dq,
             &dqs,
@@ -3043,7 +3043,7 @@ fn expert_waves(
         //   xq = q8_1(xe) → gate/up（同 xq）→ silu_mul → q8_1(act) → down
         // 权重零解量化驻留；`off[]` 是分组派发区间（一槽一支流）。
         PagedSlot::Gguf(slot) => {
-            use crate::layers::moe::expert_gemm::{
+            use crate::layers::qwen4::moe::expert_gemm::{
                 expert_gguf_gemm, expert_gguf_gemm_disp, gguf_quant_act_f16,
             };
             let PagedQuant::Gguf(tys) = paged.quant else {
@@ -3086,7 +3086,7 @@ fn expert_waves(
                 );
             let _ = route;
             if mma {
-                use crate::layers::moe::expert_gemm::{
+                use crate::layers::qwen4::moe::expert_gemm::{
                     expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq_jt, expert_gguf_mmq_jtb,
                     gguf_quant_act_mmq,
                 };
@@ -3230,16 +3230,16 @@ fn expert_waves(
             // **route 表**（M5-g/i）：`off[]` 反查一次，gate|up 与 down 复用。
             // 两条路都靠它去掉"每 CTA 一次二分"（台子：40.6→28.5 / 56→36.9 µs）。
             let route = (disp && ROUTE_DOWN).then(|| {
-                crate::layers::moe::expert_gemm::moe_route_from_off(off, entries, paged.slots)
+                crate::layers::qwen4::moe::expert_gemm::moe_route_from_off(off, entries, paged.slots)
             });
             let fused_gu = disp
-                && crate::layers::moe::expert_gemm::gu_disp_supported(
+                && crate::layers::qwen4::moe::expert_gemm::gu_disp_supported(
                     tys.gate,
                     tys.up,
                     spec.intermediate,
                 );
             let xq2 = if fused_gu && route.is_some() {
-                crate::layers::moe::expert_gemm::expert_gguf_gemm_gu_entry(
+                crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_gu_entry(
                     &slot.gate,
                     &slot.up,
                     tys.gate,
@@ -3254,7 +3254,7 @@ fn expert_waves(
                     paged.slots,
                 )
             } else if fused_gu {
-                crate::layers::moe::expert_gemm::expert_gguf_gemm_gu_disp(
+                crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_gu_disp(
                     &slot.gate,
                     &slot.up,
                     tys.gate,
@@ -3306,7 +3306,7 @@ fn expert_waves(
                 let short_row = spec.intermediate / be * bb
                     <= owl_kernels::family::gguf::EXPERT_ENTRY2_MAX_ROW_BYTES;
                 if short_row {
-                    return crate::layers::moe::expert_gemm::expert_gguf_gemm_entry2(
+                    return crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_entry2(
                         &slot.down,
                         tys.down,
                         route,
@@ -3320,7 +3320,7 @@ fn expert_waves(
                         spec.hidden,
                     );
                 }
-                crate::layers::moe::expert_gemm::expert_gguf_gemm_entry(
+                crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_entry(
                     &slot.down,
                     tys.down,
                     route,
@@ -3372,7 +3372,7 @@ fn expert_waves(
             // 上方注释：本输出是 [entries, hidden] 的每波部分和，标在这里
             // 会白搬 8 倍字节。
             if t <= 8 {
-                crate::layers::moe::expert_gemm::moe_expert_gemv(
+                crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv(
                     &act,
                     off,
                     &slot.down,
@@ -3401,7 +3401,7 @@ fn expert_waves(
             // 门：只接 `t > 16`（纯 prefill）。T=1 decode 是带宽受限的 GEMV，
             // T≤16 的 verify 是补零受限 —— 两者 int8 无收益（与 map 臂同判据）。
             if matches!(paged.quant, PagedQuant::AwqG32A8) && t > 16 {
-                use crate::layers::moe::expert_gemm::{moe_expert_gemm_w4a8, moe_quant_i8_row};
+                use crate::layers::qwen4::moe::expert_gemm::{moe_expert_gemm_w4a8, moe_quant_i8_row};
                 // **A 的行数按 xe 的真实源形态定**（2026-12-07 单卡分页档实案）：
                 // 多波档带 `src_row`（刀 A）时 xe 是 `[T, hidden]`（token 序），
                 // 不是 `[T·K, hidden]`；量化按 token 做、缩放按 `src_row` 取
@@ -3490,7 +3490,7 @@ fn expert_waves(
                         cols: usize| {
                 if decode {
                     match src_row {
-                        Some(sr) => crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
+                        Some(sr) => crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
                             x,
                             off,
                             sr,
@@ -3502,7 +3502,7 @@ fn expert_waves(
                             cols,
                             paged.slots,
                         ),
-                        None => crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+                        None => crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16(
                             x,
                             off,
                             w,
@@ -3516,7 +3516,7 @@ fn expert_waves(
                     }
                 } else if let Some(src) = src_row {
                     // **刀 A**：A 行由 `src_row` 给出（gather 折进 GEMM）
-                    crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_gsrc(
+                    crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16_gsrc(
                         x,
                         off,
                         w,
@@ -3529,7 +3529,7 @@ fn expert_waves(
                         paged.slots,
                     )
                 } else {
-                    crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+                    crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                         x,
                         off,
                         w,
@@ -3557,7 +3557,7 @@ fn expert_waves(
                 );
             }
             let act = if fused {
-                crate::layers::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
+                crate::layers::qwen4::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
                     xe,
                     off,
                     slot_gate,
@@ -3602,7 +3602,7 @@ fn expert_waves(
                     // gate/up）。2026-12-06 的「散射档不逐位」就是这条：把
                     // token id 当 A 行索引套在 act 上 ⇒ 取错行。现在传占位块 +
                     // gsrc=false，与 `None` 档同一 A 语义。
-                    crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_scatter(
+                    crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16_scatter(
                         merged_t,
                         &act,
                         off,
@@ -3625,7 +3625,7 @@ fn expert_waves(
                     // 旧代码这里无条件用 BM=64 grouped GEMM ⇒ 单 token 补零
                     // 63 行，单层 0.92 ms/token（nsys 5080 发 / 127 token）。
                     if decode {
-                        crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+                        crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16(
                             &act,
                             off,
                             &slot.down,
@@ -3644,7 +3644,7 @@ fn expert_waves(
                         // （**entry 序**），没被扫到的专家的整组行不会被写
                         // （实测 E=8/n=16：一半输出恒零）。n ≥ e 一律走
                         // grouped（grid.y=全部槽，覆盖与 ids 无关）。
-                        crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16_ids(
+                        crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16_ids(
                             &act,
                             off,
                             &slot.down,
@@ -3657,7 +3657,7 @@ fn expert_waves(
                             paged.slots,
                         )
                     } else {
-                        crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+                        crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                             &act,
                             off,
                             &slot.down,
@@ -3693,9 +3693,9 @@ mod gpu_tests {
     use super::*;
     use crate::contract::{Bytes, DeviceClient, Dtype};
     use crate::interpreters::{eval_ops, eval_ops_multi};
-    use crate::layers::moe::cpu_pool::{CpuJob, CpuPool, CpuShareLayer};
-    use crate::layers::moe::paged_cpu::{AwqHostPtrs, HostRegion};
-    use crate::layers::moe::{routed_forward, ExpertBankTensors, MoeSpec};
+    use crate::layers::qwen4::moe::cpu_pool::{CpuJob, CpuPool, CpuShareLayer};
+    use crate::layers::qwen4::moe::paged_cpu::{AwqHostPtrs, HostRegion};
+    use crate::layers::qwen4::moe::{routed_forward, ExpertBankTensors, MoeSpec};
     use crate::testkit;
 
     /// 两级张量的差值账（f16 输出；诊断/门共用）。
@@ -4402,7 +4402,7 @@ mod gpu_tests {
 
         let cfg =
             crate::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json")).expect("config");
-        let src = crate::formats::qwen4_load::open_qwen4_source_sharded(&dir, &cfg, slice, 2)
+        let src = crate::formats::qwen4::load::open_qwen4_source_sharded(&dir, &cfg, slice, 2)
             .expect("bank source");
         let (sr, sc) = (RI / 128, RH / 128);
         let read = |proj: &str, scale: bool, elems: usize| -> Vec<u8> {
@@ -5028,7 +5028,7 @@ mod gpu_tests {
             .collect();
         let x16 = TensorOps::from_host(Dtype::F16, vec![n, H], &h16(&x));
         let off_t = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&off));
-        let gate = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let gate = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x16,
             &off_t,
             &bank.gate,
@@ -5039,7 +5039,7 @@ mod gpu_tests {
             H,
             E,
         );
-        let up = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let up = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x16,
             &off_t,
             &bank.up,
@@ -5051,7 +5051,7 @@ mod gpu_tests {
             E,
         );
         let sep = silu_mul(&gate, &up);
-        let fused = crate::layers::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
+        let fused = crate::layers::qwen4::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
             &x16,
             &off_t,
             &bank.gate,
@@ -5116,7 +5116,7 @@ mod gpu_tests {
         let x16 = TensorOps::from_host(Dtype::F16, vec![n, H], &h16(&x));
         let off_t = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&off));
 
-        let gate = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let gate = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x16,
             &off_t,
             &bank.gate,
@@ -5127,7 +5127,7 @@ mod gpu_tests {
             H,
             E,
         );
-        let up = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let up = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x16,
             &off_t,
             &bank.up,
@@ -5140,7 +5140,7 @@ mod gpu_tests {
         );
         let act = silu_mul(&gate, &up);
         // 融合核与分开两核 + silu_mul 逐位对拍（临时门；通过后保留为回归）。
-        let act_fused = crate::layers::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
+        let act_fused = crate::layers::qwen4::moe::expert_gemm::moe_expert_gate_up_silu_w4a16(
             &x16,
             &off_t,
             &bank.gate,
@@ -5176,7 +5176,7 @@ mod gpu_tests {
             );
             panic!("gate/up/silu 融合核输出不一致");
         }
-        let ye = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let ye = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &act,
             &off_t,
             &bank.down,
@@ -5297,7 +5297,7 @@ mod gpu_tests {
             .map(|i| ((i as f32 + 3.0) * 0.013).sin() * 0.5)
             .collect();
         let xe = TensorOps::from_host(Dtype::F16, vec![N, H], &h16(&x));
-        let g1 = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let g1 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &xe,
             &off,
             &bank.gate,
@@ -5308,7 +5308,7 @@ mod gpu_tests {
             H,
             E,
         );
-        let g2 = crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+        let g2 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16(
             &xe,
             &off,
             &bank.gate,
@@ -5367,7 +5367,7 @@ mod gpu_tests {
         dispv[N..].fill(1.0);
         let disp = TensorOps::from_host(Dtype::F32, vec![2 * N], &f32b(&dispv));
         let xe = gather(&x2, &disp, &off, N, H, E);
-        let g1 = crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+        let g1 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16(
             &xe,
             &off,
             &bank.gate,
@@ -5378,7 +5378,7 @@ mod gpu_tests {
             H,
             E,
         );
-        let g2 = crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
+        let g2 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc(
             &x2,
             &off,
             &src,
@@ -6096,7 +6096,7 @@ mod gpu_tests {
         let off_t = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&off));
         let src_v: Vec<f32> = (0..N).map(|i| (i % T) as f32).collect();
         let src_t = TensorOps::from_host(Dtype::F32, vec![N], &f32b(&src_v));
-        use crate::layers::moe::expert_gemm::{
+        use crate::layers::qwen4::moe::expert_gemm::{
             moe_expert_gate_up_silu_w4a16, moe_expert_gemm_w4a16_gsrc,
         };
         let gate = moe_expert_gemm_w4a16_gsrc(
@@ -6202,10 +6202,10 @@ mod gpu_tests {
         let x_t = TensorOps::from_host(Dtype::F16, vec![n, cols], &h16(&x));
         let off_t = TensorOps::from_host(Dtype::F32, vec![e + 1], &f32b(&[0.0, n as f32]));
 
-        let a16 = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let a16 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x_t, &off_t, &w_t, &s_t, &z_t, n, rows, cols, e,
         );
-        use crate::layers::moe::expert_gemm::{moe_expert_gemm_w4a8, moe_quant_i8_row};
+        use crate::layers::qwen4::moe::expert_gemm::{moe_expert_gemm_w4a8, moe_quant_i8_row};
         let (q8, qs8) = moe_quant_i8_row(&x_t, n, cols);
         let a8 = moe_expert_gemm_w4a8(
             &q8,
@@ -6409,19 +6409,19 @@ mod gpu_tests {
         let off_t = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&[0.0, 2.0, 3.0]));
 
         // ---- A16 链 ----
-        let g16 = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let g16 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x_t, &off_t, &wg_t, &sg_t, &zg_t, n, I, H, E,
         );
-        let u16 = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let u16 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &x_t, &off_t, &wu_t, &su_t, &zu_t, n, I, H, E,
         );
         let a16 = silu_mul(&g16, &u16);
-        let y16 = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+        let y16 = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
             &a16, &off_t, &wd_t, &sd_t, &zd_t, n, H, I, E,
         );
 
         // ---- A8 链 ----
-        use crate::layers::moe::expert_gemm::{moe_expert_gemm_w4a8, moe_quant_i8_row};
+        use crate::layers::qwen4::moe::expert_gemm::{moe_expert_gemm_w4a8, moe_quant_i8_row};
         let (q8, qs8) = moe_quant_i8_row(&x_t, n, H);
         let g8 = moe_expert_gemm_w4a8(
             &q8,
@@ -6560,7 +6560,7 @@ mod gpu_tests {
         let x_t = TensorOps::from_host(Dtype::F16, vec![2, H], &h16(&x));
 
         let run = |w: &TensorOps| {
-            crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                 &x_t, &off_t, w, &s_t, &z_t, 2, I, H, E,
             )
         };
@@ -6906,7 +6906,7 @@ mod gpu_tests {
                 .collect();
             let xt = TensorOps::from_host(Dtype::F32, vec![t, H], &f32b(&x));
             let slow = xt.matmul_nt(&rt);
-            let fast = crate::layers::moe::router_logits(&xt, &rt);
+            let fast = crate::layers::qwen4::moe::router_logits(&xt, &rt);
             for (nm, op) in [("slow", &slow), ("fast", &fast)] {
                 let _ = eval_ops(op.step(), &mut gpu).await.expect("warm");
                 gpu.sync().await.unwrap();
@@ -6937,8 +6937,8 @@ mod gpu_tests {
                 worst = worst.max((x - y).abs());
             }
             // top-k 下标逐位相同（同 f32 语义只差求和序）
-            let r1 = crate::layers::moe::route(&slow, t, E, TOPK, true);
-            let r2 = crate::layers::moe::route(&fast, t, E, TOPK, true);
+            let r1 = crate::layers::qwen4::moe::route(&slow, t, E, TOPK, true);
+            let r2 = crate::layers::qwen4::moe::route(&fast, t, E, TOPK, true);
             let c1 = eval_ops(r1.step(), &mut gpu).await.expect("route1");
             let c2 = eval_ops(r2.step(), &mut gpu).await.expect("route2");
             let mut w1 = vec![0u8; 2 * t * TOPK * 4];
@@ -6996,16 +6996,16 @@ mod gpu_tests {
                 .collect();
             let xt = TensorOps::from_host(Dtype::F16, vec![t, H], &h16(&x));
             let slots = t * TOPK;
-            let x32 = crate::layers::moe::cast_f16_f32(&xt);
+            let x32 = crate::layers::qwen4::moe::cast_f16_f32(&xt);
             let logits = x32.matmul_nt(&router);
-            let routed = crate::layers::moe::route(&logits, t, E, TOPK, true);
+            let routed = crate::layers::qwen4::moe::route(&logits, t, E, TOPK, true);
             let weights = routed.slice_view(0, vec![slots]);
             let ids = routed.slice_view(slots, vec![slots]);
-            let off = crate::layers::moe::offsets(&ids, E, slots);
+            let off = crate::layers::qwen4::moe::offsets(&ids, E, slots);
             let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
-            let disp = crate::layers::moe::dispatch(&ids, &weights, &off, &inv, E, slots, TOPK);
+            let disp = crate::layers::qwen4::moe::dispatch(&ids, &weights, &off, &inv, E, slots, TOPK);
             let xe = gather(&xt, &disp, &off, slots, H, E);
-            let gate = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+            let gate = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                 &xe,
                 &off,
                 &bank.gate,
@@ -7016,7 +7016,7 @@ mod gpu_tests {
                 H,
                 E,
             );
-            let up = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+            let up = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                 &xe,
                 &off,
                 &bank.up,
@@ -7027,7 +7027,7 @@ mod gpu_tests {
                 H,
                 E,
             );
-            let gate_v = crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16(
+            let gate_v = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16(
                 &xe,
                 &off,
                 &bank.gate,
@@ -7039,7 +7039,7 @@ mod gpu_tests {
                 E,
             );
             let act = silu_mul(&gate, &up);
-            let down = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+            let down = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                 &act,
                 &off,
                 &bank.down,
@@ -7050,7 +7050,7 @@ mod gpu_tests {
                 I,
                 E,
             );
-            let y = crate::layers::moe::combine(&down, &disp, t, TOPK, H);
+            let y = crate::layers::qwen4::moe::combine(&down, &disp, t, TOPK, H);
             let names: Vec<(&str, TensorOps)> = vec![
                 ("router.matmul", logits),
                 ("route", routed),
@@ -7153,7 +7153,7 @@ mod gpu_tests {
                 PagedSlot::Awq(b) => b,
                 _ => unreachable!("awq bench"),
             };
-            let gate_only = crate::layers::moe::expert_gemm::moe_expert_gemm_w4a16(
+            let gate_only = crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm_w4a16(
                 &xe,
                 &off,
                 &bank.gate,
@@ -7166,7 +7166,7 @@ mod gpu_tests {
             );
             // 底噪：一个纯 elementwise 节点的墙钟（同 eval_ops 路径）
             let tiny = TensorOps::zeros(Dtype::F16, vec![16, 256]);
-            let tiny32 = crate::layers::moe::cast_f16_f32(&tiny);
+            let tiny32 = crate::layers::qwen4::moe::cast_f16_f32(&tiny);
             let _ = eval_ops(tiny32.step(), &mut gpu)
                 .await
                 .expect("tiny warmup");
@@ -7338,7 +7338,7 @@ mod gpu_tests {
             owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
             return;
         }
-        use crate::layers::moe::expert_gemm::moe_expert_gemv_w4a16;
+        use crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16;
         const H: usize = 2048;
         const I: usize = 512;
         const E: usize = 256;
@@ -7412,7 +7412,7 @@ mod gpu_tests {
             owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
             return;
         }
-        use crate::layers::moe::expert_gemm::{
+        use crate::layers::qwen4::moe::expert_gemm::{
             moe_expert_gemm_w4a16, moe_expert_gemm_w4a8, moe_quant_i8_row,
         };
         const H: usize = 2048;

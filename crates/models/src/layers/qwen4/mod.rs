@@ -20,17 +20,29 @@
 //! QSA 的真正 indexer/sparse attention 由平行任务先做 CPU 参考；本层暂时用
 //! `Qwen4Mixer::Full(Attention)` 保持形状可编译，**不声称它是 QSA**。
 
+// ── Qwen4 独有的层（文件名不再带 `qwen4_` 前缀） ──
+/// HyperConnection（4 条残差流 + 低秩 mixer；Qwen4 独有）。
+pub mod hyper;
+/// SparseMoE（256 路由专家 + shared_expert；Qwen3.5-27B 是**稠密**，故 MoE 只住这里）。
+pub mod moe;
+/// MTP 头（`blk.40.nextn.*` 草稿层）。
+pub mod mtp;
+/// PLE 注入面（4 条 HC 残差流 ↔ PLE 层）。
+pub mod ple;
+/// QSA 层（indexer 选择 + 稀疏注意力）+ paged 面与金标。
+pub mod qsa;
+
 use crate::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use crate::env::EnvProvider;
 use crate::formats::qwen4::{LayerKind, Qwen4Cfg, Qwen4Convention};
 use crate::layers::attention::Attention;
 use crate::layers::embedding::Embedding;
-use crate::layers::gdn::{GatedDeltaNet, GdnOptions};
-use crate::layers::hyper::HyperConnection;
-use crate::layers::moe::{paged, FeedForward, MoeFusion, MoeSpec};
-use crate::layers::ple::PleLayer;
-use crate::layers::qwen4_ple::{self as qwen4_ple, PleRun};
-use crate::layers::qwen4_qsa::{Qwen4Qsa, Qwen4QsaIndexerCfg};
+use crate::layers::qwen35::gdn::{GatedDeltaNet, GdnOptions};
+use crate::layers::qwen4::hyper::HyperConnection;
+use crate::layers::qwen4::moe::{paged, FeedForward, MoeFusion, MoeSpec};
+use crate::layers::qwen4::ple::PleLayer;
+use crate::layers::qwen4::ple::{self as ple_seam, PleRun};
+use crate::layers::qwen4::qsa::{Qwen4Qsa, Qwen4QsaIndexerCfg};
 use crate::model::CausalModel;
 use crate::module::{
     ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, QuantPlan, TpCtx,
@@ -500,7 +512,7 @@ pub struct Qwen4Model {
     adaptive: std::sync::Mutex<AdaptiveState>,
     /// **MTP 草稿头**（2026-12-13 W19；GGUF 自带 `blk.40.nextn.*`）。
     /// `None` = 本档不建（DFlash2/无投机）/ 尚未建（`build_mtp` 显式一步）。
-    pub mtp: Option<crate::layers::qwen4_mtp::Qwen4Mtp>,
+    pub mtp: Option<crate::layers::qwen4::mtp::Qwen4Mtp>,
 }
 
 impl Qwen4Model {
@@ -656,7 +668,7 @@ impl Qwen4Model {
         }
 
         let final_hc = HyperConnection::new(
-            crate::layers::hyper::HyperRole::Final,
+            crate::layers::qwen4::hyper::HyperRole::Final,
             t.hc_count,
             t.hidden_size,
             t.hc_lowrank,
@@ -1288,7 +1300,7 @@ impl Qwen4Model {
             // PLE：在该层**之后**注入（官方 `ple_layer_ids=[2]` ⇒ 下标 1）。
             if Some(li) == self.ple_layer {
                 streams = match (ple, self.ple.as_ref()) {
-                    (Some(run), Some(pl)) => qwen4_ple::inject(
+                    (Some(run), Some(pl)) => ple_seam::seam::inject(
                         pl,
                         &streams,
                         run,
@@ -1381,7 +1393,7 @@ impl Qwen4Model {
     ///
     /// 与主干的 `attach_paged` 分开：MTP 的 bank 是**第二份**（不同前缀、1 层），
     /// 由引擎在 `attach_paged` 之后单独建、单独挂。
-    pub fn attach_mtp_paged(&mut self, rt: crate::layers::moe::paged::PagedRuntime) -> Result<(), ModelError> {
+    pub fn attach_mtp_paged(&mut self, rt: crate::layers::qwen4::moe::paged::PagedRuntime) -> Result<(), ModelError> {
         let mtp = self.mtp.as_mut().ok_or_else(|| ModelError::Msg(
             "Qwen4Model::attach_mtp_paged: 模型未建 MTP 头（装载时 ctx.mtp=false）".into(),
         ))?;
@@ -1389,7 +1401,7 @@ impl Qwen4Model {
     }
 
     /// **MTP 声明的专家档**（`build_mtp_with` 时给的那份；None = 非 paged 档）。
-    pub fn mtp_paged_spec(&self) -> Option<crate::layers::moe::paged::PagedSpec> {
+    pub fn mtp_paged_spec(&self) -> Option<crate::layers::qwen4::moe::paged::PagedSpec> {
         self.mtp.as_ref().and_then(|m| m.paged_spec())
     }
 
@@ -1630,7 +1642,7 @@ impl CausalModel for Qwen4Model {
             .iter()
             .find_map(|l| l.ffn.moe_spec())
             .ok_or_else(|| ModelError::Msg("heat_dump: paged 档找不到 MoE spec".into()))?;
-        crate::layers::moe::paged::write_heat_profile(
+        crate::layers::qwen4::moe::paged::write_heat_profile(
             path,
             &hist,
             moe.expert_base,
@@ -1701,8 +1713,8 @@ impl CausalModel for Qwen4Model {
     fn fold_tree(
         &self,
         rec: &[TensorOps],
-        gdns_in: &[crate::layers::gdn::GdnBuffers],
-        gdns_out: &[crate::layers::gdn::GdnBuffers],
+        gdns_in: &[crate::layers::qwen35::gdn::GdnBuffers],
+        gdns_out: &[crate::layers::qwen35::gdn::GdnBuffers],
         slots: &TensorOps,
         cu: &TensorOps,
         slot_host: usize,
@@ -1730,7 +1742,7 @@ impl CausalModel for Qwen4Model {
             let Some(net) = layer.gdn_mixer() else {
                 continue;
             };
-            roots.extend(crate::layers::gdn::fold_layer(
+            roots.extend(crate::layers::qwen35::gdn::fold_layer(
                 net,
                 &rec[gi * per..(gi + 1) * per],
                 &gdns_in[gi],
@@ -1790,9 +1802,9 @@ impl Qwen4Model {
         // 检查点目录档（AWQ/safetensors）的输入面是 `mtp.fc_embedding/fc_hidden` 形态；
         // GGUF 是 `mtp.nextn.eh_proj`。判据 = 键前缀（base == "mtp" 即目录档）。
         let front_kind = if keys.is_literal_mtp() {
-            crate::layers::qwen4_mtp::MtpFrontKind::Hf
+            crate::layers::qwen4::mtp::MtpFrontKind::Hf
         } else {
-            crate::layers::qwen4_mtp::MtpFrontKind::Gguf
+            crate::layers::qwen4::mtp::MtpFrontKind::Gguf
         };
         if self.mtp.is_some() {
             return Err(ModelError::Msg(
@@ -1814,7 +1826,7 @@ impl Qwen4Model {
             act_silu: t.gdn.output_gate_type == "silu",
             split_proj: true,
         };
-        let mtp = crate::layers::qwen4_mtp::Qwen4Mtp::new_src_kind(
+        let mtp = crate::layers::qwen4::mtp::Qwen4Mtp::new_src_kind(
             t,
             src,
             keys,
@@ -1881,7 +1893,7 @@ impl Loadable for Qwen4Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::hyper::{HyperConnection, HyperRole};
+    use crate::layers::qwen4::hyper::{HyperConnection, HyperRole};
     use crate::layers::mlp::Mlp;
     use crate::module::{QuantPlan, StepKind};
 
@@ -1935,7 +1947,7 @@ mod tests {
             Qwen4Mixer::Gdn(GatedDeltaNet::new(2, 4, 4, 4, hidden, 1e-6, QuantPlan::F16)),
             hc(HyperRole::Mlp, 4, hidden, 2),
             FeedForward::moe(
-                crate::layers::moe::MoeSpec::new(8, 4, 2, 16, 16, true).unwrap(),
+                crate::layers::qwen4::moe::MoeSpec::new(8, 4, 2, 16, 16, true).unwrap(),
                 QuantPlan::F16,
             ),
         );
@@ -2090,13 +2102,13 @@ mod tests {
         let streams: Vec<TensorOps> = (0..hc)
             .map(|_| TensorOps::zeros(Dtype::F16, vec![t, h]))
             .collect();
-        let run = crate::layers::qwen4_ple::PleRun {
+        let run = crate::layers::qwen4::ple::PleRun {
             emb: TensorOps::zeros(Dtype::F16, vec![t, model.ple().unwrap().embed_dim()]),
             state: TensorOps::zeros(Dtype::F32, vec![1, hc * h, 9]),
             slots: TensorOps::zeros(Dtype::F32, vec![1]),
         };
         let ctx = ForwardCtx::minimal(t);
-        let out = crate::layers::qwen4_ple::inject(
+        let out = crate::layers::qwen4::ple::seam::inject(
             model.ple().unwrap(),
             &streams,
             &run,
@@ -2176,7 +2188,7 @@ pub fn build_decoder_layer(
     // HC 低秩件跟随主干计划（Uniform 档：quant=w4* ⇒ 稠密 W4A16/marlin g128；
     // 形状 eligible ⇒ 每 token 从 640 MB 降到 160 MB）。
     let attn_hc = HyperConnection::new_src(
-        crate::layers::hyper::HyperRole::Attention,
+        crate::layers::qwen4::hyper::HyperRole::Attention,
         Some(layer),
         t.hc_count,
         t.hidden_size,
@@ -2184,9 +2196,9 @@ pub fn build_decoder_layer(
         t.rms_norm_eps,
         ls,
     )
-    .with_fusion(crate::layers::hyper::HcFusion::Fused);
+    .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
     let mlp_hc = HyperConnection::new_src(
-        crate::layers::hyper::HyperRole::Mlp,
+        crate::layers::qwen4::hyper::HyperRole::Mlp,
         Some(layer),
         t.hc_count,
         t.hidden_size,
@@ -2194,7 +2206,7 @@ pub fn build_decoder_layer(
         t.rms_norm_eps,
         ls,
     )
-    .with_fusion(crate::layers::hyper::HcFusion::Fused);
+    .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
     let mixer = match kind {
         LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
             t.gdn.num_key_heads,

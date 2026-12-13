@@ -20,13 +20,16 @@
 //! 检查点实测(488 张量):BF16 为主 + `A_log`/`dt_bias` 两个 F32 裸键;
 //! conv1d 为 3D `[6144,1,4]`(扁平直读)。visual/mtp 153 键不在最小路径。
 
+/// **族装载类**（与 Qwen4 同一个契约：`formats::loader::FamilyLoad`）。
+pub mod load;
+
 use crate::contract::ModelError;
 use crate::formats::model_source::{HfKind, PlanIntent, SourceModel};
 use crate::model::{Model, ModelSpec};
 use crate::module::{KeyConvention, Loadable, LoaderCtx, LoaderOps};
 use std::path::Path;
 
-use super::HfFamily;
+use super::family::HfFamily;
 
 /// Qwen3.5 / Qwen3.8 族策略。
 pub struct Qwen35Family;
@@ -290,7 +293,7 @@ impl Loadable for crate::layers::dflash2::DFlash2Draft {
 
 /// MTP 头键映射(layout 期改写;与 Qwen35Convention::layer_key 同式,
 /// base = "mtp",层序号恒 0 —— 键约定住 specs 家规的落点)。
-impl Loadable for crate::layers::mtp::MtpPredictor {
+impl Loadable for crate::layers::qwen35::mtp::MtpPredictor {
     fn layout(&self, ctx: &LoaderCtx) -> LoaderOps {
         if self.is_gguf() {
             // GGUF 单文件:NextN 块 = `blk.<n>.nextn.*` + 同块全解码层。
@@ -1226,7 +1229,7 @@ mod tests {
     /// 一次(旧逐层 harvest 重放污染读数,已废;interpreter-tap.md §一)。
     #[tokio::test]
     async fn gpu_model_step_diag() -> Result<(), crate::contract::ModelError> {
-        use crate::layers::gdn::GdnBuffers;
+        use crate::layers::qwen35::gdn::GdnBuffers;
         use crate::layers::rope::Rope;
         use crate::module::KvBuffers;
 
@@ -1636,7 +1639,7 @@ mod tests {
     /// ⚠️ KV 槽本测独立 8 槽(测试常量 SLOTS=4 是 smoke 的两步口径)。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gpu_real_weights_prefill() {
-        use crate::layers::gdn::GdnBuffers;
+        use crate::layers::qwen35::gdn::GdnBuffers;
         use crate::layers::rope::Rope;
         use crate::module::KvBuffers;
         // 门控补齐(2026-10-16 收尾):本测原无门 ⇒ 全量跑默认占 0 号卡
@@ -1893,7 +1896,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gpu_real_weights_smoke() {
-        use crate::layers::gdn::GdnBuffers;
+        use crate::layers::qwen35::gdn::GdnBuffers;
         use crate::layers::rope::Rope;
         use crate::module::KvBuffers;
         // 门控恢复(2026-10-16 收尾):原注释掉 ⇒ 全量跑恒占 0 号卡
@@ -2298,7 +2301,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gpu_int8_vs_fp8_layerwise() -> Result<(), ModelError> {
         use crate::env::{EnvProvider, KvEnv, KvQuant};
-        use crate::layers::gdn::GdnBuffers;
+        use crate::layers::qwen35::gdn::GdnBuffers;
         use crate::layers::rope::Rope;
         use crate::module::{KvBuffers, KvInt8Planes};
         use crate::TensorOps;

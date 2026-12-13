@@ -8,8 +8,8 @@
 //! | [`kind`] | 起点格式探测(目录嗅探,零数据拷贝) | [`kind::detect`] |
 //! | [`spec`] | 起点维度事实(config.json 优先 + 形状兜底) | [`spec::ModelSpec`](crate::model::ModelSpec) |
 //! | [`family`] | 模型族策略（Qwen35 / Qwen4；具体实现住 `family/`） | [`family::HfFamily`] |
-//! | [`qwen4_bank`] | Qwen4 expert per-expert → 连续 F8 bank | [`qwen4_bank::Qwen4BankSource`] |
-//! | [`qwen4_load`] | Qwen4 单卡装载入口（bank + eval_load） | [`qwen4_load::load_qwen4_dir`] |
+//! | [`qwen4`] | **Qwen4 独有**：声明/bank/装载/参考/清单/GGUF/族桩（住 `qwen4/`） | [`qwen4::load::load_qwen4_dir`] |
+//! | [`qwen35`] | **Qwen3.5 独有**：规格集 + 族策略（住 `qwen35/`） | [`qwen35::Qwen35Convention`] |
 //! | [`load`] | 装载域解释器(Loadable::layout → 取数/变换/物化/流水) | [`load::load_from_dir`] |
 //! | [`awq_build`] | AWQ 源的**字节物化面**(缓存取用口/打包器;自 awq.rs 拆出) | [`awq_build`] |
 //! | [`util`] | **格式无关共享助手**(marlin 谓词 / 位型转换;两源同用,不得寄生于某一源) | [`util::marlin_eligible`] |
@@ -33,6 +33,8 @@ pub mod family;
 /// **GGUF 起点族**(2026-10-19;容器解析 + 元数据 + 内嵌词表 + 键约定 + 块字节源)
 pub mod gguf;
 pub mod kind;
+/// **族装载契约 + 唯一外层流程**（`FamilyLoad` / `load_with`）
+pub mod loader;
 pub mod load;
 pub mod mmap;
 /// **模型源统一个口**(`ModelSource`;装载流只认接口,不认格式;2026-11-04 clean-code)
@@ -40,13 +42,6 @@ pub mod model_source;
 pub mod ple_mmap;
 pub mod qwen35;
 pub mod qwen4;
-pub mod qwen4_bank;
-pub mod qwen4_fp8;
-pub mod qwen4_load;
-pub mod qwen4_gguf;
-pub mod qwen4_gguf_source;
-pub mod qwen4_manifest;
-pub mod qwen4_ref;
 pub mod safetensors;
 /// **装载面分片化**(S4 ②;确定性分片协议:pass + 源包装)
 pub mod shard;
@@ -115,10 +110,12 @@ pub(crate) fn split_multi(base: &str) -> Option<Vec<String>> {
 pub use awq::AwqSource;
 pub use kind::{detect, CheckpointKind, Detection, QuantScheme};
 pub use load::{eval_load, load_component, load_from_dir, open_source, LoadOpts};
+pub use loader::{load_with, FamilyLoad};
 pub use qwen35::{hybrid_3to1, load_tokenizer, qwen3_5_0_8b, qwen3_8_27b, Qwen35Convention};
-pub use qwen4_bank::Qwen4BankSource;
-pub use qwen4_load::{
-    compat_spec, load_qwen4_dir, open_qwen4_source, open_qwen4_source_sharded, Qwen4BankGeom,
+pub use qwen4::bank::Qwen4BankSource;
+pub use qwen4::load::{
+    compat_spec, open_qwen4_source, open_qwen4_source_sharded, Qwen4BankGeom, Qwen4LoadPlan,
+    Qwen4Loader,
 };
 pub use safetensors::SafeTensorsSource;
 pub use util::{marlin_eligible, marlin_n_pack};

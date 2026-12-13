@@ -12,7 +12,7 @@ float64 for the gate/conv math so that the Rust reference can be checked
 against a stable oracle.  Bit-exact BF16/FP16 rounding is a *later* GPU gate.
 
 Run:
-    python3 crates/models/src/layers/ple_golden.py > crates/models/tests/fixtures/ple_golden.json
+    python3 crates/models/src/layers/qwen4/ple/golden.py > crates/models/tests/fixtures/ple_golden.json
 
 The output is checked into the tree; regenerate only when the reference
 semantics change (then review the diff by hand).

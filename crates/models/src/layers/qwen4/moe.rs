@@ -120,7 +120,7 @@ impl MoeSpec {
     /// 当前 grouped FP8 核的几何前提（128×128 块缩放；单 expert 的行/列
     /// 都必须是 128 的整倍）。真实 Qwen4 满足；tiny 形状只用于容器测试。
     pub fn supports_fp8_bank(&self) -> bool {
-        const B: usize = crate::layers::moe::expert_gemm::F8_SCALE_BLOCK;
+        const B: usize = crate::layers::qwen4::moe::expert_gemm::F8_SCALE_BLOCK;
         self.hidden.is_multiple_of(B) && self.intermediate.is_multiple_of(B)
     }
 }
@@ -157,7 +157,7 @@ pub struct ExpertBankTensors {
 impl ExpertBank {
     pub fn new(spec: MoeSpec) -> Self {
         let (e, h, i) = (spec.num_experts, spec.hidden, spec.intermediate);
-        let b = crate::layers::moe::expert_gemm::F8_SCALE_BLOCK;
+        let b = crate::layers::qwen4::moe::expert_gemm::F8_SCALE_BLOCK;
         Self {
             gate: Weight::new_typed("mlp.experts.gate_proj", vec![e * i, h], Dtype::F8E4M3),
             gate_scale: Weight::new_typed(
@@ -468,9 +468,9 @@ pub fn routed_forward_pre_logits(
     let decode = t == 1;
     let gemm = |x: &TensorOps, w: &TensorOps, s: &TensorOps, rows: usize, cols: usize| {
         if decode {
-            crate::layers::moe::expert_gemm::moe_expert_gemv(x, &off, w, s, slots, rows, cols, e)
+            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv(x, &off, w, s, slots, rows, cols, e)
         } else {
-            crate::layers::moe::expert_gemm::moe_expert_gemm(x, &off, w, s, slots, rows, cols, e)
+            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm(x, &off, w, s, slots, rows, cols, e)
         }
     };
     let gate = gemm(
@@ -496,7 +496,7 @@ pub fn routed_forward_pre_logits(
     // 到 t≤8 就是丢了这个融合核才回归 5%）。
     let down_narrow = t <= 8 && t > 1;
     let ye = if down_narrow {
-        crate::layers::moe::expert_gemm::moe_expert_gemv(
+        crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv(
             &act,
             &off,
             &bank.down,
@@ -1952,7 +1952,7 @@ mod tests {
 
     #[tokio::test]
     async fn gpu_routed_forward_matches_cpu_reference() {
-        use crate::formats::qwen4_ref::{MoeExpert, MoeWeights};
+        use crate::formats::qwen4::reference::{MoeExpert, MoeWeights};
         use crate::ple::fp8::f32_to_e4m3;
         use crate::testkit::{f32b, gpu_client, gpu_enabled, harvest_f16, skip_note};
 
@@ -2002,7 +2002,7 @@ mod tests {
         // CPU 真值：同一份 F16 输入 + bank 解量化。
         let deq = |w: &[f32], s: &[f32], rows: usize, cols: usize| -> Vec<f32> {
             let f8b = f8(w);
-            crate::formats::qwen4_fp8::dequant_block_fp8(&f8b, s, rows, cols, 128).unwrap()
+            crate::formats::qwen4::fp8::dequant_block_fp8(&f8b, s, rows, cols, 128).unwrap()
         };
         let experts: Vec<MoeExpert> = (0..e)
             .map(|ex| MoeExpert {
@@ -2035,7 +2035,7 @@ mod tests {
             let got = harvest_f16(&mut gpu, &routed_forward(spec, &x, &router, &bank)).await;
             let mut want = Vec::with_capacity(t * h);
             for row in xv.chunks(h) {
-                want.extend(crate::formats::qwen4_ref::moe_token(row, h, i, k, &weights).unwrap());
+                want.extend(crate::formats::qwen4::reference::moe_token(row, h, i, k, &weights).unwrap());
             }
             let mut max_ref = 0f32;
             let mut max_d = 0f32;

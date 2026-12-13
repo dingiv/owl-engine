@@ -17,8 +17,8 @@ use std::path::Path;
 
 use crate::contract::ModelError;
 
-use super::mmap::open_raw_index;
-use super::qwen4::{LayerKind, Qwen4Cfg};
+use super::super::mmap::open_raw_index;
+use super::{LayerKind, Qwen4Cfg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Qwen4TensorClass {
@@ -341,7 +341,7 @@ impl Qwen4Manifest {
         Ok(())
     }
 
-    fn check_gdn(&self, base: &str, t: &super::qwen4::Qwen4TextCfg) -> Result<(), ModelError> {
+    fn check_gdn(&self, base: &str, t: &super::Qwen4TextCfg) -> Result<(), ModelError> {
         let g = &t.gdn;
         let key_dim = g.num_key_heads * g.key_head_dim;
         let value_dim = g.num_value_heads * g.value_head_dim;
@@ -383,7 +383,7 @@ impl Qwen4Manifest {
         Ok(())
     }
 
-    fn check_qsa(&self, base: &str, t: &super::qwen4::Qwen4TextCfg) -> Result<(), ModelError> {
+    fn check_qsa(&self, base: &str, t: &super::Qwen4TextCfg) -> Result<(), ModelError> {
         let q = &t.qsa;
         let b = format!("{base}.self_attn");
         self.expect(
@@ -432,7 +432,7 @@ impl Qwen4Manifest {
     fn check_ple(
         &self,
         ple: &crate::ple::config::PleCfg,
-        t: &super::qwen4::Qwen4TextCfg,
+        t: &super::Qwen4TextCfg,
     ) -> Result<(), ModelError> {
         let base = format!("model.language_model.layers.{}.ple", ple.layer_index - 1);
         self.expect(

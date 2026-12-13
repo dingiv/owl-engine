@@ -1269,9 +1269,9 @@ mod tests {
         slots_n: usize,
     ) -> (
         Vec<crate::module::KvBuffers>,
-        Vec<crate::layers::gdn::GdnBuffers>,
+        Vec<crate::layers::qwen35::gdn::GdnBuffers>,
     ) {
-        use crate::layers::gdn::GdnBuffers;
+        use crate::layers::qwen35::gdn::GdnBuffers;
         use crate::module::KvBuffers;
         let spec = c.text_spec.as_ref().expect("整装档 text_spec");
         let (hq, hkv, hd) = spec.full_heads;
@@ -1528,9 +1528,9 @@ mod tests {
                     int8: None,
                 })
                 .collect();
-            let gdns_step: Vec<crate::layers::gdn::GdnBuffers> = gdns
+            let gdns_step: Vec<crate::layers::qwen35::gdn::GdnBuffers> = gdns
                 .iter()
-                .map(|g| crate::layers::gdn::GdnBuffers {
+                .map(|g| crate::layers::qwen35::gdn::GdnBuffers {
                     conv_q: g.conv_q.clone(),
                     conv_k: g.conv_k.clone(),
                     conv_v: g.conv_v.clone(),
@@ -1758,9 +1758,9 @@ mod tests {
                         int8: None,
                     })
                     .collect();
-                let gdns_step: Vec<crate::layers::gdn::GdnBuffers> = gdns
+                let gdns_step: Vec<crate::layers::qwen35::gdn::GdnBuffers> = gdns
                     .iter()
-                    .map(|g| crate::layers::gdn::GdnBuffers {
+                    .map(|g| crate::layers::qwen35::gdn::GdnBuffers {
                         conv_q: g.conv_q.clone(),
                         conv_k: g.conv_k.clone(),
                         conv_v: g.conv_v.clone(),

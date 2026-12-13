@@ -539,6 +539,38 @@ impl WeightSource for AwqSource {
         self.prefetch_join();
     }
 
+    /// **设备反量化原料**（2026-12-19）：`{base}.weight` 的 f16 由三件在设备上现算。
+    ///
+    /// 只对 **Ct（pack-quantized）且 g32** 的源成立：`weight_packed` 是
+    /// `[out, k/8]` 的 I32 词（nibble 序 i%8）、`weight_scale` 是 `[out, k/32]`、
+    /// `weight_zero_point` 是 `[out/8, k/32]` 的 I32 词 —— 与本核的槽约定逐项对齐。
+    /// 其它形态（F16 直通 / 非 g32）返回 `None`，装载器走原路。
+    fn awq_u4_g32_parts(&self, base: &str) -> Taken<crate::module::AwqU4Parts<'_>> {
+        let Some((out, k, form)) = self.linear_form(base) else {
+            return Ok(None);
+        };
+        let QuantForm::Ct { pe, se, ze } = form else {
+            return Ok(None);
+        };
+        // 组宽必须正好 32（本核的语义）；尺度必须是 f16/bf16
+        if k % 32 != 0 || se.shape.len() != 2 || se.shape[1] != k / 32 {
+            return Ok(None);
+        }
+        let scales_f16 = match se.dtype {
+            safetensors::Dtype::F16 => true,
+            safetensors::Dtype::BF16 => false,
+            _ => return Ok(None),
+        };
+        Ok(Some(crate::module::AwqU4Parts {
+            packed: &self.maps[pe.map_ix][pe.start..pe.start + pe.nbytes],
+            scales: &self.maps[se.map_ix][se.start..se.start + se.nbytes],
+            scales_f16,
+            zp: &self.maps[ze.map_ix][ze.start..ze.start + ze.nbytes],
+            out_rows: out,
+            k,
+        }))
+    }
+
     fn take(&self, key: &str) -> Taken<Vec<f32>> {
         let Some(n) = self.elem_len(key)? else {
             return Ok(None);
@@ -753,7 +785,11 @@ impl WeightSource for AwqSource {
                 dst.len()
             )));
         }
+        let __t_resolve = std::time::Instant::now();
         let Some(resolved) = self.resolve(key)? else {
+        owl_shared::metrics::with_metrics_store(|s| {
+            s.timer_record_tag("load.awq.resolve", __t_resolve.elapsed(), file!(), line!())
+        });
             return Ok(None);
         };
         match resolved {
@@ -765,8 +801,16 @@ impl WeightSource for AwqSource {
                 // 设备重排原始键:I32 packed → U32 want(4B 同宽原样直拷)
                 if e.dtype == safetensors::Dtype::I32 && dtype == Dtype::U32 {
                     let s = e.start + offset_elems * 4;
+                    let __t = std::time::Instant::now();
                     copy_par(&self.maps[e.map_ix][s..s + need], dst);
+                    owl_shared::metrics::with_metrics_store(|m| {
+                        m.timer_record_tag("load.awq.copy", __t.elapsed(), file!(), line!())
+                    });
+                    let __t = std::time::Instant::now();
                     self.maps[e.map_ix].dontneed(s, need);
+                    owl_shared::metrics::with_metrics_store(|m| {
+                        m.timer_record_tag("load.awq.dontneed", __t.elapsed(), file!(), line!())
+                    });
                     return Ok(Some(()));
                 }
                 // **同宽直拷**(2026-12-04):源直供的 int8 权重 `i8q`(I8)与

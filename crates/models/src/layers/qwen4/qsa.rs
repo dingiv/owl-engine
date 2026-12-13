@@ -44,7 +44,7 @@ use crate::contract::{Dtype, ModelError};
 use crate::env::KvQuant;
 use crate::layers::linear::Linear;
 use crate::layers::narrow_strided;
-use crate::layers::qwen4_qsa::gpu as qsa_gpu;
+use crate::layers::qwen4::qsa::gpu as qsa_gpu;
 use crate::layers::rmsnorm::RmsNorm;
 use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, PlanSource, StepKind};
 use crate::ops::SemanticKernel;

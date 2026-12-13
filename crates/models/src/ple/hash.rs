@@ -416,7 +416,7 @@ mod tests {
         let ple = cfg.text.ple.as_ref().expect("ple");
         let syn = super::NgramLayout::synthesize(ple).unwrap();
         let t0 = std::time::Instant::now();
-        let ck = crate::formats::qwen4_load::load_ple_layout(dir, &cfg).unwrap();
+        let ck = crate::formats::qwen4::load::load_ple_layout(dir, &cfg).unwrap();
         eprintln!(
             "[ple-layout] load_ple_layout {:.2}s",
             t0.elapsed().as_secs_f32()

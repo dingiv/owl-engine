@@ -187,7 +187,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             for (i, &b) in bt.iter().enumerate() {
                 flat[i] = b as f32;
             }
-            let meta = owl_models::layers::qwen4_qsa::paged::build_metadata(
+            let meta = owl_models::layers::qwen4::qsa::paged::build_metadata(
                 qcfg,
                 &[pos + 1],
                 &[0, 1],

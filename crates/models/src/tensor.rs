@@ -486,7 +486,7 @@ impl TensorOps {
     /// weights ‖ ids）。eval 在 host 上下载 x/route、pool.submit，并把
     /// pending 结果挂在 `EvalCtx` 上等 [`Self::cpu_share_finish`]。
     pub fn cpu_share_submit(
-        share: std::sync::Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        share: std::sync::Arc<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
         x16: &TensorOps,
         weights: &TensorOps,
         ids: &TensorOps,
@@ -537,7 +537,7 @@ impl TensorOps {
 
     /// **CPU share 收割节点**（P2；parents = `[gpu_out, submit]`）。
     pub fn cpu_share_finish(
-        share: std::sync::Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        share: std::sync::Arc<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
         gpu_out: &TensorOps,
         submit: &TensorOps,
         t: usize,

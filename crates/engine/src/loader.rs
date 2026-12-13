@@ -172,12 +172,12 @@ fn default_cpu_threads() -> usize {
 
 /// 把 CPU share 绑定到已建好的 PagedRuntime（每层一个 CpuShareLayer）。
 fn attach_cpu_share(
-    runtime: &mut owl_models::layers::moe::paged::PagedRuntime,
+    runtime: &mut owl_models::layers::qwen4::moe::paged::PagedRuntime,
     cpu: PagedCpuCfg,
     tp_rank: usize,
 ) -> Result<()> {
-    use owl_models::layers::moe::cpu_pool::{CpuExpertMath, CpuPool, CpuShareLayer};
-    use owl_models::layers::moe::paged::PagedHost;
+    use owl_models::layers::qwen4::moe::cpu_pool::{CpuExpertMath, CpuPool, CpuShareLayer};
+    use owl_models::layers::qwen4::moe::paged::PagedHost;
     use std::sync::Arc;
 
     if cpu.gpu_experts == 0 || cpu.gpu_experts >= runtime.spec.experts {
@@ -260,16 +260,16 @@ async fn bridge_host_alloc<D: DeviceClient>(
 /// 全部在 capture 前完成；dispatcher 只轮询 req，不碰 TensorOps/GPU。
 async fn attach_cpu_bridge<D: DeviceClient>(
     face: &mut D,
-    runtime: &mut owl_models::layers::moe::paged::PagedRuntime,
+    runtime: &mut owl_models::layers::qwen4::moe::paged::PagedRuntime,
     cpu: PagedCpuCfg,
     hidden: usize,
     top_k: usize,
     tp_rank: usize,
 ) -> Result<()> {
     use owl_iface::contract::Dtype;
-    use owl_models::layers::moe::cpu_bridge::{CpuBridgeLayer, CpuBridgeRuntime, CPU_BRIDGE_MAX_T};
-    use owl_models::layers::moe::cpu_pool::{CpuExpertMath, CpuPool};
-    use owl_models::layers::moe::paged::PagedHost;
+    use owl_models::layers::qwen4::moe::cpu_bridge::{CpuBridgeLayer, CpuBridgeRuntime, CPU_BRIDGE_MAX_T};
+    use owl_models::layers::qwen4::moe::cpu_pool::{CpuExpertMath, CpuPool};
+    use owl_models::layers::qwen4::moe::paged::PagedHost;
     use owl_models::TensorOps;
 
     if tp_rank != 0 {
@@ -295,7 +295,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
         )));
     }
     if runtime.spec.rank.is_some()
-        && runtime.spec.evict != owl_models::layers::moe::paged::EvictPolicy::Static
+        && runtime.spec.evict != owl_models::layers::qwen4::moe::paged::EvictPolicy::Static
     {
         return Err(ModelError::Msg(
             "[store.moe] cpu_bridge 阈值 mask 只支持 id 前缀；配 profile 请用 evict=static".into(),
@@ -645,9 +645,13 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     /// - 词表/rope/视觉/草稿:`src.tokenizer()/rope()/vision()/draft_dir()`。
     ///
     /// 本函数只保留**设备面顺序**:建模 → 权重 → 词表 → rope → 视觉。
+    /// **Qwen3.5 族的唯一装载口**（2026-12-19）：模型构造 + 权重装载走
+    /// [`owl_models::formats::qwen35::load::Qwen35Loader`]（= 与 Qwen4 同一个
+    /// `FamilyLoad` 契约 + 同一条 `load_with` 流程）；本函数只做**引擎侧记账**
+    /// （词表 / rope / 视觉 / 分相日志 / `LoadedModel` 装配）。
     async fn load_source(
         &mut self,
-        src: &dyn ModelSource,
+        src: Box<dyn ModelSource>,
         intent: &crate::LoadIntent,
     ) -> Result<LoadedModel> {
         let t_flow = std::time::Instant::now();
@@ -659,20 +663,26 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let _ = owl_shared::metrics::init_metrics(owl_shared::metrics::MetricsStore::new());
 
         let spec = src.spec().clone();
+        let opts = self.load_opts(&*src, spec.dtype)?;
+        let ctx = opts.ctx();
         let t_plan = std::time::Instant::now();
-        let built = src.build_model(&PlanIntent {
-            quant: intent.quant,
-            head: intent.head,
-            embed: intent.embed,
-            rope_cap: self.rope_pos_cap.max(self.max_context_length),
-        })?;
-        let t_plan = t_plan.elapsed();
-
-        let opts = self.load_opts(src, spec.dtype)?;
+        let plan = owl_models::formats::qwen35::load::Qwen35LoadPlan {
+            intent: PlanIntent {
+                quant: intent.quant,
+                head: intent.head,
+                embed: intent.embed,
+                rope_cap: self.rope_pos_cap.max(self.max_context_length),
+            },
+            log_tag: "qwen35",
+        };
         let t_weights = std::time::Instant::now();
-        load_component(self.face, &built.model, src.weights(), opts).await?;
+        let (built_model, _manifest, src, quant_plan) =
+            owl_models::formats::qwen35::load::Qwen35Loader::new(self.face, src)
+                .load(plan, &ctx)
+                .await?;
         let t_weights = t_weights.elapsed();
-        let arc_model = Arc::new(built.model);
+        let t_plan = t_plan.elapsed() - t_weights;
+        let arc_model = Arc::new(built_model);
 
         // Qwen3.5 sliding 层 alt rope 是 host 计算表（不在检查点里），
         // 与主 rope 同一条 `eval_load` 通道装载（Model 自持）。
@@ -722,7 +732,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             tokenizer: tok.tokenizer,
             rope,
             spec,
-            quant_plan: built.quant_plan,
+            quant_plan,
             mtp_dir: self.mtp_override.clone().or_else(|| src.draft_dir()),
             vlm,
             ple: None,
@@ -755,7 +765,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // 源的 `build_model` 响亮拒(计划是**逐张量**事实)。
             crate::LoadArm::Gguf(_) => {
                 let src = self.gguf_source(dir)?;
-                self.load_source(&src, intent).await
+                self.load_source(Box::new(src), intent).await
             }
             // Qwen4 是独立模型类型，走专用装载入口（不实现 ModelSource）。
             crate::LoadArm::Qwen4Fp8 => self.load_qwen4(dir).await,
@@ -826,7 +836,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             head: QuantPlan::F16,
             embed: None,
         };
-        self.load_source(&src, &intent).await
+        self.load_source(Box::new(src), &intent).await
     }
 
     /// **GGUF 单文件装载**(2026-10-19 gguf 轮;设计 §四 L4 / REQ-GGUF-02)。
@@ -850,7 +860,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             head: QuantPlan::F16,
             embed: None,
         };
-        self.load_source(&src, &intent).await
+        self.load_source(Box::new(src), &intent).await
     }
 
     /// **视觉塔装载**(`[vision] enabled`;两档共用同一份 —— 0.8B 与 27B 的
@@ -967,7 +977,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         enable_ple: bool,
         slots: usize,
         residency: Option<f32>,
-        quant: owl_models::layers::moe::paged::PagedQuant,
+        quant: owl_models::layers::qwen4::moe::paged::PagedQuant,
         evict: owl_shared::config::MoeEvict,
         profile: &str,
         heat_dump: &str,
@@ -986,7 +996,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         enable_ple: bool,
         slots: usize,
         residency: Option<f32>,
-        quant: owl_models::layers::moe::paged::PagedQuant,
+        quant: owl_models::layers::qwen4::moe::paged::PagedQuant,
         evict: owl_shared::config::MoeEvict,
         profile: &str,
         heat_dump: &str,
@@ -1004,7 +1014,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             heat_dump,
             ring_slots,
             cpu,
-            owl_models::layers::moe::paged::AdaptiveCfg::default(),
+            owl_models::layers::qwen4::moe::paged::AdaptiveCfg::default(),
         )
         .await
     }
@@ -1017,13 +1027,13 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         enable_ple: bool,
         slots: usize,
         residency: Option<f32>,
-        quant: owl_models::layers::moe::paged::PagedQuant,
+        quant: owl_models::layers::qwen4::moe::paged::PagedQuant,
         evict: owl_shared::config::MoeEvict,
         profile: &str,
         heat_dump: &str,
         ring_slots: usize,
         cpu: Option<PagedCpuCfg>,
-        adaptive: owl_models::layers::moe::paged::AdaptiveCfg,
+        adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
     ) -> Result<LoadedModel> {
         let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
         // `[store.moe] residency` → 每层槽数（唯一换算点：这里才知道 E）。
@@ -1047,14 +1057,14 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             }
         };
         let policy = match evict {
-            owl_shared::config::MoeEvict::Lru => owl_models::layers::moe::paged::EvictPolicy::Lru,
-            owl_shared::config::MoeEvict::Lfu => owl_models::layers::moe::paged::EvictPolicy::Lfu,
+            owl_shared::config::MoeEvict::Lru => owl_models::layers::qwen4::moe::paged::EvictPolicy::Lru,
+            owl_shared::config::MoeEvict::Lfu => owl_models::layers::qwen4::moe::paged::EvictPolicy::Lfu,
             owl_shared::config::MoeEvict::Static => {
-                owl_models::layers::moe::paged::EvictPolicy::Static
+                owl_models::layers::qwen4::moe::paged::EvictPolicy::Static
             }
-            owl_shared::config::MoeEvict::Host => owl_models::layers::moe::paged::EvictPolicy::Host,
+            owl_shared::config::MoeEvict::Host => owl_models::layers::qwen4::moe::paged::EvictPolicy::Host,
         };
-        if policy == owl_models::layers::moe::paged::EvictPolicy::Static && cpu.is_none() {
+        if policy == owl_models::layers::qwen4::moe::paged::EvictPolicy::Static && cpu.is_none() {
             return Err(ModelError::Msg(
                 "[store.moe] evict=static 需要 cpu_bridge=true".into(),
             ));
@@ -1067,7 +1077,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 )));
             }
         }
-        let spec = owl_models::layers::moe::paged::PagedSpec::new_with_quant(
+        let spec = owl_models::layers::qwen4::moe::paged::PagedSpec::new_with_quant(
             cfg.text.moe.num_experts,
             slots,
             quant,
@@ -1142,7 +1152,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         &mut self,
         src: Qwen4Src<'_>,
         enable_ple: bool,
-        paged: Option<owl_models::layers::moe::paged::PagedSpec>,
+        paged: Option<owl_models::layers::qwen4::moe::paged::PagedSpec>,
         cpu: Option<PagedCpuCfg>,
     ) -> Result<LoadedModel> {
         let dir = src.tokenizer_dir();
@@ -1161,7 +1171,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         // **源分家**（2026-12-13）：HF 目录 = config.json；GGUF = 文件 KV（`to_qwen4_cfg`）。
         let gguf_src = match src {
             Qwen4Src::Gguf(p) => Some(std::sync::Arc::new(
-                owl_models::formats::qwen4_gguf_source::Qwen4GgufSource::open(p)?,
+                owl_models::formats::qwen4::gguf_source::Qwen4GgufSource::open(p)?,
             )),
             Qwen4Src::Dir(_) => None,
         };
@@ -1200,7 +1210,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
         let gguf_spec = match &gguf_src {
             // 槽数 = **本地**专家数（EP 窗口；TP2 时 E/world）。
-            Some(g) => Some(owl_models::formats::qwen4_load::qwen4_gguf_paged_spec(
+            Some(g) => Some(owl_models::formats::qwen4::load::qwen4_gguf_paged_spec(
                 g,
                 local.text.moe.local_experts,
             )?),
@@ -1241,49 +1251,26 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         });
         // **MoE bank 事实**（哪档建的都从这里出去给 store 登账）。
         let mut moe_facts: Option<MoeLoad> = None;
-        let (mut qmodel, manifest) = if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
-            // **MTP 头**（`blk.N.nextn.*`）在这里就建：`eval_load` 之后源释放，
-            // 没有第二次装载机会（施工单 §37.5-4）。
-            owl_models::formats::qwen4_load::load_qwen4_gguf_from_ex(
-                g,
-                self.face,
-                &ctx,
-                enable_ple,
-                Some(spec.clone()),
-                // **MTP 只在非首段建**（PP；2026-12-16 M5）：
-                // 草稿链/`mtp_h` 出口/head 都在末段；首段建它 = 白占 + 把
-                // blk.40 的键写进首段的计划（首段连 proposer 都没有）。
-                want_mtp,
-            )
-            .await?
-        } else {
-            match paged {
-                Some(spec) => {
-                    owl_models::formats::qwen4_load::load_qwen4_dir_paged_head(
-                        dir,
-                        self.face,
-                        &ctx,
-                        enable_ple,
-                        spec,
-                        self.head_plan,
-                        self.dense_plan,
-                        self.mtp_dense_plan,
-                    )
-                    .await?
-                }
-                None => {
-                    owl_models::formats::qwen4_load::load_qwen4_dir_with_ple_head(
-                        dir,
-                        self.face,
-                        &ctx,
-                        enable_ple,
-                        self.head_plan,
-                        self.dense_plan,
-                        self.mtp_dense_plan,
-                    )
-                    .await?
-                }
+        // **一个族一个装载类 + 一份参数**（2026-12-19）：原来这里是
+        // `{dir,gguf} × {ple,head,paged}` 的 5 个自由函数分支 —— 组合写在函数名里。
+        let plan = owl_models::formats::qwen4::load::Qwen4LoadPlan {
+            enable_ple,
+            paged: paged.clone(),
+            head_plan: self.head_plan,
+            dense_plan: self.dense_plan,
+            mtp_dense_plan: self.mtp_dense_plan,
+            // **MTP 只在非首段建**（PP；2026-12-16 M5）：草稿链/`mtp_h` 出口/head
+            // 都在末段；首段建它 = 白占 + 把 blk.40 的键写进首段的计划。
+            build_mtp: want_mtp,
+        };
+        let mut q4 = owl_models::formats::qwen4::load::Qwen4Loader::new(self.face);
+        let (mut qmodel, manifest) = match gguf_src.as_ref() {
+            Some(g) => {
+                // **MTP 头**（`blk.N.nextn.*`）由装载类的 `pre_eval` 建：
+                // `eval_load` 之后源释放，没有第二次装载机会（施工单 §37.5-4）。
+                q4.load_gguf_from(g.as_ref(), plan, &ctx).await?
             }
+            None => q4.load_dir(dir, plan, &ctx).await?,
         };
         if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
             // 预读线程必须在 DMA 前收口（否则 DMA 与预读抢 I/O）
@@ -1336,7 +1323,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             if want_mtp {
                 // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
                 // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
-                let mtp_spec = owl_models::formats::qwen4_load::qwen4_gguf_mtp_paged_spec(
+                let mtp_spec = owl_models::formats::qwen4::load::qwen4_gguf_mtp_paged_spec(
                     g,
                     local.text.moe.local_experts,
                 )?;
@@ -1566,7 +1553,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let rctx = self.shard_ctx(dtype);
         owl_models::interpreters::eval_load(&rope, self.face, &rope.tables(), &rctx).await?;
 
-        let spec = owl_models::formats::qwen4_load::compat_spec(&local, dtype, tok_spec.clone());
+        let spec = owl_models::formats::qwen4::load::compat_spec(&local, dtype, tok_spec.clone());
         // PLE 大表的装载事实：只有 `enable_ple` 且配置带 PLE 时才给 ——
         // 表本体（128 shard × F8）由引擎 boot 流式装进 pinned host 段。
         let ple = match enable_ple.then(|| local.text.ple.as_ref()).flatten() {
@@ -1594,7 +1581,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                     })
                 } else {
                     let hf = src.hf_dir()?;
-                    let layout = owl_models::formats::qwen4_load::load_ple_layout(hf, &cfg)?;
+                    let layout = owl_models::formats::qwen4::load::load_ple_layout(hf, &cfg)?;
                     Some(PleLoad {
                         dir: hf.to_path_buf(),
                         gguf: None,
@@ -1605,6 +1592,12 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 }
             }
         };
+        // **装载分相汇总**（2026-12-19）：Qwen4 与 Qwen3.5 走同一套
+        // `load.fam.<族>.<相>` + 逐键相（`load.convert` / `load.htod` / …）探针，
+        // 这里与 27B 的 `load_awq` 对称打印，装载速度才可跨族/跨 build 对拍。
+        owl_shared::metrics::query_metrics(
+            &owl_shared::metrics::MetricsFilter::new().tag_prefix("load."),
+        );
         let model: Arc<dyn CausalModel> = Arc::new(qmodel);
         // **MTP 头事实**（2026-12-13 W15d 立案）：本 GGUF 的 `blk.40.nextn.*`
         // 就是 MTP 草稿层（`Qwen4GgufSource::mtp_layers() > 0`），但**草稿面还没接**
@@ -1686,7 +1679,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 device_repack: false,
             },
         )?;
-        self.load_source(&src, intent).await
+        self.load_source(Box::new(src), intent).await
     }
 
     /// W4A16 装载(E3;llm-compressor 产物目录):装载期重排到 marlin
@@ -1729,7 +1722,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             head: QuantPlan::F16,
             embed: None,
         };
-        self.load_source(&src, &intent).await
+        self.load_source(Box::new(src), &intent).await
     }
 
     /// Qwen3.8-27B AWQ-INT4 装载(2026-10-01;cyankiwi g32-asym 检查点):
@@ -1804,7 +1797,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 device_repack,
             },
         )?;
-        let out = self.load_source(&src, intent).await?;
+        let out = self.load_source(Box::new(src), intent).await?;
         owl_shared::metrics::with_metrics_store(|s| {
             let _ = s.timer_end("load.27b.total", file!(), line!());
         });

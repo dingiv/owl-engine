@@ -22,7 +22,7 @@ down_scale.bin     [E*H/128, I/128] f32
 ```bash
 cd packages/owl/tools/awq-forge
 PYTHONPATH= .venv/bin/python \
-  ../../../owl-worktrees/qwen4-35b-a3b/crates/models/src/layers/moe/dump_bank.py \
+  ../../../owl-worktrees/qwen4-35b-a3b/crates/models/src/layers/qwen4/moe/dump_bank.py \
   --ckpt ../../../../models/Qwen/Qwen4-35B-A3B-FP8 \
   --layer 0 --experts 4 --out /tmp/qwen4_bank
 ```

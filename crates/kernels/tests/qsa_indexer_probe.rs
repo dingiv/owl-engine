@@ -1,6 +1,6 @@
 //! Qwen4 QSA GPU indexer 验收（2026-12-04）。
 //!
-//! fixture = `crates/models/src/layers/qwen4_qsa/kernel_case.json`（HF 5.26 真几何：
+//! fixture = `crates/models/src/layers/qwen4/qsa/kernel_case.json`（HF 5.26 真几何：
 //! T=32, hidden 2048, indexer 4×128, compress 4, budget 16, width 19）。
 //! indexer 输入是 f32（HF 的 linear/norm 输出），不是 f16。
 //! 覆盖两个核：
@@ -92,7 +92,7 @@ fn qsa_indexer_matches_hf_fixture() {
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/models/src/layers/qwen4_qsa/kernel_case.json");
+        .join("../../crates/models/src/layers/qwen4/qsa/kernel_case.json");
     let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture read"))
         .expect("fixture json");
 
@@ -261,7 +261,7 @@ fn qsa_indexer_paged_matches_hf_fixture() {
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/models/src/layers/qwen4_qsa/kernel_case.json");
+        .join("../../crates/models/src/layers/qwen4/qsa/kernel_case.json");
     let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture read"))
         .expect("fixture json");
     let cfg = &root["cfg"];

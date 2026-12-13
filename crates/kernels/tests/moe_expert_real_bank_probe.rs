@@ -4,11 +4,11 @@
 //! bank 布局 + 128×128 块缩放网格**与核一致 —— 例如 `weight_scale_inv` 若被
 //! 转置、或 expert 拼接顺序与 loader 不一致，合成数据永远抓不到。
 //!
-//! fixture 由 `crates/models/src/layers/moe/dump_bank.py` 生成：
+//! fixture 由 `crates/models/src/layers/qwen4/moe/dump_bank.py` 生成：
 //!
 //! ```bash
 //! cd packages/owl/tools/awq-forge
-//! .venv/bin/python ../../../owl-worktrees/qwen4-35b-a3b/crates/models/src/layers/moe/dump_bank.py \
+//! .venv/bin/python ../../../owl-worktrees/qwen4-35b-a3b/crates/models/src/layers/qwen4/moe/dump_bank.py \
 //!   --ckpt ../../../../models/Qwen/Qwen4-35B-A3B-FP8 --layer 0 --experts 4 --out /tmp/qwen4_bank
 //!
 //! OWL_MOE_BANK_DIR=/tmp/qwen4_bank OWL_TEST_DEVICE=41:00.0 GDN_TRITON_BUILD=0 \

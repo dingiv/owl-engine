@@ -623,7 +623,7 @@ impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
         };
         // 逐层把 host-mapped `stat` 里的已观测事实喂给 store 的审计账
         // （零 D2H、零副作用；审计逻辑与判定都在 `owl_store::moe_audit`）。
-        use owl_models::layers::moe::paged::MoeEvictKind;
+        use owl_models::layers::qwen4::moe::paged::MoeEvictKind;
         for (layer, l) in rt.layers.iter().enumerate() {
             let stat = &l.state.stat;
             // 事件环里 kind 的字面值 → 审计账的种类；未知值保留原字（账里计异常）。

@@ -5,7 +5,7 @@
 //! `&MtpPredictor`）、首轮把草稿**返回**而不是写 `spec_drafts_host` 侧信道。
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
-use owl_models::layers::mtp::MtpPredictor;
+use owl_models::layers::qwen35::mtp::MtpPredictor;
 use owl_models::module::KvBuffers;
 use owl_models::TensorOps;
 

@@ -22,6 +22,24 @@
 //! **本阶段边界**：纯文本、无 MTP、无视觉；`vision` 只解析声明，不参与
 //! 首版装载。PLE 配置复用 [`crate::ple::config::PleCfg`]（P0–P3 已验收）。
 
+// ── Qwen4 独有的各个面（文件名不再带 `qwen4_` 前缀） ──
+/// expert per-expert → 连续 bank 的**权重源包装**（虚拟键）。
+pub mod bank;
+/// 族策略桩（`HfFamily` 注册表用；`--check` 认 `qwen4_moe`）。
+pub mod family;
+/// block-FP8 的 CPU 参考解量化。
+pub mod fp8;
+/// GGUF 容器面（元数据/键约定/块字节；零设备）。
+pub mod gguf;
+/// GGUF 权重源（键 → 字节）。
+pub mod gguf_source;
+/// 单卡装载入口（bank + `eval_load`）。
+pub mod load;
+/// 纯 host 权重清单审计面。
+pub mod manifest;
+/// CPU 参考块（HC / GDN / QSA 金标）。
+pub mod reference;
+
 use serde_json::Value;
 
 use crate::contract::ModelError;

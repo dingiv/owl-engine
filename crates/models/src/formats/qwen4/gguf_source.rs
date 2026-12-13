@@ -20,7 +20,7 @@ use crate::contract::{Dtype, ModelError};
 use crate::formats::gguf::dequant::dequant_all;
 use crate::formats::gguf::shard::ShardSel;
 use crate::formats::gguf::transform::{rank_head_order, vhead_q8_blocks_rank};
-use crate::formats::qwen4_gguf::{
+use crate::formats::qwen4::gguf::{
     col_perm_bytes, join_rows_bytes, permute_rows_bytes, ssm_a_to_log, GgufSet, Qwen4GgufKv,
 };
 use crate::module::{PlanTable, QuantPlan, Taken, WeightSource};
@@ -982,7 +982,7 @@ impl Qwen4GgufSource {
         let phys = kf.phys.as_str();
         if phys == "blk" || phys.ends_with("ssm_a") {
             // ① ssm_a：ln(-x) 后还原序（表长 nv，hd=1）
-            let perm = crate::formats::qwen4_gguf::vhead_perm(nk, nv, 1);
+            let perm = crate::formats::qwen4::gguf::vhead_perm(nk, nv, 1);
             v = v
                 .into_iter()
                 .map(|x| ssm_a_to_log(x).map_err(ModelError::Msg))
@@ -990,7 +990,7 @@ impl Qwen4GgufSource {
             v = unpermute_1d(&v, &perm, "ssm_a")?;
         } else if phys.ends_with("ssm_dt.bias") || phys.ends_with("ssm_dt") {
             // ② dt_bias：还原序（表长 nv，hd=1）
-            let perm = crate::formats::qwen4_gguf::vhead_perm(nk, nv, 1);
+            let perm = crate::formats::qwen4::gguf::vhead_perm(nk, nv, 1);
             v = unpermute_1d(&v, &perm, "ssm_dt")?;
         } else if phys.ends_with("ssm_conv1d.weight") {
             // ③ conv1d：GGML `[kern, channels]` 展平后**恰好** = owl 的
@@ -1006,7 +1006,7 @@ impl Qwen4GgufSource {
                 )));
             }
             // 表按**头**取（hd=1 ⇒ 长度 nv）；搬的粒度 = 一个头的全部 kernel 系数
-            let perm = crate::formats::qwen4_gguf::vhead_perm(nk, nv, 1);
+            let perm = crate::formats::qwen4::gguf::vhead_perm(nk, nv, 1);
             let v0 = 2 * key_dim;
             let blk = hd * kern;
             let mut out = v.clone();
@@ -1681,7 +1681,7 @@ mod tests {
                     kv.ssm_time_step_rank,
                     kv.ssm_state_size,
                 );
-                let perm = crate::formats::qwen4_gguf::vhead_perm(nk, nv, hd);
+                let perm = crate::formats::qwen4::gguf::vhead_perm(nk, nv, hd);
                 let cols = nv * hd;
                 let rows = got.len() / cols;
                 let mut out = got.clone();
@@ -1856,7 +1856,7 @@ mod tests {
         };
         let src = Qwen4GgufSource::open(&first).expect("open source");
         let kv = src.kv();
-        let perm = crate::formats::qwen4_gguf::vhead_perm(
+        let perm = crate::formats::qwen4::gguf::vhead_perm(
             kv.ssm_group_count,
             kv.ssm_time_step_rank,
             kv.ssm_state_size,

@@ -31,6 +31,11 @@
 //! bf16→f16 转换的精度损失可忽略。将来要 bf16 直读 = 加 bf16 核变体,
 //! 不动本容器的接口。
 
+/// PLE 注入面（4 条 HC 残差流 ↔ PLE 层）：`PleRun` 与 `inject`/`forward_step`。
+pub mod seam;
+
+pub use seam::PleRun;
+
 use crate::contract::ModelError;
 use crate::module::{Loadable, LoaderCtx, LoaderOps, Weight};
 use crate::ops::SemanticKernel;

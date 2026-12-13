@@ -409,7 +409,7 @@ pub struct ServerConfig {
     /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
     pub moe_ring_slots: usize,
     /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
-    pub moe_adaptive: owl_models::layers::moe::paged::AdaptiveCfg,
+    pub moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<owl_engine::PagedCpuCfg>,
     /// 对外模型名(`[model] name`;构造期已回退服务端缺省)
@@ -560,7 +560,7 @@ impl ServerConfig {
             moe_profile: cfg.store.moe.profile.clone(),
             moe_heat_dump: cfg.store.moe.heat_dump.clone(),
             moe_ring_slots: cfg.store.moe.ring_slots,
-            moe_adaptive: owl_models::layers::moe::paged::AdaptiveCfg {
+            moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg {
                 enabled: cfg.store.moe.adaptive,
                 swaps: cfg.store.moe.adapt_swaps,
                 decay: cfg.store.moe.adapt_decay,

@@ -4,7 +4,7 @@
 //! 前缀,**零整模前向**(复用现役 prefill 核消费 verify 图的 GDN 记录)。
 
 use crate::contract::{Dtype, ModelError};
-use crate::layers::gdn::{fold_layer, recurrence_varlen4, GdnBuffers, GdnRec4};
+use crate::layers::qwen35::gdn::{fold_layer, recurrence_varlen4, GdnBuffers, GdnRec4};
 use crate::model::Model;
 use crate::tensor::TensorOps;
 

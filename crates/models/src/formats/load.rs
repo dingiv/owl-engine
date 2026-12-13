@@ -289,6 +289,36 @@ pub fn open_source(
 /// ```rust,ignore
 /// eval_load(&model, face, &src, &LoaderCtx { dtype: Dtype::F16, shard: 1, slice_id: 0, device_repack: false, verify: false, debug_tap: false, staging_mb: 128, dump: false }).await?;
 /// ```
+/// **convert 的键尾分档**（2026-12-19）：把 `convert` 相拆成"哪一档变换"，
+/// 让 `[load] 分相汇总` 直接回答"该把哪一档挪到 GPU"。
+///
+/// 分档 = 目标格式的字节面（不是键名语义）：
+fn convert_kind(key: &str) -> &'static str {
+    const KINDS: &[(&str, &str)] = &[
+        (".packed_raw_ct", "convert.ct_repack"),
+        (".packed_raw", "convert.packed_raw"),
+        (".w4_g32_scale", "convert.w4_g32_scale"),
+        (".w4_g32_zp", "convert.w4_g32_zp"),
+        (".marlin_ws", "convert.marlin_ws"),
+        (".marlin_ctmp", "convert.marlin_ctmp"),
+        (".scales_a8", "convert.scales_a8"),
+        (".zeros_a8", "convert.zeros_a8"),
+        (".a8_factor", "convert.a8_factor"),
+        (".scales", "convert.scales"),
+        (".zeros", "convert.zeros"),
+        (".qweight_a8", "convert.qweight_a8"),
+        (".i8q", "convert.i8q"),
+        (".i8s", "convert.i8s"),
+        (".weight", "convert.weight"),
+    ];
+    for (suffix, kind) in KINDS {
+        if key.ends_with(suffix) {
+            return kind;
+        }
+    }
+    "convert.other"
+}
+
 pub async fn eval_load<M, D, S>(
     layer: &M,
     face: &mut D,
@@ -340,6 +370,7 @@ where
         tap.as_ref(),
         ctx.verify,
         ctx.staging_mb,
+        ctx.shard == 1,
     )
     .await;
     let t_keys = t0.elapsed();
@@ -794,12 +825,15 @@ async fn eval_want<D: DeviceClient, S: WeightSource + ?Sized>(
     tap: Option<&Mutex<Box<dyn LoadTap>>>,
     verify: bool,
     staging_mb: usize,
+    // **设备反量化闸**（2026-12-19）：`shard == 1` 时允许 `{base}.weight` 走
+    // AWQ 三件设备现算（分片档的列切与 packed 几何不同 ⇒ 只开单卡）。
+    dev_awq: bool,
 ) -> Result<LoadManifest, ModelError> {
     // 单路径(2026-10-16 用户裁决:别用并行 DMA;实测并行桶 ≈1.2GB/s 反劣)
     // 暂存区 = 声明驱动(装载前一行账;固定预算,2026-10-16 收尾)
     let (mut staging, plan) = LoadStaging::plan(want, src, LoadStaging::cap_bytes(staging_mb))?;
     LoadStaging::log_plan(&plan);
-    eval_want_sequential(want, face, src, tap, verify, &mut staging).await
+    eval_want_sequential(want, face, src, tap, verify, &mut staging, dev_awq).await
 }
 
 /// 键分组:同键多 Want(tied 双槽 = w 直读 + w_t 转置读)原子成组,
@@ -826,6 +860,7 @@ async fn eval_want_sequential<D: DeviceClient, S: WeightSource + ?Sized>(
     tap: Option<&Mutex<Box<dyn LoadTap>>>,
     verify: bool,
     staging: &mut LoadStaging,
+    dev_awq: bool,
 ) -> Result<LoadManifest, ModelError> {
     let mut manifest = LoadManifest::default();
     let groups = key_groups(want.wants());
@@ -835,7 +870,7 @@ async fn eval_want_sequential<D: DeviceClient, S: WeightSource + ?Sized>(
         let tg = std::time::Instant::now();
         manifest
             .0
-            .extend(load_group(face, group, src, tap, staging, verify).await?);
+            .extend(load_group(face, group, src, tap, staging, verify, dev_awq).await?);
         t_group += tg.elapsed();
     }
     // 键循环分账(≈0.5s 时差 = 分组/分派壳成本;大时说明有未入账段)
@@ -868,6 +903,7 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
     tap: Option<&Mutex<Box<dyn LoadTap>>>,
     staging: &mut LoadStaging,
     verify: bool,
+    dev_awq: bool,
 ) -> Result<Vec<LoadEntry>, ModelError> {
     let mut manifest = Vec::new();
     for w in group {
@@ -1105,7 +1141,10 @@ async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
                 .map_err(|e| key_context(&w.key, e))?
         };
         {
-            let _s = probe.span("convert");
+            // **convert 细分**（2026-12-19 用户要求定位"哪一档 CPU 变换最贵"）：
+            // 按键尾归组入账，`[load] 分相汇总` 一眼看出该把哪一档挪到 GPU。
+            let kind = convert_kind(&w.key);
+            let _s = probe.span(kind);
             src.convert_chunk_into_bytes(&w.key, off, len, lease.slice_bytes_mut(), w.dtype)?
                 .ok_or_else(|| attribution(src, &w.key, n))?;
         }

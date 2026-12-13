@@ -58,7 +58,7 @@ pub struct BootSpec {
     /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
     pub moe_ring_slots: usize,
     /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
-    pub moe_adaptive: owl_models::layers::moe::paged::AdaptiveCfg,
+    pub moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<crate::PagedCpuCfg>,
     pub quant: owl_shared::config::QuantScheme,
@@ -317,7 +317,7 @@ async fn load_shard(
         }
     }
     if matches!(arm, LoadArm::Qwen4Fp8 | LoadArm::Qwen4Awq) {
-        use owl_models::layers::moe::paged::PagedQuant;
+        use owl_models::layers::qwen4::moe::paged::PagedQuant;
         use owl_shared::config::QuantScheme;
         let quant = match (arm, spec.quant) {
             (LoadArm::Qwen4Fp8, QuantScheme::Fp8) => PagedQuant::Fp8,
@@ -446,7 +446,7 @@ async fn assemble_pipeline(
     }
     // 层数探测（GGUF KV；~ms，零权重）
     let l = {
-        let src = owl_models::formats::qwen4_gguf_source::Qwen4GgufSource::open(&spec.model)
+        let src = owl_models::formats::qwen4::gguf_source::Qwen4GgufSource::open(&spec.model)
             .map_err(|e| ModelError::Msg(format!("[pp] GGUF 探测失败: {e}")))?;
         let l = src.kv().trunk_layers();
         if l == 0 {

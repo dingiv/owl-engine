@@ -1,6 +1,6 @@
 //! **PLE 每步输入产出器**（P4 收口，2026-12-05）。
 //!
-//! 引擎每步要交给模型三件（见 `models::layers::qwen4_ple::PleRun`）：
+//! 引擎每步要交给模型三件（见 `models::layers::qwen4::ple::PleRun`）：
 //!
 //! ```text
 //! emb   [T, E] f16    n-gram 行号 → host 表查表（`owl_ple_lookup_fp8`）
@@ -527,7 +527,7 @@ mod tests {
             .expect("Qwen4 config");
         let ple_cfg = cfg.text.ple.clone().expect("本档配置必须带 PLE");
         let layout =
-            owl_models::formats::qwen4_load::load_ple_layout(&dir, &cfg).expect("检查点布局");
+            owl_models::formats::qwen4::load::load_ple_layout(&dir, &cfg).expect("检查点布局");
         let mode = match std::env::var("OWL_PLE_TABLE").ok().as_deref() {
             Some("mmap") => owl_shared::config::PleTableTier::Mmap,
             _ => owl_shared::config::PleTableTier::Pinned,

@@ -9,7 +9,7 @@
 //! graph.rs    ← 草稿步的图档（填小表 → 回放 → 读 tok）
 //! ```
 //!
-//! 与 27B 的 [`owl_models::layers::mtp::MtpPredictor`] **结构不同**：
+//! 与 27B 的 [`owl_models::layers::qwen35::mtp::MtpPredictor`] **结构不同**：
 //!
 //! ```text
 //! 27B MTP : (h, emb) → fc(concat) → 1 层 Transformer → lm_head
@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use owl_iface::contract::{DeviceClient, ModelError};
 use owl_models::layers::qwen4::Qwen4Model;
-use owl_models::layers::qwen4_mtp::Qwen4Mtp;
+use owl_models::layers::qwen4::mtp::Qwen4Mtp;
 use owl_models::model::CausalModel;
 use owl_models::TensorOps;
 
@@ -240,7 +240,7 @@ pub(crate) fn draft_head_logits(
     vocab: usize,
 ) -> (TensorOps, usize) {
     if let Some(DraftHeadPick::Gguf(s)) = pick {
-        use owl_models::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+        use owl_models::layers::qwen4::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
         let xq = gguf_quant_act_f16(last_y, 1, s.k);
         let y = expert_gguf_gemm(
             &s.bank, s.ty, &s.off, None, &xq, 1, s.rows, s.k, s.k, 1, 0, s.rows,

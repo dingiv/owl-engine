@@ -23,14 +23,14 @@
 //! - `mtp.hyper_connection_mixer.*` → `blk.40.nextn.hc_head_*`
 
 use crate::contract::{Dtype, ModelError};
-use crate::layers::hyper::{HyperConnection, HyperRole};
+use crate::layers::qwen4::hyper::{HyperConnection, HyperRole};
 use crate::layers::linear::Linear;
 use crate::layers::narrow_strided;
 use crate::formats::qwen4::{LayerKind, Qwen4Convention};
-use crate::layers::gdn::GdnOptions;
+use crate::layers::qwen35::gdn::GdnOptions;
 use crate::layers::qwen4::{build_decoder_layer, Qwen4DecoderLayer};
-use crate::layers::qwen4_qsa::Qwen4QsaIndexerCfg;
-use crate::layers::moe::paged;
+use crate::layers::qwen4::qsa::Qwen4QsaIndexerCfg;
+use crate::layers::qwen4::moe::paged;
 use crate::module::{
     ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, PlanSource, QuantPlan,
     Weight,
@@ -262,7 +262,7 @@ impl Qwen4Mtp {
         keys: Qwen4Convention,
         mtp_layer: usize,
         kind: LayerKind,
-        moe: crate::layers::moe::MoeSpec,
+        moe: crate::layers::qwen4::moe::MoeSpec,
         gdn_options: GdnOptions,
         paged: Option<&paged::PagedSpec>,
     ) -> Result<Self, ModelError> {
@@ -280,7 +280,7 @@ impl Qwen4Mtp {
         keys: Qwen4Convention,
         mtp_layer: usize,
         kind: LayerKind,
-        moe: crate::layers::moe::MoeSpec,
+        moe: crate::layers::qwen4::moe::MoeSpec,
         gdn_options: GdnOptions,
         paged: Option<&paged::PagedSpec>,
         front_kind: MtpFrontKind,
@@ -306,7 +306,7 @@ impl Qwen4Mtp {
             t.rms_norm_eps,
             src,
         )
-        .with_fusion(crate::layers::hyper::HcFusion::Fused);
+        .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
         Ok(Self {
             front,
             layer,
@@ -486,7 +486,7 @@ mod tests {
     /// 这是 AWQ 线 `mtp.pre_fc_norm_hidden` 现形的同一道门。
     #[test]
     fn gguf_mtp_layout_keys_resolve_on_real_file() {
-        use crate::formats::qwen4_gguf_source::Qwen4GgufSource;
+        use crate::formats::qwen4::gguf_source::Qwen4GgufSource;
         use crate::module::{LlamaFamily, SourceFacts};
         let Ok(dir) = std::env::var("OWL_QWEN4_GGUF_DIR") else {
             return;
@@ -500,7 +500,7 @@ mod tests {
         let src = Qwen4GgufSource::open(&first).expect("打开 GGUF 源");
         let kv = src.kv();
         let cfg = kv.to_qwen4_cfg().expect("KV→cfg");
-        let moe = crate::layers::moe::MoeSpec::new(
+        let moe = crate::layers::qwen4::moe::MoeSpec::new(
             cfg.text.hidden_size,
             cfg.text.moe.num_experts,
             cfg.text.moe.top_k,
@@ -532,7 +532,7 @@ mod tests {
             // MTP 的路由专家走**同一条 paged 装载面**（K=E 全驻留；GGUF 块字节
             // 由引擎 bank 直发，模型侧不声明专家键）—— 与主干完全同路。
             Some(
-                &crate::formats::qwen4_load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
+                &crate::formats::qwen4::load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
                     .expect("paged spec"),
             ),
         )
@@ -567,7 +567,7 @@ mod tests {
     /// 这直接对应 AWQ 线 boot 期失败的那一步（`mtp.pre_fc_norm_hidden` 缺键）。
     #[test]
     fn gguf_model_with_mtp_builds_and_resolves() {
-        use crate::formats::qwen4_gguf_source::Qwen4GgufSource;
+        use crate::formats::qwen4::gguf_source::Qwen4GgufSource;
         use crate::module::{LlamaFamily, SourceFacts};
         let Ok(dir) = std::env::var("OWL_QWEN4_GGUF_DIR") else {
             return;
@@ -581,7 +581,7 @@ mod tests {
         let src = Qwen4GgufSource::open(&first).expect("打开 GGUF 源");
         let kv = src.kv();
         let cfg = kv.to_qwen4_cfg().expect("KV→cfg");
-        let spec = crate::formats::qwen4_load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
+        let spec = crate::formats::qwen4::load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
             .expect("paged spec");
         let keys = LlamaFamily::new("model.language_model");
         let plan = crate::module::PlanSource::keyed(
@@ -653,7 +653,7 @@ mod tests {
     #[owl_test(gpu)]
     async fn gpu_mtp_front_matches_reference() {
         use crate::formats::load::eval_load;
-        use crate::formats::qwen4_ref::{mtp_front, MtpFrontWeights};
+        use crate::formats::qwen4::reference::{mtp_front, MtpFrontWeights};
         use crate::testkit::{gpu_client, harvest_f16, Src};
         let (hc, hidden) = (4usize, 8usize);
         let width = hc * hidden;

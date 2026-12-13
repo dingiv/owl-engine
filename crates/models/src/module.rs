@@ -174,16 +174,16 @@ pub struct ForwardCtx<'a> {
     /// 引擎每步填（emb = host 表查表产物；state = StatePool 的 conv 状态块；
     /// slots = 与 GDN 同源的序列槽号）。**借用**：run 的所有权在 runner，
     /// ctx 只透传（与 `kvs`/`gdns` 同律）。
-    pub ple: Option<&'a crate::layers::qwen4_ple::PleRun>,
+    pub ple: Option<&'a crate::layers::qwen4::ple::PleRun>,
     /// **QSA 每层持久 cache**（与 `kvs` 同序：full(QSA) 层出现序；
     /// `None` = 本模型无 QSA）。engine 从 `StatePool` 的 `QsaBank` 取叶子。
-    pub qsa_kvs: Option<&'a [crate::layers::qwen4_qsa::QsaLayerCache]>,
+    pub qsa_kvs: Option<&'a [crate::layers::qwen4::qsa::QsaLayerCache]>,
     /// **QSA 每 chunk/步 metadata**（`build_metadata` 的产物，设备小表）。
     /// `None` = 无 QSA 步表（QSA 层遇到即毒化）。
-    pub qsa_tables: Option<&'a crate::layers::qwen4_qsa::QsaStepTables<'a>>,
+    pub qsa_tables: Option<&'a crate::layers::qwen4::qsa::QsaStepTables<'a>>,
     /// **本层 QSA cache**（`Qwen4Model::layer_ctx` 从 `qsa_kvs` 按 full 层序
     /// 派生；与 `kv` 同层）。`None` = 本层不是 QSA 或 engine 未注入。
-    pub qsa_cache: Option<&'a crate::layers::qwen4_qsa::QsaLayerCache>,
+    pub qsa_cache: Option<&'a crate::layers::qwen4::qsa::QsaLayerCache>,
     /// 位置编码层(全局一份;表经 eval_load 已是设备块。
     /// 注:类型住在 layers,此处反向引用 —— ctx 是 runner 词汇,
     /// runner 持全局 rope,与旧世界 rotary_emb 注入同一形态)
@@ -192,20 +192,20 @@ pub struct ForwardCtx<'a> {
     /// None = 单表；sliding 层遇 None = 层侧毒化（不静默回退主表）。
     /// Arc 形态：layer_ctx 的返回生命周期不绑 `&self`。
     pub rope_alt: Option<std::sync::Arc<Rope>>,
-    /// GDN 常驻状态(conv 三段 + recurrent + slots;类型住 layers::gdn,
+    /// GDN 常驻状态(conv 三段 + recurrent + slots;类型住 layers::qwen35::gdn,
     /// rope 反向引用同款先例)
-    pub gdn: Option<&'a crate::layers::gdn::GdnBuffers>,
+    pub gdn: Option<&'a crate::layers::qwen35::gdn::GdnBuffers>,
     /// **GDN 出态**（2026-11-27 verify-split）：`Some` ⇒ `gdn` 是读入态（主池）、
     /// 本字段是写出态（spec 状态缓冲）。`None` = 原地（decode/prefill/fold 不变）。
-    pub gdn_out: Option<&'a crate::layers::gdn::GdnBuffers>,
+    pub gdn_out: Option<&'a crate::layers::qwen35::gdn::GdnBuffers>,
     /// 整模路径(C5;批8):full 层 KV 缓存序列 —— 按 layers 数组同序
     /// 过滤(full 层出现序)。Model::forward 按层派生单层子 ctx,
     /// Attention/Gdn 层零感知(仍读 kv/gdn 单引用)。
     pub kvs: Option<&'a [KvBuffers]>,
     /// 整模路径:gdn 层常驻状态序列(gdn 层出现序)
-    pub gdns: Option<&'a [crate::layers::gdn::GdnBuffers]>,
+    pub gdns: Option<&'a [crate::layers::qwen35::gdn::GdnBuffers]>,
     /// 整模出态序列（与 `gdns` 同序；`None` = 全部原地）。
-    pub gdns_out: Option<&'a [crate::layers::gdn::GdnBuffers]>,
+    pub gdns_out: Option<&'a [crate::layers::qwen35::gdn::GdnBuffers]>,
     /// prefill:attention 槽表 [T] = base..base+T-1(因果:token t 占槽
     /// base+t;decode 走 kv.slots [bs])
     pub kv_slots: Option<&'a TensorOps>,
@@ -295,7 +295,7 @@ pub struct ForwardCtx<'a> {
     pub q_sink: Option<&'a std::cell::RefCell<Vec<Option<TensorOps>>>>,
     /// **Paged Experts 的本层视图**（host store + K 槽 + 驻留状态）。
     /// `None` = 非 paged 档 / 非 MoE 层（模型循环按层注入）。
-    pub paged: Option<&'a crate::layers::moe::paged::PagedExpertLayer>,
+    pub paged: Option<&'a crate::layers::qwen4::moe::paged::PagedExpertLayer>,
     /// **GGUF 激活量化的跨投影缓存**（2026-12-13；抄 Strata
     /// `hy4flash_gguf/mat.cu:79` "Cache one quantized image per staged
     /// activation for reuse across projections"）。
@@ -395,7 +395,7 @@ impl<'a> ForwardCtx<'a> {
     /// 故与 `Qwen4Model::layer_ctx` 同式逐字段复制。
     pub fn with_paged(
         &self,
-        paged: Option<&'a crate::layers::moe::paged::PagedExpertLayer>,
+        paged: Option<&'a crate::layers::qwen4::moe::paged::PagedExpertLayer>,
     ) -> ForwardCtx<'a> {
         ForwardCtx {
             // **段入口（PP）**：`with_paged` 是"同 ctx + 换 paged 面"的复制，
@@ -488,7 +488,7 @@ impl<'a> ForwardCtx<'a> {
     }
 
     /// GDN decode 步 ctx(gdn 全量;attention 依赖置 None)
-    pub fn gdn_decode(tokens: usize, gdn: &'a crate::layers::gdn::GdnBuffers) -> Self {
+    pub fn gdn_decode(tokens: usize, gdn: &'a crate::layers::qwen35::gdn::GdnBuffers) -> Self {
         Self {
             tokens,
             hc: None,
@@ -535,7 +535,7 @@ impl<'a> ForwardCtx<'a> {
     /// GDN prefill ctx(PF1a):全块状态格恒 gdn_slot(单序列;T-token 块)
     pub fn gdn_prefill(
         tokens: usize,
-        gdn: &'a crate::layers::gdn::GdnBuffers,
+        gdn: &'a crate::layers::qwen35::gdn::GdnBuffers,
         gdn_slot: &'a TensorOps,
     ) -> Self {
         Self {
@@ -640,7 +640,7 @@ impl<'a> ForwardCtx<'a> {
         pos: &'a TensorOps,
         kvs: &'a [KvBuffers],
         rope: &'a Rope,
-        gdns: &'a [crate::layers::gdn::GdnBuffers],
+        gdns: &'a [crate::layers::qwen35::gdn::GdnBuffers],
     ) -> Self {
         Self {
             tokens,
@@ -694,7 +694,7 @@ impl<'a> ForwardCtx<'a> {
         pos: &'a TensorOps,
         kvs: &'a [KvBuffers],
         rope: &'a Rope,
-        gdns: &'a [crate::layers::gdn::GdnBuffers],
+        gdns: &'a [crate::layers::qwen35::gdn::GdnBuffers],
         kv_slots: &'a TensorOps,
         kv_lens: &'a TensorOps,
         gdn_slot: &'a TensorOps,
@@ -986,6 +986,21 @@ pub struct PrefetchRange<'a> {
     pub src_stride: usize,
 }
 
+/// **AWQ(int4 g32 asym) 的三件原始字节**（设备反量化的原料；见
+/// [`WeightSource::awq_u4_g32_parts`]）。
+pub struct AwqU4Parts<'a> {
+    /// `u32[out, k/8]`（ct packed，nibble 序 i%8）
+    pub packed: &'a [u8],
+    /// 尺度：源 dtype（`scales_f16` 决定 f16 / bf16），`[out, k/32]`
+    pub scales: &'a [u8],
+    /// `true` = scales 是 F16；`false` = BF16
+    pub scales_f16: bool,
+    /// `u32[out/8, k/32]`（每 u32 = 8 行的 zp nibble）
+    pub zp: &'a [u8],
+    pub out_rows: usize,
+    pub k: usize,
+}
+
 pub trait WeightSource {
     /// **源是否自己承担分片**(默认 `false` = 由 `formats::shard` 的 span
     /// 包装器翻译"目标区间 → 源区间")。
@@ -1035,6 +1050,16 @@ pub trait WeightSource {
 
     /// 等 [`Self::prefetch`] 的后台 I/O 收口(默认 no-op)。
     fn prefetch_finish(&self) {}
+
+    /// **AWQ 三件套**（2026-12-19 装载提速）：给 `{base}.weight`(f16) 的
+    /// **设备侧反量化**提供原料（packed / scales / zp 的只读字节视图 + 几何）。
+    ///
+    /// 返回 `Some` ⇒ 装载器可**跳过 host 物化**（Qwen4-AWQ 41 档实测该相
+    /// `load.mat.f16` = 7.3 s / 300 键），把三件直上卡、发
+    /// `owl_awq_dequant_u4_g32_f16` 就地算 f16。`None` = 本源不提供（走原路）。
+    fn awq_u4_g32_parts(&self, _base: &str) -> Taken<AwqU4Parts<'_>> {
+        Ok(None)
+    }
 
     fn take(&self, key: &str) -> Taken<Vec<f32>>;
 
@@ -1224,6 +1249,69 @@ impl<S: WeightSource + ?Sized> WeightSource for std::sync::Arc<S> {
     }
     fn copy_native_many(&self, copies: &[NativeCopy<'_>], dst: &mut [u8]) -> Taken<()> {
         (**self).copy_native_many(copies, dst)
+    }
+}
+
+/// **引用透传**（2026-12-19）：`&T` 也是源 —— 让"借用一份已打开的源"能直接
+/// 交给 `eval_load` / 族的装载类（引擎常持 `Arc<Source>`，不必克隆字节索引）。
+impl<T: WeightSource + ?Sized> WeightSource for &T {
+    fn owns_shard(&self) -> bool {
+        (**self).owns_shard()
+    }
+    fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        (**self).raw_slice(key)
+    }
+    fn raw_slice_at(&self, key: &str, expert: usize) -> Taken<&[u8]> {
+        (**self).raw_slice_at(key, expert)
+    }
+    fn prefetch(&self, keys: &[&str]) {
+        (**self).prefetch(keys)
+    }
+    fn prefetch_many(&self, ranges: &[PrefetchRange<'_>]) {
+        (**self).prefetch_many(ranges)
+    }
+    fn prefetch_per_rank(&self) -> bool {
+        (**self).prefetch_per_rank()
+    }
+    fn prefetch_finish(&self) {
+        (**self).prefetch_finish()
+    }
+    fn take(&self, key: &str) -> Taken<Vec<f32>> {
+        (**self).take(key)
+    }
+    fn take_range(&self, key: &str, offset_elems: usize, len: usize) -> Taken<Vec<f32>> {
+        (**self).take_range(key, offset_elems, len)
+    }
+    fn elem_len(&self, key: &str) -> Taken<usize> {
+        (**self).elem_len(key)
+    }
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        (**self).elem_shape(key)
+    }
+    fn native_dtype(&self, key: &str) -> Taken<Dtype> {
+        (**self).native_dtype(key)
+    }
+    fn copy_native_into(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        (**self).copy_native_into(key, offset_elems, len, dst)
+    }
+    fn copy_native_many(&self, copies: &[NativeCopy<'_>], dst: &mut [u8]) -> Taken<()> {
+        (**self).copy_native_many(copies, dst)
+    }
+    fn convert_chunk_into_bytes(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+        dtype: Dtype,
+    ) -> Taken<()> {
+        (**self).convert_chunk_into_bytes(key, offset_elems, len, dst, dtype)
     }
 }
 
@@ -1824,7 +1912,7 @@ pub struct SourceFacts {
     ///
     /// **本事实描述的是文件**(恒 true for GGUF);本 rank 装载后的列序到底是
     /// grouped 还是原子序,由 `ssm_out` 的原子宽与 [`Self::tp_rank_shard`] 共同
-    /// 决定(消费者 = [`crate::layers::gdn::GatedDeltaNet::new`] 的逐层判定):
+    /// 决定(消费者 = [`crate::layers::qwen35::gdn::GatedDeltaNet::new`] 的逐层判定):
     /// 分片档只在 `atom > hv`(K/I 超块)时需要 per-rank 表。
     pub vhead_tiled_columns: bool,
     /// **TP 分片装载档**(权重每 rank 只驻留窗口;`GgufSource::owns_shard`)⇒

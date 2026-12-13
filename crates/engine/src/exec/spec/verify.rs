@@ -158,13 +158,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .flat_map(|f| f.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        let gdns: Vec<owl_models::layers::gdn::GdnBuffers> = self
+        let gdns: Vec<owl_models::layers::qwen35::gdn::GdnBuffers> = self
             .device
             .dev
             .pool
             .gdn_caches()
             .into_iter()
-            .map(|l| owl_models::layers::gdn::GdnBuffers {
+            .map(|l| owl_models::layers::qwen35::gdn::GdnBuffers {
                 conv_q: l.conv_q,
                 conv_k: l.conv_k,
                 conv_v: l.conv_v,
@@ -631,7 +631,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let flat = bt8_f[..stride].to_vec();
                 let seq_lens: Vec<usize> = vec![pos + block.len()];
                 let qstart: Vec<usize> = vec![0, block.len()];
-                let meta = owl_models::layers::qwen4_qsa::paged::build_metadata(
+                let meta = owl_models::layers::qwen4::qsa::paged::build_metadata(
                     qcfg, &seq_lens, &qstart, &flat, stride,
                 )
                 .map_err(|e| ModelError::EngineInvariant {

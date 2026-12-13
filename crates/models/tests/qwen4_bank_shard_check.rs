@@ -9,7 +9,7 @@
 //! ```
 
 use owl_models::formats::qwen4::Qwen4Cfg;
-use owl_models::formats::qwen4_bank::Qwen4BankSource;
+use owl_models::formats::qwen4::bank::Qwen4BankSource;
 use owl_models::formats::safetensors::SafeTensorsSource;
 use owl_models::module::WeightSource;
 

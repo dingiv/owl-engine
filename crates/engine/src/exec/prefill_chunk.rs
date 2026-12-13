@@ -1010,7 +1010,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         };
         let ple_run = match (ple_emb, ple_state, ple_slots) {
             (Some(emb), Some(state), Some(slots)) => {
-                Some(owl_models::layers::qwen4_ple::PleRun { emb, state, slots })
+                Some(owl_models::layers::qwen4::ple::PleRun { emb, state, slots })
             }
             _ => None,
         };

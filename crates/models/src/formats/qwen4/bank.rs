@@ -1142,7 +1142,7 @@ mod official_gate {
     ///
     /// 跑法：
     /// `OWL_TEST_DEVICE=41:00.0 OWL_QWEN4_FP8=<官方目录> cargo test -p owl-models
-    ///  --lib formats::qwen4_bank::official_gate -- --nocapture`
+    ///  --lib formats::qwen4::bank::official_gate -- --nocapture`
     #[tokio::test]
     async fn official_expert_bank_loads_f8_bytes() {
         let Some(dir) = std::env::var_os("OWL_QWEN4_FP8") else {

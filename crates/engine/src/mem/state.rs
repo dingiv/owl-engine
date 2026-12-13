@@ -467,13 +467,13 @@ impl QsaBank {
     pub(crate) fn layer_caches(
         &self,
         nb_kv: usize,
-    ) -> Vec<owl_models::layers::qwen4_qsa::QsaLayerCache> {
+    ) -> Vec<owl_models::layers::qwen4::qsa::QsaLayerCache> {
         let p = self.plan;
         self.compressed
             .iter()
             .zip(&self.carry)
             .zip(&self.carry_len)
-            .map(|((c, k), n)| owl_models::layers::qwen4_qsa::QsaLayerCache {
+            .map(|((c, k), n)| owl_models::layers::qwen4::qsa::QsaLayerCache {
                 compressed: block_leaf_dt(
                     &c.0,
                     vec![nb_kv, p.states_per_block, 1, p.idx_dim],
@@ -881,7 +881,7 @@ impl StatePool {
     /// **QSA 每层持久 cache**（模型 `ForwardCtx.qsa_kvs` 的唯一来源）。
     pub(crate) fn qsa_layer_caches(
         &self,
-    ) -> Option<Vec<owl_models::layers::qwen4_qsa::QsaLayerCache>> {
+    ) -> Option<Vec<owl_models::layers::qwen4::qsa::QsaLayerCache>> {
         self.qsa.as_ref().map(|q| q.layer_caches(self.geom.nb_kv))
     }
 
@@ -939,7 +939,7 @@ impl StatePool {
     }
 
     /// **草稿层的 QSA cache 叶子**（`ForwardCtx.qsa_cache` 的唯一来源）。
-    pub(crate) fn qsa_mtp_cache(&self) -> Option<owl_models::layers::qwen4_qsa::QsaLayerCache> {
+    pub(crate) fn qsa_mtp_cache(&self) -> Option<owl_models::layers::qwen4::qsa::QsaLayerCache> {
         let bank = self.qsa_mtp.as_ref()?;
         bank.layer_caches(self.draft.mtp_pages)
             .into_iter()
@@ -949,9 +949,9 @@ impl StatePool {
     /// 草稿层的 QSA 步表几何（`compress`/`ring` 取草稿自己的 indexer 事实）。
     pub(crate) fn qsa_mtp_page_cfg(
         &self,
-    ) -> Option<owl_models::layers::qwen4_qsa::paged::QsaPagedCfg> {
+    ) -> Option<owl_models::layers::qwen4::qsa::paged::QsaPagedCfg> {
         let q = self.qsa_mtp.as_ref()?;
-        Some(owl_models::layers::qwen4_qsa::paged::QsaPagedCfg {
+        Some(owl_models::layers::qwen4::qsa::paged::QsaPagedCfg {
             tokens_per_block: q.plan.states_per_block * q.plan.compress,
             compress: q.plan.compress,
             ring_size: q.plan.ring_size,
@@ -964,10 +964,10 @@ impl StatePool {
     }
 
     /// **QSA 每步 metadata 的几何**（`None` = 无 QSA）。
-    pub(crate) fn qsa_page_cfg(&self) -> Option<owl_models::layers::qwen4_qsa::paged::QsaPagedCfg> {
+    pub(crate) fn qsa_page_cfg(&self) -> Option<owl_models::layers::qwen4::qsa::paged::QsaPagedCfg> {
         self.qsa
             .as_ref()
-            .map(|q| owl_models::layers::qwen4_qsa::paged::QsaPagedCfg {
+            .map(|q| owl_models::layers::qwen4::qsa::paged::QsaPagedCfg {
                 tokens_per_block: q.plan.states_per_block * q.plan.compress,
                 compress: q.plan.compress,
                 ring_size: q.plan.ring_size,
@@ -1478,7 +1478,7 @@ pub(crate) struct DraftBank {
 
 /// GDN 序列表持久槽(P-6b;见 [`StatePool::gdn_tables`])
 pub(crate) struct GdnTableBlocks {
-    /// `cu|coff|idx` 三件同块(布局 = `owl_models::layers::gdn::gdn_table_*`,单源在 kernels::family)。
+    /// `cu|coff|idx` 三件同块(布局 = `owl_models::layers::qwen35::gdn::gdn_table_*`,单源在 kernels::family)。
     ///
     /// **两份（A/B 交替）**：本表每 chunk 覆写持久槽；M4 结构（chunk 流水：处理 c 时
     /// c−1 的末段可能仍在飞）要求"写下一份、读上一份"互不踩 —— 见 §M4 的隔离实验
@@ -4683,7 +4683,7 @@ pub(crate) fn qwen4_extra_state(
         true => {
             // gmax 双门：上下文上界（够用）+ 48 KiB smem（装得下）—— 任一不
             // 成立都在 boot 期拒，不留到运行时截断/崩。
-            let gmax = owl_models::layers::qwen4_qsa::paged::gmax_for_ctx(
+            let gmax = owl_models::layers::qwen4::qsa::paged::gmax_for_ctx(
                 max_ctx.max(1),
                 f.compress,
                 f.idx_dim,

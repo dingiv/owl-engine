@@ -13,7 +13,7 @@
 
 use owl_models::contract::DeviceClient;
 use owl_models::interpreters::eval_ops;
-use owl_models::layers::gdn::{fixture, GatedDeltaNet, GdnBuffers};
+use owl_models::layers::qwen35::gdn::{fixture, GatedDeltaNet, GdnBuffers};
 use owl_models::module::{ForwardCtx, Module};
 use owl_models::tensor::Dtype;
 use owl_models::TensorOps;

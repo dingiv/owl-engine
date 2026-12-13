@@ -13,8 +13,8 @@
 //! taskset -c 0-22 cargo run --release -p owl-models --example cpu_row_pool_bench
 //! ```
 
-use owl_models::layers::moe::cpu_row_pool::{CpuRowPool, ExpertDesc, RowBatch, RowTask};
-use owl_models::layers::moe::paged_cpu::{AwqExpert, QuantAct};
+use owl_models::layers::qwen4::moe::cpu_row_pool::{CpuRowPool, ExpertDesc, RowBatch, RowTask};
+use owl_models::layers::qwen4::moe::paged_cpu::{AwqExpert, QuantAct};
 use std::sync::Arc;
 use std::time::Instant;
 

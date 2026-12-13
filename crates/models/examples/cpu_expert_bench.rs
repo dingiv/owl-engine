@@ -10,7 +10,7 @@
 //! 跑法：
 //!   `cargo run --release -p owl-models --example cpu_expert_bench`
 
-use owl_models::layers::moe::paged_cpu::{awq_expert_forward, AwqExpert};
+use owl_models::layers::qwen4::moe::paged_cpu::{awq_expert_forward, AwqExpert};
 use rayon::prelude::*;
 use std::time::Instant;
 

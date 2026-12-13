@@ -37,7 +37,7 @@ pub(crate) enum SpecMode {
 /// trait 方法(族 = 数据 `family()`,族专面 = 显式下探 `as_dflash2()/as_mtp()`)。
 #[derive(Clone)]
 pub(crate) enum Drafter {
-    Mtp(Arc<owl_models::layers::mtp::MtpPredictor>),
+    Mtp(Arc<owl_models::layers::qwen35::mtp::MtpPredictor>),
     /// **Qwen4 内建 MTP**（`blk.40.nextn.*`，2026-12-13 W20）：草稿头住在主
     /// 模型里（`Qwen4Model.mtp`），本变体只持 `Arc<dyn CausalModel>` + 位数事实。
     Qwen4Mtp(Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>),
@@ -67,11 +67,11 @@ pub(crate) trait DraftHead {
         None
     }
     /// 族专面:MTP 链式草稿头
-    fn as_mtp(&self) -> Option<&owl_models::layers::mtp::MtpPredictor> {
+    fn as_mtp(&self) -> Option<&owl_models::layers::qwen35::mtp::MtpPredictor> {
         None
     }
     /// MTP 的 Arc(图闭包共享所有权用)
-    fn mtp_arc(&self) -> Option<Arc<owl_models::layers::mtp::MtpPredictor>> {
+    fn mtp_arc(&self) -> Option<Arc<owl_models::layers::qwen35::mtp::MtpPredictor>> {
         None
     }
     /// 族专面:**Qwen4 内建 MTP**（`blk.40.nextn.*`；与 27B 的 `MtpPredictor`
@@ -104,13 +104,13 @@ impl DraftHead for Drafter {
             Drafter::Mtp(_) | Drafter::Qwen4Mtp(_) => None,
         }
     }
-    fn as_mtp(&self) -> Option<&owl_models::layers::mtp::MtpPredictor> {
+    fn as_mtp(&self) -> Option<&owl_models::layers::qwen35::mtp::MtpPredictor> {
         match self {
             Drafter::Mtp(m) => Some(m),
             Drafter::Qwen4Mtp(_) | Drafter::DFlash2(_) => None,
         }
     }
-    fn mtp_arc(&self) -> Option<Arc<owl_models::layers::mtp::MtpPredictor>> {
+    fn mtp_arc(&self) -> Option<Arc<owl_models::layers::qwen35::mtp::MtpPredictor>> {
         match self {
             Drafter::Mtp(m) => Some(Arc::clone(m)),
             Drafter::Qwen4Mtp(_) | Drafter::DFlash2(_) => None,
@@ -1171,7 +1171,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     &conv,
                     owl_models::module::SourceFacts::GGUF,
                 );
-                let mtp = owl_models::layers::mtp::MtpPredictor::from_spec_gguf(
+                let mtp = owl_models::layers::qwen35::mtp::MtpPredictor::from_spec_gguf(
                     &spec,
                     spec.layer_types.len(),
                     plan,
@@ -1190,7 +1190,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 (mtp, true)
             } else {
                 (
-                    owl_models::layers::mtp::MtpPredictor::from_spec(&spec),
+                    owl_models::layers::qwen35::mtp::MtpPredictor::from_spec(&spec),
                     false,
                 )
             };

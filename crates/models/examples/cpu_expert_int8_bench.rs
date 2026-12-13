@@ -9,7 +9,7 @@
 //! cargo run --release -p owl-models --example cpu_expert_int8_bench
 //! ```
 
-use owl_models::layers::moe::paged_cpu::{
+use owl_models::layers::qwen4::moe::paged_cpu::{
     awq_expert_forward_i8_serial, awq_expert_forward_serial, AwqExpert,
 };
 use std::time::Instant;

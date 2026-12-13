@@ -1,6 +1,6 @@
 //! Qwen4 QSA sparse GQA attention 真机验收（2026-12-04）。
 //!
-//! fixture = `crates/models/src/layers/qwen4_qsa/kernel_case.json`（HF 5.26 `Qwen4MoeTextAttention`
+//! fixture = `crates/models/src/layers/qwen4/qsa/kernel_case.json`（HF 5.26 `Qwen4MoeTextAttention`
 //! 真几何：T=32, Hq=16, Hkv=2, D=256, indexer 4/1×128, compress 4, budget 64）。
 //! 只验 `sparse_attention` 核；indexer 选择由 fixture 预计算并预校验。
 //!
@@ -141,10 +141,10 @@ fn qsa_rope_expand_matches_duplicated_fixture() {
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../models/src/layers/qwen4_qsa/kernel_case.json");
+        .join("../models/src/layers/qwen4/qsa/kernel_case.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         owl_shared::testkit::report::skip(
-            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4_qsa/kernel_case.py）",
+            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4/qsa/kernel_case.py）",
         );
         return;
     };
@@ -229,10 +229,10 @@ fn qsa_sparse_attention_matches_hf_fixture() {
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../models/src/layers/qwen4_qsa/kernel_case.json");
+        .join("../models/src/layers/qwen4/qsa/kernel_case.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         owl_shared::testkit::report::skip(
-            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4_qsa/kernel_case.py）",
+            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4/qsa/kernel_case.py）",
         );
         return;
     };
@@ -340,10 +340,10 @@ fn qsa_sparse_attention_paged_matches_hf_fixture() {
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../models/src/layers/qwen4_qsa/kernel_case.json");
+        .join("../models/src/layers/qwen4/qsa/kernel_case.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         owl_shared::testkit::report::skip(
-            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4_qsa/kernel_case.py）",
+            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4/qsa/kernel_case.py）",
         );
         return;
     };
@@ -579,10 +579,10 @@ fn qsa_sparse_attention_paged_multi_request_isolation() {
         return;
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../models/src/layers/qwen4_qsa/kernel_case.json");
+        .join("../models/src/layers/qwen4/qsa/kernel_case.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         owl_shared::testkit::report::skip(
-            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4_qsa/kernel_case.py）",
+            "qwen4_qsa_kernel_case.json 不在（生成物不入库；先跑 models/src/layers/qwen4/qsa/kernel_case.py）",
         );
         return;
     };

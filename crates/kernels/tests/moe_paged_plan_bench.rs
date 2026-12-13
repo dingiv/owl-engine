@@ -136,7 +136,7 @@ fn plan_block_scan() {
 /// ① 全命中不写（游标不动）；② 单波 LRU 一条（kind=1，out_lastuse 是真值）；
 /// ③ 多波一次 128 条（kind=2）⇒ 游标按真实条数涨，环只留最新容量条（覆盖不报错）。
 ///
-/// 布局与 `crates/models/src/layers/moe/paged.rs::PagedStat` 同源（本 crate 不能
+/// 布局与 `crates/models/src/layers/qwen4/moe/paged.rs::PagedStat` 同源（本 crate 不能
 /// 依赖 models，故按同一公式展开）：`base = 16 + E`；
 /// `stat[base+0]=累计条数, [base+1]=容量, [base+2]=步长, [base+3+i*stride+{0..4}]`。
 ///

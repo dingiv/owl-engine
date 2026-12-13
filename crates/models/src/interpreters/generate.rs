@@ -14,7 +14,7 @@
 
 use crate::contract::{DeviceClient, Dtype, ModelError};
 use crate::interpreters::eval_ops;
-use crate::layers::gdn::GdnBuffers;
+use crate::layers::qwen35::gdn::GdnBuffers;
 use crate::layers::rope::Rope;
 use crate::model::Model;
 use crate::module::{ForwardCtx, KvBuffers, Module};

@@ -932,7 +932,7 @@ mod tests {
     /// 必须先回答"融合核算错了吗"。
     #[owl_test(gpu)]
     async fn numeric_matches_qwen4_reference_hc4() {
-        use crate::formats::qwen4_ref::{hyper_mix, HyperWeights};
+        use crate::formats::qwen4::reference::{hyper_mix, HyperWeights};
         use crate::interpreters::eval_load;
         use crate::module::LoaderCtx;
         use crate::testkit::{gpu_client, harvest_f16, Src};
@@ -1047,7 +1047,7 @@ mod tests {
     /// 未设 `OWL_TEST_DEVICE` 时由 `owl_test(gpu)` 跳过。
     #[owl_test(gpu)]
     async fn numeric_matches_qwen4_reference() {
-        use crate::formats::qwen4_ref::{hyper_combine, hyper_mix, HyperWeights};
+        use crate::formats::qwen4::reference::{hyper_combine, hyper_mix, HyperWeights};
         use crate::interpreters::eval_load;
         use crate::module::LoaderCtx;
         use crate::testkit::{gpu_client, harvest_f16, Src};
@@ -1202,7 +1202,7 @@ mod tests {
         gpu.close().await.expect("server 关机");
     }
 
-    /// **HF 金标对拍**（`hyper.py` → transformers `Qwen4ExpTextGatedResidual`）。
+    /// **HF 金标对拍**（`qwen4/hyper.py` → transformers `Qwen4ExpTextGatedResidual`）。
     ///
     /// 覆盖 Qwen4 与 Qwen3.5 最大的结构差异：4-stream gated residual。
     /// 输出两路都验：`mixed`（主 mixer）+ `injection`（每 (c,token) 一个标量，
@@ -1273,7 +1273,7 @@ mod tests {
             ],
         );
         let manifest = hf_python(
-            "hyper.py",
+            "qwen4/hyper.py",
             &[
                 inp.to_str().unwrap(),
                 outp.to_str().unwrap(),

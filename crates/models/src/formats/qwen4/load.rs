@@ -19,10 +19,10 @@ use std::path::Path;
 use crate::contract::{DeviceClient, Dtype, ModelError};
 use crate::formats::load::eval_load;
 use crate::formats::qwen4::Qwen4Cfg;
-use crate::formats::qwen4_bank::Qwen4BankSource;
+use crate::formats::qwen4::bank::Qwen4BankSource;
 use crate::formats::safetensors::SafeTensorsSource;
 use crate::layers::mlp::MlpAct;
-use crate::layers::moe::paged::{PagedQuant, PagedSpec};
+use crate::layers::qwen4::moe::paged::{PagedQuant, PagedSpec};
 use crate::layers::qwen4::Qwen4Model;
 use crate::model::ModelSpec;
 use crate::module::{LoadManifest, LoaderCtx, QuantPlan};
@@ -64,7 +64,7 @@ impl Qwen4BankGeom {
             experts: t.moe.num_experts,
             local_experts: t.moe.local_experts,
             expert_base: t.moe.expert_base,
-            block: crate::layers::moe::expert_gemm::F8_SCALE_BLOCK,
+            block: crate::layers::qwen4::moe::expert_gemm::F8_SCALE_BLOCK,
         })
     }
 }
@@ -181,6 +181,12 @@ impl<S: WeightSource> WeightSource for Qwen4DenseW4Source<S> {
         self.bank.prefetch_finish();
     }
 
+    /// **设备反量化原料**（2026-12-19）：稠密件的 `.weight` 归 `AwqSource`，
+    /// 三件由它交付（bank 那侧没有 packed/scales/zp 的 f16 目标语义）。
+    fn awq_u4_g32_parts(&self, base: &str) -> Taken<crate::module::AwqU4Parts<'_>> {
+        self.dense.awq_u4_g32_parts(base)
+    }
+
     fn take(&self, key: &str) -> Taken<Vec<f32>> {
         if is_dense_w4_key(key) {
             self.dense.take(key)
@@ -283,9 +289,15 @@ pub fn open_qwen4_source_dense_w4(
     cfg: &Qwen4Cfg,
     slice_id: usize,
     world: usize,
+    // **设备重排裁决**（2026-12-19）：`true` ⇒ 稠密件的 marlin B 由 GPU
+    // `owl_ct_repack` 产出（CPU 只产 scales/zeros）；`false` ⇒ CPU 打包。
+    // 之前这个入口**从不设**，AwqSource 保持缺省 false ⇒ 全部走 CPU 重排
+    // （Qwen4-AWQ 41 档实测占装载 7 s）。
+    device_repack: bool,
 ) -> Result<Qwen4DenseW4Source<SafeTensorsSource>, ModelError> {
     let bank = open_qwen4_source_sharded(dir, cfg, slice_id, world)?;
     let dense = crate::formats::AwqSource::open_dir(dir)?;
+    dense.set_device_repack(device_repack);
     Ok(Qwen4DenseW4Source { bank, dense })
 }
 
@@ -326,132 +338,6 @@ pub fn compat_spec(cfg: &Qwen4Cfg, dtype: Dtype, tokenizer: TokenizerSpec) -> Mo
     }
 }
 
-/// 官方目录装载：`config.json` + 全部权重（含 expert bank）。
-///
-/// `ctx.dtype` 是**非量化件**的目标 dtype（F16/BF16）；expert bank 固定
-/// F8，router/shared_gate 固定 F32（由层自身的 `Weight::new_typed` 钉住）。
-/// `ctx.shard > 1` 时模型用 `Qwen4Cfg::sharded` 的本地几何，bank 源按
-/// expert 窗口交付；非 bank 键走既有 `build_shard_pass`。
-pub async fn load_qwen4_dir<D: DeviceClient>(
-    dir: &Path,
-    face: &mut D,
-    ctx: &LoaderCtx,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(dir, face, ctx, true, None, QuantPlan::F16, QuantPlan::F16, QuantPlan::F16)
-        .await
-}
-
-/// `enable_ple = false` = P0 smoke（不装载/不注入 PLE；输出非官方语义）。
-pub async fn load_qwen4_dir_with_ple<D: DeviceClient>(
-    dir: &Path,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(
-        dir,
-        face,
-        ctx,
-        enable_ple,
-        None,
-        QuantPlan::F16,
-        QuantPlan::F16,
-        QuantPlan::F16,
-    )
-    .await
-}
-
-/// 同 [`load_qwen4_dir_with_ple`]，但显式给 lm_head 计划（I8W/I8W8）。
-pub async fn load_qwen4_dir_with_ple_head<D: DeviceClient>(
-    dir: &Path,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-    head_plan: QuantPlan,
-    dense_plan: QuantPlan,
-    // MTP 稠密件的计划（`[spec] mtp_dense_quant` → `F16` / `W4G32Derive`；
-    // `mtp=false` 档不消费）。只影响草稿权重 ⇒ 只影响 AL。
-    mtp_dense_plan: QuantPlan,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(
-        dir,
-        face,
-        ctx,
-        enable_ple,
-        None,
-        head_plan,
-        dense_plan,
-        mtp_dense_plan,
-    )
-    .await
-}
-
-/// **Paged 档装载**：MoE 层不声明 E-bank（显存只留 K 槽）。
-///
-/// host store / 槽 bank / 驻留状态由引擎随后构建并 `attach_paged` —— 本入口
-/// 只保证「模型构造 + 非 bank 权重装载」与 paged 几何一致。
-pub async fn load_qwen4_dir_paged<D: DeviceClient>(
-    dir: &Path,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: PagedSpec,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(
-        dir,
-        face,
-        ctx,
-        enable_ple,
-        Some(paged),
-        QuantPlan::F16,
-        QuantPlan::F16,
-        QuantPlan::F16,
-    )
-    .await
-}
-
-/// 同 [`load_qwen4_dir_paged`]，但显式给 lm_head 计划（I8W/I8W8）。
-pub async fn load_qwen4_dir_paged_head<D: DeviceClient>(
-    dir: &Path,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: PagedSpec,
-    head_plan: QuantPlan,
-    dense_plan: QuantPlan,
-    // MTP 稠密件的计划（`[spec] mtp_dense_quant`；`F16` = 旧行为）
-    mtp_dense_plan: QuantPlan,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_dir_impl(
-        dir,
-        face,
-        ctx,
-        enable_ple,
-        Some(paged),
-        head_plan,
-        dense_plan,
-        mtp_dense_plan,
-    )
-    .await
-}
-
-
-/// **AWQ/safetensors 档的 MTP 构造**（2026-12-14 重接 C 线）。
-///
-/// 检查点把 MTP 放在字面 `mtp.` 下：层内 `mtp.layers.0.{sub}{local}{suffix}`、
-/// 模块级 `mtp.{local}.weight` ⇒ 键约定 `Qwen4Convention::new("mtp")` + 块号 0
-/// 与权重索引逐键对齐（实测 3101 个 `mtp.*` 键）。
-///
-/// 专家：AWQ 档走 **K=E 全驻留的 paged bank**（第二份，前缀 `mtp`，1 层），
-/// 因此 MTP 的 `PagedSpec` = 主干那份克隆后把 `slots` 拉到 `experts`、关 ring/adaptive。
-///
-/// **MTP(AWQ) 启用闸**（2026-12-14 **已修并启用**）：
-/// 历史断点为「首请求 CUDA ILLEGAL_ADDRESS」，根因不在装载面，而在草稿补齐：
-/// `qwen4_mtp_propose_round` 在「链步被压缩组门跳过」时把草稿用 `u32::MAX`
-/// （旧 `DRAFT_PAD` 哨兵）补齐，下一轮 verify 图把它当 token id 送进 embedding
-/// 前向 ⇒ 越界读。现在补齐一律用**末位真草稿**，且 `prepare_spec_round` 对
-/// 任何越界 id 做统一去毒（`spec.draft.invalid`）—— 两道门一起堵死这一类。
-/// 保留此 const 作为回退开关（翻 `false` = 检查点目录档上 `spec.draft=mtp` 响亮拒）。
 const MTP_AWQ_BRINGUP: bool = true;
 
 fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
@@ -482,8 +368,8 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     // `weight_packed/weight_scale/weight_zero_point`，**没有 A8 变体**（主干才是 w4a8）。
     // 照抄主干的 quant 会让运行期选 A8 臂去找不存在的 `a8_factor`（越界隐患）。
     let mtp_quant = match base.quant {
-        crate::layers::moe::paged::PagedQuant::AwqG32A8 => {
-            crate::layers::moe::paged::PagedQuant::AwqG32
+        crate::layers::qwen4::moe::paged::PagedQuant::AwqG32A8 => {
+            crate::layers::qwen4::moe::paged::PagedQuant::AwqG32
         }
         q => q,
     };
@@ -497,7 +383,7 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
         // 但仍是静默错）。MTP 全驻留，热度放置没有意义 ⇒ 显式清掉。
         rank: None,
         ring_slots: 0,
-        adaptive: crate::layers::moe::paged::AdaptiveCfg {
+        adaptive: crate::layers::qwen4::moe::paged::AdaptiveCfg {
             enabled: false,
             swaps: 0,
             decay: 1.0,
@@ -530,18 +416,49 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     model.build_mtp_with(cfg, keys, 0, plan, Some(&mtp_spec))
 }
 
-async fn load_qwen4_dir_impl<D: DeviceClient>(
+/// **Qwen4 装载参数**（2026-12-19：原来用 8 个自由函数的**函数名**表达这些组合，
+/// 现在全部收进这里 —— 一族一个 Plan，一族一个实现类）。
+#[derive(Clone, Debug)]
+pub struct Qwen4LoadPlan {
+    /// PLE（Qwen4 的 per-layer embedding）是否装载/注入。
+    pub enable_ple: bool,
+    /// Paged experts 档（`None` = 全驻留 E-bank）。
+    pub paged: Option<PagedSpec>,
+    /// lm_head 计划（F16 / I8W / I8W8；头最低 q8）。
+    pub head_plan: QuantPlan,
+    /// 稠密件计划（`W4A16Awq` ⇒ 走稠密 W4 源 + 设备重排）。
+    pub dense_plan: QuantPlan,
+    /// MTP 稠密件计划（`[spec] mtp_dense_quant`；非 MTP 档不消费）。
+    pub mtp_dense_plan: QuantPlan,
+    /// GGUF 档：建 MTP 头（≈546 MiB）。
+    pub build_mtp: bool,
+}
+
+impl Default for Qwen4LoadPlan {
+    fn default() -> Self {
+        Self {
+            enable_ple: true,
+            paged: None,
+            head_plan: QuantPlan::F16,
+            dense_plan: QuantPlan::F16,
+            mtp_dense_plan: QuantPlan::F16,
+            build_mtp: false,
+        }
+    }
+}
+
+/// 目录档装载前清点出来的两套 cfg（全量 / 本 rank）。
+struct Qwen4Prepared {
+    cfg: Qwen4Cfg,
+    local: Qwen4Cfg,
+}
+
+/// ① **清点与校验**（不碰设备；`load_qwen4_dir_impl` 的 A 段原文）。
+fn qwen4_dir_prepare(
     dir: &Path,
-    face: &mut D,
+    plan: &Qwen4LoadPlan,
     ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: Option<PagedSpec>,
-    head_plan: QuantPlan,
-    dense_plan: QuantPlan,
-    // MTP 稠密件的计划（`[spec] mtp_dense_quant` → `F16` / `W4G32Derive`；
-    // `mtp=false` 档不消费）。只影响草稿权重 ⇒ 只影响 AL。
-    mtp_dense_plan: QuantPlan,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+) -> Result<Qwen4Prepared, ModelError> {
     if ctx.shard == 0 || ctx.slice_id >= ctx.shard {
         return Err(ModelError::Msg(format!(
             "Qwen4 loader: slice_id={} / shard={} 非法",
@@ -551,7 +468,7 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     // **MTP 稠密量化的两道门**（`[spec] mtp_dense_quant = "w4g32"`；2026-12-14）：
     // ① 只在建 MTP 时才消费（非 MTP 档写它就是白写 ⇒ 响亮拒，不静默忽略）；
     // ② 只接单卡（派生 g32 的 zp 行轴按 out/8 打包，行切会错位）。
-    if mtp_dense_plan == QuantPlan::W4G32Derive {
+    if plan.mtp_dense_plan == QuantPlan::W4G32Derive {
         if !ctx.mtp {
             return Err(ModelError::Msg(
                 "[spec] mtp_dense_quant=w4g32 需要在建 MTP 的档（spec.draft=mtp + depth>0）；                 本档不建 MTP ⇒ 该键不生效，请删掉"
@@ -575,7 +492,7 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
         )));
     }
     let cfg = Qwen4Cfg::from_path(&dir.join("config.json"))?;
-    let want_quant = match (&cfg.quant, paged.as_ref().map(|p| p.quant)) {
+    let want_quant = match (&cfg.quant, plan.paged.as_ref().map(|p| p.quant)) {
         (Some(q), _) if q.method == "fp8" => {
             if q.weight_block != [128, 128] {
                 return Err(ModelError::Msg(format!(
@@ -583,7 +500,7 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
                     q.weight_block
                 )));
             }
-            if let Some(p) = paged.as_ref() {
+            if let Some(p) = plan.paged.as_ref() {
                 if p.quant != PagedQuant::Fp8 {
                     return Err(ModelError::Msg(
                         "Qwen4 loader: 检查点是 FP8，但 PagedSpec.quant 不是 Fp8".into(),
@@ -621,7 +538,7 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
             ));
         }
     };
-    if let Some(p) = paged.as_ref() {
+    if let Some(p) = plan.paged.as_ref() {
         if p.quant != want_quant {
             return Err(ModelError::Msg(format!(
                 "Qwen4 loader: 检查点量化 {want_quant:?} ≠ PagedSpec {:?}",
@@ -629,8 +546,7 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
             )));
         }
     }
-    let t_all = std::time::Instant::now();
-    let local_cfg = cfg.sharded(ctx.slice_id, ctx.shard)?;
+    let local = cfg.sharded(ctx.slice_id, ctx.shard)?;
     // **目录档的专家窗口（EP）未接线**（2026-12-17 复核）：
     //
     // `sharded()` 把 MoE 的切分轴定成「专家号」（`local_experts=E/world`），
@@ -638,215 +554,467 @@ async fn load_qwen4_dir_impl<D: DeviceClient>(
     // 没有专家窗口面。以前这个拒在 `Qwen4Model::new` 里以
     // 「PagedSpec.experts 256 ≠ 本地窗口 128（EP）」的形式报出来（理由错位，
     // 且已经白读了一遍 profile）；这里在**建 model 之前**用真实原因拒。
-    if paged.is_some() && local_cfg.text.moe.local_experts != cfg.text.moe.num_experts {
+    if plan.paged.is_some() && local.text.moe.local_experts != cfg.text.moe.num_experts {
         return Err(ModelError::Msg(format!(
             "Qwen4 loader: 目录档的专家窗口（EP）未接线（窗口 [{}, +{}) / 全局 E={}）——\
              TP 档请用 `format = gguf`（GGUF 由 `Qwen4GgufSource` 自担专家窗口）",
-            local_cfg.text.moe.expert_base,
-            local_cfg.text.moe.local_experts,
+            local.text.moe.expert_base,
+            local.text.moe.local_experts,
             cfg.text.moe.num_experts
         )));
     }
-    let paged_for_mtp = paged.clone();
-    let mut model = match paged {
+        Ok(Qwen4Prepared { cfg, local })
+}
+
+/// ② **建空模型**（不取权重；B 段原文）。
+fn qwen4_dir_model(prep: &Qwen4Prepared, plan: &Qwen4LoadPlan) -> Result<Qwen4Model, ModelError> {
+let mut model = match plan.paged.clone() {
         Some(spec) => {
-            if spec.experts != local_cfg.text.moe.num_experts {
+            if spec.experts != prep.local.text.moe.num_experts {
                 return Err(ModelError::Msg(format!(
-                    "Qwen4 paged: PagedSpec.experts {} ≠ cfg.num_experts {}",
-                    spec.experts, local_cfg.text.moe.num_experts
+                    "Qwen4 plan.paged: PagedSpec.experts {} ≠ cfg.num_experts {}",
+                    spec.experts, prep.local.text.moe.num_experts
                 )));
             }
-            Qwen4Model::new_with_ple_paged(&local_cfg, dense_plan, enable_ple, spec)?
+            Qwen4Model::new_with_ple_paged(&prep.local, plan.dense_plan, plan.enable_ple, spec)?
         }
-        None => Qwen4Model::new_with_ple(&local_cfg, dense_plan, enable_ple)?,
+        None => Qwen4Model::new_with_ple(&prep.local, plan.dense_plan, plan.enable_ple)?,
     };
-    let t_model = t_all.elapsed();
     // lm_head 量化计划（I8W）：只换头槽，embed 表仍 F16。i8q/i8s
     // 由 `Qwen4BankSource` 按基权重 `[rows, cols]` 现派生（RTN per-row）。
-    if head_plan != QuantPlan::F16 {
-        if !matches!(head_plan, QuantPlan::I8W | QuantPlan::I8W8) {
+    if plan.head_plan != QuantPlan::F16 {
+        if !matches!(plan.head_plan, QuantPlan::I8W | QuantPlan::I8W8) {
             return Err(ModelError::Msg(format!(
-                "Qwen4 loader: head_plan 只接 F16/I8W/I8W8，得到 {head_plan:?}"
+                "Qwen4 loader: head_plan 只接 F16/I8W/I8W8，得到 {head:?}", head = plan.head_plan
             )));
         }
         model.embed = crate::layers::embedding::Embedding::new_untied_quant(
-            local_cfg.text.vocab_size,
-            local_cfg.text.hidden_size,
-            head_plan,
+            prep.local.text.vocab_size,
+            prep.local.text.hidden_size,
+            plan.head_plan,
         );
     }
     // 稠密 W4（2026-12-07）：W4A16Awq 的派生键归 AwqSource（裸 BF16 → RTN），
     // bank/PLE/I8 头键仍归 Qwen4BankSource。
     // **头最低 q8（2026-12-08 用户裁决）**：head 不走 W4/int4。
-    let dense_w4 = matches!(dense_plan, QuantPlan::W4A16Awq);
-    // dense W4 的 packed 键必须走**设备重排**（CPU 物化键不可矩形切）：
-    // 源侧只交 `{base}.packed_raw` 矩形，上卡后 CtRepack 出 marlin 布局。
-    let mut local_ctx;
-    let ctx = if dense_w4 {
-        local_ctx = *ctx;
-        local_ctx.device_repack = true;
-        &local_ctx
-    } else {
-        ctx
-    };
-    let t_src;
-    let manifest = if dense_w4 {
-        let src = open_qwen4_source_dense_w4(dir, &cfg, ctx.slice_id, ctx.shard)?;
-        // **MTP 头必须在 `eval_load` 之前建**（源在 eval_load 后释放；施工单 §12）。
-        // MTP 的稠密件是 bf16（无 `_packed`）⇒ 计划从**普通源**取，不走 dense-W4 派生键。
-        if ctx.mtp {
-            let src_mtp = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
-            build_awq_mtp(
-                &mut model,
-                &local_cfg,
-                &src_mtp,
-                paged_for_mtp.as_ref(),
-                true,
-                mtp_dense_plan,
-            )?;
-        }
-        t_src = t_all.elapsed();
-        eval_load(&model, face, &src, ctx).await?
-    } else {
-        let src = open_qwen4_source_sharded(dir, &cfg, ctx.slice_id, ctx.shard)?;
-        build_awq_mtp(
-            &mut model,
-            &local_cfg,
-            &src,
-            paged_for_mtp.as_ref(),
-            ctx.mtp,
-            mtp_dense_plan,
-        )?;
-        t_src = t_all.elapsed();
-        eval_load(&model, face, &src, ctx).await?
-    };
-    if ctx.debug_tap {
-        // 装载三段账（2026-12-06 装载性能）：model 构造 / 源索引 / 权重 eval_load。
-        owl_shared::log_info!(
-            "load-outer",
-            "model={:.2}s source_index={:.2}s eval_load={:.2}s",
-            t_model.as_secs_f32(),
-            (t_src - t_model).as_secs_f32(),
-            (t_all.elapsed() - t_src).as_secs_f32()
-        );
-    }
-    Ok((model, manifest))
+        Ok(model)
 }
 
-use crate::formats::qwen4_gguf_source::Qwen4GgufSource;
-
-/// **GGUF 档装载**（2026-12-12）：单文件（可 split 多片）直接进 `Qwen4Model`。
+/// **库调用面**：一族一个类（`Qwen4Loader`），装载参数是 [`Qwen4LoadPlan`]。
 ///
-/// 源类型 = [`crate::formats::qwen4_gguf_source::Qwen4GgufSource`]。
+/// 真正的流程在 [`crate::formats::loader::load_with`]（所有模型族共用一份）：
+/// `build`（建模型 + 开源）→ `pre_eval`（MTP 头）→ `eval_load`（装载解释器）。
+pub struct Qwen4Loader<'a, D: DeviceClient> {
+    face: &'a mut D,
+}
+
+impl<'a, D: DeviceClient> Qwen4Loader<'a, D> {
+    pub fn new(face: &'a mut D) -> Self {
+        Self { face }
+    }
+
+    /// 官方**目录**档（FP8 / AWQ 检查点；含 expert bank）。
+    pub async fn load_dir(
+        &mut self,
+        dir: &Path,
+        plan: Qwen4LoadPlan,
+        ctx: &LoaderCtx,
+    ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+        // 稠密 W4 的 packed 键必须走**设备重排**（CPU 物化键不可矩形切）。
+        let mut local = *ctx;
+        if matches!(plan.dense_plan, QuantPlan::W4A16Awq) {
+            local.device_repack = true;
+            let (m, l, ()) = crate::formats::loader::load_with(
+                &mut Qwen4DirLoader { face: &mut *self.face, dir, dense_w4: true, prep: None },
+                plan,
+                &local,
+            )
+            .await?;
+            Ok((m, l))
+        } else {
+            let (m, l, ()) = crate::formats::loader::load_with(
+                &mut Qwen4DirLoader { face: &mut *self.face, dir, dense_w4: false, prep: None },
+                plan,
+                &local,
+            )
+            .await?;
+            Ok((m, l))
+        }
+    }
+
+    /// **GGUF** 档（单文件/多片）：源要交回调用方（引擎取专家 bank）。
+    pub async fn load_gguf(
+        &mut self,
+        first_shard: &Path,
+        plan: Qwen4LoadPlan,
+        ctx: &LoaderCtx,
+    ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+        let src = Qwen4GgufSource::open(first_shard)?;
+        self.load_gguf_from(&src, plan, ctx).await
+    }
+
+    /// GGUF 档 + 已打开的源（PP 预读 / 分片预检档）。
+    pub async fn load_gguf_from(
+        &mut self,
+        src: &Qwen4GgufSource,
+        plan: Qwen4LoadPlan,
+        ctx: &LoaderCtx,
+    ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
+        let (m, l, ()) = crate::formats::loader::load_with(
+            &mut Qwen4GgufLoader { face: &mut *self.face, src: Some(src), cfg: None },
+            plan,
+            ctx,
+        )
+        .await?;
+        Ok((m, l))
+    }
+}
+
+/// 目录档实现类（bank 源 / 稠密 W4 源两种；`dense_w4` 只是源与 ctx 不同）。
+struct Qwen4DirLoader<'a, D: DeviceClient> {
+    face: &'a mut D,
+    dir: &'a Path,
+    dense_w4: bool,
+    prep: Option<Qwen4Prepared>,
+}
+
+impl<'a, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen4DirLoader<'a, D> {
+    type Model = Qwen4Model;
+    type Source = Qwen4DirSource;
+    type Plan = Qwen4LoadPlan;
+    type Extra = ();
+
+    const FAMILY: &'static str = "qwen4";
+
+    fn face(&mut self) -> &mut D {
+        self.face
+    }
+
+    fn build(
+        &mut self,
+        plan: &Self::Plan,
+        ctx: &LoaderCtx,
+    ) -> Result<(Self::Model, Self::Source), ModelError> {
+        let t = std::time::Instant::now();
+        let prep = qwen4_dir_prepare(self.dir, plan, ctx)?;
+        let t_prep = t.elapsed();
+        let t = std::time::Instant::now();
+        let model = qwen4_dir_model(&prep, plan)?;
+        let t_model = t.elapsed();
+        let t = std::time::Instant::now();
+        let src = if self.dense_w4 {
+            Qwen4DirSource::DenseW4(open_qwen4_source_dense_w4(
+                self.dir,
+                &prep.cfg,
+                ctx.slice_id,
+                ctx.shard,
+                ctx.device_repack,
+            )?)
+        } else {
+            Qwen4DirSource::Bank(open_qwen4_source_sharded(
+                self.dir,
+                &prep.cfg,
+                ctx.slice_id,
+                ctx.shard,
+            )?)
+        };
+        let t_src = t.elapsed();
+        owl_shared::metrics::with_metrics_store(|s| {
+            s.timer_record_tag("load.qwen4.prepare", t_prep, file!(), line!());
+            s.timer_record_tag("load.qwen4.model", t_model, file!(), line!());
+            s.timer_record_tag("load.qwen4.source", t_src, file!(), line!());
+        });
+        owl_shared::log_info!(
+            "load-fam",
+            "qwen4 build 细分: 清点={:.3}s 建模型={:.3}s 开源={:.3}s",
+            t_prep.as_secs_f64(),
+            t_model.as_secs_f64(),
+            t_src.as_secs_f64()
+        );
+        self.prep = Some(prep);
+        Ok((model, src))
+    }
+
+    /// MTP 头必须在 `eval_load` **之前**、在**同一个源**上建（源释放后没有第二次机会）。
+    fn pre_eval(
+        &mut self,
+        model: &mut Self::Model,
+        src: &Self::Source,
+        plan: &Self::Plan,
+        ctx: &LoaderCtx,
+    ) -> Result<(), ModelError> {
+        let prep = self.prep.as_ref().ok_or_else(|| {
+            ModelError::Msg("Qwen4 loader: pre_eval 早于 build（内部顺序违约）".into())
+        })?;
+        if !ctx.mtp {
+            return Ok(());
+        }
+        let _p = std::time::Instant::now();
+        let out = match src {
+            // 稠密 W4 档：MTP 的稠密件是 bf16（无 `_packed`）⇒ 计划从**普通源**取。
+            Qwen4DirSource::DenseW4(_) => {
+                let src_mtp =
+                    open_qwen4_source_sharded(self.dir, &prep.cfg, ctx.slice_id, ctx.shard)?;
+                build_awq_mtp(
+                    model,
+                    &prep.local,
+                    &src_mtp,
+                    plan.paged.as_ref(),
+                    true,
+                    plan.mtp_dense_plan,
+                )
+            }
+            Qwen4DirSource::Bank(s) => build_awq_mtp(
+                model,
+                &prep.local,
+                s,
+                plan.paged.as_ref(),
+                ctx.mtp,
+                plan.mtp_dense_plan,
+            ),
+        };
+        let mtp_el = _p.elapsed();
+        owl_shared::metrics::with_metrics_store(|s| {
+            s.timer_record_tag("load.qwen4.mtp", mtp_el, file!(), line!())
+        });
+        owl_shared::log_info!("load-fam", "qwen4 MTP 头构造 {:.3}s", mtp_el.as_secs_f64());
+        out
+    }
+
+    fn into_extra(&mut self, _src: Self::Source) {}
+}
+
+/// 目录档的两种源（同一把钥匙两种字节交付）。
+enum Qwen4DirSource {
+    Bank(Qwen4BankSource<SafeTensorsSource>),
+    DenseW4(Qwen4DenseW4Source<SafeTensorsSource>),
+}
+
+impl crate::module::WeightSource for Qwen4DirSource {
+    fn awq_u4_g32_parts(&self, base: &str) -> Taken<crate::module::AwqU4Parts<'_>> {
+        match self {
+            Self::Bank(s) => s.awq_u4_g32_parts(base),
+            Self::DenseW4(s) => s.awq_u4_g32_parts(base),
+        }
+    }
+    fn owns_shard(&self) -> bool {
+        match self {
+            Self::Bank(s) => s.owns_shard(),
+            Self::DenseW4(s) => s.owns_shard(),
+        }
+    }
+    fn raw_slice(&self, key: &str) -> Taken<&[u8]> {
+        match self {
+            Self::Bank(s) => s.raw_slice(key),
+            Self::DenseW4(s) => s.raw_slice(key),
+        }
+    }
+    fn raw_slice_at(&self, key: &str, expert: usize) -> Taken<&[u8]> {
+        match self {
+            Self::Bank(s) => s.raw_slice_at(key, expert),
+            Self::DenseW4(s) => s.raw_slice_at(key, expert),
+        }
+    }
+    fn prefetch(&self, keys: &[&str]) {
+        match self {
+            Self::Bank(s) => s.prefetch(keys),
+            Self::DenseW4(s) => s.prefetch(keys),
+        }
+    }
+    fn prefetch_finish(&self) {
+        match self {
+            Self::Bank(s) => s.prefetch_finish(),
+            Self::DenseW4(s) => s.prefetch_finish(),
+        }
+    }
+    fn take(&self, key: &str) -> Taken<Vec<f32>> {
+        match self {
+            Self::Bank(s) => s.take(key),
+            Self::DenseW4(s) => s.take(key),
+        }
+    }
+    fn take_range(&self, key: &str, offset_elems: usize, len: usize) -> Taken<Vec<f32>> {
+        match self {
+            Self::Bank(s) => s.take_range(key, offset_elems, len),
+            Self::DenseW4(s) => s.take_range(key, offset_elems, len),
+        }
+    }
+    fn elem_len(&self, key: &str) -> Taken<usize> {
+        match self {
+            Self::Bank(s) => s.elem_len(key),
+            Self::DenseW4(s) => s.elem_len(key),
+        }
+    }
+    fn elem_shape(&self, key: &str) -> Taken<Vec<usize>> {
+        match self {
+            Self::Bank(s) => s.elem_shape(key),
+            Self::DenseW4(s) => s.elem_shape(key),
+        }
+    }
+    fn native_dtype(&self, key: &str) -> Taken<Dtype> {
+        match self {
+            Self::Bank(s) => s.native_dtype(key),
+            Self::DenseW4(s) => s.native_dtype(key),
+        }
+    }
+    fn copy_native_into(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        match self {
+            Self::Bank(s) => s.copy_native_into(key, offset_elems, len, dst),
+            Self::DenseW4(s) => s.copy_native_into(key, offset_elems, len, dst),
+        }
+    }
+    fn copy_native_many(
+        &self,
+        copies: &[crate::module::NativeCopy<'_>],
+        dst: &mut [u8],
+    ) -> Taken<()> {
+        match self {
+            Self::Bank(s) => s.copy_native_many(copies, dst),
+            Self::DenseW4(s) => s.copy_native_many(copies, dst),
+        }
+    }
+    fn convert_chunk_into_bytes(
+        &self,
+        key: &str,
+        offset_elems: usize,
+        len: usize,
+        dst: &mut [u8],
+        dtype: Dtype,
+    ) -> Taken<()> {
+        match self {
+            Self::Bank(s) => s.convert_chunk_into_bytes(key, offset_elems, len, dst, dtype),
+            Self::DenseW4(s) => s.convert_chunk_into_bytes(key, offset_elems, len, dst, dtype),
+        }
+    }
+    fn prefetch_many(&self, ranges: &[crate::module::PrefetchRange<'_>]) {
+        match self {
+            Self::Bank(s) => s.prefetch_many(ranges),
+            Self::DenseW4(s) => s.prefetch_many(ranges),
+        }
+    }
+}
+
+use crate::formats::qwen4::gguf_source::Qwen4GgufSource;
+
+/// **GGUF 档实现类**（2026-12-19）：源 = [`Qwen4GgufSource`]，`Extra` = 源本身
+/// （引擎拿它取专家 bank，见 `into_extra`）。
 ///
 /// 与目录档的区别**只在源与计划**：
 /// - 源 = [`Qwen4GgufSource`]（块字节原样 + 行置换 + 值变换，零解量化驻留）；
-/// - 计划 = `PlanSource::keyed(&src, LlamaFamily("model.language_model"), facts)`
-///   （逐张量型；`norm_baked_plus_one` 实测为真、`merged_segments_may_differ` 真）。
+/// - 计划 = `PlanSource::keyed(&src, LlamaFamily("model.language_model"), facts)`。
 ///
 /// 构造期尾声：`src.take_unresolved()` 非空 ⇒ **响亮拒**（构造器自担）。
-pub async fn load_qwen4_gguf_dir<D: DeviceClient>(
-    first_shard: &Path,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: Option<PagedSpec>,
-) -> Result<(Qwen4Model, LoadManifest, Qwen4GgufSource), ModelError> {
-    load_qwen4_gguf_dir_ex(first_shard, face, ctx, enable_ple, paged, false).await
+struct Qwen4GgufLoader<'a, 's, D: DeviceClient> {
+    face: &'a mut D,
+    src: Option<&'s Qwen4GgufSource>,
+    cfg: Option<Qwen4Cfg>,
 }
 
-/// 同上 + **建 MTP 头**（`build_mtp = true` ⇒ boot 期多装 ≈546 MiB 草稿权重）。
-pub async fn load_qwen4_gguf_dir_ex<D: DeviceClient>(
-    first_shard: &Path,
-    face: &mut D,
+/// GGUF 的**计划源**事实（2026-12-13）：
+/// `vhead_tiled_columns` 必须为真 —— 文件里 `ssm_out` 的内维是 ggml tiled 序，
+/// GDN 据它索要激活侧列序表（`ssm_out_perm`）。漏了 = 输出整体乱码（点火实案）。
+///
+/// `norm_baked_plus_one` **故意置 false**：源在 `take()` 里已把 HC norm 的 `+1`
+/// 还原成 HF 值 ⇒ 模型侧按 HF 语义走。
+fn qwen4_gguf_plan_source<'a>(
+    src: &'a Qwen4GgufSource,
+    keys: &'a crate::module::LlamaFamily,
     ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: Option<PagedSpec>,
-    build_mtp: bool,
-) -> Result<(Qwen4Model, LoadManifest, Qwen4GgufSource), ModelError> {
-    let src = Qwen4GgufSource::open(first_shard)?;
-    let out =
-        load_qwen4_gguf_from_ex(&src, face, ctx, enable_ple, paged, build_mtp).await?;
-    Ok((out.0, out.1, src))
-}
-
-/// 同上，但源**已打开**（引擎侧还要用同一份 mmap 播种专家 bank ⇒ 一次开、两处用）。
-pub async fn load_qwen4_gguf_from<D: DeviceClient>(
-    src: &Qwen4GgufSource,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: Option<PagedSpec>,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    load_qwen4_gguf_from_ex(src, face, ctx, enable_ple, paged, false).await
-}
-
-/// 同上 + **建 MTP 头**（2026-12-13 W19；`build_mtp` 必须在 `eval_load` 之前）。
-pub async fn load_qwen4_gguf_from_ex<D: DeviceClient>(
-    src: &Qwen4GgufSource,
-    face: &mut D,
-    ctx: &LoaderCtx,
-    enable_ple: bool,
-    paged: Option<PagedSpec>,
-    build_mtp: bool,
-) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-    use crate::module::{LlamaFamily, PlanSource, SourceFacts};
-
-    let cfg = src.kv().to_qwen4_cfg()?;
-    // **流水线段**（2026-12-13 M1）：只裁层表（不切维度）；`stage` 仍需
-    // 传给模型（绝对层号不在裁过的 cfg 里）。非 GGUF 档在引擎侧已拒。
-    let cfg = match ctx.stage {
-        Some(st) => cfg.staged(st)?,
-        // **TP（2026-12-17 补齐）**：GGUF 档此前只接 stage、**没接 shard** ——
-        // 模型侧仍按**全量几何**建层（`w.shape` = 全量 8192 行），而装载面
-        // `build_shard_pass` 照 `world` 去 inflate ⇒ span 指向段外（实测报
-        // 「in_proj_qkv 字节区间越界 11534336+5767168 > 11534336」）。
-        // 与检查点目录档（`cfg.sharded`，见本文件上方）同律。
-        None if ctx.shard > 1 => cfg.sharded(ctx.slice_id, ctx.shard)?,
-        None => cfg,
-    };
-    // **TP 分片档**（2026-12-17）：Qwen4 GGUF 的分片由**源自担**
-    // （`Qwen4GgufSource::owns_shard`）—— 量化列的块算术 + v-head tiled 列序 +
-    // per-rank 列序表，通用 span 包装器表达不了。这里必须在 `eval_load` 之前设。
-    src.set_shard((ctx.shard > 1).then_some(crate::formats::gguf::shard::ShardSel {
-        id: ctx.slice_id,
-        world: ctx.shard,
-        // Qwen4 的 lm_head 不切词表（`[model] head_quant = off` ⇒ 整表复制）
-        head_split: false,
-    }))?;
-    let keys = LlamaFamily::new("model.language_model");
-    // **源事实 = GGUF 族**（2026-12-13）：`vhead_tiled_columns` 必须为真 ——
-    // 文件里 `ssm_out` 的内维是 ggml tiled 序，GDN 据它索要激活侧列序表
-    // （`ssm_out_perm`，见 `GatedDeltaNet::new` 的 `need_col_perm`）。
-    // 漏了这一条 = ssm_out 吃错列序，输出**整体乱码**（点火首跑的实案）。
-    //
-    // `norm_baked_plus_one` **故意置 false**：源在 `take()` 里已把 HC norm 的
-    // `+1` 还原成 HF 值（与 `ssm_a` 同族的值变换）⇒ 模型侧按 HF 语义走。
+) -> crate::module::PlanSource<'a> {
+    use crate::module::SourceFacts;
     let facts = SourceFacts {
         norm_baked_plus_one: false,
-        // **TP 档**：本 rank 的列序由分片几何决定（`atom | hv` ⇒ grouped 窗口；
-        // `atom > hv` ⇒ 原子序 + per-rank 表）—— GDN 的列序表判据消费它。
         tp_rank_shard: ctx.shard > 1,
         ..SourceFacts::GGUF
     };
-    let plan = PlanSource::keyed(src, &keys, facts);
-    let mut model = match ctx.stage {
-        Some(st) => Qwen4Model::new_stage_src(&cfg, plan, enable_ple, paged.clone(), st)?,
-        None => Qwen4Model::new_full_src(&cfg, plan, enable_ple, paged.clone())?,
-    };
-    if build_mtp {
-        // **MTP 必须在此之前构造**：`eval_load` 之后源就释放了，没有第二次机会。
-        //
-        // ⚠️ **MTP 的专家块型与主干不同**（施工单 §34.2 实测：主干
-        // gate/up = IQ4_XS、down = Q4_K，而 MTP 的 `blk.40.ffn_*_exps` 三件
-        // 都是 **Q5_K**）⇒ 它的 `PagedSpec.quant` 必须**从 MTP 块自己的
-        // 张量事实**派生，不能沿用主干的（否则核按 Q4_K 的 288 B/行去读
-        // Q5_K 的 352 B/行 bank —— 装载期形状门当场拒）。
-        let mtp_paged = qwen4_gguf_mtp_paged_spec(src, cfg.text.moe.local_experts)?;
-        model.build_mtp(&cfg, plan, Some(&mtp_paged))?;
+    crate::module::PlanSource::keyed(src, keys, facts)
+}
+
+impl<'a, 's, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen4GgufLoader<'a, 's, D> {
+    type Model = Qwen4Model;
+    type Source = &'s Qwen4GgufSource;
+    type Plan = Qwen4LoadPlan;
+    type Extra = ();
+
+    const FAMILY: &'static str = "qwen4";
+
+    fn face(&mut self) -> &mut D {
+        self.face
     }
-    let manifest = eval_load(&model, face, src, ctx).await?;
-    Ok((model, manifest))
+
+    fn build(
+        &mut self,
+        plan: &Self::Plan,
+        ctx: &LoaderCtx,
+    ) -> Result<(Self::Model, Self::Source), ModelError> {
+        use crate::module::LlamaFamily;
+
+        let src = self.src.take().ok_or_else(|| {
+            ModelError::Msg("Qwen4 GGUF loader: 源已交出（build 只跑一次）".into())
+        })?;
+        let cfg = src.kv().to_qwen4_cfg()?;
+        // **流水线段**（M1）：只裁层表（不切维度）；非 GGUF 档在引擎侧已拒。
+        let cfg = match ctx.stage {
+            Some(st) => cfg.staged(st)?,
+            // **TP**（2026-12-17 补齐）：GGUF 档此前只接 stage、没接 shard。
+            None if ctx.shard > 1 => cfg.sharded(ctx.slice_id, ctx.shard)?,
+            None => cfg,
+        };
+        // **TP 分片档**：Qwen4 GGUF 的分片由**源自担**（`Qwen4GgufSource::owns_shard`）
+        // —— 量化列的块算术 + v-head tiled 列序 + per-rank 列序表，通用 span
+        // 包装器表达不了。必须在 `eval_load` 之前设。
+        src.set_shard((ctx.shard > 1).then_some(crate::formats::gguf::shard::ShardSel {
+            id: ctx.slice_id,
+            world: ctx.shard,
+            // Qwen4 的 lm_head 不切词表（`[model] head_quant = off` ⇒ 整表复制）
+            head_split: false,
+        }))?;
+        let keys = LlamaFamily::new("model.language_model");
+        let plan_src = qwen4_gguf_plan_source(src, &keys, ctx);
+        let model = match ctx.stage {
+            Some(st) => {
+                Qwen4Model::new_stage_src(&cfg, plan_src, plan.enable_ple, plan.paged.clone(), st)?
+            }
+            None => Qwen4Model::new_full_src(&cfg, plan_src, plan.enable_ple, plan.paged.clone())?,
+        };
+        self.cfg = Some(cfg);
+        Ok((model, src))
+    }
+
+    /// **MTP 头**：必须在 `eval_load` 之前建（源释放后没有第二次机会）。
+    ///
+    /// ⚠️ MTP 的专家块型与主干不同（实测：主干 gate/up = IQ4_XS、down = Q4_K，
+    /// 而 `blk.40.ffn_*_exps` 三件都是 **Q5_K**）⇒ `PagedSpec.quant` 必须从
+    /// **MTP 块自己的张量事实**派生，不能沿用主干的（否则核按 Q4_K 的 288 B/行
+    /// 去读 Q5_K 的 352 B/行 bank ⇒ 装载期形状门当场拒）。
+    fn pre_eval(
+        &mut self,
+        model: &mut Self::Model,
+        src: &Self::Source,
+        plan: &Self::Plan,
+        ctx: &LoaderCtx,
+    ) -> Result<(), ModelError> {
+        use crate::module::LlamaFamily;
+        if !plan.build_mtp {
+            return Ok(());
+        }
+        let cfg = self
+            .cfg
+            .as_ref()
+            .ok_or_else(|| ModelError::Msg("Qwen4 GGUF loader: pre_eval 早于 build".into()))?;
+        let mtp_paged = qwen4_gguf_mtp_paged_spec(src, cfg.text.moe.local_experts)?;
+        let keys = LlamaFamily::new("model.language_model");
+        let plan_src = qwen4_gguf_plan_source(src, &keys, ctx);
+        model.build_mtp(cfg, plan_src, Some(&mtp_paged))
+    }
+
+    fn into_extra(&mut self, _src: Self::Source) {}
 }
 
 /// **MTP 块的专家规格**（W20/W4）：类型取 **MTP 块自己**的张量事实。
@@ -857,7 +1025,7 @@ pub fn qwen4_gguf_mtp_paged_spec(
     src: &Qwen4GgufSource,
     local_experts: usize,
 ) -> Result<PagedSpec, ModelError> {
-    use crate::layers::moe::paged::{GgufExpertTys, PagedQuant};
+    use crate::layers::qwen4::moe::paged::{GgufExpertTys, PagedQuant};
     let kv = src.kv();
     let trunk = kv.trunk_layers();
     let tys = GgufExpertTys {
@@ -876,7 +1044,7 @@ pub fn qwen4_gguf_paged_spec(
     src: &Qwen4GgufSource,
     local_experts: usize,
 ) -> Result<PagedSpec, ModelError> {
-    use crate::layers::moe::paged::{GgufExpertTys, PagedQuant};
+    use crate::layers::qwen4::moe::paged::{GgufExpertTys, PagedQuant};
     let kv = src.kv();
     let tys = GgufExpertTys {
         gate: kv.expert_facts(src.set(), 0, "gate")?.ty,
@@ -906,7 +1074,7 @@ pub fn load_ple_layout(
         "model.language_model.layers.{}.ple.ple_embedding",
         ple.layer_index - 1
     );
-    let (maps, raw) = super::mmap::open_raw_index(dir)?;
+    let (maps, raw) = super::super::mmap::open_raw_index(dir)?;
     let mut read_i64 = |suffix: &str| -> Result<Vec<i64>, ModelError> {
         let key = format!("{base}.{suffix}");
         let e = raw
@@ -967,7 +1135,7 @@ mod official_layout {
     /// 找到，且元素数与形状一致。bank 会逐 expert 检查 256 个子键。
     ///
     /// `OWL_QWEN4_FP8=<官方目录> cargo test -p owl-models --lib
-    ///  formats::qwen4_load::official_layout -- --nocapture`
+    ///  formats::qwen4::load::official_layout -- --nocapture`
     #[test]
     fn official_layout_has_no_missing_keys() {
         let Some(dir) = std::env::var_os("OWL_QWEN4_FP8") else {
@@ -1055,7 +1223,8 @@ mod official_load_smoke {
             debug_tap: tap,
             ..Default::default()
         };
-        let (model, manifest) = load_qwen4_dir(&dir, &mut gpu, &ctx)
+        let (model, manifest) = Qwen4Loader::new(&mut gpu)
+            .load_dir(&dir, Qwen4LoadPlan::default(), &ctx)
             .await
             .expect("Qwen4 TP rank0 装载");
         let bytes: usize = manifest
@@ -1082,7 +1251,7 @@ mod official_load_smoke {
 mod gguf_gpu {
     use super::*;
     use crate::module::Loadable;
-    use crate::layers::hyper::HyperConnection;
+    use crate::layers::qwen4::hyper::HyperConnection;
     use owl_macros::owl_test;
 
     fn first_shard() -> Option<std::path::PathBuf> {
@@ -1125,7 +1294,7 @@ mod gguf_gpu {
     /// bounds / ids / ncols_y / stride_col_dst），先在这里抓到，别等整模。
     #[owl_test(gpu)]
     async fn gpu_gguf_expert_mmq_matches_dense_mmq2() {
-        use crate::layers::moe::expert_gemm::expert_gguf_mmq;
+        use crate::layers::qwen4::moe::expert_gemm::expert_gguf_mmq;
         use crate::ops::SemanticKernel;
         use crate::TensorOps;
         use owl_kernels::family::gguf as famg;
@@ -1218,7 +1387,7 @@ mod gguf_gpu {
     /// 每专家 ~256 行 > J=208 ⇒ `jt` 循环跑 2 圈），把循环边界也钉住。
     #[owl_test(gpu)]
     async fn gpu_gguf_expert_mmq_jt_matches_base() {
-        use crate::layers::moe::expert_gemm::{
+        use crate::layers::qwen4::moe::expert_gemm::{
             expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq, expert_gguf_mmq_jt,
             gguf_quant_act_mmq,
         };
@@ -1278,7 +1447,7 @@ mod gguf_gpu {
         // 两套分布：①均匀 256 行（走 J=208 列窗循环 2 圈）；
         //            ②混合 60/100/180/684 行（一路踩过 72 / 136 / 208 单窗 / 208 循环
         //              四个分支）——J 只划分列窗，不改沿 k 的累加序 ⇒ 必须**逐位相同**。
-        use crate::layers::moe::expert_gemm::expert_gguf_mmq_jtb;
+        use crate::layers::qwen4::moe::expert_gemm::expert_gguf_mmq_jtb;
         let mut bad_cases: Vec<(&str, f32)> = Vec::new();
         for (tag, cuts) in [
             ("uniform-256", vec![0u32, 256, 512, 768, 1024]),
@@ -1447,7 +1616,7 @@ mod gguf_gpu {
 
     #[owl_test(gpu)]
     async fn gpu_gguf_hc_fused_matches_chain_at_t1() {
-        use crate::layers::hyper::{HcFusion, HyperRole};
+        use crate::layers::qwen4::hyper::{HcFusion, HyperRole};
         use crate::TensorOps;
         let Some(first) = first_shard() else {
             owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
@@ -1608,12 +1777,12 @@ mod gguf_gpu {
 
     #[owl_test(gpu)]
     async fn gpu_gguf_moe_layer_matches_cpu_reference() {
-        use crate::layers::moe::paged::{
+        use crate::layers::qwen4::moe::paged::{
             GgufBankTensors, GgufExpertTys, GgufHostBank, PagedExpertLayer, PagedHost,
             PagedQuant, PagedSpec, PagedState, PagedStat,
         };
-        use crate::layers::moe::MoeSpec;
-        use crate::layers::moe::paged::routed_forward_paged_prepared;
+        use crate::layers::qwen4::moe::MoeSpec;
+        use crate::layers::qwen4::moe::paged::routed_forward_paged_prepared;
         use crate::TensorOps;
         let Some(first) = first_shard() else {
             owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
@@ -1675,7 +1844,7 @@ mod gguf_gpu {
                 up: bank.up.clone(),
                 down: bank.down.clone(),
             }),
-            slot: crate::layers::moe::paged::PagedSlot::Gguf(bank),
+            slot: crate::layers::qwen4::moe::paged::PagedSlot::Gguf(bank),
             state,
             ring: None,
             cpu_bridge: None,
@@ -1797,7 +1966,7 @@ mod gguf_gpu {
         //
         // 两臂同一核体同一 `vec_dot` 序 ⇒ 判据是 **逐位相同**（差 = 0），
         // 不是 allclose；任何非零差就是槽偏移/行窗/out_off 接错。
-            use crate::layers::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+            use crate::layers::qwen4::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
         use crate::ops::SemanticKernel;
         use crate::TensorOps;
         let Some(first) = first_shard() else {
@@ -1875,7 +2044,7 @@ mod gguf_gpu {
             // **per-entry 臂**（decode 档）：route = 0..n（slot == entry），
             // 与逐专家稠密 GEMM 也必须**逐位相等**（同一核体同一 dot 序）。
             {
-                use crate::layers::moe::expert_gemm::expert_gguf_gemm_entry;
+                use crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_entry;
                 let route_bytes: Vec<u8> = (0..n as u32)
                     .flat_map(|i| (i as f32).to_le_bytes())
                     .collect();
@@ -1905,7 +2074,7 @@ mod gguf_gpu {
             // 输出行序三处同时受检；而 grouped 档与逐专家稠密 GEMM 的逐位等价
             // 已由上面的臂钉住（传递链：dense ≡ grouped ≡ disp）。
             {
-                use crate::layers::moe::expert_gemm::expert_gguf_gemm_disp;
+                use crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_disp;
                 // slots = 4（bank 就是 4 个专家块）；off = [0,2,3,4,4] ⇒
                 // slot0 ← entry 0,1；slot1 ← entry 2；slot2 ← entry 3；slot3 空
                 let off_bytes: Vec<u8> = [0f32, 2.0, 3.0, 4.0, 4.0]
@@ -2028,7 +2197,7 @@ mod gguf_gpu {
     /// （decode 形：8 条 entry 共用一个 token 行）。
     #[owl_test(gpu)]
     async fn gpu_gguf_expert_gu_disp_matches_four_launches() {
-        use crate::layers::moe::expert_gemm::{
+        use crate::layers::qwen4::moe::expert_gemm::{
             expert_gguf_gemm_disp, expert_gguf_gemm_gu_disp, gguf_quant_act_f16,
         };
         use crate::ops::SemanticKernel;
@@ -2184,10 +2353,19 @@ mod gguf_gpu {
         };
         let paged = PagedSpec::new(256, 256).expect("PagedSpec");
         let t0 = std::time::Instant::now();
-        let (model, manifest, _src) =
-            load_qwen4_gguf_dir_ex(&first, &mut gpu, &ctx, false, Some(paged), true)
-                .await
-                .unwrap_or_else(|e| panic!("GGUF+MTP 装载失败: {e}"));
+        let (model, manifest) = Qwen4Loader::new(&mut gpu)
+            .load_gguf(
+                &first,
+                Qwen4LoadPlan {
+                    enable_ple: false,
+                    paged: Some(paged),
+                    build_mtp: true,
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GGUF+MTP 装载失败: {e}"));
         assert!(model.mtp.is_some(), "build_mtp 之后 model.mtp 必须在场");
         let mbytes = |keys: &dyn Fn(&str) -> bool| -> u64 {
             manifest
@@ -2244,10 +2422,18 @@ mod gguf_gpu {
         };
         // 单卡全量专家（paged 先只声明槽表，不装 bank）
         let paged = PagedSpec::new(256, 256).expect("PagedSpec");
-        let (model, manifest, _src) =
-            load_qwen4_gguf_dir(&first, &mut gpu, &ctx, false, Some(paged))
-                .await
-                .unwrap_or_else(|e| panic!("GGUF 装载失败: {e}"));
+        let (model, manifest) = Qwen4Loader::new(&mut gpu)
+            .load_gguf(
+                &first,
+                Qwen4LoadPlan {
+                    enable_ple: false,
+                    paged: Some(paged),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("GGUF 装载失败: {e}"));
         let n = manifest.entries().len();
         assert!(n > 100, "装载条目过少（{n}）——有键被静默跳过?");
         assert_eq!(model.layers.len(), 40);
@@ -2326,10 +2512,18 @@ mod gguf_gpu {
             slice_id: 0,
             ..Default::default()
         };
-        let (m_full, man_full, _s) =
-            load_qwen4_gguf_dir_ex(&first, &mut gpu, &ctx_full, true, Some(paged.clone()), false)
-                .await
-                .expect("整模装载");
+        let (m_full, man_full) = Qwen4Loader::new(&mut gpu)
+            .load_gguf(
+                &first,
+                Qwen4LoadPlan {
+                    enable_ple: true,
+                    paged: Some(paged.clone()),
+                    ..Default::default()
+                },
+                &ctx_full,
+            )
+            .await
+            .expect("整模装载");
         assert_eq!(m_full.layers.len(), 40, "整模层数");
         assert_eq!(m_full.layer_base(), 0);
         let (keys_full, bytes_full) = tally(&man_full);
@@ -2349,10 +2543,18 @@ mod gguf_gpu {
                 stage: Some(st),
                 ..Default::default()
             };
-            let (m, man, _s) =
-                load_qwen4_gguf_dir_ex(&first, &mut gpu, &ctx, true, Some(paged.clone()), false)
-                    .await
-                    .unwrap_or_else(|e| panic!("段 [{}, {}) 装载失败: {e}", st.first, st.end()));
+            let (m, man) = Qwen4Loader::new(&mut gpu)
+                .load_gguf(
+                    &first,
+                    Qwen4LoadPlan {
+                        enable_ple: true,
+                        paged: Some(paged.clone()),
+                        ..Default::default()
+                    },
+                    &ctx,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("段 [{}, {}) 装载失败: {e}", st.first, st.end()));
             assert_eq!(m.layers.len(), st.count, "段层数");
             assert_eq!(m.layer_base(), st.first, "段绝对首层号");
             assert_eq!(m.stage_role(), role, "段角色");

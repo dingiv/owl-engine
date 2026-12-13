@@ -25,25 +25,29 @@
 //! 未搬(试水通过后逐个立项,勿一把梭):
 //! vision ViT(进行中:`feat/vision-tower`;已落 [`layernorm`] 第一件)、MTP、chunked prefill、量化。
 
+// ── 布局律（2026-12-19 定稿）：**按模型族拥有，跨族靠继承** ──
+//
+// 1. **一族一个目录**：`qwen35/`、`qwen4/`、将来 `qwen5/`…… 该族**首创**的件住它自己目录
+//    （mixer / 解码层 / 头 / 装载面），**不因为"现在只有两个模型在用"就往通用面搬**。
+// 2. **继承**：后起的族直接 `use` 前族的件 —— Qwen4 的 GDN 就是
+//    `crate::layers::qwen35::gdn::GatedDeltaNet`（"千问四继承千问三"写在 `use` 里，
+//    一眼能看出来源与依赖方向）。
+// 3. **通用面只放"与族无关的机制"**：任何 transformer 都用的 embedding / linear / mlp /
+//    norm / 标准 full-attention / rope / mrope / vision / 草稿塔。它们没有族语义，
+//    所以不进任何族目录。
+// 4. 新族上线的动作 = 建目录 + 在自己的层里 `use` 现成件；**不改通用面的判据**。
+pub mod qwen35;
+pub mod qwen4;
+
 pub mod attention;
-pub mod decoder;
 pub mod dflash2;
 pub mod draft_vocab;
 pub mod embedding;
-pub mod gdn;
-pub mod hyper;
 /// 前缀无感删除的 KV 基元(Δ 表 + 池内 K 原地重转)
 pub mod layernorm;
 pub mod linear;
 pub mod mlp;
-pub mod moe;
 pub mod mrope;
-pub mod mtp;
-pub mod ple;
-pub mod qwen4;
-pub mod qwen4_mtp;
-pub mod qwen4_ple;
-pub mod qwen4_qsa;
 pub mod rmsnorm;
 pub mod rope;
 pub mod vision;

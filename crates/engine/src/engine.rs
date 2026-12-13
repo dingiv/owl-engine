@@ -1405,7 +1405,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
                 owl_shared::config::SpecDraft::Dflash2
             );
         // **MTP 稠密件的装载期量化**（`[spec] mtp_dense_quant`；缺省 f16 = 旧行为）。
-        // 门在装载面（`formats::qwen4_load`）—— 那里同时知道 `ctx.mtp` 与 `ctx.shard`，
+        // 门在装载面（`formats::qwen4::load`）—— 那里同时知道 `ctx.mtp` 与 `ctx.shard`，
         // 能对"非 MTP 档 / 多卡"两种误配**响亮拒**（本函数返回 ModelLoader，不产 Result）。
         let mtp_dense_plan = match self.cfg.knobs.draft.mtp_dense_quant {
             owl_shared::config::MtpDenseQuant::F16 => owl_models::module::QuantPlan::F16,
@@ -3768,7 +3768,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
                     pool.geom.page, ix.compress
                 )));
             }
-            let gmax = owl_models::layers::qwen4_qsa::paged::gmax_for_ctx(
+            let gmax = owl_models::layers::qwen4::qsa::paged::gmax_for_ctx(
                 cfg.max_context_length_tokens.max(1),
                 ix.compress,
                 ix.dim,

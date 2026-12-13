@@ -129,7 +129,7 @@ async fn boot_pp_split(
 ) -> Engine<owl_iface::handle::DeviceHandle<owl_cuda::GpuClient>> {
     let n_layers = {
         // 首片文件路径（`open` 只吃单片/首片，不吃目录）
-        let src = owl_models::formats::qwen4_gguf_source::Qwen4GgufSource::open(&env.first)
+        let src = owl_models::formats::qwen4::gguf_source::Qwen4GgufSource::open(&env.first)
             .expect("GGUF 探测（只读首片 KV）");
         src.kv().trunk_layers()
     };

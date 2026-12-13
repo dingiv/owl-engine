@@ -13,8 +13,8 @@
 //!
 //! 不做 GPU、不启 server；真 Qwen4 几何 H=2048 / I=512，AWQ-INT4 g32 合成权重。
 
-use owl_models::layers::moe::cpu_pool::{CpuExpertMath, CpuJob, CpuPool};
-use owl_models::layers::moe::paged_cpu::{
+use owl_models::layers::qwen4::moe::cpu_pool::{CpuExpertMath, CpuJob, CpuPool};
+use owl_models::layers::qwen4::moe::paged_cpu::{
     awq_expert_forward, awq_expert_forward_serial, AwqHostPtrs, HostRegion,
 };
 use std::sync::Arc;

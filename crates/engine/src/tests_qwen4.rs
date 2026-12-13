@@ -311,9 +311,9 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
                             // 缺省 w4a16（旧档基线）。
                             match std::env::var("OWL_QWEN4_PAGED_QUANT").ok().as_deref() {
                                 Some("w4a8") => {
-                                    owl_models::layers::moe::paged::PagedQuant::AwqG32A8
+                                    owl_models::layers::qwen4::moe::paged::PagedQuant::AwqG32A8
                                 }
-                                _ => owl_models::layers::moe::paged::PagedQuant::AwqG32,
+                                _ => owl_models::layers::qwen4::moe::paged::PagedQuant::AwqG32,
                             },
                             owl_shared::config::MoeEvict::Lru,
                             "",
@@ -628,13 +628,13 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
         .map(|c| match c.quant.as_ref().map(|q| q.method.as_str()) {
             Some("pack-quantized") => {
                 match std::env::var("OWL_QWEN4_PAGED_QUANT").ok().as_deref() {
-                    Some("w4a8") => owl_models::layers::moe::paged::PagedQuant::AwqG32A8,
-                    _ => owl_models::layers::moe::paged::PagedQuant::AwqG32,
+                    Some("w4a8") => owl_models::layers::qwen4::moe::paged::PagedQuant::AwqG32A8,
+                    _ => owl_models::layers::qwen4::moe::paged::PagedQuant::AwqG32,
                 }
             }
-            _ => owl_models::layers::moe::paged::PagedQuant::Fp8,
+            _ => owl_models::layers::qwen4::moe::paged::PagedQuant::Fp8,
         })
-        .unwrap_or(owl_models::layers::moe::paged::PagedQuant::Fp8);
+        .unwrap_or(owl_models::layers::qwen4::moe::paged::PagedQuant::Fp8);
     let (l0, l1) = if parallel {
         std::thread::scope(|scope| {
             let h0 = scope.spawn(|| {
@@ -958,7 +958,7 @@ fn gpu_qwen4_vision_e2e() {
 
 async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
     use crate::turn::TurnOpts;
-    use owl_models::layers::moe::paged::PagedQuant;
+    use owl_models::layers::qwen4::moe::paged::PagedQuant;
 
     let t0 = std::time::Instant::now();
     // 性能框架落账（塔耗时 `vlm.tower`；未 init 时 with_metrics_store 静默跳过）

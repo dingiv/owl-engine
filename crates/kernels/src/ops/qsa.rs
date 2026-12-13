@@ -1,7 +1,7 @@
 //! Qwen4 QSA 算子声明（2026-12-04）。
 //!
 //! 首个算子 = sparse GQA attention（indexer 选择由调用方预计算并预校验）。
-//! 语义真值 = `owl-models/src/layers/qwen4_qsa/reference.rs::sparse_attention`。
+//! 语义真值 = `owl-models/src/layers/qwen4/qsa/reference.rs::sparse_attention`。
 
 use crate::contract::{Dtype, Law};
 use crate::spec::{

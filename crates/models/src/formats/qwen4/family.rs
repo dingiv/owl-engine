@@ -11,7 +11,7 @@ use crate::contract::ModelError;
 use crate::formats::model_source::{HfKind, PlanIntent, SourceModel};
 use crate::model::ModelSpec;
 
-use super::HfFamily;
+use super::super::family::HfFamily;
 
 pub struct Qwen4Family;
 

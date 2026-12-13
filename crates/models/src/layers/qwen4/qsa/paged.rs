@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn k_work_matches_qsa_group_cache() {
-        use crate::layers::qwen4_qsa::reference::{QsaGroupCache, QsaIndexerCfg};
+        use crate::layers::qwen4::qsa::reference::{QsaGroupCache, QsaIndexerCfg};
 
         let c = cfg();
         let n = 10usize;

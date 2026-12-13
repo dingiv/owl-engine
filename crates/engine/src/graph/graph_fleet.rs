@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::env::EnvProvider;
-use owl_models::layers::gdn::GdnBuffers;
+use owl_models::layers::qwen35::gdn::GdnBuffers;
 use owl_models::model::{CausalModel, Model};
 use owl_models::module::{FiPrefillCtx, ForwardCtx, KvBuffers, TpCtx};
 use owl_models::ops::PlanNode; // `TensorOps::op()`(槽叶 → 块 id)
@@ -1246,7 +1246,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     Some(bt_u32),
                     Some(bt_f32),
                     Some(gmax),
-                ) => Some(owl_models::layers::qwen4_qsa::QsaStepTables {
+                ) => Some(owl_models::layers::qwen4::qsa::QsaStepTables {
                     token_to_req: t2r,
                     logical_pos: lpos,
                     visible: vis,
@@ -1275,7 +1275,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 &ple_slots,
                 ple_states.as_ref().and_then(|v| v.first()),
             ) {
-                (Some(e), Some(s), Some(st)) => Some(owl_models::layers::qwen4_ple::PleRun {
+                (Some(e), Some(s), Some(st)) => Some(owl_models::layers::qwen4::ple::PleRun {
                     emb: e.clone(),
                     state: st.clone(),
                     slots: s.clone(),
@@ -2303,7 +2303,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 &qsa_bt_u32,
                 &qsa_bt_f32,
             ) {
-                Some(owl_models::layers::qwen4_qsa::QsaStepTables {
+                Some(owl_models::layers::qwen4::qsa::QsaStepTables {
                     token_to_req: t2r,
                     logical_pos: lpos,
                     visible: vis,
@@ -2332,7 +2332,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 &ple_slots,
                 ple_states.as_ref().and_then(|v| v.first()),
             ) {
-                (Some(e), Some(s), Some(st)) => Some(owl_models::layers::qwen4_ple::PleRun {
+                (Some(e), Some(s), Some(st)) => Some(owl_models::layers::qwen4::ple::PleRun {
                     emb: e.clone(),
                     state: st.clone(),
                     slots: s.clone(),
@@ -2507,9 +2507,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 if fold_on {
                     let cu = accept.slice_view(rows + 2, vec![2]);
                     let rec_views: Vec<TensorOps> = tap.borrow().clone();
-                    let gdns_in: Vec<owl_models::layers::gdn::GdnBuffers> = gdn_caches
+                    let gdns_in: Vec<owl_models::layers::qwen35::gdn::GdnBuffers> = gdn_caches
                         .iter()
-                        .map(|g| owl_models::layers::gdn::GdnBuffers {
+                        .map(|g| owl_models::layers::qwen35::gdn::GdnBuffers {
                             conv_q: g.conv_q.clone(),
                             conv_k: g.conv_k.clone(),
                             conv_v: g.conv_v.clone(),
@@ -2517,9 +2517,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                             slots: gdn_slot.clone(),
                         })
                         .collect();
-                    let gdns_out: Vec<owl_models::layers::gdn::GdnBuffers> = gdns_in
+                    let gdns_out: Vec<owl_models::layers::qwen35::gdn::GdnBuffers> = gdns_in
                         .iter()
-                        .map(|g| owl_models::layers::gdn::GdnBuffers {
+                        .map(|g| owl_models::layers::qwen35::gdn::GdnBuffers {
                             conv_q: g.conv_q.clone(),
                             conv_k: g.conv_k.clone(),
                             conv_v: g.conv_v.clone(),
@@ -3612,7 +3612,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 let qstart = sc.input("qsa_qstart")?;
                 let bt_u32 = sc.input("qsa_bt_u32")?;
                 let bt_f32 = sc.input("qsa_bt_f32")?;
-                let tables = owl_models::layers::qwen4_qsa::QsaStepTables {
+                let tables = owl_models::layers::qwen4::qsa::QsaStepTables {
                     token_to_req: &t2r,
                     logical_pos: &lpos,
                     visible: &vis,

@@ -10,7 +10,7 @@
 //! 但互不依赖 —— 新变体(图捕获回放、量化装载、其他平台)另起文件。
 
 use crate::contract::{Bytes, Dtype, ModelError};
-use crate::layers::moe::cpu_pool::{CpuJob, CpuPool, CpuShareLayer};
+use crate::layers::qwen4::moe::cpu_pool::{CpuJob, CpuPool, CpuShareLayer};
 use crate::ops::Op;
 use crate::tensor::TensorOps;
 use owl_iface::command::Command as DevCommand;

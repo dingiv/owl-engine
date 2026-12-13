@@ -17,7 +17,7 @@
 //! specs(qwen35.rs 的 `impl Loadable for MtpPredictor`)—— 家规:模型特有
 //! 键约定住 specs,本组件只持结构与数学。
 
-use crate::layers::decoder::DecoderLayer;
+use crate::layers::qwen35::decoder::DecoderLayer;
 use crate::layers::embedding::Embedding;
 use crate::layers::linear::Linear;
 use crate::layers::rmsnorm::RmsNorm;
@@ -475,7 +475,7 @@ mod tests {
             crate::formats::spec::SpecSource::family(&crate::formats::qwen35::qwen3_8_27b()),
         )
         .expect("27B spec(起点)");
-        let mtp = crate::layers::mtp::MtpPredictor::from_spec(&spec);
+        let mtp = crate::layers::qwen35::mtp::MtpPredictor::from_spec(&spec);
         let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
         let manifest = crate::formats::load::load_from_dir(dir, &mut gpu, &mtp, opts)
             .await

@@ -1123,7 +1123,7 @@ pub enum Op {
     /// eval 同时把 x/ids/weights 拉回 host、pool.submit；结果挂在
     /// `EvalCtx::cpu_pending`（key = 本节点 id）等 `CpuShareFinish` 收割。
     CpuShareSubmit {
-        share: Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        share: Arc<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
         t: usize,
         k: usize,
         h: usize,
@@ -1131,7 +1131,7 @@ pub enum Op {
     /// **CPU share 收割**：parents = `[gpu_out, submit]`；等 CPU、合并、
     /// 上传 F16 `[T,H]`。无 CPU entry 时直接透传 gpu_out。
     CpuShareFinish {
-        share: Arc<crate::layers::moe::cpu_pool::CpuShareLayer>,
+        share: Arc<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
         t: usize,
         k: usize,
         h: usize,
@@ -1836,7 +1836,7 @@ mod foreign_call_lock {
 
     /// 层声明形态(chunked;与 layers/gdn.rs 逐字同构)
     /// GDN chunked 声明(P-6b:槽面 + `tables`(cu|coff|idx)与 `nt` 入参;
-    /// 顺序与 `layers::gdn::chunked_delta` 逐字同源 —— 线格式单源)
+    /// 顺序与 `layers::qwen35::gdn::chunked_delta` 逐字同源 —— 线格式单源)
     #[allow(clippy::too_many_arguments)]
     fn declare_chunked(
         q: &TensorOps,

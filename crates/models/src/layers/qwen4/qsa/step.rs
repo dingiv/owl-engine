@@ -5,7 +5,7 @@
 //!
 //! - engine（`crates/engine/src/exec/qsa.rs` 直接复用本类型）：prefill chunk /
 //!   decode 步的表；
-//! - Qwen4 MTP 草稿链（`layers::qwen4_mtp`）：extend 块与每个链步的表；
+//! - Qwen4 MTP 草稿链（`layers::qwen4::mtp`）：extend 块与每个链步的表；
 //! - **图槽装填面**（2026-12-12，MTP propose 图）：[`QsaStepArrays`] 给出
 //!   host 位型数组，调用方写进 `GraphPlan` 输入槽即可（u32 表按
 //!   `f32::from_bits` 承载 —— 与 verify 图的 `qsa_*` 槽同契约）。
@@ -13,8 +13,8 @@
 //! 缺输入一律 `Err`（不静默取 0 号页）。
 
 use crate::contract::{Dtype, ModelError};
-use crate::layers::qwen4_qsa::paged::{build_metadata, QsaPagedCfg, PAD_SLOT};
-use crate::layers::qwen4_qsa::QsaStepTables;
+use crate::layers::qwen4::qsa::paged::{build_metadata, QsaPagedCfg, PAD_SLOT};
+use crate::layers::qwen4::qsa::QsaStepTables;
 use crate::TensorOps;
 
 fn f32b(v: &[f32]) -> Vec<u8> {

@@ -1972,7 +1972,7 @@ mod tests {
         }
     }
 
-    // ---- HF 5.26 tiny-config golden（src/layers/qwen4_qsa/golden.py 生成）----
+    // ---- HF 5.26 tiny-config golden（src/layers/qwen4/qsa/golden.py 生成）----
 
     fn flat_f32(v: &serde_json::Value) -> Vec<f32> {
         fn rec(v: &serde_json::Value, out: &mut Vec<f32>) {
@@ -2028,15 +2028,15 @@ mod tests {
 
     /// HF 5.26 tiny-config oracle（生成物**不入库**；缺文件则 skip）。
     ///
-    /// 生成：`crates/models/src/layers/qwen4_qsa/golden.py`（见该文件头注）。
-    /// 生成产物与脚本**同目录**：`crates/models/src/layers/qwen4_qsa/golden.json`。
+    /// 生成：`crates/models/src/layers/qwen4/qsa/golden.py`（见该文件头注）。
+    /// 生成产物与脚本**同目录**：`crates/models/src/layers/qwen4/qsa/golden.json`。
     #[test]
     fn hf_tiny_golden_indexer() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/layers/qwen4_qsa/golden.json");
+            .join("src/layers/qwen4/qsa/golden.json");
         let Ok(raw) = std::fs::read_to_string(&path) else {
             owl_shared::testkit::report::skip(
-                "qwen4_qsa_golden.json 不在（生成物不入库；先跑 src/layers/qwen4_qsa/golden.py）",
+                "qwen4_qsa_golden.json 不在（生成物不入库；先跑 src/layers/qwen4/qsa/golden.py）",
             );
             return;
         };
@@ -2088,7 +2088,7 @@ mod tests {
         assert_eq!(sel.valid, golden_valid);
     }
 
-    /// 真实尺寸 GPU fixture（`crates/models/src/layers/qwen4_qsa/kernel_case.json`，可选门）。
+    /// 真实尺寸 GPU fixture（`crates/models/src/layers/qwen4/qsa/kernel_case.json`，可选门）。
     /// 设置 `OWL_QSA_KERNEL_CASE` 指向文件时启用；默认不读 9 MB 文件。
     #[test]
     fn hf_real_dims_kernel_case() {
@@ -2166,10 +2166,10 @@ mod tests {
     #[test]
     fn hf_tiny_golden_attention() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/layers/qwen4_qsa/golden.json");
+            .join("src/layers/qwen4/qsa/golden.json");
         let Ok(raw) = std::fs::read_to_string(&path) else {
             owl_shared::testkit::report::skip(
-                "qwen4_qsa_golden.json 不在（生成物不入库；先跑 src/layers/qwen4_qsa/golden.py）",
+                "qwen4_qsa_golden.json 不在（生成物不入库；先跑 src/layers/qwen4/qsa/golden.py）",
             );
             return;
         };

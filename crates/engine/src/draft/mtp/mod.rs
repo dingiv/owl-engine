@@ -30,7 +30,7 @@
 //! `on_accept` 是空实现。
 
 use owl_iface::contract::DeviceClient;
-use owl_models::layers::mtp::MtpPredictor;
+use owl_models::layers::qwen35::mtp::MtpPredictor;
 
 use crate::draft::{AcceptOut, DraftOut, DraftPhase, DraftPlan, Drafter, RoundSpec};
 use crate::running::Engine;

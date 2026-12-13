@@ -15,7 +15,7 @@
 use std::path::Path;
 
 use owl_iface::contract::ModelError;
-use owl_models::formats::qwen4_gguf_source::Qwen4GgufSource;
+use owl_models::formats::qwen4::gguf_source::Qwen4GgufSource;
 
 /// **每步复用的设备暂存**（2026-12-13：早先每步 `htod` 都新分配
 /// `ple.blocks`/`ple.ids.sub` ⇒ 一轮 32 token 泄漏 65 块，N4 未归还清单报警）。

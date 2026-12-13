@@ -104,11 +104,11 @@ mod tests {
     /// 集成测试无 `/src/` ⇒ None。
     #[test]
     fn overlay_路径派生() {
-        let p = case_overlay_path("crates/models/src/layers/gdn.rs", "gpu_l2norm_matches_host")
+        let p = case_overlay_path("crates/models/src/layers/shared/gdn.rs", "gpu_l2norm_matches_host")
             .expect("应有 overlay 路径");
         let s = p.to_string_lossy().replace('\\', "/");
         assert!(
-            s.ends_with("testdata/cases/models/layers/gdn/gpu_l2norm_matches_host.toml"),
+            s.ends_with("testdata/cases/models/layers/shared/gdn/gpu_l2norm_matches_host.toml"),
             "{s}"
         );
         assert!(

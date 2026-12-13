@@ -309,6 +309,16 @@ impl<'a, S: WeightSource + ?Sized> ShardedSource<'a, S> {
 }
 
 impl<S: WeightSource + ?Sized> WeightSource for ShardedSource<'_, S> {
+    /// **透传设备反量化原料**（2026-12-19）：分片表为空（单卡）时原样转发；
+    /// 有分片就不给（列切后的 packed 不是同一几何 ⇒ 交给通用路）。
+    fn awq_u4_g32_parts(&self, base: &str) -> Taken<crate::module::AwqU4Parts<'_>> {
+        if self.spans.is_empty() {
+            self.inner.awq_u4_g32_parts(base)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn take(&self, key: &str) -> Taken<Vec<f32>> {
         match self.spans.get(key) {
             None => self.inner.take(key),

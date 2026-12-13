@@ -3081,7 +3081,7 @@ mod tests {
     // 批6:层组装(装载/声明 + GPU 两步全链对拍)
     // ======================================================================
 
-    use crate::layers::gdn::fixture::{gen, weights};
+    use crate::layers::qwen35::gdn::fixture::{gen, weights};
 
     const NK: usize = 2;
     const HK_DIM: usize = 4;
@@ -3109,7 +3109,7 @@ mod tests {
         let tokens = 2usize;
         let max_slots = 4usize;
         let (key_dim, value_dim) = (NK * HK_DIM, NV * HV_DIM);
-        let gdn_buf = crate::layers::gdn::GdnBuffers {
+        let gdn_buf = crate::layers::qwen35::gdn::GdnBuffers {
             conv_q: TensorOps::zeros(Dtype::F32, vec![max_slots, key_dim, 3]),
             conv_k: TensorOps::zeros(Dtype::F32, vec![max_slots, key_dim, 3]),
             conv_v: TensorOps::zeros(Dtype::F32, vec![max_slots, value_dim, 3]),
@@ -3306,7 +3306,7 @@ mod tests {
         for (si, (xs, slots)) in steps.iter().enumerate() {
             let batch = slots.len();
             let host_out = host_gdn_step(xs, &src, &mut host_conv, &mut host_rec, slots);
-            let gdn_buf = crate::layers::gdn::GdnBuffers {
+            let gdn_buf = crate::layers::qwen35::gdn::GdnBuffers {
                 conv_q: TensorOps::of_block(cq.id, Dtype::F32, vec![max_slots, key_dim, 3]),
                 conv_k: TensorOps::of_block(ck.id, Dtype::F32, vec![max_slots, key_dim, 3]),
                 conv_v: TensorOps::of_block(cv.id, Dtype::F32, vec![max_slots, value_dim, 3]),
@@ -3460,10 +3460,10 @@ mod f16_tests {
 
         let layer = GatedDeltaNet::new(nk, hkd, nv, hvd, hidden, 1e-6, QuantPlan::F16);
         let src: std::collections::HashMap<String, Vec<f32>> =
-            crate::layers::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
+            crate::layers::qwen35::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, n))| (k, crate::layers::gdn::fixture::gen(n, 10.0 + i as f32)))
+                .map(|(i, (k, n))| (k, crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32)))
                 .collect();
 
         let mut gpu = gpu_client().await;
@@ -3553,10 +3553,10 @@ mod f16_tests {
 
         let layer = GatedDeltaNet::new(nk, hkd, nv, hvd, hidden, 1e-6, QuantPlan::F16);
         let src: std::collections::HashMap<String, Vec<f32>> =
-            crate::layers::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
+            crate::layers::qwen35::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, n))| (k, crate::layers::gdn::fixture::gen(n, 10.0 + i as f32)))
+                .map(|(i, (k, n))| (k, crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32)))
                 .collect();
 
         let mut gpu = gpu_client().await;
@@ -3644,10 +3644,10 @@ mod f16_tests {
 
         let layer = GatedDeltaNet::new(nk, hkd, nv, hvd, hidden, 1e-6, QuantPlan::F16);
         let src: std::collections::HashMap<String, Vec<f32>> =
-            crate::layers::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
+            crate::layers::qwen35::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, n))| (k, crate::layers::gdn::fixture::gen(n, 10.0 + i as f32)))
+                .map(|(i, (k, n))| (k, crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32)))
                 .collect();
 
         let mut gpu = gpu_client().await;

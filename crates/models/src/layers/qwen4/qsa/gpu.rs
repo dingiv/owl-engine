@@ -882,7 +882,7 @@ pub fn indexer_select_paged(
             Some(TensorOps::zeros(Dtype::U32, vec![t])),
         )
     } else {
-        let kernel = if gmax > crate::layers::qwen4_qsa::paged::BIG_GMAX {
+        let kernel = if gmax > crate::layers::qwen4::qsa::paged::BIG_GMAX {
             SemanticKernel::QsaIndexerSelectPagedBig
         } else {
             SemanticKernel::QsaIndexerSelectPaged

@@ -8,9 +8,9 @@
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::env::EnvProvider;
 use owl_models::layers::qwen4::Qwen4Model;
-use owl_models::layers::qwen4_mtp::Qwen4Mtp;
-use owl_models::layers::qwen4_qsa::QsaLayerCache;
-use owl_models::layers::qwen4_qsa::paged::QsaPagedCfg;
+use owl_models::layers::qwen4::mtp::Qwen4Mtp;
+use owl_models::layers::qwen4::qsa::QsaLayerCache;
+use owl_models::layers::qwen4::qsa::paged::QsaPagedCfg;
 use owl_models::layers::rope::Rope;
 use owl_models::model::CausalModel;
 use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
