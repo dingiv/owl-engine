@@ -1122,6 +1122,9 @@ impl GpuServer {
                 sync,
                 ack,
             } => self.handle_htod_raw(block, offset_bytes, host_ptr, len_bytes, stream, sync, ack),
+            Command::HtodRawChunks { writes, stream, ack } => {
+                self.handle_htod_raw_chunks(writes, stream, ack)
+            }
             Command::HostRegister { ptr, bytes, ack } => self.handle_host_register(ptr, bytes, ack),
             Command::HostUnregister { ptr, ack } => self.handle_host_unregister(ptr, ack),
             Command::AllocPinned { bytes, name, ack } => self.handle_alloc_pinned(bytes, name, ack),

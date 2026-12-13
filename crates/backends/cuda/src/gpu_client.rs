@@ -1126,6 +1126,27 @@ impl DeviceClient for GpuClient {
         .await
     }
 
+    /// **批量零拷贝 H2D（借用直发，不排空）**（2026-12-19）：单命令
+    /// `HtodRawChunks`，服务端逐条 `memcpyHtoDAsync`。参见 trait 方法注。
+    async fn htod_borrowed_batch(
+        &mut self,
+        writes: &[(&Bytes, usize, &[u8])],
+    ) -> Result<(), ModelError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(u64, usize, usize, usize)> = writes
+            .iter()
+            .map(|(b, off, data)| (b.id, *off, data.as_ptr() as usize, data.len()))
+            .collect();
+        self.submit(move |ack| Command::HtodRawChunks {
+            writes: rows,
+            stream: STREAM_COMPUTE as u8,
+            ack,
+        })?
+        .await
+    }
+
     /// **swap 一条命令**(设计卷 §15):N 片一次提交、一次 ack
     /// (回执 = 原箱奉还的连接器;搬完即落定 —— out 回执含 `conn.put` 完成)。
     async fn swap(

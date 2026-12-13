@@ -1472,6 +1472,16 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.htod_borrowed_async(b, off_bytes, src)
     }
 
+    /// **批量零拷贝必须显式转发**（2026-12-19，同 `htod_borrowed` 律）：
+    /// 默认实现是逐条 `htod_borrowed_async`（真零拷贝但**逐条往返**），
+    /// 句柄不转发 ⇒ 专家直种的 2304 发/层的批量优势全丢。
+    fn htod_borrowed_batch(
+        &mut self,
+        writes: &[(&Bytes, usize, &[u8])],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.htod_borrowed_batch(writes)
+    }
+
     fn host_register(
         &mut self,
         ptr: usize,

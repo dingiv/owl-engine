@@ -111,12 +111,13 @@ async fn seed_direct<D: DeviceClient>(
     part_bytes: usize,
     k: usize,
     dst: &Bytes,
-) -> Result<(), ModelError> {
+) -> Result<(f64, f64), ModelError> {
     // **CPU 零拷贝直种**（2026-12-08，用户裁决：装载期不许 CPU 拷数据/解码）：
     // 按 expert 借源 mmap 的只读切片，一次 `htod_batch` 交给**拷贝引擎**（DMA）。
     // 旧式"mmap→host Vec→H2D"在 pageable 上只有 ~1 GB/s（15 GiB ⇒ 15 s）。
     let mut n_ok = 0usize;
     {
+        let t_sl = std::time::Instant::now();
         let mut batch: Vec<(&Bytes, usize, &[u8])> = Vec::with_capacity(k);
         for e in 0..k {
             match src.raw_slice_at(key, e)? {
@@ -127,11 +128,23 @@ async fn seed_direct<D: DeviceClient>(
                 _ => break,
             }
         }
+        // 分相账（2026-12-19）：借切片 vs DMA。判定"直种慢在 DMA 还是源"
+        // 靠这两段（此前 resident 档这两格恒 0，6 s 的 seed 是黑盒）。
+        let t_slices = t_sl.elapsed().as_secs_f64();
         if n_ok == k {
-            face.htod_batch(&batch)
+            let t_dma = std::time::Instant::now();
+            // **批量零拷贝**（2026-12-19）：`htod_batch` 会「客户端 to_vec +
+            // 服务端 pinned staging 再拷一次」⇒ 19 GiB 源要付 38 GiB CPU
+            // memcpy，实测只有 3.2 GiB/s；本口直发 host 指针（8.3 GiB/s 裸测）。
+            // 源 = mmap 只读页（进程生命周期有效）⇒ 借用安全；末尾 sync 收口
+            // （与旧 `htod_batch` 的"回执即完成"同语义）。
+            face.htod_borrowed_batch(&batch)
                 .await
                 .map_err(|e| ModelError::Msg(format!("Paged Experts: 直种 {key} 失败: {e}")))?;
-            return Ok(());
+            face.sync()
+                .await
+                .map_err(|e| ModelError::Msg(format!("Paged Experts: 直种 {key} 收口失败: {e}")))?;
+            return Ok((t_slices, t_dma.elapsed().as_secs_f64()));
         }
     }
     // 回退（派生键/分片档无法借用）：整段一次拷（仅此路径经 CPU）
@@ -143,10 +156,14 @@ async fn seed_direct<D: DeviceClient>(
                 "Paged Experts: 源不支持原始字节通道（键 `{key}`）—— 直种失败"
             ))
         })?;
-    face.htod_batch(&[(dst, 0, buf.as_slice())])
+    let t_dma = std::time::Instant::now();
+    face.htod_borrowed_batch(&[(dst, 0, buf.as_slice())])
         .await
         .map_err(|e| ModelError::Msg(format!("Paged Experts: 直种 {key} 失败: {e}")))?;
-    Ok(())
+    face.sync()
+        .await
+        .map_err(|e| ModelError::Msg(format!("Paged Experts: 直种 {key} 收口失败: {e}")))?;
+    Ok((0.0, t_dma.elapsed().as_secs_f64()))
 }
 
 /// 设备段：按**字节数** `alloc_uninit`（U8 承载；随后 seed，不浪费 memset）。
@@ -1129,7 +1146,10 @@ async fn build_awq<D: DeviceClient>(
             for (ix, (proj, suffix, dtype, part)) in parts.iter().enumerate() {
                 let key = bank_key(prefix, l, proj, suffix);
                 let part_elems = part / dtype.size_bytes();
-                seed_direct(face, src, &key, part_elems, *part, k, &slot[ix]).await?;
+                let (t_sl, t_dm) =
+                    seed_direct(face, src, &key, part_elems, *part, k, &slot[ix]).await?;
+                t_staging += t_sl;
+                t_htod += t_dm;
             }
         } else if rank_l.is_none() {
             // **零 CPU 拷贝直种**（2026-12-11，用户裁：启动要快）：K<E 档的槽内容

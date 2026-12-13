@@ -1075,6 +1075,43 @@ pub trait DeviceClient: Send {
         self.htod_borrowed(block, offset_bytes, src)
     }
 
+    /// **批量零拷贝 H2D（借用直发，不排空）**（2026-12-19）。
+    ///
+    /// 语义 = [`Self::htod_batch`] 的**一次往返** + [`Self::htod_borrowed_async`]
+    /// 的**零拷贝**：服务端逐条把 `src` 的 host 地址交给 `memcpyHtoDAsync`，
+    /// **不发数据、不发 pinned 租约**。调用方保证下一次 `sync` 之前所有 `src`
+    /// 区间有效（装载期源 = mmap 只读页，整个进程生命周期有效）。
+    ///
+    /// 为什么需要（2026-12-19 实测）：Qwen4 K=E 全驻留专家 bank 的 seed 5.9 s
+    /// 拆相后是 `staging 0.10 s + htod 5.87 s` —— 全在 DMA 面，因为
+    /// `htod_batch` 会「客户端 `to_vec` + 服务端 pinned staging 再拷一次」
+    /// （19 GiB 源 ⇒ 38 GiB CPU memcpy）。同机裸测：mmap 页 → 512 KiB 切片
+    /// 直发 **8.3 GB/s**，pinned 源 12.8 GB/s，而走 `htod_batch` 只有 3.2 GB/s。
+    ///
+    /// 缺省实现 = 逐条 [`Self::htod_borrowed_async`]（语义等价；任何 face 可跑）。
+    fn htod_borrowed_batch(
+        &mut self,
+        writes: &[(&Bytes, usize, &[u8])],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        // 借用不能跨 await 持有（返回的 future 不携带入参生命周期）⇒ 只搬指针；
+        // **有效期契约与 `htod_borrowed_async` 逐字相同**（调用方负责保活）。
+        let raw: Vec<(Bytes, usize, usize, usize)> = writes
+            .iter()
+            .map(|(b, off, data)| ((*b).clone(), *off, data.as_ptr() as usize, data.len()))
+            .collect();
+        async move {
+            for (b, off, ptr, len) in raw {
+                // SAFETY：调用方承诺 ptr 在 sync 前有效（trait 方法契约）。
+                let src = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                self.htod_borrowed_async(&b, off, src).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// **swap = 一条原子命令**(设计卷 §15;2026-10-16):N 片一次提交、一次 ack。
     ///
     /// 语义:

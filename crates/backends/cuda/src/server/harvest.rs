@@ -478,6 +478,67 @@ impl GpuServer {
     /// 契约：`host_ptr..host_ptr+len` 在**本函数返回前**有效（调用方 await 本命令；
     /// 服务端在 ack 前 `cuStreamSynchronize`，故回执即"已读完"）。
     #[allow(clippy::too_many_arguments)]
+    /// **批量零拷贝 H2D**（2026-12-19）：`(block, off, host_ptr, len)` 逐条
+    /// `memcpyHtoDAsync`，一次 ack。语义与 [`Self::handle_htod_raw`] 的
+    /// `sync=false` 档一致（借用契约转给调用方；装载期源 = mmap 常驻页）。
+    ///
+    /// 为什么批量：K=E 专家直种每层 9 段 × 256 个 expert 切片 = 2304 发；
+    /// 逐发 IPC 往返会把 8.3 GB/s 的裸 DMA 拖到 3 GB/s。
+    pub(super) fn handle_htod_raw_chunks(
+        &mut self,
+        writes: Vec<(u64, usize, usize, usize)>,
+        stream_id: u8,
+        ack: Ack<Result<(), ModelError>>,
+    ) {
+        let stream = match self.ctx().stream(stream_id as u64) {
+            Ok(s) => s.clone(),
+            Err(e) => return ack.send(Err(e)),
+        };
+        let t_enq = std::time::Instant::now();
+        let mut done = 0usize;
+        for (block, offset_bytes, host_ptr, len_bytes) in &writes {
+            if *host_ptr == 0 || *len_bytes == 0 {
+                return ack.send(Err(ModelError::Msg(format!(
+                    "htod_raw_chunks: 第 {done} 条 host_ptr/len 非法（空指针或零长）"
+                ))));
+            }
+            if let Err(e) = self
+                .ctx()
+                .check_range(*block, *offset_bytes, *len_bytes, "htod-raw-chunks")
+            {
+                return ack.send(Err(e));
+            }
+            // 清零序（与 htod_raw 同律：写前等该块 memset）
+            if let Err(e) = self.ctx_mut().wait_zeroing(*block, stream_id as u64) {
+                return ack.send(Err(e));
+            }
+            let dptr = match self.ctx().block_ptr(*block, &stream) {
+                Ok((p, _)) => p,
+                Err(e) => return ack.send(Err(e)),
+            };
+            // SAFETY：借用契约见 Command::HtodRawChunks 注（调用方 sync 前保活）。
+            let src = unsafe { std::slice::from_raw_parts(*host_ptr as *const u8, *len_bytes) };
+            // SAFETY：同上；dptr 只读块的已校验区间。
+            if let Err(e) =
+                unsafe { memcpy_htod_async(dptr + *offset_bytes as u64, src, stream.cu_stream()) }
+            {
+                return ack.send(Err(ModelError::Msg(format!(
+                    "htod raw chunks async（第 {done}/{}) : {e:?}",
+                    writes.len()
+                ))));
+            }
+            if stream_id as u64 == crate::state::STREAM_H2D {
+                if let Err(e) = self.ctx().note_h2d_write(*block) {
+                    return ack.send(Err(e));
+                }
+            }
+            done += 1;
+        }
+        self.sink
+            .timer("srv.htod.raw_chunks_enq", t_enq.elapsed());
+        ack.send(Ok(()))
+    }
+
     pub(super) fn handle_htod_raw(
         &mut self,
         block: u64,

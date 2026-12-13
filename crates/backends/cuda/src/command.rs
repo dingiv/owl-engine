@@ -212,6 +212,20 @@ pub enum Command {
         sync: bool,
         ack: Ack<Result<(), ModelError>>,
     },
+    /// **批量零拷贝 H2D**（2026-12-19；装载期 K=E 专家直种的主路）。
+    ///
+    /// 与 [`Command::HtodChunks`] 的差别：**不发数据** —— 只发
+    /// `(block, offset, host_ptr, len)` 四元组，服务端逐条
+    /// `memcpyHtoDAsync`。省掉客户端 `to_vec` + 服务端 pinned staging
+    /// 两次 CPU 拷贝（19 GiB 源 ⇒ 38 GiB memcpy，实测占 5.9 s seed 的 2/3）。
+    /// 借用契约 = 调用方在下一次 `sync` 前保持每个 `host_ptr` 区间有效
+    /// （装载期源 = mmap 只读页，进程生命周期有效）。
+    HtodRawChunks {
+        writes: Vec<(u64, usize, usize, usize)>,
+        /// 落点流(0 = H2D 批量面;1 = COMPUTE 参数面 —— 见 `UpStream`)
+        stream: u8,
+        ack: Ack<Result<(), ModelError>>,
+    },
     /// **pin 一段已有 host 内存**（零拷贝；`cuMemHostRegister_v2`）。
     HostRegister {
         ptr: usize,
@@ -485,6 +499,7 @@ impl Command {
             Self::HostRegister { .. } => "host_register",
             Self::HostUnregister { .. } => "host_unregister",
             Self::HtodChunks { .. } => "htod_chunks",
+            Self::HtodRawChunks { .. } => "htod_raw_chunks",
             Self::AllocPinned { .. } => "alloc_pinned",
             Self::PinnedPrewarm { .. } => "pinned_prewarm",
             Self::LedgerReport { .. } => "ledger_report",
@@ -547,6 +562,7 @@ impl Command {
             Self::HostRegister { ack, .. } => ack.created_at(),
             Self::HostUnregister { ack, .. } => ack.created_at(),
             Self::HtodChunks { ack, .. } => ack.created_at(),
+            Self::HtodRawChunks { ack, .. } => ack.created_at(),
             Self::AllocPinned { ack, .. } => ack.created_at(),
             Self::PinnedPrewarm { ack, .. } => ack.created_at(),
             Self::LedgerReport { ack, .. } => ack.created_at(),
