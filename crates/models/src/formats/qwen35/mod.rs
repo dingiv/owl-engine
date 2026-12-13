@@ -489,12 +489,101 @@ fn draft_is_causal(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 草稿 `fc` 是否随层一起量化。
+/// 草稿源的**张量键全集**(索引 JSON 优先,单文件读头;都没有 = None)。
 ///
-/// 读 `quantization_config.ignore`：`quant_dflash2.py --fc-bits 16` 会写
-/// `re:.*\.fc$`，此时源里只有 `fc.weight`（无 `weight_packed`）⇒ 走
-/// `DraftFc::F16T`（层仍 W4A16）。无法解析/无 ignore ⇒ 视为已量化。
+/// 只读头部/索引,不碰权重字节。两条源族:
+/// - 分片:`model.safetensors.index.json` 的 `weight_map`
+/// - 单文件:`.safetensors` 的 8B 长度 + JSON 头(跳过 `__metadata__`)
+fn draft_tensor_keys(dir: &Path) -> Option<Vec<String>> {
+    let idx = dir.join("model.safetensors.index.json");
+    if let Ok(txt) = std::fs::read_to_string(&idx) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+            if let Some(map) = v.get("weight_map").and_then(|x| x.as_object()) {
+                return Some(map.keys().cloned().collect());
+            }
+        }
+    }
+    let mut st: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+        .collect();
+    st.sort();
+    let file = st.into_iter().next()?;
+    let mut f = std::fs::File::open(file).ok()?;
+    use std::io::Read;
+    let mut len = [0u8; 8];
+    f.read_exact(&mut len).ok()?;
+    let n = u64::from_le_bytes(len) as usize;
+    if n == 0 || n > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; n];
+    f.read_exact(&mut buf).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    let obj = v.as_object()?;
+    Some(
+        obj.keys()
+            .filter(|k| k.as_str() != "__metadata__")
+            .cloned()
+            .collect(),
+    )
+}
+
+/// 草稿 `fc` 是否随层一起量化 —— **自动识别，不写死**。
+///
+/// 判据优先级（2026-12-17 加固）：
+/// 1. **权重键是事实源**：出现 `fc.weight_packed` / `fc.qweight` /
+///    `fc.packed_raw` / `fc.scales` ⇒ 已量化；只出现 `fc.weight` ⇒ 16-bit（fc16）。
+///    这样 `-W4A16`、`-W4A16-fc16`、`-Dflash2`(BF16) 与将来的新变体都能自动分派，
+///    **不依赖检查点 config 的措辞**。
+/// 2. 键读不到（无索引/无 safetensors 头）时退回旧判据：`quantization_config.ignore`
+///    里出现同时含 `fc` 与 `.*` 的项 ⇒ 视为 16-bit（`quant_dflash2.py --fc-bits 16`
+///    写的是 `re:.*\.fc$`）。都读不到 ⇒ 保守视为已量化（与旧行为一致）。
+/// fc 键匹配：`k` 是 `fc.<tail>` 本身，或某个前缀之后的 `.<same>`。
+///
+/// 真实检查点是**单文件 + 裸键**（`fc.weight`，没有层前缀），老变体带前缀
+/// （`model…layers.0.fc.qweight`）—— 两种都要能认。
+fn fc_key_is(k: &str, tail: &str) -> bool {
+    k == tail || k.ends_with(&format!(".{tail}"))
+}
+
+/// fc 臂的**判据来源**（装载日志用；与 [`draft_fc_quantized`] 同源同优先级）。
+fn draft_fc_evidence(dir: &Path) -> &'static str {
+    let Some(keys) = draft_tensor_keys(dir) else {
+        return "依据：config.json::quantization_config.ignore（读不到权重键）";
+    };
+    if keys.iter().any(|k| fc_key_is(k, "fc.weight_packed")) {
+        "依据：权重键 fc.weight_packed"
+    } else if keys.iter().any(|k| fc_key_is(k, "fc.qweight")) {
+        "依据：权重键 fc.qweight"
+    } else if keys.iter().any(|k| fc_key_is(k, "fc.packed_raw")) {
+        "依据：权重键 fc.packed_raw"
+    } else if keys.iter().any(|k| fc_key_is(k, "fc.weight")) {
+        "依据：权重键只有 fc.weight（16-bit 单权）"
+    } else {
+        "依据：键里没有 fc.*（结构异常，退回 config.ignore 判据）"
+    }
+}
+
 fn draft_fc_quantized(dir: &Path) -> bool {
+    if let Some(keys) = draft_tensor_keys(dir) {
+        let q = keys.iter().any(|k| {
+            fc_key_is(k, "fc.weight_packed")
+                || fc_key_is(k, "fc.qweight")
+                || fc_key_is(k, "fc.packed_raw")
+                || fc_key_is(k, "fc.scales")
+        });
+        let f16 = keys.iter().any(|k| fc_key_is(k, "fc.weight"));
+        if q {
+            return true;
+        }
+        if f16 {
+            return false;
+        }
+        // 两个都没命中（结构异常）⇒ 落到 config 判据
+    }
     let Ok(txt) = std::fs::read_to_string(dir.join("config.json")) else {
         return true;
     };
@@ -573,6 +662,18 @@ pub fn dflash2_draft(
         crate::module::QuantPlan::F16
     };
     let raw_fc_quantized = !is_q || draft_fc_quantized(dir);
+    // fc 臂是**自动识别**的（权重键优先 → config.ignore 兜底），日志点名依据：
+    // 「只吃 fc16」那种写死会让新变体静默走错臂（错臂 = AL 掉 0.12 且不报错）。
+    owl_shared::log_info!(
+        "boot",
+        "DFlash2 草稿 fc 臂 = {}（{}）",
+        if raw_fc_quantized {
+            if is_q { "Q（随层 W4A16）" } else { "F16T/原生（未量化家族）" }
+        } else {
+            "F16T（fc 保持 16-bit，层仍量化）"
+        },
+        draft_fc_evidence(dir)
+    );
     // dt = 草稿执行 dtype 单源(恒 BF16 —— 理由见 `draft_exec_dt`)
     let dt = draft_exec_dt();
     let causal = draft_is_causal(dir);
@@ -637,6 +738,12 @@ pub fn dflash2_draft_sharded(
         crate::module::QuantPlan::F16
     };
     let raw_fc_quantized = !is_q || draft_fc_quantized(dir);
+    owl_shared::log_info!(
+        "boot",
+        "DFlash2 草稿 fc 臂(分片) = {}（{}）",
+        if raw_fc_quantized { "Q" } else { "F16T" },
+        draft_fc_evidence(dir)
+    );
     // 分片档与单卡档**同一判据**（块注意力方向是检查点事实，不是并行度事实）
     Ok(crate::layers::dflash2::DFlash2Draft::from_spec_fc(
         &spec,
@@ -753,6 +860,58 @@ pub fn qwen3_8_27b() -> ModelSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fc 臂自动识别（2026-12-17）：键优先、config.ignore 兜底，不许写死。
+    #[test]
+    fn draft_fc_arm_autodetect() {
+        fn mk(tag: &str, index: Option<&str>, cfg: Option<&str>) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "owl-fc-arm-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            if let Some(i) = index {
+                std::fs::write(dir.join("model.safetensors.index.json"), i).expect("index");
+            }
+            if let Some(c) = cfg {
+                std::fs::write(dir.join("config.json"), c).expect("config");
+            }
+            dir
+        }
+        let idx = |key: &str| format!(r#"{{"weight_map":{{"{key}":"m-00001.safetensors"}}}}"#);
+
+        // ① 键 = fc.weight ⇒ 16-bit
+        let d = mk("f16", Some(&idx("model.language_model.layers.0.fc.weight")), None);
+        assert!(!draft_fc_quantized(&d), "fc.weight ⇒ F16T");
+        assert!(draft_fc_evidence(&d).contains("fc.weight"));
+        // ② 键 = fc.weight_packed ⇒ 量化
+        let d = mk("q", Some(&idx("model.language_model.layers.0.fc.weight_packed")), None);
+        assert!(draft_fc_quantized(&d), "fc.weight_packed ⇒ Q");
+        // ③ 键 = fc.qweight ⇒ 量化（旧变体）
+        let d = mk("qw", Some(&idx("model.language_model.layers.0.fc.qweight")), None);
+        assert!(draft_fc_quantized(&d));
+        // ④ 读不到键 ⇒ 退回 config.ignore（`re:.*\.fc$` ⇒ 16-bit）
+        let d = mk(
+            "cfg",
+            None,
+            // JSON 里反斜杠要双写（`\.` ⇒ 字符串 `\.`），否则 JSON 非法 → 兜底成量化
+            Some(r#"{"quantization_config":{"ignore":["re:.*\\.fc$"]}}"#),
+        );
+        assert!(!draft_fc_quantized(&d), "ignore 命中 ⇒ F16T（旧判据兜底）");
+        // ④-b 真实形态：**单文件 + 裸键**（无层前缀）
+        let d = mk("bare-f16", Some(&idx("fc.weight")), None);
+        assert!(!draft_fc_quantized(&d), "裸键 fc.weight ⇒ F16T");
+        let d = mk("bare-q", Some(&idx("fc.qweight")), None);
+        assert!(draft_fc_quantized(&d), "裸键 fc.qweight ⇒ Q");
+        // ⑤ 都读不到 ⇒ 保守视为量化（与旧行为一致，不静默改档）
+        let d = mk("none", None, None);
+        assert!(draft_fc_quantized(&d));
+    }
     use crate::contract::{DeviceClient, ModelError};
     use crate::formats::load::{load_from_dir, manifest_mem_ledger, LoadOpts};
     use crate::model::Model;

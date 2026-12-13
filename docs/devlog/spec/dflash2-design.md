@@ -1509,3 +1509,49 @@ fold + propose + select），**不是**全局池常数。三档模式：`None`(�
 | GGUF 新 d5 / slab 96 | 4.15 | 13.36 | 11.88 | 1.39 | 3.22 | 310 |
 
 3090 / 3090_tp2 / 3080_tp2 未实测（卡被其它 lane 占用），按同族迁移并在档里写依据。
+
+## 十六、fc 臂**自动识别**（2026-12-17）
+
+**先说结论**：代码从来没有"只吃 fc16"——`DraftFc::{F16T, Q, G}` 三臂一直在
+（`F16T` = fc 保持 16-bit、`Q` = fc 随层 W4A16、`G` = GGUF 块字节）。
+但**判据只有一个**：`config.json::quantization_config.ignore` 里出现同时含 `fc`/`.*` 的项。
+也就是"看检查点 config 的措辞"，而**没用权重键这个事实源** —— 换个转换脚本、
+写个 `re:.*fc.*` 或干脆没写 ignore 的检查点就会静默走错臂（错臂 = AL 掉 0.12 且不报错）。
+
+**加固（判据改按事实源优先）**
+
+```
+draft_tensor_keys(dir)          # 索引 model.safetensors.index.json 的 weight_map，
+                                # 否则读单文件的 8B 长度 + JSON 头（只碰头，不碰权重）
+  ├─ 有 fc.weight_packed / fc.qweight / fc.packed_raw / fc.scales  ⇒ Q（量化）
+  ├─ 只有 fc.weight                                                ⇒ F16T（16-bit）
+  ├─ 键里没有 fc.*                                                 ⇒ 退回 config.ignore
+  └─ 连键都读不到                                                   ⇒ 保守视为 Q（旧行为）
+```
+
+**真机上抓到的坑**：真实检查点是**单文件 + 裸键** `fc.weight`（**没有层前缀**），
+而带前缀的老变体是 `model…layers.0.fc.qweight` ⇒ 匹配必须写成
+`k == tail || k.ends_with("." + tail)`。第一版只写了后缀匹配，结果真检查点落到
+"键里没有 fc.*" 的兜底分支——**正是"静默走兜底"那种病**；现在靠 boot 日志点名依据才看得见。
+
+**可观测**（每次装载一行）：
+
+```
+DFlash2 草稿 fc 臂 = F16T（fc 保持 16-bit，层仍量化）（依据：权重键只有 fc.weight（16-bit 单权））
+DFlash2 草稿 fc 臂 = Q（随层 W4A16）（依据：权重键 fc.weight_packed）
+DFlash2 草稿 fc 臂(分片) = …（同一判据，分片档单列一行）
+```
+
+**测试**：`formats::family::qwen35::tests::draft_fc_arm_autodetect`（6 例）
+—— 带前缀 `fc.weight` / `fc.weight_packed` / `fc.qweight`、**裸键** `fc.weight` 与
+`fc.qweight`、只有 config 的 `re:.*\.fc$` 兜底、以及全无证据时的保守档。
+
+**实测确认（4080，`--set spec.draft_path=` 换检查点）**
+
+| 检查点 | 键 | 自动判定 |
+|---|---|---|
+| `…-Dflash2-W4A16-fc16`（现用） | 单文件、`fc.weight` | **F16T** ✓ |
+| `…-Dflash2-W4A16` | `fc.weight_packed` + `fc.weight_scale` + `fc.weight_shape` | **Q** ✓ |
+
+（`fc.weight_shape` 是元数据键，判定顺序里 Q 先于 F16T、且 `fc.weight` 用的是精确/点前缀匹配，
+不会被它误判成 16-bit。）
