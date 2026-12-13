@@ -458,8 +458,13 @@ impl DfAttn {
             && matches!(self.kv_dt, Dtype::BF16 | Dtype::F8E4M3)
             && self.hd == 128
             && t <= 16
+            // 2026-12-21 **负结果**：27B/Hemingway 草稿是 32H/8KV ⇒ group=4，
+            // 曾把判据放开到 `matches!(group, 4|8)`（grid 28→224 CTA）：4 条贪心
+            // prompt 的 sha256 逐位不变（质量门过），但 `spec.propose` 4.32~4.37 →
+            // **4.49ms**（分段多发一发 merge + partial 写读，而单块档只占 propose 26%）
+            // ⇒ 回退。详见 roadmap.local/2026-12-17-27B双3080-nsys逐核与d6档.md §6.6。
             && group == 8
-        // Qwen4 draft 16H/2KV;27B 32H/8KV 保持单核待门
+        // Qwen4 draft 16H/2KV(group=8);27B 32H/8KV(group=4) 同档
         {
             // 2026-12-10 ncu：grid (t,hkv,nsplit)=40 块 / 84 SM ⇒ waves=0.48；
             // 但实测 nsplit=8 **灾难性变慢**（decode 13 t/s）——前缀页少时有空 split，

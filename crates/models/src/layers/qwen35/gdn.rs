@@ -1244,7 +1244,14 @@ impl GatedDeltaNet {
         // 切片视图的 block 是整块 ⇒ 会撞「归约 ≠ 声明」门。
         // 只在「出态分离」档（verify：`ctx.gdn_out` 在场）启用 —— 解码档
         // state 进出是同一块（绑定器会去重，槽数对不上）。
-        let conv3_all = if conv_l2_qk && self.hk_dim == self.hv_dim && ctx.gdn_out.is_some() {
+        // 2026-12-21（小核池 O1）：**放开到 act_silu 档**。conv3 的核体在
+        // `gdn_conv_l2.cu` 的 `seg` 分支里**本来就做 silu**（q/k: conv+silu→f16→L2；
+        // v: conv+silu→f16，见 .cu 注"三段都先 silu（旧链 conv_l2 的 silu=1 /
+        // conv_fwd 的 silu 分支同式）"），旧门 `!self.act_silu` 把它锁在 sigmoid 档
+        // ⇒ Qwen3.8（act_silu=true）走 3 发 conv_fwd + 2 发 l2norm + 3 发 narrow。
+        // 判据：4 条贪心 sha256 逐位不变（§6.4 金标）。
+        let conv3_ok = self.hk_dim == 128 && self.hk_dim == self.hv_dim && tokens <= 16;
+        let conv3_all = if conv3_ok && ctx.gdn_out.is_some() {
             Some(conv3(
                 &pr.qkv,
                 &self.conv_w.decl(),

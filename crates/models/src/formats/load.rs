@@ -1801,7 +1801,10 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             env: &env,
             dt: kdt,
             shapes: &[vec![rows, cols]],
-            aux: &[],
+            // F16 源版的 driver pick 取 `aux[0] == rows`（`quant_i8_row_w_scale_f16(ax(0))`）；
+            // BF16 源版不看 aux。旧代码传空 ⇒ F16 头（Hemmingway cyankiwi）在装载期
+            // `aux[0] 越界` 直接 panic（不是 Err）——两条路都按同一份 aux 喂。
+            aux: &[rows],
             scalars: &[],
         });
         pick.shape.grid = (rows.max(1) as u32, 1, 1);

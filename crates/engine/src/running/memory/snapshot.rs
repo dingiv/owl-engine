@@ -379,8 +379,20 @@ impl Memory {
         }
         // ② 设备层：槽归 engine —— 先清两 rank 的槽，再出账（顺序不可反：
         //    出账后 `snap_slot_of` 就查不到槽了，槽会永久泄漏）。
+        //
+        //    ⚠️ 有 holder 的孤儿**本轮跳过**：`drop_snap_key` 会响亮拒
+        //    （`占用中:...有共享/Turn holder`），而槽此时已经清掉 ⇒ 正好
+        //    留下「state=Gpu 但无槽」的半态，下一拍 drop 票就会硬错把 turn
+        //    打 500（2026-12-20 实测）。等 holder 释放后下一轮对账再收。
         for (key, tier) in self.bank.snap_orphans() {
             if tier != owl_store::Tier::Gpu {
+                continue;
+            }
+            if self.bank.snap_holder_count(key).is_some_and(|n| n > 0) {
+                owl_shared::log_debug!(
+                    "store",
+                    "孤儿快照 {key:?} 仍被持有 ⇒ 本轮跳过（保持槽/账成对）"
+                );
                 continue;
             }
             if let Some(slot) = device.dev.pool.snap_slot_of(key) {
@@ -474,12 +486,28 @@ impl Memory {
             }
             Err(e) => return Err(e.into()),
         };
-        if plan.tier == owl_store::Tier::Gpu {
-            device.dev.pool.snap_slot_of(key).ok_or_else(|| {
-                ModelError::Msg(format!(
-                    "快照 {key:?} 在设备层但池内无槽(账/槽不平);plan 已拒 commit"
-                ))
-            })?;
+        if plan.tier == owl_store::Tier::Gpu && device.dev.pool.snap_slot_of(key).is_none() {
+            // 账说设备层、槽却已不在 ⇒ 内容是**结构性不可达**（槽是唯一读取路径）。
+            // 这是加速面的不变量失守，绝不许升级成拒服务（2026-12-04 用户裁决）：
+            // 强制出账收口，响亮记一笔，调用方照常继续。
+            let forced = match self.bank.plan_drop_snap_forced(key) {
+                Ok(p) => p,
+                // 已经被别人出账/本来就不在账：幂等收口。
+                Err(owl_store::StoreError::Unknown(_)) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            let drop = self.bank.commit_drop_snap(&forced)?;
+            if let Some(path) = drop.disk_path {
+                self.host.enqueue_unlink(path);
+            }
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("store.snap.drop.slot_lost", 1, file!(), line!());
+            });
+            owl_shared::log_warn!(
+                "store",
+                "快照 {key:?} 账在设备层但池内无槽 ⇒ 按孤儿收口（内容不可达；不拒服务）"
+            );
+            return Ok(());
         }
         let drop = self.bank.commit_drop_snap(&plan)?;
         self.finish_snap_drop(device, key, drop)
