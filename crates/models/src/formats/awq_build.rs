@@ -141,19 +141,13 @@ impl AwqSource {
             .clone()
     }
 
-    /// marlin scales 打包(装载热路径):源索引表按 (k, out) 形状缓存 ⇒ 每元素
-    /// 零整数除法。
+    /// **scales 源索引表**(`[out, groups]` 的转置+perm 源下标;按 (k, out) 形状缓存)。
     ///
-    /// 2026-10-16 提速定谳:原 `pack_marlin_s` 每元素现算两次运行时除法
-    /// (`/ out` `/ % out`,out 非二次幂)⇒ 0.74GB/s(2.78M 元素 7.5ms/键,
-    /// 整载 352 键 ≈2.6s)。整载共 6 种形状,表一次、热路径纯 gather。
-    fn pack_scales(&self, scales_f32: &[f32], out: usize, k: usize) -> Vec<u16> {
-        let groups = k / 32;
-        pack_marlin_s_idx(scales_f32, out, groups, &self.scales_index(out, k))
-    }
-
-    /// a8 版 scales 源索引表(perm = 32 元素 `scale_perm_single`;
-    /// [`Self::scales_index`] 的 a8 兄弟,按 (k, out) 形状缓存)。
+    /// 2026-10-16 定谳:原先每元素现算两次运行时除法(`/ out` `/ % out`,out 非二次幂)
+    /// ⇒ 0.74 GB/s(2.78M 元素 7.5 ms/键,整载 352 键 ≈2.6 s)。整载只有 6 种形状,
+    /// 表一次、热路径纯 gather(`pack_scales_into` 消费它)。
+    ///
+    /// a8 版见 [`Self::scales_index_a8`](perm = 32 元素 `scale_perm_single`)。
     fn scales_index_a8(&self, out: usize, k: usize) -> Arc<Vec<u32>> {
         self.idx_guard()
             .entry((k, out, IdxKind::ScalesA8))
@@ -325,6 +319,14 @@ impl AwqSource {
                     return Ok(Some(b.clone()));
                 }
             }
+            // **F16 子基一次成型**（2026-12-19，锁外）：派生件（ct 词 / g32
+            // scales / zp）由 `ensure_rtn` 一次算齐；下面 `rows_scale_zp` 与
+            // `packed_words` 在 build_guard 内只读缓存（锁不可重入）。
+            for (ix, (n, _, f)) in forms.iter().enumerate() {
+                if matches!(f, QuantForm::F16 { .. }) {
+                    self.ensure_rtn(&bases[ix], *n, k, f)?;
+                }
+            }
             let shard = base.bytes().map(|b| b as usize).sum::<usize>() % self.build_locks.len();
             let _g = self.build_guard(shard);
             // 双检(锁内)
@@ -340,8 +342,8 @@ impl AwqSource {
             // 再按行 concat —— RTN 的 scale/zp 只依赖本行 ⇒ 与整体量化逐位同。
             let mut sc: Vec<u8> = Vec::new();
             let mut zp_u8: Vec<u8> = Vec::new();
-            for (n, _, f) in &forms {
-                let Some((s, z)) = self.rows_scale_zp(*n, k, f)? else {
+            for (ix, (n, _, f)) in forms.iter().enumerate() {
+                let Some((s, z)) = self.rows_scale_zp(&bases[ix], *n, k, f)? else {
                     return Ok(None);
                 };
                 sc.extend_from_slice(&s);
@@ -368,8 +370,8 @@ impl AwqSource {
                 _ => {
                     // .qweight / .packed_raw：packed 源域 [n, k/8] i32 行主序，flat concat 合法
                     let mut packed: Vec<i32> = Vec::new();
-                    for (n, _, f) in &forms {
-                        let Some(p) = self.packed_words(*n, k, f)? else {
+                    for (ix, (n, _, f)) in forms.iter().enumerate() {
+                        let Some(p) = self.packed_words(&bases[ix], *n, k, f)? else {
                             return Ok(None);
                         };
                         packed.extend(p);
@@ -409,6 +411,12 @@ impl AwqSource {
                     return Ok(Some(b.clone()));
                 }
             }
+            // **F16 形态一次成型**（2026-12-19，锁外）：上面 `.packed_raw` 那条
+            // Want 已经建过 ⇒ 这里纯命中；未建则现在建（含 ct 词，供
+            // `packed_words` 读）。`rows_scale_zp` 在 build_guard 内只读缓存。
+            if matches!(form, QuantForm::F16 { .. }) {
+                self.ensure_rtn(base, out, k, &form)?;
+            }
             let shard = base.bytes().map(|b| b as usize).sum::<usize>() % self.build_locks.len();
             let _g = self.build_guard(shard);
             {
@@ -418,7 +426,7 @@ impl AwqSource {
                 }
             }
             let groups = k / 32;
-            let Some((sc, zp_u8)) = self.rows_scale_zp(out, k, &form)? else {
+            let Some((sc, zp_u8)) = self.rows_scale_zp(base, out, k, &form)? else {
                 return Ok(None);
             };
             let bytes: Vec<u8> = if key.ends_with(".w4_g32_scale") {
@@ -453,6 +461,7 @@ impl AwqSource {
     /// 合并（gate_up / qkvz）与 g32 伴随键都走这里 ⇒ 一份口径。
     fn rows_scale_zp(
         &self,
+        base: &str,
         out: usize,
         k: usize,
         form: &QuantForm<'_>,
@@ -469,27 +478,25 @@ impl AwqSource {
                 self.maps[ze.map_ix].dontneed(ze.start, ze.nbytes);
                 Ok(Some((sc, zp)))
             }
-            QuantForm::F16 { we } => {
-                let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
-                let Some(w_f32) = weight_bytes_to_f32(wb, we.dtype)? else {
-                    return Ok(None);
-                };
-                self.maps[we.map_ix].dontneed(we.start, we.nbytes);
-                let scales = rtn_g32_sym_scales(&w_f32, out, k);
-                let sc = u16s_le_bytes(
-                    &scales
-                        .iter()
-                        .map(|v| half::f16::from_f32(*v).to_bits())
-                        .collect::<Vec<u16>>(),
-                );
-                Ok(Some((sc, vec![8u8; out * groups])))
+            QuantForm::F16 { .. } => {
+                // **只读**（2026-12-19）：F16 臂的派生件由 [`Self::ensure_rtn`]
+                // 一次成型；本节在 `build_guard` 内被调用（锁不可重入）⇒
+                // 不得在这里再建，缺了就是调用方漏了 ensure（响亮报错）。
+                let sc = self.cached_piece(base, ".w4_g32_scale")?;
+                Ok(Some((sc.to_vec(), vec![8u8; out * groups])))
             }
         }
     }
 
     /// **单个线性的 ct packed 词**（`[out, k/8] i32` 行主序，逐词 = 同行 8 个 k）。
     /// Ct = 检查点原样；F16 = 现场 RTN g32-sym 后再打包到 ct 词序。
-    fn packed_words(&self, out: usize, k: usize, form: &QuantForm<'_>) -> Taken<Vec<i32>> {
+    fn packed_words(
+        &self,
+        base: &str,
+        out: usize,
+        k: usize,
+        form: &QuantForm<'_>,
+    ) -> Taken<Vec<i32>> {
         match form {
             QuantForm::Ct { pe, .. } => {
                 let pb = &self.maps[pe.map_ix][pe.start..pe.start + pe.nbytes];
@@ -497,20 +504,87 @@ impl AwqSource {
                 self.maps[pe.map_ix].dontneed(pe.start, pe.nbytes);
                 Ok(Some(packed))
             }
-            QuantForm::F16 { we } => {
-                let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
-                let Some(w_f32) = weight_bytes_to_f32(wb, we.dtype)? else {
-                    return Ok(None);
-                };
-                self.maps[we.map_ix].dontneed(we.start, we.nbytes);
-                let nib = rtn_g32_sym_packed(&w_f32, out, k);
-                let mut packed = vec![0i32; out * (k / 8)];
-                for (idx, &n) in nib.iter().enumerate() {
-                    packed[idx / 8] |= (n as i32) << (4 * (idx % 8));
-                }
-                Ok(Some(packed))
+            QuantForm::F16 { .. } => {
+                // 同上：**只读**。合并键要按行堆叠，故把 ct 词解回 i32 向量。
+                let b = self.cached_piece(base, ".packed_raw_ct")?;
+                Ok(Some(i32s_par(&b)))
             }
         }
+    }
+
+    /// **F16 形态的派生件一次成型**（2026-12-19 装载提速）。
+    ///
+    /// 幂等（`build_linear` 内部双检 + 分片锁）；一次算出五件：
+    /// `.packed_raw_ct` / `.w4_g32_scale` / `.w4_g32_zp` / `.scales` / `.zeros`
+    /// （host 档再加 `.qweight`）。旧路径这些件**各算各的**：同一 base 的
+    /// `.packed_raw` / `.w4_g32_scale` / `.w4_g32_zp` 三条 Want 会把整份 bf16 源
+    /// 解码 + 串行 absmax 跑三遍（实测 Qwen4 的 HC / shared-expert 键每键
+    /// 10.4 + 5.3 + 3.4 ms ⇒ 白烧 2/3）。
+    ///
+    /// ⚠️ **调用纪律**：本函数会取 `build_locks[shard]` —— 不得在已持该锁的
+    /// 作用域里调用（非重入）。这就是 `rows_scale_zp` / `packed_words` 的 F16
+    /// 臂只**读缓存**、不在这里再建的原因（见 [`Self::cached_piece`]）。
+    fn ensure_rtn(
+        &self,
+        base: &str,
+        out: usize,
+        k: usize,
+        form: &QuantForm<'_>,
+    ) -> Result<(), ModelError> {
+        let QuantForm::F16 { we } = form else {
+            return Err(ModelError::Msg(format!(
+                "awq: {base} ensure_rtn 只服务 F16 形态（Ct 形态走 build_linear 原路）"
+            )));
+        };
+        // 快路：五件同生同灭 ⇒ 查一个就够（也锁外，避免与 build_locks 交错）
+        {
+            let cache = self.cache_guard();
+            if cache.0.contains_key(&format!("{base}.packed_raw_ct")) {
+                return Ok(());
+            }
+        }
+        self.build_linear(base, out, k, QuantForm::F16 { we })
+    }
+
+    /// **RTN 三件入账**（`build_linear` 的 `inserts` 尾部统一进缓存）。
+    /// `zp ≡ 8` 是 RTN g32-**sym** 的定义 ⇒ `.zeros` / `.w4_g32_zp` 只依赖几何，
+    /// 与权重数据无关。
+    fn push_rtn_pieces(
+        &self,
+        inserts: &mut Vec<(String, Arc<[u8]>, usize)>,
+        base: &str,
+        out: usize,
+        k: usize,
+        bundle: RtnBundle,
+    ) {
+        let groups = k / 32;
+        let zp_u8 = vec![8u8; out * groups];
+        let zp = pack_zp_g32(&zp_u8, out, groups);
+        let zp_bytes = i32s_le_bytes(&zp);
+        let (pc, sc) = (bundle.packed_ct, bundle.scales_f16);
+        inserts.push((
+            format!("{base}.packed_raw_ct"),
+            Arc::from(pc.clone().into_boxed_slice()),
+            pc.len(),
+        ));
+        inserts.push((
+            format!("{base}.w4_g32_scale"),
+            Arc::from(sc.clone().into_boxed_slice()),
+            sc.len(),
+        ));
+        inserts.push((format!("{base}.w4_g32_zp"), Arc::from(zp_bytes.clone().into_boxed_slice()), zp_bytes.len()));
+    }
+
+    /// 读一件**已成型**的派生件（调用方必须已 [`Self::ensure_rtn`]）。
+    /// 缺失 = 响亮报错（含纪律提示），绝不静默返回 None/空。
+    fn cached_piece(&self, base: &str, suffix: &str) -> Result<Arc<[u8]>, ModelError> {
+        let key = format!("{base}{suffix}");
+        let cache = self.cache_guard();
+        cache.0.get(&key).cloned().ok_or_else(|| {
+            ModelError::Msg(format!(
+                "awq: {key} 不在物化缓存（调用方须先 ensure_rtn；本函数在 build_guard 内不可再建）"
+            ))
+        })
     }
 
     /// 真构建(串行;内部 rayon 饱和)。F16 形态 = checkpoint ignore 层
@@ -532,8 +606,12 @@ impl AwqSource {
         // 仅护并发窗口)
         {
             let cache = self.cache_guard();
+            // 2026-12-19：设备重排档**不再烘 `.qweight`**（布局声明的是
+            // `.packed_raw`，CPU 版 marlin B 没人读）⇒ 闸必须同时认
+            // `.packed_raw_ct`，否则同 base 的第二条 Want 会把整遍 RTN 再跑一次。
             let built = cache.0.contains_key(&format!("{base}.qweight"))
-                || cache.0.contains_key(&format!("{base}.weight"));
+                || cache.0.contains_key(&format!("{base}.weight"))
+                || cache.0.contains_key(&format!("{base}.packed_raw_ct"));
             if built {
                 return Ok(());
             }
@@ -574,33 +652,15 @@ impl AwqSource {
                     );
                 }
                 QuantForm::F16 { we } => {
+                    // **一次成型**（2026-12-19）：源只读一遍就出 scales + ct 词。
+                    // 设备档不需要逐元素 nibble（`.qweight` 这条 CPU 路本档不走）
+                    // ⇒ `want_nibbles=false` 再省 16.7 MB/键 的分配与写出。
                     let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
-                    let w_f32: Vec<f32> = match we.dtype {
-                        safetensors::Dtype::BF16 => bf16_par(wb),
-                        safetensors::Dtype::F16 => f16_par(wb),
-                        safetensors::Dtype::F32 => wb
-                            .chunks_exact(4)
-                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect(),
-                        _ => {
-                            return Err(ModelError::Msg(format!("awq: {base} 裸权重 dtype 不支持")))
-                        }
-                    };
+                    let (bundle, _) = rtn_g32_sym_bundle(wb, we.dtype, out, k, false)?;
                     self.maps[we.map_ix].dontneed(we.start, we.nbytes);
-                    let scales_f32 = rtn_g32_sym_scales(&w_f32, out, k);
-                    s_bytes = u16s_le_bytes(&self.pack_scales(&scales_f32, out, k));
+                    s_bytes = self.pack_scales_bytes(&[&bundle.scales_f16], out, k, true);
                     z_buf = pack_marlin_z(&vec![8u8; out * groups], out, groups);
-                    // packed_raw_ct(设备重排核的输入):RTN nibbles → ct i32
-                    let qb = rtn_g32_sym_packed(&w_f32, out, k);
-                    let mut packed_ct = vec![0i32; out * (k / 8)];
-                    for (idx, &nib) in qb.iter().enumerate() {
-                        packed_ct[idx / 8] |= (nib as i32) << (4 * (idx % 8));
-                    }
-                    inserts.push((
-                        format!("{base}.packed_raw_ct"),
-                        Arc::from(i32s_le_bytes(&packed_ct).into_boxed_slice()),
-                        packed_ct.len() * 4,
-                    ));
+                    self.push_rtn_pieces(&mut inserts, base, out, k, bundle);
                     // (P1.5-a 的 int8 两键**不在这里**:那样会连带把 int4 三件套
                     //  也给 lm_head 烘一遍 —— 专用分支见 `linear_bytes_for`)
                 }
@@ -652,37 +712,19 @@ impl AwqSource {
                     q_buf = None;
                 }
                 QuantForm::F16 { we } => {
-                    // 裸权重(bf16/f16)→ f32 → RTN g32-sym(zp ≡ 8)
+                    // 裸权重(bf16/f16)→ **一次成型** RTN g32-sym(zp ≡ 8)。
+                    // host 档要逐元素 nibble（`pack_marlin_b_gather` 的输入，
+                    // 也是 `.qweight` 这条 CPU 路的唯一消费者）⇒ want_nibbles=true。
                     let wb = &self.maps[we.map_ix][we.start..we.start + we.nbytes];
-                    let w_f32: Vec<f32> = match we.dtype {
-                        safetensors::Dtype::BF16 => bf16_par(wb),
-                        safetensors::Dtype::F16 => f16_par(wb),
-                        safetensors::Dtype::F32 => wb
-                            .chunks_exact(4)
-                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect(),
-                        _ => {
-                            return Err(ModelError::Msg(format!("awq: {base} 裸权重 dtype 不支持")))
-                        }
-                    };
+                    let (bundle, nibs) = rtn_g32_sym_bundle(wb, we.dtype, out, k, true)?;
                     self.maps[we.map_ix].dontneed(we.start, we.nbytes);
-                    let scales_f32 = rtn_g32_sym_scales(&w_f32, out, k);
-                    s_bytes = u16s_le_bytes(&self.pack_scales(&scales_f32, out, k));
+                    s_bytes = self.pack_scales_bytes(&[&bundle.scales_f16], out, k, true);
                     z_buf = pack_marlin_z(&vec![8u8; out * groups], out, groups);
                     packed = Vec::new();
-                    let qb = rtn_g32_sym_packed(&w_f32, out, k);
-                    // 设备重排原始键供给:RTN nibbles → ct i32 布局
-                    // ([out, k/8],LSB-first 沿 k —— 与 weight_packed 同构)
-                    let mut packed_ct = vec![0i32; out * (k / 8)];
-                    for (idx, &nib) in qb.iter().enumerate() {
-                        packed_ct[idx / 8] |= (nib as i32) << (4 * (idx % 8));
-                    }
-                    inserts.push((
-                        format!("{base}.packed_raw_ct"),
-                        Arc::from(i32s_le_bytes(&packed_ct).into_boxed_slice()),
-                        packed_ct.len() * 4,
-                    ));
-                    q_buf = Some(qb);
+                    self.push_rtn_pieces(&mut inserts, base, out, k, bundle);
+                    q_buf = Some(nibs.ok_or_else(|| {
+                        ModelError::Msg(format!("awq: {base} host 档缺 nibble（内部失守）"))
+                    })?);
                 }
             }
             let words = out * k / 8;
@@ -1137,25 +1179,6 @@ pub(crate) fn pack_zp_g32(zp: &[u8], out: usize, groups: usize) -> Vec<i32> {
 }
 
 /// 裸权重字节 → f32（RTN 输入；未支持 dtype = **响亮拒**，不静默当“缺键”）
-fn weight_bytes_to_f32(wb: &[u8], dt: safetensors::Dtype) -> Taken<Vec<f32>> {
-    Ok(Some(match dt {
-        safetensors::Dtype::BF16 => bf16_par(wb),
-        safetensors::Dtype::F16 => wb
-            .chunks_exact(2)
-            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect(),
-        safetensors::Dtype::F32 => wb
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        other => {
-            return Err(ModelError::Msg(format!(
-                "awq: 裸权重 dtype {other:?} 不支持（RTN 臂只吃 bf16/f16/f32）"
-            )))
-        }
-    }))
-}
-
 pub(crate) fn pack_scales_into(
     parts: &[&[u8]],
     out: usize,
@@ -1297,9 +1320,173 @@ fn scales_to_f32(bytes: &[u8], src_f16: bool) -> Vec<f32> {
     }
 }
 
+/// **RTN g32-sym 的捆绑产物**（2026-12-19 装载提速）：一次行扫描产出的四件里
+/// 需要跨 Want 共享的那两件。字段就是**规范键的字节形态**（直接进物化缓存）。
+#[derive(Debug)]
+pub(crate) struct RtnBundle {
+    /// `[out, k/8]` i32 LE = ct 词序（`.packed_raw`/`.packed_raw_ct` 的字节）
+    pub packed_ct: Vec<u8>,
+    /// `[out, groups]` f16 LE，行主序（`.w4_g32_scale` 的字节；marlin `.scales`
+    /// 由它置换而来）
+    pub scales_f16: Vec<u8>,
+}
+
+/// **RTN g32-sym 一次成型**（2026-12-19，装载提速的主刀）。
+///
+/// 旧链每键跑四遍：`bf16_par`（源→f32，67 MB 中间态）→ `rtn_g32_sym_scales`
+/// （**串行**）→ `rtn_g32_sym_packed`（rayon nibble 数组）→ ct 打包（**串行**
+/// 16.7 M 次 RMW）。Qwen4 实测 63.5 ms/键（`in_proj_qkv` 33.5 MB 源 ⇒ 528 MB/s），
+/// 全载 6.8 s。本函数只**读一遍源**，在行内就地算 scale/量化/装词：
+/// 无 f32 中间态、无 nibble 数组（除非 `want_nibbles`）、无串行循环。
+///
+/// 与旧链**逐位相同**（判据 = 单测 `rtn_bundle_matches_legacy_chain`）：
+/// - 组内 amax 用 `fold(max)`（最大值与求序无关）；
+/// - `s = amax.max(1e-12) / 7.0`（同一 f32 算式）；
+/// - `q = (w / s).round().clamp(-8, 7) + 8`（除法不换倒数）；
+/// - 词内 nibble 序 = `idx/8` 词、`4·(idx%8)` 位（LSB 沿 k）。
+///
+/// `want_nibbles` = 是否顺带产出逐元素 nibble 数组 —— 只有 **host marlin B
+/// 打包**需要（`pack_marlin_b_gather`）；设备重排档不需要 ⇒ 省 16.7 MB/键 的
+/// 分配与写出。
+pub(crate) fn rtn_g32_sym_bundle(
+    wb: &[u8],
+    dt: safetensors::Dtype,
+    out: usize,
+    k: usize,
+    want_nibbles: bool,
+) -> Result<(RtnBundle, Option<Vec<u8>>), ModelError> {
+    let elem = match dt {
+        safetensors::Dtype::BF16 | safetensors::Dtype::F16 => 2,
+        safetensors::Dtype::F32 => 4,
+        other => {
+            return Err(ModelError::Msg(format!(
+                "awq: 裸权重 dtype {other:?} 不支持（RTN 臂只吃 bf16/f16/f32）"
+            )))
+        }
+    };
+    if k % 32 != 0 {
+        return Err(ModelError::Msg(format!(
+            "RTN: k={k} 不是 32 的整倍（g32 分组失守）"
+        )));
+    }
+    // 源字节数必须自洽（错形状 ⇒ 响亮拒，不猜）
+    if wb.len() != out * k * elem {
+        return Err(ModelError::Msg(format!(
+            "RTN: 源 {}B ≠ out {out} × k {k} × {elem}B",
+            wb.len()
+        )));
+    }
+    // 三种源 dtype 各一份单态化体（不在逐元素热路上分支）
+    match dt {
+        safetensors::Dtype::BF16 => Ok(rtn_bundle_body(
+            wb,
+            out,
+            k,
+            want_nibbles,
+            |o| f32::from_bits((u16::from_le_bytes([wb[o], wb[o + 1]]) as u32) << 16),
+        )),
+        safetensors::Dtype::F16 => Ok(rtn_bundle_body(
+            wb,
+            out,
+            k,
+            want_nibbles,
+            |o| half::f16::from_le_bytes([wb[o], wb[o + 1]]).to_f32(),
+        )),
+        _ => Ok(rtn_bundle_body(wb, out, k, want_nibbles, |o| {
+            f32::from_le_bytes([wb[o], wb[o + 1], wb[o + 2], wb[o + 3]])
+        })),
+    }
+}
+
+/// [`rtn_g32_sym_bundle`] 的单态化体（`dec` = 源解码；`dtype` 已在调用方收口）。
+///
+/// 记账纪律：**每个输出只写一遍**（ct 词按 LE 字节直写、scales 按 f16 LE 直写）
+/// —— 旧链是 `Vec<i32>`/`Vec<u16>` + `i32s_le_bytes`/`u16s_le_bytes` 各再来一遍
+/// （1.3 GiB 的打包件 ⇒ 多 2.6 GiB 的读+写）。
+fn rtn_bundle_body<F>(
+    wb: &[u8],
+    out: usize,
+    k: usize,
+    want_nibbles: bool,
+    dec: F,
+) -> (RtnBundle, Option<Vec<u8>>)
+where
+    F: Fn(usize) -> f32 + Sync,
+{
+    use rayon::prelude::*;
+    let elem = if wb.len() == out * k * 4 { 4 } else { 2 };
+    let groups = k / 32;
+    let word_bytes = k / 8 * 4; // 一行的 ct 词字节数
+    // 行内体：三段拆开写，让编译器能把「除+round+clamp」向量化。
+    // 合成一个 j 循环时（旧写法）`nrow` 的可选写入 + 装词分支会挡住向量化，
+    // 实测 16.7M 元素的键 10.8 ms（≈12 G 元素/s，远低于本机 SIMD 能力）。
+    let row_body = |o: usize,
+                    prow: &mut [u8],
+                    srow: &mut [u8],
+                    mut nrow: Option<&mut [u8]>| {
+        let base = o * k * elem;
+        let mut buf = [0f32; 32];
+        let mut qbuf = [0u8; 32];
+        for g in 0..groups {
+            let g_off = base + g * 32 * elem;
+            for (j, cell) in buf.iter_mut().enumerate() {
+                *cell = dec(g_off + j * elem);
+            }
+            // 组内 amax：`fold(max)`（最大值与求序无关 ⇒ 与旧链同值）
+            let amax = buf.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
+            let s = amax / 7.0;
+            srow[2 * g..2 * g + 2].copy_from_slice(&half::f16::from_f32(s).to_bits().to_le_bytes());
+            // 量化：`v / s` 是真除法（不换倒数）+ `round()` = half-away（与旧链同）。
+            // IEEE 除法逐元素正确舍入 ⇒ 向量化不改变结果。
+            for (q, v) in qbuf.iter_mut().zip(buf.iter()) {
+                *q = ((v / s).round().clamp(-8.0, 7.0) + 8.0) as u8;
+            }
+            if let Some(row) = nrow.as_deref_mut() {
+                row[g * 32..g * 32 + 32].copy_from_slice(&qbuf);
+            }
+            // 装词：词序 = idx/8，位 = 4·(idx%8)（idx = g*32+j 沿 k，LSB 在前）
+            for w in 0..4 {
+                let mut word = 0i32;
+                for n in 0..8 {
+                    word |= (qbuf[w * 8 + n] as i32) << (4 * n);
+                }
+                let at = (g * 4 + w) * 4;
+                prow[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    };
+    let mut packed = vec![0u8; out * word_bytes];
+    let mut scales = vec![0u8; out * groups * 2];
+    let mut nibs: Option<Vec<u8>> = want_nibbles.then(|| vec![0u8; out * k]);
+    match nibs.as_mut() {
+        Some(nv) => packed
+            .par_chunks_mut(word_bytes)
+            .zip(scales.par_chunks_mut(groups * 2))
+            .zip(nv.par_chunks_mut(k))
+            .enumerate()
+            .for_each(|(o, ((prow, srow), nrow))| row_body(o, prow, srow, Some(nrow))),
+        None => packed
+            .par_chunks_mut(word_bytes)
+            .zip(scales.par_chunks_mut(groups * 2))
+            .enumerate()
+            .for_each(|(o, (prow, srow))| row_body(o, prow, srow, None)),
+    }
+    (
+        RtnBundle {
+            packed_ct: packed,
+            scales_f16: scales,
+        },
+        nibs,
+    )
+}
+
 /// RTN g32-sym 现场量化(q packed U4B8 语义):q = clamp(round(w/s), −8, 7)+8,
 /// s = absmax/7 per (o, g32)。输出 nibble LSB-first 沿 k 的 u8 [out × k]
 /// (unpack_nibbles 逆;供 pack_marlin_b gather)。
+///
+/// ⚠️ **a8 臂专用**（`build_linear_a8` 的 W4A8 打包要从 f32 源走两条独立产物）。
+/// a16(装载期 W4A16/W4A8 的 g32 三件)走 [`rtn_g32_sym_bundle`] —— 那条是单遍源扫描,
+/// 与本节**逐位相同**(判据 `rtn_bundle_tests::bundle_matches_legacy_chain`)。
 pub(crate) fn rtn_g32_sym_packed(w: &[f32], out: usize, k: usize) -> Vec<u8> {
     use rayon::prelude::*;
     let groups = k / 32;
@@ -1318,7 +1505,9 @@ pub(crate) fn rtn_g32_sym_packed(w: &[f32], out: usize, k: usize) -> Vec<u8> {
     q
 }
 
-/// RTN g32-sym scales:f32 [out, groups](absmax/7;与 [`rtn_g32_sym_packed`] 同窗)
+/// RTN g32-sym scales:f32 [out, groups](absmax/7;与 [`rtn_g32_sym_packed`] 同窗)。
+///
+/// ⚠️ **a8 臂专用**(见 [`rtn_g32_sym_packed`] 注);a16 走 [`rtn_g32_sym_bundle`]。
 pub(crate) fn rtn_g32_sym_scales(w: &[f32], out: usize, k: usize) -> Vec<f32> {
     let groups = k / 32;
     let mut s = vec![0f32; out * groups];
@@ -1538,5 +1727,110 @@ mod i8_row_tests {
             quant_i8_row_bf16_scalar(row, &mut want, s);
             assert_eq!(&q[o * k..(o + 1) * k], &want[..], "row {o} 逐位");
         }
+    }
+}
+
+#[cfg(test)]
+mod rtn_bundle_tests {
+    use super::*;
+
+    /// f32 序列 → bf16 字节（截断高位；与装载期源同构）
+    fn to_bf16(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|f| ((f.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    /// **RTN 一次成型 == 旧三遍链，逐位相同**（2026-12-19 判据）。
+    ///
+    /// 旧链 = `bf16_par` → `rtn_g32_sym_scales`（串行 absmax）→
+    /// `rtn_g32_sym_packed`（rayon nibble）→ 串行 ct 打包循环。
+    /// 新链 = `rtn_g32_sym_bundle`（一遍源扫描）。**任何一位不同都是回归**：
+    /// 这些字节是生产权重，改了就换模型数值。
+    #[test]
+    fn bundle_matches_legacy_chain() {
+        for &(out, k) in &[(7usize, 64usize), (33, 256), (64, 128), (128, 512)] {
+            // 造数据：含 0 / 极值 / 半程 / 负数 / 正负对称组（span 边界）
+            let vals: Vec<f32> = (0..out * k)
+                .map(|i| match i % 29 {
+                    0 => 0.0,
+                    1 => 7.0,
+                    2 => -7.0,
+                    3 => 0.5,
+                    4 => -0.5,
+                    5 => 1.5,
+                    6 => -1.5,
+                    _ => ((i as f32 * 0.0193).sin() * 5.0) + (i % 11) as f32 * 0.0625,
+                })
+                .collect();
+            let bf = to_bf16(&vals);
+
+            // 旧链
+            let w_f32 = bf16_par(&bf);
+            let s_f32 = rtn_g32_sym_scales(&w_f32, out, k);
+            let nib = rtn_g32_sym_packed(&w_f32, out, k);
+            let mut want_packed = vec![0i32; out * (k / 8)];
+            for (idx, &n) in nib.iter().enumerate() {
+                want_packed[idx / 8] |= (n as i32) << (4 * (idx % 8));
+            }
+            let want_scales: Vec<u8> = u16s_le_bytes(
+                &s_f32
+                    .iter()
+                    .map(|v| half::f16::from_f32(*v).to_bits())
+                    .collect::<Vec<u16>>(),
+            );
+
+            // 新链（带 nibble 的档，同时核对 nibble 数组本身）
+            let (bundle, nibs) =
+                rtn_g32_sym_bundle(&bf, safetensors::Dtype::BF16, out, k, true).expect("bundle");
+            assert_eq!(
+                bundle.packed_ct,
+                i32s_le_bytes(&want_packed),
+                "ct 词 (out={out}, k={k})"
+            );
+            assert_eq!(bundle.scales_f16, want_scales, "scales (out={out}, k={k})");
+            assert_eq!(nibs.expect("nibbles"), nib, "nibble 数组 (out={out}, k={k})");
+
+            // 不带 nibble 的档必须给出同样的两件
+            let (bare, none) =
+                rtn_g32_sym_bundle(&bf, safetensors::Dtype::BF16, out, k, false).expect("bare");
+            assert_eq!(bare.packed_ct, bundle.packed_ct, "无 nibble 档 ct 词");
+            assert_eq!(bare.scales_f16, bundle.scales_f16, "无 nibble 档 scales");
+            assert!(none.is_none(), "want_nibbles=false 不得返回 nibble");
+        }
+    }
+
+    /// F16 源走同一算式（`f16_par` 与单元素解码同源）。
+    #[test]
+    fn bundle_f16_source_matches_legacy_chain() {
+        let (out, k) = (16usize, 128usize);
+        let vals: Vec<f32> = (0..out * k)
+            .map(|i| ((i as f32 * 0.031).cos() * 2.5) + (i % 5) as f32 * 0.25)
+            .collect();
+        let f16b: Vec<u8> = vals
+            .iter()
+            .flat_map(|f| half::f16::from_f32(*f).to_le_bytes())
+            .collect();
+        let w_f32 = f16_par(&f16b);
+        let s_f32 = rtn_g32_sym_scales(&w_f32, out, k);
+        let want_scales =
+            u16s_le_bytes(&s_f32.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect::<Vec<u16>>());
+        let nib = rtn_g32_sym_packed(&w_f32, out, k);
+        let mut want_packed = vec![0i32; out * (k / 8)];
+        for (idx, &n) in nib.iter().enumerate() {
+            want_packed[idx / 8] |= (n as i32) << (4 * (idx % 8));
+        }
+        let (bundle, _) =
+            rtn_g32_sym_bundle(&f16b, safetensors::Dtype::F16, out, k, false).expect("bundle");
+        assert_eq!(bundle.packed_ct, i32s_le_bytes(&want_packed), "f16 源 ct 词");
+        assert_eq!(bundle.scales_f16, want_scales, "f16 源 scales");
+    }
+
+    /// 源字节数不自洽 ⇒ **响亮拒**（不猜形状、不越界）。
+    #[test]
+    fn bundle_rejects_wrong_source_len() {
+        let err = rtn_g32_sym_bundle(&[0u8; 10], safetensors::Dtype::BF16, 4, 64, false)
+            .expect_err("错长源必须拒");
+        assert!(format!("{err}").contains("源"), "错误信息要点名源长度:{err}");
     }
 }
