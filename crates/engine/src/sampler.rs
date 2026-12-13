@@ -238,7 +238,10 @@ pub fn sample_from_candidates(union: &[(f32, u32)], cfg: &SamplerCfg, rng: &mut 
             return union[*pos as usize].1;
         }
     }
-    keep.last()
+    // 兜底取 **argmax**（2026-12-20）：原实现取末位 = 概率最小的候选，
+    // fp 下 `Σp` 略小于 1 时会落成"抽一个零概率 token"（采样偏置）。
+    keep.iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(pos, _)| union[*pos as usize].1)
         .unwrap_or(0)
 }
@@ -257,7 +260,11 @@ pub fn sample_sparse(p: &[(u32, f32)], rng: &mut u64) -> u32 {
             return *tok;
         }
     }
-    p.last().map(|(t, _)| *t).unwrap_or(0)
+    // 同上：兜底取 argmax（原 `p.last()` = 零质量 token）
+    p.iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(t, _)| *t)
+        .unwrap_or(0)
 }
 
 /// **候选行 → 稀疏目标分布**(2026-10-31):`(值, 全局 id)` 列表走与整行

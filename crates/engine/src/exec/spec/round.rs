@@ -147,6 +147,45 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             if hit > 0 {
                 mcnt("spec.q.renorm", hit as u64);
             }
+            // **q 支撑自愈**（2026-12-20 定谳的第二个同源缺口）：`reconcile` 只能
+            // 覆盖"草稿变了"的步；**草稿没变但 q 表里没有它**（或该步 one-hot 指向
+            // 别的 token）它看不见 ⇒ 稀疏拒绝采样第一步就撞 `q=0`，整 turn 被弃置
+            // （现场：27B/TP2/词表切分 + DFlash2 d6 + 采样档，判题 prompt 必中）。
+            //
+            // 处置按**本仓已确立的语义**：该步草稿不是选择器分布产出的
+            // （lookup / 长度补齐 / 越界重填 / 陈旧 q）⇒ q 退化为该 token 的
+            // one-hot（与 `force_one_hot` 的注释逐字同律：确定性改写没有"质量"）。
+            // 这样 q 仍是**合法提议分布**且支撑 = 实际草稿 ⇒ 拒绝采样精确性不变；
+            // 同时不再有"账对不上就整轮弃置"的悬崖。
+            if q.depth() != drafts.len() {
+                // 步数都对不上 ⇒ 这份 q 不是本轮的（陈旧/别的档），直接丢
+                mcnt("spec.q.drop_stale", 1);
+                owl_shared::log_warn!(
+                    "spec",
+                    "proposal_q 步数 {} ≠ 本轮草稿 {} ⇒ 丢弃（本轮走无 q 路径;精确性不变）",
+                    q.depth(),
+                    drafts.len()
+                );
+                proposal_q = None;
+            } else if let Some((bad, q_depth, sup)) = q.first_unsupported() {
+                let mut repaired = 0usize;
+                for (i, &d) in drafts.iter().enumerate() {
+                    if q.q_of(i, d) <= 0.0 {
+                        q.force_one_hot(i, d);
+                        repaired += 1;
+                        if repaired == 1 {
+                            // 首次点名（含全部事实），后续只计数
+                            owl_shared::log_warn!(
+                                "spec",
+                                "proposal_q 与草稿不同源:第 {bad} 步 q=0（q步数={q_depth} 本轮{}步 该步支撑={sup}）\
+                                 ⇒ 该步退化为 one-hot（确定性改写语义）；本轮共修 {repaired} 步",
+                                drafts.len()
+                            );
+                        }
+                    }
+                }
+                mcnt("spec.q.onehot_repair", repaired as u64);
+            }
         }
         let block: Vec<u32> = std::iter::once(token)
             .chain(drafts.iter().copied())

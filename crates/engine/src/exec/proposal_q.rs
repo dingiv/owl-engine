@@ -285,15 +285,32 @@ impl DraftQ {
                 qv[e * CAND + *idx as usize] = *p;
             }
             // 抽样：与旧实现同一个 RNG 派生态（位置定序，可复现）
+            //
+            // **兜底必须取 argmax，不能取末位**（2026-12-20 修）：`dist` 末尾是
+            // 概率最小的那个候选，而 fp 下 `Σp` 可能略小于 1（`u ≥ Σp` 的
+            // 漏网窗口虽然极小但存在 —— `topp = 1.0` 恒成立且尾项在归一化后
+            // 可欠到 0）⇒ 末位兜底会**抽一个 q=0 的草稿**，随后稀疏拒绝采样
+            // 报"第 i 步 q=0 非正/非有限"并弃置整 turn。取 argmax 才是"漏网
+            // 时按极限语义落最后一个正质量候选"的正确近似。
             let u = uniform(seed, base_pos as u64 + e as u64, PURPOSE_PROPOSAL);
             let mut acc = 0f32;
-            let mut pick = dist[dist.len() - 1].0 as usize;
+            let mut pick = dist
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| *i as usize)
+                .unwrap_or(0);
+            let mut hit = false;
             for (idx, p) in &dist {
                 acc += *p;
                 if u < acc {
                     pick = *idx as usize;
+                    hit = true;
                     break;
                 }
+            }
+            if !hit {
+                // 可见的兜底（不是静默）：权重和不足 1 说明采样变换面数值退化
+                super::mcnt("spec.q.pick_fallback", 1);
             }
             prev = pick;
             drafts[e] = cand[e * CAND + pick];
@@ -342,6 +359,54 @@ impl DraftQ {
             self.one_hot[e] = Some(OneHot { token, prob: 1.0 });
             self.drafts[e] = token;
         }
+    }
+
+    /// 步数（= 建 q 时的 `depth`；与 `drafts` 同长）。诊断用。
+    pub(crate) fn depth(&self) -> usize {
+        self.drafts.len()
+    }
+
+    /// 第 `e` 步的候选表与概率（`([CAND], [CAND])`；诊断/标定用）。
+    pub(crate) fn row_of_step(&self, e: usize) -> (&[u32], &[f32]) {
+        let base = e * CAND;
+        (&self.cand[base..base + CAND], &self.q[base..base + CAND])
+    }
+
+    /// 第 `e` 步的 one-hot 覆写（`None` = 走候选表；诊断用）。
+    pub(crate) fn one_hot_of(&self, e: usize) -> Option<(u32, f32)> {
+        self.one_hot.get(e).copied().flatten().map(|o| (o.token, o.prob))
+    }
+
+    /// **q 与 drafts 同源自检**（2026-12-20 立案）：逐 step 找第一个 `q_of == 0`
+    /// 的位置，返回 `(步号, 该步 q 支撑摘要)`；`None` = 全部同源。
+    ///
+    /// 为什么要有它：稀疏拒绝采样要求 `q(drafts[i]) > 0`（否则该步必然整轮拒）。
+    /// 现场（27B/TP2/词表切分 + DFlash2 d6 + 采样档）第一步就撞 0，而错误信息
+    /// 原来只说"不同源"，看不出是"q 的步数短了""候选表错位"还是"one-hot 指错"。
+    pub(crate) fn first_unsupported(&self) -> Option<(usize, usize, String)> {
+        for (i, &d) in self.drafts.iter().enumerate() {
+            if self.q_of(i, d) > 0.0 {
+                continue;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            if let Some((tok, prob)) = self.one_hot_of(i) {
+                parts.push(format!("one_hot=({tok},{prob})"));
+            } else if i < self.cand.len() / CAND {
+                let (cands, probs) = self.row_of_step(i);
+                for (c, p) in cands.iter().zip(probs.iter()) {
+                    if *p > 0.0 {
+                        parts.push(format!("{c}:{p:.4}"));
+                    }
+                }
+            }
+            let sup = if parts.is_empty() {
+                "支撑为空".to_string()
+            } else {
+                parts.join(" ")
+            };
+            return Some((i, self.drafts.len(), sup));
+        }
+        None
     }
 
     /// q(v | 第 e 步)。lookup 覆写后 = one-hot；否则扫 16 候选。
@@ -759,6 +824,76 @@ mod tests {
         }
     }
 
+    /// **回归门：草稿必须落在 q 的支撑上**（2026-12-20 定谳的
+    /// `spec rejection(稀疏):第 i 步 q=0` 的机械判据）。
+    ///
+    /// 现场造法 = 生产最坏态：`topp = 1.0`（top-p 不截断 ⇒ 保留集里可以带
+    /// 归一化后**欠到 0** 的尾项）+ 边分动态范围极大（exp 下溢）。
+    /// 旧实现抽样落空时把 pick 兜到 **末位**（= 概率最小的那个候选）⇒ 抽到
+    /// q=0 的草稿 ⇒ 稀疏拒绝采样整轮弃置。这里扫 2000 个 seed 断言不变量。
+    #[test]
+    fn draft_never_leaves_q_support() {
+        let depth = 6usize;
+        let cand: Vec<u32> = (0..depth * CAND).map(|i| 1000 + i as u32).collect();
+        // 每行：第 0 个候选极大，其余按几何级数衰减到 exp 下溢区（不可有限性）
+        let mut sc = vec![0f32; depth * CAND * CAND];
+        for e in 0..depth {
+            let base = e * CAND * CAND;
+            for prev in 0..CAND {
+                for c in 0..CAND {
+                    sc[base + prev * CAND + c] = if c == 0 { 40.0 } else { -160.0 * c as f32 };
+                }
+            }
+            // 非有限值也必须走同一个不变量（`row_of` 只要求不是全非有限）
+            sc[base] = f32::NEG_INFINITY;
+        }
+        let cfg = crate::sampler::SamplerCfg {
+            temp: 0.7,
+            topk: 16,
+            topp: 1.0, // ← 关键：不截断 ⇒ 保留集含零质量尾项
+            rep_penalty: 1.0,
+        };
+        for seed in 0..2000u64 {
+            let q = DraftQ::from_scores(qi(&sc, &cand, depth, &cfg, seed, seed as usize * 7))
+                .expect("from_scores");
+            for e in 0..depth {
+                let d = q.drafts()[e];
+                assert!(
+                    q.q_of(e, d) > 0.0,
+                    "seed={seed} 第 {e} 步草稿 {d} 不在 q 支撑上（q_of=0）⇒ \
+                     稀疏拒绝采样会弃置整 turn"
+                );
+            }
+        }
+    }
+
+    /// **同源自检 + 自愈**（`first_unsupported` / `force_one_hot`）。
+    ///
+    /// 造法 = 本 bug 的不一致态：草稿被非选择器路径改写、但没登记 one-hot
+    /// （lookup / 长度补齐 / 越界重填 / 陈旧 q 的全集）⇒ 步内 q=0。
+    #[test]
+    fn first_unsupported_flags_and_one_hot_repairs() {
+        let depth = 3usize;
+        let cand: Vec<u32> = (0..depth * CAND).map(|i| 700 + i as u32).collect();
+        let mut q =
+            DraftQ::from_scores(qi(&scores(depth), &cand, depth, &cfg_plain(), 5, 0)).unwrap();
+        assert!(q.first_unsupported().is_none(), "新鲜 q 必须自洽");
+        // 模拟"被改写但没登记"：直接把 drafts 指到候选集外的 token
+        q.drafts_mut()[1] = 999_999;
+        let (bad, q_depth, sup) = q.first_unsupported().expect("必须报出不同源");
+        assert_eq!(bad, 1);
+        assert_eq!(q_depth, depth);
+        assert!(!sup.is_empty(), "支撑摘要不能为空:{sup}");
+        // 自愈：该步退化为 one-hot（确定性改写语义），其余步不动
+        for (i, &d) in q.drafts().to_vec().iter().enumerate() {
+            if q.q_of(i, d) <= 0.0 {
+                q.force_one_hot(i, d);
+            }
+        }
+        assert!(q.first_unsupported().is_none(), "自愈后必须自洽");
+        assert_eq!(q.q_of(1, 999_999), 1.0);
+    }
+
     #[test]
     fn residual_falls_back_to_p_when_exhausted() {
         // **残差兜底**（参考实现同律）：q 与 p 在同一个 token 上重合 ⇒
@@ -1004,8 +1139,16 @@ pub(crate) fn accept_rejection_sparse(
             .unwrap_or(0.0);
         let qd = q.q_of(i, d);
         if !(qd.is_finite() && qd > 0.0) {
+            // **同源自检**（2026-12-20）：把"q 的步数 / 该步支撑 / one-hot 状态"
+            // 一起报出来 —— 只写"不同源"没法定位是步数短、候选错位还是覆写指错。
+            let (bad, q_depth, sup) = q
+                .first_unsupported()
+                .unwrap_or((i, q.depth(), "（自检未命中：q_of 与 first_unsupported 判据不一致）".into()));
             return Err(ModelError::Msg(format!(
-                "spec rejection(稀疏):第 {i} 步 draft={d} 的 q={qd} 非正/非有限（proposal_q 与 drafts 不同源）"
+                "spec rejection(稀疏):第 {i} 步 draft={d} 的 q={qd} 非正/非有限（proposal_q 与 drafts 不同源）\
+                 ‖ 自检:首个不支持步={bad} q步数={q_depth} live={depth} q.drafts={:?} 轮 drafts={:?} 该步支撑={sup}",
+                q.drafts(),
+                &drafts[..depth.min(drafts.len())]
             )));
         }
         let accept = (pd / qd).clamp(0.0, 1.0);
@@ -1162,6 +1305,70 @@ mod sparse_equivalence {
                 assert_eq!(a, b, "seed={seed} pos={pos} 接受结果不同");
                 assert_eq!(h_full, h_sp, "seed={seed} pos={pos} 历史推进不同");
             }
+        }
+    }
+
+    /// **q=0 的草稿必须先原样报错、修复后必须保持精确**（2026-12-20）。
+    ///
+    /// 现场错误 `spec rejection(稀疏):第 i 步 draft=… 的 q=0`（27B/TP2 + DFlash2 d6
+    /// + 采样档，整 turn 被弃置）就是这条不变量被破：草稿不在 q 的支撑上。
+    /// 处置 = 该步 q 退化为草稿的 one-hot（"确定性改写没有质量"），
+    /// 断言两件事：①旧行为（不修）**必须报错**（门不虚设）②修复后拒绝采样
+    /// 仍**精确**（emitted 的分布回到目标 p，不因修复而偏）。
+    #[test]
+    fn q_zero_draft_errors_then_repair_stays_exact() {
+        let depth = 2usize;
+        let scores = vec![0.0f32; depth * CAND * CAND];
+        let cand: Vec<u32> = (0..depth * CAND).map(|i| 10 + i as u32).collect();
+        let cfg = cfg();
+        // 目标分布：每行一个尖峰（稀疏支撑 = top32）
+        let rows: Vec<Vec<f32>> = (0..=depth).map(|r| row(3 + r as u32)).collect();
+        let p_rows: Vec<Vec<(u32, f32)>> = rows
+            .iter()
+            .map(|r| distribution_of_cands(&top32(r), &cfg))
+            .collect();
+        let mut q = DraftQ::from_scores(qi(&scores, &cand, depth, &cfg, 9, 0)).expect("from_scores");
+        // 造不一致：第 0 步草稿改成"q 支撑外"的 token（候选集外、且在词表内）
+        let bogus = cand.iter().max().copied().unwrap() + 1000;
+        let mut drafts = q.drafts().to_vec();
+        drafts[0] = bogus;
+        // ① 不修 ⇒ 必须响亮报错（就是现场那条）
+        let mut hist = Vec::new();
+        let err = accept_rejection_sparse(&p_rows, &drafts, depth, &q, &mut hist, 7, 0)
+            .expect_err("q=0 必须报错（否则门是虚设的）");
+        let msg = format!("{err}");
+        assert!(msg.contains("不同源"), "错误信息要点名同源:{msg}");
+        assert!(msg.contains(&bogus.to_string()), "错误信息要点名草稿 id:{msg}");
+        // ② 按 round.rs 的处置自愈（该步退化 one-hot）⇒ 不再报错且**仍然精确**
+        q.force_one_hot(0, bogus);
+        assert!(q.first_unsupported().is_none(), "自愈后必须自洽");
+        // 目标分布归一化基准（emitted[0] 的理论分布 = p_rows[0] 归一化）
+        let z: f32 = p_rows[0].iter().map(|(_, p)| *p).sum();
+        let mut cnt = std::collections::HashMap::<u32, usize>::new();
+        let n = 20_000usize;
+        for s in 0..n as u64 {
+            let mut h = Vec::new();
+            let (m, emitted, _) = accept_rejection_sparse(
+                &p_rows,
+                q.drafts(),
+                depth,
+                &q,
+                &mut h,
+                s.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                s as usize,
+            )
+            .expect("修复后不得报错");
+            assert_eq!(m, 0, "q 在 p 支撑上无质量 ⇒ 第 0 步必拒");
+            assert_ne!(emitted[0], bogus, "correction 不得吐出 q 的 one-hot 顶点");
+            *cnt.entry(emitted[0]).or_default() += 1;
+        }
+        for (tok, p) in &p_rows[0] {
+            let want = p / z;
+            let got = *cnt.get(tok).unwrap_or(&0) as f32 / n as f32;
+            assert!(
+                (got - want).abs() < 0.03,
+                "token {tok}: got {got:.4} want {want:.4}（修复后拒绝采样必须回到 p）"
+            );
         }
     }
 
