@@ -776,6 +776,41 @@ pub fn collect_metrics(filter: &MetricsFilter) -> Vec<TagReport> {
     STORE.get().map(|s| s.collect(filter)).unwrap_or_default()
 }
 
+/// **一次性路径的分级汇总**(装载/装配;单行 info,按总耗时降序)。
+///
+/// 为什么不是 [`query_metrics`]:那张表是 `log_debug!`(逐行 10 列),
+/// 装一次模就沉在 debug 里读不到。装载速度要能和别的 build 对拍 ⇒
+/// info 级单行:`[load.*] 共 N 条 / Σ… ‖ mat.f16=301×6.2s · htod=…`。
+/// 记账口径 = 各 tag 的 `total`(含重复计;层级关系靠 tag 前缀自己读)。
+pub fn log_top_info(prefix: &str, limit: usize) {
+    let mut reports = collect_metrics(&MetricsFilter::new().tag_prefix(prefix));
+    if reports.is_empty() {
+        return;
+    }
+    reports.sort_by(|a, b| b.total.cmp(&a.total));
+    let body: Vec<String> = reports
+        .iter()
+        .take(limit)
+        .map(|r| {
+            format!(
+                "{}={}×{}",
+                r.tag.trim_start_matches(prefix),
+                r.count,
+                fmt_dur(r.total)
+            )
+        })
+        .collect();
+    let sum: Duration = reports.iter().map(|r| r.total).sum();
+    crate::log_info!(
+        "metrics",
+        "[{}*] 共 {} 条 / Σ{} ‖ {}",
+        prefix,
+        reports.len(),
+        fmt_dur(sum),
+        body.join(" · ")
+    );
+}
+
 /// query_metrics:收集 + **打印**符合条件的信息,返回报告(程序化消费)
 pub fn query_metrics(filter: &MetricsFilter) -> Vec<TagReport> {
     let reports = collect_metrics(filter);

@@ -1598,6 +1598,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         owl_shared::metrics::query_metrics(
             &owl_shared::metrics::MetricsFilter::new().tag_prefix("load."),
         );
+        owl_shared::metrics::log_top_info("load.", 20);
         let model: Arc<dyn CausalModel> = Arc::new(qmodel);
         // **MTP 头事实**（2026-12-13 W15d 立案）：本 GGUF 的 `blk.40.nextn.*`
         // 就是 MTP 草稿层（`Qwen4GgufSource::mtp_layers() > 0`），但**草稿面还没接**
@@ -1804,6 +1805,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         owl_shared::metrics::query_metrics(
             &owl_shared::metrics::MetricsFilter::new().tag_prefix("load."),
         );
+        owl_shared::metrics::log_top_info("load.", 20);
         Ok(out)
     }
 }
