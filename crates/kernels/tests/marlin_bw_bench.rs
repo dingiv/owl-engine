@@ -1292,3 +1292,142 @@ fn marlin_a8_decode_shapes_bandwidth() {
         }
     }
 }
+
+/// **线程档扫描（2026-12-17）**：27B 四形状 × m=7 × (thread_k, thread_n) 组合。
+///
+/// 动机：nsys 上 verify 每轮 marlin 11.43ms（≈604 GB/s = 3080 峰的 79%），
+/// 而 `marlin_bandwidth_27b_shapes` 单核冷态显示 n 小的形状只有 73%（5120×6144）、
+/// 大的 87%（34816×5120）。怀疑是 **thread_n=128 ⇒ n/thread_n=40 CTA < 68 SM**
+/// 的波量化。本台子用 `gemm_v2_awq_w4a8_cfg_raw` 显式扫档，给生产侧选档提供判据。
+#[ignore = "bench: marlin W4A8 thread 档扫描（27B 形状）"]
+#[test]
+fn marlin_27b_thread_cfg_sweep() {
+    let Some(dev) = owl_cuda::test_device_ordinal_opt() else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(dev).expect("ctx");
+    ctx.bind_to_thread().unwrap();
+    let stream = ctx.default_stream();
+
+    let shapes: &[(usize, usize, &str)] = &[
+        (34816, 5120, "mlp gate+up"),
+        (5120, 17408, "mlp down"),
+        (16384, 5120, "gdn in_qkvz"),
+        (5120, 6144, "gdn out_proj"),
+    ];
+    // (thread_k, thread_n, num_threads) —— 合法组合按 host 侧表 + 实例化表
+    let cfgs: &[(i32, i32, usize)] = &[
+        (-1, -1, 0),      // auto（生产口径）
+        (64, 128, 128),
+        (128, 128, 256),
+        (128, 64, 128),
+        (64, 64, 128),
+    ];
+    const M: usize = 7;
+    let gbs_peak = 760.0f64; // 3080 HBM 规格峰值
+    println!(
+        "{:>15} {:>10} {:>10} {:>12} {:>9} {:>7}",
+        "shape", "th_k", "th_n", "µs/launch", "GB/s", "%760"
+    );
+    for &(n, k, tag) in shapes {
+        for &(tk, tn, threads) in cfgs {
+            let (us, gbs) = bench_shape_a8_cfg(&ctx, &stream, n, k, M, tk, tn, threads);
+            println!(
+                "{:>15} {:>10} {:>10} {:>12.1} {:>9.1} {:>6.1}%",
+                tag,
+                tk,
+                tn,
+                us,
+                gbs,
+                gbs / gbs_peak * 100.0
+            );
+        }
+    }
+}
+
+/// 单形状单 m 计时（显式 thread 档；事件计时 ITERS 发取均值）
+fn bench_shape_a8_cfg(
+    ctx: &std::sync::Arc<CudaContext>,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    n: usize,
+    k: usize,
+    m: usize,
+    thread_k: i32,
+    thread_n: i32,
+    num_threads: usize,
+) -> (f64, f64) {
+    let _ = num_threads; // 档表由 host 侧按 (thread_k, thread_n) 反查，不在此入参
+    let a_h: Vec<i8> = vec![1i8; m * k];
+    let as_h: Vec<f32> = vec![1.0f32; m];
+    let b_h: Vec<i32> = vec![0x2222_2222_i32; (k / 8) * n];
+    let c_h: Vec<u16> = vec![0u16; m * n];
+    let s_h: Vec<u16> = vec![0x0100u16; (k / G as usize) * n];
+    let z_h: Vec<i32> = vec![0_i32; (k / G as usize) * (n / 8) + 16];
+    let ws_len = owl_kernels::family::marlin::v2_workspace_len(n);
+    let ws_h: Vec<i32> = vec![0_i32; ws_len];
+
+    let (mut a, mut asd, mut b, mut c, mut s, mut z, mut ws);
+    unsafe {
+        a = stream.alloc::<i8>(a_h.len()).unwrap();
+        asd = stream.alloc::<f32>(as_h.len()).unwrap();
+        b = stream.alloc::<i32>(b_h.len()).unwrap();
+        c = stream.alloc::<u16>(c_h.len()).unwrap();
+        s = stream.alloc::<u16>(s_h.len()).unwrap();
+        z = stream.alloc::<i32>(z_h.len()).unwrap();
+        ws = stream.alloc::<i32>(ws_h.len()).unwrap();
+    }
+    stream.memcpy_htod(&a_h, &mut a).unwrap();
+    stream.memcpy_htod(&as_h, &mut asd).unwrap();
+    stream.memcpy_htod(&b_h, &mut b).unwrap();
+    stream.memcpy_htod(&c_h, &mut c).unwrap();
+    stream.memcpy_htod(&s_h, &mut s).unwrap();
+    stream.memcpy_htod(&z_h, &mut z).unwrap();
+    stream.memcpy_htod(&ws_h, &mut ws).unwrap();
+
+    let (a_p, _) = a.device_ptr(stream);
+    let (as_p, _) = asd.device_ptr(stream);
+    let (b_p, _) = b.device_ptr(stream);
+    let (c_p, _) = c.device_ptr(stream);
+    let (s_p, _) = s.device_ptr(stream);
+    let (z_p, _) = z.device_ptr(stream);
+    let (ws_p, _) = ws.device_ptr(stream);
+    let cu_stream = stream.cu_stream() as usize;
+
+    let launch = |a_p, as_p, b_p, c_p, s_p, z_p, ws_p| unsafe {
+        let e = owl_kernels::family::marlin::gemm_v2_awq_w4a8_cfg_raw(
+            a_p as *const i8,
+            b_p as *const i32,
+            c_p as *mut u16,
+            s_p as *const u16,
+            z_p as *const i32,
+            as_p as *const f32,
+            m as i32,
+            n as i32,
+            k as i32,
+            ws_p as *mut i32,
+            G,
+            ctx.ordinal() as i32,
+            cu_stream,
+            thread_k,
+            thread_n,
+        );
+        if let Err(c) = e {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| println!("  [cfg err] th=({thread_k},{thread_n}) → err {c}"));
+        }
+    };
+    const ITERS: usize = 30;
+    for _ in 0..5 {
+        launch(a_p, as_p, b_p, c_p, s_p, z_p, ws_p);
+    }
+    stream.synchronize().unwrap();
+    let t0 = std::time::Instant::now();
+    for _ in 0..ITERS {
+        launch(a_p, as_p, b_p, c_p, s_p, z_p, ws_p);
+    }
+    stream.synchronize().unwrap();
+    let us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+    let bytes = (n * k / 2 + (k / G as usize) * n * 2 + m * k + m * n * 2) as f64;
+    (us, bytes / (us * 1e-6) / 1e9)
+}

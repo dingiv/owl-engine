@@ -1,6 +1,16 @@
 # ── 双 3080 20G / TP2 / Qwen3.8-27B AWQ-INT4 ─────────────────────────────
 #
-# 目标：262144 上下文 + 视觉 + 前缀缓存 + DFlash2 d5 同时可用。
+# 目标：24 万上下文 + 视觉 + 前缀缓存 + DFlash2 **d6** 同时可用。
+#
+# **2026-12-17 实测（本机双 3080 / nsys 逐核账）**：
+#   · DFlash2 depth 6 比 d5 快 **+45%**（145 vs 94~100 t/s，同窗口四次 A/B，
+#     两个 depth 各自复跑差 ≤0.4%）：verify 20.2 vs 25.0ms，AL 3.72 vs 3.20；
+#     d7/d8 无收益（AL 持平而 verify 行成本线性涨：27.6 / 35.5ms）。
+#     两个 depth 的贪心输出**逐位相同**（4 条 prompt sha256 全等）。
+#   · d6 需要 `cuda.capture_slab_mb = 112`（96 爆：`owl_gdn_recurrence_varlen_gqa`
+#     要多 128KiB）；slab 占池 ⇒ 262144 ctx 装不下，取 245760（−6%）。
+#   · `prefill_chunk` **必须 2048**：1024 下 prefill 2371 → **492 t/s**（−79%，
+#     14k prompt 5.9s → 28.3s），别再往下砍。
 # 形状：W4A8 主干 · INT8 KV · TP2 + 词表切分 · eager prefill + FI 图 decode。
 #
 # 满池姿态（2026-11-18 现场实测）：
@@ -37,15 +47,23 @@ tp_vocab_split = true
 
 [model]
 path = "../models/bytkim/Qwen3.8-27B-pi-AWQ-INT4"
-# W4A8：SM86 INT8 张量核，prefill 显著快于 W4A16
+# W4A8：SM86 INT8 张量核，prefill 显著快于 W4A16。
+#
+# **w4a16 档（2026-12-17 实测，按需切换）**：decode 更快、prefill 更慢
+#   · decode：verify 19.3 vs 20.5 ms、AL 3.83 vs 3.72 ⇒ **155 vs 144 t/s（+7.6%）**
+#     —— 省掉每轮 288 发 `owl_quant_int8_row_f16`（0.80ms，全是 launch 开销）；
+#   · prefill：14k prompt **1570 vs 2360 t/s（−33%）**（f16 MMA 对 int8 MMA）；
+#   · 两档都不改权重（同一 AWQ 检查点），只改激活精度 ⇒ 输出量级等价（见 gate 记录）。
+# 长 prompt/agent 场景保持 w4a8；纯 decode 吞吐优先时改成 w4a16。
 quant = "w4a8"
 
 [runtime]
 admission_on_full = "reject"
 # TTFT 超期只告警、不强停（2026-11-18 用户裁决；长会话偶发慢边界不打断 agent）
 ttft_on_expire = "warn"
-# 模型 native 上限；再高需要 YaRN
-max_context_length = 262144
+# 模型 native 上限 262144；本档取 245760 —— d6 的图 slab 112MiB 占走池之后
+# 262144 + prefill 瞬态（45504 tok）装不下（cap ≈ 298k < 307648）。
+max_context_length = 245760
 max_concurrency = 2
 # 20G 卡的稳定点；2048 会撞 scratch 预算
 prefill_chunk = 2048
@@ -72,6 +90,10 @@ verify_arm = "owlv2"
 [spec]
 # TP2 草稿族放行
 tp_draft = true
+# **depth 6（2026-12-17 实测胜出）**：覆盖 `parts/feature/dflash2-27b-d5.toml` 的 d5。
+# 相对 d5：round 25.6 vs 33.2ms、verify 20.2 vs 25.0ms、AL 3.72 vs 3.2 ⇒ 145 vs 95 t/s。
+# 贪心输出与 d5 逐位相同；d7/d8 反而更慢（行成本涨、AL 不涨）。
+depth = 6
 # DFlash2 d5（2026-12-01 双 3080 实测）：24k/60k/120k/200k 单流采样与贪心
 # 均优于 d7（d7 的 verify 多 25%，20G 卡上净亏）；同档也兼容 c2。
 # d5 片段在 d7 之后覆盖 depth=5，draft_path 保持同一份 W4A16 草稿。
@@ -104,3 +126,7 @@ snap_tail_keep = 6
 
 [vision]
 image_evict = true
+
+[cuda]
+# d6 图定尺（2026-12-17）：96MiB 爆、112MiB 余量；总图 ≈ 4×slab + 34MiB。
+capture_slab_mb = 112
