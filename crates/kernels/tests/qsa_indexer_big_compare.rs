@@ -98,7 +98,11 @@ fn launch(
             .arg(&valp)
             .launch(LaunchConfig {
                 grid_dim: (T as u32, 1, 1),
-                block_dim: (1024, 1, 1),
+                // big 核 `__launch_bounds__(1024)` 且 73.7KB 动态 smem：
+                // 1024 线程档在 nvrtc 下会占 65 regs/线程 ⇒ 65×1024 > 64K 寄存器
+                // ⇒ CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES（2026-12-19 修，之前这条门**发不出去**）。
+                // 512 线程档同语义（核内全部 loop 都按 blockDim 跨步），门从此真跑。
+                block_dim: (512, 1, 1),
                 shared_mem_bytes: smem,
             })
             .expect("launch qsa indexer");

@@ -1337,34 +1337,55 @@ __device__ __forceinline__ void qsa_indexer_select_paged_big_body(
     // ── 收尾：精确 top-k（已按 score desc/g asc 排好）、按参考语义展开 ──
     const int keep = qsa_big_select_topk(cs, ci, ncand, gb, tmp_s, tmp_i);
 
-    if (tid == 0) {
-        const int pos = logical_pos[t];
-        int out_pos = 0;
-        const int tail = compress - 1;
-        const int fill_to = (W > tail) ? (W - tail) : 0;
-        for (int s = 0; s < keep && out_pos < fill_to; ++s) {
-            const int g = ci[s];
-            for (int j = 0; j < compress && out_pos < fill_to; ++j) {
-                const int idx = g * compress + j;
-                selection[t * W + out_pos++] = (idx <= pos) ? idx : -1;
-            }
+    // **展开 + 计数并行化**（2026-12-19）：原来整段是 `tid==0` 的串行 O(W)
+    // 循环（展开 keep·compress 项 + 全行 `>=0` 普查）—— ncu 实测 3 CTA 档 42 µs /
+    // 512 CTA 档 130 µs、SM 占用仅 5~16%，主成本就是单线程逐项读写整行
+    // `selection[t*W..]`（W = budget+compress-1 ≈ 2k 次无缓存全局访问）。
+    // 现在按候选下标 `s` 并行（每线程一段 compress 项），-1 填充与尾段同法并行;
+    // 每个下标的值与原串行版逐位相同（只是写出者变了），valid 是整数计数。
+    // ⚠️ 必须避开 `o/compress`（compress 是运行期值 ⇒ 除法要 20+ 指令，会把
+    //    1024 线程档的寄存器顶破 64/线程 ⇒ CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES）。
+    __shared__ int s_nv;
+    if (tid == 0) s_nv = 0;
+    __syncthreads();  // ci[] 已由 select_topk 尾屏障排好序；同时给 s_nv 归零立屏障
+    const int pos = logical_pos[t];
+    const int tail = compress - 1;
+    const int fill_to = (W > tail) ? (W - tail) : 0;
+    const int n_sel = min(keep * compress, fill_to);
+    const int nt = (int)blockDim.x;
+    const long long row_base = (long long)t * W;
+    int nv_local = 0;
+    for (int s = tid; s < keep; s += nt) {
+        const int g = ci[s];
+        const int base = g * compress;
+        const int o0 = s * compress;
+        for (int j = 0; j < compress; ++j) {
+            const int o = o0 + j;
+            if (o >= n_sel) break;
+            const int idx = base + j;
+            const int v = (idx <= pos) ? idx : -1;
+            selection[row_base + o] = v;
+            if (v >= 0) ++nv_local;
         }
-        while (out_pos < fill_to) {
-            selection[t * W + out_pos++] = -1;
-        }
-        const int complete = (pos + 1) / compress;
-        for (int j = 0; j < compress - 1 && out_pos < W; ++j) {
-            const int idx = complete * compress + j;
-            selection[t * W + out_pos++] = (idx <= pos) ? idx : -1;
-        }
-        int nv = 0;
-        for (int i = 0; i < W; ++i) {
-            if (selection[t * W + i] >= 0) {
-                ++nv;
-            }
-        }
-        valid[t] = nv;
     }
+    for (int o = n_sel + tid; o < fill_to; o += nt) {
+        selection[row_base + o] = -1;
+    }
+    const int complete = (pos + 1) / compress;
+    for (int o = fill_to + tid; o < W; o += nt) {
+        const int idx = complete * compress + (o - fill_to);
+        const int v = (idx <= pos) ? idx : -1;
+        selection[row_base + o] = v;
+        if (v >= 0) ++nv_local;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        nv_local += __shfl_down_sync(0xffffffffu, nv_local, off);
+    }
+    if (lane == 0) atomicAdd(&s_nv, nv_local);
+    __syncthreads();
+    if (tid == 0) valid[t] = s_nv;
+
 }
 
 extern "C" __global__ void __launch_bounds__(1024) owl_qsa_indexer_select_paged_split_f16(
