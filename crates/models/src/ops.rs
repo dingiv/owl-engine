@@ -66,6 +66,8 @@ pub enum SemanticKernel {
     /// NVFP4 **装载期权重打包**(源 `f16/bf16` 直上卡 → `q`+`sf`+`g`;与 AWQ
     /// `ct_repack` 同律 —— 装载域重排也走「按名选核」,不另起执行面)
     NvFp4PackWeight,
+    /// **AWQ(int4 g32) → f16 反量化**（装载期；三件在手、目标块就地成型）
+    AwqDequantU4G32F16,
 
     // ---- comm.*(TP2 S4:allreduce 的语义面;家族臂)----
     /// AR stage:本端 payload → 本端 staging slot(发布 produced)
@@ -665,6 +667,7 @@ impl SemanticKernel {
             SemanticKernel::GdnScalarDelta => "gdn.scalar_delta",
             SemanticKernel::NvFp4Gemm => "nvfp4.gemm",
             SemanticKernel::NvFp4PackWeight => "nvfp4.pack_weight",
+            SemanticKernel::AwqDequantU4G32F16 => "elems.awq_dequant_u4_g32_f16",
             SemanticKernel::CommArStage => "comm.ar_stage",
             SemanticKernel::CommArReduce => "comm.ar_reduce",
             SemanticKernel::Sigmoid => "ops.sigmoid",

@@ -922,6 +922,24 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
                 }
             }
         }
+        // **AWQ 设备反量化臂**（2026-12-19）：`{base}.weight`(F16) 且源能给
+        // 三件 ⇒ 上传 packed/scales/zp + 发核,跳过 host 物化
+        // （Qwen4-AWQ 41 档该相 7.3 s → 预期 <0.3 s）。
+        if dev_awq && w.dtype == crate::contract::Dtype::F16 {
+            if let Some(entry) = load_awq_dev_dequant(face, w, src, n, tap, verify)
+                .await
+                .map_err(|e| key_context(&w.key, e))?
+            {
+                w.sink.deliver(crate::contract::Bytes::new(
+                    entry.block.id,
+                    n,
+                    w.dtype,
+                    w.shape.len() as u8,
+                ));
+                manifest.push(entry);
+                continue;
+            }
+        }
         // **NVFP4 打包臂**(2026-10-28,P2):一源二槽 + host 标量 —— 产出与
         // 交付都在臂内(它一次产两个 `LoadEntry`,套不进下面"单 entry"的形状)
         if let Layout::NvFp4Weight { rows, cols } = w.layout {
@@ -1051,6 +1069,145 @@ pub async fn verify_loaded<D: DeviceClient>(
 
 /// 直接臂(主路径):设备块 → [pinned 租约 → 源直写字节 → DMA] × N 块。
 /// 大张量自动多块,每 4 块排空一次(租约回池,码头零 churn)。
+/// **AWQ 设备反量化臂**（2026-12-19）：`{base}.weight`(F16) 由三件在设备上现算。
+///
+/// 病根：`load.mat.f16` 在 host 上把每个稠密件的 int4 反解成 f16（Qwen4-AWQ
+/// 41 档 7.3 s / 300 键，占 `eval_load` 58%）。本臂把同一份算术搬到 GPU：
+///
+/// ```text
+/// 上传 packed(u32, 只有 f16 一半字节) + scales(f32) + zp(u32)
+///   → owl_awq_dequant_u4_g32_f16 → 目标 F16 块就地成型
+/// ```
+///
+/// 与 CPU 参考**逐位相同**（台子 `awq_dequant_bench` 逐位差 0；
+/// `__float2half_rn` = `half::f16::from_f32` 的 ties-even）。
+///
+/// 返回 `Ok(None)` = 本源不提供三件（F16 直通 / 非 g32 / 分片档）⇒ 调用方走原路。
+async fn load_awq_dev_dequant<D: DeviceClient, S: WeightSource + ?Sized>(
+    face: &mut D,
+    w: &crate::module::Want,
+    src: &S,
+    n: usize,
+    tap: Option<&Mutex<Box<dyn LoadTap>>>,
+    verify: bool,
+) -> Result<Option<LoadEntry>, ModelError> {
+    use crate::contract::{Arg, Dtype as Cdt, KernelSource, LaunchMsg};
+
+    let Some(base) = w.key.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let parts = src.awq_u4_g32_parts(base)?;
+    let Some(parts) = parts else {
+        return Ok(None);
+    };
+    let (rows, k) = (parts.out_rows, parts.k);
+    // 形状不自洽（分片/声明不符）⇒ 不冒险，走原路（原路有源级对账门）
+    if rows.checked_mul(k) != Some(n) || k % 32 != 0 || rows % 8 != 0 {
+        return Ok(None);
+    }
+    // verify（整块回读校验和）与设备臂不兼容（产物不经过 host 字节）⇒ 走原路
+    if verify {
+        return Ok(None);
+    }
+    let mut probe = KeyProbe::start(tap, &w.key, n * 2);
+    let out = {
+        let _s = probe.span("out_alloc");
+        face.alloc_uninit(Cdt::F16, n, &format!("wt.{}", w.key))
+            .await
+            .map_err(|e| key_context(&w.key, e))?
+    };
+    let (pk, sc, zp) = {
+        let _s = probe.span("htod");
+        let pk = face
+            .alloc_uninit(Cdt::U32, rows * (k / 8), &format!("awq.pk.{}", base))
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        face.htod_borrowed_async(&pk, 0, parts.packed)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        // 尺度转 f32（只占权重的 1/64；bf16/f16 → f32）
+        let scales_f32 = if parts.scales_f16 {
+            parts
+                .scales
+                .chunks_exact(2)
+                .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                .collect::<Vec<f32>>()
+        } else {
+            parts
+                .scales
+                .chunks_exact(2)
+                .map(|c| half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+                .collect::<Vec<f32>>()
+        };
+        let bytes: Vec<u8> = scales_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sc = face
+            .htod_async(Cdt::F32, &vec![rows * (k / 32)], &bytes, &format!("awq.sc.{}", base))
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        let zp = face
+            .alloc_uninit(Cdt::U32, (rows / 8) * (k / 32), &format!("awq.zp.{}", base))
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        face.htod_borrowed_async(&zp, 0, parts.zp)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        (pk, sc, zp)
+    };
+    {
+        let _s = probe.span("launch");
+        let env = face
+            .op_env()
+            .ok_or_else(|| ModelError::Msg(format!("Weight '{}': 设备反量化需 GPU 环境", w.key)))?;
+        let pick = owl_kernels::driver::resolve(owl_kernels::driver::OpReq {
+            op: crate::ops::SemanticKernel::AwqDequantU4G32F16.op_id(),
+            env: &env,
+            dt: owl_kernels::driver::DType::U32,
+            shapes: &[vec![rows, k]],
+            aux: &[rows, k],
+            scalars: &[],
+        });
+        let msg = LaunchMsg {
+            kernel: KernelSource {
+                name: pick.name.to_string(),
+                source: crate::kernel::source(pick.name).to_string(),
+            },
+            // 槽序 = 核签名（输出恒末位）：packed / scales / zp / out_rows / k / out
+            args: vec![
+                Arg::block(pk.id, Cdt::U32, 2),
+                Arg::block(sc.id, Cdt::F32, 2),
+                Arg::block(zp.id, Cdt::U32, 2),
+                Arg::U64(rows as u64),
+                Arg::U64(k as u64),
+                Arg::block(out.id, Cdt::F16, 2),
+            ],
+            grid: pick.shape.grid,
+            block: pick.shape.block,
+            shared_mem: pick.shape.smem,
+            out_elems: n * 2,
+        };
+        face.launch(msg)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+    }
+    // 中间三件在核落地后释放（`sync` = 本键的一次栅栏；核本身几十 µs）
+    {
+        let _s = probe.span("free");
+        face.sync().await.map_err(|e| key_context(&w.key, e))?;
+        face.free(&[pk.id, sc.id, zp.id])
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+    }
+    probe.done();
+    Ok(Some(LoadEntry {
+        key: w.key.clone(),
+        dtype: w.dtype,
+        shape: w.shape.clone(),
+        layout: w.layout,
+        block: crate::contract::Bytes::new(out.id, n, w.dtype, w.shape.len() as u8),
+        csum: 0,
+    }))
+}
+
 async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
     face: &mut D,
     w: &crate::module::Want,

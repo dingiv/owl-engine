@@ -479,6 +479,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "attn.naive_decode" => attn::naive_decode(dt),
         "attn.gate_mul" => attn::gate_mul(dt),
         "attn.head_gate_expand" => attn::head_gate_expand(dt),
+        // AWQ 装载期反量化：aux = [out_rows, k]（grid = ceil(out_rows*k/8, 256)）
+        "elems.awq_dequant_u4_g32_f16" => elems::awq_dequant_u4_g32_f16(ax(0), ax(1)),
         "elems.gemv_dual" => {
             // aux = [rows_b, rows_a, cols, tokens]
             elems::gemv_dual(dt, ax(0), ax(1), ax(2), ax(3))
@@ -4376,6 +4378,18 @@ pub mod elems {
     /// 刀3a'(2026-10-04):双权 GEMV 单发(b/a 投影;warp-per-row,
     /// half2 主路 + fp32 累加;decode m=1 专用)。grid (ceil(rows/4), m)
     /// × block 128(4 warp/块 = 4 行/块)。
+    /// **AWQ 装载期反量化**（2026-12-19）：`packed u32[out,k/8] + scales f32[out,k/32]
+    /// + zp u32[out/8,k/32] → f16[out,k]`。一个线程解一个 u32 词（8 元素）。
+    pub fn awq_dequant_u4_g32_f16(rows: usize, k: usize) -> KernelPick {
+        assert!(k % 32 == 0, "awq_dequant: k 必须是 32 的倍数（g32），得 {k}");
+        let words = (rows * (k / 8)) as u64;
+        KernelPick::of::<crate::ops::elems::AwqDequantU4G32F16>(Shape {
+            grid: (words.div_ceil(256) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     pub fn gemv_dual(
         dt: DType,
         rows_b: usize,

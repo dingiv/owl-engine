@@ -464,6 +464,27 @@ impl KernelSpec for Topk16F16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_awq_dequant_u4_g32_f16` —— AWQ(int4 g32 asym) → f16（装载期反量化上卡）
+pub struct AwqDequantU4G32F16;
+
+#[kernel_tags("dom.load", "phase.load")]
+impl KernelSpec for AwqDequantU4G32F16 {
+    const ENTRY: &'static str = "owl_awq_dequant_u4_g32_f16";
+    const SRC: &'static str = "cu/elems/awq_dequant.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("packed", Dtype::U32, 2),
+        Param::t_in("scales", Dtype::F32, 2),
+        Param::t_in("zp", Dtype::U32, 2),
+        Param::sz("out_rows"),
+        Param::sz("k"),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static AWQ_DEQUANT_U4_G32_F16: KernelMeta = meta_of::<AwqDequantU4G32F16>();
 pub static NARROW_STRIDED_F16: KernelMeta = meta_of::<NarrowStridedF16>();
 pub static GEMV_DUAL_F16: KernelMeta = meta_of::<GemvDualF16>();
 pub static GEMV_I8W_F16: KernelMeta = meta_of::<GemvI8wF16>();
