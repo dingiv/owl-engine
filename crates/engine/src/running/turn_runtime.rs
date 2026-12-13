@@ -200,7 +200,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         if let Err(e) = self.memory.release_turn_snaps(&mut self.device, act.id) {
             owl_shared::log_warn!("snap", "turn {} 中断:释放快照 pin 失败: {e}", act.id);
         }
-        self.memory.audit_snapshot_invariants(&self.device);
+        self.memory.audit_snapshot_invariants(&mut self.device);
         // **VLM turn 域 merged 根块显式归还**：它跨 chunk 存活（
         // `drain_turn_stale` keep），但 turn 结束必须自己还；否则 N4 每张图
         // 都会告警 2 块（vlm.merged.copy/peer）。缓存块 Owner::Cache 不动。
@@ -472,7 +472,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         )?;
         // A3：会话账已收口，释放本 turn 的快照硬 pin（最后一个 holder 才清内容）。
         self.memory.release_turn_snaps(&mut self.device, act.id)?;
-        self.memory.audit_snapshot_invariants(&self.device);
+        self.memory.audit_snapshot_invariants(&mut self.device);
         // 链登记 / 盘索引 / 表释放 / GDN 行 / 归属下行 / N4 全部由
         // `StoreHook::Release(TurnEnd)` 统一执行（Phase 3）。
         // VLM merged 是 turn 域块（无 Drop）；必须在 N4 前逐 rank 归还。

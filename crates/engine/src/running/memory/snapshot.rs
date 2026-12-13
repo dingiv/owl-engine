@@ -332,10 +332,20 @@ impl Memory {
         out
     }
 
-    /// A5 对账日志口：不一致只 WARN + 指标，不改变 turn 结果。
+    /// A5 对账 + **配对收口**（2026-12-20）。
+    ///
+    /// 旧行为：不一致只 WARN + 指标，不改 turn。问题在**孤儿快照**这一项：
+    /// 快照在账、它的 KV 边界已不在树/盘 ⇒ 按成对律**永不可召回**，却仍占着
+    /// 设备快照槽。而 store 的对账（`reconcile_snapshot_layers(drop_unpaired)`）
+    /// 对 `Tier::Gpu` 明确写着"设备槽的最终释放归 engine" —— engine 这边
+    /// **从来没人清** ⇒ 孤儿越积越多、把槽位逼满（实测一次 boot 26,490 项、
+    /// `快照槽挤兑 ⇒ 强制丢弃旧快照` 224 次，正是这堆孤儿在挤别人的快照）。
+    ///
+    /// 现在按成对律真清：Host/Disk 先交给 store 对账（它负责卸载内容/出账），
+    /// 然后 engine 自己按层清剩余孤儿（设备槽 → `snap_clear_slot` 两 rank + 出账）。
     pub(crate) fn audit_snapshot_invariants<D: owl_iface::contract::DeviceClient>(
-        &self,
-        device: &crate::running::DeviceSet<D>,
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
     ) {
         let issues = self.check_snapshot_invariants(device);
         if issues.is_empty() {
@@ -360,6 +370,45 @@ impl Memory {
                 .collect::<Vec<_>>()
                 .join(" ｜ ")
         );
+        // ── 收口 ──
+        // ① Host/Disk 层：store 自己会卸载内容并出账（`drop_unpaired=true`）。
+        let mut dropped = 0usize;
+        match self.bank.reconcile_snapshot_layers(true) {
+            Ok((_repaired, fixed)) => dropped += fixed,
+            Err(e) => owl_shared::log_warn!("store", "孤儿快照对账（宿主/盘）失败: {e}"),
+        }
+        // ② 设备层：槽归 engine —— 先清两 rank 的槽，再出账（顺序不可反：
+        //    出账后 `snap_slot_of` 就查不到槽了，槽会永久泄漏）。
+        for (key, tier) in self.bank.snap_orphans() {
+            if tier != owl_store::Tier::Gpu {
+                continue;
+            }
+            if let Some(slot) = device.dev.pool.snap_slot_of(key) {
+                device.dev.pool.snap_clear_slot(slot);
+                if let Some(pr) = device.peer.as_mut() {
+                    pr.pool.snap_clear_slot(slot);
+                }
+            }
+            match self.bank.drop_snap_key(key) {
+                Ok(drop) => {
+                    // store 已出账；盘上文件的删除归磁盘 I/O 面（下个安全点 unlink）
+                    if let Some(path) = drop.disk_path {
+                        self.host.enqueue_unlink(path);
+                    }
+                    dropped += 1;
+                }
+                Err(e) => owl_shared::log_warn!("store", "孤儿快照 {key:?} 出账失败: {e}"),
+            }
+        }
+        if dropped > 0 {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("store.snap.orphan_dropped", dropped as u64, file!(), line!());
+            });
+            owl_shared::log_info!(
+                "store",
+                "孤儿快照收口：清 {dropped} 项（KV 边界已丢 ⇒ 按成对律不可召回；旧实现只报警不清，占槽挤池）"
+            );
+        }
     }
 
     /// **释放会话快照引用**（A2）：最后一个 holder 才清内容。

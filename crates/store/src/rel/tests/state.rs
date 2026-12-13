@@ -911,6 +911,53 @@ fn snap_kv_pair_queries_both_directions_and_reports_orphans() {
     );
 }
 
+/// **孤儿快照清单**（2026-12-20 收口门）：配对律的另一半 —— 快照活过 KV 边界时
+/// 必须能被**枚举出来**，否则 engine 侧永远收不到"该清谁"（旧实现：store 的
+/// `reconcile_snapshot_layers(true)` 对 `Tier::Gpu` 明确"设备槽归 engine"，
+/// 而 engine 从没清过 ⇒ 一次 boot 实测 26,490 项、`快照槽挤兑` 224 次）。
+#[test]
+fn snap_orphans_lists_unpaired_gpu_and_disk() {
+    let mut r = rel(1);
+    // ① 成对：真登记一条 KV 链（边界块进设备树）+ 快照在 Gpu 层 ⇒ 不是孤儿
+    let tokens = toks(32);
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, tokens.len())
+        .expect("块表");
+    r.register_chain(&tokens, &table).expect("登记链");
+    r.release_table(&mut table).expect("归还");
+    let boundary = r.leg.tail_hash(&tokens, 1).expect("边界身份");
+    let paired = SnapKey::at_boundary(boundary);
+    r.snapshot
+        .state
+        .register_snap(paired, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
+    // ② 孤儿：边界不存在 + 快照在 Gpu 层
+    let orphan_gpu = SnapKey::at_boundary(ChainHash::new(0x0BAD_0001));
+    r.snapshot
+        .state
+        .register_snap(orphan_gpu, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
+    // ③ 孤儿：边界不存在 + 快照在 Disk 层
+    let orphan_disk = SnapKey::at_boundary(ChainHash::new(0x0BAD_0002));
+    r.snapshot
+        .state
+        .register_snap(orphan_disk, BLOCK_BYTES, Tier::Disk, SnapDurability::Durable);
+
+    let mut got: Vec<(SnapKey, Tier)> = r.snap_orphans();
+    got.sort_by_key(|(k, _)| format!("{k:?}"));
+    assert_eq!(got.len(), 2, "只该列出两个孤儿，成对的那个不能进: {got:?}");
+    let keys: Vec<SnapKey> = got.iter().map(|(k, _)| *k).collect();
+    assert!(keys.contains(&orphan_gpu), "设备层孤儿必须在清单里");
+    assert!(keys.contains(&orphan_disk), "盘层孤儿必须在清单里");
+    assert!(
+        !keys.contains(&paired),
+        "成对快照不是孤儿（否则收口会误删可用状态）"
+    );
+    // 层信息必须带出（engine 按层清：设备槽 vs 盘文件）
+    assert_eq!(
+        got.iter().find(|(k, _)| *k == orphan_gpu).map(|(_, t)| *t),
+        Some(Tier::Gpu)
+    );
+}
+
 /// **配对优先于层修复**：边界 KV 已不在树/盘时，Host 快照必须整体出账。
 #[test]
 fn reconcile_drops_unpaired_host_snapshot() {

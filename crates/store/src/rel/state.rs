@@ -254,6 +254,21 @@ impl Rel {
         Ok(Some(crate::rel::SnapKvPair { snap_tier, kv }))
     }
 
+    /// **孤儿快照清单**（2026-12-20 定谳）：快照在账，但它的 KV 边界已不在树/盘
+    /// ⇒ 按成对律**永不可召回**，只会占着设备槽/宿主块把池子逼满（实测一次 boot
+    /// 26,490 项、`快照槽挤兑` 224 次）。返回 `(键, 当前层)` 供调用方按层清理。
+    ///
+    /// 为什么由 store 算而不是各调用方自己判：配对律的定义（`SnapKey` 的身份 =
+    /// KV 块边界 `ChainHash`）只在这里，重复实现必然分叉。
+    pub fn snap_orphans(&self) -> Vec<(SnapKey, Tier)> {
+        self.snapshot
+            .state
+            .snapshot_tiers()
+            .into_iter()
+            .filter(|(key, _)| matches!(self.carrier_of(key.boundary()), Err(StoreError::Unknown(_))))
+            .collect()
+    }
+
     /// **反向查询：某个 KV 块边界有没有 GDN 快照**。
     ///
     /// 直接由 `SnapKey::at_boundary(chain)` 查 StateStore；返回快照层。

@@ -154,6 +154,19 @@ impl Store {
         self.rel.reconcile_snapshot_layers(drop_unpaired)
     }
 
+    /// **强制出账一条快照**（孤儿收口用；内容卸载归调用方按层做）。
+    pub fn drop_snap_key(
+        &mut self,
+        key: crate::SnapKey,
+    ) -> crate::StoreResult<crate::rel::SnapAssetDrop> {
+        self.rel.drop_snap_asset(key)
+    }
+
+    /// **孤儿快照清单**（KV 边界已丢；见 `rel::Store::snap_orphans`）。
+    pub fn snap_orphans(&self) -> Vec<(crate::SnapKey, crate::Tier)> {
+        self.rel.snap_orphans()
+    }
+
     /// **宿主满时优先落盘的快照候选**（最冷先走；engine 执行 host→disk）。
     pub fn snap_host_spill_candidates(
         &self,
