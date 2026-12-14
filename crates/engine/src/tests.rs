@@ -1705,6 +1705,70 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
     assert_eq!(running.device.snap_used(), 2, "两槽重新占满");
 }
 
+/// **孤儿快照收口门**（2026-12-21 用户裁决：不许只降噪，要真收）：
+/// 快照的 KV 边界已丢 ⇒ 按成对律**永不可召回**。即使它还挂着 holder，
+/// 对账也必须**当场强制作废**（holder + 账 + 两 rank 设备槽一起），
+/// 而不是旧实现的“有 holder 就跳过”——那会把死快照留在设备槽里
+/// （长会话实测每轮 3~4 张、`orphan_dropped` 恒为 0，4 槽档直接被占满）。
+#[cfg(test)]
+#[tokio::test]
+async fn audit_force_drops_held_orphan_snapshot() {
+    let mut running = mock_snap_engine(2).await;
+    let bytes = running.memory.bank.snap_bytes();
+    assert!(bytes > 0, "状态腿布局应在 boot 注册");
+
+    // 孤儿 = ChainHash 从未登记进树(无 KV 边界) + 设备层 + 硬 holder + 占 0 号槽。
+    // 用 **Turn pin** 而不是软 holder：它是“非强制 drop 必响亮拒”的强形态，
+    // 旧实现跳过、新实现必须能收。
+    let orphan = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0x0BAD_0001));
+    running.memory.bank.register_snap_account(
+        orphan,
+        bytes,
+        owl_store::Tier::Gpu,
+        owl_store::SnapDurability::Durable,
+    );
+    assert!(
+        running.memory.bank.pin_snap_for_turn(9, orphan).expect("pin"),
+        "pin 应真的加上了"
+    );
+    running.device.dev.pool.snap_place(0, orphan);
+    assert_eq!(running.device.snap_used(), 1, "孤儿占了设备槽");
+    assert_eq!(
+        running.memory.bank.snap_holder_count(orphan),
+        Some(1),
+        "这个门验的就是“有 holder 也要收”"
+    );
+    assert_eq!(
+        running.memory.bank.check_snapshot_invariants().len(),
+        1,
+        "预置：账上确实是一个配对失守的孤儿"
+    );
+
+    // force_held = true：这是 turn 收尾之后的对账（本门的预置是“有 Turn pin 的孤儿”）。
+    running
+        .memory
+        .audit_snapshot_invariants(&mut running.device, true);
+
+    assert_eq!(running.device.snap_used(), 0, "孤儿必须让出设备槽");
+    assert_eq!(
+        running.memory.bank.state_locate(orphan),
+        None,
+        "账必须出干净（不留 state=Gpu 无槽的半态）"
+    );
+    assert!(
+        running
+            .memory
+            .check_snapshot_invariants(&running.device)
+            .is_empty(),
+        "收口后对账必须干净 ⇒ 日志才会降成 INFO"
+    );
+    // 幂等：holder 已被强制失效，再释放一次只走 Unknown 幂等分支。
+    running
+        .memory
+        .release_snap_for_turn(&mut running.device, 9, orphan)
+        .expect("已出账的 holder 释放必须幂等");
+}
+
 /// **磁盘层门(S6)**:宿主装不下 ⇒ 溢写到磁盘(内容不丢),再能读回宿主。
 ///
 /// 验的是三件:①`plan_capacity` 的第三层出票 ②engine 的执行臂真写文件
@@ -2037,8 +2101,13 @@ async fn snapshot_spill_does_not_evict_kv_when_disk_full() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **P0-2 状态腿磁盘门**:`Acquire(State::Slot)` 在宿主满时不直接 drop,
-/// 必须先经 `plan_capacity` 把宿主冷快照溢写到磁盘，再腾出设备槽。
+/// **状态腿槽位门（2026-12-21 改口径）**：`Acquire(State::Slot)` = **capture**
+/// 路径 —— 它**不允许**在请求路径上做 159 MiB 的 device→host / host→disk 搬运
+/// （实测 `srv.swap.out.put` p50=5.0s / p99=12.4s ⇒ TTFT +5~12s）。
+/// 腾不出空槽时直接丢一张可重算的旧快照（零 I/O）。
+/// 设计里“先溢写再丢”的能力仍在 **restore** 路径（`store_state_resident`，
+/// `allow_offload=true`），并由 `snapshot_spill_does_not_evict_kv_when_disk_full`
+/// 覆盖。
 #[cfg(test)]
 #[tokio::test]
 async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
@@ -2104,37 +2173,36 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
     );
     let st1 = running.memory.bank.state_stats();
     let disk1 = running.memory.bank.snap_disk_resident_count();
+    // capture 不搬内容：受害者被**丢弃**（不是沉 Host/盘）。
     assert_eq!(
         (st1.snap_gpu.0, st1.snap_host.0, disk1),
-        (2, 1, 0),
+        (2, 0, 0),
         "{st1:?}"
     );
 
-    // 第二次选槽：宿主满 + 设备满，但盘有位。
-    // store 必须先出 Disk 票（Host→Disk），再出 Host 票（GPU→Host），最后取槽；
-    // 旧旁路会直接 drop 一条。
+    // 第二次选槽：设备满、宿主空、盘有位 —— capture 仍然只做**零 I/O**：
+    // 丢一张旧快照取槽，不写盘、不下沉。
     let _slot_d = running
         .snap_ensure_slot(k_d)
         .await
         .expect("第二次 State::Slot");
     let st2 = running.memory.bank.state_stats();
     let disk2 = running.memory.bank.snap_disk_resident_count();
+    // 判据 = **零搬运**：宿主/盘都不该出现新内容；代价是账上少一条旧快照。
     assert_eq!(
-        (st2.snap_gpu.0, st2.snap_host.0, disk2),
-        (1, 1, 1),
-        "必须 spill 到盘而不是 drop: {st2:?}"
+        (st2.snap_host.0, disk2),
+        (0, 0),
+        "capture 不许搬内容（TTFT 红线）: {st2:?}"
     );
-    // 三条旧快照都还在账（没有内容被丢）。
-    for k in [k_a, k_b, k_c] {
-        assert!(
-            running.memory.bank.state_locate(k).is_some(),
-            "快照 {k:?} 被丢了"
-        );
-    }
+    assert!(
+        st2.snaps < st1.snaps,
+        "腾槽必须靠丢一条可重算的旧快照: {st1:?} → {st2:?}"
+    );
+    // capture 腾槽的代价 = 丢旧快照（可重算），盘上不该多出文件。
     assert_eq!(
         running.memory.bank.snap_disk_resident_count(),
-        1,
-        "盘上应有一条"
+        0,
+        "capture 不许写盘（TTFT 红线）"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

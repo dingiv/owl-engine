@@ -61,7 +61,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             }
             Acquire::State(StateAcquire::Slot { key }) => {
                 // capture 路径：快照按统一优先级入队，不按活跃会话点名保护。
-                let slot = self.store_state_slot(key, &[], false).await?;
+                let slot = self.store_state_slot(key, &[], false, false).await?;
                 Ok(StoreOutcome {
                     state_slot: slot,
                     ..StoreOutcome::default()
@@ -82,7 +82,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             }
             Some(owl_store::Tier::Host) => {
                 let slot = self
-                    .store_state_slot(key, &[key], true)
+                    .store_state_slot(key, &[key], true, true)
                     .await?
                     .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.memory.snap_onload(self.device, key, slot).await?;
@@ -93,7 +93,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 let rel = &mut self.memory.bank;
                 crate::mem::disk_runtime::fill_snap(rel, key).await?;
                 let slot = self
-                    .store_state_slot(key, &[key], true)
+                    .store_state_slot(key, &[key], true, true)
                     .await?
                     .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.memory.snap_onload(self.device, key, slot).await?;
@@ -153,6 +153,12 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         key: owl_store::SnapKey,
         extra_snaps: &[owl_store::SnapKey],
         allow_supersede: bool,
+        // **TTFT 红线**（2026-12-21 实测）：「capture 新快照」绝不允许在 prefill
+        // 关键路径上做「旧快照 159MiB D2H 下沉宿主」—— `srv.swap.out.put` 在冷
+        // 宿主块上是 3~6 秒（页错误），把 TTFT 从 0.17s 拉到 6.2s。capture 是
+        // 加速面：腾不出槽就**直接丢一张旧快照**（零 I/O）或跳过本次捕获。
+        // restore 路径（要恢复的快照必须落槽）仍允许下沉。
+        allow_offload: bool,
     ) -> Result<Option<u32>> {
         use crate::state::SnapSlotPick;
         let active = self.ingress.active_turn().ok();
@@ -291,7 +297,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     // 用状态腿的同一张票（snap_bytes = 一条快照）。
                     let used0 = self.device.snap_used();
                     let snap_bytes = self.memory.snap_file_bytes();
-                    if snap_bytes > 0 {
+                    if snap_bytes > 0 && allow_offload {
                         let applied = self
                             .pool_housekeeping(
                                 owl_store::Need {
@@ -313,15 +319,17 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     }
 
                     // **先保内容，再丢**（2026-11-27 ABA 修复）：Durable 快照
-                    // 先尝试下沉宿主；失败才真丢。
-                    self.memory
-                        .displace_snap_for_admit(self.device, session_id, victim)
-                        .await?;
-                    self.memory
-                        .reconcile_idle_session_pairs(self.device, self.ingress)
-                        .await?;
-                    if self.device.snap_used() < used0 {
-                        continue;
+                    // 先尝试下沉宿主；失败才真丢。capture 路径不做（见 `allow_offload`）。
+                    if allow_offload {
+                        self.memory
+                            .displace_snap_for_admit(self.device, session_id, victim)
+                            .await?;
+                        self.memory
+                            .reconcile_idle_session_pairs(self.device, self.ingress)
+                            .await?;
+                        if self.device.snap_used() < used0 {
+                            continue;
+                        }
                     }
 
                     // **强制腾位**（2026-12-04 用户裁决）：单请求资源够就必须
@@ -577,7 +585,14 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         let need = match maintain {
             Maintain::Idle(slots) => {
                 // 状态腿目标 = 一条快照（宿主有位才要；宿主关/满时给 0，
-                // 不产生永远凑不够的 deny）
+                // 不产生永远凑不够的 deny）。
+                //
+                // **TTFT 红线（2026-12-21）**：这条目标会让 engine 在单线程泵里
+                // 做 159 MiB device→host 拷贝。实测 `srv.swap.out.put`
+                // p50=5.0s / p99=12.4s（pageable 冷页缺页）⇒ 下一请求 TTFT
+                // +5~12s。修在**分配侧**：`HostBlock::zeroed` 现在立刻用
+                // `MADV_POPULATE_WRITE` 落实页（159 MiB 9 ms），拷贝回归
+                // memcpy 速度；不牺牲 Idle 下沉这项设计能力。
                 let snap_bytes = if self.memory.bank.snap_host_free_slots()? > 0 {
                     self.memory.snap_file_bytes()
                 } else {
@@ -893,8 +908,21 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
 
 impl<D: DeviceClient> Engine<D> {
     /// Store 唯一入口（Engine 只做构造，分派在 `StoreRuntime`）。
+    ///
+    /// **账本自愈的唯一收口点**（2026-12-21）：store 是账本 + 策略状态机，
+    /// **不会自己动**，全靠上层维护；而“上层记得调对账”是不可靠的约定 ——
+    /// 旧实现只有 turn 收尾/中断两处调 `audit_snapshot_invariants`，其余写入
+    /// 路径（capture / 归还 / 准入 / 保洁）根本没对过账 ⇒ 脏账永久留存：
+    /// 现场一次 boot 同一个 WARN 打了 384 次、最多一次 119 项，孤儿快照
+    /// 把设备槽吃满。现在改成**每次写账之后都对一次账**（失败路径也对账，
+    /// 半态最容易出现在那里），调用方不再需要“自觉”。
     pub(crate) async fn store_hook(&mut self, hook: StoreHook) -> Result<StoreOutcome> {
-        StoreRuntime {
+        // **只在 Release（turn 收尾/中断）后对账**：那时本 turn 的 KV 链已发布
+        // ⇒ 才允许把“带 holder 的孤儿”当场作废（设计 §3.4 的时序约束：
+        // capture 早于树发布，Acquire/Maintain 期间不能判死）。Release 是
+        // 所有 turn 的唯一终局口 ⇒ 这条对账不可能被哪个调用方忘掉。
+        let release_after = matches!(hook, StoreHook::Release(_));
+        let out = StoreRuntime {
             boot: &self.boot,
             ingress: &mut self.ingress,
             memory: &mut self.memory,
@@ -904,7 +932,14 @@ impl<D: DeviceClient> Engine<D> {
             fault_drop_capture_victim: &mut self.fault_drop_capture_victim,
         }
         .store_hook(hook)
-        .await
+        .await;
+        // 写账成不成功都要对账：`drop_snap_asset_for_admit`/`finish_snap_drop`
+        // 失败时会留下“账在设备层、槽已释放”这种半态，只会由对账收口。
+        if release_after {
+            self.memory
+                .audit_snapshot_invariants(&mut self.device, true);
+        }
+        out
     }
 
     /// 快照选槽（capture 侧；`None` = 槽满且非 Tail，调用方应跳过本次检查点）。
@@ -922,7 +957,7 @@ impl<D: DeviceClient> Engine<D> {
             #[cfg(test)]
             fault_drop_capture_victim: &mut self.fault_drop_capture_victim,
         }
-        .store_state_slot(key, &[], allow_supersede)
+        .store_state_slot(key, &[], allow_supersede, false)
         .await
     }
 

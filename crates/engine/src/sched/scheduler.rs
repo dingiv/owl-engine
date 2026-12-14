@@ -2941,6 +2941,36 @@ impl<D: DeviceClient> Engine<D> {
     /// **入口唯一**（P0，2026-11-27）：地板/工作集校验、冷会话淘汰、
     /// 同会话零复用兜底、Queue 超时，都在本函数内一次判完；pump 循环头
     /// 不再跑第二套 `admission_gate`。
+    /// **本轮命中面里“已在设备上”的页数**（准入预留收紧用；与 `admission_protect` 同源）。
+    ///
+    /// 只在“准备拒单请求”的最后一拍调；`None` = 无排队 turn / 前缀缓存关 /
+    /// 非分页池。取的是 `hit.slots` 的非空块（= 设备池里真驻留的页）——
+    /// 只有这批既进了 `committed`（cache/session_held）又被 protect 钉住，才算双算；
+    /// 命中但在宿主/盘的块（`slot == None`）仍必须计入本轮新增驻留，不扣。
+    fn queued_device_resident_prefix_pages(&mut self, turn: u64) -> Result<Option<usize>> {
+        if !self.boot.cfg.knobs.prefix_cache || !self.device.paged() {
+            return Ok(None);
+        }
+        let page = self.device.page1().max(1);
+        let Some(t) = self.ingress.queued_turn(turn) else {
+            return Ok(None);
+        };
+        if t.prompt_ids.is_empty() {
+            return Ok(None);
+        }
+        let tags = crate::img_evict::block_tags_pos(
+            t.prompt_ids.len(),
+            page,
+            &t.img_spans,
+            &t.positions,
+        );
+        let prompt_ids = t.prompt_ids.clone();
+        let (hit, _) = self.memory.bank.match_prefix_tagged(&prompt_ids, &tags)?;
+        let n = hit.matched_blocks.min(hit.hashes.len());
+        let resident = hit.slots.iter().take(n).filter(|s| s.is_some()).count();
+        Ok(Some(resident))
+    }
+
     async fn plan_admission_start(
         &mut self,
         turn: u64,
@@ -3089,6 +3119,47 @@ impl<D: DeviceClient> Engine<D> {
                     alloc_slots,
                     &protect,
                 )?;
+            }
+        }
+
+        // **命中面已驻留 ⇒ 预留要扣一次**（2026-12-21 单请求 `hardware_capacity` 现场）。
+        //
+        // `reserved_slots` 来自 submit 期的 `TurnFacts::need_pages`；同会话还有
+        // 在飞/排队 turn 时，admission 的 `cached` 被**保守归零**（P4），于是这里按
+        // “全量 prompt + 生成预算”收预留。可同一批页同时在 `admission_protect` 里
+        // （本轮的命中面 = 同一串）⇒ **既算已占、又算新增**：
+        // 现场 206,395 tok 公共前缀（= 6,450 页）被算两遍，腾位只能挪出 2,069 页，
+        // 回收后仍差 205,148,160 B（≈391 页）⇒ 拒掉唯一请求。
+        //
+        // 判据用 store 的**真实命中面**（与 protect 同源，不新造口径）：命中页已在设备
+        // 上且被钉住，本轮新增驻留只有“未命中段 + 生成预算”。缩小的预留只用于这一次
+        // plan；能放行就不用走下面的 ZeroReuse（那个会销毁可复用前缀）。
+        if !plan.is_admit() {
+            if let Some(resident_pages) = self.queued_device_resident_prefix_pages(turn)? {
+                let net = reserved_slots.saturating_sub(resident_pages);
+                if net >= 1 && net < reserved_slots {
+                    let protect = self.ingress.admission_protect(
+                        &mut self.memory,
+                        &self.device,
+                        &self.boot,
+                        turn,
+                    )?;
+                    let retry = self.memory.bank.plan_admission(
+                        turn,
+                        floor,
+                        ctx_tokens,
+                        net,
+                        alloc_slots,
+                        &protect,
+                    )?;
+                    if retry.is_admit() {
+                        owl_shared::log_warn!(
+                            "admit",
+                            "turn {turn} 准入：命中面带 {resident_pages} 页已在设备上且受保护，预留 {reserved_slots}→{net} 页后放行（submit 期 cached 保守归零 ⇒ 全量+保护双算）"
+                        );
+                        plan = retry;
+                    }
+                }
             }
         }
 

@@ -3520,17 +3520,45 @@ impl<'a> AllocCtx<'a> {
         } else {
             nb.max(seq_blocks)
         };
+        // **尾页余量**（2026-12-21 现场：单请求填满窗口就被拒/500）。
+        //
+        // `ensure_for_len(ctx)` 要的是 `ceil(ctx/page) + 1` 块（第 +1 块是边界/
+        // 下一拍的占位；现场报错文案：“需 1025 块，空闲 0，table=1024”）。
+        // 而 `max_context_length` 一旦等于池容量（`sessions=1` 的常规档正是如此），
+        // 池就只有 `ceil(ctx/page)` 块 ⇒ 请求填满窗口必定越池：小档表现为
+        // `KV 块池纯分配不足` 500，229k 档表现为 `hardware_capacity` 拒单请求
+        // （现场：206k 前缀 + 32k 生成预算，free 1024 页仍判装不下）。
+        // 多给一页（1 MiB/rank）即可；它**不进** `max_context_length` 的额度，
+        // 预算门也按 `nb − 1` 判（见下）。
+        let nb = if paged { nb.saturating_add(1) } else { nb };
         // **非超卖档的硬门**(2026-10-20):池必须装得下整条上下文。cap 是预算
         // 上限;若 cap < seq_tokens,说明本档在治理器预算下不可行 —— 不允许
         // 再靠 `nb.max(seq_blocks)` 静默超预算(旧行为:日志说 cap 小,实际池
         // 仍按 seq_tokens 分配)。显式拒,给出降 context / 开 overcommit 的出路。
         if let Some(cap) = pool_cap {
-            let effective = nb.saturating_mul(page);
+            // 尾页余量那一块不算进上下文额度（它存在的理由是“总是要有一块空着”）。
+            let effective = nb.saturating_sub(1).saturating_mul(page);
             if !plan.pool_overcommit && effective > cap.saturating_add(page.saturating_sub(1)) {
                 return Err(ModelError::Msg(format!(
                     "非超卖档池预算不足:seq_tokens={seq_tokens}(effective={effective} tok) > \
                      治理器 cap={cap} tok;本档装不下整条上下文。\
                      修法:降 [runtime].max_context_length / 减少 fixed/激活,或显式开 [kvmem] 超卖。"
+                )));
+            }
+        }
+        // **最坏单请求必须装得下**（设计正本 §6.1：“只要 [需求] ≤ 当前显存池，
+        // 准入必须先腾位/下沉，不得返回 429”）—— 一个把 `max_context_length`
+        // 用满的请求要 `ceil(ctx/page) + 1` 块（+1 = 边界/下一拍占位，
+        // 见 `ensure_for_len` 的 “需 N+1 块”）。这条不成立 = 配置错，
+        // 起服就响亮拒，不许拖到运行时变成 429/500（2026-12-21 现场：
+        // 一次 boot 里 1 次 hardware_capacity，之前只靠运行期撞出来）。
+        if paged && !plan.pool_overcommit {
+            let worst = seq_tokens.div_ceil(page).saturating_add(1);
+            if nb < worst {
+                return Err(ModelError::Msg(format!(
+                    "池装不下最坏单请求:ceil(max_context_length/page)+1 = {worst} 块 > 池 {nb} 块\
+                     （ctx={seq_tokens} tok / page={page}）。修法:降 [runtime].max_context_length、\
+                     降 per_tok（池/草稿池）、或显式开 [kvmem] 超卖。"
                 )));
             }
         }

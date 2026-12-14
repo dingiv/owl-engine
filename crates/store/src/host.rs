@@ -79,12 +79,44 @@ impl HostBlock {
     pub fn zeroed(len: usize) -> Self {
         let mut bytes = vec![0u8; len];
         let hugepage = hint_hugepage(&mut bytes).is_ok();
-        Self {
+        // **立刻把页落实**（2026-12-21 实测）：`vec![0; len]` 只拿零页映射，
+        // 第一次 D2H 往这块里拷贝时才逐页缺页 —— 159 MiB 冷写实测 80 ms，
+        // 内存压力/未对齐时会放大到**秒级**，而快照下沉发生在**单线程泵**里
+        // （`srv.swap.out.put` p50=5.0s / p99=12.4s ⇒ TTFT +5~12s）。
+        //
+        // `MADV_POPULATE_WRITE`(Linux ≥5.14, =23) 批量落实：同机实测
+        // 159 MiB 9 ms(17.7 GB/s) vs memset 首触 80 ms(2.0 GB/s)；落实后
+        // memset 8 ms。内核不支持时回落到逐页触碰（`prefault`）。
+        let mut me = Self {
             bytes,
             hugepage,
             budget: None,
             accounted: false,
+        };
+        me.prefault_bulk();
+        me
+    }
+
+    /// **批量落实页**（见 `zeroed` 的注释）：`MADV_POPULATE_WRITE` 优先，
+    /// 失败回落 `prefault()`（4 KiB 逐页触碰）。
+    pub fn prefault_bulk(&mut self) -> usize {
+        const MADV_POPULATE_WRITE: libc::c_int = 23;
+        if self.bytes.is_empty() {
+            return 0;
         }
+        let lo = self.bytes.as_mut_ptr() as usize;
+        let hi = lo + self.bytes.len();
+        let r = unsafe {
+            libc::madvise(
+                lo as *mut libc::c_void,
+                hi - lo,
+                MADV_POPULATE_WRITE,
+            )
+        };
+        if r == 0 {
+            return self.bytes.len().div_ceil(4096);
+        }
+        self.prefault()
     }
 
     /// **从已有字节构造**(磁盘读回 / 溢写回滚用:内容已在,无需再零填)。

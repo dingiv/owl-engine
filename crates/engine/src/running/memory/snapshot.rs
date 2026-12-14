@@ -341,11 +341,19 @@ impl Memory {
     /// **从来没人清** ⇒ 孤儿越积越多、把槽位逼满（实测一次 boot 26,490 项、
     /// `快照槽挤兑 ⇒ 强制丢弃旧快照` 224 次，正是这堆孤儿在挤别人的快照）。
     ///
-    /// 现在按成对律真清：Host/Disk 先交给 store 对账（它负责卸载内容/出账），
-    /// 然后 engine 自己按层清剩余孤儿（设备槽 → `snap_clear_slot` 两 rank + 出账）。
+    /// 现在按成对律真清：第一步 Host/Disk 交给 store 对账（它负责卸载内容/出账），
+    /// 第二步把**所有剩余孤儿**（含仍挂着会话软 holder 的）走**强制** drop
+    /// （`plan_drop_snap_forced` + `commit_drop_snap`）：边界都没了，软 holder
+    /// 也变不出内容来，留着只占设备槽并把下一轮准入逼去挤别人的快照。
+    /// 定级看结果：收干净打 INFO（已完成的收口），收不干净才 WARN。
     pub(crate) fn audit_snapshot_invariants<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
+        // **只在该 turn 的 KV 链已发布之后才允许强制作废带 holder 的孤儿**
+        // （设计 §3.4：capture 早于树发布，不能在 capture 时要求树里已有边界）。
+        // turn 收尾/中断之后为 true；idle 维护（Maintain）期间为 false
+        // —— 那时带 Turn pin 的快照可能只是“边界还没发布”。
+        force_held: bool,
     ) {
         let issues = self.check_snapshot_invariants(device);
         if issues.is_empty() {
@@ -359,66 +367,61 @@ impl Memory {
                 line!(),
             );
         });
-        owl_shared::log_warn!(
-            "store",
-            "快照账/槽对账不一致 {} 项: {}",
-            issues.len(),
-            issues
-                .iter()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ｜ ")
-        );
         // ── 收口 ──
         // ① Host/Disk 层：store 自己会卸载内容并出账（`drop_unpaired=true`）。
-        let mut dropped = 0usize;
+        let mut collected = 0usize;
         match self.bank.reconcile_snapshot_layers(true) {
-            Ok((_repaired, fixed)) => dropped += fixed,
+            Ok((_repaired, fixed)) => collected += fixed,
             Err(e) => owl_shared::log_warn!("store", "孤儿快照对账（宿主/盘）失败: {e}"),
         }
-        // ② 设备层：槽归 engine —— 先清两 rank 的槽，再出账（顺序不可反：
-        //    出账后 `snap_slot_of` 就查不到槽了，槽会永久泄漏）。
+        // ② 设备层（以及 ① 没收走的层）：孤儿 = KV 边界已不在树/盘 ⇒ 按成对律
+        //    **永不可召回**。
         //
-        //    ⚠️ 有 holder 的孤儿**本轮跳过**：`drop_snap_key` 会响亮拒
-        //    （`占用中:...有共享/Turn holder`），而槽此时已经清掉 ⇒ 正好
-        //    留下「state=Gpu 但无槽」的半态，下一拍 drop 票就会硬错把 turn
-        //    打 500（2026-12-20 实测）。等 holder 释放后下一轮对账再收。
-        for (key, tier) in self.bank.snap_orphans() {
-            if tier != owl_store::Tier::Gpu {
-                continue;
-            }
-            if self.bank.snap_holder_count(key).is_some_and(|n| n > 0) {
+        //    **不看 holder**（2026-12-21）：软 holder 表达的是"还想复用"的愿望，
+        //    而没有边界就没有可复用的内容；旧实现见 holder 就跳过，结果长会话里
+        //    每轮留 3~4 张死快照、4 槽档被直接占满（实测 churn 1.4~2.0/请求，
+        //    `快照槽挤兑 ⇒ 强制丢弃旧快照` 去挤别人的快照）。
+        //
+        //    走**强制** drop：`plan_drop_snap_forced` 跳过 holder 判据、
+        //    `commit_drop_snap` 连 holder 一起失效 ⇒ 槽/账/内容一步收干净，
+        //    不会留下「state=Gpu 但无槽」半态（那正是 2026-12-20 版只报警不清的
+        //    代价）。槽必须先清再出账：出账后 `snap_slot_of` 就查不到槽了。
+        for (key, _tier) in self.bank.snap_orphans() {
+            if !force_held && self.bank.snap_holder_count(key).is_some_and(|n| n > 0) {
                 owl_shared::log_debug!(
                     "store",
-                    "孤儿快照 {key:?} 仍被持有 ⇒ 本轮跳过（保持槽/账成对）"
+                    "孤儿快照 {key:?} 仍被持有 ⇒ 本轮跳过（边界可能尚未发布）"
                 );
                 continue;
             }
-            if let Some(slot) = device.dev.pool.snap_slot_of(key) {
-                device.dev.pool.snap_clear_slot(slot);
-                if let Some(pr) = device.peer.as_mut() {
-                    pr.pool.snap_clear_slot(slot);
-                }
-            }
-            match self.bank.drop_snap_key(key) {
-                Ok(drop) => {
-                    // store 已出账；盘上文件的删除归磁盘 I/O 面（下个安全点 unlink）
-                    if let Some(path) = drop.disk_path {
-                        self.host.enqueue_unlink(path);
-                    }
-                    dropped += 1;
-                }
-                Err(e) => owl_shared::log_warn!("store", "孤儿快照 {key:?} 出账失败: {e}"),
+            match self.drop_snap_asset_for_admit(device, key, /*force=*/true) {
+                Ok(()) => collected += 1,
+                Err(e) => owl_shared::log_warn!("store", "孤儿快照 {key:?} 收口失败: {e}"),
             }
         }
-        if dropped > 0 {
+        if collected > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("store.snap.orphan_dropped", dropped as u64, file!(), line!());
+                m.counter_add("store.snap.orphan_dropped", collected as u64, file!(), line!());
             });
+        }
+        // 定级看**结果**：收干净 = INFO（已完成的收口，不是待办）；剩下 = WARN。
+        let rest = self.check_snapshot_invariants(device);
+        if rest.is_empty() {
             owl_shared::log_info!(
                 "store",
-                "孤儿快照收口：清 {dropped} 项（KV 边界已丢 ⇒ 按成对律不可召回；旧实现只报警不清，占槽挤池）"
+                "快照对账：失配 {} 项已收口（KV 边界已丢的孤儿快照强制作废 {collected} 项，槽位/账/holder 同步释放）",
+                issues.len()
+            );
+        } else {
+            owl_shared::log_warn!(
+                "store",
+                "快照账/槽对账仍不一致 {} 项（收口 {collected} 项后）: {}",
+                rest.len(),
+                rest.iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ｜ ")
             );
         }
     }

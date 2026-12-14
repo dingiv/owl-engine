@@ -16,7 +16,7 @@ extends = [
 ]
 
 [server]
-bind = "0.0.0.0:8136"
+bind = "0.0.0.0:8135"
 request_dump_dir = "/tmp/owl_dump_hemmingway"
 
 [parallel]

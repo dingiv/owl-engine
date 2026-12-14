@@ -272,19 +272,38 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             }
         }
         if let Some(why) = &verdict.deny {
-            // 凑不够 = 真容量不足预警:照搬能搬的(下沉不丢内容),响亮留痕。
-            // **不致命**(缺口 3):记为一次 `degrade`(服务面/报告可查),由调用方
-            // (准入/调度)决定收缩还是降级;真正的设备级错才走关停。
+            // **按腿分级**（2026-12-21 用户裁决）：只有 **KV** 凑不够才是
+            // “真容量不足”；**状态腿（GDN 快照）凑不够 = 加速面降级** ——
+            // 快照内容可重算（2026-12-04 裁决：加速面不许拒绝服务），
+            // 低水位→高水位这种软目标凑不满是正常结局，不是“容量不足”。
+            // 旧实现两句同款 WARN，现场直接把一次 38K 单请求看成“空间不足”
+            // （实测那拍 KV 需求 0 槽 / 自由 5691 页，缺的只是 151.9MiB 快照压力目标）。
             //
-            // **日志限流**(2026-10-19;压力节点每拍都跑 ⇒ 不限流必刷屏):
-            // 首条 + 每 64 条打一次,带累计数;计数本身逐次入 metrics,不丢。
+            // **日志限流**(2026-10-19；压力节点每拍都跑 ⇒ 不限流必刷屏)：
+            // 首条 + 每 64 条打一次，带累计数；计数本身逐次入 metrics，不丢。
+            let kv_short = need.slots > 0 || need.host_kv_slots > 0;
             let n = self.telemetry.hk.note_degrade();
-            if n == 1 || n.is_multiple_of(64) {
-                owl_shared::log_warn!("store", "钩子:需求凑不够(真容量不足预警,累计 {n} 次):{why}");
+            if kv_short {
+                if n == 1 || n.is_multiple_of(64) {
+                    owl_shared::log_warn!(
+                        "store",
+                        "钩子:需求凑不够(真容量不足预警,累计 {n} 次):{why}"
+                    );
+                }
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.degrade", 1, file!(), line!());
+                });
+            } else {
+                if n == 1 || n.is_multiple_of(64) {
+                    owl_shared::log_info!(
+                        "store",
+                        "快照压力降级(加速面可重算;KV 未缺，累计 {n} 次):{why}"
+                    );
+                }
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("store.snap.degrade", 1, file!(), line!());
+                });
             }
-            owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("store.degrade", 1, file!(), line!());
-            });
         }
         let applied = self
             .memory

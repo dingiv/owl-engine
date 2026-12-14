@@ -1241,6 +1241,25 @@ impl DeviceClient for CpuFace {
         Ok(0)
     }
 
+    /// **"显存"读数 `(free, total)`**（与 GPU 面同序）。
+    ///
+    /// CPU 面本无显存；这里把 mock 的**容量账**（`MockLimits::vram_bytes`，
+    /// 0 = 无限 ⇒ 报 32 GiB 合成容量）与**已用声明字节**（按声明 dtype 记账的
+    /// `vram_used_bytes`，与真卡同口径）如实报出。
+    ///
+    /// 为什么必须有：图捕获的 slab 预算（`engine.rs` 的 `free/total`）与 boot 的
+    /// `[vram-phase]` 都要它 —— 默认实现是 `Err("此后端未实现")`，于是所有
+    /// **mock 图用例**（含快照/对账族）在装配期就死，长期把这类缺陷藏住。
+    async fn mem_info(&mut self) -> Result<(u64, u64), ModelError> {
+        let total: u64 = if self.mock.vram_bytes > 0 {
+            self.mock.vram_bytes as u64
+        } else {
+            32 * 1024 * 1024 * 1024
+        };
+        let used = (self.vram_used_bytes as u64).min(total);
+        Ok((total - used, total))
+    }
+
     async fn write_block_f32(
         &mut self,
         dst: &Bytes,
