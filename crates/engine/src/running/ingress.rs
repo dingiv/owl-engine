@@ -149,7 +149,7 @@ impl Ingress {
         })
     }
     /// **活跃 session 集合**（盘层 session 感知淘汰输入；纯 host）。
-    pub(super) fn active_session_ids(&self) -> Vec<u64> {
+    pub(crate) fn active_session_ids(&self) -> Vec<u64> {
         self.turns.actives().map(|a| a.session_id).collect()
     }
     pub fn active_len(&self) -> usize {
@@ -469,7 +469,17 @@ impl Ingress {
         chains.extend(snaps.iter().map(|k| k.boundary()));
         chains.sort_unstable();
         chains.dedup();
-        Ok(owl_store::Protected { chains, snaps })
+        // 会话级硬保护：由 store 的淘汰序直接排除（不只靠上面逐个键枚举）。
+        let mut active_sessions: Vec<u64> = self
+            .turns
+            .active
+            .iter()
+            .map(|a| a.session_id)
+            .chain(self.turns.queue.iter().map(|t| t.session_id))
+            .collect();
+        active_sessions.sort_unstable();
+        active_sessions.dedup();
+        Ok(owl_store::Protected { chains, snaps, active_sessions })
     }
 }
 

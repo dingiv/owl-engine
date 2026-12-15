@@ -402,6 +402,21 @@ impl Memory {
             }
             _ => hashes,
         };
+        // 活跃会话的链永远进保护面：即使这次是搬 idle 会话，宿主让位/
+        // swap 兜底也不能反手把正在服务的会话块踢掉。
+        let mut protect_eff: Vec<owl_store::ChainHash> = protect.to_vec();
+        for sid in ingress
+            .active_session_ids()
+            .into_iter()
+            .chain(ingress.queued_session_ids())
+        {
+            if let Some(s) = self.bank.session_opt(sid) {
+                protect_eff.extend(s.block_hashes.iter().copied());
+            }
+        }
+        protect_eff.sort_unstable();
+        protect_eff.dedup();
+        let protect = protect_eff.as_slice();
         // 宿主满时先落盘，别让 plan 的 Exhausted 兜底把冷 KV 直接 drop。
         let _ = self
             .spill_host_kv_for_offload(ingress, hashes.len(), &hashes)

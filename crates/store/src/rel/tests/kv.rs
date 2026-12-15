@@ -176,6 +176,7 @@ fn plan_need_merges_both_legs_and_respects_protect() {
             &Protected {
                 chains: vec![a],
                 snaps: vec![],
+                active_sessions: Vec::new(),
             },
         )
         .expect("计划");
@@ -222,6 +223,7 @@ fn protected_prefix_caps_drop_span_and_blocks_whole_chain_offload() {
             &Protected {
                 chains: vec![root],
                 snaps: vec![],
+                active_sessions: Vec::new(),
             },
         )
         .expect("计划");
@@ -279,6 +281,7 @@ fn protected_active_turn_floor_is_never_evicted() {
             &Protected {
                 chains: vec![chain],
                 snaps: vec![],
+                active_sessions: Vec::new(),
             },
         )
         .expect("计划");
@@ -974,6 +977,13 @@ fn partially_hosted_device_prefix_goes_to_host_not_drop() {
             )
             .expect("B 入宿主");
     }
+    // C：2 块设备驻留（让设备占用达到 4 块，缺口 3 槽才有真实可搬面）。
+    let c: Vec<u32> = (12000..12064).collect();
+    let mut tc = Vec::new();
+    r.ensure_for_len_unreserved(&mut tc, c.len()).expect("C 表");
+    r.register_chain_owned_tagged(&c, &tc, 3, &[])
+        .expect("C 登记");
+    r.release_table(&mut tc).expect("C 归还");
     let free = r.leg.slots_free();
     assert!(free > 0 && free < 8, "设备接近满（free={free}）才构成缺口");
 

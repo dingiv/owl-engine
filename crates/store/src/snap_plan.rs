@@ -791,8 +791,8 @@ mod tests {
         ) {
             SnapAdmit::Replace(v) => {
                 let at = dense.snap_session(v).map(|(_, d)| d).unwrap_or(0);
-                println!("dense victim at={at}（应命中 20.4K 密集簇，而不是最老 4K）");
-                assert_eq!(at, 20400, "密集簇中心应优先淘汰");
+                println!("victim at={at}（应按最老淘汰 4K，而不是按密集簇挑 20.4K）");
+                assert_eq!(at, 4096, "统一按最老/最不活跃淘汰");
             }
             other => panic!("dense cluster demo 预期 Replace，得到 {other:?}"),
         }

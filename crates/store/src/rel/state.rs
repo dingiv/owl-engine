@@ -397,7 +397,9 @@ impl Rel {
             let snap_freed = self.evict_snap_host_bytes(need, &[key])?;
             if self.snap_host_free_slots()? == 0 {
                 let slots = need.div_ceil(self.leg.host_slot_bytes().max(1));
-                let kv_dropped = self.leg.host_relieve(slots, &[])?;
+                // 边界 KV 与快照同生共死：宿主让位不得反手丢掉这张快照的边界链。
+                let protect = self.leg.chain_blocks(key.boundary());
+                let kv_dropped = self.leg.host_relieve(slots, &protect)?;
                 self.leg.host_drop_free();
                 // F6：让位计数被消费；0 让位 = 状态未变，交由下面的 put 裁决（失败即上抛）。
                 if kv_dropped == 0 && snap_freed == 0 {
@@ -626,7 +628,8 @@ impl Rel {
                         let need_slots = self
                             .snap_file_bytes()
                             .div_ceil(self.leg.host_slot_bytes().max(1));
-                        let dropped = self.leg.host_relieve(need_slots, &[])?;
+                        let protect = self.leg.chain_blocks(key.boundary());
+                        let dropped = self.leg.host_relieve(need_slots, &protect)?;
                         self.leg.host_drop_free();
                         // KV 空转缓冲也可能占着共享预算；drop 后仍有位就继续。
                         if dropped == 0 && self.snap_host_free_slots()? == 0 {
@@ -1109,6 +1112,16 @@ impl Rel {
     ///
     /// `protect` = 点名保住的快照键(绝不入序)。
     pub fn snap_victim_order(&self, protect: &[SnapKey]) -> StoreResult<Vec<SnapKey>> {
+        self.snap_victim_order_scoped(protect, &[])
+    }
+
+    /// 同 [`Self::snap_victim_order`]，但由 store 硬排除 `active_sessions` 的
+    /// 快照。**这是引擎选快照受害者的唯一入口**；顺序/保护都在 store。
+    pub fn snap_victim_order_scoped(
+        &self,
+        protect: &[SnapKey],
+        active_sessions: &[u64],
+    ) -> StoreResult<Vec<SnapKey>> {
         let cands: Vec<EvictCandidate> = self
             .snapshot
             .state
@@ -1117,15 +1130,35 @@ impl Rel {
             .filter(|c| c.tier == Tier::Gpu)
             .collect();
         Ok(
-            crate::hooks::order_snap_victims(
+            crate::hooks::order_snap_victims_scoped(
                 self.gate.evict.as_ref(),
                 cands,
                 &self.snapshot.state,
+                active_sessions,
             )?
             .into_iter()
             .filter_map(|c| c.snap)
             .collect(),
         )
+    }
+
+    /// **唯一“下一个快照受害者”选择 API**：给定要恢复/捕获的 `key`、点保护键
+    /// 与活跃会话事实，返回当前最优（最冷、最老）的单个受害者。调用方不得
+    /// 自己排序、自己兜底 LRU。
+    pub fn select_snap_victim(
+        &self,
+        key: SnapKey,
+        protect: &[SnapKey],
+        active_sessions: &[u64],
+    ) -> StoreResult<Option<SnapKey>> {
+        let mut guarded = protect.to_vec();
+        if !guarded.contains(&key) {
+            guarded.push(key);
+        }
+        Ok(self
+            .snap_victim_order_scoped(&guarded, active_sessions)?
+            .into_iter()
+            .next())
     }
 
     /// **注册状态腿的设备布局**(boot 一次;§25.2):快照 = 一种"块"

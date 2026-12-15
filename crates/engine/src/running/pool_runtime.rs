@@ -85,8 +85,8 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                     .map(|a| a.session_id)
                     .chain(self.ingress.queued_session_ids())
                     .collect();
-                for sid in busy {
-                    if let Some(s) = self.memory.bank.session_opt(sid) {
+                for sid in &busy {
+                    if let Some(s) = self.memory.bank.session_opt(*sid) {
                         chains.extend(s.block_hashes.iter().copied());
                         snaps.extend(s.msg_snap_keys.iter().flatten().copied());
                         snaps.extend(s.tail_snap);
@@ -96,7 +96,10 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 chains.dedup();
                 snaps.sort_unstable();
                 snaps.dedup();
-                owl_store::Protected { chains, snaps }
+                let mut active_sessions = busy;
+                active_sessions.sort_unstable();
+                active_sessions.dedup();
+                owl_store::Protected { chains, snaps, active_sessions }
             }
             None => {
                 let turn = self

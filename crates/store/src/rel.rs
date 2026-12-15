@@ -184,6 +184,9 @@ pub struct Protected {
     pub chains: Vec<ChainHash>,
     /// 活跃 turn 的快照键(点名保住)。
     pub snaps: Vec<SnapKey>,
+    /// 正在活跃/排队的会话 id。store 的淘汰序**硬排除**这些会话的资产，
+    /// 不依赖调用方把它们全部塞进 `chains/snaps`（漏一个就会先踢活跃面）。
+    pub active_sessions: Vec<u64>,
 }
 
 /// **turn 终局归还报告**（[`Rel::finish_turn`] 的返回值；诊断/日志用）。

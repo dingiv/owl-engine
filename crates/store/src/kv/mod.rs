@@ -559,7 +559,9 @@ impl KvStore {
         table: &[u32],
         tags: &[BlockTag],
     ) -> StoreResult<CacheUpdate> {
-        let up = self.tree.insert(tokens, table, tags);
+        let pool = &self.pool;
+        let keep = |_h: ChainHash, slot: Option<u32>| slot.is_some_and(|s| pool.refs(s) > 1);
+        let up = self.tree.insert_keep(tokens, table, tags, &keep);
         let mut out = CacheUpdate::default();
         self.apply_tree_update(up, &mut out)?;
         Ok(out)
@@ -647,6 +649,17 @@ impl KvStore {
     /// 链间次序 = 叶的新鲜度升序(**最冷先**);链内次序 = 链尾 → 链头
     /// (保留前缀:削掉的是末端,剩下的从头起仍可复用)。
     pub fn host_prune_candidates(&self, protect: &[ChainHash], limit: usize) -> Vec<ChainHash> {
+        self.host_prune_candidates_scoped(protect, &[], limit)
+    }
+
+    /// 同 [`Self::host_prune_candidates`]，但硬排除 `active_sessions` 拥有的链
+    /// （活跃会话工作集不可被宿主让位踢掉）。
+    pub fn host_prune_candidates_scoped(
+        &self,
+        protect: &[ChainHash],
+        active_sessions: &[u64],
+        limit: usize,
+    ) -> Vec<ChainHash> {
         if limit == 0 {
             return Vec::new();
         }
@@ -654,7 +667,12 @@ impl KvStore {
             .tree
             .leaves()
             .into_iter()
-            .filter(|(c, _, slot)| slot.is_none() && !protect.contains(c))
+            .filter(|(c, _, slot)| {
+                slot.is_none()
+                    && !protect.contains(c)
+                    && (active_sessions.is_empty()
+                        || !active_sessions.contains(&self.session_of(*c)))
+            })
             .map(|(c, t, _)| (c, t))
             .collect();
         leaves.sort_by_key(|(_, t)| *t);
@@ -670,8 +688,12 @@ impl KvStore {
                 if out.len() >= limit {
                     break;
                 }
-                if b.slot.is_some() || protect.contains(&b.chain) {
-                    break; // 设备块/保护段:再往上不属于"冷宿主面"
+                if b.slot.is_some()
+                    || protect.contains(&b.chain)
+                    || (!active_sessions.is_empty()
+                        && active_sessions.contains(&self.session_of(b.chain)))
+                {
+                    break; // 设备块/保护段/活跃会话:再往上不属于"冷宿主面"
                 }
                 if seen.insert(b.chain) {
                     out.push(b.chain);
@@ -828,7 +850,9 @@ impl KvStore {
         blocks: &[(&[u32], u32)],
         tags: &[BlockTag],
     ) -> StoreResult<CacheUpdate> {
-        let up = self.tree.insert_inc(parent0, blocks, tags);
+        let pool = &self.pool;
+        let keep = |_h: ChainHash, slot: Option<u32>| slot.is_some_and(|s| pool.refs(s) > 1);
+        let up = self.tree.insert_inc_keep(parent0, blocks, tags, &keep);
         let mut out = CacheUpdate::default();
         self.apply_tree_update(up, &mut out)?;
         Ok(out)
@@ -841,6 +865,14 @@ impl KvStore {
             self.hits += 1;
         } else {
             self.misses += 1;
+        }
+    }
+
+    /// 触达一组已有链块（session-local 命中路径必须走这里刷新 LRU access；
+    /// 否则命中很新的会话在容量淘汰眼里仍是“最老”，会被先踢掉）。
+    pub fn touch_chains(&mut self, chains: &[ChainHash]) {
+        for h in chains {
+            self.tree.touch(*h);
         }
     }
 
@@ -1921,4 +1953,48 @@ mod tests {
         m.release_table(&mut table).expect("合法表归还");
         assert!(table.is_empty());
     }
+
+    /// **容量收口不得摘掉仍被活跃会话/在飞面引用的设备叶**（refs > 1）。
+    /// 旧实现只按 leaf LRU 摘树，refs>1 也只防止槽被回收，树条目照样被删 ⇒
+    /// 活跃链在下一次命中时断链（2026-12-16 现场 2903→2189）。
+    #[test]
+    fn capacity_trim_never_evicts_referenced_device_leaves() {
+        // cap=2：A 两块的树容量已经满。
+        let mut m = kv(8, 2);
+        let a = toks(64);
+        let mut ta = Vec::new();
+        m.ensure_for_len(&mut ta, 64).expect("A 建链");
+        m.register_chain(&a, &ta).expect("A 登记");
+        let ta_hashes: Vec<ChainHash> = m
+            .match_prefix(&a)
+            .blocks
+            .iter()
+            .map(|b| b.chain)
+            .collect();
+        let tail_a = *ta_hashes.last().expect("A 尾");
+        assert!(m.slot_refs(m.bound_slot(tail_a).expect("绑定")) > 1);
+
+        // 活跃会话还持有 ta：插入 B 触发容量收口，不能摘 A 的树条目。
+        let b: Vec<u32> = (1000..1064).collect();
+        let mut tb = Vec::new();
+        m.ensure_for_len(&mut tb, 64).expect("B 建链");
+        m.register_chain(&b, &tb).expect("B 登记");
+        assert!(
+            m.locate(tail_a).is_some(),
+            "refs>1 的活跃叶不得被容量 trim 摘掉"
+        );
+        assert!(m.tree_len() > 2, "受保护时允许暂时超过 cap，不能删活资产");
+
+        // 会话放手（refs 降到 1）后，再写 C 才会按最老叶淘汰 A。
+        m.release_table(&mut ta).expect("A 归还");
+        let c: Vec<u32> = (2000..2064).collect();
+        let mut tc = Vec::new();
+        m.ensure_for_len(&mut tc, 64).expect("C 建链");
+        m.register_chain(&c, &tc).expect("C 登记");
+        assert!(
+            m.locate(tail_a).is_none(),
+            "refs 归 1 后，最老的 A 尾应可被正常淘汰"
+        );
+    }
+
 }

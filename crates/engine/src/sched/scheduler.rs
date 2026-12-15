@@ -1285,9 +1285,14 @@ impl<D: DeviceClient> Engine<D> {
             // 起点腾位若把它们当冷缓存逐掉，begin 会撞 `身份未登记:快照`
             // 或 `回灌前置:块不在宿主层`，整个 turn 被弃置。
             let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
+            let mut active_sessions = self.ingress.active_session_ids();
+            active_sessions.extend(self.ingress.queued_session_ids());
+            active_sessions.sort_unstable();
+            active_sessions.dedup();
             let protect = owl_store::Protected {
                 chains: pending_loads.iter().map(|(_, h)| *h).collect(),
                 snaps: protect_snaps.clone(),
+                active_sessions,
             };
             let applied = self
                 .pool_housekeeping_scoped(
@@ -1317,9 +1322,14 @@ impl<D: DeviceClient> Engine<D> {
                 "turn {turn} 起点分配失败(尝试二次腾位后重试): {first}"
             );
             let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
+            let mut active_sessions = self.ingress.active_session_ids();
+            active_sessions.extend(self.ingress.queued_session_ids());
+            active_sessions.sort_unstable();
+            active_sessions.dedup();
             let protect = owl_store::Protected {
                 chains: pending_loads.iter().map(|(_, h)| *h).collect(),
                 snaps: protect_snaps.clone(),
+                active_sessions,
             };
             self.pool_housekeeping_scoped(
                 owl_store::Need::kv(delta, owl_store::NeedWhy::Grow),

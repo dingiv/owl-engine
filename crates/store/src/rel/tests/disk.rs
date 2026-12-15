@@ -585,6 +585,25 @@ fn disk_eviction_skips_active_sessions_first() {
     );
 }
 
+/// **活跃会话的盘块永不作为“最后来源”被淘汰**（严格排除，不回落）。
+#[test]
+fn disk_eviction_never_falls_back_to_active_sessions() {
+    let mut i = inputs();
+    i.disk_bytes = 8 << 20;
+    let mut r = rel_with_disk(&mut i, 4 << 20, 0);
+    let ta = toks(32);
+    let ha = r.leg.tail_hash(&ta, 1).expect("A 身份");
+    let plan = r.disk.kv.as_ref().expect("盘").plan_spill(ha).expect("计划");
+    r.disk.kv.as_mut().expect("盘").commit_spill(&plan).expect("落账");
+    let ia = crate::disk_index::ChainIndex::new(32, ta).expect("A 索引");
+    r.adopt_disk_chains(&[ia]).expect("重建树");
+    r.set_chain_owner(7, &[ha]);
+    let block = r.kv_disk_block_bytes().expect("盘块");
+    let plan = r.kv_disk_plan_evict_sessions(block, &[], &[7]);
+    assert!(plan.victims.is_empty(), "活跃会话盘块不得被淘汰: {plan:?}");
+    assert_eq!(plan.freed_bytes, 0, "不足就返回短计划，绝不回落踢活跃会话");
+}
+
 /// **S6.1 带指纹重建**：盘上内容键由 `(tokens, tags)` 算出；索引必须
 /// 用同一份 tags 重建，否则图像/位置链一块都对不上（2026-11-13）。
 #[test]
@@ -956,6 +975,7 @@ fn plan_need_host_prune_respects_protected_pending_chain() {
     let protect = Protected {
         chains: vec![h[1]],
         snaps: Vec::new(),
+        active_sessions: Vec::new(),
     };
     let v = r
         .plan_need(Need::kv(1, NeedWhy::Pressure), &protect)
@@ -1324,6 +1344,7 @@ fn host_spill_never_evicts_the_request_own_prefix_to_disk() {
             &Protected {
                 chains: r.leg.chain_blocks(tail_mine),
                 snaps: vec![],
+                active_sessions: Vec::new(),
             },
         )
         .expect("计划");

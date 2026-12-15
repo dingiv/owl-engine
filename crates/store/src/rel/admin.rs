@@ -555,13 +555,14 @@ impl Rel {
             disk_enabled: self.disk.kv.is_some() || self.disk.snap.is_some(),
             bulk_drop_when_tier_full: self.gate.bulk_drop_when_tier_full,
         };
-        crate::hooks::plan_capacity(
+        crate::hooks::plan_capacity_scoped(
             &self.leg,
             &self.snapshot.state,
             self.gate.evict.as_ref(),
             need,
             &protect.chains,
             &protect.snaps,
+            &protect.active_sessions,
             room,
         )
     }

@@ -615,6 +615,16 @@ impl BlockLeg {
     /// 任何可削面 ⇒ `land` 直接 `共享宿主层越界` 500（fork 用例现场）。
     /// 削减只删**宿主副本**，设备前缀不动，所以半链削尾是安全且必要的活性阀门。
     pub fn host_prune_candidates(&self, protect: &[ChainHash], limit: usize) -> Vec<ChainHash> {
+        self.host_prune_candidates_scoped(protect, &[], limit)
+    }
+
+    /// 同 [`Self::host_prune_candidates`]，额外硬排除 `active_sessions` 的链。
+    pub fn host_prune_candidates_scoped(
+        &self,
+        protect: &[ChainHash],
+        active_sessions: &[u64],
+        limit: usize,
+    ) -> Vec<ChainHash> {
         if limit == 0 {
             return Vec::new();
         }
@@ -622,6 +632,9 @@ impl BlockLeg {
             .kv
             .evict_candidates(protect)
             .into_iter()
+            .filter(|c| {
+                active_sessions.is_empty() || !active_sessions.contains(&c.session)
+            })
             .filter_map(|c| c.chain.map(|h| (h, c.last_use)))
             .collect();
         leaves.sort_by_key(|(_, t)| *t);
@@ -635,8 +648,13 @@ impl BlockLeg {
                 if out.len() >= limit {
                     break;
                 }
-                if b.slot.is_some() || protect.contains(&b.chain) || !self.host_contains(b.chain) {
-                    break; // 设备块 / 保护段 / 盘上-only：再往上不属于"冷宿主面"
+                if b.slot.is_some()
+                    || protect.contains(&b.chain)
+                    || (!active_sessions.is_empty()
+                        && active_sessions.contains(&self.kv.session_of(b.chain)))
+                    || !self.host_contains(b.chain)
+                {
+                    break; // 设备块 / 保护段 / 活跃会话 / 盘上-only：再往上不属于"冷宿主面"
                 }
                 if seen.insert(b.chain) {
                     out.push(b.chain);
@@ -1393,6 +1411,10 @@ impl BlockLeg {
     }
 
     /// 一块现在在哪(不在账里 = 响亮拒)。
+    pub fn touch_chains(&mut self, chains: &[ChainHash]) {
+        self.kv.touch_chains(chains);
+    }
+
     pub fn carrier_of(&self, chain: ChainHash) -> StoreResult<Carrier> {
         match self.kv.locate(chain) {
             Some(crate::tier::Tier::Gpu) => Ok(Carrier::Device(self.kv.bound_slot(chain)?)),

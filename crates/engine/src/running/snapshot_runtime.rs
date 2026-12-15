@@ -32,10 +32,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             session_cap: self.boot.cfg.knobs.snap_session_cap,
             session_device_cap: self.boot.cfg.knobs.snap_session_device_cap,
         };
+        // 活跃 turn 的最新恢复点不能被同会话的 Replace 顶掉。
+        let mut protect_admit: Vec<owl_store::SnapKey> = Vec::new();
+        if let Ok(act) = self.ingress.active_turn() {
+            if let Some(k) = act.last_snap {
+                protect_admit.push(k);
+            }
+        }
         match self
             .memory
             .bank
-            .admit_snap(sid, key, durability, policy, &[])
+            .admit_snap(sid, key, durability, policy, &protect_admit)
         {
             owl_store::SnapAdmit::Add => {
                 owl_shared::metrics::with_metrics_store(|m| {

@@ -275,6 +275,25 @@ impl Store {
         self.rel.snap_victim_order(protect)
     }
 
+    /// 快照淘汰顺序（带活跃会话硬保护）。
+    pub fn snap_victim_order_scoped(
+        &self,
+        protect: &[crate::SnapKey],
+        active_sessions: &[u64],
+    ) -> crate::StoreResult<Vec<crate::SnapKey>> {
+        self.rel.snap_victim_order_scoped(protect, active_sessions)
+    }
+
+    /// **唯一快照受害者选择入口**（store 算顺序/保护，engine 只执行）。
+    pub fn select_snap_victim(
+        &self,
+        key: crate::SnapKey,
+        protect: &[crate::SnapKey],
+        active_sessions: &[u64],
+    ) -> crate::StoreResult<Option<crate::SnapKey>> {
+        self.rel.select_snap_victim(key, protect, active_sessions)
+    }
+
     /// GDN 行字节。
     pub fn row_bytes(&self) -> usize {
         self.rel.row_bytes()

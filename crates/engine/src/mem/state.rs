@@ -2651,15 +2651,10 @@ impl StatePool {
                 return Some(SnapSlotPick::Victim(i as u32, *want));
             }
         }
-        let (i, _) = self
-            .gdn
-            .snaps
-            .keys
-            .iter()
-            .enumerate()
-            .filter_map(|(i, k)| k.map(|k| (i, k)))
-            .min_by_key(|(i, _)| self.gdn.snaps.last_use[*i])?;
-        Some(SnapSlotPick::Victim(i as u32, self.gdn.snaps.keys[i]?))
+        // **不再本地 LRU 兜底**：顺序只能来自 store（唯一淘汰序 API）。
+        // store 说无可逐（活跃/保护面占满）就返回 None，由调用方跳过 capture /
+        // 响亮拒 restore，绝不能在这里另挑一个“最老”的槽把人踢掉。
+        None
     }
 
     /// 片规格(逐 (层,quad);槽内偏移由 store 的 `plan_snap_*` 按

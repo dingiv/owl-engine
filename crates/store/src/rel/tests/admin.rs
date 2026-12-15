@@ -219,6 +219,7 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
             &Protected {
                 chains: vec![tail],
                 snaps: vec![],
+                active_sessions: Vec::new(),
             },
         )
         .expect("计划");
@@ -273,6 +274,7 @@ fn all_protected_without_host_is_rejected() {
             &Protected {
                 chains: vec![tail],
                 snaps: vec![],
+                active_sessions: Vec::new(),
             },
         )
         .expect("计划");

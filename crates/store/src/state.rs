@@ -471,12 +471,12 @@ impl StateStore {
             && self.session_live_in_tier(session, Tier::Gpu) >= policy.session_device_cap
         {
             let victim = self
-                .uniform_history_victim(session, protect, Some(Tier::Gpu))
-                .or_else(|| {
-                    self.oldest_role_victim(session, SnapRole::History, protect, Some(Tier::Gpu))
-                })
+                .oldest_role_victim(session, SnapRole::History, protect, Some(Tier::Gpu))
                 .or_else(|| {
                     self.oldest_role_victim(session, SnapRole::Tail, protect, Some(Tier::Gpu))
+                })
+                .or_else(|| {
+                    self.oldest_role_victim(session, SnapRole::Fork, protect, Some(Tier::Gpu))
                 });
             return match victim {
                 Some(k) => SnapAdmit::Replace(k),
@@ -488,13 +488,10 @@ impl StateStore {
         }
         // 需要替换：本会话、非 Transient、未被保护。
         //
-        // **History 的淘汰顺序 = 局部密度优先**（2026-11-25 用户口径）：
-        // 把 History 按 token 边界排序，优先删“左右邻居间隔之和最小”的内部点
-        // ⇒ 从密集处削，尽量让剩余历史点保持均匀；首尾端点保留（它们是
-        // 均匀布局的锚点）。History 为空后才动 Tail，Tail 仍从最老 depth 开始。
+        // **统一按最老/最不活跃（last_use 最小）淘汰**：不做“密集处随机挑点”。
+        // 同角色里先走最老；History 为空后才动 Tail/Fork。
         let victim = self
-            .uniform_history_victim(session, protect, None)
-            .or_else(|| self.oldest_role_victim(session, SnapRole::History, protect, None))
+            .oldest_role_victim(session, SnapRole::History, protect, None)
             .or_else(|| self.oldest_role_victim(session, SnapRole::Tail, protect, None))
             .or_else(|| self.oldest_role_victim(session, SnapRole::Fork, protect, None));
         match victim {
@@ -532,10 +529,7 @@ impl StateStore {
                     && tier.is_none_or(|t| e.tier == t)
                     && !protect.contains(k)
             })
-            .min_by_key(|(_, e)| match role {
-                SnapRole::History => (e.last_use, e.depth as u64),
-                SnapRole::Tail | SnapRole::Fork => (e.depth as u64, e.last_use),
-            })
+            .min_by_key(|(_, e)| (e.last_use, e.depth as u64))
             .map(|(k, _)| *k)
     }
 
@@ -543,6 +537,7 @@ impl StateStore {
     ///
     /// 端点不参与（保留前缀/尾段的锚）；少于 3 个 History 时返回 `None`，
     /// 由调用方回退到最老 History。`depth` = token 边界偏移，同会话内可比。
+    #[allow(dead_code)]
     fn uniform_history_victim(
         &self,
         session: u64,
@@ -1635,14 +1630,14 @@ mod tests {
         let new_tail = SnapKey::at_boundary(ChainHash::new(500));
         assert_eq!(
             s.admit_snap(9, new_tail, SnapDurability::Durable, p, &[]),
-            SnapAdmit::Replace(hist[1]),
-            "先替换局部最密的内部 History（300/301/302 的中间点），不碰 Tail"
+            SnapAdmit::Replace(hist[0]),
+            "按最老/最不活跃淘汰 History（300），不碰 Tail"
         );
         let new_hist = SnapKey::at_boundary(ChainHash::new(501));
         assert_eq!(
             s.admit_snap(9, new_hist, SnapDurability::Durable, p, &[]),
-            SnapAdmit::Replace(hist[1]),
-            "新 History 也只替换内部 History（端点保留）"
+            SnapAdmit::Replace(hist[0]),
+            "新 History 仍按最老 History 淘汰"
         );
 
         // History 空后：Tail 从最老（depth 小）开始，最新尾最后。
@@ -1716,8 +1711,8 @@ mod tests {
         let new = SnapKey::at_boundary(ChainHash::new(400));
         assert_eq!(
             s.admit_snap(23, new, SnapDurability::Durable, p, &[]),
-            SnapAdmit::Replace(b),
-            "GPU 有 3 张、上限 2 ⇒ 削 GPU History 的密集内部点，不碰宿主"
+            SnapAdmit::Replace(a),
+            "GPU 有 3 张、上限 2 ⇒ 削最老 GPU History，不碰宿主"
         );
         assert_eq!(
             s.admit_snap(23, new, SnapDurability::Durable, p, &[a, b, c]),

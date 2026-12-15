@@ -148,6 +148,11 @@ impl Rel {
     /// **盘层也是 store 的事实**：树的 `slot = None` 只说明“不在设备”，
     /// 还要问 `DiskTier` 才能区分 Host / Disk（checkpoint 的复制语义下
     /// 可能两份都在，此时优先 Host —— 运行期可直读，盘只是备份）。
+    /// 批量刷新链块新鲜度（session-local 命中后调用）。
+    pub fn touch_chains(&mut self, chains: &[ChainHash]) {
+        self.leg.touch_chains(chains);
+    }
+
     pub fn carrier_of(&self, chain: ChainHash) -> StoreResult<Carrier> {
         let c = self.leg.carrier_of(chain)?;
         if matches!(c, Carrier::Host)

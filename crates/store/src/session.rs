@@ -506,6 +506,10 @@ impl Store {
         match local {
             Some(hit) => {
                 let blocks = hit.matched_blocks;
+                // 内容命中就是“最近使用”：刷新树 access。否则 session-local
+                // 快路不 touch 树，活跃会话的块在 LRU 里看着很老，
+                // 容量收口会先把它踢掉（2026-12-16 事故：当前链被截断 2903→2189）。
+                self.rel.touch_chains(&hit.hashes[..blocks]);
                 let snap_tier = self
                     .rel
                     .state_locate(crate::SnapKey::at_boundary(hit.hashes[blocks - 1]));

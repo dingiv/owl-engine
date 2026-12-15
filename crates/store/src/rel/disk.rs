@@ -189,13 +189,8 @@ impl Rel {
             return DiskEvictPlanOf::default();
         };
         let is_active = |k: &ChainHash| active_sessions.contains(&self.leg.session_of(*k));
-        let mut plan = d.plan_evict_where(need_bytes, protect, |k| !is_active(k));
-        if plan.freed_bytes < need_bytes {
-            let more = d.plan_evict_where(need_bytes - plan.freed_bytes, protect, is_active);
-            plan.freed_bytes += more.freed_bytes;
-            plan.victims.extend(more.victims);
-        }
-        plan
+        // 严格排除活跃会话：不够就短计划（调用方不得把活跃盘块当“最后来源”）。
+        d.plan_evict_where(need_bytes, protect, |k| !is_active(k))
     }
 
     /// **结算离树孤儿**：树条目已删、盘上仍有副本 ⇒ 盘层出账并把路径交给
@@ -381,7 +376,10 @@ impl Rel {
         self.disk.snap_disk_plan_evict(need_bytes, protect)
     }
 
-    /// **session 感知的快照盘层逐出计划**：先避开活跃 session，不够才动活跃面。
+    /// **session 感知的快照盘层逐出计划**：**严格排除活跃 session**。
+    ///
+    /// 旧实现第二阶段会把活跃 session 的快照当“最后来源”删掉；用户裁决
+    /// 活跃会话的资产任何情况下都不许踢（不够就返回短计划，由调用方回退）。
     pub fn snap_disk_plan_evict_sessions(
         &self,
         need_bytes: usize,
@@ -405,15 +403,7 @@ impl Rel {
                 .snap_holders(*k)
                 .is_some_and(|hs| !hs.is_empty())
         };
-        let mut plan = d.plan_evict_where(need_bytes, protect, |k| !is_active(k) && !is_held(k));
-        if plan.freed_bytes < need_bytes {
-            let more = d.plan_evict_where(need_bytes - plan.freed_bytes, protect, |k| {
-                is_active(k) && !is_held(k)
-            });
-            plan.freed_bytes += more.freed_bytes;
-            plan.victims.extend(more.victims);
-        }
-        plan
+        d.plan_evict_where(need_bytes, protect, |k| !is_active(k) && !is_held(k))
     }
 
     /// **严格排除会话的快照盘层逐出计划**（关停 KV 写盘用）。

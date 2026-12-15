@@ -235,6 +235,29 @@ impl PrefixTree {
         slots: &[u32],
         tags: &[BlockTag],
     ) -> TreeUpdate {
+        self.insert_keep_impl(tokens, slots, tags, &|_, _| false, false)
+    }
+
+    /// 同 [`Self::insert`]，但容量收口跳过 `keep(chain, slot)` 为真的叶
+    /// （= 仍在活跃 turn/会话手里、不可被容量统计踢掉的块）。
+    pub(crate) fn insert_keep(
+        &mut self,
+        tokens: &[u32],
+        slots: &[u32],
+        tags: &[BlockTag],
+        keep: &dyn Fn(ChainHash, Option<u32>) -> bool,
+    ) -> TreeUpdate {
+        self.insert_keep_impl(tokens, slots, tags, keep, true)
+    }
+
+    fn insert_keep_impl(
+        &mut self,
+        tokens: &[u32],
+        slots: &[u32],
+        tags: &[BlockTag],
+        keep: &dyn Fn(ChainHash, Option<u32>) -> bool,
+        protect_fresh: bool,
+    ) -> TreeUpdate {
         if !self.enabled() {
             return TreeUpdate::default();
         }
@@ -257,7 +280,7 @@ impl PrefixTree {
             };
             base = next;
         }
-        self.trim(&mut update);
+        self.trim_keep(&mut update, keep, protect_fresh);
         update
     }
 
@@ -281,7 +304,7 @@ impl PrefixTree {
             };
             base = next;
         }
-        self.trim(&mut update);
+        self.trim_keep(&mut update, &|_, _| false, false);
         update
     }
 
@@ -298,6 +321,28 @@ impl PrefixTree {
         blocks: &[(&[u32], u32)],
         tags: &[BlockTag],
     ) -> TreeUpdate {
+        self.insert_inc_keep_impl(parent0, blocks, tags, &|_, _| false, false)
+    }
+
+    /// 同 [`Self::insert_inc`]，容量收口带 `keep` 保护。
+    pub(crate) fn insert_inc_keep(
+        &mut self,
+        parent0: ChainHash,
+        blocks: &[(&[u32], u32)],
+        tags: &[BlockTag],
+        keep: &dyn Fn(ChainHash, Option<u32>) -> bool,
+    ) -> TreeUpdate {
+        self.insert_inc_keep_impl(parent0, blocks, tags, keep, true)
+    }
+
+    fn insert_inc_keep_impl(
+        &mut self,
+        parent0: ChainHash,
+        blocks: &[(&[u32], u32)],
+        tags: &[BlockTag],
+        keep: &dyn Fn(ChainHash, Option<u32>) -> bool,
+        protect_fresh: bool,
+    ) -> TreeUpdate {
         if !self.enabled() || blocks.is_empty() {
             return TreeUpdate::default();
         }
@@ -313,7 +358,7 @@ impl PrefixTree {
             };
             base = next;
         }
-        self.trim(&mut update);
+        self.trim_keep(&mut update, keep, protect_fresh);
         update
     }
 
@@ -391,10 +436,26 @@ impl PrefixTree {
     }
 
     /// 容量收口(两条入口共用):超 `cap` 的部分按最老叶逐出。
-    fn trim(&mut self, update: &mut TreeUpdate) {
+    fn trim_keep(
+        &mut self,
+        update: &mut TreeUpdate,
+        keep: &dyn Fn(ChainHash, Option<u32>) -> bool,
+        protect_fresh: bool,
+    ) {
         let excess = self.entries.len().saturating_sub(self.cap);
         if excess > 0 {
-            update.evicted = self.evict(excess);
+            // 本次新登记的块还没走 `apply_tree_update` 的 incref（调用方随后
+            // 才建树引用）⇒ 在生产登记路径里必须视为受保护，不能刚插进去就被
+            // 容量收口踢掉。低层 `PrefixTree::insert` 测试保留旧语义。
+            if protect_fresh {
+                let fresh: HashSet<ChainHash> =
+                    update.inserted.iter().map(|(h, _)| *h).collect();
+                let guarded =
+                    |h: ChainHash, slot: Option<u32>| keep(h, slot) || fresh.contains(&h);
+                update.evicted = self.evict_impl(excess, false, &guarded);
+            } else {
+                update.evicted = self.evict_impl(excess, false, keep);
+            }
         }
     }
 
@@ -406,7 +467,7 @@ impl PrefixTree {
     /// ⚠️ 容量语义:先设备叶,不足再 host 叶(`host` 叶本就在宿主层,
     /// 逐它只丢内容)。要**腾设备槽**请用 `evict_device`（测试/维护面）。
     pub(crate) fn evict(&mut self, n: usize) -> Vec<(ChainHash, Option<u32>)> {
-        self.evict_impl(n, false)
+        self.evict_impl(n, false, &|_, _| false)
     }
 
     /// **只逐设备叶**(腾设备槽语义;§16 定谳:host 叶被逐腾不出槽,白丢内容)。
@@ -415,10 +476,15 @@ impl PrefixTree {
     /// 设备维护面。
     #[cfg(test)]
     pub(crate) fn evict_device(&mut self, n: usize) -> Vec<(ChainHash, Option<u32>)> {
-        self.evict_impl(n, true)
+        self.evict_impl(n, true, &|_, _| false)
     }
 
-    fn evict_impl(&mut self, mut n: usize, device_only: bool) -> Vec<(ChainHash, Option<u32>)> {
+    fn evict_impl(
+        &mut self,
+        mut n: usize,
+        device_only: bool,
+        keep: &dyn Fn(ChainHash, Option<u32>) -> bool,
+    ) -> Vec<(ChainHash, Option<u32>)> {
         let mut evicted = Vec::new();
         // 本趟被跳过的非设备叶(不删条目 —— 容量驱逐那趟还要它们)
         let mut deferred: Vec<(ChainHash, u64)> = Vec::new();
@@ -442,6 +508,11 @@ impl PrefixTree {
             }
             if device_only && e.slot.is_none() {
                 // host 叶:逐它**腾不出设备槽**(反而白丢内容)⇒ 留账、跳过本趟
+                deferred.push((hash, access));
+                continue;
+            }
+            if keep(hash, e.slot) {
+                // 活跃 turn/会话仍引用：容量收口不许摘它（留到显式 store 计划处理）
                 deferred.push((hash, access));
                 continue;
             }
