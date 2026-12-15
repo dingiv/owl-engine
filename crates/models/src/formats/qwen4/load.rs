@@ -388,6 +388,8 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
             swaps: 0,
             decay: 1.0,
             min_gain: 0.0,
+            every: 0,
+            swaps_total: 0,
         },
         ..base.clone()
     };

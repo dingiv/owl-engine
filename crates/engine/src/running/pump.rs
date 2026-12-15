@@ -295,6 +295,12 @@ impl<D: DeviceClient> Engine<D> {
                             .await;
                         owl_shared::timer_end!("engine.phase.spec");
                         self.device.set_phase(saved);
+                        // **轮内自适应打点**（`[store.moe] adapt_every > 0`）：
+                        // 每轮结束（设备已 sync）打一拍，节奏闸在模型侧。
+                        // 关闭档（adapt_every=0 / adaptive=false）在模型侧立刻返回。
+                        if r.is_ok() {
+                            self.moe_adapt_round().await;
+                        }
                         r
                     }
                 }

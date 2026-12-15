@@ -54,7 +54,8 @@
 // 布局：stat[0]=n_miss, [1]=rows_miss, 之后每个阈值 2 个字 (n, rows)；
 //      **stat[16 + x] = 专家 x 的路由行数累积**（跨步只增不清，放置档的数据源）。
 __device__ __forceinline__ void owl_paged_stat_write(
-    const unsigned* cnt, const unsigned* page, unsigned* stat, const int e) {
+    const unsigned* cnt, const unsigned* page, unsigned* stat, const int e,
+    const int count_heat) {
     const int th[4] = {8, 16, 26, 64};
     unsigned nm = 0u, rm = 0u;
     unsigned n_le[4] = {0u, 0u, 0u, 0u}, r_le[4] = {0u, 0u, 0u, 0u};
@@ -62,7 +63,11 @@ __device__ __forceinline__ void owl_paged_stat_write(
         // **路由热度直方图**（2026-12-07；跨步累积在 stat[16..16+E)）：
         // `cnt[x]` = 本步专家 x 的行数（x 未被路由则为 0），**驻留命中也算**
         // —— 放置档要的是"谁被路由得多"，与是否搬页无关。
-        if (cnt[x] != 0u) stat[16 + x] += cnt[x];
+        // **2026-12-19：只为图内窗口档计数**（热度开关由调用方传 `count_heat`）。
+        // 理由：prefill 的 1.3 万条/层会把直方图刷成"几乎均匀"，用它算出的
+        // top-K 覆盖率（91%）与实际 verify 命中率（~0）完全脱节 —— 档必须按
+        // **贵的那条路**（verify 窗口）统计。
+        if (cnt[x] != 0u && count_heat) stat[16 + x] += cnt[x];
         if (page[x] == 0u) continue;
         const unsigned rows = cnt[x];
         ++nm;
@@ -130,7 +135,19 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
     unsigned* __restrict__ hits,          // [E] 路由命中计数（LFU）
     unsigned* __restrict__ page,          // [E] 本步需搬页（1）/ 驻留命中（0）
     unsigned* __restrict__ stat,          // [16 + E] P0 诊断 + 热度直方图（见下）
-    const int n, const int e, const int k, const int policy) {
+    const int n, const int e, const int k, const int policy,
+    // **CPU 桥容量**（0 = 无桥）。>0 时本轮 miss 由主机 CPU 算，
+    // 静态档**不搬页**（否则搬运与 CPU 算力双付：K=64 verify 一轮 75 ms 里
+    // 77% 是 owl_moe_paged_copy_awq）。判据必须显式传：prefill 也走这个核，
+    // 那边没有桥，miss 必须搬。
+    const int bridge_entries,
+    // **PCIe 车道份额**（0..256；对标 Strata `--pcie-frac` / `pcie_num_of`）：
+    // 有桥时把本轮 distinct miss 的**最后** pcie_num/256 个留给 GPU 直接读 host
+    // （零拷贝），其余交 CPU ⇒ 两条车道并行。
+    const int pcie_num,
+    // **top_k**（每 token 路由几个专家）。`k` 是槽数，两者不同 ——
+    // 直方图判据要用它：只看 verify 窗口（t ≥ 2 ⇔ n > top_k）。
+    const int bridge_topk) {
     __shared__ unsigned cnt[OWL_PAGED_MAX_E];
     __shared__ int order[OWL_PAGED_MAX_E];
     __shared__ int miss[OWL_PAGED_MAX_K];
@@ -212,6 +229,113 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
         return;
     }
 
+    // ── **静态热集 decode 轻路**（2026-12-18）──────────────────────────
+    // 旧形：miss 落到下面 thread 0 的串行段 —— 它要扫/清 E 张表
+    // （order 构建 + waves/step_slot/page 三张 [E] 清零），E=256 时
+    // **32~44 µs/层**（nsys 实测 39 发/步 1.24 ms；K=51 档 0.65 ms）。
+    // 静态档 decode **不选 victim、不落 plan**，唯一要做的是按本轮 n 个
+    // routed expert 写「命中保槽 / miss 标 page」——纯 O(n) 且可全块并行。
+    // 非路由项的 waves/step_slot/page 保留旧值无害：下游（slot_ids /
+    // publish）只按本轮 entries 读，下一次被路由时必被重写。
+    // **有桥 + 桥能装下本轮**（2026-12-18 修）：旧条件只放 decode（n≤8），
+    // verify 的 n=48 掉回串行路径 ⇒ 照样排 copy（nsys：copy_awq 1.89 ms/层、
+    // 40 层 = 75 ms/轮 = verify 的 77%），而 CPU 桥**同时**又算了这批专家。
+    // **有桥 + 桥装得下本轮** ⇒ 静态档不搬页（miss 由主机 CPU 算）。
+    // 前提（2026-12-18 已钉）：paged 路的 combine 在 `bridge.is_some()` 时走
+    // `combine_masked`（跳过 w==0 的 CPU entry，不读未初始化 pos），
+    // 且 static 的 plan 在本轮 publish 之前发射。
+    if ((policy == 2 || policy == 3) && bridge_entries > 0 && n <= bridge_entries) {
+        __shared__ unsigned s_static_ns;
+        __shared__ int s_miss_total;
+        // **命中账探针**（2026-12-19）：本轮 distinct 路由专家里有多少 resident
+        // （hit）与 miss，累计进 stat[14]/[15]。零 D2H（host-mapped），
+        // 用来把"命中率低"与"档不对"分开。
+        __shared__ unsigned s_hit, s_miss;
+        if (tid == 0) {
+            s_static_ns = step[0] + 1u;
+            step[0] = s_static_ns;
+            plan_count[0] = 0u;
+            // distinct miss 总数（有桥且要分车道时才数；n ≤ bridge_entries 很小）
+            int total = 0;
+            if (bridge_entries > 0 && pcie_num > 0) {
+                for (int i = 0; i < n; ++i) {
+                    const int x = (int)ids[i];
+                    if (x < 0 || x >= e) continue;
+                    const int rs = (int)res_slot[x];
+                    if (rs >= 0 && rs < k && (int)res_expert[rs] == x) continue;
+                    bool dup = false;
+                    for (int j = 0; j < i; ++j)
+                        if ((int)ids[j] == x) { dup = true; break; }
+                    if (!dup) ++total;
+                }
+            }
+            s_miss_total = total;
+            s_hit = 0u;
+            s_miss = 0u;
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += (int)blockDim.x) {
+            const int x = (int)ids[i];
+            if (x < 0 || x >= e) continue;
+            // **去重守卫**：ids 可能重复（top-k 实现不保证唯一）。只有第一次出现的
+            // 线程写表/计数 —— 旧串行路径每个 expert 也只 `stat += 1` 一次；
+            // 不加这道闸，多线程会重复计数 + 丢更新（+= 是读改写）。n<=8 ⇒ O(n²) 无成本。
+            bool dup = false;
+            for (int j = 0; j < i; ++j) {
+                if ((int)ids[j] == x) { dup = true; break; }
+            }
+            if (dup) continue;
+            const int s_seed = (int)res_slot[x];
+            if (s_seed >= 0 && s_seed < k && (int)res_expert[s_seed] == x) atomicAdd(&s_hit, 1u);
+            else atomicAdd(&s_miss, 1u);
+            const int s = s_seed;
+            if (s >= 0 && s < k && (int)res_expert[s] == x) {
+                waves[x] = 0u;
+                step_slot[x] = (unsigned)s;
+                page[x] = 0u;   // kind = resident（槽）
+                lastuse[s] = s_static_ns;
+            } else {
+                // 有桥：distinct miss 按路由序的前 (1 - pcie_num/256) 交 CPU（kind 2），
+                // 最后 pcie_num/256 留给 GPU 读 host（kind 1）。
+                unsigned kind = 2u;
+                if (bridge_entries > 0 && pcie_num > 0) {
+                    // **路由序**上这是第几个 distinct miss（确定性，不用原子）
+                    int rank = 0;
+                    for (int j = 0; j < i; ++j) {
+                        const int y = (int)ids[j];
+                        if (y < 0 || y >= e || y == x) continue;
+                        const int ys = (int)res_slot[y];
+                        if (ys >= 0 && ys < k && (int)res_expert[ys] == y) continue;
+                        bool dup = false;
+                        for (int q = 0; q < j; ++q)
+                            if ((int)ids[q] == y) { dup = true; break; }
+                        if (!dup) ++rank;
+                    }
+                    // 最后 pcie_num/256 个 miss → GPU 读 host（kind 1），其余 → CPU（2）
+                    if ((rank + 1) * 256 > (int)s_miss_total * (256 - pcie_num)) kind = 1u;
+                }
+                res_slot[x] = 0xFFFFFFFFu;
+                waves[x] = 0xFFFFFFFFu;
+                step_slot[x] = 0xFFFFFFFFu;
+                page[x] = kind;
+            }
+            // 热度直方图（与串行段的 `stat[16+x] += cnt[x]` 同口径）。
+            // **只统计 verify 窗口（n > top_k ⇒ t ≥ 2，2026-12-19）**：裸 decode 的
+            // 路由已经被每层 top-K 覆盖到 100%（实测 `裸步 miss=0`），而 verify 的
+            // 草稿行走另一套分布、miss ~95% —— 热度档要为**贵的那条路**优化。
+            // 串行段（prefill / 无桥）仍按老口径写，互不影响（两条路互斥）。
+            const unsigned c = cnt[x];
+            if (c != 0u && n > bridge_topk) stat[16 + x] += c;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            // 单线程写 ⇒ 不需要原子（host-mapped，GPU 写 host 读）
+            if (s_hit != 0u) stat[14] += s_hit;
+            if (s_miss != 0u) stat[15] += s_miss;
+        }
+        return;
+    }
+
     if (tid != 0) return;
 
     // 需要的 expert（升序；确定性）
@@ -248,7 +372,14 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
 
     // **静态 decode 热集**（policy=2，n<=8）：命中保槽；miss 只写 page=1，
     // 不选 victim、不落 plan。热集 = prefill 结束时的 resident 集。
-    if ((policy == 2 || policy == 3) && n <= 8) {
+    // **有桥 + 桥能装下本轮**（2026-12-18 修）：旧条件只放 decode（n≤8），
+    // verify 的 n=48 掉回串行路径 ⇒ 照样排 copy（nsys：copy_awq 1.89 ms/层、
+    // 40 层 = 75 ms/轮 = verify 的 77%），而 CPU 桥**同时**又算了这批专家。
+    // **有桥 + 桥装得下本轮** ⇒ 静态档不搬页（miss 由主机 CPU 算）。
+    // 前提（2026-12-18 已钉）：paged 路的 combine 在 `bridge.is_some()` 时走
+    // `combine_masked`（跳过 w==0 的 CPU entry，不读未初始化 pos），
+    // 且 static 的 plan 在本轮 publish 之前发射。
+    if ((policy == 2 || policy == 3) && bridge_entries > 0 && n <= bridge_entries) {
         int nmiss = 0;
         for (int i = 0; i < need_n; ++i) {
             const int x = order[i];
@@ -266,7 +397,7 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             }
         }
         plan_count[0] = 0u;
-        owl_paged_stat_write(cnt, page, stat, e);
+        owl_paged_stat_write(cnt, page, stat, e, bridge_entries > 0 && n <= bridge_entries);
         return;
     }
 
@@ -336,7 +467,7 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             ++c;
         }
         plan_count[0] = (unsigned)c;
-        owl_paged_stat_write(cnt, page, stat, e);
+        owl_paged_stat_write(cnt, page, stat, e, bridge_entries > 0 && n <= bridge_entries);
         return;
     }
 
@@ -490,7 +621,7 @@ extern "C" __global__ void owl_moe_paged_plan_f32(
             ++nsafe;
         }
         plan_count[0] = (unsigned)nsafe;
-        owl_paged_stat_write(cnt, page, stat, e);
+        owl_paged_stat_write(cnt, page, stat, e, bridge_entries > 0 && n <= bridge_entries);
     }
 }
 
@@ -999,57 +1130,67 @@ extern "C" __global__ void owl_moe_paged_copy_awq_ring(
     const unsigned long long buz,
     const unsigned long long bdz,
     const int e, const int batch, const int count, const int r, const int ring_off) {
-    const int local = (int)blockIdx.x / OWL_PAGED_COPY_SPLIT;
-    const int part = (int)blockIdx.x % OWL_PAGED_COPY_SPLIT;
-    if (local >= count) return;
-    const int ex = (int)experts[(size_t)batch * (size_t)count + (size_t)local];
-    const int slot = ring_off + local;
-    if (ex < 0 || ex >= e) return;
-
-    const unsigned char* src;
-    unsigned char* dst;
-    unsigned long long bytes;
-    switch (blockIdx.y) {
-        case 0: src = hg;  dst = dg;  bytes = bg;  break;
-        case 1: src = hu;  dst = du;  bytes = bu;  break;
-        case 2: src = hd;  dst = dd;  bytes = bd;  break;
-        case 3: src = hgs; dst = dgs; bytes = bgs; break;
-        case 4: src = hus; dst = dus; bytes = bus; break;
-        case 5: src = hds; dst = dds; bytes = bds; break;
-        case 6: src = hgz; dst = dgz; bytes = bgz; break;
-        case 7: src = huz; dst = duz; bytes = buz; break;
-        default: src = hdz; dst = ddz; bytes = bdz; break;
-    }
-    if (bytes == 0) return;
-    src += (unsigned long long)ex * bytes;
-    dst += (unsigned long long)slot * bytes;
-
+    // **persistent 小 grid**（2026-12-20）：旧形 grid=(R*16, 9) 最多 4608 个
+    // block（多数是空 block 早退），且 copy 核在另一条流上占满 SM 的 warp 槽，
+    // 把同层 COMPUTE 流上的核（尤其 quant_i8_row 3.1ms vs 单独 0.18ms！）饿死
+    // 10~20×。改成固定 ≤96 block 的持久 grid：每个 block 依次领
+    // (segment, expert_local, part) 任务，PCIe 在飞字节够（96×256×4×16B=1.5MB），
+    // 而 SM 占用只剩 1 block/SM 量级，compute 核可同驻。
     const int tid = (int)threadIdx.x;
     const int nthreads = (int)blockDim.x;
-    unsigned long long chunk = (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
-    // 每个 part 的起点必须 16B 对齐（否则 uint4 路径越界/错读；SPLIT>8
-    // 时 chunk 往往不是 16 的倍数 —— 2026-12-12 门抓到）。
-    chunk = (chunk + 15ull) & ~15ull;
-    const unsigned long long lo = (unsigned long long)part * chunk;
-    const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
-    if (lo >= hi) return;
     const unsigned long long stride = 16ull * (unsigned long long)nthreads;
-    unsigned long long off = lo + (unsigned long long)tid * 16ull;
-    for (; off + 4ull * stride <= hi; off += 4ull * stride) {
-        const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
-        const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
-        const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
-        const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
-        *reinterpret_cast<uint4*>(dst + off) = a;
-        *reinterpret_cast<uint4*>(dst + off + stride) = b;
-        *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
-        *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+    const int total = count * OWL_PAGED_COPY_SPLIT * 9;
+    for (int task = (int)blockIdx.x; task < total; task += (int)gridDim.x) {
+        const int seg = task / (count * OWL_PAGED_COPY_SPLIT);
+        const int rem = task - seg * (count * OWL_PAGED_COPY_SPLIT);
+        const int local = rem / OWL_PAGED_COPY_SPLIT;
+        const int part = rem - local * OWL_PAGED_COPY_SPLIT;
+        if (local >= count) continue;
+        const int ex = (int)experts[(size_t)batch + (size_t)local];
+        const int slot = ring_off + local;
+        if (ex < 0 || ex >= e) continue;
+
+        const unsigned char* src;
+        unsigned char* dst;
+        unsigned long long bytes;
+        switch (seg) {
+            case 0: src = hg;  dst = dg;  bytes = bg;  break;
+            case 1: src = hu;  dst = du;  bytes = bu;  break;
+            case 2: src = hd;  dst = dd;  bytes = bd;  break;
+            case 3: src = hgs; dst = dgs; bytes = bgs; break;
+            case 4: src = hus; dst = dus; bytes = bus; break;
+            case 5: src = hds; dst = dds; bytes = bds; break;
+            case 6: src = hgz; dst = dgz; bytes = bgz; break;
+            case 7: src = huz; dst = duz; bytes = buz; break;
+            default: src = hdz; dst = ddz; bytes = bdz; break;
+        }
+        if (bytes == 0) continue;
+        src += (unsigned long long)ex * bytes;
+        dst += (unsigned long long)slot * bytes;
+        unsigned long long chunk =
+            (bytes + OWL_PAGED_COPY_SPLIT - 1) / OWL_PAGED_COPY_SPLIT;
+        chunk = (chunk + 15ull) & ~15ull;
+        const unsigned long long lo = (unsigned long long)part * chunk;
+        const unsigned long long hi = (lo + chunk < bytes) ? (lo + chunk) : bytes;
+        if (lo >= hi) continue;
+        unsigned long long off = lo + (unsigned long long)tid * 16ull;
+        for (; off + 4ull * stride <= hi; off += 4ull * stride) {
+            const uint4 a = __ldg(reinterpret_cast<const uint4*>(src + off));
+            const uint4 b = __ldg(reinterpret_cast<const uint4*>(src + off + stride));
+            const uint4 c = __ldg(reinterpret_cast<const uint4*>(src + off + 2ull * stride));
+            const uint4 d = __ldg(reinterpret_cast<const uint4*>(src + off + 3ull * stride));
+            *reinterpret_cast<uint4*>(dst + off) = a;
+            *reinterpret_cast<uint4*>(dst + off + stride) = b;
+            *reinterpret_cast<uint4*>(dst + off + 2ull * stride) = c;
+            *reinterpret_cast<uint4*>(dst + off + 3ull * stride) = d;
+        }
+        for (; off + 16ull <= hi; off += stride)
+            *reinterpret_cast<uint4*>(dst + off) =
+                __ldg(reinterpret_cast<const uint4*>(src + off));
+        for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid;
+             i < hi; i += (unsigned long long)nthreads)
+            dst[i] = src[i];
     }
-    for (; off + 16ull <= hi; off += stride)
-        *reinterpret_cast<uint4*>(dst + off) = __ldg(reinterpret_cast<const uint4*>(src + off));
-    for (unsigned long long i = (hi / 16ull) * 16ull + (unsigned long long)tid; i < hi;
-         i += (unsigned long long)nthreads)
-        dst[i] = src[i];
 }
 
 // ── ⑨b ring 的 **bounds 感知 silu·mul**（2026-12-12）────────────────────
@@ -1115,7 +1256,7 @@ extern "C" __global__ void owl_moe_paged_map_from_list(
     } else {
         const int local = i - ring_off;
         if (local >= 0 && local < count) {
-            const int j = batch * count + local;
+            const int j = batch + local;   // batch = 起始下标（见 copy_ring 同注）
             if (j < n) {
                 ex = (int)experts[j];
                 slot = i;
@@ -1186,37 +1327,63 @@ extern "C" __global__ void owl_moe_cpu_publish_f32(
     const int max_cpu,
     const int static_mask) {
     (void)dep;
-    (void)page;
     const int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
-    // 单 CTA：entry 顺序写 + cpu budget 选择只由 thread 0 做，n <= 16*32，
-    // 串行 128 项远小于 CPU 腿本身；GPU 侧并行只留 x 拷贝。
+    // **零 CPU entry 的整体短路**（2026-12-19）：`used == 0`（本轮全 resident/
+    // PCIe 车道）时 h_x / req 都不必动 —— CPU 侧不会被唤起（req 不涨 ⇒
+    // dispatcher 的 req==done 早退），图内 `wait` 也立刻解开（target==done）。
+    // 之前无条件拷 h_x（t=5 时 40 KB 写 host-mapped ≈ 15 µs/层）+ 结束 fence
+    // + 递增 req，是 K=192 档 22 µs/层里的一半。
+    // 非 0 号块保持旧行为（s_used=-1）：h_x 只是 CPU 的输入，多拷无害；
+    // req 只由 0 号块 thread 0 递增，故短路判据只需 0 号块准确。
+    __shared__ int s_used;
+    __shared__ unsigned s_rowmask;   // bit(row) = 该 token 行有 CPU entry（t <= 32）
+    if (threadIdx.x == 0) {
+        s_used = (blockIdx.x == 0) ? 0 : -1;
+        s_rowmask = (blockIdx.x == 0) ? 0u : 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    // **串行 thread 0，写合并**（2026-12-19 负结果）：把 per-entry 段并行到 n 个线程
+    // 实测 publish 12.8 → 3.0 µs，但 `wait` 8.3 → 21.0 µs（净 **+2.8**）：
+    // 32 个线程各写 1 个 4B 到同几个 host cache line ⇒ 打散成 32 次 PCIe 事务，
+    // 串行时反而能合并成几次；而 fence 只保序不等落地，迟到的写只会在 wait 里补上。
+    // 所以这里保留串行（写合并），只拿掉 static 档的两次死读（`res_slot/res_expert`
+    // 在 `static_mask` 下用不到，kind 已由 plan 写进 `page`）。
     if (tid == 0) {
         int used = 0;
+        unsigned rowmask = 0u;
         for (int i = 0; i < n; ++i) {
             const int ex = (int)ids[i];
             const bool valid = ex >= 0 && ex < experts;
-            // static 直接按 resident 表判：publish 不再依赖 plan 写 page 的时序。
-            const int rs = valid ? (int)res_slot[ex] : -1;
-            const bool resident =
-                rs >= 0 && rs < slots && ((int)res_expert[rs] == ex);
-            const bool cpu = valid && (static_mask ? !resident : (ex >= gpu_experts));
+            // static_mask（有桥）：plan 已经把 kind 写进 page（0 槽 / 1 PCIe / 2 CPU）。
+            const bool cpu = valid && (static_mask ? (page[ex] >= 2u) : (ex >= gpu_experts));
             const bool take = cpu && (static_mask || max_cpu <= 0 || used < max_cpu);
             if (take) ++used;
             const int row = (k > 0) ? (i / k) : 0;
             // 未选中的 CPU entry 把 expert 写 0：CPU 侧按 >= gpu_experts
             // 过滤，天然跳过；GPU 看到原 id，仍会 copy/GEMM。
             h_expert[i] = (unsigned)(take ? ex : (valid && !cpu ? ex : 0));
-            h_row[i] = (unsigned)row;
+            // `row`/`x` 只有 CPU entry 用（combine 按 `w != 0` 过滤 ⇒ GPU entry 的
+            // 旧值永不被读）；未选中就不写，省掉每次 4B 的 PCIe 标量写。
+            if (take) {
+                h_row[i] = (unsigned)row;
+                if (row < 32) rowmask |= 1u << row;
+            }
             h_weight[i] = take ? weights[i] : 0.0f;
             masked[i] = take ? 0.0f : weights[i];
             // -1 = CPU entry：plan 忽略、slot_ids 映到 K、dispatch 不铺平。
-            // 单波 combine 走 `owl_moe_combine_masked_f16`（先看 route_w==0
-            // 跳过，不读未初始化 pos），所以这里可以安全用 -1。
             masked[n + i] = take ? -1.0f : ids[i];
         }
         h_n[0] = (unsigned)n;
+        s_used = used;
+        s_rowmask = rowmask;
     }
+    __syncthreads();
+    if (s_used == 0) return;   // 本轮没有 CPU entry：不唤起 host，不等
+    // 只拷有 CPU entry 的 token 行（t=5 时通常 1~2 行 ⇒ 40 KB → 8~16 KB）。
+    const unsigned rowmask = s_rowmask;
     for (int i = tid; i < t * h; i += (int)blockDim.x * (int)gridDim.x) {
+        const int row = i / h;
+        if (row >= 32 || ((rowmask >> row) & 1u) == 0u) continue;
         h_x[i] = __half2float(x[i]);
     }
     // 每个写者先做系统级 fence，再让 thread 0 递增 req：CPU 看到 req 时
@@ -1260,6 +1427,15 @@ extern "C" __global__ void owl_moe_cpu_wait_u32(
 // ── ⑬ decode hit/miss 分流（T=1 两波；2026-12-13）─────────────────────
 // page[expert] = 0 命中 / 1 miss。输出 packed [4n]：
 // hit_ids ‖ hit_w ‖ miss_ids ‖ miss_w；另一波置 -1 / 0。
+// **三分类路由分拣**（2026-12-18；对标 Strata 的 `kind[] = {-1 CPU, 0 VRAM, 1 PCIe}`）：
+// `page[ex]` 现在是 **kind**（0 = resident 槽、1 = GPU 直接读 host（PCIe 车道）、
+// 2 = CPU 车道）。CPU 车道由 `cpu_publish` 屏蔽，GPU 侧只跑 0 和 1 两条：
+//   out[0..n)   = hit   (id, w)
+//   out[n..2n)  = hit   w
+//   out[2n..3n) = pcie  id
+//   out[3n..4n) = pcie  w
+//   out[4n..5n) = cpu   id
+//   out[5n..6n) = cpu   w
 extern "C" __global__ void owl_moe_paged_split_page_f32(
     const float* __restrict__ ids,
     const float* __restrict__ weights,
@@ -1270,9 +1446,242 @@ extern "C" __global__ void owl_moe_paged_split_page_f32(
     if (i >= n) return;
     const int ex = (int)ids[i];
     const bool valid = ex >= 0 && ex < e;
-    const bool miss = valid && page[ex] != 0u;
-    out[i] = (valid && !miss) ? ids[i] : -1.0f;
-    out[n + i] = (valid && !miss) ? weights[i] : 0.0f;
-    out[2 * n + i] = miss ? ids[i] : -1.0f;
-    out[3 * n + i] = miss ? weights[i] : 0.0f;
+    const unsigned kind = valid ? page[ex] : 0u;
+    const bool hit = valid && kind == 0u;
+    const bool pcie = valid && kind == 1u;
+    const bool cpu = valid && kind >= 2u;
+    out[i] = hit ? ids[i] : -1.0f;
+    out[n + i] = hit ? weights[i] : 0.0f;
+    out[2 * n + i] = pcie ? ids[i] : -1.0f;
+    out[3 * n + i] = pcie ? weights[i] : 0.0f;
+    out[4 * n + i] = cpu ? ids[i] : -1.0f;
+    out[5 * n + i] = cpu ? weights[i] : 0.0f;
+}
+
+
+// ── ⑭ prefill CPU share（2026-12-20）─────────────────────────────────────
+//
+// 静态切分：ring.host_experts 的前段走 GPU ring 拷贝，尾部 cpu_experts 个
+// 交空闲 CPU 池（host bank 直读、零 PCIe）。LSB 顺序与 decode bridge 互不影响：
+//   · `prefill_publish`：单 CTA 写 masked route（设备）+ 共享 host 账
+//     （weight/expert）+ 每层 n，最后 req++（dispatcher 见 req!=done 就 taker）；
+//   · `quant_act_i8_row_host_f16`：把 x16 [t,H] 按 QuantAct 的 per-32 组规约
+//     （scale/group_sum）直接写到 host-mapped 缓冲 —— CPU 端零量化；
+//   · `combine_cpu_prefill_f32`：每 token row 一个 block，按 top-k 逐条看
+//     cpu_flag；CPU entry 加 weight*parts[entry]（parts 是 host-mapped，
+//     只读真正 CPU 的行），其余只读 routed。
+extern "C" __global__ void owl_moe_paged_prefill_publish_f32(
+    const float* __restrict__ ids,       // [n]
+    const float* __restrict__ weights,   // [n]
+    const unsigned* __restrict__ cpu_flag, // [e] 1 = CPU
+    const unsigned* __restrict__ dep,    // [1] 执行边（x 量化先完成），不解引用
+    float* __restrict__ masked,          // [2n] out（masked weights ‖ masked ids）
+    float* __restrict__ h_weight,        // [n] host-mapped
+    unsigned* __restrict__ h_expert,     // [n] host-mapped
+    unsigned* __restrict__ h_n,          // [1] host-mapped（每层）
+    unsigned* __restrict__ h_req,        // [1] host-mapped（每层）
+    const int n, const int k, const int e) {
+    (void)dep;
+    (void)k;
+    const int tid = (int)threadIdx.x;
+    const int nt = (int)blockDim.x;
+    for (int i = tid; i < n; i += nt) {
+        const int ex = (int)ids[i];
+        const bool cpu = (ex >= 0 && ex < e && cpu_flag[ex] != 0u);
+        h_weight[i] = cpu ? weights[i] : 0.0f;
+        h_expert[i] = cpu ? (unsigned)ex : 0u;
+        masked[i] = cpu ? 0.0f : weights[i];
+        masked[n + i] = cpu ? -1.0f : ids[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        h_n[0] = (unsigned)n;
+        __threadfence_system();
+        volatile unsigned* r = h_req;
+        *r = *r + 1u;
+    }
+}
+
+// **block 级写合并**（2026-12-20）：旧版 1 warp/组，lane0 各自往 host 写
+// 4B scale/sum（65536 个 warp × 2 次标量写 + 32B x 写 ⇒ 1.9ms/层，只有
+// 1.4 GB/s）。现在 1 block = 同一行的连续 8 个组（256 线程 = 8 warp）：
+// warp 内照旧算（设备读 32×f16 合并），结果落 shared；再由 block 合并成
+// 256B 的 x 写（64×u32 合并）+ 32B 的 scale/sum 写（8 线程各一次）。
+// 算式逐位不变（warp 归约同序；__fmul_rn/__fadd_rn 防 FMA 收缩）。
+extern "C" __global__ void owl_moe_quant_act_i8_row_host_f16(
+    const __half* __restrict__ x,     // [t, h]
+    signed char* __restrict__ xq_x,   // [t, h] host-mapped
+    float* __restrict__ xq_scale,     // [t, g] host-mapped
+    unsigned* __restrict__ xq_sum,    // [t, g] host-mapped（i32 位型）
+    unsigned* __restrict__ dep_out,   // [1] 设备（节点输出 / 依赖锚）
+    const int t, const int h) {
+    const int groups = h / 32;
+    const int gpr = (groups + 7) / 8;   // blocks per row
+    const int row = (int)blockIdx.x / gpr;
+    const int gb = (int)blockIdx.x - row * gpr;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = gb * 8 + warp;
+    __shared__ signed char sx[256];
+    __shared__ float sscale[8];
+    __shared__ unsigned ssum[8];
+    if (row < t && g < groups) {
+        const int c = g * 32 + lane;
+        const float v = __half2float(x[(size_t)row * (size_t)h + (size_t)c]);
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float scale = fmaxf(__fdiv_rn(amax, 127.0f), 1e-6f);
+        const float inv = (amax > 0.0f) ? __fdiv_rn(127.0f, amax) : 0.0f;
+        const float y = __fmul_rn(v, inv);
+        const float cs = copysignf(0.5f, y);
+        float rr = __fadd_rn(y, cs);
+        rr = fminf(fmaxf(rr, -127.0f), 127.0f);
+        const int q = (int)rr;   // 截断向零（= Rust `as i32` / cvttps）
+        int s = q;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        sx[warp * 32 + lane] = (signed char)q;
+        if (lane == 0) {
+            sscale[warp] = scale;
+            ssum[warp] = (unsigned)s;
+        }
+    } else if (lane == 0 && warp < 8) {
+        sscale[warp] = 0.0f;
+        ssum[warp] = 0u;
+    }
+    __syncthreads();
+    if (row >= t) return;
+    const int nvalid = min(8, groups - gb * 8);
+    // x：nvalid×32 字节 → 4B 字合并写（64 线程写 256B 连续）
+    const int nwords = nvalid * 8;
+    unsigned* dst_x = reinterpret_cast<unsigned*>(
+        xq_x + (size_t)row * (size_t)h + (size_t)gb * 256u);
+    for (int i = tid; i < nwords; i += (int)blockDim.x) {
+        const signed char* p = sx + i * 4;
+        unsigned v;
+        v = (unsigned)(unsigned char)p[0] | ((unsigned)(unsigned char)p[1] << 8) |
+            ((unsigned)(unsigned char)p[2] << 16) | ((unsigned)(unsigned char)p[3] << 24);
+        dst_x[i] = v;
+    }
+    if (tid < nvalid) {
+        xq_scale[(size_t)row * (size_t)groups + (size_t)gb * 8 + (size_t)tid] =
+            sscale[tid];
+    } else if (tid >= 32 && tid < 32 + nvalid) {
+        const int j = tid - 32;
+        xq_sum[(size_t)row * (size_t)groups + (size_t)gb * 8 + (size_t)j] = ssum[j];
+    }
+    if (blockIdx.x == 0 && tid == 0) dep_out[0] = 1u;
+}
+
+extern "C" __global__ void owl_moe_combine_cpu_prefill_f32(
+    const __half* __restrict__ routed,     // [t, h]
+    const float* __restrict__ ids,         // [n]
+    const float* __restrict__ weights,     // [n]
+    const unsigned* __restrict__ cpu_flag, // [e]
+    const float* __restrict__ parts,       // [n, h] host-mapped（按 entry 下标）
+    const unsigned* __restrict__ dep,      // [1] 只建边，不读
+    __half* __restrict__ out,              // [t, h]
+    const int t, const int k, const int h, const int e) {
+    (void)dep;
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
+    __shared__ float sw[32];
+    __shared__ int sc[32];
+    const int tid = (int)threadIdx.x;
+    if (tid < k && tid < 32) {
+        const int ent = row * k + tid;
+        const int ex = (int)ids[ent];
+        const bool cpu = (ex >= 0 && ex < e && cpu_flag[ex] != 0u);
+        sc[tid] = cpu ? 1 : 0;
+        sw[tid] = cpu ? weights[ent] : 0.0f;
+    }
+    __syncthreads();
+    const int col = (int)blockIdx.y * (int)blockDim.x + tid;
+    if (col >= h) return;
+    float acc = __half2float(routed[(size_t)row * (size_t)h + (size_t)col]);
+    for (int j = 0; j < k && j < 32; ++j) {
+        if (sc[j]) {
+            const size_t ent = (size_t)(row * k + j);
+            acc += sw[j] * parts[ent * (size_t)h + (size_t)col];
+        }
+    }
+    out[(size_t)row * (size_t)h + (size_t)col] = __float2half(acc);
+}
+
+// ── ⑮ prefill CPU share：按本轮路由行数挑「最省的 C 个非驻留专家」给 CPU ──
+//
+// 固定结构（静态 DAG 里 batch 数不能变）：GPU ring 只搬**固定 G 个**
+// 非驻留专家（本轮路由行数最多的 G 个），其余非驻留路由专家交 CPU 池
+// （最省的；若它们全路由，则正好 C = E−K−G 个）。E ≤ 256（Qwen4）。
+// 输出：
+//   cpu_flag[E]   = 1（CPU）/ 0；
+//   stream_list[G]= GPU ring 的专家 id（前 valid_gpu 有效，尾部 0xFFFFFFFF 哨兵）；
+// 同时天然修复 adaptive 换槽后「静态 host_experts 列表过期」的问题：
+// 驻留判定读本层 res_slot/res_expert，完全不依赖装载期列表。
+// 排序：256 项 bitonic（key = count<<32 | expert；非候选 = 全 F，排到尾部）。
+extern "C" __global__ void owl_moe_paged_select_cpu_f32(
+    const float* __restrict__ off,          // [e+1] 未 mask 的每专家行数前缀和
+    const unsigned* __restrict__ res_slot,  // [e]
+    const unsigned* __restrict__ res_expert,// [k]
+    unsigned* __restrict__ cpu_flag,        // [e] inout（覆写 0/1）
+    const unsigned* __restrict__ dep,       // [1+] 执行边（x 量化先完成），不解引用
+    unsigned* __restrict__ stream_list,     // [g_gpu] out
+    const int e, const int k, const int g_gpu) {
+    (void)dep;
+    __shared__ unsigned long long keys[256];
+    const int tid = (int)threadIdx.x;
+    if (tid < 256) {
+        unsigned long long key = 0xFFFFFFFFFFFFFFFFull;
+        if (tid < e) {
+            const unsigned lo = (unsigned)(off[tid] + 0.5f);
+            const unsigned hi = (unsigned)(off[tid + 1] + 0.5f);
+            const unsigned c = (hi > lo) ? (hi - lo) : 0u;
+            const unsigned rs = res_slot[tid];
+            const bool resident = (rs < (unsigned)k && res_expert[rs] == (unsigned)tid);
+            if (!resident && c > 0u) key = ((unsigned long long)c << 32) | (unsigned)tid;
+            cpu_flag[tid] = 0u;
+        }
+        keys[tid] = key;
+    }
+    __syncthreads();
+    for (int k2 = 2; k2 <= 256; k2 <<= 1) {
+        for (int j = k2 >> 1; j > 0; j >>= 1) {
+            if (tid < 256) {
+                const int ixj = tid ^ j;
+                if (ixj > tid) {
+                    const unsigned long long a = keys[tid];
+                    const unsigned long long b = keys[ixj];
+                    const bool asc = ((tid & k2) == 0);
+                    if (asc ? (a > b) : (a < b)) {
+                        keys[tid] = b;
+                        keys[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid == 0) {
+        int valid = 0;
+        for (int i = 0; i < 256; ++i) {
+            if (keys[i] == 0xFFFFFFFFFFFFFFFFull) break;
+            ++valid;
+        }
+        int gpu_n = (valid < g_gpu) ? valid : g_gpu;
+        const int cpu_n = valid - gpu_n;
+        for (int i = 0; i < cpu_n; ++i) {
+            const unsigned ex = (unsigned)(keys[i] & 0xFFFFFFFFull);
+            cpu_flag[ex] = 1u;
+        }
+        for (int i = 0; i < g_gpu; ++i) {
+            stream_list[i] = (i < gpu_n)
+                                 ? (unsigned)(keys[cpu_n + i] & 0xFFFFFFFFull)
+                                 : 0xFFFFFFFFu;
+        }
+    }
 }

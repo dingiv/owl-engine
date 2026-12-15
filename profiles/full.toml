@@ -132,16 +132,29 @@ profile = ""
 heat_dump = ""
 # 第二刀：prefill ring 槽数（每层 R 个 host expert 的复制中转；0 = 关）
 ring_slots = 0
-# turn 边界 decayed-LFU 重平衡（P1；默认关；开 = 每 turn 末最多换 adapt_swaps 个/层）
-adaptive = false
+# 热点缓存重平衡：长期热度 top-K 目标集 + 保护/冷却 + 证据闸（0 轮 = 只在 turn 末）
+# 按 host 热度把热点 expert 换进冷槽；对标 Strata --adapt-every/--adapt-swaps。
+adaptive = true
 adapt_swaps = 4
-adapt_decay = 0.7
+adapt_decay = 0.98
 adapt_min_gain = 1.5
+# 自适应节奏（轮）：4 = 每 4 个 decode/verify 轮一拍（Strata 缺省 4，15~65% 档它自己改 2）
+adapt_every = 2
+# 全局换入预算（0 = 沿用每层 adapt_swaps）：96 = Strata 缺省；一次 swap ≈ 1.5 MiB H2D
+adapt_swaps_total = 96
 # CPU+GPU 协同（P2；默认关；开时必须 [cuda] graph=false + cpu_gpu_experts==device_slots）
 cpu_share = false
 # graph 内 CPU-miss 桥（2026-12-13；默认关；必须 graph=true）
 cpu_bridge = false
 cpu_bridge_max = 0
+# **PCIe 车道份额**（0..1；2026-12-18，对标 Strata `--pcie-frac`）：有桥 + `evict=static` 时，
+# 每层 distinct miss 的**最后** pcie_frac 那份交给 GPU 直接读 pinned host（零拷贝、不占槽），
+# 其余交 CPU 池 ⇒ 两条车道并行。0 = 全给 CPU（旧行为）。
+# **实测 2026-12-18：本仓默认 0**（只走 CPU 车道）。开 0.5 实测更差：K=64 verify
+# 27 → 118 ms，虽然 CPU 腿 307 → 110 µs —— 我们的 host-direct 车道按**激活行**重读
+# 权重（t=5 ⇒ 5×PCIe），而 Strata 的 GEMM 一个窗口只读一次 blob。等 GPU 侧的车道
+# 也做「m 行共享一次权重读」再把默认抬起来。
+pcie_frac = 0.0
 # **数值护栏逃生门**（2026-12-17）：`residency < 1.0` 且无 CPU 腿时 boot 默认**拒启**
 # —— 实测同 build：全驻留 `9*43+34` → `421`，`residency=0.9/0.5` 答胡话（MoE 静默
 # 错值，无 NaN 无报错）。只有明确要拿错值排障时才置 true。
@@ -150,6 +163,11 @@ cpu_gpu_experts = 0
 cpu_max_deferred = 0
 cpu_threads = 0
 cpu_math = "f32"
+# prefill CPU share（2026-12-20；对标 Strata）：ring.host_experts 尾部这一比例交 CPU 池
+# （host bank 零 PCIe）；0 = 关。需 cpu_bridge=true + ring_slots>=2 + cpu_math="i8"。
+prefill_cpu_share = 0.0
+# prefill CPU share 的 chunk 上限（token 数；17..4096）
+prefill_max_t = 1024
 
 # PLE(n-gram) 表的位置
 [store.ple]

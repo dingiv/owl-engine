@@ -595,7 +595,12 @@ pub fn resolve(req: OpReq) -> KernelPick {
             elems::moe_expert_gemm_w4a8_v2(ax(0), ax(1), ax(2), ax(3), ax(4))
         }
         "elems.moe_expert_gemm_w4a8_map_f16" => elems::w4a8_map(req.shapes, ax(0), ax(1)),
+        "elems.moe_expert_gemm_w4a8_map_kout_f16" => {
+            elems::w4a8_map_kout(req.shapes, ax(0), ax(1))
+        }
         "elems.moe_quant_i8_row_f16" => elems::moe_quant_i8_row(ax(0)),
+        "elems.moe_quant_rowmask_u8" => elems::moe_quant_rowmask(),
+        "elems.moe_quant_i8_row_map_f16" => elems::moe_quant_i8_row_map(ax(0)),
         "elems.moe_expert_gate_up_silu_w4a16_f16" => {
             elems::moe_expert_gate_up_silu_w4a16_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
         }
@@ -668,10 +673,14 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_wait_flag_u32" => elems::moe_wait_flag_u32(),
         "elems.moe_cpu_publish_f32" => elems::moe_cpu_publish(),
         "elems.moe_cpu_wait_u32" => elems::moe_cpu_wait(),
+        "elems.moe_paged_prefill_publish_f32" => elems::moe_paged_prefill_publish(),
+        "elems.moe_paged_select_cpu_f32" => elems::moe_paged_select_cpu(),
+        "elems.moe_quant_act_i8_row_host_f16" => elems::moe_quant_act_i8_row_host(ax(0), ax(1)),
+        "elems.moe_combine_cpu_prefill_f32" => elems::moe_combine_cpu_prefill(ax(0), ax(1), ax(2)),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0), ax(1)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0), ax(1)),
         "elems.moe_paged_split_page_f32" => elems::moe_paged_split_page(ax(0)),
-        "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0)),
+        "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0), ax(1)),
         "elems.moe_paged_map_from_list" => elems::moe_paged_map_from_list(ax(0)),
         "elems.moe_paged_silu_mul_map_f16" => elems::moe_paged_silu_mul_map(ax(0), ax(1)),
         "elems.moe_paged_slot_ids_f32" => elems::moe_paged_slot_ids_f32(ax(0), ax(1) != 0),
@@ -4986,9 +4995,39 @@ pub mod elems {
         })
     }
 
+    /// **MoE expert W4A8 map GEMM 的 k-outer 版**：grid/block 同 `w4a8_map`
+    /// （grid.x 覆盖 rows/32 个 N 块、grid.y=waves；BM 分组在 CTA 内做）。
+    pub fn w4a8_map_kout(shapes: &[Vec<usize>], waves: usize, rows: usize) -> KernelPick {
+        assert!(waves >= 1 && rows >= 8, "w4a8_map_kout: waves/rows 非法");
+        let _ = shapes;
+        KernelPick::of::<crate::ops::elems::MoeExpertGemmW4A8MapKoutF16>(Shape {
+            grid: (rows.div_ceil(32) as u32, waves as u32, 1),
+            block: (128, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// MoE 激活 per-token int8 量化：grid = (rows,1,1)，block 256（无 mul）。
     pub fn moe_quant_i8_row(rows: usize) -> KernelPick {
         KernelPick::of::<crate::ops::elems::MoeQuantI8RowF16>(Shape {
+            grid: (rows.max(1) as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_quant_rowmask_u8`：单 CTA 256 线程扫 slots 的 bounds 写 mask。
+    pub fn moe_quant_rowmask() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeQuantRowMaskU8>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_quant_i8_row_map_f16`：grid = (rows,1,1)，block 256（mask 早退）。
+    pub fn moe_quant_i8_row_map(rows: usize) -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoeQuantI8RowMapF16>(Shape {
             grid: (rows.max(1) as u32, 1, 1),
             block: (256, 1, 1),
             smem: 0,
@@ -5497,6 +5536,50 @@ pub mod elems {
         })
     }
 
+    /// `owl_moe_paged_select_cpu_f32`：单 CTA 256 线程（bitonic 排序 256 项）。
+    pub fn moe_paged_select_cpu() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoePagedSelectCpuF32>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_prefill_publish_f32`：单 CTA（256 线程扫 n，写 host 账+req）。
+    pub fn moe_paged_prefill_publish() -> KernelPick {
+        KernelPick::of::<crate::ops::elems::MoePagedPrefillPublish>(Shape {
+            grid: (1, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_quant_act_i8_row_host_f16`：1 warp / 32 列组，block 256（8 warps）。
+    pub fn moe_quant_act_i8_row_host(t: usize, h: usize) -> KernelPick {
+        assert!(t > 0 && h > 0 && h % 32 == 0, "moe_quant_act_host: t/h 非法（{t}/{h}）");
+        // 1 block = 同一行连续 8 个组（block 内合并 host 写）
+        let gpr = ((h / 32) + 7) / 8;
+        let blocks = t * gpr;
+        KernelPick::of::<crate::ops::elems::MoeQuantActI8RowHostF16>(Shape {
+            grid: (blocks as u32, 1, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_combine_cpu_prefill_f32`：grid=(t, ceil(h/256))，block 256。
+    pub fn moe_combine_cpu_prefill(t: usize, k: usize, h: usize) -> KernelPick {
+        assert!(
+            t > 0 && k >= 1 && k <= 32 && h > 0,
+            "moe_combine_cpu_prefill: t/k/h 非法（{t}/{k}/{h}）"
+        );
+        KernelPick::of::<crate::ops::elems::MoeCombineCpuPrefillF32>(Shape {
+            grid: (t as u32, h.div_ceil(256) as u32, 1),
+            block: (256, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// `owl_moe_paged_plan_f32`：单 block（1024 线程；thread 0 串行落户）。
     pub const MOE_PAGED_MAX_E: usize = 1024;
     pub const MOE_PAGED_MAX_K: usize = 1024;
@@ -5577,14 +5660,18 @@ pub mod elems {
         })
     }
 
-    /// `owl_moe_paged_copy_awq_ring`：grid = (R × SPLIT, 9)。
-    pub fn moe_paged_copy_awq_ring(ring_slots: usize) -> KernelPick {
+    /// `owl_moe_paged_copy_awq_ring`：**persistent 小 grid**（≤96 blocks，
+    /// 2026-12-20；旧形 R×16×9 个 block 会饿死同层 compute 流）。
+    pub fn moe_paged_copy_awq_ring(ring_slots: usize, count: usize) -> KernelPick {
         assert!(
             (1..=MOE_PAGED_MAX_K).contains(&ring_slots),
             "MoE paged copy(awq ring) 要求 R ∈ [1,{MOE_PAGED_MAX_K}]（得 {ring_slots}）"
         );
+        assert!(count >= 1, "MoE paged copy(awq ring): count 必须 ≥ 1");
+        let total = count * MOE_PAGED_COPY_SPLIT * 9;
+        let blocks = total.min(8).max(1);
         KernelPick::of::<crate::ops::elems::MoePagedCopyAwqRing>(Shape {
-            grid: ((ring_slots * MOE_PAGED_COPY_SPLIT) as u32, 9, 1),
+            grid: (blocks as u32, 1, 1),
             block: (256, 1, 1),
             smem: 0,
         })

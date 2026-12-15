@@ -600,6 +600,36 @@ impl<D: DeviceClient> crate::running::Engine<D> {
 }
 
 impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
+    /// **每轮自适应打点**（`[store.moe] adapt_every > 0`；2026-12-19）。
+    ///
+    /// 在**每个 decode/verify 轮结束之后**调用一次（`pump.rs` 的 SpecRound 尾）；
+    /// 真正的节奏闸在模型侧（`AdaptiveState::rounds_since`），这里只做一次
+    /// downcast + await。失败只 WARN：轮已落地，旧槽表仍自洽。
+    ///
+    /// 为什么在轮内做（而不是只在 turn 末）：128 token 的 turn = 128 轮，
+    /// turn 末一拍等于“128 轮才学一次”—— 实测命中率不动（台账 §23.3）；
+    /// Strata 缺省每 4 轮一拍（覆盖率 15~65% 档改成每 2 轮）。
+    pub(crate) async fn moe_adapt_round(&mut self) {
+        let model = std::sync::Arc::clone(&self.device.dev.boot.model);
+        let Some(q4) = model
+            .as_any()
+            .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
+        else {
+            return;
+        };
+        let env = self.device.dev.env();
+        let tp = self.device.dev.boot.tp.clone();
+        let face = self.device.dev.graphs.session.face_mut();
+        match q4.rebalance_expert_cache(face, env, tp.as_ref()).await {
+            Ok(0) => {}
+            Ok(n) => owl_shared::log_info!(
+                "paged",
+                "adaptive 轮内重排: {n} 次换槽（host 侧配对搬页；不在内核换页事件环里）"
+            ),
+            Err(e) => owl_shared::log_warn!("paged", "轮内 adaptive 重平衡失败（继续用旧槽）: {e}"),
+        }
+    }
+
     /// **MoE 换页审计行**（`[probes] moe_audit`；只读、零 D2H）。
     ///
     /// 数据源 = 内核已写在 host-mapped `stat` 块里的三样东西：

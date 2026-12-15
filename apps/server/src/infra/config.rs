@@ -410,6 +410,8 @@ pub struct ServerConfig {
     pub moe_ring_slots: usize,
     /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
     pub moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
+    /// `[store.moe] pcie_frac`：有 CPU 桥时 miss 的 PCIe 车道份额（0..1）。
+    pub moe_pcie_frac: f32,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<owl_engine::PagedCpuCfg>,
     /// 对外模型名(`[model] name`;构造期已回退服务端缺省)
@@ -565,7 +567,10 @@ impl ServerConfig {
                 swaps: cfg.store.moe.adapt_swaps,
                 decay: cfg.store.moe.adapt_decay,
                 min_gain: cfg.store.moe.adapt_min_gain,
+                every: cfg.store.moe.adapt_every,
+                swaps_total: cfg.store.moe.adapt_swaps_total,
             },
+            moe_pcie_frac: cfg.store.moe.pcie_frac,
             moe_cpu: (cfg.store.moe.cpu_share || cfg.store.moe.cpu_bridge).then_some(
                 owl_engine::PagedCpuCfg {
                     gpu_experts: cfg.store.moe.cpu_gpu_experts,
@@ -574,6 +579,8 @@ impl ServerConfig {
                     math: cfg.store.moe.cpu_math,
                     bridge: cfg.store.moe.cpu_bridge,
                     bridge_max: cfg.store.moe.cpu_bridge_max,
+                    prefill_share: cfg.store.moe.prefill_cpu_share,
+                    prefill_max_t: cfg.store.moe.prefill_max_t,
                 },
             ),
             model_name: cfg.model.name.clone().unwrap_or_else(|| {

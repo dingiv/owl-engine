@@ -6,6 +6,14 @@
 //
 //   out[t,h] = routed[t,h] + Σ_{i: row[i]==t} w[i] * cpu[i,h]
 //
+// **权重非零过滤**（2026-12-19）：`row[i]` 对**所有** entry 都写了 token 行
+// （GPU entry 也一样），只有 `weight[i]` 能把 CPU entry 区分出来（GPU entry
+// 写 0）。旧核只按 `row[i]==t` 选 ⇒ 每层都要把 `entries=16×32` 行 `cpu` 从
+// host-mapped 零拷页读一遍（t=5 时 320 KB / 52 µs/层，nsys 实测；只有 1~2
+// 条真是 CPU 的）。加 `w != 0` 后只读真正的 CPU 行（~2 行）——
+// 数值上逐位不变（0·有限值 = 0），并且把「未初始化 parts 行 × 0 权重」
+// 这类 NaN 隐患堵死。
+//
 // 输入约定：
 //   - routed [T,H] F16：GPU routed+shared 之后的行（只读）；
 //   - cpu [N,H] F16：CPU 腿产出的 entry 行（dispatch 序，f16 落盘）；
@@ -42,7 +50,7 @@ extern "C" __global__ void owl_moe_combine_cpu_f16(
     if (t >= T || h >= H) return;
     float acc = __half2float(routed[(size_t)t * H + h]);
     for (int i = 0; i < n; ++i) {
-        if ((int)srow[i] == t) {
+        if ((int)srow[i] == t && sw[i] != 0.0f) {
             acc += sw[i] * __half2float(cpu[(size_t)i * H + h]);
         }
     }
@@ -74,7 +82,7 @@ extern "C" __global__ void owl_moe_combine_cpu_f32(
     if (t >= T || h >= H) return;
     float acc = __half2float(routed[(size_t)t * H + h]);
     for (int i = 0; i < n; ++i) {
-        if ((int)srow[i] == t) {
+        if ((int)srow[i] == t && sw[i] != 0.0f) {
             acc += sw[i] * cpu[(size_t)i * H + h];
         }
     }

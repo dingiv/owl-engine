@@ -340,6 +340,7 @@ async fn async_main(workers: usize) -> std::process::ExitCode {
         moe_heat_dump: config.moe_heat_dump.clone(),
         moe_ring_slots: config.moe_ring_slots,
         moe_adaptive: config.moe_adaptive,
+        moe_pcie_frac: config.moe_pcie_frac,
         moe_cpu: config.moe_cpu,
         quant: config.quant,
         head_quant: config.head_quant,

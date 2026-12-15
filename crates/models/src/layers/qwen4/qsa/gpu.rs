@@ -870,9 +870,12 @@ pub fn indexer_select_paged(
         return bad("QSA select_paged: budget/compress/G_max 非法".into());
     }
     let selection = TensorOps::uninit(Dtype::U32, vec![t, w]);
-    // 8k–16k ctx（gmax 1024..4096）且 T≤8：W 维 split 档（2026-12-10）。
-    // 再长（>BIG_GMAX）走流式 big；短 ctx 走 O(G²) 小核。
-    let split = t <= 8 && (1024..=4096).contains(&gmax);
+    // T≤8 的长上下文档一律走 group 维 split（2026-12-15）：旧条件只在
+    // gmax 1024..=4096 用 split，>BIG_GMAX（16k ctx 以上）误走 big 单 CTA
+    // 流式核（grid=T，仅 5 个 CTA，ncu/台子 G=65536 实测 949µs vs split
+    // 196µs，4.8×）；split 本身支持 G_max 到 262K 且逐位同一。短 ctx 仍
+    // 走 O(G²) 小核；split 的 gb 上限 1024 由 driver 响亮校验。
+    let split = t <= 8 && gmax >= 1024 && budget / compress <= 1024;
     let (kernel, scores, sel, ctr) = if split {
         let gb = budget / compress;
         (

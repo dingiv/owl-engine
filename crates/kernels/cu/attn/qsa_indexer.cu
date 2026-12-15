@@ -1368,15 +1368,23 @@ __device__ __forceinline__ void qsa_indexer_select_paged_big_body(
             if (v >= 0) ++nv_local;
         }
     }
-    for (int o = n_sel + tid; o < fill_to; o += nt) {
-        selection[row_base + o] = -1;
-    }
+    // **尾段紧凑紧跟有效前缀**（2026-12-15 修）：旧码把 tail 写到固定
+    // `[W-tail, W)`、中间填 -1，违反 sparse attention 的「有效项在前」契约
+    // （attention 把上界夹到 valid[t]，keep<gb 时整段 tail 被截掉）。
+    // 与小核/split 核逐位对齐：tail 放 `[n_sel, n_sel+tail_n)`，其后全 -1。
     const int complete = (pos + 1) / compress;
-    for (int o = fill_to + tid; o < W; o += nt) {
-        const int idx = complete * compress + (o - fill_to);
-        const int v = (idx <= pos) ? idx : -1;
-        selection[row_base + o] = v;
-        if (v >= 0) ++nv_local;
+    const int tail_n = min(compress - 1, W - n_sel);
+    const int o_end = n_sel + tail_n;
+    if (tid == 0) {
+        for (int j = 0; j < tail_n; ++j) {
+            const int idx = complete * compress + j;
+            const int v = (idx <= pos) ? idx : -1;
+            selection[row_base + n_sel + j] = v;
+            if (v >= 0) ++nv_local;
+        }
+    }
+    for (int o = o_end + tid; o < W; o += nt) {
+        selection[row_base + o] = -1;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

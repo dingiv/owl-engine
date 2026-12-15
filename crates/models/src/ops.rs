@@ -177,8 +177,14 @@ pub enum SemanticKernel {
     MoeExpertGemmW4A8V2F16,
     /// 同上，两波档（bounds + slot_map）
     MoeExpertGemmW4A8MapF16,
+    /// 同上 map 的 k-outer/m 复用版（GROUP=128 行 + LDSM + mt 交错；逐位同式）
+    MoeExpertGemmW4A8MapKoutF16,
     /// MoE 激活 per-token int8 量化（无全局因子）
     MoeQuantI8RowF16,
+    /// map 量化：bounds→mask 单 CTA
+    MoeQuantRowMaskU8,
+    /// map 量化：只量化 mask[row]!=0 的行
+    MoeQuantI8RowMapF16,
     /// **MoE expert gate+up+SiLU 单核融合**（verify T=2..16）
     MoeExpertGateUpSiluW4a16F16,
     /// 同上 **v2**（单级 smem + 寄存器预取；需 cols % 256 == 0）
@@ -262,6 +268,14 @@ pub enum SemanticKernel {
     MoeCpuPublish,
     /// graph 内等待 CPU 完成（done >= req，动态 target）
     MoeCpuWaitU32,
+    /// prefill CPU share：每层动态挑最省的非驻留专家进 cpu_flag / stream_list
+    MoePagedSelectCpuF32,
+    /// prefill CPU share：masked route + 共享 host 账 + 每层 n/req++（单 CTA）
+    MoePagedPrefillPublish,
+    /// prefill CPU share：x16 → host-mapped QuantAct 三件（per-32 组）
+    MoeQuantActI8RowHostF16,
+    /// prefill CPU share：每 token row 加 weight*parts[entry]（只读 CPU entry）
+    MoeCombineCpuPrefillF32,
     /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
     MoePagedCopy,
     /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
@@ -739,7 +753,12 @@ impl SemanticKernel {
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
             SemanticKernel::MoeExpertGemmW4A8V2F16 => "elems.moe_expert_gemm_w4a8_v2_f16",
             SemanticKernel::MoeExpertGemmW4A8MapF16 => "elems.moe_expert_gemm_w4a8_map_f16",
+            SemanticKernel::MoeExpertGemmW4A8MapKoutF16 => {
+                "elems.moe_expert_gemm_w4a8_map_kout_f16"
+            }
             SemanticKernel::MoeQuantI8RowF16 => "elems.moe_quant_i8_row_f16",
+            SemanticKernel::MoeQuantRowMaskU8 => "elems.moe_quant_rowmask_u8",
+            SemanticKernel::MoeQuantI8RowMapF16 => "elems.moe_quant_i8_row_map_f16",
             SemanticKernel::MoeExpertGateUpSiluW4a16F16 => {
                 "elems.moe_expert_gate_up_silu_w4a16_f16"
             }
@@ -774,6 +793,10 @@ impl SemanticKernel {
             SemanticKernel::MoeWaitFlagU32 => "elems.moe_wait_flag_u32",
             SemanticKernel::MoeCpuPublish => "elems.moe_cpu_publish_f32",
             SemanticKernel::MoeCpuWaitU32 => "elems.moe_cpu_wait_u32",
+            SemanticKernel::MoePagedSelectCpuF32 => "elems.moe_paged_select_cpu_f32",
+            SemanticKernel::MoePagedPrefillPublish => "elems.moe_paged_prefill_publish_f32",
+            SemanticKernel::MoeQuantActI8RowHostF16 => "elems.moe_quant_act_i8_row_host_f16",
+            SemanticKernel::MoeCombineCpuPrefillF32 => "elems.moe_combine_cpu_prefill_f32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
             SemanticKernel::MoePagedSplitPageF32 => "elems.moe_paged_split_page_f32",

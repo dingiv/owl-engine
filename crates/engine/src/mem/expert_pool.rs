@@ -1220,6 +1220,19 @@ async fn build_awq<D: DeviceClient>(
 
         let t_st0 = std::time::Instant::now();
         let state = build_state(face, &tag, e, k, rank_l).await?;
+        // **驻留表 vs 档 对拍**（2026-12-19）：装载期打一行，确认设备侧
+        // `res_expert` 真的是"按热度档前 k 名"而不是 id 前缀 `0..k`。
+        if l < 2 {
+            let head: Vec<u32> = rank_l
+                .map(|r| r[..r.len().min(4)].to_vec())
+                .unwrap_or_else(|| (0..4).collect());
+            owl_shared::log_info!(
+                "paged",
+                "[seed-check] 层 {l}: rank={} res_expert 期望前4 = {:?}",
+                rank_l.is_some(),
+                head
+            );
+        }
         t_state += t_st0.elapsed().as_secs_f64();
         let mk = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
             TensorOps::of_block(slot[ix].id, dtype, vec![rows, cols])
@@ -1314,11 +1327,37 @@ async fn build_awq<D: DeviceClient>(
                 .alloc(Dtype::U32, host_ids.len(), &tag("ring.host_experts"))
                 .await?;
             upload_u32(face, &hb, &host_ids, &tag("ring.host_experts")).await?;
+            // **prefill CPU share**（2026-12-20，动态挑选）：cpu_n 只是目标份额
+            // （G = host_n − cpu_n 个非驻留专家留 GPU ring）；实际每层由 GPU
+            // `select_cpu` 按本轮路由行数把「最重的 G 个」写进 stream_list、
+            // 其余进 cpu_flag（同时天然处理 adaptive 换槽后的驻留表漂移）。
+            let host_n = host_ids.len();
+            let cpu_n = if spec.prefill_share > 0.0 {
+                let c = ((host_n as f64 * spec.prefill_share as f64).floor() as usize)
+                    .min(host_n.saturating_sub(1));
+                c
+            } else {
+                0
+            };
+            let g_gpu = host_n - cpu_n;
+            let (cpu_flag, stream_list) = if cpu_n > 0 {
+                let fb = face.alloc(Dtype::U32, e, &tag("ring.cpu_flag")).await?;
+                let sb = face.alloc(Dtype::U32, g_gpu, &tag("ring.stream_list")).await?;
+                (
+                    Some(TensorOps::of_block(fb.id, Dtype::U32, vec![e])),
+                    Some(TensorOps::of_block(sb.id, Dtype::U32, vec![g_gpu])),
+                )
+            } else {
+                (None, None)
+            };
             Some(PagedRing {
                 // 同块 clone：所有层共用这一份 staging bank。
                 awq: ring_shared.clone().expect("ring bank"),
                 host_experts: TensorOps::of_block(hb.id, Dtype::U32, vec![host_ids.len()]),
                 slots: ring_r,
+                cpu_experts: cpu_n,
+                cpu_flag,
+                stream_list,
             })
         } else {
             None

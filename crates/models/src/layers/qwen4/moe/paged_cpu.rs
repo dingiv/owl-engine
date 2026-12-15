@@ -38,6 +38,23 @@ use rayon::prelude::*;
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
+    /// C AVX2/FMA kernel: `m` 激活行共享**一次权重读**（`cpu_avx2.c`）；
+    /// `y[a*y_stride + (r-r0)]`。0 = ok, -1 = bad geometry。
+    fn owl_awq_gemv_i8_rows_m(
+        w: *const u8,
+        scale: *const u16,
+        zp: *const u32,
+        rows: i32,
+        cols: i32,
+        qx: *const *const i8,
+        xs: *const *const f32,
+        xsum: *const *const i32,
+        m: i32,
+        r0: i32,
+        r1: i32,
+        y: *const *mut f32,
+    ) -> i32;
+
     /// C AVX2/FMA row-range kernel (`cpu_avx2.c`); 0 = ok, -1 = bad geometry.
     fn owl_awq_gemv_i8_range(
         w: *const u8,
@@ -193,6 +210,42 @@ impl AwqHostPtrs {
         Ok((gate, up, down))
     }
 
+    /// 九段按 expert 的字节切片（顺序 = `AwqBankTensors`：gate/up/down、
+    /// gate/up/down_scale、gate/up/down_zp）。供 H2D DMA 直搬（不经 copy 核）。
+    pub fn expert_segments(&self, e: usize) -> Result<[&[u8]; 9], String> {
+        if e >= self.experts {
+            return Err(format!(
+                "AwqHostPtrs::expert_segments: e={e} 越界（experts={}）",
+                self.experts
+            ));
+        }
+        let (h, i) = (self.hidden, self.intermediate);
+        if h == 0 || i == 0 || !h.is_multiple_of(32) || !i.is_multiple_of(32) {
+            return Err(format!(
+                "AwqHostPtrs: hidden/inter 非法（h={h} i={i}，必须为 32 的整倍）"
+            ));
+        }
+        let gw = i * h / 2;
+        let gs = i * (h / 32) * 2;
+        let gz = (i / 8) * (h / 32) * 4;
+        let dw = h * i / 2;
+        let ds = h * (i / 32) * 2;
+        let dz = (h / 8) * (i / 32) * 4;
+        let (gw_off, gs_off, gz_off) = (e * gw, e * gs, e * gz);
+        let (dw_off, ds_off, dz_off) = (e * dw, e * ds, e * dz);
+        Ok([
+            self.gate.bytes_at(gw_off, gw, "gate.weight")?,
+            self.up.bytes_at(gw_off, gw, "up.weight")?,
+            self.down.bytes_at(dw_off, dw, "down.weight")?,
+            self.gate_scale.bytes_at(gs_off, gs, "gate.scale")?,
+            self.up_scale.bytes_at(gs_off, gs, "up.scale")?,
+            self.down_scale.bytes_at(ds_off, ds, "down.scale")?,
+            self.gate_zp.bytes_at(gz_off, gz, "gate.zp")?,
+            self.up_zp.bytes_at(gz_off, gz, "up.zp")?,
+            self.down_zp.bytes_at(dz_off, dz, "down.zp")?,
+        ])
+    }
+
     /// 单 expert 的 gate 视图（P1 只需 gate 时用；三件套请用 [`Self::expert_mlp`]）。
     pub fn expert(&self, e: usize) -> Result<AwqExpert<'_>, String> {
         self.expert_all(e).map(|(gate, _, _)| gate)
@@ -230,41 +283,308 @@ impl QuantAct {
         }
         let rows = xs.len();
         let groups = cols / 32;
-        let mut x = vec![0i8; rows * cols];
-        let mut scale = vec![1.0f32; rows * groups];
-        let mut group_sum = vec![0i32; rows * groups];
+        let mut out = Self {
+            x: vec![0i8; rows * cols],
+            scale: vec![1.0f32; rows * groups],
+            group_sum: vec![0i32; rows * groups],
+            rows,
+            cols,
+        };
+        out.fill_from(xs)?;
+        Ok(out)
+    }
+
+    /// **重新量化进已有缓冲**（第 5 刀①，2026-12-18）：层内 `xq` 每轮复用，
+    /// 旧形每层现分配 3 个 Vec。尺寸不符时重新分配；算式与 [`Self::quantize`]
+    /// 逐字相同（同一个 `fill_from`）。
+    /// ⚠️ 台子入口（`examples/cpu_row_pool_bench quant`）也调它 ⇒ `pub`；生产唯一
+    /// 调用者是 `CpuBridgeLayer::consume`（xq 相位），不要在外面另起旁路。
+    pub fn requantize(&mut self, xs: &[&[f32]], cols: usize) -> Result<(), String> {
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(format!("QuantAct: cols={cols} 必须是 32 的整倍"));
+        }
+        if xs.is_empty() {
+            return Err("QuantAct: 至少需要一行激活".into());
+        }
+        if self.cols != cols || self.rows != xs.len() {
+            *self = Self::quantize(xs, cols)?;
+            return Ok(());
+        }
+        self.fill_from(xs)
+    }
+
+    /// 量化算式本体（`quantize` / `requantize` 共用，保证逐位一致）。
+    ///
+    /// **AVX2 档（2026-12-20）**：CPU 桥上 `[cpu-bridge] xq=` 每层 22~24 µs = t 行 ×
+    /// hidden 的这条路，是 CPU lane 串行链上第三大项（p0 70 / p1 45 之后）。
+    /// 算式完全相同（amax → scale=max(amax/127,1e-6) → inv=127/amax →
+    /// `trunc(y + copysign(0.5,y))` → clamp → 组内求和），逐位一致：
+    /// amax 用 max 归约（结合律精确）；`v*inv` 是同一个 f32 乘；`+copysign(0.5,y)`
+    /// 同样是 f32 加；截断用 `cvttps`（向零）；组内和是整数加（顺序无关）。
+    /// 只有 NaN 时 `maxps` 的语义与 `f32::max` 不同 —— 激活出现 NaN 时整条腿已经
+    /// 不可用（不是本函数要兜的事），单测里用有限值覆盖。
+    fn fill_from(&mut self, xs: &[&[f32]]) -> Result<(), String> {
+        let cols = self.cols;
         for (r, row) in xs.iter().enumerate() {
             if row.len() != cols {
                 return Err(format!("QuantAct: 第 {r} 行宽 {} ≠ cols {cols}", row.len()));
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: 行宽已校验；`x/scale/group_sum` 的长度是构造期不变式
+            // （rows*cols / rows*groups），本函数不 resize。
+            let done = unsafe {
+                fill_from_avx2(&mut self.x, &mut self.scale, &mut self.group_sum, xs, cols)
+            };
+            if done {
+                return Ok(());
+            }
+            // 非有限输入：整批退回标量档（部分写入会被覆盖）
+
+        }
+        fill_from_scalar(&mut self.x, &mut self.scale, &mut self.group_sum, xs, cols);
+        Ok(())
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// **空缓冲 + 裸指针三件套**（2026-12-18 行并行量化用）。
+    ///
+    /// Strata 把「激活量化」折进 gate/up 相（`--stats` 里 quantize 恒 0.000），
+    /// 我们是 host 串行做 —— 8 miss 时 25.6 µs/层（= 1.02 ms/token）。这里把
+    /// 缓冲先备好，让 phase 0 的 worker 顺手算自己那 32 个元素的 silu+量化。
+    ///
+    /// 不变式：每个 32 列组只被一个任务写（任务行段按 32 对齐），故无竞态。
+    pub fn zeroed(cols: usize) -> Result<Self, String> {
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(format!("QuantAct: cols={cols} 必须是 32 的整倍"));
+        }
+        let groups = cols / 32;
+        Ok(Self {
+            x: vec![0i8; cols],
+            scale: vec![0.0f32; groups],
+            group_sum: vec![0i32; groups],
+            rows: 1,
+            cols,
+        })
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// 借用视图（worker 侧只读；不移动缓冲）。
+    pub fn view(&self) -> QuantActView<'_> {
+        QuantActView {
+            x: &self.x,
+            scale: &self.scale,
+            group_sum: &self.group_sum,
+            rows: self.rows,
+            cols: self.cols,
+        }
+    }
+
+    /// 第 `r` 行的裸描述（多行 `xq` 里每行一份，行并行 worker 各取一行）。
+    pub fn row_desc(&self, r: usize) -> Result<QaDesc, String> {
+        if r >= self.rows {
+            return Err(format!(
+                "QuantAct::row_desc: r={r} 越界（rows={}）",
+                self.rows
+            ));
+        }
+        let groups = self.cols / 32;
+        Ok(QaDesc {
+            x: self.x.as_ptr() as usize + r * self.cols,
+            scale: self.scale.as_ptr() as usize + r * groups * std::mem::size_of::<f32>(),
+            group_sum: self.group_sum.as_ptr() as usize + r * groups * std::mem::size_of::<i32>(),
+            cols: self.cols,
+        })
+    }
+
+    /// 裸三件套描述（跨线程传地址，不移动缓冲；见 [`QaDesc`]）。
+    pub fn desc(&self) -> QaDesc {
+        QaDesc {
+            x: self.x.as_ptr() as usize,
+            scale: self.scale.as_ptr() as usize,
+            group_sum: self.group_sum.as_ptr() as usize,
+            cols: self.cols,
+        }
+    }
+}
+
+/// 标量档量化本体（无 AVX2 时；也是 AVX2 档的逐位参照）。
+fn fill_from_scalar(
+    x: &mut [i8],
+    scale: &mut [f32],
+    group_sum: &mut [i32],
+    xs: &[&[f32]],
+    cols: usize,
+) {
+        let groups = cols / 32;
+        for (r, row) in xs.iter().enumerate() {
             let base = r * cols;
             for g in 0..groups {
                 let chunk = &row[g * 32..(g + 1) * 32];
-                let mut amax = 0.0f32;
-                for &v in chunk {
-                    amax = amax.max(v.abs());
+                // **8 条独立 amax 链**（2026-12-18）：单链 `amax.max(v.abs())` 是
+                // 32 级串行依赖（4 cycle/元素 ≈ 128 cycle/组，512 行 × 8 专家即
+                // 数千 cycle）；拆成 8 条链后 ILP 填满，与 `_mm256_max_ps` 同构。
+                // **8 个标量累加器 + `chunks_exact(8)`**：写成 `a[i & 7]` 是
+                // 运行期下标的 scatter，LLVM 不向量化（实测 2048 元素 6.8 µs ≈ 10 cycle/元素）。
+                let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for c in chunk.chunks_exact(8) {
+                    a0 = a0.max(c[0].abs());
+                    a1 = a1.max(c[1].abs());
+                    a2 = a2.max(c[2].abs());
+                    a3 = a3.max(c[3].abs());
+                    a4 = a4.max(c[4].abs());
+                    a5 = a5.max(c[5].abs());
+                    a6 = a6.max(c[6].abs());
+                    a7 = a7.max(c[7].abs());
                 }
+                let amax = a0.max(a1).max(a2.max(a3)).max(a4.max(a5).max(a6.max(a7)));
                 let s = (amax / 127.0).max(1e-6);
                 scale[r * groups + g] = s;
                 let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
                 let mut sum = 0i32;
                 for (j, &v) in chunk.iter().enumerate() {
-                    let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    // **无 libm `roundf` 的舍入**：`trunc(x + copysign(0.5, x))`
+                    // 与 `f32::round` 同为「半值远离零」；旧式 `.round()` 在基线
+                    // x86-64 上被编成 32 次库函数调用 / 组。
+                    let y = v * inv;
+                    let rr = (y + 0.5f32.copysign(y)) as i32;
+                    let q = rr.clamp(-127, 127) as i8;
                     x[base + g * 32 + j] = q;
                     sum += q as i32;
                 }
                 group_sum[r * groups + g] = sum;
             }
         }
-        Ok(Self {
-            x,
-            scale,
-            group_sum,
-            rows,
-            cols,
-        })
-    }
+}
 
+/// AVX2 档（2026-12-20）：与 [`fill_from_scalar`] **逐位一致**。
+///
+/// 返回 `false` 表示本批激活里出现了非有限值（inf/NaN）—— `maxps` 与 `f32::max`
+/// 对 NaN 的语义不同、`cvttps` 对越界给 intmin 而 Rust 的 `as i32` 饱和，
+/// 这两处分岔只在非有限输入上出现，所以遇到就整批退回标量档（由调用方决定）。
+///
+/// SAFETY: `x.len() == xs.len()*cols`、`scale.len() == group_sum.len() ==
+/// xs.len()*cols/32`，每行长度 == cols（`QuantAct::fill_from` 已校验）。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_from_avx2(
+    x: &mut [i8],
+    scale: &mut [f32],
+    group_sum: &mut [i32],
+    xs: &[&[f32]],
+    cols: usize,
+) -> bool {
+    use std::arch::x86_64::*;
+    let groups = cols / 32;
+    let sign = _mm256_set1_ps(-0.0);
+    let half = _mm256_set1_ps(0.5);
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let vhi = _mm256_set1_epi32(127);
+    let vlo = _mm256_set1_epi32(-127);
+    for (r, row) in xs.iter().enumerate() {
+        let base = r * cols;
+        for g in 0..groups {
+            let p = unsafe { row.as_ptr().add(g * 32) };
+            // amax：4 条 ymm 的 |v| max 归约（= 32 个元素的最大绝对值；max 精确可交换）
+            let mut acc = _mm256_setzero_ps();
+            for k in 0..4 {
+                let v = unsafe { _mm256_loadu_ps(p.add(k * 8)) };
+                acc = _mm256_max_ps(acc, _mm256_andnot_ps(sign, v));
+            }
+            let mut b = [0f32; 8];
+            unsafe { _mm256_storeu_ps(b.as_mut_ptr(), acc) };
+            let mut amax = 0.0f32;
+            for v in b {
+                amax = amax.max(v);
+            }
+            if !amax.is_finite() {
+                return false; // 非有限输入 ⇒ 退回标量档（见函数注）
+            }
+            scale[r * groups + g] = (amax / 127.0).max(1e-6);
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            let vinv = _mm256_set1_ps(inv);
+            let mut iv = [_mm256_setzero_si256(); 4];
+            let mut acc_sum = _mm256_setzero_si256();
+            for k in 0..4 {
+                let v = unsafe { _mm256_loadu_ps(p.add(k * 8)) };
+                let y = _mm256_mul_ps(v, vinv);
+                // copysign(0.5, y)：符号位取自 y，量值取 0.5
+                let cs = _mm256_or_ps(_mm256_and_ps(y, sign), half);
+                let t = _mm256_add_ps(y, cs);
+                // 截断向零（= Rust 的 `as i32`），再 clamp；饱和打包后仍落在 [-127,127]
+                let i = _mm256_cvttps_epi32(t);
+                let i = _mm256_min_epi32(_mm256_max_epi32(i, vlo), vhi);
+                acc_sum = _mm256_add_epi32(acc_sum, i);
+                iv[k] = i;
+            }
+            // 32×i32 → 32×i8（打包顺序 + 一次 32 位 lane 置换还原 0..31）
+            let p01 = _mm256_packs_epi32(iv[0], iv[1]);
+            let p23 = _mm256_packs_epi32(iv[2], iv[3]);
+            let q8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm);
+            unsafe {
+                _mm256_storeu_si256(x.as_mut_ptr().add(base + g * 32) as *mut __m256i, q8);
+            }
+            let mut sb = [0i32; 8];
+            unsafe { _mm256_storeu_si256(sb.as_mut_ptr() as *mut __m256i, acc_sum) };
+            let mut sum = 0i32;
+            for v in sb {
+                sum += v;
+            }
+            group_sum[r * groups + g] = sum;
+        }
+    }
+    true
+}
+
+/// 一行 int8 激活的**裸三件套**（跨线程/跨相传递用，`Copy`）。
+///
+/// 为什么不用 `&QuantAct`：缓冲由 `CpuBridgeLayer` **持有并在层内复用**（旧形
+/// 每次 consume 现分配 8×3 个 Vec = 1.7 µs/层，还把「Vec move 进 batch 不
+/// realloc」这条隐性不变式藏在裸指针里）；worker 只需要地址，生命周期由 owner
+/// 保证覆盖整个 [`super::cpu_row_pool::CpuRowPool::run`]。
+#[derive(Clone, Copy, Debug)]
+pub struct QaDesc {
+    pub x: usize,
+    pub scale: usize,
+    pub group_sum: usize,
+    pub cols: usize,
+}
+
+impl QaDesc {
+    /// SAFETY: `x/scale/group_sum` 指向的缓冲必须在返回视图的整个使用期内存活，
+    /// 且 `cols` 与分配时一致（owner 不得 resize/重新分配）。
+    pub unsafe fn view<'a>(&self) -> QuantActView<'a> {
+        let groups = self.cols / 32;
+        QuantActView {
+            // SAFETY: 由调用方保证（见上）。
+            x: unsafe { std::slice::from_raw_parts(self.x as *const i8, self.cols) },
+            scale: unsafe { std::slice::from_raw_parts(self.scale as *const f32, groups) },
+            group_sum: unsafe { std::slice::from_raw_parts(self.group_sum as *const i32, groups) },
+            rows: 1,
+            cols: self.cols,
+        }
+    }
+}
+
+/// **借用的** int8 激活视图（不可变，零拷贝）。
+#[derive(Clone, Copy)]
+pub struct QuantActView<'a> {
+    x: &'a [i8],
+    scale: &'a [f32],
+    group_sum: &'a [i32],
+    rows: usize,
+    cols: usize,
+}
+
+impl<'a> QuantActView<'a> {
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -273,7 +593,7 @@ impl QuantAct {
         self.cols
     }
 
-    pub(crate) fn row(&self, r: usize) -> (&[i8], &[f32], &[i32]) {
+    pub fn row(&self, r: usize) -> (&'a [i8], &'a [f32], &'a [i32]) {
         let groups = self.cols / 32;
         (
             &self.x[r * self.cols..(r + 1) * self.cols],
@@ -434,6 +754,15 @@ impl<'a> AwqExpert<'a> {
     /// `q_w` 是 0..15 的无符号 nibble，`q_x` 是 [-127,127]；`maddubs` 的
     /// 操作数顺序就是 `u8 × i8`，正好零展开。
     pub fn gemv_i8(&self, act: &QuantAct, act_row: usize, y: &mut [f32]) -> Result<(), String> {
+        self.gemv_i8_view(&act.view(), act_row, y)
+    }
+
+    pub(crate) fn gemv_i8_view(
+        &self,
+        act: &QuantActView<'_>,
+        act_row: usize,
+        y: &mut [f32],
+    ) -> Result<(), String> {
         let (x, scales, sums) = self.check_i8(act, act_row, y)?;
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
@@ -490,6 +819,96 @@ impl<'a> AwqExpert<'a> {
         r1: usize,
         y: &mut [f32],
     ) -> Result<(), String> {
+        self.gemv_i8_rows_view_into(&act.view(), act_row, r0, r1, y)
+    }
+
+    /// **m 行共享一次权重读**的行区间 GEMV（投机 verify 用；2026-12-18）。
+    ///
+    /// `acts` 是本任务要算的激活行（m ≤ 8），`y[a]` 是第 a 行的输出段
+    /// （局部 `[0, r1-r0)`）。无 AVX2/FMA 时回退到逐行单行核（同阶，慢 m 倍）。
+    /// ⚠️ 台子入口（`examples/cpu_row_pool_bench micro`）也用它 ⇒ `pub`；
+    /// 生产唯一调用者是 `run_rows`，不要在外面另起旁路。
+    pub unsafe fn gemv_i8_rows_m(
+        &self,
+        acts: &[QuantActView<'_>],
+        r0: usize,
+        r1: usize,
+        y: &[*mut f32],
+    ) -> Result<(), String> {
+        let m = acts.len();
+        if m == 0 || m > 8 {
+            return Err(format!("AwqExpert::gemv_i8_rows_m: m={m} 必须在 [1,8]"));
+        }
+        if r0 > r1 || r1 > self.rows {
+            return Err(format!(
+                "AwqExpert::gemv_i8_rows_m: [{r0},{r1}) 越界（rows={}）",
+                self.rows
+            ));
+        }
+        let span = r1 - r0;
+        if y.len() != m {
+            return Err(format!("AwqExpert::gemv_i8_rows_m: y.len()={} ≠ m={m}", y.len()));
+        }
+        let mut qx = [std::ptr::null(); 8];
+        let mut xs = [std::ptr::null(); 8];
+        let mut xsum = [std::ptr::null(); 8];
+        let mut yp = [std::ptr::null_mut(); 8];
+        yp[..m].copy_from_slice(y);
+        for (a, v) in acts.iter().enumerate() {
+            let (x, sc, sm) = v.row(0);
+            if v.cols() != self.cols {
+                return Err(format!(
+                    "AwqExpert::gemv_i8_rows_m: 激活 cols {} ≠ 权重 cols {}",
+                    v.cols(),
+                    self.cols
+                ));
+            }
+            qx[a] = x.as_ptr();
+            xs[a] = sc.as_ptr();
+            xsum[a] = sm.as_ptr();
+        }
+        self.check()?;
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let rc = owl_awq_gemv_i8_rows_m(
+                self.w.as_ptr(),
+                self.scale.as_ptr(),
+                self.zp.as_ptr(),
+                self.rows as i32,
+                self.cols as i32,
+                qx.as_ptr(),
+                xs.as_ptr(),
+                xsum.as_ptr(),
+                m as i32,
+                r0 as i32,
+                r1 as i32,
+                yp.as_ptr(),
+            );
+            if rc != 0 {
+                return Err(format!(
+                    "AwqExpert::gemv_i8_rows_m: C 核拒绝几何 rows={} cols={} m={m} [{r0},{r1})",
+                    self.rows, self.cols
+                ));
+            }
+            return Ok(());
+        }
+        // 回退：逐行单行核（每行一段输出）。
+        for (a, v) in acts.iter().enumerate() {
+            let dst = std::slice::from_raw_parts_mut(y[a], span);
+            self.gemv_i8_rows_view_into(v, 0, r0, r1, dst)?;
+        }
+        Ok(())
+    }
+
+    /// 视图版行区间 GEMV（行并行 worker 的唯一入口；缓冲地址来自 [`QaDesc`]）。
+    pub(crate) fn gemv_i8_rows_view_into(
+        &self,
+        act: &QuantActView<'_>,
+        act_row: usize,
+        r0: usize,
+        r1: usize,
+        y: &mut [f32],
+    ) -> Result<(), String> {
         if r0 > r1 || r1 > self.rows || y.len() != r1 - r0 {
             return Err(format!(
                 "AwqExpert::gemv_i8_rows_into: 区间 [{r0},{r1}) / y.len()={} / rows={} 不合法",
@@ -531,7 +950,7 @@ impl<'a> AwqExpert<'a> {
 
     fn check_i8<'b>(
         &self,
-        act: &'b QuantAct,
+        act: &QuantActView<'b>,
         act_row: usize,
         y: &[f32],
     ) -> Result<(&'b [i8], &'b [f32], &'b [i32]), String> {
@@ -547,19 +966,20 @@ impl<'a> AwqExpert<'a> {
 
     fn check_i8_act<'b>(
         &self,
-        act: &'b QuantAct,
+        act: &QuantActView<'b>,
         act_row: usize,
     ) -> Result<(&'b [i8], &'b [f32], &'b [i32]), String> {
-        if act.cols != self.cols {
+        if act.cols() != self.cols {
             return Err(format!(
                 "AwqExpert::gemv_i8: 激活 cols {} ≠ 权重 cols {}",
-                act.cols, self.cols
+                act.cols(),
+                self.cols
             ));
         }
-        if act_row >= act.rows {
+        if act_row >= act.rows() {
             return Err(format!(
                 "AwqExpert::gemv_i8: act_row {act_row} 越界（rows={}）",
-                act.rows
+                act.rows()
             ));
         }
         self.check()?;
@@ -860,6 +1280,63 @@ fn awq_expert_forward_i8_with(
 mod tests {
     use super::*;
 
+    /// **AVX2 量化档与标量档逐位一致**（2026-12-20）。
+    ///
+    /// 覆盖：全零（amax=0 ⇒ inv=0）、极小值、**恰好半值**（inv=1 时 y=±(k+0.5)，
+    /// 走 `copysign(0.5)` 的远离零舍入分支）、大值、随机；以及**非有限输入**
+    /// （inf/NaN ⇒ AVX2 档必须退回标量，这里比对退回后的逐位结果）。
+    #[test]
+    fn quant_act_avx2_matches_scalar() {
+        let cols = 2048usize;
+        let groups = cols / 32;
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        rows.push(vec![0.0f32; cols]);
+        rows.push(vec![1e-9f32; cols]);
+        // 恰好半值：一个元素 = 127（amax ⇒ inv = 1），其余 = ±(k + 0.5)
+        let mut half = vec![0.0f32; cols];
+        half[0] = 127.0;
+        for i in 1..cols {
+            let k = (i % 120) as f32;
+            half[i] = if i % 2 == 0 { k + 0.5 } else { -(k + 0.5) };
+        }
+        rows.push(half);
+        rows.push((0..cols).map(|i| (i as f32) * 1e3 - 5e5).collect());
+        // 非有限：inf 与 NaN
+        let mut inf = vec![0.25f32; cols];
+        inf[7] = f32::INFINITY;
+        rows.push(inf);
+        let mut nan = vec![0.25f32; cols];
+        nan[9] = f32::NAN;
+        rows.push(nan);
+        // 随机
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..4 {
+            rows.push(
+                (0..cols)
+                    .map(|_| {
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        ((seed >> 33) as f32 / (1u64 << 30) as f32) * 3.0
+                    })
+                    .collect(),
+            );
+        }
+        let refs: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
+
+        let got = QuantAct::quantize(&refs, cols).expect("avx2 档");
+        let mut x = vec![0i8; rows.len() * cols];
+        let mut scale = vec![0f32; rows.len() * groups];
+        let mut sum = vec![0i32; rows.len() * groups];
+        fill_from_scalar(&mut x, &mut scale, &mut sum, &refs, cols);
+
+        assert_eq!(got.x, x, "x 不一致");
+        assert_eq!(got.group_sum, sum, "group_sum 不一致");
+        for (a, b) in got.scale.iter().zip(scale.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "scale 位不一致 {a} vs {b}");
+        }
+    }
+
     fn nibbles(n: usize, seed: usize) -> Vec<u8> {
         (0..n)
             .map(|i| {
@@ -919,6 +1396,60 @@ mod tests {
                 want = f32::mul_add((nib as i32 - zz) as f32 * sc, x[c], want);
             }
             assert_eq!(got[r], want, "row {r}: CPU GEMV 与标量参考不逐位一致");
+        }
+    }
+
+    /// **m 行共享权重门**（2026-12-18）：`gemv_i8_rows_m` 的每一行必须与单行核
+    /// **逐位相同**。
+    ///
+    /// 这是"共享一次权重读"的判据：共享的只有**权重（只读）**与激活（只读），
+    /// 每行的输出段互不交叠；且 m 核与单行核走同一算术式（int32 里减 z·Σqx、
+    /// 乘 scale_w·scale_x 后 FMA），所以应当**逐位**一致，不是"同阶"。
+    #[test]
+    fn m_row_shared_weight_matches_single_row() {
+        let (rows, cols) = (256usize, 2048usize);
+        let groups = cols / 32;
+        let w = nibbles(rows * (cols / 2), 5);
+        let s: Vec<u16> = bf16s(
+            &(0..rows * groups)
+                .map(|i| 0.01 + (i % 5) as f32 * 0.003)
+                .collect::<Vec<_>>(),
+        );
+        let z = zpw(rows, groups, 2);
+        let ex = AwqExpert {
+            w: &w,
+            scale: &s,
+            zp: &z,
+            rows,
+            cols,
+        };
+        ex.check().expect("形状");
+        for m in 1..=8usize {
+            let xs: Vec<Vec<f32>> = (0..m)
+                .map(|r| {
+                    (0..cols)
+                        .map(|i| (((i + r * 7) as f32) * 0.013).sin())
+                        .collect()
+                })
+                .collect();
+            let qas: Vec<QuantAct> = xs
+                .iter()
+                .map(|x| QuantAct::quantize(&[x.as_slice()], cols).expect("quantize"))
+                .collect();
+            let views: Vec<QuantActView> = qas.iter().map(|q| q.view()).collect();
+            let mut got = vec![0.0f32; m * rows];
+            let mut yp: Vec<*mut f32> = (0..m)
+                .map(|a| unsafe { got.as_mut_ptr().add(a * rows) })
+                .collect();
+            // SAFETY: 每行的输出段互不交叠（第 a 行从 a*rows 起），权重只读。
+            unsafe { ex.gemv_i8_rows_m(&views, 0, rows, &yp).expect("m 核") };
+            yp.clear();
+            let mut want = vec![0.0f32; m * rows];
+            for a in 0..m {
+                ex.gemv_i8_rows_view_into(&views[a], 0, 0, rows, &mut want[a * rows..(a + 1) * rows])
+                    .expect("单行核");
+            }
+            assert_eq!(got, want, "m={m}: 共享权重读与逐行核不逐位一致");
         }
     }
 

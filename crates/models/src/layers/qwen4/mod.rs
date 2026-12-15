@@ -411,7 +411,26 @@ struct AdaptiveState {
     heat: Vec<Vec<f32>>,
     /// 上一次读到的累计 hist（GPU plan 只增；差分用）。
     prev: Vec<Vec<u32>>,
+    /// **自上次重排以来过了几轮**（`AdaptiveCfg::every` 的节奏闸）。
+    rounds_since: u32,
+    /// **本次启动后的绝对轮号**（缓存保护/冷却用；每次 adapt 打点自增）。
+    round: u32,
+    /// **每层每 expert 最近一次进/出 GPU 的轮号**（0 = 装载期初始驻留）。
+    /// 新换入的 expert 在 protect_rounds 内受保护（不被换出）；换出的 expert
+    /// 在 cooldown_rounds 内不立刻回换，保证稳态不抖动。
+    last_move: Vec<Vec<u32>>,
+    /// **当前驻留表的 host 镜像**（`res_expert` 槽序；每层一行）。
+    /// 装载期 = `placement`，每次重排后用 D2H 快照刷新（重排本来就要读它）。
+    /// 为什么要它：`[hit-ceiling]` 过去拿**装载期** `placement` 算覆盖率 ——
+    /// 换过槽之后就失真（实测 K=64 换过 5803 次槽，那个数没意义）。
+    live: Vec<Vec<u32>>,
 }
+
+/// 缓存策略常数：新换入的 hot expert 至少钉住 32 个 decode/verify 轮
+///（约一个 128-token turn）；换出的冷 expert 16 轮内不再回换。
+/// 保护期/冷却期都按 `AdaptiveState::round`（每轮自增）计，而不是按重排次数。
+const ADAPT_PROTECT_ROUNDS: u32 = 32;
+const ADAPT_COOLDOWN_ROUNDS: u32 = 16;
 
 /// 一层在 turn 末读回的驻留快照。
 struct AdaptiveSnap {
@@ -844,6 +863,48 @@ impl Qwen4Model {
         let Some(moe) = self.layers.iter().find_map(|l| l.ffn.moe_spec()) else {
             return Ok(0);
         };
+        // **覆盖率分档**（2026-12-19 实测，三臂同窗口）：
+        //   K=64（25%，静态放置覆盖 81.6% vs 理想 88.1%）⇒ 换槽 **verify −3.3 ms**、命中 +8.3 点；
+        //   K=128（50%，93.5 vs 98.0）⇒ 同参数 **+3.2 ms 更差**、命中 −4.6 点；
+        //   K=192（75%，98.4 vs 99.9）⇒ **+0.3 ms 略差**。
+        // 结论：换槽只在**深卸载档**赚（那里静态档明显贴不住，换谁都可能中），
+        // 中高覆盖档只剩“换出去的还要用”的抖动 + 每个 swap 1.5 MiB 搬运。
+        // 所以按下表分档（阈值是我们实测的，方向与 Strata #4870 一致 ——
+        // 它的激进档也只给中低覆盖；再高的档它靠 profile 排序而不是换槽）：
+        //   cov < 0.40 ⇒ 积极（cfg.every / cfg.swaps_total）
+        //   0.40..0.70 ⇒ 温和（4× 间隔、1/4 预算 ⇒ every=8 / 24 个）
+        //   ≥ 0.70     ⇒ 不做（K=192 实测：温和档也会掉 2.6 点命中 / +0.6 ms）
+        let cov = pr.spec.slots as f32 / pr.spec.experts.max(1) as f32;
+        if cov >= 0.70 {
+            return Ok(0);
+        }
+        let (every, total) = if cov < 0.40 {
+            (cfg.every, cfg.swaps_total)
+        } else {
+            // 温和档实测：every=8/total=24 会让 K=128 **+1.37 ms、−4.6 点**；
+            // every=16/total=2 是 −1.06 ms。所以 4×→8×、1/4→1/32 预算。
+            (cfg.every.saturating_mul(8).max(8), (cfg.swaps_total / 32).max(1))
+        };
+        // **节奏闸**（`every > 0`）：每 `every` 次调用才真重排一次。
+        // 调用方每个 decode/verify 轮后都打一拍（`Engine::moe_adapt_round`）⇒
+        // 等于“每 N 轮自适应”（对标 Strata `--adapt-every 2..4`，它默认 4）。
+        // 计数器住 host（`AdaptiveState`），闸门本身零设备开销。
+        let now_round = {
+            let mut st = self
+                .adaptive
+                .lock()
+                .map_err(|_| ModelError::Msg("adaptive: host 热度账锁 poisoned".to_string()))?;
+            st.round = st.round.saturating_add(1);
+            let round = st.round;
+            if every > 0 {
+                st.rounds_since += 1;
+                if st.rounds_since < every {
+                    return Ok(0);
+                }
+                st.rounds_since = 0;
+            }
+            round
+        };
         let e = pr.spec.experts;
         let k = pr.spec.slots;
         // **拿本地 E 比**（2026-12-17 复核）：`spec.experts` / `state.*` / `hist`
@@ -903,7 +964,7 @@ impl Qwen4Model {
         }
 
         // ── ② decay + 差分（锁只覆盖纯 host 账，不跨 await）──
-        let heat: Vec<Vec<f32>> = {
+        let (heat, last_moves): (Vec<Vec<f32>>, Vec<Vec<u32>>) = {
             let mut st = self
                 .adaptive
                 .lock()
@@ -923,26 +984,90 @@ impl Qwen4Model {
                         st.heat[li][ei] = st.heat[li][ei] * cfg.decay + delta;
                     }
                 }
-                st.prev = hist;
+                st.prev = hist.clone();
             }
-            st.heat.clone()
+            let move_shape_ok = st.last_move.len() == hist.len()
+                && st.last_move.iter().all(|row| row.len() == e);
+            if !move_shape_ok {
+                st.last_move = vec![vec![0u32; e]; hist.len()];
+            }
+            (st.heat.clone(), st.last_move.clone())
         };
 
-        // ── ③ host 选 swap（每层独立；不碰设备）──
-        let plans: Vec<Vec<paged::ExpertSwap>> = (0..pr.layers.len())
+        // **候选证据闸**：每层至少积累 E 个 token 的路由行（= E × top_k 条
+        // route）才允许重排；否则让 CPU bridge 承接 miss，避免在 2 轮噪声上
+        // 换槽。hist 是跨轮累计量（verify 窗口计数），长请求/多 turn 自然
+        // 越过门槛；一条短请求通常不触发任何搬页（稳态即 0 swap）。
+        let evidence_rows = (e as u64).saturating_mul((moe.top_k.max(1)) as u64);
+        let enough: Vec<bool> = hist
+            .iter()
+            .map(|h| h.iter().map(|&x| x as u64).sum::<u64>() >= evidence_rows)
+            .collect();
+
+        // ── ③ host 选 swap（目标 top-K 驻留集 + 保护/冷却；不碰设备）──
+        let mut plans: Vec<Vec<paged::ExpertSwap>> = (0..pr.layers.len())
             .map(|li| {
+                if !enough[li] {
+                    return Vec::new();
+                }
                 paged::select_swaps(
                     &heat[li],
                     &snaps[li].res_expert,
                     &snaps[li].lastuse,
-                    cfg.swaps,
+                    &last_moves[li],
+                    now_round,
+                    ADAPT_PROTECT_ROUNDS,
+                    ADAPT_COOLDOWN_ROUNDS,
+                    cfg.swaps.min(total.max(1)),
                     cfg.min_gain,
                 )
             })
             .collect();
+        // **全局预算**（`swaps_total > 0`，对标 Strata 的 `--adapt-swaps 96`）：
+        // 每层都挑满 `swaps` 会一次搬几百个（1.5 MiB/个）⇒ 一次重排几毫秒。
+        // 按增益（hot−cold 的 decayed heat 差）全局排队，只取前 `swaps_total`。
+        if total > 0 {
+            let mut cand: Vec<(f32, usize, paged::ExpertSwap)> = Vec::new();
+            for (li, sws) in plans.iter().enumerate() {
+                for sw in sws {
+                    let gain = heat[li][sw.hot as usize] - heat[li][sw.cold as usize];
+                    cand.push((gain, li, *sw));
+                }
+            }
+            cand.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.slot.cmp(&b.2.slot))
+            });
+            cand.truncate(total);
+            for p in plans.iter_mut() {
+                p.clear();
+            }
+            for (_, li, sw) in cand {
+                plans[li].push(sw);
+            }
+        }
         let mut swapped = 0usize;
         let mut writes: Vec<(Bytes, usize, Vec<u8>)> = Vec::new();
         let mut roots: Vec<TensorOps> = Vec::new();
+        // **DMA 直搬快路**（2026-12-15）：host 九段是 cudaHostAlloc 的 pinned
+        // 连续区，`copy_awq` 核用 SM 读 UVA 实测只有 ~4 GB/s（PCIe 6.45GB/s
+        // 的 63%）；adaptive 换槽每次 decode 可搬 1~3 GiB ⇒ copy 核占解码墙钟
+        // 48%。对 CPU 视图可用的 AWQ 层改走 `htod_borrowed_batch`（memcpyHtoD
+        // 从 pinned 直发；源地址在模型宿主 bank 生命周期内常驻 ⇒ 无需同步）。
+        // 无 CPU 视图的夹具/非 AWQ 档保留原 copy 核回退。
+        let use_dma = plans
+            .iter()
+            .enumerate()
+            .filter(|(_, sws)| !sws.is_empty())
+            .all(|(li, _)| {
+                matches!(
+                    &pr.layers[li].host,
+                    paged::PagedHost::Awq(h) if h.cpu.is_some()
+                ) && matches!(&pr.layers[li].slot, paged::PagedSlot::Awq(_))
+            });
+        let mut dma_srcs: Vec<(Bytes, usize, usize, usize)> = Vec::new();
         let dep = TensorOps::from_host(Dtype::F16, vec![1, 1], &[0u8; 2]);
         for (li, sws) in plans.iter().enumerate() {
             if sws.is_empty() {
@@ -950,6 +1075,7 @@ impl Qwen4Model {
             }
             let snap = &mut snaps[li];
             let mut plan_u32: Vec<u32> = Vec::with_capacity(sws.len() * 2);
+            let mut layer_pairs: Vec<(usize, usize)> = Vec::with_capacity(sws.len());
             for sw in sws {
                 let slot = sw.slot as usize;
                 let cold = sw.cold as usize;
@@ -971,22 +1097,60 @@ impl Qwen4Model {
                 snap.res_expert[slot] = sw.hot;
                 plan_u32.push(sw.hot);
                 plan_u32.push(sw.slot);
+                layer_pairs.push((hot, slot));
             }
             writes.push((snap.res_slot_b.clone(), 0, encode_u32(&snap.res_slot)));
             writes.push((snap.res_expert_b.clone(), 0, encode_u32(&snap.res_expert)));
-            let plan_b = encode_u32(&plan_u32);
-            let plan_t = TensorOps::from_host(Dtype::U32, vec![plan_u32.len()], &plan_b);
-            let cnt_t =
-                TensorOps::from_host(Dtype::U32, vec![1], &(sws.len() as u32).to_le_bytes());
-            roots.push(paged::copy_awq_from_plan(
-                &pr.spec,
-                &moe,
-                &pr.layers[li],
-                &plan_t,
-                &cnt_t,
-                &dep,
-                sws.len(),
-            ));
+            if use_dma {
+                let (paged::PagedHost::Awq(h), paged::PagedSlot::Awq(s)) =
+                    (&pr.layers[li].host, &pr.layers[li].slot)
+                else {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive DMA: 层 {li} 不是 AWQ host/slot（use_dma 判据失守）"
+                    )));
+                };
+                let cpu = h
+                    .cpu
+                    .ok_or_else(|| ModelError::Msg(format!("adaptive DMA: 层 {li} 缺 cpu 视图")))?;
+                let handles = [
+                    block_handle(&s.gate)?,
+                    block_handle(&s.up)?,
+                    block_handle(&s.down)?,
+                    block_handle(&s.gate_scale)?,
+                    block_handle(&s.up_scale)?,
+                    block_handle(&s.down_scale)?,
+                    block_handle(&s.gate_zp)?,
+                    block_handle(&s.up_zp)?,
+                    block_handle(&s.down_zp)?,
+                ];
+                for (hot, slot) in layer_pairs {
+                    let segs = cpu.expert_segments(hot).map_err(|err| {
+                        ModelError::Msg(format!("adaptive DMA: 层 {li} expert {hot}: {err}"))
+                    })?;
+                    for (ix, seg) in segs.iter().enumerate() {
+                        dma_srcs.push((
+                            handles[ix].clone(),
+                            slot * seg.len(),
+                            seg.as_ptr() as usize,
+                            seg.len(),
+                        ));
+                    }
+                }
+            } else {
+                let plan_b = encode_u32(&plan_u32);
+                let plan_t = TensorOps::from_host(Dtype::U32, vec![plan_u32.len()], &plan_b);
+                let cnt_t =
+                    TensorOps::from_host(Dtype::U32, vec![1], &(sws.len() as u32).to_le_bytes());
+                roots.push(paged::copy_awq_from_plan(
+                    &pr.spec,
+                    &moe,
+                    &pr.layers[li],
+                    &plan_t,
+                    &cnt_t,
+                    &dep,
+                    sws.len(),
+                ));
+            }
             swapped += sws.len();
         }
         if swapped == 0 {
@@ -1006,13 +1170,47 @@ impl Qwen4Model {
             .map(|(b, o, d)| (b, *o, d.as_slice()))
             .collect();
         face.htod_batch(&wrefs).await?;
-        let rrefs: Vec<&TensorOps> = roots.iter().collect();
-        crate::interpreters::eval_ops_multi_scoped_env(&rrefs, face, env, tp).await?;
+        if use_dma {
+            // SAFETY：ptr 指向本模型 pinned host bank（`AwqHostPtrs` 契约：
+            // 进程/模型生命周期常驻），且 `htod_borrowed_batch` 只把指针交给
+            // 服务端在 STREAM_COMPUTE 上 memcpyHtoD；下一次 sync 前始终有效。
+            let drefs: Vec<(&Bytes, usize, &[u8])> = dma_srcs
+                .iter()
+                .map(|(b, off, ptr, len)| {
+                    let src = unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) };
+                    (b, *off, src)
+                })
+                .collect();
+            face.htod_borrowed_batch(&drefs).await?;
+        } else {
+            let rrefs: Vec<&TensorOps> = roots.iter().collect();
+            crate::interpreters::eval_ops_multi_scoped_env(&rrefs, face, env, tp).await?;
+        }
+        // **实时镜刷新 + 保护/冷却账更新**（槽表已落）。
+        if let Ok(mut st) = self.adaptive.lock() {
+            st.live = snaps.iter().map(|s| s.res_expert.clone()).collect();
+            for (li, sws) in plans.iter().enumerate() {
+                for sw in sws {
+                    if let (Some(row), Some(hot)) = (
+                        st.last_move.get_mut(li),
+                        Some(sw.hot as usize),
+                    ) {
+                        if hot < row.len() {
+                            row[hot] = now_round;
+                        }
+                        if (sw.cold as usize) < row.len() {
+                            row[sw.cold as usize] = now_round;
+                        }
+                    }
+                }
+            }
+        }
         owl_shared::log_info!(
             "paged",
-            "adaptive: turn 末换入 {swapped} 个 expert（{} 层，swaps/层≤{}，gain≥{:.2}，decay={:.2}）",
+            "adaptive: 重排换入 {swapped} 个 expert（{} 层，每层≤{}，全局预算 {}，gain≥{:.2}，decay={:.2}）",
             plans.iter().filter(|p| !p.is_empty()).count(),
             cfg.swaps,
+            cfg.swaps_total,
             cfg.min_gain,
             cfg.decay
         );
@@ -1629,11 +1827,47 @@ impl CausalModel for Qwen4Model {
         let Some(pr) = self.paged.as_ref() else {
             return Ok(());
         };
+        // **实时命中账**（2026-12-19；零 D2H）：plan 轻路把"本轮 distinct 路由
+        // 专家的 hit/miss"累计在 host-mapped `stat[14]/[15]`。turn 末打一行，
+        // 用来把"档不对"与"驻留表和路由对不上"分开。放最前面 ⇒ 不依赖 heat_dump。
+        // **逐层命中率**（2026-12-19）：只打 4 个代表层，用来看"档的层对齐"
+        let per: Vec<String> = [0usize, 13, 26, 39]
+            .iter()
+            .filter_map(|&l| {
+                pr.read_hit_counts_layer(l).map(|(h, m)| {
+                    format!("L{l}={:.0}%", h as f64 / (h + m) as f64 * 100.0)
+                })
+            })
+            .collect();
+        if !per.is_empty() {
+            owl_shared::log_info!("paged", "[hit-layers] {}", per.join(" "));
+        }
+        if let Some((hit, miss)) = pr.read_hit_counts() {
+            let tot = (hit + miss) as f64;
+            owl_shared::log_info!(
+                "paged",
+                "[hit-rt] 累计 distinct 路由专家 hit={hit} miss={miss} ⇒ 实测命中率 {:.1}%",
+                hit as f64 / tot * 100.0
+            );
+        }
         let Some(path) = pr.spec.heat_dump.as_ref() else {
             return Ok(());
         };
         let Some(hist) = pr.read_hist() else {
             return Ok(());
+        };
+        // **实时驻留表**（2026-12-19）：重排会换槽 ⇒ 装载期 `placement` 只在
+        // 第一个 turn 前是真的。镜像由 `rebalance_expert_cache` 每次落表后刷新。
+        let live: Vec<Vec<u32>> = self
+            .adaptive
+            .lock()
+            .map(|st| st.live.clone())
+            .unwrap_or_default();
+        let placed = |li: usize| -> Option<&[u32]> {
+            live.get(li)
+                .filter(|p| !p.is_empty())
+                .map(|p| p.as_slice())
+                .or_else(|| pr.placement.get(li).map(|p| p.as_slice()))
         };
         // **STRP 的专家号 = 全局 id**（2026-12-17 复核）：`hist` 是本地 bank
         // 的形状（EP 窗口档只有 local E 行），必须带上 expert_base / 全局 E。
@@ -1642,6 +1876,145 @@ impl CausalModel for Qwen4Model {
             .iter()
             .find_map(|l| l.ffn.moe_spec())
             .ok_or_else(|| ModelError::Msg("heat_dump: paged 档找不到 MoE spec".into()))?;
+        // **命中率上限探针**（2026-12-19）：按**当前驻留表**算每层 top-K 覆盖率
+        // = 驻留专家承接的路由条目 / 全部路由条目。它给的是"这个 K 在这份工况下
+        // 的天花板"，用来把"命中率低"分成两类原因：档不对（覆盖率就低）vs 放置
+        // 不对（覆盖率够高但实测 miss 多）。
+        let k = pr.spec.slots.min(pr.spec.experts);
+        let mut cov_sum = 0.0f64;
+        let mut layers = 0usize;
+        for li in 0..hist.len() {
+            let (Some(row), Some(place)) = (hist.get(li), placed(li)) else {
+                continue;
+            };
+            let total: u64 = row.iter().map(|&v| v as u64).sum();
+            if total == 0 {
+                continue;
+            }
+            let hit: u64 = place
+                .iter()
+                .filter_map(|&e| row.get(e as usize))
+                .map(|&v| v as u64)
+                .sum();
+            cov_sum += hit as f64 / total as f64;
+            layers += 1;
+        }
+        // **档 vs 驻留表对拍**（2026-12-19）：取一层（有数据的最后一层），把
+        // 直方图 top-3 与 `placement` 前 3 打出来。两者应当**一致**（都来自
+        // `[store.moe] profile`）；不一致 = 设备驻留表没按档放。
+        if let Some((li, row)) = hist
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, r)| r.iter().any(|&v| v != 0))
+        {
+            let mut top: Vec<usize> = (0..row.len()).collect();
+            top.sort_by_key(|&e| std::cmp::Reverse(row[e]));
+            let place = placed(li).map(|p| &p[..p.len().min(3)]).unwrap_or(&[]);
+            owl_shared::log_info!(
+                "paged",
+                "[place-check] 层 {li}: 直方图 top3 = {:?} · placement 前3 = {:?}",
+                &top[..3.min(top.len())],
+                place
+            );
+        }
+        if layers > 0 {
+            owl_shared::log_info!(
+                "paged",
+                "[hit-ceiling] K={k}/{} 每层 top-K 覆盖率均值 = {:.1}%（{} 层，按本轮路由条目加权）",
+                pr.spec.experts,
+                cov_sum / layers as f64 * 100.0,
+                layers
+            );
+        }
+        // **理想覆盖率 / 放置缺口**（2026-12-19 用户提问）：
+        // 同一份 session 直方图重排 top-K = “如果 K 个槽按本轮工况重新放一次，
+        // 上限能到多少”。它与 `[hit-ceiling]`（按当前 placement）的差就是
+        // **放置损失**；`[place-gap]` 直接把“真热点有几成不在槽里”数出来。
+        // 两者永远相等 ⇒ 静态档已经是 oracle；差得多 ⇒ 该上自适应（Strata 默认
+        // 每 2~4 轮 decayed-count 换槽，它自己的文档说 +8% 命中）。
+        {
+            let mut ideal_sum = 0.0f64;
+            let mut ideal_layers = 0usize;
+            let mut gap_num = 0usize;   // 理想 top-K 里不在 placement 的个数
+            let mut gap_den = 0usize;   // 理想 top-K 总个数
+            let mut hot_miss_rows = 0u64; // 理想热点承接的路由条目里，我们判 miss 的那部分（近似：不在 placement 的条目）
+            let mut all_rows = 0u64;
+            for (li, row) in hist.iter().enumerate() {
+                let total: u64 = row.iter().map(|&v| v as u64).sum();
+                if total == 0 {
+                    continue;
+                }
+                let mut idx: Vec<usize> = (0..row.len()).collect();
+                idx.sort_by_key(|&e| std::cmp::Reverse(row[e]));
+                let top_k = idx.len().min(k);
+                let top: u64 = idx.iter().take(top_k).map(|&e| row[e] as u64).sum();
+                ideal_sum += top as f64 / total as f64;
+                ideal_layers += 1;
+                all_rows += total;
+                if let Some(place) = placed(li) {
+                    for &e in idx.iter().take(top_k) {
+                        gap_den += 1;
+                        if !place.contains(&(e as u32)) {
+                            gap_num += 1;
+                            hot_miss_rows += row[e] as u64;
+                        }
+                    }
+                }
+            }
+            if ideal_layers > 0 {
+                owl_shared::log_info!(
+                    "paged",
+                    "[hit-ideal] K={k}/{} 同一份直方图重排 top-K 覆盖率 = {:.1}%（{} 层）⇒ 放置损失 {:.1} 点",
+                    pr.spec.experts,
+                    ideal_sum / ideal_layers as f64 * 100.0,
+                    ideal_layers,
+                    ideal_sum / ideal_layers as f64 * 100.0 - cov_sum / layers.max(1) as f64 * 100.0
+                );
+                if gap_den > 0 {
+                    owl_shared::log_info!(
+                        "paged",
+                        "[place-gap] 理想 top-K 有 {:.1}% 不在槽里（{} / {} 个层-专家）· 这些热点承接了 {:.1}% 的路由条目",
+                        gap_num as f64 / gap_den as f64 * 100.0,
+                        gap_num,
+                        gap_den,
+                        if all_rows > 0 { hot_miss_rows as f64 / all_rows as f64 * 100.0 } else { 0.0 }
+                    );
+                }
+            }
+            // **热点漏放名单**（2026-12-19，用户要求）：每个代表层列出
+            // “路由最热但不在槽里”的前 4 个专家（id:行数）—— 这就是“本轮
+            // 要算时发现不在 GPU 上”的那批，直接对着它就能看出档该怎么改。
+            let mut lines: Vec<String> = Vec::new();
+            for &li in &[0usize, 13, 26, 39] {
+                let Some(row) = hist.get(li) else { continue };
+                let total: u64 = row.iter().map(|&v| v as u64).sum();
+                if total == 0 {
+                    continue;
+                }
+                let place = placed(li);
+                let mut idx: Vec<usize> = (0..row.len()).collect();
+                idx.sort_by_key(|&e| std::cmp::Reverse(row[e]));
+                let miss: Vec<String> = idx
+                    .iter()
+                    .filter(|&&e| {
+                        row[e] != 0 && !place.is_some_and(|p| p.contains(&(e as u32)))
+                    })
+                    .take(4)
+                    .map(|&e| format!("{e}:{}", row[e]))
+                    .collect();
+                if !miss.is_empty() {
+                    lines.push(format!("L{li} [{}]", miss.join(" ")));
+                }
+            }
+            if !lines.is_empty() {
+                owl_shared::log_info!(
+                    "paged",
+                    "[hot-miss] 最热但不在槽里（专家:行数）：{}",
+                    lines.join(" · ")
+                );
+            }
+        }
         crate::layers::qwen4::moe::paged::write_heat_profile(
             path,
             &hist,

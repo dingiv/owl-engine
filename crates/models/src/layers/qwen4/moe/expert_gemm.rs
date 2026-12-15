@@ -2203,6 +2203,74 @@ pub fn moe_quant_i8_row(x: &TensorOps, n: usize, cols: usize) -> (TensorOps, Ten
     (q, scales)
 }
 
+/// **map 版激活量化**（2026-12-20）：只量化 `bounds[2·slots]` 覆盖的行。
+///
+/// 旧形 `moe_quant_i8_row` 在每个 ring/wave 批里都量化整张 `[n, cols]`
+/// （8192×512 × 3 波/层），nsys 实测占 compute 流 ~1.4ms/层。本版先一发
+/// 单 CTA 把 bounds 写成 U8 mask，再按 mask 早退；**有效行的算式与旧核逐位
+/// 相同**（同一个 per-row absmax/127 归约），下游 map GEMM 只读 bounds 行。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_quant_i8_row_map(
+    x: &TensorOps,
+    bounds: &TensorOps,
+    slot_map: &TensorOps,
+    n: usize,
+    cols: usize,
+    slots: usize,
+) -> (TensorOps, TensorOps) {
+    let bad = |detail: String| {
+        (
+            TensorOps::poisoned(Dtype::I8, vec![n, cols], detail.clone()),
+            TensorOps::poisoned(Dtype::F32, vec![n], detail),
+        )
+    };
+    if x.dtype != Dtype::F16 || x.shape() != [n, cols] {
+        return bad(format!(
+            "moe_quant_i8_row_map: x 必须是 F16 [{n}, {cols}]，得到 {:?} {:?}",
+            x.dtype,
+            x.shape()
+        ));
+    }
+    if !cols.is_multiple_of(32) || n == 0 || slots == 0 {
+        return bad(format!(
+            "moe_quant_i8_row_map: cols%32 / n>0 / slots>0 必须成立（{cols}/{n}/{slots}）"
+        ));
+    }
+    if bounds.dtype != Dtype::F32 || bounds.shape() != [2 * slots] {
+        return bad(format!(
+            "moe_quant_i8_row_map: bounds {:?}/{:?} 必须是 [{},] F32",
+            bounds.dtype,
+            bounds.shape(),
+            2 * slots
+        ));
+    }
+    if slot_map.dtype != Dtype::U32 || slot_map.shape() != [slots] {
+        return bad(format!(
+            "moe_quant_i8_row_map: slot_map {:?}/{:?} 必须是 [{slots}] U32",
+            slot_map.dtype,
+            slot_map.shape()
+        ));
+    }
+    let mask_u = TensorOps::uninit(Dtype::U8, vec![n]);
+    let mask = TensorOps::call_dst(&mask_u, SemanticKernel::MoeQuantRowMaskU8)
+        .arg(bounds)
+        .arg(slot_map)
+        .arg_i32(n as i32)
+        .arg_i32(slots as i32)
+        .aux(&[n, slots])
+        .with_shape(Dtype::U8, vec![n]);
+    let scales = TensorOps::uninit(Dtype::F32, vec![n]);
+    let q = TensorOps::call(SemanticKernel::MoeQuantI8RowMapF16)
+        .arg(x)
+        .arg(&mask)
+        .arg(&scales)
+        .arg_i32(n as i32)
+        .arg_i32(cols as i32)
+        .aux(&[n, cols])
+        .with_shape(Dtype::I8, vec![n, cols]);
+    (q, scales)
+}
+
 /// **MoE grouped expert W4A8 GEMM**（`off` 前缀和分组；plain 档）。
 #[allow(clippy::too_many_arguments)]
 pub fn moe_expert_gemm_w4a8(
@@ -2448,9 +2516,11 @@ fn gemm_w4a8_map_impl(
             "moe_expert_gemm_w4a8_map: bounds 必须 F32 / slot_map 必须 U32".to_string(),
         );
     }
+    // 生产走 k-outer/m 复用版（2026-12-20，逐位同旧 map；nsys 账里
+    // w4a8_map 是 compute 流最大可削项，台子 p50 −23% gate/up / −14% down）。
     let node = match dst {
-        Some(d) => TensorOps::call_dst(d, SemanticKernel::MoeExpertGemmW4A8MapF16),
-        None => TensorOps::call(SemanticKernel::MoeExpertGemmW4A8MapF16),
+        Some(d) => TensorOps::call_dst(d, SemanticKernel::MoeExpertGemmW4A8MapKoutF16),
+        None => TensorOps::call(SemanticKernel::MoeExpertGemmW4A8MapKoutF16),
     };
     node.arg(a)
         .arg(a_s)

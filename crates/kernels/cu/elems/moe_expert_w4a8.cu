@@ -354,3 +354,64 @@ extern "C" __global__ void owl_moe_quant_i8_row_f16(
         q[(size_t)row * cols + k] = (signed char)(int)v;
     }
 }
+
+// ── map 版（2026-12-20）：只量化 bounds 覆盖的行（ring/wave 批量）──
+// 旧形每批都量化整张 [n, cols]（8192×512 × 3 波 = 12.6M 元素/层，占
+// compute 流 ~1.4ms/层）。先一发单 CTA 把 bounds 邻域写成 U8 mask[n]，
+// 再按 row mask 早退，只对有效行做逐位相同的行量化。
+extern "C" __global__ void owl_moe_quant_rowmask_u8(
+    const float* __restrict__ bounds,    // [2*slots]
+    const unsigned* __restrict__ slot_map, // [slots]
+    unsigned char* __restrict__ mask,    // [n]
+    const int n, const int slots) {
+    (void)slot_map;
+    const int tid = (int)threadIdx.x;
+    for (int i = tid; i < n; i += (int)blockDim.x) mask[i] = 0u;
+    __syncthreads();
+    for (int s = 0; s < slots; ++s) {
+        int start = (int)bounds[2 * s];
+        int end = (int)bounds[2 * s + 1];
+        if (start < 0) start = 0;
+        if (end > n) end = n;
+        for (int i = start + tid; i < end; i += (int)blockDim.x) mask[i] = 1u;
+    }
+}
+
+extern "C" __global__ void owl_moe_quant_i8_row_map_f16(
+    const __half* __restrict__ x, int rows, int cols,
+    const unsigned char* __restrict__ mask,
+    float* __restrict__ scales, signed char* __restrict__ q) {
+    __shared__ float red[32];
+    const int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    if (mask[row] == 0u) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float amax = 0.0f;
+    for (int k = tid; k < cols; k += (int)blockDim.x) {
+        amax = fmaxf(amax, fabsf(__half2float(x[(size_t)row * cols + k])));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    if (lane == 0) red[warp] = amax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = 0.0f;
+        for (int w = 0; w < (int)(blockDim.x >> 5); ++w) m = fmaxf(m, red[w]);
+        red[0] = m;
+    }
+    __syncthreads();
+    const float absmax = red[0];
+    const float scale = fmaxf(absmax / 127.0f, 1e-6f);
+    const float inv = (absmax > 0.0f) ? (127.0f / absmax) : 0.0f;
+    if (tid == 0) scales[row] = scale;
+    for (int k = tid; k < cols; k += (int)blockDim.x) {
+        float v = __half2float(x[(size_t)row * cols + k]) * inv;
+        v = (v >= 0.0f) ? (v + 0.5f) : (v - 0.5f);
+        v = fminf(fmaxf(v, -127.0f), 127.0f);
+        q[(size_t)row * cols + k] = (signed char)(int)v;
+    }
+}
