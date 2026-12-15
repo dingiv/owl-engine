@@ -397,6 +397,14 @@ impl<D: DeviceClient> DeviceSet<D> {
     pub(crate) fn set_phase(&mut self, p: owl_models::env::EvalPhase) {
         self.dev.set_phase(p);
         self.dev.graphs.set_phase(p);
+        // **TP 两 rank 相位必须同步**（2026-12-15）：AR leg 选择读 `ctx.env.phase`
+        // （decode_like ⇒ ar2_cap 384KiB vs 256KiB）；旧代码只设 dev，peer 的
+        // `RankDev.phase` 恒为 boot 相位（Unk）⇒ 在 (256KiB,384KiB] 载荷上 dev
+        // 走 ar2、peer 走 f8/v1，游标永久失步。
+        if let Some(peer) = self.peer.as_mut() {
+            peer.set_phase(p);
+            peer.graphs.set_phase(p);
+        }
     }
     /// 丢弃两 rank 尚未 encode 的 DFlash2 tap 根块（仅中断路径）。
     ///

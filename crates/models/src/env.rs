@@ -676,7 +676,19 @@ impl EnvProvider {
                 // 163→140ms。池只延迟 free，不预分配；峰值上限 +128MiB。
                 // 旧“生产固定 0”结论基于大 chunk（GPU 已满）—— 对 tiny-T
                 // 不成立。仍可由测试直接注入 InterpEnv 覆盖预算。
-                block_pool_bytes: 1024 << 20,
+                //
+                // **2026-12-15 27B TP2 长上下文 OOM**：持久块池的**空闲表**
+                // 也是 `vram_activation_reserve` 的一部分（块仍记在 server
+                // 账上）。固定 1GiB 会吃光 reserve 的运行时余量（`reserve −
+                // 图/warmup 458MiB`），满上下文 prefill 的 128MiB 激活块直接
+                // `CUDA_ERROR_OUT_OF_MEMORY` ⇒ 单 rank 早退 ⇒ TP AR 失步。
+                // 预算 = 运行时余量的一半（[64MiB, 1GiB]；reserve=1024 ⇒ 283MiB）。
+                block_pool_bytes: {
+                    let runtime_mb = cfg.store.vram_activation_reserve
+                        .saturating_sub(owl_shared::config::POOL_GRAPH_WARMUP_RESERVE_MB);
+                    let budget_mb = (runtime_mb / 2).clamp(64, 1024);
+                    (budget_mb as usize) << 20
+                },
                 no_reclaim: cfg.store.no_reclaim,
             },
             int8_verify_pack4: d.int8_verify_pack4,

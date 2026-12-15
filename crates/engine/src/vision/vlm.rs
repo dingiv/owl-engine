@@ -23,7 +23,12 @@ use owl_models::TensorOps;
 ///
 /// 27B:一张 16×16 图 = 64 行 × 5120 × f16 ≈ 640 KiB;一屏 30 张历史图
 /// ≈ 19 MiB。256 MiB 留足多会话/大图余量,同时不会把 3080 的 20G 吃掉。
-const VLM_MERGED_CACHE_CAP_BYTES: usize = 256 << 20;
+///
+/// **2026-12-15**：长 agent 会话里 image_evict 不断换新图，缓存按正确性保留
+/// 旧图（key 随内容变化），256MiB 会被 30 张以上截图吃满；27B TP2 20G 满池
+/// prefill 的余量本就被 activation 吃紧，这里回收到 128MiB 留出 ~128MiB/卡
+/// 的硬余量（仍可缓存 ~15 张图，跨 turn 复用命中不丢）。
+const VLM_MERGED_CACHE_CAP_BYTES: usize = 128 << 20;
 
 /// 一个 turn 的 VLM 备料(`ActiveTurn.vlm`)
 pub(crate) struct VlmPrepared {

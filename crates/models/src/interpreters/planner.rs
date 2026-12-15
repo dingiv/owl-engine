@@ -92,7 +92,20 @@ pub struct BlockPool {
 /// 前提：**分配时按类大小真分配**（块容量 ≥ 类），否则"够用"判定会漏出越界。
 #[inline]
 pub fn size_class(n_bytes: usize) -> usize {
-    n_bytes.max(64).next_power_of_two()
+    let n = n_bytes.max(64);
+    // **大张量不再上取整到 2 的幂**（2026-12-15）：27B 的 MLP 中间块
+    // 2048×17408×f16 = 71.3MB，按 next_power_of_two 会改成 128MiB
+    // （白扔 56MB/块，两块并发就 112MB）；满上下文 20G 卡上正是这
+    // 个虚肥把 128MiB 分配顶到 OOM。>16MiB 改按 8MiB 粒度取整
+    // （71.3MB → 72MiB；仍保证跨 chunk 小 t 变化命中同一尺寸类），
+    // ≤16MiB 保持 2 的幂（小张量尺寸类数量少、复用率高）。
+    const GRANULE: usize = 8 << 20;
+    const POW2_CAP: usize = 16 << 20;
+    if n <= POW2_CAP {
+        n.next_power_of_two()
+    } else {
+        n.div_ceil(GRANULE) * GRANULE
+    }
 }
 
 impl BlockPool {

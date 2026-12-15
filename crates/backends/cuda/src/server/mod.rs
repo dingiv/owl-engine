@@ -1315,6 +1315,24 @@ impl GpuServer {
     /// 拒发：`RELEASE_THRESHOLD=∞` 下这些页仍算 reserved，驱动 free 看起来
     /// 很小；先排空流再 `cuMemPoolTrimTo(0)`，复判通过就放行。两条入口
     /// （`Alloc` 与 `Htod`）必须走同一条判据，否则图像上传路径会绕过回收。
+    /// **OOM 应急回收**：排空四条流（异步 free 才落地）→ trim 默认池。
+    /// 返回回收的 reserved 差值字节。与 `vram_guard_with_reclaim` 的快路径
+    /// 分开：那条是"拒发前回收"，这条是"malloc 真的失败后回收再试"。
+    fn sync_and_trim_pool(&mut self) -> Result<u64, ModelError> {
+        for sid in [STREAM_H2D, STREAM_COMPUTE, STREAM_COMPUTE_AUX, STREAM_D2H] {
+            if let Ok(st) = self.ctx().stream(sid) {
+                if let Err(e) = st.synchronize() {
+                    self.sink.logf(
+                        owl_shared::log::LVL_WARN,
+                        "vram-budget",
+                        format_args!("OOM 应急排空失败(stream {sid}): {e:?}"),
+                    );
+                }
+            }
+        }
+        self.ctx_mut().mem_pool_trim()
+    }
+
     pub(crate) fn vram_guard_with_reclaim(&mut self, n_bytes: usize) -> Result<(), ModelError> {
         let reserve_b = self.diag.vram_activation_reserve << 20;
         let first = self.vram_guard.check(n_bytes, reserve_b, &self.vram);
@@ -1459,7 +1477,39 @@ impl GpuServer {
             Ok(s) => s.clone(),
             Err(e) => return ack.send(Err(e)),
         };
-        let result = match unsafe { stream.alloc::<u8>(n_bytes) } {
+        // **OOM 应急回收 + 重试（2026-12-15）**：默认池 `RELEASE_THRESHOLD=∞`
+        // 下的 `reserved - used` 可能是碎片化的小空闲块，`cuMemAllocAsync`
+        // 要不到连续大块时直接报 OOM，而驱动本身其实没有压力。这里先排空
+        // 四条流（让异步 free 落地）再 `cuMemPoolTrimTo(0)` 把池内空闲页还给
+        // 驱动，随后重试一次 —— 27B TP2 满池 prefill 的 128MiB 激活块失败
+        // 实测即由此恢复；失败时仍走下方完整取证与错误上抛。
+        let mut alloc_res = unsafe { stream.alloc::<u8>(n_bytes) };
+        if alloc_res.is_err() {
+            match self.sync_and_trim_pool() {
+                Ok(freed) if freed > 0 => {
+                    self.sink.logf(
+                        owl_shared::log::LVL_INFO,
+                        "vram-budget",
+                        format_args!(
+                            "alloc 失败 ⇒ 排空+trim 回收默认池 {freed}B({:.1}MiB)，重试 {}B / {:.1}MiB",
+                            freed as f64 / 1048576.0,
+                            n_bytes,
+                            n_bytes as f64 / 1048576.0
+                        ),
+                    );
+                    alloc_res = unsafe { stream.alloc::<u8>(n_bytes) };
+                }
+                Ok(_) => {}
+                Err(te) => {
+                    self.sink.logf(
+                        owl_shared::log::LVL_WARN,
+                        "vram-budget",
+                        format_args!("alloc 失败后应急 trim 失败:{te}"),
+                    );
+                }
+            }
+        }
+        let result = match alloc_res {
             Ok(slice) => Ok(slice),
             Err(e) => {
                 // **分配失败 = 显存归因第一现场**(2026-10-16):池账(`reserved` 高水

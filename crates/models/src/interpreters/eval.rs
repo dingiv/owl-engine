@@ -1508,11 +1508,36 @@ where
             }
             None => (n_bytes, n_elems),
         };
-        let b = if zeroed {
-            self.face.alloc(dtype, n_alloc, name).await?
+        let mut alloc_res = if zeroed {
+            self.face.alloc(dtype, n_alloc, name).await
         } else {
-            self.face.alloc_uninit(dtype, n_alloc, name).await?
+            self.face.alloc_uninit(dtype, n_alloc, name).await
         };
+        if alloc_res.is_err() {
+            // 显存吃紧时的确定性自救：池里缓存块仍记在 server 账上（"延迟
+            // free"），把空闲表整批真还（live 块不动）后再试一次。27B TP2 长
+            // 上下文满池 prefill 的 128MiB 激活块分配失败即由此恢复；失败时
+            // 保留真正错误语义（free 失败则合并上报，不静默吞）。
+            let drained = self
+                .pool
+                .as_mut()
+                .map(|p| p.get_mut().drain())
+                .unwrap_or_default();
+            if !drained.is_empty() {
+                if let Err(fe) = self.face.free(&drained).await {
+                    return Err(ModelError::Msg(format!(
+                        "alloc 失败后回收解释器块池也失败({} 块): {fe}",
+                        drained.len()
+                    )));
+                }
+                alloc_res = if zeroed {
+                    self.face.alloc(dtype, n_alloc, name).await
+                } else {
+                    self.face.alloc_uninit(dtype, n_alloc, name).await
+                };
+            }
+        }
+        let b = alloc_res?;
         ev_rec("ev.alloc.flush", _t1 - _t0);
         ev_rec("ev.alloc.alloc", _t1.elapsed());
         if let Some(p) = self.pool.as_mut() {

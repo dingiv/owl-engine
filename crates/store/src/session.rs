@@ -435,8 +435,15 @@ impl Store {
             for h in s.block_hashes.iter().take(limit) {
                 match self.rel.carrier_of(*h) {
                     Ok(crate::Carrier::Device(slot)) => slots.push(Some(slot)),
-                    Ok(crate::Carrier::Host) => slots.push(None),
-                    _ => break,
+                    // **Disk 也是可回灌载体**（2026-12-16 定谳）：
+                    // `execute_begin` 的 `pending_loads` 会走
+                    // `fill_kv_window`（盘→宿主）+ `plan_onload`（宿主→设备）。
+                    // 旧实现把 Disk 当断点 ⇒ 设备前缀之后只要有一块被
+                    // checkpoint/驱逐到盘，整条 session-local 链就只剩设备前缀
+                    // （现场：150957 tok 的会话只认出 328 块，随后全量重建）。
+                    Ok(crate::Carrier::Host) | Ok(crate::Carrier::Disk) => slots.push(None),
+                    Err(crate::StoreError::Unknown(_)) => break,
+                    Err(e) => return Err(e.into()),
                 }
             }
             let blocks = slots.len();
