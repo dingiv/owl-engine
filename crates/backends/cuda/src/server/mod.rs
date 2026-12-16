@@ -1176,7 +1176,7 @@ impl GpuServer {
             Command::DeviceSmCount { ack } => ack.send(self.handle_device_sm_count()),
             Command::DeviceArch { ack } => ack.send(self.handle_device_arch()),
             Command::BlockLedgerDump { ack } => ack.send(self.ctx().block_ledger()),
-            Command::MemPoolTrim { ack } => ack.send(self.ctx_mut().mem_pool_trim()),
+            Command::MemPoolTrim { ack } => ack.send(self.sync_and_trim_pool()),
             Command::MemPoolStats { ack } => ack.send(
                 crate::state::pool_ledger_snapshot()
                     .ok_or_else(|| ModelError::Msg("mem_pool_stats: 池账不可读".into())),
@@ -1262,12 +1262,49 @@ impl GpuServer {
             Ok(s) => s.clone(),
             Err(e) => return ack.send(Err(e)),
         };
-        let slice = match unsafe { stream.alloc::<u8>(n_bytes) } {
+        let mut alloc_res = unsafe { stream.alloc::<u8>(n_bytes) };
+        if alloc_res.is_err() {
+            match self.sync_and_trim_pool() {
+                Ok(freed) => {
+                    self.sink.logf(
+                        owl_shared::log::LVL_INFO,
+                        "vram-budget",
+                        format_args!(
+                            "alloc_layout 失败 ⇒ 排空+trim 回收默认池 {freed}B({:.1}MiB)，重试 {}B / {:.1}MiB (name={name})",
+                            freed as f64 / 1048576.0,
+                            n_bytes,
+                            n_bytes as f64 / 1048576.0
+                        ),
+                    );
+                    alloc_res = unsafe { stream.alloc::<u8>(n_bytes) };
+                }
+                Err(te) => {
+                    self.sink.logf(
+                        owl_shared::log::LVL_WARN,
+                        "vram-budget",
+                        format_args!("alloc_layout 失败后应急 trim 失败:{te}"),
+                    );
+                }
+            }
+        }
+        let slice = match alloc_res {
             Ok(s) => s,
             Err(e) => {
-                return ack.send(Err(ModelError::Msg(format!(
-                    "alloc_layout({n_bytes}B): {e:?}"
-                ))))
+                let mut free_now = 0u64;
+                if let Ok((free, _)) = cudarc::driver::result::mem_get_info() {
+                    free_now = free as u64;
+                }
+                return ack.send(Err(if e.0
+                    == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
+                {
+                    ModelError::PoolExhausted {
+                        pool: format!("vram-alloc_layout({name})"),
+                        needed: n_bytes as u64,
+                        available: free_now,
+                    }
+                } else {
+                    ModelError::Msg(format!("alloc_layout({n_bytes}B name={name}): {e:?}"))
+                }));
             }
         };
         owl_shared::slab_hint::meter_add(n_bytes as u64);
@@ -1330,7 +1367,15 @@ impl GpuServer {
                 }
             }
         }
-        self.ctx_mut().mem_pool_trim()
+        let freed = self.ctx_mut().mem_pool_trim();
+        // trim 后刷新驱动账快照：VramGuard 的旧采样会把刚回收的页当不存在，
+        // 紧接着的下一次 alloc 会误触采样/误拒。刷新失败不覆盖 trim 结果。
+        if let Ok((free, _total)) = cudarc::driver::result::mem_get_info() {
+            self.vram.free_set(free as u64);
+            owl_shared::vram::free_set(free as u64);
+            self.vram_guard = crate::state::VramGuard::new();
+        }
+        freed
     }
 
     pub(crate) fn vram_guard_with_reclaim(&mut self, n_bytes: usize) -> Result<(), ModelError> {
@@ -1486,12 +1531,12 @@ impl GpuServer {
         let mut alloc_res = unsafe { stream.alloc::<u8>(n_bytes) };
         if alloc_res.is_err() {
             match self.sync_and_trim_pool() {
-                Ok(freed) if freed > 0 => {
+                Ok(freed) => {
                     self.sink.logf(
                         owl_shared::log::LVL_INFO,
                         "vram-budget",
                         format_args!(
-                            "alloc 失败 ⇒ 排空+trim 回收默认池 {freed}B({:.1}MiB)，重试 {}B / {:.1}MiB",
+                            "alloc 失败 ⇒ 排空+trim 回收默认池 {freed}B({:.1}MiB)，重试 {}B / {:.1}MiB (name={name})",
                             freed as f64 / 1048576.0,
                             n_bytes,
                             n_bytes as f64 / 1048576.0
@@ -1499,7 +1544,6 @@ impl GpuServer {
                     );
                     alloc_res = unsafe { stream.alloc::<u8>(n_bytes) };
                 }
-                Ok(_) => {}
                 Err(te) => {
                     self.sink.logf(
                         owl_shared::log::LVL_WARN,
@@ -1528,14 +1572,18 @@ impl GpuServer {
                         )
                     })
                     .unwrap_or_else(|| "池账不可读".to_string());
+                let mut free_now = 0u64;
                 let free = cudarc::driver::result::mem_get_info()
-                    .map(|(f, t)| format!("驱动 free={}MiB/total={}MiB", f >> 20, t >> 20))
+                    .map(|(f, t)| {
+                        free_now = f as u64;
+                        format!("驱动 free={}MiB/total={}MiB", f >> 20, t >> 20)
+                    })
                     .unwrap_or_else(|e| format!("mem_get_info 失败: {e:?}"));
                 self.sink.logf(
                     owl_shared::log::LVL_WARN,
                     "vram-ledger",
                     format_args!(
-                        "alloc 失败({}B / {:.1}MiB):{e:?} ‖ {pool} ‖ {free} ‖ 引擎 live={}MiB",
+                        "alloc 失败({}B / {:.1}MiB name={name}):{e:?} ‖ {pool} ‖ {free} ‖ 引擎 live={}MiB",
                         n_bytes,
                         n_bytes as f64 / 1048576.0,
                         owl_shared::vram::live_bytes() >> 20
@@ -1555,10 +1603,21 @@ impl GpuServer {
                 );
                 // 结构化现场(门控;默认关 ⇒ 常态零文件)
                 self.dump_vram_on_oom();
-                Err(ModelError::Msg(format!(
-                    "alloc({n_bytes}B / {:.1}MiB): {e:?}",
-                    n_bytes as f64 / 1048576.0
-                )))
+                // **永不把裸 CUDA OOM 漏给上层**：显存不足是预算/容量拒绝，
+                // 不是未知驱动故障。转成结构化 `PoolExhausted`（服务面据此
+                // 丢本 turn、收缩并继续，而不是把“记账不平”以 DriverError 报给用户）。
+                if e.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+                    Err(ModelError::PoolExhausted {
+                        pool: format!("vram-alloc({name})"),
+                        needed: n_bytes as u64,
+                        available: free_now,
+                    })
+                } else {
+                    Err(ModelError::Msg(format!(
+                        "alloc({n_bytes}B / {:.1}MiB name={name}): {e:?}",
+                        n_bytes as f64 / 1048576.0
+                    )))
+                }
             }
         }
         .and_then(|mut slice| {

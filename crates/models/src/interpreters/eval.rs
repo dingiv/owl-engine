@@ -1891,6 +1891,56 @@ async fn eval_cpu_finish<D: crate::contract::DeviceClient>(
     Ok(b)
 }
 
+fn parent_arg(
+    t: &TensorOps,
+    p: &TensorOps,
+    b: &Bytes,
+) -> Result<owl_iface::contract::Arg, ModelError> {
+    use owl_iface::contract::Arg;
+    let a = match &p.op {
+        Op::Reshape | Op::SliceView { .. } if seg_through_views(p).is_some() => {
+            let (arena, seg, off) = seg_through_views(p).expect("刚判过 Some");
+            if off != 0 {
+                return Err(ModelError::Msg(format!(
+                    "arena 段不支持非零切片：node {} {:?} 在段 {seg}(arena {arena}) \
+                     内偏移 {off} 元素 —— 请把该切片单独声明成一段（段内偏移在协议 \
+                     上不可表达，这是 2026-12-16 读错表案的结构性约束）",
+                    p.id, p.op
+                )));
+            }
+            Arg::Segment {
+                arena,
+                seg,
+                dtype: p.dtype,
+                rank: p.shape.len() as u8,
+            }
+        }
+        Op::SliceView { offset_elems } => Arg::block_slice(
+            b.id,
+            (offset_elems * p.dtype.size_bytes()) as u64,
+            p.shape.iter().product::<usize>() as u64,
+            p.dtype,
+            p.shape.len() as u8,
+        ),
+        Op::Seg { arena, seg } => {
+            if owl_shared::env_reader::flag("OWL_ARENA_TRACE") {
+                eprintln!(
+                    "[arena-arg-build] consumer={} {:?} parent={} arena={arena} seg={seg}",
+                    t.id, t.op, p.id
+                );
+            }
+            Arg::Segment {
+                arena: *arena,
+                seg: *seg,
+                dtype: p.dtype,
+                rank: p.shape.len() as u8,
+            }
+        }
+        _ => Arg::block(b.id, p.dtype, p.shape.len() as u8),
+    };
+    Ok(a)
+}
+
 fn _eval_rec<'a, 'b, D>(
     t: &'a TensorOps,
     ctx: &'b mut EvalCtx<'a, D>,
@@ -1930,70 +1980,43 @@ where
         }
         return Err(ModelError::Msg(detail));
     }
+    // **CallDst(dst=Uninit) 的父求值顺序**（2026-12-16 显存修复）：
+    // 旧顺序按 parents 原序先求 parents[0]（未初始化输出块），再递归求输入；
+    // 视觉塔/融合层每层都有 `call_dst(&uninit, ...)`，于是沿递归深度把整条
+    // 塔的每层 dst 块全部提前分配且吊在栈上（塔 27 层 eager 峰值 ≈1.4GiB/
+    // rank，20G 卡直接 OOM —— 与活性回收无关：这些块尚未到释放点）。
+    // 这类 dst 是纯未初始化输出、不是任何输入的前驱 ⇒ 先求输入，最后分配
+    // dst，结果与发射内容不变，峰值回到「单层工作集」。其它 CallDst（链式
+    // 写既有输出，如 cuBLAS tile 链）保持原序。
+    let reorder_dst_uninit = ctx.reclaim
+        && matches!(&t.op, Op::CallDst { .. })
+        && t.parents.len() > 1
+        && matches!(t.parents[0].op, Op::Uninit);
     let mut vals: Vec<Bytes> = Vec::with_capacity(t.parents.len());
     let mut ins: Vec<Arg> = Vec::with_capacity(t.parents.len());
-    for p in &t.parents {
-        let b = _eval_rec(p, ctx).await?;
-        // 刀1:切片视图父 → Arg::BlockSlice(ptr = 块首 + offset·esz);
-        // 其余 → Arg::Block。偏移在节点声明期已含父链合成。
-        let a = match &p.op {
-            // **视图链上透传的段身份**（2026-12-17）—— 必须排在 `SliceView` 之前：
-            // `reshape`/零偏移 `slice` 不改数据布局 ⇒ 段身份照旧（否则消费面会
-            // 拿到"id 0 的块"）。非零段内偏移 = **响亮拒**（客户端算偏移是
-            // 2026-12-16 NaN 案的老病；协议里没有它的位置）。
-            Op::Reshape | Op::SliceView { .. } if seg_through_views(p).is_some() => {
-                let (arena, seg, off) = seg_through_views(p).expect("刚判过 Some");
-                if off != 0 {
-                    return Err(ModelError::Msg(format!(
-                        "arena 段不支持非零切片：node {} {:?} 在段 {seg}(arena {arena}) \
-                         内偏移 {off} 元素 —— 请把该切片单独声明成一段（段内偏移在协议 \
-                         上不可表达，这是 2026-12-16 读错表案的结构性约束）",
-                        p.id, p.op
-                    )));
-                }
-                Arg::Segment {
-                    arena,
-                    seg,
-                    dtype: p.dtype,
-                    rank: p.shape.len() as u8,
-                }
-            }
-            Op::SliceView { offset_elems } => Arg::block_slice(
-                b.id,
-                (offset_elems * p.dtype.size_bytes()) as u64,
-                p.shape.iter().product::<usize>() as u64,
-                p.dtype,
-                p.shape.len() as u8,
-            ),
-            // **arena 段父**（2026-12-17）：身份在节点创建时已定死
-            // （`TensorOps::seg`）⇒ 实参直接就是 `Arg::Segment`，**不查任何
-            // 侧表、不需要偏移**（服务端按账上 manifest 解析）。
-            Op::Seg { arena, seg } => {
-                if owl_shared::env_reader::flag("OWL_ARENA_TRACE") {
-                    eprintln!(
-                        "[arena-arg-build] consumer={} {:?} parent={} arena={arena} seg={seg}",
-                        t.id, t.op, p.id
-                    );
-                }
-                Arg::Segment {
-                    arena: *arena,
-                    seg: *seg,
-                    dtype: p.dtype,
-                    rank: p.shape.len() as u8,
-                }
-            }
-            // **场地/arena 之外的 Htod**：普通块（块 id 自带身份，零偏移）。
-            //
-            // 历史（2026-12-16）：这里曾按 `ctx.htod_off` 查"M5-c 小表场地"的
-            // 偏移、查不到就落到 `Arg::Block`(offset 0)。那条路（侧表生命周期
-            // 短于数据）就是 NaN 案的病根，已在 2026-12-17 由 arena 取代：
-            // **段身份 `(arena, seg)` 在建叶时定死**，协议里没有偏移可丢。
-            // 事实 = **本父节点的视图**(dtype + shape 阶数),不是块句柄的标注 ——
-            // 块句柄经 Reshape/SliceView 透传时会保留**底块**的标注(下面两臂已重定形)
-            _ => Arg::block(b.id, p.dtype, p.shape.len() as u8),
-        };
-        vals.push(b);
-        ins.push(a);
+    if reorder_dst_uninit {
+        let mut tail: Vec<(Bytes, Arg)> = Vec::with_capacity(t.parents.len() - 1);
+        for p in &t.parents[1..] {
+            let b = _eval_rec(p, ctx).await?;
+            let a = parent_arg(t, p, &b)?;
+            tail.push((b, a));
+        }
+        let p0 = &t.parents[0];
+        let b0 = _eval_rec(p0, ctx).await?;
+        let a0 = parent_arg(t, p0, &b0)?;
+        vals.push(b0);
+        ins.push(a0);
+        for (b, a) in tail {
+            vals.push(b);
+            ins.push(a);
+        }
+    } else {
+        for p in &t.parents {
+            let b = _eval_rec(p, ctx).await?;
+            let a = parent_arg(t, p, &b)?;
+            vals.push(b);
+            ins.push(a);
+        }
     }
     // C1 边界断言:非 Block 父节点的块账长 = 声明元素数(Block 叶子 len=0 无
     // 语义;SliceView 父 = 块首切片,账长 = 父块全长,不在此检)。维度推导
@@ -2451,7 +2474,7 @@ where
     let out: Bytes = if t.tp_role == crate::plan::rules::WeightRule::UniformRow {
         // 2026-10-27:1-stage 对称 arena 已从配置面退役(实测中性)⇒ AR 恒走
         // stage+reduce 两段 / fused / ar2 三档。
-        {
+        'tp: {
             match ctx.tp.as_ref() {
                 Some(tp) => {
                     if n_bytes as u64 > tp.slot_bytes {
@@ -2545,7 +2568,8 @@ where
                         .with_barrier(true)
                         .to_launch();
                         emit_launch_pooled(ctx.face, ctx.pool.is_some(), call).await?;
-                        return Ok(out);
+                        // 不得 early-return：下方统一 memo_put + 活性回收。
+                        break 'tp out;
                     }
                     let host_f8 = host_push
                         && tp.ar_f8
@@ -2660,7 +2684,8 @@ where
                         .with_barrier(true)
                         .to_launch();
                         emit_launch_pooled(ctx.face, ctx.pool.is_some(), call).await?;
-                        return Ok(out);
+                        // 不得 early-return：下方统一 memo_put + 活性回收。
+                        break 'tp out;
                     }
                     if tp.ar_fused && !f8_leg {
                         owl_shared::metrics::with_metrics_store(|s| {
@@ -2679,7 +2704,8 @@ where
                         )
                         .to_launch();
                         emit_launch_pooled(ctx.face, ctx.pool.is_some(), fused).await?;
-                        return Ok(out);
+                        // 不得 early-return：下方统一 memo_put + 活性回收。
+                        break 'tp out;
                     }
                     // **两核档的路径判据**(融合档已在上分支 return ⇒ 到这里必是两核)
                     owl_shared::metrics::with_metrics_store(|s| {
