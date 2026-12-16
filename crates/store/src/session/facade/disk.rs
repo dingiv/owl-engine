@@ -184,7 +184,7 @@ impl Store {
         need: usize,
         protect: &[crate::SnapKey],
         active: &[u64],
-    ) -> crate::DiskEvictPlanOf<crate::SnapKey> {
+    ) -> crate::StoreResult<crate::DiskEvictPlanOf<crate::SnapKey>> {
         self.rel
             .snap_disk_plan_evict_sessions(need, protect, active)
     }

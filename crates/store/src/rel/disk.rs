@@ -376,34 +376,37 @@ impl Rel {
         self.disk.snap_disk_plan_evict(need_bytes, protect)
     }
 
-    /// **session 感知的快照盘层逐出计划**：**严格排除活跃 session**。
+    /// **快照专用盘层逐出计划**：与 GPU/Host 同一份快照策略
+    /// （Transient → History 均匀/稀疏 → Tail 旧边界先 → Fork），
+    /// 不用 KV 的会话硬排除或盘层 LRU。
     ///
-    /// 旧实现第二阶段会把活跃 session 的快照当“最后来源”删掉；用户裁决
-    /// 活跃会话的资产任何情况下都不许踢（不够就返回短计划，由调用方回退）。
+    /// `active_sessions` 仅保留调用面兼容；快照的 Tail 保护由角色序与
+    /// `protect` 负责，活跃会话的旧 History 也必须能被回收。
     pub fn snap_disk_plan_evict_sessions(
         &self,
         need_bytes: usize,
         protect: &[SnapKey],
-        active_sessions: &[u64],
-    ) -> DiskEvictPlanOf<SnapKey> {
+        _active_sessions: &[u64],
+    ) -> StoreResult<DiskEvictPlanOf<SnapKey>> {
         let Some(d) = self.disk.snap.as_ref() else {
-            return DiskEvictPlanOf::default();
+            return Ok(DiskEvictPlanOf::default());
         };
-        let is_active = |k: &SnapKey| {
-            self.snapshot
-                .state
-                .snap_session(*k)
-                .is_some_and(|(session, _)| active_sessions.contains(&session))
-        };
-        // A4：盘层删除只允许无主内容；软 holder 只能留在盘上，
-        // 不能把最后一份副本删掉（布局键由下一次 reclassify/reconcile 清残影）。
-        let is_held = |k: &SnapKey| {
-            self.snapshot
-                .state
-                .snap_holders(*k)
-                .is_some_and(|hs| !hs.is_empty())
-        };
-        d.plan_evict_where(need_bytes, protect, |k| !is_active(k) && !is_held(k))
+        let cands: Vec<EvictCandidate> = self
+            .snapshot
+            .state
+            .evict_candidates(protect)
+            .into_iter()
+            .filter(|c| c.tier == Tier::Disk && c.snap.is_some())
+            .collect();
+        let ordered = crate::hooks::order_snap_victims(
+            self.gate.evict.as_ref(),
+            cands,
+            &self.snapshot.state,
+        )?;
+        let order: Vec<SnapKey> = ordered.into_iter().filter_map(|c| c.snap).collect();
+        Ok(d.plan_evict_ordered(need_bytes, &order, |k| {
+            self.snapshot.state.snap_drop_allowed(*k)
+        }))
     }
 
     /// **严格排除会话的快照盘层逐出计划**（关停 KV 写盘用）。

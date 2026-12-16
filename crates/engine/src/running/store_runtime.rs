@@ -166,13 +166,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             .map(|a| a.session_id)
             .unwrap_or(owl_store::policy::NO_SESSION);
         let (turn_id, active_last_snap) = active.map(|a| (a.id, a.last_snap)).unwrap_or((0, None));
-        let mut active_sessions = self.ingress.active_session_ids();
-        active_sessions.extend(self.ingress.queued_session_ids());
-        if session_id != owl_store::policy::NO_SESSION {
-            active_sessions.push(session_id);
-        }
-        active_sessions.sort_unstable();
-        active_sessions.dedup();
         // **Snap 票**：快照设备槽也进同一本 ReservationLedger（turn 生命周期）。
         // 无活跃 turn（测试/纯 store 路径）⇒ 不发；正常 capture/restore 都有 turn。
         if let Ok(act) = self.ingress.active_turn() {
@@ -203,39 +196,27 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 }
             }
         }
-        // **活跃会话的整套快照都是硬面**：不只 last_snap。旧实现只保一张，
-        // 同会话的 msg/tail 锚点会被当冷快照踢掉，下一轮复用面直接归零。
-        let mut active_snap_keys: Vec<owl_store::SnapKey> = Vec::new();
-        for sid in &active_sessions {
-            if let Some(sess) = self.memory.bank.session_opt(*sid) {
-                active_snap_keys.extend(sess.msg_snap_keys.iter().flatten().copied());
-                active_snap_keys.extend(sess.tail_snap);
-            }
-        }
-        for a in self.ingress.active_slice() {
-            active_snap_keys.extend(a.last_snap);
-        }
-        active_snap_keys.sort_unstable();
-        active_snap_keys.dedup();
-        for k in &active_snap_keys {
-            if !protect.contains(k) {
-                protect.push(*k);
-            }
-        }
-        // **硬面**（绝不丢）：本次要恢复的键 + 活跃 turn/session 的全部快照。
+        // **硬面**（绝不丢）：本次要恢复的键 + 活跃 turn 的 `last_snap`。
+        // 注意：不能把活跃会话的全部 `msg_snap_keys` 当硬面 —— 快照管理是
+        // 独立策略（Tail 保护 + History 均匀/稀疏淘汰）；旧 History 若全部
+        // 硬保护，槽满后新 Tail 捕获会被静默跳过，下一轮只能退回旧快照。
         let mut hard: Vec<owl_store::SnapKey> = vec![key];
         hard.extend_from_slice(extra_snaps);
-        hard.extend_from_slice(&active_snap_keys);
+        for a in self.ingress.active_slice() {
+            if let Some(k) = a.last_snap {
+                if !hard.contains(&k) {
+                    hard.push(k);
+                }
+            }
+        }
         // 遍历全部槽位（而不是固定 3 次）：每个候选只试一次，被硬面或
         // 失败钉住的进入 `protect`，下一次 `snap_victim_order` 自然会跳过它。
         let cap = self.device.snap_capacity().max(1);
         for _ in 0..cap.saturating_mul(2).saturating_add(4) {
-            // **唯一 API**:受害者由 store 的 `select_snap_victim` 决定
-            // （活跃会话/保护键在 store 内硬排除，顺序也只有 store 一套）；
+            // **唯一 API**：受害者出序由 store 的快照专用策略决定
+            //（Transient → History 均匀/稀疏 → Tail 老边界先 → Fork）；
             // engine 只做 key→槽物理映射，不再本地排序或 LRU 兜底。
-            let next_victim =
-                self.memory.bank.select_snap_victim(key, &protect, &active_sessions)?;
-            let order: Vec<owl_store::SnapKey> = next_victim.into_iter().collect();
+            let order = self.memory.bank.snap_victim_order(&protect)?;
             let Some(pick) = self.device.dev.pool.snap_pick_slot(key, &order) else {
                 return Ok(None);
             };

@@ -114,6 +114,128 @@ impl Store {
         })
     }
 
+    /// **一次 turn 的快照布局收口**（唯一产地：规则 + carry + 可留/可丢）。
+    ///
+    /// engine 只提供生命周期事实（执行副本、旧尾、复用锚点、保护面）；这里
+    /// 完成：
+    /// 1. `plan_snap_layout_over`（尾锚点/分叉/密度/预算）；
+    /// 2. **复用锚点必留**（turn 起跑复用的边界快照；leave-gap 轮不按 offset
+    ///    carry 旧键时，它必须靠这条规则活下来，否则下一轮同前缀会 cached=0）；
+    /// 3. 旧键按 offset carry（`offset_carry` = 坐标是否可映射；leave-gap/
+    ///    删图轮为 false）；
+    /// 4. 旧尾/复用键补位（布局点存在但 carry 不到时补上）；
+    /// 5. 逐键 `reclassify_snap_for_session`（角色/会话 holder 同步）；
+    /// 6. 布局外 Durable 旧键 → `drop_keys`（过滤硬保护面 / 最新 Tail /
+    ///    已不在账），engine 只负责按票释放设备槽。
+    ///
+    /// `offset_carry=false` 时**不出 drop 票**：坐标不可映射的轮次不在这里
+    /// 做清账（避免把另一套坐标的键误删）。
+    pub fn plan_turn_snap_layout(
+        &mut self,
+        session: u64,
+        input: &TurnSnapLayoutInput<'_>,
+    ) -> crate::StoreResult<TurnSnapLayout> {
+        let page = input.page;
+        if page == 0 {
+            return Ok(TurnSnapLayout::default());
+        }
+        // 旧布局（用于 planner 的 have/候选、carry 与 excess 判定）：
+        // turn 中 = 执行副本；submit = 会话账（按 `carry_until` 截断公共前缀）。
+        let (old_points, old_keys) = match input.working {
+            Some((p, k)) => (p.to_vec(), k.to_vec()),
+            None => {
+                let (mut p, mut k) = self
+                    .session_opt(session)
+                    .map(|s| (s.msg_snaps.clone(), s.msg_snap_keys.clone()))
+                    .unwrap_or_default();
+                if input.offset_carry && input.carry_until > 0 {
+                    let keep = p.iter().take_while(|at| **at <= input.carry_until).count();
+                    p.truncate(keep);
+                    k.truncate(keep);
+                }
+                (p, k)
+            }
+        };
+        let working = if input.working.is_some()
+            || (input.offset_carry && input.carry_until > 0)
+        {
+            Some((old_points.as_slice(), old_keys.as_slice()))
+        } else {
+            None
+        };
+        let mut layout = self.plan_snap_layout_over(
+            session,
+            page,
+            input.tail_at,
+            input.matched,
+            input.candidates,
+            working,
+        );
+        // 规则：复用锚点必留（页对齐；不在布局则插入 Tail）。
+        if let Some((at, _)) = input.reuse_anchor {
+            let at = at / page * page;
+            if at > 0 && layout.points.binary_search(&at).is_err() {
+                let pos = layout.points.partition_point(|p| *p < at);
+                layout.points.insert(pos, at);
+                layout.roles.insert(pos, crate::SnapRole::Tail);
+            }
+        }
+        // 键沿用：坐标可映射才按 offset carry。
+        let mut keys = if input.offset_carry {
+            crate::session::carry_msg_snap_keys(&old_points, &old_keys, &layout.points)
+        } else {
+            vec![None; layout.points.len()]
+        };
+        for (at, key) in input.old_tail.iter().chain(input.reuse_anchor.iter()) {
+            if let Ok(i) = layout.points.binary_search(at) {
+                if keys[i].is_none() {
+                    keys[i] = Some(*key);
+                }
+            }
+        }
+        // 角色/会话 holder 同步（键已不在账 = 正常逐出，清掉残影）。
+        let mut reclassified = 0usize;
+        let mut reclass_miss = 0usize;
+        for i in 0..keys.len() {
+            let Some(key) = keys[i] else { continue };
+            if self.reclassify_snap_for_session(session, key, layout.roles[i]) {
+                reclassified += 1;
+            } else {
+                keys[i] = None;
+                reclass_miss += 1;
+            }
+        }
+        // 布局外 Durable 旧键：store 出票，engine 只执行释放。
+        let mut drop_keys = Vec::new();
+        if input.offset_carry {
+            let keep: Vec<crate::SnapKey> = keys.iter().flatten().copied().collect();
+            let latest_tail = self.latest_tail_snap();
+            for key in self.snap_inventory_excess(session, &keep) {
+                if input.protected.contains(&key) {
+                    continue;
+                }
+                if latest_tail == Some(key) {
+                    continue;
+                }
+                if self.state_locate(key).is_none() {
+                    continue;
+                }
+                drop_keys.push(key);
+            }
+        }
+        Ok(TurnSnapLayout {
+            points: layout.points,
+            roles: layout.roles,
+            keys,
+            drop_keys,
+            reclassified,
+            reclass_miss,
+            degraded: layout.degraded,
+            effective_density_pages: layout.effective_density_pages,
+            missing_anchors: layout.missing_anchors,
+        })
+    }
+
     /// 块/快照所在层。
     pub fn state_locate(&self, key: crate::SnapKey) -> Option<crate::Tier> {
         self.rel.state_locate(key)
@@ -172,7 +294,7 @@ impl Store {
         &self,
         protect: &[crate::SnapKey],
         limit: usize,
-    ) -> Vec<crate::SnapKey> {
+    ) -> crate::StoreResult<Vec<crate::SnapKey>> {
         self.rel.snap_host_spill_candidates(protect, limit)
     }
 

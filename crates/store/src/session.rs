@@ -53,6 +53,57 @@ type Result<T> = std::result::Result<T, ModelError>;
 mod agent;
 mod table;
 
+/// **一次 turn 的快照布局收口输入**（全部来自 engine 的生命周期事实）。
+#[derive(Clone, Debug)]
+pub struct TurnSnapLayoutInput<'a> {
+    /// 页宽（token/块）。
+    pub page: usize,
+    /// 链尾边界（本 turn 末的完整页偏移）。
+    pub tail_at: usize,
+    /// 本 turn prefill 起点（复用边界；页对齐由 store 再裁）。
+    pub matched: usize,
+    /// 布局候选（消息边界 / 图锚点 / prompt 末页）。
+    pub candidates: &'a [usize],
+    /// turn 执行副本（turn 末收口）；submit 期为 `None`（读会话账）。
+    pub working: Option<(&'a [usize], &'a [Option<crate::SnapKey>])>,
+    /// 本 turn 最新尾快照（engine `last_snap`）。
+    pub old_tail: Option<(usize, crate::SnapKey)>,
+    /// 本 turn 起跑复用的边界快照（engine `reuse_snap`）—— 必留。
+    pub reuse_anchor: Option<(usize, crate::SnapKey)>,
+    /// 其它 in-flight turn 的硬保护键（engine 提供事实）。
+    pub protected: &'a [crate::SnapKey],
+    /// 旧键能否按 offset 沿用（leave-gap / 删图轮 = false）。
+    pub offset_carry: bool,
+    /// 只沿用**该 token 偏移以内**的旧布局键（0 = 不限）。
+    ///
+    /// 用于 submit 期：只带“当前 prompt 公共前缀”内的旧点/键，生成段回填
+    /// 可能因 BPE 接缝不同而在尾前失配（`session_prefix` 是 engine 的事实）。
+    pub carry_until: usize,
+}
+
+/// `plan_turn_snap_layout` 的结果：布局 + 键 + 需要 engine 执行释放的旧键。
+#[derive(Clone, Debug, Default)]
+pub struct TurnSnapLayout {
+    /// 布局点（升序，页对齐）。
+    pub points: Vec<usize>,
+    /// 与 `points` 同序的角色。
+    pub roles: Vec<crate::SnapRole>,
+    /// 与 `points` 同序的快照键（`None` = 未拍/已逐出）。
+    pub keys: Vec<Option<crate::SnapKey>>,
+    /// 布局外 Durable 旧键（engine 按票释放设备槽/内容）。
+    pub drop_keys: Vec<crate::SnapKey>,
+    /// 角色/会话 holder 重分类成功数（打点用）。
+    pub reclassified: usize,
+    /// 键已不在账（残影清理）数（打点用）。
+    pub reclass_miss: usize,
+    /// 预算不足导致间距放宽。
+    pub degraded: bool,
+    /// 实际生效间距（页）。
+    pub effective_density_pages: usize,
+    /// 分叉锚点缺口数。
+    pub missing_anchors: usize,
+}
+
 pub use agent::{AgentSession, ImgSpan, Pos3};
 pub use table::{carry_msg_snap_keys, SessionAssets, SessionTable, MATCH_TAIL_TOLERANCE};
 

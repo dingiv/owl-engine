@@ -501,53 +501,42 @@ impl<D: DeviceClient> Engine<D> {
         // 删除轮（图像 leave-gap）的旧 padded 坐标不能按 offset 直接沿用：
         // 旧快照键要留给 scheduler 重挂到新链，绝不能在 submit 这里删掉。
         let snap_reconcile = snap_on && !session_busy && deletion.is_none() && !positions_gap;
-        let mut old_points: Vec<usize> = Vec::new();
-        let mut old_keys: Vec<Option<owl_store::SnapKey>> = Vec::new();
-        let mut old_tail: Option<(usize, owl_store::SnapKey)> = None;
-        let mut carry_points: Vec<usize> = Vec::new();
-        let mut carry_keys: Vec<Option<owl_store::SnapKey>> = Vec::new();
-        let mut carry_tail: Option<(usize, owl_store::SnapKey)> = None;
-        // 同会话排队中：上一 turn 还没收口，此刻的会话账是“未来态”，不能拿它
-        // 做布局/删键。等上一 turn 收口后，本 turn 自己的 prefill 仍会按候选拍点。
-        if snap_reconcile {
-            if let Some(sess) = self.memory.session_opt(session_id) {
-                old_points.extend(sess.msg_snaps.iter().copied());
-                old_keys.extend(sess.msg_snap_keys.iter().copied());
-                old_tail = sess.tail_at.zip(sess.tail_snap);
-                if session_prefix > 0 {
-                    // 只沿用**当前 prompt 公共前缀**内的旧布局点：生成段回填
-                    // 可能因 BPE 接缝不同而在 tail 前失配，不能只按 prompt 长度带键。
-                    // 注意：判据是 token 公共前缀，**不是 KV 命中量** ——
-                    // 快照可独立驻留宿主/盘，KV 全被逐出也不清空快照资产（设计 §3.8）。
-                    // 只沿用**公共前缀内**的旧布局点（键的取舍/残影剪枝是
-                    // store 的规则，见 `Store::plan_snap_layout`）。
-                    for (&at, key) in old_points.iter().zip(old_keys.iter().copied()) {
-                        if at <= session_prefix {
-                            candidates.push(at);
-                            carry_points.push(at);
-                            carry_keys.push(key);
-                        }
-                    }
-                    if let Some((at, key)) = old_tail {
-                        if at <= session_prefix {
-                            candidates.push(at);
-                            carry_tail = Some((at, key));
-                        }
-                    }
-                }
-            }
-        }
-        // **树形布局（账本唯一产地）**：分叉边界、残影剪枝、密度降级、
-        // 锚点缺口全在 `Store::plan_snap_layout` 里算；这里只给外部事实。
         let prompt_end = prompt_ids.len() / page * page;
         let matched_at = cached_hit / page * page;
-        let layout = self.memory.bank.plan_snap_layout(
-            session_id,
-            page,
-            prompt_end,
-            matched_at,
-            &candidates,
-        );
+        // 旧尾（公共前缀内）作为事实传下去；键沿用/保留/出票规则在 store。
+        let carry_tail = if snap_reconcile && session_prefix > 0 {
+            self.memory
+                .session_opt(session_id)
+                .and_then(|s| s.tail_at.zip(s.tail_snap))
+                .filter(|(at, _)| *at <= session_prefix)
+        } else {
+            None
+        };
+        let protected: Vec<owl_store::SnapKey> = self
+            .memory
+            .protected_snaps_for_drop(&self.ingress, session_id)
+            .into_iter()
+            .collect();
+        // **树形布局（账本唯一产地）**：分叉/密度/降级/锚点缺口/旧键沿用/
+        // 键回填/reclassify/布局外旧键出票全部在 store。
+        let layout = self
+            .memory
+            .bank
+            .plan_turn_snap_layout(
+                session_id,
+                &owl_store::TurnSnapLayoutInput {
+                    page,
+                    tail_at: prompt_end,
+                    matched: matched_at,
+                    candidates: &candidates,
+                    working: None,
+                    old_tail: carry_tail,
+                    reuse_anchor: None,
+                    protected: &protected,
+                    offset_carry: snap_reconcile && session_prefix > 0,
+                    carry_until: session_prefix,
+                },
+            )?;
         if layout.degraded {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.snap.density_degraded", 1, file!(), line!());
@@ -562,104 +551,26 @@ impl<D: DeviceClient> Engine<D> {
         }
         let msg_snaps = layout.points;
         let msg_snap_roles = layout.roles;
-        let mut msg_snap_keys: Vec<Option<owl_store::SnapKey>> = vec![None; msg_snaps.len()];
-        if snap_reconcile && session_prefix > 0 {
-            msg_snap_keys =
-                crate::serve::session::carry_msg_snap_keys(&carry_points, &carry_keys, &msg_snaps);
-            // 尾锚点可能不在 `msg_snaps`（旧账只记 key），按 offset 补一次。
-            if let Some((at, key)) = carry_tail {
-                if let Ok(i) = msg_snaps.binary_search(&at) {
-                    if msg_snap_keys[i].is_none() {
-                        msg_snap_keys[i] = Some(key);
-                    }
-                }
-            }
-        }
+        let msg_snap_keys = layout.keys;
         debug_assert_eq!(
             msg_snap_keys.len(),
             msg_snap_roles.len(),
             "L1 keys/roles 必须同序等长"
         );
-        // 同键重分类（不搬内容）；键已不在账 = 正常逐出，清掉 L1 残影。
-        let mut reclassified = 0usize;
-        let mut reclass_miss = 0usize;
-        for i in 0..msg_snap_keys.len() {
-            let Some(key) = msg_snap_keys[i] else {
-                continue;
-            };
-            let role = msg_snap_roles[i];
-            if self
-                .memory
-                .bank
-                .reclassify_snap_for_session(session_id, key, role)
-            {
-                reclassified += 1;
-            } else {
-                msg_snap_keys[i] = None;
-                reclass_miss += 1;
-            }
-        }
-        // 删除不在新布局里的旧持久点（同会话排队中不动上一 turn 的账）。
+        // store 出的 drop 票：engine 只执行释放（设备槽+账）。
         let mut evicted = 0usize;
-        if snap_reconcile {
-            let keep: std::collections::BTreeSet<owl_store::SnapKey> =
-                msg_snap_keys.iter().flatten().copied().collect();
-            let mut drop_keys: std::collections::BTreeSet<owl_store::SnapKey> =
-                std::collections::BTreeSet::new();
-            for key in old_keys.iter().flatten().copied() {
-                if !keep.contains(&key) {
-                    drop_keys.insert(key);
-                }
-            }
-            if let Some((_, key)) = old_tail {
-                if !keep.contains(&key) {
-                    drop_keys.insert(key);
-                }
-            }
-            let protected = self
-                .memory
-                .protected_snaps_for_drop(&self.ingress, session_id);
-            for key in drop_keys {
-                if protected.contains(&key) {
-                    // 该键仍被另一个活跃/排队 turn 当恢复点/布局键使用；
-                    // 不能在本会话布局重算时顺手逐掉（2026-12-02 SnapKey 现场）。
-                    continue;
-                }
-                if self.memory.state_locate(key).is_none() {
-                    continue;
-                }
-                // **单并发:submit 不提前 drop 旧 Tail**（2026-11-30）。
-                // `tail_keep=1` 下新布局会把旧 Tail 挤出集合，但下一轮
-                // `reuse_face` 正要复用它；旧 Tail 留给新 Tail 捕获时的
-                // “Tail 优先”路径自然取代。
-                if self.memory.bank.latest_tail_snap() == Some(key) {
-                    continue;
-                }
-                // **旧布局点必须在这里出账**（2026-12-01 复测回归）：
-                // 665207d3 曾把这里改成 `let _ = key; continue;`，理由是
-                // “KV 仍可能复用，单独删快照会留下 KV 有/GDN 无”。但
-                // `reconcile_idle_session_pairs` 只裁 `> anchor`，不会清
-                // 布局外的旧键；结果 `StateStore.session_live` 被这些**不在
-                // 新布局里的旧键**长期占满，`admit_snap` 每次新 Tail 捕获
-                // 都只能 Replace 当前布局里的 History/Tail，最终把
-                // `msg_snap_keys` 逐空（现场 30 个布局点只剩 2 个）。
-                //
-                // 正确取舍：旧布局点已经不在“尾 N + 均匀 History”的集合里，
-                // 其 KV 即使还在也不再是当前布局的复用边界；保留它只会让
-                // 新布局的快照被挤掉。这里恢复出账；KV 侧仍按正常缓存策略
-                // 回收，不再由“快照出账”隐式决定。
-                self.memory
-                    .release_snap_for_session(&mut self.device, session_id, key)
-                    .map_err(SubmitError::Engine)?;
-                evicted += 1;
-            }
+        for key in layout.drop_keys {
+            self.memory
+                .release_snap_for_session(&mut self.device, session_id, key)
+                .map_err(SubmitError::Engine)?;
+            evicted += 1;
         }
-        if reclassified > 0 || reclass_miss > 0 || evicted > 0 {
+        if layout.reclassified > 0 || layout.reclass_miss > 0 || evicted > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("snap.reclassify", reclassified as u64, file!(), line!());
+                m.counter_add("snap.reclassify", layout.reclassified as u64, file!(), line!());
                 m.counter_add(
                     "snap.reclassify.miss",
-                    reclass_miss as u64,
+                    layout.reclass_miss as u64,
                     file!(),
                     line!(),
                 );

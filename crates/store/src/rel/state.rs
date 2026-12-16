@@ -73,26 +73,39 @@ impl Rel {
     /// **宿主满时可先溢写到磁盘的快照**（只出账；I/O 由 engine 执行）。
     ///
     /// 只选：Host 层、宿主副本在场、盘上尚无副本、淘汰面允许、未被 protect。
-    /// 顺序 = 快照温度升序（最冷先走）。先落盘快照，再给 KV 腾宿主槽。
-    pub fn snap_host_spill_candidates(&self, protect: &[SnapKey], limit: usize) -> Vec<SnapKey> {
+    /// 顺序 = **快照专用淘汰序**（Transient → History 均匀/稀疏 → Tail 老边界先 → Fork），
+    /// 走 `order_snap_victims`，不借用 KV 的 LRU 排序。
+    pub fn snap_host_spill_candidates(
+        &self,
+        protect: &[SnapKey],
+        limit: usize,
+    ) -> StoreResult<Vec<SnapKey>> {
         if limit == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut out: Vec<SnapKey> = self
+        let cands: Vec<EvictCandidate> = self
             .snapshot
             .snap_evict_candidates(protect)
             .into_iter()
-            .filter(|c| c.tier == Tier::Host)
-            .filter_map(|c| c.snap)
-            .filter(|k| {
-                self.snapshot.host.get(*k).is_some()
-                    && !self.snap_disk_contains(*k)
-                    && self.snapshot.state.snap_drop_allowed(*k)
+            .filter(|c| {
+                c.tier == Tier::Host
+                    && c.snap.is_some_and(|k| {
+                        self.snapshot.host.get(k).is_some()
+                            && !self.snap_disk_contains(k)
+                            && self.snapshot.state.snap_drop_allowed(k)
+                    })
             })
             .collect();
-        out.sort_unstable_by_key(|k| self.snapshot.state.snap_temperature(*k).unwrap_or(0));
+        let mut out: Vec<SnapKey> = crate::hooks::order_snap_victims(
+            self.gate.evict.as_ref(),
+            cands,
+            &self.snapshot.state,
+        )?
+        .into_iter()
+        .filter_map(|c| c.snap)
+        .collect();
         out.truncate(limit);
-        out
+        Ok(out)
     }
 
     /// **宿主满时的统一溢写计划**（store 唯一产地）。
@@ -110,7 +123,7 @@ impl Rel {
         if short == 0 {
             return Ok(crate::rel::HostSpillPlan::default());
         }
-        let snaps = self.snap_host_spill_candidates(&[], short);
+        let snaps = self.snap_host_spill_candidates(&[], short)?;
         let chains = self.host_spill_candidates(protect, short);
         Ok(crate::rel::HostSpillPlan { snaps, chains })
     }
@@ -1115,8 +1128,9 @@ impl Rel {
         self.snap_victim_order_scoped(protect, &[])
     }
 
-    /// 同 [`Self::snap_victim_order`]，但由 store 硬排除 `active_sessions` 的
-    /// 快照。**这是引擎选快照受害者的唯一入口**；顺序/保护都在 store。
+    /// 同 [`Self::snap_victim_order`]；`active_sessions` 仅兼容保留，不用于
+    /// 整包硬排除快照（快照由角色/Tail 与 `protect` 保护）。**引擎选快照
+    /// 受害者的唯一入口**；顺序/保护都在 store。
     pub fn snap_victim_order_scoped(
         &self,
         protect: &[SnapKey],
@@ -1143,8 +1157,8 @@ impl Rel {
     }
 
     /// **唯一“下一个快照受害者”选择 API**：给定要恢复/捕获的 `key`、点保护键
-    /// 与活跃会话事实，返回当前最优（最冷、最老）的单个受害者。调用方不得
-    /// 自己排序、自己兜底 LRU。
+    /// 与活跃会话事实，按快照专用淘汰策略返回当前受害者。调用方不得自己排序、
+    /// 自己兜底 LRU。
     pub fn select_snap_victim(
         &self,
         key: SnapKey,

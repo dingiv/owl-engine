@@ -357,6 +357,14 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             .bank
                             .promote_snap_durable(key, owl_store::SnapRole::Tail)
                     });
+                owl_shared::log_debug!(
+                    "snap",
+                    "turn 末: session={sid:#x} at={at} fed={} prompt_end={} cached_start={} last_snap_at={:?} promoted={promoted}",
+                    act.fed,
+                    act.prompt_ids.len() / page * page,
+                    act.cached_start,
+                    act.last_snap_at
+                );
                 if promoted && at != act.fed {
                     if let Err(e) = self.ingress.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");

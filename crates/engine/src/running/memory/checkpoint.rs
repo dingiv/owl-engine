@@ -245,7 +245,7 @@ impl Memory {
         if freed < need_bytes {
             let snap_plan = self
                 .bank
-                .snap_disk_plan_evict_sessions(usize::MAX, &[], &[]);
+                .snap_disk_plan_evict_sessions(usize::MAX, &[], &[])?;
             let mut snap_keys = Vec::new();
             let mut snap_paths = Vec::new();
             for (key, path) in snap_plan.victims {

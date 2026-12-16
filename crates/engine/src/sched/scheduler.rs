@@ -571,6 +571,20 @@ fn queue_admission(
 }
 
 impl<D: DeviceClient> Engine<D> {
+    /// 快照是否**真的有内容载体**（账 != 内容）。
+    ///
+    /// 三层对账用：`StateStore::locate` 说 Gpu/Host/Disk 只代表层账，
+    /// 槽/宿主缓冲/盘文件可能已是幽灵（旧盘池/失败回滚残留）。图像删除的
+    /// 布局重挂不能把幽灵当恢复点，否则 restore 会丢键/空恢复。
+    fn snap_physically_present(&self, key: owl_store::SnapKey) -> bool {
+        match self.memory.state_locate(key) {
+            Some(owl_store::Tier::Gpu) => self.device.dev.pool.snap_slot_of(key).is_some(),
+            Some(owl_store::Tier::Host) => self.memory.bank.snap_host_contains(key),
+            Some(owl_store::Tier::Disk) => self.memory.bank.snap_disk_contains(key),
+            None => false,
+        }
+    }
+
     /// **合批行派生**(B5.1;host 侧,零 await):刷新块链(可能跨页增长)并
     /// 算出本步物理槽。与单行 `Decode` 分支的派生逐式同源(pos+1 行)。
     fn decode_row_of(&mut self, idx: usize) -> Result<RowSpec> {
@@ -958,13 +972,25 @@ impl<D: DeviceClient> Engine<D> {
                 };
             Ok((cached_len, restore_key, pending_loads, image_exec, lazy_view))
         })();
-        let (cached_len, restore_key, pending_loads, image_exec, lazy_view) = match prep {
+        let (cached_len, restore_key, pending_loads, mut image_exec, lazy_view) = match prep {
             Ok(v) => v,
             Err(e) => {
                 self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
                 return Err(e);
             }
         };
+        // **Disk 快照重挂必须在布局/持有者落账与恢复之前完成**（三层衔接）：
+        // 之前拖到 `execute_begin` 才 rename/rekey，导致 active turn 在 pin
+        // 新恢复键时新键还不在状态账；同时磁盘幽灵重挂若失败也只能晚发声。
+        if let Some(ex) = image_exec.as_mut() {
+            if !ex.snap_disk.is_empty() {
+                if let Err(e) = self.memory.execute_snap_disk_ops(&ex.snap_disk).await {
+                    self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
+                    return Err(e);
+                }
+                ex.snap_disk.clear();
+            }
+        }
         // A7 测试专用：模拟“plan 已给出 restore key，begin 前被别处删掉”。
         #[cfg(test)]
         if self.fault_drop_restore_after_plan {
@@ -985,6 +1011,7 @@ impl<D: DeviceClient> Engine<D> {
         // fresh（prompt 不变，从头冷灌），保证请求成功。
         let cache_asset_missing = restore_key
             .is_some_and(|k| self.memory.state_locate(k).is_none())
+            || (!self.memory.bank.state_free() && cached_len > 0 && restore_key.is_none())
             || pending_loads.iter().any(|(_, h)| {
                 !self.memory.bank.host_contains(*h) && !self.memory.bank.kv_disk_contains(*h)
             });
@@ -1182,6 +1209,8 @@ impl<D: DeviceClient> Engine<D> {
             // 回滚键 = 当前 turn 的第一个已知边界;capture 后会被更新。
             last_snap: restore_key,
             last_snap_at: restore_key.map(|_| cached_len),
+            reuse_snap: restore_key,
+            reuse_snap_at: restore_key.map(|_| cached_len).unwrap_or(0),
             started_ms,
             prompt_ids: turn.prompt_ids,
             draft_text_ids: draft_text.ids,
@@ -1999,7 +2028,7 @@ impl<D: DeviceClient> Engine<D> {
                 survivor_tokens.extend_from_slice(&old[b * page..(b + 1) * page]);
             }
             let key = owl_store::SnapKey::at_boundary(hit.hashes[b]);
-            if self.memory.state_locate(key).is_some() {
+            if self.snap_physically_present(key) {
                 snap_pages.push(b);
             }
         }
@@ -2027,14 +2056,15 @@ impl<D: DeviceClient> Engine<D> {
         let tail_old_idx = hit.matched_blocks.saturating_sub(1);
         let tail_old_key = tail_snap.or_else(|| {
             let key = owl_store::SnapKey::at_boundary(hit.hashes[tail_old_idx]);
-            (self.memory.state_locate(key).is_some()).then_some(key)
+            self.snap_physically_present(key).then_some(key)
         });
         let tail_usable = tail_old_key
             .map(|k| {
-                snap_rekey_target(
-                    self.memory.state_locate(k),
-                    self.device.dev.pool.snap_slot_of(k).is_some(),
-                ) != RekeyTarget::Skip
+                self.snap_physically_present(k)
+                    && snap_rekey_target(
+                        self.memory.state_locate(k),
+                        self.device.dev.pool.snap_slot_of(k).is_some(),
+                    ) != RekeyTarget::Skip
             })
             .unwrap_or(false);
         owl_shared::log_info!(
@@ -2169,8 +2199,11 @@ impl<D: DeviceClient> Engine<D> {
                 }
                 let new_key = owl_store::SnapKey::at_boundary(hashes[new_idx]);
                 let tier = self.memory.state_locate(old_key);
-                let target =
-                    snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(old_key).is_some());
+                let target = if self.snap_physically_present(old_key) {
+                    snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(old_key).is_some())
+                } else {
+                    RekeyTarget::Skip
+                };
                 owl_shared::log_debug!(
                     "img-evict",
                     "rekey 尝试:turn={} new_idx={} old_idx={} old={:?} new={:?} tier={:?} target={:?}",
@@ -2217,10 +2250,14 @@ impl<D: DeviceClient> Engine<D> {
             let old_key = restore_old_key.ok_or_else(|| ModelError::EngineInvariant {
                 what: "多段 leave-gap:恢复点缺失但 layout 声称可用".into(),
             })?;
-            let target = snap_rekey_target(
-                self.memory.state_locate(old_key),
-                self.device.dev.pool.snap_slot_of(old_key).is_some(),
-            );
+            let target = if self.snap_physically_present(old_key) {
+                snap_rekey_target(
+                    self.memory.state_locate(old_key),
+                    self.device.dev.pool.snap_slot_of(old_key).is_some(),
+                )
+            } else {
+                RekeyTarget::Skip
+            };
             let ok = match target {
                 RekeyTarget::Device => {
                     if self.memory.rekey_snap(old_key, restore_key) {
@@ -2357,6 +2394,27 @@ impl<D: DeviceClient> Engine<D> {
         let mut mapped_keys: Vec<owl_store::SnapKey> = Vec::new();
         let mut drop: std::collections::BTreeSet<owl_store::SnapKey> =
             std::collections::BTreeSet::new();
+        // **三层衔接：Disk rekey 是延迟 I/O 票**（execute_snap_disk_ops 在
+        // begin 前才真正 rename + state rekey）。布局重映射发生在此之前，
+        // 不能只查 `state_locate(new_key)`：那会让新键被当成不存在、
+        // restore 键被过滤成 None，随后 `cached_len > 0` 却无恢复点。
+        // 这里把 pending rekey 的 old→new 同时视为“新链在场”，并在
+        // 回写角色/会话 holder 时操作旧键（disk commit 会把整条账搬到新键）。
+        let mut pending_old_by_new: std::collections::BTreeMap<
+            owl_store::SnapKey,
+            owl_store::SnapKey,
+        > = std::collections::BTreeMap::new();
+        let mut pending_old_keys: std::collections::BTreeSet<owl_store::SnapKey> =
+            std::collections::BTreeSet::new();
+        for op in &d.snap_disk {
+            if let SnapDiskOp::Rekey { old, new } = op {
+                pending_old_by_new.insert(*new, *old);
+                pending_old_keys.insert(*old);
+            }
+        }
+        let on_chain_present = |key: owl_store::SnapKey| {
+            self.memory.state_locate(key).is_some() || pending_old_by_new.contains_key(&key)
+        };
         // 幸存页上的**全部持久快照**（含不在 msg_snaps 里的图前硬锚点）也纳入
         // 新布局；否则它们会在删除后变成无 L1 指针的孤儿，继续占会话配额。
         for new_page in d.new_page_of.iter().copied() {
@@ -2391,7 +2449,7 @@ impl<D: DeviceClient> Engine<D> {
             let new_at = new_page * page;
             let new_key = owl_store::SnapKey::at_boundary(*h);
             candidates.push(new_at);
-            if self.memory.state_locate(new_key).is_some() {
+            if on_chain_present(new_key) {
                 key_by_at.insert(new_at, new_key);
                 mapped_keys.push(new_key);
             } else if let Some(k) = key {
@@ -2405,7 +2463,7 @@ impl<D: DeviceClient> Engine<D> {
                     let new_at = new_page * page;
                     let new_key = owl_store::SnapKey::at_boundary(*h);
                     candidates.push(new_at);
-                    if self.memory.state_locate(new_key).is_some() {
+                    if on_chain_present(new_key) {
                         key_by_at.insert(new_at, new_key);
                         mapped_keys.push(new_key);
                     } else {
@@ -2422,7 +2480,7 @@ impl<D: DeviceClient> Engine<D> {
                 .hashes
                 .iter()
                 .any(|h| owl_store::SnapKey::at_boundary(*h) == k);
-            if on_new_chain && self.memory.state_locate(k).is_some() {
+            if on_new_chain && on_chain_present(k) {
                 key_by_at.insert(d.cached_len, k);
                 mapped_keys.push(k);
             } else {
@@ -2475,11 +2533,12 @@ impl<D: DeviceClient> Engine<D> {
         // 只改会话字段会让淘汰序继续用旧角色。
         for i in 0..keys.len() {
             let Some(k) = keys[i] else { continue };
-            if !self
-                .memory
-                .bank
-                .reclassify_snap_for_session(turn.session_id, k, layout.roles[i])
-            {
+            let probe_key = pending_old_by_new.get(&k).copied().unwrap_or(k);
+            if !self.memory.bank.reclassify_snap_for_session(
+                turn.session_id,
+                probe_key,
+                layout.roles[i],
+            ) {
                 keys[i] = None;
             }
         }
@@ -2507,7 +2566,7 @@ impl<D: DeviceClient> Engine<D> {
         // `d.drop_keys` 是删除候选，但若同一内容身份已被 restore 点或
         // 新布局重新选中，它必须保留。否则 `apply_image_leave_gap` 会把
         // 恢复点自己丢掉，begin 立刻撞“快照不在账”（2026-12-01 3080）。
-        drop.retain(|k| !keep.contains(k));
+        drop.retain(|k| !keep.contains(k) && !pending_old_keys.contains(k));
         Ok((layout.points, layout.roles, keys, drop))
     }
 

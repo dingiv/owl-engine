@@ -122,7 +122,7 @@ pub use select::{
 };
 pub use session::{
     AgentSession, ChainAdvance, ImageGapCommit, SessionAssets, SessionPrefixHit, SessionTable,
-    Store, TurnLedgerCommit, WrittenPrefixCommit,
+    Store, TurnLedgerCommit, TurnSnapLayout, TurnSnapLayoutInput, WrittenPrefixCommit,
 };
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
 pub use snap_plan::{plan as plan_snap_layout, SnapPlan, SnapPlanCfg, SnapPlanInput};

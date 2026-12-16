@@ -838,3 +838,57 @@ fn mtp_release_idle_frees_only_idle_chains() {
         "忙会话的链一根不动"
     );
 }
+
+/// **复用锚点必留门**（2026-12-21）：leave-gap 轮 submit 不按 offset carry
+/// 旧键（`msg_snap_keys` 全 None），但本 turn 起跑复用的边界快照必须进布局；
+/// 否则 turn 末对账会把它当“布局外旧键”出账 ⇒ 下一轮同前缀 `cached=0`
+/// （真机 109k prompt 重算 75~110s，客户端超时断流）。
+#[test]
+fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
+    let mut bank = bank_of(plan(64, 8, true, true));
+    let (id, _) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let key = crate::SnapKey::at_boundary(crate::ChainHash::new(0xAAAA));
+    bank.rel.register_snap_owned(
+        key,
+        1,
+        crate::Tier::Gpu,
+        crate::SnapDurability::Durable,
+        id,
+        3,
+    );
+    assert!(
+        bank.rel
+            .reclassify_snap_for_session(id, key, crate::SnapRole::Tail),
+        "预置：快照应登记到会话"
+    );
+    {
+        let s = bank.sessions.get_mut(id).expect("会话账");
+        s.msg_snaps = vec![96];
+        s.msg_snap_keys = vec![Some(key)];
+        s.tail_at = Some(96);
+        s.tail_snap = Some(key);
+        s.tokens = (0..128).map(|i| i as u32).collect();
+    }
+    let out = bank
+        .plan_turn_snap_layout(
+            id,
+            &crate::TurnSnapLayoutInput {
+                page: 32,
+                tail_at: 160,
+                matched: 96,
+                candidates: &[96, 128, 160],
+                working: None,
+                old_tail: Some((96, key)),
+                reuse_anchor: Some((96, key)),
+                protected: &[],
+                // leave-gap：坐标不可映射 ⇒ 不 carry、不 drop
+                offset_carry: false,
+                carry_until: 128,
+            },
+        )
+        .expect("布局");
+    let i = out.points.binary_search(&96).expect("复用锚点必须在布局里");
+    assert_eq!(out.keys[i], Some(key), "复用锚点的键必须保留: {out:?}");
+    assert!(!out.drop_keys.contains(&key), "复用锚点不得进 drop 票: {out:?}");
+    assert!(out.points.contains(&160), "尾锚点必须保留: {out:?}");
+}

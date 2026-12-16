@@ -403,6 +403,16 @@ pub(crate) struct ActiveTurn {
     pub(crate) last_snap: Option<owl_store::SnapKey>,
     /// 最新边界快照的 token offset（页对齐；v4 布局用）。
     pub(crate) last_snap_at: Option<usize>,
+    /// **起跑时的复用边界快照**（restore_key；capture 不覆盖）。
+    ///
+    /// leave-gap 会话在 submit 期不 carry 旧布局键（位置坐标会变），turn 末
+    /// `reconcile_active_snap_layout` 只按 `last_snap` 收口，会把本 turn 正好
+    /// 复用的那张边界快照当“布局外旧键”出账 ⇒ 下一轮匹配落在新链尾之前
+    /// （同 prompt 重发 / 回复重排）时 `cached=0`，整段重算（109k 实测 75s，
+    /// 客户端超时断流）。固定保留它直到被新的同边界快照取代。
+    pub(crate) reuse_snap: Option<owl_store::SnapKey>,
+    /// 上述快照的 token offset（0 = 无）。
+    pub(crate) reuse_snap_at: usize,
     pub(crate) prompt_ids: Vec<u32>,
     /// **DFlash2 文本影子序列**（2026-11-29）：图片/pad/vision 边界剔除后的
     /// 文本 token；草稿只按这条序列的紧凑 position 编解码。

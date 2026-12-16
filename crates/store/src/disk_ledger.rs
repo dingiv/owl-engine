@@ -78,7 +78,7 @@ pub trait DiskLedger {
         need_bytes: usize,
         protect: &[SnapKey],
         active_sessions: &[u64],
-    ) -> DiskEvictPlanOf<SnapKey>;
+    ) -> StoreResult<DiskEvictPlanOf<SnapKey>>;
     /// 快照盘逐出计划（**严格排除**这些会话；不回落活跃面）。
     fn snap_disk_plan_evict_excluding_sessions(
         &self,
@@ -211,7 +211,7 @@ impl DiskLedger for Store {
         need_bytes: usize,
         protect: &[SnapKey],
         active_sessions: &[u64],
-    ) -> DiskEvictPlanOf<SnapKey> {
+    ) -> StoreResult<DiskEvictPlanOf<SnapKey>> {
         Store::snap_disk_plan_evict_sessions(self, need_bytes, protect, active_sessions)
     }
     fn snap_disk_plan_evict_excluding_sessions(

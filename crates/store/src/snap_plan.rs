@@ -103,24 +103,14 @@ pub fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
     // 永久空槽 + 每轮假告警。
     let matched = input.matched / page * page;
     let have: Vec<usize> = normalize(input.have, page, tail_at);
-    let mut anchors: Vec<usize> = Vec::new();
-    if cfg.pin_fork {
-        let forks = normalize(input.forks, page, tail_at);
-        for at in forks {
-            if at >= matched || have.binary_search(&at).is_ok() {
-                anchors.push(at);
-            }
-        }
-    }
-    // 尾锚点：永远在（`tail_at` 本身可能同时是分叉点，去重即可）。
-    if anchors.binary_search(&tail_at).is_err() {
-        anchors.push(tail_at);
-        anchors.sort_unstable();
-    }
-
-    // 候选点去掉锚点（锚点已经占位，不参与选点）。
-    let mut extra: Vec<usize> = normalize(input.candidates, page, tail_at);
-    extra.retain(|p| anchors.binary_search(p).is_err());
+    let fork_points: Vec<usize> = if cfg.pin_fork {
+        normalize(input.forks, page, tail_at)
+            .into_iter()
+            .filter(|at| *at >= matched || have.binary_search(at).is_ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // 预算 = min(每会话护栏, 账本给的可用槽)。`0` 两处都表示不限。
     let budget = match (cfg.session_cap, input.budget_slots) {
@@ -129,15 +119,73 @@ pub fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
         (c, 0) => c,
         (c, b) => c.min(b),
     };
+
+    // **Tail = 最近 `tail_keep` 张连续保留**（v4）：从候选点逆序取，
+    // 分叉锚点角色更高（Fork 不占 Tail 名额；仍作为锚点保留）。
+    let mut tail_candidates = normalize(input.candidates, page, tail_at);
+    if tail_candidates.binary_search(&tail_at).is_err() {
+        tail_candidates.push(tail_at);
+        tail_candidates.sort_unstable();
+    }
+    let tail_cap = if budget == 0 {
+        cfg.tail_keep
+    } else {
+        cfg.tail_keep.min(budget)
+    };
+    let mut tail_points: Vec<usize> = Vec::new();
+    for at in tail_candidates.iter().copied().rev() {
+        if tail_points.len() >= tail_cap {
+            break;
+        }
+        if fork_points.binary_search(&at).is_ok() {
+            continue;
+        }
+        tail_points.push(at);
+    }
+    tail_points.sort_unstable();
+    tail_points.dedup();
+
+    // 尾锚点永远在场（`tail_at` 本身可能就是分叉点，去重即可）。
+    let mut anchors: Vec<usize> = fork_points.clone();
+    anchors.extend(tail_points.iter().copied());
+    if anchors.binary_search(&tail_at).is_err() {
+        anchors.push(tail_at);
+        anchors.sort_unstable();
+    }
+    anchors.sort_unstable();
+    anchors.dedup();
+
+    // **History 只从 Tail 之前选**。Tail 段（从最早 Tail 点到链尾）不再
+    // 混入 History 候选；这正是与旧“全池 uniform 后再贴角色”的差别。
+    let tail_start = tail_points.first().copied().unwrap_or(tail_at);
+    let history_limit = tail_start.saturating_sub(page);
+    let hist_extra: Vec<usize> = if history_limit >= page {
+        normalize(input.candidates, page, history_limit)
+            .into_iter()
+            .filter(|p| anchors.binary_search(p).is_err())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut step_pages = cfg.density_pages;
     let total_pages = tail_at / page;
     let mut degraded = false;
     let mut grid: Vec<usize> = Vec::new();
     if step_pages > 0 {
         loop {
-            grid = grid_points(step_pages, page, tail_at);
-            let union = union_count(&anchors, &extra, &grid);
-            if budget == 0 || union <= budget || step_pages >= total_pages {
+            grid = if history_limit >= page {
+                grid_points(step_pages, page, history_limit)
+            } else {
+                Vec::new()
+            };
+            let mut union: Vec<usize> = hist_extra.clone();
+            union.extend(grid.iter().copied());
+            union.retain(|p| anchors.binary_search(p).is_err());
+            union.sort_unstable();
+            union.dedup();
+            let total = anchors.len().saturating_add(union.len());
+            if budget == 0 || total <= budget || step_pages >= total_pages {
                 break;
             }
             // 密度降级：先放宽间距，不删锚点（design §L2(b)）。
@@ -146,7 +194,7 @@ pub fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
         }
     }
 
-    let mut pool: Vec<usize> = extra;
+    let mut pool: Vec<usize> = hist_extra;
     pool.extend(grid);
     pool.sort_unstable();
     pool.dedup();
@@ -164,24 +212,14 @@ pub fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
     points.sort_unstable();
     points.dedup();
 
+    // 角色：Fork 优先（分叉锚点保护到最后），其余 Tail 窗内是 Tail，
+    // 之前是 History。Tail/History 按实际选入点标注。
     let mut roles = vec![SnapRole::History; points.len()];
-    if cfg.pin_fork {
-        for (i, at) in points.iter().enumerate() {
-            if input.forks.binary_search(at).is_ok() {
-                roles[i] = SnapRole::Fork;
-            }
-        }
-    }
-    // 尾段连续保留：从末端数 `tail_keep` 个点标 `Tail`（Fork 保持 Fork ——
-    // 分叉锚点的淘汰序比 Tail 更靠后）。
-    let mut marked = 0usize;
-    for i in (0..points.len()).rev() {
-        if marked >= cfg.tail_keep {
-            break;
-        }
-        if roles[i] == SnapRole::History {
+    for (i, at) in points.iter().enumerate() {
+        if fork_points.binary_search(at).is_ok() {
+            roles[i] = SnapRole::Fork;
+        } else if tail_points.binary_search(at).is_ok() {
             roles[i] = SnapRole::Tail;
-            marked += 1;
         }
     }
 
@@ -625,6 +663,50 @@ mod tests {
         }
     }
 
+    /// **v4 Tail/History 分离**：最近 `tail_keep` 个候选必须连续保留为 Tail；
+    /// History 只从 Tail 之前均匀选点，不能把尾部候选混进全池 uniform 再贴标签。
+    #[test]
+    fn tail_window_is_continuous_and_history_is_uniform_before_it() {
+        let c = cfg(0, 3, 8); // density off: Tail 3 + History 5
+        let cands: Vec<usize> = (1..=12).map(|k| k * PAGE).collect();
+        let p = plan_of(&c, 12, &cands, &[]);
+        // 最后 3 个候选 = 10/11/12 页必须原样保留且标 Tail（连续尾窗）。
+        let tail_window = [10 * PAGE, 11 * PAGE, 12 * PAGE];
+        for at in tail_window {
+            let i = p
+                .points
+                .binary_search(&at)
+                .unwrap_or_else(|_| panic!("尾窗点 {at} 被均匀选点挤出: {:?}", p.points));
+            assert_eq!(p.roles[i], SnapRole::Tail, "尾窗点必须 Tail: {at}");
+        }
+        assert_eq!(
+            p.roles.iter().filter(|r| **r == SnapRole::Tail).count(),
+            3,
+            "Tail 数量必须严格等于 tail_keep"
+        );
+        // Tail 之前（<10 页）选 5 个 History，且均匀覆盖首尾。
+        let hist: Vec<usize> = p
+            .points
+            .iter()
+            .copied()
+            .zip(&p.roles)
+            .filter(|(_, r)| **r == SnapRole::History)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(hist.len(), 5, "cap=8，Tail=3 ⇒ History=5: {hist:?}");
+        assert!(hist.iter().all(|at| *at < 10 * PAGE), "History 不得侵入 Tail 段: {hist:?}");
+        assert_eq!(hist.first().copied(), Some(PAGE), "History 首点覆盖");
+        let max_gap = hist
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .max()
+            .expect("History >=2 点");
+        assert!(
+            max_gap <= 3 * PAGE,
+            "History 应按 token 距离均匀（最大间隔 <= 3 页），实际 {max_gap} 页: {hist:?}"
+        );
+    }
+
     /// **快照管理小剧场**（demo；`cargo test -p owl-store snap_plan -- --nocapture`）。
     ///
     /// 模拟 agent 每 4K token 产生一个消息边界，`cap=30`、`tail_keep=8`、
@@ -791,8 +873,8 @@ mod tests {
         ) {
             SnapAdmit::Replace(v) => {
                 let at = dense.snap_session(v).map(|(_, d)| d).unwrap_or(0);
-                println!("victim at={at}（应按最老淘汰 4K，而不是按密集簇挑 20.4K）");
-                assert_eq!(at, 4096, "统一按最老/最不活跃淘汰");
+                println!("dense victim at={at}（应命中 20.4K 密集簇，而不是最老 4K）");
+                assert_eq!(at, 20400, "密集簇中心应优先淘汰");
             }
             other => panic!("dense cluster demo 预期 Replace，得到 {other:?}"),
         }

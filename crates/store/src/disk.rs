@@ -549,6 +549,33 @@ impl<K: DiskKey> DiskTier<K> {
         self.plan_evict_where(need_bytes, protect, |_| true)
     }
 
+    /// **按调用方给定顺序驱逐**（快照专用淘汰序：Transient → History 均匀/
+    /// 稀疏 → Tail 旧边界先 → Fork；不是盘层 resident LRU）。
+    pub fn plan_evict_ordered<F>(
+        &self,
+        need_bytes: usize,
+        order: &[K],
+        allow: F,
+    ) -> DiskEvictPlanOf<K>
+    where
+        F: Fn(&K) -> bool,
+    {
+        let mut plan = DiskEvictPlanOf::default();
+        for k in order {
+            if plan.freed_bytes >= need_bytes {
+                break;
+            }
+            if !allow(k) {
+                continue;
+            }
+            if let Some(e) = self.resident.get(k) {
+                plan.victims.push((*k, e.path.clone()));
+                plan.freed_bytes += e.bytes;
+            }
+        }
+        plan
+    }
+
     /// **带谓词的驱逐计划**（session 感知策略用；`allow` = 可入列）。
     pub fn plan_evict_where<F>(
         &self,

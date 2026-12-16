@@ -247,7 +247,7 @@ pub(crate) async fn spill_snap(
                     .snap_disk_used_bytes()
                     .saturating_sub(store.snap_disk_budget_bytes());
                 let need = over.saturating_add(block);
-                let evp = store.snap_disk_plan_evict_sessions(need, &[key], active_sessions);
+                let evp = store.snap_disk_plan_evict_sessions(need, &[key], active_sessions)?;
                 let mut freed = 0usize;
                 let mut removed = 0usize;
                 if !evp.victims.is_empty() {

@@ -17,8 +17,9 @@
 //! `Rel::plan_evict`(两腿合并,但**零调用点**)、`KvStore::ensure_for_len`(同步兜底)。
 //! 现在**唯一产地 = [`plan_capacity`]**,并且:
 //!
-//! - **两腿同堂**:KV 链/叶候选与 GDN 快照候选进**同一张候选表**、同一份
-//!   [`EvictPolicy`] 出序(策略对象从此真的决定生产路径,不再是死代码);
+//! - **两腿同堂但淘汰策略独立**:KV 链/叶候选走会话冷度 + 树形策略；GDN
+//!   快照候选走自己的 `Transient → History 均匀/稀疏 → Tail 旧边界先 → Fork`
+//!   策略，二者只在三层容量票上汇总，不共用出序算法；
 //! - **双目标**:`Need.slots`(KV 设备槽)与 `Need.snap_bytes`(状态腿设备字节)
 //!   各自独立满足 —— KV 缺槽不能靠丢快照补,反之亦然;
 //! - **批次档位**:`Transient` 快照(生成段,逐出即丢、零代价)先于其它候选;
@@ -440,7 +441,7 @@ pub fn plan_gpu_only(
                 .filter(|c| c.tier == Tier::Gpu),
         );
     }
-    for c in order_candidates_scoped(policy, cands, state, active_sessions)? {
+    for c in order_evict_candidates(policy, cands, state, active_sessions)? {
         if got_slots >= kv_goal && got_snap >= snap_goal {
             break;
         }
@@ -734,7 +735,7 @@ pub fn plan_gpu_host_disk(
                         })
                     })
                     .collect();
-                snap_cands = order_candidates_scoped(policy, snap_cands, state, active_sessions)?;
+                snap_cands = order_snap_victims_scoped(policy, snap_cands, state, active_sessions)?;
                 for c in snap_cands {
                     if short == 0 {
                         break;
@@ -873,7 +874,7 @@ pub fn plan_gpu_host_disk(
                 .filter(|c| c.tier == Tier::Gpu),
         );
     }
-    for c in order_candidates_scoped(policy, cands, state, active_sessions)? {
+    for c in order_evict_candidates(policy, cands, state, active_sessions)? {
         if got_slots >= kv_goal && got_snap >= snap_goal {
             break;
         }
@@ -975,7 +976,7 @@ pub fn plan_gpu_host_disk(
                     }),
             );
         }
-        for c in order_candidates_scoped(policy, cands15, state, active_sessions)? {
+        for c in order_evict_candidates(policy, cands15, state, active_sessions)? {
             if disk_kv == 0 && disk_snap == 0 {
                 break;
             }
@@ -1070,7 +1071,7 @@ pub fn plan_gpu_host_disk(
             );
         }
         n_cands2 = cands2.len();
-        for c in order_candidates_scoped(policy, cands2, state, active_sessions)? {
+        for c in order_evict_candidates(policy, cands2, state, active_sessions)? {
             if got_slots >= kv_goal && got_snap >= snap_goal {
                 break;
             }
@@ -1367,12 +1368,12 @@ fn order_snap_role_group(
     group: Vec<EvictCandidate>,
     tail_by_depth: bool,
 ) -> StoreResult<Vec<EvictCandidate>> {
+    // **会话冷度 = 最近一次使用（max）**：长会话的一张老 History 不能把
+    // 整条会话误判成冷会话（旧 min 口径会把活跃长会话先淘汰）。
     let mut sess_cold: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     for c in &group {
-        let e = sess_cold.entry(c.session).or_insert(u64::MAX);
-        if c.last_use < *e {
-            *e = c.last_use;
-        }
+        let e = sess_cold.entry(c.session).or_insert(0);
+        *e = (*e).max(c.last_use);
     }
     let mut by_session: std::collections::BTreeMap<u64, Vec<EvictCandidate>> =
         std::collections::BTreeMap::new();
@@ -1383,7 +1384,7 @@ fn order_snap_role_group(
     keys.sort_by_key(|s| {
         (
             *s == crate::policy::NO_SESSION,
-            *sess_cold.get(s).unwrap_or(&u64::MAX),
+            *sess_cold.get(s).unwrap_or(&0),
         )
     });
     let mut out = Vec::new();
@@ -1469,16 +1470,72 @@ pub(crate) fn order_snap_victims(
     order_snap_victims_scoped(policy, cands, state, &[])
 }
 
-/// 快照出序的唯一入口；与 KV 共用 `order_candidates_scoped`（同一份会话冷热、
-/// 同一份 LRU 策略、同一份活跃保护），不再维护第二套“按角色分组 + min(last_use)”
-/// 的淘汰规则。
+/// **快照专用出序（独立于 KV 的淘汰策略）**。
+///
+/// v4 语义 = **Transient → History → Tail → Fork**：
+/// 1. `Transient`（生成段快照，逐出即丢、零代价）最前；
+/// 2. `History` 次之，同会话内按均匀/局部密度淘汰（从密集处先削）；
+/// 3. `Tail` 最后才动，且从最老边界（depth 小）开始，最新尾最后；
+/// 4. `Fork` 分叉锚点保护到最后。
+///
+/// **不按 KV 的活跃会话硬排除**：快照只靠 Tail 保护与 `protect` 点名硬面；
+/// 活跃会话的旧 History 仍可被稀疏淘汰，否则槽满会跳过新 Tail 捕获，
+/// 前缀复用面只能退回旧快照（TTFT 阶梯抬升）。
+/// `active_sessions` 仅为调用面兼容保留，不参与快照候选过滤。
 pub(crate) fn order_snap_victims_scoped(
+    policy: &dyn EvictPolicy,
+    cands: Vec<EvictCandidate>,
+    state: &StateStore,
+    _active_sessions: &[u64],
+) -> StoreResult<Vec<EvictCandidate>> {
+    use crate::state::{SnapDurability, SnapRole};
+    let mut transient = Vec::new();
+    let mut history = Vec::new();
+    let mut tail = Vec::new();
+    let mut fork = Vec::new();
+    for c in cands {
+        if c.snap.and_then(|k| state.snap_durability(k)) == Some(SnapDurability::Transient) {
+            transient.push(c);
+            continue;
+        }
+        match c
+            .snap
+            .and_then(|k| state.snap_role(k))
+            .unwrap_or(SnapRole::History)
+        {
+            SnapRole::History => history.push(c),
+            SnapRole::Tail => tail.push(c),
+            SnapRole::Fork => fork.push(c),
+        }
+    }
+    policy.order(&mut transient)?;
+    let mut out = transient;
+    out.extend(order_snap_role_group(policy, history, false)?);
+    out.extend(order_snap_role_group(policy, tail, true)?);
+    out.extend(order_snap_role_group(policy, fork, true)?);
+    Ok(out)
+}
+
+/// **混合腿候选**：KV 与快照各自用本腿淘汰策略出序，再拼成同一批票。
+/// 两腿目标（`Need.slots` / `Need.snap_bytes`）互相独立，不能把快照候选
+/// 交给 KV 的会话/树策略排序。`active_sessions` 只作用于 KV 腿。
+fn order_evict_candidates(
     policy: &dyn EvictPolicy,
     cands: Vec<EvictCandidate>,
     state: &StateStore,
     active_sessions: &[u64],
 ) -> StoreResult<Vec<EvictCandidate>> {
-    order_candidates_scoped(policy, cands, state, active_sessions)
+    let (kv, snaps): (Vec<_>, Vec<_>) = cands
+        .into_iter()
+        .partition(|c| c.leg == Leg::Kv);
+    let mut out = order_candidates_scoped(policy, kv, state, active_sessions)?;
+    out.extend(order_snap_victims_scoped(
+        policy,
+        snaps,
+        state,
+        active_sessions,
+    )?);
+    Ok(out)
 }
 
 // **自证(§30.4)**:判据唯一由本文件的 `plan_capacity` 承担 ——
@@ -1725,14 +1782,33 @@ mod tests {
         assert_eq!(order[1].snap, Some(tail));
     }
 
-    /// **活跃会话硬保护**：活跃会话的资产即使最老也不得进入淘汰序。
-    /// 不是靠调用方逐一枚举 key，而是由 store 的 scoped 出序直接过滤。
+    /// **KV 活跃会话硬保护**：KV 腿的活跃会话资产不得进入淘汰序。
+    /// 快照腿不走这一套（见下一条）—— 两腿策略独立。
     #[test]
-    fn active_session_is_hard_excluded_from_eviction_order() {
+    fn active_session_is_hard_excluded_from_kv_eviction_order() {
+        let state = StateStore::new(1, 1);
+        let active = cand(7, 10, 5, 1);
+        let idle = cand(9, 10, 10, 2);
+        let policy = EvictPolicyKind::Lru.build();
+        let order = order_candidates_scoped(
+            policy.as_ref(),
+            vec![active, idle],
+            &state,
+            &[7],
+        )
+        .expect("出序");
+        assert_eq!(order.len(), 1, "KV 活跃会话资产必须被过滤: {order:?}");
+        assert_eq!(order[0].chain, Some(ChainHash::new(2)), "只剩冷会话 KV");
+    }
+
+    /// **快照不按 KV 活跃会话整包过滤**：只由 Tail/History 角色与显式
+    /// protect 保护；活跃会话的旧 History 必须可被均匀/稀疏淘汰，否则
+    /// 设备槽满会跳过新 Tail 捕获，前缀复用面退回旧锚点。
+    #[test]
+    fn snapshots_are_not_filtered_by_active_session_scope() {
         let mut state = StateStore::new(1, 1);
         let active_key = SnapKey::at_boundary(ChainHash::new(0xA1));
         let idle_key = SnapKey::at_boundary(ChainHash::new(0xB1));
-        // active 会话的快照更老（LRU 正常会先踢它），但它是活跃会话。
         state.register_snap_owned_role(
             active_key,
             1,
@@ -1752,15 +1828,75 @@ mod tests {
             crate::state::SnapRole::History,
         );
         let policy = EvictPolicyKind::Lru.build();
-        let order = order_candidates_scoped(
+        let order = order_snap_victims_scoped(
             policy.as_ref(),
             state.evict_candidates(&[]),
             &state,
             &[7],
         )
         .expect("出序");
-        assert_eq!(order.len(), 1, "活跃会话资产必须被过滤: {order:?}");
-        assert_eq!(order[0].snap, Some(idle_key), "只剩冷会话快照");
+        assert_eq!(order.len(), 2, "快照不该因活跃会话被整包过滤: {order:?}");
+        assert_eq!(order[0].snap, Some(active_key), "更冷的活跃会话 History 先走");
+        assert_eq!(order[1].snap, Some(idle_key));
+    }
+
+    /// **快照 History 按局部密度削，不按 KV 的 LRU**：最老的端点保留，
+    /// 密集簇内部点先淘汰；History 空后才动 Tail。
+    #[test]
+    fn snapshot_history_uses_uniform_density_not_lru() {
+        let mut state = StateStore::new(1, 1);
+        let endpoint = SnapKey::at_boundary(ChainHash::new(0xC1));
+        let dense_a = SnapKey::at_boundary(ChainHash::new(0xC2));
+        let dense_b = SnapKey::at_boundary(ChainHash::new(0xC3));
+        let dense_c = SnapKey::at_boundary(ChainHash::new(0xC4));
+        let tail = SnapKey::at_boundary(ChainHash::new(0xC5));
+        for (i, (key, depth)) in [
+            (endpoint, 1usize),
+            (dense_a, 1000),
+            (dense_b, 1001),
+            (dense_c, 1002),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.register_snap_owned_role(
+                key,
+                1,
+                Tier::Gpu,
+                SnapDurability::Durable,
+                7,
+                depth,
+                crate::state::SnapRole::History,
+            );
+            // 故意让端点看起来最新，检验不是按 last_use/LRU。
+            if i == 0 {
+                state.touch(key);
+                state.touch(key);
+                state.touch(key);
+            }
+        }
+        state.register_snap_owned_role(
+            tail,
+            1,
+            Tier::Gpu,
+            SnapDurability::Durable,
+            7,
+            2000,
+            crate::state::SnapRole::Tail,
+        );
+        let policy = EvictPolicyKind::Lru.build();
+        let order = order_snap_victims(
+            policy.as_ref(),
+            state.evict_candidates(&[]),
+            &state,
+        )
+        .expect("出序");
+        assert_eq!(order[0].snap, Some(dense_b), "密集簇中心先于最老端点");
+        let tail_idx = order
+            .iter()
+            .position(|c| c.snap == Some(tail))
+            .expect("Tail 在序中");
+        assert_eq!(tail_idx, order.len() - 1, "Tail 最后才动");
     }
 
     /// **快照会话冷度必须按最近使用（max）而不是最老一张（min）**：

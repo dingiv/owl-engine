@@ -21,7 +21,7 @@ impl Memory {
             return Ok(());
         }
         let over = used.saturating_sub(budget);
-        let evp = self.bank.snap_disk_plan_evict_sessions(over, &[], &[]);
+        let evp = self.bank.snap_disk_plan_evict_sessions(over, &[], &[])?;
         if evp.victims.is_empty() {
             owl_shared::log_warn!(
                 "store",
@@ -531,7 +531,7 @@ impl Memory {
         // 只有盘也放不下（spill 返回 false/候选耗尽）才回落到 store 的最后
         // Drop 臂。
         if self.bank.snap_host_free_slots()? == 0 {
-            let candidates = self.bank.snap_host_spill_candidates(&[key], 1);
+            let candidates = self.bank.snap_host_spill_candidates(&[key], 1)?;
             let mut spilled = 0usize;
             for victim in candidates {
                 let (bank, host) = (&mut self.bank, &mut self.host);
@@ -665,7 +665,7 @@ impl Memory {
         ingress: &mut crate::running::Ingress,
         device: &mut crate::running::DeviceSet<D>,
     ) -> Result<usize> {
-        let (turn_id, session_id, old_points, old_keys, old_tail, cached_start) = {
+        let (turn_id, session_id, old_points, old_keys, old_tail, cached_start, reuse_tail) = {
             let act = ingress.active_turn()?;
             (
                 act.id,
@@ -674,95 +674,82 @@ impl Memory {
                 act.msg_snap_keys.clone(),
                 act.last_snap_at.zip(act.last_snap),
                 act.cached_start,
+                act.reuse_snap
+                    .filter(|_| act.reuse_snap_at > 0)
+                    .map(|k| (act.reuse_snap_at, k)),
             )
         };
-        let layout = {
-            // **树形布局（账本唯一产地）**：分叉边界 / 残影剪枝 / 密度降级 /
-            // 锚点缺口全在 store 算；这里给"执行副本"（本 turn 已拍的点与键）
-            // 与本轮 prefill 起点（`cached_start`）。
-            let page = device.page();
-            let prompt_end = ingress.active_turn()?.prompt_ids.len() / page * page;
-            let tail_at = old_tail
-                .map(|(at, _)| at)
-                .filter(|at| *at > prompt_end)
-                .unwrap_or(prompt_end);
-            self.bank.plan_snap_layout_over(
+        let page = device.page();
+        let prompt_end = ingress.active_turn()?.prompt_ids.len() / page * page;
+        let tail_at = old_tail
+            .map(|(at, _)| at)
+            .filter(|at| *at > prompt_end)
+            .unwrap_or(prompt_end);
+        // 保护面（其它活跃/排队 turn 的硬恢复点）是 engine 的事实；
+        // 规则（保留/沿用/出 drop 票）全在 store。
+        let protected: Vec<owl_store::SnapKey> = self
+            .protected_snaps_for_drop(ingress, session_id)
+            .into_iter()
+            .collect();
+        // **唯一产地**：store 算布局、复用锚点必留、carry/补键、reclassify、
+        // 布局外旧键出票。engine 只执行设备释放并把结果写回 turn 账。
+        let layout = self
+            .bank
+            .plan_turn_snap_layout(
                 session_id,
-                page,
-                tail_at,
-                cached_start,
-                &old_points,
-                Some((&old_points, &old_keys)),
+                &owl_store::TurnSnapLayoutInput {
+                    page,
+                    tail_at,
+                    matched: cached_start,
+                    candidates: &old_points,
+                    working: Some((&old_points, &old_keys)),
+                    old_tail,
+                    reuse_anchor: reuse_tail,
+                    protected: &protected,
+                    // turn 末的执行副本坐标就是本 turn 自己的坐标，可映射。
+                    offset_carry: true,
+                    carry_until: 0,
+                },
             )
-        };
-        let mut new_keys =
-            crate::serve::session::carry_msg_snap_keys(&old_points, &old_keys, &layout.points);
-        if let Some((at, key)) = old_tail {
-            if let Ok(i) = layout.points.binary_search(&at) {
-                if new_keys[i].is_none() {
-                    new_keys[i] = Some(key);
-                }
-            }
+            .map_err(|e| ModelError::Msg(format!("快照布局: {e}")))?;
+        if layout.degraded {
+            owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("store.snap.density_degraded", 1, file!(), line!());
+            });
+            let cfg = self.bank.snap_plan_cfg();
+            owl_shared::log_debug!(
+                "snap",
+                "密度降级: 间距 {} → {} 页（cap={}）",
+                cfg.density_pages,
+                layout.effective_density_pages,
+                cfg.session_cap
+            );
         }
-        let mut reclassified = 0usize;
-        for i in 0..new_keys.len() {
-            let Some(key) = new_keys[i] else { continue };
-            if self
-                .bank
-                .reclassify_snap_for_session(session_id, key, layout.roles[i])
-            {
-                reclassified += 1;
-            } else {
-                new_keys[i] = None;
-            }
-        }
-        // **锚点缺口（账本口径）**：`missing_anchors` 由 store 按"本应能拍却
-        // 没拍到"算好；这里只上报，不重算判据。
-        let missing_forks = layout.missing_anchors;
-        if missing_forks > 0 {
+        if layout.missing_anchors > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add(
                     "store.snap.anchor.missing",
-                    missing_forks as u64,
+                    layout.missing_anchors as u64,
                     file!(),
                     line!(),
                 );
             });
             owl_shared::log_warn!(
                 "snap",
-                "分叉锚点缺失:{missing_forks} 张（session={session_id:#x}；本应可拍却未拍到）"
+                "分叉锚点缺失:{} 张（session={session_id:#x}；本应可拍却未拍到）",
+                layout.missing_anchors
             );
         }
-        let keep: std::collections::BTreeSet<owl_store::SnapKey> =
-            new_keys.iter().flatten().copied().collect();
-        // **按布局对本会话的快照库存对账**（账本规则）：引擎手里只有本 turn
-        // 的 `msg_snap_keys`，早先几轮被挤出布局的键仍挂在账本上（会话 holder）
-        // ⇒ 会以"计划外资产"身份把 KV 挤走（2026-12-03 规模实测：27 张 vs 计划 3 张）。
-        let keep_vec: Vec<owl_store::SnapKey> = keep.iter().copied().collect();
-        let drop_keys: std::collections::BTreeSet<owl_store::SnapKey> = self
-            .bank
-            .snap_inventory_excess(session_id, &keep_vec)
-            .into_iter()
-            .collect();
+        // engine 只执行 store 的 drop 票（先清两 rank 设备槽，再出账）。
         let mut dropped = 0usize;
-        for key in drop_keys {
-            if self.bank.state_locate(key).is_none() {
-                continue;
-            }
-            // **布局外的旧键必须真出账，不能只 displace**（2026-12-01 复测）：
-            // `displace_snap_for_admit` 只是把 victim 搬到 Host/Disk，键仍在
-            // `StateStore` 里，仍计入 `session_live`；于是新布局的尾快照
-            // 每次 capture 都会 Replace 当前布局里的 History/Tail，最终把
-            // `msg_snap_keys` 逐空。旧键已不在“尾 N + 均匀 History”集合里，
-            // 其 KV 即使还在也不再是当前布局的复用边界 —— 这里直接出账。
-            self.release_snap_for_session(device, session_id, key)?;
+        for key in &layout.drop_keys {
+            self.release_snap_for_session(device, session_id, *key)?;
             dropped += 1;
         }
-        // 最新实际在账的 Tail 才是尾锚点；布局中尚未拍到的尾部点不回填
-        // `last_snap`（否则会指向已删/不存在的键）。
+        // 最新实际在账的 Tail 才是尾锚点。
         let mut last_actual: Option<(usize, owl_store::SnapKey)> = None;
-        for i in (0..new_keys.len()).rev() {
-            if let Some(key) = new_keys[i] {
+        for i in (0..layout.keys.len()).rev() {
+            if let Some(key) = layout.keys[i] {
                 last_actual = Some((layout.points[i], key));
                 break;
             }
@@ -778,12 +765,19 @@ impl Memory {
             let act = ingress.active_turn_mut()?;
             act.msg_snaps = layout.points;
             act.msg_snap_roles = layout.roles;
-            act.msg_snap_keys = new_keys;
+            act.msg_snap_keys = layout.keys;
             act.last_snap = last_actual.map(|(_, key)| key);
             act.last_snap_at = last_actual.map(|(at, _)| at);
         }
-        if reclassified > 0 || dropped > 0 {
+        if layout.reclassified > 0 || layout.reclass_miss > 0 || dropped > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
+                m.counter_add("snap.reclassify", layout.reclassified as u64, file!(), line!());
+                m.counter_add(
+                    "snap.reclassify.miss",
+                    layout.reclass_miss as u64,
+                    file!(),
+                    line!(),
+                );
                 m.counter_add("snap.layout.recomputed", 1, file!(), line!());
                 m.counter_add("snap.history.evicted", dropped as u64, file!(), line!());
             });
