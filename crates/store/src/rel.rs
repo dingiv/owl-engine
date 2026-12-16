@@ -184,8 +184,13 @@ pub struct Protected {
     pub chains: Vec<ChainHash>,
     /// 活跃 turn 的快照键(点名保住)。
     pub snaps: Vec<SnapKey>,
-    /// 正在活跃/排队的会话 id。store 的淘汰序**硬排除**这些会话的资产，
-    /// 不依赖调用方把它们全部塞进 `chains/snaps`（漏一个就会先踢活跃面）。
+    /// 正在活跃/排队的会话 id（调用方事实）。
+    ///
+    /// **不得在淘汰层按会话 id 整包硬排除**：同一会话里本次请求命中的前缀
+    /// 由 `chains` 逐块保护，前缀后的旧尾仍必须可下沉/过期；否则单会话
+    /// 请求会被自己的旧链锁死。`active_sessions` 只用于排序（同权重时活跃
+    /// 会话排在空闲会话之后），不能整包过滤；能否过期只由块级 `chains`
+    /// 与槽引用决定。
     pub active_sessions: Vec<u64>,
 }
 

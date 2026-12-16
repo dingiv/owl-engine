@@ -58,81 +58,37 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         if need.is_zero() {
             return Ok(owl_store::Applied::default());
         }
-        // **保护面 = 请求作用域**（2026-11-28 结构修复）：
-        // - 活跃 turn 的会话链；
-        // - 当前可准入/增长 turn 的**实际命中前缀**；
-        // - 显式快照锚点。
-        //
-        // 不再保护 `latest_block_hashes()` 的整条最近会话链：那会让单会话
-        // 的排队请求把自身旧链钉死，容量账却仍把它算成可驱逐。
+        // 保护面由 store 计算（engine 只报 turn/请求事实）。
+        let turn = self
+            .ingress
+            .startable_queue_idx()
+            .and_then(|i| self.ingress.queued(i))
+            .map(|t| t.id)
+            .unwrap_or(0);
+        let page = self.device.page1();
+        let prefix_cache = self.boot.cfg.knobs.prefix_cache;
+        let snap_capacity = self.device.snap_capacity();
         let mut protect = match protect_override {
-            Some(p) => p,
-            // **Idle 不是准入**：只在空转整理时 pin 最近会话的整链，避免刚用完
-            // 的 200k 前缀被下沉/搬盘，下一轮再整链回灌（TTFT 5–6s 的元凶）。
-            // 准入路径始终由 `capacity_scoped` 传请求作用域保护面，绝不使用
-            // 这条全链 pin —— 否则单会话零复用会重新自锁。
-            None if matches!(need.why, owl_store::NeedWhy::Idle) => {
-                // Idle 不是“只保最近一条”：所有 active/queued turn 的会话链
-                // 和 GDN 锚点都必须显式在保护面。请求期间即便后台保洁也不能
-                // 把正在生成/排队的请求资产当成冷缓存。
-                let mut chains = self.memory.bank.recent_session_chain();
-                let mut snaps = Vec::new();
-                let busy: Vec<u64> = self
-                    .ingress
-                    .turns
-                    .active
-                    .iter()
-                    .map(|a| a.session_id)
-                    .chain(self.ingress.queued_session_ids())
-                    .collect();
-                for sid in &busy {
-                    if let Some(s) = self.memory.bank.session_opt(*sid) {
-                        chains.extend(s.block_hashes.iter().copied());
-                        snaps.extend(s.msg_snap_keys.iter().flatten().copied());
-                        snaps.extend(s.tail_snap);
-                    }
-                }
-                chains.sort_unstable();
-                chains.dedup();
-                snaps.sort_unstable();
-                snaps.dedup();
-                let mut active_sessions = busy;
-                active_sessions.sort_unstable();
-                active_sessions.dedup();
-                owl_store::Protected { chains, snaps, active_sessions }
+            Some(mut p) => {
+                self.memory
+                    .bank
+                    .augment_housekeeping_protect(&mut p, extra_snaps, snap_capacity)?;
+                p
             }
-            None => {
-                let turn = self
-                    .ingress
-                    .startable_queue_idx()
-                    .and_then(|i| self.ingress.queued(i))
-                    .map(|t| t.id)
-                    .unwrap_or(0);
-                self.ingress
-                    .admission_protect(self.memory, self.device, self.boot, turn)?
-            }
+            None => self.ingress.housekeeping_protect(
+                &mut self.memory.bank,
+                page,
+                prefix_cache,
+                if matches!(need.why, owl_store::NeedWhy::Idle) {
+                    None
+                } else {
+                    Some(turn)
+                },
+                need.why,
+                extra_snaps,
+                snap_capacity,
+            )?,
         };
-        for key in extra_snaps.iter().copied().chain(
-            [
-                self.memory.bank.latest_tail_snap(),
-                self.memory.bank.latest_persistent_snap(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(
-                self.ingress
-                    .idle_session_snap_anchors(self.memory, self.device),
-            ),
-        ) {
-            if !protect.snaps.contains(&key) {
-                protect.snaps.push(key);
-            }
-            // 同律：快照被点名保住时，边界 KV 也必须进保护面 ——
-            // 否则快照还在、边界块被 Drop ⇒ 恢复点不可用。
-            protect.chains.push(key.boundary());
-        }
-        protect.chains.sort_unstable();
-        protect.chains.dedup();
         let mut verdict = self.memory.bank.plan_need(need, &protect)?;
         // **快照空间不足 ⇒ 成对淘汰冷会话**（KV + GDN 一起），而不是只逐
         // 快照、留下不可复用的 KV。每次淘汰后重 plan；最多试 4 个会话。
@@ -146,9 +102,16 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 .chain(self.ingress.queued_session_ids())
                 .collect();
             for _ in 0..4 {
-                let Some(victim) = self.memory.bank.lru_victim_excluding(&busy) else {
+                let Some(rank) = self
+                    .memory
+                    .bank
+                    .rank_cold_sessions(&busy, None, page)
+                    .into_iter()
+                    .next()
+                else {
                     break;
                 };
+                let victim = rank.session;
                 busy.insert(victim);
                 let keys = self.memory.bank.session_snap_keys(victim);
                 if keys.iter().any(|k| protect.snaps.contains(k)) {

@@ -26,6 +26,47 @@ impl Store {
         self.plan_snap_layout_over(session, page, tail_at, matched, candidates, None)
     }
 
+    /// 同 [`Self::plan_snap_layout`]，但把 `required_at` 当成硬恢复边界：
+    /// 布局没选它时按 store 规则补入（History），超 cap 时由 store 选 victim。
+    pub fn plan_snap_layout_with_required(
+        &self,
+        session: u64,
+        page: usize,
+        tail_at: usize,
+        matched: usize,
+        candidates: &[usize],
+        required_at: usize,
+    ) -> crate::snap_plan::SnapPlan {
+        let mut layout = self.plan_snap_layout(session, page, tail_at, matched, candidates);
+        if page == 0 || required_at == 0 || !required_at.is_multiple_of(page) {
+            return layout;
+        }
+        if layout.points.binary_search(&required_at).is_err() {
+            let pos = layout.points.partition_point(|p| *p < required_at);
+            layout.points.insert(pos, required_at);
+            layout.roles.insert(pos, crate::SnapRole::History);
+        }
+        let cap = self.rel.snap_plan_cfg().session_cap;
+        if cap > 0 && layout.points.len() > cap {
+            let victim = (0..layout.points.len())
+                .find(|&i| {
+                    layout.roles[i] == crate::SnapRole::History
+                        && layout.points[i] != required_at
+                })
+                .or_else(|| {
+                    (0..layout.points.len()).find(|&i| {
+                        layout.roles[i] == crate::SnapRole::Tail
+                            && layout.points[i] != required_at
+                    })
+                });
+            if let Some(i) = victim {
+                layout.points.remove(i);
+                layout.roles.remove(i);
+            }
+        }
+        layout
+    }
+
     /// 同上，但允许传入**本轮执行副本**（turn 收口中途：会话账尚未提交，
     /// 本 turn 已拍的点只在引擎账上）。副本只作为事实输入，规则与容量仍在
     /// 本函数里算。

@@ -717,15 +717,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             // **本批待回灌链必须进保护面**：腾设备槽时若按默认“可启动队列”
             // 保护面，计划会把本批宿主块挑成 victim（Host/Disk/Drop），
             // 随后的 `plan_onload` 必撞 `身份未登记:块 … 不在宿主层`。
-            let mut active_sessions = self.ingress.active_session_ids();
-            active_sessions.extend(self.ingress.queued_session_ids());
-            active_sessions.sort_unstable();
-            active_sessions.dedup();
-            let protect = owl_store::Protected {
-                chains: chains.clone(),
-                snaps: Vec::new(),
-                active_sessions,
-            };
+            let protect =
+                self.ingress
+                    .busy_protect(&mut self.memory.bank, &chains, &[])?;
             applied = self
                 .pool_housekeeping_scoped(
                     owl_store::Need::kv(need_slots, owl_store::NeedWhy::Grow),
@@ -778,15 +772,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                             )
                             .await?;
                         self.memory.sync_pool_account(self.ingress)?;
-                        let mut active_sessions = self.ingress.active_session_ids();
-                        active_sessions.extend(self.ingress.queued_session_ids());
-                        active_sessions.sort_unstable();
-                        active_sessions.dedup();
-                        let protect = owl_store::Protected {
-                            chains: chains.clone(),
-                            snaps: Vec::new(),
-                            active_sessions,
-                        };
+                        let protect =
+                            self.ingress
+                                .busy_protect(&mut self.memory.bank, &chains, &[])?;
                         self.pool_housekeeping_scoped(
                             owl_store::Need::kv(chains.len(), owl_store::NeedWhy::Grow),
                             &[],

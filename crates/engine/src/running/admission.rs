@@ -512,9 +512,11 @@ impl<D: DeviceClient> Engine<D> {
         } else {
             None
         };
+        let (active_facts, queued_facts) = self.ingress.protect_turn_facts_for_store();
         let protected: Vec<owl_store::SnapKey> = self
             .memory
-            .protected_snaps_for_drop(&self.ingress, session_id)
+            .bank
+            .protected_snaps_for_drop(&active_facts, &queued_facts, session_id)
             .into_iter()
             .collect();
         // **树形布局（账本唯一产地）**：分叉/密度/降级/锚点缺口/旧键沿用/

@@ -52,6 +52,84 @@ type Result<T> = std::result::Result<T, ModelError>;
 
 mod agent;
 mod table;
+mod tags;
+pub use tags::{block_tags, block_tags_pos};
+
+/// 一个 active/queued turn 的**快照布局事实**（engine 只报事实，保护名单由 store 算）。
+#[derive(Clone, Debug, Default)]
+pub struct ProtectTurnFact {
+    /// 归属会话 id。
+    pub session: u64,
+    /// 本 turn 当前布局的快照键（与布局点同序；`None` = 未拍/已逐出）。
+    pub msg_snap_keys: Vec<Option<crate::SnapKey>>,
+    /// 本 turn 最新边界快照。
+    pub last_snap: Option<crate::SnapKey>,
+    /// 本 turn 起跑复用的边界锚点（leave-gap 轮保留）。
+    pub reuse_snap: Option<crate::SnapKey>,
+}
+
+/// 当前排队 turn 的前缀匹配事实（prompt/tags 由调用方给出；保护哪些块由 store 算）。
+#[derive(Clone, Debug)]
+pub struct ProtectPromptFact<'a> {
+    /// 归属会话 id。
+    pub session: u64,
+    /// 本轮 prompt token。
+    pub prompt_ids: &'a [u32],
+    /// 逐块图像/位置指纹（与 prompt 同源）。
+    pub tags: &'a [crate::BlockTag],
+    /// 是否 leave-gap（用同会话公共前缀兜底）。
+    pub positions_gap: bool,
+    /// 删图轮第一段删除起点（`a`; 页对齐）；`None` = 非删图轮。
+    pub deletion_first_a: Option<usize>,
+}
+
+/// 受保护面计算的输入事实（engine 只收集 turn/请求事实，不枚举保护 block）。
+#[derive(Clone, Debug, Default)]
+pub struct ProtectInput<'a> {
+    /// 页宽（token/块）。
+    pub page: usize,
+    /// 是否开启前缀缓存（关 = 不保护命中前缀）。
+    pub prefix_cache: bool,
+    /// 活跃 turn 事实。
+    pub active: Vec<ProtectTurnFact>,
+    /// 排队 turn 事实（用于会话级保护与布局键）。
+    pub queued: Vec<ProtectTurnFact>,
+    /// 当前排队 turn 的前缀匹配事实。
+    pub queued_prompt: Option<ProtectPromptFact<'a>>,
+    /// 调用方显式给出的额外保护链（如待回灌批次）。
+    pub extra_chains: Vec<crate::ChainHash>,
+    /// 调用方显式给出的额外保护快照。
+    pub extra_snaps: Vec<crate::SnapKey>,
+    /// 是否追加最近 Tail/持久快照锚点（housekeeping 面）。
+    pub latest_snaps: bool,
+    /// 非 0 时追加空闲会话的持久快照锚点；值 = 设备快照容量。
+    pub idle_snap_capacity: usize,
+    /// 需求来源（Idle 时由 store 追加最近会话链/全部 busy 会话链）。
+    pub need_why: Option<crate::hooks::NeedWhy>,
+}
+
+/// store 给冷会话排的序（分高/先后由 store 定；engine 只按此序执行）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdSessionRank {
+    /// 会话 id。
+    pub session: u64,
+    /// store 打分（当前 = 最近使用 tick；越小越冷）。
+    pub last_use: u64,
+    /// store 选的过期锚点（状态账与布局取较深者）。
+    pub anchor: Option<(usize, crate::SnapKey)>,
+    /// 会话 token 长度。
+    pub tokens_len: usize,
+    /// 会话名下快照数。
+    pub snap_count: usize,
+    /// 是否含设备驻留块。
+    pub has_device: bool,
+    /// 链块数。
+    pub chain_blocks: usize,
+    /// 链尾内容身份（无完整块 = `None`）。
+    pub tail: Option<crate::ChainHash>,
+    /// 链尾连续可丢设备块数。
+    pub device_span: usize,
+}
 
 /// **一次 turn 的快照布局收口输入**（全部来自 engine 的生命周期事实）。
 #[derive(Clone, Debug)]

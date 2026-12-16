@@ -963,7 +963,13 @@ impl StateStore {
                 protect_weight: 0,
                 chain: None,
                 snap: Some(*k),
-                session: s.session,
+                // 会话归属以生命周期 holder 为准（单 Session holder；无 holder
+                // 才回退报告主归属）。共享/Turn pin 在上面的 filter 已排除。
+                session: s
+                    .holders
+                    .iter()
+                    .find_map(|h| h.session())
+                    .unwrap_or(s.session),
                 depth: s.depth,
             })
             .collect()

@@ -649,17 +649,6 @@ impl KvStore {
     /// 链间次序 = 叶的新鲜度升序(**最冷先**);链内次序 = 链尾 → 链头
     /// (保留前缀:削掉的是末端,剩下的从头起仍可复用)。
     pub fn host_prune_candidates(&self, protect: &[ChainHash], limit: usize) -> Vec<ChainHash> {
-        self.host_prune_candidates_scoped(protect, &[], limit)
-    }
-
-    /// 同 [`Self::host_prune_candidates`]，但硬排除 `active_sessions` 拥有的链
-    /// （活跃会话工作集不可被宿主让位踢掉）。
-    pub fn host_prune_candidates_scoped(
-        &self,
-        protect: &[ChainHash],
-        active_sessions: &[u64],
-        limit: usize,
-    ) -> Vec<ChainHash> {
         if limit == 0 {
             return Vec::new();
         }
@@ -667,12 +656,7 @@ impl KvStore {
             .tree
             .leaves()
             .into_iter()
-            .filter(|(c, _, slot)| {
-                slot.is_none()
-                    && !protect.contains(c)
-                    && (active_sessions.is_empty()
-                        || !active_sessions.contains(&self.session_of(*c)))
-            })
+            .filter(|(c, _, slot)| slot.is_none() && !protect.contains(c))
             .map(|(c, t, _)| (c, t))
             .collect();
         leaves.sort_by_key(|(_, t)| *t);
@@ -688,12 +672,8 @@ impl KvStore {
                 if out.len() >= limit {
                     break;
                 }
-                if b.slot.is_some()
-                    || protect.contains(&b.chain)
-                    || (!active_sessions.is_empty()
-                        && active_sessions.contains(&self.session_of(b.chain)))
-                {
-                    break; // 设备块/保护段/活跃会话:再往上不属于"冷宿主面"
+                if b.slot.is_some() || protect.contains(&b.chain) {
+                    break; // 设备块/保护段:再往上不属于"冷宿主面"
                 }
                 if seen.insert(b.chain) {
                     out.push(b.chain);

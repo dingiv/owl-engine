@@ -206,6 +206,99 @@ async fn mock_snap_engine(
     engine.run(loaded).await.expect("装配")
 }
 
+/// **分叉后旧布局不能钉住死枝**：session 账的 `msg_snap_keys` 要等
+/// turn 终局才更新；活动/排队 turn 的保护面必须取**本 turn 的布局键**，
+/// 且 `Protected.chains` 的 snapshot 边界只保护实际在账的快照。
+/// 回归形状：旧分支 tail 快照仍在 session 旧账里，新 turn 已切到新布局；
+/// 旧分支边界不得出现在 protect.chains 里（否则旧死枝叶块被保护，
+/// Drop 过不去，活跃树把死枝钉死）。
+#[cfg(test)]
+#[tokio::test]
+async fn admission_protect_uses_turn_snapshot_layout_not_stale_session_layout() {
+    use owl_store::{ChainHash, SnapKey, SnapRole, Tier, SnapDurability};
+    let mut running = mock_snap_engine(2).await;
+    let (sid, tid) = running
+        .submit_session_opts(Some(7), "hello", 8, Default::default())
+        .expect("submit");
+    assert_eq!(sid, 7, "显式会话键");
+    let k_old = SnapKey::at_boundary(ChainHash::new(0x0A11));
+    let k_new = SnapKey::at_boundary(ChainHash::new(0x0B22));
+    for k in [k_old, k_new] {
+        running.memory.bank.register_snap_account(
+            k,
+            1024,
+            Tier::Host,
+            SnapDurability::Durable,
+        );
+        // 绑定到会话 7（挂 holder，使旧代码确实会把它当活快照保护）
+        assert!(
+            running
+                .memory
+                .bank
+                .reclassify_snap_for_session(7, k, SnapRole::History),
+            "快照应挂到会话"
+        );
+    }
+    // session 账故意停留在旧分支布局（旧 tail 快照在账上）。
+    let toks = [10u32, 11, 12, 13];
+    let pos: Vec<[i32; 3]> = (0..4).map(|i| [i, i, i]).collect();
+    running
+        .memory
+        .bank
+        .commit_turn_ledger(
+            7,
+            owl_store::TurnLedgerCommit {
+                prompt_ids: &toks,
+                out: &[],
+                positions: &pos,
+                img_spans: Vec::new(),
+                img_pads: Vec::new(),
+                last_snap: Some(k_old),
+                last_snap_at: Some(0),
+                msg_snaps: vec![0],
+                msg_snap_roles: vec![SnapRole::Tail],
+                msg_snap_keys: vec![Some(k_old)],
+            },
+        )
+        .expect("旧布局入 session 账");
+    // 排队 turn 已经算出新布局（只含 k_new，不含旧分支 k_old）。
+    {
+        let t = running
+            .ingress
+            .turns
+            .queue
+            .iter_mut()
+            .find(|t| t.id == tid)
+            .expect("queued turn");
+        t.msg_snaps = vec![0];
+        t.msg_snap_roles = vec![SnapRole::Tail];
+        t.msg_snap_keys = vec![Some(k_new)];
+    }
+    let protect = running
+        .ingress
+        .admission_protect(&mut running.memory.bank, running.device.page1(), true, tid)
+        .expect("admission_protect");
+    assert!(
+        protect.snaps.contains(&k_new),
+        "新布局的在账快照必须受保护: {:?}",
+        protect.snaps
+    );
+    assert!(
+        !protect.snaps.contains(&k_old),
+        "旧分支快照不得借 session 旧账继续受保护: {:?}",
+        protect.snaps
+    );
+    assert!(
+        protect.chains.contains(&k_new.boundary()),
+        "新快照边界块必须保护"
+    );
+    assert!(
+        !protect.chains.contains(&k_old.boundary()),
+        "旧分支快照边界块不得钉住死枝: {:?}",
+        protect.chains
+    );
+}
+
 /// **A7 故障注入**：plan 后、begin 前删掉 restore 快照 ⇒ 本轮必须
 /// 退回 fresh 并成功，不得把 turn 弃置成 `身份未登记:快照`。
 #[cfg(test)]

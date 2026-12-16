@@ -5,5 +5,6 @@
 
 mod core;
 mod disk;
+mod protect;
 mod session;
 mod snap;

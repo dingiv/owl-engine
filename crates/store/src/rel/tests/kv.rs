@@ -207,7 +207,9 @@ fn protected_prefix_caps_drop_span_and_blocks_whole_chain_offload() {
     let tokens = toks(256); // 8 块
     let mut table = Vec::new();
     r.ensure_for_len_unreserved(&mut table, 256).expect("块表");
-    r.register_chain(&tokens, &table).expect("登记");
+    // 同一会话自己的旧链：根块是本次复用前缀（保护），其余尾块可 Drop。
+    r.register_chain_owned_tagged(&tokens, &table, 7, &[])
+        .expect("登记");
     r.release_table(&mut table).expect("归还");
 
     let root = r.leg.tail_hash(&tokens, 1).expect("根块身份");
@@ -223,7 +225,7 @@ fn protected_prefix_caps_drop_span_and_blocks_whole_chain_offload() {
             &Protected {
                 chains: vec![root],
                 snaps: vec![],
-                active_sessions: Vec::new(),
+                active_sessions: vec![7],
             },
         )
         .expect("计划");

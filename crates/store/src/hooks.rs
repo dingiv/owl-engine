@@ -308,7 +308,8 @@ pub fn plan_capacity(
     plan_capacity_scoped(kv, state, policy, need, protect_chains, protect_snaps, &[], room)
 }
 
-/// **唯一生产入口（scope 版）**：多一个活跃会话事实；store 在出序时硬排除。
+/// **唯一生产入口**。`active_sessions` 仅保留调用面兼容；不在淘汰层按
+/// 会话整包硬排除（见 `order_candidates_scoped`）。
 pub fn plan_capacity_scoped(
     kv: &BlockLeg,
     state: &StateStore,
@@ -772,7 +773,7 @@ pub fn plan_gpu_host_disk(
             // `plan_onload` 撞 `身份未登记:块 … 不在宿主层`。
             let mut prune_protect = picked.clone();
             prune_protect.extend_from_slice(protect_chains);
-            for chain in kv.host_prune_candidates_scoped(&prune_protect, active_sessions, need) {
+            for chain in kv.host_prune_candidates(&prune_protect, need) {
                 if need == 0 {
                     break;
                 }
@@ -1275,28 +1276,20 @@ pub(crate) fn order_candidates(
     order_candidates_scoped(policy, cands, state, &[])
 }
 
-/// **唯一淘汰出序 API（scope 版）**：调用方只给候选与活跃会话事实，
-/// 顺序与硬保护全在这里算。活跃会话的 KV/快照绝不进入候选。
+/// **KV 淘汰出序**：顺序只按候选的会话归属（冷热/保护权重）与策略算。
+///
+/// `active_sessions` 仅是调用方会话事实，**不得作为整会话硬排除**：
+/// 同一会话里本次请求命中的前缀已在 `protect_chains` 里受保护；前缀之后的
+/// 旧尾（stale tail）必须可下沉/过期，否则单会话请求会被自己的旧链锁死
+/// （现场：完整预算欠 122 页，可驱逐字节 3.4GB，但所有候选因 session 被
+/// 整包过滤 ⇒ 候选 0 票 ⇒ 误报 `回收不可执行`）。真正的保护粒度是
+/// 块级 `protect_chains` / 槽引用 `refs`，不是 session id。
 pub(crate) fn order_candidates_scoped(
     policy: &dyn EvictPolicy,
     cands: Vec<EvictCandidate>,
     state: &StateStore,
-    active_sessions: &[u64],
+    _active_sessions: &[u64],
 ) -> StoreResult<Vec<EvictCandidate>> {
-    // 硬保护：活跃会话的资产不是候选（不允许引擎靠枚举键“尽量保护”）。
-    let cands: Vec<EvictCandidate> = cands
-        .into_iter()
-        .filter(|c| {
-            let kv_active =
-                c.session != crate::policy::NO_SESSION && active_sessions.contains(&c.session);
-            let snap_active = c.snap.is_some_and(|k| {
-                state
-                    .snap_session(k)
-                    .is_some_and(|(sid, _)| active_sessions.contains(&sid))
-            });
-            !kv_active && !snap_active
-        })
-        .collect();
     // ① **事实档**:`Transient` 快照最前(生成段,逐出即丢、零代价)
     let mut first: Vec<EvictCandidate> = Vec::new();
     let mut rest: Vec<EvictCandidate> = Vec::new();
@@ -1343,10 +1336,14 @@ pub(crate) fn order_candidates_scoped(
         groups.entry(c.session).or_default().push(c);
     }
     let mut keys: Vec<u64> = groups.keys().copied().collect();
+    // 会话档：有 protect_weight 的整组排后；活跃/排队会话再作为**软优先级**
+    // 排到空闲会话之后（不是整包硬排除）。同一会话内部仍由 EvictPolicy 出序。
+    // 这样先回收空闲会话的冷缓存，只有没有别的候选时才动活跃会话的未保护旧尾。
     keys.sort_by_key(|s| {
         (
             *s == crate::policy::NO_SESSION,
             *sess_protect.get(s).unwrap_or(&0),
+            usize::from(_active_sessions.contains(s)),
             *sess_recent.get(s).unwrap_or(&0),
         )
     });
@@ -1518,7 +1515,7 @@ pub(crate) fn order_snap_victims_scoped(
 
 /// **混合腿候选**：KV 与快照各自用本腿淘汰策略出序，再拼成同一批票。
 /// 两腿目标（`Need.slots` / `Need.snap_bytes`）互相独立，不能把快照候选
-/// 交给 KV 的会话/树策略排序。`active_sessions` 只作用于 KV 腿。
+/// 交给 KV 的会话/树策略排序；`active_sessions` 参数不参与整包过滤。
 fn order_evict_candidates(
     policy: &dyn EvictPolicy,
     cands: Vec<EvictCandidate>,
@@ -1782,10 +1779,11 @@ mod tests {
         assert_eq!(order[1].snap, Some(tail));
     }
 
-    /// **KV 活跃会话硬保护**：KV 腿的活跃会话资产不得进入淘汰序。
-    /// 快照腿不走这一套（见下一条）—— 两腿策略独立。
+    /// **KV 活跃会话不是整包硬排除**：会话里未受保护的前缀后旧尾必须可
+    /// 下沉/过期；保护由 `protect_chains` 的块级名单与槽引用 `refs` 表达，
+    /// 否则单会话请求会被自己的旧链锁死（完整预算欠页但候选全被过滤）。
     #[test]
-    fn active_session_is_hard_excluded_from_kv_eviction_order() {
+    fn active_session_kv_is_not_hard_excluded_from_eviction_order() {
         let state = StateStore::new(1, 1);
         let active = cand(7, 10, 5, 1);
         let idle = cand(9, 10, 10, 2);
@@ -1797,8 +1795,17 @@ mod tests {
             &[7],
         )
         .expect("出序");
-        assert_eq!(order.len(), 1, "KV 活跃会话资产必须被过滤: {order:?}");
-        assert_eq!(order[0].chain, Some(ChainHash::new(2)), "只剩冷会话 KV");
+        assert_eq!(order.len(), 2, "活跃会话的未保护 KV 候选不得被整包过滤: {order:?}");
+        assert_eq!(
+            order[0].chain,
+            Some(ChainHash::new(2)),
+            "空闲会话的冷候选先于活跃会话（软优先级）: {order:?}"
+        );
+        assert_eq!(
+            order[1].chain,
+            Some(ChainHash::new(1)),
+            "活跃会话的未保护旧尾仍在候选里（只在无空闲候选时兜底）: {order:?}"
+        );
     }
 
     /// **快照不按 KV 活跃会话整包过滤**：只由 Tail/History 角色与显式

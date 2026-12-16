@@ -48,6 +48,36 @@ fn session_delta_guard_and_commit() {
     assert!(!s.guard(&p2[..8]));
 }
 
+/// **生成段不参与 guard（2026-12-17 长任务 TTFT 修复）**：
+/// 客户端按模板回填的 assistant/tool 文本与本进程保存的原始生成 token 不一定
+/// 逐 id 相同；只要下一轮 prompt 覆盖上一轮 prompt 边界并保持该前缀不变，
+/// 就必须认作同一会话（否则尾快照丢失，长上下文每轮整段重算）。
+#[test]
+fn guard_ignores_generated_tail_and_checks_prompt_boundary() {
+    let mut s = AgentSession::new(1, 0);
+    let prompt: Vec<u32> = (0..64).collect();
+    let generated = vec![900u32, 901, 902]; // 旧生成段
+    let pos: Vec<[i32; 3]> = (0..67).map(|i| [i, i, i]).collect();
+    s.commit_turn(&prompt, &generated, &pos).expect("收口");
+
+    // 下一轮客户端重渲染：历史 prompt 段不变，但旧生成尾被模板重写成别的 id
+    let mut next = prompt.clone();
+    next.extend([77u32, 78, 79]);
+    assert!(s.guard(&next), "上一轮 prompt 边界一致就必须认作同一会话");
+
+    // 模板尾部 1~4 token 的差异也允许（与 match_prefix 同口径）
+    let mut tail_diff = prompt.clone();
+    tail_diff[63] = 777;
+    tail_diff.extend([77u32, 78]);
+    assert!(s.guard(&tail_diff), "尾部接缝容差内仍认同一会话");
+
+    // prompt 段中段被改写 / 截短仍必须拒绝
+    let mut bad = next.clone();
+    bad[10] = 999;
+    assert!(!s.guard(&bad), "prompt 中段分叉必须拒");
+    assert!(!s.guard(&prompt[..32]), "短于上一轮 prompt 边界必须拒");
+}
+
 #[test]
 fn session_table_lifecycle() {
     let mut st = SessionTable::new();

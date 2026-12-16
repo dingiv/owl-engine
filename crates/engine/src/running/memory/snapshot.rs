@@ -687,8 +687,10 @@ impl Memory {
             .unwrap_or(prompt_end);
         // 保护面（其它活跃/排队 turn 的硬恢复点）是 engine 的事实；
         // 规则（保留/沿用/出 drop 票）全在 store。
+        let (active_facts, queued_facts) = ingress.protect_turn_facts_for_store();
         let protected: Vec<owl_store::SnapKey> = self
-            .protected_snaps_for_drop(ingress, session_id)
+            .bank
+            .protected_snaps_for_drop(&active_facts, &queued_facts, session_id)
             .into_iter()
             .collect();
         // **唯一产地**：store 算布局、复用锚点必留、carry/补键、reclassify、

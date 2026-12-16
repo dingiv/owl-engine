@@ -1302,15 +1302,11 @@ impl<D: DeviceClient> Engine<D> {
             // 起点腾位若把它们当冷缓存逐掉，begin 会撞 `身份未登记:快照`
             // 或 `回灌前置:块不在宿主层`，整个 turn 被弃置。
             let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
-            let mut active_sessions = self.ingress.active_session_ids();
-            active_sessions.extend(self.ingress.queued_session_ids());
-            active_sessions.sort_unstable();
-            active_sessions.dedup();
-            let protect = owl_store::Protected {
-                chains: pending_loads.iter().map(|(_, h)| *h).collect(),
-                snaps: protect_snaps.clone(),
-                active_sessions,
-            };
+            let pending_chains: Vec<owl_store::ChainHash> =
+                pending_loads.iter().map(|(_, h)| *h).collect();
+            let protect =
+                self.ingress
+                    .busy_protect(&mut self.memory.bank, &pending_chains, &protect_snaps)?;
             let applied = self
                 .pool_housekeeping_scoped(
                     owl_store::Need::kv(delta, owl_store::NeedWhy::Grow),
@@ -1339,15 +1335,11 @@ impl<D: DeviceClient> Engine<D> {
                 "turn {turn} 起点分配失败(尝试二次腾位后重试): {first}"
             );
             let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
-            let mut active_sessions = self.ingress.active_session_ids();
-            active_sessions.extend(self.ingress.queued_session_ids());
-            active_sessions.sort_unstable();
-            active_sessions.dedup();
-            let protect = owl_store::Protected {
-                chains: pending_loads.iter().map(|(_, h)| *h).collect(),
-                snaps: protect_snaps.clone(),
-                active_sessions,
-            };
+            let pending_chains: Vec<owl_store::ChainHash> =
+                pending_loads.iter().map(|(_, h)| *h).collect();
+            let protect =
+                self.ingress
+                    .busy_protect(&mut self.memory.bank, &pending_chains, &protect_snaps)?;
             self.pool_housekeeping_scoped(
                 owl_store::Need::kv(delta, owl_store::NeedWhy::Grow),
                 &protect_snaps,
@@ -2487,43 +2479,19 @@ impl<D: DeviceClient> Engine<D> {
                 drop.insert(k);
             }
         }
-        let mut layout = {
-            // **树形布局（账本唯一产地）**：删除后坐标已重映射，分叉边界由
-            // store 按新链重查；这里只给外部事实（尾 / 起点 / 候选）。
+        let layout = {
+            // **树形布局（账本唯一产地）**：删除后坐标已重映射，分叉边界与
+            // 必需恢复边界的补位/超 cap victim 全部由 store 决定。
             let tail_at = turn.prompt_ids.len() / page * page;
-            self.memory.bank.plan_snap_layout(
+            self.memory.bank.plan_snap_layout_with_required(
                 turn.session_id,
                 page,
                 tail_at,
                 d.cached_len,
                 &candidates,
+                d.cached_len,
             )
         };
-        // restore 边界是当前 turn 的硬恢复点，不能被均匀选点挤出目标集合。
-        // 若布局没选它：按 History 插入（不改变 Tail 配额语义），再按 cap 删最老点。
-        if layout.points.binary_search(&d.cached_len).is_err() {
-            let pos = layout.points.partition_point(|p| *p < d.cached_len);
-            layout.points.insert(pos, d.cached_len);
-            layout.roles.insert(pos, owl_store::SnapRole::History);
-            let cap = self.boot.cfg.knobs.snap_session_cap;
-            if cap > 0 && layout.points.len() > cap {
-                let victim = (0..layout.points.len())
-                    .find(|&i| {
-                        layout.roles[i] == owl_store::SnapRole::History
-                            && layout.points[i] != d.cached_len
-                    })
-                    .or_else(|| {
-                        (0..layout.points.len()).find(|&i| {
-                            layout.roles[i] == owl_store::SnapRole::Tail
-                                && layout.points[i] != d.cached_len
-                        })
-                    });
-                if let Some(i) = victim {
-                    layout.points.remove(i);
-                    layout.roles.remove(i);
-                }
-            }
-        }
         let mut keys: Vec<Option<owl_store::SnapKey>> = layout
             .points
             .iter()
@@ -3073,7 +3041,7 @@ impl<D: DeviceClient> Engine<D> {
         self.memory.sync_pool_account(&self.ingress)?;
         let protect =
             self.ingress
-                .admission_protect(&mut self.memory, &self.device, &self.boot, turn)?;
+                .admission_protect(&mut self.memory.bank, self.device.page1(), self.boot.cfg.knobs.prefix_cache, turn)?;
         let mut plan = self.memory.bank.plan_admission(
             turn,
             floor,
@@ -3123,7 +3091,7 @@ impl<D: DeviceClient> Engine<D> {
             self.memory.sync_pool_account(&self.ingress)?;
             let protect =
                 self.ingress
-                    .admission_protect(&mut self.memory, &self.device, &self.boot, turn)?;
+                    .admission_protect(&mut self.memory.bank, self.device.page1(), self.boot.cfg.knobs.prefix_cache, turn)?;
             plan = self.memory.bank.plan_admission(
                 turn,
                 floor,
@@ -3162,12 +3130,7 @@ impl<D: DeviceClient> Engine<D> {
                 )
                 .await?;
             if evicted {
-                let protect = self.ingress.admission_protect(
-                    &mut self.memory,
-                    &self.device,
-                    &self.boot,
-                    turn,
-                )?;
+                let protect = self.ingress.admission_protect(&mut self.memory.bank, self.device.page1(), self.boot.cfg.knobs.prefix_cache, turn)?;
                 plan = self.memory.bank.plan_admission(
                     turn,
                     floor,
@@ -3195,12 +3158,7 @@ impl<D: DeviceClient> Engine<D> {
             if let Some(resident_pages) = self.queued_device_resident_prefix_pages(turn)? {
                 let net = reserved_slots.saturating_sub(resident_pages);
                 if net >= 1 && net < reserved_slots {
-                    let protect = self.ingress.admission_protect(
-                        &mut self.memory,
-                        &self.device,
-                        &self.boot,
-                        turn,
-                    )?;
+                    let protect = self.ingress.admission_protect(&mut self.memory.bank, self.device.page1(), self.boot.cfg.knobs.prefix_cache, turn)?;
                     let retry = self.memory.bank.plan_admission(
                         turn,
                         floor,
@@ -3250,12 +3208,7 @@ impl<D: DeviceClient> Engine<D> {
                     )
                     .await?;
                 self.memory.sync_pool_account(&self.ingress)?;
-                let protect = self.ingress.admission_protect(
-                    &mut self.memory,
-                    &self.device,
-                    &self.boot,
-                    turn,
-                )?;
+                let protect = self.ingress.admission_protect(&mut self.memory.bank, self.device.page1(), self.boot.cfg.knobs.prefix_cache, turn)?;
                 plan = self.memory.bank.plan_admission(
                     turn,
                     floor,

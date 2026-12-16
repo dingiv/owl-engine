@@ -355,131 +355,172 @@ impl Ingress {
 }
 
 impl Ingress {
-    /// **准入/保洁的请求作用域保护面**（2026-11-28 结构修复）。
-    ///
-    /// 旧实现把 `latest_block_hashes()`（最近会话的**整条** KV 链）塞进
-    /// `Protected.chains`：单会话场景里，排队请求正在申请空间，却把
-    /// 自己上一轮的整条旧链钉成不可回收 ⇒ `evictable_bytes` 说能腾、
-    /// `plan_need` 说 0 票，准入自锁。
-    ///
-    /// 新口径只保护两类真实资产：
-    /// 1. 活跃 turn 的会话链（其块引用 > 1，本来也不可动；显式列出便于报告）；
-    /// 2. **本次 queued turn 实际命中的复用前缀**（`match_prefix_tagged` 的
-    ///    matched blocks），不是 `cached` 估值，也不是整条历史。
-    ///
-    /// 旧链中未被本次请求命中的尾部 = stale tail，允许 `plan_need` 回收。
-    /// 删除/位置洞轮跳过命中计算（坐标系不同），保护面只留活跃链。
-    pub(crate) fn admission_protect<D: owl_iface::contract::DeviceClient>(
-        &mut self,
-        memory: &mut crate::running::Memory,
-        device: &crate::running::DeviceSet<D>,
-        boot: &crate::running::BootCtx,
-        turn: u64,
-    ) -> Result<owl_store::Protected> {
-        let mut chains: Vec<owl_store::ChainHash> = Vec::new();
-        let mut snaps: Vec<owl_store::SnapKey> = Vec::new();
-        for a in &self.turns.active {
-            if let Some(s) = memory.bank.session_opt(a.session_id) {
-                chains.extend(s.block_hashes.iter().copied());
-                // **活跃会话的 GDN 锚点也必须在保护面**：只保护 KV 链不够。
-                // 准入/保洁腾快照槽时若把活跃会话的最后一个可复用快照逐掉，
-                // 下一轮 `reuse_face` 只能从很早的 History 边界复用（现场：
-                // 170k 会话只剩 645 块，149k token 重算）。快照与 KV 是同一
-                // 份前缀资产，必须成对保护。
-                snaps.extend(s.msg_snap_keys.iter().flatten().copied());
-                snaps.extend(s.tail_snap);
-            }
-            // A3：active turn 的 last_snap 是硬恢复点；即使会话布局尚未
-            // 回填，也不能在准入腾位时被当冷缓存。
-            snaps.extend(a.last_snap);
-        }
-        if boot.cfg.knobs.prefix_cache && device.dev.pool.geom.paged {
-            if let Some(t) = self.turns.queue.iter().find(|t| t.id == turn) {
-                if !t.prompt_ids.is_empty() {
-                    let page = device.dev.pool.geom.page.max(1);
-                    // **排队 turn 自己的会话锚点**：`idle_session_snap_anchors`
-                    // 明确排除 busy（active/queued）会话，旧实现这里只回
-                    // `snaps: Vec::new()` ⇒ 本请求自己的尾锚点在准入腾位时
-                    // 反而最先被逐。保护面必须含本会话全部现有布局键 +
-                    // tail_snap；KV 链与 GDN 边界同生共死。
-                    if let Some(s) = memory.bank.session_opt(t.session_id) {
-                        snaps.extend(s.msg_snap_keys.iter().flatten().copied());
-                        snaps.extend(s.tail_snap);
-                    }
-                    if let Some(first) = t.deletion.as_ref().and_then(|d| d.first()) {
-                        // **删图轮保护整条旧链**（2026-12-02 真机）：
-                        // leave-gap 的 PageMap 需要从根到旧尾的每一块，才能把
-                        // 删除点之后的后缀映射到新链。只保护“树命中前缀”时，
-                        // 首个缺块会把命中面截断（1846→1950→1958 前移），store
-                        // 随后把缺块后的旧段当冷缓存逐掉 ⇒ 缓存逐轮下滑、
-                        // 重算 25k+ token（15–30s）。
-                        //
-                        // `Protected.chains` 是**软保护**：允许 Host/Disk 降级，
-                        // 只有 Drop 阶段按内容底线拒绝 —— 不会把整链钉死在 GPU。
-                        let a = first.a;
-                        if a > 0 && a.is_multiple_of(page) {
-                            if let Some(s) = memory.bank.session_opt(t.session_id) {
-                                chains.extend(s.block_hashes.iter().copied());
-                            }
-                        }
-                    } else if t.positions_gap {
-                        // gapped 续写：共享树指纹是旧坐标，按同会话
-                        // `block_hashes` 的公共前缀保护（与 start 的
-                        // session-local fallback 同一份边界）。
-                        let common = memory
-                            .bank
-                            .session_opt(t.session_id)
-                            .map(|s| {
-                                s.tokens
-                                    .iter()
-                                    .zip(t.prompt_ids.iter())
-                                    .take_while(|(a, b)| a == b)
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        let n = memory
-                            .bank
-                            .session_opt(t.session_id)
-                            .map(|s| s.block_hashes.len())
-                            .unwrap_or(0)
-                            .min(common / page);
-                        if let Some(s) = memory.bank.session_opt(t.session_id) {
-                            chains.extend(s.block_hashes[..n].iter().copied());
-                        }
-                    } else {
-                        let tags = crate::img_evict::block_tags_pos(
-                            t.prompt_ids.len(),
-                            page,
-                            &t.img_spans,
-                            &t.positions,
-                        );
-                        let (hit, _) = memory.bank.match_prefix_tagged(&t.prompt_ids, &tags)?;
-                        let n = hit.matched_blocks.min(hit.hashes.len());
-                        chains.extend(hit.hashes[..n].iter().copied());
+    /// 收集 turn 账的**事实**（布局键/锚点）；不枚举保护 block。
+    fn protect_turn_facts(&self) -> (Vec<owl_store::ProtectTurnFact>, Vec<owl_store::ProtectTurnFact>) {
+        let active = self
+            .turns
+            .active
+            .iter()
+            .map(|a| owl_store::ProtectTurnFact {
+                session: a.session_id,
+                msg_snap_keys: a.msg_snap_keys.clone(),
+                last_snap: a.last_snap,
+                reuse_snap: a.reuse_snap,
+            })
+            .collect();
+        let queued = self
+            .turns
+            .queue
+            .iter()
+            .map(|t| owl_store::ProtectTurnFact {
+                session: t.session_id,
+                msg_snap_keys: t.msg_snap_keys.clone(),
+                last_snap: None,
+                reuse_snap: None,
+            })
+            .collect();
+        (active, queued)
+    }
+
+    /// 组装 `ProtectInput` 的事实部分；保护名单本身由 store 算。
+    fn protect_input<'a>(
+        &'a self,
+        page: usize,
+        prefix_cache: bool,
+        turn: Option<u64>,
+        tags: Option<&'a [owl_store::BlockTag]>,
+        need_why: Option<owl_store::NeedWhy>,
+    ) -> owl_store::ProtectInput<'a> {
+        let (active, queued) = self.protect_turn_facts();
+        let mut input = owl_store::ProtectInput {
+            page,
+            prefix_cache,
+            active,
+            queued,
+            queued_prompt: None,
+            extra_chains: Vec::new(),
+            extra_snaps: Vec::new(),
+            latest_snaps: false,
+            idle_snap_capacity: 0,
+            need_why,
+        };
+        if prefix_cache && page > 0 {
+            if let (Some(turn), Some(tags)) = (turn, tags) {
+                if let Some(t) = self.turns.queue.iter().find(|t| t.id == turn) {
+                    if !t.prompt_ids.is_empty() {
+                        let deletion_first_a =
+                            t.deletion.as_ref().and_then(|d| d.first()).map(|f| f.a);
+                        input.queued_prompt = Some(owl_store::ProtectPromptFact {
+                            session: t.session_id,
+                            prompt_ids: &t.prompt_ids,
+                            tags,
+                            positions_gap: t.positions_gap,
+                            deletion_first_a,
+                        });
                     }
                 }
             }
         }
-        snaps.sort_unstable();
-        snaps.dedup();
-        // **快照与边界 KV 同生共死**（2026-12-02 真机）：只保护快照键时，
-        // store 可以把它的边界 KV 块当冷缓存 Drop；下一轮整链命中缺这一块，
-        // image leave-gap 整条失效（缓存 80k → 55k，重算 25k+ token）。
-        // 保护边界块 = 允许 Host/Disk 降级，Drop 阶段不能越过它。
-        chains.extend(snaps.iter().map(|k| k.boundary()));
-        chains.sort_unstable();
-        chains.dedup();
-        // 会话级硬保护：由 store 的淘汰序直接排除（不只靠上面逐个键枚举）。
-        let mut active_sessions: Vec<u64> = self
-            .turns
-            .active
-            .iter()
-            .map(|a| a.session_id)
-            .chain(self.turns.queue.iter().map(|t| t.session_id))
-            .collect();
-        active_sessions.sort_unstable();
-        active_sessions.dedup();
-        Ok(owl_store::Protected { chains, snaps, active_sessions })
+        input
+    }
+
+    /// **准入/保洁的请求作用域保护面**：engine 只报事实，保护 block/snapshot
+    /// 名单由 store 的 `plan_protect` 决定。
+    pub(crate) fn admission_protect(
+        &self,
+        bank: &mut owl_store::Store,
+        page: usize,
+        prefix_cache: bool,
+        turn: u64,
+    ) -> Result<owl_store::Protected> {
+        let tags = if prefix_cache && page > 0 {
+            self.turns
+                .queue
+                .iter()
+                .find(|t| t.id == turn)
+                .filter(|t| !t.prompt_ids.is_empty())
+                .map(|t| {
+                    crate::img_evict::block_tags_pos(
+                        t.prompt_ids.len(),
+                        page,
+                        &t.img_spans,
+                        &t.positions,
+                    )
+                })
+        } else {
+            None
+        };
+        let tag_slice = tags.as_deref();
+        let input = self.protect_input(page, prefix_cache, Some(turn), tag_slice, None);
+        Ok(bank.plan_protect(&input)?)
+    }
+
+    /// **保洁面保护**（pool_housekeeping）：store 算保护名单，并自行追加
+    /// 最近/空闲锚点；engine 不 pin block。
+    pub(crate) fn housekeeping_protect(
+        &self,
+        bank: &mut owl_store::Store,
+        page: usize,
+        prefix_cache: bool,
+        turn: Option<u64>,
+        need_why: owl_store::NeedWhy,
+        extra_snaps: &[owl_store::SnapKey],
+        snap_capacity: usize,
+    ) -> Result<owl_store::Protected> {
+        let use_prefix = need_why != owl_store::NeedWhy::Idle;
+        let tags = if use_prefix && prefix_cache && page > 0 {
+            turn.and_then(|id| self.turns.queue.iter().find(|t| t.id == id))
+                .filter(|t| !t.prompt_ids.is_empty())
+                .map(|t| {
+                    crate::img_evict::block_tags_pos(
+                        t.prompt_ids.len(),
+                        page,
+                        &t.img_spans,
+                        &t.positions,
+                    )
+                })
+        } else {
+            None
+        };
+        let tag_slice = tags.as_deref();
+        let input = self.protect_input(
+            page,
+            prefix_cache,
+            if use_prefix { turn } else { None },
+            tag_slice,
+            Some(need_why),
+        );
+        Ok(bank.plan_housekeeping_protect(input, extra_snaps, snap_capacity)?)
+    }
+
+    /// **只保护当前 busy 会话事实 + 显式额外链/快照**（turn 启动/回灌面）。
+    pub(crate) fn busy_protect(
+        &self,
+        bank: &mut owl_store::Store,
+        extra_chains: &[owl_store::ChainHash],
+        extra_snaps: &[owl_store::SnapKey],
+    ) -> Result<owl_store::Protected> {
+        let (active, queued) = self.protect_turn_facts();
+        let input = owl_store::ProtectInput {
+            page: 0,
+            prefix_cache: false,
+            active,
+            queued,
+            queued_prompt: None,
+            extra_chains: extra_chains.to_vec(),
+            extra_snaps: extra_snaps.to_vec(),
+            latest_snaps: false,
+            idle_snap_capacity: 0,
+            need_why: None,
+        };
+        Ok(bank.plan_protect(&input)?)
+    }
+
+    /// 给 store 提供 turn 事实（用于 `protected_snaps_for_drop`）。
+    pub(crate) fn protect_turn_facts_for_store(
+        &self,
+    ) -> (Vec<owl_store::ProtectTurnFact>, Vec<owl_store::ProtectTurnFact>) {
+        self.protect_turn_facts()
     }
 }
 

@@ -1440,3 +1440,48 @@ fn plan_need_counts_spare_host_buffers_as_available() {
         "差额必须正好是空转的 4 块（旧口径会少算这 4 块）"
     );
 }
+
+/// **会话不是整包硬排除门**（2026-12-16 现场）：
+///
+/// 单会话请求旧链里，本次命中前缀之后仍有 stale tail。若按
+/// `Protected.active_sessions` 把该会话所有 KV 候选整包过滤，则会出现
+/// “完整预算欠 122 页 / 可驱逐字节 3.4GB / 候选 0 票”的假性 `回收不可执行`。
+/// store 必须按块级 `Protected.chains` 与槽引用 `refs` 决定能否过期：
+/// 保护前缀（这里 root）不动，前缀后的设备尾块可以下沉/驱逐。
+#[test]
+fn active_session_stale_tail_is_evictable_without_whole_session_veto() {
+    let mut r = rel(1);
+    let tokens: Vec<u32> = (5000..5128).collect(); // 4 个整块
+    let mut table = Vec::new();
+    r.ensure_for_len_unreserved(&mut table, 128).expect("块表");
+    r.register_chain_owned_tagged(&tokens, &table, 7, &[])
+        .expect("登记会话 7 的旧链");
+    r.release_table(&mut table).expect("归还块表");
+
+    let root = r.leg.tail_hash(&tokens, 1).expect("根块");
+    let tail = r.leg.tail_hash(&tokens, 4).expect("链尾");
+    let free = r.leg.slots_free();
+    assert_eq!(free, 60, "4 个设备块在驻留");
+
+    // 请求属于会话 7（在飞/排队），命中前缀只保护 root；尾段是 stale tail。
+    let protect = Protected {
+        chains: vec![root],
+        snaps: vec![],
+        active_sessions: vec![7],
+    };
+    let v = r
+        .plan_need(Need::kv(free + 1, NeedWhy::Admit), &protect)
+        .expect("计划");
+    assert!(
+        v.deny.is_none(),
+        "同一会话的未保护旧尾必须可回收，不能因 active_sessions 整包拒绝: {:?}",
+        v.deny
+    );
+    assert!(
+        v.out.iter().any(
+            |o| matches!(o, EvictOut::Kv { chain, sink: Sink::Host, .. } if *chain == tail)
+        ),
+        "应优先把未保护设备尾段下沉宿主（内容不丢）: {:?}",
+        v.out
+    );
+}

@@ -187,13 +187,32 @@ impl AgentSession {
         }
     }
 
-    /// 前缀守卫(S1):客户端全量重发的 prompt,其历史前缀是否与
+    /// 前缀守卫(S1):客户端全量重发的 prompt,其**上一轮 prompt 段**是否与
     /// `tokens` 逐 id 一致。true = 历史可作内容寻址的提示;false = 失配。
     ///
-    /// **不再把“历史长度”当“设备驻留长度”**：命中面由 store 内容树回答；
-    /// 本函数只回答历史是否连续，用于诊断/旧键降级。
+    /// **生成段不参与比对（2026-12-17 长任务 TTFT 定谳）**：客户端下一轮按
+    /// 文本模板重渲染 assistant/tool 消息，本服务存的是模型生成的原始 token；
+    /// 两者在生成尾段本来就允许不同。旧实现比较整条 `tokens`（含生成段），
+    /// 于是 pi/agent 工具回路每几轮就触发 `内容身份候选…历史失配` ⇒ 新建会话
+    /// ⇒ 丢掉会话尾快照 ⇒ 长上下文每轮按旧 History 边界（约 58k）重算 100k+
+    /// token，TTFT 30–45s。身份只需覆盖上一轮 **prompt 边界**（`prompt_boundary`）。
     pub fn guard(&self, prompt: &[u32]) -> bool {
-        prompt.len() >= self.tokens.len() && self.tokens == prompt[..self.tokens.len()]
+        let boundary = self.prompt_boundary.min(self.tokens.len());
+        if boundary == 0 {
+            return true; // 空账/已重置：全量 prefill
+        }
+        if prompt.len() < boundary {
+            return false;
+        }
+        // 接缝处允许 `MATCH_TAIL_TOLERANCE`（模板尾部/末尾 BPE 合并容差；
+        // 与 `SessionTable::match_prefix` 同一口径，避免同一对话因模板 3~4
+        // 枚 token 的差异被新会话化）。
+        let n = self.tokens[..boundary]
+            .iter()
+            .zip(prompt[..boundary].iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        n + super::MATCH_TAIL_TOLERANCE >= boundary
     }
 
     /// **上一轮 prompt 段的可见长度**（unpadded；内容身份的参考长度）。
