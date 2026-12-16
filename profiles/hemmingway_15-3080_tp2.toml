@@ -61,7 +61,7 @@ rep_penalty = 1.05
 # TP2 档：AWQ 目录里带 `model-mtp.safetensors`（MTP 头），但 MTP × TP
 # 分片尚未接线（装配期响亮拒：草稿几何必须来自未分片事实）⇒ 投机走
 # DFlash2 草稿（同架构 Qwen3.8-27B W4A16，靠 tp_draft 分片），与 3090 档同形。
-depth = 7
+depth = 6
 draft = "dflash2"
 draft_path = "../models/syvai/Qwen3.8-27B-DFlash2-W4A16"
 lookup = true
@@ -72,7 +72,7 @@ tp_draft = true
 [store.kv]
 # 20G 卡的取舍：FI 解码臂（图档）只支持 f16/fp8 池 ⇒ 用 fp8（不是 int8 池）。
 # 代价是 KV 每 token 翻倍，262144 装不下，ctx 收到 229376。
-kv_dtype = "fp8"
+kv_dtype = "int8"
 
 [store]
 vram_budget = 1.0
@@ -99,3 +99,8 @@ image_evict = true
 
 [cuda]
 capture_slab_mb = 80
+
+[kernel]
+decode_arm = "owlv2"
+verify_arm = "owlv2"
+prefill_shadow = false

@@ -66,3 +66,4 @@ experiments
 #   crates/models/src/layers/qwen4_qsa/{golden,kernel_case}.py
 crates/models/src/layers/qwen4_qsa/golden.json
 crates/models/src/layers/qwen4_qsa/kernel_case.json
+*.bin
