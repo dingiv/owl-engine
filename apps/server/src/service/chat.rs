@@ -698,7 +698,7 @@ pub(crate) async fn chat(
                 };
                 owl_shared::log_info!(
                     "chat",
-                    "turn {:?} 指标: ttft={}ms; prefill={}ms/{}tok={:.1}t/s; decode={}ms/{}tok={:.1}t/s; cache={}/{} ({:.1}%); spec rounds={} accepted={} al={:.2} deg={}/{}",
+                    "turn {:?} 指标: ttft={}ms; prefill={}ms/{}tok={:.1}t/s; decode={}ms/{}tok={:.1}t/s; cache={}/{} ({:.1}%); spec rounds={} accepted={} al={:.2}",
                     turn.map(|(_, t)| t),
                     ttft_ms,
                     stats.prefill_ms,
@@ -713,8 +713,6 @@ pub(crate) async fn chat(
                     stats.spec_rounds,
                     stats.spec_accepted,
                     stats.spec_al(),
-                    stats.spec_degraded_steps,
-                    stats.decode_tokens,
                 );
                 // G5②:结算诊断环(结构轨迹 + usage + 结局;与 wire 同一份账)
                 led.set_events(splitter.structural_trace());

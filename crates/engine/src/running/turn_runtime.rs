@@ -442,13 +442,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             spec_rounds: act.spec.spec_rounds,
             spec_accepted: act.spec.spec_accepted,
             spec_emitted: act.spec.spec_emitted,
-            spec_degraded_steps: act.spec.spec_degraded_steps,
         };
-        // B4 分母保鲜回写(下一 turn 种入;见 Engine::bare_cost_carry_ms)
-        self.device
-            .dev
-            .spec_rt
-            .set_carry(act.spec.bare_cost_ewma_ms, act.spec.bare_cost_ctx);
         // 取证(B6.3 后泄漏案):每 turn 设备余量打点(free 账由 cuda 侧 dtoh
         // 收割刷新;泄漏 = 线性下降)
         owl_shared::log_debug!(

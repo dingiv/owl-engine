@@ -1217,19 +1217,7 @@ impl<D: DeviceClient> Engine<D> {
             img_pads: turn.img_pads,
             vlm: None,
             vlm_peer: None,
-            spec: crate::turn::TurnSpecState {
-                // B4 分母**跨 turn 保鲜**(见 Engine::bare_cost_carry_ms);
-                // 其余 spec 态仍全零 = 生命周期收口纪律不动
-                bare_cost_ewma_ms: self.device.dev.spec_rt.carry().0,
-                bare_cost_ctx: self.device.dev.spec_rt.carry().1,
-                // 分母未测 ⇒ 本 turn 发播种裸步(见 TurnSpecState::bare_seed_left)
-                bare_seed_left: if self.device.dev.spec_rt.carry().0 > 0.0 {
-                    0
-                } else {
-                    crate::turn::SPEC_SEED_SAMPLES
-                },
-                ..Default::default()
-            },
+            spec: crate::turn::TurnSpecState::default(),
         });
         Ok(begin)
     }
@@ -3700,7 +3688,6 @@ impl<D: DeviceClient> Engine<D> {
         {
             for (i, a) in self.ingress.active_slice().iter().enumerate() {
                 if a.fed < a.prompt_ids.len()
-                    || a.spec.spec_degraded
                     || a.spec.adaptive_downshift
                     || spec_depths[i] != prod_depth
                 {
@@ -3892,10 +3879,7 @@ impl<D: DeviceClient> Engine<D> {
                 act.fed,
             )
         };
-        // B4 自适应降级(§6.24):降级态发裸 Decode(草稿池逐 token 同步);
-        // 每 probe_every 步发一轮真 SpecRound 探测(m≥1 → 解除降级,
-        // 见 execute_spec_round 尾态机)。非降级 = 原调度,零变化。
-        // B4 三态在 ActiveTurn.spec(turn 生命周期;2026-10-10 收口)
+        // 自适应 depth：降到浅档时只跑 depth_min；其余按位置档位。
         let active_depth = if self.device.dev.spec_rt.adaptive()
             && self.ingress.active_turn()?.spec.adaptive_downshift
         {
@@ -3915,75 +3899,8 @@ impl<D: DeviceClient> Engine<D> {
         // 草稿仍走既有 token 位置（只影响 AL，不影响 greedy 恒等）。
         let spec = if self.device.dev.spec_rt.depth() == 0 || remaining_out <= 1 {
             0
-        } else if !self.ingress.active_turn()?.spec.spec_degraded {
-            // **分母与 ctx 配对**(2026-10-17):裸步成本**并非** ctx 不变 ——
-            // 实测 24.1ms@pos564 → 41.7ms@32k(**+73%**);那条"±5%"的实测只
-            // 覆盖到 9k,2026-10-14 据此取消“ctx 换档作废分母”= 长 ctx 上分母
-            // 偏小 ⇒ 盈亏线偏高 ⇒ **把盈利档误降级**(32k:线 3.22 vs 真线 2.06,
-            // AL 2.25 ⇒ 实测 decode 24.5 t/s,而修后 38.0 t/s)。
-            // ⇒ **上行超 25% 即作废并重新播种**（播种 = 唯一实测重采路径）；
-            // **下行不作废**：真实比在各档实测都是 1.86–2.06，而 [`BREAK_EVEN_MIN`]
-            // = 2.0 的下限把它卡住 ⇒ 陈旧的大分母对判据无影响（少发无谓播种步）。
-            //
-            // 2026-11-12 冷启动 AL 立案：旧实现只有相对门、且播种中也会触发，
-            // 短 ctx 下 `48 → 62` 就已 +29% ⇒ 每 20–30 token 一次裸步，首 turn 的
-            // AL 被打穿（256 token 里 7 轮 m=0）。现在：相对门 + 绝对下限 +
-            // 播种中不重采（见 [`crate::exec::BARE_COST_CTX_MIN_GROWTH`]）。
-            {
-                let a = &mut self.ingress.active_spec_mut()?;
-                if crate::exec::bare_cost_rearm(
-                    pos,
-                    a.bare_cost_ctx,
-                    a.bare_cost_ewma_ms,
-                    a.bare_seed_left,
-                ) {
-                    a.bare_cost_ewma_ms = 0.0;
-                    a.bare_seed_left = crate::turn::SPEC_SEED_SAMPLES;
-                }
-            }
-            // **分母播种**：盈亏线的分母（裸步成本）只在降级期采样 ⇒ 新进程
-            // 首个窗口没分母（旧：兑底常量 2.5 ⇒ 长 ctx 误降级）。分母未测
-            // 时先跑 `SPEC_SEED_SAMPLES` 步裸 decode（合法产出）把它量出来。
-            //
-            // 2026-11-12：旧条件 `ewma <= 0` 让“已采 1 个样本就置了 ewma”
-            // 把第 2 个样本永久卡死（`SPEC_SEED_SAMPLES = 2` 名不副实）；
-            // 现在只看欠账（`left > 0`），两个样本背靠背采完，EWMA 自会
-            // 用 α 混合（phases 侧 `was_unmeasured` 只对第 1 个生效）。
-            let seed_due = self.ingress.active_turn()?.spec.bare_seed_left > 0;
-            if seed_due {
-                let a = &mut self.ingress.active_spec_mut()?;
-                a.bare_seed_left -= 1;
-                a.bare_seed_step = true;
-                // **裸步即作废预产草稿**（2026-11-12 冷启动 AL 立案）：
-                // 上一轮 ⑦ 的 `spec_drafts_host` 是按“本步做 verify”预产的
-                // （fp = 上一轮 pos+m+1）；本步改走播种裸 decode ⇒ 那个位置已被
-                // 裸步吃掉,下一轮再 `take()` 就是整体错位一格 ⇒ **必然 m=0**。
-                // 降级裸步 2026-11-03 已修同类（`degraded_now ⇒ 丢草稿`），
-                // 播种裸步当时漏了;真机签名 = `acquire src=stored` 后紧跟
-                // `m=0`、且下一轮满接受（一错即自愈）。
-                a.spec_drafts_host = None;
-                a.spec_q_host = None;
-                owl_shared::log_info!(
-                    "spec-seed",
-                    "分母未测 ⇒ 本步发播种裸 decode(还欠 {} 步)",
-                    a.bare_seed_left
-                );
-                0
-            } else {
-                active_depth
-            }
         } else {
-            let a = self.ingress.active_turn()?;
-            let due = crate::exec::degraded_probe_due(
-                a.spec.spec_steps_degraded,
-                a.spec.spec_probe_every,
-            );
-            if due {
-                self.ingress.active_spec_mut()?.spec_steps_degraded = 0;
-                active_depth
-            } else {
-                0
-            }
+            active_depth
         };
         // **本步执行者的行号**（F-16）：必须取 `turns.active()`（`executing` 选中
         // 的 turn），不能取 `active.first()` —— 合批档 + spec 时多活跃，轮转选中

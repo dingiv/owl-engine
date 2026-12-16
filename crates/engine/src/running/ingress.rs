@@ -500,10 +500,6 @@ impl Ingress {
         self.turns.active_mut()
     }
 
-    pub(crate) fn active_spec_mut(&mut self) -> Result<&mut crate::turn::TurnSpecState> {
-        Ok(&mut self.turns.active_mut()?.spec)
-    }
-
     pub(crate) fn active_id(&self, idx: usize) -> Option<u64> {
         self.turns.active.get(idx).map(|a| a.id)
     }

@@ -42,7 +42,9 @@ pub const CPU_BRIDGE_MAX_T: usize = 16;
 /// 每层 ~12 µs 全在 malloc/free 与清零上。现在这些缓冲跟层同寿，只增不减。
 #[derive(Default)]
 pub struct HostScratch {
-    /// 每专家 4 段 f32：gate 行 / up 行 / act / down 输出。
+    /// 每 entry 3 段 f32：gate 行 / up 行 / act。
+    /// down 输出直接写进层内 `host_parts`（publish 已给出 entry 行号），不再
+    /// 经本缓冲中转（省掉每层一次 `n × hidden` 拷贝；2026-12-21）。
     buf: Vec<f32>,
     /// x 的 int8 量化（1 行，cols = hidden）。
     xq: Option<QuantAct>,
@@ -170,6 +172,7 @@ pub struct CpuBridgeLayer {
     pub stat_p0_ns: AtomicU64,
     pub stat_mk1_ns: AtomicU64,
     pub stat_p1_ns: AtomicU64,
+    /// 旧 parts 拷贝计时；down 输出直接写入 `host_parts` 后恒 0（字段保留兼容构造点）。
     pub stat_parts_ns: AtomicU64,
     /// **prefill CPU share 共享缓冲**（None = 未开；prefill 仍走纯 GPU ring）。
     pub prefill: Option<Arc<PrefillShare>>,
@@ -256,7 +259,8 @@ impl CpuBridgeLayer {
     /// （1.9 ms/层）⇒ AL 只到 2.0、引擎一直“深饿 → 降级裸 decode”。现在只有一条路径。
     ///
     /// 三类缓冲跟层同寿（`HostScratch`）：`xq`（t 行 × hidden 量化）、`qa`（每 entry
-    /// 一行 down 输入）、`buf`（每 entry 的 gate/up/act/y 四段）。
+    /// 一行 down 输入）、`buf`（每 entry 的 gate/up/act 三段）；down 输出由
+    /// phase 1 直接写进 `self.host_parts[entry]`，省掉每层 `parts` 拷贝。
     fn consume_rows(
         &self,
         row_pool: &CpuRowPool,
@@ -267,9 +271,8 @@ impl CpuBridgeLayer {
         rows: &[u32],
         cpu_w: &[f32],
     ) -> Result<u32, String> {
-        /// 一个 CPU entry 的四段 scratch 偏移 + 权重描述（纯数据，无借用）。
+        /// 一个 CPU entry 的三段 scratch 偏移 + 输出行地址 + 权重描述（纯数据，无借用）。
         struct Work {
-            entry: usize,
             row: usize,
             mlp: ExpertMlpDesc,
             g: usize,
@@ -370,14 +373,21 @@ impl CpuBridgeLayer {
             .fetch_add(t_xq.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         let t_works = Instant::now();
-        // 每 entry 4 段（gate 行 / up 行 / act / down 输出）连续放在层内 scratch。
-        let per_entry = 3 * inter + h;
-        scratch.buf.resize(pick.len() * per_entry, 0.0f32);
+        // 每 entry 3 段（gate 行 / up 行 / act）连续放在层内 scratch；
+        // down 输出在 phase 1 直接写进 `host_parts[entry]`（不再中转/拷贝）。
+        let per_entry = 3 * inter;
+        let need_buf = pick.len() * per_entry;
+        // **只增不减**：各层 miss 数不同，旧形每层 shrink 后再 grow 会把整段
+        // f32 重新填 0（实际随后全被 worker 覆盖）。容量只增后热路径零清零。
+        if scratch.buf.len() < need_buf {
+            scratch.buf.resize(need_buf, 0.0f32);
+        }
         // 布局不变式：每个 entry 独占 `per_entry` 个 f32（g/inter + u/inter +
-        // act/inter + y/hidden），互相不交叠 —— 多个 worker 并行写的前提。
-        if scratch.buf.len() != pick.len() * per_entry {
+        // act/inter），互相不交叠 —— 多个 worker 并行写的前提；down 的输出
+        // 行互不交叠另由 `host_parts` 的 entry 下标保证。
+        if scratch.buf.len() < need_buf {
             return Err(format!(
-                "CPU bridge 层 {}: scratch.buf {} ≠ {}×{per_entry}",
+                "CPU bridge 层 {}: scratch.buf {} < {}×{per_entry}",
                 self.layer,
                 scratch.buf.len(),
                 pick.len()
@@ -392,13 +402,14 @@ impl CpuBridgeLayer {
                 .map_err(|err| format!("CPU bridge 层 {}: {err}", self.layer))?;
             let base = wi * per_entry;
             works.push(Work {
-                entry,
                 row,
                 mlp,
                 g: buf_ptr + base * 4,
                 u: buf_ptr + (base + inter) * 4,
                 act: buf_ptr + (base + 2 * inter) * 4,
-                y: buf_ptr + (base + 3 * inter) * 4,
+                // SAFETY: publish 写进的 entry ∈ [0,n)，n ≤ max_entries；pinned
+                // `host_parts` 长度 = max_entries × hidden，entry 行互不重叠。
+                y: self.host_parts + entry * h * 4,
             });
         }
         // expert id → 本轮 slot 下标（works 与 pick 同序）。
@@ -537,17 +548,8 @@ impl CpuBridgeLayer {
         self.stat_p1_ns
             .fetch_add(t_p1.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
-        let t_parts = Instant::now();
-        let parts =
-            unsafe { std::slice::from_raw_parts_mut(self.host_parts as *mut f32, n * self.hidden) };
-        for w in works.iter() {
-            let base = w.entry * h;
-            // SAFETY: y 是本节刚由 phase 1 写满的 scratch 段（h 个 f32）。
-            let y = unsafe { std::slice::from_raw_parts(w.y as *const f32, h) };
-            parts[base..base + h].copy_from_slice(y);
-        }
-        self.stat_parts_ns
-            .fetch_add(t_parts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // down 已由 phase 1 直接写进 `host_parts[entry]`（同一 pinned 段，
+        // 不再做逐行拷贝）；释放 scratch 后 fence 让 GPU wait 看到全部 CPU 写。
         drop(scratch);
         fence(Ordering::Release);
         Ok(target)
@@ -649,7 +651,12 @@ impl CpuBridgeLayer {
             .scratch
             .lock()
             .map_err(|_| format!("CPU prefill share 层 {}: scratch 锁中毒", self.layer))?;
-        scratch.buf.resize(p * 3 * inter, 0.0f32);
+        // 只增不减：P 随层/分块变化，shrink→grow 会每次把数 MB 的 f32 重填 0；
+        // 随后 worker 会把实际用到的 g/u/act 全写一遍，无需清零。
+        let need_buf = p * 3 * inter;
+        if scratch.buf.len() < need_buf {
+            scratch.buf.resize(need_buf, 0.0f32);
+        }
         if scratch.qa_x.len() < p * inter {
             scratch.qa_x.resize(p * inter, 0i8);
         }

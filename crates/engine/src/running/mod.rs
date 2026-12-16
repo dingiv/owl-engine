@@ -142,10 +142,6 @@ pub struct StepProbes {
     pub gdn_dump: bool,
     /// OWL_DEBUG(通用诊断:kv-dump/logits-dump/sample-dump)
     pub debug: bool,
-    /// B4:OWL_SPEC_DEGRADE_AFTER(m=0 连击降级阈值;0 = 禁用)
-    pub degrade_after: usize,
-    /// B4:OWL_SPEC_PROBE_EVERY(降级期探测周期 token 数,失败 ×2 退避)
-    pub probe_every: usize,
     /// GDN 分派门控打印(原 OWL_TRACE_GATE 层内直读 → ForwardCtx 注入)
     pub trace_gate: bool,
     /// E3 收编(原热路径散落 var_os;boot 解析一次):DFlash2 诊断/回退族
@@ -190,8 +186,6 @@ impl StepProbes {
             gdn_dump: p.gdn_dump,
             // 配置单源（F-03）：`[probes] debug`；不再读 `OWL_DEBUG`。
             debug: p.debug,
-            degrade_after: cfg.spec.degrade_after,
-            probe_every: cfg.spec.probe_every,
             trace_gate: p.trace_gate,
             dflash_probe: p.dflash_probe,
             draft_trace: p.draft_trace,

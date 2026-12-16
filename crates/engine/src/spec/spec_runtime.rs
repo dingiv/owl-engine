@@ -244,13 +244,6 @@ pub(crate) struct SpecRuntime {
     pub mem_dumped2: bool,
     /// propose hidden 落盘一次性门(同上)
     pub hid_dumped: bool,
-    /// B4 判据跨 turn 保鲜(2026-10-14):裸步成本 EWMA(ms)+ 其采样
-    /// ctx。**为什么必须跨 turn**:TurnSpecState 随 turn 销毁 ⇒ 每 turn
-    /// 起步分母 = 0 ⇒ 首个窗口只能用保守兜底线(2.5),在"真线 1.4 而
-    /// AL≈2"的域会误降级并抖动。带 ctx 保鲜后,同档续聊直接沿用真线。
-    pub carry_ms: f32,
-    /// B4 保鲜 ctx(pos;涨过 25% 即作废,换档后旧采样失真)
-    pub carry_ctx: usize,
     /// **请求关掉截断的一次性提示**(C3;每进程/rank 一次)
     ///
     /// 请求 `top_k >= 候选数(16..32) && top_p >= 1.0` 时,spec 的目标分布仍
@@ -258,14 +251,6 @@ pub(crate) struct SpecRuntime {
     /// (只影响极端尾部质量)。这是一条**已知口径差**,用一次性 WARN 让它可见,
     /// 而不是靠人回忆。
     pub q_cfg_warned: bool,
-    /// **最近一轮 spec 的全程耗时（ms）** —— 决策点用的轮成本口径。
-    ///
-    /// 为什么不能就地量：降级判决发生在 accept 之后、轮尾（fold / 边界快照 /
-    /// ⑦ propose）之前 ⇒ 就地量会**系统性少算 ~6 ms**（实测 22.3 vs 28.3），
-    /// 于是盈亏线偏低（22/19=1.16 被下限夹到 1.35，真值 28.3/19=1.49）⇒
-    /// 引擎以为投机比实际便宜 ⇒ 该降级时迟迟不降（创作档 65% 的轮白亏）。
-    /// 引擎级保鲜（跨 turn 不清零），轮尾写、下一轮决策点读（差一轮,无妨）。
-    pub(crate) last_round_ms: f32,
     /// **上一轮 propose 未被收割**（suffix 接管草稿时置位）。
     pub propose_unharvested: bool,
     /// **走格消融臂自检失败的一次性告警位**（`dflash_walk != conditional`）：
@@ -370,19 +355,6 @@ impl SpecRuntime {
         self.force_eager_fold
     }
 
-    pub(crate) fn last_round_ms(&self) -> f32 {
-        self.last_round_ms
-    }
-
-    pub(crate) fn carry(&self) -> (f32, usize) {
-        (self.carry_ms, self.carry_ctx)
-    }
-
-    pub(crate) fn set_carry(&mut self, ms: f32, ctx: usize) {
-        self.carry_ms = ms;
-        self.carry_ctx = ctx;
-    }
-
     pub(crate) fn rounds(&self) -> usize {
         self.stats.rounds
     }
@@ -395,9 +367,6 @@ impl SpecRuntime {
         self.force_eager_fold = on;
     }
 
-    pub(crate) fn set_last_round_ms(&mut self, ms: f32) {
-        self.last_round_ms = ms;
-    }
     pub(crate) fn q_host(&self) -> bool {
         self.q_host
     }
@@ -479,8 +448,8 @@ impl SpecRuntime {
         self.mem_dumped2 = true;
     }
 
-    /// 一轮 spec 的接受账 + 轮成本（合批轮由调用方传 None，不写成本）。
-    pub(crate) fn record_round(&mut self, m: usize, depth: usize, round_ms: Option<f32>) {
+    /// 一轮 spec 的接受账。
+    pub(crate) fn record_round(&mut self, m: usize, depth: usize) {
         self.stats.rounds += 1;
         self.stats.sum_m += m;
         if m == depth {
@@ -489,9 +458,6 @@ impl SpecRuntime {
             self.stats.zero += 1;
         } else {
             self.stats.partial += 1;
-        }
-        if let Some(ms) = round_ms {
-            self.last_round_ms = ms;
         }
     }
 }
@@ -1505,11 +1471,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         mem_dumped: false,
         mem_dumped2: false,
         hid_dumped: false,
-        // B4 分母跨 turn 保鲜(初值 0 = 未采样,首窗口用保守兜底线)
-        carry_ms: 0.0,
-        carry_ctx: 0,
         q_cfg_warned: false,
-        last_round_ms: 0.0,
         walk_warned: false,
         qwen4_mtp_pending: 0,
         qwen4_mtp_h: inp.qwen4_mtp_h,

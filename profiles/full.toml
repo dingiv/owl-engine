@@ -276,9 +276,6 @@ depth_switch_ctx = 49152
 adaptive_min_tpr = 3.0
 # TP 档放行投机
 tp_draft = false
-# m=0 连击降级阈值 / 探测窗口
-degrade_after = 6
-probe_every = 8
 
 # ---------------------------------------------------------------------------
 # [vision] —— 视觉

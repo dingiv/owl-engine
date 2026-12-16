@@ -326,7 +326,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             turn_idx,
             batch_w,
         } = p;
-        let degrade_on = degrade_accounting_on(batch_w);
         let prof = self.boot.probes.step_profile;
         let mut t_rollback = std::time::Duration::ZERO;
         let mut t_propose = t_drafts;
@@ -681,202 +680,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 t.adaptive_full_rounds = 0;
             }
         }
-        // B4 自适应降级态机(§6.24;草稿塔族专属 —— 同步机制走它的 encode)
-        // 2026-10-12 深夜重放 + 滚动 AL 窗口:连击 streak 会被"偶发 m=1"
-        // 破解(随机域 AL≈1.1 时 9.3 t/s 案),窗口均值 < 盈亏线即降级
-        // **相位细分（2026-12-12 拆账）**：accept 本体（采样/接受判定）到此为止
         mrec("spec.acc.acc", t_acc0.elapsed());
-        let t_book0 = std::time::Instant::now();
-        let degraded_now;
-        if degrade_on
-            && self.device.spec_rt().tap_count() > 0
-            && self.boot.probes.degrade_after > 0
-        {
-            let (degrade_after, probe_every0) =
-                (self.boot.probes.degrade_after, self.boot.probes.probe_every);
-            // **探测轮取证**(2026-11-03 立案):本轮进降级态 ⇒ 这一轮就是“反悔探测”。
-            // 若探测长期 m=0 而普通轮 AL 正常 ⇒ 探测路径本身坏了(草稿面/位置面)。
-            let was_probe = self.ingress.tspec_ref()?.spec_degraded;
-            // 轮成本口径的引擎级保鲜值（借用 `tspec()` 前取出，见下）
-            let last_round_ms = self.device.spec_rt().last_round_ms();
-            let probe_line = if was_probe {
-                Some(format!(
-                    "pos={pos} m={m} depth={depth} d={:?} ids={:?}",
-                    &drafts[..depth.min(drafts.len())],
-                    &ids[..(depth + 1).min(ids.len())]
-                ))
-            } else {
-                None
-            };
-            let spec = self.ingress.tspec()?;
-            if let Some(line) = probe_line {
-                // 探测轮取证(2026-11-03 立案面):降级期**唯一**能看见
-                // "草稿与当步目标对不对齐"的地方 —— 陈旧草稿 bug 就是靠
-                // 这行(d[i] 恒 ≠ ids[i]、却 ≈ ids[i-k])定谳的。
-                owl_shared::log_info!(
-                    "spec-probe",
-                    "探测轮(周期 {} tok)⇒ {}(明细 {line})",
-                    spec.spec_probe_every,
-                    if m > 0 {
-                        "命中,下一轮恢复 spec"
-                    } else {
-                        "未命中,继续裸 decode"
-                    }
-                );
-                owl_shared::log_debug!("spec-probe", "{line}");
-                mcnt("spec.probe.round", 1);
-                mcnt("spec.probe.accepted", m as u64);
-            }
-            // ── 本轮账分两条路：**探测轮只判恢复**（不累计窗口），
-            //    正常投机轮累计窗口 + 判降级。旧实现把探测轮也混进窗口 ⇒
-            //    窗口 AL 被降级期的少数探针稀释，判据两头失真。 ──
-            let (streak, probe_every) = crate::exec::spec_streak_step(
-                spec.spec_zero_streak,
-                was_probe,
-                spec.spec_probe_every,
-                m,
-                probe_every0,
-            );
-            let mut probe_next = probe_every;
-            // 滚动轮成本 ewma（动态盈亏线分子;α=0.15;emit 前 —— 轮尾
-            // tspec 可能已随 complete 消失,P0 同款）
-            //
-            // **口径修正（2026-11-03）**：本决策点在 accept 之后、轮尾之前，
-            // 就地量会少算 fold/边界快照/⑦propose（实测 22.3 vs 全程 28.3）
-            // ⇒ 盈亏线偏低 ⇒ 该降不降。改用引擎级保鲜的**上一轮全程**
-            // （`SpecRuntime::last_round_ms`；轮尾写入，见函数末）。
-            {
-                let rc = if last_round_ms > 0.0 {
-                    last_round_ms
-                } else {
-                    t_round.elapsed().as_secs_f32() * 1000.0
-                };
-                spec.round_cost_ewma_ms = if spec.round_cost_ewma_ms > 0.0 {
-                    spec.round_cost_ewma_ms * 0.85 + rc * 0.15
-                } else {
-                    rc
-                };
-            }
-            let break_even =
-                crate::exec::break_even_line(spec.round_cost_ewma_ms, spec.bare_cost_ewma_ms);
-            let mut degraded = spec.spec_degraded;
-            if was_probe {
-                // **降级态探测**：连续命中制（`spec_restore_verdict`）。
-                let (restore, hits) = crate::exec::spec_restore_verdict(m, spec.probe_hits);
-                spec.probe_hits = hits;
-                if restore {
-                    let line = crate::exec::break_even_text(break_even);
-                    owl_shared::log_info!(
-                        "spec-degrade",
-                        "探测命中 m={m}（连续命中 {}/{}）→ 恢复 spec（降级步 {} / 盈亏线 {line}）",
-                        if m >= crate::exec::RESTORE_DECISIVE_M {
-                            crate::exec::RESTORE_HITS
-                        } else {
-                            hits
-                        },
-                        crate::exec::RESTORE_HITS,
-                        spec.spec_degraded_steps
-                    );
-                    mcnt("spec.undegrad", 1);
-                    // 恢复即清窗口（旧账里还留着降级前的低 AL）
-                    spec.recent_rounds = 0;
-                    spec.recent_tokens = 0;
-                    spec.recent_ms = 0.0;
-                    spec.low_windows = 0;
-                    spec.spec_steps_degraded = 0;
-                    degraded = false;
-                } else {
-                    if m >= 1 {
-                        owl_shared::log_info!(
-                            "spec-probe",
-                            "探测小命中 m={m}（连续 {hits}/{}）⇒ 继续裸 decode（决定性命中 = m≥{}）",
-                            crate::exec::RESTORE_HITS,
-                            crate::exec::RESTORE_DECISIVE_M
-                        );
-                    }
-                    degraded = true;
-                }
-            } else {
-                // **正常投机轮**：窗口累计（16 轮或 600 ms 一窗）+ 经济性判决
-                spec.recent_rounds += 1;
-                spec.recent_tokens += (m + 1) as u32;
-                spec.recent_ms += if last_round_ms > 0.0 {
-                    last_round_ms
-                } else {
-                    t_round.elapsed().as_secs_f32() * 1000.0
-                };
-                let window_done = crate::exec::spec_window_done(spec.recent_rounds, spec.recent_ms);
-                let mut window_al = f32::NAN;
-                if window_done {
-                    window_al = spec.recent_tokens as f32 / spec.recent_rounds.max(1) as f32;
-                    let win_tps = spec.recent_tokens as f32 * 1000.0 / spec.recent_ms.max(1.0);
-                    let line = crate::exec::break_even_text(break_even);
-                    let deep =
-                        break_even.is_some_and(|l| window_al < l * crate::exec::DEGRADE_DEEP_RATIO);
-                    if break_even.is_some_and(|l| window_al < l) {
-                        owl_shared::log_info!(
-                            "spec-degrade",
-                            "窗口 AL={window_al:.2} vs 盈亏线 {line}（{};轮 {:.0}ms/裸 {:.0}ms;窗口吞吐 {win_tps:.1} tok/s）",
-                            if deep { "深饿" } else { "浅饿" },
-                            spec.round_cost_ewma_ms,
-                            spec.bare_cost_ewma_ms
-                        );
-                    }
-                    spec.recent_rounds = 0;
-                    spec.recent_tokens = 0;
-                    spec.recent_ms = 0.0;
-                }
-                let (win_degrade, low) = crate::exec::spec_degrade_verdict(
-                    window_done,
-                    window_al,
-                    break_even,
-                    spec.low_windows,
-                );
-                spec.low_windows = low;
-                // **连击捷径**（草稿系统性坏掉的保险）：连击达阈值 **且** 已有低窗
-                // **且** 当前部分窗 AL 也低于盈亏线 —— 连击只减半确认，不单独构成依据。
-                let al_partial = if spec.recent_rounds > 0 {
-                    spec.recent_tokens as f32 / spec.recent_rounds as f32
-                } else {
-                    f32::INFINITY
-                };
-                let streak_confirm = streak >= degrade_after
-                    && low >= 1
-                    && break_even.is_some_and(|l| al_partial < l);
-                if win_degrade || streak_confirm {
-                    let line = crate::exec::break_even_text(break_even);
-                    owl_shared::log_info!(
-                        "spec-degrade",
-                        "降级裸 decode（probe 每 {probe_every} tok）：连续低窗={low} 盈亏线={line} 因={} 窗口AL={window_al:.2} 连击={streak}",
-                        if win_degrade { "窗口经济性" } else { "连击+低窗佐证" }
-                    );
-                    mcnt("spec.degrade", 1);
-                    // 降级即丢草稿账（降级态不产草稿，留着会被很久之后的探测轮误用）
-                    spec.spec_drafts_host = None;
-                    spec.spec_steps_degraded = 0;
-                    spec.probe_hits = 0;
-                    spec.low_windows = 0;
-                    // **探测周期从 floor 起算**（必须是实测值 —— 旧转移函数在
-                    // 入降级时顺手写 floor;漏了它就沿用 turn 初值 0 ⇒
-                    // `steps >= 0` 恒真 ⇒ 每一步都当探测轮 = 降级根本站不住)
-                    probe_next = probe_every0;
-                    degraded = true;
-                }
-            }
-            spec.spec_zero_streak = streak;
-            spec.spec_degraded = degraded;
-            spec.spec_probe_every = probe_next;
-            // 滚动 AL gauge（窗口均值 ×100；/debug/metrics 一屏可见盈亏）
-            mcnt(
-                "spec.al.win",
-                u64::from(spec.recent_tokens * 100 / spec.recent_rounds.max(1)),
-            );
-            degraded_now = degraded;
-        } else {
-            degraded_now = self.ingress.tspec_ref()?.spec_degraded;
-        }
-        // **相位细分**：降级/AL/探测记账
-        mrec("spec.acc.book", t_book0.elapsed());
         mrec(
             if batch {
                 "spec.accept.batch"
@@ -959,7 +763,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // **族句柄**（Arc 副本：避免 `spec_rt` 的不可变借与下面 `&mut self` 打架）。
         // 骨架从这里起只认 `Drafter` 契约，不再分族。
         let drafter = self.device.spec_rt().drafter.clone();
-        let early_propose = if !round_done_early && !degraded_now {
+        let early_propose = if !round_done_early {
             match drafter.as_ref() {
                 None => None,
                 Some(d) => {
@@ -1226,10 +1030,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let act = self.ingress.active_turn()?;
             act.out.len().saturating_add(toks.len()) >= act.max_new
         };
-        // **降级态不产草稿**:本轮已判"裸 decode"(或继续保持降级)⇒ 草稿无人
-        // 消费(下一次探测在 8~64 步后),产了只会变成陈旧账(见 `acquire_drafts`
-        // 注)。恢复轮(`degraded_now = false`)照常产 —— 下一轮正好接上。
-        if !round_done && !degraded_now {
+        if !round_done {
             if early_drafts.is_none() {
                 // **一段式 propose**（首轮/图缺席/非两段式族）：族内自己决定
                 // 图桶还是 eager、要不要编码草稿 KV、要不要截断。
@@ -1266,7 +1067,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         // ⑧ 逐 token 发射(eos/预算;事件入队,pump 逐个出)
         let t_emit0 = std::time::Instant::now();
-        self.device.spec_dev_mut().spec_rt.record_round(m, depth, None);
+        self.device.spec_dev_mut().spec_rt.record_round(m, depth);
         // E4:m 直方图进 metrics(tag 有界 0..=7;/debug/metrics 直读,
         // 免日志 grep;AL 均值 = spec.accepted/spec.rounds 同源可算)
         mcnt(&format!("spec.m{m}"), 1);
@@ -1319,15 +1120,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         self.ingress.restore_events(merged);
         // E5-M5:spec 分相落账(/debug/metrics;与 spec_stats 同源双面)
         let t_all = t_round.elapsed();
-        // 轮成本口径的唯一真源（见 `SpecRuntime::last_round_ms` 注）。
-        // **C4**：合批轮不写（它含另一 turn 的 verify/finish）——否则 W1 下一轮
-        // 会读到膨胀值，且 A 离开后 B 的降级账被污染。
-        if degrade_on {
-            self.device
-                .spec_dev_mut()
-                .spec_rt
-                .set_last_round_ms(t_all.as_secs_f32() * 1000.0);
-        }
         // **口径修正（M5-c）**：`fin.tail` 此前又叫了一遍 `t_em0.elapsed()`（与
         // `fin.pre_emit` 恒等）⇒ 本来想看的"发射之后那一段"根本没量到。这里改成
         // 真正的尾部：emit 循环 + 事件合并（`t_emit0` 起）。
@@ -1367,12 +1159,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         mcnt("spec.tokens", (m + 1) as u64);
         mcnt("spec.accepted", m as u64);
         mcnt("spec.pos.last", (pos + m + 1) as u64);
-        if degraded_now {
-            mcnt("spec.deg.rounds", 1);
-            mrec("spec.round.deg", t_all);
-        } else {
-            mrec("spec.round.spec", t_all);
-        }
+        mrec("spec.round.spec", t_all);
         mrec(
             if batch {
                 "spec.finish.batch"
@@ -1382,8 +1169,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             t_finish0.elapsed(),
         );
         if prof {
-            owl_shared::log_info!("spec-prof", "pos={pos} total={t_all:?} verify={t_verify:?} rollback={t_rollback:?} propose={t_propose:?} snap={t_snap:?} m={m} deg={degraded_now}"
-            );
+            owl_shared::log_info!("spec-prof", "pos={pos} total={t_all:?} verify={t_verify:?} rollback={t_rollback:?} propose={t_propose:?} snap={t_snap:?} m={m}");
         }
         // **长上下文 decode 分相**（2026-11-29）：130K 后 decode 速度有台阶，
         // 每 64 轮打一行，分开看 verify / propose / rollback，避免只凭
@@ -1392,7 +1178,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             owl_shared::log_info!(
                 "decode-ctx",
-                "sid={sid:#x} pos={pos} round={} total={:.1}ms verify={:.1}ms propose={:.1}ms rollback={:.1}ms snap={:.1}ms m={m} emit={} batch_w={:?} deg={degraded_now}",
+                "sid={sid:#x} pos={pos} round={} total={:.1}ms verify={:.1}ms propose={:.1}ms rollback={:.1}ms snap={:.1}ms m={m} emit={} batch_w={:?}",
                 self.device.spec_rt().rounds(),
                 ms(t_all),
                 ms(t_verify),

@@ -297,8 +297,6 @@ pub struct TurnStats {
     pub spec_rounds: u64,
     pub spec_accepted: u64,
     pub spec_emitted: u64,
-    /// 本 turn 走**降级裸 decode** 的步数(诊断;>0 = 前端速度会掉档)
-    pub spec_degraded_steps: u64,
 }
 
 impl TurnStats {
@@ -507,66 +505,20 @@ pub(crate) struct TurnSpecState {
     /// 排第几"的名次统计，量产面不读。
     pub(crate) probe_vals: Vec<f32>,
     pub(crate) probe_cand: Vec<u32>,
-    /// B4:m=0 连击计数(成功轮归零)
-    pub(crate) spec_zero_streak: usize,
-    /// B4:降级态(true = 调度发裸 Decode;草稿池逐 token 同步)
-    pub(crate) spec_degraded: bool,
     /// 本 turn 的 spec 轮数 / 接受草稿数 / 发射 token 数(诊断账)。
     pub(crate) spec_rounds: u64,
     pub(crate) spec_accepted: u64,
     pub(crate) spec_emitted: u64,
-    /// B4:降级以来 decode 步数(探测周期判定;**探测时清零**)
-    pub(crate) spec_steps_degraded: usize,
-    /// B4:本 turn **累计**降级步数(turn 诊断账;不清零 —— 用来回答
-    /// "这一轮到底有几成 token 走了裸 decode")。
-    pub(crate) spec_degraded_steps: u64,
     /// **上一个 token 的发射时刻**（M5-d；ITL 锚点的唯一状态）。
     ///
     /// 为什么按 turn 存：投机轮里 token 是**突发**出的 —— 同轮内相邻 token 间隔是
     /// µs 级，跨轮才是"一轮时长"级。这两个群体必须分开统计（混在一起 p50 没有意义），
     /// 而"跨轮"那一刀要跨 `execute_spec_round` 调用 ⇒ 状态得落在 turn 上。
     pub(crate) last_emit_at: Option<std::time::Instant>,
-    /// B4:当前探测周期(失败 ×2 退避,上限 `DEGRADE_PROBE_MAX`)
-    pub(crate) spec_probe_every: usize,
-    /// B4 **连续低收益窗口数**(2026-11-03 确认制):一个窗口就降级 = 太敏感
-    /// (真机实测:健康档 AL 2.6 的 turn 里 `deg=3238/6445`)。降级需 2 个
-    /// **连续**饿窗口,或 1 个饿窗口 + 连击佐证。饿窗口清零。
-    pub(crate) low_windows: u8,
-    /// B4 降级态**连续探测命中数**(2026-11-03 第二版):旧实现一次
-    /// `m ≥ 1` 就恢复,而创作档 `P(m≥1)≈0.29` ⇒ 降级↔恢复振荡(实测 363 轮
-    /// 里 4 降 3 恢复)。恢复改为连续两次命中或一次决定性命中(m≥3)。
-    pub(crate) probe_hits: u8,
-    /// B4 滚动 AL 窗口(2026-10-12):轮数 / 产出 token 数 —— 连击 streak
-    /// 会被"偶发 m=1"破解(随机域 AL≈1.1 时 9.3 t/s 案),窗口均值
-    /// < 盈亏线(3.6 tok/轮)即降级,不看连击
-    pub(crate) recent_rounds: u32,
-    pub(crate) recent_tokens: u32,
-    /// B4 窗口内累计轮时(ms)—— ①**时间门**:超长轮下等满 16 轮太久
-    /// (44ms×16=0.7s、150ms×16=2.4s)②**绝对吞吐**读数(2026-10-14)
-    pub(crate) recent_ms: f32,
-    /// B4 分母(`bare_cost_ewma_ms`)采样时的 ctx(pos)—— ctx 涨过 25%
-    /// 即作废分母(换档后旧采样失真 = 判据偏软的主因,2026-10-14)
-    pub(crate) bare_cost_ctx: usize,
-    /// B4 动态盈亏线(2026-10-09):滚动轮成本 / 裸步成本 ewma(ms)。
-    /// 盈亏平衡 avg = round_cost/bare_cost(常数 1.2 曾远低于真线 ~4,
-    /// AL 1.2~4 区间亏本跑 spec = 9.4 t/s 案)
-    pub(crate) round_cost_ewma_ms: f32,
-    pub(crate) bare_cost_ewma_ms: f32,
-    /// B4 分母**播种**(2026-10-17):`bare_cost_ewma_ms` 未测时(新进程首个 turn,
-    /// 跨 turn 未保鲜过)先跑 [`SPEC_SEED_SAMPLES`](crate::turn::SPEC_SEED_SAMPLES) 步
-    /// **裸 decode** —— 合法产出、不回滚,只为让盈亏线的分母是**实测**而不是兜底
-    /// 常量(32k 实测:兜底 2.5 把 AL 2.25 的盈利档误判成亏本 ⇒ 整会话降级;
-    /// 见 `roadmap.local/26-10-17-verify核级账-投机盈亏线.md` §3)。
-    /// 非零 = 还欠的播种采样数
-    pub(crate) bare_seed_left: usize,
-    /// **本步是播种裸步**(scheduler 置 → `exec/phases.rs` 裸步臂消费清零)。
-    /// 与降级裸步分开计账:两者执行同构(都要同步草稿池 + 计时进分母),
-    /// 但播种步**不置** `spec_degraded`(会话仍是投机态)。
-    pub(crate) bare_seed_step: bool,
     /// prefill 末行 hidden(首轮 propose 的 anchor_hidden;消费后置 None)
     pub(crate) spec_seed_hidden: Option<Bytes>,
     /// 自适应 depth:本 turn 已观察的 spec 轮数/产出 token 数（滚动账；
-    /// 只服务 MTP adaptive，不与 B4 的 `recent_*` 混用）。
+    /// 只服务 MTP adaptive）。
     pub(crate) adaptive_rounds: u32,
     pub(crate) adaptive_tokens: u32,
     /// 自适应 depth:已决定降档（只降不升，避免抖动）。
@@ -578,11 +530,6 @@ pub(crate) struct TurnSpecState {
     /// 当前观察窗内**吃满 `depth_min`** 的轮数（升档判据的分子）。
     pub(crate) adaptive_full_rounds: u32,
 }
-
-/// 播种采样数(盈亏线分母;见 [`TurnSpecState::bare_seed_left`])。
-/// 2 个样本 ≈ 首次窗口前把分母定住(轮/裸 比在 32k 与 2.9k 都是 ~1.9-2.0,
-/// 逐步 jitter 由 α=0.15 的 EWMA 在后续降级期继续吸收)
-pub(crate) const SPEC_SEED_SAMPLES: usize = 2;
 
 /// turn 运行账(组合叶;Engine 持有)。字段 pub(crate) 供
 /// scheduler/exec 直读,turn 生命周期方法收拢在此。

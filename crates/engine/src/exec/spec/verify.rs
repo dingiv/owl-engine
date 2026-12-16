@@ -1317,19 +1317,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         depth: usize,
     ) -> Result<(Vec<u32>, std::time::Duration)> {
         let mut spent = std::time::Duration::ZERO;
-        // **降级态不许消费陈旧草稿**(2026-11-03 立案;`deg` 永不恢复的真凶):
-        //
-        // `spec_drafts_host` 是"**上一轮 ⑦** 为本轮预产的草稿"(位置 = 上一轮
-        // 结束时的 fed)。降级态只在 `probe_every` 步之后开一轮探测 —— 中间隔着
-        // 8~64 枚**裸 decode**,草稿早过期了;而旧实现在探测轮照旧 `take()` 它
-        // ⇒ 每轮都在拿 ~64 token 之前的预测去对现在的 target ⇒ 必然 m=0。
-        // 真机取证(双 3080 / 101k turn):降级 **53 次探测全部 m=0**、
-        // `spec.undegrad=0`、`deg=3238/6445`(一半的解码步永久裸跑)。
-        // ⇒ 降级态一律丢弃,改走下面的**当步 eager propose**。
-        let degraded_now = self.ingress.tspec_ref()?.spec_degraded;
-        if degraded_now {
-            self.ingress.tspec()?.spec_drafts_host = None;
-        }
         let drafts: Vec<u32> = if let Some(mut d) = self.ingress.tspec()?.spec_drafts_host.take() {
             // depth 联动截断(2026-10-09 depth=3 案):⑦ propose 恒产 7
             // 草稿,depth<7 时下轮 block=1+7 行装不进 T=depth+1 捕获图

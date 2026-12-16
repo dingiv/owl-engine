@@ -37,16 +37,6 @@ const SPEC_ADAPTIVE_WARMUP_ROUNDS: u32 = 8;
 ///
 /// ⚠️ **只裁提交/接受，不裁 verify 图**：verify 图与 FI plan 恒为 `K+1` 行
 /// （2026-10-25 P0 判例；图形状改小会复用满宽 CUDA graph 并自旋）。
-/// **C4（2026-11-28）**：只有单路/W1 轮才更新**轮成本降级账**。
-///
-/// 合批（W≥2）轮的轮成本包含 batch verify + 另一 turn 的 finish；若照常写入
-/// `round_cost_ewma`/`recent_ms`，盈亏线会被抬高 ⇒ 可能在 W2 下误降级；
-/// A 离开后 EWMA 仍高（α=0.15）⇒ B 恢复单流速度被延迟。合批轮的 AL 账
-/// （`m`/接受率）仍照记；只是**成本/降级窗口不记**，保持 per-turn 口径。
-fn degrade_accounting_on(batch_w: Option<usize>) -> bool {
-    batch_w.is_none_or(|w| w <= 1)
-}
-
 fn live_depth_for_budget(depth: usize, remaining: usize) -> usize {
     if remaining <= 1 {
         0
@@ -429,15 +419,6 @@ mod draft_probe_tests {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
-
-    /// C4：合批轮（W≥2）不得更新轮成本/降级窗口；W1/solo 必须更新。
-    #[test]
-    fn degrade_accounting_only_on_w1_or_solo() {
-        assert!(degrade_accounting_on(None), "solo 轮要记");
-        assert!(degrade_accounting_on(Some(1)), "W1 批轮要记");
-        assert!(!degrade_accounting_on(Some(2)), "W2 不得污染降级账");
-        assert!(!degrade_accounting_on(Some(4)), "W4 不得污染降级账");
-    }
 
     const W: u32 = SPEC_ADAPTIVE_WARMUP_ROUNDS;
     const DMIN: usize = 3;
