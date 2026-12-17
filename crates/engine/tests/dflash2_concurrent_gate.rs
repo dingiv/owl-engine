@@ -72,7 +72,7 @@ async fn drive_one(
             _ => {}
         }
     };
-    let toks = r.memory.session_token_ids(sid).expect("session 账");
+    let toks = r.session_token_ids(sid).expect("session 账");
     (toks[plen..].to_vec(), stats)
 }
 
@@ -129,8 +129,8 @@ fn dflash2_two_sessions_match_serial() {
         }
         let cst1 = cst1.expect("c1 stats");
         let cst2 = cst2.expect("c2 stats");
-        let c1 = r.memory.session_token_ids(sid1).expect("c1 账")[plen1..].to_vec();
-        let c2 = r.memory.session_token_ids(sid2).expect("c2 账")[plen2..].to_vec();
+        let c1 = r.session_token_ids(sid1).expect("c1 账")[plen1..].to_vec();
+        let c2 = r.session_token_ids(sid2).expect("c2 账")[plen2..].to_vec();
         let al = |st: &TurnStats| {
             if st.spec_rounds == 0 {
                 0.0

@@ -38,23 +38,17 @@
 // **对外路径一个字都没变**:下面的 `pub use` 把域内模块重新挂回 crate 根
 // —— 原来平铺时的 `crate::xxx` 与 `owl_engine::xxx` 全部继续有效。
 // 归拢是**物理整理**,不是接口改版。
-pub(crate) mod draft; // 草稿器族面(M1: MTP 与 DFlash 分道)
-pub(crate) mod exec;
+mod debug; // 诊断/取证:dump、探针、NaN 定位
 mod graph; // 图治理:plan(三态编排)+ fleet(图族账)
-mod io; // I/O 执行面(S1:store 只出计划,真正的 DMA/文件动作在这里)
-mod kernels; // 算子族装配参数下发(设备能力 ≠ 族装配)
-mod mem; // 内存/存储三层:StatePool / Store 钩子 / 磁盘执行面
+mod kvmem; // KVMem 选择层:覆盖探针 + B 轴运行态
+mod mem; // 内存/存储域:StatePool / Store 钩子 / 磁盘与快照编排
 mod parallel; // 并行域:TP2 双 rank 装配
-mod perf; // 诊断/取证:dump 路径唯一构造点
-mod ple_table_loader; // PLE 20GB host 表专用装载器(锚点账)
+mod ple; // PLE 大表装载 / host 表 / 每步运行态
+mod sampling; // host 采样器(裸 decode 与 spec 共用)
 mod sched; // 调度域(S0 决策半):词汇 / 政策 / 选择层 / 保洁账
-mod serve; // 请求面:Session → Turn → Step + 消息边界
-mod spec; // 投机解码运行域(轮内执行在 exec/)
-mod ttft_gate; // 首 token 门:按新增 token 预估期限,超时强停 prefill
-mod vision; // 视觉:VLM 请求态 / 塔输出缓存 / 图像段前缀删除 // 执行器(S0 决策/执行分离的**执行半**;本就在目录里)
-
-// 跨域叶子:greedy 与 spec 共用的 host 采样器(不属任何单域)
-pub(crate) mod sampler;
+mod spec; // 投机解码域:草稿族 + 轮机器 + lookup
+mod utils; // 通用小工具(I/O、转换、metrics、文本)
+mod vision; // 视觉:VLM 请求态 / 塔输出缓存 / 图像段前缀删除
 
 // 测试分层(test-architecture.md):单元测试走 cfg(test);
 // e2e 场景面(源文件里的 pub async fn,无 #[test])走 feature `e2e`,
@@ -73,29 +67,19 @@ pub mod tests_qwen4_pp;
 
 // ── 按原可见性把域内模块挂回根(旧路径兼容)──────────────────────────
 pub use graph::graph_plan;
-pub use mem::ple_host::PleHostTable;
-pub use serve::{session, turn};
+pub use ple::PleHostTable;
 
-pub(crate) use graph::graph_fleet;
-pub(crate) use kernels::kernel_cfg;
-pub(crate) use mem::{disk_io, host_runtime, state, store_hook};
-pub(crate) use parallel::tp;
-pub(crate) use perf::probe_dump;
-pub(crate) use sched::{housekeeping, sched_policy, scheduler, select};
-pub(crate) use serve::msg_boundary;
-pub(crate) use spec::{draft_ring, spec_runtime};
-pub(crate) use vision::{img_evict, vlm};
 
 // engine 门面(2026-10-01 拆分:原单文件 1782 行 → 六户;对外路径经
 // re-export 保持不变 —— owl_engine::{EngineBuilder, EngineConfig,
 // LoadedModel, ModelLoader, Engine})
-pub(crate) mod engine;
-pub(crate) mod loader;
-pub mod running;
+mod engine;
+mod loader;
 /// **引擎服务面**（init + 泵 + Send 句柄；2026-11-15 业务下沉 P1）
+pub use sched::turn;
 pub mod service;
 /// 诊断投影类型（`/debug/*` 的稳定形状；server 不认后端类型 —— P3）
-pub use service::diag::{launch_trace, BlockRow, LaunchRow, LaunchTrace};
+pub use service::{launch_trace, BlockRow, LaunchRow, LaunchTrace};
 /// **装载前预检**（`--check` 的检查点事实；2026-11-16 业务下沉 P2）
 pub mod preflight;
 
@@ -148,14 +132,15 @@ pub fn embed_plan_of(eq: owl_shared::config::EmbedQuant) -> Option<owl_models::m
     }
 }
 pub use graph_plan::{GraphPlan, GraphPlanDesc, PlanOutcome};
-pub use running::{DeviceSet, Engine, Ingress, Memory, Telemetry, TokenizeReply};
+pub use sched::turn::Ingress;
+pub use engine::{DeviceSet, Engine, Telemetry, TokenizeReply};
 pub use service::{
     BatchStatsSnapshot, BootSpec, Booted, DeviceOpts, DiagSnapshot, EngineClient, EngineService,
     QueueFacts, ServiceExit, StepGate, StreamEvent,
 };
-pub use session::{AgentSession, SessionAssets, SessionTable};
-pub use tp::{TpEngine, TpOpts, TpStaging};
-pub use turn::{TurnEvent, TurnImage, TurnOpts, TurnSampler, TurnSpec, TurnVideo};
+pub use owl_store::{AgentSession, SessionAssets, SessionTable};
+pub use parallel::{TpEngine, TpOpts, TpStaging};
+pub use sched::turn::{TurnEvent, TurnImage, TurnOpts, TurnSampler, TurnSpec, TurnVideo};
 
 /// **装载臂白名单**(2026-10-30 用户裁决:只吃预量化产物)。
 ///

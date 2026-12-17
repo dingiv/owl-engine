@@ -28,7 +28,7 @@ use owl_shared::config::TpCommMode;
 use crate::engine::{boot_rank, EngineBuilder, EngineConfig, RankDev};
 use crate::graph_plan::PlanOutcome;
 use crate::loader::LoadedModel;
-use crate::running::Engine;
+use crate::engine::Engine;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -529,7 +529,7 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
 
     /// **进执行态**(S4 ⑤-K3):rank0 束 = 主设备面,rank1 束 = `peer`
     /// (设备侧程序镜像目标);host 侧账本单一(tokenizer/会话/旋钮取 rank0)。
-    pub async fn run(self) -> Result<crate::running::Engine<DeviceHandle<D>>> {
+    pub async fn run(self) -> Result<crate::engine::Engine<DeviceHandle<D>>> {
         let boot = self.boot; // Copy:先取(下一行 `self.ranks` 会被 part-move)
         let mut it = self.ranks.into_iter();
         let r0 = it
@@ -1019,7 +1019,7 @@ async fn retire_rank(dev: &mut RankDev<DeviceHandle<GpuClient>>, tag: &str) -> O
 }
 
 /// 单 rank 的 staging 游标三元组(`(produced, consumed, err)`;见
-/// [`crate::running::DeviceSet::tp_staging_state`])。
+/// [`crate::engine::DeviceSet::tp_staging_state`])。
 async fn staging_state_of(dev: &mut RankDev<DeviceHandle<GpuClient>>) -> Result<(u64, u64, u32)> {
     let Some(tp) = dev.boot.tp.clone() else {
         return loud("TP staging: 无 TpCtx(装配路径错)");
@@ -1042,7 +1042,7 @@ async fn staging_state_of(dev: &mut RankDev<DeviceHandle<GpuClient>>) -> Result<
     ))
 }
 
-impl crate::running::DeviceSet<DeviceHandle<GpuClient>> {
+impl crate::engine::DeviceSet<DeviceHandle<GpuClient>> {
     /// **TP staging 游标三元组**(诊断出口;文档 §20.4 的工具口):
     /// `(rank0 的 (produced, consumed, err), rank1 的同款)`;单卡 = `None`。
     ///

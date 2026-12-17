@@ -130,7 +130,6 @@ async fn run_turn(
         }
     }
     let toks = r
-        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 账不在")))?;
     if toks.len() < prompt_len + max_new {

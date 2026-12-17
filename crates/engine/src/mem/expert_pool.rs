@@ -686,7 +686,7 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
         ("state", t_state),
         ("map", t_map),
     ] {
-        crate::exec::mrec(
+        crate::utils::mrec(
             &format!("loader.gguf.bank.{name}"),
             std::time::Duration::from_secs_f64(secs),
         );

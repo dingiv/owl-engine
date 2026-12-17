@@ -106,7 +106,7 @@ pub enum AdmissionRecoveryStage {
 impl Store {
     /// **准入恢复下一步**（唯一顺序产地）：`EvictThen` → 冷回收 →
     /// 单请求 ForceRebuild → 硬件容量拒；engine 只执行返回的阶段并回报事实。
-    pub fn plan_admission_recovery_stage(
+    pub(crate) fn plan_admission_recovery_stage(
         &self,
         plan: &crate::AdmissionPlan,
         facts: AdmissionRecoveryFacts,
@@ -210,14 +210,14 @@ impl Store {
             .rank_cold_sessions(&busy, protect_opt, page)
             .into_iter()
             .find(|r| r.has_device)?;
-        let protect_chains = (protect_session != 0)
-            .then(|| {
-                self.sessions
-                    .get(protect_session)
-                    .map(|s| s.block_hashes.clone())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let protect_chains = if protect_session != 0 {
+            self.sessions
+                .get(protect_session)
+                .map(|s| s.block_hashes.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(ColdReclaimStep::OffloadIdleTail {
             session: rank.session,
             max_blocks: short,

@@ -71,7 +71,7 @@ async fn drive(r: &mut Engine<owl_engine::GpuFace>, sid: u64, prompt: &str) -> V
             _ => {}
         }
     }
-    let toks = r.memory.session_token_ids(sid).expect("session 账");
+    let toks = r.session_token_ids(sid).expect("session 账");
     toks[plen..].to_vec()
 }
 
@@ -101,8 +101,8 @@ async fn drive_pair(
             _ => {}
         }
     }
-    let a = r.memory.session_token_ids(s1).expect("账1")[l1..].to_vec();
-    let b = r.memory.session_token_ids(s2).expect("账2")[l2..].to_vec();
+    let a = r.session_token_ids(s1).expect("账1")[l1..].to_vec();
+    let b = r.session_token_ids(s2).expect("账2")[l2..].to_vec();
     (a, b)
 }
 

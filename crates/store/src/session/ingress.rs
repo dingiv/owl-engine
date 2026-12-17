@@ -436,17 +436,29 @@ pub struct AdmissionRequest<'a> {
 }
 
 /// 请求准入钩子结果：store 算出的计划 + 同一份保护面。
-pub struct AdmissionDecision {
+pub(crate) struct AdmissionDecision {
     /// 准入 dry-run 计划。
-    pub plan: crate::AdmissionPlan,
+    pub(crate) plan: crate::AdmissionPlan,
     /// 本次计划使用的保护面（engine 执行 `EvictThen` 时必须原样复用）。
+    pub(crate) protect: crate::Protected,
+}
+
+/// **一次准入 step 的完整回执**：计划、保护面与下一步恢复阶段同源返回。
+///
+/// engine 只执行 `stage` 描述的动作并回报事实；重新问 store 得到下一步。
+pub struct AdmissionStep {
+    /// 当前账面下的准入 dry-run 计划。
+    pub plan: crate::AdmissionPlan,
+    /// 本次计划使用的保护面（执行 `EvictThen` 时必须原样复用）。
     pub protect: crate::Protected,
+    /// store 判的下一步：Done / EvictThen / ColdReclaim / ForceRebuild / RejectHardware。
+    pub stage: crate::AdmissionRecoveryStage,
 }
 
 impl Store {
     /// **请求准入钩子**：保护面与准入 dry-run 同源一次算完；engine 只消费
     /// 计划与保护面，不再自己拼保护名单或直接调 `core.plan_admission`。
-    pub fn plan_admission_for_request(
+    pub(crate) fn plan_admission_for_request(
         &self,
         req: AdmissionRequest<'_>,
     ) -> std::result::Result<AdmissionDecision, owl_iface::contract::ModelError> {
@@ -467,13 +479,74 @@ impl Store {
         )?;
         Ok(AdmissionDecision { plan, protect })
     }
+
+    /// **准入单入口**：计划/保护面/下一步恢复阶段一次返回，engine 不再
+    /// 分两次问 store，也不会把旧计划配新事实。
+    pub fn plan_admission_step(
+        &self,
+        req: AdmissionRequest<'_>,
+        facts: crate::AdmissionRecoveryFacts,
+    ) -> std::result::Result<AdmissionStep, owl_iface::contract::ModelError> {
+        let decision = self.plan_admission_for_request(req)?;
+        let stage = self.plan_admission_recovery_stage(&decision.plan, facts);
+        Ok(AdmissionStep {
+            plan: decision.plan,
+            protect: decision.protect,
+            stage,
+        })
+    }
+}
+
+/// **turn 起点前缀查询回执**：命中候选 + 复用面裁剪 + 状态域事实同源一次返回。
+pub struct TurnPrefixStartPlan {
+    /// 同会话/内容树命中的候选。
+    pub candidate: crate::SessionPrefixHit,
+    /// `reuse_face` 裁剪后的块数（末块对齐 + 快照在场 + 载体校验）。
+    pub reuse_blocks: usize,
+    /// 其中设备驻留的块数。
+    pub reuse_dev_blocks: usize,
+    /// 状态域是否无状态（纯 attention 模型）。
+    pub state_free: bool,
 }
 
 impl Store {
+    /// **turn 起点前缀查询**：候选 + 复用面裁剪一次完成；engine 不再分别
+    /// 调 `turn_prefix_candidate` 与 `reuse_face`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_turn_start_prefix(
+        &mut self,
+        session: u64,
+        turn_id: u64,
+        prompt_ids: &[u32],
+        img_spans: &[ImgSpan],
+        positions: &[Pos3],
+        positions_gap: bool,
+        page: usize,
+    ) -> std::result::Result<TurnPrefixStartPlan, owl_iface::contract::ModelError> {
+        let candidate = self.turn_prefix_candidate(
+            session,
+            turn_id,
+            prompt_ids,
+            img_spans,
+            positions,
+            positions_gap,
+            page,
+        )?;
+        let (reuse_blocks, reuse_dev_blocks) =
+            self.core
+                .reuse_face(&candidate.hit, &candidate.recall, prompt_ids.len(), page.max(1));
+        Ok(TurnPrefixStartPlan {
+            candidate,
+            reuse_blocks,
+            reuse_dev_blocks,
+            state_free: self.core.state_free(),
+        })
+    }
+
     /// **turn 前缀复用候选钩子**：engine 只给 prompt/位置/图像事实；
     /// store 自己算 tags/session_tags 并调用 `session_prefix_hit`。
     #[allow(clippy::too_many_arguments)] // 入口把参数事实与页宽显式传给 store
-    pub fn turn_prefix_candidate(
+    pub(crate) fn turn_prefix_candidate(
         &mut self,
         session: u64,
         turn_id: u64,

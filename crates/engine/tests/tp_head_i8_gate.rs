@@ -364,7 +364,7 @@ async fn run_arm(
                 _ => {}
             }
         }
-        let toks = r.memory.session_token_ids(sid).expect("会话账不在");
+        let toks = r.session_token_ids(sid).expect("会话账不在");
         out.push(toks[prompt_len..].to_vec());
         let ms = t_first
             .map(|t0| t_last.duration_since(t0).as_secs_f64() * 1e3 / (n_tok.max(1) as f64))

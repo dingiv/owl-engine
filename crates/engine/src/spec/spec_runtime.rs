@@ -16,8 +16,8 @@ use owl_shared::config::SpecDraft;
 use crate::Result;
 use owl_iface::contract::ModelError;
 
-use crate::exec::mtp_ring::MtpRingPlan;
-use crate::exec::mtp_window::MtpWindowCfg;
+use crate::spec::MtpRingPlan;
+use crate::spec::MtpWindowCfg;
 
 /// E5-M2b:spec 模式三态(C7 回退挂钩)。裁决在 boot:
 /// depth>0 且检查点有 mtp.* → Mtp;dumb 诊断位 → Dumb(哑草稿 =
@@ -36,11 +36,11 @@ pub(crate) enum SpecMode {
 /// **只允许本模块与 [`DraftHead`] 的实现匹配它**;全仓其它位置一律走
 /// trait 方法(族 = 数据 `family()`,族专面 = 显式下探 `as_dflash2()/as_mtp()`)。
 #[derive(Clone)]
-pub(crate) enum Drafter {
+pub(crate) enum DraftSource {
     Mtp(Arc<owl_models::layers::qwen35::mtp::MtpPredictor>),
     /// **Qwen4 内建 MTP**（`blk.40.nextn.*`，2026-12-13 W20）：草稿头住在主
     /// 模型里（`Qwen4Model.mtp`），本变体只持 `Arc<dyn CausalModel>` + 位数事实。
-    Qwen4Mtp(Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>),
+    Qwen4Mtp(Arc<crate::spec::Qwen4MtpDrafter>),
     DFlash2(Arc<owl_models::layers::dflash2::DFlash2Draft>),
 }
 
@@ -53,10 +53,10 @@ pub(crate) enum Drafter {
 /// 只会把编译期 match 换成运行期 downcast,**分支一个不减**。
 ///
 /// 真正共享的是**族判定 + 深度/几何/窗口这些事实**:这些方法把"是哪个族"
-/// 收敛到唯一一处 `match`(本文件),调用点不再出现 `Drafter::` 模式匹配;
+/// 收敛到唯一一处 `match`(本文件),调用点不再出现 `DraftSource::` 模式匹配;
 /// 族专面的调用必须在 `as_*()` 之后进行(拿不到 = 该族不适用,提前返回)。
 pub(crate) trait DraftHead {
-    /// 族(数据;不是 `Drafter` 变体本身)
+    /// 族(数据;不是 `DraftSource` 变体本身)
     fn family(&self) -> SpecMode;
     /// 族专面:DFlash2 的 Arc(propose 图闭包共享所有权用)
     fn dflash2_arc(&self) -> Option<Arc<owl_models::layers::dflash2::DFlash2Draft>> {
@@ -70,41 +70,41 @@ pub(crate) trait DraftHead {
     fn mtp_arc(&self) -> Option<Arc<owl_models::layers::qwen35::mtp::MtpPredictor>> {
         None
     }
-    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>> {
+    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::spec::Qwen4MtpDrafter>> {
         None
     }
 }
 
-impl DraftHead for Drafter {
+impl DraftHead for DraftSource {
     /// **全仓唯一的族匹配**。
     fn family(&self) -> SpecMode {
         match self {
-            Drafter::Mtp(_) | Drafter::Qwen4Mtp(_) => SpecMode::Mtp,
-            Drafter::DFlash2(_) => SpecMode::DFlash2,
+            DraftSource::Mtp(_) | DraftSource::Qwen4Mtp(_) => SpecMode::Mtp,
+            DraftSource::DFlash2(_) => SpecMode::DFlash2,
         }
     }
     fn dflash2_arc(&self) -> Option<Arc<owl_models::layers::dflash2::DFlash2Draft>> {
         match self {
-            Drafter::DFlash2(d) => Some(Arc::clone(d)),
-            Drafter::Mtp(_) | Drafter::Qwen4Mtp(_) => None,
+            DraftSource::DFlash2(d) => Some(Arc::clone(d)),
+            DraftSource::Mtp(_) | DraftSource::Qwen4Mtp(_) => None,
         }
     }
     fn as_mtp(&self) -> Option<&owl_models::layers::qwen35::mtp::MtpPredictor> {
         match self {
-            Drafter::Mtp(m) => Some(m),
-            Drafter::Qwen4Mtp(_) | Drafter::DFlash2(_) => None,
+            DraftSource::Mtp(m) => Some(m),
+            DraftSource::Qwen4Mtp(_) | DraftSource::DFlash2(_) => None,
         }
     }
     fn mtp_arc(&self) -> Option<Arc<owl_models::layers::qwen35::mtp::MtpPredictor>> {
         match self {
-            Drafter::Mtp(m) => Some(Arc::clone(m)),
-            Drafter::Qwen4Mtp(_) | Drafter::DFlash2(_) => None,
+            DraftSource::Mtp(m) => Some(Arc::clone(m)),
+            DraftSource::Qwen4Mtp(_) | DraftSource::DFlash2(_) => None,
         }
     }
-    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::draft::qwen4_mtp::Qwen4MtpDrafter>> {
+    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::spec::Qwen4MtpDrafter>> {
         match self {
-            Drafter::Qwen4Mtp(m) => Some(Arc::clone(m)),
-            Drafter::Mtp(_) | Drafter::DFlash2(_) => None,
+            DraftSource::Qwen4Mtp(m) => Some(Arc::clone(m)),
+            DraftSource::Mtp(_) | DraftSource::DFlash2(_) => None,
         }
     }
 }
@@ -123,32 +123,32 @@ pub(crate) struct SpecStats {
 /// pub(crate) 供 exec 热路径直读,复合逻辑做成方法。
 pub(crate) struct SpecRuntime {
     /// E5-M2:投机轮深(0 = 关;>0 = 每轮草稿数,调度发 SpecRound)
-    pub depth: usize,
+    pub(crate) depth: usize,
     /// E5-M2b:spec 模式三态(诊断面)
     #[allow(dead_code)] // 诊断面字段(写入后当前无读者;boot 裁决记录)
-    pub mode: SpecMode,
+    pub(crate) mode: SpecMode,
     /// 草稿头(Mtp/DFlash2;embed/lm_head 共享 target 不持有;Arc =
     /// propose 图闭包共享)
-    pub drafter: Option<Drafter>,
+    pub(crate) drafter: Option<DraftSource>,
     /// DFlash2 草稿 rope(θ 1e7;DFlash2 模式 Some)
-    pub draft_rope: Option<Arc<Rope>>,
+    pub(crate) draft_rope: Option<Arc<Rope>>,
     /// DFlash2 target taps 数(dflash 模式 = 5;其余 0)
-    pub dflash_tap_count: usize,
+    pub(crate) dflash_tap_count: usize,
     /// **DFlash2 taps 的 target 层号(0-based,升序)** —— 单一事实源:
     /// HF 草稿 = 家族常量 `[5,19,33,47,61]`;GGUF 草稿 = `dflash.target_layers - 1`
     /// (GGUF 侧是 1-based)。**禁止在调用点写死**:错一层 = AL 静默塌陷。
     /// 无 spec / 非 DFlash2 ⇒ 空。
-    pub dflash_tap_ids: std::sync::Arc<Vec<usize>>,
+    pub(crate) dflash_tap_ids: std::sync::Arc<Vec<usize>>,
     /// 噪声块 mask token(GGUF 草稿可能未导出 → 家族兜底,见 DraftSpec)
-    pub dflash_mask_token: u32,
+    pub(crate) dflash_mask_token: u32,
     /// **草稿池几何**(层数, hkv, hd;**分片后**;P2.1-b)—— 池分配/预算的单源。
     /// `None` = 非 DFlash2 档(池不分配)
-    pub draft_geom: Option<(usize, usize, usize)>,
+    pub(crate) draft_geom: Option<(usize, usize, usize)>,
     /// **草稿环窗口**(token;DFlash2 = 检查点 sliding_window / 配置覆盖)。
     /// 0 = 非 DFlash2。⚠️ 当前 main 的 NC ring 固定 2048（K15 前），
     /// 本字段保留给后续可配窗口；不要在热路径依赖它。
     #[allow(dead_code)]
-    pub draft_window: usize,
+    pub(crate) draft_window: usize,
     /// **草稿算子环境**(2026-10-19):池面之外的另一半几何事实 ——
     /// `head_dim`/`grp` 取**草稿自己的**(DFlash2 = 128 / hq÷hkv),其余字段
     /// (硬件档/池量化/分派旋钮)与引擎 env 同源。
@@ -157,16 +157,16 @@ pub(crate) struct SpecRuntime {
     /// 目标几何(hd=256);草稿的 `attn.naive_nc`(hd=**128**)若按目标几何解析,
     /// F16 变体在几何门响亮拒,BF16 变体的 ShapeFamily 曾过宽 ⇒ **静默按错几何**
     /// (2026-10-10 悬案的真因)。MTP/无草稿档 = 引擎 env(同一份)。
-    pub draft_env: owl_models::env::EnvProvider,
+    pub(crate) draft_env: owl_models::env::EnvProvider,
     /// 草稿**权重/激活/池**的 dtype(单源 `qwen35::draft_exec_dt` = 恒 BF16;
     /// F16 路在 propose 残差流上溢出 —— 定谳见该函数注)
-    pub draft_dt: owl_models::contract::Dtype,
+    pub(crate) draft_dt: owl_models::contract::Dtype,
     /// MTP 草稿注意力窗口(0 = full;仅 MTP 有消费者)
-    pub mtp_window: MtpWindowCfg,
+    pub(crate) mtp_window: MtpWindowCfg,
     /// MTP 草稿 KV 物理环(T5;None = 线性分配)
-    pub mtp_ring: Option<MtpRingPlan>,
+    pub(crate) mtp_ring: Option<MtpRingPlan>,
     /// 草稿链内容寻址复用（`[spec] mtp_chain_reuse`；false = 每会话重建整条链）
-    pub mtp_chain_reuse: bool,
+    pub(crate) mtp_chain_reuse: bool,
     /// 自适应 depth（MTP / DFlash2；`depth` = 上限，`depth_min` = 下限）。
     ///
     /// 两个消费面：①位置门（`depth_for_pos`，长 ctx 回 `depth_min`）；
@@ -175,256 +175,88 @@ pub(crate) struct SpecRuntime {
     /// `depth_candidates` 各捕一套，而 `propose` 的行宽恒等于 `spec.depth + 1`
     /// （`with_block_size(depth + 1)`，与 active depth 无关）⇒ 切档只换 verify/fold
     /// 的宽度，propose 图族不用多捕。
-    pub adaptive_depth: bool,
-    pub depth_min: usize,
-    pub depth_switch_ctx: usize,
+    pub(crate) adaptive_depth: bool,
+    pub(crate) depth_min: usize,
+    pub(crate) depth_switch_ctx: usize,
     /// **拉宽顶档**（长窗口；0 = 关）。拉宽发生在轮内 ⇒ 容量按 `depth_peak` 算。
-    pub depth_max: usize,
+    pub(crate) depth_max: usize,
     /// T1b 滚动降档门（tokens/round；仅 adaptive 生效）
-    pub adaptive_min_tpr: f32,
+    pub(crate) adaptive_min_tpr: f32,
     /// DFlash2 lookup-augmented drafting（LABD；仅 DFlash2）
-    pub lookup: bool,
-    pub lookup_nmin: usize,
-    pub lookup_nmax: usize,
-    pub lookup_nstrong: usize,
-    pub lookup_agree: usize,
+    pub(crate) lookup: bool,
+    pub(crate) lookup_nmin: usize,
+    pub(crate) lookup_nmax: usize,
+    pub(crate) lookup_nstrong: usize,
+    pub(crate) lookup_agree: usize,
     /// 拉宽（跳顶档）门槛；0 = 旧语义（需 `match_len >= depth_max`）
-    pub lookup_widen_min: usize,
+    pub(crate) lookup_widen_min: usize,
     /// **强后缀接管草稿头**（二选一档）：命中时跳过 DFlash2 收割面。
-    pub lookup_skip_propose: bool,
+    pub(crate) lookup_skip_propose: bool,
     /// DFlash2 选择器 walk 策略（AL 消融量具；缺省 conditional）
-    pub dflash_walk: owl_shared::config::DflashWalk,
+    pub(crate) dflash_walk: owl_shared::config::DflashWalk,
     /// **草稿 q 的 logit 缩放**（引擎常数 `DRAFT_Q_ALPHA`;1.0 = 原律）。
     /// 选择器边分过自信 ⇒ 乘 α 把 q 摊开,让拒绝采样拿到 `Σ min(p,q) > p(argmax)`。
-    pub q_alpha: f32,
+    pub(crate) q_alpha: f32,
     /// **草稿 q 的均匀地板**（引擎常数 `DRAFT_Q_FLOOR`;0 = 不加）。
-    pub q_floor: f32,
+    pub(crate) q_floor: f32,
     /// **是否启用 host 侧草稿 q**（引擎常数 `DRAFT_Q_HOST`;固定 true）。
-    pub q_host: bool,
+    pub(crate) q_host: bool,
     /// **[标定] q dump 路径**（`[probes] q_dump`;空 = 关）。
-    pub q_dump: String,
+    pub(crate) q_dump: String,
     /// spec 接受账(M2b 恒等门覆盖断言:三路 m 分布 + 账目闭合)
-    pub stats: SpecStats,
+    pub(crate) stats: SpecStats,
     /// taps/memory 探针落盘一次性门(OWL_DFLASH_PROBE;AL=0 排查)
     /// **批 verify 已被防呆门否决**（2026-11-25）：一旦实测两行组 taps 量级失衡，
     /// 本进程内永久放弃双 turn 合批（调度门据此不再发 `BatchSpec`）。
     /// 理由：缺陷是**结构性**的（第二行组残差污染），重试只会每轮多付一次 verify。
-    pub batch_verify_disabled: bool,
+    pub(crate) batch_verify_disabled: bool,
     /// **批 verify 防呆门的节流计数**（2026-11-28）：门是 D2H 读 64×rows 个
     /// float（0.28ms/轮）。缺陷是结构性的 ⇒ 首轮 + 每 4 轮抽检即可，无需每轮。
-    pub batch_gate_tick: u32,
+    pub(crate) batch_gate_tick: u32,
     /// **强制 eager fold**（fold 路径恒等门用；运行期可翻，便于单 boot A/B）。
-    pub force_eager_fold: bool,
+    pub(crate) force_eager_fold: bool,
     /// **双 turn 合批 spec 是否可用**（运行期；初值 = 编译期 `M2_BATCH_VERIFY`）。
     /// 单 boot A/B 让门能在一个进程里跑「合批开/关」四臂，不必重编。
-    pub batch_spec_enabled: bool,
-    pub mem_dumped: bool,
+    pub(crate) batch_spec_enabled: bool,
+    pub(crate) mem_dumped: bool,
     /// concat 父块落盘一次性门(同上)
-    pub mem_dumped2: bool,
+    pub(crate) mem_dumped2: bool,
     /// propose hidden 落盘一次性门(同上)
-    pub hid_dumped: bool,
+    pub(crate) hid_dumped: bool,
     /// **请求关掉截断的一次性提示**(C3;每进程/rank 一次)
     ///
     /// 请求 `top_k >= 候选数(16..32) && top_p >= 1.0` 时,spec 的目标分布仍
     /// 只能在设备 top-32 候选上成形,而裸 decode 走整词表 ⇒ 两条路"口径不同"
     /// (只影响极端尾部质量)。这是一条**已知口径差**,用一次性 WARN 让它可见,
     /// 而不是靠人回忆。
-    pub q_cfg_warned: bool,
+    pub(crate) q_cfg_warned: bool,
     /// **上一轮 propose 未被收割**（suffix 接管草稿时置位）。
-    pub propose_unharvested: bool,
+    pub(crate) propose_unharvested: bool,
     /// **走格消融臂自检失败的一次性告警位**（`dflash_walk != conditional`）：
     /// host 条件走格与设备 `sel` 对不上 ⇒ 该臂 AL 不可归因，只嚷一次。
-    pub walk_warned: bool,
+    pub(crate) walk_warned: bool,
     /// **本步发射的草稿步长**（Qwen4 MTP 图档；0 = 无待收割）。
     /// 发射置 t、读回清 0 —— 一次发射一次收割，防重复 launch 写花 KV。
-    pub qwen4_mtp_pending: usize,
+    pub(crate) qwen4_mtp_pending: usize,
     /// **Qwen4 MTP 的 `h` 出口宽度**（`hc*hidden`；0 = 本档不是 Qwen4 MTP）。
     ///
     /// 为什么要这一个数就够：Qwen4 的 MTP 头住在**主模型里**（`Qwen4Model.mtp`，
     /// GGUF 自带 `blk.40.nextn.*`），草稿面不另装检查点 ⇒ 引擎需要的只有
     /// 「图要开 `mtp_h` 输出槽、宽多少」这一个事实；其余几何/权重都在模型侧。
-    pub qwen4_mtp_h: usize,
+    pub(crate) qwen4_mtp_h: usize,
     /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；缺省 `auto`）。
-    pub mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
+    pub(crate) mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
     /// **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
     ///
-    /// 唯一消费者 = 草稿步的打分头（`draft::qwen4_mtp::draft_head_logits`）：
+    /// 唯一消费者 = 草稿步的打分头（`spec::native_mtp::draft_head_logits`）：
     /// 图档与 eager 路都从这一个事实取值（同一处判据，不设第二套规范）。
-    pub mtp_head_rows: usize,
+    pub(crate) mtp_head_rows: usize,
 }
 
 impl SpecRuntime {
-    /// 本档是不是 **Qwen4 内建 MTP**（`true` ⇒ 草稿器 = `Drafter::Qwen4Mtp`）。
+    /// 本档是不是 **Qwen4 内建 MTP**（`true` ⇒ 草稿器 = `DraftSource::Qwen4Mtp`）。
     pub(crate) fn is_qwen4_mtp(&self) -> bool {
         self.qwen4_mtp_h > 0
-    }
-
-    /// `mtp_h` 的列宽（`hc*hidden`；0 = 本档无此出口）。
-    pub(crate) fn qwen4_mtp_h_cols(&self) -> usize {
-        self.qwen4_mtp_h
-    }
-
-    /// 草稿头子集档（`[spec] mtp_draft_vocab`；唯一消费者 = boot 的
-    /// `build_draft_head_subset`）。
-    pub(crate) fn mtp_draft_vocab(&self) -> owl_shared::config::MtpDraftVocab {
-        self.mtp_draft_vocab
-    }
-
-    /// **草稿打分头的前缀行数上限**（0 = 全表；唯一消费者 =
-    /// `draft::qwen4_mtp::draft_head_logits`，图档与 eager 路同源）。
-    pub(crate) fn mtp_head_rows(&self) -> usize {
-        self.mtp_head_rows
-    }
-}
-
-impl SpecRuntime {
-    pub(crate) fn depth(&self) -> usize {
-        self.depth
-    }
-
-    pub(crate) fn depth_min(&self) -> usize {
-        self.depth_min
-    }
-
-    pub(crate) fn adaptive(&self) -> bool {
-        self.adaptive_depth
-    }
-
-    pub(crate) fn tap_count(&self) -> usize {
-        self.dflash_tap_count
-    }
-
-    /// **上一轮 propose 图未被收割**（suffix 接管档）：下一轮
-    /// `stage_propose_taps` 覆写输入槽之前必须先等它跑完（跨 face 无隐式顺序）。
-    pub(crate) fn mark_propose_unharvested(&mut self) {
-        self.propose_unharvested = true;
-    }
-
-    /// 取走并清零「未收割」标记（一次性；stage 处消费）。
-    pub(crate) fn take_propose_unharvested(&mut self) -> bool {
-        std::mem::take(&mut self.propose_unharvested)
-    }
-
-    pub(crate) fn mode(&self) -> SpecMode {
-        self.mode
-    }
-
-    pub(crate) fn walk(&self) -> owl_shared::config::DflashWalk {
-        self.dflash_walk
-    }
-
-    pub(crate) fn draft_env(&self) -> owl_models::env::EnvProvider {
-        self.draft_env
-    }
-
-    pub(crate) fn mtp_window(&self) -> MtpWindowCfg {
-        self.mtp_window
-    }
-
-    pub(crate) fn mtp_ring(&self) -> Option<MtpRingPlan> {
-        self.mtp_ring
-    }
-
-    /// 草稿链内容寻址复用（缺省 true；A/B 与回退面）。
-    pub(crate) fn mtp_chain_reuse(&self) -> bool {
-        self.mtp_chain_reuse
-    }
-
-    pub(crate) fn force_eager_fold(&self) -> bool {
-        self.force_eager_fold
-    }
-
-    pub(crate) fn rounds(&self) -> usize {
-        self.stats.rounds
-    }
-    #[cfg(test)]
-    pub(crate) fn set_depth(&mut self, depth: usize) {
-        self.depth = depth;
-    }
-
-    pub(crate) fn set_force_eager_fold(&mut self, on: bool) {
-        self.force_eager_fold = on;
-    }
-
-    pub(crate) fn q_host(&self) -> bool {
-        self.q_host
-    }
-
-    pub(crate) fn q_alpha(&self) -> f32 {
-        self.q_alpha
-    }
-
-    pub(crate) fn q_floor(&self) -> f32 {
-        self.q_floor
-    }
-
-    pub(crate) fn mask_token(&self) -> u32 {
-        self.dflash_mask_token
-    }
-
-    pub(crate) fn q_cfg_warned(&self) -> bool {
-        self.q_cfg_warned
-    }
-
-    pub(crate) fn mark_q_cfg_warned(&mut self) {
-        self.q_cfg_warned = true;
-    }
-
-    pub(crate) fn walk_warned(&self) -> bool {
-        self.walk_warned
-    }
-
-    pub(crate) fn mark_walk_warned(&mut self) {
-        self.walk_warned = true;
-    }
-
-    pub(crate) fn hid_dumped(&self) -> bool {
-        self.hid_dumped
-    }
-
-    pub(crate) fn mark_hid_dumped(&mut self) {
-        self.hid_dumped = true;
-    }
-
-    pub(crate) fn next_batch_gate_tick(&mut self) -> u32 {
-        self.batch_gate_tick = self.batch_gate_tick.wrapping_add(1);
-        self.batch_gate_tick
-    }
-
-    pub(crate) fn batch_verify_disabled(&self) -> bool {
-        self.batch_verify_disabled
-    }
-
-    pub(crate) fn disable_batch_verify(&mut self) {
-        self.batch_verify_disabled = true;
-    }
-
-    pub(crate) fn reset_batch_gate(&mut self) {
-        self.batch_verify_disabled = false;
-        self.batch_gate_tick = 0;
-    }
-    pub(crate) fn batch_spec_enabled(&self) -> bool {
-        self.batch_spec_enabled
-    }
-
-    pub(crate) fn set_batch_spec_enabled(&mut self, on: bool) {
-        self.batch_spec_enabled = on;
-    }
-
-    pub(crate) fn mem_dumped(&self) -> bool {
-        self.mem_dumped
-    }
-
-    pub(crate) fn mark_mem_dumped(&mut self) {
-        self.mem_dumped = true;
-    }
-
-    pub(crate) fn mem_dumped2(&self) -> bool {
-        self.mem_dumped2
-    }
-
-    pub(crate) fn mark_mem_dumped2(&mut self) {
-        self.mem_dumped2 = true;
     }
 
     /// 一轮 spec 的接受账。
@@ -442,11 +274,6 @@ impl SpecRuntime {
 }
 
 impl SpecRuntime {
-    /// 本档需要预捕获的 depth 列表（升序；无自适应 = 单档）。
-    pub(crate) fn depth_max(&self) -> usize {
-        self.depth_max
-    }
-
     /// **窗口峰值** = `max(depth, depth_max)`：容量面（块表/准入/ctx 地板）一律按它算
     pub(crate) fn depth_peak(&self) -> usize {
         self.depth.max(self.depth_max)
@@ -524,7 +351,7 @@ pub(crate) struct SpecBootInput<'a> {
     /// （depth + verify 图 + 自己的 step 表），**不持草稿器** ——
     /// 草稿/head/接受都在末段。置 true 时：`blk.N.nextn.*` 缺失不拒
     /// （首段本来就不建 MTP），`drafter = None`，depth 照留
-    /// （否则调度面 `spec_rt.depth()==0` ⇒ 静默回落普通 decode）。
+    /// （否则调度面 `spec_rt.depth==0` ⇒ 静默回落普通 decode）。
     pub(crate) staged_first: bool,
     /// 草稿族(auto/mtp/dflash2;配置显式选择)
     pub(crate) family: SpecDraft,
@@ -930,12 +757,12 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // **Qwen4 内建 MTP 的 depth 上限**（2026-12-13）：一条压缩组 = 4 步链，
     // 再深每轮至少跳一步且 verify 成本继续线性涨 ⇒ depth>4 = boot 拒
     // （不是运行期才发现：图桶只捕到 t = MAX_DEPTH+1）。
-    if mode == SpecMode::Mtp && inp.qwen4_mtp_h > 0 && depth > crate::state::QWEN4_MTP_MAX_DEPTH {
+    if mode == SpecMode::Mtp && inp.qwen4_mtp_h > 0 && depth > crate::mem::QWEN4_MTP_MAX_DEPTH {
         return Err(ModelError::Msg(format!(
             "[spec] depth={depth} 超过 Qwen4 MTP 上限 {}（图桶只捕到 t = {}；见 \
              `state::QWEN4_MTP_MAX_DEPTH`）",
-            crate::state::QWEN4_MTP_MAX_DEPTH,
-            crate::state::QWEN4_MTP_MAX_DEPTH + 1
+            crate::mem::QWEN4_MTP_MAX_DEPTH,
+            crate::mem::QWEN4_MTP_MAX_DEPTH + 1
         )));
     }
     if mtp_window.active() {
@@ -1063,13 +890,13 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     }
                 );
                 let model = std::sync::Arc::clone(inp.model);
-                let d = crate::draft::qwen4_mtp::Qwen4MtpDrafter::new(model, inp.qwen4_mtp_h)?;
+                let d = crate::spec::Qwen4MtpDrafter::new(model, inp.qwen4_mtp_h)?;
                 owl_shared::log_info!(
                     "boot",
                     "Qwen4 MTP 草稿头（内建 blk.nextn；h 出口 {} 列；spec depth={depth}）",
                     inp.qwen4_mtp_h
                 );
-                Some(Drafter::Qwen4Mtp(std::sync::Arc::new(d)))
+                Some(DraftSource::Qwen4Mtp(std::sync::Arc::new(d)))
             } else {
                 let dir = inp.mtp_dir.ok_or_else(|| ModelError::EngineInvariant {
                     what: "Mtp 模式缺 mtp_dir(模式裁决与输入不一致)".into(),
@@ -1151,7 +978,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     if is_gguf { "GGUF" } else { "HF/AWQ" },
                     if native_blocks { "原生块" } else { "F16" }
                 );
-                Some(Drafter::Mtp(Arc::new(mtp)))
+                Some(DraftSource::Mtp(Arc::new(mtp)))
             }
         }
         SpecMode::DFlash2 => {
@@ -1215,7 +1042,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     "DFlash2 GGUF 草稿装载(depth={depth};块字节驻留 + 码本反量化) {:.2}s",
                     t_draft.elapsed().as_secs_f32()
                 );
-                Some(Drafter::DFlash2(Arc::new(
+                Some(DraftSource::DFlash2(Arc::new(
                     d2.with_ring_cap(dflash_ring_cap).with_block_size(depth + 1),
                 )))
             } else {
@@ -1268,7 +1095,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     "DFlash2 草稿装载(depth={depth};1.92B BF16 激活,sglang 对齐) {:.2}s",
                     t_draft.elapsed().as_secs_f32()
                 );
-                Some(Drafter::DFlash2(Arc::new(
+                Some(DraftSource::DFlash2(Arc::new(
                     d2.with_ring_cap(dflash_ring_cap).with_block_size(depth + 1),
                 )))
             }
@@ -1447,7 +1274,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         batch_verify_disabled: false,
         batch_gate_tick: 0,
         force_eager_fold: false,
-        batch_spec_enabled: crate::state::M2_BATCH_VERIFY,
+        batch_spec_enabled: crate::mem::M2_BATCH_VERIFY,
         mem_dumped: false,
         mem_dumped2: false,
         hid_dumped: false,

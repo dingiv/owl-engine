@@ -44,13 +44,13 @@
 //!
 //! 只做 **host 纯函数**(零设备 IO、零 store 访问):段 discovery、pad 律、
 //! 删除识别、位置同移自证。动手(取链 / 拼接 / 位置账 / 盘层收尾)在
-//! [`crate::scheduler`] 与 `running::Memory::execute_snap_disk_ops`。
+//! [`crate::scheduler`] 与 `Engine::execute_snap_disk_ops`。
 
 use owl_models::layers::mrope::MropeCfg;
 use owl_models::layers::vision::GridThw;
 
 /// 图像段/位置账类型已随会话账下沉 `owl-store::session`（2026-11-15）；
-/// 这里保留 `crate::img_evict::{ImgSpan, Pos3}` 路径兼容。
+/// 这里保留 `crate::vision::{ImgSpan, Pos3}` 路径兼容。
 pub use owl_store::{ImgSpan, Pos3};
 
 /// pad 律的产物:整条序列 + 每段的坐标账 + **全部 pad 区间**(padded 坐标,
@@ -63,7 +63,7 @@ pub struct PaddedSeq {
 }
 
 /// 图像段/leave-gap 页映射类型已下沉 `owl-store`（准入/保护面与 engine 共用同一把尺子）。
-/// 这里保留 `crate::img_evict::{TextDelete, GapPageLayout, GapRestore, layout_multi_delete}` 路径兼容。
+/// 这里保留 `crate::vision::{TextDelete, GapPageLayout, GapRestore, layout_multi_delete}` 路径兼容。
 #[allow(unused_imports)]
 pub use owl_store::{layout_multi_delete, GapPageLayout, GapRestore, TextDelete};
 

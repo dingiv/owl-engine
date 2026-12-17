@@ -49,8 +49,8 @@ mod reclaim;
 mod sessions;
 mod snap_layout;
 pub use ingress::{
-    AdmissionDecision, AdmissionRequest, IdleSessionHit, IdleSessionLookup, RequestDeletionFact,
-    RequestPrefixFacts, RequestPrefixPlan,
+    AdmissionRequest, AdmissionStep, IdleSessionHit, IdleSessionLookup, RequestDeletionFact,
+    RequestPrefixFacts, RequestPrefixPlan, TurnPrefixStartPlan,
 };
 pub use leave_gap::{layout_multi_delete, GapPageLayout, GapRestore, TextDelete};
 pub use reclaim::{
@@ -416,8 +416,6 @@ pub struct Store {
     /// 关着 ⇒ 会话永不复用（HTTP 无状态档）⇒ 临时会话的草稿链 turn 末即还
     /// （单链容量的 MTP 页池不容许死链堆积，见 §41.7）。
     prefix_reuse: bool,
-    /// **每段每页字节**（PP；空 = 单段）。只读诊断面（见 [`BankPlan`]）。
-    stage_block_bytes: Vec<usize>,
     /// **MoE 专家分布账**（None = 本档没有 paged 专家 / 尚未 `moe_init`）。
     ///
     /// 与 KV 池同一本账房的意义：换页要和 KV/快照抢同一张卡、同一份宿主预算，
@@ -469,11 +467,6 @@ fn check_stage_accounting(plan: &BankPlan) -> Result<()> {
 }
 
 impl Store {
-    /// **每段每页字节**（PP；单段/TP = 空）。诊断/预算口径（见 [`BankPlan`]）。
-    pub fn stage_block_bytes(&self) -> &[usize] {
-        &self.stage_block_bytes
-    }
-
     /// **按槽位补丁修改 target 块表**（stage-in / offload 回滚的唯一入口）。
     ///
     /// 所有下标/槽号先全量校验，再统一写入；失败不留半截表。占位槽
@@ -596,7 +589,7 @@ impl Store {
 
     /// 同会话前缀查询（`touch=true` 刷新树 LRU 并记命中；`false` 为 plan 纯查询）。
     #[allow(clippy::too_many_arguments)]
-    pub fn session_prefix_hit(
+    pub(crate) fn session_prefix_hit(
         &mut self,
         sid: u64,
         prompt: &[u32],
@@ -1317,7 +1310,6 @@ impl Store {
             core,
             paged: plan.paged,
             prefix_reuse: plan.prefix_cache,
-            stage_block_bytes: plan.stage_block_bytes,
             moe: None,
             moe_audit: None,
         })

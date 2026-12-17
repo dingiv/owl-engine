@@ -87,7 +87,6 @@ async fn first_logits(
         }
     }
     let toks = running
-        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg("会话账不在".into()))?;
     let gen = &toks[prompt_len..];

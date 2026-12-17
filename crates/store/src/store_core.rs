@@ -46,7 +46,10 @@ mod snapshot;
 pub use admission_store::AdmissionStore;
 pub use disk_store::DiskStore;
 pub use snapshot::SnapshotStore;
-pub use state::{SnapAssetDrop, SnapDropPlan, SnapRelease};
+pub use state::{
+    SnapAssetDrop, SnapDropOutcome, SnapDropPlan, SnapOffloadBegin, SnapOnloadBegin, SnapRelease,
+    TurnSnapRelease,
+};
 mod state;
 
 /// 召回语义(StoreCore 组合核心的核心产物;两个账域独立 ⇒ 命中可以只有一半)。

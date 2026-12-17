@@ -19,7 +19,7 @@
 
 mod boot;
 mod devices;
-pub mod diag;
+mod diag;
 mod pump;
 
 use std::sync::Arc;
@@ -33,7 +33,10 @@ use crate::TurnEvent;
 
 pub use boot::{BootSpec, Booted, DeviceOpts, StepGate};
 pub use devices::{resolve_devices, Devices};
-pub use diag::{BatchStatsSnapshot, CapacityFacts, DiagSnapshot, QueueFacts};
+pub use diag::{
+    launch_trace, BatchStatsSnapshot, BlockRow, CapacityFacts, DiagSnapshot, LaunchRow, LaunchTrace,
+    QueueFacts,
+};
 
 /// 引擎线程栈（与 server 原常量同值：唯一背全模型生命周期的线程，debug 深链
 /// 缺省 2MiB 会栈溢出）。
@@ -88,7 +91,7 @@ pub enum StreamEvent {
     },
     /// 提交边界拒绝（预算/准入）；`err.reject()` 非空 = 准入拒绝，服务面翻 429
     Rejected {
-        err: crate::turn::TurnError,
+        err: crate::sched::turn::TurnError,
     },
     /// 定相后的真实前缀命中量校正帧（块级命中在 submit 时尚未决定）。
     CachedTokens {
@@ -359,8 +362,7 @@ async fn service_main(
     // 只对 Normal 做；Fatal/Panic 不把刷盘风险叠到故障路径上。
     if matches!(&reason, ServiceExit::Normal) {
         if let Err(e) = running
-            .memory
-            .flush_kv_on_shutdown(&mut running.device, &running.ingress)
+            .flush_kv_on_shutdown()
             .await
         {
             owl_shared::log_warn!("boot", "优雅关停刷盘未完整完成: {e}");

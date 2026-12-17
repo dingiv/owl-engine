@@ -122,14 +122,14 @@ pub use select::{
     ViewPlan,
 };
 pub use session::{
-    block_tags, block_tags_pos, layout_multi_delete, AdmissionDecision, AdmissionRequest,
+    block_tags, block_tags_pos, layout_multi_delete, AdmissionRequest, AdmissionStep,
     AdmissionRecoveryFacts, AdmissionRecoveryStage, AgentSession, BankPlan, ChainAdvance,
     ColdReclaimOp, ColdReclaimStep, ColdSessionRank, ColdSessionReclaimPlan, GapPageLayout,
     GapRestore, IdleSessionHit, IdleSessionLookup,
     ImageGapCommit, ImgSpan, Pos3, ProtectPromptFact, ProtectTurnFact, RequestDeletionFact,
     RequestPrefixFacts, RequestPrefixPlan, SessionAssets, SessionPrefixHit, SessionTable,
-    SessionTailCleanup, Store, TextDelete, TurnLedgerCommit, TurnSnapLayout, TurnSnapLayoutInput,
-    WrittenPrefixCommit,
+    SessionTailCleanup, Store, TextDelete, TurnLedgerCommit, TurnPrefixStartPlan, TurnSnapLayout,
+    TurnSnapLayoutInput, WrittenPrefixCommit,
 };
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
 pub use snap_plan::{plan as plan_snap_layout, SnapPlan, SnapPlanCfg, SnapPlanInput};
@@ -139,7 +139,8 @@ pub use state::{
 pub use store_core::{
     AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
     HostReliefPlan, KvCheckpointPlan, OpenLoan, Protected, RecallHit, RecallMode, SnapAssetDrop,
-    SnapDropPlan, SnapEvictPreview, SnapRelease, StoreCore, StoreReport, SwapKvPlan, TurnRelease,
+    SnapDropOutcome, SnapDropPlan, SnapEvictPreview, SnapOffloadBegin, SnapOnloadBegin, SnapRelease,
+    StoreCore, StoreReport, SwapKvPlan, TurnRelease, TurnSnapRelease,
 };
 pub use tier::{
     book_lock, ledger_entry, shared_ledger, tier_budget_of, AssetKind, EventRow, LedgerBook,

@@ -259,7 +259,7 @@ impl Store {
     }
 
     /// **过期锚点**（store 唯一判据：状态账 durable 与布局可复用 Tail 取较深者）。
-    pub fn session_evict_anchor(&self, session: u64) -> Option<(usize, crate::SnapKey)> {
+    pub(crate) fn session_evict_anchor(&self, session: u64) -> Option<(usize, crate::SnapKey)> {
         let state = self.core.session_persistent_snap_at(session);
         let layout = self.sessions.latest_reusable_snap_at(session);
         match (state, layout) {
@@ -270,7 +270,7 @@ impl Store {
     }
 
     /// **其它在飞 turn 依赖的快照键**（engine 只报 turn 布局事实）。
-    pub fn protected_snaps_for_drop(
+    pub(crate) fn protected_snaps_for_drop(
         &self,
         active: &[ProtectTurnFact],
         queued: &[ProtectTurnFact],
@@ -294,29 +294,8 @@ impl Store {
         out
     }
 
-    /// **会话前缀是否覆盖至少一页**（engine 只拿来问 store；判据由 store 定）。
-    pub fn session_prefix_covers_page(
-        &self,
-        session: u64,
-        prompt_ids: &[u32],
-        page: usize,
-    ) -> bool {
-        if page == 0 {
-            return false;
-        }
-        self.sessions.get(session).is_some_and(|s| {
-            let common = s
-                .tokens
-                .iter()
-                .zip(prompt_ids.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            common >= page
-        })
-    }
-
     /// **会话当前链尾内容身份**（store 用自有会话账 + 标签公式计算）。
-    pub fn session_tail_hash(&self, session: u64, page: usize) -> Option<crate::ChainHash> {
+    pub(crate) fn session_tail_hash(&self, session: u64, page: usize) -> Option<crate::ChainHash> {
         if page == 0 {
             return None;
         }
@@ -332,7 +311,7 @@ impl Store {
     /// **冷会话顺序/打分**（store 唯一产地）：返回按 store 分数排好的会话事实。
     ///
     /// engine 只按此序执行，不再持有 `lru_victim_excluding` 或本地排序/筛选。
-    pub fn rank_cold_sessions(
+    pub(crate) fn rank_cold_sessions(
         &self,
         busy: &std::collections::HashSet<u64>,
         protect_session: Option<u64>,

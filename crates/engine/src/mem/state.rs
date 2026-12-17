@@ -21,7 +21,7 @@ use owl_models::module::kv_paged_policy;
 use owl_models::TensorOps;
 use owl_store::{auto_pool_tokens, PoolFixedInputs, PoolFixedTerms, PoolTokenTerms, SnapKey};
 
-use crate::exec::mtp_ring::MtpRingPlan;
+use crate::spec::MtpRingPlan;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -671,7 +671,7 @@ pub(crate) struct PoolPlan {
     /// `qwen35::draft_exec_dt`)
     pub draft_dt: Dtype,
     /// 投机形态(快照/MTP 链/草稿池三件的唯一事实来源)
-    pub spec_mode: crate::spec_runtime::SpecMode,
+    pub spec_mode: crate::spec::SpecMode,
     /// 投机深度(verify 块 = depth+1;verify v2 scratch 定形用;0 = off)
     pub spec_depth: usize,
     /// MTP 草稿 KV 物理环(T5;None = 线性分配)
@@ -1048,7 +1048,7 @@ impl StatePool {
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
         &self,
         face: &mut D,
-        fi: &crate::exec::prefill_chunk::FiTables,
+        fi: &crate::sched::FiTables,
         buf: usize,
     ) -> Result<FiTableLeaves> {
         self.kv.write_fi_tables(face, fi, buf).await
@@ -1295,7 +1295,7 @@ impl KvBank {
     pub(crate) async fn write_fi_tables<D: DeviceClient>(
         &self,
         face: &mut D,
-        fi: &crate::exec::prefill_chunk::FiTables,
+        fi: &crate::sched::FiTables,
         buf: usize,
     ) -> Result<FiTableLeaves> {
         let fb = self
@@ -1311,12 +1311,12 @@ impl KvBank {
             )));
         }
         let (w_q_cu, w_idx) = (
-            crate::exec::u32s_as_f32(&fi.q_cu),
-            crate::exec::u32s_as_f32(&fi.indices),
+            crate::utils::u32s_as_f32(&fi.q_cu),
+            crate::utils::u32s_as_f32(&fi.indices),
         );
         let (w_ind, w_ll) = (
-            crate::exec::u32s_as_f32(&fi.indptr),
-            crate::exec::u32s_as_f32(&fi.last_len),
+            crate::utils::u32s_as_f32(&fi.indptr),
+            crate::utils::u32s_as_f32(&fi.last_len),
         );
         face.write_blocks_f32_on(
             owl_iface::contract::UpStream::Compute,
@@ -3249,7 +3249,7 @@ impl<'a> AllocCtx<'a> {
                 )));
             }
         }
-        let dflash = plan.spec_mode == crate::spec_runtime::SpecMode::DFlash2;
+        let dflash = plan.spec_mode == crate::spec::SpecMode::DFlash2;
         let gdn_slots = plan.gdn_slots;
         let snap_device_slots = plan.snap_device_slots;
         let n_full = layer_types.iter().filter(|&&f| f).count();
@@ -3275,7 +3275,7 @@ impl<'a> AllocCtx<'a> {
         // + 20480(草稿池 bf16) = **53248B**;fixed_after 里图项实测 **261MiB**、
         // 非追踪实测 = 进程占用 20096MiB − 引擎账 19552MiB = **544MiB**(> reserve 512MB,
         // 即 reserve 量级正确但零余量 ⇒ 见 graph_fleet 的对账行)。
-        let mtp_mode = plan.spec_mode == crate::spec_runtime::SpecMode::Mtp;
+        let mtp_mode = plan.spec_mode == crate::spec::SpecMode::Mtp;
         let page_for_draft = pol.map(|p| p.page).unwrap_or(32);
         let mut per_tok = per_tok_terms(
             &dims,
@@ -3330,7 +3330,7 @@ impl<'a> AllocCtx<'a> {
             gdn_slot_elems,
             snap_device_slots,
             draft_ring,
-            paged && plan.spec_mode != crate::spec_runtime::SpecMode::Off,
+            paged && plan.spec_mode != crate::spec::SpecMode::Off,
             paged && plan.query_replay,
         );
         let pool_cap = pool_cap(plan, &per_tok, &fixed_after)?;
@@ -4107,7 +4107,7 @@ impl GdnBank {
 impl DraftBank {
     /// 草稿 / 投机户:各池**仅在对应 spec 模式**分配(互斥由 `SpecMode` 派生)。
     async fn alloc<D: DeviceClient>(face: &mut D, ctx: &AllocCtx<'_>) -> Result<Self> {
-        use crate::spec_runtime::SpecMode;
+        use crate::spec::SpecMode;
         let plan = ctx.plan;
         let dims = ctx.geom.dims;
         let page = ctx.geom.page;

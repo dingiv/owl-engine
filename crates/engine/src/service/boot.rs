@@ -499,7 +499,7 @@ async fn assemble_pipeline(
     // **首段保留 depth，只关"草稿器"**（2026-12-16 M5）：`spec_runtime` 按
     // `SpecBootInput::staged_first` 判「有 depth、无草稿器」——verify 图照建
     // （ids → 4 条 h），草稿/head/接受在末段。旧的 `depth = 0` 会让调度面
-    // `spec_rt.depth()==0` ⇒ **静默回落普通 decode**（实测 `spec.round` 一次不出现）。
+    // `spec_rt.depth==0` ⇒ **静默回落普通 decode**（实测 `spec.round` 一次不出现）。
     let mut cfg_last = spec.engine.clone();
     cfg_last.device_ordinal = ord[1];
 
@@ -542,7 +542,7 @@ async fn assemble_pipeline(
         ord[1],
         t_load.elapsed().as_secs_f32()
     );
-    crate::parallel::pp::assemble(
+    crate::parallel::assemble(
         vec![engine_last, engine_first],
         vec![model_last, model_first],
         spec.devices.parallel.stage_wait_ms,

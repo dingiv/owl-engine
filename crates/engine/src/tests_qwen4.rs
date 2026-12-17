@@ -12,9 +12,9 @@
 //!  gpu_qwen4_35b_tp2_prefill -- --nocapture`
 
 use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
-use crate::parallel::tp::TpEngine;
-use crate::running::Engine;
-use crate::turn::TurnEvent;
+use crate::parallel::TpEngine;
+use crate::engine::Engine;
+use crate::sched::turn::TurnEvent;
 use owl_iface::contract::DeviceClient;
 
 fn dev(name: &str) -> Option<usize> {
@@ -849,7 +849,7 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
     // 此前无人读 ⇒ 半份 reduce 被当成正确结果。这里让它响亮。
     {
         let peer = running.device.peer.as_ref().expect("TP 对端");
-        crate::parallel::tp::check_staging_health(&running.device.dev, peer)
+        crate::parallel::check_staging_health(&running.device.dev, peer)
             .await
             .expect("TP AR 健康检查");
     }
@@ -957,7 +957,7 @@ fn gpu_qwen4_vision_e2e() {
 }
 
 async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
-    use crate::turn::TurnOpts;
+    use crate::sched::turn::TurnOpts;
     use owl_models::layers::qwen4::moe::paged::PagedQuant;
 
     let t0 = std::time::Instant::now();
@@ -1351,7 +1351,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
     );
     if world == 2 {
         let peer = running.device.peer.as_ref().expect("TP 对端");
-        crate::parallel::tp::check_staging_health(&running.device.dev, peer)
+        crate::parallel::check_staging_health(&running.device.dev, peer)
             .await
             .expect("TP AR 健康检查");
         running.shutdown_tp().await.expect("shutdown");

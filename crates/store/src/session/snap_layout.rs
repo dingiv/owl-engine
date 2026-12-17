@@ -68,7 +68,7 @@ impl Store {
     /// 同上，但允许传入**本轮执行副本**（turn 收口中途：会话账尚未提交，
     /// 本 turn 已拍的点只在引擎账上）。副本只作为事实输入，规则与容量仍在
     /// 本函数里算。
-    pub fn plan_snap_layout_over(
+    pub(crate) fn plan_snap_layout_over(
         &self,
         session: u64,
         page: usize,
@@ -171,7 +171,7 @@ impl Store {
     ///
     /// `offset_carry=false` 时**不出 drop 票**：坐标不可映射的轮次不在这里
     /// 做清账（避免把另一套坐标的键误删）。
-    pub fn plan_turn_snap_layout(
+    pub(crate) fn plan_turn_snap_layout(
         &self,
         session: u64,
         input: &TurnSnapLayoutInput<'_>,
@@ -282,7 +282,7 @@ impl Store {
     ///
     /// 校验三列等长；若计划后某键消失/变 Transient，会从 `layout.keys`
     /// 清掉并计入实际 miss（不留下“计划说在、账上无”的半态）。
-    pub fn commit_turn_snap_layout(
+    pub(crate) fn commit_turn_snap_layout(
         &mut self,
         session: u64,
         layout: &mut TurnSnapLayout,
@@ -314,6 +314,20 @@ impl Store {
         layout.reclassified = reclassified;
         layout.reclass_miss = reclass_miss;
         Ok(())
+    }
+
+    /// **一次应用 turn 快照布局**：plan + commit 收口成一个 Store 动词。
+    ///
+    /// engine 只提供生命周期事实，拿到的是已落账后的布局（角色/会话 holder
+    /// 已重分类、残影键已从 `keys` 清掉），不再自己调 plan 再 commit。
+    pub fn apply_turn_snap_layout(
+        &mut self,
+        session: u64,
+        input: &TurnSnapLayoutInput<'_>,
+    ) -> crate::StoreResult<TurnSnapLayout> {
+        let mut layout = self.plan_turn_snap_layout(session, input)?;
+        self.commit_turn_snap_layout(session, &mut layout)?;
+        Ok(layout)
     }
 
     /// 快照捕获入账。

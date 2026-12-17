@@ -17,9 +17,8 @@
 //! 可选：`OWL_QWEN4_PP_SPLIT=20`（切点，默认 20）、`OWL_QWEN4_PP_LOGIT_DUMP=<path>`。
 
 use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
-use crate::parallel::pp;
-use crate::running::Engine;
-use crate::turn::{TurnEvent, TurnStats};
+use crate::engine::Engine;
+use crate::sched::turn::{TurnEvent, TurnStats};
 use owl_iface::contract::DeviceClient;
 use owl_models::formats::qwen4::StageRange;
 
@@ -162,7 +161,7 @@ async fn boot_pp_split(
         .load_qwen4_gguf(&env.first, ple_on)
         .await
         .expect("末段装载");
-    pp::assemble(vec![e_last, e_first], vec![last, first], 30_000)
+    crate::parallel::assemble(vec![e_last, e_first], vec![last, first], 30_000)
         .await
         .expect("两段装配")
 }
@@ -256,18 +255,17 @@ fn gpu_qwen4_pp_snapshot_two_phase() {
                     let mut e = boot_pp(&env).await;
                     // ① 两段快照账（单条 = 首段 + 末段；world = 1）
                     let (own, far) = e
-                        .memory
-                        .bank
+                        .store
                         .snap_stage_bytes()
                         .expect("PP 档必须挂两段快照账（attach_snap_layout_staged）");
                     assert!(own > 0 && far > 0, "两段切片都要非空（own={own} far={far}）");
                     assert_eq!(
-                        e.memory.bank.snap_bytes(),
+                        e.store.snap_bytes(),
                         own + far,
                         "一条快照 = 两段之和"
                     );
                     assert_eq!(
-                        e.memory.bank.snap_file_bytes(),
+                        e.store.snap_file_bytes(),
                         own + far,
                         "落盘/账口径（world=1）随两段总量走"
                     );

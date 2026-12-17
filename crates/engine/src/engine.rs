@@ -1,34 +1,34 @@
-//! 引擎面:构造(资源绑定,零执行)→ ModelLoader(模型装载)→
-//! run(装配 GraphPlan + warmup,进入执行态)→ submit/pump(turn 流)。
-//!
-//! 生命周期(用户裁决 2026-09-26):
-//! 1. [`EngineBuilder::new`] / [`EngineBuilder::on`] —— 构造:设备绑定 + 容量参数,
-//!    **不执行**;
-//! 2. [`EngineBuilder::loader`] —— 面向上层的 [`ModelLoader`]:模型(权重 +
-//!    tokenizer + rope)按 spec 声明装载;
-//! 3. [`EngineBuilder::run`] —— 模型交引擎:状态块/槽/GraphPlan 组建 + warmup,
-//!    返回执行态 [`Engine`](仍不跑任何 turn);
-//! 4. [`Engine::submit`] —— 提交 turn(非阻塞入队);
-//!    [`Engine::pump`] —— 推进到下一个事件点(`Idle` = 队列排空)。
-//!
-//! 依赖分工:models 主依赖零后端(纯声明层);**engine 主依赖 owl-cuda**
-//! —— 绑定设备本就是引擎职责,`EngineBuilder::on` 保留任意 DeviceClient 注入
-//! (CPU 测试/自定义后端)。
-//!
-//! **会话接线(S0/S1,2026-09-26)**:SessionTable 入引擎 ——
-//! `submit_session(Some(id), …)` = 连续会话(同会话跳过 GDN 重置；
-//! 可复用面由 store 内容树回答，历史守卫失配回退全量)；
-//! `submit(None)` = 临时会话终了即焚,行为同 M0.5(每 turn 全量重算)。
-//!
-//! # 模块地图(2026-10-01 拆分;原单文件 1782 行 → 六户)
-//!
-//! - [`crate::engine`](self):EngineBuilder 构造面 + `run()` 装配(状态块经
-//!   StatePool、图闭包、GraphPlan warmup)
-//! - [`crate::loader`]:LoadedModel + ModelLoader(spec 声明驱动装载)
-//! - [`crate::running`]:Engine(turn 账 + submit/pump/generate)
-//! - [`crate::scheduler`]:调度决策词汇 + `schedule()` 纯主机侧决策
-//! - [`crate::exec`]:执行器(设备侧照办)+ 采样收口 + decode_delta
-//! - [`crate::state`]:StatePool 设备状态块治理(KV 池/GDN 格/快照/块表)
+// 引擎面:构造(资源绑定,零执行)→ ModelLoader(模型装载)→
+// run(装配 GraphPlan + warmup,进入执行态)→ submit/pump(turn 流)。
+//
+// 生命周期(用户裁决 2026-09-26):
+// 1. [`EngineBuilder::new`] / [`EngineBuilder::on`] —— 构造:设备绑定 + 容量参数,
+//    **不执行**;
+// 2. [`EngineBuilder::loader`] —— 面向上层的 [`ModelLoader`]:模型(权重 +
+//    tokenizer + rope)按 spec 声明装载;
+// 3. [`EngineBuilder::run`] —— 模型交引擎:状态块/槽/GraphPlan 组建 + warmup,
+//    返回执行态 [`Engine`](仍不跑任何 turn);
+// 4. [`Engine::submit`] —— 提交 turn(非阻塞入队);
+//    [`Engine::pump`] —— 推进到下一个事件点(`Idle` = 队列排空)。
+//
+// 依赖分工:models 主依赖零后端(纯声明层);**engine 主依赖 owl-cuda**
+// —— 绑定设备本就是引擎职责,`EngineBuilder::on` 保留任意 DeviceClient 注入
+// (CPU 测试/自定义后端)。
+//
+// **会话接线(S0/S1,2026-09-26)**:SessionTable 入引擎 ——
+// `submit_session(Some(id), …)` = 连续会话(同会话跳过 GDN 重置；
+// 可复用面由 store 内容树回答，历史守卫失配回退全量)；
+// `submit(None)` = 临时会话终了即焚,行为同 M0.5(每 turn 全量重算)。
+//
+// # 模块地图(2026-10-01 拆分;原单文件 1782 行 → 六户)
+//
+// - [`crate::engine`](self):EngineBuilder 构造面 + `run()` 装配(状态块经
+//   StatePool、图闭包、GraphPlan warmup)
+// - [`crate::loader`]:LoadedModel + ModelLoader(spec 声明驱动装载)
+// - [`crate::running`]:Engine(turn 账 + submit/pump/generate)
+// - [`crate::scheduler`]:调度决策词汇 + `schedule()` 纯主机侧决策
+// - [`crate::exec`]:执行器(设备侧照办)+ 采样收口 + decode_delta
+// - [`crate::state`]:StatePool 设备状态块治理(KV 池/GDN 格/快照/块表)
 
 use std::sync::Arc;
 
@@ -38,12 +38,26 @@ use owl_iface::handle::{AssetClass, DeviceHandle, Owner};
 use owl_models::layers::rope::Rope;
 use owl_models::model::ModelSpec;
 
-use crate::graph_fleet::{FleetBoot, GraphFleet};
+use crate::graph::{FleetBoot, GraphFleet};
 use crate::loader::{LoadedModel, ModelLoader, RankModel};
-use crate::running::Engine;
-use crate::spec_runtime::{SpecBootInput, SpecMode, SpecRuntime};
-use crate::state::{ModelDims, StatePool};
+use crate::spec::{SpecBootInput, SpecMode, SpecRuntime};
+use crate::mem::{ModelDims, StatePool};
 use owl_models::model::CausalModel;
+
+#[path = "parallel/device.rs"]
+mod device;
+#[path = "parallel/state.rs"]
+mod state;
+#[path = "debug/telemetry.rs"]
+mod telemetry;
+
+pub use device::DeviceSet;
+pub(crate) use device::{PpInflight, PpP2p, PpPipe};
+pub use state::{Engine, TokenizeReply};
+pub(crate) use state::{
+    BootCtx, CheckpointPolicy, CheckpointStats, ImgEvictLedger, ImgEvictTrace, StepProbes,
+};
+pub use telemetry::Telemetry;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -116,7 +130,7 @@ pub struct EngineKnobs {
     /// tag 过滤通配符(`[dispatch] tag_wildcard`;诊断 `*`)
     pub tag_wildcard: bool,
     /// 步级探针(诊断面;Default = 全关)
-    pub probes: crate::running::StepProbes,
+    pub probes: crate::engine::StepProbes,
     /// **测试专用**块池容量覆写(None = 生产自动:按剩余显存取满;
     /// 原 `[store].pool_tokens` 配置项已于 2026-10-22 删除)。
     pub pool_tokens: Option<usize>,
@@ -287,7 +301,7 @@ pub struct EngineKnobs {
     /// **主动 checkpoint 的内部节奏**（不是配置键）：磁盘层启用后自动运行。
     /// `step_bytes = 0` 仅供测试关路径；生产缺省见
     /// [`CheckpointPolicy::default`]。
-    pub checkpoint_policy: crate::running::CheckpointPolicy,
+    pub checkpoint_policy: crate::engine::CheckpointPolicy,
     /// **准入满员姿态**(S3b;缺省响亮拒)。`OWL_ADMIT_ON_FULL=reject|queue[:ms]`。
     ///
     /// `Reject` = 准入拒(客户端该降并发/重试,不是压缩上下文);
@@ -386,7 +400,7 @@ pub struct EngineKnobs {
     /// 采样开关(缺省开;OWL_SAMPLER=greedy → false)
     pub sampler_enabled: bool,
     /// 采样参数(temp/topk/topp/rep;缺省 = 反循环服务档)
-    pub sampler: crate::sampler::SamplerCfg,
+    pub sampler: crate::sampling::SamplerCfg,
     /// 设备诊断/调优选项(srv_timing/cap_prof/launch_sync/free_legacy/
     /// graph_flags/capture_slab_mb;原散点 OWL_* 直读 →
     /// owl_cuda::DiagOpts 一体携带,入口经 DiagOpts::from_config 填充)
@@ -407,7 +421,7 @@ impl Default for EngineKnobs {
             head_quant: owl_shared::config::HeadQuant::Off,
             dense_quant: owl_shared::config::DenseQuant::F16,
             tag_wildcard: false,
-            probes: crate::running::StepProbes::default(),
+            probes: crate::engine::StepProbes::default(),
             pool_tokens: None,
             draft: DraftCfg::default(),
             prefix_cache: true,
@@ -418,7 +432,7 @@ impl Default for EngineKnobs {
             image_evict_pad: "。".to_string(),
             ram_pool_size: 0,
             disk_pool_size: 0,
-            checkpoint_policy: crate::running::CheckpointPolicy::default(),
+            checkpoint_policy: crate::engine::CheckpointPolicy::default(),
             disk_pool_dir: String::new(),
             index_probe: false,
             index_gpu: true,
@@ -475,7 +489,7 @@ impl Default for EngineKnobs {
             raw_completion: false,
             logit_dump: String::new(),
             sampler_enabled: true,
-            sampler: crate::sampler::SamplerCfg::default(),
+            sampler: crate::sampling::SamplerCfg::default(),
             cuda: owl_cuda::DiagOpts::default(),
             env: owl_models::env::EnvProvider::default(),
         }
@@ -720,7 +734,7 @@ impl EngineKnobs {
             head_quant: cfg.model.head_quant,
             dense_quant: owl_shared::config::dense_quant_of(cfg.model.quant, cfg.model.format),
             tag_wildcard: cfg.kernel.tag_wildcard,
-            probes: crate::running::StepProbes::from_config(cfg),
+            probes: crate::engine::StepProbes::from_config(cfg),
             // ── **配置是唯一来源**(2026-10-19 统一)──
             // 本函数只做 `OwlConfig` → 旋钮的字段搬运,**不读任何 env**
             // (探针档/生产档走同一条路 ⇒ 同一份配置 = 同一套条件)。
@@ -785,7 +799,7 @@ impl EngineKnobs {
             // 宿主总池（KV 与快照共享；2026-11-18 用户裁决）
             ram_pool_size: cfg.store.ram_pool_size,
             disk_pool_size: cfg.store.disk_pool_size,
-            checkpoint_policy: crate::running::CheckpointPolicy::default(),
+            checkpoint_policy: crate::engine::CheckpointPolicy::default(),
             disk_pool_dir: cfg.store.disk_pool_dir.clone(),
             // ── KVMem 选择层(B 轴):全部来自 `[kvmem]`,零 env ──
             // 生产面(`select_decode`/`select_partial`/索引/预算/节奏)与
@@ -874,7 +888,7 @@ impl EngineKnobs {
             raw_completion: cfg.probes.raw_completion,
             logit_dump: cfg.probes.logit_dump.clone(),
             sampler_enabled: cfg.sampling.mode == owl_shared::config::SamplerMode::Sampling,
-            sampler: crate::sampler::SamplerCfg::from_sampling(&cfg.sampling),
+            sampler: crate::sampling::SamplerCfg::from_sampling(&cfg.sampling),
             cuda: owl_cuda::DiagOpts::from_config(cfg),
             env: owl_models::env::EnvProvider::from_config(cfg),
         })
@@ -1562,7 +1576,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
     weights_bytes: u64,
     stages: usize,
     // **段间 hand-off**（PP；`None` = 单卡/TP）。
-    link: Option<crate::parallel::link::StageLink>,
+    link: Option<crate::parallel::StageLink>,
     // **MoE bank 装载事实**（Some = 本档有 paged 专家；交给 store 登账）
     moe: Option<crate::loader::MoeLoad>,
 ) -> Result<Engine<D>> {
@@ -1705,17 +1719,17 @@ pub(crate) async fn into_running<D: DeviceClient>(
         _ => &dev,
     };
     let mut bank = {
-        let mut b = crate::session::Store::new(
-            crate::session::BankPlan {
+        let mut b = owl_store::Store::new(
+            owl_store::BankPlan {
                 nb: dev.pool.geom.nb,
                 page: dev.pool.geom.page,
                 block_bytes,
                 mtp_block_bytes: spec_side.pool.mtp_block_bytes(),
                 paged: dev.pool.geom.paged,
                 prefix_cache: cfg.knobs.prefix_cache,
-                mtp: spec_side.spec_rt.mode() == SpecMode::Mtp,
-                mtp_ring: spec_side.spec_rt.mtp_ring().is_some(),
-                mtp_reuse: spec_side.spec_rt.mtp_chain_reuse(),
+                mtp: spec_side.spec_rt.mode == SpecMode::Mtp,
+                mtp_ring: spec_side.spec_rt.mtp_ring.is_some(),
+                mtp_reuse: spec_side.spec_rt.mtp_chain_reuse,
                 // 宿主层预算(REQ C4:默认关;0 = 关层)—— 与预算入参**同源**
                 // (账域不得超总账;`StoreCore::open` 交叉校验)
                 host_bytes,
@@ -1923,9 +1937,9 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // ④重建条目为**非设备层**(`slot = None`)⑤盘上没被任何重建链引用的
             // 内容 = 孤儿(占配额且永远用不上)⇒ 清掉(索引文件保留:只增不删)。
             let mut snap_entries =
-                crate::disk_io::scan_dir_sync::<owl_store::SnapKey>(&attach.snap_root);
+                crate::mem::scan_dir_sync::<owl_store::SnapKey>(&attach.snap_root);
             let mut kv_entries =
-                crate::disk_io::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
+                crate::mem::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
             // **盘配置缩小：先按淘汰序裁到当前预算，再 adopt**（2026-12-03）。
             //
             // 旧行为是“全量 adopt、超预算只告警”，缩盘后 used 会一直大于
@@ -1937,7 +1951,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // 新链一起截断。KV 删到分叉点仍不够时，启动响亮失败，
             // 不静默留一个永远写不进的盘池。
             let idx_files =
-                crate::disk_io::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
+                crate::mem::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
             // mtime 只作为 store 冷热排序的输入（越小越老）；engine 不解读。
             let stamp = |p: &std::path::Path| -> u64 {
                 std::fs::metadata(p)
@@ -2145,8 +2159,8 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // `spill_snap_to_disk` 的腾位重试里）—— 那里本来就在检查容量。
             // 启动期只报事实:物理实占 / 账上 / 配额;超了也不动手(此刻还不知道
             // 这一轮要用哪条链,贸然删等于赌)。
-            let kv_p = crate::disk_io::dir_bin_bytes(&attach.kv_root);
-            let snap_p = crate::disk_io::dir_bin_bytes(&attach.snap_root);
+            let kv_p = crate::mem::dir_bin_bytes(&attach.kv_root);
+            let snap_p = crate::mem::dir_bin_bytes(&attach.snap_root);
             owl_shared::log_info!(
                 "store",
                 "盘对账(只读):KV 物理 {:.0} MiB / 账上 {:.0} MiB / 共享总池 {} MiB · \
@@ -2298,7 +2312,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
         cfg.knobs.snap_session_device_cap
     );
 
-    let boot = crate::running::BootCtx {
+    let boot = crate::engine::BootCtx {
         probes: cfg.knobs.probes,
         tok: tokenizer,
         msg_open_ids,
@@ -2309,19 +2323,23 @@ pub(crate) async fn into_running<D: DeviceClient>(
     let gdn_rows = dev.pool.geom.gdn_slots;
     Ok(Engine {
         boot,
-        ingress: crate::running::Ingress::new(),
-        memory: crate::running::Memory::new(bank, crate::draft_ring::DraftRuntime::new(gdn_rows)),
+        ingress: crate::sched::turn::Ingress::new(),
+        store: bank,
+        draft_ring: crate::spec::DraftRuntime::new(gdn_rows),
+        pending_out: None,
+        pending_unlinks: crate::mem::PendingUnlinks::new(),
+        bt_owner: None,
         device: match link {
-            Some(l) => crate::running::DeviceSet::new_pipeline(
+            Some(l) => crate::engine::DeviceSet::new_pipeline(
                 dev,
                 peer.ok_or_else(|| ModelError::EngineInvariant {
                     what: "into_running: 给了 StageLink 但 peer 缺席".into(),
                 })?,
                 l,
             ),
-            None => crate::running::DeviceSet::new(dev, peer),
+            None => crate::engine::DeviceSet::new(dev, peer),
         },
-        telemetry: crate::running::Telemetry::new(),
+        telemetry: crate::engine::Telemetry::new(),
         #[cfg(test)]
         fault_drop_restore_after_plan: false,
         #[cfg(test)]
@@ -2371,7 +2389,7 @@ fn fleet_faces(
 /// 一个 rank 的状态其实有**两种寿命**:
 /// - `RankBoot`:装载期定型,之后**只读**(权重/rope/几何/环境/tp/视觉塔);
 /// - 运行态:池([`StatePool`])/ 图族([`GraphFleet`])/ spec 域([`SpecRuntime`])
-///   + 草稿覆盖账([`crate::draft_ring::DraftCover`])/ DFlash2 延迟队列,
+///   + 草稿覆盖账([`crate::spec::DraftCover`])/ DFlash2 延迟队列,
 ///     它们会分配、捕获、回放、换页 —— 只有这些需要 `&mut`。
 ///
 /// 分开之后,"谁能改什么" 在签名上就看得见:设备侧方法拿 `&self` 只能读权重/环境,
@@ -2422,16 +2440,16 @@ pub(crate) struct RankDev<D: DeviceClient> {
     /// 挂起队列的 token 数（cap = 4096，避免长冷 prefill 把 tap 根块攒爆）
     pub(crate) pending_dflash_tokens: usize,
     /// **草稿 ring 连续覆盖区间**（turn 域；prefill/encode 热路径逐写推进）。
-    pub(crate) draft_cover: crate::draft_ring::DraftCover,
+    pub(crate) draft_cover: crate::spec::DraftCover,
     /// **PLE 运行时**（Qwen4：cfg + 行布局 + pinned host 表；`None` = 无 PLE）
-    pub(crate) ple: Option<crate::exec::ple::PleRuntime>,
+    pub(crate) ple: Option<crate::ple::PleRuntime>,
     /// **视觉塔的按 grid CUDA 图**（`[vision] graph`；2026-12-07）：
     /// 小网格首图捕获，后续同 grid 只 htod 像素 + 回放。
     pub(crate) tower_graphs: VlmTowerGraphs,
     /// **逐步 logits top-K 落盘**（`[probes] logit_dump`；空 = 关）。
     /// 放 rank 设各而不是 `StepProbes`：后者是 `Copy` 纯开关盒，String 路径
     /// 一进去就破 `Copy`（同 `spec_rt.q_dump` 先例）。
-    pub(crate) logit_dump: crate::perf::logit_dump::LogitDump,
+    pub(crate) logit_dump: crate::debug::LogitDump,
 }
 
 /// 视觉塔的 CUDA 图档：键 = `(t,h,w)`。
@@ -2485,7 +2503,7 @@ pub(crate) struct RankBoot {
     /// 为什么放在 boot 面：`RankDev` 的执行码（prefill/decode 各相）要按探针门
     /// 决定"要不要多一次 D2H/落盘"，而它拿不到 `Engine.boot`。放这里 = 与
     /// rope/env 同寿命的只读事实，不会在热路径上被改。
-    pub(crate) probes: crate::running::StepProbes,
+    pub(crate) probes: crate::engine::StepProbes,
     /// **视觉塔装配**(`[vision] enabled`;Some = VLM)。塔是 prefill-only 的
     /// 额外权重;文本 `model` 与它是同一份 Arc(见 `Vlm::from_model`)。
     pub(crate) vlm: Option<std::sync::Arc<owl_models::vlm::Vlm>>,
@@ -2796,7 +2814,7 @@ fn boot_pool_floor(
 
 /// **装配后门**(S6a):依赖"图族已建"的组合检查。
 fn boot_post_check<D: DeviceClient>(
-    spec: &crate::spec_runtime::SpecRuntime,
+    spec: &crate::spec::SpecRuntime,
     graphs: &GraphFleet<D>,
     model: &dyn CausalModel,
 ) -> Result<()> {
@@ -2868,7 +2886,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
     ModelDims,
     owl_models::env::EnvProvider,
     Option<owl_models::env::KvQuant>,
-    crate::spec_runtime::SpecRuntime,
+    crate::spec::SpecRuntime,
 )> {
     let (hq, hkv, hd) = rm.spec.full_heads;
     let (nk, hk, nv, hv) = rm.spec.gdn_heads;
@@ -3019,7 +3037,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
     // spec 域装载(spec_runtime.rs:模式三态裁决 + 草稿器 + 草稿 rope;
     // E5-M2b/C7 —— depth>0 且检查点有 mtp.* → Mtp;dumb 诊断位 → Dumb;
     // 否则 Off 回落 DecodeBatch,无草稿器不白发 verify 税)
-    let mut spec = crate::spec_runtime::load_spec_runtime(
+    let mut spec = crate::spec::load_spec_runtime(
         face,
         SpecBootInput {
             depth_raw: cfg.knobs.draft.depth,
@@ -3171,7 +3189,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
 ///
 /// 单图档 = 64MiB（`capture_slab_mb = 0`/None 的兜底）；批 verify 图固定 128MiB
 /// （`plan_verify` 的 `batch_mode` 显式档）。
-fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRuntime) -> u64 {
+fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec::SpecRuntime) -> u64 {
     if cfg.knobs.no_graph {
         return 2; // 无捕获：只剩 session/warmup 的极小余量
     }
@@ -3195,7 +3213,7 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec_runtime::SpecRun
                 n += 3; // 草稿步桶形图（t = 1..=3）
             }
         }
-        if crate::state::M2_BATCH_VERIFY && slots > 1 {
+        if crate::mem::M2_BATCH_VERIFY && slots > 1 {
             let n_widths = if slots > 2 { 3 } else { 2 }; // {1,2} / {1,2,max}
             n += 2 * n_widths; // 批 verify + 直折 fold_batch
             batch_verify = n_widths;
@@ -3224,12 +3242,12 @@ fn boot_pool_plan(
     cfg: &EngineConfig,
     s: usize,
     env: &owl_models::env::EnvProvider,
-    spec: &crate::spec_runtime::SpecRuntime,
+    spec: &crate::spec::SpecRuntime,
     fi_quant: Option<owl_models::env::KvQuant>,
     tp: Option<&owl_models::module::TpCtx>,
     live_baseline_per_card: u64,
     vram: VramSnapshot,
-) -> crate::state::PoolPlan {
+) -> crate::mem::PoolPlan {
     // **自动档**(2026-10-22):配置项已删除;生产恒自动 = `StatePool::alloc`
     // 按剩余显存算出的 cap。`EngineKnobs.pool_tokens` 只作**测试覆写**
     // (None/0 = 自动;>0 = 小池门)。
@@ -3244,7 +3262,7 @@ fn boot_pool_plan(
         planned_graph_mb,
         cfg.knobs.cuda.capture_slab_mb
     );
-    let plan = crate::state::PoolPlan {
+    let plan = crate::mem::PoolPlan {
         seq_tokens: s,
         pool_tokens,
         pool_auto,
@@ -3298,7 +3316,7 @@ fn boot_pool_plan(
             .saturating_add(planned_graph_mb),
         // prefill 瞬态 = 代码派生;旧档显式值仅作兼容覆盖。
         // prefill 瞬态 = 代码派生(不配置):chunk × 11/32 + 192。
-        prefill_transient_mb: crate::state::prefill_transient_mb(cfg.prefill_chunk),
+        prefill_transient_mb: crate::mem::prefill_transient_mb(cfg.prefill_chunk),
         // B-2:选择层视图面(**生产档也要** —— 视图是 decode 的消费方;
         // 与诊断面 `coverage_probe` 解耦)
         select_view: cfg.knobs.coverage_probe || cfg.knobs.select_decode,
@@ -3624,7 +3642,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         owl_models::env::HwEnv::Cuda(a) => Some(a),
         owl_models::env::HwEnv::Cpu => None,
     };
-    crate::kernel_cfg::apply(&cfg.knobs, cfg.max_context_length_tokens, boot_arch)?;
+    apply(&cfg.knobs, cfg.max_context_length_tokens, boot_arch)?;
     phase.mark(&mut face, "env+spec(草稿/环境)").await;
     // 状态块(StatePool::alloc,零初始化;GDN 段每 turn 开始按格重置)。
     // KV 布局表驱动(kv_paged_policy;REQ-HW-01);块池容量 =
@@ -3732,7 +3750,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         .as_any()
         .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
     {
-        let facts = crate::state::Qwen4StateFacts {
+        let facts = crate::mem::Qwen4StateFacts {
             hidden: q4.hidden(),
             hc: q4.hc(),
             n_qsa_layers: q4.layers.iter().filter(|l| l.is_full()).count(),
@@ -3741,13 +3759,13 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
             budget: q4.qsa_indexer_budget(),
             ple: q4.ple().map(|p| {
                 let (k, d, _state_len) = p.conv_geom();
-                crate::state::PleStateFacts {
+                crate::mem::PleStateFacts {
                     conv_kernel: k,
                     dilation: d,
                 }
             }),
         };
-        let extra = crate::state::qwen4_extra_state(
+        let extra = crate::mem::qwen4_extra_state(
             &facts,
             pool.geom.page,
             pool.geom.gdn_slots,
@@ -3755,7 +3773,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         )?;
         {
             let _scope = face.scoped_ctx(Owner::System, AssetClass::Pool);
-            crate::state::attach_qwen4_state(&mut pool, &mut face, extra).await?;
+            crate::mem::attach_qwen4_state(&mut pool, &mut face, extra).await?;
         }
         // ── **Qwen4 MTP 草稿层的 QSA 资源（1 层）**（2026-12-13 W20 / W2）──
         //
@@ -3787,7 +3805,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
                 ix.budget,
             )
             .map_err(|e| owl_iface::contract::ModelError::Msg(format!("QSA(mtp): {e}")))?;
-            let plan = crate::state::QsaCachePlan {
+            let plan = crate::mem::QsaCachePlan {
                 n_layers: 1,
                 idx_dim: ix.dim,
                 states_per_block: pool.geom.page / ix.compress,
@@ -3855,7 +3873,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
                     (None, None)
                 };
             Some(
-                crate::exec::ple::PleRuntime::load(&mut face, load, attach, publish, load.table)
+                crate::ple::PleRuntime::load(&mut face, load, attach, publish, load.table)
                     .await?,
             )
         }
@@ -3991,7 +4009,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     } else {
         0
     };
-    let m2_slots = if crate::state::M2_BATCH_VERIFY {
+    let m2_slots = if crate::mem::M2_BATCH_VERIFY {
         cfg.knobs.max_batch.max(1)
     } else {
         1
@@ -4000,8 +4018,8 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // `t = depth+1` 是**满载轮**（verify 全接受）的 extend 行数 ⇒ 桶数跟 depth 走；
     // depth 上限由 `state::QWEN4_MTP_MAX_DEPTH` 钉死（核/图/页链的公共上限）。
     let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
-        (spec.depth().max(1) + 1)
-            .clamp(3, crate::state::QWEN4_MTP_MAX_DEPTH + 1)
+        (spec.depth.max(1) + 1)
+            .clamp(3, crate::mem::QWEN4_MTP_MAX_DEPTH + 1)
     } else {
         0
     };
@@ -4084,9 +4102,9 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         ple,
         pending_dflash: Vec::new(),
         pending_dflash_tokens: 0,
-        draft_cover: crate::draft_ring::DraftCover::default(),
+        draft_cover: crate::spec::DraftCover::default(),
         tower_graphs: VlmTowerGraphs::default(),
-        logit_dump: crate::perf::logit_dump::LogitDump::from_cfg(&cfg.knobs.logit_dump),
+        logit_dump: crate::debug::LogitDump::from_cfg(&cfg.knobs.logit_dump),
         pool,
         interp_pool: (boot_env.interp.block_pool_bytes > 0).then(|| {
             owl_models::interpreters::planner::BlockPool::new(boot_env.interp.block_pool_bytes)
@@ -4157,4 +4175,70 @@ fn ledger_total_mib(report: &str) -> Option<f64> {
     let rest = &report[i..];
     let j = rest.find("MiB")?;
     rest[..j].trim().parse::<f64>().ok()
+}
+
+// ── 算子族装配参数下发（原 kernels/kernel_cfg.rs）─────────────────────
+
+// **算子族装配参数的下发面**(2026-11-01 分层修正)。
+//
+// # 为什么不在 `DeviceClient` 上
+//
+// `DeviceClient` 是**设备能力契约**(执行 / 搬运 / 图 / 流 / 分配)。
+// "prefill 用不用 f16 影子""plan 表是否图自携""plan 用不用图档瓦"是
+// **算子族的装配参数**,与设备能力无关。摆在 trait 上会带来两宗罪:
+//
+// 1. **每个后端都得背 flashinfer 的语义** —— 设备抽象层被迫知道某个族的
+//    内核长什么样;
+// 2. **缺省空实现 = 静默托管** —— 后端没接就悄悄不生效(引擎以为开了、
+//    族按缺省跑),正是本仓明令禁止的失败形态。
+//
+// # 现在的形状
+//
+// - 配置面归**族自己**:`owl_kernels::family::flashinfer::FlashinferCfg` +
+//   `configure()`(整快照,含自洽门;写原子与 C++ 侧 env 一次落)。
+// - **写者唯一 = 本模块**(引擎装配期 = 配置持有者),读侧 = 族 runtime。
+// - 位置纪律:必须在**任何 plan / 图捕获 / warmup 之前**(`boot_rank` 的 env 感知后)。
+//
+// 加新的族装配参数时:配置键 → [`EngineKnobs`](crate::EngineKnobs) →
+// 本函数 → 族 `configure`,不要回到 trait 上加方法。
+
+/// 把引擎旋钮里的**族装配参数**下发给各族(新的族 `configure` 在此排队)。
+pub(crate) fn apply(
+    knobs: &EngineKnobs,
+    max_context_length_tokens: usize,
+    arch: Option<owl_kernels::Arch>,
+) -> Result<()> {
+    // ── FlashInfer 族 ──
+    // 影子容量只在开启时给值:自洽门要求 `prefill_shadow ⇒ cap > 0`
+    // (cap = 0 会让首层按 0 预留 ⇒ 开关静默不生效);关时给 0 以免误导。
+    let cfg = owl_kernels::family::flashinfer::FlashinferCfg {
+        plan_restore: knobs.fi_plan_restore,
+        cuda_graph: knobs.fi_cuda_graph,
+        prefill_shadow: knobs.prefill_shadow,
+        prefill_shadow_cap: if knobs.prefill_shadow {
+            max_context_length_tokens
+        } else {
+            0
+        },
+        // 40/50 系原生 FP8 MMA：唯一判据 = **运行期 GPU 代际**（非编译 feature）。
+        // 这里只负责把引擎的事实投影给族；选核名由 KernelPick 自己按 OpEnv 选。
+        fp8_native: matches!(
+            arch,
+            Some(owl_kernels::Arch::Sm89 | owl_kernels::Arch::Sm120)
+        ),
+    };
+    owl_kernels::family::flashinfer::configure(cfg)
+        .map_err(|e| ModelError::Msg(format!("算子族装配参数下发失败(flashinfer): {e}")))?;
+    // 响亮留痕:配置面 → 族 的实际落地值(无法从配置键回推的东西就靠这一行;
+    // 说是“开了”而实际没开 = 最难查的一类)
+    owl_shared::log_info!(
+        "kernel_cfg",
+        "flashinfer: plan_restore={} cuda_graph={} prefill_shadow={} cap={} fp8_native={}",
+        cfg.plan_restore,
+        cfg.cuda_graph,
+        cfg.prefill_shadow,
+        cfg.prefill_shadow_cap,
+        cfg.fp8_native
+    );
+    Ok(())
 }

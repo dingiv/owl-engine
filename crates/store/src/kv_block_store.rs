@@ -2692,7 +2692,7 @@ mod tests {
         assert_eq!(l.slot_refs(s0), 2, "活跃块 refs 必须 == 2");
 
         // ① 下沉票在这一刻会拒（LiveRefs），只读票必须出
-        let off = plan_offload_blocks(&mut l, &[h0]).expect("下沉计划");
+        let off = plan_offload_blocks(&l, &[h0]).expect("下沉计划");
         assert!(off.is_empty(), "下沉票必须跳过活跃块: {:?}", off.skipped);
         assert_eq!(off.skipped[0].1, SkipWhy::LiveRefs);
         let mut p = plan_read_blocks(&l, &[h0]).expect("只读出片");
@@ -3073,7 +3073,7 @@ mod tests {
         assert_eq!(l.report().slots_free, 0, "槽已占满");
 
         // 回灌失败(无槽)—— 宿主内容不许丢。
-        let err = match plan_onload(&mut l, &[tail_a]) {
+        let err = match plan_onload(&l, &[tail_a]) {
             Err(e) => e,
             Ok(_) => panic!("无槽必须拒"),
         };

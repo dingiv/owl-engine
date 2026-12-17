@@ -28,6 +28,7 @@
 //! warmup = 姿势 6 lite:init 数据 eager dry 一遍(声明违约 plan 边界即
 //! 暴露;捕获不执行 kernel,状态不被捕获推进)。
 
+use crate::utils::f32b;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -1188,10 +1189,6 @@ fn fallback(reason: &str) -> PlanOutcome {
     PlanOutcome::EagerFallback {
         reason: reason.to_string(),
     }
-}
-
-pub(crate) fn f32b(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
 // ============================================================================

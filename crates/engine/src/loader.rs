@@ -1285,6 +1285,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             .await
     }
 
+    // FIXME: 我有没有跟你说过，不准用这个句名函数？要把这些加载具体模型的东西，全部写成一个trait，然后实现成一个实现类。你是当耳旁风啊？
     async fn load_qwen4_impl(
         &mut self,
         src: Qwen4Src<'_>,
@@ -1378,7 +1379,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 let t0 = std::time::Instant::now();
                 let (n, bytes) = g.prefetch_experts_parallel(4, pf_first..pf_end, pf_window);
                 let d = t0.elapsed();
-                crate::exec::mrec("loader.gguf.prefetch", d);
+                crate::utils::mrec("loader.gguf.prefetch", d);
                 owl_shared::log_info!(
                     "gguf-prefetch",
                     "{n} 个专家张量、层 [{pf_first},{pf_end})、窗口 [{},+{}) 预读 {:.2} GiB / {:.2}s（{:.2} GB/s，resident={:.2}）",
@@ -1426,7 +1427,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                     );
                 }
                 let d = tj.elapsed();
-                crate::exec::mrec("loader.gguf.prefetch.join", d);
+                crate::utils::mrec("loader.gguf.prefetch.join", d);
                 owl_shared::log_info!("gguf-prefetch", "join {:.2}s", d.as_secs_f64());
             }
             // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）。
@@ -1434,7 +1435,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             // `blk.{l}`，不能从 0 起（否则末段会把首层的专家装进来）。
             let tb = std::time::Instant::now();
             let first = self.stage.map(|s| s.first).unwrap_or(0);
-            let runtime = crate::mem::expert_pool::build_qwen4_paged_gguf(
+            let runtime = crate::mem::build_qwen4_paged_gguf(
                 self.face,
                 g,
                 &local,
@@ -1443,7 +1444,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             )
             .await?;
             let d = tb.elapsed();
-            crate::exec::mrec("loader.gguf.bank", d);
+            crate::utils::mrec("loader.gguf.bank", d);
             owl_shared::log_info!("gguf-bank", "建 bank+attach 前耗时 {:.2}s", d.as_secs_f64());
             moe_facts = Some(MoeLoad {
                 device_bytes: runtime.device_bytes,
@@ -1490,12 +1491,12 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 // MTP 块号 = **绝对** trunk 层数（GGUF `blk.{trunk}`；block_count 已含它）。
                 let mtp_layer = qmodel.mtp_layer_index();
                 let tmb = std::time::Instant::now();
-                let rt = crate::mem::expert_pool::build_qwen4_mtp_bank_gguf(
+                let rt = crate::mem::build_qwen4_mtp_bank_gguf(
                     self.face, g, &local, mtp_spec, mtp_layer,
                 )
                 .await?;
                 let d = tmb.elapsed();
-                crate::exec::mrec("loader.gguf.bank.mtp", d);
+                crate::utils::mrec("loader.gguf.bank.mtp", d);
                 owl_shared::log_info!(
                     "gguf-bank.mtp",
                     "建 bank 耗时 {:.2}s（1 层，K=E）",
@@ -1506,7 +1507,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 }
             }
         } else if let Some(spec) = paged_for_build {
-            let mut runtime = crate::mem::expert_pool::build_qwen4_paged(
+            let mut runtime = crate::mem::build_qwen4_paged(
                 self.face, dir, &cfg, &local, spec, self.slice,
             )
             .await?;
@@ -1550,7 +1551,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 )
             })?;
             let tmb = std::time::Instant::now();
-            let rt = crate::mem::expert_pool::build_qwen4_mtp_paged(
+            let rt = crate::mem::build_qwen4_mtp_paged(
                 self.face,
                 dir,
                 &cfg,

@@ -18,6 +18,39 @@ pub struct SnapAssetDrop {
     pub disk_path: Option<std::path::PathBuf>,
 }
 
+/// **快照下沉 begin 阶段回执**：纯计划片 + 已预留的宿主槽台。
+///
+/// `plan` 与 `begin` 的副作用合并在一次 Store 调用内：调用方拿到的
+/// `pieces/table` 已可直接交给设备 swap；失败时 Store 自己完成宿主让位，
+/// 不把策略循环留给 engine。
+pub struct SnapOffloadBegin {
+    /// 设备 → 宿主各平面的搬运片。
+    pub pieces: Vec<Vec<owl_iface::contract::SwapPiece>>,
+    /// 已借出的宿主槽台（交给设备 swap，成功后带回 `commit_snap_offload`）。
+    pub table: SlotTable,
+}
+
+/// **快照回灌 begin 阶段回执**：纯计划片 + 已取出的宿主槽台。
+pub struct SnapOnloadBegin {
+    /// 宿主 → 设备各平面的搬运片。
+    pub pieces: Vec<Vec<owl_iface::contract::SwapPiece>>,
+    /// 已取出的宿主槽台（交给设备 swap，成功后带回 `commit_snap_onload`）。
+    pub table: SlotTable,
+}
+
+/// **准入侧丢弃快照的结果**（policy 与账在 store，设备槽清理在 engine）。
+pub enum SnapDropOutcome {
+    /// 账上已无此键（幂等：调用方只需清理可能残留的设备镜像槽）。
+    Missing,
+    /// 已出账；`drop` 带原层/字节/盘路径，调用方按层清槽并安排 unlink。
+    Dropped {
+        /// 丢弃后的资产描述。
+        drop: SnapAssetDrop,
+        /// 账说设备层但调用方事实为无槽（已强制出账，不再校验清槽）。
+        slot_lost: bool,
+    },
+}
+
 /// **释放一个快照 holder 的结果**（A2）。
 ///
 /// `remaining > 0` ⇒ 只减引用，内容仍在；`dropped = Some` 只在最后一个
@@ -29,6 +62,14 @@ pub struct SnapRelease {
     pub remaining: usize,
     /// 最后一个 holder 释放时的物理丢弃描述。
     pub dropped: Option<SnapAssetDrop>,
+}
+
+/// **一次释放 turn 全部快照 pin 的结果**（账在 store，设备槽清理在 engine）。
+pub struct TurnSnapRelease {
+    /// 释放后产生物理丢弃的 `(key, drop)`（engine 按层清槽/安排 unlink）。
+    pub drops: Vec<(SnapKey, SnapAssetDrop)>,
+    /// 账上已无此键的幂等项（engine 只需清理可能残留的设备镜像槽）。
+    pub missing: Vec<SnapKey>,
 }
 
 /// **快照 drop 的两阶段计划**（A5）。
@@ -835,6 +876,45 @@ impl StoreCore {
     /// turn holder 的释放糖。
     pub fn release_snap_for_turn(&mut self, turn: u64, key: SnapKey) -> StoreResult<SnapRelease> {
         self.release_snap(crate::state::SnapHolder::Turn(turn), key)
+    }
+
+    /// **释放一个 turn 名下全部快照 pin**（唯一生命周期口）。
+    ///
+    /// `gpu_slot_keys` = 调用方设备池当前真实在槽的快照键（事实输入）；
+    /// store 在释放前做 A5 槽/账预检，返回需 engine 处理的丢弃项与幂等缺失项。
+    pub fn release_turn_snaps(
+        &mut self,
+        turn: u64,
+        gpu_slot_keys: &[SnapKey],
+    ) -> StoreResult<TurnSnapRelease> {
+        let keys = self.snapshot.state.turn_snap_keys(turn);
+        let mut out = TurnSnapRelease {
+            drops: Vec::new(),
+            missing: Vec::new(),
+        };
+        for key in keys {
+            if self.snapshot.state.locate(key) == Some(Tier::Gpu)
+                && !self
+                    .snapshot
+                    .state
+                    .snap_has_other_holders(key, crate::SnapHolder::Turn(turn))
+                && !gpu_slot_keys.contains(&key)
+            {
+                return Err(crate::StoreError::Invariant(format!(
+                    "快照 {key:?} 最后一个 holder 释放前池内无槽(账/槽不平)"
+                )));
+            }
+            match self.release_snap_for_turn(turn, key) {
+                Ok(r) => {
+                    if let Some(drop) = r.dropped {
+                        out.drops.push((key, drop));
+                    }
+                }
+                Err(crate::StoreError::Unknown(_)) => out.missing.push(key),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     /// **A5：快照三层账对账**（返回不一致项；空 = 干净）。

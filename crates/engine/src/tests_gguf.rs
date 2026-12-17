@@ -17,8 +17,8 @@
 //! 本身就是强判据;真正的逐位判据在第二门。
 
 use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
-use crate::running::Engine;
-use crate::turn::TurnEvent;
+use crate::engine::Engine;
+use crate::sched::turn::TurnEvent;
 #[cfg(test)]
 use owl_macros::owl_test;
 use owl_shared::testkit::{resource, resource_ok};
@@ -582,7 +582,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
         g0 <= file_gib * 0.72,
         "rank0 设备 live {g0:.2} GiB > 文件 {file_gib:.2} × 0.72 —— 分片没生效(整份驻留?)"
     );
-    let tp = crate::tp::TpEngine::assemble(vec![e0, e1], vec![l0, l1])
+    let tp = crate::parallel::TpEngine::assemble(vec![e0, e1], vec![l0, l1])
         .await
         .expect("TP2 装配");
     let mut running = tp.run().await.expect("run");
@@ -915,7 +915,7 @@ async fn gpu_gguf_prefill_single() {
 #[cfg(test)]
 #[owl_test(gpu)]
 async fn gpu_gguf_4b_vlm_image_smoke() {
-    use crate::turn::TurnOpts;
+    use crate::sched::turn::TurnOpts;
     use owl_models::formats::gguf::resolve_mmproj_path;
 
     if !resource_ok("gguf:4b") {
@@ -1019,7 +1019,7 @@ async fn gpu_gguf_4b_vlm_image_smoke() {
 #[cfg(test)]
 #[owl_test(gpu)]
 async fn gpu_gguf_27b_vlm_image_smoke() {
-    use crate::turn::TurnOpts;
+    use crate::sched::turn::TurnOpts;
     use owl_models::formats::gguf::resolve_mmproj_path;
 
     if !resource_ok("gguf:27b") {

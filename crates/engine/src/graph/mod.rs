@@ -4,8 +4,10 @@
 //! **决策**归 `sched/`。执行路径的接缝纪律见
 //! `docs/devlog/graph/graph-model-seam.md`。
 
-pub(super) mod graph_fleet;
+mod graph_fleet;
 pub mod graph_plan;
+
+pub(crate) use graph_fleet::*;
 
 /// **fold 单图的行容量上限**（批记录直折图按「批宽 × 每轮行数」捕获）。
 ///

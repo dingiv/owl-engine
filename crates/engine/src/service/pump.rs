@@ -204,7 +204,7 @@ pub async fn run<D: DeviceClient>(
                     );
                     let ev = TurnEvent::Failed {
                         turn: t,
-                        err: crate::turn::TurnError::new(
+                        err: crate::sched::turn::TurnError::new(
                             "turn 已弃置（引擎未保留终态）；本次请求作废，请重试",
                         ),
                     };
@@ -402,7 +402,7 @@ async fn ttft_gate<D: DeviceClient>(
     if action == TtftOnExpire::Ignore {
         return;
     }
-    for e in running.ingress.ttft_expired(crate::running::now_ms()) {
+    for e in running.ingress.ttft_expired(crate::utils::now_ms()) {
         match action {
             TtftOnExpire::Ignore => {}
             TtftOnExpire::Warn => {
@@ -619,7 +619,7 @@ fn dispatch(sinks: &mut HashMap<u64, mpsc::Sender<StreamEvent>>, ev: TurnEvent) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::FinishReason;
+    use crate::sched::turn::FinishReason;
 
     fn prefill(turn: u64) -> TurnEvent {
         TurnEvent::Prefill {

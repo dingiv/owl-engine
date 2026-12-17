@@ -24,10 +24,10 @@ use crate::engine::EngineKnobs;
 use crate::graph_plan::{
     GraphPlan, GraphPlanDesc, InputSlot, OutputSlot, PlanCtx, PlanOutcome, RowLayout,
 };
-use crate::sampler::{REP_HISTORY_SENTINEL, REP_HISTORY_WINDOW};
-use crate::spec_runtime::DraftHead as _;
-use crate::spec_runtime::SpecRuntime;
-use crate::state::{ModelDims, StatePool};
+use crate::sampling::{REP_HISTORY_SENTINEL, REP_HISTORY_WINDOW};
+use crate::spec::DraftHead as _;
+use crate::spec::SpecRuntime;
+use crate::mem::{ModelDims, StatePool};
 use crate::Result;
 
 type T = std::time::Instant;
@@ -114,7 +114,7 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     pub qwen4_mtp: Vec<Option<GraphPlan<D>>>,
     /// **草稿步的子集头**（2026-12-13 W22；`None` = 用全表头）。
     /// 捕获期烘进 `qwen4_mtp` 图的闭包；eager 路从这里取。
-    pub qwen4_head_pick: Option<crate::draft::qwen4_mtp::DraftHeadPick>,
+    pub qwen4_head_pick: Option<crate::spec::DraftHeadPick>,
     /// **一轮草稿的接力缓冲**（`[depth]` F32 持久块）：每步的 `tok` 输出
     /// 用一次 4 B D2D 落到 `draft_out[step]`，轮末**一次** D2H 读回整轮草稿。
     /// 为什么：每步各自 D2H 会把"读回等排水"串进关键路径（实测 0.64 ms/步）。
@@ -581,7 +581,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     // DFlash2 的 propose 是独立 `dflash` 图（按 ring 捕获、taps
                     // 由 `stage_propose_taps(ring, depth)` 从当前档 verify 输出
                     // 拷入），不走 MTP 的 `DepthGraphs.propose` 桶。
-                    let want_propose = if boot.spec.mode == crate::spec_runtime::SpecMode::DFlash2
+                    let want_propose = if boot.spec.mode == crate::spec::SpecMode::DFlash2
                         || boot.role == owl_models::layers::qwen4::StageRole::First
                     {
                         0
@@ -625,7 +625,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // 一张图无法跨 ring 复用。并发档（max_batch=2）下第二会话原先只能走
         // eager propose；其草稿路径在 115k 双流实测会全出 mask（AL=1.00），
         // 且 eager 明显慢于图。这里按 ring 捕获，执行期按 active.gdn_slot 选图。
-        let dflash_rings = if boot.spec.mode == crate::spec_runtime::SpecMode::DFlash2 {
+        let dflash_rings = if boot.spec.mode == crate::spec::SpecMode::DFlash2 {
             boot.knobs.max_batch.max(1)
         } else {
             0
@@ -655,7 +655,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 // ⇒ 图内合并 + selector,输出 select 单缓冲。
                 let ds = match (dg.as_ref(), boot.spec.drafter.as_ref()) {
                     (Some(g), Some(d))
-                        if d.family() == crate::spec_runtime::SpecMode::DFlash2
+                        if d.family() == crate::spec::SpecMode::DFlash2
                             && boot.model.logits_vocab() != boot.model.vocab_size()
                             && boot.tp.as_ref().map(|t| t.plan.rank()).unwrap_or(0) == 0 =>
                     {
@@ -668,7 +668,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
         }
         // ③b.3 **草稿子集头**（W22）：图捕获**之前**建好（图要把它烘进去）。
-        let mut qwen4_head_pick: Option<crate::draft::qwen4_mtp::DraftHeadPick> = None;
+        let mut qwen4_head_pick: Option<crate::spec::DraftHeadPick> = None;
         if boot.spec.is_qwen4_mtp() {
             qwen4_head_pick = Self::build_draft_head_subset(&mut session, &boot).await?;
         }
@@ -676,8 +676,8 @@ impl<D: DeviceClient> GraphFleet<D> {
         // 覆盖到**满载轮**（`m = depth`）⇒ 桶数 = depth+2（含 t=1 的链步）。
         // 与 MTP 的 attach 面同源（pool.qsa_mtp_cache / mtp_kv_leaf 在捕获期烘进图）。
         // index = t ∈ 1..=buckets（0 不用）；face 不够时该桶降级 eager（有 WARN）。
-        let buckets = (boot.spec.depth().max(1) + 1)
-            .clamp(3, crate::state::QWEN4_MTP_MAX_DEPTH + 1);
+        let buckets = (boot.spec.depth.max(1) + 1)
+            .clamp(3, crate::mem::QWEN4_MTP_MAX_DEPTH + 1);
         let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> = (0..=buckets).map(|_| None).collect();
         if boot.spec.is_qwen4_mtp() {
             for (t, slot) in qwen4_mtp.iter_mut().enumerate().take(buckets + 1).skip(1) {
@@ -697,7 +697,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
         // ③b.4b **一轮草稿的接力缓冲**（每步 4 B D2D 落一格，轮末一次 D2H 读全轮）
         let qwen4_draft_out = if boot.spec.is_qwen4_mtp() {
-            let d = boot.spec.depth().max(1);
+            let d = boot.spec.depth.max(1);
             Some(
                 session
                     .face_mut()
@@ -719,7 +719,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // max/idx）与 `cand` 槽；收割面在 host 用两 rank 的 `tokv`/`logits`/`cand`
         // 做逐行拼接（`stage_batch_all`）。旧门直接跳过捕获 ⇒ 生产档
         // （`tp_vocab_split = true`）的 M2 静默失效（只剩单 turn spec）。
-        if crate::state::M2_BATCH_VERIFY && boot.spec.depth > 0 && boot.knobs.max_batch >= 2 {
+        if crate::mem::M2_BATCH_VERIFY && boot.spec.depth > 0 && boot.knobs.max_batch >= 2 {
             spec_batch_verify = (0..=boot.knobs.max_batch).map(|_| None).collect();
             // 捕 **1 / 2 / 最大宽**（中间宽由调度落回 2 或 MAX）：W=1 让**单 turn
             // spec 也走同一条批路径**（统一执行模型：不再有 solo/batch 两套
@@ -756,7 +756,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // 回放时用输入槽 `cu=[lo, lo+rows]` 选本 turn 那一段。
         // 同一张核在批 verify 里已被验证能吃两段 varlen（`cu=[0,8,16]`），此处只是
         // 把"段起点"从 0 挪到 rows_per —— 语义同源。
-        let fold_batch = if crate::state::M2_BATCH_VERIFY && !spec_batch_verify.is_empty() {
+        let fold_batch = if crate::mem::M2_BATCH_VERIFY && !spec_batch_verify.is_empty() {
             let depth = boot.spec.depth;
             let n_rec = boot.pool.gdn_count() * owl_shared::config::SPEC_FOLD_RECORDS_PER_LAYER;
             let mut fam: Vec<Option<GraphPlan<D>>> =
@@ -1126,7 +1126,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // **Qwen4 MTP 的 `h` 出口**（W20/W1）:verify 层的末层 4-stream 残差
         // (final mixer **之前**)是下一链步的种子。裸 decode 也要 —— 首轮
         // 草稿器探测路会拿单步 h 做草稿。0 = 本档非 Qwen4 MTP。
-        let mtp_h_cols = boot.spec.qwen4_mtp_h_cols();
+        let mtp_h_cols = boot.spec.qwen4_mtp_h;
         let fi_kcv: (Vec<TensorOps>, Vec<TensorOps>) = kv_caches.iter().cloned().unzip();
         // **滑窗层的环页表**(boot 期写死的位型块;静态内容 ⇒ 不必图输入槽,
         // 直接按块地址烘)。`None` = 本档无滑窗层(Qwen 等);有滑窗层但缺块 ⇒
@@ -1987,7 +1987,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let dflash_tap_decl = dflash_taps;
         // **Qwen4 MTP 的 `h` 种子出口**（W20/W1）：verify 图回传末层 4-stream
         // 残差（final mixer **之前**）`[rows, hc*H]`。与 DFlash2 taps 互斥。
-        let mtp_h_cols = boot.spec.qwen4_mtp_h_cols();
+        let mtp_h_cols = boot.spec.qwen4_mtp_h;
         if mtp_h_cols > 0 {
             vouts.push(OutputSlot {
                 name: "mtp_h".into(),
@@ -2813,7 +2813,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let block = d2.block();
         let depth = d2.depth();
         // 草稿打分头前缀上限（`[spec] mtp_head_rows`）：与 eager 路同源，烘进图。
-        let head_rows = boot.spec.mtp_head_rows();
+        let head_rows = boot.spec.mtp_head_rows;
         // **切档形态**（P1.1 × P2.1）:propose 图只出"半表 top-16 候选 + proj" ——
         // host 合并两 rank 候选后由 rank0 跑 select（全表域）。判据 = 事实
         // （本 rank logits 宽 < 全量），与引擎侧 `head_split_active` 同律。
@@ -3211,8 +3211,8 @@ impl<D: DeviceClient> GraphFleet<D> {
     async fn build_draft_head_subset(
         session: &mut GraphPlan<D>,
         boot: &FleetBoot<'_>,
-    ) -> Result<Option<crate::draft::qwen4_mtp::DraftHeadPick>> {
-        use crate::draft::qwen4_mtp::{
+    ) -> Result<Option<crate::spec::DraftHeadPick>> {
+        use crate::spec::{
             select_draft_vocab, DraftHeadI8Subset, DraftHeadPick, DraftHeadSubset,
         };
         let q4 = match boot
@@ -3225,7 +3225,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         };
         // 档位来自 `[spec] mtp_draft_vocab`（单一事实源；零 env）：
         // `full` = 关子集，草稿步用全表头（W22 之前的行为，逐位一致）。
-        let vocab_mode = boot.spec.mtp_draft_vocab();
+        let vocab_mode = boot.spec.mtp_draft_vocab;
         if vocab_mode == owl_shared::config::MtpDraftVocab::Full {
             owl_shared::log_info!("boot", "草稿子集头: mtp_draft_vocab=full ⇒ 用全表头");
             return Ok(None);
@@ -3244,7 +3244,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let Some(tok) = boot.tok else {
             return Ok(None);
         };
-        let ids = match select_draft_vocab(tok, q4.vocab_size(), boot.spec.mtp_draft_vocab()) {
+        let ids = match select_draft_vocab(tok, q4.vocab_size(), boot.spec.mtp_draft_vocab) {
             Ok(v) => v,
             Err(e) => {
                 owl_shared::log_warn!("boot", "草稿子集头: 选子集失败({e}) ⇒ 用全表头");
@@ -3272,11 +3272,11 @@ impl<D: DeviceClient> GraphFleet<D> {
         // **优先级**（唯一规范）：挑选行子集在场 ⇒ `[spec] mtp_head_rows` 不生效。
         // 两条路都能省字节，但子集是"按内容选行"（中英都保住），前缀是"按 id 截断"
         // （砍 CJK）⇒ 同时开时让子集赢，并**说出来**（不静默忽略配置）。
-        if boot.spec.mtp_head_rows() > 0 {
+        if boot.spec.mtp_head_rows > 0 {
             owl_shared::log_info!(
                 "boot",
                 "草稿子集头在场（{n_sub} 行）⇒ [spec] mtp_head_rows={} 不生效（挑选行优先）",
-                boot.spec.mtp_head_rows()
+                boot.spec.mtp_head_rows
             );
         }
         // ① **GGUF 块槽头**：拷块字节（原路，逐 run D2D）
@@ -3495,7 +3495,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         boot: &FleetBoot<'_>,
         _t0: T,
         t: usize,
-        sub: Option<&crate::draft::qwen4_mtp::DraftHeadPick>,
+        sub: Option<&crate::spec::DraftHeadPick>,
     ) -> Result<Option<GraphPlan<D>>> {
         let pool = boot.pool;
         let _dims = boot.dims;
@@ -3510,11 +3510,11 @@ impl<D: DeviceClient> GraphFleet<D> {
         };
         let gmax = pool.qsa_mtp_gmax().unwrap_or(0);
         let nb = pool.geom.nb;
-        let cols = boot.spec.qwen4_mtp_h_cols();
+        let cols = boot.spec.qwen4_mtp_h;
         let vocab = boot.model.logits_vocab();
         // **打分头前缀上限**（`[spec] mtp_head_rows`；0 = 全表）—— 图里烘成常量：
         // 改档必须重捕（boot 期一次性事实，与 depth 同律）。
-        let head_rows = boot.spec.mtp_head_rows();
+        let head_rows = boot.spec.mtp_head_rows;
         let env = boot.spec.draft_env;
         let model = Arc::clone(&boot.model);
         let rope = boot.rope.clone();
@@ -3662,7 +3662,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 // **打分头**：唯一真源 = `draft_head_logits`（与 eager 路同源）。
                 // 子集在场的输出是**子集下标**（host 用 `row_to_id` 映回）；
                 // `mtp_head_rows > 0` 的前缀子集输出下标**直接是 token id**。
-                let (logits, n_rows) = crate::draft::qwen4_mtp::draft_head_logits(
+                let (logits, n_rows) = crate::spec::draft_head_logits(
                     q4,
                     pick_ref.as_ref(),
                     &env.gguf,

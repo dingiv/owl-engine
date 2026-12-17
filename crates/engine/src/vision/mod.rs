@@ -7,5 +7,10 @@
 //! 视觉塔本身的层实现在 `owl-models`;tower 的注意力核走 `cu/flash_attn`(FA2 hdim72)。
 //! 缓存失效三层的受控实验见 `docs/llama.cpp/mtmd-hybrid-缓存失效-排查实录.md`。
 
-pub(super) mod img_evict;
-pub(super) mod vlm;
+mod block_tags;
+mod img_evict;
+mod vlm;
+
+pub(crate) use block_tags::*;
+pub(crate) use img_evict::*;
+pub(crate) use vlm::*;

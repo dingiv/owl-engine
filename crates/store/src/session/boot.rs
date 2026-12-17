@@ -270,11 +270,6 @@ impl Store {
         self.core.disk.kv_disk_contains(hash)
     }
 
-    /// KV 块内容是否在宿主或盘层（待回灌资产的在场判据）。
-    pub fn block_in_host_or_disk(&self, hash: crate::ChainHash) -> bool {
-        self.kv_host_contains(hash) || self.kv_disk_contains(hash)
-    }
-
     /// 快照内容是否在宿主层。
     pub fn snap_host_contains(&self, key: crate::SnapKey) -> bool {
         self.core.snapshot.host.contains(key)
@@ -404,16 +399,15 @@ impl Store {
         self.core.disk.kv_disk_resident_count()
     }
 
-    /// 回灌纯计划（不 take/不分配；engine 执行前调 `begin_onload_plan`）。
-    pub fn plan_onload(
-        &self,
+    /// **一次 begin 完成回灌计划与资源预留**：占用宿主内容 + 分配设备槽 + 组片。
+    ///
+    /// 返回的 `InPlan` 已含本次要搬的 `chains/slots/pieces/table`，engine
+    /// 直接交设备 swap；失败时 store 内部已回滚，不留半态。
+    pub fn begin_onload(
+        &mut self,
         chains: &[crate::ChainHash],
     ) -> crate::StoreResult<crate::InPlan> {
-        self.core.kv_blocks.plan_onload(chains)
-    }
-
-    /// 显式占用宿主内容 + 分配设备槽 + 组片（begin 阶段副作用）。
-    pub fn begin_onload_plan(&mut self, plan: crate::InPlan) -> crate::StoreResult<crate::InPlan> {
+        let plan = self.core.kv_blocks.plan_onload(chains)?;
         self.core.kv_blocks.begin_onload_plan(plan)
     }
 
@@ -470,9 +464,13 @@ impl Store {
         self.core.snapshot.state.snap_holder_count(key)
     }
 
-    /// 某 turn 持有的全部快照键。
-    pub fn turn_snap_keys(&self, turn: u64) -> Vec<crate::SnapKey> {
-        self.core.snapshot.state.turn_snap_keys(turn)
+    /// **释放 turn 名下全部快照 holder**（A5 槽/账预检 + 幂等未知收口一次完成）。
+    pub fn release_turn_snaps(
+        &mut self,
+        turn: u64,
+        gpu_slot_keys: &[crate::SnapKey],
+    ) -> crate::StoreResult<crate::TurnSnapRelease> {
+        self.core.release_turn_snaps(turn, gpu_slot_keys)
     }
 
     /// 全部快照的层账列表。
@@ -517,25 +515,45 @@ impl Store {
         self.core.release_snap_for_session(session, key)
     }
 
-    /// 丢弃快照计划（保留 holder 语义）。
-    pub fn plan_drop_snap(&self, key: crate::SnapKey) -> crate::StoreResult<crate::SnapDropPlan> {
-        self.core.plan_drop_snap(key)
-    }
-
-    /// 强制丢弃快照计划（忽略 holder）。
-    pub fn plan_drop_snap_forced(
-        &self,
-        key: crate::SnapKey,
-    ) -> crate::StoreResult<crate::SnapDropPlan> {
-        self.core.plan_drop_snap_forced(key)
-    }
-
-    /// 快照丢弃落账。
-    pub fn commit_drop_snap(
+    /// **快照丢弃（准入/替换用）**：计划、设备槽事实校验与强制重试一次收口。
+    ///
+    /// 调用方只报设备槽是否在场；是否因槽丢失而强制出账由 store 决定。
+    /// `Ok(Missing)` = 账上已无此键（幂等）；`Ok(Dropped)` = 已出账。
+    pub fn drop_snap_asset_for_admit(
         &mut self,
-        plan: &crate::SnapDropPlan,
-    ) -> crate::StoreResult<crate::SnapAssetDrop> {
-        self.core.commit_drop_snap(plan)
+        key: crate::SnapKey,
+        force: bool,
+        dev_slot_present: bool,
+    ) -> crate::StoreResult<crate::SnapDropOutcome> {
+        let planned = if force {
+            self.core.plan_drop_snap_forced(key)
+        } else {
+            self.core.plan_drop_snap(key)
+        };
+        let plan = match planned {
+            Ok(p) => p,
+            Err(crate::StoreError::Unknown(_)) => return Ok(crate::SnapDropOutcome::Missing),
+            Err(e) => return Err(e),
+        };
+        if plan.tier == crate::Tier::Gpu && !dev_slot_present {
+            let forced = match self.core.plan_drop_snap_forced(key) {
+                Ok(p) => p,
+                Err(crate::StoreError::Unknown(_)) => {
+                    return Ok(crate::SnapDropOutcome::Missing);
+                }
+                Err(e) => return Err(e),
+            };
+            let drop = self.core.commit_drop_snap(&forced)?;
+            return Ok(crate::SnapDropOutcome::Dropped {
+                drop,
+                slot_lost: true,
+            });
+        }
+        let drop = self.core.commit_drop_snap(&plan)?;
+        Ok(crate::SnapDropOutcome::Dropped {
+            drop,
+            slot_lost: false,
+        })
     }
 
     /// 宿主可下沉的快照候选（按 store 策略排序）。
@@ -557,18 +575,54 @@ impl Store {
         self.core.snapshot.host.hint_failures()
     }
 
-    /// 快照设备 → 宿主下沉纯计划（不借宿主槽台）。
-    pub fn plan_snap_offload(
-        &self,
+    /// **一次 begin 完成快照下沉计划 + 宿主让位 + 宿主槽台预留**。
+    ///
+    /// 与旧 engine 编排序列等价，但策略循环收口在 store：
+    /// 1. 先按快照角色/复用策略做宿主让位（有盘副本只降层，不丢内容）；
+    /// 2. 若宿主槽仍满则继续让位重试；只有盘也放不下才由调用方走最后 Drop。
+    pub fn begin_snap_offload(
+        &mut self,
         key: crate::SnapKey,
         slot: u32,
-    ) -> crate::StoreResult<Vec<Vec<owl_iface::contract::SwapPiece>>> {
-        self.core.plan_snap_offload(key, slot)
-    }
-
-    /// 显式借快照下沉宿主槽台。
-    pub fn begin_snap_offload(&mut self) -> crate::StoreResult<crate::SlotTable> {
-        self.core.begin_snap_offload()
+    ) -> crate::StoreResult<crate::SnapOffloadBegin> {
+        let pieces = self.core.plan_snap_offload(key, slot)?;
+        for _ in 0..8 {
+            let plan = self.core.plan_snap_host_reclaim(key)?;
+            if plan.is_empty() {
+                break;
+            }
+            let (kv, snap) = self.core.commit_host_relief(&plan)?;
+            if kv == 0 && snap == 0 {
+                break;
+            }
+            owl_shared::log_info!(
+                "store",
+                "快照下沉前宿主让位:KV {kv} 块 / 快照 {snap} 字节（target={key:?}）"
+            );
+        }
+        for attempt in 0..8 {
+            match self.core.begin_snap_offload() {
+                Ok(table) => return Ok(crate::SnapOffloadBegin { pieces, table }),
+                Err(crate::StoreError::Exhausted(why)) => {
+                    let plan = self.core.plan_snap_host_reclaim(key)?;
+                    if plan.is_empty() {
+                        return Err(crate::StoreError::Exhausted(why));
+                    }
+                    let (kv, snap) = self.core.commit_host_relief(&plan)?;
+                    if kv == 0 && snap == 0 {
+                        return Err(crate::StoreError::Exhausted(why));
+                    }
+                    owl_shared::log_info!(
+                        "store",
+                        "快照下沉宿主仍满 ⇒ 让位 KV {kv} 块 / 快照 {snap} 字节后重试(target={key:?}, attempt={attempt})"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(crate::StoreError::Exhausted(format!(
+            "快照下沉宿主让位重试超限(target={key:?})"
+        )))
     }
 
     /// 快照下沉回滚。
@@ -585,18 +639,15 @@ impl Store {
         self.core.commit_snap_offload(key, table)
     }
 
-    /// 快照宿主 → 设备回灌纯计划（不取宿主内容）。
-    pub fn plan_snap_onload(
-        &self,
+    /// **一次 begin 完成快照回灌计划 + 宿主内容取出**。
+    pub fn begin_snap_onload(
+        &mut self,
         key: crate::SnapKey,
         slot: u32,
-    ) -> crate::StoreResult<Vec<Vec<owl_iface::contract::SwapPiece>>> {
-        self.core.plan_snap_onload(key, slot)
-    }
-
-    /// 显式取出宿主内容作为回灌槽台。
-    pub fn begin_snap_onload(&mut self, key: crate::SnapKey) -> crate::StoreResult<crate::SlotTable> {
-        self.core.begin_snap_onload(key)
+    ) -> crate::StoreResult<crate::SnapOnloadBegin> {
+        let pieces = self.core.plan_snap_onload(key, slot)?;
+        let table = self.core.begin_snap_onload(key)?;
+        Ok(crate::SnapOnloadBegin { pieces, table })
     }
 
     /// 快照回灌回滚。
@@ -677,17 +728,14 @@ impl Store {
         self.core.plan_checkpoint_kv(tokens, tags, quota_bytes)
     }
 
-    /// 盘上块读回计划。
-    pub fn plan_read_blocks(
-        &self,
+    /// **一次 begin 完成只读拷贝计划与宿主槽台预留**（checkpoint 用）。
+    pub fn begin_read_blocks(
+        &mut self,
         chains: &[crate::ChainHash],
     ) -> crate::StoreResult<crate::ReadPlan> {
-        self.core.kv_blocks.plan_read_blocks(chains)
-    }
-
-    /// 显式借只读拷贝宿主槽台。
-    pub fn begin_read_blocks_plan(&mut self, plan: &mut crate::ReadPlan) -> crate::StoreResult<()> {
-        self.core.kv_blocks.begin_read_blocks_plan(plan)
+        let mut plan = self.core.kv_blocks.plan_read_blocks(chains)?;
+        self.core.kv_blocks.begin_read_blocks_plan(&mut plan)?;
+        Ok(plan)
     }
 
     /// 回收读回计划的宿主台。
@@ -776,46 +824,47 @@ impl Store {
         self.core.kv_blocks.chain_blocks(tail)
     }
 
-    /// 逐块下沉纯计划（宿主满 = Exhausted，由调用方先 plan_host_relief/commit_host_relief）。
-    pub fn plan_kv_offload_blocks_scoped(
-        &self,
+    /// **一次 begin 完成逐块下沉计划与宿主槽台预留**（宿主满时 store 内部先让位）。
+    ///
+    /// `protect` = 本请求实际要保留的链（与待沉链一并进入宿主让位保护面）。
+    pub fn begin_kv_offload_blocks(
+        &mut self,
         chains: &[crate::ChainHash],
         protect: &[crate::ChainHash],
     ) -> crate::StoreResult<crate::kv_block_store::BlockOutPlan> {
-        self.core.plan_kv_offload_blocks_scoped(chains, protect)
-    }
-
-    /// 显式借逐块下沉宿主槽台（begin 阶段副作用）。
-    pub fn begin_kv_offload_blocks(
-        &mut self,
-        plan: &mut crate::kv_block_store::BlockOutPlan,
-    ) -> crate::StoreResult<()> {
-        self.core.begin_kv_offload_blocks(plan)
-    }
-
-    /// 快照下沉前的宿主让位计划（纯查询；engine 执行 commit_host_relief 后重试）。
-    pub fn plan_snap_host_reclaim(
-        &self,
-        key: crate::SnapKey,
-    ) -> crate::StoreResult<crate::HostReliefPlan> {
-        self.core.plan_snap_host_reclaim(key)
-    }
-
-    /// 宿主让位计划（纯查询）。
-    pub fn plan_host_relief(
-        &self,
-        need: usize,
-        protect: &[crate::ChainHash],
-    ) -> crate::StoreResult<crate::HostReliefPlan> {
-        self.core.plan_host_relief(need, protect)
-    }
-
-    /// 提交宿主让位计划（engine 执行丢块/快照让位后回账）。
-    pub fn commit_host_relief(
-        &mut self,
-        plan: &crate::HostReliefPlan,
-    ) -> crate::StoreResult<(usize, usize)> {
-        self.core.commit_host_relief(plan)
+        for attempt in 0..8 {
+            let mut plan = self.core.plan_kv_offload_blocks_scoped(chains, protect)?;
+            match self.core.begin_kv_offload_blocks(&mut plan) {
+                Ok(()) => return Ok(plan),
+                Err(crate::StoreError::Exhausted(why)) => {
+                    let need = plan.blocks.len();
+                    if need == 0 {
+                        return Err(crate::StoreError::Exhausted(why));
+                    }
+                    let mut guarded = Vec::with_capacity(chains.len() + protect.len());
+                    guarded.extend_from_slice(chains);
+                    guarded.extend_from_slice(protect);
+                    guarded.sort_unstable();
+                    guarded.dedup();
+                    let relief = self.core.plan_host_relief(need, &guarded)?;
+                    if relief.is_empty() {
+                        return Err(crate::StoreError::Exhausted(why));
+                    }
+                    let (kv, snap) = self.core.commit_host_relief(&relief)?;
+                    if kv == 0 && snap == 0 {
+                        return Err(crate::StoreError::Exhausted(why));
+                    }
+                    owl_shared::log_info!(
+                        "store",
+                        "宿主让位:offload 前先逐最冷 {kv} 块 KV / {snap} 字节快照(store 计划;需 {need} 槽, attempt={attempt})"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(crate::StoreError::Exhausted(
+            "逐块下沉宿主让位重试超限".into(),
+        ))
     }
 
     /// 逐块下沉回滚。
@@ -1065,22 +1114,6 @@ impl Store {
     /// 设备槽引用计数 -1。
     pub fn decref_slot(&mut self, slot: u32) -> crate::StoreResult<()> {
         self.core.kv_blocks.decref(slot)
-    }
-
-    /// 未带保护面的逐块下沉纯计划（仅诊断/覆盖/测试面使用）。
-    pub fn plan_kv_offload_blocks(
-        &self,
-        chains: &[crate::ChainHash],
-    ) -> crate::StoreResult<crate::kv_block_store::BlockOutPlan> {
-        self.core.plan_kv_offload_blocks_scoped(chains, &[])
-    }
-
-    /// 显式借逐块下沉宿主槽台。
-    pub fn begin_kv_offload_blocks_plan(
-        &mut self,
-        plan: &mut crate::kv_block_store::BlockOutPlan,
-    ) -> crate::StoreResult<()> {
-        self.core.begin_kv_offload_blocks(plan)
     }
 
     /// 登记带增量的链（覆盖/诊断面）。

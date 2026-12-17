@@ -390,7 +390,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     // ── 对照:链级票此时**整链 Busy**(一块活跃 ⇒ 整条链不出票)
     assert!(
         matches!(
-            plan_offload(&mut l, *a.last().expect("尾")),
+            plan_offload(&l, *a.last().expect("尾")),
             Err(owl_store::StoreError::Busy(_))
         ),
         "链级票的粗化:一块活跃 ⇒ 整链否决(本测试要证的正是它的反面)"
@@ -400,7 +400,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     let (n, skipped) = engine_offload_blocks(&mut l, &mut face, &a)
         .await
         .expect("逐块下沉");
-    let why = plan_offload_blocks(&mut l, &[a[0], a[1], a[2]])
+    let why = plan_offload_blocks(&l, &[a[0], a[1], a[2]])
         .map(|p| p.skipped.len())
         .unwrap_or(0);
     eprintln!(
@@ -431,7 +431,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     );
 
     // ── 幂等(趁块还在宿主):重复请求全 `AlreadyHost`,零搬运、不借台
-    let again = plan_offload_blocks(&mut l, &[a[0], a[2]]).expect("重复请求");
+    let again = plan_offload_blocks(&l, &[a[0], a[2]]).expect("重复请求");
     assert!(again.is_empty(), "已在宿主 ⇒ 无票(不借台、零副作用)");
     assert!(
         again
@@ -463,7 +463,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     ));
 
     // ── 未知身份 ⇒ `Unknown`(不静默当成功)
-    let unk = plan_offload_blocks(&mut l, &[ChainHash::new(0xDEAD)]).expect("未知身份");
+    let unk = plan_offload_blocks(&l, &[ChainHash::new(0xDEAD)]).expect("未知身份");
     assert!(unk.is_empty());
     assert_eq!(unk.skipped[0].1, SkipWhy::Unknown);
 }

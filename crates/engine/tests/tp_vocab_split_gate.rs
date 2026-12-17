@@ -176,7 +176,7 @@ async fn run_arm(dir: &Path, oa: usize, ob: usize, chunk: usize, vsplit: bool) -
             _ => {}
         }
     }
-    let toks = r.memory.session_token_ids(sid).expect("会话账不在");
+    let toks = r.session_token_ids(sid).expect("会话账不在");
     let gen = toks[prompt_len..].to_vec();
     let l0_last = r
         .device

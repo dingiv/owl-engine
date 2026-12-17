@@ -108,7 +108,7 @@ async fn first_step_logits(
             _ => {}
         }
     }
-    let toks = running.memory.session_token_ids(sid).unwrap_or_default();
+    let toks = running.session_token_ids(sid).unwrap_or_default();
     let gen = if toks.len() > prompt_len {
         toks[prompt_len..].to_vec()
     } else {

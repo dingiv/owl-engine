@@ -4,7 +4,7 @@
 //! 一起回灌）。旧的 `Acquire::Load` / `State::Resident` 双入口已删除。
 //!
 //! 本模块只放**请求与回执类型**；执行臂是
-//! [`Engine::store_hook`](crate::running::Engine::store_hook)
+//! [`Engine::store_hook`](crate::engine::Engine::store_hook)
 //! （在 `running.rs`，因为要访问设备/账房的私有方法）。
 //!
 //! # 当前迁移阶段（2026-10-25，Phase 1–4 全部完成）
@@ -61,6 +61,10 @@ pub(crate) enum Acquire {
         need: Need,
         /// 与准入 dry-run 同一份保护面（`None` = 执行臂按队列头重算）。
         protect: Option<Protected>,
+        /// 是否允许本次腾位做 idle-session 配对对账。
+        ///
+        /// 启动中间态（Grant 已提交、块表尚未落位）必须为 false；正常腾位为 true。
+        reconcile_pairs: bool,
     },
     /// 状态快照域：选槽或就位。
     State(StateAcquire),
@@ -165,6 +169,7 @@ impl StoreHook {
         Self::Acquire(Acquire::Capacity {
             need,
             protect: None,
+            reconcile_pairs: true,
         })
     }
 
@@ -173,6 +178,16 @@ impl StoreHook {
         Self::Acquire(Acquire::Capacity {
             need,
             protect: Some(protect),
+            reconcile_pairs: true,
+        })
+    }
+
+    /// 启动中间态的容量腾位：禁止 idle-session 配对对账。
+    pub(crate) fn capacity_scoped_no_reconcile(need: Need, protect: Protected) -> Self {
+        Self::Acquire(Acquire::Capacity {
+            need,
+            protect: Some(protect),
+            reconcile_pairs: false,
         })
     }
 

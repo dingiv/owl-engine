@@ -168,7 +168,6 @@ async fn run_turn_steps(
         }
     }
     let toks = running
-        .memory
         .session_token_ids(sid)
         .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 账不在")))?;
     let gen = toks[prompt_len..].to_vec();

@@ -3,6 +3,12 @@
 //!
 //! 设计见 `docs/devlog/comm/tp2-design.md`;全账见 `comm/tp2-log.md`。
 
-pub(super) mod link;
-pub(super) mod pp;
-pub(super) mod tp;
+mod link;
+mod pp;
+mod tp;
+
+pub(crate) use link::*;
+pub(crate) use pp::*;
+#[cfg(test)]
+pub(crate) use tp::check_staging_health;
+pub use tp::{TpEngine, TpOpts, TpStaging};

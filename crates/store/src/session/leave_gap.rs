@@ -297,7 +297,7 @@ impl Store {
                 .block_hashes
                 .get(old_page)
                 .copied()
-                .map(|h| SnapKey::at_boundary(h)),
+                .map(SnapKey::at_boundary),
         };
         Some(LeaveGapReusePlan {
             hashes,

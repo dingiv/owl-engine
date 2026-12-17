@@ -12,10 +12,10 @@ use owl_iface::handle::DeviceHandle;
 use owl_models::layers::qwen4::StageRole;
 
 use crate::engine::{boot_rank, into_running, EngineBuilder, TpPoolShare};
-use crate::exec::join2;
+use crate::utils::join2;
 use crate::loader::LoadedModel;
-use crate::parallel::link::StageLink;
-use crate::running::Engine;
+use crate::parallel::StageLink;
+use crate::engine::Engine;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -67,7 +67,7 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
     let prefill_rows =
         cfg_last
             .prefill_chunk
-            .saturating_add(crate::sched::scheduler::prefill_tail_merge_for(
+            .saturating_add(crate::sched::prefill_tail_merge_for(
                 cfg_last.prefill_chunk,
             ));
     let cap_rows = prefill_rows
@@ -181,7 +181,7 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
     // 请求照常返回）。这与「配置说了、执行面按 Off 跑」是同一种静默失配，
     // 在轮内两段接线（首段 verify → h → 末段 verify+接受）落地前必须响亮拒。
     if let Some(p) = running.device.peer.as_ref() {
-        if p.spec_rt.drafter.is_some() && running.device.dev.spec_rt.depth() == 0 {
+        if p.spec_rt.drafter.is_some() && running.device.dev.spec_rt.depth == 0 {
             return Err(ModelError::Msg(
                 "[pp] 投机分卡（M5-b）未接线：末段已建草稿器，但决策/轮内两段执行面仍是首段\
                  （`device.dev.spec_rt`）。请把 [spec].depth 设为 0，或等 M5-b\
@@ -208,7 +208,7 @@ async fn pp_p2p_setup<D: DeviceClient + 'static>(
     hc: usize,
     hidden: usize,
     cap_rows: usize,
-) -> Result<crate::running::PpP2p> {
+) -> Result<crate::engine::PpP2p> {
     use owl_iface::contract::{Bytes, Dtype};
     let slot_bytes = cap_rows
         .checked_mul(hidden)
@@ -287,7 +287,7 @@ async fn pp_p2p_setup<D: DeviceClient + 'static>(
         .peer_alloc(4096, "pp.ho.err.last")
         .await?;
     let err_last = err_last.view(Dtype::U32, 1);
-    Ok(crate::running::PpP2p {
+    Ok(crate::engine::PpP2p {
         ready_own,
         ready_alias,
         ready_flags_own,
