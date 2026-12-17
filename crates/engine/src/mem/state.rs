@@ -264,8 +264,6 @@ pub(crate) struct PleStateBank {
     /// （实测：`prefix_cache` + `snap_device_slots>0` 时 `cached_tokens>0` 但输出不逐位）。
     /// 槽号与 GDN 同源（`PleStatePlan::check_slots`），所以两边同一个 `idx`。
     snaps: Vec<BlockN>,
-    /// 快照槽数（= `snap_device_slots`；0 = 无快照池 ⇒ 快照缓冲不分配）
-    snap_slots: usize,
 }
 
 impl PleStateBank {
@@ -299,7 +297,6 @@ impl PleStateBank {
             plan,
             states,
             snaps,
-            snap_slots,
         })
     }
 
@@ -397,6 +394,7 @@ impl PleStateBank {
 pub(crate) struct QsaBank {
     plan: QsaCachePlan,
     compressed: Vec<BlockN>,
+    #[allow(dead_code)] // 持有 ring 设备块；单元测试经 caches() 读取
     ring: Vec<BlockN>,
     /// 跨 chunk raw K tail `[max_seqs, 3, idx_dim]`（每层一块；每步原地更新）
     carry: Vec<BlockN>,
@@ -524,6 +522,7 @@ impl QsaBank {
     }
 
     /// 模型侧叶子：`(compressed [nb,states,1,dim], ring [max_seqs,ring,1,dim])`。
+    #[cfg(test)]
     pub(crate) fn caches(&self, nb_kv: usize) -> Vec<(TensorOps, TensorOps)> {
         let p = self.plan;
         self.compressed
@@ -865,16 +864,6 @@ impl StatePool {
     /// PLE 状态叶子（None = 本模型无 PLE）；每层 `[slots, C, state_len]` f32。
     pub(crate) fn ple_states(&self) -> Option<Vec<TensorOps>> {
         self.ple.as_ref().map(PleStateBank::leaves)
-    }
-
-    /// PLE conv 状态的固定字节账（boot 报告/预算用）。
-    pub(crate) fn ple_state_bytes(&self) -> usize {
-        self.ple.as_ref().map_or(0, PleStateBank::bytes)
-    }
-
-    /// QSA cache 叶子（None = 本模型无 QSA）；每层 `(compressed, ring)`。
-    pub(crate) fn qsa_caches(&self) -> Option<Vec<(TensorOps, TensorOps)>> {
-        self.qsa.as_ref().map(|q| q.caches(self.geom.nb_kv))
     }
 
     /// **QSA 每层持久 cache**（模型 `ForwardCtx.qsa_kvs` 的唯一来源）。
@@ -2322,33 +2311,6 @@ impl StatePool {
         }
     }
 
-    /// 主 KV 池 K 叶子形状。**含 padding dump 页**(块尺寸 = 形状元素数;
-    /// 盘外页只作 bucket padding 假行的槽落点,永不进页链 ⇒ 绝不被读)。
-    /// ⚠️ MTP/草稿池用 [`StatePool::k_shape`](本函数不含 dump 页:那两个池单独分配,没多页)。
-    pub(crate) fn k_shape_kv(&self) -> Vec<usize> {
-        let d = &self.geom.dims;
-        if self.geom.paged {
-            vec![
-                self.geom.nb_kv,
-                d.hkv,
-                d.hd / self.geom.x,
-                self.geom.page,
-                self.geom.x,
-            ]
-        } else {
-            vec![self.geom.nb_kv, d.hkv, d.hd]
-        }
-    }
-
-    pub(crate) fn v_shape_kv(&self) -> Vec<usize> {
-        let d = &self.geom.dims;
-        if self.geom.paged {
-            vec![self.geom.nb_kv, d.hkv, d.hd, self.geom.page]
-        } else {
-            vec![self.geom.nb_kv, d.hkv, d.hd]
-        }
-    }
-
     /// padding dump 页的 KV 平面槽基址(槽号 = 页号 × page;None = 无桶档)
     /// 逐层 KV cache 叶子句柄((k, v);slots/kv_lens/block_tables 由
     /// 调用方按步注入 —— 图闭包注输入槽,prefill 注 from_host 标量行)
@@ -3257,8 +3219,6 @@ struct AllocCtx<'a> {
     swa_pages: usize,
     seq_tokens: usize,
     snap_device_slots: usize,
-    /// 本档 prefill 单 chunk 行数（末块合并上限的输入）
-    prefill_chunk: usize,
 }
 
 impl<'a> AllocCtx<'a> {
@@ -3612,7 +3572,6 @@ impl<'a> AllocCtx<'a> {
             swa_pages,
             seq_tokens,
             snap_device_slots,
-            prefill_chunk,
         })
     }
 }
@@ -4028,10 +3987,8 @@ impl KvBank {
             None
         } else if !paged {
             Some("本档非分页池 —— XQA 只服务分页形态".to_string())
-        } else if let Err(why) = xqa_caps(&dims, page, plan.kv) {
-            Some(why)
         } else {
-            None
+            xqa_caps(&dims, page, plan.kv).err()
         };
         if let Some(why) = decline.as_deref() {
             owl_shared::log_warn!(
@@ -4642,6 +4599,7 @@ impl Qwen4StateFacts {
     ///
     /// `enable_ple = false`（P0 smoke 档）⇒ 不派生 PLE plan（与
     /// `Qwen4Model::new_with_ple` 的开关同源语义）。
+    #[cfg(test)]
     pub(crate) fn from_cfg(cfg: &owl_models::formats::qwen4::Qwen4Cfg, enable_ple: bool) -> Self {
         use owl_models::formats::qwen4::LayerKind;
         let t = &cfg.text;
@@ -4894,13 +4852,13 @@ mod ple_state_tests {
             .await
             .expect("alloc");
         // 1 层 × 3 槽 × 8 ch × 9 历史 × 4B = 864B
-        assert_eq!(bank.bytes(), 1 * 3 * 8 * 9 * 4);
+        assert_eq!(bank.bytes(), 3 * 8 * 9 * 4);
         let leaves = bank.leaves();
         assert_eq!(leaves.len(), 1);
         assert_eq!(leaves[0].shape().to_vec(), vec![3, 8, 9]);
         assert_eq!(leaves[0].dtype(), Dtype::F32);
         // 快照片：每槽一行（8 × 9 × 4B = 288B）；一条快照 = 288B
-        assert_eq!(bank.snap_bytes(), 1 * 8 * 9 * 4);
+        assert_eq!(bank.snap_bytes(), 8 * 9 * 4);
         let pieces = bank.snap_pieces();
         assert_eq!(pieces.len(), 1);
         assert_eq!(pieces[0].1, 8 * 9 * 4);

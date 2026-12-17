@@ -21,8 +21,11 @@
 //! 运行：`OWL_TEST_DEVICE=01:00.0 cargo test -p owl-cuda --test stream_order_gate`
 //! （未设 = skip，不隐式选卡）
 
-use owl_cuda::{test_device_ordinal_opt, Command as Envelope, DeviceClient, DeviceSelector, Dtype, GpuClient, GpuServer};
-use owl_iface::command::{Command, Outcome};
+use owl_cuda::{
+    test_device_ordinal_opt, Command as Envelope, DeviceClient, DeviceSelector, Dtype, GpuClient,
+    GpuServer,
+};
+use owl_iface::command::Command;
 use owl_iface::contract::UpStream;
 
 /// 手工组装（与 `gpu_server` 同款：管道外部创建，server 跑专职线程）。
@@ -55,7 +58,11 @@ async fn alloc(c: &mut GpuClient, elems: usize, name: &str) -> owl_iface::contra
     .expect("alloc 应回 Buf")
 }
 
-async fn copy_block(c: &mut GpuClient, src: &owl_iface::contract::Bytes, dst: &owl_iface::contract::Bytes) {
+async fn copy_block(
+    c: &mut GpuClient,
+    src: &owl_iface::contract::Bytes,
+    dst: &owl_iface::contract::Bytes,
+) {
     let n = src.len * src.dtype.size_bytes();
     c.exec(Command::CopyBlock {
         src: src.id,
@@ -165,7 +172,11 @@ async fn compute_upload_then_compute_read_needs_no_event() {
         "同流（Compute）上传不得触发跨流补序（{} → {}）",
         before.1, after.1
     );
-    assert_eq!(read_f32(&mut c, &out).await, src_vals, "同流拷贝内容必须正确");
+    assert_eq!(
+        read_f32(&mut c, &out).await,
+        src_vals,
+        "同流拷贝内容必须正确"
+    );
 }
 
 /// **④ 命名律的显式对**：`htod_sync`（COMPUTE）不补序；`htod_async`（H2d）必补序。
@@ -191,7 +202,11 @@ async fn named_htod_pair_encodes_the_ordering_obligation() {
     copy_block(&mut c, &blk, &out).await;
     let after = c.stream_order_stats().await.expect("stats");
     assert_eq!(after.1, before.1, "htod_sync 走 COMPUTE ⇒ 不得触发跨流补序");
-    assert_eq!(read_f32(&mut c, &out).await, src_vals, "htod_sync 内容必须正确");
+    assert_eq!(
+        read_f32(&mut c, &out).await,
+        src_vals,
+        "htod_sync 内容必须正确"
+    );
 
     // htod_async（H2d 批量面）：首次消费必须被自动补序
     let out2 = alloc(&mut c, n, "gate.pair2.out").await;
@@ -208,7 +223,11 @@ async fn named_htod_pair_encodes_the_ordering_obligation() {
         before2.1,
         after2.1
     );
-    assert_eq!(read_f32(&mut c, &out2).await, src_vals, "htod_async 内容必须正确");
+    assert_eq!(
+        read_f32(&mut c, &out2).await,
+        src_vals,
+        "htod_async 内容必须正确"
+    );
 }
 
 /// **③ 显式 `fence_streams(H2d)` 之后账被清空**（栅栏口真的落地）。

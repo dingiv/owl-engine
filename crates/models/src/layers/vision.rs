@@ -656,22 +656,14 @@ impl VisionPatchEmbed {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.w.is_loaded()
-            && self.b.is_loaded()
-            && self.wq.as_ref().is_none_or(|q| q.is_loaded())
+        self.w.is_loaded() && self.b.is_loaded() && self.wq.as_ref().is_none_or(|q| q.is_loaded())
     }
 
     fn forward(&self, px: &TensorOps, cfg: &VisionCfg) -> TensorOps {
-        let w = linear_weight(&self.w, &self.wq, cfg.gemm).reshape(vec![cfg.hidden, self.patch_flat]);
+        let w =
+            linear_weight(&self.w, &self.wq, cfg.gemm).reshape(vec![cfg.hidden, self.patch_flat]);
         // patch_embed 恒复制（不切）⇒ 恒可融合 epilogue
-        linear_bias(
-            px,
-            &w,
-            &self.b.decl(),
-            true,
-            false,
-            cfg.gemm,
-        )
+        linear_bias(px, &w, &self.b.decl(), true, false, cfg.gemm)
     }
 }
 
@@ -714,11 +706,8 @@ impl VisionAttention {
         }
         let fp8 = cfg.gemm == VisionGemm::Fp8;
         Ok(VisionAttention {
-            qkv_wq: fp8.then(|| {
-                fp8_sidecar("attn.qkv.weight", vec![3 * local_hidden, cfg.hidden])
-            }),
-            proj_wq: fp8
-                .then(|| fp8_sidecar("attn.proj.weight", vec![cfg.hidden, local_hidden])),
+            qkv_wq: fp8.then(|| fp8_sidecar("attn.qkv.weight", vec![3 * local_hidden, cfg.hidden])),
+            proj_wq: fp8.then(|| fp8_sidecar("attn.proj.weight", vec![cfg.hidden, local_hidden])),
             qkv_w: Weight::new("attn.qkv.weight", vec![3 * local_hidden, cfg.hidden]),
             qkv_b: Weight::new("attn.qkv.bias", vec![3 * local_hidden]),
             proj_w: Weight::new("attn.proj.weight", vec![cfg.hidden, local_hidden]),
@@ -982,8 +971,12 @@ impl VisionMerger {
             ),
             fc1_wq: (cfg.gemm == VisionGemm::Fp8)
                 .then(|| fp8_sidecar("merger.linear_fc1.weight", vec![local_merged, merged])),
-            fc2_wq: (cfg.gemm == VisionGemm::Fp8)
-                .then(|| fp8_sidecar("merger.linear_fc2.weight", vec![cfg.out_hidden, local_merged])),
+            fc2_wq: (cfg.gemm == VisionGemm::Fp8).then(|| {
+                fp8_sidecar(
+                    "merger.linear_fc2.weight",
+                    vec![cfg.out_hidden, local_merged],
+                )
+            }),
             fc1_w: Weight::new("merger.linear_fc1.weight", vec![local_merged, merged]),
             fc1_b: Weight::new("merger.linear_fc1.bias", vec![local_merged]),
             fc2_w: Weight::new(
@@ -2235,7 +2228,11 @@ mod tests {
         eprintln!("  y8 [0..8]={:?}", &v8[..8.min(v8.len())]);
         eprintln!("  y16[32..36]={:?}", &v16[32..36.min(v16.len())]);
         let sv = crate::testkit::harvest(&mut gpu, &sw).await;
-        eprintln!("  sw[0..4]={:?} sw.len={}", &sv[..4.min(sv.len())], sv.len());
+        eprintln!(
+            "  sw[0..4]={:?} sw.len={}",
+            &sv[..4.min(sv.len())],
+            sv.len()
+        );
         eprintln!("  y8 [32..36]={:?}", &v8[32..36.min(v8.len())]);
         gpu.close().await.expect("关机");
     }
@@ -2258,7 +2255,13 @@ mod tests {
         let vals: Vec<f32> = (0..n)
             .map(|i| {
                 let x = ((i as f32) * 0.618_034).fract() * 2.0 - 1.0;
-                x * if i % 3 == 0 { 1.0 } else if i % 3 == 1 { 0.01 } else { 400.0 }
+                x * if i % 3 == 0 {
+                    1.0
+                } else if i % 3 == 1 {
+                    0.01
+                } else {
+                    400.0
+                }
             })
             .collect();
         let bytes: Vec<u8> = vals
@@ -2277,7 +2280,10 @@ mod tests {
             let want = crate::ple::fp8::f32_to_e4m3(half::f16::from_f32(*v).to_f32() * FP8_INV_W);
             if got[i] != want {
                 if bad < 8 {
-                    eprintln!("[fp8-parity] i={i} v={v} got={:#04x} want={:#04x}", got[i], want);
+                    eprintln!(
+                        "[fp8-parity] i={i} v={v} got={:#04x} want={:#04x}",
+                        got[i], want
+                    );
                 }
                 bad += 1;
             }
@@ -2326,13 +2332,21 @@ mod tests {
         eprintln!(
             "[fp8-probe] m={m} k={k} n={n} max16={mx16:.4} max8={mx8:.4} nonfinite={bad} max|d|={d:.4} maxrel={rel:.4}"
         );
-        eprintln!("[fp8-probe] first-row bad={} tail rows bad={:?}", rows_bad[0], &rows_bad[m.saturating_sub(4)..]);
+        eprintln!(
+            "[fp8-probe] first-row bad={} tail rows bad={:?}",
+            rows_bad[0],
+            &rows_bad[m.saturating_sub(4)..]
+        );
         eprintln!("[fp8-probe] v8[0..8]={:?}", &v8[..8.min(v8.len())]);
         // 受控台子：x=0.25、w=1、alpha=1、inv=1 ⇒ y = k*0.25（e4m3 两值都精确）
         {
             let (mm, kk, nn) = (64usize, 128usize, 32usize);
-            let hx: Vec<u8> = (0..mm * kk).flat_map(|_| half::f16::from_f32(0.25).to_le_bytes()).collect();
-            let hw: Vec<u8> = (0..nn * kk).flat_map(|_| half::f16::from_f32(1.0).to_le_bytes()).collect();
+            let hx: Vec<u8> = (0..mm * kk)
+                .flat_map(|_| half::f16::from_f32(0.25).to_le_bytes())
+                .collect();
+            let hw: Vec<u8> = (0..nn * kk)
+                .flat_map(|_| half::f16::from_f32(1.0).to_le_bytes())
+                .collect();
             let x = TensorOps::from_host(Dtype::F16, vec![mm, kk], &hx);
             let w2 = TensorOps::from_host(Dtype::F16, vec![nn, kk], &hw);
             let b2 = TensorOps::from_host(Dtype::F16, vec![nn], &vec![0u8; nn * 2]);
@@ -2356,7 +2370,10 @@ mod tests {
             }
             let y = x.matmul_nt_fp8(&w2, &b2, 1.0, 1.0, 1.0, false);
             let v = crate::testkit::harvest_f16(&mut gpu, &y).await;
-            eprintln!("[fp8-probe] 受控 y[0..4]={:?}（期望 32.0）", &v[..4.min(v.len())]);
+            eprintln!(
+                "[fp8-probe] 受控 y[0..4]={:?}（期望 32.0）",
+                &v[..4.min(v.len())]
+            );
         }
         assert_eq!(bad, 0, "fp8 输出必须有限");
         // 判据：最大绝对误差 ≤ 5%·max|v16|（逐元素 rel 在近零处无意义）

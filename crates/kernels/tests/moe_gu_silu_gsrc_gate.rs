@@ -35,11 +35,8 @@ fn compile(ctx: &Arc<CudaContext>, src: &str, entry: &str) -> CudaFunction {
 
 /// 合成 dispatch 台账：`n` entries、`t` tokens × `k` slots、`e` 专家。
 struct Layout {
-    ids: Vec<f32>,      // [n] 专家 id
-    off: Vec<f32>,      // [e+1]
-    src_row: Vec<f32>,  // [n] entry → token
-    disp: Vec<f32>,     // [3n]
-    pos_of: Vec<usize>, // (token, slot) → entry pos（2n 段）
+    off: Vec<f32>,     // [e+1]
+    src_row: Vec<f32>, // [n] entry → token
 }
 
 fn layout(t: usize, k: usize, e: usize) -> Layout {
@@ -47,42 +44,18 @@ fn layout(t: usize, k: usize, e: usize) -> Layout {
     // entry e 的专家 = e % e_experts，再按专家稳定排序（= dispatch 的真实布局要求）
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&x| x % e);
-    let mut ids = vec![0f32; n];
     let mut off = vec![0f32; e + 1];
     let mut src_row = vec![0f32; n];
-    let mut pos_of = vec![0usize; n];
-    let mut w_entry = vec![0f32; n];
     for (pos, &tsp) in order.iter().enumerate() {
-        let (tok, slot) = (tsp / k, tsp % k);
+        let tok = tsp / k;
         let ex = tsp % e;
-        ids[pos] = ex as f32;
         src_row[pos] = tok as f32;
-        pos_of[tsp] = pos;
-        // 权重：非平凡值（不同 slot 不同）
-        w_entry[pos] = 0.05 + 0.31 * (slot as f32) + 0.011 * (ex as f32);
         off[ex + 1] += 1.0;
     }
     for i in 0..e {
         off[i + 1] += off[i];
     }
-    let mut disp = vec![0f32; 3 * n];
-    for pos in 0..n {
-        disp[n + pos] = w_entry[pos]; // per-entry 权重
-    }
-    for (tsp, &pos) in pos_of.iter().enumerate() {
-        disp[2 * n + tsp] = pos as f32; // (token, slot) → entry
-    }
-    // disp[0..n]：per-token-slot 的 route 权重（本门不读；给 0.5 占位）
-    for i in 0..n {
-        disp[i] = 0.5;
-    }
-    Layout {
-        ids,
-        off,
-        src_row,
-        disp,
-        pos_of,
-    }
+    Layout { off, src_row }
 }
 
 fn rand_nibbles(len: usize, seed: u64) -> Vec<u8> {
@@ -163,8 +136,8 @@ fn gate_up_silu_gsrc_matches_gathered() {
     let mut d_zu = unsafe { stream.alloc::<u32>(e * rows.div_ceil(8) * groups) }.unwrap();
     let mut d_off = unsafe { stream.alloc::<f32>(e + 1) }.unwrap();
     let mut d_sr = unsafe { stream.alloc::<f32>(n) }.unwrap();
-    let mut d_y1 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
-    let mut d_y2 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_y1 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_y2 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     stream.memcpy_htod(&x_gat, &mut d_xg).unwrap();
     stream.memcpy_htod(&x_tok, &mut d_xt).unwrap();
     stream.memcpy_htod(&wg, &mut d_wg).unwrap();

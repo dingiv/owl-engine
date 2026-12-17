@@ -5,7 +5,6 @@
 use super::*;
 
 impl StoreCore {
-
     /// **宿主树账对账**：无设备绑定的条目必须真有 Host 或 Disk 内容。
     ///
     /// 只删“Host/Disk 都没有”的幽灵条目；Disk 内容在场是合法的（不属于
@@ -208,7 +207,8 @@ impl StoreCore {
         snaps: &[crate::boot_trim::DiskResident<crate::SnapKey>],
     ) -> StoreResult<crate::boot_trim::BootDiskTrimPlan> {
         let kv_block_bytes = self
-            .disk.kv_disk_block_bytes()
+            .disk
+            .kv_disk_block_bytes()
             .ok_or_else(|| StoreError::Invariant("boot 缩容:KV 盘层未接线(无单块字节)".into()))?;
         // 状态快照域可以**未接线**（只开 KV 盘层的小档）：此时盘上不应有快照。
         // 旧实现无条件 Invariant ⇒ 只接 KV 块账房的档位在 boot 直接失败（2026-12-04

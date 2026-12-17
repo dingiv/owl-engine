@@ -141,8 +141,8 @@ async fn boot_pp_split(
     let stage_last = StageRange::new(split, n_layers - split).expect("末段区间");
 
     let mut e_first = EngineBuilder::new(c_first).expect("engine 首段");
-    let mut e_last = EngineBuilder::new_with_ledger(c_last, e_first.ledger_cell(), 1)
-        .expect("engine 末段");
+    let mut e_last =
+        EngineBuilder::new_with_ledger(c_last, e_first.ledger_cell(), 1).expect("engine 末段");
     let ple_on = std::env::var("OWL_QWEN4_PLE").ok().as_deref() != Some("0");
     // 两段**顺序**装载（测试够用；生产走 `load_rank` 的双线程，`pp::assemble`
     // 只吃结果，顺序/并发不影响装配语义）。
@@ -282,7 +282,7 @@ fn gpu_qwen4_pp_snapshot_two_phase() {
                     let (t2, s2) = run_turn(&mut e, &prompt, 6).await;
                     let rows2 = dump.as_deref().map(read_dump).unwrap_or_default();
                     // 第三轮（与第二轮**同形**的复用路径）：逐位判据落在这里。
-                    let (t3, s3) = run_turn(&mut e, &prompt, 6).await;
+                    let (_t3, s3) = run_turn(&mut e, &prompt, 6).await;
                     let rows3 = dump.as_deref().map(read_dump).unwrap_or_default();
                     eprintln!(
                         "[pp-reuse] stats: t1 cached={} prefill_tok={} prompt={} prefill_ms={} | \
@@ -416,7 +416,9 @@ fn gpu_qwen4_pp_turn_abort_all_stages() {
 }
 
 /// 读 dump 的**两种相位**（prefill 末行 / 全部 decode 步），值按 f32 位型保留。
-fn read_dump_phases(path: &str) -> (Vec<Vec<(u32, f32)>>, Vec<Vec<(u32, f32)>>) {
+type DumpPhases = (Vec<Vec<(u32, f32)>>, Vec<Vec<(u32, f32)>>);
+
+fn read_dump_phases(path: &str) -> DumpPhases {
     let (mut pre, mut dec) = (Vec::new(), Vec::new());
     let s = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("读 logit dump {path}: {e}"));
     {
@@ -459,10 +461,7 @@ fn read_dump_phases(path: &str) -> (Vec<Vec<(u32, f32)>>, Vec<Vec<(u32, f32)>>) 
 }
 
 /// 逐项**位型**比较两组 top-k 行；返回首个不同处的描述。
-fn cmp_rows(
-    a: &[Vec<(u32, f32)>],
-    b: &[Vec<(u32, f32)>],
-) -> Result<(), String> {
+fn cmp_rows(a: &[Vec<(u32, f32)>], b: &[Vec<(u32, f32)>]) -> Result<(), String> {
     if a.len() != b.len() {
         return Err(format!("行数不等 {} vs {}", a.len(), b.len()));
     }
@@ -563,11 +562,16 @@ fn gpu_qwen4_pp_decode_bitexact() {
         owl_shared::testkit::report::skip("OWL_QWEN4_PP_SPLIT2 与切点相同（无对照）");
         return;
     }
-    let base = std::env::var("OWL_QWEN4_PP_BITEXACT_BASE").unwrap_or_else(|_| "/tmp/pp-bitexact".into());
+    let base =
+        std::env::var("OWL_QWEN4_PP_BITEXACT_BASE").unwrap_or_else(|_| "/tmp/pp-bitexact".into());
     let exe = std::env::current_exe().expect("current_exe");
     // 诊断：`OWL_QWEN4_PP_BITEXACT_REUSE=1` 跳过子进程，复用上次的 dump（只测读取/对拍路）
     let reuse = std::env::var("OWL_QWEN4_PP_BITEXACT_REUSE").is_ok();
-    for k in if reuse { Vec::new() } else { vec![split_a, split_b] } {
+    for k in if reuse {
+        Vec::new()
+    } else {
+        vec![split_a, split_b]
+    } {
         let dump = format!("{base}.k{k}");
         let out = std::process::Command::new(&exe)
             .args([
@@ -604,9 +608,8 @@ fn gpu_qwen4_pp_decode_bitexact() {
     let (pre_a, dec_a) = read_dump_phases(&format!("{base}.k{split_a}"));
     let (pre_b, dec_b) = read_dump_phases(&format!("{base}.k{split_b}"));
     assert!(!pre_a.is_empty(), "K={split_a} 没落 prefill 行");
-    cmp_rows(&pre_a, &pre_b).unwrap_or_else(|m| {
-        panic!("prefill 末行不逐位（K={split_a} vs K={split_b}）: {m}")
-    });
+    cmp_rows(&pre_a, &pre_b)
+        .unwrap_or_else(|m| panic!("prefill 末行不逐位（K={split_a} vs K={split_b}）: {m}"));
     cmp_rows(&dec_a, &dec_b)
         .unwrap_or_else(|m| panic!("decode 不逐位（K={split_a} vs K={split_b}）: {m}"));
     eprintln!(

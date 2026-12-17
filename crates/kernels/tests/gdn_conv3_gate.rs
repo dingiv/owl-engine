@@ -139,13 +139,13 @@ fn conv3_matches_chain() {
     ] {
         stream.memcpy_htod(v, d).unwrap();
     }
-    let mut o_q = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
-    let mut o_k = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
-    let mut o_v = unsafe { stream.alloc::<u16>(TOK * NV * VD) }.unwrap();
+    let o_q = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
+    let o_k = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
+    let o_v = unsafe { stream.alloc::<u16>(TOK * NV * VD) }.unwrap();
     // 新核 = **三段各自缓冲**
-    let mut n_q = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
-    let mut n_k = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
-    let mut n_v = unsafe { stream.alloc::<u16>(TOK * NV * VD) }.unwrap();
+    let n_q = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
+    let n_k = unsafe { stream.alloc::<u16>(TOK * NK * KD) }.unwrap();
+    let n_v = unsafe { stream.alloc::<u16>(TOK * NV * VD) }.unwrap();
 
     let p16 = |d: &cudarc::driver::CudaSlice<u16>| d.device_ptr(&stream).0;
     let p32 = |d: &cudarc::driver::CudaSlice<f32>| d.device_ptr(&stream).0;
@@ -249,8 +249,8 @@ fn conv3_matches_chain() {
     let mut a = vec![0u16; TOK * NK * KD];
     let mut b = vec![0u16; TOK * NK * KD];
     let mut av = vec![0u16; TOK * NV * VD];
-    let mut bv = vec![0u16; TOK * NV * VD];
-    let vseg = 2 * TOK * NK * KD;
+    let _bv = vec![0u16; TOK * NV * VD];
+    let _vseg = 2 * TOK * NK * KD;
     let mut oq_new = vec![0u16; TOK * NK * KD];
     let mut ok_new = vec![0u16; TOK * NK * KD];
     let mut ov_new = vec![0u16; TOK * NV * VD];
@@ -294,8 +294,7 @@ fn conv3_matches_chain() {
                 for k in 0..3usize {
                     let pos = t as isize - 3 + k as isize;
                     if pos >= 0 {
-                        let hv = f(x_base[(pos as usize) * STRIDE + ch0 + c]);
-                        sum = sum.mul_add(wf((ch0 + c) * 4 + k), 1.0); // 占位,下面重写
+                        let _hv = f(x_base[(pos as usize) * STRIDE + ch0 + c]);
                         sum = {
                             // fma(hv, w_k, xt*w3)
                             let base = xt * wf((ch0 + c) * 4 + 3);

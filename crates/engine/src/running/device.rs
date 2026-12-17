@@ -174,12 +174,13 @@ impl<D: DeviceClient> DeviceSet<D> {
 
     /// 见 [`Self::spec_dev`]。
     pub(crate) fn spec_dev_mut(&mut self) -> &mut RankDev<D> {
-        if self.is_pipeline() {
-            if self.peer.is_some() {
-                return self.peer.as_mut().expect("已判 Some");
-            }
+        if !self.is_pipeline() {
+            return &mut self.dev;
         }
-        &mut self.dev
+        match self.peer.as_mut() {
+            Some(peer) => peer,
+            None => &mut self.dev,
+        }
     }
 
     /// 投机运行态（`SpecRuntime`）—— 与 [`Self::spec_dev`] 同一归属。
@@ -982,7 +983,11 @@ async fn probe_layer_fnv<D: DeviceClient>(
     // **QSA 池内容**（compressed / carry）：判定"漂移是写侧变了还是读侧变错地址"。
     if let Some(q) = r.pool.qsa_layer_caches() {
         for (i, l) in q.iter().enumerate() {
-            for (tag2, t) in [("cmp", &l.compressed), ("car", &l.carry), ("carlen", &l.carry_len)] {
+            for (tag2, t) in [
+                ("cmp", &l.compressed),
+                ("car", &l.carry),
+                ("carlen", &l.carry_len),
+            ] {
                 let Op::Block { id } = t.op() else { continue };
                 let n: usize = t.shape().iter().product();
                 let nb = n * t.dtype().size_bytes();

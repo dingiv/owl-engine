@@ -21,11 +21,11 @@ fn cpu_ref(packed: &[u32], zp: &[u32], scales: &[f32], out: usize, k: usize) -> 
     let mut dst = vec![0u16; out * k];
     for o in 0..out {
         for g in 0..groups {
-            let z = ((zp[(o / 8) * groups + g] as u32) >> (4 * (o % 8))) & 0xF;
+            let z = (zp[(o / 8) * groups + g] >> (4 * (o % 8))) & 0xF;
             let s = scales[o * groups + g];
             for j in 0..32 {
                 let i = g * 32 + j;
-                let q = ((packed[o * (k / 8) + i / 8] as u32) >> (4 * (i % 8))) & 0xF;
+                let q = (packed[o * (k / 8) + i / 8] >> (4 * (i % 8))) & 0xF;
                 let w = (q as f32 - z as f32) * s;
                 dst[o * k + i] = half::f16::from_f32(w).to_bits();
             }
@@ -58,8 +58,12 @@ fn run_shape(ctx: &Arc<CudaContext>, f: &CudaFunction, out: usize, k: usize) {
     let packed: Vec<u32> = (0..out * (k / 8))
         .map(|i| (i as u32).wrapping_mul(2654435761))
         .collect();
-    let zp: Vec<u32> = (0..(out / 8) * groups).map(|i| (i as u32) & 0xFFFF_FFFF).collect();
-    let scales: Vec<f32> = (0..out * groups).map(|i| 1e-3 * ((i % 97) as f32 + 1.0)).collect();
+    let zp: Vec<u32> = (0..(out / 8) * groups)
+        .map(|i| i as u32)
+        .collect();
+    let scales: Vec<f32> = (0..out * groups)
+        .map(|i| 1e-3 * ((i % 97) as f32 + 1.0))
+        .collect();
 
     // CPU 参考 + 计时
     let t0 = Instant::now();
@@ -67,12 +71,10 @@ fn run_shape(ctx: &Arc<CudaContext>, f: &CudaFunction, out: usize, k: usize) {
     let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // GPU
-    let d_packed = stream.memcpy_stod(&packed).expect("packed");
-    let d_zp = stream.memcpy_stod(&zp).expect("zp");
-    let d_scales = stream.memcpy_stod(&scales).expect("scales");
-    let mut d_out = stream
-        .alloc_zeros::<u16>(out * k)
-        .expect("out");
+    let d_packed = stream.clone_htod(&packed).expect("packed");
+    let d_zp = stream.clone_htod(&zp).expect("zp");
+    let d_scales = stream.clone_htod(&scales).expect("scales");
+    let d_out = stream.alloc_zeros::<u16>(out * k).expect("out");
     let words = (out * (k / 8)) as u32;
     let launch = || {
         let (p, _) = d_packed.device_ptr(&stream);
@@ -106,7 +108,7 @@ fn run_shape(ctx: &Arc<CudaContext>, f: &CudaFunction, out: usize, k: usize) {
         stream.synchronize().expect("sync");
         gpu_ms = gpu_ms.min(t.elapsed().as_secs_f64() * 1e3);
     }
-    let got = stream.memcpy_dtov(&d_out).expect("dtoh");
+    let got = stream.clone_dtoh(&d_out).expect("dtoh");
     assert_eq!(got.len(), want.len());
     let diff = got.iter().zip(want.iter()).filter(|(a, b)| a != b).count();
     let bytes = (out * k * 2) as f64;
@@ -129,7 +131,12 @@ fn awq_dequant_matches_cpu_and_timing() {
     ctx.bind_to_thread().expect("bind");
     let f = compile(&ctx);
     // Qwen4 生产形状（每层 dense 件）：qkv 8192×2048 / out 2048×4096 / shared down 2048×512
-    for (out, k) in [(8192usize, 2048usize), (2048, 4096), (2048, 512), (512, 2048)] {
+    for (out, k) in [
+        (8192usize, 2048usize),
+        (2048, 4096),
+        (2048, 512),
+        (512, 2048),
+    ] {
         run_shape(&ctx, &f, out, k);
     }
 }

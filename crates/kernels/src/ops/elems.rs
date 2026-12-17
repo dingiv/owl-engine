@@ -610,19 +610,6 @@ impl KernelSpec for GemvI8wMt7Bf16 {
 
 pub static GEMV_I8W_MT7_BF16: KernelMeta = meta_of::<GemvI8wMt7Bf16>();
 
-/// `owl_gemv_i8w_split_w{2,4}_nt{1,8}_{f16,bf16}` —— **k 切分档**（2026-12-12）。
-///
-/// 抄作对象 = `repos/Strata/engine/src/q4lite/q4_gemv.cu:16 k_s8_split<WPR,UNR,NT>`：
-/// WPR 个 warp 共担一行（沿 K 的 256 元素 superblock 切，`sb = part; sb += WPR`）、
-/// 部分和按**固定顺序**经 smem 合并、NT 个 token 共享同一份权重读、
-/// 8 int8/lane（`uint2`）、UNR=8 条 load 在飞、**x 不进 shared**（直读 global）。
-///
-/// 语义与 `owl_gemv_i8w_mt_*` **同**（`y` 末参、`tokens` 标量裁）；差别只有
-/// f32 求和顺序（Strata 自述 "differs only by the float summation order"）
-/// ⇒ 门是 1e-3 相对容差（`tests/gemv_i8w_split_gate.rs`），不是逐位门。
-
-
-
 // ============================================================================
 // W8A8 head:per-token 激活量化 + dp4a 多 token GEMV(2026-10-22)
 // ============================================================================
@@ -1582,7 +1569,7 @@ pub static MOE_EXPERT_GEMM_W4A16_MAP_F16: KernelMeta = meta_of::<MoeExpertGemmW4
 ///
 /// B 侧与 W4A16 **逐字节同布局**（同一 bank，零重排）；A 侧 = `a [n,cols] I8`
 /// + `a_s [n] F32`（per-token absmax/127）。算术：每 k32 组一次
-/// `mma.m16n8k32.s8.s8.s32` → f32 `+= s[n,g]·i32`（组缩放不能后置）。
+///   `mma.m16n8k32.s8.s8.s32` → f32 `+= s[n,g]·i32`（组缩放不能后置）。
 pub struct MoeExpertGemmW4a8F16;
 
 #[kernel_tags("dom.elem", "role.gemm", "phase.prefill", "quant.w4a8", "quant.awq")]
@@ -1722,8 +1709,7 @@ impl KernelSpec for MoeExpertGemmW4A8MapKoutF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
-pub static MOE_EXPERT_GEMM_W4A8_MAP_KOUT_F16: KernelMeta =
-    meta_of::<MoeExpertGemmW4A8MapKoutF16>();
+pub static MOE_EXPERT_GEMM_W4A8_MAP_KOUT_F16: KernelMeta = meta_of::<MoeExpertGemmW4A8MapKoutF16>();
 
 /// `owl_moe_quant_i8_row_f16` —— MoE 激活 per-token int8 量化（**无全局因子**）。
 ///
@@ -3187,7 +3173,6 @@ impl KernelSpec for W4a16MmGu2F16 {
         // ticket 收尾（2026-12-13）：每列块一个 u32 计数，最后到的 CTA 做定序求和+swiglu 并清零
         Param::t_inout("ticket", Dtype::U32, 2),
         Param::t_out("out", Dtype::F16, 2),
-
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
@@ -4223,35 +4208,6 @@ impl KernelSpec for I8GemmDeqF16 {
 
 pub static I8_GEMM_DEQ_F16: KernelMeta = meta_of::<I8GemmDeqF16>();
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// **常量 ↔ 声明面锁**(2026-10-16):`CONCAT_ROWS_SLOTS` 必须等于两张表里
-    /// `i0..i{n-1}` 的个数 —— 改核时忘改常量 = 本门红(否则 engine 的
-    /// 固定槽树会静默 pad 到错槽数)。
-    #[test]
-    fn concat_rows_slots_lock() {
-        for m in [&CONCAT_ROWS_F16, &CONCAT_ROWS_F32] {
-            let slots = m
-                .params
-                .iter()
-                .filter(|p| {
-                    p.name
-                        .strip_prefix('i')
-                        .is_some_and(|n| n.parse::<usize>().is_ok())
-                })
-                .count();
-            assert_eq!(
-                slots, CONCAT_ROWS_SLOTS,
-                "{}: 输入槽数 {slots} ≠ CONCAT_ROWS_SLOTS {CONCAT_ROWS_SLOTS}",
-                m.entry
-            );
-        }
-    }
-}
-
-
 pub struct GemvF16;
 
 #[kernel_tags("dom.elem", "role.gemm", "phase.decode")]
@@ -4297,3 +4253,31 @@ impl KernelSpec for MoeRouterRankF32 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 pub static MOE_ROUTER_RANK_F32: KernelMeta = meta_of::<MoeRouterRankF32>();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **常量 ↔ 声明面锁**(2026-10-16):`CONCAT_ROWS_SLOTS` 必须等于两张表里
+    /// `i0..i{n-1}` 的个数 —— 改核时忘改常量 = 本门红(否则 engine 的
+    /// 固定槽树会静默 pad 到错槽数)。
+    #[test]
+    fn concat_rows_slots_lock() {
+        for m in [&CONCAT_ROWS_F16, &CONCAT_ROWS_F32] {
+            let slots = m
+                .params
+                .iter()
+                .filter(|p| {
+                    p.name
+                        .strip_prefix('i')
+                        .is_some_and(|n| n.parse::<usize>().is_ok())
+                })
+                .count();
+            assert_eq!(
+                slots, CONCAT_ROWS_SLOTS,
+                "{}: 输入槽数 {slots} ≠ CONCAT_ROWS_SLOTS {CONCAT_ROWS_SLOTS}",
+                m.entry
+            );
+        }
+    }
+}

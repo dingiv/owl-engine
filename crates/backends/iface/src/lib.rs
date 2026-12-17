@@ -488,6 +488,7 @@ macro_rules! arena_layout {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // 宏生成的 `alloc` 供真实消费方使用，本测试只验布局与句柄构造
 mod arena_macro_tests {
     use crate::contract::Dtype;
     use crate::contract_vocab::SegKind;

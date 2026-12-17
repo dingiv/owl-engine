@@ -310,9 +310,7 @@ pub struct ForwardCtx<'a> {
     ///
     /// ⚠️ 用 `Mutex` 而不是 `RefCell`：`ForwardCtx` 以 `&` 跨 `.await` 传，
     /// 必须 `Sync`。单 rank 单线程，锁竞争为零（每 GEMM 一次 ~20 ns）。
-    pub gguf_q8: std::sync::Mutex<
-        std::collections::HashMap<(u64, usize, usize, u8), TensorOps>,
-    >,
+    pub gguf_q8: std::sync::Mutex<std::collections::HashMap<(u64, usize, usize, u8), TensorOps>>,
 }
 
 impl<'a> ForwardCtx<'a> {
@@ -2426,7 +2424,7 @@ impl Weight {
         rows: usize,
         cols: usize,
         s: &Weight,
-        ctx: &LoaderCtx,
+        _ctx: &LoaderCtx,
     ) -> LoaderOps {
         assert_eq!(
             self.shape,

@@ -62,7 +62,7 @@ fn nibbles(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// 最好一批的 µs：warm 10 + 5 批 × 每批 100 发。
+// 最好一批的 µs：warm 10 + 5 批 × 每批 100 发。
 
 struct Lay {
     off: Vec<f32>,
@@ -79,7 +79,7 @@ struct Lay {
 /// 台子必须复现生产的路由分布，否则 MoE 每一项都会被误判。
 fn lay(t: usize) -> Lay {
     let n = t * K;
-    let mut per: Vec<Vec<usize>> = vec![Vec::new(); E];   // 专家 → token 列表
+    let mut per: Vec<Vec<usize>> = vec![Vec::new(); E]; // 专家 → token 列表
     for j in 0..t {
         for s in 0..K {
             let e = (j * K + s) % E;
@@ -99,7 +99,11 @@ fn lay(t: usize) -> Lay {
     off[E] = acc as f32;
     let active = per.iter().filter(|v| !v.is_empty()).count();
     assert_eq!(acc, n, "路由条目数 {acc} ≠ t·K = {n}");
-    Lay { off, src_row, active }
+    Lay {
+        off,
+        src_row,
+        active,
+    }
 }
 
 #[test]
@@ -154,10 +158,10 @@ fn gate_up_silu_kernel_bench() {
         let mut d_x = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
         let mut d_off = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
         let mut d_sr = unsafe { stream.alloc::<f32>(n) }.unwrap();
-        let mut d_gate = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
-        let mut d_up = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
-        let mut d_act = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
-        let mut d_new = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
+        let d_gate = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
+        let d_up = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
+        let d_act = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
+        let d_new = unsafe { stream.alloc::<u16>(n * I) }.unwrap();
         let x: Vec<u16> = (0..t * H)
             .map(|i| half::f16::from_f32(((i % 97) as f32 / 97.0) - 0.5).to_bits())
             .collect();
@@ -373,9 +377,16 @@ fn gate_up_silu_kernel_bench() {
             let sub = d_new.slice(0..probe.len());
             stream.memcpy_dtoh(&sub, &mut probe).unwrap();
             let nz = probe.iter().filter(|v| **v != 0).count();
-            eprintln!("[check] t={t} 输出非零 {nz}/{}（前 4 KiB）· 活跃专家 {}/{}",
-                      probe.len(), l.active, E);
-            assert!(nz > 0, "t={t}: 融合核输出全 0 —— off/src_row 没生效，台子会误判");
+            eprintln!(
+                "[check] t={t} 输出非零 {nz}/{}（前 4 KiB）· 活跃专家 {}/{}",
+                probe.len(),
+                l.active,
+                E
+            );
+            assert!(
+                nz > 0,
+                "t={t}: 融合核输出全 0 —— off/src_row 没生效，台子会误判"
+            );
         }
         // 字节账：每活跃专家 gate+up = 2 · I · H · 0.5 B（4bit）
         let bytes = (l.active * 2 * I * H / 2) as f64;

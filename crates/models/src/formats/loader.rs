@@ -25,8 +25,8 @@ use std::time::Instant;
 use owl_iface::contract::{DeviceClient, ModelError};
 
 use crate::formats::load::eval_load;
-use crate::module::{Loadable, LoaderCtx, WeightSource};
 use crate::module::LoadManifest;
+use crate::module::{Loadable, LoaderCtx, WeightSource};
 
 /// **族装载契约**：一族一个实现类。`D` = 设备面（静态派发，无 `dyn`）。
 ///
@@ -80,7 +80,7 @@ pub trait FamilyLoad<D: DeviceClient> {
     }
 
     /// ④ 源的去向：`()` = 丢弃；GGUF 档 = 交还调用方（取专家 bank 用）。
-    fn into_extra(&mut self, src: Self::Source) -> Self::Extra;
+    fn take_extra(&mut self, src: Self::Source) -> Self::Extra;
 }
 
 /// **装载相计时**（2026-12-19 用户要求："加载速度这边也埋一些针"）。
@@ -172,5 +172,5 @@ where
         manifest.entries().len(),
         manifest.entries().iter().map(|e| e.shape.iter().product::<usize>() * e.dtype.size_bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0),
     );
-    Ok((model, manifest, loader.into_extra(src)))
+    Ok((model, manifest, loader.take_extra(src)))
 }

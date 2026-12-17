@@ -96,14 +96,26 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
                 if !fused_dev {
                     dev.fold_step_dev(
-                        gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore,
+                        gdn_slot,
+                        rows,
+                        depth,
+                        fence_after,
+                        gdn_slot,
+                        rec_lo,
+                        !need_restore,
                     )
                     .await?;
                 }
                 if let Some(p) = peer {
                     if !fused_peer {
                         p.fold_step_dev(
-                            gdn_slot, rows, depth, fence_after, gdn_slot, rec_lo, !need_restore,
+                            gdn_slot,
+                            rows,
+                            depth,
+                            fence_after,
+                            gdn_slot,
+                            rec_lo,
+                            !need_restore,
                         )
                         .await?;
                     }
@@ -848,7 +860,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 // p50 拼起来 = 卡1 忙 → 搬运 → 卡2 忙 的真实时间轴。
                 let t_tl = std::time::Instant::now();
                 mrec_at("spec.tl.vf.s0.enq", &t_tl);
-                let crate::running::DeviceSet { dev, peer, link, .. } = &mut self.device;
+                let crate::running::DeviceSet {
+                    dev, peer, link, ..
+                } = &mut self.device;
                 let last = peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
                     what: "spec verify: PP 档缺末段（peer）".into(),
                 })?;
@@ -925,11 +939,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     } else {
                         -1
                     };
-                    Some(p.fi_plan_spec(
-                        target_rows,
-                        view_tokens_fi.unwrap_or(ctx_total_fi),
-                        wl,
-                    ))
+                    Some(p.fi_plan_spec(target_rows, view_tokens_fi.unwrap_or(ctx_total_fi), wl))
                 } else {
                     None
                 };
@@ -1254,11 +1264,10 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         if !self.device.is_pipeline() {
             return dev_split;
         }
-        let peer_split = self
-            .device
-            .peer
-            .as_ref()
-            .is_some_and(|p| p.pool.has_spec_shadow() && p.graphs.verify_slot(depth, 0).is_some());
+        let peer_split =
+            self.device.peer.as_ref().is_some_and(|p| {
+                p.pool.has_spec_shadow() && p.graphs.verify_slot(depth, 0).is_some()
+            });
         dev_split && peer_split
     }
 
@@ -1351,8 +1360,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 // `plan_round_window` 同一个 `widen_eligible`（弱命中也算"本轮是被
                 // 后缀拉宽的"）。`depth_max=0` 档 `widened` 恒 false ⇒ 行为不变。
                 let widened = depth > self.device.dev.spec_rt.depth();
-                let wide_ok = widened
-                    && p.widen_eligible(cfg, self.device.dev.spec_rt.depth_max());
+                let wide_ok = widened && p.widen_eligible(cfg, self.device.dev.spec_rt.depth_max());
                 if p.is_strong(cfg) || (cfg.agree > 0 && agree) || wide_ok {
                     mcnt("spec.lookup.take", 1);
                     mcnt("spec.lookup.take_len", p.valid as u64);

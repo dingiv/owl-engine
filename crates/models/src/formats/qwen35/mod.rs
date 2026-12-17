@@ -541,6 +541,7 @@ fn draft_tensor_keys(dir: &Path) -> Option<Vec<String>> {
 /// 2. 键读不到（无索引/无 safetensors 头）时退回旧判据：`quantization_config.ignore`
 ///    里出现同时含 `fc` 与 `.*` 的项 ⇒ 视为 16-bit（`quant_dflash2.py --fc-bits 16`
 ///    写的是 `re:.*\.fc$`）。都读不到 ⇒ 保守视为已量化（与旧行为一致）。
+///
 /// fc 键匹配：`k` 是 `fc.<tail>` 本身，或某个前缀之后的 `.<same>`。
 ///
 /// 真实检查点是**单文件 + 裸键**（`fc.weight`，没有层前缀），老变体带前缀
@@ -668,7 +669,11 @@ pub fn dflash2_draft(
         "boot",
         "DFlash2 草稿 fc 臂 = {}（{}）",
         if raw_fc_quantized {
-            if is_q { "Q（随层 W4A16）" } else { "F16T/原生（未量化家族）" }
+            if is_q {
+                "Q（随层 W4A16）"
+            } else {
+                "F16T/原生（未量化家族）"
+            }
         } else {
             "F16T（fc 保持 16-bit，层仍量化）"
         },
@@ -686,14 +691,16 @@ pub fn dflash2_draft(
             "双向（z-lab 旧档语义，逐字节不变）"
         }
     );
-    Ok(crate::layers::dflash2::DFlash2Draft::from_spec_fc(
-        &spec,
-        plan,
-        dt,
-        kv_dt,
-        raw_fc_quantized,
+    Ok(
+        crate::layers::dflash2::DFlash2Draft::from_spec_fc(
+            &spec,
+            plan,
+            dt,
+            kv_dt,
+            raw_fc_quantized,
+        )
+        .with_causal(causal),
     )
-    .with_causal(causal))
 }
 
 /// **草稿装载的分片变体**(P2.1-a):与 [`dflash2_draft`] 同源,唯一差别 =
@@ -886,14 +893,26 @@ mod tests {
         let idx = |key: &str| format!(r#"{{"weight_map":{{"{key}":"m-00001.safetensors"}}}}"#);
 
         // ① 键 = fc.weight ⇒ 16-bit
-        let d = mk("f16", Some(&idx("model.language_model.layers.0.fc.weight")), None);
+        let d = mk(
+            "f16",
+            Some(&idx("model.language_model.layers.0.fc.weight")),
+            None,
+        );
         assert!(!draft_fc_quantized(&d), "fc.weight ⇒ F16T");
         assert!(draft_fc_evidence(&d).contains("fc.weight"));
         // ② 键 = fc.weight_packed ⇒ 量化
-        let d = mk("q", Some(&idx("model.language_model.layers.0.fc.weight_packed")), None);
+        let d = mk(
+            "q",
+            Some(&idx("model.language_model.layers.0.fc.weight_packed")),
+            None,
+        );
         assert!(draft_fc_quantized(&d), "fc.weight_packed ⇒ Q");
         // ③ 键 = fc.qweight ⇒ 量化（旧变体）
-        let d = mk("qw", Some(&idx("model.language_model.layers.0.fc.qweight")), None);
+        let d = mk(
+            "qw",
+            Some(&idx("model.language_model.layers.0.fc.qweight")),
+            None,
+        );
         assert!(draft_fc_quantized(&d));
         // ④ 读不到键 ⇒ 退回 config.ignore（`re:.*\.fc$` ⇒ 16-bit）
         let d = mk(

@@ -388,18 +388,30 @@ pub fn kernel_tags(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#imp).into()
 }
 
-
 // ============================================================================
 // §3 函数式过程宏：kernels 探针的发射样板（2026-12-14）
 // ============================================================================
 
 /// 解析 `launch_aot!` 的入参：`res, exec, entry, src, pick, [args...]`
-fn parse_launch(input: proc_macro::TokenStream) -> (syn::Expr, syn::Expr, syn::Expr, syn::Expr, syn::Expr, syn::Expr) {
+fn parse_launch(
+    input: proc_macro::TokenStream,
+) -> (
+    syn::Expr,
+    syn::Expr,
+    syn::Expr,
+    syn::Expr,
+    syn::Expr,
+    syn::Expr,
+) {
     use syn::parse::Parser;
     use syn::punctuated::Punctuated;
     let argv = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
         .parse(input)
-        .unwrap_or_else(|e| panic!("launch_aot!: 入参解析失败（应为 `res, exec, entry, src, pick, [args...]`）: {e}"));
+        .unwrap_or_else(|e| {
+            panic!(
+                "launch_aot!: 入参解析失败（应为 `res, exec, entry, src, pick, [args...]`）: {e}"
+            )
+        });
     let v: Vec<syn::Expr> = argv.into_iter().collect();
     assert_eq!(
         v.len(),
@@ -469,7 +481,7 @@ pub fn launch_aot(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 &__args,
             )
             .expect("发射");
-        #res.stream.synchronize().expect("sync");
+        (#res).stream.synchronize().expect("sync");
         __pick
     })
     .into()

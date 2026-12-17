@@ -16,8 +16,8 @@
 //! **所有权**：`emb` / `state` / `slots` 全由调用方（引擎）持有 —— 本模块
 //! 只借不存，与 `PleLayer` 的"conv 状态归调用方"同律。
 
-use crate::contract::Dtype;
 use super::PleLayer;
+use crate::contract::Dtype;
 use crate::layers::{concat_cols, narrow_strided};
 use crate::module::StepKind;
 use crate::TensorOps;
@@ -103,8 +103,8 @@ pub fn inject(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::PleLayer;
+    use super::*;
 
     fn layer(hidden: usize, hc: usize) -> PleLayer {
         PleLayer::new(16, hidden, hc, 4, 3, 1e-6, Dtype::F16).expect("ple layer")

@@ -33,9 +33,9 @@ pub mod family;
 /// **GGUF 起点族**(2026-10-19;容器解析 + 元数据 + 内嵌词表 + 键约定 + 块字节源)
 pub mod gguf;
 pub mod kind;
+pub mod load;
 /// **族装载契约 + 唯一外层流程**（`FamilyLoad` / `load_with`）
 pub mod loader;
-pub mod load;
 pub mod mmap;
 /// **模型源统一个口**(`ModelSource`;装载流只认接口,不认格式;2026-11-04 clean-code)
 pub mod model_source;

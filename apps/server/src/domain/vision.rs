@@ -120,15 +120,9 @@ pub fn video_from_data_url(
     // 第 1 秒（表现 = 多帧视频只看到第一段，塔输出逐位相同）。
     let sample_fps = nframes as f64 / meta.duration_s;
     let (raw, w, h) = decode_frames(&bytes, nframes, meta.width, meta.height, sample_fps)?;
-    let video = preprocess::video_from_raw_rgb24(
-        &raw,
-        w,
-        h,
-        nframes,
-        &preprocess::Spec::QWEN2VL,
-        &spec,
-    )
-    .map_err(|e| format!("视频预处理失败: {e}"))?;
+    let video =
+        preprocess::video_from_raw_rgb24(&raw, w, h, nframes, &preprocess::Spec::QWEN2VL, &spec)
+            .map_err(|e| format!("视频预处理失败: {e}"))?;
     video_cache_put(key, video.clone());
     Ok(video)
 }
@@ -281,7 +275,10 @@ fn decode_frames(
         .spawn()
         .map_err(|e| format!("ffmpeg 启动失败（视频支持需要系统 ffmpeg）: {e}"))?;
     // 边写边读会死锁（管道缓冲有限）⇒ 写线程 + 主线程读
-    let mut stdin = child.stdin.take().ok_or_else(|| "ffmpeg stdin 不可用".to_string())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ffmpeg stdin 不可用".to_string())?;
     let payload = bytes.to_vec();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&payload);
@@ -320,9 +317,9 @@ fn decode_frames(
 
 /// `data:video/...;base64,...` → 原始字节
 fn decode_video_data_url(url: &str) -> Result<Vec<u8>, String> {
-    let rest = url
-        .strip_prefix("data:")
-        .ok_or_else(|| "视频 URL 只支持 data:video/...;base64,...(http/本地路径暂未接)".to_string())?;
+    let rest = url.strip_prefix("data:").ok_or_else(|| {
+        "视频 URL 只支持 data:video/...;base64,...(http/本地路径暂未接)".to_string()
+    })?;
     let (meta, b64) = rest
         .split_once(',')
         .ok_or_else(|| "视频 data URL 缺逗号分隔的 base64 体".to_string())?;
@@ -338,7 +335,12 @@ fn decode_video_data_url(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// 视频缓存键（data URL + 抽帧参数）
-fn video_cache_key(url: &str, fps: Option<f32>, max_frames: Option<usize>, max_pixels: usize) -> u64 {
+fn video_cache_key(
+    url: &str,
+    fps: Option<f32>,
+    max_frames: Option<usize>,
+    max_pixels: usize,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut h);
     fps.map(|f| f.to_bits()).unwrap_or(0).hash(&mut h);

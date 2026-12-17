@@ -69,11 +69,11 @@ fn rope_dual_vs_two_launches() {
     let sin = f16s(MAXPOS * HALF, 0x44);
     let pos: Vec<f32> = (0..T).map(|i| (i * 3) as f32).collect();
 
-    let d_q = stream.memcpy_stod(&q).unwrap();
-    let d_k = stream.memcpy_stod(&k).unwrap();
-    let d_cos = stream.memcpy_stod(&cos).unwrap();
-    let d_sin = stream.memcpy_stod(&sin).unwrap();
-    let d_pos = stream.memcpy_stod(&pos).unwrap();
+    let d_q = stream.clone_htod(&q).unwrap();
+    let d_k = stream.clone_htod(&k).unwrap();
+    let d_cos = stream.clone_htod(&cos).unwrap();
+    let d_sin = stream.clone_htod(&sin).unwrap();
+    let d_pos = stream.clone_htod(&pos).unwrap();
     let mut oq1 = stream.alloc_zeros::<u16>(T * HQ * HD).unwrap();
     let mut ok1 = stream.alloc_zeros::<u16>(T * HK * HD).unwrap();
     let mut oq2 = stream.alloc_zeros::<u16>(T * HQ * HD).unwrap();
@@ -84,63 +84,63 @@ fn rope_dual_vs_two_launches() {
         block_dim: (128, 1, 1),
         shared_mem_bytes: 0,
     };
-    let run_two =
-        |oq: &mut cudarc::driver::CudaSlice<u16>, ok: &mut cudarc::driver::CudaSlice<u16>| unsafe {
-            stream
-                .launch_builder(&f_one)
-                .arg(&d_q)
-                .arg(&d_cos)
-                .arg(&d_sin)
-                .arg(&d_pos)
-                .arg(&HQ)
-                .arg(&HD)
-                .arg(&HALF)
-                .arg(oq)
-                .launch(cfg)
-                .unwrap();
-            stream
-                .launch_builder(&f_one)
-                .arg(&d_k)
-                .arg(&d_cos)
-                .arg(&d_sin)
-                .arg(&d_pos)
-                .arg(&HK)
-                .arg(&HD)
-                .arg(&HALF)
-                .arg(ok)
-                .launch(cfg)
-                .unwrap();
-        };
-    let run_dual =
-        |oq: &mut cudarc::driver::CudaSlice<u16>, ok: &mut cudarc::driver::CudaSlice<u16>| unsafe {
-            stream
-                .launch_builder(&f_dual)
-                .arg(&d_q)
-                .arg(&d_k)
-                .arg(&d_cos)
-                .arg(&d_sin)
-                .arg(&d_pos)
-                .arg(&HQ)
-                .arg(&HK)
-                .arg(&HD)
-                .arg(&HALF)
-                .arg(oq)
-                .arg(ok)
-                .launch(cfg)
-                .unwrap();
-        };
+    let run_two = |oq: &mut cudarc::driver::CudaSlice<u16>,
+                   ok: &mut cudarc::driver::CudaSlice<u16>| unsafe {
+        stream
+            .launch_builder(&f_one)
+            .arg(&d_q)
+            .arg(&d_cos)
+            .arg(&d_sin)
+            .arg(&d_pos)
+            .arg(&HQ)
+            .arg(&HD)
+            .arg(&HALF)
+            .arg(oq)
+            .launch(cfg)
+            .unwrap();
+        stream
+            .launch_builder(&f_one)
+            .arg(&d_k)
+            .arg(&d_cos)
+            .arg(&d_sin)
+            .arg(&d_pos)
+            .arg(&HK)
+            .arg(&HD)
+            .arg(&HALF)
+            .arg(ok)
+            .launch(cfg)
+            .unwrap();
+    };
+    let run_dual = |oq: &mut cudarc::driver::CudaSlice<u16>,
+                    ok: &mut cudarc::driver::CudaSlice<u16>| unsafe {
+        stream
+            .launch_builder(&f_dual)
+            .arg(&d_q)
+            .arg(&d_k)
+            .arg(&d_cos)
+            .arg(&d_sin)
+            .arg(&d_pos)
+            .arg(&HQ)
+            .arg(&HK)
+            .arg(&HD)
+            .arg(&HALF)
+            .arg(oq)
+            .arg(ok)
+            .launch(cfg)
+            .unwrap();
+    };
 
     run_two(&mut oq1, &mut ok1);
     run_dual(&mut oq2, &mut ok2);
     stream.synchronize().unwrap();
     assert_eq!(
-        stream.memcpy_dtov(&oq1).unwrap(),
-        stream.memcpy_dtov(&oq2).unwrap(),
+        stream.clone_dtoh(&oq1).unwrap(),
+        stream.clone_dtoh(&oq2).unwrap(),
         "q 逐字节不等"
     );
     assert_eq!(
-        stream.memcpy_dtov(&ok1).unwrap(),
-        stream.memcpy_dtov(&ok2).unwrap(),
+        stream.clone_dtoh(&ok1).unwrap(),
+        stream.clone_dtoh(&ok2).unwrap(),
         "k 逐字节不等"
     );
     eprintln!(
@@ -150,7 +150,7 @@ fn rope_dual_vs_two_launches() {
     );
 
     let flush = vec![0u8; 32 << 20];
-    let mut d_flush = stream.memcpy_stod(&flush).unwrap();
+    let mut d_flush = stream.clone_htod(&flush).unwrap();
     let mut flush_l2 = || {
         stream.memcpy_htod(&flush, &mut d_flush).unwrap();
     };

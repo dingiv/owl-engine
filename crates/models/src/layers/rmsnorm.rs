@@ -87,7 +87,14 @@ impl RmsNorm {
         src_stride: usize,
         src_off: usize,
     ) -> TensorOps {
-        xs.rmsnorm_strided(&self.w.decl(), self.eps, self.w_off, rows, src_stride, src_off)
+        xs.rmsnorm_strided(
+            &self.w.decl(),
+            self.eps,
+            self.w_off,
+            rows,
+            src_stride,
+            src_off,
+        )
     }
 
     /// **两级行寻址**（`row = t·grp + h`，源行基址 = `t·tok_stride + h·head_stride + off`）。

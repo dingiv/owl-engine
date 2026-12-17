@@ -439,13 +439,11 @@ pub(super) enum HostOrigin {
 /// 病根:`cuMemHostAlloc` 按 **4 KiB 页**锁页 ⇒ 19.1 GiB(PLE 表)实测
 /// **10.8 s**(1.7 GiB/s),是全 boot 最大单笔。改成「匿名 mmap + `MADV_HUGEPAGE`
 /// + 2 MiB 步长触页 + `cuMemHostRegister`」后同一段 **2.8 s**,且块内容
-/// 依然是零(与 `cuMemHostAlloc` 的“不清零”语义兼容,只是更好)。
+///   依然是零(与 `cuMemHostAlloc` 的“不清零”语义兼容,只是更好)。
 ///
 /// 归还 `Ok((host, dev))`。**失败不致命**:调用方回退 `cuMemHostAlloc`
 /// (THP 拿不到 / 注册被拒 / 非 Linux),只是慢一点。
-fn host_alloc_hugepage(
-    bytes: usize,
-) -> Result<(u64, u64), ModelError> {
+fn host_alloc_hugepage(bytes: usize) -> Result<(u64, u64), ModelError> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = bytes;
@@ -476,7 +474,7 @@ fn host_alloc_hugepage(
         }
         let base = p as usize;
         // SAFETY: 区间是自己的映射;`MADV_HUGEPAGE` 只改页策略(失败⇒回落 4 KiB)。
-        let hint = unsafe { libc::madvise(p, bytes, libc::MADV_HUGEPAGE) };
+        let _hint = unsafe { libc::madvise(p, bytes, libc::MADV_HUGEPAGE) };
         // **2 MiB 步长触页**:每个触页点拉一整张 2 MiB 大页进来 ⇒
         // 随后的 `cuMemHostRegister` 只需 pin 9.5k 页而不是 5.0M 页。
         const HP: usize = 2 << 20;
@@ -1753,7 +1751,8 @@ impl GpuCtx {
                     ..
                 } => {
                     let n = self.block_entry(*id).map(|e| e.bytes).unwrap_or(0);
-                    let need = byte_offset.saturating_add(elems.saturating_mul(dtype.size_bytes() as u64));
+                    let need =
+                        byte_offset.saturating_add(elems.saturating_mul(dtype.size_bytes() as u64));
                     if n == 0 || need > n as u64 {
                         report.push(format!(
                             "slice#{i}: 块 {id} 区间 [{byte_offset}..{need}) 越账长 {n}"
@@ -2434,7 +2433,7 @@ impl GpuCtx {
                 .iter()
                 .map(|(k, n)| (k.clone(), *n))
                 .collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|b| std::cmp::Reverse(b.1));
             let top: String = v
                 .iter()
                 .take(28)
@@ -2483,7 +2482,8 @@ impl GpuCtx {
         // 流序：上传在 `cap.stream` 上异步排队，而回放也走同一条流
         // （`GraphHolder.stream = cap.stream`）⇒ 首次 replay 天然在其后，无需同步。
         // 失败不致命（退化为旧行为：每次 launch 重搬），但不静默。
-        if let Err(e) = unsafe { crate::ffi::sys::cuGraphUpload(exec, cap.stream.cu_stream()) }.result()
+        if let Err(e) =
+            unsafe { crate::ffi::sys::cuGraphUpload(exec, cap.stream.cu_stream()) }.result()
         {
             self.sink.logf(
                 owl_shared::log::LVL_WARN,
@@ -3000,7 +3000,11 @@ impl GpuCtx {
     // 失败 = 不发核，返回可行动错误（带 arena/seg/kind）。
 
     /// 登记一次 arena（块已分配）。返回 arena id。
-    pub(super) fn arena_bind(&mut self, block: u64, manifest: owl_iface::contract::ArenaManifest) -> u64 {
+    pub(super) fn arena_bind(
+        &mut self,
+        block: u64,
+        manifest: owl_iface::contract::ArenaManifest,
+    ) -> u64 {
         let id = self.arena_next;
         self.arena_next += 1;
         let bytes = manifest.cap;
@@ -3097,7 +3101,7 @@ impl GpuCtx {
             )));
         }
         let esz = dtype.size_bytes();
-        if esz == 0 || off_bytes % esz != 0 || len_bytes % esz != 0 {
+        if esz == 0 || !off_bytes.is_multiple_of(esz) || !len_bytes.is_multiple_of(esz) {
             return Err(ModelError::Msg(format!(
                 "[arena] write_seg: arena {arena} 段 {seg}({}) 未按元素宽 {esz} 对齐\
                  （off={off_bytes} len={len_bytes}）",
@@ -3131,10 +3135,9 @@ impl GpuCtx {
 
     /// **段长查询**（2026-12-17）：发射入口把 `Arg::Segment` 落成具体切片时用。
     pub(super) fn arena_seg_len(&self, arena: u64, seg: u32) -> Result<usize, ModelError> {
-        let e = self
-            .arenas
-            .get(&arena)
-            .ok_or_else(|| ModelError::Msg(format!("[arena] 未知 arena {arena}（未申请/已注销）")))?;
+        let e = self.arenas.get(&arena).ok_or_else(|| {
+            ModelError::Msg(format!("[arena] 未知 arena {arena}（未申请/已注销）"))
+        })?;
         let s = e.manifest.segs.get(seg as usize).ok_or_else(|| {
             ModelError::Msg(format!(
                 "[arena] arena {arena} 段号 {seg} 越界（共 {} 段）",
@@ -3266,8 +3269,7 @@ impl GpuCtx {
                 .iter()
                 .map(|id| self.blocks.get(id).map(|b| b.bytes as u64).unwrap_or(0))
                 .sum();
-            self.sink
-                .count("srv.count.free_pinned_reject_bytes", bytes);
+            self.sink.count("srv.count.free_pinned_reject_bytes", bytes);
             // 告警带"是哪张图钉的"(refs 字段的实际用途:诊断可行动)
             let holder: Vec<GraphId> = self
                 .graphs
@@ -3352,7 +3354,7 @@ impl GpuCtx {
                     }
                 }
                 for sid in &hit {
-                    let Ok(side) = self.stream(*sid).map(|s| s.clone()) else {
+                    let Ok(side) = self.stream(*sid).cloned() else {
                         continue;
                     };
                     match side.record_event(None) {
@@ -3400,9 +3402,7 @@ impl GpuCtx {
             self.sink.logf(
                 owl_shared::log::LVL_DEBUG,
                 "free-d2h",
-                format_args!(
-                    "回收了**正被 D2H 拷贝读过**的块(已插 D2H 尾栅栏;块事实:{facts})"
-                ),
+                format_args!("回收了**正被 D2H 拷贝读过**的块(已插 D2H 尾栅栏;块事实:{facts})"),
             );
             match self.streams.get(&STREAM_D2H).cloned() {
                 Some(d2h) => match d2h.record_event(None) {
@@ -3438,10 +3438,7 @@ impl GpuCtx {
             // M1:warmup 影子 arena 归位(探针关 = 无动作)
             owl_shared::slab_hint::probe_free(*id);
             // 墓碑快照(诊断面):本 id 若**本次真被移除**,事后把名字留进环形表
-            let tomb = self
-                .blocks
-                .get(id)
-                .map(|e| (e.name.clone(), e.bytes));
+            let tomb = self.blocks.get(id).map(|e| (e.name.clone(), e.bytes));
             let Some((kind, off, cap_n)) = self.blocks.get(id).map(|e| match &e.block {
                 Block::Owned(_) => (0u8, 0usize, 0usize),
                 Block::Carved { off, cap_n, .. } => (1u8, *off, *cap_n),
@@ -3518,9 +3515,9 @@ impl GpuCtx {
         n
     }
 
-    /// 回收栅栏的目标流(去重;2026-10-14 定向化):
-    /// - 默认(新语义):只有**分配流 ≠ COMPUTE** 的 Owned 块需要钉序;
-    /// - `sync_bit::FENCE`(旧行为):任一 Owned 块 ⇒ H2D + D2H 都等。
+    // 回收栅栏的目标流(去重;2026-10-14 定向化):
+    // - 默认(新语义):只有**分配流 ≠ COMPUTE** 的 Owned 块需要钉序;
+    // - `sync_bit::FENCE`(旧行为):任一 Owned 块 ⇒ H2D + D2H 都等。
     // ============================================================================
     // §  D2H 读者面（2026-12-13 合并期定谳）
     // ============================================================================
@@ -3558,7 +3555,9 @@ impl GpuCtx {
         }
         let mut facts = String::new();
         for id in &hit {
-            let Some(e) = self.blocks.get(id) else { continue };
+            let Some(e) = self.blocks.get(id) else {
+                continue;
+            };
             facts.push_str(&format!(
                 "\n  id={id} name={:?} shape={:?} dtype={:?} bytes={}",
                 e.name, e.shape, e.dtype, e.bytes
@@ -3573,7 +3572,9 @@ impl GpuCtx {
     fn fence_owns_free_streams(&self, ids: &[u64]) -> Vec<Arc<CudaStream>> {
         let mut out: Vec<Arc<CudaStream>> = Vec::new();
         for id in ids {
-            let Some(e) = self.blocks.get(id) else { continue };
+            let Some(e) = self.blocks.get(id) else {
+                continue;
+            };
             let Block::Owned(slice) = &e.block else {
                 continue;
             };

@@ -1110,9 +1110,11 @@ impl GpuServer {
                 stream,
                 ack,
             } => self.handle_write_seg(arena, seg, off_bytes, dtype, data, stream, ack),
-            Command::WriteSegs { writes, stream, ack } => {
-                self.handle_write_segs(writes, stream, ack)
-            }
+            Command::WriteSegs {
+                writes,
+                stream,
+                ack,
+            } => self.handle_write_segs(writes, stream, ack),
             Command::HtodRaw {
                 block,
                 offset_bytes,
@@ -1122,9 +1124,11 @@ impl GpuServer {
                 sync,
                 ack,
             } => self.handle_htod_raw(block, offset_bytes, host_ptr, len_bytes, stream, sync, ack),
-            Command::HtodRawChunks { writes, stream, ack } => {
-                self.handle_htod_raw_chunks(writes, stream, ack)
-            }
+            Command::HtodRawChunks {
+                writes,
+                stream,
+                ack,
+            } => self.handle_htod_raw_chunks(writes, stream, ack),
             Command::HostRegister { ptr, bytes, ack } => self.handle_host_register(ptr, bytes, ack),
             Command::HostUnregister { ptr, ack } => self.handle_host_unregister(ptr, ack),
             Command::AllocPinned { bytes, name, ack } => self.handle_alloc_pinned(bytes, name, ack),
@@ -1294,17 +1298,17 @@ impl GpuServer {
                 if let Ok((free, _)) = cudarc::driver::result::mem_get_info() {
                     free_now = free as u64;
                 }
-                return ack.send(Err(if e.0
-                    == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
-                {
-                    ModelError::PoolExhausted {
-                        pool: format!("vram-alloc_layout({name})"),
-                        needed: n_bytes as u64,
-                        available: free_now,
-                    }
-                } else {
-                    ModelError::Msg(format!("alloc_layout({n_bytes}B name={name}): {e:?}"))
-                }));
+                return ack.send(Err(
+                    if e.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+                        ModelError::PoolExhausted {
+                            pool: format!("vram-alloc_layout({name})"),
+                            needed: n_bytes as u64,
+                            available: free_now,
+                        }
+                    } else {
+                        ModelError::Msg(format!("alloc_layout({n_bytes}B name={name}): {e:?}"))
+                    },
+                ));
             }
         };
         owl_shared::slab_hint::meter_add(n_bytes as u64);
@@ -2422,8 +2426,9 @@ impl GpuServer {
                         .into(),
                 ));
             }
-            let ev = crate::ffi::event_create(crate::ffi::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
-                .map_err(|e| ModelError::Msg(format!("fence_streams({from}): 建事件 {e:?}")))?;
+            let ev =
+                crate::ffi::event_create(crate::ffi::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
+                    .map_err(|e| ModelError::Msg(format!("fence_streams({from}): 建事件 {e:?}")))?;
             let src = self.ctx().stream(from_sid)?.clone();
             let r = (|| -> Result<(), ModelError> {
                 unsafe { crate::ffi::event_record(ev, src.cu_stream()) }
@@ -2440,9 +2445,7 @@ impl GpuServer {
                             crate::ffi::sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
                         )
                     }
-                    .map_err(|e| {
-                        ModelError::Msg(format!("fence_streams({from})→{sid}: {e:?}"))
-                    })?;
+                    .map_err(|e| ModelError::Msg(format!("fence_streams({from})→{sid}: {e:?}")))?;
                 }
                 Ok(())
             })();

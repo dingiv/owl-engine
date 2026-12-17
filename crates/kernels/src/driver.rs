@@ -1179,7 +1179,11 @@ pub mod gguf {
     /// 只对短行净赚（`EXPERT_ENTRY2_MAX_ROW_BYTES`），调用方按行宽选。
     pub fn expert_gemm_entry2(ty: GgmlTy, entries: usize, rows: usize) -> KernelPick {
         let (_, block) = fam::gemm_geom(entries, rows);
-        let grid = ((rows.div_ceil(2 * fam::N_WARPS as usize)) as u32, entries as u32, 1);
+        let grid = (
+            (rows.div_ceil(2 * fam::N_WARPS as usize)) as u32,
+            entries as u32,
+            1,
+        );
         let shape = Shape {
             grid,
             block,
@@ -2345,10 +2349,7 @@ pub mod ops {
     }
 
     pub fn rmsnorm_strided(dt: DType, shapes: &[Vec<usize>], aux: &[usize]) -> KernelPick {
-        assert!(
-            dt == DType::F16,
-            "rmsnorm_strided 仅有 f16 变体(dt={dt:?})"
-        );
+        assert!(dt == DType::F16, "rmsnorm_strided 仅有 f16 变体(dt={dt:?})");
         let cols: usize = shapes.get(1).map(|s| s.iter().product()).unwrap_or(0);
         let rows = aux.first().copied().unwrap_or(0);
         assert!(
@@ -2874,7 +2875,7 @@ pub mod qsa {
             scalars.get(4).copied().unwrap_or(0).max(0) as u32,
         );
         let g = (hq / hkv.max(1)) as u64;
-        let chunk = ((w as usize + splits - 1) / splits) as u64;
+        let chunk = (w as usize).div_ceil(splits) as u64;
         let smem = 4 * (g * chunk + 2 * g * d as u64 + g * 8 + g);
         assert!(
             t > 0 && hkv > 0 && d == 256 && splits >= 1,
@@ -3642,7 +3643,7 @@ pub mod attn {
         let nwarp = ((hd / 32) * 4).max(1) as u64;
         let smem = 2 * page as u64 * hd as u64 * 2 + nwarp * (hd as u64 + 2) * 4;
         assert!(
-            hq > 0 && hkv > 0 && hq % hkv == 0,
+            hq > 0 && hkv > 0 && hq.is_multiple_of(hkv),
             "naive_nc_split 几何非法"
         );
         KernelPick {
@@ -3670,7 +3671,7 @@ pub mod attn {
             + nwarp * (hd as u64 + 2) * 4
             + 2 * 2 * t as u64 * hd as u64;
         assert!(
-            hq > 0 && hkv > 0 && hq % hkv == 0,
+            hq > 0 && hkv > 0 && hq.is_multiple_of(hkv),
             "naive_nc_split_fp8kv 几何非法"
         );
         KernelPick {
@@ -4390,7 +4391,10 @@ pub mod elems {
     /// **AWQ 装载期反量化**（2026-12-19）：`packed u32[out,k/8] + scales f32[out,k/32]
     /// + zp u32[out/8,k/32] → f16[out,k]`。一个线程解一个 u32 词（8 元素）。
     pub fn awq_dequant_u4_g32_f16(rows: usize, k: usize) -> KernelPick {
-        assert!(k % 32 == 0, "awq_dequant: k 必须是 32 的倍数（g32），得 {k}");
+        assert!(
+            k.is_multiple_of(32),
+            "awq_dequant: k 必须是 32 的倍数（g32），得 {k}"
+        );
         let words = (rows * (k / 8)) as u64;
         KernelPick::of::<crate::ops::elems::AwqDequantU4G32F16>(Shape {
             grid: (words.div_ceil(256) as u32, 1, 1),
@@ -4466,18 +4470,11 @@ pub mod elems {
         })
     }
 
-    /// **k 切分档资格**（2026-12-12，抄 Strata `q4_gemv.cu:16 k_s8_split`;见 `.cu` 头注）。
-    ///
-    /// 两个条件都是**几何硬约束**,不是启发式:
-    /// - `cols % 256 == 0`:一个 superblock = 256 个 k（`uint2` 8 int8/lane × 32 lane）;
-    /// - `cols >= 1024`（`nsb >= 4`）:更窄的矩阵拆给 2~4 个 warp 只剩 1 次循环,
-    ///   反而把"一行一 warp"的合并读打碎 ⇒ 交回旧核。
-
     /// **本次 int8 GEMV 是否带 `tokens` 槽**(模型侧唯一判据 —— 不许再另立规则)。
     ///
     /// m=1 也要带:split 档的签名统一有 `tokens`(`grid.y` 按 token tile 分)。
     /// 三者必须同步 = `gemv_i8w{,_bf16}` 的选核 + 本谓词 + `.cu` 签名。
-    pub fn gemv_i8w_needs_tokens(rows: usize, cols: usize, tokens: usize) -> bool {
+    pub fn gemv_i8w_needs_tokens(rows: usize, _cols: usize, tokens: usize) -> bool {
         gemv_i8w_mt_eligible(rows, tokens)
     }
 
@@ -4947,9 +4944,12 @@ pub mod elems {
         groups: usize,
         experts: usize,
     ) -> KernelPick {
-        assert!(cols % 256 == 0, "W4A8 v2 要求 cols % 256 == 0（得 {cols}）");
         assert!(
-            groups == cols / 32 && groups % 8 == 0,
+            cols.is_multiple_of(256),
+            "W4A8 v2 要求 cols % 256 == 0（得 {cols}）"
+        );
+        assert!(
+            groups == cols / 32 && groups.is_multiple_of(8),
             "W4A8 v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
         assert!(n >= 1 && experts >= 1, "W4A8 v2 要求 n>=1, E>=1");
@@ -5068,15 +5068,15 @@ pub mod elems {
         use_ids: usize,
     ) -> KernelPick {
         assert!(
-            cols % 256 == 0,
+            cols.is_multiple_of(256),
             "MoE down v2 要求 cols % 256 == 0（得 {cols}）"
         );
         assert!(
-            groups == cols / 32 && groups % 8 == 0,
+            groups == cols / 32 && groups.is_multiple_of(8),
             "MoE down v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
         assert!(
-            rows % 32 == 0,
+            rows.is_multiple_of(32),
             "MoE down v2 要求 rows % 32 == 0（得 {rows}）"
         );
         assert!(n >= 1 && experts >= 1, "MoE down v2 要求 n>=1, E>=1");
@@ -5103,14 +5103,17 @@ pub mod elems {
     ) -> KernelPick {
         assert!(n >= 1, "dense g32: n 必须 ≥ 1");
         assert!(
-            cols % 256 == 0,
+            cols.is_multiple_of(256),
             "dense g32 要求 cols % 256 == 0（得 {cols}）"
         );
         assert!(
-            groups == cols / 32 && groups % 8 == 0,
+            groups == cols / 32 && groups.is_multiple_of(8),
             "dense g32: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
-        assert!(rows % 32 == 0, "dense g32 要求 rows % 32 == 0（得 {rows}）");
+        assert!(
+            rows.is_multiple_of(32),
+            "dense g32 要求 rows % 32 == 0（得 {rows}）"
+        );
         KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32F16>(Shape {
             grid: ((rows / 32) as u32, 1, 1),
             block: (128, 1, 1),
@@ -5129,11 +5132,17 @@ pub mod elems {
     ) -> KernelPick {
         assert!(n >= 1, "dense g32 ksplit: n 必须 ≥ 1");
         assert!(ksplit >= 1, "dense g32 ksplit: ksplit 必须 ≥ 1");
-        assert!(rows % 32 == 0, "dense g32 ksplit 要求 rows % 32 == 0");
-        assert!(cols % 256 == 0, "dense g32 ksplit 要求 cols % 256 == 0");
+        assert!(
+            rows.is_multiple_of(32),
+            "dense g32 ksplit 要求 rows % 32 == 0"
+        );
+        assert!(
+            cols.is_multiple_of(256),
+            "dense g32 ksplit 要求 cols % 256 == 0"
+        );
         assert_eq!(groups, cols / 32, "dense g32 ksplit: groups = cols/32");
         assert!(
-            cols % (ksplit * 256) == 0,
+            cols.is_multiple_of(ksplit * 256),
             "dense g32 ksplit: cols({cols}) 必须是 ksplit*256({}) 的倍数",
             ksplit * 256
         );
@@ -5172,9 +5181,15 @@ pub mod elems {
             cols != 256,
             "dense g32 add_shared: 只接 cols != 256（得 {cols}）"
         );
-        assert!(cols % 256 == 0, "dense g32 add_shared 要求 cols % 256 == 0");
-        assert!(groups == cols / 32 && groups % 8 == 0);
-        assert!(rows % 32 == 0, "dense g32 add_shared 要求 rows % 32 == 0");
+        assert!(
+            cols.is_multiple_of(256),
+            "dense g32 add_shared 要求 cols % 256 == 0"
+        );
+        assert!(groups == cols / 32 && groups.is_multiple_of(8));
+        assert!(
+            rows.is_multiple_of(32),
+            "dense g32 add_shared 要求 rows % 32 == 0"
+        );
         KernelPick::of::<crate::ops::elems::DenseGemmW4a16G32AddSharedF16>(Shape {
             grid: ((rows / 32) as u32, 1, 1),
             block: (128, 1, 1),
@@ -5189,7 +5204,7 @@ pub mod elems {
     pub fn dense_gemv_w4a16_g32_f16(rows: usize, cols: usize) -> KernelPick {
         assert!(rows >= 1, "dense gemv: rows 必须 ≥ 1");
         assert!(
-            cols % 32 == 0,
+            cols.is_multiple_of(32),
             "dense gemv 要求 cols % 32 == 0（得 {cols}）"
         );
         assert!(
@@ -5228,7 +5243,7 @@ pub mod elems {
     pub fn dense_gemv_w4a16_g32_g_f16(rows: usize, cols: usize) -> KernelPick {
         assert!(rows >= 1, "dense gemv(g): rows 必须 ≥ 1");
         assert!(
-            cols % 32 == 0,
+            cols.is_multiple_of(32),
             "dense gemv(g) 要求 cols % 32 == 0（得 {cols}）"
         );
         KernelPick::of::<crate::ops::elems::DenseGemvW4a16G32GF16>(Shape {
@@ -5248,11 +5263,11 @@ pub mod elems {
         experts: usize,
     ) -> KernelPick {
         assert!(
-            cols % 256 == 0,
+            cols.is_multiple_of(256),
             "MoE GU v2 要求 cols % 256 == 0（得 {cols}）"
         );
         assert!(
-            groups == cols / 32 && groups % 8 == 0,
+            groups == cols / 32 && groups.is_multiple_of(8),
             "MoE GU v2: groups {groups} ≠ cols/32 或不是 8 的倍数"
         );
         assert!(
@@ -5269,7 +5284,7 @@ pub mod elems {
 
     /// **波划分**（刀 B）：一 block（K ≤ 1024），smem = K 字节的 miss 标记。
     pub fn wave_split(k: usize) -> KernelPick {
-        assert!(k >= 1 && k <= 1024, "wave_split: K 必须在 [1,1024]");
+        assert!((1..=1024).contains(&k), "wave_split: K 必须在 [1,1024]");
         KernelPick::of::<crate::ops::elems::MoeWaveSplit>(Shape {
             grid: (1, 1, 1),
             block: (256, 1, 1),
@@ -5382,7 +5397,7 @@ pub mod elems {
         rows: usize,
         cols: usize,
         groups: usize,
-        experts: usize,
+        _experts: usize,
     ) -> KernelPick {
         assert!(
             cols.is_multiple_of(64) && groups == cols / 32,
@@ -5404,8 +5419,8 @@ pub mod elems {
         n: usize,
         rows: usize,
         cols: usize,
-        groups: usize,
-        experts: usize,
+        _groups: usize,
+        _experts: usize,
     ) -> KernelPick {
         let qsplit = 1usize;
         let rpw = gemv_w4a16_rpw(cols, n, rows);
@@ -5421,7 +5436,7 @@ pub mod elems {
     /// `grid = (t, hc)`、block 256（归约树与 `hc_norm_concat` 同 blockDim）。
     pub fn hc_combine_norm_f16(t: usize, h: usize, hc: usize) -> KernelPick {
         assert!(hc == 4, "hc combine+norm 只接 hc == 4（得 {hc}）");
-        assert!(t >= 1 && h % 8 == 0, "几何不成立 t={t} h={h}");
+        assert!(t >= 1 && h.is_multiple_of(8), "几何不成立 t={t} h={h}");
         KernelPick::of::<crate::ops::elems::HcCombineNormF16>(Shape {
             grid: (t as u32, hc as u32, 1),
             block: (256, 1, 1),
@@ -5433,10 +5448,10 @@ pub mod elems {
     /// `grid = (h/32 + 4·t, 1)`、block 512（16 warp）：
     ///   - CTA `i < h/32`  = 32 列段（16 warp = 4 stream × 4 个 8 列组，dequant/mma）；
     ///   - CTA `i ≥ h/32`   = inject 任务 `(c, token)`（128 线程的 8 槽归约树）。
-    /// t=5 时 64+20 = 84 CTA，正好铺满 84 SM。台子账：v1 8.5~9.0µs → 5.6~5.9µs（1.45~1.6×）。
+    ///     t=5 时 64+20 = 84 CTA，正好铺满 84 SM。台子账：v1 8.5~9.0µs → 5.6~5.9µs（1.45~1.6×）。
     pub fn hc_up_mix_f16(t: usize, h: usize) -> KernelPick {
-        assert!(h % 32 == 0, "hc up+mix 要求 h % 32 == 0（得 {h}）");
-        assert!(t >= 1 && t <= 16, "hc up+mix 只接 t ≤ 16（得 {t}）");
+        assert!(h.is_multiple_of(32), "hc up+mix 要求 h % 32 == 0（得 {h}）");
+        assert!((1..=16).contains(&t), "hc up+mix 只接 t ≤ 16（得 {t}）");
         KernelPick::of::<crate::ops::elems::HcUpMixF16>(Shape {
             grid: ((h / 32 + 4 * t) as u32, 1, 1),
             block: (512, 1, 1), // 16 warp：GEMM 段 4 stream × 4 列组；inject CTA 用 warps 0–3
@@ -5458,19 +5473,19 @@ pub mod elems {
         nz: usize,
     ) -> KernelPick {
         assert!(
-            rows % 64 == 0,
+            rows.is_multiple_of(64),
             "w4a16_mm_gu2: rows(合并 bank 2I) % 64 == 0（得 {rows}）"
         );
         assert!(
-            cols % 128 == 0,
+            cols.is_multiple_of(128),
             "w4a16_mm_gu2: cols % 128 == 0（得 {cols}）"
         );
-        assert!(m >= 1 && m <= 16, "w4a16_mm_gu2: 1 ≤ m ≤ 16（得 {m}）");
+        assert!((1..=16).contains(&m), "w4a16_mm_gu2: 1 ≤ m ≤ 16（得 {m}）");
         assert!(groups == cols / 32, "w4a16_mm_gu2: groups 必须是 cols/32");
-        assert!(nz >= 1 && nz <= 8, "w4a16_mm_gu2: 1 ≤ nz ≤ 8（得 {nz}）");
+        assert!((1..=8).contains(&nz), "w4a16_mm_gu2: 1 ≤ nz ≤ 8（得 {nz}）");
         let nchunk = cols / 128;
         assert!(
-            nchunk % nz == 0,
+            nchunk.is_multiple_of(nz),
             "w4a16_mm_gu2: (cols/128) % nz == 0（{nchunk} % {nz}）"
         );
         KernelPick::of::<crate::ops::elems::W4a16MmGu2F16>(Shape {
@@ -5556,9 +5571,12 @@ pub mod elems {
 
     /// `owl_moe_quant_act_i8_row_host_f16`：1 warp / 32 列组，block 256（8 warps）。
     pub fn moe_quant_act_i8_row_host(t: usize, h: usize) -> KernelPick {
-        assert!(t > 0 && h > 0 && h % 32 == 0, "moe_quant_act_host: t/h 非法（{t}/{h}）");
+        assert!(
+            t > 0 && h > 0 && h.is_multiple_of(32),
+            "moe_quant_act_host: t/h 非法（{t}/{h}）"
+        );
         // 1 block = 同一行连续 8 个组（block 内合并 host 写）
-        let gpr = ((h / 32) + 7) / 8;
+        let gpr = (h / 32).div_ceil(8);
         let blocks = t * gpr;
         KernelPick::of::<crate::ops::elems::MoeQuantActI8RowHostF16>(Shape {
             grid: (blocks as u32, 1, 1),
@@ -5570,7 +5588,7 @@ pub mod elems {
     /// `owl_moe_combine_cpu_prefill_f32`：grid=(t, ceil(h/256))，block 256。
     pub fn moe_combine_cpu_prefill(t: usize, k: usize, h: usize) -> KernelPick {
         assert!(
-            t > 0 && k >= 1 && k <= 32 && h > 0,
+            t > 0 && (1..=32).contains(&k) && h > 0,
             "moe_combine_cpu_prefill: t/k/h 非法（{t}/{k}/{h}）"
         );
         KernelPick::of::<crate::ops::elems::MoeCombineCpuPrefillF32>(Shape {
@@ -5669,7 +5687,7 @@ pub mod elems {
         );
         assert!(count >= 1, "MoE paged copy(awq ring): count 必须 ≥ 1");
         let total = count * MOE_PAGED_COPY_SPLIT * 9;
-        let blocks = total.min(8).max(1);
+        let blocks = total.clamp(1, 8);
         KernelPick::of::<crate::ops::elems::MoePagedCopyAwqRing>(Shape {
             grid: (blocks as u32, 1, 1),
             block: (256, 1, 1),
@@ -6020,12 +6038,6 @@ pub mod elems {
         })
     }
 
-    /// `aux = [experts, slots, top_k]`；grid = E，block = 256（warp 整数）。
-
-    /// 单 CTA dispatch+off 融合（2026-12-13）：grid=(1,1,1)、block 256。
-
-    /// 控制面融合（2026-12-13）：grid=(T,1,1)、block 256。
-
     /// rank 版 plan（2026-12-13）：grid=(1,1,1)、block 256；n≤64、e≤blockDim。
     ///
     /// `e` 的真实上限是 **blockDim=256**（核里 `if (tid < e) off[tid]=…`，
@@ -6033,7 +6045,7 @@ pub mod elems {
     /// PagedSpec 允许 E≤1024，E∈[257,1024] 会静默少写 `off[e]`。
     pub fn moe_rank_plan_f32(n: usize, e: usize, k: usize) -> KernelPick {
         assert!(
-            n >= 1 && n <= 64 && k >= 1 && e <= 256,
+            (1..=64).contains(&n) && k >= 1 && e <= 256,
             "moe_rank_plan 形状越界（n≤64、e≤256、k≥1）"
         );
         KernelPick::of::<crate::ops::elems::MoeRankPlanF32>(Shape {
@@ -6052,6 +6064,7 @@ pub mod elems {
             smem: 0,
         })
     }
+    /// 控制面融合（2026-12-13）：grid=(T,1,1)、block 256。
     pub fn moe_route_plan_f32(tokens: usize) -> KernelPick {
         assert!(tokens >= 1, "moe_route_plan: tokens 必须 >= 1");
         KernelPick::of::<crate::ops::elems::MoeRoutePlanF32>(Shape {
@@ -6060,7 +6073,8 @@ pub mod elems {
             smem: 0,
         })
     }
-    pub fn moe_dispatch_off_f32(slots: usize, experts: usize, k: usize) -> KernelPick {
+    /// 单 CTA dispatch+off 融合（2026-12-13）：grid=(1,1,1)、block 256。
+    pub fn moe_dispatch_off_f32(slots: usize, _experts: usize, k: usize) -> KernelPick {
         assert!(slots >= 1 && k >= 1, "moe_dispatch_off: slots/k 必须 >= 1");
         KernelPick::of::<crate::ops::elems::MoeDispatchOffF32>(Shape {
             grid: (1, 1, 1),
@@ -6069,6 +6083,7 @@ pub mod elems {
         })
     }
 
+    /// `aux = [experts, slots, top_k]`；grid = E，block = 256（warp 整数）。
     pub fn moe_dispatch_f32(experts: usize, slots: usize, top_k: usize) -> KernelPick {
         assert!(
             (1..=MOE_ROUTER_MAX_E).contains(&experts),
@@ -6205,8 +6220,6 @@ pub mod elems {
         }
     }
 
-    /// half 部分旋转(rope;一 token 一 block,block 128)
-
     /// q/k 双路 rope（2026-12-13；grid=tokens、block 128）
     pub fn rope_dual(dt: DType, tokens: usize) -> KernelPick {
         assert!(
@@ -6219,6 +6232,7 @@ pub mod elems {
             smem: 0,
         })
     }
+    /// half 部分旋转(rope;一 token 一 block,block 128)
     pub fn rope(dt: DType, tokens: usize) -> KernelPick {
         // **decode 小 t 的 head 切分档**（2026-12-13 W15）：基线核 `grid=(tokens,1)`
         // ⇒ decode（t≤8）只有 8 个 CTA、6.5 µs 里几乎全是延迟。`tokens ≤ 8` 时
@@ -6300,8 +6314,14 @@ pub mod elems {
 
     pub fn moe_router_rank(aux: &[usize]) -> KernelPick {
         let tokens = aux.first().copied().unwrap_or(0);
-        assert!(tokens >= 1, "moe_router_rank: aux[0] 必须是 tokens（得 {tokens}）");
-        assert!(tokens <= 8, "moe_router_rank: T·K <= 64 的档位要求 tokens <= 8");
+        assert!(
+            tokens >= 1,
+            "moe_router_rank: aux[0] 必须是 tokens（得 {tokens}）"
+        );
+        assert!(
+            tokens <= 8,
+            "moe_router_rank: T·K <= 64 的档位要求 tokens <= 8"
+        );
         KernelPick::of::<crate::ops::elems::MoeRouterRankF32>(Shape {
             grid: (tokens as u32, 1, 1),
             block: (256, 1, 1),
@@ -6314,7 +6334,7 @@ pub mod elems {
         let n = aux.get(1).copied().unwrap_or(0);
         let k = aux.get(2).copied().unwrap_or(0);
         assert!(
-            m >= 1 && m <= 8 && n >= 1 && k >= 8 && k % 8 == 0,
+            (1..=8).contains(&m) && n >= 1 && k >= 8 && k.is_multiple_of(8),
             "gemv_f16 几何非法：m={m} n={n} k={k}（要求 m≤8、k%8==0）"
         );
         KernelPick::of::<crate::ops::elems::GemvF16>(Shape {

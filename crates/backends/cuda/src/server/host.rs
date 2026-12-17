@@ -50,11 +50,7 @@ impl GpuServer {
     }
 
     /// 解除 pin（调用方保证 DMA 已排空）。
-    pub(super) fn handle_host_unregister(
-        &mut self,
-        ptr: usize,
-        ack: Ack<Result<(), ModelError>>,
-    ) {
+    pub(super) fn handle_host_unregister(&mut self, ptr: usize, ack: Ack<Result<(), ModelError>>) {
         let t0 = std::time::Instant::now();
         let rc = unsafe { crate::ffi::sys::cuMemHostUnregister(ptr as *mut std::ffi::c_void) };
         let r = if rc == crate::ffi::sys::CUresult::CUDA_SUCCESS {

@@ -263,7 +263,7 @@ impl HyperConnection {
         // hc>4 会**静默少算**（除数仍用 hc）、hc<4 在旧调用侧还会越界。
         // 所以"用不用融合核"由这一处判：hc≠4 一律走通用链（语义等价，逐 stream 展开）。
         const FUSED_HC: usize = 4;
-        let fuse = dt == Dtype::F16 && self.hc == FUSED_HC;
+        let _fuse = dt == Dtype::F16 && self.hc == FUSED_HC;
 
         let norm_w = self.hc_norm.decl();
 
@@ -297,7 +297,7 @@ impl HyperConnection {
             (normed, xn)
         } else {
             let mut xn = Vec::with_capacity(self.hc);
-            for c in 0..self.hc {
+            for (c, stream) in streams.iter().enumerate().take(self.hc) {
                 let w = narrow_strided(
                     &norm_w,
                     1,
@@ -306,7 +306,7 @@ impl HyperConnection {
                     self.hidden,
                     vec![self.hidden],
                 );
-                xn.push(streams[c].rmsnorm(&w, self.eps, true));
+                xn.push(stream.rmsnorm(&w, self.eps, true));
             }
             let normed = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
             (normed, xn)
@@ -319,7 +319,7 @@ impl HyperConnection {
     fn finish_mix(
         &self,
         normed: &TensorOps,
-        xn: &[TensorOps],
+        _xn: &[TensorOps],
         t: usize,
         dt: Dtype,
         ctx: &crate::module::ForwardCtx,
@@ -331,14 +331,14 @@ impl HyperConnection {
         // **融合档**：down 的 scale+silu 折进 GEMV epilogue（核内复现旧链
         // 三次 f16 舍入 ⇒ 逐字节等价），省掉一发 `scale_silu` 与一次写回/重读。
         let fused_low = if self.fusion == HcFusion::Fused {
-            self.down.forward_g32_silu(&normed, ctx, inv_hc)
+            self.down.forward_g32_silu(normed, ctx, inv_hc)
         } else {
             None
         };
         let low = match fused_low {
             Some(v) => v,
             None => {
-                let d = self.down.forward(&normed, ctx);
+                let d = self.down.forward(normed, ctx);
                 // **marlin epi 档**（feat/marlin-epi，2026-12-10 从 B 卷薅来）：
                 // AWQ Marlin 臂的 scale_silu 已在 GEMM epilogue 内做完 ⇒ 不再补核。
                 if self.down.marlin_scale_silu_applies(t) {
@@ -359,7 +359,7 @@ impl HyperConnection {
             if let Some(bw) = self.block_inject.as_ref() {
                 if let Some((mixed, inj)) =
                     self.up
-                        .forward_g32_up_mix(&low, &normed, &bw.decl(), self.hidden)
+                        .forward_g32_up_mix(&low, normed, &bw.decl(), self.hidden)
                 {
                     // 4 个句柄指向同一张 [HC,T] 标量表（与 HcInject 档同约定）
                     return HyperMix {
@@ -382,7 +382,7 @@ impl HyperConnection {
                 Some(bw) => {
                     let inj = TensorOps::uninit(Dtype::F16, vec![self.hc, t]);
                     let mixed = TensorOps::call(SemanticKernel::HcMixGateInject)
-                        .arg(&normed)
+                        .arg(normed)
                         .arg(&up)
                         .arg(&bw.decl())
                         .arg(&inj)
@@ -395,7 +395,7 @@ impl HyperConnection {
                 }
                 None => (
                     TensorOps::call(SemanticKernel::HcMixGate)
-                        .arg(&normed)
+                        .arg(normed)
                         .arg(&up)
                         .arg_usize(t)
                         .arg_usize(self.hidden)
@@ -421,7 +421,7 @@ impl HyperConnection {
             let mut acc: Option<TensorOps> = None;
             for c in 0..self.hc {
                 let xc = narrow_strided(
-                    &normed,
+                    normed,
                     t,
                     width,
                     c * self.hidden,
@@ -478,7 +478,7 @@ impl HyperConnection {
                     // 广播交给 `hc_combine4` 在寄存器里做 —— 旧版把它写成
                     // [HC,T,H] 的 16.8 MB 平面，是 `hc_inject` 25.7 ms 的主因。
                     let out = TensorOps::call(SemanticKernel::HcInject)
-                        .arg(&normed)
+                        .arg(normed)
                         .arg(&b)
                         .arg_usize(t)
                         .arg_usize(self.hidden)
@@ -935,7 +935,7 @@ mod tests {
         use crate::formats::qwen4::reference::{hyper_mix, HyperWeights};
         use crate::interpreters::eval_load;
         use crate::module::LoaderCtx;
-        use crate::testkit::{gpu_client, harvest_f16, Src};
+        use crate::testkit::{gpu_client, Src};
 
         fn f16b(v: &[f32]) -> Vec<u8> {
             v.iter()
@@ -1011,16 +1011,15 @@ mod tests {
         // 同一张张量，回读一次即得整表（不再有 slice_view 偏移语义）。
         assert!(inj_nodes.iter().all(|x| x.shape() == [hc, rows]));
         // **同一次 eval 取两件**（侧输出不能用重放读取，见助手注）
-        let (mixed, got) =
-            harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj_nodes[0]).await;
+        let (mixed, got) = harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj_nodes[0]).await;
         let got_inj: Vec<Vec<f32>> = (0..hc)
             .map(|c| (0..rows).map(|r| got[c * rows + r]).collect())
             .collect();
 
         let mut flat = Vec::with_capacity(rows * width);
         for r in 0..rows {
-            for c in 0..hc {
-                flat.extend_from_slice(&streams_f[c][r * hidden..(r + 1) * hidden]);
+            for stream in streams_f.iter().take(hc) {
+                flat.extend_from_slice(&stream[r * hidden..(r + 1) * hidden]);
             }
         }
         let weights = HyperWeights {
@@ -1033,9 +1032,8 @@ mod tests {
         for (i, (g, w)) in mixed.iter().zip(&want.mixed).enumerate() {
             assert!((g - w).abs() < 3e-3, "hc4 mixed[{i}] {g} vs {w}");
         }
-        for c in 0..hc {
-            for r in 0..rows {
-                let g = got_inj[c][r];
+        for (c, got_c) in got_inj.iter().enumerate().take(hc) {
+            for (r, &g) in got_c.iter().enumerate().take(rows) {
                 let w = want.injection[r * hc + c];
                 assert!((g - w).abs() < 3e-3, "hc4 inj[{c}][{r}] {g} vs {w}");
             }
@@ -1050,7 +1048,7 @@ mod tests {
         use crate::formats::qwen4::reference::{hyper_combine, hyper_mix, HyperWeights};
         use crate::interpreters::eval_load;
         use crate::module::LoaderCtx;
-        use crate::testkit::{gpu_client, harvest_f16, Src};
+        use crate::testkit::{gpu_client, Src};
 
         fn f16b(v: &[f32]) -> Vec<u8> {
             v.iter()
@@ -1124,13 +1122,12 @@ mod tests {
         assert_eq!(inj_nodes.len(), hc);
         assert!(inj_nodes.iter().all(|x| x.shape() == [hc, rows]));
         // **同一次 eval 取两件**（侧输出不能用重放读取，见助手注）
-        let (mixed, rv) =
-            harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj_nodes[0]).await;
+        let (mixed, rv) = harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj_nodes[0]).await;
 
         let mut flat = Vec::with_capacity(rows * width);
         for r in 0..rows {
-            for c in 0..hc {
-                flat.extend_from_slice(&streams_f[c][r * hidden..(r + 1) * hidden]);
+            for stream in streams_f.iter().take(hc) {
+                flat.extend_from_slice(&stream[r * hidden..(r + 1) * hidden]);
             }
         }
         let weights = HyperWeights {
@@ -1214,7 +1211,7 @@ mod tests {
         use crate::interpreters::eval_load;
         use crate::module::LoaderCtx;
         use crate::testkit::{
-            assert_close, gpu_client, harvest_f16, hf_python, parity_enabled, skip_note, st_read,
+            assert_close, gpu_client, hf_python, parity_enabled, skip_note, st_read,
             st_write, tmp_path, Src,
         };
 
@@ -1331,8 +1328,7 @@ mod tests {
         // 设备侧契约 = **`[hc, T]` 标量表**（2026-12-09 收秩；不再广播成 `[T,H]`），
         // 与 HF 的 `[T, hc]` 只差转置 ⇒ 逐 (c,r) 比同一标量。
         // ⚠️ 侧输出必须与 `mixed` **同一次 eval**（重放会读到新分配的零块）。
-        let (got_mixed, got_inj) =
-            harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj[0]).await;
+        let (got_mixed, got_inj) = harvest_mixed_and_injection(&mut gpu, &m.mixed, &inj[0]).await;
         assert_close(&got_mixed, &want_mixed, 3e-3, "hyper.mixed");
         for c in 0..hc {
             for r in 0..rows {

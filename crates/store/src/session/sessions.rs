@@ -57,11 +57,6 @@ impl SessionStore {
         self.table.session(id)
     }
 
-    /// `Option` 形态读取。
-    pub fn session_opt(&self, id: u64) -> Option<&AgentSession> {
-        self.table.get(id)
-    }
-
     /// 可变会话账（仅 crate 内语义口使用）。
     pub(crate) fn session_mut(&mut self, id: u64) -> Result<&mut AgentSession> {
         self.table.session_mut(id)
@@ -112,11 +107,6 @@ impl SessionStore {
         self.table.is_empty()
     }
 
-    /// LRU 候选（排除 busy）。
-    pub fn lru_victim_excluding(&self, busy: &std::collections::HashSet<u64>) -> Option<u64> {
-        self.table.lru_victim_excluding(busy)
-    }
-
     /// 最近会话整链（Idle 保护面）。
     pub fn recent_session_chain(&self) -> Vec<crate::ChainHash> {
         self.table.recent_session_chain()
@@ -130,11 +120,6 @@ impl SessionStore {
     /// 最近持久快照。
     pub fn latest_persistent_snap(&self) -> Option<crate::SnapKey> {
         self.table.latest_persistent_snap()
-    }
-
-    /// 指定会话的持久快照边界。
-    pub fn persistent_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
-        self.table.persistent_snap_at(id)
     }
 
     /// 指定会话最后一个可复用快照边界（过期锚点；取 msg_snap/Tail 更新者）。
@@ -178,7 +163,8 @@ impl SessionStore {
         loop {
             let r = {
                 let s = self.table.session_mut(sid)?;
-                self.mtp_blocks.ensure_for_len(&mut s.mtp_block_table, cover)
+                self.mtp_blocks
+                    .ensure_for_len(&mut s.mtp_block_table, cover)
             };
             match r {
                 Ok(()) => break,
@@ -207,25 +193,25 @@ impl SessionStore {
         };
         if self.mtp_reuse {
             if let Some(entry) = note {
-            // 幂等门：链在 decode 里每轮都在长（cover = pos+drafts），但**已
-            // hash 的页数**只在每 32 token 变一次 ⇒ 用 hash 链长度当指纹，
-            // 避免每轮重建条目（重建 = 7k 次 incref/decref + 一份 60KB 拷贝）。
-            let same = self
-                .mtp_chain
-                .as_ref()
-                .map(|e| e.hashes.len() == entry.hashes.len())
-                .unwrap_or(false);
-            if !same {
-                self.mtp_chain_drop()?;
-                match self.mtp_incref_pages(&entry.pages) {
-                    Ok(()) => self.mtp_chain = Some(entry),
-                    Err(e) => {
-                        // 登记面失败 = 页已不在（并发释放）；不登记即可，
-                        // 下次增长会再来一次。**不许**把失败吞成"链没了"。
-                        owl_shared::log_debug!("store", "mtp 链登记跳过（{e}）");
+                // 幂等门：链在 decode 里每轮都在长（cover = pos+drafts），但**已
+                // hash 的页数**只在每 32 token 变一次 ⇒ 用 hash 链长度当指纹，
+                // 避免每轮重建条目（重建 = 7k 次 incref/decref + 一份 60KB 拷贝）。
+                let same = self
+                    .mtp_chain
+                    .as_ref()
+                    .map(|e| e.hashes.len() == entry.hashes.len())
+                    .unwrap_or(false);
+                if !same {
+                    self.mtp_chain_drop()?;
+                    match self.mtp_incref_pages(&entry.pages) {
+                        Ok(()) => self.mtp_chain = Some(entry),
+                        Err(e) => {
+                            // 登记面失败 = 页已不在（并发释放）；不登记即可，
+                            // 下次增长会再来一次。**不许**把失败吞成"链没了"。
+                            owl_shared::log_debug!("store", "mtp 链登记跳过（{e}）");
+                        }
                     }
                 }
-            }
             }
         }
         Ok(table)

@@ -92,9 +92,9 @@ fn check(
     let mut d_r = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     let mut d_g = unsafe { stream.alloc::<f32>(n * sg_stride) }.unwrap();
     // 旧链：shared（GEMM 落盘）→ ref（add_shared 输出）
-    let mut d_sh = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
-    let mut d_ref = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
-    let mut d_new = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_sh = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_ref = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_new = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     stream.memcpy_htod(&x, &mut d_x).unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&s, &mut d_s).unwrap();
@@ -195,7 +195,7 @@ fn check(
         }
     }
 
-    let mut time = |f: &mut dyn FnMut()| -> f64 {
+    let time = |f: &mut dyn FnMut()| -> f64 {
         for _ in 0..5 {
             f();
         }

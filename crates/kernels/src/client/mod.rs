@@ -178,7 +178,6 @@ impl<'a> NamedSlots<'a> {
 
 /// 通信族(face;零门;TP2 S2)
 pub mod comm;
-pub mod handoff;
 /// cuBLAS GEMM face(feature=cublas,随底座)
 #[cfg(feature = "cublas")]
 pub mod cublas;
@@ -186,6 +185,7 @@ pub mod cublas;
 pub mod gdn_chunked;
 /// GDN scalar(face;零门)
 pub mod gdn_scalar;
+pub mod handoff;
 /// Marlin face(feature=marlin,随底座)
 #[cfg(feature = "marlin")]
 pub mod marlin;

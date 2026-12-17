@@ -18,10 +18,10 @@
 use owl_iface::contract::{DeviceClient, ModelError};
 
 use crate::contract::Dtype;
-use crate::module::LoadManifest;
 use crate::formats::model_source::{ModelSource, PlanIntent};
-use crate::module::{LoaderCtx, NativeCopy, PrefetchRange, Taken, WeightSource};
 use crate::model::Model;
+use crate::module::LoadManifest;
+use crate::module::{LoaderCtx, NativeCopy, PrefetchRange, Taken, WeightSource};
 
 /// **一族一个 Plan**：Qwen3.5 的装载**参数**（源是 loader 的状态，不在 plan 里）。
 pub struct Qwen35LoadPlan<'a> {
@@ -34,7 +34,7 @@ pub struct Qwen35LoadPlan<'a> {
 /// **权重源包装**：把「族源（`ModelSource`）」收成本 crate 的 `WeightSource` 面。
 ///
 /// 为什么要包一层：`load_with` 的 `Source` 必须实现 `WeightSource`，而族源只
-/// 承诺 `weights() -> &dyn WeightSource`；包装体持有源，`into_extra` 再原样
+/// 承诺 `weights() -> &dyn WeightSource`；包装体持有源，`take_extra` 再原样
 /// 交回引擎（它还要拿源去取 tokenizer / rope / vision / draft_dir）。
 pub struct Qwen35Source(pub Box<dyn ModelSource>);
 
@@ -130,8 +130,15 @@ impl<'a, D: DeviceClient> Qwen35Loader<'a, D> {
         &mut self,
         plan: Qwen35LoadPlan<'a>,
         ctx: &LoaderCtx,
-    ) -> Result<(Model, LoadManifest, Box<dyn ModelSource>, Option<crate::module::QuantPlan>), ModelError>
-    {
+    ) -> Result<
+        (
+            Model,
+            LoadManifest,
+            Box<dyn ModelSource>,
+            Option<crate::module::QuantPlan>,
+        ),
+        ModelError,
+    > {
         let (model, manifest, (src, quant)) =
             crate::formats::loader::load_with(self, plan, ctx).await?;
         Ok((model, manifest, src.0, quant))
@@ -156,9 +163,10 @@ impl<'a, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen35Loader
         _ctx: &LoaderCtx,
     ) -> Result<(Self::Model, Self::Source), ModelError> {
         // 族源的**模型构造**统一在这里：HF 目录 / GGUF 只差 `ModelSource` 的实现。
-        let source = self.source.take().ok_or_else(|| {
-            ModelError::Msg("Qwen35 loader: 源已交出（build 只跑一次）".into())
-        })?;
+        let source = self
+            .source
+            .take()
+            .ok_or_else(|| ModelError::Msg("Qwen35 loader: 源已交出（build 只跑一次）".into()))?;
         let t = std::time::Instant::now();
         let built = source.build_model(&plan.intent)?;
         let d = t.elapsed();
@@ -170,7 +178,7 @@ impl<'a, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen35Loader
         Ok((built.model, Qwen35Source(source)))
     }
 
-    fn into_extra(&mut self, src: Self::Source) -> Self::Extra {
+    fn take_extra(&mut self, src: Self::Source) -> Self::Extra {
         (src, self.quant_plan.flatten())
     }
 }

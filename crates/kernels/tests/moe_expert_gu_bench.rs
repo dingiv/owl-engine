@@ -187,8 +187,8 @@ fn moe_expert_gu_bench() {
     let mut d_su = unsafe { stream.alloc::<u16>(E * I * groups) }.unwrap();
     let mut d_zg = unsafe { stream.alloc::<u32>(E * (I / 8) * groups) }.unwrap();
     let mut d_zu = unsafe { stream.alloc::<u32>(E * (I / 8) * groups) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(64 * I) }.unwrap();
-    let mut d_src = unsafe { stream.alloc::<f32>(1) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(64 * I) }.unwrap();
+    let d_src = unsafe { stream.alloc::<f32>(1) }.unwrap();
 
     let wg: Vec<u8> = (0..E * I * (H / 2)).map(|i| (i as u8) ^ 0x5A).collect();
     let sg: Vec<u16> = (0..E * I * groups)
@@ -493,7 +493,8 @@ fn moe_expert_gu_bench() {
             eprintln!("{row}");
         }
 
-        for (t, d) in [(5usize, 34usize)] {
+        {
+            let (t, d) = (5usize, 34usize);
             let n = t * 8;
             set_off(&stream, d, n);
             let us_wide = timed(n as i32, E as i32);
@@ -655,7 +656,7 @@ extern "C" __global__ void owl_gu_dp4a_probe(
     let mut dx = unsafe { stream.alloc::<f32>(T) }.unwrap();
     let mut sumx = unsafe { stream.alloc::<i32>(T * groups) }.unwrap();
     let mut off = unsafe { stream.alloc::<i32>(E + 1) }.unwrap();
-    let mut y = unsafe { stream.alloc::<u16>(T * I) }.unwrap();
+    let y = unsafe { stream.alloc::<u16>(T * I) }.unwrap();
     let w: Vec<u8> = (0..E * I * (H / 2)).map(|i| (i as u8) ^ 0x5A).collect();
     let sc: Vec<u16> = (0..E * I * groups)
         .map(|i| half::bf16::from_f32(0.01 + (i % 7) as f32 * 1e-4).to_bits())

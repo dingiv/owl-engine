@@ -36,10 +36,23 @@ async fn seg_leaf_reads_what_write_seg_wrote() {
     const N: usize = 37;
     // 两段：`bias`（f32 行表）+ `rhs`（f32 行表）—— 声明顺序 = 段号顺序。
     let segs = [
-        SegDecl::new(Dtype::F32, N, 16, owl_iface::contract_vocab::SegKind::RowTable),
-        SegDecl::new(Dtype::F32, N, 16, owl_iface::contract_vocab::SegKind::RowTable),
+        SegDecl::new(
+            Dtype::F32,
+            N,
+            16,
+            owl_iface::contract_vocab::SegKind::RowTable,
+        ),
+        SegDecl::new(
+            Dtype::F32,
+            N,
+            16,
+            owl_iface::contract_vocab::SegKind::RowTable,
+        ),
     ];
-    let (arena, m) = face.alloc_layout(&segs, 0, "seg-gate").await.expect("申请 arena");
+    let (arena, m) = face
+        .alloc_layout(&segs, 0, "seg-gate")
+        .await
+        .expect("申请 arena");
     assert_eq!(m.segs.len(), 2, "两段都该在 manifest 里");
     // 段 1 的偏移由服务端算（客户端只拿段号）
     assert!(m.segs[1].off_bytes >= m.segs[0].len_bytes, "段不重叠");
@@ -59,10 +72,7 @@ async fn seg_leaf_reads_what_write_seg_wrote() {
     // 叶：身份 = (arena, seg)，**没有父**（偏移不由父链合成）
     let b = TensorOps::seg(arena, 0, Dtype::F32, vec![N]);
     let r = TensorOps::seg(arena, 1, Dtype::F32, vec![N]);
-    assert!(
-        b.operands().is_empty(),
-        "段叶不该有父（身份不是继承来的）"
-    );
+    assert!(b.operands().is_empty(), "段叶不该有父（身份不是继承来的）");
     assert!(
         matches!(b.op(), Op::Seg { arena: a, seg: 0 } if *a == arena),
         "op 必须是 Op::Seg{{arena, seg}}"
@@ -112,7 +122,10 @@ async fn write_seg_rejects_wrong_segment() {
     assert!(e.to_string().contains("dtype"), "错误要能行动：{e}");
 
     // 段号越界
-    assert!(face.write_seg(arena, 9, 0, Dtype::F32, le_f32(&[0.0; 8])).await.is_err());
+    assert!(face
+        .write_seg(arena, 9, 0, Dtype::F32, le_f32(&[0.0; 8]))
+        .await
+        .is_err());
 
     // 正常写仍然通（拒的是错用法，不是功能）
     face.write_seg(arena, 0, 0, Dtype::F32, le_f32(&[1.0; 8]))

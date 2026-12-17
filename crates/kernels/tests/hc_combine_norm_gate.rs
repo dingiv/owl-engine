@@ -46,7 +46,6 @@ fn vals(len: usize, seed: u64) -> Vec<u16> {
         .collect()
 }
 
-
 #[test]
 fn combine_norm_matches_chain() {
     let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
@@ -72,9 +71,9 @@ fn combine_norm_matches_chain() {
         let alpha = vals(HC * H, 0x5150);
 
         let mut d_s = Vec::new();
-        for c in 0..HC {
+        for sc in s.iter().take(HC) {
             let mut d = unsafe { stream.alloc::<u16>(plane) }.unwrap();
-            stream.memcpy_htod(&s[c], &mut d).unwrap();
+            stream.memcpy_htod(sc, &mut d).unwrap();
             d_s.push(d);
         }
         let mut d_bo = unsafe { stream.alloc::<u16>(plane) }.unwrap();
@@ -84,10 +83,10 @@ fn combine_norm_matches_chain() {
         stream.memcpy_htod(&inj, &mut d_inj).unwrap();
         stream.memcpy_htod(&alpha, &mut d_al).unwrap();
 
-        let mut d_res_o = unsafe { stream.alloc::<u16>(HC * plane) }.unwrap();
-        let mut d_norm_o = unsafe { stream.alloc::<u16>(t * HC * H) }.unwrap();
-        let mut d_res_n = unsafe { stream.alloc::<u16>(HC * plane) }.unwrap();
-        let mut d_norm_n = unsafe { stream.alloc::<u16>(t * HC * H) }.unwrap();
+        let d_res_o = unsafe { stream.alloc::<u16>(HC * plane) }.unwrap();
+        let d_norm_o = unsafe { stream.alloc::<u16>(t * HC * H) }.unwrap();
+        let d_res_n = unsafe { stream.alloc::<u16>(HC * plane) }.unwrap();
+        let d_norm_n = unsafe { stream.alloc::<u16>(t * HC * H) }.unwrap();
 
         let p = |d: &cudarc::driver::CudaSlice<u16>| d.device_ptr(&stream).0;
         let (s0, s1, s2, s3) = (p(&d_s[0]), p(&d_s[1]), p(&d_s[2]), p(&d_s[3]));

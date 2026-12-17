@@ -115,9 +115,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let vocab = self.device.spec_dev().boot.model.logits_vocab();
             let fill = drafts
                 .iter()
-                .copied()
-                .filter(|&t| (t as usize) < vocab)
-                .last()
+                .copied().rfind(|&t| (t as usize) < vocab)
                 .unwrap_or(token);
             let mut bad = false;
             for d in drafts.iter_mut() {
@@ -767,8 +765,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             match drafter.as_ref() {
                 None => None,
                 Some(d) => {
-                    let spec = RoundSpec::round(toks[m], pos, draft_pos, depth, &toks)
-                        .with_batch(batch);
+                    let spec =
+                        RoundSpec::round(toks[m], pos, draft_pos, depth, &toks).with_batch(batch);
                     let plan = d.plan(&spec)?;
                     let ts = std::time::Instant::now();
                     // 族返回 None = 本族不走两段式（MTP 两族）：⑦ 里一段式 propose
@@ -1043,7 +1041,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     let out = Drafter::propose(d, &mut *self, &spec, &plan).await?;
                     t_propose += ts.elapsed();
                     self.ingress.tspec()?.spec_drafts_host = Some(out.tokens);
-
                 }
             }
         } else {
@@ -1092,7 +1089,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let prev = self.ingress.tspec_ref()?.last_emit_at;
             match prev {
                 Some(p) => crate::exec::mrec(
-                    if j == 0 { "spec.itl.cross" } else { "spec.itl.in" },
+                    if j == 0 {
+                        "spec.itl.cross"
+                    } else {
+                        "spec.itl.in"
+                    },
                     now.duration_since(p),
                 ),
                 None => crate::exec::mcnt("spec.itl.first", 1),

@@ -74,7 +74,7 @@ fn gu2_wave_sweep() {
     let mut doff = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
     let mut dx = unsafe { stream.alloc::<u16>(n * COLS) }.unwrap();
     let mut dsrc = unsafe { stream.alloc::<f32>(n) }.unwrap();
-    let mut dy = unsafe { stream.alloc::<u16>(n * (ROWS / 2)) }.unwrap();
+    let dy = unsafe { stream.alloc::<u16>(n * (ROWS / 2)) }.unwrap();
     stream.memcpy_htod(&w, &mut dw).unwrap();
     stream.memcpy_htod(&s, &mut ds).unwrap();
     stream.memcpy_htod(&zp, &mut dz).unwrap();
@@ -95,17 +95,32 @@ fn gu2_wave_sweep() {
     for (tag, opts, bn, threads) in [
         ("基线 BN32/T128", vec![], 32u32, 128u32),
         ("BN16/T128", vec!["-DGU2_BN=16"], 16, 128),
-        ("BN64/T256", vec!["-DGU2_BN=64", "-DGU2_THREADS=256"], 64, 256),
+        (
+            "BN64/T256",
+            vec!["-DGU2_BN=64", "-DGU2_THREADS=256"],
+            64,
+            256,
+        ),
         ("BN16/T64", vec!["-DGU2_BN=16", "-DGU2_THREADS=64"], 16, 64),
     ] {
         let f = compile(&ctx, &opts);
         let run = || unsafe {
             stream
                 .launch_builder(&f)
-                .arg(&xp).arg(&offp).arg(&srcp)
-                .arg(&wp).arg(&sp).arg(&zp_)
-                .arg(&wp).arg(&sp).arg(&zp_)
-                .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
+                .arg(&xp)
+                .arg(&offp)
+                .arg(&srcp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp_)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp_)
+                .arg(&ni)
+                .arg(&ri)
+                .arg(&ci)
+                .arg(&gi)
+                .arg(&ei)
                 .arg(&yp)
                 .launch(LaunchConfig {
                     grid_dim: ((ROWS as u32).div_ceil(bn), NE as u32, 1),

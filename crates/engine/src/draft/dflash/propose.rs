@@ -2,10 +2,10 @@
 //!
 //! M3（2026-12-14）从 `exec/draft/propose.rs` 整块搬入（判据/算式逐字未动）。
 
+use crate::spec_runtime::DraftHead as _;
 use owl_iface::contract::{DeviceClient, Dtype, ModelError};
 use owl_models::module::{ForwardCtx, KvBuffers};
 use owl_models::TensorOps;
-use crate::spec_runtime::DraftHead as _;
 
 use super::PendingPropose;
 use crate::exec::lookup::LookupProposal;
@@ -81,11 +81,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     ///
     /// `dflash_propose_launch` 开头有全局排干 ⇒ 这里的 D2D 与 propose 的回放
     /// 同流有序，不需要额外的 host 同步。
-    pub(crate) async fn stage_propose_taps(
-        &mut self,
-        ring: usize,
-        depth: usize,
-    ) -> Result<()> {
+    pub(crate) async fn stage_propose_taps(&mut self, ring: usize, depth: usize) -> Result<()> {
         if self.device.dev.spec_rt.mode() != crate::spec_runtime::SpecMode::DFlash2 {
             return Ok(());
         }
@@ -456,19 +452,20 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 );
                 self.device.dev.spec_rt.mark_q_cfg_warned();
             }
-            let mut q = crate::exec::proposal_q::DraftQ::from_scores(crate::exec::proposal_q::QInput {
-                scores: &scores,
-                cand: &cand_u,
-                depth,
-                // 逐位置边际 = `topk_all` 值半区（`walk = unary` 时被读）
-                unary: Some(&topk[..depth * 16]),
-                walk: self.device.dev.spec_rt.walk(),
-                cfg: &q_cfg,
-                seed: q_seed,
-                base_pos: fp,
-                alpha: self.device.dev.spec_rt.q_alpha(),
-                floor: self.device.dev.spec_rt.q_floor(),
-            })?;
+            let mut q =
+                crate::exec::proposal_q::DraftQ::from_scores(crate::exec::proposal_q::QInput {
+                    scores: &scores,
+                    cand: &cand_u,
+                    depth,
+                    // 逐位置边际 = `topk_all` 值半区（`walk = unary` 时被读）
+                    unary: Some(&topk[..depth * 16]),
+                    walk: self.device.dev.spec_rt.walk(),
+                    cfg: &q_cfg,
+                    seed: q_seed,
+                    base_pos: fp,
+                    alpha: self.device.dev.spec_rt.q_alpha(),
+                    floor: self.device.dev.spec_rt.q_floor(),
+                })?;
             // C3 观测面:请求截断草稿支撑的程度(>0 正常;持续很大 = 草稿头分布很平)
             mcnt("spec.q.trunc", q.truncated_steps() as u64);
             mcnt("spec.q.drop_ppm", (q.dropped_mass() * 1e6) as u64);
@@ -489,9 +486,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         self.ingress.tspec()?.spec_q_host = None;
         Ok(drafts)
     }
-
-
-
 
     /// DFlash2 propose(E5-DF3):噪声块 [anchor, MASK×7] @ pos..pos+7,
     /// 草稿 KV 窗口 [0, pos+8)(前缀 pos 行已物化 + 自块 8 行直读)。

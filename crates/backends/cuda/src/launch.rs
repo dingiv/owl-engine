@@ -75,10 +75,7 @@ pub(super) fn issue_launch(
             // **arena 段**（2026-12-17）：身份 = (arena, seg)，偏移由服务端账房解析
             // —— 客户端**从不持有偏移**（2026-12-16 "读成隔壁表"案的结构性根治）。
             Arg::Segment {
-                arena,
-                seg,
-                dtype,
-                ..
+                arena, seg, dtype, ..
             } => {
                 let (bid, off) = ctx.arena_resolve(*arena, *seg, *dtype).map_err(|e| {
                     ModelError::Msg(format!(

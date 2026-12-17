@@ -50,13 +50,11 @@ impl Store {
         if cap > 0 && layout.points.len() > cap {
             let victim = (0..layout.points.len())
                 .find(|&i| {
-                    layout.roles[i] == crate::SnapRole::History
-                        && layout.points[i] != required_at
+                    layout.roles[i] == crate::SnapRole::History && layout.points[i] != required_at
                 })
                 .or_else(|| {
                     (0..layout.points.len()).find(|&i| {
-                        layout.roles[i] == crate::SnapRole::Tail
-                            && layout.points[i] != required_at
+                        layout.roles[i] == crate::SnapRole::Tail && layout.points[i] != required_at
                     })
                 });
             if let Some(i) = victim {
@@ -133,7 +131,8 @@ impl Store {
         let snap_block = self.core.snapshot.snap_bytes().max(1);
         let shared_bytes = self
             .core
-            .kv_blocks.host_budget_bytes()
+            .kv_blocks
+            .host_budget_bytes()
             .saturating_add(self.core.disk.kv_disk_budget_bytes());
         let snap_room_bytes = shared_bytes.saturating_sub(kv_need_bytes);
         let shared_slots = snap_room_bytes / snap_block;
@@ -144,15 +143,16 @@ impl Store {
         } else {
             (total_slots / sessions).max(1)
         };
-        self.core.plan_snap_layout(&crate::snap_plan::SnapPlanInput {
-            page,
-            tail_at,
-            matched,
-            candidates: &cands,
-            forks: &forks,
-            have: &have,
-            budget_slots,
-        })
+        self.core
+            .plan_snap_layout(&crate::snap_plan::SnapPlanInput {
+                page,
+                tail_at,
+                matched,
+                candidates: &cands,
+                forks: &forks,
+                have: &have,
+                budget_slots,
+            })
     }
 
     /// **一次 turn 的快照布局收口**（唯一产地：规则 + carry + 可留/可丢）。
@@ -186,7 +186,8 @@ impl Store {
             Some((p, k)) => (p.to_vec(), k.to_vec()),
             None => {
                 let (mut p, mut k) = self
-                    .sessions.get(session)
+                    .sessions
+                    .get(session)
                     .map(|s| (s.msg_snaps.clone(), s.msg_snap_keys.clone()))
                     .unwrap_or_default();
                 if input.offset_carry && input.carry_until > 0 {
@@ -197,9 +198,7 @@ impl Store {
                 (p, k)
             }
         };
-        let working = if input.working.is_some()
-            || (input.offset_carry && input.carry_until > 0)
-        {
+        let working = if input.working.is_some() || (input.offset_carry && input.carry_until > 0) {
             Some((old_points.as_slice(), old_keys.as_slice()))
         } else {
             None
@@ -237,12 +236,17 @@ impl Store {
         // 角色/会话 holder 同步（键已不在账 = 正常逐出，清掉残影）。
         let mut reclassified = 0usize;
         let mut reclass_miss = 0usize;
-        for i in 0..keys.len() {
-            let Some(key) = keys[i] else { continue };
-            if self.core.snapshot.state.reclassify_snap_for_session(session, key, layout.roles[i]) {
+        for (i, slot) in keys.iter_mut().enumerate() {
+            let Some(key) = *slot else { continue };
+            if self
+                .core
+                .snapshot
+                .state
+                .reclassify_snap_for_session(session, key, layout.roles[i])
+            {
                 reclassified += 1;
             } else {
-                keys[i] = None;
+                *slot = None;
                 reclass_miss += 1;
             }
         }

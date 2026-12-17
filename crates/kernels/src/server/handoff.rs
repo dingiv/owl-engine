@@ -31,7 +31,7 @@ impl CommHoRuntime {
 
 /// 取一个 block 参数（不按名取址：本族的线格式只有 1~2 个 block，且
 /// `client::handoff` 的 builder 是唯一产地 —— 这里按位置取并做**类型自证**）
-fn block_arg<'a>(msg: &'a LaunchMsg, i: usize, op: &str) -> Result<Bytes, OpError> {
+fn block_arg(msg: &LaunchMsg, i: usize, op: &str) -> Result<Bytes, OpError> {
     match msg.args.get(i) {
         Some(Arg::Block { id, dtype, rank }) => Ok(Bytes::new(*id, 0, *dtype, *rank)),
         other => Err(OpError::Contract {
@@ -123,7 +123,11 @@ impl KernelFamily for CommHoRuntime {
                 grid,
                 block,
                 msg.shared_mem,
-                &[LaunchVal::Ptr(p), LaunchVal::U32(idx as u32), LaunchVal::U32(seq as u32)],
+                &[
+                    LaunchVal::Ptr(p),
+                    LaunchVal::U32(idx as u32),
+                    LaunchVal::U32(seq as u32),
+                ],
             )?;
             return Ok(flags.clone());
         }
@@ -191,7 +195,11 @@ impl KernelFamily for CommHoRuntime {
                 grid,
                 block,
                 msg.shared_mem,
-                &[LaunchVal::Ptr(sp), LaunchVal::Ptr(op), LaunchVal::U32(n as u32)],
+                &[
+                    LaunchVal::Ptr(sp),
+                    LaunchVal::Ptr(op),
+                    LaunchVal::U32(n as u32),
+                ],
             )?;
             return Ok(out.clone());
         }

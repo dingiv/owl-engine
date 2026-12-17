@@ -15,7 +15,7 @@ use std::sync::Arc;
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::env::EnvProvider;
 use owl_models::layers::qwen35::gdn::GdnBuffers;
-use owl_models::model::{CausalModel, Model};
+use owl_models::model::CausalModel;
 use owl_models::module::{FiPrefillCtx, ForwardCtx, KvBuffers, TpCtx};
 use owl_models::ops::PlanNode; // `TensorOps::op()`(槽叶 → 块 id)
 use owl_models::tensor::TensorOps;
@@ -670,20 +670,17 @@ impl<D: DeviceClient> GraphFleet<D> {
         // ③b.3 **草稿子集头**（W22）：图捕获**之前**建好（图要把它烘进去）。
         let mut qwen4_head_pick: Option<crate::draft::qwen4_mtp::DraftHeadPick> = None;
         if boot.spec.is_qwen4_mtp() {
-            qwen4_head_pick =
-                Self::build_draft_head_subset(&mut session, &boot).await?;
+            qwen4_head_pick = Self::build_draft_head_subset(&mut session, &boot).await?;
         }
         // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：`t = m+1`，
         // 覆盖到**满载轮**（`m = depth`）⇒ 桶数 = depth+2（含 t=1 的链步）。
         // 与 MTP 的 attach 面同源（pool.qsa_mtp_cache / mtp_kv_leaf 在捕获期烘进图）。
         // index = t ∈ 1..=buckets（0 不用）；face 不够时该桶降级 eager（有 WARN）。
         let buckets = (boot.spec.depth().max(1) + 1)
-            .min(crate::state::QWEN4_MTP_MAX_DEPTH + 1)
-            .max(3);
-        let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> =
-            (0..=buckets).map(|_| None).collect();
+            .clamp(3, crate::state::QWEN4_MTP_MAX_DEPTH + 1);
+        let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> = (0..=buckets).map(|_| None).collect();
         if boot.spec.is_qwen4_mtp() {
-            for t in 1..=buckets {
+            for (t, slot) in qwen4_mtp.iter_mut().enumerate().take(buckets + 1).skip(1) {
                 let g = Self::plan_qwen4_mtp_step(
                     &mut extra_faces,
                     &boot,
@@ -695,7 +692,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                 if g.is_some() {
                     owl_shared::log_info!("boot", "Qwen4 MTP 草稿步图捕获(t={t})");
                 }
-                qwen4_mtp[t] = g;
+                *slot = g;
             }
         }
         // ③b.4b **一轮草稿的接力缓冲**（每步 4 B D2D 落一格，轮末一次 D2H 读全轮）
@@ -1376,9 +1373,11 @@ impl<D: DeviceClient> GraphFleet<D> {
                 let q4 = model
                     .as_any()
                     .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
-                    .ok_or_else(|| owl_iface::contract::ModelError::Msg(
-                        "decode 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
-                    ))?;
+                    .ok_or_else(|| {
+                        owl_iface::contract::ModelError::Msg(
+                            "decode 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
+                        )
+                    })?;
                 let (hidden, h_hc) = q4.last_hidden_with_mtp_h(&ids, &ctx);
                 sc.output("mtp_h", &h_hc)?;
                 model.embed().lm_head_matmul(&hidden, &ctx.env.gguf)
@@ -1803,7 +1802,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             ));
         }
         let hc_n = hc_facts.map(|(hc, _)| hc).unwrap_or(0);
-        let hc_cols = hc_facts.map(|(hc, h)| hc * h).unwrap_or(0);
+        let _hc_cols = hc_facts.map(|(hc, h)| hc * h).unwrap_or(0);
         // 批 verify：每 turn depth+1 行，一次前向覆盖 B 个 turn。
         let rows = depth1 * batch;
         let tap_ids = std::sync::Arc::clone(&boot.spec.dflash_tap_ids);
@@ -2080,7 +2079,6 @@ impl<D: DeviceClient> GraphFleet<D> {
                     v.push(InputSlot::f32("spec_live", 1).rank1().init(vec![0.0]));
                     v.push(InputSlot::f32("spec_drafts", depth).rank1());
                 }
-                let mut v = v;
                 v.extend([
                     // XQA 面(2026-10-13 D3):seq_lens 逐轮变(u32 位型走私);
                     // 页表/掩码是常量,在槽 init 里填一次(捕获前 Htod 合法)
@@ -2441,9 +2439,11 @@ impl<D: DeviceClient> GraphFleet<D> {
                 let q4 = model_v
                     .as_any()
                     .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
-                    .ok_or_else(|| owl_iface::contract::ModelError::Msg(
-                        "verify 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
-                    ))?;
+                    .ok_or_else(|| {
+                        owl_iface::contract::ModelError::Msg(
+                            "verify 图: spec.draft=mtp 但主模型不是 Qwen4Model".into(),
+                        )
+                    })?;
                 // 段入口（Last）= 从上一段的 4 条流起；整模档 = 从 ids 起。
                 let (h, h_hc) = match hc_in.as_ref() {
                     Some(hc) => q4.last_hidden_with_mtp_h_from_hc(hc.as_slice(), &ctx),
@@ -3202,10 +3202,10 @@ impl<D: DeviceClient> GraphFleet<D> {
     /// 表是**常量**（boot 建一次，图里烘死）；词表切换（不同档）走 boot 重建。
     async fn draft_head_id_map(session: &mut GraphPlan<D>, ids: &[u32]) -> Result<Bytes> {
         let raw: Vec<u8> = ids.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect();
-        Ok(session
+        session
             .face_mut()
             .htod_async(Dtype::F32, &vec![ids.len()], &raw, "qwen4.draft_head_map")
-            .await?)
+            .await
     }
 
     async fn build_draft_head_subset(
@@ -3213,7 +3213,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         boot: &FleetBoot<'_>,
     ) -> Result<Option<crate::draft::qwen4_mtp::DraftHeadPick>> {
         use crate::draft::qwen4_mtp::{
-            DraftHeadI8Subset, DraftHeadPick, DraftHeadSubset, select_draft_vocab,
+            select_draft_vocab, DraftHeadI8Subset, DraftHeadPick, DraftHeadSubset,
         };
         let q4 = match boot
             .model
@@ -3309,10 +3309,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     )
                     .await
                     .map_err(|e| ModelError::EngineInvariant {
-                        what: format!(
-                            "草稿子集头: 拷行段失败 (id {} 起 {ln} 行): {e}",
-                            ids[*st]
-                        ),
+                        what: format!("草稿子集头: 拷行段失败 (id {} 起 {ln} 行): {e}", ids[*st]),
                     })?;
                 }
             }
@@ -3404,18 +3401,17 @@ impl<D: DeviceClient> GraphFleet<D> {
             .alloc_uninit(Dtype::F32, n_sub, "qwen4.draft_head_i8_s")
             .await?;
         // 逐 run 拷 q（k B/行）与 s（4 B/行）：一条 `copy_batch`（段数 ~1e4 也一次往返）
-        let mut copies: Vec<(owl_iface::contract::Bytes, usize, owl_iface::contract::Bytes, usize, usize)> =
-            Vec::with_capacity(2 * runs.len());
+        let mut copies: Vec<(
+            owl_iface::contract::Bytes,
+            usize,
+            owl_iface::contract::Bytes,
+            usize,
+            usize,
+        )> = Vec::with_capacity(2 * runs.len());
         for (st, ln) in &runs {
             let row = ids[*st] as usize;
             copies.push((q_blk.clone(), row * k, q_bank.clone(), *st * k, ln * k));
-            copies.push((
-                s_blk.clone(),
-                row * 4,
-                s_bank.clone(),
-                *st * 4,
-                ln * 4,
-            ));
+            copies.push((s_blk.clone(), row * 4, s_bank.clone(), *st * 4, ln * 4));
         }
         session
             .face_mut()
@@ -3478,7 +3474,6 @@ impl<D: DeviceClient> GraphFleet<D> {
             rows: n_sub,
             row_to_id: ids,
             map: Some(map),
-            k,
         })))
     }
 
@@ -3503,7 +3498,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         sub: Option<&crate::draft::qwen4_mtp::DraftHeadPick>,
     ) -> Result<Option<GraphPlan<D>>> {
         let pool = boot.pool;
-        let dims = boot.dims;
+        let _dims = boot.dims;
         let knobs = boot.knobs;
         let tp = boot.tp.clone();
         // 草稿池面：KV 叶 + indexer cache + gmax（boot 期已备齐，缺 = 只 skit）

@@ -2950,15 +2950,13 @@ pub static OWL_NAIVE_ATTN_NC_BF16: KernelMeta = meta_of::<NaiveAttnNcBf16>();
 
 pub static OWL_NAIVE_ATTN_NC_FP8KV_F16: KernelMeta = meta_of::<NaiveAttnNcFp8KvF16>();
 // **块内因果档**（2026-12-14 W2-fix）：同一 ABI、编译期模板分家 ⇒ 单独登记总表。
-pub static OWL_NAIVE_ATTN_NC_TILED_BF16_CAUSAL: KernelMeta =
-    meta_of::<NcAttnTiledBf16Causal>();
+pub static OWL_NAIVE_ATTN_NC_TILED_BF16_CAUSAL: KernelMeta = meta_of::<NcAttnTiledBf16Causal>();
 pub static OWL_NAIVE_ATTN_NC_TILED_F16_CAUSAL: KernelMeta = meta_of::<NcAttnTiledF16Causal>();
 pub static OWL_NAIVE_ATTN_NC_TILED_FP8KV_BF16_CAUSAL: KernelMeta =
     meta_of::<NcAttnTiledFp8KvBf16Causal>();
 pub static OWL_NAIVE_ATTN_NC_TILED_FP8KV_F16_CAUSAL: KernelMeta =
     meta_of::<NcAttnTiledFp8KvF16Causal>();
-pub static OWL_NAIVE_ATTN_NC_SPLIT_BF16_CAUSAL: KernelMeta =
-    meta_of::<NcAttnSplitBf16Causal>();
+pub static OWL_NAIVE_ATTN_NC_SPLIT_BF16_CAUSAL: KernelMeta = meta_of::<NcAttnSplitBf16Causal>();
 pub static VLLM_RESHAPE_AND_CACHE_F16: KernelMeta = meta_of::<VllmReshapeAndCacheF16>();
 pub static VLLM_RESHAPE_AND_CACHE_F16_KNHD: KernelMeta = meta_of::<VllmReshapeAndCacheF16Knhd>();
 pub static VLLM_RESHAPE_AND_CACHE_BF16_KNHD: KernelMeta = meta_of::<VllmReshapeAndCacheBf16Knhd>();

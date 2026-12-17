@@ -74,6 +74,7 @@ impl StageLink {
         self.streams
     }
 
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.buf.len()
     }
@@ -248,33 +249,7 @@ impl StageLink {
         Ok(())
     }
 
-    /// **host → 末段**：把中转缓冲的前 `rows × cols` 个 f16 写进输入叶。
-    pub(crate) async fn recv<D: DeviceClient>(
-        &mut self,
-        face: &mut D,
-        dst: &Bytes,
-        rows: usize,
-    ) -> Result<()> {
-        if !self.pending {
-            return Err(ModelError::Msg(
-                "StageLink: recv 前没有在飞载荷（send 未发或已被消费）".into(),
-            ));
-        }
-        let n = self.payload(rows)?;
-        let wait = self.timeout();
-        let fut = face.htod_borrowed(dst, 0, &self.buf[..n]);
-        match wait {
-            None => fut.await?,
-            Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
-                ModelError::Msg(format!(
-                    "StageLink: hand-off H2D 超时（{} ms，{rows} 行 × {} 列）",
-                    self.wait_ms, self.cols
-                ))
-            })??,
-        }
-        self.pending = false;
-        Ok(())
-    }
+
 }
 
 #[cfg(test)]

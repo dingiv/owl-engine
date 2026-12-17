@@ -70,6 +70,7 @@ fn compile(ctx: &Arc<CudaContext>) -> CudaFunction {
 }
 
 /// 生产几何的一次发射：T/Hq/Hkv/D/page 固定，`w` 与 `valid_len` 可扫。
+#[allow(clippy::too_many_arguments)] // benchmark 形状参数显式展开
 fn run(
     ctx: &Arc<CudaContext>,
     f: &CudaFunction,
@@ -131,7 +132,7 @@ fn run(
     let mut dbt = unsafe { stream.alloc::<f32>(bt.len()) }.unwrap();
     let mut dt2r = unsafe { stream.alloc::<u32>(t) }.unwrap();
     let mut ddep = unsafe { stream.alloc::<u32>(1) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
     stream.memcpy_htod(&kpool, &mut dk).unwrap();
     stream.memcpy_htod(&vpool, &mut dv).unwrap();
     stream.memcpy_htod(&ksc, &mut dks).unwrap();
@@ -167,7 +168,7 @@ fn run(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    let mut launch = || unsafe {
+    let launch = || unsafe {
         stream
             .launch_builder(f)
             .arg(&qp)

@@ -84,7 +84,7 @@ pub fn fold_tree(
         }
         let qn = rec[gchk * REC_PER_LAYER + 1].shape();
         let vc = rec[gchk * REC_PER_LAYER + 3].shape();
-        if qn.len() != 3 || vc.len() != 3 || qn[2] != 128 || (vc[1] * vc[2]) % 32 != 0 {
+        if qn.len() != 3 || vc.len() != 3 || qn[2] != 128 || !(vc[1] * vc[2]).is_multiple_of(32) {
             groupable = false;
         } else {
             let d = (vc[1], qn[1], qn[2], vc[2]); // (nv, nk, kd, hv)

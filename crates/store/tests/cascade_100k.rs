@@ -6,8 +6,8 @@
 //! 不碰真实显存/磁盘；只验证 store 的级联判决。
 
 use owl_store::{
-    plan_capacity, BlockClass, KvBlockStore, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig,
-    Need, NeedWhy, Room, Sink, StateStore,
+    plan_capacity, BlockClass, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig,
+    KvBlockStore, Need, NeedWhy, Room, Sink, StateStore,
 };
 
 const PAGE_TOKENS: usize = 1024;

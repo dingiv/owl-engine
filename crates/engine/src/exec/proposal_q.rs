@@ -374,7 +374,11 @@ impl DraftQ {
 
     /// 第 `e` 步的 one-hot 覆写（`None` = 走候选表；诊断用）。
     pub(crate) fn one_hot_of(&self, e: usize) -> Option<(u32, f32)> {
-        self.one_hot.get(e).copied().flatten().map(|o| (o.token, o.prob))
+        self.one_hot
+            .get(e)
+            .copied()
+            .flatten()
+            .map(|o| (o.token, o.prob))
     }
 
     /// **q 与 drafts 同源自检**（2026-12-20 立案）：逐 step 找第一个 `q_of == 0`
@@ -1141,9 +1145,11 @@ pub(crate) fn accept_rejection_sparse(
         if !(qd.is_finite() && qd > 0.0) {
             // **同源自检**（2026-12-20）：把"q 的步数 / 该步支撑 / one-hot 状态"
             // 一起报出来 —— 只写"不同源"没法定位是步数短、候选错位还是覆写指错。
-            let (bad, q_depth, sup) = q
-                .first_unsupported()
-                .unwrap_or((i, q.depth(), "（自检未命中：q_of 与 first_unsupported 判据不一致）".into()));
+            let (bad, q_depth, sup) = q.first_unsupported().unwrap_or((
+                i,
+                q.depth(),
+                "（自检未命中：q_of 与 first_unsupported 判据不一致）".into(),
+            ));
             return Err(ModelError::Msg(format!(
                 "spec rejection(稀疏):第 {i} 步 draft={d} 的 q={qd} 非正/非有限（proposal_q 与 drafts 不同源）\
                  ‖ 自检:首个不支持步={bad} q步数={q_depth} live={depth} q.drafts={:?} 轮 drafts={:?} 该步支撑={sup}",
@@ -1311,7 +1317,7 @@ mod sparse_equivalence {
     /// **q=0 的草稿必须先原样报错、修复后必须保持精确**（2026-12-20）。
     ///
     /// 现场错误 `spec rejection(稀疏):第 i 步 draft=… 的 q=0`（27B/TP2 + DFlash2 d6
-    /// + 采样档，整 turn 被弃置）就是这条不变量被破：草稿不在 q 的支撑上。
+    /// 加采样档，整 turn 被弃置）就是这条不变量被破：草稿不在 q 的支撑上。
     /// 处置 = 该步 q 退化为草稿的 one-hot（"确定性改写没有质量"），
     /// 断言两件事：①旧行为（不修）**必须报错**（门不虚设）②修复后拒绝采样
     /// 仍**精确**（emitted 的分布回到目标 p，不因修复而偏）。
@@ -1327,7 +1333,8 @@ mod sparse_equivalence {
             .iter()
             .map(|r| distribution_of_cands(&top32(r), &cfg))
             .collect();
-        let mut q = DraftQ::from_scores(qi(&scores, &cand, depth, &cfg, 9, 0)).expect("from_scores");
+        let mut q =
+            DraftQ::from_scores(qi(&scores, &cand, depth, &cfg, 9, 0)).expect("from_scores");
         // 造不一致：第 0 步草稿改成"q 支撑外"的 token（候选集外、且在词表内）
         let bogus = cand.iter().max().copied().unwrap() + 1000;
         let mut drafts = q.drafts().to_vec();
@@ -1338,7 +1345,10 @@ mod sparse_equivalence {
             .expect_err("q=0 必须报错（否则门是虚设的）");
         let msg = format!("{err}");
         assert!(msg.contains("不同源"), "错误信息要点名同源:{msg}");
-        assert!(msg.contains(&bogus.to_string()), "错误信息要点名草稿 id:{msg}");
+        assert!(
+            msg.contains(&bogus.to_string()),
+            "错误信息要点名草稿 id:{msg}"
+        );
         // ② 按 round.rs 的处置自愈（该步退化 one-hot）⇒ 不再报错且**仍然精确**
         q.force_one_hot(0, bogus);
         assert!(q.first_unsupported().is_none(), "自愈后必须自洽");

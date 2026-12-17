@@ -858,8 +858,16 @@ mod tests {
         let k = SnapKey::at_boundary(ChainHash::new(2));
         let p = snap.plan_spill(k).expect("快照计划");
         snap.commit_spill(&p).expect("快照落账");
-        assert_eq!(kv.free_slots().expect("盘空闲槽"), 0, "两个账域合计吃满总池");
-        assert_eq!(snap.free_slots().expect("盘空闲槽"), 0, "两个账域合计吃满总池");
+        assert_eq!(
+            kv.free_slots().expect("盘空闲槽"),
+            0,
+            "两个账域合计吃满总池"
+        );
+        assert_eq!(
+            snap.free_slots().expect("盘空闲槽"),
+            0,
+            "两个账域合计吃满总池"
+        );
         assert!(
             snap.plan_spill(SnapKey::at_boundary(ChainHash::new(3)))
                 .is_err(),

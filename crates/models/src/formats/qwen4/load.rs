@@ -17,9 +17,8 @@
 use std::path::Path;
 
 use crate::contract::{DeviceClient, Dtype, ModelError};
-use crate::formats::load::eval_load;
-use crate::formats::qwen4::Qwen4Cfg;
 use crate::formats::qwen4::bank::Qwen4BankSource;
+use crate::formats::qwen4::Qwen4Cfg;
 use crate::formats::safetensors::SafeTensorsSource;
 use crate::layers::mlp::MlpAct;
 use crate::layers::qwen4::moe::paged::{PagedQuant, PagedSpec};
@@ -251,9 +250,9 @@ impl<S: WeightSource> WeightSource for Qwen4DenseW4Source<S> {
         let mut dense: Vec<crate::module::NativeCopy<'_>> = Vec::new();
         for c in copies {
             if is_dense_w4_key(c.key) {
-                dense.push(c.clone());
+                dense.push(*c);
             } else {
-                bank.push(c.clone());
+                bank.push(*c);
             }
         }
         if !bank.is_empty() {
@@ -400,13 +399,13 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
     // 直接被 `layer_parts` 响亮拒（实测 panic）。主干那层不会踩到，是因为
     // AWQ 档给的是 Uniform(paged quant)。键面仍由 `layout` 链按 `mtp.*` 拼。
     let _ = src; // 计划与源无关（Uniform）；源留给 layout 期按键取值
-    //
-    // `dense_plan` 由引擎按 `[spec] mtp_dense_quant` 给（2026-12-14）：
-    //   - `F16`（缺省）= 旧行为（bf16→f16 直读，cuBLAS）；
-    //   - `W4G32Derive` = 装载期把 BF16 稠密件现量化成 g32 三件套
-    //     （110 MB→28 MB/步；**只改草稿权重 ⇒ 只影响 AL**）。
-    // 形状不达 g32 门的个别层（如 `shared_expert_gate` [1,2048]）由 `Linear::new`
-    // 自己回落 f16 并记一条 warn —— 半量化是显式的，不是静默。
+                 //
+                 // `dense_plan` 由引擎按 `[spec] mtp_dense_quant` 给（2026-12-14）：
+                 //   - `F16`（缺省）= 旧行为（bf16→f16 直读，cuBLAS）；
+                 //   - `W4G32Derive` = 装载期把 BF16 稠密件现量化成 g32 三件套
+                 //     （110 MB→28 MB/步；**只改草稿权重 ⇒ 只影响 AL**）。
+                 // 形状不达 g32 门的个别层（如 `shared_expert_gate` [1,2048]）由 `Linear::new`
+                 // 自己回落 f16 并记一条 warn —— 半量化是显式的，不是静默。
     if dense_plan == QuantPlan::W4G32Derive {
         owl_shared::log_info!(
             "load",
@@ -560,17 +559,15 @@ fn qwen4_dir_prepare(
         return Err(ModelError::Msg(format!(
             "Qwen4 loader: 目录档的专家窗口（EP）未接线（窗口 [{}, +{}) / 全局 E={}）——\
              TP 档请用 `format = gguf`（GGUF 由 `Qwen4GgufSource` 自担专家窗口）",
-            local.text.moe.expert_base,
-            local.text.moe.local_experts,
-            cfg.text.moe.num_experts
+            local.text.moe.expert_base, local.text.moe.local_experts, cfg.text.moe.num_experts
         )));
     }
-        Ok(Qwen4Prepared { cfg, local })
+    Ok(Qwen4Prepared { cfg, local })
 }
 
 /// ② **建空模型**（不取权重；B 段原文）。
 fn qwen4_dir_model(prep: &Qwen4Prepared, plan: &Qwen4LoadPlan) -> Result<Qwen4Model, ModelError> {
-let mut model = match plan.paged.clone() {
+    let mut model = match plan.paged.clone() {
         Some(spec) => {
             if spec.experts != prep.local.text.moe.num_experts {
                 return Err(ModelError::Msg(format!(
@@ -587,7 +584,8 @@ let mut model = match plan.paged.clone() {
     if plan.head_plan != QuantPlan::F16 {
         if !matches!(plan.head_plan, QuantPlan::I8W | QuantPlan::I8W8) {
             return Err(ModelError::Msg(format!(
-                "Qwen4 loader: head_plan 只接 F16/I8W/I8W8，得到 {head:?}", head = plan.head_plan
+                "Qwen4 loader: head_plan 只接 F16/I8W/I8W8，得到 {head:?}",
+                head = plan.head_plan
             )));
         }
         model.embed = crate::layers::embedding::Embedding::new_untied_quant(
@@ -599,7 +597,7 @@ let mut model = match plan.paged.clone() {
     // 稠密 W4（2026-12-07）：W4A16Awq 的派生键归 AwqSource（裸 BF16 → RTN），
     // bank/PLE/I8 头键仍归 Qwen4BankSource。
     // **头最低 q8（2026-12-08 用户裁决）**：head 不走 W4/int4。
-        Ok(model)
+    Ok(model)
 }
 
 /// **库调用面**：一族一个类（`Qwen4Loader`），装载参数是 [`Qwen4LoadPlan`]。
@@ -627,7 +625,12 @@ impl<'a, D: DeviceClient> Qwen4Loader<'a, D> {
         if matches!(plan.dense_plan, QuantPlan::W4A16Awq) {
             local.device_repack = true;
             let (m, l, ()) = crate::formats::loader::load_with(
-                &mut Qwen4DirLoader { face: &mut *self.face, dir, dense_w4: true, prep: None },
+                &mut Qwen4DirLoader {
+                    face: &mut *self.face,
+                    dir,
+                    dense_w4: true,
+                    prep: None,
+                },
                 plan,
                 &local,
             )
@@ -635,7 +638,12 @@ impl<'a, D: DeviceClient> Qwen4Loader<'a, D> {
             Ok((m, l))
         } else {
             let (m, l, ()) = crate::formats::loader::load_with(
-                &mut Qwen4DirLoader { face: &mut *self.face, dir, dense_w4: false, prep: None },
+                &mut Qwen4DirLoader {
+                    face: &mut *self.face,
+                    dir,
+                    dense_w4: false,
+                    prep: None,
+                },
                 plan,
                 &local,
             )
@@ -663,7 +671,11 @@ impl<'a, D: DeviceClient> Qwen4Loader<'a, D> {
         ctx: &LoaderCtx,
     ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
         let (m, l, ()) = crate::formats::loader::load_with(
-            &mut Qwen4GgufLoader { face: &mut *self.face, src: Some(src), cfg: None },
+            &mut Qwen4GgufLoader {
+                face: &mut *self.face,
+                src: Some(src),
+                cfg: None,
+            },
             plan,
             ctx,
         )
@@ -783,10 +795,11 @@ impl<'a, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen4DirLoad
         out
     }
 
-    fn into_extra(&mut self, _src: Self::Source) {}
+    fn take_extra(&mut self, _src: Self::Source) {}
 }
 
 /// 目录档的两种源（同一把钥匙两种字节交付）。
+#[allow(clippy::large_enum_variant)]
 enum Qwen4DirSource {
     Bank(Qwen4BankSource<SafeTensorsSource>),
     DenseW4(Qwen4DenseW4Source<SafeTensorsSource>),
@@ -905,7 +918,7 @@ impl crate::module::WeightSource for Qwen4DirSource {
 use crate::formats::qwen4::gguf_source::Qwen4GgufSource;
 
 /// **GGUF 档实现类**（2026-12-19）：源 = [`Qwen4GgufSource`]，`Extra` = 源本身
-/// （引擎拿它取专家 bank，见 `into_extra`）。
+/// （引擎拿它取专家 bank，见 `take_extra`）。
 ///
 /// 与目录档的区别**只在源与计划**：
 /// - 源 = [`Qwen4GgufSource`]（块字节原样 + 行置换 + 值变换，零解量化驻留）；
@@ -971,12 +984,14 @@ impl<'a, 's, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen4Ggu
         // **TP 分片档**：Qwen4 GGUF 的分片由**源自担**（`Qwen4GgufSource::owns_shard`）
         // —— 量化列的块算术 + v-head tiled 列序 + per-rank 列序表，通用 span
         // 包装器表达不了。必须在 `eval_load` 之前设。
-        src.set_shard((ctx.shard > 1).then_some(crate::formats::gguf::shard::ShardSel {
-            id: ctx.slice_id,
-            world: ctx.shard,
-            // Qwen4 的 lm_head 不切词表（`[model] head_quant = off` ⇒ 整表复制）
-            head_split: false,
-        }))?;
+        src.set_shard(
+            (ctx.shard > 1).then_some(crate::formats::gguf::shard::ShardSel {
+                id: ctx.slice_id,
+                world: ctx.shard,
+                // Qwen4 的 lm_head 不切词表（`[model] head_quant = off` ⇒ 整表复制）
+                head_split: false,
+            }),
+        )?;
         let keys = LlamaFamily::new("model.language_model");
         let plan_src = qwen4_gguf_plan_source(src, &keys, ctx);
         let model = match ctx.stage {
@@ -1016,7 +1031,7 @@ impl<'a, 's, D: DeviceClient> crate::formats::loader::FamilyLoad<D> for Qwen4Ggu
         model.build_mtp(cfg, plan_src, Some(&mtp_paged))
     }
 
-    fn into_extra(&mut self, _src: Self::Source) {}
+    fn take_extra(&mut self, _src: Self::Source) {}
 }
 
 /// **MTP 块的专家规格**（W20/W4）：类型取 **MTP 块自己**的张量事实。
@@ -1077,7 +1092,7 @@ pub fn load_ple_layout(
         ple.layer_index - 1
     );
     let (maps, raw) = super::super::mmap::open_raw_index(dir)?;
-    let mut read_i64 = |suffix: &str| -> Result<Vec<i64>, ModelError> {
+    let read_i64 = |suffix: &str| -> Result<Vec<i64>, ModelError> {
         let key = format!("{base}.{suffix}");
         let e = raw
             .get(&key)
@@ -1150,10 +1165,12 @@ mod official_layout {
             let local_cfg = cfg.sharded(slice_id, world).expect("local cfg");
             let model = Qwen4Model::new(&local_cfg, QuantPlan::F16).expect("model");
             let src = open_qwen4_source_sharded(&dir, &cfg, slice_id, world).expect("bank source");
-            let mut ctx = LoaderCtx::default();
-            ctx.dtype = crate::contract::Dtype::F16;
-            ctx.shard = world;
-            ctx.slice_id = slice_id;
+            let ctx = LoaderCtx {
+                dtype: crate::contract::Dtype::F16,
+                shard: world,
+                slice_id,
+                ..Default::default()
+            };
             let mut ops = model.layout(&ctx);
             let spans =
                 crate::formats::shard::build_shard_pass(&mut ops, &ctx).expect("build_shard_pass");
@@ -1252,8 +1269,8 @@ mod official_load_smoke {
 #[cfg(test)]
 mod gguf_gpu {
     use super::*;
-    use crate::module::Loadable;
     use crate::layers::qwen4::hyper::HyperConnection;
+
     use owl_macros::owl_test;
 
     fn first_shard() -> Option<std::path::PathBuf> {
@@ -1312,8 +1329,7 @@ mod gguf_gpu {
         let bank = TensorOps::from_host(Dtype::U8, vec![rows, ef.row_bytes], blk);
         let m = 48usize; // < J*2，仍能吃满一个 48 行 tile
         let xb: Vec<u8> = (0..m * k)
-            .map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 1.2).to_le_bytes())
-            .flat_map(|b| b)
+            .flat_map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 1.2).to_le_bytes())
             .collect();
         let x = TensorOps::from_host(Dtype::F16, vec![m, k], &xb);
         let mut gpu = crate::testkit::gpu_client().await;
@@ -1340,47 +1356,50 @@ mod gguf_gpu {
             .with_shape(Dtype::F16, vec![m, rows]);
 
         // ② 专家档（slots=1）
-        for j in [famg::EXPERT_MMQ_J, famg::EXPERT_MMQ_J_LARGE, famg::EXPERT_MMQ_J_XL] {
-        let m_pad = famg::expert_mmq_m_pad(m, j);
-        let xq_e = TensorOps::call(SemanticKernel::GgufMmq2QuantD4)
-            .arg(&x)
-            .arg_i32(m_pad as i32)
-            .arg_i32(m as i32)
-            .arg_i32(k as i32)
-            .aux(&[m, k])
-            .with_shape(
-                Dtype::U8,
-                vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
-            );
-        let bounds_bytes: Vec<u8> = [0u32, m as u32]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let bounds = TensorOps::from_host(Dtype::U32, vec![2], &bounds_bytes);
-        let ids_bytes: Vec<u8> = (0..m_pad as u32).flat_map(|v| v.to_le_bytes()).collect();
-        let ids = TensorOps::from_host(Dtype::U32, vec![m_pad], &ids_bytes);
-        let y_expert = expert_gguf_mmq(
-            &bank, ef.ty, &xq_e, &bounds, &ids, m, m_pad, rows, k, 1, j,
-        );
+        for j in [
+            famg::EXPERT_MMQ_J,
+            famg::EXPERT_MMQ_J_LARGE,
+            famg::EXPERT_MMQ_J_XL,
+        ] {
+            let m_pad = famg::expert_mmq_m_pad(m, j);
+            let xq_e = TensorOps::call(SemanticKernel::GgufMmq2QuantD4)
+                .arg(&x)
+                .arg_i32(m_pad as i32)
+                .arg_i32(m as i32)
+                .arg_i32(k as i32)
+                .aux(&[m, k])
+                .with_shape(
+                    Dtype::U8,
+                    vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+                );
+            let bounds_bytes: Vec<u8> = [0u32, m as u32]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let bounds = TensorOps::from_host(Dtype::U32, vec![2], &bounds_bytes);
+            let ids_bytes: Vec<u8> = (0..m_pad as u32).flat_map(|v| v.to_le_bytes()).collect();
+            let ids = TensorOps::from_host(Dtype::U32, vec![m_pad], &ids_bytes);
+            let y_expert =
+                expert_gguf_mmq(&bank, ef.ty, &xq_e, &bounds, &ids, m, m_pad, rows, k, 1, j);
 
-        let a = crate::testkit::harvest_f16(&mut gpu, &y_dense).await;
-        let b = crate::testkit::harvest_f16(&mut gpu, &y_expert).await;
-        let md = a
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max);
-        let mx = a.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
-        eprintln!(
-            "[gguf-expert-mmq] {} slots=1 J={j} vs dense mmq2: max|Δ|/max = {:.3e}",
-            ef.ty.name(),
-            md / mx
-        );
-        assert!(
-            md / mx < 3e-3,
-            "专家 MMA 档与稠密 MMQ2 不一致（J={j}，{:.3e}）—— 参数映射接错",
-            md / mx
-        );
+            let a = crate::testkit::harvest_f16(&mut gpu, &y_dense).await;
+            let b = crate::testkit::harvest_f16(&mut gpu, &y_expert).await;
+            let md = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            let mx = a.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
+            eprintln!(
+                "[gguf-expert-mmq] {} slots=1 J={j} vs dense mmq2: max|Δ|/max = {:.3e}",
+                ef.ty.name(),
+                md / mx
+            );
+            assert!(
+                md / mx < 3e-3,
+                "专家 MMA 档与稠密 MMQ2 不一致（J={j}，{:.3e}）—— 参数映射接错",
+                md / mx
+            );
         }
     }
 
@@ -1390,7 +1409,7 @@ mod gguf_gpu {
     #[owl_test(gpu)]
     async fn gpu_gguf_expert_mmq_jt_matches_base() {
         use crate::layers::qwen4::moe::expert_gemm::{
-            expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq, expert_gguf_mmq_jt,
+            expert_gguf_mmq, expert_gguf_mmq_jt,
             gguf_quant_act_mmq,
         };
         use crate::TensorOps;
@@ -1423,23 +1442,30 @@ mod gguf_gpu {
         let ids_bytes: Vec<u8> = (0..m_pad as u32).flat_map(|v| v.to_le_bytes()).collect();
         let ids = TensorOps::from_host(Dtype::U32, vec![m_pad], &ids_bytes);
         let xb: Vec<u8> = (0..entries * k)
-            .map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 1.2).to_le_bytes())
-            .flat_map(|b| b)
+            .flat_map(|i| half::f16::from_f32(((i as f32) * 0.011).sin() * 1.2).to_le_bytes())
             .collect();
         let x = TensorOps::from_host(Dtype::F16, vec![entries, k], &xb);
         let xq = gguf_quant_act_mmq(&x, entries, m_pad, k, ef.ty);
         let mut gpu = crate::testkit::gpu_client().await;
         let a = crate::testkit::harvest_f16(
             &mut gpu,
-            &expert_gguf_mmq(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j),
+            &expert_gguf_mmq(
+                &bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j,
+            ),
         )
         .await;
         let b = crate::testkit::harvest_f16(
             &mut gpu,
-            &expert_gguf_mmq_jt(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j),
+            &expert_gguf_mmq_jt(
+                &bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j,
+            ),
         )
         .await;
-        let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let md = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
         eprintln!(
             "[gguf-expert-mmq-jt] 4 专家 × 256 行（2 个 m-tile）vs 现役档: max|Δ| = {md:.3e}"
         );
@@ -1469,12 +1495,16 @@ mod gguf_gpu {
             // 基准档也用**同一份 cuts**（第一轮拿旧 bounds 比是台子自身的错）
             let bc = crate::testkit::harvest_f16(
                 &mut gpu,
-                &expert_gguf_mmq(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j),
+                &expert_gguf_mmq(
+                    &bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots, j,
+                ),
             )
             .await;
             let c = crate::testkit::harvest_f16(
                 &mut gpu,
-                &expert_gguf_mmq_jtb(&bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots),
+                &expert_gguf_mmq_jtb(
+                    &bank, ef.ty, &xq, &bounds, &ids, entries, m_pad, rows, k, slots,
+                ),
             )
             .await;
             // **只比"写过的行"**：`bounds[slots]` 之后的行没有任何专家覆盖 ⇒ 输出
@@ -1506,7 +1536,7 @@ mod gguf_gpu {
     /// 后半是槽里的残留 ⇒ 整模从第一个 token 起全错（rel 0.64、与表零相关）。
     #[owl_test(gpu)]
     async fn gpu_gguf_embed_lookup_matches_cpu() {
-        use crate::formats::gguf::dequant::dequant_all;
+
         use crate::layers::embedding::Embedding;
         use crate::TensorOps;
         let Some(first) = first_shard() else {
@@ -1534,7 +1564,10 @@ mod gguf_gpu {
             ..Default::default()
         };
         let mut gpu = crate::testkit::gpu_client().await;
-        let view = LayerView { src: &src, layer: 0 };
+        let view = LayerView {
+            src: &src,
+            layer: 0,
+        };
         crate::formats::load::eval_load(&emb, &mut gpu, &view, &ctx)
             .await
             .expect("embed/head 装载");
@@ -1544,11 +1577,16 @@ mod gguf_gpu {
         let ids_t = TensorOps::from_host(
             Dtype::F32,
             vec![ids.len()],
-            &idv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+            &idv.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
         );
         // ---- ⓪ 先用**文件字节直接建槽**跑同一个核（把 kernel 与 load 分开）----
         {
-            let kf = src.kv().key_facts(src.set(), "model.language_model.embed_tokens.weight").unwrap();
+            let kf = src
+                .kv()
+                .key_facts(src.set(), "model.language_model.embed_tokens.weight")
+                .unwrap();
             let raw = src.set().tensor_bytes(&kf.phys).unwrap();
             let w = TensorOps::from_host(Dtype::U8, vec![kf.rows, kf.row_bytes], raw);
             let y0 = TensorOps::call(crate::ops::SemanticKernel::GgufDequantRows)
@@ -1574,7 +1612,10 @@ mod gguf_gpu {
             }
             let rel = md / sc.max(1e-12);
             eprintln!("[gguf-emb] 裸核（文件字节直建槽）：max|Δ|/max = {rel:.3e}  ← kernel 面");
-            assert!(rel < 2e-2, "GgufDequantRows 与 CPU 参考差 {rel:.3e}（块线程数/行序？）");
+            assert!(
+                rel < 2e-2,
+                "GgufDequantRows 与 CPU 参考差 {rel:.3e}（块线程数/行序？）"
+            );
         }
         let y = emb.embed(&ids_t, ids.len());
         let got = crate::testkit::harvest_f16(&mut gpu, &y).await;
@@ -1608,11 +1649,17 @@ mod gguf_gpu {
                     best = (r, dot);
                 }
             }
-            eprintln!("[gguf-emb] id=0 返回行的最相似源行 = {}（dot {:.3}）", best.0, best.1);
+            eprintln!(
+                "[gguf-emb] id=0 返回行的最相似源行 = {}（dot {:.3}）",
+                best.0, best.1
+            );
         }
         let rel = maxd / scale.max(1e-12);
         eprintln!("[gguf-emb] 查表 3 行：max|Δ|/max = {rel:.3e}");
-        assert!(rel < 2e-2, "embed 查表与 CPU 参考差 {rel:.3e}（行序/块口径错？）");
+        assert!(
+            rel < 2e-2,
+            "embed 查表与 CPU 参考差 {rel:.3e}（行序/块口径错？）"
+        );
         gpu.close().await.expect("server 关机");
     }
 
@@ -1637,15 +1684,13 @@ mod gguf_gpu {
         };
         let mut gpu = crate::testkit::gpu_client().await;
         // 两份同权重：融合档 / 展开链档
-        let mut make = |fusion: HcFusion| {
+        let make = |fusion: HcFusion| {
             let keys = crate::module::LlamaFamily::new("model.language_model");
-            let plan = crate::module::PlanSource::keyed(
-                &src,
-                &keys,
-                crate::module::SourceFacts::GGUF,
-            )
-            .at_layer(0);
-            let layer = HyperConnection::new_src(
+            let plan =
+                crate::module::PlanSource::keyed(&src, &keys, crate::module::SourceFacts::GGUF)
+                    .at_layer(0);
+
+            HyperConnection::new_src(
                 HyperRole::Attention,
                 Some(0),
                 hc,
@@ -1654,8 +1699,7 @@ mod gguf_gpu {
                 t.rms_norm_eps,
                 plan,
             )
-            .with_fusion(fusion);
-            layer
+            .with_fusion(fusion)
         };
         let fused = make(HcFusion::Fused);
         let chain = make(HcFusion::Off);
@@ -1677,18 +1721,24 @@ mod gguf_gpu {
             let mut out = Vec::new();
             for layer in [&fused, &chain] {
                 // 装载（一次；同键二次 eval 由装载域缓存/幂等）
-                let view = LayerView { src: &src, layer: 0 };
+                let view = LayerView {
+                    src: &src,
+                    layer: 0,
+                };
                 crate::formats::load::eval_load(layer, &mut gpu, &view, &ctx)
                     .await
                     .expect("HC 装载");
                 let m = layer.mix(&streams, &fwd_ctx());
-                assert!(!m.mixed.is_poisoned(), "t={tt}: mixed 毒化: {:?}", m.mixed.err);
+                assert!(
+                    !m.mixed.is_poisoned(),
+                    "t={tt}: mixed 毒化: {:?}",
+                    m.mixed.err
+                );
                 let mut y = crate::testkit::harvest_f16(&mut gpu, &m.mixed).await;
                 let inj = m
                     .injection
                     .as_ref()
-                    .and_then(|v| v.first())
-                    .map(|x| x.clone());
+                    .and_then(|v| v.first()).cloned();
                 if let Some(it) = inj {
                     let iv = crate::testkit::harvest_f16(&mut gpu, &it).await;
                     y.extend(iv);
@@ -1745,7 +1795,8 @@ mod gguf_gpu {
             len: usize,
             dst: &mut [u8],
         ) -> crate::module::Taken<()> {
-            self.src.copy_native_into(&self.full(key), offset_elems, len, dst)
+            self.src
+                .copy_native_into(&self.full(key), offset_elems, len, dst)
         }
         fn convert_chunk_into_bytes(
             &self,
@@ -1779,12 +1830,12 @@ mod gguf_gpu {
 
     #[owl_test(gpu)]
     async fn gpu_gguf_moe_layer_matches_cpu_reference() {
+        use crate::layers::qwen4::moe::paged::routed_forward_paged_prepared;
         use crate::layers::qwen4::moe::paged::{
-            GgufBankTensors, GgufExpertTys, GgufHostBank, PagedExpertLayer, PagedHost,
-            PagedQuant, PagedSpec, PagedState, PagedStat,
+            GgufBankTensors, GgufExpertTys, GgufHostBank, PagedExpertLayer, PagedHost, PagedQuant,
+            PagedSpec, PagedStat, PagedState,
         };
         use crate::layers::qwen4::moe::MoeSpec;
-        use crate::layers::qwen4::moe::paged::routed_forward_paged_prepared;
         use crate::TensorOps;
         let Some(first) = first_shard() else {
             owl_shared::testkit::report::skip("OWL_QWEN4_GGUF_DIR 未设");
@@ -1857,9 +1908,8 @@ mod gguf_gpu {
         for e in picks {
             let mut row = Vec::new();
             for proj in projs {
-                let key = format!(
-                    "model.language_model.layers.0.mlp.experts.{e}.{proj}_proj.weight"
-                );
+                let key =
+                    format!("model.language_model.layers.0.mlp.experts.{e}.{proj}_proj.weight");
                 row.push(src.take(&key).expect("take").expect("专家张量"));
             }
             let [g, u, d]: [Vec<f32>; 3] = row.try_into().expect("三投影");
@@ -1875,7 +1925,7 @@ mod gguf_gpu {
         for t in [2usize, 1usize, 64usize, 192usize] {
             // 每个 token 两条路由（top_k=2），权重固定
             let ids: Vec<f32> = (0..t).flat_map(|k| [0.0f32, (1 + k % 2) as f32]).collect();
-            let ws: Vec<f32> = (0..t).flat_map(|k| [0.75f32, 0.25]).collect();
+            let ws: Vec<f32> = (0..t).flat_map(|_k| [0.75f32, 0.25]).collect();
             // 激活：f16 先舍入（与生产同口径）
             let xv: Vec<f32> = (0..t * h)
                 .map(|n| half::f16::from_f32(((n as f32) * 0.017).sin() * 0.5).to_f32())
@@ -1951,9 +2001,7 @@ mod gguf_gpu {
                 scale = scale.max(want[n].abs());
             }
             let rel = maxd / scale.max(1e-12);
-            eprintln!(
-                "[gguf-moe-layer] t={t}: max|Δ|/max = {rel:.3e}（@ {worst}）"
-            );
+            eprintln!("[gguf-moe-layer] t={t}: max|Δ|/max = {rel:.3e}（@ {worst}）");
             assert!(
                 rel < 6e-2,
                 "t={t}: MoE 层输出与 CPU 参考差 {rel:.3e}（超 q8_1 量化噪声量级）"
@@ -1968,7 +2016,7 @@ mod gguf_gpu {
         //
         // 两臂同一核体同一 `vec_dot` 序 ⇒ 判据是 **逐位相同**（差 = 0），
         // 不是 allclose；任何非零差就是槽偏移/行窗/out_off 接错。
-            use crate::layers::qwen4::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
+        use crate::layers::qwen4::moe::expert_gemm::{expert_gguf_gemm, gguf_quant_act_f16};
         use crate::ops::SemanticKernel;
         use crate::TensorOps;
         let Some(first) = first_shard() else {
@@ -1980,7 +2028,12 @@ mod gguf_gpu {
         // 层 0：gate = IQ4_XS（Qwen4 routed 实测型）、down = Q4_K；
         // **MTP 块（blk.{trunk}）三件都是 Q5_K**（2026-12-13 W20 补的实例，同门）。
         let trunk = kv.trunk_layers();
-        for (layer, proj) in [(0usize, "gate"), (0, "down"), (trunk, "gate"), (trunk, "down")] {
+        for (layer, proj) in [
+            (0usize, "gate"),
+            (0, "down"),
+            (trunk, "gate"),
+            (trunk, "down"),
+        ] {
             let ef = kv.expert_facts(set, layer, proj).expect("专家事实");
             let picks = [0usize, 5, 7, 3];
             let (rows, k) = (ef.ff, ef.inner);
@@ -2003,13 +2056,11 @@ mod gguf_gpu {
             let n = picks.len();
             let x = TensorOps::from_host(Dtype::F16, vec![n, k], &xb);
             let xq = gguf_quant_act_f16(&x, n, k);
-            let bank_t = TensorOps::from_host(
-                Dtype::U8,
-                vec![n * rows, ef.row_bytes],
-                &bank,
-            );
+            let bank_t = TensorOps::from_host(Dtype::U8, vec![n * rows, ef.row_bytes], &bank);
             // 分组派发区间：一 entry 一槽（slot i 持有 picks[i] 的整块）
-            let off_bytes: Vec<u8> = (0..=n as u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+            let off_bytes: Vec<u8> = (0..=n as u32)
+                .flat_map(|i| (i as f32).to_le_bytes())
+                .collect();
             let off_t = TensorOps::from_host(Dtype::F32, vec![n + 1], &off_bytes);
             let mut gpu = crate::testkit::gpu_client().await;
             // 专家臂：同一张 [n, 2*rows] 输出的**两个列窗**各来一发
@@ -2017,9 +2068,8 @@ mod gguf_gpu {
             let ld = 2 * rows;
             let mut got = Vec::with_capacity(2 * n * ld);
             for off in [0usize, rows] {
-                let y = expert_gguf_gemm(
-                    &bank_t, ef.ty, &off_t, None, &xq, n, rows, k, k, n, off, ld,
-                );
+                let y =
+                    expert_gguf_gemm(&bank_t, ef.ty, &off_t, None, &xq, n, rows, k, k, n, off, ld);
                 got.extend(crate::testkit::harvest_f16(&mut gpu, &y).await);
             }
             // 参考臂：逐专家稠密 GEMM（m=1，该 entry 的 xq 行）
@@ -2129,11 +2179,8 @@ mod gguf_gpu {
                 );
                 let got_g = crate::testkit::harvest_f16(&mut gpu, &y).await;
                 for (i, tok) in map.iter().enumerate() {
-                    let w = TensorOps::from_host(
-                        Dtype::U8,
-                        vec![rows, ef.row_bytes],
-                        want_blocks[i],
-                    );
+                    let w =
+                        TensorOps::from_host(Dtype::U8, vec![rows, ef.row_bytes], want_blocks[i]);
                     let xqi = gguf_quant_act_f16(&x.slice_view(tok * k, vec![1, k]), 1, k);
                     let yi = TensorOps::call(SemanticKernel::GgufGemm)
                         .arg(&w)
@@ -2229,7 +2276,11 @@ mod gguf_gpu {
         for layer in [0usize, trunk] {
             let efg = kv.expert_facts(set, layer, "gate").expect("gate 专家事实");
             let efu = kv.expert_facts(set, layer, "up").expect("up 专家事实");
-            assert_eq!((efg.ff, efg.inner), (efu.ff, efu.inner), "gate/up 几何必须相同");
+            assert_eq!(
+                (efg.ff, efg.inner),
+                (efu.ff, efu.inner),
+                "gate/up 几何必须相同"
+            );
             let (rows, k) = (efg.ff, efg.inner);
             assert_eq!(rows % 32, 0, "本门要求 rows 为 32 整块");
             // gate / up 取**不同**专家（增一次槽号错位的机会，归因更强）
@@ -2254,8 +2305,9 @@ mod gguf_gpu {
                 vec![n * rows, efu.row_bytes],
                 &bank_of("up", &up_picks),
             );
-            let off_bytes: Vec<u8> =
-                (0..=n as u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+            let off_bytes: Vec<u8> = (0..=n as u32)
+                .flat_map(|i| (i as f32).to_le_bytes())
+                .collect();
             let off_t = TensorOps::from_host(Dtype::F32, vec![n + 1], &off_bytes);
             // 激活 4 行（f16 先舍入，与生产同口径）
             let xv: Vec<f32> = (0..n * k)
@@ -2300,7 +2352,10 @@ mod gguf_gpu {
                     k,
                     got.len()
                 );
-                assert_eq!(diffs, 0, "layer {layer}: gate|up 一发与旧四发不逐位相等（{diffs} 字节）");
+                assert_eq!(
+                    diffs, 0,
+                    "layer {layer}: gate|up 一发与旧四发不逐位相等（{diffs} 字节）"
+                );
             }
             // 臂②：`src_row` 非恒等 + xq_rows = 1（decode 形：8 entry 共用一行）
             {
@@ -2461,7 +2516,10 @@ mod gguf_gpu {
             "落卡字节 {bytes} 不在主干量级（~2.42 GB 块字节）——档位/键面变了?"
         );
         assert!(
-            !manifest.entries().iter().any(|e| e.key.contains(".mlp.experts.")),
+            !manifest
+                .entries()
+                .iter()
+                .any(|e| e.key.contains(".mlp.experts.")),
             "paged 档的 routed experts 不进 Linear 装载表（应交给 bank）"
         );
         assert_eq!(
@@ -2535,8 +2593,20 @@ mod gguf_gpu {
         let mut keys_all = BTreeSet::new();
         let mut bytes_sum = 0u64;
         for (st, role) in [
-            (StageRange { first: 0, count: 20 }, crate::layers::qwen4::StageRole::First),
-            (StageRange { first: 20, count: 20 }, crate::layers::qwen4::StageRole::Last),
+            (
+                StageRange {
+                    first: 0,
+                    count: 20,
+                },
+                crate::layers::qwen4::StageRole::First,
+            ),
+            (
+                StageRange {
+                    first: 20,
+                    count: 20,
+                },
+                crate::layers::qwen4::StageRole::Last,
+            ),
         ] {
             let ctx = LoaderCtx {
                 dtype: Dtype::F16,
@@ -2631,7 +2701,8 @@ mod gguf_gpu {
             &extra[..extra.len().min(5)]
         );
         assert_eq!(
-            bytes_sum, bytes_full,
+            bytes_sum,
+            bytes_full,
             "字节账不对账：两段 {:.3} GiB ≠ 整模 {:.3} GiB（差 {} B）",
             bytes_sum as f64 / (1u64 << 30) as f64,
             bytes_full as f64 / (1u64 << 30) as f64,

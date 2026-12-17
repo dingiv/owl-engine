@@ -255,14 +255,13 @@ fn symbols_of(text: &str) -> Vec<String> {
         .collect::<Vec<_>>()
         .join("\n")
         .replace("\\\n", " ");
-    let mut out: Vec<String> = Vec::new();
     // 1) 字面核:`__global__ [属性宏…] void [属性宏…] NAME(`
     //
     // 属性宏（`__launch_bounds__(N)` 等）可以出现在 `void` 之前或之后
     // （2026-12-08 两条真实写法都撞到过：`__global__ void __launch_bounds__(128) name(` 与
     // `__global__ __launch_bounds__(256) void name(`）⇒ 只认 `__global__ … void … name(`
     // 这条结构，中间的 `__ident` / `__ident(...)` 全部按括号配平跳过。
-    fn skip_attrs<'a>(mut t: &'a str) -> &'a str {
+    fn skip_attrs(mut t: &str) -> &str {
         loop {
             let u = t.trim_start();
             let id: &str = {
@@ -299,7 +298,7 @@ fn symbols_of(text: &str) -> Vec<String> {
             }
             t = &a[end..];
         }
-    };
+    }
     let mut out: Vec<String> = Vec::new();
     let mut rest = clean.as_str();
     while let Some(p) = rest.find("__global__") {
@@ -347,7 +346,9 @@ fn symbols_of(text: &str) -> Vec<String> {
         let repl = rest.split_once(')').map(|(_, r)| r).unwrap_or("");
         if body.contains("void ")
             || (!first_param.is_empty()
-                && first_param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && first_param
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && repl.contains(first_param))
         {
             macros.push(mac.to_string());
@@ -1900,7 +1901,6 @@ fn all_files(dir: &str, out: &mut Vec<String>) {
     }
 }
 
-
 /// **视觉塔 int8 GEMM 的 CUTLASS 宿主 TU**(2026-12-10;feature `cutlass-i8`)
 ///
 /// 与 marlin/nvfp4 的区别:CUTLASS **头不在树内** —— owl 自带的 `cu/cutlass`
@@ -1958,7 +1958,11 @@ fn build_i8_cutlass() {
             .args(&args)
             .status()
             .unwrap_or_else(|e| panic!("cutlass-i8: failed to spawn {nvcc}: {e}"));
-        assert!(status.success(), "cutlass-i8: nvcc failed for {}", src.display());
+        assert!(
+            status.success(),
+            "cutlass-i8: nvcc failed for {}",
+            src.display()
+        );
         let _ = std::fs::remove_file(&lib_out);
         let status = Command::new(&ar)
             .arg("rcs")

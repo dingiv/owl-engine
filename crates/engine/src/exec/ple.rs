@@ -110,13 +110,9 @@ impl PleRuntime {
     }
 
     /// 段是否已在本进程内（TP 对端只 attach：不读盘）。诊断面用。
+    #[cfg(test)]
     pub(crate) fn table_bytes(&self) -> usize {
         self.table.bytes()
-    }
-
-    /// 表落地方式（日志/诊断）。
-    pub(crate) fn table_kind(&self) -> &'static str {
-        self.table.kind()
     }
 
     /// 每 token 的 embedding 宽度 `E = heads × head_dim`。
@@ -324,7 +320,6 @@ impl PleRuntime {
         // **GGUF 档**（2026-12-13）：表是 IQ4_NL 块 ⇒ host 只搬行字节，
         // 反量化在设备核 `gguf.dequant_rows`（与 embed 查表同一条核）。
         if let Some(t) = self.table.gguf() {
-            use owl_models::contract::DeviceClient as _;
             let t_probe = std::time::Instant::now();
             let n_ids = rows.len();
             let rb = t.row_bytes();
@@ -340,10 +335,7 @@ impl PleRuntime {
             let out_t = TensorOps::of_block(out.id, Dtype::F16, vec![n_ids, dim]);
             let tbl_t = TensorOps::of_block(st.blocks.id, Dtype::U8, vec![st.cap_rows, rb]);
             let ids_t = TensorOps::of_block(st.ids.id, Dtype::F32, vec![st.cap_rows]);
-            let y = TensorOps::call_dst(
-                &out_t,
-                owl_models::ops::SemanticKernel::GgufDequantRows,
-            )
+            let y = TensorOps::call_dst(&out_t, owl_models::ops::SemanticKernel::GgufDequantRows)
                 .arg(&tbl_t)
                 .arg(&ids_t)
                 .arg_i32(dim as i32)
@@ -623,9 +615,7 @@ mod tests {
             got.get(first).copied().unwrap_or(0),
             want.get(first).copied().unwrap_or(0)
         );
-        owl_shared::log_info!(
-            "ple-emb",
-            "{} 行 × {dim} 维逐位一致（T={}）", rows.len(), 3);
+        owl_shared::log_info!("ple-emb", "{} 行 × {dim} 维逐位一致（T={}）", rows.len(), 3);
     }
     use owl_models::ple::config::PleCfg;
     use owl_models::ple::hash::NgramLayout;

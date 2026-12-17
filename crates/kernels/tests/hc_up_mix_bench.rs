@@ -30,7 +30,7 @@ fn compile_defs(ctx: &Arc<CudaContext>, src: &str, entry: &str, defs: &[&str]) -
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         src,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             options: defs.iter().map(|d| format!("-D{d}")).collect(),
             ..Default::default()
@@ -71,7 +71,6 @@ fn nibbles(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-
 /// 每轮先 L2 冲刷再计时（减掉冲刷本身的基线）。生产图里 HC up 的权重每轮都是
 /// 冷读（80 块 × 1 MB 穿过 6 MB L2），热态台子会低估时间。
 fn time_us_flush(
@@ -79,7 +78,7 @@ fn time_us_flush(
     flush: &mut impl FnMut(),
     mut f: impl FnMut(),
 ) -> f64 {
-    let base = time_us_amortized(stream, 100, || flush());
+    let base = time_us_amortized(stream, 100, &mut *flush);
     for _ in 0..10 {
         flush();
         f();
@@ -182,16 +181,16 @@ fn hc_up_mix_gate_and_bench() {
         let mut d_low = unsafe { stream.alloc::<u16>(t * K) }.unwrap();
         let mut d_xn = unsafe { stream.alloc::<u16>(t * rows) }.unwrap();
         let mut d_wj = unsafe { stream.alloc::<u16>(HC * rows) }.unwrap();
-        let mut d_up = unsafe { stream.alloc::<u16>(t * rows) }.unwrap();
-        let mut d_out_ref = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
-        let mut d_out_new = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
-        let mut d_inj1 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
-        let mut d_inj2 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
-        let mut d_out_v4 = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
-        let mut d_inj_v4 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
-        let mut d_out_v3 = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
-        let mut d_inj_v3 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
-        let mut d_probe = unsafe { stream.alloc::<u32>(64) }.unwrap();
+        let d_up = unsafe { stream.alloc::<u16>(t * rows) }.unwrap();
+        let d_out_ref = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
+        let d_out_new = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
+        let d_inj1 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
+        let d_inj2 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
+        let d_out_v4 = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
+        let d_inj_v4 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
+        let d_out_v3 = unsafe { stream.alloc::<u16>(t * H) }.unwrap();
+        let d_inj_v3 = unsafe { stream.alloc::<u16>(HC * t) }.unwrap();
+        let d_probe = unsafe { stream.alloc::<u32>(64) }.unwrap();
         let (prp, _) = d_probe.device_ptr(&stream);
         let (v3p, _) = d_out_v3.device_ptr(&stream);
         let (i3p, _) = d_inj_v3.device_ptr(&stream);
@@ -345,7 +344,7 @@ fn hc_up_mix_gate_and_bench() {
             eprintln!("⇒ 总计 {:.2} µs @1.86GHz", total as f64 / 1860.0);
         }
 
-        let mut flush_fn = || unsafe {
+        let mut flush_fn = || {
             stream.memset_zeros(&mut d_flush).expect("flush");
         };
         let cfg_v3p = LaunchConfig {
@@ -429,7 +428,7 @@ fn hc_up_mix_gate_and_bench() {
                 .launch(cfg_v3)
                 .expect("up_mix3 t");
         });
-        let v3_flush_us = time_us_flush(&stream, &mut flush_fn, || unsafe {
+        let _v3_flush_us = time_us_flush(&stream, &mut flush_fn, || unsafe {
             stream
                 .launch_builder(&f_v3)
                 .arg(&lp)

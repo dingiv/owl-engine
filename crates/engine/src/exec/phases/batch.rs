@@ -197,8 +197,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                             .take(t_rows)
                             .map(|v| crate::exec::qsa::pad_bt_to_pool(v.as_slice(), nb))
                             .collect::<Result<_>>()?;
-                        let blocks: Vec<&[u32]> =
-                            padded.iter().map(|v| v.as_slice()).collect();
+                        let blocks: Vec<&[u32]> = padded.iter().map(|v| v.as_slice()).collect();
                         Some(crate::exec::qsa::QsaStep::build(
                             qcfg,
                             &seq_lens,

@@ -68,7 +68,8 @@ fn f32s(len: usize, seed: u64) -> Vec<f32> {
 }
 
 /// 打包行 → 三段连续视图（旧语义的输入形态）。
-fn unpack(packed: &[u16], tokens: usize) -> (Vec<u16>, Vec<u16>, Vec<u16>) {    let mut q = vec![0u16; tokens * KEY_DIM];
+fn unpack(packed: &[u16], tokens: usize) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let mut q = vec![0u16; tokens * KEY_DIM];
     let mut k = vec![0u16; tokens * KEY_DIM];
     let mut v = vec![0u16; tokens * VAL_DIM];
     for t in 0..tokens {
@@ -83,7 +84,13 @@ fn unpack(packed: &[u16], tokens: usize) -> (Vec<u16>, Vec<u16>, Vec<u16>) {    
     (q, k, v)
 }
 
-fn run_case(ctx: &Arc<CudaContext>, f: &CudaFunction, batch: usize, cu_host: &[f32], slots: &[f32]) {
+fn run_case(
+    ctx: &Arc<CudaContext>,
+    f: &CudaFunction,
+    batch: usize,
+    cu_host: &[f32],
+    slots: &[f32],
+) {
     let stream = ctx.default_stream();
     let tokens: usize = (cu_host[batch] - cu_host[0]) as usize;
     assert_eq!(tokens, batch * TOK, "本门固定总 token 数");
@@ -132,8 +139,8 @@ fn run_case(ctx: &Arc<CudaContext>, f: &CudaFunction, batch: usize, cu_host: &[f
     ] {
         stream.memcpy_htod(v, d).unwrap();
     }
-    let mut o_out = unsafe { stream.alloc::<u16>(rows * KEY_DIM) }.unwrap();
-    let mut n_out = unsafe { stream.alloc::<u16>(rows * KEY_DIM) }.unwrap();
+    let o_out = unsafe { stream.alloc::<u16>(rows * KEY_DIM) }.unwrap();
+    let n_out = unsafe { stream.alloc::<u16>(rows * KEY_DIM) }.unwrap();
 
     let ctas = KEY_DIM.div_ceil(256).max(VAL_DIM.div_ceil(256)).max(1) as u32;
     let cfg = LaunchConfig {
@@ -258,5 +265,11 @@ fn replay3_packed_input_bit_identical() {
     // 单序列（生产形）
     run_case(&ctx, &f, 1, &[0.0, TOK as f32], &[3.0]);
     // 双序列：第二序列 slot<0 ⇒ 只跳 state（conv 仍逐行累加）
-    run_case(&ctx, &f, 2, &[0.0, TOK as f32, 2.0 * TOK as f32], &[3.0, -1.0]);
+    run_case(
+        &ctx,
+        &f,
+        2,
+        &[0.0, TOK as f32, 2.0 * TOK as f32],
+        &[3.0, -1.0],
+    );
 }

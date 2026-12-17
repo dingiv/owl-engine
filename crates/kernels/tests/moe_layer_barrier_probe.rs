@@ -15,7 +15,7 @@ fn barrier_probe() {
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         SRC,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             ..Default::default()
         },

@@ -564,9 +564,9 @@ impl Embedding {
             // tied:**表兼头** —— 表是量化块(GGUF 档)时走同一套两发路径
             // (设计 §11.5 ②;与 `Linear` 的 GGUF 臂**同一实现**)
             None => match self.gguf_ty {
-                Some(ty) => {
-                    gguf_quant_gemm(&self.w, ty, hidden, self.vocab, self.d_dim, None, arms, None)
-                }
+                Some(ty) => gguf_quant_gemm(
+                    &self.w, ty, hidden, self.vocab, self.d_dim, None, arms, None,
+                ),
                 None => hidden.matmul_nt(&self.w.decl()),
             },
         }

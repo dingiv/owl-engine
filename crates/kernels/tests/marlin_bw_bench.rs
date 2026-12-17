@@ -408,7 +408,7 @@ fn marlin_qwen4_dense_devtime() {
         let (s_p, _) = s.device_ptr(&stream);
         let (z_p, _) = z.device_ptr(&stream);
         let (ws_p, _) = ws.device_ptr(&stream);
-        let (tmp_p, _) = tmp.device_ptr(&stream);
+        let (_tmp_p, _) = tmp.device_ptr(&stream);
         let cu = stream.cu_stream() as usize;
         let launch = |tk: i32, tn: i32| unsafe {
             owl_kernels::family::marlin::gemm_v2_awq_raw_cfg(
@@ -1318,7 +1318,7 @@ fn marlin_27b_thread_cfg_sweep() {
     ];
     // (thread_k, thread_n, num_threads) —— 合法组合按 host 侧表 + 实例化表
     let cfgs: &[(i32, i32, usize)] = &[
-        (-1, -1, 0),      // auto（生产口径）
+        (-1, -1, 0), // auto（生产口径）
         (64, 128, 128),
         (128, 128, 256),
         (128, 64, 128),
@@ -1347,6 +1347,7 @@ fn marlin_27b_thread_cfg_sweep() {
 }
 
 /// 单形状单 m 计时（显式 thread 档；事件计时 ITERS 发取均值）
+#[allow(clippy::too_many_arguments)] // benchmark 逐维度参数显式展开
 fn bench_shape_a8_cfg(
     ctx: &std::sync::Arc<CudaContext>,
     stream: &std::sync::Arc<cudarc::driver::CudaStream>,

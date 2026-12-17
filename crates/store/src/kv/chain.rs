@@ -177,7 +177,6 @@ impl ChainCursor {
         self.blocks = full_blocks;
         Some(self.tail)
     }
-
 }
 
 #[cfg(test)]

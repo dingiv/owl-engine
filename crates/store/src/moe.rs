@@ -91,7 +91,6 @@ impl MoeResidency {
         self.geom
     }
 
-
     /// **boot 放置**（engine 建完 bank 后如实上报）：`experts[i]` = 落在槽 i 的专家。
     ///
     /// 语义 = 覆盖式（先清空该层槽表，再按序落座）；不合法（重复/越界/超 K）响亮拒。
@@ -137,8 +136,6 @@ impl MoeResidency {
         Ok(())
     }
 
-
-
     /// 账本快照（device/host 专家数与字节）。
     pub fn census(&self) -> MoeCensus {
         let mut c = MoeCensus {
@@ -159,7 +156,10 @@ impl MoeResidency {
                     }
                 }
             }
-            c.slots_used += self.slot_expert[layer].iter().filter(|s| s.is_some()).count();
+            c.slots_used += self.slot_expert[layer]
+                .iter()
+                .filter(|s| s.is_some())
+                .count();
         }
         c
     }
@@ -192,9 +192,4 @@ mod tests {
         assert_eq!(m.tier[0][5], MoeTier::Device(0));
         assert_eq!(m.tier[0][2], MoeTier::Host);
     }
-
-
-
-
-
 }

@@ -213,7 +213,7 @@ fn qsa_indexer_selection_row_written_full() {
             stale.len(),
             &stale[..stale.len().min(8)]
         );
-        let expect_valid = (pos + 1) as i32;
+        let expect_valid = pos + 1;
         assert_eq!(
             vs[t], expect_valid,
             "t={t} valid 应为 pos+1={expect_valid}（整行 = -1 ∪ [0,pos]）"

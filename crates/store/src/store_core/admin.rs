@@ -6,7 +6,6 @@
 use super::*;
 
 impl StoreCore {
-
     /// **准入 dry-run**：只读账，返回“如果现在放行”的计划。
     ///
     /// 不建 Grant、不登记 admission、不借 GDN 行。完整请求链：
@@ -131,9 +130,12 @@ impl StoreCore {
                     .kv_blocks
                     .host_total_slots()
                     .saturating_mul(self.kv_blocks.planes());
-                let disk_pages = self
-                    .disk.kv_disk_free_slots()?
-                    .saturating_mul(self.disk.kv_disk_block_bytes().unwrap_or(0).div_ceil(slot_bytes));
+                let disk_pages = self.disk.kv_disk_free_slots()?.saturating_mul(
+                    self.disk
+                        .kv_disk_block_bytes()
+                        .unwrap_or(0)
+                        .div_ceil(slot_bytes),
+                );
                 let room = host_pages.saturating_add(disk_pages);
                 if offload_pages > room {
                     return Ok(crate::budget::verdict_for_full(
@@ -267,7 +269,8 @@ impl StoreCore {
         let alloc_bytes = alloc_slots
             .checked_mul(slot_bytes)
             .ok_or_else(|| StoreError::Budget("reserve_capacity: 分配面字节溢出".into()))?;
-        self.gate.reserve_direct(turn, kind, slots, bytes, alloc_slots, alloc_bytes)
+        self.gate
+            .reserve_direct(turn, kind, slots, bytes, alloc_slots, alloc_bytes)
     }
 
     /// 为 active turn 预留一条快照槽并消费它的容量（核心组合口）。
@@ -281,7 +284,8 @@ impl StoreCore {
     /// GDN 行票（1 行 = `row_bytes`；turn 生命周期）。
     pub fn reserve_row(&mut self, turn: u64) -> StoreResult<Grant> {
         let bytes = self.snapshot.state.row_bytes();
-        self.gate.reserve_direct(turn, ReservationKind::Row, 1, bytes, 1, bytes)
+        self.gate
+            .reserve_direct(turn, ReservationKind::Row, 1, bytes, 1, bytes)
     }
 
     /// 前缀回灌票（`blocks` 个 KV 槽；turn 生命周期）。
@@ -289,7 +293,8 @@ impl StoreCore {
         let bytes = blocks
             .checked_mul(self.kv_blocks.slot_bytes())
             .ok_or_else(|| StoreError::Budget("reserve_load: 字节溢出".into()))?;
-        self.gate.reserve_direct(turn, ReservationKind::Load, blocks, bytes, blocks, bytes)
+        self.gate
+            .reserve_direct(turn, ReservationKind::Load, blocks, bytes, blocks, bytes)
     }
 
     /// 快照设备槽票(1 条 = **一条快照的总字节** `snap_bytes × world`;
@@ -297,7 +302,8 @@ impl StoreCore {
     /// 消费时立刻撞「额度不足 159MB vs 79MB」)。
     pub fn reserve_snap(&mut self, turn: u64) -> StoreResult<Grant> {
         let bytes = self.snap_file_bytes();
-        self.gate.reserve_direct(turn, ReservationKind::Snap, 1, bytes, 1, bytes)
+        self.gate
+            .reserve_direct(turn, ReservationKind::Snap, 1, bytes, 1, bytes)
     }
 
     /// **turn 终局单一围栏**：把该 turn 在 store 里的**一切**一次归还 ——
@@ -388,7 +394,9 @@ impl StoreCore {
                 .host_free_slots()?
                 .saturating_mul(self.kv_blocks.host_slot_bytes())
                 .saturating_add(
-                    self.snapshot.host.free_slots()?
+                    self.snapshot
+                        .host
+                        .free_slots()?
                         .saturating_mul(self.snap_file_bytes()),
                 )),
         }

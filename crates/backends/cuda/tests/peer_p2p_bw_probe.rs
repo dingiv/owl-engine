@@ -51,10 +51,16 @@ const ROUNDS: usize = 32;
 #[ignore = "probe: 跨卡 P2P 带宽（要两张可 P2P 的空闲卡）"]
 async fn peer_p2p_bw() {
     let (Some(oa), Some(ob)) = (
-        std::env::var("OWL_PEER_TEST_DEV_A").ok().and_then(|v| v.parse().ok()),
-        std::env::var("OWL_PEER_TEST_DEV_B").ok().and_then(|v| v.parse().ok()),
+        std::env::var("OWL_PEER_TEST_DEV_A")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+        std::env::var("OWL_PEER_TEST_DEV_B")
+            .ok()
+            .and_then(|v| v.parse().ok()),
     ) else {
-        owl_shared::testkit::report::skip("需 OWL_PEER_TEST_DEV_A / OWL_PEER_TEST_DEV_B（两张可 P2P 的空闲卡）");
+        owl_shared::testkit::report::skip(
+            "需 OWL_PEER_TEST_DEV_A / OWL_PEER_TEST_DEV_B（两张可 P2P 的空闲卡）",
+        );
         return;
     };
     assert_ne!(oa, ob, "A/B 必须是两张不同卡");
@@ -80,41 +86,71 @@ async fn peer_p2p_bw() {
     let gbs = |bytes: usize, secs: f64| bytes as f64 / 1e9 / secs;
 
     // ── 0) 同卡 D2D 参考（`copy_block_at` 本卡两块）──
-    let la = owl_iface::alloc_uninit!(b, Dtype::U32, SZ / 4).await.expect("b local src");
-    let lb = owl_iface::alloc_uninit!(b, Dtype::U32, SZ / 4).await.expect("b local dst");
+    let la = owl_iface::alloc_uninit!(b, Dtype::U32, SZ / 4)
+        .await
+        .expect("b local src");
+    let lb = owl_iface::alloc_uninit!(b, Dtype::U32, SZ / 4)
+        .await
+        .expect("b local dst");
     // 先种一次，避免页未触达的假快
-    b.copy_block_at(&la, 0, &lb, 0, SZ).await.expect("warm local");
+    b.copy_block_at(&la, 0, &lb, 0, SZ)
+        .await
+        .expect("warm local");
     b.sync().await.expect("sync warm");
     let t = std::time::Instant::now();
     for _ in 0..ROUNDS {
-        b.copy_block_at(&la, 0, &lb, 0, SZ).await.expect("local copy");
+        b.copy_block_at(&la, 0, &lb, 0, SZ)
+            .await
+            .expect("local copy");
     }
     b.sync().await.expect("sync local");
     let s = t.elapsed().as_secs_f64();
-    eprintln!("[p2p-bw] 同卡 D2D  : {:8.2} ms/趟 = {:6.1} GB/s", s * 1e3 / ROUNDS as f64, gbs(SZ * ROUNDS, s));
+    eprintln!(
+        "[p2p-bw] 同卡 D2D  : {:8.2} ms/趟 = {:6.1} GB/s",
+        s * 1e3 / ROUNDS as f64,
+        gbs(SZ * ROUNDS, s)
+    );
 
     // ── 1) 跨卡读：B 读 A 的 peer 块（源物理在对端显存）→ B 本地块 ──
-    b.copy_block_at(&alias_a_on_b, 0, &lb, 0, SZ).await.expect("warm p2p read");
+    b.copy_block_at(&alias_a_on_b, 0, &lb, 0, SZ)
+        .await
+        .expect("warm p2p read");
     b.sync().await.expect("sync warm");
     let t = std::time::Instant::now();
     for _ in 0..ROUNDS {
-        b.copy_block_at(&alias_a_on_b, 0, &lb, 0, SZ).await.expect("p2p read");
+        b.copy_block_at(&alias_a_on_b, 0, &lb, 0, SZ)
+            .await
+            .expect("p2p read");
     }
     b.sync().await.expect("sync p2p read");
     let s = t.elapsed().as_secs_f64();
-    eprintln!("[p2p-bw] 跨卡读 A→B: {:8.2} ms/趟 = {:6.1} GB/s", s * 1e3 / ROUNDS as f64, gbs(SZ * ROUNDS, s));
+    eprintln!(
+        "[p2p-bw] 跨卡读 A→B: {:8.2} ms/趟 = {:6.1} GB/s",
+        s * 1e3 / ROUNDS as f64,
+        gbs(SZ * ROUNDS, s)
+    );
 
     // ── 2) 跨卡写：A 本地块 → B 的 peer 块别名（目的物理在对端显存）──
-    let sa = owl_iface::alloc_uninit!(a, Dtype::U32, SZ / 4).await.expect("a local src");
-    a.copy_block_at(&sa, 0, &alias_b_on_a, 0, SZ).await.expect("warm p2p write");
+    let sa = owl_iface::alloc_uninit!(a, Dtype::U32, SZ / 4)
+        .await
+        .expect("a local src");
+    a.copy_block_at(&sa, 0, &alias_b_on_a, 0, SZ)
+        .await
+        .expect("warm p2p write");
     a.sync().await.expect("sync warm");
     let t = std::time::Instant::now();
     for _ in 0..ROUNDS {
-        a.copy_block_at(&sa, 0, &alias_b_on_a, 0, SZ).await.expect("p2p write");
+        a.copy_block_at(&sa, 0, &alias_b_on_a, 0, SZ)
+            .await
+            .expect("p2p write");
     }
     a.sync().await.expect("sync p2p write");
     let s = t.elapsed().as_secs_f64();
-    eprintln!("[p2p-bw] 跨卡写 A→B: {:8.2} ms/趟 = {:6.1} GB/s", s * 1e3 / ROUNDS as f64, gbs(SZ * ROUNDS, s));
+    eprintln!(
+        "[p2p-bw] 跨卡写 A→B: {:8.2} ms/趟 = {:6.1} GB/s",
+        s * 1e3 / ROUNDS as f64,
+        gbs(SZ * ROUNDS, s)
+    );
 
     // 收尾：peer 块与普通块各自的释放面不同（普通 Free 对 peer 块 = 响亮 no-op）。
     let _ = (own_a, own_b, alias_a_on_b, alias_b_on_a);

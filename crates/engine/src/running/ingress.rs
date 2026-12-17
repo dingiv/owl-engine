@@ -413,6 +413,7 @@ impl Ingress {
 
     /// **保洁面保护**（pool_housekeeping）：store 算保护名单，并自行追加
     /// 最近/空闲锚点；engine 不 pin block。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub(crate) fn housekeeping_protect(
         &self,
         bank: &mut owl_store::Store,

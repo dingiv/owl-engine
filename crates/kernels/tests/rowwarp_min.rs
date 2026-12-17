@@ -13,7 +13,7 @@ fn min() {
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         SRC,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             ..Default::default()
         },
@@ -35,7 +35,7 @@ fn min() {
     let mut dz = unsafe { stream.alloc::<u32>(z.len()) }.unwrap();
     let mut dx = unsafe { stream.alloc::<u16>(x.len()) }.unwrap();
     let mut dof = unsafe { stream.alloc::<f32>(2) }.unwrap();
-    let mut dy = unsafe { stream.alloc::<u16>((n * rows) as usize) }.unwrap();
+    let dy = unsafe { stream.alloc::<u16>((n * rows) as usize) }.unwrap();
     stream.memcpy_htod(&w, &mut dw).unwrap();
     stream.memcpy_htod(&s, &mut ds).unwrap();
     stream.memcpy_htod(&z, &mut dz).unwrap();

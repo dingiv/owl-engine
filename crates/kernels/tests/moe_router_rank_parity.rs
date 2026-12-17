@@ -88,20 +88,20 @@ fn router_rank_matches_two_launches() {
 
         // ---- 参照：router(use_scratch=1) + rank_plan ----
         let mut dscratch_a = unsafe { stream.alloc::<i32>(E + 1) }.unwrap();
-        unsafe { stream.memset_zeros(&mut dscratch_a) }.unwrap();
-        let mut dout_a = unsafe { stream.alloc::<f32>(2 * slots + E + 1) }.unwrap();
-        let mut ddisp_a = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
-        let mut dinv_a = unsafe { stream.alloc::<u32>(slots) }.unwrap();
-        let mut doff_a = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
+        stream.memset_zeros(&mut dscratch_a).unwrap();
+        let dout_a = unsafe { stream.alloc::<f32>(2 * slots + E + 1) }.unwrap();
+        let ddisp_a = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
+        let dinv_a = unsafe { stream.alloc::<u32>(slots) }.unwrap();
+        let doff_a = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
 
         // ---- 被测：单发 ----
         let mut dscratch_b = unsafe { stream.alloc::<i32>(E + 1) }.unwrap();
-        unsafe { stream.memset_zeros(&mut dscratch_b) }.unwrap();
-        let mut dw_b = unsafe { stream.alloc::<f32>(slots) }.unwrap();
-        let mut di_b = unsafe { stream.alloc::<f32>(slots) }.unwrap();
-        let mut ddisp_b = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
-        let mut dinv_b = unsafe { stream.alloc::<u32>(slots) }.unwrap();
-        let mut doff_b = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
+        stream.memset_zeros(&mut dscratch_b).unwrap();
+        let dw_b = unsafe { stream.alloc::<f32>(slots) }.unwrap();
+        let di_b = unsafe { stream.alloc::<f32>(slots) }.unwrap();
+        let ddisp_b = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
+        let dinv_b = unsafe { stream.alloc::<u32>(slots) }.unwrap();
+        let doff_b = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
 
         let (lp, _) = dlogits.device_ptr(&stream);
         let (sa, _) = dscratch_a.device_ptr(&stream);
@@ -211,6 +211,10 @@ fn router_rank_matches_two_launches() {
             off_a[E], off_b[E]
         );
         assert_eq!(off_a[E] as usize, slots, "参照 off[E] 应为 slots");
-        assert_eq!(n_w + n_i + n_d + n_v + n_o, 0, "T={t}: 单发与两发不是逐 bit 相同");
+        assert_eq!(
+            n_w + n_i + n_d + n_v + n_o,
+            0,
+            "T={t}: 单发与两发不是逐 bit 相同"
+        );
     }
 }

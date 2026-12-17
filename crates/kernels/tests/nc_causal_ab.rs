@@ -23,7 +23,9 @@ const PAGE: usize = 8;
 const PREFIX_PAGES: usize = 4;
 
 fn bits(v: &[f32]) -> Vec<u16> {
-    v.iter().map(|x| half::bf16::from_f32(*x).to_bits()).collect()
+    v.iter()
+        .map(|x| half::bf16::from_f32(*x).to_bits())
+        .collect()
 }
 
 #[test]
@@ -48,7 +50,7 @@ fn nc_causal_masks_the_self_block() {
         .load_function("owl_naive_attn_nc_split_bf16_causal")
         .expect("split(因果)");
 
-    let group = HQ / HKV;
+    let _group = HQ / HKV;
     let nsplit = 4usize;
     let nwarp = 4 * (HD / 32);
     let smem = 2 * PAGE * HD * 2 + nwarp * (HD + 2) * 4;
@@ -76,8 +78,8 @@ fn nc_causal_masks_the_self_block() {
         let mut dvc = unsafe { stream.alloc::<u16>(vc.len()) }.unwrap();
         let mut dkl = unsafe { stream.alloc::<f32>(1) }.unwrap();
         let planes = nsplit * t * HQ * (HD + 2);
-        let mut dp_bi = unsafe { stream.alloc::<f32>(planes) }.unwrap();
-        let mut dp_ca = unsafe { stream.alloc::<f32>(planes) }.unwrap();
+        let dp_bi = unsafe { stream.alloc::<f32>(planes) }.unwrap();
+        let dp_ca = unsafe { stream.alloc::<f32>(planes) }.unwrap();
         stream.memcpy_htod(&bits(&q), &mut dq).unwrap();
         stream.memcpy_htod(&bits(&ks), &mut dks).unwrap();
         stream.memcpy_htod(&bits(&vs), &mut dvs).unwrap();
@@ -182,10 +184,7 @@ fn nc_causal_masks_the_self_block() {
                 "T=1 时因果/双向必须逐位同（自块只有一行）；得 {diff_rows} 行不同"
             );
         } else {
-            assert!(
-                diff_rows > 0,
-                "T={t} 时因果档与双向档完全相同 ⇒ 掩码没生效"
-            );
+            assert!(diff_rows > 0, "T={t} 时因果档与双向档完全相同 ⇒ 掩码没生效");
             assert_eq!(l_bigger, 0, "因果档的 softmax 分母不得大于双向档");
         }
     }

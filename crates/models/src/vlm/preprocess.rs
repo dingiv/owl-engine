@@ -101,7 +101,7 @@ impl Spec {
         };
         let mean = tri("image_mean", &v["image_mean"])?;
         let std = tri("image_std", &v["image_std"])?;
-        if std.iter().any(|s| *s == 0.0) {
+        if std.contains(&0.0) {
             return Err("preprocessor_config.json: image_std 含 0(除法会得 inf)".into());
         }
         // `size` 可以是 {shortest_edge,longest_edge}(Qwen2VL)或单个整数(Qwen2.5-VL 老档)
@@ -349,20 +349,17 @@ pub fn video_from_frames(
     }
     // 目标尺寸：与图像同一条 smart_resize（factor = patch·merge = 32），
     // 但像素区间用视频档（min 131072 / max 262144）。
-    let (h_bar, w_bar) =
-        smart_resize_with(h, w, vspec.max_pixels, vspec.min_pixels, spec)?;
+    let (h_bar, w_bar) = smart_resize_with(h, w, vspec.max_pixels, vspec.min_pixels, spec)?;
     // 补偶：奇数帧重复末帧（qwen-vl-utils 的 `ceil_by_factor` + 末帧填充同式）
-    let mut seq: Vec<image::RgbImage> = frames
-        .iter()
-        .map(|f| resize_pil(f, w_bar, h_bar))
-        .collect();
+    let mut seq: Vec<image::RgbImage> =
+        frames.iter().map(|f| resize_pil(f, w_bar, h_bar)).collect();
     let frames_in = seq.len();
-    if frames_in % spec.temporal != 0 {
+    if !frames_in.is_multiple_of(spec.temporal) {
         let last = seq
             .last()
             .cloned()
             .ok_or_else(|| "视频没有帧（补偶前）".to_string())?;
-        while seq.len() % spec.temporal != 0 {
+        while !seq.len().is_multiple_of(spec.temporal) {
             seq.push(last.clone());
         }
     }
@@ -700,12 +697,8 @@ mod tests {
             vspec.max_pixels,
         )
         .expect("图像路径");
-        let video = video_from_frames(
-            &[img.clone(), img.clone()],
-            &Spec::QWEN2VL,
-            &vspec,
-        )
-        .expect("视频路径");
+        let video = video_from_frames(&[img.clone(), img.clone()], &Spec::QWEN2VL, &vspec)
+            .expect("视频路径");
         assert_eq!(video.grid.0, 1, "2 帧 = 1 个 temporal patch");
         assert_eq!(video.grid, image.grid, "grid 口径必须与图像一致");
         assert_eq!(video.frames, 2);
@@ -741,15 +734,31 @@ mod tests {
         // 单通道取值：patch0 = 红(1.0, -1.0, -1.0)，patch1 = 蓝(-1.0, -1.0, 1.0)
         let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
         let (p0, p1) = (&px[..per_patch], &px[per_patch..]);
-        assert!(mean(p0) < -0.2, "patch0 应偏红（R 高 G/B 低）: mean={}", mean(p0));
-        assert!(mean(p1) < -0.2, "patch1 应偏蓝（B 高 R/G 低）: mean={}", mean(p1));
+        assert!(
+            mean(p0) < -0.2,
+            "patch0 应偏红（R 高 G/B 低）: mean={}",
+            mean(p0)
+        );
+        assert!(
+            mean(p1) < -0.2,
+            "patch1 应偏蓝（B 高 R/G 低）: mean={}",
+            mean(p1)
+        );
         // 关键：两段**内容不同**（红 vs 蓝）
         assert_ne!(p0, p1, "patch1 的像素与 patch0 相同 = 第二帧以后被丢了");
         // 尾部 patch 的第一个 f32 应是蓝通道（序 C 在最外层）⇒ 与红 patch 不同
         assert_ne!(p0[0], p1[0], "首个通道值应不同（R vs B）");
         // 且 patch1 的首通道 R = -1（纯蓝），patch0 的首通道 R = +1（纯红）
-        assert!((p0[0] - 1.0).abs() < 1e-6, "patch0 首像素 R 应为 1.0（得 {}）", p0[0]);
-        assert!((p1[0] + 1.0).abs() < 1e-6, "patch1 首像素 R 应为 -1.0（得 {}）", p1[0]);
+        assert!(
+            (p0[0] - 1.0).abs() < 1e-6,
+            "patch0 首像素 R 应为 1.0（得 {}）",
+            p0[0]
+        );
+        assert!(
+            (p1[0] + 1.0).abs() < 1e-6,
+            "patch1 首像素 R 应为 -1.0（得 {}）",
+            p1[0]
+        );
     }
 
     /// 帧数口径（`smart_nframes` 同式）：夹区间 + 向下取偶。
@@ -760,7 +769,11 @@ mod tests {
         assert_eq!(s.nframes(1.0), 4, "2 帧 → 下限 4");
         assert_eq!(s.nframes(1.5), 4, "3 帧 → 下限 4");
         assert_eq!(s.nframes(2.0), 4);
-        assert_eq!(s.nframes(2.5), 4, "5 帧 → floor 取偶 4（qwen-vl-utils 同式）");
+        assert_eq!(
+            s.nframes(2.5),
+            4,
+            "5 帧 → floor 取偶 4（qwen-vl-utils 同式）"
+        );
         assert_eq!(s.nframes(3.0), 6);
         assert_eq!(s.nframes(100.0), 8, "长视频 → 上限 8");
         assert_eq!(s.nframes(0.0), 0, "0 时长 = 坏输入，调用方拒");

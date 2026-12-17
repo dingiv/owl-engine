@@ -128,7 +128,7 @@ fn w4_dequant_probe() {
     let mut d_b = unsafe { stream.alloc::<u8>(ROWS * K / 2) }.unwrap();
     let mut d_s = unsafe { stream.alloc::<u16>(ROWS * groups) }.unwrap();
     let mut d_z = unsafe { stream.alloc::<u8>(ROWS * groups) }.unwrap();
-    let mut d_o = unsafe { stream.alloc::<u32>(ROWS) }.unwrap();
+    let d_o = unsafe { stream.alloc::<u32>(ROWS) }.unwrap();
     let bb: Vec<u8> = (0..ROWS * K / 2).map(|i| (i as u8) ^ 0x37).collect();
     let ss: Vec<u16> = (0..ROWS * groups)
         .map(|i| half::bf16::from_f32(0.01 + (i % 5) as f32 * 1e-3).to_bits())

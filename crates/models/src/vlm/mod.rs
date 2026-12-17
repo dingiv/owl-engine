@@ -558,11 +558,7 @@ impl VlmInputs {
         let mut idx_bytes = Vec::with_capacity(n * 4);
         for &x in idx {
             let y = match map {
-                Some(m) if x >= 0.0 => m
-                    .get(x as usize)
-                    .copied()
-                    .map(|v| v as f32)
-                    .unwrap_or(-1.0),
+                Some(m) if x >= 0.0 => m.get(x as usize).copied().map(|v| v as f32).unwrap_or(-1.0),
                 Some(_) => -1.0,
                 None => x,
             };

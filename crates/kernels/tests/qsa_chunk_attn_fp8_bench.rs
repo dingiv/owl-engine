@@ -71,15 +71,15 @@ fn qsa_chunk_attn_fp8_bench() {
 
     let mut dq = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
     let mut dgate = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
-    let mut dk = unsafe { stream.alloc::<u32>((NB * PAGE * HKV * D + 3) / 4) }.unwrap();
-    let mut dv = unsafe { stream.alloc::<u32>((NB * PAGE * HKV * D + 3) / 4) }.unwrap();
+    let mut dk = unsafe { stream.alloc::<u32>((NB * PAGE * HKV * D).div_ceil(4)) }.unwrap();
+    let mut dv = unsafe { stream.alloc::<u32>((NB * PAGE * HKV * D).div_ceil(4)) }.unwrap();
     let mut dbt = unsafe { stream.alloc::<f32>(NB) }.unwrap();
     let mut dreq = unsafe { stream.alloc::<i32>(T) }.unwrap();
     let mut dsel = unsafe { stream.alloc::<i32>(T * W) }.unwrap();
     let mut dval = unsafe { stream.alloc::<i32>(T) }.unwrap();
-    let mut dpart = unsafe { stream.alloc::<f32>(T * n_chunks * HKV * g * (D + 2)) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
-    let mut dref = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
+    let dpart = unsafe { stream.alloc::<f32>(T * n_chunks * HKV * g * (D + 2)) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
+    let dref = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
 
     let qv: Vec<u16> = (0..T * HQ * D)
         .map(|i| half::f16::from_f32(((i * 37 % 97) as f32 / 97.0 - 0.5) * 0.2).to_bits())
@@ -95,8 +95,8 @@ fn qsa_chunk_attn_fp8_bench() {
         kbytes[i] = 0x30 + ((i * 13) % 16) as u8; // E4M3 0.5..1.875
         vbytes[i] = 0x30 + ((i * 17) % 16) as u8;
     }
-    let mut kwords = vec![0u32; (nbytes + 3) / 4];
-    let mut vwords = vec![0u32; (nbytes + 3) / 4];
+    let mut kwords = vec![0u32; nbytes.div_ceil(4)];
+    let mut vwords = vec![0u32; nbytes.div_ceil(4)];
     for (w, c) in kwords.iter_mut().zip(kbytes.chunks(4)) {
         let mut b = [0u8; 4];
         b[..c.len()].copy_from_slice(c);

@@ -70,9 +70,7 @@ impl Ty {
     /// 靠这几行字面量保持与生产入口同实例）。
     fn inst(self) -> &'static str {
         match self {
-            Ty::Q8_0 => {
-                "QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1"
-            }
+            Ty::Q8_0 => "QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1",
             Ty::Q5K => "QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1",
             Ty::Q6K => "QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1",
             Ty::Q4K => "QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1",
@@ -109,7 +107,12 @@ extern "C" __global__ void owl_gguf_gemm_layers_{name}(
     )
 }
 
-fn compile_from(ctx: &Arc<CudaContext>, body: &'static str, tag: &str, entry: &str) -> CudaFunction {
+fn compile_from(
+    ctx: &Arc<CudaContext>,
+    body: &'static str,
+    tag: &str,
+    entry: &str,
+) -> CudaFunction {
     compile_with(ctx, body, tag, entry, "")
 }
 
@@ -149,7 +152,6 @@ fn compile_with(
         .load_function(entry)
         .expect("fn")
 }
-
 
 #[test]
 fn gguf_dense_bench() {
@@ -199,7 +201,17 @@ fn gguf_dense_bench() {
 
     eprintln!(
         "\n{:<26}{:>6}{:>7}{:>9}{:>10}{:>9}{:>9}{:>10}{:>9}{:>8}{:>8}",
-        "shape", "n(out)", "k(in)", "发/步", "MMVQµs", "GB/s", "%peakh", "ms/步", "变体µs", "变体", "变体 ms"
+        "shape",
+        "n(out)",
+        "k(in)",
+        "发/步",
+        "MMVQµs",
+        "GB/s",
+        "%peakh",
+        "ms/步",
+        "变体µs",
+        "变体",
+        "变体 ms"
     );
     // **量化档对照**（2026-12-13 W15c）：同 n/k 换成 IQ4_XS 的 µs 与字节 ⇒ 直接回答
     // "把稠密主干从 q8_0/q5k/q6k 换成 IQ4_XS 能省多少 decode 时间"。
@@ -227,7 +239,7 @@ fn gguf_dense_bench() {
         let xq = vec![0x11u8; xq_row];
         stream.memcpy_htod(&xq, &mut d_xq).unwrap();
         let (xp, _) = d_xq.device_ptr(&stream);
-        let mut d_out = unsafe { stream.alloc::<u16>(n) }.unwrap();
+        let d_out = unsafe { stream.alloc::<u16>(n) }.unwrap();
         let (yp, _) = d_out.device_ptr(&stream);
         let (n_i, k_i) = (n as i32, k as i32);
         let (m_i, zero_i) = (1i32, 0i32);
@@ -266,9 +278,11 @@ fn gguf_dense_bench() {
             let i_row = k / ibe * ibb;
             let i_wbytes = n * i_row;
             let mut d_iw = unsafe { stream.alloc::<u8>(i_wbytes) }.unwrap();
-            stream.memcpy_htod(&vec![0x5Au8; i_wbytes], &mut d_iw).unwrap();
+            stream
+                .memcpy_htod(&vec![0x5Au8; i_wbytes], &mut d_iw)
+                .unwrap();
             let (iwp, _) = d_iw.device_ptr(&stream);
-            let mut d_io = unsafe { stream.alloc::<u16>(n) }.unwrap();
+            let d_io = unsafe { stream.alloc::<u16>(n) }.unwrap();
             let (iyp, _) = d_io.device_ptr(&stream);
             let iq_us = time_us_amortized_reps(&stream, 3, 200, || unsafe {
                 stream
@@ -466,12 +480,12 @@ fn gguf_dense_layers_bench() {
 
         // 逐位门：A 臂输出（逐层）== B 臂输出
         run_b();
-        let y_b = stream.memcpy_dtov(&d_out).expect("d2h b");
+        let y_b = stream.clone_dtoh(&d_out).expect("d2h b");
         stream.memset_zeros(&mut d_out).expect("zero");
         for z in 0..layers {
             run_a((z * wbytes) as u64, (z * n * 2) as u64);
         }
-        let y_a = stream.memcpy_dtov(&d_out).expect("d2h a");
+        let y_a = stream.clone_dtoh(&d_out).expect("d2h a");
         stream.synchronize().expect("sync");
         assert_eq!(y_a, y_b, "{tag}: 两臂输出不是逐位相同");
         assert!(y_a.iter().any(|v| *v != 0), "{tag}: 全 0（漏写）");
@@ -632,9 +646,18 @@ fn gguf_dense_group_bench() {
         ("ssm_beta_alpha", Ty::Q8_0, 64, 2048),
     ];
     let k0 = group[0].3;
-    assert!(group.iter().all(|g| g.3 == k0), "组内 k 必须相同（同一份激活）");
+    assert!(
+        group.iter().all(|g| g.3 == k0),
+        "组内 k 必须相同（同一份激活）"
+    );
 
-    let f_flat = compile_with(&ctx, SRC, "gguf_gemm.cu+flat", "owl_gguf_gemm_flat", FLAT_SRC);
+    let f_flat = compile_with(
+        &ctx,
+        SRC,
+        "gguf_gemm.cu+flat",
+        "owl_gguf_gemm_flat",
+        FLAT_SRC,
+    );
     let f_one: Vec<CudaFunction> = [Ty::Q8_0, Ty::Q5K, Ty::Q6K]
         .iter()
         .map(|t| compile_from(&ctx, SRC, "gguf_gemm.cu", t.geom().2))
@@ -654,7 +677,10 @@ fn gguf_dense_group_bench() {
     let mut n_tab: Vec<i32> = Vec::new();
     let mut k_tab: Vec<i32> = Vec::new();
     let mut ty_tab: Vec<i32> = Vec::new();
-    let mut keep: Vec<(cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<u16>)> = Vec::new();
+    let mut keep: Vec<(
+        cudarc::driver::CudaSlice<u8>,
+        cudarc::driver::CudaSlice<u16>,
+    )> = Vec::new();
     // 单层字节（只在第一层累加：`wbytes` 与层无关）
     let bytes_per_layer: usize = group
         .iter()
@@ -716,14 +742,14 @@ fn gguf_dense_group_bench() {
         cta_begin[1] - cta_begin[0]
     );
 
-    let d_w_tab = stream.memcpy_stod(&w_ptrs).expect("w tab");
-    let d_x_tab = stream.memcpy_stod(&xq_ptrs).expect("x tab");
-    let d_y_tab = stream.memcpy_stod(&y_ptrs).expect("y tab");
-    let d_n = stream.memcpy_stod(&n_tab).expect("n");
-    let d_k = stream.memcpy_stod(&k_tab).expect("k");
-    let d_ty = stream.memcpy_stod(&ty_tab).expect("ty");
-    let d_cm = stream.memcpy_stod(&cta_mat).expect("cta mat");
-    let d_cr = stream.memcpy_stod(&cta_row).expect("cta row");
+    let d_w_tab = stream.clone_htod(&w_ptrs).expect("w tab");
+    let d_x_tab = stream.clone_htod(&xq_ptrs).expect("x tab");
+    let d_y_tab = stream.clone_htod(&y_ptrs).expect("y tab");
+    let d_n = stream.clone_htod(&n_tab).expect("n");
+    let d_k = stream.clone_htod(&k_tab).expect("k");
+    let d_ty = stream.clone_htod(&ty_tab).expect("ty");
+    let d_cm = stream.clone_htod(&cta_mat).expect("cta mat");
+    let d_cr = stream.clone_htod(&cta_row).expect("cta row");
 
     let m_i = 1i32;
     let zero_i = 0i32;
@@ -804,10 +830,14 @@ fn gguf_dense_group_bench() {
     };
 
     // 逐位门：A（逐矩阵）vs B（扁平）vs C（全部一发）
-    let read_all = |keep: &Vec<(cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<u16>)>| -> Vec<u16> {
+    let read_all = |keep: &Vec<(
+        cudarc::driver::CudaSlice<u8>,
+        cudarc::driver::CudaSlice<u16>,
+    )>|
+     -> Vec<u16> {
         let mut v = Vec::new();
         for (_, d_y) in keep.iter() {
-            v.extend(stream.memcpy_dtov(d_y).expect("d2h"));
+            v.extend(stream.clone_dtoh(d_y).expect("d2h"));
         }
         v
     };
@@ -889,10 +919,9 @@ fn gguf_dense_group_bench() {
         us_c / layers as f64
     );
     eprintln!(
-        "[group] 判决：B = {:.0} GB/s {} 接线线 520（组批{}可调度）",
+        "[group] 判决：B = {:.0} GB/s {} 接线线 520（组批可调度）",
         gb(us_b),
-        if gb(us_b) >= 520.0 { "过" } else { "未过" },
-        ""
+        if gb(us_b) >= 520.0 { "过" } else { "未过" }
     );
 
     // 单形状参照（组内小矩阵能否搭顺风车）

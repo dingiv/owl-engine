@@ -25,9 +25,7 @@ const COMPRESS: usize = 4;
 const BUDGET: usize = 512;
 const GB: usize = BUDGET / COMPRESS; // 128
 const W: usize = BUDGET + COMPRESS - 1;
-const BLOCKS: usize = 64;
 const STATES: usize = 8; // page 32 / compress 4
-const GMAX: usize = BLOCKS * STATES; // 512 → 不在 split 档
 
 fn compile(ctx: &Arc<CudaContext>) -> (CudaFunction, CudaFunction) {
     let src = include_str!("../cu/attn/qsa_indexer.cu");
@@ -89,11 +87,11 @@ fn qsa_indexer_split_is_repeatable() {
         stream.memcpy_htod(&t2r, &mut dt2r).unwrap();
         stream.memcpy_htod(&vis, &mut dvis).unwrap();
         stream.memcpy_htod(&pos, &mut dpos).unwrap();
-        let mut scores = unsafe { stream.alloc::<f32>(t * gmax) }.unwrap();
-        let mut sel = unsafe { stream.alloc::<i32>(t * GB) }.unwrap();
+        let scores = unsafe { stream.alloc::<f32>(t * gmax) }.unwrap();
+        let sel = unsafe { stream.alloc::<i32>(t * GB) }.unwrap();
         let mut ctr = unsafe { stream.alloc::<u32>(t) }.unwrap();
-        let mut dsel = unsafe { stream.alloc::<i32>(t * w) }.unwrap();
-        let mut dval = unsafe { stream.alloc::<i32>(t) }.unwrap();
+        let dsel = unsafe { stream.alloc::<i32>(t * w) }.unwrap();
+        let dval = unsafe { stream.alloc::<i32>(t) }.unwrap();
 
         let splits = 8u32;
         let smem = (gmax * 4 + HQ * D * 4) as u32;

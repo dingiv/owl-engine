@@ -7,11 +7,12 @@
 //! 本模块只做**转发**，保持既有调用点 `crate::probe_dump::probe_path(…)` 不变。
 //! 新增调用点请直接用 [`probe_path_in`]（它负责建目录）。
 
-pub(crate) use owl_shared::probe_io::{probe_path, probe_path_in, PROBE_ROOT};
+pub(crate) use owl_shared::probe_io::{probe_path, probe_path_in};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use owl_shared::probe_io::PROBE_ROOT;
 
     #[test]
     fn path_joins_under_single_root() {

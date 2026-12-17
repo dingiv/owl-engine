@@ -134,7 +134,7 @@ fn moe_expert_gu_bandwidth() {
     // 权重 bank：E 个专家 × I 行 × H/2 字节（与生产同布局）
     let mut w0 = unsafe { stream.alloc::<u8>(E * I * (H / 2)) }.unwrap();
     let mut w1 = unsafe { stream.alloc::<u8>(E * I * (H / 2)) }.unwrap();
-    let mut out = unsafe { stream.alloc::<u32>(8) }.unwrap();
+    let out = unsafe { stream.alloc::<u32>(8) }.unwrap();
     let pat: Vec<u8> = (0..E * I * (H / 2)).map(|i| (i as u8) ^ 0x5A).collect();
     stream.memcpy_htod(&pat, &mut w0).unwrap();
     stream.memcpy_htod(&pat, &mut w1).unwrap();

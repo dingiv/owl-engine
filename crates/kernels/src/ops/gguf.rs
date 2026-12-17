@@ -196,9 +196,18 @@ gguf_expert_gemm_entry_spec!(
     GgufExpertGemmEntryIq4Xs,
     crate::family::gguf::EXPERT_GEMM_ENTRY_IQ4XS
 );
-gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ4K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q4K);
-gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ5K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q5K);
-gguf_expert_gemm_entry_spec!(GgufExpertGemmEntryQ6K, crate::family::gguf::EXPERT_GEMM_ENTRY_Q6K);
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntryQ4K,
+    crate::family::gguf::EXPERT_GEMM_ENTRY_Q4K
+);
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntryQ5K,
+    crate::family::gguf::EXPERT_GEMM_ENTRY_Q5K
+);
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntryQ6K,
+    crate::family::gguf::EXPERT_GEMM_ENTRY_Q6K
+);
 
 /// **两行/流水档**（M5-k）：同参表，grid.x 减半
 pub struct GgufExpertGemmEntry2Iq4Xs;
@@ -209,9 +218,18 @@ gguf_expert_gemm_entry_spec!(
     GgufExpertGemmEntry2Iq4Xs,
     crate::family::gguf::EXPERT_GEMM_ENTRY2_IQ4XS
 );
-gguf_expert_gemm_entry_spec!(GgufExpertGemmEntry2Q4K, crate::family::gguf::EXPERT_GEMM_ENTRY2_Q4K);
-gguf_expert_gemm_entry_spec!(GgufExpertGemmEntry2Q5K, crate::family::gguf::EXPERT_GEMM_ENTRY2_Q5K);
-gguf_expert_gemm_entry_spec!(GgufExpertGemmEntry2Q6K, crate::family::gguf::EXPERT_GEMM_ENTRY2_Q6K);
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntry2Q4K,
+    crate::family::gguf::EXPERT_GEMM_ENTRY2_Q4K
+);
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntry2Q5K,
+    crate::family::gguf::EXPERT_GEMM_ENTRY2_Q5K
+);
+gguf_expert_gemm_entry_spec!(
+    GgufExpertGemmEntry2Q6K,
+    crate::family::gguf::EXPERT_GEMM_ENTRY2_Q6K
+);
 
 const EXPERT_GEMM_PARAMS: &[Param] = &[
     // 槽 bank：二维字节块（逐槽整块；槽内行宽由型定）
@@ -259,9 +277,18 @@ gguf_expert_gemm_spec!(
     GgufExpertGemmDispIq4Xs,
     crate::family::gguf::EXPERT_GEMM_DISP_IQ4XS
 );
-gguf_expert_gemm_spec!(GgufExpertGemmDispQ4K, crate::family::gguf::EXPERT_GEMM_DISP_Q4K);
-gguf_expert_gemm_spec!(GgufExpertGemmDispQ5K, crate::family::gguf::EXPERT_GEMM_DISP_Q5K);
-gguf_expert_gemm_spec!(GgufExpertGemmDispQ6K, crate::family::gguf::EXPERT_GEMM_DISP_Q6K);
+gguf_expert_gemm_spec!(
+    GgufExpertGemmDispQ4K,
+    crate::family::gguf::EXPERT_GEMM_DISP_Q4K
+);
+gguf_expert_gemm_spec!(
+    GgufExpertGemmDispQ5K,
+    crate::family::gguf::EXPERT_GEMM_DISP_Q5K
+);
+gguf_expert_gemm_spec!(
+    GgufExpertGemmDispQ6K,
+    crate::family::gguf::EXPERT_GEMM_DISP_Q6K
+);
 
 // ---- **gate|up 一发（silu + 激活量化烘在内）**（2026-12-13 W23 = §40.3-B）----
 //
@@ -319,9 +346,18 @@ gguf_expert_gu_spec!(
     GgufExpertGemmGuDispIq4Xs,
     crate::family::gguf::EXPERT_GU_DISP_IQ4XS
 );
-gguf_expert_gu_spec!(GgufExpertGemmGuDispQ4K, crate::family::gguf::EXPERT_GU_DISP_Q4K);
-gguf_expert_gu_spec!(GgufExpertGemmGuDispQ5K, crate::family::gguf::EXPERT_GU_DISP_Q5K);
-gguf_expert_gu_spec!(GgufExpertGemmGuDispQ6K, crate::family::gguf::EXPERT_GU_DISP_Q6K);
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuDispQ4K,
+    crate::family::gguf::EXPERT_GU_DISP_Q4K
+);
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuDispQ5K,
+    crate::family::gguf::EXPERT_GU_DISP_Q5K
+);
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuDispQ6K,
+    crate::family::gguf::EXPERT_GU_DISP_Q6K
+);
 
 /// **route 档**（M5-i）：同 `_gu_disp_` 核体，`off` 位置传 `route[entries]`
 pub struct GgufExpertGemmGuEntryIq4Xs;
@@ -332,9 +368,18 @@ gguf_expert_gu_spec!(
     GgufExpertGemmGuEntryIq4Xs,
     crate::family::gguf::EXPERT_GU_ENTRY_IQ4XS
 );
-gguf_expert_gu_spec!(GgufExpertGemmGuEntryQ4K, crate::family::gguf::EXPERT_GU_ENTRY_Q4K);
-gguf_expert_gu_spec!(GgufExpertGemmGuEntryQ5K, crate::family::gguf::EXPERT_GU_ENTRY_Q5K);
-gguf_expert_gu_spec!(GgufExpertGemmGuEntryQ6K, crate::family::gguf::EXPERT_GU_ENTRY_Q6K);
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuEntryQ4K,
+    crate::family::gguf::EXPERT_GU_ENTRY_Q4K
+);
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuEntryQ5K,
+    crate::family::gguf::EXPERT_GU_ENTRY_Q5K
+);
+gguf_expert_gu_spec!(
+    GgufExpertGemmGuEntryQ6K,
+    crate::family::gguf::EXPERT_GU_ENTRY_Q6K
+);
 
 // ---- **head 版 int8-MMA MMQ**(W-2f;设计 §二十二)---------------------------
 //
@@ -1111,16 +1156,28 @@ gguf_expert_mmq_jt_spec!(
     GgufExpertMmqJtIq4XsJ72,
     crate::family::gguf::EXPERT_MMQ_JT_IQ4XS_J72
 );
-gguf_expert_mmq_jt_spec!(GgufExpertMmqJtQ4KJ72, crate::family::gguf::EXPERT_MMQ_JT_Q4K_J72);
-gguf_expert_mmq_jt_spec!(GgufExpertMmqJtIq4Xs, crate::family::gguf::EXPERT_MMQ_JT_IQ4XS);
+gguf_expert_mmq_jt_spec!(
+    GgufExpertMmqJtQ4KJ72,
+    crate::family::gguf::EXPERT_MMQ_JT_Q4K_J72
+);
+gguf_expert_mmq_jt_spec!(
+    GgufExpertMmqJtIq4Xs,
+    crate::family::gguf::EXPERT_MMQ_JT_IQ4XS
+);
 gguf_expert_mmq_jt_spec!(GgufExpertMmqJtQ4K, crate::family::gguf::EXPERT_MMQ_JT_Q4K);
-gguf_expert_mmq_jtb_spec!(GgufExpertMmqJtbIq4Xs, crate::family::gguf::EXPERT_MMQ_JTB_IQ4XS);
+gguf_expert_mmq_jtb_spec!(
+    GgufExpertMmqJtbIq4Xs,
+    crate::family::gguf::EXPERT_MMQ_JTB_IQ4XS
+);
 gguf_expert_mmq_jtb_spec!(GgufExpertMmqJtbQ4K, crate::family::gguf::EXPERT_MMQ_JTB_Q4K);
 gguf_expert_mmq_spec!(
     GgufExpertMmqIq4XsJ208,
     crate::family::gguf::EXPERT_MMQ_IQ4XS_J208
 );
-gguf_expert_mmq_spec!(GgufExpertMmqQ4KJ208, crate::family::gguf::EXPERT_MMQ_Q4K_J208);
+gguf_expert_mmq_spec!(
+    GgufExpertMmqQ4KJ208,
+    crate::family::gguf::EXPERT_MMQ_Q4K_J208
+);
 gguf_expert_mmq_spec!(
     GgufExpertMmqIq4XsJ72,
     crate::family::gguf::EXPERT_MMQ_IQ4XS_J72
@@ -1130,7 +1187,10 @@ gguf_expert_mmq_spec!(
     GgufExpertMmqIq4XsJ136,
     crate::family::gguf::EXPERT_MMQ_IQ4XS_J136
 );
-gguf_expert_mmq_spec!(GgufExpertMmqQ4KJ136, crate::family::gguf::EXPERT_MMQ_Q4K_J136);
+gguf_expert_mmq_spec!(
+    GgufExpertMmqQ4KJ136,
+    crate::family::gguf::EXPERT_MMQ_Q4K_J136
+);
 
 pub static GEMM_Q8_0: KernelMeta = meta_of::<GgufGemmQ8_0>();
 pub static GEMM_Q4K: KernelMeta = meta_of::<GgufGemmQ4K>();

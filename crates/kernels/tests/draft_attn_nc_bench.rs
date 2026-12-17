@@ -71,7 +71,7 @@ fn draft_attn_nc_bench() {
     let mut dkc = unsafe { stream.alloc::<u16>(pages * HKV * HD) }.unwrap();
     let mut dvc = unsafe { stream.alloc::<u16>(pages * HKV * HD) }.unwrap();
     let mut dkl = unsafe { stream.alloc::<f32>(1) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(8 * HQ * HD) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(8 * HQ * HD) }.unwrap();
     let q: Vec<u16> = (0..8 * HQ * HD)
         .map(|i| half::bf16::from_f32(((i % 37) as f32 / 37.0) - 0.5).to_bits())
         .collect();
@@ -105,7 +105,7 @@ fn draft_attn_nc_bench() {
             stream.memcpy_htod(&[kv_len], &mut dkl).unwrap();
             let (hq, hkv, hd, page, xx, ring) =
                 (HQ as i32, HKV as i32, HD as i32, PAGE as i32, 1i32, 0i32);
-            let mut l = || unsafe {
+            let l = || unsafe {
                 stream
                     .launch_builder(&f)
                     .arg(&qp)
@@ -143,9 +143,9 @@ fn draft_attn_nc_bench() {
             }
             let us = best * 1e6 / 50.0;
             // ── 分段版（partial + merge）同形状对比 + 容差对拍 ──
-            let mut dpart_ =
+            let dpart_ =
                 unsafe { stream.alloc::<f32>(8 * 48 * HKV * group * (HD + 2)) }.unwrap();
-            let mut dsp = unsafe { stream.alloc::<u16>(8 * HQ * HD) }.unwrap();
+            let dsp = unsafe { stream.alloc::<u16>(8 * HQ * HD) }.unwrap();
             let (pp_, _) = dpart_.device_ptr(&stream);
             let (spp, _) = dsp.device_ptr(&stream);
             for nsplit in [16i32, 32, 40] {
@@ -153,7 +153,7 @@ fn draft_attn_nc_bench() {
                 let nwarp2 = 8usize;
                 let smem2 = 2 * PAGE * HD * 2 + nwarp2 * (HD + 2) * 4;
                 let (tr, ns) = (t as i32, nsplit);
-                let mut l2 = || unsafe {
+                let l2 = || unsafe {
                     stream
                         .launch_builder(&f_sp)
                         .arg(&qp)

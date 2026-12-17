@@ -378,7 +378,7 @@ fn gdn_rec_geometry_sweep() {
         "geom(w×c×pf)", "grid", "T=1", "T=2", "T=5", "T=8", "逐位"
     );
     for g in geoms {
-        if VD % (g.warps * g.cols) != 0 {
+        if !VD.is_multiple_of(g.warps * g.cols) {
             println!("{:<12} 跳过（列不整除）", g.tag());
             continue;
         }
@@ -504,7 +504,7 @@ fn gdn_rec_micro_split() {
     let nf = n as u64;
     let two: u32 = 2;
 
-    let mut run = |name: &str,
+    let run = |name: &str,
                    fname: &str,
                    grid: (u32, u32, u32),
                    block: (u32, u32, u32),

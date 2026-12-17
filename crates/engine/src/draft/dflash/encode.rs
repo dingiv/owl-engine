@@ -263,7 +263,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         Ok(())
     }
 
-
     // ====================================================================
     // 取证探针(P1.5:仪表从 execute_decode 抽出;全部 probes 门控,
     // 正常路径零开销。TS 探针在声明层,见 model.rs last_hidden)

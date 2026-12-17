@@ -397,8 +397,7 @@ fn non_family_out_slot_is_last_tensor() {
             .params
             .iter()
             .rposition(|p| {
-                p.kind() == owl_kernels::spec::ParamKind::Tensor
-                    && !p.name.starts_with("dep")
+                p.kind() == owl_kernels::spec::ParamKind::Tensor && !p.name.starts_with("dep")
             })
             .unwrap_or_else(|| panic!("{}: 无张量槽", m.entry));
         assert_eq!(

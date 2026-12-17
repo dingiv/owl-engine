@@ -70,7 +70,11 @@ pub fn resolve_devices(par: &ParallelCfg, min_free_ratio: f64) -> Result<Devices
             owl_shared::log_info!(
                 "boot",
                 "选卡(mode=single, device={:?}):ordinal {} [{}|{}] {}",
-                par.device, picked[0].ordinal, picked[0].bdf, picked[0].name, picked[0].uuid
+                par.device,
+                picked[0].ordinal,
+                picked[0].bdf,
+                picked[0].name,
+                picked[0].uuid
             );
             Devices::new(vec![picked[0].ordinal], vec![picked[0].uuid.clone()])
         }
@@ -92,7 +96,11 @@ pub fn resolve_devices(par: &ParallelCfg, min_free_ratio: f64) -> Result<Devices
             owl_shared::log_info!(
                 "boot",
                 "选卡(pipeline 档, device={:?}):stage0 = ordinal {} → {};stage1 = ordinal {} → {}",
-                par.device, picked[0].ordinal, picked[0].uuid, picked[1].ordinal, picked[1].uuid
+                par.device,
+                picked[0].ordinal,
+                picked[0].uuid,
+                picked[1].ordinal,
+                picked[1].uuid
             );
             Devices::new(
                 picked.iter().map(|r| r.ordinal).collect(),

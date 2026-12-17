@@ -87,7 +87,11 @@ fn add_shared_silu_matches_chain() {
 
     let f_gemm = compile(&ctx, SRC_GEMM, "owl_dense_gemm_w4a16_g32_add_shared_f16");
     let f_silu = compile(&ctx, SRC_SILU, "owl_silu_and_mul_merged_f16");
-    let f_fold = compile(&ctx, SRC_GEMM, "owl_dense_gemm_w4a16_g32_add_shared_silu_f16");
+    let f_fold = compile(
+        &ctx,
+        SRC_GEMM,
+        "owl_dense_gemm_w4a16_g32_add_shared_silu_f16",
+    );
 
     // A：gate_up 打包输出 [N, 2*COLS]（gate 半区在前）
     let both = f16s(N * 2 * COLS, 0x2222);
@@ -111,9 +115,9 @@ fn add_shared_silu_matches_chain() {
     let mut d_zp = alloc_u(&zp);
     let mut d_routed = alloc_h(&routed);
     let mut d_sg = alloc_f(&sg);
-    let mut d_a = unsafe { stream.alloc::<u16>(N * COLS) }.unwrap(); // 旧链的 silu 输出
-    let mut d_chain = unsafe { stream.alloc::<u16>(N * ROWS) }.unwrap();
-    let mut d_fold = unsafe { stream.alloc::<u16>(N * ROWS) }.unwrap();
+    let d_a = unsafe { stream.alloc::<u16>(N * COLS) }.unwrap(); // 旧链的 silu 输出
+    let d_chain = unsafe { stream.alloc::<u16>(N * ROWS) }.unwrap();
+    let d_fold = unsafe { stream.alloc::<u16>(N * ROWS) }.unwrap();
     stream.memcpy_htod(&both, &mut d_both).unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&s, &mut d_s).unwrap();
@@ -216,7 +220,10 @@ fn add_shared_silu_matches_chain() {
             }
         }
     }
-    eprintln!("[asg-silu] A 校验: silu 核 vs host 同式 差异 {a_bad}/{}", N * COLS);
+    eprintln!(
+        "[asg-silu] A 校验: silu 核 vs host 同式 差异 {a_bad}/{}",
+        N * COLS
+    );
 
     let mut ch = vec![0u16; N * ROWS];
     let mut fh = vec![0u16; N * ROWS];
@@ -224,11 +231,10 @@ fn add_shared_silu_matches_chain() {
     stream.memcpy_dtoh(&d_fold, &mut fh).unwrap();
     let nonzero = ch.iter().filter(|b| **b != 0).count();
     assert!(nonzero > N * ROWS / 4, "旧链输出几乎全零（{nonzero}）");
-    let diff = ch
-        .iter()
-        .zip(fh.iter())
-        .filter(|(a, b)| a != b)
-        .count();
+    let diff = ch.iter().zip(fh.iter()).filter(|(a, b)| a != b).count();
     assert_eq!(diff, 0, "A 现算 silu 与旧链有 {diff} 个字节差异");
-    eprintln!("[asg-silu] {N}×{ROWS}×{COLS} ✓ 逐字节相同（非零 {nonzero}/{})", N * ROWS);
+    eprintln!(
+        "[asg-silu] {N}×{ROWS}×{COLS} ✓ 逐字节相同（非零 {nonzero}/{})",
+        N * ROWS
+    );
 }

@@ -387,13 +387,13 @@ pub(crate) fn gguf_quant_gemm(
         }
     };
     let xq_row = k / 32 * crate::formats::gguf::Q8_1_BLOCK_BYTES; // q8_1 块 = half2 ds(2+2) + qs(32) = 36B
-    // **跨投影复用量化像**（2026-12-13；抄 Strata `hy4flash_gguf/mat.cu:79`）：
-    // decode 里 q/k/v 读同一份激活、gate/up 读同一份 —— 逐投影各量化一次是纯
-    // launch 税（实测 488 发/步 × 1.05 µs）。命中就不发射量化核，直接把同一个
-    // `xq` 节点挂给第二个消费者（DAG 多消费者 = 该块寿命被撑住）。
-    //
-    // 口径：只缓存 `m ≤ 16` 且 **无列序表**（tiled 臂的量化核带置换表，
-    // 键里没有表身份 ⇒ 不缓存；prefill 宽度大且一次性 ⇒ 不缓存）。
+                                                                  // **跨投影复用量化像**（2026-12-13；抄 Strata `hy4flash_gguf/mat.cu:79`）：
+                                                                  // decode 里 q/k/v 读同一份激活、gate/up 读同一份 —— 逐投影各量化一次是纯
+                                                                  // launch 税（实测 488 发/步 × 1.05 µs）。命中就不发射量化核，直接把同一个
+                                                                  // `xq` 节点挂给第二个消费者（DAG 多消费者 = 该块寿命被撑住）。
+                                                                  //
+                                                                  // 口径：只缓存 `m ≤ 16` 且 **无列序表**（tiled 臂的量化核带置换表，
+                                                                  // 键里没有表身份 ⇒ 不缓存；prefill 宽度大且一次性 ⇒ 不缓存）。
     let build_xq = || {
         let act_call = match col_index {
             // 槽序对位 `.cu`:tiled 变体把表插在 x 与输出之间
@@ -930,7 +930,7 @@ impl Linear {
     /// gu2 本身就是「m≤16 的 g32 GEMM」，只要 bank 在场就该能走 ⇒ 资格判据留在
     /// `gu2_eligible()` 的 `g32_bank_tensors()` 上。
     pub(crate) fn gu2_dims(&self) -> Option<(usize, usize)> {
-        if self.in_dim % 128 != 0 || self.out_dim % 64 != 0 {
+        if !self.in_dim.is_multiple_of(128) || !self.out_dim.is_multiple_of(64) {
             return None;
         }
         Some((self.out_dim, self.in_dim))
@@ -940,7 +940,7 @@ impl Linear {
         if self.dense_decode_arm != DenseDecodeArm::AllM {
             return None;
         }
-        if self.in_dim % 128 != 0 || self.out_dim % 64 != 0 {
+        if !self.in_dim.is_multiple_of(128) || !self.out_dim.is_multiple_of(64) {
             return None;
         }
         self.g32_bank_tensors()
@@ -1009,9 +1009,9 @@ impl Linear {
         m: usize,
     ) -> Option<(TensorOps, usize)> {
         if !(2..=8).contains(&m)
-            || self.out_dim % 32 != 0
-            || self.in_dim % 256 != 0
-            || (self.in_dim / 32) % 8 != 0
+            || !self.out_dim.is_multiple_of(32)
+            || !self.in_dim.is_multiple_of(256)
+            || !(self.in_dim / 32).is_multiple_of(8)
         {
             return None;
         }
@@ -1020,7 +1020,7 @@ impl Linear {
             return None;
         }
         let ksplit = if self.in_dim >= 8192 { 16 } else { 8 };
-        if self.in_dim % (ksplit * 256) != 0 {
+        if !self.in_dim.is_multiple_of(ksplit * 256) {
             return None;
         }
         let groups = self.in_dim / 32;
@@ -1040,6 +1040,7 @@ impl Linear {
     }
 
     /// **g32 split-K GEMM + reduce**（2026-12-11，小形状 Marlin 替代）。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     fn forward_g32_ksplit_banked(
         &self,
         q: &TensorOps,
@@ -1189,9 +1190,7 @@ impl Linear {
             }
             // **装载期 W4 g32**（2026-12-14；只服务 MTP 稠密件）：
             // 形状不满足 g32 bank 时**保持 f16**（并响亮记一条），不静默半量化。
-            QuantPlan::W4G32Derive if g32_derive_eligible(out_dim, in_dim) => {
-                lin.use_g32_derive()
-            }
+            QuantPlan::W4G32Derive if g32_derive_eligible(out_dim, in_dim) => lin.use_g32_derive(),
             QuantPlan::W4G32Derive => {
                 owl_shared::log_warn!(
                     "load",
@@ -2670,7 +2669,7 @@ mod tests {
                 use std::io::Write;
                 let dir = std::path::Path::new("/tmp/f3golden");
                 std::fs::create_dir_all(dir).expect("mkdir /tmp/f3golden");
-                let mut wf = |name: &str, vals: &[half::f16]| {
+                let wf = |name: &str, vals: &[half::f16]| {
                     let mut f = std::fs::File::create(dir.join(name)).expect("create");
                     for v in vals {
                         f.write_all(&v.to_le_bytes()).expect("write");
@@ -2991,7 +2990,10 @@ mod gguf_grp_tests {
     fn mmq2_cta_starved_threshold() {
         assert!(gguf_mmq2_cta_starved(4, 256), "hc_down_inject 必须判饥饿");
         assert!(gguf_mmq2_cta_starved(4, 512), "512/64 = 8 CTA 也饥饿");
-        assert!(!gguf_mmq2_cta_starved(4, 1024), "1024/64 = 16 CTA 恰好不饥饿");
+        assert!(
+            !gguf_mmq2_cta_starved(4, 1024),
+            "1024/64 = 16 CTA 恰好不饥饿"
+        );
         assert!(!gguf_mmq2_cta_starved(4, 2048));
         assert!(gguf_mmq2_cta_starved(1, 512), "m=1 也走同一条门(同一 I)");
         // m ≥ 16 走大 J、I=128，且是**权重复用**的预填档 ⇒ 不判饥饿

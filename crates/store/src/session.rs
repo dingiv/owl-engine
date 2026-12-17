@@ -39,7 +39,7 @@
 
 use owl_iface::contract::ModelError;
 
-use crate::{BlockClass, KvBlockStore, KvBlockConfig, PoolLayout, StoreCore};
+use crate::{BlockClass, KvBlockConfig, KvBlockStore, PoolLayout, StoreCore};
 
 mod boot;
 mod ingress;
@@ -512,10 +512,12 @@ impl Store {
             return Ok(None);
         }
         let tags = tags::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions);
-        let up = self
-            .core
-            .kv_blocks
-            .register_chain_owned_tagged(&s.tokens, &s.block_table, s.id, &tags)?;
+        let up = self.core.kv_blocks.register_chain_owned_tagged(
+            &s.tokens,
+            &s.block_table,
+            s.id,
+            &tags,
+        )?;
         Ok(Some(up))
     }
 
@@ -650,7 +652,9 @@ impl Store {
                 self.core.kv_blocks.touch_chains(&hit.hashes[..blocks]);
                 let snap_tier = self
                     .core
-                    .snapshot.state.locate(crate::SnapKey::at_boundary(hit.hashes[blocks - 1]));
+                    .snapshot
+                    .state
+                    .locate(crate::SnapKey::at_boundary(hit.hashes[blocks - 1]));
                 let kv_tier = if hit.slots.iter().any(|x| x.is_some()) {
                     Some(crate::Tier::Gpu)
                 } else {
@@ -1030,7 +1034,8 @@ impl Store {
         target: usize,
     ) -> Result<usize> {
         let s = self.sessions.session_mut(sid)?;
-        self.core.ensure_for_len(grant, &mut s.block_table, target)?;
+        self.core
+            .ensure_for_len(grant, &mut s.block_table, target)?;
         Ok(s.block_table.len())
     }
 
@@ -1084,7 +1089,11 @@ impl Store {
             a.summary(),
             v.ledger_device,
             v.ledger_slots_used,
-            if v.ledger_consistent { "自洽" } else { "**不自洽**" },
+            if v.ledger_consistent {
+                "自洽"
+            } else {
+                "**不自洽**"
+            },
             v.out_of_range,
             v.malformed,
             if v.hotspots_seen {
@@ -1224,7 +1233,11 @@ impl Store {
         // **两条链都尝试**：target 失败不许截断 MTP 归还；失败时把未动的表
         // 放回会话，保证下次 close/burn 还能重试（release_table 已做全量校验，
         // 失败时表内容不变）。
-        let target = self.core.kv_blocks.release_table(&mut table).map_err(ModelError::from);
+        let target = self
+            .core
+            .kv_blocks
+            .release_table(&mut table)
+            .map_err(ModelError::from);
         if target.is_err() {
             if let Some(s) = self.sessions.get_mut(id) {
                 s.block_table = table;

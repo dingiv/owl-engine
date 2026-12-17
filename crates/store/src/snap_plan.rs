@@ -684,7 +684,10 @@ mod tests {
             .map(|(at, _)| at)
             .collect();
         assert_eq!(hist.len(), 5, "cap=8，Tail=3 ⇒ History=5: {hist:?}");
-        assert!(hist.iter().all(|at| *at < 10 * PAGE), "History 不得侵入 Tail 段: {hist:?}");
+        assert!(
+            hist.iter().all(|at| *at < 10 * PAGE),
+            "History 不得侵入 Tail 段: {hist:?}"
+        );
         assert_eq!(hist.first().copied(), Some(PAGE), "History 首点覆盖");
         let max_gap = hist
             .windows(2)

@@ -10,7 +10,7 @@ use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
 use owl_store::{
     AdmissionPolicy, BlockClass, BudgetInputs, ChainHash, KvBlockConfig, PieceSpec, PoolLayout,
-    QueuePolicy, StoreCore, SnapDurability, SnapKey, SnapRole, StoreError, Tier,
+    QueuePolicy, SnapDurability, SnapKey, SnapRole, StoreCore, StoreError, Tier,
 };
 
 const ROW_BYTES: usize = 64; // 一条"行宽"(片步长)
@@ -118,7 +118,9 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     let k = key(7);
     seed(&mut face, &ps, 0, 0x11).await;
     let before = read_slot(&mut face, &ps, 0).await;
-    r.snapshot.state.register_snap(k, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
+    r.snapshot
+        .state
+        .register_snap(k, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Gpu));
     assert_eq!(r.snapshot.state.snaps_in_tier(Tier::Gpu), (1, SNAP_BYTES));
 
@@ -154,7 +156,9 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     //    回落"丢**新**快照" ⇒ 实测把整条链的旧边界挤死,部分前缀复用面 29%)。
     //    预算 = 一条 ⇒ 第二条装不下 ⇒ 逐最冷(此处只有 k2)后新条目落位。
     let k2 = key(8);
-    r.snapshot.state.register_snap(k2, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
+    r.snapshot
+        .state
+        .register_snap(k2, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
     let (p1, t1) = r.plan_snap_offload(k2, 3).expect("第一条");
     let c1 = face
         .swap(SwapDir::Out, &p1[0], Box::new(t1))
@@ -168,7 +172,9 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         "预算 = 一条 ⇒ 此刻宿主满"
     );
     let k3 = key(9);
-    r.snapshot.state.register_snap(k3, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
+    r.snapshot
+        .state
+        .register_snap(k3, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
     let (p3, t3) = r
         .plan_snap_offload(k3, 1)
         .expect("宿主满 ⇒ 逐最冷后应能下沉");
@@ -178,8 +184,16 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .expect("swap");
     r.commit_snap_offload(k3, owl_store::reclaim_slot_table(c3).expect("台"))
         .expect("落账");
-    assert_eq!(r.snapshot.state.locate(k2), None, "最冷条目 k2 应被逐(内容整体丢)");
-    assert_eq!(r.snapshot.state.locate(k3), Some(Tier::Host), "新条目应落宿主");
+    assert_eq!(
+        r.snapshot.state.locate(k2),
+        None,
+        "最冷条目 k2 应被逐(内容整体丢)"
+    );
+    assert_eq!(
+        r.snapshot.state.locate(k3),
+        Some(Tier::Host),
+        "新条目应落宿主"
+    );
     assert!(
         r.snapshot.host.evicted_bytes() >= SNAP_BYTES as u64,
         "逐出量应入账(观测面)"
@@ -210,7 +224,11 @@ async fn snap_host_shares_kv_host_pool() {
         r.snapshot.host.free_slots().expect("宿主空闲"),
         (1 << 20) / SNAP_BYTES
     );
-    assert_eq!(r.kv_blocks.host_budget_bytes(), 1 << 20, "两个账域共享同一总池");
+    assert_eq!(
+        r.kv_blocks.host_budget_bytes(),
+        1 << 20,
+        "两个账域共享同一总池"
+    );
 }
 
 /// ⑤ **生成段(Transient)快照不可下沉**:逐出即丢,不占宿主带宽。
@@ -228,8 +246,13 @@ async fn transient_snapshot_is_not_offloadable() {
     .expect("布局");
     let k = key(11);
     seed(&mut face, &ps, 0, 0x22).await;
-    r.snapshot.state.register_snap(k, SNAP_BYTES, Tier::Gpu, SnapDurability::Transient);
-    assert_eq!(r.snapshot.state.snap_durability(k), Some(SnapDurability::Transient));
+    r.snapshot
+        .state
+        .register_snap(k, SNAP_BYTES, Tier::Gpu, SnapDurability::Transient);
+    assert_eq!(
+        r.snapshot.state.snap_durability(k),
+        Some(SnapDurability::Transient)
+    );
     assert_eq!(r.snapshot.state.snaps_transient(), 1);
     // 宿主预算**充足**,但 Transient 一律拒(不是"装不下",是"不值得搬")
     let err = match r.plan_snap_offload(k, 0) {
@@ -237,11 +260,17 @@ async fn transient_snapshot_is_not_offloadable() {
         Err(e) => e,
     };
     assert!(matches!(err, StoreError::Invariant(_)), "得 {err:?}");
-    assert_eq!(r.snapshot.state.locate(k), Some(Tier::Gpu), "拒后层不动(零副作用)");
+    assert_eq!(
+        r.snapshot.state.locate(k),
+        Some(Tier::Gpu),
+        "拒后层不动(零副作用)"
+    );
     assert_eq!(r.snapshot.host.used_bytes(), 0, "宿主账不动");
     // 前缀段(Durable)同槽同预算 = 照旧可沉(证明拒的是档不是环境)
     let kd = key(12);
-    r.snapshot.state.register_snap(kd, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
+    r.snapshot
+        .state
+        .register_snap(kd, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
     r.plan_snap_offload(kd, 1).expect("Durable 可沉");
 }
 /// ⑥ **同名边界快照重拍不留幽灵**(2026-10-28 定谳)。
@@ -299,7 +328,11 @@ async fn recapture_drops_stale_host_copy() {
         .expect("重拍");
     assert_eq!(ghosts, 1, "应丢掉一份旧副本");
     assert!(ghost_path.is_none(), "本场景只有宿主副本，无盘路径");
-    assert_eq!(r.snapshot.host.used_bytes(), 0, "宿主账必须清零(否则是幽灵)");
+    assert_eq!(
+        r.snapshot.host.used_bytes(),
+        0,
+        "宿主账必须清零(否则是幽灵)"
+    );
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Gpu), "层账回到设备");
 
     // 再沉一次:病灶版在这里抛「已在宿主层」
@@ -361,7 +394,11 @@ async fn host_eviction_respects_snap_role_before_lru() {
         r.commit_snap_offload(k, owl_store::reclaim_slot_table(conn).expect("台"))
             .expect("下沉落账");
     }
-    assert_eq!(r.snapshot.host.free_slots().expect("宿主空闲"), 0, "宿主应已满");
+    assert_eq!(
+        r.snapshot.host.free_slots().expect("宿主空闲"),
+        0,
+        "宿主应已满"
+    );
 
     r.register_snap_captured(
         k_new,

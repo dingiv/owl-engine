@@ -61,7 +61,7 @@ pub(crate) struct FiniteStats {
 pub(crate) fn stats(raw: &[u8], dt: Dtype) -> FiniteStats {
     let esz = dt.size_bytes();
     let mut s = FiniteStats {
-        n: if esz == 0 { 0 } else { raw.len() / esz },
+        n: raw.len().checked_div(esz).unwrap_or(0),
         nonfinite: 0,
         min: f32::INFINITY,
         max: f32::NEG_INFINITY,
@@ -250,10 +250,7 @@ pub(crate) fn rows_line(tag: &str, raw: &[u8], dt: Dtype, row_elems: usize) -> S
                     } else {
                         half::bf16::from_le_bytes([c[0], c[1]]).to_f32()
                     };
-                    (
-                        !v.is_finite(),
-                        u64::from(u16::from_le_bytes([c[0], c[1]])),
-                    )
+                    (!v.is_finite(), u64::from(u16::from_le_bytes([c[0], c[1]])))
                 }
                 _ => (
                     !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite(),
@@ -269,7 +266,11 @@ pub(crate) fn rows_line(tag: &str, raw: &[u8], dt: Dtype, row_elems: usize) -> S
     let (mut nan, mut inf) = (0usize, 0usize);
     for (k, c) in bits.iter() {
         // f16/bf16: 尾数非 0 ⇒ NaN;f32 同理（用判断代替再解一遍）
-        let mant_mask = if dt.size_bytes() == 2 { 0x3ffu64 } else { 0x7f_ffff };
+        let mant_mask = if dt.size_bytes() == 2 {
+            0x3ffu64
+        } else {
+            0x7f_ffff
+        };
         if k & mant_mask != 0 {
             nan += c;
         } else {

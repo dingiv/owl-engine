@@ -305,8 +305,6 @@ pub(crate) struct BootCtx {
     pub(crate) seq: u64,
 }
 
-/// **压力信号**（store 自持的类型；这里只做别名，避免调用点全改）。
-pub(crate) use owl_store::PressureSignals;
 
 /// 生成相位 spec 档位（只用于 `generation_target_for` 的纯算式）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

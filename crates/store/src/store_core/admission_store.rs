@@ -140,5 +140,4 @@ impl AdmissionStore {
     pub fn set_bulk_drop_when_tier_full(&mut self, on: bool) {
         self.bulk_drop_when_tier_full = on;
     }
-
 }

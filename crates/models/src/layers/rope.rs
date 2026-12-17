@@ -309,6 +309,7 @@ impl Rope {
     /// `#[track_caller]`：越界案只能靠「哪一处调用给了短表/错位置」定位 ——
     /// 普查行里带**调用点文件:行**（施工单 §7.9 的 rope 越界）。
     #[track_caller]
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     fn rope_apply(
         &self,
         cos: &TensorOps,
@@ -333,7 +334,7 @@ impl Rope {
             return TensorOps::poisoned(
                 dt,
                 vec![tokens, heads * head_dim],
-                &format!(
+                format!(
                     "Rope: pos 行数 {pos_n} ≠ 启动行数 {tokens}（cos/sin 表 {} 行，half {}）—— \
                      行数不齐会让核读到越界位置",
                     cos.shape().first().copied().unwrap_or(0),
@@ -350,7 +351,7 @@ impl Rope {
             return TensorOps::poisoned(
                 dt,
                 vec![tokens, heads * head_dim],
-                &format!(
+                format!(
                     "Rope: cos 表宽 {table_half} ≠ rotary_dim/2 = {}（表 {:?}，tokens {tokens}，\
                      heads {heads}，head_dim {head_dim}）—— 步长不一致会越表尾",
                     self.rotary_dim / 2,
@@ -379,7 +380,7 @@ impl Rope {
                         return TensorOps::poisoned(
                             dt,
                             vec![tokens, heads * head_dim],
-                            &format!(
+                            format!(
                                 "Rope: 位置域 [{mn}, {mx}] 越出 cos/sin 表 {cos_rows} 行\
                                  （tokens {tokens}，half {}，表宽 {table_half}）——\
                                  核会按 p*half 越界读",
@@ -394,8 +395,8 @@ impl Rope {
         // "表行数 vs 可能的最大位置"判 —— 打出全部出现过的 rope 几何即可二分。
         {
             use std::sync::{Mutex, OnceLock};
-            static SEEN: OnceLock<Mutex<std::collections::HashSet<((usize, usize, usize), String)>>> =
-                OnceLock::new();
+            type SeenKey = ((usize, usize, usize), String);
+            static SEEN: OnceLock<Mutex<std::collections::HashSet<SeenKey>>> = OnceLock::new();
             let key = (
                 tokens,
                 self.rotary_dim / 2,
@@ -464,12 +465,6 @@ mod tests {
     use crate::tensor::Dtype;
     use crate::testkit::f32b;
 
-    /// **YaRN 频率混合门**(vLLM 同式;2026-10-20 长上下文冲击):
-    /// factor=1 ⇒ 与旧表逐位相同;factor=2 ⇒ 高频端(i=0, ramp=0)原频、
-    /// 低频端(i=half-1, ramp=1)减半,mscale = 0.1·ln2+1。
-    #[test]
-    // 结构性豁免(2026-11-02 clippy 清理):循环变量是**维度序**(多数组同索引 / 手工归约要显式序);zip 会藏住对应关系
-    #[allow(clippy::needless_range_loop)]
     /// **`Rope::clone` 必须共享 host 表**（2026-12-11）：草稿步每轮
     /// `boot.rope.clone()` 绕借用冲突；表长 = `max_pos × rotary_dim/2`
     /// （262k 档每张 67 MB）⇒ 深拷贝 = 每轮 134 MB memcpy。
@@ -493,13 +488,17 @@ mod tests {
         assert_eq!(s0, s1);
     }
 
+    /// **YaRN 频率混合门**(vLLM 同式;2026-10-20 长上下文冲击):
+    /// factor=1 ⇒ 与旧表逐位相同;factor=2 ⇒ 高频端(i=0, ramp=0)原频、
+    /// 低频端(i=half-1, ramp=1)减半,mscale = 0.1·ln2+1。
+    #[test]
     fn yarn_inv_freq_blends_extrapolation_and_interpolation() {
         let (rotary_dim, half, theta) = (64usize, 32usize, 1e7f32);
         let (base, ms) = yarn_inv_freq(rotary_dim, theta, None);
         assert_eq!(ms, 1.0, "无 YaRN:mscale=1");
-        for i in 0..half {
+        for (i, &got) in base.iter().enumerate().take(half) {
             let want = theta.powf(-(2.0 * i as f32) / rotary_dim as f32);
-            assert_eq!(base[i], want, "无 YaRN:原频率(i={i})");
+            assert_eq!(got, want, "无 YaRN:原频率(i={i})");
         }
         let yarn = YarnCfg {
             factor: 2.0,

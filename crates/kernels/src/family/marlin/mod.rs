@@ -391,6 +391,10 @@ pub unsafe fn gemm_v2_awq_raw(
 /// **HC down scale_silu epilogue**（2026-12-10，隔离版）：与
 /// [`gemm_v2_awq_raw`] 同契约，多一个 host `scale`；独立库/命名空间里的
 /// kernel 在最终 C 写回做 `f16(silu(f16(C*scale)))`。
+///
+/// # Safety
+/// 指针须指向合法且长度匹配布局契约的设备内存；workspace 须零初始化且长度
+/// ≥ [`v2_workspace_len(n)`]；`scale` 仅影响最终 epilogue 数值。
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn gemm_v2_awq_scale_silu_raw(
     a: *const u16,

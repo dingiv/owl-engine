@@ -1276,7 +1276,6 @@ pub trait DeviceClient: Send {
         bytes: usize,
         name: &str,
     ) -> impl Future<Output = Result<(Bytes, Vec<u8>), ModelError>> + Send {
-        let bytes = bytes;
         let name = name.to_string();
         async move {
             Err(ModelError::Msg(format!(
@@ -1304,7 +1303,10 @@ pub trait DeviceClient: Send {
 
     /// 归还对等块：**本端分配的**（真还给驱动）与**导入的别名**（只摘本地映射）都可传；
     /// 所有权只在本端分配的一侧（导入侧绝不释放对端的分配）。
-    fn peer_release(&mut self, ids: Vec<u64>) -> impl Future<Output = Result<(), ModelError>> + Send {
+    fn peer_release(
+        &mut self,
+        ids: Vec<u64>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
         async move {
             Err(ModelError::Msg(format!(
                 "peer_release: 本后端不支持跨卡对等映射（ids={ids:?}）"
@@ -1488,7 +1490,6 @@ pub trait DeviceClient: Send {
         self.upload_pinned_async(buf, dst, offset_bytes, len_bytes)
     }
 
-
     /// 块内分块写入(流式装载,2026-09-26):向已 alloc 的块在
     /// offset_elems 处写入 data —— 大张量 128MB 分块流式上传的执行面,
     /// 装载域主机在途只余单块。默认 = 不支持。
@@ -1500,9 +1501,7 @@ pub trait DeviceClient: Send {
     /// 写法（`write_chunk_on` / `htod` 小表）只发起不等待；由调用方在**下一个
     /// chunk 边界 / turn 边界**调本方法统一收，错误在收时响亮上抛。
     /// 缺省 = 无在飞写（其他后端）。
-    fn settle_pending_writes(
-        &mut self,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+    fn settle_pending_writes(&mut self) -> impl Future<Output = Result<(), ModelError>> + Send {
         async { Ok(()) }
     }
 
@@ -1659,10 +1658,7 @@ pub trait DeviceClient: Send {
     }
 
     /// **复合分配注销**（解绑 + 归还底层块）。默认 = 不支持。
-    fn free_layout(
-        &mut self,
-        _arena: u64,
-    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+    fn free_layout(&mut self, _arena: u64) -> impl Future<Output = Result<(), ModelError>> + Send {
         async { Err(ModelError::Msg("free_layout: 此后端未实现".into())) }
     }
 
@@ -1813,7 +1809,9 @@ pub trait DeviceClient: Send {
     /// 用途 = 让 [`UpStream`] 跨流依赖律的**兜底面真的生效**成为可断言事实
     /// （门：`crates/backends/cuda/tests/stream_order_gate.rs`）——
     /// 否则这类"偶尔坏"的竞态只能靠运气复现。
-    fn stream_order_stats(&mut self) -> impl Future<Output = Result<(u64, u64), ModelError>> + Send {
+    fn stream_order_stats(
+        &mut self,
+    ) -> impl Future<Output = Result<(u64, u64), ModelError>> + Send {
         async { Err(ModelError::Msg("stream_order_stats: 此后端未实现".into())) }
     }
 

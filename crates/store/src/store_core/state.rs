@@ -75,7 +75,8 @@ impl StoreCore {
         }
         let cands: Vec<EvictCandidate> = self
             .snapshot
-            .state.evict_candidates(protect)
+            .state
+            .evict_candidates(protect)
             .into_iter()
             .filter(|c| {
                 c.tier == Tier::Host
@@ -268,7 +269,9 @@ impl StoreCore {
             .state
             .snapshot_tiers()
             .into_iter()
-            .filter(|(key, _)| matches!(self.carrier_of(key.boundary()), Err(StoreError::Unknown(_))))
+            .filter(|(key, _)| {
+                matches!(self.carrier_of(key.boundary()), Err(StoreError::Unknown(_)))
+            })
             .collect()
     }
 
@@ -893,10 +896,6 @@ impl StoreCore {
         self.release_snap(crate::state::SnapHolder::Turn(turn), key)
     }
 
-
-
-
-
     /// **A5：快照三层账对账**（返回不一致项；空 = 干净）。
     pub fn check_snapshot_invariants(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -966,17 +965,15 @@ impl StoreCore {
             .into_iter()
             .filter(|c| c.tier == Tier::Gpu)
             .collect();
-        Ok(
-            crate::hooks::order_snap_victims_scoped(
-                self.gate.evict.as_ref(),
-                cands,
-                &self.snapshot.state,
-                active_sessions,
-            )?
-            .into_iter()
-            .filter_map(|c| c.snap)
-            .collect(),
-        )
+        Ok(crate::hooks::order_snap_victims_scoped(
+            self.gate.evict.as_ref(),
+            cands,
+            &self.snapshot.state,
+            active_sessions,
+        )?
+        .into_iter()
+        .filter_map(|c| c.snap)
+        .collect())
     }
 
     /// **唯一“下一个快照受害者”选择 API**：给定要恢复/捕获的 `key`、点保护键
@@ -1000,7 +997,10 @@ impl StoreCore {
 
     /// **注册状态快照域的设备布局**(boot 一次;§25.2):快照 = 一种"块"
     /// (槽 × 片),片 = 每个 (层,quad) 一行宽缓冲。
-    pub fn attach_snap_layout(&mut self, layout: crate::kv_block_store::PoolLayout) -> StoreResult<u64> {
+    pub fn attach_snap_layout(
+        &mut self,
+        layout: crate::kv_block_store::PoolLayout,
+    ) -> StoreResult<u64> {
         self.attach_snap_layout_with(layout, 0)
     }
 
@@ -1046,7 +1046,10 @@ impl StoreCore {
     }
 
     /// **注册 peer 快照布局**(TP;`world > 1` 必调;两 rank 的快照槽同形)。
-    pub fn attach_snap_layout_peer(&mut self, layout: crate::kv_block_store::PoolLayout) -> StoreResult<u64> {
+    pub fn attach_snap_layout_peer(
+        &mut self,
+        layout: crate::kv_block_store::PoolLayout,
+    ) -> StoreResult<u64> {
         let got = layout.slot_bytes();
         if got != self.snapshot.bytes {
             return Err(StoreError::Invariant(format!(

@@ -8,7 +8,9 @@
 //! 跑法：`CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=81:00.0 cargo test --release \
 //!   -p owl-cuda --test h2d_big_probe -- --nocapture --ignored`
 
-use owl_cuda::{test_device_ordinal, DeviceClient as _, DeviceSelector, Dtype, GpuClient, GpuServer};
+use owl_cuda::{
+    test_device_ordinal, DeviceClient as _, DeviceSelector, Dtype, GpuClient, GpuServer,
+};
 use std::time::Instant;
 
 #[ignore = "bench: 大块 H2D 带宽（启动提速口径）"]

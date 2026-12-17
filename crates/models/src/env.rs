@@ -684,7 +684,9 @@ impl EnvProvider {
                 // `CUDA_ERROR_OUT_OF_MEMORY` ⇒ 单 rank 早退 ⇒ TP AR 失步。
                 // 预算 = 运行时余量的一半（[64MiB, 1GiB]；reserve=1024 ⇒ 283MiB）。
                 block_pool_bytes: {
-                    let runtime_mb = cfg.store.vram_activation_reserve
+                    let runtime_mb = cfg
+                        .store
+                        .vram_activation_reserve
                         .saturating_sub(owl_shared::config::POOL_GRAPH_WARMUP_RESERVE_MB);
                     let budget_mb = (runtime_mb / 2).clamp(64, 1024);
                     (budget_mb as usize) << 20

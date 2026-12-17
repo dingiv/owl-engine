@@ -71,6 +71,7 @@ fn f32s(len: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+#[allow(dead_code)] // so/o 只用于持有设备缓冲区生命周期
 struct Layer {
     q: CudaSlice<u16>,
     k: CudaSlice<u16>,
@@ -100,29 +101,29 @@ fn gdn_fold_layers_vs_4group() {
     let f_fold = compile(&ctx, &src, "owl_gdn_fold_layers_f16");
     let f_fold4 = compile(&ctx, &src, "owl_gdn_fold4_cols_f16");
 
-    let d_slots = stream.memcpy_stod(&[0.0f32]).unwrap();
-    let d_cu = stream.memcpy_stod(&[0.0f32, T as f32]).unwrap();
+    let d_slots = stream.clone_htod(&[0.0f32]).unwrap();
+    let d_cu = stream.clone_htod(&[0.0f32, T as f32]).unwrap();
 
     let mut layers: Vec<Layer> = Vec::with_capacity(N_LAYER);
     for gi in 0..N_LAYER {
         layers.push(Layer {
             q: stream
-                .memcpy_stod(&f16s(T * NK * KD, 0x100 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NK * KD, 0x100 + gi as u64, 0.5))
                 .unwrap(),
             k: stream
-                .memcpy_stod(&f16s(T * NK * KD, 0x200 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NK * KD, 0x200 + gi as u64, 0.5))
                 .unwrap(),
             v: stream
-                .memcpy_stod(&f16s(T * NV * VD, 0x300 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NV * VD, 0x300 + gi as u64, 0.5))
                 .unwrap(),
             g: stream
-                .memcpy_stod(&f16s(T * NV, 0x400 + gi as u64, 0.1))
+                .clone_htod(&f16s(T * NV, 0x400 + gi as u64, 0.1))
                 .unwrap(),
             b: stream
-                .memcpy_stod(&f16s(T * NV, 0x500 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NV, 0x500 + gi as u64, 0.5))
                 .unwrap(),
             st: stream
-                .memcpy_stod(&f32s(NV * KD * VD, 0x600 + gi as u64))
+                .clone_htod(&f32s(NV * KD * VD, 0x600 + gi as u64))
                 .unwrap(),
             so: stream.alloc_zeros::<f32>(NV * KD * VD).unwrap(),
             o: stream.alloc_zeros::<u16>(T * NV * VD).unwrap(),
@@ -285,7 +286,7 @@ fn gdn_fold_layers_vs_4group() {
             t[li * 16 + 14] = (o_p & 0xffff_ffff) as u32;
             t[li * 16 + 15] = (o_p >> 32) as u32;
         }
-        stream.memcpy_stod(&t).unwrap()
+        stream.clone_htod(&t).unwrap()
     };
     let tab_b = build_tab(&so_b, Some(&o_b));
     let tab_b2 = build_tab(&so_b, None);
@@ -335,11 +336,11 @@ fn gdn_fold_layers_vs_4group() {
     run_n(&tab_b);
     stream.synchronize().unwrap();
     for li in 0..N_LAYER {
-        let a_so = stream.memcpy_dtov(&so_a[li]).unwrap();
-        let b_so = stream.memcpy_dtov(&so_b[li]).unwrap();
+        let a_so = stream.clone_dtoh(&so_a[li]).unwrap();
+        let b_so = stream.clone_dtoh(&so_b[li]).unwrap();
         assert_eq!(a_so, b_so, "层 {li} state_out 逐字节不等");
-        let a_o = stream.memcpy_dtov(&o_a[li]).unwrap();
-        let b_o = stream.memcpy_dtov(&o_b[li]).unwrap();
+        let a_o = stream.clone_dtoh(&o_a[li]).unwrap();
+        let b_o = stream.clone_dtoh(&o_b[li]).unwrap();
         assert_eq!(a_o, b_o, "层 {li} out 逐字节不等");
     }
     eprintln!("[foldN] 逐字节门: 30 层 state_out + out 全等 (A1 == B1)");
@@ -349,8 +350,8 @@ fn gdn_fold_layers_vs_4group() {
     let mut max_ulp = 0i64;
     let mut max_abs = 0f32;
     for li in 0..N_LAYER {
-        let a = stream.memcpy_dtov(&so_a[li]).unwrap();
-        let c = stream.memcpy_dtov(&so_c[li]).unwrap();
+        let a = stream.clone_dtoh(&so_a[li]).unwrap();
+        let c = stream.clone_dtoh(&so_c[li]).unwrap();
         assert!(
             a.iter().any(|&x| x != 0.0),
             "层 {li} 参考态全零（台子坏了）"
@@ -371,7 +372,7 @@ fn gdn_fold_layers_vs_4group() {
 
     // ── 计时：L2 冲刷 + 300ms 暖机，7 取中位 ──
     let flush = vec![0u8; 96 << 20];
-    let mut d_flush = stream.memcpy_stod(&flush).unwrap();
+    let mut d_flush = stream.clone_htod(&flush).unwrap();
     let mut flush_l2 = || {
         stream.memcpy_htod(&flush, &mut d_flush).unwrap();
     };
@@ -419,7 +420,7 @@ fn gdn_fold_layers_vs_4group() {
     let ms_a2 = bench("A2: 8 发 × 4 层 列体", &mut || {
         run_group4_cols(&so_a, &o_a)
     });
-    let ms_b1 = bench("B1: 1 发 × 30 层（out）", &mut || run_n(&tab_b));
+    let _ms_b1 = bench("B1: 1 发 × 30 层（out）", &mut || run_n(&tab_b));
     let ms_b2 = bench("B2: 1 发 × 30 层（无 out）", &mut || run_n(&tab_b2));
     let ms_c = bench("C: 1 发 × 30 层 折叠体", &mut || run_fold(&tab_c));
 
@@ -449,29 +450,29 @@ fn gdn_rec_cols_vs_cols2() {
     let f_new = compile(&ctx, &src, "owl_gdn_recurrence_cols_f16");
     eprintln!("[cols] device = {}", ctx.name().unwrap_or_default());
 
-    let d_slots = stream.memcpy_stod(&[0.0f32]).unwrap();
-    let d_cu = stream.memcpy_stod(&[0.0f32, T as f32]).unwrap();
+    let d_slots = stream.clone_htod(&[0.0f32]).unwrap();
+    let d_cu = stream.clone_htod(&[0.0f32, T as f32]).unwrap();
 
     let mut layers: Vec<Layer> = Vec::with_capacity(N_LAYER);
     for gi in 0..N_LAYER {
         layers.push(Layer {
             q: stream
-                .memcpy_stod(&f16s(T * NK * KD, 0x700 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NK * KD, 0x700 + gi as u64, 0.5))
                 .unwrap(),
             k: stream
-                .memcpy_stod(&f16s(T * NK * KD, 0x800 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NK * KD, 0x800 + gi as u64, 0.5))
                 .unwrap(),
             v: stream
-                .memcpy_stod(&f16s(T * NV * VD, 0x900 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NV * VD, 0x900 + gi as u64, 0.5))
                 .unwrap(),
             g: stream
-                .memcpy_stod(&f16s(T * NV, 0xa00 + gi as u64, 0.1))
+                .clone_htod(&f16s(T * NV, 0xa00 + gi as u64, 0.1))
                 .unwrap(),
             b: stream
-                .memcpy_stod(&f16s(T * NV, 0xb00 + gi as u64, 0.5))
+                .clone_htod(&f16s(T * NV, 0xb00 + gi as u64, 0.5))
                 .unwrap(),
             st: stream
-                .memcpy_stod(&f32s(NV * KD * VD, 0xc00 + gi as u64))
+                .clone_htod(&f32s(NV * KD * VD, 0xc00 + gi as u64))
                 .unwrap(),
             so: stream.alloc_zeros::<f32>(NV * KD * VD).unwrap(),
             o: stream.alloc_zeros::<u16>(T * NV * VD).unwrap(),
@@ -522,7 +523,7 @@ fn gdn_rec_cols_vs_cols2() {
     };
 
     // 两档输出（写态 / 不写态）各一套
-    let mut parity = |ws: i32| {
+    let parity = |ws: i32| {
         let so_o: Vec<CudaSlice<f32>> = (0..N_LAYER)
             .map(|_| stream.alloc_zeros::<f32>(NV * KD * VD).unwrap())
             .collect();
@@ -544,8 +545,8 @@ fn gdn_rec_cols_vs_cols2() {
         let mut max_st = 0f32;
         let mut nz = 0usize;
         for li in 0..N_LAYER {
-            let a = stream.memcpy_dtov(&o_o[li]).unwrap();
-            let b = stream.memcpy_dtov(&o_n[li]).unwrap();
+            let a = stream.clone_dtoh(&o_o[li]).unwrap();
+            let b = stream.clone_dtoh(&o_n[li]).unwrap();
             nz += b.iter().filter(|&&x| x != 0).count();
             for (x, y) in a.iter().zip(b.iter()) {
                 let d =
@@ -555,8 +556,8 @@ fn gdn_rec_cols_vs_cols2() {
                 }
             }
             if ws != 0 {
-                let x = stream.memcpy_dtov(&so_o[li]).unwrap();
-                let y = stream.memcpy_dtov(&so_n[li]).unwrap();
+                let x = stream.clone_dtoh(&so_o[li]).unwrap();
+                let y = stream.clone_dtoh(&so_n[li]).unwrap();
                 for (p, q) in x.iter().zip(y.iter()) {
                     let d = (p - q).abs();
                     if d > max_st {
@@ -578,7 +579,7 @@ fn gdn_rec_cols_vs_cols2() {
 
     // 计时（30 发；写态档 = fold 形，不写态档 = verify 形）
     let flush = vec![0u8; 96 << 20];
-    let mut d_flush = stream.memcpy_stod(&flush).unwrap();
+    let mut d_flush = stream.clone_htod(&flush).unwrap();
     let bytes = N_LAYER
         * (T * NK * KD * 2 * 2
             + T * NV * VD * 2

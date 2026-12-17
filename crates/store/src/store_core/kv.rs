@@ -18,6 +18,7 @@ impl StoreCore {
     // KV 块账房跨域语义面（纯块账方法直接在 kv_blocks 子域暴露）
     // ---------------------------------------------------------------------
 
+    /// 查询块当前载体（合并宿主/磁盘口径后的对外结果）；不在账则报错。
     pub fn carrier_of(&self, chain: ChainHash) -> StoreResult<Carrier> {
         let c = self.kv_blocks.carrier_of(chain)?;
         if matches!(c, Carrier::Host)
@@ -141,8 +142,9 @@ impl StoreCore {
             // 设备槽已绑 = 内容在池（最热路径，零查表）。
             // 非设备格必须真的在 Host 或 Disk：账说 Host 但宿主表没有，
             // 就是旧盘池跨重启留下的幽灵；这里截掉，按 cache miss 重算。
-            let present =
-                hit.slots[idx].is_some() || self.kv_blocks.host_contains(h) || self.disk.kv_disk_contains(h);
+            let present = hit.slots[idx].is_some()
+                || self.kv_blocks.host_contains(h)
+                || self.disk.kv_disk_contains(h);
             if !present {
                 cut = Some(idx);
                 break;
@@ -389,7 +391,10 @@ impl StoreCore {
     /// “计划曾经乐观/滞后”的指纹，engine 据此打点）。
     ///
     /// 宿主关层（0）= 旧行为：直接 `Exhausted`，不静默降级。
-    pub fn plan_kv_offload(&mut self, tail: ChainHash) -> StoreResult<crate::kv_block_store::OutPlan> {
+    pub fn plan_kv_offload(
+        &mut self,
+        tail: ChainHash,
+    ) -> StoreResult<crate::kv_block_store::OutPlan> {
         match crate::kv_block_store::plan_offload(&mut self.kv_blocks, tail) {
             Ok(p) => Ok(p),
             Err(StoreError::Exhausted(why)) => {

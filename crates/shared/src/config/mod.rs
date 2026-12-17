@@ -2619,7 +2619,7 @@ pub struct ProbesCfg {
     /// `[mtp-step] ... dtoh=ok|err`。判据分叉（视频越界案必需，二者错因完全不同）：
     /// - 读**失败** ⇒ 前面的核已把流打傻（粘性错误），这次拷贝只是「票据」；
     /// - 读**成功** ⇒ 本次拷贝自己踩空（源/目标块的 VA 真有坏页）。
-    /// ⚠️ 每步多一次 D2H **+ 同步**（会改变时序 ⇒ 可能遮住竞态）；生产恒 false。
+    ///   ⚠️ 每步多一次 D2H **+ 同步**（会改变时序 ⇒ 可能遮住竞态）；生产恒 false。
     #[serde(default)]
     pub mtp_step_peek: bool,
     /// **深度阶梯的判定轨迹**（`[probes] ladder_trace`；只读 host 账，零 dtoh/sync）。
@@ -2678,8 +2678,8 @@ pub struct CudaCfg {
     /// 每次发射前对**实参做两道数值检查**（只告警、不拒绝；按 (核,实参位) 去重）：
     /// - `BlockSlice`：`byte_offset + elems·size ≤ 该块账长`（越块即点名）；
     /// - `U64`：值 ≥ 1 GiB ⇒ 很可能是"把地址/偏移当标量传"（过大量级）。
-    /// 动机 = 2026-12-15 越界案：死亡地址 `0xc9de10000` 越出所有活块 8 GiB，
-    /// 而 host 只把 id 与标量交给核 —— 标量面此前**完全没有数值审计**。
+    ///   动机 = 2026-12-15 越界案：死亡地址 `0xc9de10000` 越出所有活块 8 GiB，
+    ///   而 host 只把 id 与标量交给核 —— 标量面此前**完全没有数值审计**。
     #[serde(default)]
     pub arg_audit: bool,
     /// **默认池回收开关**（`cuMemPoolTrimTo(0)`；缺省 true）。
@@ -4064,12 +4064,10 @@ impl OwlConfig {
                 || par.tp_ar != TpArMode::StageReduce
                 || par.tp_comm != TpCommMode::P2p
             {
-                return Err(
-                    "[parallel] mode = pipeline 与 TP 面互斥：\
+                return Err("[parallel] mode = pipeline 与 TP 面互斥：\
                      tp_ar_f8/tp_vocab_split/tp_ar/tp_comm 必须保持缺省\
                      （层切不切张量、无 all-reduce）"
-                        .into(),
-                );
+                    .into());
             }
             if let LayerSplit::At(at) = &par.layer_split {
                 if at.len() > 1 {
@@ -4322,7 +4320,7 @@ impl OwlConfig {
                         .to_string(),
                 );
             }
-            if self.store.moe.cpu_bridge_max > 0 && self.store.moe.cpu_bridge_max > 16 * 32 {
+            if self.store.moe.cpu_bridge_max > 16 * 32 {
                 return Err(format!(
                     "[store.moe] cpu_bridge_max = {} 超过 16*32 上限",
                     self.store.moe.cpu_bridge_max
@@ -5217,8 +5215,7 @@ mod mtp_head_rows_tests {
         let c = OwlConfig::from_toml_str("[spec]\nmtp_head_rows = 32768\n").expect("解析");
         assert_eq!(c.spec.mtp_head_rows, 32_768);
         // 负值/非整数 = 拒（serde 的 usize）
-        let e = OwlConfig::from_toml_str("[spec]\nmtp_head_rows = -1\n")
-            .expect_err("负值必须拒");
+        let e = OwlConfig::from_toml_str("[spec]\nmtp_head_rows = -1\n").expect_err("负值必须拒");
         assert!(e.contains("mtp_head_rows"), "拒语应点名键: {e}");
     }
 }
@@ -5736,7 +5733,10 @@ mod pipeline_cfg_tests {
     #[test]
     fn layer_split_parses_strictly() {
         assert_eq!("auto".parse::<LayerSplit>().unwrap(), LayerSplit::Auto);
-        assert_eq!("20".parse::<LayerSplit>().unwrap(), LayerSplit::At(vec![20]));
+        assert_eq!(
+            "20".parse::<LayerSplit>().unwrap(),
+            LayerSplit::At(vec![20])
+        );
         assert_eq!(
             "18,31".parse::<LayerSplit>().unwrap(),
             LayerSplit::At(vec![18, 31])

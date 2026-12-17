@@ -689,8 +689,9 @@ impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
                     },
                 })
                 .collect();
-            self.memory.bank.moe_audit_record(
-                owl_store::MoeAuditSample {
+            self.memory
+                .bank
+                .moe_audit_record(owl_store::MoeAuditSample {
                     turn,
                     step: 0,
                     layer,
@@ -698,8 +699,7 @@ impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
                     hot: stat.hotspots().to_vec(),
                     evict_total: stat.evict_total(),
                     evict_ring,
-                },
-            );
+                });
         }
         if let Some(rep) = self.memory.bank.moe_audit_report() {
             owl_shared::log_info!("moe-audit", "turn {turn}: {rep}");

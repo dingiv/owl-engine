@@ -9,7 +9,7 @@
 //!    -p owl-kernels --test gdn_gates_gate -- --nocapture`
 //! （OWL_TEST_DEVICE 是 CUDA 数字序号；models 侧门才用 BDF）
 
-use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
 const SRC_GATING: &str = include_str!("../cu/gdn/gdn_gating.cu");
@@ -68,17 +68,17 @@ fn run_case(heads: usize, tokens: usize, seed: u64) {
     let f_packed = compile(&ctx, SRC_GATING, "owl_gdn_gates_packed_f16");
     let f_sig = compile(&ctx, SRC_SIGMOID, "owl_sigmoid_f16");
 
-    let d = |v: &[u16]| stream.memcpy_stod(v).expect("htod");
+    let d = |v: &[u16]| stream.clone_htod(v).expect("htod");
     let d_log = d(&a_log);
     let d_dt = d(&dt_bias);
     let d_a = d(&a);
     let d_b = d(&b);
     let mut d_g_ref = stream.alloc_zeros::<u16>(total).expect("alloc");
-    let mut d_beta_ref = stream.alloc_zeros::<u16>(total).expect("alloc");
+    let _d_beta_ref = stream.alloc_zeros::<u16>(total).expect("alloc");
     let mut d_g_new = stream.alloc_zeros::<u16>(total).expect("alloc");
     let mut d_beta_new = stream.alloc_zeros::<u16>(total).expect("alloc");
     let zero = vec![0u16; total];
-    let mut d_sig = stream.memcpy_stod(&zero).expect("sig out");
+    let mut d_sig = stream.clone_htod(&zero).expect("sig out");
     // **打包档**：模拟 `GemvDual` 的 `ba [T, 2H]`（前半 = b、后半 = a），
     // 打包 gates 必须产出与"两次 narrow + 合发"完全相同的 g/beta。
     let mut ba_host = vec![0u16; tokens * 2 * heads];
@@ -88,7 +88,7 @@ fn run_case(heads: usize, tokens: usize, seed: u64) {
             ba_host[t * 2 * heads + heads + h] = a[t * heads + h];
         }
     }
-    let d_ba = stream.memcpy_stod(&ba_host).expect("ba htod");
+    let d_ba = stream.clone_htod(&ba_host).expect("ba htod");
     let mut d_g_pk = stream.alloc_zeros::<u16>(total).expect("alloc");
     let mut d_beta_pk = stream.alloc_zeros::<u16>(total).expect("alloc");
 
@@ -144,10 +144,10 @@ fn run_case(heads: usize, tokens: usize, seed: u64) {
     }
     stream.synchronize().expect("sync");
 
-    let g_ref = stream.memcpy_dtov(&d_g_ref).expect("dtoh g ref");
-    let g_new = stream.memcpy_dtov(&d_g_new).expect("dtoh g new");
-    let beta_ref = stream.memcpy_dtov(&d_sig).expect("dtoh beta ref");
-    let beta_new = stream.memcpy_dtov(&d_beta_new).expect("dtoh beta new");
+    let g_ref = stream.clone_dtoh(&d_g_ref).expect("dtoh g ref");
+    let g_new = stream.clone_dtoh(&d_g_new).expect("dtoh g new");
+    let beta_ref = stream.clone_dtoh(&d_sig).expect("dtoh beta ref");
+    let beta_new = stream.clone_dtoh(&d_beta_new).expect("dtoh beta new");
     assert_eq!(
         g_ref, g_new,
         "g 臂不是逐字节相同（heads={heads} tokens={tokens}）"
@@ -160,8 +160,8 @@ fn run_case(heads: usize, tokens: usize, seed: u64) {
     assert!(g_new.iter().any(|v| *v != 0), "g 全 0");
     assert!(beta_new.iter().any(|v| *v != 0), "beta 全 0");
     // 打包档必须与合发档逐字节相同（同一算术、不同输入布局）
-    let g_pk = stream.memcpy_dtov(&d_g_pk).expect("dtoh g pk");
-    let beta_pk = stream.memcpy_dtov(&d_beta_pk).expect("dtoh beta pk");
+    let g_pk = stream.clone_dtoh(&d_g_pk).expect("dtoh g pk");
+    let beta_pk = stream.clone_dtoh(&d_beta_pk).expect("dtoh beta pk");
     assert_eq!(
         g_new, g_pk,
         "打包档 g 与合发档不是逐字节相同（heads={heads} tokens={tokens}）"

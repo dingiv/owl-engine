@@ -473,7 +473,7 @@ fn fi_window_matches_host() {
     let only = owl_shared::env_reader::parse::<usize>("FI_WIN_ONLY");
     let cases: Vec<&Case> = CASES
         .iter()
-        .filter(|c| only.map_or(true, |v| v == c.ctx))
+        .filter(|c| only.is_none_or(|v| v == c.ctx))
         .collect();
     assert!(!cases.is_empty(), "FI_WIN_ONLY 过滤后无用例");
     for c in cases {

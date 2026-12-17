@@ -68,7 +68,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         let page = self.device.page1();
         let prefix_cache = self.boot.cfg.knobs.prefix_cache;
         let snap_capacity = self.device.snap_capacity();
-        let mut protect = match protect_override {
+        let protect = match protect_override {
             Some(mut p) => {
                 self.memory.bank.augment_housekeeping_protect(
                     &mut p,
@@ -147,7 +147,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             let free_before = self.memory.bank.slots_free();
             let (n, freed) = self
                 .memory
-                .evict_cold_sessions(&mut self.device, &self.ingress, need.slots, 0)
+                .evict_cold_sessions(self.device, self.ingress, need.slots, 0)
                 .await;
             if n > 0 {
                 owl_shared::log_warn!(

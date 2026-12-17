@@ -190,9 +190,8 @@ pub async fn run<D: DeviceClient>(
                     .copied()
                     .filter(|t| !live.contains(t) && seen_live.contains(t))
                     .filter(|t| {
-                        now.saturating_duration_since(
-                            *last_delivery.get(t).unwrap_or(&now),
-                        ) >= orphan_silent
+                        now.saturating_duration_since(*last_delivery.get(t).unwrap_or(&now))
+                            >= orphan_silent
                     })
                     .collect();
                 for t in orphans {

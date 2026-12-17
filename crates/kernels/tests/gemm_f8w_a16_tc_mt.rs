@@ -265,7 +265,7 @@ fn f8w_gemv_matches_cpu_reference() {
         use owl_kernels::contract::LaunchVal;
         let src = <owl_kernels::ops::elems::GemvF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
         // 这一档 pick 的 smem 非 0（正好验证宏传 smem 的修复）
-        owl_macros::launch_aot!(
+        let _ = owl_macros::launch_aot!(
             &mut res,
             exec,
             "owl_gemv_f8w_f16",

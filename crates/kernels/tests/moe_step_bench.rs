@@ -236,10 +236,5 @@ fn moe_layer_step_bench() {
                 dt * 1e3 * LAYERS as f64
             );
         }
-        drop(x);
-        drop(gu);
-        drop(act);
-        drop(ye);
-        drop(off);
     }
 }

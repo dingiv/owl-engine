@@ -116,8 +116,7 @@ pub enum SnapRole {
     Fork,
 }
 
-impl SnapRole {
-}
+impl SnapRole {}
 
 /// **快照准入策略**（2026-11-18 v4；纯账，不搬内容）。
 ///
@@ -820,7 +819,6 @@ impl StateStore {
         self.snaps.get(&key).is_some_and(|s| s.holders.len() >= 2)
     }
 
-
     /// `Sink::Drop` 是否允许：无主，或仅有一个软 holder（Session）。
     ///
     /// 单个软 holder 是缓存引用；force-drop 后 engine 的下一次
@@ -979,7 +977,6 @@ impl StateStore {
         self.snaps.remove(&key);
         Ok(bytes)
     }
-
 
     /// **缓存淘汰专用 force drop**（A2）：移除所有 holder 并返回它们。
     ///

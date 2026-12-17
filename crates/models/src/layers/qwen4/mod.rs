@@ -513,7 +513,6 @@ pub struct Qwen4Model {
     hidden: usize,
     hc: usize,
     vocab: usize,
-    ple_expected: bool,
     /// **本段首层的绝对层号**（PP；单卡/TP 恒 0）。键命名与 MTP 块号
     /// 都用 `layer_base + 局部下标`（裁层只裁 `layers`，键面仍是全量语法）。
     layer_base: usize,
@@ -617,7 +616,7 @@ impl Qwen4Model {
             Some(st) => (st.first, StageRole::Last),
         };
         let t = &cfg.text;
-        if t.gdn.num_key_heads == 0 || t.gdn.num_value_heads % t.gdn.num_key_heads != 0 {
+        if t.gdn.num_key_heads == 0 || !t.gdn.num_value_heads.is_multiple_of(t.gdn.num_key_heads) {
             return Err(ModelError::Msg(format!(
                 "Qwen4Model: GDN value heads {} 不能被 key heads {} 整除",
                 t.gdn.num_value_heads, t.gdn.num_key_heads
@@ -759,7 +758,6 @@ impl Qwen4Model {
             hidden: t.hidden_size,
             hc: t.hc_count,
             vocab: t.vocab_size,
-            ple_expected: enable_ple && (t.ple.is_some() || !t.ple_layer_ids.is_empty()),
             layer_base,
             role,
             ple,
@@ -883,7 +881,10 @@ impl Qwen4Model {
         } else {
             // 温和档实测：every=8/total=24 会让 K=128 **+1.37 ms、−4.6 点**；
             // every=16/total=2 是 −1.06 ms。所以 4×→8×、1/4→1/32 预算。
-            (cfg.every.saturating_mul(8).max(8), (cfg.swaps_total / 32).max(1))
+            (
+                cfg.every.saturating_mul(8).max(8),
+                (cfg.swaps_total / 32).max(1),
+            )
         };
         // **节奏闸**（`every > 0`）：每 `every` 次调用才真重排一次。
         // 调用方每个 decode/verify 轮后都打一拍（`Engine::moe_adapt_round`）⇒
@@ -986,8 +987,8 @@ impl Qwen4Model {
                 }
                 st.prev = hist.clone();
             }
-            let move_shape_ok = st.last_move.len() == hist.len()
-                && st.last_move.iter().all(|row| row.len() == e);
+            let move_shape_ok =
+                st.last_move.len() == hist.len() && st.last_move.iter().all(|row| row.len() == e);
             if !move_shape_ok {
                 st.last_move = vec![vec![0u32; e]; hist.len()];
             }
@@ -1191,10 +1192,9 @@ impl Qwen4Model {
             st.live = snaps.iter().map(|s| s.res_expert.clone()).collect();
             for (li, sws) in plans.iter().enumerate() {
                 for sw in sws {
-                    if let (Some(row), Some(hot)) = (
-                        st.last_move.get_mut(li),
-                        Some(sw.hot as usize),
-                    ) {
+                    if let (Some(row), Some(hot)) =
+                        (st.last_move.get_mut(li), Some(sw.hot as usize))
+                    {
                         if hot < row.len() {
                             row[hot] = now_round;
                         }
@@ -1397,7 +1397,8 @@ impl Qwen4Model {
     /// 与上一段末端逐位同源）。语义与 `forward_streams` 的唯一差别 =
     /// 起点：那边从 `ids` 查表 + 复制 4 条流，这边直接吃上一段的结果。
     pub fn forward_streams_from_hc(&self, hc: &[TensorOps], ctx: &ForwardCtx) -> Vec<TensorOps> {
-        self.forward_streams_ple_taps_from_hc(hc, ctx, ctx.ple, &[]).0
+        self.forward_streams_ple_taps_from_hc(hc, ctx, ctx.ple, &[])
+            .0
     }
 
     /// 4-stream 主干 + 可选 DFlash2 taps。
@@ -1520,7 +1521,7 @@ impl Qwen4Model {
                             TensorOps::poisoned(
                                 Dtype::F16,
                                 vec![ctx.tokens, self.hidden],
-                                format!("Qwen4Model: 传了 PLE 输入，但本模型没有 PLE 层"),
+                                "Qwen4Model: 传了 PLE 输入，但本模型没有 PLE 层".to_string(),
                             )
                         })
                         .collect(),
@@ -1591,10 +1592,15 @@ impl Qwen4Model {
     ///
     /// 与主干的 `attach_paged` 分开：MTP 的 bank 是**第二份**（不同前缀、1 层），
     /// 由引擎在 `attach_paged` 之后单独建、单独挂。
-    pub fn attach_mtp_paged(&mut self, rt: crate::layers::qwen4::moe::paged::PagedRuntime) -> Result<(), ModelError> {
-        let mtp = self.mtp.as_mut().ok_or_else(|| ModelError::Msg(
-            "Qwen4Model::attach_mtp_paged: 模型未建 MTP 头（装载时 ctx.mtp=false）".into(),
-        ))?;
+    pub fn attach_mtp_paged(
+        &mut self,
+        rt: crate::layers::qwen4::moe::paged::PagedRuntime,
+    ) -> Result<(), ModelError> {
+        let mtp = self.mtp.as_mut().ok_or_else(|| {
+            ModelError::Msg(
+                "Qwen4Model::attach_mtp_paged: 模型未建 MTP 头（装载时 ctx.mtp=false）".into(),
+            )
+        })?;
         mtp.attach_paged(rt)
     }
 
@@ -1721,9 +1727,7 @@ impl Qwen4Model {
                     .collect(),
             );
         }
-        let invalid = tap_ids
-            .iter()
-            .any(|id| *id >= self.layers.len())
+        let invalid = tap_ids.iter().any(|id| *id >= self.layers.len())
             || tap_ids.windows(2).any(|w| w[0] >= w[1]);
         if invalid {
             return (
@@ -1834,9 +1838,8 @@ impl CausalModel for Qwen4Model {
         let per: Vec<String> = [0usize, 13, 26, 39]
             .iter()
             .filter_map(|&l| {
-                pr.read_hit_counts_layer(l).map(|(h, m)| {
-                    format!("L{l}={:.0}%", h as f64 / (h + m) as f64 * 100.0)
-                })
+                pr.read_hit_counts_layer(l)
+                    .map(|(h, m)| format!("L{l}={:.0}%", h as f64 / (h + m) as f64 * 100.0))
             })
             .collect();
         if !per.is_empty() {
@@ -1936,8 +1939,8 @@ impl CausalModel for Qwen4Model {
         {
             let mut ideal_sum = 0.0f64;
             let mut ideal_layers = 0usize;
-            let mut gap_num = 0usize;   // 理想 top-K 里不在 placement 的个数
-            let mut gap_den = 0usize;   // 理想 top-K 总个数
+            let mut gap_num = 0usize; // 理想 top-K 里不在 placement 的个数
+            let mut gap_den = 0usize; // 理想 top-K 总个数
             let mut hot_miss_rows = 0u64; // 理想热点承接的路由条目里，我们判 miss 的那部分（近似：不在 placement 的条目）
             let mut all_rows = 0u64;
             for (li, row) in hist.iter().enumerate() {
@@ -1997,9 +2000,7 @@ impl CausalModel for Qwen4Model {
                 idx.sort_by_key(|&e| std::cmp::Reverse(row[e]));
                 let miss: Vec<String> = idx
                     .iter()
-                    .filter(|&&e| {
-                        row[e] != 0 && !place.is_some_and(|p| p.contains(&(e as u32)))
-                    })
+                    .filter(|&&e| row[e] != 0 && !place.is_some_and(|p| p.contains(&(e as u32))))
                     .take(4)
                     .map(|&e| format!("{e}:{}", row[e]))
                     .collect();
@@ -2263,11 +2264,95 @@ impl Loadable for Qwen4Model {
     }
 }
 
+/// **构造一层 Qwen4 解码层**（主干循环与 **MTP 层**共用；2026-12-13 W19）。
+///
+/// `layer` = 计划源的层号：主干 0..trunk-1，**MTP = `trunk_layers()`**
+/// （GGUF 里就是 `blk.{trunk}`；键面由 `gguf_name_of` 的逐层语法统一解析）。
+/// MTP 档传 `paged = None`（MTP 的 256 个路由专家**全驻留**，约 430 MiB，
+/// 不走 paged store —— 见施工单 §4.3"）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_decoder_layer(
+    t: &crate::formats::qwen4::Qwen4TextCfg,
+    kind: LayerKind,
+    layer: usize,
+    ls: crate::module::PlanSource<'_>,
+    moe: MoeSpec,
+    paged: Option<&paged::PagedSpec>,
+    gdn_options: GdnOptions,
+) -> Result<Qwen4DecoderLayer, ModelError> {
+    // HC 低秩件跟随主干计划（Uniform 档：quant=w4* ⇒ 稠密 W4A16/marlin g128；
+    // 形状 eligible ⇒ 每 token 从 640 MB 降到 160 MB）。
+    let attn_hc = HyperConnection::new_src(
+        crate::layers::qwen4::hyper::HyperRole::Attention,
+        Some(layer),
+        t.hc_count,
+        t.hidden_size,
+        t.hc_lowrank,
+        t.rms_norm_eps,
+        ls,
+    )
+    .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
+    let mlp_hc = HyperConnection::new_src(
+        crate::layers::qwen4::hyper::HyperRole::Mlp,
+        Some(layer),
+        t.hc_count,
+        t.hidden_size,
+        t.hc_lowrank,
+        t.rms_norm_eps,
+        ls,
+    )
+    .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
+    let mixer = match kind {
+        LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
+            t.gdn.num_key_heads,
+            t.gdn.key_head_dim,
+            t.gdn.num_value_heads,
+            t.gdn.value_head_dim,
+            t.hidden_size,
+            t.rms_norm_eps,
+            ls,
+            gdn_options,
+        )),
+        LayerKind::IndexedAttention => {
+            let idx_rotary = (t.qsa.head_dim as f32 * t.qsa.partial_rotary_factor).round() as usize;
+            let qsa_indexer = Qwen4QsaIndexerCfg {
+                heads: t.qsa.indexer_n_heads,
+                kv_heads: t.qsa.indexer_kv_heads,
+                dim: t.qsa.indexer_head_dim,
+                compress: t.qsa.indexer_compress_ratio,
+                budget: t.qsa.indexer_budget,
+                rotary_dim: idx_rotary,
+            };
+            Qwen4Mixer::Qsa(Qwen4Qsa::new_with_indexer(
+                t.qsa.num_heads,
+                t.qsa.num_kv_heads,
+                t.qsa.head_dim,
+                t.hidden_size,
+                t.rms_norm_eps,
+                ls,
+                Some(qsa_indexer),
+            )?)
+        }
+    };
+    // shared expert：**gate|up 拼一条 [2I, H] bank 单发 GEMM**
+    // （2026-12-08；收窄：`Mlp::new_merged` 只在 Uniform W4A16/AWQ 计划下真合并，
+    // 其余计划自行回落拆键）
+    let ffn = match paged {
+        // **Qwen4-35B-A3B 快速路**（2026-12-10）：MoE 层融合档只在这里开，
+        // 老路（MoeFusion::Off）保持给其它模型/回退用。
+        Some(ps) => {
+            FeedForward::moe_paged_merged(moe, ls, ps.clone()).with_moe_fusion(MoeFusion::Fused)
+        }
+        None => FeedForward::moe_merged(moe, ls).with_moe_fusion(MoeFusion::Fused),
+    };
+    Ok(Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::qwen4::hyper::{HyperConnection, HyperRole};
     use crate::layers::mlp::Mlp;
+    use crate::layers::qwen4::hyper::{HyperConnection, HyperRole};
     use crate::module::{QuantPlan, StepKind};
 
     fn dense_ffn(hidden: usize, inter: usize) -> FeedForward {
@@ -2540,88 +2625,4 @@ mod tests {
         assert_eq!(out.len(), 4);
         assert!(out.iter().all(|s| s.is_poisoned()));
     }
-}
-
-/// **构造一层 Qwen4 解码层**（主干循环与 **MTP 层**共用；2026-12-13 W19）。
-///
-/// `layer` = 计划源的层号：主干 0..trunk-1，**MTP = `trunk_layers()`**
-/// （GGUF 里就是 `blk.{trunk}`；键面由 `gguf_name_of` 的逐层语法统一解析）。
-/// MTP 档传 `paged = None`（MTP 的 256 个路由专家**全驻留**，约 430 MiB，
-/// 不走 paged store —— 见施工单 §4.3"）。
-#[allow(clippy::too_many_arguments)]
-pub fn build_decoder_layer(
-    t: &crate::formats::qwen4::Qwen4TextCfg,
-    kind: LayerKind,
-    layer: usize,
-    ls: crate::module::PlanSource<'_>,
-    moe: MoeSpec,
-    paged: Option<&paged::PagedSpec>,
-    gdn_options: GdnOptions,
-) -> Result<Qwen4DecoderLayer, ModelError> {
-    // HC 低秩件跟随主干计划（Uniform 档：quant=w4* ⇒ 稠密 W4A16/marlin g128；
-    // 形状 eligible ⇒ 每 token 从 640 MB 降到 160 MB）。
-    let attn_hc = HyperConnection::new_src(
-        crate::layers::qwen4::hyper::HyperRole::Attention,
-        Some(layer),
-        t.hc_count,
-        t.hidden_size,
-        t.hc_lowrank,
-        t.rms_norm_eps,
-        ls,
-    )
-    .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
-    let mlp_hc = HyperConnection::new_src(
-        crate::layers::qwen4::hyper::HyperRole::Mlp,
-        Some(layer),
-        t.hc_count,
-        t.hidden_size,
-        t.hc_lowrank,
-        t.rms_norm_eps,
-        ls,
-    )
-    .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
-    let mixer = match kind {
-        LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
-            t.gdn.num_key_heads,
-            t.gdn.key_head_dim,
-            t.gdn.num_value_heads,
-            t.gdn.value_head_dim,
-            t.hidden_size,
-            t.rms_norm_eps,
-            ls,
-            gdn_options,
-        )),
-        LayerKind::IndexedAttention => {
-            let idx_rotary =
-                (t.qsa.head_dim as f32 * t.qsa.partial_rotary_factor).round() as usize;
-            let qsa_indexer = Qwen4QsaIndexerCfg {
-                heads: t.qsa.indexer_n_heads,
-                kv_heads: t.qsa.indexer_kv_heads,
-                dim: t.qsa.indexer_head_dim,
-                compress: t.qsa.indexer_compress_ratio,
-                budget: t.qsa.indexer_budget,
-                rotary_dim: idx_rotary,
-            };
-            Qwen4Mixer::Qsa(Qwen4Qsa::new_with_indexer(
-                t.qsa.num_heads,
-                t.qsa.num_kv_heads,
-                t.qsa.head_dim,
-                t.hidden_size,
-                t.rms_norm_eps,
-                ls,
-                Some(qsa_indexer),
-            )?)
-        }
-    };
-    // shared expert：**gate|up 拼一条 [2I, H] bank 单发 GEMM**
-    // （2026-12-08；收窄：`Mlp::new_merged` 只在 Uniform W4A16/AWQ 计划下真合并，
-    // 其余计划自行回落拆键）
-    let ffn = match paged {
-        // **Qwen4-35B-A3B 快速路**（2026-12-10）：MoE 层融合档只在这里开，
-        // 老路（MoeFusion::Off）保持给其它模型/回退用。
-        Some(ps) => FeedForward::moe_paged_merged(moe, ls, ps.clone())
-            .with_moe_fusion(MoeFusion::Fused),
-        None => FeedForward::moe_merged(moe, ls).with_moe_fusion(MoeFusion::Fused),
-    };
-    Ok(Qwen4DecoderLayer::new(attn_hc, mixer, mlp_hc, ffn))
 }

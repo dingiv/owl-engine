@@ -50,7 +50,7 @@ fn hc_mix_gate_gate_and_bench() {
     const HC: usize = 4;
     let mut xn = unsafe { stream.alloc::<u16>(T * HC * H) }.unwrap();
     let mut up = unsafe { stream.alloc::<u16>(T * HC * H) }.unwrap();
-    let mut out = unsafe { stream.alloc::<u16>(T * H) }.unwrap();
+    let out = unsafe { stream.alloc::<u16>(T * H) }.unwrap();
     let xv: Vec<u16> = (0..T * HC * H)
         .map(|i| half::f16::from_f32(((i % 71) as f32 / 71.0) - 0.4).to_bits())
         .collect();
@@ -67,7 +67,7 @@ fn hc_mix_gate_gate_and_bench() {
     // 逐段版（新的生产形态）与整行版（旧形态 d0=0、单块）都要跑，且逐位相同
     for (tag, col, block) in [("列段512×4", 512usize, 128u32), ("整行(旧)", H, 128u32)] {
         let gx = (H.div_ceil(col)) as u32;
-        let mut l = || unsafe {
+        let l = || unsafe {
             stream
                 .launch_builder(&f)
                 .arg(&xp)

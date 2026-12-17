@@ -137,15 +137,15 @@ fn dense_multimat_vs_six_launches() {
         // 权重：nibble 行 [n, k/2] 字节（cudarc 按 u32 上传 ⇒ k/8 个 u32/行）
         let w = u32s(n * (k / 8), 0x2000 + i as u64);
         let s = f16s(n * groups, 0x3000 + i as u64, 0.02);
-        let z = u32s(((n + 7) / 8) * groups, 0x4000 + i as u64);
+        let z = u32s(n.div_ceil(8) * groups, 0x4000 + i as u64);
         mats.push(Mat {
             n,
             k,
             groups,
-            d_a: stream.memcpy_stod(&a).unwrap(),
-            d_w: stream.memcpy_stod(&w).unwrap(),
-            d_s: stream.memcpy_stod(&s).unwrap(),
-            d_z: stream.memcpy_stod(&z).unwrap(),
+            d_a: stream.clone_htod(&a).unwrap(),
+            d_w: stream.clone_htod(&w).unwrap(),
+            d_s: stream.clone_htod(&s).unwrap(),
+            d_z: stream.clone_htod(&z).unwrap(),
             d_y: stream.alloc_zeros::<u16>(m * n).unwrap(),
         });
     }
@@ -165,25 +165,25 @@ fn dense_multimat_vs_six_launches() {
         z_ptrs.push(pz);
         y_ptrs.push(py);
     }
-    let d_a_tab = stream.memcpy_stod(&a_ptrs).unwrap();
-    let d_w_tab = stream.memcpy_stod(&w_ptrs).unwrap();
-    let d_s_tab = stream.memcpy_stod(&s_ptrs).unwrap();
-    let d_z_tab = stream.memcpy_stod(&z_ptrs).unwrap();
-    let d_y_tab = stream.memcpy_stod(&y_ptrs).unwrap();
+    let d_a_tab = stream.clone_htod(&a_ptrs).unwrap();
+    let d_w_tab = stream.clone_htod(&w_ptrs).unwrap();
+    let d_s_tab = stream.clone_htod(&s_ptrs).unwrap();
+    let d_z_tab = stream.clone_htod(&z_ptrs).unwrap();
+    let d_y_tab = stream.clone_htod(&y_ptrs).unwrap();
     let n_tab: Vec<i32> = mats.iter().map(|_| m as i32).collect();
     let rows_tab: Vec<i32> = mats.iter().map(|x| x.n as i32).collect();
     let cols_tab: Vec<i32> = mats.iter().map(|x| x.k as i32).collect();
     let grp_tab: Vec<i32> = mats.iter().map(|x| x.groups as i32).collect();
     let (d_n, d_rows, d_cols, d_grp) = (
-        stream.memcpy_stod(&n_tab).unwrap(),
-        stream.memcpy_stod(&rows_tab).unwrap(),
-        stream.memcpy_stod(&cols_tab).unwrap(),
-        stream.memcpy_stod(&grp_tab).unwrap(),
+        stream.clone_htod(&n_tab).unwrap(),
+        stream.clone_htod(&rows_tab).unwrap(),
+        stream.clone_htod(&cols_tab).unwrap(),
+        stream.clone_htod(&grp_tab).unwrap(),
     );
 
     let total_bytes: usize = mats
         .iter()
-        .map(|x| x.n * (x.k / 2) + x.n * x.groups * 2 + ((x.n + 7) / 8) * x.groups * 4)
+        .map(|x| x.n * (x.k / 2) + x.n * x.groups * 2 + x.n.div_ceil(8) * x.groups * 4)
         .sum();
     eprintln!(
         "[multimat] 一层 GDN: 6 矩阵 / 权重+scale+zp = {:.2} MB",
@@ -213,7 +213,7 @@ fn dense_multimat_vs_six_launches() {
                     .launch(cfg)
                     .unwrap();
             }
-            out[i] = stream.memcpy_dtov(&mt.d_y).unwrap();
+            out[i] = stream.clone_dtoh(&mt.d_y).unwrap();
         }
     };
     // 逐矩阵基线（找慢形状；台子排障用）
@@ -248,7 +248,7 @@ fn dense_multimat_vs_six_launches() {
         }
         stream.synchronize().unwrap();
         let us = t.elapsed().as_secs_f64() * 1e6 / 20.0;
-        let bytes = mt.n * (mt.k / 2) + mt.n * mt.groups * 2 + ((mt.n + 7) / 8) * mt.groups * 4;
+        let bytes = mt.n * (mt.k / 2) + mt.n * mt.groups * 2 + mt.n.div_ceil(8) * mt.groups * 4;
         eprintln!(
             "[multimat]   矩阵{i} N={:5} K={:4}  {:6.1} us  {:6.1} GB/s",
             mt.n,
@@ -282,7 +282,7 @@ fn dense_multimat_vs_six_launches() {
                 .unwrap();
         }
         for (i, mt) in mats.iter().enumerate() {
-            out[i] = stream.memcpy_dtov(&mt.d_y).unwrap();
+            out[i] = stream.clone_dtoh(&mt.d_y).unwrap();
         }
     };
 
@@ -303,7 +303,7 @@ fn dense_multimat_vs_six_launches() {
 
     // L2 冲刷（≥ L2 的 4 倍；3090 Ti L2=6MB）
     let flush = vec![0u8; 64 << 20];
-    let mut d_flush = stream.memcpy_stod(&flush).unwrap();
+    let mut d_flush = stream.clone_htod(&flush).unwrap();
     let mut flush_l2 = || {
         stream.memcpy_htod(&flush, &mut d_flush).unwrap();
     };

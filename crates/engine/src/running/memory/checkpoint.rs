@@ -220,7 +220,8 @@ impl Memory {
             if freed >= need_bytes {
                 break;
             }
-            if protect_chain.contains(&key) || protect_sessions.contains(&self.bank.block_session(key))
+            if protect_chain.contains(&key)
+                || protect_sessions.contains(&self.bank.block_session(key))
             {
                 continue;
             }

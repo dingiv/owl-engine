@@ -29,7 +29,7 @@ fn compile_defs(
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         src,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             options: defs.iter().map(|d| format!("-D{d}")).collect(),
             ..Default::default()
@@ -96,7 +96,7 @@ fn moe_expert_down_dense_shapes() {
         let mut d_z = unsafe { stream.alloc::<u32>((rows.div_ceil(8) * groups).max(16)) }.unwrap();
         let mut d_rm = unsafe { stream.alloc::<u32>(8) }.unwrap();
         let mut d_sr = unsafe { stream.alloc::<f32>(8) }.unwrap();
-        let mut d_y = unsafe { stream.alloc::<u16>(8 * rows) }.unwrap();
+        let d_y = unsafe { stream.alloc::<u16>(8 * rows) }.unwrap();
         let w = vec![0xA5u8; rows * cols / 2];
         let sc = vec![half::bf16::from_f32(0.01).to_bits(); rows * groups];
         let z = vec![0x7070_7070u32; rows.div_ceil(8) * groups];
@@ -116,7 +116,7 @@ fn moe_expert_down_dense_shapes() {
         let (rmp, _) = d_rm.device_ptr(&stream);
         let (srp, _) = d_sr.device_ptr(&stream);
         let (yp, _) = d_y.device_ptr(&stream);
-        let mut launch = || unsafe {
+        let launch = || unsafe {
             stream
                 .launch_builder(&f)
                 .arg(&xp)
@@ -187,7 +187,7 @@ fn moe_expert_down_bench() {
     let mut d_z = unsafe { stream.alloc::<u32>(E * (H / 8) * groups) }.unwrap();
     let mut d_rmap = unsafe { stream.alloc::<u32>(64) }.unwrap();
     let mut d_src = unsafe { stream.alloc::<f32>(64) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(64 * H) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(64 * H) }.unwrap();
 
     let w: Vec<u8> = (0..E * H * (I / 2)).map(|i| (i as u8) ^ 0xA5).collect();
     let s: Vec<u16> = (0..E * H * groups)
@@ -555,7 +555,7 @@ fn moe_v2_gu_shape_probe() {
     let mut d_z = unsafe { stream.alloc::<u32>(z.len()) }.unwrap();
     let mut d_rm = unsafe { stream.alloc::<u32>(64) }.unwrap();
     let mut d_sr = unsafe { stream.alloc::<f32>(64) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(64 * ROWS) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(64 * ROWS) }.unwrap();
     stream.memcpy_htod(&x, &mut d_x).unwrap();
     stream.memcpy_htod(&off_h, &mut d_off).unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();

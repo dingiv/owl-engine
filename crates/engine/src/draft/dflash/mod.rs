@@ -136,8 +136,14 @@ impl Drafter for DFlash2Draft {
                 let gdn_slot = eng.ingress.active_turn()?.gdn_slot;
                 if eng.device.dev.graphs.dflash_for(gdn_slot).is_some() {
                     // 图态但没走两段式（例如 tail 轮）：一段式 = 发射 + 立刻收割
-                    eng.dflash_graph_round(m, plan.pos, spec.draft_pos, plan.anchor, lookup.as_ref())
-                        .await?
+                    eng.dflash_graph_round(
+                        m,
+                        plan.pos,
+                        spec.draft_pos,
+                        plan.anchor,
+                        lookup.as_ref(),
+                    )
+                    .await?
                 } else {
                     // eager：先把本轮 verify 的 taps 编进草稿 KV，再对 bonus 位出草稿
                     let taps = round::taps_of_verify(eng, plan.depth)?;

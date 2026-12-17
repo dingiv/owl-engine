@@ -15,8 +15,8 @@
 
 use crate::contract::Dtype;
 use crate::layers::attention::Attention;
-use crate::layers::qwen35::gdn::GatedDeltaNet;
 use crate::layers::mlp::{Mlp, MlpAct};
+use crate::layers::qwen35::gdn::GatedDeltaNet;
 use crate::layers::rmsnorm::RmsNorm;
 use crate::module::{ForwardCtx, Loadable, LoaderCtx, LoaderOps, Module, PlanSource};
 use crate::TensorOps;

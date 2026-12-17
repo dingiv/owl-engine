@@ -30,7 +30,7 @@ pub(crate) mod dflash;
 pub(crate) mod mtp;
 pub(crate) mod qwen4_mtp;
 
-pub(crate) use common::{AcceptOut, DraftOut, DraftPhase, DraftPending, DraftPlan, RoundSpec};
+pub(crate) use common::{AcceptOut, DraftOut, DraftPending, DraftPhase, DraftPlan, RoundSpec};
 
 use owl_iface::contract::DeviceClient;
 use owl_models::ModelError;
@@ -104,8 +104,7 @@ pub(crate) trait Drafter {
     ///
     /// M1 的 Qwen4-MTP 是空实现、且轮骨架还没接（M3 迁 DFlash 时接上）。
     #[allow(dead_code)]
-    async fn on_accept<D: DeviceClient>(&self, eng: &mut Engine<D>, acc: &AcceptOut)
-        -> Result<()>;
+    async fn on_accept<D: DeviceClient>(&self, eng: &mut Engine<D>, acc: &AcceptOut) -> Result<()>;
 }
 
 // ===========================================================================
@@ -187,11 +186,7 @@ impl Drafter for crate::spec_runtime::Drafter {
         }
     }
 
-    async fn on_accept<D: DeviceClient>(
-        &self,
-        eng: &mut Engine<D>,
-        acc: &AcceptOut,
-    ) -> Result<()> {
+    async fn on_accept<D: DeviceClient>(&self, eng: &mut Engine<D>, acc: &AcceptOut) -> Result<()> {
         match self {
             crate::spec_runtime::Drafter::Mtp(m) => m.on_accept(eng, acc).await,
             crate::spec_runtime::Drafter::Qwen4Mtp(q) => q.on_accept(eng, acc).await,

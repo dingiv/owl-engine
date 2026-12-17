@@ -104,14 +104,20 @@ fn gu_v3_pp_vs_v2() {
     stream.memcpy_htod(&zg, &mut d_zg).unwrap();
     let src_h: Vec<f32> = (0..TMAX).map(|i| i as f32).collect();
     stream.memcpy_htod(&src_h, &mut d_src).unwrap();
-    stream.memcpy_htod(&vec![0u16; TMAX * I], &mut d_y2).unwrap();
-    stream.memcpy_htod(&vec![0u16; TMAX * I], &mut d_y3).unwrap();
+    stream
+        .memcpy_htod(&vec![0u16; TMAX * I], &mut d_y2)
+        .unwrap();
+    stream
+        .memcpy_htod(&vec![0u16; TMAX * I], &mut d_y3)
+        .unwrap();
 
     let f2 = compile(&ctx, "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16");
     let f3 = compile(&ctx, "owl_moe_expert_gate_up_silu_w4a16_v3_gsrc_f16");
     let f4 = compile(&ctx, "owl_moe_expert_gate_up_silu_w4a16_v4_gsrc_f16");
     let mut d_y4 = unsafe { stream.alloc::<u16>(TMAX * I) }.unwrap();
-    stream.memcpy_htod(&vec![0u16; TMAX * I], &mut d_y4).unwrap();
+    stream
+        .memcpy_htod(&vec![0u16; TMAX * I], &mut d_y4)
+        .unwrap();
     let (y4p, _) = d_y4.device_ptr(&stream);
     let abl = ablate_sz(SRC);
     let f2a = compile_src(&ctx, &abl, "owl_moe_expert_gate_up_silu_w4a16_v2_gsrc_f16");
@@ -200,7 +206,7 @@ fn gu_v3_pp_vs_v2() {
         let diff = y2.iter().zip(&y3).filter(|(a, b)| a != b).count();
         let nz_cnt = y2.iter().filter(|v| **v != 0).count();
 
-        let mut bench = |f: &dyn Fn()| -> f64 {
+        let bench = |f: &dyn Fn()| -> f64 {
             for _ in 0..10 {
                 f();
             }
@@ -243,19 +249,43 @@ fn gu_v3_pp_vs_v2() {
                 .expect("launch v2 compact");
         };
         let run4 = || unsafe {
-            stream.launch_builder(&f4)
-                .arg(&xp).arg(&op).arg(&srp)
-                .arg(&wp).arg(&sp).arg(&zp).arg(&wp).arg(&sp).arg(&zp)
-                .arg(&nz).arg(&rows).arg(&cols).arg(&groups).arg(&e).arg(&y4p)
-                .launch(cfg).expect("launch v4");
+            stream
+                .launch_builder(&f4)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&srp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&nz)
+                .arg(&rows)
+                .arg(&cols)
+                .arg(&groups)
+                .arg(&e)
+                .arg(&y4p)
+                .launch(cfg)
+                .expect("launch v4");
         };
         let run2a = || unsafe {
             stream
                 .launch_builder(&f2a)
-                .arg(&xp).arg(&op).arg(&srp)
-                .arg(&wp).arg(&sp).arg(&zp)
-                .arg(&wp).arg(&sp).arg(&zp)
-                .arg(&nz).arg(&rows).arg(&cols).arg(&groups).arg(&e)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&srp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&nz)
+                .arg(&rows)
+                .arg(&cols)
+                .arg(&groups)
+                .arg(&e)
                 .arg(&y2p)
                 .launch(cfg)
                 .expect("launch v2-ablate-sz");
@@ -278,15 +308,32 @@ fn gu_v3_pp_vs_v2() {
         assert_eq!(diff4, 0, "v4 与 v2 不逐字节相同");
         let us2a = bench(&run2a);
         let run2b = || unsafe {
-            stream.launch_builder(&f2b)
-                .arg(&xp).arg(&op).arg(&srp)
-                .arg(&wp).arg(&sp).arg(&zp).arg(&wp).arg(&sp).arg(&zp)
-                .arg(&nz).arg(&rows).arg(&cols).arg(&groups).arg(&e).arg(&y2p)
-                .launch(cfg).expect("launch v2-ablate-up");
+            stream
+                .launch_builder(&f2b)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&srp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&nz)
+                .arg(&rows)
+                .arg(&cols)
+                .arg(&groups)
+                .arg(&e)
+                .arg(&y2p)
+                .launch(cfg)
+                .expect("launch v2-ablate-up");
         };
         let us2b = bench(&run2b);
-        eprintln!("[gu-pp] n={n} D={d}: 消融 砍掉 up 半支 {us2b:6.2} µs = {:5.1} GB/s | 相对 v2 {:.3}×",
-            bytes / (us2b * 1e-6) / 1e9, us2 / us2b);
+        eprintln!(
+            "[gu-pp] n={n} D={d}: 消融 砍掉 up 半支 {us2b:6.2} µs = {:5.1} GB/s | 相对 v2 {:.3}×",
+            bytes / (us2b * 1e-6) / 1e9,
+            us2 / us2b
+        );
         eprintln!(
             "[gu-pp] n={n} D={d}: 消融 scale/zp 地址固定 {us2a:6.2} µs = {:5.1} GB/s | 相对 v2 {:.3}×",
             bytes / (us2a * 1e-6) / 1e9,
@@ -298,20 +345,44 @@ fn gu_v3_pp_vs_v2() {
             bytes / (us2c * 1e-6) / 1e9,
             us2 / us2c
         );
-        let run4 = || unsafe {
-            stream.launch_builder(&f4)
-                .arg(&xp).arg(&op).arg(&srp)
-                .arg(&wp).arg(&sp).arg(&zp).arg(&wp).arg(&sp).arg(&zp)
-                .arg(&nz).arg(&rows).arg(&cols).arg(&groups).arg(&e).arg(&y4p)
-                .launch(cfg).expect("launch v4");
+        let _run4 = || unsafe {
+            stream
+                .launch_builder(&f4)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&srp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&nz)
+                .arg(&rows)
+                .arg(&cols)
+                .arg(&groups)
+                .arg(&e)
+                .arg(&y4p)
+                .launch(cfg)
+                .expect("launch v4");
         };
-        let run2a = || unsafe {
+        let _run2a = || unsafe {
             stream
                 .launch_builder(&f2a)
-                .arg(&xp).arg(&op).arg(&srp)
-                .arg(&wp).arg(&sp).arg(&zp)
-                .arg(&wp).arg(&sp).arg(&zp)
-                .arg(&nz).arg(&rows).arg(&cols).arg(&groups).arg(&e)
+                .arg(&xp)
+                .arg(&op)
+                .arg(&srp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zp)
+                .arg(&nz)
+                .arg(&rows)
+                .arg(&cols)
+                .arg(&groups)
+                .arg(&e)
                 .arg(&y2p)
                 .launch(cfg)
                 .expect("launch v2-ablate-sz");

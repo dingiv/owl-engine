@@ -220,7 +220,9 @@ impl Qwen4Cfg {
         // **每段必须至少含一层 QSA**（QSA 每 4 层一个 ⇒ 每段 ≥ 4 层）：
         // 否则该段没有注意力/KV/池，却仍要占一张卡 —— 是切点错误，不是可运行档。
         // 不拦会落到 `validate()` 的笼统「至少一层 QSA」，看不出是切点的问题。
-        if !t.layer_types.iter().any(|k| *k == LayerKind::IndexedAttention) {
+        if !t
+            .layer_types.contains(&LayerKind::IndexedAttention)
+        {
             return Err(ModelError::Msg(format!(
                 "Qwen4 staged: 区间 [{}, {}) 不含任何 QSA 层（QSA 每 4 层一个；每段至少 4 层）",
                 st.first,
@@ -229,7 +231,7 @@ impl Qwen4Cfg {
         }
         // PLE：1-based id ∈ (first, end] ⇒ 局部 id = id - first；否则清空。
         match t.ple_layer_ids.first().copied() {
-            Some(id) if id >= st.first + 1 && id <= st.end() => {
+            Some(id) if id > st.first && id <= st.end() => {
                 let local = id - st.first;
                 t.ple_layer_ids = vec![local];
                 if let Some(pc) = t.ple.as_mut() {
@@ -352,9 +354,7 @@ impl Qwen4Cfg {
             )));
         }
         if !t
-            .layer_types
-            .iter()
-            .any(|k| *k == LayerKind::IndexedAttention)
+            .layer_types.contains(&LayerKind::IndexedAttention)
         {
             return Err(ModelError::Msg("Qwen4: 至少一层 QSA".into()));
         }
@@ -376,7 +376,7 @@ impl Qwen4Cfg {
         if q.num_heads == 0 || q.num_kv_heads == 0 || q.head_dim == 0 {
             return Err(ModelError::Msg("Qwen4: QSA 形状必须 > 0".into()));
         }
-        if q.num_heads % q.num_kv_heads != 0 {
+        if !q.num_heads.is_multiple_of(q.num_kv_heads) {
             return Err(ModelError::Msg(format!(
                 "Qwen4: QSA heads {} 不能被 kv heads {} 整除",
                 q.num_heads, q.num_kv_heads
@@ -610,18 +610,6 @@ impl Qwen4Convention {
     /// 是否「字面 `mtp`」前缀（检查点目录档 = AWQ/safetensors 的 MTP 形态）
     pub fn is_literal_mtp(&self) -> bool {
         self.base == "mtp"
-    }
-
-    /// **MTP 层内键**（`mtp.layers.0.{sub}{local}{suffix}`）—— 与 `layer_key`
-    /// 同一套 `layer_parts` 规则，只换 base（检查点前缀是字面 `mtp.`）。
-    pub(crate) fn mtp_layer_key(local: &str) -> String {
-        let (sub, suffix) = Self::layer_parts(local);
-        format!("mtp.layers.0.{sub}{local}{suffix}")
-    }
-
-    /// **MTP 模块级键**（front/head：`mtp.{local}.weight`）。
-    pub(crate) fn mtp_module_key(local: &str) -> String {
-        format!("mtp.{local}.weight")
     }
 }
 
@@ -1040,9 +1028,7 @@ mod tests {
         // 越界
         assert!(cfg.staged(StageRange { first: 3, count: 2 }).is_err());
 
-        let tail = cfg
-            .staged(StageRange { first: 2, count: 2 })
-            .expect("尾段");
+        let tail = cfg.staged(StageRange { first: 2, count: 2 }).expect("尾段");
         assert_eq!(tail.text.num_hidden_layers, 2);
         assert_eq!(
             tail.text.layer_types,

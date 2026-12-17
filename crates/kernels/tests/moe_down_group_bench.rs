@@ -25,11 +25,18 @@ fn compile(ctx: &Arc<CudaContext>, src: &str, entry: &str) -> CudaFunction {
         },
     )
     .unwrap_or_else(|e| panic!("nvrtc {entry}: {e}"));
-    ctx.load_module(ptx).expect("mod").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("mod")
+        .load_function(entry)
+        .expect("fn")
 }
 
 fn cfg(gx: u32, gy: u32, block: u32, smem: u32) -> LaunchConfig {
-    LaunchConfig { grid_dim: (gx, gy, 1), block_dim: (block, 1, 1), shared_mem_bytes: smem }
+    LaunchConfig {
+        grid_dim: (gx, gy, 1),
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: smem,
+    }
 }
 
 #[test]
@@ -85,8 +92,8 @@ fn down_group_matches_and_beats_entry_parallel() {
     let mut doff = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
     let mut dx = unsafe { stream.alloc::<u16>(n * COLS) }.unwrap();
     let mut dsrc = unsafe { stream.alloc::<f32>(n) }.unwrap();
-    let mut dy_new = unsafe { stream.alloc::<u16>(n * ROWS) }.unwrap();
-    let mut dy_old = unsafe { stream.alloc::<u16>(n * ROWS) }.unwrap();
+    let dy_new = unsafe { stream.alloc::<u16>(n * ROWS) }.unwrap();
+    let dy_old = unsafe { stream.alloc::<u16>(n * ROWS) }.unwrap();
     stream.memcpy_htod(&w, &mut dw).unwrap();
     stream.memcpy_htod(&s, &mut ds).unwrap();
     stream.memcpy_htod(&zp, &mut dzp).unwrap();
@@ -108,19 +115,49 @@ fn down_group_matches_and_beats_entry_parallel() {
     let run_new = || unsafe {
         stream
             .launch_builder(&f_new)
-            .arg(&xp).arg(&offp).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei).arg(&rpw)
+            .arg(&xp)
+            .arg(&offp)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
+            .arg(&rpw)
             .arg(&ynp)
-            .launch(cfg((ROWS as u32).div_ceil(4), n as u32, 128, ((COLS + 16) * 4 * 2) as u32))
+            .launch(cfg(
+                (ROWS as u32).div_ceil(4),
+                n as u32,
+                128,
+                ((COLS + 16) * 4 * 2) as u32,
+            ))
             .expect("new");
     };
     let run_old = || unsafe {
         stream
             .launch_builder(&f_old)
-            .arg(&xp).arg(&offp).arg(&srcp).arg(&wp).arg(&sp).arg(&zp_)
-            .arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei).arg(&qsplit).arg(&rpw)
+            .arg(&xp)
+            .arg(&offp)
+            .arg(&srcp)
+            .arg(&wp)
+            .arg(&sp)
+            .arg(&zp_)
+            .arg(&ni)
+            .arg(&ri)
+            .arg(&ci)
+            .arg(&gi)
+            .arg(&ei)
+            .arg(&qsplit)
+            .arg(&rpw)
             .arg(&yop)
-            .launch(cfg((ROWS as u32).div_ceil(4), n as u32, 128, ((COLS + 16) * 2) as u32))
+            .launch(cfg(
+                (ROWS as u32).div_ceil(4),
+                n as u32,
+                128,
+                ((COLS + 16) * 2) as u32,
+            ))
             .expect("old");
     };
     for _ in 0..3 {
@@ -158,5 +195,9 @@ fn down_group_matches_and_beats_entry_parallel() {
     );
     assert!(nz > n * ROWS / 2, "输出大面积为 0，台子无效");
     assert_eq!(diff, 0, "分组版与逐 entry 版不是逐 bit 相同");
-    assert!(us_old / us_new >= 1.6, "加速 {:.2}× < 1.6× ⇒ 不接线", us_old / us_new);
+    assert!(
+        us_old / us_new >= 1.6,
+        "加速 {:.2}× < 1.6× ⇒ 不接线",
+        us_old / us_new
+    );
 }

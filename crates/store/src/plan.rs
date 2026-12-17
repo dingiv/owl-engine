@@ -829,7 +829,15 @@ mod vram_closure_tests {
             gdn_row_bytes: 0,
             gdn_slots: 0,
         };
-        MemoryPlan::new(0, card, fixed, pool, TierPlan::default(), PlanPolicy::default()).expect("plan")
+        MemoryPlan::new(
+            0,
+            card,
+            fixed,
+            pool,
+            TierPlan::default(),
+            PlanPolicy::default(),
+        )
+        .expect("plan")
     }
 
     /// **闭合门（两侧）**：少算（未登记资源）与多算（重复/估算过大）都必须拒。
@@ -845,10 +853,14 @@ mod vram_closure_tests {
         assert_eq!(c.overcount_bytes, 0);
         assert_eq!(c.reserve_bytes, 1 << 20, "reserve 只是计划余量，不进闭合");
         // **少算**：多出 4 MiB 没登记
-        let e = p.close(committed + (4 << 20), 2 << 20).expect_err("未登记资源必须拒");
+        let e = p
+            .close(committed + (4 << 20), 2 << 20)
+            .expect_err("未登记资源必须拒");
         assert!(format!("{e}").contains("少算"), "{e}");
         // **多算**：账上比实际大 4 MiB
-        let e = p.close(committed - (4 << 20), 2 << 20).expect_err("多算必须拒");
+        let e = p
+            .close(committed - (4 << 20), 2 << 20)
+            .expect_err("多算必须拒");
         assert!(format!("{e}").contains("多算"), "{e}");
         // 界内的小偏差放行（context/分配器余量在界内是允许的）
         let c = p.close(committed + (1 << 20), 2 << 20).expect("界内应放行");

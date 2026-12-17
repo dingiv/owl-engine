@@ -223,7 +223,6 @@ impl KvStore {
         self.pool.free()
     }
 
-
     /// 覆盖 `target_len` token 的块表长度。
     fn blocks_for(&self, target_len: usize) -> usize {
         target_len.div_ceil(self.block_tokens)
@@ -320,7 +319,6 @@ impl KvStore {
         e.slot
             .ok_or_else(|| StoreError::Invariant(format!("块 {chain:?} 无设备绑定(已在 host 层)")))
     }
-
 
     /// 某槽当前引用数(驱逐前置检查用)。
     pub fn slot_refs(&self, slot: u32) -> u32 {
@@ -876,7 +874,6 @@ impl KvStore {
             })
             .collect()
     }
-
 
     /// **标记条目在宿主层**(S6:KP 账域的盘层搬运用):摘掉设备绑定(**槽还池**),
     /// 条目留在树里(`locate` 从此归 `Tier::Host`)。返回原绑定槽(若有)。
@@ -1902,12 +1899,7 @@ mod tests {
         let mut ta = Vec::new();
         m.ensure_for_len(&mut ta, 64).expect("A 建链");
         m.register_chain(&a, &ta).expect("A 登记");
-        let ta_hashes: Vec<ChainHash> = m
-            .match_prefix(&a)
-            .blocks
-            .iter()
-            .map(|b| b.chain)
-            .collect();
+        let ta_hashes: Vec<ChainHash> = m.match_prefix(&a).blocks.iter().map(|b| b.chain).collect();
         let tail_a = *ta_hashes.last().expect("A 尾");
         assert!(m.slot_refs(m.bound_slot(tail_a).expect("绑定")) > 1);
 
@@ -1933,5 +1925,4 @@ mod tests {
             "refs 归 1 后，最老的 A 尾应可被正常淘汰"
         );
     }
-
 }

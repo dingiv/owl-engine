@@ -83,6 +83,7 @@ impl LogitDump {
     }
 
     /// 追加一行。`top` 必须已按值降序（由本模块的 topk_* 产出）。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub(crate) fn record(
         &self,
         phase: &str,

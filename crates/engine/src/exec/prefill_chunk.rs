@@ -105,17 +105,17 @@ impl ChunkTableArena {
         use owl_iface::contract_vocab::{SegDecl, SegKind};
         let f32_ = Dtype::F32;
         vec![
-            SegDecl::new(f32_, d.t, 8, SegKind::SlotTable),      // slots
-            SegDecl::new(f32_, d.n_swa, 8, SegKind::SlotTable),  // slots_swa
-            SegDecl::new(f32_, d.t, 8, SegKind::Generic),        // lens
-            SegDecl::new(f32_, 1, 8, SegKind::Generic),          // gdn_slot
-            SegDecl::new(f32_, d.t, 8, SegKind::TokenIdx),       // ids
-            SegDecl::new(f32_, d.t, 8, SegKind::Generic),        // pos
-            SegDecl::new(f32_, d.n_cu, 8, SegKind::Generic),     // seq_cu
-            SegDecl::new(f32_, d.n_bt, 8, SegKind::PageTable),   // bt
-            SegDecl::new(f32_, 1, 8, SegKind::SlotTable),        // ple_slot
-            SegDecl::new(f32_, d.n_vlm, 8, SegKind::TokenIdx),   // vlm_idx
-            SegDecl::new(f32_, d.n_vlm, 8, SegKind::PosTable),   // vlm_pos
+            SegDecl::new(f32_, d.t, 8, SegKind::SlotTable), // slots
+            SegDecl::new(f32_, d.n_swa, 8, SegKind::SlotTable), // slots_swa
+            SegDecl::new(f32_, d.t, 8, SegKind::Generic),   // lens
+            SegDecl::new(f32_, 1, 8, SegKind::Generic),     // gdn_slot
+            SegDecl::new(f32_, d.t, 8, SegKind::TokenIdx),  // ids
+            SegDecl::new(f32_, d.t, 8, SegKind::Generic),   // pos
+            SegDecl::new(f32_, d.n_cu, 8, SegKind::Generic), // seq_cu
+            SegDecl::new(f32_, d.n_bt, 8, SegKind::PageTable), // bt
+            SegDecl::new(f32_, 1, 8, SegKind::SlotTable),   // ple_slot
+            SegDecl::new(f32_, d.n_vlm, 8, SegKind::TokenIdx), // vlm_idx
+            SegDecl::new(f32_, d.n_vlm, 8, SegKind::PosTable), // vlm_pos
         ]
     }
 
@@ -156,7 +156,7 @@ impl ChunkTableArena {
 ///
 /// 旧实现把它们拼成一块 `pack` 再用 6 个 `slice_view` 切开 —— 切片在 arena 里
 /// **不可表达**（`Arg::Segment` 没有偏移，这是设计目标）⇒ 改成一段一表。
-struct ChunkPack {
+pub(crate) struct ChunkPack {
     slots: Vec<f32>,
     /// 空 = 本池没有 SWA 环（`slots_swa` 段被 `max(1)` 占位即可）
     swa: Vec<f32>,
@@ -606,7 +606,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         //
         // 两代账（`pending_prev` / `pending_cur`）⇒ 收两次才清空。
         for _ in 0..2 {
-            self.graphs.session.face_mut().settle_pending_writes().await?;
+            self.graphs
+                .session
+                .face_mut()
+                .settle_pending_writes()
+                .await?;
         }
         // 上一 chunk 的小表 arena 一并真还（末 chunk / 出错路径的确定归宿）。
         self.free_pending_chunk_arenas().await?;
@@ -628,9 +632,14 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     pub(crate) async fn free_pending_chunk_arenas(&mut self) -> Result<()> {
         let arenas = std::mem::take(&mut self.pending_chunk_arenas);
         for arena in arenas {
-            self.graphs.session.face_mut().free_layout(arena).await.map_err(
-                |e| ModelError::Msg(format!("prefill arena: free_layout({arena}) 失败 :: {e}")),
-            )?;
+            self.graphs
+                .session
+                .face_mut()
+                .free_layout(arena)
+                .await
+                .map_err(|e| {
+                    ModelError::Msg(format!("prefill arena: free_layout({arena}) 失败 :: {e}"))
+                })?;
         }
         Ok(())
     }
@@ -663,7 +672,11 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // **上一拍的写在飞 ack**（2026-12-16）：同流 FIFO 已保证数据序，
         // 这里收只是为了把错误捞出来 + 不让 pinned 池堆住。
         let t_set = std::time::Instant::now();
-        self.graphs.session.face_mut().settle_pending_writes().await?;
+        self.graphs
+            .session
+            .face_mut()
+            .settle_pending_writes()
+            .await?;
         mrec("pp.chunk.settle", t_set.elapsed());
         // **PP host 分段（2026-12-16）**：prep = 备料（build/表写/H2D + 根构造），
         // eval = 发射。用来把"stage0 68 p50 内层只 36.7"的那 ~31 ms 定位。
@@ -1151,7 +1164,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             let hi = base.saturating_add(t).min(v.ins.tokens);
             let n = hi.saturating_sub(lo);
             let (idx_bytes, pos_bytes, has_image) =
-                v.ins.chunk_table_bytes(base, t, v.merged_row_map.as_deref());
+                v.ins
+                    .chunk_table_bytes(base, t, v.merged_row_map.as_deref());
             // pos 域：必须是本 chunk 的绝对行号 `[base, base+t)`，且落在 cos/sin
             // 行表内（越界 = 2026-12-15 那个"尾巴 2 行越表尾"的同型病）。
             let pos0 = lo as f32;
@@ -1229,8 +1243,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // tap 层号：`100+li` = **注入前**四流之和，`li` = 注入后。
         // 缺省 `[1,101,2,102,3,103]`；`OWL_QWEN4_NANPROBE_TAP_IDS=0,8,16,…` 可改
         // （直扫整栋层时必须 **< 层数**）。
-        let probe_tap_ids: Option<Vec<usize>> = (probe_mode == crate::exec::nanprobe::Mode::Taps)
-            .then(crate::exec::nanprobe::tap_ids);
+        let probe_tap_ids: Option<Vec<usize>> =
+            (probe_mode == crate::exec::nanprobe::Mode::Taps).then(crate::exec::nanprobe::tap_ids);
         // **段入口/出口（PP；2026-12-13 M2）**：
         // - stage1：`host.hc_in` = 上一段 4 条流 → `ctx.hc`（模型从流起）；
         // - stage0：本 chunk 走 `streams_from_ids`，把 4 条流交给 caller
@@ -1268,18 +1282,15 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             t_eval += t_e1.elapsed();
             if outs.len() != streams.len() {
                 return Err(ModelError::EngineInvariant {
-                    what: format!(
-                        "prefill 首段: 根数 {} ≠ 流数 {}",
-                        outs.len(),
-                        streams.len()
-                    ),
+                    what: format!("prefill 首段: 根数 {} ≠ 流数 {}", outs.len(), streams.len()),
                 });
             }
-            let slot = host.hc_out.as_deref_mut().ok_or_else(|| {
-                ModelError::EngineInvariant {
+            let slot = host
+                .hc_out
+                .as_deref_mut()
+                .ok_or_else(|| ModelError::EngineInvariant {
                     what: "prefill 首段: caller 未给 hc_out（段间 hand-off 无处落）".into(),
-                }
-            })?;
+                })?;
             *slot = outs;
             t_prep += t_p0.elapsed();
             mrec("pp.chunk.prep", t_prep);
@@ -1368,7 +1379,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // Qwen4 MTP:两根一次求值（共享同一条前向）。覆盖率探针 × 两根未接线
             // —— 该组合是纯诊断，响亮拒，不静默丢一根。
             owl_models::interpreters::set_nan_scope("chunk-last");
-            let (hfb, arena1, cov_q, mtp_h_blk, mtp_tap_blk) = if let Some(hh) = mtp_h_full.as_ref() {
+            let (hfb, arena1, cov_q, mtp_h_blk, mtp_tap_blk) = if let Some(hh) = mtp_h_full.as_ref()
+            {
                 if cov_sink.is_some() {
                     return Err(ModelError::Msg(
                         "prefill: 覆盖率探针 × Qwen4 MTP（两根）未接线；请关 select_partial".into(),
@@ -1773,10 +1785,10 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     face.free(&[hfb.id]).await?;
                 }
                 face.free(&arena1).await?; // E2a:中间块归池(每 chunk 零净增)
-                // **PLE 查表结果本 chunk 用毕即还**（C 线移植）：`PleTable::emb`
-                // 每次 `face.alloc` 一块 `[T, E]` f16（1024 tok ≈ 4 MiB），旧实现
-                // 只把它塞进 `ctx.ple` 就再没人还 ⇒ N4 实测**每 turn 漏 1 块**。
-                // 归还的是**设备块 id**（`emb()` 的第二个返回值），不是声明节点号。
+                                           // **PLE 查表结果本 chunk 用毕即还**（C 线移植）：`PleTable::emb`
+                                           // 每次 `face.alloc` 一块 `[T, E]` f16（1024 tok ≈ 4 MiB），旧实现
+                                           // 只把它塞进 `ctx.ple` 就再没人还 ⇒ N4 实测**每 turn 漏 1 块**。
+                                           // 归还的是**设备块 id**（`emb()` 的第二个返回值），不是声明节点号。
                 if let Some(blk) = ple_emb_blk {
                     face.free(&[blk]).await?;
                 }
@@ -2099,9 +2111,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     {
                         let ts = std::time::Instant::now();
                         let sid2 = host.sid;
-                    let bank2 = host.bank_mut()?;
-                    self.qwen4_mtp_extend_chunk(bank2, sid2, &qd, mh, t, ids, base)
-                        .await?;
+                        let bank2 = host.bank_mut()?;
+                        self.qwen4_mtp_extend_chunk(bank2, sid2, &qd, mh, t, ids, base)
+                            .await?;
                         t_ext += ts.elapsed();
                     }
                 }
@@ -2118,8 +2130,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     face.free(&[tb.id]).await?;
                 }
                 face.free(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
-                // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
-                // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
+                                          // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
+                                          // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
                 if let Some(blk) = ple_emb_blk {
                     face.free(&[blk]).await?;
                 }

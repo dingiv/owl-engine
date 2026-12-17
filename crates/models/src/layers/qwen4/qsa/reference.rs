@@ -149,7 +149,7 @@ impl QsaIndexerCfg {
         if self.compress == 0 || self.budget == 0 {
             return Err(QsaError::new("QSA: compress/budget 必须 > 0"));
         }
-        if self.budget % self.compress != 0 {
+        if !self.budget.is_multiple_of(self.compress) {
             return Err(QsaError::new(format!(
                 "QSA: budget {} 不能被 compress {} 整除",
                 self.budget, self.compress
@@ -161,7 +161,7 @@ impl QsaIndexerCfg {
                 self.rotary_dim, self.idx_dim
             )));
         }
-        if self.rotary_dim % 2 != 0 {
+        if !self.rotary_dim.is_multiple_of(2) {
             return Err(QsaError::new(format!(
                 "QSA: rotary_dim {} 必须是偶数（NeoX 半旋转）",
                 self.rotary_dim
@@ -243,7 +243,7 @@ impl QsaPagedCfg {
                 "QSA paged: page_tokens/compress/ring_size 必须 > 0",
             ));
         }
-        if self.page_tokens % self.compress != 0 {
+        if !self.page_tokens.is_multiple_of(self.compress) {
             return Err(QsaError::new(format!(
                 "QSA paged: page_tokens {} 不能被 compress {} 整除",
                 self.page_tokens, self.compress
@@ -401,7 +401,7 @@ pub fn build_qsa_meta(
         };
 
         // compressed：只写 group 边界；cpos -> 逻辑页 -> 物理页。
-        let comp_slot = if (pos + 1) % cfg.compress == 0 {
+        let comp_slot = if (pos + 1).is_multiple_of(cfg.compress) {
             let cpos = pos / cfg.compress;
             let logical_block = cpos / states;
             if logical_block < max_blocks {
@@ -480,7 +480,7 @@ pub fn text_rope_tables(
     if !theta.is_finite() || theta <= 0.0 {
         return Err(QsaError::new(format!("QSA RoPE: theta 非法: {theta}")));
     }
-    if rotary_dim == 0 || rotary_dim % 2 != 0 {
+    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
         return Err(QsaError::new(format!(
             "QSA RoPE: rotary_dim {rotary_dim} 必须为正偶数"
         )));
@@ -515,7 +515,7 @@ fn rope_apply_in_place(
     sin: &[f32],
     rotary_dim: usize,
 ) -> QsaResult<()> {
-    if rotary_dim == 0 || rotary_dim % 2 != 0 || rotary_dim > x.len() {
+    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > x.len() {
         return Err(QsaError::new(format!(
             "QSA RoPE: rotary_dim {rotary_dim} 与行宽 {} 不匹配",
             x.len()
@@ -717,7 +717,7 @@ fn score_one_group(cfg: &QsaIndexerCfg, q_t: &[f32], group_keys: &[f32]) -> QsaR
         .checked_mul(cfg.idx_dim)
         .ok_or_else(|| QsaError::new("QSA: idx_heads*idx_dim 溢出"))?;
     expect_len(q_t.len(), q_stride, "q_t")?;
-    if group_keys.len() % cfg.idx_dim != 0 {
+    if !group_keys.len().is_multiple_of(cfg.idx_dim) {
         return Err(QsaError::new(format!(
             "QSA: group_keys 长度 {} 不是 idx_dim {} 的整数倍",
             group_keys.len(),
@@ -1077,6 +1077,7 @@ impl QsaGroupCache {
 /// - 返回 `[T, n_heads * head_dim]`。
 ///
 /// 某行为空选择（没有任何 token）时返回错误，而不是静默输出 0。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub fn sparse_attention(
     q: &[f32],
     k: &[f32],
@@ -1090,7 +1091,7 @@ pub fn sparse_attention(
     if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 {
         return Err(QsaError::new("QSA attention: heads/head_dim 必须 > 0"));
     }
-    if n_heads % n_kv_heads != 0 {
+    if !n_heads.is_multiple_of(n_kv_heads) {
         return Err(QsaError::new(format!(
             "QSA attention: n_heads {n_heads} 不能被 n_kv_heads {n_kv_heads} 整除"
         )));
@@ -1098,7 +1099,7 @@ pub fn sparse_attention(
     if selection.width == 0 {
         return Err(QsaError::new("QSA attention: selection.width = 0"));
     }
-    if selection.indices.len() % selection.width != 0 {
+    if !selection.indices.len().is_multiple_of(selection.width) {
         return Err(QsaError::new(format!(
             "QSA attention: indices 长度 {} 不是 width {} 的整数倍",
             selection.indices.len(),
@@ -1200,7 +1201,7 @@ pub fn sparse_attention(
                 *s = (*s - max).exp();
                 sum += *s;
             }
-            if !(sum > 0.0) || !sum.is_finite() {
+            if !sum.is_finite() || sum <= 0.0 {
                 return Err(QsaError::new(format!(
                     "QSA attention: t={t} h={h} softmax 分母非法: {sum}"
                 )));
@@ -1507,11 +1508,11 @@ mod tests {
         let n = 8usize;
         let mut q = vec![0.0f32; n * cfg.idx_heads * cfg.idx_dim];
         let mut k = vec![0.0f32; n * cfg.idx_dim];
-        for i in 0..q.len() {
-            q[i] = ((i * 7 % 13) as f32 - 6.0) * 0.1;
+        for (i, slot) in q.iter_mut().enumerate() {
+            *slot = ((i * 7 % 13) as f32 - 6.0) * 0.1;
         }
-        for i in 0..k.len() {
-            k[i] = ((i * 5 % 11) as f32 - 5.0) * 0.1;
+        for (i, slot) in k.iter_mut().enumerate() {
+            *slot = ((i * 5 % 11) as f32 - 5.0) * 0.1;
         }
         let w = [0.0f32; 4];
         let positions: Vec<i32> = (0..n as i32).collect();
@@ -1654,11 +1655,11 @@ mod tests {
         let q_stride = cfg.idx_heads * cfg.idx_dim;
         let mut q = vec![0.0f32; n * q_stride];
         let mut k = vec![0.0f32; n * cfg.idx_dim];
-        for i in 0..q.len() {
-            q[i] = ((i * 7 % 13) as f32 - 6.0) * 0.1;
+        for (i, slot) in q.iter_mut().enumerate() {
+            *slot = ((i * 7 % 13) as f32 - 6.0) * 0.1;
         }
-        for i in 0..k.len() {
-            k[i] = ((i * 5 % 11) as f32 - 5.0) * 0.1;
+        for (i, slot) in k.iter_mut().enumerate() {
+            *slot = ((i * 5 % 11) as f32 - 5.0) * 0.1;
         }
         let w = [0.0f32; 4];
         let (cos, sin) = text_rope_tables(&[0, 1, 2, 3, 4, 5, 6, 7], 1e6, 2).expect("rope");
@@ -1803,7 +1804,7 @@ mod tests {
         assert_eq!(t31.comp_slot, 5 * 8 + 7); // cpos=7, page 0
         let t35 = m.tokens[4];
         assert_eq!(t35.visible_groups, 9);
-        assert_eq!(t35.comp_slot, 9 * 8 + 0); // cpos=8, page 1
+        assert_eq!(t35.comp_slot, (9 * 8)); // cpos=8, page 1
         assert_eq!(m.k_work.len(), 2);
         assert_eq!(m.k_work[0].group, 7);
         assert_eq!(m.k_work[1].group, 8);
@@ -1898,8 +1899,8 @@ mod tests {
             rms_eps: 1e-6,
         };
         let mut k = vec![0.0f32; n * 4];
-        for i in 0..k.len() {
-            k[i] = ((i * 7 % 13) as f32 - 6.0) * 0.1;
+        for (i, slot) in k.iter_mut().enumerate() {
+            *slot = ((i * 7 % 13) as f32 - 6.0) * 0.1;
         }
         let w = [0.0f32; 4];
         let (cos, sin) =
@@ -1948,8 +1949,8 @@ mod tests {
         // ring 只保留请求末尾 8 个 token；按 slot 写回后逐行可读。
         let n = 1024usize;
         let mut k = vec![0.0f32; n * 4];
-        for i in 0..k.len() {
-            k[i] = ((i * 11 % 17) as f32 - 8.0) * 0.05;
+        for (i, slot) in k.iter_mut().enumerate() {
+            *slot = ((i * 11 % 17) as f32 - 8.0) * 0.05;
         }
         let positions: Vec<i32> = (0..n as i32).collect();
         let block = vec![3i32; 32];

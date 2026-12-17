@@ -327,7 +327,7 @@ impl CublasLt {
     /// 绑定各有一套 `CUstream_st` 别名，故收 u64 由本函数转）。
     pub fn new(stream: u64) -> Result<Self, String> {
         let stream = stream as usize as lt::cudaStream_t;
-        return Self::new_raw(stream);
+        Self::new_raw(stream)
     }
 
     fn new_raw(stream: lt::cudaStream_t) -> Result<Self, String> {
@@ -364,6 +364,7 @@ impl CublasLt {
     }
 
     /// 形状计划（缓存）；`nt` 语义与 `gemm_f16` 同（1 = owl Linear nt）。
+    #[allow(clippy::too_many_arguments)] // cuBLASLt 计划键 + 工作区大小均需显式传入
     fn plan(
         &mut self,
         m: usize,
@@ -385,17 +386,17 @@ impl CublasLt {
             self.plans.insert(key, p);
             self.order.push_back(key);
         }
-        Ok(self
-            .plans
+        self.plans
             .get(&key)
-            .ok_or_else(|| "cublasLt plan 缓存未命中（内部不变量失守）".to_string())?)
+            .ok_or_else(|| "cublasLt plan 缓存未命中（内部不变量失守）".to_string())
     }
 
     /// 与 `OwlCublas::gemm_f16` **逐位同构**的布局映射（cm 重解释）：
     /// - `A` = 权重（nt：内存 `[k, m]`、transa=T、ld=k；非 nt：`[m, k]`、ld=m）；
     /// - `B` = 激活 `a [T, k]` rm = cm `[k, T]`（transb=N、ld=k）；
     /// - `C/D` = out `[T, m]` rm = cm `[m, T]`（ld=m）。
-    /// 唯一的语义增量 = `EPILOGUE_BIAS`（bias 沿 D 的 **行** 广播 = 输出列）。
+    ///   唯一的语义增量 = `EPILOGUE_BIAS`（bias 沿 D 的 **行** 广播 = 输出列）。
+    #[allow(clippy::too_many_arguments)] // 与 plan 缓存键及工作区契约一一对应
     fn make_plan(
         &self,
         m: usize,
@@ -444,13 +445,7 @@ impl CublasLt {
                       ld: i64|
              -> Result<lt::cublasLtMatrixLayout_t, String> {
                 let mut d: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
-                let st = lt::cublasLtMatrixLayoutCreate(
-                    &mut d,
-                    dtype,
-                    rows,
-                    cols,
-                    ld,
-                );
+                let st = lt::cublasLtMatrixLayoutCreate(&mut d, dtype, rows, cols, ld);
                 if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                     return Err(format!("MatrixLayoutCreate({rows}x{cols},ld={ld}): {st:?}"));
                 }
@@ -666,7 +661,11 @@ impl CublasLt {
                 return Err(format!("BIAS_POINTER(fp8): {st:?}"));
             }
             let beta: f32 = 0.0;
-            let ws_ptr = if ws == 0 { std::ptr::null_mut() } else { ws as *mut core::ffi::c_void };
+            let ws_ptr = if ws == 0 {
+                std::ptr::null_mut()
+            } else {
+                ws as *mut core::ffi::c_void
+            };
             // 操作数序同 f16 臂：**A = 权重**（`b` 形参）、**B = 激活**（`a`）。
             let st = lt::cublasLtMatmul(
                 handle,

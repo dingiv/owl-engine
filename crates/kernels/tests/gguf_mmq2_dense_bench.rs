@@ -32,11 +32,9 @@ use owl_kernels::device::Exec;
 use owl_kernels::family::gguf::GgmlTy;
 use owl_kernels::ops::gguf as ops;
 use owl_kernels::spec::KernelSpec;
-use std::sync::Arc;
 
 /// 4080 SUPER 标称 HBM 峰值（GB/s，口径分母）
 const HBM_PEAK_4080: f64 = 736.0;
-
 
 /// **冷态**计时：每次发射前先冲 L2（4080 = 64 MB）。
 ///
@@ -68,7 +66,6 @@ fn time_us_flush(
     }
     best
 }
-
 
 /// **可用的假数据**（2026-12-13 定谳：全 0x11 填充会让 `block_q8_1_mmq` 的
 /// float32 scale = 5.7e-29 ⇒ 点积恒 0，台子假绿）。
@@ -234,36 +231,145 @@ fn gguf_mmq2_dense_bench() {
     println!("\n== MMQ2 稠密：m 扫描（权重字节固定，m 只加 A/mma 行）==");
     for &m in &m_list() {
         if keep("ssm_out") {
-            bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "ssm_out q8_0", GgmlTy::Q8_0, 2048, 4096, m, 20, None, "", flush_id);
+            bench_case::<ops::GgufMmq2Q8_0J8>(
+                &mut res,
+                &mut exec,
+                "ssm_out q8_0",
+                GgmlTy::Q8_0,
+                2048,
+                4096,
+                m,
+                20,
+                None,
+                "",
+                flush_id,
+            );
         }
         if keep("attn_q") {
-            bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "attn_q q8_0", GgmlTy::Q8_0, 8192, 2048, m, 20, None, "", flush_id);
+            bench_case::<ops::GgufMmq2Q8_0J8>(
+                &mut res,
+                &mut exec,
+                "attn_q q8_0",
+                GgmlTy::Q8_0,
+                8192,
+                2048,
+                m,
+                20,
+                None,
+                "",
+                flush_id,
+            );
         }
         if keep("shexp") {
-            bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "shexp gate|up q8_0", GgmlTy::Q8_0, 512, 2048, m, 40, None, "", flush_id);
-            bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "shexp down q8_0", GgmlTy::Q8_0, 2048, 512, m, 40, None, "", flush_id);
+            bench_case::<ops::GgufMmq2Q8_0J8>(
+                &mut res,
+                &mut exec,
+                "shexp gate|up q8_0",
+                GgmlTy::Q8_0,
+                512,
+                2048,
+                m,
+                40,
+                None,
+                "",
+                flush_id,
+            );
+            bench_case::<ops::GgufMmq2Q8_0J8>(
+                &mut res,
+                &mut exec,
+                "shexp down q8_0",
+                GgmlTy::Q8_0,
+                2048,
+                512,
+                m,
+                40,
+                None,
+                "",
+                flush_id,
+            );
         }
         if keep("qkv") {
-            bench_case::<ops::GgufMmq2Q5KJ8>(&mut res, &mut exec, "attn_qkv_gate q5k", GgmlTy::Q5K, 12288, 2048, m, 10, None, "", flush_id);
+            bench_case::<ops::GgufMmq2Q5KJ8>(
+                &mut res,
+                &mut exec,
+                "attn_qkv_gate q5k",
+                GgmlTy::Q5K,
+                12288,
+                2048,
+                m,
+                10,
+                None,
+                "",
+                flush_id,
+            );
         }
         if keep("hc_up") {
-            bench_case::<ops::GgufMmq2Q6KJ8>(&mut res, &mut exec, "hc_up q6k", GgmlTy::Q6K, 8192, 256, m, 40, None, "", flush_id);
+            bench_case::<ops::GgufMmq2Q6KJ8>(
+                &mut res,
+                &mut exec,
+                "hc_up q6k",
+                GgmlTy::Q6K,
+                8192,
+                256,
+                m,
+                40,
+                None,
+                "",
+                flush_id,
+            );
         }
     }
 
     println!("\n== J 扫描（同 m=4：J 越小 pad 行越少，mma 的 M 维空转越少）==");
-    for &j in &[8usize] {
+    {
+        let &j = &8usize;
         if keep("ssm_out") {
-            bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "ssm_out q8_0", GgmlTy::Q8_0, 2048, 4096, 4, 20, Some(j), "", flush_id);
+            bench_case::<ops::GgufMmq2Q8_0J8>(
+                &mut res,
+                &mut exec,
+                "ssm_out q8_0",
+                GgmlTy::Q8_0,
+                2048,
+                4096,
+                4,
+                20,
+                Some(j),
+                "",
+                flush_id,
+            );
         }
         if keep("attn_q") {
-            bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "attn_q q8_0", GgmlTy::Q8_0, 8192, 2048, 4, 20, Some(j), "", flush_id);
+            bench_case::<ops::GgufMmq2Q8_0J8>(
+                &mut res,
+                &mut exec,
+                "attn_q q8_0",
+                GgmlTy::Q8_0,
+                8192,
+                2048,
+                4,
+                20,
+                Some(j),
+                "",
+                flush_id,
+            );
         }
     }
 
     println!("\n== m=8（depth=7 的老 verify 形态，J=8 零空转）作对照 ==");
     if keep("ssm_out") {
-        bench_case::<ops::GgufMmq2Q8_0J8>(&mut res, &mut exec, "ssm_out q8_0", GgmlTy::Q8_0, 2048, 4096, 8, 20, None, "", flush_id);
+        bench_case::<ops::GgufMmq2Q8_0J8>(
+            &mut res,
+            &mut exec,
+            "ssm_out q8_0",
+            GgmlTy::Q8_0,
+            2048,
+            4096,
+            8,
+            20,
+            None,
+            "",
+            flush_id,
+        );
     }
 }
 
@@ -315,26 +421,55 @@ fn gguf_mmq2_multimat_ab() {
     let xq_id = res.upload(&xq_host).id;
     let out_id = res.zeros(n * m * 2 * nmats).id; // 一块 arena，n_mats × [m, n]
     let w_tab = res
-        .upload(&w_ids.iter().map(|id| res.ptr(*id)).flat_map(|p| p.to_le_bytes()).collect::<Vec<u8>>())
+        .upload(
+            &w_ids
+                .iter()
+                .map(|id| res.ptr(*id))
+                .flat_map(|p| p.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
         .id;
     // ids[z*m + j] = z*m + j（每张矩阵落在 arena 的第 z 段）
     let ids: Vec<i32> = (0..(nmats * m) as i32).collect();
-    let ids_b = res.upload(&ids.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).id;
+    let ids_b = res
+        .upload(
+            &ids.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .id;
     // bounds 每对 = [0, m]（所有矩阵读同一份 x）
     // ⚠️ `expert_bounds` 是 **n+1 个边界**（bounds[z] = 第 z 张的起始行，bounds[n] = 末行）
     let mut bounds: Vec<i32> = (0..=nmats).map(|z| (z * m) as i32).collect();
     let _ = &mut bounds;
-    let bounds_b = res.upload(&bounds.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).id;
+    let bounds_b = res
+        .upload(
+            &bounds
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .id;
     let flush_id = res.zeros(128 << 20).id;
 
     use owl_kernels::ops::gguf as ops;
     let f_one = exec
-        .load_aot(&mut res, ops::GgufMmq2Q8_0J8::SRC, ops::GgufMmq2Q8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE))
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q8_0J8::SRC,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
         .expect("单矩阵资产");
     let sh = owl_kernels::driver::gguf::mmq2(GgmlTy::Q8_0, m, n).shape;
     let pick_mm = owl_kernels::driver::gguf::mmq2_mm(GgmlTy::Q8_0, m, n, nmats);
     let f_mm = exec
-        .load_aot(&mut res, ops::GgufMmq2MmQ8_0J8::SRC, ops::GgufMmq2MmQ8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE))
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2MmQ8_0J8::SRC,
+            ops::GgufMmq2MmQ8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
         .expect("多矩阵资产");
 
     let xq_p = res.ptr(xq_id);
@@ -366,7 +501,7 @@ fn gguf_mmq2_multimat_ab() {
     ];
 
     let run_a = |exec: &mut Exec, res: &mut TestRes| {
-        for z in 0..nmats {
+        for args in one_vals.iter().take(nmats) {
             exec.launch(
                 res,
                 OpId(owl_kernels::spec::NATIVE),
@@ -375,7 +510,7 @@ fn gguf_mmq2_multimat_ab() {
                 sh.grid,
                 sh.block,
                 sh.smem,
-                &one_vals[z],
+                args,
             )
             .expect("A 发射");
         }
@@ -409,22 +544,44 @@ fn gguf_mmq2_multimat_ab() {
         let b = &y_b[z * seg..(z + 1) * seg];
         println!(
             "[ab] 矩阵{z}: A 非零 {}/{} B 非零 {}/{} 相等={} A[0..3]={:?} B[0..3]={:?}",
-            a.iter().filter(|v| **v != 0).count(), seg,
-            b.iter().filter(|v| **v != 0).count(), seg,
-            a == b, &a[..3], &b[..3]
+            a.iter().filter(|v| **v != 0).count(),
+            seg,
+            b.iter().filter(|v| **v != 0).count(),
+            seg,
+            a == b,
+            &a[..3],
+            &b[..3]
         );
     }
     if y_a != y_b {
         let diff = y_a.iter().zip(y_b.iter()).filter(|(a, b)| a != b).count();
-        let first = y_a.iter().zip(y_b.iter()).position(|(a, b)| a != b).unwrap_or(0);
-        panic!("多矩阵臂与逐形状臂输出不同：{diff}/{} 个元素不等，首个差异下标 {first}", y_a.len());
+        let first = y_a
+            .iter()
+            .zip(y_b.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        panic!(
+            "多矩阵臂与逐形状臂输出不同：{diff}/{} 个元素不等，首个差异下标 {first}",
+            y_a.len()
+        );
     }
     let nz = y_a.iter().filter(|v| **v != 0).count();
-    println!("[ab] A 臂非零元素 {nz}/{}，前 8 = {:?}", y_a.len(), &y_a[..8.min(y_a.len())]);
+    println!(
+        "[ab] A 臂非零元素 {nz}/{}，前 8 = {:?}",
+        y_a.len(),
+        &y_a[..8.min(y_a.len())]
+    );
     let nz_b = y_b.iter().filter(|v| **v != 0).count();
-    println!("[ab] B 臂非零元素 {nz_b}/{}，前 8 = {:?}", y_b.len(), &y_b[..8.min(y_b.len())]);
+    println!(
+        "[ab] B 臂非零元素 {nz_b}/{}，前 8 = {:?}",
+        y_b.len(),
+        &y_b[..8.min(y_b.len())]
+    );
     assert!(nz > 0, "输出全 0（假绿）");
-    println!("[ab] 逐位门通过（{} 张矩阵：逐发 vs 一发，逐字节相同）", nmats);
+    println!(
+        "[ab] 逐位门通过（{} 张矩阵：逐发 vs 一发，逐字节相同）",
+        nmats
+    );
 
     let gbs = |us: f64| (nmats * wb) as f64 / (us * 1e3);
     let us_a = time_us_flush(&mut res, flush_id, 30, |res| run_a(&mut exec, res));
@@ -436,7 +593,11 @@ fn gguf_mmq2_multimat_ab() {
         k,
         (nmats * wb) as f64 / 1e6
     );
-    println!("A 逐发（{nmats} 发，CTA {}/发）: {us_a:8.2} µs → {:5.0} GB/s", sh.grid.0, gbs(us_a));
+    println!(
+        "A 逐发（{nmats} 发，CTA {}/发）: {us_a:8.2} µs → {:5.0} GB/s",
+        sh.grid.0,
+        gbs(us_a)
+    );
     println!(
         "B 一发（grid=({},1,{nmats})={} CTA）: {us_b:8.2} µs → {:5.0} GB/s   时间 {:+.1}%",
         pick_mm.shape.grid.0,
@@ -481,11 +642,21 @@ fn gguf_mmq2_group_parity() {
 
     use owl_kernels::ops::gguf as ops;
     let f_one = exec
-        .load_aot(&mut res, ops::GgufMmq2Q8_0J8::SRC, ops::GgufMmq2Q8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE))
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q8_0J8::SRC,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
         .expect("单矩阵资产");
     assert_eq!(nmats, 2, "本台子只覆盖 N=2（N=4 无生产调用者）");
     let f_grp = exec
-        .load_aot(&mut res, ops::GgufMmq2Grp2Q8_0J8::SRC, ops::GgufMmq2Grp2Q8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE))
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Grp2Q8_0J8::SRC,
+            ops::GgufMmq2Grp2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
         .expect("组批资产");
 
     let sh = owl_kernels::driver::gguf::mmq2(ty, m, n).shape;
@@ -608,7 +779,8 @@ fn gguf_mmq2_grp_signatures_match_cu() {
             .unwrap_or_else(|| panic!("{entry}: 源码里找不到同名入口"));
         let normalized = meta.args_str().replace('O', "T");
         assert_eq!(
-            normalized, actual,
+            normalized,
+            actual,
             "{entry}: 声明表 ⇔ .cu 形参不符\n  表: {}\n  cu: {actual}",
             meta.args_str()
         );
@@ -647,8 +819,22 @@ fn gguf_mmq2_group_hetero() {
     let flush_id = res.zeros(128 << 20).id;
 
     use owl_kernels::ops::gguf as ops;
-    let f_one = exec.load_aot(&mut res, ops::GgufMmq2Q8_0J8::SRC, ops::GgufMmq2Q8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE)).expect("单");
-    let f_h = exec.load_aot(&mut res, ops::GgufMmq2Grp4hQ8_0J8::SRC, ops::GgufMmq2Grp4hQ8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE)).expect("h");
+    let f_one = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q8_0J8::SRC,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("单");
+    let f_h = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Grp4hQ8_0J8::SRC,
+            ops::GgufMmq2Grp4hQ8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("h");
 
     let xq_p = res.ptr(xq_id);
     let out_p = res.ptr(arena);
@@ -665,35 +851,58 @@ fn gguf_mmq2_group_hetero() {
         })
         .collect();
     let mut hv: Vec<LaunchVal> = Vec::new();
-    for z in 0..3 {
-        hv.push(LaunchVal::Ptr(res.ptr(w_ids[z])));
+    for &id in w_ids.iter().take(3) {
+        hv.push(LaunchVal::Ptr(res.ptr(id)));
     }
     hv.push(LaunchVal::Ptr(res.ptr(w_ids[0]))); // 第 4 槽占位（n3=0 ⇒ 全退场）
     hv.push(LaunchVal::Ptr(xq_p));
     hv.push(LaunchVal::Ptr(out_p));
-    for z in 0..3 {
-        hv.push(LaunchVal::I32(ns[z] as i32));
+    for &n in ns.iter().take(3) {
+        hv.push(LaunchVal::I32(n as i32));
     }
     hv.push(LaunchVal::I32(0));
-    for z in 0..3 {
-        hv.push(LaunchVal::I32(offs[z] as i32));
+    for &off in offs.iter().take(3) {
+        hv.push(LaunchVal::I32(off as i32));
     }
     hv.push(LaunchVal::I32(0));
     hv.push(LaunchVal::I32(m as i32));
     hv.push(LaunchVal::I32(k as i32));
     hv.push(LaunchVal::I32(3));
 
-    let sh1s: Vec<_> = ns.iter().map(|n| owl_kernels::driver::gguf::mmq2(ty, m, *n).shape).collect();
+    let sh1s: Vec<_> = ns
+        .iter()
+        .map(|n| owl_kernels::driver::gguf::mmq2(ty, m, *n).shape)
+        .collect();
     let max_n = *ns.iter().max().unwrap();
     let shh = owl_kernels::driver::gguf::group_hetero(ty, m, k, max_n, 3).shape;
     let run_a = |exec: &mut Exec, res: &mut TestRes| {
         for (z, v) in singles.iter().enumerate() {
             let sh = sh1s[z];
-            exec.launch(res, OpId(owl_kernels::spec::NATIVE), &f_one, ops::GgufMmq2Q8_0J8::ENTRY, sh.grid, sh.block, sh.smem, v).expect("A");
+            exec.launch(
+                res,
+                OpId(owl_kernels::spec::NATIVE),
+                &f_one,
+                ops::GgufMmq2Q8_0J8::ENTRY,
+                sh.grid,
+                sh.block,
+                sh.smem,
+                v,
+            )
+            .expect("A");
         }
     };
     let run_b = |exec: &mut Exec, res: &mut TestRes| {
-        exec.launch(res, OpId(owl_kernels::spec::NATIVE), &f_h, ops::GgufMmq2Grp4hQ8_0J8::ENTRY, shh.grid, shh.block, shh.smem, &hv).expect("B");
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_h,
+            ops::GgufMmq2Grp4hQ8_0J8::ENTRY,
+            shh.grid,
+            shh.block,
+            shh.smem,
+            &hv,
+        )
+        .expect("B");
     };
     res.memset(arena);
     run_a(&mut exec, &mut res);
@@ -709,12 +918,31 @@ fn gguf_mmq2_group_hetero() {
     // 紧排 ⇒ 单发要按自己的 n 写，故两者应逐位相同。
     if ya != yb {
         let diff = ya.iter().zip(&yb).filter(|(a, b)| a != b).count();
-        println!("[h] DIFF {diff}/{} ; ya[0..8]={:?} yb[0..8]={:?}", ya.len(), &ya[..8], &yb[..8]);
+        println!(
+            "[h] DIFF {diff}/{} ; ya[0..8]={:?} yb[0..8]={:?}",
+            ya.len(),
+            &ya[..8],
+            &yb[..8]
+        );
         let seg0 = m * ns[0];
-        println!("[h] seg0 diffs={}", ya[..seg0].iter().zip(&yb[..seg0]).filter(|(a, b)| a != b).count());
-        let idx: Vec<usize> = (0..ya.len()).filter(|i| ya[*i] != yb[*i]).take(20).collect();
+        println!(
+            "[h] seg0 diffs={}",
+            ya[..seg0]
+                .iter()
+                .zip(&yb[..seg0])
+                .filter(|(a, b)| a != b)
+                .count()
+        );
+        let idx: Vec<usize> = (0..ya.len())
+            .filter(|i| ya[*i] != yb[*i])
+            .take(20)
+            .collect();
         println!("[h] 首批差异下标 = {idx:?}");
-        println!("[h] ya@idx={:?}\n[h] yb@idx={:?}", idx.iter().map(|i| ya[*i]).collect::<Vec<_>>(), idx.iter().map(|i| yb[*i]).collect::<Vec<_>>());
+        println!(
+            "[h] ya@idx={:?}\n[h] yb@idx={:?}",
+            idx.iter().map(|i| ya[*i]).collect::<Vec<_>>(),
+            idx.iter().map(|i| yb[*i]).collect::<Vec<_>>()
+        );
         panic!("异构组批与逐张单发输出不同");
     }
     println!("[h] 逐位门通过（3 张 n={ns:?}，一发 == 逐发）");
@@ -772,7 +1000,12 @@ fn gguf_mmq2_starved_n_ab() {
         // ---- A 臂：mmq2 j8 ----
         let pick = owl_kernels::driver::gguf::mmq2(ty, m, n);
         let fa = exec
-            .load_aot(&mut res, ops::GgufMmq2Q8_0J8::SRC, ops::GgufMmq2Q8_0J8::ENTRY, OpId(owl_kernels::spec::NATIVE))
+            .load_aot(
+                &mut res,
+                ops::GgufMmq2Q8_0J8::SRC,
+                ops::GgufMmq2Q8_0J8::ENTRY,
+                OpId(owl_kernels::spec::NATIVE),
+            )
             .expect("载 A");
         let wb = weight_bytes(ty, n, k);
         let bank = res.upload(&fill_q8_0_weights(wb));
@@ -789,13 +1022,27 @@ fn gguf_mmq2_starved_n_ab() {
         ];
         let (g_a, b_a, s_a) = (pick.shape.grid, pick.shape.block, pick.shape.smem);
         let us_a = time_us_flush(&mut res, flush_id, 20, |res| {
-            exec.launch(res, OpId(owl_kernels::spec::NATIVE), &fa, ops::GgufMmq2Q8_0J8::ENTRY, g_a, b_a, s_a, &vals_a)
-                .expect("发 A");
+            exec.launch(
+                res,
+                OpId(owl_kernels::spec::NATIVE),
+                &fa,
+                ops::GgufMmq2Q8_0J8::ENTRY,
+                g_a,
+                b_a,
+                s_a,
+                &vals_a,
+            )
+            .expect("发 A");
         });
 
         // ---- B 臂：MMVQ（一 warp 一行；grid.y = m）----
         let fb = exec
-            .load_aot(&mut res, ops::GgufGemmQ8_0::SRC, ops::GgufGemmQ8_0::ENTRY, OpId(owl_kernels::spec::NATIVE))
+            .load_aot(
+                &mut res,
+                ops::GgufGemmQ8_0::SRC,
+                ops::GgufGemmQ8_0::ENTRY,
+                OpId(owl_kernels::spec::NATIVE),
+            )
             .expect("载 B");
         let (g_b, b_b) = famg::gemm_geom(m, n);
         let xq_row = k / 32 * 36;
@@ -814,8 +1061,17 @@ fn gguf_mmq2_starved_n_ab() {
             LaunchVal::I32(n as i32),
         ];
         let us_b = time_us_flush(&mut res, flush_id, 20, |res| {
-            exec.launch(res, OpId(owl_kernels::spec::NATIVE), &fb, ops::GgufGemmQ8_0::ENTRY, g_b, b_b, 0, &vals_b)
-                .expect("发 B");
+            exec.launch(
+                res,
+                OpId(owl_kernels::spec::NATIVE),
+                &fb,
+                ops::GgufGemmQ8_0::ENTRY,
+                g_b,
+                b_b,
+                0,
+                &vals_b,
+            )
+            .expect("发 B");
         });
 
         let gw = |us: f64| wb as f64 / (us * 1e3);

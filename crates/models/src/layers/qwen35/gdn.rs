@@ -508,7 +508,7 @@ pub(crate) fn conv3(
         .last()
         .map(|n| n.saturating_sub(1).max(1))
         .unwrap_or(1);
-    let v = TensorOps::uninit(Dtype::F16, vec![tokens, nv, vd]);
+    let _v = TensorOps::uninit(Dtype::F16, vec![tokens, nv, vd]);
     // 三段各写**独立缓冲**（tap 把 q_n/k_n/v_c 当 step 输出；切片视图的 block
     // 是整块 ⇒ 会撞「归约 ≠ 声明」门）：q/k 走 inout，v 是节点输出。
     let q_buf = TensorOps::uninit(Dtype::F16, vec![tokens, nk, kd]);
@@ -977,6 +977,7 @@ impl GatedDeltaNet {
     }
 
     /// 显式族变体（Qwen4 用 `act_silu=false, split_proj=true`）。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub fn new_with_options<'a>(
         nk: usize,
         hk_dim: usize,
@@ -3470,7 +3471,12 @@ mod f16_tests {
             crate::layers::qwen35::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, n))| (k, crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32)))
+                .map(|(i, (k, n))| {
+                    (
+                        k,
+                        crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32),
+                    )
+                })
                 .collect();
 
         let mut gpu = gpu_client().await;
@@ -3563,7 +3569,12 @@ mod f16_tests {
             crate::layers::qwen35::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, n))| (k, crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32)))
+                .map(|(i, (k, n))| {
+                    (
+                        k,
+                        crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32),
+                    )
+                })
                 .collect();
 
         let mut gpu = gpu_client().await;
@@ -3654,7 +3665,12 @@ mod f16_tests {
             crate::layers::qwen35::gdn::fixture::weights(nk, hkd, nv, hvd, hidden)
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, n))| (k, crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32)))
+                .map(|(i, (k, n))| {
+                    (
+                        k,
+                        crate::layers::qwen35::gdn::fixture::gen(n, 10.0 + i as f32),
+                    )
+                })
                 .collect();
 
         let mut gpu = gpu_client().await;
@@ -3931,7 +3947,7 @@ mod f16_tests {
     async fn gpu_gdn_chunked_matches_varlen_qwen4_shape() {
         use owl_shared::config::GdnPrecision;
         let (t, nk, nv, kd, vd) = (128usize, 16usize, 32usize, 128usize, 128usize);
-        let nt = t.div_ceil(owl_kernels::family::gdn_chunked::BT);
+        let _nt = t.div_ceil(owl_kernels::family::gdn_chunked::BT);
         let mut gpu = gpu_client().await;
         // 确定性合成输入（量级仿投影输出；beta ∈ (0,1)；g 取 nats 负域）
         let mut st = 0x1234_5678u32;

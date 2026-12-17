@@ -6,7 +6,6 @@
 
 /// 通信族 runtime(TP2 S2;零门)
 pub mod comm;
-pub mod handoff;
 /// cuBLAS GEMM runtime(feature=cublas,随底座)
 #[cfg(feature = "cublas")]
 pub mod cublas;
@@ -17,6 +16,7 @@ pub mod flashinfer;
 pub mod gdn_chunked;
 /// GDN scalar runtime(零门)
 pub mod gdn_scalar;
+pub mod handoff;
 /// Marlin runtime(feature=marlin,随底座)
 #[cfg(feature = "marlin")]
 pub mod marlin;

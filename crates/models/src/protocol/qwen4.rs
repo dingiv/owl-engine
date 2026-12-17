@@ -84,16 +84,19 @@ impl ReasoningEffort {
         }
     }
 
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = ();
+
     /// 官方 `THINKING_MAPPING` 的 `(enable_thinking=None, effort)` 行。
-    /// `None`（= 不注入 effort 指令）只出现在"显式关思考但给了档"的组合，
-    /// 文本路径用不到；这里保留完整语义。
-    pub fn from_str(s: &str) -> Option<Self> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "xhigh" => Some(Self::XHigh),
-            "high" => Some(Self::High),
-            "low" => Some(Self::Low),
-            "off" => Some(Self::Off),
-            _ => None,
+            "xhigh" => Ok(Self::XHigh),
+            "high" => Ok(Self::High),
+            "low" => Ok(Self::Low),
+            "off" => Ok(Self::Off),
+            _ => Err(()),
         }
     }
 }

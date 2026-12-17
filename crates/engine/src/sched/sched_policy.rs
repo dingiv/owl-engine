@@ -61,8 +61,8 @@
 //!   match phase.next(&actives, batch_ok, Instant::now()) { Some(Plan{..}) => 发对应 StepAction, None => Idle }
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
 use owl_store::StoreFacts;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ===========================================================================
 // §1 静态几何（boot 派生一次；由引擎注入）

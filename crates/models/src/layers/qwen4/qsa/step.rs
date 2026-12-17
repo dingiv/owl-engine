@@ -121,12 +121,12 @@ impl QsaStepArrays {
         let meta = build_metadata(cfg, seq_lens, query_start, &flat, stride)
             .map_err(|e| ModelError::Msg(format!("QSA meta: {e}")))?;
 
-        let t = *query_start.last().unwrap_or(&0);
-        let s = seq_lens.len();
+        let _t = *query_start.last().unwrap_or(&0);
+        let _s = seq_lens.len();
         // 可见 token 上界：`visible_groups` 是 **host 侧真值**（build_metadata 产出）。
         // `None` 的冻结档由调用方在需要时自行覆盖（decode/propose 图档：W 烘进图）。
         let max_vis = meta.visible_groups.iter().copied().max().unwrap_or(0) as usize;
-        let w_cap = Some(max_vis.saturating_mul(cfg.compress as usize));
+        let w_cap = Some(max_vis.saturating_mul(cfg.compress));
 
         let width = widths.work.unwrap_or(meta.k_work.len());
         if meta.k_work.len() > width {
@@ -149,7 +149,7 @@ impl QsaStepArrays {
             .iter()
             .map(|k| (k.group * cfg.compress as u32) as f32)
             .collect();
-        let mut fill = |mut v: Vec<f32>, pad_v: f32| {
+        let fill = |mut v: Vec<f32>, pad_v: f32| {
             v.resize(width, pad_v);
             v
         };
@@ -244,8 +244,8 @@ impl QsaTableArena {
             SegDecl::new(Dtype::U32, d.work.max(1), 8, SegKind::Generic), // work_group
             SegDecl::new(Dtype::U32, d.work.max(1), 8, SegKind::SlotTable), // work_slot
             SegDecl::new(Dtype::F32, d.work.max(1), 8, SegKind::PosTable), // work_pos
-            SegDecl::new(Dtype::U32, d.seqs, 8, SegKind::Generic),    // seq_base
-            SegDecl::new(Dtype::U32, d.seqs + 1, 8, SegKind::Generic), // query_start
+            SegDecl::new(Dtype::U32, d.seqs, 8, SegKind::Generic),        // seq_base
+            SegDecl::new(Dtype::U32, d.seqs + 1, 8, SegKind::Generic),    // query_start
             SegDecl::new(Dtype::U32, d.seqs * d.stride, 8, SegKind::PageTable), // bt u32
             SegDecl::new(Dtype::F32, d.seqs * d.stride, 8, SegKind::PageTable), // bt f32
         ]
@@ -384,22 +384,70 @@ impl QsaStepOwned {
         let arena = QsaTableArena::alloc(face, name, &dims).await?;
 
         // 写入（记账式：同流 FIFO 已保序，回执由 chunk 边界的 settle 统一收）
-        face.write_seg_queued(arena.token_to_req.arena, arena.token_to_req.seg, 0, Dtype::U32, bitsb(&a.token_to_req))
-            .await?;
-        face.write_seg_queued(arena.logical_pos.arena, arena.logical_pos.seg, 0, Dtype::U32, bitsb(&a.logical_pos))
-            .await?;
-        face.write_seg_queued(arena.visible.arena, arena.visible.seg, 0, Dtype::U32, bitsb(&a.visible))
-            .await?;
-        face.write_seg_queued(arena.work_seq.arena, arena.work_seq.seg, 0, Dtype::U32, bitsb(&a.work_seq))
-            .await?;
-        face.write_seg_queued(arena.work_group.arena, arena.work_group.seg, 0, Dtype::U32, bitsb(&a.work_group))
-            .await?;
-        face.write_seg_queued(arena.work_slot.arena, arena.work_slot.seg, 0, Dtype::U32, bitsb(&a.work_slot))
-            .await?;
-        face.write_seg_queued(arena.work_pos.arena, arena.work_pos.seg, 0, Dtype::F32, f32b(&a.work_pos))
-            .await?;
-        face.write_seg_queued(arena.seq_base.arena, arena.seq_base.seg, 0, Dtype::U32, bitsb(&a.seq_base))
-            .await?;
+        face.write_seg_queued(
+            arena.token_to_req.arena,
+            arena.token_to_req.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.token_to_req),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.logical_pos.arena,
+            arena.logical_pos.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.logical_pos),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.visible.arena,
+            arena.visible.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.visible),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.work_seq.arena,
+            arena.work_seq.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.work_seq),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.work_group.arena,
+            arena.work_group.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.work_group),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.work_slot.arena,
+            arena.work_slot.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.work_slot),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.work_pos.arena,
+            arena.work_pos.seg,
+            0,
+            Dtype::F32,
+            f32b(&a.work_pos),
+        )
+        .await?;
+        face.write_seg_queued(
+            arena.seq_base.arena,
+            arena.seq_base.seg,
+            0,
+            Dtype::U32,
+            bitsb(&a.seq_base),
+        )
+        .await?;
         face.write_seg_queued(
             arena.query_start.arena,
             arena.query_start.seg,

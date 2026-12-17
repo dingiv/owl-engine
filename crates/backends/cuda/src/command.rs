@@ -744,9 +744,11 @@ pub fn envelope_of(cmd: DeviceCommand, ack: Ack<Result<Outcome, ModelError>>) ->
             total_hint,
             segs,
             name,
-            ack: ack.adapt(|r: Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError>| {
-                r.map(|(a, m)| owl_iface::Outcome::Arena(a, m))
-            }),
+            ack: ack.adapt(
+                |r: Result<(u64, owl_iface::contract_vocab::ArenaManifest), ModelError>| {
+                    r.map(|(a, m)| owl_iface::Outcome::Arena(a, m))
+                },
+            ),
         },
         DeviceCommand::FreeLayout { arena } => Command::FreeLayout {
             arena,

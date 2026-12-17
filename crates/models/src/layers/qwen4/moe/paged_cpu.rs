@@ -341,7 +341,6 @@ impl QuantAct {
                 return Ok(());
             }
             // 非有限输入：整批退回标量档（部分写入会被覆盖）
-
         }
         fill_from_scalar(&mut self.x, &mut self.scale, &mut self.group_sum, xs, cols);
         Ok(())
@@ -423,46 +422,46 @@ fn fill_from_scalar(
     xs: &[&[f32]],
     cols: usize,
 ) {
-        let groups = cols / 32;
-        for (r, row) in xs.iter().enumerate() {
-            let base = r * cols;
-            for g in 0..groups {
-                let chunk = &row[g * 32..(g + 1) * 32];
-                // **8 条独立 amax 链**（2026-12-18）：单链 `amax.max(v.abs())` 是
-                // 32 级串行依赖（4 cycle/元素 ≈ 128 cycle/组，512 行 × 8 专家即
-                // 数千 cycle）；拆成 8 条链后 ILP 填满，与 `_mm256_max_ps` 同构。
-                // **8 个标量累加器 + `chunks_exact(8)`**：写成 `a[i & 7]` 是
-                // 运行期下标的 scatter，LLVM 不向量化（实测 2048 元素 6.8 µs ≈ 10 cycle/元素）。
-                let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                for c in chunk.chunks_exact(8) {
-                    a0 = a0.max(c[0].abs());
-                    a1 = a1.max(c[1].abs());
-                    a2 = a2.max(c[2].abs());
-                    a3 = a3.max(c[3].abs());
-                    a4 = a4.max(c[4].abs());
-                    a5 = a5.max(c[5].abs());
-                    a6 = a6.max(c[6].abs());
-                    a7 = a7.max(c[7].abs());
-                }
-                let amax = a0.max(a1).max(a2.max(a3)).max(a4.max(a5).max(a6.max(a7)));
-                let s = (amax / 127.0).max(1e-6);
-                scale[r * groups + g] = s;
-                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-                let mut sum = 0i32;
-                for (j, &v) in chunk.iter().enumerate() {
-                    // **无 libm `roundf` 的舍入**：`trunc(x + copysign(0.5, x))`
-                    // 与 `f32::round` 同为「半值远离零」；旧式 `.round()` 在基线
-                    // x86-64 上被编成 32 次库函数调用 / 组。
-                    let y = v * inv;
-                    let rr = (y + 0.5f32.copysign(y)) as i32;
-                    let q = rr.clamp(-127, 127) as i8;
-                    x[base + g * 32 + j] = q;
-                    sum += q as i32;
-                }
-                group_sum[r * groups + g] = sum;
+    let groups = cols / 32;
+    for (r, row) in xs.iter().enumerate() {
+        let base = r * cols;
+        for g in 0..groups {
+            let chunk = &row[g * 32..(g + 1) * 32];
+            // **8 条独立 amax 链**（2026-12-18）：单链 `amax.max(v.abs())` 是
+            // 32 级串行依赖（4 cycle/元素 ≈ 128 cycle/组，512 行 × 8 专家即
+            // 数千 cycle）；拆成 8 条链后 ILP 填满，与 `_mm256_max_ps` 同构。
+            // **8 个标量累加器 + `chunks_exact(8)`**：写成 `a[i & 7]` 是
+            // 运行期下标的 scatter，LLVM 不向量化（实测 2048 元素 6.8 µs ≈ 10 cycle/元素）。
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut a4, mut a5, mut a6, mut a7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for c in chunk.chunks_exact(8) {
+                a0 = a0.max(c[0].abs());
+                a1 = a1.max(c[1].abs());
+                a2 = a2.max(c[2].abs());
+                a3 = a3.max(c[3].abs());
+                a4 = a4.max(c[4].abs());
+                a5 = a5.max(c[5].abs());
+                a6 = a6.max(c[6].abs());
+                a7 = a7.max(c[7].abs());
             }
+            let amax = a0.max(a1).max(a2.max(a3)).max(a4.max(a5).max(a6.max(a7)));
+            let s = (amax / 127.0).max(1e-6);
+            scale[r * groups + g] = s;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            let mut sum = 0i32;
+            for (j, &v) in chunk.iter().enumerate() {
+                // **无 libm `roundf` 的舍入**：`trunc(x + copysign(0.5, x))`
+                // 与 `f32::round` 同为「半值远离零」；旧式 `.round()` 在基线
+                // x86-64 上被编成 32 次库函数调用 / 组。
+                let y = v * inv;
+                let rr = (y + 0.5f32.copysign(y)) as i32;
+                let q = rr.clamp(-127, 127) as i8;
+                x[base + g * 32 + j] = q;
+                sum += q as i32;
+            }
+            group_sum[r * groups + g] = sum;
         }
+    }
 }
 
 /// AVX2 档（2026-12-20）：与 [`fill_from_scalar`] **逐位一致**。
@@ -513,7 +512,7 @@ unsafe fn fill_from_avx2(
             let vinv = _mm256_set1_ps(inv);
             let mut iv = [_mm256_setzero_si256(); 4];
             let mut acc_sum = _mm256_setzero_si256();
-            for k in 0..4 {
+            for (k, slot) in iv.iter_mut().enumerate() {
                 let v = unsafe { _mm256_loadu_ps(p.add(k * 8)) };
                 let y = _mm256_mul_ps(v, vinv);
                 // copysign(0.5, y)：符号位取自 y，量值取 0.5
@@ -523,7 +522,7 @@ unsafe fn fill_from_avx2(
                 let i = _mm256_cvttps_epi32(t);
                 let i = _mm256_min_epi32(_mm256_max_epi32(i, vlo), vhi);
                 acc_sum = _mm256_add_epi32(acc_sum, i);
-                iv[k] = i;
+                *slot = i;
             }
             // 32×i32 → 32×i8（打包顺序 + 一次 32 位 lane 置换还原 0..31）
             let p01 = _mm256_packs_epi32(iv[0], iv[1]);
@@ -559,7 +558,8 @@ pub struct QaDesc {
 }
 
 impl QaDesc {
-    /// SAFETY: `x/scale/group_sum` 指向的缓冲必须在返回视图的整个使用期内存活，
+    /// # Safety
+    /// `x/scale/group_sum` 指向的缓冲必须在返回视图的整个使用期内存活，
     /// 且 `cols` 与分配时一致（owner 不得 resize/重新分配）。
     pub unsafe fn view<'a>(&self) -> QuantActView<'a> {
         let groups = self.cols / 32;
@@ -618,11 +618,14 @@ pub struct AwqExpert<'a> {
     pub cols: usize,
 }
 
+/// `check_i8*` 返回的激活三切片：`(x, scale, group_sum)`。
+type AwqPrefix<'b> = (&'b [i8], &'b [f32], &'b [i32]);
+
 impl<'a> AwqExpert<'a> {
     /// 形状自检（响亮拒：冷专家路径出错只会表现为"文本变差"，必须当场拦）。
     pub fn check(&self) -> Result<(), String> {
         let groups = self.cols / 32;
-        if self.rows == 0 || self.cols == 0 || self.cols % 32 != 0 || self.rows % 8 != 0 {
+        if self.rows == 0 || self.cols == 0 || !self.cols.is_multiple_of(32) || !self.rows.is_multiple_of(8) {
             return Err(format!(
                 "AwqExpert: rows={} cols={} 非法（rows%8==0、cols%32==0）",
                 self.rows, self.cols
@@ -828,6 +831,10 @@ impl<'a> AwqExpert<'a> {
     /// （局部 `[0, r1-r0)`）。无 AVX2/FMA 时回退到逐行单行核（同阶，慢 m 倍）。
     /// ⚠️ 台子入口（`examples/cpu_row_pool_bench micro`）也用它 ⇒ `pub`；
     /// 生产唯一调用者是 `run_rows`，不要在外面另起旁路。
+    ///
+    /// # Safety
+    /// `acts` 中视图必须在调用期间有效且 `cols` 与权重一致；`y` 的每个指针须指向
+    /// 至少 `r1 - r0` 个可写 f32，且各输出段互不重叠。
     pub unsafe fn gemv_i8_rows_m(
         &self,
         acts: &[QuantActView<'_>],
@@ -847,7 +854,10 @@ impl<'a> AwqExpert<'a> {
         }
         let span = r1 - r0;
         if y.len() != m {
-            return Err(format!("AwqExpert::gemv_i8_rows_m: y.len()={} ≠ m={m}", y.len()));
+            return Err(format!(
+                "AwqExpert::gemv_i8_rows_m: y.len()={} ≠ m={m}",
+                y.len()
+            ));
         }
         let mut qx = [std::ptr::null(); 8];
         let mut xs = [std::ptr::null(); 8];
@@ -953,7 +963,7 @@ impl<'a> AwqExpert<'a> {
         act: &QuantActView<'b>,
         act_row: usize,
         y: &[f32],
-    ) -> Result<(&'b [i8], &'b [f32], &'b [i32]), String> {
+    ) -> Result<AwqPrefix<'b>, String> {
         if y.len() != self.rows {
             return Err(format!(
                 "AwqExpert::gemv_i8: y.len()={} ≠ rows {}",
@@ -968,7 +978,7 @@ impl<'a> AwqExpert<'a> {
         &self,
         act: &QuantActView<'b>,
         act_row: usize,
-    ) -> Result<(&'b [i8], &'b [f32], &'b [i32]), String> {
+    ) -> Result<AwqPrefix<'b>, String> {
         if act.cols() != self.cols {
             return Err(format!(
                 "AwqExpert::gemv_i8: 激活 cols {} ≠ 权重 cols {}",
@@ -1295,9 +1305,9 @@ mod tests {
         // 恰好半值：一个元素 = 127（amax ⇒ inv = 1），其余 = ±(k + 0.5)
         let mut half = vec![0.0f32; cols];
         half[0] = 127.0;
-        for i in 1..cols {
+        for (i, slot) in half.iter_mut().enumerate().skip(1) {
             let k = (i % 120) as f32;
-            half[i] = if i % 2 == 0 { k + 0.5 } else { -(k + 0.5) };
+            *slot = if i % 2 == 0 { k + 0.5 } else { -(k + 0.5) };
         }
         rows.push(half);
         rows.push((0..cols).map(|i| (i as f32) * 1e3 - 5e5).collect());
@@ -1446,8 +1456,14 @@ mod tests {
             yp.clear();
             let mut want = vec![0.0f32; m * rows];
             for a in 0..m {
-                ex.gemv_i8_rows_view_into(&views[a], 0, 0, rows, &mut want[a * rows..(a + 1) * rows])
-                    .expect("单行核");
+                ex.gemv_i8_rows_view_into(
+                    &views[a],
+                    0,
+                    0,
+                    rows,
+                    &mut want[a * rows..(a + 1) * rows],
+                )
+                .expect("单行核");
             }
             assert_eq!(got, want, "m={m}: 共享权重读与逐行核不逐位一致");
         }

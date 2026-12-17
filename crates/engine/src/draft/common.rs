@@ -167,9 +167,11 @@ impl KvStepRows {
             });
         }
         let slot_at = |p: usize| -> Result<f32> {
-            let pg = *bt.get(p / page).ok_or_else(|| ModelError::EngineInvariant {
-                what: format!("KvStepRows: 页链 {} 页 < 位置 {p}", bt.len()),
-            })?;
+            let pg = *bt
+                .get(p / page)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("KvStepRows: 页链 {} 页 < 位置 {p}", bt.len()),
+                })?;
             Ok((pg * page as u32 + (p % page) as u32) as f32)
         };
         let mut slots = Vec::with_capacity(t);

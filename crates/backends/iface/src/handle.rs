@@ -1069,7 +1069,10 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
     /// **必须转发**：契约上的默认实现是 `None`（"本后端无账本"），不转发 =
     /// 上层闭合审计永远拿不到清单 —— 这正是"默认实现静默降级"的坑
     /// （2026-12-11 实测：审计只报差额、点不出名字）。
-    fn alloc_census_report(&self, top: usize) -> impl std::future::Future<Output = Option<String>> + Send {
+    fn alloc_census_report(
+        &self,
+        top: usize,
+    ) -> impl std::future::Future<Output = Option<String>> + Send {
         self.inner.alloc_census_report(top)
     }
 
@@ -1398,8 +1401,6 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
     /// 一模一样的东西不留两个名字，别名一律删）。
     #[allow(clippy::manual_async_fn)]
     fn htod_on(
-
-
         &mut self,
         stream: UpStream,
         dtype: Dtype,
@@ -1554,7 +1555,6 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.fence_streams(from)
     }
 
-
     /// **块内字节写入（延迟 ack）透传**。
     fn write_bytes_on_deferred(
         &mut self,
@@ -1563,7 +1563,8 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         offset_bytes: usize,
         data: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send>> {
-        self.inner.write_bytes_on_deferred(stream, dst, offset_bytes, data)
+        self.inner
+            .write_bytes_on_deferred(stream, dst, offset_bytes, data)
     }
 
     /// **记账式写透传**（2026-12-16）：回执挂到后端在飞清单，由
@@ -1575,7 +1576,8 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         offset_bytes: usize,
         data: Vec<u8>,
     ) -> impl Future<Output = Result<(), ModelError>> + Send {
-        self.inner.write_bytes_on_queued(stream, dst, offset_bytes, data)
+        self.inner
+            .write_bytes_on_queued(stream, dst, offset_bytes, data)
     }
 
     /// **复合分配申请/注销 + 写段**（2026-12-17）：三条都**透传内层**。
@@ -1589,9 +1591,8 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         segs: &[crate::contract_vocab::SegDecl],
         total_hint: usize,
         name: &str,
-    ) -> impl Future<
-        Output = Result<(u64, crate::contract_vocab::ArenaManifest), ModelError>,
-    > + Send {
+    ) -> impl Future<Output = Result<(u64, crate::contract_vocab::ArenaManifest), ModelError>> + Send
+    {
         self.inner.alloc_layout(segs, total_hint, name)
     }
 
@@ -1664,7 +1665,10 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.peer_import(credential, bytes, peer_uuid, name)
     }
 
-    fn peer_release(&mut self, ids: Vec<u64>) -> impl Future<Output = Result<(), ModelError>> + Send {
+    fn peer_release(
+        &mut self,
+        ids: Vec<u64>,
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
         self.inner.peer_release(ids)
     }
 
@@ -1750,7 +1754,6 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner
             .upload_pinned_on(stream, buf, dst, offset_bytes, len_bytes)
     }
-
 
     fn write_block_f32(
         &mut self,

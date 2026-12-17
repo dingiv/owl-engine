@@ -189,8 +189,7 @@ impl Mlp {
                 if xs.dtype == crate::tensor::Dtype::F16
                     && xs.shape().len() == 2
                     && xs.shape()[1] == cols
-                    && m >= 1
-                    && m <= 16
+                    && (1..=16).contains(&m)
                     && nchunk >= 1
                 {
                     // 目标 ~512 CTA（8 CTA/SM × 84 SM 的一半），并按 nchunk 取可整除的档
@@ -267,11 +266,8 @@ impl Mlp {
         // （`owl_mmq2_grp2_*_j8`，arena `[2m, I]` + 两段 `slice_view`）。
         // 不适用（W4A16/m<4/异型/开关关）就逐条原路 —— `gguf_group_shape` 是
         // **单发 mmq2 臂的同一道门**，不存在“组批挑了一个单发不会走的臂”。
-        let (gate, up) = match crate::layers::linear::gguf_group_gemm(
-            &[gp, up],
-            xs,
-            &ctx.env.gguf,
-        ) {
+        let (gate, up) = match crate::layers::linear::gguf_group_gemm(&[gp, up], xs, &ctx.env.gguf)
+        {
             Some(v) => (v[0].clone(), v[1].clone()),
             None => (gp.forward(xs, ctx), up.forward(xs, ctx)),
         };

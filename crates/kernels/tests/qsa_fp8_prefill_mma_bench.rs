@@ -18,7 +18,12 @@ use std::sync::Arc;
 const SRC_MMA: &str = include_str!("../cu/attn/qsa_prefill_attn_mma_fp8.cu");
 const SRC_WARP: &str = include_str!("../cu/attn/qsa_sparse_attention.cu");
 
-fn compile_with(ctx: &Arc<CudaContext>, body: &'static str, entry: &str, bt: usize) -> CudaFunction {
+fn compile_with(
+    ctx: &Arc<CudaContext>,
+    body: &'static str,
+    entry: &str,
+    bt: usize,
+) -> CudaFunction {
     let opts = cudarc::nvrtc::CompileOptions {
         arch: Some("compute_86"),
         include_paths: vec!["/usr/local/cuda/include".into()],
@@ -28,7 +33,10 @@ fn compile_with(ctx: &Arc<CudaContext>, body: &'static str, entry: &str, bt: usi
     let src = Box::leak(patched.into_boxed_str());
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts)
         .unwrap_or_else(|e| panic!("nvrtc {entry} bt={bt}: {e:?}"));
-    ctx.load_module(ptx).expect("module").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
 }
 
 fn compile(ctx: &Arc<CudaContext>, body: &'static str, entry: &str) -> CudaFunction {
@@ -45,11 +53,16 @@ fn mk_fp8(n: usize, seed: u64) -> Vec<u8> {
             s ^= s << 17;
             // e4m3 的有限值域：跳过 NaN(0x7f/0xff) 与指数全 1 的极端
             let b = (s & 0x7e) as u8; // 限幅到较小指数，避免 inf/NaN
-            if b == 0x7e { 0x3c } else { b | ((s >> 8) as u8 & 0x80) }
+            if b == 0x7e {
+                0x3c
+            } else {
+                b | ((s >> 8) as u8 & 0x80)
+            }
         })
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)] // benchmark 形状/对照参数显式展开
 fn run(
     ctx: &Arc<CudaContext>,
     f: &CudaFunction,
@@ -75,7 +88,11 @@ fn run(
     let sel: Vec<i32> = (0..t * w)
         .map(|i| {
             let (tt, j) = (i / w, i % w);
-            if j < valid_len { ((tt * 3 + j * 17) % npool) as i32 } else { -1 }
+            if j < valid_len {
+                ((tt * 3 + j * 17) % npool) as i32
+            } else {
+                -1
+            }
         })
         .collect();
     let valid: Vec<u32> = vec![valid_len as u32; t];
@@ -92,7 +109,7 @@ fn run(
     let mut dbt = unsafe { stream.alloc::<f32>(bt.len()) }.unwrap();
     let mut dt2r = unsafe { stream.alloc::<u32>(t) }.unwrap();
     let mut ddep = unsafe { stream.alloc::<u32>(1) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
     stream.memcpy_htod(&kpool, &mut dk).unwrap();
     stream.memcpy_htod(&vpool, &mut dv).unwrap();
     stream.memcpy_htod(&q, &mut dq).unwrap();
@@ -112,15 +129,26 @@ fn run(
     let (t2rp, _) = dt2r.device_ptr(&stream);
     let (depp, _) = ddep.device_ptr(&stream);
     let (op, _) = dout.device_ptr(&stream);
-    let (t_i, hq_i, hkv_i, d_i, w_i, pg_i, mp_i) =
-        (t as i32, hq as i32, hkv as i32, d as i32, w as i32, page as i32, nb as i32);
+    let (t_i, hq_i, hkv_i, d_i, w_i, pg_i, mp_i) = (
+        t as i32,
+        hq as i32,
+        hkv as i32,
+        d as i32,
+        w as i32,
+        page as i32,
+        nb as i32,
+    );
     // ⚠️ 两档的 grid **不同**：warp 档一 warp 一头、`grid.y = ceil(Hq/8)`；
     // mma 档一 CTA 一 token、`grid = (T,1)`。用同一个 grid 会让 warp 档只算一半头
     // （台子上表现为"全错"，实测过）。
     let gy = if mma { 1 } else { (hq.div_ceil(8)) as u32 };
-    let cfg = LaunchConfig { grid_dim: (t as u32, gy, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    let cfg = LaunchConfig {
+        grid_dim: (t as u32, gy, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
     let launch = || {
-        let mut b = unsafe { stream.launch_builder(f) };
+        let mut b = stream.launch_builder(f);
         unsafe {
             b.arg(&qp)
                 .arg(&kp)
@@ -159,7 +187,10 @@ fn run(
     }
     let mut out = vec![0u16; t * hq * d];
     stream.memcpy_dtoh(&dout, &mut out).unwrap();
-    let vals: Vec<f32> = out.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
+    let vals: Vec<f32> = out
+        .iter()
+        .map(|b| half::f16::from_bits(*b).to_f32())
+        .collect();
     (best, vals)
 }
 
@@ -177,9 +208,16 @@ fn qsa_fp8_prefill_mma_matches_warp_and_bench() {
     // ① 数值门（T=32 够覆盖 tile 边界；W=1024 与生产同）
     let (_, a) = run(&ctx, &f_warp, false, 32, 16, 2, 256, 32, 1024, 600, 5);
     let (_, b) = run(&ctx, &f_mma, true, 32, 16, 2, 256, 32, 1024, 600, 5);
-    let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let md = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     let mx = a.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
-    eprintln!("[qsa-fp8-mma] T=32 W=1024 vs warp: max|Δ|/max = {:.3e}", md / mx);
+    eprintln!(
+        "[qsa-fp8-mma] T=32 W=1024 vs warp: max|Δ|/max = {:.3e}",
+        md / mx
+    );
     assert!(md / mx < 3e-3, "fp8 mma 与 warp 档差 {:.3e}", md / mx);
 
     // ② 台子（生产几何）
@@ -192,7 +230,6 @@ fn qsa_fp8_prefill_mma_matches_warp_and_bench() {
         );
     }
 }
-
 
 /// **QP_VT_PAD 扫描**（2026-12-13 W10）：`s_vt[d][item]` 的行填充，影响 smem
 /// bank 冲突。逐位必须一致（只改布局，不改算术）。
@@ -214,14 +251,32 @@ fn qsa_fp8_prefill_mma_vt_pad_sweep() {
         };
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts)
             .unwrap_or_else(|e| panic!("nvrtc pad={pad}: {e:?}"));
-        ctx.load_module(ptx).expect("module")
-            .load_function("owl_qsa_prefill_attn_fp8_mma_f16").expect("fn")
+        ctx.load_module(ptx)
+            .expect("module")
+            .load_function("owl_qsa_prefill_attn_fp8_mma_f16")
+            .expect("fn")
     };
-    let (_, base) = run(&ctx, &compile_pad(2), true, 32, 16, 2, 256, 32, 1024, 600, 5);
+    let (_, base) = run(
+        &ctx,
+        &compile_pad(2),
+        true,
+        32,
+        16,
+        2,
+        256,
+        32,
+        1024,
+        600,
+        5,
+    );
     for pad in [2usize, 4, 6, 8] {
         let f = compile_pad(pad);
         let (_, v) = run(&ctx, &f, true, 32, 16, 2, 256, 32, 1024, 600, 5);
-        let md = base.iter().zip(&v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let md = base
+            .iter()
+            .zip(&v)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
         let mut best = f64::MAX;
         for (w, valid) in [(1024usize, 600usize), (512, 512)] {
             let (us, _) = run(&ctx, &f, true, 512, 16, 2, 256, 32, w, valid, 20);
@@ -254,14 +309,32 @@ fn qsa_fp8_prefill_mma_qk_pad_sweep() {
         };
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts)
             .unwrap_or_else(|e| panic!("nvrtc d_pad={pad}: {e:?}"));
-        ctx.load_module(ptx).expect("module")
-            .load_function("owl_qsa_prefill_attn_fp8_mma_f16").expect("fn")
+        ctx.load_module(ptx)
+            .expect("module")
+            .load_function("owl_qsa_prefill_attn_fp8_mma_f16")
+            .expect("fn")
     };
-    let (_, base) = run(&ctx, &compile_pad(0), true, 32, 16, 2, 256, 32, 1024, 600, 5);
+    let (_, base) = run(
+        &ctx,
+        &compile_pad(0),
+        true,
+        32,
+        16,
+        2,
+        256,
+        32,
+        1024,
+        600,
+        5,
+    );
     for pad in [0usize, 8, 16, 24] {
         let f = compile_pad(pad);
         let (_, v) = run(&ctx, &f, true, 32, 16, 2, 256, 32, 1024, 600, 5);
-        let md = base.iter().zip(&v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let md = base
+            .iter()
+            .zip(&v)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
         let mut best = f64::MAX;
         for (w, valid) in [(1024usize, 600usize), (512, 512)] {
             let (us, _) = run(&ctx, &f, true, 512, 16, 2, 256, 32, w, valid, 20);
@@ -294,16 +367,26 @@ fn qsa_fp8_prefill_mma_split_sweep() {
         };
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts)
             .unwrap_or_else(|e| panic!("nvrtc split={sp}: {e:?}"));
-        ctx.load_module(ptx).expect("module")
-            .load_function("owl_qsa_prefill_attn_fp8_mma_f16").expect("fn")
+        ctx.load_module(ptx)
+            .expect("module")
+            .load_function("owl_qsa_prefill_attn_fp8_mma_f16")
+            .expect("fn")
     };
     let f_warp = compile(&ctx, SRC_WARP, "owl_qsa_sparse_attention_paged_warp_fp8");
     let (_, ref_out) = run(&ctx, &f_warp, false, 32, 16, 2, 256, 32, 1024, 600, 5);
-    let mx = ref_out.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
+    let mx = ref_out
+        .iter()
+        .map(|v| v.abs())
+        .fold(0f32, f32::max)
+        .max(1e-6);
     for sp in [4usize, 8] {
         let f = compile_split(sp);
         let (_, v) = run(&ctx, &f, true, 32, 16, 2, 256, 32, 1024, 600, 5);
-        let md = ref_out.iter().zip(&v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let md = ref_out
+            .iter()
+            .zip(&v)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
         let (us, _) = run(&ctx, &f, true, 512, 16, 2, 256, 32, 1024, 600, 20);
         let (us2, _) = run(&ctx, &f, true, 512, 16, 2, 256, 32, 512, 512, 20);
         eprintln!("[qsa-split] split={sp}: W1024 {us:.1} µs / W512 {us2:.1} µs · vs warp max|Δ|/max = {:.3e}", md / mx);

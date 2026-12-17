@@ -31,7 +31,7 @@ pub fn rms_norm_grouped(
     group: usize,
     eps: f32,
 ) -> Result<Vec<f32>, ModelError> {
-    if rows == 0 || cols == 0 || group == 0 || cols % group != 0 {
+    if rows == 0 || cols == 0 || group == 0 || !cols.is_multiple_of(group) {
         return Err(ModelError::Msg(format!(
             "Qwen4 ref rmsnorm: rows={rows} cols={cols} group={group} 非法"
         )));
@@ -132,7 +132,7 @@ pub fn hyper_mix(
     w: &HyperWeights,
 ) -> Result<HyperMix, ModelError> {
     let width = hc * hidden;
-    if hyper_input.len() % width != 0 {
+    if !hyper_input.len().is_multiple_of(width) {
         return Err(ModelError::Msg(format!(
             "Qwen4 ref HC: 输入 {} 不是 hc*hidden={width} 的整数倍",
             hyper_input.len()
@@ -187,7 +187,7 @@ pub fn hyper_combine(
     hidden: usize,
 ) -> Result<Vec<f32>, ModelError> {
     let width = hc * hidden;
-    if hyper_input.len() % width != 0 {
+    if !hyper_input.len().is_multiple_of(width) {
         return Err(ModelError::Msg("Qwen4 ref HC combine: 输入形状不符".into()));
     }
     let rows = hyper_input.len() / width;
@@ -352,7 +352,7 @@ pub fn moe_token(
     top_k: usize,
     w: &MoeWeights,
 ) -> Result<Vec<f32>, ModelError> {
-    if x.len() != hidden || w.router.len() % hidden != 0 {
+    if x.len() != hidden || !w.router.len().is_multiple_of(hidden) {
         return Err(ModelError::Msg(
             "Qwen4 ref MoE: 输入/router 形状不符".into(),
         ));
@@ -535,7 +535,9 @@ mod tests {
             },
             eh_proj: gen(hidden * 2 * hidden),
         };
-        let h: Vec<f32> = (0..width).map(|i| ((i as f32 * 0.31).sin()) * 0.5).collect();
+        let h: Vec<f32> = (0..width)
+            .map(|i| ((i as f32 * 0.31).sin()) * 0.5)
+            .collect();
         let e: Vec<f32> = (0..hidden).map(|i| 0.2 + 0.1 * i as f32).collect();
         let got = mtp_front(&h, &e, hc, hidden, 1e-6, &w).expect("front");
 
@@ -543,21 +545,22 @@ mod tests {
         let hn = rms_norm_grouped(&h, &w.norm_hidden, 1, width, hidden, 1e-6).unwrap();
         let en = rms_norm_grouped(&e, &w.norm_embedding, 1, hidden, hidden, 1e-6).unwrap();
         for c in 0..hc {
+            let hnc = &hn[c * hidden..(c + 1) * hidden];
             let mut want = vec![0.0f32; hidden];
-            for o in 0..hidden {
+            for (o, want_o) in want.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
-                for i in 0..hidden {
-                    acc = en[i].mul_add(w.eh_proj[o * 2 * hidden + i], acc);
+                for (i, &en_i) in en.iter().enumerate() {
+                    acc = en_i.mul_add(w.eh_proj[o * 2 * hidden + i], acc);
                 }
-                for i in 0..hidden {
-                    acc = hn[c * hidden + i].mul_add(w.eh_proj[o * 2 * hidden + hidden + i], acc);
+                for (i, &hn_i) in hnc.iter().enumerate() {
+                    acc = hn_i.mul_add(w.eh_proj[o * 2 * hidden + hidden + i], acc);
                 }
-                want[o] = acc;
+                *want_o = acc;
             }
-            for o in 0..hidden {
+            for (o, &want_o) in want.iter().enumerate() {
                 assert_eq!(
                     got[c * hidden + o].to_bits(),
-                    want[o].to_bits(),
+                    want_o.to_bits(),
                     "stream {c} 维 {o}: 拼接 GEMM 与列半拆不等"
                 );
             }
@@ -595,35 +598,20 @@ mod tests {
         // 入参 = `mixed`（单行 [1, hidden]）⇒ 返回同宽全零即"零 block"
         let zero = |x: &[f32]| Ok(vec![0.0f32; x.len()]);
         let (flat, y) = mtp_layer(
-            &streams,
-            hc,
-            hidden,
-            lowrank,
-            1e-6,
-            &attn_hc,
-            &mlp_hc,
-            &head_hc,
-            zero,
-            zero,
+            &streams, hc, hidden, lowrank, 1e-6, &attn_hc, &mlp_hc, &head_hc, zero, zero,
         )
         .expect("mtp_layer");
         assert_eq!(flat, streams, "零 block ⇒ flat == 输入（逐位）");
         let want = hyper_mix(&streams, hc, hidden, lowrank, 1e-6, &head_hc).unwrap();
         assert_eq!(y, want.mixed, "head_mix 必须等于 hyper_mix(Final)");
-        assert!(want.injection.iter().all(|v| *v == 1.0), "全局 mixer 无 inject");
+        assert!(
+            want.injection.iter().all(|v| *v == 1.0),
+            "全局 mixer 无 inject"
+        );
         // 形状拒启（attn 返回错行数）
         let bad = |x: &[f32]| Ok(vec![0.0f32; x.len() + 1]);
         assert!(mtp_layer(
-            &streams,
-            hc,
-            hidden,
-            lowrank,
-            1e-6,
-            &attn_hc,
-            &mlp_hc,
-            &head_hc,
-            bad,
-            zero,
+            &streams, hc, hidden, lowrank, 1e-6, &attn_hc, &mlp_hc, &head_hc, bad, zero,
         )
         .is_err());
     }

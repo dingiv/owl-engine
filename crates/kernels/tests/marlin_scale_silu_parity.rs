@@ -49,7 +49,7 @@ fn marlin_scale_silu_epi_matches_chain() {
     let ws_len = owl_kernels::family::marlin::v2_workspace_len(N);
     let ws_h = vec![0i32; ws_len];
     let tmp_h = vec![0u8; 64 << 20];
-    let (mut a, mut b, mut c0, mut c1, mut s, mut z, mut ws, tmp);
+    let (mut a, mut b, c0, c1, mut s, mut z, mut ws, tmp);
     unsafe {
         a = stream.alloc::<u16>(a_h.len()).unwrap();
         b = stream.alloc::<i32>(b_h.len()).unwrap();

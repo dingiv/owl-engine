@@ -34,8 +34,9 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
         Command::AllocLayout { total_hint, .. } => E::new("alloc_layout", "").bytes(*total_hint),
         Command::FreeLayout { .. } => E::new("free_layout", ""),
         Command::HtodRaw { stream, .. } => E::new("htod_raw", stream_label(*stream)),
-        Command::HtodRawChunks { writes, stream, .. } => E::new("htod_raw_chunks", stream_label(*stream))
-            .bytes(writes.iter().map(|w| w.3).sum()),
+        Command::HtodRawChunks { writes, stream, .. } => {
+            E::new("htod_raw_chunks", stream_label(*stream)).bytes(writes.iter().map(|w| w.3).sum())
+        }
         // 控制面（无块、无数据流）：pin 页表
         Command::HostRegister { .. } => E::new("host_register", ""),
         Command::HostUnregister { .. } => E::new("host_unregister", ""),
@@ -114,9 +115,7 @@ pub(super) fn entry_of(ctx: &GpuCtx, cmd: &Command) -> TraceEntry {
         } => E::new("write_seg", stream_label(*stream))
             .name(format!("arena {arena}#{seg}"))
             .bytes(data.len()),
-        Command::WriteSegs {
-            writes, stream, ..
-        } => E::new("write_segs", stream_label(*stream))
+        Command::WriteSegs { writes, stream, .. } => E::new("write_segs", stream_label(*stream))
             .bytes(writes.iter().map(|w| w.bytes.len()).sum()),
         Command::UploadPinned {
             dst,
@@ -230,9 +229,7 @@ pub(super) fn cmd_stream(c: &Command) -> u8 {
         | Command::HtodChunks { stream, .. }
         | Command::WriteSeg { stream, .. }
         | Command::WriteSegs { stream, .. }
-        | Command::HtodRaw { stream, .. } => {
-            1u8 << (*stream as usize)
-        }
+        | Command::HtodRaw { stream, .. } => 1u8 << (*stream as usize),
         Command::UploadPinned { stream, .. } => 1u8 << (*stream as usize),
         // COMPUTE 流:发射 / 清零分配 / 设备内拷贝 / 图回放
         Command::Launch { .. }

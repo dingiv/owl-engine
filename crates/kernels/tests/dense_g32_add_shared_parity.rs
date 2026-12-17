@@ -70,7 +70,7 @@ fn dense_g32_add_shared_matches_chain() {
     }
 
     let (mut dw, mut ds, mut dz, mut dx, mut dr, mut dsg);
-    let (mut dshared, mut dref, mut dnew);
+    let (dshared, dref, dnew);
     unsafe {
         dw = stream.alloc::<u8>(w.len()).unwrap();
         ds = stream.alloc::<u16>(s.len()).unwrap();

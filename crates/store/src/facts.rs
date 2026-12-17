@@ -64,10 +64,7 @@ impl crate::Store {
         let disk_free_pages = match self.core.disk.kv_disk_block_bytes() {
             Some(blk) => {
                 let per = blk / stats.block_bytes.max(1);
-                self.core
-                    .disk
-                    .kv_disk_free_slots()?
-                    .saturating_mul(per)
+                self.core.disk.kv_disk_free_slots()?.saturating_mul(per)
             }
             None => 0,
         };
@@ -122,10 +119,7 @@ impl crate::Store {
     ///
     /// 判据/水位/上限全在 [`crate::PressurePolicy`]；这里只从 store 自身
     /// 账本算目标，返回 `(KV 槽, 快照字节, 宿主 KV 槽, 宿主快照条)`。
-    pub fn pressure_need(
-        &self,
-        signals: &crate::PressureSignals,
-    ) -> (usize, usize, usize, usize) {
+    pub fn pressure_need(&self, signals: &crate::PressureSignals) -> (usize, usize, usize, usize) {
         let p = crate::PressurePolicy::new();
         let slots = p.relief_pool_slots(signals.pool_total_pages, signals.pool_free_pages);
         // **硬预算兜底**：驱动 free 已低于 reserve 时，即使池水位看起来
@@ -202,10 +196,7 @@ impl crate::Store {
         match self.core.plan_rekey_snap_disk(old, new) {
             Ok(p) => Ok(Some(p)),
             Err(StoreError::Busy(_)) => {
-                owl_shared::log_warn!(
-                    "img-evict",
-                    "盘层重挂跳过共享键:{old:?} → {new:?}"
-                );
+                owl_shared::log_warn!("img-evict", "盘层重挂跳过共享键:{old:?} → {new:?}");
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -225,7 +216,11 @@ impl crate::Store {
     /// 扫盘与删除是 engine I/O；账本视图由 store 给出。
     pub fn snap_disk_gc_view(
         &self,
-    ) -> Option<(std::path::PathBuf, std::collections::HashSet<std::path::PathBuf>, usize)> {
+    ) -> Option<(
+        std::path::PathBuf,
+        std::collections::HashSet<std::path::PathBuf>,
+        usize,
+    )> {
         if !self.core.snap_disk_enabled() {
             return None;
         }
@@ -278,8 +273,8 @@ impl crate::Store {
     /// 在本方法，engine 只负责调用。
     pub fn report_unreturned(&self, turn: u64) -> StoreResult<()> {
         let cell = self.core.ledger_cell();
-        let loans = crate::book_lock(&cell)?
-            .open_loans(|o| o == owl_iface::handle::Owner::Turn(turn));
+        let loans =
+            crate::book_lock(&cell)?.open_loans(|o| o == owl_iface::handle::Owner::Turn(turn));
         if loans.is_empty() {
             return Ok(());
         }

@@ -44,8 +44,7 @@ pub struct ImgSpan {
     pub img_tag: u64,
 }
 
-impl ImgSpan {
-}
+impl ImgSpan {}
 
 /// **位置三元组**(与 `MropeCfg` 的 `[T,H,W]` 同序;i32 足够覆盖 262k)。
 pub type Pos3 = [i32; 3];

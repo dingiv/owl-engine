@@ -100,7 +100,7 @@ impl Qwen4QsaIndexerCfg {
                 self.budget, self.compress
             ));
         }
-        if self.rotary_dim == 0 || self.rotary_dim % 2 != 0 || self.rotary_dim > self.dim {
+        if self.rotary_dim == 0 || !self.rotary_dim.is_multiple_of(2) || self.rotary_dim > self.dim {
             return Err(format!(
                 "Qwen4QsaIndexerCfg: rotary_dim {} 必须为正偶数且 <= dim {}",
                 self.rotary_dim, self.dim
@@ -341,11 +341,7 @@ impl Qwen4Qsa {
     /// 按 `t·n + h·hd + qw` 直读 ⇒ 每层省一发 `owl_narrow_strided_f16`。
     /// 拆三发档 `k_proj` 的输出本来就是紧排 `[tokens, kv·hd]`（等价于
     /// `grp=hkv, tok_stride=kv·hd, off=0`），同一条路，不物化。
-    fn project_qkv(
-        &self,
-        xs: &TensorOps,
-        ctx: &ForwardCtx,
-    ) -> (QSource, KSource, VSource) {
+    fn project_qkv(&self, xs: &TensorOps, ctx: &ForwardCtx) -> (QSource, KSource, VSource) {
         let kw = self.hkv * self.hd;
         if !self.qkv_live.load(std::sync::atomic::Ordering::Relaxed) {
             return (
@@ -366,7 +362,7 @@ impl Qwen4Qsa {
                 },
             );
         }
-        let tokens = ctx.tokens;
+        let _tokens = ctx.tokens;
         let merged = self
             .qkv
             .as_ref()
@@ -397,7 +393,7 @@ impl Qwen4Qsa {
     }
 
     /// k 归一（直读两级几何；`[tokens·hkv, hd]` → `[tokens, hkv·hd]`）。
-    fn k_normed(&self, k: &KSource, ctx: &ForwardCtx, tokens: usize) -> TensorOps {
+    fn k_normed(&self, k: &KSource, _ctx: &ForwardCtx, tokens: usize) -> TensorOps {
         let rows = tokens * self.hkv;
         self.k_norm
             .forward_tiled(&k.src, rows, self.hkv, k.tok_stride, self.hd, k.off)
@@ -721,7 +717,14 @@ impl Qwen4Qsa {
             self.k_normed(&k_src, ctx, tokens)
         } else {
             let kw = hkv * hd;
-            let k_tight = narrow_strided(&k_src.src, tokens, k_src.tok_stride, k_src.off, kw, vec![tokens, kw]);
+            let k_tight = narrow_strided(
+                &k_src.src,
+                tokens,
+                k_src.tok_stride,
+                k_src.off,
+                kw,
+                vec![tokens, kw],
+            );
             self.k_norm.forward(&k_tight, ctx)
         };
         // **q 直读打包 q_raw 的前半段**（2026-12-14 刀 narrow②）：`q_raw` 的行 = `[q | gate]`，
@@ -778,7 +781,14 @@ impl Qwen4Qsa {
         let gate = if gate_packed.is_some() {
             q_src.src.clone()
         } else {
-            narrow_strided(&q_src.src, tokens * hq, 2 * hd, hd, hd, vec![tokens, hq * hd])
+            narrow_strided(
+                &q_src.src,
+                tokens * hq,
+                2 * hd,
+                hd,
+                hd,
+                vec![tokens, hq * hd],
+            )
         };
         let q = rope.forward_q(ctx, &q, pos, tokens, hq);
         let k = rope.forward_k(ctx, &k, pos, tokens, hkv);
@@ -894,7 +904,9 @@ impl Qwen4Qsa {
         } else {
             let q_idx = narrow_strided(&qk, tokens, total, 0, q_rows, vec![tokens, q_rows]);
             let q_flat = q_idx.reshape(vec![tokens * ix.heads, ix.dim]);
-            idx_q_norm.forward(&q_flat, ctx).reshape(vec![tokens, q_rows])
+            idx_q_norm
+                .forward(&q_flat, ctx)
+                .reshape(vec![tokens, q_rows])
         };
         let q_rot = rope.forward_q_dim(ctx, &q_normed, pos, tokens, ix.heads, ix.dim);
         let q3i = q_rot.reshape(vec![tokens, ix.heads, ix.dim]);
@@ -1421,7 +1433,7 @@ mod tests {
 
         let ms = [1usize, 5];
         let mut got: Vec<Vec<Vec<f32>>> = vec![Vec::new(), Vec::new()];
-        for pi in 0..2 {
+        for (pi, got_slot) in got.iter_mut().enumerate() {
             let mut gpu = gpu_client().await;
             let opts = crate::formats::load::LoadOpts::new(&gpu, Dtype::F16);
             let arm = if pi == 0 {
@@ -1482,7 +1494,7 @@ mod tests {
                     }
                     out
                 };
-                got[pi].push(flat);
+                got_slot.push(flat);
             }
             gpu.close().await.expect("关机");
         }

@@ -141,7 +141,7 @@ fn marlin_graph_ncu() {
         const REPLAY: usize = 8;
         let t0 = std::time::Instant::now();
         for _ in 0..REPLAY {
-            unsafe { graph.launch() }.expect("graph launch");
+            graph.launch().expect("graph launch");
         }
         stream.synchronize().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / (REPLAY * REPS) as f64;
@@ -153,7 +153,7 @@ fn marlin_graph_ncu() {
         );
         // 让 ncu 有干净的匹配窗口：再 replay 几次
         for _ in 0..4 {
-            unsafe { graph.launch() }.expect("graph launch");
+            graph.launch().expect("graph launch");
         }
         stream.synchronize().unwrap();
     }

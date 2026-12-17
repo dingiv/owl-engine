@@ -272,7 +272,7 @@ async fn attach_cpu_bridge<D: DeviceClient>(
 ) -> Result<()> {
     use owl_iface::contract::Dtype;
     use owl_models::layers::qwen4::moe::cpu_bridge::{
-        CpuBridgeLayer, CpuBridgeRuntime, PrefillShare, PrefillScratch, CPU_BRIDGE_MAX_T,
+        CpuBridgeLayer, CpuBridgeRuntime, PrefillScratch, PrefillShare, CPU_BRIDGE_MAX_T,
     };
     use owl_models::layers::qwen4::moe::cpu_pool::{CpuExpertMath, CpuPool};
     use owl_models::layers::qwen4::moe::cpu_row_pool::ExpertTable;
@@ -515,8 +515,6 @@ pub struct ModelLoader<'a, D: DeviceClient> {
     mmproj: Option<std::path::PathBuf>,
     /// MTP 头覆盖路径(目录或 `.gguf`;None = 检查点自带)
     mtp_override: Option<std::path::PathBuf>,
-    /// **Paged Experts 每层槽数**（None = 全驻留档；Qwen4Fp8 臂专用）。
-    paged_slots: Option<usize>,
     /// **PLE 表落地方式**（`[store.ple] table`）。
     ple_table: owl_shared::config::PleTableTier,
     /// **Qwen4 lm_head 计划**（`[model] head_quant`；F16 = 关闭）。
@@ -552,7 +550,6 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             vision_gemm: owl_models::layers::vision::VisionGemm::F16,
             mmproj: None,
             mtp_override: None,
-            paged_slots: None,
             ple_table: owl_shared::config::PleTableTier::Pinned,
             head_plan: QuantPlan::F16,
             dense_plan: QuantPlan::F16,
@@ -1059,6 +1056,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
 
     /// **Paged Experts 档**（Qwen4 专用）：MoE 层不装载 E-bank，host store +
     /// K 槽 + 驻留状态由本入口构建后 attach 到模型。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub async fn load_qwen4_paged(
         &mut self,
         dir: &Path,
@@ -1147,12 +1145,18 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             }
         };
         let policy = match evict {
-            owl_shared::config::MoeEvict::Lru => owl_models::layers::qwen4::moe::paged::EvictPolicy::Lru,
-            owl_shared::config::MoeEvict::Lfu => owl_models::layers::qwen4::moe::paged::EvictPolicy::Lfu,
+            owl_shared::config::MoeEvict::Lru => {
+                owl_models::layers::qwen4::moe::paged::EvictPolicy::Lru
+            }
+            owl_shared::config::MoeEvict::Lfu => {
+                owl_models::layers::qwen4::moe::paged::EvictPolicy::Lfu
+            }
             owl_shared::config::MoeEvict::Static => {
                 owl_models::layers::qwen4::moe::paged::EvictPolicy::Static
             }
-            owl_shared::config::MoeEvict::Host => owl_models::layers::qwen4::moe::paged::EvictPolicy::Host,
+            owl_shared::config::MoeEvict::Host => {
+                owl_models::layers::qwen4::moe::paged::EvictPolicy::Host
+            }
         };
         if policy == owl_models::layers::qwen4::moe::paged::EvictPolicy::Static && cpu.is_none() {
             return Err(ModelError::Msg(
@@ -1211,7 +1215,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             .map(|c| (c.prefill_share, c.prefill_max_t))
             .unwrap_or((0.0, 0));
         if pf_share > 0.0 {
-            if !(pf_share < 1.0) {
+            if pf_share.is_nan() || pf_share >= 1.0 {
                 return Err(ModelError::Msg(format!(
                     "[store.moe] prefill_cpu_share={pf_share} 必须 < 1.0（GPU ring 至少留 1 个专家位）"
                 )));
@@ -1235,7 +1239,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             }
             if quant != owl_models::layers::qwen4::moe::paged::PagedQuant::AwqG32A8 {
                 return Err(ModelError::Msg(
-                    "[store.moe] prefill_cpu_share 只接 w4a8（QuantScheme::W4a8 ⇒ AwqG32A8）".into(),
+                    "[store.moe] prefill_cpu_share 只接 w4a8（QuantScheme::W4a8 ⇒ AwqG32A8）"
+                        .into(),
                 ));
             }
             if !(17..=4096).contains(&pf_max_t) {
@@ -1410,7 +1415,10 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 let tj = std::time::Instant::now();
                 // 预读线程 panic 不许吞：它的产出只是预热，但"线程死了"必须看得见。
                 if h.join().is_err() {
-                    owl_shared::log_warn!("gguf-prefetch", "预读线程 panic（预热不完整，不阻塞装载）");
+                    owl_shared::log_warn!(
+                        "gguf-prefetch",
+                        "预读线程 panic（预热不完整，不阻塞装载）"
+                    );
                 }
                 let d = tj.elapsed();
                 crate::exec::mrec("loader.gguf.prefetch.join", d);
@@ -1532,11 +1540,18 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         // 这里补 C 线那份（`mtp.layers.0.*` 前缀、1 层、K=E 全驻留）。
         if self.mtp && qmodel.mtp.is_some() && gguf_src.is_none() {
             let declared = qmodel.mtp_paged_spec().ok_or_else(|| {
-                ModelError::Msg("MTP 专家 bank: 模型未声明 paged 专家档（build_mtp 时漏传?）".into())
+                ModelError::Msg(
+                    "MTP 专家 bank: 模型未声明 paged 专家档（build_mtp 时漏传?）".into(),
+                )
             })?;
             let tmb = std::time::Instant::now();
             let rt = crate::mem::expert_pool::build_qwen4_mtp_paged(
-                self.face, dir, &cfg, &local, declared.clone(), self.slice,
+                self.face,
+                dir,
+                &cfg,
+                &local,
+                declared.clone(),
+                self.slice,
             )
             .await?;
             qmodel.attach_mtp_paged(rt)?;
@@ -1688,7 +1703,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let spec = owl_models::formats::qwen4::load::compat_spec(&local, dtype, tok_spec.clone());
         // PLE 大表的装载事实：只有 `enable_ple` 且配置带 PLE 时才给 ——
         // 表本体（128 shard × F8）由引擎 boot 流式装进 pinned host 段。
-        let ple = match enable_ple.then(|| local.text.ple.as_ref()).flatten() {
+        let ple = match enable_ple.then_some(local.text.ple.as_ref()).flatten() {
             None => None,
             Some(c) => {
                 // **GGUF 档**：布局来自文件 KV（三块 I64 权威事实），表本体

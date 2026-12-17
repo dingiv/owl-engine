@@ -6,7 +6,7 @@
 use owl_iface::contract::{Bytes, DeviceClient, ModelError};
 use owl_models::TensorOps;
 
-use super::forward::{DraftStep, Qwen4DraftIo, draft_steps};
+use super::forward::{draft_steps, DraftStep, Qwen4DraftIo};
 use crate::Result;
 
 impl<D: DeviceClient> crate::running::Engine<D> {
@@ -132,8 +132,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             ("qsa_bt_u32", u32f(&meta.bt)),
             ("qsa_bt_f32", bt_f32),
         ]);
-        let refs: Vec<(&str, &[f32])> =
-            fills.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+        let refs: Vec<(&str, &[f32])> = fills.iter().map(|(n, v)| (*n, v.as_slice())).collect();
         let cols = io.cols;
         let nbytes = t * cols * 2;
         // 探针门已在上方取值（`g` 会可変借 `self.device`）
@@ -163,10 +162,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // 草稿层 router logits 必然全 NaN ⇒ top-k 名次塌成 0 ⇒ 越界。
             let cols_n = io.cols.max(1);
             let mut row_buf = vec![0u8; cols_n * 2];
-            let scan = g
-                .face_mut()
-                .dtoh_at(h_src, h_off_bytes, &mut row_buf)
-                .await;
+            let scan = g.face_mut().dtoh_at(h_src, h_off_bytes, &mut row_buf).await;
             if scan.is_ok() {
                 let mut nans = 0usize;
                 let mut infs = 0usize;
@@ -325,12 +321,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "Qwen4 MTP 接力: 目标图 tok_ext 槽缺席".into(),
             })?;
-        let dout = graphs
-            .qwen4_draft_out()
-            .cloned()
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: "Qwen4 MTP 接力: 接力缓冲缺席".into(),
-            })?;
+        let dout =
+            graphs
+                .qwen4_draft_out()
+                .cloned()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "Qwen4 MTP 接力: 接力缓冲缺席".into(),
+                })?;
         let face = graphs
             .qwen4_mtp_step_mut(to_t)
             .ok_or_else(|| ModelError::EngineInvariant {

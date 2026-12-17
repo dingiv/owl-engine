@@ -176,8 +176,8 @@ fn reference(
         off[e + 1] += off[e];
     }
     let mut cursor = off.clone();
-    let mut order = vec![0usize; N]; // pos → slot
-    let mut pos_of = vec![0usize; N]; // slot → pos
+    let mut order = [0usize; N]; // pos → slot
+    let mut pos_of = [0usize; N]; // slot → pos
     for slot in 0..N {
         let p = cursor[ids_out[slot]];
         order[p] = slot;
@@ -194,7 +194,7 @@ fn reference(
             e += 1;
         }
         let mut gu = vec![0f32; 2 * I];
-        for r in 0..2 * I {
+        for (r, slot) in gu.iter_mut().enumerate() {
             let bank_row = e * 2 * I + r;
             let mut acc = 0f32;
             for k in 0..H {
@@ -202,7 +202,7 @@ fn reference(
                     * gu_s[(bank_row / 128) * (H / 128) + k / 128];
                 acc += wv * f16_to_f32(x[token * H + k]);
             }
-            gu[r] = acc;
+            *slot = acc;
         }
         let mut a = vec![0f32; I];
         for r in 0..I {

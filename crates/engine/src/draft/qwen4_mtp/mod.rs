@@ -55,8 +55,8 @@
 use std::sync::Arc;
 
 use owl_iface::contract::{DeviceClient, ModelError};
-use owl_models::layers::qwen4::Qwen4Model;
 use owl_models::layers::qwen4::mtp::Qwen4Mtp;
+use owl_models::layers::qwen4::Qwen4Model;
 use owl_models::model::CausalModel;
 use owl_models::TensorOps;
 
@@ -163,7 +163,6 @@ pub(crate) struct DraftHeadI8Subset {
     pub row_to_id: Vec<u32>,
     /// `[rows]` F32 = `row_to_id` 的**设备副本**（图内 `id = map[idx]` 的唯一数据面）
     pub map: Option<owl_iface::contract::Bytes>,
-    pub k: usize,
 }
 
 /// **草稿步打分头的受控形态**（唯一载体；`None` = 全表/前缀见 `mtp_head_rows`）。
@@ -207,13 +206,6 @@ impl DraftHeadPick {
         }
     }
 
-    /// boot 日志用的短名
-    pub(crate) fn label(&self) -> &'static str {
-        match self {
-            Self::Gguf(_) => "gguf-blocks",
-            Self::I8(_) => "i8-rows",
-        }
-    }
 }
 
 /// **草稿步的打分头**（唯一真源；2026-12-14）。
@@ -248,18 +240,18 @@ pub(crate) fn draft_head_logits(
         return (y, s.rows);
     }
     if let Some(DraftHeadPick::I8(s)) = pick {
-        let y = q4
-            .embed()
-            .lm_head_i8_bank(&s.q, &s.s, s.rows, last_y);
+        let y = q4.embed().lm_head_i8_bank(&s.q, &s.s, s.rows, last_y);
         return (y, s.rows);
     }
     if head_rows > 0 {
         // 前缀子集：下标 = 真 id（行序 = id 序；boot 门已保证 0 < N < vocab）
-        return (q4.embed().lm_head_matmul_cap(last_y, env, head_rows), head_rows);
+        return (
+            q4.embed().lm_head_matmul_cap(last_y, env, head_rows),
+            head_rows,
+        );
     }
     (q4.embed().lm_head_matmul(last_y, env), vocab)
 }
-
 
 /// **选草稿子集**（Strata `tools/draft_vocab.py` 同精神，实现简化）。
 ///
@@ -355,10 +347,6 @@ impl Qwen4MtpDrafter {
         Ok(Self { model, h_cols })
     }
 
-    pub(crate) fn model(&self) -> &Arc<dyn CausalModel> {
-        &self.model
-    }
-
     pub(crate) fn h_cols(&self) -> usize {
         self.h_cols
     }
@@ -439,7 +427,9 @@ impl Drafter for Qwen4MtpDrafter {
                     && eng.device.spec_dev().spec_rt.lookup_skip_propose
                     && lookup.as_ref().is_some_and(|p| {
                         crate::exec::lookup::LookupProposal::takeover_expected(
-                            crate::exec::lookup::LookupCfg::from_runtime(&eng.device.spec_dev().spec_rt),
+                            crate::exec::lookup::LookupCfg::from_runtime(
+                                &eng.device.spec_dev().spec_rt,
+                            ),
                             p,
                         )
                     });

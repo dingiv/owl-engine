@@ -20,8 +20,8 @@ use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
 use owl_store::{
     commit_offload, commit_onload, plan_capacity, plan_offload, plan_offload_blocks, plan_onload,
-    reclaim_slot_table, BlockClass, KvBlockStore, ChainHash, EvictOut, KvBlockConfig, LruPolicy, Need,
-    NeedWhy, PieceSpec, PoolLayout, Room, Sink, SkipWhy, StateStore, StoreResult,
+    reclaim_slot_table, BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy,
+    Need, NeedWhy, PieceSpec, PoolLayout, Room, Sink, SkipWhy, StateStore, StoreResult,
 };
 
 const PIECE_ELEMS: usize = 64;
@@ -158,7 +158,9 @@ async fn read_slot(face: &mut CpuFace, ps: &[PieceSpec], slot: u32) -> Vec<u8> {
 /// 建一条链(整块登记)→ 归还会话引用(缓存独占 ⇒ 可下沉)。
 async fn build_chain(kv_blocks: &mut KvBlockStore, tokens: &[u32]) -> Vec<ChainHash> {
     let mut table = Vec::new();
-    kv_blocks.ensure_for_len(&mut table, tokens.len()).expect("块表");
+    kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
+        .expect("块表");
     kv_blocks.register_chain(tokens, &table).expect("登记");
     let hit = kv_blocks.match_prefix(tokens).expect("命中");
     kv_blocks.release_table(&mut table).expect("会话归还");

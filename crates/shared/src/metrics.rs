@@ -787,7 +787,7 @@ pub fn log_top_info(prefix: &str, limit: usize) {
     if reports.is_empty() {
         return;
     }
-    reports.sort_by(|a, b| b.total.cmp(&a.total));
+    reports.sort_by_key(|b| std::cmp::Reverse(b.total));
     let body: Vec<String> = reports
         .iter()
         .take(limit)

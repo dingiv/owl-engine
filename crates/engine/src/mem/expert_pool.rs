@@ -22,8 +22,8 @@
 use std::path::Path;
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
-use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::formats::qwen4::load::open_qwen4_source_sharded;
+use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::layers::qwen4::moe::expert_gemm::F8_SCALE_BLOCK;
 use owl_models::layers::qwen4::moe::paged::{
     AwqBankTensors, AwqHostBank, GgufBankTensors, GgufHostBank, PagedExpertLayer, PagedHost,
@@ -247,8 +247,8 @@ fn slot_staging(addr: u64, part: usize, k: usize, rank: Option<&[u32]>) -> Vec<u
         None => prefix_bytes(addr, k * part).to_vec(),
         Some(r) => {
             let mut v = Vec::with_capacity(k * part);
-            for s in 0..k {
-                let ex = r[s] as usize;
+            for &slot_ex in r.iter().take(k) {
+                let ex = slot_ex as usize;
                 // SAFETY：host 段常驻；expert 段 [ex*part, ex*part+part) 在段内。
                 let src =
                     unsafe { std::slice::from_raw_parts((addr as *const u8).add(ex * part), part) };
@@ -265,12 +265,7 @@ fn slot_staging(addr: u64, part: usize, k: usize, rank: Option<&[u32]>) -> Vec<u
 /// （`addr + ex*part`），`build_state` 按它写 `res_slot[ex]` ⇒ 值越界 = **host
 /// 越界读 + Rust 越界索引**（不是静默降级）。行短于 K、或前 K 个里有重复
 /// （两个槽指向同一专家 ⇒ 另一个 expert 永远无槽）也必须响亮拒。
-fn check_rank_row(
-    row: &[u32],
-    e: usize,
-    k: usize,
-    layer: Option<usize>,
-) -> Result<(), ModelError> {
+fn check_rank_row(row: &[u32], e: usize, k: usize, layer: Option<usize>) -> Result<(), ModelError> {
     let at = match layer {
         Some(l) => format!("层 {l} "),
         None => String::new(),
@@ -355,10 +350,7 @@ async fn build_state<D: DeviceClient>(
     // host-mapped ⇒ GPU 直接写、host 直接读（不 dtoh、不同步）。
     // 每层 ≈ (16+E+323)×4 B（E=256 ⇒ 2.4 KB），40 层共 ~95 KB。
     let (stat_blk, stat_host) = face
-        .host_alloc(
-            PagedStat::host_bytes(e),
-            "state.stat".to_string(),
-        )
+        .host_alloc(PagedStat::host_bytes(e), "state.stat".to_string())
         .await?;
     // 环头（容量/步长）必须由 host 写：内核只认 host 声明的布局（防两侧常量脱钩）。
     PagedStat::init_ring(stat_host as usize, e);
@@ -511,7 +503,9 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     // 仍是文件事实（全局），bank 的槽号 = `全局 id − lo`。
     let (lo, e_full) = (t.moe.expert_base, t.moe.num_experts);
     let PagedQuant::Gguf(_tys) = spec.quant else {
-        return Err(ModelError::Msg("build_qwen4_paged_gguf: 本档不是 GGUF".into()));
+        return Err(ModelError::Msg(
+            "build_qwen4_paged_gguf: 本档不是 GGUF".into(),
+        ));
     };
     if t.moe.local_experts != e {
         return Err(ModelError::Msg(format!(
@@ -799,14 +793,19 @@ async fn build_fp8<D: DeviceClient>(
     let mut slot_total = 0usize;
     // **装载分相计时**（2026-12-07）：bank 装载曾是 83 s 的黑盒（单卡）；
     // 分相落日志 ⇒ 每次启动都能回答"时间去哪了"。各相累加即总账。
-    let (mut t_seed, mut t_probe, mut t_state) = (0f64, 0f64, 0f64);
+    let (t_seed, t_probe, t_state) = (0f64, 0f64, 0f64);
     // host 段拆两相（2026-12-11）：`host_alloc` = 页锁定，`host_copy` = mmap→pinned。
     let (mut t_host_alloc, mut t_host_copy) = (0f64, 0f64);
 
     for l in 0..layers {
         let tag = |what: &str| format!("paged.{what}.{l}");
         // ── host store（6 段；直写检查点，不经设备）──
-        let HostSeg { block: hg, addr: g_addr, alloc_s: ha, copy_s: hc } = host_segment(
+        let HostSeg {
+            block: hg,
+            addr: g_addr,
+            alloc_s: ha,
+            copy_s: hc,
+        } = host_segment(
             face,
             src,
             &bank_key("model.language_model", l, "gate_proj", "weight"),
@@ -817,7 +816,12 @@ async fn build_fp8<D: DeviceClient>(
         .await?;
         t_host_alloc += ha;
         t_host_copy += hc;
-        let HostSeg { block: hu, addr: u_addr, alloc_s: ha, copy_s: hc } = host_segment(
+        let HostSeg {
+            block: hu,
+            addr: u_addr,
+            alloc_s: ha,
+            copy_s: hc,
+        } = host_segment(
             face,
             src,
             &bank_key("model.language_model", l, "up_proj", "weight"),
@@ -828,7 +832,12 @@ async fn build_fp8<D: DeviceClient>(
         .await?;
         t_host_alloc += ha;
         t_host_copy += hc;
-        let HostSeg { block: hd, addr: d_addr, alloc_s: ha, copy_s: hc } = host_segment(
+        let HostSeg {
+            block: hd,
+            addr: d_addr,
+            alloc_s: ha,
+            copy_s: hc,
+        } = host_segment(
             face,
             src,
             &bank_key("model.language_model", l, "down_proj", "weight"),
@@ -839,7 +848,12 @@ async fn build_fp8<D: DeviceClient>(
         .await?;
         t_host_alloc += ha;
         t_host_copy += hc;
-        let HostSeg { block: hgs, addr: gs_addr, alloc_s: ha, copy_s: hc } = host_segment(
+        let HostSeg {
+            block: hgs,
+            addr: gs_addr,
+            alloc_s: ha,
+            copy_s: hc,
+        } = host_segment(
             face,
             src,
             &bank_key("model.language_model", l, "gate_proj", "weight_scale_inv"),
@@ -850,7 +864,12 @@ async fn build_fp8<D: DeviceClient>(
         .await?;
         t_host_alloc += ha;
         t_host_copy += hc;
-        let HostSeg { block: hus, addr: us_addr, alloc_s: ha, copy_s: hc } = host_segment(
+        let HostSeg {
+            block: hus,
+            addr: us_addr,
+            alloc_s: ha,
+            copy_s: hc,
+        } = host_segment(
             face,
             src,
             &bank_key("model.language_model", l, "up_proj", "weight_scale_inv"),
@@ -861,7 +880,12 @@ async fn build_fp8<D: DeviceClient>(
         .await?;
         t_host_alloc += ha;
         t_host_copy += hc;
-        let HostSeg { block: hds, addr: ds_addr, alloc_s: ha, copy_s: hc } = host_segment(
+        let HostSeg {
+            block: hds,
+            addr: ds_addr,
+            alloc_s: ha,
+            copy_s: hc,
+        } = host_segment(
             face,
             src,
             &bank_key("model.language_model", l, "down_proj", "weight_scale_inv"),
@@ -1108,7 +1132,7 @@ async fn build_awq<D: DeviceClient>(
         // `raw_slice_at` 比对；源不支持借片（shard>1/派生键）则跳过。
         if !resident {
             let tg0 = std::time::Instant::now();
-            for (ix, (proj, suffix, dtype, part)) in parts.iter().enumerate() {
+            for (ix, (proj, suffix, _dtype, part)) in parts.iter().enumerate() {
                 let key = bank_key(prefix, l, proj, suffix);
                 for ex in [0usize, k, e - 1] {
                     if ex >= e {
@@ -1333,16 +1357,18 @@ async fn build_awq<D: DeviceClient>(
             // 其余进 cpu_flag（同时天然处理 adaptive 换槽后的驻留表漂移）。
             let host_n = host_ids.len();
             let cpu_n = if spec.prefill_share > 0.0 {
-                let c = ((host_n as f64 * spec.prefill_share as f64).floor() as usize)
-                    .min(host_n.saturating_sub(1));
-                c
+
+                ((host_n as f64 * spec.prefill_share as f64).floor() as usize)
+                    .min(host_n.saturating_sub(1))
             } else {
                 0
             };
             let g_gpu = host_n - cpu_n;
             let (cpu_flag, stream_list) = if cpu_n > 0 {
                 let fb = face.alloc(Dtype::U32, e, &tag("ring.cpu_flag")).await?;
-                let sb = face.alloc(Dtype::U32, g_gpu, &tag("ring.stream_list")).await?;
+                let sb = face
+                    .alloc(Dtype::U32, g_gpu, &tag("ring.stream_list"))
+                    .await?;
                 (
                     Some(TensorOps::of_block(fb.id, Dtype::U32, vec![e])),
                     Some(TensorOps::of_block(sb.id, Dtype::U32, vec![g_gpu])),
@@ -1459,7 +1485,10 @@ mod pp_bank_tests {
     /// **bank 层号必须是绝对区间**（PP M1）：末段从 20 起，不能从 0 起。
     #[test]
     fn bank_layer_ids_are_absolute() {
-        assert_eq!(gguf_bank_layer_ids(0, 40).collect::<Vec<_>>(), (0..40).collect::<Vec<_>>());
+        assert_eq!(
+            gguf_bank_layer_ids(0, 40).collect::<Vec<_>>(),
+            (0..40).collect::<Vec<_>>()
+        );
         assert_eq!(
             gguf_bank_layer_ids(20, 20).collect::<Vec<_>>(),
             (20..40).collect::<Vec<_>>()

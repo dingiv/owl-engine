@@ -33,6 +33,7 @@ pub(crate) fn needs_extend(spec_rt: &crate::spec_runtime::SpecRuntime, t: usize)
 }
 
 impl<D: owl_iface::contract::DeviceClient> crate::engine::RankDev<D> {
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub(crate) async fn prefill_extend(
         &mut self,
         bank: &mut Store,

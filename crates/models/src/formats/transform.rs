@@ -122,10 +122,7 @@ impl Transform for W4G32Pack {
         let (n, k) = (self.rows, self.cols);
         // 形态门 = g32 bank 的本征判据（`g32_bank_eligible` 的形状半边）：
         // n%32（GEMV 一行一 warp / zp 8 行打包）、k%256 且 (k/32)%8（组轴对齐）。
-        if !(n.is_multiple_of(32)
-            && k.is_multiple_of(256)
-            && (k / 32).is_multiple_of(8))
-        {
+        if !(n.is_multiple_of(32) && k.is_multiple_of(256) && (k / 32).is_multiple_of(8)) {
             return Err(ModelError::Msg(format!(
                 "W4A16 g32 量化: 形状 {n}x{k} 不合规（需 n%32、k%256、(k/32)%8）"
             )));
@@ -133,9 +130,21 @@ impl Transform for W4G32Pack {
         Ok(vec![
             // 槽名与装载声明（`Weight::layout_as_w4g32_from_f16` 的 SlotWant.name）
             // **必须逐字相同** —— `verify_slot_agreement` 按名字+形状+dtype 三面对账。
-            SlotDecl { name: "q", dtype: Dtype::U32, shape: vec![n, k / 8] },
-            SlotDecl { name: "w4_g32_scale", dtype: Dtype::F16, shape: vec![n, k / 32] },
-            SlotDecl { name: "w4_g32_zp", dtype: Dtype::U32, shape: vec![n / 8, k / 32] },
+            SlotDecl {
+                name: "q",
+                dtype: Dtype::U32,
+                shape: vec![n, k / 8],
+            },
+            SlotDecl {
+                name: "w4_g32_scale",
+                dtype: Dtype::F16,
+                shape: vec![n, k / 32],
+            },
+            SlotDecl {
+                name: "w4_g32_zp",
+                dtype: Dtype::U32,
+                shape: vec![n / 8, k / 32],
+            },
         ])
     }
 
@@ -351,7 +360,7 @@ mod w4g32_tests {
                 if o == 1 {
                     0.0
                 } else {
-                    (((c as f32) * 0.37 + o as f32).sin() * 0.7) as f32
+                    ((c as f32) * 0.37 + o as f32).sin() * 0.7
                 }
             })
             .collect();
@@ -435,9 +444,15 @@ mod w4g32_tests {
     /// 形状门：不满足 g32 本征形状必须**响亮拒**（不是静默半量化）。
     #[test]
     fn w4g32_pack_shape_gate_is_loud() {
-        let xf = W4G32Pack { rows: 1, cols: 2048 };
+        let xf = W4G32Pack {
+            rows: 1,
+            cols: 2048,
+        };
         assert!(xf.slots().is_err(), "out=1 不该放行");
-        let xf = W4G32Pack { rows: 512, cols: 2048 };
+        let xf = W4G32Pack {
+            rows: 512,
+            cols: 2048,
+        };
         assert!(xf.slots().is_ok(), "k/v 形状应放行");
     }
 }

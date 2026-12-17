@@ -235,14 +235,12 @@ impl<D: DeviceClient> Engine<D> {
                 .any(|a| a.session_id == id)
                 || self.ingress.queued_has_session(id)
         });
-        let deletion_fact = deletion.as_ref().map(|plan| owl_store::RequestDeletionFact {
-            first_a: plan.first().map(|f| f.a),
-            total_tokens: plan
-                .ranges
-                .iter()
-                .map(|r| r.b.saturating_sub(r.a))
-                .sum(),
-        });
+        let deletion_fact = deletion
+            .as_ref()
+            .map(|plan| owl_store::RequestDeletionFact {
+                first_a: plan.first().map(|f| f.a),
+                total_tokens: plan.ranges.iter().map(|r| r.b.saturating_sub(r.a)).sum(),
+            });
         let prefix_plan = self
             .memory
             .bank

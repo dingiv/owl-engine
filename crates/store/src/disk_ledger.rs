@@ -170,7 +170,8 @@ impl DiskLedger for Store {
         protect: &[ChainHash],
         active_sessions: &[u64],
     ) -> DiskEvictPlanOf<ChainHash> {
-        self.core.kv_disk_plan_evict_sessions(need_bytes, protect, active_sessions)
+        self.core
+            .kv_disk_plan_evict_sessions(need_bytes, protect, active_sessions)
     }
     fn kv_disk_commit_evict(&mut self, keys: &[ChainHash]) -> usize {
         self.core.kv_disk_commit_evict(keys)
@@ -212,7 +213,8 @@ impl DiskLedger for Store {
         protect: &[SnapKey],
         active_sessions: &[u64],
     ) -> StoreResult<DiskEvictPlanOf<SnapKey>> {
-        self.core.snap_disk_plan_evict_sessions(need_bytes, protect, active_sessions)
+        self.core
+            .snap_disk_plan_evict_sessions(need_bytes, protect, active_sessions)
     }
     fn snap_disk_plan_evict_excluding_sessions(
         &self,
@@ -220,7 +222,8 @@ impl DiskLedger for Store {
         protect: &[SnapKey],
         exclude_sessions: &[u64],
     ) -> DiskEvictPlanOf<SnapKey> {
-        self.core.snap_disk_plan_evict_excluding_sessions(need_bytes, protect, exclude_sessions)
+        self.core
+            .snap_disk_plan_evict_excluding_sessions(need_bytes, protect, exclude_sessions)
     }
     fn snap_disk_commit_evict(&mut self, keys: &[SnapKey]) -> StoreResult<usize> {
         self.core.snap_disk_commit_evict(keys)
@@ -270,6 +273,8 @@ impl DiskLedger for Store {
         full_blocks: usize,
         tags: &[crate::BlockTag],
     ) -> Option<ChainHash> {
-        self.core.kv_blocks.tail_hash_tagged(tokens, full_blocks, tags)
+        self.core
+            .kv_blocks
+            .tail_hash_tagged(tokens, full_blocks, tags)
     }
 }

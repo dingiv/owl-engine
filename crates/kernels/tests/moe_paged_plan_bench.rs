@@ -6,7 +6,7 @@
 //! `CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=0 cargo test --release \
 //!   -p owl-kernels --test moe_paged_plan_bench -- --nocapture`
 
-use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -53,8 +53,8 @@ fn plan_block_scan() {
         res_slot_v[s] = s as u32;
         res_expert_v[s] = s as u32;
     }
-    let mut d_res_slot = stream.memcpy_stod(&res_slot_v).unwrap();
-    let mut d_res_expert = stream.memcpy_stod(&res_expert_v).unwrap();
+    let mut d_res_slot = stream.clone_htod(&res_slot_v).unwrap();
+    let mut d_res_expert = stream.clone_htod(&res_expert_v).unwrap();
     let mut d_lastuse = stream.alloc_zeros::<u32>(K).unwrap();
     let mut d_step = stream.alloc_zeros::<u32>(1).unwrap();
     let mut d_waves = stream.alloc_zeros::<u32>(E).unwrap();
@@ -66,13 +66,13 @@ fn plan_block_scan() {
     let mut d_stat = stream.alloc_zeros::<u32>(16 + E).unwrap();
 
     let d_hit_ids = stream
-        .memcpy_stod(&[0f32, 1., 2., 3., 4., 5., 6., 7.])
+        .clone_htod(&[0f32, 1., 2., 3., 4., 5., 6., 7.])
         .unwrap();
     let d_miss_ids = stream
-        .memcpy_stod(&[0f32, 1., 2., 3., 4., 5., 6., 200.])
+        .clone_htod(&[0f32, 1., 2., 3., 4., 5., 6., 200.])
         .unwrap();
 
-    let mut flush = stream.memcpy_stod(&vec![0u8; 64 << 20]).unwrap();
+    let mut flush = stream.clone_htod(&vec![0u8; 64 << 20]).unwrap();
     let mut flush_l2 = || {
         stream
             .memcpy_htod(&vec![0u8; 64 << 20], &mut flush)
@@ -168,8 +168,8 @@ fn plan_evict_ring() {
         res_slot_v[s] = s as u32;
         res_expert_v[s] = s as u32;
     }
-    let mut d_res_slot = stream.memcpy_stod(&res_slot_v).unwrap();
-    let mut d_res_expert = stream.memcpy_stod(&res_expert_v).unwrap();
+    let mut d_res_slot = stream.clone_htod(&res_slot_v).unwrap();
+    let mut d_res_expert = stream.clone_htod(&res_expert_v).unwrap();
     let mut d_lastuse = stream.alloc_zeros::<u32>(K).unwrap();
     let mut d_step = stream.alloc_zeros::<u32>(1).unwrap();
     let mut d_waves = stream.alloc_zeros::<u32>(E).unwrap();
@@ -178,7 +178,7 @@ fn plan_evict_ring() {
     let mut d_plan_count = stream.alloc_zeros::<u32>(1).unwrap();
     let mut d_hits = stream.alloc_zeros::<u32>(E).unwrap();
     let mut d_page = stream.alloc_zeros::<u32>(E).unwrap();
-    let mut d_stat = stream.memcpy_stod(&stat).unwrap();
+    let mut d_stat = stream.clone_htod(&stat).unwrap();
 
     // 用 macro 而不是闭包：闭包会把 `d_stat` 等可变借用攥到作用域结束，
     // 之后就没法 `memcpy_dtoh` 读它了。
@@ -215,7 +215,7 @@ fn plan_evict_ring() {
 
     // ① 全命中：不写环（游标必须还是 0）。
     let mut hit_ids = stream
-        .memcpy_stod(&[0f32, 1., 2., 3., 4., 5., 6., 7.])
+        .clone_htod(&[0f32, 1., 2., 3., 4., 5., 6., 7.])
         .unwrap();
     launch!(hit_ids, N);
     stream.synchronize().unwrap();
@@ -226,7 +226,7 @@ fn plan_evict_ring() {
     // ② 单波 LRU 一条：ids 0..6 命中（占槽 0..6）；槽 7 在上一步被命中过
     //    （lastuse=1），所以 LRU 选**槽 8**（lastuse=0，槽号最小）⇒ 顶出 expert 8。
     let mut miss_ids = stream
-        .memcpy_stod(&[0f32, 1., 2., 3., 4., 5., 6., 200.])
+        .clone_htod(&[0f32, 1., 2., 3., 4., 5., 6., 200.])
         .unwrap();
     launch!(miss_ids, N);
     stream.synchronize().unwrap();
@@ -235,14 +235,17 @@ fn plan_evict_ring() {
     let r = &host[base + 3..base + 3 + STRIDE];
     assert_eq!(r[0], 2, "step = 第 2 次发射的 ns");
     assert_eq!(r[1], 200, "in = 200");
-    assert_eq!(r[2], 8, "out = 8（槽 0..7 本步命中/上步刚用过，LRU 取最小 lastuse 槽）");
+    assert_eq!(
+        r[2], 8,
+        "out = 8（槽 0..7 本步命中/上步刚用过，LRU 取最小 lastuse 槽）"
+    );
     assert_eq!(r[3], 0, "被顶者末次 = 0（初始 lastuse）");
     assert_eq!(r[4], 1, "kind = 1（单波 LRU）");
 
     // ③ 多波：300 条 entry 路由全 256 个 expert（need > K=128）⇒ 128 条覆盖事件
     //    （所有槽都在本步被路由 ⇒ 没有空闲槽改嫁），环只留最新 64 条。
     let ids: Vec<f32> = (0..300).map(|i| (i % E) as f32).collect();
-    let mut wide = stream.memcpy_stod(&ids).unwrap();
+    let mut wide = stream.clone_htod(&ids).unwrap();
     let before = host[base];
     launch!(wide, ids.len());
     stream.synchronize().unwrap();
@@ -271,9 +274,9 @@ fn plan_evict_ring() {
     // 同一形状 1-miss 档，环开/关各 400 发，比单发均值（含 sync 一次）。
     let mut stat_off = vec![0u32; words];
     stat_off[base + 1] = 0; // 环关
-    let mut d_stat_off = stream.memcpy_stod(&stat_off).unwrap();
+    let mut d_stat_off = stream.clone_htod(&stat_off).unwrap();
     let mut probe = stream
-        .memcpy_stod(&[0f32, 1., 2., 3., 4., 5., 6., 200.])
+        .clone_htod(&[0f32, 1., 2., 3., 4., 5., 6., 200.])
         .unwrap();
     for (label, stat_on) in [("events", true), ("off", false)] {
         let n = 400usize;

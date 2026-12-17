@@ -3,6 +3,7 @@
 //! 被测：`cu/elems/dense_gemv_w4a16_g32.cu`
 //!   - `owl_gemv_w4a16_g32_f16`（m=1：一行一 warp）
 //!   - `owl_gemm_w4a16_g32_mt{7,8}_f16`（verify 8 / propose 7：权重读一遍服务多 token）
+//!
 //! 对照：`marlin` auto（`gemm_v2_awq_raw`，g32+zp，与生产同口径）。
 //!
 //! 三段输出：
@@ -29,7 +30,6 @@ const SRC_GEMM: &str = include_str!("../cu/elems/moe_expert_w4a16_v2.cu");
 const ENTRY_GEMM: &str = "owl_dense_gemm_w4a16_g32_f16";
 const ENTRY_WPR: &str = "owl_gemv_w4a16_g32_wpr_f16";
 const ENTRY_G: &str = "owl_gemv_w4a16_g32_g_f16";
-const G: usize = 32; // AWQ 组大小
 const PEAK_GBS: f64 = 1008.0;
 
 fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
@@ -131,7 +131,7 @@ fn dense_w4_gemv_parity() {
         let mut d_s = unsafe { stream.alloc::<u16>(rows * groups) }.unwrap();
         let mut d_z = unsafe { stream.alloc::<u32>(rows.div_ceil(8) * groups) }.unwrap();
         let mut d_x = unsafe { stream.alloc::<u16>(m * cols) }.unwrap();
-        let mut d_y = unsafe { stream.alloc::<u16>(m * rows) }.unwrap();
+        let d_y = unsafe { stream.alloc::<u16>(m * rows) }.unwrap();
         stream.memcpy_htod(&w, &mut d_w).unwrap();
         stream.memcpy_htod(&s, &mut d_s).unwrap();
         stream.memcpy_htod(&z, &mut d_z).unwrap();
@@ -295,7 +295,7 @@ fn dense_w4_gemv_vs_marlin() {
             let mut d_s = unsafe { stream.alloc::<u16>(rows * groups) }.unwrap();
             let mut d_z = unsafe { stream.alloc::<u32>(rows.div_ceil(8) * groups) }.unwrap();
             let mut d_x = unsafe { stream.alloc::<u16>(m * cols) }.unwrap();
-            let mut d_y = unsafe { stream.alloc::<u16>(m * rows) }.unwrap();
+            let d_y = unsafe { stream.alloc::<u16>(m * rows) }.unwrap();
             stream.memcpy_htod(&w, &mut d_w).unwrap();
             stream.memcpy_htod(&s, &mut d_s).unwrap();
             stream.memcpy_htod(&z, &mut d_z).unwrap();
@@ -507,7 +507,7 @@ fn marlin_us(rows: usize, cols: usize, m: usize) -> f64 {
     let z_h: Vec<i32> = vec![0i32; groups * rows.div_ceil(8) + 16];
     let ws_h: Vec<i32> = vec![0i32; owl_kernels::family::marlin::v2_workspace_len(rows)];
     let tmp_h: Vec<u8> = vec![0u8; 64 << 20];
-    let (mut a, mut b, mut c, mut s, mut z, mut ws, mut tmp);
+    let (mut a, mut b, c, mut s, mut z, mut ws, tmp);
     unsafe {
         a = stream.alloc::<u16>(a_h.len()).unwrap();
         b = stream.alloc::<i32>(b_h.len()).unwrap();

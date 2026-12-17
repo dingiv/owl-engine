@@ -45,7 +45,7 @@ fn par_chunks(
         return;
     }
     let per = n.div_ceil(threads).max(1);
-    let (si, di) = (per * elem_bytes_in, per * elem_bytes_out);
+    let (si, _di) = (per * elem_bytes_in, per * elem_bytes_out);
     let f = &f;
     // 段按元素对齐；每段独立转换（`f` 自带尾部落回标量）。
     std::thread::scope(|sc| {

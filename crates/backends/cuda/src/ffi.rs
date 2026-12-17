@@ -76,8 +76,6 @@ pub mod sys {
         // 19 GiB 段 10.8 s → 2.8 s；理由与台子账见 `state.rs::host_alloc_hugepage`）。
         cuMemHostRegister_v2,
         cuMemHostUnregister,
-        CU_MEMHOSTREGISTER_DEVICEMAP,
-        CU_MEMHOSTREGISTER_PORTABLE,
         cuMemcpyDtoDAsync_v2,
         cuMemcpyDtoH_v2,
         cuMemcpyHtoD_v2,
@@ -114,6 +112,8 @@ pub mod sys {
         // `driver/sys/mod.rs:12839` / `:256` / `:257`。
         CU_MEMHOSTALLOC_DEVICEMAP,
         CU_MEMHOSTALLOC_PORTABLE,
+        CU_MEMHOSTREGISTER_DEVICEMAP,
+        CU_MEMHOSTREGISTER_PORTABLE,
     };
 
     /// cuBLAS FFI(matmul/workspace/stream 重绑)

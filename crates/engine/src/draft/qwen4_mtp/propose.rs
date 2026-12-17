@@ -6,8 +6,8 @@
 use owl_iface::contract::{Bytes, DeviceClient, ModelError};
 use owl_models::TensorOps;
 
-use super::forward::{DraftStep, Qwen4DraftIo, qwen4_draft_io};
-use super::{QWEN4_MTP_CHAIN_SKIP, Qwen4MtpDrafter, pad_drafts};
+use super::forward::{qwen4_draft_io, DraftStep, Qwen4DraftIo};
+use super::{pad_drafts, Qwen4MtpDrafter, QWEN4_MTP_CHAIN_SKIP};
 use crate::Result;
 
 /// **链步的压缩组门**（W6 落地前的临时替代；首轮链步与轮末链步**共用这一份**）。
@@ -96,10 +96,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 "Qwen4 MTP: 只接单卡（TP 档的草稿分片未施工）".into(),
             ));
         }
-        let mut io = qwen4_draft_io(&self.device.spec_dev().pool, d)?
-            .ok_or_else(|| ModelError::EngineInvariant {
+        let mut io = qwen4_draft_io(&self.device.spec_dev().pool, d)?.ok_or_else(|| {
+            ModelError::EngineInvariant {
                 what: "Qwen4 MTP 首轮: 草稿池缺席".into(),
-            })?;
+            }
+        })?;
         io.bt = crate::draft::mtp::chain::chain_bt(self, pos + 1)?;
         // 种子的末行 = h@(pos-1)
         let rows = seed.len / io.cols.max(1);
@@ -123,8 +124,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         };
         let rows_cols = io.cols;
         let depth = self.device.spec_rt().depth();
-        let mut res: Option<Bytes> = None;
-        let graph_ok = self.device.spec_dev_mut().graphs.qwen4_mtp_step_mut(1).is_some();
+        let mut res: Option<Bytes>;
+        let graph_ok = self
+            .device
+            .spec_dev_mut()
+            .graphs
+            .qwen4_mtp_step_mut(1)
+            .is_some();
         let mut drafts = if graph_ok {
             // 图档：种子整块 D2D 拷进 `h` 槽（源偏移 = 末行）
             let (tok, r) = self
@@ -172,7 +178,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             } else {
                 let hv = TensorOps::of_block(prev.id, io.dtype, vec![prev_rows, io.cols])
                     .slice_view((prev_rows - 1) * io.cols, vec![1, io.cols]);
-                let (t, r) = self.qwen4_mtp_steps(&st, &io, &hv, &[tk], chain_pos).await?;
+                let (t, r) = self
+                    .qwen4_mtp_steps(&st, &io, &hv, &[tk], chain_pos)
+                    .await?;
                 // eager 的接力根块要还（图档的 res_hc 是图槽）
                 let face = self.device.spec_dev_mut().graphs.session.face_mut();
                 face.free(&[prev.id]).await?;
@@ -192,7 +200,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         crate::exec::mcnt("spec.qwen4mtp.first.real", 1);
         Ok(drafts)
     }
-
 
     /// **轮末草稿**：extend 步（T = m+1）+（depth>1 的链步）。
     ///
@@ -235,10 +242,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             ));
         }
         let ts_io = std::time::Instant::now();
-        let mut io = qwen4_draft_io(&self.device.spec_dev().pool, d)?
-            .ok_or_else(|| ModelError::EngineInvariant {
+        let mut io = qwen4_draft_io(&self.device.spec_dev().pool, d)?.ok_or_else(|| {
+            ModelError::EngineInvariant {
                 what: "Qwen4 MTP: 草稿池缺席（spec.draft 不是 mtp？）".into(),
-            })?;
+            }
+        })?;
         // 种子 h：verify 图输出槽（图态才有；eager 降级档 = 明确拒绝，不猜）
         // **投机面（M5-b）**：`mtp_h` 出口在**末段**的 verify 图上（首段图只有
         // `h{i}` + `r{i}`）⇒ 必须走 `spec_dev()`。
@@ -277,7 +285,12 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // **相分探针（M5-c）**：propose 的两段（extend / 链步）各自是"发射 + 一次
         // D2H"，而 `spec.propose` 是它们的和 —— 只有分开计才知道是一段慢还是链步多。
         let t_ext = std::time::Instant::now();
-        let graph_ok = self.device.spec_dev_mut().graphs.qwen4_mtp_step_mut(m + 1).is_some();
+        let graph_ok = self
+            .device
+            .spec_dev_mut()
+            .graphs
+            .qwen4_mtp_step_mut(m + 1)
+            .is_some();
         // ⚠️ 图档的 `res_hc` 是**图输出槽**（持久块）：链步直接拿它的末行做 h
         // （D2D），不做任何 host 往返；eager 路则用刚 eval 出来的根块（要 free）。
         let mut graph_res: Option<Bytes> = None;
@@ -286,7 +299,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         // （`spec_dev()`）。写 `dev` 的后果实测 = PP 档接力档**静默失效** ⇒ 退回
         // 「每步一次 D2H」：`spec.qwen4mtp.read` 3 次/轮 × 0.8 ms = 2.4 ms，
         // 而接力档只该有**轮末一次**。
-        let mut d2d = graph_ok
+        let d2d = graph_ok
             && CHAIN_D2D
             && self
                 .device
@@ -370,7 +383,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 drafts.extend(tok);
                 continue;
             };
-            if self.device.spec_dev_mut().graphs.qwen4_mtp_step_mut(1).is_none() {
+            if self
+                .device
+                .spec_dev_mut()
+                .graphs
+                .qwen4_mtp_step_mut(1)
+                .is_none()
+            {
                 return Err(ModelError::EngineInvariant {
                     what: "Qwen4 MTP: 链步需要 t=1 图（缺）".into(),
                 });
@@ -411,9 +430,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let face = self.device.spec_dev_mut().graphs.session.face_mut();
             face.free(&[old.id]).await?;
         }
-        // `graph_res` 是图输出槽（持久块，跨回放有效）—— 调用方只读不 free，
-        // 这里不需要（也不能）丢弃/归还。
-        drop(graph_res);
         pad_drafts(&mut drafts, depth)?;
         crate::exec::mcnt("spec.qwen4mtp.rounds", 1);
         Ok(drafts)
@@ -422,7 +438,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChainGate, chain_gate_with};
+    use super::{chain_gate_with, ChainGate};
 
     /// 压缩组门：组末位才触发（`(pos+1) % compress == 0`）。
     #[test]

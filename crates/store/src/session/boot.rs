@@ -384,9 +384,13 @@ impl Store {
         bytes: usize,
     ) -> crate::StoreResult<()> {
         let load_grant = self.core.reserve_load(turn, slots)?;
-        self.core.gate.consume_capacity(load_grant.id, slots, bytes)?;
+        self.core
+            .gate
+            .consume_capacity(load_grant.id, slots, bytes)?;
         let temp_grant = self.core.gate.reserve_temp(turn, slots, bytes)?;
-        self.core.gate.consume_capacity(temp_grant.id, slots, bytes)?;
+        self.core
+            .gate
+            .consume_capacity(temp_grant.id, slots, bytes)?;
         Ok(())
     }
 
@@ -439,12 +443,8 @@ impl Store {
         page: usize,
     ) -> Option<(Vec<u32>, Vec<crate::BlockTag>)> {
         let s = self.sessions.get(session)?;
-        let tags = crate::session::block_tags_pos(
-            s.tokens.len(),
-            page.max(1),
-            &s.img_spans,
-            &s.positions,
-        );
+        let tags =
+            crate::session::block_tags_pos(s.tokens.len(), page.max(1), &s.img_spans, &s.positions);
         Some((s.tokens.clone(), tags))
     }
 }
@@ -456,11 +456,7 @@ impl Store {
     }
 
     /// 快照是否还有其他 holder。
-    pub fn snap_has_other_holders(
-        &self,
-        key: crate::SnapKey,
-        holder: crate::SnapHolder,
-    ) -> bool {
+    pub fn snap_has_other_holders(&self, key: crate::SnapKey, holder: crate::SnapHolder) -> bool {
         self.core.snapshot.state.snap_has_other_holders(key, holder)
     }
 
@@ -561,10 +557,7 @@ impl Store {
         &mut self,
         key: crate::SnapKey,
         slot: u32,
-    ) -> crate::StoreResult<(
-        Vec<Vec<owl_iface::contract::SwapPiece>>,
-        crate::SlotTable,
-    )> {
+    ) -> crate::StoreResult<(Vec<Vec<owl_iface::contract::SwapPiece>>, crate::SlotTable)> {
         self.core.plan_snap_offload(key, slot)
     }
 
@@ -587,10 +580,7 @@ impl Store {
         &mut self,
         key: crate::SnapKey,
         slot: u32,
-    ) -> crate::StoreResult<(
-        Vec<Vec<owl_iface::contract::SwapPiece>>,
-        crate::SlotTable,
-    )> {
+    ) -> crate::StoreResult<(Vec<Vec<owl_iface::contract::SwapPiece>>, crate::SlotTable)> {
         self.core.plan_snap_onload(key, slot)
     }
 
@@ -614,10 +604,7 @@ impl Store {
     }
 
     /// 快照盘层逐出落账。
-    pub fn snap_disk_commit_evict(
-        &mut self,
-        keys: &[crate::SnapKey],
-    ) -> crate::StoreResult<usize> {
+    pub fn snap_disk_commit_evict(&mut self, keys: &[crate::SnapKey]) -> crate::StoreResult<usize> {
         self.core.snap_disk_commit_evict(keys)
     }
 }
@@ -779,10 +766,7 @@ impl Store {
     }
 
     /// 逐块下沉回滚。
-    pub fn abort_offload(
-        &mut self,
-        blocks: &[(crate::ChainHash, u32)],
-    ) -> crate::StoreResult<()> {
+    pub fn abort_offload(&mut self, blocks: &[(crate::ChainHash, u32)]) -> crate::StoreResult<()> {
         self.core.kv_blocks.abort_offload(blocks)
     }
 
@@ -808,11 +792,7 @@ impl Store {
     }
 
     /// 整会话分支塌缩（不保留前缀）。
-    pub fn prune_session(
-        &mut self,
-        session: u64,
-        max_blocks: usize,
-    ) -> crate::StoreResult<usize> {
+    pub fn prune_session(&mut self, session: u64, max_blocks: usize) -> crate::StoreResult<usize> {
         self.core.kv_blocks.prune_session(session, max_blocks)
     }
 
@@ -848,7 +828,10 @@ impl Store {
     }
 
     /// 只读会话账（不存在 = 错误）。
-    pub fn session(&self, id: u64) -> std::result::Result<&crate::AgentSession, owl_iface::contract::ModelError> {
+    pub fn session(
+        &self,
+        id: u64,
+    ) -> std::result::Result<&crate::AgentSession, owl_iface::contract::ModelError> {
         self.sessions.session(id)
     }
 }
@@ -915,11 +898,7 @@ impl Store {
     }
 
     /// 把已有快照提升为 Durable/Tail 角色。
-    pub fn promote_snap_durable(
-        &mut self,
-        key: crate::SnapKey,
-        role: crate::SnapRole,
-    ) -> bool {
+    pub fn promote_snap_durable(&mut self, key: crate::SnapKey, role: crate::SnapRole) -> bool {
         self.core.snapshot.state.promote_snap_durable(key, role)
     }
 
@@ -945,10 +924,7 @@ impl Store {
 
     /// 选择层索引是否已有该块。
     pub fn index_contains(&self, block: crate::ChainHash) -> bool {
-        self.core
-            .index
-            .as_ref()
-            .is_some_and(|i| i.contains(block))
+        self.core.index.as_ref().is_some_and(|i| i.contains(block))
     }
 
     /// 登记一条索引条目。
@@ -1126,11 +1102,7 @@ impl Store {
     }
 
     /// 计算 tokens 的链尾内容身份。
-    pub fn tail_hash(
-        &self,
-        tokens: &[u32],
-        full_blocks: usize,
-    ) -> Option<crate::ChainHash> {
+    pub fn tail_hash(&self, tokens: &[u32], full_blocks: usize) -> Option<crate::ChainHash> {
         self.core.kv_blocks.tail_hash(tokens, full_blocks)
     }
 

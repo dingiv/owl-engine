@@ -190,8 +190,7 @@ pub fn expert_gguf_gemm(
     if xs != want_xq || xq.dtype != Dtype::U8 {
         return bad(format!(
             "expert_gguf_gemm: xq {:?}/{:?} ≠ {want_xq:?} U8（q8_1）",
-            xs,
-            xq.dtype
+            xs, xq.dtype
         ));
     }
     if entries == 0 || rows == 0 || slots == 0 {
@@ -237,7 +236,6 @@ pub fn moe_route_from_off(off: &TensorOps, entries: usize, slots: usize) -> Tens
         .with_shape(Dtype::F32, vec![entries])
 }
 
-
 /// **两行/流水档**（2026-12-16 M5-k）：一个 warp 同时算**相邻两行**（同一专家、
 /// 同一激活行）⇒ 权重读变 2× 连续。只对**短行**净赚，调用方按
 /// `EXPERT_ENTRY2_MAX_ROW_BYTES` 选（台子冷档：down 288 B/行 −8%、IQ4_XS@k512 −14%；
@@ -260,7 +258,7 @@ pub fn expert_gguf_gemm_entry2(
     let (be, bb) = ty.block();
     let row_bytes = k / be * bb;
     let bs = bank.shape();
-    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || !bs[0].is_multiple_of(rows) {
         return bad(format!(
             "expert_gguf_gemm_entry2: bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
             bank.dtype
@@ -327,7 +325,7 @@ pub fn expert_gguf_gemm_entry(
     let (be, bb) = ty.block();
     let row_bytes = k / be * bb;
     let bs = bank.shape();
-    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || !bs[0].is_multiple_of(rows) {
         return bad(format!(
             "expert_gguf_gemm_entry: bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
             bank.dtype
@@ -385,7 +383,6 @@ pub fn expert_gguf_gemm_entry(
 ///
 /// 输出语义与 grouped 档**逐位相同**：行 = dispatch 序 entry，列 = out 段。
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn expert_gguf_gemm_disp(
     bank: &TensorOps,
     ty: crate::formats::gguf::GgmlTy,
@@ -407,7 +404,7 @@ pub fn expert_gguf_gemm_disp(
     let (be, bb) = ty.block();
     let row_bytes = k / be * bb;
     let bs = bank.shape();
-    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || bs[0] % rows != 0 {
+    if bs.len() != 2 || bs[1] != row_bytes || bank.dtype != Dtype::U8 || !bs[0].is_multiple_of(rows) {
         return bad(format!(
             "expert_gguf_gemm_disp: bank {bs:?}/{:?} ≠ [slots·{rows}, {row_bytes}] U8",
             bank.dtype
@@ -467,7 +464,6 @@ pub fn expert_gguf_gemm_disp(
         .with_shape(Dtype::F16, vec![entries, out_ld])
 }
 
-
 /// **gate|up 一发的 route 档**（2026-12-16 M5-i）：与 [`expert_gguf_gemm_gu_disp`]
 /// **同几何、同门、同输出**，只把「entry→槽号」的来源从「每 CTA 二分 `off[]`」
 /// 换成「一次读 `route[entry]`」（route 由 [`moe_route_from_off`] 一发算出）。
@@ -489,7 +485,8 @@ pub fn expert_gguf_gemm_gu_entry(
     k_padded: usize,
     slots: usize,
 ) -> TensorOps {
-    let bad = |detail: String| TensorOps::poisoned(Dtype::U8, vec![entries, rows / 32 * 36], detail);
+    let bad =
+        |detail: String| TensorOps::poisoned(Dtype::U8, vec![entries, rows / 32 * 36], detail);
     let (be, bb) = ty.block();
     let row_bytes = k / be * bb;
     let want_bank = [slots * rows, row_bytes];
@@ -516,7 +513,7 @@ pub fn expert_gguf_gemm_gu_entry(
     if entries == 0 || rows == 0 || slots == 0 {
         return bad("expert_gguf_gemm_gu_entry: slots/entries/rows 必须 > 0".into());
     }
-    if rows % 32 != 0 {
+    if !rows.is_multiple_of(32) {
         return bad(format!(
             "expert_gguf_gemm_gu_entry: rows={rows} 必须 32 的倍数（一个 CTA = 一个 q8_1 块）"
         ));
@@ -592,7 +589,8 @@ pub fn expert_gguf_gemm_gu_disp(
     k_padded: usize,
     slots: usize,
 ) -> TensorOps {
-    let bad = |detail: String| TensorOps::poisoned(Dtype::U8, vec![entries, rows / 32 * 36], detail);
+    let bad =
+        |detail: String| TensorOps::poisoned(Dtype::U8, vec![entries, rows / 32 * 36], detail);
     let (be, bb) = ty.block();
     let row_bytes = k / be * bb;
     let want_bank = [slots * rows, row_bytes];
@@ -619,7 +617,7 @@ pub fn expert_gguf_gemm_gu_disp(
     if entries == 0 || rows == 0 || slots == 0 {
         return bad("expert_gguf_gemm_gu_disp: slots/entries/rows 必须 > 0".into());
     }
-    if rows % 32 != 0 {
+    if !rows.is_multiple_of(32) {
         return bad(format!(
             "expert_gguf_gemm_gu_disp: rows={rows} 必须 32 的倍数（一个 CTA = 一个 q8_1 块）"
         ));
@@ -671,7 +669,7 @@ pub fn gu_disp_supported(
 ) -> bool {
     use crate::formats::gguf::GgmlTy;
     gate_ty == up_ty
-        && rows % 32 == 0
+        && rows.is_multiple_of(32)
         && rows > 0
         && matches!(
             gate_ty,
@@ -735,7 +733,10 @@ pub fn expert_gguf_mmq(
     use owl_kernels::family::gguf as famg;
     let want_xq = [k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES];
     if xq.shape() != want_xq || xq.dtype != Dtype::U8 {
-        return bad(format!("expert_gguf_mmq: xq {:?} ≠ {want_xq:?}", xq.shape()));
+        return bad(format!(
+            "expert_gguf_mmq: xq {:?} ≠ {want_xq:?}",
+            xq.shape()
+        ));
     }
     TensorOps::call(SemanticKernel::GgufExpertMmq)
         .arg(bank)
@@ -815,7 +816,10 @@ pub fn expert_gguf_mmq_jt(
         [k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES]
     };
     if xq.shape() != want_xq || xq.dtype != Dtype::U8 {
-        return bad(format!("expert_gguf_mmq_jt: xq {:?} ≠ {want_xq:?}", xq.shape()));
+        return bad(format!(
+            "expert_gguf_mmq_jt: xq {:?} ≠ {want_xq:?}",
+            xq.shape()
+        ));
     }
     if ids.shape() != [m_pad] || ids.dtype != Dtype::U32 {
         return bad(format!("expert_gguf_mmq_jt: ids 必须是 [{m_pad}] U32"));
@@ -869,7 +873,10 @@ pub fn expert_gguf_mmq_jtb(
         [k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES]
     };
     if xq.shape() != want_xq || xq.dtype != Dtype::U8 {
-        return bad(format!("expert_gguf_mmq_jtb: xq {:?} ≠ {want_xq:?}", xq.shape()));
+        return bad(format!(
+            "expert_gguf_mmq_jtb: xq {:?} ≠ {want_xq:?}",
+            xq.shape()
+        ));
     }
     if ids.shape() != [m_pad] || ids.dtype != Dtype::U32 {
         return bad(format!("expert_gguf_mmq_jtb: ids 必须是 [{m_pad}] U32"));
@@ -915,138 +922,6 @@ pub fn gguf_quant_act_f16(x: &TensorOps, entries: usize, k: usize) -> TensorOps 
         .with_shape(Dtype::U8, vec![entries, k / 32 * 36])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// **专家核的声明面律**（不触设备）：槽 bank / slot 表 / xq 几何逐项校验。
-    #[test]
-    fn gguf_expert_gemm_declares_entry_rows_output() {
-        use crate::formats::gguf::GgmlTy;
-        let (entries, rows, k) = (4usize, 512usize, 2048usize);
-        let (be, bb) = GgmlTy::Iq4Xs.block();
-        let row_bytes = k / be * bb;
-        let bank = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes]);
-        let off = TensorOps::zeros(Dtype::F32, vec![entries + 1]);
-        let xq = TensorOps::zeros(Dtype::U8, vec![entries, k / 32 * 36]);
-        let y = expert_gguf_gemm(
-            &bank, GgmlTy::Iq4Xs, &off, None, &xq, entries, rows, k, k, entries, 0, rows,
-        );
-        assert_eq!(y.shape(), [entries, rows]);
-        assert!(!y.is_poisoned(), "声明应合法: {:?}", y.err);
-
-        // ↓ 各道响亮拒（错形状/错 dtype/越窗）
-        assert!(expert_gguf_gemm(
-            &bank, GgmlTy::Q4K, &off, None, &xq, entries, rows, k, k, entries, 0, rows
-        )
-        .is_poisoned(), "型块宽不符必须拒");
-        assert!(expert_gguf_gemm(
-            &bank, GgmlTy::Iq4Xs, &off, None, &xq, entries, rows, k, k, entries, 1, rows
-        )
-        .is_poisoned(), "输出窗越界必须拒");
-        assert!(expert_gguf_gemm(
-            &bank, GgmlTy::Iq4Xs, &off, None, &xq, entries, rows, 1000, 1000, entries, 0, rows
-        )
-        .is_poisoned(), "k 非块宽整倍必须拒");
-        let bad_off = TensorOps::zeros(Dtype::F32, vec![entries]);
-        assert!(expert_gguf_gemm(
-            &bank, GgmlTy::Iq4Xs, &bad_off, None, &xq, entries, rows, k, k, entries, 0, rows
-        )
-        .is_poisoned(), "off 表长度不符必须拒");
-    }
-
-    /// **gate|up 一发的声明面律**（不触设备）：两个 bank 同几何 + rows 整块。
-    #[test]
-    fn gguf_expert_gu_disp_declares_q8_block_output() {
-        use crate::formats::gguf::GgmlTy;
-        let (entries, rows, k) = (4usize, 512usize, 2048usize);
-        let (be, bb) = GgmlTy::Iq4Xs.block();
-        let row_bytes = k / be * bb;
-        let gate = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes]);
-        let up = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes]);
-        let off = TensorOps::zeros(Dtype::F32, vec![entries + 1]);
-        let xq = TensorOps::zeros(Dtype::U8, vec![entries, k / 32 * 36]);
-        let y = expert_gguf_gemm_gu_disp(
-            &gate, &up, GgmlTy::Iq4Xs, &off, None, &xq, entries, entries, rows, k, k, entries,
-        );
-        assert_eq!(y.shape(), [entries, rows / 32 * 36], "输出 = act 的 q8_1 块");
-        assert_eq!(y.dtype, Dtype::U8);
-        assert!(!y.is_poisoned(), "声明应合法: {:?}", y.err);
-
-        // ↓ 响亮拒：rows 非 32 整块 / 两 bank 几何不同 / 型块宽不符 / xq 行数越界
-        assert!(expert_gguf_gemm_gu_disp(
-            &gate, &up, GgmlTy::Iq4Xs, &off, None, &xq, entries, entries, 500, k, k, entries,
-        )
-        .is_poisoned(), "rows % 32 != 0 必须拒");
-        let up_bad = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes + 1]);
-        assert!(expert_gguf_gemm_gu_disp(
-            &gate, &up_bad, GgmlTy::Iq4Xs, &off, None, &xq, entries, entries, rows, k, k, entries,
-        )
-        .is_poisoned(), "两 bank 行宽不同必须拒");
-        assert!(expert_gguf_gemm_gu_disp(
-            &gate, &up, GgmlTy::Q4K, &off, None, &xq, entries, entries, rows, k, k, entries,
-        )
-        .is_poisoned(), "型块宽不符必须拒");
-        assert!(expert_gguf_gemm_gu_disp(
-            &gate, &up, GgmlTy::Iq4Xs, &off, None, &xq, entries, entries + 1, rows, k, k, entries,
-        )
-        .is_poisoned(), "xq_rows 越界必须拒");
-        // 支撑判据（单源）
-        assert!(gu_disp_supported(GgmlTy::Iq4Xs, GgmlTy::Iq4Xs, 512));
-        assert!(!gu_disp_supported(GgmlTy::Iq4Xs, GgmlTy::Q4K, 512), "型不同不可合发");
-        assert!(!gu_disp_supported(GgmlTy::Iq4Xs, GgmlTy::Iq4Xs, 500), "非 32 整块不可合发");
-    }
-
-    fn f8(shape: Vec<usize>) -> TensorOps {
-        TensorOps::zeros(Dtype::F8E4M3, shape)
-    }
-
-    #[test]
-    fn declares_tokens_rows_output() {
-        let (t, rows, cols) = (5usize, 512usize, 2048usize);
-        let w = f8(vec![rows, cols]);
-        let s = TensorOps::zeros(Dtype::F32, vec![rows / 128, cols / 128]);
-        let x = TensorOps::zeros(Dtype::F16, vec![t, cols]);
-        let y = expert_gemm(&w, &s, &x, t);
-        assert_eq!(y.shape(), [t, rows]);
-        assert_eq!(y.dtype, Dtype::F16);
-        assert!(!y.is_poisoned());
-    }
-
-    #[test]
-    fn bf16_activations_select_bf16_entry() {
-        let w = f8(vec![256, 512]);
-        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
-        let x = TensorOps::zeros(Dtype::BF16, vec![3, 512]);
-        let y = expert_gemm(&w, &s, &x, 3);
-        assert!(!y.is_poisoned());
-        assert_eq!(y.dtype, Dtype::BF16);
-    }
-
-    #[test]
-    fn scale_grid_and_cols_are_enforced() {
-        let w = f8(vec![256, 500]); // 500 不是 128 的倍数
-        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
-        let x = TensorOps::zeros(Dtype::F16, vec![1, 500]);
-        let y = expert_gemm(&w, &s, &x, 1);
-        assert!(y.is_poisoned(), "cols 非 128 整倍必须拒绝");
-
-        let w = f8(vec![256, 512]);
-        let s = TensorOps::zeros(Dtype::F32, vec![2, 8]); // 网格应为 [2,4]
-        let x = TensorOps::zeros(Dtype::F16, vec![1, 512]);
-        assert!(expert_gemm(&w, &s, &x, 1).is_poisoned());
-    }
-
-    #[test]
-    fn non_fp8_weight_is_rejected() {
-        let w = TensorOps::zeros(Dtype::I8, vec![256, 512]);
-        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
-        let x = TensorOps::zeros(Dtype::F16, vec![1, 512]);
-        let y = expert_gemm(&w, &s, &x, 1);
-        assert!(y.is_poisoned(), "int8 权重不能走 block-FP8 核");
-    }
-}
-
 // ============================================================================
 // **MoE grouped（bank）入口**（2026-12-04 深夜）
 // ============================================================================
@@ -1056,6 +931,7 @@ pub fn expert_offsets_len(experts: usize) -> usize {
     experts + 1
 }
 
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 fn bank_check(
     xe: &TensorOps,
     off: &TensorOps,
@@ -1112,6 +988,7 @@ fn bank_check(
 ///
 /// `bank` 是 `[E·rows, cols]` 的 e4m3 连续块（每 expert `rows` 行），
 /// `scale` 是 `[E·rows/128, cols/128]`；token 段由 `off[e]..off[e+1]` 给。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub fn moe_expert_gemm(
     xe: &TensorOps,
     off: &TensorOps,
@@ -1391,7 +1268,7 @@ fn gemm_w4a16_impl(
     // 传 2 会被当成 true ⇒ 拿占位 `no_row_map()` 当输出行映射写坏输出
     // （实测：AWQ I=128（非 256 倍数 ⇒ v1）+ verify t=3，down 输出只剩一行）。
     // 几何不满足 v2 ⇒ 退回普通 grouped 档（不传 ids）。
-    let v2_ok = cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0;
+    let v2_ok = cols.is_multiple_of(256) && groups.is_multiple_of(8) && rows.is_multiple_of(32);
     let k = if v2_ok {
         SemanticKernel::MoeExpertGemmW4a16V2F16
     } else {
@@ -1399,7 +1276,7 @@ fn gemm_w4a16_impl(
     };
     let ids_ok = use_ids && v2_ok;
     let ph_ids = no_ids();
-    let ids_t = ids.unwrap_or(&ph_ids);
+    let _ids_t = ids.unwrap_or(&ph_ids);
     let node = match dst {
         Some(d) => TensorOps::call_dst(d, k),
         None => TensorOps::call(k),
@@ -1786,11 +1663,9 @@ pub fn moe_expert_gate_up_silu_w4a16(
     let groups = cols / 32;
     // v2（2026-12-08）：单级 smem + 寄存器预取 + BK=256 整 cache line 行；
     // 单元基准 90.7 → 56.7 µs/发（T=5、D=34），逐位同 v1。形状不合就走 v1。
-    let v2 = cols % 256 == 0 && groups % 8 == 0 && rows % 32 == 0;
+    let v2 = cols.is_multiple_of(256) && groups.is_multiple_of(8) && rows.is_multiple_of(32);
     if src_row.is_some() && !v2 {
-        return bad(format!(
-            "moe_expert_gate_up_silu_w4a16: src_row 只接 v2 几何（cols%256 / groups%8 / rows%32）"
-        ));
+        return bad("moe_expert_gate_up_silu_w4a16: src_row 只接 v2 几何（cols%256 / groups%8 / rows%32）".to_string());
     }
     // **gsrc 档**（B 卷的分派表会走这里）：本卷的 gsrc 是**独立入口**
     // `..._v2_gsrc_f16`（同一份 `gu2_body<1>` 模板，编译期内联），不是给
@@ -1858,7 +1733,7 @@ pub fn moe_expert_gate_up_silu_w4a16_gsrc(
             src_row.shape()
         ));
     }
-    if cols % 256 != 0 || (cols / 32) % 8 != 0 || rows % 32 != 0 {
+    if !cols.is_multiple_of(256) || !(cols / 32).is_multiple_of(8) || !rows.is_multiple_of(32) {
         return bad(format!(
             "moe_expert_gate_up_silu_w4a16_gsrc: 形状前提不成立（cols={cols} rows={rows}）"
         ));
@@ -2126,6 +2001,7 @@ pub fn moe_expert_gemv_w4a16_gsrc(
 ///
 /// 每个 dispatch 行做一次单 token GEMV —— decode 时每个 expert 通常只有
 /// 1~2 个 token，BM=64 的 grouped GEMM 会补零浪费 30~60×。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub fn moe_expert_gemv(
     xe: &TensorOps,
     off: &TensorOps,
@@ -2447,7 +2323,7 @@ fn gemm_w4a8_impl(
     // v2 几何（2026-12-09）：BN=32/BK=256 ⇒ 权重每行 128 B 整 cache line +
     // 每读一遍覆盖 32 行。与 v1 **逐位同**（组内 int32 精确、组升序 f32 收尾）。
     // 形状门：cols % 256 == 0（k 无尾块）。
-    let kern = if cols % 256 == 0 && groups % 8 == 0 {
+    let kern = if cols.is_multiple_of(256) && groups.is_multiple_of(8) {
         SemanticKernel::MoeExpertGemmW4A8V2F16
     } else {
         SemanticKernel::MoeExpertGemmW4A8F16
@@ -2540,4 +2416,280 @@ fn gemm_w4a8_map_impl(
         .arg_i32(i32::from(gsrc))
         .aux(&[slots, rows])
         .with_shape(Dtype::F16, vec![n, rows])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **专家核的声明面律**（不触设备）：槽 bank / slot 表 / xq 几何逐项校验。
+    #[test]
+    fn gguf_expert_gemm_declares_entry_rows_output() {
+        use crate::formats::gguf::GgmlTy;
+        let (entries, rows, k) = (4usize, 512usize, 2048usize);
+        let (be, bb) = GgmlTy::Iq4Xs.block();
+        let row_bytes = k / be * bb;
+        let bank = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes]);
+        let off = TensorOps::zeros(Dtype::F32, vec![entries + 1]);
+        let xq = TensorOps::zeros(Dtype::U8, vec![entries, k / 32 * 36]);
+        let y = expert_gguf_gemm(
+            &bank,
+            GgmlTy::Iq4Xs,
+            &off,
+            None,
+            &xq,
+            entries,
+            rows,
+            k,
+            k,
+            entries,
+            0,
+            rows,
+        );
+        assert_eq!(y.shape(), [entries, rows]);
+        assert!(!y.is_poisoned(), "声明应合法: {:?}", y.err);
+
+        // ↓ 各道响亮拒（错形状/错 dtype/越窗）
+        assert!(
+            expert_gguf_gemm(
+                &bank,
+                GgmlTy::Q4K,
+                &off,
+                None,
+                &xq,
+                entries,
+                rows,
+                k,
+                k,
+                entries,
+                0,
+                rows
+            )
+            .is_poisoned(),
+            "型块宽不符必须拒"
+        );
+        assert!(
+            expert_gguf_gemm(
+                &bank,
+                GgmlTy::Iq4Xs,
+                &off,
+                None,
+                &xq,
+                entries,
+                rows,
+                k,
+                k,
+                entries,
+                1,
+                rows
+            )
+            .is_poisoned(),
+            "输出窗越界必须拒"
+        );
+        assert!(
+            expert_gguf_gemm(
+                &bank,
+                GgmlTy::Iq4Xs,
+                &off,
+                None,
+                &xq,
+                entries,
+                rows,
+                1000,
+                1000,
+                entries,
+                0,
+                rows
+            )
+            .is_poisoned(),
+            "k 非块宽整倍必须拒"
+        );
+        let bad_off = TensorOps::zeros(Dtype::F32, vec![entries]);
+        assert!(
+            expert_gguf_gemm(
+                &bank,
+                GgmlTy::Iq4Xs,
+                &bad_off,
+                None,
+                &xq,
+                entries,
+                rows,
+                k,
+                k,
+                entries,
+                0,
+                rows
+            )
+            .is_poisoned(),
+            "off 表长度不符必须拒"
+        );
+    }
+
+    /// **gate|up 一发的声明面律**（不触设备）：两个 bank 同几何 + rows 整块。
+    #[test]
+    fn gguf_expert_gu_disp_declares_q8_block_output() {
+        use crate::formats::gguf::GgmlTy;
+        let (entries, rows, k) = (4usize, 512usize, 2048usize);
+        let (be, bb) = GgmlTy::Iq4Xs.block();
+        let row_bytes = k / be * bb;
+        let gate = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes]);
+        let up = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes]);
+        let off = TensorOps::zeros(Dtype::F32, vec![entries + 1]);
+        let xq = TensorOps::zeros(Dtype::U8, vec![entries, k / 32 * 36]);
+        let y = expert_gguf_gemm_gu_disp(
+            &gate,
+            &up,
+            GgmlTy::Iq4Xs,
+            &off,
+            None,
+            &xq,
+            entries,
+            entries,
+            rows,
+            k,
+            k,
+            entries,
+        );
+        assert_eq!(
+            y.shape(),
+            [entries, rows / 32 * 36],
+            "输出 = act 的 q8_1 块"
+        );
+        assert_eq!(y.dtype, Dtype::U8);
+        assert!(!y.is_poisoned(), "声明应合法: {:?}", y.err);
+
+        // ↓ 响亮拒：rows 非 32 整块 / 两 bank 几何不同 / 型块宽不符 / xq 行数越界
+        assert!(
+            expert_gguf_gemm_gu_disp(
+                &gate,
+                &up,
+                GgmlTy::Iq4Xs,
+                &off,
+                None,
+                &xq,
+                entries,
+                entries,
+                500,
+                k,
+                k,
+                entries,
+            )
+            .is_poisoned(),
+            "rows % 32 != 0 必须拒"
+        );
+        let up_bad = TensorOps::zeros(Dtype::U8, vec![entries * rows, row_bytes + 1]);
+        assert!(
+            expert_gguf_gemm_gu_disp(
+                &gate,
+                &up_bad,
+                GgmlTy::Iq4Xs,
+                &off,
+                None,
+                &xq,
+                entries,
+                entries,
+                rows,
+                k,
+                k,
+                entries,
+            )
+            .is_poisoned(),
+            "两 bank 行宽不同必须拒"
+        );
+        assert!(
+            expert_gguf_gemm_gu_disp(
+                &gate,
+                &up,
+                GgmlTy::Q4K,
+                &off,
+                None,
+                &xq,
+                entries,
+                entries,
+                rows,
+                k,
+                k,
+                entries,
+            )
+            .is_poisoned(),
+            "型块宽不符必须拒"
+        );
+        assert!(
+            expert_gguf_gemm_gu_disp(
+                &gate,
+                &up,
+                GgmlTy::Iq4Xs,
+                &off,
+                None,
+                &xq,
+                entries,
+                entries + 1,
+                rows,
+                k,
+                k,
+                entries,
+            )
+            .is_poisoned(),
+            "xq_rows 越界必须拒"
+        );
+        // 支撑判据（单源）
+        assert!(gu_disp_supported(GgmlTy::Iq4Xs, GgmlTy::Iq4Xs, 512));
+        assert!(
+            !gu_disp_supported(GgmlTy::Iq4Xs, GgmlTy::Q4K, 512),
+            "型不同不可合发"
+        );
+        assert!(
+            !gu_disp_supported(GgmlTy::Iq4Xs, GgmlTy::Iq4Xs, 500),
+            "非 32 整块不可合发"
+        );
+    }
+
+    fn f8(shape: Vec<usize>) -> TensorOps {
+        TensorOps::zeros(Dtype::F8E4M3, shape)
+    }
+
+    #[test]
+    fn declares_tokens_rows_output() {
+        let (t, rows, cols) = (5usize, 512usize, 2048usize);
+        let w = f8(vec![rows, cols]);
+        let s = TensorOps::zeros(Dtype::F32, vec![rows / 128, cols / 128]);
+        let x = TensorOps::zeros(Dtype::F16, vec![t, cols]);
+        let y = expert_gemm(&w, &s, &x, t);
+        assert_eq!(y.shape(), [t, rows]);
+        assert_eq!(y.dtype, Dtype::F16);
+        assert!(!y.is_poisoned());
+    }
+
+    #[test]
+    fn bf16_activations_select_bf16_entry() {
+        let w = f8(vec![256, 512]);
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
+        let x = TensorOps::zeros(Dtype::BF16, vec![3, 512]);
+        let y = expert_gemm(&w, &s, &x, 3);
+        assert!(!y.is_poisoned());
+        assert_eq!(y.dtype, Dtype::BF16);
+    }
+
+    #[test]
+    fn scale_grid_and_cols_are_enforced() {
+        let w = f8(vec![256, 500]); // 500 不是 128 的倍数
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
+        let x = TensorOps::zeros(Dtype::F16, vec![1, 500]);
+        let y = expert_gemm(&w, &s, &x, 1);
+        assert!(y.is_poisoned(), "cols 非 128 整倍必须拒绝");
+
+        let w = f8(vec![256, 512]);
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 8]); // 网格应为 [2,4]
+        let x = TensorOps::zeros(Dtype::F16, vec![1, 512]);
+        assert!(expert_gemm(&w, &s, &x, 1).is_poisoned());
+    }
+
+    #[test]
+    fn non_fp8_weight_is_rejected() {
+        let w = TensorOps::zeros(Dtype::I8, vec![256, 512]);
+        let s = TensorOps::zeros(Dtype::F32, vec![2, 4]);
+        let x = TensorOps::zeros(Dtype::F16, vec![1, 512]);
+        let y = expert_gemm(&w, &s, &x, 1);
+        assert!(y.is_poisoned(), "int8 权重不能走 block-FP8 核");
+    }
 }

@@ -46,18 +46,26 @@ pub enum MoeMoveKind {
 /// 一次换页（内核事件环解出来的一条）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeMove {
+    /// 内核步号。
     pub step: u32,
+    /// 换入的专家号。
     pub in_expert: u32,
+    /// 被顶掉的专家号。
     pub out_expert: u32,
+    /// 被顶掉专家的最近使用步号（内核现场快照）。
     pub out_lastuse: u32,
+    /// 换页种类（空闲槽改嫁 / LRU / 多波覆盖 / 未知）。
     pub kind: MoeMoveKind,
 }
 
 /// 一次采样（一个 turn 末的某层）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoeAuditSample {
+    /// turn 序号。
     pub turn: u64,
+    /// turn 内步号。
     pub step: u64,
+    /// 层号。
     pub layer: usize,
     /// 本步本层换入的专家数（内核 `stat[0]`；最近一次 plan 发射的快照）。
     pub miss: u32,
@@ -210,10 +218,6 @@ impl MoeAudit {
         }
     }
 
-    pub fn geom(&self) -> MoeGeom {
-        self.geom
-    }
-
     /// 喂一次采样（层号越界 / 热度形状不配对 / 专家号越界**不静默吞**：
     /// 计数并丢弃该条）。
     pub fn record(&mut self, s: MoeAuditSample) {
@@ -243,12 +247,15 @@ impl MoeAudit {
                 .filter(|(_, rows)| **rows > 0)
                 .map(|(x, rows)| (x as u32, *rows))
                 .collect();
-            v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            v.sort_unstable_by_key(|b| std::cmp::Reverse(b.1));
             v.truncate(5);
             v
         };
         // 越界专家号：只可能是内核/环写坏（histogram 的下标天然在界内）。
-        if top_hot.iter().any(|(e, _)| *e as usize >= self.geom.experts) {
+        if top_hot
+            .iter()
+            .any(|(e, _)| *e as usize >= self.geom.experts)
+        {
             self.out_of_range += 1;
             return;
         }
@@ -288,14 +295,7 @@ impl MoeAudit {
 
     /// 内核事件环 → 本账。**只收新事件**（`total` 单调递增；倒退 = 重新 boot，
     /// 显式记一次 reset 而不是把旧事件重复入账）。
-    fn absorb_moves(
-        &mut self,
-        turn: u64,
-        layer: usize,
-        hot: &[u32],
-        total: u32,
-        ring: &[MoeMove],
-    ) {
+    fn absorb_moves(&mut self, turn: u64, layer: usize, hot: &[u32], total: u32, ring: &[MoeMove]) {
         let seen = self.evict_seen[layer];
         let reset = total < seen;
         if reset {
@@ -362,7 +362,7 @@ impl MoeAudit {
             .enumerate()
             .map(|(l, &n)| (n, l))
             .collect();
-        worst.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        worst.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         let top: Vec<String> = worst
             .iter()
             .take(3)
@@ -391,13 +391,22 @@ impl MoeAudit {
             self.move_dropped,
         ));
         if self.moves_unseen > 0 {
-            s.push_str(&format!(" · 未入账（一个采样内新事件超环容量）{} 条", self.moves_unseen));
+            s.push_str(&format!(
+                " · 未入账（一个采样内新事件超环容量）{} 条",
+                self.moves_unseen
+            ));
         }
         if self.moves_unknown > 0 {
-            s.push_str(&format!(" · **未知换页种类 {} 条**（内核/host 环布局脱钩）", self.moves_unknown));
+            s.push_str(&format!(
+                " · **未知换页种类 {} 条**（内核/host 环布局脱钩）",
+                self.moves_unknown
+            ));
         }
         if self.evict_resets > 0 {
-            s.push_str(&format!(" · 累计条数回退 {} 次（重新 boot？）", self.evict_resets));
+            s.push_str(&format!(
+                " · 累计条数回退 {} 次（重新 boot？）",
+                self.evict_resets
+            ));
         }
         if self.malformed > 0 {
             s.push_str(&format!(" · **形状不配对样本 {} 次**", self.malformed));
@@ -431,7 +440,7 @@ impl MoeAudit {
                     .map(move |(x, r)| (l, x as u32, *r))
             })
             .collect();
-        v.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        v.sort_unstable_by_key(|b| std::cmp::Reverse(b.2));
         v.truncate(n);
         v
     }
@@ -495,52 +504,61 @@ impl MoeAudit {
     }
 
     /// 每层单步换入峰值（"一次换太多"的判据）。
+    #[cfg(test)]
     pub fn peak(&self) -> &[u32] {
         &self.peak_miss
     }
 
-
     /// 累计入账的换页事件数。
+    #[cfg(test)]
     pub fn moves(&self) -> u64 {
         self.moves
     }
 
     /// 按种类的事件数：`[空闲槽改嫁, 单波 LRU, 多波覆盖]`。
+    #[cfg(test)]
     pub fn moves_by_kind(&self) -> [u64; 3] {
         self.moves_by_kind
     }
 
     /// 顶掉的专家比来者更热的次数（策略提示）。
+    #[cfg(test)]
     pub fn moves_hotter(&self) -> u64 {
         self.moves_hotter
     }
 
     /// 未知 `kind` 字条数（布局脱钩）。
+    #[cfg(test)]
     pub fn moves_unknown(&self) -> u64 {
         self.moves_unknown
     }
 
     /// 没入账的换页事件条数（超环容量被覆盖）。
+    #[cfg(test)]
     pub fn moves_unseen(&self) -> u64 {
         self.moves_unseen
     }
 
     /// 累计条数倒退次数（重新 boot 的痕迹）。
+    #[cfg(test)]
     pub fn evict_resets(&self) -> u64 {
         self.evict_resets
     }
 
     /// 被环形覆盖掉的采样条数（0 = 手上这批就是全部轨迹）。
+    #[cfg(test)]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
     /// 被换页事件环覆盖掉的条数。
+    #[cfg(test)]
     pub fn move_dropped(&self) -> u64 {
         self.move_dropped
     }
 
     /// 采样环容量（条）。
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.cap
     }
@@ -587,7 +605,11 @@ mod tests {
         assert_eq!(a.ring.len(), 4, "环内不超过容量");
         assert_eq!(a.dropped(), 6, "10 条写进 4 格 ⇒ 覆盖 6 条");
         let seqs: Vec<u64> = a.ring.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, vec![7, 8, 9, 10], "留下的是最新 4 条，序号连续且从 7 起");
+        assert_eq!(
+            seqs,
+            vec![7, 8, 9, 10],
+            "留下的是最新 4 条，序号连续且从 7 起"
+        );
         let last = a.recent_moves(1)[0];
         assert_eq!(last.turn, 9, "最近一条必须是最新的");
         assert!(a.summary().contains("已过期覆盖 6 条"));
@@ -645,8 +667,20 @@ mod tests {
         s.hot = vec![0; 8];
         s.evict_total = 1;
         s.evict_ring = vec![
-            MoeMove { step: 1, in_expert: 1, out_expert: 2, out_lastuse: 0, kind: MoeMoveKind::Lru },
-            MoeMove { step: 2, in_expert: 1, out_expert: 2, out_lastuse: 0, kind: MoeMoveKind::Lru },
+            MoeMove {
+                step: 1,
+                in_expert: 1,
+                out_expert: 2,
+                out_lastuse: 0,
+                kind: MoeMoveKind::Lru,
+            },
+            MoeMove {
+                step: 2,
+                in_expert: 1,
+                out_expert: 2,
+                out_lastuse: 0,
+                kind: MoeMoveKind::Lru,
+            },
         ];
         a.record(s);
         assert_eq!(a.malformed, 1);
@@ -687,9 +721,13 @@ mod tests {
         a.record(s);
         assert_eq!(a.moves(), 1);
         assert_eq!(a.moves_by_kind(), [0, 1, 0]);
-        assert_eq!(a.moves_hotter(), 1, "顶掉 e3(40 行) 换入 e5(7 行) ⇒ 顶了更热的");
         assert_eq!(
-            a.ring.back().unwrap().top_hot,
+            a.moves_hotter(),
+            1,
+            "顶掉 e3(40 行) 换入 e5(7 行) ⇒ 顶了更热的"
+        );
+        assert_eq!(
+            a.ring.back().expect("record 成功后环非空").top_hot,
             vec![(3, 40), (5, 7)],
             "top_hot 由审计从直方图取（降序）"
         );
@@ -733,7 +771,11 @@ mod tests {
         s.evict_ring = vec![mv(1), mv(2), mv(3)];
         a.record(s);
         assert_eq!(a.moves(), 3);
-        assert_eq!(a.moves_unseen(), 97, "100 条事件只到手 3 条 ⇒ 缺口 97 显式记账");
+        assert_eq!(
+            a.moves_unseen(),
+            97,
+            "100 条事件只到手 3 条 ⇒ 缺口 97 显式记账"
+        );
         assert!(a.summary().contains("未入账"));
     }
 

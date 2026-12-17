@@ -17,6 +17,11 @@ use owl_iface::contract::{Connector, ModelError, SwapDir, SwapPiece, VramAccount
 use std::future::Future;
 use std::sync::mpsc;
 
+/// 待收的写 ack future（`pending_prev` / `pending_writes` 共用类型）。
+type PendingWriteAck = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send>,
+>;
+
 pub struct GpuClient {
     tx: mpsc::Sender<Command>,
     /// 本设备显存账（与 `GpuServer` 共持；2026-10-24）
@@ -37,26 +42,8 @@ pub struct GpuClient {
     /// "每 chunk 边界等一次设备跑到本 chunk 末尾" ⇒ 主机被设备扣住一拍。
     /// 两代账把"收"限定在**上一拍**：本拍发的留到下一个边界，同流 FIFO 已经
     /// 保证数据序（回的只是"错误上报 + pinned 码头归还"）。
-    pending_prev: std::sync::Mutex<
-        Vec<
-            std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = Result<(), owl_iface::contract::ModelError>>
-                        + Send,
-                >,
-            >,
-        >,
-    >,
-    pending_writes: std::sync::Mutex<
-        Vec<
-            std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = Result<(), owl_iface::contract::ModelError>>
-                        + Send,
-                >,
-            >,
-        >,
-    >,
+    pending_prev: std::sync::Mutex<Vec<PendingWriteAck>>,
+    pending_writes: std::sync::Mutex<Vec<PendingWriteAck>>,
     /// **累积批的待提交队列**(`queue` 追加 / `flush` 一次提交;2026-10-21)。
     ///
     /// 语义:队列**属于句柄**,不跨克隆(`face_clone`/`loader_faces` 出来的
@@ -468,7 +455,7 @@ impl GpuClient {
         self.pending_writes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(Box::pin(async move { fut.await }));
+            .push(Box::pin(fut));
         Ok(())
     }
 
@@ -529,8 +516,7 @@ impl DeviceClient for GpuClient {
         dst: &owl_iface::contract::Bytes,
         offset_bytes: usize,
         data: Vec<u8>,
-    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
-    {
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
         let id = dst.id;
         let sid = sid_of(stream);
         let fut = self.submit(move |ack| Command::HtodChunk {
@@ -560,17 +546,11 @@ impl DeviceClient for GpuClient {
                 .pending_writes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let mut prev = self
-                .pending_prev
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut prev = self.pending_prev.lock().unwrap_or_else(|p| p.into_inner());
             (std::mem::take(&mut *prev), std::mem::take(&mut *cur))
         };
         {
-            let mut prev = self
-                .pending_prev
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut prev = self.pending_prev.lock().unwrap_or_else(|p| p.into_inner());
             *prev = cur;
         }
         async move {
@@ -592,13 +572,13 @@ impl DeviceClient for GpuClient {
         async move { self.write_chunk_on(stream, id, offset_bytes, data).await }
     }
 
-
     fn peer_alloc(
         &mut self,
         bytes: usize,
         name: &str,
-    ) -> impl std::future::Future<Output = Result<(owl_iface::contract::Bytes, Vec<u8>), owl_iface::contract::ModelError>> + Send
-    {
+    ) -> impl std::future::Future<
+        Output = Result<(owl_iface::contract::Bytes, Vec<u8>), owl_iface::contract::ModelError>,
+    > + Send {
         let name = name.to_string();
         async move { GpuClient::peer_alloc(self, bytes, name).await }
     }
@@ -609,17 +589,15 @@ impl DeviceClient for GpuClient {
         bytes: usize,
         peer_uuid: &str,
         name: &str,
-    ) -> impl std::future::Future<Output = Result<owl_iface::contract::Bytes, owl_iface::contract::ModelError>> + Send
-    {
+    ) -> impl std::future::Future<
+        Output = Result<owl_iface::contract::Bytes, owl_iface::contract::ModelError>,
+    > + Send {
         let (peer_uuid, name) = (peer_uuid.to_string(), name.to_string());
         async move { GpuClient::peer_import(self, credential, bytes, peer_uuid, name).await }
     }
 
-    fn peer_release(
-        &mut self,
-        ids: Vec<u64>,
-    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
-        async move { GpuClient::peer_release(self, ids).await }
+    async fn peer_release(&mut self, ids: Vec<u64>) -> Result<(), owl_iface::contract::ModelError> {
+        GpuClient::peer_release(self, ids).await
     }
     fn vram_snapshot(&self) -> VramSnapshot {
         self.vram.snapshot()
@@ -802,7 +780,8 @@ impl DeviceClient for GpuClient {
     /// 只有 `tests/stream_order_gate.rs` 用 —— 让"server 真的为跨流消费者插了
     /// 等待"成为可断言事实（不是靠"这次恰好没坏"）。
     async fn stream_order_stats(&mut self) -> Result<(u64, u64), ModelError> {
-        self.submit(move |ack| Command::StreamOrderStats { ack })?.await
+        self.submit(move |ack| Command::StreamOrderStats { ack })?
+            .await
     }
 
     async fn write_block_f32_on(
@@ -967,8 +946,7 @@ impl DeviceClient for GpuClient {
         off_bytes: usize,
         dtype: owl_iface::contract::Dtype,
         data: Vec<u8>,
-    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
-    {
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
         let sid = STREAM_COMPUTE as u8;
         let fut = self.submit(move |ack| Command::WriteSeg {
             arena,
@@ -993,8 +971,7 @@ impl DeviceClient for GpuClient {
     fn write_segs_queued(
         &mut self,
         writes: &[owl_iface::contract_vocab::SegWrite],
-    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
-    {
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send {
         let writes = writes.to_vec();
         let sid = STREAM_COMPUTE as u8;
         let fut = self.submit(move |ack| Command::WriteSegs {

@@ -106,13 +106,7 @@ impl HostBlock {
         }
         let lo = self.bytes.as_mut_ptr() as usize;
         let hi = lo + self.bytes.len();
-        let r = unsafe {
-            libc::madvise(
-                lo as *mut libc::c_void,
-                hi - lo,
-                MADV_POPULATE_WRITE,
-            )
-        };
+        let r = unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, MADV_POPULATE_WRITE) };
         if r == 0 {
             return self.bytes.len().div_ceil(4096);
         }
@@ -712,7 +706,6 @@ impl<K: HostKey> HostTier<K> {
     pub fn free_bytes(&self) -> usize {
         self.free.len() * self.block_bytes
     }
-
 
     /// 驱逐累计字节。
     pub fn evicted_bytes(&self) -> u64 {

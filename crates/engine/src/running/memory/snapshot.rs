@@ -342,14 +342,19 @@ impl Memory {
                 );
                 continue;
             }
-            match self.drop_snap_asset_for_admit(device, key, /*force=*/true) {
+            match self.drop_snap_asset_for_admit(device, key, /*force=*/ true) {
                 Ok(()) => collected += 1,
                 Err(e) => owl_shared::log_warn!("store", "孤儿快照 {key:?} 收口失败: {e}"),
             }
         }
         if collected > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("store.snap.orphan_dropped", collected as u64, file!(), line!());
+                m.counter_add(
+                    "store.snap.orphan_dropped",
+                    collected as u64,
+                    file!(),
+                    line!(),
+                );
             });
         }
         // 定级看**结果**：收干净 = INFO（已完成的收口，不是待办）；剩下 = WARN。
@@ -717,7 +722,12 @@ impl Memory {
         }
         if layout.reclassified > 0 || layout.reclass_miss > 0 || dropped > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("snap.reclassify", layout.reclassified as u64, file!(), line!());
+                m.counter_add(
+                    "snap.reclassify",
+                    layout.reclassified as u64,
+                    file!(),
+                    line!(),
+                );
                 m.counter_add(
                     "snap.reclassify.miss",
                     layout.reclass_miss as u64,

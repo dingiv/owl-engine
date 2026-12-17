@@ -184,7 +184,7 @@ fn router_ties_break_by_smaller_index() {
 /// 1~2µs；这一刀赚不赚必须在设备上直接量：裸发射 N 次 + 一次 sync。
 #[owl_test(gpu)]
 fn router_sg_launch_cost() {
-    use owl_kernels::contract::{LaunchVal, OpId};
+    use owl_kernels::contract::OpId;
     use owl_kernels::spec::NATIVE;
     let (t, e, k) = (1usize, 256usize, 2048usize);
     let mut res = TestRes::new(owl_cuda::test_device_ordinal());
@@ -228,6 +228,7 @@ fn router_sg_launch_cost() {
     let pick_r = owl_kernels::driver::elems::moe_router_f32(t, e, 8);
     let pick_f = owl_kernels::driver::elems::router_sg_logits_f32(t, k, e);
 
+    #[allow(clippy::too_many_arguments)] // 探针发射参数显式展开
     fn fire_router(
         res: &mut TestRes,
         exec: &mut Exec,
@@ -261,6 +262,7 @@ fn router_sg_launch_cost() {
         )
         .expect("发射");
     }
+    #[allow(clippy::too_many_arguments)] // 探针发射参数显式展开
     fn fire_mm(
         res: &mut TestRes,
         exec: &mut Exec,
@@ -294,6 +296,7 @@ fn router_sg_launch_cost() {
         )
         .expect("发射");
     }
+    #[allow(clippy::too_many_arguments)] // 探针发射参数显式展开
     fn fire_fused(
         res: &mut TestRes,
         exec: &mut Exec,
@@ -332,8 +335,8 @@ fn router_sg_launch_cost() {
     }
 
     const N: usize = 400;
-    let mut bench = |name: &str, res: &mut TestRes, exec: &mut Exec, which: u8| -> f64 {
-        let mut once = |res: &mut TestRes, exec: &mut Exec| match which {
+    let bench = |name: &str, res: &mut TestRes, exec: &mut Exec, which: u8| -> f64 {
+        let once = |res: &mut TestRes, exec: &mut Exec| match which {
             0 => fire_router(
                 res,
                 exec,
@@ -414,9 +417,7 @@ fn router_repeat_launches_identical() {
             Some(b) => {
                 if b != &got {
                     let n = t * k;
-                    let ids: Vec<usize> = (0..n)
-                        .filter(|&i| b[n + i] != got[n + i])
-                        .collect();
+                    let ids: Vec<usize> = (0..n).filter(|&i| b[n + i] != got[n + i]).collect();
                     panic!(
                         "第 {it} 次发射与首次不逐位相同（换人的 entry={:?}；\
                          说明 router 的归约/选择仍依赖线程调度）",

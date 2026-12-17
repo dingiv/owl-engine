@@ -82,10 +82,6 @@ enum Part {
 }
 
 impl Part {
-    fn is_scale(self) -> bool {
-        matches!(self, Self::Fp8S)
-    }
-
     fn is_awq(self) -> bool {
         matches!(self, Self::AwqW | Self::AwqS | Self::AwqZ)
     }
@@ -1427,8 +1423,8 @@ mod shard_tests {
         assert_eq!(b.elem_len(&key).unwrap(), Some(E));
         let all = b.take(&key).unwrap().unwrap();
         // 每个 expert 的 scale [1,2]；rank1 只拿 col1。
-        for e in 0..E {
-            assert_eq!(all[e], (e as u8 * 20 + 1) as f32);
+        for (e, &v) in all.iter().enumerate().take(E) {
+            assert_eq!(v, (e as u8 * 20 + 1) as f32);
         }
     }
 

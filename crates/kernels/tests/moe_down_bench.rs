@@ -24,7 +24,7 @@ fn compile(ctx: &Arc<CudaContext>, defs: &[&str]) -> CudaFunction {
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         SRC,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             options: defs.iter().map(|d| format!("-D{d}")).collect(),
             ..Default::default()
@@ -56,37 +56,6 @@ extern "C" __global__ void l2_flush(float* p, int n) {
     if (i < n) p[i] = 1.0f;
 }
 "#;
-
-
-/// 生产路由形状：t 个 token × K 个不同专家（每专家 1 行）。
-fn lay(t: usize) -> (Vec<f32>, Vec<f32>, usize) {
-    let n = t * K;
-    let mut off = vec![0f32; E + 1];
-    let mut src = Vec::with_capacity(n);
-    let mut acc = 0usize;
-    let mut active = 0usize;
-    for e in 0..E {
-        off[e] = acc as f32;
-        let mut rows = Vec::new();
-        for j in 0..t {
-            for s in 0..K {
-                if (j * K + s) % E == e {
-                    rows.push(j);
-                }
-            }
-        }
-        if !rows.is_empty() {
-            active += 1;
-        }
-        for r in rows {
-            src.push(r as f32);
-        }
-        acc = src.len();
-    }
-    off[E] = acc as f32;
-    assert_eq!(acc, n);
-    (off, src, active)
-}
 
 #[test]
 fn down_bk_sweep() {
@@ -128,7 +97,7 @@ fn down_bk_sweep() {
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(
             SRC_RW,
             cudarc::nvrtc::CompileOptions {
-                arch: Some("compute_86".into()),
+                arch: Some("compute_86"),
                 include_paths: vec!["/usr/local/cuda/include".into()],
                 ..Default::default()
             },
@@ -143,7 +112,7 @@ fn down_bk_sweep() {
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(
             SRC,
             cudarc::nvrtc::CompileOptions {
-                arch: Some("compute_86".into()),
+                arch: Some("compute_86"),
                 include_paths: vec!["/usr/local/cuda/include".into()],
                 options: vec!["-DGUD_COMPACT=2".into()],
                 ..Default::default()
@@ -166,8 +135,8 @@ fn down_bk_sweep() {
         let ids: Vec<u32> = (0..t * K).map(|y| ((y * 97 + 13) % E) as u32).collect();
         let mut off = vec![0f32; E + 1];
         let mut src = vec![0f32; 0];
-        for e in 0..E {
-            off[e] = src.len() as f32;
+        for (e, off_e) in off.iter_mut().enumerate().take(E) {
+            *off_e = src.len() as f32;
             for (y, &id) in ids.iter().enumerate() {
                 if id as usize == e {
                     src.push((y / K) as f32);
@@ -189,7 +158,7 @@ fn down_bk_sweep() {
         let mut d_x = unsafe { stream.alloc::<u16>(t * I) }.unwrap();
         let mut d_off = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
         let mut d_src = unsafe { stream.alloc::<f32>(n) }.unwrap();
-        let mut d_y1 = unsafe { stream.alloc::<u16>(n * H) }.unwrap();
+        let d_y1 = unsafe { stream.alloc::<u16>(n * H) }.unwrap();
         let mut d_y2 = unsafe { stream.alloc::<u16>(n * H) }.unwrap();
         // 核内按 **f32** 读 ids（router 的 ids 就是整数 f32）；u32 上传会被当
         // 1.8e-44 的小数 ⇒ (int)=0 ⇒ ex=0 ⇒ 全早退（本台子自纠的坑）。
@@ -346,7 +315,7 @@ fn down_bk_sweep() {
             shared_mem_bytes: 0,
         };
         let one_i = 1i32;
-        let launch_rw = |yp: &u64| unsafe {
+        let _launch_rw = |yp: &u64| unsafe {
             stream
                 .launch_builder(&frw)
                 .arg(&xp)
@@ -455,7 +424,7 @@ fn down_bk_sweep() {
                 .load_function("l2_flush")
                 .expect("fn flush")
         };
-        let mut d_fl = unsafe { stream.alloc::<f32>(12_000_000) }.unwrap(); // 48 MB
+        let d_fl = unsafe { stream.alloc::<f32>(12_000_000) }.unwrap(); // 48 MB
         let (flp, _) = d_fl.device_ptr(&stream);
         let fn_ = 12_000_000i32;
         let fcfg = LaunchConfig {

@@ -748,8 +748,11 @@ impl KernelSpec for QsaPrefillAttnFp8MmaF16 {
         Param::i32("max_pages"),
         Param::t_out("out", Dtype::F16, 3),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::F8E4M3)];
+    const POOL: &'static [PoolAccess] = &[PoolAccess::read(
+        pools::KV_MAIN,
+        LayoutTag::Knhd,
+        Dtype::F8E4M3,
+    )];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;

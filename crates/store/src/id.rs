@@ -56,7 +56,6 @@ impl SnapKey {
     pub fn boundary(self) -> ChainHash {
         self.0
     }
-
 }
 
 /// 前缀身份(StoreCore 组合核心的键)= 前缀链尾块的内容身份。

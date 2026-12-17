@@ -140,82 +140,86 @@ pub async fn assemble(
         // **Layer Split（pipeline）**（2026-12-13 M2）：两段装配（首段/末段）。
         assemble_pipeline(spec, devices, arm, &intent).await?
     } else {
-    match world {
-        // ── 单卡档（装载 = 恒等分片，与 TP 走同一个 load_shard）──────────
-        1 => {
-            let mut engine = EngineBuilder::new(engine_cfg(devices.device()))?;
-            vram_phase("engine:context", engine.mem_info().await, &mut phase_used);
-            owl_shared::log_info!("boot", "设备绑定 {:.2}s", t0.elapsed().as_secs_f32());
-            let model = load_shard(spec, arm, &intent, &mut engine, 0, 1, None).await?;
-            owl_shared::log_info!(
-                "boot",
-                "权重/tokenizer/rope 装载 {:.2}s",
-                t0.elapsed().as_secs_f32()
-            );
-            vram_phase("engine:weights", engine.mem_info().await, &mut phase_used);
-            let running = engine.run(model).await?;
-            owl_shared::log_info!(
-                "boot",
-                "引擎装配(run)总计 {:.2}s",
-                t0.elapsed().as_secs_f32()
-            );
-            running
-        }
-        // ── TP 档（world = 2；rank 序 = devices 列表序）────────────────────
-        2 => {
-            let ord = devices.ordinals();
-            let mut engine0 = EngineBuilder::new(engine_cfg(ord[0]))?;
-            vram_phase("engine:context", engine0.mem_info().await, &mut phase_used);
-            // rank1 的账本/设备序**在装载前**从 rank0 接过（装载即发事件）
-            let mut engine1 =
-                EngineBuilder::new_with_ledger(engine_cfg(ord[1]), engine0.ledger_cell(), 1)?;
-            let (join0, join1) = std::thread::scope(|scope| {
-                let h0 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine0, 0, 2, None, "rank0"));
-                let h1 = scope.spawn(|| load_rank(spec, arm, &intent, &mut engine1, 1, 2, None, "rank1"));
-                (h0.join(), h1.join())
-            });
-            let model0 = join0.map_err(|_| ModelError::Msg("TP rank0 装载线程 panic".into()))??;
-            let model1 = join1.map_err(|_| ModelError::Msg("TP rank1 装载线程 panic".into()))??;
-            vram_phase(
-                "engine:tp-weights",
-                engine0.mem_info().await,
-                &mut phase_used,
-            );
-            owl_shared::log_info!(
-                "boot",
-                "TP2 分片装载(rank0 ordinal {} / rank1 ordinal {}):{:.2}s",
-                ord[0],
-                ord[1],
-                t0.elapsed().as_secs_f32()
-            );
-            let tp =
-                TpEngine::assemble_with(vec![engine0, engine1], vec![model0, model1], tp).await?;
-            if spec.tp_ar_f8 {
+        match world {
+            // ── 单卡档（装载 = 恒等分片，与 TP 走同一个 load_shard）──────────
+            1 => {
+                let mut engine = EngineBuilder::new(engine_cfg(devices.device()))?;
+                vram_phase("engine:context", engine.mem_info().await, &mut phase_used);
+                owl_shared::log_info!("boot", "设备绑定 {:.2}s", t0.elapsed().as_secs_f32());
+                let model = load_shard(spec, arm, &intent, &mut engine, 0, 1, None).await?;
                 owl_shared::log_info!(
                     "boot",
-                    "TP2 **AR fp8 载荷档**已开(runtime.tp_ar_f8):载荷 e4m3(1.031×)"
+                    "权重/tokenizer/rope 装载 {:.2}s",
+                    t0.elapsed().as_secs_f32()
                 );
+                vram_phase("engine:weights", engine.mem_info().await, &mut phase_used);
+                let running = engine.run(model).await?;
+                owl_shared::log_info!(
+                    "boot",
+                    "引擎装配(run)总计 {:.2}s",
+                    t0.elapsed().as_secs_f32()
+                );
+                running
             }
-            owl_shared::log_info!(
-                "boot",
-                "TP2 装配完成(分档 + staging 握手 + 双 rank 图捕获):{:.2}s",
-                t0.elapsed().as_secs_f32()
-            );
-            let running = tp.run().await?;
-            owl_shared::log_info!(
-                "boot",
-                "引擎装配(run)总计 {:.2}s",
-                t0.elapsed().as_secs_f32()
-            );
-            running
+            // ── TP 档（world = 2；rank 序 = devices 列表序）────────────────────
+            2 => {
+                let ord = devices.ordinals();
+                let mut engine0 = EngineBuilder::new(engine_cfg(ord[0]))?;
+                vram_phase("engine:context", engine0.mem_info().await, &mut phase_used);
+                // rank1 的账本/设备序**在装载前**从 rank0 接过（装载即发事件）
+                let mut engine1 =
+                    EngineBuilder::new_with_ledger(engine_cfg(ord[1]), engine0.ledger_cell(), 1)?;
+                let (join0, join1) = std::thread::scope(|scope| {
+                    let h0 = scope
+                        .spawn(|| load_rank(spec, arm, &intent, &mut engine0, 0, 2, None, "rank0"));
+                    let h1 = scope
+                        .spawn(|| load_rank(spec, arm, &intent, &mut engine1, 1, 2, None, "rank1"));
+                    (h0.join(), h1.join())
+                });
+                let model0 =
+                    join0.map_err(|_| ModelError::Msg("TP rank0 装载线程 panic".into()))??;
+                let model1 =
+                    join1.map_err(|_| ModelError::Msg("TP rank1 装载线程 panic".into()))??;
+                vram_phase(
+                    "engine:tp-weights",
+                    engine0.mem_info().await,
+                    &mut phase_used,
+                );
+                owl_shared::log_info!(
+                    "boot",
+                    "TP2 分片装载(rank0 ordinal {} / rank1 ordinal {}):{:.2}s",
+                    ord[0],
+                    ord[1],
+                    t0.elapsed().as_secs_f32()
+                );
+                let tp = TpEngine::assemble_with(vec![engine0, engine1], vec![model0, model1], tp)
+                    .await?;
+                if spec.tp_ar_f8 {
+                    owl_shared::log_info!(
+                        "boot",
+                        "TP2 **AR fp8 载荷档**已开(runtime.tp_ar_f8):载荷 e4m3(1.031×)"
+                    );
+                }
+                owl_shared::log_info!(
+                    "boot",
+                    "TP2 装配完成(分档 + staging 握手 + 双 rank 图捕获):{:.2}s",
+                    t0.elapsed().as_secs_f32()
+                );
+                let running = tp.run().await?;
+                owl_shared::log_info!(
+                    "boot",
+                    "引擎装配(run)总计 {:.2}s",
+                    t0.elapsed().as_secs_f32()
+                );
+                running
+            }
+            // config 层只放 1/2；到这里 = 内部不变量破了 ⇒ 响亮拒，不静默降级
+            n => {
+                return Err(ModelError::Msg(format!(
+                    "设备束 world = {n} 不受支持(单卡 1 / TP 2;config 层守门漏了)"
+                )))
+            }
         }
-        // config 层只放 1/2；到这里 = 内部不变量破了 ⇒ 响亮拒，不静默降级
-        n => {
-            return Err(ModelError::Msg(format!(
-                "设备束 world = {n} 不受支持(单卡 1 / TP 2;config 层守门漏了)"
-            )))
-        }
-    }
     };
     // 调试门武装：**必须在 run 之后**（boot 期 warmup/图捕获也跑解释器，
     // 若一开始就 Single 会自锁；见 `owl_shared::stepgate` 模块头纪律 1）。
@@ -254,6 +258,7 @@ pub async fn assemble(
 ///
 /// 每个装载线程自带 `current_thread` runtime（GPU 设备面在独立线程，不会被
 /// 主泵阻塞）。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 fn load_rank(
     spec: &BootSpec,
     arm: LoadArm,
@@ -308,7 +313,9 @@ async fn load_shard(
     if matches!(arm, LoadArm::Gguf(_)) {
         let arch = owl_models::formats::gguf::Gguf::open(&spec.model)
             .and_then(|g| g.arch().map(|a| a.to_string()))
-            .map_err(|e| ModelError::Msg(format!("GGUF 架构探针（{}）: {e}", spec.model.display())))?;
+            .map_err(|e| {
+                ModelError::Msg(format!("GGUF 架构探针（{}）: {e}", spec.model.display()))
+            })?;
         if arch == "qwen4exp" {
             owl_shared::log_info!(
                 "boot",
@@ -409,9 +416,7 @@ fn vram_phase(tag: &str, info: Result<(u64, u64)>, last: &mut Option<u64>) {
             );
             *last = Some(used);
         }
-        Err(e) => owl_shared::log_info!(
-                      "vram-phase",
-                      "{tag}: 查询失败({e})"),
+        Err(e) => owl_shared::log_info!("vram-phase", "{tag}: 查询失败({e})"),
     }
 }
 

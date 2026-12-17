@@ -11,7 +11,7 @@ use owl_iface::contract::{DeviceClient, ModelError};
 use owl_iface::handle::DeviceHandle;
 use owl_models::layers::qwen4::StageRole;
 
-use crate::engine::{boot_rank, into_running, EngineBuilder, EngineConfig, TpPoolShare};
+use crate::engine::{boot_rank, into_running, EngineBuilder, TpPoolShare};
 use crate::exec::join2;
 use crate::loader::LoadedModel;
 use crate::parallel::link::StageLink;
@@ -64,11 +64,12 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
     // `prefill_chunk + 尾块合并上限`（`prefill_step_chunk_msg` 会把 ≤ chunk+tail
     // 的余量一次吃掉；chunk=512 时实测 608 行）。按 chunk 定尺会让长 prompt
     // 的最后一块直接撞「载荷超缓冲」——2026-12-14 实测（M3 起手第一刀）。
-    let prefill_rows = cfg_last
-        .prefill_chunk
-        .saturating_add(crate::sched::scheduler::prefill_tail_merge_for(
-            cfg_last.prefill_chunk,
-        ));
+    let prefill_rows =
+        cfg_last
+            .prefill_chunk
+            .saturating_add(crate::sched::scheduler::prefill_tail_merge_for(
+                cfg_last.prefill_chunk,
+            ));
     let cap_rows = prefill_rows
         .max(cfg_last.knobs.draft.depth.saturating_add(1))
         .max(1);
@@ -129,10 +130,7 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
     let p2p = match pp_p2p_setup(&mut dev_first, &mut dev_last, hc, hidden, cap_rows).await {
         Ok(v) => Some(v),
         Err(e) => {
-            owl_shared::log_warn!(
-                "pp",
-                "段间 P2P 握手失败（回退 host bounce 两级档）: {e}"
-            );
+            owl_shared::log_warn!("pp", "段间 P2P 握手失败（回退 host bounce 两级档）: {e}");
             owl_shared::counter_inc!("pp.p2p.unavailable");
             None
         }
@@ -166,7 +164,12 @@ pub(crate) async fn assemble<D: DeviceClient + 'static>(
     owl_shared::log_info!(
         "boot",
         "layer split 装配完成（层切 {}/{}，段间 {} 流 × {} 列，装配 {:.2}s）",
-        running.device.peer.as_ref().map(|p| p.boot.model.num_layers()).unwrap_or(0),
+        running
+            .device
+            .peer
+            .as_ref()
+            .map(|p| p.boot.model.num_layers())
+            .unwrap_or(0),
         running.device.dev.boot.model.num_layers(),
         hc,
         hidden,
@@ -206,7 +209,7 @@ async fn pp_p2p_setup<D: DeviceClient + 'static>(
     hidden: usize,
     cap_rows: usize,
 ) -> Result<crate::running::PpP2p> {
-    use owl_iface::contract::{Bytes, DeviceClient as _, Dtype};
+    use owl_iface::contract::{Bytes, Dtype};
     let slot_bytes = cap_rows
         .checked_mul(hidden)
         .and_then(|v| v.checked_mul(2))

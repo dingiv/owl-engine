@@ -2,6 +2,7 @@
 
 use super::{ImgSpan, Pos3};
 
+/// 按页折叠图像 span 指纹，生成每页的块 tag（无图像 span 时为空）。
 pub fn block_tags(token_len: usize, page: usize, spans: &[ImgSpan]) -> Vec<u64> {
     if page == 0 || spans.iter().all(|s| s.img_tag == 0) {
         return Vec::new();
@@ -29,6 +30,7 @@ fn fold_tag(acc: u64, tag: u64) -> u64 {
     (acc ^ tag).wrapping_mul(PRIME).rotate_left(7)
 }
 
+/// 在 [`block_tags`] 之上叠加非默认位置指纹（位置全为默认时不额外改动）。
 pub fn block_tags_pos(
     token_len: usize,
     page: usize,

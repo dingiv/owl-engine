@@ -2382,10 +2382,7 @@ async fn gdn_row_is_owned_by_the_active_turn() {
         .tiers
         .owners
         .iter()
-        .find(|o| {
-            o.owner == owl_store::Owner::Turn(tid)
-                && o.kind == owl_store::AssetKind::Row
-        })
+        .find(|o| o.owner == owl_store::Owner::Turn(tid) && o.kind == owl_store::AssetKind::Row)
         .expect("行应归 Turn(tid)");
     assert_eq!(row.entries, 1, "本 turn 应恰好借一行:{row:?}");
     assert_eq!(row.bytes, running.memory.bank.snap_state_row_bytes());

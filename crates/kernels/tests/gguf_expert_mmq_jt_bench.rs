@@ -5,13 +5,13 @@
 //! 本台子把**生产形状**钉死在 harness 里，给出 µs/发 + **有效权重带宽 GB/s**
 //! + 等效 TFLOPS，并扫 entries（= chunk 大小）与 J 档，回答三个问题：
 //!
-//!   ① 每发到底流了多少权重字节（= `slots × rows × row_bytes`，每 chunk 把整库
-//!      过一遍），有效带宽是多少？（4080 SUPER 峰值 736 GB/s）
-//!   ② 代价随 entries 怎么变？——若 J 覆盖全部行，**权重流不变、mma 增**；
-//!      若几乎不变 ⇒ 瓶颈在权重装载路径而非计算（那就该找 128 行 × k 的
-//!      装载效率，而不是 "单 CTA 双 tile 共享 A"）。
-//!   ③ ncu 挂上去看 DRAM% / occupancy / stall（本 bench 的每发都自己退出，
-//!      可以安全 profile：`--launch-skip 4 --launch-count 1`）。
+//! ① 每发到底流了多少权重字节（= `slots × rows × row_bytes`，每 chunk 把整库
+//! 过一遍），有效带宽是多少？（4080 SUPER 峰值 736 GB/s）
+//! ② 代价随 entries 怎么变？——若 J 覆盖全部行，**权重流不变、mma 增**；
+//! 若几乎不变 ⇒ 瓶颈在权重装载路径而非计算（那就该找 128 行 × k 的
+//! 装载效率，而不是 "单 CTA 双 tile 共享 A"）。
+//! ③ ncu 挂上去看 DRAM% / occupancy / stall（本 bench 的每发都自己退出，
+//! 可以安全 profile：`--launch-skip 4 --launch-count 1`）。
 //!
 //! 形状（Qwen4-35B-A3B UD-IQ4_XS）：
 //!   - gate / up：IQ4_XS `rows=512`（intermediate）`k=2048`（hidden）
@@ -34,7 +34,6 @@ use fi_support::TestRes;
 use owl_kernels::contract::{LaunchVal, OpId};
 use owl_kernels::device::Exec;
 use owl_kernels::spec::KernelSpec;
-use std::sync::Arc;
 
 const QK: usize = 256;
 const SLOTS: usize = 256;
@@ -65,9 +64,11 @@ fn skewed_bounds(entries: usize, slots: usize) -> (Vec<u32>, f64, usize) {
     let mut s: u64 = 0x20261213;
     let mut counts: Vec<usize> = (0..slots)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((s >> 33) as f64) / ((1u64 << 31) as f64); // [0,1)
-            // 三点近似正态（省得引 rand_distr）：u1+u2+u3-1.5 ⇒ 均值 0、var 0.25
+                                                                // 三点近似正态（省得引 rand_distr）：u1+u2+u3-1.5 ⇒ 均值 0、var 0.25
             let z = (u - 0.5) * 3.4641;
             (mean as f64 + z * sd).max(0.0).round() as usize
         })
@@ -90,7 +91,6 @@ fn skewed_bounds(entries: usize, slots: usize) -> (Vec<u32>, f64, usize) {
     let maxc = *counts.iter().max().unwrap();
     (bounds, 0.0, maxc)
 }
-
 
 #[allow(clippy::too_many_arguments)]
 fn bench_case<T: KernelSpec>(
@@ -125,8 +125,13 @@ fn bench_case<T: KernelSpec>(
     let ids = res.upload(&by_u32(&ids_host));
     let out = res.zeros(m_pad * rows * 2);
 
-    let (bank_p, xq_p, bounds_p, ids_p, out_p) =
-        (res.ptr(bank.id), res.ptr(xq.id), res.ptr(bounds.id), res.ptr(ids.id), res.ptr(out.id));
+    let (bank_p, xq_p, bounds_p, ids_p, out_p) = (
+        res.ptr(bank.id),
+        res.ptr(xq.id),
+        res.ptr(bounds.id),
+        res.ptr(ids.id),
+        res.ptr(out.id),
+    );
     let vals = [
         LaunchVal::Ptr(bank_p),
         LaunchVal::Ptr(xq_p),
@@ -286,25 +291,60 @@ fn gguf_expert_mmq_jt_bench() {
     for entries in [4096usize, 8192, 16384] {
         let b = uniform_bounds(entries, SLOTS);
         bench_case::<ops::GgufExpertMmqJtIq4XsJ72>(
-            &mut res, &mut exec, "gate|up IQ4XS J=72", GgmlTy::Iq4Xs, 512, 2048, BYTES_IQ4XS,
-            entries, 20, &b, None,
+            &mut res,
+            &mut exec,
+            "gate|up IQ4XS J=72",
+            GgmlTy::Iq4Xs,
+            512,
+            2048,
+            BYTES_IQ4XS,
+            entries,
+            20,
+            &b,
+            None,
         );
         bench_case::<ops::GgufExpertMmqJtQ4KJ72>(
-            &mut res, &mut exec, "down Q4K J=72", GgmlTy::Q4K, 2048, 512, BYTES_Q4K,
-            entries, 20, &b, None,
+            &mut res,
+            &mut exec,
+            "down Q4K J=72",
+            GgmlTy::Q4K,
+            2048,
+            512,
+            BYTES_Q4K,
+            entries,
+            20,
+            &b,
+            None,
         );
     }
 
     println!("\n== ② 真实 router 偏斜（top-8 二项抖动）—— J=72 vs J=208 vs P8 多档 ==");
-    for entries in [16384usize] {
+    {
+        let entries = 16384usize;
         let (b, _, _) = skewed_bounds(entries, SLOTS);
         bench_jtb::<ops::GgufExpertMmqJtbIq4Xs>(
-            &mut res, &mut exec, "gate|up IQ4XS P8", GgmlTy::Iq4Xs, 512, 2048, BYTES_IQ4XS,
-            entries, 20, &b,
+            &mut res,
+            &mut exec,
+            "gate|up IQ4XS P8",
+            GgmlTy::Iq4Xs,
+            512,
+            2048,
+            BYTES_IQ4XS,
+            entries,
+            20,
+            &b,
         );
         bench_jtb::<ops::GgufExpertMmqJtbQ4K>(
-            &mut res, &mut exec, "down Q4K P8", GgmlTy::Q4K, 2048, 512, BYTES_Q4K,
-            entries, 20, &b,
+            &mut res,
+            &mut exec,
+            "down Q4K P8",
+            GgmlTy::Q4K,
+            2048,
+            512,
+            BYTES_Q4K,
+            entries,
+            20,
+            &b,
         );
     }
     for entries in [16384usize, 32768] {
@@ -316,29 +356,83 @@ fn gguf_expert_mmq_jt_bench() {
         );
         if entries == 16384 {
             bench_case::<ops::GgufExpertMmqJtIq4XsJ72>(
-                &mut res, &mut exec, "gate|up IQ4XS J=72", GgmlTy::Iq4Xs, 512, 2048,
-                BYTES_IQ4XS, entries, 20, &b, None,
+                &mut res,
+                &mut exec,
+                "gate|up IQ4XS J=72",
+                GgmlTy::Iq4Xs,
+                512,
+                2048,
+                BYTES_IQ4XS,
+                entries,
+                20,
+                &b,
+                None,
             );
             bench_case::<ops::GgufExpertMmqJtIq4Xs>(
-                &mut res, &mut exec, "gate|up IQ4XS J=208", GgmlTy::Iq4Xs, 512, 2048,
-                BYTES_IQ4XS, entries, 20, &b, Some(208),
+                &mut res,
+                &mut exec,
+                "gate|up IQ4XS J=208",
+                GgmlTy::Iq4Xs,
+                512,
+                2048,
+                BYTES_IQ4XS,
+                entries,
+                20,
+                &b,
+                Some(208),
             );
             bench_case::<ops::GgufExpertMmqJtQ4KJ72>(
-                &mut res, &mut exec, "down Q4K J=72", GgmlTy::Q4K, 2048, 512, BYTES_Q4K,
-                entries, 20, &b, None,
+                &mut res,
+                &mut exec,
+                "down Q4K J=72",
+                GgmlTy::Q4K,
+                2048,
+                512,
+                BYTES_Q4K,
+                entries,
+                20,
+                &b,
+                None,
             );
             bench_case::<ops::GgufExpertMmqJtQ4K>(
-                &mut res, &mut exec, "down Q4K J=208", GgmlTy::Q4K, 2048, 512, BYTES_Q4K,
-                entries, 20, &b, Some(208),
+                &mut res,
+                &mut exec,
+                "down Q4K J=208",
+                GgmlTy::Q4K,
+                2048,
+                512,
+                BYTES_Q4K,
+                entries,
+                20,
+                &b,
+                Some(208),
             );
         } else {
             bench_case::<ops::GgufExpertMmqJtIq4Xs>(
-                &mut res, &mut exec, "gate|up IQ4XS J=208", GgmlTy::Iq4Xs, 512, 2048,
-                BYTES_IQ4XS, entries, 20, &b, Some(208),
+                &mut res,
+                &mut exec,
+                "gate|up IQ4XS J=208",
+                GgmlTy::Iq4Xs,
+                512,
+                2048,
+                BYTES_IQ4XS,
+                entries,
+                20,
+                &b,
+                Some(208),
             );
             bench_case::<ops::GgufExpertMmqJtQ4K>(
-                &mut res, &mut exec, "down Q4K J=208", GgmlTy::Q4K, 2048, 512, BYTES_Q4K,
-                entries, 20, &b, Some(208),
+                &mut res,
+                &mut exec,
+                "down Q4K J=208",
+                GgmlTy::Q4K,
+                2048,
+                512,
+                BYTES_Q4K,
+                entries,
+                20,
+                &b,
+                Some(208),
             );
         }
     }

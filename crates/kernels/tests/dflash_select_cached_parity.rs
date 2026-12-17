@@ -81,7 +81,7 @@ fn dflash_select_cached_matches_legacy() {
         .collect();
 
     let (mut d_cand, mut d_unary, mut d_proj, mut d_anchor, mut d_a, mut d_b);
-    let (mut d_new, mut d_old);
+    let (d_new, d_old);
     unsafe {
         d_cand = stream.alloc::<f32>(cand.len()).unwrap();
         d_unary = stream.alloc::<f32>(unary.len()).unwrap();

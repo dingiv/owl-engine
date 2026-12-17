@@ -26,7 +26,7 @@ use crate::host::SlotTable;
 use crate::host::{HostBlock, HostTier};
 use crate::id::{ChainHash, PrefixId, SnapKey};
 use crate::kv::{KvDiag, KvStats};
-use crate::kv_block_store::{KvBlockStore, Carrier, ChainHit, KvBlockConfig, KvBlockStats};
+use crate::kv_block_store::{Carrier, ChainHit, KvBlockConfig, KvBlockStats, KvBlockStore};
 use crate::plan::MemoryPlan;
 use crate::policy::{AdmissionPolicy, EvictCandidate};
 use crate::reservations::{Grant, ReservationId, ReservationKind};
@@ -413,8 +413,6 @@ pub struct StoreCore {
     /// **boot 显存计划**(V0;`attach_memory_plan` 注入,与预算入参交叉校验)。
     plan: Option<MemoryPlan>,
 }
-
-
 
 #[cfg(test)]
 mod tests;

@@ -181,7 +181,8 @@ impl Store {
         if input.idle_snap_capacity > 0 {
             let cap = input.idle_snap_capacity.saturating_sub(1);
             if cap > 0 {
-                let busy: std::collections::HashSet<u64> = active_sessions.iter().copied().collect();
+                let busy: std::collections::HashSet<u64> =
+                    active_sessions.iter().copied().collect();
                 snaps.extend(self.idle_persistent_snaps(&busy, cap));
             }
         }
@@ -227,10 +228,12 @@ impl Store {
         cap: usize,
     ) -> Vec<crate::SnapKey> {
         let mut idle: Vec<(u64, u64, crate::SnapKey)> = self
-            .sessions.iter()
+            .sessions
+            .iter()
             .filter(|s| !busy.contains(&s.id) && !s.tokens.is_empty())
             .filter_map(|s| {
-                self.core.session_persistent_snap_at(s.id)
+                self.core
+                    .session_persistent_snap_at(s.id)
                     .map(|(_, k)| (s.id, s.last_use, k))
             })
             .collect();
@@ -296,11 +299,7 @@ impl Store {
     }
 
     /// **会话当前链尾内容身份**（store 用自有会话账 + 标签公式计算）。
-    pub fn session_tail_hash(
-        &self,
-        session: u64,
-        page: usize,
-    ) -> Option<crate::ChainHash> {
+    pub fn session_tail_hash(&self, session: u64, page: usize) -> Option<crate::ChainHash> {
         if page == 0 {
             return None;
         }
@@ -322,32 +321,33 @@ impl Store {
         protect_session: Option<u64>,
         page: usize,
     ) -> Vec<ColdSessionRank> {
-        let mut out: Vec<ColdSessionRank> = self
-            .sessions.iter()
-            .filter(|s| {
-                !busy.contains(&s.id) && protect_session != Some(s.id)
-            })
-            .map(|s| {
-                let tail = if page > 0 && s.tokens.len() / page > 0 {
-                    self.session_tail_hash(s.id, page)
-                } else {
-                    None
-                };
-                ColdSessionRank {
-                    session: s.id,
-                    last_use: s.last_use,
-                    anchor: self.session_evict_anchor(s.id),
-                    tokens_len: s.tokens.len(),
-                    snap_count: self.core.snapshot.state.session_snap_keys(s.id).len(),
-                    has_device: s.block_hashes.iter().any(|h| {
-                        matches!(self.core.carrier_of(*h), Ok(crate::Carrier::Device(_)))
-                    }),
-                    chain_blocks: s.block_hashes.len(),
-                    tail,
-                    device_span: tail.map(|t| self.core.kv_blocks.droppable_tail_span(t)).unwrap_or(0),
-                }
-            })
-            .collect();
+        let mut out: Vec<ColdSessionRank> =
+            self.sessions
+                .iter()
+                .filter(|s| !busy.contains(&s.id) && protect_session != Some(s.id))
+                .map(|s| {
+                    let tail = if page > 0 && s.tokens.len() / page > 0 {
+                        self.session_tail_hash(s.id, page)
+                    } else {
+                        None
+                    };
+                    ColdSessionRank {
+                        session: s.id,
+                        last_use: s.last_use,
+                        anchor: self.session_evict_anchor(s.id),
+                        tokens_len: s.tokens.len(),
+                        snap_count: self.core.snapshot.state.session_snap_keys(s.id).len(),
+                        has_device: s.block_hashes.iter().any(|h| {
+                            matches!(self.core.carrier_of(*h), Ok(crate::Carrier::Device(_)))
+                        }),
+                        chain_blocks: s.block_hashes.len(),
+                        tail,
+                        device_span: tail
+                            .map(|t| self.core.kv_blocks.droppable_tail_span(t))
+                            .unwrap_or(0),
+                    }
+                })
+                .collect();
         out.sort_by_key(|r| (r.last_use, r.session));
         out
     }

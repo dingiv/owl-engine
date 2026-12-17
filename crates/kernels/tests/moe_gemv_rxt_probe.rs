@@ -82,7 +82,6 @@ fn upu32(stream: &Arc<CudaStream>, d: &[u32]) -> CudaSlice<u32> {
 }
 
 struct Case {
-    label: &'static str,
     n: usize,
     rows: usize,
     cols: usize,
@@ -108,7 +107,6 @@ fn xorshift(s: &mut u64) -> u64 {
 impl Case {
     fn new(
         stream: &Arc<CudaStream>,
-        label: &'static str,
         n: usize,
         rows: usize,
         cols: usize,
@@ -132,7 +130,6 @@ impl Case {
         let src_row: Vec<f32> = (0..n).map(|i| (i % T) as f32).collect();
         let xe = vec![0x3c00u16; T * cols];
         Self {
-            label,
             n,
             rows,
             cols,
@@ -258,7 +255,7 @@ fn moe_gemv_r_sweep() {
         ("down", 40, ROWS_DOWN, COLS_DOWN),
         ("down", 8, ROWS_DOWN, COLS_DOWN),
     ] {
-        let case = Case::new(&stream, label, n, rows, cols);
+        let case = Case::new(&stream, n, rows, cols);
         // 基线 = 生产现状 R=32
         case.fire(&stream, &f, 4, 2);
         stream.synchronize().unwrap();
@@ -320,7 +317,7 @@ fn moe_gemv_pf_compare() {
         ("down", 40, ROWS_DOWN, COLS_DOWN),
         ("down", 8, ROWS_DOWN, COLS_DOWN),
     ] {
-        let case = Case::new(&stream, label, n, rows, cols);
+        let case = Case::new(&stream, n, rows, cols);
         let wbytes = (case.uniq_e * rows * cols / 2) as f64;
         // 生产 rpw 规则（n>=8、rows/R>=8）：wide→4、narrow→8
         let (y, rpw) = if cols <= 512 {

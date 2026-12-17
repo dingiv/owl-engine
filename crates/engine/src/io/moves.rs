@@ -118,8 +118,8 @@ mod tests {
     use super::*;
     use owl_cpu::CpuFace;
     use owl_iface::contract::{DeviceClient, Dtype};
-    use owl_store::{HostBlock, HostTier};
     use owl_store::ChainHash;
+    use owl_store::{HostBlock, HostTier};
 
     /// 造一个设备块并写入可辨识图样（全程走契约面：alloc → pinned 租约 → upload_pinned）。
     /// ⚠️ CPU 面值块恒 f32 ⇒ `elems` 按 f32 记账（块字节 = elems × 4）。

@@ -41,7 +41,11 @@ fn plan_need_spills_host_kv_to_disk_when_host_full() {
         0,
         "宿主体量 1 块 ⇒ 满"
     );
-    assert_eq!(r.kv_blocks.kv_stats().host_blocks, 1, "B 仍在设备(宿主只有 A)");
+    assert_eq!(
+        r.kv_blocks.kv_stats().host_blocks,
+        1,
+        "B 仍在设备(宿主只有 A)"
+    );
 
     let v = r
         .plan_need(
@@ -243,7 +247,11 @@ fn host_fill_relieves_cold_copy_when_full() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.kv_blocks.host_free_slots().expect("空闲读数"), 0, "宿主已满");
+    assert_eq!(
+        r.kv_blocks.host_free_slots().expect("空闲读数"),
+        0,
+        "宿主已满"
+    );
     r.host_fill(
         b,
         crate::host::HostBlock::from_bytes(vec![9u8; BLOCK_BYTES]),
@@ -284,7 +292,11 @@ fn plan_need_prunes_cold_host_chain_to_make_room_for_device_chain() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert_eq!(r.kv_blocks.host_free_slots().expect("空闲读数"), 0, "宿主已满");
+    assert_eq!(
+        r.kv_blocks.host_free_slots().expect("空闲读数"),
+        0,
+        "宿主已满"
+    );
 
     let v = r
         .plan_need(
@@ -401,7 +413,9 @@ fn host_pressure_keeps_kv_and_snapshot_goals_independent() {
     let kv_tokens = toks(32);
     let mut table = Vec::new();
     r.kv_blocks.ensure_for_len(&mut table, 32).expect("块表");
-    r.kv_blocks.register_chain(&kv_tokens, &table).expect("登记");
+    r.kv_blocks
+        .register_chain(&kv_tokens, &table)
+        .expect("登记");
     r.kv_blocks.release_table(&mut table).expect("归还");
     let kv_tail = r.kv_blocks.tail_hash(&kv_tokens, 1).expect("KV 尾");
     r.kv_blocks
@@ -468,7 +482,8 @@ fn host_chain_candidates_anchor_at_leaf_and_require_whole_chain() {
     let tb = toks(64);
     for t in [&ta, &tb] {
         let mut table = Vec::new();
-        r.kv_blocks.ensure_for_len(&mut table, t.len())
+        r.kv_blocks
+            .ensure_for_len(&mut table, t.len())
             .expect("块表");
         r.kv_blocks.register_chain(t, &table).expect("登记");
         r.kv_blocks.release_table(&mut table).expect("归还");
@@ -482,7 +497,10 @@ fn host_chain_candidates_anchor_at_leaf_and_require_whole_chain() {
             crate::host::HostBlock::from_bytes(vec![1u8; BLOCK_BYTES]),
         )
         .expect("A 入宿主");
-    assert!(r.kv_blocks.host_chain_candidates(&[]).is_empty(), "半链不出票");
+    assert!(
+        r.kv_blocks.host_chain_candidates(&[]).is_empty(),
+        "半链不出票"
+    );
     // 再把 B 放宿主 ⇒ 候选 = (B, 2)
     r.kv_blocks
         .put_host(
@@ -520,7 +538,11 @@ fn adopt_disk_chains_rebuilds_tree_from_index() {
     let rep = r.adopt_disk_chains(&[idx]).expect("重建");
     assert_eq!((rep.chains, rep.blocks), (1, 3), "{rep:?}");
     assert_eq!(rep.kept.len(), 3);
-    assert_eq!(r.kv_blocks.kv_stats().host_blocks, 3, "重建条目应为非设备层");
+    assert_eq!(
+        r.kv_blocks.kv_stats().host_blocks,
+        3,
+        "重建条目应为非设备层"
+    );
     // **tier 真相门**：盘上-only 不能被 engine 面报成 Host。
     let kv_blocks = r.kv_block_stats();
     assert_eq!(kv_blocks.disk_blocks, 3, "盘上链应计入 disk_blocks");
@@ -593,8 +615,19 @@ fn disk_eviction_never_falls_back_to_active_sessions() {
     let mut r = core_with_disk(&mut i, 4 << 20, 0);
     let ta = toks(32);
     let ha = r.kv_blocks.tail_hash(&ta, 1).expect("A 身份");
-    let plan = r.disk.kv.as_ref().expect("盘").plan_spill(ha).expect("计划");
-    r.disk.kv.as_mut().expect("盘").commit_spill(&plan).expect("落账");
+    let plan = r
+        .disk
+        .kv
+        .as_ref()
+        .expect("盘")
+        .plan_spill(ha)
+        .expect("计划");
+    r.disk
+        .kv
+        .as_mut()
+        .expect("盘")
+        .commit_spill(&plan)
+        .expect("落账");
     let ia = crate::disk_index::ChainIndex::new(32, ta).expect("A 索引");
     r.adopt_disk_chains(&[ia]).expect("重建树");
     r.kv_blocks.set_owner(7, &[ha]);
@@ -1051,7 +1084,11 @@ fn offload_scoped_does_not_drop_pending_host_prefix() {
             crate::host::HostBlock::from_bytes(vec![7u8; BLOCK_BYTES]),
         )
         .expect("B 入宿主");
-    assert_eq!(r.kv_blocks.host_free_slots().expect("空闲"), 0, "宿主只有 B");
+    assert_eq!(
+        r.kv_blocks.host_free_slots().expect("空闲"),
+        0,
+        "宿主只有 B"
+    );
 
     let err = match r.plan_kv_offload_blocks_scoped(&[a], &[b]) {
         Ok(_) => panic!("保护面 B 仍在宿主时必须响亮失败，不能 drop B"),
@@ -1098,9 +1135,11 @@ fn disk_backed_chain_drop_does_not_count_as_host_missing() {
 
     let tokens = toks(32);
     let mut table = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut table, tokens.len())
+    r.kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
         .expect("块表");
-    r.kv_blocks.register_chain_owned_tagged(&tokens, &table, 7, &[])
+    r.kv_blocks
+        .register_chain_owned_tagged(&tokens, &table, 7, &[])
         .expect("登记");
     r.kv_blocks.release_table(&mut table).expect("归还");
     let tail = r.kv_blocks.tail_hash(&tokens, 1).expect("尾身份");
@@ -1115,7 +1154,9 @@ fn disk_backed_chain_drop_does_not_count_as_host_missing() {
     assert!(r.kv_blocks.is_disk_backed(tail), "树上必须记下盘层副本");
 
     let before = r.kv_blocks.host_drop_missing();
-    r.kv_blocks.drop_cached(tail).expect("disk-only 摘树必须成功");
+    r.kv_blocks
+        .drop_cached(tail)
+        .expect("disk-only 摘树必须成功");
     assert_eq!(
         r.kv_blocks.host_drop_missing(),
         before,
@@ -1125,7 +1166,8 @@ fn disk_backed_chain_drop_does_not_count_as_host_missing() {
     // 对照：没有盘副本的 unbound 条目被删 ⇒ 必须计数（真账漂）。
     let other: Vec<u32> = (500..532).collect();
     let mut t2 = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut t2, other.len())
+    r.kv_blocks
+        .ensure_for_len(&mut t2, other.len())
         .expect("块表");
     r.kv_blocks.register_chain(&other, &t2).expect("登记");
     r.kv_blocks.release_table(&mut t2).expect("归还");
@@ -1178,9 +1220,11 @@ fn dropped_disk_backed_chain_becomes_an_unlink_and_leaves_the_ledger() {
 
     let tokens = toks(32);
     let mut table = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut table, tokens.len())
+    r.kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
         .expect("块表");
-    r.kv_blocks.register_chain_owned_tagged(&tokens, &table, 3, &[])
+    r.kv_blocks
+        .register_chain_owned_tagged(&tokens, &table, 3, &[])
         .expect("登记");
     r.kv_blocks.release_table(&mut table).expect("归还");
     let tail = r.kv_blocks.tail_hash(&tokens, 1).expect("尾身份");
@@ -1233,9 +1277,11 @@ fn disk_backed_rebind_still_drops_stale_host_copy() {
 
     let tokens = toks(32);
     let mut table = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut table, tokens.len())
+    r.kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
         .expect("块表");
-    r.kv_blocks.register_chain_owned_tagged(&tokens, &table, 7, &[])
+    r.kv_blocks
+        .register_chain_owned_tagged(&tokens, &table, 7, &[])
         .expect("登记");
     r.kv_blocks.release_table(&mut table).expect("归还");
     let tail = r.kv_blocks.tail_hash(&tokens, 1).expect("尾身份");
@@ -1251,10 +1297,13 @@ fn disk_backed_rebind_still_drops_stale_host_copy() {
         .expect("陈旧宿主副本");
 
     let mut t2 = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut t2, tokens.len())
+    r.kv_blocks
+        .ensure_for_len(&mut t2, tokens.len())
         .expect("块表");
     let before = r.kv_blocks.host_drop_missing();
-    r.kv_blocks.register_chain(&tokens, &t2).expect("同身份重绑");
+    r.kv_blocks
+        .register_chain(&tokens, &t2)
+        .expect("同身份重绑");
     r.kv_blocks.release_table(&mut t2).expect("归还");
 
     assert!(
@@ -1310,14 +1359,17 @@ fn host_spill_never_evicts_the_request_own_prefix_to_disk() {
     let other: Vec<u32> = (9000..9064).collect();
     let mut t = Vec::new();
     r.kv_blocks.ensure_for_len(&mut t, mine.len()).expect("表");
-    r.kv_blocks.register_chain_owned_tagged(&mine, &t, 1, &[])
+    r.kv_blocks
+        .register_chain_owned_tagged(&mine, &t, 1, &[])
         .expect("登记");
     r.kv_blocks.release_table(&mut t).expect("归还");
     let tail_mine = r.kv_blocks.tail_hash(&mine, 4).expect("我的尾");
     let mut t2 = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut t2, other.len())
+    r.kv_blocks
+        .ensure_for_len(&mut t2, other.len())
         .expect("表");
-    r.kv_blocks.register_chain_owned_tagged(&other, &t2, 2, &[])
+    r.kv_blocks
+        .register_chain_owned_tagged(&other, &t2, 2, &[])
         .expect("登记");
     r.kv_blocks.release_table(&mut t2).expect("归还");
     let tail_other = r.kv_blocks.tail_hash(&other, 2).expect("冷尾");
@@ -1399,7 +1451,9 @@ fn plan_need_counts_spare_host_buffers_as_available() {
     let a: Vec<u32> = (0..128).collect();
     let mut t = Vec::new();
     r.kv_blocks.ensure_for_len(&mut t, a.len()).expect("表");
-    r.kv_blocks.register_chain_owned_tagged(&a, &t, 1, &[]).expect("登记");
+    r.kv_blocks
+        .register_chain_owned_tagged(&a, &t, 1, &[])
+        .expect("登记");
     r.kv_blocks.release_table(&mut t).expect("归还");
     let tail = r.kv_blocks.tail_hash(&a, 4).expect("尾");
     for h in r.kv_blocks.chain_blocks(tail) {
@@ -1454,7 +1508,8 @@ fn active_session_stale_tail_is_evictable_without_whole_session_veto() {
     let tokens: Vec<u32> = (5000..5128).collect(); // 4 个整块
     let mut table = Vec::new();
     r.kv_blocks.ensure_for_len(&mut table, 128).expect("块表");
-    r.kv_blocks.register_chain_owned_tagged(&tokens, &table, 7, &[])
+    r.kv_blocks
+        .register_chain_owned_tagged(&tokens, &table, 7, &[])
         .expect("登记会话 7 的旧链");
     r.kv_blocks.release_table(&mut table).expect("归还块表");
 
@@ -1478,9 +1533,9 @@ fn active_session_stale_tail_is_evictable_without_whole_session_veto() {
         v.deny
     );
     assert!(
-        v.out.iter().any(
-            |o| matches!(o, EvictOut::Kv { chain, sink: Sink::Host, .. } if *chain == tail)
-        ),
+        v.out
+            .iter()
+            .any(|o| matches!(o, EvictOut::Kv { chain, sink: Sink::Host, .. } if *chain == tail)),
         "应优先把未保护设备尾段下沉宿主（内容不丢）: {:?}",
         v.out
     );

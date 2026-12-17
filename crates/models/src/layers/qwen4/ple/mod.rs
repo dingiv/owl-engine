@@ -499,9 +499,9 @@ mod tests {
     #[test]
     fn bad_shapes_poison() {
         let l = PleLayer::new(8, 4, 1, 4, 3, 1e-6, Dtype::F16).expect("层");
-        let emb = host(&vec![0.0; 3 * 7], vec![3, 7]); // 错 E
-        let hidden = host(&vec![0.0; 3 * 4], vec![3, 4]);
-        let state = host(&vec![0.0; 4 * 9], vec![1, 4, 9]);
+        let emb = host(&[0.0; 3 * 7], vec![3, 7]); // 错 E
+        let hidden = host(&[0.0; 3 * 4], vec![3, 4]);
+        let state = host(&[0.0; 4 * 9], vec![1, 4, 9]);
         let slots = host(&[0.0], vec![1]);
         let out = l.forward(&emb, &hidden, &state, &slots, 3);
         assert!(out.is_poisoned(), "错 emb 形状必须毒");

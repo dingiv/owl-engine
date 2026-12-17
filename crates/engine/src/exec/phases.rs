@@ -120,6 +120,7 @@ fn media_segments(
 /// 按图片内容指纹缓存 `merged [N,D]`,跨 turn 复用。命中时不再跑塔;
 /// 未命中只对本 turn **新增/变化**的图跑塔。最后把逐图块组合成本 turn
 /// 连续的 `[N,D]`(组合块归 turn,缓存块只作输入,故 LRU 可安全出清)。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 async fn prepare_vlm_rank<D: DeviceClient>(
     dev: &mut crate::engine::RankDev<D>,
     cache: &mut crate::vlm::VlmMergedCache,
@@ -166,16 +167,25 @@ async fn prepare_vlm_rank<D: DeviceClient>(
     // **媒体段（内容序）**：图像与视频各自按 token 类型独立消费 grid（`rope_index`
     // 两个游标），但 `merged` 的行序 = **整条 prompt 的视觉 token 序** ⇒ 这里把
     // 两种 run 合并成一条段表，逐段取像素/塔输出。
-    let media: Vec<MediaSeg<'_>> = media_segments(ids, vlm.cfg().image_token, vlm.cfg().video_token)
-        .into_iter()
-        .map(|(is_video, st, end, idx)| {
-            if is_video {
-                MediaSeg::Video { st, end, video: &videos[idx].video }
-            } else {
-                MediaSeg::Image { st, end, image: &images[idx].image }
-            }
-        })
-        .collect();
+    let media: Vec<MediaSeg<'_>> =
+        media_segments(ids, vlm.cfg().image_token, vlm.cfg().video_token)
+            .into_iter()
+            .map(|(is_video, st, end, idx)| {
+                if is_video {
+                    MediaSeg::Video {
+                        st,
+                        end,
+                        video: &videos[idx].video,
+                    }
+                } else {
+                    MediaSeg::Image {
+                        st,
+                        end,
+                        image: &images[idx].image,
+                    }
+                }
+            })
+            .collect();
     // 逐图取缓存 / 只对未命中图跑塔。缓存键 = 像素内容 + grid;同图重复出现
     // 在第二轮循环里会自然命中刚插入的条目。
     let merge = vlm.cfg().vision.merge;
@@ -647,7 +657,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // 而一轮序列的最后一块常是不完整组 ⇒ 那些行本轮没写、读取侧却按
             // 块号取 ⇒ 吃到上一轮同一个物理块的值（首轮池子是零 ⇒ 看上去没事）。
             if let Some(q) = self.pool.qsa.as_ref() {
-                q.zero_qsa_compressed(self.graphs.session.face_mut()).await?;
+                q.zero_qsa_compressed(self.graphs.session.face_mut())
+                    .await?;
             }
         } else if let (Some(key), Some(slot)) = (restore_key, restore_slot) {
             // 前缀命中:恢复边界快照到会话格(免重灌;GDN 态对齐)
@@ -1280,20 +1291,6 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     }
 }
 
-#[cfg(test)]
-mod first_generation_boundary_tests {
-    use super::first_generation_boundary;
-
-    #[test]
-    fn first_generation_boundary_only_first_page_after_prompt() {
-        assert!(!first_generation_boundary(128, 128, 32));
-        assert!(first_generation_boundary(129, 128, 32));
-        assert!(first_generation_boundary(160, 128, 32));
-        assert!(!first_generation_boundary(192, 128, 32));
-        assert!(!first_generation_boundary(32, 0, 0));
-    }
-}
-
 /// **捕获一张视觉塔 CUDA 图**（`[vision] graph`；2026-12-07）。
 ///
 /// 前置：同 grid 的 eager 求值已跑过一次（`peak` = 影子 slab 的峰值活集），
@@ -1433,6 +1430,19 @@ async fn capture_tower_graph<D: DeviceClient>(
         graph: gid,
         px,
         out,
-        rows,
     })
+}
+
+#[cfg(test)]
+mod first_generation_boundary_tests {
+    use super::first_generation_boundary;
+
+    #[test]
+    fn first_generation_boundary_only_first_page_after_prompt() {
+        assert!(!first_generation_boundary(128, 128, 32));
+        assert!(first_generation_boundary(129, 128, 32));
+        assert!(first_generation_boundary(160, 128, 32));
+        assert!(!first_generation_boundary(192, 128, 32));
+        assert!(!first_generation_boundary(32, 0, 0));
+    }
 }

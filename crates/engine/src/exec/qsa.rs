@@ -12,8 +12,8 @@
 //! （核内闭环，零 D2H）。缺失输入一律 `Err`，不静默取 0 号页。
 
 use owl_iface::contract::{Dtype, ModelError};
+use owl_models::layers::qwen4::qsa::paged::{build_metadata, QsaPagedCfg};
 use owl_models::layers::qwen4::qsa::step::{QsaTableArena, QsaTableDims};
-use owl_models::layers::qwen4::qsa::paged::{build_metadata, gmax_for_ctx, QsaPagedCfg};
 use owl_models::layers::qwen4::qsa::QsaStepTables;
 use owl_models::TensorOps;
 
@@ -101,11 +101,7 @@ impl QsaStep {
         Ok(Self {
             gmax: h.gmax,
             w_cap: h.w_cap,
-            token_to_req: TensorOps::from_host(
-                Dtype::U32,
-                vec![h.t2r.len()],
-                &u32b(&h.t2r),
-            ),
+            token_to_req: TensorOps::from_host(Dtype::U32, vec![h.t2r.len()], &u32b(&h.t2r)),
             logical_pos: TensorOps::from_host(Dtype::U32, vec![h.lpos.len()], &u32b(&h.lpos)),
             visible: TensorOps::from_host(Dtype::U32, vec![h.vis.len()], &u32b(&h.vis)),
             work_seq: TensorOps::from_host(Dtype::U32, vec![h.wseq.len()], &u32b(&h.wseq)),
@@ -280,11 +276,7 @@ pub(crate) fn pad_bt_to_pool(chain: &[u32], nb: usize) -> Result<Vec<u32>, Model
             what: format!("QSA 页表补齐: 块链 {} 页 > 池宽 {nb} 页", chain.len()),
         });
     }
-    if let Some((i, &p)) = chain
-        .iter()
-        .enumerate()
-        .find(|(_, p)| **p as usize >= nb)
-    {
+    if let Some((i, &p)) = chain.iter().enumerate().find(|(_, p)| **p as usize >= nb) {
         return Err(ModelError::EngineInvariant {
             what: format!("QSA 页表补齐: 块链第 {i} 项页号 {p} ≥ 池宽 {nb}（store 块账越界）"),
         });
@@ -377,7 +369,7 @@ pub(crate) fn qsa_step_host(
         base: meta.seq_base,
         qstart: meta.query_start,
         bt: flat.iter().map(|&x| x as u32).collect(),
-        w_cap: Some(max_vis.saturating_mul(cfg.compress as usize)),
+        w_cap: Some(max_vis.saturating_mul(cfg.compress)),
     })
 }
 

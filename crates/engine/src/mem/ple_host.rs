@@ -146,7 +146,7 @@ impl PleHostTable {
     ///
     /// 越界 / 非整行 = 结构化拒(不截断、不静默丢弃)。
     pub fn write_rows(&mut self, row0: u64, data: &[u8]) -> Result<(), ModelError> {
-        if self.dim == 0 || data.len() % self.dim != 0 {
+        if self.dim == 0 || !data.len().is_multiple_of(self.dim) {
             return Err(ModelError::Msg(format!(
                 "PleHostTable::write_rows: 数据 {}B 不是 dim({}) 的整数倍",
                 data.len(),

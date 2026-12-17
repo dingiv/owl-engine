@@ -31,7 +31,9 @@ impl StoreCore {
         world: usize,
     ) -> StoreResult<Self> {
         if world == 0 {
-            return Err(StoreError::Invariant("StoreCore::open_world: world = 0".into()));
+            return Err(StoreError::Invariant(
+                "StoreCore::open_world: world = 0".into(),
+            ));
         }
         if kv_cfg.block_bytes == 0 || kv_cfg.block_tokens == 0 || kv_cfg.slots == 0 {
             return Err(StoreError::Budget(format!(

@@ -66,8 +66,8 @@ fn check_shape(ctx: &Arc<CudaContext>, rows: usize, cols: usize, n: usize) -> (f
     let mut d_off = unsafe { stream.alloc::<f32>(2) }.unwrap();
     let mut d_rm = unsafe { stream.alloc::<u32>(n.max(1)) }.unwrap();
     let mut d_sr = unsafe { stream.alloc::<f32>(n.max(1)) }.unwrap();
-    let mut d_ye = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
-    let mut d_yd = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_ye = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_yd = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     stream.memcpy_htod(&x, &mut d_x).unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&s_exp, &mut d_se).unwrap();
@@ -153,7 +153,7 @@ fn check_shape(ctx: &Arc<CudaContext>, rows: usize, cols: usize, n: usize) -> (f
     }
 
     // dense 入口计时（raw launch，设备同步）
-    let mut launch_dense = || unsafe {
+    let launch_dense = || unsafe {
         stream
             .launch_builder(&f_den)
             .arg(&xp)
@@ -267,7 +267,7 @@ fn hc_down_gemv_f16scale_bench() {
     let mut d_z = unsafe { stream.alloc::<u32>(zp.len()) }.unwrap();
     let mut d_x = unsafe { stream.alloc::<u16>(x.len()) }.unwrap();
     let mut d_o = unsafe { stream.alloc::<f32>(2) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&s, &mut d_s).unwrap();
     stream.memcpy_htod(&zp, &mut d_z).unwrap();

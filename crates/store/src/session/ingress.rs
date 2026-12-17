@@ -104,6 +104,11 @@ impl Store {
 
         // ② 删除轮下界：第一段删除之前的旧前缀（逐 token 相同）在内容树里
         //    的设备驻留块数，加上删除点之后的幸存段估算。
+        // resident 单独记出来：删除轮/位置洞轮的 `resident_cached` 也必须
+        // 扣掉设备已驻留前缀，否则准入会把旧链（受保护）与全量 prompt 双算，
+        // 池子明明够却判 `hardware_capacity`（2026-12-17 8135 turn 62 现场：
+        // 旧链 2846 页 + 全量 prompt 2846 页 + 32K 预算 → 差 95MiB）。
+        let mut deletion_resident = 0usize;
         let deletion_cached = match facts.deletion.and_then(|d| d.first_a) {
             Some(a) if a > 0 && a % page == 0 => {
                 let old_len = facts
@@ -134,12 +139,10 @@ impl Store {
                             .take(hit.matched_blocks)
                             .filter(|slot| slot.is_some())
                             .count();
-                        let deleted = facts
-                            .deletion
-                            .map(|d| d.total_tokens)
-                            .unwrap_or(0);
+                        let deleted = facts.deletion.map(|d| d.total_tokens).unwrap_or(0);
                         let surviving = old_len.saturating_sub(deleted).min(prompt_len);
-                        resident.saturating_mul(page).min(a).max(surviving)
+                        deletion_resident = resident.saturating_mul(page).min(a);
+                        deletion_resident.max(surviving)
                     }
                     None => 0,
                 }
@@ -148,6 +151,7 @@ impl Store {
         };
 
         // ③ 删除/位置洞轮的会话自身链下界（同会话 block_hashes + 载体）。
+        let mut session_local_resident = 0usize;
         let session_local_cached = if !facts.session_busy
             && facts.prefix_cache
             && self.paged
@@ -160,9 +164,7 @@ impl Store {
                     let session_tags = self
                         .sessions
                         .get(sid)
-                        .map(|s| {
-                            block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
-                        })
+                        .map(|s| block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions))
                         .unwrap_or_default();
                     let local = self.session_prefix_hit(
                         sid,
@@ -174,9 +176,13 @@ impl Store {
                         page,
                         0,
                     )?;
-                    let (m, _dev) =
+                    let (m, dev) =
                         self.core
                             .reuse_face(&local.hit, &local.recall, prompt_len, page);
+                    session_local_resident = dev
+                        .saturating_mul(page)
+                        .min(session_prefix)
+                        .min(prompt_len);
                     m.saturating_mul(page).min(session_prefix)
                 }
                 None => 0,
@@ -193,12 +199,20 @@ impl Store {
                 .max(session_local_cached)
                 .min(prompt_len)
         };
-        let resident_cached =
-            if facts.session_busy || facts.deletion.is_some() || facts.positions_gap {
-                0
-            } else {
-                store_cached_dev.min(prompt_len)
-            };
+        // 删除/位置洞轮的驻留面取两条路径里真实绑着设备槽的块数：
+        // 删点前内容树/会话链命中的 Device 块（`deletion_resident`）与
+        // 会话自身链 reuse_face 的 Device 块（`session_local_resident`）。
+        // 上界夹在 cached 内，保证准入不会把不可复用的块当成已驻留。
+        let resident_cached = if facts.session_busy {
+            0
+        } else if facts.deletion.is_some() || facts.positions_gap {
+            deletion_resident
+                .max(session_local_resident)
+                .min(cached)
+                .min(prompt_len)
+        } else {
+            store_cached_dev.min(prompt_len)
+        };
         Ok(RequestPrefixPlan {
             session_prefix,
             cached,
@@ -322,10 +336,7 @@ impl Store {
                     let resident = s.block_hashes[..blocks]
                         .iter()
                         .filter(|h| {
-                            matches!(
-                                self.core.carrier_of(**h),
-                                Ok(crate::Carrier::Device(_))
-                            )
+                            matches!(self.core.carrier_of(**h), Ok(crate::Carrier::Device(_)))
                         })
                         .count();
                     (blocks, resident)
@@ -425,6 +436,7 @@ impl Store {
 impl Store {
     /// **turn 前缀复用候选钩子**：engine 只给 prompt/位置/图像事实；
     /// store 自己算 tags/session_tags 并调用 `session_prefix_hit`。
+    #[allow(clippy::too_many_arguments)] // 入口把参数事实与页宽显式传给 store
     pub fn turn_prefix_candidate(
         &mut self,
         session: u64,
@@ -437,22 +449,17 @@ impl Store {
     ) -> std::result::Result<crate::SessionPrefixHit, owl_iface::contract::ModelError> {
         let page = page.max(1);
         let tags = block_tags_pos(prompt_ids.len(), page, img_spans, positions);
-        let session_tags = if self
-            .sessions
-            .get(session)
-            .is_some_and(|s| s.local_chain)
-            || positions_gap
-        {
-            let s = self
-                .sessions
-                .get(session)
-                .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
-                    what: format!("turn_prefix_candidate: 会话 {session} 不在账"),
+        let session_tags =
+            if self.sessions.get(session).is_some_and(|s| s.local_chain) || positions_gap {
+                let s = self.sessions.get(session).ok_or_else(|| {
+                    owl_iface::contract::ModelError::EngineInvariant {
+                        what: format!("turn_prefix_candidate: 会话 {session} 不在账"),
+                    }
                 })?;
-            block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
-        } else {
-            Vec::new()
-        };
+                block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
+            } else {
+                Vec::new()
+            };
         self.session_prefix_hit(
             session,
             prompt_ids,

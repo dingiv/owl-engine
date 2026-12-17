@@ -119,7 +119,10 @@ mod tests {
         let e = bytes(2, Dtype::U32);
         assert!(publish_msg(&f, 0, 1).is_ok());
         assert!(publish_msg(&f, FLAGS_WORDS, 1).is_err(), "越界必须响亮拒");
-        assert!(wait_msg(&f, FLAGS_WORDS, 1, &e, 5).is_err(), "越界必须响亮拒");
+        assert!(
+            wait_msg(&f, FLAGS_WORDS, 1, &e, 5).is_err(),
+            "越界必须响亮拒"
+        );
     }
 
     #[test]

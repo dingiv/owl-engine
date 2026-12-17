@@ -94,7 +94,12 @@ fn cpu_ref(w: &[u8], s: &[u16], z: &[u32], x: &[u16], rows: usize, cols: usize) 
     y
 }
 
-fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: usize, cols: usize) {
+fn case(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<cudarc::driver::CudaStream>,
+    rows: usize,
+    cols: usize,
+) {
     let groups = cols / 32;
     let w = mk_w(rows, cols);
     let s = mk_s(rows, cols);
@@ -107,16 +112,16 @@ fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: 
     let mut d_s = unsafe { stream.alloc::<u16>(rows * groups) }.unwrap();
     let mut d_z = unsafe { stream.alloc::<u32>(rows.div_ceil(8) * groups) }.unwrap();
     let mut d_x = unsafe { stream.alloc::<u16>(cols) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(rows * 4) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(rows * 4) }.unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&s, &mut d_s).unwrap();
     stream.memcpy_htod(&z, &mut d_z).unwrap();
     stream.memcpy_htod(&x, &mut d_x).unwrap();
-    let (wp, _) = d_w.device_ptr(&stream);
-    let (sp, _) = d_s.device_ptr(&stream);
-    let (zp, _) = d_z.device_ptr(&stream);
-    let (xp, _) = d_x.device_ptr(&stream);
-    let (yp, _) = d_y.device_ptr(&stream);
+    let (wp, _) = d_w.device_ptr(stream);
+    let (sp, _) = d_s.device_ptr(stream);
+    let (zp, _) = d_z.device_ptr(stream);
+    let (xp, _) = d_x.device_ptr(stream);
+    let (yp, _) = d_y.device_ptr(stream);
     let (rows_i, cols_i) = (rows as i32, cols as i32);
     let esc = 0.25f32;
 
@@ -171,7 +176,7 @@ fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: 
     let mut line = format!("  {rows:>6}×{cols:<5} | g {:>7.2} µs", time(&fire_g));
     let mut worst_old = 0f32;
     for wpr in [2i32, 4, 8] {
-        if cols % (wpr as usize * 32) != 0 {
+        if !cols.is_multiple_of(wpr as usize * 32) {
             continue;
         }
         let f = compile(ctx, ENTRY_WPR);
@@ -237,7 +242,7 @@ fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: 
     let mut line = format!("  {rows:>6}×{cols:<5} | g_silu {:>7.2} µs", time(&fire_s));
     let mut worst_s = 0f32;
     for wpr in [2i32, 4] {
-        if cols % (wpr as usize * 32) != 0 {
+        if !cols.is_multiple_of(wpr as usize * 32) {
             continue;
         }
         let f = compile(ctx, ENTRY_WPR_SILU);

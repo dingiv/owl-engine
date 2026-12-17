@@ -8,7 +8,7 @@
 //! 任务粒度 = 一个 expert 的一段输出行：
 //! - phase 0：gate/up 行段，写各自 `g/u` 缓冲；
 //! - phase 1：down 行段，写 `y`。
-//! host 在两相之间做 act 量化（一步 barrier 是模型语义，不是实现偷懒）。
+//!   host 在两相之间做 act 量化（一步 barrier 是模型语义，不是实现偷懒）。
 //!
 //! 安全边界：
 //! - task 里的输出地址是 host 在 `run()` 期间保持存活的 `Vec` 裸地址；
@@ -371,7 +371,7 @@ fn worker(shared: Arc<Shared>) {
         }
         seen = shared.epoch.load(Ordering::Acquire);
         let batch = {
-            let mut st = match shared.state.lock() {
+            let st = match shared.state.lock() {
                 Ok(st) => st,
                 Err(_) => return,
             };
@@ -423,7 +423,11 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
         for b in (a + 1)..slots.len() {
             let (sa, sb) = (&slots[a], &slots[b]);
             if t.phase == 0 {
-                for (nm, pa, pb) in [("g", sa.g, sb.g), ("u", sa.u, sb.u), ("act", sa.act, sb.act)] {
+                for (nm, pa, pb) in [
+                    ("g", sa.g, sb.g),
+                    ("u", sa.u, sb.u),
+                    ("act", sa.act, sb.act),
+                ] {
                     if pa == pb {
                         return Err(format!(
                             "CpuRowPool: phase 0 slot {a}/{b} 的 {nm} 缓冲地址相同（{pa:#x}）\
@@ -452,14 +456,8 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
                     let xq = s.xq.as_ref().ok_or("CpuRowPool: phase0 某 slot 缺 xq")?;
                     views.push(xq.view());
                 }
-                let gy: Vec<*mut f32> = slots
-                    .iter()
-                    .map(|s| (s.g as *mut f32).add(t.r0))
-                    .collect();
-                let uy: Vec<*mut f32> = slots
-                    .iter()
-                    .map(|s| (s.u as *mut f32).add(t.r0))
-                    .collect();
+                let gy: Vec<*mut f32> = slots.iter().map(|s| (s.g as *mut f32).add(t.r0)).collect();
+                let uy: Vec<*mut f32> = slots.iter().map(|s| (s.u as *mut f32).add(t.r0)).collect();
                 // **m 行共享一次权重读**（2026-12-20 复核后改回 m 核）：同一 task
                 // 的 slots 是**同一个专家**的 m 个激活行 ⇒ `gemv_i8_rows_m` 一次
                 // 解码的权重喂 m 个点积，每 32 B 权重只解码一遍；dot8×m 要解 m 遍。
@@ -493,10 +491,7 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
                     let qa = s.qa.as_ref().ok_or("CpuRowPool: phase1 某 slot 缺 qa")?;
                     views.push(qa.view());
                 }
-                let yy: Vec<*mut f32> = slots
-                    .iter()
-                    .map(|s| (s.y as *mut f32).add(t.r0))
-                    .collect();
+                let yy: Vec<*mut f32> = slots.iter().map(|s| (s.y as *mut f32).add(t.r0)).collect();
                 // 同 phase 0：m 行共享一次权重读（r0 偶，见上）。
                 down.gemv_i8_rows_m(&views, t.r0, t.r1, &yy)?;
             }
@@ -590,10 +585,32 @@ mod tests {
             bf16s(&vec![0.012f32; hidden * (inter / 32)]),
             zpw(hidden, inter / 32, 3),
         );
-        let gate = AwqExpert { w: &gw, scale: &gs, zp: &gz, rows: inter, cols: hidden };
-        let up = AwqExpert { w: &uw, scale: &us, zp: &uz, rows: inter, cols: hidden };
-        let down = AwqExpert { w: &dw, scale: &ds, zp: &dz, rows: hidden, cols: inter };
-        let (gd, ud, dd) = (ExpertDesc::new(&gate), ExpertDesc::new(&up), ExpertDesc::new(&down));
+        let gate = AwqExpert {
+            w: &gw,
+            scale: &gs,
+            zp: &gz,
+            rows: inter,
+            cols: hidden,
+        };
+        let up = AwqExpert {
+            w: &uw,
+            scale: &us,
+            zp: &uz,
+            rows: inter,
+            cols: hidden,
+        };
+        let down = AwqExpert {
+            w: &dw,
+            scale: &ds,
+            zp: &dz,
+            rows: hidden,
+            cols: inter,
+        };
+        let (gd, ud, dd) = (
+            ExpertDesc::new(&gate),
+            ExpertDesc::new(&up),
+            ExpertDesc::new(&down),
+        );
 
         // 4 行激活（一个 expert × 4 个 token 行）
         let xq: Vec<QuantAct> = (0..4)

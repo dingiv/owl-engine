@@ -143,7 +143,7 @@ fn qsa_indexer_paged_block_bench() {
     for block in [128u32, 256, 512, 1024] {
         for tt in [t, 5usize] {
             let ti2 = tt as i32;
-            let mut l = |out: &mut cudarc::driver::CudaSlice<i32>,
+            let l = |out: &mut cudarc::driver::CudaSlice<i32>,
                          valid: &mut cudarc::driver::CudaSlice<i32>| unsafe {
                 stream
                     .launch_builder(&f)

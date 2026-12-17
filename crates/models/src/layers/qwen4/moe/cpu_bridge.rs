@@ -216,8 +216,7 @@ impl CpuBridgeLayer {
             let _ = t_meta;
             return self.consume_prefill(row_pool, pf, target, n, t);
         }
-        self.stat_entries
-            .fetch_add(n as u64, Ordering::Relaxed);
+        self.stat_entries.fetch_add(n as u64, Ordering::Relaxed);
         if t > self.max_t {
             return Err(format!(
                 "CPU bridge 层 {}: t={t} > max_t={}",
@@ -261,6 +260,7 @@ impl CpuBridgeLayer {
     /// 三类缓冲跟层同寿（`HostScratch`）：`xq`（t 行 × hidden 量化）、`qa`（每 entry
     /// 一行 down 输入）、`buf`（每 entry 的 gate/up/act 三段）；down 输出由
     /// phase 1 直接写进 `self.host_parts[entry]`，省掉每层 `parts` 拷贝。
+    #[allow(clippy::too_many_arguments)] // 池行/专家映射/权重切片逐项显式传入
     fn consume_rows(
         &self,
         row_pool: &CpuRowPool,
@@ -305,8 +305,7 @@ impl CpuBridgeLayer {
             if e >= self.ptrs.experts {
                 return Err(format!(
                     "CPU bridge 层 {}: expert {e} 越界（experts={}）",
-                    self.layer,
-                    self.ptrs.experts
+                    self.layer, self.ptrs.experts
                 ));
             }
             if row >= t {
@@ -332,7 +331,10 @@ impl CpuBridgeLayer {
             for &(_, e, _) in pick.iter() {
                 let e = e as u32;
                 if !exps[..nd].contains(&e) {
-                    if nd == exps.len() { nd = exps.len() - 1; break; }
+                    if nd == exps.len() {
+                        nd = exps.len() - 1;
+                        break;
+                    }
                     exps[nd] = e;
                     nd += 1;
                 }
@@ -811,8 +813,7 @@ impl CpuBridgeRuntime {
                 unsafe {
                     let mut set: libc::cpu_set_t = std::mem::zeroed();
                     libc::CPU_SET(0, &mut set);
-                    if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set)
-                        != 0
+                    if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0
                     {
                         owl_shared::log_warn!(
                             "cpu-bridge",

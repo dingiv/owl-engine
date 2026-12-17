@@ -13,7 +13,7 @@
 //! `CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=0 cargo test --release \
 //!    -p owl-kernels --test gdn_fold4_bench -- --nocapture`
 
-use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -93,8 +93,8 @@ fn gdn_fold4_vs_four_launches() {
 
     let slots = vec![0.0f32];
     let cu = vec![0.0f32, T as f32];
-    let d_slots = stream.memcpy_stod(&slots).unwrap();
-    let d_cu = stream.memcpy_stod(&cu).unwrap();
+    let d_slots = stream.clone_htod(&slots).unwrap();
+    let d_cu = stream.clone_htod(&cu).unwrap();
 
     let mut groups = Vec::new();
     for gi in 0..4 {
@@ -105,12 +105,12 @@ fn gdn_fold4_vs_four_launches() {
         let b = f16s(T * NV, 0x500 + gi, 0.5);
         let st = f32s(NV * KD * VD, 0x600 + gi);
         groups.push(Group {
-            q: stream.memcpy_stod(&q).unwrap(),
-            k: stream.memcpy_stod(&k).unwrap(),
-            v: stream.memcpy_stod(&v).unwrap(),
-            g: stream.memcpy_stod(&g).unwrap(),
-            b: stream.memcpy_stod(&b).unwrap(),
-            st: stream.memcpy_stod(&st).unwrap(),
+            q: stream.clone_htod(&q).unwrap(),
+            k: stream.clone_htod(&k).unwrap(),
+            v: stream.clone_htod(&v).unwrap(),
+            g: stream.clone_htod(&g).unwrap(),
+            b: stream.clone_htod(&b).unwrap(),
+            st: stream.clone_htod(&st).unwrap(),
             so: stream.alloc_zeros::<f32>(NV * KD * VD).unwrap(),
             o: stream.alloc_zeros::<u16>(T * NV * VD).unwrap(),
         });
@@ -203,17 +203,17 @@ fn gdn_fold4_vs_four_launches() {
     run_four(&groups, &outs_b);
     stream.synchronize().unwrap();
     for i in 0..4 {
-        let a_so = stream.memcpy_dtov(&groups[i].so).unwrap();
-        let b_so = stream.memcpy_dtov(&outs_b[i].0).unwrap();
+        let a_so = stream.clone_dtoh(&groups[i].so).unwrap();
+        let b_so = stream.clone_dtoh(&outs_b[i].0).unwrap();
         assert_eq!(a_so, b_so, "层 {i} state_out 逐字节不等");
-        let a_o = stream.memcpy_dtov(&groups[i].o).unwrap();
-        let b_o = stream.memcpy_dtov(&outs_b[i].1).unwrap();
+        let a_o = stream.clone_dtoh(&groups[i].o).unwrap();
+        let b_o = stream.clone_dtoh(&outs_b[i].1).unwrap();
         assert_eq!(a_o, b_o, "层 {i} out 逐字节不等");
     }
 
     // 计时：4 层 state 共 16MB；L2 冲刷 + 300ms 暖机
     let flush = vec![0u8; 64 << 20];
-    let mut d_flush = stream.memcpy_stod(&flush).unwrap();
+    let mut d_flush = stream.clone_htod(&flush).unwrap();
     let mut flush_l2 = || {
         stream.memcpy_htod(&flush, &mut d_flush).unwrap();
     };

@@ -355,12 +355,10 @@ where
     let sharded = crate::formats::shard::ShardedSource::new(src, spans);
     // 观测：**聚合常开**（一行/次装载），逐键行仍由 `[probes] debug` 门控。
     let agg = std::sync::Arc::new(std::sync::Mutex::new(PhaseAgg::default()));
-    let tap = Some(std::sync::Mutex::new(
-        Box::new(StderrTap {
-            agg: std::sync::Arc::clone(&agg),
-            print_each: ctx.debug_tap,
-        }) as Box<dyn LoadTap>,
-    ));
+    let tap = Some(std::sync::Mutex::new(Box::new(StderrTap {
+        agg: std::sync::Arc::clone(&agg),
+        print_each: ctx.debug_tap,
+    }) as Box<dyn LoadTap>));
     let t0 = std::time::Instant::now();
     let t_prefetch = t0.elapsed();
     let load_result = eval_want(
@@ -786,35 +784,35 @@ fn cast_msg<D: DeviceClient>(
         aux: &[],
         scalars: &[],
     });
-    let msg =
-        LaunchMsg {
-            kernel: KernelSource {
-                name: pick.name.to_string(),
-                source: crate::kernel::source(pick.name).to_string(),
-            },
-            args: {
-                let n = Arg::I32(i32::try_from(elems).map_err(|_| {
+    let msg = LaunchMsg {
+        kernel: KernelSource {
+            name: pick.name.to_string(),
+            source: crate::kernel::source(pick.name).to_string(),
+        },
+        args: {
+            let n =
+                Arg::I32(i32::try_from(elems).map_err(|_| {
                     ModelError::Msg(format!("Weight '{key}': 元素数 {elems} 超 i32"))
                 })?);
-                let mut a = vec![Arg::block(raw, src_dt, 1), n];
-                // fp8 铸额外带量化乘数（448/量程；与视觉塔常量同源）
-                if out.dtype == Dtype::F8E4M3 {
-                    a.push(Arg::F32(448.0 / crate::layers::vision::FP8_W_RANGE));
-                }
-                a.push(Arg::block(out.id, out.dtype, 1));
-                a
-            },
-            // 哨兵展开(全零 grid = runtime 自持;native 路展开规则 =
-            // `models::ops::auto_grid` —— 手发 LaunchMsg 必须自己展开)
-            grid: if pick.shape.grid == (0, 0, 0) {
-                crate::ops::auto_grid(elems)
-            } else {
-                pick.shape.grid
-            },
-            block: pick.shape.block,
-            shared_mem: pick.shape.smem,
-            out_elems: elems,
-        };
+            let mut a = vec![Arg::block(raw, src_dt, 1), n];
+            // fp8 铸额外带量化乘数（448/量程；与视觉塔常量同源）
+            if out.dtype == Dtype::F8E4M3 {
+                a.push(Arg::F32(448.0 / crate::layers::vision::FP8_W_RANGE));
+            }
+            a.push(Arg::block(out.id, out.dtype, 1));
+            a
+        },
+        // 哨兵展开(全零 grid = runtime 自持;native 路展开规则 =
+        // `models::ops::auto_grid` —— 手发 LaunchMsg 必须自己展开)
+        grid: if pick.shape.grid == (0, 0, 0) {
+            crate::ops::auto_grid(elems)
+        } else {
+            pick.shape.grid
+        },
+        block: pick.shape.block,
+        shared_mem: pick.shape.smem,
+        out_elems: elems,
+    };
     Ok(msg)
 }
 
@@ -1141,7 +1139,12 @@ async fn load_awq_dev_dequant<D: DeviceClient, S: WeightSource + ?Sized>(
         };
         let bytes: Vec<u8> = scales_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
         let sc = face
-            .htod_async(Cdt::F32, &vec![rows * (k / 32)], &bytes, &format!("awq.sc.{}", base))
+            .htod_async(
+                Cdt::F32,
+                &vec![rows * (k / 32)],
+                &bytes,
+                &format!("awq.sc.{}", base),
+            )
             .await
             .map_err(|e| key_context(&w.key, e))?;
         let zp = face
@@ -1185,9 +1188,7 @@ async fn load_awq_dev_dequant<D: DeviceClient, S: WeightSource + ?Sized>(
             shared_mem: pick.shape.smem,
             out_elems: n * 2,
         };
-        face.launch(msg)
-            .await
-            .map_err(|e| key_context(&w.key, e))?;
+        face.launch(msg).await.map_err(|e| key_context(&w.key, e))?;
     }
     // 中间三件在核落地后释放（`sync` = 本键的一次栅栏；核本身几十 µs）
     {
@@ -1229,11 +1230,13 @@ async fn load_direct<D: DeviceClient, S: WeightSource + ?Sized>(
     let native = src.native_dtype(&w.key)?;
     let castable = matches!(
         (w.dtype, native),
-        (crate::contract::Dtype::F16, Some(crate::contract::Dtype::BF16))
-            | (
-                crate::contract::Dtype::F8E4M3,
-                Some(crate::contract::Dtype::BF16) | Some(crate::contract::Dtype::F16)
-            )
+        (
+            crate::contract::Dtype::F16,
+            Some(crate::contract::Dtype::BF16)
+        ) | (
+            crate::contract::Dtype::F8E4M3,
+            Some(crate::contract::Dtype::BF16) | Some(crate::contract::Dtype::F16)
+        )
     );
     if face.device_kernels() && castable {
         return load_direct_device_cast(face, w, src, n, tap, staging, verify).await;
@@ -1378,9 +1381,9 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
     staging: &mut LoadStaging,
     verify: bool,
 ) -> Result<LoadEntry, ModelError> {
-    let src_dt = src
-        .native_dtype(&w.key)?
-        .ok_or_else(|| ModelError::Msg(format!("Weight '{}': 设备铸臂要求源有原生字节通道", w.key)))?;
+    let src_dt = src.native_dtype(&w.key)?.ok_or_else(|| {
+        ModelError::Msg(format!("Weight '{}': 设备铸臂要求源有原生字节通道", w.key))
+    })?;
     let esz = src_dt.size_bytes();
     let mut probe = KeyProbe::start(tap, &w.key, n * esz);
     let mut csum = 0xcbf29ce484222325u64;
@@ -1450,14 +1453,15 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                 match w.dtype {
                     Dtype::F16 => {
                         for i in 0..n {
-                            expect[i * 2..i * 2 + 2]
-                                .copy_from_slice(&half::f16::from_f32(src_of(i)).to_bits().to_le_bytes());
+                            expect[i * 2..i * 2 + 2].copy_from_slice(
+                                &half::f16::from_f32(src_of(i)).to_bits().to_le_bytes(),
+                            );
                         }
                     }
                     Dtype::F8E4M3 => {
                         let inv = 448.0f32 / crate::layers::vision::FP8_W_RANGE;
-                        for i in 0..n {
-                            expect[i] = crate::ple::fp8::f32_to_e4m3(src_of(i) * inv);
+                        for (i, slot) in expect.iter_mut().enumerate().take(n) {
+                            *slot = crate::ple::fp8::f32_to_e4m3(src_of(i) * inv);
                         }
                     }
                     other => unreachable!("设备铸臂目标 dtype {other:?}"),
@@ -1469,11 +1473,16 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
                 // f16 只容忍 1 ulp 舍入差；fp8 **逐字节**（RN-even 已由
                 // `fp8_cast_bit_parity_gpu` 双证 host/device 同式）
                 let ulp_ok = match w.dtype {
-                    Dtype::F16 => got.chunks_exact(2).zip(expect.chunks_exact(2)).all(|(g, e)| {
-                        let gv = half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
-                        let ev = half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
-                        (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
-                    }),
+                    Dtype::F16 => got
+                        .chunks_exact(2)
+                        .zip(expect.chunks_exact(2))
+                        .all(|(g, e)| {
+                            let gv =
+                                half::f16::from_bits(u16::from_le_bytes([g[0], g[1]])).to_f32();
+                            let ev =
+                                half::f16::from_bits(u16::from_le_bytes([e[0], e[1]])).to_f32();
+                            (gv - ev).abs() <= (ev.abs() * 1e-3).max(1e-6)
+                        }),
                     _ => got == expect,
                 };
                 if !ulp_ok {
@@ -1576,7 +1585,6 @@ async fn load_direct_device_cast<D: DeviceClient, S: WeightSource + ?Sized>(
 /// 上传口(槽是固定块,故目标偏移恒 0;流式的段偏移在源侧)。
 /// 原始 bf16 字节分块**填充** pinned 租约(不上传 —— 块表交给复合口一次带走)。
 /// 源元素区间 `[src_off, src_off+len_total)`;每块 = `CHUNK_BYTES` 粒。
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn fill_native_chunks<D: DeviceClient, S: WeightSource + ?Sized>(
     face: &mut D,
@@ -1693,7 +1701,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
     rows: usize,
     cols: usize,
     tap: Option<&Mutex<Box<dyn LoadTap>>>,
-    verify: bool,
+    _verify: bool,
 ) -> Result<Vec<LoadEntry>, ModelError> {
     use crate::contract::{Arg, Dtype as Cdt, KernelSource, LaunchMsg};
     use owl_kernels::driver::{DType as Kdt, OpReq};
@@ -1733,8 +1741,8 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             {
                 let _s = probe.span("htod");
                 face.upload_pinned_sync(lease, &raw_b, off * esz, len * esz)
-                .await
-                .map_err(|e| key_context(&w.key, e))?;
+                    .await
+                    .map_err(|e| key_context(&w.key, e))?;
             }
             off += len;
         }
@@ -1878,7 +1886,7 @@ async fn load_i8_row<D: DeviceClient, S: WeightSource + ?Sized>(
             shape: vec![rows],
             layout,
             block: s_b,
-            csum: if verify { 0 } else { 0 },
+            csum: 0,
         },
     ])
 }
@@ -2262,7 +2270,11 @@ async fn load_w4g32_from_f16<D: DeviceClient, S: WeightSource + ?Sized>(
             .map_err(|e| key_context(&w.key, e))?;
         let numel: usize = slot.shape.iter().product();
         let block = crate::contract::Bytes::new(b.id, numel, slot.dtype, slot.shape.len() as u8);
-        let sink = if i == 0 { &w.sink } else { &w.extra[i - 1].sink };
+        let sink = if i == 0 {
+            &w.sink
+        } else {
+            &w.extra[i - 1].sink
+        };
         sink.deliver(block.clone());
         entries.push(LoadEntry {
             key: if i == 0 {
@@ -2800,14 +2812,14 @@ impl PhaseAgg {
             *self.spans.entry(n).or_default() += *d;
         }
         self.slowest.push((rec.key.clone(), rec.wall));
-        self.slowest.sort_by(|a, b| b.1.cmp(&a.1));
+        self.slowest.sort_by_key(|b| std::cmp::Reverse(b.1));
         self.slowest.truncate(5);
     }
 
     fn report(&self, outer: Duration) -> String {
         let mut v: Vec<(&'static str, Duration)> =
             self.spans.iter().map(|(n, d)| (*n, *d)).collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|b| std::cmp::Reverse(b.1));
         let body: Vec<String> = v
             .iter()
             .map(|(n, d)| format!("{n}={:.2}s", d.as_secs_f64()))

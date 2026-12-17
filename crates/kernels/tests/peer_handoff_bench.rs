@@ -58,7 +58,9 @@ fn payload(n_half: usize) -> Vec<u8> {
     let mut s: u64 = 0x9e3779b97f4a7c15;
     let mut v = Vec::with_capacity(n_half * 2);
     for _ in 0..n_half {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let x = half::f16::from_f32(((s >> 40) & 0xff) as f32 / 32.0);
         v.extend_from_slice(&x.to_le_bytes());
     }
@@ -68,7 +70,9 @@ fn payload(n_half: usize) -> Vec<u8> {
 #[owl_test(gpu)]
 async fn peer_handoff_bench() {
     let (Some(oa), Some(ob)) = (dev("OWL_PEER_TEST_DEV_A"), dev("OWL_PEER_TEST_DEV_B")) else {
-        owl_shared::testkit::report::skip("需 OWL_PEER_TEST_DEV_A / OWL_PEER_TEST_DEV_B（两张可 P2P 的空闲卡）");
+        owl_shared::testkit::report::skip(
+            "需 OWL_PEER_TEST_DEV_A / OWL_PEER_TEST_DEV_B（两张可 P2P 的空闲卡）",
+        );
         return;
     };
     assert_ne!(oa, ob, "A/B 必须是两张不同卡");
@@ -80,10 +84,15 @@ async fn peer_handoff_bench() {
     // ── 设备块：A 的载荷源 / 两侧各自的落地块 / A 的 peer 槽 + 游标 ──
     let n_half = SZ / 2;
     let host = payload(n_half);
-    let src_a = owl_iface::htod!(a, Dtype::F16, &owl_kernels::contract::Shape::from(vec![n_half]), &host)
-        .await
-        .expect("A htod 源")
-        .view(Dtype::F16, 1);
+    let src_a = owl_iface::htod!(
+        a,
+        Dtype::F16,
+        &owl_kernels::contract::Shape::from(vec![n_half]),
+        &host
+    )
+    .await
+    .expect("A htod 源")
+    .view(Dtype::F16, 1);
     let dst_b = owl_iface::alloc_uninit!(b, Dtype::F16, SZ / 2)
         .await
         .expect("B 落地块")
@@ -101,7 +110,10 @@ async fn peer_handoff_bench() {
         .await
         .expect("B 导入 slot")
         .view(Dtype::F16, 1);
-    let (flags_a, cred_flags) = a.peer_alloc(4096, "ho:flags").await.expect("flags PeerAlloc");
+    let (flags_a, cred_flags) = a
+        .peer_alloc(4096, "ho:flags")
+        .await
+        .expect("flags PeerAlloc");
     let flags_a = flags_a.view(Dtype::U32, 1);
     let flags_on_b = b
         .peer_import(cred_flags, 4096, &ua, "ho:flags@b")
@@ -124,9 +136,13 @@ async fn peer_handoff_bench() {
         .expect("B 导入 err")
         .view(Dtype::U32, 1);
     // 游标块清零（seq 从 1 起 ⇒ 初始 0 表示"从未写过"）
-    let zero = owl_iface::alloc_uninit!(a, Dtype::U32, 8).await.expect("zero");
+    let zero = owl_iface::alloc_uninit!(a, Dtype::U32, 8)
+        .await
+        .expect("zero");
     let zero = zero.view(Dtype::U32, 1);
-    a.copy_block_at(&zero, 0, &flags_a, 0, 32).await.expect("清游标");
+    a.copy_block_at(&zero, 0, &flags_a, 0, 32)
+        .await
+        .expect("清游标");
     a.sync().await.expect("sync");
     eprintln!("[ho] 握手 OK: A={ua} ↔ B={ub}");
 
@@ -160,7 +176,10 @@ async fn peer_handoff_bench() {
         b.sync().await.expect("sync B wait");
         let mut v = [0u8; 4];
         b.dtoh_at(&err_on_b, 0, &mut v).await.expect("读 err");
-        eprintln!("[ho] 诊断C: B wait 返回，err={} （0 = 等到）", u32::from_le_bytes(v));
+        eprintln!(
+            "[ho] 诊断C: B wait 返回，err={} （0 = 等到）",
+            u32::from_le_bytes(v)
+        );
         return;
     }
     // ── 诊断 B（HO_DIAG_KERNEL）：只发射 publish 一核，验 ABI ──
@@ -171,15 +190,22 @@ async fn peer_handoff_bench() {
         a.sync().await.expect("sync publish");
         let mut v = [0u8; 4];
         a.dtoh_at(&flags_a, 0, &mut v).await.expect("读 flags");
-        eprintln!("[ho] 诊断B: publish 后 flags[0] = {}", u32::from_le_bytes(v));
+        eprintln!(
+            "[ho] 诊断B: publish 后 flags[0] = {}",
+            u32::from_le_bytes(v)
+        );
         return;
     }
     // ── 诊断 A（HO_DIAG_COPY）：只测两条 copy，不碰游标核 ──
     if std::env::var("HO_DIAG_COPY").is_ok() {
-        a.copy_block_at(&src_a, 0, &slot_a, 0, SZ).await.expect("A 抄槽");
+        a.copy_block_at(&src_a, 0, &slot_a, 0, SZ)
+            .await
+            .expect("A 抄槽");
         a.sync().await.expect("sync A copy");
         eprintln!("[ho] 诊断A: A→own peer 槽 OK");
-        b.copy_block_at(&slot_on_b, 0, &dst_b, 0, SZ).await.expect("B 拉回");
+        b.copy_block_at(&slot_on_b, 0, &dst_b, 0, SZ)
+            .await
+            .expect("B 拉回");
         b.sync().await.expect("sync B copy");
         eprintln!("[ho] 诊断A: 别名→B 本地 OK");
         let mut got = vec![0u8; SZ];
@@ -193,15 +219,22 @@ async fn peer_handoff_bench() {
     for i in 0..ROUNDS {
         let seq = (i as u32) + 1;
         // A：本卡 D2D 抄进自己的 peer 槽（305 GB/s 档），然后发布 ready
-        a.copy_block_at(&src_a, 0, &slot_a, 0, SZ).await.expect("A 抄槽");
+        a.copy_block_at(&src_a, 0, &slot_a, 0, SZ)
+            .await
+            .expect("A 抄槽");
         a.launch(owl_kernels::client::handoff::publish_msg(&flags_a, 0, seq).expect("publish"))
             .await
             .expect("A publish");
         // B：等 ready → 拉回本地（跨卡读 6.7 GB/s 档）
-        b.launch(owl_kernels::client::handoff::wait_msg(&flags_on_b, 0, seq, &err_on_b, TIMEOUT_NS).expect("wait"))
+        b.launch(
+            owl_kernels::client::handoff::wait_msg(&flags_on_b, 0, seq, &err_on_b, TIMEOUT_NS)
+                .expect("wait"),
+        )
+        .await
+        .expect("B wait");
+        b.copy_block_at(&slot_on_b, 0, &dst_b, 0, SZ)
             .await
-            .expect("B wait");
-        b.copy_block_at(&slot_on_b, 0, &dst_b, 0, SZ).await.expect("B 拉回");
+            .expect("B 拉回");
         // 消费端 release（生产里由 stage1 之后发；这里紧跟拉回）
         b.launch(owl_kernels::client::handoff::publish_msg(&rel_b, 0, seq).expect("release"))
             .await
@@ -239,13 +272,17 @@ async fn peer_handoff_bench() {
     assert_eq!(got, host, "P2P 拉回内容与源不一致");
 
     // ── 路径 3：核直接从对端显存读（零拷贝档的上限）──
-    let out = owl_iface::alloc_uninit!(b, Dtype::F32, 8).await.expect("kread out");
+    let out = owl_iface::alloc_uninit!(b, Dtype::F32, 8)
+        .await
+        .expect("kread out");
     for grid in [128u32, 512, 1024] {
         let t = Instant::now();
         for _ in 0..ROUNDS {
-            b.launch(owl_kernels::client::handoff::bench_read_msg(&slot_on_b, &out, n_half, grid))
-                .await
-                .expect("kread");
+            b.launch(owl_kernels::client::handoff::bench_read_msg(
+                &slot_on_b, &out, n_half, grid,
+            ))
+            .await
+            .expect("kread");
         }
         b.sync().await.expect("sync kread");
         let s = t.elapsed().as_secs_f64();
@@ -257,7 +294,10 @@ async fn peer_handoff_bench() {
     }
     let mut ksum = [0u8; 4];
     b.dtoh_at(&out, 0, &mut ksum).await.expect("读 ksum");
-    eprintln!("[ho] 核读校验和 = {}（非 0 = 真读到了数据）", f32::from_le_bytes(ksum));
+    eprintln!(
+        "[ho] 核读校验和 = {}（非 0 = 真读到了数据）",
+        f32::from_le_bytes(ksum)
+    );
 
     let _ = (dst_a,);
 }

@@ -74,8 +74,8 @@ fn parity_one(
     let mut dsrc = unsafe { stream.alloc::<u16>(total) }.unwrap();
     let mut dtight = unsafe { stream.alloc::<u16>(rows * n) }.unwrap();
     let mut dalpha = unsafe { stream.alloc::<u16>(n) }.unwrap();
-    let mut dout_tight = unsafe { stream.alloc::<u16>(rows * n) }.unwrap();
-    let mut dout_strided = unsafe { stream.alloc::<u16>(rows * n) }.unwrap();
+    let dout_tight = unsafe { stream.alloc::<u16>(rows * n) }.unwrap();
+    let dout_strided = unsafe { stream.alloc::<u16>(rows * n) }.unwrap();
     stream.memcpy_htod(&src, &mut dsrc).unwrap();
     stream.memcpy_htod(&tight, &mut dtight).unwrap();
     stream.memcpy_htod(&alpha, &mut dalpha).unwrap();
@@ -167,7 +167,15 @@ fn rmsnorm_strided_bitwise_matches_tight() {
     ];
     for (rows, n, grp, tok_stride, head_stride, off) in cases {
         let (diff, nonzero) = parity_one(
-            &stream, &f_tight, &f_strided, rows, n, grp, tok_stride, head_stride, off,
+            &stream,
+            &f_tight,
+            &f_strided,
+            rows,
+            n,
+            grp,
+            tok_stride,
+            head_stride,
+            off,
         );
         eprintln!(
             "[rmsnorm-strided] rows={rows} n={n} grp={grp} tok={tok_stride} head={head_stride} off={off} → 差异 {diff} / {}（非零 {nonzero}）",

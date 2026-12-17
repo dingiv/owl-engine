@@ -687,8 +687,8 @@ fn qsa_sparse_attention_paged_multi_request_isolation() {
     let g8 = gate[..t8 * hq * d].to_vec();
     let mut kb = vec![0u16; blocks * hkv * d * page];
     let mut vb = vec![0u16; blocks * hkv * d * page];
-    for req in 0..nreq {
-        let phys = bt[req] as usize;
+    for (req, &bt_req) in bt.iter().enumerate().take(nreq) {
+        let phys = bt_req as usize;
         for tt in 0..per {
             let row = req * per + tt;
             let off = tt;
@@ -768,17 +768,17 @@ fn qsa_sparse_attention_paged_multi_request_isolation() {
         .into_iter()
         .map(|b| half::f16::from_bits(b).to_f32())
         .collect();
-    for req in 0..nreq {
+    for (req, ref_got) in refs.iter().enumerate().take(nreq) {
         for tt in 0..per {
             let dst = ((req * per + tt) * hq * d) as usize;
             let src = (tt * hq * d) as usize;
             for i in 0..hq * d {
-                let e = (got[dst + i] - refs[req][src + i]).abs();
+                let e = (got[dst + i] - ref_got[src + i]).abs();
                 assert!(
                     e < 3.0e-3,
                     "multi-request req={req} t={tt} i={i}: {} vs {}",
                     got[dst + i],
-                    refs[req][src + i]
+                    ref_got[src + i]
                 );
             }
         }
@@ -854,7 +854,7 @@ fn qsa_paged_warp_ab() {
     let mut dval = unsafe { stream.alloc::<i32>(valid.len()) }.unwrap();
     let mut dbt = unsafe { stream.alloc::<f32>(btf.len()) }.unwrap();
     let mut drq = unsafe { stream.alloc::<i32>(rq.len()) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(q.len()) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(q.len()) }.unwrap();
     stream.memcpy_htod(&q, &mut dq).unwrap();
     stream.memcpy_htod(&k_flat, &mut dk).unwrap();
     stream.memcpy_htod(&v_flat, &mut dv).unwrap();
@@ -1010,7 +1010,7 @@ fn qsa_paged_warp_ab() {
         max_abs_tok8 = max_abs_tok8.max((fa - fb).abs());
     }
 
-    let mut best =
+    let best =
         |func: &cudarc::driver::CudaFunction, grid: (u32, u32, u32), block: (u32, u32, u32)| {
             let mut best = f64::MAX;
             for _ in 0..6 {
@@ -1102,7 +1102,7 @@ fn qsa_indexer_dump() {
     let req = vec![0i32; t];
     let visible: Vec<i32> = (0..t).map(|i| (gmax - i % 5) as i32).collect();
     let pos: Vec<i32> = (0..t).map(|i| (i * 4 + 3) as i32).collect();
-    let mut sel = vec![0i32; t * w];
+    let sel = vec![0i32; t * w];
 
     let mut dq = unsafe { stream.alloc::<u16>(q.len()) }.unwrap();
     let mut dk = unsafe { stream.alloc::<u16>(kc.len()) }.unwrap();
@@ -1111,7 +1111,7 @@ fn qsa_indexer_dump() {
     let mut dvis = unsafe { stream.alloc::<i32>(visible.len()) }.unwrap();
     let mut dpos = unsafe { stream.alloc::<i32>(pos.len()) }.unwrap();
     let mut dsel = unsafe { stream.alloc::<i32>(sel.len()) }.unwrap();
-    let mut dval = unsafe { stream.alloc::<i32>(t) }.unwrap();
+    let dval = unsafe { stream.alloc::<i32>(t) }.unwrap();
     stream.memcpy_htod(&q, &mut dq).unwrap();
     stream.memcpy_htod(&kc, &mut dk).unwrap();
     stream.memcpy_htod(&bt, &mut dbt).unwrap();
@@ -1914,7 +1914,7 @@ fn qsa_sparse_attention_paged_int8_writers_roundtrip() {
     let mut dval = unsafe { stream.alloc::<i32>(valid.len()) }.unwrap();
     let mut dbt = unsafe { stream.alloc::<f32>(bt2.len()) }.unwrap();
     let mut drq = unsafe { stream.alloc::<i32>(t) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
     stream.memcpy_htod(&qbits, &mut dq).unwrap();
     stream.memcpy_htod(&gbits, &mut dg).unwrap();
     stream.memcpy_htod(&kbits, &mut dk).unwrap();
@@ -2172,7 +2172,7 @@ fn qsa_sparse_attention_paged_fp8_writers_roundtrip() {
     let mut dval = unsafe { stream.alloc::<i32>(valid.len()) }.unwrap();
     let mut dbt = unsafe { stream.alloc::<f32>(bt2.len()) }.unwrap();
     let mut drq = unsafe { stream.alloc::<i32>(t) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(t * hq * d) }.unwrap();
     stream.memcpy_htod(&qbits, &mut dq).unwrap();
     stream.memcpy_htod(&gbits, &mut dg).unwrap();
     stream.memcpy_htod(&kbits, &mut dk).unwrap();
@@ -2317,6 +2317,7 @@ fn cpu_score_row(q: &[u16], kc: &[u16], t: usize, hq: usize, d: usize, base: usi
 }
 
 /// CPU oracle：返回 (selection[W], valid)
+#[allow(clippy::too_many_arguments)] // oracle 参数显式展开
 fn cpu_select(
     q: &[u16],
     kc: &[u16],
@@ -2326,7 +2327,7 @@ fn cpu_select(
     gmax: usize,
     budget: usize,
     compress: usize,
-    states: usize,
+    _states: usize,
     pos: usize,
 ) -> (Vec<i32>, i32) {
     let gb = budget / compress;
@@ -2388,8 +2389,8 @@ fn launch_select(
     let mut drq = unsafe { stream.alloc::<i32>(req.len()) }.unwrap();
     let mut dvis = unsafe { stream.alloc::<i32>(vis.len()) }.unwrap();
     let mut dpos = unsafe { stream.alloc::<i32>(pos.len()) }.unwrap();
-    let mut dsel = unsafe { stream.alloc::<i32>(sel.len()) }.unwrap();
-    let mut dval = unsafe { stream.alloc::<i32>(val.len()) }.unwrap();
+    let dsel = unsafe { stream.alloc::<i32>(sel.len()) }.unwrap();
+    let dval = unsafe { stream.alloc::<i32>(val.len()) }.unwrap();
     stream.memcpy_htod(q, &mut dq).unwrap();
     stream.memcpy_htod(kc, &mut dk).unwrap();
     stream.memcpy_htod(bt, &mut dbt).unwrap();
@@ -2618,7 +2619,7 @@ fn qsa_attn_vis_scaling_bench() {
     let out = vec![0u16; t * hq * d];
     let mut dq = unsafe { stream.alloc::<u16>(q.len()) }.unwrap();
     let mut dg = unsafe { stream.alloc::<u16>(g.len()) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(out.len()) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(out.len()) }.unwrap();
     let mut dk8 = unsafe { stream.alloc::<i8>(nb * page * hkv * d) }.unwrap();
     let mut dv8 = unsafe { stream.alloc::<i8>(nb * page * hkv * d) }.unwrap();
     let mut dks = unsafe { stream.alloc::<u16>(nb * page * hkv * 8) }.unwrap();
@@ -2659,8 +2660,8 @@ fn qsa_attn_vis_scaling_bench() {
         // selection 前 nv 项有值（token 0..nv-1），其余 -1；valid = nv
         let mut sel = vec![-1i32; t * w];
         let mut val = vec![0i32; t];
-        for j in 0..nv.min(w) {
-            sel[j] = j as i32;
+        for (j, slot) in sel.iter_mut().enumerate().take(nv.min(w)) {
+            *slot = j as i32;
         }
         val[0] = nv.min(w) as i32;
         stream.memcpy_htod(&sel, &mut dsel).unwrap();

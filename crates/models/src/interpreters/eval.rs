@@ -292,6 +292,7 @@ fn parent_op_kind(p: &crate::tensor::TensorOps) -> String {
 ///
 /// 列号 = `first_idx % width`（`width` = 声明形状最后一维）—— NaN 落在哪个
 /// 列带上（= marlin 的哪个 n-tile）一眼可见。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 async fn nan_op_scan<D: crate::contract::DeviceClient>(
     ctx: &mut EvalCtx<'_, D>,
     class: &str,
@@ -317,7 +318,7 @@ async fn nan_op_scan<D: crate::contract::DeviceClient>(
         return Ok(());
     }
     let width = shape.last().copied().unwrap_or(1).max(1);
-    let rows = if width == 0 { 0 } else { n_elems / width };
+    let rows = n_elems.checked_div(width).unwrap_or(0);
     ctx.flush_batch().await?;
     let (nan, inf, first, olo, ohi) = scan_block(ctx, out, dtype, n_elems).await?;
     let mut parts = String::new();
@@ -327,7 +328,7 @@ async fn nan_op_scan<D: crate::contract::DeviceClient>(
         if !matches!(dt, Dtype::F16 | Dtype::BF16 | Dtype::F32) || *n > 8 << 20 {
             continue;
         }
-        let p_leaf = parent_leaves.get(i).copied().unwrap_or(0);
+        let _p_leaf = parent_leaves.get(i).copied().unwrap_or(0);
         // 偏移只可能来自 `Arg::BlockSlice`（arena 段没有偏移，见 `Op::Seg`）
         let p_off = 0usize;
         let (pn, pi, pf, plo, phi) = scan_block_at(ctx, b, *dt, *n, p_off).await?;
@@ -553,8 +554,7 @@ fn count_nonfinite(buf: &[u8], dt: Dtype) -> (usize, usize, Option<usize>, f32, 
 fn zero_alloc_probe() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        owl_shared::env_reader::str("OWL_ZERO_ALLOC")
-            .is_some_and(|v| v != "0" && !v.is_empty())
+        owl_shared::env_reader::str("OWL_ZERO_ALLOC").is_some_and(|v| v != "0" && !v.is_empty())
     })
 }
 
@@ -1268,8 +1268,7 @@ async fn law_check<D: crate::contract::DeviceClient>(
                     && n_el <= (4 << 20));
             if dumpable {
                 // **TEMP A6**：加发射序号（否则同名逐 launch 覆盖，只剩最后一发）
-                static SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let sq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let file = format!("law-{name}-in{i}-{}-{:05}.bin", b.id, sq);
                 match owl_shared::probe_io::probe_path_in("kdbg", &file)
@@ -1285,7 +1284,6 @@ async fn law_check<D: crate::contract::DeviceClient>(
             ));
         }
         owl_shared::log_debug!("law", "{line}");
-
     }
     Ok(())
 }
@@ -1556,7 +1554,11 @@ where
 
     /// 归还一个已死块(DAG 上再无消费者):入池 = **零命令**;否则真 free。
     async fn release_block(&mut self, id: u64) -> Result<(), ModelError> {
-        if self.pool.as_mut().is_some_and(|p| p.get_mut().give_back(id)) {
+        if self
+            .pool
+            .as_mut()
+            .is_some_and(|p| p.get_mut().give_back(id))
+        {
             return Ok(());
         }
         owl_shared::slab_hint::live_diag::freed();
@@ -1681,6 +1683,7 @@ fn count_pending(root: &TensorOps) -> std::collections::HashMap<u64, usize> {
 
 /// DAG 求值入口(装箱:async 递归要求;'b 短借用 reborrow)。
 /// **CPU share 提交**（P2）：下载 x/route → pool.submit → 上传 masked route。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 async fn eval_cpu_submit<D: crate::contract::DeviceClient>(
     ctx: &mut EvalCtx<'_, D>,
     node_id: u64,
@@ -1810,7 +1813,7 @@ async fn eval_cpu_finish<D: crate::contract::DeviceClient>(
     ctx: &mut EvalCtx<'_, D>,
     _share: &CpuShareLayer,
     t: usize,
-    k: usize,
+    _k: usize,
     h: usize,
     vals: &[Bytes],
     submit_id: u64,
@@ -2410,8 +2413,14 @@ where
                     n_elems,
                     &shape,
                     &parent_blocks_pre(&vals, t),
-                    &t.parents.iter().map(|p| parent_op_kind(p)).collect::<Vec<_>>(),
-                    &t.parents.iter().map(|p| p.shape.clone()).collect::<Vec<_>>(),
+                    &t.parents
+                        .iter()
+                        .map(|p| parent_op_kind(p))
+                        .collect::<Vec<_>>(),
+                    &t.parents
+                        .iter()
+                        .map(|p| p.shape.clone())
+                        .collect::<Vec<_>>(),
                     &t.parents.iter().map(|p| p.id).collect::<Vec<_>>(),
                     &t.parents.iter().map(|p| leaf_id(p)).collect::<Vec<_>>(),
                     slot_ins,
@@ -3417,7 +3426,6 @@ mod dtype_guard_tests {
         assert_eq!(got, vec![4.0, 6.0]);
     }
 }
-
 
 /// 解释器侧计时（PP 段间流水的 host 成本定位；与 engine 的 `mrec` 同口径）。
 pub(crate) fn ev_rec(tag: &str, dur: std::time::Duration) {

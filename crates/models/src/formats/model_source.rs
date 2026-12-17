@@ -40,11 +40,11 @@ use crate::model::{Model, ModelSpec};
 use crate::module::{PlanSource, QuantPlan, SourceFacts, WeightSource};
 use crate::tokenizer::Tokenizer;
 
-use super::qwen35::load_tokenizer;
 use super::family::{self, HfFamily};
 use super::gguf::{
     build_vocab, rope_facts, Gguf, GgufConvention, GgufPlan, GgufRopeFacts, GgufSource, ShardSel,
 };
+use super::qwen35::load_tokenizer;
 use super::spec::{SpecReport, SpecSource};
 use super::{AwqSource, SafeTensorsSource, W4A16Source};
 

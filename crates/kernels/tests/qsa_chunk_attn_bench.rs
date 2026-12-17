@@ -32,11 +32,14 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
         cudarc::nvrtc::CompileOptions {
             arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
-                        ..Default::default()
+            ..Default::default()
         },
     )
     .expect("nvrtc");
-    ctx.load_module(ptx).expect("module").load_function(entry).expect("fn")
+    ctx.load_module(ptx)
+        .expect("module")
+        .load_function(entry)
+        .expect("fn")
 }
 
 #[test]
@@ -74,9 +77,9 @@ fn qsa_chunk_attn_bench() {
     let mut dreq = unsafe { stream.alloc::<i32>(T) }.unwrap();
     let mut dsel = unsafe { stream.alloc::<i32>(T * W) }.unwrap();
     let mut dval = unsafe { stream.alloc::<i32>(T) }.unwrap();
-    let mut dpart = unsafe { stream.alloc::<f32>(T * n_chunks * HKV * g * (D + 2)) }.unwrap();
-    let mut dout = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
-    let mut dout_ref = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
+    let dpart = unsafe { stream.alloc::<f32>(T * n_chunks * HKV * g * (D + 2)) }.unwrap();
+    let dout = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
+    let dout_ref = unsafe { stream.alloc::<u16>(T * HQ * D) }.unwrap();
 
     // 数据（数值对拍用：q/gate 小随机；K/V int8 随机；scale 0.01）
     let qv: Vec<u16> = (0..T * HQ * D)
@@ -85,8 +88,12 @@ fn qsa_chunk_attn_bench() {
     let gv: Vec<u16> = (0..T * HQ * D)
         .map(|i| half::f16::from_f32(((i * 53 % 89) as f32 / 89.0 - 0.5) * 2.0).to_bits())
         .collect();
-    let kv: Vec<i8> = (0..NB * PAGE * HKV * D).map(|i| ((i * 13 % 255) as i32 - 127) as i8).collect();
-    let vv: Vec<i8> = (0..NB * PAGE * HKV * D).map(|i| ((i * 17 % 255) as i32 - 127) as i8).collect();
+    let kv: Vec<i8> = (0..NB * PAGE * HKV * D)
+        .map(|i| ((i * 13 % 255) as i32 - 127) as i8)
+        .collect();
+    let vv: Vec<i8> = (0..NB * PAGE * HKV * D)
+        .map(|i| ((i * 17 % 255) as i32 - 127) as i8)
+        .collect();
     let ksv: Vec<u16> = (0..NB * PAGE * HKV * 8)
         .map(|_| half::f16::from_f32(0.01).to_bits())
         .collect();
@@ -135,10 +142,24 @@ fn qsa_chunk_attn_bench() {
         let run_new = || unsafe {
             stream
                 .launch_builder(&f_chunk)
-                .arg(&qp).arg(&kp).arg(&ksp).arg(&vp).arg(&vsp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi)
-                .arg(&pi).arg(&mpi).arg(&nci).arg(&partp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&ksp)
+                .arg(&vp)
+                .arg(&vsp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&nci)
+                .arg(&partp)
                 .launch(LaunchConfig {
                     grid_dim: (n_chunks as u32, HKV as u32, T as u32),
                     block_dim: (D as u32, 1, 1),
@@ -147,9 +168,15 @@ fn qsa_chunk_attn_bench() {
                 .expect("chunk");
             stream
                 .launch_builder(&f_merge)
-                .arg(&partp).arg(&gp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&nci)
-                .arg(&gsi).arg(&gofi)
+                .arg(&partp)
+                .arg(&gp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&nci)
+                .arg(&gsi)
+                .arg(&gofi)
                 .arg(&op)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, HQ as u32, 1),
@@ -161,9 +188,25 @@ fn qsa_chunk_attn_bench() {
         let run_ref = || unsafe {
             stream
                 .launch_builder(&f_ref)
-                .arg(&qp).arg(&kp).arg(&ksp).arg(&vp).arg(&vsp).arg(&gp)
-                .arg(&selp).arg(&valp).arg(&btp).arg(&rqp).arg(&selp)
-                .arg(&ti).arg(&hqi).arg(&hkvi).arg(&di).arg(&wi).arg(&pi).arg(&mpi).arg(&orp)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&ksp)
+                .arg(&vp)
+                .arg(&vsp)
+                .arg(&gp)
+                .arg(&selp)
+                .arg(&valp)
+                .arg(&btp)
+                .arg(&rqp)
+                .arg(&selp)
+                .arg(&ti)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&di)
+                .arg(&wi)
+                .arg(&pi)
+                .arg(&mpi)
+                .arg(&orp)
                 .launch(LaunchConfig {
                     grid_dim: (T as u32, HQ as u32, 1),
                     block_dim: (256, 1, 1),
@@ -253,8 +296,8 @@ fn qsa_merge_gate_layout_parity() {
         }
         // 同一份 gate 数值，两种摆法。
         let mut tight = vec![0u16; t * HQ * D];
-        for i in 0..tight.len() {
-            tight[i] = half::f16::from_f32(((i * 37 % 97) as f32 / 97.0 - 0.5) * 4.0).to_bits();
+        for (i, slot) in tight.iter_mut().enumerate() {
+            *slot = half::f16::from_f32(((i * 37 % 97) as f32 / 97.0 - 0.5) * 4.0).to_bits();
         }
         let mut packed = vec![0u16; t * HQ * 2 * D];
         for th in 0..(t * HQ) {
@@ -268,10 +311,10 @@ fn qsa_merge_gate_layout_parity() {
         let mut dpart = unsafe { stream.alloc::<f32>(part.len()) }.unwrap();
         let mut dgate_tight = unsafe { stream.alloc::<u16>(tight.len()) }.unwrap();
         let mut dgate_packed = unsafe { stream.alloc::<u16>(packed.len()) }.unwrap();
-        let mut dout_a = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
-        let mut dout_b = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
-        let mut dout_c = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
-        let mut dout_d = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
+        let dout_a = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
+        let dout_b = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
+        let dout_c = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
+        let dout_d = unsafe { stream.alloc::<u16>(t * HQ * D) }.unwrap();
         // 合并 qkv 输出形态：`[t, N]`，N = qw(=HQ·2D) + 2·kv·D；gate 在
         // `h·2D + D + d`（q 段内逐 head 交错），k/v 段填噪声（门读不到它们）。
         let qw = HQ * 2 * D;
@@ -361,7 +404,10 @@ fn qsa_merge_gate_layout_parity() {
         );
         assert!(nonzero > a.len() / 2, "T={t}: 输出大面积为 0，台子无效");
         assert!(all_finite, "T={t}: 输出出现非有限值");
-        assert_eq!(ab, 0, "T={t}: 打包 gate 与紧排 gate 不是逐 bit 相同 ⇒ 取址口径错");
+        assert_eq!(
+            ab, 0,
+            "T={t}: 打包 gate 与紧排 gate 不是逐 bit 相同 ⇒ 取址口径错"
+        );
         assert_eq!(
             ad, 0,
             "T={t}: 合并 qkv 直读（三级寻址）与紧排不是逐 bit 相同 ⇒ gtok_stride 口径错"

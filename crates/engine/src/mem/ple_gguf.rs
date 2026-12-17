@@ -42,7 +42,7 @@ impl GgufPleTable {
     pub(crate) fn open(
         first_shard: &Path,
         dim: usize,
-        tier: owl_shared::config::PleTableTier,
+        _tier: owl_shared::config::PleTableTier,
     ) -> Result<Self, ModelError> {
         let src = Qwen4GgufSource::open(first_shard)?;
         let (rows, got_dim, ty, row_bytes) = src.ple_facts()?;
@@ -72,12 +72,6 @@ impl GgufPleTable {
     /// 取表字节（mmap 切片；Pinned 档由调用方 `host_register` 锁页，不拷贝）。
     fn table_bytes(&self) -> Result<(usize, &[u8]), ModelError> {
         self.src.ple_table()
-    }
-
-    /// **表区间的 (host 指针, 字节)** —— 调用方据此 pin（`host_register`）。
-    pub(crate) fn region(&self) -> Result<(usize, usize), ModelError> {
-        let (_, all) = self.src.ple_table()?;
-        Ok((all.as_ptr() as usize, all.len()))
     }
 
     pub(crate) fn rows(&self) -> u64 {
@@ -177,16 +171,4 @@ impl GgufPleTable {
         crate::exec::mrec("spec.prep.ple.copy", t_cp.elapsed());
         Ok(())
     }
-}
-
-/// `/proc/meminfo` 的 `MemAvailable`（字节）。读不到 ⇒ `None`（调用方按 0 处理 ⇒ 不常驻）。
-fn mem_available_bytes() -> Option<u64> {
-    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb * 1024);
-        }
-    }
-    None
 }

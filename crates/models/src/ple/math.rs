@@ -240,10 +240,10 @@ impl DilatedConvState {
         }
         if state_len > 0 {
             // 左移一格,尾部追加当前输入。
-            for c in 0..self.channels {
+            for (c, &xc) in x.iter().enumerate().take(self.channels) {
                 let base = c * state_len;
                 self.state.copy_within(base + 1..base + state_len, base);
-                self.state[base + state_len - 1] = x[c];
+                self.state[base + state_len - 1] = xc;
             }
         }
         Ok(out)

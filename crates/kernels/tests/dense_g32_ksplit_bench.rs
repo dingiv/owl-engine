@@ -76,6 +76,7 @@ fn cpu_ref(
     y
 }
 
+#[allow(clippy::too_many_arguments)] // 探针参数显式展开几何/计时配置
 fn run_ksplit(
     ctx: &Arc<CudaContext>,
     stream: &Arc<cudarc::driver::CudaStream>,
@@ -97,8 +98,8 @@ fn run_ksplit(
     let mut d_s = unsafe { stream.alloc::<u16>(s.len()) }.unwrap();
     let mut d_z = unsafe { stream.alloc::<u32>(z.len()) }.unwrap();
     let mut d_x = unsafe { stream.alloc::<u16>(x.len()) }.unwrap();
-    let mut d_p = unsafe { stream.alloc::<f32>(ksplit * m * rows) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(m * rows) }.unwrap();
+    let d_p = unsafe { stream.alloc::<f32>(ksplit * m * rows) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(m * rows) }.unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&s, &mut d_s).unwrap();
     stream.memcpy_htod(&z, &mut d_z).unwrap();
@@ -188,7 +189,7 @@ fn dense_g32_ksplit_parity() {
     ctx.bind_to_thread().expect("bind");
     let stream = ctx.default_stream();
     let (rows, cols, m, ksplit) = (64usize, 2048usize, 5usize, 4usize);
-    let groups = cols / 32;
+    let _groups = cols / 32;
     let w = mk_w(rows, cols, 0x0BB6_7AE1);
     let s = mk_s(rows, cols);
     let z = mk_z(rows, cols);

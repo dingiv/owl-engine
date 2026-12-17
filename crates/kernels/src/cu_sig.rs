@@ -105,7 +105,9 @@ pub fn cu_params_of(src: &str, name: &str) -> Option<(String, &'static str)> {
     // 名字面核分支把属性的括号当成形参起点（实测解析出
     // `["__launch_bounds__(GUD_THREADS"]`）。这里统一抹平 ⇒ 各分支看到同一形态。
     while let Some(i) = clean.find("__launch_bounds__") {
-        let Some(op) = clean[i..].find('(').map(|d| i + d) else { break };
+        let Some(op) = clean[i..].find('(').map(|d| i + d) else {
+            break;
+        };
         let mut depth = 0usize;
         let mut end = None;
         for (d, c) in clean[op..].char_indices() {

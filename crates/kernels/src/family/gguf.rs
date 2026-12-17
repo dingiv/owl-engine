@@ -811,9 +811,7 @@ pub const fn mmq2_ok(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
 /// （实测 `GGUF_TILE_MIN_M=2` 让 round 12.21 → 12.98 ms，已回滚）。
 /// ⇒ 只在"权重够大（≥ 64 M 元素）且 grid 够宽"时才放 m=2 进 mmq2。
 pub const fn mmq2_ok_any_m(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
-    mmq2_entry_for(ty, m).is_some()
-        && n.is_multiple_of(mmq2_i(m))
-        && k.is_multiple_of(MMQ2_QK)
+    mmq2_entry_for(ty, m).is_some() && n.is_multiple_of(mmq2_i(m)) && k.is_multiple_of(MMQ2_QK)
 }
 
 /// **激活缓冲的补齐行数**(`m_pad = ceil(m/J)·J`;2026-10-21 修越界)。
@@ -921,7 +919,10 @@ pub const MMQ2_MM_Q6K_J8: &str = "owl_mmq2_mmx_q6k_j8";
 /// （2026-12-13 实测：grid.x 按 max_n 铺 ⇒ memcheck 报 0x60 处越界写）。
 pub fn mmq2_mm_geom(n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
     let gx = n.div_ceil(mmq2_i(m)).max(1) as u32;
-    ((gx, 1, n_mats.max(1) as u32), (32, (mmq2_threads(m) / 32) as u32, 1))
+    (
+        (gx, 1, n_mats.max(1) as u32),
+        (32, (mmq2_threads(m) / 32) as u32, 1),
+    )
 }
 
 /// 多矩阵发所需的**静态表**（`ids` + `bounds`），与 `(n_mats, m)` 绑定。
@@ -1021,7 +1022,11 @@ pub const fn mmq2_grp4h_entry_for(ty: GgmlTy) -> Option<&'static str> {
 }
 
 /// 异构组批几何：`grid=(ceil(max_n/I), 1, N)`；空 CTA 由核内 `it*I >= n_z` 退场。
-pub fn mmq2_grp4h_geom(max_n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
+pub fn mmq2_grp4h_geom(
+    max_n: usize,
+    m: usize,
+    n_mats: usize,
+) -> ((u32, u32, u32), (u32, u32, u32)) {
     let gx = max_n.div_ceil(mmq2_i(m)).max(1) as u32;
     (
         (gx, 1, n_mats.max(1) as u32),
@@ -1031,7 +1036,8 @@ pub fn mmq2_grp4h_geom(max_n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32
 
 /// 异构组批准入：每张 `n_z % I == 0`、`k % 128 == 0`、`m ≤ J`、`N ∈ 2..=4`、同型。
 pub const fn mmq2_grp4h_ok(ty: GgmlTy, m: usize, k: usize, ns: &[usize]) -> bool {
-    if mmq2_grp4h_entry_for(ty).is_none() || m < 1 || m > MMQ2_TINY_J || !k.is_multiple_of(MMQ2_QK) {
+    if mmq2_grp4h_entry_for(ty).is_none() || m < 1 || m > MMQ2_TINY_J || !k.is_multiple_of(MMQ2_QK)
+    {
         return false;
     }
     if ns.len() < 2 || ns.len() > 4 {
@@ -1142,7 +1148,7 @@ pub const fn mmq2_j_for(ty: GgmlTy, m: usize) -> usize {
 
 /// **激活量化的几何**:`grid = (n_tokens, ceil(k/(4·BLK)), 1)`、`block = (BLK,1,1)`
 pub fn mmq2_quant_geom(m: usize, k: usize) -> ((u32, u32, u32), (u32, u32, u32)) {
-    const BLK: usize = 128;  // 与 `gguf_mmq2.cu::BLK` 同步（256 档实测无收益）
+    const BLK: usize = 128; // 与 `gguf_mmq2.cu::BLK` 同步（256 档实测无收益）
     let gy = k.div_ceil(4 * BLK).max(1) as u32;
     // 行向 = **m_pad**(尾行写零;见 `mmq2_xq_tokens`)
     ((mmq2_xq_tokens(m).max(1) as u32, gy, 1), (BLK as u32, 1, 1))
@@ -1874,7 +1880,10 @@ mod tests {
             assert_eq!(ids.len(), nm * m);
             // 几何：tile 数按 n/ I，z 轴 = 矩阵数
             let ((gx, gy, gz), (bx, _, _)) = mmq2_mm_geom(512, m, nm);
-            assert_eq!((gx, gy, gz), (512u32.div_ceil(mmq2_i(m) as u32), 1, nm as u32));
+            assert_eq!(
+                (gx, gy, gz),
+                (512u32.div_ceil(mmq2_i(m) as u32), 1, nm as u32)
+            );
             assert_eq!(bx, 32);
         }
     }
@@ -1906,9 +1915,15 @@ mod tests {
         }
         // 准入：组内 m ≤ J(8)、n % I == 0、k % 128 == 0、N ∈ {2,4}
         assert!(mmq2_grp_ok(GgmlTy::Q8_0, 4, 512, 2048, 2));
-        assert!(!mmq2_grp_ok(GgmlTy::Q8_0, 9, 512, 2048, 2), "m > J 会漏算（grid.y = 1）");
+        assert!(
+            !mmq2_grp_ok(GgmlTy::Q8_0, 9, 512, 2048, 2),
+            "m > J 会漏算（grid.y = 1）"
+        );
         assert!(!mmq2_grp_ok(GgmlTy::Q8_0, 4, 520, 2048, 2), "n 必须整除 I");
-        assert!(!mmq2_grp_ok(GgmlTy::Q8_0, 4, 512, 1600, 2), "k 必须整除 128");
+        assert!(
+            !mmq2_grp_ok(GgmlTy::Q8_0, 4, 512, 1600, 2),
+            "k 必须整除 128"
+        );
         assert!(!mmq2_grp_ok(GgmlTy::Q4K, 4, 512, 2048, 2));
         assert_eq!(mmq2_grp_rows(4, 2), 8);
         assert_eq!(mmq2_grp_rows(4, 4), 16);

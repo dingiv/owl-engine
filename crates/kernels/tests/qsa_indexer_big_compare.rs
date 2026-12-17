@@ -27,7 +27,6 @@ const GB: usize = BUDGET / COMPRESS;
 const STATES: usize = 32;
 const BLOCKS: usize = 64;
 const GMAX: usize = BLOCKS * STATES; // 2048
-const POS: i32 = (GMAX * COMPRESS - 1) as i32;
 
 fn compile(ctx: &Arc<CudaContext>) -> (CudaFunction, CudaFunction, CudaFunction) {
     let src = include_str!("../cu/attn/qsa_indexer.cu");
@@ -136,7 +135,7 @@ fn launch_split(
     let (ctrp, _) = ctr.device_ptr(stream);
     let (op, _) = out.device_ptr(stream);
     let (vp, _) = val.device_ptr(stream);
-    let splits = ((64 / T).min(10)).max(1) as u32;
+    let splits = (64 / T).clamp(1, 10) as u32;
     unsafe {
         stream
             .launch_builder(f)

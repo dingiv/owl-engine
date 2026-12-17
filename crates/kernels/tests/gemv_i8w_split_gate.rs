@@ -80,8 +80,18 @@ fn mk_x(tokens: usize, cols: usize) -> Vec<u16> {
 }
 
 /// **host f64 参考**（与核同语义：`y[t,r] = scale[r] · Σ (int8)w·x`；末次 f16 舍入）
-fn cpu_ref(w: &[u8], scale: &[f32], x: &[u16], rows: usize, cols: usize, tokens: usize) -> Vec<f32> {
-    let xf: Vec<f32> = x.iter().map(|b| half::f16::from_bits(*b).to_f32()).collect();
+fn cpu_ref(
+    w: &[u8],
+    scale: &[f32],
+    x: &[u16],
+    rows: usize,
+    cols: usize,
+    tokens: usize,
+) -> Vec<f32> {
+    let xf: Vec<f32> = x
+        .iter()
+        .map(|b| half::f16::from_bits(*b).to_f32())
+        .collect();
     let mut y = vec![0f32; tokens * rows];
     for t in 0..tokens {
         for r in 0..rows {
@@ -122,8 +132,13 @@ fn split_entry(dtype: &str, wpr: u32, nt: u32) -> String {
 }
 
 /// 一档：跑 old + split，出三条判据。
-fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: usize, cols: usize, tokens: usize) {
-
+fn case(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<cudarc::driver::CudaStream>,
+    rows: usize,
+    cols: usize,
+    tokens: usize,
+) {
     let w = mk_w(rows, cols);
     let scale = mk_scale(rows);
     let x = mk_x(tokens, cols);
@@ -132,14 +147,14 @@ fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: 
     let mut d_w = unsafe { stream.alloc::<u8>(rows * cols) }.unwrap();
     let mut d_s = unsafe { stream.alloc::<f32>(rows) }.unwrap();
     let mut d_x = unsafe { stream.alloc::<u16>(tokens * cols) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(tokens * rows) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(tokens * rows) }.unwrap();
     stream.memcpy_htod(&w, &mut d_w).unwrap();
     stream.memcpy_htod(&scale, &mut d_s).unwrap();
     stream.memcpy_htod(&x, &mut d_x).unwrap();
-    let (wp, _) = d_w.device_ptr(&stream);
-    let (sp, _) = d_s.device_ptr(&stream);
-    let (xp, _) = d_x.device_ptr(&stream);
-    let (yp, _) = d_y.device_ptr(&stream);
+    let (wp, _) = d_w.device_ptr(stream);
+    let (sp, _) = d_s.device_ptr(stream);
+    let (xp, _) = d_x.device_ptr(stream);
+    let (yp, _) = d_y.device_ptr(stream);
     let (rows_i, cols_i, tok_i) = (rows as i32, cols as i32, tokens as i32);
     let max_ref = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1e-6);
 
@@ -187,8 +202,8 @@ fn case(ctx: &Arc<CudaContext>, stream: &Arc<cudarc::driver::CudaStream>, rows: 
     let (gx, gy, wpr, nt, smem) = split_geom(rows, cols, tokens);
     let entry = split_entry("f16", wpr, nt);
     let f_new = compile(ctx, SRC_NEW, &entry);
-    let mut d_y2 = unsafe { stream.alloc::<u16>(tokens * rows) }.unwrap();
-    let (yp2, _) = d_y2.device_ptr(&stream);
+    let d_y2 = unsafe { stream.alloc::<u16>(tokens * rows) }.unwrap();
+    let (yp2, _) = d_y2.device_ptr(stream);
     let fire_new = || unsafe {
         stream
             .launch_builder(&f_new)
@@ -309,7 +324,7 @@ fn gemv_i8w_prefix_cap_bit_identical() {
         let f = compile(&ctx, SRC_NEW, &split_entry("f16", wpr, nt));
 
         let run = |rows_run: usize| -> Vec<u16> {
-            let mut d_y = unsafe { stream.alloc::<u16>(rows_run) }.unwrap();
+            let d_y = unsafe { stream.alloc::<u16>(rows_run) }.unwrap();
             let (yp, _) = d_y.device_ptr(&stream);
             let rows_i = rows_run as i32;
             unsafe {
@@ -323,11 +338,7 @@ fn gemv_i8w_prefix_cap_bit_identical() {
                     .arg(&n_one)
                     .arg(&yp)
                     .launch(LaunchConfig {
-                        grid_dim: (
-                            rows_run.div_ceil(4 / wpr as usize) as u32,
-                            1,
-                            1,
-                        ),
+                        grid_dim: (rows_run.div_ceil(4 / wpr as usize) as u32, 1, 1),
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: smem,
                     })
@@ -360,7 +371,10 @@ fn gemv_i8w_prefix_cap_bit_identical() {
             "  rows {rows} → {cap}（{}% 行字节）: 前 {cap} 行 bit 差 {bits}，非零 {nonzero}/{cap}",
             100 * cap / rows
         );
-        assert_eq!(bits, 0, "cap={cap}: 前缀行必须逐位同（grid 只影响行数，不影响行内求和）");
+        assert_eq!(
+            bits, 0,
+            "cap={cap}: 前缀行必须逐位同（grid 只影响行数，不影响行内求和）"
+        );
         assert!(nonzero > cap / 2, "cap={cap}: 输出几乎全零（空跑？）");
     }
 }

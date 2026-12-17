@@ -281,6 +281,7 @@ impl Attention {
     }
 
     /// 带 sliding 窗口 + qk-norm 开关的构造（Spark 用 false）
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub fn new_with_window_qk<'a>(
         hq: usize,
         hkv: usize,
@@ -1527,12 +1528,12 @@ impl Attention {
     }
 
     /// `owl_int8_decode_pth{2,4}_pc_split` 的 `base_pos` 标量：**verify 口径必须为负**
-/// （内核按符号区分 `>=0` 的 causal prefill 与 `<0` 的逐行 `kv_lens`）。
-/// 这个值曾被错传成 `self.window`（full-attn 层 = 0 ⇒ 切 causal ⇒ 草稿行只看到
-/// 「行号+1」个 token，输出连贯但答非所问）。名字化以免再被当成窗口。
-const INT8_VERIFY_BASE_POS: i32 = -1;
+    /// （内核按符号区分 `>=0` 的 causal prefill 与 `<0` 的逐行 `kv_lens`）。
+    /// 这个值曾被错传成 `self.window`（full-attn 层 = 0 ⇒ 切 causal ⇒ 草稿行只看到
+    /// 「行号+1」个 token，输出连贯但答非所问）。名字化以免再被当成窗口。
+    const INT8_VERIFY_BASE_POS: i32 = -1;
 
-/// **INT8 verify**:T=depth+1 个伪序列，每行独立 kv_lens/bt8 行。
+    /// **INT8 verify**:T=depth+1 个伪序列，每行独立 kv_lens/bt8 行。
     ///
     /// Q/K 走与 no-spec decode 相同的 NormRope→QuantInt8/K0 writer；V 逐 token
     /// 串行 append（同一页的低/高字节是 read-modify-write，并行 launch 会丢字节，

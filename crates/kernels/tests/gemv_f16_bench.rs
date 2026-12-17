@@ -67,7 +67,7 @@ fn gemv_f16_matches_host() {
 
         let mut dx = unsafe { stream.alloc::<u16>(m * K) }.unwrap();
         let mut dw = unsafe { stream.alloc::<u16>(N * K) }.unwrap();
-        let mut dy = unsafe { stream.alloc::<u16>(m * N) }.unwrap();
+        let dy = unsafe { stream.alloc::<u16>(m * N) }.unwrap();
         stream.memcpy_htod(&x, &mut dx).unwrap();
         stream.memcpy_htod(&w, &mut dw).unwrap();
         let (xp, _) = dx.device_ptr(&stream);

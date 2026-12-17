@@ -12,8 +12,6 @@
 //!
 //! 这条门用**哨兵值**钉住"默认实现必须被转发"：谁再漏，就红在这里。
 
-use std::future::Future;
-
 use owl_iface::command::{BatchOutcome, Command, Outcome};
 use owl_iface::contract::{DeviceClient, ModelError};
 use owl_iface::handle::DeviceHandle;
@@ -27,23 +25,20 @@ impl DeviceClient for SentinelFace {
         Some(format!("sentinel:{top}"))
     }
 
-    fn exec(&mut self, _cmd: Command) -> impl Future<Output = Result<Outcome, ModelError>> + Send {
-        async { Err(ModelError::Msg("哨兵后端: exec 不该被调用".into())) }
+    async fn exec(&mut self, _cmd: Command) -> Result<Outcome, ModelError> {
+        Err(ModelError::Msg("哨兵后端: exec 不该被调用".into()))
     }
 
-    fn exec_batch(
-        &mut self,
-        _cmds: Vec<Command>,
-    ) -> impl Future<Output = Result<BatchOutcome, ModelError>> + Send {
-        async { Err(ModelError::Msg("哨兵后端: exec_batch 不该被调用".into())) }
+    async fn exec_batch(&mut self, _cmds: Vec<Command>) -> Result<BatchOutcome, ModelError> {
+        Err(ModelError::Msg("哨兵后端: exec_batch 不该被调用".into()))
     }
 
     fn queue(&mut self, _cmd: Command) -> Result<usize, ModelError> {
         Err(ModelError::Msg("哨兵后端: queue 不该被调用".into()))
     }
 
-    fn flush(&mut self) -> impl Future<Output = Result<BatchOutcome, ModelError>> + Send {
-        async { Err(ModelError::Msg("哨兵后端: flush 不该被调用".into())) }
+    async fn flush(&mut self) -> Result<BatchOutcome, ModelError> {
+        Err(ModelError::Msg("哨兵后端: flush 不该被调用".into()))
     }
 }
 

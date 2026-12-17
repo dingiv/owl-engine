@@ -152,6 +152,7 @@ mod tests {
 
 /// QSA indexer：4-token group 压缩（raw K → mean → zero-centered RMSNorm →
 /// group 首 token partial RoPE）。输出 `group_keys [G,D]` F32。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub fn compress_groups(
     k: &TensorOps,
     w: &TensorOps,
@@ -170,7 +171,7 @@ pub fn compress_groups(
             format!("QSA compress: T={t} 必须 >=4（至少一个完整 group）"),
         );
     }
-    if r == 0 || r > d || r % 2 != 0 {
+    if r == 0 || r > d || !r.is_multiple_of(2) {
         return TensorOps::poisoned(
             Dtype::F32,
             shape,
@@ -242,6 +243,7 @@ pub fn compress_groups(
 /// **消费纪律**：后续 sparse attention 必须同时依赖 `selection` 与 `valid`
 /// （两件都作为 parent），否则图拓扑只保证 scratch 分配、不保证 select 核
 /// 已执行。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub fn indexer_select(
     q: &TensorOps,
     group_keys: &TensorOps,
@@ -264,7 +266,7 @@ pub fn indexer_select(
     if t == 0 || g == 0 || hq == 0 || d == 0 || compress == 0 {
         return bad("QSA select: T/G/Hq/D/compress 必须 > 0".into());
     }
-    if budget == 0 || budget % compress != 0 || w != budget + compress - 1 {
+    if budget == 0 || !budget.is_multiple_of(compress) || w != budget + compress - 1 {
         return bad(format!(
             "QSA select: budget={budget} compress={compress} W={w}（需 W=budget+compress-1 且整除）"
         ));
@@ -369,7 +371,7 @@ pub fn rope_tables(
             TensorOps::poisoned(Dtype::F16, vec![t, r], detail),
         )
     };
-    if t == 0 || r == 0 || r % 2 != 0 {
+    if t == 0 || r == 0 || !r.is_multiple_of(2) {
         return bad(format!("QSA rope_tables: T={t}/R={r} 非法"));
     }
     if cos_half.shape().len() != 2
@@ -976,7 +978,7 @@ pub fn sparse_attention_paged(
         || ks[1] != hkv
         || ks[2] * x != d
         || x == 0
-        || d % x != 0
+        || !d.is_multiple_of(x)
         || page == 0
     {
         return bad(format!(
@@ -1087,7 +1089,7 @@ pub fn sparse_attention_paged_int8(
             ));
         }
         let n = numel(x);
-        if n == 0 || n % row_elems != 0 {
+        if n == 0 || !n.is_multiple_of(row_elems) {
             return bad(format!(
                 "QSA paged attention int8: {name} 元素数 {} 不是页几何 {row_elems} 的整数倍",
                 n
@@ -1192,7 +1194,7 @@ pub fn sparse_attention_paged_int8_chunk(
     // （`qsa_chunk_attn_bench` 以 T=8 对 warp 核逐 bit 对拍通过），旧门钉 T==1
     // 与派发器的 `t <= 8` 互相矛盾 ⇒ T=5 的 verify 档整轮毒化（装配期报
     // "sparse_attention_paged 声明毒化"）。多行上限与派发器一致。
-    if t == 0 || t > QSA_CHUNK_MAX_T || hq % hkv != 0 || d != 256 || w == 0 || hq / hkv > 8 {
+    if t == 0 || t > QSA_CHUNK_MAX_T || !hq.is_multiple_of(hkv) || d != 256 || w == 0 || hq / hkv > 8 {
         return bad(format!(
             "QSA chunk 核几何非法：T={t}（接 1..={QSA_CHUNK_MAX_T}）Hq={hq} Hkv={hkv} D={d} W={w}"
         ));
@@ -1237,7 +1239,6 @@ pub fn sparse_attention_paged_int8_chunk(
         .with_shape(Dtype::F16, vec![t, hq, d])
 }
 
-
 /// **chunk int8 注意力是否可用的唯一判据**（2026-12-14）。
 ///
 /// 调用点（`qwen4_qsa.rs`）用它决定「gate 要不要打包直读」，派发器用它决定
@@ -1249,7 +1250,7 @@ pub(crate) fn chunk_eligible(quant: KvQuant, t: usize, hq: usize, hkv: usize, d:
         && t <= QSA_CHUNK_MAX_T
         && d == 256
         && hkv > 0
-        && hq % hkv == 0
+        && hq.is_multiple_of(hkv)
         && hq / hkv <= 8
 }
 
@@ -1289,7 +1290,7 @@ pub fn sparse_attention_paged_fp8_chunk(
     max_pages: usize,
 ) -> TensorOps {
     let bad = |m: String| TensorOps::poisoned(Dtype::F16, vec![t, hq, d], m);
-    if t == 0 || hq % hkv != 0 || hq / hkv > 8 || d != 256 || w == 0 {
+    if t == 0 || !hq.is_multiple_of(hkv) || hq / hkv > 8 || d != 256 || w == 0 {
         return bad(format!(
             "QSA fp8 chunk 几何非法：T={t}（接 1..=8）Hq={hq} Hkv={hkv} D={d} W={w}"
         ));
@@ -1304,7 +1305,7 @@ pub fn sparse_attention_paged_fp8_chunk(
             ));
         }
         let bytes = numel(x) * 4;
-        if bytes == 0 || bytes % page_bytes != 0 {
+        if bytes == 0 || !bytes.is_multiple_of(page_bytes) {
             return bad(format!(
                 "QSA fp8 chunk: {name} 字节数 {bytes} 不是页几何 {page_bytes} 的整数倍"
             ));
@@ -1481,7 +1482,7 @@ pub fn sparse_attention_paged_fp8(
             ));
         }
         let bytes = numel(x) * 4;
-        if bytes == 0 || bytes % page_bytes != 0 {
+        if bytes == 0 || !bytes.is_multiple_of(page_bytes) {
             return bad(format!(
                 "QSA paged attention fp8: {name} 字节数 {bytes} 不是页几何 {page_bytes} 的整数倍"
             ));
@@ -1652,8 +1653,8 @@ pub fn sparse_attention_paged_auto(
             // ⇒ 条件钉 G==4，Qwen4 走原 warp 核；split-K 的真正价值在长 selection。
             // **T=1 decode 走按 cell 分块的核**（2026-12-08）：一次 K/V 供 G 头，
             // vis 128→2048 恒定 68 µs（warp 核 95→191）。多行/prefill 仍走 warp 核。
-            Some(planes) if t <= QSA_CHUNK_MAX_T && hq % hkv == 0 && hq / hkv <= 8 && d == 256 => {
-                return sparse_attention_paged_int8_chunk(
+            Some(planes) if t <= QSA_CHUNK_MAX_T && hq.is_multiple_of(hkv) && hq / hkv <= 8 && d == 256 => {
+                sparse_attention_paged_int8_chunk(
                     q,
                     k,
                     &planes.k_scale,
@@ -1676,9 +1677,9 @@ pub fn sparse_attention_paged_auto(
                     w,
                     page,
                     block_table.shape().get(1).copied().unwrap_or(0),
-                );
+                )
             }
-            Some(planes) if t <= 8 && hq % hkv == 0 && hq / hkv == 4 => {
+            Some(planes) if t <= 8 && hq.is_multiple_of(hkv) && hq / hkv == 4 => {
                 let g = hq / hkv;
                 let splits = 8usize;
                 let chunk = w.div_ceil(splits);
@@ -1790,7 +1791,7 @@ pub fn sparse_attention_paged_auto(
             ),
         },
         KvQuant::Fp8E4M3 => {
-            if t <= 8 && d == 256 && hq % hkv == 0 && hq / hkv <= 8 {
+            if t <= 8 && d == 256 && hq.is_multiple_of(hkv) && hq / hkv <= 8 {
                 return sparse_attention_paged_fp8_chunk(
                     q,
                     k,

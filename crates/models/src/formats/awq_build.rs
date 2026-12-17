@@ -20,7 +20,7 @@ use crate::formats::util::{bf16_par, f16_par, i32s_le_bytes, i32s_par, u16s_le_b
 use crate::module::Taken;
 use owl_kernels::family::marlin::repack::{
     marlin_fused_indices, marlin_scales_index, marlin_scales_index_a8, pack_marlin_b_fused,
-    pack_marlin_b_gather_into, pack_marlin_s_idx, pack_marlin_z, unpack_zp_ct,
+    pack_marlin_b_gather_into, pack_marlin_z, unpack_zp_ct,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -493,8 +493,8 @@ impl AwqSource {
     fn packed_words(
         &self,
         base: &str,
-        out: usize,
-        k: usize,
+        _out: usize,
+        _k: usize,
         form: &QuantForm<'_>,
     ) -> Taken<Vec<i32>> {
         match form {
@@ -572,7 +572,11 @@ impl AwqSource {
             Arc::from(sc.clone().into_boxed_slice()),
             sc.len(),
         ));
-        inserts.push((format!("{base}.w4_g32_zp"), Arc::from(zp_bytes.clone().into_boxed_slice()), zp_bytes.len()));
+        inserts.push((
+            format!("{base}.w4_g32_zp"),
+            Arc::from(zp_bytes.clone().into_boxed_slice()),
+            zp_bytes.len(),
+        ));
     }
 
     /// 读一件**已成型**的派生件（调用方必须已 [`Self::ensure_rtn`]）。
@@ -1364,7 +1368,7 @@ pub(crate) fn rtn_g32_sym_bundle(
             )))
         }
     };
-    if k % 32 != 0 {
+    if !k.is_multiple_of(32) {
         return Err(ModelError::Msg(format!(
             "RTN: k={k} 不是 32 的整倍（g32 分组失守）"
         )));
@@ -1378,20 +1382,12 @@ pub(crate) fn rtn_g32_sym_bundle(
     }
     // 三种源 dtype 各一份单态化体（不在逐元素热路上分支）
     match dt {
-        safetensors::Dtype::BF16 => Ok(rtn_bundle_body(
-            wb,
-            out,
-            k,
-            want_nibbles,
-            |o| f32::from_bits((u16::from_le_bytes([wb[o], wb[o + 1]]) as u32) << 16),
-        )),
-        safetensors::Dtype::F16 => Ok(rtn_bundle_body(
-            wb,
-            out,
-            k,
-            want_nibbles,
-            |o| half::f16::from_le_bytes([wb[o], wb[o + 1]]).to_f32(),
-        )),
+        safetensors::Dtype::BF16 => Ok(rtn_bundle_body(wb, out, k, want_nibbles, |o| {
+            f32::from_bits((u16::from_le_bytes([wb[o], wb[o + 1]]) as u32) << 16)
+        })),
+        safetensors::Dtype::F16 => Ok(rtn_bundle_body(wb, out, k, want_nibbles, |o| {
+            half::f16::from_le_bytes([wb[o], wb[o + 1]]).to_f32()
+        })),
         _ => Ok(rtn_bundle_body(wb, out, k, want_nibbles, |o| {
             f32::from_le_bytes([wb[o], wb[o + 1], wb[o + 2], wb[o + 3]])
         })),
@@ -1417,13 +1413,10 @@ where
     let elem = if wb.len() == out * k * 4 { 4 } else { 2 };
     let groups = k / 32;
     let word_bytes = k / 8 * 4; // 一行的 ct 词字节数
-    // 行内体：三段拆开写，让编译器能把「除+round+clamp」向量化。
-    // 合成一个 j 循环时（旧写法）`nrow` 的可选写入 + 装词分支会挡住向量化，
-    // 实测 16.7M 元素的键 10.8 ms（≈12 G 元素/s，远低于本机 SIMD 能力）。
-    let row_body = |o: usize,
-                    prow: &mut [u8],
-                    srow: &mut [u8],
-                    mut nrow: Option<&mut [u8]>| {
+                                // 行内体：三段拆开写，让编译器能把「除+round+clamp」向量化。
+                                // 合成一个 j 循环时（旧写法）`nrow` 的可选写入 + 装词分支会挡住向量化，
+                                // 实测 16.7M 元素的键 10.8 ms（≈12 G 元素/s，远低于本机 SIMD 能力）。
+    let row_body = |o: usize, prow: &mut [u8], srow: &mut [u8], mut nrow: Option<&mut [u8]>| {
         let base = o * k * elem;
         let mut buf = [0f32; 32];
         let mut qbuf = [0u8; 32];
@@ -1789,7 +1782,11 @@ mod rtn_bundle_tests {
                 "ct 词 (out={out}, k={k})"
             );
             assert_eq!(bundle.scales_f16, want_scales, "scales (out={out}, k={k})");
-            assert_eq!(nibs.expect("nibbles"), nib, "nibble 数组 (out={out}, k={k})");
+            assert_eq!(
+                nibs.expect("nibbles"),
+                nib,
+                "nibble 数组 (out={out}, k={k})"
+            );
 
             // 不带 nibble 的档必须给出同样的两件
             let (bare, none) =
@@ -1813,8 +1810,12 @@ mod rtn_bundle_tests {
             .collect();
         let w_f32 = f16_par(&f16b);
         let s_f32 = rtn_g32_sym_scales(&w_f32, out, k);
-        let want_scales =
-            u16s_le_bytes(&s_f32.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect::<Vec<u16>>());
+        let want_scales = u16s_le_bytes(
+            &s_f32
+                .iter()
+                .map(|v| half::f16::from_f32(*v).to_bits())
+                .collect::<Vec<u16>>(),
+        );
         let nib = rtn_g32_sym_packed(&w_f32, out, k);
         let mut want_packed = vec![0i32; out * (k / 8)];
         for (idx, &n) in nib.iter().enumerate() {
@@ -1822,7 +1823,11 @@ mod rtn_bundle_tests {
         }
         let (bundle, _) =
             rtn_g32_sym_bundle(&f16b, safetensors::Dtype::F16, out, k, false).expect("bundle");
-        assert_eq!(bundle.packed_ct, i32s_le_bytes(&want_packed), "f16 源 ct 词");
+        assert_eq!(
+            bundle.packed_ct,
+            i32s_le_bytes(&want_packed),
+            "f16 源 ct 词"
+        );
         assert_eq!(bundle.scales_f16, want_scales, "f16 源 scales");
     }
 
@@ -1831,6 +1836,9 @@ mod rtn_bundle_tests {
     fn bundle_rejects_wrong_source_len() {
         let err = rtn_g32_sym_bundle(&[0u8; 10], safetensors::Dtype::BF16, 4, 64, false)
             .expect_err("错长源必须拒");
-        assert!(format!("{err}").contains("源"), "错误信息要点名源长度:{err}");
+        assert!(
+            format!("{err}").contains("源"),
+            "错误信息要点名源长度:{err}"
+        );
     }
 }

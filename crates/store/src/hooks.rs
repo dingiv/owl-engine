@@ -132,7 +132,6 @@ pub enum Sink {
     Drop,
 }
 
-
 /// "谁该离开"的一条(**两个账域同一种票**,§30.1)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictOut {
@@ -299,11 +298,21 @@ pub fn plan_capacity(
     protect_snaps: &[SnapKey],
     room: Room,
 ) -> StoreResult<Verdict> {
-    plan_capacity_scoped(kv, state, policy, need, protect_chains, protect_snaps, &[], room)
+    plan_capacity_scoped(
+        kv,
+        state,
+        policy,
+        need,
+        protect_chains,
+        protect_snaps,
+        &[],
+        room,
+    )
 }
 
 /// **唯一生产入口**。`active_sessions` 仅保留调用面兼容；不在淘汰层按
 /// 会话整包硬排除（见 `order_candidates_scoped`）。
+#[allow(clippy::too_many_arguments)] // 账本规划入口显式列出保护面/容量面参数
 pub fn plan_capacity_scoped(
     kv: &KvBlockStore,
     state: &StateStore,
@@ -315,11 +324,38 @@ pub fn plan_capacity_scoped(
     room: Room,
 ) -> StoreResult<Verdict> {
     let mut v = if !room.host_enabled {
-        plan_gpu_only(kv, state, policy, need, protect_chains, protect_snaps, active_sessions, room)
+        plan_gpu_only(
+            kv,
+            state,
+            policy,
+            need,
+            protect_chains,
+            protect_snaps,
+            active_sessions,
+            room,
+        )
     } else if room.disk_enabled {
-        plan_gpu_host_disk(kv, state, policy, need, protect_chains, protect_snaps, active_sessions, room)
+        plan_gpu_host_disk(
+            kv,
+            state,
+            policy,
+            need,
+            protect_chains,
+            protect_snaps,
+            active_sessions,
+            room,
+        )
     } else {
-        plan_gpu_host(kv, state, policy, need, protect_chains, protect_snaps, active_sessions, room)
+        plan_gpu_host(
+            kv,
+            state,
+            policy,
+            need,
+            protect_chains,
+            protect_snaps,
+            active_sessions,
+            room,
+        )
     }?;
     // A6：同一 chain 只出一张票；设备面总量封顶 `缺口 + headroom`。
     // HostPressure 的 Disk 票不按设备槽预算截断（它搬的是宿主前缀）。
@@ -377,6 +413,7 @@ fn sanitize_kv_tickets(v: &mut Verdict, budget: Option<usize>) {
 /// 仍遵守统一淘汰序：KV 叶按会话冷热 + `EvictPolicy`，GDN 快照按
 /// `Transient → History → Tail`。整枝塌缩的 `span` 与本拍缺口封顶，
 /// 避免过度承诺。
+#[allow(clippy::too_many_arguments)] // 账本规划入口显式列出保护面/容量面参数
 pub fn plan_gpu_only(
     kv: &KvBlockStore,
     state: &StateStore,
@@ -496,6 +533,7 @@ pub fn plan_gpu_only(
 
 /// **双池档：GPU + Host。** 设备缺口先 `GPU → Host`；宿主也装不下时才
 /// `Drop`。磁盘层即使物理存在也不参与（`Room` 的盘槽被清零）。
+#[allow(clippy::too_many_arguments)] // 账本规划入口显式列出保护面/容量面参数
 pub fn plan_gpu_host(
     kv: &KvBlockStore,
     state: &StateStore,
@@ -510,7 +548,16 @@ pub fn plan_gpu_host(
     room.disk_enabled = false;
     room.disk_kv_slots = 0;
     room.disk_snap_slots = 0;
-    plan_gpu_host_disk(kv, state, policy, need, protect_chains, protect_snaps, active_sessions, room)
+    plan_gpu_host_disk(
+        kv,
+        state,
+        policy,
+        need,
+        protect_chains,
+        protect_snaps,
+        active_sessions,
+        room,
+    )
 }
 
 /// **三池档：GPU + Host + Disk。** 完整级联：
@@ -534,6 +581,7 @@ pub fn plan_gpu_host(
 ///
 /// `protect_chains` = 活跃 turn 的 KV 链 + 显式点名;`protect_snaps` = 点名保住的快照。
 /// 保护块带高权重（可 Host/Disk 降级）；Drop 由 `protected_tail_span` 截断。
+#[allow(clippy::too_many_arguments)] // 账本规划入口显式列出保护面/容量面参数
 pub fn plan_gpu_host_disk(
     kv: &KvBlockStore,
     state: &StateStore,
@@ -1670,7 +1718,8 @@ mod tests {
         let mut hot = cand(7, 1, 5, 1);
         hot.protect_weight = crate::policy::PROTECT_WEIGHT;
         let cold = cand(7, 2, 10, 2);
-        let order = order_candidates_scoped(policy.as_ref(), vec![hot, cold], &state, &[]).expect("出序");
+        let order =
+            order_candidates_scoped(policy.as_ref(), vec![hot, cold], &state, &[]).expect("出序");
         assert_eq!(order[0].chain, Some(ChainHash::new(2)), "普通缓存先走");
         assert_eq!(order[1].chain, Some(ChainHash::new(1)), "保护块排最后");
     }
@@ -1683,8 +1732,8 @@ mod tests {
         let mut protected = cand(7, 9, 5, 1);
         protected.protect_weight = crate::policy::PROTECT_WEIGHT;
         let normal = cand(9, 1, 10, 2);
-        let order =
-            order_candidates_scoped(policy.as_ref(), vec![protected, normal], &state, &[]).expect("出序");
+        let order = order_candidates_scoped(policy.as_ref(), vec![protected, normal], &state, &[])
+            .expect("出序");
         assert_eq!(order[0].session, 9, "普通会话先走");
         assert_eq!(order[1].session, 7, "受保护会话排后");
     }
@@ -1769,14 +1818,13 @@ mod tests {
         let active = cand(7, 10, 5, 1);
         let idle = cand(9, 10, 10, 2);
         let policy = EvictPolicyKind::Lru.build();
-        let order = order_candidates_scoped(
-            policy.as_ref(),
-            vec![active, idle],
-            &state,
-            &[7],
-        )
-        .expect("出序");
-        assert_eq!(order.len(), 2, "活跃会话的未保护 KV 候选不得被整包过滤: {order:?}");
+        let order = order_candidates_scoped(policy.as_ref(), vec![active, idle], &state, &[7])
+            .expect("出序");
+        assert_eq!(
+            order.len(),
+            2,
+            "活跃会话的未保护 KV 候选不得被整包过滤: {order:?}"
+        );
         assert_eq!(
             order[0].chain,
             Some(ChainHash::new(2)),
@@ -1816,15 +1864,15 @@ mod tests {
             crate::state::SnapRole::History,
         );
         let policy = EvictPolicyKind::Lru.build();
-        let order = order_snap_victims_scoped(
-            policy.as_ref(),
-            state.evict_candidates(&[]),
-            &state,
-            &[7],
-        )
-        .expect("出序");
+        let order =
+            order_snap_victims_scoped(policy.as_ref(), state.evict_candidates(&[]), &state, &[7])
+                .expect("出序");
         assert_eq!(order.len(), 2, "快照不该因活跃会话被整包过滤: {order:?}");
-        assert_eq!(order[0].snap, Some(active_key), "更冷的活跃会话 History 先走");
+        assert_eq!(
+            order[0].snap,
+            Some(active_key),
+            "更冷的活跃会话 History 先走"
+        );
         assert_eq!(order[1].snap, Some(idle_key));
     }
 
@@ -1873,12 +1921,8 @@ mod tests {
             crate::state::SnapRole::Tail,
         );
         let policy = EvictPolicyKind::Lru.build();
-        let order = order_snap_victims(
-            policy.as_ref(),
-            state.evict_candidates(&[]),
-            &state,
-        )
-        .expect("出序");
+        let order =
+            order_snap_victims(policy.as_ref(), state.evict_candidates(&[]), &state).expect("出序");
         assert_eq!(order[0].snap, Some(dense_b), "密集簇中心先于最老端点");
         let tail_idx = order
             .iter()
@@ -1902,14 +1946,12 @@ mod tests {
         let mut cold = cand(9, 20, 500, 3);
         cold.domain = ResourceDomain::State;
         cold.snap = Some(SnapKey::at_boundary(ChainHash::new(0x13)));
-        let order = order_snap_victims_scoped(
-            policy.as_ref(),
-            vec![hot_old, hot_new, cold],
-            &state,
-            &[],
-        )
-        .expect("出序");
-        assert_eq!(order[0].session, 9, "应先踢真正更冷的会话 9，而不是活跃/长会话 7");
+        let order =
+            order_snap_victims_scoped(policy.as_ref(), vec![hot_old, hot_new, cold], &state, &[])
+                .expect("出序");
+        assert_eq!(
+            order[0].session, 9,
+            "应先踢真正更冷的会话 9，而不是活跃/长会话 7"
+        );
     }
-
 }

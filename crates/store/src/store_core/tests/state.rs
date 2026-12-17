@@ -104,8 +104,22 @@ fn shared_host_snapshot_rekey_is_rejected_before_moving_content() {
     .expect("状态快照域布局");
     let old = SnapKey::at_boundary(ChainHash::new(0xDA));
     let new = SnapKey::at_boundary(ChainHash::new(0xDB));
-    r.snapshot.state.register_snap_owned(old, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
-    r.snapshot.state.register_snap_owned(old, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    r.snapshot.state.register_snap_owned(
+        old,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        7,
+        1,
+    );
+    r.snapshot.state.register_snap_owned(
+        old,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        8,
+        1,
+    );
     let buf = r.snapshot.host.acquire().expect("借缓冲");
     r.snapshot.host.put(old, buf).expect("驻留");
 
@@ -143,8 +157,22 @@ fn release_shared_snapshot_keeps_content_until_last_holder() {
     })
     .expect("状态快照域布局");
     let key = SnapKey::at_boundary(ChainHash::new(0xDC));
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        7,
+        1,
+    );
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        8,
+        1,
+    );
     let buf = r.snapshot.host.acquire().expect("借缓冲");
     r.snapshot.host.put(key, buf).expect("驻留");
 
@@ -181,7 +209,8 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     };
     // `slot=None` 的合成格必须真的落宿主，否则会被新的载体校验判成幽灵。
     for h in [hashes[3], hashes[4]] {
-        r.kv_blocks.host_put(h, crate::host::HostBlock::zeroed(BLOCK_BYTES))
+        r.kv_blocks
+            .host_put(h, crate::host::HostBlock::zeroed(BLOCK_BYTES))
             .expect("宿主驻留");
     }
     let recall = RecallHit {
@@ -276,7 +305,8 @@ fn reuse_face_trims_to_snapshot_boundary_and_keeps_tail_for_prefill() {
     // 旧逻辑只看 `state.locate().is_some()` ⇒ 会误判可复用，后续
     // `snap_ensure_resident` 再失败；这里必须同样裁到 0。
     let gs = ChainHash::new(0xD2);
-    r.kv_blocks.host_put(gs, crate::host::HostBlock::zeroed(BLOCK_BYTES))
+    r.kv_blocks
+        .host_put(gs, crate::host::HostBlock::zeroed(BLOCK_BYTES))
         .expect("KV 宿主驻留");
     r.snapshot.state.register_snap(
         SnapKey::at_boundary(gs),
@@ -350,7 +380,9 @@ fn rekey_snap_moves_host_content_without_copy() {
     r.snapshot
         .state
         .register_snap(h, BLOCK_BYTES, Tier::Host, SnapDurability::Durable);
-    assert!(!r.snapshot.rekey_snap(h, SnapKey::at_boundary(ChainHash::new(0xC2))));
+    assert!(!r
+        .snapshot
+        .rekey_snap(h, SnapKey::at_boundary(ChainHash::new(0xC2))));
     assert_eq!(
         r.snapshot.state.locate(h),
         Some(Tier::Host),
@@ -476,8 +508,22 @@ fn forced_drop_plan_ignores_soft_holders_and_commit_drops_them() {
     let mut r = core(1);
     let key = SnapKey::at_boundary(ChainHash::new(0xE1));
     // 两个共享 holder：普通计划必须拒。
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        7,
+        1,
+    );
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        8,
+        1,
+    );
     assert!(matches!(
         r.plan_drop_snap(key),
         Err(crate::error::StoreError::Busy(_))
@@ -501,8 +547,22 @@ fn forced_drop_plan_ignores_soft_holders_and_commit_drops_them() {
 fn plan_drop_snap_rejects_shared_and_invariant_reports_missing_host() {
     let mut r = core(1);
     let key = SnapKey::at_boundary(ChainHash::new(0xDE));
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 7, 1);
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Host, SnapDurability::Durable, 8, 1);
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        7,
+        1,
+    );
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Host,
+        SnapDurability::Durable,
+        8,
+        1,
+    );
     assert!(matches!(
         r.plan_drop_snap(key),
         Err(crate::error::StoreError::Busy(_))
@@ -544,7 +604,14 @@ fn soft_held_snapshot_prefers_host_then_drop_without_lower_tier() {
     })
     .expect("状态快照域布局");
     let key = SnapKey::at_boundary(ChainHash::new(0xAD));
-    r.snapshot.state.register_snap_owned(key, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable, 7, 1);
+    r.snapshot.state.register_snap_owned(
+        key,
+        BLOCK_BYTES,
+        Tier::Gpu,
+        SnapDurability::Durable,
+        7,
+        1,
+    );
     let v = r
         .plan_need(
             Need {
@@ -577,7 +644,14 @@ fn soft_held_snapshot_prefers_host_then_drop_without_lower_tier() {
     // 无宿主：单 Session 软 holder 允许 Drop（force 失效；engine 侧是软引用）。
     let mut r2 = core_no_host(1);
     let key2 = SnapKey::at_boundary(ChainHash::new(0xAE));
-    r2.snapshot.state.register_snap_owned(key2, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable, 7, 1);
+    r2.snapshot.state.register_snap_owned(
+        key2,
+        BLOCK_BYTES,
+        Tier::Gpu,
+        SnapDurability::Durable,
+        7,
+        1,
+    );
     let v2 = r2
         .plan_need(
             Need {
@@ -865,7 +939,8 @@ fn snap_kv_pair_queries_both_directions_and_reports_orphans() {
     let mut r = core(1);
     let tokens = toks(32);
     let mut table = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut table, tokens.len())
+    r.kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
         .expect("块表");
     r.kv_blocks.register_chain(&tokens, &table).expect("登记链");
     r.kv_blocks.release_table(&mut table).expect("归还");
@@ -921,7 +996,8 @@ fn snap_orphans_lists_unpaired_gpu_and_disk() {
     // ① 成对：真登记一条 KV 链（边界块进设备树）+ 快照在 Gpu 层 ⇒ 不是孤儿
     let tokens = toks(32);
     let mut table = Vec::new();
-    r.kv_blocks.ensure_for_len(&mut table, tokens.len())
+    r.kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
         .expect("块表");
     r.kv_blocks.register_chain(&tokens, &table).expect("登记链");
     r.kv_blocks.release_table(&mut table).expect("归还");
@@ -937,9 +1013,12 @@ fn snap_orphans_lists_unpaired_gpu_and_disk() {
         .register_snap(orphan_gpu, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
     // ③ 孤儿：边界不存在 + 快照在 Disk 层
     let orphan_disk = SnapKey::at_boundary(ChainHash::new(0x0BAD_0002));
-    r.snapshot
-        .state
-        .register_snap(orphan_disk, BLOCK_BYTES, Tier::Disk, SnapDurability::Durable);
+    r.snapshot.state.register_snap(
+        orphan_disk,
+        BLOCK_BYTES,
+        Tier::Disk,
+        SnapDurability::Durable,
+    );
 
     let mut got: Vec<(SnapKey, Tier)> = r.snap_orphans();
     got.sort_by_key(|(k, _)| format!("{k:?}"));
@@ -1006,8 +1085,13 @@ fn staged_snap_layout_accounts_both_stages() {
     assert_eq!(r.snapshot.stage_bytes(), None, "单段档不出两段诊断口");
     // 两段档：首段 BLOCK_BYTES + 末段 3/4 ⇒ 账 = 和（world = 1）。
     let far = BLOCK_BYTES / 4 * 3;
-    r.attach_snap_layout_staged(layout(2), far).expect("两段布局");
-    assert_eq!(r.snapshot.snap_bytes(), BLOCK_BYTES + far, "两段：一条 = 两段之和");
+    r.attach_snap_layout_staged(layout(2), far)
+        .expect("两段布局");
+    assert_eq!(
+        r.snapshot.snap_bytes(),
+        BLOCK_BYTES + far,
+        "两段：一条 = 两段之和"
+    );
     assert_eq!(
         r.snapshot.stage_bytes(),
         Some((BLOCK_BYTES, far)),

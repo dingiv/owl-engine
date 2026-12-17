@@ -224,7 +224,7 @@ pub fn layout_multi_delete(
     for (idx, &p) in survivors.iter().enumerate().take(target_pages) {
         if snap_pages.binary_search(&p).is_ok() {
             let cand = idx + 1;
-            if best.map_or(true, |(used, _)| cand > used) {
+            if best.is_none_or(|(used, _)| cand > used) {
                 best = Some((cand, p));
             }
         }
@@ -887,7 +887,7 @@ pub fn rebuild_after_delete(
 /// 同块多图用**可交换折叠**(与 span 顺序无关,幂等)。
 ///
 /// 返回空 = 全是纯文本块(调用方传 `&[]`,`hash_block` 走旧身份,零回归)。
-pub use owl_store::{block_tags, block_tags_pos};
+pub use owl_store::block_tags_pos;
 
 /// **可删图前的快照锚点**（2026-11-13，纯函数）。
 ///
@@ -1317,6 +1317,7 @@ pub fn positions_after_deletes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use owl_store::block_tags;
 
     const IMG: u32 = 1000;
     const VS: u32 = 1001;

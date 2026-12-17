@@ -1551,6 +1551,7 @@ where
 ///
 /// 为什么由调用方传：`EngineConfig` 不带 `[parallel]`（卡位/模式在服务层解析），
 /// 而 store 的块账必须知道“一条链跨几块设备池”（见 `BankPlan.stages`）。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub(crate) async fn into_running<D: DeviceClient>(
     cfg: EngineConfig,
     tokenizer: owl_models::tokenizer::Tokenizer,
@@ -2449,7 +2450,6 @@ pub(crate) struct VlmTowerGraph {
     pub(crate) px: owl_iface::contract::Bytes,
     /// 塔输出 `merged [rows/4, out_hidden]`（图的根块）
     pub(crate) out: owl_iface::contract::Bytes,
-    pub(crate) rows: usize,
 }
 
 /// 一条待编码的 DFlash2 tap 根块（只存根 + 重建视图所需的标量）。
@@ -3569,6 +3569,7 @@ impl TpPoolShare {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     mut face: DeviceHandle<D>,
     cfg: &mut EngineConfig,
@@ -4000,8 +4001,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // depth 上限由 `state::QWEN4_MTP_MAX_DEPTH` 钉死（核/图/页链的公共上限）。
     let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
         (spec.depth().max(1) + 1)
-            .min(crate::state::QWEN4_MTP_MAX_DEPTH + 1)
-            .max(3)
+            .clamp(3, crate::state::QWEN4_MTP_MAX_DEPTH + 1)
     } else {
         0
     };

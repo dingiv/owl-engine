@@ -50,6 +50,7 @@ fn compile(ctx: &Arc<CudaContext>, src: &str, entry: &str) -> CudaFunction {
 }
 
 /// 一个生产形状：跑两核、逐位对拍、各自计时。
+#[allow(clippy::too_many_arguments)] // benchmark 形状参数显式展开
 fn run_shape(
     ctx: &Arc<CudaContext>,
     f1: &CudaFunction,
@@ -121,7 +122,7 @@ fn run_shape(
 
     let (ni, ri, ci, gi, ei) = (n as i32, rows as i32, cols as i32, groups as i32, e as i32);
     let zero = 0i32;
-    let one = 1i32;
+    let _one = 1i32;
     let cfg1 = LaunchConfig {
         grid_dim: (rows.div_ceil(128) as u32, e as u32, 1),
         block_dim: (256, 1, 1),
@@ -132,7 +133,7 @@ fn run_shape(
         block_dim: (128, 1, 1),
         shared_mem_bytes: 0,
     };
-    let mut launch1 = |y: u64, sc: i32, gs: i32| unsafe {
+    let launch1 = |y: u64, sc: i32, gs: i32| unsafe {
         stream
             .launch_builder(f1)
             .arg(&ap)
@@ -154,7 +155,7 @@ fn run_shape(
             .launch(cfg1)
             .expect("v1 launch");
     };
-    let mut launch2 = |y: u64, sc: i32, gs: i32| unsafe {
+    let launch2 = |y: u64, sc: i32, gs: i32| unsafe {
         stream
             .launch_builder(f2)
             .arg(&ap)
@@ -176,8 +177,8 @@ fn run_shape(
             .launch(cfg2)
             .expect("v2 launch");
     };
-    launch1(y1p as u64, zero, zero);
-    launch2(y2p as u64, zero, zero);
+    launch1(y1p, zero, zero);
+    launch2(y2p, zero, zero);
     stream.synchronize().unwrap();
     let mut g1 = vec![0u16; n * rows];
     let mut g2 = vec![0u16; n * rows];
@@ -187,7 +188,7 @@ fn run_shape(
     let bad = g1.iter().zip(&g2).filter(|(a, b)| a != b).count();
 
     let time = |f: &CudaFunction, cfg: LaunchConfig, y: u64| -> f64 {
-        let mut lg = |yy: u64| unsafe {
+        let lg = |yy: u64| unsafe {
             stream
                 .launch_builder(f)
                 .arg(&ap)
@@ -228,15 +229,15 @@ fn run_shape(
     stream
         .memcpy_htod(&vec![0x7E00u16; n * rows], &mut d_y1)
         .unwrap();
-    launch2(y1p as u64, zero, zero);
+    launch2(y1p, zero, zero);
     stream.synchronize().unwrap();
     let mut g3 = vec![0u16; n * rows];
     stream.memcpy_dtoh(&d_y1, &mut g3).unwrap();
     stream.synchronize().unwrap();
     let selfbad = g3.iter().zip(&g2).filter(|(a, b)| a != b).count();
     eprintln!("[w4a8-v2] v2 自比不同 = {selfbad}");
-    let t1 = time(f1, cfg1, y1p as u64);
-    let t2 = time(f2, cfg2, y2p as u64);
+    let t1 = time(f1, cfg1, y1p);
+    let t2 = time(f2, cfg2, y2p);
     let bytes = rows * cols / 2 * e; // 每个专家一份 bank（e 个都在场）
     eprintln!(
         "[w4a8-v2] rows={rows:4} cols={cols:4} E={e:3} 每专家 {per_expert:3} 行: \
@@ -380,7 +381,7 @@ fn moe_expert_w4a8_v2_cpu_reference() {
                 }
                 acc += half::bf16::from_bits(s[r * groups + g]).to_f32() as f64 * gi as f64;
             }
-            want[t * rows + r] = (acc as f32 * a_s[t] as f64 as f32) as f32;
+            want[t * rows + r] = acc as f32 * a_s[t] as f64 as f32;
         }
     }
     // 两核
@@ -394,8 +395,8 @@ fn moe_expert_w4a8_v2_cpu_reference() {
     let mut d_zp = unsafe { stream.alloc::<u32>(zp.len()) }.unwrap();
     let mut d_rm = unsafe { stream.alloc::<u32>(n) }.unwrap();
     let mut d_sr = unsafe { stream.alloc::<f32>(n) }.unwrap();
-    let mut d_y1 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
-    let mut d_y2 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_y1 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_y2 = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     stream.memcpy_htod(&a, &mut d_a).unwrap();
     stream.memcpy_htod(&a_s, &mut d_as).unwrap();
     stream.memcpy_htod(&off, &mut d_off).unwrap();
@@ -417,7 +418,7 @@ fn moe_expert_w4a8_v2_cpu_reference() {
     let (y2p, _) = d_y2.device_ptr(&stream);
     let (ni, ri, ci, gi, ei) = (n as i32, rows as i32, cols as i32, groups as i32, e as i32);
     let zero = 0i32;
-    let one = 1i32;
+    let _one = 1i32;
     unsafe {
         stream
             .launch_builder(&f1)
@@ -543,7 +544,7 @@ fn moe_expert_a8_vs_a16_prefill() {
     let mut d_zp = unsafe { stream.alloc::<u32>(zp.len()) }.unwrap();
     let mut d_rm = unsafe { stream.alloc::<u32>(n) }.unwrap();
     let mut d_sr = unsafe { stream.alloc::<f32>(n) }.unwrap();
-    let mut d_y = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
+    let d_y = unsafe { stream.alloc::<u16>(n * rows) }.unwrap();
     stream.memcpy_htod(&a8, &mut d_a8).unwrap();
     stream.memcpy_htod(&a16, &mut d_a16).unwrap();
     stream.memcpy_htod(&a_s, &mut d_as).unwrap();
@@ -576,7 +577,7 @@ fn moe_expert_a8_vs_a16_prefill() {
         shared_mem_bytes: 0,
     };
     let time8 = |yy: u64| {
-        let mut lg = |y: u64| unsafe {
+        let lg = |y: u64| unsafe {
             stream
                 .launch_builder(&f8)
                 .arg(&a8p)
@@ -614,7 +615,7 @@ fn moe_expert_a8_vs_a16_prefill() {
         best * 1e6 / 20.0
     };
     let time16 = |yy: u64| {
-        let mut lg = |y: u64| unsafe {
+        let lg = |y: u64| unsafe {
             stream
                 .launch_builder(&f16k)
                 .arg(&a16p)
@@ -650,8 +651,8 @@ fn moe_expert_a8_vs_a16_prefill() {
         }
         best * 1e6 / 20.0
     };
-    let t8 = time8(yp as u64);
-    let t16 = time16(yp as u64);
+    let t8 = time8(yp);
+    let t16 = time16(yp);
     let wbytes = (rows * cols / 2 * e) as f64;
     eprintln!(
         "[a8-vs-a16] gate/up rows={rows} cols={cols} E={e} 每专家 {per_expert} 行:          A8 {t8:8.1} µs ({:5.0} GB/s) | A16 {t16:8.1} µs ({:5.0} GB/s) | A16/A8 = {:.2}×",

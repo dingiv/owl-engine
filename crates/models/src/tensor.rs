@@ -753,10 +753,16 @@ impl TensorOps {
         let (Ok(k), Some(n)) = (self.dim_last(), w.shape.first().copied()) else {
             return self.poisoned_local(LazyError {
                 at_depth: self.depth + 1,
-                detail: format!("matmul_nt_i8: 形状不成立(self {:?} / w {:?})", self.shape, w.shape),
+                detail: format!(
+                    "matmul_nt_i8: 形状不成立(self {:?} / w {:?})",
+                    self.shape, w.shape
+                ),
             });
         };
-        let m: usize = self.shape[..self.shape.len() - 1].iter().product::<usize>().max(1);
+        let m: usize = self.shape[..self.shape.len() - 1]
+            .iter()
+            .product::<usize>()
+            .max(1);
         let sa = Self::call(SemanticKernel::QuantI8ActScaleF16)
             .arg(self)
             .arg_i32(m as i32)
@@ -912,7 +918,8 @@ impl TensorOps {
     /// ⚠️ 当前是**评估期**量化（每轮塔前向一次，全塔 ≈1.6 ms 带宽成本）；
     /// 装载期量化（`.i8q/.i8s` 权重对）是后续收编项。
     pub fn quant_i8_row_w(&self) -> (TensorOps, TensorOps) {
-        let (Some(rows), Some(cols)) = (self.shape.first().copied(), self.shape.get(1).copied()) else {
+        let (Some(rows), Some(cols)) = (self.shape.first().copied(), self.shape.get(1).copied())
+        else {
             let p = self.poisoned_local(LazyError {
                 at_depth: self.depth + 1,
                 detail: format!("quant_i8_row_w: 只接 2-D 权重,实得 {:?}", self.shape),
@@ -1077,11 +1084,11 @@ impl TensorOps {
         )
     }
 
-    /// ×(1+w) 语义(w_off = true;use_norm_offset)
-    /// 二元(x + alpha 双 parent):alpha 必须入树,归约才有输入。
-    /// 形状律:归一化宽度由 alpha 定义 —— x 任意前导维折叠为行,
-    /// x.total % alpha.len() == 0 即可(Qwen3.5 qk-norm:[T, H×HD] ×
-    /// alpha [HD] = per-head 行归一化,同 HF flatten(0,1) 语义)
+    // ×(1+w) 语义(w_off = true;use_norm_offset)
+    // 二元(x + alpha 双 parent):alpha 必须入树,归约才有输入。
+    // 形状律:归一化宽度由 alpha 定义 —— x 任意前导维折叠为行,
+    // x.total % alpha.len() == 0 即可(Qwen3.5 qk-norm:[T, H×HD] ×
+    // alpha [HD] = per-head 行归一化,同 HF flatten(0,1) 语义)
 
     /// **源带行跨距的 rmsnorm**（2026-12-14 刀 narrow②）。
     ///
@@ -1125,9 +1132,7 @@ impl TensorOps {
         src_off: usize,
     ) -> TensorOps {
         let cols: usize = alpha.shape.iter().product();
-        let bad = |detail: String| {
-            TensorOps::poisoned(Dtype::F16, vec![rows, cols], detail)
-        };
+        let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![rows, cols], detail);
         if self.dtype != Dtype::F16 || alpha.dtype != Dtype::F16 {
             return bad(format!(
                 "rmsnorm_tiled: 仅 F16（x {:?} / alpha {:?}）",

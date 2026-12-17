@@ -17,7 +17,7 @@
 #![cfg(feature = "device")]
 
 mod fi_support;
-use fi_support::{f16_to_f32, TestRes, f16s, f32s, lcg_f16, lcg_u8};
+use fi_support::{f16_to_f32, f16s, f32s, lcg_f16, lcg_u8, TestRes};
 use owl_macros::owl_test;
 
 use owl_kernels::device::Exec;
@@ -27,8 +27,7 @@ const COLS: usize = 272; // 16 对齐且非 128 整倍 ⇒ 覆盖最后一片的
 
 fn fire(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;
-    let src =
-        <owl_kernels::ops::elems::GemmI8wA16TcF16 as owl_kernels::spec::KernelSpec>::SRC;
+    let src = <owl_kernels::ops::elems::GemmI8wA16TcF16 as owl_kernels::spec::KernelSpec>::SRC;
     // 槽序 = `.cu` 签名顺序（装载/发射/sync 的样板由宏收口）
     owl_macros::launch_aot!(
         res,

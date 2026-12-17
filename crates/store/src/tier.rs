@@ -328,7 +328,6 @@ impl TierLedger {
         Ok(())
     }
 
-
     /// **owner 维明细**(字节降序;`/debug/vram` 的原料)。
     /// 判据:同一 owner 的字节逐轮**单调爬坡** = 泄漏;持平 = 正常。
     pub fn detail(&self) -> Vec<OwnerRow> {

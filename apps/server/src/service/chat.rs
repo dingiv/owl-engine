@@ -264,7 +264,7 @@ pub(crate) async fn chat(
             Err(e) => return http::respond_json(w, 400, &error_json(e)).await,
         };
     }
-    let d_videos = t_videos.elapsed();
+    let _d_videos = t_videos.elapsed();
     let video_count = videos.len();
     let video_tokens = videos
         .iter()

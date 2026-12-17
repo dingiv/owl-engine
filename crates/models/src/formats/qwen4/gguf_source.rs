@@ -126,7 +126,9 @@ impl Qwen4GgufSource {
 
     /// **开档即验**：窗口必须整除、量化块不许被撕开（不静默 pad）。
     fn validate_shard(&self) -> Result<(), ModelError> {
-        let Some(sel) = self.shard() else { return Ok(()) };
+        let Some(sel) = self.shard() else {
+            return Ok(());
+        };
         let kv = &self.kv;
         let (nk, nv, hv) = (kv.ssm_group_count, kv.ssm_time_step_rank, kv.ssm_state_size);
         for (what, v) in [
@@ -198,7 +200,9 @@ impl Qwen4GgufSource {
     /// | `o_proj` | 列窗口（head 轴，文件无置换 ⇒ 连续） |
     /// | 其余（norm/HC/router/shared expert/PLE/embed/head/MTP front） | 全量复制 |
     fn shard_geom(&self, key: &str) -> Result<Option<Q4Geom>, ModelError> {
-        let Some(sel) = self.shard() else { return Ok(None) };
+        let Some(sel) = self.shard() else {
+            return Ok(None);
+        };
         let Some(local) = local_key(key) else {
             return Ok(None);
         };
@@ -218,15 +222,16 @@ impl Qwen4GgufSource {
             Ok((sel.id * n, n))
         };
         // 行段（每段各取本 rank 窗口）；`segs` 是**窗口内**相对行区间
-        let row_segs = |segs: &[(usize, usize)], what: &'static str| -> Result<Vec<u32>, ModelError> {
-            let mut out = Vec::new();
-            for &(start, len) in segs {
-                let (_c0, n) = win(len, what)?;
-                let r0 = start + sel.id * n;
-                out.extend((r0..r0 + n).map(|v| v as u32));
-            }
-            Ok(out)
-        };
+        let row_segs =
+            |segs: &[(usize, usize)], what: &'static str| -> Result<Vec<u32>, ModelError> {
+                let mut out = Vec::new();
+                for &(start, len) in segs {
+                    let (_c0, n) = win(len, what)?;
+                    let r0 = start + sel.id * n;
+                    out.extend((r0..r0 + n).map(|v| v as u32));
+                }
+                Ok(out)
+            };
         let rows_all = |r0: usize, n: usize| (r0..r0 + n).map(|v| v as u32).collect::<Vec<_>>();
         let geom = match local {
             // ── GDN 行段件（q|k|v）──
@@ -305,7 +310,7 @@ impl Qwen4GgufSource {
                     )));
                 }
                 let be = kf.ty.block().0;
-                let atom = if kf.native { 1 } else { be as usize };
+                let atom = if kf.native { 1 } else { be };
                 let order = rank_head_order(nk, nv, hv, atom, sel.world, sel.id)?;
                 let (h0, hn) = win(nv, "v-head 数")?;
                 // 列段（元素）：原子不跨头 ⇒ 逐头一段；原子跨头 ⇒ 整原子段
@@ -321,9 +326,8 @@ impl Qwen4GgufSource {
                     }
                 } else {
                     // 文件头升序的整原子段（`rank_head_order` 已做对齐自检）
-                    let mut heads: Vec<usize> = (h0..h0 + hn)
-                        .map(|h| (h % vpr) * nk + h / vpr)
-                        .collect();
+                    let mut heads: Vec<usize> =
+                        (h0..h0 + hn).map(|h| (h % vpr) * nk + h / vpr).collect();
                     heads.sort_unstable();
                     let mut i = 0usize;
                     while i < heads.len() {
@@ -425,12 +429,12 @@ impl Qwen4GgufSource {
             if kf.native {
                 elems * esz
             } else {
-                elems / be as usize * bb
+                elems / be * bb
             }
         };
         for &(c0, n) in &g.col_segs {
             // 量化的列段必须块对齐（否则撕开量化块 ⇒ 响亮拒）
-            if !kf.native && (c0 % be as usize != 0 || n % be as usize != 0) {
+            if !kf.native && (c0 % be != 0 || n % be != 0) {
                 return Err(ModelError::Msg(format!(
                     "Qwen4 GGUF TP [{key}]: 列段 ({c0}, {n}) 不落块边界（块 {be}）"
                 )));
@@ -460,7 +464,9 @@ impl Qwen4GgufSource {
     ///
     /// 物理表 160,003,584 行（128 分片 × 1,250,028，尾部 padding 498 行）；
     /// 逻辑行都落在前面 ⇒ 按 `id * row_bytes` 线性寻址。
-    pub fn ple_facts(&self) -> Result<(u64, usize, crate::formats::gguf::GgmlTy, usize), ModelError> {
+    pub fn ple_facts(
+        &self,
+    ) -> Result<(u64, usize, crate::formats::gguf::GgmlTy, usize), ModelError> {
         let name = "per_layer_token_embd.weight";
         let (_, t) = self
             .set
@@ -647,14 +653,20 @@ impl Qwen4GgufSource {
                     0
                 };
                 if eb > 0 && count > 0 && base + count <= e_full {
-                    sum += self.set.resident_ratio_at(shard, off + base * eb, count * eb);
+                    sum += self
+                        .set
+                        .resident_ratio_at(shard, off + base * eb, count * eb);
                 } else {
                     sum += self.set.resident_ratio_at(shard, off, nbytes);
                 }
                 n += 1;
             }
         }
-        if n == 0 { 0.0 } else { sum / n as f32 }
+        if n == 0 {
+            0.0
+        } else {
+            sum / n as f32
+        }
     }
 
     /// **`ssm_out` 的内维列序表**（= 激活侧 gather 表，q8_1 块粒度）。
@@ -736,12 +748,12 @@ impl Qwen4GgufSource {
             let qk = format!("blk.{layer}.indexer.q_proj.weight");
             let kk = format!("blk.{layer}.indexer.k_proj.weight");
             let (qb, kb) = (
-                self.set.tensor_bytes(&qk).ok_or_else(|| {
-                    ModelError::Msg(format!("qwen4-gguf: 缺字节 {qk}"))
-                })?,
-                self.set.tensor_bytes(&kk).ok_or_else(|| {
-                    ModelError::Msg(format!("qwen4-gguf: 缺字节 {kk}"))
-                })?,
+                self.set
+                    .tensor_bytes(&qk)
+                    .ok_or_else(|| ModelError::Msg(format!("qwen4-gguf: 缺字节 {qk}")))?,
+                self.set
+                    .tensor_bytes(&kk)
+                    .ok_or_else(|| ModelError::Msg(format!("qwen4-gguf: 缺字节 {kk}")))?,
             );
             let mut g = self.permuted.lock().unwrap_or_else(|e| e.into_inner());
             let arc = g
@@ -861,8 +873,7 @@ impl PlanTable for Qwen4GgufSource {
     }
 }
 
-impl Qwen4GgufSource {
-}
+impl Qwen4GgufSource {}
 
 impl Qwen4GgufSource {
     /// **本地窗口的 shape**（装载面按 `want.shape.product()` 对账；`None` = 不切）。
@@ -881,12 +892,12 @@ impl Qwen4GgufSource {
             let (be, bb) = kf.ty.block();
             let mut bytes = 0usize;
             for &(c0, n) in &g.col_segs {
-                if c0 % be as usize != 0 || n % be as usize != 0 {
+                if c0 % be != 0 || n % be != 0 {
                     return Err(ModelError::Msg(format!(
                         "Qwen4 GGUF TP [{key}]: 列段 ({c0}, {n}) 不落块边界（块 {be}）"
                     )));
                 }
-                bytes += n / be as usize * bb;
+                bytes += n / be * bb;
             }
             bytes
         };
@@ -930,7 +941,7 @@ impl Qwen4GgufSource {
                 }
             }
         } else {
-            dequant_all(kf.ty, &bytes, kf.rows, kf.inner)?
+            dequant_all(kf.ty, bytes, kf.rows, kf.inner)?
         };
         // **HC norm 的 +1 还原**（2026-12-13 点火实案）：GGUF 转换器把
         // `hc_{attn,ffn}_norm` / `output_hc_norm` 烘焙成 HF 值 **+1**
@@ -974,11 +985,7 @@ impl Qwen4GgufSource {
         // ③ `ssm_conv1d`：`[kernel, q|k|v]`，**v 段（通道轴）**逐头还原序。
         // 漏一档 = 该件静默错值（点火首跑：三档全漏 ⇒ 全文乱码）。
         let kv = &self.kv;
-        let (nk, nv, hd) = (
-            kv.ssm_group_count,
-            kv.ssm_time_step_rank,
-            kv.ssm_state_size,
-        );
+        let (nk, nv, hd) = (kv.ssm_group_count, kv.ssm_time_step_rank, kv.ssm_state_size);
         let phys = kf.phys.as_str();
         if phys == "blk" || phys.ends_with("ssm_a") {
             // ① ssm_a：ln(-x) 后还原序（表长 nv，hd=1）
@@ -1011,7 +1018,7 @@ impl Qwen4GgufSource {
             let blk = hd * kern;
             let mut out = v.clone();
             for (g, &h) in perm.iter().enumerate() {
-                let src = (v0 + g as usize * hd) * kern;
+                let src = (v0 + g * hd) * kern;
                 let dst = (v0 + h as usize * hd) * kern;
                 out[dst..dst + blk].copy_from_slice(&v[src..src + blk]);
             }
@@ -1274,7 +1281,9 @@ impl WeightSource for Qwen4GgufSource {
         // 已按行/列段拼好（块对齐），offset/len 是**字节**口径。
         if dtype == Dtype::U8 {
             if let Some(local) = self.shard_bytes(key)? {
-                if offset_elems.checked_add(len).is_none_or(|end| end > local.len())
+                if offset_elems
+                    .checked_add(len)
+                    .is_none_or(|end| end > local.len())
                     || dst.len() < len
                 {
                     return Err(ModelError::Msg(format!(
@@ -1299,8 +1308,7 @@ impl WeightSource for Qwen4GgufSource {
                 Dtype::F16 => {
                     let mut b = vec![0u8; len * 2];
                     for (i, x) in win.iter().enumerate() {
-                        b[i * 2..i * 2 + 2]
-                            .copy_from_slice(&half::f16::from_f32(*x).to_le_bytes());
+                        b[i * 2..i * 2 + 2].copy_from_slice(&half::f16::from_f32(*x).to_le_bytes());
                     }
                     b
                 }
@@ -1406,8 +1414,14 @@ mod tests {
             .expect("至少一个 QSA 层");
         let pre = |l: usize, k: &str| format!("model.language_model.layers.{l}.{k}");
         let cases = [
-            (pre(gdn_layer, "linear_attn.in_proj_qkv.weight"), "行段 q|k|v"),
-            (pre(gdn_layer, "linear_attn.in_proj_z.weight"), "行窗 v-head"),
+            (
+                pre(gdn_layer, "linear_attn.in_proj_qkv.weight"),
+                "行段 q|k|v",
+            ),
+            (
+                pre(gdn_layer, "linear_attn.in_proj_z.weight"),
+                "行窗 v-head",
+            ),
             (pre(gdn_layer, "linear_attn.conv1d.weight"), "行段 conv"),
             (pre(gdn_layer, "linear_attn.A_log"), "1-D 元素窗"),
             (pre(gdn_layer, "linear_attn.out_proj.weight"), "列段 v-head"),
@@ -1426,15 +1440,25 @@ mod tests {
             } else {
                 0
             };
-            let byte = |elems: usize| if native { elems * esz } else { elems / be as usize * bb };
+            let byte = |elems: usize| {
+                if native {
+                    elems * esz
+                } else {
+                    elems / be * bb
+                }
+            };
             // 单卡全量 = 同一份窗口语义（不设 shard ⇒ `window()` 就是全量）
             let full = single.window(&key).expect("window").as_slice().to_vec();
             assert_eq!(full.len(), kf.rows * kf.row_bytes, "[{key}] 全量字节不符");
             let mut rebuilt = vec![0u8; full.len()];
             for rank in 0..2usize {
                 let src = Qwen4GgufSource::open(&first).expect("open");
-                src.set_shard(Some(ShardSel { id: rank, world: 2, head_split: false }))
-                    .expect("set shard");
+                src.set_shard(Some(ShardSel {
+                    id: rank,
+                    world: 2,
+                    head_split: false,
+                }))
+                .expect("set shard");
                 let g = src.shard_geom(&key).expect("geom").expect("有窗口");
                 let local = src.shard_bytes(&key).expect("bytes").expect("Some");
                 let row_bytes_local: usize = g
@@ -1442,13 +1466,17 @@ mod tests {
                     .iter()
                     .map(|&(c0, n)| {
                         if !native {
-                            assert_eq!(c0 % be as usize, 0, "[{key}] 列段起点不落块");
-                            assert_eq!(n % be as usize, 0, "[{key}] 列段长度不落块");
+                            assert_eq!(c0 % be, 0, "[{key}] 列段起点不落块");
+                            assert_eq!(n % be, 0, "[{key}] 列段长度不落块");
                         }
                         byte(n)
                     })
                     .sum();
-                assert_eq!(local.len(), g.row_of.len() * row_bytes_local, "[{key}] 本地字节不符");
+                assert_eq!(
+                    local.len(),
+                    g.row_of.len() * row_bytes_local,
+                    "[{key}] 本地字节不符"
+                );
                 for (r, &srow) in g.row_of.iter().enumerate() {
                     let mut off = 0usize;
                     for &(c0, n) in &g.col_segs {
@@ -1460,7 +1488,11 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(&rebuilt[..], &full[..], "[{key}]（{what}）两 rank 拼回 ≠ 全量");
+            assert_eq!(
+                &rebuilt[..],
+                &full[..],
+                "[{key}]（{what}）两 rank 拼回 ≠ 全量"
+            );
         }
         // 专家：EP 窗口（bank 用）已另有门（`expert_facts`），此处只查路由/稠密。
     }
@@ -1534,51 +1566,141 @@ mod tests {
         let src = Qwen4GgufSource::open(&first).expect("open source");
         // (模型键, 允许的余弦下限) —— 4bit 档 0.98；Q8_0/原生 0.999
         let cases: &[(&str, f64)] = &[
-            ("model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", 0.999),
-            ("model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight", 0.999),
+            (
+                "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight",
+                0.999,
+            ),
             ("model.language_model.layers.0.linear_attn.A_log", 0.999),
             ("model.language_model.layers.0.linear_attn.dt_bias", 0.999),
-            ("model.language_model.layers.0.linear_attn.conv1d.weight", 0.98),
-            ("model.language_model.layers.0.linear_attn.out_proj.weight", 0.999),
-            ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 0.98),
-            ("model.language_model.layers.0.linear_attn.in_proj_z.weight", 0.98),
-            ("model.language_model.layers.0.linear_attn.in_proj_a.weight", 0.999),
-            ("model.language_model.layers.0.linear_attn.in_proj_b.weight", 0.999),
-            ("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", 0.98),
-            ("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", 0.98),
-            ("model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", 0.98),
+            (
+                "model.language_model.layers.0.linear_attn.conv1d.weight",
+                0.98,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.out_proj.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                0.98,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+                0.98,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+                0.98,
+            ),
+            (
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                0.98,
+            ),
+            (
+                "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+                0.98,
+            ),
             // 4bit 专家（IQ4_XS gate/up、Q4_K down）实测 cos 0.946–0.963、
             // relRMS 0.29–0.33（vs FP8 参考）—— 两种 4bit 格式同量级，是量化噪声
             // 而非错映射（错映射会像早先的逆置换那样 <0.2）。
-            ("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", 0.94),
-            ("model.language_model.layers.0.mlp.experts.0.down_proj.weight", 0.94),
-            ("model.language_model.layers.0.mlp.experts.1.gate_proj.weight", 0.94),
-            ("model.language_model.layers.0.mlp.experts.5.down_proj.weight", 0.94),
-            ("model.language_model.layers.0.mlp.shared_expert.up_proj.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.q_proj.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.v_proj.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.o_proj.weight", 0.999),
+            (
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+                0.94,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.0.down_proj.weight",
+                0.94,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.1.gate_proj.weight",
+                0.94,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.5.down_proj.weight",
+                0.94,
+            ),
+            (
+                "model.language_model.layers.0.mlp.shared_expert.up_proj.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.q_proj.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.v_proj.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.o_proj.weight",
+                0.999,
+            ),
             // **合并键**（owl = q ⊕ k 行拼接；HF 侧就是一条 `index_qk_proj`）
-            ("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.indexer.q_layernorm.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.indexer.k_layernorm.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.q_norm.weight", 0.999),
-            ("model.language_model.layers.3.self_attn.k_norm.weight", 0.999),
-            ("model.language_model.layers.0.linear_attn.norm.weight", 0.999),
+            (
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.indexer.q_layernorm.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.indexer.k_layernorm.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.q_norm.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.3.self_attn.k_norm.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.layers.0.linear_attn.norm.weight",
+                0.999,
+            ),
             ("model.language_model.layers.1.ple.norm_key.weight", 0.999),
             ("model.language_model.layers.1.ple.norm_query.weight", 0.999),
             ("model.language_model.layers.1.ple.norm_conv.weight", 0.999),
             ("model.language_model.layers.1.ple.key_proj.weight", 0.98),
             ("model.language_model.layers.1.ple.value_proj.weight", 0.98),
             ("model.language_model.layers.1.ple.conv1d.weight", 0.98),
-            ("model.language_model.layers.3.attn_hyper_connection.hc_norm.weight", 0.999),
+            (
+                "model.language_model.layers.3.attn_hyper_connection.hc_norm.weight",
+                0.999,
+            ),
             // 路由件（tiny，但错一位就选错专家）
             ("model.language_model.layers.0.mlp.gate.weight", 0.999),
-            ("model.language_model.layers.0.mlp.shared_expert_gate.weight", 0.999),
+            (
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                0.999,
+            ),
             // 模块级最终 HC（每 token 一次，错了全盘皆错）
-            ("model.language_model.hyper_connection_mixer.hc_norm.weight", 0.999),
-            ("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", 0.98),
-            ("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", 0.98),
+            (
+                "model.language_model.hyper_connection_mixer.hc_norm.weight",
+                0.999,
+            ),
+            (
+                "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+                0.98,
+            ),
+            (
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+                0.98,
+            ),
             ("model.language_model.embed_tokens.weight", 0.98),
             ("lm_head.weight", 0.999),
         ];
@@ -1616,7 +1738,11 @@ mod tests {
                 "mtp.layers.0.self_attn.indexer.q_layernorm.weight",
                 0.999,
             ),
-            ("mtp.layers.0.mlp.gate", "mtp.layers.0.mlp.gate.weight", 0.999),
+            (
+                "mtp.layers.0.mlp.gate",
+                "mtp.layers.0.mlp.gate.weight",
+                0.999,
+            ),
             (
                 "mtp.layers.0.mlp.shared_expert_gate",
                 "mtp.layers.0.mlp.shared_expert_gate.weight",
@@ -1636,11 +1762,7 @@ mod tests {
                 }
             };
             if got.len() != want.len() {
-                bad.push(format!(
-                    "{key}: 元素数 {} ≠ HF {}",
-                    got.len(),
-                    want.len()
-                ));
+                bad.push(format!("{key}: 元素数 {} ≠ HF {}", got.len(), want.len()));
                 continue;
             }
             let dot: f64 = got
@@ -1650,7 +1772,11 @@ mod tests {
                 .sum();
             let na: f64 = got.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
             let nb: f64 = want.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-            let cos = if na > 0.0 && nb > 0.0 { dot / (na * nb) } else { 1.0 };
+            let cos = if na > 0.0 && nb > 0.0 {
+                dot / (na * nb)
+            } else {
+                1.0
+            };
             let mean = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
             eprintln!(
                 "[cos-mtp] {key}: cos={cos:.6}（HF {hf_key}）got[0..4]={:?} mean={:.4} | want[0..4]={:?} mean={:.4}",
@@ -1676,11 +1802,7 @@ mod tests {
             // 对拍前先按 v-head 表把列还原，否则比的是"错位后的张量"。
             if key.ends_with("linear_attn.out_proj.weight") {
                 let kv = src.kv();
-                let (nk, nv, hd) = (
-                    kv.ssm_group_count,
-                    kv.ssm_time_step_rank,
-                    kv.ssm_state_size,
-                );
+                let (nk, nv, hd) = (kv.ssm_group_count, kv.ssm_time_step_rank, kv.ssm_state_size);
                 let perm = crate::formats::qwen4::gguf::vhead_perm(nk, nv, hd);
                 let cols = nv * hd;
                 let rows = got.len() / cols;
@@ -1701,9 +1823,7 @@ mod tests {
                 want.len()
             );
             let (cos, rel) = cos_rel(&got, &want);
-            eprintln!(
-                "[cos] {key}: cos={cos:.6} relRMS={rel:.4e}（HF shape {wshape:?}）"
-            );
+            eprintln!("[cos] {key}: cos={cos:.6} relRMS={rel:.4e}（HF shape {wshape:?}）");
             if cos < *min_cos {
                 // 诊断：给出两边的统计与最佳仿射拟合 want ≈ a·got + b
                 let (n, mg, mw) = (
@@ -1808,9 +1928,7 @@ mod tests {
         let kv = src.kv();
         for proj in ["gate", "up", "down"] {
             let ef = kv.expert_facts(src.set(), 0, proj).expect("专家事实");
-            let key = format!(
-                "model.language_model.layers.0.mlp.experts.0.{proj}_proj.weight"
-            );
+            let key = format!("model.language_model.layers.0.mlp.experts.0.{proj}_proj.weight");
             let mut at = 0usize;
             for e in [0usize, 1, 2, 63, 127, 255] {
                 let slice = WeightSource::raw_slice_at(&src, &key, e)
@@ -1844,7 +1962,10 @@ mod tests {
         assert_eq!(raw, buf.as_slice(), "raw_slice 与字节通道必须逐字节相同");
         // 需置换的段键 ⇒ None（消费方必须走 window 物化）
         let z = "model.language_model.layers.0.linear_attn.in_proj_z.weight";
-        assert!(src.raw_slice(z).expect("z").is_none(), "置换键不给零拷贝视图");
+        assert!(
+            src.raw_slice(z).expect("z").is_none(),
+            "置换键不给零拷贝视图"
+        );
     }
 
     /// **置换在字节面**（真文件）：段整段物化后 = 原始行的 v-head 重排；

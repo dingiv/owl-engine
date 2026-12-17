@@ -121,11 +121,11 @@ impl GpuServer {
                     }
                 });
                 let t_notify = std::time::Instant::now();
-        let r_notify = self.notify(&stream, finish);
-        // **谁在等**：`notify` 是流回调 ⇒ ack 落点 = 该流排到本条命令处为止
-        // 的**全部前序工作**。COMPUTE 流上排着的核（含跨卡自旋）都算进来。
-        self.sink.timer("srv.htodc.notify", t_notify.elapsed());
-        if let Err(e) = r_notify {
+                let r_notify = self.notify(&stream, finish);
+                // **谁在等**：`notify` 是流回调 ⇒ ack 落点 = 该流排到本条命令处为止
+                // 的**全部前序工作**。COMPUTE 流上排着的核（含跨卡自旋）都算进来。
+                self.sink.timer("srv.htodc.notify", t_notify.elapsed());
+                if let Err(e) = r_notify {
                     if let Some(a) = ack_cell.lock().unwrap_or_else(|p| p.into_inner()).take() {
                         a.send(Err(e.clone()));
                     }
@@ -495,16 +495,15 @@ impl GpuServer {
             Err(e) => return ack.send(Err(e)),
         };
         let t_enq = std::time::Instant::now();
-        let mut done = 0usize;
-        for (block, offset_bytes, host_ptr, len_bytes) in &writes {
+        for (done, (block, offset_bytes, host_ptr, len_bytes)) in writes.iter().enumerate() {
             if *host_ptr == 0 || *len_bytes == 0 {
                 return ack.send(Err(ModelError::Msg(format!(
                     "htod_raw_chunks: 第 {done} 条 host_ptr/len 非法（空指针或零长）"
                 ))));
             }
-            if let Err(e) = self
-                .ctx()
-                .check_range(*block, *offset_bytes, *len_bytes, "htod-raw-chunks")
+            if let Err(e) =
+                self.ctx()
+                    .check_range(*block, *offset_bytes, *len_bytes, "htod-raw-chunks")
             {
                 return ack.send(Err(e));
             }
@@ -532,13 +531,12 @@ impl GpuServer {
                     return ack.send(Err(e));
                 }
             }
-            done += 1;
         }
-        self.sink
-            .timer("srv.htod.raw_chunks_enq", t_enq.elapsed());
+        self.sink.timer("srv.htod.raw_chunks_enq", t_enq.elapsed());
         ack.send(Ok(()))
     }
 
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub(super) fn handle_htod_raw(
         &mut self,
         block: u64,
@@ -630,6 +628,7 @@ impl GpuServer {
     ///
     /// 与 `handle_htod_chunk` 的差别只在“边界校验”的口径：客户端拿不到块 id，
     /// 所以校验的是**段内**范围（服务端权威），而不是块内范围。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub(super) fn handle_write_seg(
         &mut self,
         arena: u64,
@@ -640,21 +639,20 @@ impl GpuServer {
         stream_id: u8,
         ack: Ack<Result<(), ModelError>>,
     ) {
-        let (block, abs_off) = match self.ctx().arena_seg_write_range(
-            arena,
-            seg,
-            off_bytes,
-            dtype,
-            data.len(),
-        ) {
-            Ok(v) => v,
-            Err(e) => return ack.send(Err(e)),
-        };
+        let (block, abs_off) =
+            match self
+                .ctx()
+                .arena_seg_write_range(arena, seg, off_bytes, dtype, data.len())
+            {
+                Ok(v) => v,
+                Err(e) => return ack.send(Err(e)),
+            };
         let abs_off = usize::try_from(abs_off)
             .map_err(|_| {
-                ModelError::Msg(format!("[arena] write_seg: 段内绝对偏移 {abs_off} 超出 usize"))
-            })
-            .and_then(|v| Ok::<usize, ModelError>(v));
+                ModelError::Msg(format!(
+                    "[arena] write_seg: 段内绝对偏移 {abs_off} 超出 usize"
+                ))
+            });
         // **取证探针**（`OWL_ARENA_TRACE=1`，2026-12-17）：段写到哪块/哪个偏移/
         // 头部值。零行为影响（只读 env + 打印），用于"表到底进没进去"的定位。
         if std::env::var_os("OWL_ARENA_TRACE").is_some() {
@@ -787,11 +785,7 @@ impl GpuServer {
             let src = &bytes[src_off..src_off + data.len()];
             src_off += data.len();
             unsafe {
-                memcpy_htod_async(
-                    dptr_base + (*offset_bytes as u64),
-                    src,
-                    stream.cu_stream(),
-                )
+                memcpy_htod_async(dptr_base + (*offset_bytes as u64), src, stream.cu_stream())
             }
             .map_err(|e| ModelError::Msg(format!("htod chunk async: {e:?}")))
             .map(|_| ())

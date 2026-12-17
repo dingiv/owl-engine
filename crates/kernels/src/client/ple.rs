@@ -70,7 +70,7 @@ impl PleLookupCall {
                 got: format!("rank {}", table.rank),
             });
         }
-        if dim == 0 || table.len % (dim as usize) != 0 {
+        if dim == 0 || !table.len.is_multiple_of(dim as usize) {
             return Err(OpError::Contract {
                 op: ENTRY.into(),
                 field: "slot",
@@ -338,7 +338,7 @@ impl PleGateCall {
                 Arg::F32(self.eps),
                 block_arg(&self.out),
             ],
-            (self.tokens * self.hc * self.h * 2) as usize,
+            self.tokens * self.hc * self.h * 2,
         )
     }
 }
@@ -402,7 +402,7 @@ impl PleConvCall {
                 got: format!("{:?} rank {}", state.dtype, state.rank),
             });
         }
-        if state.len % (c * state_len) != 0 {
+        if !state.len.is_multiple_of(c * state_len) {
             return Err(OpError::Contract {
                 op: op.into(),
                 field: "slot",

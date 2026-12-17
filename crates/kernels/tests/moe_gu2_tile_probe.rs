@@ -112,7 +112,7 @@ fn gu2_tile_sweep() {
     let xe = up(&stream, &vec![0x3C00u16; t * H]);
     let dof = up(&stream, &off);
     let dsr = up(&stream, &src_row);
-    let mut dact = up(&stream, &vec![0u16; n * I]);
+    let dact = up(&stream, &vec![0u16; n * I]);
 
     let (pe, pof, psr) = (
         xe.device_ptr(&stream).0,
@@ -141,7 +141,7 @@ fn gu2_tile_sweep() {
             shared_mem_bytes: 0,
         };
         let pact = dact.device_ptr(&stream).0;
-        let mut fire = || unsafe {
+        let fire = || unsafe {
             stream
                 .launch_builder(&f)
                 .arg(&pe)

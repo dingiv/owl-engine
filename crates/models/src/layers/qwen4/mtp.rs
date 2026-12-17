@@ -22,17 +22,17 @@
 //! - `mtp.layers.0.*` → `blk.40.*`（MTP 层 = 一层完整 Qwen4：QSA + MoE + HC×2）
 //! - `mtp.hyper_connection_mixer.*` → `blk.40.nextn.hc_head_*`
 
-use crate::contract::{Dtype, ModelError};
-use crate::layers::qwen4::hyper::{HyperConnection, HyperRole};
+use crate::contract::ModelError;
+use crate::formats::qwen4::{LayerKind, Qwen4Convention};
 use crate::layers::linear::Linear;
 use crate::layers::narrow_strided;
-use crate::formats::qwen4::{LayerKind, Qwen4Convention};
 use crate::layers::qwen35::gdn::GdnOptions;
-use crate::layers::qwen4::{build_decoder_layer, Qwen4DecoderLayer};
-use crate::layers::qwen4::qsa::Qwen4QsaIndexerCfg;
+use crate::layers::qwen4::hyper::{HyperConnection, HyperRole};
 use crate::layers::qwen4::moe::paged;
+use crate::layers::qwen4::qsa::Qwen4QsaIndexerCfg;
+use crate::layers::qwen4::{build_decoder_layer, Qwen4DecoderLayer};
 use crate::module::{
-    ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, PlanSource, QuantPlan,
+    ForwardCtx, KeyConvention, Loadable, LoaderCtx, LoaderOps, Module, PlanSource,
     Weight,
 };
 use crate::TensorOps;
@@ -75,7 +75,13 @@ pub struct MtpFront {
 
 impl MtpFront {
     /// `src` 用**检查点全键**取计划（GGUF `mtp.nextn.eh_proj` / HF `mtp.fc_*`）。
-    pub fn new(src: PlanSource<'_>, hc: usize, hidden: usize, eps: f32, kind: MtpFrontKind) -> Self {
+    pub fn new(
+        src: PlanSource<'_>,
+        hc: usize,
+        hidden: usize,
+        eps: f32,
+        kind: MtpFrontKind,
+    ) -> Self {
         assert!(hc > 0 && hidden > 0, "MtpFront: hc/hidden 必须 > 0");
         match kind {
             MtpFrontKind::Gguf => Self {
@@ -152,8 +158,22 @@ impl MtpFront {
         let w = self.norm_hidden.decl();
         let mut streams = Vec::with_capacity(self.hc);
         for c in 0..self.hc {
-            let hx = narrow_strided(h, t, width, c * self.hidden, self.hidden, vec![t, self.hidden]);
-            let wc = narrow_strided(&w, 1, width, c * self.hidden, self.hidden, vec![self.hidden]);
+            let hx = narrow_strided(
+                h,
+                t,
+                width,
+                c * self.hidden,
+                self.hidden,
+                vec![t, self.hidden],
+            );
+            let wc = narrow_strided(
+                &w,
+                1,
+                width,
+                c * self.hidden,
+                self.hidden,
+                vec![self.hidden],
+            );
             streams.push(hx.rmsnorm(&wc, self.eps, true));
         }
         let en = e.rmsnorm(&self.norm_embedding.decl(), self.eps, true);
@@ -267,7 +287,14 @@ impl Qwen4Mtp {
         paged: Option<&paged::PagedSpec>,
     ) -> Result<Self, ModelError> {
         Self::new_src_kind(
-            t, src, keys, mtp_layer, kind, moe, gdn_options, paged,
+            t,
+            src,
+            keys,
+            mtp_layer,
+            kind,
+            moe,
+            gdn_options,
+            paged,
             MtpFrontKind::Gguf,
         )
     }
@@ -440,7 +467,9 @@ impl Qwen4Mtp {
     ) -> Result<MtpOut, ModelError> {
         self.experts_ready()?;
         let streams = self.front.forward(h, e, ctx)?;
-        let streams = self.layer.forward_streams_with_selection(&streams, ctx, selection, valid);
+        let streams = self
+            .layer
+            .forward_streams_with_selection(&streams, ctx, selection, valid);
         Ok(self.mix_and_flatten(&streams, ctx))
     }
 
@@ -461,7 +490,11 @@ impl Loadable for Qwen4Mtp {
         let i = self.mtp_layer;
         self.front
             .layout(ctx)
-            .chain(self.layer.layout(ctx).map_keys(|k| self.keys.layer_key(i, k)))
+            .chain(
+                self.layer
+                    .layout(ctx)
+                    .map_keys(|k| self.keys.layer_key(i, k)),
+            )
             // head mix 是**模块级**件：`hyper_connection_mixer.*`（角色 Final）
             // → `mtp.hyper_connection_mixer.*` ⇒ GGUF `blk.{trunk}.nextn.hc_head_*`
             .chain(self.head.layout(ctx).map_keys(move |k| {
@@ -479,6 +512,7 @@ impl Loadable for Qwen4Mtp {
 mod tests {
     use super::*;
     use crate::contract::Dtype;
+    use crate::module::QuantPlan;
     use owl_macros::owl_test;
 
     /// **真文件键面门**（2026-12-13 W19）：用真 GGUF 源把 `Qwen4Mtp` 整份
@@ -532,8 +566,11 @@ mod tests {
             // MTP 的路由专家走**同一条 paged 装载面**（K=E 全驻留；GGUF 块字节
             // 由引擎 bank 直发，模型侧不声明专家键）—— 与主干完全同路。
             Some(
-                &crate::formats::qwen4::load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
-                    .expect("paged spec"),
+                &crate::formats::qwen4::load::qwen4_gguf_paged_spec(
+                    &src,
+                    cfg.text.moe.local_experts,
+                )
+                .expect("paged spec"),
             ),
         )
         .expect("构造 Qwen4Mtp");
@@ -556,8 +593,16 @@ mod tests {
             &bad[..bad.len().min(8)]
         );
         let miss = plan.take_unresolved();
-        assert!(miss.is_empty(), "计划表未解析键 {} 个: {:?}", miss.len(), &miss[..miss.len().min(8)]);
-        eprintln!("[gguf-mtp] Qwen4Mtp.layout() {} 条 want 全部解析 ✓", wants_len(&ops));
+        assert!(
+            miss.is_empty(),
+            "计划表未解析键 {} 个: {:?}",
+            miss.len(),
+            &miss[..miss.len().min(8)]
+        );
+        eprintln!(
+            "[gguf-mtp] Qwen4Mtp.layout() {} 条 want 全部解析 ✓",
+            wants_len(&ops)
+        );
     }
 
     /// **整模 + MTP 的装载面门**（host-only）：真 GGUF 源上
@@ -581,8 +626,9 @@ mod tests {
         let src = Qwen4GgufSource::open(&first).expect("打开 GGUF 源");
         let kv = src.kv();
         let cfg = kv.to_qwen4_cfg().expect("KV→cfg");
-        let spec = crate::formats::qwen4::load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
-            .expect("paged spec");
+        let spec =
+            crate::formats::qwen4::load::qwen4_gguf_paged_spec(&src, cfg.text.moe.local_experts)
+                .expect("paged spec");
         let keys = LlamaFamily::new("model.language_model");
         let plan = crate::module::PlanSource::keyed(
             &src,
@@ -595,12 +641,13 @@ mod tests {
         let mut model =
             crate::layers::qwen4::Qwen4Model::new_full_src(&cfg, plan, false, Some(spec.clone()))
                 .expect("主干构造");
-        model
-            .build_mtp(&cfg, plan, Some(&spec))
-            .expect("build_mtp");
+        model.build_mtp(&cfg, plan, Some(&spec)).expect("build_mtp");
         assert!(model.mtp.is_some());
         // 幂等拒
-        assert!(model.build_mtp(&cfg, plan, Some(&spec)).is_err(), "重复 build_mtp 必须拒");
+        assert!(
+            model.build_mtp(&cfg, plan, Some(&spec)).is_err(),
+            "重复 build_mtp 必须拒"
+        );
         let ctx = LoaderCtx {
             dtype: Dtype::F16,
             ..Default::default()
@@ -625,7 +672,12 @@ mod tests {
             &bad[..bad.len().min(8)]
         );
         let miss = plan.take_unresolved();
-        assert!(miss.is_empty(), "计划表未解析 {} 个: {:?}", miss.len(), &miss[..miss.len().min(8)]);
+        assert!(
+            miss.is_empty(),
+            "计划表未解析 {} 个: {:?}",
+            miss.len(),
+            &miss[..miss.len().min(8)]
+        );
         // MTP 的两组键必须在表里（front/head 模块级 + 层本体逐层语法）
         let has = |needle: &str| wants.iter().any(|w| w.key.contains(needle));
         for needle in [
@@ -689,9 +741,7 @@ mod tests {
         let h: Vec<f32> = (0..width)
             .map(|i| q(((i as f32) * 0.21).sin() * 0.7))
             .collect();
-        let e: Vec<f32> = (0..hidden)
-            .map(|i| q(0.15 + 0.05 * i as f32))
-            .collect();
+        let e: Vec<f32> = (0..hidden).map(|i| q(0.15 + 0.05 * i as f32)).collect();
         let hb: Vec<u8> = h
             .iter()
             .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
@@ -748,7 +798,12 @@ mod tests {
             dtype: Dtype::F16,
             ..Default::default()
         };
-        let keys: Vec<String> = f.layout(&ctx).wants().iter().map(|w| w.key.clone()).collect();
+        let keys: Vec<String> = f
+            .layout(&ctx)
+            .wants()
+            .iter()
+            .map(|w| w.key.clone())
+            .collect();
         assert_eq!(
             keys,
             vec![

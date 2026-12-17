@@ -53,7 +53,7 @@ fn compile_defs(
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         src,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             options: defs.iter().map(|d| format!("-D{d}")).collect(),
             ..Default::default()
@@ -65,7 +65,6 @@ fn compile_defs(
         .load_function(entry)
         .expect("fn")
 }
-
 
 #[test]
 fn dense_family_vs_g32() {
@@ -88,8 +87,8 @@ fn dense_family_vs_g32() {
     let mut d_s = unsafe { stream.alloc::<u16>(N * groups) }.unwrap();
     let mut d_z = unsafe { stream.alloc::<u32>(N.div_ceil(8) * groups) }.unwrap();
     let mut d_off = unsafe { stream.alloc::<f32>(2) }.unwrap();
-    let mut d_ya = unsafe { stream.alloc::<u16>(M * N) }.unwrap();
-    let mut d_yb = unsafe { stream.alloc::<u16>(M * N) }.unwrap();
+    let d_ya = unsafe { stream.alloc::<u16>(M * N) }.unwrap();
+    let d_yb = unsafe { stream.alloc::<u16>(M * N) }.unwrap();
 
     // 非平凡数据（常数会掩盖行/组索引错）
     let w: Vec<u8> = (0..N * (K / 2)).map(|i| ((i * 37) as u8) ^ 0x5A).collect();
@@ -180,7 +179,7 @@ fn dense_family_vs_g32() {
 
     // ── C：家族稠密 TC 臂（cp.async 2 级 + K 切分 nz + 线程数扫参）──
     let fs = compile_defs(&ctx, SRC_FAM, ENTRY_SUMZ, &[]);
-    let mut d_part = unsafe { stream.alloc::<f32>(8 * M * N) }.unwrap();
+    let d_part = unsafe { stream.alloc::<f32>(8 * M * N) }.unwrap();
     let (pp, _) = d_part.device_ptr(&stream);
     let mut out_c: Vec<(usize, usize, usize, f64, Vec<u16>)> = Vec::new();
     for (threads, bk, stages, defs) in [
@@ -337,11 +336,11 @@ fn gu2_family_vs_chain() {
     let mut d_su = unsafe { stream.alloc::<u16>(ROWS * groups) }.unwrap();
     let mut d_zg = unsafe { stream.alloc::<u32>(ROWS.div_ceil(8) * groups) }.unwrap();
     let mut d_zu = unsafe { stream.alloc::<u32>(ROWS.div_ceil(8) * groups) }.unwrap();
-    let mut d_gbuf = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
-    let mut d_ubuf = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
-    let mut d_ref = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
-    let mut d_out = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
-    let mut d_part = unsafe { stream.alloc::<f32>(2 * 8 * M * ROWS) }.unwrap();
+    let d_gbuf = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
+    let d_ubuf = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
+    let d_ref = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
+    let d_out = unsafe { stream.alloc::<u16>(M * ROWS) }.unwrap();
+    let d_part = unsafe { stream.alloc::<f32>(2 * 8 * M * ROWS) }.unwrap();
 
     let wgen = |seed: u64| -> Vec<u8> {
         let mut x = seed | 1;
@@ -443,7 +442,7 @@ fn gu2_family_vs_chain() {
     let _ = launch_ref;
 
     // 合并 bank（生产 `gate_up_proj [2I,H]`）：gate 行 [0,I)、up 行 [I,2I)
-    let mut d_merge2 = unsafe { stream.alloc::<u16>(M * 2 * ROWS) }.unwrap();
+    let d_merge2 = unsafe { stream.alloc::<u16>(M * 2 * ROWS) }.unwrap();
     let mut d_wm = unsafe { stream.alloc::<u8>(2 * ROWS * (K / 2)) }.unwrap();
     let mut d_sm = unsafe { stream.alloc::<u16>(2 * ROWS * groups) }.unwrap();
     let mut d_zm = unsafe { stream.alloc::<u32>((2 * ROWS).div_ceil(8) * groups) }.unwrap();

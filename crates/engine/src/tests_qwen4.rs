@@ -159,7 +159,7 @@ fn gpu_qwen4_quality_canary() {
     if std::env::var_os("OWL_QWEN4_REASONING").is_none() {
         std::env::set_var("OWL_QWEN4_REASONING", "off");
     }
-    let mut cfg = move |ord: usize| {
+    let cfg = move |ord: usize| {
         let mut c = cfg(ord);
         if !canary_raw {
             c.knobs.raw_completion = false;
@@ -1300,9 +1300,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         let (_, t) = running
             .submit_session_opts(
                 Some(0x7EF0),
-                running.boot.tok.chat_wrap(&format!(
-                    "What is the dominant color of this image? Answer with exactly one word."
-                )),
+                running.boot.tok.chat_wrap("What is the dominant color of this image? Answer with exactly one word."),
                 16,
                 TurnOpts::default(),
             )

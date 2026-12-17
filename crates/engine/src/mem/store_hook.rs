@@ -11,7 +11,7 @@
 //!
 //! 已收口：
 //! - `Acquire::Capacity`：准入/增长（原 `Node::Need`）；
-//! //! - `Acquire::State::Slot`：快照选槽（capture 侧）；
+//! - `Acquire::State::Slot`：快照选槽（capture 侧）；
 //! - `Recall`：会话召回唯一入口（KV + GDN 快照一起回灌）；
 //! - `Release::{TurnEnd,Abort}`：H3 链登记/盘索引 + H6 表释放 +
 //!   GDN 行归还 + 归属下行 + N4 清点/force release/trim；

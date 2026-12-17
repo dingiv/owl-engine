@@ -10,7 +10,7 @@
 //! 边界：本类型只描述“表在哪、怎么读”，不做 LRU/预取（mmap 的页由内核
 //! page cache 管）；设备核仍只认 pinned 档，mmap 档的 gather 是 host 侧。
 
-use owl_iface::contract::{Bytes, ModelError};
+use owl_iface::contract::Bytes;
 use owl_models::formats::ple_mmap::PleMmapTable;
 
 use super::ple_host::PleHostTable;
@@ -88,14 +88,6 @@ impl PleTable {
         }
     }
 
-    /// pinned 档的 host 地址（TP 对端 attach 用；mmap 档每 rank 各自映射）。
-    pub(crate) fn host_addr(&self) -> Option<u64> {
-        match self {
-            Self::Pinned(t) => Some(t.host_addr()),
-            Self::Mmap(_) | Self::Gguf(_) => None,
-        }
-    }
-
     pub(crate) fn pinned(&self) -> Option<&PleHostTable> {
         match self {
             Self::Pinned(t) => Some(t),
@@ -114,15 +106,4 @@ impl PleTable {
         }
     }
 
-    pub(crate) fn gather_f16(&self, ids: &[u32], out: &mut [u8]) -> Result<(), ModelError> {
-        match self {
-            Self::Pinned(_) => Err(ModelError::Msg(
-                "PLE: pinned 档不做 host gather（GPU 查表核直读 UVA）".into(),
-            )),
-            Self::Mmap(t) => t.gather_f16(ids, out),
-            Self::Gguf(_) => Err(ModelError::Msg(
-                "PLE(gguf): 块表没有 f16 gather（走设备解量化臂）".into(),
-            )),
-        }
-    }
 }

@@ -13,7 +13,9 @@
 //! taskset -c 0-22 cargo run --release -p owl-models --example cpu_row_pool_bench
 //! ```
 
-use owl_models::layers::qwen4::moe::cpu_row_pool::{CpuRowPool, ExpertDesc, RowBatch, RowSlot, RowTask};
+use owl_models::layers::qwen4::moe::cpu_row_pool::{
+    CpuRowPool, ExpertDesc, RowBatch, RowSlot, RowTask,
+};
 use owl_models::layers::qwen4::moe::paged_cpu::{AwqExpert, QuantAct};
 use std::sync::Arc;
 use std::time::Instant;
@@ -99,6 +101,7 @@ struct Work<'a> {
 }
 
 /// 建一相的 batch：每 expert 一个 slot（单行对照），任务按 (expert, 行段) 发射。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 fn build_batch(
     works: &mut [Work<'_>],
     phase: u8,
@@ -149,7 +152,6 @@ fn build_batch(
     RowBatch::new(tasks, slots)
 }
 
-
 /// **verify 形状台子**（2026-12-19）：4 个 expert × 5 个激活行，真几何
 /// H=2048 / I=512 —— 与投机 verify 的 CPU 腿同形。
 ///
@@ -165,9 +167,27 @@ fn verify_shape_bench(threads: usize, reps: usize) {
     let mut works: Vec<Work<'_>> = owners
         .iter()
         .map(|o| Work {
-            gate: AwqExpert { w: &o.gw, scale: &o.gs, zp: &o.gz, rows: inter, cols: hidden },
-            up: AwqExpert { w: &o.uw, scale: &o.us, zp: &o.uz, rows: inter, cols: hidden },
-            down: AwqExpert { w: &o.dw, scale: &o.ds, zp: &o.dz, rows: hidden, cols: inter },
+            gate: AwqExpert {
+                w: &o.gw,
+                scale: &o.gs,
+                zp: &o.gz,
+                rows: inter,
+                cols: hidden,
+            },
+            up: AwqExpert {
+                w: &o.uw,
+                scale: &o.us,
+                zp: &o.uz,
+                rows: inter,
+                cols: hidden,
+            },
+            down: AwqExpert {
+                w: &o.dw,
+                scale: &o.ds,
+                zp: &o.dz,
+                rows: hidden,
+                cols: inter,
+            },
             g: vec![0.0; inter],
             u: vec![0.0; inter],
             act: vec![0.0; inter],
@@ -183,7 +203,9 @@ fn verify_shape_bench(threads: usize, reps: usize) {
             QuantAct::quantize(&[x.as_slice()], hidden).expect("xq")
         })
         .collect();
-    let qa: Vec<QuantAct> = (0..m).map(|_| QuantAct::zeroed(inter).expect("qa")).collect();
+    let qa: Vec<QuantAct> = (0..m)
+        .map(|_| QuantAct::zeroed(inter).expect("qa"))
+        .collect();
 
     // slot 布局：每 expert 的 m 行各占一段
     let per = 3 * inter + hidden;
@@ -206,11 +228,11 @@ fn verify_shape_bench(threads: usize, reps: usize) {
     let build = |phase: u8, chunk: usize| -> Vec<RowTask> {
         let rows = if phase == 0 { inter } else { hidden };
         let mut tasks = Vec::new();
-        for e in 0..nexpert {
+        for (e, w) in works.iter().enumerate().take(nexpert) {
             let descs = (
-                ExpertDesc::new(&works[e].gate),
-                ExpertDesc::new(&works[e].up),
-                ExpertDesc::new(&works[e].down),
+                ExpertDesc::new(&w.gate),
+                ExpertDesc::new(&w.up),
+                ExpertDesc::new(&w.down),
             );
             for r0 in (0..rows).step_by(chunk) {
                 tasks.push(RowTask {
@@ -279,7 +301,13 @@ fn build_batch_verify(
 fn micro_bench(reps: usize, m: usize) {
     let (hidden, inter) = (2048usize, 512usize);
     let o = Expert::new(7, inter, hidden);
-    let ex = AwqExpert { w: &o.gw, scale: &o.gs, zp: &o.gz, rows: inter, cols: hidden };
+    let ex = AwqExpert {
+        w: &o.gw,
+        scale: &o.gs,
+        zp: &o.gz,
+        rows: inter,
+        cols: hidden,
+    };
     let xq: Vec<QuantAct> = (0..m)
         .map(|r| {
             let x: Vec<f32> = (0..hidden)
@@ -365,16 +393,26 @@ fn quant_bench(t: usize, reps: usize) {
 
 fn main() {
     if std::env::args().any(|a| a == "micro") {
-        let nums: Vec<usize> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
+        let nums: Vec<usize> = std::env::args()
+            .skip(2)
+            .filter_map(|a| a.parse().ok())
+            .collect();
         let reps = nums.first().copied().unwrap_or(20);
-        let ms: Vec<usize> = if nums.len() > 1 { nums[1..].to_vec() } else { vec![5] };
+        let ms: Vec<usize> = if nums.len() > 1 {
+            nums[1..].to_vec()
+        } else {
+            vec![5]
+        };
         for m in ms {
             micro_bench(reps, m);
         }
         return;
     }
     if std::env::args().any(|a| a == "quant") {
-        let nums: Vec<usize> = std::env::args().skip(2).filter_map(|a| a.parse().ok()).collect();
+        let nums: Vec<usize> = std::env::args()
+            .skip(2)
+            .filter_map(|a| a.parse().ok())
+            .collect();
         let t = nums.first().copied().unwrap_or(5);
         let reps = nums.get(1).copied().unwrap_or(20);
         quant_bench(t, reps);
@@ -390,7 +428,7 @@ fn main() {
         }
         return;
     }
-    let (hidden, inter, nexpert, threads, reps) = (2048usize, 512usize, 8usize, 23usize, 100usize);
+    let (hidden, inter, nexpert, _threads, reps) = (2048usize, 512usize, 8usize, 23usize, 100usize);
     let owners: Vec<Expert> = (0..nexpert)
         .map(|e| Expert::new(e * 17 + 1, inter, hidden))
         .collect();

@@ -120,7 +120,7 @@ fn compile(ctx: &Arc<CudaContext>, entry: &str) -> CudaFunction {
         .expect("fn")
 }
 
-/// 墙钟计时：warmup + N 发，取 3 轮最小值（全在 default stream 上串行）
+// 墙钟计时：warmup + N 发，取 3 轮最小值（全在 default stream 上串行）
 
 /// **冷权重计时**（2026-12-16 M5-f）：每次 launch 换一组专家 ⇒ 不靠 L2 复用。
 ///
@@ -185,19 +185,54 @@ fn gguf_expert_bench() {
 
     eprintln!(
         "\n{:<28} {:>6} {:>6} {:>6} {:>9} {:>9} {:>9} {:>9} {:>8} {:>16} {:>7} {:>7}",
-        "case", "rows", "k", "ent", "groupedµs", "entryµs", "entry_coldµs", "entry2_coldµs",
-        "GB/s_cold", "nw2/4/8", "GB/s_g", "GB/s_e"
+        "case",
+        "rows",
+        "k",
+        "ent",
+        "groupedµs",
+        "entryµs",
+        "entry_coldµs",
+        "entry2_coldµs",
+        "GB/s_cold",
+        "nw2/4/8",
+        "GB/s_g",
+        "GB/s_e"
     );
 
     let cases = [
         // ① 生产形状
-        Case { tag: "gate/up (prod)", ty: Ty::Iq4Xs, rows: 512, k: 2048 },
-        Case { tag: "down    (prod)", ty: Ty::Q4K, rows: 2048, k: 512 },
+        Case {
+            tag: "gate/up (prod)",
+            ty: Ty::Iq4Xs,
+            rows: 512,
+            k: 2048,
+        },
+        Case {
+            tag: "down    (prod)",
+            ty: Ty::Q4K,
+            rows: 2048,
+            k: 512,
+        },
         // ② 交叉形状（拆开"格式"与"每行字节数"）
-        Case { tag: "cross iq4xs@k512", ty: Ty::Iq4Xs, rows: 2048, k: 512 },
-        Case { tag: "cross q4k@k2048", ty: Ty::Q4K, rows: 512, k: 2048 },
+        Case {
+            tag: "cross iq4xs@k512",
+            ty: Ty::Iq4Xs,
+            rows: 2048,
+            k: 512,
+        },
+        Case {
+            tag: "cross q4k@k2048",
+            ty: Ty::Q4K,
+            rows: 512,
+            k: 2048,
+        },
         // ③ 长 k 参考（看带宽上限）
-        Case { tag: "ref iq4xs@k8192", ty: Ty::Iq4Xs, rows: 512, k: 8192 },
+        Case {
+            tag: "ref iq4xs@k8192",
+            ty: Ty::Iq4Xs,
+            rows: 512,
+            k: 8192,
+        },
     ];
 
     let slots = 256usize; // Qwen4 = 256 experts（全驻留 ⇒ 槽号 == 专家号）
@@ -227,7 +262,7 @@ fn gguf_expert_bench() {
         let (xp, _) = d_xq.device_ptr(&stream);
 
         let out_ld = case.rows;
-        let mut d_out = unsafe { stream.alloc::<u16>(64 * out_ld) }.unwrap();
+        let d_out = unsafe { stream.alloc::<u16>(64 * out_ld) }.unwrap();
         let (yp, _) = d_out.device_ptr(&stream);
 
         for &entries in &[1usize, 8, 16, 32] {
@@ -247,8 +282,12 @@ fn gguf_expert_bench() {
             stream.memcpy_htod(&off, &mut d_off).unwrap();
             let (op, _) = d_off.device_ptr(&stream);
 
-            let (rows_i, k_i, kp_i, ld_i) =
-                (case.rows as i32, case.k as i32, k_padded as i32, out_ld as i32);
+            let (rows_i, k_i, kp_i, ld_i) = (
+                case.rows as i32,
+                case.k as i32,
+                k_padded as i32,
+                out_ld as i32,
+            );
             let (entries_i, slots_i, zero_i) = (entries as i32, slots as i32, 0i32);
 
             let g_grid = ((case.rows.div_ceil(N_WARPS)) as u32, slots as u32, 1);
@@ -276,7 +315,11 @@ fn gguf_expert_bench() {
                     .arg(&zero_i) // out_off
                     .arg(&ld_i) // out_ld
                     .arg(&zero_i) // gsrc
-                    .launch(LaunchConfig { grid_dim: g_grid, block_dim: block, shared_mem_bytes: 0 })
+                    .launch(LaunchConfig {
+                        grid_dim: g_grid,
+                        block_dim: block,
+                        shared_mem_bytes: 0,
+                    })
                     .expect("grouped");
             });
             // **冷权重对照**：ROT 组 route 轮转覆盖整个 256 槽 bank（每组 entries 个不同专家）
@@ -284,7 +327,7 @@ fn gguf_expert_bench() {
             let mut rot_dev: Vec<cudarc::driver::CudaSlice<f32>> = Vec::with_capacity(ROT);
             for r in 0..ROT {
                 let v: Vec<f32> = (0..entries)
-                    .map(|e| (((r * entries + e) % slots) as f32))
+                    .map(|e| ((r * entries + e) % slots) as f32)
                     .collect();
                 let mut d = unsafe { stream.alloc::<f32>(entries) }.unwrap();
                 stream.memcpy_htod(&v, &mut d).unwrap();
@@ -306,7 +349,11 @@ fn gguf_expert_bench() {
                     .arg(&zero_i)
                     .arg(&ld_i)
                     .arg(&zero_i)
-                    .launch(LaunchConfig { grid_dim: e_grid, block_dim: block, shared_mem_bytes: 0 })
+                    .launch(LaunchConfig {
+                        grid_dim: e_grid,
+                        block_dim: block,
+                        shared_mem_bytes: 0,
+                    })
                     .expect("entry-cold");
             });
             // 冷档每个 entry 都是**不同专家** ⇒ 有效字节 = entries × 单专家字节
@@ -334,15 +381,25 @@ fn gguf_expert_bench() {
                         .arg(&zero_i)
                         .arg(&ld_i)
                         .arg(&zero_i)
-                        .launch(LaunchConfig { grid_dim: g, block_dim: blk, shared_mem_bytes: 0 })
+                        .launch(LaunchConfig {
+                            grid_dim: g,
+                            block_dim: blk,
+                            shared_mem_bytes: 0,
+                        })
                         .expect("entry-nw");
                 });
                 warp_sweep.push((nw, t));
             }
             // **两行/流水档冷计时**（M5-k）：grid.x 减半、每 warp 吃相邻两行
             let (fe2, e2_grid) = match case.ty {
-                Ty::Iq4Xs => (&gu_e2, ((case.rows.div_ceil(2 * N_WARPS)) as u32, entries as u32, 1)),
-                Ty::Q4K => (&dn_e2, ((case.rows.div_ceil(2 * N_WARPS)) as u32, entries as u32, 1)),
+                Ty::Iq4Xs => (
+                    &gu_e2,
+                    ((case.rows.div_ceil(2 * N_WARPS)) as u32, entries as u32, 1),
+                ),
+                Ty::Q4K => (
+                    &dn_e2,
+                    ((case.rows.div_ceil(2 * N_WARPS)) as u32, entries as u32, 1),
+                ),
             };
             let t_entry2_cold = time_us_rot(&stream, 60, ROT, |i| unsafe {
                 stream
@@ -359,7 +416,11 @@ fn gguf_expert_bench() {
                     .arg(&zero_i)
                     .arg(&ld_i)
                     .arg(&zero_i)
-                    .launch(LaunchConfig { grid_dim: e2_grid, block_dim: block, shared_mem_bytes: 0 })
+                    .launch(LaunchConfig {
+                        grid_dim: e2_grid,
+                        block_dim: block,
+                        shared_mem_bytes: 0,
+                    })
                     .expect("entry2-cold");
             });
             let t_entry = time_us_amortized_reps(&stream, 3, 100, || unsafe {
@@ -377,7 +438,11 @@ fn gguf_expert_bench() {
                     .arg(&zero_i)
                     .arg(&ld_i)
                     .arg(&zero_i)
-                    .launch(LaunchConfig { grid_dim: e_grid, block_dim: block, shared_mem_bytes: 0 })
+                    .launch(LaunchConfig {
+                        grid_dim: e_grid,
+                        block_dim: block,
+                        shared_mem_bytes: 0,
+                    })
                     .expect("entry");
             });
 
@@ -415,7 +480,6 @@ fn gguf_expert_bench() {
     }
 }
 
-
 /// **prefill 档专家 GEMM 台子**（2026-12-13 W3）。
 ///
 /// 生产 prefill 的形状：`entries = T·top_k`（T=2048、top_k=8 ⇒ 16384），
@@ -446,7 +510,12 @@ fn gguf_expert_prefill_bench() {
     ] {
         let (be, bb) = (ty.block_bytes(), 0);
         let _ = bb;
-        let row_bytes = k / QK_K * (if be == BYTES_IQ4XS { BYTES_IQ4XS } else { BYTES_Q4K });
+        let row_bytes = k / QK_K
+            * (if be == BYTES_IQ4XS {
+                BYTES_IQ4XS
+            } else {
+                BYTES_Q4K
+            });
         let bank_bytes = slots * rows * row_bytes;
         let w = vec![0xA5u8; bank_bytes];
         let mut d_w = unsafe { stream.alloc::<u8>(bank_bytes) }.unwrap();
@@ -461,9 +530,9 @@ fn gguf_expert_prefill_bench() {
         let z1 = vec![0f32; 1];
         stream.memcpy_htod(&z1, &mut d_src).unwrap();
         let (sp, _) = d_src.device_ptr(&stream);
-        let mut d_xq = unsafe { stream.alloc::<u8>(65536 * (k / 32 * BYTES_Q8_1)) }.unwrap();
+        let d_xq = unsafe { stream.alloc::<u8>(65536 * (k / 32 * BYTES_Q8_1)) }.unwrap();
         let (xp, _) = d_xq.device_ptr(&stream);
-        let mut d_out = unsafe { stream.alloc::<u16>(65536 * rows) }.unwrap();
+        let d_out = unsafe { stream.alloc::<u16>(65536 * rows) }.unwrap();
         let (yp, _) = d_out.device_ptr(&stream);
 
         for &entries in &[512usize, 2048, 16384] {
@@ -499,7 +568,11 @@ fn gguf_expert_prefill_bench() {
                     .arg(&zero_i)
                     .arg(&ld_i)
                     .arg(&zero_i)
-                    .launch(LaunchConfig { grid_dim: grid, block_dim: block, shared_mem_bytes: 0 })
+                    .launch(LaunchConfig {
+                        grid_dim: grid,
+                        block_dim: block,
+                        shared_mem_bytes: 0,
+                    })
                     .expect("grouped prefill");
             });
             let distinct = entries.min(slots);

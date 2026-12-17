@@ -234,6 +234,7 @@ async fn init_staging_header<D: DeviceClient>(
 /// **放弃本次 AR**（头注 D4："宁可整轮失败，不可静默出结果"）。而此前只有
 /// **装配期**查过一次 err；推理期再出错完全无人读 ⇒ 引擎把半份 reduce
 /// 当正确结果继续算（症状 = 输出变蠢、无报错、随进程相位出现）。
+#[cfg(test)]
 pub(crate) async fn check_staging_health<D: DeviceClient>(
     dev0: &RankDev<D>,
     dev1: &RankDev<D>,
@@ -1311,9 +1312,7 @@ async fn handshake_staging(
             .peer_import_rw(cred1, bytes, uuid1.to_string(), "tp.peer.r0")
             .await
     } else {
-        face0
-            .peer_import(cred1, bytes, &uuid1, "tp.peer.r0")
-            .await
+        face0.peer_import(cred1, bytes, uuid1, "tp.peer.r0").await
     };
     let p0 = match p0 {
         Ok(v) => v,
@@ -1334,9 +1333,7 @@ async fn handshake_staging(
             .peer_import_rw(cred0, bytes, uuid0.to_string(), "tp.peer.r1")
             .await
     } else {
-        face1
-            .peer_import(cred0, bytes, &uuid0, "tp.peer.r1")
-            .await
+        face1.peer_import(cred0, bytes, uuid0, "tp.peer.r1").await
     };
     let p1 = match p1 {
         Ok(v) => v,

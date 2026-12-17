@@ -318,7 +318,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 ))
             })?;
         // 草稿文本影子序列的紧凑 position（图片已剔除）。
-        let draft_pos = self.ingress.active_turn()?.draft_text_pos();
+        let _draft_pos = self.ingress.active_turn()?.draft_text_pos();
         // 调试门:decode 步粒度
         owl_shared::step_gate!("engine.decode").await;
         let prof = self.boot.probes.step_profile;
@@ -389,7 +389,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             // （head/采样/输出）；读面三个自适口已经把输出路由到 peer。
             let t_tl = std::time::Instant::now();
             mrec_at("pp.tl.dec.s0.enq", &t_tl);
-            let crate::running::DeviceSet { dev, peer, link, .. } = &mut self.device;
+            let crate::running::DeviceSet {
+                dev, peer, link, ..
+            } = &mut self.device;
             let last = peer.as_mut().ok_or_else(|| ModelError::EngineInvariant {
                 what: "decode: PP 档缺末段（peer）".into(),
             })?;
@@ -423,32 +425,28 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 let mut srcs: Vec<Bytes> = Vec::with_capacity(streams);
                 for i in 0..streams {
                     let name = format!("h{i}");
-                    srcs.push(
-                        dev.graphs
-                            .session
-                            .output_block(&name)
-                            .ok_or_else(|| ModelError::EngineInvariant {
-                                what: format!("decode: 首段图无输出槽 {name}"),
-                            })?,
-                    );
+                    srcs.push(dev.graphs.session.output_block(&name).ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: format!("decode: 首段图无输出槽 {name}"),
+                        }
+                    })?);
                 }
                 let t_d = std::time::Instant::now();
-                link.send_all(dev.graphs.session.face_mut(), &srcs, 1).await?;
+                link.send_all(dev.graphs.session.face_mut(), &srcs, 1)
+                    .await?;
                 t_ho_d += t_d.elapsed();
                 mrec_at("pp.tl.dec.card0.done", &t_tl);
                 for i in 0..streams {
                     let name = format!("h{i}");
-                    dsts.push(
-                        last.graphs
-                            .session
-                            .input_block(&name)
-                            .ok_or_else(|| ModelError::EngineInvariant {
-                                what: format!("decode: 末段图无输入槽 {name}"),
-                            })?,
-                    );
+                    dsts.push(last.graphs.session.input_block(&name).ok_or_else(|| {
+                        ModelError::EngineInvariant {
+                            what: format!("decode: 末段图无输入槽 {name}"),
+                        }
+                    })?);
                 }
                 let t_h = std::time::Instant::now();
-                link.recv_all(last.graphs.session.face_mut(), &dsts, 1).await?;
+                link.recv_all(last.graphs.session.face_mut(), &dsts, 1)
+                    .await?;
                 t_ho_h += t_h.elapsed();
             }
             // **诊断面**（`[probes] layer_fnv`，默认关）：段间 h = 首段末层输出，
@@ -861,13 +859,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     .0 as u32
             } else {
                 // **PP**：token 在末段（`read_output_f32` 自适路由）。
-                let tok_f = self
-                    .device
-                    .read_output_f32("token")
-                    .await?
-                    .ok_or_else(|| ModelError::EngineInvariant {
+                let tok_f = self.device.read_output_f32("token").await?.ok_or_else(|| {
+                    ModelError::EngineInvariant {
                         what: "decode: 会话图无 token 输出（末段未 step？）".into(),
-                    })?;
+                    }
+                })?;
                 tok_f[0] as u32
             }
         };

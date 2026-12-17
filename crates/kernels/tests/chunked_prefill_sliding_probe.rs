@@ -63,7 +63,7 @@ fn host_ref(q: &[u16], k: &[u16], v: &[u16], hd: usize) -> Vec<f32> {
             } else {
                 0
             };
-            for b in start..=t {
+            for (b, slot) in qk.iter_mut().enumerate().take(t + 1).skip(start) {
                 let pb = b / PAGE;
                 let bb = b % PAGE;
                 let mut s = 0f32;
@@ -73,7 +73,7 @@ fn host_ref(q: &[u16], k: &[u16], v: &[u16], hd: usize) -> Vec<f32> {
                     let kidx = pb * kbs + kvh * khs + bb * X + gy * (PAGE * X) + gx;
                     s += f16_to_f32(q[(t * NUM_HEADS + h) * hd + d]) * f16_to_f32(k[kidx]);
                 }
-                qk[b] = s * scale;
+                *slot = s * scale;
             }
             let m = qk[start..=t]
                 .iter()
@@ -82,11 +82,11 @@ fn host_ref(q: &[u16], k: &[u16], v: &[u16], hd: usize) -> Vec<f32> {
             let l: f32 = qk[start..=t].iter().map(|&x| (x - m).exp()).sum();
             for d in 0..hd {
                 let mut acc = 0f32;
-                for b in start..=t {
+                for (b, &qkb) in qk.iter().enumerate().take(t + 1).skip(start) {
                     let pb = b / PAGE;
                     let bb = b % PAGE;
                     let vidx = pb * kbs + kvh * khs + d * PAGE + bb;
-                    acc += (qk[b] - m).exp() * f16_to_f32(v[vidx]);
+                    acc += (qkb - m).exp() * f16_to_f32(v[vidx]);
                 }
                 out[(t * NUM_HEADS + h) * hd + d] = acc / l;
             }

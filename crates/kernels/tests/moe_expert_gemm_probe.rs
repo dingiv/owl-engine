@@ -185,7 +185,7 @@ fn moe_expert_gemm_and_gemv_match_reference() {
     {
         let src =
             <owl_kernels::ops::elems::MoeExpertGemmF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-        owl_macros::launch_aot!(
+        let _ = owl_macros::launch_aot!(
             &mut res,
             exec,
             "owl_moe_expert_gemm_f8w_f16",
@@ -210,7 +210,7 @@ fn moe_expert_gemm_and_gemv_match_reference() {
     {
         let src =
             <owl_kernels::ops::elems::MoeExpertGemvF8wF16 as owl_kernels::spec::KernelSpec>::SRC;
-        owl_macros::launch_aot!(
+        let _ = owl_macros::launch_aot!(
             &mut res,
             exec,
             "owl_moe_expert_gemv_f8w_f16",

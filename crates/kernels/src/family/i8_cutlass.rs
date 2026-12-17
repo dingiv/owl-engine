@@ -14,15 +14,7 @@ pub const I8_GEMM_C32: &str = "owl_i8_gemm_c32";
 #[cfg(feature = "cutlass-i8")]
 extern "C" {
     /// 见 `cu/elems/i8_gemm_cutlass.cu`;返回 0 = 成功。
-    fn owl_i8_gemm_c32(
-        x: u64,
-        w: u64,
-        c: u64,
-        m: i32,
-        n: i32,
-        k: i32,
-        stream: u64,
-    ) -> i32;
+    fn owl_i8_gemm_c32(x: u64, w: u64, c: u64, m: i32, n: i32, k: i32, stream: u64) -> i32;
 }
 
 /// 发射 int8 GEMM(设备指针 + 当前流)。

@@ -859,13 +859,6 @@ impl<D: DeviceClient> GraphPlan<D> {
         Ok((vals, row_elems))
     }
 
-    /// face 访问器(crate 内编排层用:turn 切换时的状态重置等
-    /// 槽外设备操作;对外仍零暴露 —— face 不出 engine crate)
-    /// 只读面（拿 uuid 之类的事实；不改设备状态）。
-    pub(crate) fn face(&self) -> &D {
-        &self.face
-    }
-
     pub(crate) fn face_mut(&mut self) -> &mut D {
         &mut self.face
     }

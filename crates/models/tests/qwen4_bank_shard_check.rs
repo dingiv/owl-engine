@@ -8,8 +8,8 @@
 //! OWL_QWEN4_FP8=<官方目录> cargo test -p owl-models --test qwen4_bank_shard_check
 //! ```
 
-use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::formats::qwen4::bank::Qwen4BankSource;
+use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::formats::safetensors::SafeTensorsSource;
 use owl_models::module::WeightSource;
 

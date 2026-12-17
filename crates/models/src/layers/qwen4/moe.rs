@@ -90,7 +90,10 @@ impl MoeSpec {
         if count == 0 {
             return Err("MoeSpec: 专家窗口 count 必须 > 0".into());
         }
-        if base.checked_add(count).is_none_or(|end| end > self.num_experts) {
+        if base
+            .checked_add(count)
+            .is_none_or(|end| end > self.num_experts)
+        {
             return Err(format!(
                 "MoeSpec: 专家窗口 [{base}, {}+{count}) 越界（全局 E={}）",
                 base, self.num_experts
@@ -224,6 +227,7 @@ pub struct SparseMoe {
 }
 
 /// expert 权重的两种形态：全驻留 bank / host store + K 槽（Paged）。
+#[allow(clippy::large_enum_variant)]
 enum BankMode {
     Full(ExpertBank),
     Paged,
@@ -460,7 +464,7 @@ pub fn routed_forward_pre_logits(
     let token_ids = disp.slice_view(0, vec![slots]);
     let xe = TensorOps::call(SemanticKernel::Embed)
         .aux(&[slots])
-        .arg(&x16)
+        .arg(x16)
         .arg(&token_ids)
         .arg_usize(spec.hidden)
         .with_shape(Dtype::F16, vec![slots, spec.hidden]);
@@ -468,9 +472,13 @@ pub fn routed_forward_pre_logits(
     let decode = t == 1;
     let gemm = |x: &TensorOps, w: &TensorOps, s: &TensorOps, rows: usize, cols: usize| {
         if decode {
-            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv(x, &off, w, s, slots, rows, cols, e)
+            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv(
+                x, &off, w, s, slots, rows, cols, e,
+            )
         } else {
-            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm(x, &off, w, s, slots, rows, cols, e)
+            crate::layers::qwen4::moe::expert_gemm::moe_expert_gemm(
+                x, &off, w, s, slots, rows, cols, e,
+            )
         }
     };
     let gate = gemm(
@@ -756,7 +764,12 @@ impl Module for SparseMoe {
                     let folded = if SHARED_SILU_FOLD {
                         match &fused {
                             Some(lg) => self.shared.forward_gate_up_down_add_shared(
-                                &x2, ctx, &routed, lg, e + 1, e,
+                                &x2,
+                                ctx,
+                                &routed,
+                                lg,
+                                e + 1,
+                                e,
                             ),
                             None => None,
                         }
@@ -771,9 +784,10 @@ impl Module for SparseMoe {
                                 Some(lg) => (lg.clone(), e + 1, e),
                                 None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
                             };
-                            match self.shared.forward_down_add_shared(
-                                &h, &routed, &sg_logits, sg_stride, sg_col,
-                            ) {
+                            match self
+                                .shared
+                                .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
+                            {
                                 Some(y) => y,
                                 None => add_shared(
                                     &routed,
@@ -844,6 +858,7 @@ impl Loadable for SparseMoe {
 }
 
 /// FeedForward 接缝：稠密路径与 Qwen4 MoE 并列。
+#[allow(clippy::large_enum_variant)]
 pub enum FeedForward {
     Dense(Mlp),
     SparseMoe(SparseMoe),
@@ -1225,15 +1240,13 @@ pub fn front_route_dispatch(
     let total = 2 * slots + (experts + 1) + 3 * slots;
     let bad = |detail: String| {
         let p = |n: usize| TensorOps::poisoned(Dtype::F32, vec![n], detail.clone());
-        (
-            p(slots),
-            p(slots),
-            p(experts + 1),
-            p(3 * slots),
-        )
+        (p(slots), p(slots), p(experts + 1), p(3 * slots))
     };
     if logits.dtype != Dtype::F32 {
-        return bad(format!("moe::front: logits 必须是 F32，得 {:?}", logits.dtype));
+        return bad(format!(
+            "moe::front: logits 必须是 F32，得 {:?}",
+            logits.dtype
+        ));
     }
     let ls = logits.shape();
     if ls.len() != 2 || ls[0] != 1 || ls[1] != lstride {
@@ -1305,6 +1318,9 @@ impl DispatchLayout {
     }
     pub fn len(&self) -> usize {
         3 * self.slots
+    }
+    pub fn is_empty(&self) -> bool {
+        self.slots == 0
     }
 }
 
@@ -1631,7 +1647,9 @@ pub fn localize(
         ));
     }
     if count == 0 || slots == 0 {
-        return bad(format!("moe::localize: count/slots 必须 > 0（得 {count}/{slots}）"));
+        return bad(format!(
+            "moe::localize: count/slots 必须 > 0（得 {count}/{slots}）"
+        ));
     }
     TensorOps::call(SemanticKernel::MoeLocalizeF32)
         .arg(weights)
@@ -1889,9 +1907,7 @@ mod tests {
 
     /// 毒化细节里是否含某子串（`TensorOps.err` 是 `Option<LazyError>`）。
     fn has_err(t: &TensorOps, needle: &str) -> bool {
-        t.err
-            .as_ref()
-            .is_some_and(|e| e.detail.contains(needle))
+        t.err.as_ref().is_some_and(|e| e.detail.contains(needle))
     }
 
     /// **EP 入口点的声明面校验**（2026-12-17 复核）：`rank_plan_zeroed` /
@@ -1901,7 +1917,7 @@ mod tests {
     fn zeroed_route_helpers_reject_bad_declarations() {
         let ids = TensorOps::from_host(Dtype::F32, vec![4], &f32b(&[0.0, 1.0, 0.0, 1.0]));
         let w = TensorOps::from_host(Dtype::F32, vec![4], &f32b(&[1.0, 0.5, 0.5, 0.5]));
-        let ids16 = TensorOps::from_host(Dtype::F16, vec![4], &vec![0u8; 8]);
+        let ids16 = TensorOps::from_host(Dtype::F16, vec![4], &[0u8; 8]);
         // dtype 错
         let (d, o) = rank_plan_zeroed(&ids16, &w, 2, 4, 2);
         assert!(d.is_poisoned() && o.is_poisoned());
@@ -2035,7 +2051,9 @@ mod tests {
             let got = harvest_f16(&mut gpu, &routed_forward(spec, &x, &router, &bank)).await;
             let mut want = Vec::with_capacity(t * h);
             for row in xv.chunks(h) {
-                want.extend(crate::formats::qwen4::reference::moe_token(row, h, i, k, &weights).unwrap());
+                want.extend(
+                    crate::formats::qwen4::reference::moe_token(row, h, i, k, &weights).unwrap(),
+                );
             }
             let mut max_ref = 0f32;
             let mut max_d = 0f32;
@@ -2060,7 +2078,7 @@ mod tests {
         let (t, h) = (2usize, 4usize);
         let half_zeros: Vec<u8> = vec![0u8; t * h * 2];
         let one = half::f16::from_f32(1.0).to_le_bytes();
-        let ones: Vec<u8> = std::iter::repeat(one).take(t * h).flatten().collect();
+        let ones: Vec<u8> = std::iter::repeat_n(one, t * h).flatten().collect();
         let routed = TensorOps::from_host(Dtype::F16, vec![t, h], &half_zeros);
         let shared = TensorOps::from_host(Dtype::F16, vec![t, h], &ones);
         let sg = TensorOps::from_host(Dtype::F32, vec![t, 1], &f32b(&[0.0, 0.0]));

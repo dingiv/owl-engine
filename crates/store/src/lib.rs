@@ -46,31 +46,31 @@
 #![deny(clippy::unwrap_used)]
 #![warn(missing_docs)]
 
-mod facts;
-mod moe;
-mod moe_audit;
 mod boot_trim;
 mod budget;
 mod disk;
 mod disk_index;
 mod disk_ledger;
 mod error;
+mod facts;
 mod hooks;
 mod host;
 mod id;
 mod kv;
 mod kv_block_store;
+mod moe;
+mod moe_audit;
 mod plan;
 mod policy;
 mod pool_budget;
 mod pressure;
-mod store_core;
 mod reservations;
 mod select;
 mod session;
 mod shared_budget;
 mod snap_plan;
 mod state;
+mod store_core;
 mod tier;
 
 pub use boot_trim::{plan_boot_disk_trim, BootDiskGeometry, BootDiskTrimPlan, DiskResident};
@@ -95,26 +95,24 @@ pub use kv_block_store::CachePolicy;
 pub use kv_block_store::{
     abort_offload, abort_onload, commit_offload, commit_onload, is_host_placeholder, plan_offload,
     plan_offload_blocks, plan_onload, plan_read_blocks, reclaim_slot_table, recycle_read_plan,
-    BlockClass, KvBlockStore, BlockOutPlan, Carrier, ChainCand, ChainHit, InPlan, KvBlockConfig, KvBlockOps,
-    KvBlockStats, OutPlan, PieceSpec, PoolLayout, ReadPlan, SkipWhy, HOST_PLACEHOLDER,
+    BlockClass, BlockOutPlan, Carrier, ChainCand, ChainHit, InPlan, KvBlockConfig, KvBlockOps,
+    KvBlockStats, KvBlockStore, OutPlan, PieceSpec, PoolLayout, ReadPlan, SkipWhy,
+    HOST_PLACEHOLDER,
 };
+pub use moe::MoeGeom;
+pub use moe_audit::{MoeAuditSample, MoeMove, MoeMoveKind};
 pub use plan::{
     auto_pool_tokens, CardPlan, ComponentId, MemComponent, MemoryPlan, PlanCheck, PlanPolicy,
     PlanSource, PoolPlan, TierPlan,
 };
 pub use policy::{
-    AdmissionPolicy, EvictCandidate, EvictPolicy, EvictPolicyKind, LrfuPolicy, LruPolicy, ResourceDomain,
-    QueuePolicy, NO_SESSION,
+    AdmissionPolicy, EvictCandidate, EvictPolicy, EvictPolicyKind, LrfuPolicy, LruPolicy,
+    QueuePolicy, ResourceDomain, NO_SESSION,
 };
 pub use pool_budget::{
     pool_cap_tokens, PoolCap, PoolCapInputs, PoolFixedInputs, PoolFixedTerms, PoolTokenTerms,
 };
 pub use pressure::{PressurePolicy, PressureSignals};
-pub use store_core::{
-    AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
-    KvCheckpointPlan, OpenLoan, Protected, RecallHit, RecallMode, StoreCore, SnapAssetDrop,
-    SnapDropPlan, SnapEvictPreview, SnapRelease, StoreReport, SwapKvPlan, TurnRelease,
-};
 pub use reservations::{Grant, GrantReport, ReservationId, ReservationKind, ReservationLedger};
 pub use select::{
     assemble_view, block_mass, coverage_curve, derope_halves_inplace, derope_pair, f16_to_f32_pub,
@@ -123,18 +121,21 @@ pub use select::{
     ViewPlan,
 };
 pub use session::{
-    AdmissionDecision, AdmissionRequest, AgentSession, BankPlan, ChainAdvance, ColdSessionRank,
-    IdleSessionHit, IdleSessionLookup, ImageGapCommit, ImgSpan, Pos3, ProtectPromptFact,
-    ProtectTurnFact, RequestDeletionFact, RequestPrefixFacts, RequestPrefixPlan, SessionAssets,
-    SessionPrefixHit, SessionTable, Store, TurnLedgerCommit, TurnSnapLayout, TurnSnapLayoutInput,
-    WrittenPrefixCommit, block_tags, block_tags_pos,
+    block_tags, block_tags_pos, AdmissionDecision, AdmissionRequest, AgentSession, BankPlan,
+    ChainAdvance, ColdSessionRank, IdleSessionHit, IdleSessionLookup, ImageGapCommit, ImgSpan,
+    Pos3, ProtectPromptFact, ProtectTurnFact, RequestDeletionFact, RequestPrefixFacts,
+    RequestPrefixPlan, SessionAssets, SessionPrefixHit, SessionTable, Store, TurnLedgerCommit,
+    TurnSnapLayout, TurnSnapLayoutInput, WrittenPrefixCommit,
 };
-pub use moe::MoeGeom;
-pub use moe_audit::{MoeAuditSample, MoeMove, MoeMoveKind};
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
 pub use snap_plan::{plan as plan_snap_layout, SnapPlan, SnapPlanCfg, SnapPlanInput};
 pub use state::{
     SnapAdmit, SnapAdmitPolicy, SnapDurability, SnapHolder, SnapRole, SnapSkip, StateStore,
+};
+pub use store_core::{
+    AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
+    KvCheckpointPlan, OpenLoan, Protected, RecallHit, RecallMode, SnapAssetDrop, SnapDropPlan,
+    SnapEvictPreview, SnapRelease, StoreCore, StoreReport, SwapKvPlan, TurnRelease,
 };
 pub use tier::{
     book_lock, ledger_entry, shared_ledger, tier_budget_of, AssetKind, EventRow, LedgerBook,

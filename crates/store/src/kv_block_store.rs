@@ -855,7 +855,6 @@ impl KvBlockStore {
         out
     }
 
-
     /// **整链还留在设备上的块数**(= 一次整链下沉要借几个宿主槽；
     /// `None` = 本链不可整条下沉，与 [`crate::kv_block_store::plan_offload`] 同判据)。
     pub fn chain_dev_span(&self, tail: ChainHash) -> Option<usize> {
@@ -1000,7 +999,6 @@ impl KvBlockStore {
     pub fn slots_total(&self) -> usize {
         self.kv.slots_total()
     }
-
 
     /// **链级卸载候选**(§14.6 链级卸载律)—— 按**链尾新鲜度**出**整条链**。
     ///
@@ -1376,6 +1374,7 @@ impl KvBlockStore {
         self.kv.touch_chains(chains);
     }
 
+    /// 查询块当前载体（设备槽 / 宿主 / 磁盘）；不在账则报错。
     pub fn carrier_of(&self, chain: ChainHash) -> StoreResult<Carrier> {
         match self.kv.locate(chain) {
             Some(crate::tier::Tier::Gpu) => Ok(Carrier::Device(self.kv.bound_slot(chain)?)),
@@ -1433,7 +1432,9 @@ impl KvBlockStore {
             .as_ref()
             .map(|l| l.pieces.as_slice())
             .ok_or_else(|| {
-                StoreError::Invariant("KV 块账房未注册池布局(engine 应在 boot 调 attach_pool)".into())
+                StoreError::Invariant(
+                    "KV 块账房未注册池布局(engine 应在 boot 调 attach_pool)".into(),
+                )
             })
     }
 }
@@ -1506,7 +1507,10 @@ pub struct OutPlan {
 ///
 /// 纯 host(算片 + 借台);无票块**不影响**有票块;全无票 ⇒ `blocks` 为空、
 /// 不借宿主台(调用方零副作用即可早退)。
-pub fn plan_offload_blocks(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreResult<BlockOutPlan> {
+pub fn plan_offload_blocks(
+    kv_blocks: &mut KvBlockStore,
+    chains: &[ChainHash],
+) -> StoreResult<BlockOutPlan> {
     kv_blocks.pieces()?; // 未注册布局 = 先拒
     let mut blocks: Vec<(ChainHash, u32)> = Vec::new();
     let mut skipped: Vec<(ChainHash, SkipWhy)> = Vec::new();
@@ -1617,7 +1621,10 @@ impl ReadPlan {
 }
 
 /// **逐块只读出片**（见 [`ReadPlan`]）。纯 host、零 I/O、**不改任何账**。
-pub fn plan_read_blocks(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreResult<ReadPlan> {
+pub fn plan_read_blocks(
+    kv_blocks: &mut KvBlockStore,
+    chains: &[ChainHash],
+) -> StoreResult<ReadPlan> {
     kv_blocks.pieces()?; // 未注册布局 = 先拒
     let mut blocks: Vec<(ChainHash, u32)> = Vec::new();
     let mut skipped: Vec<(ChainHash, SkipWhy)> = Vec::new();
@@ -1750,7 +1757,10 @@ pub fn commit_offload(
     // ⇒ 落地前**再问一次**，越界就按与 `plan_capacity` **同一条政策**先逐最冷
     // （保护本批链：它们的内容马上要落宿主，让位不能反手删掉已在宿主的那几块），
     // 然后照常落。没有可削的面时仍由 `land` 响亮拒（不静默）。
-    let fresh = items.iter().filter(|(c, _)| !kv_blocks.host_contains(*c)).count();
+    let fresh = items
+        .iter()
+        .filter(|(c, _)| !kv_blocks.host_contains(*c))
+        .count();
     let deficit = kv_blocks.host.land_deficit(fresh, items.len());
     if deficit > 0 {
         let protect: Vec<ChainHash> = blocks.iter().map(|(c, _)| *c).collect();
@@ -1815,9 +1825,9 @@ pub fn plan_onload(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreR
         });
     }
     kv_blocks.pieces()?; // 未注册布局 = 先拒(别先动宿主)
-                   // **零副作用预检**：槽不够时先拒，不能让“已从宿主 take 一半”的
-                   // 半态交给回滚（回滚失败就是账/内容分叉）。调用方应重新
-                   // pool_housekeeping 腾槽后再来。
+                         // **零副作用预检**：槽不够时先拒，不能让“已从宿主 take 一半”的
+                         // 半态交给回滚（回滚失败就是账/内容分叉）。调用方应重新
+                         // pool_housekeeping 腾槽后再来。
     if kv_blocks.kv.slots_free() < chains.len() {
         return Err(StoreError::Exhausted(format!(
             "回灌计划槽不足:需 {} / 空闲 {}（先腾设备槽再回灌）",
@@ -1841,7 +1851,8 @@ pub fn plan_onload(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreR
         match kv_blocks.kv.alloc_slot() {
             Ok(s) => slots.push(s),
             Err(e) => {
-                let rb = release_slots(kv_blocks, &slots).and(put_back_host(kv_blocks, chains, bufs));
+                let rb =
+                    release_slots(kv_blocks, &slots).and(put_back_host(kv_blocks, chains, bufs));
                 return Err(finish_rollback("回灌计划·槽分配", e, rb));
             }
         }
@@ -1922,7 +1933,11 @@ pub fn commit_onload(
 
 /// **回灌回滚**(搬运失败后调用;纯 host):槽归还 + 条目删(内容已丢)。
 /// 不短路:每条都走完(半删 = 假账);返回第一处错误。
-pub fn abort_onload(kv_blocks: &mut KvBlockStore, chains: &[ChainHash], slots: &[u32]) -> StoreResult<()> {
+pub fn abort_onload(
+    kv_blocks: &mut KvBlockStore,
+    chains: &[ChainHash],
+    slots: &[u32],
+) -> StoreResult<()> {
     let mut first = release_slots(kv_blocks, slots);
     for c in chains {
         let r = kv_blocks.kv.drop_entry(*c).map(|_| ());
@@ -2012,7 +2027,6 @@ pub(crate) fn in_pieces(
     }
     Ok(out)
 }
-
 
 impl KvBlockStore {
     /// 整链下沉计划（账号 + 宿主物理；engine 执行 DMA）。

@@ -66,16 +66,16 @@ fn qsa_int8_splitk_merge() {
             d
         }};
     }
-    let mut dq = up!(q);
-    let mut dk = up!(k);
-    let mut dv = up!(v);
-    let mut dks = up!(ks);
-    let mut dvs = up!(vs);
-    let mut dg = up!(gate);
-    let mut dsel = up!(sel);
-    let mut dval = up!(valid);
-    let mut dbt = up!(bt);
-    let mut drq = up!(req);
+    let dq = up!(q);
+    let dk = up!(k);
+    let dv = up!(v);
+    let dks = up!(ks);
+    let dvs = up!(vs);
+    let dg = up!(gate);
+    let dsel = up!(sel);
+    let dval = up!(valid);
+    let dbt = up!(bt);
+    let drq = up!(req);
     let (qp, _) = dq.device_ptr(&stream);
     let (kp, _) = dk.device_ptr(&stream);
     let (vp, _) = dv.device_ptr(&stream);
@@ -91,10 +91,10 @@ fn qsa_int8_splitk_merge() {
 
     let mut outs = vec![];
     for splits in [1usize, 2, 4, 8] {
-        let chunk = (w + splits - 1) / splits;
+        let chunk = w.div_ceil(splits);
         let smem = (4 * (g * chunk + 2 * g * d + g * 8 + g)) as u32;
-        let mut dpart = unsafe { stream.alloc::<f32>(splits * t * hkv * g * (d + 2)).unwrap() };
-        let mut dout = unsafe { stream.alloc::<u16>(t * hq * d).unwrap() };
+        let dpart = unsafe { stream.alloc::<f32>(splits * t * hkv * g * (d + 2)).unwrap() };
+        let dout = unsafe { stream.alloc::<u16>(t * hq * d).unwrap() };
         let (pp, _) = dpart.device_ptr(&stream);
         let (op, _) = dout.device_ptr(&stream);
         let si = splits as i32;
@@ -161,8 +161,8 @@ fn qsa_int8_splitk_merge() {
         outs.push(vals);
     }
     let mut md = 0f32;
-    for a in &outs[0] {
-        for b in outs.iter() {}
+    for _a in &outs[0] {
+        for _b in outs.iter() {}
     } // keep first
     for (i, x) in outs[0].iter().enumerate() {
         for o in &outs[1..] {

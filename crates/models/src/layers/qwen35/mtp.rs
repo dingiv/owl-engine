@@ -17,9 +17,9 @@
 //! specs(qwen35.rs 的 `impl Loadable for MtpPredictor`)—— 家规:模型特有
 //! 键约定住 specs,本组件只持结构与数学。
 
-use crate::layers::qwen35::decoder::DecoderLayer;
 use crate::layers::embedding::Embedding;
 use crate::layers::linear::Linear;
+use crate::layers::qwen35::decoder::DecoderLayer;
 use crate::layers::rmsnorm::RmsNorm;
 use crate::layers::rope::Rope;
 use crate::module::{ForwardCtx, KvBuffers, Module, QuantPlan, SourceFacts};

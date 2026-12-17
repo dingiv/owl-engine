@@ -604,11 +604,9 @@ impl ServerConfig {
                     .map(str::trim)
                 {
                     None | Some("") => None,
-                    Some("none") | Some("off") => {
-                        Some(owl_models::protocol::ReasoningEffort::Off)
-                    }
+                    Some("none") | Some("off") => Some(owl_models::protocol::ReasoningEffort::Off),
                     Some(t) => Some(
-                        owl_models::protocol::ReasoningEffort::from_str(t).ok_or_else(|| {
+                        t.parse::<owl_models::protocol::ReasoningEffort>().map_err(|_| {
                             format!(
                                 "chat_template.toml: reasoning_effort = {t:?} 不在协议档值域 \
                                  (xhigh|high|low|off/none)"

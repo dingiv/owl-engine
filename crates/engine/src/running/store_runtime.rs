@@ -377,7 +377,11 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 盘索引/空转拍仍只给 TurnEnd:中断路径要便宜。
         if release.publish && self.device.paged() {
             let page = self.device.dev.pool.geom.page.max(1);
-            match self.memory.bank.publish_session_chain(release.session, page) {
+            match self
+                .memory
+                .bank
+                .publish_session_chain(release.session, page)
+            {
                 Ok(Some(up)) => {
                     if self.boot.cfg.knobs.probes.debug {
                         owl_shared::log_debug!(
@@ -396,7 +400,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         release.session
                     );
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         }
         // ── H3b：盘索引 / 空转拍（只给正常收尾）─────────────────
@@ -536,7 +540,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         }
         // **宿主快照块回补**：turn 已收尾，这里没有首 token 在等；每次只补
         // 两块，避免把 1.2 GiB 的落页成本一次塞进尾延迟。
-        if release.kind == ReleaseKind::TurnEnd {}
+
         Ok(StoreOutcome::default())
     }
 
@@ -719,7 +723,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // **回灌前置硬校验**（不把 store 的 Unknown 当控制流）：
         // 盘→宿主/腾位之后，本批每个身份都必须真的在宿主层；否则宁可
         // 在这里带块名失败，也不让 `plan_onload` 在半途留下不完整账。
-        if let Some(missing) = chains.iter().find(|c| !self.memory.bank.kv_host_contains(**c)) {
+        if let Some(missing) = chains
+            .iter()
+            .find(|c| !self.memory.bank.kv_host_contains(**c))
+        {
             return Err(ModelError::Msg(format!(
                 "回灌前置:块 {missing:?} 不在宿主层（本批 {} 块；腾位/回填后仍缺失）",
                 chains.len()

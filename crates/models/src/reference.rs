@@ -1109,6 +1109,7 @@ fn ple_conv_prefill_ref(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 fn ple_conv_step_ref(
     x: &Value,
     w: &Value,

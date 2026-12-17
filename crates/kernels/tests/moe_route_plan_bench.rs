@@ -11,7 +11,7 @@
 //! `CUDA_DEVICE_ORDER=PCI_BUS_ID OWL_TEST_DEVICE=0 cargo test --release \
 //!    -p owl-kernels --test moe_route_plan_bench -- --nocapture`
 
-use cudarc::driver::{CudaContext, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -99,9 +99,9 @@ fn moe_route_plan_baseline() {
     let x = f16s(T * HID, 0x11);
     let wr = f32s(E * HID, 0x22);
     let wsg = f32s(HID, 0x33);
-    let d_x = stream.memcpy_stod(&x).unwrap();
-    let d_wr = stream.memcpy_stod(&wr).unwrap();
-    let d_wsg = stream.memcpy_stod(&wsg).unwrap();
+    let d_x = stream.clone_htod(&x).unwrap();
+    let d_wr = stream.clone_htod(&wr).unwrap();
+    let d_wsg = stream.clone_htod(&wsg).unwrap();
     let mut d_lg = stream.alloc_zeros::<f32>(T * (E + 1)).unwrap();
     let mut d_tk = stream.alloc_zeros::<f32>(2 * N + E + 1).unwrap();
     let mut d_sc = stream.alloc_zeros::<f32>(E + 1).unwrap();
@@ -110,7 +110,7 @@ fn moe_route_plan_baseline() {
     let mut d_inv = stream.alloc_zeros::<u32>(N).unwrap();
 
     let cfg_lg = LaunchConfig {
-        grid_dim: (((E + 1 + 7) / 8) as u32, T as u32, 1),
+        grid_dim: ((E + 1).div_ceil(8) as u32, T as u32, 1),
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -195,12 +195,12 @@ fn moe_route_plan_baseline() {
         0, &mut d_sc, &mut d_lg, &mut d_tk, &mut d_off, &mut d_out, &mut d_inv,
     );
     stream.synchronize().unwrap();
-    let off = stream.memcpy_dtov(&d_off).unwrap();
+    let off = stream.clone_dtoh(&d_off).unwrap();
     eprintln!("[moe-rp] off[E]={} (期望 {})", off[E], N);
     assert_eq!(off[E] as usize, N, "offsets 覆盖不对");
 
     let flush = vec![0u8; 64 << 20];
-    let mut d_flush = stream.memcpy_stod(&flush).unwrap();
+    let mut d_flush = stream.clone_htod(&flush).unwrap();
     let mut flush_l2 = || {
         stream.memcpy_htod(&flush, &mut d_flush).unwrap();
     };
@@ -238,9 +238,9 @@ fn moe_route_plan_baseline() {
     );
     stream.synchronize().unwrap();
     let off_ticket = stream
-        .memcpy_dtov(&d_tk.slice(2 * N..2 * N + E + 1))
+        .clone_dtoh(&d_tk.slice(2 * N..2 * N + E + 1))
         .unwrap();
-    let off_old = stream.memcpy_dtov(&d_off).unwrap();
+    let off_old = stream.clone_dtoh(&d_off).unwrap();
     assert_eq!(off_ticket, off_old, "ticket off 与 offsets 核不逐字节");
     // ── 融合核：topk + off + 铺平 一发（对照 = router+offsets+dispatch 三发）──
     let mut d_fw = stream.alloc_zeros::<f32>(N).unwrap();
@@ -279,28 +279,28 @@ fn moe_route_plan_baseline() {
     );
     stream.synchronize().unwrap();
     assert_eq!(
-        stream.memcpy_dtov(&d_fw).unwrap(),
-        stream.memcpy_dtov(&d_tk.slice(0..N)).unwrap(),
+        stream.clone_dtoh(&d_fw).unwrap(),
+        stream.clone_dtoh(&d_tk.slice(0..N)).unwrap(),
         "weights 不等"
     );
     assert_eq!(
-        stream.memcpy_dtov(&d_fi).unwrap(),
-        stream.memcpy_dtov(&d_tk.slice(N..2 * N)).unwrap(),
+        stream.clone_dtoh(&d_fi).unwrap(),
+        stream.clone_dtoh(&d_tk.slice(N..2 * N)).unwrap(),
         "ids 不等"
     );
     assert_eq!(
-        stream.memcpy_dtov(&d_fo).unwrap(),
-        stream.memcpy_dtov(&d_off).unwrap(),
+        stream.clone_dtoh(&d_fo).unwrap(),
+        stream.clone_dtoh(&d_off).unwrap(),
         "off 不等"
     );
     assert_eq!(
-        stream.memcpy_dtov(&d_fd).unwrap(),
-        stream.memcpy_dtov(&d_out).unwrap(),
+        stream.clone_dtoh(&d_fd).unwrap(),
+        stream.clone_dtoh(&d_out).unwrap(),
         "disp 不等"
     );
     assert_eq!(
-        stream.memcpy_dtov(&d_fv).unwrap(),
-        stream.memcpy_dtov(&d_inv).unwrap(),
+        stream.clone_dtoh(&d_fv).unwrap(),
+        stream.clone_dtoh(&d_inv).unwrap(),
         "inv 不等"
     );
     eprintln!("[moe-rp] 融合核五件逐字节通过");

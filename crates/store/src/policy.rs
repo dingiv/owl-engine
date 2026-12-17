@@ -292,7 +292,11 @@ mod tests {
     #[test]
     fn lru_orders_oldest_first() {
         let p = LruPolicy;
-        let mut v = vec![c(30, 1, ResourceDomain::Kv), c(10, 1, ResourceDomain::State), c(20, 1, ResourceDomain::Kv)];
+        let mut v = vec![
+            c(30, 1, ResourceDomain::Kv),
+            c(10, 1, ResourceDomain::State),
+            c(20, 1, ResourceDomain::Kv),
+        ];
         p.order(&mut v).expect("出序");
         assert_eq!(
             v.iter().map(|x| x.last_use).collect::<Vec<_>>(),
@@ -375,7 +379,10 @@ mod tests {
     fn policy_fallbacks_and_store_core_api() {
         let p = LrfuPolicy::new(1.5); // 越界 ⇒ 缺省 0.9
         assert_eq!(p.name(), "lrfu(attention)");
-        let mut v = vec![c(9, 1, ResourceDomain::State), c(2, 1, ResourceDomain::State)];
+        let mut v = vec![
+            c(9, 1, ResourceDomain::State),
+            c(2, 1, ResourceDomain::State),
+        ];
         p.order(&mut v).expect("出序");
         assert_eq!(v[0].last_use, 2, "无 chain ⇒ 按 last_use(与 LRU 同兜底)");
         // 缺省面:LRU 不覆写 `note_recall`(编译期证明旧策略行为逐字不变)

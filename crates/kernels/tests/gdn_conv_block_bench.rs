@@ -48,8 +48,8 @@ fn gdn_conv_fwd_block_sweep() {
     for (d, len) in [(2048usize, 5usize), (4096, 5), (2048, 512)] {
         let mut dx = unsafe { stream.alloc::<u16>(len * d) }.unwrap();
         let mut dw = unsafe { stream.alloc::<u16>(d * 4) }.unwrap();
-        let mut dst = unsafe { stream.alloc::<f32>(d * 3) }.unwrap();
-        let mut dout = unsafe { stream.alloc::<u16>(len * d) }.unwrap();
+        let dst = unsafe { stream.alloc::<f32>(d * 3) }.unwrap();
+        let dout = unsafe { stream.alloc::<u16>(len * d) }.unwrap();
         let dslots = stream.clone_htod(&[0.0f32]).unwrap();
         let dcu = stream.clone_htod(&[0.0f32, len as f32]).unwrap();
         let xv: Vec<u16> = (0..len * d)

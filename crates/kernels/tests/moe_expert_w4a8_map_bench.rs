@@ -35,7 +35,15 @@ fn compile(ctx: &Arc<CudaContext>, src: &str, entry: &str) -> CudaFunction {
         .expect("fn")
 }
 
-fn run_case(ctx: &Arc<CudaContext>, fns: &[(&str, &CudaFunction)], rows: usize, cols: usize, e: usize, n: usize, slot_rows: &[usize]) {
+fn run_case(
+    ctx: &Arc<CudaContext>,
+    fns: &[(&str, &CudaFunction)],
+    rows: usize,
+    cols: usize,
+    e: usize,
+    n: usize,
+    slot_rows: &[usize],
+) {
     let stream = ctx.default_stream();
     let groups = cols / 32;
     let slots = slot_rows.len();
@@ -49,9 +57,13 @@ fn run_case(ctx: &Arc<CudaContext>, fns: &[(&str, &CudaFunction)], rows: usize, 
         slot_map.push((i % e) as u32);
     }
     assert_eq!(off, n);
-    let a: Vec<i8> = (0..n * cols).map(|i| ((i * 13 + 7) % 7) as i32 as i8 - 3).collect();
+    let a: Vec<i8> = (0..n * cols)
+        .map(|i| ((i * 13 + 7) % 7) as i32 as i8 - 3)
+        .collect();
     let a_s: Vec<f32> = (0..n).map(|i| 0.02 + (i % 37) as f32 * 0.001).collect();
-    let w: Vec<u8> = (0..rows * cols / 2 * e).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+    let w: Vec<u8> = (0..rows * cols / 2 * e)
+        .map(|i| ((i * 7 + 3) % 256) as u8)
+        .collect();
     let s: Vec<u16> = (0..rows * groups * e)
         .map(|i| half::bf16::from_f32(0.001 + (i % 11) as f32 * 0.0002).to_bits())
         .collect();
@@ -63,13 +75,23 @@ fn run_case(ctx: &Arc<CudaContext>, fns: &[(&str, &CudaFunction)], rows: usize, 
 
     let dev = |v: &[u8]| -> cudarc::driver::CudaSlice<u8> {
         let mut d = unsafe { stream.alloc::<u8>(v.len().max(1)) }.unwrap();
-        if !v.is_empty() { stream.memcpy_htod(v, &mut d).unwrap(); }
+        if !v.is_empty() {
+            stream.memcpy_htod(v, &mut d).unwrap();
+        }
         d
     };
-    let bytes_i8 = |v: &[i8]| -> Vec<u8> { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len()) }.to_vec() };
-    let bytes_u16 = |v: &[u16]| -> Vec<u8> { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len()*2) }.to_vec() };
-    let bytes_u32 = |v: &[u32]| -> Vec<u8> { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len()*4) }.to_vec() };
-    let bytes_f32 = |v: &[f32]| -> Vec<u8> { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len()*4) }.to_vec() };
+    let bytes_i8 = |v: &[i8]| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len()) }.to_vec()
+    };
+    let bytes_u16 = |v: &[u16]| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }.to_vec()
+    };
+    let bytes_u32 = |v: &[u32]| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }.to_vec()
+    };
+    let bytes_f32 = |v: &[f32]| -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }.to_vec()
+    };
 
     let d_a = dev(&bytes_i8(&a));
     let d_as = dev(&bytes_f32(&a_s));
@@ -105,20 +127,38 @@ fn run_case(ctx: &Arc<CudaContext>, fns: &[(&str, &CudaFunction)], rows: usize, 
         };
         let launch = |y: u64| unsafe {
             stream
-                .launch_builder(*f)
-                .arg(&ap).arg(&asp).arg(&bp).arg(&wp).arg(&sp).arg(&zpp)
-                .arg(&slp).arg(&ni).arg(&ri).arg(&ci).arg(&gi).arg(&ei)
-                .arg(&rmp).arg(&srp).arg(&y).arg(&zero).arg(&zero)
+                .launch_builder(f)
+                .arg(&ap)
+                .arg(&asp)
+                .arg(&bp)
+                .arg(&wp)
+                .arg(&sp)
+                .arg(&zpp)
+                .arg(&slp)
+                .arg(&ni)
+                .arg(&ri)
+                .arg(&ci)
+                .arg(&gi)
+                .arg(&ei)
+                .arg(&rmp)
+                .arg(&srp)
+                .arg(&y)
+                .arg(&zero)
+                .arg(&zero)
                 .launch(cfg)
                 .expect(name);
         };
-        let yy = yp as u64;
-        for _ in 0..3 { launch(yy); }
+        let yy = yp;
+        for _ in 0..3 {
+            launch(yy);
+        }
         stream.synchronize().unwrap();
         let mut times = Vec::new();
         for _ in 0..5 {
             let t0 = std::time::Instant::now();
-            for _ in 0..20 { launch(yy); }
+            for _ in 0..20 {
+                launch(yy);
+            }
             stream.synchronize().unwrap();
             times.push(t0.elapsed().as_secs_f64() * 1e6 / 20.0);
         }
@@ -140,8 +180,15 @@ fn run_case(ctx: &Arc<CudaContext>, fns: &[(&str, &CudaFunction)], rows: usize, 
         host_y.push(v);
     }
     for k in 1..host_y.len() {
-        let diff = host_y[0].iter().zip(host_y[k].iter()).filter(|(a, b)| a != b).count();
-        eprintln!("[map-bench] {} vs {}: diff_bytes={diff}", fns[0].0, fns[k].0);
+        let diff = host_y[0]
+            .iter()
+            .zip(host_y[k].iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!(
+            "[map-bench] {} vs {}: diff_bytes={diff}",
+            fns[0].0, fns[k].0
+        );
         assert_eq!(diff, 0, "map BM 变体必须逐位一致");
     }
 }
@@ -166,7 +213,9 @@ fn moe_expert_w4a8_map_bm_sweep() {
     let mk_rows = |slots: usize, n: usize| -> Vec<usize> {
         let base = n / slots;
         let rem = n % slots;
-        (0..slots).map(|i| base + if i < rem { 1 } else { 0 }).collect()
+        (0..slots)
+            .map(|i| base + if i < rem { 1 } else { 0 })
+            .collect()
     };
     let rows_76 = mk_rows(76, 8192);
     run_case(&ctx, &fns, 512, 2048, E, 8192, &rows_76);
@@ -176,21 +225,25 @@ fn moe_expert_w4a8_map_bm_sweep() {
     run_case(&ctx, &fns, 512, 2048, E, 8192, &rows_256);
     // 生产形状混合档 A：40×140 + 20×90 + 10×60 + 6×~51（和 8192）
     let mut mixed = Vec::new();
-    for _ in 0..40 { mixed.push(140usize); }
-    for _ in 0..20 { mixed.push(90); }
-    for _ in 0..10 { mixed.push(60); }
+    mixed.extend(std::iter::repeat_n(140usize, 40));
+    mixed.extend(std::iter::repeat_n(90, 20));
+    mixed.extend(std::iter::repeat_n(60, 10));
     let s0: usize = mixed.iter().sum();
     let rem = 8192 - s0;
-    for i in 0..6 { mixed.push(rem / 6 + if i < rem % 6 { 1 } else { 0 }); }
+    for i in 0..6 {
+        mixed.push(rem / 6 + if i < rem % 6 { 1 } else { 0 });
+    }
     run_case(&ctx, &fns, 512, 2048, E, 8192, &mixed);
     run_case(&ctx, &fns, 2048, 512, E, 8192, &mixed);
     // 生产形状混合档 B：20×300 + 30×50 + 26×~40
     let mut mixed2 = Vec::new();
-    for _ in 0..20 { mixed2.push(300usize); }
-    for _ in 0..30 { mixed2.push(50); }
+    mixed2.extend(std::iter::repeat_n(300usize, 20));
+    mixed2.extend(std::iter::repeat_n(50, 30));
     let s1: usize = mixed2.iter().sum();
     let rem2 = 8192 - s1;
-    for i in 0..26 { mixed2.push(rem2 / 26 + if i < rem2 % 26 { 1 } else { 0 }); }
+    for i in 0..26 {
+        mixed2.push(rem2 / 26 + if i < rem2 % 26 { 1 } else { 0 });
+    }
     run_case(&ctx, &fns, 512, 2048, E, 8192, &mixed2);
     // 小 chunk：n=4096 / 2048（76 槽，均摊 54 / 27 行）
     let r4 = mk_rows(76, 4096);

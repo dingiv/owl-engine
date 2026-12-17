@@ -135,7 +135,6 @@ impl SessionTable {
             .and_then(|s| s.msg_snap_keys.iter().rev().find_map(|k| *k))
     }
 
-
     /// 指定会话的最后一个持久快照 `(token offset, key)`。
     pub fn persistent_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
         self.sessions.get(&id)?.persistent_snap_at()
@@ -202,14 +201,11 @@ impl SessionTable {
         // 已存在会话直接复用(不占新格;last_use 触达 = LRU 新鲜度);
         // 不存在则新建。两路同一条收口，无需二次查表。
         let next = self.next_id;
-        let s = self
-            .sessions
-            .entry(id)
-            .or_insert_with(|| {
-                let mut fresh = AgentSession::new(id, 0);
-                fresh.ephemeral = ephemeral;
-                fresh
-            });
+        let s = self.sessions.entry(id).or_insert_with(|| {
+            let mut fresh = AgentSession::new(id, 0);
+            fresh.ephemeral = ephemeral;
+            fresh
+        });
         s.last_use = tick;
         self.next_id = next.max(id + 1);
         Ok((id, s))

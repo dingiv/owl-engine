@@ -71,12 +71,30 @@ impl PleTableLoadReport {
     /// 2026-12-18 clean-code 轮：原实现直写 stderr 并把四相拼进一行 —— 既绕过
     /// 日志框架（无级别/tag/落盘），又让计时无法聚合。
     pub(crate) fn log(&self, tag: &str) {
-        crate::exec::mrec("ple.table.total", std::time::Duration::from_secs_f32(self.total_s));
-        crate::exec::mrec("ple.table.open", std::time::Duration::from_secs_f32(self.open_s));
-        crate::exec::mrec("ple.table.scale", std::time::Duration::from_secs_f32(self.scale_s));
-        crate::exec::mrec("ple.table.alloc", std::time::Duration::from_secs_f32(self.alloc_s));
-        crate::exec::mrec("ple.table.copy", std::time::Duration::from_secs_f32(self.copy_s));
-        crate::exec::mrec("ple.table.mmap", std::time::Duration::from_secs_f32(self.mmap_s));
+        crate::exec::mrec(
+            "ple.table.total",
+            std::time::Duration::from_secs_f32(self.total_s),
+        );
+        crate::exec::mrec(
+            "ple.table.open",
+            std::time::Duration::from_secs_f32(self.open_s),
+        );
+        crate::exec::mrec(
+            "ple.table.scale",
+            std::time::Duration::from_secs_f32(self.scale_s),
+        );
+        crate::exec::mrec(
+            "ple.table.alloc",
+            std::time::Duration::from_secs_f32(self.alloc_s),
+        );
+        crate::exec::mrec(
+            "ple.table.copy",
+            std::time::Duration::from_secs_f32(self.copy_s),
+        );
+        crate::exec::mrec(
+            "ple.table.mmap",
+            std::time::Duration::from_secs_f32(self.mmap_s),
+        );
         if self.mmap_s > 0.0 {
             owl_shared::log_info!(
                 "ple-table",
@@ -184,8 +202,7 @@ impl PleTableLoader {
         // 零分配 / 零拷贝 —— 每步 host gather 行字节 + 设备解量化。
         if let Some(first) = &load.gguf {
             let t = Instant::now();
-            let table =
-                super::mem::ple_gguf::GgufPleTable::open(first, load.cfg.head_dim(), mode)?;
+            let table = super::mem::ple_gguf::GgufPleTable::open(first, load.cfg.head_dim(), mode)?;
             let rows = table.rows();
             let dim = table.dim();
             let need = load.layout.padded_rows(load.cfg.vocab_pad_divisor)?;
@@ -316,15 +333,14 @@ impl PleTableLoader {
                 handles.push(
                     scope.spawn(move || -> Result<Vec<(usize, f32)>, ModelError> {
                         let mut out = Vec::with_capacity(last - first);
-                        for i in first..last {
+                        for (i, key) in keys.iter().enumerate().take(last).skip(first) {
                             let off = (i - first) * n_elems;
                             let dst = &mut chunk[off..off + n_elems];
                             let t = Instant::now();
-                            let got = src.copy_native_into_retain(&keys[i], 0, n_elems, dst)?;
+                            let got = src.copy_native_into_retain(key, 0, n_elems, dst)?;
                             if got.is_none() {
                                 return Err(ModelError::Msg(format!(
-                                    "PLE 表: {} 没有 F8_E4M3 原始字节通道",
-                                    keys[i]
+                                    "PLE 表: {key} 没有 F8_E4M3 原始字节通道"
                                 )));
                             }
                             out.push((i, t.elapsed().as_secs_f32()));

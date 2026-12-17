@@ -646,7 +646,7 @@ fn graph_layer(
     name: &str,
     emit: Emit,
 ) -> f64 {
-    let g = RawGraph::begin(ctx, &env.st);
+    let _g = RawGraph::begin(ctx, &env.st);
     for l in 0..LAYERS {
         emit(env, b, l);
     }
@@ -708,9 +708,9 @@ fn main_test() {
     let wsg = f32s(LAYERS * HID, 0x33);
     let ye_h = f16s(LAYERS * N * HID, 0x44);
     let mut b = Bufs {
-        x16: st.memcpy_stod(&x).unwrap(),
-        wr: st.memcpy_stod(&wr).unwrap(),
-        wsg: st.memcpy_stod(&wsg).unwrap(),
+        x16: st.clone_htod(&x).unwrap(),
+        wr: st.clone_htod(&wr).unwrap(),
+        wsg: st.clone_htod(&wsg).unwrap(),
         logits: st.alloc_zeros::<f32>(T * (E + 1)).unwrap(),
         logits2: st.alloc_zeros::<f32>(T * (E + 1)).unwrap(),
         scratch: st.alloc_zeros::<f32>(E + 1).unwrap(),
@@ -721,7 +721,7 @@ fn main_test() {
         off: st.alloc_zeros::<f32>(E + 1).unwrap(),
         disp: st.alloc_zeros::<f32>(3 * N).unwrap(),
         inv: st.alloc_zeros::<u32>(N).unwrap(),
-        ye: st.memcpy_stod(&ye_h).unwrap(),
+        ye: st.clone_htod(&ye_h).unwrap(),
         y: st.alloc_zeros::<u16>(LAYERS * T * HID).unwrap(),
         y2: st.alloc_zeros::<u16>(T * HID).unwrap(),
         noop_p: st.alloc_zeros::<f32>(8).unwrap(),
@@ -729,7 +729,7 @@ fn main_test() {
 
     // ── 计时器：L2 冲刷 + p50（与生产 perf-dump 同口径：p50 不看单轮）────
     let flush = vec![0u8; 64 << 20];
-    let mut d_flush = st.memcpy_stod(&flush).unwrap();
+    let mut d_flush = st.clone_htod(&flush).unwrap();
     let mut bench = |name: &str, f: &mut dyn FnMut()| -> f64 {
         let t0 = Instant::now();
         while t0.elapsed().as_millis() < 200 {
@@ -762,27 +762,27 @@ fn main_test() {
     env.c8(&mut b, 0);
     st.synchronize().unwrap();
     assert_eq!(
-        st.memcpy_dtov(&b.logits).unwrap(),
-        st.memcpy_dtov(&b.logits2).unwrap(),
+        st.clone_dtoh(&b.logits).unwrap(),
+        st.clone_dtoh(&b.logits2).unwrap(),
         "候选①（权重读一次）logits 不逐字节"
     );
     {
         let yv = b.y.slice(0..T * HID);
         assert_eq!(
-            st.memcpy_dtov(&yv).unwrap(),
-            st.memcpy_dtov(&b.y2).unwrap(),
+            st.clone_dtoh(&yv).unwrap(),
+            st.clone_dtoh(&b.y2).unwrap(),
             "候选②（combine 8-way ILP）输出不逐字节"
         );
     }
     env.tk_2l(&mut b, 0);
     st.synchronize().unwrap();
     {
-        let a: Vec<f32> = st.memcpy_dtov(&b.tk).unwrap();
-        let c: Vec<f32> = st.memcpy_dtov(&b.tk2).unwrap();
+        let a: Vec<f32> = st.clone_dtoh(&b.tk).unwrap();
+        let c: Vec<f32> = st.clone_dtoh(&b.tk2).unwrap();
         assert_eq!(&a[..N], &c[..N], "候选③ weights 不逐字节");
         assert_eq!(&a[N..2 * N], &c[N..2 * N], "候选③ ids 不逐字节");
     }
-    let off = st.memcpy_dtov(&b.off).unwrap();
+    let off = st.clone_dtoh(&b.off).unwrap();
     assert_eq!(off[E] as usize, N, "rank_plan 覆盖不对");
     eprintln!("[moe-ctl] 候选核逐字节门 ✓（logits / combine）；rank_plan 覆盖 ✓");
 
@@ -815,7 +815,7 @@ fn main_test() {
     eprintln!("[moe-ctl] ── in-graph（生产同款：单流捕获 + flags=0）──");
     let mut noop_pts: Vec<(usize, f64)> = Vec::new();
     for &rep in &[1usize, 2, 4, 8] {
-        let g = RawGraph::begin(&ctx, &st);
+        let _g = RawGraph::begin(&ctx, &st);
         env.noop(&mut b, rep);
         let g = RawGraph::end(&ctx, &st);
         let ctx2 = ctx.clone();
@@ -1137,8 +1137,8 @@ fn router_two_level_parity() {
                     .unwrap();
             }
             st.synchronize().unwrap();
-            let a: Vec<f32> = st.memcpy_dtov(&o_a).unwrap();
-            let b: Vec<f32> = st.memcpy_dtov(&o_b).unwrap();
+            let a: Vec<f32> = st.clone_dtoh(&o_a).unwrap();
+            let b: Vec<f32> = st.clone_dtoh(&o_b).unwrap();
             for i in 0..2 * tt * K {
                 assert_eq!(
                     a[i].to_bits(),

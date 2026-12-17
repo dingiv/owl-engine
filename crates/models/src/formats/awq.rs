@@ -787,9 +787,9 @@ impl WeightSource for AwqSource {
         }
         let __t_resolve = std::time::Instant::now();
         let Some(resolved) = self.resolve(key)? else {
-        owl_shared::metrics::with_metrics_store(|s| {
-            s.timer_record_tag("load.awq.resolve", __t_resolve.elapsed(), file!(), line!())
-        });
+            owl_shared::metrics::with_metrics_store(|s| {
+                s.timer_record_tag("load.awq.resolve", __t_resolve.elapsed(), file!(), line!())
+            });
             return Ok(None);
         };
         match resolved {

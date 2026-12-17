@@ -16,11 +16,11 @@
 
 use crate::ops;
 use crate::value::Value;
-use owl_iface::contract::{Shape, UpStream};
 use owl_iface::contract::{
     Arg, BlockLedgerRow, Bytes, DeviceClient, Dtype, GraphId, KernelSource, LaunchMsg, ModelError,
     UpChunk,
 };
+use owl_iface::contract::{Shape, UpStream};
 use owl_iface::contract_vocab::SegDecl;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,7 +362,8 @@ impl CpuFace {
         if bytes.is_empty() {
             return Ok(()); // 空表 = 本步不用该段（与 GPU 面同义）
         }
-        let (block, off_elems) = self.arena_write_target(arena, seg, off_bytes, dtype, bytes.len())?;
+        let (block, off_elems) =
+            self.arena_write_target(arena, seg, off_bytes, dtype, bytes.len())?;
         let n = bytes.len() / dtype.size_bytes().max(1);
         let v = self
             .blocks
@@ -550,10 +551,8 @@ impl DeviceClient for CpuFace {
                 segs,
                 name,
             } => {
-                let manifest =
-                    owl_iface::contract_vocab::layout_manifest(total_hint, &segs).map_err(|e| {
-                        ModelError::Msg(format!("alloc_layout(CPU): {e}"))
-                    })?;
+                let manifest = owl_iface::contract_vocab::layout_manifest(total_hint, &segs)
+                    .map_err(|e| ModelError::Msg(format!("alloc_layout(CPU): {e}")))?;
                 let mut blocks = Vec::with_capacity(manifest.segs.len());
                 for (i, s) in manifest.segs.iter().enumerate() {
                     let count = (s.len_bytes as usize) / s.dtype.size_bytes().max(1);
@@ -627,7 +626,10 @@ impl DeviceClient for CpuFace {
                 // CPU 面无流:承载点即"落地",流选择无语义(不是静默丢弃 ——
                 // 上游两条路径最终都落到同一同步拷贝)
                 let _ = stream;
-                Ok(Outcome::Buf(self.htod_on(UpStream::Compute, dtype, &shape, &src, &name).await?))
+                Ok(Outcome::Buf(
+                    self.htod_on(UpStream::Compute, dtype, &shape, &src, &name)
+                        .await?,
+                ))
             }
             C::Dtoh {
                 id,
@@ -1023,7 +1025,9 @@ impl DeviceClient for CpuFace {
                 ),
                 // **arena 段**（2026-12-17）：解析成段块（每段一块，段内偏移 0）。
                 // 不静默当整块：未知 arena / 段号越界 / dtype 不符都是响亮拒。
-                Arg::Segment { arena, seg, dtype, .. } => {
+                Arg::Segment {
+                    arena, seg, dtype, ..
+                } => {
                     let id = self.arena_seg_block(*arena, *seg, *dtype)?;
                     vals.push(
                         self.blocks
@@ -1463,7 +1467,9 @@ mod tests {
         assert!(f.graph_end().await.is_err(), "空捕获窗响亮拒");
         assert!(f.graph_begin().await.is_err(), "不可嵌套捕获");
         assert!(
-            f.htod_async(Dtype::F32, &vec![1], &[0u8; 4], "t").await.is_err(),
+            f.htod_async(Dtype::F32, &vec![1], &[0u8; 4], "t")
+                .await
+                .is_err(),
             "窗内禁 htod(与 GPU 同律)"
         );
         assert!(f.sync().await.is_err(), "窗内禁 sync");

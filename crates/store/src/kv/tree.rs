@@ -438,10 +438,8 @@ impl PrefixTree {
             // 才建树引用）⇒ 在生产登记路径里必须视为受保护，不能刚插进去就被
             // 容量收口踢掉。低层 `PrefixTree::insert` 测试保留旧语义。
             if protect_fresh {
-                let fresh: HashSet<ChainHash> =
-                    update.inserted.iter().map(|(h, _)| *h).collect();
-                let guarded =
-                    |h: ChainHash, slot: Option<u32>| keep(h, slot) || fresh.contains(&h);
+                let fresh: HashSet<ChainHash> = update.inserted.iter().map(|(h, _)| *h).collect();
+                let guarded = |h: ChainHash, slot: Option<u32>| keep(h, slot) || fresh.contains(&h);
                 update.evicted = self.evict_impl(excess, false, &guarded);
             } else {
                 update.evicted = self.evict_impl(excess, false, keep);

@@ -239,7 +239,7 @@ pub fn build_metadata(
             }
 
             // compressed：只在完整 group 边界写。
-            if (pos + 1) % cfg.compress == 0 {
+            if (pos + 1).is_multiple_of(cfg.compress) {
                 let cpos = pos / cfg.compress;
                 let logical_block = cpos / states;
                 let row = s * block_stride + logical_block;
@@ -391,13 +391,12 @@ mod tests {
         // pos 3 / 7 是 group 边界；block 0 = phys 3。
         assert_eq!(m.comp_slots[3], 3 * 8);
         assert_eq!(m.comp_slots[7], 3 * 8 + 1);
-        assert_eq!(
+        assert!(
             m.comp_slots
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != 3 && *i != 7)
-                .all(|(_, s)| *s == PAD_SLOT),
-            true
+                .all(|(_, s)| *s == PAD_SLOT)
         );
         assert_eq!(m.visible_groups, vec![0, 0, 0, 1, 1, 1, 1, 2, 2, 2]);
         assert_eq!(

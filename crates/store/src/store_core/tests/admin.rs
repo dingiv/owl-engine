@@ -103,7 +103,10 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
         1,
         "已在册的 turn 不许被误回滚"
     );
-    assert_eq!(r.snapshot.state.row_owner(c.gdn_row), Some(crate::tier::Owner::Turn(7)));
+    assert_eq!(
+        r.snapshot.state.row_owner(c.gdn_row),
+        Some(crate::tier::Owner::Turn(7))
+    );
 
     let rep = r.finish_turn(7).expect("finish");
     assert!(rep.admission, "准入账归还");

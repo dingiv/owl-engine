@@ -337,10 +337,7 @@ pub struct ArenaManifest {
 /// 申请期校验 + 布局（**纯函数**；`total_hint = 0` ⇒ 由 manifest 定）。
 ///
 /// 失败 = 布局非法（不静默钳制，不四舍五入）。
-pub fn layout_manifest(
-    total_hint: usize,
-    decls: &[SegDecl],
-) -> Result<ArenaManifest, String> {
+pub fn layout_manifest(total_hint: usize, decls: &[SegDecl]) -> Result<ArenaManifest, String> {
     if decls.is_empty() {
         return Err("arena 布局：段数 0（空分配无意义；要空块请用 alloc）".into());
     }
@@ -487,7 +484,10 @@ mod arena_tests {
         assert_eq!(m.segs[1].off_bytes, 1232);
         assert_eq!(m.segs[1].len_bytes, 819 * 32 * 2);
         assert_eq!(m.segs[2].off_bytes, 1232 + 819 * 32 * 2);
-        assert!(m.segs.windows(2).all(|w| w[0].off_bytes + w[0].len_bytes <= w[1].off_bytes));
+        assert!(m
+            .segs
+            .windows(2)
+            .all(|w| w[0].off_bytes + w[0].len_bytes <= w[1].off_bytes));
         assert_eq!(m.cap, 1232 + 819 * 32 * 2 + 1220);
     }
 

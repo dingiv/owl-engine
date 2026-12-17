@@ -60,12 +60,12 @@ fn compile(ctx: &Arc<CudaContext>, src: &'static str, entry: &str) -> CudaFuncti
         .expect("fn")
 }
 
-/// **图回放计时**（唯一可信口径）：把 R 发放进一张 CUDA 图，再整图回放 N 次。
-///
-/// 为什么不直接数 launch：decode 生产档是**图内回放**（节点间空隙 0.03 µs），
-/// 而 host 侧逐发提交（cudarc `launch_builder` + 本机 load>5）单发就要几微秒
-/// ⇒ 直接计时量到的是**主机提交**，不是设备。台子第一版就踩了这个坑
-/// （三发链 11.1 µs 全是 CPU 价）。
+// **图回放计时**（唯一可信口径）：把 R 发放进一张 CUDA 图，再整图回放 N 次。
+//
+// 为什么不直接数 launch：decode 生产档是**图内回放**（节点间空隙 0.03 µs），
+// 而 host 侧逐发提交（cudarc `launch_builder` + 本机 load>5）单发就要几微秒
+// ⇒ 直接计时量到的是**主机提交**，不是设备。台子第一版就踩了这个坑
+// （三发链 11.1 µs 全是 CPU 价）。
 
 /// 把 `launch` 重复 `reps` 次捕获成一张图（之后按图计时/回放）。
 fn capture(
@@ -136,17 +136,17 @@ fn moe_front_bench() {
     stream.memcpy_htod(&logits, &mut d_logits).unwrap();
 
     // 三发链的输出块：route 的 [2K | E+1] + dispatch 的 [3K] + inv [K]
-    let mut d_r3: CudaSlice<f32> = unsafe { stream.alloc::<f32>(2 * slots + e + 1) }.unwrap();
-    let mut d_off3: CudaSlice<f32> = unsafe { stream.alloc::<f32>(e + 1) }.unwrap();
-    let mut d_disp3: CudaSlice<f32> = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
-    let mut d_inv: CudaSlice<u32> = unsafe { stream.alloc::<u32>(slots) }.unwrap();
+    let d_r3: CudaSlice<f32> = unsafe { stream.alloc::<f32>(2 * slots + e + 1) }.unwrap();
+    let d_off3: CudaSlice<f32> = unsafe { stream.alloc::<f32>(e + 1) }.unwrap();
+    let d_disp3: CudaSlice<f32> = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
+    let d_inv: CudaSlice<u32> = unsafe { stream.alloc::<u32>(slots) }.unwrap();
     // 一发档
     let total = 2 * slots + (e + 1) + 3 * slots;
-    let mut d_front: CudaSlice<f32> = unsafe { stream.alloc::<f32>(total) }.unwrap();
+    let d_front: CudaSlice<f32> = unsafe { stream.alloc::<f32>(total) }.unwrap();
     // **router 的 scratch 面**（`cnt[E] | ticket[E]`；`use_scratch=0` 档不用它，
     // 但 ABI 必须递一个合法指针 —— 缺这一对参数 = `CUDA_ERROR_INVALID_VALUE`，
     // 本台子 2026-12-16 就是因为路由核涨价到 9 参而整体失效的）。
-    let mut d_scratch: CudaSlice<i32> = unsafe { stream.alloc::<i32>(2 * e) }.unwrap();
+    let d_scratch: CudaSlice<i32> = unsafe { stream.alloc::<i32>(2 * e) }.unwrap();
 
     let (e_i, ls_i, k_i, slots_i, t_i, one_i, zero_i) = (
         e as i32,
@@ -250,7 +250,7 @@ fn moe_front_bench() {
         let lg = lcg(fe + 1, 0xdef_0001);
         stream.memcpy_htod(&lg, &mut d_l).unwrap();
         let ftotal = 2 * fk + (fe + 1) + 3 * fk;
-        let mut d_o: CudaSlice<f32> = unsafe { stream.alloc::<f32>(ftotal) }.unwrap();
+        let d_o: CudaSlice<f32> = unsafe { stream.alloc::<f32>(ftotal) }.unwrap();
         let (pl, _gl) = d_l.device_ptr(&stream);
         let (po, _go) = d_o.device_ptr(&stream);
         let (fei, fki) = (fe as i32, fk as i32);
@@ -262,10 +262,15 @@ fn moe_front_bench() {
                 .arg(&fei)
                 .arg(&fki)
                 .arg(&one_i)
-                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
                 .expect("front-scan");
         });
-        let t = time_us_amortized_reps(&stream, 3, 200, || g.launch().expect("replay")) / REPS as f64;
+        let t =
+            time_us_amortized_reps(&stream, 3, 200, || g.launch().expect("replay")) / REPS as f64;
         front_scan.push((fe, fk, t));
     }
     g_chain.upload().expect("upload");
@@ -278,7 +283,12 @@ fn moe_front_bench() {
     }
     stream.synchronize().unwrap();
     let clk = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=clocks.sm,clocks.max.sm", "--format=csv,noheader", "-i", &ord.to_string()])
+        .args([
+            "--query-gpu=clocks.sm,clocks.max.sm",
+            "--format=csv,noheader",
+            "-i",
+            &ord.to_string(),
+        ])
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -390,14 +400,14 @@ fn moe_front_bench() {
     };
     // route 的 e/k 扫描：分离"固定成本"与"每轮 top-k 成本"
     // （scratch 面按最大 E 一次性备好：扫描里 `use_scratch=0`，只需合法指针）
-    let mut d_scan_scratch: CudaSlice<i32> = unsafe { stream.alloc::<i32>(2 * 1024) }.unwrap();
+    let d_scan_scratch: CudaSlice<i32> = unsafe { stream.alloc::<i32>(2 * 1024) }.unwrap();
     let (p_scan_scratch, _gs) = d_scan_scratch.device_ptr(&stream);
     let mut scan: Vec<(usize, usize, f64)> = Vec::new();
     for (se, sk) in [(8usize, 2usize), (256, 1), (256, 8), (1024, 8)] {
         let mut d_l: CudaSlice<f32> = unsafe { stream.alloc::<f32>(se + 1) }.unwrap();
         let lg = lcg(se + 1, 0xabc_0001);
         stream.memcpy_htod(&lg, &mut d_l).unwrap();
-        let mut d_o: CudaSlice<f32> = unsafe { stream.alloc::<f32>(2 * sk + se + 1) }.unwrap();
+        let d_o: CudaSlice<f32> = unsafe { stream.alloc::<f32>(2 * sk + se + 1) }.unwrap();
         let (pl, _gl) = d_l.device_ptr(&stream);
         let (po, _go) = d_o.device_ptr(&stream);
         let (sei, ski) = (se as i32, sk as i32);
@@ -412,10 +422,15 @@ fn moe_front_bench() {
                 .arg(&ski)
                 .arg(&one_i)
                 .arg(&zero_i)
-                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
                 .expect("route-scan");
         });
-        let t = time_us_amortized_reps(&stream, 3, 200, || g.launch().expect("replay")) / REPS as f64;
+        let t =
+            time_us_amortized_reps(&stream, 3, 200, || g.launch().expect("replay")) / REPS as f64;
         scan.push((se, sk, t));
     }
     let g_route = capture(&stream, REPS, launch_route);
@@ -424,53 +439,88 @@ fn moe_front_bench() {
     let g_e32 = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_empty32)
             .arg(&p_front)
-            .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .expect("empty32");
     });
     let g_e256 = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_empty256)
             .arg(&p_front)
-            .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .expect("empty256");
     });
     let g_esh = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_esh)
             .arg(&p_front)
-            .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .expect("empty_sh");
     });
     let g_rd1 = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_rd1)
             .arg(&p_logits)
             .arg(&p_front)
-            .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .expect("read1");
     });
-    let t_rd1 = time_us_amortized_reps(&stream, 3, 200, || g_rd1.launch().expect("replay")) / REPS as f64;
+    let t_rd1 =
+        time_us_amortized_reps(&stream, 3, 200, || g_rd1.launch().expect("replay")) / REPS as f64;
     let g_shr = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_shr)
             .arg(&p_logits)
             .arg(&p_front)
-            .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .expect("sh_real");
     });
     let g_wrr = capture(&stream, REPS, |st| unsafe {
         st.launch_builder(&f_wrr)
             .arg(&p_logits)
             .arg(&p_front)
-            .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
             .expect("wr_real");
     });
-    let t_shr = time_us_amortized_reps(&stream, 3, 200, || g_shr.launch().expect("replay")) / REPS as f64;
-    let t_wrr = time_us_amortized_reps(&stream, 3, 200, || g_wrr.launch().expect("replay")) / REPS as f64;
-    let t_esh = time_us_amortized_reps(&stream, 3, 200, || g_esh.launch().expect("replay")) / REPS as f64;
-    let t_e32 = time_us_amortized_reps(&stream, 3, 200, || g_e32.launch().expect("replay")) / REPS as f64;
-    let t_e256 = time_us_amortized_reps(&stream, 3, 200, || g_e256.launch().expect("replay")) / REPS as f64;
-    let t_route_g = time_us_amortized_reps(&stream, 3, 200, || g_route.launch().expect("replay")) / REPS as f64;
-    let t_off_g = time_us_amortized_reps(&stream, 3, 200, || g_off.launch().expect("replay")) / REPS as f64;
-    let t_disp_g = time_us_amortized_reps(&stream, 3, 200, || g_disp.launch().expect("replay")) / REPS as f64;
-    let t_chain = time_us_amortized_reps(&stream, 3, 200, || g_chain.launch().expect("replay")) / REPS as f64;
-    let t_front = time_us_amortized_reps(&stream, 3, 200, || g_front.launch().expect("replay")) / REPS as f64;
+    let t_shr =
+        time_us_amortized_reps(&stream, 3, 200, || g_shr.launch().expect("replay")) / REPS as f64;
+    let t_wrr =
+        time_us_amortized_reps(&stream, 3, 200, || g_wrr.launch().expect("replay")) / REPS as f64;
+    let t_esh =
+        time_us_amortized_reps(&stream, 3, 200, || g_esh.launch().expect("replay")) / REPS as f64;
+    let t_e32 =
+        time_us_amortized_reps(&stream, 3, 200, || g_e32.launch().expect("replay")) / REPS as f64;
+    let t_e256 =
+        time_us_amortized_reps(&stream, 3, 200, || g_e256.launch().expect("replay")) / REPS as f64;
+    let t_route_g =
+        time_us_amortized_reps(&stream, 3, 200, || g_route.launch().expect("replay")) / REPS as f64;
+    let t_off_g =
+        time_us_amortized_reps(&stream, 3, 200, || g_off.launch().expect("replay")) / REPS as f64;
+    let t_disp_g =
+        time_us_amortized_reps(&stream, 3, 200, || g_disp.launch().expect("replay")) / REPS as f64;
+    let t_chain =
+        time_us_amortized_reps(&stream, 3, 200, || g_chain.launch().expect("replay")) / REPS as f64;
+    let t_front =
+        time_us_amortized_reps(&stream, 3, 200, || g_front.launch().expect("replay")) / REPS as f64;
 
     eprintln!("\n=== MoE 前奏（E={e}, K={k}, logits [1,{lstride}]）===");
     eprintln!("host 逐发（含提交价，仅参照）：route {t_route:.3} / offsets {t_off:.3} / dispatch {t_disp:.3} µs");

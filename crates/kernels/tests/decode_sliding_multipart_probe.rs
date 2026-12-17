@@ -119,7 +119,7 @@ fn host_ref(q: &[u16], k: &[u16], v: &[u16], ctx: usize, window: usize) -> Vec<f
     let mut qk = vec![0f32; seq_len];
     for h in 0..HQ {
         let kvh = h / (HQ / HKV);
-        for b in start..seq_len {
+        for (b, slot) in qk.iter_mut().enumerate().take(seq_len).skip(start) {
             let pb = b / PAGE;
             let off = b % PAGE;
             let mut s = 0f32;
@@ -127,7 +127,7 @@ fn host_ref(q: &[u16], k: &[u16], v: &[u16], ctx: usize, window: usize) -> Vec<f
                 s += f16::from_bits(q[h * HD + d]).to_f32()
                     * f16::from_bits(k[knhd(pb, kvh, off, d)]).to_f32();
             }
-            qk[b] = s * scale;
+            *slot = s * scale;
         }
         let m = qk[start..seq_len]
             .iter()
@@ -136,10 +136,10 @@ fn host_ref(q: &[u16], k: &[u16], v: &[u16], ctx: usize, window: usize) -> Vec<f
         let l: f32 = qk[start..seq_len].iter().map(|&x| (x - m).exp()).sum();
         for d in 0..HD {
             let mut acc = 0f32;
-            for b in start..seq_len {
+            for (b, &qkb) in qk.iter().enumerate().take(seq_len).skip(start) {
                 let pb = b / PAGE;
                 let off = b % PAGE;
-                acc += (qk[b] - m).exp() * f16::from_bits(v[knhd(pb, kvh, off, d)]).to_f32();
+                acc += (qkb - m).exp() * f16::from_bits(v[knhd(pb, kvh, off, d)]).to_f32();
             }
             out[h * HD + d] = acc / l;
         }
@@ -169,8 +169,12 @@ fn buggy_coverage(seq_len: usize, window: usize) -> Vec<usize> {
         let s = (p * ppb).max(gsb);
         let e = (s + ppb).min(nsb);
         for blk in s..e {
-            for tok in blk * PAGE..((blk + 1) * PAGE).min(seq_len) {
-                mult[tok] += 1;
+            for m in mult
+                .iter_mut()
+                .take(((blk + 1) * PAGE).min(seq_len))
+                .skip(blk * PAGE)
+            {
+                *m += 1;
             }
         }
     }
@@ -278,8 +282,8 @@ fn decode_sliding_multipart_matches_host() {
         let mut q = vec![half_bits(1.0); HQ * HD];
         let mut k = vec![half_bits(1.0); pool];
         let mut v = vec![half_bits(0.0); pool];
-        for tok in 0..c.ctx {
-            let dup = mult[tok] > 1;
+        for (tok, &m) in mult.iter().enumerate().take(c.ctx) {
+            let dup = m > 1;
             let (kval, vval) = if dup {
                 (kval_b, -1.0f32)
             } else {

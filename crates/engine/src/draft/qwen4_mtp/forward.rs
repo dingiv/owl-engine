@@ -7,10 +7,10 @@
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::env::EnvProvider;
-use owl_models::layers::qwen4::Qwen4Model;
 use owl_models::layers::qwen4::mtp::Qwen4Mtp;
-use owl_models::layers::qwen4::qsa::QsaLayerCache;
 use owl_models::layers::qwen4::qsa::paged::QsaPagedCfg;
+use owl_models::layers::qwen4::qsa::QsaLayerCache;
+use owl_models::layers::qwen4::Qwen4Model;
 use owl_models::layers::rope::Rope;
 use owl_models::model::CausalModel;
 use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
@@ -106,6 +106,7 @@ pub(crate) fn qwen4_draft_io(
 /// 返回 `(末行 argmax 的草稿 token, res_hc 块)`；`res_hc` 是**根**（调用方 free）。
 /// `want_token = false` ⇒ 不算 lm_head/argmax、不做 D2H（prefill extend 只要 KV
 /// 落盘：省一整趟全词表权重读 + 一次同步）。
+#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
 pub(super) async fn draft_steps<D: DeviceClient>(
     face: &mut D,
     st: &DraftStep<'_>,
@@ -271,14 +272,8 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // **子集头**（在时）只给子集行打分：0.61 ms → ~0.1 ms（Strata 同款）。
     // 读回的是**子集下标**，`row_to_id` 映回 token id（未命中子集 = 该 token
     // 永远草不出来，接受侧仍用 target 全表 ⇒ 正确性不变）。
-    let (logits, n_rows) = super::draft_head_logits(
-        st.q4,
-        sub,
-        &st.env.gguf,
-        &last_y,
-        st.head_rows,
-        io.vocab,
-    );
+    let (logits, n_rows) =
+        super::draft_head_logits(st.q4, sub, &st.env.gguf, &last_y, st.head_rows, io.vocab);
     let tok_op = owl_models::ops::argmax_f32idx(&logits, n_rows, 0);
     // 两出口一次求值：本步草稿 + res_hc（下一步的接力）
     let roots: [&TensorOps; 2] = [&tok_op, &out.h];
@@ -303,15 +298,17 @@ pub(super) async fn draft_steps<D: DeviceClient>(
     // （2026-12-13 W20 实测：drafts=[1156349952] = f32 1912.0）。
     let idx = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u32;
     let tok = match sub {
-        Some(pick) => *pick
-            .row_to_id()
-            .get(idx as usize)
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: format!(
-                    "Qwen4 MTP: 子集下标 {idx} 越界（子集 {} 行；argmax 槽宽错？）",
-                    pick.row_to_id().len()
-                ),
-            })?,
+        Some(pick) => {
+            *pick
+                .row_to_id()
+                .get(idx as usize)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!(
+                        "Qwen4 MTP: 子集下标 {idx} 越界（子集 {} 行；argmax 槽宽错？）",
+                        pick.row_to_id().len()
+                    ),
+                })?
+        }
         None => idx,
     };
     Ok((vec![tok], Some(blks[1].clone())))
@@ -343,6 +340,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// （位置 `base`）。影响 = 每 chunk 1 个 4-token 压缩组（chunk=2048 时 ≤0.2%），
     /// 已入档（施工单 §38.6 偏差）；要补齐得把"上一 chunk 末行 + 本 chunk 首 token"
     /// 拼成一行先写。
+    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
     pub(crate) async fn qwen4_mtp_extend_chunk(
         &mut self,
         bank: &mut crate::session::Store,
@@ -367,10 +365,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let t_all = std::time::Instant::now();
         let chain_hash_probe = self.boot.probes.mtp_chain_hash;
         let (q4, mtp) = d.parts()?;
-        let mut io = qwen4_draft_io(&self.pool, d)?
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: "Qwen4 MTP extend: 草稿池缺席".into(),
-            })?;
+        let mut io = qwen4_draft_io(&self.pool, d)?.ok_or_else(|| ModelError::EngineInvariant {
+            what: "Qwen4 MTP extend: 草稿池缺席".into(),
+        })?;
         // **本会话的草稿链是不是新建的**（`mtp_block_table` 为空）。
         //
         // ⚠️ 判据必须在 `table_for_session` **之前**取：那一步会 `ensure_mtp_for_len`
@@ -461,12 +458,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // 草稿会瞎选组。只清 per-session 的 carry（跨 chunk raw K 尾）：
             // 页 32 / 组 4 ⇒ 复用边界天然组对齐，从 0 起步是对的。
             for t in [&io.qsa.carry_len, &io.qsa.carry] {
-                crate::exec::zero_pool_block(
-                    self.graphs.session.face_mut(),
-                    t,
-                    "qwen4-mtp/carry",
-                )
-                .await?;
+                crate::exec::zero_pool_block(self.graphs.session.face_mut(), t, "qwen4-mtp/carry")
+                    .await?;
             }
             crate::exec::mcnt("prefill.mtp.extend.inherit", 1);
             crate::exec::mcnt("prefill.mtp.extend.inherit_pages", inherited as u64);
@@ -547,7 +540,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     }
                 };
                 let face = self.graphs.session.face_mut();
-                let scratch = face.alloc(Dtype::U32, blk_bytes / 4, "probe.mtp_chain_hash").await?;
+                let scratch = face
+                    .alloc(Dtype::U32, blk_bytes / 4, "probe.mtp_chain_hash")
+                    .await?;
                 let src = owl_iface::contract::Bytes::new(
                     pool_id,
                     blk_bytes / 4,
@@ -556,14 +551,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 );
                 let mut buf = vec![0u8; blk_bytes * want.max(1)];
                 for (k, blk) in io.bt.iter().take(want).enumerate() {
-                    face.copy_block_at(
-                        &src,
-                        *blk as usize * blk_bytes,
-                        &scratch,
-                        0,
-                        blk_bytes,
-                    )
-                    .await?;
+                    face.copy_block_at(&src, *blk as usize * blk_bytes, &scratch, 0, blk_bytes)
+                        .await?;
                     face.dtoh(&scratch, &mut buf[k * blk_bytes..(k + 1) * blk_bytes])
                         .await?;
                 }

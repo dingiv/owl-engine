@@ -307,9 +307,7 @@ async fn r4_dtoh_sees_routed_write_without_join() {
     // **不 join 直接读**（这正是被审的调用形状）
     let t0 = std::time::Instant::now();
     let mut buf = vec![0u8; 4];
-    c.dtoh(&dst, &mut buf)
-        .await
-        .expect("dtoh(路由态,未 join)");
+    c.dtoh(&dst, &mut buf).await.expect("dtoh(路由态,未 join)");
     let waited = t0.elapsed();
     gate.join().expect("gate 线程");
     let v = de_f32(&buf)[0];

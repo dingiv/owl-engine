@@ -191,18 +191,20 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     self.device.dev.spec_rt.q_alpha(),
                     self.device.dev.spec_rt.q_floor(),
                 );
-                let mut q = crate::exec::proposal_q::DraftQ::from_scores(crate::exec::proposal_q::QInput {
-                    scores,
-                    cand: &cands,
-                    depth: rows,
-                    unary: Some(vals),
-                    walk,
-                    cfg: &q_cfg,
-                    seed: q_seed,
-                    base_pos,
-                    alpha,
-                    floor,
-                })?;
+                let mut q = crate::exec::proposal_q::DraftQ::from_scores(
+                    crate::exec::proposal_q::QInput {
+                        scores,
+                        cand: &cands,
+                        depth: rows,
+                        unary: Some(vals),
+                        walk,
+                        cfg: &q_cfg,
+                        seed: q_seed,
+                        base_pos,
+                        alpha,
+                        floor,
+                    },
+                )?;
                 mcnt("spec.q.trunc", q.truncated_steps() as u64);
                 mcnt("spec.q.drop_ppm", (q.dropped_mass() * 1e6) as u64);
                 // lookup 是 host 侧确定性改写 ⇒ q 退化为该步 one-hot（与单卡档同律）
@@ -387,7 +389,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         dev_drafts: &[u32],
         rows: usize,
     ) -> Result<()> {
-        let ok = crate::exec::proposal_q::walk_matches_device(scores, vals, cand, dev_drafts, rows)?;
+        let ok =
+            crate::exec::proposal_q::walk_matches_device(scores, vals, cand, dev_drafts, rows)?;
         mcnt("spec.walk.check", 1);
         if !ok {
             mcnt("spec.walk.mismatch", 1);
@@ -402,6 +405,4 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         Ok(())
     }
-
-
 }

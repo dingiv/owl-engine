@@ -36,8 +36,8 @@ use owl_cpu::CpuFace;
 use owl_iface::contract::Dtype;
 use owl_iface::DeviceClient;
 use owl_store::{
-    plan_capacity, BlockClass, KvBlockStore, ChainHash, EvictOut, KvBlockConfig, LruPolicy, Need, NeedWhy,
-    PieceSpec, PoolLayout, Room, SnapDurability, SnapKey, SnapRole, StateStore, Tier,
+    plan_capacity, BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy, Need,
+    NeedWhy, PieceSpec, PoolLayout, Room, SnapDurability, SnapKey, SnapRole, StateStore, Tier,
 };
 
 const PIECE_ELEMS: usize = 64;

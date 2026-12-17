@@ -133,7 +133,11 @@ fn video_url_of(p: &Value) -> Option<&str> {
         .and_then(|v| v.get("url"))
         .and_then(Value::as_str)
         .or_else(|| p.get("video").and_then(Value::as_str))
-        .or_else(|| p.get("video").and_then(|v| v.get("url")).and_then(Value::as_str))
+        .or_else(|| {
+            p.get("video")
+                .and_then(|v| v.get("url"))
+                .and_then(Value::as_str)
+        })
 }
 
 fn is_image_part(p: &Value) -> bool {
@@ -396,7 +400,10 @@ impl ChatRequest {
     ///
     /// `evict` 恒 false：视频段的前缀无感删除还没做 ⇒ 客户端显式要删 = 400
     /// （不静默降级成"删不掉"）。
-    pub fn videos(&self, args: &crate::domain::vision::VideoArgs) -> Result<Vec<owl_engine::TurnVideo>, String> {
+    pub fn videos(
+        &self,
+        args: &crate::domain::vision::VideoArgs,
+    ) -> Result<Vec<owl_engine::TurnVideo>, String> {
         let mut out = Vec::new();
         for (i, m) in self.messages.iter().enumerate() {
             let Some(arr) = m.get("content").and_then(|c| c.as_array()) else {
@@ -408,10 +415,7 @@ impl ChatRequest {
                 }
                 let url = video_url_of(part)
                     .ok_or_else(|| format!("messages[{i}].content[{j}].video_url.url 缺失"))?;
-                let fps = part
-                    .get("fps")
-                    .and_then(Value::as_f64)
-                    .map(|f| f as f32);
+                let fps = part.get("fps").and_then(Value::as_f64).map(|f| f as f32);
                 let max_frames = part
                     .get("max_frames")
                     .and_then(Value::as_u64)
@@ -891,10 +895,7 @@ pub(crate) fn expand_video_pads(
         rest = &rest[pos + PAD.len()..];
     }
     if rest.contains(PAD) {
-        return Err(format!(
-            "模板的 <|video_pad|> 多于视频数 {}",
-            videos.len()
-        ));
+        return Err(format!("模板的 <|video_pad|> 多于视频数 {}", videos.len()));
     }
     out.push_str(rest);
     Ok(out)

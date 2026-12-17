@@ -543,15 +543,17 @@ fn start_slots_needed(target: usize, table_len: usize, pending_loads: usize, pag
         .saturating_add(pending_loads)
 }
 
-fn plan_fresh(
-    memory: &mut crate::running::Memory,
-    turn: &crate::turn::Turn,
-) -> Result<(
+type FreshPlan = (
     usize,
     Option<owl_store::SnapKey>,
     Vec<(usize, owl_store::ChainHash)>,
     Option<LazySeed>,
-)> {
+);
+
+fn plan_fresh(
+    memory: &mut crate::running::Memory,
+    turn: &crate::turn::Turn,
+) -> Result<FreshPlan> {
     memory.bank.reset_session_for_rebuild(turn.session_id)?;
     Ok((0, None, Vec::new(), None))
 }
@@ -659,12 +661,7 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     /// 准入容量快照（诊断：`/debug/vram → batch.capacity`）
-    pub fn capacity_probe(
-        &self,
-    ) -> Result<(
-        owl_store::StoreFacts,
-        crate::sched_policy::Capacity,
-    )> {
+    pub fn capacity_probe(&self) -> Result<(owl_store::StoreFacts, crate::sched_policy::Capacity)> {
         let l = admission_limits(&self.device, &self.boot);
         let s = self.memory.bank.store_facts()?;
         // 用一个"零成本"的代表 turn 报容量：取当前账上最大在跑尺寸，
@@ -713,14 +710,13 @@ impl<D: DeviceClient> Engine<D> {
                 img_spans: &t.img_spans,
                 positions: &t.positions,
                 positions_gap: t.positions_gap,
-                deletion: t.deletion.as_ref().map(|plan| owl_store::RequestDeletionFact {
-                    first_a: plan.first().map(|f| f.a),
-                    total_tokens: plan
-                        .ranges
-                        .iter()
-                        .map(|r| r.b.saturating_sub(r.a))
-                        .sum(),
-                }),
+                deletion: t
+                    .deletion
+                    .as_ref()
+                    .map(|plan| owl_store::RequestDeletionFact {
+                        first_a: plan.first().map(|f| f.a),
+                        total_tokens: plan.ranges.iter().map(|r| r.b.saturating_sub(r.a)).sum(),
+                    }),
                 session_busy: false,
             }
         };
@@ -758,8 +754,7 @@ impl<D: DeviceClient> Engine<D> {
         // **S2b(§28):turn 起借 GDN 行**(账在 store:行 = 活跃 turn 的资源;
         // 物理行号就是账里的行号 —— 一本账,不两份)。行耗尽 = 响亮拒
         // (`Exhausted`;正常路径由准入面 `gdn_slots` 天花板先挡)。
-        let gdn_row = match self.memory.bank.borrow_gdn_row(turn.id)
-        {
+        let gdn_row = match self.memory.bank.borrow_gdn_row(turn.id) {
             Ok(row) => row,
             Err(e) => {
                 // 行耗尽是"拒绝启动"而非"引擎故障"——准入账已登记，必须收口。
@@ -2386,10 +2381,9 @@ impl<D: DeviceClient> Engine<D> {
         let mut pending_old_keys: std::collections::BTreeSet<owl_store::SnapKey> =
             std::collections::BTreeSet::new();
         for op in &d.snap_disk {
-            if let SnapDiskOp::Rekey { old, new } = op {
-                pending_old_by_new.insert(*new, *old);
-                pending_old_keys.insert(*old);
-            }
+            let SnapDiskOp::Rekey { old, new } = op;
+            pending_old_by_new.insert(*new, *old);
+            pending_old_keys.insert(*old);
         }
         let on_chain_present = |key: owl_store::SnapKey| {
             self.memory.state_locate(key).is_some() || pending_old_by_new.contains_key(&key)
@@ -2688,11 +2682,7 @@ impl<D: DeviceClient> Engine<D> {
             // 在场性 = **store 的层账**(设备/宿主都算);层号一并打出。
             // 头尾都要看(2026-10-19):复用面只认**最靠近链头**的在场面 ⇒
             // "前 4 全 '-'"曾把"链头那张缺位"误读成"全丢";故头 4 + 尾 6。
-            let tier_of = |h: &owl_store::ChainHash| match self
-                .memory
-                .bank
-                .snap_boundary_tier(*h)
-            {
+            let tier_of = |h: &owl_store::ChainHash| match self.memory.bank.snap_boundary_tier(*h) {
                 Some(owl_store::Tier::Gpu) => "dev",
                 Some(owl_store::Tier::Host) => "host",
                 Some(owl_store::Tier::Disk) => "disk",
@@ -2709,10 +2699,10 @@ impl<D: DeviceClient> Engine<D> {
         }
         // 裁剪(末块对齐 + 快照在场)= **单源** `reuse_face`
         // (需求驱动保洁 §12.4 用同一份算式,不许各算一份)
-        let (m_raw, _dev) =
-            self.memory
-                .bank
-                .reuse_face(&hit, &recall, turn.prompt_ids.len(), page);
+        let (m_raw, _dev) = self
+            .memory
+            .bank
+            .reuse_face(&hit, &recall, turn.prompt_ids.len(), page);
         // ── **超卖档的命中面上限**(2026-10-27 立案并修) ──
         //
         // 命中的**宿主块**要在 `execute_begin` 里**全量回灌**进设备(占位符
@@ -2773,13 +2763,7 @@ impl<D: DeviceClient> Engine<D> {
                 // (锚点节奏 = 每 `SNAP_EVERY` 个 chunk + 末边界 + msg 边界。)
                 let mut m = max_hit;
                 if !state_free {
-                    while m > 0
-                        && self
-                            .memory
-                            .bank
-                            .snap_boundary_tier(hashes[m - 1])
-                            .is_none()
-                    {
+                    while m > 0 && self.memory.bank.snap_boundary_tier(hashes[m - 1]).is_none() {
                         m -= 1;
                     }
                 }
@@ -2948,9 +2932,7 @@ impl<D: DeviceClient> Engine<D> {
         };
         self.memory
             .bank
-            .plan_admission_for_request(req)
-            .map_err(Into::into)
-    }
+            .plan_admission_for_request(req)}
 
     /// **准入 plan 的生产路径**：plan →（EvictThen 时执行搬迁）→ 重新 plan
     /// → commit。返回 Committed/Queue/Reject，调度器只负责队列终局。

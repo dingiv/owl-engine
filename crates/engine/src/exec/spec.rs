@@ -454,7 +454,10 @@ mod adaptive_tests {
         let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, 3.0, 0, 0);
         assert!(d && fw == 1 && act == LadderAct::Hold, "一窗不升");
         let (d, _, fw, act) = depth_ladder_step(true, DMIN, W, tk, 3.0, 0, 1);
-        assert!(!d && fw == 0 && act == LadderAct::Moved, "两回本窗 ⇒ 升高档");
+        assert!(
+            !d && fw == 0 && act == LadderAct::Moved,
+            "两回本窗 ⇒ 升高档"
+        );
     }
 
     /// **DFlash2 的档位线（2026-12-14 实测）**。
@@ -501,7 +504,10 @@ mod adaptive_tests {
         let (d, _, fw, act) = depth_ladder_step(true, DMIN, W * 2, W * 7, 3.0, 0, 0);
         assert!(d && fw == 1 && act == LadderAct::Hold, "一窗不升");
         let (d, _, fw, act) = depth_ladder_step(true, DMIN, W * 2, W * 7, 3.0, 0, 1);
-        assert!(!d && fw == 0 && act == LadderAct::Moved, "两回本窗 ⇒ 升高档");
+        assert!(
+            !d && fw == 0 && act == LadderAct::Moved,
+            "两回本窗 ⇒ 升高档"
+        );
     }
 }
 

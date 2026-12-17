@@ -46,7 +46,6 @@ fn lcg_f16(n: usize, seed: u32) -> Vec<u16> {
         .collect()
 }
 
-
 /// 发射一次 MT 核（生产同一条路：`load_aot` + `launch`；几何取 driver）。
 fn fire_mt(res: &mut TestRes, exec: &mut Exec, tokens: usize, ptrs: [u64; 4]) {
     use owl_kernels::contract::LaunchVal;

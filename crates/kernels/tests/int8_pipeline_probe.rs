@@ -526,13 +526,19 @@ fn int8_decode_matches_host() {
         .unwrap();
     r.upload(
         dks,
-        &ks16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        &ks16
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<u8>>(),
     )
     .unwrap();
     r.upload(dvp, &vp).unwrap();
     r.upload(
         dvs,
-        &vs16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        &vs16
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<u8>>(),
     )
     .unwrap();
     r.upload(
@@ -1172,9 +1178,7 @@ fn int8_verify_rows_match_host() {
         }
     }
     // 行 0..B-1 的有效长：L-3*PAGE … L（每行差一页，确保"逐行"真的逐行）
-    let lens: Vec<f32> = (0..B)
-        .map(|b| (L - (B - 1 - b) * PAGE) as f32)
-        .collect();
+    let lens: Vec<f32> = (0..B).map(|b| (L - (B - 1 - b) * PAGE) as f32).collect();
 
     let qsb: Vec<u8> = qs.iter().flat_map(|x| x.to_le_bytes()).collect();
     let ksb: Vec<u8> = ks.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -1259,10 +1263,28 @@ fn int8_verify_rows_match_host() {
         .unwrap();
     };
 
-    run("owl_int8_decode_pth2_pc_split", B.div_ceil(2), 81344, VERIFY_BASE_POS, dout2);
-    run("owl_int8_decode_pth4_pc_split", B.div_ceil(4), 92544, VERIFY_BASE_POS, dout4);
+    run(
+        "owl_int8_decode_pth2_pc_split",
+        B.div_ceil(2),
+        81344,
+        VERIFY_BASE_POS,
+        dout2,
+    );
+    run(
+        "owl_int8_decode_pth4_pc_split",
+        B.div_ceil(4),
+        92544,
+        VERIFY_BASE_POS,
+        dout4,
+    );
     // 反证：把 base_pos 换成非负（= causal 口径）必须明显走样
-    run("owl_int8_decode_pth4_pc_split", B.div_ceil(4), 92544, 32, dcausal);
+    run(
+        "owl_int8_decode_pth4_pc_split",
+        B.div_ceil(4),
+        92544,
+        32,
+        dcausal,
+    );
     r.sync().unwrap();
 
     let grab = |ptr: u64, r: &mut Runner| -> Vec<f32> {

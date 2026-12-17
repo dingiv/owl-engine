@@ -14,7 +14,7 @@ fn sched_probe() {
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(
         SRC,
         cudarc::nvrtc::CompileOptions {
-            arch: Some("compute_86".into()),
+            arch: Some("compute_86"),
             include_paths: vec!["/usr/local/cuda/include".into()],
             ..Default::default()
         },
@@ -47,8 +47,8 @@ fn sched_probe() {
     };
     let mut one = |d_out: &mut cudarc::driver::CudaSlice<f32>,
                    d_out2: &mut cudarc::driver::CudaSlice<f32>,
-                   d_next: &mut cudarc::driver::CudaSlice<i32>,
-                   d_done: &mut cudarc::driver::CudaSlice<i32>| {
+                   _d_next: &mut cudarc::driver::CudaSlice<i32>,
+                   _d_done: &mut cudarc::driver::CudaSlice<i32>| {
         stream.memset_zeros(d_out).unwrap();
         stream.memset_zeros(d_out2).unwrap();
         gen += 1;

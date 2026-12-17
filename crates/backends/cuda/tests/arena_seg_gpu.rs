@@ -73,7 +73,10 @@ async fn seg_args_read_what_write_seg_wrote() {
     face.settle_pending_writes().await.expect("收写回执");
 
     // 输出块（普通 alloc；段也可当输出,这里只验入参面）
-    let out = face.alloc(Dtype::F32, N, "arena-seg-out").await.expect("out");
+    let out = face
+        .alloc(Dtype::F32, N, "arena-seg-out")
+        .await
+        .expect("out");
     let msg = LaunchMsg {
         kernel: KernelSource {
             name: ADD_KERNEL.into(),
@@ -131,5 +134,8 @@ async fn seg_args_read_what_write_seg_wrote() {
 
     face.free_layout(arena).await.expect("free_layout");
     face.free(&[out.id]).await.expect("free out");
-    let _ = (layout_manifest(0, &decls).expect("布局"), Bytes::new(0, 0, Dtype::F32, 0));
+    let _ = (
+        layout_manifest(0, &decls).expect("布局"),
+        Bytes::new(0, 0, Dtype::F32, 0),
+    );
 }

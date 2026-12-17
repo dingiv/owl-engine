@@ -45,9 +45,6 @@ mod tests {
         let p = probe_path_in("owl-selftest/probe_io", "x.bin").expect("建目录");
         assert!(p.ends_with("/x.bin"));
         assert!(std::path::Path::new(&p).parent().expect("父目录").is_dir());
-        assert_eq!(
-            std::fs::remove_dir_all(format!("{PROBE_ROOT}/owl-selftest")).is_ok(),
-            true
-        );
+        assert!(std::fs::remove_dir_all(format!("{PROBE_ROOT}/owl-selftest")).is_ok());
     }
 }

@@ -43,7 +43,9 @@ fn pseudo(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5
         })
         .collect()
@@ -67,11 +69,17 @@ fn cpu_reference(s: &[Vec<f32>], alpha: &[f32], t: usize) -> Vec<f32> {
 
 fn run_t(ctx: &Arc<CudaContext>, f: &CudaFunction, t: usize) {
     let stream = ctx.default_stream();
-    let s_f = (0..HC).map(|c| pseudo(0x51ed + c as u64, t * H)).collect::<Vec<_>>();
+    let s_f = (0..HC)
+        .map(|c| pseudo(0x51ed + c as u64, t * H))
+        .collect::<Vec<_>>();
     let alpha_f = pseudo(0xa1fa, HC * H);
     let s_h: Vec<Vec<u16>> = s_f
         .iter()
-        .map(|v| v.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect())
+        .map(|v| {
+            v.iter()
+                .map(|x| half::f16::from_f32(*x).to_bits())
+                .collect()
+        })
         .collect();
     let alpha_h: Vec<u16> = alpha_f
         .iter()
@@ -139,7 +147,10 @@ fn run_t(ctx: &Arc<CudaContext>, f: &CudaFunction, t: usize) {
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
     let zeros = got.iter().filter(|&&b| b == 0).count();
-    eprintln!("[hc-norm] T={t} max|Δ|={maxdiff:.3e} 零元素={zeros}/{}", t * HC * H);
+    eprintln!(
+        "[hc-norm] T={t} max|Δ|={maxdiff:.3e} 零元素={zeros}/{}",
+        t * HC * H
+    );
     assert!(
         maxdiff <= 3e-3,
         "T={t}: 与 CPU 参考差 {maxdiff:.3e}（> 3e-3）⇒ 行跨距/边界可疑"

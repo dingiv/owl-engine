@@ -233,11 +233,6 @@ pub struct DfAttn {
     /// **草稿池 ring 槽数**(0 = 线性全池;>0 = 逻辑位 `% ring_cap`)。
     /// 由引擎按 `draft_ring_slots(page)` 设置(检查点滑窗 2048 + 自块 8)。
     ring_cap: usize,
-    /// **分段注意力的 part 暂存**（2026-12-08）：装配期建**一份**、跨图复用。
-    /// 若按 `.with_shape()` 现声明，引擎会**每张捕获图各备一份**（实测 5 层 × N 图
-    /// = 126 MiB，把 24G 卡的池余量吃穿 ⇒ 自动池拒启）。这里固定 t=8/nsplit=16，
-    /// 单层 1.06 MiB（5 层共 5.3 MiB）；核只用前 t·nsplit 段。
-    split_part: TensorOps,
 }
 
 // accessor 面(q_proj/k_proj/v_proj/o_proj/q_norm/k_norm 当前臂未引用)
@@ -256,11 +251,6 @@ impl DfAttn {
     ) -> Self {
         // 计划 = 逐键来源(Uniform 臂忽略键);层内局部键是**声明面事实**
         let p = plan.into();
-        // 分段注意力暂存：t ≤ 8、nsplit = 16（与 forward 里的常量一致）
-        let split_part = TensorOps::uninit(
-            Dtype::F32,
-            vec![8 * 16 * hkv * (hq / hkv.max(1)) * (hd + 2)],
-        );
         Self {
             // 草稿的 `q_proj` 无门控(out = hq·hd)；主模型 gated `q_proj`
             // 是 per-head `[q_h, gate_h]` 交错，两者都按 `UniformCol` 切 out
@@ -290,7 +280,6 @@ impl DfAttn {
             kv_dt,
             causal: false,
             ring_cap: 0,
-            split_part,
         }
     }
 
